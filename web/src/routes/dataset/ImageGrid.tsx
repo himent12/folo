@@ -7,8 +7,7 @@ import { count } from '$lib/format';
 import TileGrid, { dominantAspect, type Density } from '$lib/ui/TileGrid';
 import { stem } from './health';
 
-export const PAGE = 100;
-export const MAX_CACHED_PAGES = 50;
+export const PAGE = 100, MAX_CACHED_PAGES = 50;
 const SCAN = 500;
 
 export class ImagePager {
@@ -39,10 +38,7 @@ export class ImagePager {
   get revision() { return this.#revision.get(); }
   get cachedPages() { return this.#pages.size; }
 
-  constructor(readonly datasetId: string, readonly split: Split | undefined, readonly cls: number | undefined, readonly splitStart = 0, maxPages = MAX_CACHED_PAGES) {
-    this.maxPages = Math.max(1, maxPages);
-  }
-
+  constructor(readonly datasetId: string, readonly split: Split | undefined, readonly cls: number | undefined, readonly splitStart = 0, maxPages = MAX_CACHED_PAGES) { this.maxPages = Math.max(1, maxPages); }
   /** Revision that image `i`'s page was loaded at. */
   revisionOf(i: number): number { if (i < 0) return 0; const p = Math.floor(i / PAGE); this.#trackPage(p); return this.#pageRev.get(p) ?? 0; }
   dispose() { this.#disposed = true; this.#gen++; this.#ctrl.abort(); this.#inflight.clear(); }
@@ -55,22 +51,19 @@ export class ImagePager {
     if (page !== undefined) this.#touch(p, page);
     return page?.[i % PAGE];
   }
-
   /** Cached page-0 sample for aspect-ratio inference without triggering a stale reload. */
   sampleFirstPage(limit = 64): readonly ImageInfo[] | undefined {
     this.#trackPage(0); const page = this.#pages.get(0);
     return !page?.length || limit <= 0 ? undefined : page.length <= limit ? page : page.slice(0, limit);
   }
-
   indexOf(id: string): number { void this.#indexVersion.get(); return this.#index.get(id) ?? -1; }
 
   /** Ensures pages covering [lo, hi) are loading, prioritizing visible pages [visLo, visHi). */
   ensure(lo: number, hi: number, visLo = lo, visHi = hi): void {
     const max = this.total ?? Infinity;
     if (this.total === null) { hi = Math.max(hi, 1); visHi = Math.max(visHi, 1); }
-    if (lo >= hi) return;
     const a = Math.max(0, Math.floor(lo / PAGE)), b = Math.floor((Math.min(hi, max) - 1) / PAGE);
-    if (a > b) return;
+    if (lo >= hi || a > b) return;
     const va = Math.max(a, Math.floor(visLo / PAGE)), vb = Math.min(b, Math.floor((Math.min(visHi, max) - 1) / PAGE));
     if (va <= vb) { for (let p = va; p <= vb; p++) void this.#load(p); for (let p = a; p < va; p++) void this.#load(p); for (let p = vb + 1; p <= b; p++) void this.#load(p); }
     else for (let p = a; p <= b; p++) void this.#load(p);

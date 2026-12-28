@@ -1,8 +1,8 @@
 // Line chart for run, compare, and model screens: linear/log y scale, ticks, markers, hover/touch/keyboard cursor, direct end labels, live beats, and legend.
 import { scaleLinear, scaleLog } from 'd3-scale';
-import { bindable, computed, createUniqueId, css, cubicOut, defaults, effect, For, Key, MediaQuery, onCleanup, signal, tick, Tween, untrack } from 'fw';
-import { media } from '$lib/design/tokens';
+import { bindable, computed, createUniqueId, css, cubicOut, defaults, effect, For, Key, onCleanup, signal, tick, Tween, untrack } from 'fw';
 import { prefs } from '$lib/prefs';
+import { usePhone } from '$lib/ui/internal';
 import { motion } from '$lib/ui/motion';
 import { nearest, type Pt } from './downsample';
 import { logMinors, MAX_TICKS } from './domain';
@@ -23,23 +23,16 @@ export const legendColumns = (n: number, fit: number): number => Math.ceil(n / M
 
 const bracketsPath = (h: number) => `M${-h} ${-h + 3.5}V${-h}H${-h + 3.5}M${h - 3.5} ${-h}H${h}V${-h + 3.5}M${h} ${h - 3.5}V${h}H${h - 3.5}M${-h + 3.5} ${h}H${-h}V${h - 3.5}`;
 
-function SeriesSwatch(props: { s: Series }) {
-  return (
-    <svg class="swatch" width="14" height="6" viewBox="0 0 14 6" aria-hidden="true">
-      <line x1="1" x2="13" y1="3" y2="3" style:stroke={inkOf(props.s)} style:stroke-dasharray={swatchDash(props.s)} />
-    </svg>
-  );
-}
-
-function BestRing(props: { r: number; m: Marker; pulseBase: number; focusBase: number }) {
-  return (
-    <>
-      {props.m.pulse && props.m.pulse > props.pulseBase ? <Key when={props.m.pulse}><circle class="pulse" r={props.r} /></Key> : null}
-      <circle class="ring" r={props.r} />
-      {props.m.focus && props.m.focus > props.focusBase ? <Key when={props.m.focus}><path class="focus" d={bracketsPath(props.r + 4)} /></Key> : null}
-    </>
-  );
-}
+const SeriesSwatch = (props: { s: Series }) => (
+  <svg class="swatch" width="14" height="6" viewBox="0 0 14 6" aria-hidden="true"><line x1="1" x2="13" y1="3" y2="3" style:stroke={inkOf(props.s)} style:stroke-dasharray={swatchDash(props.s)} /></svg>
+);
+const BestRing = (props: { r: number; m: Marker; pulseBase: number; focusBase: number }) => (
+  <>
+    {props.m.pulse && props.m.pulse > props.pulseBase ? <Key when={props.m.pulse}><circle class="pulse" r={props.r} /></Key> : null}
+    <circle class="ring" r={props.r} />
+    {props.m.focus && props.m.focus > props.focusBase ? <Key when={props.m.focus}><path class="focus" d={bracketsPath(props.r + 4)} /></Key> : null}
+  </>
+);
 
 export interface LineChartProps {
   series: Series[]; height?: number; xDomain?: [number, number]; yDomain?: [number, number];
@@ -63,7 +56,7 @@ export default function LineChart(props: LineChartProps) {
   const cursor = bindable(props, 'cursor', null), hint = bindable(props, 'hint', null), picked = bindable(props, 'picked', null);
   const pulseBase = untrack(() => Math.max(0, ...p.markers.map((m) => m.pulse ?? 0)));
   const focusBase = untrack(() => Math.max(0, ...p.markers.map((m) => m.focus ?? 0)));
-  const uid = createUniqueId(), width = signal(0), phone = new MediaQuery(media.phone, false);
+  const uid = createUniqueId(), width = signal(0), phone = usePhone();
 
   const visible = computed(() => p.series.filter((s) => s.points.length > 0));
   const hasData = computed(() => visible.get().length > 0);
@@ -213,25 +206,11 @@ export default function LineChart(props: LineChartProps) {
           {readingHint.text.get() ? <li class="note hint">{readingHint.text.get()}</li>
             : hover.get() && !compact.get() ? <li class="note at">{hover.get()!.title}</li>
             : restNote.get() && !hover.get() ? <li class="note">{restNote.get()}</li> : null}
-          <For each={keyed.get()} key={(s) => s.id}>
-            {(s) => {
-              const v = () => (hover.get() ? hover.get()!.rows.find((r) => r.s.id === s().id)?.p.y : latest(s()));
-              return (
-                <li>
-                  <SeriesSwatch s={s()} />
-                  <span class="name">{s().label}</span>
-                  <span class="val">{v() == null ? '—' : fmtValue.get()(v()!)}</span>
-                </li>
-              );
-            }}
-          </For>
-          {p.legendBest ? (
-            <li class="best">
-              <svg class="ring" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.75" /></svg>
-              <span class="name">best</span>
-              <span class="val">{p.legendBest}</span>
-            </li>
-          ) : null}
+          <For each={keyed.get()} key={(s) => s.id}>{(s) => {
+            const v = () => (hover.get() ? hover.get()!.rows.find((r) => r.s.id === s().id)?.p.y : latest(s()));
+            return <li><SeriesSwatch s={s()} /><span class="name">{s().label}</span><span class="val">{v() == null ? '—' : fmtValue.get()(v()!)}</span></li>;
+          }}</For>
+          {p.legendBest ? <li class="best"><svg class="ring" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="3.75" /></svg><span class="name">best</span><span class="val">{p.legendBest}</span></li> : null}
         </ul>
       ) : null}
 
@@ -242,16 +221,9 @@ export default function LineChart(props: LineChartProps) {
             <caption>{`${p.label}: summary by series. Focus the chart and use the arrow keys to read values point by point.`}</caption>
             <thead><tr><th scope="col">Series</th><th scope="col">Latest</th><th scope="col">Minimum</th><th scope="col">Maximum</th></tr></thead>
             <tbody>
-              <For each={summary.get()} key={(row) => row.s.id}>
-                {(row) => (
-                  <tr>
-                    <th scope="row">{row().s.label}</th>
-                    <td>{row().last === null ? '—' : fmtValue.get()(row().last!)}</td>
-                    <td>{row().lo === null ? '—' : fmtValue.get()(row().lo!)}</td>
-                    <td>{row().hi === null ? '—' : fmtValue.get()(row().hi!)}</td>
-                  </tr>
-                )}
-              </For>
+              <For each={summary.get()} key={(row) => row.s.id}>{(row) => (
+                <tr><th scope="row">{row().s.label}</th><td>{row().last === null ? '—' : fmtValue.get()(row().last!)}</td><td>{row().lo === null ? '—' : fmtValue.get()(row().lo!)}</td><td>{row().hi === null ? '—' : fmtValue.get()(row().hi!)}</td></tr>
+              )}</For>
             </tbody>
           </table>
         </div>
@@ -421,15 +393,9 @@ export default function LineChart(props: LineChartProps) {
             {hover.get() && p.tooltip ? (
               <div class="tip" class:left={tipLeft.get()} style={{ '--x': `${hover.get()!.px}px` }} role="presentation" bind:clientWidth={tipWidth}>
                 <p class="tip-title">{hover.get()!.title}</p>
-                <For each={hover.get()!.rows} key={(r) => r.s.id}>
-                  {(r) => (
-                    <p class="tip-row">
-                      <SeriesSwatch s={r().s} />
-                      <span class="name">{r().s.label}{r().at ? <span class="at">{r().at}</span> : null}</span>
-                      <span class="val">{fmtValue.get()(r().p.y)}</span>
-                    </p>
-                  )}
-                </For>
+                <For each={hover.get()!.rows} key={(r) => r.s.id}>{(r) => (
+                  <p class="tip-row"><SeriesSwatch s={r().s} /><span class="name">{r().s.label}{r().at ? <span class="at">{r().at}</span> : null}</span><span class="val">{fmtValue.get()(r().p.y)}</span></p>
+                )}</For>
               </div>
             ) : null}
           </>

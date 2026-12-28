@@ -22,19 +22,16 @@ import { createVideoActiveLearningState } from './video/state';
 export default function VideoActiveLearning() {
   setCrumbs({ label: 'Labeling', path: '/datasets/label' }, { label: 'From video' });
   const s = createVideoActiveLearningState();
-
   const tabs = computed<Tab<VideoStep>[]>(() => {
-    const res = s.scanResult.get();
+    const res = s.scanResult.get(), ev = s.evalResult.get();
     const queueCount = res ? res.selectedFrames.length + res.representativeFrames.length : 0;
-    const ev = s.evalResult.get();
     return [
       { value: 'footage', label: '1. Footage & scan', meta: s.clips.get().length ? String(s.clips.get().length) : undefined },
       { value: 'queue', label: '2. Review queue', meta: queueCount ? String(queueCount) : undefined },
-      { value: 'finetune', label: '3. Review gate & fine-tune', meta: s.activeJob.get() ? s.activeJob.get()!.name : undefined },
+      { value: 'finetune', label: '3. Review gate & fine-tune', meta: s.activeJob.get()?.name },
       { value: 'eval', label: '4. Before / after eval', meta: ev ? VERDICT_META[ev.comparison.verdict].label : undefined },
     ];
   });
-
   const canReset = computed(() =>
     s.clips.get().length > 0 || !!s.scanResult.get() || !!s.activeJobId.get() || !!s.exportedDataset.get() || !!s.activeRun.get() || !!s.evalResult.get(),
   );
@@ -51,41 +48,19 @@ export default function VideoActiveLearning() {
         </>
       )}
     >
-      {s.unsupported.get() ? (
-        <Unsupported />
-      ) : s.videoSplitsUnsupported.get() ? (
-        <Panel>
-          <EmptyState
-            icon={Film}
-            title="Video active learning requires a newer FOLO server"
-            description="This server supports classic image labeling, but lacks video provenance and leakage-safe split preview (label_provenance / label_video_splits). Upgrade folo serve to mine video clips safely."
-            actions={() => <Button variant="secondary" icon={ArrowLeft} href={href('/datasets/label')}>Back to Labeling jobs</Button>}
-          />
-        </Panel>
-      ) : s.videoSplitsPending.get() && s.system.error ? (
-        <Panel>
-          <ErrorState
-            error={s.system.error}
-            title="Could not confirm server video-labeling capabilities"
-            retry={() => s.system.refresh()}
-          />
-        </Panel>
-      ) : (
-        <div class="workflow">
-          <Tabs label="Video active-learning workflow steps" idPrefix="video-step" bind:value={s.step} tabs={tabs.get()} />
-          <div id="video-step-panel" class="step-body" role="tabpanel" aria-labelledby={`video-step-${s.step.get()}`}>
-            {s.step.get() === 'footage' ? (
-              <FootagePanel s={s} />
-            ) : s.step.get() === 'queue' ? (
-              <ReviewQueuePanel s={s} />
-            ) : s.step.get() === 'finetune' ? (
-              <FineTunePanel s={s} />
-            ) : (
-              <BeforeAfterPanel s={s} />
-            )}
+      {s.unsupported.get() ? <Unsupported />
+        : s.videoSplitsUnsupported.get() ? (
+          <Panel><EmptyState icon={Film} title="Video active learning requires a newer FOLO server" description="This server supports classic image labeling, but lacks video provenance and leakage-safe split preview (label_provenance / label_video_splits). Upgrade folo serve to mine video clips safely." actions={() => <Button variant="secondary" icon={ArrowLeft} href={href('/datasets/label')}>Back to Labeling jobs</Button>} /></Panel>
+        ) : s.videoSplitsPending.get() && s.system.error ? (
+          <Panel><ErrorState error={s.system.error} title="Could not confirm server video-labeling capabilities" retry={() => s.system.refresh()} /></Panel>
+        ) : (
+          <div class="workflow">
+            <Tabs label="Video active-learning workflow steps" idPrefix="video-step" bind:value={s.step} tabs={tabs.get()} />
+            <div id="video-step-panel" class="step-body" role="tabpanel" aria-labelledby={`video-step-${s.step.get()}`}>
+              {s.step.get() === 'footage' ? <FootagePanel s={s} /> : s.step.get() === 'queue' ? <ReviewQueuePanel s={s} /> : s.step.get() === 'finetune' ? <FineTunePanel s={s} /> : <BeforeAfterPanel s={s} />}
+            </div>
           </div>
-        </div>
-      )}
+        )}
     </Page>
   );
 }

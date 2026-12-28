@@ -37,68 +37,43 @@ describe('Dataset page: trainability, focus refresh, history, chips, and missing
   const hash = () => decodeURIComponent(location.hash);
 
   it.each([0, 500])('retries a filtered image link after a failed read at offset %i', async (offset) => {
-    const ds = 'ds_shapes_hard', filters = { split: 'train', class: 0 } as const;
-    const read = api.datasetImages.bind(api);
-    const { images: [image] } = await read(ds, { ...filters, offset: 732, limit: 1 });
-    const path = `/datasets/${ds}?class=0&split=train&image=${image!.id}`;
-    const scans: number[] = [];
-    let fail = true;
+    const ds = 'ds_shapes_hard', read = api.datasetImages.bind(api);
+    const { images: [image] } = await read(ds, { split: 'train', class: 0, offset: 732, limit: 1 });
+    const path = `/datasets/${ds}?class=0&split=train&image=${image!.id}`, scans: number[] = []; let fail = true;
     vi.spyOn(api, 'datasetImages').mockImplementation(async (id, query) => {
       if (query.limit === 500) scans.push(query.offset!);
       if (fail && query.offset === offset) throw new Error('Page unavailable');
       return read(id, query);
     });
-    const info = vi.spyOn(toast, 'info');
-    const { target } = open(path);
+    const info = vi.spyOn(toast, 'info'), { target } = open(path);
     const dialog = await until(() => q<HTMLDialogElement>('dialog.insp[open]', target), 'image dialog');
     await until(() => q('.err[role="alert"]', dialog), 'lookup error');
-    expect(dialog.textContent).toContain('Page unavailable');
-    expect(dialog.textContent).not.toContain('Loading');
-    expect(hash()).toBe(`#${path}`);
-    fail = false;
-    click(btn(dialog, 'Retry'));
+    expect([dialog.textContent?.includes('Page unavailable'), dialog.textContent?.includes('Loading'), hash()]).toEqual([true, false, `#${path}`]);
+    fail = false; click(btn(dialog, 'Retry'));
     await until(() => dialog.textContent?.includes(image!.id), 'requested image');
-    expect(q('.err[role="alert"]', dialog)).toBeNull();
-    expect(q('.pos', dialog).getAttribute('aria-label')).toMatch(/^Image 733 of /);
-    expect(scans).toEqual(offset === 0 ? [0, 500] : [0, 500, 500]);
-    expect(hash()).toBe(`#${path}`);
-    expect(info).not.toHaveBeenCalled();
+    expect([q('.err[role="alert"]', dialog), q('.pos', dialog).getAttribute('aria-label'), scans, hash(), info.mock.calls.length]).toEqual([null, expect.stringMatching(/^Image 733 of /), offset === 0 ? [0, 500] : [0, 500, 500], `#${path}`, 0]);
   });
 
   it.each(['Back', 'Close', 'filter', 'dataset'])('ignores late scan results after %s during Retry', async (action) => {
-    const grid = '/datasets/ds_shapes?class=0', link = `${grid}&image=img_732`;
-    const gate = deferred(), info = vi.spyOn(toast, 'info');
+    const grid = '/datasets/ds_shapes?class=0', link = `${grid}&image=img_732`, gate = deferred(), info = vi.spyOn(toast, 'info'), pages = makePagedApi();
     let attempts = 0, pending: AbortSignal | undefined;
-    const pages = makePagedApi();
     vi.spyOn(api as Api, 'datasetImages').mockImplementation(async (id, query, signal) => {
       if (id !== 'ds_shapes' || query.class !== 0 || query.offset !== 500) return pages.datasetImages(id, query);
       if (++attempts === 1) throw new Error('Page unavailable');
-      pending = signal;
-      await gate.promise;
+      pending = signal; await gate.promise;
       if (action === 'filter' || action === 'Back') throw new Error('Late error');
       return { total: 500, images: [] };
     });
     vi.spyOn(api, 'imageUrl').mockResolvedValue('data:,');
-    const { target } = open(grid);
-    await until(() => q('[data-i="0"]', target), 'grid');
-    router.go(link);
+    const { target } = open(grid); await until(() => q('[data-i="0"]', target), 'grid'); router.go(link);
     const dialog = await until(() => q<HTMLDialogElement>('dialog.insp[open]', target), 'image dialog');
     click(await until(() => button('Retry', dialog), 'retry'));
-    await until(() => attempts === 2, 'retry in flight');
-    expect(dialog.textContent).toContain('Loading');
-    const next = action === 'filter' ? '/datasets/ds_shapes?class=1&image=img_732'
-      : action === 'dataset' ? '/datasets/ds_fasteners?class=0&image=img_732' : grid;
-    if (action === 'Back') history.back();
-    else if (action === 'Close') click(q('button[aria-label="Close"]', dialog));
-    else router.go(next);
-    await until(() => hash() === `#${next}` && (next === grid ? !q('dialog.insp[open]', target)
-      : q('dialog.insp[open]', target)?.textContent?.includes('img_732')), 'new view');
-    expect(pending?.aborted).toBe(true);
-    gate.resolve(); await settle();
-    expect(hash()).toBe(`#${next}`);
-    expect(!!q('dialog.insp[open]', target)).toBe(next !== grid);
-    expect(q('dialog.insp .err[role="alert"]', target)).toBeNull();
-    expect(info).not.toHaveBeenCalled();
+    await until(() => attempts === 2, 'retry in flight'); expect(dialog.textContent).toContain('Loading');
+    const next = action === 'filter' ? '/datasets/ds_shapes?class=1&image=img_732' : action === 'dataset' ? '/datasets/ds_fasteners?class=0&image=img_732' : grid;
+    if (action === 'Back') history.back(); else if (action === 'Close') click(q('button[aria-label="Close"]', dialog)); else router.go(next);
+    await until(() => hash() === `#${next}` && (next === grid ? !q('dialog.insp[open]', target) : q('dialog.insp[open]', target)?.textContent?.includes('img_732')), 'new view');
+    expect(pending?.aborted).toBe(true); gate.resolve(); await settle();
+    expect([hash(), !!q('dialog.insp[open]', target), q('dialog.insp .err[role="alert"]', target), info.mock.calls.length]).toEqual([`#${next}`, next !== grid, null, 0]);
   });
 
   it('gates Train on train split, shows format tag/tab counts, refreshes on focus/visibilitychange, and handles vanished images & offline errors', async () => {

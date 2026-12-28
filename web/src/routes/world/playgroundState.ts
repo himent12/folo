@@ -183,13 +183,10 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
   });
 
   async function closeServerSession() {
-    const cur = session.peek();
-    if (!cur) return;
-    const api = sessionApi ?? hub.api;
-    session.set(null); sessionApi = null;
+    const cur = session.peek(); if (!cur) return;
+    const api = sessionApi ?? hub.api; session.set(null); sessionApi = null;
     try { await api.deleteWorldSession(cur.id); } catch { /* ignore */ }
   }
-
   function currentInit(allowEnvFallback = false): WorldSessionInit | null {
     if (initMode.peek() === 'dataset') {
       if (canSeedDataset.peek()) return { kind: 'dataset_frame', dataset_id: datasetId.peek(), episode_id: episodeId.peek(), frame: episodeFrame.peek() };
@@ -197,7 +194,6 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
     }
     return { kind: 'env_seed', env: envId.peek() || 'arena', seed: seed.peek() };
   }
-
   async function startSession(): Promise<void> {
     const rt = runTarget.peek(), m = model.peek(), init = (rt || m) ? currentInit(true) : null;
     if (!init) return;
@@ -218,8 +214,7 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
         session.set(created); sessionApi = api; browserInfo.set(null);
         frame.set({ url, rgba: null, realRgba: null, width: created.frame.width, height: created.frame.height }); stepCount.set(created.step);
       } else {
-        await closeServerSession();
-        if (stale()) return;
+        await closeServerSession(); if (stale()) return;
         browserInfo.set(null);
         await browser.load({ modelId: m!.id, download: (sig) => api.worldModelWeights(m!.id, sig), backend: mode, solver: solver.peek(), denoiseSteps: denoiseSteps.peek(), seed: seed.peek() });
         if (stale()) return;
@@ -228,23 +223,17 @@ export function createPlaygroundState(src: PlaygroundStateSources) {
       }
     } catch (e) { if (!stale()) error.set(e); } finally { if (!stale()) busy.set(false); }
   }
-
   effect(() => {
     const rt = runTarget.get(), id = rt ? `run:${rt.runId}:${rt.checkpoint}` : (model.get()?.id ? `model:${model.get()!.id}` : null), mode = rt ? 'server' : runOn.get();
-    if (!id) {
-      startedKey = null;
-      return untrack(() => { sessionSeq++; busy.set(false); cfRunning.set(false); browser.dispose(); browserInfo.set(null); clearRollout(); void closeServerSession(); });
-    }
+    if (!id) { startedKey = null; return untrack(() => { sessionSeq++; busy.set(false); cfRunning.set(false); browser.dispose(); browserInfo.set(null); clearRollout(); void closeServerSession(); }); }
     if (!(src.envsReady ? src.envsReady() : true) || !(src.datasetsReady ? src.datasetsReady() : true) || (rt && !(src.runsReady ? src.runsReady() : true))) return;
     const nextKey = `${id}::${mode}`;
     if (nextKey === startedKey) return;
     startedKey = nextKey; untrack(() => void startSession());
   });
-
   async function reset(): Promise<void> {
     if (busy.peek() || cfRunning.peek()) return;
-    const init = currentInit(false);
-    if (!init) return;
+    const init = currentInit(false); if (!init) return;
     const s = session.peek();
     if (runOn.peek() !== 'server' || !s) return startSession();
     const seq = sessionSeq, api = sessionApi ?? hub.api;

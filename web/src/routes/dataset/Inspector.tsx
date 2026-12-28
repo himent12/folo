@@ -23,6 +23,7 @@ import Kbd from '$lib/ui/Kbd';
 import { motion } from '$lib/ui/motion';
 import Spinner from '$lib/ui/Spinner';
 import { tooltip } from '$lib/ui/tooltip';
+import { useAnnounce } from '../routeUi';
 import { stem, swatchStyle } from './health';
 import type { ImagePager } from './ImageGrid';
 
@@ -136,19 +137,15 @@ export default function Inspector(props: {
 }) {
   const id = computed(() => props.imageId), viewport = signal<HTMLDivElement>(), vw = signal(0), vh = signal(0);
   const hovered = signal<number | null>(null), selected = signal<number | null>(null);
-  const showBoxes = signal(true), statusNote = signal(''), stepDir = signal(0);
+  const showBoxes = signal(true), stepDir = signal(0);
+  const { liveNote: statusNote, announce: rawAnnounce, clear: clearNote, isAlive } = useAnnounce();
   const status = new DialogStatus();
-  let dialog!: HTMLDialogElement, noteSeq = 0, unmounted = false, restore: (() => void) | null = null;
+  let dialog!: HTMLDialogElement, restore: (() => void) | null = null;
   let lastAnnouncedId: string | null = null, pendingIdx: number | null = null, stepToken = 0;
 
-  const announce = (message: string) => {
-    const seq = ++noteSeq;
-    if (statusNote.peek() === message) { statusNote.set(''); queueMicrotask(() => !unmounted && seq === noteSeq && id.peek() && statusNote.set(message)); }
-    else statusNote.set(message);
-  };
+  const announce = (message: string) => { if (id.peek()) rawAnnounce(message); };
   const toggleBoxes = () => {
-    const next = !showBoxes.peek();
-    showBoxes.set(next);
+    const next = !showBoxes.peek(); showBoxes.set(next);
     if (!next) hovered.set(null);
     announce(next ? 'Boxes shown.' : 'Boxes hidden.');
   };
@@ -167,7 +164,7 @@ export default function Inspector(props: {
   });
   effect(() => {
     const curId = id.get();
-    if (!curId) { lastAnnouncedId = null; noteSeq++; untrack(() => statusNote.set('')); return; }
+    if (!curId) { lastAnnouncedId = null; untrack(clearNote); return; }
     const cur = img.get(), pos = idx.get();
     if (!cur || pos < 0) return;
     if (lastAnnouncedId !== null && lastAnnouncedId !== cur.id) {
@@ -206,7 +203,7 @@ export default function Inspector(props: {
     }
     return () => { live = false; for (const im of pre) if (!im.complete) im.removeAttribute('src'); };
   });
-  onCleanup(() => { unmounted = true; clearPendingStep(); const r = restore; restore = null; if (dialog?.open) dialog.close(); r?.(); });
+  onCleanup(() => { clearPendingStep(); const r = restore; restore = null; if (dialog?.open) dialog.close(); r?.(); });
   effect(() => { void id.get(); void props.pager; void props.pager.revision; clearPendingStep(); });
 
   async function step(d: number) {
@@ -217,7 +214,7 @@ export default function Inspector(props: {
     if (j === idx.peek()) { pendingIdx = null; return; }
     try {
       const n = await pager.at(j);
-      if (unmounted || !dialog?.open || token !== stepToken || props.pager !== pager || pager.revision !== rev || id.peek() !== openId) return;
+      if (!isAlive() || !dialog?.open || token !== stepToken || props.pager !== pager || pager.revision !== rev || id.peek() !== openId) return;
       pendingIdx = null;
       if (n) props.onnavigate(n.id);
     } catch { if (token === stepToken) pendingIdx = null; }
@@ -278,12 +275,10 @@ export default function Inspector(props: {
       zoomAt(Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.002)), px, py, false);
     };
     const onStart = () => { animating = true; rectCache.clear(); }, onDone = () => { animating = false; rectCache.clear(); };
+    const animEvents = [['animationstart', onStart], ['animationend', onDone], ['animationcancel', onDone]] as const;
     v.addEventListener('wheel', onwheel, { passive: false });
-    for (const [ev, fn] of [['animationstart', onStart], ['animationend', onDone], ['animationcancel', onDone]] as const) dialog?.addEventListener(ev, fn);
-    return () => {
-      v.removeEventListener('wheel', onwheel);
-      for (const [ev, fn] of [['animationstart', onStart], ['animationend', onDone], ['animationcancel', onDone]] as const) dialog?.removeEventListener(ev, fn);
-    };
+    for (const [ev, fn] of animEvents) dialog?.addEventListener(ev, fn);
+    return () => { v.removeEventListener('wheel', onwheel); for (const [ev, fn] of animEvents) dialog?.removeEventListener(ev, fn); };
   });
 
   const pinchState = () => { const [a, b] = [...pointers.values()]; return a && b ? { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 } : null; };
@@ -369,7 +364,7 @@ export default function Inspector(props: {
     <dialog
       ref={(e) => (dialog = e)} tabindex={-1} class="insp" style={{ '--ar': img.get() ? im().width / im().height : undefined }}
       aria-label={img.get() ? `Image ${stem(im().file)}` : 'Image'}
-      onclose={() => { if (unmounted) return; clearPendingStep(); if (id.peek()) props.onclose(); const r = restore; restore = null; r?.(); }}
+      onclose={() => { if (!isAlive()) return; clearPendingStep(); if (id.peek()) props.onclose(); const r = restore; restore = null; r?.(); }}
       onkeydown={onkeydown}
     >
       <header>

@@ -34,7 +34,7 @@ import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import { tooltip } from '$lib/ui/tooltip';
 import { ranks, stale } from './bench/charts';
-import { BenchPageShell, ConfirmDialog, useBenchLive, useConfirmAction } from './bench/dialogForm';
+import { BenchPageShell, ConfirmDialog, useBenchLive, useBenchRouteActions } from './bench/dialogForm';
 import ImagesSection from './bench/entry/ImagesSection';
 import { AccuracySection, CalibrationSection, LocalizationSection, RobustnessSection, RunningPanel, ScoreSection, SelfLabelSection } from './bench/entry/Sections';
 import NewLoopDialog from './bench/NewLoopDialog';
@@ -76,23 +76,15 @@ function JumpNav(props: { sections: { id: string; label: string }[]; label: stri
 export default function BenchEntryPage() {
   const clock = tickingNow(), phone = usePhone();
   const id = useRouteParam(), entryId = computed(() => router.route.params.entryId ?? '');
-  const { live, entryLabel, isDuplicate, unsupported, auxResources } = useBenchLive(() => id.get());
-  const { catalog, agents, models, datasets, jobs } = auxResources();
-  const bench = computed(() => live.bench), entry = computed(() => live.entries.find((e) => e.id === entryId.get()));
-  const done = computed(() => entry.get()?.status === 'done');
+  const { live, entryLabel, isDuplicate, unsupported, auxResources } = useBenchLive(() => id.get()), { catalog, agents, models, datasets, jobs } = auxResources();
+  const bench = computed(() => live.bench), entry = computed(() => live.entries.find((e) => e.id === entryId.get())), done = computed(() => entry.get()?.status === 'done');
   const result = new Resource((s) => (done.get() ? hub.api.benchResult(id.get(), entryId.get(), s) : Promise.resolve(undefined)));
-
-  effect(() => {
-    const e = entry.get();
-    setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench.get()?.name ?? id.get(), path: `/benchmarks/${id.get()}` }, { label: e ? entryLabel(e) : entryId.get() });
-  });
+  effect(() => setCrumbs({ label: 'Benchmarks', path: '/benchmarks' }, { label: bench.get()?.name ?? id.get(), path: `/benchmarks/${id.get()}` }, { label: entry.get() ? entryLabel(entry.get()!) : entryId.get() }));
 
   const model = computed(() => { const e = entry.get(); return e?.contestant.kind === 'model' ? models.data?.find((m) => m.id === (e.contestant as ModelContestant).model_id) : undefined; });
   const rank = computed(() => {
-    const e = entry.get();
-    if (!e || !done.get()) return null;
-    const r = ranks(live.entries.filter((x) => !stale(x, bench.get()?.fingerprint ?? x.fingerprint))), at = r.get(e.id);
-    return at ? { at, of: r.size } : null;
+    const e = entry.get(), r = e && done.get() ? ranks(live.entries.filter((x) => !stale(x, bench.get()?.fingerprint ?? x.fingerprint))) : null, at = e ? r?.get(e.id) : undefined;
+    return at ? { at, of: r!.size } : null;
   });
   const ahead = computed(() => {
     const e = entry.get();
@@ -103,31 +95,16 @@ export default function BenchEntryPage() {
   const loop = computed(() => {
     const e = entry.get(), b = bench.get(), m = model.get();
     if (!e || !b || e.contestant.kind !== 'model') return null;
-    if (models.data && !m) return { why: 'Its model is no longer on this server, so it cannot teach.', start: () => {} };
-    if (!m) return { why: 'Loading models', start: () => {} };
+    if (!m) return { why: models.data ? 'Its model is no longer on this server, so it cannot teach.' : 'Loading models', start: () => {} };
     const el = teacherEligibility(m, b);
     return { why: el.ok ? null : `${el.why}, so it cannot teach on this benchmark.`, start: () => loopOpen.set(true) };
   });
-  function loopStarted(l: BenchLoop) {
-    live.putLoop(l, live.mark());
-    toast.success(`Loop ${l.name} started`, 'Its first student trains on this model’s labels.', { label: 'Open loop', run: () => router.go(`/benchmarks/${id.peek()}/loops/${l.id}`) });
-  }
+  const loopStarted = (l: BenchLoop) => (live.putLoop(l, live.mark()), toast.success(`Loop ${l.name} started`, 'Its first student trains on this model’s labels.', { label: 'Open loop', run: () => router.go(`/benchmarks/${id.peek()}/loops/${l.id}`) }));
 
-  const ctx = () => `${id.peek()}:${entryId.peek()}`;
-  const stopAct = useConfirmAction(false, ctx), removeAct = useConfirmAction(false, ctx);
-  effect(() => { void [id.get(), entryId.get(), hub.epoch]; stopAct.reset(); removeAct.reset(); });
-
-  const runAct = (act: typeof stopAct, errTitle: string, fn: (bid: string, e: BenchEntry) => Promise<(same: boolean, startPath: string) => void>) => {
-    const e = entry.peek();
-    if (e) void act.run({ errTitle, checkPath: true, isOpen: () => act.open.peek(), task: () => fn(id.peek(), e) });
-  };
-  const stop = () => runAct(stopAct, 'Could not stop the entry', async (bid, e) => {
-    const mark = live.mark(), stopped = await hub.api.stopBenchEntry(bid, e.id);
-    return (same) => { if (same) { live.putEntry(stopped, mark); stopAct.open.set(false); } };
-  });
+  const { stopAct, removeAct, runAct } = useBenchRouteActions(id, entryId, () => entry.peek());
+  const stop = () => runAct(stopAct, 'Could not stop the entry', async (bid, e) => { const mark = live.mark(), s = await hub.api.stopBenchEntry(bid, e.id); return (same) => same && (live.putEntry(s, mark), stopAct.open.set(false)); });
   const remove = () => runAct(removeAct, 'Could not delete the entry', async (bid, e) => {
-    const label = entryLabel(e);
-    await hub.api.deleteBenchEntry(bid, e.id);
+    const label = entryLabel(e); await hub.api.deleteBenchEntry(bid, e.id);
     return (same, startPath) => {
       if (same) { live.dropEntry(e.id); removeAct.open.set(false); }
       toast.success(`Deleted ${label}`, 'Its result is gone from the leaderboard. The model and its files were not touched.');
@@ -136,9 +113,8 @@ export default function BenchEntryPage() {
   });
 
   const menu = computed((): MenuItem[] => {
-    const e = entry.get();
+    const e = entry.get(), m = model.get();
     if (!e) return [];
-    const m = model.get();
     return [
       ...(m ? [{ label: 'Open model', icon: Box, href: href(`/models/${m.id}`) }] : []),
       { label: 'Copy entry id', icon: Copy, onclick: () => void copyText(e.id, 'entry id') },
@@ -147,10 +123,8 @@ export default function BenchEntryPage() {
     ];
   });
   pageCommands((): PageCommand[] => {
-    const e = entry.get();
-    if (!e) return [];
-    const l = loop.get();
-    return [
+    const e = entry.get(), l = loop.get();
+    return !e ? [] : [
       { id: 'bench-entry-board', label: 'Back to the leaderboard', icon: ArrowLeft, run: () => router.go(`/benchmarks/${id.peek()}`) },
       ...(l && !l.why ? [{ id: 'bench-entry-loop', label: `Start a loop with ${entryLabel(e)} as teacher`, icon: RotateCcw, run: l.start }] : []),
       ...(isEntryActive(e) && e.status !== 'stopping' ? [{ id: 'bench-entry-stop', label: `Stop entry ${entryLabel(e)}`, icon: Square, run: () => stopAct.open.set(true) }] : []),
@@ -160,18 +134,12 @@ export default function BenchEntryPage() {
   const en = () => entry.get()!, b = () => bench.get()!, r = () => result.data!;
   const facts = computed(() => (entry.get() && bench.get() ? coverageFacts(entry.get()!, bench.get()!) : []));
   const cost = computed(() => (entry.get() ? costFacts(entry.get()!) : null));
-
   const who = (e: () => BenchEntry) => {
     const c = () => e().contestant, mc = () => c() as ModelContestant, ac = () => c() as AgentContestant;
     return (
       <>
         {c().kind === 'model' ? (
-          <>
-            {model.get() ? <Ident value={mc().arch} href={href(`/models/${model.get()!.id}`)} title={`Open ${model.get()!.name}`} /> : <span title={models.data ? 'The model is no longer on this server' : undefined}><Ident value={mc().arch} /></span>}
-            <span class="num">{num(mc().params / 1e6, 2)}M params</span>
-            <span class="num">{mc().imgsz} px</span>
-            {models.data && !model.get() ? <span>model deleted since</span> : null}
-          </>
+          <>{model.get() ? <Ident value={mc().arch} href={href(`/models/${model.get()!.id}`)} title={`Open ${model.get()!.name}`} /> : <span title={models.data ? 'The model is no longer on this server' : undefined}><Ident value={mc().arch} /></span>}<span class="num">{num(mc().params / 1e6, 2)}M params</span><span class="num">{mc().imgsz} px</span>{models.data && !model.get() ? <span>model deleted since</span> : null}</>
         ) : c().kind === 'agent' ? (
           <><span>{AGENT_NAME[ac().agent]}</span><span>{modelLabel(ac().model, agents.data?.find((a) => a.id === ac().agent))}</span><span>{ac().effort} effort</span></>
         ) : <><span>External</span>{e().scored ? <span>with confidences</span> : null}</>}
@@ -312,7 +280,6 @@ css`
   .none { display: grid; justify-items: start; gap: var(--space-2); }
   .n-title { font-weight: var(--weight-medium); }
   .n-why { color: var(--text-secondary); max-inline-size: var(--measure-dialog); }
-  .sk-head { display: grid; gap: var(--space-2); }
   .sk-jump { display: flex; align-items: center; gap: var(--space-5); height: 44px; border-bottom: 1px solid var(--line-subtle); }
   .sk-panel { border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); }
   .sk-title { display: flex; align-items: center; height: 40px; padding: 0 var(--space-4); }

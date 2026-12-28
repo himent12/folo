@@ -19,8 +19,7 @@ import { boxIoU } from './signals';
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 function makeStubTracker(): Tracker {
-  let nextId = 1, frameId = 0;
-  let prev: { id: number; box: FoloTrackInputBox; hits: number }[] = [];
+  let nextId = 1, frameId = 0, prev: { id: number; box: FoloTrackInputBox; hits: number }[] = [];
   const tracker: Tracker = {
     update(boxes) {
       frameId++;
@@ -32,11 +31,8 @@ function makeStubTracker(): Tracker {
           const overlap = boxIoU(prev[i]!.box, b);
           if (overlap >= bestIou) { bestIou = overlap; bestIdx = i; }
         }
-        if (bestIdx >= 0) {
-          usedPrev.add(bestIdx);
-          return { ...b, name: b.name ?? `cls_${b.class}`, track_id: prev[bestIdx]!.id, age: 1, hits: prev[bestIdx]!.hits + 1, state: 'tracked' as const };
-        }
-        return { ...b, name: b.name ?? `cls_${b.class}`, track_id: nextId++, age: 1, hits: 1, state: 'tracked' as const };
+        const hit = bestIdx >= 0 ? (usedPrev.add(bestIdx), prev[bestIdx]!) : null;
+        return { ...b, name: b.name ?? `cls_${b.class}`, track_id: hit ? hit.id : nextId++, age: 1, hits: hit ? hit.hits + 1 : 1, state: 'tracked' as const };
       });
       prev = out.map((o) => ({ id: o.track_id, box: o, hits: o.hits }));
       return out;
@@ -377,17 +373,11 @@ describe('video handoff end-to-end against MockApi', () => {
     const api = new MockApi('normal', 0), job = await api.createLabelJob({ name: 'mock-parity', classes: ['player'] });
     const makeBmp = (seed: number) => {
       const rgba = new Uint8ClampedArray(32 * 24 * 4);
-      for (let i = 0; i < 32 * 24; i++) {
-        rgba[i * 4] = (i * 7 + seed * 41) & 0xff; rgba[i * 4 + 1] = (i * 13 + seed * 19) & 0xff;
-        rgba[i * 4 + 2] = (i * 29 + seed * 53) & 0xff; rgba[i * 4 + 3] = 255;
-      }
+      for (let i = 0; i < 32 * 24; i++) { rgba[i * 4] = (i * 7 + seed * 41) & 0xff; rgba[i * 4 + 1] = (i * 13 + seed * 19) & 0xff; rgba[i * 4 + 2] = (i * 29 + seed * 53) & 0xff; rgba[i * 4 + 3] = 255; }
       return encodeRgbaToBmp24(rgba, 32, 24);
     };
-    const added = await api.addLabelImages(job.id, [
-      new File([makeBmp(1)], 't0.bmp', { type: 'image/bmp' }), new File([makeBmp(2)], 't100.bmp', { type: 'image/bmp' }),
-      new File([makeBmp(3)], 'v105.bmp', { type: 'image/bmp' }), new File([makeBmp(4)], 'utest.bmp', { type: 'image/bmp' }),
-      new File([makeBmp(5)], 'utrain.bmp', { type: 'image/bmp' }),
-    ], undefined, [
+    const bmpFile = (seed: number | Blob, name: string) => new File([typeof seed === 'number' ? makeBmp(seed) : seed], name, { type: 'image/bmp' });
+    const added = await api.addLabelImages(job.id, [bmpFile(1, 't0.bmp'), bmpFile(2, 't100.bmp'), bmpFile(3, 'v105.bmp'), bmpFile(4, 'utest.bmp'), bmpFile(5, 'utrain.bmp')], undefined, [
       { file: 't0.bmp', boxes: [], provenance: { clip: 'clip_a.mp4', timestamp_ms: 0, split_hint: 'train' } },
       { file: 't100.bmp', boxes: [], provenance: { clip: 'clip_a.mp4', timestamp_ms: 100_000, split_hint: 'train' } },
       { file: 'v105.bmp', boxes: [], provenance: { clip: 'clip_a.mp4', timestamp_ms: 105_000, split_hint: 'val' } },
@@ -404,24 +394,19 @@ describe('video handoff end-to-end against MockApi', () => {
     await expect(api.createLabelDataset(job.id, { reviewed_only: true, split_strategy: 'temporal_blocks', test_clips: ['clip_u.mp4', 'typo.mp4'] })).rejects.toMatchObject({ status: 400, code: 'invalid_dataset' });
 
     const plainJob = await api.createLabelJob({ name: 'plain-imgs', classes: ['player'] });
-    for (const im of (await api.addLabelImages(plainJob.id, [new File([makeBmp(10)], 'a.bmp', { type: 'image/bmp' }), new File([makeBmp(11)], 'b.bmp', { type: 'image/bmp' })])).added) {
-      await api.updateLabelImage(plainJob.id, im.id, []);
-    }
+    for (const im of (await api.addLabelImages(plainJob.id, [bmpFile(10, 'a.bmp'), bmpFile(11, 'b.bmp')])).added) await api.updateLabelImage(plainJob.id, im.id, []);
     const plainPrev = await api.previewLabelDataset(plainJob.id, { val_fraction: 0.5 });
     expect([plainPrev.train_clips, plainPrev.val_clips, plainPrev.test_clips]).toEqual([undefined, undefined, undefined]);
 
     const atomicJob = await api.createLabelJob({ name: 'atomic-chunk', classes: ['player'] });
-    await expect(api.addLabelImages(atomicJob.id, [new File([makeBmp(20)], 'ok.bmp', { type: 'image/bmp' }), new File([makeBmp(21)], 'bad.bmp', { type: 'image/bmp' })], undefined, [
+    await expect(api.addLabelImages(atomicJob.id, [bmpFile(20, 'ok.bmp'), bmpFile(21, 'bad.bmp')], undefined, [
       { file: 'ok.bmp', boxes: [{ class: 0, x1: 2, y1: 2, x2: 10, y2: 10 }] },
       { file: 'bad.bmp', boxes: [{ class: 9, x1: 2, y1: 2, x2: 10, y2: 10 }] },
     ])).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
     expect((await api.labelJob(atomicJob.id)).counts.images).toBe(0);
 
     const dupBytes = makeBmp(33);
-    const [u1, u2] = await Promise.all([
-      api.addLabelImages(atomicJob.id, [new File([dupBytes], 'race1.bmp', { type: 'image/bmp' })]),
-      api.addLabelImages(atomicJob.id, [new File([dupBytes], 'race2.bmp', { type: 'image/bmp' })]),
-    ]);
+    const [u1, u2] = await Promise.all([api.addLabelImages(atomicJob.id, [bmpFile(dupBytes, 'race1.bmp')]), api.addLabelImages(atomicJob.id, [bmpFile(dupBytes, 'race2.bmp')])]);
     expect([u1.added.length + u2.added.length, u1.skipped.length + u2.skipped.length, (await api.labelJob(atomicJob.id)).counts.images]).toEqual([1, 1, 1]);
   });
 });

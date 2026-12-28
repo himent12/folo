@@ -1,13 +1,13 @@
 /** Native modal `<dialog>` with backdrop dismiss, focus return, dialog status region, and phone bottom-sheet drag. */
 import X from '$icons/x';
-import { bindable, createUniqueId, css, defaults, effect, MediaQuery, onCleanup, signal, untrack } from 'fw';
-import { media } from '$lib/design/tokens';
+import { bindable, createUniqueId, css, defaults, effect, onCleanup, signal, untrack } from 'fw';
 import { backdropClose } from './backdrop';
 import Button, { type ButtonProps } from './Button';
 import DialogStatusRegion from './DialogStatus';
 import { DialogStatus, provideStatus } from './feedback';
 import { rememberFocus } from './focus';
 import Gate from './Gate';
+import { usePhone } from './internal';
 import { sheetDrag } from './sheetDrag';
 import SheetHandle from './SheetHandle';
 
@@ -21,23 +21,45 @@ export function DialogFooter(props: {
       {props.left ? props.left() : props.why ? <p class="why" data-gate-why>{props.why}</p> : null}
       <Button variant="ghost" disabled={props.cancelDisabled} onclick={props.onCancel}>{props.cancelLabel ?? 'Cancel'}</Button>
       {props.submitLabel ? (
-        <Gate reason={props.reason ?? null}>
-          {(why) => (
-            <Button variant="primary" type={props.form ? 'submit' : 'button'} form={props.form} icon={props.icon} loading={props.busy} disabled={!!why()} aria-describedby={why()} onclick={props.onSubmit}>
-              {props.submitLabel}
-            </Button>
-          )}
-        </Gate>
+        <Gate reason={props.reason ?? null}>{(why) => (
+          <Button variant="primary" type={props.form ? 'submit' : 'button'} form={props.form} icon={props.icon} loading={props.busy} disabled={!!why()} aria-describedby={why()} onclick={props.onSubmit}>{props.submitLabel}</Button>
+        )}</Gate>
       ) : null}
     </>
   );
 }
 
+/** Small destructive confirmation dialog with optional busy-close guard and gate reason. */
+export function ConfirmDialog(props: {
+  open: boolean; busy: boolean; title: string; description?: string; status: DialogStatus;
+  cancelLabel?: string; confirmLabel: string; icon?: ButtonProps['icon'];
+  reason?: string | null; confirmDisabled?: boolean; cancelSafe?: boolean; guardClose?: boolean;
+  onClose: () => void; onConfirm: () => void; children?: JSX.Element;
+}) {
+  const locked = () => props.guardClose !== false && props.busy;
+  const footer = () => (
+    <>
+      {props.reason ? <p class="why" data-gate-why>{props.reason}</p> : null}
+      <Button data-safe={props.cancelSafe ? '' : undefined} disabled={locked()} onclick={() => !locked() && props.onClose()}>{props.cancelLabel ?? 'Cancel'}</Button>
+      {props.reason !== undefined ? (
+        <Gate reason={props.reason}>{(why) => <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!why() || !!props.confirmDisabled} aria-describedby={why()} onclick={props.onConfirm}>{props.confirmLabel}</Button>}</Gate>
+      ) : <Button variant="destructive" icon={props.icon} loading={props.busy} disabled={!!props.confirmDisabled} onclick={props.onConfirm}>{props.confirmLabel}</Button>}
+    </>
+  );
+  return props.children ? (
+    <Dialog open={props.open} onclose={props.onClose} onbeforeclose={() => !locked()} size="sm" title={props.title} description={props.description} status={props.status} footer={footer}>{props.children}</Dialog>
+  ) : (
+    <Dialog open={props.open} onclose={props.onClose} onbeforeclose={() => !locked()} size="sm" title={props.title} description={props.description} status={props.status} footer={footer} />
+  );
+}
+
+/** Props for the modal `Dialog` component. */
 export interface DialogProps { focusableBody?: boolean; open?: boolean; title: string; description?: string; children?: JSX.Element; footer?: JSX.Element; size?: 'sm' | 'md' | 'lg'; onclose?: () => void; onbeforeclose?: () => boolean; status?: DialogStatus; class?: string; }
 
+/** Native modal `<dialog>` with backdrop dismiss, focus return, status region, and phone bottom-sheet drag. */
 export default function Dialog(props: DialogProps) {
   const p = defaults(props, { size: 'md', class: '' }), open = bindable(props, 'open', false);
-  const status = props.status ?? new DialogStatus(), uid = createUniqueId(), sheet = new MediaQuery(media.phone, false);
+  const status = props.status ?? new DialogStatus(), uid = createUniqueId(), sheet = usePhone();
   provideStatus(status);
   let el!: HTMLDialogElement, restore: (() => void) | null = null, alive = true, shown = false;
   const closedTick = signal(0);

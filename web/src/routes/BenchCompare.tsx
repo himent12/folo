@@ -103,23 +103,16 @@ export default function BenchCompare() {
     });
   }
 
+  const [copy, dl] = [() => void copyComparisonMarkdown(), (fmt: 'csv' | 'json') => { const msg = exportReady.peek() && runCompareDownload(fmt, exportCtx()); if (msg) announce(msg); }];
   const exportCtx = () => ({
     bench: bench(), shown: shown.peek(), rows: rows.peek(), old: old.peek(), best, caveats: caveats.peek(),
     results: res.peek(), conditions: condRows.peek().map((r) => ({ key: r.key, name: nameOf(r.key), values: r.values })), labelOf,
   });
-  function exportComparison(format: 'csv' | 'json') {
-    if (!exportReady.peek()) return;
-    const msg = runCompareDownload(format, exportCtx());
-    if (msg) announce(msg);
-  }
   async function copyComparisonMarkdown() {
-    if (!exportReady.peek()) return;
-    const msg = await runCompareCopyMarkdown(exportCtx());
-    if (!msg || !isAlive()) return;
-    markCopiedMd();
-    announce(msg);
+    const msg = exportReady.peek() ? await runCompareCopyMarkdown(exportCtx()) : null;
+    if (msg && isAlive()) (markCopiedMd(), announce(msg));
   }
-  const exportItems: MenuItem[] = [{ label: 'Copy Markdown', icon: Copy, onclick: () => void copyComparisonMarkdown() }, ...exportMenuItems(Download, exportComparison)];
+  const exportItems: MenuItem[] = [{ label: 'Copy Markdown', icon: Copy, onclick: copy }, ...exportMenuItems(Download, dl)];
 
   pageKeys((k) => {
     if (document.querySelector('[aria-expanded="true"][aria-haspopup], [role="menu"]')) return false;
@@ -223,7 +216,7 @@ export default function BenchCompare() {
               <>
                 {dropped.get().length ? <div class="missing-note" data-missing-entries><span>{dropped.get().length === 1 ? 'Omitted unavailable entry from this comparison: ' : `Omitted ${dropped.get().length} unavailable entries from this comparison: `}<For each={dropped.get()} key={(eid) => eid}>{(eid, i) => <>{i() > 0 ? ', ' : null}<Ident value={eid()} /></>}</For>{` (not on ${bench()!.name} or not finished).`}</span>{' '}<Button size="sm" variant="ghost" onclick={dismissMissing}>Dismiss</Button></div> : null}
                 {caveats.get().length ? <Callout tone="neutral" icon={Scale} title="Not like for like" role="note"><ul class="cav"><Index each={caveats.get()}>{(c) => <li>{c().text}</li>}</Index></ul></Callout> : null}{' '}
-                <SideBySide benchId={bench()?.id} shown={shown.get()} rows={rows.get()} old={old.get()} labelOf={labelOf} best={best} makeBaseline={setBaseline} keyMark={key} color={color} onCopyMarkdown={() => void copyComparisonMarkdown()} onDownloadCsv={() => exportComparison('csv')} copiedMd={copiedMd.get()} exportDisabled={!exportReady.get()} />{' '}
+                <SideBySide benchId={bench()?.id} shown={shown.get()} rows={rows.get()} old={old.get()} labelOf={labelOf} best={best} makeBaseline={setBaseline} keyMark={key} color={color} onCopyMarkdown={copy} onDownloadCsv={() => dl('csv')} copiedMd={copiedMd.get()} exportDisabled={!exportReady.get()} />{' '}
                 <Panel id="comparison-intervals" title="mAP50-95 with 95% intervals" meta="unchanged images">
                   {ivDomain.get() ? (
                     <>

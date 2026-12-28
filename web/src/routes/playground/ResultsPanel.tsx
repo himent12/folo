@@ -7,7 +7,9 @@ import EyeOff from '$icons/eye-off';
 import { bindable, computed, css, defaults, Dynamic, effect, For, onCleanup, signal, type Signal } from 'fw';
 import type { Prediction } from '$lib/api/types';
 import { classColor } from '$lib/design/tokens';
+import { scheduleBlobRevoke } from '$lib/tableExport';
 import Button from '$lib/ui/Button';
+import { observeResize, offAll, on } from '$lib/ui/internal';
 import Panel from '$lib/ui/Panel';
 import Tabs from '$lib/ui/Tabs';
 import { toast } from '$lib/ui/toast';
@@ -70,20 +72,15 @@ function syncEdges(node: HTMLElement) {
 export function JsonView(props: { value: unknown; label?: string; filename?: string }) {
   const p = defaults(props, { label: 'JSON', filename: 'prediction.json' });
   const lines = computed(() => jsonLines(jsonTokens(p.value)));
-  const { flag: copied, trigger: markCopied } = useTimedFlag(1600);
+  const { flag: copied, trigger: markCopied, isAlive } = useTimedFlag(1600);
   const preEl = signal<HTMLPreElement | undefined>(undefined), codeEl = signal<HTMLElement | undefined>(undefined);
-  let alive = true;
-  onCleanup(() => { alive = false; });
 
   effect(() => {
     const node = preEl.get();
     if (!node) return;
     const update = () => syncEdges(node);
     update();
-    node.addEventListener('scroll', update, { passive: true });
-    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
-    ro?.observe(node);
-    return () => { node.removeEventListener('scroll', update); ro?.disconnect(); };
+    return offAll([on(node, 'scroll', update, { passive: true }), observeResize(node, update)]);
   });
 
   effect(() => {
@@ -106,16 +103,15 @@ export function JsonView(props: { value: unknown; label?: string; filename?: str
   });
 
   async function copy() {
-    try { await navigator.clipboard.writeText(jsonText(p.value)); if (alive) markCopied(); }
-    catch { if (alive) toast.info('Copy failed', 'Your browser blocked clipboard access.'); }
+    try { await navigator.clipboard.writeText(jsonText(p.value)); if (isAlive()) markCopied(); }
+    catch { if (isAlive()) toast.info('Copy failed', 'Your browser blocked clipboard access.'); }
   }
   function download() {
     let url: string | undefined, a: HTMLAnchorElement | undefined;
     try {
       url = URL.createObjectURL(new Blob([jsonText(p.value)], { type: 'application/json' }));
       a = Object.assign(document.createElement('a'), { href: url, download: p.filename }); a.style.display = 'none';
-      document.body.appendChild(a); a.click();
-      const revoke = url; setTimeout(() => URL.revokeObjectURL(revoke), 1000);
+      document.body.appendChild(a); a.click(); scheduleBlobRevoke(url, 1000);
     } catch { if (url) URL.revokeObjectURL(url); toast.info('Download failed', 'Your browser blocked the file download.'); }
     finally { a?.remove(); }
   }

@@ -17,8 +17,8 @@ import StatusBadge from '$lib/ui/StatusBadge';
 import { toast } from '$lib/ui/toast';
 import { WorldCaps, WorldTableEmpty } from './HorizonTable';
 import NewWorldRunDialog from './NewWorldRunDialog';
-import WorldRunDetail, { type ResolvedWorldSample, type WorldPlaygroundTarget } from './WorldRunDetail';
-import { autoSelectFirst, formatPsnr, formatWorldSize, removeWorldItem, rowSelectKey } from './worldCanvas';
+import WorldRunDetail, { type ResolvedWorldSample } from './WorldRunDetail';
+import { autoSelectFirst, formatPsnr, formatWorldSize, openWorldRunPlayground, removeWorldItem, rowSelectKey, type WorldPlaygroundTarget } from './worldCanvas';
 
 interface RunsTabProps {
   createOpen?: boolean; setupAction?: JSX.Element; runs: WorldRun[]; datasets: WorldDataset[]; models: WorldModel[];
@@ -143,11 +143,6 @@ export default function RunsTab(props: RunsTabProps) {
 
   const activeRun = computed(() => liveRun.get() ?? props.runs.find((r) => r.id === selectedId.get()) ?? null);
 
-  function openRunInPlayground(r: WorldRun) {
-    if (r.has_best || r.has_checkpoint) props.onOpenPlayground({ kind: 'run', runId: r.id, checkpoint: r.has_best ? 'best' : 'last' });
-    else if (r.model_id) props.onOpenPlayground({ kind: 'model', modelId: r.model_id });
-  }
-
   async function stopRun(r: WorldRun) {
     try { await hub.api.stopWorldRun(r.id); props.onRefresh(); toast.info(`Stopped world run ${r.name}.`); }
     catch (err) { toast.error(err, 'Could not stop run'); }
@@ -158,35 +153,27 @@ export default function RunsTab(props: RunsTabProps) {
 
   return (
     <div class="world-runs" data-world-tab="runs">
-      <Panel title="Training runs" meta={!props.datasets.length && !props.loading ? 'Add a dataset first' : undefined} pad="none" actions={() => (
-        <Button variant="primary" size="sm" icon={Plus} disabled={props.datasets.length === 0} onclick={() => createOpen.set(true)}>New world run</Button>
-      )}>
+      <Panel title="Training runs" meta={!props.datasets.length && !props.loading ? 'Add a dataset first' : undefined} pad="none" actions={() => <Button variant="primary" size="sm" icon={Plus} disabled={props.datasets.length === 0} onclick={() => createOpen.set(true)}>New world run</Button>}>
         <div>
           <table class="table" aria-label="World training runs">
             {props.runs.length > 0 ? (
-              <thead>
-                <tr>
-                  <th>Name</th><th class="hide-sm" style:width="92px">Status</th><th class="hide-md" style:width="180px">Architecture</th>
-                  <th class="hide-md" style:width="124px">Dataset</th><th class="r hide-sm" style:width="88px">Epoch</th>
-                  <th class="r hide-sm" style:width="98px">Best PSNR</th><th class="r hide-lg" style:width="84px">ACS</th>
-                  <th class="hide-lg" style:width="156px">Device</th><th class="r" style:width="76px">Actions</th>
-                </tr>
-              </thead>
+              <thead><tr>
+                <th>Name</th><th class="hide-sm" style:width="92px">Status</th><th class="hide-md" style:width="180px">Architecture</th>
+                <th class="hide-md" style:width="124px">Dataset</th><th class="r hide-sm" style:width="88px">Epoch</th>
+                <th class="r hide-sm" style:width="98px">Best PSNR</th><th class="r hide-lg" style:width="84px">ACS</th>
+                <th class="hide-lg" style:width="156px">Device</th><th class="r" style:width="76px">Actions</th>
+              </tr></thead>
             ) : null}
             <tbody>
               {!props.runs.length ? (
-                <WorldTableEmpty cols={9} error={props.error} loading={props.loading} errorTitle="Could not load world runs"
-                  loadingText="Loading runs…" onRefresh={props.onRefresh} icon={Activity} emptyTitle="No world runs yet"
-                  emptyDescription={props.datasets.length ? 'Start training to follow loss, validation metrics and predicted frames.' : 'Generate an episode dataset in Datasets before starting a run.'}
-                  actions={props.setupAction} />
+                <WorldTableEmpty cols={9} error={props.error} loading={props.loading} errorTitle="Could not load world runs" loadingText="Loading runs…" onRefresh={props.onRefresh} icon={Activity} emptyTitle="No world runs yet"
+                  emptyDescription={props.datasets.length ? 'Start training to follow loss, validation metrics and predicted frames.' : 'Generate an episode dataset in Datasets before starting a run.'} actions={props.setupAction} />
               ) : (
                 <For each={props.runs} key={(r) => r.id}>
                   {(r) => {
-                    const playable = () => Boolean(r().has_best || r().has_checkpoint || r().model_id);
-                    const isCloud = () => Boolean(r().cloud || r().config.compute);
+                    const playable = () => Boolean(r().has_best || r().has_checkpoint || r().model_id), isCloud = () => Boolean(r().cloud || r().config.compute);
                     return (
-                      <tr class="link" class:on={selectedId.get() === r().id} tabindex={0} aria-selected={selectedId.get() === r().id}
-                        onclick={() => selectedId.set(r().id)} onkeydown={(e) => rowSelectKey(e, () => selectedId.set(r().id))}>
+                      <tr class="link" class:on={selectedId.get() === r().id} tabindex={0} aria-selected={selectedId.get() === r().id} onclick={() => selectedId.set(r().id)} onkeydown={(e) => rowSelectKey(e, () => selectedId.set(r().id))}>
                         <td>
                           <div class="name-cell">
                             <span class="name">{r().name}</span>
@@ -198,9 +185,7 @@ export default function RunsTab(props: RunsTabProps) {
                           </div>
                         </td>
                         <td class="hide-sm"><StatusBadge plain run={r()} /></td>
-                        <td class="hide-md">
-                          <span class="arch-size"><Ident value={r().config.arch} /><span class="num muted">{formatWorldSize(r().config.width, r().config.height, r().config.imgsz)}</span></span>
-                        </td>
+                        <td class="hide-md"><span class="arch-size"><Ident value={r().config.arch} /><span class="num muted">{formatWorldSize(r().config.width, r().config.height, r().config.imgsz)}</span></span></td>
                         <td class="hide-md muted wrap">{r().dataset_name ?? r().config.dataset_id}</td>
                         <td class="r num hide-sm">{`${r().epoch} / ${r().epochs}`}</td>
                         <td class="r num hide-sm">{formatPsnr(r().best?.val_psnr_1step)}</td>
@@ -208,7 +193,7 @@ export default function RunsTab(props: RunsTabProps) {
                         <td class="hide-lg muted wrap">{deviceName(r().device)}</td>
                         <td class="r" onclick={(e) => e.stopPropagation()}>
                           <div class="row-acts">
-                            {playable() ? <Button size="sm" variant="ghost" icon={Play} aria-label={`Test ${r().name} in Playground`} title="Test in Playground" onclick={() => openRunInPlayground(r())} /> : null}
+                            {playable() ? <Button size="sm" variant="ghost" icon={Play} aria-label={`Test ${r().name} in Playground`} title="Test in Playground" onclick={() => openWorldRunPlayground(r(), props.onOpenPlayground)} /> : null}
                             {ACTIVE_STATUS.has(r().status)
                               ? <Button size="sm" variant="ghost" icon={CircleStop} aria-label={`Stop ${r().name}`} onclick={() => void stopRun(r())} />
                               : <Button size="sm" variant="ghost" icon={Trash2} aria-label={`Delete ${r().name}`} onclick={() => void removeRun(r())} />}
@@ -223,12 +208,7 @@ export default function RunsTab(props: RunsTabProps) {
           </table>
         </div>
       </Panel>
-
-      {activeRun.get() ? (
-        <WorldRunDetail run={activeRun.get()!} steps={steps.get()} epochs={epochs.get()} samples={samples.get()} error={detailErr.get()}
-          onRetry={() => retryActiveRun?.()} onOpenPlayground={props.onOpenPlayground} />
-      ) : null}
-
+      {activeRun.get() ? <WorldRunDetail run={activeRun.get()!} steps={steps.get()} epochs={epochs.get()} samples={samples.get()} error={detailErr.get()} onRetry={() => retryActiveRun?.()} onOpenPlayground={props.onOpenPlayground} /> : null}
       <NewWorldRunDialog open={createOpen.get()} onOpenChange={(next) => createOpen.set(next)} datasets={props.datasets} models={props.models} system={props.system}
         onCreated={(created) => { liveRun.set(created); selectedId.set(created.id); props.onRefresh(); toast.success(`Started world run ${created.name}.`); }} />
     </div>

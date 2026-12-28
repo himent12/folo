@@ -76,28 +76,15 @@ export default function XYChart(props: XYChartProps) {
   const spoken = signal('');
   const inPlot = (px: number) => px >= m.peek().left - 8 && px <= width.peek() - m.peek().right + 8;
   const ptr = usePlotPointer({
-    size: () => ({ w: width.peek(), h: p.height }),
-    pinnedPx: () => (cursor.peek() !== null ? x.peek()(cursor.peek()!) : null),
-    onBeforePointer: () => spoken.set(''),
-    onClear: () => { spoken.set(''); cursor.set(null); },
-    onPin(px) {
-      if (!inPlot(px)) return false;
-      const next = nearestStop(px);
-      if (next === null) return false;
-      cursor.set(next); readingHint.clearTap();
-      return true;
-    },
+    size: () => ({ w: width.peek(), h: p.height }), pinnedPx: () => (cursor.peek() !== null ? x.peek()(cursor.peek()!) : null),
+    onBeforePointer: () => spoken.set(''), onClear: () => (spoken.set(''), cursor.set(null)),
+    onPin(px) { const next = inPlot(px) ? nearestStop(px) : null; if (next === null) return false; cursor.set(next); readingHint.clearTap(); return true; },
     onMove: (px, py) => cursor.set(inPlot(px) && py >= 0 && py <= p.height ? nearestStop(px) : null),
     onLeave: () => cursor.set(null),
   });
   const readingHint = useReadingHint(ptr.svgEl, () => hasStops.get(), () => cursor.get() !== null);
-
   effect(() => { void width.get(); void p.height; void readoutH.get(); ptr.rectCache.clear(); });
-  effect(() => {
-    const c = cursor.get();
-    if (c === null) (spoken.set(''), ptr.pinned.set(false));
-    else if (!stops.get().includes(c)) (spoken.set(''), ptr.pinned.set(false), cursor.set(null));
-  });
+  effect(() => { const c = cursor.get(); if (c === null || !stops.get().includes(c)) (spoken.set(''), ptr.pinned.set(false), c !== null && cursor.set(null)); });
 
   function onkeydown(e: KeyboardEvent) {
     const st = stops.peek(), c = cursor.peek(), idx = c === null ? -1 : st.indexOf(c);
@@ -234,11 +221,7 @@ css`
   svg { display: block; overflow: visible; touch-action: pan-y; user-select: none; }
   .grid line { stroke: var(--chart-grid); stroke-width: 1; shape-rendering: crispEdges; }
   .axis, .strip-base { stroke: var(--chart-axis); shape-rendering: crispEdges; }
-  .ticks text, .tick-t {
-    fill: var(--chart-label);
-    font-size: var(--type-xs-size); /* small: chart tick */
-    font-variant-numeric: tabular-nums;
-  }
+  .ticks text, .tick-t { fill: var(--chart-label); font-size: var(--type-xs-size); /* small: chart tick */ font-variant-numeric: tabular-nums; }
   .ticks .axis-name { fill: var(--text-tertiary); font-size: var(--type-sm-size); }
   .band { fill: var(--bg-active); }
   .band-label, .ref-label { fill: var(--text-tertiary); font-size: var(--type-sm-size); paint-order: stroke; stroke: var(--bg-panel); stroke-width: 3px; }

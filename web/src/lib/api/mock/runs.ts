@@ -127,10 +127,8 @@ export function bestOf(p: RunProfile, epochsDone: number): Run['best'] {
 }
 
 export function toRun(p: RunProfile, now: number): Run {
-  const { done, status, finishedAt } = progressAt(p, now);
+  const { done, status, finishedAt } = progressAt(p, now), epochsDone = Math.floor(done), running = status === 'running';
   const started = p.startedAt === null || (p.cloud && now < p.startedAt) ? null : loopStart(p, now);
-  const epochsDone = Math.floor(done);
-  const running = status === 'running';
   return {
     id: p.id, name: p.name, status, config: p.config, created: iso(p.createdAt), started: isoOrNull(started), finished: isoOrNull(finishedAt),
     epoch: status === 'queued' ? 0 : Math.min(p.config.epochs, running ? epochsDone + 1 : epochsDone),
@@ -147,8 +145,7 @@ export function toRun(p: RunProfile, now: number): Run {
 export function history(p: RunProfile, now: number, stride = 4): { steps: Step[]; epochs: Epoch[] } {
   const { done } = progressAt(p, now);
   if (done <= 0) return { steps: [], epochs: [] };
-  const [lastStep, every] = [Math.floor(done * p.stepsPerEpoch), Math.max(1, Math.floor(stride))];
-  const steps: Step[] = [];
+  const [lastStep, every, steps] = [Math.floor(done * p.stepsPerEpoch), Math.max(1, Math.floor(stride)), [] as Step[]];
   for (let s = 0; s <= lastStep; s += every) steps.push(stepAt(p, s));
   if (lastStep % every !== 0) steps.push(stepAt(p, lastStep));
   return { steps, epochs: Array.from({ length: Math.floor(done) }, (_, e) => epochAt(p, e)) };
@@ -164,9 +161,7 @@ export function resolveTrain(c: TrainConfig, _images: number, _classes: number, 
   const [nbs, acc, isV2] = [64, accumulate(c.batch), typeof c.arch === 'string' && c.arch.startsWith('folo2-')];
   const kind: ResolvedTrain['optimizer'] = c.optimizer === 'auto' ? 'musgd' : c.optimizer;
   const lr0 = c.optimizer === 'auto' ? (isV2 && !c.weights ? 0.012 : 0.01) : c.lr0;
-  const baseWd = isV2 && kind !== 'adamw' ? 0.004 : 0.0005;
-  const momentum = 0.937;
-  const window = 0.25 * c.epochs * stepsPerEpoch;
+  const baseWd = isV2 && kind !== 'adamw' ? 0.004 : 0.0005, momentum = 0.937, window = 0.25 * c.epochs * stepsPerEpoch;
   const [emaDecay, emaTau] = !c.weights || window >= 10_000 ? [0.9999, 2000] : [1 - 1 / Math.max(window, 1), Math.max(Math.max(window, 1) / 5, 1)];
   return {
     optimizer: kind, lr0, lrf: 0.01, cos_lr: false, momentum, betas: kind === 'adamw' ? [momentum, 0.999] : null,
@@ -178,16 +173,9 @@ export function resolveTrain(c: TrainConfig, _images: number, _classes: number, 
 }
 
 export function scheduleWarnings(p: RunProfile, images: number): string[] {
-  const [c, spe] = [p.config, p.stepsPerEpoch];
-  const [total, warmup, acc] = [c.epochs * spe, warmupIters(c.epochs, spe), accumulate(c.batch)];
-  const out: string[] = [];
-  if (!c.weights && total < SHORT_RUN_STEPS)
-    out.push(
-      `this run takes only ${total} optimizer steps (${c.epochs} epochs × ${spe}: ${images} training images, ${acc > 1 ? `batch ${c.batch} × accumulate ${acc}` : `batch ${c.batch}`}); ` +
-        `a detector trained from scratch usually needs a few hundred steps to learn anything, so expect an mAP near 0. Train for at least ${Math.ceil(SHORT_RUN_STEPS / Math.max(1, spe))} epochs, add images, or start from pretrained weights`,
-    );
-  if (warmup * 2 > total)
-    out.push(`warmup takes ${warmup} of the run's ${total} optimizer steps, so the learning rate reaches lr0 only in the second half of the run; lower warmup_epochs (now 3) or train for more epochs`);
+  const [c, spe] = [p.config, p.stepsPerEpoch], [total, warmup, acc] = [c.epochs * spe, warmupIters(c.epochs, spe), accumulate(c.batch)], out: string[] = [];
+  if (!c.weights && total < SHORT_RUN_STEPS) out.push(`this run takes only ${total} optimizer steps (${c.epochs} epochs × ${spe}: ${images} training images, ${acc > 1 ? `batch ${c.batch} × accumulate ${acc}` : `batch ${c.batch}`}); a detector trained from scratch usually needs a few hundred steps to learn anything, so expect an mAP near 0. Train for at least ${Math.ceil(SHORT_RUN_STEPS / Math.max(1, spe))} epochs, add images, or start from pretrained weights`);
+  if (warmup * 2 > total) out.push(`warmup takes ${warmup} of the run's ${total} optimizer steps, so the learning rate reaches lr0 only in the second half of the run; lower warmup_epochs (now 3) or train for more epochs`);
   return out;
 }
 

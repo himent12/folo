@@ -1,4 +1,5 @@
 // Coordinates bottom-docked page action bars with the phone tab bar (`<html data-dock>` and `--dock-h`).
+import { observeResize } from '$lib/ui/internal';
 let holds = 0;
 
 function sync() {
@@ -19,7 +20,6 @@ export function dock(node: HTMLElement) {
   const release = holdDock();
   const publish = () => document.documentElement.style.setProperty('--dock-h', `${node.offsetHeight}px`);
   publish();
-  const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(publish);
-  ro?.observe(node);
-  return { destroy() { ro?.disconnect(); release(); } };
+  const off = observeResize(node, publish);
+  return { destroy() { off(); release(); } };
 }

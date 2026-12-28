@@ -8,13 +8,14 @@ import { parse, router } from '$lib/router';
 import { keyPrefs } from '$lib/ui/keyPrefs';
 import { AgentChoice } from '../label/agentChoice';
 import {
-  captureDownloads as baseCaptureDownloads, chooseOpt, click, deferred, findByText, onTeardown, pressKey, qa,
-  settle as settleRounds, stubClientSize, stubClipboard as stubClip, typeIn, until, useRouteDom, withClientWidth,
+  captureDownloads as baseCaptureDownloads, chooseOpt, click, deferred, dlg, findByText, onTeardown, pressKey, qa,
+  selectFiles, settle as settleRounds, stubClientSize, stubClipboard as stubClip, submitBtn, typeIn, until, useRouteDom,
+  why, withClientWidth,
 } from '../routeTestHarness.testing';
 import AddEntryDialog from './AddEntryDialog';
 import NewLoopDialog from './NewLoopDialog';
 
-export { chooseOpt as pickOption, click, deferred, pressKey, qa, stubClientSize, until, until as waitUntil };
+export { chooseOpt as pickOption, click, deferred, dlg, pressKey, qa, stubClientSize, submitBtn, until, until as waitUntil, why };
 
 export type BenchDomEnv = ReturnType<typeof useBenchDom>;
 
@@ -36,10 +37,7 @@ export function useBenchDom(opts: { scenario?: Scenario; latency?: number } = {}
 }
 
 export const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
-export const dlg = (root: ParentNode = document) => root.querySelector<HTMLDialogElement>('dialog[open]')!;
 export const text = (root: ParentNode = document) => (root === document ? document.body.textContent : root.textContent) ?? '';
-export const why = (el: HTMLElement) => document.getElementById(el.getAttribute('aria-describedby') ?? '')?.textContent;
-export const submitBtn = (root: ParentNode = document) => root.querySelector<HTMLButtonElement>('dialog[open] button[type="submit"]')!;
 export const settle = (rounds = 12) => settleRounds(rounds);
 export const typeInput = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => void typeIn(el, value);
 export const submitForm = (root: ParentNode = dlg() ?? document) => { q<HTMLFormElement>('form', root).dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); flushSync(); };
@@ -50,11 +48,7 @@ export const clickBtn = (match: string | RegExp, root: ParentNode = document) =>
 export const clickRadio = (match: string | RegExp, root: ParentNode = document) => click(radio(match, root)!);
 export const goRoute = (path: string) => { router.route = parse(path.startsWith('#') ? path : `#${path}`); flushSync(); };
 export const stubRouterGo = () => vi.spyOn(router, 'go').mockImplementation((path) => void (router.route = parse(`#${path}`)));
-export function selectFile(file: File, root: ParentNode = document) {
-  const input = q<HTMLInputElement>('input[type="file"]', root);
-  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
-  input.dispatchEvent(new Event('change', { bubbles: true })); flushSync();
-}
+export const selectFile = (file: File, root: ParentNode = document) => selectFiles(q<HTMLInputElement>('input[type="file"]', root), [file]);
 export const withWidth = (fn: () => Promise<void>, width = 600) => withClientWidth(width, fn);
 export function captureDownloads(_env?: BenchDomEnv) {
   const dl = baseCaptureDownloads('blob:test/');

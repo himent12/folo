@@ -17,9 +17,9 @@ import Segmented from '$lib/ui/Segmented';
 import Stat from '$lib/ui/Stat';
 import StatusBadge from '$lib/ui/StatusBadge';
 import HorizonTable, { WorldCaps } from './HorizonTable';
-import { CHECKPOINT_OPTIONS, formatPsnr, formatSteps, formatWorldSize, ROLLOUT_METRIC_OPTIONS, rolloutPoints, solverLabel } from './worldCanvas';
+import { CHECKPOINT_OPTIONS, formatPsnr, formatSteps, formatWorldSize, openWorldRunPlayground, ROLLOUT_METRIC_OPTIONS, rolloutPoints, solverLabel, type WorldPlaygroundTarget } from './worldCanvas';
 
-export type WorldPlaygroundTarget = { kind: 'model'; modelId: string } | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
+export type { WorldPlaygroundTarget };
 export interface ResolvedWorldSample { sample: WorldSample; src: string; }
 interface WorldRunDetailProps {
   run: WorldRun; steps: WorldStep[]; epochs: WorldEpoch[]; samples: ResolvedWorldSample[];
@@ -73,13 +73,6 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
     { id: 'acs_acc', label: 'ACS accuracy', color: 'var(--chart-3)', fill: true, points: evalEpochs.get().map((e) => ({ x: e.epoch, y: e.acs_acc * 100 })) },
   ]);
 
-  function openPlayground() {
-    const r = props.run;
-    if (r.has_best || r.has_checkpoint) {
-      props.onOpenPlayground({ kind: 'run', runId: r.id, checkpoint: r.has_best && r.has_checkpoint ? checkpoint.peek() : r.has_best ? 'best' : 'last' });
-    } else if (r.model_id) props.onOpenPlayground({ kind: 'model', modelId: r.model_id });
-  }
-
   return (
     <div class="run-detail" data-world-run-detail>
       <Panel pad="none">
@@ -104,7 +97,7 @@ export default function WorldRunDetail(props: WorldRunDetailProps) {
               {props.run.has_best && props.run.has_checkpoint ? (
                 <Segmented<WorldCheckpointKind> label="Checkpoint for Playground" size="sm" value={checkpoint.get()} onchange={(v) => checkpoint.set(v)} options={CHECKPOINT_OPTIONS} />
               ) : null}
-              <Button size="sm" icon={Play} onclick={openPlayground}>Test in Playground</Button>
+              <Button size="sm" icon={Play} onclick={() => openWorldRunPlayground(props.run, props.onOpenPlayground, checkpoint.peek())}>Test in Playground</Button>
             </div>
           ) : null}
         </div>

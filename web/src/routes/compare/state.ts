@@ -15,72 +15,49 @@ import { watched } from '$lib/shell/runList';
 import { useVisibilityRefresh, usePhone } from '../routeUi';
 import { epochsDone } from '../run/runModel';
 
-/** Polling cadence (ms) while any compared run is active or catching up. */
-export const COMPARE_POLL_MS = 3000;
-/** Time allowed for each Compare run list or metrics read. */
-export const COMPARE_READ_TIMEOUT_MS = 10_000;
-/** Maximum runs compared simultaneously. */
-export const MAX = 4;
-/** Tooltip explaining percentage-of-plan progress alignment. */
+/** Polling interval, request timeout, and maximum comparable runs on Compare runs. */
+export const COMPARE_POLL_MS = 3000, COMPARE_READ_TIMEOUT_MS = 10_000, MAX = 4;
+/** Tooltip copy explaining the "By progress" x-axis normalization. */
 export const PROGRESS_HOW = 'Each run is drawn over its own planned epochs, so a short plan and a long one compare by the shape of their curves.';
-/** Line dash pattern assigned per comparison slot. */
+/** Line dash patterns assigned to comparison slots 1–4. */
 export const SLOT_PATTERN = [undefined, undefined, 'dash', 'dot'] as const;
-/** Caveat banner text when compared runs trained on different datasets. */
+/** Caveat banner shown when compared runs trained on different datasets. */
 export const DATA_CAVEAT = 'Compare mAP and loss values only within the same dataset.';
 
-/** Horizontal alignment mode for Compare runs curves. */
 export type Axis = 'epoch' | 'progress';
 type MetricId = 'm95' | 'm50' | 'loss' | 'prec' | 'rec';
 type YAxis = 'fit' | 'zero';
 
 const RUN_SLOTS = [1, 2, 3, 4];
 const METRICS: { id: MetricId; label: string; f: (e: Epoch) => number; unit?: boolean }[] = [
-  { id: 'm95', label: 'mAP50-95', f: (e) => e.val.map50_95, unit: true },
-  { id: 'm50', label: 'mAP50', f: (e) => e.val.map50, unit: true },
-  { id: 'loss', label: 'Train loss', f: (e) => e.train_loss.total },
-  { id: 'prec', label: 'Precision', f: (e) => e.val.precision, unit: true },
+  { id: 'm95', label: 'mAP50-95', f: (e) => e.val.map50_95, unit: true }, { id: 'm50', label: 'mAP50', f: (e) => e.val.map50, unit: true },
+  { id: 'loss', label: 'Train loss', f: (e) => e.train_loss.total }, { id: 'prec', label: 'Precision', f: (e) => e.val.precision, unit: true },
   { id: 'rec', label: 'Recall', f: (e) => e.val.recall, unit: true },
 ];
-/** Segmented metric selector options. */
+/** Segmented control options for chart metric, x-axis, and y-axis scaling. */
 export const METRIC_OPTIONS = METRICS.map((m) => ({ value: m.id, label: m.label }));
-/** Desktop X-axis alignment options. */
 export const X_OPTIONS: { value: Axis; label: string }[] = [{ value: 'epoch', label: 'By epoch' }, { value: 'progress', label: 'By progress' }];
-/** Compact phone X-axis alignment options. */
 export const X_PHONE: { value: Axis; label: string }[] = [{ value: 'epoch', label: 'Epoch' }, { value: 'progress', label: 'Progress' }];
-/** Y-axis scaling options. */
 export const Y_OPTIONS: { value: YAxis; label: string }[] = [{ value: 'fit', label: 'Axis: Fit' }, { value: 'zero', label: 'Axis: From 0' }];
 
-/** Display name of the weights a run started from, or null when trained from scratch. */
+/** Returns the display label of a run's starting checkpoint, or `null` when trained from scratch. */
 export function startFrom(weights: string | null, models: readonly { id: string; name: string }[] | undefined): string | null {
-  const o = origin(weights, models ?? []);
-  return o.kind === 'scratch' ? null : o.label;
+  const o = origin(weights, models ?? []); return o.kind === 'scratch' ? null : o.label;
 }
-
 const isActiveStatus = (s: Run['status']) => s === 'running' || s === 'stopping' || s === 'queued';
 const runStamp = (r: Run) => `${r.status}:${r.epoch}`;
 const samePts = (a: readonly Pt[], b: readonly Pt[]) => a.length === b.length && a.every((p, i) => Object.is(p.x, b[i]!.x) && Object.is(p.y, b[i]!.y));
-
-function pruneRecord<T>(rec: Record<string, T>, keep: ReadonlySet<string>): Record<string, T> | null {
-  const keys = Object.keys(rec);
-  if (!keys.some((k) => !keep.has(k))) return null;
-  const next: Record<string, T> = {};
-  for (const k of keys) if (keep.has(k)) next[k] = rec[k]!;
-  return next;
-}
-
-function dropKey<T>(sig: Signal<Record<string, T>>, key: string): Record<string, T> {
-  const cur = sig.peek();
-  if (!(key in cur)) return cur;
-  const next = { ...cur };
-  delete next[key];
-  sig.set(next);
-  return next;
-}
-
-const readWithin = <T,>(signal: AbortSignal, subject: string, read: (s: AbortSignal) => Promise<T>) =>
-  readTimed(signal, COMPARE_READ_TIMEOUT_MS, read, () => new Error(`${subject} took too long to load.`));
-const readRuns = (signal: AbortSignal) => readWithin(signal, 'The run list', (s) => hub.api.runs(s));
-const readMetrics = (id: string, signal: AbortSignal) => readWithin(signal, 'Run metrics', (s) => hub.api.runMetrics(id, s));
+const pruneRecord = <T,>(rec: Record<string, T>, keep: ReadonlySet<string>): Record<string, T> | null => {
+  const keys = Object.keys(rec); if (!keys.some((k) => !keep.has(k))) return null;
+  const next: Record<string, T> = {}; for (const k of keys) if (keep.has(k)) next[k] = rec[k]!; return next;
+};
+const dropKey = <T,>(sig: Signal<Record<string, T>>, key: string): Record<string, T> => {
+  const cur = sig.peek(); if (!(key in cur)) return cur;
+  const next = { ...cur }; delete next[key]; sig.set(next); return next;
+};
+const readWithin = <T,>(signal: AbortSignal, subject: string, read: (s: AbortSignal) => Promise<T>) => readTimed(signal, COMPARE_READ_TIMEOUT_MS, read, () => new Error(`${subject} took too long to load.`));
+const readRuns = (s: AbortSignal) => readWithin(s, 'The run list', (sig) => hub.api.runs(sig));
+const readMetrics = (id: string, s: AbortSignal) => readWithin(s, 'Run metrics', (sig) => hub.api.runMetrics(id, sig));
 
 /** Reactive state controller for the Compare runs page. */
 export function compareState() {
@@ -90,15 +67,7 @@ export function compareState() {
   const setIds = (next: string[]) => router.location.path === '/runs/compare' && router.go(`/runs/compare${next.length ? `?ids=${next.join(',')}` : ''}`, { replace: true });
 
   let borrowed = false, confirming = false, confirmSeq = 0, seriesRev = 0, metricsGen = 0, alive = true;
-  const confirmed = signal(0);
-  const runs = new Resource(readRuns, { startFrom: () => {
-    const src = watched.source;
-    // A pending loan bypasses readRuns and would inherit the shell's unbounded wait.
-    if (!src || src.loading) return;
-    borrowed = true;
-    return src;
-  } });
-  // A successful probe starts a refresh. Only a committed list can confirm the cached status.
+  const confirmed = signal(0), runs = new Resource(readRuns, { startFrom: () => { const src = watched.source; if (!src || src.loading) return; borrowed = true; return src; } });
   const heldThrough = signal<number | null>(null);
   effect(() => { if (hub.offline) heldThrough.set(runs.committedSeq); });
   const runsStale = computed(() => runs.stale !== undefined || hub.offline || runs.committedSeq === heldThrough.get());
@@ -106,7 +75,6 @@ export function compareState() {
   const runById = computed(() => new Map<string, Run>((runs.data ?? []).map((r) => [r.id, r])));
   const chosen = computed(() => ids.get().map((id) => runById.get().get(id)).filter((r): r is Run => !!r));
   const moved = computed(() => chosen.get().map((r) => `${r.id}:${runStamp(r)}`).join(','));
-
   const dropped = signal<string[]>([]), metricErrors = signal<Record<string, unknown>>({}), retryingMetric = signal<Record<string, boolean>>({});
   const needRunsRefresh = signal(false), retryCtrls = new Map<string, AbortController>();
   const seriesCache = new Map<string, { epochs: readonly Epoch[]; axis: Axis; metric: MetricId; denom: number; points: Pt[]; rev: number }>();
@@ -119,96 +87,56 @@ export function compareState() {
     prevEpoch = hub.epoch; borrowed = confirming = false; confirmSeq++; abortRetries(); seriesCache.clear();
     untrack(() => { dropped.set([]); metricErrors.set({}); retryingMetric.set({}); needRunsRefresh.set(false); });
   });
-
-  // Reconcile `?ids=` against loaded runs (confirming borrowed lists with a fresh read first).
   effect(() => {
-    const list = runs.data; void confirmed.get();
-    const cur = ids.get();
+    const list = runs.data; void confirmed.get(); const cur = ids.get();
     if (!list || !cur.length) return;
     const known = new Set(list.map((r) => r.id)), missing = cur.filter((id) => !known.has(id));
     if (!missing.length) return;
     if (borrowed) {
       if (runs.refreshing || runs.error || runs.stale || confirming) return;
-      confirming = true;
-      const seq = ++confirmSeq, epoch = untrack(() => hub.epoch);
-      void runs.refresh().then(() => {
-        if (seq !== confirmSeq) return;
-        confirming = false;
-        if (!alive || untrack(() => hub.epoch) !== epoch || runs.refreshing || runs.error || runs.stale) return;
-        borrowed = false; confirmed.set((n) => n + 1);
-      });
+      confirming = true; const seq = ++confirmSeq, epoch = untrack(() => hub.epoch);
+      void runs.refresh().then(() => { if (seq !== confirmSeq) return; confirming = false; if (alive && untrack(() => hub.epoch) === epoch && !runs.refreshing && !runs.error && !runs.stale) { borrowed = false; confirmed.set((n) => n + 1); } });
       return;
     }
-    untrack(() => {
-      if (router.route.path !== '/runs/compare' || router.location.path !== '/runs/compare') return;
-      dropped.set([...new Set([...dropped.peek(), ...missing])]);
-      setIds(cur.filter((id) => known.has(id)));
-    });
+    untrack(() => { if (router.route.path === '/runs/compare' && router.location.path === '/runs/compare') { dropped.set([...new Set([...dropped.peek(), ...missing])]); setIds(cur.filter((id) => known.has(id))); } });
   });
-
   effect(() => {
     const cur = new Set(ids.get());
     for (const [id, ctrl] of retryCtrls) if (!cur.has(id)) (ctrl.abort(), retryCtrls.delete(id));
-    untrack(() => {
-      const e = pruneRecord(metricErrors.peek(), cur); if (e) metricErrors.set(e);
-      const r = pruneRecord(retryingMetric.peek(), cur); if (r) retryingMetric.set(r);
-    });
+    untrack(() => { const e = pruneRecord(metricErrors.peek(), cur), r = pruneRecord(retryingMetric.peek(), cur); if (e) metricErrors.set(e); if (r) retryingMetric.set(r); });
   });
-
   const refreshRunsAfter404 = () => { if (alive) runs.loading || runs.refreshing ? needRunsRefresh.set(true) : void runs.refresh(); };
-  effect(() => {
-    if (needRunsRefresh.get() && hub.mode !== 'connecting' && !runs.loading && !runs.refreshing) untrack(() => { needRunsRefresh.set(false); void runs.refresh(); });
-  });
+  effect(() => { if (needRunsRefresh.get() && hub.mode !== 'connecting' && !runs.loading && !runs.refreshing) untrack(() => { needRunsRefresh.set(false); void runs.refresh(); }); });
 
   const readAt = new WeakMap<object, { ids: string; byRun: Map<string, string | null> }>();
   const metrics = new Resource(async (s) => {
-    const list = ids.get(), gen = ++metricsGen;
-    abortRetries(); untrack(() => retryingMetric.set({}));
+    const list = ids.get(), gen = ++metricsGen; abortRetries(); untrack(() => retryingMetric.set({}));
     const snapByRun = untrack(() => (runs.data ? new Map(chosen.get().map((r) => [r.id, runStamp(r)])) : null));
     const prev = untrack(() => metrics.data), prevByRun = prev ? readAt.get(prev)?.byRun : undefined;
-    if (!list.length) {
-      if (!s.aborted) untrack(() => metricErrors.set({}));
-      const empty = new Map<string, RunMetrics>();
-      readAt.set(empty, { ids: '', byRun: new Map() });
-      return empty;
-    }
+    if (!list.length) { if (!s.aborted) untrack(() => metricErrors.set({})); const empty = new Map<string, RunMetrics>(); readAt.set(empty, { ids: '', byRun: new Map() }); return empty; }
     const settled = await Promise.allSettled(list.map((id) => readMetrics(id, s)));
     if (s.aborted) throw new DOMException('Aborted', 'AbortError');
     const read = new Map<string, RunMetrics>(), byRun = new Map<string, string | null>(), errs: Record<string, unknown> = {};
     let firstErr: unknown, failedCount = 0, saw404 = false;
     for (let i = 0; i < list.length; i++) {
       const id = list[i]!, res = settled[i]!, cached = prev?.get(id);
-      if (res.status === 'fulfilled') {
-        read.set(id, cached ? reuse(cached, res.value) : res.value);
-        byRun.set(id, snapByRun?.get(id) ?? null);
-      } else if (res.reason instanceof ApiError && res.reason.code === 'run_not_found') {
-        if (snapByRun?.has(id)) (byRun.set(id, snapByRun.get(id)!), (saw404 = true));
-      } else {
-        failedCount++;
-        if (firstErr === undefined) firstErr = res.reason;
-        errs[id] = res.reason;
-        if (cached) (read.set(id, cached), byRun.set(id, prevByRun?.get(id) ?? null));
-      }
+      if (res.status === 'fulfilled') { read.set(id, cached ? reuse(cached, res.value) : res.value); byRun.set(id, snapByRun?.get(id) ?? null); }
+      else if (res.reason instanceof ApiError && res.reason.code === 'run_not_found') { if (snapByRun?.has(id)) (byRun.set(id, snapByRun.get(id)!), (saw404 = true)); }
+      else { failedCount++; firstErr ??= res.reason; errs[id] = res.reason; if (cached) (read.set(id, cached), byRun.set(id, prevByRun?.get(id) ?? null)); }
     }
     if (gen !== metricsGen) throw new DOMException('Aborted', 'AbortError');
     if (saw404) untrack(refreshRunsAfter404);
     if (failedCount > 0 && read.size === 0) { untrack(() => metricErrors.set({})); throw firstErr; }
-    untrack(() => metricErrors.set(errs));
-    readAt.set(read, { ids: list.join(','), byRun });
-    return read;
+    untrack(() => metricErrors.set(errs)); readAt.set(read, { ids: list.join(','), byRun }); return read;
   });
 
   const failedRuns = computed(() => chosen.get().filter((r) => metricErrors.get()[r.id] !== undefined));
-  const hasMetricErrors = computed(() => failedRuns.get().length > 0);
-  const failedWithCache = computed(() => failedRuns.get().some((r) => !!metrics.data?.has(r.id)));
+  const hasMetricErrors = computed(() => failedRuns.get().length > 0), failedWithCache = computed(() => failedRuns.get().some((r) => !!metrics.data?.has(r.id)));
 
   async function fetchRunMetrics(id: string) {
     if (!alive || retryingMetric.peek()[id] || metrics.loading || metrics.refreshing) return;
-    const epoch = hub.epoch, gen = metricsGen;
-    const stamp = untrack(() => { const r = runs.data?.find((x) => x.id === id); return r ? runStamp(r) : null; });
-    retryCtrls.get(id)?.abort();
-    const ctrl = new AbortController();
-    retryCtrls.set(id, ctrl);
+    const epoch = hub.epoch, gen = metricsGen, stamp = untrack(() => { const r = runs.data?.find((x) => x.id === id); return r ? runStamp(r) : null; });
+    retryCtrls.get(id)?.abort(); const ctrl = new AbortController(); retryCtrls.set(id, ctrl);
     retryingMetric.set({ ...retryingMetric.peek(), [id]: true });
     const staleCall = () => !alive || ctrl.signal.aborted || hub.epoch !== epoch || gen !== metricsGen || !ids.peek().includes(id);
     try {
@@ -216,53 +144,34 @@ export function compareState() {
       if (staleCall()) return;
       const prev = metrics.data, next = new Map(prev ?? []), cached = prev?.get(id);
       next.set(id, cached ? reuse(cached, m) : m);
-      const nextByRun = new Map((prev ? readAt.get(prev)?.byRun : undefined) ?? []);
-      nextByRun.set(id, stamp);
+      const nextByRun = new Map((prev ? readAt.get(prev)?.byRun : undefined) ?? []); nextByRun.set(id, stamp);
       readAt.set(next, { ids: ids.peek().join(','), byRun: nextByRun });
-      const nextErrs = dropKey(metricErrors, id);
-      metrics.error = undefined;
+      const nextErrs = dropKey(metricErrors, id); metrics.error = undefined;
       if (Object.keys(nextErrs).length === 0) metrics.stale = undefined;
       metrics.set(next);
     } catch (err) {
       if (staleCall()) return;
-      if (err instanceof ApiError && err.code === 'run_not_found') {
-        if (stamp !== null && metrics.data) readAt.get(metrics.data)?.byRun.set(id, stamp);
-        dropKey(metricErrors, id);
-        return refreshRunsAfter404();
-      }
+      if (err instanceof ApiError && err.code === 'run_not_found') { if (stamp !== null && metrics.data) readAt.get(metrics.data)?.byRun.set(id, stamp); dropKey(metricErrors, id); return refreshRunsAfter404(); }
       metricErrors.set({ ...metricErrors.peek(), [id]: err });
-    } finally {
-      if (retryCtrls.get(id) === ctrl) { retryCtrls.delete(id); if (alive) dropKey(retryingMetric, id); }
-    }
+    } finally { if (retryCtrls.get(id) === ctrl) { retryCtrls.delete(id); if (alive) dropKey(retryingMetric, id); } }
   }
 
   const phoneQuery = usePhone(), narrow = () => phoneQuery.current, cursor = signal<number | null>(null);
-  const runCaughtUp = (r: Run, read: Map<string, RunMetrics>) =>
-    (read.get(r.id)?.epochs.at(-1)?.epoch ?? 0) >= (r.status === 'failed' ? r.epoch : epochsDone(r.status, r.epoch));
-  const runSynced = (r: Run, read: Map<string, RunMetrics>, byRun: Map<string, string | null> | undefined) =>
-    metricErrors.get()[r.id] === undefined && !isActiveStatus(r.status) && ((byRun?.get(r.id) === runStamp(r)) || (byRun?.get(r.id) === null && runCaughtUp(r, read)));
+  const runCaughtUp = (r: Run, read: Map<string, RunMetrics>) => (read.get(r.id)?.epochs.at(-1)?.epoch ?? 0) >= (r.status === 'failed' ? r.epoch : epochsDone(r.status, r.epoch));
+  const runSynced = (r: Run, read: Map<string, RunMetrics>, byRun: Map<string, string | null> | undefined) => metricErrors.get()[r.id] === undefined && !isActiveStatus(r.status) && ((byRun?.get(r.id) === runStamp(r)) || (byRun?.get(r.id) === null && runCaughtUp(r, read)));
 
   const needsPoll = computed(() => {
     if (!runs.data) return false;
     if (runs.stale !== undefined) return true;
-    const cur = chosen.get();
-    if (!cur.length) return false;
+    const cur = chosen.get(); if (!cur.length) return false;
     if (cur.some((r) => isActiveStatus(r.status))) return true;
     if (metrics.loading || metrics.error !== undefined) return false;
     if (metrics.stale !== undefined || hasMetricErrors.get()) return true;
     const read = metrics.data, asked = read ? readAt.get(read) : undefined;
     return !!(read && asked && asked.ids === ids.get().join(',') && !cur.every((r) => runSynced(r, read, asked.byRun)));
   });
-
-  effect(() => {
-    if (!needsPoll.get()) return;
-    return pollTogether(COMPARE_POLL_MS, () => {
-      if (document.visibilityState === 'visible' && hub.mode !== 'connecting' && !untrack(() => runs.loading || runs.refreshing)) void runs.refresh();
-    });
-  });
-  useVisibilityRefresh(() => {
-    if (ids.peek().length && !untrack(() => !runs.data || runs.loading || runs.refreshing || needsPoll.peek())) void runs.refresh();
-  });
+  effect(() => { if (!needsPoll.get()) return; return pollTogether(COMPARE_POLL_MS, () => { if (document.visibilityState === 'visible' && hub.mode !== 'connecting' && !untrack(() => runs.loading || runs.refreshing)) void runs.refresh(); }); });
+  useVisibilityRefresh(() => { if (ids.peek().length && !untrack(() => !runs.data || runs.loading || runs.refreshing || needsPoll.peek())) void runs.refresh(); });
   effect(() => {
     const stale = metrics.stale !== undefined, failed = Object.keys(metricErrors.get());
     if ((!stale && !failed.length) || hub.mode === 'connecting' || metrics.loading || metrics.refreshing || metrics.error !== undefined) return;
@@ -270,14 +179,11 @@ export function compareState() {
     return () => clearTimeout(t);
   });
   effect(() => {
-    const read = metrics.data;
-    if (!read || !runs.data || metrics.loading || metrics.refreshing || metrics.stale !== undefined || metrics.error !== undefined) return;
-    const asked = readAt.get(read);
-    if (!asked || asked.ids !== ids.get().join(',')) return;
+    const read = metrics.data; if (!read || !runs.data || metrics.loading || metrics.refreshing || metrics.stale !== undefined || metrics.error !== undefined) return;
+    const asked = readAt.get(read); if (!asked || asked.ids !== ids.get().join(',')) return;
     const errs = metricErrors.get(), cur = chosen.get(); void moved.get();
     const behind = cur.filter((r) => errs[r.id] === undefined && asked.byRun.get(r.id) !== runStamp(r) && !(asked.byRun.get(r.id) === null && runCaughtUp(r, read))).map((r) => r.id);
-    if (!behind.length) return;
-    untrack(() => { if (!Object.keys(errs).length && behind.length === cur.length) void metrics.refresh(); else for (const id of behind) void fetchRunMetrics(id); });
+    if (behind.length) untrack(() => { if (!Object.keys(errs).length && behind.length === cur.length) void metrics.refresh(); else for (const id of behind) void fetchRunMetrics(id); });
   });
 
   const xChoice = signal<Axis | null>(null), reason = computed(() => axisReason(chosen.get()));

@@ -5,7 +5,7 @@ import Copy from '$icons/copy';
 import Download from '$icons/download';
 import Info from '$icons/info';
 import Plug from '$icons/plug';
-import { bindable, computed, css, effect, For, onCleanup, signal, tick, type Signal } from 'fw';
+import { bindable, computed, css, effect, For, signal, tick, type Signal } from 'fw';
 import { f16FileName, onnxFileName } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import type { ExportFormat, ExportResult, Model, OnnxSwitches } from '$lib/api/types';
@@ -20,6 +20,7 @@ import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
 import Segmented from '$lib/ui/Segmented';
 import { toast } from '$lib/ui/toast';
+import { useTimedFlag } from '../routeUi';
 import {
   buildExportCli, buildPredictCli, buildQuantizeCli, buildValCli, ONNX_AXES_OPTIONS, onnxSwitchesForRequest,
   PREDICT_SNIPPET_OPTIONS, QUANTIZE_PRESET_OPTIONS, type OnnxDynamicAxes, type PredictSnippetMode, type QuantizePreset,
@@ -103,7 +104,8 @@ export default function ExportDialog(props: { model: Model; open?: boolean; data
   const [format, switches, axes] = [signal<ExportFormat>('folo-f16'), signal(OFF), signal<OnnxDynamicAxes>('static')];
   const [switchesOk, dynamicAxesOk, onnxDirect] = [signal(false), signal(false), signal(false)];
   const [capsState, capsError, capsAttempt] = [signal<'idle' | 'loading' | 'ready' | 'error'>('idle'), signal<unknown>(null), signal(0)];
-  const [done, file, phase, result, error, copied] = [signal<ExportFormat | 'file' | null>(null), signal<File | null>(null), signal<'idle' | 'running' | 'done' | 'error'>('idle'), signal<ExportResult | null>(null), signal<unknown>(null), signal(false)];
+  const [done, file, phase, result, error] = [signal<ExportFormat | 'file' | null>(null), signal<File | null>(null), signal<'idle' | 'running' | 'done' | 'error'>('idle'), signal<ExportResult | null>(null), signal<unknown>(null)];
+  const { flag: copied, trigger: markCopied, isAlive } = useTimedFlag(1600);
   const status = new DialogStatus();
   const clearCaps = () => { switchesOk.set(false); dynamicAxesOk.set(false); onnxDirect.set(false); };
 
@@ -145,8 +147,8 @@ export default function ExportDialog(props: { model: Model; open?: boolean; data
   });
   const previewName = computed(() => { const r = result.get(); return format.get() === 'onnx' ? onnxName.get() : r ? (r.path.split('/').pop() ?? r.path) : ''; });
 
-  let [uiRun, destroyed, lastModelId, lastEpoch] = [0, false, model().id, hub.epoch];
-  let copiedTimer: ReturnType<typeof setTimeout> | undefined, statusEl: HTMLElement | undefined;
+  let [uiRun, lastModelId, lastEpoch] = [0, model().id, hub.epoch];
+  let statusEl: HTMLElement | undefined;
 
   effect(() => { if (hub.epoch !== lastEpoch) { lastEpoch = hub.epoch; clearCaps(); reset(); } });
   effect(() => { if (model().id !== lastModelId) { lastModelId = model().id; reset(); } });
@@ -154,24 +156,23 @@ export default function ExportDialog(props: { model: Model; open?: boolean; data
     const ph = phase.get();
     if (!open.get() || (ph !== 'done' && ph !== 'error')) return;
     void tick().then(() => {
-      if (destroyed || !open.peek() || phase.peek() !== ph) return;
+      if (!isAlive() || !open.peek() || phase.peek() !== ph) return;
       const dlg = statusEl?.closest('dialog'), active = document.activeElement;
       if (!dlg || (active && active !== document.body && active !== dlg && dlg.contains(active))) return;
       (dlg.querySelector<HTMLElement>('footer .primary') ?? dlg.querySelector<HTMLElement>('footer button:not(:disabled), footer a[href]') ?? dlg).focus({ preventScroll: true });
     });
   });
-  onCleanup(() => { destroyed = true; clearTimeout(copiedTimer); copiedTimer = undefined; });
 
   const focusCheckedFormat = () => {
     const dlg = statusEl?.closest('dialog');
     (dlg?.querySelector<HTMLElement>('input[name="export-format"]:checked') ?? dlg?.querySelector<HTMLElement>('input[name="export-format"]'))?.focus({ preventScroll: true });
   };
-  const retryCaps = () => { capsAttempt.set(capsAttempt.peek() + 1); void tick().then(() => { if (!destroyed && open.peek() && (!document.activeElement || document.activeElement === document.body)) focusCheckedFormat(); }); };
+  const retryCaps = () => { capsAttempt.set(capsAttempt.peek() + 1); void tick().then(() => { if (isAlive() && open.peek() && (!document.activeElement || document.activeElement === document.body)) focusCheckedFormat(); }); };
 
   async function runExport(task: (m: Model, owns: () => boolean) => Promise<void>) {
     const [id, m, epoch] = [++uiRun, model(), hub.epoch];
     phase.set('running'); error.set(null);
-    const owns = () => !destroyed && id === uiRun && model().id === m.id;
+    const owns = () => isAlive() && id === uiRun && model().id === m.id;
     try { await task(m, owns); }
     catch (e) {
       if (hub.epoch !== epoch) return;
@@ -215,16 +216,12 @@ export default function ExportDialog(props: { model: Model; open?: boolean; data
   async function copy() {
     const r = result.peek();
     if (!r) return;
-    try {
-      await navigator.clipboard.writeText(r.path);
-      if (destroyed) return;
-      copied.set(true); clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => { copiedTimer = undefined; if (!destroyed) copied.set(false); }, 1600);
-    } catch { if (!destroyed) status.error(new Error('Your browser blocked clipboard access; select the path and copy it by hand.'), 'Could not copy the path'); }
+    try { await navigator.clipboard.writeText(r.path); markCopied(); }
+    catch { if (isAlive()) status.error(new Error('Your browser blocked clipboard access; select the path and copy it by hand.'), 'Could not copy the path'); }
   }
 
   function reset() {
-    uiRun++; clearTimeout(copiedTimer); copiedTimer = undefined; status.clear();
+    uiRun++; status.clear();
     done.set(null); switches.set(OFF); axes.set('static'); phase.set('idle');
     result.set(null); file.set(null); error.set(null); copied.set(false);
   }
@@ -232,7 +229,7 @@ export default function ExportDialog(props: { model: Model; open?: boolean; data
   const switchOf = (key: 'decode' | 'dynamic' | 'half') => ({ get: () => switches.get()[key], set: (v: boolean) => { if (key === 'dynamic') axes.set(v ? 'full' : 'static'); switches.set({ ...switches.peek(), [key]: v }); } });
   const axesBind = { get: () => axes.get(), set: (next: OnnxDynamicAxes) => { axes.set(next); switches.set({ ...switches.peek(), dynamic: next !== 'static' }); } };
   const close = () => open.set(false);
-  const exportAnother = () => { reset(); void tick().then(() => { if (!destroyed && open.peek() && phase.peek() === 'idle') focusCheckedFormat(); }); };
+  const exportAnother = () => { reset(); void tick().then(() => { if (isAlive() && open.peek() && phase.peek() === 'idle') focusCheckedFormat(); }); };
   const switchDesc = (o: (typeof SWITCH_OPTIONS)[number]) =>
     o.key === 'decode' && model().head === 'o2o' ? 'Outputs end-to-end detections [batch, K, 6] (up to 300 per image) directly from the graph — no external NMS needed.'
       : o.key === 'dynamic' && dynamicAxesOk.get() && axes.get() === 'batch' ? 'Symbolic batch only, fixed height and width.'

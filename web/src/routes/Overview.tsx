@@ -52,8 +52,7 @@ function DatasetsPanel(props: { datasets: Resource<ListedDataset[]> }) {
 export default function Overview() {
   setCrumbs({ label: 'Overview' });
   const phone = usePhone();
-  let picker!: HTMLInputElement;
-  let pickerEpoch = 0;
+  let picker!: HTMLInputElement, pickerEpoch = 0;
   const browse = () => { pickerEpoch = hub.epoch; picker.click(); };
 
   const runs = new Resource((s) => hub.api.runs(s), { poll: 5000, startFrom: () => watched.source });
@@ -62,18 +61,15 @@ export default function Overview() {
 
   const usingWatched = computed(() => !!(watched.runs && (watched.since === null || !runs.data)));
   const runList = computed(() => effectiveRuns(usingWatched.get() ? watched.runs : runs.data, usingWatched.get() ? undefined : runs));
-  const runsFailed = computed(() => !!runs.error && !runList.get());
-  const live = computed(() => slotRun(runList.get()));
+  const runsFailed = computed(() => !!runs.error && !runList.get()), live = computed(() => slotRun(runList.get()));
   const recent = computed(() => (runList.get() ?? []).filter((r) => r.id !== live.get()?.id).slice(0, 6));
 
   const all = [runs, models, datasets];
   const down = computed(() => runsFailed.get() && [models, datasets].every((r) => !!r.error && !r.data));
   const stale = computed(() => !down.get() && all.some((r) => r.stale !== undefined));
   const staleSince = computed(() => Math.min(...all.map((r) => r.updated ?? Infinity)));
-  const streamLost = signal<number | null>(null);
-  const streaming = computed(() => !!live.get() && streamLost.get() === null);
-  const now = new Now(() => stale.get());
-  const noDatasets = computed(() => datasets.data?.length === 0);
+  const streamLost = signal<number | null>(null), streaming = computed(() => !!live.get() && streamLost.get() === null);
+  const now = new Now(() => stale.get()), noDatasets = computed(() => datasets.data?.length === 0);
   const fresh = computed(() => noDatasets.get() && runList.get()?.length === 0 && !!models.data?.every((m) => m.source === 'published'));
   const retryAll = () => { if (hub.mode === 'connecting') return void hub.connect(); for (const r of all) void r.refresh(); };
 
@@ -117,11 +113,10 @@ export default function Overview() {
       const host = liveEl?.isConnected ? liveEl : document.querySelector<HTMLElement>('.page .live'), active = document.activeElement;
       if (!host || (active && active !== document.body && active.isConnected && !host.contains(active))) return void (focusInLive = null);
       if (active && host.contains(active) && active !== host) return;
-      const pick =
-        (kind === 'cta' ? host.querySelector<HTMLElement>('.cta a[href], .cta button:not(:disabled)') : null) ??
-        (kind === 'title' ? host.querySelector<HTMLElement>('h2 a[href]') : null) ??
-        host.querySelector<HTMLElement>('.cta a[href], h2 a[href], a[href], button:not(:disabled)') ??
-        document.querySelector<HTMLElement>('h1[data-route-focus]');
+      const pick = (kind === 'cta' ? host.querySelector<HTMLElement>('.cta a[href], .cta button:not(:disabled)') : null)
+        ?? (kind === 'title' ? host.querySelector<HTMLElement>('h2 a[href]') : null)
+        ?? host.querySelector<HTMLElement>('.cta a[href], h2 a[href], a[href], button:not(:disabled)')
+        ?? document.querySelector<HTMLElement>('h1[data-route-focus]');
       if (pick) { pick.focus({ preventScroll: true }); if (!host.contains(pick)) focusInLive = null; }
       else focusInLive = null;
     });
@@ -129,18 +124,13 @@ export default function Overview() {
 
   return (
     <Page
-      title="Overview"
-      sub={facts.get() ? () => <span class="facts num">{facts.get()}</span> : undefined}
+      title="Overview" sub={facts.get() ? () => <span class="facts num">{facts.get()}</span> : undefined}
       actions={fresh.get() || down.get() ? undefined : () => (
         <>
           {!phone.current && models.data?.length ? (
             <>
               <input type="file" accept="image/*" ref={(e) => (picker = e)} class="sr-only" tabindex={-1} aria-hidden="true"
-                onchange={(e) => {
-                  const file = e.currentTarget.files?.[0];
-                  e.currentTarget.value = '';
-                  if (file && pickerEpoch === hub.epoch) openPlaygroundImage(file);
-                }} />
+                onchange={(e) => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (file && pickerEpoch === hub.epoch) openPlaygroundImage(file); }} />
               <Button icon={ImagePlus} onclick={browse} title="Open in Playground. Server inference sends this image to the connected server.">Open image</Button>
             </>
           ) : null}
@@ -148,58 +138,46 @@ export default function Overview() {
         </>
       )}
     >
-      {fresh.get() ? (
-        <><Onboard system={system.data} systemError={system.error} published={!!models.data?.length} /> <AlsoRunning system={system.data} /></>
-      ) : down.get() ? (
-        <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}><Reconnect error={runs.error} retry={retryAll} /></div>
-      ) : (
-        <>
-          {stale.get() ? (
-            <div class="stale">
-              <Callout tone="warning" icon={streaming.get() ? RefreshCwOff : WifiOff} title={streaming.get() ? 'Lists not refreshing' : 'Server not answering'} actions={retry}>
-                {streaming.get() ? `The lists below show what loaded ${asOf(staleSince.get(), now.current)}; the run training now is still live.` : `Showing what loaded ${asOf(staleSince.get(), now.current)}.`}
-              </Callout>
+      {fresh.get() ? <><Onboard system={system.data} systemError={system.error} published={!!models.data?.length} /> <AlsoRunning system={system.data} /></>
+        : down.get() ? <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}><Reconnect error={runs.error} retry={retryAll} /></div>
+        : (
+          <>
+            {stale.get() ? (
+              <div class="stale">
+                <Callout tone="warning" icon={streaming.get() ? RefreshCwOff : WifiOff} title={streaming.get() ? 'Lists not refreshing' : 'Server not answering'} actions={retry}>
+                  {streaming.get() ? `The lists below show what loaded ${asOf(staleSince.get(), now.current)}; the run training now is still live.` : `Showing what loaded ${asOf(staleSince.get(), now.current)}.`}
+                </Callout>
+              </div>
+            ) : null}{' '}
+            <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}>
+              {runsFailed.get() ? <Panel title="Training"><ErrorState error={runs.error} retry={() => runs.refresh()} title="Could not check what is training" compact /></Panel>
+                : !runList.get() ? (
+                  <Panel title="Training">
+                    <div class="idle-sk" aria-busy="true" aria-label="Loading training">
+                      <Skeleton w="24px" h="24px" /><span class="l-20"><Skeleton w="120px" h="12px" /></span><span class="l-20"><Skeleton w="min(320px, 100%)" h="10px" /></span><span class="l-20"><Skeleton w="64px" h="10px" /></span><span class="idle-cta"><Skeleton w="96px" h="var(--control-md)" /></span>
+                    </div>
+                  </Panel>
+                ) : live.get() ? (
+                  <Key when={live.get()?.id}>
+                    <LiveRunCard run={live.get()!} dataset={datasets.data && live.get() && !lookingUp(live.get()!.config.dataset_id) ? (dsById.get().get(live.get()!.config.dataset_id) ?? null) : datasets.error ? null : undefined} datasetName={live.get() ? dsLabel(live.get()!) : null} system={system} bind:lost={streamLost} onended={(r) => noteRunEnded(r, runs)} />
+                  </Key>
+                ) : (
+                  <Panel title="Training">
+                    <EmptyState
+                      icon={Activity} title="Nothing is training"
+                      description={noDatasets.get() ? 'Add a dataset to train on, then start a run to watch it here.' : runList.get()!.length ? 'Start a run to watch its loss, mAP and samples update live here.' : 'Train your first detector: pick a dataset, a model size and go.'}
+                      actions={noDatasets.get() ? () => <Button icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button> : undefined}
+                    />
+                  </Panel>
+                )}
+            </div>{' '}
+            <AlsoRunning system={system.data} />{' '}
+            <div class="cols">
+              <div class="col-main"><RecentRuns all={runList.get()} recent={recent.get()} failed={runsFailed.get()} error={runs.error} retry={() => runs.refresh()} dsLabel={dsLabel} /></div>{' '}
+              <div class="col-side"><BestModels models={models} ready={rankReady.get()} top={topModels.get()} note={note.get()} /> <DatasetsPanel datasets={datasets} /></div>
             </div>
-          ) : null}{' '}
-          <div class="live" ref={(e) => (liveEl = e)} onfocusin={onLiveFocusIn} onfocusout={onLiveFocusOut}>
-            {runsFailed.get() ? (
-              <Panel title="Training"><ErrorState error={runs.error} retry={() => runs.refresh()} title="Could not check what is training" compact /></Panel>
-            ) : !runList.get() ? (
-              <Panel title="Training">
-                <div class="idle-sk" aria-busy="true" aria-label="Loading training">
-                  <Skeleton w="24px" h="24px" />
-                  <span class="l-20"><Skeleton w="120px" h="12px" /></span>
-                  <span class="l-20"><Skeleton w="min(320px, 100%)" h="10px" /></span>
-                  <span class="l-20"><Skeleton w="64px" h="10px" /></span>
-                  <span class="idle-cta"><Skeleton w="96px" h="var(--control-md)" /></span>
-                </div>
-              </Panel>
-            ) : live.get() ? (
-              <Key when={live.get()?.id}>
-                <LiveRunCard
-                  run={live.get()!}
-                  dataset={datasets.data && live.get() && !lookingUp(live.get()!.config.dataset_id) ? (dsById.get().get(live.get()!.config.dataset_id) ?? null) : datasets.error ? null : undefined}
-                  datasetName={live.get() ? dsLabel(live.get()!) : null}
-                  system={system} bind:lost={streamLost} onended={(r) => noteRunEnded(r, runs)}
-                />
-              </Key>
-            ) : (
-              <Panel title="Training">
-                <EmptyState
-                  icon={Activity} title="Nothing is training"
-                  description={noDatasets.get() ? 'Add a dataset to train on, then start a run to watch it here.' : runList.get()!.length ? 'Start a run to watch its loss, mAP and samples update live here.' : 'Train your first detector: pick a dataset, a model size and go.'}
-                  actions={noDatasets.get() ? () => <Button icon={Plus} href={href('/datasets?add=folder')}>Add dataset</Button> : undefined}
-                />
-              </Panel>
-            )}
-          </div>{' '}
-          <AlsoRunning system={system.data} />{' '}
-          <div class="cols">
-            <div class="col-main"><RecentRuns all={runList.get()} recent={recent.get()} failed={runsFailed.get()} error={runs.error} retry={() => runs.refresh()} dsLabel={dsLabel} /></div>{' '}
-            <div class="col-side"><BestModels models={models} ready={rankReady.get()} top={topModels.get()} note={note.get()} /> <DatasetsPanel datasets={datasets} /></div>
-          </div>
-        </>
-      )}
+          </>
+        )}
     </Page>
   );
 }

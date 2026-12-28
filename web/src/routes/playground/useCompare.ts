@@ -152,36 +152,27 @@ export function createCompareController(input: CompareControllerInput) {
       compare.set(true);
     } else { compare.set(false); inspectSide.set('a'); hoverB.set(null); pickedB.set(null); predictingB.set(false); }
   }
-
   function swapModels() {
     const aId = input.modelAId(), bId = modelBId.peek(), prevRunA = input.runOnA.peek(), prevRunB = runOnB.peek();
     if (!aId || !bId || (aId === bId && prevRunA === prevRunB)) return;
-    const s = input.source.peek(), prevPredA = input.predA.peek(), prevPredB = predB.peek();
-    const prevKeyA = input.predSourceKeyA.peek(), prevKeyB = predBSourceKey.peek();
-    const infA = untrack(() => infOf(prevRunB)), infB = untrack(() => infOf(prevRunA));
-    const infKeyA = inferenceConfigKey(infA), infKeyB = inferenceConfigKey(infB);
-    const prevO2oA = untrack(() => input.o2oA()), prevO2oB = o2oB.peek();
-    const pKeyA = untrack(() => presetKeyOf(prevRunB, infA, prevO2oB)), pKeyB = untrack(() => presetKeyOf(prevRunA, infB, prevO2oA));
+    const s = input.source.peek(), prevPredA = input.predA.peek(), prevPredB = predB.peek(), prevKeyA = input.predSourceKeyA.peek(), prevKeyB = predBSourceKey.peek();
+    const infA = untrack(() => infOf(prevRunB)), infB = untrack(() => infOf(prevRunA)), infKeyA = inferenceConfigKey(infA), infKeyB = inferenceConfigKey(infB);
+    const pKeyA = untrack(() => presetKeyOf(prevRunB, infA, o2oB.peek())), pKeyB = untrack(() => presetKeyOf(prevRunA, infB, input.o2oA()));
     const canReuse = (p: Prediction | null, id: string, on: RunOn, key: string | null, infKey: string, pKey: string) =>
       !!s && !!p && p.model_id === id && (p.backend ?? 'server') === on && key === sourceImageKey(s) && inferenceMetaKey(p.inference) === infKey && predPresetKey(p) === pKey;
     if (canReuse(prevPredB, bId, prevRunB, prevKeyB, infKeyA, pKeyA)) reuseSwapA = swapKey(bId, s!, prevRunB, infKeyA, pKeyA);
     if (canReuse(prevPredA, aId, prevRunA, prevKeyA, infKeyB, pKeyB)) reuseSwapB = swapKey(aId, s!, prevRunA, infKeyB, pKeyB);
     pickedModelB.set(aId); input.runOnA.set(prevRunB); runOnB.set(prevRunA);
     input.predA.set(prevPredB); input.predSourceKeyA.set(prevKeyB); predB.set(prevPredA); predBSourceKey.set(prevKeyA);
-    input.hoverA.set(null); input.pickedA.set(null); hoverB.set(null); pickedB.set(null);
-    input.chooseModelA(bId);
+    input.hoverA.set(null); input.pickedA.set(null); hoverB.set(null); pickedB.set(null); input.chooseModelA(bId);
   }
-
   const consumeReuseA = (id: string, s: Source, on: RunOn): boolean => {
-    const inf = untrack(() => infOf(on));
-    const match = reuseSwapA !== null && reuseSwapA === swapKey(id, s, on, inferenceConfigKey(inf), untrack(() => presetKeyOf(on, inf, input.o2oA())));
+    const inf = untrack(() => infOf(on)), match = reuseSwapA !== null && reuseSwapA === swapKey(id, s, on, inferenceConfigKey(inf), untrack(() => presetKeyOf(on, inf, input.o2oA())));
     reuseSwapA = null;
     return match;
   };
-
   function clearResults(resetHidden: boolean) {
-    reuseSwapA = reuseSwapB = null;
-    predB.set(null); predBSourceKey.set(null); errorB.set(null); weightsMissingB.set(false);
+    reuseSwapA = reuseSwapB = null; predB.set(null); predBSourceKey.set(null); errorB.set(null); weightsMissingB.set(false);
     hoverB.set(null); pickedB.set(null); resetZoomState(zoom, false);
     if (resetHidden) hiddenBNames.set(new Set());
   }

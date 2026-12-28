@@ -39,16 +39,13 @@ export type Format = 'all' | 'yolo' | 'coco';
 export type SortKey = 'name' | 'images' | 'boxes' | 'classes';
 export interface DatasetListState { format: Format; sort: SortKey; q: string; view?: 'grid' | 'list'; }
 
-const FORMATS: readonly Format[] = ['all', 'yolo', 'coco'];
-const SORTS: readonly SortKey[] = ['name', 'images', 'boxes', 'classes'];
+const FORMATS: readonly Format[] = ['all', 'yolo', 'coco'], SORTS: readonly SortKey[] = ['name', 'images', 'boxes', 'classes'];
 const FORMAT_LABELS: Record<Format, string> = { all: 'All', yolo: 'YOLO', coco: 'COCO' };
 export const DEFAULT_STATE: DatasetListState = { format: 'all', sort: 'name', q: '' };
 
 export const readState = (query: URLSearchParams): DatasetListState => ({
   ...(query.get('view') === 'list' ? { view: 'list' as const } : {}),
-  format: readEnum(query.get('format'), FORMATS, 'all'),
-  sort: readEnum(query.get('sort'), SORTS, 'name'),
-  q: cleanQuery(query),
+  format: readEnum(query.get('format'), FORMATS, 'all'), sort: readEnum(query.get('sort'), SORTS, 'name'), q: cleanQuery(query),
 });
 
 export function writeState(s: DatasetListState, preserve?: URLSearchParams): string {
@@ -64,67 +61,36 @@ export const emptyFilterSummary = (s: Pick<DatasetListState, 'format' | 'q'>): s
   emptySummaryText(s.format === 'all' ? null : FORMAT_LABELS[s.format], s.q.trim(), 'datasets', 'found.', 'Try another format or search term.');
 
 const dsMem = createReturnMemory();
-export const leftForDataset = dsMem.leave;
-export const returnQuery = dsMem.restore;
+export const { leave: leftForDataset, restore: returnQuery } = dsMem;
 
 const SORT_OPTIONS: { value: SortKey; label: string }[] = [
-  { value: 'name', label: 'Name' }, { value: 'images', label: 'Most images' },
-  { value: 'boxes', label: 'Most boxes' }, { value: 'classes', label: 'Most classes' },
+  { value: 'name', label: 'Name' }, { value: 'images', label: 'Most images' }, { value: 'boxes', label: 'Most boxes' }, { value: 'classes', label: 'Most classes' },
 ];
-const SKELETON_ROWS = [0, 1, 2];
-const GENERATION_POLL_MS = 3000;
-const cmpName = (a: ListedDataset, b: ListedDataset) =>
-  a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id);
+const SKELETON_ROWS = [0, 1, 2], GENERATION_POLL_MS = 3000;
+const cmpName = (a: ListedDataset, b: ListedDataset) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id);
 const sameBase = (a: Dataset, b: Dataset) =>
-  a.name === b.name && a.path === b.path && a.format === b.format &&
-  a.splits.train === b.splits.train && a.splits.val === b.splits.val && a.splits.test === b.splits.test &&
-  a.classes.length === b.classes.length && a.classes.every((c, i) => c === b.classes[i]);
+  a.name === b.name && a.path === b.path && a.format === b.format && a.splits.train === b.splits.train && a.splits.val === b.splits.val && a.splits.test === b.splits.test && a.classes.length === b.classes.length && a.classes.every((c, i) => c === b.classes[i]);
 
 export default function Datasets() {
-  setCrumbs({ label: 'Datasets' });
-  ownCreateAction();
-
-  const listed = new Resource((s) => hub.api.datasets(s));
-  const details = signal<ReadonlyMap<string, ListedDataset>>(new Map());
-  const detailTrigger = signal(0);
-  let wantFresh = false, wantRecover = false, detailSeq = 0;
-  let detailCtrl: AbortController | null = null;
+  setCrumbs({ label: 'Datasets' }); ownCreateAction();
+  const listed = new Resource((s) => hub.api.datasets(s)), details = signal<ReadonlyMap<string, ListedDataset>>(new Map()), detailTrigger = signal(0);
+  let wantFresh = false, wantRecover = false, detailSeq = 0, detailCtrl: AbortController | null = null;
   onCleanup(() => { detailSeq++; detailCtrl?.abort(); detailCtrl = null; });
-
   const reread = () => { wantFresh = true; void listed.refresh(); };
-  const patchDetail = (id: string, entry: ListedDataset) =>
-    details.set((cur) => { const next = new Map(cur); next.set(id, entry); return next; });
+  const patchDetail = (id: string, entry: ListedDataset) => details.set((cur) => new Map(cur).set(id, entry));
 
   let lastBack = untrack(() => hub.back);
+  effect(() => { const now = hub.back; if (now !== lastBack) { lastBack = now; if (hub.mode !== 'connecting') wantRecover = true; } });
   effect(() => {
-    const now = hub.back;
-    if (now === lastBack) return;
-    lastBack = now;
-    if (hub.mode !== 'connecting') wantRecover = true;
-  });
-
-  effect(() => {
-    const list = listed.data;
-    void detailTrigger.get();
-    if (!list) {
-      detailSeq++; detailCtrl?.abort(); detailCtrl = null; wantFresh = false; wantRecover = false;
-      return void details.set(new Map());
-    }
+    const list = listed.data; void detailTrigger.get();
+    if (!list) { detailSeq++; detailCtrl?.abort(); detailCtrl = null; wantFresh = wantRecover = false; return void details.set(new Map()); }
     if (untrack(() => listed.error || listed.stale || (listed.refreshing && (wantFresh || wantRecover)))) return;
-    const api = untrack(() => hub.api), fresh = wantFresh, recover = wantRecover;
-    wantFresh = false; wantRecover = false;
-    const seq = ++detailSeq;
-    detailCtrl?.abort();
-    const ctl = (detailCtrl = new AbortController());
-    const prev = untrack(() => details.get());
-    const seed = new Map<string, ListedDataset>();
-    const toFetch: Dataset[] = [];
+    const api = untrack(() => hub.api), fresh = wantFresh, recover = wantRecover; wantFresh = wantRecover = false;
+    const seq = ++detailSeq; detailCtrl?.abort();
+    const ctl = (detailCtrl = new AbortController()), prev = untrack(() => details.get()), seed = new Map<string, ListedDataset>(), toFetch: Dataset[] = [];
     for (const d of list) {
       const existing = prev.get(d.id);
-      if (!fresh && !recover && existing && !existing.pending && (existing.stats || existing.problem) && sameBase(existing, d)) {
-        seed.set(d.id, existing);
-        continue;
-      }
+      if (!fresh && !recover && existing && !existing.pending && (existing.stats || existing.problem) && sameBase(existing, d)) { seed.set(d.id, existing); continue; }
       const known = fresh ? undefined : missingError(api, d.id);
       if (known !== undefined) {
         const prob = datasetProblem(known);
@@ -135,41 +101,27 @@ export default function Datasets() {
       toFetch.push(d);
     }
     details.set(seed);
-    for (const d of toFetch) {
-      void readDataset(api, d.id, () => api.dataset(d.id, ctl.signal), fresh).then(
-        (full) => !ctl.signal.aborted && seq === detailSeq && patchDetail(d.id, full),
-        (e: unknown) => !ctl.signal.aborted && seq === detailSeq && patchDetail(d.id, { ...d, problem: datasetProblem(e) }),
-      );
-    }
+    for (const d of toFetch) void readDataset(api, d.id, () => api.dataset(d.id, ctl.signal), fresh).then(
+      (full) => !ctl.signal.aborted && seq === detailSeq && patchDetail(d.id, full),
+      (e: unknown) => !ctl.signal.aborted && seq === detailSeq && patchDetail(d.id, { ...d, problem: datasetProblem(e) }),
+    );
   });
 
   let wasRefreshing = false;
   effect(() => {
     const refreshing = listed.refreshing;
-    if (wasRefreshing && !refreshing && !!listed.data && !listed.error && !listed.stale && (wantFresh || wantRecover)) {
-      untrack(() => detailTrigger.set((n) => n + 1));
-    }
+    if (wasRefreshing && !refreshing && !!listed.data && !listed.error && !listed.stale && (wantFresh || wantRecover)) untrack(() => detailTrigger.set((n) => n + 1));
     wasRefreshing = refreshing;
   });
 
-  const datasetsData = computed<ListedDataset[] | undefined>(() => {
-    const list = listed.data;
-    if (!list) return undefined;
-    const map = details.get();
-    return list.map((d) => map.get(d.id) ?? { ...d, pending: true });
-  });
-
+  const datasetsData = computed<ListedDataset[] | undefined>(() => { const list = listed.data; if (!list) return undefined; const map = details.get(); return list.map((d) => map.get(d.id) ?? { ...d, pending: true }); });
   const seen = datasetChanges.peek();
   effect(() => { if (datasetChanges.get() !== seen) untrack(reread); });
 
   const waiting = signal<{ what: string; since: number } | null>(null);
   effect(() => {
     const list = listed.data, server = untrack(() => hub.server), g = untrack(() => pendingGeneration(server));
-    if (!g || !list || landed(g, list)) {
-      waiting.set(null);
-      if (g && list) generationEnded(g);
-      return;
-    }
+    if (!g || !list || landed(g, list)) { waiting.set(null); if (g && list) generationEnded(g); return; }
     waiting.set({ what: g.what ?? `Generating ${g.name}`, since: g.since });
     let live = true, t: ReturnType<typeof setTimeout>;
     const later = () => live && (t = setTimeout(tick, GENERATION_POLL_MS));
@@ -182,22 +134,14 @@ export default function Datasets() {
     later();
     return () => { live = false; clearTimeout(t); };
   });
-
   useVisibilityRefresh(() => !listed.loading && reread());
 
   const { open: adding, kind: addMode, show: add } = useAddParamDialog<'folder' | 'synthetic'>({
-    routeName: 'datasets', fallback: 'folder',
-    parse: (p) => (p === 'folder' || p === 'synthetic' ? p : null),
-    clear: () => {
-      const rest = new URLSearchParams(router.route.query);
-      rest.delete('add');
-      router.go(`/datasets${rest.toString() ? `?${rest}` : ''}`, { replace: true });
-    },
+    routeName: 'datasets', fallback: 'folder', parse: (p) => (p === 'folder' || p === 'synthetic' ? p : null),
+    clear: () => { const rest = new URLSearchParams(router.route.query); rest.delete('add'); router.go(`/datasets${rest.toString() ? `?${rest}` : ''}`, { replace: true }); },
   });
-
   const { query, format, sort, view } = useListUrlSync({
-    routeName: 'datasets', path: '/datasets', childRoute: 'dataset',
-    read: readState, write: writeState, leave: leftForDataset, restore: returnQuery,
+    routeName: 'datasets', path: '/datasets', childRoute: 'dataset', read: readState, write: writeState, leave: leftForDataset, restore: returnQuery,
     init: (s) => {
       const query = signal(s.q), format = signal<Format>(s.format), sort = signal<SortKey>(s.sort), view = signal<'grid' | 'list'>(s.view ?? 'grid');
       return {
@@ -209,46 +153,25 @@ export default function Datasets() {
     },
   });
 
-  const searchEl = signal<HTMLInputElement | undefined>(undefined);
-  const { liveNote, announce, isAlive } = useAnnounce();
-  function clearFilters() { query.set(''); format.set('all'); announce('Cleared dataset filters.'); focusInput(searchEl, isAlive); }
-
-  const formatCounts = computed(() => {
-    const c = { all: 0, yolo: 0, coco: 0 };
-    for (const d of listed.data ?? []) { c.all++; if (d.format === 'yolo') c.yolo++; else if (d.format === 'coco') c.coco++; }
-    return c;
-  }, { equals: shallowEqual });
+  const searchEl = signal<HTMLInputElement | undefined>(undefined), { liveNote, announce, isAlive } = useAnnounce();
+  const clearFilters = () => { query.set(''); format.set('all'); announce('Cleared dataset filters.'); focusInput(searchEl, isAlive); };
+  const formatCounts = computed(() => { const c = { all: 0, yolo: 0, coco: 0 }; for (const d of listed.data ?? []) { c.all++; if (d.format === 'yolo') c.yolo++; else if (d.format === 'coco') c.coco++; } return c; }, { equals: shallowEqual });
   const shown = computed(() => {
     const q = query.get().trim().toLowerCase(), f = format.get(), s = sort.get();
     return (datasetsData.get() ?? [])
       .filter((d) => (f === 'all' || d.format === f) && (!q || `${d.name} ${d.path} ${d.format} ${d.id}`.toLowerCase().includes(q)))
-      .sort((a, b) => {
-        if (s === 'images') return (b.problem ? -1 : imageCount(b)) - (a.problem ? -1 : imageCount(a)) || cmpName(a, b);
-        if (s === 'boxes') return (b.problem ? -1 : (b.stats?.boxes ?? -1)) - (a.problem ? -1 : (a.stats?.boxes ?? -1)) || cmpName(a, b);
-        if (s === 'classes') return b.classes.length - a.classes.length || cmpName(a, b);
-        return cmpName(a, b);
-      });
+      .sort((a, b) => (s === 'images' ? (b.problem ? -1 : imageCount(b)) - (a.problem ? -1 : imageCount(a)) : s === 'boxes' ? (b.problem ? -1 : (b.stats?.boxes ?? -1)) - (a.problem ? -1 : (a.stats?.boxes ?? -1)) : s === 'classes' ? b.classes.length - a.classes.length : 0) || cmpName(a, b));
   });
-
   const facts = computed<string[] | null>(() => {
     const list = datasetsData.get();
     if (!list?.length) return null;
-    const boxes = list.reduce((a, d) => a + (d.stats?.boxes ?? 0), 0);
-    const images = list.reduce((a, d) => a + (d.problem ? 0 : imageCount(d)), 0);
+    const boxes = list.reduce((a, d) => a + (d.stats?.boxes ?? 0), 0), images = list.reduce((a, d) => a + (d.problem ? 0 : imageCount(d)), 0);
     return [count(list.length, 'dataset'), count(images, 'image'), boxes ? count(boxes, 'box') : ''].filter(Boolean);
   });
   const emptySummary = computed(() => emptyFilterSummary({ format: format.get(), q: query.get() }));
-  const filterStatus = useFilterStatus({
-    isFiltered: () => format.get() !== 'all' || query.get().trim().length > 0,
-    total: () => listed.data?.length, shown: () => shown.get().length, one: 'dataset', many: 'datasets', requireNonEmpty: true,
-    formatAll: (all) => count(all, 'dataset'),
-  });
-
-  const offline = computed(() => !listed.data && isDisconnected(listed.error));
-  const hasData = computed(() => (listed.data ? listed.data.length > 0 : !listed.error));
-  const hasRows = computed(() => (listed.data ? shown.get().length > 0 : !listed.error));
-  const canLabel = computed(() => !hub.lacks(LABEL_FEATURE));
-  const phone = usePhone();
+  const filterStatus = useFilterStatus({ isFiltered: () => format.get() !== 'all' || query.get().trim().length > 0, total: () => listed.data?.length, shown: () => shown.get().length, one: 'dataset', many: 'datasets', requireNonEmpty: true, formatAll: (all) => count(all, 'dataset') });
+  const offline = computed(() => !listed.data && isDisconnected(listed.error)), hasData = computed(() => (listed.data ? listed.data.length > 0 : !listed.error));
+  const hasRows = computed(() => (listed.data ? shown.get().length > 0 : !listed.error)), canLabel = computed(() => !hub.lacks(LABEL_FEATURE)), phone = usePhone();
 
   return (
     <>
@@ -304,16 +227,8 @@ export default function Datasets() {
                 : listed.data?.length === 0 ? (
                   <EmptyState
                     icon={Images} title="No datasets yet"
-                    description={canLabel.get()
-                      ? 'Register a folder of images you have labeled (YOLO or COCO), try FOLO in a minute with a generated set of shapes, or have an agent label your images.'
-                      : 'Register a folder of images you have labeled (YOLO or COCO), or try FOLO in a minute with a generated set of shapes.'}
-                    actions={() => (
-                      <>
-                        <Button icon={FolderOpen} onclick={() => add('folder')}>Register folder</Button>
-                        <Button icon={Sparkles} onclick={() => add('synthetic')}>Generate sample set</Button>
-                        {canLabel.get() ? <Button icon={Tags} href={href('/datasets/label')}>Label images</Button> : null}
-                      </>
-                    )}
+                    description={canLabel.get() ? 'Register a folder of images you have labeled (YOLO or COCO), try FOLO in a minute with a generated set of shapes, or have an agent label your images.' : 'Register a folder of images you have labeled (YOLO or COCO), or try FOLO in a minute with a generated set of shapes.'}
+                    actions={() => (<><Button icon={FolderOpen} onclick={() => add('folder')}>Register folder</Button><Button icon={Sparkles} onclick={() => add('synthetic')}>Generate sample set</Button>{canLabel.get() ? <Button icon={Tags} href={href('/datasets/label')}>Label images</Button> : null}</>)}
                   />
                 ) : <EmptyState icon={Search} title="No datasets match" description={emptySummary.get()} actions={() => <Button size="sm" onclick={clearFilters}>Clear filters</Button>} />}
             </div>

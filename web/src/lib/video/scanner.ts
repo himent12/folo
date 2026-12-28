@@ -9,10 +9,8 @@ import { DisappearanceDetector, scoreModelDisagreement, scoreUncertainty, type D
 
 export interface DecodedVideoFrame { clip: string; timestampMs: number; width: number; height: number; rgba: Uint8ClampedArray; blob?: Blob; }
 export interface VideoFrameSource {
-  readonly clip: string; readonly durationMs: number; readonly width: number; readonly height: number;
-  readonly fps?: number; readonly role?: ClipRole;
-  seekFrame(timestampMs: number, signal?: AbortSignal): Promise<DecodedVideoFrame>;
-  dispose(): void;
+  readonly clip: string; readonly durationMs: number; readonly width: number; readonly height: number; readonly fps?: number; readonly role?: ClipRole;
+  seekFrame(timestampMs: number, signal?: AbortSignal): Promise<DecodedVideoFrame>; dispose(): void;
 }
 export interface HtmlVideoSourceOptions { fps?: number; role?: ClipRole; seekTimeoutMs?: number; metadataTimeoutMs?: number; signal?: AbortSignal; }
 export interface FrameDetector { readonly modelId?: string; readonly modelName?: string; detect(frame: DecodedVideoFrame, signal?: AbortSignal): Promise<ScoredBox[]>; dispose?(): void; }
@@ -33,18 +31,10 @@ export interface ScanVideoOptions {
   sources: readonly VideoFrameSource[]; detector: FrameDetector; compareDetector?: FrameDetector | null;
   samplingConfig?: SamplingConfig; selectionOptions?: ReviewSelectionOptions; uncertaintyOptions?: UncertaintyOptions;
   disappearanceOptions?: DisappearanceOptions; disagreementOptions?: DisagreementOptions;
-  /** Gap (ms) above which temporal trackers reset between consecutive samples. Default: max(2500, 2.5 * burstStepSec). */
-  burstResetGapMs?: number;
-  /** Externally owned ByteTrack tracker (caller keeps ownership). */
-  tracker?: Tracker | null;
-  /** Factory for a scan-scoped ByteTrack tracker; always freed in `finally`. */
-  createTracker?: () => Promise<Tracker | null> | Tracker | null;
-  /** Maximum encoded blobs cached during scanning before re-encoding uncached winners in a second pass. Default: 64. */
-  maxCachedJpegs?: number;
-  encodeFrame?: (frame: DecodedVideoFrame) => Promise<Blob>; jpegQuality?: number;
+  burstResetGapMs?: number; tracker?: Tracker | null; createTracker?: () => Promise<Tracker | null> | Tracker | null;
+  maxCachedJpegs?: number; encodeFrame?: (frame: DecodedVideoFrame) => Promise<Blob>; jpegQuality?: number;
   signal?: AbortSignal; onProgress?: (progress: ScanProgress) => void;
 }
-
 export interface ScanVideoResult {
   plan: SamplingPlan; selectedFrames: SelectedVideoFrame[]; representativeFrames: SelectedVideoFrame[];
   selection: ReviewSelectionResult; warnings: string[]; cancelled: boolean;
@@ -59,37 +49,25 @@ const abortError = () => new DOMException('Video scan aborted.', 'AbortError');
 export const isAbortError = (err: unknown) =>
   (err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError');
 
-/** Disambiguates duplicate video clip names (e.g. two `game.mp4` files from different folders) while preserving extensions. */
+/** Disambiguates duplicate video clip names while preserving extensions. */
 export function uniqueClipName(raw: string, used: Set<string>): string {
   const base = raw.trim() || 'video.mp4';
-  if (!used.has(base)) { used.add(base); return base; }
+  if (!used.has(base)) return used.add(base), base;
   const dot = base.lastIndexOf('.'), [stem, ext] = dot > 0 ? [base.slice(0, dot), base.slice(dot)] : [base, ''];
-  for (let k = 2; ; k++) {
-    const candidate = `${stem}-${k}${ext}`;
-    if (!used.has(candidate)) { used.add(candidate); return candidate; }
-  }
+  for (let k = 2; ; k++) { const c = `${stem}-${k}${ext}`; if (!used.has(c)) return used.add(c), c; }
 }
 
 const sanitizeStem = (name: string) => name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'clip';
-
-export function frameFileName(clip: string, timestampMs: number, frameIndex: number, ext = 'jpg'): string {
-  return `${sanitizeStem(clip)}-t${Math.max(0, Math.round(timestampMs))}ms-f${Math.max(0, Math.round(frameIndex))}.${ext}`;
-}
-
+export const frameFileName = (clip: string, timestampMs: number, frameIndex: number, ext = 'jpg'): string =>
+  `${sanitizeStem(clip)}-t${Math.max(0, Math.round(timestampMs))}ms-f${Math.max(0, Math.round(frameIndex))}.${ext}`;
 /** Match the frame name to its actual encoding, including the headless BMP fallback. */
-export function encodedFrameName(candidate: CandidateFrame, blob: Blob): string {
-  return frameFileName(candidate.clip, candidate.timestampMs, candidate.frameIndex, blob.type === 'image/bmp' ? 'bmp' : blob.type === 'image/png' ? 'png' : 'jpg');
-}
+export const encodedFrameName = (candidate: CandidateFrame, blob: Blob): string =>
+  frameFileName(candidate.clip, candidate.timestampMs, candidate.frameIndex, blob.type === 'image/bmp' ? 'bmp' : blob.type === 'image/png' ? 'png' : 'jpg');
 
 /** Deterministic 64-bit content digest over RGBA pixels (two independent 32-bit FNV-1a lanes). */
 export function computeFrameContentKey(rgba: Uint8ClampedArray | Uint8Array, width: number, height: number): string {
-  let h1 = 0x811c9dc5 ^ (width & 0xffff) ^ ((height & 0xffff) << 16);
-  let h2 = 0x050c5d1f ^ (height & 0xffff) ^ ((width & 0xffff) << 16);
-  for (let i = 0; i < rgba.length; i++) {
-    const v = rgba[i]!;
-    h1 = Math.imul(h1 ^ v, 0x01000193);
-    h2 = Math.imul(h2 ^ ((v + i) & 0xff), 0x85ebca6b);
-  }
+  let h1 = 0x811c9dc5 ^ (width & 0xffff) ^ ((height & 0xffff) << 16), h2 = 0x050c5d1f ^ (height & 0xffff) ^ ((width & 0xffff) << 16);
+  for (let i = 0; i < rgba.length; i++) { const v = rgba[i]!; h1 = Math.imul(h1 ^ v, 0x01000193); h2 = Math.imul(h2 ^ ((v + i) & 0xff), 0x85ebca6b); }
   return `rgba:${width}x${height}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
@@ -99,12 +77,9 @@ export function encodeRgbaToBmp24(rgba: Uint8ClampedArray | Uint8Array, width: n
   const buf = new Uint8Array(totalBytes), view = new DataView(buf.buffer);
   buf[0] = 0x42; buf[1] = 0x4d;
   view.setUint32(2, totalBytes, true); view.setUint32(10, 54, true); view.setUint32(14, 40, true);
-  view.setInt32(18, width, true); view.setInt32(22, -height, true);
-  view.setUint16(26, 1, true); view.setUint16(28, 24, true); view.setUint32(34, pixelBytes, true);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0, s = y * width * 4, d = 54 + y * rowStride; x < width; x++, s += 4, d += 3) {
-      buf[d] = rgba[s + 2]!; buf[d + 1] = rgba[s + 1]!; buf[d + 2] = rgba[s]!;
-    }
+  view.setInt32(18, width, true); view.setInt32(22, -height, true); view.setUint16(26, 1, true); view.setUint16(28, 24, true); view.setUint32(34, pixelBytes, true);
+  for (let y = 0; y < height; y++) for (let x = 0, s = y * width * 4, d = 54 + y * rowStride; x < width; x++, s += 4, d += 3) {
+    buf[d] = rgba[s + 2]!; buf[d + 1] = rgba[s + 1]!; buf[d + 2] = rgba[s]!;
   }
   return new Blob([buf], { type: 'image/bmp' });
 }
@@ -138,22 +113,16 @@ export async function encodeFrameToJpeg(frame: DecodedVideoFrame, quality = 0.9)
 /** Creates a browser `HTMLVideoElement` + reusable 2D canvas `VideoFrameSource` with seek abort/timeout and URL cleanup. */
 export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: string, opts?: HtmlVideoSourceOptions): Promise<VideoFrameSource> {
   if (opts?.signal?.aborted) throw abortError();
-  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-    throw new Error('createHtmlVideoFrameSource requires a browser DOM environment.');
-  }
-  const clip = clipName?.trim() || ('name' in file && typeof file.name === 'string' && file.name ? file.name : 'video.mp4');
-  const url = URL.createObjectURL(file);
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') throw new Error('createHtmlVideoFrameSource requires a browser DOM environment.');
+  const clip = clipName?.trim() || ('name' in file && typeof file.name === 'string' && file.name ? file.name : 'video.mp4'), url = URL.createObjectURL(file);
   const video = Object.assign(document.createElement('video'), { muted: true, playsInline: true, preload: 'auto' });
-  const seekTimeoutMs = Math.max(500, opts?.seekTimeoutMs ?? DEFAULT_SEEK_TIMEOUT_MS);
-  const metadataTimeoutMs = Math.max(500, opts?.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS);
+  const seekTimeoutMs = Math.max(500, opts?.seekTimeoutMs ?? DEFAULT_SEEK_TIMEOUT_MS), metadataTimeoutMs = Math.max(500, opts?.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS);
   let disposed = false, cancelPendingSeek: ((err: Error) => void) | null = null;
   const disposedErr = () => new Error(`VideoFrameSource for "${clip}" has been disposed.`);
-
   const cleanupUrl = () => {
     if (disposed) return;
     disposed = true;
-    const pending = cancelPendingSeek; cancelPendingSeek = null;
-    pending?.(disposedErr());
+    const pending = cancelPendingSeek; cancelPendingSeek = null; pending?.(disposedErr());
     video.pause(); video.removeAttribute('src'); video.load(); URL.revokeObjectURL(url);
   };
 
@@ -164,24 +133,20 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
       const finish = (err?: unknown) => {
         if (done) return;
         done = true; clearTimeout(timer);
-        video.removeEventListener('loadedmetadata', onLoaded); video.removeEventListener('error', onError);
-        opts?.signal?.removeEventListener('abort', onAbort);
+        video.removeEventListener('loadedmetadata', onLoaded); video.removeEventListener('error', onError); opts?.signal?.removeEventListener('abort', onAbort);
         if (err) reject(err); else resolve();
       };
       const onLoaded = () => finish(), onError = () => finish(new Error(`Could not decode metadata for video "${clip}".`)), onAbort = () => finish(abortError());
       const timer = setTimeout(() => finish(new Error(`Timed out loading video metadata for "${clip}".`)), metadataTimeoutMs);
-      video.addEventListener('loadedmetadata', onLoaded); video.addEventListener('error', onError);
-      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      video.addEventListener('loadedmetadata', onLoaded); video.addEventListener('error', onError); opts?.signal?.addEventListener('abort', onAbort, { once: true });
       video.src = url;
       if (video.readyState >= 1) finish();
     });
     if (opts?.signal?.aborted) throw abortError();
   } catch (err) { cleanupUrl(); throw err; }
 
-  const width = Math.max(1, video.videoWidth || 1), height = Math.max(1, video.videoHeight || 1);
-  const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-  const canvas = Object.assign(document.createElement('canvas'), { width, height });
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const width = Math.max(1, video.videoWidth || 1), height = Math.max(1, video.videoHeight || 1), durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  const canvas = Object.assign(document.createElement('canvas'), { width, height }), ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) { cleanupUrl(); throw new Error('Browser 2D canvas context unavailable for video frame decoding.'); }
 
   return {
@@ -210,8 +175,7 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
           cancelPendingSeek = onDispose;
           for (const [ev, fn] of events) video.addEventListener(ev, fn);
           signal?.addEventListener('abort', onAbort, { once: true });
-          if (needsSeek) video.currentTime = targetSec;
-          else if (video.readyState >= 2) settle();
+          if (needsSeek) video.currentTime = targetSec; else if (video.readyState >= 2) settle();
         });
       }
       if (disposed) throw disposedErr();
@@ -223,10 +187,7 @@ export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: s
   };
 }
 
-function encodedDetector(
-  meta: { modelId?: string; modelName?: string; encodeFrame?: (f: DecodedVideoFrame) => Promise<Blob>; jpegQuality?: number },
-  predict: (blob: Blob, signal?: AbortSignal) => Promise<{ boxes: ScoredBox[] }>,
-): FrameDetector {
+function encodedDetector(meta: { modelId?: string; modelName?: string; encodeFrame?: (f: DecodedVideoFrame) => Promise<Blob>; jpegQuality?: number }, predict: (blob: Blob, signal?: AbortSignal) => Promise<{ boxes: ScoredBox[] }>): FrameDetector {
   const encode = meta.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, meta.jpegQuality ?? 0.9));
   return {
     modelId: meta.modelId, modelName: meta.modelName,
@@ -257,9 +218,8 @@ export function createWasmFrameDetector(opts: WasmFrameDetectorOptions): FrameDe
   }
   const cacheTag = opts.tag?.trim() || (opts.file ? undefined : `video-scan:${opts.modelId}:${++nextWasmTagSeq}`);
   return encodedDetector(opts, (blob, signal) => opts.engine.predict({
-    modelId: opts.modelId, file: opts.file ?? null, download: opts.download, tag: cacheTag,
-    weightsFormat: opts.weightsFormat, backend: opts.backend, precision: opts.precision, signal,
-    image: () => Promise.resolve(blob),
+    modelId: opts.modelId, file: opts.file ?? null, download: opts.download, tag: cacheTag, weightsFormat: opts.weightsFormat,
+    backend: opts.backend, precision: opts.precision, signal, image: () => Promise.resolve(blob),
     options: { conf: opts.conf ?? 0.25, iou: opts.iou ?? 0.7, maxDet: opts.maxDet ?? 300 },
   }));
 }
@@ -276,16 +236,12 @@ function lowestCacheEntry(cache: Map<string, CachedBlobEntry>, allowRep: boolean
   return key !== null ? { key, score } : null;
 }
 
-/**
- * Scans one or more `VideoFrameSource`s with bounded burst sampling, active-learning signal extraction,
- * optional ByteTrack tracking with burst resets, bounded JPEG blob memory, and deterministic top-K ranking.
- */
+/** Scans `VideoFrameSource`s with bounded burst sampling, active-learning signals, optional ByteTrack, bounded JPEG cache, and top-K ranking. */
 export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoResult> {
   const startedAt = Date.now(), signal = opts.signal;
   const encode = opts.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, opts.jpegQuality ?? 0.9));
   const maxCachedJpegs = Math.max(0, Math.floor(opts.maxCachedJpegs ?? DEFAULT_MAX_CACHED_JPEGS));
-  const burstStepSec = opts.samplingConfig?.burstStepSec ?? DEFAULT_SAMPLING_CONFIG.burstStepSec;
-  const strideSec = opts.samplingConfig?.strideSec ?? DEFAULT_SAMPLING_CONFIG.strideSec;
+  const burstStepSec = opts.samplingConfig?.burstStepSec ?? DEFAULT_SAMPLING_CONFIG.burstStepSec, strideSec = opts.samplingConfig?.strideSec ?? DEFAULT_SAMPLING_CONFIG.strideSec;
   const burstResetGapMs = Math.max(100, opts.burstResetGapMs ?? Math.max(2500, Math.round(Math.max(burstStepSec, strideSec) * 2500)));
 
   const seenClips = new Set<string>();
@@ -298,32 +254,27 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
 
   const clipSpecs: ClipSpec[] = opts.sources.map((s) => ({ clip: s.clip, durationSec: s.durationMs / 1000, fps: s.fps, role: s.role }));
   opts.onProgress?.({ clipIndex: 0, clipName: opts.sources[0]?.clip ?? '', processedSamples: 0, totalSamples: 0, candidatesFound: 0, phase: 'planning' });
-  const plan = planVideoSampling(clipSpecs, opts.samplingConfig), warnings = [...plan.warnings];
-  const byClip = new Map<string, SamplePoint[]>();
+  const plan = planVideoSampling(clipSpecs, opts.samplingConfig), warnings = [...plan.warnings], byClip = new Map<string, SamplePoint[]>();
   for (const pt of [...plan.samples, ...plan.representativeHoldout]) {
     const list = byClip.get(pt.clip);
     if (list) list.push(pt); else byClip.set(pt.clip, [pt]);
   }
   for (const list of byClip.values()) list.sort((a, b) => a.timestampMs - b.timestampMs);
 
-  const totalSamples = plan.samples.length + plan.representativeHoldout.length;
-  const sourceByClip = new Map(opts.sources.map((s) => [s.clip, s]));
+  const totalSamples = plan.samples.length + plan.representativeHoldout.length, sourceByClip = new Map(opts.sources.map((s) => [s.clip, s]));
   let ownedTracker = false, tracker: Tracker | null = opts.tracker ?? null;
   if (!tracker && opts.createTracker) { tracker = await opts.createTracker(); ownedTracker = tracker !== null; }
   const usedTracker = tracker !== null, disappearance = new DisappearanceDetector(opts.disappearanceOptions);
   const candidates: CandidateFrame[] = [], blobCache = new Map<string, CachedBlobEntry>();
-  let maxRetainedBlobs = 0, processedSamples = 0, decodedFrames = 0, lastClipIndex = 0, cancelled = false;
-  let lastClipName = opts.sources[0]?.clip ?? '';
+  let maxRetainedBlobs = 0, processedSamples = 0, decodedFrames = 0, lastClipIndex = 0, cancelled = false, lastClipName = opts.sources[0]?.clip ?? '';
 
-  const progress = (phase: ScanPhase, candidatesFound = candidates.length) =>
-    opts.onProgress?.({ clipIndex: lastClipIndex, clipName: lastClipName, processedSamples, totalSamples, candidatesFound, phase });
+  const progress = (phase: ScanPhase, candidatesFound = candidates.length) => opts.onProgress?.({ clipIndex: lastClipIndex, clipName: lastClipName, processedSamples, totalSamples, candidatesFound, phase });
   const cancelledResult = (candidatesFound: number): ScanVideoResult => (progress('cancelled', candidatesFound), {
     plan, selectedFrames: [], representativeFrames: [], selection: selectReviewFrames([], opts.selectionOptions),
     warnings, cancelled: true, decodedFrames, elapsedMs: Date.now() - startedAt, usedTracker, maxRetainedBlobs,
   });
   const runOrCancel = async <T,>(fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> => {
-    try { return { ok: true, value: await fn() }; }
-    catch (err) { if (signal?.aborted || isAbortError(err)) return { ok: false }; throw err; }
+    try { return { ok: true, value: await fn() }; } catch (err) { if (signal?.aborted || isAbortError(err)) return { ok: false }; throw err; }
   };
 
   const maybeCacheBlob = async (id: string, frame: DecodedVideoFrame, priority: number, representative: boolean): Promise<void> => {
@@ -335,10 +286,7 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
     }
     const blob = frame.blob ?? await encode(frame);
     if (signal?.aborted) return;
-    if (blobCache.size >= maxCachedJpegs) {
-      const victim = lowestCacheEntry(blobCache, true);
-      if (victim) blobCache.delete(victim.key);
-    }
+    if (blobCache.size >= maxCachedJpegs) { const victim = lowestCacheEntry(blobCache, true); if (victim) blobCache.delete(victim.key); }
     blobCache.set(id, { blob, priority, representative });
     if (blobCache.size > maxRetainedBlobs) maxRetainedBlobs = blobCache.size;
   };
@@ -358,32 +306,21 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
         const frame = sought.value; decodedFrames++;
         if (signal?.aborted) { cancelled = true; break outer; }
 
-        const dhash = dhashRgba(frame.rgba, frame.width, frame.height);
-        const lumaGrid = lumaGrid64x36Rgba(frame.rgba, frame.width, frame.height);
-        const contentKey = computeFrameContentKey(frame.rgba, frame.width, frame.height);
-        const det = await runOrCancel(() => opts.detector.detect(frame, signal));
+        const dhash = dhashRgba(frame.rgba, frame.width, frame.height), lumaGrid = lumaGrid64x36Rgba(frame.rgba, frame.width, frame.height);
+        const contentKey = computeFrameContentKey(frame.rgba, frame.width, frame.height), det = await runOrCancel(() => opts.detector.detect(frame, signal));
         if (!det.ok || signal?.aborted) { cancelled = true; break outer; }
-        const boxes = det.value;
-        const id = `${source.clip}#${pt.frameIndex}@${frame.timestampMs}:${pt.representative ? 'rep' : 'scan'}`;
+        const boxes = det.value, id = `${source.clip}#${pt.frameIndex}@${frame.timestampMs}:${pt.representative ? 'rep' : 'scan'}`;
         const base = { id, clip: source.clip, timestampMs: frame.timestampMs, frameIndex: pt.frameIndex, width: frame.width, height: frame.height, dhash, lumaGrid, contentKey, boxes };
         let candidate: CandidateFrame;
 
         if (pt.representative) {
           prevWasRep = true;
-          candidate = {
-            ...base, reasons: ['representative_holdout'], detail: 'Representative untouched test holdout frame',
-            uncertaintyScore: 0, disappearanceScore: 0, disagreementScore: 0, priorityScore: 0, splitHint: 'test', representative: true,
-          };
+          candidate = { ...base, reasons: ['representative_holdout'], detail: 'Representative untouched test holdout frame', uncertaintyScore: 0, disappearanceScore: 0, disagreementScore: 0, priorityScore: 0, splitHint: 'test', representative: true };
         } else {
-          if (pt.isBurstStart || prevWasRep || (prevScanTs !== null && (frame.timestampMs - prevScanTs) > burstResetGapMs)) {
-            tracker?.reset(); disappearance.reset();
-          }
+          if (pt.isBurstStart || prevWasRep || (prevScanTs !== null && frame.timestampMs - prevScanTs > burstResetGapMs)) { tracker?.reset(); disappearance.reset(); }
           prevWasRep = false; prevScanTs = frame.timestampMs;
-          const trackableBoxes: TrackableBox[] = tracker
-            ? tracker.update(boxes).map(({ class: cls, name, score, x1, y1, x2, y2, track_id }) => ({ class: cls, name, score, x1, y1, x2, y2, track_id }))
-            : boxes;
-          const unc = scoreUncertainty(boxes, opts.uncertaintyOptions);
-          const dis = disappearance.update(trackableBoxes, frame.width, frame.height);
+          const trackableBoxes: TrackableBox[] = tracker ? tracker.update(boxes).map(({ class: cls, name, score, x1, y1, x2, y2, track_id }) => ({ class: cls, name, score, x1, y1, x2, y2, track_id })) : boxes;
+          const unc = scoreUncertainty(boxes, opts.uncertaintyOptions), dis = disappearance.update(trackableBoxes, frame.width, frame.height);
           let disagreeScore = 0, disagreeDetail: string | null = null;
           if (opts.compareDetector) {
             const cmp = await runOrCancel(() => opts.compareDetector!.detect(frame, signal));
@@ -398,10 +335,7 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
           if (dis.detail) details.push(dis.detail);
           if (disagreeScore > 0) { reasons.push('disagreement'); if (disagreeDetail) details.push(disagreeDetail); }
           const priorityScore = computePriorityScore({ uncertaintyScore: unc.score, disappearanceScore: dis.score, disagreementScore: disagreeScore, emptyDrop: dis.emptyDrop });
-          candidate = {
-            ...base, reasons, detail: details.join('; '), uncertaintyScore: unc.score, disappearanceScore: dis.score,
-            disagreementScore: disagreeScore, priorityScore, splitHint: pt.splitRole, representative: false,
-          };
+          candidate = { ...base, reasons, detail: details.join('; '), uncertaintyScore: unc.score, disappearanceScore: dis.score, disagreementScore: disagreeScore, priorityScore, splitHint: pt.splitRole, representative: false };
         }
 
         candidates.push(candidate);
@@ -425,10 +359,7 @@ export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoR
         if (!blob) {
           const src = sourceByClip.get(candidate.clip);
           if (!src) throw new Error(`Missing VideoFrameSource for clip "${candidate.clip}" during frame encoding.`);
-          const encoded = await runOrCancel(async () => {
-            const frame = await src.seekFrame(candidate.timestampMs, signal);
-            return signal?.aborted ? null : (frame.blob ?? await encode(frame));
-          });
+          const encoded = await runOrCancel(async () => { const frame = await src.seekFrame(candidate.timestampMs, signal); return signal?.aborted ? null : (frame.blob ?? await encode(frame)); });
           if (!encoded.ok || !encoded.value || signal?.aborted) { cancelled = true; break; }
           blob = encoded.value;
         }

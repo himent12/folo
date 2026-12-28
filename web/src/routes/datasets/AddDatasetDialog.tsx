@@ -22,44 +22,34 @@ import { noTraining } from '../dataset/health';
 import { datasetsChanged, generationEnded, generationStarted, pageLeaving, whenStaying } from './changes';
 import { isUnlabeled } from './problem';
 
-/** Allowed dataset identifier pattern (1–64 ASCII alphanumeric, `.`, `_`, `-`). */
+/** Allowed dataset name pattern (1–64 chars starting with ASCII alphanumeric). */
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
-/** Nearest valid dataset name to `raw`, or null when nothing usable remains. */
+/** Normalizes arbitrary input into a valid dataset name, or `null` if none can be formed. */
 export function suggestName(raw: string): string | null {
   const n = raw.trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 64).replace(/[-._]+$/, '');
   return NAME_RE.test(n) ? n : null;
 }
-
-/** Trims surrounding whitespace and one matching pair of quotes (Windows "Copy as path"). */
+/** Trims whitespace and matching surrounding single/double quotes from a pasted filesystem path. */
 export function cleanPath(raw: string): string {
   const t = raw.trim(), m = /^(["'])(.*)\1$/s.exec(t);
   return (m ? m[2]! : t).trim();
 }
-
-/** True for drive (`D:\`, `D:/`), UNC share (`\\host`), or absolute POSIX (`/`) paths. */
+/** True when `path` is an absolute POSIX or Windows drive path. */
 export const isFullPath = (path: string): boolean => /^([A-Za-z]:[\\/]|[\\/])/.test(path);
-
-/** Derives a valid default dataset name from a folder, `data.yaml`, or COCO `annotations/*.json` path. */
+/** Derives a suggested dataset name from a folder, YAML, or COCO annotations path. */
 export function nameFromPath(path: string): string {
   const parts = path.split(/[\\/]+/).filter(Boolean);
   let last = parts.at(-1) ?? '';
   if (/\.(json|ya?ml)$/i.test(last)) {
     const dir = parts.at(-2);
-    if (/\.ya?ml$/i.test(last) && dir) last = dir;
-    else if (dir?.toLowerCase() === 'annotations' && parts.length > 2) last = parts.at(-3)!;
-    else last = last.replace(/\.json$/i, '');
+    last = /\.ya?ml$/i.test(last) && dir ? dir : dir?.toLowerCase() === 'annotations' && parts.length > 2 ? parts.at(-3)! : last.replace(/\.json$/i, '');
   }
   return suggestName(last.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/-{2,}/g, '-')) ?? '';
 }
-
-/** Returns `base`, or `base-2`, `base-3`, ... (case-insensitive, <= 64 chars) if already taken. */
+/** Appends a numeric suffix (`-2`, `-3`, …) when `base` collides case-insensitively with `taken`. */
 export function uniqueName(base: string, taken: ReadonlySet<string>): string {
   if (!base || !taken.has(base.toLowerCase())) return base;
-  for (let n = 2; ; n++) {
-    const name = `${base.slice(0, 64 - String(n).length - 1)}-${n}`;
-    if (!taken.has(name.toLowerCase())) return name;
-  }
+  for (let n = 2; ; n++) { const name = `${base.slice(0, 64 - String(n).length - 1)}-${n}`; if (!taken.has(name.toLowerCase())) return name; }
 }
 
 type Mode = 'folder' | 'synthetic';

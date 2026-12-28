@@ -386,7 +386,6 @@ css`
   .insights .jump b { color: var(--text-primary); font-weight: var(--weight-medium); }
   .insights .jump:hover { border-color: var(--line-strong); background: var(--bg-hover); color: var(--text-primary); }
   .insights .jump.active { border-color: var(--text-tertiary); background: var(--bg-active); color: var(--text-primary); }
-  .insights .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
   .insights .facts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
   .insights .fact { white-space: nowrap; }
   .insights .fact + .fact::before { content: '·'; margin-right: var(--space-2); color: var(--text-tertiary); }
@@ -456,7 +455,7 @@ css`
   @media (hover: hover) { .clear-cls:hover { background: var(--bg-hover); border-color: var(--line-strong); } }
   .clear-cls .truncate { min-width: 0; }
   .bars:hover button:not(:hover) .fill { opacity: 0.45; }
-  .stats .sw { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+  .stats .sw { width: 10px; height: 10px; }
   .track { height: 12px; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
   .stats .fill { display: block; height: 100%; border-radius: 2px; transition: opacity var(--dur-fast) var(--ease-standard); }
   .count, .pct { text-align: right; }

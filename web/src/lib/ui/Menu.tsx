@@ -1,10 +1,9 @@
 /** Overflow menu ("⋯"): WAI-ARIA menu button on desktop and shared bottom sheet (`ui/Dialog`) on phones. */
 import Ellipsis from '$icons/ellipsis';
-import { computed, createUniqueId, css, defaults, Dynamic, effect, For, MediaQuery, onCleanup, signal, tick } from 'fw';
-import { media } from '$lib/design/tokens';
+import { computed, createUniqueId, css, defaults, Dynamic, effect, For, onCleanup, signal, tick } from 'fw';
 import Button from './Button';
 import Dialog from './Dialog';
-import { isOccludedByDialog, offAll, on } from './internal';
+import { isOccludedByDialog, offAll, on, usePhone } from './internal';
 import type { IconType } from './types';
 
 export interface MenuItem { label: string; icon?: IconType; href?: string; onclick?: () => void; danger?: boolean; }
@@ -14,7 +13,7 @@ export default function Menu(props: MenuProps) {
   const p = defaults(props, { variant: 'secondary', icon: Ellipsis, disabled: false, fixed: false });
   const listId = `${createUniqueId()}-list`, open = signal(false), root = signal<HTMLElement>(), list = signal<HTMLElement>(), active = signal(0);
   const shown = computed(() => [...p.items.filter((i) => !i.danger), ...p.items.filter((i) => i.danger)]);
-  const phone = new MediaQuery(media.phone, false), at = signal<{ top: number; right: number; max: number | null } | null>(null);
+  const phone = usePhone(), at = signal<{ top: number; right: number; max: number | null } | null>(null);
   let alive = true, typed = '', typedAt = 0;
   onCleanup(() => { alive = false; });
 
@@ -126,20 +125,16 @@ export default function Menu(props: MenuProps) {
   return (
     <>
       <div class="menu" ref={root}>
-        {p.text
-          ? <Button variant={p.variant} size={p.variant === 'ghost' ? 'sm' : undefined} icon={p.icon} disabled={p.disabled} aria-label={p.label} aria-haspopup="menu" aria-expanded={open.get()} aria-controls={listId} onclick={toggle} onkeydown={ontrigger}>{p.text}</Button>
-          : <Button variant={p.variant} size={p.variant === 'ghost' ? 'sm' : undefined} icon={p.icon} disabled={p.disabled} aria-label={p.label} title={p.label} aria-haspopup="menu" aria-expanded={open.get()} aria-controls={listId} onclick={toggle} onkeydown={ontrigger} />}
+        {p.text ? (
+          <Button variant={p.variant} size={p.variant === 'ghost' ? 'sm' : undefined} icon={p.icon} disabled={p.disabled} aria-label={p.label} aria-haspopup="menu" aria-expanded={open.get()} aria-controls={listId} onclick={toggle} onkeydown={ontrigger}>{p.text}</Button>
+        ) : (
+          <Button variant={p.variant} size={p.variant === 'ghost' ? 'sm' : undefined} icon={p.icon} disabled={p.disabled} aria-label={p.label} title={p.label} aria-haspopup="menu" aria-expanded={open.get()} aria-controls={listId} onclick={toggle} onkeydown={ontrigger} />
+        )}
         {open.get() && !phone.current ? (
-          <div class="list" class:fixed={p.fixed} id={listId} role="menu" aria-label={p.label} ref={list} style:top={p.fixed && at.get() ? `${at.get()!.top}px` : undefined} style:right={p.fixed && at.get() ? `${at.get()!.right}px` : undefined} style:max-height={p.fixed && at.get()?.max != null ? `${at.get()!.max}px` : undefined} onkeydown={onkeydown} onfocusin={onfocusin}>
-            {entriesList()}
-          </div>
+          <div class="list" class:fixed={p.fixed} id={listId} role="menu" aria-label={p.label} ref={list} style:top={p.fixed && at.get() ? `${at.get()!.top}px` : undefined} style:right={p.fixed && at.get() ? `${at.get()!.right}px` : undefined} style:max-height={p.fixed && at.get()?.max != null ? `${at.get()!.max}px` : undefined} onkeydown={onkeydown} onfocusin={onfocusin}>{entriesList()}</div>
         ) : null}
       </div>
-      {phone.current ? (
-        <Dialog bind:open={open} title={p.label} size="sm">
-          {open.get() ? <div class="sheet" id={listId} role="menu" aria-label={p.label} ref={list} onkeydown={onkeydown} onfocusin={onfocusin}>{entriesList()}</div> : null}
-        </Dialog>
-      ) : null}
+      {phone.current ? <Dialog bind:open={open} title={p.label} size="sm">{open.get() ? <div class="sheet" id={listId} role="menu" aria-label={p.label} ref={list} onkeydown={onkeydown} onfocusin={onfocusin}>{entriesList()}</div> : null}</Dialog> : null}
     </>
   );
 }

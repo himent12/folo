@@ -76,14 +76,7 @@ export function mockAgents(codex: boolean): LabelAgent[] {
 }
 
 export type ImgSource = { spec: MockDatasetSpec; index: number } | { blob: Blob; key: string };
-type Img = LabelImage & {
-  from: ImgSource;
-  before: { status: LabelImageStatus; error: string | null } | null;
-  failures: number;
-  contentKey: string;
-  dhash: bigint | null;
-  lumaGrid: Uint8Array | null;
-};
+type Img = LabelImage & { from: ImgSource; before: { status: LabelImageStatus; error: string | null } | null; failures: number; contentKey: string; dhash: bigint | null; lumaGrid: Uint8Array | null };
 type Run = {
   agent: LabelAgentId; model: string | null; effort: LabelEffort; fast: boolean; note: string;
   startedAt: number; finishedAt: number | null; ids: string[]; left: Set<string>;
@@ -174,23 +167,18 @@ export class MockLabeling {
     this.#run(failed, { agent: 'claude' }, t0 - 25 * HOUR);
     for (const im of failed.images) if (im.status === 'labeling') this.#giveBack(im);
     Object.assign(failed.run!, { outcome: 'failed', finishedAt: t0 - 25 * HOUR + 4000, error: 'Not logged in · Please run /login', hint: 'Sign in to Claude Code on the server’s machine (run `claude` and follow /login), then start the run again.' });
-    failed.run!.usage.calls = 1;
-    failed.usage.calls += 1;
+    failed.run!.usage.calls = 1; failed.usage.calls += 1;
     this.#log(failed, t0 - 25 * HOUR + 4000, 'error', `${AGENT_NAME.claude} stopped: Not logged in · Please run /login (${runSummary(failed.run!)})`);
 
     const done = seedJob('lb_51d0', 'fasteners-review', ['bolt', 'nut', 'washer', 'screw'], 'Label every bolt, nut, washer and screw, also partly hidden ones. A spring washer is a washer.', t0 - 5 * HOUR, 'ds_fasteners', 600, 36, 'line');
-    this.#run(done, { agent: 'claude' }, t0 - 3 * HOUR);
-    this.advance(done, t0 - 3 * HOUR + 30 * MIN);
-    this.#run(done, { agent: 'claude', note: 'Washers under a nut count too.' }, t0 - 2 * HOUR);
-    this.advance(done, t0);
+    this.#run(done, { agent: 'claude' }, t0 - 3 * HOUR); this.advance(done, t0 - 3 * HOUR + 30 * MIN);
+    this.#run(done, { agent: 'claude', note: 'Washers under a nut count too.' }, t0 - 2 * HOUR); this.advance(done, t0);
     done.images.slice(4, 7).forEach((im, k) => Object.assign(im, { boxes: im.boxes.slice(0, Math.max(1, im.boxes.length - k)), source: 'manual' }));
     for (const im of done.images.slice(20, 22)) Object.assign(im, { boxes: [], source: 'manual' });
     for (const im of done.images.slice(0, 22)) im.reviewed = true;
 
     const live = seedJob('lb_3f9a', 'shapes-sorting', ['circle', 'square', 'triangle', 'star'], 'Label every circle, square, triangle and star, also partly hidden ones. Ignore hexagons and crosses.', t0 - 40 * MIN, 'ds_shapes_hard', 0, 96, 'tray');
-    this.#run(live, { agent: 'claude', model: 'sonnet', effort: 'low' }, t0 - 12_000);
-    this.advance(live, t0);
-
+    this.#run(live, { agent: 'claude', model: 'sonnet', effort: 'low' }, t0 - 12_000); this.advance(live, t0);
     seedJob('lb_7c21', 'warehouse-bins', ['bolt', 'nut', 'washer', 'screw'], 'Label every bolt, nut, washer and screw, also partly hidden ones. Ignore the rivets on the conveyor.', t0 - 20 * MIN, 'ds_fasteners', 900, 40, 'bin');
   }
 
@@ -383,47 +371,31 @@ export class MockLabeling {
     return { added: added.map(serializeImage), skipped, job: this.#emitJob(job) };
   }
 
-  #notLabeling(im: Img) {
-    if (im.status === 'labeling') throw conflict('label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.');
-  }
-  #claim(j: Job, im: Img) {
-    this.#notLabeling(im);
-    const r = j.run;
-    if (r && !r.outcome && r.ids.slice(r.applied * r.batch).includes(im.id)) r.left.add(im.id);
-  }
-
+  #notLabeling(im: Img) { if (im.status === 'labeling') throw conflict('label_job_active', `${im.file} is with the agent right now.`, 'Change it once that call is done, or stop the run.'); }
+  #claim(j: Job, im: Img) { this.#notLabeling(im); const r = j.run; if (r && !r.outcome && r.ids.slice(r.applied * r.batch).includes(im.id)) r.left.add(im.id); }
   #loadImage(id: string, imageId: string, now: number, expect?: string) {
-    const j = this.#job(id, now), im = this.#image(j, imageId);
-    const rev = boxRevision(im.boxes);
+    const j = this.#job(id, now), im = this.#image(j, imageId), rev = boxRevision(im.boxes);
     if (expect !== undefined && expect !== rev) throw conflict('label_boxes_changed', `image '${im.id}' has other boxes than revision ${expect} (now ${rev})`);
     return { j, im };
   }
-
   updateImage(id: string, imageId: string, boxes: Box[], now: number, expect?: string): LabelImage {
-    const { j, im } = this.#loadImage(id, imageId, now, expect);
-    const clipped = this.#clipBoxes(j, im.width, im.height, boxes);
+    const { j, im } = this.#loadImage(id, imageId, now, expect), clipped = this.#clipBoxes(j, im.width, im.height, boxes);
     this.#claim(j, im);
     Object.assign(im, { boxes: clipped, status: 'labeled', source: 'manual', error: null, reviewed: true });
-    const out = this.#emitImage(j, im);
-    this.#emitJob(j);
+    const out = this.#emitImage(j, im); this.#emitJob(j);
     return out;
   }
-
   reviewImage(id: string, imageId: string, reviewed: boolean, now: number, expect?: string): LabelImage {
     const { j, im } = this.#loadImage(id, imageId, now, expect);
     this.#notLabeling(im);
     if (im.status !== 'labeled') throw badBody(`image '${imageId}' has no labels to mark reviewed: save its boxes instead`);
-    this.#claim(j, im);
-    im.reviewed = reviewed;
+    this.#claim(j, im); im.reviewed = reviewed;
     return this.#emitImage(j, im);
   }
-
   deleteImage(id: string, imageId: string, now: number) {
     const { j, im } = this.#loadImage(id, imageId, now);
-    this.#claim(j, im);
-    j.images = j.images.filter((x) => x !== im);
-    this.#hub.emit(j.id, (h) => h.removed?.({ id: im.id }));
-    this.#emitJob(j);
+    this.#claim(j, im); j.images = j.images.filter((x) => x !== im);
+    this.#hub.emit(j.id, (h) => h.removed?.({ id: im.id })); this.#emitJob(j);
   }
 
   start(id: string, body: StartLabeling, now: number): LabelJob {
@@ -538,10 +510,7 @@ export class MockLabeling {
     this.#emitJob(j);
   }
 
-  previewDataset(id: string, body: LabelDatasetRequest, now: number): LabelSplitSummary {
-    const j = this.#job(id, now);
-    return planMockLabelSplit(j.images, body).summary;
-  }
+  previewDataset = (id: string, body: LabelDatasetRequest, now: number): LabelSplitSummary => planMockLabelSplit(this.#job(id, now).images, body).summary;
 
   dataset(id: string, body: LabelDatasetRequest, taken: readonly string[], now: number): MockDatasetSpec {
     const j = this.#job(id, now);

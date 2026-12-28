@@ -22,7 +22,7 @@ import { href } from '$lib/router';
 import { watched } from '$lib/shell/runList';
 import Button from '$lib/ui/Button';
 import CodeText from '$lib/ui/CodeText';
-import Dialog from '$lib/ui/Dialog';
+import Dialog, { ConfirmDialog } from '$lib/ui/Dialog';
 import EmptyState from '$lib/ui/EmptyState';
 import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
@@ -316,19 +316,14 @@ export default function Cloud() {
       ) : null}
 
       {providers.data ? <ConnectDialog bind:open={connecting} providers={providers.data ?? []} onconnected={connected} /> : null}
-      <Dialog bind:open={leave.open} title={`Disconnect ${leave.item.get()?.name ?? ''}?`} description={`FOLO forgets ${secrets.get()}. Runs and models stay.`} size="sm" status={leave.status} footer={() => (
-        <><Button onclick={() => leave.open.set(false)}>Cancel</Button><Button variant="destructive" icon={Unplug} loading={leave.busy.get()} disabled={isHubConnecting()} onclick={disconnect}>Disconnect</Button></>
-      )} />
-      <Dialog bind:open={end.open} title={end.item.get()?.status === 'terminating' ? 'Retry termination?' : 'Terminate this instance?'} description={endText.get()} size="sm" status={end.status} footer={() => (
-        <><Button data-safe onclick={() => end.open.set(false)}>{end.item.get()?.status === 'terminating' ? 'Cancel' : 'Keep it running'}</Button><Button variant="destructive" icon={Power} loading={end.busy.get()} disabled={isHubConnecting()} onclick={terminate}>Terminate</Button></>
-      )} />
+      <ConfirmDialog open={leave.open.get()} onClose={() => leave.open.set(false)} busy={leave.busy.get()} guardClose={false} status={leave.status} title={`Disconnect ${leave.item.get()?.name ?? ''}?`} description={`FOLO forgets ${secrets.get()}. Runs and models stay.`} icon={Unplug} confirmDisabled={isHubConnecting()} confirmLabel="Disconnect" onConfirm={disconnect} />
+      <ConfirmDialog open={end.open.get()} onClose={() => end.open.set(false)} busy={end.busy.get()} guardClose={false} cancelSafe status={end.status} title={end.item.get()?.status === 'terminating' ? 'Retry termination?' : 'Terminate this instance?'} description={endText.get()} cancelLabel={end.item.get()?.status === 'terminating' ? 'Cancel' : 'Keep it running'} icon={Power} confirmDisabled={isHubConnecting()} confirmLabel="Terminate" onConfirm={terminate} />
     </>
   );
 }
 
 css`
   .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
-  .form :global(.seg) { justify-self: start; }
   .about { max-inline-size: var(--measure); color: var(--text-secondary); overflow-wrap: anywhere; }
   .form :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
   .form :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); }

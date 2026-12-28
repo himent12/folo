@@ -62,7 +62,17 @@ async function triggerStop(target: HTMLElement) {
 }
 
 describe('Run route lifecycle, failures, and dataset removal', () => {
-  it('handles not-found, delete replacement, metrics failure + Retry, and removed dataset (static + live)', async () => {
+  const openNever = async (change: Partial<RunT>, steps: Step[] = [], ready = '.metrics .never', prep?: (api: MockApi) => void) =>
+    openRun((rs) => rs.find((r) => r.status === 'completed')!, {
+      change: { epoch: 0, step: 0, best: null, model_id: null, ...change }, ready,
+      prep: (api) => {
+        api.runMetrics = async () => ({ steps, epochs: [] });
+        api.runLogs = async () => ({ lines: [{ t: '2026-11-11T10:00:00Z', level: 'error', message: 'dataset folder not found' }], total: 1 });
+        prep?.(api);
+      },
+    });
+
+  it('handles not-found and delete replacement', async () => {
     const { target: t404 } = openRoute('/runs/run_nope', () => <Run />, { api: 'normal' });
     await until(() => t404.textContent?.includes('Run not found'), 'not-found');
     expect([
@@ -80,7 +90,9 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
     await until(() => go.mock.calls.length > 0, 'navigation');
     expect(go).toHaveBeenCalledWith('/runs', { replace: true });
     go.mockRestore();
+  });
 
+  it('shows single Retry on metrics failure while log still loads', async () => {
     // Metrics failure shows single Retry while log still loads
     let failMetrics = true;
     const { target: tFail } = await openRun((rs) => rs.find((r) => r.status === 'completed')!, {
@@ -100,7 +112,9 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
     retries()[0]!.click();
     await until(() => q('#per-class tbody tr', tFail), 'reloaded');
     expect(retries()).toHaveLength(0);
+  });
 
+  it('handles removed dataset (static and live)', async () => {
     // Removed dataset keeps recorded name/classes without dead links
     const apiGone = new MockApi('normal', 0);
     const doneShapes = (await apiGone.runs()).find((r) => r.status === 'completed' && r.config.dataset_id === 'ds_shapes')!;
@@ -127,17 +141,7 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
     expect(q('.run-meta a[href^="#/datasets/"]', tLive)).toBeNull();
   });
 
-  it('handles never-trained, interrupted, first-epoch stopped runs, and failed-run Check dataset visibility', async () => {
-    const openNever = async (change: Partial<RunT>, steps: Step[] = [], ready = '.metrics .never', prep?: (api: MockApi) => void) =>
-      openRun((rs) => rs.find((r) => r.status === 'completed')!, {
-        change: { epoch: 0, step: 0, best: null, model_id: null, ...change }, ready,
-        prep: (api) => {
-          api.runMetrics = async () => ({ steps, epochs: [] });
-          api.runLogs = async () => ({ lines: [{ t: '2026-11-11T10:00:00Z', level: 'error', message: 'dataset folder not found' }], total: 1 });
-          prep?.(api);
-        },
-      });
-
+  it('handles never-trained, interrupted, and first-epoch stopped runs', async () => {
     const failed = { status: 'failed', error_code: 'data_error', error: "dataset folder 'D:/gone' not found" } as const;
     const { run, target } = await openNever(failed);
     const txt = target.textContent ?? '';
@@ -156,7 +160,10 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
     const stopTxt = tStop.textContent ?? '';
     expect([stopTxt.includes('Stopped during its first epoch'), stopTxt.includes('not validated'), stopTxt.includes('No samples: it ended before its first validation.')]).toEqual([true, true, true]);
     for (const s of ['Waiting for the first', 'after the first epoch', 'appear after the first validation']) expect(stopTxt).not.toContain(s);
+  });
 
+  it('controls failed-run Check dataset link visibility', async () => {
+    const failed = { status: 'failed', error_code: 'data_error', error: "dataset folder 'D:/gone' not found" } as const;
     // Check dataset link: kept while loading / 503, withdrawn when dataset gone
     const check = (t: HTMLElement) => qa<HTMLElement>('.c-acts a', t).find((a) => a.textContent?.trim() === 'Check dataset');
     const held = deferred();
@@ -179,7 +186,7 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
     expect(check(tErr)).toBeDefined();
   });
 
-  it('stops through LiveRun, gates/deduplicates Resume in palette, and isolates Stop dialog/toast across navigation', async () => {
+  it('stops through LiveRun and gates/deduplicates Resume in palette', async () => {
     const stopSpy = vi.spyOn(LiveRun.prototype, 'stop');
     const { target: tRun } = await openRun((rs) => rs.find((r) => r.status === 'running')!, { ready: 'button[aria-label="More run actions"]' });
     await triggerStop(tRun);
@@ -200,7 +207,9 @@ describe('Run route lifecycle, failures, and dataset removal', () => {
     expect(resumeSpy).toHaveBeenCalledTimes(1);
     gate.resolve({ ...stopped, status: 'running' });
     await Promise.resolve(); await Promise.resolve();
+  });
 
+  it('isolates Stop dialog and finished-epoch toast across navigation', async () => {
     // Stop dialog resets on navigation and ignores late errors
     const { api: nApi, target: tNav } = await openRun((rs) => rs.find((r) => r.status === 'running')!, { ready: 'button[aria-label="More run actions"]' });
     const other = (await nApi.runs()).find((r) => r.status === 'completed')!;
@@ -412,76 +421,44 @@ describe('Runs list: table geometry, URL sync, selection cap, menus, and queue/c
 
   it('holds durations, sort order and total at the last successful Runs poll until Retry succeeds', async () => {
     vi.useFakeTimers();
-    const media = stubMatchMedia(false), api = new MockApi('normal', 0), seed = await api.runs();
-    const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+    const media = stubMatchMedia(false), api = new MockApi('normal', 0), seed = await api.runs(), ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
     const live = { ...seed.find((r) => r.status === 'running')!, started: ago(40), paused_s: 10, created: ago(60) };
-    const done = { ...seed.find((r) => r.status === 'completed')!, started: ago(120), finished: ago(60) };
-    const list = [live, done], retry = deferred<RunT[]>();
+    const done = { ...seed.find((r) => r.status === 'completed')!, started: ago(120), finished: ago(60) }, list = [live, done], retry = deferred<RunT[]>();
     const reads = vi.spyOn(api, 'runs').mockResolvedValueOnce(list).mockResolvedValueOnce(list).mockRejectedValue(new Error('down'));
     const { target } = open('/runs?sort=duration&dir=desc', api);
     await tickFake(3000);
-    const durations = () => qa('td.cq-dur', target).map(textOf);
-    const total = () => textOf(q('header .wide-only', target));
-    expect(durations()).toEqual(['1m 00s', '33s']);
-    expect(q('.callout', target)).toBeNull();
-    await tickFake(3000);
-    expect(textOf(q('.callout', target))).toContain('seconds ago');
+    const durations = () => qa('td.cq-dur', target).map(textOf), total = () => textOf(q('header .wide-only', target));
+    expect([durations(), q('.callout', target)]).toEqual([['1m 00s', '33s'], null]);
+    await tickFake(3000); expect(textOf(q('.callout', target))).toContain('seconds ago');
     await tickFake(125_000);
-    expect(textOf(q('.callout', target))).toContain('2m ago');
-    expect(rowIds(target)).toEqual([done.id, live.id]);
-    expect(durations()).toEqual(['1m 00s', '33s']);
-    expect(total()).toContain('1m 33s of training');
-    expect(textOf(q('.badge.running.held', target))).toBe('Last known: Running');
-    expect(q('.badge.completed.held, .prog .accent', target)).toBeNull();
-    expect(textOf(q('tr:last-child time', target))).toBe('3m ago');
+    expect([
+      textOf(q('.callout', target)).includes('2m ago'), rowIds(target), durations(), total().includes('1m 33s of training'),
+      textOf(q('.badge.running.held', target)), q('.badge.completed.held, .prog .accent', target), textOf(q('tr:last-child time', target)),
+    ]).toEqual([true, [done.id, live.id], ['1m 00s', '33s'], true, 'Last known: Running', null, '3m ago']);
 
     media.setPhone(true);
-    expect(textOf(q('.rows .running.held', target))).toBe('Last known: Running');
-    expect(textOf(q('.rows li:last-child .r-meta', target))).toContain('Last known: Running');
-    expect(q('.r-prog.held', target)).toBeTruthy();
-    reads.mockReturnValueOnce(retry.promise);
-    click(btn(target, 'Retry'));
-    await tickFake(100);
-    expect(q('.callout', target)).toBeTruthy();
-    retry.resolve(list);
-    await tickFake();
-    expect(q('.callout, .badge.held, .r-prog.held', target)).toBeNull();
+    expect([textOf(q('.rows .running.held', target)), textOf(q('.rows li:last-child .r-meta', target)).includes('Last known: Running'), Boolean(q('.r-prog.held', target))]).toEqual(['Last known: Running', true, true]);
+    reads.mockReturnValueOnce(retry.promise); click(btn(target, 'Retry')); await tickFake(100); expect(q('.callout', target)).toBeTruthy();
+    retry.resolve(list); await tickFake(); expect(q('.callout, .badge.held, .r-prog.held', target)).toBeNull();
     media.setPhone(false);
-    expect(rowIds(target)).toEqual([live.id, done.id]);
-    expect(durations()).toEqual(['2m 41s', '1m 00s']);
-    expect(total()).toContain('3m 41s of training');
-    expect(q('.prog .accent', target)).toBeTruthy();
+    expect([rowIds(target), durations(), total().includes('3m 41s of training'), Boolean(q('.prog .accent', target))]).toEqual([[live.id, done.id], ['2m 41s', '1m 00s'], true, true]);
   });
 
   it('keeps the last Runs snapshot held after health recovers until a list response commits', async () => {
     vi.useFakeTimers();
-    const reach = new Reach(), api = new MockApi('normal', 0);
-    const list = (await api.runs()).filter((r) => r.status === 'running');
+    const reach = new Reach(), api = new MockApi('normal', 0), list = (await api.runs()).filter((r) => r.status === 'running');
     reach.reset(async () => { throw new Error('offline'); });
     vi.spyOn(hub, 'offline', 'get').mockImplementation(() => reach.offline);
     vi.spyOn(hub, 'back', 'get').mockImplementation(() => reach.back);
-    const reads = vi.spyOn(api, 'runs').mockResolvedValue(list);
-    const { target } = open('/runs', api);
+    const reads = vi.spyOn(api, 'runs').mockResolvedValue(list), { target } = open('/runs', api);
     await tickFake(24_000);
-    const elapsed = () => textOf(q('td.cq-dur', target));
-    const before = elapsed(), pending = deferred<RunT[]>(), recovery = deferred<RunT[]>();
+    const elapsed = () => textOf(q('td.cq-dur', target)), before = elapsed(), pending = deferred<RunT[]>(), recovery = deferred<RunT[]>();
     reads.mockReturnValueOnce(pending.promise).mockReturnValueOnce(recovery.promise);
-    await tickFake(3000);
-    await reach.suspect();
-    flushSync();
-    expect(q('.callout', target)).toBeTruthy();
-    reach.ok();
-    await tickFake(3000); // Health is back and the wall clock ticked, but neither read has answered.
-    expect(hub.offline).toBe(false);
-    expect(textOf(q('.callout', target))).toContain('Runs not refreshing');
-    expect(textOf(q('.badge.running.held', target))).toBe('Last known: Running');
-    expect(q('.prog .accent', target)).toBeNull();
-    expect(elapsed()).toBe(before);
-    recovery.resolve(list);
-    await tickFake();
-    expect(q('.callout, .badge.held', target)).toBeNull();
-    expect(q('.prog .accent', target)).toBeTruthy();
-    expect(elapsed()).not.toBe(before);
+    await tickFake(3000); await reach.suspect(); flushSync(); expect(q('.callout', target)).toBeTruthy();
+    reach.ok(); await tickFake(3000); // Health is back and the wall clock ticked, but neither read has answered.
+    expect([hub.offline, textOf(q('.callout', target)).includes('Runs not refreshing'), textOf(q('.badge.running.held', target)), q('.prog .accent', target), elapsed()]).toEqual([false, true, 'Last known: Running', null, before]);
+    recovery.resolve(list); await tickFake();
+    expect([q('.callout, .badge.held', target), Boolean(q('.prog .accent', target)), elapsed() !== before]).toEqual([null, true, true]);
   });
 
   it('times out hung Runs reads, resumes polling and ignores a late answer', async () => {
@@ -490,15 +467,9 @@ describe('Runs list: table geometry, URL sync, selection cap, menus, and queue/c
     const reads = vi.spyOn(api, 'runs').mockResolvedValueOnce(list).mockReturnValueOnce(stalled.promise).mockResolvedValue(list);
     const { target } = open('/runs', api);
     await tickFake(13_000);
-    expect(reads).toHaveBeenCalledTimes(2);
-    expect(textOf(q('.callout', target))).toContain('Runs not refreshing');
-    expect(qa('.badge.held', target)).toHaveLength(3);
-    await tickFake(2000);
-    expect(reads).toHaveBeenCalledTimes(3);
-    expect(q('.callout, .badge.held', target)).toBeNull();
-    stalled.resolve([]);
-    await tickFake();
-    expect(rowIds(target)).toHaveLength(list.length);
+    expect([reads.mock.calls.length, textOf(q('.callout', target)).includes('Runs not refreshing'), qa('.badge.held', target).length]).toEqual([2, true, 3]);
+    await tickFake(2000); expect([reads.mock.calls.length, q('.callout, .badge.held', target)]).toEqual([3, null]);
+    stalled.resolve([]); await tickFake(); expect(rowIds(target)).toHaveLength(list.length);
   });
 
   function expectSameColumns(table: HTMLTableElement) {
@@ -565,7 +536,7 @@ describe('Runs list: table geometry, URL sync, selection cap, menus, and queue/c
     lastUnmount(); flushSync(); expect(pageMeta.ownsCreate).toBe(false);
   });
 
-  it('syncs ?status/?sort/?q/?sel= across URL/Escape return, enforces 4-run cap tooltip, and handles ⋯ menus, durations, and dataset updates', async () => {
+  it('syncs ?status/?sort/?q/?sel= across URL/Escape return and enforces 4-run cap tooltip', async () => {
     const { target, api } = open('/runs?status=failed'), all = await api.runs(), failed = all.filter((r) => r.status === 'failed').length;
     expect(failed).toBeGreaterThan(0); await until(() => rowIds(target).length === failed, 'failed rows');
     expect((await until(() => q('.list-foot', target), 'footer')).textContent?.trim()).toBe(`${failed} of ${all.length} runs`);
@@ -606,7 +577,9 @@ describe('Runs list: table geometry, URL sync, selection cap, menus, and queue/c
     router.go(`/runs/${firstId}`); first.unmount(); router.go('/runs');
     const ret = mountView(() => <Runs />); await waitRows(ret.target);
     await until(() => location.hash === `#/runs?sel=${firstId},${secondId}` && qa('td.check input:checked', ret.target).length === 2, 'restored selection');
+  });
 
+  it('handles ⋯ menus, resumed durations, dataset updates, and phone select-to-compare', async () => {
     const apiM = new MockApi('normal', 0), runs = await apiM.runs(), done = runs.find((r) => r.status === 'completed' && r.model_id && r.dataset)!, running = runs.find((r) => r.status === 'running')!;
     const resumed = { ...done, started: '2026-11-10T18:00:00Z', finished: '2026-11-11T08:30:00Z', paused_s: 14 * 3600 };
     vi.spyOn(apiM, 'runs').mockResolvedValue(runs.map((r) => (r.id === done.id ? resumed : r)));

@@ -36,6 +36,7 @@ import type { IconType } from '$lib/ui/types';
 import { loopStatus, progressFacts } from '../bench/words';
 import { ChartRange } from '../run/RunCharts';
 import { RunModel } from '../run/runModel';
+import { usePhone } from '../routeUi';
 import { runGpu, starting, STARTING } from './newDatasets';
 
 const SIDE_CHART_H = 194;
@@ -196,7 +197,7 @@ export default function LiveRunCard(props: { run: Run; dataset?: Dataset | null;
 
   const model = new RunModel({ get run() { return r(); }, steps: live.stepsLog, epochs: live.epochsLog, get version() { return live.version; }, get lost() { return live.lost; } });
   model.horizon.set('observed');
-  const phoneQuery = new MediaQuery(media.phone, false), sideQuery = new MediaQuery(media.desktop, false);
+  const phoneQuery = usePhone(), sideQuery = new MediaQuery(media.desktop, false);
   const kpiSize = computed(() => (sideQuery.current ? 'lg' : 'md')), chartH = computed(() => (phoneQuery.current ? 186 : sideQuery.current ? SIDE_CHART_H : 246));
   const fit = model.unitFit(() => model.mapSeries.get(), () => chartH.get()), zoomed = computed(() => unitZoomed(fit.get()));
   const series = computed(() => (quiet() ? model.mapSeries.get().map((s) => ({ ...s, end: undefined })) : model.mapSeries.get()));

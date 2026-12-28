@@ -548,7 +548,6 @@ css`
   .drop { display: grid; border-radius: var(--radius-lg); background: var(--bg-inset); --vf-pad: var(--space-6); }
   .drop.dragging { background: color-mix(in srgb, var(--bg-inset), var(--accent-solid) 6%); }
   .form { display: grid; gap: var(--space-4); }
-  .form :global(.seg) { justify-self: start; }
   .form :global(.mono-input input) { font-family: var(--font-mono); font-size: var(--type-sm-size); }
   .form :global(.mono-input input::placeholder) { font-family: var(--font-sans); font-size: var(--type-base-size); color: var(--text-tertiary); }
   .nothing { padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--bg-inset); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-secondary); overflow-wrap: anywhere; }

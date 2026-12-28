@@ -53,16 +53,11 @@ export function stopMediaStream(stream: MediaStream | null | undefined): void {
 }
 
 const ERR_DENIED = 'Camera permission was denied. Allow camera access in your browser settings and try again.';
-const ERR_NOT_FOUND = 'No camera was found on this device.';
-const ERR_BUSY = 'The camera is already in use by another application or could not be opened.';
-const ERR_CONSTRAINTS = 'No camera matched the requested video constraints.';
+const ERR_NOT_FOUND = 'No camera was found on this device.', ERR_BUSY = 'The camera is already in use by another application or could not be opened.', ERR_CONSTRAINTS = 'No camera matched the requested video constraints.';
 const CAMERA_ERRORS: Record<string, string> = {
-  NotAllowedError: ERR_DENIED, PermissionDeniedError: ERR_DENIED, SecurityError: ERR_DENIED,
-  NotFoundError: ERR_NOT_FOUND, DevicesNotFoundError: ERR_NOT_FOUND,
-  NotReadableError: ERR_BUSY, TrackStartError: ERR_BUSY,
-  OverconstrainedError: ERR_CONSTRAINTS, ConstraintNotSatisfiedError: ERR_CONSTRAINTS,
+  NotAllowedError: ERR_DENIED, PermissionDeniedError: ERR_DENIED, SecurityError: ERR_DENIED, NotFoundError: ERR_NOT_FOUND, DevicesNotFoundError: ERR_NOT_FOUND,
+  NotReadableError: ERR_BUSY, TrackStartError: ERR_BUSY, OverconstrainedError: ERR_CONSTRAINTS, ConstraintNotSatisfiedError: ERR_CONSTRAINTS,
 };
-
 export function describeCameraError(err: unknown): string {
   if (err == null) return 'Camera access is unavailable in this browser or context (requires HTTPS or localhost with camera support).';
   const name = err instanceof Error ? err.name : typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
@@ -70,10 +65,8 @@ export function describeCameraError(err: unknown): string {
 }
 
 export function createFrameThrottle(opts: FrameThrottleOptions) {
-  const now = opts.now ?? (() => performance.now()), setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
-  const clearTimer = opts.clearTimer ?? ((id) => clearTimeout(id)), minInterval = Math.max(0, opts.minIntervalMs);
+  const now = opts.now ?? (() => performance.now()), setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms)), clearTimer = opts.clearTimer ?? ((id) => clearTimeout(id)), minInterval = Math.max(0, opts.minIntervalMs);
   let timer: ReturnType<typeof setTimeout> | null = null, lastTriggerAt = -Infinity, flight = false, pending = false, pendingImmediate = false;
-
   const clearPendingTimer = () => { if (timer !== null) { clearTimer(timer); timer = null; } };
   const fireNow = () => { clearPendingTimer(); pending = pendingImmediate = false; lastTriggerAt = now(); opts.onTrigger(); };
   const armTrailing = (immediate: boolean) => {
@@ -83,13 +76,10 @@ export function createFrameThrottle(opts: FrameThrottleOptions) {
     pending = true;
     if (timer === null) timer = setTimer(() => { timer = null; if (!flight && pending) fireNow(); }, Math.max(0, minInterval - elapsed));
   };
-
   return {
-    schedule: (immediate = false) => armTrailing(immediate),
-    beginFlight: () => { flight = true; },
+    schedule: (immediate = false) => armTrailing(immediate), beginFlight: () => { flight = true; },
     endFlight() { if (!flight) return; flight = false; if (pending) { const imm = pendingImmediate; pending = pendingImmediate = false; armTrailing(imm); } },
-    inFlight: () => flight,
-    cancel: () => { clearPendingTimer(); flight = pending = pendingImmediate = false; },
+    inFlight: () => flight, cancel: () => { clearPendingTimer(); flight = pending = pendingImmediate = false; },
   };
 }
 
@@ -97,9 +87,8 @@ export function createFpsTracker(windowSize = 10) {
   const cap = Math.max(2, windowSize), stamps: number[] = [], latencies: number[] = [];
   const snapshot = () => {
     if (!latencies.length) return { fps: 0, latencyMs: 0 };
-    const avgLatency = latencies.reduce((a, b) => a + b, 0) / latencies.length;
     const span = stamps.length >= 2 ? stamps.at(-1)! - stamps[0]! : 0;
-    return { fps: Math.round((span > 0 ? ((stamps.length - 1) * 1000) / span : 0) * 10) / 10, latencyMs: Math.round(avgLatency * 10) / 10 };
+    return { fps: Math.round((span > 0 ? ((stamps.length - 1) * 1000) / span : 0) * 10) / 10, latencyMs: Math.round((latencies.reduce((a, b) => a + b, 0) / latencies.length) * 10) / 10 };
   };
   return {
     record(latencyMs: number, atMs = performance.now()) {
@@ -107,8 +96,7 @@ export function createFpsTracker(windowSize = 10) {
       if (stamps.length > cap) { stamps.shift(); latencies.shift(); }
       return snapshot();
     },
-    reset: () => { stamps.length = latencies.length = 0; },
-    snapshot,
+    reset: () => { stamps.length = latencies.length = 0; }, snapshot,
   };
 }
 
@@ -483,13 +471,11 @@ export function useMediaSession(input: UseMediaSessionInput) {
   });
 
   function stopCameraTracksOnly() {
-    camSeq++;
-    const el = videoEl.peek();
+    camSeq++; const el = videoEl.peek();
     if (stream) releaseOwnedStream(stream, streamTrackCleanups, el);
     else { for (const off of streamTrackCleanups) off(); streamTrackCleanups = []; if (el?.srcObject) { el.pause(); el.srcObject = null; } }
     camActive.set(false); camStarting.set(false); camPaused.set(false); camDims.set(null);
   }
-
   function clearVideoState() {
     videoSeq++; cancelFrameObserver();
     containerStepKnown = initialVideoCaptured = false; lastFrameMediaTime = lastEmittedVideoTime = null; lastPresentedFrames = -1; rVfcDeltas = [];
@@ -499,20 +485,16 @@ export function useMediaSession(input: UseMediaSessionInput) {
     videoUrl.set(null); videoFileState.set(null); videoName.set(''); duration.set(0); currentTime.set(0); frameStep.set(DEFAULT_FRAME_STEP_SEC);
     playing.set(false); videoReady.set(false); seeking.set(false); awaitingCapture.set(false); videoErr.set(null); videoDims.set(null); frameSynced.set(false);
   }
-
   function resetSession(nextMode: MediaMode) {
     cancelCapture(); pendingForwardStep = false; clearFps(); clearVideoState(); stopCameraTracksOnly();
     camErr.set(null); lastFrameMeta.set(null); camStartMs = camFrameCount = videoFrameCount = 0;
     mode.set(nextMode); sessionSeq.set((n) => n + 1); input.onTrackReset?.();
   }
   const stopAll = (notify = false) => { const wasActive = mode.peek() !== 'none'; resetSession('none'); if (notify && wasActive) input.onStopped?.(); };
-
   function loadVideo(file: File) {
     resetSession('video');
     const seq = ++videoSeq; videoFileState.set(file); videoName.set(file.name); videoUrl.set(URL.createObjectURL(file));
-    void probeVideoFrameStep(file).then((step) => {
-      if (alive && seq === videoSeq && mode.peek() === 'video' && step !== null && isValidFrameStep(step)) { containerStepKnown = true; cancelFrameObserver(); frameStep.set(step); }
-    });
+    void probeVideoFrameStep(file).then((step) => { if (alive && seq === videoSeq && mode.peek() === 'video' && step !== null && isValidFrameStep(step)) { containerStepKnown = true; cancelFrameObserver(); frameStep.set(step); } });
   }
 
   async function startWebcam() {
@@ -593,31 +575,28 @@ export function useMediaSession(input: UseMediaSessionInput) {
     else discardStaleVideoFrame();
   };
 
-  type VidEv = Event & { currentTarget: HTMLVideoElement };
+  const onVideo = (fn: (v: HTMLVideoElement) => void) => (e: Event) => { if (mode.peek() === 'video') fn(e.currentTarget as HTMLVideoElement); };
   const videoEvents = {
-    onloadedmetadata: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'webcam') return syncDims(v, camDims); duration.set(Number.isFinite(v.duration) ? v.duration : 0); syncDims(v, videoDims); markVideoReady(v, false, false); videoErr.set(null); },
-    onloadeddata: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'webcam') return syncDims(v, camDims); syncDims(v, videoDims); previewTick.set((t) => t + 1); markVideoReady(v, true, true); },
-    oncanplay: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'video') markVideoReady(v, true, false); },
-    onseeking: () => { if (mode.peek() === 'video' && !seeking.peek()) beginSeek(); },
-    onseeked: ({ currentTarget: v }: VidEv) => {
-      if (mode.peek() !== 'video') return;
+    onloadedmetadata: (e: Event) => { const v = e.currentTarget as HTMLVideoElement; if (mode.peek() === 'webcam') return syncDims(v, camDims); duration.set(Number.isFinite(v.duration) ? v.duration : 0); syncDims(v, videoDims); markVideoReady(v, false, false); videoErr.set(null); },
+    onloadeddata: (e: Event) => { const v = e.currentTarget as HTMLVideoElement; if (mode.peek() === 'webcam') return syncDims(v, camDims); syncDims(v, videoDims); previewTick.set((t) => t + 1); markVideoReady(v, true, true); },
+    oncanplay: onVideo((v) => markVideoReady(v, true, false)),
+    onseeking: onVideo(() => { if (!seeking.peek()) beginSeek(); }),
+    onseeked: onVideo((v) => {
       const wasForward = pendingForwardStep; pendingForwardStep = false;
       if (!wasForward) resetVideoTrackState();
       seeking.set(false); currentTime.set(v.currentTime); videoReady.set(v.videoWidth > 0 && v.readyState >= 2); previewTick.set((t) => t + 1);
       if (!autoDetect.peek()) { frameSynced.set(false); awaitingCapture.set(false); } else if (!playing.peek()) scrubThrottle.schedule(false); else scheduleNextLiveTick();
-    },
-    ontimeupdate: ({ currentTarget: v }: VidEv) => { if (mode.peek() === 'video') currentTime.set(v.currentTime); },
-    onplay: ({ currentTarget: v }: VidEv) => {
-      if (mode.peek() !== 'video') return;
+    }),
+    ontimeupdate: onVideo((v) => currentTime.set(v.currentTime)),
+    onplay: onVideo((v) => {
       ensureFrameObserver(v, videoSeq); playing.set(true);
       if (autoDetect.peek()) scheduleNextLiveTick(); else { cancelCapture(); input.onFrameObsolete?.(); frameSynced.set(false); }
-    },
+    }),
     onpause: onVideoStop, onended: onVideoStop,
-    onerror: () => {
-      if (mode.peek() !== 'video') return;
+    onerror: onVideo(() => {
       cancelCapture(); input.onFrameObsolete?.(); videoReady.set(false); seeking.set(false); playing.set(false);
       videoErr.set('This browser could not decode the selected video file. Try an MP4 (H.264) or WebM video.');
-    },
+    }),
   };
 
   onWindow('pagehide', () => stopAll(false));

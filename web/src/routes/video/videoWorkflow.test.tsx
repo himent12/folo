@@ -92,13 +92,11 @@ describe('Video active learning: routing, LabelJobs link, and Playground handoff
 });
 
 describe('Video active learning: multi-clip scan, cancellation, filtering, and upload conflict handling', () => {
-  it('supports live progress + real cancellation, full multi-clip triage with empty-frame badge & filters, object URL cleanup, and ReservedTestUploadConflictError banner', async () => {
-    let seq = 0, callIdx = 0;
-    const created = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:video-test/${++seq}`);
-    const revoked = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  it('supports duplicate clip disambiguation, demo warnings, live scan progress, and real cancellation', async () => {
+    let callIdx = 0;
     const api = new MockApi('normal', 0), holdCall = deferred<Prediction>();
     let abortedSignal: AbortSignal | undefined;
-    const predictSpy = vi.spyOn(api as Api, 'predict').mockImplementation(async (_input, opts, sig) => {
+    vi.spyOn(api as Api, 'predict').mockImplementation(async (_input, opts, sig) => {
       if (++callIdx === 3) {
         abortedSignal = sig;
         sig?.addEventListener('abort', () => holdCall.reject(new DOMException('Aborted', 'AbortError')), { once: true });
@@ -107,7 +105,7 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
       return videoPrediction(opts.model_id, [{ class: 0, name: 'bolt', score: 0.9, x1: 180, y1: 160, x2: 240, y2: 230 }]);
     });
 
-    const { target, unmount } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
+    const { target } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
     await until(() => q<HTMLSelectElement>('select[id$="-primary"]', target)?.options.length, 'models loaded');
 
     stubHtmlVideoMetadata(12, 640, 360);
@@ -134,13 +132,26 @@ describe('Video active learning: multi-clip scan, cancellation, filtering, and u
     click(q<HTMLButtonElement>('button[data-cancel-scan]', target)!);
     await until(() => q('[data-scan-cancelled]', target), 'scan cancelled banner');
     expect([abortedSignal?.aborted, Boolean(q('[data-step-panel="footage"]', target))]).toEqual([true, true]);
+  });
+
+  it('runs multi-clip triage with empty-frame badge & filters, upload conflict banner, and object URL cleanup', async () => {
+    let seq = 0;
+    const created = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:video-test/${++seq}`);
+    const revoked = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const api = new MockApi('normal', 0);
+    const { target, unmount } = openRoute('/datasets/label/video', () => <VideoActiveLearning />, { api });
+    await until(() => q<HTMLSelectElement>('select[id$="-primary"]', target)?.options.length, 'models loaded');
+
+    click(q<HTMLButtonElement>('button[data-load-demo="three-clip"]', target)!);
+    typeIn(q<HTMLInputElement>('input[id$="-budget"]', target)!, 8);
+    typeIn(q<HTMLInputElement>('input[id$="-max-samples"]', target)!, 60);
 
     const compareSel = q<HTMLSelectElement>('select[id$="-compare"]', target)!;
     const altModelId = [...compareSel.options].find((o) => o.value !== '__none__')!.value;
     chooseOpt(compareSel, altModelId); expect(compareSel.value).toBe(altModelId);
 
     const perModelCall = new Map<string, number>();
-    predictSpy.mockImplementation(async (_input, opts) => {
+    vi.spyOn(api as Api, 'predict').mockImplementation(async (_input, opts) => {
       const n = (perModelCall.get(opts.model_id) ?? 0) + 1; perModelCall.set(opts.model_id, n);
       const isCompare = opts.model_id === altModelId;
       if (!isCompare && n === 4) return videoPrediction(opts.model_id, []);

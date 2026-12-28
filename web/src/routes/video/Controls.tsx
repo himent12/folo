@@ -34,53 +34,31 @@ export function StepAction(props: Omit<ButtonProps, 'disabled' | 'aria-described
 }
 
 /** Group related inputs, collapsing four or three columns to two on tablets and one on phones. */
-export function Fields(props: { columns: 2 | 3 | 4; children: JSX.Element }) {
-  return <div class="fields" class:three={props.columns === 3} class:four={props.columns === 4}>{props.children}</div>;
-}
-
+export const Fields = (props: { columns: 2 | 3 | 4; children: JSX.Element }) =>
+  <div class="fields" class:three={props.columns === 3} class:four={props.columns === 4}>{props.children}</div>;
 /** Pair a numeric control and its hint with the same field id. */
-export function NumberField(props: {
-  id: string; label: string; hint?: string; value: Signal<number>; disabled: boolean;
-  min: number; max: number; step?: number; suffix?: string;
-}) {
-  return (
-    <Field label={props.label} for={props.id} hint={props.hint}>
-      <Input id={props.id} type="number" min={props.min} max={props.max} step={props.step} suffix={props.suffix} bind:value={props.value} disabled={props.disabled} />
-    </Field>
-  );
-}
+export const NumberField = (props: { id: string; label: string; hint?: string; value: Signal<number>; disabled: boolean; min: number; max: number; step?: number; suffix?: string }) => (
+  <Field label={props.label} for={props.id} hint={props.hint}>
+    <Input id={props.id} type="number" min={props.min} max={props.max} step={props.step} suffix={props.suffix} bind:value={props.value} disabled={props.disabled} />
+  </Field>
+);
 
 /** Bind a workflow selection and its label to one id. */
-export function ChoiceField<T extends string>(props: {
-  id: string; label: string; hint?: string; optional?: boolean; value: Signal<T>;
-  options: SelectOption<T>[]; disabled: boolean; onchange?: (next: T) => void;
-}) {
-  const phone = usePhone();
-  const options = computed(() => (phone.current ? props.options : props.options.map(({ short: _short, ...rest }) => rest)));
-  return (
-    <Field label={props.label} for={props.id} hint={props.hint} optional={props.optional}>
-      <Select id={props.id} bind:value={props.value} options={options.get()} disabled={props.disabled} onchange={props.onchange} />
-    </Field>
-  );
+export function ChoiceField<T extends string>(props: { id: string; label: string; hint?: string; optional?: boolean; value: Signal<T>; options: SelectOption<T>[]; disabled: boolean; onchange?: (next: T) => void }) {
+  const phone = usePhone(), options = computed(() => (phone.current ? props.options : props.options.map(({ short: _, ...rest }) => rest)));
+  return <Field label={props.label} for={props.id} hint={props.hint} optional={props.optional}><Select id={props.id} bind:value={props.value} options={options.get()} disabled={props.disabled} onchange={props.onchange} /></Field>;
 }
 
 /** Keep resource names and ids intact while adding context to disambiguate choices. */
-export function resourceOptions<T extends { id: string; name: string }>(items: readonly T[] | undefined, detail: (item: T) => string) {
-  return (items ?? []).map((item) => ({ value: item.id, label: `${item.name} (${detail(item)})`, short: item.name }));
-}
+export const resourceOptions = <T extends { id: string; name: string }>(items: readonly T[] | undefined, detail: (item: T) => string) =>
+  (items ?? []).map((item) => ({ value: item.id, label: `${item.name} (${detail(item)})`, short: item.name }));
 
 /** Only the base checkpoint sets the initial image size, never the comparison candidate. */
 export function checkpointPicker(models: VideoWorkflowState['models'], busy: Signal<boolean>) {
   const options = computed(() => resourceOptions(models.data, (m) => `${m.arch}, ${m.imgsz} px`));
   return (id: string, label: string, value: Signal<string>, imgsz?: Signal<number>) => (
-    <ChoiceField
-      id={id} label={label} value={value} options={options.get()} disabled={busy.get() || !options.get().length}
-      onchange={(next) => {
-        if (!imgsz) return;
-        const model = models.data?.find((m) => m.id === next);
-        if (model) imgsz.set(model.imgsz);
-      }}
-    />
+    <ChoiceField id={id} label={label} value={value} options={options.get()} disabled={busy.get() || !options.get().length}
+      onchange={(next) => { const model = imgsz ? models.data?.find((m) => m.id === next) : undefined; if (model) imgsz!.set(model.imgsz); }} />
   );
 }
 

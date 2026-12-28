@@ -247,29 +247,18 @@ describe('loops page, loops tab, and failure gallery', () => {
 describe('entry section panels, zero-F1 gallery captions, and leaderboard ranking', () => {
   it('describes queued entries without guessing a device or placing agents in the model queue', () => {
     const common = { bench: makeBenchFixture(), catalog: undefined, lost: false, ahead: [makeEntryFixture({ name: 'Orchard' })] };
-    const entry = makeEntryFixture({ status: 'queued' });
+    const entry = makeEntryFixture({ status: 'queued' }), label = (e: BenchEntryT) => `${e.name} · ${e.id}`;
+    const progress = { done: 5, total: 10, condition: null, severity: null };
     env.open(RunningPanel, { ...common, entry });
-    expect(q('.run-lead').textContent).toMatch(/one at a time.*Orchard/);
-    expect(text()).not.toMatch(/GPU/i);
+    expect([/one at a time.*Orchard/.test(q('.run-lead').textContent ?? ''), /GPU/i.test(text())]).toEqual([true, false]);
     env.open(RunningPanel, { ...common, entry: { ...entry, contestant: { kind: 'agent', agent: 'codex', model: null, effort: 'low' } } });
     expect(q('.run-lead').textContent).toBe('Waiting to start.');
-
-    const label = (e: BenchEntryT) => `${e.name} · ${e.id}`;
-    env.open(RunningPanel, {
-      ...common, entry, entryLabel: label,
-      ahead: [makeEntryFixture({ id: 'be_q1', name: 'Orchard' }), makeEntryFixture({ id: 'be_q2', name: 'Orchard' })],
-    });
+    env.open(RunningPanel, { ...common, entry, entryLabel: label, ahead: [makeEntryFixture({ id: 'be_q1', name: 'Orchard' }), makeEntryFixture({ id: 'be_q2', name: 'Orchard' })] });
     expect(q('.run-lead').textContent).toContain('Orchard · be_q1, Orchard · be_q2 are ahead in the queue.');
-
-    const progress = { done: 5, total: 10, condition: null, severity: null };
-    env.open(RunningPanel, { ...common, ahead: [], entry: makeEntryFixture({ id: 'be_r1', name: 'Orchard', status: 'running', progress }), entryLabel: label });
-    expect(q('[role="progressbar"]').getAttribute('aria-label')).toBe('Orchard · be_r1 progress');
-
-    env.open(RunningPanel, {
-      ...common, ahead: [], entryLabel: label,
-      entry: makeEntryFixture({ id: 'be_x1', name: 'Orchard', status: 'running', contestant: { kind: 'external' }, progress }),
-    });
-    expect(q('[role="progressbar"]').getAttribute('aria-label')).toBe('Orchard · be_x1: records received');
+    for (const [id, contestant, want] of [['be_r1', undefined, 'Orchard · be_r1 progress'], ['be_x1', { kind: 'external' as const }, 'Orchard · be_x1: records received']] as const) {
+      env.open(RunningPanel, { ...common, ahead: [], entryLabel: label, entry: makeEntryFixture({ id, name: 'Orchard', status: 'running', progress, ...(contestant ? { contestant } : {}) }) });
+      expect(q('[role="progressbar"]').getAttribute('aria-label')).toBe(want);
+    }
   });
 
   type Page = Awaited<ReturnType<typeof hub.api.benchEntryImages>>;

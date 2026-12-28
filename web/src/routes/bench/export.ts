@@ -2,8 +2,7 @@
 import type { Bench, BenchEntry, BenchResult, LabelAgent } from '$lib/api/types';
 import { AXES } from '$lib/bench/rules';
 import { exportTable, type CsvCell } from '$lib/tableExport';
-import { toast } from '$lib/ui/toast';
-import { escMd, finite } from '../routeUi';
+import { copyWithToast, escMd, finite } from '../routeUi';
 import { ranks, stale } from './charts';
 import type { Row } from './compare/state';
 import { contestantFacts, imagesText, keptText, sourceKind } from './words';
@@ -157,12 +156,10 @@ export function runCompareDownload(format: 'csv' | 'json', c: CompareExportConte
 /** Copies the Markdown benchmark comparison to the clipboard, shows a toast, and returns an announcement string. */
 export async function runCompareCopyMarkdown(c: CompareExportContext): Promise<string | null> {
   if (!c.bench || c.shown.length < 2) return null;
-  try {
-    await navigator.clipboard.writeText(compareMarkdown(c.bench, c.shown, c.rows, c.old, c.best, c.caveats, c.conditions, c.labelOf));
-    toast.success('Markdown copied', `Comparison of ${c.shown.length} entries copied to clipboard.`, undefined, { key: 'bench-compare-export' });
-    return `Copied comparison of ${c.shown.length} entries as Markdown.`;
-  } catch {
-    toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'bench-compare-export' });
-    return null;
-  }
+  const ok = await copyWithToast(
+    compareMarkdown(c.bench, c.shown, c.rows, c.old, c.best, c.caveats, c.conditions, c.labelOf),
+    'Markdown copied', 'Could not copy Markdown', `Comparison of ${c.shown.length} entries copied to clipboard.`,
+    { key: 'bench-compare-export', failDetail: 'Your browser blocked clipboard access.' },
+  );
+  return ok ? `Copied comparison of ${c.shown.length} entries as Markdown.` : null;
 }

@@ -12,7 +12,7 @@ import { latencyMs, latencyRange, measuredLatency, measuredTraining } from '$lib
 import Button from '$lib/ui/Button';
 import Panel from '$lib/ui/Panel';
 import { toast } from '$lib/ui/toast';
-import { useTimedFlag } from '../routeUi';
+import { copyWithToast, useTimedFlag } from '../routeUi';
 
 export interface VersusReportRow {
   source: 'reference' | 'server'; id?: string; metric: string; unit: string;
@@ -103,14 +103,7 @@ export default function Versus(props: VersusProps) {
     s?.scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }
   async function copyMarkdown() {
-    try {
-      await navigator.clipboard.writeText(versusMarkdown(table()));
-      if (!isAlive()) return;
-      markCopied();
-      toast.success('Markdown copied', 'Engine speed comparison table copied to clipboard.', undefined, { key: 'versus-export' });
-    } catch {
-      if (isAlive()) toast.error(new Error('Your browser blocked clipboard access.'), 'Could not copy Markdown', { key: 'versus-export' });
-    }
+    if (await copyWithToast(versusMarkdown(table()), 'Markdown copied', 'Could not copy Markdown', 'Engine speed comparison table copied to clipboard.', { key: 'versus-export', failDetail: 'Your browser blocked clipboard access.', isAlive })) markCopied();
   }
   function downloadCsv() {
     const csv = versusCsv(table());

@@ -196,35 +196,18 @@ export default function NewBenchDialog(props: { open?: boolean }) {
   }
 
   return (
-    <Dialog
-      bind:open={open} onbeforeclose={() => !form.busy.peek()} title="New benchmark"
+    <Dialog bind:open={open} onbeforeclose={() => !form.busy.peek()} title="New benchmark"
       description="Choose a fixed set of labeled images. You can adjust the test conditions until you add the first entry."
-      footer={() => (
-        <DialogFooter
-          why={missing.get()} reason={reason.get()} busy={form.busy.get()} cancelDisabled={form.busy.get()}
-          onCancel={() => !form.busy.peek() && open.set(false)} form={`${uid}-form`}
-          icon={kind.get() === 'generated' ? Sparkles : Plus} submitLabel="Create benchmark"
-        />
-      )}
-    >
+      footer={() => <DialogFooter why={missing.get()} reason={reason.get()} busy={form.busy.get()} cancelDisabled={form.busy.get()} onCancel={() => !form.busy.peek() && open.set(false)} form={`${uid}-form`} icon={kind.get() === 'generated' ? Sparkles : Plus} submitLabel="Create benchmark" />}>
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
-        <NameDescFields
-          uid={uid} name={name} description={description}
-          nameErr={form.show(errs.get().name)} descErr={form.show(errs.get().description)}
-          descHint="Describe the camera position and challenges to help the agent plan realistic tests."
-          rows={3} namePlaceholder="e.g. Pond fish"
-          descPlaceholder="A camera over a garden pond, looking down through murky green water at koi and goldfish."
-        />
+        <NameDescFields uid={uid} name={name} description={description} nameErr={form.show(errs.get().name)} descErr={form.show(errs.get().description)} descHint="Describe the camera position and challenges to help the agent plan realistic tests." rows={3} namePlaceholder="e.g. Pond fish" descPlaceholder="A camera over a garden pond, looking down through murky green water at koi and goldfish." />
         <div class="source">
           <Field label="Images from">
-            <Segmented
-              label="Images from" bind:value={kind}
-              options={[
-                { value: 'dataset', label: 'A dataset split' },
-                { value: 'label_job', label: 'A labeling job', disabled: labelOff.get(), tip: labelOff.get() ? 'This server does not label images' : undefined },
-                { value: 'generated', label: 'Generated scenes', disabled: generatedOff.get(), tip: generatedOff.get() ? 'This server does not support generated benchmarks' : undefined },
-              ]}
-            />
+            <Segmented label="Images from" bind:value={kind} options={[
+              { value: 'dataset', label: 'A dataset split' },
+              { value: 'label_job', label: 'A labeling job', disabled: labelOff.get(), tip: labelOff.get() ? 'This server does not label images' : undefined },
+              { value: 'generated', label: 'Generated scenes', disabled: generatedOff.get(), tip: generatedOff.get() ? 'This server does not support generated benchmarks' : undefined },
+            ]} />
           </Field>
         </div>
         {kind.get() === 'dataset' ? (
@@ -241,10 +224,7 @@ export default function NewBenchDialog(props: { open?: boolean }) {
           </Field>
         ) : (
           <>
-            <Field
-              label="Classes" for={`${uid}-gcls`} error={genClassesError.get()}
-              hint={genLeftOut.get().length ? `At most ${GENERATED_CLASSES_MAX} classes: ${genLeftOut.get().join(', ')} left out.` : genClasses.get().length >= GENERATED_CLASSES_MAX ? `${GENERATED_CLASSES_MAX} of ${GENERATED_CLASSES_MAX}: one shape each.` : `Press Enter or comma to add. Up to ${GENERATED_CLASSES_MAX} distinct classes.`}
-            >
+            <Field label="Classes" for={`${uid}-gcls`} error={genClassesError.get()} hint={genLeftOut.get().length ? `At most ${GENERATED_CLASSES_MAX} classes: ${genLeftOut.get().join(', ')} left out.` : genClasses.get().length >= GENERATED_CLASSES_MAX ? `${GENERATED_CLASSES_MAX} of ${GENERATED_CLASSES_MAX}: one shape each.` : `Press Enter or comma to add. Up to ${GENERATED_CLASSES_MAX} distinct classes.`}>
               <ClassChips id={`${uid}-gcls`} bind:classes={genClasses} bind:draft={genClassDraft} max={GENERATED_CLASSES_MAX} placeholder="circle, square, …" invalid={!!genClassesError.get()} onleftout={(names) => genLeftOut.set(names)} />
             </Field>
             <div class="gen-row">
@@ -257,11 +237,7 @@ export default function NewBenchDialog(props: { open?: boolean }) {
             <label class="aspect-toggle"><input type="checkbox" bind:checked={varyAspect} /><span>Mix aspect ratios (1:1, 4:3, 3:4, 16:9, 3:2)</span></label>
           </>
         )}
-        {kind.get() !== 'generated' ? (
-          <Field label="At most" for={`${uid}-max`} error={maxError.get()} hint={sampleHint.get()}>
-            <Input id={`${uid}-max`} bind:value={maxText} inputmode="numeric" suffix="images" class="max" invalid={!!maxError.get()} />
-          </Field>
-        ) : null}
+        {kind.get() !== 'generated' ? <Field label="At most" for={`${uid}-max`} error={maxError.get()} hint={sampleHint.get()}><Input id={`${uid}-max`} bind:value={maxText} inputmode="numeric" suffix="images" class="max" invalid={!!maxError.get()} /></Field> : null}
         <p class="note" class:warn={!!sourceNote.get().warn} data-unreviewed={sourceNote.get().unreviewed ? '' : undefined}>
           {sourceNote.get().warn ? <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" /> : <Info size={14} strokeWidth={1.75} aria-hidden="true" />}
           <span>{sourceNote.get().text}</span>
@@ -291,16 +267,10 @@ export function EditBenchDialog(props: EditBenchDialogProps) {
     await form.run(() => props.onsave({ name: name.peek().trim(), description: description.peek().trim() }), { onSuccess: (_r, current) => current && open.set(false) });
   }
   return (
-    <Dialog
-      bind:open={open} onbeforeclose={() => !form.busy.peek()} title="Edit name and description"
-      footer={() => <DialogFooter why={reason.get()} reason={reason.get()} busy={form.busy.get()} cancelDisabled={form.busy.get()} onCancel={() => !form.busy.peek() && open.set(false)} form={`${uid}-form`} submitLabel="Save" />}
-    >
+    <Dialog bind:open={open} onbeforeclose={() => !form.busy.peek()} title="Edit name and description"
+      footer={() => <DialogFooter why={reason.get()} reason={reason.get()} busy={form.busy.get()} cancelDisabled={form.busy.get()} onCancel={() => !form.busy.peek() && open.set(false)} form={`${uid}-form`} submitLabel="Save" />}>
       <form id={`${uid}-form`} class="form" onsubmit={submit} novalidate>
-        <NameDescFields
-          uid={uid} name={name} description={description}
-          nameErr={form.show(errs.get().name)} descErr={form.show(errs.get().description)}
-          descHint="Where the camera is and what makes the job hard. An agent reads it when it designs the plan." rows={4}
-        />
+        <NameDescFields uid={uid} name={name} description={description} nameErr={form.show(errs.get().name)} descErr={form.show(errs.get().description)} descHint="Where the camera is and what makes the job hard. An agent reads it when it designs the plan." rows={4} />
         {form.error.get() ? <ErrorState error={form.error.get()} title="Could not save the benchmark" compact /> : null}
       </form>
     </Dialog>
@@ -309,7 +279,6 @@ export function EditBenchDialog(props: EditBenchDialogProps) {
 
 css`
   .form { display: grid; gap: var(--space-4); }
-  .form :global(.seg) { justify-self: start; }
   .source { min-width: 0; padding-top: var(--space-4); border-top: 1px solid var(--line-subtle); }
   .pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-4); align-items: start; }
   .pair :global(.field:last-child .msg) { width: 0; min-width: 100%; }

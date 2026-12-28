@@ -28,22 +28,30 @@ import {
 import { FROZEN } from './words';
 
 const env = useBenchDom();
+const spyBenchEvents = () => {
+  let h: BenchEventHandlers = {};
+  const real = hub.api.benchEvents.bind(hub.api);
+  vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, fn) => ((h = fn), real(id, fn)));
+  return () => h;
+};
+const hoverTooltip = (el: HTMLElement) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    el.dispatchEvent(new Event('pointerenter')); vi.advanceTimersByTime(500);
+    const tip = document.getElementById('folo-tooltip')?.textContent;
+    el.dispatchEvent(new Event('pointerleave')); vi.advanceTimersByTime(200);
+    return tip;
+  } finally { vi.useRealTimers(); }
+};
 
 describe('New benchmark & generated-scene source', () => {
   const genRadio = () => radio('Generated scenes', q('[role="radiogroup"][aria-label="Images from"]'))!;
   const nameIn = () => q<HTMLInputElement>('input[id$="-name"]');
-
-  async function openNewBench() {
-    env.open(NewBenchDialog, { open: true });
-    await settle();
-  }
-
+  const openNewBench = async () => (env.open(NewBenchDialog, { open: true }), settle());
   async function pickLabelJobSource(jobId: string) {
-    await openNewBench();
-    clickRadio('A labeling job'); await settle();
+    await openNewBench(); clickRadio('A labeling job'); await settle();
     const sel = await until(() => q<HTMLSelectElement>('dialog[open] select:not([id$="-ds"])'), 'the job picker');
-    pickOption(sel, jobId);
-    return sel;
+    pickOption(sel, jobId); return sel;
   }
 
   it('validates controls, gates Create, warns on training splits, and creates with default plan', async () => {
@@ -378,81 +386,56 @@ describe('the benchmark page & plan editing', () => {
     expect(state.addOpen.get()).toBe(false);
 
     env.resetSubcase();
-    let sseHandlers: BenchEventHandlers = {};
-    const realEvents = hub.api.benchEvents.bind(hub.api);
-    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((sseHandlers = h), realEvents(id, h)));
+    const sse = spyBenchEvents();
     await page('/benchmarks/bn_9f03?add=model', 12); expect(submitBtn().disabled).toBe(false);
 
     const realEntries = hub.api.benchEntries.bind(hub.api);
     const entriesSpy = vi.spyOn(hub.api, 'benchEntries').mockRejectedValue(new ApiError(0, 'network', 'Failed to fetch'));
-    sseHandlers.connection?.('reconnecting');
+    sse().connection?.('reconnecting');
     await new Promise((r) => setTimeout(r, RESYNC_MS + 40)); await settle(4);
     expect(submitBtn().disabled).toBe(true);
     for (const b of qa<HTMLButtonElement>('button').filter((x) => !x.closest('dialog') && x.textContent?.trim() === 'Add entry')) expect(b.disabled).toBe(true);
 
-    entriesSpy.mockImplementation(realEntries); sseHandlers.connection?.('open'); sseHandlers.reconnect?.(); await settle(6);
+    entriesSpy.mockImplementation(realEntries); sse().connection?.('open'); sse().reconnect?.(); await settle(6);
     expect(submitBtn().disabled).toBe(false);
   });
 
   it('distinguishes repeated names when selecting or deleting an entry', async () => {
-    const remove = vi.spyOn(hub.api, 'deleteBenchEntry');
-    const success = vi.spyOn(toast, 'success');
+    const remove = vi.spyOn(hub.api, 'deleteBenchEntry'), success = vi.spyOn(toast, 'success');
     await page('/benchmarks/bn_3c90');
     const row = (id: string) => q<HTMLElement>(`table.board tr[data-id="${id}"]`);
     expect(q('.m-partial').parentElement!.textContent).toMatch(/partial\s+\d/);
     clickBtn('Select', q('.phone-pick'));
     for (const id of ['be_f100', 'be_f101']) {
-      const label = `fasteners-s-v1 · ${id}`;
-      const phone = q<HTMLAnchorElement>(`ul.rows a[href$="/entries/${id}"]`);
-      expect(row(id).getAttribute('aria-label')).toBe(label);
-      expect(q('a.name', row(id)).getAttribute('aria-label')).toBe(label);
+      const label = `fasteners-s-v1 · ${id}`, phone = q<HTMLAnchorElement>(`ul.rows a[href$="/entries/${id}"]`);
+      expect([row(id).getAttribute('aria-label'), q('a.name', row(id)).getAttribute('aria-label')]).toEqual([label, label]);
       expect(qa('.ident.mono', q('td.lead', row(id))).map((el) => el.textContent)).toContain(id);
       expect(qa('.ident.mono', phone).map((el) => el.textContent)).toContain(id);
-      for (const parent of [row(id), phone.closest('li')!]) {
-        expect(q('input[type="checkbox"]', parent).getAttribute('aria-label')).toBe(`Select ${label} for comparison`);
-      }
+      for (const parent of [row(id), phone.closest('li')!]) expect(q('input[type="checkbox"]', parent).getAttribute('aria-label')).toBe(`Select ${label} for comparison`);
     }
     await clickMenuItem(env.target, 'Actions for fasteners-s-v1 · be_f100', 'Delete entry');
     expect(dlg().textContent).toContain('Delete fasteners-s-v1 · be_f100?');
-    clickBtn('Delete entry', dlg());
-    await settle();
+    clickBtn('Delete entry', dlg()); await settle();
     expect(remove).toHaveBeenCalledWith('bn_3c90', 'be_f100');
     expect(success).toHaveBeenCalledWith('Deleted fasteners-s-v1 · be_f100', expect.any(String));
-    expect(row('be_f101').getAttribute('aria-label')).toBe('fasteners-s-v1');
-    expect(q('td.lead', row('be_f101')).textContent).not.toContain('be_f101');
-    expect(q('ul.rows a[href$="/entries/be_f101"]').textContent).not.toContain('be_f101');
+    const expectNoIdent = () => expect([row('be_f101').getAttribute('aria-label'), q('td.lead', row('be_f101')).textContent?.includes('be_f101'), q('ul.rows a[href$="/entries/be_f101"]').textContent?.includes('be_f101')]).toEqual(['fasteners-s-v1', false, false]);
+    expectNoIdent();
 
     // Live SSE removal drops the <Ident>, overlap tooltip uses leader's entryLabel, and SSE progress ticks keep repeated stable.
     env.resetSubcase();
-    let sseHandlers: BenchEventHandlers = {};
-    const realEvents = hub.api.benchEvents.bind(hub.api);
-    const realEntries = hub.api.benchEntries.bind(hub.api);
-    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((sseHandlers = h), realEvents(id, h)));
+    const sse = spyBenchEvents(), realEntries = hub.api.benchEntries.bind(hub.api);
     vi.spyOn(hub.api, 'benchEntries').mockImplementation(async (id, s) => {
-      const list = await realEntries(id, s);
-      const leader = list.find((e) => e.id === 'be_f101')!;
+      const list = await realEntries(id, s), leader = list.find((e) => e.id === 'be_f101')!;
       return list.map((e) => (e.id === 'be_f102' ? { ...e, name: ' fasteners-s-v1 ', ci95: leader.ci95 } : e));
     });
     await page('/benchmarks/bn_3c90');
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      const plot = q<HTMLElement>('.plot', row('be_f102'));
-      plot.dispatchEvent(new Event('pointerenter')); vi.advanceTimersByTime(500);
-      expect(document.getElementById('folo-tooltip')?.textContent).toContain('overlaps fasteners-s-v1 · be_f101’s');
-      plot.dispatchEvent(new Event('pointerleave')); vi.advanceTimersByTime(200);
-    } finally { vi.useRealTimers(); }
-
-    sseHandlers.removed?.({ id: 'be_f100' });
-    sseHandlers.removed?.({ id: 'be_f102' });
-    flushSync();
-    expect(row('be_f101').getAttribute('aria-label')).toBe('fasteners-s-v1');
-    expect(q('td.lead', row('be_f101')).textContent).not.toContain('be_f101');
-    expect(q('ul.rows a[href$="/entries/be_f101"]').textContent).not.toContain('be_f101');
+    expect(hoverTooltip(q<HTMLElement>('.plot', row('be_f102')))).toContain('overlaps fasteners-s-v1 · be_f101’s');
+    sse().removed?.({ id: 'be_f100' }); sse().removed?.({ id: 'be_f102' }); flushSync();
+    expectNoIdent();
 
     // Structural equality on repeated Set + trimmed/blank name normalization
     env.resetSubcase();
-    let liveSse: BenchEventHandlers = {};
-    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((liveSse = h), realEvents(id, h)));
+    const liveSse = spyBenchEvents();
     let benchLive!: ReturnType<typeof useBenchLive>, labelRuns = 0;
     env.mount(() => {
       benchLive = useBenchLive(() => 'bn_3c90');
@@ -461,13 +444,9 @@ describe('the benchmark page & plan editing', () => {
       return <div />;
     });
     await settle(16);
-    const runsAfterLoad = labelRuns;
-    const running = benchLive.live.entries.find((e) => e.id === 'be_f108')!;
-    liveSse.entry?.({ ...running, progress: { ...running.progress, done: running.progress.done + 1 } });
-    flushSync();
-    expect(labelRuns).toBe(runsAfterLoad);
-    expect(benchLive.entryLabel({ ...running, id: 'be_blank', name: '   ' })).toBe('be_blank');
-    expect(benchLive.entryLabel({ ...running, id: 'be_trim', name: ' fasteners-s-v1 ' })).toBe('fasteners-s-v1 · be_trim');
+    const runsAfterLoad = labelRuns, running = benchLive.live.entries.find((e) => e.id === 'be_f108')!;
+    liveSse().entry?.({ ...running, progress: { ...running.progress, done: running.progress.done + 1 } }); flushSync();
+    expect([labelRuns, benchLive.entryLabel({ ...running, id: 'be_blank', name: '   ' }), benchLive.entryLabel({ ...running, id: 'be_trim', name: ' fasteners-s-v1 ' })]).toEqual([runsAfterLoad, 'be_blank', 'fasteners-s-v1 · be_trim']);
   });
 
   it('names the exact result when deleting from an entry page with a repeated name', async () => {
@@ -515,13 +494,7 @@ describe('the benchmark page & plan editing', () => {
     for (const b of boxes.slice(0, 5)) click(b);
     expect([boxes.filter((b) => b.checked).length, boxes[4]!.disabled]).toEqual([4, true]);
 
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      const cappedLabel = boxes[4]!.closest<HTMLLabelElement>('label.hit')!;
-      cappedLabel.dispatchEvent(new Event('pointerenter')); vi.advanceTimersByTime(500);
-      expect(document.getElementById('folo-tooltip')?.textContent).toBe('Compare up to 4 entries');
-      cappedLabel.dispatchEvent(new Event('pointerleave')); vi.advanceTimersByTime(200);
-    } finally { vi.useRealTimers(); }
+    expect(hoverTooltip(boxes[4]!.closest<HTMLLabelElement>('label.hit')!)).toBe('Compare up to 4 entries');
 
     const first4 = qa('table.board tbody tr[data-id]').slice(0, 4).map((r) => r.dataset.id);
     expect(compare().getAttribute('href')).toBe(`#/benchmarks/bn_3c90/compare?entries=${first4.join(',')}`);
@@ -531,9 +504,7 @@ describe('the benchmark page & plan editing', () => {
   });
 
   it('redirects away from "Benchmark not found" if a 404 resync clears the benchmark before DELETE resolves', async () => {
-    let sseHandlers: BenchEventHandlers = {};
-    const realEvents = hub.api.benchEvents.bind(hub.api);
-    vi.spyOn(hub.api, 'benchEvents').mockImplementation((id, h) => ((sseHandlers = h), realEvents(id, h)));
+    const sse = spyBenchEvents();
     await page('/benchmarks/bn_9f03', 12);
 
     const delGate = deferred<void>(), delSpy = vi.spyOn(hub.api, 'deleteBench').mockImplementation(() => delGate.promise), goSpy = vi.spyOn(router, 'go');
@@ -541,7 +512,7 @@ describe('the benchmark page & plan editing', () => {
     clickBtn('Delete benchmark', dlg()); expect(delSpy).toHaveBeenCalledWith('bn_9f03');
 
     vi.spyOn(hub.api, 'bench').mockRejectedValue(new ApiError(404, 'not_found', 'benchmark not found'));
-    sseHandlers.reconnect?.(); await settle(6);
+    sse().reconnect?.(); await settle(6);
     expect([text().includes('Benchmark not found'), goSpy.mock.calls.length]).toEqual([true, 0]);
 
     delGate.resolve(); await settle(6);

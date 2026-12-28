@@ -2,10 +2,13 @@
 import CircleAlert from '$icons/circle-alert';
 import CircleCheck from '$icons/circle-check';
 import Info from '$icons/info';
-import { getContext, setContext } from 'fw';
+import { getContext, MediaQuery, setContext } from 'fw';
+import { media } from '$lib/design/tokens';
 import type { Notifier } from './feedback';
 
 export const TONE_ICONS = { success: CircleCheck, error: CircleAlert, info: Info } as const;
+/** Reactive media query matching the Studio phone breakpoint (`media.phone`). */
+export const usePhone = () => new MediaQuery(media.phone, false);
 
 export interface FieldContext { readonly describedby: string | undefined; readonly invalid: boolean; }
 const FIELD_KEY = Symbol('field');
@@ -36,6 +39,14 @@ export function hasOpenPopover(excludeTooltip = false): boolean {
   catch { return false; }
 }
 
+/** Observes resize events on one or more elements and returns a disconnect cleanup callback. */
+export function observeResize(els: HTMLElement | readonly HTMLElement[], cb: () => void): () => void {
+  if (typeof ResizeObserver === 'undefined') return () => {};
+  const ro = new ResizeObserver(cb);
+  for (const el of Array.isArray(els) ? els : [els]) ro.observe(el);
+  return () => ro.disconnect();
+}
+
 export function rafResize(node: HTMLElement, onUpdate: () => void) {
   let raf = 0, destroyed = false;
   const schedule = () => {
@@ -44,14 +55,13 @@ export function rafResize(node: HTMLElement, onUpdate: () => void) {
     raf = requestAnimationFrame(() => { raf = 0; if (!destroyed && node.isConnected) onUpdate(); });
   };
   onUpdate();
-  const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
-  ro?.observe(node);
+  const off = observeResize(node, schedule);
   return {
     update: onUpdate,
     destroy() {
       destroyed = true;
       if (raf && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
-      raf = 0; ro?.disconnect();
+      raf = 0; off();
     },
   };
 }

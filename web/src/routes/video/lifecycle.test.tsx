@@ -21,17 +21,19 @@ import { addFrame, makeBmpFile, makeSelectedFrame, makeValReport, openJob, openU
 
 afterEach(() => { clearPendingVideoHandoff(); teardownRoute(); });
 
-const expBtn = (t: HTMLElement) => q<HTMLButtonElement>('button[data-export-dataset]', t)!;
-const openFtBtn = (t: HTMLElement) => q<HTMLButtonElement>('button[data-open-finetune-confirm]', t)!;
-const confirmFtBtn = (t: HTMLElement) => q<HTMLButtonElement>('button[data-confirm-finetune]', t)!;
+const qBtn = (t: HTMLElement, attr: string) => q<HTMLButtonElement>(`button[${attr}]`, t)!;
+const expBtn = (t: HTMLElement) => qBtn(t, 'data-export-dataset'), openFtBtn = (t: HTMLElement) => qBtn(t, 'data-open-finetune-confirm');
 const sel = (t: HTMLElement, suffix: string) => q<HTMLSelectElement>(`select[id$="-${suffix}"]`, t)!;
 const evalVals = (t: HTMLElement) => ['ds', 'before', 'after'].map((k) => sel(t, k).value);
 const goTab = (t: HTMLElement, re: RegExp) => click(btn(t, re, '[role="tab"]'));
 const waitExportReady = (t: HTMLElement, what: string) => until(() => q('[data-split-preview]', t) && !expBtn(t).disabled, what);
 async function confirmFt(t: HTMLElement, dialogSel = 'dialog[open]') {
-  click(openFtBtn(t));
-  await until(() => q(dialogSel, t), 'confirm dialog');
-  click(confirmFtBtn(t));
+  click(openFtBtn(t)); await until(() => q(dialogSel, t), 'confirm dialog'); click(qBtn(t, 'data-confirm-finetune'));
+}
+async function mockCompletedRun(api: MockApi, over: Partial<Run>) {
+  const doneRun: Run = { ...(await api.runs())[0]!, status: 'completed', epoch: 10, epochs: 10, ...over };
+  vi.spyOn(api, 'createRun').mockResolvedValueOnce(doneRun); vi.spyOn(api, 'run').mockResolvedValue(doneRun); vi.spyOn(api, 'runEvents').mockReturnValue(() => {});
+  return doneRun;
 }
 
 describe('Video active learning: class-name mapping & validation on upload', () => {
@@ -266,20 +268,16 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     expect(textOf(await until(() => q('[data-finetune-class-warning]', target), 'Step 3 class mismatch warning'))).toContain('do not match base checkpoint');
 
     const dsAId = (await api.labelJob(jobA.id)).dataset_id!;
-    const doneRunA: Run = { ...(await api.runs())[0]!, id: 'run_a_restore', name: 'run-a-ft', status: 'completed', epoch: 10, epochs: 10, model_id: 'm_fast_n_f16' };
-    vi.spyOn(api, 'createRun').mockResolvedValueOnce(doneRunA); vi.spyOn(api, 'run').mockResolvedValue(doneRunA); vi.spyOn(api, 'runEvents').mockReturnValue(() => {});
-
+    await mockCompletedRun(api, { id: 'run_a_restore', name: 'run-a-ft', model_id: 'm_fast_n_f16' });
     await confirmFt(target, 'dialog[open] [data-confirm-class-warning]');
     await until(() => textOf(q('[data-active-run]', target)).includes('Evaluate before vs after'), 'Run A completed');
-
     chooseOpt(sel(target, 'job'), jobB.id);
     await until(() => q('[data-review-gate-ready]', target) && !expBtn(target).disabled, 'job B ready');
     click(expBtn(target));
     await until(() => textOf(q('[data-exported-dataset]', target)).includes('other-job'), 'job B exported');
-
     click(btn(target, 'Evaluate before vs after'));
     await until(() => q('[data-step-panel="eval"]', target), 'Step 4 opened');
-    expect([sel(target, 'ds').value, sel(target, 'after').value, textOf(await until(() => q('[data-eval-class-mismatch]', target), 'Step 4 class mismatch banner')).includes('identical class names in the same order'), q<HTMLButtonElement>('button[data-run-eval]', target)!.disabled])
+    expect([sel(target, 'ds').value, sel(target, 'after').value, textOf(await until(() => q('[data-eval-class-mismatch]', target), 'Step 4 class mismatch banner')).includes('identical class names in the same order'), qBtn(target, 'data-run-eval').disabled])
       .toEqual([dsAId, 'm_fast_n_f16', true, true]);
   });
 
@@ -352,8 +350,7 @@ describe('Video active learning: Reset, hub.epoch isolation, legacy servers, and
     const tEval = openJob(apiEval, jobE);
     await waitExportReady(tEval, 'eval-abort job loaded');
     click(expBtn(tEval)); await until(() => q('[data-exported-dataset]', tEval), 'eval-abort exported');
-    const doneRun: Run = { ...(await apiEval.runs())[0]!, id: 'run_eval_abort', name: 'run-abort-ft', status: 'completed', epoch: 5, epochs: 5, model_id: allModels[0]!.id };
-    vi.spyOn(apiEval, 'createRun').mockResolvedValueOnce(doneRun); vi.spyOn(apiEval, 'run').mockResolvedValue(doneRun); vi.spyOn(apiEval, 'runEvents').mockReturnValue(() => {});
+    await mockCompletedRun(apiEval, { id: 'run_eval_abort', name: 'run-abort-ft', epoch: 5, epochs: 5, model_id: allModels[0]!.id });
     await confirmFt(tEval);
     await until(() => textOf(q('[data-active-run]', tEval)).includes('Evaluate before vs after'), 'run completed');
 

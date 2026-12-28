@@ -6,6 +6,7 @@ import ChevronsRight from '$icons/chevrons-right';
 import { computed, createUniqueId, css, defaults, effect, Index, onCleanup, signal, tick } from 'fw';
 import { classColor } from '$lib/design/tokens';
 import { prefs } from '$lib/prefs';
+import { observeResize } from '$lib/ui/internal';
 import { FLOOR, rampShare, sharePct } from './confusionInk';
 import { rampFlip } from './rampInk';
 import { canDismissChartOnEscape } from './pin';
@@ -135,8 +136,7 @@ export default function ConfusionMatrix(props: ConfusionMatrixProps) {
   effect(() => {
     if (!fixed.get()) return;
     void n.get(); measure();
-    const ro = new ResizeObserver(measure); ro.observe(root);
-    return () => ro.disconnect();
+    return observeResize(root, measure);
   });
   effect(() => {
     if (!fixed.get()) return;

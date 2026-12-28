@@ -31,9 +31,7 @@ import { usePhone } from '../routeUi';
 export type Show = 'all' | 'pending' | 'review' | 'reviewed' | 'failed';
 
 export const inFilter = (img: LabelImage, show: Show) =>
-  show === 'all' || (show === 'pending' ? img.status === 'pending' || img.status === 'labeling'
-    : show === 'review' || show === 'reviewed' ? img.status === 'labeled' && !!img.reviewed === (show === 'reviewed')
-    : img.status === show);
+  show === 'all' || (show === 'pending' ? img.status === 'pending' || img.status === 'labeling' : show === 'review' || show === 'reviewed' ? img.status === 'labeled' && !!img.reviewed === (show === 'reviewed') : img.status === show);
 
 export function emptyFilterDescription(show: Show, c: { pending: number; labeling: number; review: number; reviewed: number; failed: number }): string {
   if (show === 'all') return 'No images in this job yet.';
@@ -44,64 +42,45 @@ export function emptyFilterDescription(show: Show, c: { pending: number; labelin
 }
 
 const NO_BOXES: Box[] = [];
+const FILTERS = [['all', 'All'], ['pending', 'To label'], ['review', 'To review'], ['reviewed', 'Reviewed'], ['failed', 'Failed']] as const;
+const DENSITIES = [{ value: 's', label: 'S' }, { value: 'm', label: 'M' }, { value: 'l', label: 'L' }] as const;
+const SPLIT_OPTIONS = [{ value: '', label: 'All splits' }, ...(['train', 'val', 'test'] as const).map((value) => ({ value, label: splitHintLabel(value) }))];
 
 export function LabelTile(props: { img: LabelImage; jobId: string; classes: readonly string[]; boxes: boolean; density: Density }) {
   const labeled = () => props.img.status === 'labeled', imageId = computed(() => props.img.id);
-  const confirmEmpty = () => isEmptyModelProposal(props.img);
   return (
     <span class="tile" class:failed={props.img.status === 'failed'}>
       <DatasetImage jobId={props.jobId} imageId={imageId.get()} width={props.img.width} height={props.img.height} thumb={256} boxes={props.boxes && labeled() ? props.img.boxes : NO_BOXES} classes={props.classes} compact fit="contain" alt="" />
       <span class="marks">
         {props.img.status === 'labeling' ? <span class="mark live"><span class="dot" aria-hidden="true"></span>Labeling</span>
           : props.img.status === 'failed' ? <span class="mark"><CircleAlert size={12} strokeWidth={2} class="bad" aria-hidden="true" />Failed</span>
-          : confirmEmpty() ? <span class="mark confirm-empty" data-confirm-empty>0 boxes · confirm empty</span>
+          : isEmptyModelProposal(props.img) ? <span class="mark confirm-empty" data-confirm-empty>0 boxes · confirm empty</span>
           : labeled() && props.img.boxes.length === 0 ? <span class="mark">No objects</span> : null}{' '}
         {props.img.source === 'manual' && props.img.status !== 'labeling' ? <span class="mark"><Pencil size={12} strokeWidth={2} aria-hidden="true" />Edited</span> : null}{' '}
         {labeled() && props.img.reviewed ? <span class="mark"><Check size={12} strokeWidth={2} aria-hidden="true" />Reviewed</span> : null}
       </span>{' '}
-      {props.img.provenance ? <ProvenanceBadge provenance={props.img.provenance} density={props.density} />
-        : props.density !== 's' ? <span class="file"><span class="mono truncate">{props.img.file}</span></span> : null}
+      {props.img.provenance ? <ProvenanceBadge provenance={props.img.provenance} density={props.density} /> : props.density !== 's' ? <span class="file"><span class="mono truncate">{props.img.file}</span></span> : null}
     </span>
   );
 }
 
-const FILTERS = [['all', 'All'], ['pending', 'To label'], ['review', 'To review'], ['reviewed', 'Reviewed'], ['failed', 'Failed']] as const;
-const DENSITIES = [{ value: 's', label: 'S' }, { value: 'm', label: 'M' }, { value: 'l', label: 'L' }] as const;
-const SPLIT_OPTIONS = [
-  { value: '', label: 'All splits' },
-  { value: 'train', label: splitHintLabel('train') },
-  { value: 'val', label: splitHintLabel('val') },
-  { value: 'test', label: splitHintLabel('test') },
-];
+const FilterPicker = (p: { show: boolean; cls: string; label: string; options: { value: string; label: string }[]; value: string; onChange?: (v: string | null) => void }) => (
+  <>{p.show ? <span class={p.cls}><Select label={p.label} size="sm" options={p.options} value={p.value} onchange={(v) => p.onChange?.(v || null)} /></span> : null}</>
+);
 
 export default function ImagesArea(props: {
   jobId: string; classes: readonly string[]; images: readonly LabelImage[]; show: Show; uploads: Uploads;
-  filter?: {
-    classId: number | null;
-    clip?: string | null;
-    clips?: readonly string[];
-    reason?: string | null;
-    split?: Split | null;
-    hasProvenance?: boolean;
-    customReasons?: readonly string[];
-    total: number;
-    shown: readonly LabelImage[];
-  };
-  onclass?: (value: string | null) => void;
-  onclip?: (value: string | null) => void;
-  onreason?: (value: string | null) => void;
-  onsplit?: (value: string | null) => void;
-  onclear?: () => void;
+  filter?: { classId: number | null; clip?: string | null; clips?: readonly string[]; reason?: string | null; split?: Split | null; hasProvenance?: boolean; customReasons?: readonly string[]; total: number; shown: readonly LabelImage[] };
+  onclass?: (value: string | null) => void; onclip?: (value: string | null) => void; onreason?: (value: string | null) => void;
+  onsplit?: (value: string | null) => void; onclear?: () => void;
   onshow: (s: Show) => void; onopen: (id: string) => void; onbrowse: () => void; onadd: (tab: 'upload' | 'folder') => void;
 }) {
   const touchOnly = new MediaQuery(TOUCH_ONLY, false), phoneQuery = usePhone();
   const phone = computed(() => phoneQuery.current), touch = computed(() => touchOnly.current || phone.get());
   // A side-by-side agent panel leaves less room than the viewport suggests.
-  const width = signal(0);
-  const measure = (node: HTMLElement) => rafResize(node, () => width.set(node.clientWidth));
+  const width = signal(0), measure = (node: HTMLElement) => rafResize(node, () => width.set(node.clientWidth));
   const hasProvenance = computed(() => props.filter?.hasProvenance ?? hasVideoProvenance(props.images));
-  const totalImages = computed(() => props.filter?.total ?? props.images.length);
-  const hasImages = computed(() => totalImages.get() > 0);
+  const totalImages = computed(() => props.filter?.total ?? props.images.length), hasImages = computed(() => totalImages.get() > 0);
   const compact = computed(() => phone.get() || (width.get() > 0 && width.get() < 720));
   const split = computed(() => width.get() > 0 && width.get() < (hasProvenance.get() ? 560 : 425) && hasImages.get() && ((!!props.onclass && props.classes.length > 0) || hasProvenance.get()));
   const display = () => <DisplayMenu boxes={gridView.boxes} density={gridView.density} onboxes={(on) => (gridView.boxes = on)} ondensity={(d) => (gridView.density = d)} />;
@@ -116,60 +95,32 @@ export default function ImagesArea(props: {
     return c;
   });
   const shown = computed(() => props.filter?.shown ?? (props.show === 'all' ? props.images : props.images.filter((i) => inFilter(i, props.show))));
-  const classId = () => props.filter?.classId ?? null;
-  const clipFilter = () => props.filter?.clip ?? null;
-  const reasonFilter = () => props.filter?.reason ?? null;
-  const splitFilter = () => props.filter?.split ?? null;
+  const classId = () => props.filter?.classId ?? null, clipFilter = () => props.filter?.clip ?? null;
+  const reasonFilter = () => props.filter?.reason ?? null, splitFilter = () => props.filter?.split ?? null;
   const clipsList = computed(() => props.filter?.clips ?? distinctClips(props.images));
-  const showClassPicker = computed(() => !!props.onclass && hasImages.get() && props.classes.length > 0);
-  const showClipPicker = computed(() => hasProvenance.get() && !!props.onclip && hasImages.get() && clipsList.get().length > 0);
-  const showReasonPicker = computed(() => hasProvenance.get() && !!props.onreason && hasImages.get());
-  const showSplitPicker = computed(() => hasProvenance.get() && !!props.onsplit && hasImages.get());
   const filterKey = () => JSON.stringify([props.show, classId(), clipFilter(), reasonFilter(), splitFilter()]);
   const classOptions = computed(() => [{ value: '', label: 'All classes' }, ...props.classes.map((label, i) => ({ value: String(i), label }))]);
   const clipOptions = computed(() => [{ value: '', label: 'All clips' }, ...clipsList.get().map((c) => ({ value: c, label: c }))]);
-  const reasonOptions = computed(() => {
-    const custom = props.filter?.customReasons ?? extraReasons(props.images);
-    return [
-      { value: '', label: 'All reasons' },
-      ...STANDARD_REASONS.map((r) => ({ value: r, label: reasonLabel(r) })),
-      ...custom.map((r) => ({ value: r, label: reasonLabel(r) })),
-    ];
-  });
-  const classPicker = () => showClassPicker.get() ? (
-    <span class="class-pick">
-      <Select label="Filter images by class" size="sm" options={classOptions.get()} value={String(classId() ?? '')}
-        onchange={(value) => props.onclass?.(value || null)} />
-    </span>
-  ) : null;
-  const clipPicker = () => showClipPicker.get() ? (
-    <span class="prov-pick">
-      <Select label="Filter images by clip" size="sm" options={clipOptions.get()} value={clipFilter() ?? ''}
-        onchange={(value) => props.onclip?.(value || null)} />
-    </span>
-  ) : null;
-  const reasonPicker = () => showReasonPicker.get() ? (
-    <span class="prov-pick">
-      <Select label="Filter images by selection reason" size="sm" options={reasonOptions.get()} value={reasonFilter() ?? ''}
-        onchange={(value) => props.onreason?.(value || null)} />
-    </span>
-  ) : null;
-  const splitPicker = () => showSplitPicker.get() ? (
-    <span class="prov-pick">
-      <Select label="Filter images by split role" size="sm" options={SPLIT_OPTIONS} value={splitFilter() ?? ''}
-        onchange={(value) => props.onsplit?.((value || null) as Split | null)} />
-    </span>
-  ) : null;
+  const reasonOptions = computed(() => [
+    { value: '', label: 'All reasons' },
+    ...[...STANDARD_REASONS, ...(props.filter?.customReasons ?? extraReasons(props.images))].map((r) => ({ value: r, label: reasonLabel(r) })),
+  ]);
+  const filterPickers = () => (
+    <>
+      <FilterPicker show={!!props.onclass && hasImages.get() && props.classes.length > 0} cls="class-pick" label="Filter images by class" options={classOptions.get()} value={String(classId() ?? '')} onChange={props.onclass} />
+      <FilterPicker show={hasProvenance.get() && !!props.onclip && hasImages.get() && clipsList.get().length > 0} cls="prov-pick" label="Filter images by clip" options={clipOptions.get()} value={clipFilter() ?? ''} onChange={props.onclip} />
+      <FilterPicker show={hasProvenance.get() && !!props.onreason && hasImages.get()} cls="prov-pick" label="Filter images by selection reason" options={reasonOptions.get()} value={reasonFilter() ?? ''} onChange={props.onreason} />
+      <FilterPicker show={hasProvenance.get() && !!props.onsplit && hasImages.get()} cls="prov-pick" label="Filter images by split role" options={SPLIT_OPTIONS} value={splitFilter() ?? ''} onChange={(v) => props.onsplit?.(v as Split | null)} />
+    </>
+  );
   const filterStatus = signal('');
   let prevShow = untrack(filterKey);
   effect(() => {
     const cur = filterKey();
     if (cur === prevShow) return;
     prevShow = cur;
-    const total = totalImages.peek();
-    if (!total) return void filterStatus.set('');
-    const n = shown.peek().length;
-    filterStatus.set(n < total ? `Showing ${num(n)} of ${count(total, 'image')}.` : `Showing all ${count(total, 'image')}.`);
+    const total = totalImages.peek(), n = shown.peek().length;
+    filterStatus.set(!total ? '' : n < total ? `Showing ${num(n)} of ${count(total, 'image')}.` : `Showing all ${count(total, 'image')}.`);
   });
   const options = computed(() => FILTERS.map(([value, label]) => ({ value, label, meta: num(counts.get()[value]) })));
   const aspect = computed(() => dominantAspect(props.images.slice(0, 64)));
@@ -184,35 +135,18 @@ export default function ImagesArea(props: {
   const label = (i: number) => {
     const img = shown.get()[i];
     if (!img) return 'Image';
-    const labeled = img.status === 'labeled';
-    const prov = img.provenance;
+    const labeled = img.status === 'labeled', prov = img.provenance;
     const emptyState = isEmptyModelProposal(img) ? '0 boxes · confirm empty' : labeled && !img.boxes.length ? 'No objects' : '';
     const splitText = prov?.split_hint ? splitHintLabel(prov.split_hint) : '';
-    const seenReasons = new Set<string>();
-    const reasonTexts = (prov?.reasons ?? []).flatMap((r) => {
-      const trimmed = r.trim();
-      if (!trimmed || seenReasons.has(trimmed)) return [];
-      seenReasons.add(trimmed);
-      const text = reasonLabel(trimmed);
-      return splitText && text === splitText ? [] : [text];
-    });
-    const provParts = prov ? [
-      prov.clip,
-      typeof prov.timestamp_ms === 'number' && Number.isFinite(prov.timestamp_ms) ? formatTimestampMs(prov.timestamp_ms) : '',
-      splitText,
-      ...reasonTexts,
-    ] : [];
+    const reasonTexts = [...new Set((prov?.reasons ?? []).map((r) => r.trim()).filter(Boolean))].map(reasonLabel).filter((t) => !splitText || t !== splitText);
+    const provParts = prov ? [prov.clip, typeof prov.timestamp_ms === 'number' && Number.isFinite(prov.timestamp_ms) ? formatTimestampMs(prov.timestamp_ms) : '', splitText, ...reasonTexts] : [];
     return [emptyState, img.source === 'manual' && img.status !== 'labeling' ? 'Edited' : '', labeled && img.reviewed ? 'Reviewed' : '', img.file, ...provParts, labeled ? count(img.boxes.length, 'box') : img.status].filter(Boolean).join(' ');
   };
 
   interface Tile { node: Node; img: Signal<LabelImage>; at: Comment | null; dispose: () => void }
   const owner = getOwner(), tiles = new Map<string, Tile>();
   let sweeping = false;
-  const sweep = () => {
-    if (sweeping) return;
-    sweeping = true;
-    queueMicrotask(() => { sweeping = false; for (const [id, t] of tiles) if (!t.at) { t.dispose(); tiles.delete(id); } });
-  };
+  const sweep = () => { if (!sweeping) { sweeping = true; queueMicrotask(() => { sweeping = false; for (const [id, t] of tiles) if (!t.at) { t.dispose(); tiles.delete(id); } }); } };
   const make = (img: LabelImage): Tile => createRoot((dispose) => {
     const sig = signal(img);
     return { node: (<LabelTile img={sig.get()} jobId={props.jobId} classes={props.classes} boxes={gridView.boxes} density={gridView.density} />) as Node, img: sig, at: null, dispose };
@@ -236,18 +170,13 @@ export default function ImagesArea(props: {
   };
 
   const emptyFiltered = () => {
-    const cls = classId(), clp = clipFilter(), rsn = reasonFilter(), spl = splitFilter();
+    const [cls, clp, rsn, spl] = [classId(), clipFilter(), reasonFilter(), splitFilter()];
     if (cls === null && clp === null && rsn === null && spl === null) return emptyFilterDescription(props.show, counts.get());
-    if (clp === null && rsn === null && spl === null) {
-      return props.show === 'all' ? `No images have a “${props.classes[cls!]}” box.`
-        : `No images with a “${props.classes[cls!]}” box match this status.`;
-    }
+    if (clp === null && rsn === null && spl === null)
+      return props.show === 'all' ? `No images have a “${props.classes[cls!]}” box.` : `No images with a “${props.classes[cls!]}” box match this status.`;
     const criteria = [
-      cls !== null ? `class “${props.classes[cls]}”` : null,
-      clp !== null ? `clip “${clp}”` : null,
-      rsn !== null ? `reason “${reasonLabel(rsn)}”` : null,
-      spl !== null ? `split “${splitHintLabel(spl)}”` : null,
-      props.show !== 'all' ? 'this status' : null,
+      cls !== null && `class “${props.classes[cls]}”`, clp !== null && `clip “${clp}”`,
+      rsn !== null && `reason “${reasonLabel(rsn)}”`, spl !== null && `split “${splitHintLabel(spl)}”`, props.show !== 'all' && 'this status',
     ].filter(Boolean);
     return `No images match ${criteria.join(' and ')}.`;
   };
@@ -257,8 +186,10 @@ export default function ImagesArea(props: {
       <div class="lj-toolbar" class:compact={compact.get()} class:split={split.get()} use:measure>
         {compact.get() ? (
           <>
-            <div class="filters" class:wrap={hasProvenance.get()}><span class="pick"><Select label="Filter images by status" size="sm" options={options.get().map((o) => ({ value: o.value, label: `${o.label} · ${o.meta}`, short: split.get() ? o.label : undefined }))} value={props.show} onchange={props.onshow} /></span>
-            {classPicker()}{clipPicker()}{reasonPicker()}{splitPicker()}</div>
+            <div class="filters" class:wrap={hasProvenance.get()}>
+              <span class="pick"><Select label="Filter images by status" size="sm" options={options.get().map((o) => ({ value: o.value, label: `${o.label} · ${o.meta}`, short: split.get() ? o.label : undefined }))} value={props.show} onchange={props.onshow} /></span>
+              {filterPickers()}
+            </div>
             {split.get() ? <span class="summary">{count(shown.get().length, 'image')}</span> : null}
             {display()}
             {split.get() ? <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>Add images</Button>
@@ -267,7 +198,7 @@ export default function ImagesArea(props: {
         ) : (
           <>
             <Segmented label="Filter images by status" size="sm" options={options.get()} value={props.show} onchange={props.onshow} disabled={!hasImages.get()} />
-            {classPicker()}{clipPicker()}{reasonPicker()}{splitPicker()}
+            {filterPickers()}
             <span class="spacer"></span>
             {width.get() && width.get() < 910 ? display() : (
               <>
@@ -297,9 +228,7 @@ export default function ImagesArea(props: {
           />
         </div>
       ) : shown.get().length === 0 ? (
-        <Panel><EmptyState icon={ImageOff} title="No images here"
-          description={emptyFiltered()}
-          actions={() => <Button onclick={() => props.onclear ? props.onclear() : props.onshow('all')}>Show all</Button>} /></Panel>
+        <Panel><EmptyState icon={ImageOff} title="No images here" description={emptyFiltered()} actions={() => <Button onclick={() => (props.onclear ? props.onclear() : props.onshow('all'))}>Show all</Button>} /></Panel>
       ) : (
         <div class="grid-wrap">
           <Key when={filterKey()}>

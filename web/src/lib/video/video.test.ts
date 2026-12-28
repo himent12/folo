@@ -11,33 +11,26 @@ import { DisappearanceDetector, boxIoU, scoreModelDisagreement, scoreUncertainty
 
 function makeRgb(width: number, height: number, pixel: (x: number, y: number) => [number, number, number]): Uint8Array {
   const out = new Uint8Array(width * height * 3);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const [r, g, b] = pixel(x, y), off = (y * width + x) * 3;
-      out[off] = r; out[off + 1] = g; out[off + 2] = b;
-    }
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const [r, g, b] = pixel(x, y), off = (y * width + x) * 3;
+    out[off] = r; out[off + 1] = g; out[off + 2] = b;
   }
   return out;
 }
-
 function rgbToRgba(rgb: Uint8Array, alphaFn: (i: number) => number = () => 255): Uint8ClampedArray {
   const n = rgb.length / 3, out = new Uint8ClampedArray(n * 4);
   for (let i = 0; i < n; i++) { out[i * 4] = rgb[i * 3]!; out[i * 4 + 1] = rgb[i * 3 + 1]!; out[i * 4 + 2] = rgb[i * 3 + 2]!; out[i * 4 + 3] = alphaFn(i); }
   return out;
 }
-
 const gray = (v: number): [number, number, number] => [v, v, v];
 const box = (cls: number, x1: number, y1: number, x2: number, y2: number, score = 0.9, name = `cls_${cls}`): ScoredBox => ({ class: cls, name, score, x1, y1, x2, y2 });
 const trackedBox = (track_id: number, ...args: Parameters<typeof box>): TrackableBox => ({ ...box(...args), track_id });
-
-function sceneDhash(seed: number): bigint {
-  return dhashRgb(makeRgb(18, 16, (x, y) => {
-    let h = ((seed + 1) * 0x45d9f3b) ^ (Math.floor(x / 2) * 0x27d4eb2d) ^ (Math.floor(y / 2) * 0x165667b1);
-    h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
-    const v = ((h ^ (h >>> 16)) >>> 0) & 0xff;
-    return [v, (v * 3 + seed * 17) & 0xff, (255 - v) & 0xff];
-  }), 18, 16);
-}
+const sceneDhash = (seed: number): bigint => dhashRgb(makeRgb(18, 16, (x, y) => {
+  let h = ((seed + 1) * 0x45d9f3b) ^ (Math.floor(x / 2) * 0x27d4eb2d) ^ (Math.floor(y / 2) * 0x165667b1);
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+  const v = ((h ^ (h >>> 16)) >>> 0) & 0xff;
+  return [v, (v * 3 + seed * 17) & 0xff, (255 - v) & 0xff];
+}), 18, 16);
 
 describe('dhash', () => {
   it('matches Rust folo-data::dhash_image on empty, flat, gradient, alternating, and non-divisible grids', () => {
@@ -58,19 +51,12 @@ describe('dhash', () => {
   });
 
   it('matches Rust folo-data::dhash_image < 9x8 resize fallback and 64x48 invariance checks', () => {
-    expect([
-      dhashRgb(makeRgb(4, 3, () => [120, 80, 40]), 4, 3),
-      dhashRgb(makeRgb(5, 4, (x) => gray(255 - x * 50)), 5, 4),
-      dhashRgb(makeRgb(36, 4, (x) => gray(Math.max(0, 255 - x * 7))), 36, 4),
-    ]).toEqual([0n, 0xffff_ffff_ffff_ffffn, 0xffff_ffff_ffff_ffffn]);
-
+    expect([dhashRgb(makeRgb(4, 3, () => [120, 80, 40]), 4, 3), dhashRgb(makeRgb(5, 4, (x) => gray(255 - x * 50)), 5, 4), dhashRgb(makeRgb(36, 4, (x) => gray(Math.max(0, 255 - x * 7))), 36, 4)])
+      .toEqual([0n, 0xffff_ffff_ffff_ffffn, 0xffff_ffff_ffff_ffffn]);
     const scene = makeRgb(64, 48, (x, y) => [Math.min(255, x * 4 + (y > 24 ? 40 : 0)), (x * 3 + y * 2) % 255, Math.max(0, 255 - x * 3)]);
-    const hOrig = dhashRgb(scene, 64, 48), noisy = new Uint8Array(scene);
-    noisy[(10 * 64 + 12) * 3] = 255;
+    const hOrig = dhashRgb(scene, 64, 48), noisy = new Uint8Array(scene); noisy[(10 * 64 + 12) * 3] = 255;
     const mirrored = makeRgb(64, 48, (x, y) => { const off = (y * 64 + (63 - x)) * 3; return [scene[off]!, scene[off + 1]!, scene[off + 2]!]; });
-    expect(hammingDistance(hOrig, hOrig)).toBe(0);
-    expect(hammingDistance(hOrig, dhashRgb(noisy, 64, 48))).toBeLessThanOrEqual(1);
-    expect(hammingDistance(hOrig, dhashRgb(mirrored, 64, 48))).toBeGreaterThanOrEqual(20);
+    expect([hammingDistance(hOrig, hOrig), hammingDistance(hOrig, dhashRgb(noisy, 64, 48)) <= 1, hammingDistance(hOrig, dhashRgb(mirrored, 64, 48)) >= 20]).toEqual([0, true, true]);
   });
 
   it('formats, parses, and computes exact 64-bit Hamming distances', () => {
@@ -297,30 +283,15 @@ describe('ranking', () => {
   });
 
   it('produces honest matched-settings before/after verdicts, surfacing regressions and split disclosures', () => {
-    const snap = (modelId: string, modelName: string, scores: Record<'overall' | 'player' | 'boss', ModelMetrics>): EvalRunSnapshot => ({
+    const m = (map50: number, map50_95: number, precision: number, recall: number): ModelMetrics => ({ map50, map50_95, precision, recall });
+    const snap = (modelId: string, modelName: string, overall: ModelMetrics, player: ModelMetrics, boss: ModelMetrics): EvalRunSnapshot => ({
       modelId, modelName, split: 'test', splitRole: 'untouched_test', imgsz: 640, conf: 0.25, iou: 0.7, images: 120, boxes: 480,
-      ...scores.overall, perClass: [{ class: 0, name: 'player', ...scores.player }, { class: 1, name: 'boss', ...scores.boss }],
+      ...overall, perClass: [{ class: 0, name: 'player', ...player }, { class: 1, name: 'boss', ...boss }],
     });
-    const base = snap('m_base', 'folo-s v1', {
-      overall: { map50: 0.72, map50_95: 0.50, precision: 0.78, recall: 0.69 },
-      player: { map50: 0.80, map50_95: 0.56, precision: 0.82, recall: 0.76 },
-      boss: { map50: 0.64, map50_95: 0.44, precision: 0.74, recall: 0.62 },
-    });
-    const improved = compareBeforeAfter(base, snap('m_ft', 'folo-s ft', {
-      overall: { map50: 0.79, map50_95: 0.57, precision: 0.83, recall: 0.75 },
-      player: { map50: 0.85, map50_95: 0.62, precision: 0.86, recall: 0.80 },
-      boss: { map50: 0.73, map50_95: 0.52, precision: 0.80, recall: 0.70 },
-    }));
-    const regressed = compareBeforeAfter(base, snap('m_bad', 'folo-s bad', {
-      overall: { map50: 0.68, map50_95: 0.45, precision: 0.72, recall: 0.66 },
-      player: { map50: 0.79, map50_95: 0.55, precision: 0.81, recall: 0.75 },
-      boss: { map50: 0.57, map50_95: 0.35, precision: 0.63, recall: 0.57 },
-    }));
-    const mixed = compareBeforeAfter(base, snap('m_mix', 'folo-s mix', {
-      overall: { map50: 0.75, map50_95: 0.52, precision: 0.73, recall: 0.76 },
-      player: { map50: 0.88, map50_95: 0.64, precision: 0.84, recall: 0.84 },
-      boss: { map50: 0.62, map50_95: 0.40, precision: 0.62, recall: 0.68 },
-    }));
+    const base = snap('m_base', 'folo-s v1', m(0.72, 0.50, 0.78, 0.69), m(0.80, 0.56, 0.82, 0.76), m(0.64, 0.44, 0.74, 0.62));
+    const improved = compareBeforeAfter(base, snap('m_ft', 'folo-s ft', m(0.79, 0.57, 0.83, 0.75), m(0.85, 0.62, 0.86, 0.80), m(0.73, 0.52, 0.80, 0.70)));
+    const regressed = compareBeforeAfter(base, snap('m_bad', 'folo-s bad', m(0.68, 0.45, 0.72, 0.66), m(0.79, 0.55, 0.81, 0.75), m(0.57, 0.35, 0.63, 0.57)));
+    const mixed = compareBeforeAfter(base, snap('m_mix', 'folo-s mix', m(0.75, 0.52, 0.73, 0.76), m(0.88, 0.64, 0.84, 0.84), m(0.62, 0.40, 0.62, 0.68)));
     const unmatched = compareBeforeAfter(
       { ...base, presetOrResolutionNote: 'Balanced preset (imgsz=640)' },
       { ...base, modelId: 'm_unmatched', imgsz: 512, conf: 0.35, map50_95: 0.65, presetOrResolutionNote: 'Balanced preset (imgsz=512)' },

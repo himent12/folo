@@ -16,6 +16,9 @@ import { actionKeys, keyToDiscreteAction } from './world/worldCanvas';
 
 afterEach(teardownRoute);
 
+const inp = (s: string, root: ParentNode) => q<HTMLInputElement>(s, root)!;
+const sel = (s: string, root: ParentNode) => q<HTMLSelectElement>(s, root)!;
+const pause = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const stepVal = (t: HTMLElement) => textOf(qa('[aria-label="Live rollout telemetry"] .stat .value', t)[0]);
 const waitActions = (t: HTMLElement) => until(() => q('[aria-label="Discrete actions"] button:not([disabled])', t), 'enabled actions');
 const waitDlg = (t: HTMLElement) => until(() => q('dialog[open]', t), 'open dialog');
@@ -120,12 +123,9 @@ describe('World Models route (#/world)', () => {
     await waitActions(target);
 
     expect(qa<HTMLButtonElement>('[role="radio"]', target).find((b) => textOf(b) === 'WebGPU')?.disabled).toBe(true);
-    const chips = qa<HTMLButtonElement>('.cf-chip', target);
+    const chips = qa<HTMLButtonElement>('.cf-chip', target), resetBtn = btn(target, 'Reset');
     expect([chips.length, chips.filter((c) => c.getAttribute('aria-pressed') === 'true').length]).toEqual([5, 3]);
-
-    const resetBtn = btn(target, 'Reset');
-    resetBtn.focus(); fireKey(resetBtn, ' '); await new Promise((r) => setTimeout(r, 20));
-    expect(stepVal(target)).toBe('0');
+    resetBtn.focus(); fireKey(resetBtn, ' '); await pause(); expect(stepVal(target)).toBe('0');
 
     const rightBtn = qa<HTMLButtonElement>('[aria-label="Discrete actions"] button', target).find((b) => textOf(b).startsWith('right'))!;
     expect([rightBtn.dataset.slot, textOf(q('kbd', rightBtn))]).toEqual(['right', 'D']);
@@ -137,8 +137,7 @@ describe('World Models route (#/world)', () => {
     await until(() => stepVal(target) === '2', 'step 2');
     expect([fireKey(frame, 'Escape').defaultPrevented, document.activeElement === q('#world-keyboard-controls', target), fireKey(frame, 'ArrowDown').defaultPrevented]).toEqual([true, true, false]);
 
-    const kbdSwitch = q<HTMLInputElement>('input[role="switch"]', target)!;
-    click(kbdSwitch);
+    const kbdSwitch = inp('input[role="switch"]', target); click(kbdSwitch);
     expect([kbdSwitch.checked, q('[aria-label="Discrete actions"] kbd', target), frame.tabIndex]).toEqual([false, null, -1]);
     frame.focus(); expect([fireKey(frame, 'ArrowRight').defaultPrevented, stepVal(target)]).toEqual([false, '2']);
 
@@ -149,7 +148,7 @@ describe('World Models route (#/world)', () => {
     click(rightBtn); await until(() => stepVal(target) === '3', 'step 3'); expect(textOf(target)).toContain('From step 2');
     click(btn(target, 'Reset')); await until(() => stepVal(target) === '0', 'reset'); expect(textOf(target)).not.toContain('From step 2');
 
-    chooseOpt(q<HTMLSelectElement>('#world-model-select', target)!, 'wm_drive_n');
+    chooseOpt(sel('#world-model-select', target), 'wm_drive_n');
     await until(() => qa('input[type="range"]', target).length >= 2 && !btn(target, 'Step action').disabled, 'continuous sliders');
     click(btn(target, 'Step action')); await until(() => stepVal(target) === '1', 'continuous step 1');
 
@@ -170,15 +169,14 @@ describe('World Models route (#/world)', () => {
 
     const tRace = openWorld(raceApi);
     await until(() => createdIds.length === 1 && gatedFirst, 'session 1 pending frame');
-    const sel = q<HTMLSelectElement>('#world-model-select', tRace)!;
-    chooseOpt(sel, 'wm_breakout_n');
+    const mSel = sel('#world-model-select', tRace); chooseOpt(mSel, 'wm_breakout_n');
     await until(() => createdIds.length === 2 && !q<HTMLButtonElement>('[aria-label="Discrete actions"] button', tRace)?.disabled, 'session 2');
     firstFrameGate.resolve(); await until(() => deletedIds.includes(createdIds[0]!), 'session 1 deleted');
     click(qa<HTMLButtonElement>('[aria-label="Discrete actions"] button', tRace)[0]!);
-    chooseOpt(sel, 'wm_arena_s');
+    chooseOpt(mSel, 'wm_arena_s');
     await until(() => createdIds.length === 3 && !q<HTMLButtonElement>('[aria-label="Discrete actions"] button', tRace)?.disabled, 'session 3');
     stepGate.resolve({ session_id: createdIds[1]!, step: 99, frame: { index: 99, width: 64, height: 64, url: '' }, reward: 1, done: false, latency_ms: 10 });
-    await new Promise((r) => setTimeout(r, 20));
+    await pause();
     expect([stepVal(tRace), deletedIds.includes(createdIds[0]!), deletedIds.includes(createdIds[1]!)]).toEqual(['0', true, true]);
   });
 
@@ -402,28 +400,25 @@ describe('World Models route (#/world)', () => {
     await until(() => q('[data-world-run-detail]', target), 'runs ready');
 
     const dlg = await newRunDialog(target);
-    click(btn(dlg, '128×72'));
-    expect([q<HTMLInputElement>('#wrun-width', dlg)?.value, q<HTMLInputElement>('#wrun-height', dlg)?.value]).toEqual(['128', '72']);
-    typeIn(q<HTMLInputElement>('#wrun-width', dlg)!, '70'); await submitForm(dlg);
+    click(btn(dlg, '128×72')); expect([inp('#wrun-width', dlg).value, inp('#wrun-height', dlg).value]).toEqual(['128', '72']);
+    typeIn(inp('#wrun-width', dlg), '70'); await submitForm(dlg);
     expect([textOf(dlg).includes('multiple of 8'), createSpy.mock.calls.length]).toEqual([true, 0]);
 
-    click(btn(dlg, '128×72')); typeIn(q<HTMLInputElement>('#wrun-name', dlg)!, 'sota-cloud-run');
+    click(btn(dlg, '128×72')); typeIn(inp('#wrun-name', dlg), 'sota-cloud-run');
     const vaeOpts = qa<HTMLOptionElement>('#wrun-vae-options option', dlg).map((o) => o.value);
     expect([vaeOpts.includes('wvae_f8'), vaeOpts.includes('wm_latent_world')]).toEqual([true, false]);
 
     click(btn(q('[aria-label="Recurrent spatial memory channels"]', dlg)!, '32 ch'));
-    typeIn(q<HTMLInputElement>('#wrun-bptt', dlg)!, '4'); typeIn(q<HTMLInputElement>('#wrun-sf', dlg)!, '0.25');
-    typeIn(q<HTMLInputElement>('#wrun-term', dlg)!, '4'); typeIn(q<HTMLInputElement>('#wrun-vae', dlg)!, 'wvae_f8');
+    for (const [id, val] of [['#wrun-bptt', '4'], ['#wrun-sf', '0.25'], ['#wrun-term', '4'], ['#wrun-vae', 'wvae_f8']] as const) typeIn(inp(id, dlg), val);
     const advSwitches = qa<HTMLInputElement>('details.advanced input[role="switch"]', dlg);
     click(advSwitches[0]!); click(advSwitches[1]!);
 
     await until(() => (q<HTMLSelectElement>('#wrun-runon', dlg)?.options.length ?? 0) >= 2, 'cloud connections');
-    const runOnSel = q<HTMLSelectElement>('#wrun-runon', dlg)!, cloudConnId = runOnSel.options[1]!.value;
+    const runOnSel = sel('#wrun-runon', dlg), cloudConnId = runOnSel.options[1]!.value;
     chooseOpt(runOnSel, cloudConnId);
     await until(() => { const o = q<HTMLSelectElement>('#wrun-offer', dlg); return !!o && !o.disabled && o.value !== ''; }, 'offers');
-    expect(q<HTMLInputElement>('#wrun-vae', dlg)?.disabled).toBe(true);
-    await submitForm(dlg);
-    await until(() => createSpy.mock.calls.length === 1, 'cloud run created');
+    expect(inp('#wrun-vae', dlg).disabled).toBe(true);
+    await submitForm(dlg); await until(() => createSpy.mock.calls.length === 1, 'cloud run created');
     const sentCloud = createSpy.mock.calls[0]![0];
     expect(sentCloud).toMatchObject({ width: 128, height: 72, memory_channels: 32, bptt_steps: 4, self_forcing_prob: 0.25, terminal_oversample: 4, cache_ram: true, flip_augment: true, compute: expect.objectContaining({ connection_id: cloudConnId }) });
     expect(sentCloud.vae_id).toBeUndefined();
@@ -431,9 +426,9 @@ describe('World Models route (#/world)', () => {
     for (const tok of ['128×72', 'mem 32ch', 'Cloud']) expect(runDetail(target)).toContain(tok);
 
     const dlg2 = await newRunDialog(target);
-    chooseOpt(q<HTMLSelectElement>('#wrun-runon', dlg2)!, 'local'); typeIn(q<HTMLInputElement>('#wrun-name', dlg2)!, 'sota-local-vae');
-    expect(q<HTMLInputElement>('#wrun-vae', dlg2)?.disabled).toBe(false);
-    typeIn(q<HTMLInputElement>('#wrun-vae', dlg2)!, 'wvae_f8'); await submitForm(dlg2);
+    chooseOpt(sel('#wrun-runon', dlg2), 'local'); typeIn(inp('#wrun-name', dlg2), 'sota-local-vae');
+    expect(inp('#wrun-vae', dlg2).disabled).toBe(false);
+    typeIn(inp('#wrun-vae', dlg2), 'wvae_f8'); await submitForm(dlg2);
     await until(() => createSpy.mock.calls.length === 2, 'local run created');
     expect([createSpy.mock.calls[1]![0].vae_id, createSpy.mock.calls[1]![0].compute]).toEqual(['wvae_f8', undefined]);
     await waitDetail(target, 'sota-local-vae', 'local detail'); expect(runDetail(target)).toContain('Latent');
@@ -446,15 +441,14 @@ describe('World Models route (#/world)', () => {
     api.worldEnvs = async () => (await envsGate.promise, oEnvs());
     api.worldDatasets = async () => (await dsGate.promise, oDs());
     const createSpy = vi.spyOn(api, 'createWorldSession'), tDef = openWorld(api, '/world?tab=playground&run=wrun_drive_done&checkpoint=last');
-    await new Promise((r) => setTimeout(r, 20)); expect(createSpy).not.toHaveBeenCalled();
-    runsGate.resolve(); dsGate.resolve(); await new Promise((r) => setTimeout(r, 15)); expect(createSpy).not.toHaveBeenCalled();
+    await pause(); expect(createSpy).not.toHaveBeenCalled();
+    runsGate.resolve(); dsGate.resolve(); await pause(15); expect(createSpy).not.toHaveBeenCalled();
     envsGate.resolve();
     await until(() => createSpy.mock.calls.length === 1 && qa('input[type="range"]', tDef).length >= 2, 'drive session');
     expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({ run_id: 'wrun_drive_done', checkpoint: 'last', init: expect.objectContaining({ kind: 'env_seed', env: 'drive' }), solver: 'heun', denoise_steps: 4 }));
-    expect(q<HTMLSelectElement>('#world-env-select', tDef)?.value).toBe('drive');
+    expect(sel('#world-env-select', tDef).value).toBe('drive');
 
-    const api2 = new MockApi('normal', 0), oRuns2 = api2.worldRuns.bind(api2);
-    let polls = 0;
+    const api2 = new MockApi('normal', 0), oRuns2 = api2.worldRuns.bind(api2); let polls = 0;
     api2.worldRuns = async () => (polls++, (await oRuns2()).map((r) => (r.id === 'wrun_arena_live' ? { ...r, step: r.step + polls * 10 } : r)));
     const resetSpy = vi.spyOn(api2, 'resetWorldSession'), pollCbs: (() => void)[] = [], origSetInt = globalThis.setInterval;
     const intSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((fn: TimerHandler, ms?: number, ...a: unknown[]) => {
@@ -462,23 +456,22 @@ describe('World Models route (#/world)', () => {
       return origSetInt(fn, ms, ...a);
     }) as typeof setInterval);
     try {
-      const target = openWorld(api2, '/world?tab=playground&run=wrun_arena_live&checkpoint=last');
-      await waitActions(target);
+      const target = openWorld(api2, '/world?tab=playground&run=wrun_arena_live&checkpoint=last'); await waitActions(target);
       const solverG = q('[aria-label="ODE integrator"]', target)!, denoiseG = q('[aria-label="Denoising steps per frame"]', target)!;
-      const envSel = q<HTMLSelectElement>('#world-env-select', target)!, chips = qa<HTMLButtonElement>('.cf-chip', target);
+      const envSel = sel('#world-env-select', target), chips = qa<HTMLButtonElement>('.cf-chip', target);
+      const settingsState = () => [btn(solverG, 'Heun').getAttribute('aria-checked'), btn(denoiseG, '8').getAttribute('aria-checked'), envSel.value, chips[0]!.getAttribute('aria-pressed')];
       click(btn(solverG, 'Heun')); click(btn(denoiseG, '8')); chooseOpt(envSel, 'breakout'); click(chips[0]!);
       click(btn(target, /Compare branches/));
       await until(() => qa('[data-counterfactual-branches] .cf-branch', target).length >= 2, 'cf branches');
       const countBefore = qa('[data-counterfactual-branches] .cf-branch', target).length, before = polls;
       for (const cb of pollCbs) cb();
-      await until(() => polls > before, 'poll done'); await new Promise((r) => setTimeout(r, 20));
-      expect([btn(solverG, 'Heun').getAttribute('aria-checked'), btn(denoiseG, '8').getAttribute('aria-checked'), envSel.value, chips[0]!.getAttribute('aria-pressed'), qa('[data-counterfactual-branches] .cf-branch', target).length]).toEqual(['true', 'true', 'breakout', 'false', countBefore]);
+      await until(() => polls > before, 'poll done'); await pause();
+      expect([...settingsState(), qa('[data-counterfactual-branches] .cf-branch', target).length]).toEqual(['true', 'true', 'breakout', 'false', countBefore]);
 
       click(btn(target, 'Reset'));
-      await until(() => resetSpy.mock.calls.length === 1 && !btn(target, 'Reset').disabled, 'reset done');
-      await new Promise((r) => setTimeout(r, 20));
+      await until(() => resetSpy.mock.calls.length === 1 && !btn(target, 'Reset').disabled, 'reset done'); await pause();
       expect(resetSpy).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ init: expect.objectContaining({ kind: 'env_seed', env: 'breakout' }) }));
-      expect([btn(solverG, 'Heun').getAttribute('aria-checked'), btn(denoiseG, '8').getAttribute('aria-checked'), envSel.value, chips[0]!.getAttribute('aria-pressed')]).toEqual(['true', 'true', 'breakout', 'false']);
+      expect(settingsState()).toEqual(['true', 'true', 'breakout', 'false']);
     } finally { intSpy.mockRestore(); }
   });
 

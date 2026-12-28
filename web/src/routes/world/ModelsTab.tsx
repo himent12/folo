@@ -14,7 +14,7 @@ import { bytes, compact, ms, num, pct } from '$lib/format';
 import { prefs } from '$lib/prefs';
 import { href } from '$lib/router';
 import Button from '$lib/ui/Button';
-import Dialog from '$lib/ui/Dialog';
+import Dialog, { DialogFooter } from '$lib/ui/Dialog';
 import Field from '$lib/ui/Field';
 import Ident from '$lib/ui/Ident';
 import KpiStrip from '$lib/ui/KpiStrip';
@@ -87,8 +87,12 @@ export default function ModelsTab(props: ModelsTabProps) {
   }
 
   // page-level: Delete runs from a table row, never while the Export dialog is open.
-  const removeModel = (m: WorldModel) =>
-    removeWorldItem(() => hub.api.deleteWorldModel(m.id), m.id, selectedId, props.onRefresh, `Deleted world model ${m.name}.`, 'Could not delete world model');
+  const removeModel = (m: WorldModel) => removeWorldItem(() => hub.api.deleteWorldModel(m.id), m.id, selectedId, props.onRefresh, `Deleted world model ${m.name}.`, 'Could not delete world model');
+  const weightsProps = (id: string) => ({
+    disabled: hub.mode === 'mock',
+    title: hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined,
+    href: hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(id),
+  });
 
   return (
     <div class="world-models" data-world-tab="models">
@@ -96,55 +100,31 @@ export default function ModelsTab(props: ModelsTabProps) {
         <div>
           <table class="table" aria-label="Trained world models">
             {props.models.length > 0 ? (
-              <thead>
-                <tr>
-                  <th>Model</th><th class="hide-sm">Architecture</th><th class="hide-lg">Sampler</th>
-                  <th class="r hide-md">Parameters</th><th class="r hide-sm">PSNR · ACS · FPS</th><th class="r col-acts">Actions</th>
-                </tr>
-              </thead>
+              <thead><tr><th>Model</th><th class="hide-sm">Architecture</th><th class="hide-lg">Sampler</th><th class="r hide-md">Parameters</th><th class="r hide-sm">PSNR · ACS · FPS</th><th class="r col-acts">Actions</th></tr></thead>
             ) : null}
             <tbody>
               {!props.models.length ? (
-                <WorldTableEmpty cols={6} error={props.error} loading={props.loading} errorTitle="Could not load world models"
-                  loadingText="Loading models…" onRefresh={props.onRefresh} icon={Box} emptyTitle="No world models yet"
-                  emptyDescription="Complete a training run to evaluate or export its checkpoint." actions={props.setupAction} />
+                <WorldTableEmpty cols={6} error={props.error} loading={props.loading} errorTitle="Could not load world models" loadingText="Loading models…"
+                  onRefresh={props.onRefresh} icon={Box} emptyTitle="No world models yet" emptyDescription="Complete a training run to evaluate or export its checkpoint." actions={props.setupAction} />
               ) : (
                 <For each={props.models} key={(m) => m.id}>
                   {(m) => {
                     const ev = () => reportOf(m()), isVae = () => m().imgsz === 0;
                     return (
-                      <tr class="link" class:on={selectedId.get() === m().id} tabindex={0} aria-selected={selectedId.get() === m().id}
-                        onclick={() => selectedId.set(m().id)} onkeydown={(e) => rowSelectKey(e, () => selectedId.set(m().id))}>
-                        <td>
-                          <div class="name-cell">
-                            <span class="name">{m().name}</span>
-                            <WorldCaps mem={m().memory_channels} vae={isVae()} latent={m().latent_space} />
-                          </div>
-                        </td>
-                        <td class="hide-sm">
-                          <Ident value={m().arch} />
-                          {!isVae() ? <span class="sub">{`${formatWorldSize(m().width, m().height, m().imgsz)} · ${m().context_frames} context frames`}</span> : null}
-                        </td>
+                      <tr class="link" class:on={selectedId.get() === m().id} tabindex={0} aria-selected={selectedId.get() === m().id} onclick={() => selectedId.set(m().id)} onkeydown={(e) => rowSelectKey(e, () => selectedId.set(m().id))}>
+                        <td><div class="name-cell"><span class="name">{m().name}</span><WorldCaps mem={m().memory_channels} vae={isVae()} latent={m().latent_space} /></div></td>
+                        <td class="hide-sm"><Ident value={m().arch} />{!isVae() ? <span class="sub">{`${formatWorldSize(m().width, m().height, m().imgsz)} · ${m().context_frames} context frames`}</span> : null}</td>
                         <td class="hide-lg">{isVae() ? '—' : `${m().solver} · ${m().denoise_steps} steps`}<span class="sub">{m().precision ?? '—'}</span></td>
                         <td class="r hide-md num">{compact(m().params)}<span class="sub">{bytes(m().bytes, prefs.units)}</span></td>
                         <td class="r num hide-sm">{ev() ? `${formatPsnr(ev()!.psnr_1step)} · ${pct(ev()!.acs_acc, 0)} · ${num(ev()!.fps, 0)}` : '—'}</td>
                         <td class="r" onclick={(e) => e.stopPropagation()}>
                           <div class="row-acts">
-                            <Button size="sm" variant="secondary" icon={Play} disabled={isVae()}
-                              title={isVae() ? 'Choose this codec in the Spatial VAE field of a new world run.' : undefined}
-                              onclick={() => props.onOpenPlayground(m().id)}>Playground</Button>
+                            <Button size="sm" variant="secondary" icon={Play} disabled={isVae()} title={isVae() ? 'Choose this codec in the Spatial VAE field of a new world run.' : undefined} onclick={() => props.onOpenPlayground(m().id)}>Playground</Button>
                             <span class="row-extra">
-                              <Button size="sm" icon={Gauge} aria-label={`Evaluate ${m().name}`} disabled={isVae()}
-                                title={isVae() ? 'Spatial VAE codecs cannot be evaluated as world rollouts.' : 'Evaluate'}
-                                loading={evalBusyId.get() === m().id} onclick={() => void runEval(m())} />
-                              {props.rlEnabled && !isVae() ? (
-                                <Button size="sm" variant="ghost" icon={Sparkles} aria-label={`RL ${m().name}`} title="RL this model"
-                                  href={href(`/rl?base=${encodeURIComponent(`world:${m().id}`)}`)} />
-                              ) : null}
+                              <Button size="sm" icon={Gauge} aria-label={`Evaluate ${m().name}`} disabled={isVae()} title={isVae() ? 'Spatial VAE codecs cannot be evaluated as world rollouts.' : 'Evaluate'} loading={evalBusyId.get() === m().id} onclick={() => void runEval(m())} />
+                              {props.rlEnabled && !isVae() ? <Button size="sm" variant="ghost" icon={Sparkles} aria-label={`RL ${m().name}`} title="RL this model" href={href(`/rl?base=${encodeURIComponent(`world:${m().id}`)}`)} /> : null}
                               <Button size="sm" variant="ghost" icon={Upload} disabled={isVae()} aria-label={`Export ${m().name}`} onclick={() => openExport(m())} />
-                              <Button size="sm" variant="ghost" icon={Download} aria-label={`Download ${m().name} weights`} disabled={hub.mode === 'mock'}
-                                title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}
-                                href={hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(m().id)} />
+                              <Button size="sm" variant="ghost" icon={Download} aria-label={`Download ${m().name} weights`} {...weightsProps(m().id)} />
                             </span>
                             <Button size="sm" variant="ghost" icon={Trash2} aria-label={`Delete ${m().name}`} onclick={() => void removeModel(m())} />
                           </div>
@@ -165,13 +145,9 @@ export default function ModelsTab(props: ModelsTabProps) {
           return (
             <div class="eval-acts">
               <Button size="sm" icon={Gauge} variant="primary" loading={evalBusyId.get() === m.id} onclick={() => void runEval(m)}>Evaluate</Button>
-              {props.rlEnabled ? (
-                <Button size="sm" icon={Sparkles} href={href(`/rl?base=${encodeURIComponent(`world:${m.id}`)}`)}>RL this model</Button>
-              ) : null}
+              {props.rlEnabled ? <Button size="sm" icon={Sparkles} href={href(`/rl?base=${encodeURIComponent(`world:${m.id}`)}`)}>RL this model</Button> : null}
               <Button size="sm" variant="ghost" icon={Upload} aria-label={`Export ${m.name} from panel`} onclick={() => openExport(m)}>Export</Button>
-              <Button size="sm" variant="ghost" icon={Download} aria-label={`Download ${m.name} weights from panel`} disabled={hub.mode === 'mock'}
-                title={hub.mode === 'mock' ? 'Binary weights download requires a live server.' : undefined}
-                href={hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(m.id)}>Weights</Button>
+              <Button size="sm" variant="ghost" icon={Download} aria-label={`Download ${m.name} weights from panel`} {...weightsProps(m.id)}>Weights</Button>
             </div>
           );
         }}>
@@ -197,9 +173,7 @@ export default function ModelsTab(props: ModelsTabProps) {
                     <h3>By rollout horizon</h3>
                     <Segmented label="Evaluation metric" size="sm" value={metric.get()} onchange={(v) => metric.set(v)} options={ROLLOUT_METRIC_OPTIONS} />
                   </div>
-                  <LineChart series={curve.get()} height={160} label={`${metric.get().toUpperCase()} by rollout horizon`}
-                    xInteger xTitle={(x) => `${x}-step`} curve="linear" endDots
-                    valueFormat={metric.get() === 'psnr' ? (v) => formatPsnr(v) : (v) => num(v, 3)} />
+                  <LineChart series={curve.get()} height={160} label={`${metric.get().toUpperCase()} by rollout horizon`} xInteger xTitle={(x) => `${x}-step`} curve="linear" endDots valueFormat={metric.get() === 'psnr' ? (v) => formatPsnr(v) : (v) => num(v, 3)} />
                 </div>
                 <HorizonTable label="Evaluation rollout horizon decay" rows={selectedReport.get()!.rollout} />
               </div>
@@ -210,30 +184,19 @@ export default function ModelsTab(props: ModelsTabProps) {
         <Panel title="Spatial VAE">
           <h3>{selectedModel.get()!.name}</h3>
           <p class="muted-note">Choose this codec in the advanced settings of a local training run.</p>
-          <div class="codec">
-            <Button icon={Download} disabled={hub.mode === 'mock'} href={hub.mode === 'mock' ? undefined : hub.api.worldModelWeightsUrl(selectedModel.get()!.id)}>Download weights</Button>
-          </div>
+          <div class="codec"><Button icon={Download} {...weightsProps(selectedModel.get()!.id)}>Download weights</Button></div>
         </Panel>
       ) : null}
 
-      <Dialog bind:open={exportOpen} title="Export world model" description="Save the model weights as a standalone .folo file on the server." footer={() => (
-        <>
-          <Button variant="ghost" onclick={() => exportOpen.set(false)}>Close</Button>
-          <Button variant="primary" loading={exportBusy.get()} onclick={() => void doExport()}>Export</Button>
-        </>
-      )}>
+      <Dialog bind:open={exportOpen} title="Export world model" description="Save the model weights as a standalone .folo file on the server."
+        footer={() => <DialogFooter cancelLabel="Close" onCancel={() => exportOpen.set(false)} busy={exportBusy.get()} onSubmit={() => void doExport()} submitLabel="Export" />}>
         <div class="export-body">
           <h3>{exportModelTarget.get()?.name}</h3>
           <Field label="Precision" hint={hub.mode === 'mock' ? 'Demo mode previews the export path without writing to disk.' : undefined}>
             <Segmented<WorldExportFormat> label="Export format" value={exportFormat.get()} onchange={resetExport} options={EXPORT_FORMATS} />
           </Field>
           {exportErr.get() ? <p class="err-msg" role="alert">{exportErr.get()}</p> : null}
-          {exportResult.get() ? (
-            <div class="export-res" role="status">
-              <p class="mono">{exportResult.get()!.path}</p>
-              <p class="muted-note num">{`${exportResult.get()!.format} · ${bytes(exportResult.get()!.bytes, prefs.units)}`}</p>
-            </div>
-          ) : null}
+          {exportResult.get() ? <div class="export-res" role="status"><p class="mono">{exportResult.get()!.path}</p><p class="muted-note num">{`${exportResult.get()!.format} · ${bytes(exportResult.get()!.bytes, prefs.units)}`}</p></div> : null}
         </div>
       </Dialog>
     </div>

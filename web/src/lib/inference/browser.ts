@@ -120,15 +120,10 @@ const detCaps = (obj: Partial<Pick<Detector, 'detectTiled' | 'detectTta' | 'prof
   obj ? { tiled: typeof obj.detectTiled === 'function', tta: typeof obj.detectTta === 'function', profile: typeof obj.profile === 'function' } : {};
 
 export class BrowserEngine {
-  #profiling = signal(false);
-  #phase = signal<Phase>('idle');
-  #info = signal<DetectorInfo | null>(null);
+  #profiling = signal(false); #phase = signal<Phase>('idle'); #info = signal<DetectorInfo | null>(null);
   #capabilities = signal<BrowserCapabilities>({ tiled: null, tta: null, tracker: null, profile: null });
-  #detectors = new Map<string, Entry>();
-  #inFlightDownload: DownloadSlot | null = null;
-  #lastImage: { key: string; data: ImageData } | null = null;
-  #runtimeReady = false;
-  #requestSeq = 0;
+  #detectors = new Map<string, Entry>(); #inFlightDownload: DownloadSlot | null = null;
+  #lastImage: { key: string; data: ImageData } | null = null; #runtimeReady = false; #requestSeq = 0;
 
   get phase(): Phase { return this.#phase.get(); }
   set phase(v: Phase) { this.#phase.set(v); }
@@ -138,8 +133,8 @@ export class BrowserEngine {
   get profiling(): boolean { return this.#profiling.get(); }
   get capabilities(): BrowserCapabilities { return this.#capabilities.get(); }
 
-  infoFor(pred: Prediction | null | undefined): DetectorInfo | null { return readMeta(pred)?.info ?? null; }
-  precisionFor(pred: Prediction | null | undefined): BrowserPrecision | null { return readMeta(pred)?.precision ?? null; }
+  infoFor = (pred: Prediction | null | undefined): DetectorInfo | null => readMeta(pred)?.info ?? null;
+  precisionFor = (pred: Prediction | null | undefined): BrowserPrecision | null => readMeta(pred)?.precision ?? null;
   copyPredictionInfo(from: Prediction | null | undefined, to: Prediction): void {
     const meta = from ? predMetaMap.get(from) : undefined;
     if (meta) (predMetaMap.set(to, meta), predInfoVersion.set((v) => v + 1));
@@ -160,9 +155,7 @@ export class BrowserEngine {
     entry.users++;
     const superseded = () => { if (req.signal?.aborted) throw new DOMException('Superseded', 'AbortError'); };
     try {
-      let det: Detector;
-      try { det = await entry.detector; }
-      catch (err) { if (typeof err === 'object' && err !== null) detectorLoadErrors.add(err); throw err; }
+      const det = await entry.detector.catch((err) => { if (typeof err === 'object' && err !== null) detectorLoadErrors.add(err); throw err; });
       superseded();
       this.#setCapabilities(detCaps(det));
       return await run(det, reqSeq, superseded);
@@ -186,9 +179,8 @@ export class BrowserEngine {
         p = await det.detectTta(pixels, undefined, undefined, toWasmTtaOptions(options, req.inference.tta));
       } else p = await det.detect(pixels, undefined, undefined, toWasmDetectOptions(options));
       superseded();
-      const detInfo = det.info();
+      const detInfo = det.info(), meta = inferenceMetaOf(req.inference), out = meta ? { ...p, inference: meta } : { ...p };
       if (reqSeq === this.#requestSeq) this.info = detInfo;
-      const meta = inferenceMetaOf(req.inference), out = meta ? { ...p, inference: meta } : { ...p };
       predMetaMap.set(out, { info: detInfo, precision: normalizeBrowserPrecision(req.precision) });
       predInfoVersion.set((v) => v + 1);
       return out;
@@ -202,9 +194,7 @@ export class BrowserEngine {
       return await this.#withDetector(req, async (det, reqSeq, superseded) => {
         if (typeof det.profile !== 'function') throw unsupportedWasm('wasm_profile_unsupported', 'preset profiling', 'profile');
         this.#setPhase('ready', reqSeq, req.signal);
-        const report = req.image
-          ? (await det.profile(await this.#pixels({ image: req.image, imageKey: req.imageKey }, superseded), undefined, undefined, req.options))
-          : await det.profile(req.options);
+        const report = req.image ? await det.profile(await this.#pixels({ image: req.image, imageKey: req.imageKey }, superseded), undefined, undefined, req.options) : await det.profile(req.options);
         superseded();
         const detInfo = det.info();
         if (reqSeq === this.#requestSeq) this.info = detInfo;
@@ -215,17 +205,12 @@ export class BrowserEngine {
 
   async createTracker(options?: FoloTrackOptions): Promise<Tracker | null> {
     const m = await this.load();
-    this.#runtimeReady = true;
-    this.#recordModuleCaps(m);
+    this.#runtimeReady = true; this.#recordModuleCaps(m);
     return typeof m.FoloTracker === 'function' ? new m.FoloTracker(options) : null;
   }
 
   #setCapabilities(patch: Partial<BrowserCapabilities>) {
-    const cur = this.#capabilities.peek();
-    const next: BrowserCapabilities = {
-      tiled: patch.tiled ?? cur.tiled, tta: patch.tta ?? cur.tta,
-      tracker: patch.tracker ?? cur.tracker, profile: patch.profile ?? cur.profile,
-    };
+    const cur = this.#capabilities.peek(), next: BrowserCapabilities = { tiled: patch.tiled ?? cur.tiled, tta: patch.tta ?? cur.tta, tracker: patch.tracker ?? cur.tracker, profile: patch.profile ?? cur.profile };
     if (cur.tiled !== next.tiled || cur.tta !== next.tta || cur.tracker !== next.tracker || cur.profile !== next.profile) this.#capabilities.set(next);
   }
   #recordModuleCaps(m: WasmModule) { this.#setCapabilities({ ...detCaps(m.FoloDetector?.prototype), tracker: typeof m.FoloTracker === 'function' }); }
@@ -233,12 +218,10 @@ export class BrowserEngine {
   async #pixels(req: { image: () => Promise<Blob>; imageKey?: string }, superseded: () => void): Promise<ImageData> {
     let key = req.imageKey !== undefined ? `key:${req.imageKey}` : null;
     if (key && this.#lastImage?.key === key) return this.#lastImage.data;
-    const blob = await req.image();
-    superseded();
+    const blob = await req.image(); superseded();
     key ??= `blob:${fileId(blob)}`;
     if (this.#lastImage?.key === key) return this.#lastImage.data;
-    const data = await this.decode(blob);
-    superseded();
+    const data = await this.decode(blob); superseded();
     return (this.#lastImage = { key, data }).data;
   }
 
@@ -256,8 +239,7 @@ export class BrowserEngine {
     const setEntryPhase = (phase: Phase) => { entry.phase = phase; this.#setPhase(phase, entry.latestSeq, entry.latestSignal); };
     const detector = (async () => {
       if (!this.#runtimeReady) setEntryPhase('runtime');
-      const m = await this.load();
-      this.#runtimeReady = true; this.#recordModuleCaps(m);
+      const m = await this.load(); this.#runtimeReady = true; this.#recordModuleCaps(m);
       setEntryPhase('weights');
       const dl = req.file ? null : this.#acquireDownload(req);
       let bytes: Uint8Array | null = null;
@@ -267,8 +249,7 @@ export class BrowserEngine {
         const loading = m.FoloDetector.load(bytes, { backend: req.backend, modelId: req.modelId, ...(prec !== 'auto' ? { precision: prec } : {}) });
         bytes = null;
         const det = await loading;
-        this.#setCapabilities(detCaps(det));
-        entry.phase = 'ready';
+        this.#setCapabilities(detCaps(det)); entry.phase = 'ready';
         return det;
       } finally { bytes = null; if (dl) this.#releaseDownload(dl); }
     })();
@@ -276,10 +257,7 @@ export class BrowserEngine {
     if (!cacheable) return entry;
     this.#detectors.set(key, entry);
     detector.catch(() => { if (this.#detectors.get(key) === entry) this.#detectors.delete(key); });
-    while (this.#detectors.size > KEEP) {
-      const [old, e] = this.#detectors.entries().next().value!;
-      this.#detectors.delete(old); e.evicted = true; this.#release(e);
-    }
+    while (this.#detectors.size > KEEP) { const [old, e] = this.#detectors.entries().next().value!; this.#detectors.delete(old); e.evicted = true; this.#release(e); }
     return entry;
   }
 

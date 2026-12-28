@@ -55,7 +55,7 @@ import NewLoopDialog from './bench/NewLoopDialog';
 import PlanTab, { DesignDialog } from './bench/PlanTab';
 import { classesText, entriesText, entryStatus, FINGERPRINT_HELP, FROZEN, imagesText, loopStatus, scoreText, shortFingerprint, sourceKind, sourcePath, VERDICT } from './bench/words';
 import { AgentChoice } from './label/agentChoice';
-import { tickingNow, usePhone, useRouteParam } from './routeUi';
+import { copyWithToast, tickingNow, usePhone, useRouteParam } from './routeUi';
 
 type Tab = 'leaderboard' | 'conditions' | 'loops';
 
@@ -308,13 +308,10 @@ export default function Benchmark() {
     // page-level: NewLoopDialog has already closed.
     toast.success(`Loop ${l.name} started`, 'Its first generation is under way.', { label: 'Open loop', run: () => router.go(`/benchmarks/${encodeURIComponent(id.peek())}/loops/${encodeURIComponent(l.id)}`) });
   }
-  async function copyFingerprint() {
+  const copyFingerprint = () => {
     const b = bench.peek();
-    if (!b) return;
-    // page-level: header menu / fingerprint button outside any dialog.
-    try { await navigator.clipboard.writeText(b.fingerprint); toast.success('Fingerprint copied', b.fingerprint); }
-    catch { toast.error(new Error('The browser blocked clipboard access.'), 'Could not copy the fingerprint'); }
-  }
+    if (b) void copyWithToast(b.fingerprint, 'Fingerprint copied', 'Could not copy the fingerprint', b.fingerprint, { failDetail: 'The browser blocked clipboard access.' });
+  };
 
   const phone = usePhone(), now = new Now(() => live.lost !== null);
   const offline = computed(() => isDisconnected(live.error) || isDisconnected(live.resyncError));

@@ -168,27 +168,21 @@ describe('RunCharts, KPI strip, Samples & SampleInspector', () => {
       { ...original, image_id: 'same', truth: [box], pred: [det] }, { ...original, image_id: 'miss', truth: [box], pred: [] },
       { ...original, image_id: 'extra', truth: [], pred: [det] }, { ...original, image_id: 'two', truth: [box, box], pred: [] },
     ];
-    const fetch = vi.spyOn(api, 'runSamples').mockResolvedValue({ epoch: 1, samples });
-    vi.spyOn(api, 'imageUrl').mockResolvedValue(GIF_1X1);
+    const fetch = vi.spyOn(api, 'runSamples').mockResolvedValue({ epoch: 1, samples }); vi.spyOn(api, 'imageUrl').mockResolvedValue(GIF_1X1);
     const { target } = mountRunView(() => <Samples runId={done.id} classes={['circle']} epochsDone={1} />);
     const cells = () => qa<HTMLButtonElement>('.cell', target), labels = () => cells().map((b) => b.getAttribute('aria-label')!.split('.')[0]);
     await until(() => cells().length === 4, 'initial samples');
     chooseSeg(target, 'Filter samples', 'FN'); expect(labels()).toEqual(['Open sample miss', 'Open sample two']);
-    setVal(target.querySelector<HTMLSelectElement>('select[aria-label="Sort samples"]')!, 'worst');
-    expect(labels()).toEqual(['Open sample two', 'Open sample miss']);
-    cells()[0]!.click();
-    await until(() => document.querySelector('dialog[open]'), 'filtered inspector');
+    setVal(target.querySelector<HTMLSelectElement>('select[aria-label="Sort samples"]')!, 'worst'); expect(labels()).toEqual(['Open sample two', 'Open sample miss']);
+    cells()[0]!.click(); await until(() => document.querySelector('dialog[open]'), 'filtered inspector');
     expect(textOf(document.querySelector('dialog[open]'))).toContain('2 missed');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' })); flushSync();
     expect([textOf(document.querySelector('dialog[open]')).includes('1 missed'), findControl(document, 'Next', 'dialog footer button').disabled]).toEqual([true, true]);
     document.querySelector<HTMLDialogElement>('dialog[open]')!.close(); flushSync();
-    chooseSeg(target, 'Filter samples', 'FP'); chooseSeg(target, 'Show boxes', 'Truth');
-    expect(labels()).toEqual(['Open sample extra']);
-    const slider = target.querySelector<HTMLInputElement>('input[type="range"]')!;
-    expect(slider.min).toBe('0.25'); setVal(slider, '0.75', 'input');
-    expect(cells()).toHaveLength(0);
-    findControl(target, 'Show all', 'button').click(); flushSync();
-    expect([cells().length, fetch.mock.calls.length]).toEqual([4, 1]);
+    chooseSeg(target, 'Filter samples', 'FP'); chooseSeg(target, 'Show boxes', 'Truth'); expect(labels()).toEqual(['Open sample extra']);
+    const slider = target.querySelector<HTMLInputElement>('input[type="range"]')!; expect(slider.min).toBe('0.25');
+    setVal(slider, '0.75', 'input'); expect(cells()).toHaveLength(0);
+    findControl(target, 'Show all', 'button').click(); flushSync(); expect([cells().length, fetch.mock.calls.length]).toEqual([4, 1]);
   });
 
   it('steps SampleInspector via buttons/arrows, suppresses arrows under top modal, caches file names, and rewinds picked epochs', async () => {

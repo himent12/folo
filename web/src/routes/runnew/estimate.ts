@@ -45,20 +45,15 @@ interface Ahead { training: Run | null; waiting: number; position: number; }
 
 const row = (arch: Arch, family: ArchFamily, size: string, note: string, ms?: number): ArchRow =>
   ({ arch, family, size, params: archSpec[arch].params, flops: archSpec[arch].gflops, ...(ms !== undefined ? { ms } : {}), note });
-const v1Arches: ArchRow[] = [
-  row('folo-n', 'folo', 'N', 'Fastest; edge devices, quick tries.', e2eMs['folo-n']),
-  row('folo-s', 'folo', 'S', 'The default: fast and accurate.', e2eMs['folo-s']),
-  row('folo-m', 'folo', 'M', 'More accuracy on busy scenes.'),
-  row('folo-l', 'folo', 'L', 'High accuracy; a strong GPU.'),
-  row('folo-x', 'folo', 'X', 'Best accuracy; the most memory.'),
-];
-const v2Arches: ArchRow[] = [
-  row('folo2-n', 'folo2', 'N', 'v2 nano; SPD stem, fast edge detector.'),
-  row('folo2-s', 'folo2', 'S', 'v2 small; stronger small-object recall.'),
-  row('folo2-m', 'folo2', 'M', 'v2 medium; high accuracy on busy scenes.'),
-  row('folo2-l', 'folo2', 'L', 'v2 large; strong GPU, top precision.'),
-  row('folo2-x', 'folo2', 'X', 'v2 extra-large; maximum accuracy.'),
-];
+const archTable = (family: ArchFamily, defs: readonly (readonly [Arch, string, string, number?])[]) => defs.map(([a, s, n, ms]) => row(a, family, s, n, ms));
+const v1Arches = archTable('folo', [
+  ['folo-n', 'N', 'Fastest; edge devices, quick tries.', e2eMs['folo-n']], ['folo-s', 'S', 'The default: fast and accurate.', e2eMs['folo-s']],
+  ['folo-m', 'M', 'More accuracy on busy scenes.'], ['folo-l', 'L', 'High accuracy; a strong GPU.'], ['folo-x', 'X', 'Best accuracy; the most memory.'],
+]);
+const v2Arches = archTable('folo2', [
+  ['folo2-n', 'N', 'v2 nano; SPD stem, fast edge detector.'], ['folo2-s', 'S', 'v2 small; stronger small-object recall.'],
+  ['folo2-m', 'M', 'v2 medium; high accuracy on busy scenes.'], ['folo2-l', 'L', 'v2 large; strong GPU, top precision.'], ['folo2-x', 'X', 'v2 extra-large; maximum accuracy.'],
+]);
 export const arches: ArchRow[] = [...v1Arches, ...v2Arches];
 export const archesForFamily = (family: ArchFamily): ArchRow[] => (family === 'folo2' ? v2Arches : v1Arches);
 /** Measured mixed-precision speed-up against f32 (docs/BENCHMARKS.md). */
@@ -81,18 +76,15 @@ export function estimate(arch: Arch, trainImages: number, epochs: number, batch:
 }
 
 const NOMINAL_BATCH = 64, WARMUP_EPOCHS = 3, SHORT_RUN_STEPS = 200;
-
 /** Warmup optimizer iterations (docs/MODEL.md §8.4, `warmup_floor = 0`). */
 export const warmupIters = (warmupEpochs: number, epochs: number, spe: number): number =>
   warmupEpochs > 0 ? Math.min(Math.round(warmupEpochs * spe), Math.max(epochs - 1, 0) * spe) : 0;
-
 /** Trainer accumulation & warmup schedule (docs/MODEL.md §8.3–8.4). */
 export function warmup(trainImages: number, epochs: number, batch: number): Warmup {
   const nb = Math.ceil(Math.max(0, trainImages) / Math.max(1, batch)), accumulate = Math.max(Math.round(NOMINAL_BATCH / Math.max(1, batch)), 1);
   const spe = Math.ceil(nb / accumulate), e = Math.max(0, Math.floor(epochs));
   return { stepsPerEpoch: spe, accumulate, steps: e * spe, warmup: warmupIters(WARMUP_EPOCHS, e, spe) };
 }
-
 /** Trainer short-run warnings (`folo_vision::train::schedule_warnings`); null when neither applies. */
 export function shortRun(trainImages: number, epochs: number, batch: number, fromScratch: boolean): ShortRun | null {
   if (!(trainImages > 0) || !Number.isInteger(epochs) || epochs < 1) return null;
@@ -104,10 +96,8 @@ export function shortRun(trainImages: number, epochs: number, batch: number, fro
   while (e < 100_000) { const n = check(e); if (!n.scratch && !n.warmupHeavy) break; e++; }
   return { ...now, epochs: e };
 }
-
 /** Default close-mosaic count (10 epochs capped at half the run). */
 export const autoCloseMosaic = (epochs: number) => closeMosaicEpochs(10, epochs);
-
 /** Default image size: uniform dataset side < 640 rounded up to a multiple of 32, else 640. */
 export function defaultImgsz(sizes: readonly (readonly [number, number])[] | null): number {
   const first = sizes?.[0];
@@ -115,10 +105,8 @@ export function defaultImgsz(sizes: readonly (readonly [number, number])[] | nul
   const side = Math.ceil(Math.max(first[0], first[1]) / 32) * 32;
   return side >= 64 && side < 640 ? side : 640;
 }
-
 /** Serializes estimate-relevant fields of `config` (omitting `name`). */
 export const estimateKey = ({ name: _name, ...rest }: TrainConfig): string => JSON.stringify(rest);
-
 const nameFlag = (name: string) => (name.startsWith('-') ? quote(`--name=${name}`) : `--name ${quote(name)}`);
 
 /** Updates `--name` inside a server-built CLI command when the user edits Run name without re-requesting an estimate. */

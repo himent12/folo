@@ -7,13 +7,9 @@ import { fadeScroll } from '$lib/ui/fadeScroll';
 import Kbd from '$lib/ui/Kbd';
 
 // ---------- Geometry, editing, history, and navigation helpers ----------
-export const MIN_SIDE = 2;
-export const CLICK_SLOP = 4;
-export const HISTORY_MAX = 200;
+export const MIN_SIDE = 2, CLICK_SLOP = 4, HISTORY_MAX = 200;
 const HANDLE_REACH = 8, HANDLE_REACH_TOUCH = 16;
-
-export const isClick = (a: readonly [number, number], b: readonly [number, number]) =>
-  Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])) < CLICK_SLOP;
+export const isClick = (a: readonly [number, number], b: readonly [number, number]) => Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])) < CLICK_SLOP;
 
 export interface Placement { s: number; ox: number; oy: number }
 export function fit(width: number, height: number, cw: number, ch: number): Placement {
@@ -21,16 +17,12 @@ export function fit(width: number, height: number, cw: number, ch: number): Plac
   const s = Math.min(cw / width, ch / height);
   return { s, ox: (cw - width * s) / 2, oy: (ch - height * s) / 2 };
 }
-export const toImage = (p: Placement, x: number, y: number): [number, number] =>
-  !Number.isFinite(p.s) || p.s <= 0 ? [0, 0] : [(x - p.ox) / p.s, (y - p.oy) / p.s];
+export const toImage = (p: Placement, x: number, y: number): [number, number] => !Number.isFinite(p.s) || p.s <= 0 ? [0, 0] : [(x - p.ox) / p.s, (y - p.oy) / p.s];
 export const toScreen = (p: Placement, x: number, y: number): [number, number] => [p.ox + x * p.s, p.oy + y * p.s];
 
 type Handle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 const HANDLES: readonly Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
-export const handleAt = (b: Box, h: Handle): [number, number] => [
-  h.includes('w') ? b.x1 : h.includes('e') ? b.x2 : (b.x1 + b.x2) / 2,
-  h.includes('n') ? b.y1 : h.includes('s') ? b.y2 : (b.y1 + b.y2) / 2,
-];
+export const handleAt = (b: Box, h: Handle): [number, number] => [h.includes('w') ? b.x1 : h.includes('e') ? b.x2 : (b.x1 + b.x2) / 2, h.includes('n') ? b.y1 : h.includes('s') ? b.y2 : (b.y1 + b.y2) / 2];
 
 type Grip = { kind: 'resize'; index: number; handle: Handle } | { kind: 'move'; index: number } | { kind: 'draw' };
 export function grab(boxes: readonly Box[], selected: number | null, x: number, y: number, reach: number): Grip {
@@ -352,7 +344,6 @@ css`
   .ck { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; max-width: 180px; height: var(--control-sm); padding: 0 var(--space-2); border-radius: var(--radius-sm); border: 1px solid var(--line-subtle); background: var(--bg-panel); color: var(--text-secondary); font-size: var(--type-sm-size); line-height: var(--type-sm-line); transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
   .ck.active { border-color: var(--text-tertiary); background: var(--bg-active); color: var(--text-primary); }
   .ck:disabled { color: var(--text-disabled); cursor: not-allowed; }
-  .sw { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; box-shadow: inset 0 0 0 1px var(--chart-swatch-edge); }
   .cname { min-width: 0; font-weight: var(--weight-medium); }
   .key-strip { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); font-size: var(--type-sm-size); line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .kh { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }

@@ -18,8 +18,8 @@ export function mergeBy<T>(a: T[], b: T[], key: (x: T) => number): T[] {
   const out: T[] = [];
   for (let i = 0, j = 0; i < a.length || j < b.length; ) {
     const [x, y] = [a[i], b[j]];
-    if (y === undefined || (x !== undefined && key(x) < key(y))) { out.push(x as T); i++; }
-    else if (x === undefined || key(y) < key(x)) { out.push(y); j++; }
+    if (y === undefined || (x !== undefined && key(x) < key(y))) out.push(a[i++]!);
+    else if (x === undefined || key(y) < key(x)) out.push(b[j++]!);
     else { out.push(y); i++; j++; }
   }
   return out;
@@ -98,24 +98,18 @@ export class LiveBase {
     untrack(() => { if (!hasData) { this.error = err ?? undefined; this.loading = err === null; } });
     return true;
   }
-
-  protected resetCommon(loading: boolean, error?: unknown): void {
-    this.error = error; this.loading = loading; this.lost = null; this.connection = 'idle';
-  }
-
+  protected resetCommon(loading: boolean, error?: unknown): void { this.error = error; this.loading = loading; this.lost = null; this.connection = 'idle'; }
   /** Reloads from scratch (or reconnects hub if connecting with error). */
   retry(): void {
     if (hub.mode === 'connecting') { if (hub.connectError !== null) void hub.connect(); return; }
     this.retrySig.set((n) => n + 1);
   }
-
   protected async actItem<T extends { id: string }>(call: () => Promise<T>, getCur: () => T | undefined, setCur: (v: T) => void): Promise<T> {
     const [epoch, view, seq] = [hub.epoch, this.viewSeq, this.entitySeq];
     const item = await call();
     if (hub.epoch === epoch && hub.mode !== 'connecting' && this.viewSeq === view && this.entitySeq === seq && getCur()?.id === item.id) setCur(item);
     return item;
   }
-
   protected watchEntity(id: () => string | null, opts: { feature: string; hasData: () => boolean; reset: () => void; mount: (entityId: string) => () => void }): void {
     const lacks = computed(() => hub.lacks(opts.feature));
     effect(() => {
@@ -127,7 +121,6 @@ export class LiveBase {
       return opts.mount(entityId);
     });
   }
-
   protected beginSession(opts: { isGone?: (e: unknown) => boolean; onGone: (e: unknown) => void; ping?: (signal: AbortSignal) => Promise<unknown>; onStop?: () => void; refreshOnOpen?: boolean }) {
     let [closed, checking, heard] = [false, false, Date.now()];
     let graceTimer: ReturnType<typeof setTimeout> | undefined, syncTimer: ReturnType<typeof setTimeout> | undefined, unsub = (): void => {};
@@ -142,21 +135,13 @@ export class LiveBase {
     };
     return {
       signal: view.signal, get closed() { return closed; }, setUnsub: (fn: () => void) => { unsub = fn; }, stop, gone,
-      check: () => {
-        if (checking || closed || !opts.ping) return;
-        checking = true;
-        opts.ping(view.signal).then(() => { checking = false; }, (e) => { checking = false; gone(e); });
-      },
+      check: () => { if (!checking && !closed && opts.ping) { checking = true; opts.ping(view.signal).then(() => { checking = false; }, (e) => { checking = false; gone(e); }); } },
       touch: (clearLost = true) => { heard = Date.now(); if (clearLost) this.lost = null; },
       noteLoaded: () => { heard = Date.now(); if (this.lost !== null) this.lost = this.connection === 'reconnecting' ? heard : null; },
       clearSync, scheduleSync,
       retryBackoff: (attempt: number, fn: () => void) => scheduleSync(defaultBackoff.delay(attempt), fn),
       syncWith: (load: () => Promise<unknown>, onErr?: (e: unknown) => void) => {
-        const run = (attempt = 0) => {
-          if (closed) return;
-          clearSync();
-          load().catch((e) => { if (!closed && !gone(e)) { onErr?.(e); scheduleSync(defaultBackoff.delay(attempt), () => run(attempt + 1)); } });
-        };
+        const run = (attempt = 0) => { if (!closed) { clearSync(); load().catch((e) => { if (!closed && !gone(e)) { onErr?.(e); scheduleSync(defaultBackoff.delay(attempt), () => run(attempt + 1)); } }); } };
         return run;
       },
       onConnection: (s: 'open' | 'reconnecting', onOpenIdle?: () => void, onReconnect?: () => void) => {
@@ -202,20 +187,13 @@ export class LiveRun extends LiveBase {
   #version = signal(0);
 
   get run(): Run | undefined { return this.#run.get(); }
-  set run(v: Run | undefined) {
-    this.#run.set(v); this.#runId.set(v?.id); this.#status.set(v?.status); this.#silent.set(!!v && workerSilent(v));
-    this.#notifyEnded();
-  }
+  set run(v: Run | undefined) { this.#run.set(v); this.#runId.set(v?.id); this.#status.set(v?.status); this.#silent.set(!!v && workerSilent(v)); this.#notifyEnded(); }
   get workerSilent() { return this.#silent.get(); }
   get runId() { return this.#runId.get(); }
   get status() { return this.#status.get(); }
   get server() { return this.#server.get(); }
   get shortAnswers() { return this.#short.get(); }
-  get results(): HeldResults | undefined {
-    void this.#version.get();
-    const s = this.#server.get() ?? this.run;
-    return s && heldResults(s, this.epochs[this.epochs.length - 1]?.epoch ?? 0, this.#short.get());
-  }
+  get results(): HeldResults | undefined { void this.#version.get(); const s = this.#server.get() ?? this.run; return s && heldResults(s, this.epochs.at(-1)?.epoch ?? 0, this.#short.get()); }
   get waiting() { return this.#waiting.get(); }
   get version() { return this.#version.get(); }
 
@@ -230,14 +208,10 @@ export class LiveRun extends LiveBase {
   #streamedLogs = 0;
   #streamedTail: LogLine[] = [];
   #pendingStep: { step: number; epoch: number; eta_s: number | null; steps_per_epoch?: number; epochs?: number } | null = null;
-  #statusSeq = 0;
-  #lastStatus: Pick<Run, 'status' | 'error'> | null = null;
-  #queueSeq = 0;
-  #lastQueue: number | null = null;
-  #cloudSeq = 0;
-  #lastCloud: RunCloud | null = null;
-  #gen = 0;
-  #attempt = 0;
+  #statusSeq = 0; #lastStatus: Pick<Run, 'status' | 'error'> | null = null;
+  #queueSeq = 0; #lastQueue: number | null = null;
+  #cloudSeq = 0; #lastCloud: RunCloud | null = null;
+  #gen = 0; #attempt = 0;
   #replay: { until: number; steps: Step[]; epochs: Epoch[] } | null = null;
   #onEnded: EndCb | undefined;
   #currentId: string | null = null;
@@ -303,11 +277,7 @@ export class LiveRun extends LiveBase {
 
       const askRunOnce = () => {
         let asked = false;
-        return (apply: (r: Run) => boolean) => {
-          if (asked) return;
-          asked = true;
-          api.run(runId, sess.signal).then((r) => { if (sess.closed || !this.run || !apply(r)) asked = false; }, () => { asked = false; });
-        };
+        return (apply: (r: Run) => boolean) => { if (!asked) { asked = true; api.run(runId, sess.signal).then((r) => { if (sess.closed || !this.run || !apply(r)) asked = false; }, () => { asked = false; }); } };
       };
       const [askResolved, askSpe] = [askRunOnce(), askRunOnce()];
       const settledCompleted = () => !sawActive && !this.#replay && this.#run.peek()?.status === 'completed' && !untrack(() => this.#pending()) && loadApplied > 0;
@@ -318,8 +288,7 @@ export class LiveRun extends LiveBase {
           api.runLogs(runId, MAX_LOGS, sess.signal).then((l: RunLogs) => {
             if (sess.closed || my < logsApplied || gen !== this.#gen) return;
             logsApplied = my;
-            const tail = this.#streamedTail, since = Math.min(tail.length, this.#streamedLogs - asked);
-            const seen = new Set(l.lines.map((x) => `${x.t}|${x.message}`));
+            const tail = this.#streamedTail, since = Math.min(tail.length, this.#streamedLogs - asked), seen = new Set(l.lines.map((x) => `${x.t}|${x.message}`));
             const newer = tail.slice(tail.length - since).filter((x) => !seen.has(`${x.t}|${x.message}`)).length, before = this.logs.length;
             this.logsLog.replace(mergeLogs(l.lines, this.logs));
             if (l.total !== undefined) this.logsEarlier = Math.max(0, l.total + newer - this.logs.length);
@@ -331,9 +300,8 @@ export class LiveRun extends LiveBase {
         const snapP = snapshot();
         if (loadOpts?.onSnap) snapP.then(loadOpts.onSnap, () => {});
         if (loadOpts?.trackPostOpen) postOpenSnap = snapP;
-        try {
-          [snap, metrics] = await Promise.all([snapP, api.runMetrics(runId, sess.signal)]);
-        } catch (e) {
+        try { [snap, metrics] = await Promise.all([snapP, api.runMetrics(runId, sess.signal)]); }
+        catch (e) {
           if (my !== loadIssued) return false;
           if (e instanceof ApiError && e.status === 404 && e.code !== 'run_not_found') {
             const snapErr = await snapP.then(() => null, (se) => se);
@@ -346,7 +314,7 @@ export class LiveRun extends LiveBase {
         if (sess.closed || my < loadApplied) return false;
         if (gen !== this.#gen) return (sync(), false);
         loadApplied = my;
-        const answered = metrics.epochs[metrics.epochs.length - 1]?.epoch ?? 0, ended = !isActiveRunStatus(snap.run.status);
+        const answered = metrics.epochs.at(-1)?.epoch ?? 0, ended = !isActiveRunStatus(snap.run.status);
         if (!ended) sawActive = true;
         this.#short.set((n) => (ended && heldResults(snap.run, answered, 0).pending ? n + 1 : 0));
         const final = ended && !heldResults(snap.run, answered, this.#short.get()).pending;
@@ -402,7 +370,7 @@ export class LiveRun extends LiveBase {
         step: (s) => {
           if (sess.closed) return;
           sawActive = true; postOpenSnap = null; sess.touch();
-          const last = this.steps[this.steps.length - 1];
+          const last = this.steps.at(-1);
           if (this.#replay) {
             this.#replay.steps.push(s);
             const [nextSteps, nextEpochs] = replaceFrom(this.steps, this.epochs, s);
@@ -410,11 +378,7 @@ export class LiveRun extends LiveBase {
             if (s.step > this.#replay.until) { this.#replay = null; this.#gen++; sync(); }
           } else { if (last && s.step <= last.step) return; this.steps.push(s); }
           const prev = this.#pendingStep;
-          this.#pendingStep = {
-            step: s.step, epoch: s.epoch, eta_s: s.eta_s,
-            steps_per_epoch: s.steps_per_epoch && s.steps_per_epoch > 0 ? s.steps_per_epoch : prev?.steps_per_epoch,
-            epochs: s.epochs && s.epochs > 0 ? s.epochs : prev?.epochs,
-          };
+          this.#pendingStep = { step: s.step, epoch: s.epoch, eta_s: s.eta_s, steps_per_epoch: s.steps_per_epoch && s.steps_per_epoch > 0 ? s.steps_per_epoch : prev?.steps_per_epoch, epochs: s.epochs && s.epochs > 0 ? s.epochs : prev?.epochs };
           if (this.run && (this.#pendingStep.steps_per_epoch ?? this.run.steps_per_epoch) === 0 && s.steps_per_epoch === undefined)
             askSpe((r) => (r.steps_per_epoch <= 0 ? false : (this.run = { ...this.#takePendingStep(this.run!), steps_per_epoch: r.steps_per_epoch }, this.#frame.bump(), true)));
           this.#frame.bump();
@@ -422,7 +386,7 @@ export class LiveRun extends LiveBase {
         epoch: (e) => {
           if (sess.closed) return;
           sawActive = true; postOpenSnap = null; sess.touch(false);
-          const last = this.epochs[this.epochs.length - 1];
+          const last = this.epochs.at(-1);
           if (this.#replay) { this.#replay.epochs.push(e); this.epochsLog.replace([...this.epochs.filter((x) => x.epoch < e.epoch), e]); }
           else { if (last && e.epoch <= last.epoch) return; this.epochs.push(e); }
           const best = this.run?.best;
@@ -432,13 +396,9 @@ export class LiveRun extends LiveBase {
         queue: ({ position, waiting }) => {
           if (sess.closed) return;
           sess.touch(false); this.#queueSeq++; this.#lastQueue = position; this.#waiting.set(waiting);
-          if (this.run && this.run.status === 'queued') this.run = { ...this.#takePendingStep(this.run), queue_position: position };
+          if (this.run?.status === 'queued') this.run = { ...this.#takePendingStep(this.run), queue_position: position };
         },
-        cloud: (c) => {
-          if (sess.closed) return;
-          sess.touch(false); this.#cloudSeq++; this.#lastCloud = c;
-          if (this.run) this.run = { ...this.#takePendingStep(this.run), cloud: c };
-        },
+        cloud: (c) => { if (!sess.closed) { sess.touch(false); this.#cloudSeq++; this.#lastCloud = c; if (this.run) this.run = { ...this.#takePendingStep(this.run), cloud: c }; } },
         log: (l) => {
           if (sess.closed) return;
           sess.touch(false);
@@ -454,7 +414,6 @@ export class LiveRun extends LiveBase {
         (owed) => { if (owed && !sess.closed) sess.scheduleSync(1000, () => { if (this.#pending()) sync(1); }); },
         (e) => { if (!sess.closed && !sess.gone(e)) { this.error = e; this.loading = false; } },
       );
-
       return () => { sess.stop(); this.#endedId = null; this.#frame.cancel(); this.#pendingStep = null; };
     });
   }

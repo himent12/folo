@@ -289,7 +289,7 @@ css`
   .none { padding: 0 var(--space-4) var(--space-4); }
   .cls { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
   td.c-name { width: 60%; max-width: 0; }
-  .sw { flex: none; width: 8px; height: 8px; border-radius: 2px; box-shadow: 0 0 0 1px var(--class-halo); }
+  .sw { box-shadow: 0 0 0 1px var(--class-halo); }
   .delta { font-size: var(--type-sm-size); white-space: nowrap; }
   .delta.up { color: var(--text-secondary); }
   .bar-col { width: 20%; min-width: 40px; }

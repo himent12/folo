@@ -1,7 +1,18 @@
 // Canvas frame drawing, RGBA-to-dataURL conversion, action labels, keyboard mappings, and shared World helpers.
 import { effect, untrack, type Signal } from 'fw';
-import type { WorldAction, WorldActionSpace, WorldCheckpointKind, WorldOdeSolver } from '$lib/api/types';
+import type { WorldAction, WorldActionSpace, WorldCheckpointKind, WorldOdeSolver, WorldRun } from '$lib/api/types';
 import { toast } from '$lib/ui/toast';
+import { onRowSelectKey } from '../routeUi';
+
+export { onRowSelectKey as rowSelectKey };
+export type WorldPlaygroundTarget = { kind: 'model'; modelId: string } | { kind: 'run'; runId: string; checkpoint: WorldCheckpointKind };
+
+/** Opens a world run's checkpoint (or trained model fallback) in the World Playground. */
+export function openWorldRunPlayground(r: WorldRun, onOpen: (target: WorldPlaygroundTarget) => void, preferred?: WorldCheckpointKind) {
+  if (r.has_best || r.has_checkpoint) {
+    onOpen({ kind: 'run', runId: r.id, checkpoint: preferred && r.has_best && r.has_checkpoint ? preferred : r.has_best ? 'best' : 'last' });
+  } else if (r.model_id) onOpen({ kind: 'model', modelId: r.model_id });
+}
 
 export const SOLVER_OPTIONS: { value: WorldOdeSolver; label: string }[] = [
   { value: 'euler', label: 'Euler' }, { value: 'midpoint', label: 'Midpoint' }, { value: 'heun', label: 'Heun' }, { value: 'unipc2', label: 'UniPC-2' },
@@ -43,10 +54,6 @@ export function parseWholeInt(raw: string): number | null {
   if (!/^-?\d+$/.test(t)) return null;
   const n = Number(t);
   return Number.isSafeInteger(n) ? n : null;
-}
-
-export function rowSelectKey(e: KeyboardEvent, select: () => void) {
-  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); select(); }
 }
 
 export function autoSelectFirst(list: () => { id: string }[], selectedId: Signal<string | null>, keep?: (id: string) => boolean) {

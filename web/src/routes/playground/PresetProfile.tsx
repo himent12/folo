@@ -1,5 +1,4 @@
 // Inference preset selector, effective-settings readout, and live device/model latency-budget profiler for Playground.
-import ChevronRight from '$icons/chevron-right';
 import { computed, css, effect, For, onCleanup, signal, untrack, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { EffectiveInference, InferencePreset, InferenceProfileReport, PresetProfileEntry } from '$lib/api/types';
@@ -9,6 +8,7 @@ import Button from '$lib/ui/Button';
 import Segmented from '$lib/ui/Segmented';
 import { errorDetail } from '$lib/ui/toast';
 import { browserWeightsFormat, imageBlob, sourceImageKey, type RunOn, type Source } from './predict';
+import { DisclosureToggle } from './Rail';
 
 export interface PresetProfilerInput {
   modelId: () => string | null; source: () => Source | null; runOn: () => RunOn; compareRunOn?: () => RunOn | null;
@@ -229,48 +229,38 @@ export default function PresetProfile(props: {
         : hint.get() ? <p class="preset-note">{hint.get()}</p> : null}
 
       <div class="prof-box" data-preset-profiler>
-        <button type="button" class="prof-toggle" aria-expanded={open.get()} onclick={() => open.set(!open.peek())}>
-          <ChevronRight size={14} class={open.get() ? 'chev open' : 'chev'} aria-hidden="true" />
-          <span class="prof-title">{props.profiler.compare.get() ? 'Auto-profile Model A' : 'Auto-profile latency budget'}</span>
-          {rep.get() ? <span class="prof-pill num" class:warn={overBudget.get()}>{inferencePresetLabel(rep.get()!.recommended)}</span> : null}
-        </button>
-
+        <DisclosureToggle
+          open={open.get()} toggleClass="prof-toggle" titleClass="prof-title"
+          title={props.profiler.compare.get() ? 'Auto-profile Model A' : 'Auto-profile latency budget'}
+          onToggle={() => open.set(!open.peek())}
+          badge={() => <>{rep.get() ? <span class="prof-pill num" class:warn={overBudget.get()}>{inferencePresetLabel(rep.get()!.recommended)}</span> : null}</>}
+        />
         {open.get() ? (
           <div class="prof-body">
             <div class="prof-input-row">
               <label class="prof-field">
                 <span class="preset-label">Budget (ms)</span>
-                <input type="text" inputmode="decimal" aria-label="Latency budget (ms)" placeholder="Optional (e.g. 33.3)"
-                  value={props.profiler.budgetText.get()} oninput={(e) => props.profiler.budgetText.set(e.currentTarget.value)} />
+                <input type="text" inputmode="decimal" aria-label="Latency budget (ms)" placeholder="Optional (e.g. 33.3)" value={props.profiler.budgetText.get()} oninput={(e) => props.profiler.budgetText.set(e.currentTarget.value)} />
               </label>
               {props.profiler.running.get()
                 ? <Button size="sm" variant="secondary" onclick={props.profiler.cancel}>Cancel</Button>
                 : <Button size="sm" variant="primary" disabled={!!props.disabled || !avail.get().profile || props.profiler.cancelling.get()} onclick={() => void props.profiler.run()}>{props.profiler.cancelling.get() ? 'Cancelling…' : 'Profile device'}</Button>}
             </div>
-
             <div class="prof-chips" role="group" aria-label="Quick latency budgets">
-              {BUDGET_QUICK.map((q) => (
-                <button type="button" class="prof-chip num" class:on={props.profiler.budgetText.get().trim() === q.value} title={q.tip} onclick={() => props.profiler.budgetText.set(q.value)}>{q.label}</button>
-              ))}
+              {BUDGET_QUICK.map((q) => <button type="button" class="prof-chip num" class:on={props.profiler.budgetText.get().trim() === q.value} title={q.tip} onclick={() => props.profiler.budgetText.set(q.value)}>{q.label}</button>)}
               <button type="button" class="prof-chip" class:on={props.profiler.budgetText.get().trim() === ''} onclick={() => props.profiler.budgetText.set('')}>No cap</button>
             </div>
-
             {avail.get().profileNote ? <p class="preset-note warn">{avail.get().profileNote}</p> : null}
             {props.profiler.error.get() ? <p class="preset-note err" role="alert">{props.profiler.error.get()}</p> : null}
-
             {rep.get() ? (
               <div class="prof-results" data-profile-report>
-                <p class="prof-meta num">
-                  {rep.get()!.device} · {rep.get()!.precision} · {rep.get()!.probe_size.width}×{rep.get()!.probe_size.height} ({rep.get()!.probe_source}) · {rep.get()!.warmup}w/{rep.get()!.repeats}r
-                </p>
+                <p class="prof-meta num">{rep.get()!.device} · {rep.get()!.precision} · {rep.get()!.probe_size.width}×{rep.get()!.probe_size.height} ({rep.get()!.probe_source}) · {rep.get()!.warmup}w/{rep.get()!.repeats}r</p>
                 <div class="prof-table" role="list" aria-label="Measured presets">
                   <For each={rep.get()!.presets} key={(e) => e.preset}>
                     {(entry) => {
                       const isRec = () => rep.get()?.recommended === entry().preset, isActive = () => props.preset.get() === entry().preset;
                       return (
-                        <button type="button" role="listitem" class="prof-row" class:active={isActive()} class:rec={isRec() && !overBudget.get()}
-                          data-profile-preset={entry().preset} title={`Pre ${ms(entry().preprocess_ms)} · Infer ${ms(entry().inference_ms)} · Post ${ms(entry().postprocess_ms)}`}
-                          onclick={() => props.profiler.selectPreset(entry().preset)}>
+                        <button type="button" role="listitem" class="prof-row" class:active={isActive()} class:rec={isRec() && !overBudget.get()} data-profile-preset={entry().preset} title={`Pre ${ms(entry().preprocess_ms)} · Infer ${ms(entry().inference_ms)} · Post ${ms(entry().postprocess_ms)}`} onclick={() => props.profiler.selectPreset(entry().preset)}>
                           <span class="prof-name">
                             {inferencePresetLabel(entry().preset)}
                             {isRec() ? (overBudget.get() ? <span class="prof-tag warn">Fastest (over)</span> : <span class="prof-tag rec">Rec</span>) : null}
@@ -302,7 +292,7 @@ export default function PresetProfile(props: {
 css`
   .preset-wrap, .preset-row { display: grid; gap: var(--space-2); min-width: 0; }
   .preset-row { gap: var(--space-1); }
-  .preset-label, .preset-note, .eff-box, .eff-meta, .eff-notes, .prof-toggle, .prof-pill, .prof-chip, .prof-meta, .prof-row, .prof-tag, .prof-p90, .prof-bud, .prof-reason { font-size: var(--type-sm-size); }
+  .preset-label, .preset-note, .eff-box, .eff-meta, .eff-notes, .prof-box :global(.prof-toggle), .prof-pill, .prof-chip, .prof-meta, .prof-row, .prof-tag, .prof-p90, .prof-bud, .prof-reason { font-size: var(--type-sm-size); }
   .preset-label { color: var(--text-secondary); }
   .preset-note, .prof-reason { line-height: var(--type-sm-line); color: var(--text-tertiary); }
   .preset-note.warn, .prof-reason.warn, .prof-bud.over { color: var(--warning-text); }
@@ -312,11 +302,9 @@ css`
   .eff-meta, .prof-meta, .prof-p90 { color: var(--text-tertiary); }
   .eff-notes { display: grid; gap: 2px; margin-top: 2px; padding-left: var(--space-4); list-style: disc; color: var(--text-tertiary); }
   .prof-box { display: grid; gap: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--line-subtle); }
-  .prof-toggle { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 28px; padding: 0; color: var(--text-secondary); text-align: left; }
-  .prof-toggle:hover { color: var(--text-primary); }
-  .prof-toggle :global(svg.chev) { flex-shrink: 0; color: var(--text-tertiary); transition: transform var(--dur-fast) var(--ease-standard); }
-  .prof-toggle :global(svg.chev.open) { transform: rotate(90deg); }
-  .prof-title, .prof-pill, .prof-name, .prof-tag, .prof-med, .prof-bud { font-weight: var(--weight-medium); }
+  .prof-box :global(.prof-toggle) { min-height: 28px; color: var(--text-secondary); }
+  .prof-box :global(.prof-toggle:hover) { color: var(--text-primary); }
+  .prof-box :global(.prof-title), .prof-pill, .prof-name, .prof-tag, .prof-med, .prof-bud { font-weight: var(--weight-medium); }
   .prof-pill { margin-left: auto; padding: 0 var(--space-2); border-radius: var(--radius-sm); background: var(--accent-muted); color: var(--accent-text); }
   .prof-body, .prof-results { display: grid; gap: var(--space-2); }
   .prof-input-row { display: flex; align-items: flex-end; gap: var(--space-2); }

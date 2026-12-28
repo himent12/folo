@@ -66,33 +66,18 @@ export const isDraft = (d: unknown): d is Draft =>
 export function readDraft(server: string, store: () => Storage = () => sessionStorage): Draft | null {
   const raw = tryStore(store, (s) => s.getItem(DRAFT_KEY), null);
   if (!raw) return null;
-  try {
-    const d: unknown = JSON.parse(raw);
-    if (isDraft(d) && d.server === server) return d;
-  } catch { /* drop invalid JSON */ }
+  try { const d: unknown = JSON.parse(raw); if (isDraft(d) && d.server === server) return d; } catch { /* drop invalid JSON */ }
   clearDraft(store);
   return null;
 }
-
 /** Saves `d` to tab storage and returns the serialized JSON for ownership checks. */
-export function saveDraft(d: Draft, store: () => Storage = () => sessionStorage): string {
-  const raw = JSON.stringify(d);
-  tryStore(store, (s) => s.setItem(DRAFT_KEY, raw), undefined);
-  return raw;
-}
-
+export function saveDraft(d: Draft, store: () => Storage = () => sessionStorage): string { const raw = JSON.stringify(d); tryStore(store, (s) => s.setItem(DRAFT_KEY, raw), undefined); return raw; }
 /** Resolves the stored draft for the current server and URL query. */
-export function initialDraftState(query: string, server: string, fromId: string | null) {
-  const stored = readDraft(server), own = stored?.query === query ? stored : null;
-  return { stored, own, draft: own ?? (fromId ? null : stored) };
-}
-
+export function initialDraftState(query: string, server: string, fromId: string | null) { const stored = readDraft(server), own = stored?.query === query ? stored : null; return { stored, own, draft: own ?? (fromId ? null : stored) }; }
 /** Parses an integer query override within `[lo, hi]` aligned to `step`, else null. */
 export function parseQueryInt(q: URLSearchParams, key: string, lo: number, hi: number, step = 1): string | null {
-  const raw = q.get(key);
-  if (raw === null || raw.trim() === '') return null;
-  const v = Number(raw);
-  return Number.isInteger(v) && v >= lo && v <= hi && v % step === 0 ? String(v) : null;
+  const raw = q.get(key); if (raw === null || raw.trim() === '') return null;
+  const v = Number(raw); return Number.isInteger(v) && v >= lo && v <= hi && v % step === 0 ? String(v) : null;
 }
 
 /** Derives initial query-driven fields before async resources load. */
@@ -163,15 +148,12 @@ export function canonicalDevice(device: string): string {
   const m = /^(?:gpu|cuda):\+?(\d+)$/.exec(s);
   return m && Number.isSafeInteger(Number(m[1])) ? `gpu:${Number(m[1])}` : device;
 }
-
 /** Returns a `gone` device error when the form holds a GPU absent from `/api/system`. */
 export function missingDevice(device: string, system: SystemInfo | undefined): DeviceError | null {
   const d = canonicalDevice(device);
   return !system || !d.startsWith('gpu:') || system.gpus.some((g) => `gpu:${g.ordinal}` === d) ? null : { device, gone: true, detail: '' };
 }
-
 const devWord = (d: string) => (d === 'auto' ? 'Auto' : d === 'cpu' ? 'CPU' : `${d.replace(/^gpu:/, 'GPU ')} (${d})`);
-
 /** Message shown under Device when unavailable or gone. */
 export function deviceMessage(deviceErr: DeviceError | null, system: Resource<SystemInfo>): string | null {
   if (!deviceErr) return null;
@@ -179,7 +161,6 @@ export function deviceMessage(deviceErr: DeviceError | null, system: Resource<Sy
   const others = [...(system.data?.gpus ?? []).map((g) => `gpu:${g.ordinal}`).filter((d) => d !== deviceErr.device), 'cpu'].map(devWord);
   return `${devWord(deviceErr.device)} is no longer available. Pick Auto, ${others.length > 1 ? `${others.slice(0, -1).join(', ')} or ${others.at(-1)}` : others[0]}.`;
 }
-
 /** Label for the Summary's Device row. */
 export function deviceLabelOf(device: string, gpu: SystemInfo['gpus'][number] | undefined, system: Resource<SystemInfo>): string {
   if (device === 'auto') return `Auto${gpu ? ` · ${deviceName(gpu.name)}` : ''}`;
@@ -187,7 +168,6 @@ export function deviceLabelOf(device: string, gpu: SystemInfo['gpus'][number] | 
   const g = system.data?.gpus.find((x) => `gpu:${x.ordinal}` === device);
   return g ? `${device} · ${deviceName(g.name)}` : device;
 }
-
 /** Reason mixed precision cannot be enabled on `device`, plus how to enable it; null when available. */
 export function ampBlockOf(caps: Capabilities | undefined, device: string, onCloud: boolean, system: SystemInfo | undefined): AmpBlock | null {
   if (!caps || onCloud) return null;
@@ -195,17 +175,12 @@ export function ampBlockOf(caps: Capabilities | undefined, device: string, onClo
   if (device === 'auto' && caps.device === 'cpu') return { why: 'This server has no usable GPU, so runs train on the CPU in f32.' };
   if (caps.amp.available || (device !== 'auto' && device !== caps.device)) return null;
   const raw = caps.amp.reason ?? caps.tensor_cores.reason ?? undefined, t = caps.tensor_cores;
-  if (t.available && !t.enabled) {
-    return /self-test/i.test(t.reason ?? '')
-      ? { why: "The server's tensor-core self-test failed. Train in f32 on this GPU.", raw }
-      : { why: 'Tensor cores are off on this server; restart it with them on:', command: 'folo serve --tensor-cores', raw };
-  }
+  if (t.available && !t.enabled) return /self-test/i.test(t.reason ?? '') ? { why: "The server's tensor-core self-test failed. Train in f32 on this GPU.", raw } : { why: 'Tensor cores are off on this server; restart it with them on:', command: 'folo serve --tensor-cores', raw };
   if (!t.available) {
     const g = system?.gpus.find((x) => `gpu:${x.ordinal}` === caps.device);
-    if (g?.backend === 'dx12' && /nvidia/i.test(g.name) && /\brtx\b/i.test(g.name)) {
-      return { why: 'DirectX 12 does not reach this GPU’s tensor cores; restart the server on Vulkan.', shell: 'PowerShell', command: `${VULKAN} --tensor-cores`, raw };
-    }
-    return { why: 'This GPU has no tensor cores FOLO can use. Train in f32 on this GPU.', raw };
+    return g?.backend === 'dx12' && /nvidia/i.test(g.name) && /\brtx\b/i.test(g.name)
+      ? { why: 'DirectX 12 does not reach this GPU’s tensor cores; restart the server on Vulkan.', shell: 'PowerShell', command: `${VULKAN} --tensor-cores`, raw }
+      : { why: 'This GPU has no tensor cores FOLO can use. Train in f32 on this GPU.', raw };
   }
   return { why: 'Not available on this server. Train in f32 on this GPU.', raw };
 }

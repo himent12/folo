@@ -323,7 +323,6 @@ export default function AddEntryDialog(props: AddEntryDialogProps) {
 
 css`
   .form, .agent { display: grid; gap: var(--space-4); }
-  .form :global(.seg) { justify-self: start; }
   .narrow { max-width: 200px; }
   .classes, .no-model, .file, .f-send, .how-body { display: grid; gap: var(--space-2); }
   .nm-title { font-weight: var(--weight-medium); }

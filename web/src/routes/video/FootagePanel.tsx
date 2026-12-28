@@ -21,10 +21,10 @@ import Select from '$lib/ui/Select';
 import Switch from '$lib/ui/Switch';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { VIDEO_ACCEPT } from '../playground/media';
+import { usePhone } from '../routeUi';
 import { Banner, ChoiceField, Fields, NumberField, resourceOptions, StepAction } from './Controls';
 import { CLIP_ROLE_OPTIONS, formatClipDuration, NONE_OPTION, PHASE_LABEL, type RuntimeChoice } from './helpers';
 import type { ClipEntry, VideoWorkflowState } from './state';
-import { usePhone } from '../routeUi';
 
 const MULTI_VIDEO_ACCEPT = `video/*,${VIDEO_ACCEPT}`;
 
@@ -33,10 +33,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
   let fileInput!: HTMLInputElement;
 
   const modelOptions = computed(() => resourceOptions(s.models.data, (m) => `${m.arch}, ${count(m.classes.length, 'class')}`));
-  const compareOptions = computed(() => [
-    { value: NONE_OPTION, label: 'None (single model)' },
-    ...resourceOptions(s.models.data?.filter((m) => m.id !== s.primaryModelId.get()), (m) => m.arch),
-  ]);
+  const compareOptions = computed(() => [{ value: NONE_OPTION, label: 'None (single model)' }, ...resourceOptions(s.models.data?.filter((m) => m.id !== s.primaryModelId.get()), (m) => m.arch)]);
   const runtimeOptions = computed<SegmentedOption<RuntimeChoice>[]>(() => {
     const noWasm = s.wasmDisabledReason.get();
     return [
@@ -46,50 +43,28 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
     ];
   });
   const scanGateReason = computed(() =>
-    s.scanning.get() ? 'Scan is running'
-      : !s.readyClips.get().length ? 'Add at least one ready video clip first'
-        : !s.primaryModel.get() ? 'Select a primary detector model first'
-          : null,
-  );
+    s.scanning.get() ? 'Scan is running' : !s.readyClips.get().length ? 'Add at least one ready video clip first' : !s.primaryModel.get() ? 'Select a primary detector model first' : null);
   const scanProgressFrac = computed(() => {
     const p = s.scanProgress.get();
-    if (!p) return 0;
-    if (p.phase === 'done') return 1;
-    if (p.phase === 'ranking' || p.phase === 'encoding') return 0.95;
-    return p.totalSamples > 0 ? Math.min(0.92, p.processedSamples / p.totalSamples) : 0.05;
+    return !p ? 0 : p.phase === 'done' ? 1 : p.phase === 'ranking' || p.phase === 'encoding' ? 0.95 : p.totalSamples > 0 ? Math.min(0.92, p.processedSamples / p.totalSamples) : 0.05;
   });
 
   const clipName = (c: () => ClipEntry) => (
-    <div class="clip-name">
-      <Ident value={c().clip} kind="id" />
-      {c().syntheticKind !== 'none' ? <Badge tone="outline">Synthetic</Badge> : null}
-      {c().loading ? <Badge tone="neutral">Reading…</Badge> : null}
-    </div>
+    <div class="clip-name"><Ident value={c().clip} kind="id" />{c().syntheticKind !== 'none' ? <Badge tone="outline">Synthetic</Badge> : null}{c().loading ? <Badge tone="neutral">Reading…</Badge> : null}</div>
   );
-  const removeClip = (c: () => ClipEntry) => (
-    <Button size="sm" variant="ghost" icon={Trash2} disabled={s.scanning.get()} aria-label={`Remove ${c().clip}`} onclick={() => s.removeClip(c().id)} />
-  );
-  const clipRole = (c: () => ClipEntry) => (
-    <Select size="sm" label={`Split role for ${c().clip}`} value={c().role} options={CLIP_ROLE_OPTIONS} disabled={s.scanning.get()} onchange={(role) => s.setClipRole(c().id, role)} />
-  );
+  const removeClip = (c: () => ClipEntry) => <Button size="sm" variant="ghost" icon={Trash2} disabled={s.scanning.get()} aria-label={`Remove ${c().clip}`} onclick={() => s.removeClip(c().id)} />;
+  const clipRole = (c: () => ClipEntry) => <Select size="sm" label={`Split role for ${c().clip}`} value={c().role} options={CLIP_ROLE_OPTIONS} disabled={s.scanning.get()} onchange={(role) => s.setClipRole(c().id, role)} />;
   const demoButtons = (compact: boolean) => (
-    <>
-      {hub.api.mock ? (
-        <>
-          <Button size={compact ? 'sm' : undefined} variant={compact ? 'ghost' : 'secondary'} icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="three-clip" onclick={() => s.loadDemoClips('three_clip_demo')}>
-            {compact ? '3-clip synthetic demo' : 'Load 3-clip synthetic demo'}
-          </Button>
-          <Button size={compact ? 'sm' : undefined} variant="ghost" icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="looped-stress" onclick={() => s.loadDemoClips('looped_stress')}>
-            {compact ? '30-min looped stress fixture' : 'Load 30-min looped stress fixture'}
-          </Button>
-        </>
-      ) : null}
-    </>
+    <>{hub.api.mock ? (
+      <>
+        <Button size={compact ? 'sm' : undefined} variant={compact ? 'ghost' : 'secondary'} icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="three-clip" onclick={() => s.loadDemoClips('three_clip_demo')}>{compact ? '3-clip synthetic demo' : 'Load 3-clip synthetic demo'}</Button>
+        <Button size={compact ? 'sm' : undefined} variant="ghost" icon={FlaskConical} disabled={compact && s.scanning.get()} data-load-demo="looped-stress" onclick={() => s.loadDemoClips('looped_stress')}>{compact ? '30-min looped stress fixture' : 'Load 30-min looped stress fixture'}</Button>
+      </>
+    ) : null}</>
   );
 
   function onDrop(e: DragEvent) {
-    e.preventDefault();
-    s.dragging.set(false);
+    e.preventDefault(); s.dragging.set(false);
     if (s.scanning.get()) return;
     const files = [...(e.dataTransfer?.files ?? [])];
     if (files.length) void s.addFiles(files);
@@ -97,83 +72,63 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
 
   return (
     <div class="footage-grid" data-step-panel="footage">
-      <input
-        ref={(el) => (fileInput = el)} type="file" accept={MULTI_VIDEO_ACCEPT} multiple class="sr-only" tabindex={-1} aria-hidden="true" data-video-file-input
-        onchange={(e) => { const files = [...(e.currentTarget.files ?? [])]; if (files.length) void s.addFiles(files); e.currentTarget.value = ''; }}
-      />
+      <input ref={(el) => (fileInput = el)} type="file" accept={MULTI_VIDEO_ACCEPT} multiple class="sr-only" tabindex={-1} aria-hidden="true" data-video-file-input
+        onchange={(e) => { const files = [...(e.currentTarget.files ?? [])]; if (files.length) void s.addFiles(files); e.currentTarget.value = ''; }} />
 
       {s.handoffNote.get() ? <Banner tone="info" data-handoff-banner=""><span>{s.handoffNote.get()}</span></Banner> : null}
 
-      <Panel
-        title="1. Footage clips"
-        meta={s.clips.get().length ? count(s.clips.get().length, 'clip') : undefined}
-        actions={() => (
+      <Panel title="1. Footage clips" meta={s.clips.get().length ? count(s.clips.get().length, 'clip') : undefined} actions={() => (
+        <>{s.clips.get().length ? (
           <>
-            {s.clips.get().length ? (
-              <>
-                <Button size="sm" variant="secondary" icon={Upload} disabled={s.scanning.get()} onclick={() => fileInput.click()}>Add clips</Button>
-                <Button size="sm" variant="ghost" icon={Trash2} disabled={s.scanning.get()} onclick={() => s.clearClips()}>Clear all</Button>
-              </>
-            ) : null}
+            <Button size="sm" variant="secondary" icon={Upload} disabled={s.scanning.get()} onclick={() => fileInput.click()}>Add clips</Button>
+            <Button size="sm" variant="ghost" icon={Trash2} disabled={s.scanning.get()} onclick={() => s.clearClips()}>Clear all</Button>
           </>
-        )}
-      >
-        <div
-          class="drop-zone" class:dragging={s.dragging.get()}
+        ) : null}</>
+      )}>
+        <div class="drop-zone" class:dragging={s.dragging.get()}
           ondragover={(e) => { if (!s.scanning.get() && e.dataTransfer?.types.includes('Files')) { e.preventDefault(); s.dragging.set(true); } }}
           ondragleave={(e) => { const next = e.relatedTarget as Node | null; if (!next || !(e.currentTarget as HTMLElement).contains(next)) s.dragging.set(false); }}
-          ondrop={onDrop}
-        >
+          ondrop={onDrop}>
           {!s.clips.get().length ? (
-            <Viewfinder
-              dragging={s.dragging.get()} title="Drop local video clips here"
+            <Viewfinder dragging={s.dragging.get()} title="Drop local video clips here"
               description={() => <>MP4, WebM or MOV. Add multiple clips to keep train, validation, and untouched test splits completely separated by clip.</>}
-              actions={() => (<><Button variant="primary" icon={Film} onclick={() => fileInput.click()}>Choose video clips</Button>{demoButtons(false)}</>)}
-            />
+              actions={() => (<><Button variant="primary" icon={Film} onclick={() => fileInput.click()}>Choose video clips</Button>{demoButtons(false)}</>)} />
           ) : (
             <div class="clip-list-wrap">
               {phone.current ? (
                 <ul class="clip-cards" aria-label="Selected video clips">
-                  <For each={s.clips.get()} key={(c) => c.id}>
-                    {(c) => (
-                      <li class="clip-card" data-clip-row={c().clip}>
-                        <div class="clip-card-head">{clipName(c)}{removeClip(c)}</div>
-                        <div class="clip-card-meta num">
-                          <span>{c().loading ? '…' : formatClipDuration(c().durationMs)}</span>
-                          {c().width && c().height ? <span>{c().width}×{c().height}</span> : null}
-                          {c().fps ? <span>{c().fps} fps</span> : null}
-                        </div>
-                        {c().error ? <span class="sub clip-err">{c().error}</span> : null}
-                        {clipRole(c)}
-                      </li>
-                    )}
-                  </For>
+                  <For each={s.clips.get()} key={(c) => c.id}>{(c) => (
+                    <li class="clip-card" data-clip-row={c().clip}>
+                      <div class="clip-card-head">{clipName(c)}{removeClip(c)}</div>
+                      <div class="clip-card-meta num">
+                        <span>{c().loading ? '…' : formatClipDuration(c().durationMs)}</span>
+                        {c().width && c().height ? <span>{c().width}×{c().height}</span> : null}
+                        {c().fps ? <span>{c().fps} fps</span> : null}
+                      </div>
+                      {c().error ? <span class="sub clip-err">{c().error}</span> : null}
+                      {clipRole(c)}
+                    </li>
+                  )}</For>
                 </ul>
               ) : (
                 <table class="table clips-table" aria-label="Selected video clips">
                   <thead>
                     <tr>
-                      <th scope="col">Clip</th>
-                      <th scope="col" class="r" style:width="96px">Duration</th>
-                      <th scope="col" class="r hide-sm" style:width="112px">Resolution</th>
-                      <th scope="col" class="r hide-md" style:width="80px">FPS</th>
-                      <th scope="col" style:width="168px">Split role</th>
-                      <th scope="col" class="r" style:width="56px"><span class="sr-only">Actions</span></th>
+                      <th scope="col">Clip</th><th scope="col" class="r" style:width="96px">Duration</th>
+                      <th scope="col" class="r hide-sm" style:width="112px">Resolution</th><th scope="col" class="r hide-md" style:width="80px">FPS</th>
+                      <th scope="col" style:width="168px">Split role</th><th scope="col" class="r" style:width="56px"><span class="sr-only">Actions</span></th>
                     </tr>
                   </thead>
                   <tbody>
-                    <For each={s.clips.get()} key={(c) => c.id}>
-                      {(c) => (
-                        <tr data-clip-row={c().clip}>
-                          <td>{clipName(c)}{c().error ? <span class="sub clip-err">{c().error}</span> : null}</td>
-                          <td class="r num">{c().loading ? '…' : formatClipDuration(c().durationMs)}</td>
-                          <td class="r num muted hide-sm">{c().width && c().height ? `${c().width}×${c().height}` : '—'}</td>
-                          <td class="r num muted hide-md">{c().fps ? `${c().fps}` : '—'}</td>
-                          <td>{clipRole(c)}</td>
-                          <td class="r">{removeClip(c)}</td>
-                        </tr>
-                      )}
-                    </For>
+                    <For each={s.clips.get()} key={(c) => c.id}>{(c) => (
+                      <tr data-clip-row={c().clip}>
+                        <td>{clipName(c)}{c().error ? <span class="sub clip-err">{c().error}</span> : null}</td>
+                        <td class="r num">{c().loading ? '…' : formatClipDuration(c().durationMs)}</td>
+                        <td class="r num muted hide-sm">{c().width && c().height ? `${c().width}×${c().height}` : '—'}</td>
+                        <td class="r num muted hide-md">{c().fps ? `${c().fps}` : '—'}</td>
+                        <td>{clipRole(c)}</td><td class="r">{removeClip(c)}</td>
+                      </tr>
+                    )}</For>
                   </tbody>
                 </table>
               )}
@@ -183,13 +138,9 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
         </div>
 
         {s.hasLoopedStressClip.get() ? (
-          <Banner tone="warn" spaced data-synthetic-warning="">
-            <span>Synthetic 30-minute looped stress fixture (60× repeated 30 s segment) for testing bounded burst sampling, cancellation, and near-duplicate rejection. Never use looped repeats to claim real accuracy improvement.</span>
-          </Banner>
+          <Banner tone="warn" spaced data-synthetic-warning=""><span>Synthetic 30-minute looped stress fixture (60× repeated 30 s segment) for testing bounded burst sampling, cancellation, and near-duplicate rejection. Never use looped repeats to claim real accuracy improvement.</span></Banner>
         ) : s.hasSyntheticClips.get() ? (
-          <Banner tone="info" icon={FlaskConical} spaced data-synthetic-note="">
-            <span>Synthetic demo footage (fixed-camera 800×450 court fixtures) loaded so you can exercise scanning, anti-leakage splitting, and Labeling handoff without external MP4 files.</span>
-          </Banner>
+          <Banner tone="info" icon={FlaskConical} spaced data-synthetic-note=""><span>Synthetic demo footage (fixed-camera 800×450 court fixtures) loaded so you can exercise scanning, anti-leakage splitting, and Labeling handoff without external MP4 files.</span></Banner>
         ) : null}
       </Panel>
 
@@ -223,10 +174,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
             {s.scanProgress.get() && s.scanning.get() ? (
               <div class="scan-progress" role="status" aria-live="polite" data-scan-progress>
                 <div class="progress-head">
-                  <div class="progress-title">
-                    <Badge tone="accent">{PHASE_LABEL[s.scanProgress.get()!.phase]}</Badge>
-                    <Ident value={s.scanProgress.get()!.clipName} kind="id" />
-                  </div>
+                  <div class="progress-title"><Badge tone="accent">{PHASE_LABEL[s.scanProgress.get()!.phase]}</Badge><Ident value={s.scanProgress.get()!.clipName} kind="id" /></div>
                   <Button size="sm" variant="danger" icon={Square} data-cancel-scan onclick={() => s.cancelScan()}>Cancel scan</Button>
                 </div>
                 <Progress value={scanProgressFrac.get()} label="Video scan progress" />
@@ -241,9 +189,7 @@ export default function FootagePanel(props: { s: VideoWorkflowState }) {
             ) : null}
 
             {s.scanCancelled.get() && !s.scanning.get() ? (
-              <Banner tone="info" spaced data-scan-cancelled="">
-                <span>Scan cancelled after {count(s.scanProgress.get()?.processedSamples ?? 0, 'frame')}. Clips and settings are preserved so you can adjust or re-run.</span>
-              </Banner>
+              <Banner tone="info" spaced data-scan-cancelled=""><span>Scan cancelled after {count(s.scanProgress.get()?.processedSamples ?? 0, 'frame')}. Clips and settings are preserved so you can adjust or re-run.</span></Banner>
             ) : null}
 
             {s.scanError.get() ? <ErrorState error={s.scanError.get()} title="Video scan failed" compact /> : null}

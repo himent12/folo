@@ -64,43 +64,25 @@ async function setupBatch(files: (File | string)[], predict: Api['predict'], pat
 }
 
 async function openPendingBatch(...names: string[]) {
-  const pending = makeAbortablePredict();
-  const batch = await setupBatch(names, pending.predictSpy);
-  return { ...batch, ...pending };
+  const pending = makeAbortablePredict(); return { ...await setupBatch(names, pending.predictSpy), ...pending };
 }
-
 function answerFrame(calls: AbortableCall[], count: number, failure?: { model: string; message: string }) {
-  for (const call of calls) {
-    if (failure && call.model === failure.model) call.reject(new Error(failure.message));
-    else call.resolve(fakeBatchPred(call.model, count));
-  }
+  for (const call of calls) if (failure && call.model === failure.model) call.reject(new Error(failure.message)); else call.resolve(fakeBatchPred(call.model, count));
 }
-
 async function openPlayback(name: string, compare: boolean, onToBlob?: (cb: BlobCallback) => void) {
   mockVideoMedia({ onToBlob });
-  const pending = makeAbortablePredict();
-  const path = '#/playground?model=m_hard_s' + (compare ? '&compare=1&modelB=m_shapes_n' : '');
+  const pending = makeAbortablePredict(), path = '#/playground?model=m_hard_s' + (compare ? '&compare=1&modelB=m_shapes_n' : '');
   const { target } = mountPg({ path, predict: pending.predictSpy });
-  const video = await loadLocalVideo(target, new File(['video'], name, { type: 'video/mp4' }));
-  return { ...pending, ...video, target };
+  return { ...pending, ...await loadLocalVideo(target, new File(['video'], name, { type: 'video/mp4' })), target };
 }
-
 const makeJpeg = () => new Blob(['jpg'], { type: 'image/jpeg' });
-
 async function startComparison(name: string, encode?: (cb: BlobCallback) => void) {
-  const encodes: BlobCallback[] = [];
-  const state = await openPlayback(name, true, encode ?? ((cb) => encodes.push(cb)));
-  const { calls, target, vid } = state;
+  const encodes: BlobCallback[] = [], state = await openPlayback(name, true, encode ?? ((cb) => encodes.push(cb))), { calls, target, vid } = state;
   if (!encode) encodes.shift()!(makeJpeg());
-  await until(() => calls.length === 2, 'initial predictions');
-  answerFrame(calls, 1);
+  await until(() => calls.length === 2, 'initial predictions'); answerFrame(calls, 1);
   await until(() => target.querySelector('[data-class-diff]'), 'initial comparison');
-  vid.setTime(0.2);
-  vid.fire('play');
-  if (!encode) {
-    await until(() => encodes.length === 1, 'live capture');
-    encodes.shift()!(makeJpeg());
-  }
+  vid.setTime(0.2); vid.fire('play');
+  if (!encode) { await until(() => encodes.length === 1, 'live capture'); encodes.shift()!(makeJpeg()); }
   await until(() => calls.length === 4, 'live predictions');
   return { ...state, encodes };
 }
@@ -133,25 +115,13 @@ afterEach(cleanupPlayground);
 
 describe('Playground multi-image batch filmstrip & QA filter', () => {
   it('keeps B-only class visibility within the batch and resets it for a new batch', async () => {
-    const { target, pickFiles, nextBtn, prevBtn } = await setupBatch(['one.png', 'two.png'], async (_, opts) => makePred(
-      [makeBox(0, opts.model_id === 'm_fast_n' ? 'bolt' : 'circle', 0.9)], { model_id: opts.model_id },
-    ), '#/playground?model=m_shapes_n&compare=1&modelB=m_fast_n');
-    const countB = () => qa(target, '.ab-sum .k-vals > span')[2]?.textContent?.trim();
-    const ready = () => until(() => target.querySelector('.ab-sum .delta'), 'both models answered');
-    await ready();
-    click(btn(target, 'Model B', '[role="radio"]'));
-    click(btn(target, 'Classes', '[role="tab"]'));
-    click(await until(() => findBtn(target, 'bolt', '#pg-panel ul.counts button'), 'bolt class'));
-    expect(countB()).toBe('B 0');
-    for (const step of [nextBtn, prevBtn]) {
-      click(step());
-      await ready();
-      expect(countB()).toBe('B 0');
-    }
+    const { target, pickFiles, nextBtn, prevBtn } = await setupBatch(['one.png', 'two.png'], async (_, opts) => makePred([makeBox(0, opts.model_id === 'm_fast_n' ? 'bolt' : 'circle', 0.9)], { model_id: opts.model_id }), '#/playground?model=m_shapes_n&compare=1&modelB=m_fast_n');
+    const countB = () => qa(target, '.ab-sum .k-vals > span')[2]?.textContent?.trim(), ready = () => until(() => target.querySelector('.ab-sum .delta'), 'both models answered');
+    await ready(); click(btn(target, 'Model B', '[role="radio"]')); click(btn(target, 'Classes', '[role="tab"]'));
+    click(await until(() => findBtn(target, 'bolt', '#pg-panel ul.counts button'), 'bolt class')); expect(countB()).toBe('B 0');
+    for (const step of [nextBtn, prevBtn]) { click(step()); await ready(); expect(countB()).toBe('B 0'); }
     pickFiles(['other.png', 'another.png']);
-    await until(() => target.querySelector('.src-name')?.textContent === 'other.png', 'new batch');
-    await ready();
-    expect(countB()).toBe('B 1');
+    await until(() => target.querySelector('.src-name')?.textContent === 'other.png', 'new batch'); await ready(); expect(countB()).toBe('B 1');
   });
 
   it('loads multiple images, runs Run All, steps with buttons/keyboard, exports JSON/CSV, and supports Compare A/B', async () => {

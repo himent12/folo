@@ -27,21 +27,16 @@ const waitImage = async (id: string) => { await vi.waitFor(() => expect(router.r
 const firstImage = async (job = 'lb_7c21') => (await hub.api.labelImages(job, { limit: 1 })).images[0]!;
 const openModalOver = (html = '') => {
   const over = document.body.appendChild(document.createElement('dialog'));
-  env.onCleanup(() => over.remove());
-  if (html) over.innerHTML = html;
-  over.showModal();
-  return over;
+  env.onCleanup(() => over.remove()); if (html) over.innerHTML = html; over.showModal(); return over;
 };
 const startPendingRemove = () => {
   const del = deferred(), spy = vi.spyOn(hub.api, 'deleteLabelImage').mockReturnValue(del.promise);
-  click(inEditor('Remove image'));
-  return { del, spy, confirm: () => click(button('Remove image', removeDialog()!)) };
+  click(inEditor('Remove image')); return { del, spy, confirm: () => click(button('Remove image', removeDialog()!)) };
 };
 const hoverTip = (el: Element) => {
   el.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })); vi.advanceTimersByTime(500);
   const text = document.getElementById('folo-tooltip')?.textContent ?? '';
-  el.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true })); vi.advanceTimersByTime(200);
-  return text;
+  el.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true })); vi.advanceTimersByTime(200); return text;
 };
 const holdLoad = () => {
   const gate = deferred<boolean>(), list = hub.api.labelImages.bind(hub.api);
@@ -49,8 +44,7 @@ const holdLoad = () => {
   return { spy, go: () => gate.resolve(true), fail: () => gate.resolve(false) };
 };
 async function openFromGrid(job = 'lb_7c21') {
-  const at = `#/datasets/label/${job}`;
-  history.replaceState(history.state, '', at); router.route = parse(at); env.open(LabelJobPage);
+  const at = `#/datasets/label/${job}`; history.replaceState(history.state, '', at); router.route = parse(at); env.open(LabelJobPage);
   const cell = await until(() => env.target.querySelector<HTMLElement>('[data-i="0"]'), 'grid tile'), depth = history.length;
   cell.click(); await until(() => hash().includes('image=') && editor()?.open, 'editor open'); await loadEditorImage();
   return { depth };
@@ -77,33 +71,22 @@ describe('EditCanvas pointer gestures and cancel guards', () => {
   };
 
   it.each(['mouse', 'touch'] as const)('moves the selected duplicate when dragging its centre with %s', (pointerType) => {
-    const original = { class: 0, x1: 100, y1: 100, x2: 180, y2: 180 };
-    const copy = { class: 1, x1: 108, y1: 108, x2: 188, y2: 188 };
+    const original = { class: 0, x1: 100, y1: 100, x2: 180, y2: 180 }, copy = { class: 1, x1: 108, y1: 108, x2: 188, y2: 188 };
     const { canvas, sel, onchange } = mountCanvas(1, signal([original, copy]), pointerType === 'touch' ? true : undefined);
-    ptr(canvas, 'pointerdown', [148, 148], { pointerType, buttons: 1 });
-    ptr(canvas, 'pointermove', [248, 148], { pointerType, buttons: 1 });
-    ptr(canvas, 'pointerup', [248, 148], { pointerType });
-    expect(onchange).toHaveBeenCalledWith([original, { ...copy, x1: 208, x2: 288 }]);
-    expect(sel.peek()).toBe(1);
+    ptr(canvas, 'pointerdown', [148, 148], { pointerType, buttons: 1 }); ptr(canvas, 'pointermove', [248, 148], { pointerType, buttons: 1 }); ptr(canvas, 'pointerup', [248, 148], { pointerType });
+    expect([onchange.mock.calls[0]?.[0], sel.peek()]).toEqual([[original, { ...copy, x1: 208, x2: 288 }], 1]);
   });
 
-  it('moves the selected duplicate after save rounds a nearly full-width box', () => {
-    const original = { class: 0, x1: 2.06, y1: 100, x2: 397.94, y2: 180 };
-    const saved = [original, duplicateBox(original, 400, 300)].map(tidy);
+  it('moves the selected duplicate after save rounds a nearly full-width box, and selects a smaller inner box without editing', () => {
+    const original = { class: 0, x1: 2.06, y1: 100, x2: 397.94, y2: 180 }, saved = [original, duplicateBox(original, 400, 300)].map(tidy);
     expect(saved[1]).toMatchObject({ x1: 4.1, x2: 399.9 });
-    const { canvas, sel, onchange } = mountCanvas(1, signal(saved));
-    gesture(canvas, [202, 148], [202, 168]);
-    expect(sel.peek()).toBe(1);
-    expect(onchange).toHaveBeenCalledWith([saved[0], { ...saved[1], y1: 128, y2: 208 }]);
-  });
+    const c1 = mountCanvas(1, signal(saved)); gesture(c1.canvas, [202, 148], [202, 168]);
+    expect([c1.sel.peek(), c1.onchange.mock.calls[0]?.[0]]).toEqual([1, [saved[0], { ...saved[1], y1: 128, y2: 208 }]]);
 
-  it('selects a smaller box inside the selected centre without editing either box', () => {
-    const outer = { class: 0, x1: 100, y1: 100, x2: 300, y2: 300 };
-    const inner = { class: 1, x1: 155, y1: 155, x2: 200, y2: 200 };
-    const { canvas, sel, onchange } = mountCanvas(0, signal([outer, inner]));
-    gesture(canvas, [175, 175]);
-    expect(sel.peek()).toBe(1);
-    expect(onchange).not.toHaveBeenCalled();
+    env.resetSubcase();
+    const outer = { class: 0, x1: 100, y1: 100, x2: 300, y2: 300 }, inner = { class: 1, x1: 155, y1: 155, x2: 200, y2: 200 };
+    const c2 = mountCanvas(0, signal([outer, inner])); gesture(c2.canvas, [175, 175]);
+    expect([c2.sel.peek(), c2.onchange.mock.calls.length]).toEqual([1, 0]);
   });
 
   it('handles touch browse/edit, mouse resize/move/select/draw/stale/focus, and drag cancellations', async () => {
@@ -290,10 +273,28 @@ describe('Editor ask again, reviewing, async races, and external-change conflict
     return { sheet, canvas, viewport, revealed: () => canvas.getBoundingClientRect().top >= sheet.getBoundingClientRect().top };
   }
 
-  it('reveals the image opened by Enter after a hand edit, without moving focus', async () => {
+  it('reveals images after hand-edit Enter, J from Next, and yields to pending focus, late approval, or decode failure', async () => {
     const { canvas, revealed } = await openScrolled('23', 'lb_51d0', '&show=review');
-    addBox(); pressKey('Enter', {}, canvas); await waitImage('24');
-    expect([document.activeElement, revealed()]).toEqual([canvas, true]);
+    addBox(); pressKey('Enter', {}, canvas); await waitImage('24'); expect([document.activeElement, revealed()]).toEqual([canvas, true]);
+
+    env.resetSubcase(); const s2 = await openScrolled(); s2.sheet.scrollTop = 0;
+    const next = byAria('Next image'); next.focus(); click(next); await waitImage('24');
+    s2.sheet.scrollTop = 275; pressKey('j', {}, next); await waitImage('25'); expect([document.activeElement, s2.revealed()]).toEqual([next, true]);
+
+    env.resetSubcase(); const s3 = await openScrolled(); addBox(); const pending = holdApiMethod('updateLabelImage');
+    pressKey('j'); click(button('Save', asking()!)); byAria('Close', asking()!).focus();
+    pending.go(); await waitImage('24'); expect(s3.sheet.scrollTop).toBe(275);
+
+    env.resetSubcase(); const s4 = await openScrolled(), review = holdApiMethod('reviewLabelImage');
+    s4.sheet.scrollTop = 0; click(inEditor('Looks right')); pressKey('j'); await waitImage('24'); pressKey('k'); await waitImage('23');
+    s4.sheet.scrollTop = 275; review.go(); await review.spy.mock.results[0]!.value; flushSync();
+    expect([router.route.query.get('image'), !!inEditor('Mark not reviewed'), s4.sheet.scrollTop]).toEqual(['23', true, 275]);
+
+    env.resetSubcase(); const retry = deferred<boolean>(); vi.spyOn(hub, 'suspect').mockReturnValue(retry.promise);
+    const s5 = await openScrolled(); pressKey('j');
+    (await until(() => editor()?.querySelector('.canvas img[src="data:,24"]'), 'next image')).dispatchEvent(new Event('error')); flushSync();
+    expect(inEditor('Retry')).toBeDefined(); retry.resolve(true); await loadEditorImage();
+    expect([!!inEditor('Looks right'), s5.sheet.scrollTop]).toEqual([true, 275]);
   });
 
   it.each(['reviewLabelImage', 'updateLabelImage'] as const)('keeps a deliberate scroll during %s through the next decode', async (method) => {
@@ -306,65 +307,28 @@ describe('Editor ask again, reviewing, async races, and external-change conflict
     sheet.scrollTop = 275; pressKey('j'); await waitImage('25'); expect(revealed()).toBe(true);
   });
 
-  it('allows J to reveal the photo while Next retains its original focus', async () => {
-    const { sheet, revealed } = await openScrolled();
-    sheet.scrollTop = 0;
-    const next = byAria('Next image'); next.focus(); click(next); await waitImage('24');
-    sheet.scrollTop = 275; pressKey('j', {}, next); await waitImage('25');
-    expect([document.activeElement, revealed()]).toEqual([next, true]);
-  });
-
   it.each(['Discard changes', 'Save'])('reveals a hidden photo after %s restores focus to the opener', async (decision) => {
-    const { sheet, revealed } = await openScrolled();
-    addBox(); const remove = inEditor('Remove image')!; remove.focus();
+    const { sheet, revealed } = await openScrolled(); addBox(); const remove = inEditor('Remove image')!; remove.focus();
     pressKey('j', {}, remove); click(byAria('Close', asking()!));
     expect([document.activeElement, router.route.query.get('image'), sheet.scrollTop]).toEqual([remove, '23', 275]);
-    pressKey('j', {}, remove); click(button(decision, asking()!)); await waitImage('24');
-    expect([document.activeElement, revealed()]).toEqual([remove, true]);
+    pressKey('j', {}, remove); click(button(decision, asking()!)); await waitImage('24'); expect([document.activeElement, revealed()]).toEqual([remove, true]);
   });
 
-  it('respects deliberate focus changes while a confirmed save is pending', async () => {
-    const { sheet } = await openScrolled();
-    addBox(); const pending = holdApiMethod('updateLabelImage');
-    pressKey('j'); click(button('Save', asking()!)); byAria('Close', asking()!).focus();
-    pending.go(); await waitImage('24'); expect(sheet.scrollTop).toBe(275);
-  });
-
-  it('distinguishes a visible strip of the photo from its empty letterbox margin', async () => {
+  it('distinguishes a visible strip from letterbox margin and yields to focused controls or scroll during decode', async () => {
     const list = hub.api.labelImages.bind(hub.api);
-    vi.spyOn(hub.api, 'labelImages').mockImplementation(async (...args) => {
-      const page = await list(...args);
-      return { ...page, images: page.images.map((image) => ({ ...image, width: 1600, height: 200 })) };
-    });
-    const { sheet, canvas } = await openScrolled('1', 'lb_7c21');
-    sheet.scrollTop = 182; pressKey('j'); await waitImage('2'); expect(sheet.scrollTop).toBe(182);
-    sheet.scrollTop = 183; pressKey('u'); await waitImage('3');
-    expect(canvas.getBoundingClientRect().bottom - 87.5).toBeGreaterThan(sheet.getBoundingClientRect().top);
-  });
+    vi.spyOn(hub.api, 'labelImages').mockImplementation(async (...args) => { const p = await list(...args); return { ...p, images: p.images.map((im) => ({ ...im, width: 1600, height: 200 })) }; });
+    const s1 = await openScrolled('1', 'lb_7c21');
+    s1.sheet.scrollTop = 182; pressKey('j'); await waitImage('2'); expect(s1.sheet.scrollTop).toBe(182);
+    s1.sheet.scrollTop = 183; pressKey('u'); await waitImage('3');
+    expect(s1.canvas.getBoundingClientRect().bottom - 87.5).toBeGreaterThan(s1.sheet.getBoundingClientRect().top);
 
-  it('yields to a focused control or deliberate scroll while the next image decodes', async () => {
-    const { sheet } = await openScrolled('23', 'lb_51d0', '&show=review');
+    env.resetSubcase(); const { sheet } = await openScrolled('23', 'lb_51d0', '&show=review');
     click(inEditor('Looks right')); await until(() => router.route.query.get('image') === '24', 'advance');
     const note = noteInput(); note.focus(); note.value = 'check bolt'; note.dispatchEvent(new Event('input', { bubbles: true }));
     await loadEditorImage(); expect([document.activeElement === note, note.value, sheet.scrollTop]).toEqual([true, 'check bolt', 275]);
     note.blur(); pressKey('j'); byAria('Previous image').focus(); await waitImage('25'); expect(sheet.scrollTop).toBe(275);
     byAria('Previous image').blur(); pressKey('j'); sheet.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 12 }));
     sheet.scrollTop = 287; await waitImage('26'); expect(sheet.scrollTop).toBe(287);
-  });
-
-  it('applies a late approval without advancing a second visit to the same image', async () => {
-    const { sheet } = await openScrolled(), review = holdApiMethod('reviewLabelImage');
-    sheet.scrollTop = 0; click(inEditor('Looks right')); pressKey('j'); await waitImage('24'); pressKey('k'); await waitImage('23');
-    sheet.scrollTop = 275; review.go(); await review.spy.mock.results[0]!.value; flushSync();
-    expect([router.route.query.get('image'), !!inEditor('Mark not reviewed'), sheet.scrollTop]).toEqual(['23', true, 275]);
-  });
-
-  it('drops the phone reveal when the next image fails, even if it automatically retries', async () => {
-    const retry = deferred<boolean>(); vi.spyOn(hub, 'suspect').mockReturnValue(retry.promise);
-    const { sheet } = await openScrolled();
-    pressKey('j'); (await until(() => editor()?.querySelector('.canvas img[src="data:,24"]'), 'next image')).dispatchEvent(new Event('error')); flushSync();
-    expect(inEditor('Retry')).toBeDefined();
-    retry.resolve(true); await loadEditorImage(); expect([!!inEditor('Looks right'), sheet.scrollTop]).toEqual([true, 275]);
   });
 
   it('reveals only fully hidden images on manual phone steps and confirmed jumps', async () => {

@@ -21,8 +21,8 @@ import { ownCreateAction, setCrumbs } from '$lib/shell/crumbs';
 import Page from '$lib/shell/Page';
 import { pageCommands, type PageCommand } from '$lib/shell/pageCommands';
 import Badge from '$lib/ui/Badge';
-import Button, { type ButtonProps } from '$lib/ui/Button';
-import Dialog from '$lib/ui/Dialog';
+import Button from '$lib/ui/Button';
+import { ConfirmDialog } from '$lib/ui/Dialog';
 import ErrorState from '$lib/ui/ErrorState';
 import { DialogStatus } from '$lib/ui/feedback';
 import Gate from '$lib/ui/Gate';
@@ -45,18 +45,6 @@ import Logs from './run/Logs';
 import { usePhone, useSystem, useRouteParam } from './routeUi';
 
 const TILES = Array.from({ length: 12 }, (_, i) => i);
-
-function JobConfirm(props: {
-  open: Signal<boolean>; busy: boolean; status: DialogStatus; title: string; description: string;
-  cancelLabel?: string; confirmLabel: string; icon: ButtonProps['icon']; onConfirm: () => void;
-}) {
-  return (
-    <Dialog
-      bind:open={props.open} onbeforeclose={() => !props.busy} size="sm" status={props.status} title={props.title} description={props.description}
-      footer={() => (<><Button disabled={props.busy} onclick={() => !props.busy && props.open.set(false)}>{props.cancelLabel ?? 'Cancel'}</Button><Button variant="destructive" icon={props.icon} loading={props.busy} onclick={props.onConfirm}>{props.confirmLabel}</Button></>)}
-    />
-  );
-}
 
 export default function LabelJob() {
   const id = useRouteParam();
@@ -298,39 +286,26 @@ export default function LabelJob() {
               </Meta>
             )}
             subPhone={() => <span class="num">{j().counts.images ? `${num(j().counts.labeled)} of ${imagesText(j().counts.images)} labeled` : 'No images yet'}</span>}
-            actions={() => phone.current ? (
-              <>{datasetNext.get() ? <Button variant="primary" icon={Database} onclick={() => datasetOpen.set(true)}>Create dataset</Button> : null}<Menu label="More job actions" items={phoneItems.get()} /></>
-            ) : (
-              <>
-                {showVideoWorkflowLink.get() ? <Button variant="secondary" icon={Film} href={href(`/datasets/label/video?job=${encodeURIComponent(j().id)}`)} data-video-workflow-link>Video workflow</Button> : null}
-                <Gate reason={datasetWhy.get()}>{(why) => <Button variant={datasetNext.get() ? 'primary' : 'secondary'} icon={Database} disabled={!!why()} aria-describedby={why()} onclick={() => datasetOpen.set(true)}>Create dataset</Button>}</Gate>
-                <Menu label="More job actions" items={editItems} />
-              </>
+            actions={() => (
+              <>{phone.current ? (
+                <>{datasetNext.get() ? <Button variant="primary" icon={Database} onclick={() => datasetOpen.set(true)}>Create dataset</Button> : null}<Menu label="More job actions" items={phoneItems.get()} /></>
+              ) : (
+                <>
+                  {showVideoWorkflowLink.get() ? <Button variant="secondary" icon={Film} href={href(`/datasets/label/video?job=${encodeURIComponent(j().id)}`)} data-video-workflow-link>Video workflow</Button> : null}
+                  <Gate reason={datasetWhy.get()}>{(why) => <Button variant={datasetNext.get() ? 'primary' : 'secondary'} icon={Database} disabled={!!why()} aria-describedby={why()} onclick={() => datasetOpen.set(true)}>Create dataset</Button>}</Gate>
+                  <Menu label="More job actions" items={editItems} />
+                </>
+              )}</>
             )}
           >
             <div class="work" class:review-first={datasetNext.get() || j().counts.images === 0}>
               <div class="main">
                 <ImagesArea
                   jobId={j().id} classes={j().classes} images={matching.get()} show={show.get()} uploads={uploads}
-                  filter={{
-                    classId: classId.get(),
-                    clip: clipFilter.get(),
-                    clips: clips.get(),
-                    reason: reason.get(),
-                    split: splitFilter.get(),
-                    hasProvenance: videoJob.get(),
-                    customReasons: customReasons.get(),
-                    total: live.images.length,
-                    shown: shown.get(),
-                  }}
-                  onclass={(value) => setQuery({ class: value })}
-                  onclip={(value) => setQuery({ clip: value })}
-                  onreason={(value) => setQuery({ reason: value })}
-                  onsplit={(value) => setQuery({ split: value })}
-                  onclear={() => setQuery({ class: null, clip: null, reason: null, split: null, show: null })}
-                  onshow={(s) => setQuery({ show: s === 'all' ? null : s })}
-                  onopen={(imageId) => setQuery({ image: imageId }, !imageParam.peek())}
-                  onbrowse={() => fileInput?.click()} onadd={openAdd}
+                  filter={{ classId: classId.get(), clip: clipFilter.get(), clips: clips.get(), reason: reason.get(), split: splitFilter.get(), hasProvenance: videoJob.get(), customReasons: customReasons.get(), total: live.images.length, shown: shown.get() }}
+                  onclass={(value) => setQuery({ class: value })} onclip={(value) => setQuery({ clip: value })} onreason={(value) => setQuery({ reason: value })} onsplit={(value) => setQuery({ split: value })}
+                  onclear={() => setQuery({ class: null, clip: null, reason: null, split: null, show: null })} onshow={(s) => setQuery({ show: s === 'all' ? null : s })}
+                  onopen={(imageId) => setQuery({ image: imageId }, !imageParam.peek())} onbrowse={() => fileInput?.click()} onadd={openAdd}
                 />
               </div>
               <aside class="rail" aria-label="Agent and log">
@@ -354,9 +329,9 @@ export default function LabelJob() {
           <DatasetDialog bind:open={datasetOpen} job={j()} images={live.images} imagesLoading={live.loading} system={system.data} oncreated={created} />
           <JobDialog bind:open={editOpen} job={j()} hasBoxes={live.images.some((i) => i.boxes.length > 0)} onsave={(change) => saveJob(j().id, change)} />
 
-          <JobConfirm open={stopOpen} busy={stopBusy.get()} status={stopStatus} title={`Stop labeling ${j().name}?`} description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays." cancelLabel="Keep labeling" confirmLabel="Stop" icon={Square} onConfirm={stop} />
-          <JobConfirm open={againOpen} busy={starting.get()} status={againStatus} title={`Label all ${imagesText(j().counts.images)} again?`} description={`${choice.agent ? AGENT_NAME[choice.agent.id] : 'The agent'} labels every image again. The labels they have now, hand-drawn ones too, are replaced.`} confirmLabel="Label all again" icon={RotateCw} onConfirm={() => start('all')} />
-          <JobConfirm open={deleteOpen} busy={deleteBusy.get()} status={deleteStatus} title={`Delete ${j().name}?`} description="Removes the job, its uploaded images and its labels. Images added from a folder stay on disk, and datasets made from this job are not touched." confirmLabel="Delete job" icon={Trash} onConfirm={remove} />
+          <ConfirmDialog open={stopOpen.get()} onClose={() => stopOpen.set(false)} busy={stopBusy.get()} status={stopStatus} title={`Stop labeling ${j().name}?`} description="The agent's calls in flight end, and the images they held keep the labels they had. What it has labeled so far stays." cancelLabel="Keep labeling" confirmLabel="Stop" icon={Square} onConfirm={stop} />
+          <ConfirmDialog open={againOpen.get()} onClose={() => againOpen.set(false)} busy={starting.get()} status={againStatus} title={`Label all ${imagesText(j().counts.images)} again?`} description={`${choice.agent ? AGENT_NAME[choice.agent.id] : 'The agent'} labels every image again. The labels they have now, hand-drawn ones too, are replaced.`} confirmLabel="Label all again" icon={RotateCw} onConfirm={() => start('all')} />
+          <ConfirmDialog open={deleteOpen.get()} onClose={() => deleteOpen.set(false)} busy={deleteBusy.get()} status={deleteStatus} title={`Delete ${j().name}?`} description="Removes the job, its uploaded images and its labels. Images added from a folder stay on disk, and datasets made from this job are not touched." confirmLabel="Delete job" icon={Trash} onConfirm={remove} />
         </>
       )}
     </>
@@ -370,11 +345,9 @@ css`
   .agent { flex: none; }
   .logs { flex: 1 0 auto; display: grid; --log-h: 200px; }
   .link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
-  .sk-page { max-width: calc(var(--size-content-max) + 2 * var(--space-6)); margin: 0 auto; padding: var(--space-6); display: grid; gap: var(--space-5); }
-  .sk-head, .sk-main { display: grid; gap: var(--space-2); }
-  .sk-main { gap: var(--space-3); }
+  .sk-main { display: grid; gap: var(--space-3); }
   .sk-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: var(--space-2); }
   .sk-tiles :global(.sk-tile) { aspect-ratio: 4 / 3; }
   @media (max-width: 1023px) { .work { grid-template-columns: minmax(0, 1fr); } .rail { display: contents; } .work:not(.review-first) .agent { order: -1; } .logs { order: 1; --log-h: 300px; } .sk-rail { order: -1; } .sk-rail :global(.sk) { height: 280px; } }
-  @media (max-width: 767px) { .sk-page { padding: var(--space-4); } .sk-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 767px) { .sk-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 `;

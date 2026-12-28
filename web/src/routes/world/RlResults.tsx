@@ -86,8 +86,8 @@ function Returns(props: { report: WorldRlReport }) {
     { label: 'Random', value: props.report.random_return, trained: false },
   ]);
   const scale = computed(() => {
-    const values = rows.get().map((r) => r.value), min = Math.min(0, ...values), max = Math.max(0, ...values);
-    return (n: number) => 100 * (n - min) / (max - min || 1);
+    const vs = rows.get().map((r) => r.value), min = Math.min(0, ...vs), span = Math.max(0, ...vs) - min || 1;
+    return (n: number) => 100 * (n - min) / span;
   });
   const delta = computed(() => props.report.trained_return - props.report.baseline_return);
   return (

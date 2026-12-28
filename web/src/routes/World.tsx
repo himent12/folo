@@ -2,12 +2,11 @@
 import ArrowLeft from '$icons/arrow-left';
 import Globe from '$icons/globe';
 import { computed, effect, signal, untrack } from 'fw';
-import { ApiError } from '$lib/api/client';
 import { hub } from '$lib/api/index';
 import { hasFeature } from '$lib/api/queue';
 import { Resource } from '$lib/api/resource';
 import { FEATURE_WORLD_MODELS, RL_FEATURE, type WorldCheckpointKind, type WorldDataset, type WorldEnvInfo, type WorldModel, type WorldRun } from '$lib/api/types';
-import { num } from '$lib/format';
+import { count } from '$lib/format';
 import { href, router } from '$lib/router';
 import Page from '$lib/shell/Page';
 import { PlaygroundSections } from '$lib/shell/PhoneSections';
@@ -16,6 +15,7 @@ import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
 import Panel from '$lib/ui/Panel';
 import Tabs, { type Tab } from '$lib/ui/Tabs';
+import { isFeatureUnsupported, readEnum, useSystem } from './routeUi';
 import DatasetsTab from './world/DatasetsTab';
 import ModelsTab from './world/ModelsTab';
 import PlaygroundTab from './world/PlaygroundTab';
@@ -28,13 +28,11 @@ type WorldTab = 'playground' | 'datasets' | 'runs' | 'models' | 'rl';
 
 const VALID_TABS: readonly WorldTab[] = ['playground', 'datasets', 'runs', 'models', 'rl'];
 const TERMINAL_RUN_STATUS = new Set(['completed', 'failed', 'stopped']);
-const parseTab = (raw: string | null): WorldTab => (raw && VALID_TABS.includes(raw as WorldTab) ? (raw as WorldTab) : 'playground');
+const parseTab = (raw: string | null): WorldTab => readEnum(raw, VALID_TABS, 'playground');
 const parseRunTarget = (q: URLSearchParams): RunCheckpointTarget | null => {
   const runId = q.get('run')?.trim();
   return runId ? { runId, checkpoint: q.get('checkpoint') === 'last' ? 'last' : 'best' } : null;
 };
-const isWorldUnsupported = (err: unknown) =>
-  err instanceof ApiError && ((err.status === 501 && err.code === 'not_implemented') || err.status === 404);
 
 export default function World() {
   setCrumbs({ label: 'World Models' });
@@ -72,13 +70,12 @@ export default function World() {
     router.go(`/world${qs ? `?${qs}` : ''}`, { replace: true });
   }
 
-  const system = new Resource((s) => hub.api.system(s));
+  const system = useSystem();
   const lacksFeature = computed(() => hub.lacks(FEATURE_WORLD_MODELS) || (!!system.data && !hasFeature(system.data, FEATURE_WORLD_MODELS)));
-  const gated = <T,>(fn: (s: AbortSignal) => Promise<T[]>) => (s: AbortSignal) => (lacksFeature.get() ? Promise.resolve<T[]>([]) : fn(s));
-  const envs = new Resource(gated<WorldEnvInfo>((s) => hub.api.worldEnvs(s)));
-  const datasets = new Resource(gated<WorldDataset>((s) => hub.api.worldDatasets(s)));
-  const runs = new Resource(gated<WorldRun>((s) => hub.api.worldRuns(s)), { poll: 10_000 });
-  const models = new Resource(gated<WorldModel>((s) => hub.api.worldModels(s)));
+  const gated = <T,>(fn: (s: AbortSignal) => Promise<T[]>, poll?: number) =>
+    new Resource((s) => (lacksFeature.get() ? Promise.resolve<T[]>([]) : fn(s)), poll ? { poll } : undefined);
+  const envs = gated<WorldEnvInfo>((s) => hub.api.worldEnvs(s)), datasets = gated<WorldDataset>((s) => hub.api.worldDatasets(s));
+  const runs = gated<WorldRun>((s) => hub.api.worldRuns(s), 10_000), models = gated<WorldModel>((s) => hub.api.worldModels(s));
 
   const generateOpen = signal(false), trainingOpen = signal(false);
   effect(() => { if (tab.get() !== 'datasets') generateOpen.set(false); if (tab.get() !== 'runs') trainingOpen.set(false); });
@@ -99,12 +96,11 @@ export default function World() {
   const onPlaygroundModelSelect = (id: string) => { if (queryRunTarget.peek() !== null || (queryModelId.peek() !== null && queryModelId.peek() !== id)) selectTab('playground', { kind: 'model', modelId: id }); };
   const onPlaygroundRunCheckpointSelect = (checkpoint: WorldCheckpointKind) => { const cur = queryRunTarget.peek(); if (cur && cur.checkpoint !== checkpoint) selectTab('playground', { kind: 'run', runId: cur.runId, checkpoint }); };
 
-  const unsupported = computed(() => lacksFeature.get() || [envs.error, datasets.error, runs.error, models.error].some(isWorldUnsupported));
+  const unsupported = computed(() => lacksFeature.get() || [envs.error, datasets.error, runs.error, models.error].some(isFeatureUnsupported));
   const facts = computed<string[] | null>(() => {
     if (unsupported.get() || !models.data || !datasets.data || !runs.data) return null;
     const active = runs.data.filter((x) => x.status === 'running' || x.status === 'queued').length;
-    const cnt = (n: number, one: string) => `${num(n)} ${n === 1 ? one : `${one}s`}`;
-    return [cnt(models.data.length, 'model'), cnt(datasets.data.length, 'dataset'), cnt(runs.data.length, 'run'), active ? `${active} active` : ''].filter(Boolean);
+    return [count(models.data.length, 'model'), count(datasets.data.length, 'dataset'), count(runs.data.length, 'run'), active ? `${active} active` : ''].filter(Boolean);
   });
 
   const tabs = computed<Tab<WorldTab>[]>(() => [

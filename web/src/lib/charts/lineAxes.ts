@@ -38,15 +38,10 @@ export const seriesText = (color: string): string => {
 
 /** Back-to-front paint order: context/ghost, ordinary (solid -> patterned -> ended, shorter last), front, emphasised. */
 export function paintOrder<T>(items: readonly T[], of: (t: T) => Layered): T[] {
-  const layer = (s: Layered) =>
-    s.ghost || s.context ? 0 : s.emphasis ? 6 : s.front ? 5 : 1 + (s.pattern || s.dashed ? 1 : 0) + (s.end === 'failed' || s.end === 'stopped' ? 2 : 0);
-  const endX = (s: Layered) => s.points[s.points.length - 1]?.x ?? -Infinity;
-  return items
-    .map((t, i) => ({ t, i, s: of(t), l: layer(of(t)) }))
-    .sort((a, b) => a.l - b.l || (a.l >= 1 && a.l <= 4 ? endX(b.s) - endX(a.s) : 0) || a.i - b.i)
-    .map((o) => o.t);
+  const layer = (s: Layered) => s.ghost || s.context ? 0 : s.emphasis ? 6 : s.front ? 5 : 1 + (s.pattern || s.dashed ? 1 : 0) + (s.end === 'failed' || s.end === 'stopped' ? 2 : 0);
+  const endX = (s: Layered) => s.points.at(-1)?.x ?? -Infinity;
+  return items.map((t, i) => ({ t, i, s: of(t), l: layer(of(t)) })).sort((a, b) => a.l - b.l || (a.l >= 1 && a.l <= 4 ? endX(b.s) - endX(a.s) : 0) || a.i - b.i).map((o) => o.t);
 }
-
 /** For each marker (px), returns the nearest end-mark id within `within` px edge-to-edge, else null. */
 export function mergedEnds(markers: readonly { x: number; y: number }[], ends: readonly EndAt[], within = MERGE_PX): (string | null)[] {
   return markers.map((m) => {
@@ -55,34 +50,18 @@ export function mergedEnds(markers: readonly { x: number; y: number }[], ends: r
     return best;
   });
 }
-
 /** End-mark ink: lime when live, danger red for failed ink lines, otherwise the line's own hue. */
-export const endMarkInk = (end: EndKind, line: string): string =>
-  end === 'live' ? LIVE_INK : end === 'failed' && !SERIES_HUE.test(line.trim()) ? 'var(--danger-text)' : line;
-
+export const endMarkInk = (end: EndKind, line: string): string => end === 'live' ? LIVE_INK : end === 'failed' && !SERIES_HUE.test(line.trim()) ? 'var(--danger-text)' : line;
 const endText = (s: Series) => (s.ghost || s.context || s.endLabel === false ? null : (s.endLabel ?? s.label));
-const endShown = (s: Series) => {
-  const t = endText(s);
-  if (t === null) return null;
-  const name = t.length > 18 ? `${t.slice(0, 17)}…` : t;
-  return s.end ? `${name} · ${s.end}` : name;
-};
-
+const endShown = (s: Series) => { const t = endText(s); if (t === null) return null; const name = t.length > 18 ? `${t.slice(0, 17)}…` : t; return s.end ? `${name} · ${s.end}` : name; };
 export const patternOf = (s: { pattern?: Pattern; dashed?: boolean }) => s.pattern ?? (s.dashed ? 'dash' : null);
 /** Series ink: patterned series use their 4.5:1 text token so dashes/dots stay legible in light themes. */
 export const inkOf = (s: { color: string; pattern?: Pattern; dashed?: boolean }) => (patternOf(s) ? seriesText(s.color) : s.color);
 /** SVG `stroke-dasharray` for a series, optionally scaled by `k` when highlighted. */
-export const dashOf = (s: { pattern?: Pattern; dashed?: boolean }, k = 1): string | undefined => {
-  const p = patternOf(s);
-  return p ? (k === 1 ? PATTERNS[p].join(' ') : PATTERNS[p].map((v) => +(v * k).toFixed(3)).join(' ')) : undefined;
-};
+export const dashOf = (s: { pattern?: Pattern; dashed?: boolean }, k = 1): string | undefined => { const p = patternOf(s); return p ? (k === 1 ? PATTERNS[p].join(' ') : PATTERNS[p].map((v) => +(v * k).toFixed(3)).join(' ')) : undefined; };
 export const swatchDash = (s: Series) => { const p = patternOf(s); return p ? SWATCH[p].join(' ') : undefined; };
-
 /** Last finite y value in `s`, or null. */
-export const latest = (s: Series) => {
-  for (let i = s.points.length - 1; i >= 0; i--) if (Number.isFinite(s.points[i]!.y)) return s.points[i]!.y;
-  return null;
-};
+export const latest = (s: Series) => { for (let i = s.points.length - 1; i >= 0; i--) if (Number.isFinite(s.points[i]!.y)) return s.points[i]!.y; return null; };
 
 /** Per-series summary (latest, min, max) for screen-reader tables, using O(1) `s.bounds` when present. */
 export function seriesSummary(keyed: Series[]) {
@@ -306,12 +285,8 @@ export function placedEndsOf(
     let move = false;
     for (const p of linearPaths?.[i]?.sampled ?? s.points) {
       const py = Number.isFinite(p.y) ? yTo(p.y) : NaN;
-      if (!Number.isFinite(py) || !Number.isFinite(p.x)) {
-        move = !!linearPaths && !s.lower;
-        continue;
-      }
-      projected.push({ x: x(p.x), y: py, move });
-      move = false;
+      if (!Number.isFinite(py) || !Number.isFinite(p.x)) { move = !!linearPaths && !s.lower; continue; }
+      projected.push({ x: x(p.x), y: py, move }); move = false;
     }
     return projected;
   });
