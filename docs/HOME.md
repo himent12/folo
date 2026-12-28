@@ -279,7 +279,7 @@ available for training and inference. Inspect datasets, compare models and step 
 
 ## Use FOLO from an agent
 
-`folo mcp` exposes 57 [Model Context Protocol](https://modelcontextprotocol.io) tools over stdio. An agent can
+`folo mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. An agent can
 label a dataset, launch a training run, inspect failed predictions or try several actions from the same world state.
 Register FOLO with the command for your client.
 
@@ -316,7 +316,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [BENCH](BENCH.md) | Vision benchmarks from your own images: conditions, 5-axis scoring, loops |
 | [CLOUD](CLOUD.md) | Training on RunPod, Google Colab (with GPU swarms), Google Cloud Compute Engine (with Spot VMs), or remote FOLO servers, including Blackwell GPUs and preemption auto-resume |
 | [AGENT_COOKBOOK](AGENT_COOKBOOK.md) | Recipes for agents as MCP tool calls and `--json` commands |
-| [MCP](MCP.md) | The `folo mcp` contract: 57 tools, resources, prompts, errors |
+| [MCP](MCP.md) | Client setup, tools, resources, prompts and errors |
 | [API](API.md) | The HTTP + SSE API behind Studio and Desktop |
 | [SERVER](SERVER.md) | Inside `folo-server`: router, Store, and background services |
 | [BENCHMARKS](BENCHMARKS.md) | FOLO and YOLO26 on COCO, matched prediction times, model sizes and training results |
