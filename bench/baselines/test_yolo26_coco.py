@@ -16,51 +16,42 @@ from yolo26_coco import opencv_version, square, write_predictions  # noqa: E402
 class CocoTest(TempDirCase):
     prefix = "folo-coco-"
 
+    def _write_case(self, payload, image_bytes=b""):
+        img = "000000000007.jpg"; (self.root / "val2017").mkdir(exist_ok=True); (self.root / "val2017" / img).write_bytes(image_bytes)
+        ann = self.root / "instances.json"; ann.write_text(json.dumps(payload), encoding="utf-8")
+        return img, ann
+
     def test_sparse_classes_and_original_image_coordinates(self):
-        image = "000000000007.jpg"
-        (self.root / "val2017").mkdir()
-        (self.root / "val2017" / image).write_bytes(b"original jpeg")
-        annotations = self.root / "instances.json"
         obj = dict(image_id=7, category_id=13, bbox=[20, 20, 80, 10], iscrowd=0)
-        annotations.write_text(json.dumps({
-            "images": [dict(id=7, width=200, height=100)],
-            "categories": [dict(id=13, name="stop sign"), dict(id=1, name="person")],
+        image, annotations = self._write_case({
+            "images": [dict(id=7, width=200, height=100)], "categories": [dict(id=13, name="stop sign"), dict(id=1, name="person")],
             "annotations": [obj, dict(obj, iscrowd=1), dict(obj, bbox=[0, 0, 0, 1])],
-        }), encoding="utf-8")
+        }, b"original jpeg")
         folder = self.root / "検証"
         config, ids, names = square(self.root, annotations, folder)
-        self.assertEqual((ids, names, json.loads(config.read_bytes())["path"]), ([1, 13], ["person", "stop sign"], str(folder)))
-        self.assertEqual((folder / "images/val" / image).read_bytes(), b"original jpeg")
-        self.assertEqual((folder / "labels/val/000000000007.txt").read_text(encoding="utf-8"), "1 0.3 0.25 0.4 0.1")
-
-        box = dict(image_id=7, bbox=[20.12345678, 20, 80, 10], score=0.987654321)
-        path = self.root / "predictions.json"
+        self.assertEqual((ids, names, json.loads(config.read_bytes())["path"], (folder / "images/val" / image).read_bytes(),
+                          (folder / "labels/val/000000000007.txt").read_text("utf-8")),
+                         ([1, 13], ["person", "stop sign"], str(folder), b"original jpeg", "1 0.3 0.25 0.4 0.1"))
+        box, path = dict(image_id=7, bbox=[20.12345678, 20, 80, 10], score=0.987654321), self.root / "predictions.json"
         write_predictions([dict(box, category_id=i) for i in (2, 1)], ids, path)
         self.assertEqual(json.loads(path.read_bytes()), [dict(box, category_id=i) for i in (13, 1)])
 
     def test_string_category_ids_keep_their_original_sort_order(self):
-        image = "000000000007.jpg"
-        (self.root / "val2017").mkdir()
-        (self.root / "val2017" / image).touch()
-        annotations = self.root / "instances.json"
-        annotations.write_text(json.dumps({
-            "images": [dict(id=7, file_name=image, width=20, height=10)],
+        _, annotations = self._write_case({
+            "images": [dict(id=7, file_name="000000000007.jpg", width=20, height=10)],
             "categories": [dict(id="2", name="dog"), dict(id="10", name="cat")],
             "annotations": [dict(image_id=7, category_id="2", bbox=[1, 1, 2, 2], iscrowd=0)],
-        }), encoding="utf-8")
-        self.assertEqual(load_coco_truths(annotations)[2][7], [(1, 1, 3, 3, 1)])
-        _, ids, names = square(self.root, annotations, self.root / "square")
-        self.assertEqual((ids, names), (["10", "2"], ["cat", "dog"]))
+        })
+        self.assertEqual((load_coco_truths(annotations)[2][7], square(self.root, annotations, self.root / "square")[1:]),
+                         ([(1, 1, 3, 3, 1)], (["10", "2"], ["cat", "dog"])))
 
     def test_missing_proxy_image_keeps_copy_error(self):
         source = self.root / "missing.jpg"
-        with self.assertRaises(FileNotFoundError) as ctx:
-            link_or_copy(source, self.root / "images" / "val.jpg")
+        with self.assertRaises(FileNotFoundError) as ctx: link_or_copy(source, self.root / "images" / "val.jpg")
         self.assertEqual(Path(ctx.exception.filename), source)
 
     def test_empty_predictions_are_valid_json(self):
-        path = self.root / "empty.json"
-        write_predictions([], [1, 13], path)
+        path = self.root / "empty.json"; write_predictions([], [1, 13], path)
         self.assertEqual(json.loads(path.read_bytes()), [])
 
     def test_reject_out_of_range_class_instead_of_using_negative_index(self):

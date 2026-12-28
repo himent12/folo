@@ -7,7 +7,7 @@ function curves(opts, spec) {
   const px = scale(0, xValues ? Math.log2(xTicks.at(-1)) : spec.xMax, left + (xValues ? 24 : 0), end);
   const x = (v) => px(xValues ? Math.log2(v) : v), y = scale(ticks[0], spec.yMax ?? ticks.at(-1), base, top);
   g.yAxis(ticks, y, left, end);
-  for (const v of xTicks) { line(x(v), base, x(v), base + 5); text(x(v), base + 24, v, tick, g.muted, 400, 'middle'); }
+  g.xAxis(xTicks, x, base, base + 5, base + 24, g.axis);
   text((left + end) / 2, base + 53, xTitle, body, g.secondary, 500, 'middle');
   series.forEach((s, i) => {
     if (!s.values.length || (xValues && xValues.length !== s.values.length)) throw new Error('Missing samples');

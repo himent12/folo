@@ -15,10 +15,7 @@ export function speedups(opts, { rows }) {
   const { pad, right, top, text, line, point } = g;
   const step = narrow ? 57 : 44, head = top + (narrow ? 12 : 20), end = head + step * rows.length;
   const x = scale(0, 6, narrow ? pad : 307, narrow ? 208 : 575);
-  for (const v of narrow ? [1, 3, 6] : [1, 2, 3, 4, 5, 6]) {
-    if (!narrow) line(x(v), head + 14, x(v), end, v === 1 ? g.muted : g.axis, 1, v === 1 ? '' : '3 5');
-    text(x(v), head, v + '×', narrow ? 13 : 15, g.muted, 400, 'middle');
-  }
+  g.xAxis(narrow ? [1, 3, 6] : [1, 2, 3, 4, 5, 6], x, narrow ? null : head + 14, end, head, g.axis, '3 5', (v) => v + '×', 1, g.muted);
   if (!narrow) { text(pad, head, 'Workload', 16, g.secondary, 500); text(282, head, 'Batch', 16, g.secondary, 500, 'end'); }
   ['Nano', 'Small'].forEach((label, i) => {
     const px = (narrow ? 245 : 615) + i * (narrow ? 78 : 85);
@@ -47,10 +44,7 @@ export function speedups(opts, { rows }) {
 
 function intervalPlot(g, row, origin, start, end, step) {
   const low = Math.min(90, Math.floor((row.values[0] + row.values[1]) / 2) - 5), x = scale(low, low + 10, start, end);
-  for (const v of [low, low + 5, low + 10]) {
-    g.line(x(v), origin - 8, x(v), origin + step + 8, g.axis);
-    g.text(x(v), origin + step + 28, v, g.narrow ? 12 : 14, g.muted, 400, 'middle');
-  }
+  g.xAxis([low, low + 5, low + 10], x, origin - 8, origin + step + 8, origin + step + 28, g.axis, '', (v) => v, null, g.axis, g.narrow ? 12 : 14);
   row.values.forEach((mean, j) => {
     const [a, b] = row.ranges[j], y = origin + j * step, ink = j ? g.context : g.series[0];
     if (mean < a || mean > b || a < low || b > low + 10) throw new Error('Check seed ranges and scale');

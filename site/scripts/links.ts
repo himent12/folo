@@ -31,9 +31,7 @@ export function repoPathKind(path: string): 'file' | 'dir' | null {
   let dir = REPO_DIR;
   for (const part of path.split('/')) {
     let names = listings.get(dir);
-    if (!names) {
-      try { listings.set(dir, (names = new Set(readdirSync(dir)))); } catch { return null; }
-    }
+    if (!names) try { listings.set(dir, (names = new Set(readdirSync(dir)))); } catch { return null; }
     if (!names.has(part)) return null;
     dir = resolve(dir, part);
   }
@@ -41,9 +39,8 @@ export function repoPathKind(path: string): 'file' | 'dir' | null {
 }
 
 function splitRef(ref: string): { path: string; tail: string; hash: string } {
-  const hashAt = ref.indexOf('#'), hash = hashAt < 0 ? '' : ref.slice(hashAt + 1);
-  const before = hashAt < 0 ? ref : ref.slice(0, hashAt), queryAt = before.indexOf('?');
-  const path = queryAt < 0 ? before : before.slice(0, queryAt), query = queryAt < 0 ? '' : before.slice(queryAt);
+  const hashAt = ref.indexOf('#'), hash = hashAt < 0 ? '' : ref.slice(hashAt + 1), before = hashAt < 0 ? ref : ref.slice(0, hashAt);
+  const queryAt = before.indexOf('?'), path = queryAt < 0 ? before : before.slice(0, queryAt), query = queryAt < 0 ? '' : before.slice(queryAt);
   return { path, tail: `${query}${hash ? `#${hash}` : ''}`, hash };
 }
 
@@ -59,18 +56,14 @@ export function resolveHref(href: string, ctx: LinkContext, where: string): stri
   const fail = (why: string) => { ctx.errors.push(`${ctx.src}${where}: broken link "${href}": ${why}`); return null; };
   const { path, tail, hash } = splitRef(href), anchor = hash ? decode(hash) : '';
   if (anchor === null) return fail('malformed #fragment');
-  if (path === '') {
-    const self = ctx.pages.get(ctx.src);
-    return anchor && self && !self.anchors.has(anchor) ? fail(`no heading #${hash} on this page`) : href;
-  }
+  if (path === '') { const self = ctx.pages.get(ctx.src); return anchor && self && !self.anchors.has(anchor) ? fail(`no heading #${hash} on this page`) : href; }
   if (path.startsWith('/')) return fail('absolute paths do not work on GitHub or on the site; use a relative path');
   const repoPath = resolveRepoPath(ctx.src, path);
   if (repoPath === null) return fail('it points outside the repository or is not a valid URL path');
   const page = ctx.pages.get(repoPath);
   if (page) {
     if (anchor && !page.anchors.has(anchor)) return fail(`${repoPath} has no heading #${hash}`);
-    const url = page.src === ctx.src ? '' : relUrl(ctx.slug, page.slug);
-    return `${url || (tail.startsWith('#') ? '' : './')}${tail}`;
+    return `${(page.src === ctx.src ? '' : relUrl(ctx.slug, page.slug)) || (tail.startsWith('#') ? '' : './')}${tail}`;
   }
   const kind = repoPathKind(repoPath);
   return kind ? ghUrl(kind, repoPath, tail) : fail(`${repoPath} does not exist`);
@@ -104,11 +97,9 @@ function mapHtmlAttrs(tag: string, fn: (lower: string, value: string) => string 
 
 export function extractHtmlAnchorHrefs(html: string): string[] {
   const out: string[] = [];
-  for (const [tag] of html.matchAll(HTML_PART)) {
-    if (!tag.startsWith('<!--') && HTML_TAG_NAME.exec(tag)![0].slice(1).toLowerCase() === 'a') {
-      mapHtmlAttrs(tag, (lower, value) => { if (lower === 'href') out.push(value); return null; });
-    }
-  }
+  for (const [tag] of html.matchAll(HTML_PART))
+    if (!tag.startsWith('<!--') && HTML_TAG_NAME.exec(tag)![0].slice(1).toLowerCase() === 'a')
+      mapHtmlAttrs(tag, (lower, value) => (lower === 'href' && out.push(value), null));
   return out;
 }
 
@@ -143,30 +134,21 @@ const EXACT_MENTION = new RegExp(`^${PAGE_PAT}$`);
 
 type TokenCtor = new (type: string, tag: string, nesting: -1 | 0 | 1) => Token;
 const linkTokens = (Ctor: TokenCtor, href: string, inner: Token[]) => {
-  const open = new Ctor('link_open', 'a', 1);
-  open.attrs = [['href', href]];
+  const open = new Ctor('link_open', 'a', 1); open.attrs = [['href', href]];
   return [open, ...inner, new Ctor('link_close', 'a', -1)];
 };
-const textToken = (Ctor: TokenCtor, content: string) => { const t = new Ctor('text', '', 0); t.content = content; return t; };
+const textToken = (Ctor: TokenCtor, content: string) => Object.assign(new Ctor('text', '', 0), { content });
 
 export function rewriteLinks(tokens: Token[], ctx: LinkContext): void {
   for (const block of tokens) {
-    if (block.type === 'html_block') {
-      block.content = rewriteHtml(block.content.replace(THEMED_PICTURE, themedPicture), ctx, lineOf(block));
-    }
+    if (block.type === 'html_block') block.content = rewriteHtml(block.content.replace(THEMED_PICTURE, themedPicture), ctx, lineOf(block));
     if (block.type !== 'inline' || !block.children) continue;
     const where = lineOf(block), Ctor = block.constructor as TokenCtor, out: Token[] = [];
-    const mentionUrl = (doc: string, hash = '') => {
-      const page = ctx.pages.get(doc);
-      return page && page.src !== ctx.src ? resolveHref(relFrom(ctx.src, doc) + hash, ctx, where) : null;
-    };
+    const mentionUrl = (doc: string, hash = '') => { const p = ctx.pages.get(doc); return p && p.src !== ctx.src ? resolveHref(relFrom(ctx.src, doc) + hash, ctx, where) : null; };
     let depth = 0;
     for (const t of block.children) {
-      if (t.type === 'link_open') {
-        depth++;
-        const url = resolveHref(attr(t, 'href'), ctx, where);
-        if (url !== null) t.attrSet('href', url);
-      } else if (t.type === 'link_close') depth--;
+      if (t.type === 'link_open') { depth++; const url = resolveHref(attr(t, 'href'), ctx, where); if (url !== null) t.attrSet('href', url); }
+      else if (t.type === 'link_close') depth--;
       else if (t.type === 'html_inline' && !t.meta?.generated) t.content = rewriteHtml(t.content, ctx, where);
       else if (t.type === 'image') {
         const img = resolveImage(attr(t, 'src'), ctx, where);
@@ -177,7 +159,7 @@ export function rewriteLinks(tokens: Token[], ctx: LinkContext): void {
         }
       } else if (depth === 0 && t.type === 'code_inline') {
         const m = EXACT_MENTION.exec(t.content), url = m && mentionUrl(m[1], m[2]);
-        if (url !== null && url) { out.push(...linkTokens(Ctor, url, [t])); continue; }
+        if (url) { out.push(...linkTokens(Ctor, url, [t])); continue; }
       } else if (depth === 0 && t.type === 'text') {
         const mentions = [...t.content.matchAll(MENTION)];
         if (mentions.length) {
@@ -240,16 +222,12 @@ const rewriteMdHtmlTag = (tag: string, src: string, fromFile: string, pages: Map
 const MD_REF_DEF = /( {0,3}\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(?:<([^>\n]+)>|([^\s\n]+))([ \t]*(?:\n?[ \t]*(?:"(?:\\.|[^"\n])*"|'(?:\\.|[^'\n])*'|\((?:\\.|[^()\n])*\)))?[ \t]*(?=\n|$))/y;
 
 function skipCodeSpan(s: string, start: number): number {
-  let run = 0;
-  while (s[start + run] === '`') run++;
-  for (let i = start + run; i < s.length;) {
-    if (s[i] === '\n' && s[i + 1] === '\n') break;
-    if (s[i] === '`') {
-      let n = 0;
-      while (s[i + n] === '`') n++;
-      if (n === run) return i + n;
-      i += n;
-    } else i++;
+  let run = 0; while (s[start + run] === '`') run++;
+  for (let i = start + run; i < s.length && !(s[i] === '\n' && s[i + 1] === '\n');) {
+    if (s[i] !== '`') { i++; continue; }
+    let n = 0; while (s[i + n] === '`') n++;
+    if (n === run) return i + n;
+    i += n;
   }
   return start + run;
 }
@@ -267,10 +245,7 @@ function findLinkLabelEnd(s: string, open: number): number {
 }
 
 function skipWs(s: string, i: number): number {
-  while (s[i] === ' ' || s[i] === '\t' || s[i] === '\n') {
-    if (s[i] === '\n' && s[i + 1] === '\n') return -1;
-    i++;
-  }
+  for (; s[i] === ' ' || s[i] === '\t' || s[i] === '\n'; i++) if (s[i] === '\n' && s[i + 1] === '\n') return -1;
   return i;
 }
 
@@ -279,8 +254,7 @@ function parseInlineDest(s: string, open: number): { destStart: number; destEnd:
   if (i < 0 || i >= s.length) return null;
   let destStart: number, destEnd: number, wrapped = s[i] === '<';
   if (wrapped) {
-    destStart = ++i;
-    while (i < s.length && s[i] !== '>' && s[i] !== '\n') i += s[i] === '\\' && i + 1 < s.length ? 2 : 1;
+    for (destStart = ++i; i < s.length && s[i] !== '>' && s[i] !== '\n'; i += s[i] === '\\' && i + 1 < s.length ? 2 : 1);
     if (s[i] !== '>') return null;
     destEnd = i++;
   } else {
@@ -297,9 +271,8 @@ function parseInlineDest(s: string, open: number): { destStart: number; destEnd:
   if ((i = skipWs(s, i)) < 0) return null;
   if (s[i] === '"' || s[i] === "'" || s[i] === '(') {
     const endQuote = s[i] === '(' ? ')' : s[i];
-    for (i++; i < s.length && s[i] !== endQuote; i += s[i] === '\\' && i + 1 < s.length ? 2 : 1) {
+    for (i++; i < s.length && s[i] !== endQuote; i += s[i] === '\\' && i + 1 < s.length ? 2 : 1)
       if (s[i] === '\n' && s[i + 1] === '\n') return null;
-    }
     if (s[i] !== endQuote || (i = skipWs(s, i + 1)) < 0) return null;
   }
   return s[i] === ')' ? { destStart, destEnd, wrapped, close: i } : null;
@@ -307,6 +280,7 @@ function parseInlineDest(s: string, open: number): { destStart: number; destEnd:
 
 function rewriteProseChunk(s: string, src: string, fromFile: string, pages: Map<string, PageRef>, media: Map<string, string>, allowRefDef = true): string {
   let out = '';
+  const fmtDest = (raw: string, next: string, wrap: boolean) => (wrap || (next !== raw && /[\s()]/.test(next)) ? `<${next}>` : next);
   for (let i = 0; i < s.length;) {
     const ch = s[i];
     if (ch === '\\' && i + 1 < s.length) { out += s.slice(i, i + 2); i += 2; continue; }
@@ -315,10 +289,9 @@ function rewriteProseChunk(s: string, src: string, fromFile: string, pages: Map<
       MD_REF_DEF.lastIndex = i;
       const ref = MD_REF_DEF.exec(s);
       if (ref) {
-        const raw = ref[2] ?? ref[3], next = resolveMdRef(raw, src, fromFile, false, pages, media);
-        out += `${ref[1]}${ref[2] !== undefined || (next !== raw && /[\s()]/.test(next)) ? `<${next}>` : next}${ref[4]}`;
-        i += ref[0].length;
-        continue;
+        const raw = ref[2] ?? ref[3];
+        out += `${ref[1]}${fmtDest(raw, resolveMdRef(raw, src, fromFile, false, pages, media), ref[2] !== undefined)}${ref[4]}`;
+        i += ref[0].length; continue;
       }
     }
     if (ch === '<') {
@@ -332,11 +305,9 @@ function rewriteProseChunk(s: string, src: string, fromFile: string, pages: Map<
       const dest = closeBracket >= 0 && s[closeBracket + 1] === '(' ? parseInlineDest(s, closeBracket + 1) : null;
       if (dest) {
         const inner = rewriteProseChunk(s.slice(openBracket + 1, closeBracket), src, fromFile, pages, media, false);
-        const rawDest = s.slice(dest.destStart, dest.destEnd), nextDest = resolveMdRef(rawDest, src, fromFile, isImage, pages, media);
-        const formatted = !dest.wrapped && nextDest !== rawDest && /[\s()]/.test(nextDest) ? `<${nextDest}>` : nextDest;
-        out += `${isImage ? '!' : ''}[${inner}]${s.slice(closeBracket + 1, dest.destStart)}${formatted}${s.slice(dest.destEnd, dest.close + 1)}`;
-        i = dest.close + 1;
-        continue;
+        const raw = s.slice(dest.destStart, dest.destEnd), next = resolveMdRef(raw, src, fromFile, isImage, pages, media);
+        out += `${isImage ? '!' : ''}[${inner}]${s.slice(closeBracket + 1, dest.destStart)}${dest.wrapped ? next : fmtDest(raw, next, false)}${s.slice(dest.destEnd, dest.close + 1)}`;
+        i = dest.close + 1; continue;
       }
     }
     out += ch; i++;

@@ -32,14 +32,12 @@ const difference = (value: string, reference: string, digits: number) => {
 function makeEl<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, props?: Partial<HTMLElementTagNameMap[K]>) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
-  if (props) Object.assign(node, props);
-  return node;
+  return props ? Object.assign(node, props) : node;
 }
 
 function saveFile(data: string, type: string, name: string) {
   const link = makeEl('a', undefined, { href: URL.createObjectURL(new Blob([data], { type: type + ';charset=utf-8' })), download: name });
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 function downloadCsv(rows: Detector[], metrics: string[]) {
@@ -81,35 +79,25 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
     const active = model ?? body.querySelector('button:focus-visible')?.closest('tr')?.dataset.model;
     for (const node of card.querySelectorAll<HTMLElement>('[data-model]')) node.classList.toggle('is-highlighted', node.dataset.model === active);
   };
-  const draw = () => {
-    scatter(svg, plotRows, score.selectedIndex, cost.selectedIndex, cost.value, score.value, baseline);
-    highlight(body.querySelector<HTMLTableRowElement>('.is-highlighted')?.dataset.model);
-  };
+  const draw = () => { scatter(svg, plotRows, score.selectedIndex, cost.selectedIndex, cost.value, score.value, baseline); highlight(body.querySelector<HTMLTableRowElement>('.is-highlighted')?.dataset.model); };
 
   function showDifferences() {
-    const reference = rows.find((r) => r.model === baseline), refLabel = reference ? modelLabel(reference.model) : '';
-    const hint = find<HTMLElement>('.detector-hint');
+    const reference = rows.find((r) => r.model === baseline), refLabel = reference ? modelLabel(reference.model) : '', hint = find<HTMLElement>('.detector-hint');
     hint.textContent = reference ? `Differences from ${refLabel} using the displayed values.` : 'Select a point or detector name to compare differences.';
     if (reference) {
       const clear = makeEl('button', 'Clear', { type: 'button' });
-      clear.addEventListener('click', () => {
-        const selected = body.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
-        baseline = undefined; showDifferences(); selected?.focus();
-      });
+      clear.addEventListener('click', () => { const sel = body.querySelector<HTMLButtonElement>('button[aria-pressed="true"]'); baseline = undefined; showDifferences(); sel?.focus(); });
       hint.append(' ', clear);
     }
     const x = cost.selectedIndex, y = score.selectedIndex, decimals = x === 2 ? 3 : 2;
     for (const [i, tr] of [...body.rows].entries()) {
       const selected = rows[i] === reference;
-      tr.classList.toggle('is-reference', selected);
-      tr.querySelector('button')!.setAttribute('aria-pressed', String(selected));
-      tr.querySelectorAll('small').forEach((e) => e.remove());
-      tr.querySelectorAll('td').forEach((c) => c.removeAttribute('aria-label'));
+      tr.classList.toggle('is-reference', selected); tr.querySelector('button')!.setAttribute('aria-pressed', String(selected));
+      tr.querySelectorAll('small').forEach((e) => e.remove()); tr.querySelectorAll('td').forEach((c) => c.removeAttribute('aria-label'));
       if (!reference || selected) continue;
       [reference.costs[x], reference.scores[y]].forEach((val, j) => {
         const cell = tr.cells[j + 1], digits = j === 0 ? decimals : 2, delta = difference(cell.textContent!, val.toFixed(digits), digits);
-        cell.setAttribute('aria-label', `${cell.textContent}, difference from ${refLabel} ${delta}`);
-        cell.append(makeEl('small', delta));
+        cell.setAttribute('aria-label', `${cell.textContent}, difference from ${refLabel} ${delta}`); cell.append(makeEl('small', delta));
       });
     }
     status.textContent = reference ? `Comparing with ${refLabel}.` : 'Showing absolute values.';
@@ -127,23 +115,18 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
         return makeEl('strong', `${name} ${difference(pts('folo-' + sz), pts('yolo26' + sz), 2)} ${score.value}`);
       }),
     );
-    const val = (r: Detector) => (column === 2 ? r.scores[y] : r.costs[x]);
+    const val = (r: Detector) => (column === 2 ? r.scores[y] : r.costs[x]), labels = ['Detector', cost.value, score.value];
     rows = plotRows.toSorted((a, b) => (ascending ? 1 : -1) * (column === 0 ? a.model.localeCompare(b.model) : val(a) - val(b)));
-    const labels = ['Detector', cost.value, score.value];
     headers.forEach((h, i) => {
-      h.textContent = labels[i];
-      h.parentElement!.removeAttribute('aria-sort');
+      h.textContent = labels[i]; h.parentElement!.removeAttribute('aria-sort');
       if (i === column) h.parentElement!.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
     });
     body.replaceChildren(...rows.map((r) => {
-      const tr = makeEl('tr'), name = makeEl('th', undefined, { scope: 'row' });
+      const tr = makeEl('tr'), name = makeEl('th', undefined, { scope: 'row' }), btn = makeEl('button', modelLabel(r.model), { type: 'button', title: 'Use this detector as the reference' });
       tr.dataset.model = r.model;
-      const btn = makeEl('button', modelLabel(r.model), { type: 'button', title: 'Use this detector as the reference' });
       btn.addEventListener('click', () => { baseline = baseline === r.model ? undefined : r.model; showDifferences(); });
-      btn.addEventListener('focus', () => highlight(r.model));
-      btn.addEventListener('blur', () => highlight());
-      name.append(btn);
-      tr.append(name, makeEl('td', formatCost(r.costs[x], x)), makeEl('td', r.scores[y].toFixed(2)));
+      btn.addEventListener('focus', () => highlight(r.model)); btn.addEventListener('blur', () => highlight());
+      name.append(btn); tr.append(name, makeEl('td', formatCost(r.costs[x], x)), makeEl('td', r.scores[y].toFixed(2)));
       return tr;
     }));
     showDifferences();
@@ -153,22 +136,12 @@ export function compare(img: HTMLImageElement, offlineUrl?: string) {
 
   for (const p of [score, cost, head, edges]) p.addEventListener('change', update);
   headers.forEach((h, i) => h.addEventListener('click', () => { ascending = column === i ? !ascending : i !== 2; column = i; update(); }));
-  svg.addEventListener('click', (e) => {
-    const model = (e.target as Element).closest<SVGGElement>('[data-model]')?.dataset.model;
-    if (model) [...body.rows].find((r) => r.dataset.model === model)?.querySelector('button')?.click();
-  });
+  svg.addEventListener('click', (e) => { const m = (e.target as Element).closest<SVGGElement>('[data-model]')?.dataset.model; if (m) [...body.rows].find((r) => r.dataset.model === m)?.querySelector('button')?.click(); });
   find('.detector-csv').addEventListener('click', () => downloadCsv(rows, data.metrics));
-  find('.detector-svg').addEventListener('click', () =>
-    saveFile(detectorFigure(card, plotRows, rows, cost.selectedIndex, score.selectedIndex, cost.value, score.value, decoding, baseline), 'image/svg+xml', 'folo-models-v2.svg'));
+  find('.detector-svg').addEventListener('click', () => saveFile(detectorFigure(card, plotRows, rows, cost.selectedIndex, score.selectedIndex, cost.value, score.value, decoding, baseline), 'image/svg+xml', 'folo-models-v2.svg'));
   card.addEventListener('pointerover', (e) => highlight((e.target as Element).closest<HTMLElement>('[data-model]')?.dataset.model));
   card.addEventListener('pointerleave', () => highlight());
   fallback.after(card);
-  try {
-    update();
-    new ResizeObserver(draw).observe(svg);
-    fallback.classList.add('detector-fallback');
-  } catch (error) {
-    card.remove();
-    throw error;
-  }
+  try { update(); new ResizeObserver(draw).observe(svg); fallback.classList.add('detector-fallback'); }
+  catch (error) { card.remove(); throw error; }
 }

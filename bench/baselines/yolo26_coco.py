@@ -7,10 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
 from _common import STAT_NAMES as METRICS, cli, coco_categories_map, sha256_file as sha256  # noqa: E402
 
 
@@ -104,14 +101,12 @@ def evaluate(annotations, path):
     from pycocotools.coco import COCO
     from pycocotools.cocoeval import COCOeval
 
-    truth = COCO(str(annotations))
-    predictions = truth.loadRes(str(path))
+    truth = COCO(str(annotations)); predictions = truth.loadRes(str(path))
     if len(truth.imgs) != 5000 or any(len(items) > 300 for items in predictions.imgToAnns.values()):
         raise ValueError("Expected all 5,000 COCO images and at most 300 detections per image")
     scores = COCOeval(truth, predictions, "bbox")
     scores.evaluate(); scores.accumulate(); scores.summarize()
-    return dict(inst_sha256=sha256(annotations), python=platform.python_version(), numpy=np.__version__,
-                **dict(zip(METRICS, scores.stats * 100, strict=True)))
+    return dict(inst_sha256=sha256(annotations), python=platform.python_version(), numpy=np.__version__, **dict(zip(METRICS, scores.stats * 100, strict=True)))
 
 
 def main():

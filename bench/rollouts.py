@@ -5,15 +5,12 @@ Pool only sources from the same experiment, e.g. several clips of the same horiz
 resolution, model and solver settings.
 """
 
-import argparse, csv, sys
+import csv, sys
 from pathlib import Path
 import numpy as np
 
-_HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-
-from _common import read_text_auto  # noqa: E402
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parent),) if p not in sys.path]
+from _common import cli, read_text_auto  # noqa: E402
 
 
 def read(path):
@@ -77,4 +74,4 @@ def report(paths):
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__); p.add_argument("csv", nargs="+", type=Path); report(p.parse_args().csv)
+    report(cli((("csv", {"nargs": "+", "type": Path}),), __doc__).csv)

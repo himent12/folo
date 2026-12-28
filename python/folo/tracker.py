@@ -19,11 +19,8 @@ DetectionInput = Union[DetectionBox, Tuple[float, float, float, float, float, in
 def _native_detection(x1: Any, y1: Any, x2: Any, y2: Any, score: Any, cid: Any) -> CFoloDetection:
     if not _is_strict_int(cid) or cid < 0 or cid > _MAX_U32:
         raise _invalid_config(f"detection class_id must be an integer in 0..={_MAX_U32}, got {cid!r}")
-    try:
-        coords = float(x1), float(y1), float(x2), float(y2), float(score)
-    except (TypeError, ValueError) as exc:
-        raise _invalid_config(f"detection coordinates and score must be numeric: {exc}") from exc
-    return CFoloDetection(*coords, cid)
+    try: return CFoloDetection(float(x1), float(y1), float(x2), float(y2), float(score), cid)
+    except (TypeError, ValueError) as exc: raise _invalid_config(f"detection coordinates and score must be numeric: {exc}") from exc
 
 
 def _coerce_detection(item: Any, names: Dict[int, str]) -> CFoloDetection:
@@ -31,24 +28,21 @@ def _coerce_detection(item: Any, names: Dict[int, str]) -> CFoloDetection:
         det, name = _native_detection(item.x1, item.y1, item.x2, item.y2, item.conf, item.class_id), item.class_name
     elif isinstance(item, Mapping):
         try:
-            det = _native_detection(
-                item["x1"], item["y1"], item["x2"], item["y2"],
-                item["score"] if "score" in item else item["conf"],
-                item["class_id"] if "class_id" in item else item["class"],
-            )
-        except (KeyError, TypeError) as exc:
-            raise _invalid_config(f"invalid detection mapping: {exc}") from exc
+            det = _native_detection(item["x1"], item["y1"], item["x2"], item["y2"],
+                                    item["score"] if "score" in item else item["conf"],
+                                    item["class_id"] if "class_id" in item else item["class"])
+        except (KeyError, TypeError) as exc: raise _invalid_config(f"invalid detection mapping: {exc}") from exc
         name = str(item.get("class_name") or item.get("name") or "")
-    elif isinstance(item, (tuple, list)) and len(item) == 6:
-        return _native_detection(*item)
-    else:
-        raise _invalid_config(
-            f"unsupported detection entry {type(item).__name__!r}; expected DetectionBox, "
-            "(x1, y1, x2, y2, score, class_id) tuple, or dict"
-        )
-    if name:
-        names[det.class_id] = name
+    elif isinstance(item, (tuple, list)) and len(item) == 6: return _native_detection(*item)
+    else: raise _invalid_config(f"unsupported detection entry {type(item).__name__!r}; expected DetectionBox, (x1, y1, x2, y2, score, class_id) tuple, or dict")
+    if name: names[det.class_id] = name
     return det
+
+
+_TRACKER_KEYS = (
+    "high_thresh", "low_thresh", "new_track_thresh", "match_iou",
+    "second_match_iou", "tentative_match_iou", "track_buffer", "min_hits", "class_aware",
+)
 
 
 class Tracker(_NativeHandle):
@@ -61,14 +55,10 @@ class Tracker(_NativeHandle):
         track_buffer: Optional[int] = None, min_hits: Optional[int] = None,
         class_aware: Optional[bool] = None, lib: Optional[PathLike] = None,
     ) -> None:
+        opts = _options(**{k: locals()[k] for k in _TRACKER_KEYS})
         native = get_lib(lib)
         super().__init__(native, "Tracker", native.folo_tracker_free)
         self._known_names: Dict[int, str] = {}
-        opts = _options(
-            high_thresh=high_thresh, low_thresh=low_thresh, new_track_thresh=new_track_thresh,
-            match_iou=match_iou, second_match_iou=second_match_iou, tentative_match_iou=tentative_match_iou,
-            track_buffer=track_buffer, min_hits=min_hits, class_aware=class_aware,
-        )
         self._open(self._lib.folo_tracker_new, encode_options_json(opts))
 
     def update(
@@ -94,31 +84,16 @@ class Tracker(_NativeHandle):
                 tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
                 parsed: Dict[str, Any] = json.loads(tl.json.decode("utf-8")) if tl.json else {}
                 boxes = tuple(
-                    DetectionBox(
-                        t.x1, t.y1, t.x2, t.y2, t.score, t.class_id,
-                        self._resolve_class_name(t.class_id, class_names),
-                        track_id=t.track_id, age=t.age, hits=t.hits,
-                    )
-                    for i in range(tl.count)
-                    for t in (tl.tracks[i],)
+                    DetectionBox(t.x1, t.y1, t.x2, t.y2, t.score, t.class_id, self._resolve_class_name(t.class_id, class_names), track_id=t.track_id, age=t.age, hits=t.hits)
+                    for i in range(tl.count) for t in (tl.tracks[i],)
                 )
-                return TrackResult(
-                    frame_id=tl.frame_id, active_count=int(parsed.get("active_count", tl.count)),
-                    lost_count=int(parsed.get("lost_count", 0)), tracks=boxes, raw_json=parsed,
-                )
+                return TrackResult(tl.frame_id, int(parsed.get("active_count", tl.count)), int(parsed.get("lost_count", 0)), boxes, parsed)
             finally:
-                if tracks_ptr:
-                    self._lib.folo_track_list_free(tracks_ptr)
+                if tracks_ptr: self._lib.folo_track_list_free(tracks_ptr)
 
-    def _resolve_class_name(
-        self, class_id: int, class_names: Optional[Union[Sequence[str], Mapping[int, str]]],
-    ) -> str:
-        if class_names is not None:
-            if isinstance(class_names, Mapping):
-                if class_id in class_names:
-                    return str(class_names[class_id])
-            elif 0 <= class_id < len(class_names):
-                return str(class_names[class_id])
+    def _resolve_class_name(self, class_id: int, class_names: Optional[Union[Sequence[str], Mapping[int, str]]]) -> str:
+        if isinstance(class_names, Mapping) and class_id in class_names: return str(class_names[class_id])
+        if class_names is not None and not isinstance(class_names, Mapping) and 0 <= class_id < len(class_names): return str(class_names[class_id])
         return self._known_names.get(class_id, "")
 
     def reset(self) -> None:

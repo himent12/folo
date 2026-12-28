@@ -30,17 +30,14 @@ function matchQuality(hay: string, needle: string): 0 | 1 | 2 | 3 {
   for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1)) {
     const start = isWordStart(hay, i);
     if (start && isWordEnd(hay, i + needle.length)) return 3;
-    if (start) best = 2; else if (!best) best = 1;
+    best = start ? 2 : best || 1;
   }
   return best;
 }
 
 function findBestHit(hay: string, needle: string): number {
   let fallback = -1;
-  for (let i = needle ? hay.indexOf(needle) : -1; i >= 0; i = hay.indexOf(needle, i + 1)) {
-    if (isWordStart(hay, i)) return i;
-    if (fallback < 0) fallback = i;
-  }
+  for (let i = needle ? hay.indexOf(needle) : -1; i >= 0; i = hay.indexOf(needle, i + 1)) { if (isWordStart(hay, i)) return i; if (fallback < 0) fallback = i; }
   return fallback;
 }
 

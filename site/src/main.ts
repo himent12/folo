@@ -12,8 +12,7 @@ const $$ = <T extends Element>(sel: string, from: ParentNode = document) => [...
 const noMod = (e: KeyboardEvent | MouseEvent) => !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
 const setFlag = (node: HTMLElement, key: string, on: boolean) => { if (on) node.dataset[key] = ''; else delete node.dataset[key]; };
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, attrs: Record<string, string> = {}) => {
-  const node = document.createElement(tag);
-  node.className = cls;
+  const node = document.createElement(tag); node.className = cls;
   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
   return node;
 };
@@ -31,13 +30,11 @@ const TOAST_SVG = {
 };
 const clearToast = () => { clearTimeout(toastHideTimer); clearTimeout(toastRemoveTimer); cancelAnimationFrame(toastShowRaf); };
 const announce = (msg: string) => { cancelAnimationFrame(announceRaf); live.textContent = ''; announceRaf = requestAnimationFrame(() => { live.textContent = msg; }); };
-
-function hideToast() {
+const hideToast = () => {
   clearToast(); delete toast.dataset.open;
   if (reducedMotion.matches) toast.hidden = true;
   else toastRemoveTimer = window.setTimeout(() => { if (!('open' in toast.dataset)) toast.hidden = true; }, 180);
-}
-
+};
 function showToast(msg: string, state: 'ok' | 'error' = 'ok', duration = state === 'ok' ? 2000 : 2800) {
   clearToast(); toast.dataset.state = state; toastIcon.innerHTML = TOAST_SVG[state]; toastMsg.textContent = msg; toast.hidden = false;
   if (reducedMotion.matches || 'open' in toast.dataset) toast.dataset.open = '';
@@ -55,14 +52,13 @@ const nextThemePref = (pref: ThemePref, sys: 'light' | 'dark'): ThemePref => {
   const order: readonly ThemePref[] = sys === 'dark' ? ['system', 'light', 'dark'] : ['system', 'dark', 'light'];
   return order[(order.indexOf(pref) + 1) % 3];
 };
-
-function syncTheme() {
+const syncTheme = () => {
   const pref = themePref(), sys = systemTheme(), next = nextThemePref(pref, sys);
   const label = `Theme: ${pref === 'system' ? `System (${sys})` : pref === 'light' ? 'Light' : 'Dark'}. Switch to ${next} theme`;
   themeBtn?.setAttribute('aria-label', label); themeBtn?.setAttribute('title', label);
   const bg = themeColorMeta && getComputedStyle(docEl).getPropertyValue('--bg-panel').trim();
   if (bg) themeColorMeta.content = bg;
-}
+};
 themeBtn?.addEventListener('click', () => {
   const sys = systemTheme(), next = nextThemePref(themePref(), sys);
   if (next === 'system') delete docEl.dataset.theme; else docEl.dataset.theme = next;
@@ -79,11 +75,7 @@ syncTheme();
 
 // Leave the source picture visible if the optional comparison cannot load.
 const comparison = $<HTMLImageElement>('img[data-detectors]');
-if (comparison) {
-  import('./detectors.ts').then(({ compare }) => compare(comparison, import.meta.env.PROD ? root + 'folo-detectors.html' : undefined)).catch(error => {
-    console.warn('Displaying the static benchmark chart.', error);
-  });
-}
+if (comparison) import('./detectors.ts').then(({ compare }) => compare(comparison, import.meta.env.PROD ? root + 'folo-detectors.html' : undefined)).catch((e) => console.warn('Displaying the static benchmark chart.', e));
 
 // Mobile navigation drawer.
 const navBtn = $<HTMLButtonElement>('.nav-toggle'), scrim = $<HTMLElement>('.scrim'), sidebar = $<HTMLElement>('#sidebar');
@@ -131,41 +123,39 @@ function renderHits(query: string) {
     : `No results for “${query.trim()}”.`;
 }
 
+const setSearchFlags = (loading: boolean, error: boolean) => {
+  if (dialog) { setFlag(dialog, 'loading', loading); setFlag(dialog, 'error', error); }
+  if (loading) results?.setAttribute('aria-busy', 'true'); else results?.removeAttribute('aria-busy');
+  if (retryBtn) { if (!error && document.activeElement === retryBtn && dialog?.open) input?.focus(); retryBtn.hidden = !error; }
+};
+
 async function runSearch(fromRetry = false) {
   if (!input || !status || !results || (indexError && !fromRetry)) return;
   const seq = ++searchSeq;
   if (!isIndexLoaded()) {
-    indexError = false;
-    if (dialog) { setFlag(dialog, 'error', false); setFlag(dialog, 'loading', true); }
-    results.setAttribute('aria-busy', 'true');
-    if (retryBtn) { if (document.activeElement === retryBtn && dialog?.open) input.focus(); retryBtn.hidden = true; }
+    indexError = false; setSearchFlags(true, false);
     if (status.textContent !== 'Loading search index…') status.textContent = 'Loading search index…';
   }
   try {
     const all = await loadIndex(root, fromRetry);
     if (seq !== searchSeq) return;
-    indexError = false;
-    if (dialog) { setFlag(dialog, 'loading', false); setFlag(dialog, 'error', false); }
-    results.removeAttribute('aria-busy');
-    if (retryBtn) retryBtn.hidden = true;
+    indexError = false; setSearchFlags(false, false);
     hits = search(all, input.value, root); active = hits.length ? 0 : -1;
     renderHits(input.value);
   } catch {
     if (seq !== searchSeq) return;
     indexError = true; hits = []; active = -1;
-    results.innerHTML = ''; results.scrollTop = 0; results.removeAttribute('aria-busy');
+    results.innerHTML = ''; results.scrollTop = 0; setSearchFlags(false, true);
     input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant');
-    if (dialog) { setFlag(dialog, 'loading', false); setFlag(dialog, 'error', true); }
     status.textContent = 'Search is unavailable: the index did not load.';
-    if (retryBtn) retryBtn.hidden = false;
   }
 }
 
-function openSearch() {
+const openSearch = () => {
   if (!dialog || !input) return;
   if (!dialog.open) { setNav(false, true); indexError = false; dialog.showModal(); void runSearch(); }
   input.focus(); input.select();
-}
+};
 
 function setActive(next: number, scroll: boolean) {
   if (!hits.length || !input || !results) return;
@@ -185,8 +175,7 @@ input?.addEventListener('input', () => void runSearch());
 input?.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
   if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && noMod(e) && hits.length) {
-    e.preventDefault();
-    const by = e.key === 'ArrowDown' ? 1 : -1;
+    e.preventDefault(); const by = e.key === 'ArrowDown' ? 1 : -1;
     setActive(active < 0 ? (by > 0 ? 0 : hits.length - 1) : (active + by + hits.length) % hits.length, true);
   } else if ((e.key === 'Home' || e.key === 'End') && noMod(e) && hits.length) { e.preventDefault(); setActive(e.key === 'Home' ? 0 : hits.length - 1, true); }
   else if (e.key === 'Enter' && hits[active]) { e.preventDefault(); dialog?.close(); location.href = hits[active].href; }
@@ -213,9 +202,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !toast.hidden) hideToast();
   if (e.defaultPrevented || e.isComposing) return;
-  const isModK = e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey;
-  const isSlash = e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !isTypingTarget(e.target);
-  if (isModK || isSlash) { e.preventDefault(); openSearch(); }
+  if ((e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) || (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !isTypingTarget(e.target))) { e.preventDefault(); openSearch(); }
 });
 if (/Mac|iPhone|iPad/.test(navigator.platform)) { const kbd = $('.search-trigger .kbd'); if (kbd) kbd.textContent = '⌘K'; }
 
@@ -282,33 +269,27 @@ document.addEventListener('click', (e) => {
     return;
   }
   const anchor = e.button === 0 && noMod(e) ? target?.closest<HTMLAnchorElement>('a.h-anchor') : null;
-  if (anchor) {
-    void runCopy(anchor, anchor.href, (ok, latest) => {
-      if (latest) { showToast(ok ? 'Link copied' : 'Could not copy link', ok ? 'ok' : 'error'); announce(ok ? 'Link copied to the clipboard' : 'Could not copy link'); }
-    });
-  }
+  if (anchor) void runCopy(anchor, anchor.href, (ok, latest) => {
+    if (latest) { showToast(ok ? 'Link copied' : 'Could not copy link', ok ? 'ok' : 'error'); announce(ok ? 'Link copied to the clipboard' : 'Could not copy link'); }
+  });
 });
 
 // Scrollable tables and code blocks: keyboard access, ARIA labels, and edge cues.
 const watchedTables = new WeakSet<HTMLElement>();
-function syncTableScrollCue(node: HTMLElement) {
+const syncTableScrollCue = (node: HTMLElement) => {
   const host = node.parentElement?.classList.contains('table-frame') ? node.parentElement : node, max = node.scrollWidth - node.clientWidth;
-  setFlag(host, 'scrollLeft', max > 1 && node.scrollLeft > 1);
-  setFlag(host, 'scrollRight', max > 1 && node.scrollLeft < max - 1);
-}
-
+  setFlag(host, 'scrollLeft', max > 1 && node.scrollLeft > 1); setFlag(host, 'scrollRight', max > 1 && node.scrollLeft < max - 1);
+};
 function markScrollers() {
   for (const node of $$<HTMLElement>('.table-wrap, .shiki')) {
     const isTable = node.classList.contains('table-wrap');
     if (isTable && !watchedTables.has(node)) { watchedTables.add(node); node.addEventListener('scroll', () => syncTableScrollCue(node), { passive: true }); }
     if (node.scrollWidth > node.clientWidth + 1) {
-      node.tabIndex = 0;
-      if (isTable) { node.setAttribute('role', 'region'); node.setAttribute('aria-label', 'Table (scrolls sideways)'); }
+      node.tabIndex = 0; if (isTable) { node.setAttribute('role', 'region'); node.setAttribute('aria-label', 'Table (scrolls sideways)'); }
     } else { node.removeAttribute('tabindex'); node.removeAttribute('role'); node.removeAttribute('aria-label'); }
     if (isTable) syncTableScrollCue(node);
   }
 }
-markScrollers();
-let resizeTimer = 0;
+markScrollers(); let resizeTimer = 0;
 addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = window.setTimeout(markScrollers, 150); });
 document.fonts?.ready.then(markScrollers);

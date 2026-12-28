@@ -12,12 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
 from .errors import (
-    FoloAbiMismatchError,
-    FoloLibraryNotFoundError,
-    FoloStatus,
-    _invalid_config,
-    _status_error,
-    error_for_status,
+    FoloAbiMismatchError, FoloLibraryNotFoundError, FoloStatus, _invalid_config, _status_error, error_for_status,
 )
 
 EXPECTED_ABI_VERSION = 1
@@ -88,18 +83,25 @@ def _platform_lib_name() -> str:
     return {"win32": "folo_ffi.dll", "darwin": "libfolo_ffi.dylib"}.get(sys.platform, "libfolo_ffi.so")
 
 
+def _decode_fspath(path: Any, *, name: str, status: FoloStatus = FoloStatus.INVALID_UTF8, prefix: str = "") -> str:
+    if not isinstance(path, (str, os.PathLike)):
+        raise _invalid_config(f"{name} must be a str or PathLike, got {type(path).__name__}")
+    raw = os.fspath(path)
+    if isinstance(raw, bytes):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _status_error(status, f"{prefix or name} bytes are not valid UTF-8: {exc}") from exc
+    return raw
+
+
 def encode_cstr(value: Optional[str], *, name: str = "string") -> Optional[bytes]:
     """Encodes a Python string to UTF-8 ``bytes``, rejecting interior NUL bytes."""
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise _invalid_config(f"{name} must be a str, got {type(value).__name__}")
-    if "\x00" in value:
-        raise _invalid_config(f"{name} must not contain NUL bytes")
-    try:
-        return value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise _status_error(FoloStatus.INVALID_UTF8, f"{name} is not valid UTF-8: {exc}") from exc
+    if value is None: return None
+    if not isinstance(value, str): raise _invalid_config(f"{name} must be a str, got {type(value).__name__}")
+    if "\x00" in value: raise _invalid_config(f"{name} must not contain NUL bytes")
+    try: return value.encode("utf-8")
+    except UnicodeEncodeError as exc: raise _status_error(FoloStatus.INVALID_UTF8, f"{name} is not valid UTF-8: {exc}") from exc
 
 
 def _options(**values: Any) -> Dict[str, Any]:
@@ -112,22 +114,17 @@ _OPTIONS_ENCODER = json.JSONEncoder(allow_nan=False)
 
 def encode_options_json(options: Optional[Dict[str, Any]]) -> Optional[bytes]:
     """Serializes an options dictionary to UTF-8 JSON ``bytes`` (or ``None`` if empty)."""
-    if not options:
-        return None
-    try:
-        text = _OPTIONS_ENCODER.encode(options)
-    except (TypeError, ValueError) as exc:
-        raise _invalid_config(f"options cannot be serialized to JSON: {exc}") from exc
+    if not options: return None
+    try: text = _OPTIONS_ENCODER.encode(options)
+    except (TypeError, ValueError) as exc: raise _invalid_config(f"options cannot be serialized to JSON: {exc}") from exc
     return encode_cstr(text, name="options_json")
 
 
 def _candidate_paths() -> List[Path]:
     """Returns ordered candidate filesystem paths for the ``folo_ffi`` shared library."""
-    lib_name = _platform_lib_name()
-    pkg_dir = Path(__file__).resolve().parent
+    lib_name, pkg_dir = _platform_lib_name(), Path(__file__).resolve().parent
     candidates = [pkg_dir / "_libs" / lib_name, pkg_dir / lib_name]
-    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    if cargo_target:
+    if cargo_target := os.environ.get("CARGO_TARGET_DIR", "").strip():
         candidates.extend(Path(cargo_target) / p / lib_name for p in ("release", "fast", "debug"))
     # Never search Path.cwd() ancestors, so an installed package cannot load untrusted native code from CWD.
     for parent in (pkg_dir, *pkg_dir.parents):
@@ -140,10 +137,10 @@ def _candidate_paths() -> List[Path]:
 def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Optional[Path]]:
     """Resolves the path (or system name) of the ``folo_ffi`` shared library."""
     lib_name = _platform_lib_name()
-    if lib_path is not None:
-        location, reason = os.fspath(lib_path), "specified FOLO shared library does not exist"
-    else:
-        location, reason = os.environ.get("FOLO_LIB", "").strip(), "FOLO_LIB points to a missing library"
+    location, reason = (
+        (os.fspath(lib_path), "specified FOLO shared library does not exist") if lib_path is not None
+        else (os.environ.get("FOLO_LIB", "").strip(), "FOLO_LIB points to a missing library")
+    )
     if lib_path is not None or location:
         raw = Path(location)
         target = raw / lib_name if raw.is_dir() else raw
@@ -151,20 +148,16 @@ def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Opti
             raise FoloLibraryNotFoundError(f"{reason}: {target}")
         resolved = target.resolve()
         return str(resolved), resolved
-
     searched = _candidate_paths()
     for cand in searched:
         if cand.is_file():
             resolved = cand.resolve()
             return str(resolved), resolved
-
     if sys_found := ctypes.util.find_library("folo_ffi"):
         return sys_found, None
-
-    searched_str = ", ".join(str(p) for p in searched[:8])
     raise FoloLibraryNotFoundError(
         f"could not locate {lib_name}. Build it with `cargo build --release -p folo-ffi` "
-        f"or set FOLO_LIB=/path/to/{lib_name}. Searched: {searched_str}"
+        f"or set FOLO_LIB=/path/to/{lib_name}. Searched: {', '.join(str(p) for p in searched[:8])}"
     )
 
 
@@ -173,13 +166,10 @@ class FoloLib:
 
     def __init__(self, path: str) -> None:
         self.path: str = path
-        try:
-            self._cdll = ctypes.CDLL(path)
-        except OSError as exc:
-            raise FoloLibraryNotFoundError(f"failed to load {path}: {exc}") from exc
+        try: self._cdll = ctypes.CDLL(path)
+        except OSError as exc: raise FoloLibraryNotFoundError(f"failed to load {path}: {exc}") from exc
         self._bind_symbols()
-        abi = int(self.folo_abi_version())
-        if abi != EXPECTED_ABI_VERSION:
+        if (abi := int(self.folo_abi_version())) != EXPECTED_ABI_VERSION:
             raise FoloAbiMismatchError(
                 f"folo_ffi ABI version mismatch: Python SDK expects {EXPECTED_ABI_VERSION}, but {path} reports {abi}"
             )
@@ -192,79 +182,54 @@ class FoloLib:
         )
         pp_pred, pp_batch, pp_trk = ctypes.POINTER(p_pred), ctypes.POINTER(p_batch), ctypes.POINTER(p_trk)
         specs = (
-            ("folo_abi_version", [], u32),
-            ("folo_version", [], cp),
-            ("folo_last_error", [], cp),
-            ("folo_last_error_code", [], cp),
-            ("folo_clear_error", [], None),
-            ("folo_string_free", [vp], None),
-            ("folo_devices_json", [p_vp], i32),
-            ("folo_detector_load", [cp, cp, p_vp], i32),
-            ("folo_detector_info_json", [vp, p_vp], i32),
-            ("folo_detector_free", [vp], None),
+            ("folo_abi_version", [], u32), ("folo_version", [], cp),
+            ("folo_last_error", [], cp), ("folo_last_error_code", [], cp),
+            ("folo_clear_error", [], None), ("folo_string_free", [vp], None),
+            ("folo_devices_json", [p_vp], i32), ("folo_detector_load", [cp, cp, p_vp], i32),
+            ("folo_detector_info_json", [vp, p_vp], i32), ("folo_detector_free", [vp], None),
             ("folo_detector_predict_file", [vp, cp, cp, pp_pred], i32),
             ("folo_detector_predict_rgb", [vp, vp, sz, u32, u32, cp, pp_pred], i32),
             ("folo_detector_predict_rgba", [vp, vp, sz, u32, u32, cp, pp_pred], i32),
             ("folo_detector_predict_image", [vp, p_img, cp, pp_pred], i32),
             ("folo_detector_predict_batch_files", [vp, ctypes.POINTER(cp), sz, cp, pp_batch], i32),
             ("folo_detector_predict_batch_rgb", [vp, p_img, sz, cp, pp_batch], i32),
-            ("folo_prediction_free", [p_pred], None),
-            ("folo_batch_prediction_free", [p_batch], None),
+            ("folo_prediction_free", [p_pred], None), ("folo_batch_prediction_free", [p_batch], None),
             ("folo_detector_profile_file", [vp, cp, cp, p_vp], i32),
             ("folo_detector_profile_rgb", [vp, vp, sz, u32, u32, cp, p_vp], i32),
-            ("folo_tracker_new", [cp, p_vp], i32),
-            ("folo_tracker_update", [vp, p_det, sz, pp_trk], i32),
-            ("folo_tracker_reset", [vp], i32),
-            ("folo_tracker_free", [vp], None),
-            ("folo_track_list_free", [p_trk], None),
-            ("folo_export", [cp, cp, cp, cp, p_vp], i32),
+            ("folo_tracker_new", [cp, p_vp], i32), ("folo_tracker_update", [vp, p_det, sz, pp_trk], i32),
+            ("folo_tracker_reset", [vp], i32), ("folo_tracker_free", [vp], None),
+            ("folo_track_list_free", [p_trk], None), ("folo_export", [cp, cp, cp, cp, p_vp], i32),
         )
         for name, argtypes, restype in specs:
-            try:
-                fn = getattr(self._cdll, name)
+            try: fn = getattr(self._cdll, name)
             except AttributeError as exc:
-                raise FoloLibraryNotFoundError(
-                    f"loaded library {self.path} is missing required symbol `{name}`"
-                ) from exc
+                raise FoloLibraryNotFoundError(f"loaded library {self.path} is missing required symbol `{name}`") from exc
             fn.argtypes, fn.restype = argtypes, restype
             setattr(self, name, fn)
 
     def check(self, rc: int) -> None:
         """Raises the matching :class:`FoloError` subclass if ``rc != FOLO_OK``."""
-        if rc == FoloStatus.OK:
-            return
+        if rc == FoloStatus.OK: return
         raw_msg, raw_code = self.folo_last_error(), self.folo_last_error_code()
-        raise error_for_status(
-            int(rc),
-            raw_msg.decode("utf-8", errors="replace") if raw_msg else None,
-            raw_code.decode("utf-8", errors="replace") if raw_code else None,
-        )
+        raise error_for_status(int(rc), raw_msg.decode("utf-8", errors="replace") if raw_msg else None, raw_code.decode("utf-8", errors="replace") if raw_code else None)
 
     def _checked_result(self, rc: int, ptr: Any, operation: str) -> Any:
         """Borrow a result inside its caller's matching try/finally free."""
         self.check(rc)
-        if not ptr:
-            raise _status_error(FoloStatus.INTERNAL, f"native {operation} returned NULL pointer")
+        if not ptr: raise _status_error(FoloStatus.INTERNAL, f"native {operation} returned NULL pointer")
         return ptr.contents
 
     def _call_json(self, fn: Callable[..., int], *args: Any) -> Dict[str, Any]:
-        out = ctypes.c_void_p()
-        self.check(fn(*args, ctypes.byref(out)))
+        out = ctypes.c_void_p(); self.check(fn(*args, ctypes.byref(out)))
         return self.take_json(out)
 
     def take_json(self, ptr: ctypes.c_void_p) -> Dict[str, Any]:
         """Decodes and frees a heap-allocated UTF-8 JSON string returned by FOLO."""
-        if not ptr.value:
-            raise error_for_status(int(FoloStatus.INTERNAL), "native FOLO call returned NULL JSON")
-        try:
-            raw = ctypes.string_at(ptr.value).decode("utf-8")
-        finally:
-            self.folo_string_free(ptr)
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise error_for_status(
-                int(FoloStatus.INTERNAL), f"expected JSON object from native FOLO, got {type(data).__name__}"
-            )
+        if not ptr.value: raise error_for_status(int(FoloStatus.INTERNAL), "native FOLO call returned NULL JSON")
+        try: raw = ctypes.string_at(ptr.value).decode("utf-8")
+        finally: self.folo_string_free(ptr)
+        if not isinstance(data := json.loads(raw), dict):
+            raise error_for_status(int(FoloStatus.INTERNAL), f"expected JSON object from native FOLO, got {type(data).__name__}")
         return data
 
     def version(self) -> str:
@@ -322,11 +287,7 @@ class _NativeHandle:
             if handle is not None and handle.value:
                 self._free(handle)
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
-
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None: self.close()
     def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
+        try: self.close()
+        except Exception: pass

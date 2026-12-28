@@ -5,19 +5,13 @@ const read = (p) => JSON.parse(readFileSync(new URL(p, import.meta.url), 'utf8')
 const markdown = (p) => readFileSync(new URL('../../' + p, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const tableRow = (...cells) => '| ' + cells.join(' | ') + ' |';
 
-const lines = markdown('docs/BENCHMARKS.md').split('\n');
-export const data = read('./data.json');
-export const cpu = read('../../bench/baselines/results-matched-cpu1.json');
-
+const lines = markdown('docs/BENCHMARKS.md').split('\n'), packed = read('../../bench/baselines/results-blackwell.json'), yolo = read('../../bench/baselines/results-yolo26-coco.json');
+export const data = read('./data.json'), cpu = read('../../bench/baselines/results-matched-cpu1.json');
 const { rows, metrics } = data.detectors;
-const packed = read('../../bench/baselines/results-blackwell.json');
-const yolo = read('../../bench/baselines/results-yolo26-coco.json');
-equal([yolo.dataset, yolo.images, yolo.imgsz, yolo.conf, yolo.max_det], ['COCO val2017', 5000, 640, 0.001, 300]);
-equal([yolo.rect, yolo.augment, yolo.iou], [false, false, 0.7]);
-equal([yolo.precision, yolo.cuda_tf32], ['FP32', false], 'YOLO26 accuracy precision');
+equal([yolo.dataset, yolo.images, yolo.imgsz, yolo.conf, yolo.max_det, yolo.rect, yolo.augment, yolo.iou, yolo.precision, yolo.cuda_tf32],
+  ['COCO val2017', 5000, 640, 0.001, 300, false, false, 0.7, 'FP32', false], 'YOLO26 accuracy config');
 const points = (stats, factor, area) => [stats.AP, stats.AP50, stats.AP75, ...area.map((k) => stats['AP_' + k]), stats.AR100].map((v) => Number((v * factor).toFixed(2)));
-equal(metrics, ['AP', 'AP50', 'AP75', 'AP small', 'AP medium', 'AP large', 'AR100']);
-equal(rows.map((r) => r.model), ['folo-n', 'yolo26n', 'folo-s', 'yolo26s']);
+equal([metrics, rows.map((r) => r.model)], [['AP', 'AP50', 'AP75', 'AP small', 'AP medium', 'AP large', 'AR100'], ['folo-n', 'yolo26n', 'folo-s', 'yolo26s']]);
 for (const row of rows) {
   const { model, bytes, params, gflops } = row, start = '| `' + model + '` ', folo = model.startsWith('folo-');
   ok([bytes, params, gflops].every((n) => Number.isFinite(n) && n > 0), `${model}: invalid cost`);
@@ -37,22 +31,18 @@ for (const row of rows) {
     }
     equal(scores.length, metrics.length);
     ok(scores.every((v) => Number.isFinite(v) && v >= 0 && v <= 100), `${model}: invalid scores`);
-    const line = reference.find((l) => l.startsWith(start + label + ' |'));
-    ok(line?.endsWith(tableRow(bytes.toLocaleString('en-US'), params.toLocaleString('en-US'), ...scores.map((v) => v.toFixed(2)))), `${key}: scores or sizes differ from docs/BENCHMARKS.md`);
+    ok(reference.find((l) => l.startsWith(start + label + ' |'))?.endsWith(tableRow(bytes.toLocaleString('en-US'), params.toLocaleString('en-US'), ...scores.map((v) => v.toFixed(2)))), `${key}: scores or sizes differ from docs/BENCHMARKS.md`);
   }
 }
 
-const foloRows = rows.filter((r) => r.edges), campaign = markdown('docs/notes/coco-superkd-campaign.md').split('\n');
+const foloRows = rows.filter((r) => r.edges), campaign = markdown('docs/notes/coco-superkd-campaign.md').split('\n'), world = markdown('docs/WORLD.md').split('\n');
 for (const { model, previous } of foloRows)
   equal(campaign.find((l) => l.startsWith('| `' + model + '` (published) |'))?.split('|')[6].trim(), previous.toFixed(2), model + ': previous release AP');
-
-const world = markdown('docs/WORLD.md').split('\n');
 for (const row of data.world_rollout.rows)
   for (const [i, precision] of ['FP16', 'FP32'].entries()) {
     const name = `${precision} ${row.steps}-step ${row.label}`;
     ok(world.find((l) => l.startsWith('| ' + name + ' |'))?.endsWith(tableRow(`**${row.ms[i].toFixed(3)}**`, row.fps[i].toFixed(1))), `${name}: check docs/WORLD.md`);
   }
-
 const omni = markdown('docs/OMNI.md').split('#### Axis 3 — Anticipatory future detection').slice(1);
 equal(data.omni_forecast.horizons, [1, 2, 4, 8, 16]);
 for (const [i, series] of data.omni_forecast.series.entries())
@@ -111,17 +101,15 @@ for (const row of foloRows) {
   }
 }
 
-equal([cpu.device, cpu.precision, cpu.rayon_threads, cpu.torch_threads], ['cpu', 'FP32', 1, 1]);
-equal([cpu.imgsz, cpu.batch, cpu.conf, cpu.max_det, cpu.rect], [640, 1, 0.25, 300, false]);
+equal([cpu.device, cpu.precision, cpu.rayon_threads, cpu.torch_threads, cpu.imgsz, cpu.batch, cpu.conf, cpu.max_det, cpu.rect, cpu.logical_cpus, cpu.cpu_affinity, cpu.monitored_cpus, new Set(cpu.val2017).size],
+  ['cpu', 'FP32', 1, 1, 640, 1, 0.25, 300, false, 28, [14], [14, 15], 64]);
 ok(cpu.cpu.includes('i7-14700KF'));
-equal([cpu.logical_cpus, cpu.cpu_affinity, cpu.monitored_cpus, new Set(cpu.val2017).size], [28, [14], [14, 15], 64]);
 equal(Object.keys(cpu.measurements).sort(), rows.flatMap(({ model, edges }) => (edges ? ['rank', 'edges'] : ['nms', 'e2e']).map((m) => model + '/' + m)).sort());
 for (const [key, row] of Object.entries(cpu.measurements)) {
   const calls = row.round_ns.flat().sort((a, b) => a - b), middle = calls.length / 2;
-  equal(row.round_ns.map((r) => r.length), Array(8).fill(64), key);
-  equal(row.calls, calls.length, key);
+  equal([row.round_ns.map((r) => r.length), row.calls, row.median_ms, row.p90_ms],
+    [Array(8).fill(64), calls.length, (calls[middle - 1] + calls[middle]) / 2 / 1e6, calls[Math.round((calls.length - 1) * 0.9)] / 1e6], key);
   ok(calls.every((ns) => Number.isSafeInteger(ns) && ns > 0), key);
-  equal([row.median_ms, row.p90_ms], [(calls[middle - 1] + calls[middle]) / 2 / 1e6, calls[Math.round((calls.length - 1) * 0.9)] / 1e6], key);
 }
 
 const board = markdown('docs/BENCH.md').split('## Two measured runs')[1].split('**A self-improvement loop.**')[0];

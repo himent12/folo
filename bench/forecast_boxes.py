@@ -4,11 +4,14 @@ Python 3.10+, duckdb, numpy and pycocotools. See docs/OMNI.md for the
 two checkpoints, stride-five video recipe, sequence names and controls.
 """
 
-import argparse, contextlib, io, json, math
+import contextlib, io, json, math, sys
 from pathlib import Path
 import duckdb, numpy as np
-from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path: sys.path.insert(0, _HERE)
+from _common import cli, load_coco_quiet  # noqa: E402
 
 METRICS = ("ap", "ap50", "player_ap", "ball_ap", "player_ap50", "ball_ap50")
 METHODS = ("raw", "age", "fixed", "filter")
@@ -97,11 +100,9 @@ def score(frames, w, conf, methods=METHODS):
         for m in methods: rows[m].extend(dict(image_id=i, **d) for d in predictions(m, j, raw, adjusted, w, h, conf))
 
     def metric(dt):
-        gt = COCO(); gt.dataset = {"images": images, "annotations": labels, "categories": cats, "info": {}}; gt.createIndex()
-        if dt:
-            pred = gt.loadRes(dt)
-        else:
-            pred = COCO(); pred.dataset = {**gt.dataset, "annotations": []}; pred.createIndex()
+        ds = {"images": images, "annotations": labels, "categories": cats, "info": {}}
+        gt = load_coco_quiet(ds)
+        pred = gt.loadRes(dt) if dt else load_coco_quiet({**ds, "annotations": []})
         ev = COCOeval(gt, pred, "bbox")
         ev.params.areaRng, ev.params.areaRngLbl, ev.params.maxDets = [[0, 1e10]], ["all"], [100]
         ev.evaluate(); ev.accumulate()
@@ -112,33 +113,30 @@ def score(frames, w, conf, methods=METHODS):
         gt_count = int(sum(np.count_nonzero(~im["gtIgnore"].astype(bool)) for im in players))
         count = int(sum(np.count_nonzero(~im["dtIgnore"][0]) for im in players))
         tp = int(sum(np.count_nonzero((im["dtMatches"][0] > 0) & ~im["dtIgnore"][0]) for im in players))
-        res.update(player_predictions=count, players=gt_count, player_matches50=tp, player_precision50=tp / count if count else None,
-                   player_recall50=tp / gt_count, player_f1_50=2 * tp / (count + gt_count))
-        return res
+        return {**res, "player_predictions": count, "players": gt_count, "player_matches50": tp,
+                "player_precision50": tp / count if count else None, "player_recall50": tp / gt_count, "player_f1_50": 2 * tp / (count + gt_count)}
 
     with contextlib.redirect_stdout(io.StringIO()):
         return {"frames": len(images), **{m: metric(rows[m]) for m in methods}}
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--annotations", type=Path, required=True)
-    p.add_argument("--width", type=int, choices=(320, 640), required=True)
-    p.add_argument("--horizon", type=int, choices=(6, 24), default=6)
-    p.add_argument("--feedback", action="store_true")
-    p.add_argument("--conf", type=np.float32, default=np.float32(0.001), help="same as OMNI_BOX_CONF in the forecast_boxes replay (default 0.001)")
-    p.add_argument("--clip", nargs=3, action="append", required=True, metavar=("NAME", "RAW_JSONL", "FILTERED_JSONL"))
-    p.add_argument("--breakdown", action="store_true", help="also score each lead and clip")
-    args = p.parse_args()
-    if not np.float32(0.001) <= args.conf <= 1: p.error("--conf must be in [0.001, 1]")
+    args = cli((
+        ("--annotations", {"type": Path, "required": True}), ("--width", {"type": int, "choices": (320, 640), "required": True}),
+        ("--horizon", {"type": int, "choices": (6, 24), "default": 6}), ("--feedback", {"action": "store_true"}),
+        ("--conf", {"type": np.float32, "default": np.float32(0.001), "help": "same as OMNI_BOX_CONF in the forecast_boxes replay (default 0.001)"}),
+        ("--clip", {"nargs": 3, "action": "append", "required": True, "metavar": ("NAME", "RAW_JSONL", "FILTERED_JSONL")}),
+        ("--breakdown", {"action": "store_true", "help": "also score each lead and clip"}),
+    ), __doc__)
+    if not np.float32(0.001) <= args.conf <= 1: raise SystemExit("--conf must be in [0.001, 1]")
     with duckdb.connect(config={"threads": "1"}) as db: clips = load(db, args)
-    start = 2 if args.horizon == 6 else 7
+    start, conf = 2 if args.horizon == 6 else 7, float(args.conf)
     rows = [r for frames in clips.values() for r in frames if r[0] >= start]
-    result = {"pooled": score(rows, args.width, float(args.conf))}
+    result = {"pooled": score(rows, args.width, conf)}
     if args.breakdown:
         detailed = ("raw", "fixed", "filter")
-        result["leads"] = {j: score([r for r in rows if r[0] == j], args.width, float(args.conf), detailed) for j in range(start, args.horizon + 1)}
-        result["clips"] = {name: score([r for r in group if r[0] >= start], args.width, float(args.conf), detailed) for name, group in clips.items()}
+        result["leads"] = {j: score([r for r in rows if r[0] == j], args.width, conf, detailed) for j in range(start, args.horizon + 1)}
+        result["clips"] = {name: score([r for r in group if r[0] >= start], args.width, conf, detailed) for name, group in clips.items()}
     print(json.dumps(result, indent=2, allow_nan=False))
 
 

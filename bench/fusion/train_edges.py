@@ -6,10 +6,7 @@ import argparse, hashlib, json, random, sys, time
 from pathlib import Path
 import numpy as np
 
-_BENCH = str(Path(__file__).resolve().parents[1])
-if _BENCH not in sys.path:
-    sys.path.insert(0, _BENCH)
-
+sys.path[:0] = [p for p in (str(Path(__file__).resolve().parents[1]),) if p not in sys.path]
 from _common import add_args  # noqa: E402
 
 # NumPy also supports a slower CPU-only refit. The published matrices use CUDA.
@@ -117,8 +114,8 @@ def filter_boxes(d, max_area_frac=None, max_box_side=None, imgsz=640.0):
 
 
 def fit(source, outname, steps, seed, batch, H, D, lr, *, stop_step=3600, max_area_frac=None, max_box_side=None, imgsz=640.0):
-    if steps < 1: raise ValueError(f"--steps must be >= 1, got {steps}")
-    if stop_step < 1: raise ValueError(f"--stop-step must be >= 1, got {stop_step}")
+    for name, val, msg in (("--steps", steps, ">= 1"), ("--stop-step", stop_step, ">= 1")):
+        if val < 1: raise ValueError(f"{name} must be {msg}, got {val}")
     if batch < 4 or batch % 4 != 0: raise ValueError(f"--batch must be a multiple of 4 >= 4, got {batch}")
     start, d = time.monotonic(), load(source)
     assert d.shape[0] % 4 == 0 and (d[:, 5] >= 0.45).all() and np.all(d[:, 4].reshape(-1, 4) == np.arange(4)[None, :])
@@ -159,13 +156,11 @@ def quantize_model(model):
     for name, arr in (("center", center), ("gain", gain), ("W", W), ("b", b), ("U", U), ("c", c), ("P", P), ("f", f)):
         if not np.isfinite(arr).all(): raise ValueError(f"Non-finite values in `{name}`")
     if not np.all(gain != 0): raise ValueError("`gain` entries must all be non-zero")
-
     def quantize(name, weight):
         s = np.max(np.abs(weight), axis=0) / np.float32(127)
         if s.dtype != np.float32 or not np.isfinite(s).all() or not np.all(s > 0):
             raise ValueError(f"Quantization scale for `{name}` must be finite float32 > 0")
         return np.rint(weight / s).clip(-127, 127).astype(np.int8), s
-
     side, side_scale = quantize("side", W); box, box_scale = quantize("box", U)
     return {"center": center, "gain": gain, "side": side, "side_scale": side_scale, "side_bias": b,
             "box": box, "box_scale": box_scale, "box_bias": c, "out": P[:, 0].astype("<f4"), "offset": f[:1].astype("<f4")}
@@ -183,11 +178,11 @@ def emit(model, output):
         name = key.upper(); assert np.isfinite(x).all()
         if x.ndim == 2:
             assert x.dtype == np.int8
-            lines += ["#[rustfmt::skip]", f"pub(super) static {name}: [[i8; {x.shape[1]}]; {len(x)}] = [", *("    [" + ", ".join(map(str, r)) + "]," for r in x)]
+            decl, body = f"static {name}: [[i8; {x.shape[1]}]; {len(x)}]", ("    [" + ", ".join(map(str, r)) + "]," for r in x)
         else:
             assert x.ndim == 1 and x.dtype == np.float32
-            lines += ["#[rustfmt::skip]", f"pub(super) const {name}: [f32; {len(x)}] = [", *("    " + ", ".join(map(str, x[i : i + 6])) + "," for i in range(0, len(x), 6))]
-        lines += ["];", ""]
+            decl, body = f"const {name}: [f32; {len(x)}]", ("    " + ", ".join(map(str, x[i : i + 6])) + "," for i in range(0, len(x), 6))
+        lines += ["#[rustfmt::skip]", f"pub(super) {decl} = [", *body, "];", ""]
     _write_table(output, "\n".join(lines).encode(), q, "source bytes")
 
 

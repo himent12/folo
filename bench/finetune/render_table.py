@@ -15,14 +15,12 @@ BEGIN, END = "<!-- finetune:begin -->", "<!-- finetune:end -->"
 
 
 def cell(stat: dict | None, want: int) -> str:
-    if not stat:
-        return "not run"
+    if not stat: return "not run"
     s = f"{stat['mean']:.3f}" if stat["n"] == 1 else f"{stat['mean']:.3f} ({stat['min']:.3f}–{stat['max']:.3f})"
     return s + (f", {stat['n']} of {want} seeds" if stat["n"] < want else "")
 
 
-def minutes(stat: dict | None) -> str:
-    return "" if not stat else f"{stat['mean'] / 60:.1f}"
+def minutes(stat: dict | None) -> str: return "" if not stat else f"{stat['mean'] / 60:.1f}"
 
 
 def render(results: list[dict], metas: list[dict], epochs: int, seeds: int) -> tuple[str, dict]:
@@ -72,8 +70,7 @@ def results_table(groups: dict, names: list[str], fm: str, um: str, seeds: int, 
     return lines + [""]
 
 
-def update(doc: Path, text: str) -> None:
-    replace_between_markers(doc, BEGIN, END, text)
+def update(doc: Path, text: str) -> None: replace_between_markers(doc, BEGIN, END, text)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,13 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     ), "Render the fine-tuning tables", argv)
     metas = json.loads(args.datasets_meta.read_text()) if args.datasets_meta.is_file() else []
     text, summary = render(common.load_results(args.results), metas, args.epochs, args.seeds)
-    if not args.no_summary:
-        common.write_json_atomic(args.results / "summary.json", summary)
-    if args.update:
-        update(args.update, text)
-    else:
-        sys.stdout.reconfigure(encoding="utf-8")
-        print(text)
+    if not args.no_summary: common.write_json_atomic(args.results / "summary.json", summary)
+    if args.update: update(args.update, text)
+    else: sys.stdout.reconfigure(encoding="utf-8"); print(text)
     return 0
 
 

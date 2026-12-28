@@ -40,9 +40,7 @@ def _work(r):
     id_of, by, dn, ds, sidx = _g
     rows, files, res = [], [], {k: [] for k in ("n", "s", "n_sbox", "s_nbox", "n_sscore", "s_nscore")}
     for i in range(*r):
-        a = dn.image(i)
-        b = ds.image(sidx[a.file])
-        files.append(a.file)
+        a = dn.image(i); b = ds.image(sidx[a.file]); files.append(a.file)
         t = np.array(by.get(id_of[a.file], []), dtype=np.float64).reshape(-1, 6)
         tb, tc, ta = t[:, :4].astype(np.float32), t[:, 4].astype(np.int64), t[:, 5]
         (nb, ns, nc), (sb, ss, sc) = postprocess(a, CFG), postprocess(b, CFG)
@@ -66,13 +64,9 @@ def main():
     with ProcessPoolExecutor(10, initializer=_init) as ex:
         for r, rs, f in ex.map(_work, chunks(len(Dump(DN)), 125)):
             rows += r; files += f
-            for k, v in rs.items():
-                res.setdefault(k, []).extend(v)
-    R = np.array(rows, dtype=np.float64)
-    np.save("nvs_rows.npy", R)
-    truth = coco.Truth(GT)
-    for k, v in res.items():
-        print(fmt_ap_line(k, coco.eval_results(truth, files, v).stats, width=9), flush=True)
+            for k, v in rs.items(): res.setdefault(k, []).extend(v)
+    R = np.array(rows, dtype=np.float64); np.save("nvs_rows.npy", R); truth = coco.Truth(GT)
+    for k, v in res.items(): print(fmt_ap_line(k, coco.eval_results(truth, files, v).stats, width=9), flush=True)
     area, hn, hs = R[:, 0], R[:, 2] > 0, R[:, 3] > 0
     for name, m in (("S", area < 32**2), ("M", (area >= 32**2) & (area < 96**2)), ("L", area >= 96**2), ("all", area > 0)):
         b = R[m & hn & hs]

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import unittest
+import os, subprocess, unittest
 from functools import partial
 from pathlib import Path
 from typing import Optional
@@ -83,13 +81,11 @@ class TestSyntheticEndToEnd(unittest.TestCase):
             runs = batch(iter([rgb_a, rgb_b, self._img_b_path, self._img_a_path, rgb_b]), rect=True)
             self.assertEqual([r.width for r in runs], [96, 64, 64, 96, 64])
 
-            for fn in (
+            _helpers.assert_raises_all(self, FoloInvalidConfigError, (
                 lambda: det.predict_batch(str(self._img_a_path)),
                 lambda: det.predict_batch([], preset="turbo"),
                 lambda: det.predict(self._img_a_path, per_class_conf={0: 0.2, "0": 0.9}),
-            ):
-                with self.assertRaises(FoloInvalidConfigError):
-                    fn()
+            ))
             if self._cli_path is not None:
                 boxes = _helpers.cli_boxes(self._cli_path, model, self._img_a_path, "balanced", "--conf", "0.01", "--max-det", "15")
                 _helpers.assert_boxes_match_json(self, res_file.boxes, boxes, label="synth/cli", check_name=False)
@@ -153,10 +149,8 @@ class TestSyntheticEndToEnd(unittest.TestCase):
             for i in range(200):
                 res = det.predict((self._img_a_rgb, 96, 64, 3), preset="fast", conf=0.25, imgsz=64)
                 tracks = trk.update(res)
-                if i % 50 == 49:
-                    trk.reset()
-                self.assertEqual((res.width, res.height), (96, 64))
-                self.assertGreaterEqual(tracks.frame_id, 1)
+                if i % 50 == 49: trk.reset()
+                self.assertTrue((res.width, res.height) == (96, 64) and tracks.frame_id >= 1)
 
 
 if __name__ == "__main__":

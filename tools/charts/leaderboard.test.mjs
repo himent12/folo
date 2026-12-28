@@ -9,22 +9,17 @@ import { leaderboard } from './leaderboard.mjs';
 
 const meta = { name: 'Fasteners', images: 80, fingerprint: '5d49f23c707d' };
 const entry = { status: 'done', score: 76.3, partial: false, map50_95: 0.737, ci95: [0.715, 0.762], stale: false, name: 'Nano' };
-const cli = (rows) => ({ ...meta, leaderboard: rows });
+const cli = (rows, extra = {}) => ({ ...meta, ...extra, leaderboard: rows });
 const svgTexts = (svg) => [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
 
 test('the CLI and Studio agree on eligibility, composite scores and mAP intervals', () => {
   const rows = [
-    { ...entry, score: 99, name: 'Partial result', partial: true },
-    { ...entry, score: 0, name: 'Zero', map50_95: 0, ci95: null },
-    { ...entry, score: 100, stale: true, name: 'Past version' },
-    { ...entry, status: 'running', score: null, name: 'In progress' },
-    entry,
+    { ...entry, score: 99, name: 'Partial result', partial: true }, { ...entry, score: 0, name: 'Zero', map50_95: 0, ci95: null },
+    { ...entry, score: 100, stale: true, name: 'Past version' }, { ...entry, status: 'running', score: null, name: 'In progress' }, entry,
   ];
   const a = leaderboard(cli(rows));
   assert.deepEqual(a, leaderboard({ benchmark: meta, entries: rows.map(({ stale, ...r }) => ({ ...r, earlier_version: stale })) }));
-  assert.equal(a.scope, '3 scores for this version');
-  assert.equal(leaderboard(cli([entry])).scope, '1 score for this version');
-  assert.deepEqual([a.shown, a.eligible, a.total], [3, 3, 5]);
+  assert.deepEqual([a.scope, leaderboard(cli([entry])).scope, a.shown, a.eligible, a.total], ['3 scores for this version', '1 score for this version', 3, 3, 5]);
   assert.match(a.svg, /Nano, score 76.3, mAP 0.737, 95% CI 0.715–0.762.*Zero, score 0.0, mAP 0.000.*Partial result, partial, score 99.0/);
   assert.doesNotMatch(a.svg, /Past version|In progress/);
 });
@@ -35,39 +30,31 @@ test('bound large leaderboards and report coverage in the figure', () => {
     for (const narrow of [true, false]) {
       const { svg, shown } = leaderboard(cli(data), { mode, narrow });
       assert.equal(shown, 12);
-      assert.match(svg, /12 of 17 scores for this version/);
-      assert.match(svg, /model-16, score/);
+      for (const pat of [/12 of 17 scores for this version/, /model-16, score/, narrow ? /width="400"/ : /width="800"/]) assert.match(svg, pat);
       assert.doesNotMatch(svg, /model-4, score/);
-      assert.match(svg, narrow ? /width="400"/ : /width="800"/);
     }
 });
 
 test('round decimal ties like Studio in labels, tooltips and accessible descriptions', () => {
-  const { svg } = leaderboard({ ...cli([{ ...entry, score: 44.15, map50_95: 0.3925, ci95: [0.2865, 0.467] }]), fingerprint: '' });
+  const { svg } = leaderboard(cli([{ ...entry, score: 44.15, map50_95: 0.3925, ci95: [0.2865, 0.467] }], { fingerprint: '' }));
   for (const v of ['44.2', '0.393', '0.287–0.467']) assert.ok(svg.includes('>' + v + '</text>'));
   assert.equal(svg.split('Nano, score 44.2, mAP 0.393, 95% CI 0.287–0.467').length - 1, 2);
   assert.ok(!svg.includes('. . '));
 });
 
 test('names stay text and controls cannot corrupt the XML', () => {
-  const name = 'X</title><script>"&"\u0000\u202e\ud800🚀\udfff' + 'Ω'.repeat(120);
-  const { svg } = leaderboard({ ...cli([{ ...entry, name }]), name });
+  const name = 'X</title><script>"&"\u0000\u202e\ud800🚀\udfff' + 'Ω'.repeat(120), { svg } = leaderboard(cli([{ ...entry, name }], { name }));
   for (const pat of [/X&lt;\/title&gt;&lt;script&gt;&quot;&amp;&quot;/, /\ufffd🚀\ufffd/u, /…/]) assert.match(svg, pat);
   assert.doesNotMatch(svg, /<script|\u0000|\u202e/);
 });
 
 test('bound wide labels without losing the accessible name', () => {
-  for (const letter of ['m', 'W', '🚀']) {
-    const name = letter.repeat(160);
+  for (const letter of ['m', 'W', '🚀'])
     for (const narrow of [true, false]) {
-      const { svg } = leaderboard(cli([{ ...entry, name }]), { mode: 'dark', narrow });
-      assert.ok(svg.includes(name));
-      const labels = svgTexts(svg);
-      assert.ok(labels.some((s) => s.includes('…')));
-      assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 20 : 11))));
+      const name = letter.repeat(160), { svg } = leaderboard(cli([{ ...entry, name }]), { mode: 'dark', narrow }), labels = svgTexts(svg);
+      assert.ok(svg.includes(name) && labels.some((s) => s.includes('…')) && !labels.some((s) => s.includes(letter.repeat(narrow ? 20 : 11))));
       if (letter === '🚀') assert.ok(!labels.some((s) => s.includes(letter.repeat(narrow ? 15 : 8))));
     }
-  }
 });
 
 test('do not strand a one-character suffix on a second line', () => {
@@ -78,8 +65,7 @@ test('do not strand a one-character suffix on a second line', () => {
 test('phone and desktop distinguish variants and keep coverage with each partial score', () => {
   const prefix = 'Industrial surface inspection validation checkpoint · tile-';
   const data = cli([
-    { ...entry, name: prefix + '640', partial: true, images: 12 },
-    { ...entry, name: prefix + '960', partial: true, images: 80 },
+    { ...entry, name: prefix + '640', partial: true, images: 12 }, { ...entry, name: prefix + '960', partial: true, images: 80 },
     { ...entry, name: 'Earlier CLI export', partial: true },
   ]);
   for (const narrow of [true, false]) {
@@ -87,28 +73,24 @@ test('phone and desktop distinguish variants and keep coverage with each partial
     assert.equal(rows.length, 3);
     for (const [i, cov] of ['12 of 80 images', '80 of 80 images', 'Image count unavailable'].entries())
       assert.ok(rows[i][1].includes(cov) && rows[i][2].includes(cov));
-    assert.match(rows[0][2], /tile-640<\/text>/);
-    assert.match(rows[1][2], /tile-960<\/text>/);
+    assert.match(rows[0][2], /tile-640<\/text>/); assert.match(rows[1][2], /tile-960<\/text>/);
     const dup = leaderboard(cli([entry, entry, { ...entry, name: 'A · Nano' }]), { narrow }).svg;
     for (const pat of [/>A · Nano<\/text>/, />B · Nano<\/text>/, />C · A · Nano<\/text>/]) assert.match(dup, pat);
   }
 });
 
 test('wrapped and shortened labels keep complete graphemes', () => {
-  for (const glyph of ['👩🏽‍💻', '🇺🇸', 'e\u0301']) {
+  for (const glyph of ['👩🏽‍💻', '🇺🇸', 'e\u0301'])
     for (const narrow of [true, false]) {
       const parts = svgTexts(leaderboard(cli([{ ...entry, name: glyph.repeat(30) }]), { narrow }).svg).filter((s) => s.includes(glyph));
       assert.equal(parts.length, narrow ? 1 : 2);
       for (const p of parts) assert.equal(p.replaceAll(glyph, '').replaceAll('…', ''), '');
     }
-  }
 });
 
 test('refuse invalid input, stale results, absent flags and out-of-range scores', () => {
-  assert.throws(() => leaderboard({}), /Expected/);
-  assert.throws(() => leaderboard(cli([null])), /Missing entry status/);
-  assert.throws(() => leaderboard({ benchmark: meta, entries: [null] }), /Missing entry status/);
-  assert.throws(() => leaderboard(cli([{ ...entry, stale: true }])), /No scored/);
+  for (const [doc, pat] of [[{}, /Expected/], [cli([null]), /Missing entry status/], [{ benchmark: meta, entries: [null] }, /Missing entry status/], [cli([{ ...entry, stale: true }]), /No scored/]])
+    assert.throws(() => leaderboard(doc), pat);
   for (const fields of [
     { stale: null }, { score: -1 }, { score: 101 }, { map50_95: 76 }, { ci95: [0.7, 0.5] },
     { ci95: [0.2, 0.7] }, { ci95: [0.8, 0.9] }, { ci95: [0, 2] }, { partial: 1 }, { images: -1 }, { images: 81 }, { images: 1.5 },

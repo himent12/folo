@@ -17,39 +17,28 @@ SETTLE_S = 3.0
 def until_step(cmd: list[str], log: Path, step: int, timeout_s: float, settle_s: float) -> dict:
     t0, timed_out = time.perf_counter(), threading.Event()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    timer = threading.Timer(timeout_s, lambda: (timed_out.set(), proc.kill()))
-    timer.daemon = True; timer.start()
+    timer = threading.Timer(timeout_s, lambda: (timed_out.set(), proc.kill())); timer.daemon = True; timer.start()
     row: dict = {"until_step": step, "step_s": None}
     try:
         with log.open("w", encoding="utf-8") as f:
             for line in proc.stdout or ():
-                t = time.perf_counter() - t0
-                f.write(f"{t:8.3f} {line}")
-                if not (s := line.strip()).startswith("{"):
-                    continue
-                try:
-                    r = json.loads(s)
-                except json.JSONDecodeError:
-                    continue
+                t = time.perf_counter() - t0; f.write(f"{t:8.3f} {line}")
+                if not (s := line.strip()).startswith("{"): continue
+                try: r = json.loads(s)
+                except json.JSONDecodeError: continue
                 if r.get("event") == "step" and int(r.get("step", 0)) >= step:
-                    row.update(step_s=round(t, 3), step=r.get("step"))
-                    break
-        if row["step_s"] is not None and settle_s > 0 and proc.poll() is None:
-            time.sleep(settle_s)
+                    row.update(step_s=round(t, 3), step=r.get("step")); break
+        if row["step_s"] is not None and settle_s > 0 and proc.poll() is None: time.sleep(settle_s)
     finally:
         timer.cancel(); proc.kill(); proc.wait()
-    if timed_out.is_set() and row["step_s"] is None:
-        row["timed_out"] = True
+    if timed_out.is_set() and row["step_s"] is None: row["timed_out"] = True
     return row
 
 
 def clear(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    elif path.exists() or path.is_symlink():
-        path.unlink()
-    if path.exists():
-        raise RuntimeError(f"--clear: {path} could not be deleted")
+    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+    elif path.exists() or path.is_symlink(): path.unlink()
+    if path.exists(): raise RuntimeError(f"--clear: {path} could not be deleted")
 
 
 def main() -> int:
@@ -63,19 +52,15 @@ def main() -> int:
         ("--timeout", {"type": float, "default": 600.0, "help": "seconds before a run is killed"}),
         ("--out", {"type": Path, "default": Path("runs-bench"), "help": "scratch folder for runs and logs"}),
     ), __doc__, head, raw=True)
-    bins = [b.split("=", 1) for b in args.bin]
+    bins, rows = [b.split("=", 1) for b in args.bin], []
     args.out.mkdir(parents=True, exist_ok=True)
-    rows = []
     for r in range(-args.warm, args.rounds):
         for name, path in bins:
-            for c in args.clear:
-                clear(c)
+            for c in args.clear: clear(c)
             tag = f"{name}-{'w' if r < 0 else 'r'}{abs(r)}"
             row = {"bin": name, "round": r, **until_step([path, "train", *rest, "--project", str(args.out), "--name", tag, "--json"], args.out / f"{tag}.log", args.until_step, args.timeout, SETTLE_S if args.warm > 0 else 0.0)}
-            shutil.rmtree(args.out / tag, ignore_errors=True)
-            print(json.dumps(row), flush=True)
-            if r >= 0:
-                rows.append(row)
+            shutil.rmtree(args.out / tag, ignore_errors=True); print(json.dumps(row), flush=True)
+            if r >= 0: rows.append(row)
     print()
     for name, _ in bins:
         print(fmt_median_range(f"{name} step {args.until_step}", [r["step_s"] for r in rows if r["bin"] == name and r["step_s"] is not None], "s", nd=2))

@@ -51,17 +51,14 @@ def _work(r):
 
 
 def main():
-    d = Dump(S)
-    files, res, cov = [m["file"] for m in d.images], {k: [] for k in KEYS}, np.zeros(6)
+    d = Dump(S); files, res, cov = [m["file"] for m in d.images], {k: [] for k in KEYS}, np.zeros(6)
     with ProcessPoolExecutor(10, initializer=_init) as ex:
         for part, c in ex.map(_work, chunks(len(d), 125)):
             cov += c
-            for k in KEYS:
-                res[k].extend(part[k])
+            for k in KEYS: res[k].extend(part[k])
     print(f"coverage: student pair-score mass at shared anchors {cov[1] / cov[0]:.3f}, teacher {cov[3] / cov[2]:.3f}, student anchors shared {cov[5] / cov[4]:.3f}")
     truth = coco.Truth(GT)
-    for k in KEYS:
-        print(fmt_ap_line(k, coco.eval_results(truth, files, res[k]).stats, width=3), flush=True)
+    for k in KEYS: print(fmt_ap_line(k, coco.eval_results(truth, files, res[k]).stats, width=3), flush=True)
 
 
 if __name__ == "__main__":

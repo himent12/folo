@@ -72,20 +72,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
     'Why FOLO: the numbers', 'World models', 'Quickstart', 'FOLO Studio', 'FOLO Desktop', 'Use FOLO from an agent', 'Project status', 'Docs',
   ].map(need);
 
-  const hero = `<section class="hero" aria-labelledby="hero-title">
-  <div class="hero-text">
-    <p class="eyebrow eyebrow-strong">${escapeHtml(page.title)}</p>
-    <h1 id="hero-title">${escapeHtml(plain.replace(/\.$/, ''))}</h1>
-    <div class="hero-lead prose">${render(example)}</div>
-    <div class="hero-actions">
-      <a class="btn btn-primary" href="${relUrl(slug, slugFor('docs/QUICKSTART.md'))}">Get started ${ICONS.arrowRight}</a>
-      <a class="btn" href="${relUrl(slug, slugFor('docs/CLI.md'))}">CLI reference</a>
-      <a class="btn btn-ghost" href="${REPO_URL}">${ICONS.github} GitHub</a>
-    </div>
-    ${status ? `<div class="hero-status">${render(status.slice(1, -1))}</div>` : ''}
-  </div>
-  <figure class="hero-shot"><img src="${attr(heroShot, 'src')}" alt="${escapeHtml(inlineText(heroShot))}"${dims(heroShot)} fetchpriority="high"></figure>
-</section>`;
+  const hero = `<section class="hero" aria-labelledby="hero-title"><div class="hero-text"><p class="eyebrow eyebrow-strong">${escapeHtml(page.title)}</p><h1 id="hero-title">${escapeHtml(plain.replace(/\.$/, ''))}</h1><div class="hero-lead prose">${render(example)}</div><div class="hero-actions"><a class="btn btn-primary" href="${relUrl(slug, slugFor('docs/QUICKSTART.md'))}">Get started ${ICONS.arrowRight}</a><a class="btn" href="${relUrl(slug, slugFor('docs/CLI.md'))}">CLI reference</a><a class="btn btn-ghost" href="${REPO_URL}">${ICONS.github} GitHub</a></div>${status ? `<div class="hero-status">${render(status.slice(1, -1))}</div>` : ''}</div><figure class="hero-shot"><img src="${attr(heroShot, 'src')}" alt="${escapeHtml(inlineText(heroShot))}"${dims(heroShot)} fetchpriority="high"></figure></section>`;
 
   const featureCards = features
     ? `<ul class="features" aria-label="Highlights">${blocks(features.slice(1, -1)).map((li) => `<li class="feature">${render(li.slice(1, -1))}</li>`).join('')}</ul>` : '';
@@ -106,21 +93,16 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   const agentHtml = section(agent, 'l-agent', `<div class="l-prose prose">${agentPara ? render(agentPara) : ''}${agentCode ? render(agentCode) : ''}<p><a class="more" href="${relUrl(slug, slugFor('docs/AGENT_COOKBOOK.md'))}">Agent cookbook ${ICONS.arrowRight}</a> <a class="more" href="${relUrl(slug, slugFor('docs/MCP.md'))}">MCP reference ${ICONS.arrowRight}</a></p></div>`, 'Agents');
 
   const blurbs = new Map<string, string>(), rows = blocks(docsTable.tokens).find((b) => isType(b, 'table_open')) ?? [];
-  for (let i = 0; i < rows.length; i++) {
-    if (rows[i].type !== 'tr_open') continue;
-    const cells = rows.slice(i).filter((t) => t.type === 'inline').slice(0, 2);
-    const link = cells[0]?.children?.find((c) => c.type === 'link_open');
+  for (let i = 0; i < rows.length; i++) if (rows[i].type === 'tr_open') {
+    const cells = rows.slice(i).filter((t) => t.type === 'inline').slice(0, 2), link = cells[0]?.children?.find((c) => c.type === 'link_open');
     if (link && cells[1]) blurbs.set(attr(link, 'href'), inlineText(cells[1]));
   }
   const docsTextParts: string[] = [];
-  const docsHtml = `<section class="l-section l-docs" id="${docsTable.id}" aria-labelledby="${docsTable.id}-h">\n  <div class="l-section-head"><p class="eyebrow">Documentation</p><h2 id="${docsTable.id}-h">Explore the docs</h2></div>\n  <div class="doc-groups">${NAV.map((g) => {
-    docsTextParts.push(g.title);
-    return `<div class="doc-group"><h3>${escapeHtml(g.title)}</h3><ul>${g.pages.map((p) => {
-      const href = relUrl(slug, slugFor(p.src)), blurb = blurbs.get(href);
-      docsTextParts.push(blurb ? `${p.label} ${blurb}` : p.label);
-      return `<li><a href="${href}"><span class="doc-link-label">${escapeHtml(p.label)}</span>${blurb ? `<span class="doc-link-blurb">${escapeHtml(blurb)}</span>` : ''}</a></li>`;
-    }).join('')}</ul></div>`;
-  }).join('')}</div>\n</section>`;
+  const docsHtml = `<section class="l-section l-docs" id="${docsTable.id}" aria-labelledby="${docsTable.id}-h"><div class="l-section-head"><p class="eyebrow">Documentation</p><h2 id="${docsTable.id}-h">Explore the docs</h2></div><div class="doc-groups">${NAV.map((g) => (docsTextParts.push(g.title), `<div class="doc-group"><h3>${escapeHtml(g.title)}</h3><ul>${g.pages.map((p) => {
+    const href = relUrl(slug, slugFor(p.src)), blurb = blurbs.get(href);
+    docsTextParts.push(blurb ? `${p.label} ${blurb}` : p.label);
+    return `<li><a href="${href}"><span class="doc-link-label">${escapeHtml(p.label)}</span>${blurb ? `<span class="doc-link-blurb">${escapeHtml(blurb)}</span>` : ''}</a></li>`;
+  }).join('')}</ul></div>`)).join('')}</div></section>`;
   anchors.add(docsTable.id);
 
   return {

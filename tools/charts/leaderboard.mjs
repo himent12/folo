@@ -18,12 +18,8 @@ function* characters(value, fromEnd = false) {
 }
 
 function charWidth(c) {
-  if (/\p{Regional_Indicator}/u.test(c)) return 2.8;
-  if (/\p{Extended_Pictographic}/u.test(c)) return 1.55;
-  if (/[il.,':| ]/.test(c)) return 0.36;
-  if (/[mwMW@%]/.test(c)) return 1.12;
-  if (/[0-9a-z-]/.test(c)) return 0.68;
-  if (/[A-Z]/.test(c)) return 0.9;
+  for (const [re, w] of [[/\p{Regional_Indicator}/u, 2.8], [/\p{Extended_Pictographic}/u, 1.55], [/[il.,':| ]/, 0.36], [/[mwMW@%]/, 1.12], [/[0-9a-z-]/, 0.68], [/[A-Z]/, 0.9]])
+    if (re.test(c)) return w;
   return c.length > 1 ? 1.55 : 1.12;
 }
 
@@ -135,11 +131,8 @@ export function leaderboard(input, { mode = 'light', narrow = false, palette } =
     out.push('</g>');
   });
   const coverage = rows.length === eligible.length ? rows.length : `${rows.length} of ${eligible.length}`;
-  const scope = `${coverage} ${eligible.length === 1 ? 'score' : 'scores'} for this version`;
-  const id = version ? 'Version ' + shorten([...version].slice(0, 12).join(''), 12) : '';
-  const notes = mobile
-    ? [scope, 'mAP scale 0–1  ·  95% intervals', id]
-    : [[scope, id].filter(Boolean).join('   ·   '), 'mAP runs from 0 to 1. Lines show 95% bootstrap intervals.'];
+  const scope = `${coverage} ${eligible.length === 1 ? 'score' : 'scores'} for this version`, id = version ? 'Version ' + shorten([...version].slice(0, 12).join(''), 12) : '';
+  const notes = mobile ? [scope, 'mAP scale 0–1  ·  95% intervals', id] : [[scope, id].filter(Boolean).join('   ·   '), 'mAP runs from 0 to 1. Lines show 95% bootstrap intervals.'];
   if (rows.some((r) => r.partial)) notes.push(...(mobile ? ['Partial scores omit a metric,', 'condition or image.'] : ['Partial scores omit a metric, condition or image. Complete entries rank first.']));
   return { svg: g.finish(origin + rowH * rows.length, notes.filter(Boolean)), scope, shown: rows.length, eligible: eligible.length, total };
 }

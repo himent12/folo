@@ -25,8 +25,7 @@ def cli(spec, desc: str | None = None, argv: list[str] | None = None, *, raw: bo
 
 def set_single_thread_blas() -> None:
     """Pin BLAS/OpenMP thread counts to 1 before importing NumPy for reproducible fits."""
-    for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-        os.environ[k] = "1"
+    for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"): os.environ[k] = "1"
 
 
 def isolate_ultralytics(work_dir: Path) -> None:
@@ -35,12 +34,8 @@ def isolate_ultralytics(work_dir: Path) -> None:
     os.environ["YOLO_CONFIG_DIR"] = str(work_dir / "ultralytics-config")
     import ultralytics.utils as uu
     from ultralytics.utils import SETTINGS
-
-    for k, v in {
-        "weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"),
-        "datasets_dir": str(work_dir / "datasets"),
-        **dict.fromkeys(("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb"), False),
-    }.items():
+    for k, v in {"weights_dir": str(work_dir / "weights"), "runs_dir": str(work_dir / "runs"), "datasets_dir": str(work_dir / "datasets"),
+                 **dict.fromkeys(("sync", "clearml", "comet", "dvc", "mlflow", "raytune", "tensorboard", "wandb"), False)}.items():
         dict.__setitem__(SETTINGS, k, v)
     uu.WEIGHTS_DIR, uu.RUNS_DIR = work_dir / "weights", work_dir / "runs"
     with contextlib.suppress(Exception):
@@ -51,26 +46,28 @@ def isolate_ultralytics(work_dir: Path) -> None:
 def sha256_file(path: str | Path) -> str:
     """Compute the lowercase hex SHA-256 digest of a file using streaming reads."""
     with Path(path).open("rb") as f:
-        if hasattr(hashlib, "file_digest"):
-            return hashlib.file_digest(f, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"): return hashlib.file_digest(f, "sha256").hexdigest()
         h = hashlib.sha256()
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
+        while chunk := f.read(1 << 20): h.update(chunk)
         return h.hexdigest()
 
 
-def is_strict_int(value) -> bool:
-    """Return True iff `value` is an `int` and not a `bool`."""
-    return isinstance(value, int) and not isinstance(value, bool)
+def is_strict_int(value) -> bool: return isinstance(value, int) and not isinstance(value, bool)
 
 
 def to_finite_float(value, label: str) -> float:
     """Convert a non-bool number to a finite `float`, raising `ValueError` otherwise."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a finite number, got {value!r}")
-    out = float(value)
-    if not math.isfinite(out):
-        raise ValueError(f"{label} must be finite, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)): raise ValueError(f"{label} must be a finite number, got {value!r}")
+    if not math.isfinite(out := float(value)): raise ValueError(f"{label} must be finite, got {value!r}")
+    return out
+
+
+def check_range(value, lo: float, hi: float, label: str, *, lo_inc: bool = True, hi_inc: bool = True) -> float:
+    """Validate `value` is a finite non-bool number within `[lo, hi]` (or open bounds)."""
+    bounds = f"{'[' if lo_inc else '('}{lo:g}, {hi:g}{']' if hi_inc else ')'}"
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(out := float(value))
+            or (out < lo if lo_inc else out <= lo) or (out > hi if hi_inc else out >= hi)):
+        raise ValueError(f"{label} must be finite in {bounds}, got {value!r}")
     return out
 
 
@@ -83,11 +80,8 @@ def md_table(head: list[str], rows: list[list], align: str | None = None) -> str
 
 def replace_between_markers(doc_path: Path | str, begin: str, end: str, body: str) -> None:
     """Replace the text strictly between `begin` and `end` HTML comment markers in `doc_path`."""
-    p = Path(doc_path)
-    s = p.read_text(encoding="utf-8")
-    a, b = s.find(begin), s.find(end)
-    if a < 0 or b < a:
-        raise SystemExit(f"{p}: markers {begin} / {end} not found")
+    p = Path(doc_path); s = p.read_text(encoding="utf-8"); a, b = s.find(begin), s.find(end)
+    if a < 0 or b < a: raise SystemExit(f"{p}: markers {begin} / {end} not found")
     p.write_text(s[: a + len(begin)] + "\n" + body + s[b:], encoding="utf-8", newline="\n")
 
 
@@ -97,71 +91,46 @@ def read_text_auto(path: str | Path) -> str:
     return raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
 
 
-def read_json(path: str | Path, *, encoding: str = "utf-8"):
-    """Load and return a JSON document from `path`."""
-    return json.loads(Path(path).read_text(encoding=encoding))
-
-
-def load_json_arg(arg: str):
-    """Parse `arg` as a JSON file path if it exists on disk, else as an inline JSON literal."""
-    return read_json(arg) if os.path.exists(arg) else json.loads(arg)
+def read_json(path: str | Path, *, encoding: str = "utf-8"): return json.loads(Path(path).read_text(encoding=encoding))
+def load_json_arg(arg: str): return read_json(arg) if os.path.exists(arg) else json.loads(arg)
 
 
 def write_json(path: str | Path, obj, *, indent: int | None = None, separators=None, trailing_nl: bool = False) -> None:
     """Write a JSON document to `path`, creating parent directories as needed."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", encoding="utf-8", newline="\n") as f:
         json.dump(obj, f, indent=indent, separators=separators)
-        if trailing_nl:
-            f.write("\n")
+        if trailing_nl: f.write("\n")
 
 
-def _write_atomic(path: str | Path, writer, *, fsync: bool, chmod: int | None, replace, pass_str: bool) -> None:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
+def write_jsonl(path: str | Path, records, *, separators=None) -> Path:
+    """Write newline-delimited JSON records to `path`, creating parent directories as needed."""
+    p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(json.dumps(r, separators=separators) for r in records) + ("\n" if records else ""), encoding="utf-8", newline="\n")
+    return p
+
+
+def write_jsonl_atomic(path: str | Path, records, *, separators=(",", ":"), allow_nan: bool = False, fsync: bool = True) -> None:
+    """Write newline-delimited JSON records atomically via a unique temp file in `path.parent`."""
+    p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
     tmp_path, handle = Path(tmp_name), None
     try:
         handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
         with handle:
-            writer(handle)
-            if fsync:
-                handle.flush(); os.fsync(handle.fileno())
-        if chmod is not None:
-            os.chmod(tmp_name, chmod)
-        (os.replace if replace is None else replace)(tmp_name if pass_str else tmp_path, p)
+            for rec in records: handle.write(json.dumps(rec, separators=separators, allow_nan=allow_nan) + "\n")
+            if fsync: handle.flush(); os.fsync(handle.fileno())
+        os.replace(tmp_path, p)
     except BaseException:
         if handle is None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError): os.close(fd)
+        with contextlib.suppress(OSError): tmp_path.unlink(missing_ok=True)
         raise
-
-
-def write_jsonl_atomic(path: str | Path, records, *, separators=(",", ":"), allow_nan: bool = False, fsync: bool = True, replace=None) -> None:
-    """Write newline-delimited JSON records atomically via a unique temp file in `path.parent`."""
-    def _w(h):
-        for rec in records:
-            h.write(json.dumps(rec, separators=separators, allow_nan=allow_nan) + "\n")
-    _write_atomic(path, _w, fsync=fsync, chmod=None, replace=replace, pass_str=False)
-
-
-def write_json_atomic(path: str | Path, obj, *, indent: int | None = None, separators=None, allow_nan: bool = True,
-                      trailing_nl: bool = False, fsync: bool = False, chmod: int | None = None, replace=None) -> None:
-    """Write one JSON document atomically via a unique temp file in `path.parent`."""
-    def _w(h):
-        json.dump(obj, h, indent=indent, separators=separators, allow_nan=allow_nan)
-        if trailing_nl:
-            h.write("\n")
-    _write_atomic(path, _w, fsync=fsync, chmod=chmod, replace=replace, pass_str=True)
 
 
 def read_jsonl(path: str | Path) -> list[dict]:
     """Read all non-empty JSON lines from `path`."""
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+    with open(path, encoding="utf-8") as f: return [json.loads(line) for line in f if line.strip()]
 
 
 def acquire_file_lock(fh, *, ensure_byte: bool = True) -> None:
@@ -169,12 +138,9 @@ def acquire_file_lock(fh, *, ensure_byte: bool = True) -> None:
     if os.name == "nt":
         import msvcrt
         fh.seek(0)
-        if ensure_byte and os.fstat(fh.fileno()).st_size == 0:
-            fh.write(b"\x00"); fh.flush(); fh.seek(0)
-        try:
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            raise BlockingIOError("file lock already held") from exc
+        if ensure_byte and os.fstat(fh.fileno()).st_size == 0: fh.write(b"\x00"); fh.flush(); fh.seek(0)
+        try: msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc: raise BlockingIOError("file lock already held") from exc
     else:
         import fcntl
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -184,38 +150,25 @@ def release_file_lock(fh) -> None:
     """Release an OS lock acquired by `acquire_file_lock` (best-effort, ignores OSError)."""
     with contextlib.suppress(OSError):
         if os.name == "nt":
-            import msvcrt
-            fh.seek(0); msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            import msvcrt; fh.seek(0); msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
         else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            import fcntl; fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def link_or_copy(src: str | Path, dst: str | Path, *, copy_meta: bool = False, mode: str = "auto", allow_symlink: bool = False) -> None:
     """Place `src` at `dst` via hardlink/symlink/copy according to `mode` (`auto`, `hardlink`, `symlink`, `copy`, `none`)."""
-    if mode == "none":
-        return
-    dst_p = Path(dst)
-    if dst_p.exists() or (allow_symlink and dst_p.is_symlink()):
+    if mode == "none" or (dst_p := Path(dst)).exists() or (allow_symlink and dst_p.is_symlink()):
         return
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     copier = shutil.copy2 if copy_meta else shutil.copyfile
     src_p = Path(src).resolve() if (mode != "auto" or allow_symlink) else src
-    direct = {"copy": copier, "hardlink": os.link, "symlink": os.symlink}
-    if mode in direct:
-        direct[mode](src_p, dst_p)
-    elif mode == "auto" and not allow_symlink:
-        try:
-            os.link(src_p, dst_p)
+    if mode in (direct := {"copy": copier, "hardlink": os.link, "symlink": os.symlink}):
+        direct[mode](src_p, dst_p); return
+    if mode != "auto": raise ValueError(f"Unsupported link mode: {mode}")
+    for fn in ((os.link, os.symlink, copier) if allow_symlink else (os.link, copier)):
+        try: fn(src_p, dst_p); return
         except OSError:
-            copier(src_p, dst_p)
-    elif mode == "auto":
-        for fn in (os.link, os.symlink, copier):
-            with contextlib.suppress(OSError):
-                fn(src_p, dst_p); return
-        raise OSError(f"Failed to link or copy {src_p} -> {dst_p}")
-    else:
-        raise ValueError(f"Unsupported link mode: {mode}")
+            if fn is copier: raise
 
 
 def chunks(n: int, size: int) -> list[tuple[int, int]]:
@@ -248,27 +201,22 @@ def load_coco_truths(gt_path: str | Path, *, include_crowd: bool = False, includ
     """Load COCO annotations indexed by image id as `(x1, y1, x2, y2, cls[, crowd][, area])` tuples."""
     g = read_json(gt_path)
     _, cls_of, _ = coco_categories_map(g["categories"])
-    id_of = {im["file_name"]: im["id"] for im in g["images"]}
-    by: dict[int, list] = {}
+    id_of, by = {im["file_name"]: im["id"] for im in g["images"]}, {}
     for a in g["annotations"]:
         crowd = a.get("iscrowd", 0)
-        if crowd and not include_crowd:
-            continue
+        if crowd and not include_crowd: continue
         x, y, w, h = a["bbox"]
-        row = (x, y, x + w, y + h, cls_of[a["category_id"]], *([crowd] if include_crowd else ()), *([a["area"]] if include_area else ()))
-        by.setdefault(a["image_id"], []).append(row)
+        by.setdefault(a["image_id"], []).append((x, y, x + w, y + h, cls_of[a["category_id"]], *([crowd] if include_crowd else ()), *([a["area"]] if include_area else ())))
     return g, id_of, by
 
 
 def write_coco_subset(gt: dict, chosen: list[dict], out_dir: str | Path, name: str) -> dict:
     """Write a COCO subset JSON and sorted filename list for `chosen` images."""
-    ids = {im["id"] for im in chosen}
+    ids, out = {im["id"] for im in chosen}, Path(out_dir)
     sub = {"info": gt.get("info", {}), "licenses": gt.get("licenses", []), "images": chosen,
            "annotations": [an for an in gt["annotations"] if an["image_id"] in ids], "categories": gt["categories"]}
-    out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / f"{name}.txt").write_text("".join(im["file_name"] + "\n" for im in sorted(chosen, key=lambda im: im["file_name"])),
-                                     encoding="utf-8", newline="\n")
+    (out / f"{name}.txt").write_text("".join(im["file_name"] + "\n" for im in sorted(chosen, key=lambda im: im["file_name"])), encoding="utf-8", newline="\n")
     write_json(out / f"instances_{name}.json", sub)
     return sub
 
@@ -277,8 +225,7 @@ def load_coco_quiet(src):
     """Load a pycocotools `COCO` object from a file path or in-memory dict with stdout muted."""
     from pycocotools.coco import COCO
     with contextlib.redirect_stdout(io.StringIO()):
-        if isinstance(src, dict):
-            coco = COCO(); coco.dataset = src; coco.createIndex(); return coco
+        if isinstance(src, dict): coco = COCO(); coco.dataset = src; coco.createIndex(); return coco
         return COCO(str(src))
 
 
@@ -300,7 +247,6 @@ def split_passthrough(argv: list[str] | None = None) -> tuple[list[str], list[st
 
 def fmt_median_range(name: str, values: list[float], unit: str, *, best: bool = False, nd: int = 1) -> str:
     """Format `median ... range min-max (n=...)` summary text."""
-    if not values:
-        return f"{name}: no data"
+    if not values: return f"{name}: no data"
     mid = f", best {max(values):.{nd}f}" if best else ""
     return f"{name}: median {statistics.median(values):.{nd}f} {unit}{mid}, range {min(values):.{nd}f}-{max(values):.{nd}f} (n={len(values)})"

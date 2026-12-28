@@ -13,10 +13,8 @@ os.environ["YOLO_AUTOINSTALL"] = "false"
 
 def parse_value(v: str):
     for cast in (int, float):
-        try:
-            return cast(v)
-        except ValueError:
-            pass
+        try: return cast(v)
+        except ValueError: pass
     return {"true": True, "false": False, "none": None}.get(v.lower(), v)
 
 
@@ -44,9 +42,8 @@ def main():
     r = YOLO(str(run / "weights" / "best.pt")).val(data=a.data, imgsz=a.imgsz, batch=2 * a.batch, workers=a.workers, save_json=True, plots=False, project=str(a.work_dir / "runs"), name=a.name + "-val", exist_ok=True, device=0)
     dets = read_json(Path(r.save_dir) / "predictions.json")
     cat_ids = sorted(c["id"] for c in read_json(Path(yaml.safe_load(Path(a.data).read_text())["path"]) / "annotations" / "instances_val2017.json")["categories"])
-    for d in dets:
-        d["category_id"] = cat_ids[d["category_id"] - 1]
-    (run / "dets.json").write_text(json.dumps(dets))
+    for d in dets: d["category_id"] = cat_ids[d["category_id"] - 1]
+    write_json(run / "dets.json", dets)
     summary = {"name": a.name, "model": a.model, "train_seconds": round(train_s, 1), "ultralytics_map50_95": float(r.box.map), "ultralytics_map50": float(r.box.map50), "detections": len(dets)}
     write_json(run / "summary.json", summary, indent=1)
     print(json.dumps(summary))

@@ -20,12 +20,7 @@ export function latency(opts, { measurements, precision, batch }) {
   const left = narrow ? 132 : 219, end = right - (narrow ? 128 : 183), medianCol = right - (narrow ? 56 : 92);
   const row = narrow ? 35 : 40, gap = narrow ? 36 : 42, labels = top + 12, last = labels + row * 8 + gap;
   const step = Math.ceil(Math.max(...data.flatMap((gr) => gr.rows.map((r) => r.p90))) / 20) * 5, x = scale(0, 4 * step, left, end);
-  for (let i = 0; i <= 4; i++) {
-    if (narrow && i % 2 !== 0) continue;
-    const pos = x(i * step);
-    line(pos, labels + 13, pos, last + row / 2, i === 0 ? g.axis : g.grid);
-    text(pos, labels, i * step, tick, g.muted, 400, 'middle');
-  }
+  g.xAxis((narrow ? [0, 2, 4] : [0, 1, 2, 3, 4]).map((i) => i * step), x, labels + 13, last + row / 2, labels, g.grid, '', (v) => v, 0);
   text(medianCol, labels, 'Median', tick, g.secondary, 500, 'end');
   text(right, labels, 'p90', tick, g.secondary, 500, 'end');
   data.forEach(({ name, rows }, k) => {
