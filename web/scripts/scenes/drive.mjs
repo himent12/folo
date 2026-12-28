@@ -2,19 +2,15 @@
 /** @typedef {import('playwright-core').Page} Page */
 /** @typedef {import('../scenes.mjs').Scene} Scene */
 /** @typedef {import('../scenes.mjs').Viewport} Viewport */
-/** @type {readonly Viewport[]} */ export const VP_ALL = ['desktop', 'laptop', 'tablet', 'mobile'];
-/** @type {readonly Viewport[]} */ export const VP_ALL_S = ['desktop', 'laptop', 'tablet', 'mobile', 'small'];
-/** @type {readonly Viewport[]} */ export const VP_WIDE = ['desktop', 'wide', 'laptop', 'tablet', 'mobile'];
-/** @type {readonly Viewport[]} */ export const VP_DLM = ['desktop', 'laptop', 'mobile'];
-/** @type {readonly Viewport[]} */ export const VP_DTM = ['desktop', 'tablet', 'mobile'];
-/** @type {readonly Viewport[]} */ export const VP_DM = ['desktop', 'mobile'];
-/** @type {readonly Viewport[]} */ export const VP_TM = ['tablet', 'mobile'];
-/** @type {readonly Viewport[]} */ export const VP_D = ['desktop'];
-/** @type {readonly Viewport[]} */ export const VP_M = ['mobile'];
-/** @type {readonly Viewport[]} */ export const VP_MS = ['mobile', 'small'];
-/** @type {readonly Viewport[]} */ export const VP_DMS = ['desktop', 'mobile', 'small'];
-/** @type {readonly Viewport[]} */ export const VP_DTMS = ['desktop', 'tablet', 'mobile', 'small'];
-/** @type {readonly Viewport[]} */ export const VP_DWLT = ['desktop', 'wide', 'laptop', 'tablet'];
+/** @typedef {[string, string, (readonly Viewport[])?, (Scene['setup'] | Partial<Scene>)?]} SceneRow */
+
+export const VP = /** @type {const} */ ({
+  all: ['desktop', 'laptop', 'tablet', 'mobile'], allS: ['desktop', 'laptop', 'tablet', 'mobile', 'small'],
+  wide: ['desktop', 'wide', 'laptop', 'tablet', 'mobile'], dlm: ['desktop', 'laptop', 'mobile'],
+  dtm: ['desktop', 'tablet', 'mobile'], dm: ['desktop', 'mobile'], tm: ['tablet', 'mobile'],
+  d: ['desktop'], m: ['mobile'], ms: ['mobile', 'small'], dms: ['desktop', 'mobile', 'small'],
+  dtms: ['desktop', 'tablet', 'mobile', 'small'], dwlt: ['desktop', 'wide', 'laptop', 'tablet'],
+});
 
 /** @type {WeakMap<Page, () => Promise<void>>} */ export const quietWaits = new WeakMap();
 export const quiet = async (/** @type {Page} */ page) => { await quietWaits.get(page)?.(); };
@@ -36,6 +32,7 @@ export const park = async (/** @type {Page} */ page, ms = 0) => { if (ms) await 
 export const wait = (/** @type {string} */ sel, ms = 8000) => (/** @type {Page} */ page) => until(page, sel, ms);
 export const waitPark = (/** @type {string} */ sel, ms = 0, timeout = 8000) => async (/** @type {Page} */ page) => (await until(page, sel, timeout), park(page, ms));
 export const clickPark = (/** @type {string} */ sel, ms = 0) => async (/** @type {Page} */ page) => (await clickWhen(page, sel), park(page, ms));
+export const clickUntil = (/** @type {string} */ clickSel, /** @type {string} */ waitSel, ms = 0) => async (/** @type {Page} */ page) => (await clickWhen(page, clickSel), await until(page, waitSel), park(page, ms));
 export const tabClick = (/** @type {Page} */ page, /** @type {string} */ name, exact = true) => page.getByRole('tab', { name, exact }).click();
 export const btnClick = (/** @type {Page} */ page, /** @type {string} */ name) => page.getByRole('button', { name }).click();
 export const dlg = (/** @type {Page} */ page, sel = '') => page.locator(sel ? `dialog[open] ${sel}` : 'dialog[open]');
@@ -49,3 +46,9 @@ export const tabTo = async (/** @type {Page} */ page, /** @type {string} */ sel,
   throw new Error(`Tab never reached ${sel}`);
 };
 export const sc = (/** @type {string} */ name, /** @type {string} */ path, /** @type {Partial<Scene>} */ extra = {}) => /** @type {Scene} */ ({ name, path, ...extra });
+/** @param {Scene['setup'] | Partial<Scene>} [s] @param {Partial<Scene>} [extra] @returns {Partial<Scene>} */
+export const nf = (s, extra) => ({ fullPage: false, ...(typeof s === 'function' ? { setup: s } : s), ...extra });
+/** @param {Scene['setup'] | Partial<Scene>} [s] @param {Partial<Scene>} [extra] @returns {Partial<Scene>} */
+export const fp = (s, extra) => ({ fullPage: true, ...(typeof s === 'function' ? { setup: s } : s), ...extra });
+/** @param {SceneRow[]} rows @param {string} [basePath] @returns {Scene[]} */
+export const mapRows = (rows, basePath = '') => rows.map(([name, path, viewports, extra]) => sc(name, !path ? basePath : path.startsWith('?') ? basePath + path : path, { ...(viewports ? { viewports } : {}), ...(typeof extra === 'function' ? { setup: extra } : extra) }));

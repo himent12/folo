@@ -68,10 +68,7 @@ function offTier(query) {
 /** Lints `@media` queries for tier-boundary widths. */
 export function lintMedia(css, file, startLine = 1) {
   const problems = [], code = blankComments(css);
-  for (const m of code.matchAll(/@media\b([^{;]*)/g)) {
-    const bad = offTier(m[1]);
-    if (bad) problems.push(`${locate(file, startLine + lineOf(code, m.index) - 1)}  @media ${m[1].trim()}  (${bad} is not a tier boundary)`);
-  }
+  for (const m of code.matchAll(/@media\b([^{;]*)/g)) { const bad = offTier(m[1]); if (bad) problems.push(`${locate(file, startLine + lineOf(code, m.index) - 1)}  @media ${m[1].trim()}  (${bad} is not a tier boundary)`); }
   return problems;
 }
 
@@ -109,11 +106,9 @@ export function lintAll() {
   for (const file of walk(src)) {
     const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
     if (file.endsWith('.css')) { problems.push(...lintCss(text, file), ...lintMedia(text, file), ...lintSmallText(text, file, { css: true })); continue; }
-    if (file.endsWith('.tsx')) {
-      for (const m of text.matchAll(STYLE)) if (m[2] !== undefined) {
-        const startLine = lineOf(text, m.index + (m[1] ?? '').length), styles = m[2].replace(/\\(`|\\|\$\{)/g, '$1');
-        problems.push(...lintCss(styles, file, startLine), ...lintMedia(styles, file, startLine));
-      }
+    if (file.endsWith('.tsx')) for (const m of text.matchAll(STYLE)) if (m[2] !== undefined) {
+      const startLine = lineOf(text, m.index + (m[1] ?? '').length), styles = m[2].replace(/\\(`|\\|\$\{)/g, '$1');
+      problems.push(...lintCss(styles, file, startLine), ...lintMedia(styles, file, startLine));
     }
     problems.push(...lintScriptMedia(file.endsWith('.tsx') ? blankStyles(text) : text, file), ...lintSmallText(text, file));
   }

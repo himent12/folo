@@ -1,5 +1,5 @@
 // DOM layer: cloned templates, outros, `insert` with keyed array reconciler, `render` mounting, and text runs.
-import { createRoot, dropSourcesThrough, getOwner, isReader, memo, reader, renderEffect, runWithOwner, signal, sourceMark, trackPartReads, untrack, type Owner, type Reader, type Signal } from './core';
+import { createRoot, dropSourcesThrough, getOwner, isReader, memo, reader, renderEffect, runWithOwner, signal, sourceMark, trackPartReads, untrack, type Owner, type Signal } from './core';
 import { delegateRoot } from './events';
 
 const UNSET = {};
@@ -35,9 +35,7 @@ export function setLeave(node: Node, fn: LeaveFn | undefined): void {
   if (n.$$leave === undefined) { leaving++; activeLeaves.add(n); }
   n.$$leave = fn;
 }
-export function clearLeaves(root: Node): void {
-  if (leaving > 0) for (const n of activeLeaves) if (n === root || root.contains(n)) setLeave(n, undefined);
-}
+export function clearLeaves(root: Node): void { if (leaving > 0) for (const n of activeLeaves) if (n === root || root.contains(n)) setLeave(n, undefined); }
 
 function removeNode(node: Node, owned?: Set<Node>): void {
   const n = node as Leaving, leave = n.$$leave;
@@ -57,8 +55,7 @@ type Current = unknown;
 export function insert(parent: Node, value: unknown, marker?: Node | null, initial?: Current): void {
   if (marker !== undefined && initial === undefined) initial = [];
   if (typeof value !== 'function') return void insertExpression(parent, value, initial, marker);
-  if (isReader(value)) renderEffect<Current>((c) => insertExpression(parent, value, c, marker), initial);
-  else renderEffect<Current>((c) => insertExpression(parent, (value as () => unknown)(), c, marker, false, true), initial);
+  renderEffect<Current>(isReader(value) ? (c) => insertExpression(parent, value, c, marker) : (c) => insertExpression(parent, (value as () => unknown)(), c, marker, false, true), initial);
 }
 
 function insertExpression(parent: Node, value: unknown, current: Current, marker?: Node | null, unwrap?: boolean, expression?: boolean): Current {
@@ -72,14 +69,12 @@ function insertExpression(parent: Node, value: unknown, current: Current, marker
     const text = String(value);
     if (multi) {
       let node = Array.isArray(current) ? (current[0] as Node | undefined) : undefined;
-      if (node !== undefined && node.nodeType === 3) { if ((node as Text).data !== text) (node as Text).data = text; }
-      else node = document.createTextNode(text);
+      if (node !== undefined && node.nodeType === 3) { if ((node as Text).data !== text) (node as Text).data = text; } else node = document.createTextNode(text);
       return cleanChildren(parent, current as Node[], marker, node);
     }
     if (typeof current === 'string' && current !== '' && parent.firstChild !== null && parent.firstChild.nodeType === 3) (parent.firstChild as Text).data = text;
-    else if (leaving > 0 && Array.isArray(current) && current.length === 1 && (current[0] as Node).nodeType === 3) {
-      if ((current[0] as Text).data !== text) (current[0] as Text).data = text; return current;
-    } else if (leaving === 0 || (!Array.isArray(current) && !(current instanceof Node))) parent.textContent = text;
+    else if (leaving > 0 && Array.isArray(current) && current.length === 1 && (current[0] as Node).nodeType === 3) { if ((current[0] as Text).data !== text) (current[0] as Text).data = text; return current; }
+    else if (leaving === 0 || (!Array.isArray(current) && !(current instanceof Node))) parent.textContent = text;
     else return cleanChildren(parent, current, undefined, document.createTextNode(text));
     return text;
   }
@@ -95,10 +90,7 @@ function insertExpression(parent: Node, value: unknown, current: Current, marker
   if (Array.isArray(value)) {
     const currentArray = Array.isArray(current) ? (current as Node[]) : null, len = value.length, array = new Array<Node>(len);
     let nonNodeAt = -1, nonNodeItem: unknown;
-    for (let i = 0; i < len; i++) {
-      const item = value[i];
-      if (isDomNode(item)) array[i] = item; else { nonNodeAt = i; nonNodeItem = item; break; }
-    }
+    for (let i = 0; i < len; i++) { const item = value[i]; if (isDomNode(item)) array[i] = item; else { nonNodeAt = i; nonNodeItem = item; break; } }
     if (nonNodeAt !== -1) {
       array.length = nonNodeAt;
       const dynamic = normalize(array, value, currentArray, unwrap, nonNodeAt, nonNodeItem);
@@ -267,9 +259,7 @@ function lis(arr: Int32Array): number[] {
 /** Renders `code()` at the end of `container` with delegated events (port of Svelte's `mount`) and returns an unmount function. */
 export function render(code: () => JSX.Element, container: Element | DocumentFragment): () => void {
   const undo = delegateRoot(container), start = container.appendChild(document.createTextNode('')), end = container.appendChild(document.createTextNode(''));
-  const removeNodes = () => {
-    for (let n: Node | null = start; n !== null; ) { const next: Node | null = n === end ? null : n.nextSibling; clearLeaves(n); n.parentNode?.removeChild(n); n = next; }
-  };
+  const removeNodes = () => { for (let n: Node | null = start; n !== null; ) { const next: Node | null = n === end ? null : n.nextSibling; clearLeaves(n); n.parentNode?.removeChild(n); n = next; } };
   let dispose!: () => void, unmounted = false;
   try { createRoot((d) => { dispose = d; insert(container, untrack(code), end); }); }
   catch (e) { try { dispose?.(); } catch { /* keep the original render error */ } finally { undo(); removeNodes(); } throw e; }
@@ -293,8 +283,7 @@ function bind(node: Text, parts: Part[], owner: Owner | null, nodes: Nodes | nul
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i]!;
       if (typeof p === 'string') { s += p; continue; }
-      const mark = sourceMark();
-      const [raw, kept] = mark !== undefined ? trackPartReads(p) : [p(), undefined];
+      const mark = sourceMark(), [raw, kept] = mark !== undefined ? trackPartReads(p) : [p(), undefined];
       let v = raw;
       if (isReader(raw)) { v = untrack(() => unwrap(raw)); if (isText(v)) unwrap(raw); }
       if (isText(v)) { if (v != null && typeof v !== 'boolean') s += v as string; continue; }

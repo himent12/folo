@@ -4,7 +4,7 @@
 export type Node = any;
 export interface Knowledge { snippets: Set<string>; snippetProps: Set<string> }
 
-const set = (s: string) => new Set(s.split(' '));
+export const set = (s: string) => new Set(s.split(' '));
 const FUNCTION_TYPES = set('ArrowFunctionExpression FunctionExpression FunctionDeclaration ClassExpression ClassDeclaration');
 const DYNAMIC_TYPES = set('CallExpression NewExpression MemberExpression TaggedTemplateExpression ChainExpression ImportExpression AwaitExpression YieldExpression StaticMemberExpression ComputedMemberExpression PrivateFieldExpression');
 const CALL_TYPES = set('CallExpression NewExpression TaggedTemplateExpression ImportExpression AwaitExpression');
@@ -17,8 +17,7 @@ export const isJsx = (n: Node): boolean => !!n && typeof n === 'object' && (n.ty
 export const isFunctionExpr = (n: Node): boolean => n.type === 'ArrowFunctionExpression' || n.type === 'FunctionExpression';
 
 export function eachChild(n: Node, fn: (c: Node) => void): void {
-  for (const key in n) {
-    if (SKIP_KEYS.has(key)) continue;
+  for (const key in n) if (!SKIP_KEYS.has(key)) {
     const v = n[key];
     if (Array.isArray(v)) { for (const x of v) if (isNode(x)) fn(x); } else if (isNode(v)) fn(v);
   }
@@ -48,11 +47,9 @@ export const evaluatesJsx = (n: Node): boolean => someNode(n, isJsx, (x) => FUNC
 function patternNames(p: Node, out: string[]): void {
   if (!p || typeof p !== 'object') return;
   if (p.type === 'Identifier') out.push(p.name);
-  else if (p.type === 'AssignmentPattern') patternNames(p.left, out);
-  else if (p.type === 'RestElement') patternNames(p.argument, out);
   else if (p.type === 'ArrayPattern') for (const e of p.elements) patternNames(e, out);
   else if (p.type === 'ObjectPattern') for (const pr of p.properties) patternNames(pr.type === 'RestElement' ? pr : pr.value, out);
-  else if (p.type === 'TSParameterProperty') patternNames(p.parameter, out);
+  else patternNames(p.type === 'AssignmentPattern' ? p.left : p.type === 'RestElement' ? p.argument : p.type === 'TSParameterProperty' ? p.parameter : null, out);
 }
 
 function isJsxType(t: Node): boolean {
@@ -70,13 +67,13 @@ export function analyze(program: Node): Knowledge {
   const bindPat = (p: Node, s: boolean) => { const ns: string[] = []; patternNames(p, ns); for (const n of ns) bind(n, s); };
   const isSnippet = (init: Node) => { const b = bare(init); return !!b && (isJsx(b) || (isFunctionExpr(b) && containsJsx(b.body))); };
   const visit = (n: Node) => {
-    if (n.type === 'VariableDeclarator') bindPat(n.id, n.id.type === 'Identifier' && n.init != null && isSnippet(n.init));
-    else if (n.type === 'FunctionDeclaration' && n.id) bind(n.id.name, jsxWithin(n.body).length > 0);
-    else if (n.type === 'ClassDeclaration' && n.id) bind(n.id.name, false);
-    else if (n.type === 'ImportSpecifier' || n.type === 'ImportDefaultSpecifier' || n.type === 'ImportNamespaceSpecifier') bind(n.local.name, false);
-    else if (n.type === 'CatchClause' && n.param) bindPat(n.param, false);
-    else if ((n.type === 'TSPropertySignature' || n.type === 'TSMethodSignature') && n.key?.type === 'Identifier' && isJsxType(n.type === 'TSPropertySignature' ? n.typeAnnotation : n.returnType)) snippetProps.add(n.key.name);
-    if (FUNCTION_TYPES.has(n.type) && Array.isArray(n.params)) for (const p of n.params) bindPat(p, false);
+    const t = n.type;
+    if (t === 'VariableDeclarator') bindPat(n.id, n.id.type === 'Identifier' && n.init != null && isSnippet(n.init));
+    else if ((t === 'FunctionDeclaration' || t === 'ClassDeclaration') && n.id) bind(n.id.name, t === 'FunctionDeclaration' && jsxWithin(n.body).length > 0);
+    else if ((t === 'ImportSpecifier' || t === 'ImportDefaultSpecifier' || t === 'ImportNamespaceSpecifier') && n.local) bind(n.local.name, false);
+    else if (t === 'CatchClause' && n.param) bindPat(n.param, false);
+    else if ((t === 'TSPropertySignature' || t === 'TSMethodSignature') && n.key?.type === 'Identifier' && isJsxType(t === 'TSPropertySignature' ? n.typeAnnotation : n.returnType)) snippetProps.add(n.key.name);
+    if (FUNCTION_TYPES.has(t) && Array.isArray(n.params)) for (const p of n.params) bindPat(p, false);
     eachChild(n, visit);
   };
   visit(program);
@@ -85,15 +82,12 @@ export function analyze(program: Node): Knowledge {
 
 export const memberName = (n: Node): string | null =>
   (n.type === 'MemberExpression' || n.type === 'StaticMemberExpression') && !n.computed && n.property?.type === 'Identifier' ? n.property.name : null;
-
-export function needsDerived(x: Node): boolean {
+export const needsDerived = (x: Node): boolean => {
   if (hasCall(x)) return true;
   const b = bare(x);
-  if (b.type === 'TemplateLiteral') return b.expressions.some((e: Node) => isDynamic(e) && needsDerived(e));
-  return b.type !== 'Identifier' && b.type !== 'MemberExpression';
-}
-
-export function bare(n: Node): Node { while (n && WRAPPER_TYPES.has(n.type)) n = n.expression; return n; }
+  return b.type === 'TemplateLiteral' ? b.expressions.some((e: Node) => isDynamic(e) && needsDerived(e)) : b.type !== 'Identifier' && b.type !== 'MemberExpression';
+};
+export const bare = (n: Node): Node => { while (n && WRAPPER_TYPES.has(n.type)) n = n.expression; return n; };
 
 export function literal(n: Node): { value: unknown } | null {
   n = bare(n);
@@ -123,12 +117,12 @@ export function cleanJsxText(raw: string): string {
   const lines = raw.split(/\r\n|\n|\r/);
   let lastNonEmpty = 0, out = '';
   for (let i = 0; i < lines.length; i++) if (/[^ \t]/.test(lines[i]!)) lastNonEmpty = i;
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i]!.replace(/\t/g, ' ');
-    if (i !== 0) line = line.replace(/^ +/, '');
-    if (i !== lines.length - 1) line = line.replace(/ +$/, '');
+  lines.forEach((rawLine, i) => {
+    let line = rawLine.replace(/\t/g, ' ');
+    if (i) line = line.replace(/^ +/, '');
+    if (i < lines.length - 1) line = line.replace(/ +$/, '');
     if (line) out += i !== lastNonEmpty ? `${line} ` : line;
-  }
+  });
   return out;
 }
 
@@ -142,13 +136,12 @@ const ENTITIES: Record<string, string> = {
   le: '≤', ge: '≥', ne: '≠', asymp: '≈', infin: '∞', sum: '∑', radic: '√', frac12: '½', frac14: '¼', frac34: '¾', sup2: '²', sup3: '³', hearts: '♥', check: '✓',
 };
 
-export function decodeEntities(s: string): string {
-  return !s.includes('&') ? s : s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {
+export const decodeEntities = (s: string): string =>
+  !s.includes('&') ? s : s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {
     if (e[0] !== '#') return Object.hasOwn(ENTITIES, e) ? ENTITIES[e]! : m;
-    const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+    const code = parseInt(e.slice(e[1] === 'x' || e[1] === 'X' ? 2 : 1), e[1] === 'x' || e[1] === 'X' ? 16 : 10);
     return Number.isFinite(code) ? String.fromCodePoint(code) : m;
   });
-}
 
 export const escapeText = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 export const escapeAttr = (s: string): string => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;');

@@ -18,9 +18,7 @@ export function render(code: () => JSX.Element, target?: HTMLElement): Rendered 
 }
 
 /** Renders an HTML string's first child node (port of `createRawSnippet`). */
-export function fromHTML(htmlStr: string): Node {
-  const t = document.createElement('template'); t.innerHTML = htmlStr.trim(); return t.content.firstChild!;
-}
+export function fromHTML(htmlStr: string): Node { const t = document.createElement('template'); t.innerHTML = htmlStr.trim(); return t.content.firstChild!; }
 
 export const html = (el: Element): string => el.innerHTML.replace(/<!---->/g, '');
 export const attrs = (el: Element, keys: string[]): Record<string, string | null> => Object.fromEntries(keys.map((k) => [k, el.getAttribute(k)]));
@@ -28,12 +26,10 @@ export const expectSameNodes = (actual: readonly Node[], expected: readonly Node
   expect(actual).toHaveLength(expected.length);
   expected.forEach((n, i) => expect(actual[i]).toBe(n));
 };
-
 export function deferred<T>() {
   let resolve!: (v: T) => void, reject!: (e: unknown) => void;
   return { promise: new Promise<T>((res, rej) => ((resolve = res), (reject = rej))), resolve, reject };
 }
-
 export const advance = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 export const until = <T,>(get: () => T, what = 'condition') =>
   vi.waitFor(() => { flush(); const v = get(); if (!v) throw new Error(`still waiting for ${what}`); return v as NonNullable<Exclude<T, false | 0 | ''>>; }, { timeout: 3000, interval: 10 });
@@ -48,19 +44,11 @@ export function makeRect(a: number | Partial<DOMRect> = {}, top = 0, width = 0, 
   return { ...r, toJSON: () => r } as DOMRect;
 }
 
-export const fireKey = (el: EventTarget, key: string, init: KeyboardEventInit = {}): KeyboardEvent => {
-  const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
-  return (el.dispatchEvent(e), e);
-};
-export const pressKey = (el: EventTarget, key: string, init: KeyboardEventInit = {}) => { const e = fireKey(el, key, init); flush(); return e; };
+export const fireKey = (el: EventTarget, key: string, init: KeyboardEventInit = {}): KeyboardEvent => { const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }); return (el.dispatchEvent(e), e); };
+export const pressKey = (el: EventTarget, key: string, init: KeyboardEventInit = {}) => { const e = fireKey(el, key, init); return (flush(), e); };
 export const pressKeyAsync = async (el: EventTarget, key: string, init: KeyboardEventInit = {}) => { const e = pressKey(el, key, init); await tick(); await tick(); return e; };
-export const firePointer = (el: EventTarget, type: string, init: PointerEventInit = {}, doFlush = false) => {
-  const r = el.dispatchEvent(new PointerEvent(type, { bubbles: true, ...init }));
-  if (doFlush) flush();
-  return r;
-};
-export const fireFocus = (el: EventTarget, type: 'focusin' | 'focusout', relatedTarget: EventTarget | null = null) =>
-  el.dispatchEvent(new FocusEvent(type, { bubbles: true, relatedTarget }));
+export const firePointer = (el: EventTarget, type: string, init: PointerEventInit = {}, doFlush = false) => { const r = el.dispatchEvent(new PointerEvent(type, { bubbles: true, ...init })); if (doFlush) flush(); return r; };
+export const fireFocus = (el: EventTarget, type: 'focusin' | 'focusout', relatedTarget: EventTarget | null = null) => el.dispatchEvent(new FocusEvent(type, { bubbles: true, relatedTarget }));
 export const tapAt = (el: EventTarget, clientX: number, clientY = 50) => {
   firePointer(el, 'pointerdown', { pointerType: 'touch', clientX, clientY });
   firePointer(el, 'pointerup', { pointerType: 'touch', clientX, clientY }, true);
@@ -99,11 +87,9 @@ export function createTestScope(opts: ScopeOptions = {}) {
   const stubProp = <T extends object>(obj: T, key: PropertyKey, desc: PropertyDescriptor) => {
     const prev = Object.getOwnPropertyDescriptor(obj, key);
     Object.defineProperty(obj, key, { configurable: true, ...desc });
-    defer(() => (prev ? Object.defineProperty(obj, key, prev) : Reflect.deleteProperty(obj, key)));
+    return defer(() => (prev ? Object.defineProperty(obj, key, prev) : Reflect.deleteProperty(obj, key)));
   };
-  const hostEl = <K extends keyof HTMLElementTagNameMap>(tag: K, parent: Node = document.body): HTMLElementTagNameMap[K] => {
-    const el = parent.appendChild(document.createElement(tag)); return (defer(() => el.remove()), el);
-  };
+  const hostEl = <K extends keyof HTMLElementTagNameMap>(tag: K, parent: Node = document.body): HTMLElementTagNameMap[K] => { const el = parent.appendChild(document.createElement(tag)); return (defer(() => el.remove()), el); };
   const bodyDiv = (text?: string): HTMLDivElement => { const el = hostEl('div'); if (text !== undefined) el.append(text); return el; };
   const mount = (code: () => JSX.Element, target?: HTMLElement): { target: HTMLElement; container: HTMLElement; view: Rendered; unmount(): void } => {
     const host = target ?? document.body.appendChild(document.createElement('div')), removeHost = target === undefined ? defer(() => host.remove()) : undefined;
@@ -112,16 +98,11 @@ export function createTestScope(opts: ScopeOptions = {}) {
     return { target: host, container: view.container, view, unmount() { try { dispose(); } finally { removeHost?.(); } } };
   };
   const root = (fn: (dispose: () => void) => void): (() => void) => { let stop!: () => void; return createRoot((d) => { stop = defer(d); fn(stop); return stop; }); };
-  const watch = <T,>(fn: () => T): Watched<T> => {
-    const seen = [] as unknown as Watched<T>;
-    Object.defineProperty(seen, 'dispose', { value: root(() => effect(() => void seen.push(fn()))) });
-    return (flush(), seen);
-  };
+  const watch = <T,>(fn: () => T): Watched<T> => { const seen = [] as unknown as Watched<T>; Object.defineProperty(seen, 'dispose', { value: root(() => effect(() => void seen.push(fn()))) }); return (flush(), seen); };
   const spyOn = ((obj: object, key: PropertyKey) => { const spy = (vi.spyOn as (o: object, k: PropertyKey) => { mockRestore(): void })(obj, key); return (defer(() => spy.mockRestore()), spy); }) as typeof vi.spyOn;
   const stubMatchMedia = (match: boolean | ((query: string) => boolean) = false) => {
     let flag = typeof match === 'boolean' ? match : false;
-    const listeners = new Set<(e: Event) => void>();
-    const notify = (doFlush = typeof match === 'function') => { for (const fn of [...listeners]) fn(new Event('change')); if (doFlush) flush(); };
+    const listeners = new Set<(e: Event) => void>(), notify = (doFlush = typeof match === 'function') => { for (const fn of [...listeners]) fn(new Event('change')); if (doFlush) flush(); };
     stubProp(window, 'matchMedia', { writable: true, value: (media: string) => ({ media, get matches() { return typeof match === 'function' ? match(media) : flag; }, addEventListener: (_: string, fn: (e: Event) => void) => listeners.add(fn), removeEventListener: (_: string, fn: (e: Event) => void) => listeners.delete(fn) }) as unknown as MediaQueryList });
     return { listeners, set(next: boolean, fire = false) { flag = next; if (fire) notify(false); }, notify };
   };
@@ -151,10 +132,7 @@ export function createTestScope(opts: ScopeOptions = {}) {
   };
   const stubAnimate = (el: Element): StubAnim[] => {
     const anims: StubAnim[] = [];
-    (el as unknown as { animate: (k: Keyframe[], opts?: KeyframeAnimationOptions) => StubAnim }).animate = (keyframes, o) => {
-      const a: StubAnim = { onfinish: null, cancel: vi.fn(), currentTime: 0, effect: {}, keyframes, opts: o };
-      return (anims.push(a), a);
-    };
+    (el as unknown as { animate: (k: Keyframe[], opts?: KeyframeAnimationOptions) => StubAnim }).animate = (keyframes, o) => { const a: StubAnim = { onfinish: null, cancel: vi.fn(), currentTime: 0, effect: {}, keyframes, opts: o }; return (anims.push(a), a); };
     return anims;
   };
   const spyPropWrites = (target: object, prop: string, proto: object = target) => {
@@ -171,14 +149,12 @@ export function createTestScope(opts: ScopeOptions = {}) {
     };
     let m!: ReturnType<typeof mount>;
     if (o.protoWidth && o.width !== undefined) {
-      const prev = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
-      Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => o.width });
+      const restore = stubProp(HTMLElement.prototype, 'clientWidth', { get: () => o.width });
       try { m = run(); window.dispatchEvent(new Event('resize')); if (o.plotSelector) target.querySelector(o.plotSelector)?.dispatchEvent(new Event('resize')); flush(); }
-      finally { if (prev) Object.defineProperty(HTMLElement.prototype, 'clientWidth', prev); else Reflect.deleteProperty(HTMLElement.prototype, 'clientWidth'); }
+      finally { restore(); }
     } else m = run();
     return { target, view: m.view, svg: target.querySelector<SVGSVGElement>('svg[aria-roledescription=chart]')! };
   };
-
   return { reset, resetSubcase: reset, subcase, defer, deferState, stubProp, hostEl, bodyDiv, mount, mountChart, root, watch, spyOn, stubMatchMedia, stubResizeObserver, stubDialog, setViewportWidth, stubRaf, stubAnimate, spyPropWrites };
 }
 

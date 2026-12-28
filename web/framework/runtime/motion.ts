@@ -89,29 +89,27 @@ function animate(el: Element, options: TransitionConfig, counterpart: Animation 
   if (!options.duration && !options.delay) { onFinish(); return { abort: noop, deactivate: noop, t: () => t2 }; }
   const { delay = 0, css, tick, easing = linear } = options;
   let animation: globalThis.Animation | undefined, getT = () => 1 - t2, finish = onFinish;
+  const play = (frames: Keyframe[], duration: number, onEnd: () => void) => {
+    animation = el.animate(frames, { duration, fill: 'forwards' });
+    animation.finished?.catch(noop); animation.onfinish = () => { if (!aborted) onEnd(); };
+  };
   queueMicrotask(() => {
     if (aborted || shouldAbort?.()) { aborted = true; return; }
     if (typeof el.animate !== 'function') { getT = () => t2; tick?.(t2, 1 - t2); finish(); return; }
     const first: Keyframe[] = [];
     if (t2 === 1 && counterpart === undefined) { tick?.(0, 1); if (css) { const k = toKeyframe(css(0, 1)); first.push(k, k); } }
-    animation = el.animate(first, { duration: delay, fill: 'forwards' });
-    animation.finished?.catch(noop);
-    animation.onfinish = () => {
-      if (aborted) return;
+    play(first, delay, () => {
       animation!.cancel();
       const t1 = counterpart?.t() ?? 1 - t2; counterpart?.abort();
       const delta = t2 - t1, duration = (options.duration ?? 0) * Math.abs(delta), frames: Keyframe[] = [];
       if (duration > 0 && css) for (let i = 0, n = Math.ceil(duration / (1000 / 60)); i <= n; i++) { const t = t1 + delta * easing(i / n); frames.push(toKeyframe(css(t, 1 - t))); }
       if (duration > 0) getT = () => t1 + delta * easing((animation!.currentTime as number) / duration);
-      animation = el.animate(frames, { duration, fill: 'forwards' });
-      animation.finished?.catch(noop);
-      animation.onfinish = () => { if (!aborted) { getT = () => t2; tick?.(t2, 1 - t2); finish(); } };
-    };
+      play(frames, duration, () => { getT = () => t2; tick?.(t2, 1 - t2); finish(); });
+    });
   });
   return {
     abort() { aborted = true; if (animation) { animation.cancel(); animation.effect = null; animation.onfinish = noop; } },
-    deactivate() { finish = noop; },
-    t: () => getT(),
+    deactivate() { finish = noop; }, t: () => getT(),
   };
 }
 
@@ -122,13 +120,11 @@ export function transition<P>(el: Element, fn: TransitionFn<P>, params: (() => P
   let options: TransitionConfig | undefined, introAnim: Animation | undefined, outroAnim: Animation | undefined;
   const getOptions = () => (options ??= untrack(() => fn(el, (params?.() ?? {}) as P, { direction })));
   const manager: Manager = {};
-  if (flags & OUT) {
-    manager.out = (done) => {
-      html.inert = true;
-      const anim = (outroAnim = animate(el, getOptions(), introAnim, 0, () => { el.dispatchEvent(new CustomEvent('outroend')); done(); }));
-      return () => { anim.abort(); introAnim?.abort(); introAnim = undefined; html.inert = inert; if (outroAnim === anim) outroAnim = undefined; };
-    };
-  }
+  if (flags & OUT) manager.out = (done) => {
+    html.inert = true;
+    const anim = (outroAnim = animate(el, getOptions(), introAnim, 0, () => { el.dispatchEvent(new CustomEvent('outroend')); done(); }));
+    return () => { anim.abort(); introAnim?.abort(); introAnim = undefined; html.inert = inert; if (outroAnim === anim) outroAnim = undefined; };
+  };
   if (branchActive) (branchManagers ??= []).push(manager);
   if (flags & IN && intro) {
     const stopIntro = () => { introAnim?.abort(); introAnim = options = undefined; };
@@ -173,7 +169,7 @@ function loop(c: (now: number) => boolean): TaskHandle {
   return { promise, abort() {
     if (!tasks.delete(task) || tasks.size !== 0 || scheduled === null || (scheduledWithRaf && typeof cancelAnimationFrame !== 'function')) return;
     const id = scheduled; scheduled = null;
-    if (scheduledWithRaf) cancelAnimationFrame(id as number); else clearTimeout(id);
+    scheduledWithRaf ? cancelAnimationFrame(id as number) : clearTimeout(id);
   } };
 }
 

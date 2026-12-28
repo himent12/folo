@@ -15,21 +15,19 @@ const isPseudo = (n: SNode): n is Pseudo => n.type === 'pseudo';
 const isElement = (n: SNode) => isPseudo(n) && n.value.startsWith('::');
 const isPseudoClass = (n: SNode): n is Pseudo => isPseudo(n) && !isElement(n);
 const pname = (n: Pseudo) => n.value.replace(/^::?/, '').toLowerCase();
-const hasArgs = (n: Pseudo) => n.nodes.length > 0;
 const isGlobal = (n: SNode): n is Pseudo => isPseudoClass(n) && pname(n) === 'global';
-const isGlobalMarker = (n: SNode): boolean => isGlobal(n) && !hasArgs(n);
+const isGlobalMarker = (n: SNode): boolean => isGlobal(n) && !n.nodes.length;
 const isKeyframes = (n: AtRule): boolean => n.name.replace(PREFIX, '') === 'keyframes';
 const parseSelector = (s: string): selectorParser.Root => selectorParser().astSync(s, { lossless: true });
-const scopedArgs = (n: SNode): Selector[] | null => (isPseudoClass(n) && hasArgs(n) && SCOPED_PSEUDOS.has(pname(n)) ? (n.nodes as Selector[]) : null);
+const scopedArgs = (n: SNode): Selector[] | null => (isPseudoClass(n) && n.nodes.length > 0 && SCOPED_PSEUDOS.has(pname(n)) ? (n.nodes as Selector[]) : null);
 
 function split(sel: Selector): Rel[] {
   const rels: Rel[] = [];
   let cur: Rel = { comb: null, nodes: [], global: false, globalLike: false, scoped: false };
   for (const n of sel.nodes) {
     if (n.type === 'comment') continue;
-    if (n.type !== 'combinator') { cur.nodes.push(n); continue; }
-    if (cur.nodes.length || rels.length || cur.comb) rels.push(cur);
-    cur = { comb: n, nodes: [], global: false, globalLike: false, scoped: false };
+    if (n.type !== 'combinator') cur.nodes.push(n);
+    else { if (cur.nodes.length || rels.length || cur.comb) rels.push(cur); cur = { comb: n, nodes: [], global: false, globalLike: false, scoped: false }; }
   }
   return (rels.push(cur), rels.filter((r) => r.nodes.length > 0));
 }
@@ -37,23 +35,22 @@ function split(sel: Selector): Rel[] {
 function complexRels(sel: Selector): Rel[] {
   return split(sel).map((r) => {
     r.global = relIsGlobal(r, false);
-    const f = r.nodes[0];
-    if (r.nodes.every(isPseudo) && ((!isElement(f!) && pname(f as Pseudo) === 'host') || (isElement(f!) && VIEW_TRANSITION.has(pname(f as Pseudo))))) r.globalLike = true;
-    if (r.nodes.some((s) => isPseudoClass(s) && pname(s) === 'root') && !r.nodes.some((s) => isPseudoClass(s) && pname(s) === 'has')) r.globalLike = true;
+    const f = r.nodes[0]!;
+    if ((r.nodes.every(isPseudo) && ((!isElement(f) && pname(f as Pseudo) === 'host') || (isElement(f) && VIEW_TRANSITION.has(pname(f as Pseudo)))))
+      || (r.nodes.some((s) => isPseudoClass(s) && pname(s) === 'root') && !r.nodes.some((s) => isPseudoClass(s) && pname(s) === 'has'))) r.globalLike = true;
     return r;
   });
 }
 
 function unscopedPseudoClass(n: SNode): boolean {
   if (!isPseudoClass(n)) return false;
-  if (!hasArgs(n)) return true;
+  if (!n.nodes.length) return true;
   const name = pname(n), args = n.nodes as Selector[];
-  if (!SCOPED_PSEUDOS.has(name) || (name === 'not' && args.every((c) => split(c).length === 1))) return true;
-  return args.every((c) => complexRels(c).every((r) => r.global));
+  return !SCOPED_PSEUDOS.has(name) || (name === 'not' && args.every((c) => split(c).length === 1)) || args.every((c) => complexRels(c).every((r) => r.global));
 }
 const relIsGlobal = (r: Rel, outer: boolean): boolean => {
   const f = r.nodes[0];
-  return !!f && isGlobal(f) && (!hasArgs(f) || r.nodes.every((s) => (outer ? isPseudo(s) : unscopedPseudoClass(s) || isElement(s))));
+  return !!f && isGlobal(f) && (!f.nodes.length || r.nodes.every((s) => (outer ? isPseudo(s) : unscopedPseudoClass(s) || isElement(s))));
 };
 function markScoped(rels: Rel[]): void {
   let i = rels.length - 1;
@@ -108,9 +105,8 @@ class Scoper {
   rule(rule: Rule, parent: RuleInfo | null, inGlobal: boolean): void {
     const info = this.info(rule, parent);
     if (inGlobal) { for (const { rels } of info.complexes) this.stripGlobals(rels); rule.selector = info.root.toString(); return void this.container(rule, info, true); }
-    if (info.globalBlock && info.complexes.length === 1 && info.complexes[0]!.rels.length === 1 && info.complexes[0]!.rels[0]!.nodes.length === 1) {
-      this.container(rule, info, true); return void rule.replaceWith(...(rule.nodes ?? []));
-    }
+    if (info.globalBlock && info.complexes.length === 1 && info.complexes[0]!.rels.length === 1 && info.complexes[0]!.rels[0]!.nodes.length === 1)
+      return (this.container(rule, info, true), void rule.replaceWith(...(rule.nodes ?? [])));
     let bumped = false;
     for (let r = parent; r !== null; r = r.parent) if (r.hasLocal) bumped = true;
     for (const { sel, rels } of info.complexes) { markScoped(rels); this.complex(sel, rels, { bumped }, parent !== null); }
@@ -123,7 +119,7 @@ class Scoper {
     for (const r of rels) {
       if (r.global) {
         const g = r.nodes[0] as Pseudo;
-        if (hasArgs(g)) { this.unwrap(g, sel); continue; }
+        if (g.nodes.length) { this.unwrap(g, sel); continue; }
         if (nested && r.comb === null) g.parent!.insertBefore(g, selectorParser.nesting({ value: '&' }));
         if (r.comb?.value.trim() === '') r.comb.remove();
         g.remove();
@@ -154,7 +150,7 @@ class Scoper {
   }
   unwrap(g: Pseudo, sel: Selector): void {
     if (!g.parent) return;
-    if (!hasArgs(g)) return void g.remove();
+    if (!g.nodes.length) return void g.remove();
     const args = g.nodes as Selector[];
     if (args.length > 1 && sel.nodes.filter((n) => n.type !== 'comment').length === 1) {
       for (const a of args) sel.parent!.insertBefore(sel, a.clone() as Selector);
@@ -171,7 +167,7 @@ class Scoper {
     for (const r of rels) {
       for (const n of [...r.nodes]) {
         if (!isGlobal(n) || !n.parent) continue;
-        if (!hasArgs(n) && r.comb?.value.trim() === '' && n === r.nodes[0]) r.comb.remove();
+        if (!n.nodes.length && r.comb?.value.trim() === '' && n === r.nodes[0]) r.comb.remove();
         this.unwrap(n, n.parent as Selector);
       }
       for (const n of r.nodes) { const args = scopedArgs(n); if (args) for (const arg of args) this.stripGlobals(complexRels(arg)); }

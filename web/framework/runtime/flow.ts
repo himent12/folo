@@ -7,8 +7,8 @@ import { enterBranch, exitBranch, leaveBranch, type BranchTransitions } from './
 
 type Falsy = false | 0 | '' | null | undefined;
 interface RowBase { root: Owner; value: JSX.Element; t: BranchTransitions }
-interface FallbackSlot { root: Owner; value: JSX.Element }
 const EMPTY: readonly unknown[] = [];
+// eslint-disable-next-line no-self-compare
 const sameKey = (a: unknown, b: unknown) => a === b || (a !== a && b !== b);
 const settle = (v: JSX.Element): JSX.Element => (typeof v === 'function' && !isReader(v) ? memo(v as () => JSX.Element) : v);
 function resolveChild<A>(ch: unknown, arg?: A): JSX.Element {
@@ -19,11 +19,7 @@ const setItemSignal = <T>(sig: Signal<T>, item: T) => sig.set(typeof item === 'f
 const mountList = (mapped: ReadSignal<JSX.Element[]>): JSX.Element => { owning(mapped); try { mapped.peek(); } catch { /* rethrown on read */ } return reader(() => mapped.get()); };
 const dropRow = (row: RowBase) => { if (row.t !== null) leaveBranch(row.t, row.value); dispose(row.root); };
 const dropRows = (rows: readonly RowBase[], from: number, to: number, note: (e: unknown) => void) => { for (let i = from; i < to; i++) try { dropRow(rows[i]!); } catch (e) { note(e); } };
-function rowValues(rows: readonly RowBase[], n = rows.length): JSX.Element[] {
-  const out = new Array<JSX.Element>(n);
-  for (let i = 0; i < n; i++) out[i] = rows[i]!.value;
-  return out;
-}
+function rowValues(rows: readonly RowBase[], n = rows.length): JSX.Element[] { const out = new Array<JSX.Element>(n); for (let i = 0; i < n; i++) out[i] = rows[i]!.value; return out; }
 function buildRange<R extends RowBase>(target: R[], from: number, to: number, make: (i: number) => R, trimOnThrow = false): void {
   let built = from;
   try { for (let i = from; i < to; i++) { target[i] = make(i); built = i + 1; } }
@@ -49,7 +45,7 @@ function initRow<A, B>(ran: boolean, fn: (a: A, b: B) => JSX.Element, a: A, b: B
   finally { swapOwner(prevOwner); }
 }
 function createListState(parent: Owner | null, props: { fallback?: JSX.Element }) {
-  let fallback: FallbackSlot | null = null, out: JSX.Element[] = [];
+  let fallback: { root: Owner; value: JSX.Element } | null = null, out: JSX.Element[] = [];
   const state = { ran: false, dirty: false };
   const dropTracker = () => { let err: unknown, has = false; return { note(e: unknown) { if (!has) { has = true; err = e; } }, flush() { if (has) deferFlushError(err); } }; };
   const syncFallback = (empty: boolean, note: (e: unknown) => void) => {
@@ -58,10 +54,7 @@ function createListState(parent: Owner | null, props: { fallback?: JSX.Element }
       try { const value = memo(() => { enterBranch(state.ran, false); try { return props.fallback; } finally { exitBranch(); } }); (value as Reader<JSX.Element>)(); fallback = { root, value }; state.dirty = true; }
       catch (e) { disposeSafe(root); throw e; }
       finally { swapOwner(prevOwner); }
-    } else if (!empty && fallback !== null) {
-      const pf = fallback; fallback = null; state.dirty = true;
-      try { dispose(pf.root); } catch (e) { note(e); }
-    }
+    } else if (!empty && fallback !== null) { const pf = fallback; fallback = null; state.dirty = true; try { dispose(pf.root); } catch (e) { note(e); } }
   };
   const finish = (rows: readonly RowBase[], n: number, drops: ReturnType<typeof dropTracker>, nextOut?: JSX.Element[]) => {
     state.ran = true;

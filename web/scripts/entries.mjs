@@ -6,8 +6,15 @@ import { fileURLToPath } from 'node:url';
 
 /** Returns the `web/` root folder from a `web/scripts/*.mjs` module's `import.meta.url`. */
 export const rootFrom = (/** @type {string} */ metaUrl) => resolve(dirname(fileURLToPath(metaUrl)), '..');
+/** Short UTC timestamp (`YYYY-MM-DD-HH-MM`) for output directory names. */
 export const timeStamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+/** Default scratch/report output directory under `D:/folo-build/ui-fast-runtime/` (when `D:/` exists) or `web/shots/`. */
 export const defaultOut = (/** @type {string} */ root, /** @type {string} */ sub) => resolve(existsSync('D:/') ? `D:/folo-build/ui-fast-runtime/${sub}` : resolve(root, 'shots', sub));
+/** Whole elapsed seconds since `started` (`Date.now()`). */
+export const elapsed = (/** @type {number} */ started) => Math.round((Date.now() - started) / 1000);
+/** Throws an Error with `msg` when `ok` is falsy. */
+export const check = (/** @type {unknown} */ ok, /** @type {string} */ msg) => { if (!ok) throw new Error(msg); };
+
 const stripWinPrefix = (/** @type {string} */ p) => p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
 function canonicalPath(/** @type {string} */ p) {
   const s = stripWinPrefix(p);
@@ -31,7 +38,7 @@ export async function buildApps(root, outDir) {
 export function opt(/** @type {string[]} */ args, /** @type {string} */ flag) {
   const i = args.lastIndexOf(flag);
   if (i < 0) return undefined;
-  if (i + 1 >= args.length) throw new Error(`${flag}: missing value`);
+  check(i + 1 < args.length, `${flag}: missing value`);
   return args[i + 1];
 }
 
@@ -60,13 +67,20 @@ export async function launchBrowser({ args = [], fallback = true, logFallback = 
   }
 }
 
+/** Opens a new page in a fresh browser context and optionally attaches `watchPage`. @param {import('playwright-core').Browser} browser @param {{ viewport?: { width: number, height: number }, colorScheme?: 'dark' | 'light', problems?: string[], watch?: Parameters<typeof watchPage>[2] }} [opts] */
+export async function openPage(browser, { viewport = { width: 1440, height: 900 }, colorScheme = 'dark', problems, watch } = {}) {
+  const page = await (await browser.newContext({ viewport, colorScheme })).newPage();
+  if (problems && watch) watchPage(page, problems, watch);
+  return page;
+}
+
 /** Starts a Vite dev or preview server on localhost and returns `{ base, close }`. @param {{ root: string, port: number, prod?: boolean, outDir?: string, build?: boolean, api?: string }} opts @returns {Promise<{ base: string, close(): Promise<void> }>} */
 export async function serveVite({ root, port, prod = false, outDir, build = true, api }) {
   const { createServer, preview } = await import('vite'), listen = { host: '127.0.0.1', port, strictPort: false };
   /** @type {{ resolvedUrls: import('vite').ResolvedServerUrls | null, close(): Promise<void> }} */ let server;
   if (prod) {
-    if (!outDir) throw new Error('serveVite: prod requires outDir');
-    if (build) await buildApps(root, outDir);
+    check(outDir, 'serveVite: prod requires outDir');
+    if (build) await buildApps(root, /** @type {string} */ (outDir));
     server = await preview({ root, logLevel: 'error', build: { outDir }, preview: { ...listen, ...(api ? { proxy: { '/api': { target: api, changeOrigin: true } } } : {}) } });
   } else { server = await createServer({ root, logLevel: 'error', server: listen }); await /** @type {any} */ (server).listen(); }
   return { base: (server.resolvedUrls?.local[0] ?? `http://127.0.0.1:${port}/`).replace(/\/$/, ''), close: () => server.close() };
@@ -87,10 +101,10 @@ export function spawnFolo(binary, foloArgs, { stderr = 'inherit', timeoutMs = 60
   });
   return new Promise((ok, fail) => {
     let out = '';
-    const timer = timeoutMs ? setTimeout(() => { if (!settled) ((settled = true), kill(), fail(new Error(`${binary} serve did not say it listens within ${timeoutMs / 1000} s`))); }, timeoutMs) : null;
-    const clear = () => { if (timer) clearTimeout(timer); };
-    child.on('error', (e) => { clear(); if (!settled) ((settled = true), kill(), fail(new Error(`${binary}: ${e.message}`))); });
-    child.on('exit', (code, signal) => { clear(); if (!settled) ((settled = true), fail(new Error(`${binary} serve exited (${code ?? signal}) before listening`))); else if (listening && !stopping) onExit?.(`${code ?? signal}`); });
+    const abort = (/** @type {string} */ msg, doKill = false) => { if (timer) clearTimeout(timer); if (!settled) ((settled = true), doKill && kill(), fail(new Error(msg))); };
+    const timer = timeoutMs ? setTimeout(() => abort(`${binary} serve did not say it listens within ${timeoutMs / 1000} s`, true), timeoutMs) : null;
+    child.on('error', (e) => abort(`${binary}: ${e.message}`, true));
+    child.on('exit', (code, signal) => { if (!settled) abort(`${binary} serve exited (${code ?? signal}) before listening`); else if (listening && !stopping) onExit?.(`${code ?? signal}`); });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       if (settled) return;
@@ -98,10 +112,7 @@ export function spawnFolo(binary, foloArgs, { stderr = 'inherit', timeoutMs = 60
       for (let nl; (nl = out.indexOf('\n')) !== -1; ) {
         const line = out.slice(0, nl).trim(); out = out.slice(nl + 1);
         if (!line) continue;
-        try {
-          const rec = JSON.parse(line);
-          if (rec?.event === 'listening' && typeof rec.url === 'string') return ((listening = settled = true), clear(), ok({ listening: rec, base: rec.url.replace(/\/$/, ''), close }));
-        } catch {}
+        try { const rec = JSON.parse(line); if (rec?.event === 'listening' && typeof rec.url === 'string') return ((listening = settled = true), timer && clearTimeout(timer), ok({ listening: rec, base: rec.url.replace(/\/$/, ''), close })); } catch {}
       }
     });
   });
