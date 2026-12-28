@@ -232,7 +232,6 @@ impl TemporalConfidenceConfig {
             ],
             unit_open_lo: [base_radius_frac, velocity_ema],
             pos: [obs_weight],
-            ge1: [max_tracks],
         );
         ensure_omni!(
             self.min_confirm_hits >= 1,
@@ -264,6 +263,7 @@ impl TemporalConfidenceConfig {
             "{CTX}: log_odds_clamp must be finite and in (0.0, {MAX_LOG_ODDS_CLAMP}], got {}",
             self.log_odds_clamp
         );
+        check_fields!(self, CTX, ge1: [max_tracks]);
         Ok(())
     }
 }

@@ -101,7 +101,7 @@ impl VenueAdaptConfig {
             self,
             C,
             range: [(steps, 1, MAX_ADAPT_STEPS), (batch_size, 1, MAX_ADAPT_BATCH_SIZE)],
-            pos: [lr, max_grad_norm],
+            pos: [lr],
             nonneg: [anchor_l2],
         );
         ensure_omni!(
@@ -109,6 +109,7 @@ impl VenueAdaptConfig {
             "{C}: min_conf_margin ({}) must be finite in [0.0, 0.5)",
             self.min_conf_margin
         );
+        check_fields!(self, C, pos: [max_grad_norm]);
         Ok(())
     }
 

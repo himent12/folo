@@ -99,8 +99,9 @@ impl TemporalPersistenceConfig {
             self,
             C,
             range: [(max_slots, 1, MAX_PERSISTENCE_SLOTS)],
-            prob: [match_iou, velocity_ema, velocity_damping, min_init_conf],
+            prob: [match_iou],
             nonneg: [reid_max_dist_ratio],
+            prob: [velocity_ema, velocity_damping, min_init_conf],
         );
         Ok(())
     }

@@ -253,8 +253,6 @@ impl AdaptiveCropConfig {
             pos: [pixel_cap, compact_eps],
             unit_open_lo: [ema_alpha, sublinear_gamma, crop_edge_max_frac, full_frame_protect_area_ratio],
             nonneg: [ema_penalty, compact_weight, min_window_salience],
-            prob: [max_sweep_iou, merge_threshold],
-            ge1: [batch_crops, max_det],
         );
         ensure_omni!(
             self.compact_ratio_cap.is_finite() && self.compact_ratio_cap >= 1.0,
@@ -266,6 +264,7 @@ impl AdaptiveCropConfig {
             "{CTX}: sweep_overlap must be finite and in [0.0, 0.9), got {}",
             self.sweep_overlap
         );
+        check_fields!(self, CTX, prob: [max_sweep_iou, merge_threshold], ge1: [batch_crops, max_det]);
         Ok(())
     }
 }

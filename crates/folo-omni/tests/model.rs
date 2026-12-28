@@ -15,6 +15,40 @@ use folo_world::{
 };
 
 #[test]
+fn config_validation_reports_the_first_invalid_setting() {
+    use folo_omni::{
+        AdaptiveCropConfig, OmniError, OmniObjectiveConfig, OmniTrainConfig, TemporalConfidenceConfig,
+        TemporalPersistenceConfig, VenueAdaptConfig,
+    };
+
+    let persistence =
+        TemporalPersistenceConfig { reid_max_dist_ratio: -1.0, velocity_ema: 2.0, ..Default::default() };
+    let venue = VenueAdaptConfig { anchor_l2: -1.0, max_grad_norm: 0.0, ..Default::default() };
+    let crop = AdaptiveCropConfig { compact_ratio_cap: 0.0, batch_crops: 0, ..Default::default() };
+    let temporal = TemporalConfidenceConfig { min_confirm_hits: 0, max_tracks: 0, ..Default::default() };
+    let objective = OmniObjectiveConfig {
+        memory_gap_steps_min: 1,
+        memory_gap_steps_max: 0,
+        feature_style_jitter_alpha: 0.0,
+        ..Default::default()
+    };
+    for (result, key) in [
+        (persistence.validate(), "reid_max_dist_ratio"),
+        (venue.validate(), "anchor_l2"),
+        (crop.validate(), "compact_ratio_cap"),
+        (temporal.validate(), "min_confirm_hits"),
+        (objective.validate(), "memory_gap_steps_min"),
+    ] {
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains(key), "{key} must be checked first, got {err}");
+    }
+
+    let mut train = OmniTrainConfig { self_forcing_prob: 2.0, ..Default::default() };
+    train.ema_power.gamma_0 = -1.0;
+    assert!(matches!(train.validate(&OmniModelConfig::default()), Err(OmniError::Nn(_))));
+}
+
+#[test]
 fn config_validation_scales_and_conversions() {
     for scale in OmniScale::ALL {
         assert_eq!(OmniScale::parse(scale.as_str()).unwrap(), scale);

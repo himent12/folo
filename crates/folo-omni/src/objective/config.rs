@@ -319,13 +319,6 @@ impl OmniObjectiveConfig {
                 small_entity_knockout_prob, sustained_occlusion_prob, prior_grad_scale,
                 feature_style_jitter_prob,
             ],
-            unit_open_lo: [straightness_batch_fraction, feature_style_jitter_alpha],
-            nonneg: [
-                action_prior_loss_weight, laplacian_flow_weight, flow_straightness_weight,
-                perceptual_loss_weight, det_loss_weight, subcell_weight, iou_loss_weight,
-                obj_flow_weight, obj_mask_feather_px, motion_flow_weight, future_feat_weight,
-                jepa_cosine_weight, future_det_weight, temporal_det_weight,
-            ],
         );
         ensure_omni!(
             self.memory_gap_steps_min <= self.memory_gap_steps_max,
@@ -337,6 +330,16 @@ impl OmniObjectiveConfig {
             self.memory_gap_steps_max <= 512,
             "{C}: memory_gap_steps_max ({}) must be <= 512",
             self.memory_gap_steps_max
+        );
+        check_fields!(
+            self, C,
+            unit_open_lo: [straightness_batch_fraction, feature_style_jitter_alpha],
+            nonneg: [
+                action_prior_loss_weight, laplacian_flow_weight, flow_straightness_weight,
+                perceptual_loss_weight, det_loss_weight, subcell_weight, iou_loss_weight,
+                obj_flow_weight, obj_mask_feather_px, motion_flow_weight, future_feat_weight,
+                jepa_cosine_weight, future_det_weight, temporal_det_weight,
+            ],
         );
         for (name, w) in [
             ("loss_cfg.box_gain", self.loss_cfg.box_gain),

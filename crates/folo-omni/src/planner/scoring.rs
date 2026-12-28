@@ -120,7 +120,12 @@ pub(crate) fn validate_actor_critic<M: OmniModel>(
         actor_critic.device(),
         engine.device()
     );
-    check_fields!(config, "OmniPlanner", nonneg: [value_weight, policy_prior_weight], prob: [policy_prior_fraction]);
+    check_fields!(
+        config, "OmniPlanner",
+        nonneg: [value_weight],
+        prob: [policy_prior_fraction],
+        nonneg: [policy_prior_weight],
+    );
     Ok(())
 }
 

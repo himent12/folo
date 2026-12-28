@@ -350,7 +350,6 @@ impl OmniTrainConfig {
             unit_open_lo_f64: [lr_min_ratio, wsd_decay_fraction],
             nonneg_f64: [weight_decay],
             nonneg: [warmup_epochs, grad_clip, context_noise_std],
-            prob: [self_forcing_prob, self_forcing_action_drop_prob],
         );
         if self.use_ema {
             self.ema_power.validate()?;
@@ -370,6 +369,7 @@ impl OmniTrainConfig {
         );
         check_range_usize(C, "terminal_oversample", self.terminal_oversample, 1, 64)?;
         check_range_usize(C, "rare_class_oversample", self.rare_class_oversample, 1, 16)?;
+        check_fields!(self, C, prob: [self_forcing_prob, self_forcing_action_drop_prob]);
         check_range_usize(C, "self_forcing_steps", self.self_forcing_steps, 1, model_cfg.context_len)?;
         if self.objective.sustained_occlusion_prob > 0.0 || self.objective.memory_gap_steps_max > 0 {
             ensure_omni!(
