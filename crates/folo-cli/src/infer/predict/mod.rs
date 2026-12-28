@@ -602,6 +602,7 @@ fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliE
         MultiViewMode::SinglePass
     };
     overrides.multi_view = views.mode(standard);
+    overrides.multi_label = args.multi_label.then_some(true);
     Ok((input, Prepared { views, overrides, options, tracking }))
 }
 

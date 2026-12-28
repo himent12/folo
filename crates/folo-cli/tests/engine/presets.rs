@@ -5,8 +5,8 @@ use folo_vision::model::HeadMode;
 use serde_json::json;
 
 use super::common::{
-    Cli, assert_match, assert_near, described_arg, fastest_preset, read_json, save_coco_model, varr, vf,
-    write_rgb,
+    Cli, assert_match, assert_near, described_arg, fastest_preset, read_json, save_coco_model,
+    save_tiny_v2_model, varr, vf, write_rgb,
 };
 use super::{first_file, tiny_run};
 
@@ -86,6 +86,28 @@ fn presets_resolve_checkpoint_aware_defaults_and_respect_overrides_in_val_and_pr
 }
 
 #[test]
+fn predict_multi_label_keeps_both_classes_per_anchor_only_when_requested() {
+    let t = Cli::new("cli-predict-multi-label").cpu();
+    save_tiny_v2_model(&t.join("model.folo"), &["cat", "dog"], 64, 19);
+    write_rgb(&t.join("sample.png"), 64, 64, [110, 90, 70]);
+
+    // No confidence filtering or suppression. Strides 8, 16 and 32 give 84 anchors.
+    let cmd = "predict --model @model.folo @sample.png --preset fast --conf 0 --iou 1";
+    let single = t.lines(cmd);
+    let multi = t.lines(&format!("{cmd} --multi-label"));
+    assert_eq!(varr(&single[0]["boxes"]).len(), 84);
+    let boxes = varr(&multi[0]["boxes"]);
+    for class in [0, 1] {
+        assert_eq!(boxes.iter().filter(|b| b["class"] == class).count(), 84);
+    }
+    for (lines, enabled) in [(&single, false), (&multi, true)] {
+        let effective = &lines.last().unwrap()["effective"];
+        assert_eq!(effective["multi_label"], enabled);
+        assert_eq!(varr(&effective["overrides"]).iter().any(|v| v == "multi_label"), enabled);
+    }
+}
+
+#[test]
 fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     let tiny = tiny_run();
     let img = first_file(&tiny.images);
@@ -140,10 +162,15 @@ fn profile_command_and_predict_budget_ms_measure_and_recommend_presets() {
     let done = json!({"event": "done", "preset": "accurate", "effective": {"score": "dfl-loop"}});
     assert_match(lines.last().unwrap(), done);
 
-    let ov = t.lines("predict --model {0} {2} --imgsz 64 --budget-ms 10000 --preset fast");
+    let ov = t.lines("predict --model {0} {2} --imgsz 64 --budget-ms 10000 --preset fast --multi-label");
     let want = json!({"recommended": "accurate", "selected": "fast", "overridden": true});
     assert_match(&ov[0]["profile"], want);
-    assert_eq!(ov.last().unwrap()["preset"], "fast");
+    let presets = varr(&ov[0]["profile"]["presets"]);
+    assert_eq!(presets.len(), 3);
+    for preset in presets {
+        assert_eq!(preset["effective"]["multi_label"], true);
+    }
+    assert_match(ov.last().unwrap(), json!({"preset": "fast", "effective": {"multi_label": true}}));
 
     t.ok("val --model {0} --data {1} --save-thresholds @cal.json --workers 1 --imgsz 64 --preset balanced");
     let saved_thr: serde_json::Value = read_json(&t.join("cal.json"));
