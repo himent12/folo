@@ -17,9 +17,13 @@ pub fn revision(watch_tags: bool) -> Option<String> {
 
 /// Runs git in the crate directory; `None` when git is missing, this is not a checkout, or the output is empty.
 pub(crate) fn git(args: &[&str]) -> Option<String> {
+    let s = String::from_utf8(git_stdout(args)?).ok()?.trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn git_stdout(args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git").args(args).output().ok()?;
-    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
+    out.status.success().then_some(out.stdout)
 }
 
 /// Resolve all watch paths and the commit in one process. Let Git locate both worktree-private
@@ -36,26 +40,41 @@ fn checkout_revision(watch_tags: bool) -> Option<String> {
         args.extend(["--git-path", name, "--git-path", &log]);
     }
     args.extend(["--revs-only", "HEAD"]);
-    let Some(output) = git(&args) else {
-        // A non-UTF-8 checkout path need not prevent us from reading the ASCII commit.
-        return git(&["rev-parse", "--verify", "HEAD"]);
-    };
-    parse_revision(&output, watch_tags, branch.is_some(), |path| {
+    let bytes = git_stdout(&args)?;
+    // The commit is still readable when a path is not UTF-8 or contains a line break.
+    let fallback = || git(&["rev-parse", "--verify", "HEAD"]);
+    let Ok(output) = std::str::from_utf8(&bytes) else { return fallback() };
+    parse_revision(output, watch_tags, branch.is_some(), |path| {
         // A missing watch path would make Cargo re-run the script on every build.
         if path.exists() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     })
+    .unwrap_or_else(|()| fallback())
 }
 
-fn parse_revision(output: &str, tags: bool, branch: bool, mut watch: impl FnMut(&Path)) -> Option<String> {
-    let mut lines = output.lines();
-    for path in lines.by_ref().take(2 + usize::from(tags)) {
+fn parse_revision(
+    output: &str,
+    tags: bool,
+    branch: bool,
+    mut watch: impl FnMut(&Path),
+) -> Result<Option<String>, ()> {
+    // Git emits paths verbatim. Validate the complete response before printing any Cargo directives.
+    let fields: Vec<_> = output.lines().collect();
+    let common = 2 + usize::from(tags);
+    let (paths, tail) = fields.split_at_checked(common + 2 * usize::from(branch)).ok_or(())?;
+    let sha = match tail {
+        [] => None, // unborn HEAD
+        [s] if matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some((*s).to_owned())
+        }
+        _ => return Err(()),
+    };
+    for path in &paths[..common] {
         watch(Path::new(path));
     }
-    if branch {
-        let loose = Path::new(lines.next()?);
-        let log = Path::new(lines.next()?);
+    if let [loose, log] = &paths[common..] {
+        let (loose, log) = (Path::new(loose), Path::new(log));
         // After pack-refs, the next commit creates a loose ref without changing HEAD or
         // packed-refs. Prefer the branch's reflog, or the enclosing directory if logs are off.
         if loose.is_file() {
@@ -66,9 +85,7 @@ fn parse_revision(output: &str, tags: bool, branch: bool, mut watch: impl FnMut(
             watch(dir);
         }
     }
-    let sha = lines.next()?;
-    (matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) && lines.next().is_none())
-        .then(|| sha.to_owned())
+    Ok(sha)
 }
 
 #[cfg(test)]
@@ -80,24 +97,45 @@ mod tests {
         let dir = folo_test_support::TestDir::new("git-revision");
         let heads = dir.join("refs/heads");
         std::fs::create_dir_all(&heads).unwrap();
-        let loose = heads.join("topic");
+        let loose = heads.join("nested/topic");
         let log = dir.join("reflog");
         let sha = "1234567890abcdef1234567890abcdef12345678";
         let paths = "private/HEAD\r\nshared/packed-refs";
-        assert_eq!(parse_revision(&format!("{paths}\r\n{sha}"), false, false, |_| {}).as_deref(), Some(sha));
+        let common = [Path::new("private/HEAD"), Path::new("shared/packed-refs")];
+        let sha256 = "a".repeat(64);
+        for hash in [sha, sha256.as_str()] {
+            let mut watched = Vec::new();
+            let detached = parse_revision(&format!("{paths}\r\n{hash}\r\n"), false, false, |p| {
+                watched.push(p.to_owned());
+            });
+            assert_eq!(detached.unwrap().as_deref(), Some(hash));
+            assert_eq!(watched, common);
+        }
         let output = format!("{paths}\r\nshared/refs/tags\r\n{}\r\n{}", loose.display(), log.display());
-        assert_eq!(parse_revision(&output, true, true, |_| {}), None);
+        let mut unborn = Vec::new();
+        assert_eq!(parse_revision(&output, true, true, |p| unborn.push(p.to_owned())), Ok(None));
+        assert_eq!(unborn, [common[0], common[1], Path::new("shared/refs/tags"), &heads]);
         for expected in [&heads, &log, &loose] {
             if expected != &heads {
+                std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
                 std::fs::write(expected, sha).unwrap();
             }
             let mut watched = Vec::new();
             let got =
                 parse_revision(&format!("{output}\r\n{sha}"), true, true, |p| watched.push(p.to_owned()));
-            assert_eq!(got.as_deref(), Some(sha));
-            assert_eq!(watched.len(), 4);
-            assert_eq!(watched[2], Path::new("shared/refs/tags"));
-            assert_eq!(&watched[3], expected);
+            assert_eq!(got.unwrap().as_deref(), Some(sha));
+            assert_eq!(watched, [common[0], common[1], Path::new("shared/refs/tags"), expected]);
+        }
+    }
+
+    #[test]
+    fn malformed_paths_fall_back_before_any_watches_are_emitted() {
+        let sha = "1234567890abcdef1234567890abcdef12345678";
+        let output = format!("private/HEAD\nshared\npath/packed-refs\n{sha}");
+        let extra = format!("private/HEAD\nshared/packed-refs\n{sha}\nextra");
+        for bad in [output.as_str(), extra.as_str(), "private/HEAD\nshared/packed-refs\nHEAD", "private/HEAD"]
+        {
+            assert!(parse_revision(bad, false, false, |_| panic!("unexpected watch")).is_err());
         }
     }
 }
