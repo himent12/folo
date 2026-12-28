@@ -224,21 +224,20 @@ fn validation_rejects_invalid_configs_alpha_nms_and_images() {
     let nms = NmsConfig::default();
 
     let ok_cfg = OmniTileConfig::new(32, 32);
-    check_bad_cases(
-        [
-            OmniTileConfig::new(0, 32),
-            OmniTileConfig::new(32, 0),
-            ok_cfg.clone().with_overlap(-0.1, 0.2),
-            ok_cfg.clone().with_overlap(1.0, 0.2),
-            ok_cfg.clone().with_overlap(0.2, f32::NAN),
-            ok_cfg.clone().with_batch_tiles(0),
-            ok_cfg.clone().with_merge_threshold(-0.01),
-            ok_cfg.clone().with_merge_threshold(1.01),
-            ok_cfg.clone().with_merge_threshold(f32::NAN),
-            ok_cfg.clone().with_max_det(0),
-        ],
-        |c| c.validate().and_then(|()| detect_image_tiled(&model, &img, &nms, 0.5, c).map(|_| ())),
-    );
+    for bad in [
+        OmniTileConfig::new(0, 32),
+        OmniTileConfig::new(32, 0),
+        ok_cfg.clone().with_overlap(-0.1, 0.2),
+        ok_cfg.clone().with_overlap(1.0, 0.2),
+        ok_cfg.clone().with_overlap(0.2, f32::NAN),
+        ok_cfg.clone().with_batch_tiles(0),
+        ok_cfg.clone().with_merge_threshold(-0.01),
+        ok_cfg.clone().with_merge_threshold(1.01),
+        ok_cfg.clone().with_merge_threshold(f32::NAN),
+        ok_cfg.clone().with_max_det(0),
+    ] {
+        assert!(bad.validate().is_err() && detect_image_tiled(&model, &img, &nms, 0.5, &bad).is_err());
+    }
     for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(detect_image_tiled(&model, &img, &nms, bad_alpha, &ok_cfg).is_err());
     }

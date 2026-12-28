@@ -289,15 +289,14 @@ fn diverse_futures_rejects_invalid_configs_and_inputs() {
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1);
     let nms = NmsConfig::default();
 
-    check_bad_cases(
-        [
-            DiverseFutureConfig::default().with_num_futures(0),
-            DiverseFutureConfig::default().with_num_futures(65),
-            DiverseFutureConfig::default().with_horizon(0),
-            DiverseFutureConfig::default().with_horizon(65),
-        ],
-        |c| c.validate().and_then(|()| run_df(&model, &frames, None, c, &sample_cfg, &nms).map(|_| ())),
-    );
+    for bad in [
+        DiverseFutureConfig::default().with_num_futures(0),
+        DiverseFutureConfig::default().with_num_futures(65),
+        DiverseFutureConfig::default().with_horizon(0),
+        DiverseFutureConfig::default().with_horizon(65),
+    ] {
+        assert!(bad.validate().is_err() && run_df(&model, &frames, None, &bad, &sample_cfg, &nms).is_err());
+    }
     let valid_cfg = DiverseFutureConfig::default().with_num_futures(2).with_horizon(2);
     assert!(run_df(&model, &[], None, &valid_cfg, &sample_cfg, &nms).is_err());
     for actions in [

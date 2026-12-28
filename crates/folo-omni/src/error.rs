@@ -97,11 +97,6 @@ macro_rules! pub_accessors {
         pub fn $fn_name(&self) -> $ty { self.$field.$method() }
         $crate::error::pub_accessors!($($rest)*);
     };
-    ($(#[$meta:meta])* fn $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])*
-        pub fn $fn_name(&$self) -> $ty { $body }
-        $crate::error::pub_accessors!($($rest)*);
-    };
     ($(#[$meta:meta])* const $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr; $($rest:tt)*) => {
         $(#[$meta])*
         pub const fn $fn_name(&$self) -> $ty { $body }
@@ -146,10 +141,6 @@ macro_rules! check_fields {
     }};
     ($self:expr, $ctx:expr, opt_prob: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
         $( if let Some(v) = $self.$f { $crate::error::check_prob_f32($ctx, stringify!($f), v)?; } )+
-        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
-    }};
-    ($self:expr, $ctx:expr, opt_unit_open_lo: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
-        $( if let Some(v) = $self.$f { $crate::error::check_unit_open_lo_f32($ctx, stringify!($f), v)?; } )+
         $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
     }};
     ($self:expr, $ctx:expr, pos_f64: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{

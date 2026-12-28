@@ -419,14 +419,15 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
         pairs_close(
             &[
                 (fg.as_tensor(), fc.as_tensor(), "features"),
-                (
-                    &ac_gpu.predict_value(fg.as_tensor()).unwrap(),
-                    &ac_cpu.predict_value(fc.as_tensor()).unwrap(),
-                    "value",
-                ),
                 (&dg.entropy().unwrap(), &dc.entropy().unwrap(), "entropy"),
             ],
+            3e-3,
+        );
+        close(
+            &ac_gpu.predict_value(fg.as_tensor()).unwrap(),
+            &ac_cpu.predict_value(fc.as_tensor()).unwrap(),
             4e-3,
+            "value",
         );
         if sota {
             let layout = OmniRlFeatureMode::ObjectRelations;
@@ -440,14 +441,9 @@ fn gpu_vs_cpu_parity_legacy_and_geospatial_q_critic() {
             );
             let (lc, _) = expected_q_actor_loss(&dc, &qc, None, 1.5, 0.01, 0.0, true, None).unwrap();
             let (lg, _) = expected_q_actor_loss(&dg, &qg, None, 1.5, 0.01, 0.0, true, None).unwrap();
-            pairs_close(
-                &[
-                    (gpu_f.as_tensor(), cpu.as_tensor(), "object relations"),
-                    (&qg, &qc, "q_vals"),
-                    (&lg, &lc, "expected_q"),
-                ],
-                5e-3,
-            );
+            close(gpu_f.as_tensor(), cpu.as_tensor(), 3e-3, "object relations");
+            close(&qg, &qc, 4e-3, "q_vals");
+            close(&lg, &lc, 5e-3, "expected_q");
             assert_eq!(
                 ac_cpu.select_action(ec.omni_model(), ec.state(), &space, true, &mut Rng::seed(1)).unwrap(),
                 ac_gpu.select_action(eg.omni_model(), eg.state(), &space, true, &mut Rng::seed(1)).unwrap()

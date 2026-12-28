@@ -249,32 +249,18 @@ pub fn assert_detections_bits_eq(a: &[Detection], b: &[Detection], label: &str) 
     }
 }
 
-fn box_within(a: Xyxy, b: Xyxy, eps: f32) -> bool {
-    a.to_array().into_iter().zip(b.to_array()).all(|(x, y)| (x - y).abs() <= eps)
-}
-
 #[track_caller]
 pub fn assert_box_close(got: Xyxy, want: Xyxy, eps: f32, label: &str) {
-    assert!(box_within(got, want, eps), "{label}: got {got:?}, want {want:?} (eps={eps})");
+    assert!(
+        got.to_array().into_iter().zip(want.to_array()).all(|(a, b)| (a - b).abs() <= eps),
+        "{label}: got {got:?}, want {want:?} (eps={eps})"
+    );
 }
 
 #[track_caller]
 pub fn assert_dets_close(got: &[Detection], want: &[Detection], score_tol: f32, box_tol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: count mismatch ({} vs {})", got.len(), want.len());
-    let close_det = |a: &Detection, b: &Detection| {
-        a.class == b.class && (a.score - b.score).abs() <= score_tol && box_within(a.bbox, b.bbox, box_tol)
-    };
-    let mut used = vec![false; want.len()];
-    for (i, a) in got.iter().enumerate() {
-        if let Some(j) = (!used[i] && close_det(a, &want[i])).then_some(i).or_else(|| {
-            (score_tol > 0.0)
-                .then(|| want.iter().enumerate().position(|(j, b)| !used[j] && close_det(a, b)))
-                .flatten()
-        }) {
-            used[j] = true;
-            continue;
-        }
-        let b = &want[i];
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
         assert_eq!(a.class, b.class, "{label}[{i}]: class mismatch");
         assert!((a.score - b.score).abs() <= score_tol, "{label}[{i}]: score {} vs {}", a.score, b.score);
         assert_box_close(a.bbox, b.bbox, box_tol, &format!("{label}[{i}]"));
