@@ -564,6 +564,9 @@ fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
     use folo_vision::DistillConfig;
 
     let dir = TestDir::new("copy-distillation");
+    let teacher_file = dir.join("test teacher.folo");
+    wr(&teacher_file, b"fixture");
+    let path = folo_api::json::path(&teacher_file);
     let vfm = dir.join("features");
     std::fs::create_dir(&vfm).unwrap();
     let bank = folo_api::json::path(&vfm);
@@ -573,10 +576,10 @@ fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
         gt_verify: true,
         iou_gain: 0.125,
         close_scale: 0.25,
-        ..DistillConfig::new("folo-s")
+        ..DistillConfig::new(&path)
     };
     for expected in [
-        DistillConfig::new("folo-s"),
+        DistillConfig::new(path),
         teacher.clone(),
         DistillConfig { close_scale: 0.0, ..DistillConfig::new_vfm(&bank, 1.0) },
         DistillConfig { vfm_dir: Some(bank.clone()), vfm_gain: 0.5, ..teacher },
