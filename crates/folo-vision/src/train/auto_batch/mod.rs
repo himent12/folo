@@ -74,6 +74,13 @@ pub struct AutoBatchRequest {
     /// Whether Channel-Wise Knowledge Distillation (`distill.cwd_gain > 0`) is enabled on `[P3, P4, P5]`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distill_cwd: bool,
+    /// Whether to retain the differentiable CrossKD tail and train any required projections.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distill_cross_kd: bool,
+    /// Primary teacher for CrossKD when an ensemble's largest teacher supplies `teacher_config`.
+    /// Also supplies the ordinary teacher shape if CrossKD is enabled and no other shape is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_kd_teacher_config: Option<folo_nn::io::ModelConfig>,
     /// Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distill_vfm_channels: Option<usize>,
@@ -133,6 +140,8 @@ impl AutoBatchRequest {
             },
             teacher_config: None,
             distill_cwd: cfg.distill.as_ref().is_some_and(|d| d.has_teacher() && d.cwd_gain > 0.0),
+            distill_cross_kd: cfg.distill.as_ref().is_some_and(|d| d.has_teacher() && d.cross_kd_gain > 0.0),
+            cross_kd_teacher_config: None,
             distill_vfm_channels: None,
             distill_vfm_p4_channels: None,
             aux_head: cfg.aux_head_gain > 0.0,
@@ -148,6 +157,8 @@ impl AutoBatchRequest {
         pub fn with_teacher_config(teacher_config: folo_nn::io::ModelConfig) => teacher_config = Some(teacher_config);
         /// Enable or disable CWD working-memory accounting (`distill.cwd_gain > 0`).
         pub fn with_distill_cwd(enabled: bool) => distill_cwd = enabled;
+        /// Enable or disable CrossKD accounting (`distill.cross_kd_gain > 0`).
+        pub fn with_distill_cross_kd(enabled: bool) => distill_cross_kd = enabled;
         /// Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
         pub fn with_distill_vfm_channels(channels: Option<usize>) => distill_vfm_channels = channels;
         /// Attach precomputed VFM P4 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
@@ -182,7 +193,11 @@ impl AutoBatchRequest {
         if let Some(t) = &self.teacher_arch {
             parse_scale(t)?;
         }
-        for (name, mc) in [("model_config", &self.model_config), ("teacher_config", &self.teacher_config)] {
+        for (name, mc) in [
+            ("model_config", &self.model_config),
+            ("teacher_config", &self.teacher_config),
+            ("cross_kd_teacher_config", &self.cross_kd_teacher_config),
+        ] {
             if let Some(mc) = mc {
                 mc.validate().map_err(|e| Error::Config(format!("auto_batch: invalid {name}: {e}")))?;
             }

@@ -5,7 +5,7 @@ use folo_nn::optim::OptimKind;
 use serde::{Deserialize, Serialize};
 
 use super::{AutoBatchRequest, parse_arch};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::head::Detect;
 use crate::model::v2::{FoloV2Config, ScalingV2};
 use crate::model::{HeadMode, Scaling};
@@ -145,18 +145,16 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         *max_fixed = (*max_fixed).max(mul(max_w, 4));
     };
     let s_elem = st.elem();
-    if req.teacher_arch.is_some() || req.teacher_params.is_some() || req.teacher_config.is_some() {
+    let fallback = match (&req.teacher_config, &req.teacher_arch) {
+        (None, Some(arch)) => Some(model_config_for(arch, req.num_classes, req.teacher_head)?),
+        _ => None,
+    };
+    // A standalone caller can supply just the primary teacher's shape and a parameter count.
+    let primary = req.cross_kd_teacher_config.as_ref().filter(|_| req.distill_cross_kd);
+    let teacher = req.teacher_config.as_ref().or(fallback.as_ref()).or(primary);
+    if teacher.is_some() || req.teacher_params.is_some() {
         let t_elem = if req.amp { 2 } else { 4 };
-        let t_stats = match (&req.teacher_config, &req.teacher_arch) {
-            (Some(tc), _) => Some(analyze_model(tc, imgsz, req.amp, false)?),
-            (None, Some(ta)) => Some(analyze_model(
-                &model_config_for(ta, req.num_classes, req.teacher_head)?,
-                imgsz,
-                req.amp,
-                false,
-            )?),
-            (None, None) => None,
-        };
+        let t_stats = teacher.map(|tc| analyze_model(tc, imgsz, req.amp, false)).transpose()?;
         let t_params =
             req.teacher_params.map(|p| p as u64).or_else(|| t_stats.as_ref().map(|s| s.params)).unwrap_or(0);
         fixed = add(fixed, mul(t_params, t_elem));
@@ -186,6 +184,21 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
             }
             add_adapter_fixed(&mut fixed, &mut max_fixed, ad_w, ad_b, ad_max_w);
         }
+    }
+    if req.distill_cross_kd {
+        let tc = primary.or(teacher).filter(|tc| tc.is_v2()).ok_or_else(|| {
+            Error::Config("auto_batch: CrossKD requires a FOLO v2 teacher architecture or config".into())
+        })?;
+        let cross = analyze_cross_kd(st.cross_widths, &FoloV2Config::from_model_config(tc)?, imgsz, req.amp);
+        fixed = add(fixed, trainable_fixed_bytes(req.optimizer, cross.params, cross.conv_weight_params, 0));
+        if req.amp {
+            // Autocast caches F16 copies of the projections' F32 weights and biases.
+            fixed = add(fixed, mul(cross.params, 2));
+        }
+        max_fixed = max_fixed.max(mul(cross.max_weight_elems, 4));
+        per_sample = add(per_sample, cross.per_sample_bytes);
+        max_single = max_single.max(cross.max_single_tensor);
+        st.convs.extend(cross.convs);
     }
     for (cs, h, opt_c_vfm) in [
         (st.neck_channels[2], imgsz / 32, req.distill_vfm_channels),
@@ -343,6 +356,7 @@ struct ModelStats {
     eval_forward_bytes: u64,
     max_single_tensor: u64,
     neck_channels: [usize; 3],
+    cross_widths: (usize, usize),
     convs: Vec<ConvWgradShape>,
 }
 
@@ -527,6 +541,8 @@ impl ModelStats {
     ) {
         let [hidden, c2] = crate::model::head::Detect::box_widths(chs[0], reg_max, compact);
         let c3 = crate::model::head::Detect::cls_width(chs[0], nc, cls_channels);
+        // CrossKD taps conv0, before the compact box branch widens from 24 to 32.
+        self.cross_widths = (hidden, c3);
         for (&cin, &s) in chs.iter().zip(&[8usize, 16, 32]) {
             let h = imgsz / s;
             self.conv(cin, hidden, 3, 1, h);
@@ -548,6 +564,37 @@ impl ModelStats {
         self.per_sample_bytes = add(self.per_sample_bytes, mul(work, if o2o { 2 } else { 1 }));
         self.max_single_tensor = self.max_single_tensor.max(box_b).max(cls_b);
     }
+}
+
+// Only the extra graph from Teacher::cross_forward. The frozen parameters, ordinary teacher
+// forward and targets are already resident. forward_cross_tail bypasses FDR, IoU and o2o.
+fn analyze_cross_kd((sb, sc): (usize, usize), teacher: &FoloV2Config, imgsz: usize, amp: bool) -> ModelStats {
+    let mut cross = ModelStats::new(amp, true);
+    let t = ScalingV2::of(teacher);
+    let adapted = (sb, sc) != (t.c_box, t.c_cls);
+    let anchors = total_anchors(imgsz);
+    for (cs, ct, logits) in [(sb, t.c_box, 4 * teacher.reg_max), (sc, t.c_cls, teacher.num_classes)] {
+        for h in [imgsz / 8, imgsz / 16, imgsz / 32] {
+            // DistillAdapters creates BOTH triples if either width differs. Only these
+            // convolutions need parameter gradients, optimizer state and split-K weight-gradient scratch.
+            if adapted {
+                cross.conv2d_bias(cs, ct, 1, h);
+            }
+            // Student taps alias existing activations. Budget their extra gradient, plus
+            // pre/post-activation maps and their gradients through the frozen 3x3.
+            let tap = cross.sq_bytes(cs, h);
+            let tail = cross.sq_bytes(ct, h);
+            cross.add_act(add(tap, mul(tail, 4)), 0, tap.max(tail));
+        }
+        // Frozen 1x1 outputs and gradients at each level, concatenated logits and
+        // gradients (also in F16 under AMP), and F32 loss workspace.
+        let full = mul3(logits as u64, anchors, 4);
+        let level = mul3(logits as u64, anchors, cross.elem());
+        cross.add_act(add(mul(level, if amp { 4 } else { 2 }), mul(full, 3)), 0, full);
+    }
+    // Optional GT verification weight for each anchor.
+    cross.add_act(mul(anchors, 4), 0, mul(anchors, 4));
+    cross
 }
 
 fn analyze_model(cfg: &ModelConfig, imgsz: usize, amp: bool, record_convs: bool) -> Result<ModelStats> {
@@ -611,6 +658,7 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
     }
     let levels = [(c16, h8), (c19, h16), (c22, h32)];
     st.neck_channels = [c16, c19, c22];
+    st.cross_widths = (s.c_box, s.c_cls);
     for (cin, h) in levels {
         st.v2_box_branch(cin, s.c_box, cfg.reg_max, h, cfg.iou_head);
         st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, h);
