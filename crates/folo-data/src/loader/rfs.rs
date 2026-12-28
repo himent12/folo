@@ -6,7 +6,7 @@
 //! `epoch_len = sum_i base_i + floor(sum_i frac_i)` across all epochs via deterministic `O(N)`
 //! systematic fractional sampling.
 
-use crate::dataset::Dataset;
+use crate::dataset::{Dataset, soft_scores::is_valid_score};
 use crate::error::{DataError, Result};
 use crate::rng::Rng;
 use std::collections::HashMap;
@@ -33,13 +33,47 @@ pub(super) struct RepeatFactorSampler {
 ///
 /// Multiple boxes of the same class inside a single image count once toward `f_c`. Images without boxes
 /// receive `r_i = 1.0`. Arbitrary `u32` class IDs are handled safely even if they exceed `ds.class_names().len()`.
-pub(super) fn compute_repeat_factors(ds: &dyn Dataset, t: f64) -> Vec<f64> {
-    let n = ds.len();
+fn compute_repeat_factors(ds: &dyn Dataset, t: f64, ignore_below: f32) -> Result<Vec<f64>> {
+    if ignore_below == 0.0 {
+        return factors_from_classes(ds.len(), t, |i| Ok(ds.boxes(i).iter().map(|b| b.class)));
+    }
+    factors_from_classes(ds.len(), t, |i| {
+        let boxes = ds.boxes(i);
+        let scores = ds.weights(i);
+        if let Some(ws) = scores {
+            if ws.len() != boxes.len() {
+                return Err(DataError::Format(format!(
+                    "RFS image {i}: {} boxes but {} weights",
+                    boxes.len(),
+                    ws.len()
+                )));
+            }
+            if let Some(j) = ws.iter().position(|&s| !is_valid_score(s)) {
+                return Err(DataError::Format(format!(
+                    "RFS image {i}: weight {j} must be finite in (0, 1], got {}",
+                    ws[j]
+                )));
+            }
+        }
+        Ok(boxes
+            .iter()
+            .enumerate()
+            .filter_map(move |(j, b)| scores.is_none_or(|ws| ws[j] >= ignore_below).then_some(b.class)))
+    })
+}
+
+// Use the same class selection for both passes. In particular, a rare class may be active
+// elsewhere while appearing only as an ignore region in this image.
+fn factors_from_classes<I: Iterator<Item = u32>>(
+    n: usize,
+    t: f64,
+    classes: impl Fn(usize) -> Result<I>,
+) -> Result<Vec<f64>> {
     let mut img_count: HashMap<u32, usize> = HashMap::new();
     let mut seen: Vec<u32> = Vec::new();
     for i in 0..n {
         seen.clear();
-        seen.extend(ds.boxes(i).iter().map(|b| b.class));
+        seen.extend(classes(i)?);
         seen.sort_unstable();
         seen.dedup();
         for &c in &seen {
@@ -58,21 +92,21 @@ pub(super) fn compute_repeat_factors(ds: &dyn Dataset, t: f64) -> Vec<f64> {
     let mut factors = Vec::with_capacity(n);
     for i in 0..n {
         let mut r_i = 1.0_f64;
-        for b in ds.boxes(i) {
-            if let Some(&r_c) = class_repeat.get(&b.class) {
+        for c in classes(i)? {
+            if let Some(&r_c) = class_repeat.get(&c) {
                 r_i = r_i.max(r_c);
             }
         }
         factors.push(r_i);
     }
-    factors
+    Ok(factors)
 }
 
 impl RepeatFactorSampler {
     /// Builds the constant-length RFS schedule for `ds` at threshold `t` (`0.0 < t <= 1.0`).
-    pub(super) fn new(ds: &dyn Dataset, t: f32) -> Result<Self> {
+    pub(super) fn new(ds: &dyn Dataset, t: f32, ignore_below: f32) -> Result<Self> {
         debug_assert!(t.is_finite() && t > 0.0 && t <= 1.0);
-        let factors = compute_repeat_factors(ds, f64::from(t));
+        let factors = compute_repeat_factors(ds, f64::from(t), ignore_below)?;
         Self::from_factors(&factors)
     }
 
@@ -208,6 +242,9 @@ mod tests {
         fn boxes(&self, index: usize) -> &[BBox] {
             self.inner.boxes(index)
         }
+        fn weights(&self, index: usize) -> Option<&[f32]> {
+            self.inner.weights(index)
+        }
         fn class_names(&self) -> &[String] {
             self.inner.class_names()
         }
@@ -245,7 +282,8 @@ mod tests {
             gets: AtomicUsize::new(0),
         };
 
-        let factors = compute_repeat_factors(&ds, 0.25);
+        let factors = compute_repeat_factors(&ds, 0.25, 0.0).unwrap();
+        assert_eq!(compute_repeat_factors(&ds, 0.25, 0.3).unwrap(), factors);
         assert_eq!(ds.gets.load(Ordering::Relaxed), 0, "RFS must never decode images");
         assert_eq!(factors.len(), 36);
         for (i, &r) in factors.iter().enumerate() {
@@ -258,7 +296,7 @@ mod tests {
             assert!((r - want).abs() < 1e-12, "image {i}: got {r}, want {want}");
         }
 
-        let sampler = RepeatFactorSampler::new(&ds, 0.25).unwrap();
+        let sampler = RepeatFactorSampler::new(&ds, 0.25, 0.0).unwrap();
         assert_eq!(ds.gets.load(Ordering::Relaxed), 0);
         // base_total = 25*1 + 4*1 + 1*3 + 6*1 = 38; frac_total = 4*0.5 = 2.0 => extra_count = 2 => epoch_len = 40.
         assert_eq!((sampler.epoch_len(), sampler.extra_count), (40, 2));
@@ -284,13 +322,89 @@ mod tests {
     }
 
     #[test]
+    fn rfs_uses_only_active_classes_in_both_passes_and_keeps_mask_targets() {
+        use crate::{DataLoader, LoaderConfig};
+        use std::sync::Arc;
+
+        // N=16, t=1/4: each singleton class gets two copies. Class 1 appears in three
+        // images, but only image 2 has a positive, exactly at the threshold.
+        let mut samples = vec![mk_sample(&[0]); 16];
+        samples[0] = Sample { weights: Some(vec![0.8, 0.3_f32.next_down()]), ..mk_sample(&[0, 1]) };
+        samples[1] = Sample { weights: Some(vec![0.15]), ..mk_sample(&[1]) };
+        samples[2] = Sample { weights: Some(vec![0.2, 0.3]), ..mk_sample(&[1, 1]) };
+        samples[3] = mk_sample(&[2]); // No scores, still a positive.
+        let ds = Arc::new(CountingDs {
+            inner: InMemoryDataset {
+                samples,
+                classes: ["common", "rare", "unscored"].map(String::from).into(),
+                split: Split::Train,
+            },
+            gets: AtomicUsize::new(0),
+        });
+        let cfg = LoaderConfig {
+            batch_size: 18,
+            imgsz: 32,
+            workers: 0,
+            repeat_factor_t: 0.25,
+            shuffle: false,
+            augment: None,
+            ..LoaderConfig::default()
+        };
+        let loader = DataLoader::new_with_rfs_ignore_below(ds.clone(), cfg.clone(), 0.3).unwrap();
+        let legacy = DataLoader::new(ds.clone(), cfg.clone()).unwrap();
+        let disabled = DataLoader::new_with_rfs_ignore_below(ds.clone(), cfg.clone(), 0.0).unwrap();
+        for bad in [-0.1, 1.0, f32::NAN, f32::INFINITY] {
+            assert!(DataLoader::new_with_rfs_ignore_below(ds.clone(), cfg.clone(), bad).is_err());
+        }
+        assert_eq!((loader.epoch_len(), legacy.epoch_len()), (18, 17));
+        for epoch in 0..4 {
+            let order = loader.order(epoch);
+            assert_eq!(&order[..6], &[0, 1, 2, 2, 3, 3]);
+            assert_eq!(&order[6..], &(4..16).collect::<Vec<_>>());
+            assert_eq!(legacy.order(epoch), disabled.order(epoch));
+        }
+        assert_eq!(ds.gets.load(Ordering::Relaxed), 0);
+        assert_eq!(legacy.epoch(0).next().unwrap().unwrap(), disabled.epoch(0).next().unwrap().unwrap());
+        let batch = loader.epoch(0).next().unwrap().unwrap();
+        let weights = batch.target_weights.unwrap();
+        assert_eq!(weights.len(), batch.targets.len());
+        assert_eq!(&weights[..9], &[0.8, 0.3_f32.next_down(), 0.15, 0.2, 0.3, 0.2, 0.3, 1.0, 1.0]);
+        assert_eq!(batch.targets[1][1], 1.0);
+        assert_eq!(batch.targets[2][..2], [1.0, 1.0]);
+    }
+
+    #[test]
+    fn rfs_checks_scores_only_when_filtering() {
+        let mut ds = InMemoryDataset {
+            samples: vec![mk_sample(&[0])],
+            classes: vec!["a".into()],
+            split: Split::Train,
+        };
+        for bad in
+            [vec![], vec![1.0, 0.2], vec![f32::NAN], vec![f32::INFINITY], vec![0.0], vec![-0.1], vec![1.1]]
+        {
+            ds.samples[0].weights = Some(bad);
+            assert!(RepeatFactorSampler::new(&ds, 0.5, 0.3).is_err());
+            assert_eq!(RepeatFactorSampler::new(&ds, 0.5, 0.0).unwrap().epoch_len(), 1);
+        }
+        // With RFS off, the threshold alone must not trigger a score scan.
+        let loader = crate::DataLoader::new_with_rfs_ignore_below(
+            std::sync::Arc::new(ds),
+            crate::LoaderConfig::default(),
+            0.3,
+        )
+        .unwrap();
+        assert_eq!(loader.epoch_len(), 1);
+    }
+
+    #[test]
     fn empty_boxes_dataset_and_top_up_rounding_guard() {
         let ds = InMemoryDataset {
             samples: (0..5).map(|_| mk_sample(&[])).collect(),
             classes: vec!["a".into()],
             split: Split::Train,
         };
-        let sampler = RepeatFactorSampler::new(&ds, 0.5).unwrap();
+        let sampler = RepeatFactorSampler::new(&ds, 0.5, 0.0).unwrap();
         assert_eq!((sampler.epoch_len(), sampler.extra_count), (5, 0));
         assert_eq!(sampler.sample_epoch_indices(0, 0), vec![0, 1, 2, 3, 4]);
 

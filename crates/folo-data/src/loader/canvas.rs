@@ -50,7 +50,7 @@ impl DataLoader {
             bail_cfg!("sizing by image requires batch size 1");
         }
         let side = cfg.imgsz;
-        Self::new_inner(ds, cfg, [side; 2], Some(Canvases::ByImage(Box::new(select))))
+        Self::new_inner(ds, cfg, [side; 2], Some(Canvases::ByImage(Box::new(select))), 0.0)
     }
 }
 

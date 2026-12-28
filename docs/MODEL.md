@@ -788,6 +788,12 @@ crops onto clean images). Startup and resume report how
 many training boxes fall below `loss.pseudo_ignore_below` and warn if none do. When `loss.pseudo_ignore_below == 0.0`,
 both CPU and GPU execute the unchanged zero-overhead fast path.
 
+For new runs with `--set repeat_factor_t=0.01 --set loss.pseudo_ignore_below=0.30`, for example, a box scored
+`0.20` still masks classification gradients but contributes to neither the class frequency nor the image's
+repeat factor. A score of `0.30` counts even if `loss.pseudo_weight_gamma` later reduces its loss weight.
+[Repeat-Factor Sampling](DATA.md) uses the resulting sample count for the training schedule. Resuming an
+[older checkpoint](FORMAT.md#scheduler-contract-folosched) keeps its original all-box sampling rule.
+
 ### 7.4 Terms
 Over the whole batch (all images, all anchors, all classes):
 ```

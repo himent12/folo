@@ -66,6 +66,8 @@ pub const MUSGD_CLS_LR_FACTOR: f64 = 3.0;
 pub const MAX_NONFINITE_BATCHES: usize = 10;
 /// Extra `folo.train` key holding the number of training images, checked on resume.
 pub const TRAIN_IMAGES_KEY: &str = "train_images";
+/// Present only for runs that exclude pseudo-label ignore regions from repeat-factor sampling.
+const RFS_POSITIVE_EPOCH_LEN: &str = "rfs_positive_epoch_len";
 /// Extra `folo.train` key holding the epochs at the end of the run with mosaic off.
 pub const CLOSE_MOSAIC_KEY: &str = "close_mosaic_epochs";
 /// Checkpoint metadata key holding the run of non-finite batches at the end of the checkpoint's epoch.
@@ -188,6 +190,7 @@ pub struct Trainer {
     sched: LrSchedule,
     acc: GradAccumulator,
     loader: DataLoader,
+    rfs_positives_only: bool,
     loss_cfg: LossConfig,
     resolved: ResolvedOptim,
     nb: usize,

@@ -142,3 +142,80 @@ fn repeat_factor_sampling_trains_increases_batches_logs_and_resumes_bit_exactly(
     );
     assert_ckpts_eq(&dir_full.join("weights/last.folo"), &dir_res.join("weights/last.folo"), "rfs resume");
 }
+
+fn pseudo_data(rare_score: f32) -> TrainData {
+    let mut data = imbalanced_train_data();
+    let mut samples: Vec<_> = (0..data.train.len()).map(|i| data.train.get(i).unwrap()).collect();
+    samples[6].weights = Some(vec![rare_score]);
+    samples[7].weights = Some(vec![0.2]);
+    samples[8].weights = Some(vec![0.15]);
+    data.train = Arc::new(InMemoryDataset { samples, classes: data.classes.clone(), split: Split::Train });
+    data
+}
+
+#[test]
+fn rfs_pseudo_masks_change_epoch_length_and_resume_bit_exactly() {
+    let dir = TestDir::new("rfs-positives");
+    let mut cfg = TrainConfig { batch: 5, nbs: 5, ..rfs_cfg(2, 0.5) };
+    cfg.loss.pseudo_ignore_below = 0.3;
+    cfg.loss.pseudo_weight_gamma = 2.0;
+    // Of the three rare images only #6 is active. Its score equals the cutoff before
+    // gamma weighting. It gets two copies, for 10 samples instead of the legacy 11.
+    let check = |t: &Trainer| {
+        assert_eq!(t.batches_per_epoch(), 2);
+        assert_eq!(t.schedule().contract().steps_per_epoch, 2);
+        assert_eq!(t.schedule().total_iters(), 4);
+    };
+    let resumed = dir.join("resumed");
+    let (full, rest) = super::common::run_and_assert_resume_bit_exact_with(
+        cfg,
+        &pseudo_data(0.3),
+        &dir.join("full"),
+        &resumed,
+        "RFS positives",
+        check,
+        |t| {
+            check(t);
+            assert_eq!(t.schedule().step(), 2);
+        },
+    );
+    assert_eq!((super::step_events(&full).len(), super::step_events(&rest).len()), (4, 2));
+    let path = resumed.join("weights/last.folo");
+    let file = ModelFile::open(&path).unwrap();
+    assert_eq!(file.checkpoint().unwrap().train["rfs_positive_epoch_len"], 10);
+
+    // Nine samples would also give two steps. Check the sample count before accepting a resume.
+    let err = Trainer::resume(&path, pseudo_data(0.29), train_opts(None).0, ResumeOverrides::default())
+        .err()
+        .expect("changed sample count");
+    assert!(err.to_string().contains("10 repeat-factor samples per epoch, got 9"), "{err}");
+}
+
+#[test]
+fn rfs_legacy_checkpoint_keeps_counting_masks_across_saves() {
+    let dir = TestDir::new("rfs-legacy");
+    let data = pseudo_data(0.3);
+    let cfg = TrainConfig { batch: 5, nbs: 5, ..rfs_cfg(2, 0.5) };
+    let seed = dir.join("seed.folo");
+    let legacy = dir.join("legacy.folo");
+    // Recreate a pre-change checkpoint before the first step. Its schedule counted
+    // all boxes even when the loss used ignore regions.
+    let t = Trainer::new(cfg, data.clone(), train_opts(None).0).unwrap();
+    t.save_checkpoint(&seed).unwrap();
+    super::patch_safetensors_meta(&seed, &legacy, |map| {
+        let mut train: serde_json::Value = serde_json::from_str(&map["folo.train"]).unwrap();
+        assert!(train.get("rfs_positive_epoch_len").is_none());
+        train["loss"]["pseudo_ignore_below"] = serde_json::json!(0.3);
+        map.insert("folo.train".into(), train.to_string());
+    });
+    let opts = TrainOptions { after_epoch: Some(Box::new(StopAfter(1))), ..train_opts(Some(&dir)).0 };
+    let mut first = super::resume(legacy, data.clone(), opts);
+    assert_eq!(first.config().loss.pseudo_ignore_below, 0.3);
+    assert_eq!(first.batches_per_epoch(), 3);
+    assert_eq!(first.run().unwrap().epochs_completed, 1);
+    let second = super::resume(dir.join("weights/last.folo"), data, train_opts(None).0);
+    assert_eq!(
+        (second.batches_per_epoch(), second.schedule().step(), second.schedule().total_iters()),
+        (3, 3, 6)
+    );
+}

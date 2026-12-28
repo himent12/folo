@@ -188,7 +188,7 @@ impl Trainer {
                 Some(mc)
             })?
         });
-        let mut t = Self::build(cfg, data, opts, false, v2_mc.as_ref())?;
+        let mut t = Self::build(cfg, data, opts, None, v2_mc.as_ref())?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), weights.is_none());
         if let Some((w, file)) = opened {
             let (report, class_report) = t.model.transfer_from_with_options(
@@ -296,7 +296,7 @@ impl Trainer {
             )));
         }
         validate_setup(&cfg, &data, &opts)?;
-        let mut t = Self::build(cfg, data, opts, true, Some(&file.metadata().config))?;
+        let mut t = Self::build(cfg, data, opts, Some(&c.train), Some(&file.metadata().config))?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let r = file.resume_with_extras(
             &t.model,
@@ -377,9 +377,10 @@ impl Trainer {
         mut cfg: TrainConfig,
         data: TrainData,
         opts: TrainOptions,
-        is_resume: bool,
+        resume_train: Option<&serde_json::Value>,
         resume_mconf: Option<&ModelConfig>,
     ) -> Result<Self> {
+        let is_resume = resume_train.is_some();
         let (n_train, nc) = (data.train.len(), data.classes.len());
         if nc == 0 || n_train == 0 || data.train.class_names().len() > nc {
             return Err(Error::Dataset(if nc == 0 {
@@ -488,7 +489,13 @@ impl Trainer {
             .transpose()?
             .flatten();
 
-        let loader = DataLoader::new(
+        // Old checkpoints counted every class. Keep their order even if the two schedules
+        // happen to round to the same number of optimizer steps.
+        let saved_len = resume_train.and_then(|train| train.get(super::RFS_POSITIVE_EPOCH_LEN));
+        let rfs_positives_only = cfg.repeat_factor_t > 0.0
+            && cfg.loss.pseudo_ignore_below > 0.0
+            && (!is_resume || saved_len.is_some());
+        let loader = DataLoader::new_with_rfs_ignore_below(
             data.train.clone(),
             LoaderConfig {
                 batch_size: cfg.batch,
@@ -508,8 +515,19 @@ impl Trainer {
                 vfm: vfm_store.clone(),
                 vfm_p4: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4()),
             },
+            if rfs_positives_only { cfg.loss.pseudo_ignore_below } else { 0.0 },
         )?;
         let epoch_samples = loader.epoch_len();
+        if let Some(saved) = saved_len {
+            let expected = saved.as_u64().filter(|_| rfs_positives_only).ok_or_else(|| {
+                Error::Config(format!("invalid folo.train.{}", super::RFS_POSITIVE_EPOCH_LEN))
+            })?;
+            if expected != epoch_samples as u64 {
+                return Err(Error::Dataset(format!(
+                    "the checkpoint used {expected} repeat-factor samples per epoch, got {epoch_samples}. Resume with the original labels and scores"
+                )));
+            }
+        }
         let (local, largest) = match &opts.swarm {
             Some(s) => {
                 let local = s.images(epoch_samples);
@@ -659,6 +677,7 @@ impl Trainer {
             sched,
             acc,
             loader,
+            rfs_positives_only,
             loss_cfg,
             resolved,
             nb,

@@ -333,6 +333,12 @@ omit state tensors (they are initialised to zero).
 The exact formulas for all six decay shapes and warmup/momentum interpolation are defined in docs/MODEL.md §8.4.
 Given this object and the optimizer groups, the LR and momentum of every group at any iteration are fully determined.
 
+New detector runs with both `repeat_factor_t > 0` and `loss.pseudo_ignore_below > 0` store
+`rfs_positive_epoch_len` in `folo.train`. This is the sample count after [repeat-factor sampling](DATA.md)
+excludes ignore regions from its class counts, before sharding or batching. Resume uses the same rule and
+checks this count even when a change would leave `steps_per_epoch` unchanged. Checkpoints without the key
+keep counting all boxes on resume and subsequent saves. Use a binary that supports the key to resume new runs.
+
 ## Loading rules
 1. Parse and validate the header (acceptance rules above). Partition tensors by namespace.
 2. Choose the source: for inference or export, the EMA weights if present (every `ema.<model name>` tensor with the

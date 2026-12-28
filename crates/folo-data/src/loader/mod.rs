@@ -154,7 +154,22 @@ impl DataLoader {
     /// Creates a loader. Fails on an empty dataset or invalid settings.
     pub fn new(ds: Arc<dyn Dataset>, cfg: LoaderConfig) -> Result<Self> {
         let imgsz = cfg.imgsz;
-        Self::new_inner(ds, cfg, [imgsz, imgsz], None)
+        Self::new_inner(ds, cfg, [imgsz, imgsz], None, 0.0)
+    }
+
+    /// Like [`Self::new`], but exclude scores strictly below `ignore_below` from repeat-factor
+    /// sampling only. Reads [`Dataset::weights`] without decoding images. Unscored boxes count as
+    /// positives and all boxes and scores still reach the training pipeline.
+    pub fn new_with_rfs_ignore_below(
+        ds: Arc<dyn Dataset>,
+        cfg: LoaderConfig,
+        ignore_below: f32,
+    ) -> Result<Self> {
+        if !(0.0..1.0).contains(&ignore_below) {
+            bail_cfg!("RFS ignore threshold must be finite and in [0, 1), got {ignore_below}");
+        }
+        let imgsz = cfg.imgsz;
+        Self::new_inner(ds, cfg, [imgsz, imgsz], None, ignore_below)
     }
 
     /// Letterbox validation samples to preferred `[width, height]` canvases in dataset order.
@@ -173,7 +188,7 @@ impl DataLoader {
                 "expected one canvas per image with sides of at least 8 and at most {side}×{side} pixels in total"
             );
         }
-        Self::new_inner(ds, cfg, [side, side], Some(Canvases::ByIndex(canvases.into_boxed_slice())))
+        Self::new_inner(ds, cfg, [side, side], Some(Canvases::ByIndex(canvases.into_boxed_slice())), 0.0)
     }
 
     /// Creates a deterministic loader producing fixed rectangular `[B, 3, height, width]` batches for
@@ -184,7 +199,7 @@ impl DataLoader {
     /// `cfg.imgsz` is normalised to `width.max(height)`.
     pub fn new_rect(ds: Arc<dyn Dataset>, mut cfg: LoaderConfig, size: [u32; 2]) -> Result<Self> {
         cfg.imgsz = size[0].max(size[1]);
-        Self::new_inner(ds, cfg, size, None)
+        Self::new_inner(ds, cfg, size, None, 0.0)
     }
 
     fn new_inner(
@@ -192,6 +207,7 @@ impl DataLoader {
         cfg: LoaderConfig,
         output_size: [u32; 2],
         canvases: Option<Canvases>,
+        rfs_ignore_below: f32,
     ) -> Result<Self> {
         if cfg.batch_size == 0 {
             bail_cfg!("batch_size must be at least 1");
@@ -261,7 +277,7 @@ impl DataLoader {
             );
         }
         let rfs = (cfg.repeat_factor_t > 0.0)
-            .then(|| RepeatFactorSampler::new(&*ds, cfg.repeat_factor_t))
+            .then(|| RepeatFactorSampler::new(&*ds, cfg.repeat_factor_t, rfs_ignore_below))
             .transpose()?;
         let raw_epoch_len = rfs.as_ref().map_or(ds.len(), RepeatFactorSampler::epoch_len);
         let reserve_cap = if cfg.multi_scale > 0.0 {
