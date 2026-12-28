@@ -76,7 +76,6 @@ pub(super) fn spawn_seq(
         .saturating_add(workers)
         .min(total.max(1))
         .max(1);
-    let ring_cap = window.next_power_of_two();
     let gate = Arc::new(Gate { state: Mutex::new((0, 0)), cv: Condvar::new(), stop: AtomicBool::new(false) });
     let (sample_tx, sample_rx) = unbounded::<(usize, Result<BuiltWindow>)>();
     let (batch_tx, batch_rx) = bounded::<Result<SequenceBatch>>(prefetch);
@@ -119,7 +118,7 @@ pub(super) fn spawn_seq(
             num_batches,
             shared_c.cfg.batch_size,
             total,
-            ring_cap,
+            window,
             sample_rx,
             batch_tx,
             |hi| gate_c.advance(hi),

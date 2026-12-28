@@ -3,7 +3,7 @@
 use super::sim::{SimState, SmRng};
 use super::spec::{ProceduralBackdrop, ProceduralEnvSpec, ProceduralShape};
 use crate::image::Image;
-use crate::synthetic::raster::{Canvas, Paint, Prim, bounds_of};
+use crate::synthetic::raster::{Canvas, Paint, Prim};
 use crate::world::augment::apply_rgb_lut;
 use crate::world::env::{
     clone_bg, draw_hud_bar, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32,
@@ -225,8 +225,8 @@ fn local_pt(cx: f32, cy: f32, facing: [f32; 2], fwd: f32, lat: f32) -> [f32; 2] 
 }
 
 #[inline]
-fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> Vec<[f32; 2]> {
-    vec![
+fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> [[f32; 2]; 4] {
+    [
         local_pt(cx, cy, facing, f1, hw),
         local_pt(cx, cy, facing, f1, -hw),
         local_pt(cx, cy, facing, f0, -hw),
@@ -234,7 +234,14 @@ fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> 
     ]
 }
 
-fn shape_layers(
+enum ShapeLayer<'a> {
+    Poly(&'a [[f32; 2]]),
+    Discs(&'a [([f32; 2], f32)]),
+    Annulus { c: [f32; 2], mid: f32, half: f32 },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn for_each_shape_layer(
     shape: ProceduralShape,
     cx: f32,
     cy: f32,
@@ -242,53 +249,56 @@ fn shape_layers(
     facing: [f32; 2],
     color: [u8; 3],
     is_player: bool,
-) -> Vec<(Prim, Paint)> {
+    mut emit: impl FnMut(ShapeLayer<'_>, &Paint),
+) {
     let pt = |fwd, lat| local_pt(cx, cy, facing, fwd, lat);
     let paint = entity_paint(color, 0.08);
     use ProceduralShape::*;
-    let mut layers = match shape {
-        Circle => vec![(Prim::Disc { c: [cx, cy], r }, paint)],
+    match shape {
+        Circle => emit(ShapeLayer::Discs(&[([cx, cy], r)]), &paint),
         Rect => {
             let h = r * RECT_HALF_SCALE;
-            vec![(rect_prim(cx - h, cy - h, cx + h, cy + h), paint)]
+            emit(
+                ShapeLayer::Poly(&[[cx - h, cy - h], [cx + h, cy - h], [cx + h, cy + h], [cx - h, cy + h]]),
+                &paint,
+            );
         }
         Triangle => {
-            vec![(Prim::Poly(vec![pt(r, 0.0), pt(-0.82 * r, 0.82 * r), pt(-0.82 * r, -0.82 * r)]), paint)]
+            emit(ShapeLayer::Poly(&[pt(r, 0.0), pt(-0.82 * r, 0.82 * r), pt(-0.82 * r, -0.82 * r)]), &paint)
         }
-        Diamond => vec![(Prim::Poly(vec![[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]]), paint)],
-        Ring => vec![(Prim::Annulus { c: [cx, cy], mid: r * 0.72, half: (r * 0.28).max(0.9) }, paint)],
-        Ship => vec![
-            (
-                Prim::Poly(vec![
+        Diamond => emit(ShapeLayer::Poly(&[[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]]), &paint),
+        Ring => emit(ShapeLayer::Annulus { c: [cx, cy], mid: r * 0.72, half: (r * 0.28).max(0.9) }, &paint),
+        Ship => {
+            emit(
+                ShapeLayer::Poly(&[
                     pt(r, 0.0),
                     pt(-0.78 * r, 0.90 * r),
                     pt(-0.35 * r, 0.0),
                     pt(-0.78 * r, -0.90 * r),
                 ]),
-                paint,
-            ),
-            (Prim::Disc { c: pt(r * 0.12, 0.0), r: (r * 0.22).max(0.8) }, flat_paint([0.92, 0.98, 1.0])),
-        ],
+                &paint,
+            );
+            emit(
+                ShapeLayer::Discs(&[(pt(r * 0.12, 0.0), (r * 0.22).max(0.8))]),
+                &flat_paint([0.92, 0.98, 1.0]),
+            );
+        }
         Car => {
             let (h_off, hw_off, hr) = (r * 0.95 * 0.88, r * 0.62 * 0.55, (r * 0.16).max(0.7));
-            vec![
-                (Prim::Poly(local_rect(cx, cy, facing, -r * 0.95, r * 0.95, r * 0.62)), paint),
-                (
-                    Prim::Poly(local_rect(cx, cy, facing, r * 0.15, r * 0.52, r * 0.62 * 0.76)),
-                    flat_paint([0.14, 0.22, 0.30]),
-                ),
-                (Prim::Disc { c: pt(h_off, hw_off), r: hr }, flat_paint([1.0, 0.98, 0.72])),
-                (Prim::Disc { c: pt(h_off, -hw_off), r: hr }, flat_paint([1.0, 0.98, 0.72])),
-            ]
+            emit(ShapeLayer::Poly(&local_rect(cx, cy, facing, -r * 0.95, r * 0.95, r * 0.62)), &paint);
+            emit(
+                ShapeLayer::Poly(&local_rect(cx, cy, facing, r * 0.15, r * 0.52, r * 0.62 * 0.76)),
+                &flat_paint([0.14, 0.22, 0.30]),
+            );
+            emit(
+                ShapeLayer::Discs(&[(pt(h_off, hw_off), hr), (pt(h_off, -hw_off), hr)]),
+                &flat_paint([1.0, 0.98, 0.72]),
+            );
         }
-    };
-    if is_player && matches!(shape, Circle | Rect | Diamond | Ring) {
-        layers.push((
-            Prim::Disc { c: pt(r * 0.48, 0.0), r: (r * 0.22).max(0.8) },
-            flat_paint([0.96, 0.99, 1.0]),
-        ));
     }
-    layers
+    if is_player && matches!(shape, Circle | Rect | Diamond | Ring) {
+        emit(ShapeLayer::Discs(&[(pt(r * 0.48, 0.0), (r * 0.22).max(0.8))]), &flat_paint([0.96, 0.99, 1.0]));
+    }
 }
 
 /// Computes exact clamped axis-aligned pixel bounds `[x0, y0, x1, y1]` for a rendered shape
@@ -306,11 +316,20 @@ pub(crate) fn shape_pixel_bounds(
 ) -> [f32; 4] {
     let (wf, hf) = (res[0] as f32, res[1] as f32);
     let r = (radius * wf.min(hf)).max(min_radius_px);
-    let prims: Vec<Prim> = shape_layers(shape, x * wf, y * hf, r, facing, [0; 3], is_player)
-        .into_iter()
-        .map(|(p, _)| p)
-        .collect();
-    let b = bounds_of(&prims);
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    let mut union = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
+    };
+    for_each_shape_layer(shape, x * wf, y * hf, r, facing, [0; 3], is_player, |layer, _| match layer {
+        ShapeLayer::Poly(pts) => pts.iter().for_each(|&[px, py]| union(px, py, px, py)),
+        ShapeLayer::Discs(ds) => {
+            ds.iter().for_each(|&([cx, cy], dr)| union(cx - dr, cy - dr, cx + dr, cy + dr))
+        }
+        ShapeLayer::Annulus { c: [cx, cy], mid, half } => {
+            let dr = mid + half;
+            union(cx - dr, cy - dr, cx + dr, cy + dr);
+        }
+    });
     [b[0].clamp(0.0, wf), b[1].clamp(0.0, hf), b[2].clamp(0.0, wf), b[3].clamp(0.0, hf)]
 }
 
@@ -325,7 +344,13 @@ fn draw_shape(
     color: [u8; 3],
     is_player: bool,
 ) {
-    for (prim, paint) in shape_layers(shape, cx, cy, r, facing, color, is_player) {
-        canvas.draw(&[prim], &paint);
-    }
+    for_each_shape_layer(shape, cx, cy, r, facing, color, is_player, |layer, paint| match layer {
+        ShapeLayer::Poly(pts) => canvas.draw(&[Prim::Poly(pts.to_vec())], paint),
+        ShapeLayer::Discs(&[(c, r)]) => canvas.draw(&[Prim::Disc { c, r }], paint),
+        ShapeLayer::Discs(&[(c0, r0), (c1, r1)]) => {
+            canvas.draw(&[Prim::Disc { c: c0, r: r0 }, Prim::Disc { c: c1, r: r1 }], paint)
+        }
+        ShapeLayer::Discs(_) => unreachable!("procedural shapes emit 1 or 2 discs"),
+        ShapeLayer::Annulus { c, mid, half } => canvas.draw(&[Prim::Annulus { c, mid, half }], paint),
+    });
 }

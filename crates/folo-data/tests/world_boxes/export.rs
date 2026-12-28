@@ -92,7 +92,8 @@ fn export_yolo_rollback_validation_locking_and_sidecar_preservation() {
         })
     };
     let (h1, h2) = (spawn("val", bar.clone()), spawn("test", bar));
-    assert!((h1.join().unwrap().is_ok() || h2.join().unwrap().is_ok()) && !lock.exists());
+    let (r1, r2) = (h1.join().unwrap(), h2.join().unwrap());
+    assert!((r1.is_ok() || r2.is_ok()) && !lock.exists());
     common::assert_check_clean(d_lk.path());
 
     // Duplicate episode IDs rejected in export.

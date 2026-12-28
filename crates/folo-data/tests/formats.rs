@@ -50,8 +50,8 @@ fn yolo_yaml_with_lists_segments_and_broken_files() {
     let poly = train.boxes(1)[0];
     assert_box_approx(poly, 2, [0.3, 0.4, 0.4, 0.4], 1e-5);
     assert!(train.boxes(2).is_empty() && train.image_size(0) == Some((40, 20)) && ds.val.boxes(0).len() == 1);
-    assert_eq!(train.get(0).unwrap().image.width, 40);
-    assert_eq!(train.get(0).unwrap().image.height, 20);
+    let img0 = train.get(0).unwrap().image;
+    assert_eq!((img0.width, img0.height), (40, 20));
 
     let stats = ds.stats();
     assert_eq!(

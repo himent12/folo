@@ -184,9 +184,6 @@ macro_rules! data_structs {
     (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] @def $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
         crate::data_structs!(@s $df $m $d $n $g [$($o)* #[serde(default)] $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
     };
-    (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] @vec $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
-        crate::data_structs!(@s $df $m $d $n $g [$($o)* #[serde(default, skip_serializing_if = "Vec::is_empty")] $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
-    };
     (@s $df:ident $m:tt $d:tt $n:ident $g:tt [$($o:tt)*] [$($dv:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(= $val:expr)? $(=> $doc:literal)? $(, $($r:tt)*)?) => {
         crate::data_structs!(@s $df $m $d $n $g [$($o)* $(#[$fm])* $(#[doc = $doc])? $vis $f: $t,] [$($dv)* $f: crate::data_structs!(@val $($val)?),] $($($r)*)?);
     };

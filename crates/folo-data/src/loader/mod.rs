@@ -541,7 +541,6 @@ fn spawn(
         .saturating_add(cfg.workers)
         .min(total.max(1))
         .max(1);
-    let ring_cap = window.next_power_of_two();
     let gate = Arc::new(Gate {
         state: Mutex::new(GateState { next: 0, done: 0, current_batch: None }),
         cv: Condvar::new(),
@@ -596,7 +595,7 @@ fn spawn(
                         num_batches,
                         shared.cfg.batch_size,
                         total,
-                        ring_cap,
+                        window,
                         sample_rx,
                         batch_tx,
                         |hi| gate.advance(hi),
@@ -616,12 +615,15 @@ pub(crate) fn run_ring_collator<T, B>(
     num_batches: usize,
     bs: usize,
     total: usize,
-    ring_cap: usize,
+    window: usize,
     sample_rx: Receiver<(usize, Result<T>)>,
     batch_tx: Sender<Result<B>>,
     mut advance: impl FnMut(usize),
     mut finish: impl FnMut(&mut Vec<T>) -> B,
 ) {
+    debug_assert!(window >= 1);
+    let ring_cap = window.next_power_of_two();
+    debug_assert!(ring_cap.is_power_of_two() && ring_cap >= window);
     let ring_mask = ring_cap - 1;
     let mut pending: Vec<Option<Result<T>>> =
         if num_batches == 0 { Vec::new() } else { (0..ring_cap).map(|_| None).collect() };
@@ -632,6 +634,7 @@ pub(crate) fn run_ring_collator<T, B>(
         let mut ready = (lo..hi).filter(|&p| pending[p & ring_mask].is_some()).count();
         while ready < need {
             let Ok((p, item)) = sample_rx.recv() else { return };
+            debug_assert!(p >= lo && p < lo.saturating_add(window));
             let slot = &mut pending[p & ring_mask];
             debug_assert!(slot.is_none(), "duplicate item position {p}");
             *slot = Some(item);
