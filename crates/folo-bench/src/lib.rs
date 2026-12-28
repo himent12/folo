@@ -106,7 +106,7 @@ macro_rules! impl_default {
 pub(crate) use impl_default;
 
 /// Compact public struct definitions preserving every field doc comment.
-/// Prefix with `@plain` (no serde) or `@plain_eq` (`Clone, Debug` only, no `PartialEq`/serde).
+/// Prefix with `@plain` (no serde) or `@plain_dbg` (`Clone, Debug` only, no `PartialEq`/serde).
 macro_rules! bench_structs {
     ($($(#[$meta:meta])* $(@$plain:ident)? $([$($extra:ident),*])? $name:ident { $($body:tt)* })*) => {$(
         crate::bench_structs!(@s [$($plain)?] [$(#[$meta])*] [$($($extra,)*)?] $name [] $($body)*);

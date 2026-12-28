@@ -424,7 +424,10 @@ pub fn evaluate(samples: &[Sample], num_classes: usize, scored: bool, seed: u64)
             out
         })
         .collect();
-    let recs: Vec<Rec> = rec_chunks.into_iter().flatten().collect();
+    let mut recs = Vec::with_capacity(rec_chunks.iter().map(Vec::len).sum());
+    for chunk in rec_chunks {
+        recs.extend(chunk);
+    }
     let truths: u64 = images.iter().map(|p| p.truths.len() as u64).sum();
 
     Evaluation {

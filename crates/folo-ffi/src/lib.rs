@@ -57,12 +57,12 @@ fn check_slice_bounds<I>(
     if count == 0 {
         return Ok(());
     }
-    let err_if = |cond: bool, err: FfiError| if cond { Err(err) } else { Ok(()) };
-    err_if(ptr.is_null(), FfiError::null_ptr(ptr_name))?;
-    err_if(
-        count.checked_mul(size_of::<I>().max(min_elem)).is_none_or(|b| b > isize::MAX as usize),
-        FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit")),
-    )
+    crate::error::ensure_ffi! {
+        !ptr.is_null() => FfiError::null_ptr(ptr_name);
+        count.checked_mul(size_of::<I>().max(min_elem)).is_some_and(|b| b <= isize::MAX as usize) =>
+            FfiError::invalid_config(format!("{count_label} {count} exceeds platform limit"));
+    }
+    Ok(())
 }
 
 unsafe fn read_slice_checked<'a, I>(

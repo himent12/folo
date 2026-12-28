@@ -253,22 +253,24 @@ pub(crate) fn export_model(
     if dtype != FloatDType::F32 {
         out_meta.extra.remove(folo_vision::model::quant::META_KEY);
     }
-    write_atomic_with(output_path, |w| {
-        if fused && meta.config.is_v2() {
-            let (mut model, _) =
-                FoloV2Model::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
-            model.fuse().map_err(FfiError::from_nn)?;
-            out_meta.fused = true;
-            folo_nn::io::write_export(w, &out_meta, model.state(), dtype)
-        } else if fused {
-            let tensors = file.inference_tensors().map_err(FfiError::from_nn)?;
-            folo_nn::io::write_export(w, &out_meta, tensors, dtype)
-        } else {
-            let (model, _) = Detector::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
-            folo_nn::io::write_weights(w, &out_meta, &model)
-        }
-        .map_err(FfiError::from_nn)
-    })?;
+    if fused && meta.config.is_v2() {
+        let (mut model, _) = FoloV2Model::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
+        model.fuse().map_err(FfiError::from_nn)?;
+        out_meta.fused = true;
+        write_atomic_with(output_path, |w| {
+            folo_nn::io::write_export(w, &out_meta, model.state(), dtype).map_err(FfiError::from_nn)
+        })?;
+    } else if fused {
+        let tensors = file.inference_tensors().map_err(FfiError::from_nn)?;
+        write_atomic_with(output_path, |w| {
+            folo_nn::io::write_export(w, &out_meta, tensors, dtype).map_err(FfiError::from_nn)
+        })?;
+    } else {
+        let (model, _) = Detector::from_file(&file, Purpose::Inference).map_err(FfiError::from_nn)?;
+        write_atomic_with(output_path, |w| {
+            folo_nn::io::write_weights(w, &out_meta, &model).map_err(FfiError::from_nn)
+        })?;
+    }
     let bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     to_json(&summary(bytes, format.as_str(), &dtype.as_str().to_ascii_lowercase(), fused))
 }

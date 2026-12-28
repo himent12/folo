@@ -212,11 +212,12 @@ impl OracleVisionCore {
         stateless: bool,
         label: &str,
     ) -> Result<Vec<Detection>> {
-        if prev_action.is_none()
-            && let Some(dets) = self.clean_cache.get(&frame_digest_128(obs)).cloned()
-        {
-            self.last_observed = Some((frame_digest_128(obs), dets.clone()));
-            return Ok(dets);
+        if prev_action.is_none() {
+            let digest = frame_digest_128(obs);
+            if let Some(dets) = self.clean_cache.get(&digest).cloned() {
+                self.last_observed = Some((digest, dets.clone()));
+                return Ok(dets);
+            }
         }
         let env = self
             .env
