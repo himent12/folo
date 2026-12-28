@@ -55,6 +55,9 @@ impl Trainer {
         };
         let mut train = serde_json::to_value(&self.cfg).expect("config serialises");
         train[TRAIN_IMAGES_KEY] = serde_json::json!(self.data.train.len());
+        if self.rfs_positives_only {
+            train[super::RFS_POSITIVE_EPOCH_LEN] = serde_json::json!(self.loader.epoch_len());
+        }
         if let Some(swarm) = &self.swarm {
             train["swarm_size"] = serde_json::json!(swarm.size());
         }

@@ -385,7 +385,7 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   class-balanced oversampling for long-tail detection datasets (Gupta et al. 2019). When `repeat_factor_t == 0.0`,
   `DataLoader` executes the exact unweighted permutation path with zero overhead. When `repeat_factor_t > 0.0`
   (rejected on validation canvas loaders `new_val_canvases` / `new_val_by_image`, which remain 1:1 with dataset order),
-  `DataLoader` scans `Dataset::boxes(i)` once at construction without decoding any images, counts each distinct class
+  `DataLoader` scans `Dataset::boxes(i)` at construction without decoding any images, counts each distinct class
   once per image (`f_c = img_count[c] / N`), computes `r_c = max(1.0, sqrt(t / f_c))` and `r_i = max_{c in i} r_c`
   (`1.0` for background images), and decomposes `r_i = floor(r_i) + frac_i` into a constant epoch sample count
   `DataLoader::epoch_len() = sum_i floor(r_i) + floor(sum_i frac_i)` (rounded down to a multiple of `batch_size` when
@@ -393,6 +393,14 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   seeded with a domain-separated tag (`(seed, epoch, RFS_TAG)`), shuffles if `shuffle` is true, and assigns each epoch
   position `pos` its own augmentation RNG stream `(seed, epoch, pos)` so repeated copies of rare-class images receive
   distinct mosaics, crops, and flips while remaining bit-identical across worker counts and `epoch_shard`.
+
+  `DataLoader::new` counts every box. For new training runs with `loss.pseudo_ignore_below > 0`, the trainer
+  uses `DataLoader::new_with_rfs_ignore_below` to count only classes with at least one active box in that image,
+  both for class frequencies and for the image maximum. It uses the original `Dataset::weights(i)` before
+  augmentation or loss weighting. A score equal to the threshold counts. Missing scores (`None`) count as
+  `1.0`, including when a custom dataset supplies scores only during decoding. Provided scores must align
+  with the boxes and be finite in `(0, 1]`. Every image stays in the denominator, and an image containing
+  only ignore regions has factor `1`. All boxes and scores remain available to augmentation and the loss.
 - **Precomputed VFM feature banks (`.fvfm` v1, `src/vfm/`)**: when `LoaderConfig::vfm` is `Some(Arc<VfmStore>)`
   (default `None`, zero overhead and zero RNG stream perturbation when unset), `DataLoader` requires output dimensions
   divisible by `VFM_P5_STRIDE` (`32`) and attaches `Batch::vfm_target: Option<Vec<f32>>` (`[B, C_vfm, H/32, W/32]`
