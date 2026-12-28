@@ -48,6 +48,10 @@ name = "post"
 harness = false
 
 [[bench]]
+name = "tracking"
+harness = false
+
+[[bench]]
 name = "loss"
 harness = false
 

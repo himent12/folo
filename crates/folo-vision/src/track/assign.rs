@@ -1,6 +1,6 @@
 //! Sparse-pruned exact rectangular Hungarian (Kuhn-Munkres) linear assignment for IoU track association.
 
-use crate::boxes::{IouKind, Xyxy, iou as box_iou};
+use crate::boxes::{IouKind, iou as box_iou};
 use crate::nms::Detection;
 
 use super::Track;
@@ -80,10 +80,33 @@ pub(crate) fn hungarian(n_rows: usize, n_cols: usize, costs: &[f64]) -> Vec<(usi
     pairs
 }
 
-fn compact_active(flags: &[bool]) -> (Vec<usize>, Vec<usize>) {
-    let (mut active, mut to_compact) = (Vec::new(), vec![usize::MAX; flags.len()]);
-    for (i, &has) in flags.iter().enumerate() {
-        if has {
+/// The best allowed edge on one axis. A tied minimum forces the original solver.
+#[derive(Clone, Copy)]
+struct Minimum {
+    cost: f64,
+    index: Option<usize>,
+}
+
+impl Minimum {
+    const EMPTY: Self = Self { cost: DISALLOWED_COST, index: None };
+
+    fn offer(&mut self, cost: f64, index: usize) {
+        if cost < self.cost {
+            *self = Self { cost, index: Some(index) };
+        } else if cost == self.cost {
+            self.index = None;
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.cost < DISALLOWED_COST
+    }
+}
+
+fn compact_active(minima: &[Minimum]) -> (Vec<usize>, Vec<usize>) {
+    let (mut active, mut to_compact) = (Vec::new(), vec![usize::MAX; minima.len()]);
+    for (i, m) in minima.iter().enumerate() {
+        if m.active() {
             to_compact[i] = active.len();
             active.push(i);
         }
@@ -91,62 +114,190 @@ fn compact_active(flags: &[bool]) -> (Vec<usize>, Vec<usize>) {
     (active, to_compact)
 }
 
-/// Associate `tracks` with `dets` by optimal IoU matching (`IoU >= min_iou`, class-matched when `class_aware`).
-pub(crate) fn associate(
-    tracks: &[&Track],
-    dets: &[&Detection],
+/// Indexed in original input order, including tracks and detections with no allowed edges.
+pub(super) struct Association {
+    pub(super) by_track: Vec<Option<usize>>,
+    pub(super) det_used: Vec<bool>,
+}
+
+impl Association {
+    // Hungarian transposes tall matrices *after* pruning. In that orientation, if every
+    // row has a unique minimum in a distinct column, each augmentation goes straight to
+    // a free column. No previously assigned column gets a nonzero potential. On any tie
+    // or conflict we must keep the global solve, including its disallowed edges.
+    fn independent(&mut self, rows: &[Minimum], cols: &[Minimum]) -> bool {
+        let tall = rows.iter().filter(|m| m.active()).count() > cols.iter().filter(|m| m.active()).count();
+        let axis = if tall { cols } else { rows };
+        for (i, m) in axis.iter().enumerate().filter(|(_, m)| m.active()) {
+            let Some(j) = m.index else { return false };
+            let (ti, di) = if tall { (j, i) } else { (i, j) };
+            if self.by_track[ti].is_some() || self.det_used[di] {
+                return false;
+            }
+            self.by_track[ti] = Some(di);
+            self.det_used[di] = true;
+        }
+        true
+    }
+}
+
+pub(super) fn associate(
+    tracks: &[Track],
+    dets: &[Detection],
     min_iou: f32,
     class_aware: bool,
-) -> (Vec<(usize, usize)>, Vec<usize>, Vec<usize>) {
+) -> Association {
     let (nt, nd) = (tracks.len(), dets.len());
+    let mut result = Association { by_track: vec![None; nt], det_used: vec![false; nd] };
     if nt == 0 || nd == 0 {
-        return (Vec::new(), (0..nt).collect(), (0..nd).collect());
+        return result;
     }
 
-    let track_boxes: Vec<Xyxy> = tracks.iter().map(|t| t.kalman.bbox()).collect();
-    let (mut edges, mut row_has, mut col_has) = (Vec::new(), vec![false; nt], vec![false; nd]);
-    for (ti, (track, tb)) in tracks.iter().zip(&track_boxes).enumerate() {
+    let (mut rows, mut cols) = (vec![Minimum::EMPTY; nt], vec![Minimum::EMPTY; nd]);
+    let mut edges = Vec::new();
+    for (ti, track) in tracks.iter().enumerate() {
+        let tb = track.kalman.bbox();
         for (di, det) in dets.iter().enumerate() {
             if class_aware && track.class_id != det.class {
                 continue;
             }
-            let iou = box_iou(tb, &det.bbox, IouKind::Iou);
+            // Zero is a valid, inclusive threshold, even for touching or disjoint boxes.
+            let b = &det.bbox;
+            if min_iou > 0.0 && (tb.x2 <= b.x1 || tb.x1 >= b.x2 || tb.y2 <= b.y1 || tb.y1 >= b.y2) {
+                continue;
+            }
+            let iou = box_iou(&tb, b, IouKind::Iou);
             if iou.is_finite() && iou >= min_iou {
-                edges.push((ti, di, (1.0 - iou as f64).clamp(0.0, 1.0)));
-                (row_has[ti], col_has[di]) = (true, true);
+                let cost = (1.0 - iou as f64).clamp(0.0, 1.0);
+                edges.push((ti, di, cost));
+                rows[ti].offer(cost, di);
+                cols[di].offer(cost, ti);
             }
         }
     }
-    if edges.is_empty() {
-        return (Vec::new(), (0..nt).collect(), (0..nd).collect());
+    if edges.is_empty() || result.independent(&rows, &cols) {
+        return result;
     }
 
-    let ((active_rows, row_to_c), (active_cols, col_to_c)) =
-        (compact_active(&row_has), compact_active(&col_has));
+    result.by_track.fill(None);
+    result.det_used.fill(false);
+    let ((active_rows, row_to_c), (active_cols, col_to_c)) = (compact_active(&rows), compact_active(&cols));
     let (r_act, c_act) = (active_rows.len(), active_cols.len());
     let mut compact_costs = vec![DISALLOWED_COST; r_act * c_act];
-    for &(ti, di, cost) in &edges {
+    for (ti, di, cost) in edges {
         compact_costs[row_to_c[ti] * c_act + col_to_c[di]] = cost;
     }
 
-    let assigned = hungarian(r_act, c_act, &compact_costs);
-    let (mut matched, mut t_used, mut d_used) =
-        (Vec::with_capacity(assigned.len()), vec![false; nt], vec![false; nd]);
-    for (rc, cc) in assigned {
+    for (rc, cc) in hungarian(r_act, c_act, &compact_costs) {
         if compact_costs[rc * c_act + cc] < DISALLOWED_COST * 0.5 {
             let (ti, di) = (active_rows[rc], active_cols[cc]);
-            matched.push((ti, di));
-            (t_used[ti], d_used[di]) = (true, true);
+            result.by_track[ti] = Some(di);
+            result.det_used[di] = true;
         }
     }
-    (matched, (0..nt).filter(|&i| !t_used[i]).collect(), (0..nd).filter(|&i| !d_used[i]).collect())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boxes::Xyxy;
     use crate::track::kalman::KalmanBox;
     use crate::track::{Track, TrackState};
+
+    #[test]
+    fn direct_assignments_equal_hungarian_pairs_in_both_orientations() {
+        // Exhaust all compact matrices through 3x3, including ties, missing edges and
+        // conflicts where a partial direct assignment must be abandoned.
+        let mut direct = 0;
+        for r in 1..=3 {
+            for c in 1..=3 {
+                for mut code in 0..3usize.pow((r * c) as u32) {
+                    let mut rows = vec![Minimum::EMPTY; r];
+                    let mut cols = vec![Minimum::EMPTY; c];
+                    let mut costs = Vec::new();
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        for (j, col) in cols.iter_mut().enumerate() {
+                            let cost = [0.0, 0.5, DISALLOWED_COST][code % 3];
+                            code /= 3;
+                            costs.push(cost);
+                            if cost < DISALLOWED_COST {
+                                row.offer(cost, j);
+                                col.offer(cost, i);
+                            }
+                        }
+                    }
+                    if !rows.iter().chain(&cols).all(Minimum::active) {
+                        continue;
+                    }
+                    let mut got = Association { by_track: vec![None; r], det_used: vec![false; c] };
+                    if got.independent(&rows, &cols) {
+                        direct += 1;
+                        let pairs: Vec<_> =
+                            got.by_track.iter().enumerate().filter_map(|(i, j)| j.map(|j| (i, j))).collect();
+                        assert_eq!(pairs, hungarian(r, c, &costs));
+                    }
+                }
+            }
+        }
+        assert_eq!(direct, 972);
+    }
+
+    #[test]
+    fn association_matches_unfiltered_iou_and_compact_solver() {
+        use crate::test_util::det;
+        let mut tracker = crate::track::ByteTracker::default();
+        // A sparse class ID, tied boxes, disjoint and touching boxes, and a box whose
+        // area overflows f32 exercise the original IoU and ordering rules.
+        let boxes = [
+            det(0., 0., 30., 30., 0.95, 0),
+            det(0., 0., 30., 30., 0.90, 0),
+            det(0., 0., 30., 30., 0.85, u32::MAX),
+            det(10., 0., 40., 30., 0.80, 0),
+            det(30., 0., 60., 30., 0.75, 0),
+            det(-1e30, -1e30, 1e30, 1e30, 0.70, 0),
+            det(100., 0., 130., 30., 0.65, 1),
+        ];
+        tracker.update(&boxes);
+        for i in 0..300 {
+            let tracks = &tracker.tracked[..i % 8];
+            let mut dets = boxes;
+            dets.rotate_left(i / 8 % 7);
+            let dets = &dets[..(i * 5 + i / 8) % 8];
+            for class_aware in [true, false] {
+                for gate in [0., 0.5, 0.5f32.next_up(), 1.] {
+                    let cost = |ti: usize, di: usize| {
+                        let (t, d) = (&tracks[ti], &dets[di]);
+                        let iou = box_iou(&t.kalman.bbox(), &d.bbox, IouKind::Iou);
+                        if (!class_aware || t.class_id == d.class) && iou.is_finite() && iou >= gate {
+                            (1.0 - iou as f64).clamp(0.0, 1.0)
+                        } else {
+                            DISALLOWED_COST
+                        }
+                    };
+                    let rows: Vec<_> = (0..tracks.len())
+                        .filter(|&t| (0..dets.len()).any(|d| cost(t, d) < DISALLOWED_COST))
+                        .collect();
+                    let cols: Vec<_> = (0..dets.len())
+                        .filter(|&d| (0..tracks.len()).any(|t| cost(t, d) < DISALLOWED_COST))
+                        .collect();
+                    let costs: Vec<_> =
+                        rows.iter().flat_map(|&t| cols.iter().map(move |&d| cost(t, d))).collect();
+                    let mut expected = vec![None; tracks.len()];
+                    let mut used = vec![false; dets.len()];
+                    for (r, c) in hungarian(rows.len(), cols.len(), &costs) {
+                        if costs[r * cols.len() + c] < DISALLOWED_COST {
+                            expected[rows[r]] = Some(cols[c]);
+                            used[cols[c]] = true;
+                        }
+                    }
+                    let got = associate(tracks, dets, gate, class_aware);
+                    assert_eq!(got.by_track, expected);
+                    assert_eq!(got.det_used, used);
+                }
+            }
+        }
+    }
 
     #[test]
     fn hungarian_optimum_and_sparse_pruning() {
@@ -226,9 +377,10 @@ mod tests {
         dets[5] = Detection { bbox: Xyxy::new(202.0, 502.0, 252.0, 552.0), score: 0.85, class: 0 };
         dets[77] = Detection { bbox: Xyxy::new(12.0, 502.0, 62.0, 552.0), score: 0.88, class: 0 };
 
-        let (t_refs, d_refs): (Vec<&Track>, Vec<&Detection>) =
-            (tracks.iter().collect(), dets.iter().collect());
-        let (matched, unm_t, unm_d) = associate(&t_refs, &d_refs, 0.5, true);
-        assert_eq!((matched, unm_t.len(), unm_d.len()), (vec![(17, 77), (250, 5)], 398, 98));
+        let got = associate(&tracks, &dets, 0.5, true);
+        assert_eq!(got.by_track[17], Some(77));
+        assert_eq!(got.by_track[250], Some(5));
+        assert_eq!(got.by_track.iter().flatten().count(), 2);
+        assert_eq!(got.det_used.iter().filter(|&&used| used).count(), 2);
     }
 }
