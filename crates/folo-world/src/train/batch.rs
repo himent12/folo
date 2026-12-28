@@ -484,11 +484,10 @@ impl<'a> TrainingWindow<'a> {
         let init_ctx = init(start_off, &first)?;
         let actions = (start_off..offset)
             .map(|off| {
-                let s = if off == start_off { first.as_slice() } else { &[] };
-                if s.is_empty() {
-                    self.actions(off, &self.starts(off, isolate_boundaries), false)
+                if off == start_off {
+                    self.actions(off, &first, false)
                 } else {
-                    self.actions(off, s, false)
+                    self.actions(off, &self.starts(off, isolate_boundaries), false)
                 }
             })
             .collect::<CoreResult<Vec<_>>>()?;

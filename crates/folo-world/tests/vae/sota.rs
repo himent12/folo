@@ -212,7 +212,7 @@ fn vae_pixel_shuffle_io_header_validation_and_kl_warmup_trainer() {
                 .total
                 .backward()
                 .unwrap(),
-            true,
+            Some(0.0),
             "ps",
         );
         verify_vae_io_and_f16(dir.path(), &format!("ps-d{ds}"), &vae, &meta, &rgb, 1.5e-2);

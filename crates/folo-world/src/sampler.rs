@@ -505,7 +505,7 @@ fn integrate(
             OdeSolver::UniPc2 => {
                 let VelocityOutput { velocity, reward, done_logits, memory_out } = eval(&x, stage, t0, last)?;
                 let ab2 = prev.as_ref().and_then(|(pv, pdt)| {
-                    (*pdt > 0.0).then(|| 0.5 * (dt / *pdt)).filter(|r| r.is_finite()).map(|r| (pv, r))
+                    (*pdt > 0.0).then_some(0.5 * (dt / *pdt)).filter(|r| r.is_finite()).map(|r| (pv, r))
                 });
                 let v_step = if let Some((prev_v, half_ratio)) = ab2 {
                     let dv = velocity.sub(prev_v)?;

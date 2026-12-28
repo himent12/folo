@@ -78,7 +78,7 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
             .unwrap()
     };
     let grads = eval(&f1, &f2, &h_in).backward().unwrap();
-    assert_all_grads_finite(&cell, &grads, true, "convgru cell");
+    assert_all_grads_finite(&cell, &grads, Some(1e-6), "convgru cell");
     for (label, target, is_h) in [("h_in", &h_in, true), ("f1", &f1, false)] {
         assert_finite_diff_1d(
             &f32s(target),

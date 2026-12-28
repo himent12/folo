@@ -142,14 +142,15 @@ unsafe fn for_each_u8x16_to_u32(
 /// # Safety
 /// `src.len() == dst.len()`.
 pub(super) unsafe fn vshift_u8_to_u32_simd128(src: &[u8], dst: &mut [u32]) {
+    let simd_op = |outp: *mut v128, w: v128| {
+        // SAFETY: `for_each_u8x16_to_u32` guarantees `outp` points to an in-bounds 16-byte slot in `dst`.
+        unsafe {
+            v128_store(outp, u32x4_shl(w, BITS));
+        }
+    };
     // SAFETY: `src.len() == dst.len()`.
     unsafe {
-        for_each_u8x16_to_u32(
-            src,
-            dst,
-            |outp, w| v128_store(outp, u32x4_shl(w, BITS)),
-            |d, s| *d = (s as u32) << BITS,
-        );
+        for_each_u8x16_to_u32(src, dst, simd_op, |d, s| *d = (s as u32) << BITS);
     }
 }
 
@@ -253,14 +254,15 @@ pub(super) unsafe fn hinterp_rgba32_to_planar_f32_scale_simd128(
 /// # Safety
 /// `row.len() == col_sum.len()`.
 pub(super) unsafe fn vaccum_u8_into_u32_simd128(row: &[u8], col_sum: &mut [u32]) {
+    let simd_op = |outp: *mut v128, w: v128| {
+        // SAFETY: `for_each_u8x16_to_u32` guarantees `outp` points to an in-bounds 16-byte slot in `col_sum`.
+        unsafe {
+            v128_store(outp, u32x4_add(v128_load(outp), w));
+        }
+    };
     // SAFETY: `row.len() == col_sum.len()`.
     unsafe {
-        for_each_u8x16_to_u32(
-            row,
-            col_sum,
-            |outp, w| v128_store(outp, u32x4_add(v128_load(outp), w)),
-            |acc, v| *acc += v as u32,
-        );
+        for_each_u8x16_to_u32(row, col_sum, simd_op, |acc, v| *acc += v as u32);
     }
 }
 

@@ -276,9 +276,11 @@ impl WorldVae {
             h = up.forward_owned(h)?;
         }
         h = fused_ops::group_norm_film_act(&self.dec_norm, &h, None, None, NormAct::Gelu)?;
-        let rgb = self.dec_out.forward(&h)?;
+        let mut rgb = self.dec_out.forward(&h)?;
         drop(h);
-        Ok(rgb.tanh()?.add_scalar(1.0)?.mul_scalar(0.5)?)
+        rgb = rgb.tanh()?;
+        rgb = rgb.add_scalar(1.0)?;
+        Ok(rgb.mul_scalar(0.5)?)
     }
 }
 

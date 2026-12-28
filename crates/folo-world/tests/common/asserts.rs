@@ -100,12 +100,17 @@ pub fn assert_serde_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debu
 }
 
 #[track_caller]
-pub fn assert_all_grads_finite(model: &impl Module, grads: &Grads, require_nonzero: bool, label: &str) {
+pub fn assert_all_grads_finite(model: &impl Module, grads: &Grads, min_abs: Option<f32>, label: &str) {
     for (name, p) in model.named_parameters() {
         let g = grads.get(&p).unwrap_or_else(|| panic!("{label}: missing grad for `{name}`"));
         let vals = f32s(g);
         assert!(vals.iter().all(|v| v.is_finite()), "{label}: non-finite grad for `{name}`");
-        assert!(!require_nonzero || vals.iter().any(|v| v.abs() > 0.0), "{label}: zero grad for `{name}`");
+        if let Some(floor) = min_abs {
+            assert!(
+                vals.iter().any(|v| v.abs() > floor),
+                "{label}: zero/tiny grad for `{name}` (floor={floor})"
+            );
+        }
     }
 }
 

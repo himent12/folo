@@ -294,6 +294,7 @@ pub(crate) fn init_batched_memory<W: WorldModel>(
     Ok(Some(Tensor::zeros_with(shape, mem_dtype, device)?))
 }
 
+/// Build an initial batched action-history tensor filled with null tokens.
 #[doc(hidden)]
 pub fn empty_batched_action_history(
     cfg: &WorldActionConfig,

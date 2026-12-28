@@ -219,7 +219,7 @@ fn vae_config_shapes_autograd_and_folo_io_roundtrip() {
     let recon = vae.decode_unscaled(&vae.reparameterize(&mu, &lv, &mut rng).unwrap()).unwrap();
     let loss = VaeLoss::compute(&VaeLossConfig::default(), &recon, &rgb, &mu, &lv).unwrap();
     assert!(loss.total_value.is_finite() && loss.total_value > 0.0 && loss.psnr.is_finite());
-    assert_all_grads_finite(&vae, &loss.total.backward().unwrap(), true, "vae");
+    assert_all_grads_finite(&vae, &loss.total.backward().unwrap(), Some(0.0), "vae");
 
     let dir = TestDir::new("world-vae-io");
     let vcfg = tiny_vae_cfg(8, 8).with_latent_scale(0.25);

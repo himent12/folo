@@ -22,6 +22,7 @@ use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32};
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct BeamWarmStart {
+    /// Planned nominal action sequence shifted across receding-horizon steps.
     pub nominal: Vec<Action>,
 }
 
@@ -42,9 +43,13 @@ impl BeamWarmStart {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Beam<S> {
+    /// Per-mode beam payload (slot index for in-place search, or saved rollout state when chunked).
     pub extra: S,
+    /// Action sequence taken along this beam so far.
     pub actions: Vec<Action>,
+    /// Cumulative discounted return of this beam.
     pub ret: f64,
+    /// Cumulative survival probability `prod_t (1 - done_prob_t)` along this beam.
     pub surv: f64,
 }
 

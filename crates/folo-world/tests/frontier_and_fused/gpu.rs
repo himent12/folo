@@ -321,7 +321,7 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
         (l.total_value, l.total.backward().unwrap())
     });
     assert!(lval.is_finite());
-    assert_all_grads_finite(&gamp, &grads, false, "frontier AMP");
+    assert_all_grads_finite(&gamp, &grads, None, "frontier AMP");
 
     let (gpu_inf, _ng) = (clone_dit_model(&cpu_model, dev), no_grad());
     let (xc, ctxc, tc, tauc, actc) = (

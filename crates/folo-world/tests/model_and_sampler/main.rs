@@ -100,7 +100,7 @@ fn gradient_flow_discrete_continuous_and_checkpoint_parity() {
             .unwrap();
         assert_abs_lt(l_ckpt.total_value, l_ref.total_value, 1e-6, "ckpt loss");
         let g_ckpt = l_ckpt.total.backward().unwrap();
-        assert_all_grads_finite(&model, &g_ref, false, "ref");
+        assert_all_grads_finite(&model, &g_ref, None, "ref");
         assert_param_grads_close(&model, &model, &g_ref, &g_ckpt, 1e-5, true, "ckpt");
     }
 }
@@ -391,7 +391,7 @@ fn action_history_flow_objective_multiscale_and_single_action_compat() {
         73,
     );
     assert!(l_full.velocity > l_mse.velocity);
-    assert_all_grads_finite(&model, &l_full.total.backward().unwrap(), false, "l_full");
+    assert_all_grads_finite(&model, &l_full.total.backward().unwrap(), None, "l_full");
 
     // 3. t_zero_prob=1.0 & cfg_drop_prob=1.0 on [B, L] discrete + continuous raw/flagged.
     type RecLast = (Vec<f32>, Vec<usize>, Vec<u32>, Vec<f32>);

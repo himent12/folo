@@ -128,7 +128,7 @@ fn delta_memory_zero_init_contractivity_erasure_and_grad_check() {
             .unwrap()
     };
     let grads = eval(&f1, &f2, &s_in).backward().unwrap();
-    assert_all_grads_finite(&cell_g, &grads, true, "delta cell_g");
+    assert_all_grads_finite(&cell_g, &grads, Some(1e-6), "delta cell_g");
     for (label, target, is_s) in [("s_in", &s_in, true), ("f1", &f1, false)] {
         assert_finite_diff_1d(
             &f32s(target),

@@ -270,15 +270,13 @@ impl SpatialMemoryCell {
                 self.gates_conv.forward(&Tensor::cat(&[feat_proj.clone(), h_in.clone()], 1)?)?
             };
             let fused_sig = is_gpu && !chrono;
-            let r_raw = gates.narrow(1, 0, c)?;
-            let r = if fused_sig { r_raw } else { r_raw.sigmoid()? };
-            let z_raw = gates.narrow(1, c, c)?;
+            let r = if fused_sig { gates.narrow(1, 0, c)? } else { gates.narrow(1, 0, c)?.sigmoid()? };
             let z = if fused_sig {
-                z_raw
+                gates.narrow(1, c, c)?
             } else if chrono {
-                match_dtype(&z_raw, DType::F32)?.sigmoid()?
+                match_dtype(&gates.narrow(1, c, c)?, DType::F32)?.sigmoid()?
             } else {
-                z_raw.sigmoid()?
+                gates.narrow(1, c, c)?.sigmoid()?
             };
             drop(gates);
             let rh = r.mul(&match_dtype(&h_in, r.dtype())?)?;

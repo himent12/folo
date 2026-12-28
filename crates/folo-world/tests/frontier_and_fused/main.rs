@@ -274,7 +274,7 @@ fn dit_frontier_autograd_grad_check_checkpoint_and_loss_drop() {
 
     let y_plain = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();
     let g_plain = all_head_loss(&y_plain).backward().unwrap();
-    assert_all_grads_finite(&model, &g_plain, true, "frontier plain");
+    assert_all_grads_finite(&model, &g_plain, Some(0.0), "frontier plain");
 
     model.set_grad_checkpoint(true);
     let y_ckpt = model.predict_velocity(&x_t, &ctx, &t, &tau, &act).unwrap();

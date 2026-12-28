@@ -350,14 +350,18 @@ pub struct PlanResult {
     pub imagined_steps: usize,
 }
 
+/// Persisted warm-start payload carried across receding-horizon planning calls.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub enum WarmStartState {
+    /// Nominal action sequence for beam search.
     Beam(BeamWarmStart),
+    /// Action-distribution parameters for CEM / MPPI sampling planners.
     Dist(DistWarmStart),
 }
 
 impl WarmStartState {
+    /// Shift the stored warm-start sequence forward by one macro-step.
     pub fn shift(&mut self, action_space: &ActionSpace) {
         match self {
             Self::Beam(b) => b.shift(action_space),
@@ -365,6 +369,7 @@ impl WarmStartState {
         }
     }
 
+    /// Return the nominal action sequence represented by this warm-start state.
     pub fn nominal_sequence(&self) -> Vec<Action> {
         match self {
             Self::Beam(b) => b.nominal.clone(),
@@ -383,12 +388,14 @@ pub struct WarmStartTracker {
 }
 
 impl WarmStartTracker {
+    /// Clear warm-start state and reset the planning step counter to zero.
     pub fn reset(&mut self) {
         self.state = None;
         self.pending_shift = false;
         self.plan_step = 0;
     }
 
+    /// Advance the warm-start state by one executed step and increment the step counter.
     pub fn advance(&mut self, action_space: &ActionSpace) {
         if let Some(ref mut ws) = self.state {
             ws.shift(action_space);
@@ -397,14 +404,17 @@ impl WarmStartTracker {
         self.plan_step = self.plan_step.wrapping_add(1);
     }
 
+    /// Return the current warm-start nominal action sequence, if initialized.
     pub fn nominal_sequence(&self) -> Option<Vec<Action>> {
         self.state.as_ref().map(WarmStartState::nominal_sequence)
     }
 
+    /// Return the step counter that will be used for the next planning call.
     pub fn effective_step(&self, warm_start: bool) -> u64 {
         if warm_start && self.pending_shift { self.plan_step.wrapping_add(1) } else { self.plan_step }
     }
 
+    /// Whether switching from `old` to `new` planner config invalidates cached warm-start state.
     pub fn should_reset(old: &PlannerConfig, new: &PlannerConfig, include_seed: bool) -> bool {
         new.kind != old.kind
             || new.horizon != old.horizon
@@ -413,6 +423,7 @@ impl WarmStartTracker {
             || !new.warm_start
     }
 
+    /// Prepare `(effective_step, shifted_warm_start, rng)` for a planning call without mutating self.
     pub fn prepare(
         &self,
         config: &PlannerConfig,
@@ -435,6 +446,7 @@ impl WarmStartTracker {
         (effective_step, shifted, rng)
     }
 
+    /// Commit the completed planning step and resulting warm-start state.
     pub fn commit(&mut self, config: &PlannerConfig, effective_step: u64, next: Option<WarmStartState>) {
         self.plan_step = effective_step;
         self.state = if config.warm_start { next } else { None };

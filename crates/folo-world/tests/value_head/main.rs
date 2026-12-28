@@ -119,7 +119,7 @@ fn symlog_twohot_roundtrip_and_grad_checks() {
     )
     .unwrap();
     let grads = small.loss(&head.forward_logits(&x).unwrap(), &y).unwrap().backward().unwrap();
-    assert_all_grads_finite(&head, &grads, true, "value head");
+    assert_all_grads_finite(&head, &grads, Some(1e-9), "value head");
 }
 
 #[test]

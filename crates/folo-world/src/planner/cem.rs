@@ -146,6 +146,7 @@ pub(crate) fn sample_continuous_sequences(
     sequences
 }
 
+/// Assemble a [`PlanResult`] from the winning action sequence and rollout summary.
 #[doc(hidden)]
 pub fn finalize_plan_result(
     action_sequence: Vec<Action>,

@@ -380,6 +380,7 @@ impl DiTWorldModel {
         let patches = self.final_proj.forward(&h_final)?;
         drop(h_final);
         let delta = unpatchify(&patches, lanes, c_z, h_p, w_p, p)?;
+        drop(patches);
         Ok(VelocityOutput {
             velocity: req.velocity(&delta, self.config.base.context_len)?,
             reward,

@@ -198,7 +198,7 @@ fn dit_gradient_flow_checkpoint_and_depth1_amp_parity() {
         model.set_grad_checkpoint(true);
         let (l_ckpt, g_ckpt) = run(&model);
         assert_abs_lt(l_ckpt, l_plain, 1e-5, "dit ckpt loss");
-        assert_all_grads_finite(&model, &g_plain, true, "dit plain");
+        assert_all_grads_finite(&model, &g_plain, Some(0.0), "dit plain");
         assert_param_grads_close(&model, &model, &g_plain, &g_ckpt, 1e-4, true, "ckpt");
     }
 }

@@ -156,8 +156,14 @@ impl Detector {
         };
 
         // Keep quality fusion, thresholding, DFL stats, and edge refinement on the same path as native prediction.
-        let gpu_cands =
-            self.try_gpu_candidates(&det_out.head, det_out.iou_raw.as_ref(), canvas, nms, cfg.iou_alpha)?;
+        let gpu_cands = self.try_gpu_candidates(
+            ctx,
+            &det_out.head,
+            det_out.iou_raw.as_ref(),
+            canvas,
+            nms,
+            cfg.iou_alpha,
+        )?;
         let (mut raw_dets, inf, t2): (Vec<Vec<Detection>>, _, _) = match gpu_cands {
             Some(gc) => {
                 drop(det_out);
@@ -280,6 +286,7 @@ impl Detector {
 
     fn try_gpu_candidates(
         &self,
+        ctx: &GpuContext,
         out: &HeadOutput,
         iou_raw: Option<&Tensor>,
         canvas: [usize; 2],
@@ -288,6 +295,7 @@ impl Detector {
     ) -> Result<Option<GpuCandidates>, BatchError> {
         let _g = no_grad();
         let (b, a, nc, rm) = (out.batch(), out.num_anchors(), out.num_classes, out.reg_max);
+        let dev = out.box_raw.device();
         let iou_opt = iou_raw.filter(|_| iou_alpha > 0.0);
         let want_iou_rank = out.mode == HeadMode::O2m && iou_raw.is_some() && nms.wants_iou_logits();
         let rank_ok = !want_iou_rank
@@ -295,7 +303,16 @@ impl Detector {
                 && !nms.conf_inclusive
                 && nms.conf.is_finite()
                 && nms.per_class_conf.as_ref().is_none_or(|m| m.values().all(|v| v.is_finite()))
-                && nms.candidate_conf_for(out.mode) > f32::MIN_POSITIVE);
+                && nms.candidate_conf_for(out.mode) > f32::MIN_POSITIVE
+                && ctx.caps().max_storage_buffers >= 5
+                && iou_raw.is_some_and(|iou| {
+                    iou.dims() == [b, 1, a]
+                        && [&out.box_raw, &out.cls_raw, iou].iter().all(|t| {
+                            t.device() == dev
+                                && (t.dtype() == DType::F32
+                                    || (t.dtype() == DType::F16 && ctx.caps().shader_f16))
+                        })
+                }));
         if nms.multi_label
             || !rank_ok
             || (iou_opt.is_some() && !HeadOutputV2::gpu_iou_candidates_apply(out.mode, nms, iou_alpha))
@@ -318,19 +335,6 @@ impl Detector {
         if iou_opt.is_some_and(|iou| iou.dtype() != box_ref.dtype() || iou.device() != box_ref.device()) {
             return Ok(None);
         }
-        let iou_rank_f32 = if want_iou_rank {
-            let iou = iou_raw.expect("checked above");
-            if iou.dims() != [b, 1, a] || iou.device() != box_ref.device() {
-                return Ok(None);
-            }
-            Some(if iou.dtype() == DType::F32 {
-                iou.clone()
-            } else {
-                iou.to_dtype(DType::F32).map_err(BatchError::from_core)?
-            })
-        } else {
-            None
-        };
         let anchors = self.gpu_anchors(out, canvas, box_ref.device())?;
         let params = DetectDecode { reg_max: rm, num_classes: nc, conf: nms.candidate_conf_for(out.mode) };
         let (wants, want_strides) =
@@ -343,11 +347,32 @@ impl Detector {
             .map_err(BatchError::from_core)?
             .map(|c| (c, folo_gpu::detect_record_words(stats_mask)))
         } else {
+            if want_iou_rank && let Some(limit) = folo_gpu::effective_storage_limit(dev) {
+                let fits = |bytes| folo_gpu::storage_fits_limit(limit, bytes);
+                let words = (a as u64 * DETECT_RECORD_WORDS as u64 + 1) * b as u64;
+                if !fits(words * 4)
+                    || [box_ref, cls_ref, &anchors]
+                        .iter()
+                        .any(|t| !fits(t.numel() as u64 * t.dtype().size_in_bytes() as u64))
+                {
+                    return Ok(None);
+                }
+            }
             Tensor::detect_candidates_with_iou(box_ref, cls_ref, iou_opt, &anchors, &params, iou_alpha)
                 .map_err(BatchError::from_core)?
                 .map(|c| (c, DETECT_RECORD_WORDS))
         }) else {
             return Ok(None);
+        };
+        let iou_rank_f32 = if want_iou_rank {
+            let iou = iou_raw.expect("checked above");
+            Some(if iou.dtype() == DType::F32 {
+                iou.clone()
+            } else {
+                iou.to_dtype(DType::F32).map_err(BatchError::from_core)?
+            })
+        } else {
+            None
         };
         let strides = if wants.side || want_strides { out.anchors.strides.clone() } else { Vec::new() };
         Ok(Some(GpuCandidates {
