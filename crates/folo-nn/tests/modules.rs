@@ -6,7 +6,7 @@ use folo_core::{Tensor, no_grad};
 use folo_nn::*;
 
 mod common;
-use common::{assert_max_diff, close_f64 as close, f32s, gc};
+use common::{assert_max_diff, bits, close_f64 as close, f32s, gc};
 
 fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
     let _g = no_grad();
@@ -239,4 +239,71 @@ fn linear_cpu_no_grad_fast_path_matches_grad_path() {
     }
     let lin = Linear::new(8, 8, true, &mut rng);
     check(&lin, &lin.weight.clone(), "aliased linear");
+}
+
+#[test]
+fn linear_reuse_tracks_bias_partial_writes_and_train_eval_transitions() -> Result<()> {
+    let mut rng = Rng::seed(521);
+    let mut layer = Linear::new(256, 512, true, &mut rng);
+    let x = Tensor::randn([1, 2, 256], 0., 1., &mut rng).requires_grad_();
+    let run = |l: &Linear| bits(&no_grad_fwd(l, &x));
+    layer.eval();
+    let cold = run(&layer);
+    assert_eq!(cold, run(&layer));
+    let bias = layer.bias.as_ref().unwrap();
+    no_grad_run(|| bias.update_f32(|b| b[7] += 2.))?;
+    let updated = run(&layer);
+    assert_ne!(cold[7], updated[7]);
+    assert_eq!(&cold[8..512], &updated[8..512]);
+
+    // Eval with gradients must still record all three edges.
+    let loss = layer.forward(&x)?.sum_all()?;
+    let grads = loss.backward()?;
+    for t in [&x, &layer.weight, bias] {
+        assert_eq!(grads.get(t).unwrap().dims(), t.dims());
+    }
+    layer.train();
+    let saved = layer.forward(&x)?.sum_all()?;
+    no_grad_run(|| layer.weight.narrow(0, 7, 1)?.narrow(1, 12, 13)?.fill_assign(0.5))?;
+    assert!(saved.backward().is_err());
+    let changed = run(&layer);
+    assert_ne!(updated[7], changed[7]);
+    assert_eq!(changed, run(&layer));
+    layer.eval();
+    assert_eq!(changed, run(&layer));
+
+    layer.to_dtype(folo_core::DType::F16)?;
+    let x16 = x.to_dtype(folo_core::DType::F16)?;
+    assert!(no_grad_run(|| layer.forward(&x16)).is_err());
+    layer.to_dtype(folo_core::DType::F32)?;
+    let converted = run(&layer);
+    assert_ne!(converted, changed);
+    assert_eq!(converted, run(&layer));
+    Ok(())
+}
+
+#[test]
+fn linear_shared_storage_and_replaced_parameters_match_the_graph() -> Result<()> {
+    let mut rng = Rng::seed(317);
+    let mut l = Linear::new(256, 256, true, &mut rng);
+    let x = Tensor::randn([1, 256], 0., 0.5, &mut rng);
+    let check = |l: &Linear, x: &Tensor| -> Result<()> {
+        let expected = bits(&l.forward(x)?);
+        for _ in 0..3 {
+            assert_eq!(bits(&no_grad_fwd(l, x)), expected);
+        }
+        Ok(())
+    };
+    check(&l, &x)?;
+    check(&l, &l.weight.narrow(0, 2, 1)?)?;
+    l.bias = Some(x.reshape([256])?);
+    check(&l, &x)?;
+    l.bias = Some(l.weight.narrow(0, 3, 1)?.reshape([256])?);
+    check(&l, &x)?;
+    l.bias = None;
+    l.weight = Tensor::randn([256, 256], 0., 0.1, &mut rng);
+    check(&l, &x)?;
+    l.weight = l.weight.t()?;
+    check(&l, &x)?;
+    Ok(())
 }

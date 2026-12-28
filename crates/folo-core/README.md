@@ -24,6 +24,7 @@ API.
 | `src/cpu/conv/up2x.rs` | [Native nearest-neighbor decoder](../../docs/CORE.md#nearest-neighbor-decoder-products) with filter reuse and output panels. |
 | `src/cpu/snapshot.rs` | Serial gathers for CPU kernels that release their input locks before parallel work. |
 | `src/cpu/norm/conditioned.rs` | [Conditioned normalization](../../docs/CORE.md#conditioned-normalization-on-cpu) for native F32 inference with AdaGN and AdaLN. |
+| `src/cpu/linear.rs` | [One- and two-row conditioning projections](../../docs/CORE.md#cpu-conditioning-projections) and the weight panels shared with SwiGLU. |
 | `src/cpu/swiglu.rs` | [Native SwiGLU inference](../../docs/CORE.md#token-windows-for-cpu-swiglu) over windows of tokens with cached panels. |
 | `src/cpu/attention/` | [Eight-query CPU self-attention](../../docs/CORE.md#eight-query-self-attention) (`mod.rs`, `avx2.rs`, `tests.rs`) for inference across general `(N_q, N_kv, D)` shapes, causal masks with `past_len`, single-query KV-cache decode, and both token-major and head-major outputs. |
 | `src/cpu/rope/` | `mod.rs`, `backward.rs`, `kernels.rs`, `avx2.rs`, and `tests.rs`: [vectorized 2-D RoPE and packed QKV preparation](../../docs/CORE.md#vectorized-2-d-rope-and-packed-qkv-preparation) — bit-exact AVX2 `rope2d` (hoisted Y-axis tables, row-parallel), zero-copy lock-safe token-tiled AVX2+FMA `qkv_qk_norm_rope2d` forward (register-resident `head_dim ∈ {32, 64}`), and single-pass deterministic fused CPU backward. |

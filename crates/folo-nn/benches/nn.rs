@@ -6,7 +6,7 @@ use folo_core::rng::Rng;
 use folo_core::{Grads, Tensor};
 use folo_nn::io::{FileKind, LoadOptions, Metadata, ModelConfig, ModelFile, Purpose, save_weights};
 use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, Optimizer, ParamGroup, Sgd};
-use folo_nn::{Activation, BatchNorm2d, Conv2d, Conv2dConfig, Forward, ModelEma, ModuleList};
+use folo_nn::{Activation, BatchNorm2d, Conv2d, Conv2dConfig, Forward, Linear, ModelEma, ModuleList};
 
 fn bench(budget: Duration, mut f: impl FnMut()) -> Duration {
     f();
@@ -24,6 +24,33 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+fn conditioning() {
+    let (_ng, mut rng) = (folo_core::no_grad(), Rng::seed(174));
+    println!("Nano DiT conditioning, six 256 -> 1536 projections, median ms after a weight update");
+    for rows in [1, 2] {
+        let layers: Vec<_> = (0..6).map(|_| Linear::new(256, 1536, true, &mut rng)).collect();
+        let x = Tensor::randn([rows, 256], 0., 1., &mut rng);
+        let mut samples = [[0.; 31]; 3];
+        for i in 0..31 {
+            for layer in &layers {
+                layer.weight.update_f32(|w| w[0] = i as f32 / 32.).unwrap();
+            }
+            for call in &mut samples {
+                let start = Instant::now();
+                for layer in &layers {
+                    std::hint::black_box(layer.forward(&x).unwrap());
+                }
+                call[i] = ms(start.elapsed());
+            }
+        }
+        let times = samples.map(|mut calls| {
+            calls.sort_by(f64::total_cmp);
+            calls[calls.len() / 2]
+        });
+        println!("  rows={rows}, calls 1/2/3 {times:.4?}");
+    }
+}
+
 fn bn_composite(x: &Tensor, bn: &BatchNorm2d) -> Tensor {
     let sh = [1, bn.channels(), 1, 1];
     let diff = x.sub(&x.mean([0, 2, 3], true).unwrap()).unwrap();
@@ -34,6 +61,10 @@ fn bn_composite(x: &Tensor, bn: &BatchNorm2d) -> Tensor {
 }
 
 fn main() {
+    conditioning();
+    if std::env::args().nth(1).as_deref() == Some("conditioning") {
+        return;
+    }
     let (budget, mut rng) = (Duration::from_millis(1500), Rng::seed(0));
 
     println!("BatchNorm2d train, forward + backward");

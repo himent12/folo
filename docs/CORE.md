@@ -1021,6 +1021,24 @@ The benchmark checks every result bit against the composite operation before tim
 shapes matched on both worker counts. The convolutional rows use eight groups. The transformer
 rows use strided views of the conditioning matrix.
 
+### CPU conditioning projections
+
+Each of Nano DiT's six blocks projects a conditioning vector from 256 to 1,536 features.
+Together the six matrices contain 9 MiB of F32 weights. A four-step Euler forecast
+without guidance uses the same matrices four times, with a different input at each step.
+
+For one or two rows, `cpu::try_linear_rows` can reuse the same 16-column weight panels
+as [SwiGLU](#token-windows-for-cpu-swiglu). It handles the 128 → 256, 256 → 256,
+256 → 512 and 256 → 1,536 projections on native CPU F32 under `no_grad`.
+The first call records the layout and runs ordinary GEMM. The next call packs the
+contiguous weight once, unless SwiGLU already packed it. Subsequent calls read
+those panels directly with the ordinary GEMM row kernel. Bias is added separately.
+
+Each eligible weight view retains at most 1.5 MiB of panels. The default Nano
+conditioning layers together can retain 11 MiB. The storage cache keeps at most
+two derived entries per storage and clears them on any write, including updates
+through other views. A single use between writes never allocates the panels.
+
 ### Token windows for CPU SwiGLU
 
 The DiT feed-forward layer applies two linear maps, with a gate between them.

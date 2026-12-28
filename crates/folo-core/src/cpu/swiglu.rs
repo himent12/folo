@@ -1,12 +1,10 @@
 //! Process a window of tokens through both bias-free SwiGLU projections.
 //! Reuse packed weight panels and feed only the gate portion to the second product.
 
-use super::gemm::{MIN_SPLIT_K, MR, NR, Operand, Strided, gemm_arows, with_scratch};
-use super::{alloc_uninit, derived_key, f32s, snapshot_into};
-use crate::backend::View;
+use super::gemm::{MIN_SPLIT_K, MR, NR, gemm_arows, with_scratch};
+use super::{alloc_uninit, f32s, linear::weights, snapshot_into};
 use crate::{DType, Result, Tensor};
 use rayon::prelude::*;
-use std::sync::Arc;
 
 const OP: &str = "swiglu_ffn";
 const MAX_PANELS: usize = 6;
@@ -35,20 +33,6 @@ fn gate_product(gate: &mut [f32], up: &[f32]) {
     for (v, &r) in gate.iter_mut().zip(up) {
         *v = super::elementwise::silu(*v) * r;
     }
-}
-
-fn weights(v: &View<'_>, rows: usize, d: usize) -> Result<Arc<Vec<f32>>> {
-    let raw = f32s(v, OP)?;
-    let offset = v.layout.offset();
-    Ok(v.derived(derived_key("SwiGLU linear NR panels", v.layout), || {
-        let a = Strided::lhs(raw, offset, d, 1);
-        let mut packed = vec![0.; rows.div_ceil(NR) * d * NR];
-        for (p, dst) in packed.chunks_exact_mut(d * NR).enumerate() {
-            let i = p * NR;
-            a.pack(i, NR.min(rows - i), 0, d, NR, dst);
-        }
-        packed
-    }))
 }
 
 /// Native F32 inference for the pair of bias-free projections
@@ -90,8 +74,8 @@ pub fn try_swiglu_ffn(x: &Tensor, gate_up: &Tensor, down: &Tensor) -> Result<Opt
         snapshot_into(f32s(&input, OP)?, input.layout, &mut y);
         Ok(())
     })?;
-    let in_proj = gate_up.with_view(|w| weights(&w, 2 * h, d))?;
-    let out_proj = down.with_view(|w| weights(&w, d, h))?;
+    let in_proj = gate_up.with_view(|w| weights(&w))?;
+    let out_proj = down.with_view(|w| weights(&w))?;
     // Give each worker a whole number of micro-panels. Capping the
     // window bounds scratch per worker even for large token batches.
     let tile = MR * m.div_ceil(rayon::current_num_threads()).div_ceil(MR).clamp(1, MAX_PANELS);
@@ -121,7 +105,7 @@ pub fn try_swiglu_ffn(x: &Tensor, gate_up: &Tensor, down: &Tensor) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::gemm::gemm;
+    use crate::cpu::gemm::{Strided, gemm};
     use crate::cpu::test_support::{assert_bits_eq, to_f32, with_threads_no_grad};
     use crate::{no_grad, rng::Rng};
 
@@ -179,8 +163,7 @@ mod tests {
     fn packed_panels_remain_usable_across_a_reverse_order_update() -> Result<()> {
         let (_ng, d) = (no_grad(), 128);
         let (x, gate, down) = (Tensor::ones([64, d]), Tensor::ones([2 * d, d]), Tensor::ones([d, d]));
-        let (first, second) =
-            (gate.with_view(|v| weights(&v, 2 * d, d))?, down.with_view(|v| weights(&v, d, d))?);
+        let (first, second) = (gate.with_view(|v| weights(&v))?, down.with_view(|v| weights(&v))?);
         down.update_f32(|v| {
             v.fill(0.5);
             gate.update_f32(|w| w.fill(0.))

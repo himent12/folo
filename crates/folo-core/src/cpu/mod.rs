@@ -15,6 +15,10 @@ pub(crate) mod elementwise;
 pub mod gemm;
 mod index;
 #[cfg(not(target_arch = "wasm32"))]
+mod linear;
+#[cfg(not(target_arch = "wasm32"))]
+pub use linear::try_linear_rows;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use norm::conditioned;
 mod norm;
 mod pool;
