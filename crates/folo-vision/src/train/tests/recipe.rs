@@ -30,6 +30,40 @@ fn tiny_v2_cfg() -> TrainConfig {
 }
 
 #[test]
+fn setup_errors_precede_partial_transfer_errors() {
+    use crate::Error;
+    use folo_nn::io::{FileKind, Metadata, safetensors};
+
+    let dir = TestDir::new("transfer-errors");
+    let path = dir.join("fused.folo");
+    let data = synthetic_data(4, &["circle"], 5, 0.25);
+    // This file opens successfully, but a training load must reject it.
+    let mut meta =
+        Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), data.classes.clone(), 64)
+            .unwrap();
+    meta.fused = true;
+    safetensors::write_file(
+        &path,
+        Some(&meta.to_map()),
+        &[("head.cls.p3.out.bias".into(), folo_core::Tensor::zeros([1]))],
+    )
+    .unwrap();
+    let fail = |cfg, run_dir| {
+        let opts = TrainOptions { weights: Some(path.clone()), run_dir, ..Default::default() };
+        Trainer::new(cfg, data.clone(), opts).err().expect("invalid setup")
+    };
+    let cfg = small_cfg(OptimizerChoice::Sgd);
+    let bad_opt = TrainConfig { cls_lr_close_scale: 0.5, ..cfg.clone() };
+    assert!(matches!(fail(bad_opt, None), Error::Config(m) if m.contains("cls_lr_close_scale")));
+    assert!(matches!(fail(cfg.clone(), Some(path.clone())), Error::Io { .. }));
+    let run_dir = dir.join("run");
+    assert!(
+        matches!(fail(cfg, Some(run_dir.clone())), Error::Nn(folo_nn::Error::Load(m)) if m.contains("fused"))
+    );
+    assert!(run_dir.join("metrics.jsonl").is_file());
+}
+
+#[test]
 fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
     use folo_data::{BBox, Image, InMemoryDataset, Sample, Split};
     use std::sync::Arc;

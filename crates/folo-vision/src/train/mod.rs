@@ -22,6 +22,7 @@ pub mod swarm;
 mod teacher;
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod writer;
 
 pub use auto_batch::{

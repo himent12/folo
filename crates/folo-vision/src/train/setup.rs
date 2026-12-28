@@ -1,13 +1,13 @@
 //! Building a [`Trainer`]: a new run ([`Trainer::new`]), a resumed one ([`Trainer::resume`]), and shared setup.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
 use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig, VfmStore};
-use folo_nn::io::{BestState, ModelConfig, ModelFile, Source};
+use folo_nn::io::{BestState, ModelConfig, ModelFile};
 use folo_nn::optim::{GradAccumulator, OptimKind};
 use folo_nn::{
     DEFAULT_ONE_CYCLE_DIV_FACTOR, DEFAULT_ONE_CYCLE_PCT_START, EmaMode, EmaPowerConfig, EmaState, GradScaler,
@@ -142,12 +142,11 @@ fn init_tiny_boxes(model: &Detector, area: f64) -> Result<()> {
 
 impl Trainer {
     /// A new run of `cfg` on `data`.
-    pub fn new(cfg: TrainConfig, data: TrainData, opts: TrainOptions) -> Result<Self> {
-        let weights = opts.weights.clone();
-        let mut cfg = TrainConfig { transfer: weights.is_some(), ..cfg };
+    pub fn new(cfg: TrainConfig, data: TrainData, mut opts: TrainOptions) -> Result<Self> {
+        let mut cfg = TrainConfig { transfer: opts.weights.is_some(), ..cfg };
         validate_setup(&cfg, &data, &opts)?;
         let opened =
-            weights.as_ref().map(|w| Ok::<_, Error>((w.clone(), ModelFile::open(w)?))).transpose()?;
+            opts.weights.take().map(|path| ModelFile::open(&path).map(|file| (path, file))).transpose()?;
         if let Some((_, file)) = &opened {
             let src = &file.metadata().config;
             cfg.dfl_margin.get_or_insert(src.dfl_margin);
@@ -201,74 +200,8 @@ impl Trainer {
             mc.bn_eps = src.bn_eps;
             Some(mc)
         });
-        let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref())?;
-        t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), weights.is_none());
-        if let Some((w, file)) = opened {
-            let (report, class_report) = t.model.transfer_from_with_options(
-                &file,
-                t.cfg.transfer_load_ema,
-                t.cfg.transfer_match_classes,
-            )?;
-            if t.cfg.gauge_norm {
-                let gn = super::gauge::apply_floor_gauge_norm(&t.model)?;
-                let rep = if gn.rep_layers_visited > 0 {
-                    format!(" ({}/{} WS-QARepConv3x3)", gn.rep_layers_rescaled, gn.rep_layers_visited)
-                } else {
-                    String::new()
-                };
-                t.pending_logs.push((
-                    LogLevel::Info,
-                    format!(
-                        "floor gauge norm: rescaled {}/{} channels across {}/{} Conv+BN layers{rep}",
-                        gn.channels_rescaled, gn.total_channels, gn.layers_rescaled, gn.layers_visited
-                    ),
-                ));
-            }
-            if let Some(ema) = &mut t.ema {
-                ema.reset(&t.model)?;
-            }
-            let (sliced, total) =
-                (class_report.map_or(0, |cr| cr.tensors_sliced), t.model.named_tensors().len());
-            let kept = total.saturating_sub(report.loaded.len()).saturating_sub(sliced);
-            let unused = report.skipped.len().saturating_sub(sliced);
-            let src_note = if report.source == Source::Ema { " (EMA)" } else { "" };
-            let mut line = format!(
-                "transferred {} of {total} tensors{src_note} from {}",
-                report.loaded.len(),
-                folo_api::json::path(&w)
-            );
-            if sliced > 0 {
-                line.push_str(&format!(
-                    "; partially transferred {sliced} classification output tensors by class name"
-                ));
-            }
-            if kept > 0 {
-                line.push_str(&format!("; the other {kept} keep their fresh initialisation"));
-                if unused > 0 {
-                    line.push_str(&format!(
-                        " ({unused} of the file's tensors were not used: another shape, such as the class outputs of \
-                         another class list, or not part of this model)"
-                    ));
-                }
-            }
-            t.pending_logs.push((LogLevel::Info, line));
-            if let Some(cr) = class_report
-                && (cr.tensors_sliced > 0 || file.metadata().classes != t.model.classes())
-            {
-                let suffix = if cr.tensors_sliced > 0 {
-                    format!(" across {} classification output tensors", cr.tensors_sliced)
-                } else {
-                    "; classification output tensors keep their fresh initialisation".into()
-                };
-                t.pending_logs.push((
-                    LogLevel::Info,
-                    format!(
-                        "matched {} of {} classes by name{suffix}",
-                        cr.matched_classes, cr.target_classes
-                    ),
-                ));
-            }
-        }
+        let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref())?;
+        t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
         Ok(t)
     }
 
@@ -309,7 +242,7 @@ impl Trainer {
             )));
         }
         validate_setup(&cfg, &data, &opts)?;
-        let mut t = Self::build(cfg, data, opts, Some(&c.train), Some(&file.metadata().config))?;
+        let mut t = Self::build(cfg, data, opts, Some(&c.train), Some(&file.metadata().config), None)?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let r = file.resume_with_extras(
             &t.model,
@@ -391,7 +324,8 @@ impl Trainer {
         data: TrainData,
         opts: TrainOptions,
         resume_train: Option<&serde_json::Value>,
-        resume_mconf: Option<&ModelConfig>,
+        initial_config: Option<&ModelConfig>,
+        pretrained: Option<&(PathBuf, ModelFile)>,
     ) -> Result<Self> {
         let is_resume = resume_train.is_some();
         let (n_train, nc) = (data.train.len(), data.classes.len());
@@ -427,7 +361,7 @@ impl Trainer {
             amp_support(device)?;
         }
 
-        let mut mconf = match resume_mconf {
+        let mut mconf = match initial_config {
             Some(mc) => mc.clone(),
             None => {
                 let mut mc = if cfg.is_v2() {
@@ -593,6 +527,9 @@ impl Trainer {
         model.set_classes(data.classes.clone())?;
         model.set_imgsz(cfg.imgsz);
         model.set_grad_checkpoint(cfg.grad_checkpoint);
+        // Keep the seeded values and priors for unmatched rows. Upload only the final
+        // tensors so the EMA starts from the transferred (and possibly rescaled) model.
+        let transfer = pretrained.map(|(path, file)| super::transfer::load(&model, &cfg, path, file));
         let model = place_detector(model, device)?;
         model.train();
 
@@ -687,6 +624,11 @@ impl Trainer {
             .transpose()?;
         let emitter = Emitter::new(opts.events, file, opts.step_interval, (cfg.epochs, nb as u64));
         let scaler = cfg.amp.then(GradScaler::new);
+        // Transfer used to follow build. Keep setup errors (including teacher, optimizer
+        // and run directory failures) and their log entries ahead of the transfer result.
+        if let Some(result) = transfer {
+            pending_logs.extend(result?);
+        }
         Ok(Trainer {
             swarm: opts.swarm,
             cfg,
