@@ -2,7 +2,7 @@
 
 use crate::bbox::BBox;
 use crate::error::{DataError, Result};
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
 crate::data_structs! {
@@ -290,16 +290,30 @@ pub fn read_image(path: &Path) -> Result<Image> {
     crate::buffers::read_file_bytes(path, |bytes| decode_with_path(bytes, path))
 }
 
-/// Size `(width, height)` of an image file after EXIF orientation, read from its header only.
+/// Size `(width, height)` after EXIF orientation, without decoding pixels. Most JPEGs need one buffer fill.
 pub fn probe_size(path: &Path) -> Result<(u32, u32)> {
     let file = crate::guard::check(path)
         .and_then(|_| std::fs::File::open(path))
         .map_err(|e| DataError::io(path, e))?;
-    let mut reader = BufReader::new(file);
+    probe_reader(path, BufReader::new(file))
+}
+
+fn probe_reader(path: &Path, mut reader: BufReader<impl Read + Seek>) -> Result<(u32, u32)> {
+    // image's JPEG decoder reads its input to EOF even for dimensions. Limit it to the complete
+    // header when possible. fill_buf consumes nothing, so every miss can retry from the start.
+    if let Ok(prefix) = reader.fill_buf()
+        && let Some((header, orientation)) = jpeg_header(prefix)
+        && let Ok(size) = oriented_size(path, Cursor::new(header), orientation)
+    {
+        return Ok(size);
+    }
     let orientation = read_jpeg_exif_orientation(&mut reader).unwrap_or(1);
-    std::io::Seek::rewind(&mut reader).map_err(|e| DataError::io(path, e))?;
-    let file = reader.into_inner();
-    let (w, h) = header_reader(BufReader::new(file))
+    reader.rewind().map_err(|e| DataError::io(path, e))?;
+    oriented_size(path, reader, orientation)
+}
+
+fn oriented_size(path: &Path, src: impl HeaderSource, orientation: u8) -> Result<(u32, u32)> {
+    let (w, h) = header_reader(src)
         .with_guessed_format()
         .map_err(|e| DataError::io(path, e))?
         .into_dimensions()
@@ -377,7 +391,7 @@ fn read_jpeg_exif_orientation<R: Read + std::io::Seek>(r: &mut R) -> Option<u8> 
 
 enum JpegStep<'a> {
     Segment(u8, &'a [u8]),
-    Sos(&'a [u8]),
+    Sos(usize), // Declared scan start, possibly beyond the available bytes.
     Eoi,
     Truncated,
     Invalid,
@@ -398,7 +412,7 @@ fn next_jpeg_marker<'a>(bytes: &'a [u8], i: &mut usize) -> JpegStep<'a> {
         }
         if is_standalone_marker(marker) {
             *i += 2;
-            continue;
+            return JpegStep::Segment(marker, &[]);
         }
         if marker == 0xD9 {
             return JpegStep::Eoi;
@@ -408,7 +422,7 @@ fn next_jpeg_marker<'a>(bytes: &'a [u8], i: &mut usize) -> JpegStep<'a> {
         }
         let len = u16::from_be_bytes([bytes[*i + 2], bytes[*i + 3]]) as usize;
         if marker == 0xDA {
-            return JpegStep::Sos(&bytes[(*i + 2 + len).min(bytes.len())..]);
+            return JpegStep::Sos(*i + 2 + len);
         }
         if len < 2 {
             return JpegStep::Invalid;
@@ -416,6 +430,23 @@ fn next_jpeg_marker<'a>(bytes: &'a [u8], i: &mut usize) -> JpegStep<'a> {
         let seg = &bytes[*i + 4..(*i + 2 + len).min(bytes.len())];
         *i += 2 + len;
         return JpegStep::Segment(marker, seg);
+    }
+}
+
+/// Walk by segment lengths through the first complete Start of Scan header. APP payloads
+/// can contain thumbnail markers, and EXIF can follow the frame dimensions.
+fn jpeg_header(bytes: &[u8]) -> Option<(&[u8], u8)> {
+    bytes.strip_prefix(&[0xFF, 0xD8])?;
+    let mut i = 2;
+    let mut orientation = None;
+    loop {
+        match next_jpeg_marker(bytes, &mut i) {
+            JpegStep::Segment(0xE1, seg) if orientation.is_none() => orientation = exif_from_app1(seg),
+            // SOF0..2, Huffman/quantisation tables, restart interval, APPn and comments.
+            JpegStep::Segment(0xC0..=0xC2 | 0xC4 | 0xDB | 0xDD | 0xE0..=0xEF | 0xFE, _) => {}
+            JpegStep::Sos(end) => return Some((bytes.get(..end)?, orientation.unwrap_or(1))),
+            _ => return None,
+        }
     }
 }
 
@@ -452,7 +483,9 @@ pub fn jpeg_truncated(bytes: &[u8]) -> bool {
     loop {
         match next_jpeg_marker(bytes, &mut i) {
             JpegStep::Segment(..) => {}
-            JpegStep::Sos(scan) => return !scan.windows(2).any(|w| w == [0xFF, 0xD9]),
+            JpegStep::Sos(end) => {
+                return !bytes[end.min(bytes.len())..].windows(2).any(|w| w == [0xFF, 0xD9]);
+            }
             JpegStep::Truncated => return true,
             JpegStep::Eoi | JpegStep::Invalid => return false,
         }
@@ -578,6 +611,59 @@ mod tests {
 
     fn pat_img(w: u32, h: u32) -> Image {
         pattern_img(w, h, |i| (i.wrapping_mul(37) % 251) as u8)
+    }
+
+    #[test]
+    fn jpeg_probe_reads_one_buffer_through_the_first_scan_header() {
+        struct Source<'a> {
+            cursor: Cursor<&'a [u8]>,
+            bytes_read: usize,
+        }
+        impl Read for Source<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.cursor.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Source<'_> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+
+        for bytes in [
+            &include_bytes!("../tests/fixtures/jpeg/s420.jpg")[..],
+            include_bytes!("../tests/fixtures/jpeg/progressive420.jpg"),
+        ] {
+            let sos = bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+            let end = sos + 2 + u16::from_be_bytes([bytes[sos + 2], bytes[sos + 3]]) as usize;
+            assert!(end < bytes.len());
+            for capacity in [end, end - 1] {
+                let mut source = Source { cursor: Cursor::new(bytes), bytes_read: 0 };
+                let reader = BufReader::with_capacity(capacity, &mut source);
+                assert_eq!(probe_reader(Path::new("probe.jpg"), reader).unwrap(), (61, 37));
+                if capacity == end {
+                    assert_eq!(source.bytes_read, capacity);
+                } else {
+                    // One byte short must fall back to the full reader, even with a valid SOF.
+                    assert!(source.bytes_read > capacity);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_probe_rejects_corrupt_scan_after_valid_frame() {
+        let mut bytes = include_bytes!("../tests/fixtures/jpeg/s420.jpg").to_vec();
+        let sos = bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        bytes[sos + 5] = 0xFE; // Unknown component ID, still a complete segment.
+        let path = Path::new("bad.jpg");
+        for bad in [&bytes[..sos], &bytes[..sos + 5], &bytes[..]] {
+            let expected = oriented_size(path, Cursor::new(bad), 1).unwrap_err();
+            let got = probe_reader(path, BufReader::new(Cursor::new(bad))).unwrap_err();
+            assert_eq!(got.to_string(), expected.to_string());
+        }
     }
 
     #[test]

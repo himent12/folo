@@ -454,6 +454,28 @@ fn jpeg_exif_orientation_is_applied() {
 }
 
 #[test]
+fn coco_verifies_jpeg_dimensions_with_exif_after_the_frame() {
+    let t = TempDir::new("coco-exif");
+    let jpeg = encode(&Image::new(40, 20, [21; 3]), ImageFormat::Jpeg(90)).unwrap();
+    let sos = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    // A scan marker inside metadata must not hide the subsequent orientation tag.
+    let mut bytes = jpeg[..sos].to_vec();
+    bytes.extend_from_slice(&[0xFF, 0xE3, 0, 6, 0xFF, 0xDA, 0, 2]);
+    bytes.extend_from_slice(&with_exif_orientation(&jpeg[..2], 6, false)[2..]);
+    bytes.extend_from_slice(&jpeg[sos..]);
+    write(&t.join("train2017/a.jpg"), bytes);
+    write_coco(
+        &t.join("annotations/instances_train2017.json"),
+        json!([cimg(1, "a.jpg", 40, 20)]),
+        json!([cann(1, 1, [0.0, 0.0, 20.0, 40.0])]),
+        ccats(&[(1, "thing")]),
+    );
+    let ds = open(t.path()).unwrap();
+    assert_eq!(ds.train.entries()[0].size, Some((20, 40)));
+    assert_box_approx(ds.train.boxes(0)[0], 0, [0.5, 0.5, 1.0, 1.0], 1e-6);
+}
+
+#[test]
 fn exif_after_large_app_segments() {
     let mut img = Image::new(40, 20, [0, 0, 250]);
     img.fill_rect(0, 0, 20, 20, [250, 0, 0]);
