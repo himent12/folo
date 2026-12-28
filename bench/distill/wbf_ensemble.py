@@ -11,7 +11,7 @@ from typing import Any, Sequence
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-from _common import check_range, cli, is_strict_int as _is_strict_int, to_finite_float as _to_finite_float, write_jsonl_atomic  # noqa: E402
+from _common import cli, is_strict_int as _is_strict_int, to_finite_float as _to_finite_float, write_jsonl_atomic  # noqa: E402
 from _shared import (  # noqa: E402
     INPUT_FORMATS, box_number, detect_input_format, is_forbidden_coco_id, load_forbidden_set,
     load_jsonl_predictions, raise_val_leakage, require_dict_keys, resolve_input_format,
@@ -29,32 +29,42 @@ _NUMPY_GROUP_THRESHOLD = 24
 
 def validate_weights(weights: Sequence[float] | None, num_models: int) -> list[float]:
     """Validate and normalize positive finite per-model weights, raising ValueError on mismatch or invalid values."""
-    if num_models < 1: raise ValueError(f"At least 1 model input is required, got {num_models}")
-    if weights is None: return [1.0] * num_models
-    if len(weights) != num_models: raise ValueError(f"Expected {num_models} model weights, got {len(weights)}")
+    if num_models < 1:
+        raise ValueError(f"At least 1 model input is required, got {num_models}")
+    if weights is None:
+        return [1.0] * num_models
+    if len(weights) != num_models:
+        raise ValueError(f"Expected {num_models} model weights, got {len(weights)}")
     out = []
     for idx, w in enumerate(weights):
-        if (val := _to_finite_float(w, f"weight[{idx}]")) <= 0.0: raise ValueError(f"weight[{idx}] must be > 0, got {val}")
+        if (val := _to_finite_float(w, f"weight[{idx}]")) <= 0.0:
+            raise ValueError(f"weight[{idx}] must be > 0, got {val}")
         out.append(val)
     return out
 
 
 def parse_weights(raw: str | None, num_models: int) -> list[float]:
-    if num_models < 1: raise ValueError(f"At least 1 model input is required, got {num_models}")
-    if raw is None: return [1.0] * num_models
-    if len(parts := [p.strip() for p in raw.split(",")]) != num_models or any(not p for p in parts):
+    if num_models < 1:
+        raise ValueError(f"At least 1 model input is required, got {num_models}")
+    if raw is None:
+        return [1.0] * num_models
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != num_models or any(not p for p in parts):
         raise ValueError(f"--weights must supply {num_models} comma-separated positive numbers, got {raw!r}")
     vals = []
     for idx, tok in enumerate(parts):
         try: val = float(tok)
         except ValueError as exc: raise ValueError(f"Invalid weight at index {idx}: {tok!r}") from exc
-        if not math.isfinite(val) or val <= 0.0: raise ValueError(f"Weight at index {idx} must be finite and > 0, got {val!r}")
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Weight at index {idx} must be finite and > 0, got {val!r}")
         vals.append(val)
     return vals
 
 
 def load_coco_results(path: Path) -> list[dict[str, Any]]:
-    if not isinstance(raw := json.loads(path.read_text(encoding="utf-8-sig")), list): raise ValueError(f"COCO results file {path} must contain a JSON list")
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, list):
+        raise ValueError(f"COCO results file {path} must contain a JSON list")
     return raw
 
 
@@ -171,17 +181,26 @@ def _validate_wbf_params(
 ) -> _WbfParams:
     model_weights = validate_weights(weights, num_models)
     total_weight, max_weight = sum(model_weights), max(model_weights)
-    if not math.isfinite(total_weight) or total_weight <= 0.0: raise ValueError(f"Sum of model weights must be finite and > 0, got {total_weight}")
-    iou_thr_f = check_range(iou_thr, 0.0, 1.0, "--iou-thr", lo_inc=False)
-    skip_thr_f = check_range(skip_box_thr, 0.0, 1.0, "--skip-box-thr")
-    if conf_type not in CONF_TYPES: raise ValueError(f"--conf-type must be one of {CONF_TYPES}, got {conf_type!r}")
-    if not _is_strict_int(min_models) or not (1 <= min_models <= num_models): raise ValueError(f"--min-models must be an integer in [1, {num_models}], got {min_models!r}")
-    if use_numpy is True and _np is None: raise RuntimeError("NumPy fast path requested (use_numpy=True) but numpy is not installed")
+    if not math.isfinite(total_weight) or total_weight <= 0.0:
+        raise ValueError(f"Sum of model weights must be finite and > 0, got {total_weight}")
+    if not (0.0 < (iou_thr_f := _to_finite_float(iou_thr, "iou_thr")) <= 1.0):
+        raise ValueError(f"--iou-thr must be finite in (0, 1], got {iou_thr_f}")
+    if not (0.0 <= (skip_thr_f := _to_finite_float(skip_box_thr, "skip_box_thr")) <= 1.0):
+        raise ValueError(f"--skip-box-thr must be finite in [0, 1], got {skip_thr_f}")
+    if conf_type not in CONF_TYPES:
+        raise ValueError(f"--conf-type must be one of {CONF_TYPES}, got {conf_type!r}")
+    if not _is_strict_int(min_models) or not (1 <= min_models <= num_models):
+        raise ValueError(f"--min-models must be an integer in [1, {num_models}], got {min_models!r}")
+    if use_numpy is True and _np is None:
+        raise RuntimeError("NumPy fast path requested (use_numpy=True) but numpy is not installed")
     val_guard_requested = any(p is not None for p in (val_annotations, val_images_dir, forbidden_ids_path))
-    if exclude_val and not val_guard_requested: raise ValueError("--exclude-val requires --val-annotations, --val-images-dir, or --forbidden-ids")
+    if exclude_val and not val_guard_requested:
+        raise ValueError("--exclude-val requires --val-annotations, --val-images-dir, or --forbidden-ids")
     val_ids, val_stems = load_forbidden_set(val_annotations, val_images_dir, forbidden_ids_path) if val_guard_requested else (set(), set())
-    if val_guard_requested and not (val_ids or val_stems): raise ValueError("Validation leakage guard is empty: provided validation reference contained no images")
-    return _WbfParams(num_models, model_weights, total_weight, max_weight, iou_thr_f, skip_thr_f, conf_type, min_models, val_guard_requested, val_ids, val_stems)
+    if val_guard_requested and not (val_ids or val_stems):
+        raise ValueError("Validation leakage guard is empty: provided validation reference contained no images")
+    return _WbfParams(num_models, model_weights, total_weight, max_weight, iou_thr_f, skip_thr_f,
+                      conf_type, min_models, val_guard_requested, val_ids, val_stems)
 
 
 def _build_summary(
@@ -234,17 +253,23 @@ def fuse_detections(
             raw_img_id, raw_cat_id = d["image_id"], d["category_id"]
             if not _is_strict_int(raw_img_id): raise ValueError(f"{lbl} image_id must be an int, got {raw_img_id!r}")
             if not _is_strict_int(raw_cat_id): raise ValueError(f"{lbl} category_id must be an int, got {raw_cat_id!r}")
-            if not (0.0 <= (score := box_number(d["score"], "score", model_idx, det_idx)) <= 1.0): raise ValueError(f"{lbl} score must be in [0, 1], got {score}")
-            if not isinstance(bbox := d["bbox"], (list, tuple)) or len(bbox) != 4: raise ValueError(f"{lbl} bbox must be a 4-element list [x,y,w,h], got {bbox!r}")
+            if not 0.0 <= (score := box_number(d["score"], "score", model_idx, det_idx)) <= 1.0:
+                raise ValueError(f"{lbl} score must be in [0, 1], got {score}")
+            bbox = d["bbox"]
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                raise ValueError(f"{lbl} bbox must be a 4-element list [x,y,w,h], got {bbox!r}")
             x, y, bw, bh = (box_number(bbox[i], f"bbox[{i}]", model_idx, det_idx) for i in range(4))
             if bw <= 0.0 or bh <= 0.0: raise ValueError(f"{lbl} bbox width and height must be > 0, got ({bw}, {bh})")
             x2, y2 = x + bw, y + bh
-            if not (math.isfinite(x2) and math.isfinite(y2) and math.isfinite(bw * bh)): raise ValueError(f"{lbl} bbox corners or area overflow float64: {bbox!r}")
+            if not (math.isfinite(x2) and math.isfinite(y2) and math.isfinite(bw * bh)):
+                raise ValueError(f"{lbl} bbox corners or area overflow float64: {bbox!r}")
             if x2 <= x or y2 <= y: raise ValueError(f"{lbl} bbox width/height absorbed in float64: {bbox!r}")
             if params.val_guard_requested and is_forbidden_coco_id(raw_img_id, params.val_ids, params.val_stems):
                 val_overlap_image_ids.add(raw_img_id); val_overlap_boxes += 1; continue
-            if score < params.skip_box_thr: skipped_low_score += 1; continue
-            grouped[(raw_img_id, raw_cat_id)].append((weight * score, score, model_idx, x, y, x2, y2, weight, det_idx)); kept_here += 1
+            if score < params.skip_box_thr:
+                skipped_low_score += 1; continue
+            grouped[(raw_img_id, raw_cat_id)].append((weight * score, score, model_idx, x, y, x2, y2, weight, det_idx))
+            kept_here += 1
         kept_boxes_per_model.append(kept_here)
 
     if val_overlap_image_ids and not exclude_val:
@@ -263,27 +288,22 @@ def fuse_detections(
     )
 
 
-def _fuse_and_write(inputs: Sequence[Path], output: Path, loader, fuser, writer, **opts: Any) -> dict[str, Any]:
-    t0 = time.monotonic()
-    if not inputs: raise ValueError("--inputs requires at least one prediction file")
-    fused, summary = fuser([loader(p) for p in inputs], **opts)
-    writer(output, fused)
-    summary["output"], summary["elapsed_seconds"] = str(output), round(time.monotonic() - t0, 4)
-    return summary
-
-
 def fuse_jsonl_records(model_records: Sequence[Sequence[dict[str, Any]]], **kwargs: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    kwargs.setdefault("_core", sys.modules[__name__])
-    return _wbf_jsonl.fuse_jsonl_records(model_records, **kwargs)
+    return _wbf_jsonl.fuse_jsonl_records(model_records, _core=sys.modules[__name__], **kwargs)
 
 
 def fuse_jsonl_files(inputs: Sequence[Path], output: Path, **kwargs: Any) -> dict[str, Any]:
-    return _fuse_and_write(inputs, output, load_jsonl_predictions, fuse_jsonl_records, write_jsonl_atomic, **kwargs)
+    return _wbf_jsonl.fuse_jsonl_files(inputs, output, _core=sys.modules[__name__], **kwargs)
 
 
 def fuse_files(inputs: Sequence[Path], output: Path, *, input_format: str = "auto", **opts: Any) -> dict[str, Any]:
-    if resolve_input_format(inputs, input_format) == "jsonl": return fuse_jsonl_files(inputs, output, **opts)
-    return _fuse_and_write(inputs, output, load_coco_results, fuse_detections, write_json_atomic, **opts)
+    t0 = time.monotonic()
+    if resolve_input_format(inputs, input_format) == "jsonl":
+        return fuse_jsonl_files(inputs, output, **opts)
+    fused, summary = fuse_detections([load_coco_results(p) for p in inputs], **opts)
+    write_json_atomic(output, fused)
+    summary["output"], summary["elapsed_seconds"] = str(output), round(time.monotonic() - t0, 4)
+    return summary
 
 
 _CLI_SPEC = (
@@ -302,16 +322,18 @@ _CLI_SPEC = (
 )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace: return cli(_CLI_SPEC, __doc__, argv)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return cli(_CLI_SPEC, __doc__, argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     a = parse_args(argv)
-    print(json.dumps(fuse_files(
+    summary = fuse_files(
         inputs=a.inputs, output=a.output, input_format=a.input_format, weights=parse_weights(a.weights, len(a.inputs)),
         iou_thr=a.iou_thr, skip_box_thr=a.skip_box_thr, conf_type=a.conf_type, min_models=a.min_models,
         val_annotations=a.val_annotations, val_images_dir=a.val_images_dir, forbidden_ids_path=a.forbidden_ids, exclude_val=a.exclude_val,
-    ), indent=2))
+    )
+    print(json.dumps(summary, indent=2))
     return 0
 
 

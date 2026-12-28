@@ -54,31 +54,41 @@ def fuse_jsonl_records(
                 raise ValueError(f"Model {model_idx} has conflicting/duplicate image basename {basename!r}: {seen_in_model[canonical_key]!r} vs {file_str!r}")
             seen_in_model[canonical_key] = file_str
 
-            if not isinstance(im_meta := rec["image"], dict) or "width" not in im_meta or "height" not in im_meta:
+            im_meta = rec["image"]
+            if not isinstance(im_meta, dict) or "width" not in im_meta or "height" not in im_meta:
                 raise ValueError(f"{rlbl} image must be a dict with 'width' and 'height'")
             width, height = im_meta["width"], im_meta["height"]
             if not _is_strict_int(width) or not _is_strict_int(height) or width <= 0 or height <= 0:
                 raise ValueError(f"{rlbl} image dimensions must be positive integers, got ({width!r}, {height!r})")
+
             if (meta := image_meta.get(canonical_key)) is None:
                 image_meta[canonical_key] = {"file": file_str, "basename": basename, "raw_files": {file_str}, "width": width, "height": height, "first_model": model_idx}
             else:
                 if meta["width"] != width or meta["height"] != height:
                     raise ValueError(f"Mismatched image dimensions for {basename!r}: model {meta['first_model']} has {meta['width']}x{meta['height']}, model {model_idx} has {width}x{height}")
                 meta["raw_files"].add(file_str)
-            if not isinstance(raw_boxes := rec["boxes"], list): raise ValueError(f"{rlbl} boxes must be a list, got {type(raw_boxes).__name__}")
+
+            raw_boxes = rec["boxes"]
+            if not isinstance(raw_boxes, list):
+                raise ValueError(f"{rlbl} boxes must be a list, got {type(raw_boxes).__name__}")
+
             parsed_boxes = []
             for box_idx, b in enumerate(raw_boxes):
                 blbl = f"{rlbl} box[{box_idx}]"
                 require_dict_keys(b, ("class", "x1", "y1", "x2", "y2", "score"), blbl)
-                if not _is_strict_int(cls_id := b["class"]) or cls_id < 0: raise ValueError(f"{blbl} class must be a non-negative int, got {cls_id!r}")
+                if not _is_strict_int(cls_id := b["class"]) or cls_id < 0:
+                    raise ValueError(f"{blbl} class must be a non-negative int, got {cls_id!r}")
                 if (raw_name := b.get("name")) is not None:
-                    if not isinstance(raw_name, str) or not raw_name.strip(): raise ValueError(f"{blbl} name must be a non-empty string, got {raw_name!r}")
+                    if not isinstance(raw_name, str) or not raw_name.strip():
+                        raise ValueError(f"{blbl} name must be a non-empty string, got {raw_name!r}")
                     if (prev_name := class_names.get(cls_id)) is not None and prev_name != raw_name:
                         raise ValueError(f"Conflicting class name for class {cls_id}: {prev_name!r} vs {raw_name!r}")
                     class_names[cls_id] = raw_name
-                if not 0.0 <= (score := box_number(b["score"], "score", model_idx, rec_idx, box_idx)) <= 1.0: raise ValueError(f"{blbl} score must be in [0, 1], got {score}")
+                if not 0.0 <= (score := box_number(b["score"], "score", model_idx, rec_idx, box_idx)) <= 1.0:
+                    raise ValueError(f"{blbl} score must be in [0, 1], got {score}")
                 x1, y1, x2, y2 = (box_number(b[k], k, model_idx, rec_idx, box_idx) for k in ("x1", "y1", "x2", "y2"))
-                if x2 < x1 or y2 < y1: raise ValueError(f"{blbl} must satisfy x2 >= x1 and y2 >= y1, got ({x1}, {y1}, {x2}, {y2})")
+                if x2 < x1 or y2 < y1:
+                    raise ValueError(f"{blbl} must satisfy x2 >= x1 and y2 >= y1, got ({x1}, {y1}, {x2}, {y2})")
                 bw, bh = x2 - x1, y2 - y1
                 if not (math.isfinite(bw) and math.isfinite(bh) and math.isfinite(bw * bh)):
                     raise ValueError(f"{blbl} box dimensions or area overflow float64: ({x1}, {y1}, {x2}, {y2})")
@@ -136,5 +146,10 @@ def fuse_jsonl_records(
 
 
 def fuse_jsonl_files(inputs: Sequence[Path], output: Path, **kwargs: Any) -> dict[str, Any]:
-    import wbf_ensemble
-    return wbf_ensemble.fuse_jsonl_files(inputs, output, **kwargs)
+    t0 = time.monotonic()
+    if not inputs:
+        raise ValueError("--inputs requires at least one prediction JSONL file")
+    fused_records, summary = fuse_jsonl_records([load_jsonl_predictions(p) for p in inputs], **kwargs)
+    write_jsonl_atomic(output, fused_records)
+    summary["output"], summary["elapsed_seconds"] = str(output), round(time.monotonic() - t0, 4)
+    return summary
