@@ -1,8 +1,6 @@
-//! Split-K pointwise dW. The paired benchmark is a manual unit test so the
-//! generic reference and small-shape override stay out of production builds.
+//! Split-K pointwise dW dispatch, shader validation and small-shape parity.
 
 use std::cell::Cell;
-use std::time::Instant;
 
 use super::*;
 use crate::tests::{CellGuard, Rng, conv_desc, empty, sq, upload_tensor};
@@ -154,54 +152,5 @@ fn small_cross_image_split_and_channel_tail() {
             }
             assert_eq!(got, sum, "dW[{co},{ci}]");
         }
-    }
-}
-
-#[test]
-#[ignore = "manual paired FOLO2-X benchmark on Vulkan tensor cores"]
-fn teacher_wgrad_ab() {
-    let ctx = GpuContext::with_options(&GpuOptions {
-        tensor_cores: true,
-        profile: false,
-        ..GpuOptions::from_env()
-    })
-    .unwrap();
-    assert!(ctx.tensor_cores(), "{}", ctx.tensor_cores_status());
-    println!("{}", ctx.summary());
-    for (side, ci, co, splits, _) in CASES {
-        let d = desc(32, side, ci, co);
-        let mut rng = Rng::new(3081);
-        let mut input = |channels| {
-            let len = d.n * channels * side * side;
-            let values: Vec<_> = (0..len).map(|_| half::f16::from_f32(rng.range(-0.5, 0.5))).collect();
-            GpuTensor::from_f16(&ctx, &values, &[len]).unwrap()
-        };
-        let (x, dy) = (input(ci), input(co));
-        let dw = checked(&ctx, &d, &x, &dy, DType::F32, splits);
-        const REPS: usize = 12;
-        let mut samples = [Vec::new(), Vec::new()];
-        for round in 0..12 {
-            for j in 0..2 {
-                let arm = (round + j) % 2;
-                let start = Instant::now();
-                for _ in 0..REPS {
-                    run(&ctx, &d, &x, &dy, &dw[arm], arm == 0);
-                }
-                ctx.sync().unwrap();
-                let us = start.elapsed().as_secs_f64() * 1e6 / REPS as f64;
-                if round >= 2 {
-                    samples[arm].push(us);
-                }
-            }
-        }
-        assert!(ctx.tensor_cores(), "{}", ctx.tensor_cores_status());
-        let [a, b] = samples.map(|mut v| {
-            v.sort_by(f64::total_cmp);
-            (v[4] + v[5]) * 0.5
-        });
-        println!(
-            "B32 {side}x{side} {ci}->{co} median us/dW generic={a:.2} vector={b:.2} speedup={:.3}x",
-            a / b
-        );
     }
 }

@@ -51,6 +51,10 @@ name = "pointwise"
 harness = false
 
 [[bench]]
+name = "wide_wgrad"
+harness = false
+
+[[bench]]
 name = "spatial"
 harness = false
 
