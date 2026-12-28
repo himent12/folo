@@ -11,6 +11,42 @@ use super::common::{
 use super::{first_file, tiny_run};
 
 #[test]
+fn predict_keeps_errors_in_order_and_times_only_successful_images() {
+    let tiny = tiny_run();
+    let t = tiny.cli("cli-predict-decode");
+    let src = first_file(&tiny.images);
+    std::fs::copy(&src, t.join("a.png")).unwrap();
+    std::fs::copy(&src, t.join("z.png")).unwrap();
+    std::fs::write(t.join("bad.jpg"), b"not an image").unwrap();
+    let (code, lines, human) = t.run(
+        "predict --model {0} @z.png @a.png @bad.jpg @a.png @a.png @bad.jpg @bad.jpg \
+         --vid-stride 2 --max-frames 3 --track --save @saved",
+    );
+    assert_eq!(code, 0, "{human}");
+    let [first, error, last, done] = lines.as_slice() else { panic!("{lines:?}") };
+    for (p, file, i) in [(first, "z.png", 0), (last, "a.png", 1)] {
+        assert_match(p, json!({"event": "prediction", "frame_index": i}));
+        assert!(vs(&p["file"]).ends_with(file));
+        assert_eq!(Path::new(vs(&p["saved"])), t.join("saved").join(file));
+        assert!(Path::new(vs(&p["saved"])).is_file());
+    }
+    assert_match(error, json!({"event": "error", "error": {"code": "image_decode_failed"}}));
+    assert!(vs(&error["file"]).ends_with("bad.jpg") && !t.join("saved/bad.jpg").exists());
+    assert_match(
+        done,
+        json!({"event": "done", "images": 2, "failed": 1,
+               "first_timing": first["timing"], "mean_timing": last["timing"]}),
+    );
+    assert!(vf(&done["seconds"]) > 0.0);
+    assert!(human.contains("2 images, ") && human.contains("warm-up") && human.contains("annotated images"));
+
+    let (code, lines, _) = t.run("predict --model {0} @bad.jpg @bad.jpg");
+    assert_eq!(code, 1);
+    assert_match(&lines[2], json!({"event": "done", "images": 0, "failed": 2, "first_timing": null}));
+    assert_eq!(lines[3]["error"]["code"], "image_decode_failed");
+}
+
+#[test]
 fn predict_skips_directory_link_cycles() {
     let tiny = tiny_run();
     let src_img = first_file(&tiny.images);
