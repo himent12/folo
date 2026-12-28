@@ -100,7 +100,7 @@ impl<'a> Post<'a> {
                 run_images_iou(images, &aux.download()?, iou_arg)
             }
             Outputs::Device(t, a) => {
-                let (host, aux) = download_with_aux(&[&t], aux)?;
+                let (host, aux) = download_with_aux::<Error>(&[&t], aux)?;
                 host[0].with_f32_slice(|all| {
                     if mode == HeadMode::O2m {
                         all.par_chunks_exact(a * (4 + nc))
@@ -120,7 +120,7 @@ impl<'a> Post<'a> {
                 })?
             }
             Outputs::DeviceIou { decoded, iou_raw, anchors: a } => {
-                let (host, aux) = download_with_aux(&[&decoded, &iou_raw], aux)?;
+                let (host, aux) = download_with_aux::<Error>(&[&decoded, &iou_raw], aux)?;
                 let iou_vals = host_f32_vec(&host[1])?;
                 let iou_arg = cfg.nms.wants_iou_logits().then_some((iou_vals.as_slice(), a));
                 host[0].with_f32_slice(|all| {
@@ -238,9 +238,9 @@ impl<'a> Post<'a> {
         nms: &NmsConfig,
         aux: DflAuxOutputs,
     ) -> Result<Vec<Vec<Detection>>> {
-        Ok(pairs.finish(nms, aux, |counts, cap| {
+        pairs.finish(nms, aux, |counts, cap| {
             self.most.fetch_max(counts.iter().copied().max().unwrap_or(0), Ordering::Relaxed);
             self.from_pairs += counts.iter().filter(|&&n| n <= cap).count();
-        })?)
+        })
     }
 }

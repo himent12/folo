@@ -291,7 +291,10 @@ fn device_pairs_match_full_rows_nms() {
     for (cap, served) in [(a * nc, 3), (1024, 1), (200, 0)] {
         let mut post = Post::new(Evaluator::new(nc), &most);
         let pairs = PairBatch::extract(decoded.clone(), conf, cap, None).unwrap();
-        assert_eq!(pairs.finish(&nms, empty_aux(), |got, _| assert_eq!(got, counts)).unwrap(), want);
+        assert_eq!(
+            pairs.finish::<crate::Error>(&nms, empty_aux(), |got, _| assert_eq!(got, counts)).unwrap(),
+            want
+        );
         let dfl_aux = DflAuxOutputs::Host(DflAux { precision: Some(prec.clone()), ..DflAux::default() });
         assert_eq!(post.pairs_nms(&pairs, &dfl, dfl_aux).unwrap(), want_dfl);
         assert_eq!(post.from_pairs, served);

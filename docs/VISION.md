@@ -533,7 +533,8 @@ and returns anchor, class and score bits alongside boxes, requested DFL statisti
 needed for rescoring. NMS restores anchor and class order before applying the exact per-class thresholds
 and caps. If an image exceeds its record capacity, only that image needs a second read of all decoded rows.
 Prediction keeps dense readback when the extraction floor is zero or subnormal, or when the record buffer
-would cost as much as the score map.
+would save less than one class score per anchor. For example, at 640 square the compact layout would save
+only eight bytes per image on a four-class head, so prediction keeps the dense path.
 
 ### Tiled inference (SAHI)
 `folo_vision::tile` wires Slicing Aided Hyper Inference into `Predictor::predict_tiled`,
