@@ -168,7 +168,11 @@ fn blackout_vs_prior_mismatch_separation_and_soft_attenuation() {
         .unwrap()
         .forward_with_telemetry(&neck_raw, &big_prior, Some(0.0))
         .unwrap();
-    assert_neck_bits_eq(&fused_zero, &neck_raw, "zero");
+    for (a, b) in
+        [(&fused_zero.n3, &neck_raw.n3), (&fused_zero.n4, &neck_raw.n4), (&fused_zero.n5, &neck_raw.n5)]
+    {
+        assert_eq!(tensor_max_abs(a, b), 0.0);
+    }
 }
 
 #[test]

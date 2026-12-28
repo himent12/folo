@@ -650,7 +650,8 @@ fn amp_autocast_predictive_fusion_grad_scaler_no_overflow() {
 fn detect_image_o2o_ablation_and_malformed_sentinels() {
     // 1. O2O inference path runs before `.eval()` without mutating training mode.
     let mut rng = Rng::seed(902);
-    let model = new_model(tiny_cfg(32, 32, 2, 1).with_o2o_head(true).with_iou_head(false), 902);
+    let model = FoloOmniModel::new(tiny_cfg(32, 32, 2, 1).with_o2o_head(true).with_iou_head(false), &mut rng)
+        .unwrap();
     assert!(model.is_training());
     {
         let _g = no_grad();

@@ -122,16 +122,8 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
 fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let Some(dev) = gpu() else { return };
 
-    // Part A: SequenceBatch u8 GPU upload matches f32 (< 1e-5 loss & param diff).
     let world_dir = TestDir::new("omni-w4-u8-world-parity");
     let world_ds = make_arena_world_ds(&world_dir, 2, 6, true, 4401);
-    let (batch_f32, batch_u8) = (
-        first_world_batch(world_ds.clone(), 2, true, true, false, 4402),
-        first_world_batch(world_ds.clone(), 2, true, true, true, 4402),
-    );
-    assert!(!batch_f32.frames.is_empty() && batch_f32.frames_u8.is_empty());
-    assert!(batch_u8.frames.is_empty() && !batch_u8.frames_u8.is_empty());
-
     let mk_world_trainer = |target_dev: Device, amp: bool, grad_accum: usize, sw: f32, stw: f32| {
         let cfg = set_fields!(joint_cfg(2, 2, 4404);
             grad_accum_steps = grad_accum, loader_workers = 0, lr0 = 3e-4, weight_decay = 1e-2,
@@ -140,8 +132,23 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         );
         OmniTrainer::new_world(make_tiny_arena_model(4403, 2), world_ds.clone(), None, cfg, None).unwrap()
     };
-    let (mut t_f32, mut t_u8) =
-        (mk_world_trainer(dev, false, 1, 0.25, 0.15), mk_world_trainer(dev, false, 1, 0.25, 0.15));
+    // Keep the model-heavy phases in separate stack frames on Windows.
+    check_world_upload(&world_ds, || mk_world_trainer(dev, false, 1, 0.25, 0.15));
+    check_vision_upload(dev);
+    check_shortcut_dedup(dev);
+    check_amp_stability(|device, amp| mk_world_trainer(device, amp, 2, 0.2, 0.15));
+}
+
+#[inline(never)]
+fn check_world_upload(world_ds: &Arc<dyn WorldDataset>, trainer: impl Fn() -> OmniTrainer) {
+    let (batch_f32, batch_u8) = (
+        first_world_batch(world_ds.clone(), 2, true, true, false, 4402),
+        first_world_batch(world_ds.clone(), 2, true, true, true, 4402),
+    );
+    assert!(!batch_f32.frames.is_empty() && batch_f32.frames_u8.is_empty());
+    assert!(batch_u8.frames.is_empty() && !batch_u8.frames_u8.is_empty());
+
+    let (mut t_f32, mut t_u8) = (trainer(), trainer());
     let (l_f32, l_u8) =
         (t_f32.step_world_batch(&batch_f32).unwrap(), t_u8.step_world_batch(&batch_u8).unwrap());
     assert!(l_f32.is_finite() && l_u8.is_finite());
@@ -157,8 +164,10 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         1e-5,
         "u8 vs f32 world",
     );
+}
 
-    // Part B: VisionOnly Batch images_u8 GPU upload matches f32 (< 1e-5).
+#[inline(never)]
+fn check_vision_upload(dev: Device) {
     let vis_dir = TestDir::new("omni-w4-u8-vision-parity");
     let (vis_ds, _, vis_mcfg) = make_tiny_vision_ds(&vis_dir, 2, 32, 4410);
     let (vb_f32, vb_u8) = (
@@ -184,8 +193,10 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let (vl_f32, vl_u8) =
         (mk_vis().step_vision_batch(&vb_f32).unwrap(), mk_vis().step_vision_batch(&vb_u8).unwrap());
     assert!(vl_f32.is_finite() && vl_u8.is_finite() && (vl_f32.det - vl_u8.det).abs() < 1e-5);
+}
 
-    // Part C: GPU self-distill cached_student_ctx vs independent EMA parity + zero EMA grads.
+#[inline(never)]
+fn check_shortcut_dedup(dev: Device) {
     let mk_ema = |seed| {
         let mut m = make_tiny_arena_model(seed, 2);
         m.to_device(dev).unwrap();
@@ -221,10 +232,12 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let (ol_ema, g_ema) = step(Some(&ema_distinct));
     assert!(ol_ema.is_finite() && ol_ema.shortcut > 0.0 && ol_ema.straightness > 0.0);
     assert!(ema_distinct.named_parameters().iter().all(|(_, tp)| g_ema.get(tp).is_none()));
+}
 
-    // Part D: AMP + grad_accum=2 + sota_v2() + u8_frames + isolated VRAM stability.
+#[inline(never)]
+fn check_amp_stability(trainer: impl FnOnce(Device, bool) -> OmniTrainer) {
     let Some((vram_dev, vram_ctx)) = private_gpu(17) else { return };
-    let mut t_amp = mk_world_trainer(vram_dev, vram_ctx.caps().shader_f16, 2, 0.2, 0.15);
+    let mut t_amp = trainer(vram_dev, vram_ctx.caps().shader_f16);
     let out1 = t_amp.run_steps(1, None, None).unwrap();
     vram_ctx.sync().unwrap();
     let v1 = vram_ctx.vram_stats();
