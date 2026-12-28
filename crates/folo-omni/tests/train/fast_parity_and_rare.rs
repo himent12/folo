@@ -195,16 +195,30 @@ fn check_zero_clone_validation(ctx_len: usize, sample: SampleConfig) {
 }
 
 #[test]
-fn bptt_and_multi_step_self_forcing_resume_and_grad_accum_max() {
-    for (bptt_steps, sf_steps) in [(2, 1), (1, 2)] {
-        check_self_forcing_resume(bptt_steps, sf_steps);
-    }
+fn bptt_live_prev_n3_self_forcing_resume() {
+    check_self_forcing_resume(2, 1);
+}
+
+#[test]
+fn multi_step_self_forcing_resume() {
+    check_self_forcing_resume(1, 2);
+}
+
+#[test]
+fn grad_accum_max_does_not_overflow() {
     let gdir = TestDir::new("omni-ga-max");
     let (gds, _, gmcfg) = make_tiny_vision_ds(&gdir, 2, 32, 561);
-    let cfg = OmniTrainConfig { grad_accum_steps: usize::MAX, ..vision_cfg(1, 4, 563) };
-    let mut gtr = new_vision_tr(gmcfg, 562, gds, None, cfg, None).unwrap();
+    let mut gtr = new_vision_tr(
+        gmcfg,
+        562,
+        gds,
+        None,
+        OmniTrainConfig { grad_accum_steps: usize::MAX, ..vision_cfg(1, 4, 563) },
+        None,
+    )
+    .unwrap();
     assert_eq!(gtr.batches_per_epoch(), 1);
-    let grep = run_epoch(&mut gtr, 0);
+    let grep = gtr.train_epoch(0, None).unwrap().unwrap();
     assert!(grep.steps_completed == 1 && grep.train_loss.is_finite());
 }
 

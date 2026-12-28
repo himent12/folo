@@ -229,23 +229,45 @@ fn self_supervised_convergence_and_joint_box_requirements() {
 }
 
 #[test]
-fn world_bptt_self_forcing_and_adaptive_balance_resumes() {
-    let bptt = |pw: f32| {
-        set_fields!(joint_cfg(2, 2, 77);
-            bptt_steps = 2, self_forcing_prob = 0.8, self_forcing_steps = 1, self_forcing_ramp_epochs = 1,
-            context_noise_std = 0.05, objective.t_zero_prob = 0.5, objective.context_noise_prob = 0.25,
-            objective.cfg_drop_prob = 0.1, objective.temporal_corrupt_prob = 0.4,
-            objective.perceptual_loss_weight = pw,
-        )
-    };
-    let sota = set_fields!(joint_cfg(2, 4, 77); adaptive_task_balance = true, objective = OmniObjectiveConfig::sota_v2());
-    for (tag, opt, cfg) in [
-        ("adamw-bptt-sf", WorldOptimizerChoice::AdamW, bptt(0.2)),
-        ("musgd-bptt-sf", WorldOptimizerChoice::MuSgd, bptt(0.0)),
-        ("sota-v2-adapt", WorldOptimizerChoice::AdamW, sota),
-    ] {
-        check_world_resume(tag, opt, cfg);
+fn adamw_bptt_self_forcing_perceptual_resume() {
+    check_world_resume("adamw-bptt-sf", WorldOptimizerChoice::AdamW, bptt_config(0.2));
+}
+
+#[test]
+fn musgd_bptt_self_forcing_resume() {
+    check_world_resume("musgd-bptt-sf", WorldOptimizerChoice::MuSgd, bptt_config(0.0));
+}
+
+fn bptt_config(perceptual_loss_weight: f32) -> OmniTrainConfig {
+    OmniTrainConfig {
+        bptt_steps: 2,
+        self_forcing_prob: 0.8,
+        self_forcing_steps: 1,
+        self_forcing_ramp_epochs: 1,
+        context_noise_std: 0.05,
+        objective: OmniObjectiveConfig {
+            t_zero_prob: 0.5,
+            context_noise_prob: 0.25,
+            cfg_drop_prob: 0.1,
+            temporal_corrupt_prob: 0.4,
+            perceptual_loss_weight,
+            ..OmniObjectiveConfig::default()
+        },
+        ..joint_cfg(2, 2, 77)
     }
+}
+
+#[test]
+fn sota_v2_adaptive_balance_resume() {
+    check_world_resume(
+        "sota-v2-adapt",
+        WorldOptimizerChoice::AdamW,
+        OmniTrainConfig {
+            adaptive_task_balance: true,
+            objective: OmniObjectiveConfig::sota_v2(),
+            ..joint_cfg(2, 4, 77)
+        },
+    );
 }
 
 fn check_world_resume(tag: &str, optimizer: WorldOptimizerChoice, cfg: OmniTrainConfig) {
