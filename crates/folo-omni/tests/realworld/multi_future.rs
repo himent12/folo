@@ -281,9 +281,23 @@ fn multimodal_objective_preset_and_self_forcing_ode_steps_smoke() {
     let mut rng = Rng::seed(4042);
     let x1 = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng);
     let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng);
-    let act = t_u32(&[0, 1, 2, 3], [2, 2]);
+    let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
     let boxes = vec![vec![mk_box(0, 0.5, 0.5, 0.2, 0.2)], vec![mk_box(1, 0.3, 0.6, 0.2, 0.2)]];
-    let loss = joint_step_opt(&obj, &model, None, &x1, &ctx, &act, Some(&boxes), None, 4042).unwrap();
+    let (loss, _) = obj
+        .compute_joint_step(
+            &model,
+            None,
+            &x1,
+            &ctx,
+            &act,
+            None,
+            None,
+            Some(&boxes),
+            Some(&boxes),
+            None,
+            &mut rng,
+        )
+        .unwrap();
     assert!(loss.values().is_finite() && !loss.total.backward().unwrap().is_empty());
 
     let default_tcfg = OmniTrainConfig::default();
