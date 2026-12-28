@@ -312,6 +312,7 @@ keeps one, as the YOLO reader drops duplicate label lines.
 | `mosaic` | 1.0 | probability of a 4-image mosaic (random centre in `[s/2, 3s/2)` of a `2s` canvas) |
 | `mixup` | 0.0 | probability of blending in a second augmented sample (weight ≈ Beta(32, 32)) |
 | `copy_paste` | 0.0 | probability of pasting up to half of a donor sample's box crops with IoA ≤ 0.5 guard (disabled during `close_mosaic` epochs) |
+| `copy_paste_min_weight` | 0.0 | minimum per-box soft confidence weight in `[0, 1]` for a donor box to be pasted by `copy_paste` (unweighted donors have implicit weight `1.0` and always qualify) |
 | `blur_prob` | 0.0 | probability of applying a separable 3×3 box blur |
 | `gray_prob` | 0.0 | probability of luminance grayscale conversion (`(77*R + 150*G + 29*B + 128) >> 8`) |
 | `erasing_prob` | 0.0 | probability of mild random erasing (1–2 grey-114 rectangles covering 2–10% of image area, dropping boxes with < 20% visible area) |

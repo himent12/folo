@@ -5,7 +5,7 @@
 //! chains them the way YOLO training does: mosaic → random affine → copy-paste → mixup → HSV → flips → photometric
 //! jitter (blur, grayscale, random erasing).
 //!
-//! - `copy_paste.rs`: box-level [`copy_paste`] with [`box_ioa`] occlusion guard.
+//! - `copy_paste.rs`: box-level [`copy_paste`] / [`copy_paste_with_min_weight`] with [`box_ioa`] occlusion guard.
 //! - `geometry.rs`: random affine, flips, [`resize_long_side`] and the box transform ([`transform_boxes`],
 //!   [`BoxFilter`]).
 //! - `hsv.rs`: HSV colour jitter ([`random_hsv`], [`apply_hsv`]).
@@ -21,7 +21,7 @@ mod mosaic;
 mod photometric;
 mod pipeline;
 
-pub use copy_paste::{MAX_IOA, box_ioa, copy_paste};
+pub use copy_paste::{MAX_IOA, box_ioa, copy_paste, copy_paste_with_min_weight};
 pub use geometry::{
     BoxFilter, affine_sample, flip_lr, flip_ud, random_affine, random_affine_matrix, resize_long_side,
     transform_boxes,
@@ -35,6 +35,10 @@ pub(crate) use pipeline::{FetchedSample, ProducedMeta};
 
 use serde::{Deserialize, Serialize};
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Augmentation parameters. The JSON shape matches `TrainConfig.augment` in `docs/API.md`; fields missing from the
 /// JSON take the defaults below (the YOLO defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,6 +50,11 @@ pub struct AugmentConfig {
     pub mixup: f32,
     /// Probability of pasting box crops from a donor sample (default 0.0; disabled during `close_mosaic` epochs).
     pub copy_paste: f32,
+    /// Minimum per-box soft confidence weight required for a donor box to be pasted by `copy_paste` (default `0.0`,
+    /// allowing all boxes). Boxes from unweighted samples (`weights: None`) have implicit weight `1.0` and always
+    /// qualify.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub copy_paste_min_weight: f32,
     /// Probability of applying a separable 3×3 box blur (default 0.0).
     pub blur_prob: f32,
     /// Probability of converting the image to luminance grayscale (default 0.0).
@@ -88,6 +97,7 @@ impl Default for AugmentConfig {
             mosaic: 1.0,
             mixup: 0.0,
             copy_paste: 0.0,
+            copy_paste_min_weight: 0.0,
             blur_prob: 0.0,
             gray_prob: 0.0,
             erasing_prob: 0.0,
@@ -177,6 +187,12 @@ impl AugmentConfig {
                 return Err(format!("augment.{name} must be finite and >= 0, got {v}"));
             }
         }
+        if !(0.0..=1.0).contains(&self.copy_paste_min_weight) {
+            return Err(format!(
+                "augment.copy_paste_min_weight must be in [0, 1], got {}",
+                self.copy_paste_min_weight
+            ));
+        }
         if !(self.scale.is_finite() && (0.0..1.0).contains(&self.scale)) {
             return Err(format!("augment.scale must be in [0, 1), got {}", self.scale));
         }
@@ -211,6 +227,10 @@ mod tests {
         for bad in [
             AugmentConfig { copy_paste: -0.1, ..cfg },
             AugmentConfig { copy_paste: 1.1, ..cfg },
+            AugmentConfig { copy_paste_min_weight: -0.01, ..cfg },
+            AugmentConfig { copy_paste_min_weight: 1.01, ..cfg },
+            AugmentConfig { copy_paste_min_weight: f32::NAN, ..cfg },
+            AugmentConfig { copy_paste_min_weight: f32::INFINITY, ..cfg },
             AugmentConfig { blur_prob: f32::NAN, ..cfg },
             AugmentConfig { gray_prob: 1.5, ..cfg },
             AugmentConfig { erasing_prob: -0.01, ..cfg },
@@ -218,9 +238,22 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(
-            AugmentConfig { copy_paste: 0.5, blur_prob: 0.2, gray_prob: 0.1, erasing_prob: 0.3, ..cfg }
-                .validate()
-                .is_ok()
+            AugmentConfig {
+                copy_paste: 0.5,
+                copy_paste_min_weight: 0.7,
+                blur_prob: 0.2,
+                gray_prob: 0.1,
+                erasing_prob: 0.3,
+                ..cfg
+            }
+            .validate()
+            .is_ok()
         );
+        assert!(AugmentConfig { copy_paste_min_weight: 1.0, ..cfg }.validate().is_ok());
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("copy_paste_min_weight"));
+        let weighted = AugmentConfig { copy_paste_min_weight: 0.7, ..cfg };
+        let roundtrip: AugmentConfig =
+            serde_json::from_str(&serde_json::to_string(&weighted).unwrap()).unwrap();
+        assert_eq!(roundtrip, weighted);
     }
 }

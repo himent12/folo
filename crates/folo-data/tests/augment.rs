@@ -466,6 +466,37 @@ fn copy_paste_ioa_guard_clipping_determinism_and_close_mosaic() {
         load_batches(&ds, base_loader.clone(), 0),
         load_batches(&ds, LoaderConfig { cache: CacheMode::Ram, ..base_loader }, 0)
     );
+
+    // Guided copy_paste_min_weight filters low-confidence pseudo boxes through TrainTransform / DataLoader.
+    let mut weighted_donor = Sample { image: Image::new(96, 96, [0, 0, 0]), boxes: vec![], weights: None };
+    weighted_donor.image.fill_rect(8, 8, 36, 36, [220, 20, 20]);
+    weighted_donor.image.fill_rect(52, 52, 84, 84, [20, 220, 20]);
+    weighted_donor.boxes.push(BBox::from_pixel_xyxy(0, [8.0, 8.0, 36.0, 36.0], 96, 96));
+    weighted_donor.boxes.push(BBox::from_pixel_xyxy(1, [52.0, 52.0, 84.0, 84.0], 96, 96));
+    weighted_donor.weights = Some(vec![0.20, 0.85]);
+    let w_ds = in_mem_ds(vec![weighted_donor], &["low", "high"], Split::Train);
+    let tf = TrainTransform::train(
+        96,
+        AugmentConfig {
+            mosaic: 0.0,
+            copy_paste: 1.0,
+            copy_paste_min_weight: 0.7,
+            fliplr: 0.0,
+            scale: 0.0,
+            translate: 0.0,
+            hsv: [0.0; 3],
+            ..Default::default()
+        },
+        0,
+        10,
+    );
+    for seed in 0..16u64 {
+        let tr = tf.apply_dataset(w_ds.as_ref(), 0, &mut Rng::new(seed)).unwrap();
+        let ws = tr.sample.weights.as_ref().unwrap();
+        // Original image has 1 class-0 (0.20) and 1 class-1 (0.85); pasted boxes must never be class-0 (< 0.7).
+        assert_eq!(tr.sample.boxes.iter().filter(|b| b.class == 0).count(), 1, "seed {seed}");
+        assert!(ws.iter().skip(2).all(|&w| w >= 0.7), "seed {seed} weights {ws:?}");
+    }
 }
 
 #[test]
