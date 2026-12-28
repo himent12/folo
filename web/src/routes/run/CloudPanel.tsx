@@ -312,4 +312,6 @@ css`
   .facts > div:last-child { border-bottom: 0; padding-bottom: 0; }
   .facts dt { color: var(--text-tertiary); }
   .facts dd { margin-left: auto; text-align: right; }
+  .link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  .link:hover { text-decoration-color: var(--text-secondary); }
 `;

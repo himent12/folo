@@ -277,6 +277,7 @@ export default function BenchLoop() {
 
 css`
   .question { margin-top: calc(-1 * var(--space-2)); font-size: var(--type-md-size); line-height: var(--type-md-line); color: var(--text-secondary); max-inline-size: var(--measure-dialog); }
+  .link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .quiet { color: var(--text-tertiary); text-decoration: underline; text-decoration-color: var(--line-default); text-underline-offset: 3px; }
   .top { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: var(--space-4); align-items: start; }
   .side { display: grid; gap: var(--space-4); min-width: 0; }

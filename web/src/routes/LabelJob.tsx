@@ -344,6 +344,7 @@ css`
   .rail { position: sticky; top: calc(var(--size-topbar) + var(--space-4)); display: flex; flex-direction: column; gap: var(--space-4); max-height: calc(100dvh - var(--size-topbar) - var(--space-8)); min-width: 0; overflow-y: auto; }
   .agent { flex: none; }
   .logs { flex: 1 0 auto; display: grid; --log-h: 200px; }
+  .link { color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   .sk-main { display: grid; gap: var(--space-3); }
   .sk-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: var(--space-2); }
   .sk-tiles :global(.sk-tile) { aspect-ratio: 4 / 3; }

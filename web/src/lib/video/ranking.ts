@@ -17,9 +17,11 @@ export interface CandidateFrame {
   uncertaintyScore: number; disappearanceScore: number; disagreementScore: number; priorityScore: number;
   splitHint: Split; representative?: boolean;
 }
+/** Near-duplicate thresholds (defaults: `minDhashDistance = 6`, `useLocalLumaCheck = true`, `lumaCellDiffThresh = 10`, `lumaMaxDiffCells = 6`). */
 export interface NearDuplicateOptions {
   minDhashDistance?: number; useLocalLumaCheck?: boolean; lumaCellDiffThresh?: number; lumaMaxDiffCells?: number;
 }
+/** Review selection options (defaults: `budget = 50`, `valBudgetFraction = 0.2` clamped to `0..=0.5`, `minTemporalGapMs = 0`, `guardGapSec = 15`, `diversifyReasons = true`). */
 export interface ReviewSelectionOptions extends NearDuplicateOptions {
   budget?: number; valBudgetFraction?: number; minTemporalGapMs?: number; guardGapSec?: number; diversifyReasons?: boolean;
 }

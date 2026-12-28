@@ -4,6 +4,7 @@ export type SplitRole = 'train' | 'val' | 'test';
 export type ClipRole = 'auto' | SplitRole;
 export interface ClipSpec { clip: string; durationSec: number; fps?: number; role?: ClipRole; }
 
+/** Bounded sampling options (defaults: `maxSamples = 360`, `strideSec = 0.5`, `burstFrames = 6`, `burstStepSec = 0.5`, `guardGapSec = 15`, `valFraction = 0.2`, `testFraction = 0.15`, `representativeTestBudget = 15`). */
 export interface SamplingConfig {
   maxSamples?: number; strideSec?: number; burstFrames?: number; burstStepSec?: number;
   guardGapSec?: number; valFraction?: number; testFraction?: number; representativeTestBudget?: number; minGapSameClipSec?: number;
