@@ -132,6 +132,62 @@ done
 cargo bench -p folo-vision --bench post
 ```
 
+## Replay one forward pass
+
+To compare postprocessing settings, save the pre-NMS candidates once and
+run `candidate_replay` once per setting. The example runs multi-label NMS,
+SEBF and DFL-Rank on CPU. It reads the saved boxes, scores, DFL logits and
+strides. [Box-Edges](box-edges.md) uses the saved letterboxed RGB bytes.
+
+From the repository root, set `MODEL` to a local COCO checkpoint, `COCO`
+to the dataset root and `OUT` to a fresh scratch directory. Use Python 3.10+
+with NumPy and pycocotools. Reserve the same train-dev images excluded
+from the readout fits above. Keep them out of any new table fit with
+`--exclude "$OUT/traindev.txt"` in `make_traindev.py` or `train_edges.py split`.
+
+```sh
+mkdir -p "$OUT"
+python bench/fusion/make_traindev.py "$COCO" "$OUT" --n 5000 --seed 0
+cargo run --release -p folo-vision --example candidate_dump -- \
+  --model "$MODEL" --data "$COCO" --split train --list "$OUT/traindev.txt" \
+  --device cpu --batch 4 --imgsz 640 --conf 0.001 --iou-alpha 0 --input --out "$OUT/dump"
+
+split="$OUT/instances_traindev.json"
+replay_candidates() {
+  cargo run --release -p folo-vision --example candidate_replay -- \
+    --dump "$OUT/dump" --annotations "$split" --conf 0.001 --iou 0.78 \
+    --fusion-iou 0.75 --max-det 1000 "$@"
+}
+replay_candidates --out "$OUT/base.json"
+replay_candidates --refine-edges --out "$OUT/edges.json"
+python bench/fusion/paired_ap.py "$split" "$OUT/base.json" "$OUT/edges.json" \
+  --draws 300 --seed 2316 > "$OUT/paired.json"
+```
+
+- Use a fresh dump directory. The writer refuses to overwrite an existing
+  dump or its partial files. Use one unaugmented square view.
+  `--input` works on CPU and GPU and
+  costs three bytes per canvas pixel (6.14 GB for this run). Omit it
+  if no configuration uses `--refine-edges`.
+- Pass the exact split, including images with no candidates. Replay uses
+  unique image basenames, dimensions and category names to recover IDs.
+  Only the [paired scorer](../../bench/README.md#paired-coco-ap-from-saved-results)
+  uses target boxes. Give every result a new path.
+- Saved pair scores are fixed. Replay applies the strict pre-NMS
+  `score > conf` test, so `--conf` must be at least the dump threshold.
+  Optional `--rank-table FILE` and `--edge-table FILE` load runtime JSON
+  tables. The latter requires `--refine-edges`. A 27-feature rank table
+  or positive `--iou-rank-blend` requires raw IoU logits and a dump made
+  with `--iou-alpha 0`.
+- Dumps from before IoU support can still use the built-in ranker. Without
+  input bytes, leave off edge refinement. Replay checks that the anchor
+  position and saved DFL logits explain each box to within 0.01 input
+  pixel. Older dumps without `dfl_margin` must admit a single consistent
+  margin across all images. Scoring uses the original saved boxes.
+- The detector may have trained on these images. Use train-dev for
+  selection and evaluate a fixed choice on untouched data before drawing
+  conclusions about released weights.
+
 ## Validation
 
 COCO val2017, 5,000 images. All three settings use the same checkpoint,

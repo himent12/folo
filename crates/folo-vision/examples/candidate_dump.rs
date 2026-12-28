@@ -1,5 +1,5 @@
 //! The pre-NMS candidate dump of hill-climb 3's `fusion` lane (docs/notes/hill/r3-fusion.md): runs a model over
-//! the images of a COCO split with validation's preprocessing and decode (the GPU path `folo val` takes) and writes,
+//! the images of a COCO split with validation's preprocessing and decode (CPU or GPU) and writes,
 //! for every anchor with any class score `> conf`, its decoded box (network-input and original-image pixels) and its
 //! `4 · reg_max` DFL logits, plus every `(anchor, class, score)` pair with score `> conf`. `bench/fusion/` rebuilds
 //! FOLO's post-process from it.
@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Output folder:
-//! - `dump.json`: model, arch, imgsz, reg_max, classes, conf, iou_alpha, has_iou_head, the anchor levels
+//! - `dump.json`: model, arch, imgsz, reg_max, dfl_margin, classes, conf, iou_alpha, has_iou_head, the anchor levels
 //!   (stride, height, width, start), dtype.
 //! - `images.jsonl`: one line per image in loader order: dataset index, file, original size, letterbox ratio and
 //!   pad, and the offsets and counts of its anchors and pairs.
@@ -36,7 +36,7 @@
 //! pixels, unclipped); the original-image boxes in `anchors.bin` are meaningless for such a view.
 
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use folo_core::{DType, Tensor};
@@ -54,6 +54,57 @@ fn write_u32s(w: &mut impl Write, iter: impl IntoIterator<Item = u32>) -> std::i
         w.write_all(&v.to_le_bytes())?;
     }
     Ok(())
+}
+
+// The validation loader scales letterboxed bytes by 1/255. Recover them before moving the
+// original f32 buffer into the model, keeping the forward pass identical with or without --input.
+fn write_cpu_input(w: &mut impl Write, pixels: &[f32]) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    for chunk in pixels.chunks(buf.len()) {
+        for (dst, &v) in buf.iter_mut().zip(chunk) {
+            *dst = (v * 255.0).round() as u8;
+        }
+        w.write_all(&buf[..chunk.len()])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_input_round_trips_letterbox_bytes() {
+    let bytes: Vec<u8> = (0..=255).cycle().take(8193).collect();
+    let pixels: Vec<_> = bytes.iter().map(|&v| f32::from(v) * (1.0 / 255.0)).collect();
+    let mut out = Vec::new();
+    write_cpu_input(&mut out, &pixels).unwrap();
+    assert_eq!(out, bytes);
+}
+
+fn prepare_dump(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for name in
+        ["dump.json", "images.jsonl", "anchors.bin", "pairs.bin", "input.bin", "stem.bin", "feats.bin"]
+    {
+        let file = dir.join(name);
+        if file.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists, choose a fresh --out directory", file.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_to_replace_even_an_incomplete_dump() {
+    let dir = folo_test_support::TestDir::new("existing-candidates");
+    prepare_dump(&dir).unwrap();
+    for name in ["dump.json", "pairs.bin", "input.bin"] {
+        let path = dir.join(name);
+        std::fs::write(&path, b"original").unwrap();
+        assert_eq!(prepare_dump(&dir).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 fn download_levels<T: folo_core::Element>(
@@ -126,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let ds: Arc<dyn Dataset> = Arc::new(part.clone());
-    std::fs::create_dir_all(&out)?;
+    prepare_dump(&out)?;
     let loader = DataLoader::new(
         ds.clone(),
         LoaderConfig {
@@ -136,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let open_w = |name: &str| std::fs::File::create(out.join(name)).map(BufWriter::new);
+    let open_w = |name: &str| std::fs::File::create_new(out.join(name)).map(BufWriter::new);
     let (mut anchors_f, mut pairs_f, mut images_f) =
         (open_w("anchors.bin")?, open_w("pairs.bin")?, open_w("images.jsonl")?);
     let (mut input_f, mut stem_f, mut feats_f) = (
@@ -171,10 +222,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect()
             }
         };
-        if input && !bytes {
-            return Err("--input needs a GPU device (u8 images)".into());
+        if let Some(f) = &mut input_f {
+            if bytes {
+                f.write_all(&b.images_u8)?;
+            } else {
+                write_cpu_input(f, &b.images)?;
+            }
         }
-        let input_bytes = if input { b.images_u8.clone() } else { Vec::new() };
         let x = if bytes {
             Tensor::from_vec(std::mem::take(&mut b.images_u8), b.shape)?
         } else {
@@ -214,6 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "arch": model.arch(),
                 "imgsz": imgsz,
                 "reg_max": rm,
+                "dfl_margin": output.anchors.dfl_margin,
                 "num_classes": nc,
                 "classes": model.classes(),
                 "conf": conf,
@@ -275,10 +330,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 local += 1;
                 n_anchors += 1;
-            }
-            if let Some(f) = input_f.as_mut() {
-                let plane = b.shape[1] * b.shape[2] * b.shape[3];
-                f.write_all(&input_bytes[i * plane..(i + 1) * plane])?;
             }
             if let Some(f) = stem_f.as_mut() {
                 for (v, per) in &stem_out {
@@ -348,7 +399,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     header["input"] = input.into();
     header["stem"] = stem.into();
     header["aug"] = aug.into();
-    std::fs::write(out.join("dump.json"), serde_json::to_string_pretty(&header)?)?;
+    std::fs::File::create_new(out.join("dump.json"))?
+        .write_all(serde_json::to_string_pretty(&header)?.as_bytes())?;
     eprintln!(
         "done: {n_images} images, {n_anchors} anchors, {n_pairs} pairs in {:.0} s",
         t0.elapsed().as_secs_f64()
