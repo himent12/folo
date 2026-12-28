@@ -139,12 +139,16 @@ pub(crate) mod test_util {
 
     use crate::{FoloOmniModel, OmniModelConfig, OmniScale};
 
-    pub fn gpu() -> Option<Device> {
+    pub fn gpu_ctx() -> Option<(Device, folo_gpu::GpuContext)> {
         let ctx = folo_gpu::GpuContext::shared().ok()?;
         if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
             return None;
         }
-        folo_gpu::init().ok()
+        Some((folo_gpu::init().ok()?, ctx))
+    }
+
+    pub fn gpu() -> Option<Device> {
+        gpu_ctx().map(|(d, _)| d)
     }
 
     #[cfg(not(target_arch = "wasm32"))]

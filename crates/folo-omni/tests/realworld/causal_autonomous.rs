@@ -2,22 +2,9 @@
 //! unconditioned CFG null bypass, autonomous rollouts, `.folo` persistence, and deterministic
 //! training convergence.
 
-use crate::common::*;
-use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{Device, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_test_support::TestDir;
-use folo_vision::nms::NmsConfig;
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
 
-use folo_omni::{
-    ActionForecastSampling, ActionPriorHead, ActionPriorOutput, AutonomousForecastMode,
-    BatchedOmniRolloutEngine, FoloOmniModel, OmniModelConfig, OmniObjectiveConfig, OmniRolloutEngine,
-    OmniScale, OmniTrainConfig, OmniWeightsMeta, apply_current_action_dropout, load_omni_weights_from_bytes,
-    write_omni_weights_to_bytes,
-};
+use crate::common::{prelude::*, set_fields, *};
 
 #[test]
 fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
@@ -27,9 +14,9 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
     let disc_head = ActionPriorHead::new(&disc_cfg, &mut rng).unwrap();
     let ctx_d = make_synthetic_ctx(&disc_cfg, 2, &mut rng);
     let mem_d = Tensor::randn([2, 8, 4, 4], 0.0, 0.4, &mut rng);
-    let act_win_a = Tensor::from_vec(vec![0u32, 2, 4, 1, 3, 0], [2, 3]).unwrap();
-    let act_win_b = Tensor::from_vec(vec![0u32, 2, 1, 1, 3, 4], [2, 3]).unwrap(); // only slot L-1 differs
-    let act_win_c = Tensor::from_vec(vec![3u32, 2, 4, 1, 3, 0], [2, 3]).unwrap(); // past slot 0 differs
+    let act_win_a = t_u32(&[0, 2, 4, 1, 3, 0], [2, 3]);
+    let act_win_b = t_u32(&[0, 2, 1, 1, 3, 4], [2, 3]); // only slot L-1 differs
+    let act_win_c = t_u32(&[3, 2, 4, 1, 3, 0], [2, 3]); // past slot 0 differs
 
     {
         let _ng = no_grad();
@@ -40,16 +27,10 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
         let (la, lb, lc) = (logits_of(&act_win_a), logits_of(&act_win_b), logits_of(&act_win_c));
         assert_bits_eq(&la, &lb, "discrete action_prior zero-leakage slot L-1");
         assert!(tensor_max_abs(&la, &lc) > 1e-6);
+        let out = ActionPriorOutput::Discrete { logits: la };
+        assert_eq!(out.to_actions(ActionForecastSampling::Greedy, None).unwrap().len(), 2);
         assert_eq!(
-            ActionPriorOutput::Discrete { logits: la.clone() }
-                .to_actions(ActionForecastSampling::Greedy, None)
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            ActionPriorOutput::Discrete { logits: la }
-                .to_actions(ActionForecastSampling::Sample { temperature: 0.7 }, Some(&mut Rng::seed(77)))
+            out.to_actions(ActionForecastSampling::Sample { temperature: 0.7 }, Some(&mut Rng::seed(77)))
                 .unwrap()
                 .len(),
             2
@@ -90,16 +71,14 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
     let cont_head = ActionPriorHead::new(&cont_cfg, &mut rng).unwrap();
     let ctx_c = make_synthetic_ctx(&cont_cfg, 2, &mut rng);
     let mem_c = Tensor::randn([2, 4, 4, 4], 0.0, 0.4, &mut rng);
-    let cont_a = Tensor::from_slice(
-        &[0.2f32, -0.4, 1.0, -0.1, 0.5, 1.0, 0.9, -0.9, 1.0, -0.3, 0.1, 1.0, 0.4, -0.2, 1.0, -0.8, 0.8, 1.0],
+    let cont_a = t_f32(
+        &[0.2, -0.4, 1.0, -0.1, 0.5, 1.0, 0.9, -0.9, 1.0, -0.3, 0.1, 1.0, 0.4, -0.2, 1.0, -0.8, 0.8, 1.0],
         [2, 3, 3],
-    )
-    .unwrap();
-    let cont_b = Tensor::from_slice(
-        &[0.2f32, -0.4, 1.0, -0.1, 0.5, 1.0, -0.5, 0.3, 1.0, -0.3, 0.1, 1.0, 0.4, -0.2, 1.0, 0.7, -0.6, 1.0],
+    );
+    let cont_b = t_f32(
+        &[0.2, -0.4, 1.0, -0.1, 0.5, 1.0, -0.5, 0.3, 1.0, -0.3, 0.1, 1.0, 0.4, -0.2, 1.0, 0.7, -0.6, 1.0],
         [2, 3, 3],
-    )
-    .unwrap();
+    );
     {
         let _ng = no_grad();
         let cont_of = |act: &Tensor| match cont_head.forward(&ctx_c, Some(&mem_c), Some(act)).unwrap() {
@@ -107,8 +86,7 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
             _ => panic!("expected continuous output"),
         };
         let ((ma, sa), (mb, sb)) = (cont_of(&cont_a), cont_of(&cont_b));
-        assert_bits_eq(&ma, &mb, "continuous action_prior mean zero-leakage");
-        assert_bits_eq(&sa, &sb, "continuous action_prior log_std zero-leakage");
+        assert_pairs_bits_eq(&[(&ma, &mb, "cont mean"), (&sa, &sb, "cont log_std")]);
     }
 
     let (w_m, w_s) = (Tensor::randn([2, 2], 0.0, 0.5, &mut rng), Tensor::randn([2, 2], 0.0, 0.5, &mut rng));
@@ -138,31 +116,24 @@ fn action_prior_head_finite_diff_grad_check_and_zero_leakage() {
 
 #[test]
 fn suffix_only_action_dropout_preserves_past_slots_and_drops_last_slot() {
-    let disc_cfg = WorldActionConfig::Discrete { num_actions: 5 };
-    let disc_in = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 0, 2, 1, 4, 1, 3, 2], [4, 3]).unwrap();
-
+    let disc_cfg = disc_act(5);
+    let disc_in = t_u32(&[0, 1, 2, 3, 4, 0, 2, 1, 4, 1, 3, 2], [4, 3]);
     let (mut rng_a, mut rng_b) = (Rng::seed(99), Rng::seed(99));
     let kept = apply_current_action_dropout(&disc_in, &disc_cfg, 4, 3, 0.0, Device::Cpu, &mut rng_a).unwrap();
     assert_eq!(kept.to_vec::<u32>().unwrap(), disc_in.to_vec::<u32>().unwrap());
     assert_eq!(rng_a.next_u64(), rng_b.next_u64(), "drop_prob=0 must consume zero RNG");
-
     let dropped =
         apply_current_action_dropout(&disc_in, &disc_cfg, 4, 3, 1.0, Device::Cpu, &mut Rng::seed(123))
             .unwrap();
     assert_eq!(dropped.to_vec::<u32>().unwrap(), vec![0, 1, 5, 3, 4, 5, 2, 1, 5, 1, 3, 5]);
 
-    let cont_cfg = WorldActionConfig::Continuous { dim: 2 };
-    let cont_in = Tensor::from_slice(
-        &[0.25f32, -0.5, 0.75, 0.1, -0.8, 0.9, -0.2, 0.6, 0.3, -0.4, 0.5, -0.7],
-        [2, 3, 2],
-    )
-    .unwrap();
+    let cont_in = t_f32(&[0.25, -0.5, 0.75, 0.1, -0.8, 0.9, -0.2, 0.6, 0.3, -0.4, 0.5, -0.7], [2, 3, 2]);
     let cont_drop =
-        apply_current_action_dropout(&cont_in, &cont_cfg, 2, 3, 1.0, Device::Cpu, &mut Rng::seed(456))
+        apply_current_action_dropout(&cont_in, &cont_act(2), 2, 3, 1.0, Device::Cpu, &mut Rng::seed(456))
             .unwrap();
     assert_eq!(cont_drop.dims(), &[2, 3, 3]);
     let want =
-        [0.25f32, -0.5, 1.0, 0.75, 0.1, 1.0, 0.0, 0.0, 0.0, -0.2, 0.6, 1.0, 0.3, -0.4, 1.0, 0.0, 0.0, 0.0];
+        [0.25, -0.5, 1.0, 0.75, 0.1, 1.0, 0.0, 0.0, 0.0, -0.2, 0.6, 1.0, 0.3, -0.4, 1.0, 0.0, 0.0, 0.0];
     assert!(max_abs_diff(&to_cpu_f32(&cont_drop), &want) < 1e-6);
 }
 
@@ -174,34 +145,33 @@ fn unconditioned_cfg_bypass_matches_cfg_scale_one_bit_identically() {
         .with_object_prior(true);
     let model = new_perturbed_model(cfg, 5201);
     model.eval();
-
     let frames = test_images(32, 32, &[1, 2]);
     let scfg_1 = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.0);
-    let scfg_2 = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(2.0).with_cfg_rescale(0.7);
-
-    let mut e1 = OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_1, 42).unwrap();
-    let mut e2 = OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_2, 42).unwrap();
-    e1.reset_frames_with_actions(&frames, &[Action::Discrete(2)], Some(42)).unwrap();
-    e2.reset_frames_with_actions(&frames, &[Action::Discrete(2)], Some(42)).unwrap();
-    for (h, (s1, s2)) in
-        e1.rollout_unconditioned(2).unwrap().iter().zip(&e2.rollout_unconditioned(2).unwrap()).enumerate()
-    {
-        assert_bits_eq(&s1.frame, &s2.frame, &format!("uncond frame step {h}"));
-        assert_bits_eq(&s1.raw_latent, &s2.raw_latent, &format!("uncond raw_latent step {h}"));
-        assert_bits_eq(
-            &s1.future_pyramid.as_ref().unwrap().f3,
-            &s2.future_pyramid.as_ref().unwrap().f3,
-            &format!("uncond future f3 step {h}"),
-        );
+    let scfg_2 = scfg_1.with_cfg_scale(2.0).with_cfg_rescale(0.7);
+    let mk_ro = |sc| {
+        let mut e = OmniRolloutEngine::new(model.clone_weights().unwrap(), sc, 42).unwrap();
+        e.reset_frames_with_actions(&frames, &[Action::Discrete(2)], Some(42)).unwrap();
+        e
+    };
+    let (mut e1, mut e2) = (mk_ro(scfg_1), mk_ro(scfg_2));
+    for (s1, s2) in e1.rollout_unconditioned(2).unwrap().iter().zip(&e2.rollout_unconditioned(2).unwrap()) {
+        assert_pairs_bits_eq(&[
+            (&s1.frame, &s2.frame, "uncond frame"),
+            (&s1.raw_latent, &s2.raw_latent, "uncond raw"),
+            (&s1.future_pyramid.as_ref().unwrap().f3, &s2.future_pyramid.as_ref().unwrap().f3, "uncond f3"),
+        ]);
     }
-
-    let mut b1 = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), scfg_1, 2, 42).unwrap();
-    let mut b2 = BatchedOmniRolloutEngine::new(model, scfg_2, 2, 42).unwrap();
-    b1.reset_broadcast(&frames, &[Action::Discrete(1)], Some(42)).unwrap();
-    b2.reset_broadcast(&frames, &[Action::Discrete(1)], Some(42)).unwrap();
-    let (bs1, bs2) = (b1.step_batch_unconditioned().unwrap(), b2.step_batch_unconditioned().unwrap());
-    assert_bits_eq(bs1.frames.as_ref().unwrap(), bs2.frames.as_ref().unwrap(), "batched uncond frames");
-    assert_bits_eq(&bs1.raw_latents, &bs2.raw_latents, "batched uncond raw_latents");
+    let mk_b = |sc| {
+        let mut b = BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sc, 2, 42).unwrap();
+        b.reset_broadcast(&frames, &[Action::Discrete(1)], Some(42)).unwrap();
+        b
+    };
+    let (bs1, bs2) =
+        (mk_b(scfg_1).step_batch_unconditioned().unwrap(), mk_b(scfg_2).step_batch_unconditioned().unwrap());
+    assert_pairs_bits_eq(&[
+        (bs1.frames.as_ref().unwrap(), bs2.frames.as_ref().unwrap(), "batched uncond frames"),
+        (&bs1.raw_latents, &bs2.raw_latents, "batched uncond raw_latents"),
+    ]);
 }
 
 #[test]
@@ -239,15 +209,12 @@ fn folo_roundtrip_legacy_and_action_prior_models() {
             loaded.predict_action_prior(&ctx, Some(&mem), None).unwrap(),
         ) {
             (ActionPriorOutput::Discrete { logits: a }, ActionPriorOutput::Discrete { logits: b }) => {
-                assert_close(&a, &b, 1e-6, 1e-6, "loaded discrete action prior logits");
+                close(&a, &b, 1e-6, "loaded discrete logits");
             }
             (
                 ActionPriorOutput::Continuous { mean: ma, log_std: sa },
                 ActionPriorOutput::Continuous { mean: mb, log_std: sb },
-            ) => {
-                assert_close(&ma, &mb, 1e-6, 1e-6, "loaded continuous action prior mean");
-                assert_close(&sa, &sb, 1e-6, 1e-6, "loaded continuous action prior log_std");
-            }
+            ) => pairs_close(&[(&ma, &mb, "loaded mean"), (&sa, &sb, "loaded log_std")], 1e-6),
             _ => panic!("mismatched ActionPriorOutput variants"),
         }
     }
@@ -311,30 +278,19 @@ fn tiny_arena_action_prior_and_suffix_dropout_convergence_and_autonomous_rollout
         .with_predictive_fusion(true)
         .with_action_prior_head(true);
 
-    let tcfg = OmniTrainConfig {
-        lr0: 3e-3,
-        weight_decay: 1e-2,
-        self_forcing_prob: 0.5,
-        self_forcing_action_drop_prob: 0.25,
-        terminal_oversample: 4,
-        objective: OmniObjectiveConfig {
-            current_action_drop_prob: 0.25,
-            action_prior_loss_weight: 1.0,
-            det_loss_weight: 0.1,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.0,
-            temporal_det_weight: 0.0,
-            ..OmniObjectiveConfig::default()
-        },
-        ..joint_cfg(6, 4, 5503)
-    };
+    let tcfg = set_fields!(joint_cfg(6, 4, 5503);
+        lr0 = 3e-3, weight_decay = 1e-2, self_forcing_prob = 0.5, self_forcing_action_drop_prob = 0.25,
+        terminal_oversample = 4, objective.current_action_drop_prob = 0.25,
+        objective.action_prior_loss_weight = 1.0, objective.det_loss_weight = 0.1,
+        objective.future_feat_weight = 0.0, objective.future_det_weight = 0.0, objective.temporal_det_weight = 0.0,
+    );
 
     let mut trainer = new_world_tr(mcfg, 5502, ds, None, tcfg, Some(&run_dir)).unwrap();
     let ap_losses: Vec<f32> = (0..6u32)
-        .map(|epoch| {
-            let rep = trainer.train_epoch(epoch, None).unwrap().unwrap();
-            assert!(rep.train_loss.is_finite() && rep.train_loss.action_prior > 0.0);
-            rep.train_loss.action_prior
+        .map(|ep| {
+            let r = run_epoch(&mut trainer, ep);
+            assert!(r.train_loss.is_finite() && r.train_loss.action_prior > 0.0);
+            r.train_loss.action_prior
         })
         .collect();
     assert!(ap_losses.last().unwrap() < ap_losses.first().unwrap(), "ap_losses: {ap_losses:?}");
@@ -342,13 +298,13 @@ fn tiny_arena_action_prior_and_suffix_dropout_convergence_and_autonomous_rollout
     let trained = trainer.model().clone_weights().unwrap();
     trained.eval();
     let frames = test_images(32, 32, &[3, 4]);
-
-    let mut engine = rollout_reset(trained.clone_weights().unwrap(), &frames, 2, true, 77);
-    let auto_steps = engine.rollout_autonomous(3, AutonomousForecastMode::Auto).unwrap();
-    assert_eq!(auto_steps.len(), 3);
-    for (step, act_opt) in &auto_steps {
-        assert!(act_opt.is_some() && step.frame_image_checked().unwrap().is_some());
-    }
+    let auto_steps = rollout_reset(trained.clone_weights().unwrap(), &frames, 2, true, 77)
+        .rollout_autonomous(3, AutonomousForecastMode::Auto)
+        .unwrap();
+    assert!(
+        auto_steps.len() == 3
+            && auto_steps.iter().all(|(s, a)| a.is_some() && s.frame_image_checked().unwrap().is_some())
+    );
 
     let mut batch_eng = batched_eng(trained, 2, 2, true, 77);
     batch_eng.reset_broadcast(&frames, &[], Some(77)).unwrap();
@@ -361,36 +317,23 @@ fn tiny_arena_action_prior_and_suffix_dropout_convergence_and_autonomous_rollout
         assert_eq!(f.dims(), &[2, 3, 32, 32]);
         assert_all_finite(f, "batched autonomous");
     }
-}
 
-#[test]
-fn action_prior_trains_cleanly_when_object_prior_disabled() {
-    let (dir, run_dir) =
-        (TestDir::new("omni-causal-no-obj-prior-ds"), TestDir::new("omni-causal-no-obj-prior-run"));
-    let ds = make_arena_world_ds(&dir, 3, 6, true, 5601);
-    let mcfg = tiny_arena_model_cfg(2, 0)
+    // Also verify action_prior trains cleanly when object_prior and predictive_fusion are disabled.
+    let (dir2, run_dir2) = (TestDir::new("omni-causal-no-op-ds"), TestDir::new("omni-causal-no-op-run"));
+    let ds2 = make_arena_world_ds(&dir2, 3, 6, true, 5601);
+    let mcfg2 = tiny_arena_model_cfg(2, 0)
         .with_object_prior(false)
         .with_predictive_fusion(false)
         .with_action_prior_head(true);
-    let tcfg = OmniTrainConfig {
-        lr0: 2e-3,
-        weight_decay: 1e-2,
-        self_forcing_prob: 0.2,
-        terminal_oversample: 4,
-        objective: OmniObjectiveConfig {
-            action_prior_loss_weight: 1.0,
-            det_loss_weight: 0.0,
-            future_feat_weight: 0.0,
-            future_det_weight: 0.0,
-            temporal_det_weight: 0.0,
-            ..OmniObjectiveConfig::default()
-        },
-        ..joint_cfg(2, 2, 5603)
-    };
-    let mut trainer = new_world_tr(mcfg, 5602, ds, None, tcfg, Some(&run_dir)).unwrap();
-    for epoch in 0..2u32 {
-        let rep = trainer.train_epoch(epoch, None).unwrap().unwrap();
-        assert!(rep.train_loss.is_finite() && rep.train_loss.action_prior > 0.0);
+    let tcfg2 = set_fields!(joint_cfg(2, 2, 5603);
+        lr0 = 2e-3, weight_decay = 1e-2, self_forcing_prob = 0.2, terminal_oversample = 4,
+        objective.action_prior_loss_weight = 1.0, objective.det_loss_weight = 0.0,
+        objective.future_feat_weight = 0.0, objective.future_det_weight = 0.0, objective.temporal_det_weight = 0.0,
+    );
+    let mut tr2 = new_world_tr(mcfg2, 5602, ds2, None, tcfg2, Some(&run_dir2)).unwrap();
+    for ep in 0..2u32 {
+        let r = run_epoch(&mut tr2, ep);
+        assert!(r.train_loss.is_finite() && r.train_loss.action_prior > 0.0);
     }
 }
 
@@ -481,20 +424,16 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
         .with_reward_done(true)
         .with_object_prior(true)
         .with_action_prior_head(true);
-    let mut model = new_perturbed_model(cfg, 5801);
-    model.to_device(dev).unwrap();
-    model.eval();
-
+    let model = to_dev_eval(new_perturbed_model(cfg, 5801), dev);
     let frames = test_images(32, 32, &[5, 6]);
-    let scfg_cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0).with_cfg_rescale(0.7);
     let scfg_no_cfg = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.0);
-
-    let mk_ro = |m: FoloOmniModel, scfg, act: u32, seed| {
+    let scfg_cfg = scfg_no_cfg.with_cfg_scale(2.0).with_cfg_rescale(0.7);
+    let mk_ro = |m, scfg, act: u32, seed| {
         let mut e = OmniRolloutEngine::new(m, scfg, seed).unwrap();
         e.reset_frames_with_actions(&frames, &[Action::Discrete(act)], Some(seed)).unwrap();
         e
     };
-    let mk_bat = |m: FoloOmniModel, scfg, seed| {
+    let mk_bat = |m, scfg, seed| {
         let mut b = BatchedOmniRolloutEngine::new(m, scfg, 2, seed).unwrap();
         b.reset_broadcast(&frames, &[Action::Discrete(1)], Some(seed)).unwrap();
         b
@@ -507,43 +446,36 @@ fn gpu_forward_plans_alternate_guided_unconditioned_and_autonomous_cleanly() {
     let s4 = eng.step_unconditioned().unwrap();
     let (s5, a5) = eng.step_autonomous(AutonomousForecastMode::ActionPriorGreedy).unwrap();
     assert!(a3.is_some() && a5.is_some());
-    for (idx, st) in [&s1, &s2, &s3, &s4, &s5].iter().enumerate() {
-        assert_all_finite(&st.frame, &format!("GPU single step {idx}"));
+    for st in [&s1, &s2, &s3, &s4, &s5] {
+        assert_all_finite(&st.frame, "GPU single step");
     }
-
     let (mut u_cfg, mut u_plain) = (
         mk_ro(model.clone_weights().unwrap(), scfg_cfg, 0, 77),
         mk_ro(model.clone_weights().unwrap(), scfg_no_cfg, 0, 77),
     );
-    assert_close(
+    close(
         &u_cfg.step_unconditioned().unwrap().frame,
         &u_plain.step_unconditioned().unwrap().frame,
         1e-4,
-        1e-4,
-        "GPU single uncond cfg=2 vs cfg=1",
+        "GPU single",
     );
 
     let mut beng = mk_bat(model.clone_weights().unwrap(), scfg_cfg, 91);
-    for (idx, st) in [
+    for st in [
         beng.step_batch(&disc_acts(&[0, 1])).unwrap(),
         beng.step_batch_unconditioned().unwrap(),
         beng.step_batch_autonomous(AutonomousForecastMode::Auto).unwrap(),
         beng.step_batch_unconditioned().unwrap(),
         beng.step_batch_autonomous(AutonomousForecastMode::ActionPriorGreedy).unwrap(),
-    ]
-    .iter()
-    .enumerate()
-    {
-        assert_all_finite(st.frames.as_ref().unwrap(), &format!("GPU batched step {idx}"));
+    ] {
+        assert_all_finite(st.frames.as_ref().unwrap(), "GPU batched step");
     }
-
     let (mut bu_cfg, mut bu_plain) =
         (mk_bat(model.clone_weights().unwrap(), scfg_cfg, 77), mk_bat(model, scfg_no_cfg, 77));
-    assert_close(
+    close(
         bu_cfg.step_batch_unconditioned().unwrap().frames.as_ref().unwrap(),
         bu_plain.step_batch_unconditioned().unwrap().frames.as_ref().unwrap(),
         1e-4,
-        1e-4,
-        "GPU batched uncond cfg=2 vs cfg=1",
+        "GPU batched",
     );
 }

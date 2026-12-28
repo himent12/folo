@@ -12,7 +12,7 @@ use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
 use super::helpers::{Fnv1a64, validate_rgb24_image};
-use crate::error::{Result, builder_setters, check_ge1, check_unit_open_lo_f32, ensure_omni};
+use crate::error::{Result, builder_setters, check_ge1, check_unit_open_lo_f32, ensure_omni, pub_accessors};
 
 /// Number of uniform bins per RGB channel (`256 / 16 = 16` values per bin).
 const HIST_BINS: usize = 16;
@@ -146,35 +146,18 @@ impl CutEvaluation {
         }
     }
 
-    /// `true` iff this frame triggered an automatic scene-cut reset.
-    #[inline]
-    pub const fn is_cut(&self) -> bool {
-        self.event.is_some()
-    }
-
-    /// The triggered [`SceneCutEvent`], if any.
-    #[inline]
-    pub const fn event(&self) -> Option<SceneCutEvent> {
-        self.event
-    }
-
-    /// Normalised RGB L1 delta compared to the previous frame (`None` when disabled or on frame 0).
-    #[inline]
-    pub const fn l1_delta(&self) -> Option<f32> {
-        self.l1_delta
-    }
-
-    /// 3×16-bin RGB histogram total-variation distance compared to the previous frame (`None` when
-    /// disabled or on frame 0).
-    #[inline]
-    pub const fn hist_delta(&self) -> Option<f32> {
-        self.hist_delta
-    }
-
-    /// `true` iff this frame's `(width, height)` differed from the previously committed frame.
-    #[inline]
-    pub const fn resolution_changed(&self) -> bool {
-        self.resolution_changed
+    pub_accessors! {
+        /// `true` iff this frame triggered an automatic scene-cut reset.
+        #[inline] const is_cut(&self) -> bool => self.event.is_some();
+        /// The triggered [`SceneCutEvent`], if any.
+        #[inline] const event(&self) -> Option<SceneCutEvent> => self.event;
+        /// Normalised RGB L1 delta compared to the previous frame (`None` when disabled or on frame 0).
+        #[inline] const l1_delta(&self) -> Option<f32> => self.l1_delta;
+        /// 3×16-bin RGB histogram total-variation distance compared to the previous frame (`None` when
+        /// disabled or on frame 0).
+        #[inline] const hist_delta(&self) -> Option<f32> => self.hist_delta;
+        /// `true` iff this frame's `(width, height)` differed from the previously committed frame.
+        #[inline] const resolution_changed(&self) -> bool => self.resolution_changed;
     }
 }
 
@@ -229,10 +212,18 @@ impl StreamCutGuard {
         Ok(Self { config, ..Self::disabled() })
     }
 
-    /// Borrow the active [`SceneCutGuardConfig`].
-    #[inline]
-    pub fn config(&self) -> &SceneCutGuardConfig {
-        &self.config
+    pub_accessors! {
+        /// Borrow the active [`SceneCutGuardConfig`].
+        #[inline] ref config => config: SceneCutGuardConfig;
+        /// Most recent committed step's [`SceneCutEvent`] (`None` if the last step did not cut or
+        /// after [`Self::reset`]).
+        #[inline] copy last_cut => last_cut: Option<SceneCutEvent>;
+        /// Total automatic scene-cut resets committed since creation or the last manual [`Self::reset`].
+        #[inline] copy cut_count => cut_count: usize;
+        /// Total frames committed to this guard since creation or the last manual [`Self::reset`].
+        #[inline] copy frames_observed => frames_observed: usize;
+        /// Number of committed frames in the current shot since the initial frame or last scene cut.
+        #[inline] copy frames_since_cut => frames_since_cut: usize;
     }
 
     fn clear_shot_state(&mut self, drop_buf: bool) {
@@ -272,31 +263,6 @@ impl StreamCutGuard {
         self.clear_shot_state(false);
         self.frames_observed = 0;
         self.cut_count = 0;
-    }
-
-    /// Most recent committed step's [`SceneCutEvent`] (`None` if the last step did not cut or
-    /// after [`Self::reset`]).
-    #[inline]
-    pub fn last_cut(&self) -> Option<SceneCutEvent> {
-        self.last_cut
-    }
-
-    /// Total automatic scene-cut resets committed since creation or the last manual [`Self::reset`].
-    #[inline]
-    pub fn cut_count(&self) -> usize {
-        self.cut_count
-    }
-
-    /// Total frames committed to this guard since creation or the last manual [`Self::reset`].
-    #[inline]
-    pub fn frames_observed(&self) -> usize {
-        self.frames_observed
-    }
-
-    /// Number of committed frames in the current shot since the initial frame or last scene cut.
-    #[inline]
-    pub fn frames_since_cut(&self) -> usize {
-        self.frames_since_cut
     }
 
     /// Current deterministic rolling median of up to the last 8 intra-shot L1 frame deltas
@@ -556,20 +522,23 @@ mod tests {
             rec
         );
 
-        for v in [0.0, -0.1, 1.01, f32::NAN, f32::INFINITY] {
-            assert!(def.clone().with_l1_threshold(v).validate().is_err());
-        }
-        for v in [0.0, -0.5, 1.5, f32::NAN, f32::NEG_INFINITY] {
-            assert!(def.clone().with_hist_threshold(v).validate().is_err());
-        }
-        for v in [0.99, f32::NAN, f32::INFINITY] {
-            assert!(def.clone().with_adaptive_ratio(v).validate().is_err());
+        for (set, vals) in [
+            (
+                SceneCutGuardConfig::with_l1_threshold as fn(_, f32) -> _,
+                &[0.0, -0.1, 1.01, f32::NAN, f32::INFINITY][..],
+            ),
+            (SceneCutGuardConfig::with_hist_threshold, &[0.0, -0.5, 1.5, f32::NAN, f32::NEG_INFINITY]),
+            (SceneCutGuardConfig::with_adaptive_ratio, &[0.99, f32::NAN, f32::INFINITY]),
+        ] {
+            for &v in vals {
+                assert!(set(def.clone(), v).validate().is_err());
+            }
         }
         assert!(def.clone().with_min_shot_len(0).validate().is_err());
     }
 
     #[test]
-    fn exact_l1_hist_tv_and_rolling_median() {
+    fn exact_l1_hist_tv_rolling_median_transactional_and_adaptive() {
         let (black, white, mid) =
             (solid(16, 8, [0, 0, 0]), solid(16, 8, [255, 255, 255]), solid(16, 8, [51, 51, 51]));
         assert_eq!(
@@ -595,10 +564,7 @@ mod tests {
             assert!(g.observe(&solid(8, 8, [v, v, v])).unwrap().is_none());
         }
         assert!((g.rolling_median_delta() - 10.0f32 / 255.0).abs() < 1e-6);
-    }
 
-    #[test]
-    fn transactional_evaluate_and_disabled_noop() {
         let mut disabled = StreamCutGuard::disabled();
         let bogus = Image { width: 0, height: 0, data: Vec::new() };
         let ev = disabled.evaluate(&bogus).unwrap();
@@ -609,7 +575,6 @@ mod tests {
         let mut g = StreamCutGuard::new(SceneCutGuardConfig::recommended().with_min_shot_len(1)).unwrap();
         let (a, b) = (solid(16, 16, [10, 20, 30]), solid(16, 16, [240, 230, 220]));
         assert!(g.observe(&a).unwrap().is_none() && g.frames_observed() == 1);
-
         let pending = g.evaluate(&b).unwrap();
         assert!(pending.is_cut() && pending.event().unwrap().frame_index == 1);
         assert_eq!((g.frames_observed(), g.cut_count(), g.last_cut()), (1, 0, None));
@@ -617,32 +582,27 @@ mod tests {
             g.evaluate(&Image { width: 16, height: 16, data: vec![0; 10] }).is_err()
                 && g.frames_observed() == 1
         );
-
         g.commit(&b, pending);
         assert_eq!((g.frames_observed(), g.cut_count(), g.last_cut()), (2, 1, pending.event()));
         g.commit(&b, pending);
         assert_eq!((g.frames_observed(), g.cut_count()), (2, 1));
-
         let pending2 = g.evaluate(&a).unwrap();
         g.set_config(SceneCutGuardConfig::default()).unwrap();
         g.commit(&a, pending2);
         assert_eq!((g.cut_count(), g.last_cut(), g.frames_since_cut()), (1, None, 0));
-    }
 
-    #[test]
-    fn adaptive_rolling_median_gates_moderate_jumps_and_allows_spikes_or_hard_floor() {
-        let mut g = StreamCutGuard::new(
+        let mut ga = StreamCutGuard::new(
             SceneCutGuardConfig::recommended().with_min_shot_len(4).with_adaptive_ratio(2.0),
         )
         .unwrap();
         let (f0, f64) = (solid(8, 8, [0, 0, 0]), solid(8, 8, [64, 64, 64]));
         for i in 0..5 {
-            assert!(g.observe(if i % 2 == 0 { &f0 } else { &f64 }).unwrap().is_none());
+            assert!(ga.observe(if i % 2 == 0 { &f0 } else { &f64 }).unwrap().is_none());
         }
-        assert!(!g.evaluate(&solid(8, 8, [102, 102, 102])).unwrap().is_cut());
-        assert!(g.evaluate(&solid(8, 8, [135, 135, 135])).unwrap().is_cut());
-        g.set_config(SceneCutGuardConfig::recommended().with_min_shot_len(4).with_adaptive_ratio(10.0))
+        assert!(!ga.evaluate(&solid(8, 8, [102, 102, 102])).unwrap().is_cut());
+        assert!(ga.evaluate(&solid(8, 8, [135, 135, 135])).unwrap().is_cut());
+        ga.set_config(SceneCutGuardConfig::recommended().with_min_shot_len(4).with_adaptive_ratio(10.0))
             .unwrap();
-        assert!(g.evaluate(&solid(8, 8, [150, 150, 150])).unwrap().is_cut());
+        assert!(ga.evaluate(&solid(8, 8, [150, 150, 150])).unwrap().is_cut());
     }
 }

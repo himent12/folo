@@ -1,31 +1,21 @@
 //! Parity, calibration, edge-case, and GPU `ForwardPlans` replay tests for `sample_next_frame_omni`
 //! ODE hoisting, 2x-batched CFG + rescale, multi-step calibrated `FuturePyramid`, and antithetic pairs.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::NmsConfig;
-use folo_world::{
-    OdeSolver, SampleConfig, TimeSchedule, WorldActionConfig, sample_next_frame_from_noise_with_memory,
-};
-
-use folo_omni::{FoloOmniModel, OmniRolloutEngine, TemporalDetectEngine, sample_next_frame_omni};
+use folo_world::{TimeSchedule, sample_next_frame_from_noise_with_memory};
 
 use super::*;
 
 #[test]
 fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
-    let disc = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 2001);
-    let cont = make_calibrated_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, 2002);
+    let disc = make_calibrated_model(disc_act(4), 2, 8, 2001);
+    let cont = make_calibrated_model(cont_act(2), 2, 4, 2002);
     let mut rng = Rng::seed(2003);
     let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.35, &mut rng).clamp(-1.0, 1.0).unwrap();
     let z0 = Tensor::randn([2, 3, 32, 32], 0.0, 0.45, &mut rng);
     let (mem_d, mem_c) =
         (Tensor::randn([2, 8, 4, 4], 0.0, 0.25, &mut rng), Tensor::randn([2, 4, 4, 4], 0.0, 0.25, &mut rng));
-    let act_d = Tensor::from_slice(&[0u32, 2, 1, 3], [2, 2]).unwrap();
-    let act_c = Tensor::from_slice(&[0.2f32, -0.4, 0.5, 0.1, -0.3, 0.6, 0.0, -0.2], [2, 2, 2]).unwrap();
+    let (act_d, act_c) =
+        (t_u32(&[0, 2, 1, 3], [2, 2]), t_f32(&[0.2, -0.4, 0.5, 0.1, -0.3, 0.6, 0.0, -0.2], [2, 2, 2]));
 
     let cases = [
         ("e1", SampleConfig::new(OdeSolver::Euler, 1)),
@@ -45,6 +35,19 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
         ("h2_cfg_r07", SampleConfig::new(OdeSolver::Heun, 2).with_cfg_scale(1.5).with_cfg_rescale(0.7)),
     ];
 
+    let pair_sample = |m: &FoloOmniModel,
+                       c: &Tensor,
+                       a: &Tensor,
+                       z: &Tensor,
+                       mm: &Tensor,
+                       pctx: Option<&OmniPerceptionContext>,
+                       sc: &SampleConfig| {
+        let _ng = no_grad();
+        (
+            sample_next_frame_omni(m, c, a, z, Some(mm), pctx, sc, true).unwrap(),
+            sample_next_frame_from_noise_with_memory(m, c, a, z, Some(mm), sc).unwrap(),
+        )
+    };
     let check = |base: &FoloOmniModel,
                  act: &Tensor,
                  mem: &Tensor,
@@ -60,15 +63,9 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
             to_dev_dt(mem, dev, dt),
             to_dev_dt(act, dev, dt),
         );
-        let _ng = no_grad();
-        let pctx = m.extract_perception_context(&ctx_d).unwrap();
+        let pctx = folo_core::with_no_grad(|| m.extract_perception_context(&ctx_d).unwrap());
         for (name, scfg) in subset {
-            let got =
-                sample_next_frame_omni(&m, &ctx_d, &act_d, &z0_d, Some(&mem_d), Some(&pctx), scfg, true)
-                    .unwrap();
-            let want =
-                sample_next_frame_from_noise_with_memory(&m, &ctx_d, &act_d, &z0_d, Some(&mem_d), scfg)
-                    .unwrap();
+            let (got, want) = pair_sample(&m, &ctx_d, &act_d, &z0_d, &mem_d, Some(&pctx), scfg);
             let ftol = if dt == DType::F16 {
                 tol * 3.0 * (if scfg.uses_cfg() { 2.0 * scfg.cfg_scale - 1.0 } else { 1.0 })
             } else {
@@ -96,40 +93,29 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
     let scfg_alt = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5).with_cfg_rescale(0.5);
     for (m, mem, act_t) in [
         (&disc, &mem_d, Tensor::from_slice(&[0i64, 2, 1, 3], [2, 2]).unwrap()),
-        (&disc, &mem_d, Tensor::from_slice(&[2u32, 1], [2]).unwrap()),
-        (&cont, &mem_c, Tensor::from_slice(&[0.25f32, -0.5, -0.1, 0.8], [2, 2]).unwrap()),
-        (
-            &cont,
-            &mem_c,
-            Tensor::from_slice(
-                &[0.1f32, 0.2, 1.0, -0.3, 0.4, 1.0, 0.5, -0.6, 0.0, 0.7, -0.2, 1.0],
-                [2, 2, 3],
-            )
-            .unwrap(),
-        ),
+        (&disc, &mem_d, t_u32(&[2, 1], [2])),
+        (&cont, &mem_c, t_f32(&[0.25, -0.5, -0.1, 0.8], [2, 2])),
+        (&cont, &mem_c, t_f32(&[0.1, 0.2, 1.0, -0.3, 0.4, 1.0, 0.5, -0.6, 0.0, 0.7, -0.2, 1.0], [2, 2, 3])),
     ] {
-        let _ng = no_grad();
-        let g = sample_next_frame_omni(m, &ctx, &act_t, &z0, Some(mem), None, &scfg_alt, true).unwrap();
-        let w = sample_next_frame_from_noise_with_memory(m, &ctx, &act_t, &z0, Some(mem), &scfg_alt).unwrap();
-        assert_close(&g.frame, &w.frame, 1e-4, 1e-4, "alt layout");
+        let (g, w) = pair_sample(m, &ctx, &act_t, &z0, mem, None, &scfg_alt);
+        close(&g.frame, &w.frame, 1e-4, "alt layout");
     }
 
     {
-        let tm = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2004);
+        let tm = make_tiny_model(disc_act(4), 2, 8, false, 2004);
         tm.train();
         let x_in = z0.detach().requires_grad_();
-        let out = tm
-            .predict_velocity_omni(
-                &x_in,
-                &ctx,
-                &Tensor::from_slice(&[0.12f32, 0.73], [2]).unwrap(),
-                &Tensor::from_slice(&[0.0f32, 0.22], [2]).unwrap(),
-                &act_d,
-                Some(&mem_d),
-                None,
-                true,
-            )
-            .unwrap();
+        let out = vel_step(
+            &tm,
+            &x_in,
+            &ctx,
+            &t_f32(&[0.12, 0.73], [2]),
+            &t_f32(&[0.0, 0.22], [2]),
+            &act_d,
+            Some(&mem_d),
+            None,
+            true,
+        );
         let grads =
             sq_mean_sum(&[&out.velocity, &out.future_pyramid.as_ref().unwrap().f3]).backward().unwrap();
         assert_grad_nonzero(&grads, &x_in, 1e-7, "x_in");
@@ -150,11 +136,7 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
     );
     for r in [0.7f32, 1.0] {
         let sc = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(2.0).with_cfg_rescale(r);
-        let _ng = no_grad();
-        let g =
-            sample_next_frame_omni(&zero_m, &z_ctx, &act_d, &z_z0, Some(&z_mem), None, &sc, true).unwrap();
-        let w = sample_next_frame_from_noise_with_memory(&zero_m, &z_ctx, &act_d, &z_z0, Some(&z_mem), &sc)
-            .unwrap();
+        let (g, w) = pair_sample(&zero_m, &z_ctx, &act_d, &z_z0, &z_mem, None, &sc);
         assert_all_finite(&g.frame, "zero-std");
         assert_max_abs(&g.frame, &w.frame, 1e-5, "zero-std frame");
     }
@@ -181,26 +163,20 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
             mem_d.to_device(dev).unwrap(),
             act_d.to_device(dev).unwrap(),
         );
-        let _ng = no_grad();
         with_autocast(true, || {
-            let pctx = gm32.extract_perception_context(&cg).unwrap();
+            let pctx = folo_core::with_no_grad(|| gm32.extract_perception_context(&cg).unwrap());
             for (name, sc) in [&cases[1], &cases[5]] {
-                let g =
-                    sample_next_frame_omni(&gm32, &cg, &ag, &zg, Some(&mg), Some(&pctx), sc, true).unwrap();
-                let w =
-                    sample_next_frame_from_noise_with_memory(&gm32, &cg, &ag, &zg, Some(&mg), sc).unwrap();
+                let (g, w) = pair_sample(&gm32, &cg, &ag, &zg, &mg, Some(&pctx), sc);
                 assert_max_abs(&g.frame, &w.frame, 3e-2, &format!("gpu_amp {name}"));
             }
         });
     }
 
-    let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2030);
+    let base = make_tiny_model(disc_act(4), 2, 8, false, 2030);
     let frames = test_images(32, 32, &[3, 11]);
     let batch_acts = disc_acts(&[0, 1, 2, 3]);
-    for (dt_lbl, dt, tol) in [("F32", DType::F32, 5e-4f32), ("F16", DType::F16, 3e-2f32)] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
-        }
+    for dt in gpu_dtypes(dev) {
+        let (dt_lbl, tol) = if dt == DType::F32 { ("F32", 5e-4f32) } else { ("F16", 3e-2f32) };
         for scfg in [
             SampleConfig::new(OdeSolver::Euler, 3)
                 .with_cfg_scale(1.5)
@@ -220,13 +196,12 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
                     ep.step(&Action::Discrete(step % 4)).unwrap(),
                     ee.step(&Action::Discrete(step % 4)).unwrap(),
                 );
-                assert_close(&sp.frame, &se.frame, tol, tol, &format!("{dt_lbl} single {step}"));
-                assert_close(
-                    ep.state().memory.as_ref().unwrap(),
-                    ee.state().memory.as_ref().unwrap(),
+                pairs_close(
+                    &[
+                        (&sp.frame, &se.frame, &format!("{dt_lbl} single {step}")),
+                        (ep.state().memory.as_ref().unwrap(), ee.state().memory.as_ref().unwrap(), "mem"),
+                    ],
                     tol,
-                    tol,
-                    "mem",
                 );
             }
             assert_eq!(ep.plan_replays(), 2, "{dt_lbl} refusal={:?}", ep.plan_refusal());
@@ -239,10 +214,9 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
         bp.reset_broadcast(&frames, &[], Some(91)).unwrap();
         be.reset_broadcast(&frames, &[], Some(91)).unwrap();
         for _ in 0..4 {
-            assert_close(
+            close(
                 &bp.step_batch_latents(&batch_acts).unwrap().raw_latents,
                 &be.step_batch_latents(&batch_acts).unwrap().raw_latents,
-                tol,
                 tol,
                 &format!("{dt_lbl} batched cfg"),
             );
@@ -252,7 +226,7 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
 }
 
 fn check_calibrated_future_pyramid() {
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 601);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 601);
     let mut rng = Rng::seed(602);
     let ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
     let z0 = Tensor::randn([1, 3, 32, 32], 0.0, 1.0, &mut rng);
@@ -261,9 +235,7 @@ fn check_calibrated_future_pyramid() {
     let pctx = model.extract_perception_context(&ctx).unwrap();
     let tau = Tensor::zeros([1]);
     let pv = |x: &Tensor, t: f32, emit: bool| {
-        model
-            .predict_velocity_omni(x, &ctx, &Tensor::full([1], t), &tau, &act, Some(&mem), Some(&pctx), emit)
-            .unwrap()
+        vel_step(&model, x, &ctx, &Tensor::full([1], t), &tau, &act, Some(&mem), Some(&pctx), emit)
     };
 
     let run_fp = |sc: &SampleConfig| {
@@ -341,40 +313,24 @@ fn check_calibrated_future_pyramid() {
 }
 
 #[test]
-fn multi_step_calibrated_future_pyramid_with_gradients() {
+fn multi_step_calibrated_future_pyramid_grad_nograd_and_gpu_replays() {
     check_calibrated_future_pyramid();
-}
-
-#[test]
-fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
     folo_core::with_no_grad(check_calibrated_future_pyramid);
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     let frames = test_images(32, 32, &[3, 7]);
     for num_steps in [4usize, 8] {
-        let scfg = SampleConfig::new(OdeSolver::Euler, num_steps);
-        let cm = make_tiny_model(
-            WorldActionConfig::Discrete { num_actions: 4 },
-            2,
-            8,
-            false,
-            630 + num_steps as u64,
-        );
-        let (mut ce, mut ge) = (
-            OmniRolloutEngine::new(cm.clone_weights().unwrap(), scfg, 123).unwrap(),
-            OmniRolloutEngine::new(clone_eval_on(&cm, dev, DType::F32), scfg, 123).unwrap(),
-        );
-        ce.reset_frames(&frames, Some(123)).unwrap();
-        ge.reset_frames(&frames, Some(123)).unwrap();
+        let cm = make_tiny_model(disc_act(4), 2, 8, false, 630 + num_steps as u64);
+        let mut ce = rollout_reset(cm.clone_weights().unwrap(), &frames, num_steps, false, 123);
+        let mut ge = rollout_reset(clone_eval_on(&cm, dev, DType::F32), &frames, num_steps, false, 123);
         for a in disc_acts(&[1, 2, 0, 3]) {
             let (sc, sg) = (ce.step(&a).unwrap(), ge.step(&a).unwrap());
-            assert_close(&sg.frame, &sc.frame, 2e-3, 2e-3, "cal frame");
-            assert_close(
-                &sg.future_pyramid.as_ref().unwrap().f3,
-                &sc.future_pyramid.as_ref().unwrap().f3,
+            pairs_close(
+                &[
+                    (&sg.frame, &sc.frame, "cal frame"),
+                    (&sg.future_pyramid.unwrap().f3, &sc.future_pyramid.unwrap().f3, "cal f3"),
+                ],
                 2e-3,
-                2e-3,
-                "cal f3",
             );
         }
         assert!(ge.plan_replays() >= 2, "euler-{num_steps} refusal={:?}", ge.plan_refusal());
@@ -384,7 +340,7 @@ fn multi_step_calibrated_future_pyramid_and_gpu_replays() {
 #[test]
 fn antithetic_endpoints_average_all_pyramid_levels_before_decoding() {
     let _guard = no_grad();
-    let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 519);
+    let model = make_calibrated_model(disc_act(4), 2, 8, 519);
     let mut rng = Rng::seed(39);
     let ctx = Tensor::randn([1, 6, 32, 32], 0., 0.4, &mut rng).clamp(-1., 1.).unwrap();
     let pctx = model.extract_perception_context(&ctx).unwrap();
@@ -413,7 +369,7 @@ fn antithetic_endpoints_average_all_pyramid_levels_before_decoding() {
         (fp1.f4, fp2.f4, fp.f4, "future 4"),
         (fp1.f5, fp2.f5, fp.f5, "future 5"),
     ] {
-        assert_close(&zt, &x.add(&y).unwrap().mul_scalar(0.5).unwrap(), 1e-6, 1e-6, name);
+        close(&zt, &x.add(&y).unwrap().mul_scalar(0.5).unwrap(), 1e-6, name);
     }
     let off = run(&z, &pair, false);
     assert!(off.future_pyramid.is_none());
@@ -426,7 +382,7 @@ fn antithetic_omni_plan_changes_on_the_same_engine() {
     let _gpu_guard = gpu_plan_lock();
     let _guard = no_grad();
     let base = SampleConfig::new(OdeSolver::Euler, 1);
-    let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, 533);
+    let model = make_calibrated_model(disc_act(4), 2, 8, 533);
     let frames = test_images(32, 32, &[11, 17]);
     for dt in gpu_dtypes(dev) {
         let (mut planned, mut eager) = rollout_pair(&model, dev, dt, base, 821);
@@ -440,13 +396,12 @@ fn antithetic_omni_plan_changes_on_the_same_engine() {
             let start = planned.plan_replays();
             for a in disc_acts(&[1, 0, 2]) {
                 let (got, want) = (planned.step(&a).unwrap(), eager.step(&a).unwrap());
-                assert_close(&got.frame, &want.frame, tol, tol, "paired forecast");
-                assert_close(
-                    &got.future_pyramid.unwrap().f3,
-                    &want.future_pyramid.unwrap().f3,
+                pairs_close(
+                    &[
+                        (&got.frame, &want.frame, "paired forecast"),
+                        (&got.future_pyramid.unwrap().f3, &want.future_pyramid.unwrap().f3, "paired future"),
+                    ],
                     tol,
-                    tol,
-                    "paired future",
                 );
             }
             assert_eq!(planned.plan_replays(), start + 1, "{:?}", planned.plan_refusal());
@@ -458,7 +413,7 @@ fn check_temporal_pair(dev: Device, solver: OdeSolver) {
     let _guard = no_grad();
     let base = SampleConfig::new(solver, 1);
     let pair = base.with_antithetic_mean(true);
-    let model = make_calibrated_model(WorldActionConfig::Discrete { num_actions: 4 }, 1, 8, 403);
+    let model = make_calibrated_model(disc_act(4), 1, 8, 403);
     let mut td = TemporalDetectEngine::with_sample_config(
         clone_eval_on(&model, dev, DType::F32),
         pair,
@@ -467,7 +422,7 @@ fn check_temporal_pair(dev: Device, solver: OdeSolver) {
     )
     .unwrap();
     td.reset(&make_test_image(32, 32, 3), 18).unwrap();
-    let null = Tensor::from_vec(vec![4u32], [1]).unwrap().to_device(dev).unwrap();
+    let null = t_u32(&[4], [1]).to_device(dev).unwrap();
     for i in [5u8, 7, 11] {
         let s = td.rollout_state();
         let mut rng = Rng::seed(folo_data::mix_seed(&[s.seed, s.philox_counter - 1, 0x5445_4D50]));
@@ -478,13 +433,14 @@ fn check_temporal_pair(dev: Device, solver: OdeSolver) {
         };
         let paired = run(&pair);
         let expect = paired.future_pyramid.unwrap();
-        assert!(fp_max_diff(&expect, &run(&base).future_pyramid.unwrap()) > 1e-4);
-        assert!(fp_max_diff(s.last_future.as_ref().unwrap(), &expect) < 1e-4);
+        assert!(
+            fp_max_diff(&expect, &run(&base).future_pyramid.unwrap()) > 1e-4
+                && fp_max_diff(s.last_future.as_ref().unwrap(), &expect) < 1e-4
+        );
         td.detect_next(&make_test_image(32, 32, i), None).unwrap();
-        assert_close(
+        close(
             td.rollout_state().memory.as_ref().unwrap(),
             paired.memory.as_ref().unwrap(),
-            1e-5,
             1e-5,
             "carried null mem",
         );
@@ -495,14 +451,10 @@ fn check_temporal_pair(dev: Device, solver: OdeSolver) {
 }
 
 #[test]
-fn one_step_temporal_priors_use_both_trajectories() {
+fn one_step_temporal_priors_use_both_trajectories_cpu_and_gpu() {
     for solver in [OdeSolver::Euler, OdeSolver::Heun] {
         check_temporal_pair(Device::Cpu, solver);
     }
-}
-
-#[test]
-fn one_step_temporal_priors_replay_both_trajectories_on_gpu() {
     let _gpu_guard = gpu_plan_lock();
     if let Some(dev) = gpu() {
         check_temporal_pair(dev, OdeSolver::Euler);

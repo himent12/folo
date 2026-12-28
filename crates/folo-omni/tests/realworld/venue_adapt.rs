@@ -2,16 +2,9 @@
 //! `VenueColorCalibrator`, `VenueAdaptConfig`, `NormAffineSnapshot`, `VenueAdaptReport`,
 //! and `adapt_group_norm_affine`).
 
-use crate::common::*;
-use folo_core::{DType, Tensor, is_grad_enabled, no_grad, with_no_grad};
-use folo_data::Image;
-use folo_nn::Module;
-use folo_omni::{
-    NormAffineSnapshot, OmniModel, OmniModelConfig, OmniScale, VenueAdaptConfig, VenueAdaptReport,
-    VenueColorCalibrator, VenueColorProfile, adapt_group_norm_affine,
-};
+use crate::common::{prelude::*, *};
+use folo_core::{is_grad_enabled, with_no_grad};
 use folo_vision::model::HeadMode;
-use folo_vision::nms::{Detection, NmsConfig};
 
 fn adapt_cfg(steps: usize, batch: usize, lr: f32) -> VenueAdaptConfig {
     VenueAdaptConfig::default().with_steps(steps).with_batch_size(batch).with_lr(lr)
@@ -25,8 +18,8 @@ fn assert_adapt_report_improved(rep: &VenueAdaptReport, params: usize, frames: u
     assert_eq!((rep.params_adapted, rep.frames_used, rep.steps_completed), (params, frames, steps));
     assert!(
         rep.initial_entropy.is_finite()
-            && rep.final_entropy.is_finite()
             && rep.final_entropy < rep.initial_entropy
+            && rep.final_entropy.is_finite()
             && rep.mean_param_shift_l2.is_finite()
             && rep.mean_param_shift_l2 > 0.0
     );
@@ -36,27 +29,29 @@ fn assert_adapt_and_restore<M: OmniModel>(
     model: &mut M,
     frames: &[Image],
     cfg: &VenueAdaptConfig,
-    nms: &NmsConfig,
-    dets_before: &[Detection],
+    dets_check: Option<(&NmsConfig, &[Detection])>,
     label: &str,
-    mut after_adapt: impl FnMut(&M, &VenueAdaptReport),
+    mut after_adapt: impl FnMut(&M, &[(String, Vec<u32>)], &[(String, Vec<u32>)]),
 ) -> VenueAdaptReport {
     let snap = NormAffineSnapshot::capture(model, cfg.adapt_dynamics).unwrap();
     assert!(!snap.is_empty());
-    let before_bits = snapshot_param_bits(model.omni_model());
+    let before = snapshot_param_bits(model.omni_model());
     let rep = adapt_group_norm_affine(model, frames, cfg).unwrap();
     assert_adapt_report_improved(&rep, snap.len(), frames.len(), cfg.steps);
+    let after = snapshot_param_bits(model.omni_model());
     let changed = assert_only_matching_params_changed(
-        &before_bits,
-        &snapshot_param_bits(model.omni_model()),
+        &before,
+        &after,
         |n| is_target_gn_param(n, cfg.adapt_dynamics),
         label,
     );
     assert!(changed > 0);
-    after_adapt(model, &rep);
+    after_adapt(model, &before, &after);
     snap.restore(model).unwrap();
-    assert_eq!(snapshot_param_bits(model.omni_model()), before_bits);
-    assert_detections_bits_eq(&model.detect_image(&frames[0], nms, 0.0).unwrap(), dets_before, label);
+    assert_eq!(snapshot_param_bits(model.omni_model()), before);
+    if let Some((nms, dets_before)) = dets_check {
+        assert_detections_bits_eq(&model.detect_image(&frames[0], nms, 0.0).unwrap(), dets_before, label);
+    }
     rep
 }
 
@@ -162,17 +157,19 @@ fn photometric_profile_and_calibrator_identity_shift_flat_and_errors() {
     let expected_g = (f64::from(source_prof.mean[1]) * 255.0 + 0.5) as u8;
     assert!((i16::from(flat_out.pixel(0, 0)[1]) - i16::from(expected_g)).abs() <= 1);
 
-    assert!(VenueColorProfile::from_frames(&[]).is_err());
+    assert!(
+        VenueColorProfile::from_frames(&[]).is_err()
+            && VenueColorCalibrator::fit(source_prof, &[], 1.0, 2.0).is_err()
+    );
     for bad in [Image { width: 0, height: 8, data: vec![] }, Image { width: 4, height: 4, data: vec![0; 10] }]
     {
         assert!(VenueColorProfile::from_frames(&[bad]).is_err());
     }
-    assert!(VenueColorCalibrator::fit(source_prof, &[], 1.0, 2.0).is_err());
-    for bad_alpha in [0.0, -0.2, 1.01, f32::NAN, f32::INFINITY] {
-        assert!(VenueColorCalibrator::fit(source_prof, &source_frames, bad_alpha, 2.0).is_err());
+    for v in [0.0, -0.2, 1.01, f32::NAN, f32::INFINITY] {
+        assert!(VenueColorCalibrator::fit(source_prof, &source_frames, v, 2.0).is_err());
     }
-    for bad_gain in [0.99, 0.0, -1.0, f32::NAN, f32::INFINITY] {
-        assert!(VenueColorCalibrator::fit(source_prof, &source_frames, 1.0, bad_gain).is_err());
+    for v in [0.99, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(VenueColorCalibrator::fit(source_prof, &source_frames, 1.0, v).is_err());
     }
     for bad_prof in [
         VenueColorProfile { mean: [f32::NAN, 0.5, 0.5], std: [0.2; 3] },
@@ -189,10 +186,7 @@ fn venue_adapt_config_validation_and_serde() {
     def.validate().unwrap();
     assert_eq!(serde_json::from_str::<VenueAdaptConfig>("{}").unwrap(), def);
 
-    let custom = VenueAdaptConfig::default()
-        .with_steps(5)
-        .with_batch_size(2)
-        .with_lr(5e-3)
+    let custom = adapt_cfg(5, 2, 5e-3)
         .with_anchor_l2(0.02)
         .with_min_conf_margin(0.1)
         .with_max_grad_norm(2.0)
@@ -201,19 +195,21 @@ fn venue_adapt_config_validation_and_serde() {
     assert_json_omits_and_roundtrips(&custom, &[]);
 
     for s in [0, 33] {
-        assert!(VenueAdaptConfig::default().with_steps(s).validate().is_err());
-        assert!(VenueAdaptConfig::default().with_batch_size(s).validate().is_err());
+        assert!(
+            def.clone().with_steps(s).validate().is_err()
+                && def.clone().with_batch_size(s).validate().is_err()
+        );
     }
-    for v in [0.0, -1e-3, f32::NAN, f32::INFINITY] {
-        assert!(VenueAdaptConfig::default().with_lr(v).validate().is_err());
-        assert!(VenueAdaptConfig::default().with_max_grad_norm(v).validate().is_err());
-    }
-    for v in [-1e-4, f32::NAN, f32::INFINITY] {
-        assert!(VenueAdaptConfig::default().with_anchor_l2(v).validate().is_err());
-    }
-    for v in [-0.01, 0.5, 0.75, f32::NAN, f32::INFINITY] {
-        assert!(VenueAdaptConfig::default().with_min_conf_margin(v).validate().is_err());
-    }
+    check_bad_f32(
+        &def,
+        VenueAdaptConfig::validate,
+        &[
+            (|c, v| c.lr = v, &[0.0, -1e-3, f32::NAN, f32::INFINITY]),
+            (|c, v| c.max_grad_norm = v, &[0.0, -1e-3, f32::NAN, f32::INFINITY]),
+            (|c, v| c.anchor_l2 = v, &[-1e-4, f32::NAN, f32::INFINITY]),
+            (|c, v| c.min_conf_margin = v, &[-0.01, 0.5, 0.75, f32::NAN, f32::INFINITY]),
+        ],
+    );
 }
 
 #[test]
@@ -225,59 +221,58 @@ fn adapt_group_norm_affine_pixel_reduces_entropy_preserves_non_gn_and_restores_b
     assert!(!dets_before.is_empty());
 
     let snap = NormAffineSnapshot::capture(&model, false).unwrap();
-    assert_adapt_and_restore(
-        &mut model,
-        &frames,
-        &adapt_cfg(4, 3, 5e-3),
-        &nms,
-        &dets_before,
-        "pixel",
-        |m, _| {
-            assert!(!m.is_training());
-        },
-    );
+    let cfg = adapt_cfg(4, 3, 5e-3);
+    assert_adapt_and_restore(&mut model, &frames, &cfg, Some((&nms, &dets_before)), "pixel", |m, _, _| {
+        assert!(!m.is_training());
+    });
 
     let mut other = new_model(OmniModelConfig::new(OmniScale::Nano, [32, 32], 3, 2, disc_act(4)), 802);
     let other_before = snapshot_param_bits(&other);
-    assert!(snap.restore(&mut other).is_err());
-    assert_eq!(snapshot_param_bits(&other), other_before);
+    assert!(snap.restore(&mut other).is_err() && snapshot_param_bits(&other) == other_before);
+
+    // Broadcast view rejection before writing any tensor.
+    let mut mb = make_tiny_model(disc_act(4), 2, 0, false, 825);
+    let bsnap = NormAffineSnapshot::capture(&mb, false).unwrap();
+    let ch = mb.neck.td4_proj.norm.bias.as_ref().unwrap().dims()[0];
+    let stem_w = mb.encoder.stem_conv.as_ref().unwrap().norm.weight.as_ref().unwrap();
+    copy_no_grad(stem_w, &stem_w.add_scalar(0.25).unwrap());
+    mb.neck.td4_proj.norm.bias = Some(Tensor::full([1], 0.5).expand([ch]).unwrap());
+    let b_before = snapshot_param_bits(&mb);
+    assert!(bsnap.restore(&mut mb).is_err() && snapshot_param_bits(&mb) == b_before);
+
+    // LatentOmniModel adaptation keeps VAE frozen.
+    let mut latent = make_tiny_latent_model(909);
+    let lframes = test_frames(128, 128, 2);
+    let ldets = latent.detect_image(&lframes[0], &nms, 0.0).unwrap();
+    let vae_before = snapshot_param_bits(latent.vae());
+    assert_adapt_and_restore(
+        &mut latent,
+        &lframes,
+        &adapt_cfg(2, 2, 5e-3),
+        Some((&nms, &ldets)),
+        "latent",
+        |m, _, _| assert_eq!(snapshot_param_bits(m.vae()), vae_before),
+    );
 }
 
 #[test]
 fn adapt_group_norm_affine_active_margin_and_adapt_dynamics() {
     let mut model = make_tiny_model(disc_act(4), 2, 8, false, 811);
     boost_cls_bias(&model, -0.6);
-
     let frames = test_images(32, 32, &[10, 11, 12, 13]);
-    let snap_perc = NormAffineSnapshot::capture(&model, false).unwrap();
-    let snap_dyn = NormAffineSnapshot::capture(&model, true).unwrap();
-    assert!(snap_dyn.len() > snap_perc.len());
-    let before_bits = snapshot_param_bits(&model);
-
-    let cfg = VenueAdaptConfig::default()
-        .with_steps(3)
-        .with_batch_size(2)
-        .with_lr(5e-3)
-        .with_min_conf_margin(0.05)
-        .with_adapt_dynamics(true);
-    let report = adapt_group_norm_affine(&mut model, &frames, &cfg).unwrap();
     assert!(
-        report.params_adapted == snap_dyn.len()
-            && report.final_entropy < report.initial_entropy
-            && report.mean_param_shift_l2 > 0.0
+        NormAffineSnapshot::capture(&model, true).unwrap().len()
+            > NormAffineSnapshot::capture(&model, false).unwrap().len()
     );
-
-    let after_bits = snapshot_param_bits(&model);
-    assert_only_matching_params_changed(&before_bits, &after_bits, |n| is_target_gn_param(n, true), "dyn");
-    let dyn_changed = before_bits
-        .iter()
-        .zip(&after_bits)
-        .filter(|((n, b), (_, a))| is_target_gn_param(n, true) && n.starts_with("dynamics.") && b != a)
-        .count();
-    assert!(dyn_changed > 0);
-
-    snap_dyn.restore(&mut model).unwrap();
-    assert_eq!(snapshot_param_bits(&model), before_bits);
+    let cfg = adapt_cfg(3, 2, 5e-3).with_min_conf_margin(0.05).with_adapt_dynamics(true);
+    assert_adapt_and_restore(&mut model, &frames, &cfg, None, "dyn", |_, before, after| {
+        let dyn_changed = before
+            .iter()
+            .zip(after)
+            .filter(|((n, b), (_, a))| is_target_gn_param(n, true) && n.starts_with("dynamics.") && b != a)
+            .count();
+        assert!(dyn_changed > 0);
+    });
 }
 
 #[test]
@@ -311,12 +306,7 @@ fn adapt_group_norm_affine_transactional_rollback_on_invalid_input_inf_nan_and_s
 
     model.train();
     let valid_frames = test_images(32, 32, &[1, 2]);
-    let explode_cfg = VenueAdaptConfig::default()
-        .with_steps(2)
-        .with_batch_size(2)
-        .with_lr(1e38)
-        .with_max_grad_norm(1e38)
-        .with_anchor_l2(1.0);
+    let explode_cfg = adapt_cfg(2, 2, 1e38).with_max_grad_norm(1e38).with_anchor_l2(1.0);
     assert!(adapt_group_norm_affine(&mut model, &valid_frames, &explode_cfg).is_err());
     assert!(model.is_training() && snapshot_param_bits(&model) == before_bits);
     assert_grad_flags(&model, &expected_grad_flags, "post-mutation rollback");
@@ -332,22 +322,6 @@ fn adapt_group_norm_affine_transactional_rollback_on_invalid_input_inf_nan_and_s
         assert!(model.is_training() && snapshot_param_bits(&model) == before_bad);
         assert_grad_flags(&model, &expected_grad_flags, "poisoned bias");
     }
-}
-
-#[test]
-fn restore_rejects_broadcast_view_before_writing_any_tensor() {
-    let mut model = make_tiny_model(disc_act(4), 2, 0, false, 825);
-    let snap = NormAffineSnapshot::capture(&model, false).unwrap();
-    let channels = model.neck.td4_proj.norm.bias.as_ref().unwrap().dims()[0];
-    {
-        let _ng = no_grad();
-        let stem_w = model.encoder.stem_conv.as_ref().unwrap().norm.weight.as_ref().unwrap();
-        stem_w.add_scalar(0.25).and_then(|v| stem_w.copy_from(&v)).unwrap();
-    }
-    model.neck.td4_proj.norm.bias = Some(Tensor::full([1], 0.5).expand([channels]).unwrap());
-    let before_bits = snapshot_param_bits(&model);
-    assert!(snap.restore(&mut model).is_err());
-    assert_eq!(snapshot_param_bits(&model), before_bits);
 }
 
 #[test]
@@ -373,48 +347,14 @@ fn adapt_works_inside_no_grad_o2o_and_reports_batch_size_invariant_entropy() {
         Image::new(32, 32, [255, 255, 255]),
         make_test_image(32, 32, 7),
     ];
-    let r_b1 = adapt_group_norm_affine(
-        &mut m1,
-        &mixed_frames,
-        &VenueAdaptConfig::default().with_steps(1).with_batch_size(1).with_min_conf_margin(0.25),
-    )
-    .unwrap();
-    let r_b2 = adapt_group_norm_affine(
-        &mut m2,
-        &mixed_frames,
-        &VenueAdaptConfig::default().with_steps(1).with_batch_size(2).with_min_conf_margin(0.25),
-    )
-    .unwrap();
+    let c_bm = VenueAdaptConfig::default().with_steps(1).with_min_conf_margin(0.25);
+    let r_b1 = adapt_group_norm_affine(&mut m1, &mixed_frames, &c_bm.clone().with_batch_size(1)).unwrap();
+    let r_b2 = adapt_group_norm_affine(&mut m2, &mixed_frames, &c_bm.with_batch_size(2)).unwrap();
     assert!((r_b1.initial_entropy - r_b2.initial_entropy).abs() < 1e-5);
 
     let mut o2o_model = new_model(tiny_disc_cfg([32, 32], 3, 2, 4).with_o2o_head(true), 829);
     o2o_model.detect_head.set_head_mode(HeadMode::O2o).unwrap();
-    let o2o_snap = NormAffineSnapshot::capture(&o2o_model, false).unwrap();
-    let o2o_before = snapshot_param_bits(&o2o_model);
-    let o2o_rep = adapt_group_norm_affine(&mut o2o_model, &frames, &cfg).unwrap();
-    assert!(o2o_rep.final_entropy < o2o_rep.initial_entropy && o2o_rep.mean_param_shift_l2 > 0.0);
-    o2o_snap.restore(&mut o2o_model).unwrap();
-    assert_eq!(snapshot_param_bits(&o2o_model), o2o_before);
-}
-
-#[test]
-fn adapt_group_norm_affine_latent_omni_model_keeps_vae_frozen() {
-    let mut latent = make_tiny_latent_model(909);
-    let frames = test_frames(128, 128, 2);
-    let nms = adapt_nms();
-    let dets_before = latent.detect_image(&frames[0], &nms, 0.0).unwrap();
-    let vae_before = snapshot_param_bits(latent.vae());
-    assert_adapt_and_restore(
-        &mut latent,
-        &frames,
-        &adapt_cfg(2, 2, 5e-3),
-        &nms,
-        &dets_before,
-        "latent",
-        |m, _| {
-            assert_eq!(snapshot_param_bits(m.vae()), vae_before);
-        },
-    );
+    assert_adapt_and_restore(&mut o2o_model, &frames, &cfg, None, "o2o", |_, _, _| {});
 }
 
 #[test]
@@ -427,22 +367,22 @@ fn adapt_group_norm_affine_gpu_reduces_entropy_invalidates_plans_and_supports_f1
     let frames: Vec<Image> = test_frames(32, 32, 4).iter().map(make_shifted_warm_dark_image).collect();
     let nms = adapt_nms();
     let dets_before = gpu_model.detect_image(&frames[0], &nms, 0.0).unwrap();
-    assert_detections_bits_eq(
-        &gpu_model.detect_image(&frames[0], &nms, 0.0).unwrap(),
-        &dets_before,
-        "gpu warm plan",
-    );
+    assert_detections_bits_eq(&gpu_model.detect_image(&frames[0], &nms, 0.0).unwrap(), &dets_before, "warm");
 
     let cfg = adapt_cfg(3, 2, 5e-3);
     let cpu_rep = adapt_group_norm_affine(&mut cpu_model, &frames, &cfg).unwrap();
-    let gpu_rep =
-        assert_adapt_and_restore(&mut gpu_model, &frames, &cfg, &nms, &dets_before, "gpu", |m, _| {
-            let dets_adapted = m.detect_image(&frames[0], &nms, 0.0).unwrap();
-            assert_ne!(
-                dets_adapted.iter().map(|d| d.score.to_bits()).collect::<Vec<_>>(),
-                dets_before.iter().map(|d| d.score.to_bits()).collect::<Vec<_>>()
-            );
-        });
+    let gpu_rep = assert_adapt_and_restore(
+        &mut gpu_model,
+        &frames,
+        &cfg,
+        Some((&nms, &dets_before)),
+        "gpu",
+        |m, _, _| {
+            let dets_a = m.detect_image(&frames[0], &nms, 0.0).unwrap();
+            let scores = |ds: &[Detection]| ds.iter().map(|d| d.score.to_bits()).collect::<Vec<_>>();
+            assert_ne!(scores(&dets_a), scores(&dets_before));
+        },
+    );
     assert!(
         (gpu_rep.initial_entropy - cpu_rep.initial_entropy).abs() < 1e-3
             && (gpu_rep.final_entropy - cpu_rep.final_entropy).abs() < 1e-3
@@ -450,11 +390,6 @@ fn adapt_group_norm_affine_gpu_reduces_entropy_invalidates_plans_and_supports_f1
 
     if gpu_supports_f16(dev) {
         let mut f16_model = clone_eval_on(&cpu_model, dev, DType::F16);
-        let f16_snap = NormAffineSnapshot::capture(&f16_model, false).unwrap();
-        let f16_before = snapshot_param_bits(&f16_model);
-        let f16_rep = adapt_group_norm_affine(&mut f16_model, &frames, &adapt_cfg(4, 2, 5e-3)).unwrap();
-        assert_adapt_report_improved(&f16_rep, f16_snap.len(), frames.len(), 4);
-        f16_snap.restore(&mut f16_model).unwrap();
-        assert_eq!(snapshot_param_bits(&f16_model), f16_before);
+        assert_adapt_and_restore(&mut f16_model, &frames, &adapt_cfg(4, 2, 5e-3), None, "f16", |_, _, _| {});
     }
 }

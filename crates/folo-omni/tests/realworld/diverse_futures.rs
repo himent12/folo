@@ -1,19 +1,9 @@
 //! Integration tests for variance-reduced diverse multi-future flow sampling
 //! (`folo_omni::engine::diverse_rollout`).
 
-use crate::common::*;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
-use folo_data::Image;
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_vision::nms::NmsConfig;
-use folo_world::{OdeSolver, SampleConfig, WorldVae, WorldVaeConfig};
+use folo_world::{WorldVae, WorldVaeConfig};
 
-use folo_omni::{
-    DiverseFutureConfig, DiverseFutureResult, DiverseNoiseStrategy, LatentOmniModel, OmniModel,
-    OmniModelConfig, OmniScale, Result as OmniResult, sample_diverse_futures, sample_diverse_noise,
-};
+use crate::common::{prelude::*, *};
 
 fn noise_on(
     [k, c, h, w]: [usize; 4],
@@ -40,7 +30,7 @@ fn run_df<M: OmniModel>(
     cfg: &DiverseFutureConfig,
     sc: &SampleConfig,
     nms: &NmsConfig,
-) -> OmniResult<DiverseFutureResult> {
+) -> folo_omni::Result<DiverseFutureResult> {
     sample_diverse_futures(model, frames, acts, cfg, sc, nms, 0.5)
 }
 
@@ -73,75 +63,57 @@ fn row_cosine(vals: &[f32], i: usize, j: usize, d: usize) -> f64 {
 }
 
 #[test]
-fn antithetic_noise_invariants_even_and_odd_k() {
+fn diverse_noise_invariants_antithetic_orthogonal_and_combined() {
     let (c, h, w, d) = (3, 4, 4, 48);
-    let k_even = 8;
-    let z = cpu_noise([k_even, c, h, w], DiverseNoiseStrategy::Antithetic, 101);
-    assert_eq!(z.dims(), [k_even, c, h, w]);
+    let z = cpu_noise([8, c, h, w], DiverseNoiseStrategy::Antithetic, 101);
+    assert_eq!(z.dims(), [8, c, h, w]);
     let vals = to_cpu_f32(&z);
     assert!(vals.iter().all(|v| v.is_finite()));
-    assert_antithetic_pairs(&vals, k_even / 2, d);
-    assert_zero_mean(&vals, k_even, d);
-
+    assert_antithetic_pairs(&vals, 4, d);
+    assert_zero_mean(&vals, 8, d);
     let big_vals = to_cpu_f32(&cpu_noise([64, 4, 16, 16], DiverseNoiseStrategy::Antithetic, 202));
     let var = big_vals.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / big_vals.len() as f64;
     assert!((var - 1.0).abs() < 0.05);
-
     let odd_vals = to_cpu_f32(&cpu_noise([5, c, h, w], DiverseNoiseStrategy::Antithetic, 303));
-    assert!(odd_vals.iter().all(|v| v.is_finite()));
+    assert!(odd_vals.iter().all(|v| v.is_finite()) && row_norm(&odd_vals, 4, d) > 0.5);
     assert_antithetic_pairs(&odd_vals, 2, d);
-    assert!(row_norm(&odd_vals, 4, d) > 0.5);
-}
 
-#[test]
-fn orthogonal_noise_invariants_radial_preservation_and_block_partitioning() {
-    let (k, c, h, w, d) = (8, 2, 4, 4, 32);
-    let ind_vals = to_cpu_f32(&cpu_noise([k, c, h, w], DiverseNoiseStrategy::Independent, 404));
-    let ort_vals = to_cpu_f32(&cpu_noise([k, c, h, w], DiverseNoiseStrategy::Orthogonal, 404));
+    let (ind_vals, ort_vals) = (
+        to_cpu_f32(&cpu_noise([8, 2, 4, 4], DiverseNoiseStrategy::Independent, 404)),
+        to_cpu_f32(&cpu_noise([8, 2, 4, 4], DiverseNoiseStrategy::Orthogonal, 404)),
+    );
     assert!(ort_vals.iter().all(|v| v.is_finite()));
-
-    for i in 0..k {
-        assert!((row_norm(&ort_vals, i, d) - row_norm(&ind_vals, i, d)).abs() < 1e-4);
-        for j in (i + 1)..k {
-            assert!(row_cosine(&ort_vals, i, j, d).abs() < 1e-5);
+    for i in 0..8 {
+        assert!((row_norm(&ort_vals, i, 32) - row_norm(&ind_vals, i, 32)).abs() < 1e-4);
+        for j in (i + 1)..8 {
+            assert!(row_cosine(&ort_vals, i, j, 32).abs() < 1e-5);
         }
     }
-
     let blk_vals = to_cpu_f32(&cpu_noise([10, 1, 2, 2], DiverseNoiseStrategy::Orthogonal, 505));
     assert!(blk_vals.iter().all(|v| v.is_finite()));
-    for (start, end) in [(0usize, 4usize), (4, 8), (8, 10)] {
-        for i in start..end {
-            for j in (i + 1)..end {
+    for (s, e) in [(0usize, 4usize), (4, 8), (8, 10)] {
+        for i in s..e {
+            for j in (i + 1)..e {
                 assert!(row_cosine(&blk_vals, i, j, 4).abs() < 1e-5);
             }
         }
     }
     assert_all_finite(&cpu_noise([4, 1, 1, 1], DiverseNoiseStrategy::Orthogonal, 606), "D=1");
-}
 
-#[test]
-fn antithetic_orthogonal_invariants_and_determinism() {
-    let (k, c, h, w, d) = (8, 3, 4, 4, 48);
-    let z1 = cpu_noise([k, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 707);
-    let z2 = cpu_noise([k, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 707);
-    assert_bits_eq(&z1, &z2, "AntitheticOrthogonal determinism");
+    let z1 = cpu_noise([8, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 707);
+    assert_bits_eq(&z1, &cpu_noise([8, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 707), "AO det");
     let v1 = to_cpu_f32(&z1);
-    assert_zero_mean(&v1, k, d);
-    let check_ao_cos = |vals: &[f32], n: usize, paired_lim: usize| {
+    assert_zero_mean(&v1, 8, d);
+    let check_ao = |vs: &[f32], n: usize, lim: usize| {
         for i in 0..n {
             for j in (i + 1)..n {
-                let cos = row_cosine(vals, i, j, d);
-                assert!(if i / 2 == j / 2 && j < paired_lim {
-                    (cos + 1.0).abs() < 1e-5
-                } else {
-                    cos.abs() < 1e-5
-                });
+                let cos = row_cosine(vs, i, j, d);
+                assert!(if i / 2 == j / 2 && j < lim { (cos + 1.0).abs() < 1e-5 } else { cos.abs() < 1e-5 });
             }
         }
     };
-    check_ao_cos(&v1, k, k);
-    let vo = to_cpu_f32(&cpu_noise([5, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 808));
-    check_ao_cos(&vo, 5, 4);
+    check_ao(&v1, 8, 8);
+    check_ao(&to_cpu_f32(&cpu_noise([5, c, h, w], DiverseNoiseStrategy::AntitheticOrthogonal, 808)), 5, 4);
 }
 
 #[test]
@@ -197,20 +169,16 @@ fn diverse_futures_end_to_end_discrete_passive_conditioned_and_frames() {
     let nms = nms_conf(0.05);
 
     let cfg_ind = df_cfg(4, 2, DiverseNoiseStrategy::Independent, 42).with_decode_frames(false);
+    let run = |acts: Option<&[Action]>, cfg: &DiverseFutureConfig, sc: &SampleConfig| {
+        run_df(&model, &frames, acts, cfg, sc, &nms)
+    };
     for strategy in [DiverseNoiseStrategy::Antithetic, DiverseNoiseStrategy::AntitheticOrthogonal] {
         assert!(
-            run_df(
-                &model,
-                &frames,
-                None,
-                &cfg_ind.clone().with_strategy(strategy),
-                &sample_cfg.with_antithetic_mean(true),
-                &nms
-            )
-            .is_err()
+            run(None, &cfg_ind.clone().with_strategy(strategy), &sample_cfg.with_antithetic_mean(true))
+                .is_err()
         );
     }
-    let res_ind = run_df(&model, &frames, None, &cfg_ind, &sample_cfg, &nms).unwrap();
+    let res_ind = run(None, &cfg_ind, &sample_cfg).unwrap();
     assert_eq!(res_ind.strategy, DiverseNoiseStrategy::Independent);
     assert!(
         res_ind.branch_detections.len() == 4
@@ -233,15 +201,7 @@ fn diverse_futures_end_to_end_discrete_passive_conditioned_and_frames() {
             && res_ind.metrics.box_centroid_dispersion >= 0.0
     );
 
-    let res_ort = run_df(
-        &model,
-        &frames,
-        None,
-        &cfg_ind.with_strategy(DiverseNoiseStrategy::Orthogonal),
-        &sample_cfg,
-        &nms,
-    )
-    .unwrap();
+    let res_ort = run(None, &cfg_ind.with_strategy(DiverseNoiseStrategy::Orthogonal), &sample_cfg).unwrap();
     assert!(
         res_ort.metrics.mean_noise_abs_cosine < 1e-5
             && res_ort.metrics.mean_noise_abs_cosine < res_ind.metrics.mean_noise_abs_cosine
@@ -249,8 +209,8 @@ fn diverse_futures_end_to_end_discrete_passive_conditioned_and_frames() {
 
     let acts = disc_acts(&[1, 3]);
     let cfg_ao = df_cfg(4, 2, DiverseNoiseStrategy::AntitheticOrthogonal, 99).with_decode_frames(true);
-    let res_a = run_df(&model, &frames, Some(&acts), &cfg_ao, &sample_cfg, &nms).unwrap();
-    let res_b = run_df(&model, &frames, Some(&acts), &cfg_ao, &sample_cfg, &nms).unwrap();
+    let (res_a, res_b) =
+        (run(Some(&acts), &cfg_ao, &sample_cfg).unwrap(), run(Some(&acts), &cfg_ao, &sample_cfg).unwrap());
     assert_eq!(
         (&res_a.metrics, &res_a.branch_detections, &res_a.branch_rewards, &res_a.branch_done_probs),
         (&res_b.metrics, &res_b.branch_detections, &res_b.branch_rewards, &res_b.branch_done_probs)
@@ -265,14 +225,13 @@ fn diverse_futures_end_to_end_discrete_passive_conditioned_and_frames() {
 }
 
 #[test]
-fn diverse_futures_continuous_stateless_and_single_branch() {
+fn diverse_futures_continuous_stateless_single_branch_and_latent() {
     let model = make_tiny_model(cont_act(2), 2, 0, false, 1202);
     let frames = [make_test_image(32, 32, 5)];
     let acts = [Action::Continuous(vec![0.4, -0.3]), Action::Continuous(vec![-0.2, 0.6])];
     let sample_cfg = SampleConfig::new(OdeSolver::Midpoint, 1);
     let nms = nms_conf(0.05);
     let cfg = df_cfg(4, 2, DiverseNoiseStrategy::Antithetic, 17);
-
     for opt_acts in [None, Some(&acts[..])] {
         let res = run_df(&model, &frames, opt_acts, &cfg, &sample_cfg, &nms).unwrap();
         assert!(
@@ -282,32 +241,33 @@ fn diverse_futures_continuous_stateless_and_single_branch() {
         );
     }
 
-    let no_rd_model = new_perturbed_model(
+    let no_rd = new_perturbed_model(
         OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 1, cont_act(2))
             .with_reward_done(false)
             .with_memory_channels(0),
         1303,
     );
-    no_rd_model.eval();
-    let cfg_k1 = df_cfg(1, 1, DiverseNoiseStrategy::AntitheticOrthogonal, 3);
-    let r1 = run_df(&no_rd_model, &frames, None, &cfg_k1, &sample_cfg, &nms).unwrap();
+    no_rd.eval();
+    let r1 = run_df(
+        &no_rd,
+        &frames,
+        None,
+        &df_cfg(1, 1, DiverseNoiseStrategy::AntitheticOrthogonal, 3),
+        &sample_cfg,
+        &nms,
+    )
+    .unwrap();
     assert!(r1.branch_rewards.is_none() && r1.branch_done_probs.is_none());
     assert_eq!(
         (r1.metrics.mean_pairwise_l2, r1.metrics.mean_noise_abs_cosine, r1.metrics.box_centroid_dispersion),
         (0.0, 0.0, 0.0)
     );
-}
 
-#[test]
-fn diverse_futures_latent_omni_model_with_world_vae() {
     let latent = make_tiny_latent_model(1404);
-    let frames = test_images(128, 128, &[2, 4]);
-    let acts = disc_acts(&[0, 2]);
-    let sample_cfg = SampleConfig::new(OdeSolver::Heun, 1);
-    let nms = nms_conf(0.05);
-
+    let (lframes, lacts, lsc) =
+        (test_images(128, 128, &[2, 4]), disc_acts(&[0, 2]), SampleConfig::new(OdeSolver::Heun, 1));
     let cfg_no_img = df_cfg(4, 2, DiverseNoiseStrategy::Orthogonal, 77).with_decode_frames(false);
-    let res_no = run_df(&latent, &frames, Some(&acts), &cfg_no_img, &sample_cfg, &nms).unwrap();
+    let res_no = run_df(&latent, &lframes, Some(&lacts), &cfg_no_img, &lsc, &nms).unwrap();
     assert!(
         res_no.branch_frames.is_none()
             && res_no.branch_detections.len() == 4
@@ -315,10 +275,8 @@ fn diverse_futures_latent_omni_model_with_world_vae() {
             && res_no.metrics.mean_pairwise_l2.is_finite()
             && res_no.metrics.mean_pairwise_l2 > 0.0
     );
-
     let res_img =
-        run_df(&latent, &frames, Some(&acts), &cfg_no_img.with_decode_frames(true), &sample_cfg, &nms)
-            .unwrap();
+        run_df(&latent, &lframes, Some(&lacts), &cfg_no_img.with_decode_frames(true), &lsc, &nms).unwrap();
     let bf = res_img.branch_frames.as_ref().unwrap();
     assert!(bf.len() == 4 && bf.iter().all(|br| br.len() == 2 && (br[1].width, br[1].height) == (128, 128)));
     assert_eq!(res_no.metrics, res_img.metrics);
@@ -331,13 +289,13 @@ fn diverse_futures_rejects_invalid_configs_and_inputs() {
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1);
     let nms = NmsConfig::default();
 
-    for cfg in [
+    for bad in [
         DiverseFutureConfig::default().with_num_futures(0),
         DiverseFutureConfig::default().with_num_futures(65),
         DiverseFutureConfig::default().with_horizon(0),
         DiverseFutureConfig::default().with_horizon(65),
     ] {
-        assert!(cfg.validate().is_err() && run_df(&model, &frames, None, &cfg, &sample_cfg, &nms).is_err());
+        assert!(bad.validate().is_err() && run_df(&model, &frames, None, &bad, &sample_cfg, &nms).is_err());
     }
     let valid_cfg = DiverseFutureConfig::default().with_num_futures(2).with_horizon(2);
     assert!(run_df(&model, &[], None, &valid_cfg, &sample_cfg, &nms).is_err());
@@ -371,9 +329,10 @@ fn diverse_futures_gpu_parity() {
     let cfg = df_cfg(4, 2, DiverseNoiseStrategy::Orthogonal, 55).with_decode_frames(true);
 
     let r_cpu = run_df(&cpu_model, &frames, Some(&acts), &cfg, &sample_cfg, &nms).unwrap();
-    let r_gpu =
-        run_df(&clone_eval_on(&cpu_model, gdev, DType::F32), &frames, Some(&acts), &cfg, &sample_cfg, &nms)
-            .unwrap();
+    let run_gpu = |dt| {
+        run_df(&clone_eval_on(&cpu_model, gdev, dt), &frames, Some(&acts), &cfg, &sample_cfg, &nms).unwrap()
+    };
+    let r_gpu = run_gpu(DType::F32);
     assert_eq!(r_cpu.metrics.mean_noise_abs_cosine, r_gpu.metrics.mean_noise_abs_cosine);
     assert!((r_cpu.metrics.mean_pairwise_l2 - r_gpu.metrics.mean_pairwise_l2).abs() < 1e-2);
     for (rc, rg) in r_cpu.branch_rewards.as_ref().unwrap().iter().zip(r_gpu.branch_rewards.as_ref().unwrap())
@@ -382,9 +341,7 @@ fn diverse_futures_gpu_parity() {
     }
     assert_eq!(r_gpu.branch_frames.as_ref().unwrap().len(), 4);
 
-    let r_f16 =
-        run_df(&clone_eval_on(&cpu_model, gdev, DType::F16), &frames, Some(&acts), &cfg, &sample_cfg, &nms)
-            .unwrap();
+    let r_f16 = run_gpu(DType::F16);
     assert!(r_f16.metrics.mean_pairwise_l2.is_finite() && r_f16.metrics.mean_pairwise_l2 > 0.0);
     assert_eq!((r_f16.branch_detections.len(), r_f16.branch_frames.as_ref().unwrap().len()), (4, 4));
 }
@@ -407,20 +364,16 @@ fn diverse_futures_nonfinite_raw_frame_passive_cfg_bypass_nms_and_edge_cases() {
     let sc_plain = SampleConfig::new(OdeSolver::Euler, 2);
     let sc_cfg = SampleConfig { cfg_scale: 2.5, cfg_rescale: 0.7, ..sc_plain };
     let nms = nms_conf(0.05);
-    let r_plain = run_df(&model, &frames, None, &cfg, &sc_plain, &nms).unwrap();
-    let r_cfg = run_df(&model, &frames, None, &cfg, &sc_cfg, &nms).unwrap();
+    let run = |acts: Option<&[Action]>, sc: &SampleConfig, n: &NmsConfig| {
+        run_df(&model, &frames, acts, &cfg, sc, n)
+    };
+    let (r_plain, r_cfg) = (run(None, &sc_plain, &nms).unwrap(), run(None, &sc_cfg, &nms).unwrap());
     assert_eq!(
         (&r_plain.metrics, &r_plain.branch_detections, &r_plain.branch_rewards),
         (&r_cfg.metrics, &r_cfg.branch_detections, &r_cfg.branch_rewards)
     );
     let acts = disc_acts(&[1, 2]);
-    assert!(
-        run_df(&model, &frames, Some(&acts), &cfg, &sc_cfg, &nms)
-            .unwrap()
-            .metrics
-            .mean_pairwise_l2
-            .is_finite()
-    );
+    assert!(run(Some(&acts), &sc_cfg, &nms).unwrap().metrics.mean_pairwise_l2.is_finite());
 
     for bad_nms in [
         NmsConfig { conf: f32::NAN, ..NmsConfig::default() },
@@ -428,7 +381,7 @@ fn diverse_futures_nonfinite_raw_frame_passive_cfg_bypass_nms_and_edge_cases() {
         NmsConfig { fusion_iou: -0.1, ..NmsConfig::default() },
         NmsConfig::default().with_per_class_conf([(0u32, f32::NAN)].into_iter().collect()),
     ] {
-        assert!(run_df(&model, &frames, None, &cfg, &sc_plain, &bad_nms).is_err());
+        assert!(run(None, &sc_plain, &bad_nms).is_err());
     }
 
     let raw_lat = new_model(tiny_disc_cfg([128, 128], 2, 2, 4).with_latent(4, 4), 1810);
@@ -453,9 +406,8 @@ fn diverse_futures_nonfinite_raw_frame_passive_cfg_bypass_nms_and_edge_cases() {
     vae.eval();
     let lmodel = perturbed_model(tiny_disc_cfg([128, 128], 2, 2, 4).with_latent(4, 4), &mut vrng);
     lmodel.eval();
-    let wrapped = LatentOmniModel::new(lmodel, vae).unwrap();
     let lres = run_df(
-        &wrapped,
+        &LatentOmniModel::new(lmodel, vae).unwrap(),
         &test_images(128, 128, &[1, 2]),
         Some(&acts),
         &cfg.with_decode_frames(true),
@@ -463,6 +415,9 @@ fn diverse_futures_nonfinite_raw_frame_passive_cfg_bypass_nms_and_edge_cases() {
         &nms,
     )
     .unwrap();
-    assert!(lres.metrics.mean_pairwise_l2.is_finite() && lres.metrics.mean_pairwise_l2 > 0.0);
-    assert_eq!(lres.branch_frames.as_ref().unwrap().len(), 4);
+    assert!(
+        lres.metrics.mean_pairwise_l2.is_finite()
+            && lres.metrics.mean_pairwise_l2 > 0.0
+            && lres.branch_frames.as_ref().unwrap().len() == 4
+    );
 }

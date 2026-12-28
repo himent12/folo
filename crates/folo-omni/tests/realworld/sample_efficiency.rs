@@ -3,24 +3,14 @@
 //! `OmniAdaptScope` bitwise freezing & bit-exact checkpoint resume.
 
 use std::path::Path;
-use std::sync::Arc;
 
-use crate::common::*;
-use folo_api::OmniTrainMode;
-use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
+use crate::common::{prelude::*, *};
 use folo_data::world::{WorldImportConfig, import_frames_passive, open_world};
-use folo_data::{Image, ImageFormat, write_image};
-use folo_nn::Module;
+use folo_data::{ImageFormat, write_image};
 use folo_nn::io::ModelConfig;
-use folo_omni::{
-    OmniAdaptScope, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer, PseudoLabelConfig,
-    PseudoLabelTeacher, filter_temporal_boxes, pseudo_label_world_dataset, transfer_from_world_or_vision,
-};
-use folo_test_support::TestDir;
 use folo_vision::model::FoloModel;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
-use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldOptimizerChoice};
+use folo_world::WorldOptimizerChoice;
 
 fn write_synthetic_frame(path: &Path, phase: u8) {
     let mut img = Image::new(32, 32, [20, 30, 40]);
@@ -30,13 +20,7 @@ fn write_synthetic_frame(path: &Path, phase: u8) {
 }
 
 fn joint_training(epochs: u32, seed: u64) -> OmniTrainConfig {
-    OmniTrainConfig {
-        lr0: 3e-4,
-        weight_decay: 1e-2,
-        self_forcing_prob: 0.2,
-        sample: SampleConfig::new(OdeSolver::Euler, 1),
-        ..joint_cfg(epochs, 2, seed)
-    }
+    set_fields!(joint_cfg(epochs, 2, seed); lr0 = 3e-4, weight_decay = 1e-2, self_forcing_prob = 0.2, sample = SampleConfig::new(OdeSolver::Euler, 1))
 }
 
 #[test]
@@ -75,15 +59,10 @@ fn pseudo_label_v2_omni_temporal_filter_and_joint_smoke() {
     v2.set_imgsz(64);
     let b = v2.head.levels[0].cls_branch.out.bias.as_ref().unwrap();
     copy_no_grad(b, &Tensor::full(b.dims(), 0.8));
-    let pl_cfg = PseudoLabelConfig {
-        conf_threshold: 0.35,
-        iou_threshold: 0.55,
-        max_boxes_per_frame: 4,
-        min_box_area_frac: 0.0,
-        temporal_iou_confirm: 0.0,
-        temporal_window: 1,
-        device: Device::Cpu,
-    };
+    let pl_cfg = set_fields!(PseudoLabelConfig::default();
+        conf_threshold = 0.35, iou_threshold = 0.55, max_boxes_per_frame = 4,
+        min_box_area_frac = 0.0, temporal_iou_confirm = 0.0, temporal_window = 1, device = Device::Cpu,
+    );
     let rep_v2 =
         pseudo_label_world_dataset(ds_dir.path(), PseudoLabelTeacher::Vision(v2.into()), &pl_cfg).unwrap();
     assert_eq!(
@@ -113,14 +92,7 @@ fn pseudo_label_v2_omni_temporal_filter_and_joint_smoke() {
     let rep_omni = pseudo_label_world_dataset(
         omni_ds_dir.path(),
         PseudoLabelTeacher::Omni(Box::new(teacher_omni)),
-        &PseudoLabelConfig {
-            conf_threshold: 0.35,
-            iou_threshold: 0.55,
-            max_boxes_per_frame: 4,
-            temporal_iou_confirm: 0.1,
-            temporal_window: 1,
-            ..Default::default()
-        },
+        &set_fields!(PseudoLabelConfig::default(); conf_threshold = 0.35, iou_threshold = 0.55, max_boxes_per_frame = 4, temporal_iou_confirm = 0.1, temporal_window = 1),
     )
     .unwrap();
     assert_eq!(
@@ -160,17 +132,15 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
         assert_eq!(tensor_bits_map(&tiny)[forbidden], tiny_before[forbidden]);
     }
 
-    let v2_cfg = FoloV2Config::new("n", 4).unwrap().with_iou_head(true).with_spd_stem(false);
-    let v2_u = FoloV2Model::with_rng(v2_cfg, &mut Rng::seed(804)).unwrap();
+    let v2_cfg = |nc| FoloV2Config::new("n", nc).unwrap().with_iou_head(true).with_spd_stem(false);
+    let v2_u = FoloV2Model::with_rng(v2_cfg(4), &mut Rng::seed(804)).unwrap();
     perturb_bn_and_gamma(&v2_u, 805);
     let v2_f = v2_u.fused_eval_clone().unwrap();
     let (v2_up, v2_fp) = (dir.path().join("v2_u.folo"), dir.path().join("v2_f.folo"));
     v2_u.save(&v2_up).unwrap();
     v2_f.save(&v2_fp).unwrap();
 
-    let nano_cfg =
-        OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 2, WorldActionConfig::Discrete { num_actions: 4 })
-            .with_iou_head(true);
+    let nano_cfg = OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 2, disc_act(4)).with_iou_head(true);
     let (o_u, o_f) = (new_model(nano_cfg.clone(), 806), new_model(nano_cfg.clone(), 806));
     let nano_before = tensor_bits_map(&o_u);
     let (rep_u, rep_f) = (
@@ -206,9 +176,9 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
         assert!(rep_u.loaded_names.iter().any(|n| n == expected), "missing `{expected}`");
     }
 
-    for name in &rep_u.loaded_names {
-        assert!(max_abs_diff(&tensor_f32(&o_u, name), &tensor_f32(&o_f, name)) < 1e-4);
-    }
+    assert!(
+        rep_u.loaded_names.iter().all(|n| max_abs_diff(&tensor_f32(&o_u, n), &tensor_f32(&o_f, n)) < 1e-4)
+    );
     assert!(
         max_abs_diff(
             &tensor_f32(&v2_f, "head.cls.p3.out.bias"),
@@ -226,35 +196,27 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
     }
 
     {
-        let _ng = no_grad();
-        let bn_shifted = FoloV2Model::with_rng(
-            FoloV2Config::new("n", 4).unwrap().with_iou_head(true).with_spd_stem(false),
-            &mut Rng::seed(807),
-        )
-        .unwrap();
+        let bn_shifted = FoloV2Model::with_rng(v2_cfg(4), &mut Rng::seed(807)).unwrap();
         for (name, val) in [
             ("backbone.down5.bn.running_mean", 2.0f32),
             ("backbone.down5.bn.running_var", 0.04),
             ("backbone.down5.bn.bias", 0.0),
         ] {
             let t = bn_shifted.named_tensors().into_iter().find(|nt| nt.name == name).unwrap().tensor;
-            t.copy_from(&Tensor::from_vec(vec![val; t.numel()], t.dims()).unwrap()).unwrap();
+            copy_no_grad(&t, &Tensor::full(t.dims(), val));
         }
         let shifted_p = dir.path().join("v2_bn_shifted.folo");
         bn_shifted.save(&shifted_p).unwrap();
         let o_s = new_model(nano_cfg, 808);
-        let _ = transfer_from_world_or_vision(&o_s, &shifted_p).unwrap();
+        transfer_from_world_or_vision(&o_s, &shifted_p).unwrap();
+        let _ng = no_grad();
         let p5 =
             o_s.encoder.forward(&Tensor::randn([1, 3, 64, 64], 0.5, 0.5, &mut Rng::seed(809))).unwrap().p5;
         assert!(to_cpu_f32(&p5).into_iter().fold(f32::NEG_INFINITY, f32::max) > 0.25);
     }
 
     let v2_named_p = dir.path().join("v2_named.folo");
-    let v2_named = FoloV2Model::with_rng(
-        FoloV2Config::new("n", 2).unwrap().with_iou_head(true).with_spd_stem(false),
-        &mut Rng::seed(810),
-    )
-    .unwrap();
+    let v2_named = FoloV2Model::with_rng(v2_cfg(2), &mut Rng::seed(810)).unwrap();
     let v2_named_meta = folo_nn::io::Metadata::new(
         folo_nn::io::FileKind::Weights,
         v2_named.config().to_model_config().unwrap(),
@@ -295,10 +257,7 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
         .with_object_prior(true)
         .with_predictive_fusion(true);
 
-    let nano = new_model(
-        OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 2, WorldActionConfig::Discrete { num_actions: 9 }),
-        902,
-    );
+    let nano = new_model(OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 2, disc_act(9)), 902);
     let (peft_n, total_n) = nano.named_parameters().into_iter().fold((0usize, 0usize), |(p, t), (n, x)| {
         (
             p + if OmniAdaptScope::DynamicsNormAndBridges.trains_param(&n) { x.numel() } else { 0 },
@@ -351,21 +310,11 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
     assert_eq!(tensor_bits_map(&resumed.into_model()), ref_bits);
 
     let no_prior_cfg = tiny_disc_cfg([32, 32], 4, 2, 9).with_object_prior(false);
-    let mut bad_ws = OmniTrainConfig {
-        mode: OmniTrainMode::WorldSelfSupervised,
-        adapt_scope: OmniAdaptScope::BridgesAndHeadOnly,
-        ..OmniTrainConfig::default()
-    };
-    bad_ws.objective.future_feat_weight = 0.0;
-    assert!(bad_ws.validate(&no_prior_cfg).is_err());
-    assert!(
-        OmniTrainConfig {
-            mode: OmniTrainMode::Joint,
-            adapt_scope: OmniAdaptScope::DynamicsAndBridgesOnly,
-            aux_vision_every: 1,
-            ..OmniTrainConfig::default()
-        }
-        .validate(&no_prior_cfg)
-        .is_err()
+    check_bad_cases(
+        [
+            set_fields!(OmniTrainConfig::default(); mode = OmniTrainMode::WorldSelfSupervised, adapt_scope = OmniAdaptScope::BridgesAndHeadOnly, objective.future_feat_weight = 0.0),
+            set_fields!(OmniTrainConfig::default(); mode = OmniTrainMode::Joint, adapt_scope = OmniAdaptScope::DynamicsAndBridgesOnly, aux_vision_every = 1),
+        ],
+        |c| c.validate(&no_prior_cfg),
     );
 }

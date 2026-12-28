@@ -1,15 +1,7 @@
 //! Tests for `OmniRolloutEngine`, `TemporalDetectEngine`, `prev_n3` provenance,
 //! `detect_head.has_iou_head` live toggle, GPU `ForwardPlans` replays, and `step_unconditioned`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad, with_autocast};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::NmsConfig;
-use folo_world::{OdeSolver, RolloutEngine, SampleConfig, TimeSchedule, WorldActionConfig};
-
-use folo_omni::{FoloOmniModel, FuturePyramid, OmniRolloutEngine, TemporalDetectEngine};
+use folo_world::{RolloutEngine, TimeSchedule};
 
 use super::*;
 
@@ -18,10 +10,10 @@ fn gpu_rollout_replays_color_feedback_and_keeps_the_raw_endpoint() {
     let Some(dev) = gpu() else { return };
     let _lock = gpu_plan_lock();
     let _guard = no_grad();
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 476);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 476);
     let base = SampleConfig::new(OdeSolver::Euler, 1);
-    let mut engine = OmniRolloutEngine::new(clone_eval_on(&model, dev, DType::F32), base, 329).unwrap();
-    engine.reset_frames(&test_images(32, 32, &[19, 20]), Some(329)).unwrap();
+    let mut engine =
+        rollout_reset(clone_eval_on(&model, dev, DType::F32), &test_images(32, 32, &[19, 20]), 1, false, 329);
     let mut changed = false;
     for (i, cfg) in [base, base.with_color_feedback(true), base.with_motion_feedback(true)]
         .into_iter()
@@ -29,18 +21,12 @@ fn gpu_rollout_replays_color_feedback_and_keeps_the_raw_endpoint() {
         .take(13)
         .enumerate()
     {
-        let prev = engine.state().context.to_device(folo_core::Device::Cpu).unwrap();
+        let prev = engine.state().context.to_device(Device::Cpu).unwrap();
         let step = engine.step_with_config(&Action::Discrete((i % 4) as u32), &cfg).unwrap();
-        let raw = step.raw_latent.to_device(folo_core::Device::Cpu).unwrap();
+        let raw = step.raw_latent.to_device(Device::Cpu).unwrap();
         let expected = cfg.finish_frame(raw.clone(), &prev, true).unwrap().0;
         assert_close(&step.frame, &expected, 2e-6, 0., "omni RGB feedback");
-        assert_close(
-            &engine.state().context.narrow(1, 3, 3).unwrap(),
-            &expected,
-            2e-6,
-            0.,
-            "omni next context",
-        );
+        assert_close(&engine.state().context.narrow(1, 3, 3).unwrap(), &expected, 2e-6, 0., "omni next ctx");
         changed |= cfg.uses_rgb_feedback() && tensor_max_abs(&expected, &raw.clamp(-1., 1.).unwrap()) > 1e-5;
     }
     assert!(changed && engine.plan_replays() >= 6, "{:?}", engine.plan_refusal());
@@ -84,8 +70,10 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
         for act in &actions {
             let (sw, so) = (w_eng.step(act).unwrap(), o_eng.step(act).unwrap());
             assert_eq!(so.step, sw.step);
-            assert_close(&so.frame, &sw.frame, 1e-5, 1e-5, "frame");
-            assert_close(&so.raw_latent, &sw.raw_latent, 1e-5, 1e-5, "raw_latent");
+            pairs_close(
+                &[(&so.frame, &sw.frame, "frame"), (&so.raw_latent, &sw.raw_latent, "raw_latent")],
+                1e-5,
+            );
             assert!(
                 (so.reward().unwrap().unwrap() - sw.reward().unwrap().unwrap()).abs() < 1e-5
                     && (so.done_prob().unwrap().unwrap() - sw.done_prob().unwrap().unwrap()).abs() < 1e-5
@@ -96,13 +84,7 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
         }
     }
 
-    let mut eng = rollout_reset(
-        make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, true, 202),
-        &frames,
-        2,
-        false,
-        99,
-    );
+    let mut eng = rollout_reset(make_tiny_model(disc_act(4), 2, 8, true, 202), &frames, 2, false, 99);
     let s1 = eng.step(&Action::Discrete(1)).unwrap();
     let nms = nms_conf(0.01);
     assert!(
@@ -125,17 +107,16 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
             "restore f3",
         );
     }
-
-    let (mut b_ctx, mut b_dt, mut b_mem, mut b_fp) = (snap.clone(), snap.clone(), snap.clone(), snap.clone());
-    b_ctx.context = Tensor::zeros([1, 3, 32, 32]);
-    b_dt.context = snap.context.to_dtype(DType::F16).unwrap();
-    b_mem.memory = None;
     let fp = snap.last_future.as_ref().unwrap();
-    b_fp.last_future =
-        Some(FuturePyramid { f3: Tensor::zeros([1, 1, 4, 4]), f4: fp.f4.clone(), f5: fp.f5.clone() });
-    for bad in [&b_ctx, &b_dt, &b_mem, &b_fp] {
-        assert!(eng.restore_state(bad).is_err());
-    }
+    check_bad_cases(
+        [
+            set_fields!(snap.clone(); context = Tensor::zeros([1, 3, 32, 32])),
+            set_fields!(snap.clone(); context = snap.context.to_dtype(DType::F16).unwrap()),
+            set_fields!(snap.clone(); memory = None),
+            set_fields!(snap.clone(); last_future = Some(FuturePyramid { f3: Tensor::zeros([1, 1, 4, 4]), f4: fp.f4.clone(), f5: fp.f5.clone() })),
+        ],
+        |bad| eng.restore_state(bad),
+    );
 
     let mut lat_eng = rollout_eng(make_tiny_latent_model(205), 1, false, 17);
     assert!(
@@ -159,19 +140,20 @@ fn omni_rollout_parity_fork_restore_validation_and_latent() {
 
 #[test]
 fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
-    let model_a = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, true, 303);
+    let model_a = make_tiny_model(disc_act(4), 2, 8, true, 303);
     with_named_params(&model_a, |name, p| {
         if name.contains("detect_head.") && name.ends_with(".out.bias") && p.dims() == [3] {
-            p.copy_from(&Tensor::from_slice(&[0.6f32, 0.4, 0.2], [3]).unwrap()).unwrap();
+            p.copy_from(&t_f32(&[0.6, 0.4, 0.2], [3])).unwrap();
         }
     });
     let nms = nms_conf(0.2);
-    let mut eng_f = td_eng(model_a.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA);
-    let mut eng_u = td_eng(model_a.clone_weights().unwrap(), &nms, DEFAULT_IOU_FUSION_ALPHA)
-        .with_predictive_fusion(false);
-    let mut eng_t = td_eng(model_a, &nms, DEFAULT_IOU_FUSION_ALPHA);
-    let [f0, f1, f2] =
-        [make_test_image(32, 32, 10), make_test_image(32, 32, 20), make_test_image(32, 32, 30)];
+    let mk_a = |m: FoloOmniModel| td_eng(m, &nms, DEFAULT_IOU_FUSION_ALPHA);
+    let (mut eng_f, mut eng_u, mut eng_t) = (
+        mk_a(model_a.clone_weights().unwrap()),
+        mk_a(model_a.clone_weights().unwrap()).with_predictive_fusion(false),
+        mk_a(model_a),
+    );
+    let [f0, f1, f2] = [10, 20, 30].map(|s| make_test_image(32, 32, s));
     assert!(eng_f.detect_next(&f0, None).is_err() && eng_f.anticipate(&[Action::Discrete(0)]).is_err());
 
     let (o0, o0_u, o0_t) =
@@ -186,10 +168,11 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
     assert_eq!(o0.detections, eng_f.model().detect_image(&f0, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap());
     assert!(o0.detections == o0_u.detections && o0.detections == o0_t.detections);
 
+    let act1 = Some(&Action::Discrete(1));
     let (o1, o1_u, o1_t) = (
-        eng_f.detect_next(&f1, Some(&Action::Discrete(1))).unwrap(),
-        eng_u.detect_next(&f1, Some(&Action::Discrete(1))).unwrap(),
-        eng_t.detect_next(&f1, Some(&Action::Discrete(1))).unwrap(),
+        eng_f.detect_next(&f1, act1).unwrap(),
+        eng_u.detect_next(&f1, act1).unwrap(),
+        eng_t.detect_next(&f1, act1).unwrap(),
     );
     assert!(
         o1.used_prior
@@ -228,13 +211,7 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
     );
 
     for ctx_len in [1usize, 2] {
-        let m = make_tiny_model(
-            WorldActionConfig::Discrete { num_actions: 4 },
-            ctx_len,
-            8,
-            false,
-            350 + ctx_len as u64,
-        );
+        let m = make_tiny_model(disc_act(4), ctx_len, 8, false, 350 + ctx_len as u64);
         let mut rng = Rng::seed(360 + ctx_len as u64);
         with_named_params(&m, |name, p| {
             if name.contains("cond_embed.") && name.ends_with(".weight") {
@@ -251,15 +228,17 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
             let _ = e.reset(&f0, 77).unwrap();
         }
         let h0 = ea.rollout_state().memory.as_ref().unwrap();
-        assert_close(h0, &Tensor::zeros_like(h0).unwrap(), 0.0, 0.0, "h0=0");
+        close(h0, &Tensor::zeros_like(h0).unwrap(), 0.0, "h0=0");
         let _ = (
             ea.detect_next(&f1, Some(&Action::Discrete(1))).unwrap(),
             eb.detect_next(&f1, Some(&Action::Discrete(3))).unwrap(),
             en.detect_next(&f1, None).unwrap(),
         );
         let h1_a = ea.rollout_state().memory.as_ref().unwrap();
-        assert!(tensor_max_abs(h1_a, eb.rollout_state().memory.as_ref().unwrap()) > 1e-4);
-        assert!(tensor_max_abs(h1_a, en.rollout_state().memory.as_ref().unwrap()) > 1e-4);
+        assert!(
+            tensor_max_abs(h1_a, eb.rollout_state().memory.as_ref().unwrap()) > 1e-4
+                && tensor_max_abs(h1_a, en.rollout_state().memory.as_ref().unwrap()) > 1e-4
+        );
 
         let mut ref_r =
             OmniRolloutEngine::new(m, TemporalDetectEngine::<FoloOmniModel>::default_sample_config(), 77)
@@ -267,7 +246,7 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
         ref_r.reset_frames(std::slice::from_ref(&f0), Some(77)).unwrap();
         let _ = ref_r.step(&Action::Discrete(1)).unwrap();
         let h1_ref = ref_r.state().memory.as_ref().unwrap().clone();
-        assert_close(h1_a, &h1_ref, 1e-5, 1e-5, "causal h1");
+        close(h1_a, &h1_ref, 1e-5, "causal h1");
         let fc1 = ea.anticipate(&[Action::Discrete(2)]).unwrap();
         let mut st = ea.rollout_state().clone();
         st.memory = Some(h1_ref);
@@ -280,7 +259,7 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
         assert!((fc1[0].reward.unwrap() - rs.reward().unwrap().unwrap()).abs() < 1e-5);
     }
 
-    let m_rb = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 380);
+    let m_rb = make_tiny_model(disc_act(4), 2, 8, false, 380);
     let nms_rb = nms_conf(0.1);
     let mut er = td_eng(m_rb.clone_weights().unwrap(), &nms_rb, DEFAULT_IOU_FUSION_ALPHA);
     let mut et = td_eng(m_rb.clone_weights().unwrap(), &nms_rb, DEFAULT_IOU_FUSION_ALPHA);
@@ -289,13 +268,13 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
     let set_done_bias = |m: &FoloOmniModel, vals: [f32; 2]| -> [f32; 2] {
         let p = find_param(m, "dynamics.reward_done_head.done_out.bias");
         let old = p.to_vec::<f32>().unwrap();
-        copy_no_grad(&p, &Tensor::from_slice(&vals, [2]).unwrap());
+        copy_no_grad(&p, &t_f32(&vals, [2]));
         [old[0], old[1]]
     };
     let saved_bias = set_done_bias(er.model(), [f32::NAN, 0.0]);
     assert!(er.detect_next(&f1, Some(&Action::Discrete(2))).is_err() && er.reset(&f2, 999).is_err());
     assert_eq!((er.rollout_state().seed, er.rollout_state().step), (55, saved_state.step));
-    assert_close(&er.rollout_state().context, &saved_state.context, 0.0, 0.0, "rb ctx");
+    close(&er.rollout_state().context, &saved_state.context, 0.0, "rb ctx");
     set_done_bias(er.model(), saved_bias);
     assert!(er.detect_next(&make_test_image(16, 16, 4), Some(&Action::Discrete(2))).is_err());
     let (r1, t1) = (
@@ -307,15 +286,15 @@ fn temporal_detect_stream_fusion_causal_memory_and_rollback() {
     let mut re = rollout_reset(m_rb, &[f0, f1], 1, false, 13);
     let mut st = re.step(&Action::Discrete(0)).unwrap();
     for bad in [[f32::NAN, 0.0], [0.0, f32::INFINITY]] {
-        st.done_logits = Some(Tensor::from_slice(&bad, [1, 2]).unwrap());
+        st.done_logits = Some(t_f32(&bad, [1, 2]));
         assert!(st.done().is_err());
     }
 }
 
 #[test]
 fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
-    let m_a = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 710);
-    let m_b = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 711);
+    let (m_a, m_b) =
+        (make_tiny_model(disc_act(4), 2, 0, false, 710), make_tiny_model(disc_act(4), 2, 0, false, 711));
     let mut rng = Rng::seed(712);
     let (ctx_orig, ctx_alt) = (
         Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
@@ -325,10 +304,9 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     let full = m_a.extract_perception_context(&ctx_orig).unwrap();
     let prev_n3 =
         m_a.neck.forward(&m_a.encoder.forward(&ctx_orig.narrow(1, 0, 3).unwrap()).unwrap()).unwrap().n3;
-    assert_close(
+    close(
         &m_a.extract_perception_context_with_prev_n3(&ctx_orig, Some(&prev_n3)).unwrap().delta_n3,
         &full.delta_n3,
-        1e-5,
         1e-5,
         "prev_n3 delta_n3",
     );
@@ -343,49 +321,32 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     let mut eng_a = mk_ro(&m_a, None);
     let step_fresh_a = mk_ro(&m_a, Some(&ctx_alt)).step(&Action::Discrete(2)).unwrap();
 
-    eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
-    let mut mut_snap = eng_a.fork_state();
-    mut_snap.context = ctx_alt.clone();
-    eng_a.restore_state(&mut_snap).unwrap();
-    assert_close(
-        &eng_a.step(&Action::Discrete(2)).unwrap().frame,
-        &step_fresh_a.frame,
-        1e-6,
-        1e-6,
-        "replaced ctx",
-    );
-
-    eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
-    let ip_snap = eng_a.fork_state();
-    copy_no_grad(&ip_snap.context, &ctx_alt);
-    eng_a.restore_state(&ip_snap).unwrap();
-    assert_close(
-        &eng_a.step(&Action::Discrete(2)).unwrap().frame,
-        &step_fresh_a.frame,
-        1e-6,
-        1e-6,
-        "inplace ctx",
-    );
+    let mut check_ctx = |mutate: bool, tag: &str| {
+        eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
+        let mut snap = eng_a.fork_state();
+        if mutate {
+            snap.context = ctx_alt.clone();
+        } else {
+            copy_no_grad(&snap.context, &ctx_alt);
+        }
+        eng_a.restore_state(&snap).unwrap();
+        close(&eng_a.step(&Action::Discrete(2)).unwrap().frame, &step_fresh_a.frame, 1e-6, tag);
+    };
+    check_ctx(true, "replaced ctx");
+    check_ctx(false, "inplace ctx");
 
     eng_a.reset_tensor(ctx_orig.clone(), Some(19)).unwrap();
     let snap_a = eng_a.fork_state();
     let mut eng_b = mk_ro(&m_b, None);
     eng_b.restore_state(&snap_a).unwrap();
     let step_bf = mk_ro(&m_b, Some(&ctx_orig)).step(&Action::Discrete(1)).unwrap();
-    assert_close(
-        &eng_b.step(&Action::Discrete(1)).unwrap().frame,
-        &step_bf.frame,
-        1e-6,
-        1e-6,
-        "cross-engine",
-    );
+    close(&eng_b.step(&Action::Discrete(1)).unwrap().frame, &step_bf.frame, 1e-6, "cross-engine");
 
     let mut bat_b = batched_eng(m_b, 2, 1, true, 19);
     bat_b.reset_from_rollout_state(&snap_a).unwrap();
-    assert_close(
+    close(
         &bat_b.step_batch(&disc_acts(&[1, 1])).unwrap().frames.unwrap().narrow(0, 0, 1).unwrap(),
         &step_bf.frame,
-        1e-6,
         1e-6,
         "cross-engine bat",
     );
@@ -394,7 +355,7 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     with_autocast(true, || e_ac.reset_tensor(ctx_orig.clone(), Some(19))).unwrap();
     let (s_ac, s_no) = (e_ac.step(&Action::Discrete(3)).unwrap(), e_no.step(&Action::Discrete(3)).unwrap());
     assert_eq!(s_ac.frame.dtype(), DType::F32);
-    assert_close(&s_ac.frame, &s_no.frame, 0.0, 0.0, "autocast reset");
+    close(&s_ac.frame, &s_no.frame, 0.0, "autocast reset");
 
     let np_m = new_model(tiny_disc_cfg([32, 32], 3, 2, 4).with_object_prior(false), 715);
     let mut td_np = td_eng(np_m, &NmsConfig::default(), DEFAULT_IOU_FUSION_ALPHA);
@@ -442,7 +403,7 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     );
     assert_eq!(g_iou.vision_plan_replays(), 2);
 
-    let cpu_rm = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 405);
+    let cpu_rm = make_tiny_model(disc_act(4), 2, 8, false, 405);
     let rcfg = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.5);
     let (mut c_eng, mut g_eng) = (
         OmniRolloutEngine::new(cpu_rm.clone_weights().unwrap(), rcfg, 555).unwrap(),
@@ -453,12 +414,11 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
     g_eng.reset_frames(&rframes, Some(555)).unwrap();
     for a in disc_acts(&[0, 2, 1, 3]) {
         let (sc, sg) = (c_eng.step(&a).unwrap(), g_eng.step(&a).unwrap());
-        assert_pairs_close(
+        pairs_close(
             &[
                 (&sg.frame, &sc.frame, "gpu rollout frame"),
                 (&sg.future_pyramid.as_ref().unwrap().f3, &sc.future_pyramid.as_ref().unwrap().f3, "gpu f3"),
             ],
-            6e-3,
             6e-3,
         );
         assert!((sg.reward().unwrap().unwrap() - sc.reward().unwrap().unwrap()).abs() < 2e-2);
@@ -471,14 +431,8 @@ fn prev_n3_provenance_iou_head_toggle_and_gpu_rollout_replays() {
 #[test]
 fn omni_rollout_step_unconditioned_modes_cfg_and_memory() {
     let (frames2, frames1) = (test_images(32, 32, &[3, 4]), [make_test_image(32, 32, 3)]);
-    for (idx, (act_cfg, ctx_len)) in [
-        (WorldActionConfig::Discrete { num_actions: 4 }, 1usize),
-        (WorldActionConfig::Discrete { num_actions: 4 }, 2),
-        (WorldActionConfig::Continuous { dim: 2 }, 1),
-        (WorldActionConfig::Continuous { dim: 2 }, 2),
-    ]
-    .into_iter()
-    .enumerate()
+    for (idx, (act_cfg, ctx_len)) in
+        [(disc_act(4), 1usize), (disc_act(4), 2), (cont_act(2), 1), (cont_act(2), 2)].into_iter().enumerate()
     {
         let model = make_tiny_model(act_cfg.clone(), ctx_len, 8, true, 900 + idx as u64);
         let cfg_base = SampleConfig::new(OdeSolver::Euler, 2);
@@ -490,7 +444,7 @@ fn omni_rollout_step_unconditioned_modes_cfg_and_memory() {
         eng_b.reset_frames(f_slice, Some(42)).unwrap();
 
         let (sa, sb) = (eng_a.step_unconditioned().unwrap(), eng_b.step_unconditioned().unwrap());
-        assert_close(&sa.frame, &sb.frame, 0.0, 0.0, "uncond cfg invariance");
+        close(&sa.frame, &sb.frame, 0.0, "uncond cfg invariance");
         assert!(sa.future_pyramid.is_some() && eng_a.state().memory.is_some());
         assert!(
             eng_a.step_unconditioned_with_config(&SampleConfig { cfg_scale: f32::NAN, ..cfg_base }).is_err()

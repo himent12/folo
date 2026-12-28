@@ -14,10 +14,7 @@ use std::collections::VecDeque;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{
-    Result, builder_setters, check_ge1, check_nonneg_f32, check_pos_f32, check_prob_f32,
-    check_unit_open_lo_f32, ensure_omni,
-};
+use crate::error::{Result, builder_setters, check_fields, check_unit_open_lo_f32, ensure_omni};
 
 /// Maximum supported rolling stationary history length (`stationary_window`).
 pub const MAX_STATIONARY_WINDOW: usize = 1_024;
@@ -223,32 +220,19 @@ impl TemporalConfidenceConfig {
     /// Validate all configuration invariants (even when `enabled == false`).
     pub fn validate(&self) -> Result<()> {
         const CTX: &str = "TemporalConfidenceConfig";
-        for (name, v) in [
-            ("prior_decay", self.prior_decay),
-            ("gap_radius_frac", self.gap_radius_frac),
-            ("min_assoc_conf", self.min_assoc_conf),
-            ("spawn_conf", self.spawn_conf),
-            ("miss_decay", self.miss_decay),
-            ("velocity_damping", self.velocity_damping),
-            ("strong_confirm_score", self.strong_confirm_score),
-            ("stationary_record_conf", self.stationary_record_conf),
-        ] {
-            check_prob_f32(CTX, name, v)?;
-        }
-        for (name, v) in [
-            ("continuity_gain", self.continuity_gain),
-            ("assoc_cost_score_weight", self.assoc_cost_score_weight),
-            ("miss_penalty", self.miss_penalty),
-            ("tentative_penalty", self.tentative_penalty),
-            ("stationary_penalty_per_repeat", self.stationary_penalty_per_repeat),
-            ("stationary_penalty_cap", self.stationary_penalty_cap),
-        ] {
-            check_nonneg_f32(CTX, name, v)?;
-        }
-        for (name, v) in [("base_radius_frac", self.base_radius_frac), ("velocity_ema", self.velocity_ema)] {
-            check_unit_open_lo_f32(CTX, name, v)?;
-        }
-        check_pos_f32(CTX, "obs_weight", self.obs_weight)?;
+        check_fields!(
+            self, CTX,
+            prob: [
+                prior_decay, gap_radius_frac, min_assoc_conf, spawn_conf, miss_decay,
+                velocity_damping, strong_confirm_score, stationary_record_conf,
+            ],
+            nonneg: [
+                continuity_gain, assoc_cost_score_weight, miss_penalty, tentative_penalty,
+                stationary_penalty_per_repeat, stationary_penalty_cap,
+            ],
+            unit_open_lo: [base_radius_frac, velocity_ema],
+            pos: [obs_weight],
+        );
         ensure_omni!(
             self.min_confirm_hits >= 1,
             "{CTX}: min_confirm_hits must be >= 1, got {}",
@@ -279,7 +263,7 @@ impl TemporalConfidenceConfig {
             "{CTX}: log_odds_clamp must be finite and in (0.0, {MAX_LOG_ODDS_CLAMP}], got {}",
             self.log_odds_clamp
         );
-        check_ge1(CTX, "max_tracks", self.max_tracks)?;
+        check_fields!(self, CTX, ge1: [max_tracks]);
         Ok(())
     }
 }

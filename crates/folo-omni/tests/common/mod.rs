@@ -2,15 +2,44 @@
 //! `folo-omni` integration tests.
 #![allow(dead_code, unused_imports)]
 
-pub mod asserts;
-pub mod engines;
-pub mod models;
-pub mod train;
+mod asserts;
+mod engines;
+mod models;
+mod train;
 
 pub use asserts::*;
 pub use engines::*;
 pub use models::*;
 pub use train::*;
+
+/// Re-exports of ubiquitous external and `folo_omni` types used across integration test modules.
+pub mod prelude {
+    pub use std::sync::Arc;
+
+    pub use folo_api::{OmniAxis, OmniPlanObjective, OmniTrainMode};
+    pub use folo_core::rng::Rng;
+    pub use folo_core::{DType, Device, Tensor, autocast, no_grad, with_autocast};
+    pub use folo_data::Image;
+    pub use folo_data::world::{Action, ActionSpace, DoneFlag, FrameBox, WorldDataset};
+    pub use folo_nn::Module;
+    pub use folo_omni::*;
+    pub use folo_test_support::TestDir;
+    pub use folo_vision::boxes::Xyxy;
+    pub use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+    pub use folo_vision::nms::{Detection, NmsConfig};
+    pub use folo_world::{OdeSolver, SampleConfig, WorldActionConfig};
+}
+
+/// Mutate selected fields on `$base` concisely (avoids vertical multi-line struct-update bloat).
+#[allow(unused_macros)]
+macro_rules! set_fields {
+    ($base:expr; $($($field:ident).+ = $val:expr),+ $(,)?) => {{
+        let mut _v = std::convert::identity($base);
+        $(_v.$($field).+ = $val;)+
+        _v
+    }};
+}
+pub(crate) use set_fields;
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -24,36 +53,33 @@ pub fn gpu_plan_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn gpu() -> Option<Device> {
-    let ctx = match folo_gpu::GpuContext::shared() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU test, no adapter: {e}");
-            return None;
-        }
-    };
+fn usable_gpu(res: folo_gpu::Result<folo_gpu::GpuContext>) -> Option<folo_gpu::GpuContext> {
+    let ctx = res.map_err(|e| eprintln!("note: skipping GPU test, no adapter: {e}")).ok()?;
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
         return None;
     }
+    Some(ctx)
+}
+
+pub fn gpu() -> Option<Device> {
+    usable_gpu(folo_gpu::GpuContext::shared())?;
     folo_gpu::init().ok()
 }
 
 pub fn private_gpu(ord: usize) -> Option<(Device, folo_gpu::GpuContext)> {
-    let ctx = match folo_gpu::GpuContext::with_options(&folo_gpu::GpuOptions::from_env()) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("note: skipping GPU test, no adapter: {e}");
-            return None;
-        }
-    };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        eprintln!("note: skipping GPU test on software adapter {}", ctx.summary().name);
-        return None;
-    }
+    let ctx = usable_gpu(folo_gpu::GpuContext::with_options(&folo_gpu::GpuOptions::from_env()))?;
     let dev = Device::Gpu(ord);
     folo_gpu::register(ctx.clone(), dev).ok()?;
     Some((dev, ctx))
+}
+
+pub fn to_dev_eval<M: Module>(mut m: M, dev: Device) -> M {
+    if !dev.is_cpu() {
+        m.to_device(dev).unwrap();
+    }
+    m.eval();
+    m
 }
 
 pub fn gpu_supports_f16(dev: Device) -> bool {
@@ -93,4 +119,51 @@ pub fn copy_no_grad(dst: &Tensor, src: &Tensor) {
 #[track_caller]
 pub fn assert_err_invalid<T>(res: folo_omni::Result<T>) {
     assert!(matches!(res, Err(folo_omni::OmniError::Invalid(_))));
+}
+
+#[track_caller]
+pub fn t_f32<S: Into<folo_core::Shape>>(vals: &[f32], shape: S) -> Tensor {
+    Tensor::from_slice(vals, shape).unwrap()
+}
+
+#[track_caller]
+pub fn t_u32<S: Into<folo_core::Shape>>(vals: &[u32], shape: S) -> Tensor {
+    Tensor::from_slice(vals, shape).unwrap()
+}
+
+#[track_caller]
+pub fn close(a: &Tensor, b: &Tensor, tol: f32, label: &str) {
+    assert_close(a, b, tol, tol, label);
+}
+
+#[track_caller]
+pub fn pairs_close(pairs: &[(&Tensor, &Tensor, &str)], tol: f32) {
+    assert_pairs_close(pairs, tol, tol);
+}
+
+pub type F32Setter<C> = fn(&mut C, f32);
+
+#[track_caller]
+pub fn check_bad_f32<C: Clone, T>(
+    base: &C,
+    mut validate: impl FnMut(&C) -> folo_omni::Result<T>,
+    cases: &[(F32Setter<C>, &[f32])],
+) {
+    for &(set, vals) in cases {
+        for &v in vals {
+            let mut c = base.clone();
+            set(&mut c, v);
+            assert!(validate(&c).is_err(), "expected validation error for value {v}");
+        }
+    }
+}
+
+#[track_caller]
+pub fn check_bad_cases<C, T>(
+    cases: impl IntoIterator<Item = C>,
+    mut validate: impl FnMut(&C) -> folo_omni::Result<T>,
+) {
+    for (i, c) in cases.into_iter().enumerate() {
+        assert!(validate(&c).is_err(), "invalid config case #{i} should fail");
+    }
 }

@@ -2,18 +2,8 @@
 //! `broadcast_root` perception sharing & live context mutation guards, `TemporalDetectEngine`,
 //! F16 `PredictiveFusionGate`, zero stride error handling, and `Nano` `B=16` `BatchedOmniRolloutEngine`.
 
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_vision::nms::{NmsConfig, NmsKind};
-use folo_world::{OdeSolver, SampleConfig, WorldVae, WorldVaeConfig};
-
-use folo_omni::{
-    FoloOmniModel, LatentOmniModel, OmniModel, OmniModelConfig, OmniScale, TemporalDetectEngine,
-    sample_next_frame_omni,
-};
+use folo_vision::nms::NmsKind;
+use folo_world::{WorldVae, WorldVaeConfig};
 
 use super::*;
 
@@ -61,20 +51,14 @@ fn reflex_runner_class_cutoffs_and_quality_boundaries_gpu() {
         for level in &m.detect_head.levels {
             let (cls, iou) = (&level.cls_branch.out, level.box_branch.iou_out.as_ref().unwrap());
             folo_nn::init::constant_(&cls.weight, 0.0).unwrap();
-            let logits = if kind.is_soft() { vec![f32::NAN, 0.0, -5.0] } else { vec![0.0, 0.0, -5.0] };
+            let logits = if kind.is_soft() { [f32::NAN, 0.0, -5.0] } else { [0.0, 0.0, -5.0] };
             let bias = cls.bias.as_ref().unwrap();
-            bias.copy_from(&Tensor::from_vec(logits, bias.dims()).unwrap()).unwrap();
+            bias.copy_from(&t_f32(&logits, bias.dims())).unwrap();
             folo_nn::init::constant_(&iou.weight, 0.0).unwrap();
             folo_nn::init::constant_(iou.bias.as_ref().unwrap(), iou_bias).unwrap();
         }
         m.to_device(dev).unwrap();
-        let nms = NmsConfig {
-            conf: 0.7,
-            per_class_conf: Some([(class, cutoff)].into()),
-            nms_kind: kind,
-            conf_inclusive: inclusive,
-            ..Default::default()
-        };
+        let nms = set_fields!(NmsConfig::default(); conf = 0.7, per_class_conf = Some([(class, cutoff)].into()), nms_kind = kind, conf_inclusive = inclusive);
         let (mut pl, mut rf) = reflex_pair(&nms, alpha);
         let exp = rf.step(&m, None, &frame).unwrap();
         assert!(
@@ -108,7 +92,7 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
     let root = eb.fork_state();
     er.reset_tensor(root.context.clone(), Some(77)).unwrap();
     let (s0b, s0r) = (eb.step_batch(&acts0).unwrap(), er.step_batch(&acts0).unwrap());
-    assert_pairs_close(
+    pairs_close(
         &[
             (s0b.frames.as_ref().unwrap(), s0r.frames.as_ref().unwrap(), "bcast s0"),
             (s0b.reward_tensor.as_ref().unwrap(), s0r.reward_tensor.as_ref().unwrap(), "bcast rew"),
@@ -119,13 +103,11 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
             ),
         ],
         1e-5,
-        1e-5,
     );
     eb.restore_state(&root).unwrap();
-    assert_close(
+    close(
         eb.step_batch(&acts0).unwrap().frames.as_ref().unwrap(),
         s0r.frames.as_ref().unwrap(),
-        1e-5,
         1e-5,
         "bcast restored",
     );
@@ -147,12 +129,11 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
                 e.select_branches(&[0, 1, 2, 3]).unwrap();
             }
             let s = e.step_batch(&acts0).unwrap();
-            assert_pairs_close(
+            pairs_close(
                 &[
                     (s.frames.as_ref().unwrap(), s_ref.frames.as_ref().unwrap(), "tamper frame"),
                     (s.reward_tensor.as_ref().unwrap(), s_ref.reward_tensor.as_ref().unwrap(), "tamper rew"),
                 ],
-                tol,
                 tol,
             );
         }
@@ -161,10 +142,9 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
         r_live.reset_frames(&frames, Some(77)).unwrap();
         copy_no_grad(&r_live.fork_state().context, &alt1);
         r_ref.reset_tensor(alt1, Some(77)).unwrap();
-        assert_close(
+        close(
             &r_live.step(&Action::Discrete(2)).unwrap().frame,
             &r_ref.step(&Action::Discrete(2)).unwrap().frame,
-            tol,
             tol,
             "single tamper",
         );
@@ -175,10 +155,8 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
     let _gpu_guard = gpu_plan_lock();
     check_tamper(dev, 1e-4);
 
-    for (dt, tol) in [(DType::F32, 1e-4f32), (DType::F16, 8e-2)] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
-        }
+    for dt in gpu_dtypes(dev) {
+        let tol = if dt == DType::F32 { 1e-4f32 } else { 8e-2 };
         let (mut gb, mut gr) = batched_pair(&base, dev, dt, scfg, B, 77);
         gb.reset_broadcast(&frames, &[], Some(77)).unwrap();
         let groot = gb.fork_state();
@@ -188,7 +166,7 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
             for acts in [&acts0, &acts1] {
                 let (b, r) = (gb.step_batch(acts).unwrap(), gr.step_batch(acts).unwrap());
                 let (bf, rf) = (b.frames.as_ref().unwrap(), r.frames.as_ref().unwrap());
-                assert_close(bf, rf, tol, tol, "gpu bcast");
+                close(bf, rf, tol, "gpu bcast");
                 if dt == DType::F16 {
                     assert!(max_and_mean_abs_diff(bf, rf).1 <= 1e-2);
                 }
@@ -196,6 +174,38 @@ fn broadcast_root_parity_live_context_tamper_and_gpu_f32_f16() {
         }
         assert!(gb.plan_replays() >= 4, "refusal={:?}", gb.plan_refusal());
     }
+}
+
+// The 256px overflow case produces over 1,300 boxes. Adjacent scores can trade places by a few
+// f32 rounding units between GPU paths. Keep the score order and consume each reference box once.
+fn assert_overflow_dets(got: &[Detection], want: &[Detection]) {
+    assert_eq!(got.len(), want.len());
+    for dets in [got, want] {
+        assert!(dets.windows(2).all(|pair| pair[0].score >= pair[1].score));
+    }
+    let mut remaining = want.to_vec();
+    for (i, det) in got.iter().enumerate() {
+        assert!((det.score - want[i].score).abs() <= 1e-4);
+        let matches = |other: &Detection| {
+            (other.score - want[i].score).abs() <= 1e-6
+                && det.class == other.class
+                && (det.score - other.score).abs() <= 1e-4
+                && det.bbox.to_array().iter().zip(other.bbox.to_array()).all(|(a, b)| (a - b).abs() <= 1e-3)
+        };
+        let j = remaining[i..]
+            .iter()
+            .position(matches)
+            .unwrap_or_else(|| panic!("unmatched detection at {i}: {det:?}"));
+        remaining.swap(i, i + j);
+    }
+}
+
+#[test]
+fn overflow_parity_accepts_ties_but_rejects_duplicate_matches() {
+    let a = Detection { class: 1, score: 0.5, ..Default::default() };
+    let b = Detection { class: 2, ..a };
+    assert_overflow_dets(&[b, a], &[a, b]);
+    assert!(std::panic::catch_unwind(|| assert_overflow_dets(&[b, b], &[a, b])).is_err());
 }
 
 #[test]
@@ -243,7 +253,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         }
     }
 
-    let (z0, null_act) = (Tensor::zeros([1, 3, 32, 32]), Tensor::from_slice(&[4u32, 4u32], [1, 2]).unwrap());
+    let (z0, null_act) = (Tensor::zeros([1, 3, 32, 32]), t_u32(&[4, 4], [1, 2]));
     for solver in [OdeSolver::Midpoint, OdeSolver::Heun] {
         let sc = SampleConfig::new(solver, 1).with_deterministic_init(true);
         let mut td = TemporalDetectEngine::with_sample_config(
@@ -253,7 +263,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
             DEFAULT_IOU_FUSION_ALPHA,
         )
         .unwrap();
-        let _ = td.reset(&frames[0], 42).unwrap();
+        td.reset(&frames[0], 42).unwrap();
         let st0 = td.rollout_state().clone();
         let ref0 = sample_next_frame_omni(
             td.model(),
@@ -266,21 +276,9 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
             true,
         )
         .unwrap();
-        assert_close(
-            &td.pending_prior().unwrap().f3,
-            &ref0.future_pyramid.as_ref().unwrap().f3,
-            1e-5,
-            1e-5,
-            "solver f3",
-        );
-        let _ = td.detect_next(&frames[1], None).unwrap();
-        assert_close(
-            td.rollout_state().memory.as_ref().unwrap(),
-            ref0.memory.as_ref().unwrap(),
-            1e-5,
-            1e-5,
-            "solver mem",
-        );
+        close(&td.pending_prior().unwrap().f3, &ref0.future_pyramid.as_ref().unwrap().f3, 1e-5, "solver f3");
+        td.detect_next(&frames[1], None).unwrap();
+        close(td.rollout_state().memory.as_ref().unwrap(), ref0.memory.as_ref().unwrap(), 1e-5, "solver mem");
     }
 
     let mut bad_stride = make_tiny_model(disc_act(4), 2, 0, false, 956);
@@ -294,7 +292,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let check_fc2 = |dev: Device, stol: f32, btol: f32, mtol: f32| {
         let mk_td = |m| td_eng(m, &nms, DEFAULT_IOU_FUSION_ALPHA).with_emit_anticipated(false);
         let mut td_mut = mk_td(clone_eval_on(&base, dev, DType::F32));
-        let _ = td_mut.reset(&frames[0], 33).unwrap();
+        td_mut.reset(&frames[0], 33).unwrap();
         mutate_fc2(td_mut.model());
         let o_mut = td_mut.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
 
@@ -302,25 +300,19 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         mutate_fc2(&m_fr);
         let mut td_fr = mk_td(m_fr);
         td_fr.set_plans_enabled(false);
-        let _ = td_fr.reset(&frames[0], 33).unwrap();
+        td_fr.reset(&frames[0], 33).unwrap();
         let o_fr = td_fr.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
 
         let mut td_un = mk_td(clone_eval_on(&base, dev, DType::F32));
-        let _ = td_un.reset(&frames[0], 33).unwrap();
-        let _ = td_un.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
-        assert!(
-            tensor_max_abs(
-                td_mut.rollout_state().memory.as_ref().unwrap(),
-                td_un.rollout_state().memory.as_ref().unwrap()
-            ) > 1e-4
-        );
-        assert_close(
+        td_un.reset(&frames[0], 33).unwrap();
+        td_un.detect_next(&frames[1], Some(&Action::Discrete(1))).unwrap();
+        let (m_mut, m_fr_t, m_un) = (
             td_mut.rollout_state().memory.as_ref().unwrap(),
             td_fr.rollout_state().memory.as_ref().unwrap(),
-            mtol,
-            mtol,
-            "fc2 mem",
+            td_un.rollout_state().memory.as_ref().unwrap(),
         );
+        assert!(tensor_max_abs(m_mut, m_un) > 1e-4);
+        close(m_mut, m_fr_t, mtol, "fc2 mem");
         assert_dets_close(&o_mut.detections, &o_fr.detections, stol, btol, "fc2 dets");
     };
     check_fc2(Device::Cpu, 1e-5, 1e-4, 1e-5);
@@ -336,10 +328,22 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     }
     assert_err_invalid(td_eng(bad_stride, &nms, DEFAULT_IOU_FUSION_ALPHA).reset(&frames[0], 1));
 
-    for (dt, stol, btol) in [(DType::F32, 1e-4f32, 1e-3f32), (DType::F16, 1e-2, 5e-2)] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
+    let check_steps = |p: &mut TemporalDetectEngine<FoloOmniModel>,
+                       e: &mut TemporalDetectEngine<FoloOmniModel>,
+                       fs: &[Image],
+                       acts: &[Option<&Action>],
+                       stol: f32,
+                       btol: f32,
+                       lbl: &str| {
+        for (f, &a) in fs.iter().zip(acts) {
+            let (op, oe) = (p.detect_next(f, a).unwrap(), e.detect_next(f, a).unwrap());
+            assert_eq!(op.used_prior, oe.used_prior);
+            assert_temporal_dets(&op, &oe, stol, btol, lbl);
         }
+    };
+    for dt in gpu_dtypes(dev) {
+        let (stol, btol) = if dt == DType::F32 { (1e-4f32, 1e-3f32) } else { (1e-2, 5e-2) };
+        let opt_acts: Vec<_> = acts.iter().map(Some).collect();
         for (fusion, ant) in [(true, true), (false, true), (true, false)] {
             let (p, e) = td_pair(&base, dev, dt, None, &nms);
             let (mut p, mut e) = (
@@ -347,38 +351,26 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
                 e.with_predictive_fusion(fusion).with_emit_anticipated(ant),
             );
             let _ = (p.reset(&frames[0], 55).unwrap(), e.reset(&frames[0], 55).unwrap());
-            for (i, a) in acts.iter().enumerate() {
-                let (op, oe) = (
-                    p.detect_next(&frames[i + 1], Some(a)).unwrap(),
-                    e.detect_next(&frames[i + 1], Some(a)).unwrap(),
-                );
-                assert_eq!(op.used_prior, oe.used_prior);
-                assert_temporal_dets(&op, &oe, stol, btol, "td gpu");
-            }
+            check_steps(&mut p, &mut e, &frames[1..], &opt_acts, stol, btol, "td gpu");
             assert!(p.plan_replays() >= 2 && p.plan_refusal().is_none() && e.plan_replays() == 0);
         }
     }
     for solver in [OdeSolver::Midpoint, OdeSolver::Heun] {
-        let (mut p, mut e) = td_pair(
-            &base,
-            dev,
-            DType::F32,
-            Some(SampleConfig::new(solver, 1).with_deterministic_init(true)),
-            &nms,
-        );
+        let sc = SampleConfig::new(solver, 1).with_deterministic_init(true);
+        let (mut p, mut e) = td_pair(&base, dev, DType::F32, Some(sc), &nms);
         let _ = (p.reset(&frames[0], 42).unwrap(), e.reset(&frames[0], 42).unwrap());
-        for (i, a) in [None, Some(Action::Discrete(1))].iter().enumerate() {
+        let a1 = Action::Discrete(1);
+        for (i, a) in [None, Some(&a1)].into_iter().enumerate() {
             assert_dets_close(
-                &p.detect_next(&frames[i + 1], a.as_ref()).unwrap().detections,
-                &e.detect_next(&frames[i + 1], a.as_ref()).unwrap().detections,
+                &p.detect_next(&frames[i + 1], a).unwrap().detections,
+                &e.detect_next(&frames[i + 1], a).unwrap().detections,
                 1e-4,
                 1e-3,
                 "gpu solver",
             );
-            assert_close(
+            close(
                 p.rollout_state().memory.as_ref().unwrap(),
                 e.rollout_state().memory.as_ref().unwrap(),
-                1e-4,
                 1e-4,
                 "gpu solver mem",
             );
@@ -391,13 +383,13 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let nms_ov = NmsConfig { conf: 1e-4, iou: 0.45, max_det: 2000, ..NmsConfig::default() };
     let ov_frames = test_images(256, 256, &[1, 2, 3, 4]);
     let (mut op, mut oe) = td_pair(&ov_m, dev, DType::F32, None, &nms_ov);
-    let _ = op.reset(&ov_frames[0], 9).unwrap();
-    let _ = oe.reset(&ov_frames[0], 9).unwrap();
+    let _ = (op.reset(&ov_frames[0], 9).unwrap(), oe.reset(&ov_frames[0], 9).unwrap());
     for (i, f) in ov_frames.iter().enumerate().skip(1) {
         let a = Action::Discrete((i % 4) as u32);
         let (gp, ge) = (op.detect_next(f, Some(&a)).unwrap(), oe.detect_next(f, Some(&a)).unwrap());
         assert!(!gp.detections.is_empty() && !gp.anticipated_detections.is_empty());
-        assert_temporal_dets(&gp, &ge, 1e-4, 1e-3, "ov");
+        assert_overflow_dets(&gp.detections, &ge.detections);
+        assert_overflow_dets(&gp.anticipated_detections, &ge.anticipated_detections);
     }
     assert!(op.plan_replays() >= 1, "refusal={:?}", op.plan_refusal());
 
@@ -408,7 +400,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         let n32 = m32.neck.forward(&m32.encoder.forward(&x32).unwrap()).unwrap();
         let n16 =
             m16.neck.forward(&m16.encoder.forward(&x32.to_dtype(DType::F16).unwrap()).unwrap()).unwrap();
-        let fp32 = folo_omni::FuturePyramid {
+        let fp32 = FuturePyramid {
             f3: n32.n3.mul_scalar(0.7).unwrap(),
             f4: n32.n4.mul_scalar(0.7).unwrap(),
             f5: n32.n5.mul_scalar(0.7).unwrap(),
@@ -427,12 +419,13 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
         assert_close(&f16_out.n3, &f32_out.n3, 5e-3, 5e-3, "f16 gate n3");
     }
 
-    let mut nano = new_model(
-        OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 4, disc_act(9)).with_reward_done(true),
-        930,
+    let nano = to_dev_eval(
+        new_model(
+            OmniModelConfig::new(OmniScale::Nano, [64, 64], 4, 4, disc_act(9)).with_reward_done(true),
+            930,
+        ),
+        dev,
     );
-    nano.to_device(dev).unwrap();
-    nano.eval();
     let mut bat = batched_eng(nano, 16, 1, true, 931);
     bat.reset_tensor_broadcast(Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(932)), Some(931))
         .unwrap();
@@ -440,7 +433,7 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let mut last_fp = None;
     for _ in 0..4 {
         let fp = bat.step_batch_latents(&acts16).unwrap().future_pyramid.unwrap();
-        let _ = bat.decode_branch_detections(&fp, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        bat.decode_branch_detections(&fp, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
         last_fp = Some(fp);
     }
     assert!(bat.plan_replays() >= 2 && bat.plan_refusal().is_none() && bat.future_head_plan_replays() >= 2);
@@ -448,8 +441,9 @@ fn temporal_detect_plans_ant_toggle_solvers_weight_inval_and_overflow() {
     let dp = bat.decode_branch_detections(&fp, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
     bat.set_plans_enabled(false);
     let de = bat.decode_branch_detections(&fp, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
-    for b in 0..16 {
-        assert_dets_close(&dp[b], &de[b], 1e-4, 1e-3, "nano b16");
+    assert_eq!((dp.len(), de.len()), (16, 16));
+    for (p, e) in dp.iter().zip(&de) {
+        assert_dets_close(p, e, 1e-4, 1e-3, "nano b16");
     }
 }
 
@@ -556,10 +550,11 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
     vae_base.eval();
 
     let make_lat = || {
-        let mut v = vae_base.clone_weights().unwrap();
-        v.to_device(dev).unwrap();
-        v.eval();
-        LatentOmniModel::new(clone_eval_on(&omni_base, dev, DType::F32), v).unwrap()
+        LatentOmniModel::new(
+            clone_eval_on(&omni_base, dev, DType::F32),
+            to_dev_eval(vae_base.clone_weights().unwrap(), dev),
+        )
+        .unwrap()
     };
 
     let nms = nms_conf_iou(0.25, 0.45);
@@ -607,17 +602,9 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
 
     let saved_step = planned.rollout_state().step;
     let saved_mem = to_cpu_f32(planned.latest_memory().unwrap());
-    {
-        let _ng = no_grad();
-        let mut found = false;
-        for (name, p) in planned.model().omni_model().named_parameters() {
-            if name.contains("reward_done_head.done_out") && name.ends_with(".bias") {
-                p.copy_from(&Tensor::full(p.dims(), f32::NAN).to_device(dev).unwrap()).unwrap();
-                found = true;
-            }
-        }
-        assert!(found);
-    }
+    corrupt_tensor_nan(planned.model().omni_model(), |n| {
+        n.contains("reward_done_head.done_out") && n.ends_with(".bias")
+    });
     assert!(planned.detect_next(&frames[0], Some(&Action::Discrete(0))).is_err());
     assert_eq!(
         (planned.rollout_state().step, to_cpu_f32(planned.latest_memory().unwrap())),

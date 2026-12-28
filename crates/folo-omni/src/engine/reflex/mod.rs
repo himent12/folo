@@ -22,7 +22,7 @@ use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::track::TrackedDetection;
 
-use crate::error::{Result, check_prob_f32, ensure_omni};
+use crate::error::{Result, check_prob_f32, ensure_omni, pub_accessors};
 use crate::model::fast_infer::can_use_gpu_candidate_decode;
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, FuturePyramid, OmniNeckFeatures};
@@ -123,32 +123,28 @@ impl OmniReflexRunner {
         }
     }
 
-    /// Use just the actor on each frame. Discrete scores are log probabilities and continuous
-    /// scores are tanh-transformed means. This skips all critics and returns no state value.
-    /// Defaults to false, which preserves Q scores for Q policies and a value for V policies.
-    pub fn set_actor_only(&mut self, on: bool) {
-        self.actor_only = on;
+    pub_accessors! {
+        /// Use just the actor on each frame. Discrete scores are log probabilities and continuous
+        /// scores are tanh-transformed means. This skips all critics and returns no state value.
+        /// Defaults to false, which preserves Q scores for Q policies and a value for V policies.
+        set set_actor_only => actor_only: bool;
+        /// Number of reflex steps answered from a cached GPU [`ForwardPlans`] replay.
+        call plan_replays => plans.replays() -> u64;
+        /// Last GPU plan refusal reason, if any.
+        call plan_refusal => plans.refusal() -> Option<String>;
+        /// Number of frames elapsed since the last [`Self::set_world_prior`] refresh.
+        copy prior_age_frames => prior_age_frames: u64;
+        /// Seed or replace the cached stride-8 `prev_n3` feature map (e.g., right after a System-2
+        /// [`super::TemporalDetectEngine`] frame so `delta_n3` stays continuous across the handoff).
+        set set_prev_n3 => prev_n3: Option<Tensor>;
+        /// Borrow the cached stride-8 `prev_n3` tensor, if populated.
+        #[inline] opt_ref prev_n3 => prev_n3: Tensor;
     }
 
     /// Enable or disable cached GPU [`ForwardPlans`] execution (default `true`).
     pub fn set_plans_enabled(&self, on: bool) {
         self.plans_enabled.store(on, Ordering::Relaxed);
         self.plans.set_enabled(on);
-    }
-
-    /// Number of reflex steps answered from a cached GPU [`ForwardPlans`] replay.
-    pub fn plan_replays(&self) -> u64 {
-        self.plans.replays()
-    }
-
-    /// Last GPU plan refusal reason, if any.
-    pub fn plan_refusal(&self) -> Option<String> {
-        self.plans.refusal()
-    }
-
-    /// Number of frames elapsed since the last [`Self::set_world_prior`] refresh.
-    pub fn prior_age_frames(&self) -> u64 {
-        self.prior_age_frames
     }
 
     pub(super) fn clear_temporal_state(&mut self) {
@@ -176,12 +172,6 @@ impl OmniReflexRunner {
         self.cached_prior = future_pyramid;
         self.cached_memory = memory;
         self.prior_age_frames = 0;
-    }
-
-    /// Seed or replace the cached stride-8 `prev_n3` feature map (e.g., right after a System-2
-    /// [`super::TemporalDetectEngine`] frame so `delta_n3` stays continuous across the handoff).
-    pub fn set_prev_n3(&mut self, prev_n3: Option<Tensor>) {
-        self.prev_n3 = prev_n3;
     }
 
     fn encode_reflex_frame<M: OmniModel>(
@@ -226,12 +216,6 @@ impl OmniReflexRunner {
             ensure_tight_dense(&omni.neck.forward_n3_only(&pyr)?)
         })?);
         Ok(())
-    }
-
-    /// Borrow the cached stride-8 `prev_n3` tensor, if populated.
-    #[inline]
-    pub fn prev_n3(&self) -> Option<&Tensor> {
-        self.prev_n3.as_ref()
     }
 
     /// Advance `frame_index` by 1 without executing reflex inference (used when a System-2 frame

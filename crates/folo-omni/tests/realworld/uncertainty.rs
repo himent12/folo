@@ -3,25 +3,13 @@
 //! stale-prior abstention in `OmniReflexRunner`, ensemble dispersion & BALD MI,
 //! calibration / conformal / horizon decay / DFL box uncertainty, and `.folo` + wire round-trips.
 
-use crate::common::*;
 use folo_api::{OmniForecastStep, OmniStepReport};
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
 use folo_vision::decode::make_anchors;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::HeadOutputV2;
-use folo_world::{OdeSolver, image_to_neg_one_tensor};
+use folo_world::image_to_neg_one_tensor;
 
-use folo_omni::{
-    FoloOmniModel, FusionReliabilityPolicy, FuturePyramid, OMNI_FORMAT_SPEC, OmniCalibration,
-    OmniEnsembleOutput, OmniNeckFeatures, OmniReflexRunner, OmniScale, OmniWeightsMeta, PredictiveFusionGate,
-    SurpriseTracker, TemporalDetectEngine, binary_entropy_and_bald_mi, binary_nll_at_temperature,
-    calibrate_detections, compute_surprise_and_gating, dfl_box_uncertainty, dfl_box_uncertainty_at,
-    fit_conformal_threshold, fit_horizon_decay, fit_temperature_binary, load_omni_weights_from_bytes,
-    sample_next_frame_omni_ensemble, write_omni_weights_to_bytes,
-};
+use crate::common::{prelude::*, *};
 
 fn make_perturbed_tiny_model(seed: u64, with_reward_done: bool) -> FoloOmniModel {
     let model = new_perturbed_model(
@@ -32,17 +20,23 @@ fn make_perturbed_tiny_model(seed: u64, with_reward_done: bool) -> FoloOmniModel
     model
 }
 
+fn set_gate_gammas(gate: &PredictiveFusionGate, std: f32, rng: &mut Rng) {
+    let _ng = no_grad();
+    for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
+        g.copy_from(&Tensor::randn(g.dims(), 0.0, std, rng)).unwrap();
+    }
+}
+
+fn assert_neck_bits_eq(got: &OmniNeckFeatures, want: &OmniNeckFeatures, lbl: &str) {
+    assert_pairs_bits_eq(&[(&got.n3, &want.n3, lbl), (&got.n4, &want.n4, lbl), (&got.n5, &want.n5, lbl)]);
+}
+
 #[test]
 fn default_bit_identical_parity_gate_and_temporal_engine() {
     let mut rng = Rng::seed(7001);
     let spec = OmniScale::TinyTest.spec();
     let gate = PredictiveFusionGate::new(spec.neck, &mut rng).unwrap();
-    {
-        let _ng = no_grad();
-        for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
-            g.copy_from(&Tensor::randn(g.dims(), 0.0, 0.35, &mut rng)).unwrap();
-        }
-    }
+    set_gate_gammas(&gate, 0.35, &mut rng);
     let neck = OmniNeckFeatures {
         n2: None,
         n3: Tensor::randn([1, spec.neck[0], 4, 4], 0.0, 1.0, &mut rng),
@@ -51,22 +45,22 @@ fn default_bit_identical_parity_gate_and_temporal_engine() {
     };
     let prior = make_future_pyramid(1, 32, 32, 1.0, &mut rng);
 
-    let (ref_out, tele_none, tele_one, tele_zero, tele_t) = {
-        let _ng = no_grad();
+    let (ref_out, tele_none, tele_one, tele_zero, tele_t) = folo_core::with_no_grad(|| {
         let ref_out = gate.forward(&neck, &prior).unwrap();
         let (t_none, tele) = gate.forward_with_telemetry(&neck, &prior, None).unwrap();
         let (t_one, _) = gate.forward_with_telemetry(&neck, &prior, Some(1.0)).unwrap();
         let (t_zero, _) = gate.forward_with_telemetry(&neck, &prior, Some(0.0)).unwrap();
         (ref_out, t_none, t_one, t_zero, tele)
-    };
+    });
     assert_eq!(tele_t.dims(), [1, 9]);
     let tv = to_cpu_f32(&tele_t);
-    assert!(tv.iter().all(|v| v.is_finite() && *v >= 0.0));
-    assert!(tv[6..9].iter().all(|gm| (0.0..=1.0).contains(gm)));
+    assert!(
+        tv.iter().all(|v| v.is_finite() && *v >= 0.0) && tv[6..9].iter().all(|gm| (0.0..=1.0).contains(gm))
+    );
     for (got, want, lbl) in
         [(&tele_none, &ref_out, "none"), (&tele_one, &ref_out, "one"), (&tele_zero, &neck, "zero")]
     {
-        assert_pairs_bits_eq(&[(&got.n3, &want.n3, lbl), (&got.n4, &want.n4, lbl), (&got.n5, &want.n5, lbl)]);
+        assert_neck_bits_eq(got, want, lbl);
     }
 
     let model_a = make_perturbed_tiny_model(7002, true);
@@ -106,16 +100,20 @@ fn blackout_vs_prior_mismatch_separation_and_soft_attenuation() {
     assert!(
         u_bo.obs_energy_ratio < policy_hard.min_obs_energy_ratio
             && u_bo.surprise_rel > policy_hard.max_surprise_rel
+            && !u_bo.abstained_prior
+            && !u_bo.ood_flagged
+            && s_bo == 1.0
     );
-    assert!(!u_bo.abstained_prior && !u_bo.ood_flagged && s_bo == 1.0);
 
     let (u_ood, s_ood) =
         compute_surprise_and_gating([2.5; 3], [1.0; 3], [0.5; 3], Some(ema), Some(1.0), &policy_hard);
     assert!(
         u_ood.obs_energy_ratio >= policy_hard.min_obs_energy_ratio
             && u_ood.surprise_rel > policy_hard.max_surprise_rel
+            && u_ood.abstained_prior
+            && u_ood.ood_flagged
+            && s_ood == 0.0
     );
-    assert!(u_ood.abstained_prior && u_ood.ood_flagged && s_ood == 0.0);
 
     let policy_soft = policy_hard.with_soft_attenuate(true);
     let (u_mid, s_mid) =
@@ -123,17 +121,8 @@ fn blackout_vs_prior_mismatch_separation_and_soft_attenuation() {
     assert!(!u_mid.abstained_prior && !u_mid.ood_flagged && s_mid > 0.0 && s_mid < 1.0);
 
     let model = make_perturbed_tiny_model(7101, false);
-    {
-        let _ng = no_grad();
-        let gate = model.predictive_gate.as_ref().unwrap();
-        let mut r = Rng::seed(7102);
-        for g in [&gate.p3.gamma, &gate.p4.gamma, &gate.p5.gamma] {
-            g.copy_from(&Tensor::randn(g.dims(), 0.0, 1.5, &mut r)).unwrap();
-        }
-    }
-    let model_raw = model.clone_weights().unwrap();
-    model_raw.eval();
-
+    set_gate_gammas(model.predictive_gate.as_ref().unwrap(), 1.5, &mut Rng::seed(7102));
+    let model_raw = clone_eval_on(&model, Device::Cpu, DType::F32);
     let nms = permissive_nms();
     let mut eng = td_eng(model, &nms, 0.25).with_emit_anticipated(false).with_reliability_policy(policy_hard);
     let mut eng_raw =
@@ -142,7 +131,7 @@ fn blackout_vs_prior_mismatch_separation_and_soft_attenuation() {
     let (clean_0, clean_1, blackout) =
         (make_test_image(32, 32, 1), make_test_image(32, 32, 2), black_image(32, 32));
     assert!(eng.reset(&clean_0, 7).unwrap().uncertainty.is_some());
-    let _ = eng_raw.reset(&clean_0, 7).unwrap();
+    eng_raw.reset(&clean_0, 7).unwrap();
 
     let big_prior = make_future_pyramid(1, 32, 32, 8.0, &mut Rng::seed(7103));
     eng.set_pending_prior(Some(big_prior.clone()));
@@ -154,11 +143,11 @@ fn blackout_vs_prior_mismatch_separation_and_soft_attenuation() {
             && !unc_bo.ood_flagged
             && out_bo.used_prior
     );
-    let _ = eng_raw.detect_next(&blackout, None).unwrap();
+    eng_raw.detect_next(&blackout, None).unwrap();
 
     eng.set_pending_prior(Some(big_prior.clone()));
-    let out_mm = eng.detect_next(&clean_1, None).unwrap();
-    let out_raw = eng_raw.detect_next(&clean_1, None).unwrap();
+    let (out_mm, out_raw) =
+        (eng.detect_next(&clean_1, None).unwrap(), eng_raw.detect_next(&clean_1, None).unwrap());
     let unc_mm = out_mm.uncertainty.as_ref().expect("mismatch uncertainty");
     assert!(
         unc_mm.obs_energy_ratio >= policy_hard.min_obs_energy_ratio
@@ -248,21 +237,16 @@ fn ensemble_dispersion_and_bald_mi() {
     assert!(det_out.done_entropy.unwrap() >= 0.0);
 
     let st_out = run_ens(false, 123);
-    let (f_disp, r_std, d_ent, d_mi) = (
+    let vals = [
+        st_out.flow_dispersion,
         st_out.future_feat_dispersion.unwrap(),
         st_out.reward_std.unwrap(),
         st_out.done_entropy.unwrap(),
         st_out.done_bald_mi.unwrap(),
-    );
-    assert!(
-        st_out.flow_dispersion > 0.0
-            && f_disp > 0.0
-            && [st_out.flow_dispersion, f_disp, r_std, d_ent, d_mi]
-                .iter()
-                .all(|v| v.is_finite() && *v >= 0.0)
-    );
+    ];
+    assert!(vals[0] > 0.0 && vals[1] > 0.0 && vals.iter().all(|v| v.is_finite() && *v >= 0.0));
     let unc = st_out.to_uncertainty();
-    assert_eq!((unc.flow_dispersion, unc.done_bald_mi), (Some(st_out.flow_dispersion), Some(d_mi)));
+    assert_eq!((unc.flow_dispersion, unc.done_bald_mi), (Some(vals[0]), Some(vals[4])));
 
     let (p_same, _, mi_same) = binary_entropy_and_bald_mi(&[0.3; 4]).unwrap();
     assert!((p_same - 0.3).abs() < 1e-6 && mi_same == 0.0);
@@ -293,36 +277,27 @@ fn calibration_temperature_conformal_horizon_dfl_and_folo_roundtrip() {
         conformal_score_quantile: Some(0.85),
         ood_surprise_threshold: Some(1.1),
     };
-    let mut eng = TemporalDetectEngine::with_sample_config(
-        model.clone_weights().unwrap(),
-        sample_euler(1, true),
-        permissive_nms(),
-        0.25,
-    )
-    .unwrap()
-    .with_calibration(cal);
-    let _ = eng.reset(&make_test_image(32, 32, 0), 55).unwrap();
+    let mut eng = td_eng(model.clone_weights().unwrap(), &permissive_nms(), 0.25).with_calibration(cal);
+    eng.reset(&make_test_image(32, 32, 0), 55).unwrap();
     let step_before = eng.rollout_state().step;
     let forecast = eng.anticipate_calibrated(&disc_acts(&[0, 1, 2])).unwrap();
     assert_eq!((eng.rollout_state().step, forecast.len()), (step_before, 3));
-    for (idx, f) in forecast.iter().enumerate() {
-        let u = f.uncertainty.as_ref().unwrap();
-        assert!((u.reliability - (-fit_lam * idx as f32).exp()).abs() < 1e-5 && u.done_entropy.is_some());
-    }
-    assert!(
-        forecast[0].uncertainty.as_ref().unwrap().reliability
-            > forecast[1].uncertainty.as_ref().unwrap().reliability
-            && forecast[1].uncertainty.as_ref().unwrap().reliability
-                > forecast[2].uncertainty.as_ref().unwrap().reliability
-    );
+    let rels: Vec<f32> = forecast
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let u = f.uncertainty.as_ref().unwrap();
+            assert!((u.reliability - (-fit_lam * idx as f32).exp()).abs() < 1e-5 && u.done_entropy.is_some());
+            u.reliability
+        })
+        .collect();
+    assert!(rels[0] > rels[1] && rels[1] > rels[2]);
 
     let mut rng = Rng::seed(7402);
-    let alpha = 0.10f32;
-    let cal_scores: Vec<f32> = (0..200).map(|_| rng.next_f32()).collect();
-    let test_scores: Vec<f32> = (0..1000).map(|_| rng.next_f32()).collect();
-    let q_hat = fit_conformal_threshold(&cal_scores, alpha).unwrap();
-    let emp_cov = test_scores.iter().filter(|&&s| s <= q_hat).count() as f32 / 1000.0;
-    assert!(emp_cov >= 1.0 - alpha - 0.03);
+    let (cal_s, test_s): (Vec<f32>, Vec<f32>) =
+        ((0..200).map(|_| rng.next_f32()).collect(), (0..1000).map(|_| rng.next_f32()).collect());
+    let q_hat = fit_conformal_threshold(&cal_s, 0.10).unwrap();
+    assert!(test_s.iter().filter(|&&s| s <= q_hat).count() as f32 / 1000.0 >= 0.87);
     assert_eq!(fit_conformal_threshold(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], 0.1).unwrap(), 0.9);
     assert_eq!(
         calibrate_detections(&forecast[0].detections, &cal, 1, None, None).unwrap().len(),
@@ -472,14 +447,12 @@ fn gpu_planned_temporal_and_reflex_reliability_gating_parity() {
     let model = clone_eval_on(&make_perturbed_tiny_model(7501, false), dev, DType::F32);
     let policy =
         FusionReliabilityPolicy::enabled_default().with_max_surprise_rel(1.0).with_min_obs_energy_ratio(0.25);
-    let mut eng = td_eng(model.clone_weights().unwrap(), &permissive_nms(), 0.5)
+    let mut eng = td_eng(clone_eval_on(&model, dev, DType::F32), &permissive_nms(), 0.5)
         .with_emit_anticipated(false)
         .with_reliability_policy(policy);
-    eng.model().eval();
-    let mut eng_unfused = td_eng(model.clone_weights().unwrap(), &permissive_nms(), 0.5)
+    let mut eng_unfused = td_eng(clone_eval_on(&model, dev, DType::F32), &permissive_nms(), 0.5)
         .with_emit_anticipated(false)
         .with_predictive_fusion(false);
-    eng_unfused.model().eval();
 
     let (clean0, clean1, blackout) =
         (make_test_image(32, 32, 0), make_test_image(32, 32, 1), black_image(32, 32));
@@ -491,8 +464,11 @@ fn gpu_planned_temporal_and_reflex_reliability_gating_parity() {
         e.detect_next(img, None).unwrap()
     };
     let bo = step_prior(&mut eng, &blackout, big_prior.clone());
-    let bo_u = bo.uncertainty.as_ref().unwrap();
-    assert!(bo_u.obs_energy_ratio < policy.min_obs_energy_ratio && !bo_u.abstained_prior && bo.used_prior);
+    assert!(
+        bo.uncertainty.as_ref().unwrap().obs_energy_ratio < policy.min_obs_energy_ratio
+            && !bo.uncertainty.as_ref().unwrap().abstained_prior
+            && bo.used_prior
+    );
 
     let mm1 = step_prior(&mut eng, &clean1, big_prior.clone());
     let mm1_u = mm1.uncertainty.as_ref().unwrap();
@@ -503,10 +479,13 @@ fn gpu_planned_temporal_and_reflex_reliability_gating_parity() {
             && !mm1.used_prior
     );
 
-    let mm2 = step_prior(&mut eng, &clean1, big_prior.clone());
-    let unfused_ref = eng_unfused.detect_next(&clean1, None).unwrap();
-    assert!(!mm2.used_prior && mm2.uncertainty.as_ref().unwrap().abstained_prior);
-    assert_eq!(mm2.detections.len(), unfused_ref.detections.len());
+    let (mm2, unfused_ref) =
+        (step_prior(&mut eng, &clean1, big_prior.clone()), eng_unfused.detect_next(&clean1, None).unwrap());
+    assert!(
+        !mm2.used_prior
+            && mm2.uncertainty.as_ref().unwrap().abstained_prior
+            && mm2.detections.len() == unfused_ref.detections.len()
+    );
     assert!(eng.plan_replays() >= 1, "refusal={:?}", eng.plan_refusal());
 
     let inf_t = |t: &Tensor| Tensor::full_with(t.dims(), f64::INFINITY, DType::F32, dev).unwrap();

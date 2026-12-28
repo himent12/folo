@@ -792,9 +792,12 @@ mod tests {
 
         let (sp_c, cd_c) = inj_cpu.forward(&ctx_cpu).unwrap();
         let g_c = sq_loss_backward(&sp_c, &cd_c, 1.0);
+        let chk_pair = |sp: &Tensor, cd: &Tensor, tol: f32, tag: &str| {
+            assert_close(sp, &sp_c, tol, tol, tag);
+            assert_close(cd, &cd_c, tol, tol, tag);
+        };
         let (sp_g32, cd_g32) = inj_g.forward(&ctx_to(DType::F32, true)).unwrap();
-        assert_close(&sp_g32, &sp_c, 1e-4, 1e-4, "gpu f32 sp");
-        assert_close(&cd_g32, &cd_c, 1e-4, 1e-4, "gpu f32 cd");
+        chk_pair(&sp_g32, &cd_g32, 1e-4, "gpu f32");
         let g_g32 = sq_loss_backward(&sp_g32, &cd_g32, 1.0);
         for ((name, pc), (_, pg)) in inj_cpu.named_parameters().into_iter().zip(inj_g.named_parameters()) {
             assert_close(g_g32.get(&pg).unwrap(), g_c.get(&pc).unwrap(), 1e-3, 1e-3, &format!("grad {name}"));
@@ -805,8 +808,7 @@ mod tests {
         }
         let (sp_amp, cd_amp) = with_autocast(true, || inj_g.forward(&ctx_to(DType::F16, true)).unwrap());
         assert_eq!((sp_amp.dtype(), cd_amp.dtype()), (DType::F16, DType::F16));
-        assert_close(&sp_amp, &sp_c, 3e-2, 3e-2, "gpu amp sp");
-        assert_close(&cd_amp, &cd_c, 3e-2, 3e-2, "gpu amp cd");
+        chk_pair(&sp_amp, &cd_amp, 3e-2, "gpu amp");
         let g_amp = sq_loss_backward(&sp_amp, &cd_amp, 65_536.0);
         let mut any_nonzero = false;
         for (_, p) in inj_g.named_parameters() {
@@ -821,8 +823,7 @@ mod tests {
         inj_g.to_dtype(DType::F16).unwrap();
         let (sp_f16, cd_f16) = folo_core::with_no_grad(|| inj_g.forward(&ctx_to(DType::F32, false)).unwrap());
         assert_eq!((sp_f16.dtype(), cd_f16.dtype()), (DType::F16, DType::F16));
-        assert_close(&sp_f16, &sp_c, 3e-2, 3e-2, "gpu f16 sp");
-        assert_close(&cd_f16, &cd_c, 3e-2, 3e-2, "gpu f16 cd");
+        chk_pair(&sp_f16, &cd_f16, 3e-2, "gpu f16");
     }
 
     #[test]

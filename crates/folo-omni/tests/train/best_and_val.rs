@@ -2,88 +2,40 @@
 //! standalone/corrupt/rev-2 resume guards, `val_det_loss` / `val_map50` / `JointComposite`,
 //! non-finite rollout & partial-NaN isolation, and sparse/rectangular/O2O/sidecar edge cases.
 
-use std::sync::Arc;
-
-use folo_core::Device;
-use folo_data::world::{
-    FrameBox, WorldBoxSidecar, WorldDataset, open_world, save_world_boxes, world_boxes_path,
-};
-use folo_nn::Module;
+use folo_data::world::{WorldBoxSidecar, open_world, save_world_boxes, world_boxes_path};
 use folo_nn::io::{BestState, CheckpointParts, FileKind, FileMetadata, save_checkpoint_any};
-use folo_omni::{
-    OmniBestMetric, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer, OmniWeightsMeta, inspect_omni_meta,
-    load_omni_weights, save_omni_weights,
-};
-use folo_test_support::TestDir;
 use folo_vision::model::HeadMode;
-use folo_world::OdeSolver;
 
-use crate::{
-    assert_models_bit_identical, common, corrupt_tensor_nan, joint_cfg, make_arena_train_val_ds,
-    make_arena_world_ds, make_tiny_vision_ds, models_differ, new_model, new_vision_tr, new_world_tr,
-    resume_vis_cfg, tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg, write_arena,
-};
+use crate::prelude::*;
+use crate::{common, set_fields, *};
 
 fn degrading_vision_cfg(epochs: u32, use_ema: bool) -> OmniTrainConfig {
-    OmniTrainConfig {
-        lr0: 0.25,
-        lr_min_ratio: 1.0,
-        grad_clip: 5.0,
-        use_ema,
-        val_every: 1,
-        ..vision_cfg(epochs, 4, 505)
-    }
+    set_fields!(vision_cfg(epochs, 4, 505); lr0 = 0.25, lr_min_ratio = 1.0, grad_clip = 5.0, use_ema = use_ema, val_every = 1)
 }
 
 fn joint_val_cfg(epochs: u32) -> OmniTrainConfig {
-    OmniTrainConfig {
-        use_ema: true,
-        val_every: 1,
-        val_episodes: 2,
-        val_horizon: 2,
-        objective: OmniObjectiveConfig {
-            t_zero_prob: 0.5,
-            context_noise_prob: 0.0,
-            cfg_drop_prob: 0.0,
-            temporal_corrupt_prob: 0.0,
-            ..OmniObjectiveConfig::default()
-        },
-        ..joint_cfg(epochs, 4, 711)
-    }
-}
-
-fn eval_snapshot(tr: &OmniTrainer) -> folo_omni::FoloOmniModel {
-    tr.ema_model().unwrap_or(tr.model()).clone_weights().unwrap()
-}
-
-fn run_epoch(tr: &mut OmniTrainer, ep: u32) -> folo_omni::OmniEpochReport {
-    tr.train_epoch(ep, None).unwrap().unwrap()
+    set_fields!(joint_cfg(epochs, 4, 711);
+        use_ema = true, val_every = 1, val_episodes = 2, val_horizon = 2,
+        objective.t_zero_prob = 0.5, objective.context_noise_prob = 0.0,
+        objective.cfg_drop_prob = 0.0, objective.temporal_corrupt_prob = 0.0,
+    )
 }
 
 #[test]
 fn into_best_model_restores_peak_with_and_without_ema() {
-    // Both run_dir = Some/None and use_ema = true/false return peak epoch weights (eval mode, CPU).
     for (with_run_dir, use_ema) in [(true, true), (true, false), (false, true), (false, false)] {
         let ds_dir = TestDir::new("omni-best-peak-ds");
         let run_dir = with_run_dir.then(|| TestDir::new("omni-best-peak-run"));
-        let (train_ds, val_ds, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 501);
-        let mut tr = new_vision_tr(
-            mcfg,
-            502,
-            train_ds,
-            Some(val_ds),
-            degrading_vision_cfg(3, use_ema),
-            run_dir.as_ref(),
-        )
-        .unwrap();
+        let (tr_ds, va_ds, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 501);
+        let cfg = degrading_vision_cfg(3, use_ema);
+        let mut tr = new_vision_tr(mcfg, 502, tr_ds, Some(va_ds), cfg, run_dir.as_ref()).unwrap();
         let rep1 = run_epoch(&mut tr, 0);
         assert!(rep1.is_best && rep1.val_det_loss.is_some_and(f32::is_finite));
         let mut peak = eval_snapshot(&tr);
         if run_epoch(&mut tr, 1).is_best {
             peak = eval_snapshot(&tr);
         }
-        assert!(!run_epoch(&mut tr, 2).is_best);
-        assert!(models_differ(&peak, &eval_snapshot(&tr)));
+        assert!(!run_epoch(&mut tr, 2).is_best && models_differ(&peak, &eval_snapshot(&tr)));
         let best = tr.into_best_model().unwrap();
         assert!(!best.is_training() && best.device() == Device::Cpu);
         assert_models_bit_identical(&best, &peak, &format!("peak(dir={with_run_dir},ema={use_ema})"));
@@ -93,11 +45,10 @@ fn into_best_model_restores_peak_with_and_without_ema() {
 #[test]
 fn resume_preserves_peak_in_same_ephemeral_and_new_directories() {
     let (ds_dir, run_dir) = (TestDir::new("omni-best-res-ds"), TestDir::new("omni-best-res-run"));
-    let (train_ds, val_ds, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 601);
+    let (tr_ds, va_ds, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 601);
     let cfg = degrading_vision_cfg(3, true);
     let mut tr1 =
-        new_vision_tr(mcfg, 602, train_ds.clone(), Some(val_ds.clone()), cfg.clone(), Some(&run_dir))
-            .unwrap();
+        new_vision_tr(mcfg, 602, tr_ds.clone(), Some(va_ds.clone()), cfg.clone(), Some(&run_dir)).unwrap();
     assert!(run_epoch(&mut tr1, 0).is_best);
     let (mut peak, mut peak_ep) = (eval_snapshot(&tr1), 1u32);
     if run_epoch(&mut tr1, 1).is_best {
@@ -107,13 +58,7 @@ fn resume_preserves_peak_in_same_ephemeral_and_new_directories() {
     let (ckpt, best_p) = (run_dir.path().join("weights/last.folo"), run_dir.path().join("weights/best.folo"));
     assert_models_bit_identical(&load_omni_weights(&best_p).unwrap().0, &peak, "best.folo before resume");
 
-    let mut r_same = OmniTrainer::resume_vision(
-        &ckpt,
-        train_ds.clone(),
-        Some(val_ds.clone()),
-        Some(run_dir.path().to_path_buf()),
-    )
-    .unwrap();
+    let mut r_same = resume_vis(&ckpt, tr_ds.clone(), Some(va_ds.clone()), Some(&run_dir));
     let s_same = r_same.run(None, None).unwrap();
     assert!(s_same.best_epoch == Some(peak_ep) && !s_same.epoch_reports[0].is_best);
     assert_models_bit_identical(&r_same.into_best_model().unwrap(), &peak, "resume same dir");
@@ -127,8 +72,8 @@ fn resume_preserves_peak_in_same_ephemeral_and_new_directories() {
         resume_vis_cfg(
             eph.path().join("weights/last.folo"),
             ext_cfg.clone(),
-            train_ds.clone(),
-            Some(val_ds.clone()),
+            tr_ds.clone(),
+            Some(va_ds.clone()),
             None,
         )
     };
@@ -136,25 +81,20 @@ fn resume_preserves_peak_in_same_ephemeral_and_new_directories() {
     assert_models_bit_identical(&r_mem.into_best_model().unwrap(), &peak, "resume run_dir=None");
 
     let new_dir = TestDir::new("omni-best-new-dir");
-    let mut r_new = resume_vis_cfg(&ckpt, ext_cfg, train_ds, Some(val_ds), Some(&new_dir));
-    assert_eq!(r_new.run(None, None).unwrap().best_epoch, Some(peak_ep));
-    assert!(new_dir.path().join("weights/best.folo").is_file());
+    let mut r_new = resume_vis_cfg(&ckpt, ext_cfg, tr_ds, Some(va_ds), Some(&new_dir));
+    assert!(
+        r_new.run(None, None).unwrap().best_epoch == Some(peak_ep)
+            && new_dir.path().join("weights/best.folo").is_file()
+    );
     assert_models_bit_identical(&r_new.into_best_model().unwrap(), &peak, "resume new dir");
 }
 
 #[test]
 fn into_best_model_falls_back_to_eval_ema_after_run_steps() {
     let ds_dir = TestDir::new("omni-best-steps-ds");
-    let (train_ds, _, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 601);
-    let mut tr_st = new_vision_tr(
-        mcfg,
-        651,
-        train_ds,
-        None,
-        OmniTrainConfig { use_ema: true, ..vision_cfg(2, 2, 652) },
-        None,
-    )
-    .unwrap();
+    let (tr_ds, _, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 601);
+    let cfg = OmniTrainConfig { use_ema: true, ..vision_cfg(2, 2, 652) };
+    let mut tr_st = new_vision_tr(mcfg, 651, tr_ds, None, cfg, None).unwrap();
     assert_eq!(tr_st.run_steps(1, None, None).unwrap().steps_taken, 1);
     let ema_exp = eval_snapshot(&tr_st);
     let best_st = tr_st.into_best_model().unwrap();
@@ -164,31 +104,26 @@ fn into_best_model_falls_back_to_eval_ema_after_run_steps() {
 
 #[test]
 fn recover_staged_stale_and_corrupt_best_weights() {
-    // 1. Crash recovery promotes best.staging.folo -> best.folo (read-only during resume()) and rejects stale best.folo.
     let (ds_dir, run_a) = (TestDir::new("omni-crash-ds"), TestDir::new("omni-crash-a"));
-    let (train_ds, val_ds, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 901);
+    let (tr_ds, va_ds, mcfg) = make_tiny_vision_ds(&ds_dir, 6, 32, 901);
     let cfg4 = degrading_vision_cfg(4, true);
     let mut tr =
-        new_vision_tr(mcfg.clone(), 902, train_ds.clone(), Some(val_ds.clone()), cfg4.clone(), Some(&run_a))
+        new_vision_tr(mcfg.clone(), 902, tr_ds.clone(), Some(va_ds.clone()), cfg4.clone(), Some(&run_a))
             .unwrap();
     let wdir_a = run_a.path().join("weights");
     assert!(run_epoch(&mut tr, 0).is_best);
     let ep1_bytes = std::fs::read(wdir_a.join("best.folo")).unwrap();
     assert!(run_epoch(&mut tr, 1).is_best);
-    let ep2_exp = eval_snapshot(&tr);
-    let ep2_bytes = std::fs::read(wdir_a.join("best.folo")).unwrap();
-    let peak_ckpt_bytes = std::fs::read(wdir_a.join("last.folo")).unwrap();
+    let (ep2_exp, ep2_bytes, peak_ckpt_bytes) = (
+        eval_snapshot(&tr),
+        std::fs::read(wdir_a.join("best.folo")).unwrap(),
+        std::fs::read(wdir_a.join("last.folo")).unwrap(),
+    );
     drop(tr);
 
     std::fs::write(wdir_a.join("best.staging.folo"), &ep2_bytes).unwrap();
     std::fs::write(wdir_a.join("best.folo"), &ep1_bytes).unwrap();
-    let mut rec = OmniTrainer::resume_vision(
-        wdir_a.join("last.folo"),
-        train_ds.clone(),
-        Some(val_ds.clone()),
-        Some(run_a.path().to_path_buf()),
-    )
-    .unwrap();
+    let mut rec = resume_vis(wdir_a.join("last.folo"), tr_ds.clone(), Some(va_ds.clone()), Some(&run_a));
     assert!(wdir_a.join("best.staging.folo").is_file() && rec.has_best_weights());
     assert!(!run_epoch(&mut rec, 2).is_best && !wdir_a.join("best.staging.folo").exists());
     let degraded_ckpt_bytes = std::fs::read(wdir_a.join("last.folo")).unwrap();
@@ -202,14 +137,13 @@ fn recover_staged_stale_and_corrupt_best_weights() {
     let mut rb = resume_vis_cfg(
         wdir_a.join("last.folo"),
         cfg_nv.clone(),
-        train_ds.clone(),
-        Some(val_ds.clone()),
+        tr_ds.clone(),
+        Some(va_ds.clone()),
         Some(&run_b),
     );
     assert_eq!(rb.run(None, None).unwrap().best_epoch, Some(2));
     assert_models_bit_identical(&rb.into_best_model().unwrap(), &ep2_exp, "stale best replaced");
 
-    // 2. Corrupt best.folo never aborts: exact peak recovers from last.folo; degraded falls back to EMA (run_dir=None/Some).
     for (label, ckpt_bytes, ep_idx, expect_peak) in
         [("exact", &peak_ckpt_bytes, 2, true), ("degraded", &degraded_ckpt_bytes, 3, false)]
     {
@@ -221,8 +155,8 @@ fn recover_staged_stale_and_corrupt_best_weights() {
             let mut r = resume_vis_cfg(
                 cdir.path().join("last.folo"),
                 cfg_nv.clone(),
-                train_ds.clone(),
-                Some(val_ds.clone()),
+                tr_ds.clone(),
+                Some(va_ds.clone()),
                 out_d.as_ref(),
             );
             let _ = r.train_epoch(ep_idx, None).unwrap();
@@ -247,12 +181,10 @@ fn standalone_peak_survives_two_resumes_and_rejects_unverified_siblings() {
             .unwrap();
     assert!(run_epoch(&mut tr_s, 0).is_best);
     let ep1_exp = eval_snapshot(&tr_s);
-    let st_peak_dir = TestDir::new("omni-st-peak");
-    let st_peak = st_peak_dir.path().join("last.folo");
+    let (st_peak_dir, mid_dir) = (TestDir::new("omni-st-peak"), TestDir::new("omni-st-mid"));
+    let (st_peak, mid_ckpt) = (st_peak_dir.path().join("last.folo"), mid_dir.path().join("last.folo"));
     std::fs::copy(r1.path().join("weights/last.folo"), &st_peak).unwrap();
     tr_s.run_steps(1, None, None).unwrap();
-    let mid_dir = TestDir::new("omni-st-mid");
-    let mid_ckpt = mid_dir.path().join("last.folo");
     tr_s.save_checkpoint(&mid_ckpt, 1).unwrap();
     drop(tr_s);
 
@@ -398,22 +330,17 @@ fn joint_composite_metrics_are_deterministic_and_survive_resume() {
         Some(det1.to_bits())
     );
 
-    let mut res = OmniTrainer::resume_with_config(
+    let mut res = resume_world_cfg(
         run_dir.path().join("weights/last.folo"),
         OmniTrainConfig { val_every: 0, ..jcfg },
         train_ds,
         Some(val_ds),
-        Some(run_dir.path().to_path_buf()),
-    )
-    .unwrap();
+        Some(&run_dir),
+    );
     let rsum = res.run(None, None).unwrap();
     assert_eq!(
-        (
-            rsum.best_val_psnr.map(f32::to_bits),
-            rsum.best_val_det_loss.map(f32::to_bits),
-            rsum.best_val_map50.map(f32::to_bits)
-        ),
-        (Some(psnr1.to_bits()), Some(det1.to_bits()), Some(m50_1.to_bits()))
+        [rsum.best_val_psnr, rsum.best_val_det_loss, rsum.best_val_map50].map(|v| v.map(f32::to_bits)),
+        [Some(psnr1.to_bits()), Some(det1.to_bits()), Some(m50_1.to_bits())]
     );
 }
 
@@ -427,9 +354,7 @@ fn absent_or_empty_validation_boxes_only_report_psnr() {
             std::fs::remove_file(world_boxes_path(d.path(), "val").unwrap()).unwrap();
         } else {
             let mut sc: WorldBoxSidecar = loaded.val.load_boxes().unwrap().unwrap();
-            for fs in sc.episodes.values_mut() {
-                fs.iter_mut().for_each(Vec::clear);
-            }
+            sc.episodes.values_mut().for_each(|fs| fs.iter_mut().for_each(Vec::clear));
             save_world_boxes(d.path(), "val", &sc).unwrap();
         }
         let l = open_world(d.path()).unwrap();
@@ -447,15 +372,15 @@ fn absent_or_empty_validation_boxes_only_report_psnr() {
 }
 
 #[test]
-fn nan_dynamics_rollout_preserves_best_checkpoint() {
+fn nan_validation_guards_preserve_best_and_discard_corrupt_metrics() {
     let mcfg = tiny_arena_model_cfg(2, 0);
-    let nan_dir = TestDir::new("omni-nan-ds");
-    let nan_run = TestDir::new("omni-nan-run");
+    // 1. NaN dynamics rollout preserves best checkpoint and clears best_val_psnr on resume.
+    let (nan_dir, nan_run) = (TestDir::new("omni-nan-ds"), TestDir::new("omni-nan-run"));
     let (nt, nv) = make_arena_train_val_ds(&nan_dir, 4, 4, 931);
     let ncfg = OmniTrainConfig { val_every: 2, val_episodes: 1, ..joint_val_cfg(3) };
     let mut ntr =
-        new_world_tr(mcfg, 932, nt.clone(), Some(nv.clone()), ncfg.clone(), Some(&nan_run)).unwrap();
-    assert!(ntr.train_epoch(0, None).unwrap().unwrap().is_best);
+        new_world_tr(mcfg.clone(), 932, nt.clone(), Some(nv.clone()), ncfg.clone(), Some(&nan_run)).unwrap();
+    assert!(run_epoch(&mut ntr, 0).is_best);
     let ep1_best = eval_snapshot(&ntr);
     corrupt_tensor_nan(ntr.ema_model().unwrap(), |n| n == "dynamics.out_conv.weight");
     let nrep2 = run_epoch(&mut ntr, 1);
@@ -470,40 +395,29 @@ fn nan_dynamics_rollout_preserves_best_checkpoint() {
         "NaN dynamics",
     );
     drop(ntr);
-    let nr = OmniTrainer::resume_with_config(
+    let nr = resume_world_cfg(
         nan_run.path().join("weights/last.folo"),
         OmniTrainConfig { val_every: 0, ..ncfg },
         nt,
         Some(nv),
-        Some(nan_run.path().to_path_buf()),
+        Some(&nan_run),
     )
-    .unwrap()
     .run(None, None)
     .unwrap();
     assert_eq!(nr.best_val_psnr, None);
-}
 
-#[test]
-fn partial_nan_joint_detection_preserves_best_checkpoint() {
-    let mcfg = tiny_arena_model_cfg(2, 0);
-    let p_run = TestDir::new("omni-pnan-run");
-    let p_tr_dir = TestDir::new("omni-pnan-t");
-    let p_va_dir = TestDir::new("omni-pnan-v");
-    let p_tr_ds = make_arena_world_ds(&p_tr_dir, 1, 4, true, 6301);
-    let p_va_ds = make_arena_world_ds(&p_va_dir, 1, 4, true, 6302);
-    let mut ptr = new_world_tr(
-        mcfg.with_reward_done(false),
-        6303,
-        p_tr_ds,
-        Some(p_va_ds),
-        OmniTrainConfig {
-            best_metric: OmniBestMetric::joint_balanced(),
-            val_episodes: 1,
-            ..joint_val_cfg(2)
-        },
-        Some(&p_run),
-    )
-    .unwrap();
+    // 2. Partial NaN joint detection preserves best checkpoint.
+    let (p_run, p_tr_dir, p_va_dir) =
+        (TestDir::new("omni-pnan-run"), TestDir::new("omni-pnan-t"), TestDir::new("omni-pnan-v"));
+    let (p_tr_ds, p_va_ds) =
+        (make_arena_world_ds(&p_tr_dir, 1, 4, true, 6301), make_arena_world_ds(&p_va_dir, 1, 4, true, 6302));
+    let pcfg = OmniTrainConfig {
+        best_metric: OmniBestMetric::joint_balanced(),
+        val_episodes: 1,
+        ..joint_val_cfg(2)
+    };
+    let mut ptr =
+        new_world_tr(mcfg.with_reward_done(false), 6303, p_tr_ds, Some(p_va_ds), pcfg, Some(&p_run)).unwrap();
     assert!(run_epoch(&mut ptr, 0).is_best);
     let ep1_bytes = std::fs::read(p_run.path().join("weights/best.folo")).unwrap();
     corrupt_tensor_nan(ptr.ema_model().unwrap(), |n| n.starts_with("detect_head."));
@@ -515,34 +429,25 @@ fn partial_nan_joint_detection_preserves_best_checkpoint() {
             && !prep2.is_best
     );
     assert_eq!(std::fs::read(p_run.path().join("weights/best.folo")).unwrap(), ep1_bytes);
-}
 
-#[test]
-fn nan_vision_validation_discards_both_metrics() {
+    // 3. NaN vision validation discards both val_det_loss and val_map50.
     let v_dir = TestDir::new("omni-vnan-ds");
     let (v_tr, _, v_mcfg) = make_tiny_vision_ds(&v_dir, 4, 32, 6305);
-    let mut vtr = new_vision_tr(
-        v_mcfg,
-        6306,
-        v_tr.clone(),
-        Some(v_tr),
-        OmniTrainConfig {
-            use_ema: true,
-            val_every: 1,
-            best_metric: OmniBestMetric::joint_balanced(),
-            ..vision_cfg(2, 2, 6307)
-        },
-        None,
-    )
-    .unwrap();
-    let vr1 = vtr.train_epoch(0, None).unwrap().unwrap();
+    let vcfg = OmniTrainConfig {
+        use_ema: true,
+        val_every: 1,
+        best_metric: OmniBestMetric::joint_balanced(),
+        ..vision_cfg(2, 2, 6307)
+    };
+    let mut vtr = new_vision_tr(v_mcfg, 6306, v_tr.clone(), Some(v_tr), vcfg, None).unwrap();
+    let vr1 = run_epoch(&mut vtr, 0);
     assert!(
         vr1.is_best
             && vr1.val_det_loss.is_some_and(f32::is_finite)
             && vr1.val_map50.is_some_and(|v| (0.0..=1.0).contains(&v))
     );
     corrupt_tensor_nan(vtr.ema_model().unwrap(), |n| n.starts_with("detect_head."));
-    let vr2 = vtr.train_epoch(1, None).unwrap().unwrap();
+    let vr2 = run_epoch(&mut vtr, 1);
     assert!(vr2.val_det_loss.is_none() && vr2.val_map50.is_none() && !vr2.is_best);
 }
 

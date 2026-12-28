@@ -609,24 +609,54 @@ fn mask_boundary_lanes(
 mod tests {
     use super::*;
     use crate::objective::OmniObjectiveConfig;
-    use crate::test_util::tiny_disc_cfg;
+    use crate::test_util::{tensor_bits, tiny_disc_cfg};
     use folo_data::world::FrameBox;
     use folo_nn::Module;
     use folo_vision::model::HeadMode;
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_sf(
+        m: &FoloOmniModel,
+        gt: &Tensor,
+        prev: &Tensor,
+        act: &Tensor,
+        sel: &[u32],
+        bnd: &[u32],
+        drop: f32,
+        seed: u64,
+    ) -> (Tensor, Tensor) {
+        let (out, _, used) = apply_bptt_self_forcing(
+            m,
+            gt,
+            prev,
+            act,
+            None,
+            None,
+            None,
+            sel,
+            bnd,
+            false,
+            drop,
+            1,
+            false,
+            &mut Rng::seed(seed),
+        )
+        .unwrap();
+        (out, used)
+    }
 
     #[test]
     fn bptt_self_forcing_boundary_and_o2o_eval_perception_reuse() {
         let mcfg = tiny_disc_cfg(2).with_o2o_head(true).with_object_prior(true).with_reward_done(false);
         let model = FoloOmniModel::new(mcfg, &mut Rng::seed(731)).unwrap();
-        {
-            let _ng = no_grad();
+        folo_core::with_no_grad(|| {
             let mut prng = Rng::seed(732);
             for (n, p) in model.named_parameters() {
                 if n.contains("detect_head.o2o.") {
                     p.copy_from(&Tensor::randn(p.dims(), 0.0, 1.5, &mut prng)).unwrap();
                 }
             }
-        }
+        });
 
         let prev_ctx =
             Tensor::cat(&[Tensor::full([2, 3, 32, 32], 0.1), Tensor::full([2, 3, 32, 32], 0.75)], 1).unwrap();
@@ -634,23 +664,7 @@ mod tests {
             Tensor::cat(&[Tensor::full([2, 3, 32, 32], -0.5), Tensor::full([2, 3, 32, 32], -0.25)], 1)
                 .unwrap();
         let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
-        let (out, _, _) = apply_bptt_self_forcing(
-            &model,
-            &gt_ctx,
-            &prev_ctx,
-            &act,
-            None,
-            None,
-            None,
-            &[0],
-            &[1],
-            false,
-            0.0,
-            1,
-            false,
-            &mut Rng::seed(9),
-        )
-        .unwrap();
+        let (out, _) = run_sf(&model, &gt_ctx, &prev_ctx, &act, &[0], &[1], 0.0, 9);
         for (bi, ch, want) in [(0, 0, 0.75f32), (1, 0, -0.5), (1, 3, -0.25)] {
             assert!(
                 out.narrow(0, bi, 1)
@@ -683,7 +697,6 @@ mod tests {
             ..OmniObjectiveConfig::default()
         })
         .unwrap();
-        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         let step_reuse = || {
             obj.compute_joint_step_tensors(
                 &model,
@@ -709,63 +722,36 @@ mod tests {
         let reuse_ev = step_reuse();
         assert!(reuse_ev.ctx.is_none());
         assert_eq!(
-            bits(&reuse_ev.live_n3),
-            bits(&model.encode_frame_n3(&ctx.narrow(1, 3, 3).unwrap()).unwrap())
+            tensor_bits(&reuse_ev.live_n3),
+            tensor_bits(&model.encode_frame_n3(&ctx.narrow(1, 3, 3).unwrap()).unwrap())
         );
         let ref_o2m = model.extract_perception_context(&ctx).unwrap();
-        assert_eq!(
-            bits(
-                &resolve_bptt_sf_perception(&model, &ctx, Some(&reuse_ev), None, &[0, 1], 2, Device::Cpu)
-                    .unwrap()
-                    .s3
-            ),
-            bits(&ref_o2m.s3)
-        );
+        let res_s3 = |r: &StepPerceptionReuse| {
+            tensor_bits(
+                &resolve_bptt_sf_perception(&model, &ctx, Some(r), None, &[0, 1], 2, Device::Cpu).unwrap().s3,
+            )
+        };
+        assert_eq!(res_s3(&reuse_ev), tensor_bits(&ref_o2m.s3));
 
         model.train();
         let reuse_tr = step_reuse();
         assert!(reuse_tr.ctx.is_some());
-        assert_eq!(
-            bits(
-                &resolve_bptt_sf_perception(&model, &ctx, Some(&reuse_tr), None, &[0, 1], 2, Device::Cpu)
-                    .unwrap()
-                    .s3
-            ),
-            bits(&ref_o2m.s3)
-        );
+        assert_eq!(res_s3(&reuse_tr), tensor_bits(&ref_o2m.s3));
     }
 
     #[test]
     fn bptt_self_forcing_carries_dropped_actions_and_resets_at_boundary() {
         let mcfg = tiny_disc_cfg(2).with_object_prior(false).with_reward_done(false);
-        let null_id = 4u32; // tiny_disc_cfg has num_actions = 4
+        let null_id = 4u32;
         let model = FoloOmniModel::new(mcfg.clone(), &mut Rng::seed(741)).unwrap();
 
         let prev_ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.3, &mut Rng::seed(742));
         let gt_ctx_1 = Tensor::randn([2, 6, 32, 32], 0.0, 0.3, &mut Rng::seed(743));
         let gt_ctx_2 = Tensor::randn([2, 6, 32, 32], 0.0, 0.3, &mut Rng::seed(744));
 
-        // Step 0 -> 1: lane 0 selected with drop_prob=1.0, lane 1 crosses episode boundary.
         let act_0 = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
         let gt_act_1 = Tensor::from_vec(vec![1u32, 2, 0, 1], [2, 2]).unwrap();
-        let (ctx_1, _, used_1) = apply_bptt_self_forcing(
-            &model,
-            &gt_ctx_1,
-            &prev_ctx,
-            &act_0,
-            None,
-            None,
-            None,
-            &[0],
-            &[1],
-            false,
-            1.0,
-            1,
-            false,
-            &mut Rng::seed(745),
-        )
-        .unwrap();
-        // `used_1` dropped slot L-1 to null on lane 0, kept lane 1's GT action.
+        let (ctx_1, used_1) = run_sf(&model, &gt_ctx_1, &prev_ctx, &act_0, &[0], &[1], 1.0, 745);
         assert_eq!(used_1.to_vec::<u32>().unwrap(), vec![0, null_id, 2, 3]);
         let carried_1 = super::super::advance_carried_action_window(
             &used_1,
@@ -777,29 +763,9 @@ mod tests {
             Device::Cpu,
         )
         .unwrap();
-        // Lane 0 carries `[null_id, 2]` (shifted from `used_1` + new current GT action 2);
-        // Lane 1 resets to `[0, 1]` from `gt_act_1` because of boundary.
         assert_eq!(carried_1.to_vec::<u32>().unwrap(), vec![null_id, 2, 0, 1]);
 
-        // Step 1 -> 2: second consecutive drop on lane 0 produces `[null_id, null_id]` as the
-        // action tensor fed into self-forcing!
-        let (_, _, used_2) = apply_bptt_self_forcing(
-            &model,
-            &gt_ctx_2,
-            &ctx_1,
-            &carried_1,
-            None,
-            None,
-            None,
-            &[0],
-            &[],
-            false,
-            1.0,
-            1,
-            false,
-            &mut Rng::seed(746),
-        )
-        .unwrap();
+        let (_, used_2) = run_sf(&model, &gt_ctx_2, &ctx_1, &carried_1, &[0], &[], 1.0, 746);
         assert_eq!(used_2.to_vec::<u32>().unwrap(), vec![null_id, null_id, 0, 1]);
     }
 }

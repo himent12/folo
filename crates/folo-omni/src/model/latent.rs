@@ -12,7 +12,7 @@ use folo_world::{
 use super::{FoloOmniModel, FuturePyramid, OmniNeckFeatures};
 use crate::config::OmniModelConfig;
 use crate::engine::tiled::{OmniTileConfig, OmniTiledOutput};
-use crate::error::{Result, ensure_omni, omni_to_world_err};
+use crate::error::{Result, ensure_omni, omni_to_world_err, pub_accessors};
 
 pub(crate) fn validate_latent_omni_vae_compat(
     mcfg: &OmniModelConfig,
@@ -88,14 +88,11 @@ impl LatentOmniModel {
         Ok(Self { omni, vae })
     }
 
-    /// Borrow the underlying latent-space [`FoloOmniModel`].
-    pub fn omni(&self) -> &FoloOmniModel {
-        &self.omni
-    }
-
-    /// Borrow the underlying [`WorldVae`] spatial codec.
-    pub fn vae(&self) -> &WorldVae {
-        &self.vae
+    pub_accessors! {
+        /// Borrow the underlying latent-space [`FoloOmniModel`].
+        ref omni => omni: FoloOmniModel;
+        /// Borrow the underlying [`WorldVae`] spatial codec.
+        ref vae => vae: WorldVae;
     }
 
     /// Consume `self` and return `(omni, vae)`.

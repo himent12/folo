@@ -477,24 +477,23 @@ mod tests {
         model.eval();
 
         let (ctx1, act1) = (Tensor::zeros([1, 6, 32, 32]), Tensor::from_slice(&[0u32, 1], [1, 2]).unwrap());
+        let d = &model.dynamics;
         assert!(
-            model
-                .dynamics
-                .prepare_ode_cond(
-                    &ctx1,
-                    &act1,
-                    0.0,
-                    DType::F32,
-                    Device::Cpu,
-                    0,
-                    OdePairMode::Single,
-                    true,
-                    None,
-                    None,
-                    None,
-                    None
-                )
-                .is_err()
+            d.prepare_ode_cond(
+                &ctx1,
+                &act1,
+                0.0,
+                DType::F32,
+                Device::Cpu,
+                0,
+                OdePairMode::Single,
+                true,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
         );
 
         let (x_t, ctx, mem) = (
@@ -520,13 +519,13 @@ mod tests {
                 (mv(&prior.spatial), mv(&prior.cond), mv(prior.grounding.as_ref().unwrap()));
             let is_f16 = dt == DType::F16 || amp;
             let rtol = if is_f16 { tol } else { 0.0 };
+            let dyn_m = &m.dynamics;
             with_autocast(amp, || {
                 for &tau_val in &[0.0f32, 0.15] {
                     for &is_cfg in &[false, true] {
                         let (ea, mode, eff_b) =
                             if is_cfg { (&a2d, OdePairMode::Cfg, 4) } else { (&ad, OdePairMode::Single, 2) };
-                        let prep = m
-                            .dynamics
+                        let prep = dyn_m
                             .prepare_ode_cond(
                                 &cd,
                                 ea,
@@ -544,7 +543,7 @@ mod tests {
                             .unwrap();
                         if amp {
                             assert!(
-                                m.dynamics.in_conv.weight.has_f16_cache()
+                                dyn_m.in_conv.weight.has_f16_cache()
                                     && prep.prior_cond.as_ref().unwrap().dtype() == DType::F16
                                     && prep.scaled_c_last.dtype() == DType::F16
                             );
@@ -555,10 +554,9 @@ mod tests {
                         let (xi, cr, mr, psr, pcr) = (dup(&xd), dup(&cd), dup(&md), dup(&psd), dup(&pcd));
                         let taur = Tensor::full_with([eff_b], tau_val as f64, dt, dev).unwrap();
                         for &t_val in &[0.0f32, 1.0 / 3.0, 1.0] {
-                            let got =
-                                m.dynamics.forward_prepared(&xi, &prep, t_val, true, true, true).unwrap();
+                            let got = dyn_m.forward_prepared(&xi, &prep, t_val, true, true, true).unwrap();
                             let tr = Tensor::full_with([eff_b], t_val as f64, dt, dev).unwrap();
-                            let input = DynamicsInput {
+                            let inp = DynamicsInput {
                                 x_t: &xi,
                                 context: &cr,
                                 t: &tr,
@@ -568,18 +566,8 @@ mod tests {
                             };
                             let gr = Some(ObjGrounding::Pooled(&grd));
                             let (wv, wr, wd, wm, wd3, wc) = if is_cfg {
-                                let o = m
-                                    .dynamics
-                                    .forward_cfg_batched(
-                                        input,
-                                        Some(&psr),
-                                        Some(&pcr),
-                                        gr,
-                                        2,
-                                        true,
-                                        true,
-                                        true,
-                                    )
+                                let o = dyn_m
+                                    .forward_cfg_batched(inp, Some(&psr), Some(&pcr), gr, 2, true, true, true)
                                     .unwrap();
                                 (
                                     o.velocity,
@@ -590,10 +578,8 @@ mod tests {
                                     o.cond_eff_cond,
                                 )
                             } else {
-                                let o = m
-                                    .dynamics
-                                    .forward_velocity(input, Some(&psr), Some(&pcr), gr, true)
-                                    .unwrap();
+                                let o =
+                                    dyn_m.forward_velocity(inp, Some(&psr), Some(&pcr), gr, true).unwrap();
                                 (
                                     o.velocity,
                                     o.reward,
@@ -628,17 +614,20 @@ mod tests {
 
         check(&model, Device::Cpu, DType::F32, 1e-5, "cpu_f32", false);
         let Some(dev) = gpu() else { return };
-        let mut gm32 = model.clone_weights().unwrap();
-        gm32.to_device(dev).unwrap();
-        gm32.eval();
+        let gm = |dt: DType| {
+            let mut m = model.clone_weights().unwrap();
+            if dt != DType::F32 {
+                m.to_dtype(dt).unwrap();
+            }
+            m.to_device(dev).unwrap();
+            m.eval();
+            m
+        };
+        let gm32 = gm(DType::F32);
         check(&gm32, dev, DType::F32, 1e-5, "gpu_f32", false);
         if folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16) {
             check(&gm32, dev, DType::F32, 2e-3, "gpu_amp", true);
-            let mut gm16 = model.clone_weights().unwrap();
-            gm16.to_dtype(DType::F16).unwrap();
-            gm16.to_device(dev).unwrap();
-            gm16.eval();
-            check(&gm16, dev, DType::F16, 2e-3, "gpu_f16", false);
+            check(&gm(DType::F16), dev, DType::F16, 2e-3, "gpu_f16", false);
         }
     }
 }

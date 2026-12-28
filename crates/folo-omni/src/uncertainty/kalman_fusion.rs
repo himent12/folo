@@ -24,8 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::tta::{box_iou_f64, cmp_detection_desc};
 use crate::error::{
-    Result, builder_setters, check_nonneg_f32, check_pos_f32, check_prob_f32, check_unit_open_lo_f32,
-    ensure_omni,
+    Result, builder_setters, check_fields, check_nonneg_f32, check_pos_f32, check_prob_f32, ensure_omni,
 };
 
 use super::CalibratedDetection;
@@ -222,19 +221,14 @@ impl KalmanBoxFusionConfig {
 
     /// Validate all fusion thresholds and scale parameters.
     pub fn validate(&self) -> Result<()> {
-        const C: &str = "KalmanBoxFusionConfig";
-        for (name, v) in [
-            ("tau_gate", self.tau_gate),
-            ("min_std_px", self.min_std_px),
-            ("obs_base_rel_std", self.obs_base_rel_std),
-            ("pred_base_rel_std", self.pred_base_rel_std),
-        ] {
-            check_pos_f32(C, name, v)?;
-        }
-        for (name, v) in [("min_iou", self.min_iou), ("min_coast_score", self.min_coast_score)] {
-            check_prob_f32(C, name, v)?;
-        }
-        check_unit_open_lo_f32(C, "occlusion_coast_score_decay", self.occlusion_coast_score_decay)
+        check_fields!(
+            self,
+            "KalmanBoxFusionConfig",
+            pos: [tau_gate, min_std_px, obs_base_rel_std, pred_base_rel_std],
+            prob: [min_iou, min_coast_score],
+            unit_open_lo: [occlusion_coast_score_decay],
+        );
+        Ok(())
     }
 }
 
@@ -571,61 +565,47 @@ mod tests {
     }
 
     #[test]
-    fn exact_precision_weighted_information_fusion_and_variance_reduction() -> Result<()> {
+    fn exact_fusion_gating_asymmetry_and_calibrated_dispersion() -> Result<()> {
         let obs = GaussianBox::new(make_det(10.0, 20.0, 30.0, 40.0, 0.4, 1), [16.0, 9.0, 16.0, 9.0])?;
         let pred = GaussianBox::new(make_det(14.0, 22.0, 34.0, 42.0, 0.9, 1), [4.0, 9.0, 4.0, 9.0])?;
         let res = fuse_gaussian_box_pair(&obs, &pred, CHI2_4DOF_99)?;
         assert!(res.gated_in);
-        // x-sides: lam_obs = 1/16, lam_pred = 1/4 => weights (0.2, 0.8), var_post = 16/5 = 3.2
-        // y-sides: lam_obs = 1/9, lam_pred = 1/9 => weights (0.5, 0.5), var_post = 4.5
         let b = res.fused.det.bbox;
-        assert!((b.x1 - 13.2).abs() < 1e-5, "x1={}", b.x1);
-        assert!((b.y1 - 21.0).abs() < 1e-5, "y1={}", b.y1);
-        assert!((b.x2 - 33.2).abs() < 1e-5, "x2={}", b.x2);
-        assert!((b.y2 - 41.0).abs() < 1e-5, "y2={}", b.y2);
-        assert!((res.fused.var_px2[0] - 3.2).abs() < 1e-5);
-        assert!((res.fused.var_px2[1] - 4.5).abs() < 1e-5);
-        // Posterior variance strictly smaller than both inputs on every side.
-        for i in 0..4 {
-            assert!(res.fused.var_px2[i] < obs.var_px2[i].min(pred.var_px2[i]));
+        for (got, want) in [
+            (b.x1, 13.2),
+            (b.y1, 21.0),
+            (b.x2, 33.2),
+            (b.y2, 41.0),
+            (res.fused.var_px2[0], 3.2),
+            (res.fused.var_px2[1], 4.5),
+            (res.mahalanobis_sq, 16.0 / 20.0 + 4.0 / 18.0 + 16.0 / 20.0 + 4.0 / 18.0),
+            (res.w2_sq, 48.0),
+        ] {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
         }
-        // d_M^2 = 4^2/20 + 2^2/18 + 4^2/20 + 2^2/18 = 0.8 + 2/9 + 0.8 + 2/9 = 2.04444...
-        let expected_dm2 = 16.0 / 20.0 + 4.0 / 18.0 + 16.0 / 20.0 + 4.0 / 18.0;
-        assert!((res.mahalanobis_sq - expected_dm2).abs() < 1e-5);
-        // W_2^2 = (16+4+16+4) + ((4-2)^2 + 0 + (4-2)^2 + 0) = 40 + 8 = 48.0
-        assert!((res.w2_sq - 48.0).abs() < 1e-5);
-        Ok(())
-    }
+        assert!((0..4).all(|i| res.fused.var_px2[i] < obs.var_px2[i].min(pred.var_px2[i])));
 
-    #[test]
-    fn mahalanobis_gating_prevents_smearing_on_teleportation_or_class_mismatch() -> Result<()> {
-        let obs_teleported =
-            GaussianBox::new(make_det(200.0, 200.0, 220.0, 220.0, 0.95, 0), [4.0, 4.0, 4.0, 4.0])?;
-        let pred_old = GaussianBox::new(make_det(20.0, 20.0, 40.0, 40.0, 0.90, 0), [4.0, 4.0, 4.0, 4.0])?;
-        let res = fuse_gaussian_box_pair(&obs_teleported, &pred_old, CHI2_4DOF_99)?;
-        assert!(!res.gated_in);
-        assert!(res.mahalanobis_sq > CHI2_4DOF_99);
-        assert_eq!(res.fused, obs_teleported, "gated-out box must remain bit-exact untouched");
+        // Teleportation & class mismatch gating.
+        let obs_tp = GaussianBox::new(make_det(200.0, 200.0, 220.0, 220.0, 0.95, 0), [4.0; 4])?;
+        let pred_old = GaussianBox::new(make_det(20.0, 20.0, 40.0, 40.0, 0.90, 0), [4.0; 4])?;
+        let r_tp = fuse_gaussian_box_pair(&obs_tp, &pred_old, CHI2_4DOF_99)?;
+        assert!(!r_tp.gated_in && r_tp.mahalanobis_sq > CHI2_4DOF_99 && r_tp.fused == obs_tp);
+        let r_cls = fuse_gaussian_box_pair(
+            &obs_tp,
+            &GaussianBox::new(make_det(20.0, 20.0, 40.0, 40.0, 0.90, 2), [4.0; 4])?,
+            1e9,
+        )?;
+        assert!(!r_cls.gated_in && r_cls.fused == obs_tp);
 
-        let wrong_class = GaussianBox::new(make_det(20.0, 20.0, 40.0, 40.0, 0.90, 2), [4.0, 4.0, 4.0, 4.0])?;
-        let res_cls = fuse_gaussian_box_pair(&obs_teleported, &wrong_class, 1e9)?;
-        assert!(!res_cls.gated_in);
-        assert_eq!(res_cls.fused, obs_teleported);
-        Ok(())
-    }
+        // Asymmetric variances on thin box never invert geometry.
+        let r_asym = fuse_gaussian_box_pair(
+            &GaussianBox::new(make_det(10.0, 0.0, 11.0, 10.0, 0.5, 0), [100.0, 4.0, 0.01, 4.0])?,
+            &GaussianBox::new(make_det(12.0, 0.0, 14.0, 10.0, 0.8, 0), [1.0, 4.0, 100.0, 4.0])?,
+            CHI2_4DOF_99,
+        )?;
+        assert!(r_asym.gated_in && valid_box(r_asym.fused.det.bbox));
 
-    #[test]
-    fn asymmetric_variances_on_thin_box_never_invert_geometry() -> Result<()> {
-        let obs = GaussianBox::new(make_det(10.0, 0.0, 11.0, 10.0, 0.5, 0), [100.0, 4.0, 0.01, 4.0])?;
-        let pred = GaussianBox::new(make_det(12.0, 0.0, 14.0, 10.0, 0.8, 0), [1.0, 4.0, 100.0, 4.0])?;
-        let res = fuse_gaussian_box_pair(&obs, &pred, CHI2_4DOF_99)?;
-        assert!(res.gated_in);
-        assert!(valid_box(res.fused.det.bbox), "fused box inverted: {:?}", res.fused.det.bbox);
-        Ok(())
-    }
-
-    #[test]
-    fn calibrated_detection_dfl_spread_and_dynamics_dispersion_wire_cleanly() -> Result<()> {
+        // Calibrated detection DFL spread + dynamics dispersion.
         let cal = CalibratedDetection {
             det: make_det(10.0, 10.0, 30.0, 30.0, 0.25, 0),
             raw_score: 0.30,
@@ -635,140 +615,103 @@ mod tests {
             ensemble_agreement: Some(0.5),
             reliable: true,
         };
-        let obs = GaussianBox::from_calibrated(&cal, 1.0)?;
-        // conf_scale = 1 / sqrt(0.25) = 2.0 -> std = [4, 6, 4, 6] -> var = [16, 36, 16, 36].
-        assert!((obs.var_px2[0] - 16.0).abs() < 1e-4);
-        assert!((obs.var_px2[1] - 36.0).abs() < 1e-4);
-
-        let pred_sharp = GaussianBox::from_predicted_detection(
-            make_det(12.0, 12.0, 32.0, 32.0, 0.9, 0),
-            Some(0.0),
-            0.1,
-            1.0,
-        )?;
-        let pred_blur = GaussianBox::from_predicted_detection(
-            make_det(12.0, 12.0, 32.0, 32.0, 0.9, 0),
-            Some(0.5),
-            0.1,
-            1.0,
-        )?;
-        for i in 0..4 {
-            assert!(pred_blur.var_px2[i] > pred_sharp.var_px2[i]);
-        }
+        let obs_cal = GaussianBox::from_calibrated(&cal, 1.0)?;
+        assert!((obs_cal.var_px2[0] - 16.0).abs() < 1e-4 && (obs_cal.var_px2[1] - 36.0).abs() < 1e-4);
+        let d12 = make_det(12.0, 12.0, 32.0, 32.0, 0.9, 0);
+        let p_sharp = GaussianBox::from_predicted_detection(d12, Some(0.0), 0.1, 1.0)?;
+        let p_blur = GaussianBox::from_predicted_detection(d12, Some(0.5), 0.1, 1.0)?;
+        assert!((0..4).all(|i| p_blur.var_px2[i] > p_sharp.var_px2[i]));
         Ok(())
     }
 
     #[test]
-    fn occlusion_stress_trajectory_beats_noisy_obs_and_recovers_full_dropout() -> Result<()> {
-        // Simulate a 40-frame constant-velocity trajectory with:
-        // - frames 10..20: severe partial occlusion (high obs noise std=8px, low obs conf=0.15)
-        // - frames 20..25: full occlusion (obs dropped completely; anticipated prior carries track)
-        // - frame 30: genuine sudden teleport (+120px jump); gate must reject stale prior without smearing!
+    fn occlusion_stress_trajectory_and_convenience_validation() -> Result<()> {
         let mut rng = Rng::seed(2316);
         let cfg = KalmanBoxFusionConfig::default();
-        let (mut obs_err_partial, mut fused_err_partial) = (0.0f64, 0.0f64);
-        let mut partial_frames = 0usize;
-        let mut full_occ_recovered = 0usize;
-
-        let mut true_x = 40.0f32;
-        let mut true_y = 50.0f32;
-        let (vx, vy) = (2.5f32, 0.5f32);
-        let (w, h) = (24.0f32, 24.0f32);
+        let (mut obs_err, mut fused_err, mut partial, mut full_occ) = (0.0f64, 0.0f64, 0usize, 0usize);
+        let (mut tx, mut ty, vx, vy, w, h) = (40.0f32, 50.0f32, 2.5f32, 0.5f32, 24.0f32, 24.0f32);
+        let noisy = |x: f32, y: f32, s: f32, r: &mut Rng| {
+            Xyxy::new(x + r.normal() * s, y + r.normal() * s, x + w + r.normal() * s, y + h + r.normal() * s)
+        };
+        let l1 = |a: Xyxy, b: Xyxy| -> f64 {
+            a.to_array()
+                .into_iter()
+                .zip(b.to_array())
+                .map(|(u, v)| (f64::from(u) - f64::from(v)).abs())
+                .sum::<f64>()
+                * 0.25
+        };
 
         for frame in 0..40usize {
             if frame == 30 {
-                true_x += 120.0; // Sudden genuine teleport!
+                tx += 120.0;
             } else if frame > 0 {
-                true_x += vx;
-                true_y += vy;
+                tx += vx;
+                ty += vy;
             }
-            let gt = Xyxy::new(true_x, true_y, true_x + w, true_y + h);
-            let pred_x = if frame == 30 { true_x - 120.0 + vx } else { true_x };
-            let pred_box = Xyxy::new(
-                pred_x + rng.normal() * 1.2,
-                true_y + rng.normal() * 1.2,
-                pred_x + w + rng.normal() * 1.2,
-                true_y + h + rng.normal() * 1.2,
-            );
-            let pred =
-                GaussianBox::from_std(Detection { bbox: pred_box, score: 0.88, class: 0 }, [1.5; 4], 1.0)?;
-
+            let gt = Xyxy::new(tx, ty, tx + w, ty + h);
+            let px = if frame == 30 { tx - 120.0 + vx } else { tx };
+            let pred = GaussianBox::from_std(
+                Detection { bbox: noisy(px, ty, 1.2, &mut rng), score: 0.88, class: 0 },
+                [1.5; 4],
+                1.0,
+            )?;
             if (20..25).contains(&frame) {
-                // Total occlusion: detector drops object completely!
                 let out = fuse_temporal_gaussian_boxes(&[], &[pred], &cfg)?;
-                assert_eq!(out.coasted_count, 1);
-                assert_eq!(out.boxes.len(), 1);
-                assert!(matches!(out.boxes[0].source, TemporalFusionSource::PriorCoasted { pred_index: 0 }));
-                assert!(xyxy_iou_f64(out.boxes[0].gaussian.det.bbox, gt) > 0.75);
-                full_occ_recovered += 1;
+                assert!(
+                    out.coasted_count == 1
+                        && out.boxes.len() == 1
+                        && matches!(
+                            out.boxes[0].source,
+                            TemporalFusionSource::PriorCoasted { pred_index: 0 }
+                        )
+                        && xyxy_iou_f64(out.boxes[0].gaussian.det.bbox, gt) > 0.75
+                );
+                full_occ += 1;
             } else if frame == 30 {
-                // Sudden teleport: crisp observed detection must NOT be smeared toward stale prior.
                 let obs =
                     GaussianBox::from_std(Detection { bbox: gt, score: 0.95, class: 0 }, [1.2; 4], 1.0)?;
                 let out = fuse_temporal_gaussian_boxes(&[obs], &[pred], &cfg)?;
-                assert_eq!(out.matched_count, 0);
-                assert_eq!(out.gated_out_count, 1);
+                assert_eq!((out.matched_count, out.gated_out_count), (0, 1));
                 let obs_out = out
                     .boxes
                     .iter()
                     .find(|b| matches!(b.source, TemporalFusionSource::ObservedOnly { gated_out: true, .. }))
-                    .expect("teleported obs preserved");
-                assert_eq!(obs_out.gaussian.det.bbox, gt, "teleported box must not be smeared");
+                    .unwrap();
+                assert_eq!(obs_out.gaussian.det.bbox, gt);
             } else if (10..20).contains(&frame) {
-                // Partial occlusion: noisy observed box (std=7px) fused with crisp physics prior (std=1.5px).
-                let obs_box = Xyxy::new(
-                    true_x + rng.normal() * 7.0,
-                    true_y + rng.normal() * 7.0,
-                    true_x + w + rng.normal() * 7.0,
-                    true_y + h + rng.normal() * 7.0,
-                );
-                let obs_box = if valid_box(obs_box) { obs_box } else { gt };
+                let raw_b = noisy(tx, ty, 7.0, &mut rng);
+                let obs_box = if valid_box(raw_b) { raw_b } else { gt };
                 let obs =
                     GaussianBox::from_std(Detection { bbox: obs_box, score: 0.22, class: 0 }, [7.0; 4], 1.0)?;
                 let out = fuse_temporal_gaussian_boxes(&[obs], &[pred], &cfg)?;
                 assert_eq!(out.matched_count, 1);
-                let fused_b = out.boxes[0].gaussian.det.bbox;
-                let l1 = |a: Xyxy, b: Xyxy| -> f64 {
-                    a.to_array()
-                        .into_iter()
-                        .zip(b.to_array())
-                        .map(|(u, v)| (f64::from(u) - f64::from(v)).abs())
-                        .sum::<f64>()
-                        * 0.25
-                };
-                obs_err_partial += l1(obs_box, gt);
-                fused_err_partial += l1(fused_b, gt);
-                partial_frames += 1;
+                obs_err += l1(obs_box, gt);
+                fused_err += l1(out.boxes[0].gaussian.det.bbox, gt);
+                partial += 1;
             }
         }
-        assert_eq!(full_occ_recovered, 5);
-        assert_eq!(partial_frames, 10);
-        let mean_obs = obs_err_partial / partial_frames as f64;
-        let mean_fused = fused_err_partial / partial_frames as f64;
-        assert!(
-            mean_fused < mean_obs * 0.4,
-            "expected Kalman fusion to cut partial-occlusion box error >2.5x: obs={mean_obs:.3}px vs fused={mean_fused:.3}px"
-        );
-        Ok(())
-    }
+        assert_eq!((full_occ, partial), (5, 10));
+        assert!((fused_err / partial as f64) < (obs_err / partial as f64) * 0.4);
 
-    #[test]
-    fn convenience_fuse_temporal_detections_and_validation() -> Result<()> {
-        let cfg = KalmanBoxFusionConfig::default().with_min_iou(0.1);
+        // Convenience wrapper & validation.
         let obs = [make_det(10.0, 10.0, 34.0, 34.0, 0.30, 0)];
         let pred = [make_det(12.0, 11.0, 36.0, 35.0, 0.90, 0)];
-        let out = fuse_temporal_detections(&obs, &pred, Some(0.05), &cfg)?;
-        assert_eq!(out.matched_count, 1);
-        assert_eq!(out.detections().len(), 1);
-        assert!(out.detections()[0].score > obs[0].score);
-
-        assert!(KalmanBoxFusionConfig::default().with_tau_gate(0.0).validate().is_err());
-        assert!(KalmanBoxFusionConfig::default().with_min_iou(1.5).validate().is_err());
+        let out = fuse_temporal_detections(&obs, &pred, Some(0.05), &cfg.with_min_iou(0.1))?;
+        assert!(
+            out.matched_count == 1 && out.detections().len() == 1 && out.detections()[0].score > obs[0].score
+        );
+        assert!(cfg.with_tau_gate(0.0).validate().is_err() && cfg.with_min_iou(1.5).validate().is_err());
         assert!(GaussianBox::new(obs[0], [0.0, 1.0, 1.0, 1.0]).is_err());
         assert!(GaussianBox::from_predicted_detection(pred[0], Some(1e30), 0.1, 1.0).is_err());
         let tiny = GaussianBox::new(obs[0], [f32::MIN_POSITIVE; 4])?;
-        let tiny_fused = fuse_gaussian_box_pair(&tiny, &tiny, CHI2_4DOF_99)?;
-        assert!(tiny_fused.fused.var_px2.iter().all(|&v| v.is_finite() && v >= f32::MIN_POSITIVE));
+        assert!(
+            fuse_gaussian_box_pair(&tiny, &tiny, CHI2_4DOF_99)?
+                .fused
+                .var_px2
+                .iter()
+                .all(|&v| v.is_finite() && v >= f32::MIN_POSITIVE)
+        );
         Ok(())
     }
 }

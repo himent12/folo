@@ -7,16 +7,7 @@
 mod common;
 mod rl_planner_deferred;
 
-use common::{
-    assert_close, assert_grads_close, assert_named_tensors_close, first_vision_batch, first_world_batch,
-    freeze_model, gpu, joint_cfg, make_arena_world_ds, make_tiny_arena_model, make_tiny_vision_ds,
-    new_vision_tr, private_gpu, to_cpu_f32, vision_cfg, zero_aux_obj_cfg,
-};
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_nn::Module;
-use folo_omni::{FoloOmniModel, OmniObjective, OmniObjectiveConfig, OmniTrainConfig, OmniTrainer};
-use folo_test_support::TestDir;
+use common::{prelude::*, *};
 
 fn wsum_grad(y: &Tensor, w: Option<&Tensor>, leaf: &Tensor) -> Tensor {
     let f = y.to_dtype(DType::F32).unwrap();
@@ -67,7 +58,7 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
 
     // 2. Finite-diff directional derivative check on F16 GPU index_select with duplicates.
     let (x_fd, dir) = (Tensor::randn([4, 3], 0.0, 0.5, &mut rng), Tensor::randn([4, 3], 0.0, 0.5, &mut rng));
-    let idx_fd = to_dev(&Tensor::from_slice(&[3u32, 1, 3, 0, 1], [5]).unwrap());
+    let idx_fd = to_dev(&t_u32(&[3, 1, 3, 0, 1], [5]));
     let w_fd = to_dev(&Tensor::randn([5, 3], 0.0, 0.5, &mut rng));
     let x_leaf = to_gpu_f16(&x_fd);
     let g_fd = wsum_grad(&x_leaf.index_select(0, &idx_fd).unwrap(), Some(&w_fd), &x_leaf);
@@ -76,47 +67,44 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
     let eval_f = |sign: f32| -> f32 {
         let _ng = no_grad();
         let xp = common::to_dev_dt(&x_fd.add(&dir.mul_scalar(sign * eps).unwrap()).unwrap(), dev, DType::F16);
-        xp.index_select(0, &idx_fd)
-            .unwrap()
-            .to_dtype(DType::F32)
-            .unwrap()
-            .mul(&w_fd)
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .to_device(Device::Cpu)
-            .unwrap()
-            .item::<f32>()
-            .unwrap()
+        to_cpu_f32(
+            &xp.index_select(0, &idx_fd)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .mul(&w_fd)
+                .unwrap()
+                .sum_all()
+                .unwrap(),
+        )[0]
     };
     let numeric = (eval_f(1.0) - eval_f(-1.0)) / (2.0 * eps);
     assert!((analytic - numeric).abs() <= 5e-2 + 3e-2 * numeric.abs());
 
     // 3. Offset/strided index_select_backward + duplicate gather_backward in F16.
-    let off_idx =
-        to_dev(&Tensor::from_slice(&[99u32, 2, 0, 2, 1, 77], [6]).unwrap()).narrow(0, 1, 4).unwrap();
+    let off_idx = to_dev(&t_u32(&[99, 2, 0, 2, 1, 77], [6])).narrow(0, 1, 4).unwrap();
     let (x_st, w_t) = (Tensor::randn([3, 5], 0.0, 0.5, &mut rng), Tensor::randn([5, 4], 0.0, 0.5, &mut rng));
     let (x_st_g, x_st_r) = (to_gpu_f16(&x_st), q_cpu(&x_st));
     let g_st_g =
         wsum_grad(&x_st_g.index_select(0, &off_idx).unwrap().t().unwrap(), Some(&to_dev(&w_t)), &x_st_g);
     let g_st_r = wsum_grad(
-        &x_st_r.index_select(0, &Tensor::from_slice(&[2u32, 0, 2, 1], [4]).unwrap()).unwrap().t().unwrap(),
+        &x_st_r.index_select(0, &t_u32(&[2, 0, 2, 1], [4])).unwrap().t().unwrap(),
         Some(&w_t),
         &x_st_r,
     );
     assert_eq!(g_st_g.dtype(), DType::F16);
-    assert_close(&g_st_g, &g_st_r, 5e-3, 5e-3, "f16 strided index_select bwd");
+    close(&g_st_g, &g_st_r, 5e-3, "f16 strided index_select bwd");
 
     let (gx_cpu, g_idx, gw_cpu) = (
         Tensor::randn([3, 4], 0.0, 0.6, &mut rng),
-        Tensor::from_slice(&[0u32, 2, 2, 1, 1, 1, 3, 0, 3], [3, 3]).unwrap(),
+        t_u32(&[0, 2, 2, 1, 1, 1, 3, 0, 3], [3, 3]),
         Tensor::randn([3, 3], 0.0, 0.5, &mut rng),
     );
     let (gx_r, gx_g) = (q_cpu(&gx_cpu), to_gpu_f16(&gx_cpu));
     let gg_r = wsum_grad(&gx_r.gather(1, &g_idx).unwrap(), Some(&gw_cpu), &gx_r);
     let gg_g = wsum_grad(&gx_g.gather(1, &to_dev(&g_idx)).unwrap(), Some(&to_dev(&gw_cpu)), &gx_g);
     assert_eq!(gg_g.dtype(), DType::F16);
-    assert_close(&gg_g, &gg_r, 5e-3, 5e-3, "f16 gather bwd");
+    close(&gg_g, &gg_r, 5e-3, "f16 gather bwd");
 
     // 4. Zero-length slices.
     let empty_idx = to_dev(&Tensor::from_slice(&[] as &[u32], [0]).unwrap());
@@ -134,9 +122,25 @@ fn gpu_f16_index_select_and_gather_backward_parity_duplicates_strided_and_empty(
 fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let Some(dev) = gpu() else { return };
 
-    // Part A: SequenceBatch u8 GPU upload matches f32 (< 1e-5 loss & param diff).
     let world_dir = TestDir::new("omni-w4-u8-world-parity");
     let world_ds = make_arena_world_ds(&world_dir, 2, 6, true, 4401);
+    let mk_world_trainer = |target_dev: Device, amp: bool, grad_accum: usize, sw: f32, stw: f32| {
+        let cfg = set_fields!(joint_cfg(2, 2, 4404);
+            grad_accum_steps = grad_accum, loader_workers = 0, lr0 = 3e-4, weight_decay = 1e-2,
+            use_ema = true, amp = amp, bptt_steps = 1, device = target_dev,
+            objective = set_fields!(OmniObjectiveConfig::sota_v2(); shortcut_consistency_weight = sw, shortcut_batch_fraction = 0.5, flow_straightness_weight = stw, straightness_batch_fraction = 0.5),
+        );
+        OmniTrainer::new_world(make_tiny_arena_model(4403, 2), world_ds.clone(), None, cfg, None).unwrap()
+    };
+    // Keep the model-heavy phases in separate stack frames on Windows.
+    check_world_upload(&world_ds, || mk_world_trainer(dev, false, 1, 0.25, 0.15));
+    check_vision_upload(dev);
+    check_shortcut_dedup(dev);
+    check_amp_stability(|device, amp| mk_world_trainer(device, amp, 2, 0.2, 0.15));
+}
+
+#[inline(never)]
+fn check_world_upload(world_ds: &Arc<dyn WorldDataset>, trainer: impl Fn() -> OmniTrainer) {
     let (batch_f32, batch_u8) = (
         first_world_batch(world_ds.clone(), 2, true, true, false, 4402),
         first_world_batch(world_ds.clone(), 2, true, true, true, 4402),
@@ -144,29 +148,7 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     assert!(!batch_f32.frames.is_empty() && batch_f32.frames_u8.is_empty());
     assert!(batch_u8.frames.is_empty() && !batch_u8.frames_u8.is_empty());
 
-    let mk_world_trainer = |target_dev: Device, amp: bool, grad_accum: usize, sw: f32, stw: f32| {
-        let cfg = OmniTrainConfig {
-            grad_accum_steps: grad_accum,
-            loader_workers: 0,
-            lr0: 3e-4,
-            weight_decay: 1e-2,
-            use_ema: true,
-            amp,
-            bptt_steps: 1,
-            device: target_dev,
-            objective: OmniObjectiveConfig {
-                shortcut_consistency_weight: sw,
-                shortcut_batch_fraction: 0.5,
-                flow_straightness_weight: stw,
-                straightness_batch_fraction: 0.5,
-                ..OmniObjectiveConfig::sota_v2()
-            },
-            ..joint_cfg(2, 2, 4404)
-        };
-        OmniTrainer::new_world(make_tiny_arena_model(4403, 2), world_ds.clone(), None, cfg, None).unwrap()
-    };
-    let (mut t_f32, mut t_u8) =
-        (mk_world_trainer(dev, false, 1, 0.25, 0.15), mk_world_trainer(dev, false, 1, 0.25, 0.15));
+    let (mut t_f32, mut t_u8) = (trainer(), trainer());
     let (l_f32, l_u8) =
         (t_f32.step_world_batch(&batch_f32).unwrap(), t_u8.step_world_batch(&batch_u8).unwrap());
     assert!(l_f32.is_finite() && l_u8.is_finite());
@@ -182,8 +164,10 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         1e-5,
         "u8 vs f32 world",
     );
+}
 
-    // Part B: VisionOnly Batch images_u8 GPU upload matches f32 (< 1e-5).
+#[inline(never)]
+fn check_vision_upload(dev: Device) {
     let vis_dir = TestDir::new("omni-w4-u8-vision-parity");
     let (vis_ds, _, vis_mcfg) = make_tiny_vision_ds(&vis_dir, 2, 32, 4410);
     let (vb_f32, vb_u8) = (
@@ -209,8 +193,10 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let (vl_f32, vl_u8) =
         (mk_vis().step_vision_batch(&vb_f32).unwrap(), mk_vis().step_vision_batch(&vb_u8).unwrap());
     assert!(vl_f32.is_finite() && vl_u8.is_finite() && (vl_f32.det - vl_u8.det).abs() < 1e-5);
+}
 
-    // Part C: GPU self-distill cached_student_ctx vs independent EMA parity + zero EMA grads.
+#[inline(never)]
+fn check_shortcut_dedup(dev: Device) {
     let mk_ema = |seed| {
         let mut m = make_tiny_arena_model(seed, 2);
         m.to_device(dev).unwrap();
@@ -221,15 +207,7 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let mut student = make_tiny_arena_model(4420, 2);
     student.to_device(dev).unwrap();
     let (ema_clone, ema_distinct) = (mk_ema(4420), mk_ema(4421));
-    let obj_dedup = OmniObjective::new(OmniObjectiveConfig {
-        t_zero_prob: 0.0,
-        shortcut_consistency_weight: 0.5,
-        shortcut_batch_fraction: 0.5,
-        flow_straightness_weight: 0.25,
-        straightness_batch_fraction: 0.5,
-        ..zero_aux_obj_cfg()
-    })
-    .unwrap();
+    let obj_dedup = OmniObjective::new(set_fields!(zero_aux_obj_cfg(); t_zero_prob = 0.0, shortcut_consistency_weight = 0.5, shortcut_batch_fraction = 0.5, flow_straightness_weight = 0.25, straightness_batch_fraction = 0.5)).unwrap();
     let mut drng = Rng::seed(4422);
     let x1_c =
         Tensor::randn([4, 3, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
@@ -237,21 +215,8 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
         Tensor::randn([4, 6, 32, 32], 0.0, 0.5, &mut drng).clamp(-1.0, 1.0).unwrap().to_device(dev).unwrap();
     let act_c = Tensor::from_vec(vec![0u32, 1, 2, 3, 4, 5, 6, 7], [4, 2]).unwrap().to_device(dev).unwrap();
     let step = |teacher: Option<&FoloOmniModel>| {
-        let (ol, _) = obj_dedup
-            .compute_joint_step(
-                &student,
-                teacher,
-                &x1_c,
-                &ctx_c,
-                &act_c,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &mut Rng::seed(4423),
-            )
-            .unwrap();
+        let ol =
+            joint_step_opt(&obj_dedup, &student, teacher, &x1_c, &ctx_c, &act_c, None, None, 4423).unwrap();
         let g = ol.total.backward().unwrap();
         (ol, g)
     };
@@ -267,10 +232,12 @@ fn omni_trainer_u8_gpu_upload_add_owned_amp_f16_and_shortcut_dedup_parity() {
     let (ol_ema, g_ema) = step(Some(&ema_distinct));
     assert!(ol_ema.is_finite() && ol_ema.shortcut > 0.0 && ol_ema.straightness > 0.0);
     assert!(ema_distinct.named_parameters().iter().all(|(_, tp)| g_ema.get(tp).is_none()));
+}
 
-    // Part D: AMP + grad_accum=2 + sota_v2() + u8_frames + isolated VRAM stability.
+#[inline(never)]
+fn check_amp_stability(trainer: impl FnOnce(Device, bool) -> OmniTrainer) {
     let Some((vram_dev, vram_ctx)) = private_gpu(17) else { return };
-    let mut t_amp = mk_world_trainer(vram_dev, vram_ctx.caps().shader_f16, 2, 0.2, 0.15);
+    let mut t_amp = trainer(vram_dev, vram_ctx.caps().shader_f16);
     let out1 = t_amp.run_steps(1, None, None).unwrap();
     vram_ctx.sync().unwrap();
     let v1 = vram_ctx.vram_stats();

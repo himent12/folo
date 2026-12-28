@@ -2,17 +2,8 @@
 //! 2-critic ensemble disagreement LCB penalty & reliability gating, conservative safety asymmetry,
 //! multi-replica flow uncertainty LCB, and serde/validation backward compatibility.
 
-use crate::common::*;
-use folo_api::{OmniAxis, OmniPlanObjective};
-use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace};
-use folo_nn::Module;
+use crate::common::{prelude::*, *};
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
-use folo_omni::{
-    FoloOmniModel, ObjectAwareBranchScorer, OmniActorCriticConfig, OmniCriticAgg, OmniPlanner,
-    OmniPlannerConfig, OmniRlFeatureMode, OmniRolloutEngine,
-};
 use folo_world::{BatchedNoiseMode, PlannerConfig, SymlogTwoHot};
 
 fn make_risk_model(num_actions: usize, seed: u64) -> FoloOmniModel {
@@ -43,7 +34,6 @@ fn make_risk_model(num_actions: usize, seed: u64) -> FoloOmniModel {
 #[test]
 fn critic_ensemble_disagreement_lcb_and_reliability_gate() {
     let model = make_risk_model(2, 4101);
-    let sample_cfg = sample_euler(1, true);
     let frames = test_images(32, 32, &[3, 19]);
     let space = ActionSpace::Discrete { names: vec!["risky_a".into(), "safe_b".into()] };
 
@@ -69,8 +59,7 @@ fn critic_ensemble_disagreement_lcb_and_reliability_gate() {
     };
     let feats_ab = Tensor::cat(&[extract(&mut rollout, 0), extract(&mut rollout, 1)], 0).unwrap().detach();
 
-    let targets_c0 = Tensor::from_slice(&[4.0f32, 1.5], [2]).unwrap();
-    let targets_c1 = Tensor::from_slice(&[-0.5f32, 1.5], [2]).unwrap();
+    let (targets_c0, targets_c1) = (t_f32(&[4.0, 1.5], [2]), t_f32(&[-0.5, 1.5], [2]));
     let mut opt =
         AdamW::new(StandardGroups::from_module(ac.active_critics_module()).into_groups(0.08, 0.9, 0.0))
             .unwrap();
@@ -101,18 +90,14 @@ fn critic_ensemble_disagreement_lcb_and_reliability_gate() {
     };
     assert!(mean_a > mean_b + 0.1 && std_a > 1.5 && std_b < 0.15);
 
-    let cfg_neutral = OmniPlannerConfig::new(
+    let cfg_neutral = plan_cfg(
         PlannerConfig::exhaustive(1).with_discount(1.0).with_survival_weighting(false),
         neural_obj(),
     )
     .with_value_weight(1.0)
     .with_critic_uncertainty_beta(0.0)
     .with_max_plan_uncertainty(Some(0.5));
-
-    let mut planner = OmniPlanner::new(model, sample_cfg, space, cfg_neutral.clone())
-        .unwrap()
-        .with_actor_critic(ac)
-        .unwrap();
+    let mut planner = mk_planner(model, 1, true, space, cfg_neutral.clone()).with_actor_critic(ac).unwrap();
     let rep_neutral = planner.plan_from_state_report(&root_state).unwrap();
     assert!(
         rep_neutral.plan.best_action == Action::Discrete(0)
@@ -190,29 +175,24 @@ fn conservative_safety_asymmetry_horizon_decay_and_confidence_weighting() {
     let model = make_risk_model(2, 4201);
     with_named_params(&model, |name, p| {
         if name.contains("detect_head.cls.p3.out.bias") {
-            p.copy_from(&Tensor::from_slice(&[0.6f32, 0.6, 0.6], [3]).unwrap()).unwrap();
+            p.copy_from(&t_f32(&[0.6, 0.6, 0.6], [3])).unwrap();
         }
     });
-    let sample_cfg = sample_euler(1, true);
     let frames = test_images(32, 32, &[5, 11]);
     let space = ActionSpace::Discrete { names: vec!["left".into(), "right".into()] };
     let nms = nms_conf_iou(0.05, 0.5);
     let base_pcfg = PlannerConfig::exhaustive(2).with_discount(1.0).with_survival_weighting(false);
 
     let run_pair = |obj: Vec<OmniPlanObjective>| {
-        let c_base = OmniPlannerConfig::new(base_pcfg.clone(), obj).with_nms(nms.clone());
+        let c_base = plan_cfg(base_pcfg.clone(), obj).with_nms(nms.clone());
         let c_dec =
             c_base.clone().with_horizon_reliability_decay(0.5).with_confidence_weighted_objectives(true);
-        (
-            OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), c_base)
-                .unwrap()
+        let run = |c| {
+            mk_planner(model.clone_weights().unwrap(), 1, true, space.clone(), c)
                 .plan_from_context_frames_report(&frames)
-                .unwrap(),
-            OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), c_dec)
                 .unwrap()
-                .plan_from_context_frames_report(&frames)
-                .unwrap(),
-        )
+        };
+        (run(c_base), run(c_dec))
     };
     let (r_app_base, r_app_dec) = run_pair(vec![OmniPlanObjective::Approach {
         actor_class: "actor".into(),
@@ -247,45 +227,40 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     let space = disc_space(3);
     let obj = neural_obj();
 
-    let run_rep = |m: &FoloOmniModel, scfg, cfg: OmniPlannerConfig| {
-        OmniPlanner::new(m.clone_weights().unwrap(), scfg, space.clone(), cfg)
-            .unwrap()
+    let run_rep = |m: &FoloOmniModel, det: bool, cfg: OmniPlannerConfig| {
+        mk_planner(m.clone_weights().unwrap(), 1, det, space.clone(), cfg)
             .plan_from_context_frames_report(&frames)
             .unwrap()
     };
-    let det_sample = sample_euler(1, true);
     for pcfg in [
         PlannerConfig::exhaustive(2).with_seed(13),
         PlannerConfig::beam_search(2, 2).with_seed(13),
         PlannerConfig::cem(2, 6, 3, 1).with_seed(13),
         PlannerConfig::mppi(2, 6, 1.0).with_iterations(1).with_seed(13),
     ] {
-        let cfg_r1 = OmniPlannerConfig::new(pcfg.clone(), obj.clone()).with_uncertainty_replicas(1);
-        let cfg_r2 = OmniPlannerConfig::new(pcfg, obj.clone())
-            .with_uncertainty_replicas(2)
-            .with_flow_uncertainty_beta(0.0);
-        let (r1, r2) = (run_rep(&model, det_sample, cfg_r1), run_rep(&model, det_sample, cfg_r2));
+        let cfg_r1 = plan_cfg(pcfg.clone(), obj.clone()).with_uncertainty_replicas(1);
+        let cfg_r2 = plan_cfg(pcfg, obj.clone()).with_uncertainty_replicas(2).with_flow_uncertainty_beta(0.0);
+        let (r1, r2) = (run_rep(&model, true, cfg_r1), run_rep(&model, true, cfg_r2));
         let fstd = r2.flow_return_std.unwrap();
-        assert!(r1.flow_return_std.is_none() && fstd.is_finite() && fstd.abs() < 1e-6);
         assert!(
-            r1.plan.action_sequence == r2.plan.action_sequence
+            r1.flow_return_std.is_none()
+                && fstd.is_finite()
+                && fstd.abs() < 1e-6
+                && r1.plan.action_sequence == r2.plan.action_sequence
                 && (r1.plan.expected_return - r2.plan.expected_return).abs() < 1e-5
         );
     }
 
-    let stoch_sample = sample_euler(1, false);
     let base_pcfg = PlannerConfig::exhaustive(1).with_seed(29).with_survival_weighting(false);
     let rb0 = run_rep(
         &model,
-        stoch_sample,
-        OmniPlannerConfig::new(base_pcfg.clone(), obj.clone())
-            .with_uncertainty_replicas(3)
-            .with_flow_uncertainty_beta(0.0),
+        false,
+        plan_cfg(base_pcfg.clone(), obj.clone()).with_uncertainty_replicas(3).with_flow_uncertainty_beta(0.0),
     );
     let rb2 = run_rep(
         &model,
-        stoch_sample,
-        OmniPlannerConfig::new(base_pcfg, obj.clone())
+        false,
+        plan_cfg(base_pcfg, obj.clone())
             .with_uncertainty_replicas(3)
             .with_flow_uncertainty_beta(2.0)
             .with_max_plan_uncertainty(Some(0.0)),
@@ -300,14 +275,13 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
             && !rb2.reliable
     );
 
-    let mut p_indep = OmniPlanner::new(
+    let mut p_indep = mk_planner(
         make_risk_model(3, 4301),
-        stoch_sample,
+        1,
+        false,
         space.clone(),
-        OmniPlannerConfig::new(PlannerConfig::exhaustive(1).with_seed(29), obj.clone())
-            .with_uncertainty_replicas(2),
-    )
-    .unwrap();
+        plan_cfg(PlannerConfig::exhaustive(1).with_seed(29), obj.clone()).with_uncertainty_replicas(2),
+    );
     p_indep.engine_mut().set_noise_mode(BatchedNoiseMode::Independent);
     assert!(p_indep.plan_from_context_frames_report(&frames).is_err());
 
@@ -318,19 +292,13 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
             p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng_b)).unwrap();
         }
     });
-    let exh_cfg = OmniPlannerConfig::new(
-        PlannerConfig::exhaustive(1).with_seed(77).with_survival_weighting(false),
-        obj.clone(),
-    )
-    .with_uncertainty_replicas(3)
-    .with_flow_uncertainty_beta(4.0);
-    let beam_cfg = OmniPlannerConfig::new(
-        PlannerConfig::beam_search(1, 1).with_seed(77).with_survival_weighting(false),
-        obj.clone(),
-    )
-    .with_uncertainty_replicas(3)
-    .with_flow_uncertainty_beta(4.0);
-    let r_exh = run_rep(&m_beam, stoch_sample, exh_cfg);
+    let mk_u = |p: PlannerConfig| {
+        plan_cfg(p.with_seed(77).with_survival_weighting(false), obj.clone())
+            .with_uncertainty_replicas(3)
+            .with_flow_uncertainty_beta(4.0)
+    };
+    let r_exh = run_rep(&m_beam, false, mk_u(PlannerConfig::exhaustive(1)));
+    let beam_cfg = mk_u(PlannerConfig::beam_search(1, 1));
     for bs in [4usize, 2] {
         let rb =
             planner_eng(m_beam.clone_weights().unwrap(), bs, 1, false, 77, space.clone(), beam_cfg.clone())
@@ -344,13 +312,10 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
 
     let r_49 = run_rep(
         &m_beam,
-        det_sample,
-        OmniPlannerConfig::new(
-            PlannerConfig::exhaustive(1).with_seed(5).with_survival_weighting(false),
-            obj.clone(),
-        )
-        .with_uncertainty_replicas(49)
-        .with_max_plan_uncertainty(Some(0.0)),
+        true,
+        plan_cfg(PlannerConfig::exhaustive(1).with_seed(5).with_survival_weighting(false), obj.clone())
+            .with_uncertainty_replicas(49)
+            .with_max_plan_uncertainty(Some(0.0)),
     );
     assert!(r_49.flow_return_std == Some(0.0) && r_49.reliable);
 
@@ -365,13 +330,12 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
         PlannerConfig::cem(2, 4, 2, 2).with_seed(19),
         PlannerConfig::mppi(2, 4, 1.0).with_iterations(2).with_seed(19),
     ] {
-        let mcfg = OmniPlannerConfig::new(pcfg, obj.clone())
+        let mcfg = plan_cfg(pcfg, obj.clone())
             .with_uncertainty_replicas(2)
             .with_flow_uncertainty_beta(1.0)
             .with_critic_uncertainty_beta(1.0)
             .with_value_weight(0.0);
-        let rep = OmniPlanner::new(m_beam.clone_weights().unwrap(), stoch_sample, space.clone(), mcfg)
-            .unwrap()
+        let rep = mk_planner(m_beam.clone_weights().unwrap(), 1, false, space.clone(), mcfg)
             .plan_from_context_frames_with_actor_critic_report(&frames, &[], &ac_q)
             .unwrap();
         assert!(
@@ -403,14 +367,15 @@ fn config_serde_backward_compat_and_validation() {
     );
 
     let (space, classes, d) = (disc_space(2), vec!["actor".into()], OmniPlannerConfig::default());
-    for bad in [
-        d.clone().with_critic_uncertainty_beta(-0.1),
-        d.clone().with_flow_uncertainty_beta(f32::NAN),
-        d.clone().with_uncertainty_replicas(0),
-        d.clone().with_horizon_reliability_decay(-1.0),
-        d.clone().with_max_plan_uncertainty(Some(-0.01)),
-        d.with_max_plan_uncertainty(Some(f32::INFINITY)),
-    ] {
-        assert!(bad.validate(&space, &classes, 1).is_err());
-    }
+    check_bad_cases(
+        [
+            d.clone().with_critic_uncertainty_beta(-0.1),
+            d.clone().with_flow_uncertainty_beta(f32::NAN),
+            d.clone().with_uncertainty_replicas(0),
+            d.clone().with_horizon_reliability_decay(-1.0),
+            d.clone().with_max_plan_uncertainty(Some(-0.01)),
+            d.with_max_plan_uncertainty(Some(f32::INFINITY)),
+        ],
+        |c| c.validate(&space, &classes, 1),
+    );
 }

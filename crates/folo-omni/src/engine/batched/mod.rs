@@ -17,7 +17,7 @@ use folo_gpu::ForwardPlans;
 use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{BatchedNoiseMode, SampleConfig};
 
-use crate::error::{OmniError, Result, ensure_omni};
+use crate::error::{OmniError, Result, builder_setters, ensure_omni, pub_accessors};
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::helpers::{
@@ -146,40 +146,33 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self.model
     }
 
-    /// Number of parallel trajectories `B`.
-    pub fn batch_size(&self) -> usize {
-        self.state.batch_size
-    }
-
     /// Update the base Philox seed on the current batched state.
     pub(crate) fn set_seed(&mut self, seed: u64) {
         self.state.seed = seed;
     }
 
-    /// Active noise sharing strategy (`Shared` CRN by default).
-    pub fn noise_mode(&self) -> BatchedNoiseMode {
-        self.noise_mode
+    pub_accessors! {
+        /// Number of parallel trajectories `B`.
+        copy batch_size => state.batch_size: usize;
+        /// Active noise sharing strategy (`Shared` CRN by default).
+        copy noise_mode => noise_mode: BatchedNoiseMode;
+        /// Switch between [`BatchedNoiseMode::Shared`] (CRN) and [`BatchedNoiseMode::Independent`].
+        set set_noise_mode => noise_mode: BatchedNoiseMode;
+        /// Active Vision → World prior extraction mode (`FullEncode` by default).
+        copy prior_mode => prior_mode: BatchedPriorMode;
+        /// Switch between [`BatchedPriorMode::FullEncode`] and [`BatchedPriorMode::FuturePyramidReuse`].
+        set set_prior_mode => prior_mode: BatchedPriorMode;
+        /// Number of GPU Stage-1 perception/prior passes answered from a cached [`ForwardPlans`] replay.
+        call perception_plan_replays => perception_plans.replays() -> u64;
+        /// Reason the last GPU Stage-1 perception/prior plan recording was declined, if any.
+        call perception_plan_refusal => perception_plans.refusal() -> Option<String>;
+        /// Number of GPU `decode_branch_detections` calls answered from a cached [`ForwardPlans`] replay.
+        call future_head_plan_replays => future_head_plans.replays() -> u64;
     }
 
-    /// Switch between [`BatchedNoiseMode::Shared`] (CRN) and [`BatchedNoiseMode::Independent`].
-    pub fn set_noise_mode(&mut self, mode: BatchedNoiseMode) {
-        self.noise_mode = mode;
-    }
-
-    /// Active Vision → World prior extraction mode (`FullEncode` by default).
-    pub fn prior_mode(&self) -> BatchedPriorMode {
-        self.prior_mode
-    }
-
-    /// Switch between [`BatchedPriorMode::FullEncode`] and [`BatchedPriorMode::FuturePyramidReuse`].
-    pub fn set_prior_mode(&mut self, mode: BatchedPriorMode) {
-        self.prior_mode = mode;
-    }
-
-    /// Builder-style setter for [`BatchedPriorMode`].
-    pub fn with_prior_mode(mut self, mode: BatchedPriorMode) -> Self {
-        self.prior_mode = mode;
-        self
+    builder_setters! {
+        /// Builder-style setter for [`BatchedPriorMode`].
+        with_prior_mode(prior_mode: BatchedPriorMode);
     }
 
     /// Enable or disable [`ForwardPlans::run_many`] command-list caching (enabled by default).
@@ -188,21 +181,6 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         self.plans.set_enabled(on);
         self.perception_plans.set_enabled(on);
         self.future_head_plans.set_enabled(on);
-    }
-
-    /// Number of GPU Stage-1 perception/prior passes answered from a cached [`ForwardPlans`] replay.
-    pub fn perception_plan_replays(&self) -> u64 {
-        self.perception_plans.replays()
-    }
-
-    /// Reason the last GPU Stage-1 perception/prior plan recording was declined, if any.
-    pub fn perception_plan_refusal(&self) -> Option<String> {
-        self.perception_plans.refusal()
-    }
-
-    /// Number of GPU `decode_branch_detections` calls answered from a cached [`ForwardPlans`] replay.
-    pub fn future_head_plan_replays(&self) -> u64 {
-        self.future_head_plans.replays()
     }
 
     fn finish_broadcast_reset(

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{
     OmniError, Result, builder_setters, check_mul_usize, check_prob_f32, check_range_usize, ensure_omni,
+    pub_accessors,
 };
 
 /// Maximum recurrent spatial memory width (`memory_channels`), matching `folo-world`.
@@ -475,22 +476,23 @@ impl OmniModelConfig {
         self
     }
 
-    /// Effective spatial downsampling factor of the dynamics core (`1` in pixel mode,
-    /// `latent_downsample` in latent mode).
-    pub const fn effective_downsample(&self) -> usize {
-        if self.latent_space { self.latent_downsample } else { 1 }
-    }
-
-    /// Input channels fed into [`crate::OmniPerceptionEncoder`] (`3` in pixel mode or when
-    /// `pixel_perception == true`, else `latent_channels`).
-    pub const fn perception_in_channels(&self) -> usize {
-        if !self.latent_space || self.pixel_perception { 3 } else { self.latent_channels }
-    }
-
-    /// Spatial downsampling factor of [`crate::OmniPerceptionEncoder`] relative to input pixels
-    /// (`1` in pixel mode or when `pixel_perception == true`, else `latent_downsample`).
-    pub const fn perception_downsample(&self) -> usize {
-        if self.latent_space && !self.pixel_perception { self.latent_downsample } else { 1 }
+    pub_accessors! {
+        /// Effective spatial downsampling factor of the dynamics core (`1` in pixel mode,
+        /// `latent_downsample` in latent mode).
+        const effective_downsample(&self) -> usize => if self.latent_space { self.latent_downsample } else { 1 };
+        /// Input channels fed into [`crate::OmniPerceptionEncoder`] (`3` in pixel mode or when
+        /// `pixel_perception == true`, else `latent_channels`).
+        const perception_in_channels(&self) -> usize => if !self.latent_space || self.pixel_perception { 3 } else { self.latent_channels };
+        /// Spatial downsampling factor of [`crate::OmniPerceptionEncoder`] relative to input pixels
+        /// (`1` in pixel mode or when `pixel_perception == true`, else `latent_downsample`).
+        const perception_downsample(&self) -> usize => if self.latent_space && !self.pixel_perception { self.latent_downsample } else { 1 };
+        /// Effective P3–P5 detection head strides in input pixels (`[8, 16, 32]` in pixel or
+        /// `pixel_perception` mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).
+        const detection_strides(&self) -> [u32; 3] => self.p3_to_p5_strides();
+        /// Total input channels fed into the dynamics UNet stem (`latent_channels * (1 + context_len)`).
+        const dynamics_in_channels(&self) -> usize => self.latent_channels * (1 + self.context_len);
+        /// Context tensor channel count (`latent_channels * context_len`).
+        const context_channels(&self) -> usize => self.latent_channels * self.context_len;
     }
 
     /// Operating spatial resolution `[width, height]` fed into the dynamics core
@@ -512,27 +514,11 @@ impl OmniModelConfig {
         [8 * ds, 16 * ds, 32 * ds]
     }
 
-    /// Effective P3–P5 detection head strides in input pixels (`[8, 16, 32]` in pixel or
-    /// `pixel_perception` mode, `[8 * ds, 16 * ds, 32 * ds]` in coupled latent mode).
-    pub const fn detection_strides(&self) -> [u32; 3] {
-        self.p3_to_p5_strides()
-    }
-
     /// All active detection head strides in input pixels (`[4 * ds, 8 * ds, 16 * ds, 32 * ds]`
     /// when `p2_head = true`, else `[8 * ds, 16 * ds, 32 * ds]`).
     pub fn all_detection_strides(&self) -> Vec<u32> {
         let ds = self.perception_downsample() as u32;
         if self.p2_head { vec![4 * ds, 8 * ds, 16 * ds, 32 * ds] } else { vec![8 * ds, 16 * ds, 32 * ds] }
-    }
-
-    /// Total input channels fed into the dynamics UNet stem (`latent_channels * (1 + context_len)`).
-    pub const fn dynamics_in_channels(&self) -> usize {
-        self.latent_channels * (1 + self.context_len)
-    }
-
-    /// Context tensor channel count (`latent_channels * context_len`).
-    pub const fn context_channels(&self) -> usize {
-        self.latent_channels * self.context_len
     }
 
     /// True if `self` and `other` define identical model weights and architecture (ignoring the

@@ -11,21 +11,14 @@ mod planner_and_cache_regressions;
 mod regressions;
 mod sota_trainer_and_convergence;
 
+#[allow(hidden_glob_reexports)]
+pub use common::prelude::*;
 pub use common::*;
 
-use folo_api::OmniPlanObjective;
-use folo_core::{Tensor, no_grad};
 use folo_data::world::{
-    DoneFlag, EnvConfig, Environment, LoadedWorldDataset, WorldDataset, WorldSynthConfig, create_env,
-    open_world, write_world_synth,
+    EnvConfig, Environment, LoadedWorldDataset, WorldSynthConfig, create_env, open_world, write_world_synth,
 };
-use folo_nn::Module;
-use folo_omni::{
-    FoloOmniModel, OmniModelConfig, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainReport, OmniScale,
-};
-use folo_test_support::TestDir;
-use folo_vision::nms::NmsConfig;
-use folo_world::{SampleConfig, WorldActionConfig, symlog_f32};
+use folo_world::symlog_f32;
 
 pub fn make_tiny_model(action: WorldActionConfig, ctx_len: usize, mem_ch: usize, seed: u64) -> FoloOmniModel {
     common::make_tiny_model(action, ctx_len, mem_ch, false, seed)
@@ -37,33 +30,29 @@ pub fn sample_1_det() -> SampleConfig {
 
 pub fn make_drive_ds(dir: &TestDir, seed: u64) -> LoadedWorldDataset {
     write_world_synth(
-        &WorldSynthConfig {
-            environment: "drive".into(),
-            episodes: 2,
-            val_fraction: 0.0,
-            resolution: [32, 32],
-            max_steps: 6,
-            seed,
-            include_boxes: false,
-            ..Default::default()
-        },
+        &set_fields!(WorldSynthConfig::default(); environment = "drive".into(), episodes = 2, val_fraction = 0.0, resolution = [32, 32], max_steps = 6, seed = seed, include_boxes = false),
         dir.path(),
     )
     .unwrap();
     open_world(dir.path()).unwrap()
 }
 
-pub fn make_synthetic_episode(frames: usize, num_actions: usize, val: f32) -> OmniRlEpisode {
+fn make_ep(frames: usize, val: f32, acts: Vec<u32>, rewards: Option<Vec<f32>>) -> OmniRlEpisode {
     let t = frames - 1;
     OmniRlEpisode {
         num_frames: frames,
         frame_shape: [3, 32, 32],
         frames: vec![val; frames * 3 * 32 * 32],
-        actions_discrete: (0..t).map(|i| (i % num_actions) as u32).collect(),
+        actions_discrete: acts,
         actions_continuous: Vec::new(),
-        rewards: Some(vec![0.5f32; t]),
+        rewards,
         dones: vec![DoneFlag::Running; t],
     }
+}
+
+pub fn make_synthetic_episode(frames: usize, num_actions: usize, val: f32) -> OmniRlEpisode {
+    let t = frames - 1;
+    make_ep(frames, val, (0..t).map(|i| (i % num_actions) as u32).collect(), Some(vec![0.5f32; t]))
 }
 
 /// Wire a `FoloOmniModel`'s `cond_embed` + `reward_done_head` deterministically so discrete Action 2
@@ -73,23 +62,23 @@ pub fn wire_reward_favors_action_2(model: &FoloOmniModel) {
     let params: std::collections::HashMap<String, Tensor> = model.named_parameters().into_iter().collect();
     let spec = model.config().scale.spec();
     let cond_off = 2 * spec.dynamics[3] + 2 * spec.dynamics[0];
-    if let Some(fc1_w) = params.get("dynamics.reward_done_head.fc1.weight") {
-        let [od, id] = [fc1_w.dims()[0], fc1_w.dims()[1]];
-        let mut w = vec![0.0f32; od * id];
+    let write = |k: &str, f: &dyn Fn(&[usize], usize) -> Vec<f32>| {
+        if let Some(p) = params.get(k) {
+            p.copy_from(&Tensor::from_vec(f(p.dims(), p.numel()), p.dims()).unwrap()).unwrap();
+        }
+    };
+    write("dynamics.reward_done_head.fc1.weight", &|_, n| {
+        let mut w = vec![0.0f32; n];
         w[cond_off] = 1.0;
-        fc1_w.copy_from(&Tensor::from_vec(w, [od, id]).unwrap()).unwrap();
-    }
-    if let Some(rew_w) = params.get("dynamics.reward_done_head.reward_out.weight") {
-        let mut w = vec![0.0f32; rew_w.numel()];
+        w
+    });
+    write("dynamics.reward_done_head.reward_out.weight", &|_, n| {
+        let mut w = vec![0.0f32; n];
         w[0] = 3.0;
-        rew_w.copy_from(&Tensor::from_vec(w, rew_w.dims()).unwrap()).unwrap();
-    }
-    if let Some(rb) = params.get("dynamics.reward_done_head.reward_out.bias") {
-        rb.copy_from(&Tensor::full(rb.dims(), symlog_f32(0.0))).unwrap();
-    }
-    if let Some(db) = params.get("dynamics.reward_done_head.done_out.bias") {
-        db.copy_from(&Tensor::from_vec(vec![4.0f32, -4.0], db.dims()).unwrap()).unwrap();
-    }
+        w
+    });
+    write("dynamics.reward_done_head.reward_out.bias", &|_, n| vec![symlog_f32(0.0); n]);
+    write("dynamics.reward_done_head.done_out.bias", &|_, _| vec![4.0, -4.0]);
     for z in [
         "dynamics.reward_done_head.fc1.bias",
         "dynamics.reward_done_head.done_out.weight",
@@ -101,35 +90,27 @@ pub fn wire_reward_favors_action_2(model: &FoloOmniModel) {
         "dynamics.cond_embed.out_fc1.bias",
         "dynamics.cond_embed.out_fc2.bias",
     ] {
-        if let Some(p) = params.get(z) {
-            p.copy_from(&Tensor::zeros(p.dims())).unwrap();
-        }
+        write(z, &|_, n| vec![0.0; n]);
     }
-    for emb_key in ["dynamics.cond_embed.action.emb.weight", "dynamics.cond_embed.action_embed.weight"] {
-        if let Some(ae) = params.get(emb_key) {
-            let [r, c] = [ae.dims()[0], ae.dims()[1]];
-            let mut w = vec![0.0f32; r * c];
-            for row in 0..r {
-                w[row * c..(row + 1) * c].fill(if row == 2 { 3.0 } else { -1.5 });
-            }
-            ae.copy_from(&Tensor::from_vec(w, [r, c]).unwrap()).unwrap();
-        }
+    for k in ["dynamics.cond_embed.action.emb.weight", "dynamics.cond_embed.action_embed.weight"] {
+        write(k, &|d, n| {
+            let mut w = vec![-1.5; n];
+            w[2 * d[1]..3 * d[1]].fill(3.0);
+            w
+        });
     }
-    for id_k in [
+    for k in [
         "dynamics.cond_embed.action.proj.weight",
         "dynamics.cond_embed.out_fc1.weight",
         "dynamics.cond_embed.out_fc2.weight",
         "dynamics.cond_embed.mlp1.weight",
         "dynamics.cond_embed.mlp2.weight",
     ] {
-        if let Some(mw) = params.get(id_k) {
-            let [r, c] = [mw.dims()[0], mw.dims()[1]];
-            let mut w = vec![0.0f32; r * c];
-            for i in 0..r.min(c) {
-                w[i * c + i] = 1.0;
-            }
-            mw.copy_from(&Tensor::from_vec(w, [r, c]).unwrap()).unwrap();
-        }
+        write(k, &|d, n| {
+            let mut w = vec![0.0; n];
+            (0..d[0].min(d[1])).for_each(|i| w[i * d[1] + i] = 1.0);
+            w
+        });
     }
 }
 
@@ -162,23 +143,17 @@ fn arena_training(cfg: OmniRlTrainConfig) -> OmniRlTrainConfig {
             OmniPlanObjective::NeuralReward { weight: 1.0 },
         ])
         .with_sample(sample_1_det())
-        .with_nms(NmsConfig { conf: 0.05, ..NmsConfig::default() })
+        .with_nms(nms_conf(0.05))
 }
 
 fn assert_finite_training(report: &OmniRlTrainReport, iterations: usize) {
-    assert_eq!(report.iterations_completed, iterations);
-    assert!(report.final_critic_loss.is_finite());
-    assert!(report.final_actor_loss.is_finite());
+    assert!(
+        report.iterations_completed == iterations
+            && report.final_critic_loss.is_finite()
+            && report.final_actor_loss.is_finite()
+    );
 }
 
 fn unrewarded_episode(value: f32, actions: [u32; 3]) -> OmniRlEpisode {
-    OmniRlEpisode {
-        num_frames: 4,
-        frame_shape: [3, 32, 32],
-        frames: vec![value; 4 * 3 * 32 * 32],
-        actions_discrete: actions.to_vec(),
-        actions_continuous: Vec::new(),
-        rewards: None,
-        dones: vec![DoneFlag::Running; 3],
-    }
+    make_ep(4, value, actions.to_vec(), None)
 }

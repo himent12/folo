@@ -64,7 +64,92 @@ macro_rules! builder_setters {
     };
 }
 
-pub(crate) use {bail_omni, builder_setters, ensure_omni};
+/// Generate trivial public getters, setters, and zero-arg field delegations while preserving docs.
+macro_rules! pub_accessors {
+    () => {};
+    ($(#[$meta:meta])* copy $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $fn_name(&self) -> $ty { self.$($path).+ }
+        $crate::error::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* ref $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $fn_name(&self) -> &$ty { &self.$($path).+ }
+        $crate::error::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* mut $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $fn_name(&mut self) -> &mut $ty { &mut self.$($path).+ }
+        $crate::error::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* opt_ref $fn_name:ident => $($path:ident).+ : $ty:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $fn_name(&self) -> Option<&$ty> { self.$($path).+.as_ref() }
+        $crate::error::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* set $fn_name:ident => $field:ident : $ty:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $fn_name(&mut self, value: $ty) { self.$field = value; }
+        $crate::error::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* call $fn_name:ident => $field:ident . $method:ident() -> $ty:ty; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub fn $fn_name(&self) -> $ty { self.$field.$method() }
+        $crate::error::pub_accessors!($($rest)*);
+    };
+    ($(#[$meta:meta])* const $fn_name:ident(&$self:ident) -> $ty:ty => $body:expr; $($rest:tt)*) => {
+        $(#[$meta])*
+        pub const fn $fn_name(&$self) -> $ty { $body }
+        $crate::error::pub_accessors!($($rest)*);
+    };
+}
+
+/// Validate selected fields on `$self` via `check_*` helpers (`stringify!` for field names).
+macro_rules! check_fields {
+    ($self:expr, $ctx:expr $(,)?) => {};
+    ($self:expr, $ctx:expr, ge1: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_ge1($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, range: [$(($f:ident, $lo:expr, $hi:expr)),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_range_usize($ctx, stringify!($f), $self.$f, $lo, $hi)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, pos: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_pos_f32($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, nonneg: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_nonneg_f32($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, prob: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_prob_f32($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, unit_open_lo: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_unit_open_lo_f32($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, unit_open_hi: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_unit_open_hi_f32($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, pos_f64: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_pos_f64($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, nonneg_f64: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_nonneg_f64($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+    ($self:expr, $ctx:expr, unit_open_lo_f64: [$($f:ident),+ $(,)?] $(, $($rest:tt)*)?) => {{
+        $( $crate::error::check_unit_open_lo_f64($ctx, stringify!($f), $self.$f)?; )+
+        $crate::error::check_fields!($self, $ctx $(, $($rest)*)?);
+    }};
+}
+
+pub(crate) use {bail_omni, builder_setters, check_fields, ensure_omni, pub_accessors};
 
 /// Convert an [`OmniError`] into a [`folo_world::WorldError`] for [`folo_world::WorldModel`] impls.
 pub(crate) fn omni_to_world_err(err: OmniError) -> folo_world::WorldError {
@@ -99,61 +184,29 @@ pub(crate) fn check_range_usize(ctx: &str, name: &str, v: usize, min: usize, max
     Ok(())
 }
 
-pub(crate) fn check_nonneg_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    ensure_omni!(v.is_finite() && v >= 0.0, "{ctx}: {name} must be finite and >= 0.0, got {v}");
-    Ok(())
+macro_rules! def_check_float {
+    ($($(#[$meta:meta])* $name:ident($ty:ty, $desc:literal, |$v:ident| $pred:expr);)+) => {
+        $(
+            $(#[$meta])*
+            pub(crate) fn $name(ctx: &str, name: &str, $v: $ty) -> Result<()> {
+                ensure_omni!($v.is_finite() && ($pred), "{ctx}: {name} must be finite and {}, got {}", $desc, $v);
+                Ok(())
+            }
+        )+
+    };
 }
 
-pub(crate) fn check_prob_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    ensure_omni!(
-        v.is_finite() && (0.0..=1.0).contains(&v),
-        "{ctx}: {name} must be finite and in [0.0, 1.0], got {v}"
-    );
-    Ok(())
-}
-
-pub(crate) fn check_unit_open_lo_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    ensure_omni!(
-        v.is_finite() && v > 0.0 && v <= 1.0,
-        "{ctx}: {name} must be finite and in (0.0, 1.0], got {v}"
-    );
-    Ok(())
-}
-
-pub(crate) fn check_unit_open_hi_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    ensure_omni!(
-        v.is_finite() && (0.0..1.0).contains(&v),
-        "{ctx}: {name} must be finite and in [0.0, 1.0), got {v}"
-    );
-    Ok(())
+def_check_float! {
+    check_pos_f32(f32, "> 0.0", |v| v > 0.0);
+    check_nonneg_f32(f32, ">= 0.0", |v| v >= 0.0);
+    check_prob_f32(f32, "in [0.0, 1.0]", |v| (0.0..=1.0).contains(&v));
+    check_unit_open_lo_f32(f32, "in (0.0, 1.0]", |v| v > 0.0 && v <= 1.0);
+    check_unit_open_hi_f32(f32, "in [0.0, 1.0)", |v| (0.0..1.0).contains(&v));
+    #[cfg(not(target_arch = "wasm32"))] check_pos_f64(f64, "> 0.0", |v| v > 0.0);
+    #[cfg(not(target_arch = "wasm32"))] check_nonneg_f64(f64, ">= 0.0", |v| v >= 0.0);
+    #[cfg(not(target_arch = "wasm32"))] check_unit_open_lo_f64(f64, "in (0.0, 1.0]", |v| v > 0.0 && v <= 1.0);
 }
 
 pub(crate) fn check_mul_usize(ctx: &str, label: &str, a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b).ok_or_else(|| OmniError::Invalid(format!("{ctx}: {label} [{a}, {b}] overflows usize")))
-}
-
-pub(crate) fn check_pos_f32(ctx: &str, name: &str, v: f32) -> Result<()> {
-    ensure_omni!(v.is_finite() && v > 0.0, "{ctx}: {name} must be finite and > 0.0, got {v}");
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_pos_f64(ctx: &str, name: &str, v: f64) -> Result<()> {
-    ensure_omni!(v.is_finite() && v > 0.0, "{ctx}: {name} must be finite and > 0.0, got {v}");
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_nonneg_f64(ctx: &str, name: &str, v: f64) -> Result<()> {
-    ensure_omni!(v.is_finite() && v >= 0.0, "{ctx}: {name} must be finite and >= 0.0, got {v}");
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_unit_open_lo_f64(ctx: &str, name: &str, v: f64) -> Result<()> {
-    ensure_omni!(
-        v.is_finite() && v > 0.0 && v <= 1.0,
-        "{ctx}: {name} must be finite and in (0.0, 1.0], got {v}"
-    );
-    Ok(())
 }

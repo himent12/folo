@@ -110,18 +110,17 @@ pub fn new_model(cfg: OmniModelConfig, seed: u64) -> FoloOmniModel {
 }
 
 pub fn perturb_zero_inits(model: &FoloOmniModel, rng: &mut Rng) {
-    let _g = no_grad();
-    for (name, p) in model.named_parameters() {
-        if name.contains("spatial_proj.")
-            || name.contains("cond_fc2.")
-            || name.contains("out_conv.")
-            || name.contains("film.proj.")
-            || name.contains("fuse_out.")
-            || name.ends_with(".gamma")
+    perturb_zero_inits_std(model, 0.15, true, rng);
+}
+
+fn perturb_zero_inits_std(model: &FoloOmniModel, std: f32, with_gate: bool, rng: &mut Rng) {
+    with_named_params(model, |name, p| {
+        if ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj."].iter().any(|k| name.contains(k))
+            || (with_gate && (name.contains("fuse_out.") || name.ends_with(".gamma")))
         {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, rng)).unwrap();
+            p.copy_from(&Tensor::randn(p.dims(), 0.0, std, rng)).unwrap();
         }
-    }
+    });
 }
 
 /// Keep model initialization and perturbation on the same RNG stream as the test inputs.
@@ -200,23 +199,22 @@ pub fn perturb_bn_and_gamma(m: &dyn Module, seed: u64) {
     let mut rng = Rng::seed(seed);
     let _ng = no_grad();
     for nt in m.named_tensors() {
-        let len = nt.tensor.numel();
-        let vals: Option<Vec<f32>> = if nt.name.ends_with(".bn.weight") {
-            Some((0..len).map(|i| if i % 2 == 0 { 0.7 } else { -1.2 } + 0.1 * rng.next_f32()).collect())
-        } else if nt.name.ends_with(".bn.bias") {
-            Some((0..len).map(|_| 0.2 + (rng.next_f32() - 0.5) * 0.8).collect())
-        } else if nt.name.ends_with(".bn.running_mean") {
-            Some((0..len).map(|_| (rng.next_f32() - 0.5) * 1.1).collect())
-        } else if nt.name.ends_with(".bn.running_var") {
-            Some((0..len).map(|_| 0.25 + rng.next_f32() * 2.0).collect())
-        } else if nt.name.ends_with(".gamma_id") {
-            Some((0..len).map(|i| 0.4 + (i % 4) as f32 * 0.3).collect())
+        let n = nt.name.as_str();
+        let f: fn(usize, &mut Rng) -> f32 = if n.ends_with(".bn.weight") {
+            |i, r| if i % 2 == 0 { 0.7 } else { -1.2 } + 0.1 * r.next_f32()
+        } else if n.ends_with(".bn.bias") {
+            |_, r| 0.2 + (r.next_f32() - 0.5) * 0.8
+        } else if n.ends_with(".bn.running_mean") {
+            |_, r| (r.next_f32() - 0.5) * 1.1
+        } else if n.ends_with(".bn.running_var") {
+            |_, r| 0.25 + r.next_f32() * 2.0
+        } else if n.ends_with(".gamma_id") {
+            |i, _| 0.4 + (i % 4) as f32 * 0.3
         } else {
-            None
+            continue;
         };
-        if let Some(v) = vals {
-            nt.tensor.copy_from(&Tensor::from_vec(v, nt.tensor.dims()).unwrap()).unwrap();
-        }
+        let v: Vec<f32> = (0..nt.tensor.numel()).map(|i| f(i, &mut rng)).collect();
+        nt.tensor.copy_from(&Tensor::from_vec(v, nt.tensor.dims()).unwrap()).unwrap();
     }
 }
 
@@ -315,15 +313,7 @@ pub fn make_calibrated_model(
 ) -> FoloOmniModel {
     let mut rng = Rng::seed(seed);
     let model = FoloOmniModel::new(tiny_3cls_cfg(action, ctx_len, mem_ch), &mut rng).unwrap();
-    with_named_params(&model, |name, p| {
-        if name.contains("spatial_proj.")
-            || name.contains("cond_fc2.")
-            || name.contains("out_conv.")
-            || name.contains("film.proj.")
-        {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.015, &mut rng)).unwrap();
-        }
-    });
+    perturb_zero_inits_std(&model, 0.015, false, &mut rng);
     model.eval();
     model
 }

@@ -177,124 +177,94 @@ mod tests {
     }
 
     #[test]
-    fn first_step_is_exact_and_ties_use_the_previous_raw_order() -> Result<()> {
-        let mut filter = ForecastBoxFilter::default();
-        let original = [det(-2., 1., 1), det(2., 1., 1), det(0., 1., 2)];
-        let mut first = original;
-        filter.update(&mut first)?;
-        assert_eq!(first, original);
-
-        // The class-2 match is exact. The two class-1 matches have identical
-        // scores and normalized squared edge error (2/8)^2.
+    fn forecast_box_filter_invariants_atomicity_limits_and_extremes() -> Result<()> {
+        // 1. First step exact, ties use previous raw order, third step uses filtered state.
+        let mut f = ForecastBoxFilter::default();
+        let orig = [det(-2., 1., 1), det(2., 1., 1), det(0., 1., 2)];
+        let mut first = orig;
+        f.update(&mut first)?;
+        assert_eq!(first, orig);
         let mut second = [det(0., 1., 1), det(0., 1., 2)];
-        filter.update(&mut second)?;
-        assert_eq!(second[0].class, 2);
-        assert_eq!(second[0].bbox, original[2].bbox);
+        f.update(&mut second)?;
+        assert_eq!((second[0].class, second[0].bbox), (2, orig[2].bbox));
         close(second[0].score, 25. / 27.);
-        let q = 8.0_f32 / 9.;
-        let local = (3. + q) * 0.25;
+        let (q, local) = (8.0_f32 / 9., (3. + 8.0_f32 / 9.) * 0.25);
         close(second[1].bbox.center().0, -q / 4.);
         close(second[1].bbox.width(), 8. + 2. * (1. - q.sqrt()).sqrt());
         close(second[1].score, local * 25. / 27.);
-
-        // The third step sees the filtered center, the unexpanded width,
-        // and the local score before horizon decay.
         let mut third = [det(0., 1., 1)];
-        filter.update(&mut third)?;
-        let support = local.sqrt() / (1. + 2. * (q / 32.).powi(2));
-        close(third[0].bbox.center().0, -support * q / 32.);
-        close(third[0].score, (3. + support) * 0.25 * 26. / 30.);
-        Ok(())
-    }
+        f.update(&mut third)?;
+        let sup = local.sqrt() / (1. + 2. * (q / 32.).powi(2));
+        close(third[0].bbox.center().0, -sup * q / 32.);
+        close(third[0].score, (3. + sup) * 0.25 * 26. / 30.);
 
-    #[test]
-    fn invalid_input_is_atomic_and_empty_frames_or_resets_break_association() -> Result<()> {
-        let mut filter = ForecastBoxFilter::default();
-        let original = det(0., 1., 2);
-        filter.update(&mut [original])?;
+        // 2. Invalid input is atomic; empty frames and reset break association.
+        f.reset();
+        let o0 = det(0., 1., 2);
+        f.update(&mut [o0])?;
         for bad in [
             det(1., f32::NAN, 1),
             det(1., 1.1, 1),
             det(f32::INFINITY, 1., 1),
-            Detection { bbox: Xyxy::default(), ..original },
+            Detection { bbox: Xyxy::default(), ..o0 },
         ] {
-            let mut invalid = [det(0., 0.3, 1), original, bad];
-            assert!(filter.update(&mut invalid).is_err());
-            assert_eq!(invalid[0].score, 0.3);
+            let mut inv = [det(0., 0.3, 1), o0, bad];
+            assert!(f.update(&mut inv).is_err() && inv[0].score == 0.3);
         }
-        filter.update(&mut [])?;
-        let mut box_now = [original];
-        filter.update(&mut box_now)?;
-        close(box_now[0].bbox.width(), 10.);
-        close(box_now[0].score, 0.75 * 26. / 30.);
-        filter.reset();
-        let mut first = [original];
-        filter.update(&mut first)?;
-        assert_eq!(first, [original]);
-        Ok(())
-    }
+        f.update(&mut [])?;
+        let mut now = [o0];
+        f.update(&mut now)?;
+        close(now[0].bbox.width(), 10.);
+        close(now[0].score, 0.75 * 26. / 30.);
+        f.reset();
+        let mut r0 = [o0];
+        f.update(&mut r0)?;
+        assert_eq!(r0, [o0]);
 
-    #[test]
-    fn fixed_point_and_uncertain_boxes_do_not_expand_recursively() -> Result<()> {
-        let mut filter = ForecastBoxFilter::default();
+        // 3. Fixed point and uncertain boxes do not expand recursively.
+        f.reset();
         for _ in 0..128 {
             let mut boxes = [det(0., 1., 0), det(0., 0.6, 1)];
-            filter.update(&mut boxes)?;
-            assert_eq!(boxes[0].bbox, det(0., 1., 0).bbox);
-            assert!(boxes[0].score > 1. / 3.);
-            assert!((8.0..=10.).contains(&boxes[1].bbox.width()));
-            assert!(boxes[1].score <= 0.6);
+            f.update(&mut boxes)?;
+            assert!(boxes[0].bbox == det(0., 1., 0).bbox && boxes[0].score > 1. / 3.);
+            assert!((8.0..=10.).contains(&boxes[1].bbox.width()) && boxes[1].score <= 0.6);
         }
-        Ok(())
-    }
 
-    #[test]
-    fn head_and_tail_stay_sorted_and_only_the_head_votes() -> Result<()> {
-        let mut filter = ForecastBoxFilter::default();
+        // 4. Head/tail stay sorted and only head votes.
+        f.reset();
         let mut boxes = vec![det(0., 0.8, 1); LIMIT + 4];
         boxes[LIMIT] = det(0., 0.8, 2);
-        filter.update(&mut boxes)?;
-        // Promote the former tail class. It has no history. The cut between
-        // the head and tail is a score tie and the tail keeps its geometry.
+        f.update(&mut boxes)?;
         boxes[0] = det(0., 0.8, 2);
-        filter.update(&mut boxes)?;
-        assert!(boxes.is_sorted_by(|a, b| a.score >= b.score));
-        assert_eq!(boxes[LIMIT - 1].class, 2);
+        f.update(&mut boxes)?;
+        assert!(boxes.is_sorted_by(|a, b| a.score >= b.score) && boxes[LIMIT - 1].class == 2);
         close(boxes[LIMIT - 1].score, 0.8 * 0.75 * 25. / 27.);
         close(boxes[LIMIT - 1].bbox.width(), 10.);
-        assert_eq!(boxes[LIMIT].bbox, det(0., 0.8, 2).bbox);
-        assert_eq!(boxes[LIMIT].score, boxes[LIMIT - 1].score);
-        Ok(())
-    }
+        assert_eq!((boxes[LIMIT].bbox, boxes[LIMIT].score), (det(0., 0.8, 2).bbox, boxes[LIMIT - 1].score));
 
-    #[test]
-    fn extreme_shapes_preserve_validity_and_bound_displacement() -> Result<()> {
-        let mut filter = ForecastBoxFilter::default();
+        // 5. Extreme shapes preserve validity and bound displacement.
+        f.reset();
         let huge = Detection { bbox: Xyxy::new(-f32::MAX, 0., f32::MAX, 1.), ..det(0., 1., 0) };
         let tiny = Detection { bbox: Xyxy::new(0., 0., f32::from_bits(1), 1.), ..huge };
-        // With no same-class support the 25% allowance would overflow
-        // each endpoint of the huge box. Keep both original axes.
-        filter.update(&mut [Detection { class: 1, ..tiny }])?;
+        f.update(&mut [Detection { class: 1, ..tiny }])?;
         let mut wide = [huge];
-        filter.update(&mut wide)?;
+        f.update(&mut wide)?;
         assert_eq!(wide[0].bbox, huge.bbox);
         let mut narrow = [tiny];
-        filter.update(&mut narrow)?;
+        f.update(&mut narrow)?;
         assert!(valid(narrow[0].bbox));
-        // The tiny same-class estimate pulls the width back enough to
-        // make both adjusted endpoints representable.
-        filter.update(&mut wide)?;
-        assert!(valid(wide[0].bbox));
-        assert!(wide[0].bbox.x1 > -f32::MAX && wide[0].bbox.x2 < f32::MAX);
-
+        f.update(&mut wide)?;
+        assert!(valid(wide[0].bbox) && wide[0].bbox.x1 > -f32::MAX && wide[0].bbox.x2 < f32::MAX);
         for (width, cx) in [(2., -400.), (4., 0.), (128., 100.), (8., -3.), (2., 9.)] {
-            let mut boxes =
+            let mut b =
                 [Detection { bbox: Xyxy::new(cx - width / 2., 0., cx + width / 2., 8.), ..det(0., 0.7, 0) }];
-            filter.update(&mut boxes)?;
-            let b = boxes[0].bbox;
-            assert!((b.center().0 - cx).abs() <= width / 16. + 1e-4);
-            assert!(b.width() >= width * 0.8 - 1e-4 && b.width() <= width * 1.5 + 1e-4);
-            assert!((0.0..=0.7).contains(&boxes[0].score));
+            f.update(&mut b)?;
+            let bb = b[0].bbox;
+            assert!(
+                (bb.center().0 - cx).abs() <= width / 16. + 1e-4
+                    && (width * 0.8 - 1e-4..=width * 1.5 + 1e-4).contains(&bb.width())
+                    && (0.0..=0.7).contains(&b[0].score)
+            );
         }
         Ok(())
     }

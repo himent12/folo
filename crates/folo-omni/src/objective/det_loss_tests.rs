@@ -80,16 +80,15 @@ fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fused() {
         "subcell_weight=0.25 must supervise unexpanded <8px boxes even when dfl_margin=4 (base={base_val}, sub={sub_val})"
     );
     let sub_grads = sub_cpu.tensor.backward().unwrap();
-    for t in [&h_cpu.box_raw, &h_cpu.cls_raw, h_cpu.iou_raw.as_ref().unwrap()] {
-        let g = sub_grads.get(t).unwrap().to_vec::<f32>().unwrap();
-        assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| v.abs() > 1e-7));
-    }
+    let assert_grads_active = |grads: &folo_core::Grads, h: &HeadOutputV2| {
+        for t in [&h.box_raw, &h.cls_raw, h.iou_raw.as_ref().unwrap()] {
+            let g = crate::test_util::to_cpu_f32(grads.get(t).unwrap());
+            assert!(g.iter().all(|v| v.is_finite()) && g.iter().any(|v| v.abs() > 1e-7));
+        }
+    };
+    assert_grads_active(&sub_grads, &h_cpu);
 
-    let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return;
-    }
-    let Ok(gpu_dev) = folo_gpu::init() else { return };
+    let Some((gpu_dev, ctx)) = crate::test_util::gpu_ctx() else { return };
     let (h_gpu_fused, h_gpu_host, caps_tuple) = (mk_head(gpu_dev), mk_head(gpu_dev), gpu_caps_tuple(&ctx));
     assert!(head_gpu_fused_supported(&h_gpu_fused, &targets, &obj_cfg.loss_cfg, gpu_dev, caps_tuple));
     let g_fused = compute_head_detection_loss(&h_gpu_fused, &targets, &obj_cfg, 0.5).unwrap();
@@ -115,23 +114,7 @@ fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fused() {
         ("o2o_box", &h_gpu_fused.o2o.as_ref().unwrap().0, &h_gpu_host.o2o.as_ref().unwrap().0),
         ("o2o_cls", &h_gpu_fused.o2o.as_ref().unwrap().1, &h_gpu_host.o2o.as_ref().unwrap().1),
     ] {
-        let grad = |grads: &folo_core::Grads, t: &Tensor, source: &str| {
-            grads
-                .get(t)
-                .unwrap_or_else(|| panic!("missing {source} grad for {name}"))
-                .to_device(Device::Cpu)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-        };
-        let (a, b_v) = (grad(&fg, ft, "fused"), grad(&hg, ht, "host"));
-        assert_eq!(a.len(), b_v.len(), "{name} grad len");
-        for (i, (&x, &y)) in a.iter().zip(&b_v).enumerate() {
-            assert!(
-                x.is_finite() && (x - y).abs() <= 2e-3 + 1e-3 * y.abs(),
-                "{name} grad[{i}]: fused {x} vs host {y}"
-            );
-        }
+        crate::test_util::assert_close(fg.get(ft).unwrap(), hg.get(ht).unwrap(), 2e-3, 1e-3, name);
     }
 
     // `stal_min_px = 16.0` runs natively on GPU via fused GPU TAL + STAL.
@@ -149,11 +132,7 @@ fn dfl_margin_gpu_fused_vs_host_parity_subcell_unexpanded_and_stal_fused() {
     assert!(sc.known_finite && sg.known_finite && sg.tensor.requires_grad());
     let (scv, sgv) = (item_cpu(&sc.tensor), item_cpu(&sg.tensor));
     assert!((scv - sgv).abs() <= 1e-3 + 1e-4 * scv.abs(), "STAL CPU {scv} vs GPU fused {sgv}");
-    let sg_grads = sg.tensor.backward().unwrap();
-    for t in [&h_stal_g.box_raw, &h_stal_g.cls_raw, h_stal_g.iou_raw.as_ref().unwrap()] {
-        let v = sg_grads.get(t).unwrap().to_device(Device::Cpu).unwrap().to_vec::<f32>().unwrap();
-        assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|x| x.abs() > 1e-7));
-    }
+    assert_grads_active(&sg.tensor.backward().unwrap(), &h_stal_g);
 }
 
 #[test]
@@ -190,11 +169,10 @@ fn fused_detect_dims_limits_and_per_head_gpu_fallback() {
         assert_eq!(fused_detect_dims_supported(b, a, nc, g, topk, rm, stal, (mwg, msm, mb)), want);
     }
 
-    let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-    if ctx.summary().device_type == "Cpu" {
+    let Some((gpu_dev, ctx)) = crate::test_util::gpu_ctx().filter(|(_, c)| c.summary().device_type != "Cpu")
+    else {
         return;
-    }
-    let Ok(gpu_dev) = folo_gpu::init() else { return };
+    };
     let mut rng = Rng::seed(711);
     let reg_max = 2usize;
     let targets = vec![

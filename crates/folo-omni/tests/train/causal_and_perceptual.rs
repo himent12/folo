@@ -1,17 +1,11 @@
 //! Causal high-`t` FuturePyramid calibration, zero-`x1` leakage under context corruption,
 //! self-perceptual loss gradient isolation, and `prior_grad_scale` exact scaling tests.
 
-use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
-use folo_nn::{EmaPowerConfig, ModelEma, Module};
+use folo_nn::{EmaPowerConfig, ModelEma};
 use folo_omni::objective::{scale_grad, scale_perception_ctx_grad};
-use folo_omni::{OmniObjective, OmniObjectiveConfig};
 
-use crate::common::{assert_bits_eq, max_abs_diff, tiny_disc_cfg, to_cpu_f32};
-use crate::{
-    assert_grad_nonzero, assert_param_grads_nonzero, clean_obj_cfg, find_param, joint_step_opt, mk_box,
-    new_model, perturb_zero_inits, tiny_arena_model_cfg, zero_aux_obj_cfg,
-};
+use crate::prelude::*;
+use crate::{set_fields, *};
 
 #[test]
 fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
@@ -39,17 +33,11 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
     //    and non-zero future_adapter grads.
     let mut prev_bits = None;
     for temporal_det_weight in [0.5f32, 0.0] {
-        let obj = OmniObjective::new(OmniObjectiveConfig {
-            t_zero_prob: 0.0,
-            logit_mean: 3.0,
-            logit_std: 0.01,
-            det_loss_weight: 0.0,
-            future_feat_weight: 0.25,
-            future_det_weight: 0.5,
-            temporal_corrupt_prob: 0.5,
-            temporal_det_weight,
-            ..clean_obj_cfg()
-        })
+        let obj = OmniObjective::new(set_fields!(clean_obj_cfg();
+            t_zero_prob = 0.0, logit_mean = 3.0, logit_std = 0.01, det_loss_weight = 0.0,
+            future_feat_weight = 0.25, future_det_weight = 0.5, temporal_corrupt_prob = 0.5,
+            temporal_det_weight = temporal_det_weight,
+        ))
         .unwrap();
         let (la, lb) = (step(&obj, &x1_a, 704), step(&obj, &x1_b, 704));
         assert!(la.is_finite() && la.future_det > 0.0 && la.future_feat > 0.0);
@@ -76,17 +64,11 @@ fn causal_priors_high_t_calibration_and_context_corrupt_have_zero_x1_leakage() {
     let mut clean_f3_t0 = None;
     for t_zero_prob in [0.0f32, 1.0] {
         let mk = |ctx_corr: f32, temp_w: f32| {
-            OmniObjective::new(OmniObjectiveConfig {
-                t_zero_prob,
-                logit_mean: 0.0,
-                logit_std: 1.0,
-                future_feat_weight: 0.25,
-                future_det_weight: 0.25,
-                temporal_corrupt_prob: 1.0,
-                context_corrupt_prob: ctx_corr,
-                temporal_det_weight: temp_w,
-                ..clean_obj_cfg()
-            })
+            OmniObjective::new(set_fields!(clean_obj_cfg();
+                t_zero_prob = t_zero_prob, logit_mean = 0.0, logit_std = 1.0, future_feat_weight = 0.25,
+                future_det_weight = 0.25, temporal_corrupt_prob = 1.0, context_corrupt_prob = ctx_corr,
+                temporal_det_weight = temp_w,
+            ))
             .unwrap()
         };
         let l_ref = step(&mk(0.0, 0.0), &x1_a, 777);
@@ -135,13 +117,9 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     let ema = mk_ema(&student);
 
     let mk_p = |det_w: f32, perc_w: f32| {
-        OmniObjective::new(OmniObjectiveConfig {
-            t_zero_prob: 0.5,
-            obj_flow_weight: 0.0,
-            det_loss_weight: det_w,
-            perceptual_loss_weight: perc_w,
-            ..zero_aux_obj_cfg()
-        })
+        OmniObjective::new(set_fields!(zero_aux_obj_cfg();
+            t_zero_prob = 0.5, obj_flow_weight = 0.0, det_loss_weight = det_w, perceptual_loss_weight = perc_w,
+        ))
         .unwrap()
     };
     let perc_only = mk_p(0.0, 0.5);
@@ -261,16 +239,9 @@ fn self_perceptual_loss_isolation_and_prior_grad_scale_exactness() {
     let raw_pctx = op_model.extract_perception_context(&ctx).unwrap();
     assert_bits_eq(&raw_pctx.n3, &scale_perception_ctx_grad(&raw_pctx, 0.25).unwrap().n3, "scale_pctx");
     let run_alpha = |alpha: f32| {
-        let obj = OmniObjective::new(OmniObjectiveConfig {
-            t_zero_prob: 1.0,
-            obj_flow_weight: 0.0,
-            prior_grad_scale: alpha,
-            ..zero_aux_obj_cfg()
-        })
-        .unwrap();
+        let obj = OmniObjective::new(set_fields!(zero_aux_obj_cfg(); t_zero_prob = 1.0, obj_flow_weight = 0.0, prior_grad_scale = alpha)).unwrap();
         let l = joint_step_opt(&obj, &op_model, None, &x1, &ctx, &act, None, None, 5).unwrap();
-        let g = l.total.backward().unwrap();
-        (l.flow, g)
+        (l.flow, l.total.backward().unwrap())
     };
     let ((f1, g1), (f25, g25), (f0, g0)) = (run_alpha(1.0), run_alpha(0.25), run_alpha(0.0));
     assert_eq!(f1.to_bits(), f25.to_bits());

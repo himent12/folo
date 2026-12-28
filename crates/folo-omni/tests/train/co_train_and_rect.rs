@@ -1,35 +1,22 @@
 //! Freeze-encoder epochs, differential LR groups, World + Vision co-training cadence/resume,
 //! and rectangular (`[128, 64]`, `[64, 32]`) VisionOnly & Joint aux-vision integration tests.
 
-use std::sync::Arc;
+use folo_data::world::WorldBoxSidecar;
+use folo_data::{AugmentConfig, BBox, Dataset, InMemoryDataset, Sample, Split};
+use folo_world::WorldOptimizerChoice;
 
-use folo_api::OmniTrainMode;
-use folo_data::world::{WorldBoxSidecar, WorldDataset};
-use folo_data::{AugmentConfig, BBox, Dataset, Image, InMemoryDataset, Sample, Split};
-use folo_omni::{OmniBestMetric, OmniModelConfig, OmniScale, OmniTrainConfig, OmniTrainer};
-use folo_test_support::TestDir;
-use folo_world::{WorldActionConfig, WorldOptimizerChoice};
-
-use crate::{
-    RenamedVisionDs, first_vision_batch, first_world_batch, joint_cfg, make_arena_world_ds,
-    make_tiny_vision_ds, mk_box, new_model, new_vision_tr, new_world_tr, resume_vis_cfg, snapshot_param_bits,
-    tiny_arena_model_cfg, tiny_disc_cfg, vision_cfg, wrap_world,
-};
+use crate::prelude::*;
+use crate::{set_fields, *};
 
 #[test]
 fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
     let mcfg = tiny_arena_model_cfg(2, 0).with_predictive_fusion(true).with_reward_done(false);
     let model = new_model(mcfg.clone(), 3401);
     for choice in [WorldOptimizerChoice::AdamW, WorldOptimizerChoice::MuSgd] {
-        let opt = OmniTrainConfig {
-            optimizer: choice,
-            lr0: 4e-4,
-            head_lr_scale: 3.0,
-            encoder_lr_scale: 0.25,
-            dynamics_lr_scale: 1.5,
-            weight_decay: 1e-2,
-            ..OmniTrainConfig::default()
-        }
+        let opt = set_fields!(OmniTrainConfig::default();
+            optimizer = choice, lr0 = 4e-4, head_lr_scale = 3.0, encoder_lr_scale = 0.25,
+            dynamics_lr_scale = 1.5, weight_decay = 1e-2,
+        )
         .build_optimizer(&model)
         .unwrap();
         let find = |n: &str| opt.groups().iter().find(|g| g.name == n).unwrap();
@@ -48,13 +35,9 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
     let frun = TestDir::new("omni-freeze-run");
     let train_ds = make_arena_world_ds(&wdir, 1, 4, true, 3402);
     let init_bits = snapshot_param_bits(&model);
-    let fcfg = OmniTrainConfig {
-        encoder_lr_scale: 0.5,
-        dynamics_lr_scale: 1.5,
-        freeze_encoder_epochs: 1,
-        weight_decay: 1e-2,
-        ..joint_cfg(2, 2, 3403)
-    };
+    let fcfg = set_fields!(joint_cfg(2, 2, 3403);
+        encoder_lr_scale = 0.5, dynamics_lr_scale = 1.5, freeze_encoder_epochs = 1, weight_decay = 1e-2,
+    );
     let mut ftr =
         OmniTrainer::new_world(model, train_ds.clone(), None, fcfg.clone(), Some(frun.path().to_path_buf()))
             .unwrap();
@@ -154,21 +137,12 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
         .with_class_names(ct_vmcfg.class_names)
         .with_reward_done(false);
     let init_m = new_model(ct_mcfg.clone(), 6103);
-    let ct_cfg = OmniTrainConfig {
-        mode: OmniTrainMode::WorldSelfSupervised,
-        epochs: 3,
-        lr0: 2e-3,
-        aux_vision_every: 3,
-        aux_vision_weight: 0.5,
-        ..joint_cfg(3, 2, 6104)
-    };
-    let aug = Some(AugmentConfig {
-        mosaic: 0.0,
-        mixup: 0.0,
-        copy_paste: 0.0,
-        fliplr: 0.5,
-        ..AugmentConfig::default()
-    });
+    let ct_cfg = set_fields!(joint_cfg(3, 2, 6104);
+        mode = OmniTrainMode::WorldSelfSupervised, lr0 = 2e-3, aux_vision_every = 3, aux_vision_weight = 0.5,
+    );
+    let aug = Some(
+        set_fields!(AugmentConfig::default(); mosaic = 0.0, mixup = 0.0, copy_paste = 0.0, fliplr = 0.5),
+    );
     let mut full = OmniTrainer::new_world(
         init_m.clone_weights().unwrap(),
         unboxed_w.clone(),
@@ -264,29 +238,14 @@ fn rectangular_vision_train_val_and_resume() {
     let rdir = TestDir::new("omni-rect-vision");
     let (r_tr, r_va) = (mk_rect_ds(Split::Train), mk_rect_ds(Split::Val));
     let rmcfg = tiny_disc_cfg([128, 64], 2, 2, 4).with_class_names(vec!["enemy".into(), "loot".into()]);
-    let rtcfg = OmniTrainConfig {
-        mode: OmniTrainMode::VisionOnly,
-        epochs: 2,
-        batch_size: 2,
-        val_every: 1,
-        best_metric: OmniBestMetric::joint_balanced(),
-        vision_augment: Some(AugmentConfig {
-            mosaic: 0.75,
-            mixup: 0.25,
-            copy_paste: 0.25,
-            fliplr: 0.5,
-            flipud: 0.25,
-            degrees: 5.0,
-            scale: 0.25,
-            translate: 0.1,
-            erasing_prob: 0.25,
-            ..AugmentConfig::default()
-        }),
-        cache_ram: true,
-        loader_workers: 2,
-        seed: 4242,
-        ..OmniTrainConfig::default()
-    };
+    let rtcfg = set_fields!(OmniTrainConfig::default();
+        mode = OmniTrainMode::VisionOnly, epochs = 2, batch_size = 2, val_every = 1,
+        best_metric = OmniBestMetric::joint_balanced(), cache_ram = true, loader_workers = 2, seed = 4242,
+        vision_augment = Some(set_fields!(AugmentConfig::default();
+            mosaic = 0.75, mixup = 0.25, copy_paste = 0.25, fliplr = 0.5, flipud = 0.25,
+            degrees = 5.0, scale = 0.25, translate = 0.1, erasing_prob = 0.25,
+        )),
+    );
     let ref_s = new_vision_tr(rmcfg.clone(), 11, r_tr.clone(), Some(r_va.clone()), rtcfg.clone(), None)
         .unwrap()
         .run(None, None)

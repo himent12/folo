@@ -3,31 +3,17 @@
 //! guards, continuous tanh-Jacobian & endpoint precision, `prev_n3` & channel validation, Dyna
 //! resize, and F16 frozen world model.
 
-use folo_api::OmniPlanObjective;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace, DoneFlag, EnvConfig, create_env};
-use folo_nn::Module;
-use folo_test_support::TestDir;
-use folo_vision::nms::NmsConfig;
-use folo_world::{PlannerConfig, SymlogTwoHot, WorldActionConfig, WorldVae, WorldVaeConfig, symlog_f32};
-
+use folo_data::world::{EnvConfig, create_env};
 use folo_omni::rl::simnorm;
-use folo_omni::{
-    FuturePyramid, LatentOmniModel, OMNI_RL_FAMILY, OMNI_RL_FORMAT_SPEC, OmniActorCritic,
-    OmniActorCriticConfig, OmniActorCriticMeta, OmniError, OmniPlannerConfig, OmniPolicyDist, OmniRlEpisode,
-    OmniRlTrainConfig, OmniRlTrainer, ReturnNormalizer, extract_rl_features_from_batched_state,
-    extract_rl_features_from_ctx, extract_rl_features_from_future, extract_rl_features_from_state,
-    load_omni_actor_critic, load_omni_actor_critic_from_bytes, save_omni_actor_critic,
-    write_omni_actor_critic_to_bytes,
-};
+use folo_world::{PlannerConfig, SymlogTwoHot, WorldVae, WorldVaeConfig, symlog_f32};
 
-use super::{
-    assert_close, assert_err_invalid, batched_eng, cont_act, copy_no_grad, disc_act, disc_space, gpu,
-    make_arena_world_ds, make_synthetic_episode, make_test_image, make_tiny_model, neural_obj, new_ac,
-    new_model, new_perturbed_model, rl_cfg, rl_sota_cfg, rollout_reset, small_ac_cfg, small_sota_ac_cfg,
-    test_images, tiny_arena_model_cfg, tiny_disc_cfg, with_named_params,
-};
+use super::*;
+
+#[test]
+fn invalid_action_precedes_invalid_unimix() {
+    let config = OmniActorCriticConfig { action: disc_act(0), unimix: 1.0, ..Default::default() };
+    assert!(matches!(config.validate(), Err(folo_omni::OmniError::World(_))));
+}
 
 #[test]
 fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
@@ -130,10 +116,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 4, continuous: Some(true) },
     )
     .unwrap();
-    assert!(matches!(
-        tr.collect_env_episodes(wrong_env.as_mut(), 1, 3, true, None),
-        Err(OmniError::Invalid(_))
-    ));
+    assert_err_invalid(tr.collect_env_episodes(wrong_env.as_mut(), 1, 3, true, None));
     let mut hi_env = super::arena_env(64, 6);
     assert_eq!(tr.collect_env_episodes(hi_env.as_mut(), 1, 4, false, None).unwrap().episodes_collected, 1);
     let pcfg = OmniPlannerConfig::new(PlannerConfig::cem(1, 3, 1, 1).with_seed(5), neural_obj());
@@ -148,8 +131,7 @@ fn latent_device_transfer_f16_frozen_wm_offline_grounding_and_dyna_resize() {
         && folo_core::backend::computes_f16(dev)
     {
         let fmcfg = tiny_disc_cfg([32, 32], 2, 2, 3).with_class_names(vec!["player".into(), "star".into()]);
-        let sp3 = disc_space(3);
-        let fep = make_synthetic_episode(4, 3, 0.2);
+        let (sp3, fep) = (disc_space(3), make_synthetic_episode(4, 3, 0.2));
         for (geo_q, use_fp) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut m = new_perturbed_model(fmcfg.clone(), 9101);
             m.to_dtype(DType::F16).unwrap();
@@ -241,24 +223,18 @@ fn validation_guards_continuous_precision_and_provenance() {
     let near_hi: f32 = 0.999_999_5;
     let exact_u = (0.5 * ((f64::from(near_hi) + 1.0) / (1.0 - f64::from(near_hi))).ln()) as f32;
     let lp1 = |d: &OmniPolicyDist, v: f32, sp: &ActionSpace| {
-        d.log_prob_continuous(&Tensor::from_slice(&[v], [1, 1]).unwrap(), sp)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()[0]
+        d.log_prob_continuous(&t_f32(&[v], [1, 1]), sp).unwrap().to_vec::<f32>().unwrap()[0]
     };
     let v_t = lp1(&d1, near_hi, &s1);
-    let v_r = d1
-        .log_prob_continuous_raw(&Tensor::from_slice(&[exact_u], [1, 1]).unwrap(), &s1)
-        .unwrap()
-        .to_vec::<f32>()
-        .unwrap()[0];
+    let v_r =
+        d1.log_prob_continuous_raw(&t_f32(&[exact_u], [1, 1]), &s1).unwrap().to_vec::<f32>().unwrap()[0];
     let (v_lo, v_hi) = (lp1(&d1, -1.0, &s1), lp1(&d1, 1.0, &s1));
     assert!((v_t - v_r).abs() < 1e-3 && v_lo.is_finite() && (v_lo - v_hi).abs() < 1e-3 && v_hi < v_t);
     let unit_s = ActionSpace::Continuous { dim: 1, low: vec![0.0], high: vec![1.0], names: vec!["t".into()] };
     let d1_std = mk_cont(1, 1, 0.0);
     assert!((lp1(&d1_std, 0.0, &unit_s) - lp1(&d1_std, 1.0, &unit_s)).abs() < 1e-4);
     for oob in [1.0001f32, -1.0001, f32::NAN] {
-        assert!(d1.log_prob_continuous(&Tensor::from_slice(&[oob], [1, 1]).unwrap(), &s1).is_err());
+        assert!(d1.log_prob_continuous(&t_f32(&[oob], [1, 1]), &s1).is_err());
     }
 
     // 3. SimNorm, PPO, gather_action_q_logits, ReturnNormalizer overflow, non-finite .folo, degenerate meta, OOB episode, action-space swap.
@@ -276,16 +252,7 @@ fn validation_guards_continuous_precision_and_provenance() {
             && OmniRlTrainConfig::default().with_ppo(2, 0.2).validate().is_ok()
     );
     let ac_q = OmniActorCritic::new(
-        OmniActorCriticConfig {
-            feature_dim: 8,
-            action: WorldActionConfig::Discrete { num_actions: 3 },
-            hidden_dim: 16,
-            num_layers: 1,
-            num_critics: 1,
-            twohot: SymlogTwoHot::new(15, 8.0).unwrap(),
-            use_q_critic: true,
-            ..Default::default()
-        },
+        set_fields!(OmniActorCriticConfig::default(); feature_dim = 8, action = disc_act(3), hidden_dim = 16, num_layers = 1, num_critics = 1, twohot = SymlogTwoHot::new(15, 8.0).unwrap(), use_q_critic = true),
         &mut rng,
     )
     .unwrap();
@@ -298,7 +265,7 @@ fn validation_guards_continuous_precision_and_provenance() {
     );
 
     assert!(
-        ReturnNormalizer { ema_lo: -3.0e38, ema_hi: 3.0e38, initialized: true, ..Default::default() }
+        set_fields!(ReturnNormalizer::default(); ema_lo = -3.0e38, ema_hi = 3.0e38, initialized = true)
             .validate()
             .is_err()
     );
@@ -307,46 +274,28 @@ fn validation_guards_continuous_precision_and_provenance() {
     let rn_prev = rn.clone();
     assert!(rn.update(&[-3.0e38, 3.0e38]).is_err() && rn == rn_prev);
 
-    let dir = TestDir::new("omni-rl-nan-io");
-    let sp3 = disc_space(3);
+    let (dir, sp3) = (TestDir::new("omni-rl-nan-io"), disc_space(3));
     for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let m = OmniActorCritic::new(
-            OmniActorCriticConfig {
-                feature_dim: 16,
-                action: WorldActionConfig::Discrete { num_actions: 3 },
-                hidden_dim: 16,
-                num_layers: 1,
-                num_critics: 2,
-                ..Default::default()
-            },
-            &mut Rng::seed(1001),
-        )
-        .unwrap();
-        {
-            let _ng = no_grad();
-            let p = &m.actor.named_tensors()[0].tensor;
-            let mut v = p.to_vec::<f32>().unwrap();
-            v[0] = bad_val;
-            p.copy_from(&Tensor::from_vec(v, p.dims()).unwrap()).unwrap();
-        }
-        assert!(matches!(
-            load_omni_actor_critic_from_bytes(
-                write_omni_actor_critic_to_bytes(&m, &sp3, None).unwrap(),
-                Device::Cpu
-            ),
-            Err(OmniError::Invalid(_))
+        let m = new_ac(
+            set_fields!(OmniActorCriticConfig::default(); feature_dim = 16, action = disc_act(3), hidden_dim = 16, num_layers = 1, num_critics = 2),
+            1001,
+        );
+        let p = &m.actor.named_tensors()[0].tensor;
+        let mut v = p.to_vec::<f32>().unwrap();
+        v[0] = bad_val;
+        copy_no_grad(p, &Tensor::from_vec(v, p.dims()).unwrap());
+        assert_err_invalid(load_omni_actor_critic_from_bytes(
+            write_omni_actor_critic_to_bytes(&m, &sp3, None).unwrap(),
+            Device::Cpu,
         ));
-        let p = dir.path().join("bad.folo");
-        save_omni_actor_critic(&p, &m, &sp3, None).unwrap();
-        assert!(matches!(load_omni_actor_critic(&p, Device::Cpu), Err(OmniError::Invalid(_))));
+        let path = dir.path().join("bad.folo");
+        save_omni_actor_critic(&path, &m, &sp3, None).unwrap();
+        assert_err_invalid(load_omni_actor_critic(&path, Device::Cpu));
     }
 
-    let mc1 = make_tiny_model(WorldActionConfig::Continuous { dim: 1 }, 2, 0, 8401);
-    let ac1 = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model(mc1.config()).with_hidden_dim(16).with_num_layers(1),
-        &mut Rng::seed(8402),
-    )
-    .unwrap();
+    let mc1 = make_tiny_model(cont_act(1), 2, 0, 8401);
+    let ac1 =
+        new_ac(OmniActorCriticConfig::for_model(mc1.config()).with_hidden_dim(16).with_num_layers(1), 8402);
     assert!(
         OmniActorCriticMeta {
             family: OMNI_RL_FAMILY.into(),
@@ -373,38 +322,23 @@ fn validation_guards_continuous_precision_and_provenance() {
         dones: vec![DoneFlag::Running, DoneFlag::Terminated],
     };
     assert!(
-        OmniRlTrainer::from_episodes(
-            mc1,
-            ac1,
-            s1,
-            OmniRlTrainConfig {
-                iterations: 1,
-                batch_size: 2,
-                imagination_horizon: 2,
-                bc_weight: 0.5,
-                ..Default::default()
-            },
-            vec![oob_ep]
-        )
-        .is_err()
+        OmniRlTrainer::from_episodes(mc1, ac1, s1, rl_cfg(1, 2, 2, 0).with_bc_weight(0.5), vec![oob_ep])
+            .is_err()
     );
 
     let ds_dir = TestDir::new("omni-rl-r2-swap");
     let ds = make_arena_world_ds(&ds_dir, 2, 5, false, 8201);
     let ActionSpace::Discrete { mut names } = ds.action_space().clone() else { unreachable!() };
     names.swap(0, 1);
-    let m9 = make_tiny_model(WorldActionConfig::Discrete { num_actions: 9 }, 2, 4, 8202);
-    let ac9 = OmniActorCritic::new(
-        OmniActorCriticConfig::for_model(m9.config()).with_hidden_dim(16).with_num_layers(1),
-        &mut Rng::seed(8203),
-    )
-    .unwrap();
+    let m9 = make_tiny_model(disc_act(9), 2, 4, 8202);
+    let ac9 =
+        new_ac(OmniActorCriticConfig::for_model(m9.config()).with_hidden_dim(16).with_num_layers(1), 8203);
     assert!(
         OmniRlTrainer::with_actor_critic(
             m9,
             ac9,
             ActionSpace::Discrete { names },
-            OmniRlTrainConfig { iterations: 1, batch_size: 2, imagination_horizon: 2, ..Default::default() },
+            rl_cfg(1, 2, 2, 0),
             ds.as_ref()
         )
         .is_err()
@@ -415,21 +349,19 @@ fn validation_guards_continuous_precision_and_provenance() {
     let frames = test_images(32, 32, &[1, 7]);
     let ea = rollout_reset(ma.clone_weights().unwrap(), &frames, 1, true, 1);
     let sa = ea.fork_state();
-    let ref_feats = |m: &folo_omni::FoloOmniModel, ctx: &Tensor, mem: Option<&Tensor>| {
+    let ref_feats = |m: &FoloOmniModel, ctx: &Tensor, mem: Option<&Tensor>| {
         extract_rl_features_from_ctx(&m.extract_perception_context(ctx).unwrap(), mem).unwrap()
     };
-    assert_close(
+    close(
         extract_rl_features_from_state(&mb, &sa).unwrap().as_tensor(),
         ref_feats(&mb, &sa.context, sa.memory.as_ref()).as_tensor(),
-        1e-5,
         1e-5,
         "cross-model",
     );
     copy_no_grad(&sa.context, &Tensor::randn(sa.context.dims(), 0.0, 0.5, &mut Rng::seed(603)));
-    assert_close(
+    close(
         extract_rl_features_from_state(ea.omni_model(), &sa).unwrap().as_tensor(),
         ref_feats(ea.omni_model(), &sa.context, sa.memory.as_ref()).as_tensor(),
-        1e-5,
         1e-5,
         "mut ctx",
     );
@@ -437,10 +369,9 @@ fn validation_guards_continuous_precision_and_provenance() {
     ba.reset_broadcast(&frames, &[], Some(1)).unwrap();
     let bsa = ba.fork_state();
     copy_no_grad(&bsa.context, &Tensor::randn(bsa.context.dims(), 0.0, 0.5, &mut Rng::seed(604)));
-    assert_close(
+    close(
         extract_rl_features_from_batched_state(ba.omni_model(), &bsa, Some(2)).unwrap().as_tensor(),
         ref_feats(ba.omni_model(), &bsa.context, bsa.memory.as_ref()).as_tensor(),
-        1e-5,
         1e-5,
         "bat mut",
     );

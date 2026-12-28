@@ -1,12 +1,7 @@
 //! Integration tests for PR-2 generalization features in `folo-omni`:
 //! appearance-normalized `ObjectPriorInjector` and training-only MixStyle feature jitter.
 
-use crate::common::*;
-use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
-use folo_nn::Module;
-use folo_omni::{FoloOmniModel, OMNI_FORMAT_SPEC, OmniObjective, OmniObjectiveConfig};
-use folo_world::OdeSolver;
+use crate::common::{prelude::*, *};
 
 #[test]
 fn normalize_scene_prior_folo_spec1_backward_compat_and_roundtrip() {
@@ -36,11 +31,7 @@ fn normalize_scene_prior_folo_spec1_backward_compat_and_roundtrip() {
         Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng),
         Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
     );
-    let (t, tau, act) = (
-        Tensor::from_slice(&[0.3f32], [1]).unwrap(),
-        Tensor::zeros([1]),
-        Tensor::from_slice(&[1u32], [1]).unwrap(),
-    );
+    let (t, tau, act) = (t_f32(&[0.3], [1]), Tensor::zeros([1]), t_u32(&[1], [1]));
     assert_bits_eq(
         &loaded.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, false).unwrap().velocity,
         &m_norm.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, false).unwrap().velocity,
@@ -50,36 +41,27 @@ fn normalize_scene_prior_folo_spec1_backward_compat_and_roundtrip() {
 
 #[test]
 fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
-    let base_ocfg = OmniObjectiveConfig {
-        t_zero_prob: 0.0,
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        temporal_corrupt_prob: 0.0,
-        temporal_det_weight: 0.0,
-        future_feat_weight: 0.0,
-        future_det_weight: 0.0,
-        det_loss_weight: 0.5,
-        ..OmniObjectiveConfig::default()
-    };
+    let base_ocfg = set_fields!(OmniObjectiveConfig::default();
+        t_zero_prob = 0.0, context_noise_prob = 0.0, cfg_drop_prob = 0.0, temporal_corrupt_prob = 0.0,
+        temporal_det_weight = 0.0, future_feat_weight = 0.0, future_det_weight = 0.0, det_loss_weight = 0.5,
+    );
     assert!(
         base_ocfg.feature_style_jitter_prob == 0.0
             && (base_ocfg.feature_style_jitter_alpha - 0.3).abs() < 1e-6
     );
-    for bad in [
-        OmniObjectiveConfig { feature_style_jitter_prob: -0.1, ..base_ocfg.clone() },
-        OmniObjectiveConfig { feature_style_jitter_prob: 1.1, ..base_ocfg.clone() },
-        OmniObjectiveConfig { feature_style_jitter_alpha: 0.0, ..base_ocfg.clone() },
-        OmniObjectiveConfig { feature_style_jitter_alpha: 1.5, ..base_ocfg.clone() },
-    ] {
-        assert!(OmniObjective::new(bad).is_err());
-    }
+    check_bad_f32(
+        &base_ocfg,
+        |c| OmniObjective::new(c.clone()).map(|_| ()),
+        &[
+            (|c, v| c.feature_style_jitter_prob = v, &[-0.1, 1.1]),
+            (|c, v| c.feature_style_jitter_alpha = v, &[0.0, 1.5]),
+        ],
+    );
 
     let obj_off = OmniObjective::new(base_ocfg.clone()).unwrap();
-    let obj_on = OmniObjective::new(OmniObjectiveConfig {
-        feature_style_jitter_prob: 1.0,
-        feature_style_jitter_alpha: 0.5,
-        ..base_ocfg
-    })
+    let obj_on = OmniObjective::new(
+        set_fields!(base_ocfg; feature_style_jitter_prob = 1.0, feature_style_jitter_alpha = 0.5),
+    )
     .unwrap();
 
     let mut rng = Rng::seed(7101);
@@ -88,7 +70,7 @@ fn omni_objective_mix_style_training_only_bit_identity_and_latent_support() {
         Tensor::randn([2, 3, 32, 32], 0.0, 0.7, &mut rng),
         Tensor::randn([2, 6, 32, 32], 0.0, 0.7, &mut rng),
     );
-    let act = Tensor::from_slice(&[1u32, 2], [2]).unwrap();
+    let act = t_u32(&[1, 2], [2]);
     let boxes = vec![vec![mk_box(0, 0.45, 0.55, 0.25, 0.25)], vec![mk_box(1, 0.45, 0.55, 0.25, 0.25)]];
 
     let step = |obj: &OmniObjective, m: &FoloOmniModel, x: &Tensor, context: &Tensor, seed| {

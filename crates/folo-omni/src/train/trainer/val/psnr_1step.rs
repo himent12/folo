@@ -338,7 +338,8 @@ mod tests {
             WorldActionConfig::Continuous { dim: 2 },
         )
         .with_reward_done(false);
-        let valid_ds = cont_val_ds(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, None);
+        let base = [0.1, -0.2, 0.3, 0.4, -0.5, 0.2];
+        let valid_ds = cont_val_ds(4, base.to_vec(), None, None);
         let run = |val_ds: Arc<dyn WorldDataset>, val_horizon: usize| {
             let cfg = OmniTrainConfig {
                 mode: OmniTrainMode::WorldSelfSupervised,
@@ -362,22 +363,19 @@ mod tests {
             .unwrap()
             .run_validation()
         };
-        for (ds, h, needle) in [
-            (cont_val_ds(4, vec![0.1, f32::NAN, 0.3, 0.4, -0.5, 0.2], None, None), 1, "transition 0"),
-            (cont_val_ds(4, vec![0.1, -0.2, f32::INFINITY, 0.4, -0.5, 0.2], None, None), 1, "transition 1"),
-            (
-                cont_val_ds(5, vec![0.1, -0.2, 0.3, 0.4, f32::NAN, 0.2, -0.1, 0.5], None, None),
-                3,
-                "transition 2",
-            ),
-            (cont_val_ds(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], Some(vec![0.0]), None), 1, "rewards"),
-            (
-                cont_val_ds(4, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2], None, Some(vec![DoneFlag::Running])),
-                1,
-                "dones",
-            ),
+        let with_at = |i: usize, v: f32| {
+            let mut a = base.to_vec();
+            a[i] = v;
+            a
+        };
+        for (n, acts, rew, done, h, needle) in [
+            (4, with_at(1, f32::NAN), None, None, 1, "transition 0"),
+            (4, with_at(2, f32::INFINITY), None, None, 1, "transition 1"),
+            (5, vec![0.1, -0.2, 0.3, 0.4, f32::NAN, 0.2, -0.1, 0.5], None, None, 3, "transition 2"),
+            (4, base.to_vec(), Some(vec![0.0]), None, 1, "rewards"),
+            (4, base.to_vec(), None, Some(vec![DoneFlag::Running]), 1, "dones"),
         ] {
-            let err = run(ds, h).unwrap_err();
+            let err = run(cont_val_ds(n, acts, rew, done), h).unwrap_err();
             assert!(
                 matches!(err, OmniError::Invalid(ref s) if s.contains(needle)),
                 "expected `{needle}`, got {err:?}"

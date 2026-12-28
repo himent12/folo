@@ -759,40 +759,33 @@ macro_rules! stream_runner_common_methods {
             Ok(())
         }
 
-        /// Borrow the attached [`OmniTracker`], if tracking is enabled.
-        pub fn tracker(&self) -> Option<&OmniTracker> {
-            self.tracker.as_ref()
+        $crate::error::pub_accessors! {
+            /// Borrow the attached [`OmniTracker`], if tracking is enabled.
+            opt_ref tracker => tracker : OmniTracker;
+            /// Active NMS post-processing config.
+            ref nms_config => nms : NmsConfig;
+            /// Update the active NMS post-processing config.
+            set set_nms_config => nms : NmsConfig;
+            /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
+            copy resize_policy => resize_policy : OmniResizePolicy;
+            /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
+            set set_resize_policy => resize_policy : OmniResizePolicy;
+            /// Active predictive fusion reliability gating policy.
+            ref reliability_policy => reliability_policy : FusionReliabilityPolicy;
+            /// Toggle World → Vision [`crate::PredictiveFusionGate`] blending.
+            set set_use_predictive_fusion => use_predictive_fusion : bool;
+            /// Active [`SceneCutGuardConfig`].
+            call scene_cut_guard_config => cut_guard.config() -> &SceneCutGuardConfig;
+            /// Scene-cut event triggered on the most recent committed step, if any.
+            call last_scene_cut => cut_guard.last_cut() -> Option<SceneCutEvent>;
+            /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
+            call scene_cut_count => cut_guard.cut_count() -> usize;
         }
-
-        /// Active NMS post-processing config.
-        pub fn nms_config(&self) -> &NmsConfig {
-            &self.nms
-        }
-
-        /// Update the active NMS post-processing config.
-        pub fn set_nms_config(&mut self, nms: NmsConfig) {
-            self.nms = nms;
-        }
-
-        /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
-        pub fn resize_policy(&self) -> OmniResizePolicy {
-            self.resize_policy
-        }
-
-        /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
-        pub fn set_resize_policy(&mut self, policy: OmniResizePolicy) {
-            self.resize_policy = policy;
-        }
-
-        /// Builder-style setter for the incoming-frame resize policy.
-        pub fn with_resize_policy(mut self, resize_policy: OmniResizePolicy) -> Self {
-            self.resize_policy = resize_policy;
-            self
-        }
-
-        /// Active predictive fusion reliability gating policy.
-        pub fn reliability_policy(&self) -> &FusionReliabilityPolicy {
-            &self.reliability_policy
+        $crate::error::builder_setters! {
+            /// Builder-style setter for the incoming-frame resize policy.
+            with_resize_policy(resize_policy: OmniResizePolicy);
+            /// Builder-style setter for the predictive fusion reliability gating policy.
+            with_reliability_policy(reliability_policy: FusionReliabilityPolicy);
         }
 
         /// Update and validate the active predictive fusion reliability gating policy.
@@ -800,17 +793,6 @@ macro_rules! stream_runner_common_methods {
             policy.validate()?;
             self.reliability_policy = policy;
             Ok(())
-        }
-
-        /// Builder-style setter for the predictive fusion reliability gating policy.
-        pub fn with_reliability_policy(mut self, reliability_policy: FusionReliabilityPolicy) -> Self {
-            self.reliability_policy = reliability_policy;
-            self
-        }
-
-        /// Toggle World → Vision [`crate::PredictiveFusionGate`] blending.
-        pub fn set_use_predictive_fusion(&mut self, on: bool) {
-            self.use_predictive_fusion = on;
         }
 
         /// Builder-style setter validating and enabling/configuring the opt-in streaming scene-cut guard.
@@ -823,21 +805,6 @@ macro_rules! stream_runner_common_methods {
         pub fn set_scene_cut_guard(&mut self, cfg: SceneCutGuardConfig) -> Result<()> {
             self.cut_guard.set_config(cfg)
         }
-
-        /// Active [`SceneCutGuardConfig`].
-        pub fn scene_cut_guard_config(&self) -> &SceneCutGuardConfig {
-            self.cut_guard.config()
-        }
-
-        /// Scene-cut event triggered on the most recent committed step, if any.
-        pub fn last_scene_cut(&self) -> Option<SceneCutEvent> {
-            self.cut_guard.last_cut()
-        }
-
-        /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
-        pub fn scene_cut_count(&self) -> usize {
-            self.cut_guard.cut_count()
-        }
     };
 }
 
@@ -845,29 +812,25 @@ macro_rules! stream_runner_common_methods {
 /// ([`OmniRolloutEngine`] and [`BatchedOmniRolloutEngine`]).
 macro_rules! rollout_engine_common_methods {
     ($state:ty) => {
-        /// Borrow the underlying [`OmniModel`].
-        pub fn model(&self) -> &M {
-            &self.model
-        }
-
-        /// Borrow the underlying [`FoloOmniModel`].
-        pub fn omni_model(&self) -> &FoloOmniModel {
-            self.model.omni_model()
-        }
-
-        /// Execution device of the model and state tensors.
-        pub fn device(&self) -> Device {
-            self.device
-        }
-
-        /// Weight / activation dtype of the model and state tensors.
-        pub fn dtype(&self) -> DType {
-            self.dtype
-        }
-
-        /// Active ODE sampling configuration.
-        pub fn sample_config(&self) -> &SampleConfig {
-            &self.sample_cfg
+        $crate::error::pub_accessors! {
+            /// Borrow the underlying [`OmniModel`].
+            ref model => model : M;
+            /// Borrow the underlying [`FoloOmniModel`].
+            call omni_model => model.omni_model() -> &FoloOmniModel;
+            /// Execution device of the model and state tensors.
+            copy device => device : Device;
+            /// Weight / activation dtype of the model and state tensors.
+            copy dtype => dtype : DType;
+            /// Active ODE sampling configuration.
+            ref sample_config => sample_cfg : SampleConfig;
+            /// Current rollout state.
+            ref state => state : $state;
+            /// Snapshot the current state in O(1) for counterfactual branching.
+            call fork_state => state.clone() -> $state;
+            /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
+            call plan_replays => plans.replays() -> u64;
+            /// Reason the last GPU plan recording was declined, if any.
+            call plan_refusal => plans.refusal() -> Option<String>;
         }
 
         /// Update the active ODE sampling configuration.
@@ -875,26 +838,6 @@ macro_rules! rollout_engine_common_methods {
             cfg.validate_for_codec(self.model.codec())?;
             self.sample_cfg = cfg;
             Ok(())
-        }
-
-        /// Current rollout state.
-        pub fn state(&self) -> &$state {
-            &self.state
-        }
-
-        /// Snapshot the current state in O(1) for counterfactual branching.
-        pub fn fork_state(&self) -> $state {
-            self.state.clone()
-        }
-
-        /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
-        pub fn plan_replays(&self) -> u64 {
-            self.plans.replays()
-        }
-
-        /// Reason the last GPU plan recording was declined, if any.
-        pub fn plan_refusal(&self) -> Option<String> {
-            self.plans.refusal()
         }
     };
 }

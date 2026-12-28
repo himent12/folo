@@ -863,50 +863,33 @@ mod tests {
         let act = Tensor::from_slice(&[0u32, 1], [1, 2])?;
         let mem1 = Tensor::randn([1, 8, 4, 4], 0.0, 0.2, &mut rng);
 
+        let pred = |x: &Tensor, pctx: &_| {
+            model.predict_velocity_omni(x, &ctx1, &t, &tau, &act, Some(&mem1), Some(pctx), true)
+        };
+        fn outs(o: &crate::model::OmniVelocityOutput) -> [&Tensor; 4] {
+            [
+                &o.velocity,
+                o.reward.as_ref().unwrap(),
+                o.memory_out.as_ref().unwrap(),
+                &o.future_pyramid.as_ref().unwrap().f3,
+            ]
+        }
         {
             let _ng = folo_core::no_grad();
             let pctx1 = folo_core::cpu::in_pool(|| model.extract_perception_context(&ctx1))?;
-            let out1 = folo_core::cpu::in_pool(|| {
-                model.predict_velocity_omni(&x1, &ctx1, &t, &tau, &act, Some(&mem1), Some(&pctx1), true)
-            })?;
-            let snap: Vec<Vec<u32>> = [
-                &out1.velocity,
-                out1.reward.as_ref().unwrap(),
-                out1.memory_out.as_ref().unwrap(),
-                &out1.future_pyramid.as_ref().unwrap().f3,
-            ]
-            .into_iter()
-            .map(tensor_bits)
-            .collect();
+            let out1 = folo_core::cpu::in_pool(|| pred(&x1, &pctx1))?;
+            let snap: Vec<Vec<u32>> = outs(&out1).into_iter().map(tensor_bits).collect();
             let x2 = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng);
-            let _ = folo_core::cpu::in_pool(|| {
-                model.predict_velocity_omni(&x2, &ctx1, &t, &tau, &act, Some(&mem1), Some(&pctx1), true)
-            })?;
-            for (got, want) in [
-                &out1.velocity,
-                out1.reward.as_ref().unwrap(),
-                out1.memory_out.as_ref().unwrap(),
-                &out1.future_pyramid.as_ref().unwrap().f3,
-            ]
-            .into_iter()
-            .zip(&snap)
-            {
+            let _ = folo_core::cpu::in_pool(|| pred(&x2, &pctx1))?;
+            for (got, want) in outs(&out1).into_iter().zip(&snap) {
                 assert_eq!(&tensor_bits(got), want);
             }
         }
 
         let x_leaf = x1.detach().requires_grad_();
         let pctx = model.extract_perception_context(&ctx1)?;
-        let out_g =
-            model.predict_velocity_omni(&x_leaf, &ctx1, &t, &tau, &act, Some(&mem1), Some(&pctx), true)?;
-        let fp = out_g.future_pyramid.as_ref().unwrap();
-        let loss = sq_mean_sum(&[
-            &out_g.velocity,
-            out_g.reward.as_ref().unwrap(),
-            out_g.memory_out.as_ref().unwrap(),
-            &fp.f3,
-        ]);
-        let grads = loss.backward()?;
+        let out_g = pred(&x_leaf, &pctx)?;
+        let grads = sq_mean_sum(&outs(&out_g)).backward()?;
         let dx = grads.get(&x_leaf).unwrap().to_vec::<f32>()?;
         assert!(dx.iter().all(|v| v.is_finite()) && dx.iter().any(|&v| v.abs() > 1e-6));
         Ok(())

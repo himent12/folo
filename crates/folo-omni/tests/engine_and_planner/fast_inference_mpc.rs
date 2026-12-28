@@ -1,29 +1,17 @@
 //! Tests for unified single-batch mixed Policy + Exploratory MPC, `BatchedPriorMode::FuturePyramidReuse`,
 //! and `TemporalDetectEngine::with_emit_reward_done(false)` parity & GPU replays.
 
-use folo_api::OmniPlanObjective;
-use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
-use folo_world::{BatchedNoiseMode, OdeSolver, PlannerConfig, PlannerKind, SampleConfig, WorldActionConfig};
-
 use folo_omni::engine::BatchedPriorMode;
-use folo_omni::{
-    ObjectAwareBranchScorer, OmniPlanner, OmniPlannerConfig, TemporalDetectEngine,
-    extract_rl_features_from_batched_state, extract_rl_features_from_future, extract_rl_features_from_state,
-};
+use folo_world::{BatchedNoiseMode, PlannerConfig, PlannerKind};
 
 use super::*;
 
 #[test]
 fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 1021);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 1021);
     let ac = make_perturbed_actor_critic(&model, 1022, 2.5);
     let space = disc_space(4);
     let frames = test_images(32, 32, &[1, 5]);
-    let sample_cfg = sample_euler(1, true);
     let nms = nms_conf_iou(0.05, 0.45);
     let objectives = vec![
         OmniPlanObjective::NeuralReward { weight: 1.0 },
@@ -54,27 +42,15 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     )
     .unwrap();
     for kind in [PlannerKind::Cem, PlannerKind::Mppi] {
-        let pcfg = OmniPlannerConfig::new(
-            PlannerConfig {
-                kind,
-                horizon: 3,
-                num_samples: 8,
-                num_elites: 2,
-                iterations: 2,
-                discount: 0.9,
-                survival_weighting: true,
-                noise_mode: BatchedNoiseMode::Shared,
-                seed: 31,
-                ..Default::default()
-            },
+        let pcfg = plan_cfg(
+            set_fields!(PlannerConfig::default(); kind = kind, horizon = 3, num_samples = 8, num_elites = 2, iterations = 2, discount = 0.9, survival_weighting = true, noise_mode = BatchedNoiseMode::Shared, seed = 31),
             objectives.clone(),
         )
         .with_nms(nms.clone())
         .with_policy_prior_fraction(0.25)
         .with_value_weight(0.8);
         let mk = || {
-            OmniPlanner::new(model.clone_weights().unwrap(), sample_cfg, space.clone(), pcfg.clone())
-                .unwrap()
+            mk_planner(model.clone_weights().unwrap(), 1, true, space.clone(), pcfg.clone())
                 .with_actor_critic(ac.clone_weights().unwrap())
                 .unwrap()
         };
@@ -114,7 +90,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     }
 
     for (bs, pol_frac) in [(3usize, 0.25f32), (2, 0.5), (4, 1.0)] {
-        let pcfg = OmniPlannerConfig::new(PlannerConfig::cem(3, 8, 2, 2).with_seed(43), objectives.clone())
+        let pcfg = plan_cfg(PlannerConfig::cem(3, 8, 2, 2).with_seed(43), objectives.clone())
             .with_nms(nms.clone())
             .with_policy_prior_fraction(pol_frac)
             .with_fast_future_prior(true)
@@ -129,19 +105,11 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
         );
     }
 
-    let cont_m = make_tiny_model(WorldActionConfig::Continuous { dim: 2 }, 2, 4, false, 1025);
+    let cont_m = make_tiny_model(cont_act(2), 2, 4, false, 1025);
     let cont_ac = make_perturbed_actor_critic(&cont_m, 1026, 2.5);
     let cont_sp = cont_space(2, -1.0, 1.0);
-    let beam_cfg = OmniPlannerConfig::new(
-        PlannerConfig {
-            kind: PlannerKind::BeamSearch,
-            horizon: 3,
-            beam_width: 2,
-            continuous_branch_factor: 3,
-            noise_mode: BatchedNoiseMode::Shared,
-            seed: 55,
-            ..Default::default()
-        },
+    let beam_cfg = plan_cfg(
+        set_fields!(PlannerConfig::default(); kind = PlannerKind::BeamSearch, horizon = 3, beam_width = 2, continuous_branch_factor = 3, noise_mode = BatchedNoiseMode::Shared, seed = 55),
         objectives.clone(),
     )
     .with_nms(nms.clone())
@@ -176,14 +144,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
         (PlannerConfig::cem(3, 6, 2, 2).with_seed(71), 6usize),
         (PlannerConfig::mppi(3, 6, 1.0).with_seed(71), 6),
         (
-            PlannerConfig {
-                kind: PlannerKind::BeamSearch,
-                horizon: 3,
-                beam_width: 2,
-                noise_mode: BatchedNoiseMode::Shared,
-                seed: 71,
-                ..Default::default()
-            },
+            set_fields!(PlannerConfig::default(); kind = PlannerKind::BeamSearch, horizon = 3, beam_width = 2, noise_mode = BatchedNoiseMode::Shared, seed = 71),
             2,
         ),
     ] {
@@ -207,16 +168,13 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
 
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
-    let mut gac = ac.clone_weights().unwrap();
-    gac.to_device(dev).unwrap();
-    gac.eval();
-    let cem_cfg = OmniPlannerConfig::new(PlannerConfig::cem(3, 8, 2, 2).with_seed(71), objectives)
+    let gac = to_dev_eval(ac.clone_weights().unwrap(), dev);
+    let cem_cfg = plan_cfg(PlannerConfig::cem(3, 8, 2, 2).with_seed(71), objectives)
         .with_nms(nms)
         .with_policy_prior_fraction(0.25)
         .with_fast_future_prior(true)
         .with_fast_future_rl_features(true);
-    let mut gpu_cem = OmniPlanner::new(clone_eval_on(&model, dev, DType::F32), sample_cfg, space, cem_cfg)
-        .unwrap()
+    let mut gpu_cem = mk_planner(clone_eval_on(&model, dev, DType::F32), 1, true, space, cem_cfg)
         .with_actor_critic(gac)
         .unwrap();
     let _ = gpu_cem.plan_from_context_frames(&frames).unwrap();
@@ -232,21 +190,20 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
 #[test]
 fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
     const B: usize = 4;
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 2101);
+    let model = make_tiny_model(disc_act(4), 2, 8, false, 2101);
     let frames = test_images(32, 32, &[5, 17]);
     let acts = [disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 2, 1, 0]), disc_acts(&[1, 3, 0, 2])];
 
-    let mk_bat = |m: &folo_omni::FoloOmniModel, mode, f: &[folo_data::Image], seed| {
+    let mk_bat = |m: &FoloOmniModel, mode, f: &[Image], seed| {
         let mut e = batched_eng(m.clone_weights().unwrap(), B, 1, true, seed).with_prior_mode(mode);
         e.reset_broadcast(f, &[], Some(seed)).unwrap();
         e
     };
     let mut eng_sw = mk_bat(&model, BatchedPriorMode::FuturePyramidReuse, &frames, 41);
     let mut eng_full = mk_bat(&model, BatchedPriorMode::FullEncode, &frames, 41);
-    assert_close(
+    close(
         &eng_sw.step_batch_latents(&acts[0]).unwrap().raw_latents,
         &eng_full.step_batch_latents(&acts[0]).unwrap().raw_latents,
-        1e-6,
         1e-6,
         "step0",
     );
@@ -263,7 +220,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
             extract_rl_features_from_batched_state(eng_sw.omni_model(), eng_sw.state(), None).unwrap();
         let rl_cl =
             extract_rl_features_from_batched_state(eng_clean.omni_model(), eng_clean.state(), None).unwrap();
-        assert_close(rl_sw.as_tensor(), rl_cl.as_tensor(), 1e-5, 1e-5, "exact rl after fp");
+        close(rl_sw.as_tensor(), rl_cl.as_tensor(), 1e-5, "exact rl after fp");
         let rl_fp = extract_rl_features_from_future(
             eng_sw.omni_model(),
             snap_h1.last_future.as_ref().unwrap(),
@@ -274,10 +231,9 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
         assert!(tensor_max_abs(rl_cl.as_tensor(), rl_fp.as_tensor()) > 1e-4);
     }
     eng_sw.set_prior_mode(BatchedPriorMode::FullEncode);
-    assert_close(
+    close(
         &eng_sw.step_batch_latents(&acts[2]).unwrap().raw_latents,
         &eng_clean.step_batch_latents(&acts[2]).unwrap().raw_latents,
-        1e-5,
         1e-5,
         "h2 switch",
     );
@@ -312,7 +268,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
                 expected = ref_e.step_batch_latents(&acts[1]).unwrap().raw_latents;
             }
         }
-        assert_close(&e.step_batch_latents(&acts[1]).unwrap().raw_latents, &expected, 1e-5, 1e-5, kind);
+        close(&e.step_batch_latents(&acts[1]).unwrap().raw_latents, &expected, 1e-5, kind);
     }
 
     let m_c1 = make_tiny_model(disc_act(4), 1, 0, false, 2205);
@@ -326,10 +282,9 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
         w_fp.copy_from(&d).unwrap();
         e1_full.omni_model().future_adapter.named_tensors()[0].tensor.copy_from(&d).unwrap();
     }
-    assert_close(
+    close(
         &e1_fp.step_batch_latents(&acts[1]).unwrap().raw_latents,
         &e1_full.step_batch_latents(&acts[1]).unwrap().raw_latents,
-        1e-5,
         1e-5,
         "c1 weight mut",
     );
@@ -363,7 +318,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
 
 #[test]
 fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
-    let base = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 8, false, 1041);
+    let base = make_tiny_model(disc_act(4), 2, 8, false, 1041);
     boost_cls_bias(&base, 1.2);
     base.eval();
     let nms = nms_conf_iou(0.25, 0.45);
@@ -407,7 +362,7 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
                         && of.used_prior == oo.used_prior
                 );
                 assert_temporal_dets(&of, &oo, 0.0, 0.0, "step");
-                assert_pairs_close(
+                pairs_close(
                     &[
                         (&off.pending_prior().unwrap().f3, &on.pending_prior().unwrap().f3, "prior"),
                         (
@@ -417,7 +372,6 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
                         ),
                     ],
                     0.0,
-                    0.0,
                 );
             }
         }
@@ -426,10 +380,8 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
     let known = disc_acts(&[0, 2, 1, 3, 0]);
-    for (dt, stol, btol) in [(DType::F32, 1e-4f32, 1e-3f32), (DType::F16, 1e-2, 5e-2)] {
-        if dt == DType::F16 && !gpu_supports_f16(dev) {
-            continue;
-        }
+    for dt in gpu_dtypes(dev) {
+        let (stol, btol) = if dt == DType::F32 { (1e-4f32, 1e-3f32) } else { (1e-2, 5e-2) };
         let m_on = clone_eval_on(&base, dev, dt);
         m_on.set_vision_plans_enabled(false);
         let det_e = m_on.detect_image(&frames[0], &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();

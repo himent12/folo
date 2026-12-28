@@ -10,7 +10,7 @@ use folo_vision::nms::Detection;
 use folo_vision::track::{ByteTracker, CoastingTrack, TrackConfig, TrackPriorBox, TrackedDetection};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, check_prob_f32, ensure_omni};
+use crate::error::{Result, check_prob_f32, ensure_omni, pub_accessors};
 
 /// Configuration for [`OmniTracker`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,24 +80,15 @@ impl OmniTracker {
         Ok(Self { cfg, inner, last_anticipated: Vec::new() })
     }
 
-    /// Borrow this tracker's configuration.
-    pub fn config(&self) -> &OmniTrackConfig {
-        &self.cfg
-    }
-
-    /// Borrow the underlying [`ByteTracker`].
-    pub fn byte_tracker(&self) -> &ByteTracker {
-        &self.inner
-    }
-
-    /// Currently active confirmed tracks sorted by ascending `track_id`.
-    pub fn active_tracks(&self) -> Vec<TrackedDetection> {
-        self.inner.active_tracks()
-    }
-
-    /// Currently coasting (unmatched/occluded) confirmed tracks sorted by ascending `track_id`.
-    pub fn coasting_tracks(&self) -> Vec<CoastingTrack> {
-        self.inner.coasting_tracks()
+    pub_accessors! {
+        /// Borrow this tracker's configuration.
+        ref config => cfg : OmniTrackConfig;
+        /// Borrow the underlying [`ByteTracker`].
+        ref byte_tracker => inner : ByteTracker;
+        /// Currently active confirmed tracks sorted by ascending `track_id`.
+        call active_tracks => inner.active_tracks() -> Vec<TrackedDetection>;
+        /// Currently coasting (unmatched/occluded) confirmed tracks sorted by ascending `track_id`.
+        call coasting_tracks => inner.coasting_tracks() -> Vec<CoastingTrack>;
     }
 
     /// Non-mutating `steps`-ahead linear Kalman forecast from the underlying tracker state.

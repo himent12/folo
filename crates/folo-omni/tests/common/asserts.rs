@@ -42,11 +42,12 @@ pub fn tensor_max_abs(a: &Tensor, b: &Tensor) -> f32 {
     max_abs_diff(&to_cpu_f32(a), &to_cpu_f32(b))
 }
 
+fn fp_levels<'a>(a: &'a FuturePyramid, b: &'a FuturePyramid) -> [(&'a Tensor, &'a Tensor, &'static str); 3] {
+    [(&a.f3, &b.f3, "f3"), (&a.f4, &b.f4, "f4"), (&a.f5, &b.f5, "f5")]
+}
+
 pub fn fp_max_diff(a: &FuturePyramid, b: &FuturePyramid) -> f32 {
-    [(&a.f3, &b.f3), (&a.f4, &b.f4), (&a.f5, &b.f5)]
-        .into_iter()
-        .map(|(x, y)| tensor_max_abs(x, y))
-        .fold(0.0, max_or_nan)
+    fp_levels(a, b).into_iter().map(|(x, y, _)| tensor_max_abs(x, y)).fold(0.0, max_or_nan)
 }
 
 #[track_caller]
@@ -93,16 +94,14 @@ pub fn assert_pairs_bits_eq(pairs: &[(&Tensor, &Tensor, &str)]) {
 
 #[track_caller]
 pub fn assert_fp_bits_eq(a: &FuturePyramid, b: &FuturePyramid, label: &str) {
-    for (ta, tb, lvl) in [(&a.f3, &b.f3, "f3"), (&a.f4, &b.f4, "f4"), (&a.f5, &b.f5, "f5")] {
-        assert_bits_eq(ta, tb, &format!("{label}.{lvl}"));
-    }
+    fp_levels(a, b).into_iter().for_each(|(ta, tb, l)| assert_bits_eq(ta, tb, &format!("{label}.{l}")));
 }
 
 #[track_caller]
 pub fn assert_fp_close(a: &FuturePyramid, b: &FuturePyramid, atol: f32, rtol: f32, label: &str) {
-    for (ta, tb, lvl) in [(&a.f3, &b.f3, "f3"), (&a.f4, &b.f4, "f4"), (&a.f5, &b.f5, "f5")] {
-        assert_close(ta, tb, atol, rtol, &format!("{label}.{lvl}"));
-    }
+    fp_levels(a, b)
+        .into_iter()
+        .for_each(|(ta, tb, l)| assert_close(ta, tb, atol, rtol, &format!("{label}.{l}")));
 }
 
 #[track_caller]

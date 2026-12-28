@@ -9,7 +9,7 @@ use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
 use super::super::helpers::validate_rgb24_image;
-use crate::error::{OmniError, Result, check_prob_f32, check_unit_open_lo_f32, ensure_omni};
+use crate::error::{OmniError, Result, check_prob_f32, check_unit_open_lo_f32, ensure_omni, pub_accessors};
 
 /// Minimum target channel standard deviation below which a channel is treated as flat/constant
 /// during [`VenueColorCalibrator::fit`] (preventing division by zero or noise amplification).
@@ -170,24 +170,15 @@ impl VenueColorCalibrator {
         Ok(Self { source, target, gain, bias, lut })
     }
 
-    /// Per-channel linear gain applied in `[0.0, 1.0]` RGB space.
-    pub fn gain(&self) -> [f32; 3] {
-        self.gain
-    }
-
-    /// Per-channel additive bias applied in `[0.0, 1.0]` RGB space.
-    pub fn bias(&self) -> [f32; 3] {
-        self.bias
-    }
-
-    /// Source-venue photometric profile passed to [`Self::fit`].
-    pub fn source_profile(&self) -> VenueColorProfile {
-        self.source
-    }
-
-    /// Measured target-venue photometric profile fitted from `target_frames`.
-    pub fn target_profile(&self) -> VenueColorProfile {
-        self.target
+    pub_accessors! {
+        /// Per-channel linear gain applied in `[0.0, 1.0]` RGB space.
+        copy gain => gain : [f32; 3];
+        /// Per-channel additive bias applied in `[0.0, 1.0]` RGB space.
+        copy bias => bias : [f32; 3];
+        /// Source-venue photometric profile passed to [`Self::fit`].
+        copy source_profile => source : VenueColorProfile;
+        /// Measured target-venue photometric profile fitted from `target_frames`.
+        copy target_profile => target : VenueColorProfile;
     }
 
     /// Apply the precomputed `3 × 256` `u8` LUT to a single RGB [`Image`].

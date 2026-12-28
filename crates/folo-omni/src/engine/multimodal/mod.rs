@@ -12,7 +12,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{BatchedNoiseMode, OdeSolver, SampleConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, builder_setters, check_prob_f32, ensure_omni};
+use crate::error::{OmniError, Result, builder_setters, check_prob_f32, ensure_omni, pub_accessors};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 
 use super::batched::{BatchedOmniRolloutEngine, BatchedPriorMode};
@@ -343,9 +343,21 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
         Ok(Self { engine, cfg })
     }
 
-    /// Active multimodal forecasting configuration.
-    pub fn config(&self) -> &MultiFutureConfig {
-        &self.cfg
+    pub_accessors! {
+        /// Active multimodal forecasting configuration.
+        ref config => cfg: MultiFutureConfig;
+        /// Borrow the underlying [`BatchedOmniRolloutEngine`].
+        ref engine => engine: BatchedOmniRolloutEngine<M>;
+        /// Mutably borrow the underlying [`BatchedOmniRolloutEngine`].
+        mut engine_mut => engine: BatchedOmniRolloutEngine<M>;
+        /// Borrow the underlying [`OmniModel`].
+        call model => engine.model() -> &M;
+        /// Number of dynamics ODE steps answered from a cached GPU [`folo_gpu::ForwardPlans`] replay.
+        call plan_replays => engine.plan_replays() -> u64;
+        /// Number of Stage-1 perception/prior passes answered from a cached GPU plan replay.
+        call perception_plan_replays => engine.perception_plan_replays() -> u64;
+        /// Number of `FuturePyramid` detection head passes answered from a cached GPU plan replay.
+        call future_head_plan_replays => engine.future_head_plan_replays() -> u64;
     }
 
     /// Update the active configuration and propagate `cfg.seed` as the active engine seed (note:
@@ -372,21 +384,6 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
         Ok(())
     }
 
-    /// Borrow the underlying [`BatchedOmniRolloutEngine`].
-    pub fn engine(&self) -> &BatchedOmniRolloutEngine<M> {
-        &self.engine
-    }
-
-    /// Mutably borrow the underlying [`BatchedOmniRolloutEngine`].
-    pub fn engine_mut(&mut self) -> &mut BatchedOmniRolloutEngine<M> {
-        &mut self.engine
-    }
-
-    /// Borrow the underlying [`OmniModel`].
-    pub fn model(&self) -> &M {
-        self.engine.model()
-    }
-
     /// Consume the forecaster and return the underlying [`OmniModel`].
     pub fn into_model(self) -> M {
         self.engine.into_model()
@@ -395,21 +392,6 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
     /// Enable or disable GPU [`folo_gpu::ForwardPlans`] caching.
     pub fn set_plans_enabled(&self, on: bool) {
         self.engine.set_plans_enabled(on);
-    }
-
-    /// Number of dynamics ODE steps answered from a cached GPU [`folo_gpu::ForwardPlans`] replay.
-    pub fn plan_replays(&self) -> u64 {
-        self.engine.plan_replays()
-    }
-
-    /// Number of Stage-1 perception/prior passes answered from a cached GPU plan replay.
-    pub fn perception_plan_replays(&self) -> u64 {
-        self.engine.perception_plan_replays()
-    }
-
-    /// Number of `FuturePyramid` detection head passes answered from a cached GPU plan replay.
-    pub fn future_head_plan_replays(&self) -> u64 {
-        self.engine.future_head_plan_replays()
     }
 
     /// Encode shared `frames` (oldest to newest) and chronological `context_actions` once and

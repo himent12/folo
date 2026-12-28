@@ -8,10 +8,7 @@ use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{
-    Result, builder_setters, check_ge1, check_nonneg_f32, check_nonneg_f64, check_pos_f32, check_pos_f64,
-    check_prob_f32, check_unit_open_hi_f32, check_unit_open_lo_f32, ensure_omni,
-};
+use crate::error::{Result, builder_setters, check_fields, ensure_omni};
 use crate::planner::OmniPlannerConfig;
 
 /// Native configuration for [`crate::rl::OmniRlTrainer`] (DreamerV3 / TD-MPC2 / PPO / Expected-Q
@@ -274,39 +271,20 @@ impl OmniRlTrainConfig {
     /// Validate all training hyperparameters.
     pub fn validate(&self) -> Result<()> {
         const C: &str = "OmniRlTrainConfig";
-        for (name, v) in [
-            ("iterations", self.iterations),
-            ("batch_size", self.batch_size),
-            ("imagination_horizon", self.imagination_horizon),
-            ("ppo_epochs", self.ppo_epochs),
-            ("mpc_distill_every", self.mpc_distill_every),
-            ("mpc_distill_batch_size", self.mpc_distill_batch_size),
-        ] {
-            check_ge1(C, name, v)?;
-        }
-        for (name, v) in [("gamma", self.gamma), ("lambda", self.lambda), ("iou_alpha", self.iou_alpha)] {
-            check_prob_f32(C, name, v)?;
-        }
-        check_pos_f64(C, "actor_lr", self.actor_lr)?;
-        check_pos_f64(C, "critic_lr", self.critic_lr)?;
-        check_nonneg_f64(C, "weight_decay", self.weight_decay)?;
-        check_pos_f32(C, "grad_clip", self.grad_clip)?;
-        check_pos_f32(C, "return_scale_floor", self.return_scale_floor)?;
-        check_unit_open_lo_f32(C, "critic_ema_tau", self.critic_ema_tau)?;
-        check_unit_open_hi_f32(C, "return_ema_decay", self.return_ema_decay)?;
-        check_unit_open_hi_f32(C, "ppo_clip_eps", self.ppo_clip_eps)?;
-        for (name, v) in [
-            ("entropy_coef", self.entropy_coef),
-            ("critic_slow_reg", self.critic_slow_reg),
-            ("offline_critic_weight", self.offline_critic_weight),
-            ("bc_weight", self.bc_weight),
-            ("relation_weight", self.relation_weight),
-            ("curiosity_beta", self.curiosity_beta),
-            ("prioritized_replay_alpha", self.prioritized_replay_alpha),
-            ("mpc_distill_weight", self.mpc_distill_weight),
-        ] {
-            check_nonneg_f32(C, name, v)?;
-        }
+        check_fields!(
+            self, C,
+            ge1: [iterations, batch_size, imagination_horizon, ppo_epochs, mpc_distill_every, mpc_distill_batch_size],
+            prob: [gamma, lambda, iou_alpha],
+            pos_f64: [actor_lr, critic_lr],
+            nonneg_f64: [weight_decay],
+            pos: [grad_clip, return_scale_floor],
+            unit_open_lo: [critic_ema_tau],
+            unit_open_hi: [return_ema_decay, ppo_clip_eps],
+            nonneg: [
+                entropy_coef, critic_slow_reg, offline_critic_weight, bc_weight,
+                relation_weight, curiosity_beta, prioritized_replay_alpha, mpc_distill_weight,
+            ],
+        );
         ensure_omni!(
             self.ppo_epochs == 1 || self.ppo_clip_eps > 0.0,
             "{C}: ppo_epochs ({}) > 1 requires ppo_clip_eps > 0.0 to guard multi-epoch policy reuse",

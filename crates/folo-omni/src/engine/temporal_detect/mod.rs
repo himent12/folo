@@ -22,7 +22,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::track::TrackedDetection;
 use folo_world::{OdeSolver, SampleConfig};
 
-use crate::error::{Result, builder_setters, check_prob_f32, ensure_omni};
+use crate::error::{Result, builder_setters, check_prob_f32, ensure_omni, pub_accessors};
 use crate::model::{FuturePyramid, PreparedObjectPrior};
 use crate::uncertainty::surprise::SurpriseTracker;
 use crate::uncertainty::{FusionReliabilityPolicy, OmniCalibration, PredictiveUncertainty};
@@ -215,19 +215,43 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         })
     }
 
-    /// Borrow the underlying [`OmniModel`].
-    pub fn model(&self) -> &M {
-        self.rollout.model()
-    }
-
-    /// Borrow the underlying [`OmniRolloutEngine`].
-    pub fn rollout_engine(&self) -> &OmniRolloutEngine<M> {
-        &self.rollout
-    }
-
-    /// Current live rollout state.
-    pub fn rollout_state(&self) -> &OmniRolloutState {
-        self.rollout.state()
+    pub_accessors! {
+        /// Borrow the underlying [`OmniModel`].
+        call model => rollout.model() -> &M;
+        /// Borrow the underlying [`OmniRolloutEngine`].
+        ref rollout_engine => rollout: OmniRolloutEngine<M>;
+        /// Current live rollout state.
+        call rollout_state => rollout.state() -> &OmniRolloutState;
+        /// Latest cached stride-8 neck feature map (`[1, neck_c3, H/8, W/8]`), if tracked.
+        opt_ref latest_prev_n3 => prev_n3: Tensor;
+        /// Active IoU score fusion exponent.
+        copy iou_alpha => iou_alpha: f32;
+        /// Active ODE sampling configuration for temporal priors and [`Self::anticipate`].
+        call sample_config => rollout.sample_config() -> &SampleConfig;
+        /// Whether World → Vision [`crate::PredictiveFusionGate`] blending is enabled (default `true`).
+        copy use_predictive_fusion => use_predictive_fusion: bool;
+        /// Whether speculative null-action next-frame anticipation is computed on each frame.
+        copy emit_anticipated => emit_anticipated: bool;
+        /// Toggle speculative null-action next-frame anticipation.
+        set set_emit_anticipated => emit_anticipated: bool;
+        /// Whether reward and termination probability are computed during streaming anticipation.
+        copy emit_reward_done => emit_reward_done: bool;
+        /// Toggle reward/done head evaluation during streaming detection.
+        set set_emit_reward_done => emit_reward_done: bool;
+        /// Active post-hoc confidence and horizon calibration parameters.
+        ref calibration => calibration: OmniCalibration;
+        /// Replace or clear the pending [`FuturePyramid`] waiting to fuse into the next observed frame.
+        set set_pending_prior => pending_prior: Option<FuturePyramid>;
+        /// Number of GPU `detect_next` perception/detection passes answered from a cached
+        /// [`ForwardPlans`] replay (1 per replayed `detect_next` frame).
+        call plan_replays => detect_plans.replays() -> u64;
+        /// Number of GPU `detect_next` dynamics passes (action transitions and speculative anticipation)
+        /// answered from a cached [`ForwardPlans`] replay.
+        call dynamics_plan_replays => dynamics_plans.replays() -> u64;
+        /// Reason the last GPU `detect_next` dynamics plan recording was declined, if any.
+        call dynamics_plan_refusal => dynamics_plans.refusal() -> Option<String>;
+        /// Most recently predicted [`FuturePyramid`] waiting to fuse into the next observed frame.
+        opt_ref pending_prior => pending_prior: FuturePyramid;
     }
 
     /// Latest recurrent spatial memory tensor (`[1, C_mem, H_op/8, W_op/8]`), if stateful.
@@ -235,17 +259,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.rollout.state().memory.as_ref()
     }
 
-    /// Latest cached stride-8 neck feature map (`[1, neck_c3, H/8, W/8]`), if tracked.
-    pub fn latest_prev_n3(&self) -> Option<&Tensor> {
-        self.prev_n3.as_ref()
-    }
-
     super::stream_runner_common_methods!();
-
-    /// Active IoU score fusion exponent.
-    pub fn iou_alpha(&self) -> f32 {
-        self.iou_alpha
-    }
 
     /// Update the active IoU score fusion exponent in `[0.0, 1.0]`.
     pub fn set_iou_alpha(&mut self, iou_alpha: f32) -> Result<()> {
@@ -254,39 +268,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         Ok(())
     }
 
-    /// Active ODE sampling configuration for temporal priors and [`Self::anticipate`].
-    pub fn sample_config(&self) -> &SampleConfig {
-        self.rollout.sample_config()
-    }
-
     /// Update the active ODE sampling configuration.
     pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
         self.rollout.set_sample_config(cfg)
-    }
-
-    /// Whether World → Vision [`crate::PredictiveFusionGate`] blending is enabled (default `true`).
-    pub fn use_predictive_fusion(&self) -> bool {
-        self.use_predictive_fusion
-    }
-
-    /// Whether speculative null-action next-frame anticipation is computed on each frame.
-    pub fn emit_anticipated(&self) -> bool {
-        self.emit_anticipated
-    }
-
-    /// Toggle speculative null-action next-frame anticipation.
-    pub fn set_emit_anticipated(&mut self, on: bool) {
-        self.emit_anticipated = on;
-    }
-
-    /// Whether reward and termination probability are computed during streaming anticipation.
-    pub fn emit_reward_done(&self) -> bool {
-        self.emit_reward_done
-    }
-
-    /// Toggle reward/done head evaluation during streaming detection.
-    pub fn set_emit_reward_done(&mut self, on: bool) {
-        self.emit_reward_done = on;
     }
 
     builder_setters! {
@@ -300,21 +284,11 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         with_calibration(calibration: OmniCalibration);
     }
 
-    /// Active post-hoc confidence and horizon calibration parameters.
-    pub fn calibration(&self) -> &OmniCalibration {
-        &self.calibration
-    }
-
     /// Update and validate the active post-hoc calibration parameters.
     pub fn set_calibration(&mut self, calibration: OmniCalibration) -> Result<()> {
         calibration.validate()?;
         self.calibration = calibration;
         Ok(())
-    }
-
-    /// Replace or clear the pending [`FuturePyramid`] waiting to fuse into the next observed frame.
-    pub fn set_pending_prior(&mut self, prior: Option<FuturePyramid>) {
-        self.pending_prior = prior;
     }
 
     /// Enable opt-in fused neck feedback and persistent object slot tracking across occlusions.
@@ -419,31 +393,9 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         self.rollout.set_plans_enabled(on);
     }
 
-    /// Number of GPU `detect_next` perception/detection passes answered from a cached
-    /// [`ForwardPlans`] replay (1 per replayed `detect_next` frame).
-    pub fn plan_replays(&self) -> u64 {
-        self.detect_plans.replays()
-    }
-
-    /// Number of GPU `detect_next` dynamics passes (action transitions and speculative anticipation)
-    /// answered from a cached [`ForwardPlans`] replay.
-    pub fn dynamics_plan_replays(&self) -> u64 {
-        self.dynamics_plans.replays()
-    }
-
     /// Reason the last GPU `detect_next` plan recording was declined (perception or dynamics), if any.
     pub fn plan_refusal(&self) -> Option<String> {
         self.detect_plans.refusal().or_else(|| self.dynamics_plans.refusal())
-    }
-
-    /// Reason the last GPU `detect_next` dynamics plan recording was declined, if any.
-    pub fn dynamics_plan_refusal(&self) -> Option<String> {
-        self.dynamics_plans.refusal()
-    }
-
-    /// Most recently predicted [`FuturePyramid`] waiting to fuse into the next observed frame.
-    pub fn pending_prior(&self) -> Option<&FuturePyramid> {
-        self.pending_prior.as_ref()
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -12,9 +12,7 @@ use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{
-    Result, builder_setters, check_nonneg_f32, check_prob_f32, check_range_usize, ensure_omni,
-};
+use crate::error::{Result, builder_setters, check_fields, ensure_omni};
 
 /// Maximum supported consecutive occluded frames before a [`PersistentObjectSlot`] is retired
 /// (`1800` frames = 30 seconds at 60 FPS).
@@ -97,12 +95,14 @@ impl TemporalPersistenceConfig {
             "{C}: max_occluded_frames ({}) exceeds maximum {MAX_PERSISTENCE_OCCLUDED_FRAMES}",
             self.max_occluded_frames
         );
-        check_range_usize(C, "max_slots", self.max_slots, 1, MAX_PERSISTENCE_SLOTS)?;
-        check_prob_f32(C, "match_iou", self.match_iou)?;
-        check_nonneg_f32(C, "reid_max_dist_ratio", self.reid_max_dist_ratio)?;
-        check_prob_f32(C, "velocity_ema", self.velocity_ema)?;
-        check_prob_f32(C, "velocity_damping", self.velocity_damping)?;
-        check_prob_f32(C, "min_init_conf", self.min_init_conf)?;
+        check_fields!(
+            self,
+            C,
+            range: [(max_slots, 1, MAX_PERSISTENCE_SLOTS)],
+            prob: [match_iou],
+            nonneg: [reid_max_dist_ratio],
+            prob: [velocity_ema, velocity_damping, min_init_conf],
+        );
         Ok(())
     }
 }

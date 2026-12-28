@@ -3,26 +3,16 @@
 
 mod common;
 
-use common::{
-    assert_bits_eq, assert_close, assert_grads_close, assert_pairs_close, clone_eval_on, fp_to_device, gpu,
-    gpu_dtypes, make_future_pyramid, new_model, perturb_zero_inits, private_gpu, sq_mean_sum, tiny_cfg,
-    to_dev_dt,
-};
-use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_world::{OdeSolver, RolloutEngine, SampleConfig};
-
-use folo_omni::{FoloOmniModel, OmniVelocityOutput};
+use common::{prelude::*, *};
+use folo_world::RolloutEngine;
 
 fn dyn_inputs(rng: &mut Rng) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
     (
         Tensor::randn([2, 3, 32, 32], 0.0, 0.5, rng),
         Tensor::randn([2, 6, 32, 32], 0.0, 0.5, rng),
-        Tensor::from_slice(&[0.25f32, 0.75], [2]).unwrap(),
-        Tensor::from_slice(&[0.05f32, 0.2], [2]).unwrap(),
-        Tensor::from_slice(&[1u32, 4], [2]).unwrap(),
+        t_f32(&[0.25, 0.75], [2]),
+        t_f32(&[0.05, 0.2], [2]),
+        t_u32(&[1, 4], [2]),
     )
 }
 
@@ -93,13 +83,10 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
     let (x_gpu, ctx_gpu, t_gpu, tau_gpu, act_gpu) = dyn_to_dev(&din, dev);
     let x_gpu = x_gpu.requires_grad_();
 
-    let y_cpu =
-        cpu_model.predict_velocity_omni(&x_cpu, ctx_cpu, t_cpu, tau_cpu, act_cpu, None, None, true).unwrap();
-    let y_gpu = gpu_model
-        .predict_velocity_omni(&x_gpu, &ctx_gpu, &t_gpu, &tau_gpu, &act_gpu, None, None, true)
-        .unwrap();
+    let y_cpu = vel_step(&cpu_model, &x_cpu, ctx_cpu, t_cpu, tau_cpu, act_cpu, None, None, true);
+    let y_gpu = vel_step(&gpu_model, &x_gpu, &ctx_gpu, &t_gpu, &tau_gpu, &act_gpu, None, None, true);
     let (fp_c, fp_g) = (y_cpu.future_pyramid.as_ref().unwrap(), y_gpu.future_pyramid.as_ref().unwrap());
-    assert_pairs_close(
+    pairs_close(
         &[
             (&y_gpu.velocity, &y_cpu.velocity, "vel"),
             (y_gpu.reward.as_ref().unwrap(), y_cpu.reward.as_ref().unwrap(), "rew"),
@@ -110,32 +97,36 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
             (&fp_g.f5, &fp_c.f5, "f5"),
         ],
         3e-3,
-        3e-3,
     );
 
     let (g_cpu, g_gpu) = (vel_loss(&y_cpu).backward().unwrap(), vel_loss(&y_gpu).backward().unwrap());
-    assert_close(g_gpu.get(&x_gpu).unwrap(), g_cpu.get(&x_cpu).unwrap(), 6e-3, 6e-3, "gpu dx");
+    close(g_gpu.get(&x_gpu).unwrap(), g_cpu.get(&x_cpu).unwrap(), 6e-3, "gpu dx");
     assert_grads_close(&gpu_model, &g_gpu, &cpu_model, &g_cpu, 8e-3, 8e-3, "gpu");
 
     if folo_core::backend::computes_f16(dev) {
         let f16_model = clone_eval_on(&cpu_model, dev, DType::F16);
         let _g = no_grad();
         let to16 = |t: &Tensor| to_dev_dt(t, dev, DType::F16);
-        let y_f16 = f16_model
-            .predict_velocity_omni(
-                &to16(&x_cpu),
-                &to16(ctx_cpu),
-                &to16(t_cpu),
-                &to16(tau_cpu),
-                &act_gpu,
-                None,
-                None,
-                true,
-            )
-            .unwrap();
+        let y_f16 = vel_step(
+            &f16_model,
+            &to16(&x_cpu),
+            &to16(ctx_cpu),
+            &to16(t_cpu),
+            &to16(tau_cpu),
+            &act_gpu,
+            None,
+            None,
+            true,
+        );
         assert_eq!(y_f16.velocity.dtype(), DType::F16);
-        assert_close(&y_f16.velocity, &y_cpu.velocity, 8e-2, 5e-2, "f16 vel");
-        assert_close(&y_f16.future_pyramid.as_ref().unwrap().f3, &fp_c.f3, 8e-2, 5e-2, "f16 f3");
+        assert_pairs_close(
+            &[
+                (&y_f16.velocity, &y_cpu.velocity, "f16 vel"),
+                (&y_f16.future_pyramid.unwrap().f3, &fp_c.f3, "f16 f3"),
+            ],
+            8e-2,
+            5e-2,
+        );
     }
 
     let init_ctx = Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng);
@@ -143,17 +134,8 @@ fn gpu_omni_dynamics_memory_future_and_rollout_plans() {
     let mut gpu_eng = RolloutEngine::new(gpu_model, SampleConfig::new(OdeSolver::Midpoint, 2), 321).unwrap();
     cpu_eng.reset_tensor(init_ctx.clone(), Some(321)).unwrap();
     gpu_eng.reset_tensor(init_ctx, Some(321)).unwrap();
-    for (i, a) in [Action::Discrete(1), Action::Discrete(2), Action::Discrete(3), Action::Discrete(0)]
-        .iter()
-        .enumerate()
-    {
-        assert_close(
-            &gpu_eng.step(a).unwrap().frame,
-            &cpu_eng.step(a).unwrap().frame,
-            6e-3,
-            6e-3,
-            &format!("rollout {i}"),
-        );
+    for a in disc_acts(&[1, 2, 3, 0]) {
+        close(&gpu_eng.step(&a).unwrap().frame, &cpu_eng.step(&a).unwrap().frame, 6e-3, "rollout");
     }
     assert!(gpu_eng.plan_replays() >= 1, "expected plan replays >= 1 (refusal={:?})", gpu_eng.plan_refusal());
 }
@@ -174,18 +156,13 @@ fn gpu_omni_up2x_add_cat_dispatch_trace_and_checkpoint_shapes() {
 
     model.to_device(dev).unwrap();
     let (x, ctx_t, t, tau, act) = dyn_to_dev(&dyn_inputs(&mut rng), dev);
-    {
-        let _ng = no_grad();
-        let _ = model.predict_velocity_omni(&x, &ctx_t, &t, &tau, &act, None, None, true).unwrap();
-    }
-
+    folo_core::with_no_grad(|| vel_step(&model, &x, &ctx_t, &t, &tau, &act, None, None, true));
     for is_train in [false, true] {
         ctx.trace_begin();
         if is_train {
-            let _ = model.predict_velocity_omni(&x, &ctx_t, &t, &tau, &act, None, None, true).unwrap();
+            vel_step(&model, &x, &ctx_t, &t, &tau, &act, None, None, true);
         } else {
-            let _ng = no_grad();
-            let _ = model.predict_velocity_omni(&x, &ctx_t, &t, &tau, &act, None, None, true).unwrap();
+            folo_core::with_no_grad(|| vel_step(&model, &x, &ctx_t, &t, &tau, &act, None, None, true));
         }
         let names: Vec<_> = ctx.trace_end().into_iter().map(|o| o.name).collect();
         assert_eq!(names.iter().filter(|&&n| n == "conv2d_up2x_pack").count(), up_weights.len());
@@ -229,7 +206,7 @@ fn omni_backward_consuming_bit_exact_parity_cpu_and_gpu() {
         let eval = || {
             let (x, ctx, t, tau, act) = dyn_to_dev(&din, dev);
             folo_core::with_autocast(amp, || {
-                vel_loss(&m.predict_velocity_omni(&x, &ctx, &t, &tau, &act, None, None, true).unwrap())
+                vel_loss(&vel_step(m, &x, &ctx, &t, &tau, &act, None, None, true))
             })
         };
         let (g_std, g_con) = (eval().backward().unwrap(), eval().backward_consuming().unwrap());

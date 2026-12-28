@@ -123,7 +123,6 @@ fn bench_twolane_gpu(dev: Device) {
         ("Euler x2", SampleConfig::new(OdeSolver::Euler, 2)),
         ("Midpoint x2", SampleConfig::new(OdeSolver::Midpoint, 2)),
     ];
-
     let _ng = no_grad();
     for (res_lbl, hw) in RESOLUTIONS {
         for (dt_lbl, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
@@ -142,51 +141,45 @@ fn bench_twolane_gpu(dev: Device) {
                     let neg = inputs.sample(&model, &pctx, &inputs.noise.mul_scalar(-1.0).unwrap(), base_cfg);
                     (pos, neg)
                 };
-
-                // Check the paired sampler against opposite-noise trajectories.
                 let paired_out = paired();
                 let (pos_out, neg_out) = sequential();
-                let raw_ref = trajectory_midpoint(&pos_out.raw_frame, &neg_out.raw_frame).unwrap();
-                let f3_ref = trajectory_midpoint(
+                let mid_diff =
+                    |got: &Tensor, a: &Tensor, b: &Tensor| max_diff(got, &trajectory_midpoint(a, b).unwrap());
+                let max_raw_diff = mid_diff(&paired_out.raw_frame, &pos_out.raw_frame, &neg_out.raw_frame);
+                let max_f3_diff = mid_diff(
+                    &paired_out.future_pyramid.as_ref().unwrap().f3,
                     &pos_out.future_pyramid.as_ref().unwrap().f3,
                     &neg_out.future_pyramid.as_ref().unwrap().f3,
-                )
-                .unwrap();
-                let max_raw_diff = max_diff(&paired_out.raw_frame, &raw_ref);
-                let max_f3_diff = max_diff(&paired_out.future_pyramid.as_ref().unwrap().f3, &f3_ref);
-                let max_mem_diff = max_diff(
-                    paired_out.memory.as_ref().unwrap(),
-                    &trajectory_midpoint(pos_out.memory.as_ref().unwrap(), neg_out.memory.as_ref().unwrap())
-                        .unwrap(),
                 );
-
-                // Both paths reuse the prepared perception context. Warmups only average the frame.
+                let max_mem_diff = mid_diff(
+                    paired_out.memory.as_ref().unwrap(),
+                    pos_out.memory.as_ref().unwrap(),
+                    neg_out.memory.as_ref().unwrap(),
+                );
                 for _ in 0..3 {
                     let _ = paired();
                     let (a, b) = sequential();
                     let _ = trajectory_midpoint(&a.raw_frame, &b.raw_frame).unwrap();
                     sync_gpu(dev);
                 }
-
                 let (m_seq, m_two) = paired_medians(9, |two_lane| {
-                    if two_lane {
-                        return measure_ms(dev, 0, 4, |_| {
-                            let _ = paired();
-                        });
-                    }
                     measure_ms(dev, 0, 4, |_| {
-                        let (a, b) = sequential();
-                        let (fa, fb) = (a.future_pyramid.unwrap(), b.future_pyramid.unwrap());
-                        for (x, y) in [
-                            (&a.raw_frame, &b.raw_frame),
-                            (a.reward.as_ref().unwrap(), b.reward.as_ref().unwrap()),
-                            (a.done_logits.as_ref().unwrap(), b.done_logits.as_ref().unwrap()),
-                            (a.memory.as_ref().unwrap(), b.memory.as_ref().unwrap()),
-                            (&fa.f3, &fb.f3),
-                            (&fa.f4, &fb.f4),
-                            (&fa.f5, &fb.f5),
-                        ] {
-                            let _ = trajectory_midpoint(x, y).unwrap();
+                        if two_lane {
+                            let _ = paired();
+                        } else {
+                            let (a, b) = sequential();
+                            let (fa, fb) = (a.future_pyramid.unwrap(), b.future_pyramid.unwrap());
+                            for (x, y) in [
+                                (&a.raw_frame, &b.raw_frame),
+                                (a.reward.as_ref().unwrap(), b.reward.as_ref().unwrap()),
+                                (a.done_logits.as_ref().unwrap(), b.done_logits.as_ref().unwrap()),
+                                (a.memory.as_ref().unwrap(), b.memory.as_ref().unwrap()),
+                                (&fa.f3, &fb.f3),
+                                (&fa.f4, &fb.f4),
+                                (&fa.f5, &fb.f5),
+                            ] {
+                                let _ = trajectory_midpoint(x, y).unwrap();
+                            }
                         }
                     })
                 });
@@ -195,8 +188,6 @@ fn bench_twolane_gpu(dev: Device) {
                     "  {res_lbl:7} {dt_lbl:3} {sol_lbl:11} | seq={m_seq:7.3} ms | two-lane={m_two:7.3} ms | speedup={speedup:.2}x | max_diff(raw={max_raw_diff:.2e}, f3={max_f3_diff:.2e}, mem={max_mem_diff:.2e})"
                 );
             }
-
-            // Also measure full OmniRolloutEngine with ForwardPlans replay on 1-step Euler.
             let frames = rollout_frames(hw);
             let pair_e1 = SampleConfig::new(OdeSolver::Euler, 1).with_antithetic_mean(true);
             let mut eng = OmniRolloutEngine::new(model, pair_e1, 101).unwrap();
@@ -351,11 +342,8 @@ fn bench_qmc_planner(dev: Device) {
     let trials = 16usize;
 
     for kind in [PlannerKind::Cem, PlannerKind::Mppi] {
-        let mut mc_rets = Vec::with_capacity(trials);
-        let mut qmc_rets = Vec::with_capacity(trials);
-        let mut mc_a0 = Vec::with_capacity(trials);
-        let mut qmc_a0 = Vec::with_capacity(trials);
-
+        let mut stats = [Vec::with_capacity(trials), Vec::with_capacity(trials)];
+        let mut a0s = [Vec::with_capacity(trials), Vec::with_capacity(trials)];
         for t in 0..trials {
             let base_p = PlannerConfig {
                 kind,
@@ -366,36 +354,30 @@ fn bench_qmc_planner(dev: Device) {
                 seed: 500 + t as u64,
                 ..PlannerConfig::default()
             };
-            let cfg_mc =
-                OmniPlannerConfig::new(base_p.clone(), vec![OmniPlanObjective::NeuralReward { weight: 1.0 }])
-                    .with_nms(NmsConfig::default())
-                    .with_qmc_sampling(false);
-            let cfg_qmc = cfg_mc.clone().with_qmc_sampling(true);
-
-            let mut p_mc =
-                OmniPlanner::new(model.clone_weights().unwrap(), scfg, space.clone(), cfg_mc).unwrap();
-            let mut p_qmc =
-                OmniPlanner::new(model.clone_weights().unwrap(), scfg, space.clone(), cfg_qmc).unwrap();
-            let r_mc = p_mc.plan_from_context_frames(&frames).unwrap();
-            let r_qmc = p_qmc.plan_from_context_frames(&frames).unwrap();
-            mc_rets.push(f64::from(r_mc.expected_return));
-            qmc_rets.push(f64::from(r_qmc.expected_return));
-            if let Action::Continuous(v) = r_mc.best_action {
-                mc_a0.push(f64::from(v[0]));
-            }
-            if let Action::Continuous(v) = r_qmc.best_action {
-                qmc_a0.push(f64::from(v[0]));
+            let base_cfg =
+                OmniPlannerConfig::new(base_p, vec![OmniPlanObjective::NeuralReward { weight: 1.0 }])
+                    .with_nms(NmsConfig::default());
+            for (i, qmc) in [false, true].into_iter().enumerate() {
+                let mut pl = OmniPlanner::new(
+                    model.clone_weights().unwrap(),
+                    scfg,
+                    space.clone(),
+                    base_cfg.clone().with_qmc_sampling(qmc),
+                )
+                .unwrap();
+                let r = pl.plan_from_context_frames(&frames).unwrap();
+                stats[i].push(f64::from(r.expected_return));
+                if let Action::Continuous(v) = r.best_action {
+                    a0s[i].push(f64::from(v[0]));
+                }
             }
         }
-        let mean_std = |xs: &[f64]| -> (f64, f64) {
+        let mean_std = |xs: &[f64]| {
             let mu = xs.iter().sum::<f64>() / xs.len() as f64;
-            let var = xs.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / xs.len() as f64;
-            (mu, var.sqrt())
+            (mu, (xs.iter().map(|&x| (x - mu).powi(2)).sum::<f64>() / xs.len() as f64).sqrt())
         };
-        let (mc_mu, mc_sd) = mean_std(&mc_rets);
-        let (qmc_mu, qmc_sd) = mean_std(&qmc_rets);
-        let (_, mc_asd) = mean_std(&mc_a0);
-        let (_, qmc_asd) = mean_std(&qmc_a0);
+        let ((mc_mu, mc_sd), (qmc_mu, qmc_sd)) = (mean_std(&stats[0]), mean_std(&stats[1]));
+        let ((_, mc_asd), (_, qmc_asd)) = (mean_std(&a0s[0]), mean_std(&a0s[1]));
         println!(
             "  {kind:?} (N=16, H=2, 16 seeds) | MC return={mc_mu:.5} +- {mc_sd:.5} (a0_std={mc_asd:.4}) | QMC return={qmc_mu:.5} +- {qmc_sd:.5} (a0_std={qmc_asd:.4})"
         );
@@ -410,95 +392,78 @@ fn bench_fused_wgsl_ab(dev: Device) {
     let f16_ok = gctx.caps().shader_f16;
     let _ng = no_grad();
 
+    let run_mode = |dt_lbl, dt, res_lbl, hw, diff_attn| {
+        let model = build_nano_model(hw, dev, dt, 2320, diff_attn);
+        let inputs = RolloutInputs::new(hw, dev, dt, 55);
+        for (lane_lbl, anti) in [("Single", false), ("Antithetic", true)] {
+            let scfg = SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(anti);
+            let run_once = || {
+                let pctx = model.extract_perception_context(&inputs.context).unwrap();
+                inputs.sample(&model, &pctx, &inputs.noise, &scfg)
+            };
+            let run_trace = |on: bool| {
+                set_fused_omni_ops_enabled(on);
+                gctx.trace_begin();
+                (run_once(), gctx.trace_end().len())
+            };
+            let ((out_b, disp_b), (out_f, disp_f)) = (run_trace(false), run_trace(true));
+            let diff = max_diff(&out_b.raw_frame, &out_f.raw_frame);
+            for _ in 0..3 {
+                for on in [false, true] {
+                    set_fused_omni_ops_enabled(on);
+                    let _ = run_once();
+                }
+                sync_gpu(dev);
+            }
+            let reps = if hw[0] * hw[1] <= 64 * 64 { 6 } else { 3 };
+            let (mb, mf) = paired_medians(9, |on| {
+                set_fused_omni_ops_enabled(on);
+                measure_ms(dev, 0, reps, |_| {
+                    let _ = run_once();
+                })
+            });
+            let dstr = format!("{disp_b}->{disp_f}");
+            println!(
+                "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {mb:>10.3} {mf:>10.3} {:>7.2}x {:>9.1} {dstr:>10} {diff:>9.2e}",
+                mb / mf,
+                1000.0 / mf
+            );
+        }
+        let frames = rollout_frames(hw);
+        for (lane_lbl, anti) in [("PlanSgl", false), ("PlanAnti", true)] {
+            let scfg = SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(anti);
+            let reps = if hw[0] * hw[1] <= 64 * 64 { 12 } else { 6 };
+            let mut replays_f = 0;
+            let (mb, mf) = paired_medians(5, |on| {
+                set_fused_omni_ops_enabled(on);
+                let mut eng = OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg, 101).unwrap();
+                eng.reset_frames(&frames, Some(101)).unwrap();
+                let ms = measure_plan_ms(dev, &mut eng, reps);
+                if on {
+                    replays_f = eng.plan_replays();
+                }
+                ms
+            });
+            println!(
+                "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {mb:>10.3} {mf:>10.3} {:>7.2}x {:>9.1} replays={replays_f}",
+                mb / mf,
+                1000.0 / mf
+            );
+        }
+    };
     for diff_attn in [false, true] {
-        let mode_lbl = if diff_attn { "DiffAttn" } else { "StdAttn" };
-        println!("  -- {mode_lbl} (Euler x2, alternated paired rounds, same binary) --");
+        println!(
+            "  -- {} (Euler x2, alternated paired rounds, same binary) --",
+            if diff_attn { "DiffAttn" } else { "StdAttn" }
+        );
         println!(
             "  {:<7} {:<3} {:<10} {:>10} {:>10} {:>8} {:>9} {:>10} {:>9}",
             "res", "dt", "lane", "base_ms", "fused_ms", "speedup", "fused_Hz", "dispatches", "max_diff"
         );
         for (res_lbl, hw) in RESOLUTIONS {
             for (dt_lbl, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
-                if dt == DType::F16 && !f16_ok {
-                    continue;
-                }
-                let model = build_nano_model(hw, dev, dt, 2320, diff_attn);
-                let inputs = RolloutInputs::new(hw, dev, dt, 55);
-
-                let lanes = [
-                    ("Single", SampleConfig::new(OdeSolver::Euler, 2)),
-                    ("Antithetic", SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(true)),
-                ];
-                for (lane_lbl, scfg) in &lanes {
-                    let sample =
-                        |pctx: &OmniPerceptionContext| inputs.sample(&model, pctx, &inputs.noise, scfg);
-                    set_fused_omni_ops_enabled(false);
-                    gctx.trace_begin();
-                    let pctx_b = model.extract_perception_context(&inputs.context).unwrap();
-                    let out_b = sample(&pctx_b);
-                    let disp_b = gctx.trace_end().len();
-
-                    set_fused_omni_ops_enabled(true);
-                    gctx.trace_begin();
-                    let pctx_f = model.extract_perception_context(&inputs.context).unwrap();
-                    let out_f = sample(&pctx_f);
-                    let disp_f = gctx.trace_end().len();
-                    let diff = max_diff(&out_b.raw_frame, &out_f.raw_frame);
-
-                    // The fused comparison includes preparing perception on every repetition.
-                    let run = || {
-                        let pctx = model.extract_perception_context(&inputs.context).unwrap();
-                        let _ = sample(&pctx);
-                    };
-                    for _ in 0..3 {
-                        for on in [false, true] {
-                            set_fused_omni_ops_enabled(on);
-                            run();
-                        }
-                        sync_gpu(dev);
-                    }
-                    let reps = if hw[0] * hw[1] <= 64 * 64 { 6 } else { 3 };
-                    let (mb, mf) = paired_medians(9, |on| {
-                        set_fused_omni_ops_enabled(on);
-                        measure_ms(dev, 0, reps, |_| run())
-                    });
-                    let dstr = format!("{disp_b}->{disp_f}");
-                    println!(
-                        "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {:>10.3} {:>10.3} {:>7.2}x {:>9.1} {:>10} {:>9.2e}",
-                        mb,
-                        mf,
-                        mb / mf,
-                        1000.0 / mf,
-                        dstr,
-                        diff
-                    );
-                }
-
-                // Also measure ForwardPlans steady-state rollout replay A/B (Euler x2, Single & Antithetic).
-                let frames = rollout_frames(hw);
-                for (lane_lbl, anti) in [("PlanSgl", false), ("PlanAnti", true)] {
-                    let scfg = SampleConfig::new(OdeSolver::Euler, 2).with_antithetic_mean(anti);
-                    let reps = if hw[0] * hw[1] <= 64 * 64 { 12 } else { 6 };
-                    let mut replays_f = 0;
-                    let (mb, mf) = paired_medians(5, |on| {
-                        set_fused_omni_ops_enabled(on);
-                        let mut eng =
-                            OmniRolloutEngine::new(model.clone_weights().unwrap(), scfg, 101).unwrap();
-                        eng.reset_frames(&frames, Some(101)).unwrap();
-                        let ms = measure_plan_ms(dev, &mut eng, reps);
-                        let replays = eng.plan_replays();
-                        if on {
-                            replays_f = replays;
-                        }
-                        ms
-                    });
-                    println!(
-                        "  {res_lbl:<7} {dt_lbl:<3} {lane_lbl:<10} {:>10.3} {:>10.3} {:>7.2}x {:>9.1} replays={replays_f}",
-                        mb,
-                        mf,
-                        mb / mf,
-                        1000.0 / mf,
-                    );
+                if dt != DType::F16 || f16_ok {
+                    run_mode(dt_lbl, dt, res_lbl, hw, diff_attn);
                 }
             }
         }

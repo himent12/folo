@@ -1,17 +1,11 @@
 //! Integration tests for multi-scale and horizontal-flip Test-Time Augmentation
 //! (`folo_omni::detect_image_tta`, `OmniTtaConfig`, `OmniTtaOutput`).
 
-use crate::common::*;
-use folo_core::{DType, Tensor, no_grad};
-use folo_nn::Module;
+use crate::common::{prelude::*, *};
 use folo_omni::engine::tta::{
     TtaCropRect, centered_crop_rect, cmp_detection_desc, fuse_tta_views, fuse_tta_views_with_crops,
     unmap_view_detection,
 };
-use folo_omni::{OmniTtaConfig, detect_image_tta};
-use folo_vision::boxes::Xyxy;
-use folo_vision::nms::{Detection, NmsConfig};
-use folo_world::WorldActionConfig;
 
 fn assert_sorted_and_bounded(dets: &[Detection], img_w: u32, img_h: u32, label: &str) {
     assert_dets_in_bounds(dets, img_w, img_h, label);
@@ -25,7 +19,7 @@ fn assert_sorted_and_bounded(dets: &[Detection], img_w: u32, img_h: u32, label: 
 
 #[test]
 fn single_view_fast_path_matches_detect_image_on_native_resolution() {
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 7);
+    let model = make_tiny_model(disc_act(4), 2, 0, false, 7);
     let img = make_test_image(32, 32, 3);
     let nms = NmsConfig { conf: 0.001, max_det: 32, ..NmsConfig::default() };
 
@@ -38,20 +32,17 @@ fn single_view_fast_path_matches_detect_image_on_native_resolution() {
     assert_sorted_and_bounded(&tta.detections, 32, 32, "native_single_view");
     assert_eq!(tta.detections, direct);
 
-    let border_model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 77);
-    {
-        let _ng = no_grad();
-        for lvl in &border_model.detect_head.levels {
-            if let Some(bias) = &lvl.box_branch.out.bias {
-                let mut vals = vec![-6.0f32; bias.numel()];
-                for side in 0..4 {
-                    vals[side * 16 + 15] = 8.0;
-                }
-                bias.copy_from(&Tensor::from_vec(vals, bias.dims()).unwrap()).unwrap();
+    let border_model = make_tiny_model(disc_act(4), 2, 0, false, 77);
+    for lvl in &border_model.detect_head.levels {
+        if let Some(bias) = &lvl.box_branch.out.bias {
+            let mut vals = vec![-6.0f32; bias.numel()];
+            for side in 0..4 {
+                vals[side * 16 + 15] = 8.0;
             }
-            if let Some(bias) = &lvl.cls_branch.out.bias {
-                bias.copy_from(&Tensor::from_vec(vec![0.5f32; bias.numel()], bias.dims()).unwrap()).unwrap();
-            }
+            copy_no_grad(bias, &Tensor::from_vec(vals, bias.dims()).unwrap());
+        }
+        if let Some(bias) = &lvl.cls_branch.out.bias {
+            copy_no_grad(bias, &Tensor::full(bias.dims(), 0.5));
         }
     }
     let raw_border = border_model.detect_image(&img, &nms, 0.0).unwrap();
@@ -67,27 +58,20 @@ fn single_view_fast_path_matches_detect_image_on_native_resolution() {
 #[test]
 fn horizontal_flip_unmapping_asymmetric_boxes_and_class_remap() {
     let (img_size, view_size, full, flip_map) =
-        ([96u32, 64u32], [32u32, 32u32], TtaCropRect::full(96, 64), [1u32, 0u32, 2u32]);
-
+        ([96u32, 64], [32u32, 32], TtaCropRect::full(96, 64), [1u32, 0, 2]);
+    let unmap = |d, fm| unmap_view_detection(d, full, view_size, img_size, true, fm).unwrap().unwrap();
     for (flipped, want_box, want_cls, want_score, lbl) in [
         (det_xyxy(24.0, 5.0, 30.0, 17.0, 0.82, 1), Xyxy::new(6.0, 10.0, 24.0, 34.0), 0, 0.82, "left"),
         (det_xyxy(2.0, 10.0, 10.0, 28.0, 0.77, 0), Xyxy::new(66.0, 20.0, 90.0, 56.0), 1, 0.77, "right"),
         (det_xyxy(10.0, 8.0, 18.0, 20.0, 0.65, 2), Xyxy::new(42.0, 16.0, 66.0, 40.0), 2, 0.65, "neutral"),
     ] {
-        let u =
-            unmap_view_detection(flipped, full, view_size, img_size, true, Some(&flip_map)).unwrap().unwrap();
+        let u = unmap(flipped, Some(&flip_map[..]));
         assert_box_close(u.bbox, want_box, 1e-5, lbl);
         assert_eq!((u.class, u.score), (want_cls, want_score));
     }
-    assert_eq!(
-        unmap_view_detection(det_xyxy(24.0, 5.0, 30.0, 17.0, 0.82, 1), full, view_size, img_size, true, None)
-            .unwrap()
-            .unwrap()
-            .class,
-        1
-    );
+    assert_eq!(unmap(det_xyxy(24.0, 5.0, 30.0, 17.0, 0.82, 1), None).class, 1);
 
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 19);
+    let model = make_tiny_model(disc_act(4), 2, 0, false, 19);
     let nms = NmsConfig { conf: 0.001, max_det: 24, classes: Some(vec![0, 2]), ..NmsConfig::default() };
     let out = detect_image_tta(
         &model,
@@ -138,7 +122,7 @@ fn multi_scale_centered_crop_unmapping_exact_on_landscape_and_portrait() {
         }
     }
 
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 23);
+    let model = make_tiny_model(disc_act(4), 2, 0, false, 23);
     let nms = NmsConfig { conf: 0.001, max_det: 24, ..NmsConfig::default() };
     let cfg = OmniTtaConfig::default();
     for (w, h, label) in [(160u32, 96u32, "landscape_e2e"), (96u32, 160u32, "portrait_e2e")] {
@@ -214,7 +198,7 @@ fn cross_view_wbf_ranks_consensus_above_single_view_fp_and_enforces_min_votes() 
             [32, 32],
             [64, 64],
             false,
-            None
+            None,
         )
         .is_err()
     );
@@ -224,7 +208,7 @@ fn cross_view_wbf_ranks_consensus_above_single_view_fp_and_enforces_min_votes() 
 fn end_to_end_pixel_and_latent_models_deterministic_repeatability() {
     let nms = NmsConfig { conf: 0.001, max_det: 20, ..NmsConfig::default() };
 
-    let pixel_model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, true, 31);
+    let pixel_model = make_tiny_model(disc_act(4), 2, 0, true, 31);
     let img_px = make_test_image(80, 48, 11);
     let cfg = OmniTtaConfig::default();
     let run1 = detect_image_tta(&pixel_model, &img_px, &nms, 0.25, &cfg).unwrap();
@@ -271,26 +255,28 @@ fn config_serde_and_validation_errors() {
     assert_eq!(serde_json::from_str::<OmniTtaConfig>("{}").unwrap(), def);
     assert_json_omits_and_roundtrips(&def, &[]);
 
-    let model = make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, false, 53);
+    let model = make_tiny_model(disc_act(4), 2, 0, false, 53);
     let img = make_test_image(32, 32, 1);
     let nms = NmsConfig::default();
 
     let tta_err =
         |a, n: &NmsConfig, c: &OmniTtaConfig| assert!(detect_image_tta(&model, &img, n, a, c).is_err());
-    for bad_scales in
+    let mut bad_cfgs: Vec<OmniTtaConfig> =
         [vec![], vec![0.25], vec![0.1], vec![-0.5], vec![1.01], vec![f32::NAN], vec![f32::INFINITY]]
-    {
-        let cfg = OmniTtaConfig::default().with_crop_scales(bad_scales);
-        assert!(cfg.validate().is_err());
-        tta_err(0.0, &nms, &cfg);
+            .into_iter()
+            .map(|s| OmniTtaConfig::default().with_crop_scales(s))
+            .collect();
+    bad_cfgs.extend(
+        [0.0, -0.2, 1.1, f32::NAN, f32::INFINITY].map(|v| OmniTtaConfig::default().with_fusion_iou(v)),
+    );
+    bad_cfgs.extend([
+        OmniTtaConfig::default().with_min_view_votes(0),
+        OmniTtaConfig::single_view().with_min_view_votes(2),
+    ]);
+    for c in &bad_cfgs {
+        assert!(c.validate().is_err());
+        tta_err(0.0, &nms, c);
     }
-    for bad_iou in [0.0, -0.2, 1.1, f32::NAN, f32::INFINITY] {
-        let cfg = OmniTtaConfig::default().with_fusion_iou(bad_iou);
-        assert!(cfg.validate().is_err());
-        tta_err(0.0, &nms, &cfg);
-    }
-    assert!(OmniTtaConfig::default().with_min_view_votes(0).validate().is_err());
-    assert!(OmniTtaConfig::single_view().with_min_view_votes(2).validate().is_err());
     tta_err(
         0.0,
         &nms,
@@ -300,17 +286,11 @@ fn config_serde_and_validation_errors() {
     for bad_map in [vec![], vec![0, 1], vec![0, 1, 2, 3], vec![0, 1, 3], vec![0, 0, 2], vec![1, 2, 0]] {
         tta_err(0.0, &nms, &OmniTtaConfig::flip_only().with_flip_class_map(Some(bad_map)));
     }
+    let u_box = det_xyxy(2.0, 2.0, 10.0, 10.0, 0.5, 0);
     for bad_map in [&[99u32, 0][..], &[1, 2, 0][..]] {
         assert!(
-            unmap_view_detection(
-                det_xyxy(2.0, 2.0, 10.0, 10.0, 0.5, 0),
-                TtaCropRect::full(32, 32),
-                [32, 32],
-                [32, 32],
-                true,
-                Some(bad_map)
-            )
-            .is_err()
+            unmap_view_detection(u_box, TtaCropRect::full(32, 32), [32, 32], [32, 32], true, Some(bad_map))
+                .is_err()
         );
     }
     for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
@@ -357,11 +337,7 @@ fn config_serde_and_validation_errors() {
 fn gpu_f32_and_f16_tta_runs_cleanly_and_replays_vision_plans() {
     let Some(dev) = gpu() else { return };
     let _lock = gpu_plan_lock();
-    let mut model = clone_eval_on(
-        &make_tiny_model(WorldActionConfig::Discrete { num_actions: 4 }, 2, 0, true, 67),
-        dev,
-        DType::F32,
-    );
+    let mut model = clone_eval_on(&make_tiny_model(disc_act(4), 2, 0, true, 67), dev, DType::F32);
     let img = make_test_image(64, 48, 5);
     let nms = NmsConfig { conf: 0.05, max_det: 24, ..NmsConfig::default() };
     let cfg = OmniTtaConfig::default();

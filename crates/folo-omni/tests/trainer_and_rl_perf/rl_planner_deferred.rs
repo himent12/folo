@@ -1,18 +1,7 @@
 //! Device-resident `OmniRlTrainer` imagination loop and `OmniPlanner` batched readback parity tests.
 
-use folo_api::OmniPlanObjective;
-use folo_core::rng::Rng;
-use folo_core::{DType, Device};
-use folo_data::world::Action;
-use folo_nn::Module;
-use folo_omni::{OmniPlanner, OmniPlannerConfig, OmniRlTrainReport, OmniRlTrainer};
-use folo_test_support::TestDir;
+use super::common::{prelude::*, *};
 use folo_world::{PlannerConfig, PlannerKind, WorldValueHead, WorldValueHeadConfig};
-
-use super::common::{
-    arena_classes, assert_named_tensors_close, batched_eng, gpu, make_arena_world_ds, make_tiny_arena_model,
-    max_abs_diff, neural_obj, new_ac, rl_cfg, small_ac_cfg,
-};
 
 fn assert_rl_reports_close(a: &OmniRlTrainReport, b: &OmniRlTrainReport, tol: f32, label: &str) {
     assert!(a.final_critic_loss.is_finite() && a.final_actor_loss.is_finite());
@@ -52,44 +41,41 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
         OmniPlanObjective::NeuralReward { weight: 1.0 },
         OmniPlanObjective::KeepVisible { class_name: arena_classes()[0].clone(), bonus: 0.0 },
     ];
+    let run_rl_pair = |dev, use_q, bs, h, iters, f16, lbl: &str| {
+        let (mut d, mut r) = (
+            mk_rl(dev, use_q, bs, h, iters, f16, neural_only.clone()),
+            mk_rl(dev, use_q, bs, h, iters, f16, immediate_ref.clone()),
+        );
+        let (rd, rr) = (d.train().unwrap(), r.train().unwrap());
+        assert_rl_reports_close(&rd, &rr, 1e-6, lbl);
+        if !dev.is_cpu() {
+            assert_named_tensors_close(
+                &d.actor_critic().named_tensors(),
+                &r.actor_critic().named_tensors(),
+                1e-6,
+                lbl,
+            );
+        }
+        rd
+    };
 
-    for use_q in [false, true] {
-        let rep_def = mk_rl(Device::Cpu, use_q, 3, 4, 3, false, neural_only.clone()).train().unwrap();
-        let rep_ref = mk_rl(Device::Cpu, use_q, 3, 4, 3, false, immediate_ref.clone()).train().unwrap();
-        assert_eq!(rep_def.iterations_completed, 3);
-        assert_rl_reports_close(&rep_def, &rep_ref, 1e-6, &format!("cpu q={use_q}"));
-    }
+    let cpu_reps: Vec<_> = [false, true]
+        .into_iter()
+        .map(|q| {
+            let r = run_rl_pair(Device::Cpu, q, 3, 4, 3, false, &format!("cpu q={q}"));
+            assert_eq!(r.iterations_completed, 3);
+            r
+        })
+        .collect();
 
     let Some(dev) = gpu() else { return };
-    let has_f16 = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
-    for use_q in [false, true] {
-        let rep_cpu = mk_rl(Device::Cpu, use_q, 3, 4, 3, false, neural_only.clone()).train().unwrap();
-        let (mut gpu_def, mut gpu_ref) = (
-            mk_rl(dev, use_q, 3, 4, 3, false, neural_only.clone()),
-            mk_rl(dev, use_q, 3, 4, 3, false, immediate_ref.clone()),
-        );
-        let (rep_def, rep_ref) = (gpu_def.train().unwrap(), gpu_ref.train().unwrap());
-        assert_rl_reports_close(&rep_def, &rep_ref, 1e-6, &format!("gpu def vs ref q={use_q}"));
-        assert_named_tensors_close(
-            &gpu_def.actor_critic().named_tensors(),
-            &gpu_ref.actor_critic().named_tensors(),
-            1e-6,
-            "gpu rl params",
-        );
-        assert_rl_reports_close(&rep_cpu, &rep_def, 5e-3, &format!("gpu vs cpu q={use_q}"));
+    let has_f16 = gpu_supports_f16(dev);
+    for (q, rep_cpu) in [false, true].into_iter().zip(&cpu_reps) {
+        let rep_def = run_rl_pair(dev, q, 3, 4, 3, false, &format!("gpu q={q}"));
+        assert_rl_reports_close(rep_cpu, &rep_def, 5e-3, &format!("gpu vs cpu q={q}"));
     }
     if has_f16 {
-        let (mut f16_def, mut f16_ref) = (
-            mk_rl(dev, false, 1, 3, 2, true, neural_only.clone()),
-            mk_rl(dev, false, 1, 3, 2, true, immediate_ref.clone()),
-        );
-        assert_rl_reports_close(&f16_def.train().unwrap(), &f16_ref.train().unwrap(), 1e-6, "f16 B=1 H=3");
-        assert_named_tensors_close(
-            &f16_def.actor_critic().named_tensors(),
-            &f16_ref.actor_critic().named_tensors(),
-            1e-6,
-            "f16 rl params",
-        );
+        let _ = run_rl_pair(dev, false, 1, 3, 2, true, "f16 B=1 H=3");
     }
 
     // Planner deferred horizon scoring parity (CEM/BeamSearch, VH/AC, partial chunks, repeat=2, vw=0, F16 B=1 H=3).
@@ -113,28 +99,11 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
             continue;
         }
         let run = |device: Device, objs: Vec<OmniPlanObjective>| {
-            let mut m = make_tiny_arena_model(4510, 2);
+            let dt = if !device.is_cpu() && f16 { DType::F16 } else { DType::F32 };
+            let m = clone_eval_on(&make_tiny_arena_model(4510, 2), device, dt);
             let mcfg = m.config().clone();
-            if !device.is_cpu() {
-                m.to_device(device).unwrap();
-                if f16 {
-                    m.to_dtype(DType::F16).unwrap();
-                }
-            }
-            m.eval();
             let mut pcfg = OmniPlannerConfig::new(
-                PlannerConfig {
-                    kind,
-                    horizon,
-                    action_repeat: repeat,
-                    num_samples,
-                    num_elites,
-                    iterations: 1,
-                    beam_width: 2,
-                    max_branches: 1000,
-                    seed: 4511,
-                    ..PlannerConfig::default()
-                },
+                set_fields!(PlannerConfig::default(); kind = kind, horizon = horizon, action_repeat = repeat, num_samples = num_samples, num_elites = num_elites, iterations = 1, beam_width = 2, max_branches = 1000, seed = 4511),
                 objs,
             )
             .with_value_weight(vw);
@@ -147,24 +116,17 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
             }
             let mut pl = OmniPlanner::from_engine(eng, action_space.clone(), pcfg).unwrap();
             if with_vh {
-                let mut vh = WorldValueHead::new(
+                let vh = WorldValueHead::new(
                     WorldValueHeadConfig::new(mcfg.latent_channels).with_channels(vec![8, 16]),
                     &mut Rng::seed(4513),
                 )
                 .unwrap();
-                if !device.is_cpu() {
-                    vh.to_device(device).unwrap();
-                }
-                vh.eval();
-                pl = pl.with_value_head(vh).unwrap();
+                pl = pl.with_value_head(to_dev_eval(vh, device)).unwrap();
             }
             if with_ac {
-                let mut ac = new_ac(small_ac_cfg(&mcfg, 16, 1, 2, 15), 4514);
-                if !device.is_cpu() {
-                    ac.to_device(device).unwrap();
-                }
-                ac.eval();
-                pl = pl.with_actor_critic(ac).unwrap();
+                pl = pl
+                    .with_actor_critic(to_dev_eval(new_ac(small_ac_cfg(&mcfg, 16, 1, 2, 15), 4514), device))
+                    .unwrap();
             }
             pl.plan_from_context_frames_with_actions(&init_frames, &[Action::Discrete(0)]).unwrap()
         };

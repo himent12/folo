@@ -411,50 +411,39 @@ mod tests {
         let mut mcfg = tiny_disc_cfg(3).with_memory_channels(8);
         mcfg.context_len = 3;
         let boxes = vec![
-            vec![
-                vec![FrameBox { class_id: 0, cx: 0.3, cy: 0.5, w: 0.15, h: 0.15 }],
-                vec![FrameBox { class_id: 0, cx: 0.35, cy: 0.5, w: 0.15, h: 0.15 }],
-                vec![FrameBox { class_id: 0, cx: 0.4, cy: 0.5, w: 0.15, h: 0.15 }],
-                vec![FrameBox { class_id: 0, cx: 0.5, cy: 0.5, w: 0.15, h: 0.15 }],
-                vec![FrameBox { class_id: 0, cx: 0.6, cy: 0.5, w: 0.15, h: 0.15 }],
-            ];
+            [0.3, 0.35, 0.4, 0.5, 0.6]
+                .into_iter()
+                .map(|cx| vec![FrameBox { class_id: 0, cx, cy: 0.5, w: 0.15, h: 0.15 }])
+                .collect();
             2
         ];
         let batch = dummy_batch(2, 5, 32, 32, Some(boxes));
 
         // 1. Sustained occlusion + gap >= context_len masks ALL L=3 slots on post-gap step k=1.
-        let ocfg = OmniObjectiveConfig {
-            sustained_occlusion_prob: 1.0,
-            memory_gap_steps_min: 6,
-            memory_gap_steps_max: 6,
+        let mk_ocfg = |prob: f32, gap: usize| OmniObjectiveConfig {
+            sustained_occlusion_prob: prob,
+            memory_gap_steps_min: gap,
+            memory_gap_steps_max: gap,
             ..OmniObjectiveConfig::default()
         };
         let state =
-            SustainedOcclusionState::sample(&batch, &mcfg, &ocfg, 2, true, &mut Rng::seed(11)).unwrap();
+            SustainedOcclusionState::sample(&batch, &mcfg, &mk_ocfg(1.0, 6), 2, true, &mut Rng::seed(11))
+                .unwrap();
         let ctx = Tensor::full([2, 9, 32, 32], 0.75);
         let (_, mod0, clast0) = state.mask_step_context(&ctx, 0).unwrap();
         assert!(mod0.iter().all(|&m| !m) && clast0.iter().all(|&m| !m), "k=0 cue must stay unmasked");
 
         let (masked1, mod1, clast1) = state.mask_step_context(&ctx, 1).unwrap();
         assert!(mod1.iter().all(|&m| m) && clast1.iter().all(|&m| m), "k=1 post-gap must mask c_last");
-        // Verify ALL 3 context slots contain masked fill values inside the union rect (covering cx 0.4..0.6).
         for slot in 0..3 {
             let sl =
                 masked1.narrow(0, 0, 1).unwrap().narrow(1, slot * 3, 3).unwrap().to_vec::<f32>().unwrap();
-            assert!(
-                sl.iter().any(|&v| (v - 0.75).abs() > 0.1),
-                "post-gap slot {slot} must be masked when gap_steps >= context_len"
-            );
+            assert!(sl.iter().any(|&v| (v - 0.75).abs() > 0.1), "post-gap slot {slot} must be masked");
         }
 
         // 2. Gap-only mode (`sustained_occlusion_prob == 0.0, memory_gap_steps_max > 0`) MUST
         //    populate `lanes` and mask post-gap context slots on selected gap lanes.
-        let gap_only = OmniObjectiveConfig {
-            sustained_occlusion_prob: 0.0,
-            memory_gap_steps_min: 4,
-            memory_gap_steps_max: 4,
-            ..OmniObjectiveConfig::default()
-        };
+        let gap_only = mk_ocfg(0.0, 4);
         let mut found_selected = false;
         for seed in 1..20u64 {
             let st = SustainedOcclusionState::sample(&batch, &mcfg, &gap_only, 2, true, &mut Rng::seed(seed))
@@ -463,8 +452,7 @@ mod tests {
                 found_selected = true;
                 let (_, mod_g, clast_g) = st.mask_step_context(&ctx, 1).unwrap();
                 for &lane in &st.gap_lanes {
-                    assert!(mod_g[lane as usize], "gap-only lane {lane} must mask post-gap ctx");
-                    assert!(clast_g[lane as usize], "gap-only lane {lane} must mask c_last");
+                    assert!(mod_g[lane as usize] && clast_g[lane as usize], "gap-only lane {lane}");
                 }
                 break;
             }

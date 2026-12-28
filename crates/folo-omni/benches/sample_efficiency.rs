@@ -39,29 +39,16 @@ struct CurveRow {
 }
 
 fn count_scope_params(model: &FoloOmniModel, scope: OmniAdaptScope) -> (u64, u64) {
-    let mut trainable = 0u64;
-    let mut total = 0u64;
-    for (name, p) in model.named_parameters() {
+    model.named_parameters().into_iter().fold((0u64, 0u64), |(tr, tot), (name, p)| {
         let n = p.numel() as u64;
-        total += n;
-        if scope.trains_param(&name) {
-            trainable += n;
-        }
-    }
-    (trainable, total)
+        (tr + if scope.trains_param(&name) { n } else { 0 }, tot + n)
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_point(
     episodes: usize,
-    strategy: &'static str,
-    scope: OmniAdaptScope,
-    scope_name: &'static str,
-    augmented: bool,
-    scale: OmniScale,
-    size: usize,
-    epochs: u32,
-    batch_size: usize,
+    (strategy, scope, adapt_scope, augmented): (&'static str, OmniAdaptScope, &'static str, bool),
+    (scale, size, epochs, batch_size): (OmniScale, usize, u32, usize),
     train_ds: Arc<dyn WorldDataset>,
     val_ds: Arc<dyn WorldDataset>,
     dev: Device,
@@ -69,8 +56,7 @@ fn run_point(
     let model = make_arena_omni(scale, size, 2, 9, 0, true, 42);
     let (trainable_params, total_params) = count_scope_params(&model, scope);
     let trainable_pct =
-        if total_params > 0 { 100.0 * (trainable_params as f64) / (total_params as f64) } else { 0.0 };
-
+        if total_params > 0 { 100.0 * trainable_params as f64 / total_params as f64 } else { 0.0 };
     let augment = if augmented {
         let flip_map = infer_flip_action_map(train_ds.action_space());
         SequenceAugmentConfig {
@@ -82,7 +68,6 @@ fn run_point(
     } else {
         SequenceAugmentConfig::default()
     };
-
     let cfg = OmniTrainConfig {
         mode: OmniTrainMode::Joint,
         epochs,
@@ -106,19 +91,16 @@ fn run_point(
         device: dev,
         ..OmniTrainConfig::default()
     };
-
     let mut trainer = OmniTrainer::new_world(model, train_ds, Some(val_ds), cfg, None).expect("trainer");
     sync(dev);
     let t0 = Instant::now();
     let summary = trainer.run(None, None).expect("trainer.run");
     sync(dev);
-    let wall_clock_s = t0.elapsed().as_secs_f64();
-
     let last = summary.epoch_reports.last();
     CurveRow {
         episodes,
         strategy,
-        adapt_scope: scope_name,
+        adapt_scope,
         augmented,
         trainable_params,
         total_params,
@@ -126,7 +108,7 @@ fn run_point(
         val_psnr_1step: last.and_then(|r| r.val_psnr_1step),
         val_map50: last.and_then(|r| r.val_map50),
         final_train_loss: summary.final_train_loss.total,
-        wall_clock_s,
+        wall_clock_s: t0.elapsed().as_secs_f64(),
     }
 }
 
@@ -134,30 +116,23 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let fast_smoke = args.iter().any(|a| a == "--fast-smoke");
     let force_cpu = fast_smoke || args.iter().any(|a| a == "--cpu");
-
-    let dev = if force_cpu {
+    let dev = if force_cpu || folo_gpu::GpuContext::shared().is_err() {
         Device::Cpu
-    } else if folo_gpu::GpuContext::shared().is_ok() {
+    } else {
         folo_gpu::init().unwrap_or(Device::Cpu)
-    } else {
-        Device::Cpu
     };
-
     let (scale, size, ep_counts, max_steps, epochs, batch_size, val_eps) = if fast_smoke {
-        (OmniScale::TinyTest, 32usize, vec![2usize, 4usize], 6u32, 2u32, 4usize, 2usize)
+        (OmniScale::TinyTest, 32usize, [2usize, 4].as_slice(), 6u32, 2u32, 4usize, 2usize)
     } else {
-        (OmniScale::Nano, 64usize, vec![5usize, 20usize, 50usize], 16u32, 6u32, 8usize, 6usize)
+        (OmniScale::Nano, 64usize, [5usize, 20, 50].as_slice(), 16u32, 6u32, 8usize, 6usize)
     };
-
     let val_dir = TestDir::new("omni-sample-eff-val");
     let (val_ds, _) = make_synth_arena(&val_dir, size as u32, val_eps, 0.0, max_steps, 9001);
-
     let mut rows = Vec::new();
-    for &eps in &ep_counts {
+    for &eps in ep_counts {
         let tr_dir = TestDir::new(&format!("omni-sample-eff-tr-{eps}"));
         let (tr_ds, _) = make_synth_arena(&tr_dir, size as u32, eps, 0.0, max_steps, 1000 + eps as u64);
-
-        for (strat, scope, scope_name, aug) in [
+        for spec in [
             ("full", OmniAdaptScope::Full, "full", false),
             (
                 "peft_norm_bridges_aug_frozen_init_map",
@@ -168,24 +143,16 @@ fn main() {
         ] {
             rows.push(run_point(
                 eps,
-                strat,
-                scope,
-                scope_name,
-                aug,
-                scale,
-                size,
-                epochs,
-                batch_size,
+                spec,
+                (scale, size, epochs, batch_size),
                 tr_ds.clone(),
                 val_ds.clone(),
                 dev,
             ));
         }
     }
-
     println!(
-        "=== FOLO-Omni Sample-Efficiency Learning Curve ({}, {}x{}, {:?}, fast_smoke={fast_smoke}) ===",
-        scale, size, size, dev
+        "=== FOLO-Omni Sample-Efficiency Learning Curve ({scale}, {size}x{size}, {dev:?}, fast_smoke={fast_smoke}) ==="
     );
     println!(
         "{:<8} | {:<22} | {:>10} | {:>10} | {:>9} | {:>9} | {:>8}",
