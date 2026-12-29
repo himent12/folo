@@ -302,8 +302,15 @@ impl<'a> StepFixture<'a> {
 
 #[test]
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
-    folo_gpu::request_tensor_cores();
-    let Some((dev, ctx)) = test_gpu_context() else { return };
+    // Wait counts cover a whole context. Keep unrelated tests' downloads out of this measurement
+    // and request tensor cores independently of whoever initialized the shared context first.
+    let options = folo_gpu::GpuOptions { tensor_cores: true, ..folo_gpu::GpuOptions::from_env() };
+    let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return;
+    }
+    let dev = folo_core::Device::Gpu(21);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
@@ -322,6 +329,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
 
     for (head, amp, closed) in modes {
         let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, head, amp);
+        cfg.device = dev.to_string();
         let d = cfg.distill.as_mut().unwrap();
         d.close_scale = 0.25;
         if closed {
@@ -409,7 +417,8 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     }
 
     // Non-finite rollback safety in run_pipelined_step across IoU, GO-LSD, VFM, and O2M poisoning!
-    let cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
+    let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
+    cfg.device = dev.to_string();
     let trainer = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
     let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
     let buffers = || {
