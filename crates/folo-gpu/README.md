@@ -157,7 +157,7 @@ cargo bench -p folo-gpu --bench project       # detector neck, including 2× nea
   dispatches, split counts and bitwise agreement on nonzero gradients before timing. It alternates
   the order across two warmup and ten measured rounds of 12 calls per route. The reported median time
   per weight gradient includes reduction and amortized synchronization.
-- Benches: `gemm` (GFLOPS, f32 and f16, transposed, batched), `conv` (conv2d at YOLO-typical shapes), `conv_model`
+- Benches: `gemm` (GFLOPS, f32 and f16, transposed, batched, plus thin-`M` `gemm_thin` and plain Split-K `gemm_split_finish` microbenchmarks), `conv` (conv2d at YOLO-typical shapes), `conv_model`
   (folo-n and folo-s forward convs at batch 16), `pointwise` (FOLO-n 1×1 projection tiles, including concatenated inputs),
   `spatial` (small 3×3 inference tiles at batch 1), `halo` (direct 3×3 strips in FOLO-n, World and Omni),
   [`project`](../../docs/GPU.md#projecting-coarse-detector-features) (batch-one top-down projections),
