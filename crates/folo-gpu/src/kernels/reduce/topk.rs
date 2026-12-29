@@ -7,8 +7,9 @@
 //!   (`TOPK_RADIX`, `11+11+10` bits with `2048` bins for `k <= 512` and `10+10+10+2` bits with `1024` bins
 //!   for `512 < k <= 1024`, <= 12.1 KiB workgroup storage, early exit whenever `cand_total <= n_pad_k` and
 //!   exact radix index tie-break otherwise). For small `rows` and large `d`, splits each row into chunks
-//!   (`TOPK_SPLIT` -> `TOPK_MERGE`) to engage multiple SMs. When 32-wide subgroups are available, `find_bin`
-//!   uses 1-barrier `subgroupInclusiveAdd` (portable 3-barrier tree otherwise).
+//!   (`TOPK_SPLIT` -> `TOPK_MERGE`) to engage multiple SMs. `find_bin` broadcasts the selected bin via
+//!   `workgroupUniformLoad` (1-barrier `subgroupInclusiveAdd` scan when 32-wide subgroups are available, or
+//!   2-barrier portable tree otherwise).
 //! - `d > 512` and `k > 1024`: radix-select gather (`TOPK_RADIX` with `SORT_CAP = 0`, or direct fill
 //!   `TOPK_BITONIC_INIT` when `k == d`) followed by blocked shared-memory + global bitonic sort
 //!   (`TOPK_BITONIC_LOCAL`, `TOPK_BITONIC_STEP`, `TOPK_FINISH`).
@@ -98,7 +99,8 @@ fn gen_topk(s: &Spec) -> String {
 }
 
 /// Emits the radix pass parameter helpers (`pass_shift`, `pass_bins`, `pass_bmask`, `pass_pmask`) and the
-/// hierarchical bin search `find_bin(lid, sgid, lane, bins, rem_k)` into `sh_meta[0..3]`.
+/// hierarchical bin search `find_bin(lid, sgid, lane, bins, rem_k) -> vec4<u32>` (uniform `(wb, acc, wc, 0)`
+/// via `workgroupUniformLoad(&sh_meta)`).
 fn radix_helpers(radix10: bool, sg: bool) -> String {
     let (hist_n, pass_fns) = if radix10 {
         (
@@ -120,7 +122,7 @@ fn radix_helpers(radix10: bool, sg: bool) -> String {
         )
     };
     let find_fn = if sg {
-        "fn find_bin(lid: u32, sgid: u32, lane: u32, bins: u32, rem_k: u32) {\n\
+        "fn find_bin(lid: u32, sgid: u32, lane: u32, bins: u32, rem_k: u32) -> vec4<u32> {\n\
          \x20 let bpt = bins >> 8u;\n\
          \x20 let tid = sgid * 32u + lane;\n\
          \x20 var s = 0u; let b0 = tid * bpt;\n\
@@ -134,12 +136,12 @@ fn radix_helpers(radix10: bool, sg: bool) -> String {
          \x20 if (start_c < rem_k && rem_k <= end_c) {\n\
          \x20   var acc = start_c; var wb = b0; var wc = 0u;\n\
          \x20   for (var t = 0u; t < bpt; t++) { let b = b0 + t; let c = atomicLoad(&hist[b]); if (acc + c >= rem_k) { wb = b; wc = c; break; } acc += c; }\n\
-         \x20   sh_meta[0] = wb; sh_meta[1] = acc; sh_meta[2] = wc;\n\
+         \x20   sh_meta = vec4<u32>(wb, acc, wc, 0u);\n\
          \x20 }\n\
-         \x20 workgroupBarrier();\n\
+         \x20 return workgroupUniformLoad(&sh_meta);\n\
          }\n"
     } else {
-        "fn find_bin(lid: u32, sgid: u32, lane: u32, bins: u32, rem_k: u32) {\n\
+        "fn find_bin(lid: u32, sgid: u32, lane: u32, bins: u32, rem_k: u32) -> vec4<u32> {\n\
          \x20 let bpt = bins >> 8u;\n\
          \x20 var s = 0u; let b0 = lid * bpt;\n\
          \x20 for (var t = 0u; t < bpt; t++) { s += atomicLoad(&hist[b0 + t]); }\n\
@@ -158,14 +160,14 @@ fn radix_helpers(radix10: bool, sg: bool) -> String {
          \x20   for (var t = 0u; t < 16u; t++) { let idx = g16 * 16u + t; let c = sh_k[idx]; if (acc + c >= rem_k) { g1 = idx; break; } acc += c; }\n\
          \x20   var wb = g1 * bpt; var wc = 0u;\n\
          \x20   for (var t = 0u; t < bpt; t++) { let b = g1 * bpt + t; let c = atomicLoad(&hist[b]); if (acc + c >= rem_k) { wb = b; wc = c; break; } acc += c; }\n\
-         \x20   sh_meta[0] = wb; sh_meta[1] = acc; sh_meta[2] = wc;\n\
+         \x20   sh_meta = vec4<u32>(wb, acc, wc, 0u);\n\
          \x20 }\n\
-         \x20 workgroupBarrier();\n\
+         \x20 return workgroupUniformLoad(&sh_meta);\n\
          }\n"
     };
     format!(
         "var<workgroup> hist: array<atomic<u32>, {hist_n}>;\n\
-         var<workgroup> sh_meta: array<u32, 4>;\n\
+         var<workgroup> sh_meta: vec4<u32>;\n\
          var<workgroup> sh_cnt: atomic<u32>;\n\
          {pass_fns}\
          fn clear_hist(lid: u32, bins: u32) {{\n\
@@ -176,15 +178,14 @@ fn radix_helpers(radix10: bool, sg: bool) -> String {
     )
 }
 
-/// Emits the shared-memory bitonic sort epilogue (`gathered_n` elements in `sh_k`/`sh_i`, padded to `n_pad`,
+/// Emits the shared-memory bitonic sort epilogue (`gathered_n` elements in `sh_k`/`sh_i`, padded to `n_pad_k`,
 /// writing the first `k` sorted results to `V`/`I`).
 fn smem_bitonic_epilogue(sort_cap: usize) -> &'static str {
     if sort_cap <= 512 {
-        "  var n_pad = 2u; while (n_pad < gathered_n) { n_pad = n_pad << 1u; }\n\
-         \x20 for (var j = gathered_n + lid; j < n_pad; j += 256u) { sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }\n\
+        "  for (var j = gathered_n + lid; j < n_pad_k; j += 256u) { sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }\n\
          \x20 workgroupBarrier();\n\
-         \x20 let half = n_pad >> 1u;\n\
-         \x20 for (var size = 2u; size <= n_pad; size = size << 1u) {\n\
+         \x20 let half = n_pad_k >> 1u;\n\
+         \x20 for (var size = 2u; size <= n_pad_k; size = size << 1u) {\n\
          \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {\n\
          \x20     if (lid < half) {\n\
          \x20       let lo = lid & (stride - 1u); let p = ((lid - lo) << 1u) | lo; let q = p | stride;\n\
@@ -200,11 +201,10 @@ fn smem_bitonic_epilogue(sort_cap: usize) -> &'static str {
          \x20   let idx = sh_i[j]; V[row * k + j] = X[x_base + idx]; I[2u * (row * k + j)] = idx; I[2u * (row * k + j) + 1u] = 0u;\n\
          \x20 }"
     } else {
-        "  var n_pad = 2u; while (n_pad < gathered_n) { n_pad = n_pad << 1u; }\n\
-         \x20 for (var j = gathered_n + lid; j < n_pad; j += 256u) { sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }\n\
+        "  for (var j = gathered_n + lid; j < n_pad_k; j += 256u) { sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }\n\
          \x20 workgroupBarrier();\n\
-         \x20 let half = n_pad >> 1u;\n\
-         \x20 for (var size = 2u; size <= n_pad; size = size << 1u) {\n\
+         \x20 let half = n_pad_k >> 1u;\n\
+         \x20 for (var size = 2u; size <= n_pad_k; size = size << 1u) {\n\
          \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {\n\
          \x20     for (var pair = lid; pair < half; pair += 256u) {\n\
          \x20       let lo = pair & (stride - 1u); let p = ((pair - lo) << 1u) | lo; let q = p | stride;\n\
@@ -255,8 +255,8 @@ fn emit_radix_body(b: &RadixBody<'_>) -> String {
          \x20   }}\n\
          \x20   if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }}\n\
          \x20   workgroupBarrier();\n\
-         \x20   find_bin(lid, sgid, lane, bins, rem_k);\n\
-         \x20   let wb = sh_meta[0]; let wless = sh_meta[1]; let wcnt = sh_meta[2];\n\
+         \x20   let bm = find_bin(lid, sgid, lane, bins, rem_k);\n\
+         \x20   let wb = bm.x; let wless = bm.y; let wcnt = bm.z;\n\
          \x20   prefix = prefix | (wb << shift);\n\
          \x20   n_less = n_less + wless;\n\
          \x20   rem_k = rem_k - wless;\n\
@@ -292,8 +292,8 @@ fn emit_radix_body(b: &RadixBody<'_>) -> String {
          \x20     }}\n\
          \x20     if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }}\n\
          \x20     workgroupBarrier();\n\
-         \x20     find_bin(lid, sgid, lane, bins, irem);\n\
-         \x20     let wb = sh_meta[0]; let wless = sh_meta[1]; let wcnt = sh_meta[2];\n\
+         \x20     let ibm = find_bin(lid, sgid, lane, bins, irem);\n\
+         \x20     let wb = ibm.x; let wless = ibm.y; let wcnt = ibm.z;\n\
          \x20     ipref = ipref | (wb << shift);\n\
          \x20     irem = irem - wless;\n\
          \x20     if (wcnt == irem || p + 1u == RADIX_PASSES) {{\n\
@@ -547,17 +547,23 @@ pub(super) fn topk_split_plan(rows: usize, d: usize, k: usize) -> (usize, usize)
 
 /// Validates `Spec` bounds for precompilable top-k kernels (`bounds::precompilable`).
 pub(crate) fn topk_fits(name: &str, spec: &Spec) -> bool {
-    let valid_bool = |k: &str| matches!(spec.get(k), None | Some(crate::pipeline::SpecVal::Bool(_)));
+    use crate::pipeline::SpecVal;
+    let req_bool = |k: &str| matches!(spec.get(k), Some(SpecVal::Bool(_)));
+    let opt_bool = |k: &str| matches!(spec.get(k), None | Some(SpecVal::Bool(_)));
     match name {
         "topk_radix" => {
-            !spec.is_f16() && valid_bool("LARGEST") && matches!(spec.get_u32("SORT_CAP", 512), 0 | 512 | 1024)
+            !spec.is_f16()
+                && req_bool("LARGEST")
+                && matches!(spec.get("SORT_CAP"), None | Some(SpecVal::U32(0 | 512 | 1024)))
         }
         "topk_merge" => {
-            !spec.is_f16() && valid_bool("LARGEST") && matches!(spec.get_u32("SORT_CAP", 512), 512 | 1024)
+            !spec.is_f16()
+                && req_bool("LARGEST")
+                && matches!(spec.get("SORT_CAP"), None | Some(SpecVal::U32(512 | 1024)))
         }
-        "topk_split" => !spec.is_f16() && valid_bool("LARGEST"),
-        "topk_bitonic_init" => !spec.is_f16() && !spec.is_subgroups() && valid_bool("LARGEST"),
-        "topk_bitonic_local" => !spec.is_f16() && !spec.is_subgroups() && valid_bool("MERGE"),
+        "topk_split" => !spec.is_f16() && req_bool("LARGEST"),
+        "topk_bitonic_init" => !spec.is_f16() && !spec.is_subgroups() && req_bool("LARGEST"),
+        "topk_bitonic_local" => !spec.is_f16() && !spec.is_subgroups() && opt_bool("MERGE"),
         "topk_bitonic_step" | "topk_finish" => !spec.is_f16() && !spec.is_subgroups(),
         _ => true,
     }
@@ -711,16 +717,27 @@ mod tests {
         crate::pipeline::portable_wgsl(&TOPK, Spec::new().bool("LARGEST", true).bool("BITONIC", true));
         crate::pipeline::portable_wgsl(&TOPK, Spec::new().bool("LARGEST", false).bool("BITONIC", false));
         for cap in [0u32, 512, 1024] {
-            crate::pipeline::portable_wgsl(
-                &TOPK_RADIX,
-                Spec::new().bool("LARGEST", true).u32("SORT_CAP", cap),
+            let s = Spec::new().bool("LARGEST", true).u32("SORT_CAP", cap);
+            let p = crate::pipeline::portable_wgsl(&TOPK_RADIX, s.clone());
+            let g = crate::pipeline::render(&TOPK_RADIX, &s.subgroups(true));
+            assert!(
+                p.contains("workgroupUniformLoad(&sh_meta)") && g.contains("workgroupUniformLoad(&sh_meta)")
             );
         }
-        crate::pipeline::portable_wgsl(&TOPK_SPLIT, Spec::new().bool("LARGEST", true));
+        {
+            let s = Spec::new().bool("LARGEST", true);
+            let p = crate::pipeline::portable_wgsl(&TOPK_SPLIT, s.clone());
+            let g = crate::pipeline::render(&TOPK_SPLIT, &s.subgroups(true));
+            assert!(
+                p.contains("workgroupUniformLoad(&sh_meta)") && g.contains("workgroupUniformLoad(&sh_meta)")
+            );
+        }
         for cap in [512u32, 1024] {
-            crate::pipeline::portable_wgsl(
-                &TOPK_MERGE,
-                Spec::new().bool("LARGEST", false).u32("SORT_CAP", cap),
+            let s = Spec::new().bool("LARGEST", false).u32("SORT_CAP", cap);
+            let p = crate::pipeline::portable_wgsl(&TOPK_MERGE, s.clone());
+            let g = crate::pipeline::render(&TOPK_MERGE, &s.subgroups(true));
+            assert!(
+                p.contains("workgroupUniformLoad(&sh_meta)") && g.contains("workgroupUniformLoad(&sh_meta)")
             );
         }
         crate::pipeline::portable_wgsl(&TOPK_BITONIC_INIT, Spec::new().bool("LARGEST", true));

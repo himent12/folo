@@ -40,8 +40,8 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   weight-gradient slab reductions (`conv2d_wgrad_reduce`), detection loss and suppression reductions (`det_bce_fwd`,
   `det_combine`, `det_aux_reduce`, `peak_suppress`), and gradient-norm partials (`norm_partials_many`) use 1-barrier 32-wide subgroup
   reductions (`topk` uses 2-barrier 32-wide subgroup reductions for tiny `k ≤ 2` selection passes and 1-barrier
-  `subgroupInclusiveAdd` histogram bin searches in `topk_radix` / `topk_split` / `topk_merge`; portable shared-memory
-  tree fallbacks otherwise), and `unscale_check*` coalesces overflow
+  `subgroupInclusiveAdd` scans + `workgroupUniformLoad` broadcast in `topk_radix` / `topk_split` / `topk_merge`;
+  2-barrier portable shared-memory trees + `workgroupUniformLoad` otherwise), and `unscale_check*` coalesces overflow
   flags with `subgroupAny` and no workgroup barrier (direct per-element `atomicOr` otherwise). The device asks for the adapter's
   full limits: the largest storage buffers and bindings, and all the workgroup memory (48 KiB on NVIDIA Vulkan).
   Adapters with fewer than 4 storage buffers per stage, less than 16 KiB of workgroup memory or fewer than 256

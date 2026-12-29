@@ -574,17 +574,19 @@ fn topk_large_shapes_match_cpu_bit_identically() {
     // Covers d = 513, 1024, 2100, 8400, 13125; k = 1, 16, 64, 128, 300, 512, 1000 (+ k > 1024 and k == d);
     // B = 1, 2, 16 (+ B = 64 non-split radix path).
     let cases: &[(usize, usize, &[usize])] = &[
-        (1, 513, &[1, 16, 64, 128, 300, 512, 513]),
-        (2, 1024, &[1, 16, 64, 128, 300, 512, 1000, 1024]),
-        (1, 2100, &[1, 16, 64, 128, 300, 512, 1000, 1500, 2100]),
+        (1, 513, &[1, 2, 3, 16, 64, 128, 300, 512, 513]),
+        (2, 1024, &[1, 16, 64, 128, 300, 512, 513, 1000, 1024]),
+        (1, 2100, &[1, 2, 3, 16, 64, 128, 300, 512, 513, 1000, 1024, 1025, 1500, 2100]),
         (2, 2100, &[16, 300, 512, 1000]),
-        (1, 8400, &[1, 16, 64, 128, 300, 512, 1000, 1500]),
+        (2, 4200, &[2049]),
+        (1, 8400, &[1, 2, 3, 16, 64, 128, 300, 512, 513, 1000, 1024, 1025, 1500]),
         (2, 8400, &[16, 300, 512, 1000]),
         (16, 8400, &[1, 16, 64, 128, 300, 512, 1000]),
         (64, 8400, &[300]),
         (1, 13125, &[1, 16, 64, 128, 300, 512, 1000]),
         (2, 13125, &[300, 1000]),
         (16, 13125, &[300]),
+        (1, 65537, &[300]),
     ];
     for &(rows, d, ks) in cases {
         let data = rng.vec(rows * d, -5.0, 5.0);
@@ -609,6 +611,7 @@ fn topk_adversarial_ties_specials_and_orderings_match_cpu() {
         (1, 8400, 300),
         (1, 8400, 512),
         (1, 8400, 1000),
+        (1, 13125, 1000),
         (1, 2200, 1500),
         (2, 13125, 300),
         (64, 4100, 300),
@@ -617,7 +620,9 @@ fn topk_adversarial_ties_specials_and_orderings_match_cpu() {
     }
 
     // 2. Heavy duplicates straddling the k-th threshold (exact smallest-index tie-break!), across split boundaries.
-    for &(rows, d, k) in &[(2usize, 2100usize, 300usize), (2, 8400, 300), (1, 8400, 512), (1, 8400, 1000)] {
+    for &(rows, d, k) in
+        &[(2usize, 2100usize, 300usize), (2, 8400, 300), (1, 8400, 512), (1, 8400, 1000), (1, 13125, 1000)]
+    {
         let mut data = vec![0.0f32; rows * d];
         for r in 0..rows {
             for j in 0..d {
@@ -633,14 +638,42 @@ fn topk_adversarial_ties_specials_and_orderings_match_cpu() {
         check_topk_exact(&ctx, &data, rows, d, k, "straddle-ties");
     }
 
-    // 3. Special IEEE-754 bit patterns: +NaN/-NaN payloads (incl. max 0x7fffffff / 0xffffffff), ±Inf, -0.0/+0.0.
+    // 2b. Explicit early-exit case with k < cand_total < n_pad_k (k=300, n_pad_k=512, cand_total=400).
+    // 250 values sit strictly above/below, 150 share one Pass-0 11-bit bucket ([2.0, 2.5) / (-2.5, -2.0]),
+    // so Pass 0 triggers early exit with cand_total=400 and bitonic sort trims to exact k=300.
+    {
+        let mut early = vec![0.0f32; 2048];
+        for (i, slot) in early.iter_mut().enumerate() {
+            *slot = if i < 250 {
+                10.0 + i as f32 * 0.01
+            } else if i < 400 {
+                2.0 + (i - 250) as f32 * 0.002
+            } else if i < 650 {
+                -10.0 - (i - 400) as f32 * 0.01
+            } else if i < 800 {
+                -2.0 - (i - 650) as f32 * 0.002
+            } else {
+                0.0
+            };
+        }
+        check_topk_exact(&ctx, &early, 1, 2048, 300, "early-exit-mid-bucket");
+    }
+
+    // 3. Special IEEE-754 bit patterns: ±NaN payloads (max 0x7fffffff/0xffffffff, signaling NaNs), ±Inf,
+    // true subnormals, and -0.0/+0.0.
     let specials = [
         f32::from_bits(0x7fff_ffff),
         f32::from_bits(0xffff_ffff),
+        f32::from_bits(0x7fa0_0001),
+        f32::from_bits(0xffa0_0001),
         f32::from_bits(0x7fc0_0123),
         f32::from_bits(0xffc0_0456),
         f32::INFINITY,
         f32::NEG_INFINITY,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007f_ffff),
+        f32::from_bits(0x807f_ffff),
         -0.0f32,
         0.0f32,
         f32::MIN_POSITIVE,
@@ -711,9 +744,11 @@ fn topk_large_forward_plans_capture_and_replay_bit_identically() {
         assert_eq!(plans.replays(), 3);
         assert_eq!(to_bits(&out2[0]), wv2);
         assert_eq!(out2[1].to_vec::<i64>().unwrap(), wi2);
-        // Verify earlier replay outputs remain isolated and intact.
-        assert_eq!(to_bits(&held[0][0]), wv1);
-        assert_eq!(held[0][1].to_vec::<i64>().unwrap(), wi1);
+        // Verify every earlier replay output remains isolated and intact.
+        for out in &held {
+            assert_eq!(to_bits(&out[0]), wv1);
+            assert_eq!(out[1].to_vec::<i64>().unwrap(), wi1);
+        }
     }
     assert_registered(&ctx);
 }

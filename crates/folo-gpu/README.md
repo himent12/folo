@@ -50,9 +50,10 @@ WGSL variant and tags the pipeline cache key. When `kernels::use_subgroups(ctx)`
 `softmax`), BatchNorm (`bn_stats`, `bn_finalize`, `bn_bwd_reduce`, `bn_bwd_finalize`), depthwise weight gradients
 (`conv2d_depthwise_grad`), partial weight-gradient slab reductions (`conv2d_wgrad_reduce`, 8-column small-weight path;
 large weights use a zero-barrier flat 1-D `vec4` path), detection loss reductions (`det_bce_fwd`, `det_combine`, `det_aux_reduce`), and gradient-norm partials
-(`norm_partials_many`) dispatch 1-barrier 32-wide subgroup variants (`topk` uses 2-barrier 32-wide subgroup reductions
-for tiny `k ≤ 2` selection passes and 1-barrier `subgroupInclusiveAdd` bin searches in `topk_radix` / `topk_split` /
-`topk_merge`) with portable shared-memory tree fallbacks otherwise, and `unscale_check*` coalesces overflow flags via `subgroupAny` with
+(`norm_partials_many`) dispatch 1-barrier 32-wide subgroup variants with portable shared-memory tree fallbacks
+otherwise (`topk` uses 2-barrier 32-wide subgroup reductions for tiny `k ≤ 2` selection passes and 1-barrier
+`subgroupInclusiveAdd` scans + `workgroupUniformLoad` in `topk_radix` / `topk_split` / `topk_merge`, falling back to
+2-barrier portable trees + `workgroupUniformLoad`), and `unscale_check*` coalesces overflow flags via `subgroupAny` with
 no workgroup barrier (direct per-element `atomicOr` otherwise). Every file in `src/shaders/` opens with a
 comment saying what it computes, in most files followed by its `Spec` constants and its parameter words; the bindings
 come next.

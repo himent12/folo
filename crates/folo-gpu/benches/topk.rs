@@ -61,8 +61,11 @@ fn main() {
     let Some(ctx) = common::init_ctx("topk") else { return };
     let mut rng = Rng::seed(42);
 
-    println!("{:<34} {:>13}  {:>13}  {:>11}", "shape (batched / synced)", "batched", "synced", "read GB/s");
-    println!("{}", "-".repeat(78));
+    println!(
+        "{:<34} {:>13}  {:>13}  {:>13}",
+        "shape (batched / synced)", "batched", "synced", "eff. in GB/s"
+    );
+    println!("{}", "-".repeat(80));
 
     let shapes: &[(&str, usize, usize, usize)] = &[
         ("[1, 8400] k=300 (640p b1)", 1, 8400, 300),
