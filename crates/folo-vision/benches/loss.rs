@@ -1,6 +1,6 @@
 //! Detection-loss benchmark: B = 16 at 640x640 (8400 anchors), 80 classes, 8 gts per image, on the CPU,
 //! or paired GPU STAL (`stal_min_px = 16.0`) vs host fallback (`detection_loss_host`) on `[B=32, nc=80, A=8400]`
-//! when `FOLO_BENCH_GPU_STAL=1`.
+//! when `FOLO_BENCH_GPU_STAL=1`. Set `FOLO_BENCH_GPU_IGNORE=1` for varying pseudo-label density.
 //! Run with `cargo bench -p folo-vision --bench loss`.
 
 mod common;
@@ -122,7 +122,48 @@ fn bench_gpu_stal() {
     }
 }
 
+fn bench_gpu_ignore() {
+    let Some((dev, ctx)) = gpu_init("benchmark uncertain regions") else { return };
+    let cfg = LossConfig {
+        mal_gamma: 1.5,
+        pseudo_weight_gamma: 1.,
+        pseudo_ignore_below: 0.3,
+        ..Default::default()
+    };
+    let b = 16;
+    let anchors = make_anchors(640, 640, &[8, 16, 32], 0.5);
+    let bx = Tensor::zeros([b, 64, anchors.len()]).to_device(dev).unwrap();
+    let cx = Tensor::zeros([b, 80, anchors.len()]).to_device(dev).unwrap();
+    println!("{}: MAL 1.5, B={b}, 640px, 80 classes, 8 active boxes/image", ctx.summary().name);
+    for n in [0, 8, 32] {
+        let target = ImageTargets {
+            boxes: (0..8 + n)
+                .map(|i| {
+                    let x = (i * 43 % 500) as f32;
+                    Xyxy::new(x, x, 100. + x, 125. + x)
+                })
+                .collect(),
+            labels: (0..8 + n).collect(),
+            weights: Some((0..8 + n).map(|i| if i < 8 { 1. } else { 0.2 }).collect()),
+        };
+        let targets = vec![target; b];
+        let stats = common::time_ms(5, 40, || {
+            let a = bx.detach().requires_grad_();
+            let c = cx.detach().requires_grad_();
+            let out = detection_loss(&a, &c, &anchors, &targets, &cfg).unwrap();
+            let grads = out.total.backward().unwrap();
+            ctx.sync().unwrap();
+            grads
+        });
+        println!("{n} ignored/image: forward + backward median {:.3} ms", stats.median);
+    }
+}
+
 fn main() {
+    if env_flag("FOLO_BENCH_GPU_IGNORE") {
+        bench_gpu_ignore();
+        return;
+    }
     if env_flag("FOLO_BENCH_GPU_STAL") {
         bench_gpu_stal();
         return;

@@ -17,9 +17,16 @@ use super::distill_step::{
 use super::feed;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
-use crate::loss::{
-    BoxLossKind, DistillConfig, LossConfig, device_loss_supported, targets_from_normalized_with_weights,
-};
+use crate::loss::{BoxLossKind, DistillConfig, LossConfig, targets_from_normalized_with_weights};
+
+fn batch_targets(
+    shape: [usize; 4],
+    rows: &[[f32; 6]],
+    weights: Option<&[f32]>,
+) -> folo_core::Result<Vec<crate::loss::ImageTargets>> {
+    let [n, _, height, width] = shape;
+    targets_from_normalized_with_weights(rows, weights, n, height as u32, width as u32)
+}
 
 // Derive the gains once per epoch from the original recipe. Checkpoints and resumed runs keep
 // the original gains, even when the last epochs use only supervised losses.
@@ -143,7 +150,7 @@ impl Trainer {
             let tw = (loss_cfg.pseudo_weight_gamma > 0.0 || loss_cfg.pseudo_ignore_below > 0.0)
                 .then_some(batch.target_weights.as_deref())
                 .flatten();
-            let mut targets = targets_from_normalized_with_weights(&batch.targets, tw, n, bw, bh)?;
+            let mut targets = batch_targets(batch.shape, &batch.targets, tw)?;
             // The distance for each side is d + margin. Keep the border even at
             // the edge of the canvas so decoding can undo it without moving the centre.
             let margin = self.model.dfl_margin() as f32;
@@ -212,23 +219,6 @@ impl Trainer {
             let aux_head_out = aux_head_raw
                 .map(|(ab, ac)| Ok::<_, Error>((ab.to_dtype(DType::F32)?, ac.to_dtype(DType::F32)?)))
                 .transpose()?;
-            let can_pipe = ctx.is_some()
-                && teacher_batch.as_ref().is_none_or(|t| !t.is_host_targets())
-                && cross_out.as_ref().is_none_or(|co| {
-                    co.box_raw.device() == self.device && co.cls_raw.device() == self.device
-                })
-                && box_raw.device() == self.device
-                && det_out.iou_raw.as_ref().is_none_or(|t| t.device() == self.device)
-                && det_out.aux_box_raw.iter().all(|t| t.device() == self.device)
-                && device_loss_supported(&box_raw, &loss_cfg)
-                && aux_head_out
-                    .as_ref()
-                    .is_none_or(|(ab, _)| ab.device() == self.device && device_loss_supported(ab, &loss_cfg))
-                && det_out
-                    .head
-                    .o2o
-                    .as_ref()
-                    .is_none_or(|(b, _)| b.device() == self.device && device_loss_supported(b, &o2o_cfg));
             let inp = StepInputs {
                 e,
                 n,
@@ -245,9 +235,11 @@ impl Trainer {
                 snapshot: &snapshot,
             };
             let vfm_inputs = VfmStepInputs::zip(vfm_preds, vfm_batch);
-            let step = if can_pipe {
+            let step = if let Some(c) = &ctx
+                && inp.can_pipe(self.device, teacher_batch.as_ref(), cross_out.as_ref())
+            {
                 self.run_pipelined_step(
-                    ctx.as_ref().expect("checked"),
+                    c,
                     inp,
                     teacher_batch,
                     student_pyramid,

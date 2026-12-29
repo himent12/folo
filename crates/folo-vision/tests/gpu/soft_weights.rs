@@ -176,10 +176,37 @@ fn gpu_amp_soft_weighted_loss_and_trainer_smoke() {
     let (_, td, _, _) = write_soft_yolo_dataset(dir.path(), 6, 0.34, 93, 0.35);
     let mut tcfg = TrainConfig { arch: "folo2-n".into(), ..gpu_train_cfg(1, 2, 2, true) };
     tcfg.imgsz = 64;
+    tcfg.multi_scale = 0.25;
+    tcfg.aux_head_gain = 0.3;
+    tcfg.v2_fdr_loops = Some(2);
+    tcfg.loss.golsd_weight = 0.5;
+    tcfg.loss.mal_gamma = 1.5;
     tcfg.loss.pseudo_weight_gamma = 1.0;
     tcfg.loss.pseudo_ignore_below = 0.5;
     let sum = Trainer::new(tcfg, td, TrainOptions::default()).unwrap().run().unwrap();
     assert!(sum.epochs[0].train_loss.total.is_finite());
+}
+
+#[test]
+fn multi_scale_soft_targets_and_gradients_match_cpu_on_revisited_grids() {
+    let (dev, _lock) = gpu!();
+    let (lo, hi) = folo_data::multi_scale_bounds(128, 0.25);
+    assert_eq!((lo, hi), (96, 160));
+    for side in [lo, hi, 128, lo] {
+        let (anc, bx, cx, mut targets) = case(707, side, 3);
+        targets[0].weights = Some(vec![1., 0.65, 0.15, 0.25]);
+        for (kind, gamma) in [(ClsLossKind::Bce, 1.5), (ClsLossKind::Vfl, 0.), (ClsLossKind::Qfl, 0.)] {
+            let cfg = LossConfig {
+                cls_loss: kind,
+                mal_gamma: gamma,
+                pseudo_weight_gamma: 1.5,
+                pseudo_ignore_below: 0.3,
+                tal: TalConfig { min_box_size: 24., ..Default::default() },
+                ..Default::default()
+            };
+            check_parity(dev, &anc, (&bx, &cx), &targets, &cfg, MATH_OPTS, &format!("{kind:?} {side}"));
+        }
+    }
 }
 
 #[test]

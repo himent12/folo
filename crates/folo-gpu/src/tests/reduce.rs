@@ -231,8 +231,14 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
     let strides = vec![8.0f32; pts.len()];
     assert_eq!(ctx.cached_anchors(&pts, &strides).unwrap(), ctx.cached_anchors(&pts, &strides).unwrap());
     assert_eq!(ctx.anchor_cache_len(), 1);
-    (0..10).for_each(|k| _ = ctx.cached_anchors(&[[k as f32 + 0.5, 0.5]; 16], &[8.0f32; 16]).unwrap());
-    assert!(ctx.anchor_cache_len() <= 8);
+    let first = ctx.cached_anchors(&pts, &strides).unwrap();
+    for side in (480..=800).step_by(32) {
+        let n = (side / 32) * (side / 32) * 21;
+        ctx.cached_anchors(&vec![[0.5, 0.5]; n], &vec![8.0; n]).unwrap();
+    }
+    assert_eq!(first, ctx.cached_anchors(&pts, &strides).unwrap());
+    (0..20).for_each(|k| _ = ctx.cached_anchors(&[[k as f32 + 0.5, 0.5]; 16], &[8.0f32; 16]).unwrap());
+    assert_eq!(ctx.anchor_cache_len(), 16);
     ctx.release_memory().unwrap();
     assert_eq!(ctx.anchor_cache_len(), 0);
 

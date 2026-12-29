@@ -14,7 +14,7 @@ use folo_test_support::TestDir;
 use super::super::distill_step::{VfmBatchTargets, VfmStepInputs, project_vfm_scales};
 use super::step::StepInputs;
 use crate::boxes::Xyxy;
-use crate::loss::{DistillConfig, ImageTargets, LossConfig};
+use crate::loss::{ClsLossKind, DistillConfig, ImageTargets, LossConfig};
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::model::{DetectorOutput, HeadMode};
 use crate::test_util::test_gpu_context;
@@ -61,6 +61,14 @@ fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
         d.close_scale = invalid;
         assert!(d.validate().unwrap_err().contains("distill.close_scale"));
     }
+}
+
+#[test]
+fn epoch_targets_use_nchw_canvas_and_keep_scores() {
+    let targets =
+        super::batch_targets([1, 3, 64, 96], &[[0., 1., 0.5, 0.5, 0.5, 0.5]], Some(&[0.2])).unwrap();
+    assert_eq!(targets[0].boxes, [Xyxy::new(24., 16., 72., 48.)]);
+    assert_eq!(targets[0].weights.as_deref(), Some(&[0.2][..]));
 }
 
 fn wait_count(ctx: &folo_gpu::GpuContext) -> u64 {
@@ -288,6 +296,7 @@ impl<'a> StepFixture<'a> {
         let vfm_inputs = VfmStepInputs::zip(vp, VfmBatchTargets { p5: Some(p5), p4: Some(batch.p4.clone()) });
         let start = before_step();
         let out = if pipelined {
+            assert!(inp.can_pipe(trainer.device, teacher_batch.as_ref(), cross_out.as_ref()));
             trainer
                 .run_pipelined_step(ctx, inp, teacher_batch, s_pyr, vfm_inputs, cross_out, need_kd_asg)
                 .unwrap()
@@ -337,6 +346,19 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     for (head, amp, closed) in modes {
         let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, head, amp);
         cfg.device = dev.to_string();
+        cfg.multi_scale = 0.25;
+        cfg.loss.pseudo_weight_gamma = 1.5;
+        cfg.loss.pseudo_ignore_below = 0.3;
+        if closed {
+            cfg.loss.cls_loss = ClsLossKind::Qfl;
+        } else if head == HeadMode::O2o {
+            cfg.loss.cls_loss = ClsLossKind::Vfl;
+        } else {
+            cfg.loss.mal_gamma = 1.5;
+        }
+        let mut targets = sample_targets();
+        targets[0].weights = Some(vec![1., 0.2]);
+        targets[1].weights = Some(vec![0.65]);
         let d = cfg.distill.as_mut().unwrap();
         d.close_scale = 0.25;
         if closed {

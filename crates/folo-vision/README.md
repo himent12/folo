@@ -140,7 +140,7 @@ and `train_step`.
 | `train_step` | One CPU training step: folo-n, 4 classes, 320 px, batch 16 (MODEL.md §10.6's configuration) | |
 | `model` | The CPU forward pass (unfused and fused), `predict_raw` and the predictor | |
 | `post` | Decode + NMS, the `o2o` top-k, batched NMS, RGB box refinement, the assigner and the evaluator. Append `-- --edges` to time only RGB refinement on 1 to 32 boxes, or `-- --dense` to replay multi-label CPU post-processing on trained outputs. | For `--dense`, set `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES`. Add `FOLO_BENCH_E2E=1` to time the complete predictor too. |
-| `loss` | `assign_batch`, the loss forward, forward + backward, on the CPU (`FOLO_BENCH_GPU_STAL=1`: paired GPU `stal_min_px=16` vs host fallback) | GPU (optional) |
+| `loss` | `assign_batch`, the loss forward, forward + backward, on the CPU (`FOLO_BENCH_GPU_STAL=1`: paired GPU `stal_min_px=16` vs host fallback, `FOLO_BENCH_GPU_IGNORE=1`: GPU MAL with 0, 8 and 32 uncertain boxes per image) | GPU (optional) |
 | `gpu_profile` | The GPU time of a fused inference forward, dispatch by dispatch | GPU |
 | `kd_step` | The distillation term of one COCO batch: the tensor path against the fused kernel (`FOLO_GPU_PROFILE=1`: per kernel) | GPU |
 | `gpu_latency` | Where the time of a synchronised batch-1 forward goes, call by call | GPU |
