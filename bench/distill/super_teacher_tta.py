@@ -6,7 +6,7 @@ import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
-from itertools import islice
+from itertools import chain, islice
 import json
 from pathlib import Path
 import sqlite3
@@ -43,11 +43,24 @@ def coco_label_map(id2label):
 
 
 def _device(device, dtype):
-    if device is None:
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if dtype != "fp32" and not device.startswith("cuda"):
-        raise ValueError(f"--dtype {dtype} requires CUDA")
+    if device is not None and not device.startswith("cuda"):
+        if dtype != "fp32":
+            raise ValueError(f"--dtype {dtype} requires CUDA")
+        return device
+
+    import torch
+    if not torch.cuda.is_available():
+        if device is not None:
+            raise ValueError(f"--device {device} requested but CUDA is unavailable")
+        if dtype != "fp32":
+            raise ValueError(f"--dtype {dtype} requires CUDA")
+        return "cpu"
+    device = device or "cuda"
+    if dtype == "bf16":
+        # The capability query uses the current device, including on multi-GPU hosts.
+        with torch.cuda.device(device) if device != "cuda" else nullcontext():
+            if not torch.cuda.is_bf16_supported():
+                raise ValueError(f"--dtype bf16 is unsupported on {device}, try --dtype fp16")
     return device
 
 
@@ -79,9 +92,13 @@ def load_predictor(repo, revision, device, dtype="fp32"):
         inputs = inputs.to(device)
         with torch.autocast(device_type="cuda", dtype=amp) if amp else nullcontext():
             outputs = model(**inputs)
-        if amp:
-            outputs.logits = outputs.logits.float()
-            outputs.pred_boxes = outputs.pred_boxes.float()
+        # Transfer two whole tensors per view. Check before thresholding can hide NaNs.
+        outputs.logits = outputs.logits.float().cpu()
+        outputs.pred_boxes = outputs.pred_boxes.float().cpu()
+        if not torch.isfinite(outputs.logits).all():
+            raise ValueError("non-finite detector logits")
+        if not torch.isfinite(outputs.pred_boxes).all():
+            raise ValueError("non-finite detector pred_boxes")
         results = processor.post_process_object_detection(
             outputs, threshold=threshold, target_sizes=[(im.height, im.width) for im in images])
         detections = [zip(r["boxes"].tolist(), r["scores"].tolist(), r["labels"].tolist(), strict=True)
@@ -169,9 +186,16 @@ def decoded_batches(rows, batch_size, workers):
             yield batch
 
 
+def _image_id(value):
+    iid = checked_id(value)
+    if iid >= 2**63:
+        raise ValueError(f"image_id {iid} exceeds SQLite's signed 64-bit range")
+    return iid
+
+
 def _validate_record(rec, guard):
     require_dict_keys(rec, ("image_id", "file", "image", "boxes"), "prediction")
-    iid = checked_id(rec["image_id"])
+    iid = _image_id(rec["image_id"])
     if guard.blocked(rec["file"], iid):
         raise ValueError(f"holdout leakage in saved prediction: {iid} {rec['file']}")
     image = require_dict_keys(rec["image"], ("width", "height"), "image")
@@ -223,7 +247,7 @@ def _restore(db, guard, line, checkpoint_id=None):
     return 0 if prior is not None else len(rec["boxes"])
 
 
-def _resume(db, args, guard, part, summary):
+def _restore_output(db, args, guard, summary):
     if args.output.exists():
         with args.output.open(encoding="utf-8") as stream:
             for number, line in enumerate(stream, 1):
@@ -233,35 +257,48 @@ def _resume(db, args, guard, part, summary):
                     raise ValueError(f"{args.output}:{number}: {exc}") from exc
     db.commit()
 
-    # The inventory is disposable. Only new predictions need durable storage.
-    if part.is_symlink() or part.resolve() in {p.resolve() for p in (args.annotations, args.val_ann, args.dev_ann)}:
-        raise ValueError("unsafe checkpoint path")
-    db.execute("ATTACH DATABASE ? AS progress", (str(part.resolve()),))
-    settings = json.dumps([args.model, args.revision, args.sizes, args.hflip, args.threshold,
-                           args.iou, args.dtype, args.num_shards, args.shard_index])
-    if not db.execute("SELECT 1 FROM progress.sqlite_master").fetchone():
-        db.execute("BEGIN")
-        db.execute("CREATE TABLE progress.run (settings TEXT, revision TEXT)")
-        db.execute("INSERT INTO progress.run VALUES (?, NULL)", (settings,))
-        db.execute("CREATE TABLE progress.predictions (id INTEGER PRIMARY KEY, record TEXT NOT NULL)")
+
+def _settings(args):
+    return json.dumps([str(args.images_root.resolve()), str(args.annotations.resolve()),
+                       args.model, args.revision, args.sizes, args.hflip, args.threshold,
+                       args.iou, args.dtype, args.num_shards, args.shard_index])
+
+
+def _restore_checkpoint(db, part, args, guard, summary):
+    try:
+        db.execute("ATTACH DATABASE ? AS progress", (str(part.resolve()),))
+        run_rows = db.execute("SELECT settings, revision FROM progress.run LIMIT 2").fetchall()
+        if len(run_rows) != 1:
+            raise ValueError("expected exactly one run row")
+        saved, revision = run_rows[0]
+        if saved != _settings(args):
+            raise ValueError("settings differ from checkpoint")
+        if not isinstance(revision, str) or not revision:
+            raise ValueError("missing model revision")
+        summary["revision"] = revision
+        with closing(db.execute("SELECT id, record FROM progress.predictions")) as rows:
+            for iid, line in rows:
+                summary["boxes"] += _restore(db, guard, line, iid)
         db.commit()
-    saved, revision = db.execute("SELECT settings, revision FROM progress.run").fetchone()
-    if saved != settings:
-        raise ValueError(f"settings differ from checkpoint {part}")
-    with closing(db.execute("SELECT id, record FROM progress.predictions")) as rows:
-        for iid, line in rows:
-            summary["boxes"] += _restore(db, guard, line, iid)
+    except (sqlite3.DatabaseError, ValueError) as exc:
+        raise ValueError(f"invalid checkpoint {part}: {exc}") from exc
+
+
+def _create_checkpoint(db, part, args, revision):
+    db.execute("ATTACH DATABASE ? AS progress", (str(part.resolve()),))
+    db.execute("BEGIN")
+    db.execute("CREATE TABLE progress.run (settings TEXT, revision TEXT)")
+    db.execute("INSERT INTO progress.run VALUES (?, ?)", (_settings(args), revision))
+    db.execute("CREATE TABLE progress.predictions (id INTEGER PRIMARY KEY, record TEXT NOT NULL)")
     db.commit()
-    return revision
 
 
 def _prediction_batches(db, args, summary, total):
     start = summary["images"]
+    if start == total:
+        return
     predictor, labels, summary["revision"] = load_predictor(
         args.model, summary["revision"] or args.revision, args.device, args.dtype)
-    if args.resume:
-        db.execute("UPDATE progress.run SET revision=?", (summary["revision"],))
-        db.commit()
     rows = db.execute("SELECT path, meta FROM images WHERE done=0 ORDER BY seq")
     began = time.monotonic()
     batches = decoded_batches(rows, args.batch_size, args.workers)
@@ -279,25 +316,39 @@ def _prediction_batches(db, args, summary, total):
             yield records
 
 
-def _output_records(db, args, summary, total):
-    if summary["images"] < total:
+def _publish(db, args, guard, part, summary):
+    total, = db.execute("SELECT count(*) FROM images").fetchone()
+    summary["revision"] = None
+    if not args.resume:
         with closing(_prediction_batches(db, args, summary, total)) as batches:
-            for number, records in enumerate(batches, 1):
-                if not args.resume:
-                    yield from records
-                    continue
-                db.executemany("INSERT INTO progress.predictions VALUES (?, ?)",
-                               ((r["image_id"], json.dumps(r, separators=(",", ":"), allow_nan=False))
-                                for r in records))
-                if number % args.checkpoint_every == 0 or summary["images"] == total:
-                    db.commit()
-    if args.resume:
-        # Reassemble arbitrary prior subsets in inventory order with one linear publication.
-        rows = db.execute("""SELECT coalesce(prior, record) FROM images
-                             LEFT JOIN progress.predictions USING (id) ORDER BY seq""")
-        with closing(rows):
-            for line, in rows:
-                yield json.loads(line)
+            write_jsonl_atomic(args.output, chain.from_iterable(batches))
+        return
+
+    _restore_output(db, args, guard, summary)
+    checkpoint = part.exists()
+    if checkpoint:
+        _restore_checkpoint(db, part, args, guard, summary)
+    summary["images"], = db.execute("SELECT count(*) FROM images WHERE done=1").fetchone()
+    with closing(_prediction_batches(db, args, summary, total)) as batches:
+        for number, records in enumerate(batches, 1):
+            # A failed load or first forward must not pin settings for a retry.
+            if not checkpoint:
+                _create_checkpoint(db, part, args, summary["revision"])
+                checkpoint = True
+            db.executemany("INSERT INTO progress.predictions VALUES (?, ?)",
+                           ((r["image_id"], json.dumps(r, separators=(",", ":"), allow_nan=False))
+                            for r in records))
+            if number % args.checkpoint_every == 0 or summary["images"] == total:
+                db.commit()
+
+    # Only open the atomic writer once inference is complete. Preserve inventory order
+    # even when the prior JSONL contained an arbitrary subset of the approved images.
+    query = "SELECT prior FROM images ORDER BY seq"
+    if checkpoint:
+        query = """SELECT coalesce(prior, record) FROM images
+                   LEFT JOIN progress.predictions USING (id) ORDER BY seq"""
+    with closing(db.execute(query)) as rows:
+        write_jsonl_atomic(args.output, (json.loads(line) for line, in rows))
 
 
 def run(args):
@@ -312,7 +363,7 @@ def run(args):
         raise ValueError("require 0 <= --shard-index < --num-shards")
     if args.checkpoint_every < 1 or args.progress_every < 0:
         raise ValueError("--checkpoint-every must be >= 1 and --progress-every >= 0")
-    if args.dtype != "fp32":
+    if args.dtype != "fp32" or args.device is not None:
         _device(args.device, args.dtype)
     guard = Holdouts(args)
     summary = dict(model=args.model, sizes=args.sizes, hflip=args.hflip, images=0, boxes=0)
@@ -327,15 +378,13 @@ def run(args):
         for idx, (_, file, im) in enumerate(source_images(args, guard, set(), summary)):
             if idx % args.num_shards == args.shard_index:
                 db.execute("INSERT INTO images(seq,id,path,meta) VALUES (?,?,?,?)",
-                           (idx, im["id"], str(file), json.dumps(im)))
+                           (idx, _image_id(im["id"]), str(file), json.dumps(im)))
         db.commit()
-        total, = db.execute("SELECT count(*) FROM images").fetchone()
-        summary["revision"] = _resume(db, args, guard, part, summary) if args.resume else None
-        summary["images"], = db.execute("SELECT count(*) FROM images WHERE done=1").fetchone()
-        with closing(_output_records(db, args, summary, total)) as records:
-            write_jsonl_atomic(args.output, records)
-    if args.resume:
-        part.unlink()
+        manifests = (args.annotations, args.val_ann, args.dev_ann)
+        if part.is_symlink() or part.resolve() in {p.resolve() for p in manifests}:
+            raise ValueError(f"unsafe checkpoint path: {part}")
+        _publish(db, args, guard, part, summary)
+    part.unlink(missing_ok=True)
     return summary
 
 

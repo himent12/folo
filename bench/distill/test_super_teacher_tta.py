@@ -1,8 +1,10 @@
 """Synthetic, offline teacher tests. No weights, inference libraries or Hub access required."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
+import math
+import sqlite3
 import sys
 import threading
 import unittest
@@ -84,10 +86,54 @@ class TestTeacher(TeacherCase):
                 predict, _, _ = runner.load_predictor(runner.DFINE, None, "cuda:1", dtype)
                 predict(images, 800, .1)
             torch.autocast.assert_called_once_with(device_type="cuda", dtype=precision)
-            self.assertIs(outputs.logits, logits.float.return_value)
-            self.assertIs(outputs.pred_boxes, boxes.float.return_value)
+            self.assertIs(outputs.logits, logits.float.return_value.cpu.return_value)
+            self.assertIs(outputs.pred_boxes, boxes.float.return_value.cpu.return_value)
         proc.post_process_object_detection.return_value = proc.post_process_object_detection.return_value[:1]
         self.assertEqual(list(predict(images[0], 800, .1)), [([1., 2., 5., 6.], .5, 1)])
+
+    def test_nonfinite_outputs_fail_before_thresholding(self):
+        info = SimpleNamespace(sha="pinned", card_data={"license": "apache-2.0"})
+        hub = Mock(model_info=Mock(return_value=info))
+        tr, torch = Mock(), MagicMock()
+        torch.inference_mode.return_value = lambda fn: fn
+        torch.isfinite.side_effect = lambda x: SimpleNamespace(all=lambda: math.isfinite(x))
+        detector = tr.AutoModelForObjectDetection.from_pretrained.return_value
+        detector.config.id2label = dict(enumerate(data.COCO_NAMES))
+        proc = tr.AutoImageProcessor.from_pretrained.return_value
+        inputs = {"pixel_values": SimpleNamespace(shape=(1, 3, 640, 640))}
+        proc.return_value = type("Inputs", (dict,), {"to": lambda *_: inputs})(inputs)
+        with patch.dict(sys.modules, huggingface_hub=hub, transformers=tr, torch=torch):
+            predict, _, _ = runner.load_predictor(runner.DFINE, None, "cpu")
+            for field in ("logits", "pred_boxes"):
+                for bad in (float("nan"), float("inf")):
+                    outputs = detector.return_value = Mock()
+                    outputs.logits.float.return_value.cpu.return_value = .5
+                    outputs.pred_boxes.float.return_value.cpu.return_value = .3
+                    getattr(outputs, field).float.return_value.cpu.return_value = bad
+                    with self.assertRaisesRegex(ValueError, field):
+                        predict([SimpleNamespace(height=60, width=100)], 640, .1)
+        proc.post_process_object_detection.assert_not_called()
+
+    def test_cuda_preflight_precedes_inventory(self):
+        torch = MagicMock()
+        with patch.dict(sys.modules, torch=torch), patch.object(runner, "Holdouts") as guard:
+            torch.cuda.is_available.return_value = False
+            with self.assertRaisesRegex(ValueError, "CUDA is unavailable"):
+                self.invoke(runner, "--device", "cuda", "--resume")
+            torch.cuda.is_available.return_value = True
+            torch.cuda.is_bf16_supported.return_value = False
+            with self.assertRaisesRegex(ValueError, "bf16.*fp16"):
+                self.invoke(runner, "--device", "cuda:1", "--dtype", "bf16", "--resume")
+            torch.cuda.device.assert_called_once_with("cuda:1")
+            guard.assert_not_called()
+
+    @unittest.skipUnless(Image, "requires Pillow")
+    def test_dimension_mismatch_in_later_image_prevents_entire_forward(self):
+        predict = Mock()
+        batch = [(Image.new("RGB", size), self.im) for size in [(100, 60), (60, 100)]]
+        with self.assertRaisesRegex(ValueError, "dimensions disagree"):
+            runner.predict_batch(batch, predict, {}, [640], True, .05, .55)
+        predict.assert_not_called()
 
     @unittest.skipUnless(Image, "requires Pillow")
     def test_two_scales_flip_and_wbf_jsonl(self):
@@ -325,6 +371,70 @@ class TestBatches(TeacherCase):
         self.load.assert_not_called()
         self.assertFalse(self.part.exists())
 
+    def test_resume_requires_original_source_paths(self):
+        with patch.object(runner, "write_jsonl_atomic", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.run_cli("--resume", "--batch-size", 7)
+        self.load.reset_mock()
+        other = self.root / "other"
+        (other / "patch1").mkdir(parents=True)
+        for im in self.images:
+            (other / im["file_name"]).write_bytes((self.root / im["file_name"]).read_bytes())
+        ann = _write_json(other / "source.json", {"images": self.images})
+        for option, path in [("--images-root", other), ("--annotations", ann)]:
+            with self.assertRaisesRegex(ValueError, "settings differ"):
+                self.run_cli("--resume", option, path)
+        self.load.assert_not_called()
+
+    def test_fresh_export_removes_stale_checkpoint_only_on_success(self):
+        self.part.write_bytes(b"stale checkpoint")
+        with patch("_common.os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.run_cli("--batch-size", 7)
+        self.assertEqual(self.part.read_bytes(), b"stale checkpoint")
+        expected = self.run_cli("--batch-size", 7)
+        self.assertFalse(self.part.exists())
+        self.assertEqual(self.run_cli("--resume"), expected)
+
+    def test_fresh_export_cannot_remove_manifest_as_stale_checkpoint(self):
+        self.part.write_bytes(self.dev.read_bytes())
+        with self.assertRaisesRegex(ValueError, "unsafe checkpoint"):
+            self.run_cli("--dev-ann", self.part)
+        self.assertEqual(self.part.read_bytes(), self.dev.read_bytes())
+        self.load.assert_not_called()
+
+    def test_load_failure_does_not_create_checkpoint_or_open_writer(self):
+        self.load.side_effect = RuntimeError("unavailable")
+        with patch.object(runner, "write_jsonl_atomic") as writer, self.assertRaises(RuntimeError):
+            self.run_cli("--resume")
+        writer.assert_not_called()
+        self.assertFalse(self.part.exists())
+        self.load.side_effect = None
+        self.assertEqual(len(self.run_cli("--resume", "--model", runner.RTDETR, "--batch-size", 7)), 7)
+
+    def test_corrupt_checkpoint_and_invalid_run_count(self):
+        self.part.write_bytes(b"not a SQLite database")
+        with self.assertRaisesRegex(ValueError, "invalid checkpoint .*out.json.part"):
+            self.run_cli("--resume")
+        self.part.unlink()
+        with closing(sqlite3.connect(self.part)) as db:
+            db.execute("CREATE TABLE run (settings TEXT, revision TEXT)")
+            for count in (0, 2):
+                db.executemany("INSERT INTO run VALUES ('settings','abc')", [()] * count)
+                db.commit()
+                with self.assertRaisesRegex(ValueError, "out.json.part.*exactly one run"):
+                    self.run_cli("--resume")
+        self.load.assert_not_called()
+
+    def test_oversized_id_in_output_and_source(self):
+        rec = dict(image_id=2**64, event="prediction", boxes=[], file=self.im["file_name"],
+                   image={"width": 100, "height": 60})
+        self.out.write_text(json.dumps(rec))
+        with self.assertRaisesRegex(ValueError, "image_id.*64-bit"):
+            self.run_cli("--resume")
+        _write_json(self.ann, {"images": [dict(self.im, id=2**64)]})
+        with self.assertRaisesRegex(ValueError, "image_id.*64-bit"):
+            self.run_cli()
+        self.load.assert_not_called()
+
     def test_checkpoint_recovers_only_committed_batches(self):
         expected = self.run_cli()
         prior = json.dumps(expected[0])
@@ -332,6 +442,8 @@ class TestBatches(TeacherCase):
 
         def interrupt(views, side, threshold):
             if views[0].width == 104:
+                if flags:
+                    self.assertFalse(list(self.out.parent.glob(f".{self.out.name}.*.tmp")))
                 raise RuntimeError("interrupted")
             return self.predict(views, side, threshold)
 

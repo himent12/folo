@@ -106,7 +106,10 @@ python bench/distill/super_teacher_tta.py "${source_args[@]}" \
 
 - Each forward processes up to `--batch-size` images at one scale and orientation (default 1).
   `--dtype` defaults to `fp32`. CUDA also accepts `fp16` and `bf16` on supported devices.
-  Postprocessing uses FP32 logits and boxes. Mixed precision can change detections near thresholds.
+  Use `--dtype fp16` on a T4 or other Turing GPU. The runner checks CUDA and BF16 support before
+  scanning the split. It copies each batch's logits and boxes to the CPU in FP32 and rejects
+  non-finite values before thresholding. Changing precision or batch size can change detections
+  near thresholds.
 - `--workers` defaults to 0 for inline RGB decoding. Each worker can prefetch one batch.
   Results keep annotation order even when decoding finishes out of order. `--progress-every N`
   reports progress, throughput and ETA on stderr every N new images (0 disables it).
@@ -121,12 +124,15 @@ python bench/distill/super_teacher_tta.py "${source_args[@]}" \
   SQLite locking and atomic replacement. Only one process should write each output. New predictions
   commit every `--checkpoint-every` batches (default 50) and after the last batch. An interruption
   can cost the uncommitted batches. The runner atomically publishes the complete JSONL in shard
-  order and removes the checkpoint on success. Allow disk space for the inventory, saved predictions
-  and new output.
+  order after inference finishes. A successful export removes any sibling checkpoint, including
+  a stale one from an earlier interrupted run. Reserve the `.part` path for this purpose and
+  allow disk space for the inventory, saved predictions and new output.
 - Resume validates existing predictions against the approved shard, including IDs, paths,
   dimensions and boxes. Malformed lines, duplicate IDs and holdout matches abort.
-  Checkpoints retain the resolved model revision. A standalone JSONL has no model or settings
-  history, so use a dedicated output per teacher and configuration and pin `--revision` across jobs.
+  Checkpoints retain the resolved model revision and require the same resolved `--images-root`
+  and `--annotations` paths. Keep the input files unchanged. A standalone JSONL has no model or
+  settings history, so use a dedicated output per teacher and configuration and pin `--revision`
+  across jobs.
 
 Run the offline tests with `python -m unittest discover -s bench/distill`.
 
