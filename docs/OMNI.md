@@ -1327,8 +1327,18 @@ GroupNorm-native, `wasm32`-clean utilities in `crates/folo-omni/src/engine/venue
 
 ### Native DreamerV3 / TD-MPC2 Imagination Actor-Critic RL (`folo_omni::rl`)
 `crates/folo-omni/src/rl/` trains an object- and memory-aware Actor-Critic (`OmniActorCritic`) directly inside
-`FoloOmniModel` / `LatentOmniModel` imagination rollouts (`BatchedOmniRolloutEngine`) with zero duplicate CNN pixel
-encoders:
+`FoloOmniModel` / `LatentOmniModel` imagination rollouts (`BatchedOmniRolloutEngine`).
+
+When `use_future_pyramid_features = false`, the trainer can share one encoding of each intermediate
+frame between the policy and the next dynamics step. This applies to frozen pixel-space
+`FoloOmniModel` rollouts on CPU F32 with `FullEncode` and an object prior. The trainer pools policy
+features with the updated memory, then keeps only the prepared prior and the exact P3 needed for
+motion while sampling the next action. Root policy features come from replay. The final frame
+supplies bootstrap and optional curiosity features without preparing another dynamics prior.
+
+For batch size `B` and horizon `H`, sharing reduces full perception rows per iteration from
+`2 × B × H` to `B × (H + 1)`, excluding the unchanged reset P3 pass. Horizon one saves no work.
+The SOTA preset already takes policy features from the future pyramid.
 
 - **Shared perception & memory features (`OmniRlFeatures`, `OmniRlFeatureMode`):** supports `LegacyPool` (global
   GAP/GMP pooling over `n3`, `s3`, `|delta_n3|`, `n5`, and optional `memory`) and SOTA **`GeoSpatial`** (default in

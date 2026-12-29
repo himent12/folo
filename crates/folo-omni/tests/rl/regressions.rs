@@ -389,3 +389,204 @@ fn validation_guards_continuous_precision_and_provenance() {
         Some(&Tensor::zeros([1, 12, 4, 4])),
     ));
 }
+
+#[test]
+fn shared_imagination_perception_matches_unshared_training_bitwise() {
+    use folo_world::{VelocityOutput, WorldModel, WorldModelConfig};
+
+    // Transparent wrapper bypassing concrete FoloOmniModel downcasting to exercise the exact unshared path.
+    struct UnsharedOmni(FoloOmniModel);
+    impl Module for UnsharedOmni {
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+            self.0.visit_children(f);
+        }
+        fn set_training(&self, training: bool) {
+            self.0.set_training(training);
+        }
+        fn is_training(&self) -> bool {
+            self.0.is_training()
+        }
+    }
+    impl WorldModel for UnsharedOmni {
+        fn config(&self) -> &WorldModelConfig {
+            WorldModel::config(&self.0)
+        }
+        fn supports_action_history(&self) -> bool {
+            self.0.supports_action_history()
+        }
+        fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+            self.0.memory_shape(batch, latent_hw)
+        }
+        fn predict_velocity(
+            &self,
+            x_t: &Tensor,
+            context: &Tensor,
+            t: &Tensor,
+            tau: &Tensor,
+            action: &Tensor,
+        ) -> folo_world::Result<VelocityOutput> {
+            self.0.predict_velocity(x_t, context, t, tau, action)
+        }
+        fn predict_velocity_with_memory(
+            &self,
+            x_t: &Tensor,
+            context: &Tensor,
+            t: &Tensor,
+            tau: &Tensor,
+            action: &Tensor,
+            memory: Option<&Tensor>,
+        ) -> folo_world::Result<VelocityOutput> {
+            self.0.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+        }
+    }
+    impl OmniModel for UnsharedOmni {
+        fn omni_model(&self) -> &FoloOmniModel {
+            &self.0
+        }
+    }
+
+    let tensor_bits = |t: &Tensor| -> Vec<u32> {
+        t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
+    };
+    let make_frames = |num_frames: usize, seed: u64| -> Vec<f32> {
+        let mut rng = Rng::seed(seed);
+        Tensor::randn([num_frames, 3, 32, 32], 0.0, 0.4, &mut rng).to_vec::<f32>().unwrap()
+    };
+    let assert_parity = |wm: FoloOmniModel,
+                         ac_cfg: OmniActorCriticConfig,
+                         space: ActionSpace,
+                         tcfg: OmniRlTrainConfig,
+                         eps: Vec<OmniRlEpisode>| {
+        let init_ac = new_ac(ac_cfg, 501);
+        let init_ac_bits: Vec<(String, Vec<u32>)> =
+            init_ac.named_tensors().into_iter().map(|nt| (nt.name, tensor_bits(&nt.tensor))).collect();
+        let init_wm_bits: Vec<(String, Vec<u32>)> =
+            wm.named_tensors().into_iter().map(|nt| (nt.name, tensor_bits(&nt.tensor))).collect();
+
+        let mut shared = OmniRlTrainer::from_episodes(
+            wm.clone_weights().unwrap(),
+            init_ac.clone_weights().unwrap(),
+            space.clone(),
+            tcfg.clone(),
+            eps.clone(),
+        )
+        .unwrap();
+        let mut unshared = OmniRlTrainer::from_episodes(UnsharedOmni(wm), init_ac, space, tcfg, eps).unwrap();
+
+        let rep_s = shared.train().unwrap();
+        let rep_u = unshared.train().unwrap();
+        assert_eq!(rep_s, rep_u);
+        assert!(
+            rep_s.actor_steps > 0
+                && rep_s.critic_steps > 0
+                && rep_s.final_actor_loss.is_finite()
+                && rep_s.final_critic_loss.is_finite()
+        );
+
+        let (wm_s, ac_s) = shared.into_parts();
+        let (_, ac_u) = unshared.into_parts();
+        let (mut actor_changed, mut critic_changed) = (false, false);
+        for ((a, b), (init_name, init_bits)) in
+            ac_s.named_tensors().into_iter().zip(ac_u.named_tensors()).zip(&init_ac_bits)
+        {
+            assert_eq!(a.name, b.name);
+            assert_eq!(&a.name, init_name);
+            let bits_a = tensor_bits(&a.tensor);
+            assert_eq!(bits_a, tensor_bits(&b.tensor), "ac tensor mismatch: {}", a.name);
+            if bits_a != *init_bits {
+                if a.name.starts_with("actor.") {
+                    actor_changed = true;
+                } else if a.name.starts_with("critics.") || a.name.starts_with("q_critics.") {
+                    critic_changed = true;
+                }
+            }
+        }
+        assert!(actor_changed && critic_changed, "expected non-zero actor and critic gradient updates");
+        for (nt, (init_name, init_bits)) in wm_s.named_tensors().into_iter().zip(&init_wm_bits) {
+            assert_eq!(&nt.name, init_name);
+            assert!(!nt.tensor.requires_grad(), "world model tensor {} should stay frozen", nt.name);
+            assert_eq!(tensor_bits(&nt.tensor), *init_bits, "world model mutated: {}", nt.name);
+        }
+    };
+
+    // 1. Discrete GeoSpatial + recurrent memory + context_len=2 + PER + offline grounding.
+    let m1 = new_perturbed_model(
+        tiny_disc_cfg([32, 32], 3, 2, 4).with_memory_channels(8).with_class_names(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+        ]),
+        701,
+    );
+    let ac1 = OmniActorCriticConfig::for_model_mode(m1.config(), OmniRlFeatureMode::GeoSpatial)
+        .with_hidden_dim(24)
+        .with_num_layers(1)
+        .with_num_critics(2);
+    let ep1 = OmniRlEpisode {
+        num_frames: 5,
+        frame_shape: [3, 32, 32],
+        frames: make_frames(5, 702),
+        actions_discrete: vec![0, 1, 2, 3],
+        actions_continuous: Vec::new(),
+        rewards: Some(vec![0.2, -0.3, 0.5, 0.1]),
+        dones: vec![DoneFlag::Running; 4],
+    };
+    let tcfg1 = rl_cfg(2, 2, 3, 703)
+        .with_sample(SampleConfig::new(OdeSolver::Euler, 2))
+        .with_use_future_pyramid_features(false)
+        .with_prioritized_replay_alpha(0.5)
+        .with_offline_critic_weight(0.25);
+    assert_parity(m1, ac1, disc_space(4), tcfg1, vec![ep1]);
+
+    // 2. Discrete ObjectRelations + detection objective + Q-critic + ranked groups.
+    let m2 = new_perturbed_model(
+        tiny_disc_cfg([32, 32], 2, 2, 3).with_class_names(vec!["actor".into(), "target".into()]),
+        711,
+    );
+    let ac2 = OmniActorCriticConfig::for_model_mode(m2.config(), OmniRlFeatureMode::ObjectRelations)
+        .with_hidden_dim(24)
+        .with_num_layers(1)
+        .with_num_critics(2)
+        .with_q_critic(true);
+    let ep2 = OmniRlEpisode {
+        num_frames: 4,
+        frame_shape: [3, 32, 32],
+        frames: make_frames(4, 712),
+        actions_discrete: vec![0, 2, 1],
+        actions_continuous: Vec::new(),
+        rewards: Some(vec![0.1, 0.4, -0.2]),
+        dones: vec![DoneFlag::Running; 3],
+    };
+    let mut tcfg2 = rl_cfg(2, 3, 3, 713)
+        .with_sample(SampleConfig::new(OdeSolver::Euler, 1))
+        .with_use_future_pyramid_features(false)
+        .with_objectives(vec![
+            OmniPlanObjective::NeuralReward { weight: 1.0 },
+            OmniPlanObjective::Approach {
+                actor_class: "actor".into(),
+                target_class: "target".into(),
+                weight: 0.5,
+            },
+        ])
+        .with_nms(nms_conf(0.05));
+    tcfg2.rank_actions = true;
+    assert_parity(m2, ac2, disc_space(3), tcfg2, vec![ep2]);
+
+    // 3. Continuous LegacyPool + context_len=1 + BC anchor.
+    let m3 = new_perturbed_model(OmniModelConfig::new(OmniScale::TinyTest, [32, 32], 2, 1, cont_act(2)), 721);
+    let ac3 = small_ac_cfg(m3.config(), 24, 1, 2, 21);
+    let ep3 = OmniRlEpisode {
+        num_frames: 4,
+        frame_shape: [3, 32, 32],
+        frames: make_frames(4, 722),
+        actions_discrete: Vec::new(),
+        actions_continuous: vec![-0.4, 0.3, 0.2, -0.1, 0.5, 0.0],
+        rewards: Some(vec![0.3, -0.1, 0.2]),
+        dones: vec![DoneFlag::Running; 3],
+    };
+    let tcfg3 = rl_cfg(2, 2, 3, 723)
+        .with_sample(SampleConfig::new(OdeSolver::Euler, 1))
+        .with_use_future_pyramid_features(false)
+        .with_bc_weight(0.1);
+    assert_parity(m3, ac3, cont_space(2, -1.0, 1.0), tcfg3, vec![ep3]);
+}

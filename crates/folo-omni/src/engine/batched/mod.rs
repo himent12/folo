@@ -55,6 +55,8 @@ pub struct BatchedOmniRolloutEngine<M: OmniModel> {
     pub(super) externals: Vec<Tensor>,
     pub(super) future_weight_tensors: Vec<Tensor>,
     pub(super) future_weights_sig_cache: (u64, u64),
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) shared_perception_hits: u64,
     pub(super) device: Device,
     pub(super) dtype: DType,
 }
@@ -118,6 +120,8 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             externals,
             future_weight_tensors,
             future_weights_sig_cache: (init_epoch, init_sig),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            shared_perception_hits: 0,
             device,
             dtype,
         })

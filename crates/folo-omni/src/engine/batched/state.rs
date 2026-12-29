@@ -18,7 +18,7 @@ use super::super::rollout::OmniRolloutState;
 use super::super::{decode_symlog_rewards, download_pair_f32, map_future_pyramid, to_cpu_f32_vec};
 
 #[inline]
-fn tensor_sig(t: &Tensor) -> (TensorId, u64) {
+pub(super) fn tensor_sig(t: &Tensor) -> (TensorId, u64) {
     (t.id(), t.storage_version())
 }
 

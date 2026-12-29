@@ -88,6 +88,9 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         //    - Step h == 0 reuses pre-cached episode features (zero perception passes).
         //    - Steps h >= 1 use `FuturePyramid` directly when `use_future_pyramid_features == true`
         //      (zero duplicate encoder + neck passes).
+        //    - When `use_future_pyramid_features == false` on CPU F32 `FullEncode` `FoloOmniModel`
+        //      rollouts, intermediate states `1..H` share one perception pass between policy
+        //      features and the following dynamics step via `prepare_imagination`/`step_imagination`.
         //    - When `!self.scorer.needs_detections()` (pure neural reward), reward & done tensors
         //      stay device-resident across all H steps and download in ONE batched transfer alongside
         //      curiosity and target critic values after the horizon loop (eliminating H+ syncs).
@@ -137,6 +140,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 None
             };
 
+            let mut next_prior = None;
             for step_h in 0..h {
                 step_feats.push(cur_feats.clone());
                 let (actions, raw_u) = if use_q_critic && group > 1 && step_h == 0 {
@@ -158,8 +162,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     step_actions_disc.push(disc);
                 }
 
-                let step_out =
-                    self.engine_mut().step_batch_latents_with_options(&actions, &sample_cfg, emit_future)?;
+                let step_out = self.engine_mut().step_imagination(
+                    &actions,
+                    &sample_cfg,
+                    emit_future,
+                    next_prior.take(),
+                )?;
                 if needs_dets {
                     let active_scores = step_out.extract_active_scores(b, uses_neural_rew)?;
                     let fp = step_out.future_pyramid.as_ref().ok_or_else(|| {
@@ -202,6 +210,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     )?;
                     prev_future_f3 = Some(fp.f3.detach());
                     match_dtype(next_f.as_tensor(), DType::F32)?.detach()
+                } else if step_h + 1 < h
+                    && let Some((features, prior)) = self.engine().prepare_imagination(feature_mode)?
+                {
+                    // The terminal state needs only bootstrap features.
+                    next_prior = Some(prior);
+                    match_dtype(features.as_tensor(), DType::F32)?.detach()
                 } else {
                     let eng = self.engine();
                     let next_f = extract_rl_features_from_batched_state_mode(
@@ -575,5 +589,60 @@ fn whiten_in_place(vals: &mut [f32]) {
         for v in vals.iter_mut() {
             *v = (f64::from(*v) - mean) as f32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_data::world::{ActionSpace, DoneFlag};
+    use folo_world::{OdeSolver, SampleConfig};
+
+    use crate::model::FoloOmniModel;
+    use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniRlEpisode, OmniRlTrainConfig};
+    use crate::test_util::{perturb_zero_inits, tiny_disc_cfg};
+
+    use super::OmniRlTrainer;
+
+    fn run_hits(object_prior: bool, use_future_feats: bool, horizon: usize, iters: usize) -> u64 {
+        let mut rng = Rng::seed(1409);
+        let mcfg = tiny_disc_cfg(2).with_reward_done(true).with_object_prior(object_prior);
+        let model = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
+        perturb_zero_inits(&model, 0.1, false, &mut rng);
+        let ac_cfg = OmniActorCriticConfig::for_model(&mcfg)
+            .with_hidden_dim(16)
+            .with_num_layers(1)
+            .with_num_critics(2);
+        let ac = OmniActorCritic::new(ac_cfg, &mut rng).unwrap();
+        let space = ActionSpace::Discrete { names: (0..4).map(|i| format!("a{i}")).collect() };
+        let ep = OmniRlEpisode {
+            num_frames: 4,
+            frame_shape: [3, 32, 32],
+            frames: vec![0.25; 4 * 3 * 32 * 32],
+            actions_discrete: vec![0, 1, 2],
+            actions_continuous: Vec::new(),
+            rewards: Some(vec![0.1, 0.2, 0.3]),
+            dones: vec![DoneFlag::Running; 3],
+        };
+        let tcfg = OmniRlTrainConfig::default()
+            .with_iterations(iters)
+            .with_batch_size(2)
+            .with_imagination_horizon(horizon)
+            .with_use_future_pyramid_features(use_future_feats)
+            .with_sample(SampleConfig::new(OdeSolver::Euler, 1))
+            .with_seed(99);
+        let mut trainer = OmniRlTrainer::from_episodes(model, ac, space, tcfg, vec![ep]).unwrap();
+        trainer.train().unwrap();
+        trainer.engine().shared_perception_hits
+    }
+
+    #[test]
+    fn trainer_consumes_shared_perception_exact_intermediate_step_count() {
+        // Eligible CPU F32 FullEncode runs consume H - 1 shared priors per iteration.
+        assert_eq!(run_hits(true, false, 3, 2), 4);
+        // Horizon 1, FuturePyramid features, and no-prior models must take 0 shared hits.
+        assert_eq!(run_hits(true, false, 1, 2), 0);
+        assert_eq!(run_hits(true, true, 3, 2), 0);
+        assert_eq!(run_hits(false, false, 3, 2), 0);
     }
 }
