@@ -1,6 +1,7 @@
 //! Differentiable fused WebGPU-portable 2-D bilinear point sampling wrapper
 //! ([`try_bilinear_pts_sample`]) for `SparseQueryRefiner` and general point sampling.
 
+use folo_core::backend::View;
 use folo_core::{DType as CoreDType, Error, Result, Tensor, no_grad};
 
 use super::convert::{Core, kdt};
@@ -15,6 +16,20 @@ use crate::kernels::vision;
 use crate::pool::GpuBuffer;
 use crate::profile;
 
+/// Deadlock-free multi-storage read acquisition: acquires every distinct storage cell via
+/// non-blocking [`Tensor::try_with_views`], dropping any partial read guards and yielding on
+/// contention so concurrent multi-tensor writers (e.g., reverse-order `Tensor::scale_many_`)
+/// can never AB-BA deadlock. Never perform re-entrant tensor or Rayon work inside `f`.
+fn with_views_deadlock_free<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R {
+    let mut f = Some(f);
+    loop {
+        if let Some(res) = Tensor::try_with_views(ts, |views| (f.take().unwrap())(views)) {
+            return res;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// Differentiable fused GPU 2-D bilinear point sampling: given `feat: [B, C, H, W]` (`F32` or `F16`),
 /// pixel-space coordinates `px: [B, M]` (`F32`), `py: [B, M]` (`F32`), positive finite `stride`, and
 /// group size `pts >= 1` (`M = K · pts`), samples `feat` at
@@ -26,6 +41,13 @@ use crate::profile;
 /// `SparseQueryRefiner::sample_9pt_level`'s `[B, K, d_s, 9]` layout and checkpoint weights directly
 /// (within FMA tolerance `<= 1e-5` F32 / `<= 1e-2` F16 vs unfused) with zero transpose, zero contiguous
 /// copy, and zero 4× intermediate gather allocation.
+///
+/// **Gradient parity scope:** finite upstream gradients match the unfused per-tap reference within FMA
+/// tolerance (`<= 1e-4` F32 / `<= 3e-2` F16), and `NaN` upstream gradients propagate identically to all
+/// affected `d_feat`, `d_px`, and `d_py` elements. For `±Inf` upstream gradients on colliding duplicate
+/// taps (e.g., singleton `H == 1` / `W == 1` maps or clamped right/bottom boundaries), the `DIRECT`
+/// backward path folds colliding tap weights into a single `w_hit = Σ w_tap` before `fma(g, w_hit, acc)`,
+/// returning the mathematical `±Inf * 1.0 = ±Inf` rather than the per-tap `0.0 * Inf = NaN` artifact.
 ///
 /// Under `!is_grad_enabled()` (or detached inputs), contiguous `F32` / `shader_f16`-capable `F16`
 /// inputs run in a single `bilinear_pts_fwd` dispatch with zero autograd tape overhead
@@ -145,7 +167,7 @@ pub fn try_bilinear_pts_sample(
     let _p = profile::scope(|| format!("bilinear_pts_fwd {b}x{c}x{h}x{w} k={k} pts={pts} {work_feat_dt:?}"));
     let out_buf = alloc_poison_min4(&ctx, CoreDType::F32, out_elems)?;
     let (feat_gen, px_gen, py_gen) =
-        Tensor::with_views(&[feat_ref, &px_saved, &py_saved], |views| -> Result<(u64, u64, u64)> {
+        with_views_deadlock_free(&[feat_ref, &px_saved, &py_saved], |views| -> Result<(u64, u64, u64)> {
             let (fv, pxv, pyv) = (&views[0], &views[1], &views[2]);
             check_device_eq(OP, dev, fv.storage.device())?;
             check_device_eq(OP, dev, pxv.storage.device())?;
@@ -247,7 +269,7 @@ pub fn try_bilinear_pts_sample(
             if let Some(fs) = &feat_saved {
                 lock_list.push(fs);
             }
-            Tensor::with_views(&lock_list, |views| -> Result<()> {
+            with_views_deadlock_free(&lock_list, |views| -> Result<()> {
                 let (gv, pxv, pyv) = (&views[0], &views[1], &views[2]);
                 check_device_eq(OP_BWD, dev, gv.storage.device())?;
                 check_device_eq(OP_BWD, dev, pxv.storage.device())?;

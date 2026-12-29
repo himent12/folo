@@ -1,12 +1,29 @@
 //! Differentiable top-K DFL box decoding, 9-point multi-scale bilinear feature sampling,
 //! query geometry embeddings, and pairwise geometric relation features for [`super::SparseQueryRefiner`].
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use folo_core::backend::View;
 use folo_core::{DType, Error as CoreError, Tensor, is_grad_enabled, no_grad};
 use folo_nn::Result;
 use rayon::prelude::*;
 
 const PAR_ELEMS_THRESHOLD: usize = 32_768;
+
+/// Deadlock-free multi-storage read acquisition: acquires every distinct storage cell via
+/// non-blocking [`Tensor::try_with_views`], dropping any partial read guards and yielding on
+/// contention so concurrent multi-tensor writers (e.g., reverse-order `Tensor::scale_many_`)
+/// can never AB-BA deadlock. Never enter Rayon or re-entrant tensor ops inside `f`.
+fn with_views_deadlock_free<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R {
+    let mut f = Some(f);
+    loop {
+        if let Some(res) = Tensor::try_with_views(ts, |views| (f.take().unwrap())(views)) {
+            return res;
+        }
+        std::thread::yield_now();
+    }
+}
 
 fn cpu_f32_contiguous(t: &Tensor) -> folo_core::Result<Tensor> {
     let t = if t.dtype() == DType::F32 { t.detach() } else { t.detach().to_dtype(DType::F32)? };
@@ -174,20 +191,22 @@ fn decode_bilinear_tap(px: f32, py: f32, h: usize, w: usize, stride: f32) -> Bil
     }
 }
 
-fn cpu_sample_9pt_fwd(
+#[allow(clippy::too_many_arguments)]
+fn cpu_sample_9pt_fwd_range(
     feat: &[f32],
     px: &[f32],
     py: &[f32],
-    [b, d_s, h, w]: [usize; 4],
+    [d_s, h, w]: [usize; 3],
     k: usize,
     stride: f32,
-) -> Vec<f32> {
+    bk0: usize,
+    out_slice: &mut [f32],
+) {
     let hw = h * w;
     let m = k * 9;
     let q_out = 9 * d_s;
-    let total = b * k * q_out;
-    let mut out = folo_core::cpu::take_buffer(total);
-    let run_query = |bk: usize, out_q: &mut [f32]| {
+    for (local_q, out_q) in out_slice.chunks_mut(q_out).enumerate() {
+        let bk = bk0 + local_q;
         let bi = bk / k;
         let ki = bk - bi * k;
         let m0 = bi * m + ki * 9;
@@ -218,15 +237,7 @@ fn cpu_sample_9pt_fwd(
                 *d = w11.mul_add(fc[t.p11], w10.mul_add(fc[t.p10], w01.mul_add(fc[t.p01], w00 * fc[t.p00])));
             }
         }
-    };
-    if total >= PAR_ELEMS_THRESHOLD {
-        out.par_chunks_mut(q_out).enumerate().for_each(|(bk, out_q)| run_query(bk, out_q));
-    } else {
-        for (bk, out_q) in out.chunks_mut(q_out).enumerate() {
-            run_query(bk, out_q);
-        }
     }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -372,9 +383,11 @@ pub(super) fn sample_9pt_level_unfused(
 /// Dispatches to the fused WebGPU-portable WGSL sampler (`folo_gpu::try_bilinear_pts_sample`) on GPU
 /// (single forward dispatch for contiguous F32/F16-capable inputs, deterministic backward with zero
 /// floating-point atomics) and a direct cache-friendly CPU bilinear loop (with
-/// `Tensor::custom_op_only_saved` backward) on CPU, preserving exact `[B, K, d_s, 9]` channel order
-/// and checkpoint weight compatibility with [`sample_9pt_level_unfused`] (within FMA tolerance
-/// `<= 1e-5` F32 / `<= 1e-2` F16).
+/// `Tensor::custom_op_only_saved` backward, task-local `try_with_views` over Rayon joins, and
+/// deadlock-free serial fallback) on CPU, preserving exact `[B, K, d_s, 9]` channel order and
+/// checkpoint weight compatibility with [`sample_9pt_level_unfused`] for all finite and `NaN`
+/// gradients (within FMA tolerance `<= 1e-5` F32 / `<= 1e-2` F16; on GPU `DIRECT` maps, `±Inf`
+/// upstream gradients on colliding duplicate taps fold `w_hit = Σ w_tap` to avoid spurious `0 * Inf`).
 pub(super) fn sample_9pt_level(
     feat: &Tensor,
     px: &Tensor,
@@ -426,16 +439,78 @@ pub(super) fn sample_9pt_level(
         Tensor::zeros([b, k, q_out])
     } else {
         let _ng = no_grad();
+        const OP: &str = "sample_9pt_level";
         let f_f32 = cpu_f32_contiguous(feat)?;
         let px_d = cpu_f32_contiguous(px)?;
         let py_d = cpu_f32_contiguous(py)?;
-        let out_vec = Tensor::with_views(&[&f_f32, &px_d, &py_d], |views| -> folo_core::Result<Vec<f32>> {
-            const OP: &str = "sample_9pt_level";
-            let fs = view_f32_slice(&views[0], OP)?;
-            let pxs = view_f32_slice(&views[1], OP)?;
-            let pys = view_f32_slice(&views[2], OP)?;
-            Ok(cpu_sample_9pt_fwd(fs, pxs, pys, [b, d_s, h_l, w_l], k, stride_f))
-        })?;
+        let mut out_vec = folo_core::cpu::take_buffer(out_elems);
+        let run_serial = |dst: &mut [f32]| -> folo_core::Result<()> {
+            with_views_deadlock_free(&[&f_f32, &px_d, &py_d], |views| -> folo_core::Result<()> {
+                let fs = view_f32_slice(&views[0], OP)?;
+                let pxs = view_f32_slice(&views[1], OP)?;
+                let pys = view_f32_slice(&views[2], OP)?;
+                cpu_sample_9pt_fwd_range(fs, pxs, pys, [d_s, h_l, w_l], k, stride_f, 0, dst);
+                Ok(())
+            })
+        };
+        let total_q = b * k;
+        if cfg!(not(target_arch = "wasm32")) && out_elems >= PAR_ELEMS_THRESHOLD && total_q > 1 {
+            let gens = (
+                f_f32.storage_write_generation(),
+                px_d.storage_write_generation(),
+                py_d.storage_write_generation(),
+            );
+            let target_tasks = (rayon::current_num_threads().max(1) * 2).min(total_q);
+            let min_q = (16_384 / q_out.max(1)).max(1);
+            let q_per_task = total_q.div_ceil(target_tasks).max(min_q).min(total_q.div_ceil(2)).max(1);
+            let ok = AtomicBool::new(true);
+            let err: Mutex<Option<CoreError>> = Mutex::new(None);
+            out_vec.par_chunks_mut(q_per_task * q_out).enumerate().for_each(|(ti, out_chunk)| {
+                if !ok.load(Ordering::Relaxed) {
+                    return;
+                }
+                let bk0 = ti * q_per_task;
+                let done = Tensor::try_with_views(&[&f_f32, &px_d, &py_d], |views| {
+                    if f_f32.storage_write_generation() != gens.0
+                        || px_d.storage_write_generation() != gens.1
+                        || py_d.storage_write_generation() != gens.2
+                    {
+                        return false;
+                    }
+                    let (fs, pxs, pys) = match (
+                        view_f32_slice(&views[0], OP),
+                        view_f32_slice(&views[1], OP),
+                        view_f32_slice(&views[2], OP),
+                    ) {
+                        (Ok(f), Ok(px), Ok(py)) => (f, px, py),
+                        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                            let mut slot = err.lock().unwrap_or_else(|p| p.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            return false;
+                        }
+                    };
+                    cpu_sample_9pt_fwd_range(fs, pxs, pys, [d_s, h_l, w_l], k, stride_f, bk0, out_chunk);
+                    true
+                })
+                .unwrap_or(false);
+                if !done {
+                    ok.store(false, Ordering::Relaxed);
+                }
+            });
+            if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                return Err(e.into());
+            }
+            let gens_ok = f_f32.storage_write_generation() == gens.0
+                && px_d.storage_write_generation() == gens.1
+                && py_d.storage_write_generation() == gens.2;
+            if !(ok.load(Ordering::Acquire) && gens_ok) {
+                run_serial(&mut out_vec)?;
+            }
+        } else {
+            run_serial(&mut out_vec)?;
+        }
         Tensor::from_vec(out_vec, [b, k, q_out])?
     };
 
@@ -504,12 +579,42 @@ pub(super) fn sample_9pt_level(
         if let Some(f_t) = &f_f32 {
             lock_list.push(f_t);
         }
-        Tensor::with_views(&lock_list, |views| -> folo_core::Result<()> {
-            let pxs = view_f32_slice(&views[0], OP_BWD)?;
-            let pys = view_f32_slice(&views[1], OP_BWD)?;
-            let gs = view_f32_slice(&views[2], OP_BWD)?;
-            let fs = f_f32.as_ref().map(|_| view_f32_slice(&views[3], OP_BWD)).transpose()?;
-            if out_elems >= PAR_ELEMS_THRESHOLD && b > 1 {
+        let run_bwd_serial =
+            |df_v: &mut [f32], dpx_v: &mut [f32], dpy_v: &mut [f32]| -> folo_core::Result<()> {
+                with_views_deadlock_free(&lock_list, |views| -> folo_core::Result<()> {
+                    let pxs = view_f32_slice(&views[0], OP_BWD)?;
+                    let pys = view_f32_slice(&views[1], OP_BWD)?;
+                    let gs = view_f32_slice(&views[2], OP_BWD)?;
+                    let fs = f_f32.as_ref().map(|_| view_f32_slice(&views[3], OP_BWD)).transpose()?;
+                    for bi in 0..b {
+                        let dfc = need_feat.then(|| &mut df_v[bi * batch_feat..(bi + 1) * batch_feat]);
+                        let dpxc = need_px.then(|| &mut dpx_v[bi * m..(bi + 1) * m]);
+                        let dpyc = need_py.then(|| &mut dpy_v[bi * m..(bi + 1) * m]);
+                        cpu_sample_9pt_bwd_batch(
+                            fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
+                            &pxs[bi * m..(bi + 1) * m],
+                            &pys[bi * m..(bi + 1) * m],
+                            &gs[bi * batch_grad..(bi + 1) * batch_grad],
+                            dfc,
+                            dpxc,
+                            dpyc,
+                            [d_s, h_l, w_l],
+                            k,
+                            stride_f,
+                        );
+                    }
+                    Ok(())
+                })
+            };
+
+        if cfg!(not(target_arch = "wasm32")) && out_elems >= PAR_ELEMS_THRESHOLD && b > 1 {
+            let mut gens = [0u64; 4];
+            for (slot, t) in gens.iter_mut().zip(&lock_list) {
+                *slot = t.storage_write_generation();
+            }
+            let ok = AtomicBool::new(true);
+            let err: Mutex<Option<CoreError>> = Mutex::new(None);
+            {
                 let df_chunks: Vec<Option<&mut [f32]>> = if need_feat {
                     df_vec.chunks_mut(batch_feat).map(Some).collect()
                 } else {
@@ -527,41 +632,68 @@ pub(super) fn sample_9pt_level(
                 };
                 df_chunks.into_par_iter().zip(dpx_chunks).zip(dpy_chunks).enumerate().for_each(
                     |(bi, ((dfc, dpxc), dpyc))| {
-                        cpu_sample_9pt_bwd_batch(
-                            fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
-                            &pxs[bi * m..(bi + 1) * m],
-                            &pys[bi * m..(bi + 1) * m],
-                            &gs[bi * batch_grad..(bi + 1) * batch_grad],
-                            dfc,
-                            dpxc,
-                            dpyc,
-                            [d_s, h_l, w_l],
-                            k,
-                            stride_f,
-                        );
+                        if !ok.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let done = Tensor::try_with_views(&lock_list, |views| {
+                            for (i, t) in lock_list.iter().enumerate() {
+                                if t.storage_write_generation() != gens[i] {
+                                    return false;
+                                }
+                            }
+                            let (pxs, pys, gs, fs) = match (
+                                view_f32_slice(&views[0], OP_BWD),
+                                view_f32_slice(&views[1], OP_BWD),
+                                view_f32_slice(&views[2], OP_BWD),
+                                f_f32.as_ref().map(|_| view_f32_slice(&views[3], OP_BWD)).transpose(),
+                            ) {
+                                (Ok(px), Ok(py), Ok(g), Ok(f)) => (px, py, g, f),
+                                (Err(e), _, _, _)
+                                | (_, Err(e), _, _)
+                                | (_, _, Err(e), _)
+                                | (_, _, _, Err(e)) => {
+                                    let mut slot = err.lock().unwrap_or_else(|p| p.into_inner());
+                                    if slot.is_none() {
+                                        *slot = Some(e);
+                                    }
+                                    return false;
+                                }
+                            };
+                            cpu_sample_9pt_bwd_batch(
+                                fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
+                                &pxs[bi * m..(bi + 1) * m],
+                                &pys[bi * m..(bi + 1) * m],
+                                &gs[bi * batch_grad..(bi + 1) * batch_grad],
+                                dfc,
+                                dpxc,
+                                dpyc,
+                                [d_s, h_l, w_l],
+                                k,
+                                stride_f,
+                            );
+                            true
+                        })
+                        .unwrap_or(false);
+                        if !done {
+                            ok.store(false, Ordering::Relaxed);
+                        }
                     },
                 );
-            } else {
-                for bi in 0..b {
-                    let dfc = need_feat.then(|| &mut df_vec[bi * batch_feat..(bi + 1) * batch_feat]);
-                    let dpxc = need_px.then(|| &mut dpx_vec[bi * m..(bi + 1) * m]);
-                    let dpyc = need_py.then(|| &mut dpy_vec[bi * m..(bi + 1) * m]);
-                    cpu_sample_9pt_bwd_batch(
-                        fs.map(|s| &s[bi * batch_feat..(bi + 1) * batch_feat]),
-                        &pxs[bi * m..(bi + 1) * m],
-                        &pys[bi * m..(bi + 1) * m],
-                        &gs[bi * batch_grad..(bi + 1) * batch_grad],
-                        dfc,
-                        dpxc,
-                        dpyc,
-                        [d_s, h_l, w_l],
-                        k,
-                        stride_f,
-                    );
-                }
             }
-            Ok(())
-        })?;
+            if let Some(e) = err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                return Err(e);
+            }
+            let gens_ok = lock_list.iter().enumerate().all(|(i, t)| t.storage_write_generation() == gens[i]);
+            if !(ok.load(Ordering::Acquire) && gens_ok) {
+                // Zero accumulated buffers before tear-free serial fallback so partial batches cannot double-count.
+                df_vec.fill(0.0);
+                dpx_vec.fill(0.0);
+                dpy_vec.fill(0.0);
+                run_bwd_serial(&mut df_vec, &mut dpx_vec, &mut dpy_vec)?;
+            }
+        } else {
+            run_bwd_serial(&mut df_vec, &mut dpx_vec, &mut dpy_vec)?;
+        }
 
         let d_feat = need_feat
             .then(|| {
@@ -624,4 +756,172 @@ pub(super) fn pairwise_box_relations(boxes: &TopkBoxes) -> Result<Tensor> {
     let iou = inter.div(&union)?;
 
     Ok(Tensor::stack(&[&g0, &g1, &g2, &g3, &iou], 3)?)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use folo_core::rng::Rng;
+    use folo_core::{DType, Tensor, no_grad};
+
+    use super::{PAR_ELEMS_THRESHOLD, sample_9pt_level};
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
+    }
+
+    fn deep_copy(t: &Tensor) -> Tensor {
+        Tensor::from_vec(t.to_vec::<f32>().unwrap(), t.shape().clone()).unwrap()
+    }
+
+    #[test]
+    fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlock() {
+        let mut rng = Rng::seed(8411);
+        // B=2, d_s=32, K=64 -> 2 * 64 * 9 * 32 = 36,864 >= PAR_ELEMS_THRESHOLD (hits parallel fwd & bwd).
+        let (b, d_s, h, w, k, stride) = (2usize, 32usize, 4usize, 4usize, 64usize, 8u32);
+        assert!(b * k * 9 * d_s >= PAR_ELEMS_THRESHOLD);
+        let feat_0 = Tensor::rand_uniform([b, d_s, h, w], -1.0, 1.0, &mut rng);
+        let px_0 = Tensor::rand_uniform([b, k * 9], -2.0, 34.0, &mut rng);
+        let py_0 = Tensor::rand_uniform([b, k * 9], -2.0, 34.0, &mut rng);
+        let up_0 = Tensor::rand_uniform([b, k, 9 * d_s], -0.8, 0.8, &mut rng);
+
+        let feat_after = feat_0.mul_scalar(-2.0).unwrap();
+        let up_after = up_0.mul_scalar(-2.0).unwrap();
+        let (y_before, y_after) = folo_core::with_no_grad(|| {
+            (
+                bits(&sample_9pt_level(&feat_0, &px_0, &py_0, stride, k).unwrap()),
+                bits(&sample_9pt_level(&feat_after, &px_0, &py_0, stride, k).unwrap()),
+            )
+        });
+        assert_ne!(y_before, y_after);
+
+        let grad_bits = |up: &Tensor| {
+            let (f, px, py) = (
+                deep_copy(&feat_0).requires_grad_(),
+                deep_copy(&px_0).requires_grad_(),
+                deep_copy(&py_0).requires_grad_(),
+            );
+            let gs = sample_9pt_level(&f, &px, &py, stride, k).unwrap().backward_with(up).unwrap();
+            (bits(gs.get(&f).unwrap()), bits(gs.get(&px).unwrap()), bits(gs.get(&py).unwrap()))
+        };
+        let (gb_before, gb_after) = (grad_bits(&up_0), grad_bits(&up_after));
+        assert_ne!(gb_before, gb_after);
+
+        // 1. 1-worker breadth-first FIFO Rayon pool with queued writers (forward F32, F16, and backward).
+        #[allow(deprecated)]
+        let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let (tx_f, rx_f) = mpsc::channel();
+        let (f_fifo, fb_fifo, px_fifo, py_fifo, up_fifo) =
+            (deep_copy(&feat_0), deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
+        let f16_fifo = feat_0.to_dtype(DType::F16).unwrap();
+        let f16_fifo_src = feat_0.to_dtype(DType::F16).unwrap();
+        fifo.spawn(move || {
+            let (y_got, _) = rayon::join(
+                || {
+                    folo_core::with_no_grad(|| {
+                        sample_9pt_level(&f_fifo, &px_fifo, &py_fifo, stride, k).unwrap()
+                    })
+                },
+                || {
+                    let _g = no_grad();
+                    f_fifo.mul_scalar_assign(-2.0).unwrap();
+                },
+            );
+            let (_, _) = rayon::join(
+                || {
+                    folo_core::with_no_grad(|| {
+                        sample_9pt_level(&f16_fifo, &px_fifo, &py_fifo, stride, k).unwrap()
+                    })
+                },
+                || {
+                    let _g = no_grad();
+                    f16_fifo.copy_from(&f16_fifo_src).unwrap();
+                    px_fifo.mul_scalar_assign(1.0).unwrap();
+                },
+            );
+            let (fb, pxb, pyb) = (
+                fb_fifo.requires_grad_(),
+                deep_copy(&px_fifo).requires_grad_(),
+                deep_copy(&py_fifo).requires_grad_(),
+            );
+            let y_bwd = sample_9pt_level(&fb, &pxb, &pyb, stride, k).unwrap();
+            let (g_got, _) = rayon::join(
+                || {
+                    let gs = y_bwd.backward_with(&up_fifo).unwrap();
+                    (bits(gs.get(&fb).unwrap()), bits(gs.get(&pxb).unwrap()), bits(gs.get(&pyb).unwrap()))
+                },
+                || {
+                    let _g = no_grad();
+                    up_fifo.mul_scalar_assign(-2.0).unwrap();
+                },
+            );
+            let _ = tx_f.send((bits(&y_got), g_got));
+        });
+        let (fifo_y, fifo_g) =
+            rx_f.recv_timeout(Duration::from_secs(5)).expect("1-worker FIFO Rayon pool deadlocked");
+        assert!(fifo_y == y_before || fifo_y == y_after, "FIFO forward produced a torn snapshot");
+        assert!(
+            fifo_g == gb_before || fifo_g == gb_after,
+            "FIFO backward produced a torn/double-counted grad"
+        );
+
+        // 2. 2-worker Rayon pool concurrent writer above PAR_ELEMS_THRESHOLD (tear-free fwd & bwd).
+        let pool2 = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (f2, px2, py2, up2) = (deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
+        let (y2, g2) = pool2.install(|| {
+            let (y_res, _) = rayon::join(
+                || folo_core::with_no_grad(|| sample_9pt_level(&f2, &px2, &py2, stride, k).unwrap()),
+                || {
+                    let _g = no_grad();
+                    f2.mul_scalar_assign(-2.0).unwrap();
+                },
+            );
+            let (fb, pxb, pyb) = (
+                deep_copy(&feat_0).requires_grad_(),
+                deep_copy(&px2).requires_grad_(),
+                deep_copy(&py2).requires_grad_(),
+            );
+            let yb = sample_9pt_level(&fb, &pxb, &pyb, stride, k).unwrap();
+            let (g_res, _) = rayon::join(
+                || {
+                    let gs = yb.backward_with(&up2).unwrap();
+                    (bits(gs.get(&fb).unwrap()), bits(gs.get(&pxb).unwrap()), bits(gs.get(&pyb).unwrap()))
+                },
+                || {
+                    let _g = no_grad();
+                    up2.mul_scalar_assign(-2.0).unwrap();
+                },
+            );
+            (bits(&y_res), g_res)
+        });
+        assert!(y2 == y_before || y2 == y_after, "2-worker forward produced a torn snapshot");
+        assert!(g2 == gb_before || g2 == gb_after, "2-worker backward produced a torn/double-counted grad");
+
+        // 3. Reverse-order AB-BA `Tensor::scale_many_` writer against parallel CPU fwd & bwd.
+        let (tx_ab, rx_ab) = mpsc::channel();
+        let (f_ab, px_ab, py_ab, up_ab) =
+            (deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
+        std::thread::spawn(move || {
+            let (fw, pxw, pyw, upw) = (f_ab.clone(), px_ab.clone(), py_ab.clone(), up_ab.clone());
+            let (s1, s2) = (Tensor::full([1], 1.0), Tensor::full([1], 1.0));
+            let writer = std::thread::spawn(move || {
+                let _g = no_grad();
+                for _ in 0..30 {
+                    let _ = Tensor::scale_many_(&[&pyw, &pxw, &fw], &s1, &s2).unwrap();
+                    let _ = Tensor::scale_many_(&[&fw, &pyw, &pxw, &upw], &s1, &s2).unwrap();
+                }
+            });
+            let (fl, pxl, pyl) = (f_ab.requires_grad_(), px_ab.requires_grad_(), py_ab.requires_grad_());
+            for _ in 0..20 {
+                let y = sample_9pt_level(&fl, &pxl, &pyl, stride, k).unwrap();
+                let gs = y.backward_with(&up_ab).unwrap();
+                assert!(gs.get(&fl).is_some() && gs.get(&pxl).is_some() && gs.get(&pyl).is_some());
+            }
+            writer.join().unwrap();
+            let _ = tx_ab.send(());
+        });
+        rx_ab.recv_timeout(Duration::from_secs(5)).expect("CPU AB-BA deadlock against reverse scale_many_");
+    }
 }

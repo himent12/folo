@@ -521,6 +521,67 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
             assert_eq!(f32s(gg_u.get(&pyg_u).unwrap())[1], 0.0);
         }
 
+        // Documented finite-gradient scope on singleton 1x1 maps: DIRECT folds colliding duplicate tap
+        // weights (`w_hit = 1.0`) before `fma(g, w_hit, acc)`, yielding exact `+Inf * 1.0 = +Inf`
+        // rather than per-tap `0.0 * Inf = NaN` (whereas `NaN` upstream grads match identically above).
+        {
+            let f1 = leaf(&Tensor::from_vec(vec![0.5f32, -0.25], [1, 2, 1, 1]).unwrap(), dev, DType::F32);
+            let px1 = leaf(&Tensor::from_vec(vec![4.0f32; 9], [1, 9]).unwrap(), dev, DType::F32);
+            let py1 = leaf(&Tensor::from_vec(vec![4.0f32; 9], [1, 9]).unwrap(), dev, DType::F32);
+            let mut u_inf = vec![0.0f32; 18];
+            u_inf[0] = f32::INFINITY;
+            let y1 = try_bilinear_pts_sample(&f1, &px1, &py1, 8.0, 9).unwrap().unwrap();
+            let g1 = y1.backward_with(&gpu_vec(u_inf, [1, 1, 18], dev, DType::F32)).unwrap();
+            let df1 = f32s(g1.get(&f1).unwrap());
+            assert_eq!(df1[0], f32::INFINITY, "DIRECT folded 1x1 +Inf should be +Inf, got {:?}", df1);
+            assert_eq!(df1[1], 0.0);
+        }
+
+        // Reverse-order AB-BA `Tensor::scale_many_` deadlock regression on GPU forward & backward.
+        {
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let f_ab = to_dev(&f_cpu, dev, DType::F32).detach();
+            let px_ab = to_dev(&px_cpu, dev, DType::F32).detach();
+            let py_ab = to_dev(&py_cpu, dev, DType::F32).detach();
+            let up_ab = to_dev(&u_cpu, dev, DType::F32).detach();
+            let s1 = full_on([1], 1.0, DType::F32, dev).detach();
+            let s2 = full_on([1], 1.0, DType::F32, dev).detach();
+            let (tx_ab, rx_ab) = mpsc::channel();
+            std::thread::spawn(move || {
+                let (fw, pxw, pyw, upw) = (f_ab.clone(), px_ab.clone(), py_ab.clone(), up_ab.clone());
+                let writer = std::thread::spawn(move || {
+                    with_no_grad(|| {
+                        for _ in 0..40 {
+                            assert!(Tensor::scale_many_(&[&pyw, &pxw, &fw], &s1, &s2).unwrap());
+                            assert!(Tensor::scale_many_(&[&fw, &pyw, &pxw, &upw], &s1, &s2).unwrap());
+                        }
+                    });
+                });
+                let (fl, pxl, pyl) = (f_ab.requires_grad_(), px_ab.requires_grad_(), py_ab.requires_grad_());
+                for _ in 0..25 {
+                    let y = try_bilinear_pts_sample(&fl, &pxl, &pyl, stride, pts).unwrap().unwrap();
+                    match y.backward_with(&up_ab) {
+                        Ok(gs) => {
+                            assert!(
+                                gs.get(&fl).is_some() && gs.get(&pxl).is_some() && gs.get(&pyl).is_some()
+                            );
+                        }
+                        // Concurrent `scale_many_` bumps `storage_write_generation`; backward acquires all
+                        // read locks deadlock-free and cleanly rejects the intervened write.
+                        Err(CoreError::ModifiedInPlace { .. }) => {}
+                        Err(e) => panic!("unexpected GPU AB-BA backward error: {e:?}"),
+                    }
+                }
+                writer.join().unwrap();
+                let _ = tx_ab.send(());
+            });
+            rx_ab
+                .recv_timeout(Duration::from_secs(5))
+                .expect("GPU AB-BA deadlock against reverse scale_many_");
+        }
+
         // Zero-dim cases under PoisonGuard: B=0, C=0, K=0, H=0.
         let zf_c = zeros_on([1, 0, 3, 3], DType::F32, dev).requires_grad_();
         let zpx = leaf_vec(vec![8.0f32; 9], [1, 9], dev, DType::F32);

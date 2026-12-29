@@ -138,6 +138,10 @@ pub(super) fn gen_bilinear_pts_bwd_mark(spec: &Spec) -> String {
 }
 
 fn emit_accum_word_step(mask_expr: &str, m_base_expr: &str, direct: bool, c4: bool) -> String {
+    // In `DIRECT` mode colliding duplicate taps (e.g. singleton H==1/W==1 or clamped right/bottom
+    // borders) fold into one `w_hit = Σ w_tap` before `fma(g, w_hit, acc)`, keeping C4 to 1 FMA per
+    // channel. This matches per-tap accumulation for all finite and NaN upstream gradients, and yields
+    // the exact `±Inf * 1.0 = ±Inf` rather than per-tap `0.0 * Inf = NaN` for `±Inf` upstream grads.
     let hit = match (direct, c4) {
         (true, false) => {
             "          var w_hit = 0.0;\n\
