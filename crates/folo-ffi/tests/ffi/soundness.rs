@@ -93,11 +93,9 @@ fn check_batch_errors() {
     ] {
         assert_eq!(check(paths, c"{}", status), folo_data::read_image(path).unwrap_err().to_string());
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Metadata succeeds but the exclusive handle prevents speculative opens for reading.
-        let _locked = std::fs::File::options().read(true).share_mode(0).open(&later).unwrap();
+    // Metadata succeeds but opening the regular file for reading fails.
+    #[cfg(any(unix, windows))]
+    let check_unreadable = || {
         assert_eq!(
             check([&a, &b, &m], c"{}", FoloStatus::InvalidImage),
             folo_data::read_image(&bad).unwrap_err().to_string()
@@ -106,6 +104,23 @@ fn check_batch_errors() {
             check([&b, &a, &m], c"{}", FoloStatus::Io),
             folo_data::read_image(&later).unwrap_err().to_string()
         );
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _locked = std::fs::File::options().read(true).share_mode(0).open(&later).unwrap();
+        check_unreadable();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = later.metadata().unwrap().permissions();
+        std::fs::set_permissions(&later, std::fs::Permissions::from_mode(0)).unwrap();
+        // Privileged test runners can still read files with mode 000.
+        if std::fs::File::open(&later).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+            check_unreadable();
+        }
+        std::fs::set_permissions(&later, original).unwrap();
     }
 }
 

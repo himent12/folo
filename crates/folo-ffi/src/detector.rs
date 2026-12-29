@@ -347,7 +347,11 @@ fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     if !meta.is_file() || !(1..=MAX_ENCODED).contains(&meta.len()) {
         return Ok(None);
     }
-    read_regular(path, meta.len())
+    match read_regular(path, meta.len()) {
+        // Either open or read can report WouldBlock on a nonblocking descriptor. Retry in order.
+        Err(err) if cfg!(unix) && err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        result => result,
+    }
 }
 
 fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
@@ -361,12 +365,11 @@ fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
         use std::os::unix::fs::OpenOptionsExt;
         let mut options = std::fs::File::options();
         options.read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-        match options.open(path) {
-            Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => file,
-            Ok(_) => return Ok(None),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-            Err(err) => return Err(err),
+        let file = options.open(path)?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(None);
         }
+        file
     };
     #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
@@ -443,6 +446,12 @@ pub(crate) fn profile_detector_handle(
     to_json(&report)
 }
 
+#[cfg(test)]
+fn decode_on_two_workers(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.install(|| decode_files(paths))
+}
+
 #[test]
 fn decode_limits_select_serial_fallback_without_rejecting_images() {
     let dir = folo_test_support::TestDir::new("ffi-batch-limits");
@@ -462,7 +471,7 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
     assert!(small_image(&read_candidate(&small).unwrap().unwrap()));
     assert!(!small_image(&read_candidate(&large).unwrap().unwrap()));
-    let decoded = decode_files(&[&small, &large, &padded]).unwrap();
+    let decoded = decode_on_two_workers(&[&small, &large, &padded]).unwrap();
     assert_eq!(decoded, [tiny.clone(), big, tiny]);
 }
 
@@ -480,8 +489,7 @@ fn batch_matches_serial_exif_rotation_and_bmp_fallback() {
     image::save_buffer(&bmp, &img.data, img.width, img.height, image::ColorType::Rgb8).unwrap();
     let rotated = folo_data::read_image(&jpeg).unwrap();
     assert_eq!((rotated.width, rotated.height), (160, 320));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    let decoded = pool.install(|| decode_files(&[&jpeg, &bmp, &jpeg])).unwrap();
+    let decoded = decode_on_two_workers(&[&jpeg, &bmp, &jpeg]).unwrap();
     assert_eq!(decoded, [rotated.clone(), img, rotated]);
 }
 
@@ -498,8 +506,7 @@ fn swapped_fifo_cannot_block_an_earlier_error() {
         let fifo = Path::new(&root).join("changed");
         // Simulate the swap deterministically by passing the old file's length to the open step.
         assert!(read_regular(&fifo, 1).unwrap().is_none());
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        let err = pool.install(|| decode_files(&[&bad, &bad, &fifo])).unwrap_err();
+        let err = decode_on_two_workers(&[&bad, &bad, &fifo]).unwrap_err();
         assert_eq!(err.to_string(), folo_data::read_image(&bad).unwrap_err().to_string());
         std::fs::write(Path::new(&root).join("passed"), []).unwrap();
         return;
@@ -560,7 +567,7 @@ fn guarded_batch_stops_at_the_first_denial() {
         log.lock().unwrap().push(p.to_owned());
         p != denied
     }));
-    let err = decode_files(&paths.each_ref().map(|p| p.as_path())).unwrap_err();
+    let err = decode_on_two_workers(&paths.each_ref().map(|p| p.as_path())).unwrap_err();
     assert!(err.to_string().contains(folo_data::guard::DENIED));
     assert_eq!(*seen.lock().unwrap(), paths[..2]);
     std::fs::write(dir.join("passed"), []).unwrap();
