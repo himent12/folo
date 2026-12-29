@@ -200,7 +200,7 @@ impl FepHeader {
                 header.fps
             );
         }
-        if header.index_offset < FEP_HEADER_SIZE as u64 || header.index_offset % 8 != 0 {
+        if header.index_offset < FEP_HEADER_SIZE as u64 || !header.index_offset.is_multiple_of(8) {
             bail_fmt!("invalid .fep index_offset {}", header.index_offset);
         }
         Ok(header)

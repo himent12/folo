@@ -507,7 +507,7 @@ fn b_panel_stride_avoids_4k_aliasing_and_packs_groups_bitwise() {
     for kc in 1..=KC + 4 {
         let ps = b_panel_stride(kc);
         assert!(
-            ps >= kc * NR && ps.is_multiple_of(NR) && (ps / NR) % 2 == 1 && (ps * 4) % 4096 != 0,
+            ps >= kc * NR && ps.is_multiple_of(NR) && (ps / NR) % 2 == 1 && !(ps * 4).is_multiple_of(4096),
             "kc={kc} ps={ps}"
         );
     }
