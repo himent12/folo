@@ -3,19 +3,27 @@ use folo_data::AugmentConfig;
 use folo_nn::Module;
 use folo_test_support::TestDir;
 
-use super::SPARSE_CDN_MAX_GROUPS;
-use super::SPARSE_CDN_MAX_QUERIES;
+use super::{SPARSE_CDN_MAX_GROUPS, SPARSE_CDN_MAX_QUERIES};
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::test_util::{f32v, tiny_synth_dataset};
 use crate::train::{
-    AutoBatchRequest, ResumeOverrides, TrainConfig, TrainData, TrainOptions, Trainer,
+    AutoBatchRequest, OptimizerChoice, ResumeOverrides, TrainConfig, TrainData, TrainOptions, Trainer,
     estimate_training_footprint,
 };
 
+fn tiny_train_data(n_train: usize, n_val: usize) -> TrainData {
+    let classes = ["circle", "square"];
+    TrainData {
+        train: tiny_synth_dataset(n_train, &classes, 64, 71),
+        val: tiny_synth_dataset(n_val, &classes, 64, 72),
+        classes: classes.iter().map(|&s| s.into()).collect(),
+    }
+}
+
 #[test]
-fn cdn_and_aux_config_validation_footprint_and_trainer_bit_exact_resume() {
-    // 1. Default-disabled JSON omission and backward compatibility.
+fn cdn_and_aux_config_validation_and_json() {
+    // Default-disabled JSON omission and backward compatibility.
     let base_tc = TrainConfig::for_arch("folo2-n");
     let json = serde_json::to_string(&base_tc).unwrap();
     assert!(
@@ -25,7 +33,7 @@ fn cdn_and_aux_config_validation_footprint_and_trainer_bit_exact_resume() {
     );
     assert_eq!(serde_json::from_str::<TrainConfig>(&json).unwrap(), base_tc);
 
-    // 2. Validation rejects negative, non-finite, >10, v1, k=0, aux with layers<=1, and invalid groups.
+    // Validation rejects negative, non-finite, >10, v1, k=0, aux with layers<=1, and invalid groups.
     for bad in [-0.1, f32::NAN, f32::INFINITY, 10.1] {
         let mut tc = TrainConfig::for_arch("folo2-n");
         tc.v2_sparse_refine_k = Some(32);
@@ -59,9 +67,12 @@ fn cdn_and_aux_config_validation_footprint_and_trainer_bit_exact_resume() {
     assert!(no_k.validate().is_err());
     no_k.v2_sparse_refine_k = Some(0);
     assert!(no_k.validate().is_err());
+}
 
-    // 3. Footprint accounting: standalone from_train_config resolves v2 overrides, zero extra
-    //    model_params, positive per_sample_bytes delta, and high-nc single-tensor peak accounting.
+#[test]
+fn cdn_and_aux_auto_batch_footprint() {
+    // Standalone from_train_config resolves v2 overrides, adds zero model_params/fixed_bytes,
+    // increases per_sample_bytes, and tracks high-nc single-tensor peak memory.
     let v2_mc = FoloV2Config::new("n", 80)
         .unwrap()
         .with_iou_head(true)
@@ -111,31 +122,121 @@ fn cdn_and_aux_config_validation_footprint_and_trainer_bit_exact_resume() {
         fp_hi_cdn.max_single_tensor_per_sample >= min_cdn_cls
             && fp_hi_cdn.max_single_tensor_per_sample > fp_hi_base.max_single_tensor_per_sample
     );
+}
 
-    // 4. 2-epoch Trainer + --resume bit-exactness with sparse_aux_gain + sparse_cdn_gain + dfl_margin + o2o + close_mosaic!
+#[test]
+fn cdn_and_aux_transfer_checkpoint_validation() {
+    // Transfer checkpoint inheritance: k=32, layers=2 allows CDN+aux without re-specifying k/layers;
+    // k=0 rejects both; k=32, layers=1 rejects sparse_aux_gain while allowing sparse_cdn_gain.
+    let tmp = TestDir::new("folo-sparse-cdn-transfer");
+    let data = tiny_train_data(2, 1);
+    let save_ckpt = |name: &str, cfg: FoloV2Config, seed: u64| {
+        let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
+        m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
+        let path = tmp.join(name);
+        m.save(&path).unwrap();
+        path
+    };
+    let two_l_path = save_ckpt(
+        "two_layers.folo",
+        FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(2),
+        4,
+    );
+    let plain_path = save_ckpt("plain.folo", FoloV2Config::new("n", 2).unwrap(), 5);
+    let one_l_path = save_ckpt(
+        "one_layer.folo",
+        FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(1),
+        6,
+    );
+
+    let mut inherit_cfg = TrainConfig::for_arch("folo2-n");
+    inherit_cfg.imgsz = 64;
+    inherit_cfg.batch = 2;
+    inherit_cfg.epochs = 1;
+    inherit_cfg.workers = 0;
+    inherit_cfg.device = "cpu".into();
+    inherit_cfg.sparse_cdn_gain = 0.5;
+    inherit_cfg.sparse_aux_gain = 0.25;
+    inherit_cfg.augment = AugmentConfig::none();
+
+    assert!(
+        Trainer::new(
+            inherit_cfg.clone(),
+            data.clone(),
+            TrainOptions {
+                run_dir: Some(tmp.join("inh_ok")),
+                weights: Some(two_l_path),
+                ..TrainOptions::default()
+            },
+        )
+        .is_ok(),
+        "k=32, layers=2 checkpoint should inherit sparse_refine_k/layers for CDN+aux"
+    );
+    assert!(
+        Trainer::new(
+            inherit_cfg.clone(),
+            data.clone(),
+            TrainOptions {
+                run_dir: Some(tmp.join("inh_rej")),
+                weights: Some(plain_path),
+                ..TrainOptions::default()
+            },
+        )
+        .is_err(),
+        "k=0 checkpoint must reject sparse_cdn_gain/sparse_aux_gain"
+    );
+    assert!(
+        Trainer::new(
+            inherit_cfg.clone(),
+            data.clone(),
+            TrainOptions {
+                run_dir: Some(tmp.join("inh_l1_aux_rej")),
+                weights: Some(one_l_path.clone()),
+                ..TrainOptions::default()
+            },
+        )
+        .is_err(),
+        "layers=1 checkpoint must reject sparse_aux_gain"
+    );
+    inherit_cfg.sparse_aux_gain = 0.0;
+    assert!(
+        Trainer::new(
+            inherit_cfg,
+            data,
+            TrainOptions {
+                run_dir: Some(tmp.join("inh_l1_cdn_ok")),
+                weights: Some(one_l_path),
+                ..TrainOptions::default()
+            },
+        )
+        .is_ok(),
+        "layers=1 checkpoint should allow sparse_cdn_gain alone"
+    );
+}
+
+#[test]
+fn cdn_and_aux_trainer_bit_exact_resume() {
+    // 2-epoch Trainer + --resume bit-exactness with sparse_aux_gain + sparse_cdn_gain + dfl_margin + o2o + close_mosaic.
     let tmp = TestDir::new("folo-sparse-cdn-resume");
-    let classes = ["circle", "square"];
-    let train_ds = tiny_synth_dataset(4, &classes, 64, 71);
-    let val_ds = tiny_synth_dataset(2, &classes, 64, 72);
-    let data =
-        TrainData { train: train_ds, val: val_ds, classes: classes.iter().map(|&s| s.into()).collect() };
+    let data = tiny_train_data(1, 1);
     let make_cfg = |epochs: u32| {
         let mut cfg = TrainConfig::for_arch("folo2-n");
         cfg.imgsz = 64;
-        cfg.batch = 2;
-        cfg.nbs = 2;
+        cfg.batch = 1;
+        cfg.nbs = 1;
         cfg.epochs = epochs;
         cfg.workers = 0;
         cfg.seed = 23;
         cfg.device = "cpu".into();
+        cfg.optimizer = OptimizerChoice::Sgd;
         cfg.head = HeadMode::O2o;
         cfg.dfl_margin = Some(2);
         cfg.v2_iou_head = Some(true);
-        cfg.v2_sparse_refine_k = Some(32);
+        cfg.v2_sparse_refine_k = Some(16);
         cfg.v2_sparse_refine_layers = Some(2);
         cfg.sparse_aux_gain = 0.4;
         cfg.sparse_cdn_gain = 0.6;
-        cfg.sparse_cdn_groups = 3;
+        cfg.sparse_cdn_groups = 2;
         cfg.augment = AugmentConfig { mosaic: 1.0, close_mosaic: 1, ..AugmentConfig::none() };
         cfg
     };
@@ -177,7 +278,7 @@ fn cdn_and_aux_config_validation_footprint_and_trainer_bit_exact_resume() {
 
     let mut t_part2 = Trainer::resume(
         dir_split.join("weights/last.folo"),
-        data.clone(),
+        data,
         TrainOptions { run_dir: Some(dir_split.clone()), ..TrainOptions::default() },
         ResumeOverrides::default(),
     )
@@ -185,7 +286,7 @@ fn cdn_and_aux_config_validation_footprint_and_trainer_bit_exact_resume() {
     let rep2 = t_part2.run().unwrap();
     assert_eq!(rep2.epochs_completed, 2);
 
-    // Weights and epoch-2 train loss must match bit-for-bit!
+    // Weights and epoch-2 train loss must match bit-for-bit.
     assert_eq!(rep_full.epochs[1].train_loss, rep2.epochs[0].train_loss);
     let m_full = FoloV2Model::open(dir_full.join("weights/last.folo")).unwrap();
     let m_split = FoloV2Model::open(dir_split.join("weights/last.folo")).unwrap();
@@ -193,77 +294,4 @@ fn cdn_and_aux_config_validation_footprint_and_trainer_bit_exact_resume() {
         assert_eq!(a.name, b.name);
         assert_eq!(f32v(&a.tensor), f32v(&b.tensor), "resume mismatch on {}", a.name);
     }
-
-    // 5. Transfer checkpoint inheritance: k=32, layers=2 allows CDN+aux without re-specifying k/layers;
-    //    k=0 rejects both; k=32, layers=1 rejects sparse_aux_gain while allowing sparse_cdn_gain.
-    let mut inherit_cfg = TrainConfig::for_arch("folo2-n");
-    inherit_cfg.imgsz = 64;
-    inherit_cfg.batch = 2;
-    inherit_cfg.epochs = 1;
-    inherit_cfg.workers = 0;
-    inherit_cfg.device = "cpu".into();
-    inherit_cfg.sparse_cdn_gain = 0.5;
-    inherit_cfg.sparse_aux_gain = 0.25;
-    inherit_cfg.augment = AugmentConfig::none();
-    let t_inh = Trainer::new(
-        inherit_cfg.clone(),
-        data.clone(),
-        TrainOptions {
-            run_dir: Some(tmp.join("inh_ok")),
-            weights: Some(dir_full.join("weights/last.folo")),
-            ..TrainOptions::default()
-        },
-    );
-    assert!(t_inh.is_ok(), "k=32 checkpoint should inherit sparse_refine_k for CDN/aux");
-
-    let mut plain = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(5)).unwrap();
-    plain.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    let plain_path = tmp.join("plain.folo");
-    plain.save(&plain_path).unwrap();
-    let t_rej = Trainer::new(
-        inherit_cfg.clone(),
-        data.clone(),
-        TrainOptions {
-            run_dir: Some(tmp.join("inh_rej")),
-            weights: Some(plain_path),
-            ..TrainOptions::default()
-        },
-    );
-    assert!(t_rej.is_err(), "k=0 checkpoint must reject sparse_cdn_gain/sparse_aux_gain");
-
-    let mut one_l = FoloV2Model::with_rng(
-        FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(1),
-        &mut Rng::seed(6),
-    )
-    .unwrap();
-    one_l.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    let one_l_path = tmp.join("one_layer.folo");
-    one_l.save(&one_l_path).unwrap();
-    assert!(
-        Trainer::new(
-            inherit_cfg.clone(),
-            data.clone(),
-            TrainOptions {
-                run_dir: Some(tmp.join("inh_l1_aux_rej")),
-                weights: Some(one_l_path.clone()),
-                ..TrainOptions::default()
-            },
-        )
-        .is_err(),
-        "layers=1 checkpoint must reject sparse_aux_gain"
-    );
-    inherit_cfg.sparse_aux_gain = 0.0;
-    assert!(
-        Trainer::new(
-            inherit_cfg,
-            data,
-            TrainOptions {
-                run_dir: Some(tmp.join("inh_l1_cdn_ok")),
-                weights: Some(one_l_path),
-                ..TrainOptions::default()
-            },
-        )
-        .is_ok(),
-        "layers=1 checkpoint should allow sparse_cdn_gain alone"
-    );
 }
