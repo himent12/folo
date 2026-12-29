@@ -388,6 +388,18 @@ impl FoloV2Model {
         Ok(())
     }
 
+    /// Enable or disable per-block gradient checkpointing on `VitStaBackbone` (no-op on CNN models).
+    pub fn set_grad_checkpoint(&mut self, on: bool) {
+        if let Some(vit) = self.backbone.as_vit_mut() {
+            vit.set_grad_checkpoint(on);
+        }
+    }
+
+    /// Whether per-block gradient checkpointing is active on `VitStaBackbone` (`false` on CNN models).
+    pub fn grad_checkpoint(&self) -> bool {
+        self.backbone.as_vit().is_some_and(VitStaBackbone::grad_checkpoint)
+    }
+
     fn clone_fused_eval(&self, to_cpu_f32: bool, ctx: &str) -> Result<Self> {
         let mut clone = FoloV2Model::new(self.config.clone())?;
         clone.classes = self.classes.clone();

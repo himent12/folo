@@ -583,6 +583,7 @@ impl Trainer {
         }
         model.set_classes(data.classes.clone())?;
         model.set_imgsz(cfg.imgsz);
+        model.set_grad_checkpoint(cfg.grad_checkpoint);
         let model = place_detector(model, device)?;
         model.train();
 
@@ -719,7 +720,7 @@ impl Trainer {
     }
 }
 
-fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
+pub(super) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     mc.plus = cfg.v2_plus.or(mc.plus);
     mc.iou_head = cfg.v2_iou_head.or(mc.iou_head);
     mc.spd_stem = cfg.v2_spd_stem.or(mc.spd_stem);

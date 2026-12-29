@@ -96,7 +96,9 @@ CPU int8 inference is also supported in `model::quant`):
   predicted boundary midpoints inside every FDR step via `fdr_edge_sample` and adds zero-init `edge_proj` before
   `SiLU`, `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"vit_t"`, `model/v2/vit_backbone.rs`) swaps `BackboneV2`
   for a pure-Rust/WGSL Windowed+Global ViT + Spatial Tuning Adapter (`VitStaBackbone`) compatible with `NeckV2`,
-  `LazyAlignHead`, `ForwardPlans`, and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
+  `LazyAlignHead`, `ForwardPlans`, opt-in training-only per-block gradient checkpointing (`grad_checkpoint` via
+  `folo_nn::checkpoint_module`, reflected in `auto_batch/footprint.rs` with zero `no_grad`/`ForwardPlans` overhead and
+  omitted from inference `ModelConfig`), and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
   and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) attach `SparseQueryRefiner`
   (`head.sparse.*`, `model/v2/sparse_refine/`) for top-K multi-scale 9-point box-edge bilinear sampling and
   geometry-biased cross-object query self-attention with zero-init `scatter_add` residual updates.

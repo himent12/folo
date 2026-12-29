@@ -116,7 +116,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_vit_backbone": null, "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
             "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
             "backbone_layer_decay": 1.0,
-            "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "aux_head_gain": 0.0,
+            "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "grad_checkpoint": false,
+            "aux_head_gain": 0.0,
             "augment": { "copy_paste_min_weight": 0.0, "scale_min": null, "scale_max": null, "decay_epochs": 0 },
             "loss": {
                 "golsd_weight": 0.0, "golsd_temp": 2.0,
@@ -421,6 +422,19 @@ mod tests {
             &[],
         );
         assert!(enabled.transfer_match_classes && !disabled.transfer_match_classes);
+    }
+
+    #[test]
+    fn apply_sets_supports_grad_checkpoint() {
+        let (enabled, disabled) = check_skip_default_key(
+            || TrainConfig::for_arch("folo2-l"),
+            "grad_checkpoint",
+            &["true"],
+            "false",
+            &[],
+            &["1", "nope", "null"],
+        );
+        assert!(enabled.grad_checkpoint && !disabled.grad_checkpoint);
     }
 
     #[test]
