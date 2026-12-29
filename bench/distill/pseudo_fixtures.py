@@ -28,6 +28,28 @@ def _write_dummy_jpg(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b"\xff\xd8\xff\xd9"); return path
 
 
+def _with_jpeg_exif(raw_bytes: bytes, orientation: int | None) -> bytes:
+    """Return JPEG bytes with APP1 EXIF stripped (None) or replaced by the given orientation tag without re-encoding."""
+    if raw_bytes[:2] != b"\xff\xd8":
+        raise ValueError("expected JPEG bytes starting with SOI")
+    out = bytearray(raw_bytes[:2])
+    if orientation is not None:
+        from PIL import Image
+        exif = Image.Exif()
+        exif[274] = orientation
+        payload = exif.tobytes()
+        out.extend(b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload)
+    i = 2
+    while i + 4 <= len(raw_bytes) and raw_bytes[i] == 0xFF and raw_bytes[i + 1] != 0xDA:
+        marker = raw_bytes[i + 1]
+        length = int.from_bytes(raw_bytes[i + 2 : i + 4], "big")
+        if marker != 0xE1:
+            out.extend(raw_bytes[i : i + 2 + length])
+        i += 2 + length
+    out.extend(raw_bytes[i:])
+    return bytes(out)
+
+
 def _pred_rec(file_path: str, boxes: list[dict[str, object]], *, width: int = 640, height: int = 480) -> dict[str, object]:
     return {"event": "prediction", "file": file_path, "image": {"width": width, "height": height}, "boxes": boxes}
 

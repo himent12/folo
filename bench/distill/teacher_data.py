@@ -6,7 +6,9 @@ from collections import defaultdict
 from itertools import takewhile
 from pathlib import Path, PureWindowsPath
 
-from _shared import IMAGE_EXTS, extract_basename, is_strict_int, read_json, split_path_parts, stem_int
+from _shared import (
+    IMAGE_EXTS, extract_basename, is_strict_int, read_json, require_pillow, rgb_keys, split_path_parts, stem_int,
+)
 from _common import sha256_file
 
 
@@ -37,7 +39,11 @@ def add_source_args(parser):
         parser.add_argument(flag, required=True, type=Path)
     parser.add_argument("--exclude-holdouts", action="store_true",
                         help="Drop overlapping source images explicitly. Malformed manifests still abort.")
-    parser.add_argument("--dedup", choices=("sha256", "dhash"))
+    parser.add_argument(
+        "--dedup", choices=("sha256", "rgb", "dhash"),
+        help="Compare holdout image content: exact file bytes (sha256), exact decoded raw and JPEG-oriented RGB pixels "
+             "(rgb, requires Pillow; recommended for re-encoded or re-tagged copies), or 64-bit perceptual dHash (dhash, requires Pillow).",
+    )
     parser.add_argument("--val-root", type=Path)
     parser.add_argument("--dev-root", type=Path)
 
@@ -100,13 +106,15 @@ class Holdouts:
     def __init__(self, args):
         if args.output.resolve() in {p.resolve() for p in (args.annotations, args.val_ann, args.dev_ann)}:
             raise ValueError("output would replace a source or holdout manifest")
-        self.ids, self.stems, self.hashes = set(), set(), set()
+        self.ids, self.stems, self.hashes, self.rgb_hashes = set(), set(), set(), set()
         self.near = defaultdict(set)
         self.mode = args.dedup
         if self.mode and not (args.val_root and args.dev_root):
             raise ValueError("--dedup needs both --val-root and --dev-root")
         if not self.mode and (args.val_root or args.dev_root):
             raise ValueError("holdout roots require --dedup")
+        if self.mode == "rgb":
+            require_pillow("--dedup rgb")
         for manifest, root, count in [(args.val_ann, args.val_root, VAL_COUNT),
                                       (args.dev_ann, args.dev_root, DEV_COUNT)]:
             data = read_json(manifest)
@@ -126,11 +134,14 @@ class Holdouts:
                     self.ids.add(number)
                 if self.mode:
                     file = image_path(root, im["file_name"])
-                    self.hashes.add(sha256_file(file))
-                    if self.mode == "dhash":
-                        value = dhash(file)
-                        for key in bands(value):
-                            self.near[key].add(value)
+                    if self.mode == "rgb":
+                        self.rgb_hashes.update(rgb_keys(file, "--dedup rgb"))
+                    else:
+                        self.hashes.add(sha256_file(file))
+                        if self.mode == "dhash":
+                            value = dhash(file)
+                            for key in bands(value):
+                                self.near[key].add(value)
             if len(ids) != count or len(stems) != count:
                 raise ValueError(f"{manifest}: duplicate holdout ID or filename")
             self.ids.update(ids)
@@ -145,6 +156,8 @@ class Holdouts:
     def duplicate(self, file):
         if not self.mode:
             return False
+        if self.mode == "rgb":
+            return any(key in self.rgb_hashes for key in rgb_keys(file, "--dedup rgb"))
         if sha256_file(file) in self.hashes:
             return True
         if self.mode == "dhash":

@@ -19,7 +19,12 @@ produces plain buffers that the trainer wraps in tensors.
 
 When exporting YOLO or COCO pseudo-label datasets, use
 [`--forbidden-content-dir`](../bench/distill/README.md#checking-holdout-images-by-content)
-to check for renamed holdout images by exact bytes or decoded RGB pixels before training.
+with `--forbidden-content-mode rgb` (recommended for re-encoded or metadata-altered copies) to check
+for renamed holdout images by exact bytes or decoded JPEG-oriented RGB pixels before training. For
+Objects365 teacher generation (`super_teacher_tta.py`) and merge (`map_obj365_coco.py`), pass
+`--dedup rgb` with `--val-root` and `--dev-root` to both stages to match exact decoded RGB pixels
+across both raw and JPEG EXIF-oriented views
+([Objects365 holdout checks](../bench/distill/README.md#objects365-human-labels-and-coco-teachers)).
 
 ### YOLO
 - `data.yaml` keys: `path` (dataset root, relative to the YAML; default the YAML's folder), `train`, `val` (or
