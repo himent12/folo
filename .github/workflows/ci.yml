@@ -156,7 +156,14 @@ jobs:
         if: matrix.os == 'linux' && matrix.shard == 'apps'
         shell: bash
         run: |
-          cargo build -p folo-ffi -p folo-cli
+          # Build the normal feature graph. Skip optimization for the heaviest crates used only by
+          # the CLI in this build, keeping the FFI library and all its dependencies at dev settings.
+          cargo build -p folo-ffi -p folo-cli \
+            --config profile.dev.package.folo-world.opt-level=0 \
+            --config profile.dev.package.folo-omni.opt-level=0 \
+            --config profile.dev.package.folo-server.opt-level=0 \
+            --config profile.dev.package.folo-mcp.opt-level=0 \
+            --config profile.dev.package.folo-cli.opt-level=0
           target_dir="${CARGO_TARGET_DIR:-target}"
           FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
           FOLO_CLI="$target_dir/debug/folo" \
