@@ -86,13 +86,18 @@ unsafe_op_in_unsafe_fn = "deny"
 all = { level = "warn", priority = -1 }
 
 [profile.dev]
-opt-level = 1
+# Optimise the engine and runtime dependencies for local inference and smooth UI in dev and test builds. A
+# package."*" override takes precedence over build-override and would also optimise third-party build scripts,
+# proc macros and their dependencies, even for cargo check and Clippy.
+opt-level = 2
 # File and line in backtraces, nothing for a debugger (as the root workspace): full debug info made a clean dev build
 # about 40% longer and a relink of the app or a test binary about twice as long (README, Workspace, build, test).
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
-opt-level = 2
+# New workspace members inherit level 2. List workspace crates here for faster rebuilds.
+[profile.dev.package]
+folo-desktop = { opt-level = 1 }
+folo-ui = { opt-level = 1 }
 
 # `release` keeps cargo's defaults (no LTO, 16 codegen units) for development (`cargo run --release`). The shipped
 # binary is `dist` (.github/workflows/release.yml: `cargo build --profile dist`, output in `target/dist/`). On the dev
