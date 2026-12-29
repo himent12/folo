@@ -113,6 +113,12 @@ fn empty_tree(dir: &Path) -> bool {
     fs::read_dir(&prefix).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+// A one-component relative path has an empty parent, which is not a valid
+// argument to canonicalize. It denotes the current directory.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
 /// Resolve an existing parent, or its existing prefix with the missing suffix attached.
 /// In particular, two linked folders can share a child that has yet to be created.
 fn resolve_dir(dir: &Path) -> io::Result<PathBuf> {
@@ -180,10 +186,8 @@ fn link_key(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(not(any(windows, unix)))]
 fn link_key(path: &Path) -> io::Result<PathBuf> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(ErrorKind::InvalidInput.into());
-    };
-    Ok(fs::canonicalize(parent)?.join(name))
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    Ok(fs::canonicalize(parent_dir(path))?.join(name))
 }
 
 enum Reservation<'a> {
@@ -326,9 +330,11 @@ impl<'a> Checked<'a> {
         let mut seen = HashSet::new();
         loop {
             let target = fs::read_link(&path)?;
+            // Resolve the containing directory before joining a relative target:
+            // folding ".." against the spelling of a junction can pick a different parent.
+            let raw = fs::canonicalize(parent_dir(&path))?.join(target);
             // A missing directory before '..' can hide an existing target until
             // another annotation creates its parent. Use the same projection as saves.
-            let raw = path.parent().unwrap_or(Path::new(".")).join(target);
             path = self.entry(&raw)?;
             match fs::symlink_metadata(&path) {
                 Ok(meta) if redirected(&meta) => {
@@ -354,10 +360,11 @@ impl<'a> Checked<'a> {
     }
 
     fn entry(&mut self, dst: &Path) -> io::Result<PathBuf> {
-        let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
+        let Some(name) = dst.file_name() else {
             // An existing output link can even resolve to the filesystem root.
             return Ok(dst.to_owned());
         };
+        let parent = parent_dir(dst);
         if let Some(real) = self.parents.get(parent) {
             return Ok(real.join(name));
         }

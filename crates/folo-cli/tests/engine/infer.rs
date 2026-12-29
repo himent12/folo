@@ -250,6 +250,64 @@ fn predict_save_cannot_feed_an_annotation_to_a_dangling_input() {
 }
 
 #[test]
+fn predict_save_checks_relative_directory_links_from_the_current_directory() {
+    let t = save_fixture("cli-predict-save-relative");
+    let cwd = t.join("cwd");
+    std::fs::create_dir_all(cwd.join("out")).unwrap();
+    std::fs::write(cwd.join("out/prior"), b"existing").unwrap();
+    let _links =
+        (DirLink::new(&t.join("in/a"), cwd.join("in")), DirLink::new(&t.join("in/a"), cwd.join("same.png")));
+    let run = |src: &str, out: &str| {
+        run_cmd_json(folo_cmd().current_dir(&cwd).args([
+            "predict",
+            "--model",
+            "../model.folo",
+            "--device",
+            "cpu",
+            "--json",
+            src,
+            "--save",
+            out,
+        ]))
+    };
+    for src in ["in", "in/same.png", "./in"] {
+        let (code, lines, stderr) = run(src, "out");
+        assert_eq!(code, 0, "{src}: {stderr}");
+        assert_eq!(lines[0]["saved"], "out/same.png");
+        assert!(cwd.join("out/same.png").is_file());
+    }
+    let link = cwd.join("same.png");
+    let before = std::fs::read_link(&link).unwrap();
+    let (code, lines, _) = run("same.png", ".");
+    assert_eq!((code, lines.len()), (2, 1));
+    assert_eq!(lines[0]["error"]["code"], "usage");
+    assert_eq!(std::fs::read_link(&link).unwrap(), before);
+    assert_eq!(std::fs::read(cwd.join("out/prior")).unwrap(), b"existing");
+}
+
+#[test]
+fn predict_save_resolves_a_relative_dangling_target_from_its_linked_parent() {
+    let t = save_fixture("cli-predict-save-relative-target");
+    let sub = t.join("real/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let _link = DirLink::new(&sub, t.join("in/b/linked"));
+    let target = Path::new("..").join("new").join("a").join("same.png");
+    let dangling = sub.join("same.png");
+    if !super::common::try_file_symlink(&target, &dangling) {
+        return;
+    }
+    let before = std::fs::read_link(&dangling).unwrap();
+    t.err_msg(
+        2,
+        "usage",
+        "in/b/linked/same.png",
+        "predict --model @model.folo @in --max-frames 1 --save @real/new",
+    );
+    assert_eq!(std::fs::read_link(dangling).unwrap(), before);
+    assert!(!t.join("real/new").exists());
+}
+
+#[test]
 fn predict_save_keeps_directory_links_used_by_other_annotations_in_both_orders() {
     let t = save_fixture("cli-predict-save-shared-link");
     let shared = t.join("shared");
