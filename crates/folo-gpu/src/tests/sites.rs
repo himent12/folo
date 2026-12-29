@@ -205,6 +205,57 @@ fn run_class(ctx: &Ctx, gc: &T, sl: &SiteLists, conf: f32, dt: DType) -> (T, T, 
     (s, r, f)
 }
 
+#[test]
+fn class_sites_resets_exact_ranges_before_reusing_lists() {
+    const GUARD: u32 = 0x3f80_0001;
+    let ctx = super::private_gpu!();
+    let nvidia_vk = ctx.summary().vendor == 0x10de && ctx.summary().backend == "Vulkan";
+    // On P3 the field count pushes the last word into a workgroup of its own.
+    for (b, h, w, cap, small) in [(1, 80, 80, 1024, true), (1, 81, 80, 1024, false), (2, 16, 16, 37, false)] {
+        let hw = h * w;
+        let l = SiteLists { b, h, w, nc: 2, cap, fcap: (9 * cap).min(hw) };
+        let cls = zeros(&ctx, b * hw * l.nc, DType::F32);
+        let dirty = |n| upload_u32(&ctx, &vec![GUARD; n + 1]);
+        let sites = dirty(b * (cap + 1));
+        let field = dirty(b * (l.fcap + 1));
+        let mark = dirty(b * hw);
+        let recs = dirty(b * 2 * cap);
+        let run = |conf| {
+            detect_sites::class_sites(
+                &ctx,
+                cls.raw(),
+                &l,
+                conf,
+                DType::F32,
+                (sites.raw(), recs.raw(), field.raw(), mark.raw()),
+            )
+            .unwrap();
+        };
+        let ops = super::trace_names(&ctx, || run(0.25));
+        if small && nvidia_vk {
+            assert_eq!(ops, ["sites_reset", "sites_class"]);
+        } else {
+            assert_eq!(ops, ["clear", "clear", "clear", "sites_class"]);
+        }
+        // Every anchor passed, including those beyond cap. Both class logits tied.
+        let counts = bits(&sites, DType::F32);
+        let records = bits(&recs, DType::F32);
+        for i in 0..b {
+            assert_eq!(counts[i * (cap + 1)], hw as u32);
+        }
+        let (pairs, tail) = records.as_chunks::<2>();
+        assert_eq!(tail, [GUARD]);
+        assert!(pairs.iter().all(|&r| r == [0, 0.5f32.to_bits()]));
+        run(0.5);
+        for buf in [&sites, &field, &mark] {
+            let words = bits(buf, DType::F32);
+            let (guard, used) = words.split_last().unwrap();
+            assert_eq!(*guard, GUARD);
+            assert!(used.iter().all(|&word| word == 0));
+        }
+    }
+}
+
 fn gather_site_boxes(
     sv: &[u32],
     box_l: &[f32],
