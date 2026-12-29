@@ -298,6 +298,9 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   imported into packed `.fep` shards or loose `frames/` datasets via `import_frames_with_log` (single or multi-episode
   `frames/` + CSV/JSONL action logs with timestamp alignment), `import_video_with_log` (MP4/MKV/WebM/AVI via system
   `ffmpeg` with optional fixed-length episode chunking), and `import_episodes_jsonl` (Gymnasium/Atari/LeRobot exports).
+  When opening loose World or Omni episodes, `open_world` collects file sizes as it lists the images in each
+  `frames/` directory. It sorts frames by filename, so use zero-padded numbers for chronological order.
+  The split byte count includes frame files (following symlinks), `steps.jsonl` and any `meta.json`.
 - **Terminal-transition oversampling:** `terminal_oversample` (`1..=64`, default `4` when
   `predict_reward_done && train_ds.has_dones()`, legacy serde default `1`) deterministically repeats
   windows containing a `DoneFlag::Terminated` rollout transition in `SequenceLoader` without modifying
