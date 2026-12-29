@@ -322,21 +322,28 @@ mod tests {
     fn check_over_scheme(scheme: &str, answer: &'static [u8]) -> Error {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_s = done.clone();
+        let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_claimed = claimed.clone();
         let server = std::thread::spawn(move || {
             use std::io::{Read, Write};
             if let Ok((mut s, _)) = listener.accept()
-                && !done_s.load(std::sync::atomic::Ordering::SeqCst)
+                && !server_claimed.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = s.read(&mut [0u8; 1024]);
                 let _ = s.write_all(answer);
+                // A client hello can span multiple reads. Closing with unread bytes can reset
+                // the connection on Windows before the client sees the diagnostic response.
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = std::io::copy(&mut s, &mut std::io::sink());
             }
         });
         let e = Remote.check_with_ca(&values(&format!("{scheme}://{addr}"), TOKEN), None).unwrap_err();
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(addr);
+        // Only wake accept if the client failed before connecting. Reconnecting to a closed
+        // listener can take two seconds on Windows for each of the three diagnostic cases.
+        if !claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = std::net::TcpStream::connect(addr);
+        }
         server.join().unwrap();
         e
     }
