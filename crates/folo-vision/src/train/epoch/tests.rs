@@ -309,8 +309,15 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;
     }
+    struct ReleaseGuard(folo_gpu::GpuContext);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = self.0.release_memory();
+        }
+    }
     let dev = folo_core::Device::Gpu(21);
     folo_gpu::register(ctx.clone(), dev).unwrap();
+    let _release_guard = ReleaseGuard(ctx.clone());
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
@@ -424,13 +431,22 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let buffers = || {
         trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect::<Vec<_>>()
     };
-    for poison in ["iou", "golsd", "vfm", "o2m"] {
+    for (poison, pipelined) in
+        [("iou", true), ("iou", false), ("golsd", true), ("golsd", false), ("vfm", true), ("o2m", true)]
+    {
         let fixture = StepFixture::new(&trainer, &ctx, false);
         let before = buffers();
-        let (step, ()) = fixture.run(&batch, true, Some(poison), || {});
-        assert!(!step.finite && step.grads.is_none(), "poison={poison}: must mark non-finite & drop grads");
+        let (step, ()) = fixture.run(&batch, pipelined, Some(poison), || {});
+        assert!(
+            !step.finite && step.grads.is_none(),
+            "poison={poison} pipelined={pipelined}: must mark non-finite & drop grads"
+        );
         fixture.snapshot.restore().unwrap();
-        assert_eq!(before, buffers(), "poison={poison}: BN running stats must roll back cleanly");
+        assert_eq!(
+            before,
+            buffers(),
+            "poison={poison} pipelined={pipelined}: BN running stats must roll back cleanly"
+        );
     }
 
     // End-to-end 1-epoch Trainer::run() smoke + precompile registry check.
