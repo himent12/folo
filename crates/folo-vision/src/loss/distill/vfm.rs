@@ -146,7 +146,8 @@ pub fn vfm_relation_loss(student: &Tensor, target: &Tensor, mask: &Tensor, gain:
         let _g = no_grad();
         let m = weights.reshape([b, 1, h * w])?;
         let pairs = m.t()?.mul(&m)?;
-        let denom = sum_fixed_order(&pairs)?.maximum_scalar(1.0)?;
+        // Sum each image's outer product as (sum m)² without reducing the full pair grid.
+        let denom = sum_fixed_order(&m.sum(2, false)?.square()?)?.maximum_scalar(1.0)?;
         (gram(target)?, pairs, denom)
     };
     let diff = gram(student)?.sub(&teacher_gram)?;
