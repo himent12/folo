@@ -70,7 +70,8 @@ respectively, using the selected scoring settings. The Large file size excludes 
 2. **Pseudo labels.** We combined D-FINE-X and FOLO2-L detections using
    [Weighted Boxes Fusion](../../bench/distill/README.md). A 0.30 minimum confidence and a 100-box cap
    left 1,305,973 soft-scored pseudo boxes on 121,813 images after exclusions. The mixed split contained
-   239,076 images. We used `loss.pseudo_weight_gamma=0.5`.
+   239,076 images. We used `loss.pseudo_weight_gamma=0.5`. For new D-FINE-X prediction runs, see
+   [batched GPU inference and restart](../../bench/distill/README.md#batched-gpu-inference-and-restart).
 3. **Supervision.** A separate 28,855,053-parameter fused FOLO2-L teacher used Objects365 pretraining and
    a COCO fine-tune. We averaged its EMA checkpoints from epochs 40, 41 and 42. The students received
    detector distillation with temperature 2, ground-truth verification for box distributions and DINOv2-L
