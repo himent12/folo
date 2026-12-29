@@ -347,8 +347,12 @@ fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     if !meta.is_file() || !(1..=MAX_ENCODED).contains(&meta.len()) {
         return Ok(None);
     }
+    #[cfg(windows)]
+    if is_reparse_point(&meta) {
+        return Ok(None);
+    }
     match read_regular(path, meta.len()) {
-        // Either open or read can report WouldBlock on a nonblocking descriptor. Retry in order.
+        // A nonblocking read can report WouldBlock. Retry in order.
         Err(err) if cfg!(unix) && err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         result => result,
     }
@@ -357,58 +361,62 @@ fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 // Even an O_NONBLOCK read-only open can take a waiting FIFO writer. Pin the directory entry
 // without opening it for I/O, then open only the pinned regular file, never the path a second time.
 #[cfg(target_os = "linux")]
-fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+fn open_regular(path: &Path) -> Option<std::fs::File> {
     use std::os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawFd,
     };
 
-    let pin = std::fs::File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
-    let Ok(pinned) = pin.metadata() else { return Ok(None) };
+    let pin =
+        std::fs::File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path).ok()?;
+    let pinned = pin.metadata().ok()?;
     if !pinned.is_file() || folo_data::guard::installed() {
-        return Ok(None);
+        return None;
     }
     // A missing or restricted procfs must not change the error reported for the caller's path.
     let fd = format!("/proc/self/fd/{}", pin.as_raw_fd());
-    let Ok(file) = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(fd) else {
-        return Ok(None);
-    };
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(fd).ok()?;
     let same =
         file.metadata().is_ok_and(|m| m.is_file() && m.dev() == pinned.dev() && m.ino() == pinned.ino());
-    Ok(same.then_some(file))
+    same.then_some(file)
 }
 
 #[cfg(windows)]
-fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    };
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(windows)]
+fn open_regular(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileType,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileType,
     };
 
     // Do not follow a replacement link. Verify the handle before attempting a synchronous read.
-    let file = std::fs::File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let file =
+        std::fs::File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
     // SAFETY: file owns this live handle throughout GetFileType.
     let kind = unsafe { GetFileType(file.as_raw_handle()) };
-    let ordinary = kind == FILE_TYPE_DISK
-        && file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
-    Ok(ordinary.then_some(file))
+    let ordinary =
+        kind == FILE_TYPE_DISK && file.metadata().is_ok_and(|m| m.is_file() && !is_reparse_point(&m));
+    ordinary.then_some(file)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn open_regular(_path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    Ok(None)
+fn open_regular(_path: &Path) -> Option<std::fs::File> {
+    None
 }
 
 fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
     if folo_data::guard::installed() {
         return Ok(None);
     }
-    let Some(mut file) = open_regular(path)? else { return Ok(None) };
+    // Special open flags can fail even when ordinary reads work. Only the ordered reader
+    // should diagnose a failed open.
+    let Some(mut file) = open_regular(path) else { return Ok(None) };
     // The caller bounded len. Read into a fixed slice with one extra byte to detect growth
     // without reallocating. Retry changed files in order after draining earlier decodes.
     let len = len as usize;
@@ -519,6 +527,11 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
     assert!(read_candidate(dir.path()).unwrap().is_none());
     assert!(read_candidate(&padded).unwrap().is_none());
+    // A failed speculative open (here, a file gone after metadata) must defer to the reader.
+    assert!(read_regular(&dir.join("gone"), 1).unwrap().is_none());
+    if open_regular(&small).is_some() {
+        assert_eq!(read_candidate(&small).unwrap().unwrap(), std::fs::read(&small).unwrap());
+    }
     // Force a capacity error without actually exhausting memory.
     assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
     // Stale lengths simulate growth and truncation between metadata and read without a race.
