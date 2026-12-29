@@ -546,3 +546,215 @@ fn optim_vec4_and_mixed_many_match_cpu() {
     }
     assert_registered(&ctx);
 }
+
+fn check_topk_exact(ctx: &Ctx, data: &[f32], rows: usize, d: usize, k: usize, tag: &str) {
+    use folo_core::Tensor;
+
+    let t = Tensor::from_slice(data, [rows, d]).unwrap();
+    let bx = upload_pod(ctx, data);
+    let bv = ctx.alloc(DType::F32.bytes((rows * k).max(1))).unwrap();
+    let bi = ctx.alloc(DType::F32.bytes((rows * k * 2).max(2))).unwrap();
+    for largest in [true, false] {
+        let (cv, ci) = t.topk(k, largest).unwrap();
+        let want_v: Vec<u32> = cv.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+        let want_i = ci.to_vec::<i64>().unwrap();
+        for portable in [false, true] {
+            let _g = sg_guard(portable);
+            crate::kernels::reduce::topk(ctx, bx.raw(), bv.raw(), bi.raw(), rows, d, k, largest).unwrap();
+            let got_v: Vec<u32> =
+                if rows * k == 0 { Vec::new() } else { read_pod::<u32>(ctx, bv.raw(), rows * k) };
+            let got_i: Vec<i64> =
+                if rows * k == 0 { Vec::new() } else { read_pod::<i64>(ctx, bi.raw(), rows * k) };
+            assert_eq!(got_i, want_i, "topk idx {tag} [{rows},{d}] k={k} largest={largest} fb={portable}");
+            assert_eq!(
+                got_v, want_v,
+                "topk val bits {tag} [{rows},{d}] k={k} largest={largest} fb={portable}"
+            );
+        }
+    }
+}
+
+#[test]
+fn topk_large_shapes_match_cpu_bit_identically() {
+    let (ctx, mut rng) = (gpu!(), Rng::new(777));
+    // Covers d = 513, 1024, 2100, 8400, 13125; k = 1, 16, 64, 128, 300, 512, 1000 (+ k > 1024 and k == d);
+    // B = 1, 2, 16 (+ B = 64 non-split radix path).
+    let cases: &[(usize, usize, &[usize])] = &[
+        (1, 513, &[1, 2, 3, 16, 64, 128, 300, 512, 513]),
+        (2, 1024, &[1, 16, 64, 128, 300, 512, 513, 1000, 1024]),
+        (1, 2100, &[1, 2, 3, 16, 64, 128, 300, 512, 513, 1000, 1024, 1025, 1500, 2100]),
+        (2, 2100, &[16, 300, 512, 1000]),
+        (2, 4200, &[2049]),
+        (1, 8400, &[1, 2, 3, 16, 64, 128, 300, 512, 513, 1000, 1024, 1025, 1500]),
+        (2, 8400, &[16, 300, 512, 1000]),
+        (16, 8400, &[1, 16, 64, 128, 300, 512, 1000]),
+        (64, 8400, &[300]),
+        (1, 13125, &[1, 16, 64, 128, 300, 512, 1000]),
+        (2, 13125, &[300, 1000]),
+        (16, 13125, &[300]),
+        (1, 65537, &[300]),
+    ];
+    for &(rows, d, ks) in cases {
+        let data = rng.vec(rows * d, -5.0, 5.0);
+        for &k in ks {
+            check_topk_exact(&ctx, &data, rows, d, k, "rand");
+        }
+    }
+    // Empty rows / k == 0 and k > d error guard.
+    let tiny = upload_pod(&ctx, &[1.0f32; 4]);
+    crate::kernels::reduce::topk(&ctx, tiny.raw(), tiny.raw(), tiny.raw(), 0, 8400, 300, true).unwrap();
+    crate::kernels::reduce::topk(&ctx, tiny.raw(), tiny.raw(), tiny.raw(), 2, 2, 0, true).unwrap();
+    assert!(crate::kernels::reduce::topk(&ctx, tiny.raw(), tiny.raw(), tiny.raw(), 1, 2, 3, true).is_err());
+    assert_registered(&ctx);
+}
+
+#[test]
+fn topk_adversarial_ties_specials_and_orderings_match_cpu() {
+    let ctx = gpu!();
+    // 1. All-equal rows across single-stage (d=1024, d=8400 B=64), split-D (d=8400 B=1, d=13125 B=2), and k > 1024.
+    for &(rows, d, k) in &[
+        (1usize, 1024usize, 300usize),
+        (1, 8400, 300),
+        (1, 8400, 512),
+        (1, 8400, 1000),
+        (1, 13125, 1000),
+        (1, 2200, 1500),
+        (2, 13125, 300),
+        (64, 4100, 300),
+    ] {
+        check_topk_exact(&ctx, &vec![2.5f32; rows * d], rows, d, k, "all-equal");
+    }
+
+    // 2. Heavy duplicates straddling the k-th threshold (exact smallest-index tie-break!), across split boundaries.
+    for &(rows, d, k) in
+        &[(2usize, 2100usize, 300usize), (2, 8400, 300), (1, 8400, 512), (1, 8400, 1000), (1, 13125, 1000)]
+    {
+        let mut data = vec![0.0f32; rows * d];
+        for r in 0..rows {
+            for j in 0..d {
+                // ~200 elements strictly better, ~4000 tied at threshold 1.0, rest strictly worse.
+                let v = match (j + r * 37) % 19 {
+                    0 if j < 3600 => 5.0 + (j % 7) as f32 * 0.1,
+                    1..=9 => 1.0,
+                    _ => -3.0 - (j % 5) as f32 * 0.1,
+                };
+                data[r * d + j] = v;
+            }
+        }
+        check_topk_exact(&ctx, &data, rows, d, k, "straddle-ties");
+    }
+
+    // 2b. Explicit early-exit case with k < cand_total < n_pad_k (k=300, n_pad_k=512, cand_total=400).
+    // 250 values sit strictly above/below, 150 share one Pass-0 11-bit bucket ([2.0, 2.5) / (-2.5, -2.0]),
+    // so Pass 0 triggers early exit with cand_total=400 and bitonic sort trims to exact k=300.
+    {
+        let mut early = vec![0.0f32; 2048];
+        for (i, slot) in early.iter_mut().enumerate() {
+            *slot = if i < 250 {
+                10.0 + i as f32 * 0.01
+            } else if i < 400 {
+                2.0 + (i - 250) as f32 * 0.002
+            } else if i < 650 {
+                -10.0 - (i - 400) as f32 * 0.01
+            } else if i < 800 {
+                -2.0 - (i - 650) as f32 * 0.002
+            } else {
+                0.0
+            };
+        }
+        check_topk_exact(&ctx, &early, 1, 2048, 300, "early-exit-mid-bucket");
+    }
+
+    // 3. Special IEEE-754 bit patterns: ±NaN payloads (max 0x7fffffff/0xffffffff, signaling NaNs), ±Inf,
+    // true subnormals, and -0.0/+0.0.
+    let specials = [
+        f32::from_bits(0x7fff_ffff),
+        f32::from_bits(0xffff_ffff),
+        f32::from_bits(0x7fa0_0001),
+        f32::from_bits(0xffa0_0001),
+        f32::from_bits(0x7fc0_0123),
+        f32::from_bits(0xffc0_0456),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007f_ffff),
+        f32::from_bits(0x807f_ffff),
+        -0.0f32,
+        0.0f32,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+    ];
+    for &(d, k) in &[(1024usize, 300usize), (8400, 300), (8400, 512), (2200, 1500)] {
+        let mut data = vec![0.0f32; 2 * d];
+        for j in 0..d {
+            // Row 0: dense mix of all special values (including interleaved -0.0 and +0.0).
+            data[j] = specials[j % specials.len()];
+            // Row 1: all -0.0 / +0.0 alternating (exact tie on key 0x80000000, distinct sign bits!).
+            data[d + j] = if j % 2 == 0 { -0.0f32 } else { 0.0f32 };
+        }
+        check_topk_exact(&ctx, &data, 2, d, k, "specials");
+    }
+
+    // 4. All-max-NaN (okey == 0u or 0xffffffffu, testing TOPK_EMPTY sentinel non-collision).
+    check_topk_exact(&ctx, &vec![f32::from_bits(0x7fff_ffff); 8400], 1, 8400, 300, "all-pos-max-nan");
+    check_topk_exact(&ctx, &vec![f32::from_bits(0xffff_ffff); 8400], 1, 8400, 300, "all-neg-max-nan");
+
+    // 5. Strictly sorted and reverse-sorted inputs.
+    let asc: Vec<f32> = (0..8400).map(|i| i as f32 * 0.01 - 40.0).collect();
+    let desc: Vec<f32> = (0..8400).map(|i| (8400 - i) as f32 * 0.01 - 40.0).collect();
+    check_topk_exact(&ctx, &asc, 1, 8400, 300, "sorted-asc");
+    check_topk_exact(&ctx, &desc, 1, 8400, 300, "sorted-desc");
+    assert_registered(&ctx);
+}
+
+#[test]
+fn topk_large_forward_plans_capture_and_replay_bit_identically() {
+    use crate::ForwardPlans;
+    use folo_core::{Tensor, no_grad};
+
+    let Some((ctx, dev)) = super::alloc_private_dev() else { return };
+    let (_ng, mut rng) = (no_grad(), Rng::new(909));
+    // Test single-stage (2100), split-D (8400, k=300), k=1000 (10-bit radix), and k=1500 (global bitonic).
+    for (key, rows, d, k) in [
+        (1u64, 1usize, 2100usize, 300usize),
+        (2, 1, 8400, 300),
+        (3, 4, 8400, 512),
+        (4, 1, 8400, 1000),
+        (5, 1, 2200, 1500),
+    ] {
+        let plans = ForwardPlans::new();
+        let x1_cpu = Tensor::from_vec(rng.vec(rows * d, -5.0, 5.0), [rows, d]).unwrap();
+        let x2_cpu = Tensor::from_vec(rng.vec(rows * d, -5.0, 5.0), [rows, d]).unwrap();
+        let (x1, x2) = (on_dev(x1_cpu.clone(), dev), on_dev(x2_cpu.clone(), dev));
+        let ((cv1, ci1), (cv2, ci2)) = (x1_cpu.topk(k, true).unwrap(), x2_cpu.topk(k, true).unwrap());
+        let call = |x: &Tensor| -> folo_core::Result<Vec<Tensor>> {
+            let (v, i) = x.topk(k, true)?;
+            Ok(vec![v, i])
+        };
+        let to_bits =
+            |t: &Tensor| -> Vec<u32> { t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect() };
+        let (wv1, wi1) = (to_bits(&cv1), ci1.to_vec::<i64>().unwrap());
+        let (wv2, wi2) = (to_bits(&cv2), ci2.to_vec::<i64>().unwrap());
+
+        let held: Vec<_> = (0..4).map(|_| plans.run(&[key], &x1, &|_| {}, call).unwrap()).collect();
+        assert_eq!(plans.refusal(), None, "plan refused for [{rows},{d}] k={k}: {:?}", plans.refusal());
+        assert_eq!(plans.replays(), 2, "expected 2 replays for [{rows},{d}] k={k}");
+        for out in &held {
+            assert_eq!(to_bits(&out[0]), wv1);
+            assert_eq!(out[1].to_vec::<i64>().unwrap(), wi1);
+        }
+        let out2 = plans.run(&[key], &x2, &|_| {}, call).unwrap();
+        assert_eq!(plans.replays(), 3);
+        assert_eq!(to_bits(&out2[0]), wv2);
+        assert_eq!(out2[1].to_vec::<i64>().unwrap(), wi2);
+        // Verify every earlier replay output remains isolated and intact.
+        for out in &held {
+            assert_eq!(to_bits(&out[0]), wv1);
+            assert_eq!(out[1].to_vec::<i64>().unwrap(), wi1);
+        }
+    }
+    assert_registered(&ctx);
+}
