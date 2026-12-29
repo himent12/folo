@@ -110,8 +110,10 @@ fn save_paths(
     Ok(out)
 }
 
+type DecodedChunk = (Vec<Result<folo_data::Image, String>>, f64);
+
 /// Decodes a chunk of image paths in parallel (capped at 8 threads) while preserving input order.
-fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> (Vec<Result<folo_data::Image, String>>, f64) {
+fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> DecodedChunk {
     let t = Instant::now();
     let decode = |(p, _): &(PathBuf, PathBuf)| folo_data::read_image(p).map_err(|e| e.to_string());
     if chunk.len() <= 1 {
@@ -128,6 +130,50 @@ fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> (Vec<Result<folo_data::Image, S
         handles.into_iter().flat_map(|h| h.join().expect("image decode worker panicked")).collect()
     });
     (out, t.elapsed().as_secs_f64() * 1e3)
+}
+
+/// Visit chunks in order, overlapping at most one decode with batch-one GPU inference.
+fn for_each_chunk(
+    images: &[(PathBuf, PathBuf)],
+    batch_size: usize,
+    gpu: bool,
+    decode: impl Fn(&[(PathBuf, PathBuf)]) -> DecodedChunk + Sync,
+    mut visit: impl FnMut(usize, DecodedChunk) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let mut next = 0;
+    if gpu && batch_size == 1 && images.len() > 1 && !folo_data::guard::installed() {
+        std::thread::scope(|scope| -> Result<(), CliError> {
+            // A rendezvous keeps the worker from starting another read until we take this image.
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let decode = &decode;
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for image in images {
+                    // Never speculate on e.g. a FIFO named *.jpg: joining could block on a failed save.
+                    let path = &image.0;
+                    if !folo_data::is_image_path(path) || !path.is_file() {
+                        break;
+                    }
+                    if tx.send(decode(std::slice::from_ref(image))).is_err() {
+                        break;
+                    }
+                }
+            });
+            // Drop the receiver before the scope joins the worker, including on an early error.
+            if worker.is_ok() {
+                for decoded in rx {
+                    visit(next, decoded)?;
+                    next += 1;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    // Also handles a failed spawn or the suffix starting at a nonregular or unrecognized path.
+    for chunk in images[next..].chunks(batch_size) {
+        visit(next, decode(chunk))?;
+        next += chunk.len();
+    }
+    Ok(())
 }
 
 pub(super) fn run_images(
@@ -156,10 +202,9 @@ pub(super) fn run_images(
     let batch_size = args.batch as usize;
     let mut video_writer = VideoWriter::from_args(args);
 
-    for (chunk_idx, chunk) in images.chunks(batch_size).enumerate() {
-        let base_i = chunk_idx * batch_size;
-        let (decoded, chunk_decode_ms) = decode_chunk(chunk);
-        let mut ok_imgs = Vec::with_capacity(chunk.len());
+    let gpu = session.predictor.device().is_gpu();
+    for_each_chunk(&images, batch_size, gpu, decode_chunk, |base_i, (decoded, chunk_decode_ms)| {
+        let mut ok_imgs = Vec::with_capacity(decoded.len());
         // Keep decode errors in input order even though only successful images enter the batch.
         let slots = decoded.into_iter().map(|result| result.map(|img| ok_imgs.push(img))).collect::<Vec<_>>();
         let decode_ms = if ok_imgs.is_empty() { 0.0 } else { chunk_decode_ms / ok_imgs.len() as f64 };
@@ -204,7 +249,8 @@ pub(super) fn run_images(
             let summary = box_summary(&p, tracks.as_deref(), classes);
             out.human(image_line(&json::path(path), count, &summary, ti.total_ms));
         }
-    }
+        Ok(())
+    })?;
 
     let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
     let done = images.len() - failed;
@@ -295,6 +341,109 @@ mod tests {
             collect_images(&[dir.to_path_buf()]).unwrap(),
             expected.map(|p| (dir.join(p), p.to_path_buf()))
         );
+    }
+
+    #[test]
+    fn decode_ahead_stops_after_one_extra_image_on_consumer_error() {
+        let dir = TestDir::new("predict-drop");
+        let path = dir.join("frame.jpg");
+        std::fs::write(&path, b"bad jpeg").unwrap();
+        let images = vec![(path, PathBuf::new()); 4];
+        let (started, reads) = std::sync::mpsc::channel();
+        let err = for_each_chunk(
+            &images,
+            1,
+            true,
+            |chunk| {
+                started.send(()).unwrap();
+                decode_chunk(chunk)
+            },
+            |i, (decoded, _)| {
+                assert_eq!(i, 0);
+                assert!(decoded[0].is_err());
+                // The next decode can start before this callback returns, even after a corrupt image.
+                for _ in 0..2 {
+                    reads.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                }
+                Err(io_err("save failed"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "save failed");
+        assert!(reads.try_recv().is_err());
+    }
+
+    #[test]
+    fn decode_ahead_keeps_regular_files_and_errors_in_order() {
+        let dir = TestDir::new("predict-order");
+        let png = |width| {
+            let path = dir.join(format!("{width}.png"));
+            image::RgbImage::new(width, 1).save(&path).unwrap();
+            path
+        };
+        let bad = dir.join("bad.jpg");
+        std::fs::write(&bad, b"bad jpeg").unwrap();
+        let images = [png(3), png(1), bad, png(2)].map(|p| (p, PathBuf::new()));
+        let caller = std::thread::current().id();
+        let mut visits = Vec::new();
+        for_each_chunk(
+            &images,
+            1,
+            true,
+            |chunk| {
+                assert_ne!(std::thread::current().id(), caller);
+                decode_chunk(chunk)
+            },
+            |base, (decoded, _)| {
+                assert_eq!(decoded.len(), 1);
+                visits.push((base, decoded[0].as_ref().ok().map(|img| img.width)));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(visits, [(0, Some(3)), (1, Some(1)), (2, None), (3, Some(2))]);
+    }
+
+    #[test]
+    fn decode_ahead_resumes_on_the_caller_at_the_first_special_path() {
+        let dir = TestDir::new("predict-fallback");
+        let path = dir.join("frame.png");
+        image::RgbImage::new(2, 1).save(&path).unwrap();
+        let special = dir.join("special.jpg");
+        std::fs::create_dir(&special).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"not an image").unwrap();
+        let inputs = |middle| [path.clone(), middle, path.clone()].map(|p| (p, PathBuf::new()));
+        let images = inputs(special);
+        let explicit = inputs(notes);
+        let caller = std::thread::current().id();
+        for (gpu, batch, selected, expected) in [
+            (true, 1, &images[..], vec![(false, 1), (true, 1), (true, 1)]),
+            (true, 1, &explicit[..], vec![(false, 1), (true, 1), (true, 1)]),
+            (true, 1, &images[..1], vec![(true, 1)]),
+            (false, 1, &images[..], vec![(true, 1); 3]),
+            (true, 2, &images[..], vec![(true, 2), (true, 1)]),
+        ] {
+            let calls = std::sync::Mutex::new(Vec::new());
+            let mut results = Vec::new();
+            for_each_chunk(
+                selected,
+                batch,
+                gpu,
+                |chunk| {
+                    calls.lock().unwrap().push((std::thread::current().id() == caller, chunk.len()));
+                    decode_chunk(chunk)
+                },
+                |base, (decoded, _)| {
+                    assert_eq!(base, results.len());
+                    results.extend(decoded.iter().map(Result::is_ok));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(calls.into_inner().unwrap(), expected);
+            assert_eq!(results, [true, false, true][..selected.len()]);
+        }
     }
 
     #[test]

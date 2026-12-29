@@ -221,6 +221,18 @@ For repeatable results, keep the folder contents and links unchanged during the 
 selects the first, third and fifth images. `--save` preserves the subfolders under each source and
 checks for overwrites against inputs whose paths resolve, including images skipped by either flag.
 
+### Measuring folder throughput
+
+When more than one static image is selected on a GPU with `--batch 1` (the default), the CPU can decode
+the next image while the GPU processes the current one. At most one image is decoded ahead. Predictions,
+decode errors, tracking and saved copies follow input order. Single images, CPU runs, larger batches and
+live streams keep their existing decode schedules.
+
+For folder throughput, divide `images` by `seconds` in the final `--json` record. This interval includes
+the first prediction and any saves, and starts after model setup and file selection. Per-image
+`preprocess_ms` and `total_ms` include decode time even when it overlaps the previous prediction.
+As a result, the sum of `total_ms` across images can exceed elapsed time.
+
 ## Live streaming in `folo predict`
 
 `folo predict` supports both zero-dependency live inputs and `ffmpeg`-backed video / RTSP decoding and annotated video export:
