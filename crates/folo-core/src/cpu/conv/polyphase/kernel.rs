@@ -347,16 +347,16 @@ impl Grid {
                     [_mm256_add_ps(mid, _mm256_add_ps(p0, p1)), _mm256_add_ps(mid, _mm256_add_ps(p3, p4))]
                 });
                 for j in 0..2 {
-                    let mut finish = |col: usize| {
+                    let mut sum_col = |col: usize| {
                         let sides = _mm256_add_ps(pairs[j * 3][col], pairs[j * 3 + 1][col]);
                         let z = _mm256_add_ps(_mm256_add_ps(pairs[2][col], sides), bv);
                         // Test before SiLU. A finite input difference or partial
                         // product can overflow even with finite cached filters.
                         let bits = _mm256_and_si256(_mm256_castps_si256(z), exponent);
                         nonfinite = _mm256_or_si256(nonfinite, _mm256_cmpeq_epi32(bits, exponent));
-                        crate::cpu::elementwise::silu8(z)
+                        z
                     };
-                    let (a, b_v) = (finish(0), finish(1));
+                    let [a, b_v] = crate::cpu::elementwise::silu8_x2([sum_col(0), sum_col(1)]);
                     let (lo_v, hi_v) = (_mm256_unpacklo_ps(a, b_v), _mm256_unpackhi_ps(a, b_v));
                     let (first, second) = if tw.is_multiple_of(8) {
                         // Swap the middle two output pairs in each register.

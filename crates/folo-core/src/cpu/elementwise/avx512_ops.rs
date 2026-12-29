@@ -48,8 +48,21 @@ macro_rules! avx512_v {
     (mul $a:expr, $b:expr) => {
         _mm512_mul_ps($a, $b)
     };
+    (div $a:expr, $b:expr) => {
+        _mm512_div_ps($a, $b)
+    };
     (abs $a:expr) => {
         _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(0x7FFF_FFFF)))
+    };
+    (neg_abs $a:expr) => {
+        _mm512_castsi512_ps(_mm512_or_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(i32::MIN)))
+    };
+    (select_sign $pos:expr, $neg:expr, $x:expr) => {
+        _mm512_mask_blend_ps(
+            _mm512_cmpgt_epi32_mask(_mm512_setzero_si512(), _mm512_castps_si512($x)),
+            $pos,
+            $neg,
+        )
     };
     (sign $a:expr) => {
         _mm512_and_epi32(_mm512_castps_si512($a), _mm512_set1_epi32(i32::MIN))

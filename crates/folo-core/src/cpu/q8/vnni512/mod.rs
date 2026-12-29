@@ -220,21 +220,19 @@ pub(super) unsafe fn kernel_avx512vnni_zmm(
 /// [`super::silu::silu_q8`] on 2 independent 16-lane ZMM vectors (32 floats), bit-identical to scalar.
 #[target_feature(enable = "avx512f")]
 #[inline]
-pub(super) fn silu_q8_avx512_x2(x: [__m512; 2]) -> [__m512; 2] {
-    super::silu::impl_silu_x2!(
-        x,
+pub(super) fn silu_q8_avx512_x2([v0, v1]: [__m512; 2]) -> [__m512; 2] {
+    super::silu::impl_silu_n!(
+        [v0, v1],
         set1_ps = _mm512_set1_ps,
-        set1_epi32 = _mm512_set1_epi32,
         max_ps = _mm512_max_ps,
         mul_ps = _mm512_mul_ps,
         add_ps = _mm512_add_ps,
         sub_ps = _mm512_sub_ps,
         fmadd_ps = _mm512_fmadd_ps,
-        fnmadd_ps = _mm512_fnmadd_ps,
+        div_ps = _mm512_div_ps,
         castps_si = _mm512_castps_si512,
         castsi_ps = _mm512_castsi512_ps,
-        slli_epi32 = _mm512_slli_epi32,
-        sub_epi32 = _mm512_sub_epi32
+        slli_epi32 = _mm512_slli_epi32
     )
 }
 

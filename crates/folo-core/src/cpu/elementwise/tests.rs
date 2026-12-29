@@ -305,16 +305,27 @@ fn fast_exp_erf_and_silu_accuracy() {
         .for_each(|(&x, &y)| assert_eq!(silu_epilogue_scalar(x + 0.0).to_bits(), y.to_bits()));
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        for ch in tails.chunks(8) {
+        let mut x2_in = tails.clone();
+        x2_in.extend(special_f32());
+        for ch in x2_in.chunks(8) {
             let (mut v, mut got) = ([0f32; 8], [0f32; 8]);
             v[..ch.len()].copy_from_slice(ch);
             unsafe {
                 use std::arch::x86_64::*;
                 _mm256_storeu_ps(got.as_mut_ptr(), silu8(_mm256_loadu_ps(v.as_ptr())));
             }
-            v.iter()
-                .zip(&got)
-                .for_each(|(&x, &y)| assert_eq!(silu_epilogue_scalar(x).to_bits(), y.to_bits()));
+            v.iter().zip(&got).for_each(|(&x, &y)| assert_same_val(y, silu_epilogue_scalar(x), "silu8"));
+        }
+        for ch in x2_in.chunks(16) {
+            let (mut v, mut got) = ([0f32; 16], [0f32; 16]);
+            v[..ch.len()].copy_from_slice(ch);
+            unsafe {
+                use std::arch::x86_64::*;
+                let [y0, y1] = silu8_x2([_mm256_loadu_ps(v.as_ptr()), _mm256_loadu_ps(v.as_ptr().add(8))]);
+                _mm256_storeu_ps(got.as_mut_ptr(), y0);
+                _mm256_storeu_ps(got.as_mut_ptr().add(8), y1);
+            }
+            v.iter().zip(&got).for_each(|(&x, &y)| assert_same_val(y, silu_epilogue_scalar(x), "silu8_x2"));
         }
     }
     assert!(silu_epilogue_scalar(f32::NAN).is_nan());

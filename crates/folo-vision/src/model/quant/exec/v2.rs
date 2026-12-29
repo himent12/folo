@@ -13,9 +13,9 @@ use super::{GridOwner, Int8, Int8Plan, QAct, QActRepr, QActU8, run_walk_with};
 #[cfg(target_arch = "x86_64")]
 use crate::model::attn_simd;
 use crate::model::attn_simd::with_stack_or_heap;
-use crate::model::quant::cache::BoundaryGrids;
+use crate::model::quant::cache::{BoundaryGrids, PartKeyRef, load_qconv_view};
 use crate::model::quant::walk::{self, Exec};
-use crate::model::quant::{ConvView, int8_able_view, spd_stem_int8_able};
+use crate::model::quant::{ConvView, VERSION_V2, int8_able_view, spd_stem_int8_able};
 use crate::model::v2::mhc::{f32_spatial_means, scale_f32_tensor};
 use crate::model::v2::{BirkhoffNeckMix, FoloV2Model, FullPadGate, StemV2, WsQARepConv3x3};
 
@@ -158,6 +158,45 @@ impl<'a> Int8<'a> {
             && !is_f32
             && let Some((oh, ow)) = spd_stem_int8_able(conv, [n, c, h, w])
         {
+            let cfg = conv.conv.config();
+            if cfg.kernel == 1 && cfg.stride == 1 && cfg.padding == 0 {
+                let view = ConvView::from_cba(conv);
+                let pixel_bg = BoundaryGrids::pixel_12();
+                let allow_decouple = self.plan.cal.version >= VERSION_V2;
+                let step = self.conv_step.get();
+                self.conv_step.set(step + 1);
+                let pkey = [(&pixel_bg.grids, 0usize, 12usize)];
+                let uncached = if self.pool.borrow().conv_hit(step, view, &pkey, allow_decouple) {
+                    None
+                } else {
+                    let pk = [PartKeyRef {
+                        grids_arc: &pixel_bg.grids,
+                        grid_offset: 0,
+                        channels: 12,
+                        grids_hash: pixel_bg.hash,
+                        max_scale: pixel_bg.max_scale,
+                    }];
+                    let (qc, liveness) = load_qconv_view(view, &pk, allow_decouple)?;
+                    if let Some(live) = liveness {
+                        self.pool.borrow_mut().store_conv(step, view, &pkey, allow_decouple, live, qc);
+                        None
+                    } else {
+                        Some(qc)
+                    }
+                };
+                return self.run_pooled_u8(n, o, oh * ow, bg, |data, grids| {
+                    let pool = self.pool.borrow();
+                    let qc: &q8::QConv = uncached.as_deref().unwrap_or_else(|| pool.conv_at(step));
+                    if let Some((rgb0, _)) = self.rgb0_input {
+                        q8::stem_spd12_u8(rgb0, n, h, w, qc, QOut::U8PerChannel { data, grids });
+                    } else {
+                        x.with_f32_slice(|v| {
+                            q8::stem_spd12_f32(v, n, h, w, qc, QOut::U8PerChannel { data, grids });
+                        })?;
+                    }
+                    Ok([n, o, oh, ow])
+                });
+            }
             let mut spd_buf = self.pool.borrow_mut().take_buf(n, 12, (h / 2) * (w / 2));
             if let Some((rgb0, _)) = self.rgb0_input {
                 q8::pack_rgb0_to_spd12_c4(rgb0, n, h, w, &mut spd_buf);

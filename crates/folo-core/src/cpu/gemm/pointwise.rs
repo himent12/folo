@@ -6,7 +6,7 @@ use std::arch::x86_64::*;
 use super::blocked::{tile_geometry, with_aligned_scratch};
 use super::{BiasAct, KC, MIN_SPLIT_K, MR, NR, PAR_FLOPS, b_panel_stride, gemm_flops};
 use crate::UnaryOp;
-use crate::cpu::elementwise::{SendPtr, silu8};
+use crate::cpu::elementwise::{SendPtr, silu8_x2};
 use crate::cpu::{has_avx2_fma, run_par};
 
 /// Keep short or partial panels, split-K products and AVX-512 pairs on the general path.
@@ -169,8 +169,7 @@ unsafe fn panel<const SILU: bool>(
                     x = _mm256_add_ps(x, bv);
                     y = _mm256_add_ps(y, bv);
                     if SILU {
-                        x = silu8(x);
-                        y = silu8(y);
+                        [x, y] = silu8_x2([x, y]);
                     }
                 }
                 _mm256_storeu_ps(dst, x);

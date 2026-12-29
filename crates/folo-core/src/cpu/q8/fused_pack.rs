@@ -12,8 +12,8 @@
 use std::arch::x86_64::*;
 
 use super::fused_epi::{
-    AlignedTile, AlignedTileF32, BMode, GroupEpi, MultiPartTask, Scratch256, SinglePartTask,
-    accum_part_f32_256, dispatch_vecs, load_and_dp_256, store_tile_4x3,
+    AlignedTileF32, BMode, GroupEpi, MultiPartTask, Scratch256, SinglePartTask, accum_part_f32_256,
+    dispatch_vecs, load_and_dp_256, store_tile_4x3,
 };
 use super::kernel::{MR, NR};
 
@@ -161,12 +161,11 @@ macro_rules! define_packed_1x1_isa {
 
             #[target_feature(enable = $feat)]
             #[inline]
-            unsafe fn k_loop_packed<const VECS: usize>(
+            unsafe fn k_loop_packed_regs<const VECS: usize>(
                 ks: usize,
                 a: *const i32,
                 b_panel: *const u32,
-                acc: &mut AlignedTile,
-            ) {
+            ) -> [[__m256i; 3]; 4] {
                 let z = _mm256_setzero_si256();
                 let mut c = [[z; 3]; 4];
                 macro_rules! step {
@@ -195,8 +194,8 @@ macro_rules! define_packed_1x1_isa {
                         ap = ap.wrapping_add(MR);
                         p += 1;
                     }
-                    store_tile_4x3!(_mm256_store_si256, __m256i, VECS, acc.0.as_mut_ptr(), c);
                 }
+                c
             }
 
             macro_rules! drive_packed {
@@ -261,13 +260,8 @@ macro_rules! define_packed_1x1_isa {
                 macro_rules! run_single_tile {
                     ($v:literal, $_g:expr, $grp:expr, $bptr:expr, $col:expr, $cols:expr) => {{
                         let (ge, a_panel) = $grp;
-                        k_loop_packed::<$v>(ks, *a_panel, $bptr, &mut sc.acc);
-                        ge.emit_contig::<SILU, HAS_RES, OUT_U8, $v, false>(
-                            std::ptr::null(),
-                            &mut sc,
-                            $col,
-                            $cols,
-                        );
+                        let c = k_loop_packed_regs::<$v>(ks, *a_panel, $bptr);
+                        ge.emit_contig_regs::<SILU, HAS_RES, OUT_U8, $v>(c, &mut sc, $col, $cols);
                     }};
                 }
                 // SAFETY: caller validated all buffer bounds, disjoint task ranges, and `should_pack_1x1(t)`.
@@ -294,12 +288,12 @@ macro_rules! define_packed_1x1_isa {
                     ($v:literal, $g:expr, $ge:expr, $bptr:expr, $col:expr, $cols:expr) => {{
                         let (bptr, mut p_off) = ($bptr, 0usize);
                         for (pi, part) in t.parts.iter().enumerate() {
-                            k_loop_packed::<$v>(
+                            let c = k_loop_packed_regs::<$v>(
                                 part.ks,
                                 part.a.as_ptr().add($g * part.ks * MR),
                                 bptr.add(p_off * NR),
-                                &mut sc.acc,
                             );
+                            store_tile_4x3!(_mm256_store_si256, __m256i, $v, sc.acc.0.as_mut_ptr(), c);
                             p_off += part.ks;
                             accum_part_f32_256::<$v>(&sc.acc, part, $g, pi, &mut tile_f32);
                         }

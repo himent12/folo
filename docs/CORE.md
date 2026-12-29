@@ -144,9 +144,9 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
 - Bias and activation run as an epilogue on each finished output (`Tensor::conv2d_act`, used by fused `ConvBnAct`
   blocks and by eval-mode blocks under `no_grad`): bias plus identity, SiLU, ReLU, LeakyReLU, or Hardswish on the
   micro-kernel's accumulators before they are stored, other activations as a pass over each finished block. SiLU there
-  is a division-free, bit-exact scalar, 8-lane AVX2+FMA (`silu8`), and 16-lane AVX-512F (`silu16`) `x · sigmoid(x)`
-  (Cody-Waite reduction, balanced Estrin-tree degree-5 minimax `exp(r)`, and bit-hack seed + 4-FMA
-  factored Householder-6 reciprocal, zero `vdivps`/`vroundps`) with relative error below
+  is a bit-exact scalar, 8-lane / paired 16-lane AVX2+FMA (`silu8`, `silu8_x2`), and 16-lane AVX-512F (`silu16`)
+  `x · sigmoid(x)` (sign-bit `neg_abs`, Cody-Waite reduction, Horner degree-5 minimax `exp(r)`, sign-bit numerator
+  selection, and exact IEEE-754 hardware division overlapped with Horner FMAs) with relative error below
   `cpu::SILU_MAX_REL_ERR` (5e-7, tested). An even offset of 190 in the rounding constant
   `1.5·2^23 + 190` preserves ties to even and puts the exponent of `2^(n + 63)` directly in the low
   bits. The final multiplication by `2^-63` handles subnormal results without a second variable exponent.
@@ -878,33 +878,33 @@ these kernels:
   256-bit AVX-VNNI `vpdpbusd` (u8 × s8, 4 products per lane, no saturation) when the CPU has `avxvnni` (and AVX2,
   FMA), 256-bit AVX-512 VNNI VL (`avx512vnni` + `avx512vl`), exact AVX2 `vpmaddwd`, Wasm SIMD128 (pre-split `i16`
   weights and a fused `NR = 12` register-resident driver skipping `image_rows` on `1×1`), else portable scalar
-  code with the same sums. For a full 4 × 24 AVX-VNNI step, `fused_epi.rs` uses all 16 YMM registers.
+  code with the same sums. For a full 4 × 24 AVX-VNNI step, `fused_epi/` uses all 16 YMM registers.
   Three hold the input pixels, twelve hold the sums, and one broadcasts each of the four packed weights in turn.
   The inline assembly requests VEX encoding so it works on AVX-VNNI CPUs without AVX-512.
   The AVX2 path broadcasts each packed weight once and uses arithmetic shifts to sign-extend the even and odd
   bytes into separate pairs of 16-bit weights for `vpmaddwd`.
-  On x86-64 with AVX2 + FMA, `fused.rs` + `fused_epi.rs` + `fused_pack.rs` (256-bit) and `vnni512/` (512-bit) execute each task's
+  On x86-64 with AVX2 + FMA, `fused.rs` + `fused_epi/` (`mod.rs`, `avx2.rs`) + `fused_pack.rs` (256-bit) and `vnni512/` (512-bit) execute each task's
   L1-blocked `(c_tile, g, chunk)` tile loop and zero-spill epilogue inside a single `#[target_feature]` function
   (zero per-tile `vzeroupper`, zero indirect calls, 4× K-unrolled branch-free VNNI loops, direct strided and L1-resident
   B-panel packed single- and decoupled multi-part `1×1` K-loops that skip `image_rows` completely, hoisted flat-plane `wq == ow` loops with `VECS ∈ {1, 2, 3}`
   or `ZVECS ∈ {1, 2, 3}` tail specialization and direct stores on exact 8/16/32-pixel tails, and contiguous slice
-  copies for non-contiguous cross-row chunks). Single-part `3×3, pad = 1` convs at stride 2 (except huge-weight / small-input shapes better served by channel-first splitting) and stride 1 run through `fused_3x3/` (dispatching 512-bit ZMM rows to `vnni512/strip_3x3.rs`) via a small-spatial (`oh <= 24`) shared-strip path or a single rayon pass over L1-resident rotating row strips (`RB ∈ {1..=4}` within a `48 KiB` L1D budget, horizontally chunked by `col_step <= 96` for `ow > 128` to keep `RB ∈ {2..=4}` L1-hot on wide `down2`/`stage2` layers, reusing per-thread TLS scratch, avoiding global padded buffers and a second barrier), passing `i32` accumulators directly in YMM registers to the epilogue on the 256-bit strip path (eliminating the `AlignedTile` stack store/reload; the 512-bit ZMM strip stages accumulators in `AlignedTile512`), with compile-time `VECS ∈ {1, 2, 3}` (8/16/24-pixel) or `ZVECS ∈ {1, 2, 3}` (16/32/48-pixel) tail-chunk K-loops and direct stores on exact 8/16/32-pixel tails (matching YOLO/FOLO widths `40, 80, 160, 320` without wasting full-tile work on row tails). Remaining non-pointwise convs read a padded, phase-split copy of each image's rows (`rows.rs`: `image_rows`, padding
+  copies for non-contiguous cross-row chunks). Single-part `3×3, pad = 1` convs at stride 2 (except huge-weight / small-input shapes better served by channel-first splitting) and stride 1 run through `fused_3x3/` (dispatching 512-bit ZMM rows to `vnni512/strip_3x3.rs`) via a small-spatial (`oh <= 24`) shared-strip path or a single rayon pass over L1-resident rotating row strips (`RB ∈ {1..=4}` within a `48 KiB` L1D budget, horizontally chunked by `col_step <= 96` for `ow > 128` to keep `RB ∈ {2..=4}` L1-hot on wide `down2`/`stage2` layers, reusing per-thread TLS scratch, avoiding global padded buffers and a second barrier), passing `i32` accumulators directly in YMM registers to the epilogue when `!SILU && !HAS_RES` and staging cleanly through aligned tile scratch into out-of-line (`#[inline(never)]`) row-wise (`silu_q8_avx2_x3`) or split-pair (`silu_q8_avx2_x2`) SiLU epilogues so LLVM never spills K-loop accumulators across the transcendental step (the 512-bit ZMM strip stages accumulators in `AlignedTile512`), with compile-time `VECS ∈ {1, 2, 3}` (8/16/24-pixel) or `ZVECS ∈ {1, 2, 3}` (16/32/48-pixel) tail-chunk K-loops and direct stores on exact 8/16/32-pixel tails (matching YOLO/FOLO widths `40, 80, 160, 320` without wasting full-tile work on row tails). Remaining non-pointwise convs read a padded, phase-split copy of each image's rows (`rows.rs`: `image_rows`, padding
   with the zero point, parallelised across channel groups and row bands for few-group high-resolution layers, and rounding each channel group's phase block up to a 64-byte / 16-`u32` multiple to reduce
   cache-line false sharing across parallel `fill` workers) so each output pixel's taps are contiguous columns. The epilogue (`(acc − corr) · scale + bias` as one
   FMA, SiLU, the residual as one FMA, requantise) is the same `f32` operations in the scalar, AVX2, and 512-bit AVX-512 code, so
   results are bit-identical across kernels and thread counts; the AVX2 form runs on any CPU with AVX2 and FMA
   (`FOLO_Q8_SCALAR=1` turns off all vector paths, `FOLO_Q8_NO_VNNI=1` drops to AVX2, and `FOLO_Q8_NO_AVX512=1` drops
-  from 512-bit ZMM to 256-bit YMM). Its SiLU (`q8::silu_q8`) is a division-free, bit-exact scalar, AVX2, and AVX-512
+  from 512-bit ZMM to 256-bit YMM). Its SiLU (`q8::silu_q8`) is a bit-exact scalar, AVX2, AVX-512, and Wasm SIMD128
   `x / (1 + e^{−x})` using base-2 range reduction (clamping `x >= −85.0` so `−x·log₂(e) < 124` without an extra upper clamp, `1.5·2^23 + 127` magic rounding, single-shift `2^n`), a
-  degree-5 Estrin-form minimax `2^f` polynomial evaluated in register-spill-free 2-vector pairs (`silu_q8_avx2_x2` / `silu_q8_avx512_x2`), and a bit-hack seed + 4-FMA factored Householder-6 reciprocal (`< 2.5e-7` hybrid
+  degree-5 Horner minimax `2^f` polynomial (`fmadd(p, 2^n, 1.0)`) evaluated across 2- or 3-vector batches (`silu_q8_avx2_x2`, `silu_q8_avx2_x3`, `silu_q8_avx512_x2`), and exact IEEE-754 hardware division `x / d` (`< 1.3e-7` hybrid
   error on `[-85, 85]`); the specialised epilogue writes contiguous 24- or 48-pixel tiles directly to the C4 output
-  (for both 1×1 and within-row `k×k` chunks), packing four channels' codes with saturating `packs` / `packus` and
+  (for both 1×1 and within-row `k×k` chunks), packing four channels' codes with pre-packed 128-bit zero-point broadcasts (`z01`/`z23`), saturating `packs` / `packus`, and
   one in-lane byte shuffle. Work is split into (image, pixel block, channel block) tasks: capped at `3 · threads`, none
   under `2¹⁸` multiply-adds (keeping an `8×` serial floor at `threads >= 16` vs `2×` below so tiny layers do not pay wide-pool wakeup latency, while `plan_3x3_strip` scales channel splitting up to `threads / total_rbs` clamped to `4..=16` so small-height layers saturate 28+ threads without redundant `fill_row` passes on taller layers), with a heuristic that rounds multi-task pixel blocks to even chunk counts (192-byte / 3-cache-line multiples on contiguous planes) to reduce output-plane false sharing. An image whose
   input fits in 384 KiB (a core's L2) is split by channel blocks first, so tasks write whole output planes; pixel
   blocks of a few 24-column chunks would share cache lines with their neighbours on every plane. Bigger inputs
   are split by pixel blocks first, so each task reads its own part once. `q8::stem_u8` runs 3-channel `u8` `[R, G, B, 0]`
-  stems directly in L1-resident rotating row strips with AVX2 even/odd de-interleaving and a fused per-row x86-64 tile pass (with `VECS ∈ {1, 2, 3}` / `ZVECS ∈ {1, 2, 3}` tail specialization); `q8::stem_spd12_u8` fuses `SPD(2×2)` packing and the 12-channel `1×1` stem conv row-by-row inside a 4 KiB L1 strip (eliminating the 1.2 MB intermediate `spd_buf` round-trip), and `q8::pack_f32_to_spd12_c4` vectorises planar `f32` RGB to SPD12 C4 packing with AVX2.
+  stems directly in L1-resident rotating row strips with AVX2 even/odd de-interleaving and a fused per-row x86-64 tile pass (with `VECS ∈ {1, 2, 3}` / `ZVECS ∈ {1, 2, 3}` tail specialization); `q8::stem_spd12_u8` and `q8::stem_spd12_f32` fuse `SPD(2×2)` packing (from `[R, G, B, 0]` `u8` words or planar NCHW `f32` RGB) and the 12-channel `1×1` stem conv row-by-row inside a 4 KiB L1 strip (eliminating the 1.2 MB intermediate `spd_buf` round-trip), and `q8::pack_f32_to_spd12_c4` vectorises planar `f32` RGB to SPD12 C4 packing with AVX2.
 - **Others.** 2× unrolled AVX2-vectorised `quantize` / `dequantize` (16 pixels / full 64-byte cache line per iteration, 4 channels per C4 word) between `f32` NCHW and C4
   codes, separable AVX2 max pooling on codes (`max` of bytes; exact since the grid is monotonic, reusing a thread-local
   scratch buffer for small serial planes below `MIN_POOLED`, a single pooled `ScratchWords` for larger serial planes,

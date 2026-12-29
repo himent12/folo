@@ -172,3 +172,97 @@ fn boundary_step_increments_once_on_attend_and_hyper_fallback() {
     let _ = exec.hyper_attend_and_scene_q(&h_ctx, &av, [1, 32, 4, 4], "hyper.pin", false).unwrap();
     assert_eq!(exec.boundary_step.get(), 2);
 }
+
+/// Fused `stem_v2_impl` (`q8::stem_spd12_f32` and `q8::stem_spd12_u8`) must match the unpacked
+/// `pack_*_to_spd12_c4` + `q8::conv` path bit-for-bit, share the `ScratchPool` step-cache slot across `f32`
+/// and `rgb0_u8` calls, invalidate immediately on in-place weight or bias mutation, and fall back cleanly
+/// when a `spd: true` stem is not `1×1 s1 p0`.
+#[test]
+fn stem_v2_fused_spd12_matches_pack_plus_conv_and_invalidates_on_mutation() {
+    use crate::model::blocks::Fuse;
+    use crate::model::v2::StemV2;
+
+    let mut rng = Rng::seed(0x57E2_1201);
+    let (n, h, w, o) = (2usize, 10usize, 50usize, 16usize);
+    let (oh, ow) = (h / 2, w / 2);
+    let mut stem = StemV2::new(3, o, true, &mut Init::new(&mut rng));
+    stem.fuse_().unwrap();
+
+    let ch_ranges: Vec<[f32; 2]> = (0..o).map(|i| [-1.5 - 0.05 * i as f32, 3.0 + 0.08 * i as f32]).collect();
+    let plan = test_plan(
+        BTreeMap::from([("stem".into(), [-2.0, 4.5])]),
+        BTreeMap::from([("stem".into(), ch_ranges)]),
+    );
+    let pool = Rc::new(RefCell::new(ScratchPool::default()));
+
+    let x_f32 = Tensor::rand_uniform([n, 3, h, w], -0.05, 1.05, &mut rng);
+    let mut x_rgb0 = vec![0u32; n * h * w];
+    x_f32.with_f32_slice(|v| q8::pack_f32_to_rgb0_u8(v, n, h, w, &mut x_rgb0)).unwrap();
+
+    let run_stem = |rgb0: Option<&[u32]>| -> Vec<u32> {
+        let mut exec = test_exec(&plan, &pool);
+        exec.rgb0_input = rgb0.map(|buf| (buf, [n, h, w]));
+        let act = exec.stem_v2_impl("stem", &stem, &x_f32).unwrap();
+        assert_eq!(exec.conv_step.get(), 1);
+        match act.repr {
+            QActRepr::U8(u) => {
+                assert_eq!(u.m.dims, [n, o, oh, ow]);
+                pool.borrow().slice(u.buf.slot())[..n * (o / 4) * oh * ow].to_vec()
+            }
+            QActRepr::F32(_) => panic!("expected int8 U8 output from fused SPD12 stem"),
+        }
+    };
+
+    // Bit-exact match between f32 fused path, rgb0_u8 fused path, and pack_f32_to_spd12_c4 + q8::conv.
+    let got_f32 = run_stem(None);
+    let got_u8 = run_stem(Some(&x_rgb0));
+    assert_eq!(got_f32, got_u8, "stem_spd12_f32 and stem_spd12_u8 must produce identical C4 codes");
+
+    let mut spd = vec![0u32; n * 3 * oh * ow + q8::SLACK];
+    x_f32.with_f32_slice(|v| q8::pack_f32_to_spd12_c4(v, n, h, w, &mut spd[..n * 3 * oh * ow])).unwrap();
+    let pixel_bg = BoundaryGrids::pixel_12();
+    let (qc, _) = crate::model::quant::cache::load_qconv_view(
+        ConvView::from_cba(&stem.conv),
+        &[crate::model::quant::cache::PartKeyRef {
+            grids_arc: &pixel_bg.grids,
+            grid_offset: 0,
+            channels: 12,
+            grids_hash: pixel_bg.hash,
+            max_scale: pixel_bg.max_scale,
+        }],
+        true,
+    )
+    .unwrap();
+    let out_bg = test_exec(&plan, &pool).boundary_for("stem", o).unwrap().0;
+    let mut ref_u8 = q8::alloc(n, o, oh * ow);
+    q8::conv(
+        &[q8::C4 { data: &spd, offset: 0, img_stride: 3 * oh * ow, c: 12, zero: 0 }],
+        n,
+        oh,
+        ow,
+        &qc,
+        None,
+        QOut::U8PerChannel { data: &mut ref_u8, grids: &out_bg.as_ref().grids },
+    );
+    assert_eq!(got_f32, ref_u8[..n * (o / 4) * oh * ow], "fused SPD12 stem must match pack + conv bit-exact");
+    q8::recycle(ref_u8);
+
+    // Step-cache invalidation on in-place weight and bias mutation.
+    stem.conv.conv.weight.copy_from(&Tensor::full([o, 12, 1, 1], 0.0)).unwrap();
+    let after_w = run_stem(None);
+    assert_ne!(after_w, got_f32, "weight mutation must invalidate cached SPD12 stem");
+    assert_eq!(after_w, run_stem(Some(&x_rgb0)));
+    if let Some(bias) = &stem.conv.conv.bias {
+        bias.copy_from(&Tensor::full([o], 1.75)).unwrap();
+        let after_b = run_stem(None);
+        assert_ne!(after_b, after_w, "bias mutation must invalidate cached SPD12 stem");
+        assert_eq!(after_b, run_stem(Some(&x_rgb0)));
+    }
+
+    // Non-1x1 SPD stem must fall back cleanly to the unpacked path without panicking.
+    let mut k3_stem = StemV2 { conv: fused_conv(&mut rng, 12, o, 3, 1), spd: true };
+    k3_stem.fuse_().unwrap();
+    let mut exec = test_exec(&plan, &pool);
+    let act = exec.stem_v2_impl("stem", &k3_stem, &x_f32).unwrap();
+    assert_eq!(act.dims(), [n, o, oh, ow]);
+}

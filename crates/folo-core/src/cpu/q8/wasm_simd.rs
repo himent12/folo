@@ -10,7 +10,7 @@ use super::Grid;
 use super::conv::{GroupGrid, OutPtr, QConv};
 use super::kernel::{Epi, MR, NR, Out, Tile, TileF32, split_w_i8};
 use super::rows::Rows;
-use super::silu::{C0, C1, C2, C3, C4, C5, MAGIC_EXP, NEG_LOG2_E, RECIP_MAGIC};
+use super::silu::{C1, C2, C3, C4, C5, MAGIC_EXP, NEG_LOG2_E};
 
 /// Columns (output pixels) per fused Wasm SIMD128 tile: `3 × v128` (`12` `i32` lanes = 12 C4 pixels).
 pub(super) const WASM_NR: usize = 12;
@@ -212,7 +212,7 @@ pub(super) fn quantize_row_wasm(row: &[f32], dst: &mut [i8]) -> f32 {
     s
 }
 
-/// Division-free 4-lane Wasm SIMD128 [`super::silu::silu_q8`], bit-exact with scalar `silu_q8` on `wasm32`.
+/// 4-lane Wasm SIMD128 [`super::silu::silu_q8`], bit-exact with scalar `silu_q8` on `wasm32`.
 /// Note `f32x4_pmax(b, a)` matches `maxps(a, b)` on every IEEE-754 value including `NaN` and `±0.0`.
 #[inline(always)]
 pub(super) fn silu_q8_wasm4(x: v128) -> v128 {
@@ -225,17 +225,13 @@ pub(super) fn silu_q8_wasm4(x: v128) -> v128 {
     let u = f32x4_pmax(f32x4_splat(-124.0), f32x4_mul(x, f32x4_splat(NEG_LOG2_E)));
     let z = f32x4_add(u, magic);
     let f = f32x4_sub(u, f32x4_sub(z, magic));
-    let f2 = f32x4_mul(f, f);
-    let (p01, p23, p45) = (
-        fm!(f32x4_splat(C1), f, f32x4_splat(C0)),
-        fm!(f32x4_splat(C3), f, f32x4_splat(C2)),
-        fm!(f32x4_splat(C5), f, f32x4_splat(C4)),
-    );
-    let d = f32x4_add(one, f32x4_mul(fm!(fm!(p45, f2, p23), f2, p01), i32x4_shl(z, 23)));
-    let r0 = i32x4_sub(i32x4_splat(RECIP_MAGIC as i32), d);
-    let e0 = fm!(f32x4_neg(d), r0, one);
-    let (u2, e2) = (fm!(r0, e0, r0), f32x4_mul(e0, e0));
-    f32x4_mul(x, fm!(u2, fm!(e2, e2, e2), u2))
+    let p = fm!(f32x4_splat(C5), f, f32x4_splat(C4));
+    let p = fm!(p, f, f32x4_splat(C3));
+    let p = fm!(p, f, f32x4_splat(C2));
+    let p = fm!(p, f, f32x4_splat(C1));
+    let p = fm!(p, f, one);
+    let d = fm!(p, i32x4_shl(z, 23), one);
+    f32x4_div(x, d)
 }
 
 /// Wasm SIMD128 [`super::kernel::accumulate_part_f32`], 4 columns per `f32x4`, bit-exact with scalar on `wasm32`.

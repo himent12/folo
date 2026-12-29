@@ -6,12 +6,14 @@
 
 use std::arch::x86_64::*;
 
+mod avx2;
+pub(super) use avx2::{accum_part_f32_256, apply_epi_256_raw, apply_epi_256_regs};
+
 use super::conv::GroupGrid;
 use super::fused_3x3::Conv3x3Params;
 use super::kernel::{
     Epi, MR, NR, Out, Tile, TileF32, uses_avx_vnni, uses_avx2, uses_avx512_vnni, uses_avx512_vnni_zmm,
 };
-use super::silu::silu_q8_avx2_x2;
 pub(super) use super::{dispatch_epi8, walk_noncontiguous};
 
 /// Maximum number of concatenated input parts handled by [`BMode::Pointwise1x1Parts`] with zero heap
@@ -311,12 +313,22 @@ pub(super) struct GroupEpi {
     pub bias: [f32; MR],
     pub inv: [f32; MR],
     pub zero: [i32; MR],
+    pub z01: [u64; 2],
+    pub z23: [u64; 2],
     pub rs: [f32; MR],
     pub rz: [i32; MR],
     pub res_plane: *const u32,
     pub q_plane: *mut u32,
     pub f_base: *mut f32,
     pub ohw: usize,
+}
+
+#[inline(always)]
+fn pack_zpair(z0: i32, z1: i32) -> [u64; 2] {
+    [
+        (z0 as u16 as u64).wrapping_mul(0x0001_0001_0001_0001),
+        (z1 as u16 as u64).wrapping_mul(0x0001_0001_0001_0001),
+    ]
 }
 
 impl GroupEpi {
@@ -338,6 +350,8 @@ impl GroupEpi {
                 bias: bias[4 * g..4 * g + 4].try_into().unwrap(),
                 inv,
                 zero,
+                z01: pack_zpair(zero[0], zero[1]),
+                z23: pack_zpair(zero[2], zero[3]),
                 rs,
                 rz,
                 ohw,
@@ -463,6 +477,8 @@ impl GroupEpi {
             bias: *epi.bias,
             inv,
             zero,
+            z01: pack_zpair(zero[0], zero[1]),
+            z23: pack_zpair(zero[2], zero[3]),
             rs,
             rz,
             res_plane: std::ptr::null(),
@@ -551,8 +567,10 @@ impl GroupEpi {
         }
     }
 
-    /// Emit a contiguous `cols`-column tile (`1 <= cols <= VECS * 8`) directly from register-resident
-    /// `i32` accumulators `c` into output planes, skipping the `AlignedTile` stack store/reload round-trip.
+    /// Emit a contiguous `cols`-column tile (`1 <= cols <= VECS * 8`) from register-resident `i32`
+    /// accumulators `c` into output planes. Keeps `c` in registers for `!SILU && !HAS_RES` (zero stack
+    /// round-trip) and stages through 32-byte aligned `sc.acc` when `SILU || HAS_RES` so LLVM never spills
+    /// all 12 accumulators and `GroupEpi` broadcasts across the transcendental epilogue.
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     pub(super) unsafe fn emit_contig_regs<
@@ -569,6 +587,15 @@ impl GroupEpi {
     ) {
         // SAFETY: caller guarantees `off + cols` is inside planes and `VECS <= 3`.
         unsafe {
+            if SILU || HAS_RES {
+                store_tile_4x3!(_mm256_store_si256, __m256i, VECS, sc.acc.0.as_mut_ptr(), c);
+                return self.emit_contig::<SILU, HAS_RES, OUT_U8, VECS, false>(
+                    std::ptr::null(),
+                    sc,
+                    off,
+                    cols,
+                );
+            }
             self.emit_contig_w::<HAS_RES, OUT_U8, NR>(
                 (&mut sc.qw, &mut sc.fv),
                 off,
@@ -669,193 +696,6 @@ impl GroupEpi {
                     }
                 },
             );
-        }
-    }
-}
-
-/// Split-pair 8-lane epilogue step for channel pair `(0, 1)` (`HI = false`) or `(2, 3)` (`HI = true`), keeping
-/// peak live YMMs <= 13 across `silu_q8_avx2_x2`.
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn finish_pair_256<const SILU: bool, const HAS_RES: bool, const OUT_U8: bool, const HI: bool>(
-    mut y: [__m256; 2],
-    ge: &GroupEpi,
-    (res_ptr, q_dst, f_dst, f_stride): (*const u32, *mut u32, *mut f32, usize),
-    p01_prev: __m256i,
-) -> __m256i {
-    let (r0, r1) = if HI { (2, 3) } else { (0, 1) };
-    if SILU {
-        y = silu_q8_avx2_x2(y);
-    }
-    // SAFETY: caller guarantees `res_ptr`/`q_dst`/`f_dst` valid for 8 lanes when enabled.
-    unsafe {
-        if HAS_RES {
-            let (mask_ff, w) = (_mm256_set1_epi32(0xFF), _mm256_loadu_si256(res_ptr as *const __m256i));
-            let b = if HI {
-                [_mm256_and_si256(_mm256_srli_epi32::<16>(w), mask_ff), _mm256_srli_epi32::<24>(w)]
-            } else {
-                [_mm256_and_si256(w, mask_ff), _mm256_and_si256(_mm256_srli_epi32::<8>(w), mask_ff)]
-            };
-            for (i, r) in [r0, r1].into_iter().enumerate() {
-                y[i] = _mm256_fmadd_ps(
-                    _mm256_set1_ps(ge.rs[r]),
-                    _mm256_cvtepi32_ps(_mm256_sub_epi32(b[i], _mm256_set1_epi32(ge.rz[r]))),
-                    y[i],
-                );
-            }
-        }
-        if OUT_U8 {
-            let (lo, hi) = (_mm256_set1_ps(-512.0), _mm256_set1_ps(512.0));
-            let q = |v: __m256, r: usize| {
-                _mm256_cvtps_epi32(_mm256_min_ps(
-                    _mm256_max_ps(_mm256_mul_ps(v, _mm256_set1_ps(ge.inv[r])), lo),
-                    hi,
-                ))
-            };
-            let (z0, z1) = (ge.zero[r0] as i16, ge.zero[r1] as i16);
-            let z = _mm256_setr_epi16(z0, z0, z0, z0, z1, z1, z1, z1, z0, z0, z0, z0, z1, z1, z1, z1);
-            let p = _mm256_adds_epi16(_mm256_packs_epi32(q(y[0], r0), q(y[1], r1)), z);
-            if HI {
-                let transpose = _mm256_setr_epi8(
-                    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10,
-                    14, 3, 7, 11, 15,
-                );
-                _mm256_storeu_si256(
-                    q_dst as *mut __m256i,
-                    _mm256_shuffle_epi8(_mm256_packus_epi16(p01_prev, p), transpose),
-                );
-            }
-            p
-        } else {
-            _mm256_storeu_ps(f_dst.add(r0 * f_stride), y[0]);
-            _mm256_storeu_ps(f_dst.add(r1 * f_stride), y[1]);
-            _mm256_setzero_si256()
-        }
-    }
-}
-
-macro_rules! apply_epi_256_loop {
-    ($silu:expr, $has_res:expr, $out_u8:expr, $vecs:expr, $ge:expr, $dst:expr, |$r:ident, $k:ident| $row:expr) => {{
-        let (res_ptr, q_dst, f_dst, f_stride) = $dst;
-        let z0 = _mm256_setzero_si256();
-        macro_rules! eval_row {
-            ($rr:expr, $kk:expr) => {{
-                let ($r, $k) = ($rr, $kk);
-                $row
-            }};
-        }
-        for k in 0..$vecs {
-            let off = 8 * k;
-            let dst = (
-                if $has_res { res_ptr.add(off) } else { std::ptr::null() },
-                if $out_u8 { q_dst.add(off) } else { std::ptr::null_mut() },
-                if !$out_u8 { f_dst.add(off) } else { std::ptr::null_mut() },
-                f_stride,
-            );
-            let p01 = finish_pair_256::<$silu, $has_res, $out_u8, false>(
-                [eval_row!(0, k), eval_row!(1, k)],
-                $ge,
-                dst,
-                z0,
-            );
-            finish_pair_256::<$silu, $has_res, $out_u8, true>(
-                [eval_row!(2, k), eval_row!(3, k)],
-                $ge,
-                dst,
-                p01,
-            );
-        }
-    }};
-}
-
-/// Apply the split-pair AVX2+FMA epilogue directly from register-resident `i32` accumulators
-/// `c: [[__m256i; 3]; 4]`, eliminating the `AlignedTile` stack store/reload round-trip.
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-pub(super) unsafe fn apply_epi_256_regs<
-    const SILU: bool,
-    const HAS_RES: bool,
-    const OUT_U8: bool,
-    const VECS: usize,
->(
-    c: [[__m256i; 3]; 4],
-    ge: &GroupEpi,
-    dst: (*const u32, *mut u32, *mut f32, usize),
-) {
-    // SAFETY: forwarded from caller.
-    unsafe {
-        apply_epi_256_loop!(SILU, HAS_RES, OUT_U8, VECS, ge, dst, |r, k| {
-            _mm256_fmadd_ps(
-                _mm256_cvtepi32_ps(_mm256_sub_epi32(c[r][k], _mm256_set1_epi32(ge.corr[r]))),
-                _mm256_set1_ps(ge.scale[r]),
-                _mm256_set1_ps(ge.bias[r]),
-            )
-        });
-    }
-}
-
-/// Apply the split-pair zero-spill AVX2+FMA epilogue over `VECS` 8-pixel chunks from either an `i32` tile
-/// (`FROM_F32 = false`) or a pre-accumulated `f32` tile (`FROM_F32 = true`), aligned or unaligned.
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-pub(super) unsafe fn apply_epi_256_raw<
-    const SILU: bool,
-    const HAS_RES: bool,
-    const OUT_U8: bool,
-    const VECS: usize,
-    const FROM_F32: bool,
-    const ALIGNED: bool,
->(
-    acc_ptr: *const i32,
-    tile_ptr: *const f32,
-    ge: &GroupEpi,
-    dst: (*const u32, *mut u32, *mut f32, usize),
-) {
-    // SAFETY: caller guarantees `acc_ptr`/`tile_ptr` valid for `MR * NR` elements and `VECS <= 3`.
-    unsafe {
-        apply_epi_256_loop!(SILU, HAS_RES, OUT_U8, VECS, ge, dst, |r, k| {
-            let off = 8 * k;
-            if FROM_F32 {
-                let p = tile_ptr.add(r * NR + off);
-                let v = if ALIGNED { _mm256_load_ps(p) } else { _mm256_loadu_ps(p) };
-                _mm256_add_ps(v, _mm256_set1_ps(ge.bias[r]))
-            } else {
-                let p = acc_ptr.add(r * NR + off) as *const __m256i;
-                let v = if ALIGNED { _mm256_load_si256(p) } else { _mm256_loadu_si256(p) };
-                _mm256_fmadd_ps(
-                    _mm256_cvtepi32_ps(_mm256_sub_epi32(v, _mm256_set1_epi32(ge.corr[r]))),
-                    _mm256_set1_ps(ge.scale[r]),
-                    _mm256_set1_ps(ge.bias[r]),
-                )
-            }
-        });
-    }
-}
-
-/// Fold one part's finished 32-byte-aligned `i32` tile into `tile_f32` (`pi == 0` overwrites; `pi > 0` FMAs).
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-pub(super) unsafe fn accum_part_f32_256<const VECS: usize>(
-    acc: &AlignedTile,
-    part: &PartSlice<'_>,
-    g: usize,
-    pi: usize,
-    tile_f32: &mut AlignedTileF32,
-) {
-    let zf = _mm256_setzero_ps();
-    // SAFETY: `acc.0` and `tile_f32.0` are 32-byte aligned `[MR][NR]` arrays; `VECS <= 3`.
-    unsafe {
-        for r in 0..MR {
-            let (vc, vs) = (_mm256_set1_epi32(part.corr[4 * g + r]), _mm256_set1_ps(part.scale[4 * g + r]));
-            for k in 0..VECS {
-                let off = 8 * k;
-                let a_v = _mm256_load_si256(acc.0[r].as_ptr().add(off) as *const __m256i);
-                let cur = if pi == 0 { zf } else { _mm256_load_ps(tile_f32.0[r].as_ptr().add(off)) };
-                _mm256_store_ps(
-                    tile_f32.0[r].as_mut_ptr().add(off),
-                    _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(a_v, vc)), vs, cur),
-                );
-            }
         }
     }
 }

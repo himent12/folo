@@ -526,6 +526,17 @@ fn conv_matches_integer_reference_across_threads_and_tails() {
     for (n, h, w, c, o, s, f) in f3x3 {
         check_case(&mut rng, case(n, (h, w), &[c], o, (3, s, 1), f, 0, s1), "fused-3x3");
     }
+    crate::cpu::test_support::with_poison_uninit(|| {
+        for (h, w, k, s, p, f) in [
+            (4, 24, 1, 1, 0, SU),
+            (4, 25, 1, 1, 0, SRU),
+            (4, 24, 1, 1, 0, F_SILU),
+            (4, 24, 1, 1, 0, F_U8),
+            (6, 25, 3, 1, 1, SU),
+        ] {
+            check_case(&mut rng, case(1, (h, w), &[16], 12, (k, s, p), f, 0, s1), "poison-epi");
+        }
+    });
 }
 
 #[test]
@@ -569,28 +580,50 @@ fn silu_q8_scalar_avx2_and_avx512_agree() {
         xs.extend([v, -v]);
     }
     xs.extend([f32::MAX, f32::MIN, f32::from_bits(0x7fc0_1234)]);
-    xs.resize(xs.len().next_multiple_of(32), 0.37);
+    xs.resize(xs.len().next_multiple_of(96), 0.37);
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         #[target_feature(enable = "avx2,fma")]
-        unsafe fn eval_avx2(sc: &[f32; 32]) -> ([f32; 32], [f32; 32]) {
+        unsafe fn eval_avx2(sc: &[f32; 32]) -> ([f32; 32], [f32; 32], [f32; 32]) {
             use std::arch::x86_64::*;
-            let (mut d1, mut d4) = ([0f32; 32], [0f32; 32]);
+            let (mut d1, mut d2, mut d4) = ([0f32; 32], [0f32; 32], [0f32; 32]);
             unsafe {
                 let x = [0, 8, 16, 24].map(|o| _mm256_loadu_ps(sc.as_ptr().add(o)));
+                let [a0, a1] = super::silu::silu_q8_avx2_x2([x[0], x[1]]);
+                let [a2, a3] = super::silu::silu_q8_avx2_x2([x[2], x[3]]);
                 let y = super::silu::silu_q8_avx2_x4(x);
-                for i in 0..4 {
+                for (i, v2) in [a0, a1, a2, a3].into_iter().enumerate() {
                     _mm256_storeu_ps(d1.as_mut_ptr().add(8 * i), super::kernel::silu_q8_avx2(x[i]));
+                    _mm256_storeu_ps(d2.as_mut_ptr().add(8 * i), v2);
                     _mm256_storeu_ps(d4.as_mut_ptr().add(8 * i), y[i]);
                 }
             }
-            (d1, d4)
+            (d1, d2, d4)
+        }
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn eval_avx2_x3(sc: &[f32; 24]) -> [f32; 24] {
+            use std::arch::x86_64::*;
+            let mut d3 = [0f32; 24];
+            unsafe {
+                let x = [0, 8, 16].map(|o| _mm256_loadu_ps(sc.as_ptr().add(o)));
+                for (i, v) in super::silu::silu_q8_avx2_x3(x).into_iter().enumerate() {
+                    _mm256_storeu_ps(d3.as_mut_ptr().add(8 * i), v);
+                }
+            }
+            d3
         }
         for chunk in xs.as_chunks::<32>().0 {
-            let (g1, g4) = unsafe { eval_avx2(chunk) };
-            for ((&x, &y1), &y4) in chunk.iter().zip(&g1).zip(&g4) {
+            let (g1, g2, g4) = unsafe { eval_avx2(chunk) };
+            for (((&x, &y1), &y2), &y4) in chunk.iter().zip(&g1).zip(&g2).zip(&g4) {
                 let want = silu_q8(x);
                 assert_same_val(y1, want, "silu_q8_avx2");
+                assert_same_val(y2, want, "silu_q8_avx2_x2");
                 assert_same_val(y4, want, "silu_q8_avx2_x4");
+            }
+        }
+        for chunk in xs.as_chunks::<24>().0 {
+            let g3 = unsafe { eval_avx2_x3(chunk) };
+            for (&x, &y3) in chunk.iter().zip(&g3) {
+                assert_same_val(y3, silu_q8(x), "silu_q8_avx2_x3");
             }
         }
     }

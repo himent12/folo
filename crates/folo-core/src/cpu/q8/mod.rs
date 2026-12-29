@@ -7,12 +7,13 @@
 //! buffer an activation lives in has [`SLACK`] words after its last plane: the kernel reads whole 24-column
 //! tiles and drops the columns past a plane.
 //!
-//! - `silu.rs`: bit-exact division-free Estrin degree-5 fast SiLU (`silu_q8`, scalar and AVX2).
+//! - `silu.rs`: bit-exact Horner degree-5 + IEEE-division fast SiLU (`silu_q8`, scalar, AVX2, AVX-512, Wasm).
 //! - `kernel.rs`: the 4 × 24 micro-kernel (VNNI, AVX-512 VNNI VL, AVX2, and portable), L1 `TileF32` part
 //!   accumulator, and per-channel epilogue (dequantise, bias, SiLU, residual, requantise), the same bits on all paths.
-//! - `fused.rs` + `fused_epi.rs` + `fused_pack.rs`: fused x86-64 L1-blocked tile-block drivers, L1-resident
-//!   B-panel packing with 4× K-unrolled aligned 256-bit `1×1` microkernels, and zero-spill split-pair epilogues
-//!   with direct `f32` writes for `conv`, `conv_per_channel`, and `stem_u8`.
+//! - `fused.rs` + `fused_epi/` (`mod.rs`, `avx2.rs`) + `fused_pack.rs`: fused x86-64 L1-blocked tile-block drivers,
+//!   L1-resident B-panel packing with 4× K-unrolled aligned 256-bit `1×1` microkernels, register-resident non-SiLU
+//!   epilogues, and out-of-line row-wise `silu_q8_avx2_x3` / split-pair `silu_q8_avx2_x2` SiLU epilogues with
+//!   direct `f32` writes for `conv`, `conv_per_channel`, and `stem_u8`.
 //! - `fused_3x3/` (`mod.rs`, `kernels.rs`): single-barrier L1-hot rotating row-strip x86-64 driver for single-part
 //!   `3×3, pad = 1` convs at stride 1 and stride 2, with multi-row weight reuse (`RB ∈ {1..=4}`) and shared-strip
 //!   small-spatial `s=1`.
@@ -56,7 +57,9 @@ pub use quant::quantize_weights;
 pub use silu::silu_q8;
 #[doc(hidden)]
 pub use stem::pack_rgb0_to_spd12_c4;
-pub use stem::{PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, pack_f32_to_spd12_c4, stem_spd12_u8, stem_u8};
+pub use stem::{
+    PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, pack_f32_to_spd12_c4, stem_spd12_f32, stem_spd12_u8, stem_u8,
+};
 
 /// Monomorphize an 8-way `(SILU, HAS_RES, OUT_U8)` dispatch onto a const-generic function.
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
