@@ -137,6 +137,30 @@ fn default_backends() -> wgpu::Backends {
     wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12 | wgpu::Backends::BROWSER_WEBGPU
 }
 
+// wgpu 30 enumerates Vulkan before DX12 on Windows. DX12 enumeration creates a D3D12
+// device per adapter to query its capabilities. A discrete Vulkan GPU already beats
+// every DX12 adapter at high performance, including a discrete one (see adapter_score).
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+async fn windows_adapters<A, F: Future<Output = Vec<A>>>(
+    options: &GpuOptions,
+    mut enumerate: impl FnMut(wgpu::Backends) -> F,
+    device_type: impl Fn(&A) -> wgpu::DeviceType,
+) -> Vec<A> {
+    use wgpu::Backends;
+    if options.adapter.is_some()
+        || options.backends.is_some()
+        || options.power_preference != wgpu::PowerPreference::HighPerformance
+    {
+        return enumerate(Backends::all()).await;
+    }
+    let mut adapters = enumerate(Backends::VULKAN).await;
+    if !adapters.iter().any(|a| device_type(a) == wgpu::DeviceType::DiscreteGpu) {
+        // Keep the full enumeration's indices and tie order without probing Vulkan twice.
+        adapters.extend(enumerate(Backends::all() - Backends::VULKAN).await);
+    }
+    adapters
+}
+
 fn adapter_score(a: &wgpu::Adapter, power: wgpu::PowerPreference) -> (u32, u32) {
     let info = a.get_info();
     let ty = match (info.device_type, power) {
@@ -232,6 +256,11 @@ impl GpuContext {
     /// Non-blocking [`GpuContext::with_options`].
     pub async fn with_options_async(options: &GpuOptions) -> Result<Self> {
         let inst = instance(options.backends.unwrap_or_else(default_backends));
+        #[cfg(windows)]
+        let adapters =
+            windows_adapters(options, |mask| inst.enumerate_adapters(mask), |a| a.get_info().device_type)
+                .await;
+        #[cfg(not(windows))]
         let adapters = inst.enumerate_adapters(wgpu::Backends::all()).await;
         let (index, adapter) = if adapters.is_empty() {
             if options.adapter.is_some() {
@@ -477,6 +506,51 @@ impl GpuContext {
 #[cfg(test)]
 mod tests {
     use super::AdapterSummary;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn windows_selection_only_stops_at_an_unbeatable_vulkan_adapter() {
+        use super::{GpuOptions, windows_adapters};
+        use wgpu::Backends as B;
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+
+        let probe = |options: &GpuOptions, devices: &[(B, wgpu::DeviceType)]| {
+            let mut calls = Vec::new();
+            let adapters = pollster::block_on(windows_adapters(
+                options,
+                |mask| {
+                    calls.push(mask);
+                    std::future::ready(devices.iter().copied().filter(|(b, _)| mask.contains(*b)).collect())
+                },
+                |a: &(B, wgpu::DeviceType)| a.1,
+            ));
+            (adapters, calls)
+        };
+        let default = GpuOptions::default();
+        let devices = [
+            (B::VULKAN, IntegratedGpu),
+            (B::VULKAN, DiscreteGpu),
+            (B::VULKAN, DiscreteGpu),
+            (B::DX12, DiscreteGpu),
+        ];
+        assert_eq!(probe(&default, &devices), (devices[..3].to_vec(), vec![B::VULKAN]));
+
+        let fallback =
+            [(B::VULKAN, IntegratedGpu), (B::VULKAN, VirtualGpu), (B::VULKAN, Cpu), (B::DX12, DiscreteGpu)];
+        for i in 0..=fallback.len() {
+            let (adapters, calls) = probe(&default, &fallback[i..]);
+            assert_eq!(adapters, &fallback[i..]);
+            assert_eq!(calls, [B::VULKAN, B::all() - B::VULKAN]);
+        }
+        for options in [
+            GpuOptions { adapter: Some("3".into()), ..default.clone() },
+            GpuOptions { adapter: Some("name".into()), ..default.clone() },
+            GpuOptions { backends: Some(B::DX12), ..default.clone() },
+            GpuOptions { power_preference: wgpu::PowerPreference::LowPower, ..default },
+        ] {
+            assert_eq!(probe(&options, &devices), (devices.to_vec(), vec![B::all()]));
+        }
+    }
 
     #[test]
     fn an_adapter_line_names_its_memory_when_known() {
