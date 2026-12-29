@@ -168,8 +168,16 @@ impl Out {
 
     /// Write and flush a record, allowing streaming producers to notice a closed reader.
     pub(crate) fn try_record<T: Serialize>(&self, value: &T) -> std::io::Result<()> {
+        if !self.json {
+            return Ok(());
+        }
+        self.try_record_value(serde_json::to_value(value)?)
+    }
+
+    /// Clean and emit an owned JSON record in place, including large arrays of predictions.
+    pub(crate) fn try_record_value(&self, mut value: Value) -> std::io::Result<()> {
         if self.json {
-            let value = folo_api::json::to_value(value)?;
+            folo_api::json::clean_floats(&mut value);
             let mut stdout = std::io::stdout().lock();
             serde_json::to_writer(&mut stdout, &value)?;
             writeln!(stdout)?;
