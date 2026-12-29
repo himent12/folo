@@ -2613,15 +2613,27 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
   `(Device, src_len, dst_len)` for GPU `ForwardPlans`) for any other square or rectangular resolution (`480×480`,
   `384×640`, etc.).
 - **Windowed + Global Pre-LN Transformer blocks (`backbone.block0..11.*`):** each block applies `F32` Pre-LN
-  (`norm1`, `LayerNorm(eps = 1e-6)`), fused `qkv: Linear(dim → 3·dim)` + multi-head `Tensor::flash_attn_with` in
-  `active_attn_dtype` (`F16` Tensor Cores under AMP or `F16` inference with online `F32` softmax/LSE, `F32` otherwise) +
+  (`norm1`, `LayerNorm(eps = 1e-6)`), fused `qkv: Linear(dim → 3·dim)` + multi-head self-attention in
+  `active_attn_dtype` (`F16` Tensor Cores under AMP or `F16` inference with `F32` softmax, `F32` otherwise) +
   `proj: Linear(dim → dim)` + `F32` LayerScale (`ls1`, init `1e-2`), followed by `norm2` → `fc1: Linear(dim → 4·dim)` →
   `GELU` → `fc2: Linear(4·dim → dim)` + `F32` LayerScale (`ls2`), with a final `backbone.norm` (`LayerNorm(dim, eps = 1e-6)`).
-  Global blocks `{2, 5, 8, 11}` attend across all spatial tokens (plus optional `backbone.register_tokens` `[1, 4, dim]`).
-  Non-global blocks use `resolve_window_grid(gh, gw, window_size)` to partition into exact non-overlapping windows
-  (`10×10` at `640×640` and `480×480`, `8×10` at `384×640`, falling back to global attention if no divisor in
-  `⌈ws/2⌉..=ws` exists — avoiding softmax padding artifacts). When `register_tokens > 0`, register tokens are prepended
-  to every window and their attended outputs averaged across windows before the next block.
+  Global blocks `{2, 5, 8, 11}` attend across all spatial tokens (plus optional `backbone.register_tokens` `[1, 4, dim]`)
+  using `Tensor::flash_attn_with`.
+  Non-global blocks use `resolve_window_grid(gh, gw, window_size)` (`vit_backbone/window.rs`):
+  - When `window_size == 0` or `gh <= ws && gw <= ws`, attention runs globally via `Tensor::flash_attn_with` with zero padding.
+  - When `gh % wh == 0 && gw % ww == 0` (e.g. `480×480`, `640×640`, `800×800` at `ws = 10`), non-global blocks take the
+    exact zero-padding, zero-mask `Tensor::flash_attn_with` fast path.
+  - On all non-divisible square and rectangular grids (e.g. `512..768` multi-scale training sizes, `384×640`, `416×640`),
+    non-global blocks run **ViTDet padded windowed attention** with constant `(ws.min(gh), ws.min(gw))` windows: post-`qkv`
+    spatial tokens are right/bottom zero-padded to `(ph, pw)`, partitioned into `(ph/wh) × (pw/ww)` windows, attended via
+    explicit scaled dot-product attention (`matmul_scaled_as(..., F32)` + bounded-LRU-cached additive key-padding mask
+    with `0.0` on valid register/spatial keys and `-1e9` on padded spatial keys — guaranteed `>= 1` valid spatial token
+    per window so `F32` softmax never sees an all-masked row, with cache capacity `64` registered in `extra_plan_tensors`
+    for GPU `ForwardPlans` replay), and unpartitioned/sliced back to `(gh, gw)` before `proj` so padded positions contribute
+    zero output and zero gradient. `auto_batch` (`footprint.rs` / `auto_batch/mod.rs`) accounts for the padded window tokens
+    and per-window attention buffers on non-divisible resolutions — including checking the largest padded resolution below a
+    window-divisible `multi_scale` upper bound. When `register_tokens > 0`, register tokens are prepended to every window
+    and their attended outputs averaged across windows before the next block.
 - **Spatial Tuning Adapter (STA, `backbone.sta_*`):** a compact 3-stage Conv+BN+SiLU stem (`sta_stem` s2 → `sta_s4` P2 →
   `sta_s8` P3 → `sta_s16` P4) extracts crisp local edge/small-object features. `sta_p2_proj` (`1×1` Conv+BN+SiLU) projects
   `sta_s4` to `P2`. ViT taps from blocks `{5, 8, 11}` (`block 11` passes through `backbone.norm`) are reshaped to NCHW

@@ -8,13 +8,18 @@
 //! high-resolution spatial detail with ViT taps `{5, 8, 11}` into the exact `[P2, P3, P4, P5, g_scene]`
 //! pyramid expected by [`super::NeckV2`].
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{
     Activation, Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, LayerNorm, Linear, Module, ModuleList,
     Result, TensorKind,
 };
+
+mod window;
+
+use window::{WindowMaskCache, WindowPlan, cached_window_mask, new_window_mask_cache, promote_lru};
+pub use window::{build_window_attn_mask, resolve_window_grid};
 
 use super::{active_attn_dtype, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init, impl_fuse};
@@ -160,29 +165,6 @@ impl VitBackboneSpec {
     }
 }
 
-/// Choose exact non-overlapping `(wh, ww)` window dimensions dividing `(gh, gw)` with zero padding bias.
-///
-/// Uses `(ws, ws)` whenever `gh % ws == 0 && gw % ws == 0` (e.g. `40×40 -> 4×4` windows of `10×10` at
-/// 640 px, `30×30 -> 3×3` windows of `10×10` at 480 px). For other multiples of 32 (e.g. `384×640` ->
-/// `24×40`), selects the largest divisor of each axis in `ceil(ws/2)..=ws` (`8×10` windows), or falls
-/// back cleanly to global attention `(gh, gw)` when no clean divisor exists.
-pub fn resolve_window_grid(gh: usize, gw: usize, ws: usize) -> (usize, usize) {
-    if ws == 0 || (gh <= ws && gw <= ws) {
-        return (gh, gw);
-    }
-    let pick = |g: usize| -> Option<usize> {
-        if g <= ws {
-            return Some(g);
-        }
-        let lo = ws.div_ceil(2).max(1);
-        (lo..=ws).rev().find(|&d| g.is_multiple_of(d))
-    };
-    match (pick(gh), pick(gw)) {
-        (Some(wh), Some(ww)) => (wh, ww),
-        _ => (gh, gw),
-    }
-}
-
 /// Build a row-major `[dst_len, src_len]` 1-D bilinear interpolation matrix matching PyTorch
 /// `F.interpolate(..., mode="bilinear", align_corners=False)`.
 pub fn build_bilinear_matrix_1d(src_len: usize, dst_len: usize) -> Vec<f32> {
@@ -216,16 +198,9 @@ fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
     })?)
 }
 
-fn promote_lru(cache: &mut Vec<InterpCacheEntry>, key: InterpCacheKey) -> Option<Tensor> {
-    let pos = cache.iter().rposition(|(k, _)| *k == key)?;
-    let entry = cache.remove(pos);
-    let existing = entry.1.clone();
-    cache.push(entry);
-    Some(existing)
-}
-
-/// DINOv2-compatible Pre-LN Transformer block with windowed or global FlashAttention, GELU MLP,
-/// and `F32` LayerScale residuals (`ls1`, `ls2`).
+/// DINOv2-compatible Pre-LN Transformer block with global/divisible FlashAttention or ViTDet padded
+/// masked windowed attention (`F32` softmax with finite `-1e9` key-padding mask), GELU MLP, and
+/// `F32` LayerScale residuals (`ls1`, `ls2`).
 ///
 /// Tensor / child names: `norm1`, `qkv`, `proj`, `ls1`, `norm2`, `fc1`, `fc2`, `ls2`.
 pub struct VitBlock {
@@ -251,6 +226,8 @@ pub struct VitBlock {
     pub heads: usize,
     /// Spatial window size (`0` = global attention).
     pub window_size: usize,
+    /// Shared bounded LRU cache of `[1, num_win, 1, seq_w]` `F32` padded window masks.
+    window_mask_cache: WindowMaskCache,
 }
 
 impl VitBlock {
@@ -262,7 +239,7 @@ impl VitBlock {
         window_size: usize,
         init_ctx: &mut Init,
     ) -> Result<Self> {
-        Self::build(dim, heads, mlp_ratio, window_size, &mut init_ctx.layers())
+        Self::build(dim, heads, mlp_ratio, window_size, new_window_mask_cache(), &mut init_ctx.layers())
     }
 
     pub(super) fn build(
@@ -270,6 +247,7 @@ impl VitBlock {
         heads: usize,
         mlp_ratio: usize,
         window_size: usize,
+        window_mask_cache: WindowMaskCache,
         init_ctx: &mut LayerInit,
     ) -> Result<Self> {
         if dim == 0 || heads == 0 || !dim.is_multiple_of(heads) || mlp_ratio == 0 {
@@ -290,6 +268,7 @@ impl VitBlock {
             dim,
             heads,
             window_size,
+            window_mask_cache,
         })
     }
 
@@ -316,6 +295,7 @@ impl VitBlock {
             dim: self.dim,
             heads: self.heads,
             window_size: self.window_size,
+            window_mask_cache: Arc::clone(&self.window_mask_cache),
         }
     }
 
@@ -344,6 +324,37 @@ impl VitBlock {
         };
         let (q, k, v) = (head_view(0)?, head_view(c)?, head_view(2 * c)?);
         Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true)?.reshape([batch, seq, c])
+    }
+
+    fn run_masked_attn(
+        &self,
+        qkv: &Tensor,
+        b: usize,
+        num_win: usize,
+        seq: usize,
+        scale: f32,
+        mask: &Tensor,
+    ) -> folo_core::Result<Tensor> {
+        let (c, h, hd) = (self.dim, self.heads, self.head_dim());
+        let batch = b * num_win;
+        let attn_dt = qkv.dtype();
+        let head_view = |off: usize| -> folo_core::Result<Tensor> {
+            qkv.narrow(2, off, c)?.reshape([batch, seq, h, hd])?.transpose(1, 2)
+        };
+        let q = head_view(0)?;
+        let k_t = head_view(c)?.transpose(2, 3)?;
+        let v = head_view(2 * c)?;
+        let scores = q
+            .matmul_scaled_as(&k_t, scale, DType::F32)?
+            .reshape([b, num_win, h * seq, seq])?
+            .add(mask)?
+            .reshape([batch, h, seq, seq])?;
+        let probs = scores.softmax(3)?;
+        let mm_dt = if folo_core::backend::computes_f16(qkv.device()) { attn_dt } else { DType::F32 };
+        let probs_mm = to_dtype_if_needed(probs, mm_dt)?;
+        let v_mm = to_dtype_if_needed(v, mm_dt)?;
+        let out = probs_mm.matmul(&v_mm)?.transpose(1, 2)?.contiguous()?.reshape([batch, seq, c])?;
+        to_dtype_if_needed(out, attn_dt)
     }
 
     /// Forward pass on `F32` tokens `[B, num_reg + gh * gw, dim]`, returning `F32` tokens of the same shape.
@@ -382,14 +393,20 @@ impl VitBlock {
         };
 
         let qkv = to_dtype_if_needed(lin(&self.qkv, &layer_norm_f32(&self.norm1, x)?)?, attn_dt)?;
-        let (wh, ww) = resolve_window_grid(gh, gw, self.window_size);
-        let (nw_h, nw_w) = (gh / wh, gw / ww);
+        let wp = WindowPlan::resolve(gh, gw, self.window_size);
+        let pad_mask = wp
+            .is_padded()
+            .then(|| {
+                cached_window_mask(&self.window_mask_cache, qkv.device(), gh, gw, self.window_size, num_reg)
+            })
+            .transpose()?;
         let attn = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-            if nw_h == 1 && nw_w == 1 {
+            if wp.is_global() {
                 return self.run_flash_attn(&qkv, b, total_n, scale);
             }
-            let num_win = nw_h * nw_w;
-            let win_tok = wh * ww;
+            let (wh, ww, nw_h, nw_w) = (wp.wh, wp.ww, wp.nw_h, wp.nw_w);
+            let num_win = wp.num_windows();
+            let win_tok = wp.win_tokens();
             let c3 = 3 * c;
             let partition = |sp: &Tensor| -> folo_core::Result<Tensor> {
                 sp.reshape([b * nw_h, wh, nw_w, ww * c3])?.transpose(1, 2)?.contiguous()?.reshape([
@@ -399,23 +416,45 @@ impl VitBlock {
                 ])
             };
             let unpartition = |w_sp: &Tensor| -> folo_core::Result<Tensor> {
-                w_sp.reshape([b * nw_h, nw_w, wh, ww * c])?
-                    .transpose(1, 2)?
-                    .contiguous()?
-                    .reshape([b, sp_n, c])
+                let grid = w_sp.reshape([b * nw_h, nw_w, wh, ww * c])?.transpose(1, 2)?.contiguous()?;
+                if wp.is_padded() {
+                    grid.reshape([b, wp.ph, wp.pw, c])?
+                        .narrow(1, 0, gh)?
+                        .narrow(2, 0, gw)?
+                        .contiguous()?
+                        .reshape([b, sp_n, c])
+                } else {
+                    grid.reshape([b, sp_n, c])
+                }
+            };
+            let run_win_attn = |qkv_w: &Tensor, seq_w: usize| -> folo_core::Result<Tensor> {
+                if let Some(mask) = pad_mask.as_ref() {
+                    self.run_masked_attn(qkv_w, b, num_win, seq_w, scale, mask)
+                } else {
+                    self.run_flash_attn(qkv_w, b * num_win, seq_w, scale)
+                }
+            };
+            let prepare_sp = |sp: &Tensor| -> folo_core::Result<Tensor> {
+                if wp.is_padded() {
+                    let padded =
+                        sp.reshape([b, gh, gw, c3])?.pad(&[(0, wp.pad_h), (0, wp.pad_w), (0, 0)], 0.0)?;
+                    partition(&padded)
+                } else {
+                    partition(sp)
+                }
             };
             if num_reg == 0 {
-                let qkv_w = partition(&qkv)?;
-                let out_w = self.run_flash_attn(&qkv_w, b * num_win, win_tok, scale)?;
+                let qkv_w = prepare_sp(&qkv)?;
+                let out_w = run_win_attn(&qkv_w, win_tok)?;
                 unpartition(&out_w)
             } else {
                 let qkv_reg = qkv.narrow(1, 0, num_reg)?;
                 let qkv_sp = qkv.narrow(1, num_reg, sp_n)?;
                 let qkv_reg_w =
                     qkv_reg.unsqueeze(1)?.repeat(&[1, num_win, 1, 1])?.reshape([b * num_win, num_reg, c3])?;
-                let qkv_sp_w = partition(&qkv_sp)?;
+                let qkv_sp_w = prepare_sp(&qkv_sp)?;
                 let qkv_w = Tensor::cat(&[&qkv_reg_w, &qkv_sp_w], 1)?;
-                let out_w = self.run_flash_attn(&qkv_w, b * num_win, num_reg + win_tok, scale)?;
+                let out_w = run_win_attn(&qkv_w, num_reg + win_tok)?;
                 let out_reg =
                     out_w.narrow(1, 0, num_reg)?.reshape([b, num_win, num_reg, c])?.mean(1, false)?;
                 let out_sp = unpartition(&out_w.narrow(1, num_reg, win_tok)?)?;
@@ -530,10 +569,18 @@ impl VitStaBackbone {
         let pos_embed = i.randn([1, spec.base_grid * spec.base_grid, dim], 0.02).requires_grad_();
         let register_tokens = (spec.num_register_tokens > 0)
             .then(|| i.randn([1, spec.num_register_tokens, dim], 0.02).requires_grad_());
+        let window_mask_cache = new_window_mask_cache();
         let mut blocks = Vec::with_capacity(spec.depth);
         for idx in 0..spec.depth {
             let ws = if spec.is_global_layer(idx) { 0 } else { spec.window_size };
-            blocks.push(VitBlock::build(dim, spec.heads, spec.mlp_ratio, ws, i)?);
+            blocks.push(VitBlock::build(
+                dim,
+                spec.heads,
+                spec.mlp_ratio,
+                ws,
+                Arc::clone(&window_mask_cache),
+                i,
+            )?);
         }
         let [cs4, cs8, cs16] = spec.sta_channels;
         Ok(Self {
@@ -581,7 +628,7 @@ impl VitStaBackbone {
             return Ok(if is_mru {
                 mat
             } else {
-                promote_lru(&mut self.interp_cache.write().expect("interp_cache poisoned"), key)
+                promote_lru(&mut self.interp_cache.write().expect("interp_cache poisoned"), &key)
                     .unwrap_or(mat)
             });
         }
@@ -591,7 +638,7 @@ impl VitStaBackbone {
                 .to_device(dev)?
         };
         let mut cache = self.interp_cache.write().expect("interp_cache poisoned");
-        if let Some(existing) = promote_lru(&mut cache, key) {
+        if let Some(existing) = promote_lru(&mut cache, &key) {
             return Ok(existing);
         }
         if cache.len() >= INTERP_CACHE_CAPACITY {
@@ -601,7 +648,8 @@ impl VitStaBackbone {
         Ok(mat)
     }
 
-    /// Pre-populate and collect cached bilinear interpolation tensors for GPU [`folo_gpu::ForwardPlans`].
+    /// Pre-populate and collect cached bilinear interpolation & padded window mask tensors for GPU
+    /// [`folo_gpu::ForwardPlans`].
     pub(crate) fn extra_plan_tensors(&self, dev: Device, h: usize, w: usize) -> Result<Vec<Tensor>> {
         let (gh, gw, base) = (h / self.spec.patch_size, w / self.spec.patch_size, self.spec.base_grid);
         let mut out = Vec::new();
@@ -610,6 +658,18 @@ impl VitStaBackbone {
         }
         if gw != base && gw != gh {
             out.push(self.cached_interp_1d(dev, base, gw)?);
+        }
+        let num_reg = self.register_tokens.as_ref().map_or(0, |r| r.dims()[1]);
+        let mut seen = Vec::new();
+        for blk in self.blocks.items() {
+            let ws = blk.window_size;
+            let key = (Arc::as_ptr(&blk.window_mask_cache), ws);
+            if ws > 0 && !seen.contains(&key) {
+                seen.push(key);
+                if WindowPlan::resolve(gh, gw, ws).is_padded() {
+                    out.push(cached_window_mask(&blk.window_mask_cache, dev, gh, gw, ws, num_reg)?);
+                }
+            }
         }
         Ok(out)
     }

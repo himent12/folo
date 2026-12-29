@@ -10,12 +10,15 @@ use folo_gpu::{AllocationKind, HeadroomBlocker, HeadroomEstimate, MemoryBudget};
 use folo_nn::optim::{OptimKind, accumulate_steps};
 use serde::{Deserialize, Serialize};
 
-use footprint::{FIXED_WORKSPACE_BYTES, estimate_footprint_details, max_wgrad_scratch_bytes};
-pub use footprint::{MemoryFootprint, estimate_training_footprint};
+pub use footprint::MemoryFootprint;
+use footprint::{
+    FIXED_WORKSPACE_BYTES, FootprintDetails, estimate_footprint_details, max_wgrad_scratch_bytes,
+};
 
 use super::TrainConfig;
 use crate::error::{Error, Result};
 use crate::model::HeadMode;
+use crate::model::v2::{VitBackboneSpec, resolve_window_grid};
 
 /// Default target VRAM utilization fraction when auto-batch sizing is enabled (`80%`).
 pub const DEFAULT_AUTO_BATCH_UTILIZATION: f64 = 0.80;
@@ -105,6 +108,11 @@ pub struct AutoBatchRequest {
     /// Whether `SparseQueryRefiner` Contrastive Denoising Training (`sparse_cdn_gain > 0`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sparse_cdn: bool,
+    /// Optional lower multi-scale bound (`< imgsz`, multiple of 32) when `multi_scale > 0`.
+    /// Used on `vit_backbone` models to also check the largest padded-window resolution below a
+    /// window-divisible upper bound `imgsz`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_scale_min_imgsz: Option<u32>,
 }
 
 macro_rules! auto_batch_builders {
@@ -124,10 +132,12 @@ impl AutoBatchRequest {
         teacher_head: Option<HeadMode>,
         teacher_params: Option<usize>,
     ) -> Result<Self> {
-        let probe_imgsz = if cfg.multi_scale > 0.0 {
-            folo_data::multi_scale_bounds(cfg.imgsz, cfg.multi_scale).1.max(cfg.imgsz)
+        let (probe_imgsz, multi_scale_min_imgsz) = if cfg.multi_scale > 0.0 {
+            let (lo, hi) = folo_data::multi_scale_bounds(cfg.imgsz, cfg.multi_scale);
+            let hi = hi.max(cfg.imgsz);
+            (hi, (lo < hi).then_some(lo))
         } else {
-            cfg.imgsz
+            (cfg.imgsz, None)
         };
         let req = AutoBatchRequest {
             arch: cfg.arch.clone(),
@@ -174,6 +184,7 @@ impl AutoBatchRequest {
             grad_checkpoint: cfg.grad_checkpoint,
             sparse_aux: cfg.sparse_aux_gain > 0.0,
             sparse_cdn: cfg.sparse_cdn_gain > 0.0,
+            multi_scale_min_imgsz,
         };
         req.validate()?;
         Ok(req)
@@ -231,6 +242,11 @@ impl AutoBatchRequest {
             ),
             (self.distill_vfm_p4_channels != Some(0), "distill_vfm_p4_channels must be at least 1 when set"),
             (self.val_batch <= MAX_VAL_BATCH, "val_batch out of range"),
+            (
+                self.multi_scale_min_imgsz
+                    .is_none_or(|m| m.is_multiple_of(32) && (64..=self.imgsz).contains(&m)),
+                "multi_scale_min_imgsz must be a multiple of 32 in 64..=imgsz",
+            ),
         ] {
             config_error_if!(!ok, "auto_batch: {msg}");
         }
@@ -431,10 +447,56 @@ fn opt_min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     a.into_iter().chain(b).min()
 }
 
+/// Analytically estimate GPU memory footprint without allocating tensors.
+///
+/// For `vit_backbone` runs with `multi_scale_min_imgsz` set and a window-divisible upper bound `imgsz`,
+/// takes the worst-case upper bound across `imgsz` and the largest padded-window resolution in
+/// `multi_scale_min_imgsz..imgsz`.
+pub fn estimate_training_footprint(req: &AutoBatchRequest) -> Result<MemoryFootprint> {
+    Ok(worst_case_footprint_details(req)?.fp)
+}
+
+fn worst_case_footprint_details(req: &AutoBatchRequest) -> Result<FootprintDetails> {
+    let mut det = estimate_footprint_details(req)?;
+    let Some(lo) = req.multi_scale_min_imgsz else { return Ok(det) };
+    let Some(vit) = req
+        .model_config
+        .as_ref()
+        .and_then(|m| m.vit_backbone.as_deref())
+        .and_then(VitBackboneSpec::from_name)
+    else {
+        return Ok(det);
+    };
+    let is_padded = |sz: u32| {
+        let g = sz as usize / vit.patch_size;
+        let (wh, ww) = resolve_window_grid(g, g, vit.window_size);
+        !g.is_multiple_of(wh) || !g.is_multiple_of(ww)
+    };
+    if is_padded(req.imgsz) {
+        return Ok(det);
+    }
+    let min_sz = lo.max(64);
+    let mut sz = req.imgsz.saturating_sub(32);
+    while sz >= min_sz {
+        if is_padded(sz) {
+            let pad_req = AutoBatchRequest { imgsz: sz, multi_scale_min_imgsz: None, ..req.clone() };
+            let pad_det = estimate_footprint_details(&pad_req)?;
+            det.fp.per_sample_bytes = det.fp.per_sample_bytes.max(pad_det.fp.per_sample_bytes);
+            det.fp.max_single_tensor_per_sample =
+                det.fp.max_single_tensor_per_sample.max(pad_det.fp.max_single_tensor_per_sample);
+            det.eval_per_sample_bytes = det.eval_per_sample_bytes.max(pad_det.eval_per_sample_bytes);
+            det.eval_max_single_tensor = det.eval_max_single_tensor.max(pad_det.eval_max_single_tensor);
+            break;
+        }
+        sz = sz.saturating_sub(32);
+    }
+    Ok(det)
+}
+
 /// Deterministic auto-batch planner over any [`MemoryBudget`] (live GPU or mock limits/usage in tests).
 pub fn auto_batch_plan(req: &AutoBatchRequest, budget: &MemoryBudget) -> Result<AutoBatchPlan> {
     req.validate()?;
-    let det = estimate_footprint_details(req)?;
+    let det = worst_case_footprint_details(req)?;
     let fp = det.fp;
     let budgeted = budget.with_reserve_fraction(1.0 - req.target_utilization);
     let storage_limit = budgeted.limits.single_buffer_limit(AllocationKind::Storage);
@@ -685,5 +747,48 @@ mod tests {
         let eval_delta = o2m_on.eval_per_sample_bytes - o2m_off.eval_per_sample_bytes;
         assert_eq!(eval_delta, 8400 * 40 * 4 / 2 * 5 / 4);
         assert_eq!(o2o_on.eval_per_sample_bytes - o2o_off.eval_per_sample_bytes, eval_delta);
+    }
+
+    #[test]
+    fn vit_multi_scale_divisible_upper_bound_accounts_for_padded_peak() {
+        // imgsz=1280 with multi_scale=0.25 spans 960..=1600. 1600 (g=100) is window-divisible (FlashAttn),
+        // while 1568 (g=98) triggers ViTDet padded 10x10 windows across 8 blocks with a real VRAM surcharge.
+        let single_1600 = TrainConfig {
+            imgsz: 1600,
+            amp: true,
+            v2_vit_backbone: Some("dinov2_s_reg4".into()),
+            ..TrainConfig::for_arch("folo2-l")
+        };
+        let ms_1280 = TrainConfig { imgsz: 1280, multi_scale: 0.25, ..single_1600.clone() };
+        let req_single =
+            AutoBatchRequest::from_train_config(&single_1600, 80, 1000, None, None, None).unwrap();
+        let req_ms = AutoBatchRequest::from_train_config(&ms_1280, 80, 1000, None, None, None).unwrap();
+        assert_eq!(req_single.multi_scale_min_imgsz, None);
+        assert!(!serde_json::to_string(&req_single).unwrap().contains("multi_scale_min_imgsz"));
+        assert_eq!((req_ms.imgsz, req_ms.multi_scale_min_imgsz), (1600, Some(960)));
+
+        let fp_1600 = estimate_training_footprint(&req_single).unwrap();
+        let fp_1568 = estimate_training_footprint(&AutoBatchRequest {
+            imgsz: 1568,
+            multi_scale_min_imgsz: None,
+            ..req_single.clone()
+        })
+        .unwrap();
+        let fp_ms = estimate_training_footprint(&req_ms).unwrap();
+
+        // Padded 1568 exceeds divisible 1600 in per-sample activation VRAM (8 padded attention blocks),
+        // while 1600 keeps the larger peak single tensor; multi-scale takes the elementwise upper bound.
+        assert!(
+            fp_1568.per_sample_bytes > fp_1600.per_sample_bytes,
+            "expected padded 1568 ({}) > divisible 1600 ({})",
+            fp_1568.per_sample_bytes,
+            fp_1600.per_sample_bytes
+        );
+        assert_eq!(fp_ms.per_sample_bytes, fp_1568.per_sample_bytes);
+        assert_eq!(
+            fp_ms.max_single_tensor_per_sample,
+            fp_1600.max_single_tensor_per_sample.max(fp_1568.max_single_tensor_per_sample)
+        );
+        assert_eq!(fp_ms.fixed_bytes, fp_1600.fixed_bytes);
     }
 }
