@@ -15,9 +15,10 @@ folo --version                            # folo 0.1.0 (1a2b3c4d5e6f 2026-11-08)
 
 `folo --version` prints the workspace version (`[workspace.package] version` in the root `Cargo.toml`, the single
 source of truth), the 12-character commit and the UTC build date, baked in by `crates/folo-cli/build.rs`.
-With Git's files backend, incremental builds track the current commit in linked worktrees and after Git packs
-branch refs. Cargo rechecks the revision on every build if a Git path or branch name cannot be watched reliably
-because of line breaks, invalid UTF-8 or trailing whitespace.
+The build script asks Git for the commit, branch and watch paths in one call. Incremental builds follow the
+current commit in linked worktrees and after Git packs branch refs. Repositories using reftable track changes
+to the table list. Cargo rechecks the revision on every build if Git reports an ambiguous name or a path that
+cannot be watched reliably because of line breaks, invalid UTF-8 or trailing whitespace.
 Outside a Git checkout the commit is `unknown` unless `FOLO_GIT_SHA` is set. Set `SOURCE_DATE_EPOCH` to pin
 the date for reproducible builds.
 
