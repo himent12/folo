@@ -131,9 +131,9 @@ impl VitBackboneSpec {
                 self.depth, self.mlp_ratio, self.base_grid
             )));
         }
-        if self.patch_size == 0 || !32usize.is_multiple_of(self.patch_size) {
+        if self.patch_size != 16 {
             return Err(Error::Invalid(format!(
-                "VitBackboneSpec: patch_size ({}) must divide 32",
+                "VitBackboneSpec: patch_size ({}) must be 16 (matching STA P3/P4/P5 strides)",
                 self.patch_size
             )));
         }
@@ -325,7 +325,12 @@ impl VitBlock {
         let (b, total_n, c) = x
             .dims3()
             .map_err(|_| Error::Invalid(format!("VitBlock: expected [B, N, C], got {:?}", x.dims())))?;
-        let sp_n = gh * gw;
+        if gh == 0 || gw == 0 {
+            return Err(Error::Invalid(format!("VitBlock: grid dims ({gh}, {gw}) must be positive")));
+        }
+        let sp_n = gh
+            .checked_mul(gw)
+            .ok_or_else(|| Error::Invalid(format!("VitBlock: grid dims ({gh}, {gw}) overflow")))?;
         if c != self.dim || total_n != num_reg + sp_n {
             return Err(Error::Invalid(format!(
                 "VitBlock: expected [B, {}, {}], got {:?}",
@@ -557,7 +562,7 @@ impl VitStaBackbone {
         if gh != base {
             out.push(self.cached_interp_1d(dev, base, gh)?);
         }
-        if gw != base {
+        if gw != base && gw != gh {
             out.push(self.cached_interp_1d(dev, base, gw)?);
         }
         Ok(out)
@@ -930,6 +935,18 @@ mod tests {
                 let d = max_abs_diff(a, b);
                 assert!(d < 1e-4, "fuse parity {tag} (reg={num_reg}): diff={d}");
             }
+
+            // Validate patch_size == 16, zero grid rejection in forward_tokens, and unique extra_plan_tensors.
+            assert!(VitBackboneSpec { patch_size: 8, ..tiny_spec(num_reg) }.validate().is_err());
+            assert!(VitBackboneSpec { patch_size: 32, ..tiny_spec(num_reg) }.validate().is_err());
+            assert!(
+                bb.blocks.items()[0]
+                    .forward_tokens(&Tensor::zeros([1, num_reg, 16]), 0, 4, num_reg, DType::F32)
+                    .is_err()
+            );
+            assert!(bb.extra_plan_tensors(Device::Cpu, 32, 32).unwrap().is_empty());
+            assert_eq!(bb.extra_plan_tensors(Device::Cpu, 64, 64).unwrap().len(), 1);
+            assert_eq!(bb.extra_plan_tensors(Device::Cpu, 64, 96).unwrap().len(), 2);
 
             // CPU F16 input fallback under autocast=false and autocast=true.
             let x_f16 = x.to_dtype(DType::F16).unwrap();

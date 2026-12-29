@@ -2460,23 +2460,23 @@ Because the ViT encoder provides deep multi-layer global context, `ScalingV2::of
 medium-to-extra-large ViT hybrids (`m: max_channels = 512`, `l/x: max_channels = 384`, `neck_m = out3_m = out5_m = 1`)
 while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box + Cls CrossKD):
 
-| Configuration (`nc = 80`) | `P2, P3, P4, P5` ch | unfused params | fused params | Notes |
-|---|---|---:|---:|---|
-| `folo2-s` + `vit_t` | 64, 128, 256, 384 | 9,877,680 | **9,076,240** | `< 9.50M` `yolo26s` budget |
-| `folo2-l` + `dinov2_s` | 128, 256, 384, 384 | 31,192,000 | **29,405,568** | `~29.4M` DEIMv2-L / RF-DETR-Base class |
-| `folo2-l` + `dinov2_s_reg4` | 128, 256, 384, 384 | 31,193,536 | **29,407,104** | `+1,536` params (4 register tokens) |
+| Configuration (`nc = 80`) | backbone taps (`P2, P3, P4, P5`) | neck outs (`P3, P4, P5`) | unfused params | fused params | Notes |
+|---|---|---|---:|---:|---|
+| `folo2-s` + `vit_t` | 64, 256, 256, 384 | 128, 256, 384 | 9,877,680 | **9,076,240** | `< 9.50M` `yolo26s` budget |
+| `folo2-l` + `dinov2_s` | 128, 384, 384, 384 | 256, 384, 384 | 31,192,000 | **29,405,568** | `~29.4M` DEIMv2-L / RF-DETR-Base class |
+| `folo2-l` + `dinov2_s_reg4` | 128, 384, 384, 384 | 256, 384, 384 | 31,193,536 | **29,407,104** | `+1,536` params (4 register tokens) |
 
 **Architecture details:**
 - **Patch embedding and dynamic 2-D positional encoding:** `backbone.patch_embed` (`Conv2d(in_channels → dim, 16×16, s=16, bias=true)`)
   embeds input images (`H, W` multiples of 32) onto a `(H/16) × (W/16)` token grid. Learned `backbone.pos_embed`
   (`[1, 40×40, dim]`, `base_grid = 40` matching 640 px) is added directly at 640×640 and bilinearly interpolated on the
-  fly (`align_corners = false`, separable 1-D bilinear matrices with exact CPU/GPU autograd and cached per
-  `(Device, DType, gh, gw)` for GPU `ForwardPlans`) for any other square or rectangular resolution (`480×480`, `384×640`,
-  etc.).
+  fly (`align_corners = false`, separable 1-D `F32` bilinear matrices with exact CPU/GPU autograd, cached per
+  `(Device, src_len, dst_len)` for GPU `ForwardPlans`) for any other square or rectangular resolution (`480×480`,
+  `384×640`, etc.).
 - **Windowed + Global Pre-LN Transformer blocks (`backbone.block0..11.*`):** each block applies `F32` Pre-LN
   (`norm1`, `LayerNorm(eps = 1e-6)`), fused `qkv: Linear(dim → 3·dim)` + multi-head `Tensor::flash_attn_with` in
   `active_attn_dtype` (`F16` Tensor Cores under AMP or `F16` inference with online `F32` softmax/LSE, `F32` otherwise) +
-  `proj: Linear(dim → dim)` + `F32` LayerScale (`ls1`, init `1e-5`), followed by `norm2` → `fc1: Linear(dim → 4·dim)` →
+  `proj: Linear(dim → dim)` + `F32` LayerScale (`ls1`, init `1e-2`), followed by `norm2` → `fc1: Linear(dim → 4·dim)` →
   `GELU` → `fc2: Linear(4·dim → dim)` + `F32` LayerScale (`ls2`), with a final `backbone.norm` (`LayerNorm(dim, eps = 1e-6)`).
   Global blocks `{2, 5, 8, 11}` attend across all spatial tokens (plus optional `backbone.register_tokens` `[1, 4, dim]`).
   Non-global blocks use `resolve_window_grid(gh, gw, window_size)` to partition into exact non-overlapping windows
@@ -2486,8 +2486,9 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
 - **Spatial Tuning Adapter (STA, `backbone.sta_*`):** a compact 3-stage Conv+BN+SiLU stem (`sta_stem` s2 → `sta_s4` P2 →
   `sta_s8` P3 → `sta_s16` P4) extracts crisp local edge/small-object features. `sta_p2_proj` (`1×1` Conv+BN+SiLU) projects
   `sta_s4` to `P2`. ViT taps from blocks `{5, 8, 11}` (`block 11` passes through `backbone.norm`) are reshaped to NCHW
-  (stripping register tokens) and fused via `1×1` Conv+BN+SiLU: `sta_p3_proj` fuses `[up2(tap5), sta_s8]` into `P3`,
-  `sta_p4_proj` fuses `[tap8, sta_s16]` into `P4`, and `sta_p5_down` (depthwise `3×3` stride-2 Conv+BN+SiLU) followed by
+  (stripping register tokens) and fused via `1×1` Conv+BN+SiLU: `sta_p3_proj` fuses `[up2(tap5), sta_s8]` into `P3`
+  (backbone tap width `ch(512)` before `NeckV2`'s `out3` produces `ch(256)`), `sta_p4_proj` fuses `[tap8, sta_s16]` into
+  `P4`, and `sta_p5_down` (depthwise `3×3` stride-2 Conv+BN with `Identity` activation, no SiLU) followed by
   `sta_p5_proj` (`1×1` Conv+BN+SiLU) produces `P5`. Spatial global average pooling of `P5` pairwise-averaged along
   channels produces `g_scene` (`[B, c9 / 2]` in `F32`) for `FullPadGate`.
 - **Optimizer grouping and transfer:** `StandardGroups` routes `pos_embed`, `register_tokens`, `ls1`, `ls2`, and
@@ -2497,7 +2498,9 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
   converts official Apache-2.0 `facebook/dinov2-small` and `facebook/dinov2-with-registers-small` checkpoints (via
   HuggingFace Hub, `transformers`, `timm`, or local `.safetensors`/`.pth`) into `.folo` weights files using FlexiViT
   bicubic pseudo-inverse `14×14 → 16×16` patch resampling, `align_corners = false` bilinear `pos_embed` interpolation
-  (`37×37 → 40×40`), and optional ImageNet `(x − mean) / std` folding into `patch_embed` for FOLO's `[0, 1]` RGB inputs.
+  (`37×37 → 40×40`), and per-model RGB `(x − mean) / std` folding into `patch_embed` for FOLO's `[0, 1]` RGB inputs
+  (ImageNet stats for `dinov2_s*`, `(0.5, 0.5, 0.5)` for `vit_t`, auto-reading `preprocessor_config.json` / `timm`
+  data config when present, or explicit `--norm-mean` / `--norm-std`).
   Load directly with `folo train --weights dinov2_s_folo2l.folo --set v2_vit_backbone=dinov2_s --set backbone_lr_scale=0.1`
   (partial transfer loads all 173/174 ViT tensors while keeping STA, `NeckV2`, and `LazyAlignHead` freshly initialized).
 - **Constraints:** `vit_backbone` requires `family = "folo2"`, `spec >= 3`, and rejects CNN-backbone-only extensions

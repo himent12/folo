@@ -107,6 +107,48 @@ def _make_synthetic_timm_state(
     return state
 
 
+def _make_synthetic_hf_vit_classifier_state(
+    *, dim: int = 16, depth: int = 2, mlp_ratio: int = 4, patch_size: int = 16, grid: int = 14, num_classes: int = 1000
+) -> dict[str, np.ndarray]:
+    """Synthetic HF `ViTForImageClassification` fixture matching `WinKawaks/vit-tiny-patch16-224`."""
+    rng = np.random.default_rng(1337)
+    f = lambda *shape: rng.standard_normal(shape).astype("<f4") * np.float32(0.1)
+    hidden = dim * mlp_ratio
+    state: dict[str, np.ndarray] = {
+        "vit.embeddings.cls_token": f(1, 1, dim),
+        "vit.embeddings.patch_embeddings.projection.weight": f(dim, 3, patch_size, patch_size),
+        "vit.embeddings.patch_embeddings.projection.bias": f(dim),
+        "vit.embeddings.position_embeddings": f(1, 1 + grid * grid, dim),
+        "vit.layernorm.weight": np.ones((dim,), "<f4"),
+        "vit.layernorm.bias": np.zeros((dim,), "<f4"),
+        "classifier.weight": f(num_classes, dim),
+        "classifier.bias": f(num_classes),
+    }
+    for i in range(depth):
+        p = f"vit.encoder.layer.{i}"
+        state.update(
+            {
+                f"{p}.layernorm_before.weight": np.ones((dim,), "<f4"),
+                f"{p}.layernorm_before.bias": f(dim),
+                f"{p}.attention.attention.query.weight": f(dim, dim),
+                f"{p}.attention.attention.query.bias": f(dim),
+                f"{p}.attention.attention.key.weight": f(dim, dim),
+                f"{p}.attention.attention.key.bias": f(dim),
+                f"{p}.attention.attention.value.weight": f(dim, dim),
+                f"{p}.attention.attention.value.bias": f(dim),
+                f"{p}.attention.output.dense.weight": f(dim, dim),
+                f"{p}.attention.output.dense.bias": f(dim),
+                f"{p}.layernorm_after.weight": np.ones((dim,), "<f4"),
+                f"{p}.layernorm_after.bias": f(dim),
+                f"{p}.intermediate.dense.weight": f(hidden, dim),
+                f"{p}.intermediate.dense.bias": f(hidden),
+                f"{p}.output.dense.weight": f(dim, hidden),
+                f"{p}.output.dense.bias": f(dim),
+            }
+        )
+    return state
+
+
 class TestConvertDinov2Backbone(unittest.TestCase):
     def test_patch_embed_pi_resize_preserves_upsampled_patches_exactly(self) -> None:
         rng = np.random.default_rng(123)
@@ -246,6 +288,127 @@ class TestConvertDinov2Backbone(unittest.TestCase):
             self.assertEqual(len(loaded), 5 + 12 * 14)
             self.assertEqual(loaded["backbone.patch_embed.weight"].shape, (384, 3, 16, 16))
             self.assertEqual(loaded["backbone.pos_embed"].shape, (1, 1600, 384))
+            self.assertEqual(json.loads(meta["folo.norm_mean"]), list(conv.IMAGENET_MEAN))
+            self.assertEqual(json.loads(meta["folo.norm_std"]), list(conv.IMAGENET_STD))
+
+    def test_hf_vit_classifier_layout_per_spec_norm_and_preprocessor_override(self) -> None:
+        raw = _make_synthetic_hf_vit_classifier_state(dim=16, depth=2, mlp_ratio=4, patch_size=16, grid=14)
+        converted = conv.convert_state_dict(
+            raw,
+            vit_backbone="vit_t",
+            dim=16,
+            depth=2,
+            mlp_ratio=4,
+            patch_size=16,
+            base_grid=8,
+            fold_norm=True,
+        )
+        self.assertEqual(len(converted), 5 + 2 * 14)
+        self.assertEqual(converted["backbone.pos_embed"].shape, (1, 64, 16))
+        # Verify HF ViTModel block mappings & unit LayerScale fallback for vit_t.
+        np.testing.assert_array_equal(
+            converted["backbone.block0.norm1.bias"], raw["vit.encoder.layer.0.layernorm_before.bias"]
+        )
+        np.testing.assert_array_equal(
+            converted["backbone.block0.norm2.bias"], raw["vit.encoder.layer.0.layernorm_after.bias"]
+        )
+        np.testing.assert_array_equal(
+            converted["backbone.block0.fc1.weight"], raw["vit.encoder.layer.0.intermediate.dense.weight"]
+        )
+        np.testing.assert_array_equal(
+            converted["backbone.block0.fc2.weight"], raw["vit.encoder.layer.0.output.dense.weight"]
+        )
+        np.testing.assert_array_equal(converted["backbone.block0.ls1"], np.ones((16,), "<f4"))
+        np.testing.assert_array_equal(converted["backbone.block1.ls2"], np.ones((16,), "<f4"))
+
+        # Verify vit_t folds (0.5, 0.5, 0.5) / (0.5, 0.5, 0.5) by default (NOT ImageNet stats!).
+        w_exp, b_exp = conv.fold_imagenet_norm(
+            raw["vit.embeddings.patch_embeddings.projection.weight"],
+            raw["vit.embeddings.patch_embeddings.projection.bias"],
+            mean=conv.VIT_DEFAULT_MEAN,
+            std=conv.VIT_DEFAULT_STD,
+        )
+        np.testing.assert_allclose(converted["backbone.patch_embed.weight"], w_exp, atol=1e-6)
+        np.testing.assert_allclose(converted["backbone.patch_embed.bias"], b_exp, atol=1e-6)
+
+        # Verify dinov2_s folds ImageNet stats by default.
+        dino_raw = _make_synthetic_hf_state(dim=16, depth=2, patch_size=16, grid=4)
+        dino_conv = conv.convert_state_dict(
+            dino_raw, vit_backbone="dinov2_s", dim=16, depth=2, patch_size=16, base_grid=4, fold_norm=True
+        )
+        dw_exp, db_exp = conv.fold_imagenet_norm(
+            dino_raw["embeddings.patch_embeddings.projection.weight"],
+            dino_raw["embeddings.patch_embeddings.projection.bias"],
+            mean=conv.IMAGENET_MEAN,
+            std=conv.IMAGENET_STD,
+        )
+        np.testing.assert_allclose(dino_conv["backbone.patch_embed.weight"], dw_exp, atol=1e-6)
+        np.testing.assert_allclose(dino_conv["backbone.patch_embed.bias"], db_exp, atol=1e-6)
+
+        # Verify CLI reads sibling preprocessor_config.json and honours --norm-mean / --norm-std override.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_path = tmp_dir / "vit_t.safetensors"
+            out_pre = tmp_dir / "vit_t_pre.folo"
+            out_cli = tmp_dir / "vit_t_cli.folo"
+            full_vit = _make_synthetic_hf_vit_classifier_state(
+                dim=192, depth=12, mlp_ratio=4, patch_size=16, grid=14, num_classes=1000
+            )
+            conv.write_folo_safetensors(src_path, {"source": "synthetic"}, full_vit)
+            (tmp_dir / "preprocessor_config.json").write_text(
+                json.dumps({"image_mean": [0.4, 0.5, 0.6], "image_std": [0.2, 0.25, 0.3]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                conv.main(["--vit-backbone", "vit_t", "--checkpoint", str(src_path), "--output", str(out_pre)]),
+                0,
+            )
+            meta_pre, _ = conv.read_safetensors_numpy(out_pre)
+            self.assertEqual(meta_pre["folo.arch"], "folo2-s")
+            self.assertEqual(json.loads(meta_pre["folo.norm_mean"]), [0.4, 0.5, 0.6])
+            self.assertEqual(json.loads(meta_pre["folo.norm_std"]), [0.2, 0.25, 0.3])
+
+            self.assertEqual(
+                conv.main(
+                    [
+                        "--vit-backbone",
+                        "vit_t",
+                        "--checkpoint",
+                        str(src_path),
+                        "--norm-mean",
+                        "0.5,0.5,0.5",
+                        "--norm-std",
+                        "0.5,0.5,0.5",
+                        "--output",
+                        str(out_cli),
+                    ]
+                ),
+                0,
+            )
+            meta_cli, _ = conv.read_safetensors_numpy(out_cli)
+            self.assertEqual(json.loads(meta_cli["folo.norm_mean"]), [0.5, 0.5, 0.5])
+            self.assertEqual(json.loads(meta_cli["folo.norm_std"]), [0.5, 0.5, 0.5])
+
+    def test_dinov2_requires_layer_scale_while_vit_t_defaults_to_ones(self) -> None:
+        for fmt, mk, ls1_key, ls2_key in [
+            ("hf", _make_synthetic_hf_state, "encoder.layer.0.layer_scale1.lambda1", "encoder.layer.1.layer_scale2.lambda1"),
+            ("timm", _make_synthetic_timm_state, "blocks.0.ls1.gamma", "blocks.1.ls2.gamma"),
+        ]:
+            for drop_key in (ls1_key, ls2_key):
+                raw = mk(dim=16, depth=2, patch_size=14, grid=4, num_reg=0)
+                del raw[drop_key]
+                with self.assertRaises(KeyError, msg=f"{fmt} missing {drop_key} must fail for dinov2_s"):
+                    conv.convert_state_dict(
+                        raw, vit_backbone="dinov2_s", dim=16, depth=2, patch_size=16, base_grid=4
+                    )
+                # Same checkpoint converted as vit_t (no LayerScale required) falls back to ones cleanly.
+                ok = conv.convert_state_dict(
+                    raw, vit_backbone="vit_t", dim=16, depth=2, patch_size=16, base_grid=4
+                )
+                np.testing.assert_array_equal(
+                    ok["backbone.block0.ls1" if drop_key == ls1_key else "backbone.block1.ls2"],
+                    np.ones((16,), "<f4"),
+                )
 
 
 if __name__ == "__main__":

@@ -278,8 +278,8 @@ fn vit_sta_cpu_vs_gpu_f32_amp_and_forward_plans_parity() {
     };
     let mut rng = CoreRng::seed(501);
 
-    // 1. Standalone tiny VitStaBackbone CPU F32 vs GPU F32 vs GPU AMP F16 forward + backward parity
-    //    (exercising both windowed + global attention, pos_embed interp, and 4 register tokens).
+    // 1. Standalone tiny VitStaBackbone CPU F32 vs GPU F32 forward + backward parity at batch B=2
+    //    (exercising windowed + global attention, pos_embed interp, 4 register tokens, and batch isolation).
     let spec = VitBackboneSpec {
         name: "custom",
         dim: 32,
@@ -306,11 +306,34 @@ fn vit_sta_cpu_vs_gpu_f32_amp_and_forward_plans_parity() {
         init::copy_(&d.tensor, &s.tensor).unwrap();
     }
     gpu_bb.to_device(dev).unwrap();
+    let x_cpu = Tensor::rand_uniform([2, 3, 64, 96], 0.0, 1.0, &mut rng);
+    let x_gpu = x_cpu.to_device(dev).unwrap();
+
+    // Eval-mode batch isolation with B=2 and num_register_tokens=4 (windowed + global):
+    // each batch slice must match independent B=1 execution with zero cross-batch leakage.
+    cpu_bb.eval();
+    {
+        let _g = no_grad();
+        let (p2_b, p3_b, p4_b, p5_b, gs_b) = cpu_bb.forward_pyramid(&x_cpu).unwrap();
+        for bi in 0..2 {
+            let xi = x_cpu.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+            let (p2_i, p3_i, p4_i, p5_i, gs_i) = cpu_bb.forward_pyramid(&xi).unwrap();
+            for (tag, full, single) in [
+                ("p2", &p2_b, &p2_i),
+                ("p3", &p3_b, &p3_i),
+                ("p4", &p4_b, &p4_i),
+                ("p5", &p5_b, &p5_i),
+                ("gs", &gs_b, &gs_i),
+            ] {
+                let slice = full.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+                let d = max_abs_diff(&f32s(&slice), &f32s(single));
+                assert!(d < 1e-5, "B=2 register isolation {tag}[{bi}] diff={d}");
+            }
+        }
+    }
+
     cpu_bb.train();
     gpu_bb.train();
-
-    let x_cpu = Tensor::rand_uniform([1, 3, 64, 96], 0.0, 1.0, &mut rng);
-    let x_gpu = x_cpu.to_device(dev).unwrap();
     let (p2_c, p3_c, p4_c, p5_c, gs_c) = cpu_bb.forward_pyramid(&x_cpu.clone().requires_grad_()).unwrap();
     let loss_c = mean_sq(&p2_c)
         .add(&mean_sq(&p3_c))
@@ -388,27 +411,53 @@ fn vit_sta_cpu_vs_gpu_f32_amp_and_forward_plans_parity() {
             assert!(vals.iter().all(|v| v.is_finite()), "AMP non-finite grad for `{name}`");
         }
 
-        // Fused F16 inference + ForwardPlans bit-exact replay.
-        let mut m_f16 = m_cpu.fused_eval_clone().unwrap();
-        m_f16.to_dtype(DType::F16).unwrap();
-        m_f16.to_device(dev).unwrap();
-        m_f16.set_forward_plans(true);
-        let x_f16 = x_det_g.to_dtype(DType::F16).unwrap();
-        let _g = no_grad();
-        let r0 = m_f16.forward(&x_f16).unwrap();
-        let r1 = m_f16.forward(&x_f16).unwrap();
-        let r2 = m_f16.forward(&x_f16).unwrap();
-        assert!(m_f16.plan_replays() >= 1, "ViT ForwardPlans refused: {:?}", m_f16.plan_refusal());
-        assert_eq!(
-            r1.box_raw.to_cpu_storage().unwrap().as_bytes(),
-            r2.box_raw.to_cpu_storage().unwrap().as_bytes(),
-            "vit f16 plan box"
-        );
-        assert_eq!(
-            r1.cls_raw.to_cpu_storage().unwrap().as_bytes(),
-            r2.cls_raw.to_cpu_storage().unwrap().as_bytes(),
-            "vit f16 plan cls"
-        );
-        assert!(max_abs_diff(&f32s(&out_c.box_raw), &f32_host(&r0.box_raw)) < 5e-2);
+        // Fused F16 inference + ForwardPlans bit-exact replay:
+        // exercises both rectangular (`64×96`, `gh != gw != base`) and square non-base (`64×64`, `gh == gw != base`)
+        // on both `vit_t` and `dinov2_s_reg4` (with 4 register tokens).
+        let check_f16_plans = |m_ref: &FoloV2Model, shapes: &[(usize, usize)], tag: &str| {
+            let mut m_f16 = m_ref.fused_eval_clone().unwrap();
+            m_f16.to_dtype(DType::F16).unwrap();
+            m_f16.to_device(dev).unwrap();
+            m_f16.set_forward_plans(true);
+            let _g = no_grad();
+            for &(h, w) in shapes {
+                let x_c = Tensor::rand_uniform(
+                    [1, 3, h, w],
+                    0.0,
+                    1.0,
+                    &mut CoreRng::seed(600 + h as u64 + w as u64),
+                );
+                let ref_out = m_ref.forward(&x_c).unwrap();
+                let x_f16 = x_c.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
+                let replays_before = m_f16.plan_replays();
+                let r0 = m_f16.forward(&x_f16).unwrap();
+                let r1 = m_f16.forward(&x_f16).unwrap();
+                let r2 = m_f16.forward(&x_f16).unwrap();
+                assert!(
+                    m_f16.plan_replays() > replays_before,
+                    "{tag} {h}x{w} ForwardPlans refused: {:?}",
+                    m_f16.plan_refusal()
+                );
+                assert_eq!(
+                    r1.box_raw.to_cpu_storage().unwrap().as_bytes(),
+                    r2.box_raw.to_cpu_storage().unwrap().as_bytes(),
+                    "{tag} {h}x{w} f16 plan box"
+                );
+                assert_eq!(
+                    r1.cls_raw.to_cpu_storage().unwrap().as_bytes(),
+                    r2.cls_raw.to_cpu_storage().unwrap().as_bytes(),
+                    "{tag} {h}x{w} f16 plan cls"
+                );
+                assert!(
+                    max_abs_diff(&f32s(&ref_out.box_raw), &f32_host(&r0.box_raw)) < 5e-2,
+                    "{tag} {h}x{w} f16 vs cpu box diff"
+                );
+            }
+        };
+        check_f16_plans(&m_cpu, &[(64, 96), (64, 64)], "vit_t");
+
+        let m_reg_cpu = v2_model(vit_cfg("n", 4, "dinov2_s_reg4"), Some(523));
+        m_reg_cpu.eval();
+        check_f16_plans(&m_reg_cpu, &[(64, 64), (64, 96)], "dinov2_s_reg4");
     }
 }
