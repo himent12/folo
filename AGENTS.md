@@ -23,24 +23,25 @@ WGSL GPU kernels, training, evaluation, benchmarking, and export) with two front
 
 ## Agentic team & subagents
 
-Use only **GPT-6.3 Astra** and **Gemini 4 Neon** for FOLO work in T3 Code.
-Prefer Astra for planning, research, architecture, implementation,
-debugging, UI, testing, design reviews and writing. Prefer Neon for work that pushes a measured performance limit,
-such as optimizing a GPU kernel for maximum throughput. Routine performance work stays with Astra.
+Use only **Gemini 4 Neon** and **GPT-6.3 Astra** for FOLO work in T3 Code.
+Use **Gemini 4 Neon** for everything: orchestration, planning, research, architecture, implementation, debugging, UI,
+testing, app play-testing, writing, and the required independent Neon PR review. Use **GPT-6.3 Astra** only for
+required independent PR reviews (and UI review rubrics alongside Neon).
 
 | Role | Preferred model | Responsibility |
 |---|---|---|
-| Main orchestrator | GPT-6.3 Astra | Plan focused PRs, coordinate agents, track CI and reviews, merge approved changes when authorized and update the roadmap. |
-| Implementer | GPT-6.3 Astra, Gemini 4 Neon for extreme performance changes | Research, design, implement, test, open PRs to `main` and fix findings. |
-| App play-tester | GPT-6.3 Astra | Exercise Studio, Desktop, CLI and MCP end to end, including failures and live states. |
-| PR reviewers | GPT-6.3 Astra (high, standard) and Gemini 4 Neon (high) | Independently review every PR against `origin/main`. Both are required. |
-| Writer | GPT-6.3 Astra | Improve documentation, guides, release notes and interface copy. |
+| Main orchestrator | Gemini 4 Neon | Plan focused PRs, coordinate agents, track CI and reviews, merge approved changes when authorized and update the roadmap. |
+| Implementer | Gemini 4 Neon | Research, design, implement, test, open PRs to `main` and fix findings. |
+| App play-tester | Gemini 4 Neon | Exercise Studio, Desktop, CLI and MCP end to end, including failures and live states. |
+| PR reviewers | Gemini 4 Neon (high) and GPT-6.3 Astra (high, standard) | Independently review every PR against `origin/main`. Both are required. |
+| Writer | Gemini 4 Neon | Improve documentation, guides, release notes and interface copy. |
 
-Use Codex with `gpt-6.3-astra` (high reasoning, standard service) by default. For complex implementation
-work, use `xhigh` reasoning when needed.
+Use Antigravity with `gemini-4-neon` (`thought_level: "high"`) by default, and `thought_level: "xhigh"` for complex
+orchestration, architecture, or kernel work. Use Codex with `gpt-6.3-astra` (`reasoningEffort: "high"`,
+`serviceTier: "default"`) only for required independent PR reviews (and UI review rubrics alongside Neon).
 
 Subagent guidelines:
-- **The orchestrator decides when a PR is ready to merge.** Get independent reviews from Astra and Neon
+- **The orchestrator decides when a PR is ready to merge.** Get independent reviews from Neon and Astra
   regardless of who implemented the change. Resolve real defects, explain declined findings and require green CI. Use judgment
   about follow-up reviews. Minor suggestions alone do not justify another round.
 - **Never grade your own PR.** Use fresh, independent reviewers for code review and app play-testing. Keep checks
@@ -84,7 +85,7 @@ Subagent guidelines:
 3. Commit messages and PR titles: `area: imperative summary` (e.g. `core: add broadcasting binary ops`).
 4. Always open a PR against `main` (unless the owner explicitly asks for a direct push) with a description: what, why,
    how it was tested, benchmark numbers if relevant.
-5. Play-test app-facing changes. Get independent reviews from Astra and Neon. The orchestrator assesses the
+5. Play-test app-facing changes. Get independent reviews from Neon and Astra. The orchestrator assesses the
    findings and verification results, then makes the readiness call.
 6. The orchestrator or a maintainer merges (squash) once CI is green and reviews are satisfied per step 5. Do not
    merge your own PR unless your task says so.
