@@ -24,6 +24,14 @@ pub fn engine_error(e: folo_vision::Error) -> Error {
     use folo_vision::Error as E;
     let msg = e.summary();
     match &e {
+        E::Config(reason) if reason == folo_vision::LoadedRankTable::EMBEDDED_ALPHA_ERROR => {
+            Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
+                .hint(r#"Set "iou_alpha": 0 in the inference request to use the embedded IoU rank table."#)
+        }
+        E::Config(reason) if reason.contains("folo.rank_table") || reason.contains("folo.edge_table") => {
+            Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
+                .hint("Use a checkpoint with compatible calibration tables or disable the affected score or refinement option.")
+        }
         E::Config(_) => Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg).hint(
             "TrainConfig in docs/API.md lists every field's accepted values (over MCP: the train tool's inputSchema)",
         ),
@@ -478,6 +486,9 @@ mod tests {
     #[test]
     fn engine_errors_keep_their_codes() {
         use folo_vision::Error as E;
+        let calibration = engine_error(E::Config(folo_vision::LoadedRankTable::EMBEDDED_ALPHA_ERROR.into()));
+        assert!(calibration.body.hint.unwrap().contains(r#""iou_alpha": 0"#));
+        assert!(!calibration.body.message.contains("--"));
         let e = engine_error(E::NotSupported("mixed-precision training (amp) needs tensor cores".into()));
         assert_eq!((e.status, e.body.code.as_str()), (StatusCode::NOT_IMPLEMENTED, "not_supported"));
         assert!(e.body.hint.is_some());

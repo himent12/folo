@@ -81,7 +81,12 @@ pub fn engine_error(command: &str, e: folo_vision::Error) -> CliError {
         )),
         _ => None,
     };
-    let err = CliError::new(ExitCode::of(code), code, e.summary());
+    let mut message = e.summary();
+    if matches!(&e, folo_vision::Error::Config(reason) if reason == folo_vision::LoadedRankTable::EMBEDDED_ALPHA_ERROR)
+    {
+        message.push_str(" (pass --iou-alpha 0 or --no-embedded-tables)");
+    }
+    let err = CliError::new(ExitCode::of(code), code, message);
     hint.map_or(err.clone(), |h| err.hint(h))
 }
 

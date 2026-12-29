@@ -10,11 +10,11 @@
 //!     the device (`folo_gpu::detect_candidates_with_stats` / `Tensor::detect_candidates_with_iou`) so compact
 //!     candidate records (including inline DFL moments/entropy when SEBF, DFL-Loop, or DFL-Rank is active) return
 //!     via an awaited [`folo_gpu::download_async`], falling back to dense async readback (with device DFL stats)
-//!     when needed, followed by optional single-pass RGB edge refinement (`folo_vision::edges::refine_image_boxes`);
+//!     when needed, followed by optional single-pass RGB edge refinement (`folo_vision::edges::refine_image_boxes_with_options`);
 //!   - on the CPU, RGBA pixels are letterboxed directly into planar `f32` using reusable scratch buffers (and
 //!     wasm SIMD128 when built with `+simd128`) without an intermediate RGB image copy, run through
 //!     candidate-first / sparse decode, and optionally refined directly from the planar `f32` canvas via
-//!     `folo_vision::edges::refine_planar_f32_boxes`.
+//!     `folo_vision::edges::refine_planar_f32_boxes_with_options`.
 //! - [`Detector::detect_tiled`] ([`tiled`]) runs SAHI overlapping tiled inference with optional full-image pass
 //!   and deterministic IoS/IoU merging (`folo_vision::tile`).
 //! - [`Detector::detect_tta`] ([`tta`]) runs multi-scale and/or horizontal-flip Test-Time Augmentation with
@@ -41,7 +41,7 @@ use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_gpu::GpuContext;
 use folo_nn::io::{ModelFile, Purpose};
 use folo_vision::boxes::Xyxy;
-use folo_vision::edges::refine_planar_f32_boxes;
+use folo_vision::edges::refine_planar_f32_boxes_with_options;
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
@@ -499,7 +499,7 @@ impl Detector {
             run_cands!(m)
         } else if same_head
             && let Some(m) = det.as_v2()
-            && (!m.head.has_iou_head || (default_iou_alpha && nms.iou_rank_blend == 0.0))
+            && (!m.head.has_iou_head || (default_iou_alpha && !nms.wants_iou_logits()))
             && m.candidates_first_applies(Device::Cpu, nms)
         {
             run_cands!(m)
@@ -519,8 +519,13 @@ impl Detector {
             let t_edge = Instant::now();
             input
                 .with_f32_slice(|pixels| {
-                    refine_planar_f32_boxes(pixels, oh, ow, &lb, &mut raw_dets);
+                    let options = folo_vision::EdgeRefineOptions {
+                        max_area_frac: resolved.edge_max_area_frac,
+                        table: resolved.edge_table.as_deref(),
+                    };
+                    refine_planar_f32_boxes_with_options(pixels, oh, ow, &lb, &mut raw_dets, options)
                 })
+                .map_err(err)?
                 .map_err(err)?;
             post += ms(t_edge);
         }

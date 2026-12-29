@@ -55,6 +55,10 @@ fn build_table<const F: usize>(raw: RawRankTable) -> Result<Box<RankTable<F>>> {
 }
 
 impl LoadedRankTable {
+    /// Shared configuration error for front ends that supply their own IoU-alpha hint.
+    pub const EMBEDDED_ALPHA_ERROR: &str =
+        "embedded 27-feature IoU folo.rank_table requires iou_alpha == 0.0";
+
     /// Feature count expected by this table (`25` for [`Self::Base`], `27` for [`Self::Iou`]).
     #[inline]
     pub const fn num_features(&self) -> usize {

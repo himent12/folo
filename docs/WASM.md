@@ -86,6 +86,10 @@ Options match `/api/predict` (docs/API.md), resolved centrally through `folo_vis
   "matrix_linear" | "matrix_gaussian"`, or tagged `{ kind: "soft_gaussian" | "matrix_gaussian", sigma?: number }`),
   `iouAlpha` (`[0, 1)`), `iouRankBlend` (`0..=1`, requires `iouAlpha: 0` on `iou_head` checkpoints to blend post-rescoring
   rank with localization-quality logits), and `refineEdges` (single-pass RGB edge refinement).
+  Detection and profiling use [embedded detector calibration](FORMAT.md#detector-calibration-tables)
+  on CPU and WebGPU. The one-to-many head uses the rank table for `score: "dfl-rank"`.
+  A 27-feature table needs a v2 IoU head and `iouAlpha: 0`. The edge table applies only with
+  RGB refinement. Inactive tables are ignored.
 - `perClassConf`: optional `Record<number, number>` mapping canonical non-negative integer class IDs (`"0"`, `"1"`, ...)
   to finite confidence thresholds in `[0, 1]`. Classes present in `perClassConf` use their mapped threshold instead of
   `conf`; all other classes fall back to `conf`.

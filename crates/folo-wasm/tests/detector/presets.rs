@@ -420,3 +420,52 @@ fn gpu_presets_dfl_stats_edge_refine_and_profile_match_native() {
         (Backend::Webgpu, InferencePreset::Accurate, 3)
     );
 }
+
+#[test]
+fn embedded_rank_and_edge_tables_match_native_detection() {
+    use folo_nn::io::Metadata;
+    use folo_vision::{LoadedEdgeTable, LoadedRankTable, RankTable};
+    let rank = LoadedRankTable::Base(Box::new(RankTable {
+        center: [0.; 25],
+        gain: [1.; 25],
+        bias: [0.; 12],
+        output: [0.; 12],
+        linear: [0.; 25],
+        shift: 1.25,
+        input: [[0.; 12]; 25],
+    }));
+    let mut edge = LoadedEdgeTable::builtin();
+    edge.offset += 1.25;
+    let source = ModelFile::from_bytes(coco_model_bytes()).unwrap();
+    let mut bytes = Vec::new();
+    source
+        .write_with_metadata_edits(&mut bytes, |meta| {
+            meta.insert(Metadata::RANK_TABLE.into(), rank.to_compact_json_string().unwrap());
+            meta.insert(Metadata::EDGE_TABLE.into(), edge.to_json_string().unwrap());
+        })
+        .unwrap();
+    let f = TestFrame::new(160, 128);
+    let preset = InferencePreset::Accurate;
+    let want = native_boxes(bytes.clone(), false, Some(preset), &p_ov(), &f.rgb);
+    let builtin = native_boxes(coco_model_bytes(), false, Some(preset), &p_ov(), &f.rgb);
+    assert!(!want.is_empty() && want != builtin);
+    let det = load_cpu(bytes.clone(), 128);
+    assert_eq!(f.detect(&det, p_opts(preset)).response.boxes, want);
+    if has_gpu() {
+        let gpu = load_gpu(bytes.clone(), 128);
+        let gpu_want = native_boxes(bytes, true, Some(preset), &p_ov(), &f.rgb);
+        let got = f.detect(&gpu, p_opts(preset));
+        assert_boxes_close(&got.response.boxes, &gpu_want, 1e-4, 0.05, true, "embedded");
+    }
+
+    // Profiling resolves Accurate's edge table even before the first timed iteration.
+    let mut bad = Vec::new();
+    source
+        .write_with_metadata_edits(&mut bad, |meta| {
+            meta.insert(Metadata::EDGE_TABLE.into(), "{}".into());
+        })
+        .unwrap();
+    let det = load_cpu(bad, 128);
+    let error = block_on(det.profile(None, ProfileOptions::default())).unwrap_err();
+    assert!(error.contains(Metadata::EDGE_TABLE), "{error}");
+}

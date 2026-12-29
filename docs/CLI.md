@@ -578,8 +578,8 @@ embedded tables while keeping explicit files. A 27-feature table needs a v2 IoU 
 
 The JSON prediction summary and validation record report an active custom table as its file path
 or `"embedded"`. Threshold calibration records the same fingerprint for the same coefficients in
-either location. Exporting fused weights preserves calibration. Model soup and `train --weights`
-discard it, so fit new tables for the resulting weights.
+either location. Exporting fused weights preserves calibration. `weights soup`, `train --weights`
+and `quantize` discard it. Fit new tables for the resulting weights and inference precision.
 
 ### `folo weights soup INPUTS... --output PATH [--weights W1,W2,...] [--no-ema] [--fuse-bn] [--recalibrate-data DIR ...] [--greedy-data DIR ...]`
 

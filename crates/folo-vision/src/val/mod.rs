@@ -695,7 +695,12 @@ fn checked_config<'a>(
     if !cfg.ignore_embedded_tables {
         let tables = model.embedded_tables();
         if cfg.nms.rank_table.is_none()
-            && let Some(rank) = tables.rank(cfg.nms.score, cfg.iou_alpha)?
+            && let Some(rank) = tables.rank(
+                cfg.head.unwrap_or(model.head_mode()),
+                cfg.nms.score,
+                cfg.iou_alpha,
+                model.has_iou_head(),
+            )?
         {
             effective.to_mut().nms.rank_table = Some(rank);
         }

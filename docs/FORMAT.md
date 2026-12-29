@@ -163,8 +163,9 @@ Older files fall back to the built-in COCO coefficients.
 
 [`folo weights tables`](CLI.md#detector-calibration-tables) edits the header and copies all tensor
 bytes, including packed blocks, EMA and optimizer state. Detection weight export, Conv+BN
-fusion and LUT packing preserve both keys. Training transfer and model soup discard them
-because changing weights can invalidate a calibration.
+fusion and LUT packing preserve both keys. `folo train --weights`, `folo weights soup`
+and `folo quantize` discard them because transfer, averaging and int8 inference can change
+the detector outputs. Fit new tables for the resulting model.
 
 ## Packed detector weights
 

@@ -28,6 +28,20 @@ fn attach_inspect_export_soup_and_strip() {
     let edge = LoadedEdgeTable::builtin();
     std::fs::write(t.join("rank.json"), rank.to_json_string().unwrap()).unwrap();
     std::fs::write(t.join("edge.json"), edge.to_json_string().unwrap()).unwrap();
+    for (name, flag) in [
+        ("source.folo", "--clear-rank-table"),
+        ("rank.json", "--rank-table @rank.json"),
+        ("edge.json", "--edge-table @edge.json"),
+    ] {
+        let original = std::fs::read(t.join(name)).unwrap();
+        let missing = format!("missing-{name}");
+        assert!(!t.join(&missing).exists());
+        t.usage(&format!("weights tables @source.folo -o @{missing}/../{name} {flag} --overwrite"));
+        assert_eq!(std::fs::read(t.join(name)).unwrap(), original);
+    }
+    assert!(
+        std::fs::read_dir(&*t).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+    );
     let attach = "weights tables @source.folo -o @both.folo --rank-table @rank.json --edge-table @edge.json";
     let both = json!({"rank_table":true,"edge_table":true});
     assert_match(&t.ok(attach), both.clone());

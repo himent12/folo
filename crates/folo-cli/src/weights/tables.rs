@@ -31,11 +31,6 @@ pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {
     if output.as_os_str().is_empty() || output.is_dir() {
         return Err(usage_err("--output must be a file path"));
     }
-    for path in [Some(&input), args.rank_table.as_ref(), args.edge_table.as_ref()].into_iter().flatten() {
-        if crate::serve_lock::same_dir(output, path) {
-            return Err(usage_err("--output must differ from the input weights and table paths"));
-        }
-    }
     let file = ModelFile::open(&input).map_err(|e| weights_error(COMMAND, &input, e))?;
     let meta = file.metadata();
     let rank = load_rank_table(COMMAND, args.rank_table.as_deref(), None, 0.0)?;
@@ -52,7 +47,8 @@ pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {
     let edge = edge.map(|t| t.to_json_string()).transpose().map_err(eng)?;
     let has_rank = rank.is_some() || (!args.clear_rank_table && meta.rank_table_json().is_some());
     let has_edge = edge.is_some() || (!args.clear_edge_table && meta.edge_table_json().is_some());
-    OutputFile::write_explicit(COMMAND, output, args.overwrite, |w| {
+    let protected = [Some(input.as_path()), args.rank_table.as_deref(), args.edge_table.as_deref()];
+    OutputFile::write_explicit(COMMAND, output, args.overwrite, &protected, |w| {
         file.write_with_metadata_edits(w, |header| {
             // A header edit changes the digest of a known published COCO release.
             if file_has_coco_fit(&file) {

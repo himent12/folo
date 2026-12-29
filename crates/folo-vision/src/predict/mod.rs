@@ -58,9 +58,6 @@ pub struct Predictor {
 // Per-predictor overrides outside PredictConfig. Profiling temporarily clears them as a unit.
 #[derive(Default)]
 struct RuntimeOptions {
-    // Keep auto-selected coefficients out of config() so copying the caller's settings
-    // to a different checkpoint or disabling scoring does not turn them into overrides.
-    embedded_rank: Option<Arc<LoadedRankTable>>,
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
     multi_label: bool,
@@ -216,15 +213,27 @@ pub(crate) fn check_refinement(enabled: bool, in_channels: usize) -> Result<()> 
     Ok(())
 }
 
-fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<Option<Arc<LoadedRankTable>>> {
-    cfg.validate()?;
-    let mut embedded = None;
-    if !cfg.ignore_embedded_tables && cfg.rank_table.is_none() {
-        embedded = model.embedded_tables().rank(cfg.score, cfg.iou_alpha)?;
-    }
-    if cfg.rank_table.as_deref().or(embedded.as_deref()).is_some_and(LoadedRankTable::is_iou_aware)
-        && !model.has_iou_head()
+// A strict load through model().load() can replace the tables without changing the
+// predictor settings. Resolve against the current model, which caches the parsed JSON.
+fn embedded_rank(model: &Detector, cfg: &PredictConfig) -> Result<Option<Arc<LoadedRankTable>>> {
+    if cfg.ignore_embedded_tables
+        || cfg.rank_table.is_some()
+        || cfg.score != crate::fusion::ScoreRule::DflRank
     {
+        return Ok(None);
+    }
+    model.embedded_tables().rank(
+        cfg.head.unwrap_or(model.head_mode()),
+        cfg.score,
+        cfg.iou_alpha,
+        model.has_iou_head(),
+    )
+}
+
+fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()> {
+    cfg.validate()?;
+    embedded_rank(model, cfg)?;
+    if cfg.rank_table.as_deref().is_some_and(LoadedRankTable::is_iou_aware) && !model.has_iou_head() {
         return Err(Error::Config(
             "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
         ));
@@ -234,7 +243,7 @@ fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<Op
         "edge_table requires a 3-channel RGB model, got in_channels = {}",
         model.in_channels()
     );
-    Ok(embedded)
+    Ok(())
 }
 
 impl Predictor {
@@ -303,14 +312,13 @@ impl Predictor {
 
     /// Wrap any [`Detector`] (`folo-*` or `folo2-*`), fusing it and enabling forward plans.
     pub fn from_detector(mut model: Detector, cfg: PredictConfig) -> Result<Self> {
-        let embedded_rank = validate_config_for_model(&model, &cfg)?;
+        validate_config_for_model(&model, &cfg)?;
         if let Some(h) = cfg.head {
             model.set_head_mode(h)?;
         }
         model.fuse()?;
         model.set_forward_plans(true);
-        let options = RuntimeOptions { embedded_rank, ..Default::default() };
-        Ok(Predictor { model, cfg, options, fallback: None })
+        Ok(Predictor { model, cfg, options: RuntimeOptions::default(), fallback: None })
     }
 
     /// [`Predictor::from_detector`] at `precision` (`F32` or `F16` with automatic fallback).
@@ -420,11 +428,10 @@ impl Predictor {
 
     /// Change the settings. `head: None` keeps the current branch.
     pub fn set_config(&mut self, cfg: PredictConfig) -> Result<()> {
-        let embedded_rank = validate_config_for_model(&self.model, &cfg)?;
+        validate_config_for_model(&self.model, &cfg)?;
         if let Some(h) = cfg.head {
             self.model.set_head_mode(h)?;
         }
-        self.options.embedded_rank = embedded_rank;
         self.cfg = cfg;
         Ok(())
     }
@@ -486,11 +493,16 @@ impl Predictor {
         Ok(self)
     }
 
-    pub(crate) fn nms_config(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
-        let mut nms = self.cfg.nms();
-        if let Some(rank) = &self.options.embedded_rank {
-            nms.rank_table = Some(Arc::clone(rank));
+    fn nms_config(&self, nms_override: Option<&NmsOverride>) -> Result<NmsConfig> {
+        let mut nms = self.base_nms(nms_override);
+        if let Some(rank) = embedded_rank(&self.model, &self.cfg)? {
+            nms.rank_table = Some(rank);
         }
+        Ok(nms)
+    }
+
+    fn base_nms(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
+        let mut nms = self.cfg.nms();
         nms.multi_label = self.options.multi_label;
         if let Some(c) = nms_override.and_then(|ov| ov.conf.as_ref()) {
             (nms.conf, nms.per_class_conf, nms.conf_inclusive) =
@@ -701,7 +713,7 @@ impl Predictor {
     ) -> Result<Vec<Prediction>> {
         self.wait_for_device()?;
         let pre = ms(start);
-        let (nms, n) = (self.nms_config(nms_override), batch.len() as f64);
+        let (nms, n) = (self.nms_config(nms_override)?, batch.len() as f64);
         let finish = |mut dets: Vec<Vec<Detection>>| {
             output.adjust(&mut dets, &batch.letterboxes, EdgeInput::Tensor(&batch.input));
             self.finish_detections(&batch, dets)
@@ -756,7 +768,7 @@ impl Predictor {
             // The direct int8 stem consumes one packed u32 per pixel.
             rgb0[..imgs.len() * h * w].chunks_exact_mut(w).for_each(<[_]>::reverse);
         }
-        let (pre, nms, b) = (ms(t0), self.nms_config(nms_override), imgs.len());
+        let (pre, nms, b) = (ms(t0), self.nms_config(nms_override)?, imgs.len());
         macro_rules! run_rgb0 {
             ($m:expr, $allow_lazy:expr, $decode:expr) => {
                 if $allow_lazy && $m.candidates_first_applies(Device::Cpu, &nms) {
@@ -845,7 +857,8 @@ impl Predictor {
         decoded: Vec<(Vec<Xyxy>, Vec<f32>)>,
         nc: usize,
     ) -> Vec<Vec<Detection>> {
-        let (nms, mode) = (self.nms_config(None), self.model.head_mode());
+        // Decoded boxes and scores have no DFL entropy or stride inputs for the rank readout.
+        let (nms, mode) = (self.base_nms(None), self.model.head_mode());
         let dets = decoded.into_par_iter().map(|(b, sc)| postprocess(&b, &sc, nc, &nms, mode)).collect();
         self.finish_detections(batch, dets)
     }

@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use folo_nn::io::Metadata;
 
 use crate::fusion::ScoreRule;
+use crate::model::HeadMode;
 use crate::{Error, LoadedEdgeTable, LoadedRankTable, Result};
 
 // Keep JSON intact through inference loads, clones and export. A malformed unused table
@@ -56,15 +57,22 @@ impl EmbeddedTables {
         }
     }
 
-    pub(crate) fn rank(&self, score: ScoreRule, alpha: f32) -> Result<Option<Arc<LoadedRankTable>>> {
-        let (ScoreRule::DflRank, Some(rank)) = (score, &self.rank) else {
+    pub(crate) fn rank(
+        &self,
+        head: HeadMode,
+        score: ScoreRule,
+        alpha: f32,
+        has_iou_head: bool,
+    ) -> Result<Option<Arc<LoadedRankTable>>> {
+        let (HeadMode::O2m, ScoreRule::DflRank, Some(rank)) = (head, score, &self.rank) else {
             return Ok(None);
         };
         let rank = rank.get(Metadata::RANK_TABLE, LoadedRankTable::from_json_str)?;
         config_error_if!(
-            rank.is_iou_aware() && alpha > 0.0,
-            "embedded 27-feature IoU folo.rank_table requires iou_alpha == 0.0 (pass --iou-alpha 0 or --no-embedded-tables)"
+            rank.is_iou_aware() && !has_iou_head,
+            "embedded 27-feature IoU folo.rank_table requires a FOLO v2 model with an iou_head"
         );
+        config_error_if!(rank.is_iou_aware() && alpha > 0.0, "{}", LoadedRankTable::EMBEDDED_ALPHA_ERROR);
         Ok(Some(rank))
     }
 

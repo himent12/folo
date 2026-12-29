@@ -76,7 +76,10 @@ impl Detector {
             multi_view: MultiViewMode::SinglePass,
             ..PresetOverrides::default()
         };
-        let resolved = resolve_all_presets(&profile, task, &overrides).map_err(err)?;
+        let [fast, balanced, accurate] = resolve_all_presets(&profile, task, &overrides)
+            .map_err(err)?
+            .map(|r| r.with_model_tables(self.predictor.borrow().detector()).map_err(err));
+        let resolved = [fast?, balanced?, accurate?];
         for r in &resolved {
             super::validate_imgsz(r.imgsz)?;
         }

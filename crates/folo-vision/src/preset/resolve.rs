@@ -321,6 +321,9 @@ pub fn nms_kind_as_str(kind: NmsKind) -> &'static str {
     }
 }
 
+const EDGE_ADVISORY: &str = "explicit refine_edges enabled on";
+const RANK_ADVISORY: &str = "explicit score=dfl-rank enabled on";
+
 impl ResolvedInference {
     /// Resolve active model-specific readouts for reporting and threshold calibration.
     /// Predictors and validators also perform this lookup when given a bare config.
@@ -328,11 +331,15 @@ impl ResolvedInference {
         if !self.ignore_embedded_tables {
             let tables = model.embedded_tables();
             if self.rank_table.is_none() {
-                self.rank_table = tables.rank(self.score, self.iou_alpha)?;
+                self.rank_table = tables.rank(self.head, self.score, self.iou_alpha, model.has_iou_head())?;
             }
             if self.refine_edges && self.edge_table.is_none() {
                 self.edge_table = tables.edge()?;
             }
+            self.notes.retain(|note| {
+                !(self.rank_table.is_some() && note.starts_with(RANK_ADVISORY)
+                    || self.edge_table.is_some() && note.starts_with(EDGE_ADVISORY))
+            });
             self.validate(&model.checkpoint_profile())?;
         }
         Ok(self)
@@ -615,7 +622,7 @@ pub fn resolve_inference(
         crate::predict::check_refinement(true, profile.in_channels)?;
         if tier != CheckpointTier::CocoO2m && ov.edge_table.is_none() {
             notes.push(format!(
-                "explicit refine_edges enabled on {} checkpoint (the built-in table was fitted on COCO 640px o2m + SEBF + DFL-Rank; validate on your dataset)",
+                "{EDGE_ADVISORY} {} checkpoint (the built-in table was fitted on COCO 640px o2m + SEBF + DFL-Rank; validate on your dataset)",
                 tier.as_str()
             ));
         }
@@ -629,9 +636,13 @@ pub fn resolve_inference(
             "head o2o uses NMS-free top-k selection; explicit fusion and score settings are ignored".into(),
         );
     }
-    if ov.score == Some(ScoreRule::DflRank) && tier != CheckpointTier::CocoO2m && head == HeadMode::O2m {
+    if ov.score == Some(ScoreRule::DflRank)
+        && ov.rank_table.is_none()
+        && tier != CheckpointTier::CocoO2m
+        && head == HeadMode::O2m
+    {
         notes.push(format!(
-            "explicit score=dfl-rank enabled on {} checkpoint (the built-in table was fitted on COCO o2m with reg_max=16 and strides [8, 16, 32])",
+            "{RANK_ADVISORY} {} checkpoint (the built-in table was fitted on COCO o2m with reg_max=16 and strides [8, 16, 32])",
             tier.as_str()
         ));
     }

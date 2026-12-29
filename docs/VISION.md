@@ -590,7 +590,9 @@ tables) so per-model Box-Edges fits match the target model's DFL-Rank distributi
 Strict inference loads of v1 and v2 detectors retain the optional
 [calibration JSON](FORMAT.md#detector-calibration-tables) through fusion and export.
 `Predictor` and the `val::validate*` functions parse and cache each table on first use.
-`ScoreRule::DflRank` selects the rank table. Edge refinement selects the edge table, including
+`ScoreRule::DflRank` selects the rank table on the one-to-many head. The one-to-one
+head skips ranking. Reloading compatible weights replaces the cached tables, even if the
+predictor settings stay the same. Edge refinement selects the edge table, including
 per-call requests such as `predict_with_edges(image, true)`. An inactive table is never parsed.
 A malformed selected table returns `Error::Config` naming the key.
 
