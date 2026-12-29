@@ -27,7 +27,10 @@ fn missing_child_of_drive_root_uses_the_canonical_prefix() {
     child.push("-missing");
     let path = drive.join(&child);
     assert!(!path.try_exists().unwrap());
-    assert_eq!(resolve_dir(&path).unwrap(), drive.canonicalize().unwrap().join(child));
+    assert_eq!(resolve_dir(&path).unwrap(), drive.canonicalize().unwrap().join(&child));
+    let (walked, barriers) = walk_components(PathBuf::new(), &path, true).unwrap();
+    assert_eq!(walked, drive.canonicalize().unwrap().join(child));
+    assert!(barriers.is_empty());
 }
 
 #[test]
@@ -239,4 +242,13 @@ fn unicode_alias_check_matches_nfc_nfd_and_ascii_boundary_without_false_ascii_hi
     assert!(!could_alias_unicode(nfc, Path::new("/out/ae\u{0301}.jpg")));
     assert!(!could_alias_unicode(nfc, Path::new("/out/ae\u{0301}")));
     assert!(!could_alias_unicode(nfc, Path::new("/other/ae\u{0301}.png")));
+
+    // Exercise MissingSet symmetrically in both insertion/query directions.
+    let mut set = MissingSet::default();
+    set.insert(PathBuf::from("/out/s.png"), "ascii-s");
+    assert_eq!(set.get(Path::new("/out/\u{017f}.png")), Some("ascii-s"));
+    set.insert(PathBuf::from("/out/\u{212a}.png"), "kelvin");
+    assert_eq!(set.get(Path::new("/out/k.png")), Some("kelvin"));
+    set.insert(nfc.to_path_buf(), "nfc");
+    assert_eq!(set.get(nfd), Some("nfc"));
 }

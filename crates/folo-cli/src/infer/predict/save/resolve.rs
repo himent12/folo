@@ -93,6 +93,10 @@ pub(super) fn walk_components(
             }
         }
     }
+    #[cfg(windows)]
+    if missing_depth == 0 && resolved.parent().is_none() && resolved.has_root() {
+        resolved = fs::canonicalize(&resolved)?;
+    }
     if let Some(name) = final_name {
         resolved.push(name);
     }
@@ -190,7 +194,7 @@ pub(super) fn could_alias_unicode(a: &Path, b: &Path) -> bool {
 
 pub(super) struct MissingSet<V> {
     exact: HashMap<String, V>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     non_ascii: Vec<(PathBuf, V)>,
 }
 
@@ -198,30 +202,42 @@ impl<V> Default for MissingSet<V> {
     fn default() -> Self {
         Self {
             exact: HashMap::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", test))]
             non_ascii: Vec::new(),
         }
     }
 }
 
 impl<V: Copy> MissingSet<V> {
+    fn key(path: &Path) -> String {
+        let lower = path.to_string_lossy().to_lowercase();
+        #[cfg(any(target_os = "macos", test))]
+        {
+            fold_ascii_boundary(&lower).into_owned()
+        }
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            lower
+        }
+    }
+
     pub(super) fn insert(&mut self, path: PathBuf, value: V) {
-        let key = path.to_string_lossy().to_lowercase();
+        let key = Self::key(&path);
         if self.exact.contains_key(&key) {
             return;
         }
         self.exact.insert(key, value);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", test))]
         if !path.as_os_str().is_ascii() {
             self.non_ascii.push((path, value));
         }
     }
 
     pub(super) fn get(&self, path: &Path) -> Option<V> {
-        if let Some(&v) = self.exact.get(&path.to_string_lossy().to_lowercase()) {
+        if let Some(&v) = self.exact.get(&Self::key(path)) {
             return Some(v);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", test))]
         if !self.non_ascii.is_empty()
             && let Some((_, v)) = self.non_ascii.iter().find(|(p, _)| could_alias_unicode(p, path))
         {
@@ -232,6 +248,18 @@ impl<V: Copy> MissingSet<V> {
 
     pub(super) fn contains(&self, path: &Path) -> bool {
         self.get(path).is_some()
+    }
+}
+
+pub(super) fn missing_path_matches(a: &Path, b: &Path) -> bool {
+    let exact = MissingSet::<()>::key(a) == MissingSet::<()>::key(b);
+    #[cfg(any(target_os = "macos", test))]
+    {
+        exact || could_alias_unicode(a, b)
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    {
+        exact
     }
 }
 

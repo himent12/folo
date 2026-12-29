@@ -415,6 +415,26 @@ fn predict_save_refuses_dangling_output_link_that_becomes_a_directory_link() {
     t.err_msg(2, "usage", "out/z.png", "predict --model @model.folo @src --save @out");
     assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("d"));
     assert!(!t.join("out/d").exists());
+
+    // Even a single save creating its own missing barrier before '..' must not replace a link to it.
+    let self_link = t.join("out/same.png");
+    symlink("t", &self_link).unwrap();
+    t.err_msg(2, "usage", "out/t/../same.png", "predict --model @model.folo @in/a/same.png --save @out/t/..");
+    assert_eq!(std::fs::read_link(&self_link).unwrap(), Path::new("t"));
+    assert!(!t.join("out/t").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_expands_nested_missing_barriers_before_parent_activation() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-nested-barrier");
+    let real = t.join("out/real.png");
+    std::fs::copy(t.join("in/b/same.png"), &real).unwrap();
+    let input = t.join("in/a/z.png");
+    symlink("../../out/x/../real.png", &input).unwrap();
+    t.err_msg(2, "usage", "in/a/z.png", "predict --model @model.folo @in/a --save @out/x/y/../..");
+    assert!(!t.join("out/x").exists() && !input.exists());
 }
 
 #[cfg(unix)]

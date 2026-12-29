@@ -16,7 +16,8 @@ use folo_data::ImageFormat;
 #[cfg(not(unix))]
 use self::resolve::link_key;
 use self::resolve::{
-    MissingSet, missing_ancestors, parent_dir, redirected, resolve_dir_with_barriers, walk_components,
+    MissingSet, missing_ancestors, missing_path_matches, parent_dir, redirected, resolve_dir_with_barriers,
+    walk_components,
 };
 use crate::bench::{io_err, usage_err};
 use crate::output::CliError;
@@ -316,13 +317,22 @@ impl<'a> Checked<'a> {
         }
     }
 
-    fn dangling_link_becomes_dir(&mut self, link_path: &Path) -> io::Result<bool> {
+    fn dir_will_exist(&self, dir: &Path, current_created: &[PathBuf]) -> bool {
+        self.created_dirs.contains(dir)
+            || current_created.iter().any(|planned| missing_path_matches(planned, dir))
+    }
+
+    fn dangling_link_becomes_dir(
+        &mut self,
+        link_path: &Path,
+        current_created: &[PathBuf],
+    ) -> io::Result<bool> {
         let mut path = link_path.to_owned();
         let mut seen = HashSet::new();
         loop {
             let target = fs::read_link(&path)?;
             let (next, barriers) = self.resolve_link_target(&path, &target)?;
-            if !barriers.iter().all(|b| self.created_dirs.contains(b)) {
+            if !barriers.iter().all(|b| self.dir_will_exist(b, current_created)) {
                 return Ok(false);
             }
             path = next;
@@ -335,7 +345,7 @@ impl<'a> Checked<'a> {
                 }
                 Ok(meta) => return Ok(meta.is_dir()),
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return Ok(self.created_dirs.contains(&path));
+                    return Ok(self.dir_will_exist(&path, current_created));
                 }
                 Err(e) => return Err(e),
             }
@@ -355,7 +365,9 @@ impl<'a> Checked<'a> {
             (real, barriers)
         };
         let mut missing = missing_ancestors(&real)?;
-        missing.extend(barriers);
+        for barrier in barriers {
+            missing.extend(missing_ancestors(&barrier)?);
+        }
         let value = (real, missing);
         self.parents.insert(parent.to_owned(), value.clone());
         Ok(value)
@@ -451,7 +463,7 @@ impl<'a> Checked<'a> {
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if redirected(&meta) && self.dangling_link_becomes_dir(lookup)? {
+                if redirected(&meta) && self.dangling_link_becomes_dir(lookup, &created_dirs)? {
                     return Ok(Reservation::DirectoryLink);
                 }
             }
