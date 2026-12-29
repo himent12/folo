@@ -92,6 +92,410 @@ fn predict_protects_unselected_inputs_through_a_save_link() {
     assert_eq!(std::fs::read(t.join("input/sub/a.jpg")).unwrap(), b"skipped");
 }
 
+fn save_fixture(tag: &str) -> Cli {
+    let t = Cli::new(tag).cpu();
+    super::common::save_tiny_model(&t.join("model.folo"), &["box"], Some(32), 3);
+    for (dir, color) in [("a", [255u8, 0, 0]), ("b", [0u8, 0, 255])] {
+        let parent = t.join("in").join(dir);
+        std::fs::create_dir_all(&parent).unwrap();
+        image::RgbImage::from_pixel(32, 32, image::Rgb(color)).save(parent.join("same.png")).unwrap();
+    }
+    std::fs::create_dir(t.join("out")).unwrap();
+    t
+}
+
+#[test]
+fn predict_save_reserves_both_annotations_through_linked_parents() {
+    let t = save_fixture("cli-predict-save-linked");
+    let shared = t.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let _links = (DirLink::new(&shared, t.join("out/a")), DirLink::new(&shared, t.join("out/b")));
+    let command = "predict --model @model.folo @in --conf 0 --max-det 1 --save";
+    let before = ["a", "b"].map(|d| std::fs::read(t.join(format!("in/{d}/same.png"))).unwrap());
+    t.ok(&format!("{command} @control"));
+    let lines = t.lines(&format!("{command} @out"));
+    let predictions = events_of(&lines, "prediction");
+    assert_eq!(predictions.len(), 2);
+    for (i, (dir, name)) in [("a", "same.png"), ("b", "same_2.png")].into_iter().enumerate() {
+        let expected = std::fs::read(t.join(format!("control/{dir}/same.png"))).unwrap();
+        assert_eq!(Path::new(vs(&predictions[i]["saved"])), t.join("out").join(dir).join(name));
+        assert_eq!(std::fs::read(shared.join(name)).unwrap(), expected);
+        assert_eq!(std::fs::read(t.join(format!("in/{dir}/same.png"))).unwrap(), before[i]);
+    }
+    assert_ne!(
+        std::fs::read(shared.join("same.png")).unwrap(),
+        std::fs::read(shared.join("same_2.png")).unwrap()
+    );
+}
+
+#[test]
+fn predict_save_protects_skipped_inputs_even_after_numbering() {
+    let t = save_fixture("cli-predict-save-numbered");
+    let target = t.join("in/c");
+    std::fs::create_dir(&target).unwrap();
+    let _links = (DirLink::new(&target, t.join("out/a")), DirLink::new(&target, t.join("out/b")));
+    std::fs::write(target.join("same_2.png"), b"skipped original").unwrap();
+    t.err_msg(2, "usage", "in/c/same_2.png", "predict --model @model.folo @in --max-frames 2 --save @out");
+    assert_eq!(std::fs::read(target.join("same_2.png")).unwrap(), b"skipped original");
+    assert!(!target.join("same.png").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_respects_the_volume_spelling_of_a_skipped_input() {
+    let t = save_fixture("cli-predict-save-casefold");
+    let target = t.join("in/c");
+    std::fs::create_dir(&target).unwrap();
+    let _links = (DirLink::new(&target, t.join("out/a")), DirLink::new(&target, t.join("out/b")));
+    let skipped = target.join("SAME_2.PNG");
+    std::fs::write(&skipped, b"original").unwrap();
+    let command = "predict --model @model.folo @in --max-frames 2 --save @out";
+    if target.join("same_2.png").try_exists().unwrap() {
+        t.err_msg(2, "usage", "in/c/SAME_2.PNG", command);
+        assert!(!target.join("same.png").exists());
+    } else {
+        t.ok(command);
+        assert!(target.join("same.png").is_file() && target.join("same_2.png").is_file());
+    }
+    assert_eq!(std::fs::read(skipped).unwrap(), b"original");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn predict_save_replaces_a_separate_hard_link_to_a_dangling_symlink() {
+    let t = save_fixture("cli-predict-save-hard-linked-symlink");
+    let input = t.join("in/b/same.png");
+    let copy = t.join("out/a/same.png");
+    std::fs::remove_file(&input).unwrap();
+    std::os::unix::fs::symlink("missing.png", &input).unwrap();
+    std::fs::create_dir(t.join("out/a")).unwrap();
+    std::fs::hard_link(&input, &copy).unwrap();
+    assert_eq!(std::fs::read_link(&copy).unwrap(), Path::new("missing.png"));
+    t.ok("predict --model @model.folo @in --max-frames 1 --save @out");
+    assert_eq!(std::fs::read_link(&input).unwrap(), Path::new("missing.png"));
+    assert!(!copy.is_symlink() && image::open(copy).is_ok());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn predict_save_preserves_dangling_input_entries_and_names_the_threatened_source() {
+    let t = save_fixture("cli-predict-save-dangling");
+    let _redirect = DirLink::new(&t.join("in/b"), t.join("out/a"));
+    let skipped = t.join("in/b/same.png");
+    let bytes = std::fs::read(&skipped).unwrap();
+    let command = "predict --model @model.folo @in --vid-stride 2 --save @out";
+    t.err_msg(2, "usage", "in/b/same.png", command);
+    assert_eq!(std::fs::read(&skipped).unwrap(), bytes);
+    std::fs::remove_file(&skipped).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("missing.png", &skipped).unwrap();
+    #[cfg(windows)]
+    let _junction = {
+        let tmp = t.join("gone");
+        std::fs::create_dir(&tmp).unwrap();
+        let link = DirLink::new(&tmp, t.join("in/b/SAME.PNG"));
+        std::fs::remove_dir(tmp).unwrap();
+        link
+    };
+    let before = std::fs::read_link(&skipped).unwrap();
+    t.err_msg(2, "usage", "would overwrite", command);
+    assert_eq!(std::fs::read_link(&skipped).unwrap(), before);
+}
+
+#[test]
+fn predict_save_cannot_replace_an_input_directory_link() {
+    let t = save_fixture("cli-predict-save-ancestor");
+    let real = t.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = t.join("in/b/same.png");
+    let bytes = std::fs::read(&link).unwrap();
+    std::fs::write(real.join("child.png"), &bytes).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    let _links = (DirLink::new(&real, link.clone()), DirLink::new(&t.join("in/b"), t.join("out/a")));
+    let before = std::fs::read_link(&link).unwrap();
+    for flags in ["--batch 1", "--batch 2", "--max-frames 1"] {
+        t.err_msg(
+            2,
+            "usage",
+            "in/b/same.png/child.png",
+            &format!("predict --model @model.folo @in --save @out {flags}"),
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), before);
+        assert_eq!(std::fs::read(link.join("child.png")).unwrap(), bytes);
+        assert!(!t.join("out/b").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_cannot_feed_an_annotation_to_a_dangling_input() {
+    let t = save_fixture("cli-predict-save-feedback");
+    let link = t.join("in/b/same.png");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../../new/a/same.png", &link).unwrap();
+    for flags in ["--batch 1", "--batch 2", "--max-frames 1"] {
+        t.err_msg(
+            2,
+            "usage",
+            "in/b/same.png",
+            &format!("predict --model @model.folo @in --save @new {flags}"),
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../../new/a/same.png"));
+        assert!(!t.join("new").exists());
+    }
+    // A different folder leaves the broken input as an ordinary per-image error.
+    let lines = t.lines("predict --model @model.folo @in --save @out");
+    assert_match(&lines[1], json!({"event":"error","error":{"code":"image_decode_failed"}}));
+    assert!(t.join("out/a/same.png").is_file() && !link.exists());
+}
+
+#[test]
+fn predict_save_checks_relative_directory_links_from_the_current_directory() {
+    let t = save_fixture("cli-predict-save-relative");
+    let cwd = t.join("cwd");
+    std::fs::create_dir_all(cwd.join("out")).unwrap();
+    std::fs::write(cwd.join("out/prior"), b"existing").unwrap();
+    let _links =
+        (DirLink::new(&t.join("in/a"), cwd.join("in")), DirLink::new(&t.join("in/a"), cwd.join("same.png")));
+    let run = |src: &str, out: &str| {
+        run_cmd_json(folo_cmd().current_dir(&cwd).args([
+            "predict",
+            "--model",
+            "../model.folo",
+            "--device",
+            "cpu",
+            "--json",
+            src,
+            "--save",
+            out,
+        ]))
+    };
+    for src in ["in", "in/same.png", "./in"] {
+        let (code, lines, stderr) = run(src, "out");
+        assert_eq!(code, 0, "{src}: {stderr}");
+        assert_eq!(lines[0]["saved"], "out/same.png");
+        assert!(cwd.join("out/same.png").is_file());
+    }
+    let link = cwd.join("same.png");
+    let before = std::fs::read_link(&link).unwrap();
+    let (code, lines, _) = run("same.png", ".");
+    assert_eq!((code, lines.len()), (2, 1));
+    assert_eq!(lines[0]["error"]["code"], "usage");
+    assert_eq!(std::fs::read_link(&link).unwrap(), before);
+    assert_eq!(std::fs::read(cwd.join("out/prior")).unwrap(), b"existing");
+}
+
+#[test]
+fn predict_save_resolves_a_relative_dangling_target_from_its_linked_parent() {
+    let t = save_fixture("cli-predict-save-relative-target");
+    let sub = t.join("real/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let _link = DirLink::new(&sub, t.join("in/b/linked"));
+    let target = Path::new("..").join("new").join("a").join("same.png");
+    let dangling = sub.join("same.png");
+    if !super::common::try_file_symlink(&target, &dangling) {
+        return;
+    }
+    let before = std::fs::read_link(&dangling).unwrap();
+    t.err_msg(
+        2,
+        "usage",
+        "in/b/linked/same.png",
+        "predict --model @model.folo @in --max-frames 1 --save @real/new",
+    );
+    assert_eq!(std::fs::read_link(dangling).unwrap(), before);
+    assert!(!t.join("real/new").exists());
+}
+
+#[test]
+fn predict_save_keeps_directory_links_used_by_other_annotations_in_both_orders() {
+    let t = save_fixture("cli-predict-save-shared-link");
+    let shared = t.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let link = t.join("out/same.png");
+    let _redirect = DirLink::new(&shared, link.clone());
+    let before = std::fs::read_link(&link).unwrap();
+    std::fs::create_dir_all(t.join("nested/same.png")).unwrap();
+    std::fs::copy(t.join("in/b/same.png"), t.join("nested/same.png/child.png")).unwrap();
+    for sources in ["@nested @in/a/same.png", "@in/a/same.png @nested"] {
+        t.err_msg(2, "usage", "out/same.png", &format!("predict --model @model.folo {sources} --save @out"));
+        assert_eq!(std::fs::read_link(&link).unwrap(), before);
+        assert!(!shared.join("child.png").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_preserves_a_directory_link_inside_a_skipped_symlink_target() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-indirect");
+    let link = t.join("out/same.png");
+    symlink("../in/b", &link).unwrap();
+    let skipped = t.join("in/a/z.png");
+    symlink("../../out/same.png/same.png", &skipped).unwrap();
+    let original = std::fs::read(&skipped).unwrap();
+    t.err_msg(2, "usage", "out/same.png", "predict --model @model.folo @in/a --max-frames 1 --save @out");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../in/b"));
+    assert_eq!(std::fs::read(&skipped).unwrap(), original);
+
+    // A separate link to an unrelated regular file is still replaceable.
+    std::fs::create_dir(t.join("other")).unwrap();
+    symlink("../in/b/same.png", t.join("other/same.png")).unwrap();
+    t.ok("predict --model @model.folo @in/a/same.png --save @other");
+    assert!(!t.join("other/same.png").is_symlink());
+    assert_eq!(std::fs::read(&skipped).unwrap(), original);
+}
+
+#[test]
+fn predict_save_protects_an_existing_target_behind_a_missing_parent() {
+    let t = save_fixture("cli-predict-save-projected");
+    let dst = t.join("out/same.png");
+    std::fs::copy(t.join("in/b/same.png"), &dst).unwrap();
+    let original = std::fs::read(&dst).unwrap();
+    std::fs::create_dir(t.join("in/a/t")).unwrap();
+    std::fs::copy(t.join("in/b/same.png"), t.join("in/a/t/b.png")).unwrap();
+    let input = t.join("in/a/z.png");
+    let target = Path::new("..").join("..").join("out").join("t").join("..").join("same.png");
+    if !super::common::try_file_symlink(&target, &input) {
+        return;
+    }
+    for batch in [1, 3] {
+        t.err_msg(
+            2,
+            "usage",
+            "in/a/z.png",
+            &format!("predict --model @model.folo @in/a --batch {batch} --save @out"),
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), original);
+        assert!(!t.join("out/t").exists());
+        #[cfg(unix)]
+        assert!(!input.exists());
+    }
+    // Saving to an unrelated folder must still succeed (projection must not poison unknown).
+    t.ok("predict --model @model.folo @in/a --save @other");
+    assert!(t.join("other/same.png").is_file() && t.join("other/t/b.png").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_protects_projected_multihop_and_parent_activation() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-projected-chain");
+    let real = t.join("out/real.png");
+    std::fs::copy(t.join("in/b/same.png"), &real).unwrap();
+    let original = std::fs::read(&real).unwrap();
+    symlink("real.png", t.join("out/mid.png")).unwrap();
+    std::fs::create_dir(t.join("in/a/t")).unwrap();
+    std::fs::copy(t.join("in/b/same.png"), t.join("in/a/t/b.png")).unwrap();
+    let input = t.join("in/a/z.png");
+    symlink("../../out/t/../mid.png", &input).unwrap();
+    // Creating out/t would activate in/a/z.png -> out/mid.png -> out/real.png even without replacing real.png.
+    for batch in [1, 3] {
+        t.err_msg(
+            2,
+            "usage",
+            "in/a/z.png",
+            &format!("predict --model @model.folo @in/a --batch {batch} --save @out"),
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+        assert!(!t.join("out/t").exists() && !input.exists());
+    }
+    // Multi-hop projection must not poison saves to unrelated folders.
+    t.ok("predict --model @model.folo @in/a --save @other");
+    assert!(t.join("other/same.png").is_file() && t.join("other/t/b.png").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_refuses_dangling_output_link_that_becomes_a_directory_link() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-dangling-dir-link");
+    std::fs::create_dir_all(t.join("src/d")).unwrap();
+    std::fs::copy(t.join("in/a/same.png"), t.join("src/d/child.png")).unwrap();
+    std::fs::copy(t.join("in/b/same.png"), t.join("src/z.png")).unwrap();
+    let link = t.join("out/z.png");
+    symlink("d", &link).unwrap();
+    t.err_msg(2, "usage", "out/z.png", "predict --model @model.folo @src --save @out");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("d"));
+    assert!(!t.join("out/d").exists());
+
+    // Even a single save creating its own missing barrier before '..' must not replace a link to it.
+    let self_link = t.join("out/same.png");
+    symlink("t", &self_link).unwrap();
+    t.err_msg(2, "usage", "out/t/../same.png", "predict --model @model.folo @in/a/same.png --save @out/t/..");
+    assert_eq!(std::fs::read_link(&self_link).unwrap(), Path::new("t"));
+    assert!(!t.join("out/t").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_expands_nested_missing_barriers_before_parent_activation() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-nested-barrier");
+    let real = t.join("out/real.png");
+    std::fs::copy(t.join("in/b/same.png"), &real).unwrap();
+    let input = t.join("in/a/z.png");
+    symlink("../../out/x/../real.png", &input).unwrap();
+    t.err_msg(2, "usage", "in/a/z.png", "predict --model @model.folo @in/a --save @out/x/y/../..");
+    assert!(!t.join("out/x").exists() && !input.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_numbers_taken_case_alias_before_missing_target_check() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-used-before-missing");
+    let shared = t.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("SAME.png"), b"old unrelated").unwrap();
+    if shared.join("same.png").try_exists().unwrap() {
+        // Case-insensitive volume: SAME.png already exists at same.png.
+        return;
+    }
+    std::fs::rename(t.join("in/a/same.png"), t.join("in/a/SAME.png")).unwrap();
+    std::fs::create_dir(t.join("in/c")).unwrap();
+    symlink("../../shared/same.png", t.join("in/c/broken.png")).unwrap();
+    let _links = (DirLink::new(&shared, t.join("out/a")), DirLink::new(&shared, t.join("out/b")));
+    t.ok("predict --model @model.folo @in --max-frames 2 --save @out");
+    assert!(shared.join("SAME.png").is_file());
+    assert!(shared.join("same_2.png").is_file());
+    assert!(!shared.join("same.png").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn predict_save_protects_unicode_normalized_dangling_input_target() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-apfs-unicode");
+    std::fs::create_dir(t.join("src")).unwrap();
+    std::fs::copy(t.join("in/a/same.png"), t.join("src/a\u{00e9}.png")).unwrap();
+    let dangling = t.join("src/z.png");
+    symlink("../out/ae\u{0301}.png", &dangling).unwrap();
+    for batch in [1, 2] {
+        t.err_msg(
+            2,
+            "usage",
+            "src/z.png",
+            &format!("predict --model @model.folo @src --batch {batch} --save @out"),
+        );
+        assert!(!t.join("out/a\u{00e9}.png").exists() && !dangling.exists());
+    }
+}
+
+#[test]
+fn predict_save_does_not_report_a_write_error_for_a_failed_decode() {
+    let t = save_fixture("cli-predict-save-failed-decode");
+    std::fs::write(t.join("in/a/same.png"), b"not an image").unwrap();
+    let tmp = t.join("gone");
+    std::fs::create_dir(&tmp).unwrap();
+    let _link = DirLink::new(&tmp, t.join("out/a"));
+    std::fs::remove_dir(tmp).unwrap();
+    let lines = t.lines("predict --model @model.folo @in --save @out");
+    assert_match(&lines[0], json!({"event":"error", "error":{"code":"image_decode_failed"}}));
+    assert_eq!(lines[1]["event"], "prediction");
+    assert_match(lines.last().unwrap(), json!({"event":"done","images":1,"failed":1}));
+}
+
 #[test]
 fn export_weights_preserves_metadata() {
     let t = Cli::new("cli-export-weights-meta").cpu();

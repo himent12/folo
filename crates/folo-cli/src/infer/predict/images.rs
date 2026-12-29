@@ -1,29 +1,30 @@
 //! Static image & directory batch inference for `folo predict`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use folo_api::json;
-use folo_data::ImageFormat;
 use serde_json::json;
 
-use crate::bench::{io_err, not_found_err, rt_err, usage_err};
+use crate::bench::{io_err, not_found_err, rt_err};
 use crate::cli::PredictArgs;
 use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::video_writer::VideoWriter;
-use super::{PredictSession, box_summary, boxes_json, image_line, save_frame};
+use super::{PredictSession, box_summary, boxes_json, image_line, save, save_frame};
+
+/// Retain the directory walk's file-type information for save planning.
+#[derive(Default)]
+pub(super) struct Images {
+    pub(super) paths: Vec<(PathBuf, PathBuf)>,
+    may_have_dangling_links: bool,
+}
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
-pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, CliError> {
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        ancestors: &mut Vec<PathBuf>,
-        out: &mut Vec<(PathBuf, PathBuf)>,
-    ) -> std::io::Result<()> {
+pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
+    fn walk(root: &Path, dir: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Images) -> std::io::Result<()> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir)?.flatten() {
             let name = entry.file_name();
@@ -52,60 +53,28 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Vec<(PathBuf, PathBu
                 }
             } else if regular || folo_data::is_image_path(&p) {
                 let rel = p.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| p.clone());
-                out.push((p, rel));
+                // A dangling image link can point to a future annotation, even in a new tree.
+                out.may_have_dangling_links |= !regular;
+                out.paths.push((p, rel));
             }
         }
         Ok(())
     }
-    let mut out = Vec::new();
+    let mut out = Images::default();
     for s in sources {
         if s.is_dir() {
             let mut ancestors = std::fs::canonicalize(s).into_iter().collect();
             walk(s, s, &mut ancestors, &mut out)
                 .map_err(|e| io_err(format!("cannot read {}: {e}", json::path(s))))?;
         } else if s.is_file() {
-            out.push((s.clone(), s.file_name().map_or_else(|| PathBuf::from("image"), PathBuf::from)));
+            out.paths.push((s.clone(), s.file_name().map_or_else(|| PathBuf::from("image"), PathBuf::from)));
         } else {
             return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(s))));
         }
     }
-    if out.is_empty() {
+    if out.paths.is_empty() {
         return Err(not_found_err("path_not_found", "no images found in the given sources")
             .hint(format!("supported extensions: {}", folo_data::IMAGE_EXTENSIONS.join(", "))));
-    }
-    Ok(out)
-}
-
-fn canonical_inputs(images: &[(PathBuf, PathBuf)]) -> HashSet<PathBuf> {
-    images.iter().filter_map(|(p, _)| std::fs::canonicalize(p).ok()).collect()
-}
-
-/// Computes `--save` destinations (`_2`, `_3`, … on case-insensitive collisions), refusing to overwrite inputs.
-fn save_paths(
-    dir: &Path,
-    selected: &[(PathBuf, PathBuf)],
-    inputs: &HashSet<PathBuf>,
-) -> Result<Vec<(PathBuf, ImageFormat)>, CliError> {
-    let (mut used, mut out) = (HashSet::new(), Vec::with_capacity(selected.len()));
-    for (path, rel) in selected {
-        let (fmt, ext) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-            (ImageFormat::Png, "png")
-        } else {
-            (ImageFormat::Jpeg(92), "jpg")
-        };
-        let base = dir.join(rel).with_extension("");
-        let mut dst = PathBuf::from(format!("{}.{ext}", base.display()));
-        for i in 2u32.. {
-            if used.insert(dst.to_string_lossy().to_lowercase()) {
-                break;
-            }
-            dst = PathBuf::from(format!("{}_{i}.{ext}", base.display()));
-        }
-        if std::fs::canonicalize(&dst).ok().is_some_and(|c| inputs.contains(&c)) {
-            return Err(usage_err(format!("--save would overwrite the input image {}", json::path(path)))
-                .hint("pass a --save folder outside the source folders"));
-        }
-        out.push((dst, fmt));
     }
     Ok(out)
 }
@@ -178,14 +147,19 @@ fn for_each_chunk(
 
 pub(super) fn run_images(
     mut session: PredictSession,
-    mut images: Vec<(PathBuf, PathBuf)>,
+    inputs: Images,
     args: &PredictArgs,
     out: Out,
 ) -> Result<(), CliError> {
     let eng = |e| crate::engine::engine_error("predict", e);
+    let Images { paths: mut images, may_have_dangling_links } = inputs;
     // Protect even skipped inputs before consuming the list.
-    let save = args.save.as_deref().map(|dir| (dir, canonical_inputs(&images)));
     let limit = args.max_frames.unwrap_or(usize::MAX);
+    let dests = args
+        .save
+        .as_deref()
+        .map(|dir| save::plan(dir, &images, args.vid_stride, limit, may_have_dangling_links))
+        .transpose()?;
     if args.vid_stride > 1 {
         images = images.into_iter().step_by(args.vid_stride).take(limit).collect();
     } else if limit < images.len() {
@@ -195,7 +169,6 @@ pub(super) fn run_images(
             images.shrink_to_fit();
         }
     }
-    let dests = save.map(|(dir, inputs)| save_paths(dir, &images, &inputs)).transpose()?;
     let (mut boxes, mut failed, mut frame_index) = (0usize, 0usize, 0usize);
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let t_all = Instant::now();
@@ -227,7 +200,7 @@ pub(super) fn run_images(
             let ti = p.timing;
             let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
             boxes += count;
-            let destination = dests.as_ref().map(|d| (d[i].0.as_path(), d[i].1));
+            let destination = dests.as_ref().map(|d| d[i].output()).transpose()?;
             let saved =
                 save_frame(&mut img, tracks.as_deref(), &p.detections, destination, video_writer.as_mut())?;
             let classes = session.predictor.classes();
@@ -300,7 +273,8 @@ mod tests {
         let explicit = root.join("notes.txt");
         let mut expected = vec![(explicit.clone(), PathBuf::from("notes.txt"))];
         expected.extend(names.map(|name| (root.join(name), PathBuf::from(name))));
-        assert_eq!(collect_images(&[explicit, root]).unwrap(), expected);
+        let found = collect_images(&[explicit, root]).unwrap();
+        assert_eq!(found.paths, expected);
     }
 
     #[cfg(windows)]
@@ -312,9 +286,9 @@ mod tests {
         // A verbatim path permits a distinct regular file with a trailing dot.
         let verbatim = dir.canonicalize().unwrap();
         std::fs::write(verbatim.join("frames."), []).unwrap();
-        assert_eq!(collect_images(&[verbatim]).unwrap().len(), 1);
+        assert_eq!(collect_images(&[verbatim]).unwrap().paths.len(), 1);
         if dir.join("frames.").is_dir() {
-            let found = collect_images(&[dir.to_path_buf()]).unwrap();
+            let found = collect_images(&[dir.to_path_buf()]).unwrap().paths;
             assert_eq!(found.len(), 2);
             assert_eq!(found[1].1, Path::new("frames./a.png"));
         }
@@ -337,10 +311,9 @@ mod tests {
         symlink(name, dir.join("ignored.txt")).unwrap();
         symlink("missing", dir.join("broken.jpg")).unwrap();
         let expected = [Path::new("alias.JPG"), Path::new("broken.jpg"), name];
-        assert_eq!(
-            collect_images(&[dir.to_path_buf()]).unwrap(),
-            expected.map(|p| (dir.join(p), p.to_path_buf()))
-        );
+        let found = collect_images(&[dir.to_path_buf()]).unwrap();
+        assert!(found.may_have_dangling_links);
+        assert_eq!(found.paths, expected.map(|p| (dir.join(p), p.to_path_buf())));
     }
 
     #[test]
@@ -455,8 +428,8 @@ mod tests {
         std::fs::write(&a_jpg, b"jpg").unwrap();
         let all = vec![(a_jpeg.clone(), PathBuf::from("a.jpeg")), (a_jpg.clone(), PathBuf::from("a.jpg"))];
         // Even if only `a.jpeg` is selected (e.g. `--max-frames 1`), writing `a.jpg` into `dir` would overwrite
-        // the skipped original `a.jpg`, so `save_paths` must reject it.
-        let err = save_paths(dir.path(), &all[..1], &canonical_inputs(&all)).unwrap_err();
+        // the skipped original `a.jpg`, so the planner must reject it.
+        let err = save::plan(dir.path(), &all, 1, 1, false).unwrap_err();
         assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
     }
 }

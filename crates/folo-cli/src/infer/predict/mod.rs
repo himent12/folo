@@ -5,6 +5,7 @@
 mod images;
 mod mjpeg;
 mod rgb24;
+mod save;
 mod stream;
 mod track;
 mod video;
@@ -787,7 +788,7 @@ fn setup_images_session(
     args: &PredictArgs,
     prepared: Prepared,
     out: Out,
-) -> Result<(PredictSession, Vec<(PathBuf, PathBuf)>), CliError> {
+) -> Result<(PredictSession, images::Images), CliError> {
     if args.budget_ms.is_none() {
         let session = setup_session(args, prepared, None, out)?;
         let images = collect_images(&args.sources)?;
@@ -799,7 +800,7 @@ fn setup_images_session(
     }
     let _ = crate::weights::resolve(&args.model)?;
     let images = collect_images(&args.sources)?;
-    let probe = images.iter().find_map(|(p, _)| folo_data::read_image(p).ok());
+    let probe = images.paths.iter().find_map(|(p, _)| folo_data::read_image(p).ok());
     let session = setup_session(args, prepared, probe, out)?;
     Ok((session, images))
 }

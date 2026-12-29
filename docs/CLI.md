@@ -238,11 +238,22 @@ The decay must be greater than zero and at most one. The default of one keeps fl
 and visits each subfolder before moving to the next entry. It follows directory links, skips links
 back to an ancestor when the paths can be resolved, and keeps each link's name in the output tree.
 Folder scans include `.jpg`, `.jpeg`, `.png`, `.bmp` and `.webp` files regardless of case.
-For repeatable results, keep the folder contents and links unchanged during the scan.
+For repeatable results, keep the input and output folders and their links unchanged during prediction.
 
 `--vid-stride` and `--max-frames` apply to the combined list. For example, `--vid-stride 2 --max-frames 3`
-selects the first, third and fifth images. `--save` preserves the subfolders under each source and
-checks for overwrites against inputs whose paths resolve, including images skipped by either flag.
+selects the first, third and fifth images. `--save` preserves each source's subfolders. PNG inputs
+produce `.png` copies and other images produce `.jpg` copies. If two annotations would share a name,
+the later one gets `_2`, `_3`, and so on in selection order. This includes case differences and
+two output subfolders linked to the same directory.
+
+For regular files with ordinary names in a new or empty output tree, FOLO checks the tree once
+before planning the copies. Otherwise it checks the destinations against all discovered inputs,
+including images skipped by either flag. Copies may go through linked folders, but a copy cannot
+replace a directory link itself. FOLO also protects input entries and the targets that dangling
+input links could reach after output folders are created. These conflicts produce a `usage` error
+naming the threatened input or directory link before any copies are written.
+Existing unrelated output files can still be replaced. If an I/O error prevents checking a write,
+the affected write fails with `io_error`. An image that fails to decode never attempts a write.
 
 ### Measuring folder throughput
 
@@ -251,8 +262,9 @@ the next image while the GPU processes the current one. At most one image is dec
 decode errors, tracking and saved copies follow input order. Single images, CPU runs, larger batches and
 live streams keep their existing decode schedules.
 
-For folder throughput, divide `images` by `seconds` in the final `--json` record. This interval includes
-the first prediction and any saves, and starts after model setup and file selection. Per-image
+For folder throughput, divide `images` by `seconds` in the `done` record from `--json`. If no image
+decodes, a fatal error follows `done`. The interval includes the first prediction and any saves,
+and starts after model setup and file selection. Per-image
 `preprocess_ms` and `total_ms` include decode time even when it overlaps the previous prediction.
 As a result, the sum of `total_ms` across images can exceed elapsed time.
 
