@@ -461,6 +461,25 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
 }
 
 #[test]
+fn batch_matches_serial_exif_rotation_and_bmp_fallback() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-formats");
+    let (jpeg, bmp) = (dir.join("rotated.jpg"), dir.join("image.bmp"));
+    let mut img = Image::new(320, 160, [20, 40, 60]);
+    img.fill_rect(0, 0, 120, 90, [240, 50, 100]);
+    let mut bytes = folo_data::encode(&img, folo_data::ImageFormat::Jpeg(90)).unwrap();
+    // APP1 with a little-endian TIFF directory containing only orientation 6 (90 degrees clockwise).
+    let exif = b"\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    bytes.splice(2..2, exif.iter().copied());
+    std::fs::write(&jpeg, bytes).unwrap();
+    image::save_buffer(&bmp, &img.data, img.width, img.height, image::ColorType::Rgb8).unwrap();
+    let rotated = folo_data::read_image(&jpeg).unwrap();
+    assert_eq!((rotated.width, rotated.height), (160, 320));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let decoded = pool.install(|| decode_files(&[&jpeg, &bmp, &jpeg])).unwrap();
+    assert_eq!(decoded, [rotated.clone(), img, rotated]);
+}
+
+#[test]
 #[cfg(unix)]
 fn swapped_fifo_cannot_block_an_earlier_error() {
     use folo_test_support::{ChildGuard, TestDir};
@@ -476,6 +495,7 @@ fn swapped_fifo_cannot_block_an_earlier_error() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let err = pool.install(|| decode_files(&[&bad, &bad, &fifo])).unwrap_err();
         assert_eq!(err.to_string(), folo_data::read_image(&bad).unwrap_err().to_string());
+        std::fs::write(Path::new(&root).join("passed"), []).unwrap();
         return;
     }
 
@@ -501,6 +521,7 @@ fn swapped_fifo_cannot_block_an_earlier_error() {
     });
     rx.recv_timeout(Duration::from_secs(15)).expect("FIFO blocked the speculative read").unwrap();
     assert!(child.wait().unwrap().success());
+    assert!(dir.join("passed").is_file(), "child did not run the expected test");
 }
 
 #[test]
@@ -510,16 +531,18 @@ fn guarded_batch_stops_at_the_first_denial() {
 
     // A guard cannot be uninstalled. Keep the other tests on the unguarded path.
     const CHILD: &str = "FOLO_FFI_GUARD_TEST";
-    if std::env::var_os(CHILD).is_none() {
+    let Some(root) = std::env::var_os(CHILD) else {
+        let dir = TestDir::new("ffi-guard");
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "detector::guarded_batch_stops_at_the_first_denial"])
-            .env(CHILD, "1")
+            .env(CHILD, dir.path())
             .spawn()
             .unwrap();
         assert!(ChildGuard::new(child).wait().unwrap().success());
+        assert!(dir.join("passed").is_file(), "child did not run the expected test");
         return;
-    }
-    let dir = TestDir::new("ffi-guard");
+    };
+    let dir = Path::new(&root);
     let paths = ["ok", "denied", "later"].map(|name| dir.join(name));
     for p in &paths {
         folo_data::write_image(&Image::new(4, 4, [3; 3]), p, folo_data::ImageFormat::Png).unwrap();
@@ -534,4 +557,5 @@ fn guarded_batch_stops_at_the_first_denial() {
     let err = decode_files(&paths.each_ref().map(|p| p.as_path())).unwrap_err();
     assert!(err.to_string().contains(folo_data::guard::DENIED));
     assert_eq!(*seen.lock().unwrap(), paths[..2]);
+    std::fs::write(dir.join("passed"), []).unwrap();
 }
