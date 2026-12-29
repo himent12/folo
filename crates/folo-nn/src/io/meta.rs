@@ -288,6 +288,9 @@ pub struct ModelConfig {
     /// FOLO v2 only: inject `ClsBranchV2` feature context into `LoopedFdrHead` (`None` or `Some(false)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fdr_cls_ctx: Option<bool>,
+    /// FOLO v2 only: differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead` (`None` or `Some(false)` = disabled; requires `fdr_loops > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdr_edge_sample: Option<bool>,
     /// FOLO v2 only (spec 3): opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone
     /// (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +335,7 @@ impl ModelConfig {
             area_attn: None,
             aifi_layers: None,
             fdr_cls_ctx: None,
+            fdr_edge_sample: None,
             vit_backbone: None,
             sparse_refine_k: None,
             sparse_refine_layers: None,
@@ -402,6 +406,7 @@ impl ModelConfig {
                     self.spatial_pe,
                     self.area_attn,
                     self.fdr_cls_ctx,
+                    self.fdr_edge_sample,
                 ];
                 check!(
                     v2_flags.iter().all(Option::is_none)
@@ -410,7 +415,7 @@ impl ModelConfig {
                         && self.vit_backbone.is_none()
                         && self.sparse_refine_k.is_none()
                         && self.sparse_refine_layers.is_none(),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, vit_backbone, sparse_refine_k, sparse_refine_layers) are not valid for family `folo`"
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, vit_backbone, sparse_refine_k, sparse_refine_layers) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
@@ -421,6 +426,10 @@ impl ModelConfig {
                     self.fdr_loops.unwrap_or(0) <= 8,
                     "fdr_loops {} (requires <= 8)",
                     self.fdr_loops.unwrap_or(0)
+                );
+                check!(
+                    !self.fdr_edge_sample.unwrap_or(false) || self.fdr_loops.unwrap_or(0) > 0,
+                    "fdr_edge_sample requires fdr_loops > 0"
                 );
                 check!(
                     self.aifi_layers.unwrap_or(0) <= 4,
@@ -696,6 +705,7 @@ mod tests {
             "area_attn",
             "aifi_layers",
             "fdr_cls_ctx",
+            "fdr_edge_sample",
             "vit_backbone",
             "sparse_refine_k",
             "sparse_refine_layers",
@@ -716,6 +726,7 @@ mod tests {
             ModelConfig { area_attn: Some(true), ..c.clone() },
             ModelConfig { aifi_layers: Some(1), ..c.clone() },
             ModelConfig { fdr_cls_ctx: Some(true), ..c.clone() },
+            ModelConfig { fdr_edge_sample: Some(true), ..c.clone() },
             ModelConfig { vit_backbone: Some("dinov2_s".into()), ..c.clone() },
             ModelConfig { sparse_refine_k: Some(300), ..c.clone() },
             ModelConfig { sparse_refine_layers: Some(2), ..c.clone() },
@@ -770,6 +781,7 @@ mod tests {
             "area_attn",
             "aifi_layers",
             "fdr_cls_ctx",
+            "fdr_edge_sample",
             "vit_backbone",
             "sparse_refine_k",
             "sparse_refine_layers",
@@ -803,7 +815,9 @@ mod tests {
                 spatial_pe: Some(true),
                 area_attn: Some(true),
                 aifi_layers: Some(2),
+                fdr_loops: Some(1),
                 fdr_cls_ctx: Some(true),
+                fdr_edge_sample: Some(true),
                 sparse_refine_k: Some(300),
                 sparse_refine_layers: Some(2),
                 ..ModelConfig::new_v2(scale, 80).unwrap()
@@ -811,6 +825,25 @@ mod tests {
             v2w.validate().unwrap();
             rt(&v2w);
         }
+        assert!(
+            ModelConfig { fdr_edge_sample: Some(true), ..ModelConfig::new_v2("n", 4).unwrap() }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            ModelConfig {
+                fdr_loops: Some(0),
+                fdr_edge_sample: Some(true),
+                ..ModelConfig::new_v2("n", 4).unwrap()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ModelConfig { fdr_edge_sample: Some(false), ..ModelConfig::new_v2("n", 4).unwrap() }
+                .validate()
+                .is_ok()
+        );
         assert!(
             ModelConfig { aifi_layers: Some(5), ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err()
         );

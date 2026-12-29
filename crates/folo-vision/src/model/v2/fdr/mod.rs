@@ -3,20 +3,25 @@
 //! Inspired by D-FINE (ICLR 2025) Fine-Grained Distribution Refinement and weight-shared looped depth:
 //! given coarse step-0 box DFL logits `L^(0) [B, 4·reg_max, H, W]`, class logits `C^(0) [B, nc, H, W]`,
 //! optional IoU quality logits `I^(0) [B, 1, H, W]`, the pre-output box feature map `feat_box [B, c_box, H, W]`,
-//! and optional classification feature context `feat_cls [B, c_cls, H, W]` (when `fdr_cls_ctx == true`),
-//! each refinement iteration `k = 0..loops`:
+//! optional classification feature context `feat_cls [B, c_cls, H, W]` (when `fdr_cls_ctx == true`),
+//! and optional compressed edge features `edge_feat = edge_in(feat_box) [B, c_edge, H, W]`
+//! (when `fdr_edge_sample == true`), each refinement iteration `k = 0..loops`:
 //! 1. Extracts an 8-channel scale-invariant localization summary `[B, 8, H, W]` from `P^(k) = softmax(L^(k))`:
 //!    4 normalized expected edge distances in `[0, 1]` and 4 normalized edge Shannon entropies in `[0, 1]`.
-//! 2. Runs a compact weight-shared residual adapter across all pyramid levels and loop steps:
-//!    `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)]) → Conv3×3_dw(c_box) → per-step FiLM → SiLU`,
+//! 2. When `fdr_edge_sample == true`, samples `edge_feat` at the 4 predicted boundary midpoints using
+//!    `F32` raw pre-margin distances `d = summary[:, 0..4] · (reg_max − 1)` via [`fdr_edge_sample`]
+//!    and projects the `[B, 4·c_edge, H, W]` boundary tensor through zero-initialized `edge_proj`.
+//! 3. Runs a compact weight-shared residual adapter across all pyramid levels and loop steps:
+//!    `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)] [+ edge_proj(sampled_edge)]) → Conv3×3_dw(c_box) → per-step FiLM → SiLU`,
 //!    followed by zero-initialized `1×1` output heads predicting residual logit refinements `ΔL`, `ΔC`,
 //!    and optional `ΔI`.
 //!
-//! Because output deltas (and optional bias-free `cls_proj`) are zero-initialized and weights are shared
-//! across pyramid levels and iterations, step 0 reproduces standard FOLO v2 identically. During training,
-//! intermediate loop box logits (`L^(0)..L^(K-1)`) are returned for GO-LSD self-distillation
+//! Because output deltas (and optional bias-free `cls_proj` / `edge_proj`) are zero-initialized and weights
+//! are shared across pyramid levels and iterations, step 0 reproduces standard FOLO v2 identically. During
+//! training, intermediate loop box logits (`L^(0)..L^(K-1)`) are returned for GO-LSD self-distillation
 //! ([`crate::loss::go_lsd_loss`]).
 
+mod edge_sample;
 mod summary;
 
 use std::sync::RwLock;
@@ -26,8 +31,10 @@ use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, Module, ModuleList, Result, 
 
 use crate::model::blocks::Init;
 use crate::model::init::LayerInit;
+use edge_sample::fdr_edge_sample_scaled;
 use summary::{fdr_summary_canonical, fdr_summary_ref};
 
+pub use edge_sample::fdr_edge_sample;
 pub use summary::fdr_summary;
 
 /// Per-iteration FiLM modulation parameters for [`LoopedFdrHead`].
@@ -112,14 +119,18 @@ type RefinedLogits = (Tensor, Option<Tensor>, Option<Tensor>, Vec<Tensor>);
 /// Weight-shared Looped Fine-Grained Distribution Refinement adapter attached to [`super::LazyAlignHead`].
 ///
 /// Tensor names under `head.fdr.*`:
-/// `in_proj.{weight,bias}`, optional `cls_proj.weight`, `dw_conv.{weight,bias}`,
-/// `step{k}.{step_gamma,bias}`, `box_delta.{weight,bias}`, `cls_delta.{weight,bias}`,
+/// `in_proj.{weight,bias}`, optional `cls_proj.weight`, optional `edge_in.weight`, optional `edge_proj.weight`,
+/// `dw_conv.{weight,bias}`, `step{k}.{step_gamma,bias}`, `box_delta.{weight,bias}`, `cls_delta.{weight,bias}`,
 /// optional `iou_delta.{weight,bias}`.
 pub struct LoopedFdrHead {
     /// Feature + localization-summary projection `Conv1×1(c_box + 8 → c_box)`.
     pub in_proj: Conv2d,
     /// Optional zero-initialized bias-free classification-context projection `Conv1×1(c_cls → c_box)`.
     pub cls_proj: Option<Conv2d>,
+    /// Optional bias-free box-feature compression `Conv1×1(c_box → c_edge)` for 4-edge bilinear sampling.
+    pub edge_in: Option<Conv2d>,
+    /// Optional zero-initialized bias-free 4-edge sampled feature projection `Conv1×1(4·c_edge → c_box)`.
+    pub edge_proj: Option<Conv2d>,
     /// Local spatial context `Conv3×3_dw(c_box → c_box, groups = c_box)`.
     pub dw_conv: Conv2d,
     /// Per-iteration learned FiLM modulation (`loops` entries).
@@ -134,6 +145,8 @@ pub struct LoopedFdrHead {
     pub c_box: usize,
     /// Classification branch hidden width (`0` when `cls_proj` is `None`).
     pub c_cls: usize,
+    /// Compressed edge feature width (`(c_box / 4).max(8)` when `edge_in` is `Some`, else `0`).
+    pub c_edge: usize,
     /// DFL bins per side.
     pub reg_max: usize,
     /// Number of detection classes.
@@ -148,7 +161,14 @@ pub struct LoopedFdrHead {
 }
 
 impl LoopedFdrHead {
-    /// Build a zero-output-initialized weight-shared `LoopedFdrHead` (without `cls_proj`).
+    /// Compressed edge-feature width for `fdr_edge_sample` (`(c_box / 4).max(8)` → `8` on n/s, `16` on l/x).
+    #[inline]
+    pub const fn edge_channels(c_box: usize) -> usize {
+        let q = c_box / 4;
+        if q > 8 { q } else { 8 }
+    }
+
+    /// Build a zero-output-initialized weight-shared `LoopedFdrHead` (without `cls_proj` or `edge_sample`).
     pub fn new(
         c_box: usize,
         reg_max: usize,
@@ -157,7 +177,7 @@ impl LoopedFdrHead {
         iou_head: bool,
         init_ctx: &mut Init,
     ) -> Result<Self> {
-        Self::new_with_cls_ctx(c_box, 0, reg_max, num_classes, loops, iou_head, false, init_ctx)
+        Self::new_with_options(c_box, 0, reg_max, num_classes, loops, iou_head, false, false, init_ctx)
     }
 
     /// Build a zero-output-initialized weight-shared `LoopedFdrHead`, optionally attaching zero-initialized
@@ -173,7 +193,44 @@ impl LoopedFdrHead {
         fdr_cls_ctx: bool,
         init_ctx: &mut Init,
     ) -> Result<Self> {
-        Self::build(c_box, c_cls, reg_max, num_classes, loops, iou_head, fdr_cls_ctx, &mut init_ctx.layers())
+        Self::new_with_options(
+            c_box,
+            c_cls,
+            reg_max,
+            num_classes,
+            loops,
+            iou_head,
+            fdr_cls_ctx,
+            false,
+            init_ctx,
+        )
+    }
+
+    /// Build a zero-output-initialized weight-shared `LoopedFdrHead` with optional classification-feature
+    /// context (`fdr_cls_ctx`) and differentiable 4-edge bilinear feature sampling (`fdr_edge_sample`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        c_box: usize,
+        c_cls: usize,
+        reg_max: usize,
+        num_classes: usize,
+        loops: usize,
+        iou_head: bool,
+        fdr_cls_ctx: bool,
+        fdr_edge_sample: bool,
+        init_ctx: &mut Init,
+    ) -> Result<Self> {
+        Self::build(
+            c_box,
+            c_cls,
+            reg_max,
+            num_classes,
+            loops,
+            iou_head,
+            fdr_cls_ctx,
+            fdr_edge_sample,
+            &mut init_ctx.layers(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -185,6 +242,7 @@ impl LoopedFdrHead {
         loops: usize,
         iou_head: bool,
         fdr_cls_ctx: bool,
+        fdr_edge_sample: bool,
         init_ctx: &mut LayerInit,
     ) -> Result<Self> {
         if loops == 0 {
@@ -204,11 +262,20 @@ impl LoopedFdrHead {
         let iou_delta = iou_head.then(|| zero_conv1x1(c_box, 1, true, init_ctx)).transpose()?;
         // Allocate optional `cls_proj` after base FDR weights so enabling `fdr_cls_ctx` leaves base RNG identical.
         let cls_proj = fdr_cls_ctx.then(|| zero_conv1x1(c_cls, c_box, false, init_ctx)).transpose()?;
+        // Allocate optional `edge_in` / `edge_proj` after `cls_proj` so enabling `fdr_edge_sample` leaves
+        // base + `cls_proj` RNG identical, with zero-initialized `edge_proj` for exact step-0 identity.
+        let c_edge = if fdr_edge_sample { Self::edge_channels(c_box) } else { 0 };
+        let edge_in =
+            fdr_edge_sample.then(|| init_ctx.conv2d(Conv2dConfig::new(c_box, c_edge, 1).bias(false)));
+        let edge_proj =
+            fdr_edge_sample.then(|| zero_conv1x1(4 * c_edge, c_box, false, init_ctx)).transpose()?;
         let bins_cache = RwLock::new(normalized_bins(reg_max)?);
         let dw_folded_cache = RwLock::new(vec![None; loops]);
         Ok(Self {
             in_proj,
             cls_proj,
+            edge_in,
+            edge_proj,
             dw_conv,
             steps,
             box_delta,
@@ -216,6 +283,7 @@ impl LoopedFdrHead {
             iou_delta,
             c_box,
             c_cls: if fdr_cls_ctx { c_cls } else { 0 },
+            c_edge,
             reg_max,
             num_classes,
             loops,
@@ -229,6 +297,14 @@ impl LoopedFdrHead {
         match (&self.cls_proj, feat_cls) {
             (Some(cp), Some(fc)) => Ok(Some(cp.forward(fc)?)),
             _ => Ok(None),
+        }
+    }
+
+    /// Pre-compress `feat_box [B, c_box, H, W]` once per pyramid level via `edge_in` when enabled.
+    pub(crate) fn project_edge_feat(&self, feat_box: &Tensor) -> Result<Option<Tensor>> {
+        match &self.edge_in {
+            Some(ei) => Ok(Some(ei.forward(feat_box)?)),
+            None => Ok(None),
         }
     }
 
@@ -338,30 +414,44 @@ impl LoopedFdrHead {
     }
 
     /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` with optional pre-projected
-    /// `cls_ctx = cls_proj(feat_cls)` (`[B, c_box, H, W]`).
-    pub(crate) fn step_hidden_with_cls(
+    /// `cls_ctx = cls_proj(feat_cls)` (`[B, c_box, H, W]`) and optional pre-compressed
+    /// `edge_feat = edge_in(feat_box)` (`[B, c_edge, H, W]`).
+    pub(crate) fn step_hidden_with_ctx(
         &self,
         k: usize,
         feat_box: &Tensor,
         box_logits: &Tensor,
         cls_ctx: Option<&Tensor>,
+        edge_feat: Option<&Tensor>,
     ) -> Result<Tensor> {
         let feat_dt = feat_box.dtype();
-        let add_cls_silu = |pre: Tensor| -> Result<Tensor> {
-            match cls_ctx {
-                Some(cc) => {
-                    let cc = if cc.dtype() == pre.dtype() { cc.clone() } else { cc.to_dtype(pre.dtype())? };
-                    Ok(pre.add(&cc)?.silu()?)
-                }
-                None => Ok(pre.silu()?),
-            }
-        };
-        let summary = if let Some(s) = fdr_summary_canonical(box_logits, self.reg_max, feat_dt)? {
+        // Keep sampling distances in F32 so F16 native inference/AMP matches ONNX F16 coordinates exactly
+        // without pre-rounding normalized offsets before scaling by `(reg_max - 1)`.
+        let need_f32_off = edge_feat.is_some() && self.edge_proj.is_some() && feat_dt != DType::F32;
+        let sum_dt = if need_f32_off { DType::F32 } else { feat_dt };
+        let summary_raw = if let Some(s) = fdr_summary_canonical(box_logits, self.reg_max, sum_dt)? {
             s
         } else {
             let bins = self.bins_on(box_logits.device())?;
             let s = fdr_summary_ref(box_logits, self.reg_max, &bins)?;
-            if s.dtype() == feat_dt { s } else { s.to_dtype(feat_dt)? }
+            if s.dtype() == sum_dt { s } else { s.to_dtype(sum_dt)? }
+        };
+        let sampled_edge = match (edge_feat, &self.edge_proj) {
+            (Some(ef), Some(_)) => Some(fdr_edge_sample_scaled(ef, &summary_raw, (self.reg_max - 1) as f32)?),
+            _ => None,
+        };
+        let summary =
+            if summary_raw.dtype() == feat_dt { summary_raw } else { summary_raw.to_dtype(feat_dt)? };
+        let has_extra = cls_ctx.is_some() || sampled_edge.is_some();
+        let finish_pre_silu = |mut pre: Tensor| -> Result<Tensor> {
+            if let Some(cc) = cls_ctx {
+                let cc = super::to_dtype_if_needed(cc.clone(), pre.dtype())?;
+                pre = pre.add(&cc)?;
+            }
+            if let (Some(se), Some(ep)) = (&sampled_edge, &self.edge_proj) {
+                pre = Self::apply_delta(ep, se, &pre)?;
+            }
+            Ok(pre.silu()?)
         };
         if !is_grad_enabled() && folo_core::autocast_dtype().is_none() {
             let p_in = self.in_proj.config().params();
@@ -371,12 +461,12 @@ impl LoopedFdrHead {
                     &self.in_proj.weight,
                     self.in_proj.bias.as_ref(),
                     &p_in,
-                    cls_ctx.is_none().then_some(UnaryOp::Silu),
+                    (!has_extra).then_some(UnaryOp::Silu),
                 )?;
-                if cls_ctx.is_some() { add_cls_silu(pre)? } else { pre }
+                if has_extra { finish_pre_silu(pre)? } else { pre }
             } else {
                 let inp = Tensor::cat(&[feat_box, &summary], 1)?;
-                add_cls_silu(self.in_proj.forward(&inp)?)?
+                finish_pre_silu(self.in_proj.forward(&inp)?)?
             };
             if let Some((w_eff, b_eff)) = self.folded_dw(k, h.device(), h.dtype())? {
                 let p_dw = self.dw_conv.config().params();
@@ -386,15 +476,15 @@ impl LoopedFdrHead {
             return self.steps.items()[k].apply(&h);
         }
         let inp = Tensor::cat(&[feat_box, &summary], 1)?;
-        let h = add_cls_silu(self.in_proj.forward(&inp)?)?;
+        let h = finish_pre_silu(self.in_proj.forward(&inp)?)?;
         let h = self.dw_conv.forward(&h)?;
         self.steps.items()[k].apply(&h)
     }
 
-    /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` without classification context.
+    /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` without classification or edge context.
     #[cfg(test)]
     pub(crate) fn step_hidden(&self, k: usize, feat_box: &Tensor, box_logits: &Tensor) -> Result<Tensor> {
-        self.step_hidden_with_cls(k, feat_box, box_logits, None)
+        self.step_hidden_with_ctx(k, feat_box, box_logits, None, None)
     }
 
     fn add_delta(base: &Tensor, delta: Tensor) -> Result<Tensor> {
@@ -439,12 +529,14 @@ impl LoopedFdrHead {
         record_aux: bool,
     ) -> Result<RefinedLogits> {
         let cls_ctx = self.project_cls_ctx(feat_cls)?;
+        let edge_feat = self.project_edge_feat(feat_box)?;
         let mut aux = Vec::with_capacity(if record_aux { self.loops } else { 0 });
         for k in 0..self.loops {
             if record_aux {
                 aux.push(box_logits.clone());
             }
-            let h = self.step_hidden_with_cls(k, feat_box, &box_logits, cls_ctx.as_ref())?;
+            let h =
+                self.step_hidden_with_ctx(k, feat_box, &box_logits, cls_ctx.as_ref(), edge_feat.as_ref())?;
             box_logits = Self::apply_delta(&self.box_delta, &h, &box_logits)?;
             if let Some(cls_cur) = cls_logits.take() {
                 cls_logits = Some(Self::apply_delta(&self.cls_delta, &h, &cls_cur)?);
@@ -499,7 +591,7 @@ impl LoopedFdrHead {
 }
 
 folo_nn::impl_module_children!(LoopedFdrHead =>
-    in_proj, (opt cls_proj), dw_conv, (flat steps), box_delta, cls_delta, (opt iou_delta),
+    in_proj, (opt cls_proj), (opt edge_in), (opt edge_proj), dw_conv, (flat steps), box_delta, cls_delta, (opt iou_delta),
 );
 
 /// Seed the FDR head with nontrivial test weights.
@@ -524,6 +616,9 @@ pub(super) fn randomize_fdr(
     for s in fdr.steps.items() {
         copy_uniform(&s.step_gamma, -gamma_hi, gamma_hi, rng);
         copy_uniform(&s.bias, -bias_hi, bias_hi, rng);
+    }
+    if let Some(ep) = &fdr.edge_proj {
+        copy_uniform(&ep.weight, -delta_hi, delta_hi, rng);
     }
 }
 

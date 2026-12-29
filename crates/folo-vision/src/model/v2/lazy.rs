@@ -299,7 +299,8 @@ impl FoloV2Model {
                 }
                 let (bx0, feat_box) = self.head.levels[l].box_branch.forward_box_only_with_feat(&feats[l])?;
                 let cls_ctx = fdr.project_cls_ctx(found[l].1.as_ref())?;
-                let h = fdr.step_hidden_with_cls(0, &feat_box, &bx0, cls_ctx.as_ref())?;
+                let edge_feat = fdr.project_edge_feat(&feat_box)?;
+                let h = fdr.step_hidden_with_ctx(0, &feat_box, &bx0, cls_ctx.as_ref(), edge_feat.as_ref())?;
                 self.eval_fdr1_sites_level_cpu(
                     fdr,
                     l,
@@ -321,7 +322,8 @@ impl FoloV2Model {
             par3(|l| {
                 let ((bx0, feat_box), (cx0, feat_cls)) = (&box_res[l], &cls_res[l]);
                 let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
-                let h = fdr.step_hidden_with_cls(0, feat_box, bx0, cls_ctx.as_ref())?;
+                let edge_feat = fdr.project_edge_feat(feat_box)?;
+                let h = fdr.step_hidden_with_ctx(0, feat_box, bx0, cls_ctx.as_ref(), edge_feat.as_ref())?;
                 let cx1 = LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, cx0)?;
                 let need = extract_and_filter(&cx1, l)?;
                 if need.iter().all(Vec::is_empty) {

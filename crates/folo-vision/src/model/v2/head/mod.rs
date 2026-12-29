@@ -128,13 +128,26 @@ impl LazyAlignHead {
 
     /// Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1` and optional classification-feature context.
     pub fn with_fdr_cls_ctx(self, loops: usize, fdr_cls_ctx: bool, init_ctx: &mut Init) -> Result<Self> {
-        self.build_fdr(loops, fdr_cls_ctx, &mut init_ctx.layers())
+        self.with_fdr_options(loops, fdr_cls_ctx, false, init_ctx)
+    }
+
+    /// Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1`, optional classification-feature context,
+    /// and optional differentiable 4-edge bilinear feature sampling.
+    pub fn with_fdr_options(
+        self,
+        loops: usize,
+        fdr_cls_ctx: bool,
+        fdr_edge_sample: bool,
+        init_ctx: &mut Init,
+    ) -> Result<Self> {
+        self.build_fdr(loops, fdr_cls_ctx, fdr_edge_sample, &mut init_ctx.layers())
     }
 
     pub(super) fn build_fdr(
         mut self,
         loops: usize,
         fdr_cls_ctx: bool,
+        fdr_edge_sample: bool,
         init_ctx: &mut LayerInit,
     ) -> Result<Self> {
         if loops > 0 {
@@ -146,6 +159,7 @@ impl LazyAlignHead {
                 loops,
                 self.has_iou_head,
                 fdr_cls_ctx,
+                fdr_edge_sample,
                 init_ctx,
             )?);
         }

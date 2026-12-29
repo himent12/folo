@@ -61,6 +61,7 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
         ("folo.v2.spatial_pe", cfg.spatial_pe),
         ("folo.v2.area_attn", cfg.area_attn),
         ("folo.v2.fdr_cls_ctx", cfg.fdr_loops > 0 && cfg.fdr_cls_ctx),
+        ("folo.v2.fdr_edge_sample", cfg.fdr_loops > 0 && cfg.fdr_edge_sample),
     ] {
         if enabled {
             m.insert(key.into(), "true".into());
@@ -350,6 +351,10 @@ impl Graph {
         let in_proj = self.conv2d_inits(&format!("{p}.in_proj"), &fdr.in_proj)?;
         let cls_proj =
             fdr.cls_proj.as_ref().map(|c| self.conv2d_inits(&format!("{p}.cls_proj"), c)).transpose()?;
+        let edge_in =
+            fdr.edge_in.as_ref().map(|c| self.conv2d_inits(&format!("{p}.edge_in"), c)).transpose()?;
+        let edge_proj =
+            fdr.edge_proj.as_ref().map(|c| self.conv2d_inits(&format!("{p}.edge_proj"), c)).transpose()?;
         let dw_conv = self.conv2d_inits(&format!("{p}.dw_conv"), &fdr.dw_conv)?;
         let box_delta = self.conv2d_inits(&format!("{p}.box_delta"), &fdr.box_delta)?;
         let cls_delta =
@@ -373,11 +378,18 @@ impl Graph {
         let bins_norm = self.f32_init(&format!("{p}.bins_norm"), &[1, 1, fdr.reg_max, 1], &bins_data);
         let inv_log_r = self.f32_init(&format!("{p}.inv_log_r"), &[], &[-1.0f32 / (fdr.reg_max as f32).ln()]);
         let zero_f32 = self.f32_init(&format!("{p}.zero"), &[], &[0.0]);
+        let edge_scale = fdr
+            .edge_in
+            .as_ref()
+            .map(|_| self.f32_init(&format!("{p}.edge_scale"), &[], &[(fdr.reg_max - 1) as f32]));
         Ok(FdrOnnxInits {
             loops: fdr.loops,
             reg_max: fdr.reg_max,
+            c_edge: fdr.c_edge,
             in_proj,
             cls_proj,
+            edge_in,
+            edge_proj,
             dw_conv,
             box_delta,
             cls_delta,
@@ -386,6 +398,8 @@ impl Graph {
             bins_norm,
             inv_log_r,
             zero_f32,
+            one_f32: one,
+            edge_scale,
         })
     }
 
@@ -412,6 +426,10 @@ impl Graph {
         let b_dim = self.op("Slice", &format!("{tag}.b_dim"), &[&shape, &z0, &z1]);
         let hw_dim = self.op("Slice", &format!("{tag}.hw_dim"), &[&shape, &z2, &z4]);
         let sum_shape = self.concat(&format!("{tag}.sum_shape"), &[&b_dim, &c8, &hw_dim], 0);
+        let edge_ctx = inits.edge_in.as_ref().map(|ei| {
+            let ef = self.conv2d_with_inits(&format!("{tag}.edge_in"), ei, feat);
+            self.prepare_fdr_edge_level(tag, &ef, &shape, &b_dim, inits.c_edge)
+        });
         for k in 0..inits.loops {
             let sp = format!("{tag}.k{k}");
             let bx_f32 = self.cast_if_half(&format!("{sp}.bx_f32"), &head.boxes, DataType::Float);
@@ -433,6 +451,11 @@ impl Graph {
             let mut h = self.conv2d_with_inits(&format!("{sp}.in_proj"), &inits.in_proj, &inp);
             if let Some(cc) = &cls_ctx {
                 h = self.add(&format!("{sp}.cls_ctx_add"), &h, cc);
+            }
+            if let (Some(ec), Some(ep), Some(sc)) = (&edge_ctx, &inits.edge_proj, &inits.edge_scale) {
+                let sampled = self.fdr_edge_sample_step(&sp, ec, &dist, sc, &inits.zero_f32, &inits.one_f32);
+                let edge_delta = self.conv2d_with_inits(&format!("{sp}.edge_proj"), ep, &sampled);
+                h = self.add(&format!("{sp}.edge_add"), &h, &edge_delta);
             }
             let h = self.act(&format!("{sp}.in_act"), folo_nn::Activation::Silu, &h)?;
             let h = self.conv2d_with_inits(&format!("{sp}.dw"), &inits.dw_conv, &h);
@@ -517,8 +540,11 @@ impl Graph {
 struct FdrOnnxInits {
     loops: usize,
     reg_max: usize,
+    c_edge: usize,
     in_proj: ConvInit,
     cls_proj: Option<ConvInit>,
+    edge_in: Option<ConvInit>,
+    edge_proj: Option<ConvInit>,
     dw_conv: ConvInit,
     box_delta: ConvInit,
     cls_delta: Option<ConvInit>,
@@ -527,4 +553,6 @@ struct FdrOnnxInits {
     bins_norm: String,
     inv_log_r: String,
     zero_f32: String,
+    one_f32: String,
+    edge_scale: Option<String>,
 }

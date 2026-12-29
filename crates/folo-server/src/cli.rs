@@ -425,6 +425,7 @@ pub fn with_recorded_v2_recipe(
         opt "v2_wide_p5" => r.v2_wide_p5, d.v2_wide_p5; opt "v2_spatial_pe" => r.v2_spatial_pe, d.v2_spatial_pe;
         opt "v2_area_attn" => r.v2_area_attn, d.v2_area_attn; opt "v2_aifi_layers" => r.v2_aifi_layers, d.v2_aifi_layers;
         opt "v2_fdr_cls_ctx" => r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx;
+        opt "v2_fdr_edge_sample" => r.v2_fdr_edge_sample, d.v2_fdr_edge_sample;
         opt "v2_vit_backbone" => &r.v2_vit_backbone, &d.v2_vit_backbone;
         opt "v2_sparse_refine_k" => r.v2_sparse_refine_k, d.v2_sparse_refine_k;
         opt "v2_sparse_refine_layers" => r.v2_sparse_refine_layers, d.v2_sparse_refine_layers;
@@ -775,6 +776,7 @@ mod tests {
         frontier.v2_area_attn = Some(true);
         frontier.v2_aifi_layers = Some(2);
         frontier.v2_fdr_cls_ctx = Some(true);
+        frontier.v2_fdr_edge_sample = Some(true);
         write_cfg(&dir, serde_json::to_value(frontier).unwrap());
         let s_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-s"));
         let fcmd = with_recorded_v2_recipe(s_base, &c, Some("folo2-s"), &dir);
@@ -787,6 +789,7 @@ mod tests {
             "v2_area_attn=true",
             "v2_aifi_layers=2",
             "v2_fdr_cls_ctx=true",
+            "v2_fdr_edge_sample=true",
         ] {
             assert!(fcmd.cli.contains(needle), "missing {needle} in: {}", fcmd.cli);
         }

@@ -98,6 +98,10 @@ pub struct FoloV2Config {
     /// `LoopedFdrHead::step_hidden` when `fdr_loops > 0` (`false` = disabled; omitted on serde when `false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fdr_cls_ctx: bool,
+    /// Enable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead` (requires `fdr_loops > 0`;
+    /// `false` = disabled; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fdr_edge_sample: bool,
     /// Opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone (`"dinov2_s"`,
     /// `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`, omitted on serde).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +150,7 @@ impl FoloV2Config {
             area_attn: false,
             aifi_layers: 0,
             fdr_cls_ctx: false,
+            fdr_edge_sample: false,
             vit_backbone: None,
             sparse_refine_k: 0,
             sparse_refine_layers: 0,
@@ -190,6 +195,8 @@ impl FoloV2Config {
         pub fn with_aifi_layers(aifi_layers: usize);
         /// Enable or disable classification-context injection into `LoopedFdrHead`.
         pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
+        /// Enable or disable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead`.
+        pub fn with_fdr_edge_sample(fdr_edge_sample: bool);
         /// Select an opt-in ViT + STA hybrid backbone (`Some("dinov2_s" | "dinov2_s_reg4" | "vit_t")`, or `None` for CNN).
         pub fn with_vit_backbone(vit_backbone: Option<String>);
         /// Set the top-K candidate count for `SparseQueryRefiner` (`0` disables, else `16..=512`).
@@ -232,6 +239,7 @@ impl FoloV2Config {
         mc.area_attn = self.area_attn.then_some(true);
         mc.aifi_layers = (self.aifi_layers > 0).then_some(self.aifi_layers as u32);
         mc.fdr_cls_ctx = self.fdr_cls_ctx.then_some(true);
+        mc.fdr_edge_sample = self.fdr_edge_sample.then_some(true);
         mc.vit_backbone = self.vit_backbone.clone();
         mc.sparse_refine_k = (self.sparse_refine_k > 0).then_some(self.sparse_refine_k as u32);
         mc.sparse_refine_layers = (self.sparse_refine_layers > 0).then_some(self.sparse_refine_layers as u32);
@@ -276,6 +284,7 @@ impl FoloV2Config {
             area_attn: mc.area_attn.unwrap_or(false),
             aifi_layers: mc.aifi_layers.unwrap_or(0) as usize,
             fdr_cls_ctx: mc.fdr_cls_ctx.unwrap_or(false),
+            fdr_edge_sample: mc.fdr_edge_sample.unwrap_or(false),
             vit_backbone: mc.vit_backbone.clone(),
             sparse_refine_k: mc.sparse_refine_k.unwrap_or(0) as usize,
             sparse_refine_layers: mc.sparse_refine_layers.unwrap_or(0) as usize,
@@ -310,6 +319,7 @@ impl FoloV2Config {
         check!(self.reg_max >= 2, "reg_max must be at least 2, got {}", self.reg_max);
         check!(self.dfl_margin <= 4, "dfl_margin must be in 0..=4, got {}", self.dfl_margin);
         check!(self.fdr_loops <= 8, "fdr_loops must be in 0..=8, got {}", self.fdr_loops);
+        check!(!self.fdr_edge_sample || self.fdr_loops > 0, "fdr_edge_sample requires fdr_loops > 0");
         check!(self.aifi_layers <= 4, "aifi_layers must be in 0..=4, got {}", self.aifi_layers);
         check!(
             self.sparse_refine_k == 0 || (16..=512).contains(&self.sparse_refine_k),

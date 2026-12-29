@@ -132,7 +132,8 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
         fcfg.area_attn,
         fcfg.aifi_layers,
         fcfg.fdr_cls_ctx,
-    ) = (Some(1), Some(true), Some(true), Some(true), Some(true), Some(2), Some(true));
+        fcfg.fdr_edge_sample,
+    ) = (Some(1), Some(true), Some(true), Some(true), Some(true), Some(2), Some(true), Some(true));
     fcfg.max_channels = folo_nn::io::scale_row_v2_spec_wide("s", fcfg.spec, true).unwrap().2;
     let fheader = Metadata::new(FileKind::Weights, fcfg, vec!["a".into(), "b".into()], 640).unwrap();
     safetensors::write_file(
@@ -160,6 +161,7 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
             area_attn: true,
             aifi_layers: 2,
             fdr_cls_ctx: true,
+            fdr_edge_sample: true,
             sparse_refine_k: 0,
             sparse_refine_layers: 0,
         }

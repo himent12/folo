@@ -188,6 +188,13 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && (spec.is_f16() == (in_f16 || out_f16))
         }
         "fdr_summary_bwd" => fdr_r_ok() && !spec.is_subgroups() && f16_match(&["IN_F16", "GRAD_F16"]),
+        "fdr_edge_sample_fwd" => !spec.is_subgroups() && f16_match(&["FEAT_F16", "OFF_F16"]),
+        "fdr_edge_sample_bwd" => {
+            !spec.is_subgroups()
+                && opt_bools(&["NEED_FEAT", "NEED_OFF"])
+                && (spec.get_bool("NEED_FEAT") || spec.get_bool("NEED_OFF"))
+                && f16_match(&["FEAT_F16", "OFF_F16", "GRAD_F16"])
+        }
         "fdr_film_silu_fwd" => {
             opt_bools(&["VEC4"]) && !spec.is_subgroups() && f16_match(&["H_F16", "G_F16", "B_F16"])
         }
@@ -419,6 +426,12 @@ mod tests {
             ["channel_scale_f32_gate"] => [sp!(VEC4 = true, PACKED_HALF = false, f16), sp!(PACKED_HALF = true)],
             ["fdr_summary"] => [sp!(IN_PACKED_HALF = false, IN_F16 = true, OUT_F16 = true, R = 16, f16), sp!(IN_PACKED_HALF = true, IN_F16 = false, OUT_F16 = false, R = 0)],
             ["fdr_summary_bwd"] => [sp!(IN_F16 = true, GRAD_F16 = true, R = 16, f16), sp!(IN_F16 = false, GRAD_F16 = false, R = 0), sp!(IN_F16 = true, GRAD_F16 = false, R = 32, f16)],
+            ["fdr_edge_sample_fwd"] => [sp!(FEAT_F16 = false, OFF_F16 = false), sp!(FEAT_F16 = true, OFF_F16 = false, f16), sp!(FEAT_F16 = true, OFF_F16 = true, f16)],
+            ["fdr_edge_sample_bwd"] => [
+                sp!(NEED_FEAT = true, NEED_OFF = true, FEAT_F16 = false, OFF_F16 = false, GRAD_F16 = false),
+                sp!(NEED_FEAT = true, NEED_OFF = false, FEAT_F16 = true, OFF_F16 = true, GRAD_F16 = true, f16),
+                sp!(NEED_FEAT = false, NEED_OFF = true, FEAT_F16 = true, OFF_F16 = false, GRAD_F16 = true, f16),
+            ],
             ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true, G_F16 = false, B_F16 = false, f16), sp!(VEC4 = false, H_F16 = false, G_F16 = false, B_F16 = false)],
             ["fdr_film_silu_bwd_dx_part"] => [
                 sp!(VEC4 = true, H_F16 = true, DY_F16 = true, G_F16 = false, B_F16 = false, NEED_DH = true, NEED_PARAM = true, f16, sg),
@@ -554,6 +567,13 @@ mod tests {
             ["channel_scale_f32_gate"] => [sp!(PACKED_HALF = true, VEC4 = true), sp!(PACKED_HALF = true, f16)],
             ["fdr_summary"] => [sp!(), sp!(R = 1), sp!(R = 33), sp!(IN_PACKED_HALF = true, IN_F16 = true, R = 16, f16), sp!(IN_F16 = true, OUT_F16 = false, R = 16)],
             ["fdr_summary_bwd"] => [sp!(), sp!(R = 1), sp!(R = 33), sp!(IN_F16 = true, GRAD_F16 = false, R = 16), sp!(IN_F16 = false, GRAD_F16 = false, R = 16, f16), sp!(IN_F16 = false, GRAD_F16 = false, R = 16, sg)],
+            ["fdr_edge_sample_fwd"] => [sp!(FEAT_F16 = true, OFF_F16 = false), sp!(FEAT_F16 = false, OFF_F16 = false, f16), sp!(FEAT_F16 = false, OFF_F16 = false, sg)],
+            ["fdr_edge_sample_bwd"] => [
+                sp!(NEED_FEAT = false, NEED_OFF = false),
+                sp!(NEED_FEAT = true, NEED_OFF = true, sg),
+                sp!(NEED_FEAT = true, NEED_OFF = true, FEAT_F16 = true),
+                sp!(NEED_FEAT = true, NEED_OFF = true, f16),
+            ],
             ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true), sp!(VEC4 = true, f16), sp!(VEC4 = true, sg), sp!(VEC4 = 1)],
             ["fdr_film_silu_bwd_dx_part"] => [sp!(NEED_DH = false, NEED_PARAM = false), sp!(NEED_DH = true, NEED_PARAM = false, sg), sp!(H_F16 = true, NEED_DH = true, NEED_PARAM = true), sp!(NEED_DH = true, NEED_PARAM = true, f16)],
             ["fdr_film_silu_bwd_reduce"] => [sp!(NEED_DG = false, NEED_DB = false), sp!(G_F16 = true, NEED_DG = true, NEED_DB = false), sp!(NEED_DG = true, NEED_DB = true, f16), sp!(NEED_DG = 1, NEED_DB = true)],

@@ -45,7 +45,7 @@ pub use blocks::{
     FoloBlock, FullPadGate, HyperContext, QARepBranches, StemV2, WsQARepConv3x3, space_to_depth_2x2,
 };
 pub use config::{FoloV2Config, MAL_CLS_BIAS_PRIOR, ScalingV2};
-pub use fdr::{FdrStepFilm, LoopedFdrHead, fdr_summary};
+pub use fdr::{FdrStepFilm, LoopedFdrHead, fdr_edge_sample, fdr_summary};
 pub use head::{
     BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, LazyAlignHead, O2oClsLevel, PeakSuppress,
 };
@@ -306,7 +306,7 @@ impl FoloV2Model {
             i,
         )?;
         // Initialize opt-in zero-init residual wrappers after the base backbone/neck/head so enabling
-        // `mhc_neck`, `fdr_loops`, `fdr_cls_ctx`, `area_attn`, `aifi_layers`, or `sparse_refine_k` leaves
+        // `mhc_neck`, `fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`, `area_attn`, `aifi_layers`, or `sparse_refine_k` leaves
         // same-seed base weights and step-0 outputs unchanged.
         neck.mhc_mix = config
             .mhc_neck
@@ -314,7 +314,7 @@ impl FoloV2Model {
                 BirkhoffNeckMix::build([c16, c19, c22], BirkhoffNeckMix::default_d_ctx([c16, c19, c22]), i)
             })
             .transpose()?;
-        let head = head.build_fdr(config.fdr_loops, config.fdr_cls_ctx, i)?;
+        let head = head.build_fdr(config.fdr_loops, config.fdr_cls_ctx, config.fdr_edge_sample, i)?;
         if let V2Backbone::Cnn(bb) = &mut backbone {
             bb.area_attn = config
                 .area_attn

@@ -14,6 +14,7 @@ mod epoch;
 mod events;
 pub(crate) mod feed;
 pub mod gauge;
+mod optim;
 mod run;
 mod setup;
 pub mod swarm;

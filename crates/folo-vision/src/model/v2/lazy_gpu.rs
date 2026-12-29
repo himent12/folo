@@ -266,7 +266,9 @@ impl FoloV2Model {
                 h.has_iou_head,
                 h.o2o_detach,
                 h.levels.len(),
-                h.fdr.as_ref().map(|f| (f.c_box, f.c_cls, f.reg_max, f.loops, f.iou_delta.is_some())),
+                h.fdr
+                    .as_ref()
+                    .map(|f| (f.c_box, f.c_cls, f.c_edge, f.reg_max, f.loops, f.iou_delta.is_some())),
                 h.sparse.as_ref().map(|sp| {
                     (sp.k, sp.layers.len(), sp.d_q, sp.d_s, sp.heads, sp.dfl_margin, sp.delta_iou.is_some())
                 }),
@@ -277,7 +279,7 @@ impl FoloV2Model {
         if let Some(fdr) = &h.fdr {
             for c in [&fdr.in_proj, &fdr.dw_conv, &fdr.box_delta, &fdr.cls_delta]
                 .into_iter()
-                .chain([&fdr.cls_proj, &fdr.iou_delta].into_iter().flatten())
+                .chain([&fdr.cls_proj, &fdr.edge_in, &fdr.edge_proj, &fdr.iou_delta].into_iter().flatten())
             {
                 hash_conv2d(&mut s, c);
             }
@@ -414,7 +416,8 @@ impl FoloV2Model {
             let (bx0, feat_box) = lv.box_branch.forward_box_only_with_feat(x)?;
             let (cx, feat_cls) = self.head.forward_cls_level_opt_feat(l, x, o2o, fdr.cls_proj.is_some())?;
             let cls_ctx = fdr.project_cls_ctx(feat_cls.as_ref())?;
-            let h = fdr.step_hidden_with_cls(0, &feat_box, &bx0, cls_ctx.as_ref())?;
+            let edge_feat = fdr.project_edge_feat(&feat_box)?;
+            let h = fdr.step_hidden_with_ctx(0, &feat_box, &bx0, cls_ctx.as_ref(), edge_feat.as_ref())?;
             let cls = if o2o { cx } else { LoopedFdrHead::apply_delta(&fdr.cls_delta, &h, &cx)? };
             let cap = GPU_SITE_SLOTS[l].min(h_dim * w_dim);
             let Some((sites, recs, _)) = cls.detect_class_sites(&ClassSites { conf: site_conf, cap })? else {
