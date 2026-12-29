@@ -7,7 +7,7 @@ Boxes in responses are **pixel `xyxy`** in the original image unless a field say
 
 This file is the contract between `folo-server` and its clients. Change it in the same PR as the code that changes the
 behaviour, and keep the Rust types in `crates/folo-api` (used by the server, the CLI and FOLO Desktop) and
-`web/src/lib/api/types.ts` in sync.
+`apps/studio/src/lib/api/types.ts` in sync.
 
 In Rust, `as_str()` on `BenchEntryStatus`, `BenchConditionGroup`, `LabelJobStatus` and `LogLevel` returns the
 same lowercase name used in JSON. For example, `BenchEntryStatus::Stopping.as_str()` returns `"stopping"`.
@@ -43,7 +43,7 @@ same lowercase name used in JSON. For example, `BenchEntryStatus::Stopping.as_st
   `/api` request without `Authorization: Bearer <secret>`, except `GET /api/health` (so a client can tell a server
   that is up from one it may not use). The comparison is constant-time and the token is never logged. Without
   `--token` no header is needed (the default: the server listens on loopback). docs/CLOUD.md, *Securing a server*.
-- Outside `/api`, the server serves the built web app (`web/dist`, `--web-dir`, or the copy embedded in `embed-web`
+- Outside `/api`, the server serves the built web app (`apps/studio/dist`, `--web-dir`, or the copy embedded in `embed-web`
   builds) with an SPA fallback to `index.html`; without a build it answers 404 with a hint. Embedded files carry an
   ETag. Vite's content-hashed `assets/` (except `.map` source maps) are `Cache-Control: public, max-age=31536000,
   immutable`: all of them in the embedded copy, and from `--web-dir` a plain path with Vite's hashed name while the
@@ -668,7 +668,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 // A seed over 2^53 − 1 (9007199254740991) is exact here but not in a JavaScript client, whose JSON parser rounds it:
 // Studio takes 0 to 2^53 − 1, digits only as typed (also for a synthetic dataset), shows a run's larger seed as "Over
 // 9,007,199,254,740,991" and never sends or copies it: New run's copy of the run, Copy JSON and the queue's wait
-// estimate leave it out (web/src/lib/seed.ts). New run's estimates leave out a Seed field that holds no seed.
+// estimate leave it out (apps/studio/src/lib/seed.ts). New run's estimates leave out a Seed field that holds no seed.
 // POST /api/runs also takes "resume_run_id": "run_…" (see above); it is not part of Run.config.
 // Real mode maps TrainConfig onto the trainer's config (docs/MODEL.md §8.1): the other recipe keys keep their
 // defaults, and "auto" resolves to the GPU when a model can be placed on it, else the CPU.

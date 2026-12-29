@@ -1,5 +1,5 @@
 //! Playground enhancement presets shared by A/B, the batch queue and single-image prediction.
-//! Keep the choices and JSON metadata in step with `web/src/lib/inference/options.ts`.
+//! Keep the choices and JSON metadata in step with `apps/studio/src/lib/inference/options.ts`.
 
 use std::collections::BTreeMap;
 

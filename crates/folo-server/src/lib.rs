@@ -73,7 +73,7 @@ pub enum WebSource {
     /// No web app: only the API.
     #[default]
     None,
-    /// A built web app on disk (`web/dist`), used when it holds `index.html`.
+    /// A built web app on disk (`apps/studio/dist`), used when it holds `index.html`.
     Dir(PathBuf),
     /// The web app compiled into the binary (`embed-web` feature).
     Embedded,
@@ -296,7 +296,7 @@ async fn web_not_built() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        "FOLO Studio is not built. Run `npm ci && npm run build` in web/ (or pass --web-dir, or build folo with \
+        "FOLO Studio is not built. Run `npm ci && npm run build` in apps/studio/ (or pass --web-dir, or build folo with \
          --features embed-web), or use the Vite dev server on :5173. The API is under /api.\n",
     )
 }

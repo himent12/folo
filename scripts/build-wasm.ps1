@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-Builds folo-wasm (docs/WASM.md) into web\public\folo-wasm (PS 5.1 & PS 7).
+Builds folo-wasm (docs/WASM.md) into apps\studio\public\folo-wasm (PS 5.1 & PS 7).
 #>
 [CmdletBinding()]
 param([string]$Out, [switch]$Dev, [switch]$Locked)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $Out) { $Out = Join-Path $root 'web\public\folo-wasm' }
+if (-not $Out) { $Out = Join-Path $root 'apps\studio\public\folo-wasm' }
 $target = 'wasm32-unknown-unknown'
 
 if (Get-Command rustup -ErrorAction SilentlyContinue) {

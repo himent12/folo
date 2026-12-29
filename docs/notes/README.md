@@ -76,4 +76,4 @@ Wave 6 (2026-11-20):
 ## Design review rubrics
 
 The two apps were refined in rounds of screenshots and independent design reviews against fixed rubrics. Those rubrics
-live with the apps: [Studio](../../web/notes/REVIEW_RUBRIC.md) and [Desktop](../../apps/desktop/notes/REVIEW_RUBRIC.md).
+live with the apps: [Studio](../../apps/studio/notes/REVIEW_RUBRIC.md) and [Desktop](../../apps/desktop/notes/REVIEW_RUBRIC.md).

@@ -1,7 +1,7 @@
 # FOLO Desktop
 
 The native FOLO app, built in Rust on [folo-ui](ui/README.md), its own UI framework (GPUI's API, rendered on the
-CPU; the UI uses no GPU). Same design language and main screens as FOLO Studio ([web/](../../web/README.md)):
+CPU; the UI uses no GPU). Same design language and main screens as FOLO Studio ([apps/studio/](../studio/README.md)):
 Overview, Datasets, Runs (with a live training dashboard and side-by-side Run Compare), Models, Benchmarks (including
 Benchmark Compare and external predictions import), Playground, Agent Labeling (with interactive bounding-box editing),
 World Models (with an interactive World Playground and counterfactual branching rollouts),
@@ -355,7 +355,7 @@ Closed while minimized, it keeps the mode it had before (`window_state::closing_
 or Stop and close).
 
 The app icon (taskbar, Alt-Tab, Explorer) is `assets/folo.ico`, rendered from the same artwork as
-`design/logo-icon.svg`. Regenerate it with `npm run artwork` in `web/` when the paths or colours change. folo-ui loads icon resource
+`design/logo-icon.svg`. Regenerate it with `npm run artwork` in `apps/studio/` when the paths or colours change. folo-ui loads icon resource
 1 from the executable; `build.rs` turns the .ico into a compiled resource file in plain Rust and hands it to the linker, so the
 build needs no resource compiler or extra crate (MSVC targets only).
 
@@ -425,7 +425,7 @@ on your desktop take the request and open their window on your screen.
   executable is `$CARGO_TARGET_DIR/release/folo-desktop.exe`; pass another as the first argument.
 - `cross-check.sh` (bash, any host): type-checks and lints folo-ui for Linux and both macOS targets (CI runs it on
   Linux).
-- `make-icon.ps1` rebuilds just `assets/folo.ico` using the Studio artwork script after `npm ci` in `web/`.
+- `make-icon.ps1` rebuilds just `assets/folo.ico` using the Studio artwork script after `npm ci` in `apps/studio/`.
 
 ## Data
 

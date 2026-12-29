@@ -256,5 +256,5 @@ without it get the §7 defaults.
    `folo.optim`), confirm on P1 to epoch 20 against both SGD runs, then make it `auto`'s long-run choice under a
    rule 3.
 3. **AdamW floor 0.002** with shapes + transfer gates (proxy +0.010 AP over 0.001).
-4. The web mock's copy of the `auto` rule (`web/src/lib/api/mock/runs.ts`) still has rule 1; only its offline
+4. The web mock's copy of the `auto` rule (`apps/studio/src/lib/api/mock/runs.ts`) still has rule 1; only its offline
    estimates are affected (the real server resolves with folo-vision).

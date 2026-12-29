@@ -1,5 +1,5 @@
 // Type-checks the documented JS API against the generated declarations (docs/WASM.md):
-//   sh scripts/build-wasm.sh && web/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
+//   sh scripts/build-wasm.sh && apps/studio/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
 import init, {
   FoloDetector,
   FoloOmni,
@@ -52,7 +52,7 @@ import init, {
   type WorldPlanStrategy,
   type WorldStepJsResult,
   type WorldStepOptions,
-} from "../../../web/public/folo-wasm/folo_wasm.js";
+} from "../../../apps/studio/public/folo-wasm/folo_wasm.js";
 
 export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageData, rgba: Uint8ClampedArray): Promise<number> {
   await init();

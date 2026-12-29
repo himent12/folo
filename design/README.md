@@ -1,6 +1,6 @@
 # FOLO design system
 
-One design language for **FOLO Studio** (`web/`) and **FOLO Desktop** (`apps/desktop/`). `tokens.json` is the single
+One design language for **FOLO Studio** (`apps/studio/`) and **FOLO Desktop** (`apps/desktop/`). `tokens.json` is the single
 source of truth; both apps generate their theme from it and never hard-code a colour, size or duration. This file
 is the reference for tokens, type and colour; `UNIFIED.md` is the one look both apps are built against, screen by
 screen (shell, page parts, charts, every screen). `THEMES.md` is the theme system: the named
@@ -25,9 +25,9 @@ navigation. Keep the seed fixed when refreshing the recording. Live runs have th
 
 ## How the tokens reach each consumer
 
-- Web: `cd web && npm run tokens` (`web/scripts/tokens.mjs`) writes `web/src/lib/design/tokens.css` (CSS custom
+- Web: `cd apps/studio && npm run tokens` (`apps/studio/scripts/tokens.mjs`) writes `apps/studio/src/lib/design/tokens.css` (CSS custom
   properties, and `@font-face` rules for the `.woff2` files in `fonts/`) and `tokens.ts` (typed values for canvas/SVG
-  code). Both are committed; `web/src/main.tsx` imports the CSS. `npm run check` fails if the generated files are
+  code). Both are committed; `apps/studio/src/main.tsx` imports the CSS. `npm run check` fails if the generated files are
   stale.
 - Desktop: a Rust generator (`apps/desktop/build.rs`, which cargo runs again whenever `tokens.json` changes) reads
   `tokens.json` and writes the theme's tables to `$OUT_DIR/tokens.rs`, which `apps/desktop/src/theme/mod.rs` includes.
@@ -49,7 +49,7 @@ navigation. Keep the seed fixed when refreshing the recording. Live runs have th
   out of a double's range, with the correctly rounded limit Desktop's `float_roundtrip` gives); its types for Studio are `json-scan.d.mts`. `npm run check` (CI's web job) runs it, so a token change that breaks a pairing fails CI. Add a rule there
   when you document a new pairing here.
 
-Related: [web/README.md](../web/README.md) (Studio; Common changes has "Add or change a token"),
+Related: [apps/studio/README.md](../apps/studio/README.md) (Studio; Common changes has "Add or change a token"),
 [apps/desktop/README.md](../apps/desktop/README.md) (Design tokens), [site/README.md](../site/README.md), the
 [root README](../README.md) and [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
 
@@ -76,7 +76,7 @@ live state and the primary action; status colours for status; the class palette 
 - **Text-size floor: 12 px (`sm`).** Sentences, labels, captions, hints, dialog text, table cells, legends and readouts
   are never smaller. `xs` (11) is for chart tick labels only; `micro` (10) only for label chips drawn on images and
   keycaps' secondary marks. Studio's `npm run check` fails on any use of either step without a `small:` annotation
-  naming which (`web/scripts/lint-spacing.mjs`).
+  naming which (`apps/studio/scripts/lint-spacing.mjs`).
 - Every metric uses tabular numerals (`font-variant-numeric: tabular-nums`, OpenType `tnum`), so counters that tick
   live never jitter. Units and secondary parts of a number (`%`, `ms`, `/100`) are set one step smaller in
   `text.tertiary`; beside a KPI tile's large value they are `sm` (`UNIFIED.md` §2, KPI strip).
@@ -202,7 +202,7 @@ baseline in `md` medium. Keep half the ring's diameter clear around the lockup. 
 at 16 px or larger. For smaller icons use the tile.
 
 Edit the paths in `artwork.json`. Studio and the docs site read those paths directly. Run
-`npm run artwork` in `web/` to generate the standalone SVGs, favicon, Desktop's tintable masks and the
+`npm run artwork` in `apps/studio/` to generate the standalone SVGs, favicon, Desktop's tintable masks and the
 eight sizes of `folo.ico`. The icon step uses the same browser as Studio's screenshot tests.
 `npm run check` compares the generated SVGs with the source. Desktop builds from the committed assets.
 

@@ -36,7 +36,7 @@ The examples are worked runs: [shapes](https://github.com/himent12/folo-examples
 
 ## Use the apps
 
-- [FOLO Studio](../web/README.md): the web app that `folo serve` hosts; its dev server, checks and tests.
+- [FOLO Studio](../apps/studio/README.md): the web app that `folo serve` hosts; its dev server, checks and tests.
 - [FOLO Desktop](../apps/desktop/README.md): the native app; running it, connecting it to `folo serve`, `--mock`.
 
 Both apps talk to `folo serve` over the HTTP API, so [API](API.md) is the contract they share.

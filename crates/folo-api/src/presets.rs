@@ -2,7 +2,7 @@
 //!
 //! Shared across `folo-vision`, `folo-cli`, `folo-server`, `folo-client`, `folo-mcp`, `folo-wasm`,
 //! and FOLO Desktop (`apps/desktop`). Keep field names and enum spellings in sync with `docs/API.md`
-//! and `web/src/lib/api/types.ts`.
+//! and `apps/studio/src/lib/api/types.ts`.
 
 use std::fmt;
 use std::str::FromStr;

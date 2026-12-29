@@ -1,0 +1,42 @@
+{
+  "name": "folo-studio",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "artwork": "node scripts/artwork.mjs",
+    "tokens": "node scripts/tokens.mjs",
+    "check": "node scripts/tokens.mjs --check && node scripts/artwork.mjs --check && node ../../design/contrast.mjs && node --test ../../design/contrast.test.mjs && node framework/tools/icons.mjs && tsc -p tsconfig.json && tsc -p tsconfig.node.json && node scripts/lint-spacing.mjs",
+    "test": "vitest run",
+    "shoot": "node scripts/shoot.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "live-smoke": "node scripts/live-smoke.mjs",
+    "label-smoke": "node scripts/label-smoke.mjs",
+    "qa": "node scripts/shoot.mjs --qa && node scripts/load-faults.mjs --dist node_modules/.qa-dist",
+    "parity": "node scripts/parity.mjs --run",
+    "perf": "node scripts/perf.mjs"
+  },
+  "devDependencies": {
+    "@types/d3-scale": "^4.0.9",
+    "@types/d3-shape": "^3.2.0",
+    "@types/node": "^24.19.2",
+    "happy-dom": "^21.0.4",
+    "magic-string": "^1.4.5",
+    "oxc-parser": "^0.158.0",
+    "playwright-core": "^1.65.0",
+    "postcss": "^8.5.32",
+    "postcss-selector-parser": "^7.2.0",
+    "source-map-js": "^1.2.2",
+    "typescript": "~6.0.3",
+    "vite": "^8.3.6",
+    "vitest": "^5.1.0"
+  },
+  "dependencies": {
+    "d3-scale": "^4.0.3",
+    "d3-shape": "^3.2.1"
+  }
+}

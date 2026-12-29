@@ -81,7 +81,7 @@ define_args! {
         @flag(mock, "Serve deterministic mock data instead of the real engine."),
         @arg(host: String, [long, default_value = "127.0.0.1"], "Address to bind."),
         @def(port: u16 = 7878, "Port to bind [0..=65535] (0 picks a free one)."),
-        @opt(web_dir: PathBuf, "Built web app folder to serve (with SPA fallback to index.html) [default: the Studio embedded in this binary\nif it was built with `embed-web`, else web/dist]."),
+        @opt(web_dir: PathBuf, "Built web app folder to serve (with SPA fallback to index.html) [default: the Studio embedded in this binary\nif it was built with `embed-web`, else apps/studio/dist]."),
         @arg(data_dir: Option<PathBuf>, [long, env = "FOLO_DATA_DIR"], "Where registered datasets, models and runs are kept [default: $FOLO_HOME or ~/.folo]."),
         @flag(cors_any, "Allow cross-origin requests from any website (default: only localhost / 127.0.0.1 / [::1] origins)."),
         @arg(device: String, [long, env = "FOLO_DEVICE", default_value = "auto"], "Device of inference and model evaluation: auto (the GPU when one can hold the model, else the CPU), cpu or\ngpu:<n>. Training runs use their own `device` setting."),
@@ -101,7 +101,7 @@ define_args! {
     pub struct StopArgs { @pos(run_dir: PathBuf, "The run folder `folo train` prints (`run_dir`), e.g. runs/shapes-n."), }
     /// `folo doctor`.
     pub struct DoctorArgs {
-        @opt(web_dir: PathBuf, "Built web app folder to check [default: web/dist]."),
+        @opt(web_dir: PathBuf, "Built web app folder to check [default: apps/studio/dist]."),
         @arg(tensor_cores: bool, [long, env = "FOLO_GPU_TENSOR_CORES", value_parser = BoolishValueParser::new()], "Ask for the tensor-core kernels, as `folo serve --tensor-cores` does, so `capabilities` shows what that\nserver would report (the same as FOLO_GPU_TENSOR_CORES=1)."),
     }
 }

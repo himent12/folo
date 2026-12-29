@@ -153,9 +153,9 @@ Fastest path for an agent:
 - [COCO detectors](docs/CLI.md#weights) and [historical training records](docs/BENCHMARKS.md#accuracy)
 
 ## Apps
-- [FOLO Studio](web/README.md): the web app (TypeScript + Vite on fw, its own UI framework in web/framework). It
+- [FOLO Studio](apps/studio/README.md): the web app (TypeScript + Vite on fw, its own UI framework in apps/studio/framework). It
   covers the dev server, checks, tests, screenshots (`npm run shoot`) and data sources
-- [fw](web/framework/README.md): Studio's UI framework (JSX compiled at build time to DOM templates, fine-grained
+- [fw](apps/studio/framework/README.md): Studio's UI framework (JSX compiled at build time to DOM templates, fine-grained
   signals, no virtual DOM)
 - [FOLO Desktop](apps/desktop/README.md): the native app. It covers running it, connecting to `folo serve`,
   `--mock`, `--scenario`, layout and screenshots
@@ -164,7 +164,7 @@ Fastest path for an agent:
 - [Design system](design/README.md): the shared design tokens (`design/tokens.json`) both apps generate their
   themes from
 - Design direction and review rubrics, for UI work only:
-  - Studio: [direction](web/DESIGN_DIRECTION.md), [rubric](web/notes/REVIEW_RUBRIC.md)
+  - Studio: [direction](apps/studio/DESIGN_DIRECTION.md), [rubric](apps/studio/notes/REVIEW_RUBRIC.md)
   - Desktop: [direction](apps/desktop/DIRECTION.md), [rubric](apps/desktop/notes/REVIEW_RUBRIC.md)
 
 ## Project

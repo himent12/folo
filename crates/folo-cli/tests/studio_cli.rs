@@ -1,5 +1,5 @@
 //! FOLO Studio's "CLI command" (New run) parses with the real `folo` command tree: every command in
-//! `web/src/lib/trainCli.fixtures.json` (written by the web tests from representative run settings) goes through
+//! `apps/studio/src/lib/trainCli.fixtures.json` (written by the web tests from representative run settings) goes through
 //! clap's `Cli::try_parse_from`, and the parsed `train` arguments hold the run's values (DOGFOOD-3 S1: a fine-tune
 //! must not pass `--model` with `--weights`). Studio shows the command for PowerShell, so it is split by PowerShell's
 //! rules.
@@ -52,7 +52,7 @@ fn f32_of(v: &Value) -> f32 {
 
 #[test]
 fn studio_train_commands_parse() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/src/lib/trainCli.fixtures.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/studio/src/lib/trainCli.fixtures.json");
     let fixture: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert!(fixture.len() >= 10, "the fixture lists representative runs");
     for case in &fixture {

@@ -389,7 +389,7 @@ cargo run -p folo-server --release --example label_eval -- --table eval.jsonl
 Pass `--model`, `--effort`, `--batch`, `--side`, `--parallel` or `--fast` (Codex only) to try other settings. On
 clean synthetic shapes, `cargo test -p folo-server --test label_live -- --ignored --nocapture claude` (or `codex` /
 `antigravity`) checks each real CLI end to end (`FOLO_LABEL_LIVE_MODEL` picks a model). `npm run label-smoke` in
-`web/` drives the whole flow through Studio against a running `folo serve` and a real agent, with a folder of your
+`apps/studio/` drives the whole flow through Studio against a running `folo serve` and a real agent, with a folder of your
 own images, and prints what the agent reported using.
 
 ## Troubleshooting

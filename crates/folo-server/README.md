@@ -36,7 +36,7 @@ it.
 | `src/probe.rs` | `POST /api/system/benchmark`: a short training and inference probe |
 | `src/cli.rs` | The `folo train` command of a run (`GET /api/runs/{id}/cli`) |
 | `src/system.rs`, `src/stats.rs`, `src/raster.rs`, `src/util.rs` | Host CPU and memory (the CPU counters are set up on a thread of their own, so `serve` listens without waiting ~150 ms for them; the first `/api/system` starts a preparation of its slow parts, side by side, that the server owns and every request waits for, so a request that goes away cancels nothing; no CPU reading is measured over less than sysinfo's minimum interval: one asked sooner gives the last again), dataset statistics, the mock's rasteriser, small helpers (`Flight` single-flight deduplication, FNV-1a, RFC 3339 timestamps) |
-| `build.rs` | With `embed-web`: writes the table of the built Studio's files (`web/dist` or `$FOLO_WEB_DIST`) |
+| `build.rs` | With `embed-web`: writes the table of the built Studio's files (`apps/studio/dist` or `$FOLO_WEB_DIST`) |
 | `tests/` | Integration tests (see below) |
 
 Every folder's `mod.rs` starts with a doc comment that lists its files.
@@ -81,7 +81,7 @@ A cloud run takes the same first two steps, then `Runs::create_cloud` registers 
   of `Store` (`cloud_providers`, `cloud_offers`, `terminate_instance`, ...). The mock store simulates the cloud
   (`src/mock/cloud.rs`), world models (`src/mock/world/`) and RL (`src/mock/rl/`), and has no labeler and no benches
   (`501 not_implemented`).
-- **The web app**: outside `/api` the router serves `WebSource::Dir` (`folo serve --web-dir`, else `web/dist` when
+- **The web app**: outside `/api` the router serves `WebSource::Dir` (`folo serve --web-dir`, else `apps/studio/dist` when
   it has an `index.html`) or `WebSource::Embedded` (built with the `embed-web` feature, `src/web.rs` and `build.rs`).
   A folder's file is kept for a year only under Vite's hashed name while the folder's `index.html` is a Vite page;
   everything else is `no-cache` (docs/SERVER.md, *Router*).
@@ -94,10 +94,10 @@ A cloud run takes the same first two steps, then `Runs::create_cloud` registers 
 
 | To do this | Touch these files |
 |---|---|
-| Add an endpoint | The request / response types in `crates/folo-api/src/<section>.rs`; a `Store` method in `src/store.rs` (a default that answers `501` if not every store has it); its implementations in `src/real/store.rs` and `src/mock/mod.rs`, and in `crates/folo-mcp/src/proxy.rs` (`HttpStore`) when it has no default; the handler in `src/routes/<area>.rs` and its path in `routes::api`; tests in `tests/api/` (mock) and the real-store test binary of the area; the section in `docs/API.md`; `web/src/lib/api/types.ts` |
+| Add an endpoint | The request / response types in `crates/folo-api/src/<section>.rs`; a `Store` method in `src/store.rs` (a default that answers `501` if not every store has it); its implementations in `src/real/store.rs` and `src/mock/mod.rs`, and in `crates/folo-mcp/src/proxy.rs` (`HttpStore`) when it has no default; the handler in `src/routes/<area>.rs` and its path in `routes::api`; tests in `tests/api/` (mock) and the real-store test binary of the area; the section in `docs/API.md`; `apps/studio/src/lib/api/types.ts` |
 | Announce an optional API feature | A `FEATURE_*` constant in folo-api; list it in `system` (`src/routes/system.rs`) or in the store's `Store::features` |
 | Add an error code | `CODES` in `crates/folo-api/src/codes.rs`; raise it with `Error::new(status, "code", message).hint(..)`; the Errors table in `docs/API.md` (`crates/folo-cli/tests/codes.rs` fails on a code that is not listed) |
-| Add a labeling agent | The variant and its names in `LabelAgentId` (`crates/folo-api/src/label.rs`); an `Agent` implementation next to `src/label/claude.rs`, `src/label/codex/` and `src/label/antigravity/`; the `agents` list in `Labeler::open` (`src/label/mod.rs`); `AgentArg` in `crates/folo-cli/src/cli/label.rs` and `crates/folo-cli/src/label/mod.rs`; `agent_name` in `apps/desktop/src/screens/bench/format.rs` (an exhaustive match); Studio's `LabelAgentId` in `web/src/lib/api/types.ts`, `AGENT_NAME` in `web/src/lib/label.ts` and `DEFAULT_BATCH` in `web/src/lib/api/mock/label.ts`; docs/LABELING.md |
+| Add a labeling agent | The variant and its names in `LabelAgentId` (`crates/folo-api/src/label.rs`); an `Agent` implementation next to `src/label/claude.rs`, `src/label/codex/` and `src/label/antigravity/`; the `agents` list in `Labeler::open` (`src/label/mod.rs`); `AgentArg` in `crates/folo-cli/src/cli/label.rs` and `crates/folo-cli/src/label/mod.rs`; `agent_name` in `apps/desktop/src/screens/bench/format.rs` (an exhaustive match); Studio's `LabelAgentId` in `apps/studio/src/lib/api/types.ts`, `AGENT_NAME` in `apps/studio/src/lib/label.ts` and `DEFAULT_BATCH` in `apps/studio/src/lib/api/mock/label.ts`; docs/LABELING.md |
 | Add a file under the data dir | The code that writes it, and the data dir list in the module doc of `src/real/mod.rs` |
 
 ## Tests and benchmarks

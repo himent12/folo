@@ -222,8 +222,8 @@ so these are other rounding trajectories of the same recipe.
 - `o2o_attached_epochs`: one seed each at 10 and 20 (above); for NMS-free models, three seeds of 20 and an o2o
   fine-tune would tell whether to make it the `--head o2o` default (+0.006 on the o2o head, one seed).
 - `loss.cls_gain` by class count (80-class proxy +4.5%, 3- and 4-class sets not): full COCO under rule 5.
-- The Studio and Desktop offline estimates (`web/src/routes/runnew/estimate.ts`, `web/src/lib/api/mock/runs.ts`,
-  `web/src/routes/run/resolved.ts`, `apps/desktop/src/api/mock/training.rs`) still mirror rule 3 and the 100-step
+- The Studio and Desktop offline estimates (`apps/studio/src/routes/runnew/estimate.ts`, `apps/studio/src/lib/api/mock/runs.ts`,
+  `apps/studio/src/routes/run/resolved.ts`, `apps/desktop/src/api/mock/training.rs`) still mirror rule 3 and the 100-step
   floor; other lanes own them.
 - Full-scale COCO under rule 5 (the folo-s run used rule 3: momentum 0.9, bias warmup 0, weights 0.2 / 1.0).
 - EMA for short fine-tunes (item 4): with 400 optimizer steps the EMA decay `0.9999 · (1 − e^{−t/2000})` ends at

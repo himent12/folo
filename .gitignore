@@ -1,6 +1,6 @@
 /target
 **/node_modules
-/web/dist
+/apps/studio/dist
 *.folo
 *.pt
 *.onnx
@@ -10,5 +10,5 @@
 *.key
 .DS_Store
 __pycache__/
-/web/public/folo-wasm/
+/apps/studio/public/folo-wasm/
 /runs-bench

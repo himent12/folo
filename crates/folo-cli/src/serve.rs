@@ -12,9 +12,9 @@ use crate::output::{CliError, ExitCode, Out};
 use crate::{data_dir, default_data_dir, serve_lock};
 
 /// The web app folder used when `--web-dir` is not given and nothing is embedded.
-pub(crate) const DEFAULT_WEB_DIR: &str = "web/dist";
+pub(crate) const DEFAULT_WEB_DIR: &str = "apps/studio/dist";
 
-/// Resolves the static Studio source: explicit `--web-dir`, else embedded Studio, else `web/dist`.
+/// Resolves the static Studio source: explicit `--web-dir`, else embedded Studio, else `apps/studio/dist`.
 pub(crate) fn resolve_web(web_dir: Option<PathBuf>) -> WebSource {
     match web_dir {
         Some(dir) => WebSource::Dir(dir),
@@ -138,7 +138,7 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
                 out.human(format!("  Studio: {}/  (from {})", listen.url, folo_api::json::path(dir)))
             }
             Some(dir) => out.human(format!(
-                "  Studio: not built ({} has no index.html); build web/ or use the Vite dev server on :5173",
+                "  Studio: not built ({} has no index.html); build apps/studio/ or use the Vite dev server on :5173",
                 folo_api::json::path(dir)
             )),
         }

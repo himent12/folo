@@ -8,7 +8,7 @@ results have the shape of `POST /api/predict` in [API.md](../../docs/API.md); wo
 RGBA `Uint8Array` frames ready for HTML5 `<canvas>` `ImageData`). It depends on folo-api, folo-core, folo-data,
 folo-gpu, folo-nn, folo-omni, folo-vision, and folo-world; no crate depends on it (`publish = false`). It builds as
 a `cdylib` for the browser and as an `rlib`, so the workspace's native tests can use it. FOLO Studio loads the built
-module from `folo-wasm/folo_wasm.js` under its base URL (`web/src/lib/inference/browser.ts`).
+module from `folo-wasm/folo_wasm.js` under its base URL (`apps/studio/src/lib/inference/browser.ts`).
 [WASM.md](../../docs/WASM.md) documents the JS API, how it works and its performance.
 
 ## Where things are
@@ -49,7 +49,7 @@ module from `folo-wasm/folo_wasm.js` under its base URL (`web/src/lib/inference/
 ## Building
 
 ```sh
-sh scripts/build-wasm.sh              # release build into web/public/folo-wasm/
+sh scripts/build-wasm.sh              # release build into apps/studio/public/folo-wasm/
 sh scripts/build-wasm.sh --dev        # unoptimised, faster to build
 sh scripts/build-wasm.sh --out DIR    # somewhere else
 ```
@@ -81,12 +81,12 @@ rustup when missing) and `wasm-bindgen-cli` at exactly the `wasm-bindgen` versio
 
 ```sh
 cargo test -p folo-wasm                                  # native: CPU path, GPU path, JSON shape, options
-sh scripts/build-wasm.sh && web/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
+sh scripts/build-wasm.sh && apps/studio/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
 node crates/folo-wasm/demo/test.mjs --model shapes-n.folo --image img.jpg [--expect native.json]
 ```
 
 The GPU tests in `tests/detector/` skip without a hardware adapter (`FOLO_GPU_TEST_SOFTWARE=1` allows a software
-one). `demo/test.mjs` needs `playwright-core`, from `web/node_modules` (`npm ci` in `web/`) or anywhere Node resolves
+one). `demo/test.mjs` needs `playwright-core`, from `apps/studio/node_modules` (`npm ci` in `apps/studio/`) or anywhere Node resolves
 it, and a Chrome. No test is `#[ignore]`d.
 
 ## Further reading

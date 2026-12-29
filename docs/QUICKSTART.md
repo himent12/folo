@@ -227,7 +227,7 @@ Studio is the web app for datasets, runs, models and the Playground. Build it on
 ```sh
 sh scripts/build-wasm.sh        # optional: the in-browser runtime for the Playground (PowerShell: scripts\build-wasm.ps1)
                                 # it needs wasm-bindgen-cli at Cargo.lock's version; the script prints the install command
-cd web && npm ci && npm run build && cd ..
+cd apps/studio && npm ci && npm run build && cd ../..
 folo serve                      # http://127.0.0.1:7878
 ```
 
@@ -403,7 +403,7 @@ or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WA
   ```
 
   `test.mjs` serves the wasm module that `sh scripts/build-wasm.sh` builds and uses `playwright-core` from
-  `web/node_modules`, so run both (the script, then `npm ci` in `web/`) first.
+  `apps/studio/node_modules`, so run both (the script, then `npm ci` in `apps/studio/`) first.
 
 ## 9. From Python or C/C++
 
@@ -442,7 +442,7 @@ out server addresses, paths, device names, credentials and raw error messages.
 
 | symptom | fix |
 |---|---|
-| `folo serve` says the web app is not built | `(cd web && npm ci && npm run build)` from the repo root, or pass `--web-dir` |
+| `folo serve` says the web app is not built | `(cd apps/studio && npm ci && npm run build)` from the repo root, or pass `--web-dir` |
 | `folo serve` cannot bind its port | another server holds port 7878: `--port 0` picks a free port |
 | `data_dir_in_use` (exit 1) | another `folo serve`, FOLO Desktop's local server, or local `folo mcp` / `folo label` / `folo bench` already owns `--data-dir`; for commands that accept `--server` (`folo mcp` without `--confine`, `folo label`, `folo bench`, Desktop), pass the URL reported in the error when an HTTP server owns it — otherwise (including `folo mcp --confine`) stop the existing process or pass a separate `--data-dir` on CLI commands that take it |
 | Playground shows "does not include the in-browser runtime" | run `scripts/build-wasm.sh` (or `scripts\build-wasm.ps1`), then rebuild Studio |

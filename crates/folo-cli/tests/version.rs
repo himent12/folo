@@ -25,7 +25,12 @@ fn first_version(text: &str) -> Option<&str> {
 #[test]
 fn versions_match_the_workspace() {
     let want = env!("CARGO_PKG_VERSION");
-    for file in ["web/package.json", "web/package-lock.json", "site/package.json", "site/package-lock.json"] {
+    for file in [
+        "apps/studio/package.json",
+        "apps/studio/package-lock.json",
+        "site/package.json",
+        "site/package-lock.json",
+    ] {
         assert_eq!(first_version(&std::fs::read_to_string(repo().join(file)).unwrap()), Some(want), "{file}");
     }
     for (file, section) in [("apps/desktop/Cargo.toml", "[package]"), ("python/pyproject.toml", "[project]")]

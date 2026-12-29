@@ -17,7 +17,7 @@ request. These rules apply to every contributor, agent or human. Read this file,
 A from-scratch, real-time vision and world-model framework in Rust (YOLO-style object detectors, action-conditioned
 Rectified Flow world models, and unified FOLO-Omni Vision + World + RL models, with its own tensors, autograd, CPU and
 WGSL GPU kernels, training, evaluation, benchmarking, and export) with two front ends sharing one design language:
-**FOLO Studio**, a web app (`web/`), and **FOLO Desktop**, a native app on its own UI framework, `folo-ui`
+**FOLO Studio**, a web app (`apps/studio/`), and **FOLO Desktop**, a native app on its own UI framework, `folo-ui`
 (`apps/desktop/`). It is built to be pleasant for people and effortless for agents to drive (`--json` everywhere,
 `folo mcp`, stable exit codes).
 
@@ -115,7 +115,7 @@ many agents); skip them anywhere else.
   allowed: see `docs/notes/BOAT.md`.
 
 ## Layout
-Every crate has a README, and so do `crates/`, `web/`, `apps/desktop/`, `design/`, `examples/`, `bench/`, `tools/`,
+Every crate has a README, and so do `crates/`, `apps/`, `apps/studio/`, `apps/desktop/`, `design/`, `examples/`, `bench/`, `tools/`,
 `scripts/`, `site/` and `docs/`; `crates/README.md` gives the crates' dependency edges and rules.
 ```
 crates/              the root cargo workspace (members = crates/*), engine at the bottom, services on top
@@ -147,7 +147,7 @@ crates/folo-ffi      versioned, panic-safe C ABI shared library (`cdylib` + `rli
 crates/folo-test-support  test-only helpers (a dev-dependency): TestDir / TestFile / ChildGuard, FOLO_TEST_TMP
 python/              native Python 3.9–3.13 SDK (`folo`) over `folo-ffi` (`ctypes`, zero required deps, optional zero-copy
                      NumPy & Pillow interop); docs/PYTHON.md
-web/                 FOLO Studio (TypeScript + Vite on fw, our own UI framework in web/framework; custom design system, no UI kit)
+apps/studio/         FOLO Studio (TypeScript + Vite on fw, our own UI framework in apps/studio/framework; custom design system, no UI kit)
 apps/desktop/        FOLO Desktop (Rust, its own cargo workspace: the app and ui/ = folo-ui, its UI framework;
                      talks to folo-server over docs/API.md)
 design/              the design system both apps share: tokens.json, fonts, the logo

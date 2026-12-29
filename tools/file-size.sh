@@ -5,7 +5,7 @@ limit="${1:-1000}"
 cd "$(git rev-parse --show-toplevel)"
 
 oversized_sources() {
-  git ls-files -z -- '*.rs' '*.ts' '*.tsx' '*.mjs' '*.js' '*.cjs' '*.py' '*.css' '*.wgsl' '*.sh' '*.ps1' '*.html' ':!web/framework/vendor' |
+  git ls-files -z -- '*.rs' '*.ts' '*.tsx' '*.mjs' '*.js' '*.cjs' '*.py' '*.css' '*.wgsl' '*.sh' '*.ps1' '*.html' ':!apps/studio/framework/vendor' |
     xargs -0 "$@" |
     awk -v limit="$limit" '{ i = match($0, /:[0-9]+$/); n = substr($0, i + 1) + 0; if (n >= limit + 0) printf "%7d %s\n", n, substr($0, 1, i - 1) }' |
     sort -rn

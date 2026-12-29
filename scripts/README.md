@@ -4,7 +4,7 @@
 |---|---|---|
 | [`install.sh`](install.sh) | installs the `folo` CLI from a GitHub release on Linux x86_64 or macOS arm64 (when the release has a macOS archive, docs/RELEASE.md, Runners) | [Release installation](../docs/QUICKSTART.md#1-get-folo). The `release.yml` workflow ships it as an asset and runs it in the `install-test` job. |
 | [`install.ps1`](install.ps1) | the same on Windows x64 (Windows PowerShell 5.1 or PowerShell 7), optionally with FOLO Desktop | the same |
-| [`build-wasm.sh`](build-wasm.sh) | builds `folo-wasm` into `web/public/folo-wasm/` | `wasm.yml`; `release.yml`, job `web` (with `--locked`); developers before building Studio |
+| [`build-wasm.sh`](build-wasm.sh) | builds `folo-wasm` into `apps/studio/public/folo-wasm/` | `wasm.yml`; `release.yml`, job `web` (with `--locked`); developers before building Studio |
 | [`build-wasm.ps1`](build-wasm.ps1) | the same for PowerShell on Windows | developers |
 
 Releases and what the workflow builds: [docs/RELEASE.md](../docs/RELEASE.md). The browser module:
@@ -45,11 +45,11 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version v0.2.0 -De
 
 Both build `folo-wasm` for `wasm32-unknown-unknown` with `-C target-feature=+simd128` added to `RUSTFLAGS`, run
 `wasm-bindgen --target web`, and run `wasm-opt -O3` on release builds when it is on `PATH`. The output is
-`folo_wasm.js` (an ES module), `folo_wasm_bg.wasm` and their TypeScript declarations in `web/public/folo-wasm/`
-(ignored by git), which Studio's `vite build` copies into `web/dist/`.
+`folo_wasm.js` (an ES module), `folo_wasm_bg.wasm` and their TypeScript declarations in `apps/studio/public/folo-wasm/`
+(ignored by git), which Studio's `vite build` copies into `apps/studio/dist/`.
 
 ```sh
-sh scripts/build-wasm.sh                 # release build into web/public/folo-wasm
+sh scripts/build-wasm.sh                 # release build into apps/studio/public/folo-wasm
 sh scripts/build-wasm.sh --out DIR       # somewhere else      (PowerShell: -Out DIR)
 sh scripts/build-wasm.sh --dev           # unoptimised, faster (PowerShell: -Dev)
 sh scripts/build-wasm.sh --locked        # fail instead of updating Cargo.lock (PowerShell: -Locked)

@@ -7,7 +7,7 @@ on:
     # crates/folo-cli/tests/version.rs (the package versions) and studio_cli.rs (Studio's command-line fixtures).
     paths:
       - "**"
-      - "!web/**"
+      - "!apps/studio/**"
       - "!site/**"
       - "!design/**"
       - "!apps/desktop/**"
@@ -17,9 +17,9 @@ on:
       - "!.github/workflows/wasm.yml"
       - "!.github/workflows/desktop.yml"
       - "!.github/workflows/release.yml"
-      - web/package.json
-      - web/package-lock.json
-      - web/src/lib/trainCli.fixtures.json
+      - apps/studio/package.json
+      - apps/studio/package-lock.json
+      - apps/studio/src/lib/trainCli.fixtures.json
       - site/package.json
       - site/package-lock.json
       - apps/desktop/Cargo.toml
