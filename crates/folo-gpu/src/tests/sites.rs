@@ -207,6 +207,7 @@ fn run_class(ctx: &Ctx, gc: &T, sl: &SiteLists, conf: f32, dt: DType) -> (T, T, 
 
 #[test]
 fn class_sites_resets_exact_ranges_before_reusing_lists() {
+    const GUARD: u32 = 0x3f80_0001;
     let ctx = super::private_gpu!();
     let nvidia_vk = ctx.summary().vendor == 0x10de && ctx.summary().backend == "Vulkan";
     // On P3 the field count pushes the last word into a workgroup of its own.
@@ -214,7 +215,7 @@ fn class_sites_resets_exact_ranges_before_reusing_lists() {
         let hw = h * w;
         let l = SiteLists { b, h, w, nc: 2, cap, fcap: (9 * cap).min(hw) };
         let cls = zeros(&ctx, b * hw * l.nc, DType::F32);
-        let dirty = |n| upload_u32(&ctx, &vec![0x3f80_0001; n + 1]);
+        let dirty = |n| upload_u32(&ctx, &vec![GUARD; n + 1]);
         let sites = dirty(b * (cap + 1));
         let field = dirty(b * (l.fcap + 1));
         let mark = dirty(b * hw);
@@ -242,12 +243,14 @@ fn class_sites_resets_exact_ranges_before_reusing_lists() {
         for i in 0..b {
             assert_eq!(counts[i * (cap + 1)], hw as u32);
         }
-        assert!(records.chunks_exact(2).all(|r| r == [0, 0.5f32.to_bits()]));
+        let (pairs, tail) = records.as_chunks::<2>();
+        assert_eq!(tail, [GUARD]);
+        assert!(pairs.iter().all(|&r| r == [0, 0.5f32.to_bits()]));
         run(0.5);
         for buf in [&sites, &field, &mark] {
             let words = bits(buf, DType::F32);
             let (guard, used) = words.split_last().unwrap();
-            assert_eq!(*guard, 0x3f80_0001);
+            assert_eq!(*guard, GUARD);
             assert!(used.iter().all(|&word| word == 0));
         }
     }
