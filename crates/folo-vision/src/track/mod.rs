@@ -312,8 +312,7 @@ impl ByteTracker {
         valid.sort_unstable_by(Detection::cmp_desc);
 
         let split = valid.partition_point(|d| d.score >= self.cfg.high_thresh);
-        let high_dets: Vec<&Detection> = valid[..split].iter().collect();
-        let low_dets: Vec<&Detection> = valid[split..].iter().collect();
+        let (high_dets, low_dets) = valid.split_at(split);
 
         for (list, coasting) in
             [(&mut self.tracked, false), (&mut self.tentative, false), (&mut self.lost, true)]
@@ -330,78 +329,65 @@ impl ByteTracker {
             }
         }
 
-        let run_stage = |tracks: Vec<Track>, dets: &[&Detection], min_iou: f32| {
-            let refs: Vec<&Track> = tracks.iter().collect();
-            let (matched, unm_tr, unm_det) = associate(&refs, dets, min_iou, self.cfg.class_aware);
-            let mut slots: Vec<Option<Track>> = tracks.into_iter().map(Some).collect();
-            let matched: Vec<(Track, usize)> =
-                matched.into_iter().map(|(ti, di)| (slots[ti].take().expect("unique match"), di)).collect();
-            let unmatched: Vec<Track> =
-                unm_tr.into_iter().map(|ti| slots[ti].take().expect("unmatched track")).collect();
-            (matched, unmatched, unm_det)
-        };
-
-        // Stage 1: active + lost vs high-conf detections.
+        // Stage 1: active + lost vs high-conf detections. Refill the emptied state
+        // vectors in place. The assignment indexes the pool in its original ID order.
         let mut pool = Vec::with_capacity(self.tracked.len() + self.lost.len());
         pool.append(&mut self.tracked);
-        pool.append(&mut self.lost);
-        pool.sort_unstable_by_key(|t| t.id);
-        let (matched1, unmatched_pool, unmatched_high_idx) = run_stage(pool, &high_dets, self.cfg.match_iou);
-        let (mut next_tracked, mut next_lost, mut remain_active) = (Vec::new(), Vec::new(), Vec::new());
-        let mut accept = |mut tr: Track, det: &Detection| {
-            tr.apply_match(det, self.cfg.class_aware);
-            tr.state = TrackState::Tracked;
-            next_tracked.push(tr);
-        };
-        for (tr, di) in matched1 {
-            accept(tr, high_dets[di]);
+        if !self.lost.is_empty() {
+            pool.append(&mut self.lost);
+            pool.sort_unstable_by_key(|t| t.id);
         }
-        for mut tr in unmatched_pool {
-            match tr.state {
-                TrackState::Tracked => remain_active.push(tr),
-                TrackState::Lost => {
-                    tr.time_since_update += 1;
-                    if tr.time_since_update <= self.cfg.track_buffer {
-                        next_lost.push(tr);
-                    }
+        let first = associate(&pool, high_dets, self.cfg.match_iou, self.cfg.class_aware);
+        let mut remain_active = Vec::new();
+        for (mut tr, matched) in pool.into_iter().zip(first.by_track) {
+            if let Some(di) = matched {
+                tr.apply_match(&high_dets[di], self.cfg.class_aware);
+                tr.state = TrackState::Tracked;
+                self.tracked.push(tr);
+            } else if tr.state == TrackState::Tracked {
+                remain_active.push(tr);
+            } else {
+                tr.time_since_update += 1;
+                if tr.time_since_update <= self.cfg.track_buffer {
+                    self.lost.push(tr);
                 }
-                TrackState::Tentative => {}
             }
         }
 
         // Stage 2: unmatched active tracks vs low-conf detections.
-        let (matched2, unmatched_active, _) = run_stage(remain_active, &low_dets, self.cfg.second_match_iou);
-        for (tr, di) in matched2 {
-            accept(tr, low_dets[di]);
-        }
-        for mut tr in unmatched_active {
-            (tr.state, tr.time_since_update) = (TrackState::Lost, 1);
-            if tr.time_since_update <= self.cfg.track_buffer {
-                next_lost.push(tr);
+        let second = associate(&remain_active, low_dets, self.cfg.second_match_iou, self.cfg.class_aware);
+        for (mut tr, matched) in remain_active.into_iter().zip(second.by_track) {
+            if let Some(di) = matched {
+                tr.apply_match(&low_dets[di], self.cfg.class_aware);
+                self.tracked.push(tr);
+            } else if self.cfg.track_buffer > 0 {
+                (tr.state, tr.time_since_update) = (TrackState::Lost, 1);
+                self.lost.push(tr);
             }
         }
 
-        // Stage 3: tentative tracks vs remaining high-conf detections.
-        let rem_high: Vec<&Detection> = unmatched_high_idx.iter().map(|&i| high_dets[i]).collect();
-        let mut prev_tent = std::mem::take(&mut self.tentative);
-        prev_tent.sort_unstable_by_key(|t| t.id);
-        let (matched3, _, unmatched_rem_high) = run_stage(prev_tent, &rem_high, self.cfg.tentative_match_iou);
-        let mut next_tentative = Vec::new();
-        for (mut tr, di) in matched3 {
-            tr.apply_match(rem_high[di], self.cfg.class_aware);
+        // Stage 3: keep the surviving high detections in canonical order for confirmation and births.
+        valid.truncate(split);
+        let mut used = first.det_used.into_iter();
+        valid.retain(|_| !used.next().unwrap());
+        let third = associate(&self.tentative, &valid, self.cfg.tentative_match_iou, self.cfg.class_aware);
+        let previous = std::mem::take(&mut self.tentative);
+        for (mut tr, matched) in previous.into_iter().zip(third.by_track) {
+            let Some(di) = matched else { continue };
+            tr.apply_match(&valid[di], self.cfg.class_aware);
             if tr.hits >= self.cfg.min_hits {
                 tr.state = TrackState::Tracked;
-                next_tracked.push(tr);
+                self.tracked.push(tr);
             } else {
-                next_tentative.push(tr);
+                self.tentative.push(tr);
             }
         }
 
-        for di in unmatched_rem_high {
-            let det = rem_high[di];
-            if det.score < self.cfg.new_track_thresh {
+        for (det, used) in valid.iter().zip(third.det_used) {
+            if used || det.score < self.cfg.new_track_thresh {
                 continue;
             }
+
             let (id, confirmed) = (self.next_id, self.cfg.min_hits <= 1);
             self.next_id += 1;
             let tr = Track {
@@ -415,19 +401,15 @@ impl ByteTracker {
                 state: if confirmed { TrackState::Tracked } else { TrackState::Tentative },
             };
             if confirmed {
-                next_tracked.push(tr);
+                self.tracked.push(tr);
             } else {
-                next_tentative.push(tr);
+                self.tentative.push(tr);
             }
         }
 
-        [&mut next_tracked, &mut next_tentative, &mut next_lost]
-            .into_iter()
-            .for_each(|v| v.sort_unstable_by_key(|t| t.id));
-
-        let out = next_tracked.iter().map(Track::to_detection).collect();
-        (self.tracked, self.tentative, self.lost) = (next_tracked, next_tentative, next_lost);
-        out
+        self.tracked.sort_unstable_by_key(|t| t.id);
+        self.lost.sort_unstable_by_key(|t| t.id);
+        self.active_tracks()
     }
 }
 
@@ -524,6 +506,25 @@ impl Predictor {
 mod tests {
     use super::*;
     use crate::test_util::det;
+
+    #[test]
+    fn global_tie_order_survives_confirmation_and_recovery() {
+        let mut trk = ByteTracker::new(TrackConfig { min_hits: 2, ..Default::default() }).unwrap();
+        let a = |score| det(0., 0., 30., 30., score, 0);
+        let b = |score| det(60., 0., 90., 30., score, 1);
+        let start = [a(0.95), a(0.9), b(0.85)];
+        assert!(trk.update(&start).is_empty());
+        assert_eq!(trk.update(&start).len(), 3);
+
+        // Two A tracks compete for one A box. The global solve assigns track 3 the
+        // second B box. Solving the two classes separately would give it the first.
+        let out = trk.update(&[b(0.7), a(0.95), b(0.8)]);
+        assert_eq!(out.iter().map(|t| (t.track_id, t.score)).collect::<Vec<_>>(), [(1, 0.95), (3, 0.7)]);
+        assert_eq!(trk.coasting_tracks()[0].track.track_id, 2);
+        let next = trk.update(&[a(0.9), b(0.8), a(0.95), b(0.7)]);
+        let history: Vec<_> = next.iter().map(|t| (t.track_id, t.age, t.hits)).collect();
+        assert_eq!(history, [(1, 4, 4), (2, 4, 3), (3, 4, 4), (4, 2, 2)]);
+    }
 
     #[test]
     fn config_validation_and_second_stage_recovery() {

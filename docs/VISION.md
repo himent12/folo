@@ -724,6 +724,10 @@ for end-to-end and preprocessing times.
   detections (`low_thresh <= score < high_thresh`) without spawning new tracks from low-score noise. Unmatched
   high-confidence detections above `new_track_thresh` spawn new tracks (`min_hits` confirmation), and lost tracks coast
   up to `track_buffer` missed frames before retiring.
+- Association skips disjoint boxes only for positive IoU thresholds. After removing rows and columns without
+  candidates, it can accept distinct, unique row minima directly in the solver's orientation. Ties and conflicts
+  still use the full rectangular Hungarian assignment so equal-cost matches keep the same IDs. Run
+  `cargo bench -p folo-vision --bench tracking` to measure tracker-only p50 and p95 on precomputed sequences.
 - `Predictor::predict_sequence` runs frames in bounded batches (with GPU OOM half-batch fallback) at
   `conf.min(track_cfg.low_thresh)` without mutating `Predictor::config()`, so stage-2 occlusion recovery works out of
   the box across CPU, int8 (`u8_stem`), GPU, `f16`, and `o2o` models.
