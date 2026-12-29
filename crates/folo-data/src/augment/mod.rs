@@ -11,6 +11,7 @@
 //! - `hsv.rs`: HSV colour jitter ([`random_hsv`], [`apply_hsv`]).
 //! - `mosaic.rs`: [`mosaic4`], [`mosaic_affine`], and [`mixup`].
 //! - `photometric.rs`: separable 3×3 [`box_blur_3x3`], luminance [`to_grayscale`], and mild [`random_erasing`].
+//! - `source.rs`: [`Fetched`], internal `FetchedSample`, viewport-cropped `LetterboxTile`, and `ProducedMeta`.
 //! - `pipeline.rs`: [`TrainTransform`], the training transform.
 //! - This file: [`AugmentConfig`], the parameters (`TrainConfig.augment` in docs/API.md).
 
@@ -20,6 +21,7 @@ mod hsv;
 mod mosaic;
 mod photometric;
 mod pipeline;
+mod source;
 
 pub use copy_paste::{MAX_IOA, box_ioa, copy_paste, copy_paste_with_min_weight};
 pub use geometry::{
@@ -31,8 +33,9 @@ pub use hsv::{apply_hsv, random_hsv};
 pub use mosaic::{mixup, mosaic_affine, mosaic4};
 pub(crate) use photometric::grayscale_rgb_slice;
 pub use photometric::{MIN_VISIBLE_AREA_RATIO, box_blur_3x3, random_erasing, to_grayscale};
-pub use pipeline::{Fetched, TrainTransform, Transformed};
-pub(crate) use pipeline::{FetchedSample, ProducedMeta};
+pub use pipeline::{TrainTransform, Transformed};
+pub use source::Fetched;
+pub(crate) use source::{FetchedSample, ProducedMeta};
 
 use serde::{Deserialize, Serialize};
 

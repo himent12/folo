@@ -8,6 +8,7 @@ use crate::bbox::BBox;
 use crate::buffers::scratch_u32;
 use crate::image::{Image, Sample};
 use crate::rng::Rng;
+use crate::simd::bilinear::{hinterp_taps_to_rgb, vblend_rgb_to_rgba32, vshift_rgb_to_rgba32};
 use crate::vfm::PasteOp;
 
 /// Maximum allowed Intersection-over-existing-Area (IoA) between a pasted box and any existing target box.
@@ -18,7 +19,6 @@ const SCALE_MIN: f32 = 0.75;
 const SCALE_MAX: f32 = 1.25;
 const BILINEAR_BITS: u32 = 11;
 const BILINEAR_ONE: u32 = 1 << BILINEAR_BITS;
-const BILINEAR_ROUND: u32 = 1 << (2 * BILINEAR_BITS - 1);
 
 #[inline]
 fn box_valid(b: &BBox) -> bool {
@@ -89,31 +89,38 @@ fn blit_crop(
         return;
     }
 
-    let mut x_plan = scratch_u32(tw as usize * 3);
-    for dx in 0..tw as usize {
-        let (ix0, ix1, wx) = bilinear_axis(dx, cw, tw);
-        x_plan[dx * 3..dx * 3 + 3].copy_from_slice(&[(sx0 + ix0) * 3, (sx0 + ix1) * 3, wx]);
+    let (twu, thu, cwu) = (tw as usize, th as usize, cw as usize);
+    let mut x_taps = scratch_u32(twu * 2);
+    let (x0, wx) = x_taps.split_at_mut(twu);
+    for dx in 0..twu {
+        let (ix0, _, w) = bilinear_axis(dx, cw, tw);
+        x0[dx] = ix0;
+        wx[dx] = w;
     }
 
-    let dx_b = dx0 as usize * 3;
-    for dy in 0..th as usize {
+    let mut v = scratch_u32((cwu + 1) * 4);
+    let mut cached: Option<(u32, u32, u32)> = None;
+    let (sx_b, dx_b, crop_bytes, row_bytes) = (sx0 as usize * 3, dx0 as usize * 3, cwu * 3, twu * 3);
+    for dy in 0..thu {
         let (iy0, iy1, wy) = bilinear_axis(dy, ch, th);
-        let wy0 = BILINEAR_ONE - wy;
-        let srow0 = &src.data[(sy0 + iy0) as usize * src_stride..][..src_stride];
-        let srow1 = &src.data[(sy0 + iy1) as usize * src_stride..][..src_stride];
-        let drow = &mut dst.data[(dy0 as usize + dy) * dst_stride + dx_b..][..tw as usize * 3];
-        for dx in 0..tw as usize {
-            let (i0, i1, wx) = (x_plan[dx * 3] as usize, x_plan[dx * 3 + 1] as usize, x_plan[dx * 3 + 2]);
-            let wx0 = BILINEAR_ONE - wx;
-            let (w00, w01, w10, w11) = (wy0 * wx0, wy0 * wx, wy * wx0, wy * wx);
-            for (c, o) in drow[dx * 3..dx * 3 + 3].iter_mut().enumerate() {
-                let sum = w00 * srow0[i0 + c] as u32
-                    + w01 * srow0[i1 + c] as u32
-                    + w10 * srow1[i0 + c] as u32
-                    + w11 * srow1[i1 + c] as u32;
-                *o = ((sum + BILINEAR_ROUND) >> (2 * BILINEAR_BITS)) as u8;
+        let key = (iy0, iy1, wy);
+        if cached != Some(key) {
+            let top_off = (sy0 + iy0) as usize * src_stride + sx_b;
+            let top = &src.data[top_off..top_off + crop_bytes];
+            if iy0 == iy1 || wy == 0 {
+                vshift_rgb_to_rgba32(top, &mut v[..cwu * 4]);
+            } else {
+                let bot_off = (sy0 + iy1) as usize * src_stride + sx_b;
+                let bot = &src.data[bot_off..bot_off + crop_bytes];
+                vblend_rgb_to_rgba32(top, bot, wy, &mut v[..cwu * 4]);
             }
+            let last = (cwu - 1) * 4;
+            v.copy_within(last..last + 4, cwu * 4);
+            cached = Some(key);
         }
+        let d_off = (dy0 as usize + dy) * dst_stride + dx_b;
+        // SAFETY: every `x0[dx] < cw` and `v` has `(cw + 1) * 4` elements with duplicated trailing column.
+        unsafe { hinterp_taps_to_rgb(&v, x0, wx, &mut dst.data[d_off..d_off + row_bytes]) };
     }
 }
 

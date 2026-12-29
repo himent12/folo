@@ -17,7 +17,7 @@ crate::data_structs! {
         pub seed: u64 => "Seed for shuffling and augmentation.",
         pub augment: Option<AugmentConfig> = Some(AugmentConfig::default()) => "Augmentation; `None` for validation (letterbox only).",
         pub epochs: u32 => "Total epochs for `decay_epochs` and `close_mosaic` (0 = unknown, no taper or closure).",
-        pub prefetch_batches: usize = 2 => "Finished batches buffered ahead of the consumer.",
+        pub prefetch_batches: usize = 3 => "Finished batches buffered ahead of the consumer.",
         pub u8_images: bool => "Deliver the pixels as `u8` ([`Batch::images_u8`], a quarter of the bytes, for uploading to a GPU that converts them) instead of `f32` in `0..1` ([`Batch::images`]).",
         pub cache: CacheMode => "Keep images between epochs ([`CacheMode::Ram`]: decoded and resized, `--cache ram`). Batches are the same either way.",
         pub multi_scale: f32 => "Multi-scale training jitter in `[0.0, 0.5]` (default `0.0`, disabled). When `> 0.0`, each batch deterministically samples a square multiple-of-32 resolution in `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`).",

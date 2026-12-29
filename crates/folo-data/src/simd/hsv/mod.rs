@@ -243,12 +243,12 @@ mod avx2 {
 
             #[target_feature($(enable = $feat),+)]
             #[inline]
-            pub(crate) unsafe fn $hsv_8(r: __m256i, g: __m256i, b: __m256i, t: &HsvTables) -> (__m256i, __m256i, __m256i) {
+            pub(crate) unsafe fn $hsv_8<const FAST: bool>(r: __m256i, g: __m256i, b: __m256i, t: &HsvTables) -> (__m256i, __m256i, __m256i) {
                 let (c0, c1, c255) = (_mm256_setzero_si256(), _mm256_set1_epi32(1), _mm256_set1_epi32(255));
                 let max = _mm256_max_epi32(_mm256_max_epi32(r, g), b);
                 let fmax = _mm256_cvtepi32_ps(max);
-                let v = unsafe { $eval_gain(fmax, t.val_gain, t.fast_v) };
-                if t.zero_sat {
+                let v = unsafe { $eval_gain(fmax, t.val_gain, FAST || t.fast_v) };
+                if !FAST && t.zero_sat {
                     return (v, v, v);
                 }
                 let delta = _mm256_sub_epi32(max, _mm256_min_epi32(_mm256_min_epi32(r, g), b));
@@ -264,11 +264,8 @@ mod avx2 {
                     _mm256_sub_epi32(g, b),
                     eq_r,
                 );
-                let off = _mm256_blendv_epi8(
-                    _mm256_blendv_epi8(_mm256_set1_epi32(1024), _mm256_set1_epi32(512), eq_g),
-                    c0,
-                    eq_r,
-                );
+                let c512 = _mm256_set1_epi32(512);
+                let off = _mm256_andnot_si256(eq_r, _mm256_add_epi32(c512, _mm256_andnot_si256(eq_g, c512)));
 
                 let c1536 = _mm256_set1_epi32(HUE_CIRCLE);
                 let mut h = _mm256_add_epi32(
@@ -283,19 +280,22 @@ mod avx2 {
                     _mm256_srli_epi32::<16>(_mm256_add_epi32(_mm256_mullo_epi32(delta255, rmax), _mm256_set1_epi32(1 << 15))),
                     c255,
                 );
-                let s = unsafe { $eval_gain(_mm256_cvtepi32_ps(s0), t.sat_gain, t.fast_s) };
+                let s = unsafe { $eval_gain(_mm256_cvtepi32_ps(s0), t.sat_gain, FAST || t.fast_s) };
 
                 let (sector, frac) = (_mm256_srli_epi32::<8>(h), _mm256_and_si256(h, c255));
-                let xp = _mm256_add_epi32(_mm256_madd_epi16(v, _mm256_sub_epi32(c255, s)), _mm256_set1_epi32(128));
+                let vs = _mm256_madd_epi16(v, s);
+                let v255 = _mm256_sub_epi32(_mm256_slli_epi32::<8>(v), v);
+                let xp = _mm256_add_epi32(_mm256_sub_epi32(v255, vs), _mm256_set1_epi32(128));
                 let p = _mm256_srli_epi32::<8>(_mm256_add_epi32(xp, _mm256_srli_epi32::<8>(xp)));
 
-                let (c32896, c65280) = (_mm256_set1_epi32(255 * 128 + 256), _mm256_set1_epi32(255 * 256));
+                let c32896 = _mm256_set1_epi32(255 * 128 + 256);
+                let v65280 = _mm256_slli_epi32::<8>(v255);
                 let sf = _mm256_madd_epi16(s, frac);
-                let s256_m_sf = _mm256_sub_epi32(_mm256_slli_epi32::<8>(s), sf);
+                let vsf = _mm256_mullo_epi32(v, sf);
                 let (q, w) = unsafe {
                     (
-                        div65280_8(_mm256_mullo_epi32(v, _mm256_sub_epi32(c65280, sf)), c32896),
-                        div65280_8(_mm256_mullo_epi32(v, _mm256_sub_epi32(c65280, s256_m_sf)), c32896),
+                        div65280_8(_mm256_sub_epi32(v65280, vsf), c32896),
+                        div65280_8(_mm256_add_epi32(_mm256_sub_epi32(v65280, _mm256_slli_epi32::<8>(vs)), vsf), c32896),
                     )
                 };
 
@@ -316,25 +316,39 @@ mod avx2 {
             #[target_feature($(enable = $feat),+)]
             pub(crate) unsafe fn $inplace(row: &mut [u8], t: &HsvTables) {
                 let (w, ptr, mut x) = (row.len() / 3, row.as_mut_ptr(), 0);
-                while x + 16 <= w {
-                    // SAFETY: `x + 16 <= w`, so `ptr.add(x * 3)` has 48 readable & writable bytes.
-                    unsafe {
-                        let (vr, vg, vb) = deinterleave_rgb16_avx2(ptr.add(x * 3));
-                        let (r0, g0, b0) = $hsv_8(_mm256_cvtepu8_epi32(vr), _mm256_cvtepu8_epi32(vg), _mm256_cvtepu8_epi32(vb), t);
-                        let (r1, g1, b1) = $hsv_8(
-                            _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vr)),
-                            _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vg)),
-                            _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vb)),
-                            t,
-                        );
-                        interleave_rgb16_avx2(
-                            pack_16_i32_to_u8_avx2(r0, r1),
-                            pack_16_i32_to_u8_avx2(g0, g1),
-                            pack_16_i32_to_u8_avx2(b0, b1),
-                            ptr.add(x * 3),
-                        );
-                    }
-                    x += 16;
+                macro_rules! run_loop {
+                    ($fast:literal) => {
+                        while x + 16 <= w {
+                            // SAFETY: `x + 16 <= w`, so `ptr.add(x * 3)` has 48 readable & writable bytes.
+                            unsafe {
+                                let (vr, vg, vb) = deinterleave_rgb16_avx2(ptr.add(x * 3));
+                                let (r0, g0, b0) = $hsv_8::<$fast>(
+                                    _mm256_cvtepu8_epi32(vr),
+                                    _mm256_cvtepu8_epi32(vg),
+                                    _mm256_cvtepu8_epi32(vb),
+                                    t,
+                                );
+                                let (r1, g1, b1) = $hsv_8::<$fast>(
+                                    _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vr)),
+                                    _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vg)),
+                                    _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vb)),
+                                    t,
+                                );
+                                interleave_rgb16_avx2(
+                                    pack_16_i32_to_u8_avx2(r0, r1),
+                                    pack_16_i32_to_u8_avx2(g0, g1),
+                                    pack_16_i32_to_u8_avx2(b0, b1),
+                                    ptr.add(x * 3),
+                                );
+                            }
+                            x += 16;
+                        }
+                    };
+                }
+                if t.fast_v && t.fast_s && !t.zero_sat {
+                    run_loop!(true);
+                } else {
+                    run_loop!(false);
                 }
                 hsv_row_inplace_scalar(&mut row[x * 3..w * 3], t);
             }

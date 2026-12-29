@@ -7,9 +7,13 @@ use super::geometry::{
     fit_rect_dims, flip_lr_image, flip_ud_image, random_affine_matrix, transform_boxes_in_place,
 };
 use super::hsv::{HsvTables, apply_hsv_tables, random_hsv_tables};
-use super::mosaic::{extend_boxes_and_weights, mixup_weight, mosaic_plane_rect_parts};
+use super::mosaic::{extend_boxes_and_weights, mixup_weight, plan_mosaic_rect, warp_viewport};
 use super::photometric::{
     apply_erasing_image, apply_erasing_planar, box_blur_3x3, filter_erased_boxes, plan_erasing, to_grayscale,
+};
+use super::source::{
+    Fetched, FetchedSample, LetterboxTile, PrimaryMeta, ProducedMeta, fetch_mosaic_raw, intersect_dst,
+    letterbox_vfm_tile, map_letterbox_boxes, mosaic_vfm_tiles, warp_vfm_opt,
 };
 use crate::bbox::BBox;
 use crate::buffers::{self, scratch_u8};
@@ -17,292 +21,15 @@ use crate::dataset::Dataset;
 use crate::error::Result;
 use crate::image::{Image, Sample};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE, letterbox};
-use crate::ram_cache::Entry as RamEntry;
 use crate::rng::Rng;
 use crate::simd::hsv::rgb_row_to_planar_fused;
 use crate::simd::planar::{mixup_blend_u8, mixup_blend_u8_into};
 use crate::simd::{PlanarDst, for_planar_bands};
 use crate::vfm::{
     PasteOp, VfmContext, VfmSample, VfmSamples, VfmStore, VfmTile, apply_copy_paste_vfm, blend_mixup_vfm,
-    flip_vfm_in_place, warp_vfm_from_tiles,
+    flip_vfm_in_place,
 };
 use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
-
-crate::data_structs! {
-    /// A sample as the transform's `fetch` delivers it.
-    @plain Clone, Debug Fetched {
-        pub index: usize => "Dataset index of the sample actually loaded.",
-        pub sample: Sample => "The sample: as decoded, or already resized so its long side is the transform's `imgsz`.",
-        pub orig_size: [u32; 2] => "Size `[width, height]` of the image as decoded (before any resize).",
-    }
-}
-
-impl Fetched {
-    /// A sample as decoded.
-    pub fn decoded(index: usize, sample: Sample) -> Self {
-        let orig_size = [sample.image.width, sample.image.height];
-        Fetched { index, sample, orig_size }
-    }
-}
-
-/// Internal fetched sample: owned (pixel buffer recycled after use) or a shared read-only RAM-cache entry.
-pub(crate) enum FetchedSample {
-    Owned(Fetched),
-    Shared { index: usize, entry: RamEntry },
-}
-
-impl FetchedSample {
-    pub(crate) fn decoded(index: usize, sample: Sample) -> Self {
-        FetchedSample::Owned(Fetched::decoded(index, sample))
-    }
-
-    fn index(&self) -> usize {
-        match self {
-            FetchedSample::Owned(f) => f.index,
-            FetchedSample::Shared { index, .. } => *index,
-        }
-    }
-
-    fn sample(&self) -> &Sample {
-        match self {
-            FetchedSample::Owned(f) => &f.sample,
-            FetchedSample::Shared { entry, .. } => &entry.0,
-        }
-    }
-
-    pub(crate) fn image(&self) -> &Image {
-        &self.sample().image
-    }
-
-    pub(crate) fn letterbox_into(
-        self,
-        size: [u32; 2],
-        dst: &mut PlanarDst<'_>,
-        vfm: Option<&VfmContext<'_>>,
-    ) -> Result<ProducedMeta> {
-        let (opts, src) = (LetterboxOptions::default(), self.sample());
-        let lb = Letterbox::compute(src.image.width, src.image.height, size[0], size[1], &opts);
-        lb.apply_planar_dst(&src.image, PAD_VALUE, dst);
-        let (orig_size, index) = (self.orig_size(), self.index());
-        let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb, size, &opts);
-        let weights = src.weights.clone();
-        let vfm_out =
-            warp_vfm_opt(vfm, &[letterbox_vfm_tile(index, lb)], &Affine::IDENTITY, size, false, false)?;
-        self.recycle();
-        Ok(ProducedMeta { index, orig_size, letterbox, boxes, weights, vfm: vfm_out })
-    }
-
-    fn orig_size(&self) -> [u32; 2] {
-        match self {
-            FetchedSample::Owned(f) => f.orig_size,
-            FetchedSample::Shared { entry, .. } => entry.1,
-        }
-    }
-
-    fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Self {
-        let (w, h) = (self.sample().image.width, self.sample().image.height);
-        let (nw, nh) = fit_rect_dims(w, h, out_w, out_h);
-        if (nw, nh) == (w, h) {
-            return self;
-        }
-        let (index, orig_size) = (self.index(), self.orig_size());
-        let image = crate::resize::resize(&self.sample().image, nw, nh);
-        let (boxes, weights) = match self {
-            FetchedSample::Owned(f) => {
-                buffers::recycle(f.sample.image.data);
-                (f.sample.boxes, f.sample.weights)
-            }
-            FetchedSample::Shared { entry, .. } => (entry.0.boxes.clone(), entry.0.weights.clone()),
-        };
-        FetchedSample::Owned(Fetched { index, sample: Sample { image, boxes, weights }, orig_size })
-    }
-
-    fn recycle(self) {
-        if let FetchedSample::Owned(f) = self {
-            buffers::recycle(f.sample.image.data);
-        }
-    }
-}
-
-fn map_letterbox_boxes(
-    src: &Sample,
-    orig_size: [u32; 2],
-    lb_img: Letterbox,
-    [ow, oh]: [u32; 2],
-    opts: &LetterboxOptions,
-) -> (Vec<BBox>, Letterbox) {
-    let lb = if [src.image.width, src.image.height] == orig_size {
-        lb_img
-    } else {
-        let orig = Letterbox::compute(orig_size[0], orig_size[1], ow, oh, opts);
-        if (orig.resized, orig.out, orig.pad) == (lb_img.resized, lb_img.out, lb_img.pad) {
-            orig
-        } else {
-            // RAM-cached image letterboxed to a different multi-scale `s`: keep `lb_img`'s pixel geometry so
-            // boxes stay aligned with the rendered pixels, while reporting the overall ratio from `orig_size`.
-            Letterbox {
-                orig: orig_size,
-                ratio: [
-                    lb_img.resized[0] as f32 / orig_size[0].max(1) as f32,
-                    lb_img.resized[1] as f32 / orig_size[1].max(1) as f32,
-                ],
-                ..lb_img
-            }
-        }
-    };
-    (src.boxes.iter().map(|b| lb.map_box(b)).collect(), lb)
-}
-
-#[derive(Clone, Copy)]
-struct PrimaryMeta {
-    index: usize,
-    orig_size: [u32; 2],
-    letterbox: Letterbox,
-}
-
-impl PrimaryMeta {
-    fn into_produced(
-        self,
-        boxes: Vec<BBox>,
-        weights: Option<Vec<f32>>,
-        vfm: Option<VfmSamples>,
-    ) -> ProducedMeta {
-        ProducedMeta {
-            index: self.index,
-            orig_size: self.orig_size,
-            letterbox: self.letterbox,
-            boxes,
-            weights,
-            vfm,
-        }
-    }
-
-    fn into_transformed(self, sample: Sample) -> Transformed {
-        Transformed { index: self.index, sample, orig_size: self.orig_size, letterbox: self.letterbox }
-    }
-}
-
-fn warp_vfm_opt(
-    vfm: Option<&VfmContext<'_>>,
-    tiles: &[VfmTile],
-    m: &Affine,
-    size: [u32; 2],
-    flip_ud: bool,
-    flip_lr: bool,
-) -> Result<Option<VfmSamples>> {
-    vfm.map(|ctx| warp_vfm_from_tiles(ctx, tiles, m, size, flip_ud, flip_lr)).transpose()
-}
-
-fn letterbox_vfm_tile(dataset_index: usize, lb: Letterbox) -> VfmTile {
-    let ([rw, rh], [left, top]) = (lb.resized, lb.pad.map(|v| v as i64));
-    VfmTile {
-        dataset_index,
-        dst: [left, top, left + rw as i64, top + rh as i64],
-        src: [0, 0],
-        img_size: [rw, rh],
-    }
-}
-
-fn mosaic_vfm_tiles(
-    plane: &Plane<'_>,
-    parts: &[FetchedSample; 4],
-    tile_parts: [u8; 4],
-) -> ([VfmTile; 4], usize) {
-    let mut out = [VfmTile { dataset_index: 0, dst: [0; 4], src: [0; 2], img_size: [0; 2] }; 4];
-    let mut n = 0;
-    for (ti, t) in plane.tiles.iter().enumerate() {
-        out[n] = VfmTile {
-            dataset_index: parts[tile_parts[ti] as usize].index(),
-            dst: t.dst,
-            src: t.src,
-            img_size: [t.img.width, t.img.height],
-        };
-        n += 1;
-    }
-    (out, n)
-}
-
-struct LetterboxTile {
-    f: FetchedSample,
-    resized: Option<Image>,
-    dst_rect: [i64; 4],
-    boxes: Vec<BBox>,
-    weights: Option<Vec<f32>>,
-    meta: PrimaryMeta,
-}
-
-impl LetterboxTile {
-    fn prepare(f: FetchedSample, out: [u32; 2]) -> Self {
-        let (opts, src) = (LetterboxOptions::default(), f.sample());
-        let lb_img = Letterbox::compute(src.image.width, src.image.height, out[0], out[1], &opts);
-        let (boxes, letterbox) = map_letterbox_boxes(src, f.orig_size(), lb_img, out, &opts);
-        let weights = src.weights.clone();
-        let ([rw, rh], [left, top]) = (lb_img.resized, lb_img.pad.map(|v| v as i64));
-        let resized = ((src.image.width, src.image.height) != (rw, rh))
-            .then(|| crate::resize::resize(&src.image, rw, rh));
-        let meta = PrimaryMeta { index: f.index(), orig_size: f.orig_size(), letterbox };
-        LetterboxTile {
-            f,
-            resized,
-            dst_rect: [left, top, left + rw as i64, top + rh as i64],
-            boxes,
-            weights,
-            meta,
-        }
-    }
-
-    fn plane(&self, [ow, oh]: [u32; 2]) -> Plane<'_> {
-        let img = self.resized.as_ref().unwrap_or(&self.f.sample().image);
-        Plane {
-            width: ow,
-            height: oh,
-            fill: [PAD_VALUE; 3],
-            tiles: PlaneTiles::single(Tile { img, dst: self.dst_rect, src: [0, 0] }),
-        }
-    }
-
-    fn vfm_tile(&self) -> VfmTile {
-        VfmTile {
-            dataset_index: self.meta.index,
-            dst: self.dst_rect,
-            src: [0, 0],
-            img_size: [
-                (self.dst_rect[2] - self.dst_rect[0]) as u32,
-                (self.dst_rect[3] - self.dst_rect[1]) as u32,
-            ],
-        }
-    }
-
-    fn recycle(self) {
-        if let Some(r) = self.resized {
-            buffers::recycle(r.data);
-        }
-        self.f.recycle();
-    }
-}
-
-fn fetch_mosaic_parts<F: Fn(usize) -> Result<FetchedSample>>(
-    index: usize,
-    len: usize,
-    out: [u32; 2],
-    fetch: &F,
-    rng: &mut Rng,
-) -> Result<([FetchedSample; 4], PrimaryMeta)> {
-    let ids = [index, rng.below(len), rng.below(len), rng.below(len)];
-    let p0 = fetch(ids[0])?;
-    let meta = PrimaryMeta {
-        index: p0.index(),
-        orig_size: p0.orig_size(),
-        letterbox: Letterbox::identity(out[0], out[1]),
-    };
-    let parts = [
-        p0.into_fit_rect(out),
-        fetch(ids[1])?.into_fit_rect(out),
-        fetch(ids[2])?.into_fit_rect(out),
-        fetch(ids[3])?.into_fit_rect(out),
-    ];
-    Ok((parts, meta))
-}
 
 fn check_output_size([ow, oh]: [u32; 2]) -> Result<()> {
     if ow == 0 || oh == 0 || ow > u32::MAX / 2 || oh > u32::MAX / 2 {
@@ -312,16 +39,6 @@ fn check_output_size([ow, oh]: [u32; 2]) -> Result<()> {
         crate::error::bail_cfg!("output {ow}x{oh} overflows the RGB buffer");
     }
     Ok(())
-}
-
-/// Metadata and transformed boxes of a sample written straight into a planar batch buffer.
-pub(crate) struct ProducedMeta {
-    pub index: usize,
-    pub orig_size: [u32; 2],
-    pub letterbox: Letterbox,
-    pub boxes: Vec<BBox>,
-    pub weights: Option<Vec<f32>>,
-    pub vfm: Option<VfmSamples>,
 }
 
 #[inline(always)]
@@ -677,6 +394,7 @@ impl TrainTransform {
         F: Fn(usize) -> Result<FetchedSample>,
         G: FnOnce(
             &Plane<'_>,
+            &Affine,
             &[VfmTile],
             &mut Vec<BBox>,
             &mut Option<Vec<f32>>,
@@ -685,26 +403,78 @@ impl TrainTransform {
         ) -> Result<T>,
     {
         if self.mosaic && rng.chance(cfg.mosaic) {
-            let (parts, meta) = fetch_mosaic_parts(index, len, out, fetch, rng)?;
-            let (plane, mut boxes, mut weights, orig_areas, tile_parts) = mosaic_plane_rect_parts(
+            let (parts, meta) = fetch_mosaic_raw(index, len, out, fetch, rng)?;
+            let fitted_sizes = parts.each_ref().map(|p| {
+                let (w, h) = (p.image().width, p.image().height);
+                let (nw, nh) = fit_rect_dims(w, h, out[0], out[1]);
+                [nw, nh]
+            });
+            let mut plan = plan_mosaic_rect(
                 [parts[0].sample(), parts[1].sample(), parts[2].sample(), parts[3].sample()],
+                fitted_sizes,
                 out,
                 rng,
             );
+            let [pw, ph] = plan.plane_size;
+            let m = random_affine_matrix(pw, ph, out[0], out[1], cfg, rng);
+            let vp = warp_viewport(&m, pw, ph, out[0], out[1]);
+            let mut cropped: [Option<Image>; 4] = [None, None, None, None];
+            type TileRef = (usize, [i64; 4], [i64; 2], bool);
+            let mut tile_meta: [Option<TileRef>; 4] = [None; 4];
+            for (ti, spec) in plan.tiles[..plan.tile_count].iter().flatten().enumerate() {
+                let Some(cd) = intersect_dst(spec.dst, vp) else { continue };
+                let idx = spec.part_idx as usize;
+                let img = parts[idx].image();
+                if [img.width, img.height] == spec.fitted_size {
+                    tile_meta[ti] = Some((idx, spec.dst, spec.src, false));
+                } else {
+                    let sx0 = (spec.src[0] + (cd[0] - spec.dst[0])) as u32;
+                    let sy0 = (spec.src[1] + (cd[1] - spec.dst[1])) as u32;
+                    cropped[ti] = Some(crate::resize::resize_region(
+                        img,
+                        spec.fitted_size[0],
+                        spec.fitted_size[1],
+                        sx0,
+                        sy0,
+                        (cd[2] - cd[0]) as u32,
+                        (cd[3] - cd[1]) as u32,
+                    ));
+                    tile_meta[ti] = Some((ti, cd, [0, 0], true));
+                }
+            }
+            let mut tiles = PlaneTiles::new();
+            for (idx, dst, src, is_cropped) in tile_meta.into_iter().flatten() {
+                let img =
+                    if is_cropped { cropped[idx].as_ref().expect("cropped") } else { parts[idx].image() };
+                tiles.push(Tile { img, dst, src });
+            }
+            let plane = Plane { width: pw, height: ph, fill: [PAD_VALUE; 3], tiles };
             let (v_tiles, vn) = if need_vfm_tiles {
-                mosaic_vfm_tiles(&plane, &parts, tile_parts)
+                mosaic_vfm_tiles(&plan, &parts)
             } else {
                 ([VfmTile { dataset_index: 0, dst: [0; 4], src: [0; 2], img_size: [0; 2] }; 4], 0)
             };
-            let res = run(&plane, &v_tiles[..vn], &mut boxes, &mut weights, Some(&orig_areas), rng);
+            let res = run(
+                &plane,
+                &m,
+                &v_tiles[..vn],
+                &mut plan.boxes,
+                &mut plan.weights,
+                Some(&plan.orig_areas),
+                rng,
+            );
+            cropped.into_iter().flatten().for_each(|img| buffers::recycle(img.data));
             parts.into_iter().for_each(FetchedSample::recycle);
-            Ok(PrimaryPlaneResult { meta, boxes, weights, value: res? })
+            Ok(PrimaryPlaneResult { meta, boxes: plan.boxes, weights: plan.weights, value: res? })
         } else {
             let mut tile = LetterboxTile::prepare(fetch(index)?, out);
             let (meta, mut boxes, mut weights) =
                 (tile.meta, std::mem::take(&mut tile.boxes), tile.weights.take());
             let v_tile = [tile.vfm_tile()];
-            let res = run(&tile.plane(out), &v_tile, &mut boxes, &mut weights, None, rng);
+            let m = random_affine_matrix(out[0], out[1], out[0], out[1], cfg, rng);
+            let vp = warp_viewport(&m, out[0], out[1], out[0], out[1]);
+            let plane = tile.plane_for_viewport(out, vp);
+            let res = run(&plane, &m, &v_tile, &mut boxes, &mut weights, None, rng);
             tile.recycle();
             Ok(PrimaryPlaneResult { meta, boxes, weights, value: res? })
         }
@@ -714,6 +484,7 @@ impl TrainTransform {
     fn warp_or_fuse_plane(
         &self,
         plane: &Plane,
+        m: &Affine,
         vfm_tiles: &[VfmTile],
         [ow, oh]: [u32; 2],
         boxes: &mut Vec<BBox>,
@@ -724,7 +495,6 @@ impl TrainTransform {
         dst: &mut PlanarDst<'_>,
         vfm: Option<&VfmContext<'_>>,
     ) -> Result<PlaneOutcome> {
-        let m = random_affine_matrix(plane.width, plane.height, ow, oh, cfg, rng);
         let is_id = m.is_identity() && (plane.width, plane.height) == (ow, oh);
         if !is_id {
             transform_boxes_in_place(
@@ -733,27 +503,27 @@ impl TrainTransform {
                 orig_areas,
                 plane.width,
                 plane.height,
-                &m,
+                m,
                 ow,
                 oh,
                 &cfg.box_filter(),
             );
         }
-        let render_or_warp = || if is_id { plane.render() } else { warp_plane(plane, &m, ow, oh) };
+        let render_or_warp = || if is_id { plane.render() } else { warp_plane(plane, m, ow, oh) };
         let do_copy_paste = self.mosaic && rng.chance(cfg.copy_paste);
         if do_copy_paste || (self.mosaic && rng.chance(cfg.mixup)) {
-            let vfm_out = warp_vfm_opt(vfm, vfm_tiles, &m, [ow, oh], false, false)?;
+            let vfm_out = warp_vfm_opt(vfm, vfm_tiles, m, [ow, oh], false, false)?;
             return Ok(PlaneOutcome::Deferred { img: render_or_warp(), vfm: vfm_out, do_copy_paste });
         }
         let ops = PostOps::sample(cfg, boxes, rng);
-        let vfm_out = warp_vfm_opt(vfm, vfm_tiles, &m, [ow, oh], ops.ud, ops.lr)?;
+        let vfm_out = warp_vfm_opt(vfm, vfm_tiles, m, [ow, oh], ops.ud, ops.lr)?;
         if ops.blur || ops.gray {
             let mut img = render_or_warp();
             ops.finish_image(&mut img, boxes, weights.as_mut(), rng, dst);
             buffers::recycle(img.data);
             return Ok(PlaneOutcome::Fused(vfm_out));
         }
-        warp_plane_fused(plane, &m, ow, oh, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
+        warp_plane_fused(plane, m, ow, oh, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
         ops.erase_planar(dst, boxes, weights.as_mut(), ow, oh, rng);
         Ok(PlaneOutcome::Fused(vfm_out))
     }
@@ -782,8 +552,10 @@ impl TrainTransform {
             fetch,
             rng,
             vfm.is_some(),
-            |plane, v_tiles, boxes, weights, orig_areas, rng| {
-                self.warp_or_fuse_plane(plane, v_tiles, size, boxes, weights, orig_areas, cfg, rng, dst, vfm)
+            |plane, m, v_tiles, boxes, weights, orig_areas, rng| {
+                self.warp_or_fuse_plane(
+                    plane, m, v_tiles, size, boxes, weights, orig_areas, cfg, rng, dst, vfm,
+                )
             },
         )?;
         match outcome {
@@ -900,8 +672,7 @@ impl TrainTransform {
             fetch,
             rng,
             vfm.is_some(),
-            |plane, v_tiles, boxes, weights, orig_areas, rng| {
-                let m = random_affine_matrix(plane.width, plane.height, ow, oh, cfg, rng);
+            |plane, m, v_tiles, boxes, weights, orig_areas, _rng| {
                 let is_id = m.is_identity() && (plane.width, plane.height) == (ow, oh);
                 let image = if is_id {
                     plane.render()
@@ -912,14 +683,14 @@ impl TrainTransform {
                         orig_areas,
                         plane.width,
                         plane.height,
-                        &m,
+                        m,
                         ow,
                         oh,
                         &cfg.box_filter(),
                     );
-                    warp_plane(plane, &m, ow, oh)
+                    warp_plane(plane, m, ow, oh)
                 };
-                match warp_vfm_opt(vfm, v_tiles, &m, out, false, false) {
+                match warp_vfm_opt(vfm, v_tiles, m, out, false, false) {
                     Ok(v) => Ok((image, v)),
                     Err(e) => {
                         buffers::recycle(image.data);
@@ -943,7 +714,12 @@ fn apply_copy_paste_step<F: Fn(usize) -> Result<FetchedSample>>(
     vfm_out: Option<&mut VfmSamples>,
     vfm: Option<&VfmContext<'_>>,
 ) -> Result<()> {
-    let donor = fetch(rng.below(len))?.into_fit_rect(size);
+    let donor = fetch(rng.below(len))?;
+    if donor.sample().boxes.is_empty() {
+        donor.recycle();
+        return Ok(());
+    }
+    let donor = donor.into_fit_rect(size);
     let (donor_idx, donor_sz) = (donor.index(), [donor.image().width, donor.image().height]);
     let mut paste_ops: Option<Vec<PasteOp>> = vfm.is_some().then(Vec::new);
     copy_paste_recording(

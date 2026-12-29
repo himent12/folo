@@ -5,9 +5,13 @@ use crate::simd::PlanarDst;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
-/// Maximum number of recycled batch pixel buffers retained per [`super::DataLoader`] (matches typical in-flight
-/// prefetch + staging depth without holding unbounded RAM).
-const BATCH_POOL_CAP: usize = 4;
+/// Maximum number of recycled `u8` batch pixel buffers retained per [`super::DataLoader`] (matches
+/// deeper prefetch + GPU staging pipelines without dropping and re-faulting buffers).
+const BATCH_POOL_CAP_U8: usize = 8;
+
+/// Maximum number of recycled `f32` batch pixel buffers retained per [`super::DataLoader`] (4× the
+/// byte size of `u8`, so kept tighter to bound host RAM).
+const BATCH_POOL_CAP_F32: usize = 4;
 
 /// Bounded recycle pool for `DataLoader` batch pixel buffers (`Vec<u8>` and `Vec<f32>`), avoiding repeated
 /// multi-megabyte heap allocations and OS page zero-faults across batches and epochs.
@@ -63,12 +67,12 @@ impl BatchBufPool {
         }
     }
 
-    fn put_vec<T>(mutex: &Mutex<Vec<Vec<T>>>, v: Vec<T>) {
+    fn put_vec<T>(mutex: &Mutex<Vec<Vec<T>>>, v: Vec<T>, cap_limit: usize) {
         if v.capacity() == 0 {
             return;
         }
         let mut pool = mutex.lock().unwrap_or_else(|p| p.into_inner());
-        if pool.len() < BATCH_POOL_CAP {
+        if pool.len() < cap_limit {
             pool.push(v);
         } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity())
             && smallest.capacity() < v.capacity()
@@ -79,10 +83,10 @@ impl BatchBufPool {
 
     pub(super) fn put_vecs(&self, f32s: Vec<f32>, u8s: Vec<u8>) {
         if !u8s.is_empty() {
-            Self::put_vec(&self.u8s, u8s);
+            Self::put_vec(&self.u8s, u8s, BATCH_POOL_CAP_U8);
         }
         if !f32s.is_empty() {
-            Self::put_vec(&self.f32s, f32s);
+            Self::put_vec(&self.f32s, f32s, BATCH_POOL_CAP_F32);
         }
     }
 }
@@ -102,14 +106,14 @@ impl BatchRecycler {
     /// Returns a consumed `u8` batch image buffer to the loader's pool.
     pub fn recycle_u8(&self, v: Vec<u8>) {
         if !v.is_empty() {
-            BatchBufPool::put_vec(&self.pool.u8s, v);
+            BatchBufPool::put_vec(&self.pool.u8s, v, BATCH_POOL_CAP_U8);
         }
     }
 
     /// Returns a consumed `f32` batch image buffer to the loader's pool.
     pub fn recycle_f32(&self, v: Vec<f32>) {
         if !v.is_empty() {
-            BatchBufPool::put_vec(&self.pool.f32s, v);
+            BatchBufPool::put_vec(&self.pool.f32s, v, BATCH_POOL_CAP_F32);
         }
     }
 
@@ -229,7 +233,7 @@ impl Drop for BatchAlloc {
     }
 }
 
-// SAFETY: `BatchAlloc` never reallocates; every `Slot` receives a unique `slot_idx` from `BatchEntry::take_slot`
+// SAFETY: `BatchAlloc` never reallocates; every `Slot` receives a unique `slot_idx` from `Gate::claim`
 // and creates `&mut [T]` strictly over `[slot_idx * slot_elems .. (slot_idx + 1) * slot_elems)`. `into_vecs` and
 // `Drop` run only when the `Arc<BatchAlloc>` refcount drops to 1 / 0 (zero remaining `Slot`s).
 unsafe impl Send for BatchAlloc {}
