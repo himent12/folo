@@ -220,6 +220,9 @@ pub struct TrainConfig {
     pub cls_lr_close_scale: f64,
     /// Differential learning-rate multiplier applied to `backbone.*` parameter groups.
     pub backbone_lr_scale: f64,
+    /// Per-stage LR decay toward the input, in (0, 1]. One preserves flat backbone groups.
+    #[serde(skip_serializing_if = "is_one")]
+    pub backbone_layer_decay: f64,
     /// Number of initial epochs during which `backbone.*` weights and BN running stats stay frozen
     /// ([`TrainConfig::ema_bn_recalibrate_batches`] also keeps `backbone.*` BN layers frozen in eval
     /// mode during these epochs).
@@ -408,6 +411,7 @@ impl Default for TrainConfig {
             bn_freeze_close_mosaic: false,
             cls_lr_close_scale: 1.0,
             backbone_lr_scale: 1.0,
+            backbone_layer_decay: 1.0,
             freeze_backbone_epochs: 0,
             auto_batch: false,
             auto_batch_target: super::DEFAULT_AUTO_BATCH_UTILIZATION,
@@ -458,6 +462,10 @@ fn legacy_muon_ortho() -> folo_nn::optim::MuonOrtho {
 fn legacy_musgd_config() -> MuSgdConfig {
     MuSgdConfig { ortho: legacy_muon_ortho(), ..MuSgdConfig::default() }
 }
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
+}
+
 fn default_one() -> usize {
     1
 }
@@ -728,6 +736,11 @@ impl TrainConfig {
         ] {
             check!(v.is_finite() && v > 0.0, "{k} must be a finite number > 0, got {v}");
         }
+        check!(
+            self.backbone_layer_decay > 0.0 && self.backbone_layer_decay <= 1.0,
+            "backbone_layer_decay must be in (0, 1], got {}",
+            self.backbone_layer_decay
+        );
         self.augment.validate().map_err(|e| Error::Config(format!("augment: {e}")))?;
         l.validate_params().map_err(Error::Config)?;
         if let Some(d) = &self.distill {

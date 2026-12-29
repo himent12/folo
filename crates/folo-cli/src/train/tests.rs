@@ -151,6 +151,8 @@ fn teacher_flag_and_distill_keys() {
             "distill.cwd_gain=0.75",
             "distill.cwd_temperature=3.0",
             "distill.iou_gain=1.0",
+            "backbone_layer_decay=0.8",
+            "distill.anneal=cosine",
             "distill.close_scale=0.25",
             "distill.teacher_weights=[0.6,0.4]",
         ],
@@ -165,6 +167,8 @@ fn teacher_flag_and_distill_keys() {
             && (c.cls_lr_close_scale - 0.333).abs() < 1e-9
     );
     let d = c.distill.unwrap();
+    assert_eq!(c.backbone_layer_decay, 0.8);
+    assert_eq!(d.anneal, folo_vision::DistillAnneal::Cosine);
     assert_eq!(d.close_scale, 0.25);
     assert_eq!(d.background_cls_scale, 0.375);
     assert_eq!(
@@ -253,6 +257,8 @@ fn resume_overrides_the_teacher() {
     let d = res_distill(&["--set", "distill.dfl_gain=0"], &distilled);
     assert_eq!((d.teacher.as_str(), d.dfl_gain), ("folo-s", 0.0));
     assert_eq!(d.background_cls_scale, 0.25);
+    let d = res_distill(&["--set", "distill.anneal=linear"], &distilled);
+    assert_eq!(d.anneal, folo_vision::DistillAnneal::Linear);
     let d = res_distill(&["--set", "distill.background_cls_scale=0"], &distilled);
     assert_eq!(d.background_cls_scale, 0.0);
     wr(dir.join("t2.folo"), b"y");

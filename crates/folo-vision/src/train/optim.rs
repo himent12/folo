@@ -1,7 +1,7 @@
 //! Optimizer and parameter-group construction for [`super::Trainer`].
 
 use folo_nn::Module;
-use folo_nn::optim::{AdamW, MuSgd, OptimKind, Optimizer, ParamGroup, Sgd, StandardGroups};
+use folo_nn::optim::{AdamW, MuSgd, OptimKind, Optimizer, Sgd, StandardGroups};
 
 use super::{ResolvedOptim, TrainConfig};
 use crate::error::Result;
@@ -46,9 +46,7 @@ pub(super) fn build_optimizer(
     if resolved.kind == OptimKind::MuSgd && cfg.musgd.cautious {
         groups.iter_mut().for_each(|g| g.cautious = true);
     }
-    if cfg.backbone_lr_scale != 1.0 {
-        groups = split_backbone_groups(groups, cfg.backbone_lr_scale);
-    }
+    let groups = super::backbone_lr::split_groups(groups, cfg.backbone_lr_scale, cfg.backbone_layer_decay);
     Ok(match resolved.kind {
         OptimKind::Sgd => Box::new(Sgd::new(groups)?),
         OptimKind::AdamW => Box::new(AdamW::new(groups)?),
@@ -67,38 +65,4 @@ pub(super) fn is_cls_head_param(name: &str) -> bool {
         || name.starts_with("head.o2o.cls.")
         || (name.starts_with("head.o2o.") && name.contains(".cls."))
         || name.starts_with("aux_head.cls.")
-}
-
-fn split_backbone_groups(groups: Vec<ParamGroup>, scale: f64) -> Vec<ParamGroup> {
-    let mut out = Vec::with_capacity(groups.len() * 2);
-    let mask = |dw: Vec<bool>| if dw.iter().any(|&d| d) { dw } else { Vec::new() };
-    for mut g in groups {
-        let (params, dw_all) = (std::mem::take(&mut g.params), std::mem::take(&mut g.depthwise));
-        let (mut rp, mut rdw, mut bp, mut bdw) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (i, (n, t)) in params.into_iter().enumerate() {
-            let dw = dw_all.get(i).copied().unwrap_or(false);
-            if n.starts_with("backbone.") {
-                bp.push((n, t));
-                bdw.push(dw);
-            } else {
-                rp.push((n, t));
-                rdw.push(dw);
-            }
-        }
-        if !rp.is_empty() || bp.is_empty() {
-            out.push(ParamGroup { params: rp, depthwise: mask(rdw), ..g.clone() });
-        }
-        if !bp.is_empty() {
-            let lr = g.base_lr * scale;
-            out.push(ParamGroup {
-                name: format!("{}.backbone", g.name),
-                params: bp,
-                base_lr: lr,
-                lr,
-                depthwise: mask(bdw),
-                ..g
-            });
-        }
-    }
-    out
 }

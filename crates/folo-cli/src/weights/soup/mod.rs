@@ -478,6 +478,13 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
                 .hint("greedy model soup always builds equal-weight subsets"));
         }
         usage_if!(greedy_data.as_os_str().is_empty(), "--greedy-data path must not be empty");
+        if let Some(k) = args.top_k {
+            usage_if!(
+                !(1..=args.inputs.len()).contains(&k),
+                "--top-k must be in 1..={}, got {k}",
+                args.inputs.len()
+            );
+        }
         let min_delta = args.greedy_min_delta.unwrap_or(DEFAULT_GREEDY_MIN_DELTA);
         usage_if!(
             !bounds::UNIT_INTERVAL.contains_f64(min_delta),
@@ -491,6 +498,7 @@ pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
             fuse_bn: args.fuse_bn,
             greedy_data,
             min_delta,
+            top_k: args.top_k,
             half: args.half,
             format: args.format.unwrap_or(FormatArg::Auto),
             batch,
@@ -588,15 +596,18 @@ fn emit_done(
     );
     let recal_str = recal_line.as_deref().unwrap_or("");
     if let Some(g) = greedy {
+        let (method, label, rule) = match g.top_k {
+            Some(k) => ("Top-K", "top-k", format!("k={k}")),
+            None => ("Greedy", "greedy", format!("min_delta={:.4}", g.min_delta)),
+        };
         out.human(format!(
-            "Greedy-souped {}/{} models → {detail}\n  selected: {}\n  greedy: mAP50-95 {:.4} → {:.4} ({:+.4}, min_delta={:.4}) across {} candidates on {} val {} at {}px ({} on {}){recal_str}",
+            "{method}-souped {}/{} models → {detail}\n  selected: {}\n  {label}: mAP50-95 {:.4} → {:.4} ({:+.4}, {rule}) across {} candidates on {} val {} at {}px ({} on {}){recal_str}",
             included.len(),
             g.candidates.len(),
             parts.join(" + "),
             g.best_single_map50_95,
             g.final_map50_95,
             g.delta_map50_95,
-            g.min_delta,
             g.candidates.len(),
             g.val_images,
             noun(g.val_images, "image", "images"),
@@ -630,6 +641,7 @@ mod tests {
             recalibrate_data: Some(PathBuf::from("missing_dataset")),
             greedy_data: None,
             greedy_min_delta: None,
+            top_k: None,
             half: false,
             format: None,
             recalibrate_batches: None,

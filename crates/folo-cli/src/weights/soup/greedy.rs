@@ -5,7 +5,7 @@
 //!    `mAP50-95` with deterministic original-index tie-breaking.
 //! 2. Stage B starts from the single highest-scoring candidate and greedily appends each subsequent candidate
 //!    to an equal-weight average if and only if the trial soup strictly improves validation `mAP50-95` by
-//!    more than `--greedy-min-delta`.
+//!    more than `--greedy-min-delta`. With `--top-k`, it averages exactly the K best candidates instead.
 //! 3. Stage C applies optional `--fuse-bn` to the cached winning `F32` detector, records `folo.soup`
 //!    provenance (including `"greedy"` and optional `"bn_recalibrate"`), and writes atomically to `--output`.
 
@@ -53,6 +53,7 @@ pub(super) struct GreedyConfig<'a> {
     pub(super) fuse_bn: bool,
     pub(super) greedy_data: &'a Path,
     pub(super) min_delta: f64,
+    pub(super) top_k: Option<usize>,
     pub(super) half: bool,
     pub(super) format: FormatArg,
     pub(super) batch: u32,
@@ -85,6 +86,7 @@ pub(super) struct GreedyTrial {
 pub(super) struct GreedyReport {
     pub(super) greedy_data: PathBuf,
     pub(super) min_delta: f64,
+    pub(super) top_k: Option<usize>,
     pub(super) imgsz: u32,
     pub(super) batch: u32,
     pub(super) eval_dtype: &'static str,
@@ -160,8 +162,12 @@ impl GreedyReport {
             })
             .collect();
         let selected: Vec<String> = self.selected_paths.iter().map(|p| fmt_path(p)).collect();
+        let (rule, value) = match self.top_k {
+            Some(k) => ("top_k", json!(k)),
+            None => ("min_delta", json!(self.min_delta)),
+        };
         let mut doc = json!({
-            "min_delta": self.min_delta, "imgsz": self.imgsz, "batch": self.batch,
+            rule: value, "imgsz": self.imgsz, "batch": self.batch,
             "eval_dtype": self.eval_dtype, "val_images": self.val_images, "candidates": candidates,
             "trials": trials, "selected": selected, "selected_indices": self.selected_indices,
             "best_single_map50_95": self.best_single_map50_95, "final_map50_95": self.final_map50_95,
@@ -369,31 +375,44 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
         })
         .collect();
 
-    // 5. Stage B — Greedy forward selection over equal-weight soups.
+    // 5. Stage B — Fixed top-K or greedy forward selection over equal-weight soups.
     let mut selected = vec![ranked[0]];
     let mut best_ap = best_single_ap;
     let mut trials = Vec::with_capacity(ranked.len().saturating_sub(1));
 
-    for (step_idx, &cand_idx) in ranked.iter().skip(1).enumerate() {
-        let mut trial_indices = selected.clone();
-        trial_indices.push(cand_idx);
-        let (trial_winner, trial_ap, trial_map50) = ctx.score_subset(&trial_indices)?;
-        let delta = trial_ap - best_ap;
-        let accepted = should_accept_trial(trial_ap, best_ap, cfg.min_delta);
-        trials.push(GreedyTrial {
-            step: step_idx + 1,
-            candidate_index: cand_idx,
-            path: resolved[cand_idx].clone(),
-            soup_size: trial_indices.len(),
-            map50_95: trial_ap,
-            map50: trial_map50,
-            delta_map50_95: delta,
-            accepted,
-        });
-        if accepted {
-            selected = trial_indices;
-            best_ap = trial_ap;
-            winner = trial_winner;
+    if let Some(k) = cfg.top_k {
+        selected = ranked[..k].to_vec();
+        if !scores[selected[k - 1]].is_finite() {
+            return Err(rt_err("invalid_weights", format!("--top-k requires {k} finite candidate scores")));
+        }
+        if k > 1 {
+            (winner, best_ap, _) = ctx.score_subset(&selected)?;
+            if !best_ap.is_finite() {
+                return Err(rt_err("invalid_weights", "top-K soup produced non-finite validation mAP50-95"));
+            }
+        }
+    } else {
+        for (step_idx, &cand_idx) in ranked.iter().skip(1).enumerate() {
+            let mut trial_indices = selected.clone();
+            trial_indices.push(cand_idx);
+            let (trial_winner, trial_ap, trial_map50) = ctx.score_subset(&trial_indices)?;
+            let delta = trial_ap - best_ap;
+            let accepted = should_accept_trial(trial_ap, best_ap, cfg.min_delta);
+            trials.push(GreedyTrial {
+                step: step_idx + 1,
+                candidate_index: cand_idx,
+                path: resolved[cand_idx].clone(),
+                soup_size: trial_indices.len(),
+                map50_95: trial_ap,
+                map50: trial_map50,
+                delta_map50_95: delta,
+                accepted,
+            });
+            if accepted {
+                selected = trial_indices;
+                best_ap = trial_ap;
+                winner = trial_winner;
+            }
         }
     }
 
@@ -402,6 +421,7 @@ pub(super) fn run_greedy(resolved: &[PathBuf], cfg: &GreedyConfig<'_>) -> Result
     let greedy_report = GreedyReport {
         greedy_data: cfg.greedy_data.to_path_buf(),
         min_delta: cfg.min_delta,
+        top_k: cfg.top_k,
         imgsz: eval_imgsz,
         batch: cfg.batch,
         eval_dtype: eval_dtype_str,

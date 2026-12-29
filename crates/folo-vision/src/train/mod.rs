@@ -5,6 +5,7 @@
 
 pub mod auto_batch;
 pub mod aux_head;
+mod backbone_lr;
 pub mod bn_recal;
 mod checkpoint;
 mod config;

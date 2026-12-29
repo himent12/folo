@@ -526,7 +526,7 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["max_f32_macs"]: UNIT_INTERVAL,
     },
     "folo weights soup" => {
-        ["recalibrate_batches", "batch"]: POSITIVE_INT,
+        ["recalibrate_batches", "batch", "top_k"]: POSITIVE_INT,
         ["imgsz"]: INFER_IMGSZ,
         ["greedy_min_delta"]: UNIT_INTERVAL,
     },
@@ -655,7 +655,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     "folo train" => { ["offer", "max_hours", "disk_gb", "swarm_size", "hybrid", "max_preempt_retries"]: &["cloud"] },
     "folo weights soup" => {
         ["recalibrate_batches", "seed"]: &["recalibrate_data"],
-        ["greedy_min_delta", "half"]: &["greedy_data"],
+        ["greedy_min_delta", "half", "top_k"]: &["greedy_data"],
     },
     "folo world import" => { ["chunk_overlap"]: &["episode_len"] },
     "folo world eval" => { ["split"]: &["data"] },

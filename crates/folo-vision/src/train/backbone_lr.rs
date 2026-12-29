@@ -1,0 +1,129 @@
+//! Differential backbone learning rates. Split only after the optimizer has assigned its base groups.
+
+use std::collections::BTreeMap;
+
+use folo_nn::optim::ParamGroup;
+
+fn backbone_path(name: &str) -> Option<&str> {
+    let path = name.strip_prefix("backbone.")?;
+    Some(path.strip_prefix("vit.").unwrap_or(path))
+}
+
+fn block_index(path: &str) -> Option<usize> {
+    path.strip_prefix("blocks.")?.split_once('.')?.0.parse().ok()
+}
+
+/// Zero-based (parameter depth, final depth). Only top-level ViT blocks count, never e.g. PSA blocks.
+fn backbone_param_depth(name: &str, max_vit_blocks: usize) -> Option<(usize, usize)> {
+    let path = backbone_path(name)?;
+    let last = max_vit_blocks + 1;
+    Some(match path.split('.').next()? {
+        "stem" | "down2" | "stage2" => (0, 4),
+        "down3" | "stage3" => (1, 4),
+        "down4" | "stage4" | "area_attn" => (2, 4),
+        "down5" | "stage5" | "sppf" => (3, 4),
+        "psa" | "hyper" => (4, 4),
+        s if s.starts_with("aifi") => (4, 4),
+        "patch_embed" | "pos_embed" | "register_tokens" | "cls_token" => (0, last),
+        "blocks" => (block_index(path)? + 1, last),
+        "norm" => (last, last),
+        s if s.starts_with("sta_") => (last, last),
+        _ => return None,
+    })
+}
+
+pub(super) fn split_groups(groups: Vec<ParamGroup>, scale: f64, decay: f64) -> Vec<ParamGroup> {
+    if scale == 1.0 && decay == 1.0 {
+        return groups;
+    }
+    let blocks = if decay == 1.0 {
+        0
+    } else {
+        groups
+            .iter()
+            .flat_map(|g| &g.params)
+            .filter_map(|(n, _)| block_index(backbone_path(n)?))
+            .max()
+            .map_or(0, |i| i + 1)
+    };
+    let mut out = Vec::new();
+    for mut base in groups {
+        let params = std::mem::take(&mut base.params);
+        let mask = std::mem::take(&mut base.depthwise);
+        // Keep the original group first, followed by a deterministic sequence of backbone groups.
+        // Bucket by distance to the output so a depth shared by different families cannot mix LRs.
+        let mut buckets = BTreeMap::new();
+        if params.is_empty() {
+            out.push(base);
+            continue;
+        }
+        for (i, (name, tensor)) in params.into_iter().enumerate() {
+            let bucket = name.starts_with("backbone.").then(|| {
+                if decay == 1.0 {
+                    0
+                } else {
+                    backbone_param_depth(&name, blocks).map_or(0, |(depth, last)| last - depth)
+                }
+            });
+            let group = buckets.entry(bucket).or_insert_with(|| {
+                let mut g = base.clone();
+                if let Some(distance) = bucket {
+                    g.name.push_str(".backbone");
+                    if decay != 1.0 {
+                        g.name.push_str(&format!(".{distance}"));
+                    }
+                    g = g.lr(base.base_lr * (scale * decay.powi(distance as i32)));
+                }
+                g
+            });
+            group.params.push((name, tensor));
+            if !mask.is_empty() {
+                group.depthwise.push(mask[i]);
+            }
+        }
+        for mut group in buckets.into_values() {
+            if !group.depthwise.contains(&true) {
+                group.depthwise.clear();
+            }
+            out.push(group);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vit_depth_uses_the_deepest_block_across_all_base_groups() {
+        let group = |base: &str, names: &[&str]| {
+            let params = names.iter().map(|n| (n.to_string(), folo_core::Tensor::zeros([1]))).collect();
+            ParamGroup::new(base, params).lr(1.0)
+        };
+        let names = [
+            ("backbone.patch_embed.proj.weight", 13),
+            ("backbone.vit.pos_embed", 13),
+            ("backbone.register_tokens", 13),
+            ("backbone.blocks.0.attn.weight", 12),
+            ("backbone.vit.blocks.10.ffn.weight", 2),
+            ("backbone.norm.weight", 0),
+            ("backbone.sta_p4.weight", 0),
+        ];
+        let groups = split_groups(
+            vec![
+                group("decay", &names.map(|x| x.0)),
+                group("bias", &["backbone.vit.blocks.11.norm.bias", "head.blocks.15.bias"]),
+            ],
+            0.25,
+            0.5,
+        );
+        let lr =
+            |name: &str| groups.iter().find(|g| g.params.iter().any(|(n, _)| n == name)).unwrap().base_lr;
+        for (name, distance) in names {
+            assert_eq!(lr(name), 0.25 * 0.5f64.powi(distance), "{name}");
+        }
+        assert_eq!(lr("backbone.vit.blocks.11.norm.bias"), 0.125);
+        assert_eq!(lr("head.blocks.15.bias"), 1.0);
+    }
+}

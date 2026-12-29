@@ -27,9 +27,9 @@ pub use device::assign_batch_device;
 pub use device::{assignment_from_device_slices, device_loss_settings, with_device_targets};
 pub(crate) use device::{decode_device_loss_values, encode_detection_loss_device};
 pub use distill::{
-    DEFAULT_VFM_GAIN, DistillAdapters, DistillConfig, DistillLoss, DistillTargets, TeacherView, cwd_loss,
-    distill_loss, distill_loss_with_context, gt_verify_weights_cpu, iou_distill_loss, vfm_cosine_loss,
-    vfm_p3_cosine_loss, vfm_p4_cosine_loss, vfm_p5_cosine_loss, vfm_relation_loss,
+    DEFAULT_VFM_GAIN, DistillAdapters, DistillAnneal, DistillConfig, DistillLoss, DistillTargets,
+    TeacherView, cwd_loss, distill_loss, distill_loss_with_context, gt_verify_weights_cpu, iou_distill_loss,
+    vfm_cosine_loss, vfm_p3_cosine_loss, vfm_p4_cosine_loss, vfm_p5_cosine_loss, vfm_relation_loss,
 };
 pub use terms::{
     GOLSD_MAX_TEMP, ciou, go_lsd_loss, go_lsd_loss_for_assignment, inner_ciou_loss, loss_with_assignment,

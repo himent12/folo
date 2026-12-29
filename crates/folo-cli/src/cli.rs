@@ -254,7 +254,7 @@ define_subcommands! {
         Tables(WeightsTablesArgs) => "Attach or strip detector calibration tables without changing tensor data.",
         List => "Published weights, whether each is downloaded, and its cache path ($FOLO_WEIGHTS_DIR or\n<FOLO_HOME or ~/.folo>/weights).",
         Pull(WeightsPullArgs) => "Download published weights from the repository's GitHub release (over HTTPS; the GitHub CLI `gh`\nonly as a fallback when that is refused) and verify their SHA-256 against the release's SHA256SUMS.",
-        #[command(allow_negative_numbers = true)] Soup(WeightsSoupArgs) => "Average two or more compatible `.folo` checkpoints or weights files into one model soup.",
+        #[command(allow_negative_numbers = true)] Soup(Box<WeightsSoupArgs>) => "Average two or more compatible `.folo` checkpoints or weights files into one model soup.",
     }
     /// `folo cloud`.
     pub enum CloudCommand {
@@ -297,6 +297,7 @@ define_args! {
         @flag(fuse_bn, "Fuse Conv+BN layers into inference form on export (otherwise preserves unfused weights).\nWith `--recalibrate-data` or `--greedy-data`, fusion runs after BatchNorm recalibration / selection\n(supporting both `folo-*` and `folo2-*`)."),
         @arg(recalibrate_data: Option<PathBuf>, [long = "recalibrate-data", value_name = "DIR"], "Opt-in SWA BatchNorm recalibration dataset: recompute exact cumulative `running_mean` / `running_var`\non clean (non-mosaic) `train` split images (YOLO, COCO or Pascal VOC folder, data.yaml, COCO .json or\nVOC .xml) right before optional `--fuse-bn`."),
         @arg(greedy_data: Option<PathBuf>, [long = "greedy-data", value_name = "DIR", conflicts_with = "weights"], "Opt-in Greedy Validation-Guided Model Soup dataset (Wortsman et al., ICML 2022): score each\ncandidate on the `val` split (YOLO, COCO or Pascal VOC folder, data.yaml, COCO .json or VOC .xml),\nsort descending by `mAP50-95`, and greedily add a candidate to an equal-weight average only when it\nstrictly improves validation `mAP50-95` (conflicts with `--weights`)."),
+        @arg(top_k: Option<usize>, [long, value_name = "K", requires = "greedy_data", conflicts_with = "greedy_min_delta"], "With `--greedy-data`, average exactly the K highest-scoring candidates with equal weights (1 through the input count). Skips greedy trials."),
         @arg(greedy_min_delta: Option<f64>, [long = "greedy-min-delta", value_name = "F64", requires = "greedy_data"], "With `--greedy-data`: minimum `mAP50-95` improvement required to keep an added candidate [0..=1] [default: 0.0]."),
         @arg(half: bool, [long, requires = "greedy_data"], "With `--greedy-data`: evaluate candidates and greedy trials in `f16` on GPU (falls back to `f32` on CPU;\nBatchNorm recalibration and saved output weights always remain `f32`)."),
         @arg(format: Option<FormatArg>, [long, value_enum, requires = "soup_data"], "With `--recalibrate-data` or `--greedy-data`: format of the dataset (`auto`, `yolo`, `coco`, or `voc`) [default: auto]."),

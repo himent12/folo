@@ -68,6 +68,105 @@ fn backbone_lr_scale_splits_groups_scales_warmup_and_resumes() {
 }
 
 #[test]
+fn layer_decay_preserves_base_groups_across_detector_families() {
+    for (arch, optimizer) in [
+        ("folo-n", OptimizerChoice::Sgd),
+        ("folo2-s", OptimizerChoice::Adamw),
+        ("folo2-l", OptimizerChoice::Musgd),
+    ] {
+        let cfg = TrainConfig {
+            arch: arch.into(),
+            ema: false,
+            backbone_lr_scale: 0.5,
+            backbone_layer_decay: 0.75,
+            v2_area_attn: arch.starts_with("folo2").then_some(true),
+            v2_aifi_layers: arch.starts_with("folo2").then_some(1),
+            ..small_cfg(optimizer)
+        };
+        let t = Trainer::new(cfg, synthetic_data(4, &["circle"], 1, 0.5), TrainOptions::default()).unwrap();
+        let expected = folo_nn::optim::StandardGroups::from_module(t.detector());
+        let mut seen = std::collections::HashSet::new();
+        let mut depths = [false; 5];
+        for g in t.param_groups() {
+            for (i, (name, _)) in g.params.iter().enumerate() {
+                assert!(seen.insert(name));
+                let Some(path) = name.strip_prefix("backbone.") else {
+                    assert!(!g.name.contains(".backbone"));
+                    let factor = if g.name.ends_with(".cls") { t.config().musgd.cls_lr } else { 1.0 };
+                    assert_eq!(g.base_lr, t.optimizer().lr0 * factor);
+                    continue;
+                };
+                let depth = match path.split('.').next().unwrap() {
+                    "stem" | "down2" | "stage2" => 0,
+                    "down3" | "stage3" => 1,
+                    "down4" | "stage4" | "area_attn" => 2,
+                    "down5" | "stage5" | "sppf" => 3,
+                    "psa" | "hyper" | "aifi0" => 4,
+                    _ => panic!("unexpected {name}"),
+                };
+                depths[depth] = true;
+                assert_eq!(g.base_lr, t.optimizer().lr0 * (0.5 * 0.75_f64.powi(4 - depth as i32)), "{name}");
+                assert_eq!(g.is_depthwise(i), expected.depthwise.contains(name));
+                let base = if expected.decay.iter().any(|(n, _)| n == name) {
+                    "decay"
+                } else if expected.bn.iter().any(|(n, _)| n == name) {
+                    "bn"
+                } else {
+                    "bias"
+                };
+                assert_eq!(g.name, format!("{base}.backbone.{}", 4 - depth));
+                assert_eq!(g.weight_decay > 0.0, base == "decay");
+            }
+        }
+        assert!(depths.into_iter().all(|x| x));
+        assert_eq!(seen.len(), t.detector().parameters().len());
+    }
+}
+
+#[test]
+fn flat_backbone_groups_keep_checkpoint_order_and_parameter_order() {
+    for scale in [1.0, 0.5] {
+        let cfg = TrainConfig { backbone_lr_scale: scale, ..small_cfg(OptimizerChoice::Sgd) };
+        let t = Trainer::new(cfg, synthetic_data(4, &["circle"], 1, 0.5), TrainOptions::default()).unwrap();
+        let original = folo_nn::optim::StandardGroups::from_module(t.detector()).into_groups(0.01, 0.9, 0.0);
+        let mut groups = t.param_groups().iter();
+        for base in original {
+            for bb in [false, true] {
+                if bb && scale == 1.0 {
+                    continue;
+                }
+                let group = groups.next().unwrap();
+                assert_eq!(group.name, format!("{}{}", base.name, if bb { ".backbone" } else { "" }));
+                let names =
+                    base.params.iter().filter(|(n, _)| scale == 1.0 || n.starts_with("backbone.") == bb);
+                assert!(group.params.iter().map(|p| &p.0).eq(names.map(|p| &p.0)));
+            }
+        }
+        assert!(groups.next().is_none());
+    }
+}
+
+#[test]
+fn layer_decay_scales_bias_warmup_and_resumes_exactly() {
+    let cfg = TrainConfig {
+        warmup_epochs: 1.5,
+        warmup_bias_lr: 0.1,
+        backbone_lr_scale: 0.5,
+        backbone_layer_decay: 0.75,
+        ..small_cfg(OptimizerChoice::Musgd)
+    };
+    let data = synthetic_data(6, &["circle", "square"], 11, 0.34);
+    let check = |t: &Trainer| {
+        let lr = |name: &str| t.param_groups().iter().find(|g| g.name == name).unwrap().lr;
+        for n in 0..=4 {
+            let expected = lr("bias") * 0.5 * 0.75_f64.powi(n);
+            assert!((lr(&format!("bias.backbone.{n}")) - expected).abs() < 1e-12);
+        }
+    };
+    check(&assert_bit_exact_resume(cfg, data, "train-layer-lr", check));
+}
+
+#[test]
 fn freeze_backbone_epochs_works_with_gpu_amp() {
     let Some(dev) = gpu_device_or_skip() else { return };
     if amp_support(dev).is_err() {

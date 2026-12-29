@@ -115,6 +115,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_fdr_edge_sample": null,
             "v2_vit_backbone": null, "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
             "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
+            "backbone_layer_decay": 1.0,
             "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "aux_head_gain": 0.0,
             "augment": { "copy_paste_min_weight": 0.0, "scale_min": null, "scale_max": null, "decay_epochs": 0 },
             "loss": {
@@ -148,6 +149,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             ("vfm_rel_gain", json!(0.0)),
             ("iou_gain", json!(0.0)),
             ("close_scale", json!(1.0)),
+            ("anneal", json!("none")),
         ] {
             distill.entry(key).or_insert(value);
         }

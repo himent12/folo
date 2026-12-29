@@ -57,7 +57,7 @@ pub fn run(cmd: WeightsCommand, out: Out) -> Result<(), CliError> {
         }
         WeightsCommand::Pull(args) => pull(args, out),
         WeightsCommand::Tables(args) => tables::run(args, out),
-        WeightsCommand::Soup(args) => soup::soup(args, out),
+        WeightsCommand::Soup(args) => soup::soup(*args, out),
     }
 }
 
