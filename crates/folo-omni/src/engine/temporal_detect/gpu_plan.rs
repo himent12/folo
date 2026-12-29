@@ -30,8 +30,8 @@ use crate::model::{FuturePyramid, PreparedObjectPrior};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
-    canonical_f32_bits, done_prob_from_logits, encode_neg_one_batch_via_codec, ensure_tight_dense,
-    fuse_neck_in_plan, memory_dtype, normalize_single_frame,
+    canonical_f32_bits, done_prob_from_logits, encode_latent_and_rgb, ensure_tight_dense, fuse_neck_in_plan,
+    memory_dtype,
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
@@ -139,27 +139,27 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
         let model = self.rollout.model();
         let is_pixel_identity = model.codec().is_pixel_identity();
-        let (frame_input, perception_rgb) = if model.omni_model().config().pixel_perception {
-            // Keep head validation for ranking options and eager abstention/feedback ordering.
-            if self.nms.iou_rank_blend != 0.0
-                || self.nms.rank_table.is_some()
-                || self.reliability_policy.enabled
-            {
-                return Ok(None);
-            }
-            // The codec runs once outside the replay, just as for latent-only detection. Keep
-            // its exact normalized input for the RGB encoder instead of uploading it again.
-            let rgb = normalize_single_frame(model, frame, device, dtype, CALLER)?;
-            let latent = encode_neg_one_batch_via_codec(model, &rgb, 1, device, dtype, CALLER)?;
-            (latent, Some(rgb))
-        } else {
-            let Some(input) =
-                upload_or_encode_frame_gpu(model, frame, is_pixel_identity, device, dtype, CALLER)?
-            else {
-                return Ok(None);
+        let (frame_input, mut perception_rgb) =
+            if model.omni_model().config().pixel_perception && !is_pixel_identity {
+                // Keep head validation for ranking options and eager abstention/feedback ordering.
+                if self.nms.iou_rank_blend != 0.0
+                    || self.nms.rank_table.is_some()
+                    || self.reliability_policy.enabled
+                {
+                    return Ok(None);
+                }
+                // The codec runs once outside the replay, just as for latent-only detection. Keep
+                // its exact normalized input for the RGB encoder instead of uploading it again.
+                let (latent, rgb) = encode_latent_and_rgb(model, frame, device, dtype, CALLER)?;
+                (latent, Some(rgb))
+            } else {
+                let Some(input) =
+                    upload_or_encode_frame_gpu(model, frame, is_pixel_identity, device, dtype, CALLER)?
+                else {
+                    return Ok(None);
+                };
+                (input, None)
             };
-            (input, None)
-        };
 
         let _ng = no_grad();
         with_autocast(false, || -> Result<Option<TemporalDetectOutput>> {
@@ -485,6 +485,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     Ok(out)
                 },
             )?;
+            drop(d_inputs);
+            drop(perception_rgb.take());
 
             if d_outs.is_empty() {
                 return Ok(None);
