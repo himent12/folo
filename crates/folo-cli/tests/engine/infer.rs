@@ -250,6 +250,68 @@ fn predict_save_cannot_feed_an_annotation_to_a_dangling_input() {
 }
 
 #[test]
+fn predict_save_keeps_directory_links_used_by_other_annotations_in_both_orders() {
+    let t = save_fixture("cli-predict-save-shared-link");
+    let shared = t.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let link = t.join("out/same.png");
+    let _redirect = DirLink::new(&shared, link.clone());
+    let before = std::fs::read_link(&link).unwrap();
+    std::fs::create_dir_all(t.join("nested/same.png")).unwrap();
+    std::fs::copy(t.join("in/b/same.png"), t.join("nested/same.png/child.png")).unwrap();
+    for sources in ["@nested @in/a/same.png", "@in/a/same.png @nested"] {
+        t.err_msg(2, "usage", "out/same.png", &format!("predict --model @model.folo {sources} --save @out"));
+        assert_eq!(std::fs::read_link(&link).unwrap(), before);
+        assert!(!shared.join("child.png").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_preserves_a_directory_link_inside_a_skipped_symlink_target() {
+    use std::os::unix::fs::symlink;
+    let t = save_fixture("cli-predict-save-indirect");
+    let link = t.join("out/same.png");
+    symlink("../in/b", &link).unwrap();
+    let skipped = t.join("in/a/z.png");
+    symlink("../../out/same.png/same.png", &skipped).unwrap();
+    let original = std::fs::read(&skipped).unwrap();
+    t.err_msg(2, "usage", "out/same.png", "predict --model @model.folo @in/a --max-frames 1 --save @out");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../in/b"));
+    assert_eq!(std::fs::read(&skipped).unwrap(), original);
+
+    // A separate link to an unrelated regular file is still replaceable.
+    std::fs::create_dir(t.join("other")).unwrap();
+    symlink("../in/b/same.png", t.join("other/same.png")).unwrap();
+    t.ok("predict --model @model.folo @in/a/same.png --save @other");
+    assert!(!t.join("other/same.png").is_symlink());
+    assert_eq!(std::fs::read(&skipped).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_protects_an_existing_target_behind_a_missing_parent() {
+    let t = save_fixture("cli-predict-save-projected");
+    let dst = t.join("out/same.png");
+    std::fs::copy(t.join("in/b/same.png"), &dst).unwrap();
+    let original = std::fs::read(&dst).unwrap();
+    std::fs::create_dir(t.join("in/a/t")).unwrap();
+    std::fs::copy(t.join("in/b/same.png"), t.join("in/a/t/b.png")).unwrap();
+    let input = t.join("in/a/z.png");
+    std::os::unix::fs::symlink("../../out/t/../same.png", &input).unwrap();
+    for batch in [1, 3] {
+        t.err_msg(
+            2,
+            "usage",
+            "in/a/z.png",
+            &format!("predict --model @model.folo @in/a --batch {batch} --save @out"),
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), original);
+        assert!(!t.join("out/t").exists() && !input.exists());
+    }
+}
+
+#[test]
 fn predict_save_does_not_report_a_write_error_for_a_failed_decode() {
     let t = save_fixture("cli-predict-save-failed-decode");
     std::fs::write(t.join("in/a/same.png"), b"not an image").unwrap();

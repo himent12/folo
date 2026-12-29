@@ -248,9 +248,10 @@ two output subfolders linked to the same directory.
 
 For regular files with ordinary names in a new or empty output tree, FOLO checks the tree once
 before planning the copies. Otherwise it checks the destinations against all discovered inputs,
-including images skipped by either flag. A copy cannot replace an input entry or a directory link
-used to reach it. FOLO also refuses to create an annotation that a dangling input link would read.
-These conflicts produce a `usage` error naming the threatened input before any copies are written.
+including images skipped by either flag. Copies may go through linked folders, but a copy cannot
+replace a directory link itself. FOLO also protects input entries and the targets that dangling
+input links could reach after output folders are created. These conflicts produce a `usage` error
+naming the threatened input or directory link before any copies are written.
 Existing unrelated output files can still be replaced. If an I/O error prevents checking a write,
 the affected write fails with `io_error`. An image that fails to decode never attempts a write.
 

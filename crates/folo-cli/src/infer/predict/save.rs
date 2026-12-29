@@ -190,6 +190,7 @@ enum Reservation<'a> {
     Taken,
     Input(&'a Path),
     LinkTarget(&'a Path),
+    DirectoryLink,
     Free(Check),
 }
 
@@ -325,7 +326,10 @@ impl<'a> Checked<'a> {
         let mut seen = HashSet::new();
         loop {
             let target = fs::read_link(&path)?;
-            path = path.parent().unwrap_or(Path::new(".")).join(target);
+            // A missing directory before '..' can hide an existing target until
+            // another annotation creates its parent. Use the same projection as saves.
+            let raw = path.parent().unwrap_or(Path::new(".")).join(target);
+            path = self.entry(&raw)?;
             match fs::symlink_metadata(&path) {
                 Ok(meta) if redirected(&meta) => {
                     let entry = self.existing(&path)?;
@@ -335,11 +339,15 @@ impl<'a> Checked<'a> {
                     self.inputs.entry(entry).or_insert(src);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    let entry = self.entry(&path)?;
-                    self.missing_targets.entry(entry.to_string_lossy().to_lowercase()).or_insert(src);
+                    self.missing_targets.entry(path.to_string_lossy().to_lowercase()).or_insert(src);
                     return Ok(());
                 }
                 Err(e) => return Err(e),
+                Ok(_) if raw.components().any(|c| c == Component::ParentDir) => {
+                    let entry = self.existing(&path)?;
+                    self.inputs.entry(entry).or_insert(src);
+                    return Ok(());
+                }
                 Ok(_) => return Err(io::Error::other("input link target changed")),
             }
         }
@@ -376,39 +384,48 @@ impl<'a> Checked<'a> {
         let entry = self.entry(dst)?;
         // Inspect the spelling used for the write. A missing component before '..'
         // can also become traversable when ensure_parent creates it.
-        let (lookup, exists) = match fs::symlink_metadata(dst) {
-            Ok(_) => (dst, true),
+        let (lookup, metadata) = match fs::symlink_metadata(dst) {
+            Ok(meta) => (dst, Some(meta)),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let projected = dst.components().any(|c| c == Component::ParentDir);
-                let exists = projected
-                    && match fs::symlink_metadata(&entry) {
-                        Ok(_) => true,
-                        Err(e) if e.kind() == ErrorKind::NotFound => false,
+                let meta = if dst.components().any(|c| c == Component::ParentDir) {
+                    match fs::symlink_metadata(&entry) {
+                        Ok(meta) => Some(meta),
+                        Err(e) if e.kind() == ErrorKind::NotFound => None,
                         Err(e) => return Err(e),
-                    };
-                (entry.as_path(), exists)
+                    }
+                } else {
+                    None
+                };
+                (entry.as_path(), meta)
             }
             Err(e) => return Err(e),
         };
         // Resolve aliases of the entry being renamed separately from the final
         // link target, including Windows short names and case-folded Unix names.
-        let actual = exists.then(|| self.existing(lookup)).transpose()?;
+        let actual = metadata.as_ref().map(|_| self.existing(lookup)).transpose()?;
         let entry = actual.as_deref().unwrap_or(&entry);
         let name = entry.to_string_lossy().to_lowercase();
-        if !exists && let Some(src) = self.missing_targets.get(&name) {
+        if metadata.is_none()
+            && let Some(src) = self.missing_targets.get(&name)
+        {
             return Ok(Reservation::LinkTarget(src));
         }
         if !self.used.insert(name) {
             return Ok(Reservation::Taken);
         }
-        if !exists {
+        let Some(meta) = metadata else {
             return self.free(Check::Absent);
-        }
+        };
         if let Some(src) = self.inputs.get(entry) {
             return Ok(Reservation::Input(src));
         }
         match fs::canonicalize(lookup) {
             Ok(path) => {
+                // A directory link can be part of an indirect input path or
+                // another annotation's saved path. Never rename a file over it.
+                if redirected(&meta) && fs::metadata(&path)?.is_dir() {
+                    return Ok(Reservation::DirectoryLink);
+                }
                 #[cfg(unix)]
                 let path = self.existing(&path)?;
                 if let Some(src) = self.inputs.get(&path) {
@@ -482,6 +499,13 @@ pub(super) fn plan(
                         json::path(src)
                     ))
                     .hint("choose a --save folder outside the input link targets"));
+                }
+                Some(Ok(Reservation::DirectoryLink)) => {
+                    return Err(usage_err(format!(
+                        "--save would replace the directory link {}",
+                        json::path(&dst)
+                    ))
+                    .hint("choose a different --save folder"));
                 }
                 Some(Ok(Reservation::Free(check))) => Ok(check),
                 Some(Err(e)) => Err(e),
