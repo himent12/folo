@@ -182,6 +182,17 @@ impl Detector {
         Self::from_model_config(mc, &mut Rng::seed(0))
     }
 
+    /// Unfused storage for a complete copy by `ModelEma`. Never use for a partial transfer.
+    pub(crate) fn for_ema(mc: &ModelConfig) -> Result<Self> {
+        mc.validate()?;
+        let mut init = super::LayerInit::Ema(mc);
+        if mc.is_v2() {
+            Ok(FoloV2Model::build(FoloV2Config::from_model_config(mc)?, &mut init)?.into())
+        } else {
+            Ok(FoloModel::build(mc.clone(), &mut init)?.into())
+        }
+    }
+
     /// Load a `.folo` file (auto-dispatching `folo-*` vs `folo2-*` from `folo.config.family`).
     pub fn from_file(file: &ModelFile, purpose: Purpose) -> Result<(Self, LoadReport)> {
         load_det!(file, |M| M::from_file(file, purpose).map(|(m, r)| (m.into(), r)))

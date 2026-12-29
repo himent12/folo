@@ -241,7 +241,7 @@ impl FoloV2Model {
         Self::build(config, &mut LayerInit::Seeded(init))
     }
 
-    fn build(config: FoloV2Config, i: &mut LayerInit) -> Result<Self> {
+    pub(super) fn build(config: FoloV2Config, i: &mut LayerInit) -> Result<Self> {
         config.validate()?;
         let s = ScalingV2::of(&config);
 

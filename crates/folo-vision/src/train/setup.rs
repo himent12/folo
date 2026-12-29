@@ -889,7 +889,7 @@ fn build_ema(
     device: Device,
     spe: u64,
 ) -> Result<ModelEma<Detector>> {
-    let mut shadow = Detector::new(mconf)?;
+    let mut shadow = Detector::for_ema(mconf)?;
     shadow.set_classes(classes.to_vec())?;
     shadow.set_imgsz(cfg.imgsz);
     let (shadow, total) = (place_detector(shadow, device)?, cfg.epochs as u64 * spe);

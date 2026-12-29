@@ -335,6 +335,10 @@ persists across the epoch boundary. Followers can wait for validation until the 
 Resuming requires the saved group size. Using the model as starting weights permits a different size.
 
 ### Training loop
+- **Initial EMA.** The trainer draws the live detector's weights from the configured seed. When EMA is
+  enabled, it builds a separate unfused detector with placeholders for the random weights. It copies every
+  parameter and BatchNorm running statistic from the live detector into the shadow before use. A resumed
+  run restores the saved EMA weights, update count and decay settings from its checkpoint.
 - **Data to step:** folo-data's `DataLoader` (seeded per epoch and sample, so batches do not depend on the worker
   count; with opt-in `TrainConfig.repeat_factor_t` in `[0, 1]` for constant-length class-balanced Repeat-Factor
   Sampling on the training split only, and opt-in `TrainConfig.multi_scale` in `[0, 0.5]` and `multi_scale_interval`

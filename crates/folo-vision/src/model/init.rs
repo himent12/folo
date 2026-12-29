@@ -2,7 +2,7 @@
 
 use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_nn::io::Metadata;
+use folo_nn::io::{Metadata, ModelConfig};
 use folo_nn::{
     Activation, BN_EPS, BN_MOMENTUM, BatchNorm2d, Conv2d, Conv2dConfig, ConvBnAct, Linear, Result, init,
 };
@@ -46,11 +46,12 @@ impl<'a> Init<'a> {
     }
 }
 
-/// Only strict inference loads can discard the initial weights. Keep this choice out of
-/// the public `Init` context so partial loads and new models always draw from their RNG.
+/// Strict inference loads and EMA copies overwrite every weight. Keep their placeholders
+/// private so new models and partial loads always draw from the seeded stream.
 pub(super) enum LayerInit<'a> {
     Seeded(Init<'a>),
     Load(&'a Metadata),
+    Ema(&'a ModelConfig),
 }
 
 impl LayerInit<'_> {
@@ -58,6 +59,7 @@ impl LayerInit<'_> {
         let (eps, momentum) = match self {
             Self::Seeded(i) => (i.bn_eps, i.bn_momentum),
             Self::Load(m) => (m.config.bn_eps, m.config.bn_momentum),
+            Self::Ema(c) => (c.bn_eps, c.bn_momentum),
         };
         BatchNorm2d::with_options(c, eps, momentum)
     }
@@ -74,9 +76,9 @@ impl LayerInit<'_> {
         let cfg = Conv2dConfig::new(c1, c2, k).stride(s).groups(g);
         match self {
             Self::Seeded(i) => ConvBnAct::with_config(cfg, act, i.bn_eps, i.bn_momentum, i.rng),
-            Self::Load(m) => {
+            Self::Load(_) | Self::Ema(_) => {
                 // A fused file already contains the bias. Folded parameters have gradients off.
-                let fused = m.fused;
+                let fused = matches!(self, Self::Load(m) if m.fused);
                 let conv = Self::zero_conv(cfg.bias(fused), !fused);
                 ConvBnAct { conv, bn: (!fused).then(|| self.batch_norm(c2)), act }
             }
@@ -101,7 +103,7 @@ impl LayerInit<'_> {
     pub(super) fn conv2d(&mut self, cfg: Conv2dConfig) -> Conv2d {
         match self {
             Self::Seeded(i) => Conv2d::new(cfg, i.rng),
-            Self::Load(_) => Self::zero_conv(cfg, true),
+            Self::Load(_) | Self::Ema(_) => Self::zero_conv(cfg, true),
         }
     }
 
@@ -116,7 +118,7 @@ impl LayerInit<'_> {
     fn linear_with_bias(&mut self, inputs: usize, outputs: usize, bias: bool) -> Linear {
         match self {
             Self::Seeded(i) => Linear::new(inputs, outputs, bias, i.rng),
-            Self::Load(_) => Linear {
+            Self::Load(_) | Self::Ema(_) => Linear {
                 weight: Tensor::zeros([outputs, inputs]).requires_grad_(),
                 bias: bias.then(|| Tensor::zeros([outputs]).requires_grad_()),
             },
@@ -136,7 +138,7 @@ impl LayerInit<'_> {
     pub(super) fn uniform(&mut self, shape: [usize; 4], bound: f64) -> Tensor {
         match self {
             Self::Seeded(i) => init::uniform(shape, bound, i.rng),
-            Self::Load(_) => Tensor::zeros(shape),
+            Self::Load(_) | Self::Ema(_) => Tensor::zeros(shape),
         }
     }
 
@@ -144,7 +146,7 @@ impl LayerInit<'_> {
         let shape = shape.into();
         match self {
             Self::Seeded(i) => Tensor::randn(shape, 0.0, std, i.rng),
-            Self::Load(_) => Tensor::zeros(shape),
+            Self::Load(_) | Self::Ema(_) => Tensor::zeros(shape),
         }
     }
 }
