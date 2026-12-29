@@ -497,7 +497,7 @@ impl<'a> CheckCtx<'a> {
             if !self.guard_ep(Some(ep_id), &frames_dir) {
                 continue;
             }
-            let (frames, _) = sorted_frame_images(&frames_dir).unwrap_or_default();
+            let frames = sorted_frame_images(&frames_dir).unwrap_or_default();
             if frames.len() < 2 {
                 self.err(
                     WorldCheckKind::TooFewFrames,

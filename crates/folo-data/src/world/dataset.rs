@@ -473,10 +473,35 @@ fn load_packed_split(
     ))
 }
 
-/// Sorted frame paths and their combined size, with one lookup per image candidate.
-pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<(Vec<PathBuf>, u64)> {
+fn frame_candidates(frames_dir: &Path) -> Result<impl Iterator<Item = (std::fs::DirEntry, PathBuf)>> {
     let entries = std::fs::read_dir(frames_dir).map_err(|e| DataError::io(frames_dir, e))?;
-    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| is_image_path(p)).collect();
+    Ok(entries.flatten().filter_map(|entry| {
+        let path = entry.path();
+        is_image_path(&path).then_some((entry, path))
+    }))
+}
+
+/// The checker needs only paths and reads every file itself. On Windows the listing
+/// supplies the file type, but links still need a following lookup.
+pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = frame_candidates(frames_dir)?
+        .filter_map(|(entry, path)| {
+            if cfg!(windows)
+                && let Ok(kind) = entry.file_type()
+                && !kind.is_symlink()
+            {
+                return kind.is_file().then_some(path);
+            }
+            path.is_file().then_some(path)
+        })
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+/// Sorted frame paths and their combined size, with one lookup per image candidate.
+fn frame_images_with_sizes(frames_dir: &Path) -> Result<(Vec<PathBuf>, u64)> {
+    let mut paths: Vec<_> = frame_candidates(frames_dir)?.map(|(_, path)| path).collect();
     // Path metadata follows links and sees updates through other NTFS hard links
     // that can leave the length in the directory listing stale.
     let probe = |path: &mut PathBuf| {
@@ -557,7 +582,7 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
     if !frames_dir.is_dir() {
         bail_fmt!("episode {id} is missing frames/ directory at {}", crate::paths::shown(&frames_dir));
     }
-    let (frame_paths, frame_bytes) = sorted_frame_images(&frames_dir)?;
+    let (frame_paths, frame_bytes) = frame_images_with_sizes(&frames_dir)?;
     if frame_paths.len() < 2 {
         bail_fmt!("episode {id} has {} frames (need at least 2)", frame_paths.len());
     }
