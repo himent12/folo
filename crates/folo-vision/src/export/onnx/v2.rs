@@ -62,6 +62,7 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
         ("folo.v2.area_attn", cfg.area_attn),
         ("folo.v2.fdr_cls_ctx", cfg.fdr_loops > 0 && cfg.fdr_cls_ctx),
         ("folo.v2.fdr_edge_sample", cfg.fdr_loops > 0 && cfg.fdr_edge_sample),
+        ("folo.v2.sparse_refine_iter", cfg.sparse_refine_iter),
     ] {
         if enabled {
             m.insert(key.into(), "true".into());

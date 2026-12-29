@@ -159,4 +159,37 @@ mod tests {
         assert_eq!(lr("backbone.vit.blocks.11.norm.bias"), 0.125);
         assert_eq!(lr("head.blocks.15.bias"), 1.0);
     }
+
+    #[test]
+    fn vit_block_names_scale_all_twenty_four_layers_for_dinov2_l() {
+        let mut decay_names = vec![
+            ("backbone.patch_embed.weight".to_string(), 25),
+            ("backbone.pos_embed".to_string(), 25),
+            ("backbone.register_tokens".to_string(), 25),
+            ("backbone.norm.weight".to_string(), 0),
+            ("backbone.sta_s4.conv.weight".to_string(), 0),
+            ("backbone.sta_fuse_p3.conv.weight".to_string(), 0),
+        ];
+        for i in 0..24 {
+            decay_names.push((format!("backbone.block{i}.qkv.weight"), 24 - i));
+        }
+        let bias_names = vec![
+            ("backbone.block0.ls1".to_string(), 24),
+            ("backbone.block11.ls2".to_string(), 13),
+            ("backbone.block23.norm2.bias".to_string(), 1),
+            ("head.cls.bias".to_string(), -1),
+        ];
+        let to_group = |base: &str, items: &[(String, i32)]| {
+            let params = items.iter().map(|(n, _)| (n.clone(), folo_core::Tensor::zeros([1]))).collect();
+            ParamGroup::new(base, params).lr(1.0)
+        };
+        let groups =
+            split_groups(vec![to_group("decay", &decay_names), to_group("bias", &bias_names)], 0.25, 0.85);
+        let lr =
+            |name: &str| groups.iter().find(|g| g.params.iter().any(|(n, _)| n == name)).unwrap().base_lr;
+        for (name, dist) in decay_names.into_iter().chain(bias_names) {
+            let expected = if dist < 0 { 1.0 } else { 0.25 * 0.85_f64.powi(dist) };
+            assert!((lr(&name) - expected).abs() < 1e-12, "{name}: got {}, expected {expected}", lr(&name));
+        }
+    }
 }

@@ -468,6 +468,7 @@ pub fn with_recorded_v2_recipe(
         opt "v2_vit_backbone" => &r.v2_vit_backbone, &d.v2_vit_backbone;
         opt "v2_sparse_refine_k" => r.v2_sparse_refine_k, d.v2_sparse_refine_k;
         opt "v2_sparse_refine_layers" => r.v2_sparse_refine_layers, d.v2_sparse_refine_layers;
+        opt "v2_sparse_refine_iter" => r.v2_sparse_refine_iter, d.v2_sparse_refine_iter;
         eq "grad_checkpoint" => r.grad_checkpoint, d.grad_checkpoint;
         eq "sparse_aux_gain" => r.sparse_aux_gain, d.sparse_aux_gain;
         eq "sparse_cdn_gain" => r.sparse_cdn_gain, d.sparse_cdn_gain;
@@ -910,6 +911,7 @@ mod tests {
         frontier.grad_checkpoint = true;
         frontier.v2_sparse_refine_k = Some(300);
         frontier.v2_sparse_refine_layers = Some(2);
+        frontier.v2_sparse_refine_iter = Some(true);
         frontier.sparse_aux_gain = 0.5;
         frontier.sparse_cdn_gain = 0.75;
         frontier.sparse_cdn_groups = 3;
@@ -929,6 +931,7 @@ mod tests {
             "grad_checkpoint=true",
             "v2_sparse_refine_k=300",
             "v2_sparse_refine_layers=2",
+            "v2_sparse_refine_iter=true",
             "sparse_aux_gain=0.5",
             "sparse_cdn_gain=0.75",
             "sparse_cdn_groups=3",

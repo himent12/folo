@@ -48,6 +48,7 @@ fn unknown_enums_additive_fields_and_events() {
         fdr_edge_sample: true,
         sparse_refine_k: 300,
         sparse_refine_layers: 2,
+        sparse_refine_iter: true,
         ..compact_v2
     };
     let fv2 = serde_json::to_value(frontier_v2).unwrap();
@@ -60,9 +61,10 @@ fn unknown_enums_additive_fields_and_events() {
             &fv2["aifi_layers"],
             &fv2["fdr_edge_sample"],
             &fv2["sparse_refine_k"],
-            &fv2["sparse_refine_layers"]
+            &fv2["sparse_refine_layers"],
+            &fv2["sparse_refine_iter"],
         ),
-        (&json!(1), &json!(true), &json!(2), &json!(true), &json!(300), &json!(2))
+        (&json!(1), &json!(true), &json!(2), &json!(true), &json!(300), &json!(2), &json!(true))
     );
     for p in [r#""bf16""#, r#""F16""#, "null", "16"] {
         let j = OLD_MODEL.replace(r#""metrics":null"#, &format!(r#""metrics":null,"precision":{p}"#));
@@ -241,6 +243,7 @@ fn schema_leaves_unknown_out() {
         "fdr_edge_sample",
         "sparse_refine_k",
         "sparse_refine_layers",
+        "sparse_refine_iter",
     ] {
         assert!(v2_s.contains(k), "ModelV2Config schema missing `{k}`: {v2_s}");
     }

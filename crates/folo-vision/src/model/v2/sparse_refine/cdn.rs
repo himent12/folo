@@ -10,6 +10,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_nn::{Error, Result};
 
+use super::super::to_f32;
 use super::SparseQueryRefiner;
 use super::layer::{layer_norm_f32, lin_f32};
 use super::sample::{TopkBoxes, box_geometry_embedding, canonical_9pt_coords, sample_9pt_level};
@@ -789,7 +790,11 @@ fn dn_cls_loss(
     neg_loss.add(&pos_loss)?.sum_all()
 }
 
-/// Evaluate one decoder layer's CDN loss (`box + cls + optional iou`) strictly in `F32`.
+type DecodedDnBoxes = (Tensor, Tensor, Tensor, Tensor);
+
+/// Evaluate one decoder layer's CDN loss (`box + cls + optional iou`) strictly in `F32`, also
+/// returning the decoded pixel-space boxes `(x1, y1, x2, y2)` so iterative CDN layers reuse them
+/// directly without repeating `decode_dn_boxes_raw`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn cdn_layer_loss(
     dn: &DnBatch,
@@ -803,13 +808,13 @@ pub(super) fn cdn_layer_loss(
     img_w: f32,
     loss_cfg: &LossConfig,
     iou_loss_gain: f32,
-) -> Result<Tensor> {
+) -> Result<(Tensor, DecodedDnBoxes)> {
     let n_tot = dn.b * dn.n_dn;
     let ch_box = 4 * reg_max;
     let nc = dn.dn_cls_base.dims()[2];
     let inv_norm = 1.0 / dn.norm_pos;
 
-    folo_core::with_autocast(false, || -> Result<Tensor> {
+    folo_core::with_autocast(false, || -> Result<(Tensor, DecodedDnBoxes)> {
         let box_logits = dn.dn_box_base.add(d_box)?.reshape([n_tot, ch_box])?;
         let (pd_x1, pd_y1, pd_x2, pd_y2) =
             decode_dn_boxes_raw(&box_logits, &dn.dn_ax, &dn.dn_ay, &dn.dn_st, bins_1d, reg_max, dfl_margin)?;
@@ -831,7 +836,7 @@ pub(super) fn cdn_layer_loss(
             let l_iou = bce_iou.mul(&dn.pos_weight)?.sum_all()?.mul_scalar(iou_loss_gain * inv_norm)?;
             total = total.add(&l_iou)?;
         }
-        Ok(total)
+        Ok((total, (pd_x1, pd_y1, pd_x2, pd_y2)))
     })
 }
 
@@ -875,35 +880,16 @@ pub(super) fn run_cdn_branch(
     let mut q = lin_f32(&sp.query_proj, &q_in)?.reshape([dn.b * dn.g_eff, dn.group_size, sp.d_q])?;
 
     // 2. Run L decoder layers on factored per-group DN sequences [B * G, S, d_q] (exact mathematical
-    //    equivalence to joint block-diagonal masked attention with zero leakage into matching queries).
-    let mut states = Vec::with_capacity(sp.layers.len().max(1));
-    if sp.layers.is_empty() {
-        states.push(q);
-    } else {
-        let mut boxes_xyxy = None;
-        let mut geo_rel = None;
-        for blk in sp.layers.items() {
-            q = blk.forward_with_topk_boxes_and_mask(
-                &q,
-                &dn.grouped_boxes,
-                &mut boxes_xyxy,
-                &mut geo_rel,
-                dn.group_mask.as_ref(),
-            )?;
-            states.push(q.clone());
-        }
-    }
-
-    // 3. Supervise every DN layer through the shared out_norm + delta_* heads and average across layers.
+    //    equivalence to joint block-diagonal masked attention with zero leakage into matching queries),
+    //    supervising every layer through the shared out_norm + delta_* heads and—when `sp.is_iterative()`
+    //    is enabled—re-sampling 9-point [P3, P4, P5] features + refreshing geometry at intermediate box updates.
     let bins_1d = bins.reshape([1, 1, sp.reg_max])?;
-    let num_layers = states.len() as f32;
-    let mut loss_sum: Option<Tensor> = None;
-    for q_l in &states {
+    let eval_layer = |q_l: &Tensor| -> Result<(Tensor, DecodedDnBoxes)> {
         let q_out = layer_norm_f32(&sp.out_norm, q_l)?;
         let d_box = lin_f32(&sp.delta_box, &q_out)?;
         let d_cls = lin_f32(&sp.delta_cls, &q_out)?;
         let d_iou = sp.delta_iou.as_ref().map(|h| lin_f32(h, &q_out)).transpose()?;
-        let term = cdn_layer_loss(
+        cdn_layer_loss(
             &dn,
             &d_box,
             &d_cls,
@@ -915,12 +901,58 @@ pub(super) fn run_cdn_branch(
             img_w,
             cdn_in.loss_cfg,
             cdn_in.iou_loss_gain,
-        )?;
-        loss_sum = Some(match loss_sum {
-            Some(prev) => prev.add(&term)?,
-            None => term,
-        });
-    }
+        )
+    };
+
+    let num_layers = sp.layers.len().max(1) as f32;
+    let loss_sum = if sp.layers.is_empty() {
+        eval_layer(&q)?.0
+    } else {
+        let mut cur_grouped: Option<TopkBoxes> = None;
+        let mut boxes_xyxy = None;
+        let mut geo_rel = None;
+        let last_idx = sp.layers.len() - 1;
+        let mut acc: Option<Tensor> = None;
+        for (li, blk) in sp.layers.items().iter().enumerate() {
+            let cur_boxes_ref = cur_grouped.as_ref().unwrap_or(&dn.grouped_boxes);
+            q = blk.forward_with_topk_boxes_and_mask(
+                &q,
+                cur_boxes_ref,
+                &mut boxes_xyxy,
+                &mut geo_rel,
+                dn.group_mask.as_ref(),
+            )?;
+            let (term, (rx1, ry1, rx2, ry2)) = eval_layer(&q)?;
+            acc = Some(match acc {
+                Some(prev) => prev.add(&term)?,
+                None => term,
+            });
+            if sp.is_iterative() && li < last_idx {
+                let (r_q_in, r_grouped) = folo_core::with_autocast(false, || -> Result<_> {
+                    let r_sampling = topk_boxes_from_xyxy(rx1, ry1, rx2, ry2, [dn.b, dn.n_dn], img_h, img_w)?;
+                    let r_grouped = reshape_topk_boxes(&r_sampling, [dn.b * dn.g_eff, dn.group_size])?;
+                    let (px, py) = canonical_9pt_coords(&r_sampling)?;
+                    let r_s3 = sample_9pt_level(p3, &px, &py, sp.strides[0], dn.n_dn)?;
+                    let r_s4 = sample_9pt_level(p4, &px, &py, sp.strides[1], dn.n_dn)?;
+                    let r_s5 = sample_9pt_level(p5, &px, &py, sp.strides[2], dn.n_dn)?;
+                    let r_geom =
+                        box_geometry_embedding(&r_sampling, &dn.dn_max_cls, &dn.dn_iou_base, img_h, img_w)?;
+                    let r_q_in = Tensor::cat(&[&r_s3, &r_s4, &r_s5, &r_geom], 2)?;
+                    Ok((r_q_in, r_grouped))
+                })?;
+                let q_ref =
+                    lin_f32(&sp.query_proj, &r_q_in)?.reshape([dn.b * dn.g_eff, dn.group_size, sp.d_q])?;
+                q = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+                    let gamma = to_f32(sp.iter_gammas()[li].clone())?.reshape([1, 1, sp.d_q])?;
+                    q.add(&q_ref.mul(&gamma)?)
+                })?;
+                cur_grouped = Some(r_grouped);
+                boxes_xyxy = None;
+                geo_rel = None;
+            }
+        }
+        acc.expect("at least one DN layer")
+    };
     let scale = (dn.b as f32) * cdn_in.cdn_gain / num_layers;
-    Ok(loss_sum.expect("at least one DN state").mul_scalar(scale)?)
+    Ok(loss_sum.mul_scalar(scale)?)
 }

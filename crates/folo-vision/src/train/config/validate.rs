@@ -20,6 +20,7 @@ impl TrainConfig {
             self.v2_area_attn,
             self.v2_fdr_cls_ctx,
             self.v2_fdr_edge_sample,
+            self.v2_sparse_refine_iter,
         ]
         .iter()
         .any(Option::is_some)
@@ -71,6 +72,14 @@ impl TrainConfig {
                 && (self.v2_sparse_refine_k == Some(0)
                     || (self.v2_sparse_refine_k.is_none() && !self.transfer))),
             "v2_sparse_refine_layers requires v2_sparse_refine_k in 16..=512"
+        );
+        check!(
+            !(self.v2_sparse_refine_iter == Some(true)
+                && (self.v2_sparse_refine_k == Some(0)
+                    || (self.v2_sparse_refine_k.is_none() && !self.transfer)
+                    || self.v2_sparse_refine_layers.is_some_and(|l| l < 2)
+                    || (self.v2_sparse_refine_layers.is_none() && !self.transfer))),
+            "v2_sparse_refine_iter requires v2_sparse_refine_k in 16..=512 and v2_sparse_refine_layers in 2..=4"
         );
         for (k, v) in [
             ("nbs", self.nbs),
@@ -130,7 +139,7 @@ impl TrainConfig {
         }
         check!(
             self.is_v2() || !self.has_v2_overrides(),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_fdr_edge_sample / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers apply only to folo2-* models"
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_fdr_edge_sample / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers / v2_sparse_refine_iter apply only to folo2-* models"
         );
         check!(
             !(self.v2_fdr_edge_sample == Some(true) && self.v2_fdr_loops == Some(0)),

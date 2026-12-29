@@ -611,12 +611,12 @@ fn collect_state(
 fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
     let leaf = name.rsplit('.').next();
     let is_1d_scale = t.dims().len() == 1
-        && matches!(
-            leaf,
-            Some(
+        && leaf.is_some_and(|l| {
+            matches!(
+                l,
                 "gamma_id" | "alpha_raw" | "step_gamma" | "mix_logits" | "gamma1" | "gamma2" | "ls1" | "ls2"
-            )
-        );
+            ) || l.starts_with("iter_gamma")
+        });
     let is_token_embed = matches!(leaf, Some("pos_embed" | "register_tokens"));
     is_1d_scale || is_token_embed
 }
@@ -627,9 +627,10 @@ pub struct StandardGroups {
     /// Weights that get weight decay.
     pub decay: Vec<(String, Tensor)>,
     /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`), 1-D scale/gate parameters
-    /// (`gamma_id`, `alpha_raw`, `step_gamma`, `mix_logits`, `gamma1`, `gamma2`, `ls1`, `ls2`), ViT
-    /// positional/register embeddings (`pos_embed`, `register_tokens`), `ManifoldHyperConnect`/
-    /// `DynamicRouter` routing biases and gates, and `DiffMultiHeadAttention` `lambda_*` vectors with no weight decay.
+    /// (`gamma_id`, `alpha_raw`, `step_gamma`, `mix_logits`, `gamma1`, `gamma2`, `ls1`, `ls2`,
+    /// `iter_gamma*`), ViT positional/register embeddings (`pos_embed`, `register_tokens`),
+    /// `ManifoldHyperConnect`/`DynamicRouter` routing biases and gates, and `DiffMultiHeadAttention`
+    /// `lambda_*` vectors with no weight decay.
     pub bn: Vec<(String, Tensor)>,
     /// Biases (normalisation β and layer biases).
     pub bias: Vec<(String, Tensor)>,

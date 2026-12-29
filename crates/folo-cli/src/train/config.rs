@@ -150,6 +150,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_spatial_pe": null, "v2_area_attn": null, "v2_aifi_layers": null, "v2_fdr_cls_ctx": null,
             "v2_fdr_edge_sample": null,
             "v2_vit_backbone": null, "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
+            "v2_sparse_refine_iter": null,
             "sparse_aux_gain": 0.0, "sparse_cdn_gain": 0.0,
             "sparse_cdn_groups": folo_vision::model::v2::DEFAULT_SPARSE_CDN_GROUPS,
             "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
@@ -342,6 +343,7 @@ mod tests {
                 "v2_fdr_edge_sample=true".into(),
                 "v2_sparse_refine_k=300".into(),
                 "v2_sparse_refine_layers=2".into(),
+                "v2_sparse_refine_iter=true".into(),
             ],
         )
         .unwrap();
@@ -356,6 +358,7 @@ mod tests {
                 frontier.v2_fdr_edge_sample,
                 frontier.v2_sparse_refine_k,
                 frontier.v2_sparse_refine_layers,
+                frontier.v2_sparse_refine_iter,
             ),
             (
                 Some(true),
@@ -366,18 +369,22 @@ mod tests {
                 Some(true),
                 Some(true),
                 Some(300),
-                Some(2)
+                Some(2),
+                Some(true),
             )
         );
 
         let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();
         assert_eq!(folo_vision::fusion::BoxFusion::from(parsed), folo_vision::fusion::BoxFusion::W2);
 
-        let vit = apply_sets(TrainConfig::for_arch("folo2-l"), &["v2_vit_backbone=dinov2_s".into()]).unwrap();
-        assert_eq!(vit.v2_vit_backbone.as_deref(), Some("dinov2_s"));
-        vit.validate().unwrap();
-        let vit_cleared = apply_sets(vit, &["v2_vit_backbone=null".into()]).unwrap();
-        assert_eq!(vit_cleared.v2_vit_backbone, None);
+        for name in ["dinov2_s", "dinov2_b", "dinov2_b_reg4", "dinov2_l_reg4"] {
+            let vit =
+                apply_sets(TrainConfig::for_arch("folo2-l"), &[format!("v2_vit_backbone={name}")]).unwrap();
+            assert_eq!(vit.v2_vit_backbone.as_deref(), Some(name));
+            vit.validate().unwrap();
+            let vit_cleared = apply_sets(vit, &["v2_vit_backbone=null".into()]).unwrap();
+            assert_eq!(vit_cleared.v2_vit_backbone, None);
+        }
     }
 
     #[test]

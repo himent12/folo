@@ -103,6 +103,7 @@ fn assert_weights_clean_v2(
             fdr_edge_sample: c.fdr_edge_sample.unwrap_or(false),
             sparse_refine_k: c.sparse_refine_k.unwrap_or(0),
             sparse_refine_layers: c.sparse_refine_layers.unwrap_or(0),
+            sparse_refine_iter: c.sparse_refine_iter.unwrap_or(false),
         },
         expected_v2,
         "{}",
