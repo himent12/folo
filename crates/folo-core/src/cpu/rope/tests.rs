@@ -4,6 +4,7 @@ use crate::cpu::poison_uninit;
 use crate::cpu::test_support::{assert_tensor_same, to_f32, with_threads_no_grad};
 use crate::ops::qkv_bwd_composite_for_test;
 use crate::rng::Rng;
+use crate::testing::{GradCheck, grad_check_with};
 
 fn to_f32_any(t: &Tensor) -> Vec<f32> {
     if t.dtype() == DType::F32 {
@@ -901,6 +902,53 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
             let _ = tx.send(());
         });
         rx.recv_timeout(Duration::from_secs(5)).expect("1-worker FIFO deadlock");
+    }
+    Ok(())
+}
+
+#[test]
+fn finite_difference_grad_check_avx2_widths_and_modes() -> Result<()> {
+    let mut rng = Rng::seed(9005);
+    let opts = GradCheck { max_checks: 16, ..GradCheck::default() };
+
+    // Direct finite-difference check on specialized AVX2 `rope2d` widths (`d = 32, 48, 64`).
+    for &d in &[32usize, 48, 64] {
+        let x = Tensor::randn([1, 2, 4, d], 0.0, 1.0, &mut rng);
+        let (ch, sh, cw, sw) = make_tables(2, 2, d / 4, &mut rng);
+        grad_check_with(|xs| xs[0].rope2d(&ch, &sh, &cw, &sw), &[x], &opts)?;
+    }
+
+    // Direct finite-difference checks on specialized AVX2+FMA `qkv_qk_norm_rope2d` widths, flags,
+    // distinct `eps_q`/`eps_k`, `H > 8` head blocking, and `hd > 256` scratch path.
+    for &(h, hd, qk_norm, use_w, use_rope, eps_q, eps_k) in &[
+        (2usize, 32usize, true, true, true, 1e-3f32, 1e-5f32),
+        (2, 32, true, false, true, 1e-4, 1e-6),
+        (2, 32, true, true, false, 1e-5, 1e-3),
+        (2, 32, false, false, true, 1e-6, 1e-6),
+        (2, 32, false, false, false, 1e-6, 1e-6),
+        (2, 48, true, true, true, 1e-4, 1e-5),
+        (2, 64, true, true, true, 1e-3, 1e-5),
+        (10, 64, true, true, true, 1e-5, 1e-4), // H > 8 head-blocking path
+        (1, 260, true, true, true, 1e-4, 1e-5), // hd > 256 pre-allocated scratch path
+    ] {
+        let (b, gh, gw) = (1usize, 2usize, 2usize);
+        let (n, d) = (gh * gw, h * hd);
+        let qkv = Tensor::randn([b, n, 3 * d], 0.0, 1.0, &mut rng);
+        let wq = Tensor::randn([hd], 1.0, 0.25, &mut rng);
+        let wk = Tensor::randn([hd], 1.0, 0.25, &mut rng);
+        let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
+        let [aq, ak, av] = [0, 1, 2].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.5, &mut rng));
+        let r_arg = use_rope.then_some((&ch, &sh, &cw, &sw, gh, gw));
+        let inputs: Vec<Tensor> = if qk_norm && use_w { vec![qkv, wq, wk] } else { vec![qkv] };
+        grad_check_with(
+            |xs| {
+                let (wqr, wkr) = if qk_norm && use_w { (Some(&xs[1]), Some(&xs[2])) } else { (None, None) };
+                let (q, k, v) = xs[0].qkv_qk_norm_rope2d(h, qk_norm, wqr, wkr, eps_q, eps_k, r_arg)?;
+                q.mul(&aq)?.add(&k.mul(&ak)?)?.add(&v.mul(&av)?)
+            },
+            &inputs,
+            &opts,
+        )?;
     }
     Ok(())
 }
