@@ -1,4 +1,4 @@
-// Types of json-scan.mjs, for Studio (web/src/lib/design/themes.ts imports it).
+// Types of json-scan.mjs, for Studio (apps/studio/src/lib/design/themes.ts imports it).
 
 /** The deepest nesting serde_json accepts: 127 arrays and objects, the top-level object counted (128 is refused). */
 export const JSON_MAX_DEPTH: number;

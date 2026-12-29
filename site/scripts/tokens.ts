@@ -1,4 +1,4 @@
-// design/tokens.json -> CSS custom properties (matching Studio's web/src/lib/design/tokens.css).
+// design/tokens.json -> CSS custom properties (matching Studio's apps/studio/src/lib/design/tokens.css).
 import { existsSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { REPO_DIR, readRepoJson } from './config.ts';

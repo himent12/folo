@@ -8,7 +8,7 @@ Bug reports, measurements on other hardware and pull requests are all welcome. T
 
 - `crates/`: the Rust engine (folo-core, folo-gpu, folo-nn, folo-data, folo-vision, folo-world, folo-omni) and the
   services and the `folo` binary on top of it (folo-server, folo-mcp, folo-cli and their helpers), one cargo workspace.
-- `web/`: FOLO Studio, the web app. `apps/desktop/`: FOLO Desktop and its UI framework, a second cargo workspace.
+- `apps/studio/`: FOLO Studio, the web app. `apps/desktop/`: FOLO Desktop and its UI framework, a second cargo workspace.
 - `docs/`: the documentation. `examples/`, `bench/`: worked runs and the benchmark harnesses.
 - `tools/`, `scripts/`, `site/`, `design/`: CI helpers, the build and install scripts, the docs site, the shared
   design tokens.
@@ -42,7 +42,7 @@ cargo build --profile fast -p folo-cli                # fast local CLI/server re
 cargo test --workspace                                # the engine, the server, the CLI
 cargo test -p folo-core                               # fast inner loop: test one crate while iterating
 bash tools/test-tmp.sh cargo test --workspace         # same as CI: fails on leftover top-level folo-* scratch dirs
-(cd web && npm ci && npm run check && npm test)       # FOLO Studio
+(cd apps/studio && npm ci && npm run check && npm test) # FOLO Studio
 (cd apps/desktop && cargo test --workspace)           # FOLO Desktop and folo-ui: their own cargo workspace
 (cd site && npm ci && npm run check && npm run build) # the docs site: every link, anchor, image and full build
 ```
@@ -57,7 +57,7 @@ and build directories isolated.
 
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
 - `bash tools/file-size.sh`: no source file of 1000 lines or more. Split by responsibility, not by line count.
-- For `web/`: `npm run check` and `npm test` (plus `npm run qa` for layout and load-fault checks on the production build).
+- For `apps/studio/`: `npm run check` and `npm test` (plus `npm run qa` for layout and load-fault checks on the production build).
 - For `apps/desktop/`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and
   `cargo test --workspace` in that workspace (pass `--workspace` so `folo-ui` is checked alongside the app).
 - For `crates/folo-wasm/` (or its engine dependencies): install the `wasm32-unknown-unknown` target

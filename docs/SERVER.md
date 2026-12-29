@@ -47,12 +47,12 @@ service, the file under `real/` connects it to `RealStore`.
 `Server::new(store, options)` builds the router (`Server::with_embedded`), from the inside out:
 1. `routes::api()` nested under `/api`, behind the token check (`require_token`) when the server has a token
    (`folo serve --token`);
-2. the web app as the fallback: a built `web/dist`-style folder, or the copy compiled in by the `embed-web` feature;
+2. the web app as the fallback: a built `apps/studio/dist`-style folder, or the copy compiled in by the `embed-web` feature;
    both cache the same way (`web::cache_control`): Vite's content-hashed `assets/` for a year (`public,
    max-age=31536000, immutable`), and `no-cache` (stored, revalidated before every use) for `index.html`, the SPA
    fallback for any other path (an asset name that is no file included), source maps (any case of `.map`) and the
    unhashed files of `public/`, so a new build shows on the next load. The embedded copy assumes `assets/` holds only
-   Vite's hashed output (`web/public` has no `assets/` folder) and revalidates by `ETag`. On the folder, a `200` or
+   Vite's hashed output (`apps/studio/public` has no `assets/` folder) and revalidates by `ETag`. On the folder, a `200` or
    `206` gets the year only for a plain path (its leading `/`s trimmed: ASCII letters, digits, `.`, `_`, `-` and `/`
    only, no empty, `.` or `..` segment, none ending in `.`), so the file sent is the one the path names, also on a
    case-insensitive volume, whose name is Vite's hashed form (`assets/<name>-<8 characters>.<ext>`), while the
@@ -308,7 +308,7 @@ When `Ctrl+C` or `SIGTERM` resolves `shutdown_signal()`:
 ## folo-cli on the server
 - `folo serve` (`crates/folo-cli/src/serve.rs`) opens `RealStore` on the data dir (or `MockStore` with `--mock`) and
   runs `Server`. It serves Studio from `--web-dir` when given, else from the copy compiled into the binary by the
-  `embed-web` feature (release builds, [RELEASE.md](RELEASE.md)), else from `web/dist`.
+  `embed-web` feature (release builds, [RELEASE.md](RELEASE.md)), else from `apps/studio/dist`.
 - `serve_lock.rs` keeps one owner per data dir: `folo serve` (real store) and an embedded `folo mcp` hold an
   exclusive OS lock on `<data dir>/serve.lock`, and a server writes its local address to `serve.json` (wildcard binds
   `0.0.0.0` and `::` become loopback `127.0.0.1` and `[::1]`, and legacy wildcard records are normalized on read;

@@ -1,4 +1,4 @@
-import type { Palette } from '../../web/src/lib/design/tokens.ts';
+import type { Palette } from '../../apps/studio/src/lib/design/tokens.ts';
 
 /** Render the JSON produced by Studio's leaderboard export or folo bench show. */
 export function leaderboard(

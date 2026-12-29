@@ -19,9 +19,9 @@ bash "$check" 1 >/dev/null
 status=0
 bash "$check" 0 >actual 2>err || status=$?
 [[ $status == 1 && $(cat actual) == "      0 empty.rs" ]]
-mkdir -p sub web/framework/vendor
+mkdir -p sub apps/studio/framework/vendor
 printf 'a\0b\nc\nd\ne\nf\ng' >bytes.rs
-printf 'a\nb\nc\nd\ne\n' >web/framework/vendor/ignored.ts
+printf 'a\nb\nc\nd\ne\n' >apps/studio/framework/vendor/ignored.ts
 printf 'a\nb\n' >unchanged.rs
 printf '\n\n\n' >'sub/three blanks.py'
 printf 'a\r\nb\r\nc\r\nd' >-leading-dash.sh

@@ -189,8 +189,8 @@ Build with stable Rust on Linux, Windows or macOS. For Studio, install Node.js a
 ```sh
 git clone https://github.com/himent12/folo
 cd folo
-npm --prefix web ci
-npm --prefix web run build
+npm --prefix apps/studio ci
+npm --prefix apps/studio run build
 cargo install --path crates/folo-cli --features embed-web
 folo doctor
 ```

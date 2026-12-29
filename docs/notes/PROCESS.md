@@ -39,7 +39,7 @@ For complex orchestration, architecture, or kernel work, use Neon with `thought_
 3. Implement with tests. Before pushing, verify every relevant check is green:
    - Rust workspace: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
    - File sizes: `bash tools/file-size.sh`
-   - Studio (`web/`): `npm run check && npm test`
+   - Studio (`apps/studio/`): `npm run check && npm test`
    - Desktop (`apps/desktop/`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
      `cargo test --workspace`
    - Docs / Markdown: `(cd site && npm run check && npm run build)`
@@ -75,7 +75,7 @@ Used in two complementary ways, always as independent subagents that do not sile
   (`reasoningEffort: "high"`, `serviceTier: "default"`)** inspect diffs against `origin/main` read-only and report
   blocking, should-fix, and nit findings with exact `file:line` references and concrete failure scenarios. The
   orchestrator makes the final readiness call.
-- **App play-testing:** Exercise FOLO Studio (`web/`), FOLO Desktop (`apps/desktop/`), `folo` CLI, and `folo mcp` like
+- **App play-testing:** Exercise FOLO Studio (`apps/studio/`), FOLO Desktop (`apps/desktop/`), `folo` CLI, and `folo mcp` like
   a real, demanding user — starting servers, running real and `--mock` flows, testing bad inputs, empty/error states,
   disconnects, keyboard navigation, and cross-app parity. Return concrete, reproducible findings (steps, observed vs
   expected, screenshots/logs, severity) for the implementer to fix with regression tests.
@@ -93,7 +93,7 @@ Use the Gemini 4 Neon target in the roster.
   link, anchor, image, and landing-page section stays valid.
 
 ## UI threads
-For Studio (`web/`) and Desktop (`apps/desktop/`), use captures and play-testing to check the affected workflows.
+For Studio (`apps/studio/`) and Desktop (`apps/desktop/`), use captures and play-testing to check the affected workflows.
 Independent reviewers Gemini 4 Neon (high) and GPT-6.3 Astra (high, standard) score the same rubric from 1 to 10.
 Aim for 9 or better on every line. Use the scores to prioritize concrete issues. The orchestrator decides when
 the work is ready based on the evidence and the requested scope.

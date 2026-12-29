@@ -1,4 +1,4 @@
-//! Embeds built FOLO Studio (`web/dist` or `$FOLO_WEB_DIST`) into `$OUT_DIR/web_files.rs` when `embed-web` is set.
+//! Embeds built FOLO Studio (`apps/studio/dist` or `$FOLO_WEB_DIST`) into `$OUT_DIR/web_files.rs` when `embed-web` is set.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -10,12 +10,13 @@ fn main() {
         return;
     }
     let repo = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo")).join("../..");
-    let dist = std::env::var_os("FOLO_WEB_DIST").map_or_else(|| repo.join("web/dist"), |d| repo.join(d));
+    let dist =
+        std::env::var_os("FOLO_WEB_DIST").map_or_else(|| repo.join("apps/studio/dist"), |d| repo.join(d));
     let dist = std::path::absolute(&dist).expect("absolute path");
     assert!(
         dist.join("index.html").is_file(),
         "the `embed-web` feature needs a built FOLO Studio, but {} has no index.html. Run `npm ci && npm run \
-         build` in web/, or point FOLO_WEB_DIST at a built dist folder.",
+         build` in apps/studio/, or point FOLO_WEB_DIST at a built dist folder.",
         dist.display()
     );
     if !["folo_wasm.js", "folo_wasm_bg.wasm"].iter().all(|f| dist.join("folo-wasm").join(f).is_file()) {

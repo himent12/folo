@@ -8,7 +8,7 @@
 // Options: --conf 0.25   --preset fast|balanced|accurate   --iou <n>   --imgsz <n>
 //          --backends webgpu,cpu,auto   --chrome <chrome executable>
 //          --chrome-args="<extra Chrome flags>"   --headed   --screenshots <dir>
-// playwright-core comes from web/node_modules (`npm ci` in web/) or anywhere Node resolves it.
+// playwright-core comes from apps/studio/node_modules (`npm ci` in apps/studio/) or anywhere Node resolves it.
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -38,7 +38,7 @@ const backends = (args.backends ?? "webgpu,cpu").split(",");
 
 let playwright;
 try {
-  playwright = createRequire(join(root, "web", "package.json"))("playwright-core");
+  playwright = createRequire(join(root, "apps", "studio", "package.json"))("playwright-core");
 } catch {
   playwright = await import("playwright-core");
 }

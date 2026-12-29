@@ -1,11 +1,11 @@
 #!/bin/sh
-# Builds folo-wasm into web/public/folo-wasm/ (docs/WASM.md).
+# Builds folo-wasm into apps/studio/public/folo-wasm/ (docs/WASM.md).
 # Usage: sh scripts/build-wasm.sh [--out DIR] [--dev] [--locked]
 # Needs wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock; honours CARGO_TARGET_DIR.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-out="$root/web/public/folo-wasm"
+out="$root/apps/studio/public/folo-wasm"
 profile=release
 locked=""
 while [ $# -gt 0 ]; do

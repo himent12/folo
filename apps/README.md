@@ -1,8 +1,11 @@
 # apps
 
-Native applications built on the FOLO engine. There is one: [desktop/](desktop/README.md), FOLO Desktop, the
-native front end, written in Rust on its own UI framework, folo-ui ([desktop/ui/](desktop/ui/README.md)). The web
-front end, FOLO Studio, is [web/](../web/README.md); both talk to `folo serve` over [docs/API.md](../docs/API.md).
+Front-end applications built on the FOLO engine, both talking to `folo serve` over [docs/API.md](../docs/API.md):
+
+- [studio/](studio/README.md): **FOLO Studio**, the web app (TypeScript + Vite on fw, its own UI framework in
+  [studio/framework/](studio/framework/README.md)).
+- [desktop/](desktop/README.md): **FOLO Desktop**, the native app, written in Rust on its own UI framework, folo-ui
+  ([desktop/ui/](desktop/ui/README.md)).
 
 `apps/desktop` is its own cargo workspace (the app and folo-ui), excluded from the root workspace
 (`exclude = ["apps/desktop"]` in the root `Cargo.toml`). The app is a slow build and needs neither the server

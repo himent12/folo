@@ -1,9 +1,9 @@
 # One look: what Studio and Desktop share, screen by screen
 
-FOLO Studio (`web/`) and FOLO Desktop (`apps/desktop/`) grew up in separate design rounds. They share `tokens.json`,
+FOLO Studio (`apps/studio/`) and FOLO Desktop (`apps/desktop/`) grew up in separate design rounds. They share `tokens.json`,
 but each made its own choices about layout, charts and status, so the same run looked like two products. This file
 is the one design both apps are built against. For every place where they differed it names the version that won
-and why. `README.md` (this folder) stays the reference for tokens, type and colour; `web/DESIGN_DIRECTION.md` and
+and why. `README.md` (this folder) stays the reference for tokens, type and colour; `apps/studio/DESIGN_DIRECTION.md` and
 `apps/desktop/DIRECTION.md` keep each app's detail and must not contradict this file.
 
 Both apps support labeling and comparisons. Studio also has phone layouts and an in-browser runtime. Desktop

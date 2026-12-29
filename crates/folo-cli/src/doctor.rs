@@ -207,7 +207,7 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
     } else if web_exists {
         "folder exists but has no index.html"
     } else {
-        "not built (run `npm ci && npm run build` in web/)"
+        "not built (run `npm ci && npm run build` in apps/studio/)"
     };
     let studio = match embedded_files {
         Some(n) if web_source == "embedded" => format!("embedded ({n} files); `folo serve` uses it"),
@@ -228,7 +228,7 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
     };
     out.human_lines([
         format!("amp       {amp}"),
-        format!("web/dist  {} — {web}", folo_api::json::path(&web_dir)),
+        format!("web dist  {} — {web}", folo_api::json::path(&web_dir)),
         format!("studio    {studio}"),
         browser,
     ]);

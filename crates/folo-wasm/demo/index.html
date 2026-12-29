@@ -49,7 +49,7 @@
 </main>
 <script type="module">
 // Served from the repository root, the build output of scripts/build-wasm.sh is three levels up.
-import init, { FoloDetector, hasWebGpu, version } from "../../../web/public/folo-wasm/folo_wasm.js";
+import init, { FoloDetector, hasWebGpu, version } from "../../../apps/studio/public/folo-wasm/folo_wasm.js";
 
 const $ = (id) => document.getElementById(id);
 const status = (s) => { $("status").textContent = s; };

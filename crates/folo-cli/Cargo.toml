@@ -12,7 +12,7 @@ authors.workspace = true
 workspace = true
 
 [features]
-# Compile the built FOLO Studio into the binary so `folo serve` works without web/dist (see folo-server's build.rs).
+# Compile the built FOLO Studio into the binary so `folo serve` works without apps/studio/dist (see folo-server's build.rs).
 embed-web = ["folo-server/embed-web"]
 
 [dependencies]

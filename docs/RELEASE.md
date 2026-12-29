@@ -6,14 +6,14 @@ Releases are built by `.github/workflows/release.yml`. Nothing is published auto
 ## Version
 `[workspace.package] version` in the root `Cargo.toml` is the single source of truth. Every workspace crate
 inherits it (`version.workspace = true`), `folo --version` and `folo-desktop --version` print it, and
-`crates/folo-cli/tests/version.rs` fails when `web/package.json`, `site/package.json`, their lock files or
+`crates/folo-cli/tests/version.rs` fails when `apps/studio/package.json`, `site/package.json`, their lock files or
 `apps/desktop/Cargo.toml` (its own cargo workspace, so it cannot inherit) disagree. The release workflow refuses a tag that is not `v<version>`; a version
 with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
 
 ## Cutting a release
 1. **Bump the version** on a branch (`release/v0.2.0`):
    - `Cargo.toml`: `[workspace.package] version = "0.2.0"`
-   - `web/package.json` and `site/package.json`: `"version": "0.2.0"`, then `npm install` in `web/` and in `site/`
+   - `apps/studio/package.json` and `site/package.json`: `"version": "0.2.0"`, then `npm install` in `apps/studio/` and in `site/`
      to refresh their `package-lock.json`
    - `apps/desktop/Cargo.toml`: `[package] version = "0.2.0"`
    - refresh both lock files, which the release builds use with `--locked`: `cargo check --workspace` at the root
@@ -91,7 +91,7 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | job | runner | output |
 |---|---|---|
 | `plan` | Linux | the version, the tag check (tag builds, and dispatches with `tag`) and the build matrix |
-| `web` | Linux | `web/dist`: folo-wasm first (`scripts/build-wasm.sh` with SIMD128, wasm-bindgen-cli at the `Cargo.lock` version, binaryen's `wasm-opt` pinned by version and checksum), then `npm ci && npm run build`; fails unless `dist/folo-wasm/` has the module. Shared with every CLI build. Also `folo-wasm.tar.gz`: a `folo-wasm/` folder with the ES module, the `.wasm`, the TypeScript declarations, docs/WASM.md as `README.md` and the licenses |
+| `web` | Linux | `apps/studio/dist`: folo-wasm first (`scripts/build-wasm.sh` with SIMD128, wasm-bindgen-cli at the `Cargo.lock` version, binaryen's `wasm-opt` pinned by version and checksum), then `npm ci && npm run build`; fails unless `dist/folo-wasm/` has the module. Shared with every CLI build. Also `folo-wasm.tar.gz`: a `folo-wasm/` folder with the ES module, the `.wasm`, the TypeScript declarations, docs/WASM.md as `README.md` and the licenses |
 | `cli` | Windows, Linux (built in an `ubuntu:22.04` container), macOS (hosted `macos-latest`) | `folo-<target>.zip` (Windows) / `.tar.gz`: a `folo-<target>/` folder with the binary (built with `--features embed-web`), `README.md` and the licenses |
 | `desktop` | Windows | `folo-desktop-x86_64-pc-windows-msvc.zip` with `folo-desktop.exe`, built with `--profile dist` (thin LTO, one codegen unit; apps/desktop's plain `release` profile is the faster-building development one) |
 | `release` | Linux | adds `install.sh` and `install.ps1` from `scripts/`, checks every `.sha256`, writes `SHA256SUMS`, uploads everything as the `release-<version>` artifact, creates or refreshes the draft release (tags, and dispatches with `tag` and `draft`) or previews it (dispatches with `tag` only) |
@@ -169,8 +169,8 @@ binaries. The fix is one flag on the newest FOLO release: `gh release edit v0.2.
 
 ## Building a release binary locally
 ```sh
-sh scripts/build-wasm.sh --locked        # web/public/folo-wasm (or: powershell -File scripts\build-wasm.ps1 -Locked)
-(cd web && npm ci && npm run build)      # web/dist, with folo-wasm/ copied in
+sh scripts/build-wasm.sh --locked              # apps/studio/public/folo-wasm (or: powershell -File scripts\build-wasm.ps1 -Locked)
+(cd apps/studio && npm ci && npm run build)    # apps/studio/dist, with folo-wasm/ copied in
 cargo build --release --locked -p folo-cli --features embed-web
 ```
 Without the first step the binary still builds (cargo prints a warning) but its Playground can only run models on
@@ -186,12 +186,12 @@ On a release binary (from a dry run's artifact, a draft's assets or a local buil
 folo --version && folo doctor              # "browser   folo-wasm in the embedded Studio; ..."
 folo-desktop --version
 ```
-The in-browser Playground end to end: `web/scripts/release-smoke.mjs` starts the binary's `folo serve` on a
+The in-browser Playground end to end: `apps/studio/scripts/release-smoke.mjs` starts the binary's `folo serve` on a
 throwaway data dir with a synthetic dataset and a model, opens the embedded Studio's Playground in headless Chrome
-(`playwright-core` from `web/node_modules`, so `npm ci` in `web/` first) and detects a sample image on the server,
+(`playwright-core` from `apps/studio/node_modules`, so `npm ci` in `apps/studio/` first) and detects a sample image on the server,
 then in the browser on WebGPU and on the CPU:
 ```sh
-node web/scripts/release-smoke.mjs --folo ./folo-x86_64-pc-windows-msvc/folo.exe --weights path/to/model.folo
+node apps/studio/scripts/release-smoke.mjs --folo ./folo-x86_64-pc-windows-msvc/folo.exe --weights path/to/model.folo
 ```
 Any `.folo` weights or checkpoint works (a run's `weights/best.folo`). It exits non-zero on a page error, a failed
 request or a backend that does not produce detections.

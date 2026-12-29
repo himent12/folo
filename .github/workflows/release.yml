@@ -124,7 +124,7 @@ jobs:
           echo "FOLO $version ($EVENT, tag: ${TAG:-none}, draft: $DRAFT, macOS: $MACOS, Linux: $linux, Windows: $windows)" >> "$GITHUB_STEP_SUMMARY"
 
   # FOLO Studio with folo-wasm (docs/WASM.md) in it, so the embedded Playground can run models in the browser:
-  # scripts/build-wasm.sh writes web/public/folo-wasm/ (SIMD128, wasm-opt -O3) and `vite build` copies it to dist/.
+  # scripts/build-wasm.sh writes apps/studio/public/folo-wasm/ (SIMD128, wasm-opt -O3) and `vite build` copies it to dist/.
   web:
     runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
     timeout-minutes: 45
@@ -169,25 +169,25 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: web/package-lock.json
-      - working-directory: web
+          cache-dependency-path: apps/studio/package-lock.json
+      - working-directory: apps/studio
         run: npm ci && npm run build
-      - name: check web/dist
+      - name: check apps/studio/dist
         run: |
           set -euo pipefail
-          test -f web/dist/index.html
-          test -f web/dist/folo-wasm/folo_wasm.js
-          test -f web/dist/folo-wasm/folo_wasm_bg.wasm
+          test -f apps/studio/dist/index.html
+          test -f apps/studio/dist/folo-wasm/folo_wasm.js
+          test -f apps/studio/dist/folo-wasm/folo_wasm_bg.wasm
           # Exactly the module built above (vite copies public/ as is).
-          cmp web/public/folo-wasm/folo_wasm_bg.wasm web/dist/folo-wasm/folo_wasm_bg.wasm
-          wc -c web/dist/folo-wasm/* | tee -a "$GITHUB_STEP_SUMMARY"
+          cmp apps/studio/public/folo-wasm/folo_wasm_bg.wasm apps/studio/dist/folo-wasm/folo_wasm_bg.wasm
+          wc -c apps/studio/dist/folo-wasm/* | tee -a "$GITHUB_STEP_SUMMARY"
       # The browser module on its own (docs/WASM.md), for pages other than Studio: folo-wasm/ with the ES module,
       # the .wasm, the TypeScript declarations, docs/WASM.md as its README and the licenses.
       - name: package folo-wasm
         run: |
           set -euo pipefail
           mkdir -p pkg/folo-wasm wasm-dist
-          cp web/public/folo-wasm/* pkg/folo-wasm/
+          cp apps/studio/public/folo-wasm/* pkg/folo-wasm/
           cp docs/WASM.md pkg/folo-wasm/README.md
           cp LICENSE-MIT LICENSE-APACHE pkg/folo-wasm/
           tar -C pkg -czf wasm-dist/folo-wasm.tar.gz folo-wasm
@@ -199,7 +199,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
-          path: web/dist
+          path: apps/studio/dist
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
@@ -231,7 +231,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: web-dist
-          path: web/dist
+          path: apps/studio/dist
       # A fresh target dir (see the web job) and a throwaway FOLO_HOME, so the smoke test never reads the runner
       # account's own ~/.folo (the self-hosted Windows runner is the developer account, docs/CI.md).
       - name: fresh target and data dirs
@@ -294,7 +294,7 @@ jobs:
           "$exe" doctor --json > doctor.json
           grep -q '"web_source":"embedded"' doctor.json || { cat doctor.json; exit 1; }
           grep -q '"web_folo_wasm":true' doctor.json || { echo "no folo-wasm in the embedded Studio"; cat doctor.json; exit 1; }
-          # Without --web-dir the embedded Studio wins over the web/dist checked out here.
+          # Without --web-dir the embedded Studio wins over the apps/studio/dist checked out here.
           "$exe" serve --mock --port 0 --json > serve.log &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
