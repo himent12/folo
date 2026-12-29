@@ -99,7 +99,12 @@ fn extreme_jitter_keeps_weights_and_both_vfm_grids_aligned() {
     let grid = (0..8).flat_map(|y| (0..8).flat_map(move |x| [16, 2 * x + 1, 2 * y + 1])).collect();
     crate::test_util::write_vfm_bank(dir.path(), 8, 8, 3, &[("img.png", 1.0, grid)]);
     let store = VfmStore::open(dir.path()).unwrap();
-    let ctx = VfmContext { store: &store, lookup: &|_| store.lookup_name("img.png"), want_p4: true };
+    let ctx = VfmContext {
+        store: &store,
+        lookup: &|_| store.lookup_name("img.png"),
+        want_p4: true,
+        want_p3: false,
+    };
     let sample = Sample {
         image: Image::new(256, 256, [200; 3]),
         boxes: vec![
