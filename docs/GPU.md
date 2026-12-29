@@ -17,11 +17,16 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
 
 ## Device: `GpuContext`
 
-- **Adapter selection.** All adapters on Vulkan, Metal, DX12 and WebGPU are enumerated and ranked: discrete >
-  integrated > virtual > CPU (reversed for `PowerPreference::LowPower`), then by backend, Vulkan/Metal first and
-  DX12 second. On the RTX 4080 SUPER, Vulkan SGEMM is ~20% faster than DX12 with FXC: 31 vs 25 TFLOPS at 4096,
+- **Adapter selection.** FOLO ranks adapters by type (discrete > integrated > virtual > other > CPU), then
+  prefers Vulkan, Metal or WebGPU over DX12. `PowerPreference::LowPower` swaps discrete and integrated.
+  On Windows, default selection checks Vulkan first. If it finds a discrete GPU, no DX12 adapter can outrank
+  it, so FOLO avoids creating D3D12 devices just to query their capabilities. Otherwise it checks the remaining
+  backends on the same instance. Explicit adapter or backend settings and non-default power preferences keep
+  the full search over the requested backends. `folo doctor` still lists every visible adapter in the same order.
+  On the RTX 4080 SUPER, Vulkan SGEMM is ~20% faster than DX12 with FXC: 31 vs 25 TFLOPS at 4096,
   and DX12 also lacks `shader-f16`.
-  - `FOLO_GPU_ADAPTER=<index | name substring>` picks an adapter (`FOLO_GPU_ADAPTER=1`, `FOLO_GPU_ADAPTER=4080`).
+  - `FOLO_GPU_ADAPTER=<index | name substring>` picks an adapter. A number selects an index
+    (`FOLO_GPU_ADAPTER=1`). Text matches part of the name, ignoring ASCII case (`FOLO_GPU_ADAPTER=RTX`).
   - `FOLO_GPU_BACKEND=vulkan,dx12,metal,webgpu` restricts the backends.
   - [`FOLO_GPU_LOW_MEMORY=1`](#lower-gpu-memory-use) asks wgpu to favor lower memory use.
   - `FOLO_GPU_NO_F16=1` turns the f16 kernels off even when the adapter supports them.
