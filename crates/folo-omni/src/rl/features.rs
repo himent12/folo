@@ -443,9 +443,9 @@ fn validate_memory_for_model(
     match (want_ch > 0, memory) {
         (false, None) => Ok(()),
         (true, Some(mem)) => {
-            let (bm, cm, _, _) = dims4_labeled(mem, "memory", caller)?;
+            let (bm, cm, hm, wm) = dims4_labeled(mem, "memory", caller)?;
             ensure_omni!(
-                bm == expected_b && cm == want_ch,
+                bm == expected_b && cm == want_ch && hm > 0 && wm > 0,
                 "{caller}: memory shape {:?} incompatible with batch {expected_b} and memory_channels {want_ch}",
                 mem.dims()
             );
@@ -492,8 +492,67 @@ fn extract_from_context_and_mem(
         !omni.config().pixel_perception,
         "folo_omni::rl: extracting RL features directly from latent rollout context is unsupported when pixel_perception=true; pass a precomputed OmniPerceptionContext via extract_rl_features_from_ctx_mode"
     );
-    let ctx = omni.extract_perception_context_with_prev_n3(context, prev_n3)?;
-    extract_rl_features_from_ctx_mode(&ctx, memory, mode)
+    let (c_in, l) = (omni.config().perception_in_channels(), omni.config().context_len);
+    let expected_cc = c_in * l;
+    let (b, cc, h, w) = expect_dims!(
+        context,
+        dims4,
+        "FoloOmniModel::extract_perception_context: expected [B, {expected_cc}, H, W]"
+    )?;
+    ensure_omni!(
+        cc == expected_cc,
+        "FoloOmniModel::extract_perception_context: context has {cc} channels, expected {expected_cc}"
+    );
+    ensure_omni!(
+        h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
+        "FoloOmniModel::extract_perception_context: spatial size {h}x{w} must be >= 32 and divisible by 32"
+    );
+
+    let ctx_cast = match_dtype(context, omni.weight_dtype())?;
+    let c_last = if l >= 2 { ctx_cast.narrow(1, c_in * (l - 1), c_in)? } else { ctx_cast.clone() };
+
+    if mode == OmniRlFeatureMode::ObjectRelations {
+        // ObjectRelations depends solely on current-frame multi-scale class saliency maps; skip
+        // c_prev encoding, delta_n3, scene_vec, and memory completely.
+        let pyr = omni.encoder.forward_neck_inputs_opt(&c_last, false)?;
+        let (neck_last, _) = omni.neck.forward_into_inputs_opt(pyr, false)?;
+        let s3 = policy_class_map(omni, &neck_last, None, mode)?;
+        return object_relations(&s3, neck_last.n3.dtype());
+    }
+
+    let eff_prev_n3 = prev_n3.filter(|_| l >= 2);
+    let (neck_last, delta_n3) = if l >= 2 && eff_prev_n3.is_none() {
+        let c_prev = ctx_cast.narrow(1, c_in * (l - 2), c_in)?;
+        let pyr_pair = {
+            let pair = Tensor::cat(&[c_prev, c_last], 0)?;
+            omni.encoder.forward_neck_inputs_opt(&pair, false)?
+        };
+        let (neck_last, n3_prev, _) =
+            omni.neck.forward_pair_into_inputs_last_with_prev_n3_opt(pyr_pair, b, false)?;
+        let delta_n3 = neck_last.n3.sub(&n3_prev)?;
+        (neck_last, delta_n3)
+    } else {
+        let pyr = omni.encoder.forward_neck_inputs_opt(&c_last, false)?;
+        let (neck_last, _) = omni.neck.forward_into_inputs_opt(pyr, false)?;
+        let delta_n3 = match eff_prev_n3 {
+            Some(n3_prev) => {
+                let n3_prev_c = match_dtype(n3_prev, neck_last.n3.dtype())?;
+                ensure_omni!(
+                    n3_prev_c.dims() == neck_last.n3.dims(),
+                    "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
+                    n3_prev_c.dims(),
+                    neck_last.n3.dims()
+                );
+                neck_last.n3.sub(&n3_prev_c)?
+            }
+            None => Tensor::zeros_with(neck_last.n3.dims(), neck_last.n3.dtype(), neck_last.n3.device())?,
+        };
+        (neck_last, delta_n3)
+    };
+
+    // LegacyPool and GeoSpatial consume only P3 saliency (s3); skip P4/P5 classification branches.
+    let s3 = omni.detect_head.forward_p3_cls_map(&neck_last.n3)?.sigmoid()?;
+    pool_rl_features(&neck_last.n3, &s3, &delta_n3, &neck_last.n5, memory, mode)
 }
 
 /// Extract `[1, feature_dim]` legacy (`LegacyPool`) RL state features from [`OmniRolloutState`].
@@ -532,6 +591,9 @@ fn extract_batched_mapped(
     mut map: impl FnMut(&Tensor) -> Result<Tensor>,
 ) -> Result<OmniRlFeatures> {
     let ctx_in = map(&state.context)?;
+    if mode == OmniRlFeatureMode::ObjectRelations {
+        return extract_from_context_and_mem(omni, &ctx_in, None, None, mode);
+    }
     let mem_in = state.memory.as_ref().map(&mut map).transpose()?;
     let prev_n3_in = reusable_prev_n3(omni, &state.context, &state.prev_n3, state.prev_n3_tag)
         .map(&mut map)
@@ -591,12 +653,15 @@ pub(crate) fn extract_rl_features_from_states(
         return extract_rl_features_from_state_mode(omni, states[0], mode);
     }
     let (mut ctxs, mut mems, mut prevs) = (Vec::new(), Vec::new(), Vec::new());
-    let mut all_prev_valid = omni.config().context_len >= 2;
+    let need_temporal = mode != OmniRlFeatureMode::ObjectRelations;
+    let mut all_prev_valid = need_temporal && omni.config().context_len >= 2;
     for st in states {
         let (b, _, _, _) = dims4_labeled(&st.context, "context", CALLER)?;
         validate_memory_for_model(omni, st.memory.as_ref(), b, CALLER)?;
         ctxs.push(st.context.clone());
-        mems.extend(st.memory.iter().cloned());
+        if need_temporal {
+            mems.extend(st.memory.iter().cloned());
+        }
         if all_prev_valid {
             match reusable_prev_n3(omni, &st.context, &st.prev_n3, st.prev_n3_tag) {
                 Some(p) => prevs.push(p.clone()),
@@ -649,13 +714,23 @@ pub fn extract_rl_features_from_future_mode(
     validate_memory_for_model(omni, memory, b, CALLER)?;
 
     let s3 = if mode == OmniRlFeatureMode::ObjectRelations {
+        if omni.config().context_len >= 2
+            && let Some(p) = prev_n3
+        {
+            ensure_omni!(
+                p.dims() == [b, cn3, h3, w3],
+                "{CALLER}: prev_n3 shape {:?} != f3 shape [{b}, {cn3}, {h3}, {w3}]",
+                p.dims()
+            );
+        }
         let neck = OmniNeckFeatures {
             n2: None,
             n3: f3.clone(),
             n4: match_dtype(&future.f4, omni.weight_dtype())?,
             n5: f5.clone(),
         };
-        policy_class_map(omni, &neck, None, mode)?
+        let s3 = policy_class_map(omni, &neck, None, mode)?;
+        return object_relations(&s3, f3.dtype());
     } else {
         omni.detect_head.forward_p3_cls_map(&f3)?.sigmoid()?
     };

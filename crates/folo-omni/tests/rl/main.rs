@@ -4,6 +4,7 @@
 #[path = "../common/mod.rs"]
 pub mod common;
 
+mod collect_and_features_parity;
 mod imagination_and_mpc;
 mod model_and_grad;
 mod offline;

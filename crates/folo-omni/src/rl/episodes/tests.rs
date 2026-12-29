@@ -165,3 +165,129 @@ fn prioritized_sampling_exact_global_proportion_and_mode_guard() {
             .is_err()
     );
 }
+
+#[test]
+fn pixel_identity_lut_matches_codec_encode_bit_for_bit() {
+    let mut rgb = Vec::with_capacity(256 * 3);
+    for v in 0..=255u8 {
+        rgb.extend_from_slice(&[v, 255 - v, v.wrapping_mul(37)]);
+    }
+    let mut fast = vec![0.0f32; 256 * 3];
+    pack_rgb_neg_one(&rgb, 16, 16, &mut fast);
+    let mut zero_one = vec![0.0f32; 256 * 3];
+    let lut01 = &crate::engine::helpers::U8_TO_ZERO_ONE_LUT;
+    let (r, rest) = zero_one.split_at_mut(256);
+    let (g, b) = rest.split_at_mut(256);
+    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        r[idx] = lut01[px[0] as usize];
+        g[idx] = lut01[px[1] as usize];
+        b[idx] = lut01[px[2] as usize];
+    }
+    let reference = folo_world::PIXEL_IDENTITY_CODEC
+        .encode(&Tensor::from_vec(zero_one, [1, 3, 16, 16]).unwrap())
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
+    assert_eq!(fast.len(), reference.len());
+    for (i, (a, b)) in fast.iter().zip(&reference).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "pixel mismatch at index {i}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn collect_env_episodes_cached_episode_matches_build_cached_episode_bit_for_bit() {
+    use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniRlTrainer};
+    use crate::{OmniModelConfig, OmniScale};
+    use folo_api::OmniPlanObjective;
+    use folo_data::world::{EnvConfig, create_env};
+
+    for (mode, use_o2o, use_p2, need_dets, ctx_len, mem_ch) in [
+        (OmniRlFeatureMode::LegacyPool, false, false, false, 4, 4),
+        (OmniRlFeatureMode::GeoSpatial, false, false, true, 4, 4),
+        (OmniRlFeatureMode::GeoSpatial, true, true, true, 3, 0),
+        (OmniRlFeatureMode::ObjectRelations, false, false, true, 4, 4),
+        (OmniRlFeatureMode::ObjectRelations, true, false, false, 1, 0),
+    ] {
+        let mut rng = Rng::seed(7001 + ctx_len as u64);
+        let mcfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [32, 32],
+            4,
+            ctx_len,
+            WorldActionConfig::Discrete { num_actions: 9 },
+        )
+        .with_class_names(vec!["player".into(), "star".into(), "bouncer".into(), "wall".into()])
+        .with_memory_channels(mem_ch)
+        .with_o2o_head(use_o2o)
+        .with_p2_head(use_p2);
+        mcfg.validate().unwrap();
+        let mut model = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
+        if use_o2o {
+            model.set_head_mode(HeadMode::O2o).unwrap();
+        }
+        let ac_cfg = OmniActorCriticConfig::for_model_mode(&mcfg, mode)
+            .with_hidden_dim(16)
+            .with_num_layers(1)
+            .with_num_critics(1);
+        let ac = OmniActorCritic::new(ac_cfg, &mut rng).unwrap();
+        let mut objectives = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+        if need_dets {
+            objectives.push(OmniPlanObjective::KeepVisible { class_name: "star".into(), bonus: 0.75 });
+        }
+        let mut tcfg = OmniRlTrainConfig::default()
+            .with_batch_size(2)
+            .with_imagination_horizon(1)
+            .with_offline_critic_weight(0.5)
+            .with_objectives(objectives)
+            .with_seed(808);
+        tcfg.nms.conf = 0.0;
+
+        let mut env = create_env(
+            "arena",
+            EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 10, continuous: Some(false) },
+        )
+        .unwrap();
+        let seed_ep = OmniRlEpisode {
+            num_frames: 2,
+            frame_shape: [3, 32, 32],
+            frames: vec![0.0; 2 * 3 * 32 * 32],
+            actions_discrete: vec![0],
+            actions_continuous: Vec::new(),
+            rewards: Some(vec![0.0]),
+            dones: vec![DoneFlag::Running],
+        };
+        let mut tr =
+            OmniRlTrainer::from_episodes(model, ac, env.action_space(), tcfg, vec![seed_ep]).unwrap();
+        let rep = tr.collect_env_episodes(env.as_mut(), 2, 5, true, None).unwrap();
+        assert_eq!(rep.episodes_collected, 2);
+        assert_eq!(tr.episodes.len(), 3);
+
+        for ep_idx in 1..3 {
+            let collected = &tr.episodes[ep_idx];
+            let rebuilt = build_cached_episode(
+                tr.world_model(),
+                collected.episode.clone(),
+                collected.feature_dim,
+                collected.feature_mode,
+                &tr.scorer,
+                &tr.cfg,
+                collected.priority,
+            )
+            .unwrap();
+            assert_eq!(collected.features.len(), rebuilt.features.len(), "mode={mode:?} ep={ep_idx}");
+            for (j, (a, b)) in collected.features.iter().zip(&rebuilt.features).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "feature bit mismatch mode={mode:?} o2o={use_o2o} p2={use_p2} dets={need_dets} ep={ep_idx} idx={j}: {a} vs {b}"
+                );
+            }
+            assert_eq!(
+                collected.scored_rewards.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+                rebuilt.scored_rewards.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+                "scored_rewards bit mismatch mode={mode:?} o2o={use_o2o} p2={use_p2} dets={need_dets}"
+            );
+            assert_eq!(collected.transition_priorities, rebuilt.transition_priorities);
+        }
+    }
+}
