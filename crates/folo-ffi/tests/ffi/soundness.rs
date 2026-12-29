@@ -47,6 +47,84 @@ fn abi_version_library_version_and_devices_json() {
 }
 
 #[test]
+fn batch_files_validate_up_front_then_report_the_first_error_without_output() {
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(check_batch_errors);
+}
+
+fn check_batch_errors() {
+    let dir = TestDir::new("ffi-batch-errors");
+    let weights = dir.join("tiny.folo");
+    save_tiny_v1(&weights, vec!["object".into()], 64, false);
+    let det = crate::load(&weights, cr#"{"device":"cpu"}"#);
+    let missing = dir.join("missing.png");
+    let bad = dir.join("first.png");
+    let later = dir.join("later.png");
+    let mut png =
+        folo_data::encode(&folo_data::Image::new(32, 32, [7; 3]), folo_data::ImageFormat::Png).unwrap();
+    // Corrupt IDAT, leaving dimensions intact so both files reach the parallel decoder.
+    let data = png.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+    png[data] ^= 0xff;
+    std::fs::write(&bad, &png).unwrap();
+    std::fs::write(&later, &png).unwrap();
+    let (a, b, m) = (path_cstr(&bad), path_cstr(&later), path_cstr(&missing));
+    let check = |paths: [&CStr; 3], opts: &CStr, status: FoloStatus| {
+        let ptrs = paths.map(CStr::as_ptr);
+        let mut out = ptr::dangling_mut();
+        let rc = unsafe {
+            folo_detector_predict_batch_files(
+                det.as_ptr(),
+                ptrs.as_ptr(),
+                ptrs.len(),
+                opts.as_ptr(),
+                &mut out,
+            )
+        };
+        assert!(out.is_null());
+        assert_eq!(rc, status.code());
+        last_err().0.unwrap()
+    };
+    let invalid = cr#"{"nms_sigma":0.2}"#;
+    assert!(check([&m, &a, c""], invalid, FoloStatus::InvalidConfig).contains("image_paths entry"));
+    assert!(check([&m, &a, &b], invalid, FoloStatus::InvalidConfig).contains("nms_sigma"));
+    for (paths, path, status) in [
+        ([&*a, &*b, &*a], &bad, FoloStatus::InvalidImage),
+        ([&*b, &*a, &*m], &later, FoloStatus::InvalidImage),
+        ([&*m, &*a, &*b], &missing, FoloStatus::Io),
+    ] {
+        assert_eq!(check(paths, c"{}", status), folo_data::read_image(path).unwrap_err().to_string());
+    }
+    // Metadata succeeds but opening the regular file for reading fails.
+    #[cfg(any(unix, windows))]
+    let check_unreadable = || {
+        assert_eq!(
+            check([&a, &b, &m], c"{}", FoloStatus::InvalidImage),
+            folo_data::read_image(&bad).unwrap_err().to_string()
+        );
+        assert_eq!(
+            check([&b, &a, &m], c"{}", FoloStatus::Io),
+            folo_data::read_image(&later).unwrap_err().to_string()
+        );
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _locked = std::fs::File::options().read(true).share_mode(0).open(&later).unwrap();
+        check_unreadable();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = later.metadata().unwrap().permissions();
+        std::fs::set_permissions(&later, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged test runners can still read files with mode 000.
+        if std::fs::File::open(&later).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+            check_unreadable();
+        }
+        std::fs::set_permissions(&later, original).unwrap();
+    }
+}
+
+#[test]
 fn null_pointers_invalid_utf8_and_invalid_handles() {
     let dir = TestDir::new("ffi-soundness-nulls");
     let model_path = dir.join("tiny.folo");

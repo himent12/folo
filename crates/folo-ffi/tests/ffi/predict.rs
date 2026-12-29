@@ -93,6 +93,43 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
 }
 
 #[test]
+fn filename_batch_keeps_order_across_decode_groups_and_matches_serial_pixels() {
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(check_filename_batch_order);
+}
+
+fn check_filename_batch_order() {
+    let dir = TestDir::new("ffi-batch-files");
+    let weights = dir.join("tiny.folo");
+    save_tiny_v1(&weights, vec!["object".into()], 64, false);
+    let det = load(&weights, cr#"{"device":"cpu"}"#);
+    let opts = cr#"{"preset":"fast","conf":0.01,"max_det":8,"rect":false}"#;
+    let paths: Vec<_> = (0..9)
+        .map(|i| {
+            let path = dir.join(format!("{i}.data"));
+            let format = if i % 2 == 0 { ImageFormat::Jpeg(90) } else { ImageFormat::Png };
+            write_image(&synthetic_rgb_image(64 + i, 72 - i), &path, format).unwrap();
+            path
+        })
+        .collect();
+    let imgs: Vec<_> = paths.iter().map(|p| folo_data::read_image(p).unwrap()).collect();
+    let ov = PresetOverrides { conf: Some(0.01), max_det: Some(8), rect: Some(false), ..Default::default() };
+    let expected = rust_predictor(&weights, InferencePreset::Fast, &ov, false).predict_batch(&imgs).unwrap();
+    let names: Vec<_> = paths.iter().map(|p| path_cstr(p)).collect();
+    let ptrs: Vec<_> = names.iter().map(|p| p.as_ptr()).collect();
+    let batch = predict_batch_files(det.as_ptr(), &ptrs, opts);
+    let b = batch.get();
+    assert_eq!(b.count, paths.len());
+    let items = unsafe { std::slice::from_raw_parts(b.items, b.count) };
+    let json = borrow_json(b.json);
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(assert_pred_matches_rust(item, &expected[i]), json["results"][i]);
+        let t = item.timing;
+        assert_eq!(t.total_ms, t.preprocess_ms + t.inference_ms + t.postprocess_ms);
+    }
+    assert_eq!(predict_batch_files(det.as_ptr(), &[], opts).get().count, 0);
+}
+
+#[test]
 fn per_call_overrides_do_not_leak_and_profile_reports_presets() {
     let dir = TestDir::new("ffi-profile-and-no-leak");
     let weights = dir.join("tiny.folo");

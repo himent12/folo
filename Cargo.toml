@@ -29,6 +29,7 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 crossbeam-channel = "0.5"
 half = { version = "2", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp"] }
+libc = "0.2"
 memmap2 = "0.9"
 rayon = "1.11"
 serde = { version = "1", features = ["derive"] }

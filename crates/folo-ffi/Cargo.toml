@@ -23,8 +23,16 @@ folo-data.workspace = true
 folo-gpu.workspace = true
 folo-nn.workspace = true
 folo-vision.workspace = true
+image.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 folo-test-support.workspace = true

@@ -1,16 +1,18 @@
 //! Detector handle registry, `.folo` loading, single/batch prediction, and hardware preset profiling.
 
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use folo_api::{EffectiveInference, ImageSize, InferenceProfileReport, ScoredBox};
 use folo_core::Device;
-use folo_data::Image;
+use folo_data::{DataError, Image};
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant::Calibration;
 use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predictor, resolve_all_presets};
 use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
@@ -283,6 +285,191 @@ pub(crate) fn predict_batch_owned(
     })
 }
 
+// Bound extra work even on hosts with large Rayon pools. The predictor still needs the full RGB batch.
+const DECODE_GROUP: usize = 8;
+const MAX_ENCODED: u64 = 1 << 20;
+const MAX_PIXELS: u64 = 1 << 20;
+
+fn decode_file_bytes(path: &Path, bytes: &[u8]) -> folo_data::Result<Image> {
+    folo_data::decode(bytes).map_err(|err| match err {
+        DataError::Image { message, .. } => DataError::Image { path: path.into(), message },
+        other => other,
+    })
+}
+
+// Probe the exact bytes we decode. Limit header allocations (including PNG metadata) and long,
+// thin images as well as RGB output. Any probe failure just selects the ordinary serial decoder.
+fn small_image(bytes: &[u8]) -> bool {
+    let Ok(format @ (image::ImageFormat::Jpeg | image::ImageFormat::Png)) = image::guess_format(bytes) else {
+        return false;
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(8 << 20);
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    reader.into_dimensions().is_ok_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PIXELS)
+}
+
+fn decode_group(group: &mut Vec<(&Path, Vec<u8>)>, images: &mut Vec<Image>) -> folo_data::Result<()> {
+    if group.len() < 2 {
+        if let Some((path, bytes)) = group.pop() {
+            images.push(decode_file_bytes(path, &bytes)?);
+        }
+        return Ok(());
+    }
+    // Indexed collection keeps even a codec panic in input order so it cannot mask an earlier error.
+    let results: Vec<_> = group
+        .par_iter()
+        .map(|(path, bytes)| {
+            std::panic::catch_unwind(|| {
+                small_image(bytes).then(|| folo_data::par::serial(|| decode_file_bytes(path, bytes)))
+            })
+        })
+        .collect();
+    for ((path, bytes), result) in group.drain(..).zip(results) {
+        let decoded = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        images.push(decoded.unwrap_or_else(|| decode_file_bytes(path, &bytes))?);
+    }
+    Ok(())
+}
+
+// Read in caller order. Do not stat ahead of a guard or open a special file until earlier decodes
+// have succeeded. Metadata is only a hint, so bound the read even if the file grows.
+fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    if folo_data::guard::installed() {
+        return Ok(None);
+    }
+    // Windows device and UNC namespaces can address named pipes. Even metadata may open a handle.
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    {
+        return Ok(None);
+    }
+    let Ok(meta) = path.symlink_metadata() else { return Ok(None) };
+    if !meta.is_file() || !(1..=MAX_ENCODED).contains(&meta.len()) {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    if is_reparse_point(&meta) {
+        return Ok(None);
+    }
+    match read_regular(path, meta.len()) {
+        // A nonblocking read can report WouldBlock. Retry in order.
+        Err(err) if cfg!(unix) && err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        result => result,
+    }
+}
+
+// Even an O_NONBLOCK read-only open can take a waiting FIFO writer. Pin the directory entry
+// without opening it for I/O, then open only the pinned regular file, never the path a second time.
+#[cfg(target_os = "linux")]
+fn open_regular(path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    };
+
+    let pin =
+        std::fs::File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path).ok()?;
+    let pinned = pin.metadata().ok()?;
+    if !pinned.is_file() || folo_data::guard::installed() {
+        return None;
+    }
+    // The caller may have a private descriptor table. If thread-self is unavailable, retry in order.
+    let fd = format!("/proc/thread-self/fd/{}", pin.as_raw_fd());
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(fd).ok()?;
+    let same =
+        file.metadata().is_ok_and(|m| m.is_file() && m.dev() == pinned.dev() && m.ino() == pinned.ino());
+    same.then_some(file)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(windows)]
+fn open_regular(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileType,
+    };
+
+    // Do not follow a replacement link. Verify the handle before attempting a synchronous read.
+    let file =
+        std::fs::File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    // SAFETY: file owns this live handle throughout GetFileType.
+    let kind = unsafe { GetFileType(file.as_raw_handle()) };
+    let ordinary =
+        kind == FILE_TYPE_DISK && file.metadata().is_ok_and(|m| m.is_file() && !is_reparse_point(&m));
+    ordinary.then_some(file)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn open_regular(_path: &Path) -> Option<std::fs::File> {
+    None
+}
+
+fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+    if folo_data::guard::installed() {
+        return Ok(None);
+    }
+    // Special open flags can fail even when ordinary reads work. Only the ordered reader
+    // should diagnose a failed open.
+    let Some(mut file) = open_regular(path) else { return Ok(None) };
+    // The caller bounded len. Read into a fixed slice with one extra byte to detect growth
+    // without reallocating. Retry changed files in order after draining earlier decodes.
+    let len = len as usize;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len + 1).is_err() {
+        return Ok(None);
+    }
+    bytes.resize(len + 1, 0);
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    bytes.truncate(filled);
+    Ok((filled == len).then_some(bytes))
+}
+
+fn decode_files(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
+    if !cfg!(any(target_os = "linux", windows))
+        || paths.len() < 3
+        || folo_data::guard::installed()
+        || rayon::current_num_threads() == 1
+    {
+        return paths.iter().copied().map(folo_data::read_image).collect();
+    }
+    let mut images = Vec::new();
+    let mut group = Vec::with_capacity(DECODE_GROUP);
+    for &path in paths {
+        match read_candidate(path) {
+            Ok(Some(bytes)) => group.push((path, bytes)),
+            other => {
+                decode_group(&mut group, &mut images)?;
+                other.map_err(|source| DataError::Io { path: path.into(), source })?;
+                images.push(folo_data::read_image(path)?);
+            }
+        }
+        if group.len() == DECODE_GROUP {
+            decode_group(&mut group, &mut images)?;
+        }
+    }
+    decode_group(&mut group, &mut images)?;
+    Ok(images)
+}
+
 /// Decodes a batch of image paths and runs batched prediction.
 pub(crate) fn predict_batch_files(
     handle: &DetectorHandle,
@@ -294,10 +481,7 @@ pub(crate) fn predict_batch_files(
     }
     validate_predict_opts(handle, opts)?;
     let t0 = Instant::now();
-    let imgs: Vec<Image> = paths
-        .iter()
-        .map(|p| folo_data::read_image(p).map_err(FfiError::from_data))
-        .collect::<FfiResult<_>>()?;
+    let imgs = decode_files(paths).map_err(FfiError::from_data)?;
     let per_image_decode_ms =
         if imgs.is_empty() { 0.0 } else { (t0.elapsed().as_secs_f64() * 1e3) / imgs.len() as f64 };
     predict_batch_owned(handle, &imgs, opts, per_image_decode_ms)
@@ -325,4 +509,203 @@ pub(crate) fn profile_detector_handle(
     let report: InferenceProfileReport =
         profile_predictor(&mut guard.predictor, slice, &cfg).map_err(FfiError::from_vision)?;
     to_json(&report)
+}
+
+#[cfg(test)]
+fn decode_on_two_workers(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.install(|| decode_files(paths))
+}
+
+#[test]
+fn decode_limits_select_serial_fallback_without_rejecting_images() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-limits");
+    let small = dir.join("small.png");
+    let large = dir.join("large.png");
+    let padded = dir.join("padded.png");
+    let png = folo_data::ImageFormat::Png;
+    let tiny = Image::new(4, 4, [1; 3]);
+    let big = Image::new(1025, 1024, [2; 3]);
+    folo_data::write_image(&tiny, &small, png).unwrap();
+    folo_data::write_image(&big, &large, png).unwrap();
+    std::fs::copy(&small, &padded).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
+    assert!(read_candidate(dir.path()).unwrap().is_none());
+    assert!(read_candidate(&padded).unwrap().is_none());
+    // A failed speculative open (here, a file gone after metadata) must defer to the reader.
+    assert!(read_regular(&dir.join("gone"), 1).unwrap().is_none());
+    #[cfg(target_os = "linux")]
+    if open_regular(&small).is_some() {
+        assert_eq!(read_candidate(&small).unwrap().unwrap(), std::fs::read(&small).unwrap());
+    }
+    // Force a capacity error without actually exhausting memory.
+    assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
+    // Stale lengths simulate growth and truncation between metadata and read without a race.
+    let len = small.metadata().unwrap().len();
+    assert!(read_regular(&small, len - 1).unwrap().is_none());
+    assert!(read_regular(&small, len + 1).unwrap().is_none());
+    assert!(small_image(&std::fs::read(&small).unwrap()));
+    assert!(!small_image(&std::fs::read(&large).unwrap()));
+    let decoded = decode_on_two_workers(&[&small, &large, &padded]).unwrap();
+    assert_eq!(decoded, [tiny.clone(), big, tiny]);
+}
+
+#[test]
+fn batch_matches_serial_exif_rotation_and_bmp_fallback() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-formats");
+    let (jpeg, bmp) = (dir.join("rotated.jpg"), dir.join("image.bmp"));
+    let mut img = Image::new(320, 160, [20, 40, 60]);
+    img.fill_rect(0, 0, 120, 90, [240, 50, 100]);
+    let mut bytes = folo_data::encode(&img, folo_data::ImageFormat::Jpeg(90)).unwrap();
+    // APP1 with a little-endian TIFF directory containing only orientation 6 (90 degrees clockwise).
+    let exif = b"\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    bytes.splice(2..2, exif.iter().copied());
+    std::fs::write(&jpeg, bytes).unwrap();
+    image::save_buffer(&bmp, &img.data, img.width, img.height, image::ColorType::Rgb8).unwrap();
+    let rotated = folo_data::read_image(&jpeg).unwrap();
+    assert_eq!((rotated.width, rotated.height), (160, 320));
+    let decoded = decode_on_two_workers(&[&jpeg, &bmp, &jpeg]).unwrap();
+    assert_eq!(decoded, [rotated.clone(), img, rotated]);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn check_waiting_writer(fifo: &Path, bad: &Path) {
+    use std::io::Write;
+
+    let good = fifo.with_file_name("good.png");
+    let first = Image::new(3, 4, [10; 3]);
+    let last = Image::new(4, 3, [20; 3]);
+    folo_data::write_image(&first, &good, folo_data::ImageFormat::Png).unwrap();
+    let payload = folo_data::encode(&last, folo_data::ImageFormat::Png).unwrap();
+    let pipe = fifo.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let status = std::fs::canonicalize("/proc/thread-self/status").unwrap();
+        tx.send(status).unwrap();
+        let mut file = std::fs::File::options().write(true).open(pipe).unwrap();
+        file.write_all(&payload).unwrap();
+    });
+    // Wait for the writer to sleep inside open, not just for its thread to start. The parent
+    // bounds the whole subprocess, including this rendezvous and the final blocking read.
+    let status = rx.recv().unwrap();
+    while !std::fs::read_to_string(&status).unwrap().contains("State:\tS") {
+        std::thread::yield_now();
+    }
+    // Simulate stale metadata on both paths. An early reader would release the only writer and
+    // leave the serial open waiting forever, or deliver EPIPE instead of the complete PNG.
+    assert!(read_regular(fifo, 1).unwrap().is_none());
+    let err = decode_on_two_workers(&[bad, bad, fifo]).unwrap_err();
+    assert_eq!(err.to_string(), folo_data::read_image(bad).unwrap_err().to_string());
+    assert!(read_regular(fifo, 1).unwrap().is_none());
+    let images = decode_on_two_workers(&[&good, &good, fifo]).unwrap();
+    writer.join().unwrap();
+    assert_eq!(images, [first.clone(), first, last]);
+}
+
+#[cfg(windows)]
+#[test]
+fn speculative_reads_reject_windows_devices_and_replacement_links() {
+    use std::path::{Component, Prefix};
+
+    assert!(read_regular(Path::new("NUL"), 1).unwrap().is_none());
+    let dir = folo_test_support::TestDir::new("ffi-reparse");
+    let target = dir.join("target");
+    let link = dir.join("link");
+    std::fs::write(&target, b"data").unwrap();
+    // FOLO_TEST_TMP can be a network share. Only local disk paths qualify for read-ahead.
+    if let Some(Component::Prefix(prefix)) = target.components().next()
+        && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    {
+        assert!(read_candidate(&target).unwrap().is_none());
+        return;
+    }
+    assert_eq!(read_candidate(&target).unwrap().unwrap(), b"data");
+    // File symlinks need Developer Mode or a privilege unavailable on some Windows runners.
+    if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+        assert!(read_regular(&link, 4).unwrap().is_none());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn swapped_fifo_cannot_block_an_earlier_error() {
+    use folo_test_support::{ChildGuard, TestDir};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const CHILD: &str = "FOLO_FFI_FIFO_DIR";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let bad = Path::new(&root).join("bad");
+        let fifo = Path::new(&root).join("changed");
+        // Simulate the swap deterministically by passing the old file's length to the open step.
+        assert!(read_regular(&fifo, 1).unwrap().is_none());
+        let err = decode_on_two_workers(&[&bad, &bad, &fifo]).unwrap_err();
+        assert_eq!(err.to_string(), folo_data::read_image(&bad).unwrap_err().to_string());
+        #[cfg(target_os = "linux")]
+        if Path::new("/proc/thread-self/status").is_file() {
+            check_waiting_writer(&fifo, &bad);
+        }
+        std::fs::write(Path::new(&root).join("passed"), []).unwrap();
+        return;
+    }
+
+    let dir = TestDir::new("ffi-fifo");
+    std::fs::write(dir.join("bad"), b"bad image").unwrap();
+    let fifo = dir.join("changed");
+    let make = Command::new("mkfifo").arg(&fifo).spawn().unwrap();
+    assert!(ChildGuard::new(make).wait().unwrap().success());
+    // Leave the FIFO without a writer. On regression the parent kills and reaps the blocked child
+    // before removing its test directory.
+    let mut child = ChildGuard::new(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "detector::swapped_fifo_cannot_block_an_earlier_error"])
+            .env(CHILD, dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::io::copy(&mut stdout, &mut std::io::sink()));
+    });
+    rx.recv_timeout(Duration::from_secs(15)).expect("FIFO blocked the speculative read").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(dir.join("passed").is_file(), "child did not run the expected test");
+}
+
+#[test]
+fn guarded_batch_stops_at_the_first_denial() {
+    use folo_test_support::{ChildGuard, TestDir};
+    use std::sync::Arc;
+
+    // A guard cannot be uninstalled. Keep the other tests on the unguarded path.
+    const CHILD: &str = "FOLO_FFI_GUARD_TEST";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let dir = TestDir::new("ffi-guard");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "detector::guarded_batch_stops_at_the_first_denial"])
+            .env(CHILD, dir.path())
+            .spawn()
+            .unwrap();
+        assert!(ChildGuard::new(child).wait().unwrap().success());
+        assert!(dir.join("passed").is_file(), "child did not run the expected test");
+        return;
+    };
+    let dir = Path::new(&root);
+    let paths = ["ok", "denied", "later"].map(|name| dir.join(name));
+    for p in &paths {
+        folo_data::write_image(&Image::new(4, 4, [3; 3]), p, folo_data::ImageFormat::Png).unwrap();
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let denied = paths[1].clone();
+    assert!(folo_data::guard::install(move |p| {
+        log.lock().unwrap().push(p.to_owned());
+        p != denied
+    }));
+    let err = decode_on_two_workers(&paths.each_ref().map(|p| p.as_path())).unwrap_err();
+    assert!(err.to_string().contains(folo_data::guard::DENIED));
+    assert_eq!(*seen.lock().unwrap(), paths[..2]);
+    std::fs::write(dir.join("passed"), []).unwrap();
 }
