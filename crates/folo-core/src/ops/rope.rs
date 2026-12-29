@@ -89,7 +89,7 @@ fn rope2d_composite(
     inverse: bool,
 ) -> Result<Tensor> {
     let ((b, heads, n, d), (h, q), (w, _), dt) = (x.dims4()?, cos_h.dims2()?, cos_w.dims2()?, x.dtype());
-    if x.numel() == 0 {
+    if x.dims().contains(&0) {
         return Tensor::zeros_with(x.shape(), dt, x.device());
     }
     crate::with_no_grad(|| {
@@ -114,11 +114,11 @@ fn rope2d_raw(
     sin_w: &Tensor,
     inverse: bool,
 ) -> Result<Tensor> {
-    if x.numel() == 0 {
-        return Tensor::zeros_with(x.shape(), x.dtype(), x.device());
-    }
     if x.device().is_cpu() {
         return crate::cpu::rope::rope2d_cpu(x, cos_h, sin_h, cos_w, sin_w, inverse);
+    }
+    if x.dims().contains(&0) {
+        return Tensor::zeros_with(x.shape(), x.dtype(), x.device());
     }
     let has_f16 = [x, cos_h, sin_h, cos_w, sin_w].iter().any(|t| t.dtype() == DType::F16);
     let be = x.backend()?;
@@ -406,15 +406,15 @@ pub(super) fn qkv_qk_norm_rope2d_raw(
 ) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
     const OP: &str = "qkv_qk_norm_rope2d";
     let out_shape = Shape::new(&[c.b, c.h, c.n, c.hd]);
-    if qkv.numel() == 0 {
+    if qkv.device().is_cpu() {
+        return crate::cpu::rope::qkv_qk_norm_rope2d_cpu(qkv, &c.as_cpu_params(), save_rstd);
+    }
+    if qkv.dims().contains(&0) {
         let z = || Tensor::zeros_with(out_shape.clone(), qkv.dtype(), qkv.device());
         let r = (c.qk_norm && save_rstd)
             .then(|| Tensor::zeros_with([2, c.b, c.h, c.n], DType::F32, qkv.device()))
             .transpose()?;
         return Ok((z()?, z()?, z()?, r));
-    }
-    if qkv.device().is_cpu() {
-        return crate::cpu::rope::qkv_qk_norm_rope2d_cpu(qkv, &c.as_cpu_params(), save_rstd);
     }
     if qkv.dtype() == DType::F16 && !crate::backend::computes_f16(qkv.device()) {
         return crate::with_no_grad(|| {
@@ -445,13 +445,6 @@ pub(super) fn qkv_qk_norm_rope2d_bwd_raw(
     if !need.iter().any(|&v| v) {
         return Ok((None, None, None));
     }
-    if qkv.numel() == 0 {
-        return Ok((
-            need[0].then(|| qkv.zeros_like()).transpose()?,
-            (need[1] && c.w_q.is_some()).then(|| c.w_q.unwrap().zeros_like()).transpose()?,
-            (need[2] && c.w_k.is_some()).then(|| c.w_k.unwrap().zeros_like()).transpose()?,
-        ));
-    }
     if qkv.device().is_cpu() {
         return crate::cpu::rope::qkv_qk_norm_rope2d_bwd_cpu(
             qkv,
@@ -460,6 +453,13 @@ pub(super) fn qkv_qk_norm_rope2d_bwd_raw(
             rstd_qk,
             need,
         );
+    }
+    if qkv.dims().contains(&0) {
+        return Ok((
+            need[0].then(|| qkv.zeros_like()).transpose()?,
+            (need[1] && c.w_q.is_some()).then(|| c.w_q.unwrap().zeros_like()).transpose()?,
+            (need[2] && c.w_k.is_some()).then(|| c.w_k.unwrap().zeros_like()).transpose()?,
+        ));
     }
     if qkv.dtype() == DType::F16 && !crate::backend::computes_f16(qkv.device()) {
         return crate::with_no_grad(|| {

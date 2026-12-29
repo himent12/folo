@@ -13,13 +13,13 @@ use smallvec::SmallVec;
 use crate::cpu::elementwise::SendPtr;
 use crate::cpu::reduce::{col_sum_slice, tree_combine};
 use crate::cpu::{CHUNK, PAR_MIN, PooledSlice, alloc_uninit, alloc_zeroed, f32s, recycle, run_par};
-use crate::ops::{try_with_views_dyn, with_views_dyn};
+use crate::ops::try_with_views_dyn;
 use crate::{CpuStorage, Result, Shape, Storage, Tensor};
 
 use super::kernels::{QkvKernelCfg, RopeTables, qkv_bwd_block};
 use super::{
     FlatBuf, ParInput, ParPrealloc, QkvCpuParams, SerialPrep, TableLayout, cast_dt, checked_f32_len,
-    gather_float_into,
+    gather_float_into, with_views_deadlock_free,
 };
 
 fn tree_sum_vecs(parts: Vec<Vec<f32>>) -> Vec<f32> {
@@ -42,10 +42,7 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
     const OP: &str = "qkv_qk_norm_rope2d_backward";
     let (b, n, h, hd) = (p.b, p.n, p.h, p.hd);
     let dt = qkv.dtype();
-    let need_dqkv = need[0];
-    let need_dwq = need[1] && p.qk_norm && p.w_q.is_some() && grads_in[0].is_some();
-    let need_dwk = need[2] && p.qk_norm && p.w_k.is_some() && grads_in[1].is_some();
-    if !need_dqkv && !need_dwq && !need_dwk {
+    if !need.iter().any(|&v| v) {
         return Ok((None, None, None));
     }
 
@@ -55,20 +52,39 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
     let qkv_elems = checked_f32_len(&[total_tokens, three_d], OP, qkv.shape())?;
     let m = checked_f32_len(&[b, h, n], OP, qkv.shape())?;
     let total_elems = checked_f32_len(&[m, hd], OP, qkv.shape())?;
-    let need_rstd = p.qk_norm && (grads_in[0].is_some() || grads_in[1].is_some());
+    if qkv_elems == 0 {
+        return Ok((
+            need[0].then(|| qkv.zeros_like()).transpose()?,
+            (need[1] && p.w_q.is_some()).then(|| p.w_q.unwrap().zeros_like()).transpose()?,
+            (need[2] && p.w_k.is_some()).then(|| p.w_k.unwrap().zeros_like()).transpose()?,
+        ));
+    }
+
+    let need_dqkv = need[0];
+    let need_dwq = need[1] && p.qk_norm && p.w_q.is_some() && grads_in[0].is_some();
+    let need_dwk = need[2] && p.qk_norm && p.w_k.is_some() && grads_in[1].is_some();
+    if !need_dqkv && !need_dwq && !need_dwk {
+        return Ok((None, None, None));
+    }
+    let use_g = [need_dqkv || need_dwq, need_dqkv || need_dwk, need_dqkv];
+    let need_rstd = p.qk_norm && ((use_g[0] && grads_in[0].is_some()) || (use_g[1] && grads_in[1].is_some()));
     let rstd_t = need_rstd.then(|| rstd_qk.expect("rstd_qk"));
     let rstd_elems = if need_rstd { checked_f32_len(&[2, m], OP, rstd_t.unwrap().shape())? } else { 0 };
 
-    // Assemble EVERY operand (qkv, grads, rstd, weights, RoPE tables) into ONE deduplicated lock list.
+    // Assemble EVERY needed operand (qkv, grads, rstd, weights, RoPE tables) into ONE deduplicated lock list.
     let mut ts: SmallVec<[&Tensor; 11]> = smallvec::smallvec![qkv];
     let mut primary_lens: SmallVec<[usize; 5]> = smallvec::smallvec![qkv_elems];
     let g_idx: [Option<usize>; 3] = std::array::from_fn(|k| {
-        grads_in[k].map(|t| {
-            let i = ts.len();
-            ts.push(t);
-            primary_lens.push(total_elems);
-            i
-        })
+        if use_g[k] {
+            grads_in[k].map(|t| {
+                let i = ts.len();
+                ts.push(t);
+                primary_lens.push(total_elems);
+                i
+            })
+        } else {
+            None
+        }
     });
     let r_idx = rstd_t.map(|t| {
         let i = ts.len();
@@ -143,7 +159,7 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
         }
         let mut preps: SmallVec<[SerialPrep; 11]> =
             ts.iter().zip(all_lens).map(|(t, len)| SerialPrep::new(t, len)).collect();
-        with_views_dyn(&ts, |vs| -> Result<()> {
+        with_views_deadlock_free(&ts, |vs| -> Result<()> {
             let mut slices: SmallVec<[&[f32]; 11]> = SmallVec::with_capacity(vs.len());
             for (prep, v) in preps.iter_mut().zip(vs) {
                 slices.push(prep.as_slice(v, OP)?);
@@ -184,8 +200,8 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
         let mut par_gp: Vec<Vec<f32>> =
             if need_gp_scratch { (0..n_blocks).map(|_| vec![0.0f32; hd]).collect() } else { Vec::new() };
 
-        // Gather ALL tables and prepare ALL primary inputs together under ONE deduplicated read guard.
-        let primary_ins: SmallVec<[ParInput<'_>; 5]> = with_views_dyn(&ts, |vs| -> Result<_> {
+        // Gather ALL tables and prepare ALL primary inputs together under ONE deduplicated deadlock-free guard.
+        let primary_ins: SmallVec<[ParInput<'_>; 5]> = with_views_deadlock_free(&ts, |vs| -> Result<_> {
             tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
             let mut out = SmallVec::with_capacity(n_primary);
             for (i, (range, scratch)) in preallocs.drain(..).enumerate() {
@@ -306,7 +322,7 @@ pub(crate) fn qkv_qk_norm_rope2d_bwd_cpu(
             // ONE deduplicated lock so aliased storage can never produce a torn mix.
             let mut bufs: SmallVec<[PooledSlice<'static>; 5]> =
                 primary_lens.iter().map(|&len| PooledSlice::Owned(alloc_uninit(len))).collect();
-            with_views_dyn(&ts, |vs| -> Result<()> {
+            with_views_deadlock_free(&ts, |vs| -> Result<()> {
                 for (i, b) in bufs.iter_mut().enumerate() {
                     let PooledSlice::Owned(out) = b else { unreachable!() };
                     gather_float_into(&vs[i], out, OP)?;

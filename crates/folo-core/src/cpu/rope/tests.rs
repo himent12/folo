@@ -1,9 +1,9 @@
 use super::*;
+use crate::DType;
 use crate::cpu::poison_uninit;
 use crate::cpu::test_support::{assert_tensor_same, to_f32, with_threads_no_grad};
 use crate::ops::qkv_bwd_composite_for_test;
 use crate::rng::Rng;
-use crate::{DType, no_grad};
 
 fn to_f32_any(t: &Tensor) -> Vec<f32> {
     if t.dtype() == DType::F32 {
@@ -221,7 +221,8 @@ fn rope2d_bitwise_parity_all_widths_layouts_and_special_values() -> Result<()> {
         }
     }
 
-    // Strided F16 primary input `x` (exercises serial F16 gather + F16 output cast).
+    // Internal driver also supports strided F16 primary `x` (public `Tensor::rope2d` currently checks F32
+    // CPU activations via `check_float` while accepting F16 RoPE tables).
     let x16_strided =
         Tensor::randn([2, 16, 3, 32], 0.0, 1.0, &mut rng).to_dtype(DType::F16)?.transpose(1, 2)?;
     assert!(!x16_strided.is_contiguous());
@@ -232,9 +233,16 @@ fn rope2d_bitwise_parity_all_widths_layouts_and_special_values() -> Result<()> {
         .to_dtype(DType::F16)?;
     assert_eq!(to_f32_any(&y16), to_f32_any(&y32_ref));
 
-    // Overflowing broadcast shape must fail cleanly instead of wrapping.
-    let huge = Tensor::zeros([1, 1, 1, 4]).broadcast_to([1 << 20, 1 << 20, 1 << 20, 4])?;
-    assert!(checked_f32_len(huge.dims(), "rope2d", huge.shape()).is_err());
+    // Overflowing broadcast shapes — including wrap-to-zero products (`(1 << (BITS-2)) * 4 == 0 mod 2^BITS`) —
+    // must fail cleanly through BOTH public APIs instead of wrapping to empty tensors or overflowing bounds.
+    let wrap_zero = 1usize << (usize::BITS - 2);
+    let huge_rope = Tensor::zeros([1, 1, 1, 4]).broadcast_to([wrap_zero, 1, 1, 4])?;
+    let (ch1, sh1, cw1, sw1) = make_tables(1, 1, 1, &mut rng);
+    assert!(huge_rope.rope2d(&ch1, &sh1, &cw1, &sw1).is_err());
+    let huge_qkv = Tensor::zeros([1, 1, 12]).broadcast_to([wrap_zero, 1, 12])?;
+    assert!(huge_qkv.qkv_qk_norm_rope2d(1, false, None, None, 1e-6, 1e-6, None).is_err());
+    let huge_empty = Tensor::zeros([1, 1, 0, 4]).broadcast_to([wrap_zero, 4, 0, 4])?;
+    assert!(checked_f32_len(huge_empty.dims(), "rope2d", huge_empty.shape()).is_err());
     Ok(())
 }
 
@@ -671,9 +679,14 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         assert!(dwk.is_none());
     }
 
-    // Native-only concurrent writer & aliased-table stress tests (Rayon thread pools require threads).
+    // Native-only concurrent writer, aliased-table, AB-BA `scale_many_`, and FIFO deadlock stress tests.
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::no_grad;
+
         let _ng = no_grad();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
 
@@ -714,7 +727,60 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
             "aliased QKV concurrent writer produced a torn snapshot"
         );
 
-        // 2. Concurrent writer on `rope2d` with `cos_h` aliasing `x`'s storage (>= ROPE_PAR_MIN).
+        // 2. Concurrent writer on `qkv_qk_norm_rope2d_bwd_cpu` with `w_q` aliasing `qkv` (whole-storage update).
+        let (q_b, k_b, v_b, rstd_b) = qkv_qk_norm_rope2d_cpu(
+            &aliased_before,
+            &QkvCpuParams { w_q: Some(&wq_alias_before), ..p },
+            true,
+        )?;
+        let (dqkv_b, dwq_b, _) = qkv_qk_norm_rope2d_bwd_cpu(
+            &aliased_before,
+            &QkvCpuParams { w_q: Some(&wq_alias_before), ..p },
+            [Some(&q_b), Some(&k_b), Some(&v_b)],
+            rstd_b.as_ref(),
+            [true, true, true],
+        )?;
+        let (dqkv_a, dwq_a, _) = qkv_qk_norm_rope2d_bwd_cpu(
+            &aliased_after,
+            &QkvCpuParams { w_q: Some(&wq_alias_after), ..p },
+            [Some(&q_b), Some(&k_b), Some(&v_b)],
+            rstd_b.as_ref(),
+            [true, true, true],
+        )?;
+        let bwd_target = aliased_before.clone();
+        let bwd_wq = bwd_target.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
+        let (got_dqkv, got_dwq) = pool.install(|| {
+            let (res, _) = rayon::join(
+                || {
+                    let (dq, dw, _) = qkv_qk_norm_rope2d_bwd_cpu(
+                        &bwd_target,
+                        &QkvCpuParams { w_q: Some(&bwd_wq), ..p },
+                        [Some(&q_b), Some(&k_b), Some(&v_b)],
+                        rstd_b.as_ref(),
+                        [true, true, true],
+                    )
+                    .unwrap();
+                    (dq.unwrap(), dw.unwrap())
+                },
+                || {
+                    let _g = no_grad();
+                    bwd_target.mul_scalar_assign(-1.0).unwrap();
+                },
+            );
+            res
+        });
+        let gd_bits: Vec<u32> = to_f32(&got_dqkv).into_iter().map(f32::to_bits).collect();
+        let gw_bits: Vec<u32> = to_f32(&got_dwq).into_iter().map(f32::to_bits).collect();
+        let bd_bits: Vec<u32> = to_f32(dqkv_b.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
+        let bw_bits: Vec<u32> = to_f32(dwq_b.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
+        let ad_bits: Vec<u32> = to_f32(dqkv_a.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
+        let aw_bits: Vec<u32> = to_f32(dwq_a.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
+        assert!(
+            (gd_bits == bd_bits && gw_bits == bw_bits) || (gd_bits == ad_bits && gw_bits == aw_bits),
+            "aliased QKV backward concurrent writer produced a torn snapshot"
+        );
+
+        // 3. Concurrent writer on `rope2d` with `cos_h` aliasing `x`'s storage (>= ROPE_PAR_MIN).
         let x_big = Tensor::randn([2, 4, 256, 64], 0.0, 1.0, &mut rng); // 131,072 elems -> parallel
         let ch_alias_b = x_big.reshape([2 * 4 * 256 * 64])?.narrow(0, 0, 16 * 16)?.reshape([16, 16])?;
         let x_big_after = x_big.mul_scalar(-1.0)?;
@@ -742,23 +808,94 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
             "aliased rope2d concurrent writer produced a torn snapshot"
         );
 
-        // 3. 1-thread FIFO Rayon worker deadlock regression test with a queued exclusive writer (F32 & F16).
-        let target_f32 = x.clone();
-        let target_f16 = x.to_dtype(DType::F16)?;
-        let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        fifo.install(|| {
+        // 4. AB-BA lock-order deadlock regression: QKV forward/backward locks `(wq, wk)` while a
+        //    concurrent `Tensor::scale_many_(&[&wk, &wq], ...)` writes them in reverse order.
+        let (tx_ab, rx_ab) = mpsc::channel();
+        let (qkv_ab, wq_ab, wk_ab) = (qkv.clone(), wq.clone(), wk.clone());
+        let (ch_ab, sh_ab, cw_ab, sw_ab) = (ch.clone(), sh.clone(), cw.clone(), sw.clone());
+        let (qb_ab, kb_ab, vb_ab, rstd_ab) = (q_b.clone(), k_b.clone(), v_b.clone(), rstd_b.clone());
+        std::thread::spawn(move || {
+            let _g = no_grad();
+            let (wq_w, wk_w) = (wq_ab.clone(), wk_ab.clone());
+            let (f1, f2) = (Tensor::full([1], 1.0), Tensor::full([1], 1.0));
+            let writer = std::thread::spawn(move || {
+                let _g2 = no_grad();
+                for _ in 0..40 {
+                    let _ = Tensor::scale_many_(&[&wk_w, &wq_w], &f1, &f2).unwrap();
+                }
+            });
+            let p_ab = QkvCpuParams {
+                b,
+                n,
+                h,
+                hd,
+                qk_norm: true,
+                w_q: Some(&wq_ab),
+                w_k: Some(&wk_ab),
+                eps_q: 1e-6,
+                eps_k: 1e-6,
+                rope2d: Some((&ch_ab, &sh_ab, &cw_ab, &sw_ab, gh, gw)),
+            };
+            for _ in 0..40 {
+                let _ = qkv_qk_norm_rope2d_cpu(&qkv_ab, &p_ab, false).unwrap();
+                let _ = qkv_qk_norm_rope2d_bwd_cpu(
+                    &qkv_ab,
+                    &p_ab,
+                    [Some(&qb_ab), Some(&kb_ab), Some(&vb_ab)],
+                    rstd_ab.as_ref(),
+                    [true, true, true],
+                )
+                .unwrap();
+            }
+            writer.join().unwrap();
+            let _ = tx_ab.send(());
+        });
+        rx_ab.recv_timeout(Duration::from_secs(5)).expect("AB-BA deadlock against scale_many_");
+
+        // 5. 1-worker breadth-first FIFO Rayon pool with queued writers must not deadlock (F32, F16, backward).
+        let (target_f32, target_f16) = (x.clone(), x.to_dtype(DType::F16)?);
+        let (qkv_fifo, wq_fifo, wk_fifo) = (qkv.clone(), wq.clone(), wk.clone());
+        let (ch_f, sh_f, cw_f, sw_f) = (ch.clone(), sh.clone(), cw.clone(), sw.clone());
+        #[allow(deprecated)]
+        let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+        let (tx, rx) = mpsc::channel();
+        fifo.spawn(move || {
+            let _g = no_grad();
+            let p_f = QkvCpuParams {
+                b,
+                n,
+                h,
+                hd,
+                qk_norm: true,
+                w_q: Some(&wq_fifo),
+                w_k: Some(&wk_fifo),
+                eps_q: 1e-6,
+                eps_k: 1e-6,
+                rope2d: Some((&ch_f, &sh_f, &cw_f, &sw_f, gh, gw)),
+            };
             rayon::join(
                 || {
-                    let _ = rope2d_cpu(&target_f32, &ch, &sh, &cw, &sw, false).unwrap();
-                    let _ = rope2d_cpu(&target_f16, &ch, &sh, &cw, &sw, true).unwrap();
+                    let _ = rope2d_cpu(&target_f32, &ch_f, &sh_f, &cw_f, &sw_f, false).unwrap();
+                    let _ = rope2d_cpu(&target_f16, &ch_f, &sh_f, &cw_f, &sw_f, true).unwrap();
+                    let _ = qkv_qk_norm_rope2d_bwd_cpu(
+                        &qkv_fifo,
+                        &p_f,
+                        [Some(&q_b), Some(&k_b), Some(&v_b)],
+                        rstd_b.as_ref(),
+                        [true, true, true],
+                    )
+                    .unwrap();
                 },
                 || {
-                    let _g = no_grad();
+                    let _g2 = no_grad();
                     target_f32.mul_scalar_assign(-1.0).unwrap();
                     drop(target_f16.cell().write_unversioned());
+                    qkv_fifo.mul_scalar_assign(-1.0).unwrap();
                 },
             );
+            let _ = tx.send(());
         });
+        rx.recv_timeout(Duration::from_secs(5)).expect("1-worker FIFO deadlock");
     }
     Ok(())
 }

@@ -1136,25 +1136,29 @@ CPU `Tensor::rope2d` and `Tensor::qkv_qk_norm_rope2d` (forward and backward) liv
   across all `gw` columns, and parallel execution splits across `(B · H · gh)` spatial rows above
   `131,072` elements (scaling even when `B = H = 1`).
 - **`qkv_qk_norm_rope2d` forward:** Traverses packed `[B, N, 3·D]` input in token tiles
-  `(b, n0..n1)` (with 8-head write-stream blocking when `H > 8`) so every token's `3·D` slice and
-  RoPE row are read once across heads instead of streaming `qkv` `H` times. Per-head RMSNorm,
-  optional weight scaling, and 2-D RoPE fuse into a single write (`head_dim ∈ {32, 64}` run
-  register-resident single-load / single-store AVX2+FMA with the exact `f64`-rescaled cold path on
-  overflow/underflow/non-finite inputs). Works identically for both inference and `save_rstd`
-  training passes (bitwise identical between `no_grad` and grad-enabled runs).
+  `(b, n0..n1)` (with 8-head write-stream blocking when `H > 8`) so each token's `3·D` slice is read
+  once and RoPE rows stay L1-resident across each head block instead of streaming `qkv` `H` times.
+  Per-head RMSNorm, optional weight scaling, and 2-D RoPE fuse into a single write
+  (`head_dim ∈ {32, 64}` run register-resident single-load / single-store AVX2+FMA with the exact
+  `f64`-rescaled cold path on overflow/underflow/non-finite inputs). Works identically for both
+  inference and `save_rstd` training passes (bitwise identical between `no_grad` and grad-enabled
+  runs).
 - **`qkv_qk_norm_rope2d` backward:** Replaces the ~25-op composite CPU fallback with a single-pass
   fused AVX2+FMA kernel computing `dqkv`, `dw_q`, and `dw_k`. Weight gradients accumulate into a
   fixed `(B, N, H, head_dim)`-only block partition reduced by pairwise binary tree so outputs are
   bitwise reproducible across every Rayon thread count.
 - **Zero-copy lock safety:** All logical dimension products and byte sizes are checked against
-  `usize` overflow and `isize::MAX` before dispatch. Serial runs pre-allocate any strided or `F16`
-  gather scratch before locking, borrow contiguous `F32` views (or gather/convert strided and `F16`
-  views serially) under one deduplicated read guard without entering Rayon. Parallel runs pack all
-  small weight and RoPE tables into one flat buffer (stack-backed up to 8 KiB) and validate large
-  contiguous `F32` inputs together under one deduplicated lock, release all guards before Rayon,
-  and read large contiguous tensors per task via non-blocking `try_with_views_dyn` verified by
-  `Tensor::storage_write_generation()`; if a concurrent writer intervenes, every operand (including
-  all tables) is re-snapshotted together under one deduplicated lock and executed serially.
+  `usize` overflow and `isize::MAX` before dispatch. Multi-storage read sets are acquired
+  deadlock-free via non-blocking `try_with_views_dyn` (releasing partial guards and yielding on
+  write contention so concurrent multi-tensor writers such as `scale_many_` cannot AB-BA deadlock).
+  Serial runs pre-allocate any strided or `F16` gather scratch before locking, borrow contiguous
+  `F32` views (or gather/convert strided and `F16` views serially) under one deduplicated read guard
+  without entering Rayon. Parallel runs pack all small weight and RoPE tables into one flat buffer
+  (stack-backed up to 8 KiB) and validate large contiguous `F32` inputs together under one
+  deduplicated guard, release all guards before Rayon, and read large contiguous tensors per task
+  via non-blocking `try_with_views_dyn` verified by `Tensor::storage_write_generation()`; if a
+  concurrent writer intervenes, every operand (including all tables) is re-snapshotted together
+  under one deduplicated guard and executed serially.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench rope` (and with `1`) for paired
 alternating A/B numbers against the scalar and composite baselines.

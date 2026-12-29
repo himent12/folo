@@ -30,7 +30,7 @@ pub(crate) use backward::qkv_qk_norm_rope2d_bwd_cpu;
 use crate::backend::View;
 use crate::cpu::elementwise::SendPtr;
 use crate::cpu::{PooledSlice, alloc_uninit, f32s, run_par, snapshot_into};
-use crate::ops::{try_with_views_dyn, with_views_dyn, with_views_of};
+use crate::ops::try_with_views_dyn;
 use crate::{CpuStorage, DType, Error, Result, Shape, Storage, Tensor};
 
 use kernels::{QkvFwdOut, QkvKernelCfg, RopeTables, qkv_fwd_tile, rope2d_rows};
@@ -59,19 +59,41 @@ pub(crate) struct QkvCpuParams<'a> {
     pub rope2d: Option<(&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor, usize, usize)>,
 }
 
-/// Checked product of `dims`, also verifying `elems * size_of::<f32>() <= isize::MAX` so every raw pointer
-/// offset and `from_raw_parts_mut` slice stays strictly within Rust allocation bounds.
+/// Checked product of `dims`, verifying that all non-zero dimension products fit in `usize` and
+/// `elems * size_of::<f32>() <= isize::MAX` so neither empty-tensor `Shape::numel()` nor raw pointer
+/// offsets / `from_raw_parts_mut` slices can overflow or wrap.
 pub(super) fn checked_f32_len(dims: &[usize], op: &'static str, shape: &Shape) -> Result<usize> {
-    let elems = dims
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| Error::invalid_shape(op, shape, "element count overflows usize"))?;
+    let mut nz_prod = 1usize;
+    let mut has_zero = false;
+    for &d in dims {
+        if d == 0 {
+            has_zero = true;
+        } else {
+            nz_prod = nz_prod
+                .checked_mul(d)
+                .ok_or_else(|| Error::invalid_shape(op, shape, "element count overflows usize"))?;
+        }
+    }
+    let elems = if has_zero { 0 } else { nz_prod };
     let bytes = elems
         .checked_mul(std::mem::size_of::<f32>())
         .filter(|&b| b <= isize::MAX as usize)
         .ok_or_else(|| Error::invalid_shape(op, shape, "buffer size exceeds isize::MAX bytes"))?;
     let _ = bytes;
     Ok(elems)
+}
+
+/// Deadlock-free multi-storage read acquisition: acquires every distinct storage cell via non-blocking
+/// `try_with_views_dyn`, dropping any partial read guards and yielding on contention so concurrent
+/// multi-tensor writers (e.g., `Tensor::scale_many_(&[&w_k, &w_q], ...)`) can never AB-BA deadlock.
+pub(super) fn with_views_deadlock_free<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R {
+    let mut f = Some(f);
+    loop {
+        if let Some(res) = try_with_views_dyn(ts, |vs| (f.take().unwrap())(vs)) {
+            return res;
+        }
+        std::thread::yield_now();
+    }
 }
 
 #[inline]
@@ -94,7 +116,7 @@ pub(super) fn gather_float_into(v: &View<'_>, out: &mut [f32], op: &'static str)
             if !v.layout.fits(src.len()) {
                 return Err(Error::invalid_shape(op, v.shape(), "layout reaches outside its storage"));
             }
-            assert_eq!(out.len(), v.layout.numel());
+            assert_eq!(out.len(), checked_f32_len(v.layout.dims(), op, v.shape())?);
             if out.is_empty() {
                 return Ok(());
             }
@@ -323,7 +345,10 @@ impl<'a> ParInput<'a> {
 
 // ---------- 1. Standalone 2-D RoPE (CPU F32 & F16) ----------
 
-/// Vectorized, lock-safe CPU implementation of [`Tensor::rope2d`] (forward and inverse, `F32` and `F16`).
+/// Vectorized, lock-safe CPU implementation of [`Tensor::rope2d`] (forward and inverse).
+///
+/// Natively gathers both `F32` and `F16` operands serially without entering Rayon (public `Tensor::rope2d`
+/// accepts `F16` RoPE tables alongside `F32` CPU activations).
 pub(crate) fn rope2d_cpu(
     x: &Tensor,
     cos_h: &Tensor,
@@ -365,7 +390,7 @@ pub(crate) fn rope2d_cpu(
             SerialPrep::new(cos_w, wq),
             SerialPrep::new(sin_w, wq),
         ];
-        with_views_of([x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<()> {
+        with_views_deadlock_free(&[x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<()> {
             let [p0, p1, p2, p3, p4] = &mut preps;
             let xs = p0.as_slice(&vs[0], OP)?;
             let ch = p1.as_slice(&vs[1], OP)?;
@@ -379,10 +404,10 @@ pub(crate) fn rope2d_cpu(
         return cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dst)), x.shape().clone())?, dt);
     }
 
-    // Pack all 4 tables AND validate/prepare `x` under ONE deduplicated read guard.
+    // Pack all 4 tables AND validate/prepare `x` under ONE deduplicated deadlock-free read guard.
     let mut tab_buf = FlatBuf::alloc(tab_total);
     let (x_range, x_scratch) = ParInput::prealloc(x, total);
-    let x_in = with_views_of([x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<ParInput<'_>> {
+    let x_in = with_views_deadlock_free(&[x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<ParInput<'_>> {
         let td = tab_buf.as_mut_slice();
         gather_float_into(&vs[1], &mut td[0..hq], OP)?;
         gather_float_into(&vs[2], &mut td[hq..2 * hq], OP)?;
@@ -455,7 +480,7 @@ pub(crate) fn rope2d_cpu(
         // Concurrent writer intervened: re-snapshot `x` AND all 4 tables together under ONE lock so
         // aliased table/input storage can never produce a torn mix.
         let mut x_retry = PooledSlice::Owned(alloc_uninit(total));
-        with_views_of([x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<()> {
+        with_views_deadlock_free(&[x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<()> {
             let PooledSlice::Owned(ref mut xbuf) = x_retry else { unreachable!() };
             gather_float_into(&vs[0], xbuf, OP)?;
             let td = tab_buf.as_mut_slice();
@@ -499,6 +524,12 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
     let total = checked_f32_len(&[b, h, n, hd], OP, qkv.shape())?;
     let save = p.qk_norm && save_rstd;
     let rstd_elems = if save { checked_f32_len(&[2, m], OP, qkv.shape())? } else { 0 };
+    if total == 0 {
+        let out_shape = Shape::new(&[b, h, n, hd]);
+        let z = || Tensor::zeros_with(out_shape.clone(), dt, qkv.device());
+        let r = save.then(|| Tensor::zeros_with([2, b, h, n], DType::F32, qkv.device())).transpose()?;
+        return Ok((z()?, z()?, z()?, r));
+    }
 
     let mut ts: SmallVec<[&Tensor; 7]> = smallvec::smallvec![qkv];
     let tlayout = TableLayout::append(p, &mut ts, OP)?;
@@ -537,7 +568,7 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
         }
         let mut preps: SmallVec<[SerialPrep; 7]> =
             ts.iter().zip(lens).map(|(t, len)| SerialPrep::new(t, len)).collect();
-        with_views_dyn(&ts, |vs| -> Result<()> {
+        with_views_deadlock_free(&ts, |vs| -> Result<()> {
             let mut slices: SmallVec<[&[f32]; 7]> = SmallVec::with_capacity(vs.len());
             for (prep, v) in preps.iter_mut().zip(vs) {
                 slices.push(prep.as_slice(v, OP)?);
@@ -567,7 +598,7 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
     } else {
         let mut tab_buf = FlatBuf::alloc(tlayout.total_len);
         let (qkv_range, qkv_scratch) = ParInput::prealloc(qkv, qkv_elems);
-        let qkv_in = with_views_dyn(&ts, |vs| -> Result<ParInput<'_>> {
+        let qkv_in = with_views_deadlock_free(&ts, |vs| -> Result<ParInput<'_>> {
             tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
             ParInput::finalize_under_lock(qkv, &vs[0], qkv_range, qkv_scratch, OP)
         })?;
@@ -619,7 +650,7 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
             // Concurrent writer intervened: re-snapshot `qkv` AND all tables together under ONE lock so
             // aliased table/input storage can never produce a torn mix.
             let mut qkv_retry = PooledSlice::Owned(alloc_uninit(qkv_elems));
-            with_views_dyn(&ts, |vs| -> Result<()> {
+            with_views_deadlock_free(&ts, |vs| -> Result<()> {
                 let PooledSlice::Owned(ref mut qbuf) = qkv_retry else { unreachable!() };
                 gather_float_into(&vs[0], qbuf, OP)?;
                 tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
