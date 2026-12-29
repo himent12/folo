@@ -93,6 +93,10 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
 
 #[test]
 fn filename_batch_keeps_order_across_decode_groups_and_matches_serial_pixels() {
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(check_filename_batch_order);
+}
+
+fn check_filename_batch_order() {
     let dir = TestDir::new("ffi-batch-files");
     let weights = dir.join("tiny.folo");
     save_tiny_v1(&weights, vec!["object".into()], 64, false);

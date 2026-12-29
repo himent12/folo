@@ -370,7 +370,11 @@ fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
     };
     #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(len as usize + 1);
+    // If staging would exhaust memory, drain earlier decodes before using the serial reader.
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len as usize + 1).is_err() {
+        return Ok(None);
+    }
     file.take(MAX_ENCODED + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= MAX_ENCODED).then_some(bytes))
 }
@@ -454,6 +458,8 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
     assert!(read_candidate(dir.path()).unwrap().is_none());
     assert!(read_candidate(&padded).unwrap().is_none());
+    // Force a capacity error without actually exhausting memory.
+    assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
     assert!(small_image(&read_candidate(&small).unwrap().unwrap()));
     assert!(!small_image(&read_candidate(&large).unwrap().unwrap()));
     let decoded = decode_files(&[&small, &large, &padded]).unwrap();
