@@ -39,6 +39,14 @@ On GitHub-hosted runners, each shard sets `CARGO_BUILD_JOBS=$(nproc)` to match t
 own `Swatinem/rust-cache` key. The default `jobs = 8` in `.cargo/config.toml` would schedule twice as many build
 jobs as a 4-vCPU runner has CPUs.
 
+The Linux SDK step cannot reuse all artifacts from the preceding `test apps` step because the Rust tests enable
+extra dependency features, including `serde_json/float_roundtrip`, which forces `cargo build -p folo-ffi -p folo-cli`
+to rebuild `serde_json` and its dependents. To reduce that rebuild time, this command alone overrides `opt-level = 0`
+for `folo-world` and `folo-omni` (normally `3`) and for `folo-server`, `folo-mcp` and `folo-cli` (normally `1` in
+`[profile.dev.package]`). The SDK test suite uses the CLI to generate a dataset, train a small detector and compare
+predictions. The shared library and its entire dependency tree keep the normal dev settings. The overrides leave
+Rust tests, local builds and releases unchanged.
+
 On Windows, `ci.yml` sets `CARGO_PROFILE_DEV_DEBUG=0` and adds `-C link-arg=/DEBUG:NONE` to `RUSTFLAGS` so
 rust-lld skips merging and writing a PDB for each test binary. Failures still report the test name and panic
 location (`file:line`). Local builds keep `debug = "line-tables-only"` for backtraces.
