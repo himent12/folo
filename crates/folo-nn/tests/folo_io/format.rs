@@ -71,6 +71,31 @@ fn writer_output_parses_as_plain_safetensors() {
     assert_eq!(state_bits(&back), state_bits(&model));
 }
 
+#[test]
+fn loading_weights_into_a_warm_linear_refreshes_its_projections() -> Result<()> {
+    let (_ng, mut rng) = (folo_core::no_grad(), Rng::seed(213));
+    let layer = Linear::new(128, 256, true, &mut rng);
+    let x = Tensor::randn([1, 128], 0., 1., &mut rng);
+    let project = |l: &Linear| bits(&l.forward(&x).unwrap());
+    let mut last = project(&layer);
+    assert_eq!(last, project(&layer));
+    let id = layer.weight.id();
+    for _ in 0..2 {
+        let source = Linear::new(128, 256, true, &mut rng);
+        let mut bytes = Vec::new();
+        write_weights(&mut bytes, &meta(FileKind::Weights, 3), &source)?;
+        ModelFile::from_bytes(bytes)?.load(&layer, &LoadOptions::strict(Purpose::Training))?;
+        assert_eq!(layer.weight.id(), id);
+        let expected = project(&source);
+        assert_ne!(last, expected);
+        for _ in 0..3 {
+            assert_eq!(project(&layer), expected);
+        }
+        last = expected;
+    }
+    Ok(())
+}
+
 fn hand_built(with_meta: bool) -> Vec<u8> {
     let mut data = vec![7u8, 8, 9];
     for v in [2.0f32, 0.5, -1.25] {

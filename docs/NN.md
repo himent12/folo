@@ -49,6 +49,11 @@ are normative, this one is the map.
 | `LoopedStepModulator` | Weight-shared recurrent-depth step conditioning (`step_embed[k] → SiLU → Linear → (gamma_k, beta_k)` zero-initialised): modulates `[B, C, H, W]` (`modulate_4d`) or `[B, T, D]` (`modulate_3d`) as `x * (1 + gamma_k) + beta_k` with exact step-0 identity and upload-free on-device step slicing |
 | `GRUCell`, `NormGRUCell` | Standard PyTorch-equation `GRUCell` (`ih`, `hh`) and DreamerV3-style `LayerNorm`-stabilised `NormGRUCell` (`proj`, `norm`, default `update_bias = -1.0`) for RSSM / recurrent world models |
 
+Under `no_grad`, native CPU F32 `Linear` layers can reuse packed weights for
+[one or two rows of conditioning features](CORE.md#cpu-conditioning-projections).
+An in-place update or weight reload invalidates the panels. Gradient recording,
+aliased operands and dtype conversion keep their existing paths.
+
 `RunningStats` (`layers/batchnorm/stats.rs`, alongside `mod.rs`, `cpu.rs`, and `tests.rs` in the split
 `layers/batchnorm/` module) implements the non-finite batch guard of MODEL.md §8.3: `RunningStats::capture(model)`
 snapshots every floating buffer, while `RunningStats::capture_training(model)` captures only active train-mode

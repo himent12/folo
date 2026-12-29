@@ -28,7 +28,7 @@ normative specs it implements are [MODEL.md](../../docs/MODEL.md) (blocks and tr
 | `tests/optim/` | `main.rs` + topic files (`step.rs`, `grads.rs`, `muon.rs`, `normuon.rs`, `ema.rs`, `sched_math.rs`): optimizers, groups, accumulation, clipping (including AGC), schedule application & math, MuSGD/orthogonalisation, NorMuon & Cautious MuSGD, and EMA against hand-computed values |
 | `tests/folo_io/` | `main.rs` + topic files (`format.rs`, `checkpoint.rs`, `musgd_resume.rs`, `world_format.rs`): `.folo` files, safetensors compatibility both ways, loading rules, export, checkpoint resume, and non-detection `folo.task` files |
 | `tests/gpu/` | `main.rs`: modules, optimizer state and EMAs moved between devices, the fused BatchNorm and Conv paths on the GPU; `muon.rs`: MuSGD's fused Muon step; `optim.rs`: multi-group coalesced GPU optimizer steps and cross-group alias fallback |
-| `benches/nn.rs` | BatchNorm train forward + backward, optimizer and EMA steps, `.folo` save / load |
+| `benches/nn.rs` | Nano DiT conditioning projections, BatchNorm train forward + backward, optimizer and EMA steps, `.folo` save / load |
 | `benches/packed_load.rs` | Open packed detector files and load them strictly into preallocated CPU F32 tensors |
 | `benches/dense_load.rs` | Strictly load already opened dense detector files into preallocated CPU F32 and F16 tensors |
 | `benches/train_step.rs` | One CPU training step of a folo-n-sized network |
@@ -62,6 +62,7 @@ normative specs it implements are [MODEL.md](../../docs/MODEL.md) (blocks and tr
 cargo test -p folo-nn                       # unit tests, doctests and tests/
 cargo test -p folo-nn --test gpu            # the GPU tests only
 cargo bench -p folo-nn --bench nn
+cargo bench -p folo-nn --bench nn -- conditioning  # first three calls after a weight update
 cargo bench -p folo-nn --bench packed_load -- folo-n.folo folo-s.folo
 cargo bench -p folo-nn --bench dense_load -- model-f32.folo model-f16.folo
 cargo bench -p folo-nn --bench train_step   # -- --steps N, or -- --loop for a profiler

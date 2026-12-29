@@ -82,21 +82,27 @@ impl Forward for Linear {
             })
         {
             let mut out = folo_core::cpu::take_buffer(rows * o);
-            x.with_f32_slice(|xs| {
-                self.weight.with_f32_slice(|ws| {
-                    gemm(
-                        rows,
-                        o,
-                        i,
-                        &Strided::lhs(xs, 0, i, 1),
-                        &Strided::rhs(ws, 0, 1, i),
-                        &mut out,
-                        o,
-                        false,
-                        true,
-                    );
-                })
-            })??;
+            #[cfg(not(target_arch = "wasm32"))]
+            let packed = rows <= 2 && folo_core::cpu::try_linear_rows(x, &self.weight, &mut out)?;
+            #[cfg(target_arch = "wasm32")]
+            let packed = false;
+            if !packed {
+                x.with_f32_slice(|xs| {
+                    self.weight.with_f32_slice(|ws| {
+                        gemm(
+                            rows,
+                            o,
+                            i,
+                            &Strided::lhs(xs, 0, i, 1),
+                            &Strided::rhs(ws, 0, 1, i),
+                            &mut out,
+                            o,
+                            false,
+                            true,
+                        );
+                    })
+                })??;
+            }
             if let Some(b) = &self.bias {
                 b.with_f32_slice(|bs| {
                     for row in out.chunks_exact_mut(o) {
