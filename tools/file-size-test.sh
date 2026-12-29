@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Exercise the source-size check from a subdirectory of a disposable worktree.
 set -euo pipefail
-check="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/file-size.sh"
+check="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/file-size.sh"
 parent="${FOLO_TEST_TMP:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
 mkdir -p -- "$parent"
-parent="$(cd "$parent" && pwd -P)"
+parent="$(cd -- "$parent" && pwd -P)"
 dir="$(mktemp -d "$parent/folo-file-size.XXXXXXXX")"
 [[ "$dir" == "$parent"/folo-file-size.???????? && -d "$dir" ]] || exit 1
 trap 'cd "$parent" && rm -rf -- "$dir"' EXIT
@@ -16,6 +16,9 @@ bash "$check" 0 >/dev/null
 : >empty.rs
 git add empty.rs
 bash "$check" 1 >/dev/null
+status=0
+bash "$check" 0 >actual 2>err || status=$?
+[[ $status == 1 && $(cat actual) == "      0 empty.rs" ]]
 mkdir -p sub web/framework/vendor
 printf 'a\0b\nc\nd\ne\nf\ng' >bytes.rs
 printf 'a\nb\nc\nd\ne\n' >web/framework/vendor/ignored.ts
@@ -39,6 +42,9 @@ check_limits() {
 
 cd sub
 check_limits
+if command -v rg >/dev/null; then
+  OSTYPE=cygwin check_limits
+fi
 
 # Exercise Git Bash's missing-rg path even on a machine that has rg on PATH.
 mkdir minimal
@@ -65,4 +71,29 @@ if OSTYPE=msys PATH="$PWD/bin:$PATH" bash "$check" 7 >actual 2>err; then
   exit 1
 fi
 [[ ! -s actual ]]
+
+if [[ $OSTYPE == linux* ]]; then
+  # Missing subtrees are fine. Inaccessible ones must fail. Root bypasses mode checks.
+  mkdir private
+  printf 'a\nb\nc\nd\ne\nf\ng\n' >private/too-long.rs
+  git add private/too-long.rs
+  chmod 000 private
+  status=0
+  bash "$check" 7 >actual 2>err || status=$?
+  chmod 700 private
+  if (( EUID != 0 )); then
+    [[ $status != 0 && ! -s actual ]]
+  fi
+  rm -- private/too-long.rs
+  rmdir private
+  check_limits
+
+  ln -s loop.rs loop.rs
+  git add loop.rs
+  if bash "$check" 7 >actual 2>err; then
+    echo "unresolvable symlink was skipped" >&2
+    exit 1
+  fi
+  [[ ! -s actual ]]
+fi
 echo "source-size checks passed"

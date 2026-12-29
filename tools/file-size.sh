@@ -23,7 +23,20 @@ if ! over="$(oversized_sources "${counter[@]}" 2>/dev/null)"; then
   over="$(oversized_sources bash -c '
     files=()
     for path; do
-      if [[ -f $path ]]; then files+=("$path"); fi
+      if [[ -f $path ]]; then
+        files+=("$path")
+        continue
+      fi
+      # A failed stat alone does not prove deletion. Walk up to the first existing
+      # entry, stopping at broken links. Only a searchable directory permits a skip.
+      entry=$path
+      while [[ $entry != . && ! -e $entry && ! -L $entry ]]; do
+        if [[ $entry == */* ]]; then entry=${entry%/*}; else entry=.; fi
+      done
+      if [[ $entry == "$path" || ! -d $entry || ! -x $entry ]]; then
+        printf "cannot check source %s\n" "$path" >&2
+        exit 2
+      fi
     done
     if (( ${#files[@]} )); then
       grep -aHc "" -- "${files[@]}" || [[ $? == 1 ]]
