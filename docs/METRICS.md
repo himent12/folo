@@ -1,6 +1,6 @@
 # How FOLO computes detection metrics
 
-Implementation: `crates/folo-vision/src/metrics.rs` (`Evaluator`; the full COCOeval with crowd regions, area
+Implementation: `crates/folo-vision/src/metrics/` (`Evaluator`; the full COCOeval with crowd regions, area
 buckets and AR is `CocoEval`, [below](#full-cocoeval-crowd-regions-area-buckets-ar)). Tests with hand-computed
 answers and parity with pycocotools on 24 seeded scenarios:
 `crates/folo-vision/tests/detect/metrics_coco.rs` (see [Parity with pycocotools](#parity-with-pycocotools)).

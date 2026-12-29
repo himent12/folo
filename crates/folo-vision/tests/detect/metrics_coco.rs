@@ -185,6 +185,54 @@ fn evaluator_multimage_ties_caps_coco_area_and_random_invariants() {
     }
     let (rp, rn) = (perfect.compute(), noisy.compute());
     assert!(close(rp.map50, 1.0) && close(rp.map50_95, 1.0) && rn.map50 >= rn.map50_95 && rn.map50 > 0.3);
+
+    // Determinism and merge parity across crowded ties, exact thresholds, and degenerate boxes.
+    let mut stress_rng = Rng::new(0x57E5);
+    let score_pool = [0.9, 0.9, 0.7, 0.5, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let stress: Vec<(Vec<Detection>, Vec<Truth>)> = (0..20)
+        .map(|_| {
+            let mk = |rng: &mut Rng| match rng.below(10) {
+                0 => folo_vision::Xyxy::new(0., 0., 120_000., 100_000.),
+                1 => folo_vision::Xyxy::new(0., 0., 90_000., 100_000.),
+                2 => folo_vision::Xyxy::new(f32::NAN, 0., 10., 10.),
+                3 => folo_vision::Xyxy::new(20., 0., 10., 10.),
+                4 => folo_vision::Xyxy::new(10., 10., 10., 30.),
+                _ => {
+                    let x = (rng.below(4) as f32) * 10.0;
+                    folo_vision::Xyxy::new(x, 0., x + 50. + (rng.below(11) as f32) * 5., 100.)
+                }
+            };
+            let ts = (0..stress_rng.below(7))
+                .map(|_| Truth { bbox: mk(&mut stress_rng), class: stress_rng.below(3) as u32 })
+                .collect();
+            let ps = (0..stress_rng.below(12))
+                .map(|_| Detection {
+                    bbox: mk(&mut stress_rng),
+                    score: score_pool[stress_rng.below(score_pool.len())],
+                    class: stress_rng.below(3) as u32,
+                })
+                .collect();
+            (ps, ts)
+        })
+        .collect();
+    for cfg in [
+        EvalConfig::default(),
+        EvalConfig::coco(),
+        EvalConfig { coco_compatible: true, max_dets_per_class: Some(3), ..Default::default() },
+    ] {
+        let (mut a, mut b) = (Evaluator::with_config(3, cfg.clone()), Evaluator::with_config(3, cfg.clone()));
+        let mut parts: Vec<_> = (0..4).map(|_| Evaluator::with_config(3, cfg.clone())).collect();
+        for (i, (ps, ts)) in stress.iter().enumerate() {
+            a.add_image(ps, ts);
+            b.add_image(ps, ts);
+            parts[i / 5].add_image(ps, ts);
+        }
+        let ra = a.compute();
+        assert_eq!(ra, b.compute());
+        let mut merged = parts.remove(0);
+        parts.into_iter().for_each(|p| merged.merge(p));
+        assert_eq!(merged.compute(), ra);
+    }
 }
 
 // ---- pycocotools COCOeval parity (`tests/fixtures/coco/` and `coco_full/`) ----

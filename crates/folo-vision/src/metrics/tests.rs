@@ -1,0 +1,273 @@
+use super::*;
+use crate::test_util::{det, truth};
+
+#[test]
+fn greedy_claims_can_change_truth_and_skip_thresholds() {
+    let mut ev = Evaluator::new(1);
+    let truths = [truth(0, 0., 0., 100., 100.), truth(0, 30., 0., 130., 100.)];
+    // The first detection takes A through .60. The next takes B at .50 (IoU 70/130),
+    // neither at .55 or .60, and A from .65 on. Equal scores preserve this order.
+    ev.add_image(
+        &[det(0., 0., 60., 100., 0.9, 0), det(0., 0., 100., 100., 0.9, 0), det(30., 0., 130., 100., 0.8, 0)],
+        &truths,
+    );
+    let bits = |ev: &Evaluator| ev.dets[0].iter().map(|d| d.tp).collect::<Vec<_>>();
+    assert_eq!(bits(&ev), [0b111, 0b11_1111_1001, 0b11_1111_1110]);
+
+    // Start a new image. Equal IoUs must leave the earlier truth free for the next box.
+    ev.add_image(&[det(15., 0., 115., 100., 0.9, 0), det(0., 0., 60., 100., 0.8, 0)], &truths);
+    assert_eq!(&bits(&ev)[3..], &[0b1_1111, 0b111]);
+}
+
+#[test]
+fn regular_and_ignored_matches_share_one_prediction_across_thresholds() {
+    let mut ev = Evaluator::with_config(1, EvalConfig::coco());
+    let large = det(0., 0., 120_000., 100_000., 0.9, 0);
+    let regular = det(0., 0., 90_000., 100_000., 0.8, 0);
+    // The ignored truth comes first in the input and has the higher overlap.
+    // At exactly .75 the regular truth still wins. Above .75 the matches swap.
+    ev.add_image(
+        &[large, regular],
+        &[Truth { bbox: large.bbox, class: 0 }, Truth { bbox: regular.bbox, class: 0 }],
+    );
+    let bits: Vec<_> = ev.dets[0].iter().map(|d| (d.tp, d.ig)).collect();
+    let (low, high) = (0b00_0011_1111, 0b11_1100_0000);
+    assert_eq!(bits, [(low, high), (high, low)]);
+}
+
+#[test]
+fn exact_threshold_boundaries_single_and_multiple() {
+    let t = iou_thresholds();
+    let all = (1u16 << NUM_IOU_THRESHOLDS) - 1;
+    let gt = [truth(0, 0., 0., 1000., 100.)];
+    for (w, want) in [(499., 0u16), (1000., all)]
+        .into_iter()
+        .chain((0..10).map(|i| (500. + 50. * i as f32, (1 << (i + 1)) - 1)))
+    {
+        let mut ev = Evaluator::new(1);
+        ev.add_image(&[det(0., 0., w, 100., 0.9, 0)], &gt);
+        assert_eq!(ev.dets[0][0].tp, want, "width {w}");
+    }
+    for (i, &thr) in t.iter().enumerate() {
+        let (below, want_eq, want_lo) =
+            (f64::from_bits(thr.to_bits() - 1), (1u16 << (i + 1)) - 1, (1u16 << i) - 1);
+        assert_eq!((1u16 << t.partition_point(|&x| x <= thr)) - 1, want_eq);
+        assert_eq!((1u16 << t.partition_point(|&x| x <= below)) - 1, want_lo);
+        let mut m = [0u16; 2];
+        assert_eq!(match_multiple(&[(0, thr), (1, thr)], &mut m, 2, &t), (want_eq, 0));
+        assert_eq!(m, [0, want_eq]);
+        if i > 0 {
+            let (mut m_lo, mut m_hi) = ([0u16; 2], [0u16; 2]);
+            assert_eq!(match_multiple(&[(0, below), (1, below)], &mut m_lo, 2, &t), (want_lo, 0));
+            assert_eq!(match_multiple(&[(0, thr), (1, below)], &mut m_hi, 2, &t), (want_eq, 0));
+            assert_eq!((m_lo, m_hi), ([0, want_lo], [want_eq, 0]));
+        }
+    }
+    let mut m = [0u16; 2];
+    assert_eq!(match_multiple(&[(0, 1.0), (1, 1.0)], &mut m, 2, &t), (all, 0));
+    assert_eq!(m, [0, all]);
+}
+
+#[test]
+fn nan_inf_empty_inverted_and_coco_ignore_bitmasks() {
+    let all = (1u16 << NUM_IOU_THRESHOLDS) - 1;
+    let truths = [
+        truth(0, 0., 0., 10., 10.),
+        truth(0, f32::NAN, 0., 10., 10.),
+        truth(0, 0., f32::INFINITY, 10., 10.),
+        truth(0, 0., f32::NEG_INFINITY, 10., 10.),
+        truth(0, 0., 0., 0., 10.),
+        truth(0, 10., 0., 0., 10.),
+        truth(0, 10., 10., 0., 0.),
+    ];
+    let preds = [
+        det(0., 0., 10., 10., f32::NAN, 0),
+        det(0., 0., 10., 10., f32::INFINITY, 0),
+        det(f32::NAN, 0., 10., 10., 0.9, 0),
+        det(0., f32::NEG_INFINITY, 10., 10., 0.8, 0),
+        det(0., 0., 10., 0., 0.7, 0),
+        det(10., 0., 0., 10., 0.6, 0),
+        det(10., 10., 0., 0., 0.5, 0),
+        det(0., 0., 10., 10., -0.0, 0),
+        det(0., 0., 10., 10., 0.0, 0),
+        det(0., 0., 10., 10., f32::NEG_INFINITY, 0),
+    ];
+    let (mut def, mut coco) = (Evaluator::new(1), Evaluator::with_config(1, EvalConfig::coco()));
+    def.add_image(&preds, &truths);
+    coco.add_image(&preds, &truths);
+    assert_eq!((def.gt_counts[0], coco.gt_counts[0]), (7, 3));
+    let want_scores = [f32::INFINITY, 0.9, 0.8, 0.7, 0.6, 0.5, 0.0, -0.0, f32::NEG_INFINITY];
+    assert_eq!(
+        def.dets[0].iter().map(|d| d.score.to_bits()).collect::<Vec<_>>(),
+        want_scores.map(f32::to_bits)
+    );
+    assert_eq!(
+        def.dets[0].iter().map(|d| (d.tp, d.ig)).collect::<Vec<_>>(),
+        [(all, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+    );
+    assert_eq!(
+        coco.dets[0].iter().map(|d| (d.tp, d.ig)).collect::<Vec<_>>(),
+        [(all, 0), (0, all), (0, all), (0, 0), (0, all), (0, 0), (0, 0), (0, 0), (0, 0)]
+    );
+
+    // Outside-COCO-area pred matching regular truth on 0.50..=0.75 becomes ignored above 0.75.
+    let mut ev = Evaluator::with_config(1, EvalConfig::coco());
+    ev.add_image(&[det(0., 0., 120_000., 100_000., 0.9, 0)], &[truth(0, 0., 0., 90_000., 100_000.)]);
+    assert_eq!((ev.dets[0][0].tp, ev.dets[0][0].ig), (0b00_0011_1111, 0b11_1100_0000));
+
+    // Partial claim on one ignored truth leaves an in-range duplicate FP on claimed bits;
+    // equal IoU (0.76) between two ignored truths claims the later one, leaving the first free.
+    let mut ev = Evaluator::with_config(1, EvalConfig::coco());
+    ev.add_image(
+        &[det(0., 0., 72_000., 100_000., 0.9, 0), det(0., 0., 96_000., 100_000., 0.8, 0)],
+        &[truth(0, 0., 0., 120_000., 100_000.)],
+    );
+    ev.add_image(
+        &[det(25_000., 0., 125_000., 100_000., 0.9, 0), det(0., 0., 72_000., 100_000., 0.8, 0)],
+        &[truth(0, 0., 0., 120_000., 100_000.), truth(0, 30_000., 0., 150_000., 100_000.)],
+    );
+    assert_eq!(
+        ev.dets[0].iter().map(|d| (d.tp, d.ig)).collect::<Vec<_>>(),
+        [(0, 0b111), (0, 0b00_0111_1000), (0, 0b00_0011_1111), (0, 0b111)]
+    );
+
+    let mut zero =
+        Evaluator::with_config(1, EvalConfig { max_dets_per_class: Some(0), ..Default::default() });
+    zero.add_image(&[det(0., 0., 10., 10., 0.9, 0)], &[truth(0, 0., 0., 10., 10.)]);
+    assert!(zero.dets[0].is_empty() && zero.num_preds == 0 && zero.compute().map50 == 0.0);
+}
+
+#[test]
+fn matches_dense_reference_across_seeded_stress_cases() {
+    let (thresholds, all_bits, nc) = (iou_thresholds(), (1u16 << NUM_IOU_THRESHOLDS) - 1, 3usize);
+    let mut rng = folo_core::rng::Rng::seed(0xE7A1_57E5);
+    let scores = [0.95, 0.9, 0.9, 0.75, 0.5, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mk_box = |rng: &mut folo_core::rng::Rng| match rng.next_u64() % 16 {
+        0 => Xyxy::new(0., 0., 120_000., 100_000.),
+        1 => Xyxy::new(0., 0., 90_000., 100_000.),
+        2 => Xyxy::new(15_000., 0., 115_000., 100_000.),
+        3 => Xyxy::new(f32::NAN, 0., 10., 10.),
+        4 => Xyxy::new(0., f32::INFINITY, 10., 10.),
+        5 => Xyxy::new(20., 0., 10., 10.),
+        6 => Xyxy::new(20., 20., 10., 10.),
+        7 => Xyxy::new(10., 10., 10., 30.),
+        _ => {
+            let (x, y) = ((rng.next_u64() % 5) as f32 * 5., (rng.next_u64() % 3) as f32 * 5.);
+            Xyxy::new(x, y, x + 50. + (rng.next_u64() % 11) as f32 * 5., y + 100.)
+        }
+    };
+    let images: Vec<_> = (0..24)
+        .map(|_| {
+            let ts: Vec<_> = (0..rng.next_u64() % 8)
+                .map(|_| Truth { bbox: mk_box(&mut rng), class: (rng.next_u64() % nc as u64) as u32 })
+                .collect();
+            let ps: Vec<_> = (0..rng.next_u64() % 14)
+                .map(|_| Detection {
+                    bbox: mk_box(&mut rng),
+                    score: scores[(rng.next_u64() as usize) % scores.len()],
+                    class: (rng.next_u64() % nc as u64) as u32,
+                })
+                .collect();
+            (ps, ts)
+        })
+        .collect();
+
+    for coco in [false, true] {
+        for cap in [Some(0), Some(3), Some(100), None] {
+            let cfg = EvalConfig { coco_compatible: coco, max_dets_per_class: cap, ..Default::default() };
+            let mut ev = Evaluator::with_config(nc, cfg);
+            let mut want = vec![Vec::<(u32, u16, u16)>::new(); nc];
+            for (preds, truths) in &images {
+                ev.add_image(preds, truths);
+                let mut po = Vec::new();
+                sort_dets_by_class_score(preds, &mut po);
+                let mut go: Vec<_> = truths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        (((t.class as u64) << 1) | u64::from(coco && outside_coco_area(&t.bbox)), i as u32)
+                    })
+                    .collect();
+                go.sort_unstable();
+                for c in 0..nc as u32 {
+                    let ps: Vec<_> = po
+                        .iter()
+                        .filter(|&&(k, _)| (k >> 32) as u32 == c)
+                        .take(cap.unwrap_or(usize::MAX))
+                        .map(|&(_, i)| i as usize)
+                        .collect();
+                    let gs: Vec<_> = go
+                        .iter()
+                        .filter(|&&(k, _)| (k >> 1) as u32 == c)
+                        .map(|&(k, i)| (k & 1 == 1, i as usize))
+                        .collect();
+                    let (mut tp, mut ig) = (vec![0u16; ps.len()], vec![0u16; ps.len()]);
+                    let ious: Vec<_> = ps
+                        .iter()
+                        .flat_map(|&p| gs.iter().map(move |&(_, g)| iou_f64(&preds[p].bbox, &truths[g].bbox)))
+                        .collect();
+                    for (t, &thr) in thresholds.iter().enumerate() {
+                        let (thr_cap, mut used) = (thr.min(1.0 - 1e-10), vec![false; gs.len()]);
+                        for (d, (tp_d, ig_d)) in tp.iter_mut().zip(&mut ig).enumerate() {
+                            let (mut best, mut m) = (thr_cap, usize::MAX);
+                            for (g, &(is_ig, _)) in gs.iter().enumerate() {
+                                if used[g] {
+                                    continue;
+                                }
+                                if m != usize::MAX && !gs[m].0 && is_ig {
+                                    break;
+                                }
+                                if ious[d * gs.len() + g] >= best {
+                                    (best, m) = (ious[d * gs.len() + g], g);
+                                }
+                            }
+                            if m != usize::MAX {
+                                used[m] = true;
+                                *(if gs[m].0 { ig_d } else { tp_d }) |= 1 << t;
+                            }
+                        }
+                    }
+                    for (k, &p) in ps.iter().enumerate() {
+                        let ig_k = ig[k]
+                            | if coco && outside_coco_area(&preds[p].bbox) {
+                                !(tp[k] | ig[k]) & all_bits
+                            } else {
+                                0
+                            };
+                        want[c as usize].push((preds[p].score.to_bits(), tp[k], ig_k));
+                    }
+                }
+            }
+            let got: Vec<Vec<_>> =
+                ev.dets.iter().map(|v| v.iter().map(|d| (d.score.to_bits(), d.tp, d.ig)).collect()).collect();
+            assert_eq!(got, want, "coco={coco} cap={cap:?}");
+        }
+    }
+}
+
+#[test]
+fn thresholds_and_desc_f32_key_ordering() {
+    let (t, r) = (iou_thresholds(), recall_points());
+    assert_eq!((t[0], t[1], t[8], t[9]), (0.5, 0.55, 0.8999999999999999, 0.95));
+    assert_eq!((r[7], r[35], r[100]), (0.07, 0.35000000000000003, 1.0));
+    let vals = [
+        f32::INFINITY,
+        f32::MAX,
+        100.0,
+        1.0,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        0.0,
+        -0.0,
+        -f32::from_bits(1),
+        -f32::MIN_POSITIVE,
+        -1.0,
+        -100.0,
+        f32::MIN,
+        f32::NEG_INFINITY,
+    ];
+    for w in vals.windows(2) {
+        assert_eq!(w[1].total_cmp(&w[0]), std::cmp::Ordering::Less);
+        assert!(desc_f32_key(w[0]) < desc_f32_key(w[1]));
+    }
+}
