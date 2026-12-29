@@ -140,6 +140,42 @@ fn predict_save_protects_skipped_inputs_even_after_numbering() {
     assert!(!target.join("same.png").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn predict_save_respects_the_volume_spelling_of_a_skipped_input() {
+    let t = save_fixture("cli-predict-save-casefold");
+    let target = t.join("in/c");
+    std::fs::create_dir(&target).unwrap();
+    let _links = (DirLink::new(&target, t.join("out/a")), DirLink::new(&target, t.join("out/b")));
+    let skipped = target.join("SAME_2.PNG");
+    std::fs::write(&skipped, b"original").unwrap();
+    let command = "predict --model @model.folo @in --max-frames 2 --save @out";
+    if target.join("same_2.png").try_exists().unwrap() {
+        t.err_msg(2, "usage", "in/c/SAME_2.PNG", command);
+        assert!(!target.join("same.png").exists());
+    } else {
+        t.ok(command);
+        assert!(target.join("same.png").is_file() && target.join("same_2.png").is_file());
+    }
+    assert_eq!(std::fs::read(skipped).unwrap(), b"original");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn predict_save_replaces_a_separate_hard_link_to_a_dangling_symlink() {
+    let t = save_fixture("cli-predict-save-hard-linked-symlink");
+    let input = t.join("in/b/same.png");
+    let copy = t.join("out/a/same.png");
+    std::fs::remove_file(&input).unwrap();
+    std::os::unix::fs::symlink("missing.png", &input).unwrap();
+    std::fs::create_dir(t.join("out/a")).unwrap();
+    std::fs::hard_link(&input, &copy).unwrap();
+    assert_eq!(std::fs::read_link(&copy).unwrap(), Path::new("missing.png"));
+    t.ok("predict --model @model.folo @in --max-frames 1 --save @out");
+    assert_eq!(std::fs::read_link(&input).unwrap(), Path::new("missing.png"));
+    assert!(!copy.is_symlink() && image::open(copy).is_ok());
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn predict_save_preserves_dangling_input_entries_and_names_the_threatened_source() {

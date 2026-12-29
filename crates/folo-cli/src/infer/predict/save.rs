@@ -141,23 +141,8 @@ fn resolve_dir(dir: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-// canonicalize follows the final link, so it cannot identify the entry that rename
-// would replace when that link is dangling. Only use these keys for unresolved inputs.
-// Regular hard links are separate names and may still be replaced independently.
-#[cfg(unix)]
-type LinkKey = (u64, u64);
-#[cfg(not(unix))]
-type LinkKey = PathBuf;
-
-#[cfg(unix)]
-fn link_key(path: &Path) -> io::Result<LinkKey> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(path)?;
-    Ok((meta.dev(), meta.ino()))
-}
-
 #[cfg(windows)]
-fn link_key(path: &Path) -> io::Result<LinkKey> {
+fn link_key(path: &Path) -> io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFinalPathNameByHandleW,
@@ -186,7 +171,7 @@ fn link_key(path: &Path) -> io::Result<LinkKey> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn link_key(path: &Path) -> io::Result<LinkKey> {
+fn link_key(path: &Path) -> io::Result<PathBuf> {
     Ok(fs::canonicalize(path.parent().unwrap())?.join(path.file_name().unwrap()))
 }
 
@@ -199,33 +184,94 @@ enum Reservation<'a> {
 #[derive(Default)]
 struct Checked<'a> {
     inputs: HashMap<PathBuf, &'a Path>,
-    links: HashMap<LinkKey, &'a Path>,
     unknown: Option<&'a Path>,
     parents: HashMap<PathBuf, PathBuf>,
-    // Bind mounts can give the same directory two canonical paths on Unix.
     #[cfg(unix)]
-    directories: HashMap<(u64, u64), PathBuf>,
+    unix: UnixEntries,
     used: HashSet<String>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct UnixEntries {
+    directories: HashMap<(u64, u64), PathBuf>,
+    files: HashMap<(u64, u64), PathBuf>,
+    hard_link_names: HashMap<PathBuf, HashMap<std::ffi::OsString, u64>>,
+}
+
+#[cfg(unix)]
+impl UnixEntries {
+    // A bind mount can give even a canonical directory two names. Anchor a
+    // missing suffix at the nearest existing directory before reserving it.
+    fn directory(&mut self, real: &Path) -> io::Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        for ancestor in real.ancestors() {
+            match fs::metadata(ancestor) {
+                Ok(meta) => {
+                    let root = self
+                        .directories
+                        .entry((meta.dev(), meta.ino()))
+                        .or_insert_with(|| ancestor.to_owned());
+                    return Ok(root.join(real.strip_prefix(ancestor).unwrap()));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ErrorKind::NotFound.into())
+    }
+
+    // realpath can retain the requested spelling on a case-insensitive volume.
+    // A single-link inode identifies one entry. For hard links, rename replaces
+    // just one name, so use its stored spelling in the resolved parent instead.
+    fn file(&mut self, entry: PathBuf, meta: &fs::Metadata) -> io::Result<PathBuf> {
+        use std::collections::hash_map::Entry;
+        use std::os::unix::fs::{DirEntryExt, MetadataExt};
+        if meta.nlink() == 1 {
+            return Ok(self.files.entry((meta.dev(), meta.ino())).or_insert(entry).clone());
+        }
+        let (Some(parent), Some(name)) = (entry.parent(), entry.file_name()) else {
+            return Ok(entry);
+        };
+        // Scan at most once per directory with hard links, even for a whole
+        // dataset made by linking images. Never guess between two stored names.
+        let names = match self.hard_link_names.entry(parent.to_owned()) {
+            Entry::Occupied(names) => names.into_mut(),
+            Entry::Vacant(slot) => slot.insert(
+                fs::read_dir(parent)?
+                    .map(|item| item.map(|e| (e.file_name(), e.ino())))
+                    .collect::<io::Result<_>>()?,
+            ),
+        };
+        if names.contains_key(name) {
+            return Ok(entry);
+        }
+        let mut matches = names.iter().filter(|(_, ino)| **ino == meta.ino());
+        match (matches.next(), matches.next()) {
+            (Some((stored, _)), None) => Ok(parent.join(stored)),
+            _ => Err(io::Error::other("cannot identify the directory entry")),
+        }
+    }
 }
 
 impl<'a> Checked<'a> {
     fn new(images: &'a [(PathBuf, PathBuf)]) -> Self {
         let mut checked = Self::default();
         for (src, _) in images {
-            match fs::canonicalize(src) {
-                Ok(path) => {
-                    #[cfg(unix)]
-                    let path = checked.entry(&path).unwrap_or(path);
-                    checked.inputs.entry(path).or_insert(src);
+            // Protect resolved targets as before. A dangling final link still
+            // has a directory entry that the atomic rename would replace.
+            let target = fs::canonicalize(src);
+            #[cfg(unix)]
+            let key = checked.existing(target.as_deref().unwrap_or(src));
+            #[cfg(not(unix))]
+            let key = target.or_else(|_| link_key(src));
+            match key {
+                Ok(key) => {
+                    checked.inputs.entry(key).or_insert(src);
                 }
-                Err(_) => match link_key(src) {
-                    Ok(key) => {
-                        checked.links.entry(key).or_insert(src);
-                    }
-                    Err(_) => {
-                        checked.unknown.get_or_insert(src);
-                    }
-                },
+                Err(_) => {
+                    checked.unknown.get_or_insert(src);
+                }
             }
         }
         checked
@@ -241,17 +287,21 @@ impl<'a> Checked<'a> {
         }
         let real = resolve_dir(parent)?;
         #[cfg(unix)]
-        let real = {
-            use std::os::unix::fs::MetadataExt;
-            match fs::metadata(&real) {
-                Ok(meta) => self.directories.entry((meta.dev(), meta.ino())).or_insert(real).clone(),
-                Err(e) if e.kind() == ErrorKind::NotFound => real,
-                Err(e) => return Err(e),
-            }
-        };
+        let real = self.unix.directory(&real)?;
         let entry = real.join(name);
         self.parents.insert(parent.to_owned(), real);
         Ok(entry)
+    }
+
+    #[cfg(unix)]
+    fn existing(&mut self, path: &Path) -> io::Result<PathBuf> {
+        let entry = self.entry(path)?;
+        self.unix.file(entry, &fs::symlink_metadata(path)?)
+    }
+
+    #[cfg(not(unix))]
+    fn existing(&self, path: &Path) -> io::Result<PathBuf> {
+        link_key(path)
     }
 
     fn reserve(&mut self, dst: &Path) -> io::Result<Reservation<'a>> {
@@ -272,32 +322,23 @@ impl<'a> Checked<'a> {
             }
             Err(e) => return Err(e),
         };
-        // An existing Windows short name and long name can designate the same
-        // directory entry. The final symlink, if any, is itself replaced by rename.
-        #[cfg(windows)]
-        let entry = if exists { link_key(lookup)? } else { entry.clone() };
+        // Resolve aliases of the entry being renamed separately from the final
+        // link target, including Windows short names and case-folded Unix names.
+        let actual = exists.then(|| self.existing(lookup)).transpose()?;
+        let entry = actual.as_deref().unwrap_or(&entry);
         if !self.used.insert(entry.to_string_lossy().to_lowercase()) {
             return Ok(Reservation::Taken);
         }
         if !exists {
             return Ok(Reservation::Free(Check::Absent));
         }
-        if let Some(src) = self.inputs.get(&entry) {
+        if let Some(src) = self.inputs.get(entry) {
             return Ok(Reservation::Input(src));
-        }
-        if !self.links.is_empty() {
-            #[cfg(windows)]
-            let key = &entry;
-            #[cfg(not(windows))]
-            let key = &link_key(lookup)?;
-            if let Some(src) = self.links.get(key) {
-                return Ok(Reservation::Input(src));
-            }
         }
         match fs::canonicalize(lookup) {
             Ok(path) => {
                 #[cfg(unix)]
-                let path = self.entry(&path)?;
+                let path = self.existing(&path)?;
                 if let Some(src) = self.inputs.get(&path) {
                     return Ok(Reservation::Input(src));
                 }
@@ -442,6 +483,50 @@ mod tests {
         let names = plan(&out, &[(src, "frame.png".into())], 1, 1).unwrap();
         fs::write(out.join("frame.png"), b"other annotation").unwrap();
         assert_eq!(names[0].output().unwrap_err().code, "io_error");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_entry_identity_uses_the_lookup_result_and_distinguishes_hard_links() {
+        let t = TestDir::new("predict-save-unix-entries");
+        let stored = t.join("SAME_2.PNG");
+        let requested = t.join("same_2.png");
+        fs::write(&stored, b"input").unwrap();
+        // Supply the metadata a case-folded volume would return for both
+        // spellings. This also exercises the alias on case-sensitive CI hosts.
+        let meta = fs::symlink_metadata(&stored).unwrap();
+        let mut entries = UnixEntries::default();
+        assert_eq!(entries.file(stored.clone(), &meta).unwrap(), stored);
+        assert_eq!(entries.file(requested.clone(), &meta).unwrap(), stored);
+
+        let other = t.join("other.png");
+        fs::hard_link(&stored, &other).unwrap();
+        let meta = fs::symlink_metadata(&stored).unwrap();
+        let mut entries = UnixEntries::default();
+        assert_eq!(entries.file(stored.clone(), &meta).unwrap(), stored);
+        assert_eq!(entries.file(other.clone(), &meta).unwrap(), other);
+        // No exact match and two stored names for one inode. Do not guess.
+        assert!(entries.file(requested, &meta).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_children_share_the_existing_ancestor_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let t = TestDir::new("predict-save-existing-prefix");
+        let a = t.join("a");
+        let b = t.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let mut checked = Checked::default();
+        // Simulate a bind mount without requiring mount privileges. The inode
+        // observed at b is already known under the canonical path of a.
+        let meta = fs::metadata(&b).unwrap();
+        checked.unix.directories.insert((meta.dev(), meta.ino()), a.canonicalize().unwrap());
+        assert!(matches!(checked.reserve(&a.join("new/img.png")), Ok(Reservation::Free(Check::Absent))));
+        assert!(matches!(checked.reserve(&b.join("new/img.png")), Ok(Reservation::Taken)));
+        assert!(matches!(checked.reserve(&b.join("new/img_2.png")), Ok(Reservation::Free(Check::Absent))));
+        assert!(!a.join("new").exists() && !b.join("new").exists());
     }
 
     #[cfg(unix)]
