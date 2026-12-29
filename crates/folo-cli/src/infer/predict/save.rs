@@ -131,7 +131,15 @@ fn resolve_dir(dir: &Path) -> io::Result<PathBuf> {
                 resolved.push(name);
                 match fs::symlink_metadata(&resolved) {
                     Ok(_) => resolved = fs::canonicalize(&resolved)?,
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        // A missing first component has no existing name above it
+                        // to resolve the drive. Match a junction to the same root.
+                        #[cfg(windows)]
+                        if let Some(root) = resolved.parent().filter(|p| p.parent().is_none() && p.has_root())
+                        {
+                            resolved = fs::canonicalize(root)?.join(name);
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -172,7 +180,10 @@ fn link_key(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(not(any(windows, unix)))]
 fn link_key(path: &Path) -> io::Result<PathBuf> {
-    Ok(fs::canonicalize(path.parent().unwrap())?.join(path.file_name().unwrap()))
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    Ok(fs::canonicalize(parent)?.join(name))
 }
 
 enum Reservation<'a> {
@@ -488,13 +499,36 @@ mod tests {
     use super::*;
     use folo_test_support::TestDir;
 
+    fn test_root(t: &TestDir) -> PathBuf {
+        // The test directory's own ancestors may be linked (e.g. /tmp on macOS).
+        #[cfg(windows)]
+        {
+            PathBuf::from(json::path(t.canonicalize().unwrap()))
+        }
+        #[cfg(not(windows))]
+        {
+            t.canonicalize().unwrap()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_child_of_drive_root_uses_the_canonical_prefix() {
+        let t = TestDir::new("predict-save-drive-root");
+        let root = test_root(&t);
+        let drive = root.ancestors().last().unwrap();
+        // Only look up the unique name at the volume root. Never create it there.
+        let mut child = root.file_name().unwrap().to_os_string();
+        child.push("-missing");
+        let path = drive.join(&child);
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(resolve_dir(&path).unwrap(), drive.canonicalize().unwrap().join(child));
+    }
+
     #[test]
     fn shortcut_needs_a_clean_tree_and_relative_names() {
         let t = TestDir::new("predict-empty-tree");
-        // The test directory's own ancestors may be linked (e.g. /tmp on macOS).
-        let root = t.canonicalize().unwrap();
-        #[cfg(windows)]
-        let root = PathBuf::from(json::path(root));
+        let root = test_root(&t);
         let out = root.join("out");
         let nested = out.join("new");
         let ordinary_root = root.components().all(|c| match c {
@@ -508,6 +542,13 @@ mod tests {
         fs::create_dir(&out).unwrap();
         if ordinary_root {
             assert!(empty_tree(&out));
+        }
+        #[cfg(unix)]
+        {
+            let link = root.join("linked");
+            std::os::unix::fs::symlink(&out, &link).unwrap();
+            assert!(!empty_tree(&link));
+            assert!(!empty_tree(&link.join("new")));
         }
         assert!(!empty_tree(&out.join("missing/../other")));
         fs::write(out.join("existing"), []).unwrap();
@@ -523,7 +564,7 @@ mod tests {
     #[test]
     fn names_and_formats_follow_selection_on_both_paths() {
         let t = TestDir::new("predict-save-names");
-        let out = t.join("out");
+        let out = test_root(&t).join("out");
         let all =
             ["B.JPEG", "skipped.jpg", "b_2.jpg", "b.png", "b.BMP", "b.jpg", "b.PNG", "B.jpg", "last.png"]
                 .map(|name| (t.join(name), PathBuf::from(name)));
@@ -544,6 +585,23 @@ mod tests {
             assert!(matches!(planned[3].format, ImageFormat::Png));
             assert_eq!(out.exists(), kind != 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn separate_hard_link_can_be_replaced_even_with_a_dangling_input() {
+        let t = TestDir::new("predict-save-hard-link");
+        let src = t.join("a.png");
+        let dangling = t.join("z.png");
+        let out = t.join("out");
+        fs::write(&src, b"original").unwrap();
+        fs::create_dir(&out).unwrap();
+        let copy = out.join("a.png");
+        fs::hard_link(&src, &copy).unwrap();
+        std::os::unix::fs::symlink("missing.png", &dangling).unwrap();
+        let all = [(src, "a.png".into()), (dangling, "z.png".into())];
+        let planned = plan(&out, &all, 1, 1, true).unwrap();
+        assert_eq!(planned[0].output().unwrap().0, copy);
     }
 
     #[test]
