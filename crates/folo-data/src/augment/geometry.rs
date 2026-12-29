@@ -326,7 +326,8 @@ pub fn random_affine_matrix(
 ) -> Affine {
     // Always draw the same numbers so the stream does not depend on which parameters are enabled.
     let angle = rng.uniform(-cfg.degrees, cfg.degrees) as f64;
-    let scale = rng.uniform(1.0 - cfg.scale, 1.0 + cfg.scale) as f64;
+    let (lo, hi) = cfg.scale_min.zip(cfg.scale_max).unwrap_or((1.0 - cfg.scale, 1.0 + cfg.scale));
+    let scale = rng.uniform(lo, hi) as f64;
     let shx = rng.uniform(-cfg.shear, cfg.shear) as f64;
     let shy = rng.uniform(-cfg.shear, cfg.shear) as f64;
     let tx = rng.uniform(0.5 - cfg.translate, 0.5 + cfg.translate) as f64;

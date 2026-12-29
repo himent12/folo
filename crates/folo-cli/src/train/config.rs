@@ -115,7 +115,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_vit_backbone": null,
             "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
             "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "aux_head_gain": 0.0,
-            "augment": { "copy_paste_min_weight": 0.0 },
+            "augment": { "copy_paste_min_weight": 0.0, "scale_min": null, "scale_max": null, "decay_epochs": 0 },
             "loss": {
                 "golsd_weight": 0.0, "golsd_temp": 2.0,
                 "pseudo_weight_gamma": 0.0, "pseudo_ignore_below": 0.0,
@@ -217,6 +217,29 @@ fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_sets_supports_large_scale_jitter_and_decay() {
+        let base = TrainConfig::for_arch("folo-n");
+        let json = serde_json::to_value(&base).unwrap();
+        for key in ["scale_min", "scale_max", "decay_epochs"] {
+            assert!(json["augment"].get(key).is_none());
+        }
+        let cfg = apply_sets(
+            base,
+            &[
+                "augment.scale_min=0.25".into(),
+                "augment.scale_max=1.75".into(),
+                "augment.decay_epochs=6".into(),
+            ],
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let a = cfg.augment;
+        assert_eq!((a.scale_min, a.scale_max, a.decay_epochs), (Some(0.25), Some(1.75), 6));
+        let bad = apply_sets(cfg, &["augment.scale_min=null".into()]).unwrap();
+        assert!(bad.validate().is_err());
+    }
 
     #[test]
     fn apply_sets_keeps_distill_error_order() {

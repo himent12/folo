@@ -179,7 +179,7 @@ pub struct TrainConfig {
     pub seed: u64,
     /// Loader worker threads (`0` loads on the training thread).
     pub workers: usize,
-    /// Augmentation (docs/DATA.md; `close_mosaic` is here too).
+    /// Base augmentation recipe, including scale jitter, `decay_epochs` and `close_mosaic` (docs/DATA.md).
     pub augment: AugmentConfig,
     /// Validation batch size; `0` means `2 · batch` (§8.7).
     pub val_batch: usize,

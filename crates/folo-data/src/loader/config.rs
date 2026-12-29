@@ -16,7 +16,7 @@ crate::data_structs! {
         pub drop_last: bool => "Drop the last incomplete batch.",
         pub seed: u64 => "Seed for shuffling and augmentation.",
         pub augment: Option<AugmentConfig> = Some(AugmentConfig::default()) => "Augmentation; `None` for validation (letterbox only).",
-        pub epochs: u32 => "Total epochs of the run, used for `close_mosaic` (0 = unknown, mosaic always on).",
+        pub epochs: u32 => "Total epochs for `decay_epochs` and `close_mosaic` (0 = unknown, no taper or closure).",
         pub prefetch_batches: usize = 2 => "Finished batches buffered ahead of the consumer.",
         pub u8_images: bool => "Deliver the pixels as `u8` ([`Batch::images_u8`], a quarter of the bytes, for uploading to a GPU that converts them) instead of `f32` in `0..1` ([`Batch::images`]).",
         pub cache: CacheMode => "Keep images between epochs ([`CacheMode::Ram`]: decoded and resized, `--cache ram`). Batches are the same either way.",
