@@ -314,6 +314,10 @@ pub struct TrainConfig {
     /// `0.0` disables with zero overhead and is omitted from serialized JSON).
     #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub repeat_factor_t: f32,
+    /// Opt-in per-block gradient checkpointing for `VitStaBackbone` during training (default `false`;
+    /// omitted from serialized JSON when `false`, no-op on CNN / v1 models, never saved in inference config).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grad_checkpoint: bool,
 }
 
 /// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, orthogonalisation schedule,
@@ -441,6 +445,7 @@ impl Default for TrainConfig {
             save_every_steps: 0,
             keep_last_epochs: 0,
             repeat_factor_t: 0.0,
+            grad_checkpoint: false,
         }
     }
 }

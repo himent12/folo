@@ -97,7 +97,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         None => model_config_for(&req.arch, req.num_classes, req.head)?,
     };
     let imgsz = req.imgsz as usize;
-    let mut st = analyze_model(&mconf, imgsz, req.amp, true)?;
+    let mut st = analyze_model(&mconf, imgsz, req.amp, true, req.grad_checkpoint)?;
     let (params_b, buffers_b) = (mul(st.params, 4), mul(st.bn_buffers, 4));
     let mut fixed = trainable_fixed_bytes(req.optimizer, st.params, st.conv_weight_params, st.bn_buffers);
     if req.ema {
@@ -154,7 +154,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     let teacher = req.teacher_config.as_ref().or(fallback.as_ref()).or(primary);
     if teacher.is_some() || req.teacher_params.is_some() {
         let t_elem = if req.amp { 2 } else { 4 };
-        let t_stats = teacher.map(|tc| analyze_model(tc, imgsz, req.amp, false)).transpose()?;
+        let t_stats = teacher.map(|tc| analyze_model(tc, imgsz, req.amp, false, false)).transpose()?;
         let t_params =
             req.teacher_params.map(|p| p as u64).or_else(|| t_stats.as_ref().map(|s| s.params)).unwrap_or(0);
         fixed = add(fixed, mul(t_params, t_elem));
@@ -232,7 +232,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         max_single = max_single.max(mul(pairs.max(student).max(bank), 4));
     }
     let (fixed_bytes, eval) =
-        (add(pool_round(fixed), FIXED_WORKSPACE_BYTES), analyze_model(&mconf, imgsz, false, false)?);
+        (add(pool_round(fixed), FIXED_WORKSPACE_BYTES), analyze_model(&mconf, imgsz, false, false, false)?);
     Ok(FootprintDetails {
         fp: MemoryFootprint {
             model_params: usize::try_from(st.params).unwrap_or(usize::MAX),
@@ -426,10 +426,13 @@ impl ModelStats {
         self.push_conv(cin, cout, k, 1, h);
     }
     fn linear_bias(&mut self, cin: usize, cout: usize, tokens: usize) {
+        self.linear_bias_inner(cin, cout, tokens, true);
+    }
+    fn linear_bias_inner(&mut self, cin: usize, cout: usize, tokens: usize, count_train_act: bool) {
         let wp = mul(cout as u64, cin as u64);
         self.add_params(wp, cout as u64, wp.max(cout as u64), 0);
         let out_b = mul3(tokens as u64, cout as u64, 4);
-        self.add_act(mul(out_b, 2), out_b, out_b);
+        self.add_act(if count_train_act { mul(out_b, 2) } else { 0 }, out_b, out_b);
     }
     fn ws_qarep(&mut self, cin: usize, cout: usize, h: usize) {
         let (base, bn) = (mul(cout as u64, cin as u64), mul(cout as u64, 2));
@@ -534,6 +537,7 @@ impl ModelStats {
         in_ch: usize,
         [c_p2, c_p3, c_p4, c_p5]: [usize; 4],
         imgsz: usize,
+        grad_checkpoint: bool,
     ) {
         let (h2, h4, h8, h16, h32) = (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32);
         let g = imgsz / spec.patch_size;
@@ -545,13 +549,16 @@ impl ModelStats {
         self.add_params(0, add(add(pos_elems, reg_elems), mul(dim as u64, 2)), pos_elems.max(dim as u64), 0);
         let hidden = dim * spec.mlp_ratio;
         let f32_tok = mul3(toks as u64, dim as u64, 4);
-        for _ in 0..spec.depth {
+        for block_idx in 0..spec.depth {
+            let full = !grad_checkpoint || block_idx == 0;
             self.add_params(0, mul(dim as u64, 6), dim as u64, 0);
-            self.add_act(mul(f32_tok, 8), mul(f32_tok, 4), f32_tok);
-            self.linear_bias(dim, 3 * dim, toks);
-            self.linear_bias(dim, dim, toks);
-            self.linear_bias(dim, hidden, toks);
-            self.linear_bias(hidden, dim, toks);
+            // Per-block checkpointing retains only the block boundary input (plus upstream grad
+            // headroom) while one block rematerializes at a time; params and eval cost are unchanged.
+            self.add_act(mul(f32_tok, if full { 8 } else { 2 }), mul(f32_tok, 4), f32_tok);
+            self.linear_bias_inner(dim, 3 * dim, toks, full);
+            self.linear_bias_inner(dim, dim, toks, full);
+            self.linear_bias_inner(dim, hidden, toks, full);
+            self.linear_bias_inner(hidden, dim, toks, full);
         }
         let [cs4, cs8, cs16] = spec.sta_channels;
         self.conv(in_ch, cs4, 3, 1, h2);
@@ -646,15 +653,33 @@ fn analyze_cross_kd((sb, sc): (usize, usize), teacher: &FoloV2Config, imgsz: usi
     cross
 }
 
-fn analyze_model(cfg: &ModelConfig, imgsz: usize, amp: bool, record_convs: bool) -> Result<ModelStats> {
+fn analyze_model(
+    cfg: &ModelConfig,
+    imgsz: usize,
+    amp: bool,
+    record_convs: bool,
+    grad_checkpoint: bool,
+) -> Result<ModelStats> {
     if cfg.is_v2() {
-        Ok(analyze_folo_v2_model(&FoloV2Config::from_model_config(cfg)?, imgsz, amp, record_convs))
+        Ok(analyze_folo_v2_model(
+            &FoloV2Config::from_model_config(cfg)?,
+            imgsz,
+            amp,
+            record_convs,
+            grad_checkpoint,
+        ))
     } else {
         Ok(analyze_folo_model(cfg, imgsz, amp, record_convs))
     }
 }
 
-fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_convs: bool) -> ModelStats {
+fn analyze_folo_v2_model(
+    cfg: &FoloV2Config,
+    imgsz: usize,
+    amp: bool,
+    record_convs: bool,
+    grad_checkpoint: bool,
+) -> ModelStats {
     let (s, mut st) = (ScalingV2::of(cfg), ModelStats::new(amp, record_convs));
     let (h2, h4, h8, h16, h32) = (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32);
     let (c0, c1, c3, c4) = (s.ch(64), s.ch(128), s.ch(256), s.ch(512));
@@ -663,7 +688,7 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
     if let Some(vit_name) = &cfg.vit_backbone {
         let spec = crate::model::v2::VitBackboneSpec::from_name(vit_name)
             .expect("validated FoloV2Config::vit_backbone");
-        st.vit_sta_backbone(spec, cfg.in_channels, [c1, c4, c6, c9], imgsz);
+        st.vit_sta_backbone(spec, cfg.in_channels, [c1, c4, c6, c9], imgsz, grad_checkpoint);
     } else {
         if cfg.spd_stem {
             st.pw(4 * cfg.in_channels, c0, h2)

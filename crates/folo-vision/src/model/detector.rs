@@ -328,6 +328,18 @@ impl Detector {
         match_det!(self, |m| m.head.o2o_detach = detach)
     }
 
+    /// Enable or disable per-block gradient checkpointing on ViT backbones (no-op on CNN / v1 models).
+    pub fn set_grad_checkpoint(&mut self, on: bool) {
+        if let Detector::V2(m) = self {
+            m.set_grad_checkpoint(on);
+        }
+    }
+
+    /// Whether per-block gradient checkpointing is active (`false` on CNN / v1 models).
+    pub fn grad_checkpoint(&self) -> bool {
+        matches!(self, Detector::V2(m) if m.grad_checkpoint())
+    }
+
     /// Detached, fused, eval-mode clone on the same device and dtype.
     pub fn fused_eval_clone(&self) -> Result<Self> {
         match_det!(self, |m| Ok(m.fused_eval_clone()?.into()))

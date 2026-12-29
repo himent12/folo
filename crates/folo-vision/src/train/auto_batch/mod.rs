@@ -96,6 +96,9 @@ pub struct AutoBatchRequest {
     /// Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aux_head: bool,
+    /// Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT backbones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grad_checkpoint: bool,
 }
 
 macro_rules! auto_batch_builders {
@@ -136,11 +139,35 @@ impl AutoBatchRequest {
             teacher_arch,
             teacher_head: teacher_head.unwrap_or(HeadMode::O2m),
             teacher_params,
-            model_config: if cfg.compact_box == Some(true) || cfg.cls_channels.is_some() {
+            model_config: if cfg.compact_box == Some(true)
+                || cfg.cls_channels.is_some()
+                || (cfg.is_v2()
+                    && (cfg.v2_plus.is_some()
+                        || cfg.v2_iou_head.is_some()
+                        || cfg.v2_spd_stem.is_some()
+                        || cfg.v2_fullpad.is_some()
+                        || cfg.v2_fdr_loops.is_some()
+                        || cfg.v2_mhc_neck.is_some()
+                        || cfg.v2_wide_p5.is_some()
+                        || cfg.v2_spatial_pe.is_some()
+                        || cfg.v2_area_attn.is_some()
+                        || cfg.v2_aifi_layers.is_some()
+                        || cfg.v2_fdr_cls_ctx.is_some()
+                        || cfg.v2_fdr_edge_sample.is_some()
+                        || cfg.v2_vit_backbone.is_some()
+                        || cfg.v2_sparse_refine_k.is_some()
+                        || cfg.v2_sparse_refine_layers.is_some()))
+            {
                 let mut mc = footprint::model_config_for(&cfg.arch, num_classes, cfg.head)?;
                 mc.compact_box = cfg.compact_box == Some(true);
                 mc.cls_channels = cfg.cls_channels;
-                Some(mc)
+                if cfg.is_v2() {
+                    super::setup::apply_v2_overrides(cfg, &mut mc);
+                }
+                // Transfer runs may pass partial overrides (e.g. `v2_sparse_refine_layers` or
+                // `v2_fdr_edge_sample`) whose prerequisites live in the checkpoint; defer to
+                // the caller's `.with_model_config(mconf)` when standalone validation fails.
+                (!(cfg.transfer && mc.validate().is_err())).then_some(mc)
             } else {
                 None
             },
@@ -153,6 +180,7 @@ impl AutoBatchRequest {
             distill_vfm_rel_channels: None,
             distill_vfm_p3_channels: None,
             aux_head: cfg.aux_head_gain > 0.0,
+            grad_checkpoint: cfg.grad_checkpoint,
         };
         req.validate()?;
         Ok(req)
@@ -177,6 +205,8 @@ impl AutoBatchRequest {
         pub fn with_distill_vfm_p4_channels(channels: Option<usize>) => distill_vfm_p4_channels = channels;
         /// Enable or disable training-only auxiliary backbone supervision head accounting (`aux_head_gain > 0`).
         pub fn with_aux_head(enabled: bool) => aux_head = enabled;
+        /// Enable or disable per-block gradient checkpointing accounting (`grad_checkpoint = true`).
+        pub fn with_grad_checkpoint(enabled: bool) => grad_checkpoint = enabled;
     }
 
     /// Validate every request field before estimating memory or planning batch sizes.

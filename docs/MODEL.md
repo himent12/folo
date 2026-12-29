@@ -975,6 +975,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `save_every_steps` | 0 | opt-in mid-epoch snapshot & progress log cadence in global optimizer steps (`0` disables, omitted from serialized config); when `> 0`, emits a `log` progress line and atomically writes `weights/step.folo` (live + optional `ema.*` weights, `folo.kind = "weights"`, `folo.epoch`, `folo.step`) at multiples of `save_every_steps` before the last batch of an epoch (§8.3) |
 | `keep_last_epochs` | 0 | opt-in rolling retention count in `0..=100` (`0` disables, omitted from serialized config); when `> 0`, writes unfused `weights/epoch_NNN.folo` snapshots (`folo.kind = "weights"`, `folo.fused = "false"`, 1-based `folo.epoch`, epoch `folo.metrics`, live + optional `ema.*` weights, excluding `ema.__*` / `optim.*` / `sched.*` / `distill_adapter.*` / `aux_head.*`) off the training thread from the already-downloaded host checkpoint tensors and prunes older `epoch_<digits>.folo` snapshots for SWA model soups (§8.7) |
 | `repeat_factor_t` | 0.0 | opt-in class-balanced Repeat-Factor Sampling threshold `t ∈ [0.0, 1.0]` (Gupta et al. 2019; `0` disables with zero overhead and is omitted from serialized config); oversamples images containing rare classes (`r_c = max(1, sqrt(t / f_c))`, `r_i = max_{c ∈ i} r_c`) inside the training `DataLoader` with a constant per-epoch sample count so `batches_per_epoch`, LR schedules, and `--resume` stay exact (docs/DATA.md) |
+| `grad_checkpoint` | false | opt-in per-block activation (gradient) checkpointing for `VitStaBackbone` during training (§11.7; omitted from serialized config when `false`, no-op on CNN / v1 models, never saved in inference `ModelConfig`); saves only block inputs and rematerializes each `VitBlock` during backward (~60% peak live VRAM reduction at ~+25% step time, reflected in `--batch auto` footprint estimation) |
 
 **Layer-wise learning rates.** For example, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8`
 trains the final backbone stage at half the base LR and the stem at `0.5 · 0.8⁴ = 0.2048` times that LR.
@@ -2608,6 +2609,20 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
   `P4`, and `sta_p5_down` (depthwise `3×3` stride-2 Conv+BN with `Identity` activation, no SiLU) followed by
   `sta_p5_proj` (`1×1` Conv+BN+SiLU) produces `P5`. Spatial global average pooling of `P5` pairwise-averaged along
   channels produces `g_scene` (`[B, c9 / 2]` in `F32`) for `FullPadGate`.
+- **Per-block gradient checkpointing (`grad_checkpoint`):** opt-in training-only flag (`TrainConfig::grad_checkpoint` /
+  `--set grad_checkpoint=true`, `VitStaBackbone::set_grad_checkpoint`, `FoloV2Model::set_grad_checkpoint`,
+  `Detector::set_grad_checkpoint`; default `false`, omitted from serialized `TrainConfig` when `false`, never persisted
+  in `.folo` inference `ModelConfig`, no-op on CNN / v1 models). When `grad_checkpoint && is_grad_enabled()`, each
+  `VitBlock::forward_tokens` call runs under `folo_nn::checkpoint_module` (`folo_core::checkpoint`), saving only the
+  block's `F32` input tokens and rematerializing QKV/FlashAttn/MLP intermediates on backward with identical weights,
+  math, and gradients across CPU `F32`, GPU `F32`, GPU `F16` AMP, and frozen-backbone epochs (`freeze_backbone_epochs`).
+  Runs under `no_grad` (including eval/inference and GPU `ForwardPlans`, where `!is_grad_enabled()`) bypass
+  checkpointing with zero overhead (calling `.eval()` alone without `no_grad` still respects `is_grad_enabled()`).
+  `auto_batch` (`footprint.rs`) reflects the per-block activation reduction so `--batch auto` scales micro-batch size up cleanly.
+  Measured on RTX 4080 SUPER (`folo2-l + dinov2_s_reg4`, AMP + Tensor Cores): `640×640 B=8` drops from `6,425 → 2,571 MiB`
+  peak live VRAM (`−60.0%`, `782 → 300 MiB/img`, `116.9 → 146.6 ms/step` `+25.4%`); `640×640 B=16` drops from
+  `12,609 → 4,837 MiB` peak live (`−61.6%`, `13,903 → 6,283 MiB` pool held, avoiding WDDM paging); `800×800 B=8` drops
+  from `9,955 → 3,828 MiB` peak live (`−61.5%`, `1,220 → 454 MiB/img`, `218.1 → 273.2 ms/step` `+25.3%`).
 - **Optimizer grouping and transfer:** `StandardGroups` routes `pos_embed`, `register_tokens`, `ls1`, `ls2`, and
   `norm*.weight` to the no-weight-decay / no-Muon `bn` group (and all `.bias` tensors to `bias`). `Detector::backbone_parameters()`
   covers every ViT and STA parameter, so `backbone_lr_scale` and `freeze_backbone_epochs` apply uniformly.
