@@ -565,17 +565,19 @@ pub(super) fn cpu_sample_9pt_bwd(
 
     if out_elems == 0 {
         check_saved_gens()?;
+        // Use `vec![0.0; n]` + `Tensor::from_vec` instead of `Tensor::zeros` so `alloc_filled`
+        // cannot enter Rayon `par_chunks_mut` inside core autograd's `no_grad` guard.
         let df = need_feat
             .then(|| {
                 if feat_dt == DType::F32 {
-                    Ok(Tensor::zeros([b, d_s, h_l, w_l]))
+                    Tensor::from_vec(vec![0.0f32; feat_elems], [b, d_s, h_l, w_l])
                 } else {
                     Tensor::from_vec(vec![f16::from_f32(0.0); feat_elems], [b, d_s, h_l, w_l])
                 }
             })
             .transpose()?;
-        let dpx = need_px.then(|| Tensor::zeros([b, m]));
-        let dpy = need_py.then(|| Tensor::zeros([b, m]));
+        let dpx = need_px.then(|| Tensor::from_vec(vec![0.0f32; coord_elems], [b, m])).transpose()?;
+        let dpy = need_py.then(|| Tensor::from_vec(vec![0.0f32; coord_elems], [b, m])).transpose()?;
         return Ok(vec![df, dpx, dpy]);
     }
 
@@ -627,7 +629,14 @@ pub(super) fn cpu_sample_9pt_bwd(
         })
     };
 
-    if cfg!(not(target_arch = "wasm32")) && out_elems >= PAR_ELEMS_THRESHOLD && b > 1 {
+    // Core autograd wraps backward callbacks in thread-local `no_grad()`. Avoid nested Rayon joins
+    // when already executing on a Rayon worker so queued unrelated sibling tasks cannot inherit
+    // `no_grad()`, while preserving full parallel backward for callers outside Rayon.
+    if cfg!(not(target_arch = "wasm32"))
+        && out_elems >= PAR_ELEMS_THRESHOLD
+        && b > 1
+        && rayon::current_thread_index().is_none()
+    {
         let px_s = PreparedInput::prealloc_scratch(px_saved, coord_elems);
         let py_s = PreparedInput::prealloc_scratch(py_saved, coord_elems);
         let g_s = PreparedInput::prealloc_scratch(g, out_elems);
