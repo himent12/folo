@@ -4,6 +4,7 @@
 mod depthwise;
 mod forward;
 mod halo;
+mod halo_up2x;
 mod input_grad;
 mod sites;
 pub(crate) mod split;
@@ -37,8 +38,11 @@ pub(crate) static DEFS: &[&crate::pipeline::KernelDef] = &[
     &depthwise::DEPTHWISE_GRAD,
     &halo::HALO,
     &halo::HALO_RES,
+    &halo::HALO_OUT3,
+    &halo::HALO_OUT3_TANH,
     &halo::HALO_SILU,
     &halo::HALO_SILU_RES,
+    &halo_up2x::HALO_UP2X,
     &input_grad::PHASE_PACK,
     &input_grad::SUBPIXEL_PACK,
     &split::SPLIT_FINISH,

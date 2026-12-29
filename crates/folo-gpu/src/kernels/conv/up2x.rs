@@ -143,6 +143,9 @@ pub fn conv2d_up2x(
         ctx.clear(y, u.dtype.bytes(out_elems));
         return Ok(());
     }
+    if super::halo_up2x::try_dispatch(ctx, u, (x, at), weight, bias, y)? {
+        return Ok(());
+    }
     limit_error_if!(u.n.saturating_mul(4) > 65_535, "conv2d_up2x: batch * 4 exceeds 65535".into());
     let pairs = prod(&[u.c_out, u.c_in])?;
     let wq = if pairs > 0 {

@@ -1,6 +1,7 @@
 // Elementwise unary functions on vec4<f32> (`UnaryOp::code` in `kernels/elementwise.rs`).
 fn tanh_safe(x: vec4<f32>) -> vec4<f32> {
-    return select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0));
+    let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+    return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, is_nan);
 }
 
 fn unary4(op: u32, x: vec4<f32>, a: f32) -> vec4<f32> {

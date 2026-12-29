@@ -23,6 +23,7 @@ use crate::config::{MemoryKind, WorldModelConfig};
 use crate::error::{Result, WorldError};
 use crate::vae::WorldVae;
 
+pub(crate) use blocks::residual_conv;
 pub use blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 pub use delta_memory::{DeltaMemoryCell, default_delta_heads};
 pub use dit::{

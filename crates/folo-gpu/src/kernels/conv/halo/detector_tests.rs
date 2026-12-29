@@ -126,7 +126,7 @@ fn detector_strips_match_implicit_gemm_and_partial_order() {
                 &mut rng,
                 &d,
                 (h, w, stride),
-                (residual, true, 0.15, want, false),
+                (residual, HaloAct::Silu, 0.15, want, false),
                 (
                     &[0, co / 2 - 1, co - 1],
                     &[(0, 0), (0, w - 1), (1, 3), (2, 8), (h - 1, 0), (h - 1, w - 1)],

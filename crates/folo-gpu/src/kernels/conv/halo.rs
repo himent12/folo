@@ -14,6 +14,8 @@ use crate::kernels::push_uz;
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 use crate::{DType, UnaryOp};
 
+use shader::HaloAct;
+
 #[derive(Clone, Copy)]
 struct Strip {
     // Geometry in output space. Each invocation writes one four-pixel
@@ -27,6 +29,7 @@ struct Strip {
 }
 
 const FLOW: Strip = Strip { rows: 2, cols: 32, channels: 32, lanes: 4, stride: 1, rgb: false };
+const OUT3: Strip = Strip { rows: 8, cols: 32, channels: 3, lanes: 3, stride: 1, rgb: false };
 
 // Fixed shapes keep the generator bounded, including for on-disk kernel lists.
 // 3×3 filters on RGB have 27 scalar taps. All other strips use 9 vectors
@@ -55,15 +58,21 @@ const HALO_ST: &[Access] = &[Access::Read, Access::Read, Access::Read, Access::R
 const HALO_RES_ST: &[Access] = &[Access::Read, Access::Read, Access::Read, Access::ReadWrite, Access::Read];
 
 pub(super) static HALO: KernelDef =
-    KernelDef::generated("conv_halo", HALO_ST, |_| shader::strip_shader(FLOW, false, false));
-pub(super) static HALO_RES: KernelDef =
-    KernelDef::generated("conv_halo_res", HALO_RES_ST, |_| shader::strip_shader(FLOW, true, false));
+    KernelDef::generated("conv_halo", HALO_ST, |_| shader::strip_shader(FLOW, false, HaloAct::Identity));
+pub(super) static HALO_RES: KernelDef = KernelDef::generated("conv_halo_res", HALO_RES_ST, |_| {
+    shader::strip_shader(FLOW, true, HaloAct::Identity)
+});
+pub(super) static HALO_OUT3: KernelDef =
+    KernelDef::generated("conv_halo_out3", HALO_ST, |_| shader::strip_shader(OUT3, false, HaloAct::Identity));
+pub(super) static HALO_OUT3_TANH: KernelDef = KernelDef::generated("conv_halo_out3_tanh", HALO_ST, |_| {
+    shader::strip_shader(OUT3, false, HaloAct::Tanh)
+});
 pub(super) static HALO_SILU: KernelDef = KernelDef::generated("conv_halo_silu", HALO_ST, |spec| {
-    shader::strip_shader(silu_strip(spec.get_u32("MODE", SMALL)), false, true)
+    shader::strip_shader(silu_strip(spec.get_u32("MODE", SMALL)), false, HaloAct::Silu)
 });
 pub(super) static HALO_SILU_RES: KernelDef =
     KernelDef::generated("conv_halo_silu_res", HALO_RES_ST, |spec| {
-        shader::strip_shader(silu_strip(spec.get_u32("MODE", SMALL)), true, true)
+        shader::strip_shader(silu_strip(spec.get_u32("MODE", SMALL)), true, HaloAct::Silu)
     });
 
 fn partition(g: &GemmDesc, tile: TileConfig) -> (usize, usize) {
@@ -84,16 +93,37 @@ fn packet_count(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<usize>
         || d.groups != 1
         || d.win != Window2d::square(3, 1, 1)
         || d.act != UnaryOp::Identity
-        || !(3840..=131072).contains(&g.n)
-        || !matches!(d.c_in, 64 | 96 | 128 | 192 | 256)
-        || !matches!(d.c_out, 64 | 96 | 128)
-        || d.h < 24
-        || d.w < 64
+        || !(3840..=262144).contains(&g.n)
+        || !matches!(d.c_in, 32 | 64 | 96 | 128 | 192 | 256)
+        || !matches!(d.c_out, 32 | 64 | 96 | 128)
+        || !(24..=1024).contains(&d.h)
+        || !(64..=1024).contains(&d.w)
         || !d.h.is_multiple_of(2)
         || !d.w.is_multiple_of(32)
         || !g.b.offset.is_multiple_of(4)
         || (d.n > 1 && !g.b.outer.is_multiple_of(4))
         || d.n.saturating_mul(d.c_out / FLOW.channels) > 65_535
+    {
+        return None;
+    }
+    packets(g, tile)
+}
+
+fn out3_packets(d: &Conv2dDesc, g: &GemmDesc, tile: TileConfig) -> Option<usize> {
+    if d.n == 0
+        || d.groups != 1
+        || d.win != Window2d::square(3, 1, 1)
+        || !matches!(d.act, UnaryOp::Identity | UnaryOp::Tanh)
+        || d.c_out != 3
+        || !matches!(d.c_in, 16 | 32 | 64 | 96 | 128)
+        || !(4096..=262144).contains(&g.n)
+        || !(OUT3.rows..=1024).contains(&d.h)
+        || !(OUT3.cols..=1024).contains(&d.w)
+        || !d.h.is_multiple_of(OUT3.rows)
+        || !d.w.is_multiple_of(OUT3.cols)
+        || !g.b.offset.is_multiple_of(4)
+        || (d.n > 1 && !g.b.outer.is_multiple_of(4))
+        || d.n > 65_535
     {
         return None;
     }
@@ -198,6 +228,10 @@ pub(super) fn try_dispatch(
     let spec = Spec::new().f16(d.dtype == DType::F16);
     let (def, spec, shape, chunk) = if let Some(chunk) = packet_count(d, g, tile) {
         (if res.is_some() { &HALO_RES } else { &HALO }, spec, FLOW, chunk)
+    } else if res.is_none()
+        && let Some(chunk) = out3_packets(d, g, tile)
+    {
+        (if d.act == UnaryOp::Tanh { &HALO_OUT3_TANH } else { &HALO_OUT3 }, spec, OUT3, chunk)
     } else if let Some((mode, chunk)) = detector(d, g, tile) {
         let def = if res.is_some() { &HALO_SILU_RES } else { &HALO_SILU };
         (def, spec.u32("MODE", mode), silu_strip(mode), chunk)
@@ -219,6 +253,14 @@ pub(super) fn try_dispatch(
     let packets = if shape.rgb { 1 } else { d.c_in / 4 };
     let x_stride4 = if d.n > 1 { g.b.outer / 4 } else { 0 };
     let y_stride4 = d.c_out * h * w4;
+    let x_end4 = (d.n - 1)
+        .checked_mul(x_stride4)
+        .and_then(|s| s.checked_add(g.b.offset / 4))
+        .and_then(|s| s.checked_add(d.c_in * d.h * (d.w / 4)));
+    let y_end4 = d.n.checked_mul(y_stride4);
+    if x_end4.is_none_or(|v| v > u32::MAX as usize) || y_end4.is_none_or(|v| v > u32::MAX as usize) {
+        return Ok(false);
+    }
     let params =
         push_uz(Params::new(), &[h, w4, g.b.offset / 4, packets, chunk, m_tiles, x_stride4, y_stride4])?;
     let groups = [(w / shape.cols) as u32, (h / shape.rows) as u32, z as u32];
@@ -242,7 +284,7 @@ pub(super) mod tests {
         rng: &mut Rng,
         d: &Conv2dDesc,
         (oh, ow, stride): (usize, usize, usize),
-        (residual, silu, scale, want_name, want_split_base): (bool, bool, f32, &str, bool),
+        (residual, act, scale, want_name, want_split_base): (bool, HaloAct, f32, &str, bool),
         (channels, points, tol): (&[usize], &[(usize, usize)], f64),
     ) -> (
         Vec<f32>,
@@ -314,7 +356,11 @@ pub(super) mod tests {
                                 * f64::from(w[m * d.c_in * 9 + k]);
                         }
                     }
-                    let expected = if silu { sum / (1.0 + (-sum).exp()) } else { sum };
+                    let expected = match act {
+                        HaloAct::Identity => sum,
+                        HaloAct::Silu => sum / (1.0 + (-sum).exp()),
+                        HaloAct::Tanh => sum.tanh(),
+                    };
                     let value = f64::from(actual[out_idx]);
                     assert!(
                         (value - expected).abs() < tol,
@@ -342,14 +388,40 @@ pub(super) mod tests {
             (Conv2dDesc { h: 24, w: 160, c_in: 128, c_out: 128, ..d.clone() }, 0, Some(4)),
             (Conv2dDesc { h: 64, c_out: 96, ..d.clone() }, 0, Some(16)),
             (Conv2dDesc { n: 2, ..d.clone() }, 0, Some(16)),
+            (Conv2dDesc { c_in: 32, c_out: 32, h: 256, w: 256, ..d.clone() }, 0, Some(8)),
+            (Conv2dDesc { c_in: 64, c_out: 32, h: 256, w: 256, ..d.clone() }, 0, Some(16)),
+            (Conv2dDesc { c_in: 32, c_out: 32, h: 384, w: 640, ..d.clone() }, 0, Some(8)),
         ] {
             assert_eq!(plan(&desc, off), want, "{desc:?} off={off}");
         }
         let low = Conv2dDesc { h: 64, w: 64, ..d.clone() };
         assert_eq!(packet_count(&low, &low.gemm_view(low.h, low.w, true), TileConfig::SMALL_16K), Some(2));
         assert!(FLOW.smem_bytes() <= 16_384);
+        assert!(OUT3.smem_bytes() <= 16_384);
         for mode in 0..=MAX_SILU_MODE {
             assert!(silu_strip(mode).smem_bytes() <= 16_384, "mode={mode}");
+        }
+        let out3_plan = |desc: &Conv2dDesc, offset| {
+            let mut g = desc.gemm_view(desc.h, desc.w, true);
+            g.b.offset = offset;
+            out3_packets(desc, &g, TileConfig::ROWS16)
+        };
+        let out3_base = conv_desc((1, 32, 256, 256, 3, 1, sq(3, 1, 1)), UnaryOp::Tanh, DType::F32);
+        for (desc, off, want) in [
+            (out3_base.clone(), 0, Some(8)),
+            (Conv2dDesc { act: UnaryOp::Identity, ..out3_base.clone() }, 4, Some(8)),
+            (Conv2dDesc { c_in: 64, h: 64, w: 64, ..out3_base.clone() }, 0, Some(8)),
+            (Conv2dDesc { n: 16, c_in: 32, h: 256, w: 256, ..out3_base.clone() }, 0, Some(8)),
+            (Conv2dDesc { c_in: 16, h: 384, w: 640, ..out3_base.clone() }, 0, Some(4)),
+            (out3_base.clone(), 1, None),
+            (Conv2dDesc { c_out: 4, ..out3_base.clone() }, 0, None),
+            (Conv2dDesc { c_in: 8, ..out3_base.clone() }, 0, None),
+            (Conv2dDesc { h: 252, ..out3_base.clone() }, 0, None),
+            (Conv2dDesc { w: 240, ..out3_base.clone() }, 0, None),
+            (Conv2dDesc { h: 32, w: 64, ..out3_base.clone() }, 0, None),
+            (Conv2dDesc { act: UnaryOp::Silu, ..out3_base }, 0, None),
+        ] {
+            assert_eq!(out3_plan(&desc, off), want, "out3 {desc:?} off={off}");
         }
         for other in [
             Conv2dDesc { h: 64, ..d.clone() },
@@ -393,7 +465,7 @@ pub(super) mod tests {
                         &mut rng,
                         &d,
                         (SIDE, SIDE, 1),
-                        (residual, false, 0.1, want, batch == 1),
+                        (residual, HaloAct::Identity, 0.1, want, batch == 1),
                         (
                             &[0, 7, 8, 31, 32, 63],
                             &[(0, 0), (0, 63), (1, 3), (2, 31), (3, 32), (62, 60), (63, 0), (63, 63)],
@@ -424,6 +496,106 @@ pub(super) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vae_32ch_and_out3_strips_match_implicit_gemm() {
+        let ctx = private_gpu!();
+        ctx.set_tensor_cores(false);
+        let mut rng = Rng::new(71309);
+        const SIDE: usize = 64;
+        for &dtype in f16_dtypes(&ctx) {
+            let tol = if dtype == DType::F16 { 5e-4 } else { 2e-6 };
+            for (c_in, c_out, batch, residual) in
+                [(32, 32, 1, false), (32, 32, 4, true), (64, 32, 1, false), (64, 32, 2, true)]
+            {
+                if (residual && ctx.caps().max_storage_buffers < 5)
+                    || FLOW.smem_bytes() > ctx.caps().max_workgroup_storage
+                {
+                    continue;
+                }
+                let d = conv_desc((batch, c_in, SIDE, SIDE, c_out, 1, sq(3, 1, 1)), UnaryOp::Identity, dtype);
+                let want = if residual { HALO_RES.name } else { HALO.name };
+                let (_, _, _, _, _, _, g, tile) = check_halo_case(
+                    &ctx,
+                    &mut rng,
+                    &d,
+                    (SIDE, SIDE, 1),
+                    (residual, HaloAct::Identity, 0.1, want, false),
+                    (&[0, 15, 31], &[(0, 0), (0, SIDE - 1), (1, 3), (SIDE - 1, SIDE - 1)], tol),
+                );
+                assert!(packet_count(&d, &g, tile).is_some());
+            }
+            if OUT3.smem_bytes() > ctx.caps().max_workgroup_storage {
+                continue;
+            }
+            for (c_in, batch, act, halo_act, want) in [
+                (32, 1, UnaryOp::Identity, HaloAct::Identity, HALO_OUT3.name),
+                (32, 2, UnaryOp::Tanh, HaloAct::Tanh, HALO_OUT3_TANH.name),
+                (64, 1, UnaryOp::Tanh, HaloAct::Tanh, HALO_OUT3_TANH.name),
+            ] {
+                let d = conv_desc((batch, c_in, SIDE, SIDE, 3, 1, sq(3, 1, 1)), act, dtype);
+                let (x, _, _gx, gw, gb, _, g, tile) = check_halo_case(
+                    &ctx,
+                    &mut rng,
+                    &d,
+                    (SIDE, SIDE, 1),
+                    (false, halo_act, 0.15, want, false),
+                    (&[0, 1, 2], &[(0, 0), (0, SIDE - 1), (3, 17), (SIDE - 1, SIDE - 1)], tol),
+                );
+                assert!(out3_packets(&d, &g, tile).is_some());
+                let _ng = folo_core::no_grad();
+                let aliased = upload_tensor(&ctx, &x, dtype);
+                assert!(
+                    !try_dispatch(&ctx, &d, &g, tile, aliased.raw(), gw.raw(), gb.raw(), None, aliased.raw())
+                        .unwrap()
+                );
+                if act == UnaryOp::Tanh && batch == 1 && c_in == 32 {
+                    let mut x_nan = vec![0.0f32; c_in * SIDE * SIDE];
+                    x_nan[0] = f32::NAN;
+                    let gx_nan = upload_tensor(&ctx, &x_nan, dtype);
+                    let gy_nan = upload_tensor(&ctx, &vec![0.0f32; 3 * SIDE * SIDE], dtype);
+                    let names = trace_names(&ctx, || {
+                        conv2d_input(
+                            &ctx,
+                            &d,
+                            (gx_nan.raw(), ConvInput { offset: 0, n_stride: 0 }),
+                            gw.raw(),
+                            Some(gb.raw()),
+                            gy_nan.raw(),
+                            None,
+                        )
+                        .unwrap();
+                    });
+                    assert_eq!(names, [HALO_OUT3_TANH.name]);
+                    let out = gy_nan.to_vec().unwrap();
+                    assert!(out[0].is_nan(), "conv_halo_out3_tanh must preserve NaN ({dtype:?})");
+                }
+            }
+        }
+        if ctx.caps().shader_f16 && ctx.caps().coop_f16 {
+            ctx.set_tensor_cores(true);
+            let d = conv_desc((1, 32, SIDE, SIDE, 3, 1, sq(3, 1, 1)), UnaryOp::Tanh, DType::F16);
+            let gx = upload_tensor(&ctx, &draw(&mut rng, 32 * SIDE * SIDE, 0.1, DType::F16), DType::F16);
+            let gw = upload_tensor(&ctx, &draw(&mut rng, 3 * 32 * 9, 0.1, DType::F16), DType::F16);
+            let gb = upload_tensor(&ctx, &draw(&mut rng, 3, 0.1, DType::F16), DType::F16);
+            let gy = upload_tensor(&ctx, &vec![0.0f32; 3 * SIDE * SIDE], DType::F16);
+            let _ng = folo_core::no_grad();
+            let names = trace_names(&ctx, || {
+                conv2d_input(
+                    &ctx,
+                    &d,
+                    (gx.raw(), ConvInput { offset: 0, n_stride: 0 }),
+                    gw.raw(),
+                    Some(gb.raw()),
+                    gy.raw(),
+                    None,
+                )
+                .unwrap();
+            });
+            assert_eq!(names, [HALO_OUT3_TANH.name]);
+            ctx.set_tensor_cores(false);
         }
     }
 }

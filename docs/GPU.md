@@ -1116,14 +1116,19 @@ fits the strip (all strips use `<= 7,488` bytes, well under WebGPU's 16 KiB
 floor) when gradient recording is disabled and a default convolution plan is
 used, for any batch size with `N * m_tiles <= 65,535` (batch folded into
 `group.z`). F16 cooperative matrices retain priority except on thin 3×3
-layers (`C_out <= 8` or `C_in <= 8, C_out <= 16`) where `HALO_SILU` is faster.
-For flow models, biased, ungrouped, stride-one 3×3 with padding and dilation
-one and identity activation qualifies (`conv_halo` / `conv_halo_res`). Filters
-may have 64, 96, 128, 192 or 256 inputs and 64, 96 or 128 outputs. The input
-offset (and per-image stride when `N > 1`) must be four-element aligned. The
-image has even height ≥ 24, width ≥ 64 divisible by 32 and 3,840–131,072
-pixels. Output aliases and K partitions that cannot be covered by equal chunks
-of complete 36-tap packets keep the original dispatch.
+layers (`C_out <= 8` or `C_in <= 8, C_out <= 16` for `HALO_SILU`, and
+3-channel `Identity`/`Tanh` RGB heads for `HALO_OUT3` / `HALO_OUT3_TANH`).
+For flow and VAE models, biased, ungrouped, stride-one 3×3 with padding and
+dilation one and identity activation qualifies (`conv_halo` / `conv_halo_res`).
+Filters may have 32, 64, 96, 128, 192 or 256 inputs and 32, 64, 96 or 128
+outputs. The input offset (and per-image stride when `N > 1`) must be
+four-element aligned. The image has even height ≥ 24, width ≥ 64 divisible by
+32 and 3,840–262,144 pixels (`<= 1024` per side). Biased 3-channel RGB heads
+(`C_in ∈ {16, 32, 64, 96, 128}`, `C_out = 3`, `Identity` or `Tanh`,
+`8 | H`, `32 | W`, `4,096–262,144` pixels) dispatch the 64-thread `8×32×3`
+strip (`conv_halo_out3` / `conv_halo_out3_tanh`, 6,832 B SMEM). Output aliases
+and K partitions that cannot be covered by equal chunks of complete 36-tap
+packets keep the original dispatch.
 
 Run `cargo bench -p folo-gpu --bench halo` for synchronized microseconds
 per call. A seeded batch runs both the ordinary gradient-enabled forward
@@ -1698,11 +1703,14 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   (both inference and GPU training); `conv2d_add` (`kernels::conv::conv2d_input_add`, `gemm_res` / `coop_gemm_res` /
   `conv_split_finish_res`, requiring `max_storage_buffers >= 5`) adds a dense residual in F32 registers before the
   final activation/store (eliminating separate residual `Add` dispatches in `AdaGnResBlock`, `GnResBlock`, and
-  `SpatialMemoryCell`); `conv2d_up2x` (`kernels::conv::up2x`, `conv2d_up2x_pack` + batched `CONV_MODE=1, UP2X=true`
-  4-quadrant `2×2` implicit GEMM with direct scatter or `conv_up2x_split_finish`, plus `conv2d_up2x_dx_pack` + exact
-  `4×4 s2 p1` conv for `dX` and `4×4 s2 p1` F32 weight-grad + `conv2d_up2x_dw_fold` for `dW`) computes
-  `Conv3x3(Upsample2x(x), w, bias)` algebraically identically with 2.25× fewer MACs and saves only coarse `x` on the
-  autograd tape (used by `OmniDynamicsCore` and `FlowWorldModel` `UpStage`s);
+  `SpatialMemoryCell`, and `WorldVae`); `conv2d_up2x` (`kernels::conv::up2x`, using the single-dispatch
+  WebGPU-portable `4×16×32` halo strip `conv_halo_up2x` (`kernels::conv::halo_up2x`, 6,912 B SMEM,
+  coalesced `vec4<T>` I/O, zero temporary packing buffer) for eligible inference calls and falling back to
+  `conv2d_up2x_pack` + batched `CONV_MODE=1, UP2X=true` 4-quadrant `2×2` implicit GEMM with direct scatter
+  or `conv_up2x_split_finish`, plus `conv2d_up2x_dx_pack` + exact `4×4 s2 p1` conv for `dX` and
+  `4×4 s2 p1` F32 weight-grad + `conv2d_up2x_dw_fold` for `dW`) computes `Conv3x3(Upsample2x(x), w, bias)`
+  algebraically identically with 2.25× fewer MACs and saves only coarse `x` on the autograd tape (used by
+  `OmniDynamicsCore`, `FlowWorldModel` `UpStage`s, and `WorldVae` `Nearest` `VaeUpBlock`s);
   `batch_norm_act` / `batch_norm_act_backward` are the BatchNorm kernels above (`Tensor::batch_norm_act_train`,
   recorded by folo-nn's `BatchNorm2d` as one custom op); `layer_norm` / `layer_norm_backward`, `layer_norm_adaln` /
   `layer_norm_adaln_backward`, `rms_norm` / `rms_norm_backward`, `group_norm` / `group_norm_backward`,

@@ -3,6 +3,7 @@
 
 #[path = "../common/mod.rs"]
 pub(crate) mod common;
+mod fast_codec;
 mod sota;
 mod trainer;
 

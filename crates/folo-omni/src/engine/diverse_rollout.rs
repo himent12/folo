@@ -682,7 +682,7 @@ pub fn sample_diverse_futures<M: OmniModel>(
                 let rgb_neg1 = if is_pixel_identity {
                     sampled.frame.clone()
                 } else {
-                    codec.decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
+                    codec.decode_neg_one(&sampled.frame)?
                 };
                 let (fb, fc, fh, fw) = rgb_neg1.dims4()?;
                 ensure_omni!(
