@@ -29,8 +29,8 @@ pub(super) unsafe fn rotate_2d_head_avx2<const INV: bool>(
 ) {
     let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
     let (chp, shp, cwp, swp) = (ch_r.as_ptr(), sh_r.as_ptr(), cw_r.as_ptr(), sw_r.as_ptr());
-    let neg1_8 = _mm256_set1_ps(-1.0f32);
-    let neg1_4 = _mm_set1_ps(-1.0f32);
+    let neg0_8 = _mm256_set1_ps(-0.0f32);
+    let neg0_4 = _mm_set1_ps(-0.0f32);
     let mut j = 0usize;
     // SAFETY: `src`/`dst` have length `4 * q`, tables have length `q`, and each loop checks bounds.
     unsafe {
@@ -40,7 +40,7 @@ pub(super) unsafe fn rotate_2d_head_avx2<const INV: bool>(
             let c = _mm256_loadu_ps(chp.add(j));
             let mut s = _mm256_loadu_ps(shp.add(j));
             if INV {
-                s = _mm256_mul_ps(s, neg1_8);
+                s = _mm256_xor_ps(s, neg0_8);
             }
             _mm256_storeu_ps(dp.add(j), _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)));
             _mm256_storeu_ps(dp.add(q + j), _mm256_add_ps(_mm256_mul_ps(a, s), _mm256_mul_ps(b, c)));
@@ -50,7 +50,7 @@ pub(super) unsafe fn rotate_2d_head_avx2<const INV: bool>(
             let c = _mm256_loadu_ps(cwp.add(j));
             let mut s = _mm256_loadu_ps(swp.add(j));
             if INV {
-                s = _mm256_mul_ps(s, neg1_8);
+                s = _mm256_xor_ps(s, neg0_8);
             }
             _mm256_storeu_ps(dp.add(2 * q + j), _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)));
             _mm256_storeu_ps(dp.add(3 * q + j), _mm256_add_ps(_mm256_mul_ps(a, s), _mm256_mul_ps(b, c)));
@@ -62,7 +62,7 @@ pub(super) unsafe fn rotate_2d_head_avx2<const INV: bool>(
             let c = _mm_loadu_ps(chp.add(j));
             let mut s = _mm_loadu_ps(shp.add(j));
             if INV {
-                s = _mm_mul_ps(s, neg1_4);
+                s = _mm_xor_ps(s, neg0_4);
             }
             _mm_storeu_ps(dp.add(j), _mm_sub_ps(_mm_mul_ps(a, c), _mm_mul_ps(b, s)));
             _mm_storeu_ps(dp.add(q + j), _mm_add_ps(_mm_mul_ps(a, s), _mm_mul_ps(b, c)));
@@ -72,7 +72,7 @@ pub(super) unsafe fn rotate_2d_head_avx2<const INV: bool>(
             let c = _mm_loadu_ps(cwp.add(j));
             let mut s = _mm_loadu_ps(swp.add(j));
             if INV {
-                s = _mm_mul_ps(s, neg1_4);
+                s = _mm_xor_ps(s, neg0_4);
             }
             _mm_storeu_ps(dp.add(2 * q + j), _mm_sub_ps(_mm_mul_ps(a, c), _mm_mul_ps(b, s)));
             _mm_storeu_ps(dp.add(3 * q + j), _mm_add_ps(_mm_mul_ps(a, s), _mm_mul_ps(b, c)));
@@ -105,8 +105,8 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
 ) {
     let (gh, gw, q) = (tabs.gh, tabs.gw, tabs.q);
     let row_len = gw * d;
-    let neg1_8 = _mm256_set1_ps(-1.0f32);
-    let neg1_4 = _mm_set1_ps(-1.0f32);
+    let neg0_8 = _mm256_set1_ps(-0.0f32);
+    let neg0_4 = _mm_set1_ps(-0.0f32);
     for r in 0..row_count {
         let yi = (row0 + r) % gh;
         let (ch_r, sh_r) = (&tabs.ch[yi * q..(yi + 1) * q], &tabs.sh[yi * q..(yi + 1) * q]);
@@ -121,22 +121,22 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
                     let mut sh0 = _mm256_loadu_ps(sh_r.as_ptr());
                     let mut sh1 = _mm256_loadu_ps(sh_r.as_ptr().add(8));
                     if INV {
-                        sh0 = _mm256_mul_ps(sh0, neg1_8);
-                        sh1 = _mm256_mul_ps(sh1, neg1_8);
+                        sh0 = _mm256_xor_ps(sh0, neg0_8);
+                        sh1 = _mm256_xor_ps(sh1, neg0_8);
                     }
                     for xi in 0..gw {
                         let sp = src_row.as_ptr().add(xi * 64);
                         let dp = dst_row.as_mut_ptr().add(xi * 64);
-                        let (a0, a1) = (_mm256_loadu_ps(sp), _mm256_loadu_ps(sp.add(8)));
-                        let (b0, b1) = (_mm256_loadu_ps(sp.add(16)), _mm256_loadu_ps(sp.add(24)));
+                        let (a0, b0) = (_mm256_loadu_ps(sp), _mm256_loadu_ps(sp.add(16)));
                         _mm256_storeu_ps(dp, _mm256_sub_ps(_mm256_mul_ps(a0, ch0), _mm256_mul_ps(b0, sh0)));
-                        _mm256_storeu_ps(
-                            dp.add(8),
-                            _mm256_sub_ps(_mm256_mul_ps(a1, ch1), _mm256_mul_ps(b1, sh1)),
-                        );
                         _mm256_storeu_ps(
                             dp.add(16),
                             _mm256_add_ps(_mm256_mul_ps(a0, sh0), _mm256_mul_ps(b0, ch0)),
+                        );
+                        let (a1, b1) = (_mm256_loadu_ps(sp.add(8)), _mm256_loadu_ps(sp.add(24)));
+                        _mm256_storeu_ps(
+                            dp.add(8),
+                            _mm256_sub_ps(_mm256_mul_ps(a1, ch1), _mm256_mul_ps(b1, sh1)),
                         );
                         _mm256_storeu_ps(
                             dp.add(24),
@@ -145,25 +145,29 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
 
                         let cwp = tabs.cw.as_ptr().add(xi * 16);
                         let swp = tabs.sw.as_ptr().add(xi * 16);
-                        let (cw0, cw1) = (_mm256_loadu_ps(cwp), _mm256_loadu_ps(cwp.add(8)));
-                        let (mut sw0, mut sw1) = (_mm256_loadu_ps(swp), _mm256_loadu_ps(swp.add(8)));
+                        let cw0 = _mm256_loadu_ps(cwp);
+                        let mut sw0 = _mm256_loadu_ps(swp);
                         if INV {
-                            sw0 = _mm256_mul_ps(sw0, neg1_8);
-                            sw1 = _mm256_mul_ps(sw1, neg1_8);
+                            sw0 = _mm256_xor_ps(sw0, neg0_8);
                         }
-                        let (a2, a3) = (_mm256_loadu_ps(sp.add(32)), _mm256_loadu_ps(sp.add(40)));
-                        let (b2, b3) = (_mm256_loadu_ps(sp.add(48)), _mm256_loadu_ps(sp.add(56)));
+                        let (a2, b2) = (_mm256_loadu_ps(sp.add(32)), _mm256_loadu_ps(sp.add(48)));
                         _mm256_storeu_ps(
                             dp.add(32),
                             _mm256_sub_ps(_mm256_mul_ps(a2, cw0), _mm256_mul_ps(b2, sw0)),
                         );
                         _mm256_storeu_ps(
-                            dp.add(40),
-                            _mm256_sub_ps(_mm256_mul_ps(a3, cw1), _mm256_mul_ps(b3, sw1)),
-                        );
-                        _mm256_storeu_ps(
                             dp.add(48),
                             _mm256_add_ps(_mm256_mul_ps(a2, sw0), _mm256_mul_ps(b2, cw0)),
+                        );
+                        let cw1 = _mm256_loadu_ps(cwp.add(8));
+                        let mut sw1 = _mm256_loadu_ps(swp.add(8));
+                        if INV {
+                            sw1 = _mm256_xor_ps(sw1, neg0_8);
+                        }
+                        let (a3, b3) = (_mm256_loadu_ps(sp.add(40)), _mm256_loadu_ps(sp.add(56)));
+                        _mm256_storeu_ps(
+                            dp.add(40),
+                            _mm256_sub_ps(_mm256_mul_ps(a3, cw1), _mm256_mul_ps(b3, sw1)),
                         );
                         _mm256_storeu_ps(
                             dp.add(56),
@@ -177,8 +181,8 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
                     let mut sh0 = _mm256_loadu_ps(sh_r.as_ptr());
                     let mut sh1 = _mm_loadu_ps(sh_r.as_ptr().add(8));
                     if INV {
-                        sh0 = _mm256_mul_ps(sh0, neg1_8);
-                        sh1 = _mm_mul_ps(sh1, neg1_4);
+                        sh0 = _mm256_xor_ps(sh0, neg0_8);
+                        sh1 = _mm_xor_ps(sh1, neg0_4);
                     }
                     for xi in 0..gw {
                         let sp = src_row.as_ptr().add(xi * 48);
@@ -198,8 +202,8 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
                         let (cw0, cw1) = (_mm256_loadu_ps(cwp), _mm_loadu_ps(cwp.add(8)));
                         let (mut sw0, mut sw1) = (_mm256_loadu_ps(swp), _mm_loadu_ps(swp.add(8)));
                         if INV {
-                            sw0 = _mm256_mul_ps(sw0, neg1_8);
-                            sw1 = _mm_mul_ps(sw1, neg1_4);
+                            sw0 = _mm256_xor_ps(sw0, neg0_8);
+                            sw1 = _mm_xor_ps(sw1, neg0_4);
                         }
                         let (a2, b2) = (_mm256_loadu_ps(sp.add(24)), _mm256_loadu_ps(sp.add(36)));
                         _mm256_storeu_ps(
@@ -219,7 +223,7 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
                     let ch0 = _mm256_loadu_ps(ch_r.as_ptr());
                     let mut sh0 = _mm256_loadu_ps(sh_r.as_ptr());
                     if INV {
-                        sh0 = _mm256_mul_ps(sh0, neg1_8);
+                        sh0 = _mm256_xor_ps(sh0, neg0_8);
                     }
                     for xi in 0..gw {
                         let sp = src_row.as_ptr().add(xi * 32);
@@ -233,7 +237,7 @@ pub(super) unsafe fn rope2d_rows_avx2<const INV: bool>(
                         let cw0 = _mm256_loadu_ps(tabs.cw.as_ptr().add(xi * 8));
                         let mut sw0 = _mm256_loadu_ps(tabs.sw.as_ptr().add(xi * 8));
                         if INV {
-                            sw0 = _mm256_mul_ps(sw0, neg1_8);
+                            sw0 = _mm256_xor_ps(sw0, neg0_8);
                         }
                         let (a1, b1) = (_mm256_loadu_ps(sp.add(16)), _mm256_loadu_ps(sp.add(24)));
                         _mm256_storeu_ps(

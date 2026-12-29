@@ -1,13 +1,17 @@
 //! Lock-safe, zero-copy CPU drivers for [`Tensor::rope2d`] and [`Tensor::qkv_qk_norm_rope2d`] (forward &
 //! backward).
 //!
-//! Serial paths allocate any non-contiguous gather scratch before locking, then borrow contiguous views
-//! directly under a single deduplicated set of storage read guards with zero Rayon calls while locked.
-//! Parallel paths copy only the small per-head weight/RoPE tables into one flat buffer (stack-backed up to
-//! 8 KiB) under one deduplicated read lock while validating large contiguous inputs, release all guards
-//! before entering Rayon, and read large contiguous tensors per task via non-blocking `try_with_views_dyn`
-//! guarded by [`Tensor::storage_write_generation`]. If any concurrent writer intervenes, the call retries
-//! cleanly on a private snapshot so tasks can neither deadlock nor observe a torn view.
+//! All logical dimensions and byte sizes are checked against `usize` overflow and `isize::MAX` before any
+//! allocation or raw-pointer indexing.
+//!
+//! Serial paths allocate any strided/`F16` gather scratch before locking, then borrow contiguous `F32` views
+//! (or gather/convert strided and `F16` views serially) under one deduplicated set of storage read guards
+//! with zero Rayon calls and zero heap allocations while locked. Parallel paths pack all small weight/RoPE
+//! tables into one flat buffer (stack-backed up to 8 KiB) and validate large contiguous `F32` inputs under
+//! one deduplicated read lock, release all guards before entering Rayon, and read large contiguous tensors
+//! per task via non-blocking `try_with_views_dyn` guarded by [`Tensor::storage_write_generation`]. If any
+//! concurrent writer intervenes, every operand — including all tables — is re-snapshotted together under one
+//! deduplicated lock and executed serially, so tasks can neither deadlock nor observe a torn or aliased mix.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -21,13 +25,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use smallvec::SmallVec;
 
+pub(crate) use backward::qkv_qk_norm_rope2d_bwd_cpu;
+
 use crate::backend::View;
 use crate::cpu::elementwise::SendPtr;
-use crate::cpu::{CHUNK, PooledSlice, alloc_uninit, f32s, run_par, snapshot_into, snapshots_f32};
+use crate::cpu::{PooledSlice, alloc_uninit, f32s, run_par, snapshot_into};
 use crate::ops::{try_with_views_dyn, with_views_dyn, with_views_of};
 use crate::{CpuStorage, DType, Error, Result, Shape, Storage, Tensor};
 
-pub(crate) use backward::qkv_qk_norm_rope2d_bwd_cpu;
 use kernels::{QkvFwdOut, QkvKernelCfg, RopeTables, qkv_fwd_tile, rope2d_rows};
 
 /// Minimum output elements per Q/K/V plane to dispatch `qkv_qk_norm_rope2d` in parallel.
@@ -54,45 +59,80 @@ pub(crate) struct QkvCpuParams<'a> {
     pub rope2d: Option<(&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor, usize, usize)>,
 }
 
+/// Checked product of `dims`, also verifying `elems * size_of::<f32>() <= isize::MAX` so every raw pointer
+/// offset and `from_raw_parts_mut` slice stays strictly within Rust allocation bounds.
+pub(super) fn checked_f32_len(dims: &[usize], op: &'static str, shape: &Shape) -> Result<usize> {
+    let elems = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::invalid_shape(op, shape, "element count overflows usize"))?;
+    let bytes = elems
+        .checked_mul(std::mem::size_of::<f32>())
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| Error::invalid_shape(op, shape, "buffer size exceeds isize::MAX bytes"))?;
+    let _ = bytes;
+    Ok(elems)
+}
+
 #[inline]
 pub(super) fn cast_dt(t: Tensor, dt: DType) -> Result<Tensor> {
-    if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
+    if t.dtype() == dt { Ok(t) } else { crate::with_no_grad(|| t.to_dtype(dt)) }
 }
 
-/// Borrow an already-`F32` tensor without allocating a detached `Arc`, or cast non-`F32` floats to `F32`.
-pub(super) enum MaybeF32<'a> {
-    Borrowed(&'a Tensor),
-    Owned(Tensor),
-}
-
-impl<'a> MaybeF32<'a> {
-    #[inline]
-    fn from_tensor(t: &'a Tensor) -> Result<Self> {
-        if t.dtype() == DType::F32 {
-            Ok(Self::Borrowed(t))
-        } else {
-            Ok(Self::Owned(crate::with_no_grad(|| t.detach().to_dtype(DType::F32))?))
+/// Serial, lock-safe gather of an `F32` or `F16` CPU view into a pre-allocated `f32` buffer.
+/// Never allocates and never enters Rayon.
+pub(super) fn gather_float_into(v: &View<'_>, out: &mut [f32], op: &'static str) -> Result<()> {
+    match v.storage.as_cpu(op)? {
+        CpuStorage::F32(src) => {
+            if !v.layout.fits(src.len()) {
+                return Err(Error::invalid_shape(op, v.shape(), "layout reaches outside its storage"));
+            }
+            snapshot_into(src, v.layout, out);
+            Ok(())
         }
-    }
-
-    #[inline]
-    fn as_tensor(&self) -> &Tensor {
-        match self {
-            Self::Borrowed(t) => t,
-            Self::Owned(t) => t,
+        CpuStorage::F16(src) => {
+            if !v.layout.fits(src.len()) {
+                return Err(Error::invalid_shape(op, v.shape(), "layout reaches outside its storage"));
+            }
+            assert_eq!(out.len(), v.layout.numel());
+            if out.is_empty() {
+                return Ok(());
+            }
+            if let Some(r) = v.layout.contiguous_range() {
+                for (dst, &val) in out.iter_mut().zip(&src[r]) {
+                    *dst = val.to_f32();
+                }
+                return Ok(());
+            }
+            let plan =
+                crate::layout::RowPlan::new(v.layout.dims(), [v.layout.strides()], [v.layout.offset()]);
+            plan.for_rows(0..plan.rows, |i, [offset]| {
+                let row = &mut out[i * plan.len..(i + 1) * plan.len];
+                if plan.inner[0] == 1 {
+                    for (dst, &val) in row.iter_mut().zip(&src[offset..offset + plan.len]) {
+                        *dst = val.to_f32();
+                    }
+                } else {
+                    for (j, dst) in row.iter_mut().enumerate() {
+                        *dst = src[offset + j * plan.inner[0]].to_f32();
+                    }
+                }
+            });
+            Ok(())
         }
+        other => Err(Error::DTypeMismatch { op, expected: DType::F32, got: other.dtype() }),
     }
 }
 
 /// Flat contiguous storage for small parameter tables: stack-backed when `<= TABLE_STACK_CAP`, else pooled.
 #[allow(clippy::large_enum_variant)]
-enum FlatBuf {
+pub(super) enum FlatBuf {
     Stack([f32; TABLE_STACK_CAP], usize),
     Heap(PooledSlice<'static>),
 }
 
 impl FlatBuf {
-    fn alloc(len: usize) -> Self {
+    pub(super) fn alloc(len: usize) -> Self {
         if len <= TABLE_STACK_CAP {
             Self::Stack([0.0; TABLE_STACK_CAP], len)
         } else {
@@ -101,7 +141,7 @@ impl FlatBuf {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[f32] {
+    pub(super) fn as_slice(&self) -> &[f32] {
         match self {
             Self::Stack(a, n) => &a[..*n],
             Self::Heap(s) => s,
@@ -109,7 +149,7 @@ impl FlatBuf {
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [f32] {
+    pub(super) fn as_mut_slice(&mut self) -> &mut [f32] {
         match self {
             Self::Stack(a, n) => &mut a[..*n],
             Self::Heap(PooledSlice::Owned(v)) => v.as_mut_slice(),
@@ -118,7 +158,7 @@ impl FlatBuf {
     }
 }
 
-/// Pre-allocated scratch for a single tensor in a serial read-locked block (only allocated if strided).
+/// Pre-allocated scratch for a single tensor in a serial read-locked block (only allocated if strided or F16).
 pub(super) struct SerialPrep {
     range: Option<Range<usize>>,
     scratch: Option<PooledSlice<'static>>,
@@ -126,187 +166,154 @@ pub(super) struct SerialPrep {
 
 impl SerialPrep {
     /// Must be called BEFORE acquiring any storage read lock (`alloc_uninit` under `poison_uninit` may use Rayon).
-    fn new(t: &Tensor) -> Self {
-        let range = t.layout().contiguous_range();
-        let scratch = range.is_none().then(|| PooledSlice::Owned(alloc_uninit(t.numel())));
+    pub(super) fn new(t: &Tensor, len: usize) -> Self {
+        let range = (t.dtype() == DType::F32).then(|| t.layout().contiguous_range()).flatten();
+        let scratch = range.is_none().then(|| PooledSlice::Owned(alloc_uninit(len)));
         Self { range, scratch }
     }
 
-    /// Borrow a contiguous view directly or gather serially into pre-allocated scratch under a held read guard.
-    fn as_slice<'a>(&'a mut self, v: &View<'a>, op: &'static str) -> Result<&'a [f32]> {
-        let data = f32s(v, op)?;
+    /// Borrow a contiguous `F32` view directly, or gather/convert strided or `F16` views serially into scratch.
+    pub(super) fn as_slice<'a>(&'a mut self, v: &View<'a>, op: &'static str) -> Result<&'a [f32]> {
         if let Some(ref r) = self.range {
+            let data = f32s(v, op)?;
             return data
                 .get(r.clone())
                 .ok_or_else(|| Error::invalid_shape(op, v.shape(), "layout reaches outside its storage"));
         }
         let Some(PooledSlice::Owned(buf)) = self.scratch.as_mut() else { unreachable!() };
-        snapshot_into(data, v.layout, buf);
+        gather_float_into(v, buf, op)?;
         Ok(buf.as_slice())
     }
 }
 
-/// Packed flat copy of optional `(w_q, w_k, cos_h, sin_h, cos_w, sin_w)` parameter tables.
-pub(super) struct PackedTables {
-    buf: FlatBuf,
-    wq: Option<Range<usize>>,
-    wk: Option<Range<usize>>,
-    rope: Option<([Range<usize>; 4], usize, usize)>,
+/// Packed flat-buffer descriptor for optional 2-D RoPE `(cos_h, sin_h, cos_w, sin_w)` table views.
+struct RopeLayout {
+    idxs: [usize; 4],
+    ranges: [Range<usize>; 4],
+    gh: usize,
+    gw: usize,
 }
 
-impl PackedTables {
-    /// Gather all present parameter tables (and optionally validate/capture one extra large tensor `primary`
-    /// into a `ParInput`) under ONE deduplicated read lock with zero heap allocs for typical table sizes.
-    fn gather_with_primary<'a>(
+/// Descriptor of optional `(w_q, w_k, cos_h, sin_h, cos_w, sin_w)` table tensor slots and byte ranges.
+struct TableLayout {
+    wq: Option<(usize, Range<usize>)>,
+    wk: Option<(usize, Range<usize>)>,
+    rope: Option<RopeLayout>,
+    total_len: usize,
+}
+
+impl TableLayout {
+    /// Append every present table tensor to `ts` and compute its checked flat offset range in `FlatBuf`.
+    fn append<'a, const N: usize>(
         p: &QkvCpuParams<'a>,
-        primary: Option<&'a Tensor>,
+        ts: &mut SmallVec<[&'a Tensor; N]>,
         op: &'static str,
-    ) -> Result<(Self, Option<ParInput<'a>>)> {
-        let wq_f = p.w_q.map(MaybeF32::from_tensor).transpose()?;
-        let wk_f = p.w_k.map(MaybeF32::from_tensor).transpose()?;
-        let rt_f = p
+    ) -> Result<Self> {
+        let mut cursor = 0usize;
+        let mut push = |t: &'a Tensor, len: usize| -> Result<(usize, Range<usize>)> {
+            let idx = ts.len();
+            ts.push(t);
+            let end = cursor
+                .checked_add(len)
+                .ok_or_else(|| Error::invalid_shape(op, t.shape(), "table buffer length overflow"))?;
+            let r = cursor..end;
+            cursor = end;
+            Ok((idx, r))
+        };
+        let wq = p.w_q.map(|t| push(t, p.hd)).transpose()?;
+        let wk = p.w_k.map(|t| push(t, p.hd)).transpose()?;
+        let rope = p
             .rope2d
             .map(|(ch, sh, cw, sw, gh, gw)| {
-                Ok::<_, Error>((
-                    MaybeF32::from_tensor(ch)?,
-                    MaybeF32::from_tensor(sh)?,
-                    MaybeF32::from_tensor(cw)?,
-                    MaybeF32::from_tensor(sw)?,
-                    gh,
-                    gw,
-                ))
+                let q = p.hd / 4;
+                let hq = checked_f32_len(&[gh, q], op, ch.shape())?;
+                let wq_len = checked_f32_len(&[gw, q], op, cw.shape())?;
+                let (i0, r0) = push(ch, hq)?;
+                let (i1, r1) = push(sh, hq)?;
+                let (i2, r2) = push(cw, wq_len)?;
+                let (i3, r3) = push(sw, wq_len)?;
+                Ok::<_, Error>(RopeLayout { idxs: [i0, i1, i2, i3], ranges: [r0, r1, r2, r3], gh, gw })
             })
             .transpose()?;
-
-        let mut ts: SmallVec<[&Tensor; 7]> = SmallVec::new();
-        let mut cursor = 0usize;
-        let mut push_tab = |t: &Tensor| -> Range<usize> {
-            let len = t.numel();
-            let r = cursor..cursor + len;
-            cursor += len;
-            r
-        };
-
-        let wq_r = wq_f.as_ref().map(|m| {
-            ts.push(m.as_tensor());
-            push_tab(m.as_tensor())
-        });
-        let wk_r = wk_f.as_ref().map(|m| {
-            ts.push(m.as_tensor());
-            push_tab(m.as_tensor())
-        });
-        let rope_r = rt_f.as_ref().map(|(ch, sh, cw, sw, gh, gw)| {
-            let rs = [
-                {
-                    ts.push(ch.as_tensor());
-                    push_tab(ch.as_tensor())
-                },
-                {
-                    ts.push(sh.as_tensor());
-                    push_tab(sh.as_tensor())
-                },
-                {
-                    ts.push(cw.as_tensor());
-                    push_tab(cw.as_tensor())
-                },
-                {
-                    ts.push(sw.as_tensor());
-                    push_tab(sw.as_tensor())
-                },
-            ];
-            (rs, *gh, *gw)
-        });
-        let n_tabs = ts.len();
-
-        let p_range = primary.and_then(|t| t.layout().contiguous_range());
-        let mut p_scratch =
-            primary.filter(|_| p_range.is_none()).map(|t| PooledSlice::Owned(alloc_uninit(t.numel())));
-        if let Some(pt) = primary {
-            ts.push(pt);
-        }
-
-        let mut buf = FlatBuf::alloc(cursor);
-        let mut p_wgen = 0u64;
-        if !ts.is_empty() {
-            with_views_dyn(&ts, |vs| -> Result<()> {
-                let dst = buf.as_mut_slice();
-                let mut off = 0usize;
-                for v in &vs[..n_tabs] {
-                    let len = v.layout.numel();
-                    snapshot_into(f32s(v, op)?, v.layout, &mut dst[off..off + len]);
-                    off += len;
-                }
-                if let Some(pt) = primary {
-                    let pv = &vs[n_tabs];
-                    let data = f32s(pv, op)?;
-                    if let Some(ref r) = p_range {
-                        if data.get(r.clone()).is_none() {
-                            return Err(Error::invalid_shape(
-                                op,
-                                pv.shape(),
-                                "layout reaches outside its storage",
-                            ));
-                        }
-                        p_wgen = pt.storage_write_generation();
-                    } else if let Some(PooledSlice::Owned(ref mut out)) = p_scratch {
-                        snapshot_into(data, pv.layout, out);
-                    }
-                }
-                Ok(())
-            })?;
-        }
-
-        let p_in = primary.map(|pt| match p_range {
-            Some(r) => ParInput::Locked(pt, r, p_wgen),
-            None => ParInput::Owned(p_scratch.unwrap()),
-        });
-        Ok((Self { buf, wq: wq_r, wk: wk_r, rope: rope_r }, p_in))
+        let _ = checked_f32_len(&[cursor], op, &Shape::new(&[cursor]))?;
+        Ok(Self { wq, wk, rope, total_len: cursor })
     }
 
-    fn as_cfg(&self, p: &QkvCpuParams<'_>) -> QkvKernelCfg<'_> {
-        let s = self.buf.as_slice();
+    /// Gather all present table views serially into `dst` under an already-held deduplicated read lock.
+    fn gather_from_views(&self, vs: &[View<'_>], dst: &mut [f32], op: &'static str) -> Result<()> {
+        if let Some((idx, ref r)) = self.wq {
+            gather_float_into(&vs[idx], &mut dst[r.clone()], op)?;
+        }
+        if let Some((idx, ref r)) = self.wk {
+            gather_float_into(&vs[idx], &mut dst[r.clone()], op)?;
+        }
+        if let Some(ref rl) = self.rope {
+            for k in 0..4 {
+                gather_float_into(&vs[rl.idxs[k]], &mut dst[rl.ranges[k].clone()], op)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn as_cfg<'a>(&self, p: &QkvCpuParams<'_>, buf: &'a [f32]) -> QkvKernelCfg<'a> {
         QkvKernelCfg {
             qk_norm: p.qk_norm,
-            wq: self.wq.as_ref().map(|r| &s[r.clone()]),
-            wk: self.wk.as_ref().map(|r| &s[r.clone()]),
+            wq: self.wq.as_ref().map(|(_, r)| &buf[r.clone()]),
+            wk: self.wk.as_ref().map(|(_, r)| &buf[r.clone()]),
             eps_q: p.eps_q,
             eps_k: p.eps_k,
-            rope: self.rope.as_ref().map(|(rs, gh, gw)| RopeTables {
-                ch: &s[rs[0].clone()],
-                sh: &s[rs[1].clone()],
-                cw: &s[rs[2].clone()],
-                sw: &s[rs[3].clone()],
-                gh: *gh,
-                gw: *gw,
+            rope: self.rope.as_ref().map(|rl| RopeTables {
+                ch: &buf[rl.ranges[0].clone()],
+                sh: &buf[rl.ranges[1].clone()],
+                cw: &buf[rl.ranges[2].clone()],
+                sw: &buf[rl.ranges[3].clone()],
+                gh: rl.gh,
+                gw: rl.gw,
                 q: p.hd / 4,
             }),
         }
     }
 }
 
-/// Either a borrowed contiguous tensor verified per-task via write generation, or a private contiguous copy.
-pub(super) enum ParInput<'a> {
+/// Pre-allocated scratch and optional contiguous `F32` range for one [`ParInput`].
+type ParPrealloc = (Option<Range<usize>>, Option<PooledSlice<'static>>);
+
+/// Either a borrowed contiguous `F32` tensor verified per-task via write generation, or a private `f32` copy.
+enum ParInput<'a> {
     Locked(&'a Tensor, Range<usize>, u64),
     Owned(PooledSlice<'static>),
 }
 
 impl<'a> ParInput<'a> {
-    fn prepare(t: &'a Tensor, op: &'static str) -> Result<Self> {
-        if let Some(range) = t.layout().contiguous_range() {
-            let wgen = with_views_of([t], |[v]| -> Result<u64> {
-                let data = f32s(&v, op)?;
-                if data.get(range.clone()).is_none() {
-                    return Err(Error::invalid_shape(op, v.shape(), "layout reaches outside its storage"));
-                }
-                Ok(t.storage_write_generation())
-            })?;
-            return Ok(Self::Locked(t, range, wgen));
-        }
-        let [snap] = snapshots_f32([t], op)?;
-        Ok(Self::Owned(snap))
+    /// Pre-allocate scratch (outside locks) for a tensor that cannot be borrowed directly as contiguous `F32`.
+    fn prealloc(t: &'a Tensor, len: usize) -> ParPrealloc {
+        let range = (t.dtype() == DType::F32).then(|| t.layout().contiguous_range()).flatten();
+        let scratch = range.is_none().then(|| PooledSlice::Owned(alloc_uninit(len)));
+        (range, scratch)
     }
 
-    fn check_gen(&self) -> bool {
+    /// Finalize under a held deduplicated read guard: validate contiguous `F32` bounds + record write
+    /// generation, or gather/convert strided or `F16` views serially into pre-allocated scratch.
+    pub(super) fn finalize_under_lock(
+        t: &'a Tensor,
+        v: &View<'_>,
+        range: Option<Range<usize>>,
+        mut scratch: Option<PooledSlice<'static>>,
+        op: &'static str,
+    ) -> Result<Self> {
+        if let Some(r) = range {
+            let data = f32s(v, op)?;
+            if data.get(r.clone()).is_none() {
+                return Err(Error::invalid_shape(op, v.shape(), "layout reaches outside its storage"));
+            }
+            return Ok(Self::Locked(t, r, t.storage_write_generation()));
+        }
+        let Some(PooledSlice::Owned(ref mut out)) = scratch else { unreachable!() };
+        gather_float_into(v, out, op)?;
+        Ok(Self::Owned(scratch.unwrap()))
+    }
+
+    pub(super) fn check_gen(&self) -> bool {
         match self {
             Self::Locked(t, _, wgen) => t.storage_write_generation() == *wgen,
             Self::Owned(_) => true,
@@ -314,10 +321,10 @@ impl<'a> ParInput<'a> {
     }
 }
 
-// ---------- 1. Standalone 2-D RoPE (CPU F32) ----------
+// ---------- 1. Standalone 2-D RoPE (CPU F32 & F16) ----------
 
-/// Vectorized, lock-safe CPU `F32` implementation of [`Tensor::rope2d`] (forward and inverse).
-pub(crate) fn rope2d_f32(
+/// Vectorized, lock-safe CPU implementation of [`Tensor::rope2d`] (forward and inverse, `F32` and `F16`).
+pub(crate) fn rope2d_cpu(
     x: &Tensor,
     cos_h: &Tensor,
     sin_h: &Tensor,
@@ -326,35 +333,39 @@ pub(crate) fn rope2d_f32(
     inverse: bool,
 ) -> Result<Tensor> {
     const OP: &str = "rope2d";
-    let ((b, heads, _n, d), (gh, q), (gw, _), total) =
-        (x.dims4()?, cos_h.dims2()?, cos_w.dims2()?, x.numel());
+    let ((b, heads, n, d), (gh, q), (gw, _)) = (x.dims4()?, cos_h.dims2()?, cos_w.dims2()?);
+    let total = checked_f32_len(&[b, heads, n, d], OP, x.shape())?;
+    let dt = x.dtype();
     if total == 0 {
-        return Tensor::zeros_with(x.shape(), DType::F32, x.device());
+        return Tensor::zeros_with(x.shape(), dt, x.device());
     }
-    let ch_f = MaybeF32::from_tensor(cos_h)?;
-    let sh_f = MaybeF32::from_tensor(sin_h)?;
-    let cw_f = MaybeF32::from_tensor(cos_w)?;
-    let sw_f = MaybeF32::from_tensor(sin_w)?;
-    let (ch_t, sh_t, cw_t, sw_t) = (ch_f.as_tensor(), sh_f.as_tensor(), cw_f.as_tensor(), sw_f.as_tensor());
-    let total_rows = b * heads * gh;
-    let row_len = gw * d;
+    let total_rows = checked_f32_len(&[b, heads, gh], OP, x.shape())?;
+    let row_len = checked_f32_len(&[gw, d], OP, x.shape())?;
+    let hq = checked_f32_len(&[gh, q], OP, cos_h.shape())?;
+    let wq = checked_f32_len(&[gw, q], OP, cos_w.shape())?;
+    let tab_total = hq
+        .checked_add(wq)
+        .and_then(|s| s.checked_mul(2))
+        .ok_or_else(|| Error::invalid_shape(OP, cos_h.shape(), "RoPE table length overflow"))?;
+    let _ = checked_f32_len(&[tab_total], OP, cos_h.shape())?;
+
     let parallel = cfg!(not(target_arch = "wasm32"))
         && total >= ROPE_PAR_MIN
         && total_rows > 1
         && rayon::current_num_threads() > 1;
 
-    // Allocate output before acquiring any storage read guard (poison_uninit may use Rayon).
+    // Allocate output before acquiring any storage read guard (`poison_uninit` may use Rayon).
     let mut dst = alloc_uninit(total);
 
     if !parallel {
         let mut preps = [
-            SerialPrep::new(x),
-            SerialPrep::new(ch_t),
-            SerialPrep::new(sh_t),
-            SerialPrep::new(cw_t),
-            SerialPrep::new(sw_t),
+            SerialPrep::new(x, total),
+            SerialPrep::new(cos_h, hq),
+            SerialPrep::new(sin_h, hq),
+            SerialPrep::new(cos_w, wq),
+            SerialPrep::new(sin_w, wq),
         ];
-        with_views_of([x, ch_t, sh_t, cw_t, sw_t], |vs| -> Result<()> {
+        with_views_of([x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<()> {
             let [p0, p1, p2, p3, p4] = &mut preps;
             let xs = p0.as_slice(&vs[0], OP)?;
             let ch = p1.as_slice(&vs[1], OP)?;
@@ -365,220 +376,70 @@ pub(crate) fn rope2d_f32(
             rope2d_rows(xs, &mut dst, &tabs, 0, total_rows, d, inverse);
             Ok(())
         })?;
-        return Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dst)), x.shape().clone());
+        return cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dst)), x.shape().clone())?, dt);
     }
 
-    // Pack the 4 tiny tables into one stack/pooled buffer AND capture `x`'s write generation under one lock.
-    let (hq, wq) = (gh * q, gw * q);
-    let mut tab_buf = FlatBuf::alloc(2 * (hq + wq));
-    let x_range = x.layout().contiguous_range();
-    let mut x_scratch = x_range.is_none().then(|| PooledSlice::Owned(alloc_uninit(total)));
-    let mut x_wgen = 0u64;
-    with_views_of([x, ch_t, sh_t, cw_t, sw_t], |vs| -> Result<()> {
+    // Pack all 4 tables AND validate/prepare `x` under ONE deduplicated read guard.
+    let mut tab_buf = FlatBuf::alloc(tab_total);
+    let (x_range, x_scratch) = ParInput::prealloc(x, total);
+    let x_in = with_views_of([x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<ParInput<'_>> {
         let td = tab_buf.as_mut_slice();
-        snapshot_into(f32s(&vs[1], OP)?, vs[1].layout, &mut td[0..hq]);
-        snapshot_into(f32s(&vs[2], OP)?, vs[2].layout, &mut td[hq..2 * hq]);
-        snapshot_into(f32s(&vs[3], OP)?, vs[3].layout, &mut td[2 * hq..2 * hq + wq]);
-        snapshot_into(f32s(&vs[4], OP)?, vs[4].layout, &mut td[2 * hq + wq..2 * (hq + wq)]);
-        let xdata = f32s(&vs[0], OP)?;
-        if let Some(ref r) = x_range {
-            if xdata.get(r.clone()).is_none() {
-                return Err(Error::invalid_shape(OP, vs[0].shape(), "layout reaches outside its storage"));
-            }
-            x_wgen = x.storage_write_generation();
-        } else if let Some(PooledSlice::Owned(ref mut out)) = x_scratch {
-            snapshot_into(xdata, vs[0].layout, out);
-        }
-        Ok(())
+        gather_float_into(&vs[1], &mut td[0..hq], OP)?;
+        gather_float_into(&vs[2], &mut td[hq..2 * hq], OP)?;
+        gather_float_into(&vs[3], &mut td[2 * hq..2 * hq + wq], OP)?;
+        gather_float_into(&vs[4], &mut td[2 * hq + wq..tab_total], OP)?;
+        ParInput::finalize_under_lock(x, &vs[0], x_range, x_scratch, OP)
     })?;
-    let x_in = match x_range {
-        Some(r) => ParInput::Locked(x, r, x_wgen),
-        None => ParInput::Owned(x_scratch.unwrap()),
-    };
-    let ts = tab_buf.as_slice();
-    let tabs = RopeTables {
-        ch: &ts[0..hq],
-        sh: &ts[hq..2 * hq],
-        cw: &ts[2 * hq..2 * hq + wq],
-        sw: &ts[2 * hq + wq..2 * (hq + wq)],
-        gh,
-        gw,
-        q,
-    };
 
-    let rows_per_task = (CHUNK / row_len.max(1)).clamp(1, total_rows);
+    // Target ~2 tasks per Rayon worker (with >= 16K floats per task) so hybrid P/E cores load-balance
+    // cleanly without excessive per-task `RwLock` contention on `x`.
+    let target_tasks = (rayon::current_num_threads().max(1) * 2).min(total_rows);
+    let min_rows = (16_384 / row_len.max(1)).max(1);
+    let rows_per_task = total_rows.div_ceil(target_tasks).max(min_rows).min(total_rows);
     let n_tasks = total_rows.div_ceil(rows_per_task);
     let dst_ptr = SendPtr(dst.as_mut_ptr());
     let ok = AtomicBool::new(true);
-
-    run_par(n_tasks, true, |ti| {
-        if !ok.load(Ordering::Relaxed) {
-            return;
-        }
-        let r0 = ti * rows_per_task;
-        let r1 = (r0 + rows_per_task).min(total_rows);
-        let elem0 = r0 * row_len;
-        let elem_len = (r1 - r0) * row_len;
-        // SAFETY: tasks own disjoint row ranges `r0..r1` within `0..total_rows`.
-        let out_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr.ptr().add(elem0), elem_len) };
-        match &x_in {
-            ParInput::Owned(xs) => {
-                rope2d_rows(&xs[elem0..elem0 + elem_len], out_slice, &tabs, r0, r1 - r0, d, inverse);
-            }
-            ParInput::Locked(xt, range, wgen) => {
-                let done = try_with_views_dyn(&[*xt], |vs| {
-                    if xt.storage_write_generation() != *wgen {
-                        return false;
-                    }
-                    let Ok(data) = f32s(&vs[0], OP) else { return false };
-                    let Some(xs_all) = data.get(range.clone()) else { return false };
-                    rope2d_rows(&xs_all[elem0..elem0 + elem_len], out_slice, &tabs, r0, r1 - r0, d, inverse);
-                    true
-                })
-                .unwrap_or(false);
-                if !done {
-                    ok.store(false, Ordering::Relaxed);
-                }
-            }
-        }
-    });
-
-    if !(ok.load(Ordering::Acquire) && x_in.check_gen()) {
-        // Concurrent writer intervened: cleanly compute serially on a private snapshot.
-        let [xs] = snapshots_f32([x], OP)?;
-        rope2d_rows(&xs, &mut dst, &tabs, 0, total_rows, d, inverse);
-    }
-
-    Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dst)), x.shape().clone())
-}
-
-// ---------- 2. Fused QKV + QK-RMSNorm + 2-D RoPE Forward (CPU F32) ----------
-
-/// Vectorized, token-tiled, lock-safe CPU `F32` implementation of [`Tensor::qkv_qk_norm_rope2d`].
-pub(crate) fn qkv_qk_norm_rope2d_f32(
-    qkv: &Tensor,
-    p: &QkvCpuParams<'_>,
-    save_rstd: bool,
-) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
-    const OP: &str = "qkv_qk_norm_rope2d";
-    let (b, n, h, hd) = (p.b, p.n, p.h, p.hd);
-    let m = b * h * n;
-    let total = m * hd;
-    let save = p.qk_norm && save_rstd;
-
-    // Allocate all output buffers before acquiring any storage read guard.
-    let mut qo = alloc_uninit(total);
-    let mut ko = alloc_uninit(total);
-    let mut vo = alloc_uninit(total);
-    let mut rstd = if save { alloc_uninit(2 * m) } else { Vec::new() };
-    let out = QkvFwdOut {
-        qo: SendPtr(qo.as_mut_ptr()),
-        ko: SendPtr(ko.as_mut_ptr()),
-        vo: SendPtr(vo.as_mut_ptr()),
-        rstd_q: save.then_some(SendPtr(rstd.as_mut_ptr())),
-        // SAFETY: `rstd.len() == 2 * m` when `save` is true.
-        rstd_k: save.then(|| SendPtr(unsafe { rstd.as_mut_ptr().add(m) })),
-    };
-
-    let parallel = cfg!(not(target_arch = "wasm32"))
-        && total >= QKV_PAR_MIN
-        && b * n > 1
-        && rayon::current_num_threads() > 1;
-
-    if !parallel {
-        let wq_f = p.w_q.map(MaybeF32::from_tensor).transpose()?;
-        let wk_f = p.w_k.map(MaybeF32::from_tensor).transpose()?;
-        let rt_f = p
-            .rope2d
-            .map(|(ch, sh, cw, sw, gh, gw)| {
-                Ok::<_, Error>((
-                    MaybeF32::from_tensor(ch)?,
-                    MaybeF32::from_tensor(sh)?,
-                    MaybeF32::from_tensor(cw)?,
-                    MaybeF32::from_tensor(sw)?,
-                    gh,
-                    gw,
-                ))
-            })
-            .transpose()?;
-
-        let mut ts: SmallVec<[&Tensor; 7]> = smallvec::smallvec![qkv];
-        let wqi = wq_f.as_ref().map(|m| {
-            let i = ts.len();
-            ts.push(m.as_tensor());
-            i
-        });
-        let wki = wk_f.as_ref().map(|m| {
-            let i = ts.len();
-            ts.push(m.as_tensor());
-            i
-        });
-        let ri = rt_f.as_ref().map(|(ch, sh, cw, sw, gh, gw)| {
-            let base = ts.len();
-            ts.extend([ch.as_tensor(), sh.as_tensor(), cw.as_tensor(), sw.as_tensor()]);
-            (base, *gh, *gw)
-        });
-        let mut preps: SmallVec<[SerialPrep; 7]> = ts.iter().map(|t| SerialPrep::new(t)).collect();
-        with_views_dyn(&ts, |vs| -> Result<()> {
-            let mut slices: SmallVec<[&[f32]; 7]> = SmallVec::with_capacity(vs.len());
-            for (prep, v) in preps.iter_mut().zip(vs) {
-                slices.push(prep.as_slice(v, OP)?);
-            }
-            let cfg = QkvKernelCfg {
-                qk_norm: p.qk_norm,
-                wq: wqi.map(|i| slices[i]),
-                wk: wki.map(|i| slices[i]),
-                eps_q: p.eps_q,
-                eps_k: p.eps_k,
-                rope: ri.map(|(i, gh, gw)| RopeTables {
-                    ch: slices[i],
-                    sh: slices[i + 1],
-                    cw: slices[i + 2],
-                    sw: slices[i + 3],
-                    gh,
-                    gw,
-                    q: hd / 4,
-                }),
-            };
-            for bi in 0..b {
-                // SAFETY: serial loop over disjoint batch indices `bi`.
-                unsafe { qkv_fwd_tile(slices[0], out, &cfg, bi, 0, n, n, h, hd) };
-            }
-            Ok(())
-        })?;
-    } else {
-        let (packed, qkv_opt) = PackedTables::gather_with_primary(p, Some(qkv), OP)?;
-        let cfg = packed.as_cfg(p);
-        let qkv_in = qkv_opt.unwrap();
-
-        let target_tasks = (rayon::current_num_threads() * 4).max(1);
-        let raw_nt = (b * n).div_ceil(target_tasks);
-        let nt = if n >= 32 { raw_nt.div_ceil(16) * 16 } else { raw_nt }.clamp(1, n);
-        let tiles_per_b = n.div_ceil(nt);
-        let n_tasks = b * tiles_per_b;
-        let ok = AtomicBool::new(true);
-
+    {
+        let ts = tab_buf.as_slice();
+        let tabs = RopeTables {
+            ch: &ts[0..hq],
+            sh: &ts[hq..2 * hq],
+            cw: &ts[2 * hq..2 * hq + wq],
+            sw: &ts[2 * hq + wq..tab_total],
+            gh,
+            gw,
+            q,
+        };
         run_par(n_tasks, true, |ti| {
             if !ok.load(Ordering::Relaxed) {
                 return;
             }
-            let bi = ti / tiles_per_b;
-            let n0 = (ti % tiles_per_b) * nt;
-            let n1 = (n0 + nt).min(n);
-            match &qkv_in {
+            let r0 = ti * rows_per_task;
+            let r1 = (r0 + rows_per_task).min(total_rows);
+            let elem0 = r0 * row_len;
+            let elem_len = (r1 - r0) * row_len;
+            // SAFETY: tasks own disjoint row ranges `r0..r1` within `0..total_rows` and `total` fits `isize::MAX`.
+            let out_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr.ptr().add(elem0), elem_len) };
+            match &x_in {
                 ParInput::Owned(xs) => {
-                    // SAFETY: tasks own disjoint `(bi, n0..n1)` ranges.
-                    unsafe { qkv_fwd_tile(xs, out, &cfg, bi, n0, n1, n, h, hd) };
+                    rope2d_rows(&xs[elem0..elem0 + elem_len], out_slice, &tabs, r0, r1 - r0, d, inverse);
                 }
-                ParInput::Locked(qt, range, wgen) => {
-                    let done = try_with_views_dyn(&[*qt], |vs| {
-                        if qt.storage_write_generation() != *wgen {
+                ParInput::Locked(xt, range, wgen) => {
+                    let done = try_with_views_dyn(&[*xt], |vs| {
+                        if xt.storage_write_generation() != *wgen {
                             return false;
                         }
                         let Ok(data) = f32s(&vs[0], OP) else { return false };
-                        let Some(xs) = data.get(range.clone()) else { return false };
-                        // SAFETY: tasks own disjoint `(bi, n0..n1)` ranges while `qt` is read-locked.
-                        unsafe { qkv_fwd_tile(xs, out, &cfg, bi, n0, n1, n, h, hd) };
+                        let Some(xs_all) = data.get(range.clone()) else { return false };
+                        rope2d_rows(
+                            &xs_all[elem0..elem0 + elem_len],
+                            out_slice,
+                            &tabs,
+                            r0,
+                            r1 - r0,
+                            d,
+                            inverse,
+                        );
                         true
                     })
                     .unwrap_or(false);
@@ -588,21 +449,195 @@ pub(crate) fn qkv_qk_norm_rope2d_f32(
                 }
             }
         });
+    }
+
+    if !(ok.load(Ordering::Acquire) && x_in.check_gen()) {
+        // Concurrent writer intervened: re-snapshot `x` AND all 4 tables together under ONE lock so
+        // aliased table/input storage can never produce a torn mix.
+        let mut x_retry = PooledSlice::Owned(alloc_uninit(total));
+        with_views_of([x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<()> {
+            let PooledSlice::Owned(ref mut xbuf) = x_retry else { unreachable!() };
+            gather_float_into(&vs[0], xbuf, OP)?;
+            let td = tab_buf.as_mut_slice();
+            gather_float_into(&vs[1], &mut td[0..hq], OP)?;
+            gather_float_into(&vs[2], &mut td[hq..2 * hq], OP)?;
+            gather_float_into(&vs[3], &mut td[2 * hq..2 * hq + wq], OP)?;
+            gather_float_into(&vs[4], &mut td[2 * hq + wq..tab_total], OP)?;
+            Ok(())
+        })?;
+        let ts = tab_buf.as_slice();
+        let tabs = RopeTables {
+            ch: &ts[0..hq],
+            sh: &ts[hq..2 * hq],
+            cw: &ts[2 * hq..2 * hq + wq],
+            sw: &ts[2 * hq + wq..tab_total],
+            gh,
+            gw,
+            q,
+        };
+        rope2d_rows(&x_retry, &mut dst, &tabs, 0, total_rows, d, inverse);
+    }
+
+    cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dst)), x.shape().clone())?, dt)
+}
+
+// ---------- 2. Fused QKV + QK-RMSNorm + 2-D RoPE Forward (CPU F32 & F16) ----------
+
+/// Vectorized, token-tiled, lock-safe CPU implementation of [`Tensor::qkv_qk_norm_rope2d`] (`F32` and `F16`).
+pub(crate) fn qkv_qk_norm_rope2d_cpu(
+    qkv: &Tensor,
+    p: &QkvCpuParams<'_>,
+    save_rstd: bool,
+) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
+    const OP: &str = "qkv_qk_norm_rope2d";
+    let (b, n, h, hd) = (p.b, p.n, p.h, p.hd);
+    let dt = qkv.dtype();
+    let d = checked_f32_len(&[h, hd], OP, qkv.shape())?;
+    let three_d = checked_f32_len(&[3, d], OP, qkv.shape())?;
+    let qkv_elems = checked_f32_len(&[b, n, three_d], OP, qkv.shape())?;
+    let m = checked_f32_len(&[b, h, n], OP, qkv.shape())?;
+    let total = checked_f32_len(&[b, h, n, hd], OP, qkv.shape())?;
+    let save = p.qk_norm && save_rstd;
+    let rstd_elems = if save { checked_f32_len(&[2, m], OP, qkv.shape())? } else { 0 };
+
+    let mut ts: SmallVec<[&Tensor; 7]> = smallvec::smallvec![qkv];
+    let tlayout = TableLayout::append(p, &mut ts, OP)?;
+
+    // Allocate all output buffers before acquiring any storage read guard.
+    let mut qo = alloc_uninit(total);
+    let mut ko = alloc_uninit(total);
+    let mut vo = alloc_uninit(total);
+    let mut rstd = if save { alloc_uninit(rstd_elems) } else { Vec::new() };
+    let out = QkvFwdOut {
+        qo: SendPtr(qo.as_mut_ptr()),
+        ko: SendPtr(ko.as_mut_ptr()),
+        vo: SendPtr(vo.as_mut_ptr()),
+        rstd_q: save.then_some(SendPtr(rstd.as_mut_ptr())),
+        // SAFETY: `rstd.len() == 2 * m` fits `isize::MAX` when `save` is true.
+        rstd_k: save.then(|| SendPtr(unsafe { rstd.as_mut_ptr().add(m) })),
+    };
+
+    let parallel = cfg!(not(target_arch = "wasm32"))
+        && total >= QKV_PAR_MIN
+        && b * n > 1
+        && rayon::current_num_threads() > 1;
+
+    if !parallel {
+        let mut lens: SmallVec<[usize; 7]> = smallvec::smallvec![qkv_elems];
+        if tlayout.wq.is_some() {
+            lens.push(hd);
+        }
+        if tlayout.wk.is_some() {
+            lens.push(hd);
+        }
+        if let Some(ref rl) = tlayout.rope {
+            for r in &rl.ranges {
+                lens.push(r.len());
+            }
+        }
+        let mut preps: SmallVec<[SerialPrep; 7]> =
+            ts.iter().zip(lens).map(|(t, len)| SerialPrep::new(t, len)).collect();
+        with_views_dyn(&ts, |vs| -> Result<()> {
+            let mut slices: SmallVec<[&[f32]; 7]> = SmallVec::with_capacity(vs.len());
+            for (prep, v) in preps.iter_mut().zip(vs) {
+                slices.push(prep.as_slice(v, OP)?);
+            }
+            let cfg = QkvKernelCfg {
+                qk_norm: p.qk_norm,
+                wq: tlayout.wq.as_ref().map(|(i, _)| slices[*i]),
+                wk: tlayout.wk.as_ref().map(|(i, _)| slices[*i]),
+                eps_q: p.eps_q,
+                eps_k: p.eps_k,
+                rope: tlayout.rope.as_ref().map(|rl| RopeTables {
+                    ch: slices[rl.idxs[0]],
+                    sh: slices[rl.idxs[1]],
+                    cw: slices[rl.idxs[2]],
+                    sw: slices[rl.idxs[3]],
+                    gh: rl.gh,
+                    gw: rl.gw,
+                    q: hd / 4,
+                }),
+            };
+            for bi in 0..b {
+                // SAFETY: serial loop over disjoint batch indices `bi`; all dimensions checked above.
+                unsafe { qkv_fwd_tile(slices[0], out, &cfg, bi, 0, n, n, h, hd) };
+            }
+            Ok(())
+        })?;
+    } else {
+        let mut tab_buf = FlatBuf::alloc(tlayout.total_len);
+        let (qkv_range, qkv_scratch) = ParInput::prealloc(qkv, qkv_elems);
+        let qkv_in = with_views_dyn(&ts, |vs| -> Result<ParInput<'_>> {
+            tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
+            ParInput::finalize_under_lock(qkv, &vs[0], qkv_range, qkv_scratch, OP)
+        })?;
+
+        // Uniform per-token work: target ~1-2 tasks per worker (aligned to 16 tokens to avoid rstd false
+        // sharing) to minimize per-task `RwLock` contention on `qkv`.
+        let target_tasks = (rayon::current_num_threads() * 2).max(1);
+        let raw_nt = (b * n).div_ceil(target_tasks);
+        let nt = if n >= 32 { raw_nt.div_ceil(16) * 16 } else { raw_nt }.clamp(1, n);
+        let tiles_per_b = n.div_ceil(nt);
+        let n_tasks = b * tiles_per_b;
+        let ok = AtomicBool::new(true);
+
+        {
+            let cfg = tlayout.as_cfg(p, tab_buf.as_slice());
+            run_par(n_tasks, true, |ti| {
+                if !ok.load(Ordering::Relaxed) {
+                    return;
+                }
+                let bi = ti / tiles_per_b;
+                let n0 = (ti % tiles_per_b) * nt;
+                let n1 = (n0 + nt).min(n);
+                match &qkv_in {
+                    ParInput::Owned(xs) => {
+                        // SAFETY: tasks own disjoint `(bi, n0..n1)` ranges; all dimensions checked above.
+                        unsafe { qkv_fwd_tile(xs, out, &cfg, bi, n0, n1, n, h, hd) };
+                    }
+                    ParInput::Locked(qt, range, wgen) => {
+                        let done = try_with_views_dyn(&[*qt], |vs| {
+                            if qt.storage_write_generation() != *wgen {
+                                return false;
+                            }
+                            let Ok(data) = f32s(&vs[0], OP) else { return false };
+                            let Some(xs) = data.get(range.clone()) else { return false };
+                            // SAFETY: tasks own disjoint `(bi, n0..n1)` ranges while `qt` is read-locked.
+                            unsafe { qkv_fwd_tile(xs, out, &cfg, bi, n0, n1, n, h, hd) };
+                            true
+                        })
+                        .unwrap_or(false);
+                        if !done {
+                            ok.store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
 
         if !(ok.load(Ordering::Acquire) && qkv_in.check_gen()) {
-            let [xs] = snapshots_f32([qkv], OP)?;
+            // Concurrent writer intervened: re-snapshot `qkv` AND all tables together under ONE lock so
+            // aliased table/input storage can never produce a torn mix.
+            let mut qkv_retry = PooledSlice::Owned(alloc_uninit(qkv_elems));
+            with_views_dyn(&ts, |vs| -> Result<()> {
+                let PooledSlice::Owned(ref mut qbuf) = qkv_retry else { unreachable!() };
+                gather_float_into(&vs[0], qbuf, OP)?;
+                tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
+                Ok(())
+            })?;
+            let cfg = tlayout.as_cfg(p, tab_buf.as_slice());
             for bi in 0..b {
                 // SAFETY: serial retry overwrites every element of `qo`, `ko`, `vo`, and optional `rstd`.
-                unsafe { qkv_fwd_tile(&xs, out, &cfg, bi, 0, n, n, h, hd) };
+                unsafe { qkv_fwd_tile(&qkv_retry, out, &cfg, bi, 0, n, n, h, hd) };
             }
         }
     }
 
     let sh = Shape::new(&[b, h, n, hd]);
     Ok((
-        Tensor::from_storage(Storage::Cpu(CpuStorage::F32(qo)), sh.clone())?,
-        Tensor::from_storage(Storage::Cpu(CpuStorage::F32(ko)), sh.clone())?,
-        Tensor::from_storage(Storage::Cpu(CpuStorage::F32(vo)), sh)?,
+        cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(qo)), sh.clone())?, dt)?,
+        cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(ko)), sh.clone())?, dt)?,
+        cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(vo)), sh)?, dt)?,
         save.then(|| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(rstd)), Shape::new(&[2, b, h, n])))
             .transpose()?,
     ))

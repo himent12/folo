@@ -1,9 +1,10 @@
 //! Slice-level AVX2/FMA and portable scalar kernels for 2-D RoPE and fused QKV + QK-RMSNorm + 2-D RoPE.
 //!
-//! `rope2d` uses non-FMA AVX2 arithmetic (`a * c - b * s`, `a * s + b * c`) so its output is bit-for-bit
-//! identical to the scalar formula across IEEE-754 finite values, signed zeros, infinities, and quiet NaNs.
-//! Fused QKV forward and backward kernels share one deterministic reduction order per head and preserve
-//! `f64`-rescaled extreme-magnitude RMSNorm handling on the cold path.
+//! `rope2d` uses non-FMA AVX2 arithmetic (`a * c - b * s`, `a * s + b * c`, with IEEE sign-bit flip for
+//! inverse) so its output is bit-for-bit identical to the scalar formula across finite values, signed zeros,
+//! and infinities (and propagates NaNs consistently). Fused QKV forward and backward kernels share one
+//! deterministic reduction order per head and preserve `f64`-rescaled extreme-magnitude RMSNorm handling on
+//! the cold path.
 
 use crate::cpu::elementwise::SendPtr;
 #[cfg(target_arch = "x86_64")]
@@ -165,8 +166,6 @@ fn norm_head_scalar(
     }
     r
 }
-
-// ---------- AVX2 / AVX2+FMA SIMD kernels ----------
 
 // ---------- Dispatching slice drivers called by `mod.rs` ----------
 
@@ -398,6 +397,9 @@ fn rms_bwd_head_scalar(
 
 /// Fused backward over global tokens `tok0..tok1` (`0..B*N`), writing disjoint `dqkv` rows and accumulating
 /// into block-private `dw_q` / `dw_k` buffers.
+///
+/// When `cfg.rope.is_some() && cfg.qk_norm && hd > 256`, the caller must supply a pre-allocated `gp_scratch`
+/// slice of length `>= hd` so no heap allocation occurs while a storage read guard is held.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn qkv_bwd_block(
     qkv: &[f32],
@@ -407,6 +409,7 @@ pub(super) fn qkv_bwd_block(
     mut dqkv_block: Option<&mut [f32]>,
     mut dw_q: Option<&mut [f32]>,
     mut dw_k: Option<&mut [f32]>,
+    gp_scratch: &mut [f32],
     tok0: usize,
     tok1: usize,
     b: usize,
@@ -418,8 +421,7 @@ pub(super) fn qkv_bwd_block(
     #[cfg(target_arch = "x86_64")]
     let (use_avx2_fma, use_avx2) = (has_avx2_fma(), has_avx2());
     let mut stack_gp = [0.0f32; 256];
-    let mut heap_gp =
-        if cfg.rope.is_some() && cfg.qk_norm && hd > 256 { vec![0.0f32; hd] } else { Vec::new() };
+    debug_assert!(!(cfg.rope.is_some() && cfg.qk_norm && hd > 256) || gp_scratch.len() >= hd);
 
     for (local_t, tok) in (tok0..tok1).enumerate() {
         let (bi, ni) = (tok / n, tok % n);
@@ -486,7 +488,7 @@ pub(super) fn qkv_bwd_block(
                 }
 
                 let gp: &[f32] = if let Some(rr) = rope_rows {
-                    let buf: &mut [f32] = if hd <= 256 { &mut stack_gp[..hd] } else { &mut heap_gp[..hd] };
+                    let buf: &mut [f32] = if hd <= 256 { &mut stack_gp[..hd] } else { &mut gp_scratch[..hd] };
                     #[cfg(target_arch = "x86_64")]
                     let done_simd = if use_avx2 && rr.q >= 4 {
                         // SAFETY: AVX2 detected above; slice bounds validated.

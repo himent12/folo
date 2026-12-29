@@ -14,40 +14,79 @@ fn main() {
     use std::hint::black_box;
     use std::time::Instant;
 
-    use folo_core::cpu::{in_pool, snapshot_f32, take_buffer};
+    use folo_core::cpu::{in_pool, recycle_buffer, take_buffer};
     use folo_core::rng::Rng;
     use folo_core::{Result, Tensor, no_grad};
     use rayon::prelude::*;
 
-    fn rope2d_baseline(x: &Tensor, ch: &Tensor, sh: &Tensor, cw: &Tensor, sw: &Tensor) -> Result<Tensor> {
+    /// Exact pre-PR `rope2d_cpu_f32` baseline: zero-copy contiguous borrow under read guards, scalar
+    /// `rotate_2d_head`, parallel over `b * heads` planes when `total >= 32_768 && b * heads > 1`.
+    fn rope2d_baseline(
+        x: &Tensor,
+        ch: &Tensor,
+        sh: &Tensor,
+        cw: &Tensor,
+        sw: &Tensor,
+        inverse: bool,
+    ) -> Result<Tensor> {
         let ((b, heads, n, d), (h, q), (w, _), total) = (x.dims4()?, ch.dims2()?, cw.dims2()?, x.numel());
-        let (xs, ch, sh, cw, sw) =
-            (snapshot_f32(x)?, snapshot_f32(ch)?, snapshot_f32(sh)?, snapshot_f32(cw)?, snapshot_f32(sw)?);
+        let sign = if inverse { -1.0f32 } else { 1.0f32 };
         let mut dst = take_buffer(total);
         let plane = n * d;
-        let run_plane = |p_idx: usize, out_plane: &mut [f32]| {
-            let src_plane = &xs[p_idx * plane..(p_idx + 1) * plane];
-            for yi in 0..h {
-                let (ch_r, sh_r) = (&ch[yi * q..(yi + 1) * q], &sh[yi * q..(yi + 1) * q]);
-                for xi in 0..w {
-                    let off = (yi * w + xi) * d;
-                    let (src, out) = (&src_plane[off..off + d], &mut out_plane[off..off + d]);
-                    let (cw_r, sw_r) = (&cw[xi * q..(xi + 1) * q], &sw[xi * q..(xi + 1) * q]);
-                    for j in 0..q {
-                        let (a, bv, c, s) = (src[j], src[q + j], ch_r[j], sh_r[j]);
-                        (out[j], out[q + j]) = (a * c - bv * s, a * s + bv * c);
-                        let (a, bv, c, s) = (src[2 * q + j], src[3 * q + j], cw_r[j], sw_r[j]);
-                        (out[2 * q + j], out[3 * q + j]) = (a * c - bv * s, a * s + bv * c);
-                    }
-                }
-            }
-        };
-        if total >= (1 << 15) && b * heads > 1 {
-            dst.par_chunks_mut(plane).enumerate().for_each(|(p, out_p)| run_plane(p, out_p));
-        } else {
-            dst.chunks_mut(plane).enumerate().for_each(|(p, out_p)| run_plane(p, out_p));
-        }
+        x.with_view(|xv| {
+            ch.with_view(|chv| {
+                sh.with_view(|shv| {
+                    cw.with_view(|cwv| {
+                        sw.with_view(|swv| {
+                            let xs = xv.storage.as_cpu("rope2d").unwrap().as_f32("rope2d").unwrap();
+                            let ch = chv.storage.as_cpu("rope2d").unwrap().as_f32("rope2d").unwrap();
+                            let sh = shv.storage.as_cpu("rope2d").unwrap().as_f32("rope2d").unwrap();
+                            let cw = cwv.storage.as_cpu("rope2d").unwrap().as_f32("rope2d").unwrap();
+                            let sw = swv.storage.as_cpu("rope2d").unwrap().as_f32("rope2d").unwrap();
+                            let run_plane = |p_idx: usize, out_plane: &mut [f32]| {
+                                let src_plane = &xs[p_idx * plane..(p_idx + 1) * plane];
+                                for yi in 0..h {
+                                    let (ch_r, sh_r) = (&ch[yi * q..(yi + 1) * q], &sh[yi * q..(yi + 1) * q]);
+                                    for xi in 0..w {
+                                        let off = (yi * w + xi) * d;
+                                        let (src, out) =
+                                            (&src_plane[off..off + d], &mut out_plane[off..off + d]);
+                                        let (cw_r, sw_r) =
+                                            (&cw[xi * q..(xi + 1) * q], &sw[xi * q..(xi + 1) * q]);
+                                        for j in 0..q {
+                                            let (a, bv, c, s) = (src[j], src[q + j], ch_r[j], sh_r[j] * sign);
+                                            (out[j], out[q + j]) = (a * c - bv * s, a * s + bv * c);
+                                            let (a, bv, c, s) =
+                                                (src[2 * q + j], src[3 * q + j], cw_r[j], sw_r[j] * sign);
+                                            (out[2 * q + j], out[3 * q + j]) =
+                                                (a * c - bv * s, a * s + bv * c);
+                                        }
+                                    }
+                                }
+                            };
+                            if total >= (1 << 15) && b * heads > 1 {
+                                dst.par_chunks_mut(plane)
+                                    .enumerate()
+                                    .for_each(|(p, out_p)| run_plane(p, out_p));
+                            } else {
+                                dst.chunks_mut(plane).enumerate().for_each(|(p, out_p)| run_plane(p, out_p));
+                            }
+                        });
+                    });
+                });
+            });
+        });
         Tensor::from_vec(dst, x.shape().clone())
+    }
+
+    /// Pooled snapshot matching `cpu::snapshots_f32` (uses `take_buffer` and returns to the CPU cache).
+    fn pooled_copy(t: &Tensor) -> Vec<f32> {
+        let mut buf = take_buffer(t.numel());
+        t.with_view(|v| {
+            let s = v.storage.as_cpu("bench").unwrap().as_f32("bench").unwrap();
+            buf.copy_from_slice(&s[v.layout.contiguous_range().unwrap()]);
+        });
+        buf
     }
 
     fn rms_rstd_baseline(xs: &[f32], eps: f32) -> (f32, f32, f32) {
@@ -68,6 +107,8 @@ fn main() {
         (1.0 / (ms + eps).sqrt(), 0.0, 0.0)
     }
 
+    /// Exact pre-PR `qkv_cpu_f32` baseline: pooled snapshots recycled on drop, `(b, h, n)` chunking,
+    /// scalar RMSNorm + separate in-place RoPE pass.
     #[allow(clippy::too_many_arguments)]
     fn qkv_baseline(
         qkv: &Tensor,
@@ -84,13 +125,13 @@ fn main() {
         let hd = three_d / (3 * h);
         let (d, m, q_dim) = (h * hd, b * h * n, hd / 4);
         let (xs, wq, wk, ch, sh, cw, sw) = (
-            snapshot_f32(qkv)?,
-            snapshot_f32(wq)?,
-            snapshot_f32(wk)?,
-            snapshot_f32(ch)?,
-            snapshot_f32(sh)?,
-            snapshot_f32(cw)?,
-            snapshot_f32(sw)?,
+            pooled_copy(qkv),
+            pooled_copy(wq),
+            pooled_copy(wk),
+            pooled_copy(ch),
+            pooled_copy(sh),
+            pooled_copy(cw),
+            pooled_copy(sw),
         );
         let total = m * hd;
         let (mut qo, mut ko, mut vo) = (take_buffer(total), take_buffer(total), take_buffer(total));
@@ -135,6 +176,9 @@ fn main() {
                 project(idx, q, k, v);
             }
         }
+        for buf in [xs, wq, wk, ch, sh, cw, sw] {
+            recycle_buffer(buf);
+        }
         Ok((
             Tensor::from_vec(qo, [b, h, n, hd])?,
             Tensor::from_vec(ko, [b, h, n, hd])?,
@@ -169,9 +213,15 @@ fn main() {
         (common::median(base), common::median(fast), wins)
     }
 
-    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+    fn max_abs_diff(a: &Tensor, b: &Tensor, label: &str) -> f32 {
         let (av, bv) = (a.to_vec::<f32>().unwrap(), b.to_vec::<f32>().unwrap());
-        av.iter().zip(&bv).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, f32::max)
+        assert_eq!(av.len(), bv.len(), "{label}: len");
+        let mut worst = 0.0f32;
+        for (&x, &y) in av.iter().zip(&bv) {
+            assert!(x.is_finite() && y.is_finite(), "{label}: non-finite output ({x} vs {y})");
+            worst = worst.max((x - y).abs());
+        }
+        worst
     }
 
     let mut rng = Rng::seed(2026);
@@ -193,7 +243,7 @@ fn main() {
 
     in_pool(|| {
         let _ng = no_grad();
-        println!("\n[1] rope2d forward (exact 0-ULP bitwise parity):");
+        println!("\n[1] rope2d forward (zero-copy scalar baseline vs AVX2, 0-ULP bitwise parity):");
         for &(label, b, h, gh, gw, d) in &shapes {
             let n = gh * gw;
             let x = Tensor::randn([b, h, n, d], 0.0, 1.0, &mut rng);
@@ -203,7 +253,7 @@ fn main() {
             );
             let (ch, sh, cw, sw) =
                 (th.cos().unwrap(), th.sin().unwrap(), tw.cos().unwrap(), tw.sin().unwrap());
-            let y_base = rope2d_baseline(&x, &ch, &sh, &cw, &sw).unwrap();
+            let y_base = rope2d_baseline(&x, &ch, &sh, &cw, &sw, false).unwrap();
             let y_fast = x.rope2d(&ch, &sh, &cw, &sw).unwrap();
             common::assert_bits_eq(&y_base, &y_fast, label).unwrap();
             let iters = (400_000 / (b * h * n)).clamp(4, 120);
@@ -211,7 +261,7 @@ fn main() {
                 let y = if fast {
                     x.rope2d(&ch, &sh, &cw, &sw).unwrap()
                 } else {
-                    rope2d_baseline(&x, &ch, &sh, &cw, &sw).unwrap()
+                    rope2d_baseline(&x, &ch, &sh, &cw, &sw, false).unwrap()
                 };
                 black_box(y);
             });
@@ -221,7 +271,7 @@ fn main() {
             );
         }
 
-        println!("\n[2] qkv_qk_norm_rope2d forward (paired scalar baseline vs AVX2 zero-copy):");
+        println!("\n[2] qkv_qk_norm_rope2d forward (pooled scalar baseline vs zero-copy AVX2+FMA):");
         for &(label, b, h, gh, gw, d) in &shapes {
             let n = gh * gw;
             let qkv = Tensor::randn([b, n, 3 * h * d], 0.0, 1.0, &mut rng);
@@ -244,7 +294,7 @@ fn main() {
                     Some((&ch, &sh, &cw, &sw, gh, gw)),
                 )
                 .unwrap();
-            let err_qk = max_abs_diff(&qb, &qf).max(max_abs_diff(&kb, &kf));
+            let err_qk = max_abs_diff(&qb, &qf, label).max(max_abs_diff(&kb, &kf, label));
             assert!(err_qk < 2e-5, "{label}: Q/K diff {err_qk}");
             common::assert_bits_eq(&vb, &vf, label).unwrap();
             let iters = (300_000 / (b * h * n)).clamp(3, 80);
@@ -272,9 +322,7 @@ fn main() {
         }
     });
 
-    println!(
-        "\n[3] qkv_qk_norm_rope2d backward (composite vs fused AVX2, [dq, dk, dv] -> dqkv, dw_q, dw_k):"
-    );
+    println!("\n[3] qkv_qk_norm_rope2d backward (pre-PR composite w/ saved rstd vs autograd fused AVX2):");
     in_pool(|| {
         for &(label, b, h, gh, gw, d) in &[
             ("DiT-Nano 64p4", 1usize, 4usize, 16usize, 16usize, 64usize),
@@ -314,7 +362,41 @@ fn main() {
                 .sum_all()
                 .unwrap();
 
-            // Composite backward reference via unfused ops (matching old CPU fallback).
+            // Pre-compute saved `rstd_q` / `rstd_k` once (mirroring pre-PR `qkv_bwd_composite`).
+            let (rq_saved, rk_saved) = {
+                let _ng = no_grad();
+                let split = |i: usize| {
+                    qkv.detach()
+                        .narrow(2, i * h * d, h * d)
+                        .unwrap()
+                        .reshape([b, n, h, d])
+                        .unwrap()
+                        .transpose(1, 2)
+                        .unwrap()
+                };
+                let rq = split(0)
+                    .square()
+                    .unwrap()
+                    .mean(-1, true)
+                    .unwrap()
+                    .add_scalar(1e-6)
+                    .unwrap()
+                    .rsqrt()
+                    .unwrap();
+                let rk = split(1)
+                    .square()
+                    .unwrap()
+                    .mean(-1, true)
+                    .unwrap()
+                    .add_scalar(1e-6)
+                    .unwrap()
+                    .rsqrt()
+                    .unwrap();
+                (rq, rk)
+            };
+
+            // Pre-PR `qkv_bwd_composite` baseline (with saved rstd and zero-copy scalar `rope2d_baseline`,
+            // giving the fused autograd arm a conservative comparison that still includes its graph walk).
             let comp_bwd = || -> Result<(Tensor, Tensor, Tensor)> {
                 let _ng = no_grad();
                 let split = |i: usize| -> Result<Tensor> {
@@ -322,11 +404,10 @@ fn main() {
                 };
                 let mut dxs = Vec::with_capacity(3);
                 let mut dws = Vec::with_capacity(2);
-                for (idx, g, w) in [(0usize, &dq, &wq), (1, &dk, &wk)] {
-                    let gp = rope2d_baseline(g, &ch, &sh.neg()?, &cw, &sw.neg()?)?;
+                for (idx, g, w, r) in [(0usize, &dq, &wq, &rq_saved), (1, &dk, &wk, &rk_saved)] {
+                    let gp = rope2d_baseline(g, &ch, &sh, &cw, &sw, true)?;
                     let x0 = split(idx)?;
-                    let r = x0.square()?.mean(-1, true)?.add_scalar(1e-6)?.rsqrt()?;
-                    let xh = x0.mul(&r)?;
+                    let xh = x0.mul(r)?;
                     let gw_t = gp.mul(w)?;
                     let c2 = gw_t.mul(&xh)?.mean(-1, true)?;
                     dxs.push(r.mul(&gw_t.sub(&xh.mul(&c2)?)?)?.transpose(1, 2)?.reshape([b, n, h * d])?);
@@ -338,9 +419,9 @@ fn main() {
 
             let (c_dqkv, c_dwq, c_dwk) = comp_bwd().unwrap();
             let gs = loss.backward().unwrap();
-            let err = max_abs_diff(gs.get(&qkv).unwrap(), &c_dqkv)
-                .max(max_abs_diff(gs.get(&wq).unwrap(), &c_dwq))
-                .max(max_abs_diff(gs.get(&wk).unwrap(), &c_dwk));
+            let err = max_abs_diff(gs.get(&qkv).unwrap(), &c_dqkv, label)
+                .max(max_abs_diff(gs.get(&wq).unwrap(), &c_dwq, label))
+                .max(max_abs_diff(gs.get(&wk).unwrap(), &c_dwk, label));
             assert!(err < 5e-4, "{label} bwd diff {err}");
 
             let iters = (60_000 / (b * h * n)).clamp(2, 20);

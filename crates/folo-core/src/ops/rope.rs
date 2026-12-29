@@ -117,8 +117,8 @@ fn rope2d_raw(
     if x.numel() == 0 {
         return Tensor::zeros_with(x.shape(), x.dtype(), x.device());
     }
-    if x.device().is_cpu() && x.dtype() == DType::F32 {
-        return crate::cpu::rope::rope2d_f32(x, cos_h, sin_h, cos_w, sin_w, inverse);
+    if x.device().is_cpu() {
+        return crate::cpu::rope::rope2d_cpu(x, cos_h, sin_h, cos_w, sin_w, inverse);
     }
     let has_f16 = [x, cos_h, sin_h, cos_w, sin_w].iter().any(|t| t.dtype() == DType::F16);
     let be = x.backend()?;
@@ -413,8 +413,8 @@ pub(super) fn qkv_qk_norm_rope2d_raw(
             .transpose()?;
         return Ok((z()?, z()?, z()?, r));
     }
-    if qkv.device().is_cpu() && qkv.dtype() == DType::F32 {
-        return crate::cpu::rope::qkv_qk_norm_rope2d_f32(qkv, &c.as_cpu_params(), save_rstd);
+    if qkv.device().is_cpu() {
+        return crate::cpu::rope::qkv_qk_norm_rope2d_cpu(qkv, &c.as_cpu_params(), save_rstd);
     }
     if qkv.dtype() == DType::F16 && !crate::backend::computes_f16(qkv.device()) {
         return crate::with_no_grad(|| {
