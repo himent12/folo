@@ -972,9 +972,19 @@ chunks over `elementwise::gelu8` to avoid YMM spills, and 4×8-unrolled AdaLN), 
 identical to the scalar and composite paths. The reduction keeps the F64 retry for extreme
 magnitudes.
 
-The [implementation](../crates/folo-core/src/cpu/norm/conditioned.rs) applies under `no_grad`
-from 4,096 elements. Large single-group inputs and single-token AdaLN inputs retain the composite
-path, as do partial pairs of modulation inputs. GroupNorm requires both affine parameters and GELU.
+The [conditioned kernels](../crates/folo-core/src/cpu/norm/conditioned.rs) apply under `no_grad`
+from 4,096 elements for AdaLN and affine GroupNorm with GELU. Large single-group inputs and
+single-token AdaLN inputs retain the composite path, as do partial pairs of modulation inputs.
+
+The full-resolution Omni Nano stem uses **GroupNorm with SiLU** three times. Its CPU fast path
+requires contiguous F32 input `[1, 32, H, W]`, eight groups, both contiguous affine parameters
+and no FiLM. It runs on x86-64 with AVX2, without active AVX-512F, on 4–32 Rayon workers.
+Each channel has 4,096–65,536 elements in complete blocks of 16. The kernel evaluates
+`((x - mean) * inv_std) * gamma + beta` and uses the same SiLU as the unary tensor operation.
+The convolution epilogue uses a different approximation. Groups of at least 32,768 elements
+can share the update across workers after the reduction. Each worker writes only within one
+channel at a time.
+
 The GPU, WebAssembly, reduced-precision and gradient-recording paths retain their existing kernels.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench conditioned` for a seeded comparison

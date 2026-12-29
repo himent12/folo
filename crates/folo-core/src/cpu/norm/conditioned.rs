@@ -311,6 +311,71 @@ unsafe fn adaln_row_avx2(out: &mut [f32], s: &[f32], t: &[f32], mean: f32, inv: 
     adaln_row_simd!(out, s, t, mean, inv; lanes: 8, unroll: [(r0, 0), (r1, 8), (r2, 16), (r3, 24)], splat: _mm256_set1_ps, load: _mm256_loadu_ps, store: _mm256_storeu_ps, add: _mm256_add_ps, sub: _mm256_sub_ps, mul: _mm256_mul_ps);
 }
 
+/// The full-resolution Omni Nano stem has eight groups of four channels.
+/// The op has already validated NCHW, the affine shapes and epsilon.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn group_silu(
+    x: &Tensor,
+    groups: usize,
+    gamma: &Tensor,
+    beta: &Tensor,
+    eps: f32,
+) -> Result<Option<Tensor>> {
+    if groups != 8 || !matches!(x.dims(), [1, 32, _, _]) || crate::is_grad_enabled() {
+        return Ok(None);
+    }
+    let plane = x.numel() / 32;
+    if !(4096..=65536).contains(&plane)
+        || !plane.is_multiple_of(16)
+        || ![x, gamma, beta].into_iter().all(|t| eligible(t) && t.layout().is_contiguous())
+        || !crate::cpu::has_avx2()
+        || crate::cpu::elementwise::has_avx512f()
+    {
+        return Ok(None);
+    }
+    if !(4..=32).contains(&rayon::current_num_threads()) {
+        return Ok(None);
+    }
+    let Some(stamp) = generation(x) else { return Ok(None) };
+    let [gain, bias] = snapshots_f32([gamma, beta], "group_norm_film_act")?;
+    let d = 4 * plane;
+    // A slow worker can hold up a whole group even with just eight workers.
+    // Split long updates after the reduction. Tiles never cross channels.
+    let tile = if plane.is_multiple_of(CHUNK) { CHUNK } else { plane };
+    transform(x, &stamp, d, eps, |row, out, mean, inv| {
+        run_par_chunks(out, tile, d >= PAR_MIN, |i, dst| {
+            let channel = 4 * row + i * tile / plane;
+            // SAFETY: checked AVX2 above.
+            unsafe { silu_plane_avx2(dst, mean, inv, gain[channel], bias[channel]) };
+        });
+    })
+}
+
+// Preserve the rounding of LayerNorm, multiply, add and Tensor::silu.
+// The convolution epilogue's silu8 uses a different FMA approximation.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn silu_plane_avx2(dst: &mut [f32], mean: f32, inv: f32, gain: f32, bias: f32) {
+    use std::arch::x86_64::*;
+    let (m, r, g, b) =
+        (_mm256_set1_ps(mean), _mm256_set1_ps(inv), _mm256_set1_ps(gain), _mm256_set1_ps(bias));
+    let apply = |x| {
+        let z = _mm256_mul_ps(_mm256_sub_ps(x, m), r);
+        crate::cpu::elementwise::silu_op8(_mm256_add_ps(_mm256_mul_ps(z, g), b))
+    };
+    let (blocks, tail) = dst.as_chunks_mut::<16>();
+    assert!(tail.is_empty());
+    for block in blocks {
+        let p = block.as_mut_ptr();
+        // SAFETY: each block contains two complete, disjoint eight-float vectors.
+        unsafe {
+            let (lo, hi) = (apply(_mm256_loadu_ps(p)), apply(_mm256_loadu_ps(p.add(8))));
+            _mm256_storeu_ps(p, lo);
+            _mm256_storeu_ps(p.add(8), hi);
+        }
+    }
+}
+
 /// Affine GroupNorm with either both FiLM arguments or neither, then GELU.
 /// Shapes, device agreement and group divisibility have already been checked.
 pub(crate) fn group_gelu(
@@ -448,6 +513,63 @@ mod tests {
     use super::*;
     use crate::cpu::test_support::{assert_tensor_bits_eq, assert_tensor_same, with_threads_no_grad};
     use crate::{NormAct, no_grad, rng::Rng};
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn group_silu_matches_unary_rounding_and_channel_order() -> Result<()> {
+        if !crate::cpu::has_avx2() || crate::cpu::elementwise::has_avx512f() {
+            return Ok(());
+        }
+        let mut rng = Rng::seed(4901);
+        let params = Tensor::randn([65], 0., 0.7, &mut rng);
+        let (g, b) = (params.narrow(0, 1, 32)?, params.narrow(0, 33, 32)?);
+        // An offset view, a non-CHUNK plane, and multiple pieces per channel.
+        for (threads, h, w) in [(4, 64, 64), (4, 96, 96), (8, 128, 128)] {
+            let x = Tensor::randn([2, 32, h, w], 0., 1., &mut rng).narrow(0, 1, 1)?;
+            with_threads_no_grad(threads, || -> Result<()> {
+                let want = x.group_norm(8, Some(&g), Some(&b), 1e-5)?.silu()?;
+                let got = group_silu(&x, 8, &g, &b, 1e-5)?.expect("eligible");
+                assert_tensor_bits_eq(&got, &want, "GroupNorm + unary SiLU");
+                let auto = x.group_norm_act(8, Some(&g), Some(&b), 1e-5, NormAct::Silu)?;
+                assert_tensor_bits_eq(&auto, &want, "dispatch");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn group_silu_preserves_gradients_and_declines_other_layouts() -> Result<()> {
+        let mut rng = Rng::seed(4902);
+        let x = Tensor::randn([1, 32, 64, 64], 0., 1., &mut rng).requires_grad_();
+        let g = Tensor::randn([32], 1., 0.2, &mut rng).requires_grad_();
+        let b = Tensor::randn([32], 0., 0.2, &mut rng).requires_grad_();
+        let direct = |input: &Tensor| group_silu(input, 8, &g, &b, 1e-5);
+        crate::cpu::test_support::with_threads(4, || -> Result<()> {
+            assert!(direct(&x)?.is_none());
+            let y = x.group_norm_act(8, Some(&g), Some(&b), 1e-5, NormAct::Silu)?;
+            let want = x.group_norm(8, Some(&g), Some(&b), 1e-5)?.silu()?;
+            let (got, expected) = (y.sum_all()?.backward()?, want.sum_all()?.backward()?);
+            for input in [&x, &g, &b] {
+                assert_tensor_bits_eq(got.get(input).unwrap(), expected.get(input).unwrap(), "gradient");
+            }
+            let _ng = no_grad();
+            assert!(direct(&x.transpose(2, 3)?)?.is_none());
+            assert!(direct(&x.narrow(2, 0, 32)?.contiguous()?)?.is_none());
+            assert!(direct(&Tensor::zeros([1, 32, 65, 65]))?.is_none());
+            assert!(direct(&x.to_dtype(DType::F16)?)?.is_none());
+            assert!(group_silu(&x, 4, &g, &b, 1e-5)?.is_none());
+            let scale = Tensor::full([1, 32], -0.5);
+            let film =
+                x.group_norm_film_act(8, Some(&g), Some(&b), Some(&scale), None, 1e-5, NormAct::Silu)?;
+            let reference = x.group_norm(8, Some(&g), Some(&b), 1e-5)?.mul_scalar(0.5)?.silu()?;
+            assert_tensor_bits_eq(&film, &reference, "partial FiLM");
+            Ok(())
+        })?;
+        with_threads_no_grad(1, || assert!(direct(&x).unwrap().is_none()));
+        Ok(())
+    }
 
     fn assert_edge_bits(vals: &[f32], tag: &str) {
         assert!(vals.iter().any(|v| v.to_bits() == (-0.0f32).to_bits()), "{tag}: missing -0.0");

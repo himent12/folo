@@ -54,6 +54,13 @@ impl Tensor {
             check_film_arg(self, fp, n, c, op)?;
         }
 
+        #[cfg(target_arch = "x86_64")]
+        if act == NormAct::Silu
+            && let (Some(gamma), Some(beta), None, None) = (weight, bias, film_scale, film_shift)
+            && let Some(y) = crate::cpu::conditioned::group_silu(self, num_groups, gamma, beta, eps)?
+        {
+            return Ok(y);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if act == NormAct::Gelu
             && let (Some(gamma), Some(beta)) = (weight, bias)

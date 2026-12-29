@@ -32,6 +32,19 @@ mod native {
         let (mut rng, _ng) = (Rng::seed(2316), no_grad());
         println!("{} workers, median microseconds per call, 17 paired samples", rayon::current_num_threads());
         println!("{:<32} {:>9} {:>9}   ratio  max error", "operation", "explicit", "automatic");
+        for (h, w) in [(64, 64), (96, 96), (128, 256), (256, 256)] {
+            let mut rng = Rng::seed(4901);
+            let x = Tensor::randn([1, 32, h, w], 0., 0.7, &mut rng);
+            let g = Tensor::randn([32], 1., 0.2, &mut rng);
+            let b = Tensor::randn([32], 0., 0.2, &mut rng);
+            time(&format!("GroupNorm 1×32×{h}×{w} + SiLU"), |fast| {
+                if fast {
+                    x.group_norm_act(8, Some(&g), Some(&b), 1e-5, NormAct::Silu)
+                } else {
+                    x.group_norm(8, Some(&g), Some(&b), 1e-5)?.silu()
+                }
+            })?;
+        }
         for (b, c, h, w) in [(1, 64, 64, 64), (4, 128, 32, 32), (1, 64, 96, 320), (1, 256, 8, 8)] {
             let (x, g, t, p) = (
                 Tensor::randn([b, c, h, w], 0., 0.7, &mut rng),
