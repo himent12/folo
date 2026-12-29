@@ -452,6 +452,8 @@ mod tests {
             (1280, 720, 640, &rect),
             (1280, 720, 640, &def),
             (192, 108, 64, &rect),
+            // Exact 3× with an overlapping last vector and enough rows for Rayon in both layouts.
+            (507, 390, 169, &rect),
             (216, 384, 64, &rect),
             (333, 999, 640, &rect),
             (100, 50, 640, &no_up),
