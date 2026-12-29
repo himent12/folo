@@ -39,7 +39,7 @@ try {
   for (const b of backends) {
     const t0 = Date.now(), done = b === 'server' ? 'server' : `browser · ${LABEL[b]}`;
     await page.getByRole('radio', { name: LABEL[b] }).click();
-    try { await page.waitForFunction((d) => !document.querySelector('.busy') && document.querySelector('.timing')?.textContent?.includes(d), done, { timeout: 180_000 }); }
+    try { await page.waitForFunction((d) => !document.querySelector('.busy') && document.querySelector('#pg-timing .meta, .timing .meta')?.textContent?.includes(d), done, { timeout: 180_000 }); }
     catch { problems.push(`${b}: no result within 180 s; the page shows: ${(await page.locator('main').first().innerText()).replace(/\s+/g, ' ').slice(0, 400)}`); continue; }
     const timing = (await page.locator('.timing').first().innerText()).replace(/\s+/g, ' ');
     const found = (await page.getByText(/shown of/).first().innerText().catch(() => '?')).replace(/\s+/g, ' ');
