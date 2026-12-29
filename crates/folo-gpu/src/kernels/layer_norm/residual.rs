@@ -31,11 +31,15 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 use Access::{Read as R, ReadWrite as RW};
 
 static NORM_RES_FWD: KernelDef =
-    KernelDef::generated("norm_res_fwd", &[R, R, R, R, R, R, RW, RW], gen_norm_res_fwd);
+    KernelDef::generated("norm_res_fwd", &[R, R, R, R, R, R, RW, RW], |s| gen_norm_res_fwd(s, false));
+static NORM_RES_TRAIN_FWD: KernelDef =
+    KernelDef::generated("norm_res_train_fwd", &[R, R, R, R, R, R, RW, RW, RW], |s| {
+        gen_norm_res_fwd(s, true)
+    });
 static GATED_RES_ADD: KernelDef = KernelDef::generated("gated_res_add", &[R, R, R, R, RW], gen_gated_res_add);
 
 /// Residual-fusion kernel definitions registered into `layer_norm::DEFS`.
-pub(super) static RESIDUAL_DEFS: &[&KernelDef] = &[&NORM_RES_FWD, &GATED_RES_ADD];
+pub(super) static RESIDUAL_DEFS: &[&KernelDef] = &[&NORM_RES_FWD, &NORM_RES_TRAIN_FWD, &GATED_RES_ADD];
 
 /// Shape, dtype, and mode configuration for [`norm_residual_forward`].
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +83,7 @@ pub struct GatedResAddConfig {
 
 /// Emits a storage element alias `alias`, a load-to-`vec4<f32>` helper `load`, and an optional
 /// `vec4<f32>`-to-`alias` store helper `store`, reusing [`typed_io`] for fast-math-safe `f16` stores.
-fn vec4_io(alias: &str, load: &str, store: Option<&str>, f16: bool, vec4: bool) -> String {
+pub(super) fn vec4_io(alias: &str, load: &str, store: Option<&str>, f16: bool, vec4: bool) -> String {
     if vec4 {
         return typed_io(alias, load, store, f16, true);
     }
@@ -93,7 +97,7 @@ fn vec4_io(alias: &str, load: &str, store: Option<&str>, f16: bool, vec4: bool) 
     s
 }
 
-fn gen_norm_res_fwd(s: &Spec) -> String {
+fn gen_norm_res_fwd(s: &Spec, write_stats: bool) -> String {
     let vec = s.get_bool("VEC4");
     let f16 = s.is_f16();
     let adaln = s.get_bool("ADALN");
@@ -142,11 +146,20 @@ fn gen_norm_res_fwd(s: &Spec) -> String {
         x_round,
     ]
     .concat();
+    let mut rws = vec![("X_OUT", "EX"), ("Y", "EY")];
+    if write_stats {
+        rws.push(("STATS", "f32"));
+    }
     let binds = emit_binds(
         &[("X", "EX"), ("DELTA", "ED"), ("DB", "EDB"), ("GATE", "EG"), ("SC", "ESC"), ("SH", "ESH")],
-        &[("X_OUT", "EX"), ("Y", "EY")],
+        &rws,
     );
     let sc_expr = if adaln { "vec4<f32>(1.0) + VSC(SC[r.sc + idx])" } else { "VSC(SC[r.sc + idx])" };
+    let write_stats_body = if write_stats {
+        "let rstd = select(rstd_s, ldexp(rstd_s, shift_s), need_scale); STATS[row * 2u] = mean; STATS[row * 2u + 1u] = rstd;"
+    } else {
+        ""
+    };
     let hooks = format!(
         "{binds}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, g: u32, sc: u32, sh: u32 }};\n\
          fn norm_fwd_row(row: u32) -> NormFwdRow {{\n\
@@ -164,6 +177,7 @@ fn gen_norm_res_fwd(s: &Spec) -> String {
            if (WRITE_X) {{ X_OUT[idx] = XOUT_R(vr); }}\n\
            return vr;\n\
          }}\n\
+         fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{ {write_stats_body} }}\n\
          fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> EY {{\n\
            var v = xh;\n\
            if (HAS_SC) {{ v *= {sc_expr}; }}\n\
@@ -173,8 +187,7 @@ fn gen_norm_res_fwd(s: &Spec) -> String {
     );
     if warp {
         let warp_hooks = format!(
-            "{hooks}fn norm_load_in(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> {{ return norm_load_in_write(idx, u, r); }}\n\
-             fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{}}\n"
+            "{hooks}fn norm_load_in(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> {{ return norm_load_in_write(idx, u, r); }}\n"
         );
         format!(
             "{vec_const}{io_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{warp_hooks}{}{}",
@@ -264,7 +277,11 @@ fn check_mixed_strided(
     check_strided_view(p.buf, p.offset, p.row_stride, rows, cols, p.dtype, op)
 }
 
-fn check_no_rw_alias(reads: &[&wgpu::Buffer], writes: &[&wgpu::Buffer], op: &'static str) -> Result<()> {
+pub(super) fn check_no_rw_alias(
+    reads: &[&wgpu::Buffer],
+    writes: &[&wgpu::Buffer],
+    op: &'static str,
+) -> Result<()> {
     for (i, w) in writes.iter().enumerate() {
         if writes[i + 1..].contains(w) {
             return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
@@ -289,14 +306,8 @@ pub(super) fn check_warp_row_grid(grid: [u32; 3], op: &'static str) -> Result<()
     Ok(())
 }
 
-/// Fused `x_out = x + gate * (delta + delta_bias)` + LayerNorm / AdaLN (`y`) over dense `[B, S, D]`.
-///
-/// Evaluates `x + gate * (delta + delta_bias)` in `F32`, rounds once to `x_dtype` (`x_out`), optionally
-/// writes `x_out`, and normalizes that exact `x_out` value so `WRITE_X = true` and `WRITE_X = false`
-/// produce identical `y` matching `LayerNorm(x_out)`. Supports independent `F32`/`F16` per-operand dtypes
-/// and zero-copy strided `[B, D]` / broadcast `[D]` (`row_stride = 0`) views for `gate`, `scale`, and `shift`.
 #[allow(clippy::too_many_arguments)]
-pub fn norm_residual_forward(
+fn norm_residual_forward_impl(
     ctx: &GpuContext,
     x: &wgpu::Buffer,
     delta: &wgpu::Buffer,
@@ -306,55 +317,68 @@ pub fn norm_residual_forward(
     shift: Option<AdalnBuf<'_>>,
     x_out: Option<&wgpu::Buffer>,
     y: &wgpu::Buffer,
+    stats: Option<&wgpu::Buffer>,
     cfg: NormResConfig,
 ) -> Result<()> {
-    const OP: &str = "norm_res_fwd";
-    check_eps(cfg.eps, OP)?;
+    let op = if stats.is_some() { "norm_res_train_fwd" } else { "norm_res_fwd" };
+    check_eps(cfg.eps, op)?;
     if cfg.d == 0 {
-        return Err(GpuError::Shape(format!("{OP}: d must be > 0")));
+        return Err(GpuError::Shape(format!("{op}: d must be > 0")));
     }
-    check_storage_slots(ctx, 8, OP)?;
-    check_dtype(ctx, cfg.x_dtype, OP)?;
-    check_dtype(ctx, cfg.delta_dtype, OP)?;
-    check_dtype(ctx, cfg.y_dtype, OP)?;
+    if stats.is_some() && x_out.is_none() {
+        return Err(GpuError::Shape(format!("{op}: stats output requires x_out")));
+    }
+    check_storage_slots(ctx, if stats.is_some() { 9 } else { 8 }, op)?;
+    check_dtype(ctx, cfg.x_dtype, op)?;
+    check_dtype(ctx, cfg.delta_dtype, op)?;
+    check_dtype(ctx, cfg.y_dtype, op)?;
     if let Some((_, dt)) = delta_bias {
-        check_dtype(ctx, dt, OP)?;
+        check_dtype(ctx, dt, op)?;
     }
     let outer = prod(&[cfg.batch, cfg.s_len])?;
     let total = prod(&[outer, cfg.d])?;
-    check_storage_buf(x, total, cfg.x_dtype, OP)?;
-    check_storage_buf(delta, total, cfg.delta_dtype, OP)?;
+    let stats_len = prod(&[outer, 2])?;
+    check_storage_buf(x, total, cfg.x_dtype, op)?;
+    check_storage_buf(delta, total, cfg.delta_dtype, op)?;
     if let Some(xo) = x_out {
-        check_storage_buf(xo, total, cfg.x_dtype, OP)?;
+        check_storage_buf(xo, total, cfg.x_dtype, op)?;
     }
-    check_storage_buf(y, total, cfg.y_dtype, OP)?;
+    check_storage_buf(y, total, cfg.y_dtype, op)?;
+    if let Some(st) = stats {
+        check_storage_buf(st, stats_len, DType::F32, op)?;
+    }
     if let Some((db, dt)) = delta_bias {
-        check_storage_buf(db, cfg.d, dt, OP)?;
+        check_storage_buf(db, cfg.d, dt, op)?;
     }
     let vec4 = cfg.d.is_multiple_of(4);
-    check_mixed_strided(ctx, gate, cfg.batch, cfg.d, vec4, OP)?;
-    check_mixed_strided(ctx, scale, cfg.batch, cfg.d, vec4, OP)?;
-    check_mixed_strided(ctx, shift, cfg.batch, cfg.d, vec4, OP)?;
+    check_mixed_strided(ctx, gate, cfg.batch, cfg.d, vec4, op)?;
+    check_mixed_strided(ctx, scale, cfg.batch, cfg.d, vec4, op)?;
+    check_mixed_strided(ctx, shift, cfg.batch, cfg.d, vec4, op)?;
     let db_buf = delta_bias.map_or(ctx.dummy(), |(b, _)| b);
     let gate_buf = gate.map_or(ctx.dummy(), |g| g.buf);
     let scale_buf = scale.map_or(ctx.dummy(), |s| s.buf);
     let shift_buf = shift.map_or(ctx.dummy(), |s| s.buf);
     let reads = [x, delta, db_buf, gate_buf, scale_buf, shift_buf];
-    match x_out {
-        Some(xo) => check_no_rw_alias(&reads, &[xo, y], OP)?,
-        None => check_no_rw_alias(&reads, &[y], OP)?,
+    match (x_out, stats) {
+        (Some(xo), Some(st)) => check_no_rw_alias(&reads, &[xo, y, st], op)?,
+        (Some(xo), None) => check_no_rw_alias(&reads, &[xo, y], op)?,
+        (None, None) => check_no_rw_alias(&reads, &[y], op)?,
+        (None, Some(_)) => unreachable!(),
     }
     if total == 0 {
         return Ok(());
     }
     let div = if vec4 { 4 } else { 1 };
     let units = cfg.d / div;
-    check_u32_span(prod(&[outer, units])?, OP)?;
+    check_u32_span(prod(&[outer, units])?, op)?;
+    if stats.is_some() {
+        check_u32_span(stats_len, op)?;
+    }
     let sg = use_subgroups(ctx);
     let warp_row = sg && units <= NORM_WARP_CACHE_MAX;
     let grid = if warp_row {
         let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
-        check_warp_row_grid(g, OP)?;
+        check_warp_row_grid(g, op)?;
         g
     } else {
         ctx.grid_1d(outer as u64 * 256, 256)?
@@ -382,7 +406,8 @@ pub fn norm_residual_forward(
         .subgroups(sg);
     spec = spec_opt_flags(spec, &[("WARP_ROW", warp_row)]);
     spec = spec_opt_flags(spec, &f16_flags);
-    let k = ctx.kernel(&NORM_RES_FWD, spec)?;
+    let def = if stats.is_some() { &NORM_RES_TRAIN_FWD } else { &NORM_RES_FWD };
+    let k = ctx.kernel(def, spec)?;
     let p = push_uz(
         Params::new().uz(outer)?.uz(units)?.f((1.0 / cfg.d as f64) as f32).f(cfg.eps).f(cfg.eps.sqrt()),
         &[
@@ -395,10 +420,68 @@ pub fn norm_residual_forward(
             shift.map_or(0, |s| s.row_stride / div),
         ],
     )?;
-    // Dedicated 16-byte scratch avoids aliasing any RW slot with `ctx.dummy()` in R bindings.
-    let scratch = x_out.is_none().then(|| ctx.alloc(16)).transpose()?;
-    let x_out_buf = x_out.unwrap_or_else(|| scratch.as_ref().unwrap().raw());
-    ctx.dispatch(&k, &[x, delta, db_buf, gate_buf, scale_buf, shift_buf, x_out_buf, y], &p, grid)
+    if let Some(st) = stats {
+        let xo = x_out.expect("checked above");
+        ctx.dispatch(&k, &[x, delta, db_buf, gate_buf, scale_buf, shift_buf, xo, y, st], &p, grid)
+    } else {
+        // Dedicated 16-byte scratch avoids aliasing any RW slot with `ctx.dummy()` in R bindings.
+        let scratch = x_out.is_none().then(|| ctx.alloc(16)).transpose()?;
+        let x_out_buf = x_out.unwrap_or_else(|| scratch.as_ref().unwrap().raw());
+        ctx.dispatch(&k, &[x, delta, db_buf, gate_buf, scale_buf, shift_buf, x_out_buf, y], &p, grid)
+    }
+}
+
+/// Fused `x_out = x + gate * (delta + delta_bias)` + LayerNorm / AdaLN (`y`) over dense `[B, S, D]`.
+///
+/// Evaluates `x + gate * (delta + delta_bias)` in `F32`, rounds once to `x_dtype` (`x_out`), optionally
+/// writes `x_out`, and normalizes that exact `x_out` value so `WRITE_X = true` and `WRITE_X = false`
+/// produce identical `y` matching `LayerNorm(x_out)`. Supports independent `F32`/`F16` per-operand dtypes
+/// and zero-copy strided `[B, D]` / broadcast `[D]` (`row_stride = 0`) views for `gate`, `scale`, and `shift`.
+#[allow(clippy::too_many_arguments)]
+pub fn norm_residual_forward(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    delta: &wgpu::Buffer,
+    delta_bias: Option<(&wgpu::Buffer, DType)>,
+    gate: Option<AdalnBuf<'_>>,
+    scale: Option<AdalnBuf<'_>>,
+    shift: Option<AdalnBuf<'_>>,
+    x_out: Option<&wgpu::Buffer>,
+    y: &wgpu::Buffer,
+    cfg: NormResConfig,
+) -> Result<()> {
+    norm_residual_forward_impl(ctx, x, delta, delta_bias, gate, scale, shift, x_out, y, None, cfg)
+}
+
+/// Training variant of [`norm_residual_forward`] that always writes `x_out` and interleaved `F32`
+/// `stats [B * S, 2]` (`(mean, rstd)`) in the same single dispatch (9 storage buffers).
+#[allow(clippy::too_many_arguments)]
+pub fn norm_residual_train_forward(
+    ctx: &GpuContext,
+    x: &wgpu::Buffer,
+    delta: &wgpu::Buffer,
+    delta_bias: Option<(&wgpu::Buffer, DType)>,
+    gate: Option<AdalnBuf<'_>>,
+    scale: Option<AdalnBuf<'_>>,
+    shift: Option<AdalnBuf<'_>>,
+    x_out: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    stats: &wgpu::Buffer,
+    cfg: NormResConfig,
+) -> Result<()> {
+    norm_residual_forward_impl(
+        ctx,
+        x,
+        delta,
+        delta_bias,
+        gate,
+        scale,
+        shift,
+        Some(x_out),
+        y,
+        Some(stats),
+        cfg,
+    )
 }
 
 /// Fused `y = x + gate * (delta + delta_bias)` in `F32` over dense `[B, S, D]` (`!nchw`) or
@@ -495,14 +578,27 @@ mod tests {
                     .flags(&["ADALN", "WRITE_X", "HAS_DB", "HAS_GATE", "HAS_SC", "HAS_SH"], false)
                     .flags(&["VEC4", "CACHE"], false),
             ),
+            (
+                &NORM_RES_TRAIN_FWD,
+                Spec::new()
+                    .flags(&["WRITE_X", "HAS_DB", "HAS_GATE", "HAS_SC", "HAS_SH", "VEC4", "CACHE"], true)
+                    .bool("ADALN", false),
+            ),
+            (
+                &NORM_RES_TRAIN_FWD,
+                Spec::new()
+                    .flags(&["ADALN", "HAS_DB", "HAS_GATE", "HAS_SC", "HAS_SH", "VEC4", "CACHE"], false)
+                    .bool("WRITE_X", true),
+            ),
             (&GATED_RES_ADD, Spec::new().flags(&["NCHW", "HAS_DB", "HAS_GATE", "VEC4"], true)),
             (&GATED_RES_ADD, Spec::new().flags(&["NCHW", "HAS_DB", "HAS_GATE", "VEC4"], false)),
         ] {
             let wgsl = crate::pipeline::portable_wgsl(def, spec);
-            if def.name == "norm_res_fwd" {
+            if matches!(def.name, "norm_res_fwd" | "norm_res_train_fwd") {
                 assert!(
                     wgsl.contains("workgroupUniformLoad"),
-                    "norm_res_fwd portable must return uniform reduction via workgroupUniformLoad"
+                    "{} portable must return uniform reduction via workgroupUniformLoad",
+                    def.name
                 );
             }
         }

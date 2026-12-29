@@ -129,3 +129,7 @@ harness = false
 [[bench]]
 name = "norm_residual"
 harness = false
+
+[[bench]]
+name = "vit_train"
+harness = false

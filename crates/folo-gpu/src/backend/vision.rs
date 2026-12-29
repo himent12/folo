@@ -1,7 +1,7 @@
 //! Vision & detector [`GpuBackend`] op wrappers (`detect_candidates_with_iou`, `peak_suppress`,
 //! `peak_suppress_backward`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use folo_core::backend::{DetectDecode, View};
 use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage, Tensor};
@@ -24,12 +24,32 @@ use crate::pool::GpuBuffer;
 use crate::profile;
 
 static STORAGE_PREFLIGHT_CAP: AtomicU64 = AtomicU64::new(0);
+static STORAGE_SLOTS_CAP: AtomicU32 = AtomicU32::new(0);
 
 /// Test-only override capping [`effective_storage_limit`] (pass `None` to clear). Returns the previous cap.
 #[doc(hidden)]
 pub fn set_storage_preflight_cap(cap: Option<u64>) -> Option<u64> {
     let prev = STORAGE_PREFLIGHT_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed);
     (prev > 0).then_some(prev)
+}
+
+/// Test-only override capping [`effective_storage_slots`] (pass `None` to clear). Returns the previous cap.
+#[doc(hidden)]
+pub fn set_storage_slots_cap(cap: Option<u32>) -> Option<u32> {
+    let prev = STORAGE_SLOTS_CAP.swap(cap.unwrap_or(0), Ordering::Relaxed);
+    (prev > 0).then_some(prev)
+}
+
+/// Effective per-stage storage-buffer binding count for `ctx` (honoring any test slots cap).
+pub(crate) fn ctx_storage_slots(ctx: &GpuContext) -> u32 {
+    let hw = ctx.caps().max_storage_buffers;
+    let cap = STORAGE_SLOTS_CAP.load(Ordering::Relaxed);
+    if cap > 0 { hw.min(cap) } else { hw }
+}
+
+/// Effective per-stage storage-buffer binding count for a `folo-gpu` device (`None` on CPU / unknown device).
+pub fn effective_storage_slots(dev: folo_core::Device) -> Option<u32> {
+    super::context_for(dev).map(|ctx| ctx_storage_slots(&ctx))
 }
 
 /// Effective single-storage-buffer byte ceiling for `ctx` (honoring any test preflight cap).

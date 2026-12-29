@@ -173,8 +173,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             opt_bools(&["WARP_ROW"])
                 && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
         }
-        "norm_res_fwd" => {
+        "norm_res_fwd" | "norm_res_train_fwd" => {
             req_bools(&["ADALN", "WRITE_X", "HAS_DB", "HAS_GATE", "HAS_SC", "HAS_SH", "VEC4", "CACHE"])
+                && (name == "norm_res_fwd" || spec.get_bool("WRITE_X"))
                 && opt_bools(&["WARP_ROW"])
                 && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
                 && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "SC_F16", "SH_F16", "Y_F16"])
@@ -183,6 +184,42 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
             req_bools(&["NCHW", "HAS_DB", "HAS_GATE", "VEC4"])
                 && !spec.is_subgroups()
                 && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "Y_F16"])
+        }
+        "gated_res_bwd_dd" => {
+            req_bools(&["HAS_GATE", "VEC4"])
+                && !spec.is_subgroups()
+                && f16_match(&["G_F16", "GATE_F16", "DD_F16"])
+        }
+        "gated_res_bwd" => {
+            req_bools(&["NEED_DD", "NEED_DB", "NEED_GATE", "HAS_DB", "HAS_GATE", "VEC4"])
+                && (spec.get_bool("NEED_DB") || spec.get_bool("NEED_GATE"))
+                && !spec.is_subgroups()
+                && f16_match(&["G_F16", "D_F16", "DB_F16", "GATE_F16", "DD_F16"])
+        }
+        "split_col_sum_finish" => {
+            u32_in("MODE", 1, 3) && req_bools(&["VEC4"]) && !spec.is_f16() && !spec.is_subgroups()
+        }
+        "norm_res_bwd_dx" => {
+            req_bools(&["HAS_W", "VEC4", "CACHE"])
+                && opt_bools(&["WARP_ROW"])
+                && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
+                && f16_match(&["X_F16", "G_F16", "W_F16"])
+        }
+        "norm_res_bwd_dwb" => {
+            u32_in("MODE", 1, 3)
+                && req_bools(&["VEC4"])
+                && !spec.is_subgroups()
+                && f16_match(&["X_F16", "G_F16"])
+        }
+        "vit_qkv_split" => req_bools(&["WINDOWED", "VEC4"]) && !spec.is_subgroups(),
+        "vit_qkv_pack_bwd" => {
+            req_bools(&["WINDOWED", "HAS_DQ", "HAS_DK", "HAS_DV", "VEC4"])
+                && (spec.get_bool("HAS_DQ") || spec.get_bool("HAS_DK") || spec.get_bool("HAS_DV"))
+                && !spec.is_subgroups()
+        }
+        "vit_win_unpart_fwd" => req_bools(&["VEC4"]) && !spec.is_subgroups(),
+        "vit_win_unpart_bwd" => {
+            req_bools(&["VEC4"]) && !spec.is_subgroups() && f16_match(&["G_F16", "OUT_F16"])
         }
         "philox_rng" | "norm_bwd_param" | "norm_adaln_bwd_ac1" | "gn_bwd_param" => u32_in("MODE", 0, 1),
         "norm_adaln_bwd_mod"
@@ -361,9 +398,41 @@ mod tests {
                 sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, sg),
                 sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, D_F16 = true, Y_F16 = true, f16, nosg),
             ],
+            ["norm_res_train_fwd"] => [
+                sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, D_F16 = true, Y_F16 = true, f16, sg),
+                sp!(ADALN = false, WRITE_X = true, HAS_DB = false, HAS_GATE = false, HAS_SC = false, HAS_SH = false, VEC4 = false, CACHE = false, nosg),
+            ],
             ["gated_res_add"] => [
                 sp!(NCHW = false, HAS_DB = false, HAS_GATE = true, VEC4 = true),
                 sp!(NCHW = true, HAS_DB = false, HAS_GATE = true, VEC4 = true, X_F16 = true, D_F16 = true, Y_F16 = true, f16),
+            ],
+            ["gated_res_bwd_dd"] => [
+                sp!(HAS_GATE = true, VEC4 = true, DD_F16 = true, f16),
+                sp!(HAS_GATE = false, VEC4 = false),
+            ],
+            ["gated_res_bwd"] => [
+                sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, D_F16 = true, DD_F16 = true, f16),
+                sp!(NEED_DD = false, NEED_DB = false, NEED_GATE = true, HAS_DB = false, HAS_GATE = false, VEC4 = false),
+            ],
+            ["split_col_sum_finish"] => [sp!(MODE = 1, VEC4 = false), sp!(MODE = 3, VEC4 = true)],
+            ["norm_res_bwd_dx"] => [
+                sp!(HAS_W = true, VEC4 = true, CACHE = true, WARP_ROW = true, G_F16 = true, f16, sg),
+                sp!(HAS_W = false, VEC4 = false, CACHE = false, nosg),
+            ],
+            ["norm_res_bwd_dwb"] => [
+                sp!(MODE = 3, VEC4 = true, G_F16 = true, f16),
+                sp!(MODE = 2, VEC4 = false),
+            ],
+            ["vit_qkv_split"] => [sp!(WINDOWED = false, VEC4 = true, f16), sp!(WINDOWED = true, VEC4 = false)],
+            ["vit_qkv_pack_bwd"] => [
+                sp!(WINDOWED = true, HAS_DQ = true, HAS_DK = true, HAS_DV = true, VEC4 = true, f16),
+                sp!(WINDOWED = false, HAS_DQ = false, HAS_DK = true, HAS_DV = false, VEC4 = false),
+            ],
+            ["vit_win_unpart_fwd"] => [sp!(VEC4 = true, f16), sp!(VEC4 = false)],
+            ["vit_win_unpart_bwd"] => [
+                sp!(VEC4 = true, G_F16 = false, OUT_F16 = true, f16),
+                sp!(VEC4 = true, G_F16 = true, OUT_F16 = true, f16),
+                sp!(VEC4 = false, G_F16 = false, OUT_F16 = false),
             ],
             ["norm_adaln_bwd_dx"] => [sp!(HAS_W = false, HAS_SC = true, VEC4 = true, CACHE = true, SC_F16 = true, f16, sg)],
             ["norm_adaln_bwd_ac"] => [sp!(VEC4 = true, f16)],
@@ -732,6 +801,10 @@ mod tests {
                 sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, X_F16 = true),
                 sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, f16),
             ],
+            ["norm_res_train_fwd"] => [
+                sp!(ADALN = false, WRITE_X = false, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true),
+                sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),
+            ],
             ["gated_res_add"] => [
                 sp!(),
                 sp!(NCHW = true, HAS_DB = true, HAS_GATE = true),
@@ -739,6 +812,54 @@ mod tests {
                 sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, X_F16 = true),
                 sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, f16),
                 sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, sg),
+            ],
+            ["gated_res_bwd_dd"] => [
+                sp!(),
+                sp!(HAS_GATE = true, VEC4 = true, sg),
+                sp!(HAS_GATE = true, VEC4 = true, G_F16 = true),
+                sp!(HAS_GATE = true, VEC4 = true, f16),
+            ],
+            ["gated_res_bwd"] => [
+                sp!(),
+                sp!(NEED_DD = true, NEED_DB = false, NEED_GATE = false, HAS_DB = false, HAS_GATE = false, VEC4 = true),
+                sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, sg),
+                sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, D_F16 = true),
+                sp!(NEED_DD = true, NEED_DB = true, NEED_GATE = true, HAS_DB = true, HAS_GATE = true, VEC4 = true, f16),
+            ],
+            ["split_col_sum_finish"] => [
+                sp!(),
+                sp!(MODE = 0, VEC4 = true),
+                sp!(MODE = 4, VEC4 = true),
+                sp!(MODE = 1, VEC4 = true, f16),
+                sp!(MODE = 1, VEC4 = true, sg),
+            ],
+            ["norm_res_bwd_dx"] => [
+                sp!(),
+                sp!(HAS_W = true, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),
+                sp!(HAS_W = true, VEC4 = true, CACHE = false, WARP_ROW = true, sg),
+                sp!(HAS_W = true, VEC4 = true, CACHE = true, G_F16 = true),
+                sp!(HAS_W = true, VEC4 = true, CACHE = true, f16),
+            ],
+            ["norm_res_bwd_dwb"] => [
+                sp!(),
+                sp!(MODE = 0, VEC4 = true),
+                sp!(MODE = 4, VEC4 = true),
+                sp!(MODE = 3, VEC4 = true, sg),
+                sp!(MODE = 3, VEC4 = true, G_F16 = true),
+                sp!(MODE = 3, VEC4 = true, f16),
+            ],
+            ["vit_qkv_split"] => [sp!(), sp!(WINDOWED = true), sp!(WINDOWED = false, VEC4 = true, sg)],
+            ["vit_qkv_pack_bwd"] => [
+                sp!(),
+                sp!(WINDOWED = false, HAS_DQ = false, HAS_DK = false, HAS_DV = false, VEC4 = true),
+                sp!(WINDOWED = false, HAS_DQ = true, HAS_DK = false, HAS_DV = false, VEC4 = true, sg),
+            ],
+            ["vit_win_unpart_fwd"] => [sp!(), sp!(VEC4 = true, sg)],
+            ["vit_win_unpart_bwd"] => [
+                sp!(),
+                sp!(VEC4 = true, sg),
+                sp!(VEC4 = true, G_F16 = true),
+                sp!(VEC4 = true, f16),
             ],
             ["philox_rng", "norm_bwd_param", "gn_bwd_param"] => [sp!(), sp!(MODE = true), sp!(MODE = 2)],
             ["norm_adaln_bwd_ac1"] => [sp!(), sp!(MODE = 2)],

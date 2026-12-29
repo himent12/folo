@@ -24,6 +24,7 @@ mod pool_plan_vram;
 mod qkv_rope;
 mod sparse_gather;
 mod sparse_geo_bias;
+mod vit_train_ops;
 mod ws_repconv;
 
 pub(crate) use common::*;

@@ -82,18 +82,17 @@ pub(super) fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Resul
     }
 }
 
-/// GPU inference helper for `Linear`: when `!is_grad_enabled()`, `autocast` is inactive, dtypes match,
-/// `bias` is present, and `inp`'s trailing dimension equals `in_features`, computes `inp @ weight^T`
-/// without the bias add and returns `(delta, Some(bias))` so the caller can fuse `bias` into a
-/// subsequent `norm_res_fwd` or `gated_res_add` dispatch.
+/// GPU helper for `Linear`: when `inp` is on a GPU, `bias` is present, `inp`'s trailing dimension
+/// equals `in_features`, and either dtypes match or `F16` autocast is active, computes
+/// `inp @ weight^T` without the bias add and returns `(delta, Some(bias))` so the caller can fuse
+/// `bias` into a subsequent `norm_res_fwd` / `norm_res_train_fwd` or `gated_res_add` dispatch.
 pub(super) fn linear_no_bias_gpu<'a>(
     layer: &'a folo_nn::Linear,
     inp: &Tensor,
 ) -> Result<(Tensor, Option<&'a Tensor>)> {
-    if !folo_core::is_grad_enabled()
-        && inp.device().is_gpu()
-        && inp.dtype() == layer.weight.dtype()
-        && folo_core::autocast_dtype().is_none()
+    let active_ac = folo_core::autocast_dtype().is_some() && folo_core::backend::computes_f16(inp.device());
+    if inp.device().is_gpu()
+        && (inp.dtype() == layer.weight.dtype() || active_ac)
         && let Some(bias) = layer.bias.as_ref()
         && inp.rank() >= 2
     {

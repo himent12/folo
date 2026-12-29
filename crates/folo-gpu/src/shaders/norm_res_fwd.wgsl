@@ -81,11 +81,13 @@ fn norm_res_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u
     }
     let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
     let need_scale = gn_need_scale(raw_amax, sq_m, rc.inv_m, rc.eps);
-    var shift_s = 0i; var inv_adj = 1.0;
+    var shift_s = 0i; var scale_pow = 1.0; var inv_adj = 1.0;
     var rstd_s = inverseSqrt(sq_m.x * rc.inv_m + rc.eps); var inv_rms_s = rstd_s;
+    var stat_need_scale = need_scale; var stat_scale_pow = scale_pow; var stat_shift_s = shift_s;
     if (need_scale) {
         let sp = gn_scale_params(raw_amax, sq_m.y, rc.eps_sqrt);
-        shift_s = i32(sp.x); inv_adj = sp.z;
+        shift_s = i32(sp.x); scale_pow = sp.y; inv_adj = sp.z;
+        stat_scale_pow = scale_pow; stat_shift_s = shift_s;
         let sv = vec4<i32>(shift_s);
         var a0 = 0.0;
         if (valid && lid == 0u) {
@@ -123,10 +125,17 @@ fn norm_res_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u
         }
         let es = ldexp(rc.eps_sqrt, shift_s) * inv_adj;
         let denom = reduce_sum1(lid, sgid, lane, usq) * rc.inv_m + es * es;
-        inv_rms_s = select(inverseSqrt(denom), 0.0, denom == 0.0 && rc.eps > 0.0);
-        rstd_s = inv_rms_s * inv_adj;
+        if (denom == 0.0 && rc.eps > 0.0) {
+            inv_rms_s = 0.0;
+            rstd_s = 1.0 / rc.eps_sqrt;
+            stat_need_scale = false; stat_scale_pow = 1.0; stat_shift_s = 0i;
+        } else {
+            inv_rms_s = inverseSqrt(denom);
+            rstd_s = inv_rms_s * inv_adj;
+        }
     }
     if (!valid) { return; }
+    if (lid == 0u) { norm_write_stats(row, mean, rstd_s, stat_scale_pow, stat_shift_s, stat_need_scale); }
     if (need_scale) {
         let sv = vec4<i32>(shift_s);
         let ms_s = vec4<f32>(ldexp(mean, shift_s));

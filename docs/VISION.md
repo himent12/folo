@@ -98,8 +98,12 @@ CPU int8 inference is also supported in `model::quant`):
   predicted boundary midpoints inside every FDR step via `fdr_edge_sample` and adds zero-init `edge_proj` before
   `SiLU`, `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"vit_t"`, `model/v2/vit_backbone.rs`) swaps `BackboneV2`
   for a pure-Rust/WGSL Windowed+Global ViT + Spatial Tuning Adapter (`VitStaBackbone`) compatible with `NeckV2`,
-  `LazyAlignHead`, `ForwardPlans` (pipelining GPU `no_grad` residual+bias+LayerNorm via
-  `folo_gpu::try_norm_residual_affine` and `try_gated_residual_add`, disabled inside `grad_checkpoint` closures), opt-in training-only per-block gradient checkpointing (`grad_checkpoint` via
+  `LazyAlignHead`, `ForwardPlans` (fusing GPU QKV/windowed FlashAttention via `folo_gpu::try_vit_qkv_flash_attn` and
+  residual+bias+LayerNorm via `folo_gpu::try_norm_residual_affine` and `try_gated_residual_add` across inference,
+  training, and both `grad_checkpoint` passes — consistently decomposing to `try_gated_residual_add` + `layer_norm_f32`
+  on 8-buffer WebGPU adapters in both checkpoint passes, keeping `n2` in `F32` under active AMP so `fc1` backward
+  preserves `F32` gradients, and accumulating `proj`/`fc2` residual `delta + bias` in `F32` rather than rounding an
+  intermediate `F16` bias add), opt-in training-only per-block gradient checkpointing (`grad_checkpoint` via
   `folo_nn::checkpoint_module`, reflected in `auto_batch/footprint.rs` with zero `no_grad`/`ForwardPlans` overhead and
   omitted from inference `ModelConfig`), and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
   and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) attach `SparseQueryRefiner`
