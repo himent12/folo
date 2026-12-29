@@ -893,6 +893,8 @@ dependencies = [
  "folo-nn",
  "folo-test-support",
  "folo-vision",
+ "image",
+ "rayon",
  "serde",
  "serde_json",
 ]

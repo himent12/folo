@@ -1,16 +1,18 @@
 //! Detector handle registry, `.folo` loading, single/batch prediction, and hardware preset profiling.
 
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use folo_api::{EffectiveInference, ImageSize, InferenceProfileReport, ScoredBox};
 use folo_core::Device;
-use folo_data::Image;
+use folo_data::{DataError, Image};
 use folo_vision::model::HeadMode;
 use folo_vision::model::quant::Calibration;
 use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predictor, resolve_all_presets};
 use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
@@ -278,6 +280,101 @@ pub(crate) fn predict_batch_owned(
     })
 }
 
+// Bound extra work even on hosts with large Rayon pools. The predictor still needs the full RGB batch.
+const DECODE_GROUP: usize = 8;
+const MAX_ENCODED: u64 = 1 << 20;
+const MAX_PIXELS: u64 = 1 << 20;
+
+fn decode_file_bytes(path: &Path, bytes: &[u8]) -> folo_data::Result<Image> {
+    folo_data::decode(bytes).map_err(|err| match err {
+        DataError::Image { message, .. } => DataError::Image { path: path.into(), message },
+        other => other,
+    })
+}
+
+// Probe the exact bytes we decode. Limit header allocations (including PNG metadata) and long,
+// thin images as well as RGB output. Any probe failure just selects the ordinary serial decoder.
+fn small_image(bytes: &[u8]) -> bool {
+    let Ok(format @ (image::ImageFormat::Jpeg | image::ImageFormat::Png)) = image::guess_format(bytes) else {
+        return false;
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(8 << 20);
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    reader.into_dimensions().is_ok_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PIXELS)
+}
+
+fn decode_group(group: &mut Vec<(&Path, Vec<u8>)>, images: &mut Vec<Image>) -> folo_data::Result<()> {
+    if group.len() < 2 {
+        if let Some((path, bytes)) = group.pop() {
+            images.push(decode_file_bytes(path, &bytes)?);
+        }
+        return Ok(());
+    }
+    // Indexed collection keeps even a codec panic in input order so it cannot mask an earlier error.
+    let results: Vec<_> = group
+        .par_iter()
+        .map(|(path, bytes)| {
+            std::panic::catch_unwind(|| {
+                small_image(bytes).then(|| folo_data::par::serial(|| decode_file_bytes(path, bytes)))
+            })
+        })
+        .collect();
+    for ((path, bytes), result) in group.drain(..).zip(results) {
+        let decoded = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        images.push(decoded.unwrap_or_else(|| decode_file_bytes(path, &bytes))?);
+    }
+    Ok(())
+}
+
+// Read in caller order. Do not stat ahead of a guard or open a special file until earlier decodes
+// have succeeded. Metadata is only a hint, so bound the read even if the file grows.
+fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    if folo_data::guard::installed() {
+        return Ok(None);
+    }
+    // Windows device and UNC namespaces can address named pipes. Even metadata may open a handle.
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    {
+        return Ok(None);
+    }
+    let Ok(meta) = path.symlink_metadata() else { return Ok(None) };
+    if !meta.is_file() || !(1..=MAX_ENCODED).contains(&meta.len()) || folo_data::guard::installed() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    std::fs::File::open(path)?.take(MAX_ENCODED + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_ENCODED).then_some(bytes))
+}
+
+fn decode_files(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
+    if paths.len() < 3 || folo_data::guard::installed() || rayon::current_num_threads() == 1 {
+        return paths.iter().copied().map(folo_data::read_image).collect();
+    }
+    let mut images = Vec::new();
+    let mut group = Vec::with_capacity(DECODE_GROUP);
+    for &path in paths {
+        match read_candidate(path) {
+            Ok(Some(bytes)) => group.push((path, bytes)),
+            other => {
+                decode_group(&mut group, &mut images)?;
+                other.map_err(|source| DataError::Io { path: path.into(), source })?;
+                images.push(folo_data::read_image(path)?);
+            }
+        }
+        if group.len() == DECODE_GROUP {
+            decode_group(&mut group, &mut images)?;
+        }
+    }
+    decode_group(&mut group, &mut images)?;
+    Ok(images)
+}
+
 /// Decodes a batch of image paths and runs batched prediction.
 pub(crate) fn predict_batch_files(
     handle: &DetectorHandle,
@@ -289,10 +386,7 @@ pub(crate) fn predict_batch_files(
     }
     validate_predict_opts(handle, opts)?;
     let t0 = Instant::now();
-    let imgs: Vec<Image> = paths
-        .iter()
-        .map(|p| folo_data::read_image(p).map_err(FfiError::from_data))
-        .collect::<FfiResult<_>>()?;
+    let imgs = decode_files(paths).map_err(FfiError::from_data)?;
     let per_image_decode_ms =
         if imgs.is_empty() { 0.0 } else { (t0.elapsed().as_secs_f64() * 1e3) / imgs.len() as f64 };
     predict_batch_owned(handle, &imgs, opts, per_image_decode_ms)
@@ -320,4 +414,58 @@ pub(crate) fn profile_detector_handle(
     let report: InferenceProfileReport =
         profile_predictor(&mut guard.predictor, slice, &cfg).map_err(FfiError::from_vision)?;
     to_json(&report)
+}
+
+#[test]
+fn decode_limits_select_serial_fallback_without_rejecting_images() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-limits");
+    let small = dir.join("small.png");
+    let large = dir.join("large.png");
+    let padded = dir.join("padded.png");
+    let png = folo_data::ImageFormat::Png;
+    let tiny = Image::new(4, 4, [1; 3]);
+    let big = Image::new(1025, 1024, [2; 3]);
+    folo_data::write_image(&tiny, &small, png).unwrap();
+    folo_data::write_image(&big, &large, png).unwrap();
+    std::fs::copy(&small, &padded).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
+    assert!(read_candidate(dir.path()).unwrap().is_none());
+    assert!(read_candidate(&padded).unwrap().is_none());
+    assert!(small_image(&read_candidate(&small).unwrap().unwrap()));
+    assert!(!small_image(&read_candidate(&large).unwrap().unwrap()));
+    let decoded = decode_files(&[&small, &large, &padded]).unwrap();
+    assert_eq!(decoded, [tiny.clone(), big, tiny]);
+}
+
+#[test]
+fn guarded_batch_stops_at_the_first_denial() {
+    use folo_test_support::{ChildGuard, TestDir};
+    use std::sync::Arc;
+
+    // A guard cannot be uninstalled. Keep the other tests on the unguarded path.
+    const CHILD: &str = "FOLO_FFI_GUARD_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "detector::guarded_batch_stops_at_the_first_denial"])
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap();
+        assert!(ChildGuard::new(child).wait().unwrap().success());
+        return;
+    }
+    let dir = TestDir::new("ffi-guard");
+    let paths = ["ok", "denied", "later"].map(|name| dir.join(name));
+    for p in &paths {
+        folo_data::write_image(&Image::new(4, 4, [3; 3]), p, folo_data::ImageFormat::Png).unwrap();
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let denied = paths[1].clone();
+    assert!(folo_data::guard::install(move |p| {
+        log.lock().unwrap().push(p.to_owned());
+        p != denied
+    }));
+    let err = decode_files(&paths.each_ref().map(|p| p.as_path())).unwrap_err();
+    assert!(err.to_string().contains(folo_data::guard::DENIED));
+    assert_eq!(*seen.lock().unwrap(), paths[..2]);
 }
