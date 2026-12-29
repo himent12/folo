@@ -437,6 +437,9 @@ pub fn with_recorded_v2_recipe(
         opt "v2_sparse_refine_k" => r.v2_sparse_refine_k, d.v2_sparse_refine_k;
         opt "v2_sparse_refine_layers" => r.v2_sparse_refine_layers, d.v2_sparse_refine_layers;
         eq "grad_checkpoint" => r.grad_checkpoint, d.grad_checkpoint;
+        eq "sparse_aux_gain" => r.sparse_aux_gain, d.sparse_aux_gain;
+        eq "sparse_cdn_gain" => r.sparse_cdn_gain, d.sparse_cdn_gain;
+        eq "sparse_cdn_groups" => r.sparse_cdn_groups, d.sparse_cdn_groups;
     );
     cmd.cli = shell_join(&cmd.argv);
     cmd
@@ -813,6 +816,11 @@ mod tests {
         frontier.v2_fdr_cls_ctx = Some(true);
         frontier.v2_fdr_edge_sample = Some(true);
         frontier.grad_checkpoint = true;
+        frontier.v2_sparse_refine_k = Some(300);
+        frontier.v2_sparse_refine_layers = Some(2);
+        frontier.sparse_aux_gain = 0.5;
+        frontier.sparse_cdn_gain = 0.75;
+        frontier.sparse_cdn_groups = 3;
         write_cfg(&dir, serde_json::to_value(frontier).unwrap());
         let s_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-s"));
         let fcmd = with_recorded_v2_recipe(s_base, &c, Some("folo2-s"), &dir);
@@ -827,8 +835,28 @@ mod tests {
             "v2_fdr_cls_ctx=true",
             "v2_fdr_edge_sample=true",
             "grad_checkpoint=true",
+            "v2_sparse_refine_k=300",
+            "v2_sparse_refine_layers=2",
+            "sparse_aux_gain=0.5",
+            "sparse_cdn_gain=0.75",
+            "sparse_cdn_groups=3",
         ] {
             assert!(fcmd.cli.contains(needle), "missing {needle} in: {}", fcmd.cli);
         }
+
+        // Exact comparison against 0.0: tiny non-zero gains like 1e-7 must not be dropped.
+        let mut tiny_sparse = folo_vision::TrainConfig::for_arch("folo2-s");
+        tiny_sparse.v2_sparse_refine_k = Some(32);
+        tiny_sparse.v2_sparse_refine_layers = Some(2);
+        tiny_sparse.sparse_aux_gain = 1e-7;
+        tiny_sparse.sparse_cdn_gain = 1e-7;
+        write_cfg(&dir, serde_json::to_value(tiny_sparse).unwrap());
+        let t_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-s"));
+        let tcmd = with_recorded_v2_recipe(t_base, &c, Some("folo2-s"), &dir);
+        assert!(
+            tcmd.cli.contains("sparse_aux_gain=0.0000001") && tcmd.cli.contains("sparse_cdn_gain=0.0000001"),
+            "tiny sparse gains dropped: {}",
+            tcmd.cli
+        );
     }
 }

@@ -116,6 +116,10 @@ impl Trainer {
         let want_cwd = with_teacher && distill.is_some_and(|d| d.cwd_gain > 0.0);
         let want_cross_kd = with_teacher && distill.is_some_and(|d| d.cross_kd_gain > 0.0);
         let want_vfm = distill.is_some_and(DistillConfig::has_vfm);
+        let want_sparse_aux = self.cfg.sparse_aux_gain > 0.0;
+        let want_sparse_cdn = self.cfg.sparse_cdn_gain > 0.0;
+        let want_sparse_train = want_sparse_aux || want_sparse_cdn;
+        let swarm_rank = self.swarm.as_ref().map_or(0, |s| s.rank());
         self.acc.zero();
         let (nb, acc_n) = (self.nb, self.accumulate);
         let decay = self.opt.groups().iter().position(|g| g.name == "decay").unwrap_or(0);
@@ -167,6 +171,7 @@ impl Trainer {
             // The distance for each side is d + margin. Keep the border even at
             // the edge of the canvas so decoding can undo it without moving the centre.
             let margin = self.model.dfl_margin() as f32;
+            let cdn_pixel_targets = (want_sparse_cdn && margin > 0.0).then(|| targets.clone());
             if margin > 0.0 {
                 for image in &mut targets {
                     for b in &mut image.boxes {
@@ -199,27 +204,60 @@ impl Trainer {
                     _ => Ok(cf),
                 }
             };
-            let (det_out, student_pyramid, vfm_preds, cross_in, aux_head_raw) = {
+            let (det_out, student_pyramid, vfm_preds, cross_in, aux_head_raw, sparse_out) = {
                 let _amp = self.scaler.is_some().then(folo_core::autocast);
-                if let Some(aux_head) = &self.aux_head {
+                if want_sparse_train {
+                    let cdn_targets = cdn_pixel_targets.as_deref().unwrap_or(&targets);
+                    let sparse_ctx = crate::model::v2::SparseTrainContext {
+                        want_aux_layers: want_sparse_aux,
+                        cdn: want_sparse_cdn.then(|| crate::model::v2::SparseCdnInput {
+                            targets: cdn_targets,
+                            cdn_cfg: crate::model::v2::CdnConfig::with_groups(self.cfg.sparse_cdn_groups),
+                            loss_cfg: &loss_cfg,
+                            iou_loss_gain: self.cfg.iou_loss_gain,
+                            cdn_gain: self.cfg.sparse_cdn_gain,
+                            seed: crate::model::v2::sparse_cdn_seed(self.cfg.seed, e, k, swarm_rank),
+                        }),
+                    };
+                    let want_pyr = want_cwd || want_vfm;
+                    let pass = self.model.forward_sparse_train(
+                        &x,
+                        self.aux_head.is_some(),
+                        want_pyr,
+                        want_cross_kd,
+                        &sparse_ctx,
+                    )?;
+                    let aux_raw = match (&self.aux_head, pass.backbone_taps) {
+                        (Some(aux_head), Some(bb_taps)) => {
+                            Some(aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?)
+                        }
+                        _ => None,
+                    };
+                    let cross_in = pass.cross_features.map(project_cross).transpose()?;
+                    let (s_pyr, vp) = match &pass.neck_pyramid {
+                        Some(pyr) => project_distill(pyr)?,
+                        None => (None, VfmStepPreds::default()),
+                    };
+                    (pass.output, s_pyr, vp, cross_in, aux_raw, pass.sparse)
+                } else if let Some(aux_head) = &self.aux_head {
                     let taps = self.model.forward_training_taps(&x, want_cross_kd)?;
                     let bb_taps = taps.backbone_taps;
                     let aux_raw = aux_head.forward([&bb_taps[0], &bb_taps[1], &bb_taps[2]])?;
                     drop(bb_taps);
                     let cross_in = taps.cross_features.map(project_cross).transpose()?;
                     let (s_pyr, vp) = project_distill(&taps.neck_pyramid)?;
-                    (taps.output, s_pyr, vp, cross_in, Some(aux_raw))
+                    (taps.output, s_pyr, vp, cross_in, Some(aux_raw), Default::default())
                 } else if want_cross_kd {
                     let (out, pyr, cross_feats) = self.model.forward_with_pyramid_and_cross_features(&x)?;
                     let cross_in = project_cross(cross_feats)?;
                     let (s_pyr, vp) = project_distill(&pyr)?;
-                    (out, s_pyr, vp, Some(cross_in), None)
+                    (out, s_pyr, vp, Some(cross_in), None, Default::default())
                 } else if want_cwd || want_vfm {
                     let (out, pyr) = self.model.forward_with_pyramid(&x)?;
                     let (s_pyr, vp) = project_distill(&pyr)?;
-                    (out, s_pyr, vp, None, None)
+                    (out, s_pyr, vp, None, None, Default::default())
                 } else {
-                    (self.model.forward(&x)?, None, VfmStepPreds::default(), None, None)
+                    (self.model.forward(&x)?, None, VfmStepPreds::default(), None, None, Default::default())
                 }
             };
             let cross_out = match (&self.teacher, cross_in) {
@@ -240,6 +278,8 @@ impl Trainer {
                 iou_raw: det_out.iou_raw,
                 aux_box_raw: det_out.aux_box_raw,
                 aux_head_out,
+                sparse_aux: sparse_out.aux_layers,
+                sparse_cdn_loss: sparse_out.cdn_loss,
                 out: det_out.head,
                 targets: &targets,
                 loss_cfg: &loss_cfg,

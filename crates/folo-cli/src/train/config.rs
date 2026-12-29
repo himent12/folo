@@ -114,6 +114,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_spatial_pe": null, "v2_area_attn": null, "v2_aifi_layers": null, "v2_fdr_cls_ctx": null,
             "v2_fdr_edge_sample": null,
             "v2_vit_backbone": null, "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
+            "sparse_aux_gain": 0.0, "sparse_cdn_gain": 0.0,
+            "sparse_cdn_groups": folo_vision::model::v2::DEFAULT_SPARSE_CDN_GROUPS,
             "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
             "backbone_layer_decay": 1.0,
             "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "grad_checkpoint": false,
@@ -450,6 +452,45 @@ mod tests {
         assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6 && cleared.aux_head_gain == 0.0);
         let v1_ok = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
         assert!(v1_ok.validate().is_ok() && (v1_ok.aux_head_gain - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_sets_supports_sparse_aux_and_cdn_keys() {
+        let mk_sparse = || {
+            let mut tc = TrainConfig::for_arch("folo2-n");
+            tc.v2_sparse_refine_k = Some(300);
+            tc.v2_sparse_refine_layers = Some(2);
+            tc
+        };
+        let (aux, aux_clr) = check_skip_default_key(
+            mk_sparse,
+            "sparse_aux_gain",
+            &["0.5", "1.0"],
+            "0.0",
+            &["-0.1", "10.5"],
+            &["NaN", "nope", "null"],
+        );
+        assert!((aux.sparse_aux_gain - 0.5).abs() < 1e-6 && aux_clr.sparse_aux_gain == 0.0);
+
+        let (cdn, cdn_clr) = check_skip_default_key(
+            mk_sparse,
+            "sparse_cdn_gain",
+            &["0.75", "2.0"],
+            "0.0",
+            &["-0.1", "10.5"],
+            &["NaN", "nope", "null"],
+        );
+        assert!((cdn.sparse_cdn_gain - 0.75).abs() < 1e-6 && cdn_clr.sparse_cdn_gain == 0.0);
+
+        let (grp, grp_clr) = check_skip_default_key(
+            mk_sparse,
+            "sparse_cdn_groups",
+            &["3", "8"],
+            "5",
+            &["0", "11"],
+            &["-1", "1.5", "nope", "null"],
+        );
+        assert_eq!((grp.sparse_cdn_groups, grp_clr.sparse_cdn_groups), (3, 5));
     }
 
     #[test]

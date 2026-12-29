@@ -447,6 +447,15 @@ impl Trainer {
             mconf.compact_box = cfg.compact_box.unwrap_or_default();
             mconf.cls_channels = cfg.cls_channels;
         }
+        config_error_if!(
+            (cfg.sparse_aux_gain > 0.0 || cfg.sparse_cdn_gain > 0.0)
+                && mconf.sparse_refine_k.unwrap_or(0) == 0,
+            "sparse_aux_gain / sparse_cdn_gain require a folo2-* model with sparse_refine_k in 16..=512"
+        );
+        config_error_if!(
+            cfg.sparse_aux_gain > 0.0 && mconf.sparse_refine_layers.unwrap_or(0) <= 1,
+            "sparse_aux_gain requires a folo2-* model with sparse_refine_layers in 2..=4"
+        );
         let vfm_store = cfg
             .distill
             .as_ref()
@@ -720,7 +729,7 @@ impl Trainer {
     }
 }
 
-pub(super) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
+pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     mc.plus = cfg.v2_plus.or(mc.plus);
     mc.iou_head = cfg.v2_iou_head.or(mc.iou_head);
     mc.spd_stem = cfg.v2_spd_stem.or(mc.spd_stem);

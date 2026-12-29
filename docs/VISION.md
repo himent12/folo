@@ -101,7 +101,9 @@ CPU int8 inference is also supported in `model::quant`):
   omitted from inference `ModelConfig`), and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
   and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) attach `SparseQueryRefiner`
   (`head.sparse.*`, `model/v2/sparse_refine/`) for top-K multi-scale 9-point box-edge bilinear sampling and
-  geometry-biased cross-object query self-attention with zero-init `scatter_add` residual updates.
+  geometry-biased cross-object query self-attention with zero-init `scatter_add` residual updates, plus opt-in
+  training-only intermediate-layer auxiliary deep supervision (`sparse_aux_gain`) and Contrastive Denoising Training
+  (`sparse_cdn_gain`, `sparse_cdn_groups`, `model/v2/sparse_refine/cdn.rs`) with zero inference parameters or overhead.
 - **Opt-in Looped-FDR & Birkhoff neck mixing (`fdr/`, `mhc.rs`):** both default off (`fdr_loops = 0`,
   `mhc_neck = false`, omitted on serde for 100% backward compatibility with existing `.folo` checkpoints) and are
   zero-initialized for exact step-0 identity:

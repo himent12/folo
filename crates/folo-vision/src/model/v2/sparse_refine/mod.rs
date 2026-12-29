@@ -15,10 +15,15 @@
 //!    into `(box_raw, cls_raw, iou_raw)` via `scatter_add`, guaranteeing exact step-0 identity and seamless
 //!    compatibility with the entire existing loss, GO-LSD, predictor, validator, and post-processing stack.
 
+mod cdn;
 mod layer;
 mod sample;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cdn;
+#[cfg(test)]
+mod tests_cdn_train;
 #[cfg(test)]
 mod tests_edge;
 
@@ -36,6 +41,11 @@ use sample::{
     pairwise_box_relations, sample_9pt_level,
 };
 
+pub use cdn::{
+    CDN_ATTN_MASK_VALUE, CdnConfig, DEFAULT_CDN_BOX_NOISE_SCALE, DEFAULT_CDN_CLS_NOISE_PROB,
+    DEFAULT_SPARSE_CDN_GROUPS, SPARSE_CDN_MAX_GROUPS, SPARSE_CDN_MAX_QUERIES, SparseCdnInput,
+    SparseRefineOutput, SparseTrainContext, SparseTrainOutputs, sparse_cdn_seed,
+};
 pub use layer::SparseRefineLayer;
 
 /// Minimum enabled top-K proposal count (`0` disables `SparseQueryRefiner`).
@@ -298,6 +308,41 @@ impl SparseQueryRefiner {
         img_h: usize,
         img_w: usize,
     ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let out = self.refine_with_train(feats, box_raw, cls_raw, iou_raw, img_h, img_w, None)?;
+        Ok((out.box_raw, out.cls_raw, out.iou_raw))
+    }
+
+    /// [`SparseQueryRefiner::refine`] with optional training-only intermediate-layer auxiliary outputs
+    /// (`x_1 .. x_{L-1}`) and Contrastive Denoising Training (CDN).
+    ///
+    /// When `train_ctx` is `None` or autograd is disabled (`!folo_core::is_grad_enabled()`), executes
+    /// the exact inference/baseline path with zero extra compute or allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_with_train(
+        &self,
+        feats: [&Tensor; 3],
+        box_raw: &Tensor,
+        cls_raw: &Tensor,
+        iou_raw: Option<&Tensor>,
+        img_h: usize,
+        img_w: usize,
+        train_ctx: Option<&SparseTrainContext<'_>>,
+    ) -> Result<SparseRefineOutput> {
+        let active_ctx = folo_core::is_grad_enabled().then_some(train_ctx).flatten();
+        self.refine_with_train_inner(feats, box_raw, cls_raw, iou_raw, img_h, img_w, active_ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refine_with_train_inner(
+        &self,
+        feats: [&Tensor; 3],
+        box_raw: &Tensor,
+        cls_raw: &Tensor,
+        iou_raw: Option<&Tensor>,
+        img_h: usize,
+        img_w: usize,
+        train_ctx: Option<&SparseTrainContext<'_>>,
+    ) -> Result<SparseRefineOutput> {
         let (b, ch_box, a) = box_raw.dims3()?;
         let (b_c, nc, a_c) = cls_raw.dims3()?;
         if ch_box != 4 * self.reg_max || nc != self.num_classes || b != b_c || a != a_c {
@@ -337,13 +382,20 @@ impl SparseQueryRefiner {
             )));
         }
         if a == 0 {
-            return Ok((box_raw.clone(), cls_raw.clone(), iou_raw.cloned()));
+            return Ok(SparseRefineOutput {
+                box_raw: box_raw.clone(),
+                cls_raw: cls_raw.clone(),
+                iou_raw: iou_raw.cloned(),
+                train: SparseTrainOutputs::default(),
+            });
         }
 
         let dev = box_raw.device();
         let (box_dt, cls_dt) = (box_raw.dtype(), cls_raw.dtype());
         let k_eff = self.k.min(a);
         let (img_hf, img_wf) = (img_h.max(1) as f32, img_w.max(1) as f32);
+        let active_cdn = train_ctx.and_then(|c| c.cdn.as_ref()).filter(|c| c.cdn_gain > 0.0);
+        let want_aux = train_ctx.is_some_and(|c| c.want_aux_layers) && self.layers.len() >= 2;
 
         // 1. Compress [P3, P4, P5] with 1x1 projections into d_s = d_q / 4 channels (F32).
         let p3 = conv_f32(&self.proj_p3, feats[0])?;
@@ -389,39 +441,62 @@ impl SparseQueryRefiner {
             let geom = box_geometry_embedding(&boxes, &topk_max_cls, &topk_iou, img_hf, img_wf)?;
             Ok((boxes, s_p3, s_p4, s_p5, geom))
         })?;
+
+        // 3b. Training-only Contrastive Denoising branch reusing compressed [p3, p4, p5].
+        let cdn_loss = active_cdn
+            .map(|cdn_in| cdn::run_cdn_branch(self, &p3, &p4, &p5, level_hw, &bins, img_hf, img_wf, cdn_in))
+            .transpose()?;
         drop((p3, p4, p5));
 
         let q_in = Tensor::cat(&[&s_p3, &s_p4, &s_p5, &geom], 2)?;
         let mut q = lin_f32(&self.query_proj, &q_in)?;
 
-        // 4. L Geometry-Biased Self-Attention + FFN decoder layers.
+        // 4. L Geometry-Biased Self-Attention + FFN decoder layers (collecting intermediate x_1..x_{L-1}
+        //    strictly when intermediate auxiliary deep supervision is requested).
+        let mut aux_states = if want_aux { Vec::with_capacity(self.layers.len() - 1) } else { Vec::new() };
         if !self.layers.is_empty() {
             let geo_rel = folo_core::with_autocast(false, || pairwise_box_relations(&boxes))?;
-            for blk in self.layers.items() {
+            let last_idx = self.layers.len() - 1;
+            for (li, blk) in self.layers.items().iter().enumerate() {
                 q = blk.forward_with_geo(&q, &geo_rel)?;
+                if want_aux && li < last_idx {
+                    aux_states.push(q.clone());
+                }
             }
         }
 
-        // 5. Final Pre-LN + zero-init residual heads + scatter_add back into dense tensors.
-        let q_out = layer_norm_f32(&self.out_norm, &q)?;
-        let d_box = lin_f32(&self.delta_box, &q_out)?.transpose(1, 2)?.contiguous()?;
-        let d_cls = lin_f32(&self.delta_cls, &q_out)?.transpose(1, 2)?.contiguous()?;
-        let d_iou = match (&self.delta_iou, &iou_f32) {
-            (Some(head), Some(_)) => Some(lin_f32(head, &q_out)?.transpose(1, 2)?.contiguous()?),
-            _ => None,
+        // 5. Shared Pre-LN + zero-init residual heads + scatter_add back into dense tensors.
+        let idx_cls = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+            idx_u32.unsqueeze(1)?.broadcast_to([b, nc, k_eff])?.contiguous()
+        })?;
+        let idx_iou =
+            iou_f32.as_ref().map(|_| folo_core::with_autocast(false, || idx_u32.unsqueeze(1))).transpose()?;
+        let project_and_scatter = |q_state: &Tensor| -> Result<(Tensor, Tensor, Option<Tensor>)> {
+            let q_out = layer_norm_f32(&self.out_norm, q_state)?;
+            let d_box = lin_f32(&self.delta_box, &q_out)?.transpose(1, 2)?.contiguous()?;
+            let d_cls = lin_f32(&self.delta_cls, &q_out)?.transpose(1, 2)?.contiguous()?;
+            let d_iou = match (&self.delta_iou, &iou_f32) {
+                (Some(head), Some(_)) => Some(lin_f32(head, &q_out)?.transpose(1, 2)?.contiguous()?),
+                _ => None,
+            };
+            let (box_ref, cls_ref, iou_ref) = folo_core::with_autocast(false, || -> folo_core::Result<_> {
+                let box_ref = box_f32.scatter_add(2, &idx_box, &d_box)?;
+                let cls_ref = cls_f32.scatter_add(2, &idx_cls, &d_cls)?;
+                let iou_ref = match (&iou_f32, d_iou, &idx_iou) {
+                    (Some(ir), Some(di), Some(ii)) => Some(ir.scatter_add(2, ii, &di)?),
+                    (Some(ir), _, _) => Some(ir.clone()),
+                    (None, _, _) => None,
+                };
+                Ok((box_ref, cls_ref, iou_ref))
+            })?;
+            Ok((box_ref, cls_ref, iou_ref))
         };
 
-        let (box_ref, cls_ref, iou_ref) = folo_core::with_autocast(false, || -> folo_core::Result<_> {
-            let idx_cls = idx_u32.unsqueeze(1)?.broadcast_to([b, nc, k_eff])?.contiguous()?;
-            let box_ref = box_f32.scatter_add(2, &idx_box, &d_box)?;
-            let cls_ref = cls_f32.scatter_add(2, &idx_cls, &d_cls)?;
-            let iou_ref = match (iou_f32, d_iou) {
-                (Some(ir), Some(di)) => Some(ir.scatter_add(2, &idx_u32.unsqueeze(1)?, &di)?),
-                (ir, None) => ir,
-                (None, Some(_)) => None,
-            };
-            Ok((box_ref, cls_ref, iou_ref))
-        })?;
+        let mut aux_layers = Vec::with_capacity(aux_states.len());
+        for q_aux in &aux_states {
+            aux_layers.push(project_and_scatter(q_aux)?);
+        }
+        let (box_ref, cls_ref, iou_ref) = project_and_scatter(&q)?;
 
         let box_out = to_dtype_if_needed(box_ref, box_dt)?;
         let cls_out = to_dtype_if_needed(cls_ref, cls_dt)?;
@@ -429,7 +504,12 @@ impl SparseQueryRefiner {
             (Some(r), Some(orig)) => Some(to_dtype_if_needed(r, orig.dtype())?),
             _ => None,
         };
-        Ok((box_out, cls_out, iou_out))
+        Ok(SparseRefineOutput {
+            box_raw: box_out,
+            cls_raw: cls_out,
+            iou_raw: iou_out,
+            train: SparseTrainOutputs { aux_layers, cdn_loss },
+        })
     }
 }
 
@@ -452,5 +532,119 @@ impl Module for SparseQueryRefiner {
 impl Fuse for SparseQueryRefiner {
     fn fuse_(&mut self) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Combined training-mode forward result returned by [`super::FoloV2Model::forward_sparse_train`].
+pub struct SparseTrainingPassV2 {
+    /// Main head outputs (`o2m`, optional `o2o`, optional `iou_raw`, optional FDR/pre-sparse `aux_box_raw`).
+    pub output: super::HeadOutputV2,
+    /// Training-only `SparseQueryRefiner` intermediate layer outputs and optional CDN loss.
+    pub sparse: SparseTrainOutputs,
+    /// Optional `[P3_head, P4_head, P5_head]` neck pyramid (returned when `want_pyramid` is true).
+    pub neck_pyramid: Option<[Tensor; 3]>,
+    /// Optional `[P3, P4, P5]` backbone taps (returned when `want_backbone` is true).
+    pub backbone_taps: Option<[Tensor; 3]>,
+    /// Optional intermediate `LazyAlignHead` features for CrossKD (when `want_cross` is true).
+    pub cross_features: Option<super::CrossKdFeatures>,
+}
+
+impl super::FoloV2Model {
+    pub(super) fn apply_sparse_eval(
+        &self,
+        feats: [&Tensor; 3],
+        box_raw: Tensor,
+        cls_raw: Tensor,
+        iou_raw: Option<Tensor>,
+        h: usize,
+        w: usize,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let Some(sparse) = &self.head.sparse else {
+            return Ok((box_raw, cls_raw, iou_raw));
+        };
+        sparse.refine(feats, &box_raw, &cls_raw, iou_raw.as_ref(), h, w)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn apply_sparse_train_with_ctx(
+        &self,
+        feats: [&Tensor; 3],
+        box_raw: Tensor,
+        cls_raw: Tensor,
+        iou_raw: Option<Tensor>,
+        aux_box_raw: &mut Vec<Tensor>,
+        o2o: Option<(Tensor, Tensor, Option<Tensor>)>,
+        h: usize,
+        w: usize,
+        sparse_ctx: Option<&SparseTrainContext<'_>>,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>, Option<(Tensor, Tensor)>, SparseTrainOutputs)> {
+        let Some(sparse) = &self.head.sparse else {
+            return Ok((
+                box_raw,
+                cls_raw,
+                iou_raw,
+                o2o.map(|(b, c, _)| (b, c)),
+                SparseTrainOutputs::default(),
+            ));
+        };
+        aux_box_raw.push(box_raw.clone());
+        let active_ctx = sparse_ctx.filter(|_| folo_core::is_grad_enabled());
+        let refined =
+            sparse.refine_with_train(feats, &box_raw, &cls_raw, iou_raw.as_ref(), h, w, active_ctx)?;
+        let o2o_ref = match o2o {
+            Some((ob, oc, oi)) => {
+                let detach = self.head.o2o_detach && folo_core::is_grad_enabled();
+                let detached;
+                let o2o_feats = if detach {
+                    detached = feats.map(Tensor::detach);
+                    [&detached[0], &detached[1], &detached[2]]
+                } else {
+                    feats
+                };
+                // Match eval O2O conditioning when `iou_head` is active: use O2O's own `oi` (from
+                // `fdr_cls_ctx` recomputation) or fall back to pre-sparse `iou_raw` (detached when
+                // `o2o_detach` is active), while still discarding refined IoU logits for O2O.
+                let o2o_iou =
+                    oi.or_else(|| iou_raw.as_ref().map(|t| if detach { t.detach() } else { t.clone() }));
+                let (ob_ref, oc_ref, _) = sparse.refine(o2o_feats, &ob, &oc, o2o_iou.as_ref(), h, w)?;
+                Some((ob_ref, oc_ref))
+            }
+            None => None,
+        };
+        Ok((refined.box_raw, refined.cls_raw, refined.iou_raw, o2o_ref, refined.train))
+    }
+
+    /// Run one training forward pass with opt-in `SparseQueryRefiner` intermediate-layer auxiliary
+    /// supervision and/or Contrastive Denoising Training (CDN), alongside any combination of
+    /// `AuxBackboneHead`, CWD/VFM neck distillation, and CrossKD with zero redundant compute.
+    pub fn forward_sparse_train(
+        &self,
+        x: &Tensor,
+        want_backbone: bool,
+        want_pyramid: bool,
+        want_cross: bool,
+        sparse_ctx: &SparseTrainContext<'_>,
+    ) -> Result<SparseTrainingPassV2> {
+        let run = || -> Result<SparseTrainingPassV2> {
+            let (h, w) = self.check_input(x)?;
+            let (neck_pyr, backbone_taps) = self.forward_features_inner(x, want_backbone)?;
+            let feats = [&neck_pyr[0], &neck_pyr[1], &neck_pyr[2]];
+            let (output, cross_features, sparse) = if want_cross {
+                let (o, c, sp) = self.cross_head_from_features_with_sparse(feats, h, w, Some(sparse_ctx))?;
+                (o, Some(c), sp)
+            } else {
+                let (o, sp) =
+                    self.head_from_features_with_sparse(feats, h, w, self.head_mode(), Some(sparse_ctx))?;
+                (o, None, sp)
+            };
+            Ok(SparseTrainingPassV2 {
+                output,
+                sparse,
+                neck_pyramid: want_pyramid.then_some(neck_pyr),
+                backbone_taps,
+                cross_features,
+            })
+        };
+        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
     }
 }
