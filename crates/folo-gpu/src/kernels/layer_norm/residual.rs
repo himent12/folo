@@ -100,14 +100,46 @@ fn gen_norm_res_fwd(s: &Spec) -> String {
     let warp = s.get_bool("WARP_ROW");
     let sg = s.is_subgroups();
     let vec_const = if vec { "const VEC: bool = true;\n" } else { "const VEC: bool = false;\n" };
+    let x_f16 = f16 && s.get_bool("X_F16");
+    let x_round = if x_f16 {
+        let store_r = if vec {
+            "fn XOUT_R(v: vec4<f32>) -> EX { return vec4<f16>(v); }\n"
+        } else {
+            "fn XOUT_R(v: vec4<f32>) -> EX { return f16(v.x); }\n"
+        };
+        format!(
+            "fn XROUND(v: vec4<f32>) -> vec4<f32> {{\n\
+             \x20 let b = bitcast<vec4<u32>>(v); let a = b & vec4<u32>(0x7fffffffu);\n\
+             \x20 let norm_r = bitcast<vec4<f32>>((b + vec4<u32>(0x0fffu) + ((b >> vec4<u32>(13u)) & vec4<u32>(1u))) & vec4<u32>(0xffffe000u));\n\
+             \x20 if (all((a == vec4<u32>(0u) | a >= vec4<u32>(0x38800000u)) & a < vec4<u32>(0x477ff000u))) {{ return norm_r; }}\n\
+             \x20 let sign = b & vec4<u32>(0x80000000u);\n\
+             \x20 let inf = bitcast<vec4<f32>>(sign | vec4<u32>(0x7f800000u));\n\
+             \x20 let sh = clamp(vec4<u32>(126u) - min(a >> vec4<u32>(23u), vec4<u32>(112u)), vec4<u32>(14u), vec4<u32>(24u));\n\
+             \x20 let mant = (a & vec4<u32>(0x007fffffu)) | vec4<u32>(0x00800000u);\n\
+             \x20 let half_m = (vec4<u32>(1u) << (sh - vec4<u32>(1u))) - vec4<u32>(1u);\n\
+             \x20 let q = select(vec4<u32>(0u), (mant + half_m + ((mant >> sh) & vec4<u32>(1u))) >> sh, a >= vec4<u32>(0x33000000u));\n\
+             \x20 let sub_r = bitcast<vec4<f32>>(sign | bitcast<vec4<u32>>(ldexp(vec4<f32>(q), vec4<i32>(-24))));\n\
+             \x20 let fin = select(sub_r, norm_r, a >= vec4<u32>(0x38800000u));\n\
+             \x20 return select(select(fin, inf, a >= vec4<u32>(0x477ff000u)), v, a > vec4<u32>(0x7f800000u));\n\
+             }}\n{store_r}"
+        )
+    } else {
+        let store_r = if vec {
+            "fn XOUT_R(v: vec4<f32>) -> EX { return v; }\n"
+        } else {
+            "fn XOUT_R(v: vec4<f32>) -> EX { return v.x; }\n"
+        };
+        format!("fn XROUND(v: vec4<f32>) -> vec4<f32> {{ return v; }}\n{store_r}")
+    };
     let io_pre = [
-        vec4_io("EX", "VX", Some("XOUT"), f16 && s.get_bool("X_F16"), vec),
+        vec4_io("EX", "VX", None, x_f16, vec),
         vec4_io("ED", "VD", None, f16 && s.get_bool("D_F16"), vec),
         vec4_io("EDB", "VDB", None, f16 && s.get_bool("DB_F16"), vec),
         vec4_io("EG", "VG", None, f16 && s.get_bool("G_F16"), vec),
         vec4_io("ESC", "VSC", None, f16 && s.get_bool("SC_F16"), vec),
         vec4_io("ESH", "VSH", None, f16 && s.get_bool("SH_F16"), vec),
         vec4_io("EY", "VY", Some("YOUT"), f16 && s.get_bool("Y_F16"), vec),
+        x_round,
     ]
     .concat();
     let binds = emit_binds(
@@ -125,12 +157,12 @@ fn gen_norm_res_fwd(s: &Spec) -> String {
            var d = VD(DELTA[idx]);\n\
            if (HAS_DB) {{ d += VDB(DB[u]); }}\n\
            if (HAS_GATE) {{ d *= VG(GATE[r.g + u]); }}\n\
-           return VX(X[idx]) + d;\n\
+           return XROUND(VX(X[idx]) + d);\n\
          }}\n\
          fn norm_load_in_write(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> {{\n\
-           let v = norm_load_in_nowrite(idx, u, r);\n\
-           if (WRITE_X) {{ X_OUT[idx] = XOUT(v); }}\n\
-           return v;\n\
+           let vr = norm_load_in_nowrite(idx, u, r);\n\
+           if (WRITE_X) {{ X_OUT[idx] = XOUT_R(vr); }}\n\
+           return vr;\n\
          }}\n\
          fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> EY {{\n\
            var v = xh;\n\
@@ -232,11 +264,37 @@ fn check_mixed_strided(
     check_strided_view(p.buf, p.offset, p.row_stride, rows, cols, p.dtype, op)
 }
 
+fn check_no_rw_alias(reads: &[&wgpu::Buffer], writes: &[&wgpu::Buffer], op: &'static str) -> Result<()> {
+    for (i, w) in writes.iter().enumerate() {
+        if writes[i + 1..].contains(w) {
+            return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
+        }
+        if reads.contains(w) {
+            return Err(GpuError::Shape(format!(
+                "{op}: writable output buffer must not alias an input buffer"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `(wid.y * nwg.x + wid.x) * 2u + sg` cannot overflow `u32` across 2-D `grid_1d` padding.
+pub(super) fn check_warp_row_grid(grid: [u32; 3], op: &'static str) -> Result<()> {
+    let max_rows = (grid[0] as u64).saturating_mul(grid[1] as u64).saturating_mul(2);
+    if max_rows > u32::MAX as u64 {
+        return Err(GpuError::Shape(format!(
+            "{op}: warp-row dispatch grid {grid:?} overflows u32 row index"
+        )));
+    }
+    Ok(())
+}
+
 /// Fused `x_out = x + gate * (delta + delta_bias)` + LayerNorm / AdaLN (`y`) over dense `[B, S, D]`.
 ///
-/// Supports arbitrary valid `F32`/`F16` per-operand dtypes (`F32` arithmetic throughout) and zero-copy
-/// strided `[B, D]` / broadcast `[D]` (`row_stride = 0`) views for `gate`, `scale`, and `shift`.
-/// When `x_out` is `None`, the updated residual is used only to produce `y` and is not written to memory.
+/// Evaluates `x + gate * (delta + delta_bias)` in `F32`, rounds once to `x_dtype` (`x_out`), optionally
+/// writes `x_out`, and normalizes that exact `x_out` value so `WRITE_X = true` and `WRITE_X = false`
+/// produce identical `y` matching `LayerNorm(x_out)`. Supports independent `F32`/`F16` per-operand dtypes
+/// and zero-copy strided `[B, D]` / broadcast `[D]` (`row_stride = 0`) views for `gate`, `scale`, and `shift`.
 #[allow(clippy::too_many_arguments)]
 pub fn norm_residual_forward(
     ctx: &GpuContext,
@@ -277,6 +335,15 @@ pub fn norm_residual_forward(
     check_mixed_strided(ctx, gate, cfg.batch, cfg.d, vec4, OP)?;
     check_mixed_strided(ctx, scale, cfg.batch, cfg.d, vec4, OP)?;
     check_mixed_strided(ctx, shift, cfg.batch, cfg.d, vec4, OP)?;
+    let db_buf = delta_bias.map_or(ctx.dummy(), |(b, _)| b);
+    let gate_buf = gate.map_or(ctx.dummy(), |g| g.buf);
+    let scale_buf = scale.map_or(ctx.dummy(), |s| s.buf);
+    let shift_buf = shift.map_or(ctx.dummy(), |s| s.buf);
+    let reads = [x, delta, db_buf, gate_buf, scale_buf, shift_buf];
+    match x_out {
+        Some(xo) => check_no_rw_alias(&reads, &[xo, y], OP)?,
+        None => check_no_rw_alias(&reads, &[y], OP)?,
+    }
     if total == 0 {
         return Ok(());
     }
@@ -285,9 +352,13 @@ pub fn norm_residual_forward(
     check_u32_span(prod(&[outer, units])?, OP)?;
     let sg = use_subgroups(ctx);
     let warp_row = sg && units <= NORM_WARP_CACHE_MAX;
-    if warp_row {
-        check_u32_span(outer.saturating_add(2), OP)?;
-    }
+    let grid = if warp_row {
+        let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
+        check_warp_row_grid(g, OP)?;
+        g
+    } else {
+        ctx.grid_1d(outer as u64 * 256, 256)?
+    };
     let f16_flags = [
         ("X_F16", cfg.x_dtype == DType::F16),
         ("D_F16", cfg.delta_dtype == DType::F16),
@@ -327,26 +398,7 @@ pub fn norm_residual_forward(
     // Dedicated 16-byte scratch avoids aliasing any RW slot with `ctx.dummy()` in R bindings.
     let scratch = x_out.is_none().then(|| ctx.alloc(16)).transpose()?;
     let x_out_buf = x_out.unwrap_or_else(|| scratch.as_ref().unwrap().raw());
-    let grid = if warp_row {
-        ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?
-    } else {
-        ctx.grid_1d(outer as u64 * 256, 256)?
-    };
-    ctx.dispatch(
-        &k,
-        &[
-            x,
-            delta,
-            delta_bias.map_or(ctx.dummy(), |(b, _)| b),
-            gate.map_or(ctx.dummy(), |g| g.buf),
-            scale.map_or(ctx.dummy(), |s| s.buf),
-            shift.map_or(ctx.dummy(), |s| s.buf),
-            x_out_buf,
-            y,
-        ],
-        &p,
-        grid,
-    )
+    ctx.dispatch(&k, &[x, delta, db_buf, gate_buf, scale_buf, shift_buf, x_out_buf, y], &p, grid)
 }
 
 /// Fused `y = x + gate * (delta + delta_bias)` in `F32` over dense `[B, S, D]` (`!nchw`) or
@@ -381,6 +433,9 @@ pub fn gated_residual_add(
     let vec4 = cfg.inner.is_multiple_of(4);
     let gate_vec4 = !cfg.nchw && vec4;
     check_mixed_strided(ctx, gate, cfg.batch, param_w, gate_vec4, OP)?;
+    let db_buf = delta_bias.map_or(ctx.dummy(), |(b, _)| b);
+    let gate_buf = gate.map_or(ctx.dummy(), |g| g.buf);
+    check_no_rw_alias(&[x, delta, db_buf, gate_buf], &[y], OP)?;
     if total == 0 {
         return Ok(());
     }
@@ -417,12 +472,7 @@ pub fn gated_residual_add(
             gate.map_or(0, |g| g.row_stride / gate_div),
         ],
     )?;
-    ctx.dispatch(
-        &k,
-        &[x, delta, delta_bias.map_or(ctx.dummy(), |(b, _)| b), gate.map_or(ctx.dummy(), |g| g.buf), y],
-        &p,
-        ctx.grid_1d(total_units as u64, 256)?,
-    )
+    ctx.dispatch(&k, &[x, delta, db_buf, gate_buf, y], &p, ctx.grid_1d(total_units as u64, 256)?)
 }
 
 #[cfg(test)]

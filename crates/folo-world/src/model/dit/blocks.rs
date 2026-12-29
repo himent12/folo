@@ -294,7 +294,11 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
-        if fused_ops::fused_world_ops_enabled() && !folo_core::is_grad_enabled() && x.device().is_gpu() {
+        if fused_ops::fused_world_ops_enabled()
+            && !folo_core::is_grad_enabled()
+            && folo_core::autocast_dtype().is_none()
+            && x.device().is_gpu()
+        {
             let (x_out, _) = self.forward_projected_pipelined(x, None, m, None, rope2d, grid_h, grid_w)?;
             return Ok(x_out.expect("standalone block always writes residual"));
         }

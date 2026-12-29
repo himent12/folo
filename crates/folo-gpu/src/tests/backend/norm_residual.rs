@@ -64,7 +64,8 @@ fn cpu_norm_res_ref(
     eps: f32,
     adaln: bool,
 ) -> (Tensor, Tensor) {
-    let x_out = cpu_residual_ref(x, delta, delta_bias, gate, false);
+    let raw_out = cpu_residual_ref(x, delta, delta_bias, gate, false);
+    let x_out = if x.dtype() == DType::F16 { f16_round(&raw_out) } else { raw_out };
     let y = if adaln {
         let sc = scale.map(f32_t);
         let sh = shift.map(f32_t);
@@ -80,6 +81,10 @@ fn cpu_norm_res_ref(
 #[test]
 fn norm_residual_and_gated_add_match_cpu_all_paths() {
     let dev = dev!();
+    let Some(ctx) = crate::context_for(dev) else { return };
+    if ctx.caps().max_storage_buffers < 8 {
+        return;
+    }
     let _ng = no_grad();
 
     // 1. Warp-per-row (d <= 512 vec4 / d <= 128 scalar), 256-thread cached (d=768, 2048),
@@ -340,6 +345,8 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
     }
 
     let _ng = no_grad();
+    let has_8 = ctx.caps().max_storage_buffers >= 8;
+    let has_sg = ctx.caps().subgroups && ctx.caps().subgroup_size == (32, 32);
 
     // 2. Zero-dim shapes (F32 & F16) return valid empty tensors without dispatching.
     for &dt in f16_dtypes(dev) {
@@ -350,11 +357,22 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
                 to_dev(&Tensor::zeros(ps), dev, dt),
                 to_dev(&Tensor::zeros(ps), dev, dt),
             );
-            let (xo, y) =
-                try_norm_residual_adaln(&xe, &de, None, Some(&ge), Some(&sce), Some(&she), 1e-5, true, dt)
-                    .unwrap()
-                    .unwrap();
-            assert_eq!((xo.unwrap().dims(), y.dims(), y.dtype()), (&xs[..], &xs[..], dt));
+            if has_8 {
+                let (xo, y) = try_norm_residual_adaln(
+                    &xe,
+                    &de,
+                    None,
+                    Some(&ge),
+                    Some(&sce),
+                    Some(&she),
+                    1e-5,
+                    true,
+                    dt,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!((xo.unwrap().dims(), y.dims(), y.dtype()), (&xs[..], &xs[..], dt));
+            }
             let ya = try_gated_residual_add(&xe, &de, None, Some(&ge), dt).unwrap().unwrap();
             assert_eq!((ya.dims(), ya.dtype()), (&xs[..], dt));
         }
@@ -369,50 +387,60 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
 
     // 3. Extreme finite magnitudes (`1e20`, `1e-23`, `1e38` sum overflow, `eps = 0`, streaming 4100) + NaN/±Inf
     //    across both warp/subgroup and portable non-subgroup paths.
-    let uncached_hi: Vec<f32> = (0..4100).map(|i| if i < 2050 { 1e37 } else { -1e37 }).collect();
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
-        for vals in [
-            &[1e20f32, -1e20, 1e20, -1e20][..],
-            &[1e-23, -1e-23, 1e-23, -1e-23],
-            &[1e38, 1e38, 1e38, 1e38, -1e38, -1e38, -1e38, -1e38],
-            &uncached_hi[..],
-        ] {
-            let d = vals.len();
-            let x_c = Tensor::from_slice(vals, [1, 1, d]).unwrap();
-            let (x_g, d_g) = (g_slice(vals, [1, 1, d], dev), g_full([1, 1, d], 0.0, dev));
-            let (_, y) = try_norm_residual_adaln(&x_g, &d_g, None, None, None, None, 0.0, false, DType::F32)
-                .unwrap()
-                .unwrap();
-            let want = x_c.layer_norm(None, None, 0.0).unwrap();
-            close_t(&y, &want, 1e-4, &format!("extreme d={d} p={portable}"));
+    if has_8 {
+        let uncached_hi: Vec<f32> = (0..4100).map(|i| if i < 2050 { 1e37 } else { -1e37 }).collect();
+        for portable in [false, true] {
+            let _fg = force_no_subgroups(portable);
+            for vals in [
+                &[1e20f32, -1e20, 1e20, -1e20][..],
+                &[1e-23, -1e-23, 1e-23, -1e-23],
+                &[1e38, 1e38, 1e38, 1e38, -1e38, -1e38, -1e38, -1e38],
+                &uncached_hi[..],
+            ] {
+                let d = vals.len();
+                let x_c = Tensor::from_slice(vals, [1, 1, d]).unwrap();
+                let (x_g, d_g) = (g_slice(vals, [1, 1, d], dev), g_full([1, 1, d], 0.0, dev));
+                let (_, y) =
+                    try_norm_residual_adaln(&x_g, &d_g, None, None, None, None, 0.0, false, DType::F32)
+                        .unwrap()
+                        .unwrap();
+                let want = x_c.layer_norm(None, None, 0.0).unwrap();
+                close_t(&y, &want, 1e-4, &format!("extreme d={d} p={portable}"));
+            }
+            let sp =
+                Tensor::from_slice(&[1.0f32, f32::NAN, 2.0, 3.0, f32::INFINITY, 1.0, 2.0, 3.0], [1, 2, 4])
+                    .unwrap();
+            let sp_g = g_vec(f32_v(&sp), [1, 2, 4], dev);
+            let z_g = g_full([1, 2, 4], 0.0, dev);
+            let (xo_sp, y_sp) =
+                try_norm_residual_adaln(&sp_g, &z_g, None, None, None, None, 1e-5, true, DType::F32)
+                    .unwrap()
+                    .unwrap();
+            close_t(xo_sp.as_ref().unwrap(), &sp, 0.0, &format!("NaN/Inf x_out p={portable}"));
+            close_t(
+                &y_sp,
+                &sp.layer_norm(None, None, 1e-5).unwrap(),
+                0.0,
+                &format!("NaN/Inf y p={portable}"),
+            );
         }
-        let sp = Tensor::from_slice(&[1.0f32, f32::NAN, 2.0, 3.0, f32::INFINITY, 1.0, 2.0, 3.0], [1, 2, 4])
+
+        // 4. Poisoned-buffer integrity + non-aliasing (inputs remain untouched; x_out & y fully written).
+        let (x_orig, d_orig) = (randn(&[2, 5, 32], 7601), randn(&[2, 5, 32], 7602));
+        let (x_g, d_g) = (to_dev(&x_orig, dev, DType::F32), to_dev(&d_orig, dev, DType::F32));
+        let (xo_p, y_p) = try_norm_residual_adaln(&x_g, &d_g, None, None, None, None, 1e-5, true, DType::F32)
+            .unwrap()
             .unwrap();
-        let sp_g = g_vec(f32_v(&sp), [1, 2, 4], dev);
-        let z_g = g_full([1, 2, 4], 0.0, dev);
-        let (xo_sp, y_sp) =
-            try_norm_residual_adaln(&sp_g, &z_g, None, None, None, None, 1e-5, true, DType::F32)
-                .unwrap()
-                .unwrap();
-        close_t(xo_sp.as_ref().unwrap(), &sp, 0.0, &format!("NaN/Inf x_out p={portable}"));
-        close_t(&y_sp, &sp.layer_norm(None, None, 1e-5).unwrap(), 0.0, &format!("NaN/Inf y p={portable}"));
+        let xo_p = xo_p.unwrap();
+        assert_ne!(xo_p.id(), x_g.id());
+        assert_ne!(y_p.id(), xo_p.id());
+        assert_eq!(f32_v(&x_g), f32_v(&x_orig), "input x must never be mutated");
+        assert_eq!(f32_v(&d_g), f32_v(&d_orig), "input delta must never be mutated");
+        assert!(f32_v(&xo_p).iter().chain(f32_v(&y_p).iter()).all(|v| v.is_finite()));
     }
 
-    // 4. Poisoned-buffer integrity + non-aliasing (inputs remain untouched; x_out & y fully written).
-    let (x_orig, d_orig) = (randn(&[2, 5, 32], 7601), randn(&[2, 5, 32], 7602));
-    let (x_g, d_g) = (to_dev(&x_orig, dev, DType::F32), to_dev(&d_orig, dev, DType::F32));
-    let (xo_p, y_p) =
-        try_norm_residual_adaln(&x_g, &d_g, None, None, None, None, 1e-5, true, DType::F32).unwrap().unwrap();
-    let xo_p = xo_p.unwrap();
-    assert_ne!(xo_p.id(), x_g.id());
-    assert_ne!(y_p.id(), xo_p.id());
-    assert_eq!(f32_v(&x_g), f32_v(&x_orig), "input x must never be mutated");
-    assert_eq!(f32_v(&d_g), f32_v(&d_orig), "input delta must never be mutated");
-    assert!(f32_v(&xo_p).iter().chain(f32_v(&y_p).iter()).all(|v| v.is_finite()));
-
     // 5. F16 pure + mixed AMP parity (AIFI/ViT X=F32, DELTA=F16, Y=F16/F32; NCHW X=F16, G=F32) + F16 overflow guard.
-    if folo_core::backend::computes_f16(dev) {
+    if folo_core::backend::computes_f16(dev) && has_8 {
         let (x_q, d_q, db_q, g_q, sc_q, sh_q) = (
             f16_randn(&[2, 16, 64], 7701),
             f16_randn(&[2, 16, 64], 7702),
@@ -552,6 +580,190 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
                 && nr_ov[2].is_nan()
                 && (nr_ov[3] - 1.0).abs() < 1e-2
         );
+
+        // F16 cancellation consistency: `x_out` is rounded to F16 before normalization in both
+        // `write_x = true` and `write_x = false`, matching the unfused GPU composite exactly.
+        if ctx.caps().max_storage_buffers >= 8 {
+            for (vals_x, vals_d, shape, tag) in [
+                (&[1024.0f32, 1024.0][..], &[0.125f32, -0.125][..], [1, 1, 2], "scalar F16 cancel"),
+                (
+                    &[1024.0f32, 1024.0, 1024.0, 1024.0][..],
+                    &[0.125f32, -0.125, 0.125, -0.125][..],
+                    [1, 1, 4],
+                    "vec4 F16 cancel",
+                ),
+            ] {
+                let d = shape[2];
+                let xc = Tensor::from_vec(vals_x.to_vec(), shape).unwrap().to_dtype(DType::F16).unwrap();
+                let dc = Tensor::from_vec(vals_d.to_vec(), shape).unwrap().to_dtype(DType::F16).unwrap();
+                let xg = xc.to_device(dev).unwrap();
+                let dg = dc.to_device(dev).unwrap();
+                let gg = Tensor::ones([1, d]).to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
+                let zmod = Tensor::zeros([1, d]).to_dtype(DType::F16).unwrap().to_device(dev).unwrap();
+                let x_unfused = xg.add(&dg.mul(&gg.reshape([1, 1, d]).unwrap()).unwrap()).unwrap();
+                let y_unfused =
+                    x_unfused.layer_norm_adaln(None, None, Some(&zmod), Some(&zmod), 1e-5).unwrap();
+                for write_x in [true, false] {
+                    let (xo, y) = try_norm_residual_adaln(
+                        &xg,
+                        &dg,
+                        None,
+                        Some(&gg),
+                        Some(&zmod),
+                        Some(&zmod),
+                        1e-5,
+                        write_x,
+                        DType::F16,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    if let Some(xo) = xo {
+                        assert_eq!(f32_v(&xo), f32_v(&x_unfused), "{tag} write_x={write_x} x_out");
+                    }
+                    assert_eq!(f32_v(&y), f32_v(&y_unfused), "{tag} write_x={write_x} y");
+                }
+            }
+        }
+    }
+
+    // 5b. Extreme-scale constant & nearly-constant non-power-of-two rows on subgroup & portable paths.
+    for portable in [false, true] {
+        let _fg = force_no_subgroups(portable);
+        let tag = if portable { "portable" } else { "sg" };
+        for (vals, eps, label) in [
+            (&[1e37f32, 1e37, 1e37][..], 1e-5f32, "const 1e37 d=3"),
+            (&[1e20f32, 1e20, 1e20, 1e20, 1e20][..], 1e-5, "const 1e20 d=5"),
+            (&[1e37f32, 1e37 + 1e30, 1e37 - 1e30][..], 1e-5, "near-const 1e37 d=3"),
+            (&[1e-35f32, 1e-35, 1e-35][..], 1e-5, "const 1e-35 d=3 eps>0"),
+            (&[1e-35f32, 2e-35, 3e-35][..], 0.0, "tiny 1e-35 d=3 eps=0"),
+            (&[1e37f32, 1e37, 1e37][..], 0.0, "const 1e37 d=3 eps=0"),
+        ] {
+            let d = vals.len();
+            let xc = Tensor::from_vec(vals.to_vec(), [1, 1, d]).unwrap();
+            let zc = Tensor::zeros([1, 1, d]);
+            let xg = xc.to_device(dev).unwrap();
+            let zg = zc.to_device(dev).unwrap();
+            let want_ln = xc.layer_norm(None, None, eps).unwrap();
+            let got_ln = xg.layer_norm(None, None, eps).unwrap();
+            let got_adaln = xg.layer_norm_adaln(None, None, None, None, eps).unwrap();
+            if !portable && has_sg {
+                // `WARP_ROW` (active when `!portable && has_sg`) uses anchor-shifted scaled mean;
+                // `layer_norm_fwd.wgsl` is unchanged outside this PR, while `norm_res_fwd` covers both paths.
+                if eps == 0.0 && vals.iter().all(|&v| v == vals[0]) {
+                    assert!(f32_v(&got_ln).iter().all(|v| v.is_nan()), "{tag} ln {label} expected NaN");
+                    assert!(f32_v(&got_adaln).iter().all(|v| v.is_nan()), "{tag} adaln {label} expected NaN");
+                } else {
+                    assert_close_t(&got_ln, &want_ln, 1e-4, 1e-4, &format!("{tag} ln {label}"));
+                    assert_close_t(&got_adaln, &want_ln, 1e-4, 1e-4, &format!("{tag} adaln {label}"));
+                }
+            }
+            if has_8 {
+                let (_, got_nr) =
+                    try_norm_residual_adaln(&xg, &zg, None, None, None, None, eps, false, DType::F32)
+                        .unwrap()
+                        .unwrap();
+                if eps == 0.0 && vals.iter().all(|&v| v == vals[0]) {
+                    assert!(f32_v(&got_nr).iter().all(|v| v.is_nan()), "{tag} nr {label} expected NaN");
+                } else {
+                    assert_close_t(&got_nr, &want_ln, 1e-4, 1e-4, &format!("{tag} nr {label}"));
+                }
+            }
+        }
+    }
+
+    // 5c. Raw kernel writable buffer alias rejection (while permitting read-only buffer sharing).
+    {
+        use crate::kernels::layer_norm::{
+            GatedResAddConfig, NormResConfig, gated_residual_add, norm_residual_forward,
+        };
+        let bx = ctx.alloc(16 * 4).unwrap();
+        let bd = ctx.alloc(16 * 4).unwrap();
+        let bxo = ctx.alloc(16 * 4).unwrap();
+        let by = ctx.alloc(16 * 4).unwrap();
+        let add_cfg = GatedResAddConfig {
+            batch: 1,
+            mid: 4,
+            inner: 4,
+            nchw: false,
+            x_dtype: crate::DType::F32,
+            delta_dtype: crate::DType::F32,
+            y_dtype: crate::DType::F32,
+        };
+        assert!(gated_residual_add(&ctx, bx.raw(), bd.raw(), None, None, bx.raw(), add_cfg).is_err());
+        assert!(gated_residual_add(&ctx, bx.raw(), bd.raw(), None, None, bd.raw(), add_cfg).is_err());
+        assert!(gated_residual_add(&ctx, bx.raw(), bx.raw(), None, None, by.raw(), add_cfg).is_ok());
+        if ctx.caps().max_storage_buffers >= 8 {
+            let nr_cfg = NormResConfig {
+                batch: 1,
+                s_len: 4,
+                d: 4,
+                eps: 1e-5,
+                adaln: true,
+                x_dtype: crate::DType::F32,
+                delta_dtype: crate::DType::F32,
+                y_dtype: crate::DType::F32,
+            };
+            assert!(
+                norm_residual_forward(
+                    &ctx,
+                    bx.raw(),
+                    bd.raw(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(bx.raw()),
+                    by.raw(),
+                    nr_cfg
+                )
+                .is_err()
+            );
+            assert!(
+                norm_residual_forward(
+                    &ctx,
+                    bx.raw(),
+                    bd.raw(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(bxo.raw()),
+                    bxo.raw(),
+                    nr_cfg
+                )
+                .is_err()
+            );
+            assert!(
+                norm_residual_forward(
+                    &ctx,
+                    bx.raw(),
+                    bd.raw(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    bd.raw(),
+                    nr_cfg
+                )
+                .is_err()
+            );
+            assert!(
+                norm_residual_forward(
+                    &ctx,
+                    bx.raw(),
+                    bx.raw(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(bxo.raw()),
+                    by.raw(),
+                    nr_cfg
+                )
+                .is_ok()
+            );
+        }
     }
 
     // 6. Dispatch traces: single dispatch, zero casts/moves, and `WARP_ROW` verified on subgroup adapters.
@@ -561,27 +773,28 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         to_dev(&randn_s(&[2, 384], 7803, 0.2), dev, DType::F32),
     );
     let sl64 = |p: &Tensor, off: usize| p.narrow(1, off, 64).unwrap().reshape([2, 1, 64]).unwrap();
-    let has_sg = ctx.caps().subgroups && ctx.caps().subgroup_size == (32, 32);
 
-    ctx.trace_begin();
-    let _ = try_norm_residual_adaln(
-        &x_tr,
-        &d_tr,
-        None,
-        Some(&sl64(&p6_tr, 128)),
-        Some(&sl64(&p6_tr, 256)),
-        Some(&sl64(&p6_tr, 192)),
-        1e-5,
-        true,
-        DType::F32,
-    )
-    .unwrap()
-    .unwrap();
-    let ops = ctx.trace_end();
-    assert_eq!(ops.len(), 1);
-    assert_eq!(ops[0].name, "norm_res_fwd");
-    if has_sg {
-        assert!(ops[0].spec.contains("WARP_ROW=1"), "expected WARP_ROW=1 in {}", ops[0].spec);
+    if has_8 {
+        ctx.trace_begin();
+        let _ = try_norm_residual_adaln(
+            &x_tr,
+            &d_tr,
+            None,
+            Some(&sl64(&p6_tr, 128)),
+            Some(&sl64(&p6_tr, 256)),
+            Some(&sl64(&p6_tr, 192)),
+            1e-5,
+            true,
+            DType::F32,
+        )
+        .unwrap()
+        .unwrap();
+        let ops = ctx.trace_end();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].name, "norm_res_fwd");
+        if has_sg {
+            assert!(ops[0].spec.contains("WARP_ROW=1"), "expected WARP_ROW=1 in {}", ops[0].spec);
+        }
     }
 
     assert_traced_ops(&ctx, &["gated_res_add"], || {
@@ -615,17 +828,15 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         }
     }
 
-    // 7. ForwardPlans::run_many bit-identical replay for write_x=true, write_x=false, and gated_res_add.
-    let (nx_p, nd_p, ng_p) = (
-        to_dev(&randn(&[1, 16, 4, 4], 7810), dev, DType::F32),
-        to_dev(&randn(&[1, 16, 4, 4], 7811), dev, DType::F32),
-        to_dev(&randn_s(&[16], 7812, 0.2), dev, DType::F32),
-    );
-    check_plans_replay_many(
-        77,
-        &[&x_tr, &d_tr, &p6_tr, &nx_p, &nd_p],
-        &[&ng_p],
-        |ins| {
+    // 7. ForwardPlans::run_many bit-identical replay for write_x=true, write_x=false, and gated_res_add,
+    //    including alternating distinct input/modulation buffers under one plan key vs fresh execution.
+    if ctx.caps().max_storage_buffers >= 8 {
+        let (nx_p, nd_p, ng_p) = (
+            to_dev(&randn(&[1, 16, 4, 4], 7810), dev, DType::F32),
+            to_dev(&randn(&[1, 16, 4, 4], 7811), dev, DType::F32),
+            to_dev(&randn_s(&[16], 7812, 0.2), dev, DType::F32),
+        );
+        let run_body = |ins: &[&Tensor]| -> folo_core::Result<Vec<Tensor>> {
             let g1 = ins[2].narrow(1, 128, 64)?.reshape([2, 1, 64])?;
             let sh2 = ins[2].narrow(1, 192, 64)?.reshape([2, 1, 64])?;
             let sc2 = ins[2].narrow(1, 256, 64)?.reshape([2, 1, 64])?;
@@ -658,8 +869,47 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
                 try_gated_residual_add(x1.as_ref().unwrap(), ins[1], None, Some(&g2), DType::F32)?.unwrap();
             let y_nchw = try_gated_residual_add_nchw(ins[3], ins[4], None, Some(&ng_p), DType::F32)?.unwrap();
             Ok(vec![x1.unwrap(), y1, y_fin, y_add, y_nchw])
-        },
-        "norm_residual+gated_res_add ForwardPlans",
-    );
+        };
+        check_plans_replay_many(
+            77,
+            &[&x_tr, &d_tr, &p6_tr, &nx_p, &nd_p],
+            &[&ng_p],
+            run_body,
+            "norm_residual+gated_res_add ForwardPlans",
+        );
+
+        let (x_alt, d_alt, p6_alt, nx_alt, nd_alt) = (
+            to_dev(&randn(&[2, 16, 64], 7821), dev, DType::F32),
+            to_dev(&randn(&[2, 16, 64], 7822), dev, DType::F32),
+            to_dev(&randn_s(&[2, 384], 7823, 0.25), dev, DType::F32),
+            to_dev(&randn(&[1, 16, 4, 4], 7824), dev, DType::F32),
+            to_dev(&randn(&[1, 16, 4, 4], 7825), dev, DType::F32),
+        );
+        let plans = crate::ForwardPlans::with_enabled(true);
+        let sets: [&[&Tensor]; 2] =
+            [&[&x_tr, &d_tr, &p6_tr, &nx_p, &nd_p], &[&x_alt, &d_alt, &p6_alt, &nx_alt, &nd_alt]];
+        let fresh: Vec<Vec<Vec<u32>>> = sets
+            .iter()
+            .map(|ins| {
+                run_body(ins)
+                    .unwrap()
+                    .iter()
+                    .map(|t| f32_v(t).into_iter().map(f32::to_bits).collect())
+                    .collect()
+            })
+            .collect();
+        assert_ne!(fresh[0][1], fresh[1][1], "alternating inputs must differ");
+        for step in 0..5 {
+            let idx = step % 2;
+            let got: Vec<Vec<u32>> = plans
+                .run_many(&[78], sets[idx], &|v| v(&ng_p), run_body)
+                .unwrap()
+                .iter()
+                .map(|t| f32_v(t).into_iter().map(f32::to_bits).collect())
+                .collect();
+            assert_eq!(got, fresh[idx], "alternating ForwardPlans replay step {step}");
+        }
+        assert!(plans.replays() >= 3 && plans.refusal().is_none());
+    }
     assert_registered(&ctx);
 }

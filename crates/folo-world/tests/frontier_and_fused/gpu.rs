@@ -194,18 +194,25 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     };
     let (unfused_ops, fused_ops) = (run_trace(false), run_trace(true));
     assert_eq!(fused_ops.iter().filter(|o| o.name == "qk_rmsnorm_rope2d").count(), 2 * cfg_diff.depth);
-    assert_eq!(
-        fused_ops.iter().filter(|o| o.name == "norm_res_fwd").count(),
-        2 * cfg_diff.depth,
-        "expected pipelined norm_res_fwd for every DiT attn->norm2 and mlp->next_norm/final_norm boundary"
-    );
-    assert!(
-        fused_ops.len() + 6 * cfg_diff.depth <= unfused_ops.len()
-            && pctx.kernels_without_registry().is_empty(),
-        "unfused={} fused={}",
-        unfused_ops.len(),
-        fused_ops.len()
-    );
+    let has_8 = pctx.caps().max_storage_buffers >= 8;
+    let nr_diff = fused_ops.iter().filter(|o| o.name == "norm_res_fwd").count();
+    if has_8 {
+        assert_eq!(
+            nr_diff,
+            2 * cfg_diff.depth,
+            "expected pipelined norm_res_fwd for every DiT attn->norm2 and mlp->next_norm/final_norm boundary"
+        );
+        assert!(
+            fused_ops.len() + 6 * cfg_diff.depth <= unfused_ops.len()
+                && pctx.kernels_without_registry().is_empty(),
+            "unfused={} fused={}",
+            unfused_ops.len(),
+            fused_ops.len()
+        );
+    } else {
+        assert_eq!(nr_diff, 0);
+        assert!(pctx.kernels_without_registry().is_empty());
+    }
     assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_qk_rope_plan");
 
     // Standard (non-diff_attn) DiTWorldModel also collapses out_proj.bias + gate + residual + norm into
@@ -219,15 +226,66 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
         pctx.trace_end()
     };
     let (std_unfused, std_fused) = (run_std(false), run_std(true));
-    assert_eq!(std_fused.iter().filter(|o| o.name == "norm_res_fwd").count(), 2 * cfg_std.depth);
-    assert!(
-        std_fused.len() + 5 * cfg_std.depth <= std_unfused.len()
-            && pctx.kernels_without_registry().is_empty(),
-        "std unfused={} fused={}",
-        std_unfused.len(),
-        std_fused.len()
-    );
+    let nr_std = std_fused.iter().filter(|o| o.name == "norm_res_fwd").count();
+    if has_8 {
+        assert_eq!(nr_std, 2 * cfg_std.depth);
+        assert!(
+            std_fused.len() + 5 * cfg_std.depth <= std_unfused.len()
+                && pctx.kernels_without_registry().is_empty(),
+            "std unfused={} fused={}",
+            std_unfused.len(),
+            std_fused.len()
+        );
+    } else {
+        assert_eq!(nr_std, 0);
+        assert!(pctx.kernels_without_registry().is_empty());
+    }
     assert_velocity_plan_replay(&trace_std, [&xp, &ctxp, &tp, &taup, &actp], "dit_std_norm_res_plan");
+
+    // Single-stream (`mhc_streams == 0`) looped DiT (`loop_steps = 2`) with and without midpoint
+    // spatial memory exercises both `!is_last_loop` pipelined handoff branches and `gated_res_add`.
+    for mem_ch in [0usize, 8] {
+        let mut lcfg = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4).with_loop_steps(2);
+        if mem_ch > 0 {
+            lcfg = lcfg.with_memory_channels(mem_ch);
+        }
+        let lbase = dit_raw(lcfg.clone(), 800 + mem_ch as u64);
+        perturb_layers(
+            &lbase,
+            810 + mem_ch as u64,
+            0.15,
+            &["adaln.proj.", "final_film.proj.", "final_proj.", "loop_mod.proj.", "fuse_out."],
+        );
+        let ltrace = clone_dit_model(&lbase, pdev);
+        ltrace.eval();
+        let lmem = (mem_ch > 0).then(|| to_dev(&Tensor::randn([1, mem_ch, 8, 8], 0.0, 0.3, &mut rng), pdev));
+        let run_loop = |fused: bool| {
+            set_fused_world_ops_override(Some(fused));
+            pctx.trace_begin();
+            let out =
+                ltrace.predict_velocity_with_memory(&xp, &ctxp, &tp, &taup, &actp, lmem.as_ref()).unwrap();
+            (out, pctx.trace_end())
+        };
+        let ((lu, _), (lf, lops)) = (run_loop(false), run_loop(true));
+        assert_max_diff_le(&lf.velocity, &lu.velocity, 2e-4, &format!("loop2 mem={mem_ch} vel"));
+        if let (Some(mf), Some(mu)) = (lf.memory_out.as_ref(), lu.memory_out.as_ref()) {
+            assert_max_diff_le(mf, mu, 2e-4, &format!("loop2 mem={mem_ch} mem_out"));
+        }
+        if has_8 {
+            assert!(
+                lops.iter().any(|o| o.name == "norm_res_fwd"),
+                "loop2 mem={mem_ch}: expected norm_res_fwd"
+            );
+            assert!(
+                lops.iter().any(|o| o.name == "gated_res_add"),
+                "loop2 mem={mem_ch}: expected gated_res_add at loop/memory boundary"
+            );
+        }
+        assert!(pctx.kernels_without_registry().is_empty());
+        if mem_ch == 0 {
+            assert_velocity_plan_replay(&ltrace, [&xp, &ctxp, &tp, &taup, &actp], "dit_loop2_plan");
+        }
+    }
 
     // Non-square (grid_h = 3 != grid_w = 5) fused-vs-unfused parity + WorldVae fused adagn_act parity.
     let (gh_ns, gw_ns) = (3usize, 5usize);
@@ -365,4 +423,38 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
     let (xg, ctxg, tg, taug, actg) = gpu_vel_inputs(dev, DType::F32, &xc, &ctxc, &tc, &tauc, &actc);
     let yg = gpu_inf.predict_velocity(&xg, &ctxg, &tg, &taug, &actg).unwrap();
     assert_close(&yg.velocity, &yc.velocity, 3e-3, 3e-3, "frontier DiT no_grad CPU vs GPU");
+
+    // Pure F32 and pure F16 (no autocast) GPU `grad_checkpoint` parity with nonzero modulation:
+    // verifies checkpointed forward (`with_no_grad`) and backward recomputation (`with_grad`) agree
+    // on both outputs and parameter gradients.
+    drop(_ng);
+    let ckpt_cfg = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4);
+    let ckpt_base = dit_raw(ckpt_cfg, 888);
+    perturb_layers(&ckpt_base, 889, 0.2, &["adaln.proj.", "final_film.proj.", "final_proj."]);
+    let dtypes: &[DType] = if gpu_f16().is_some() { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    for &dt in dtypes {
+        let mut m_ref = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
+        let mut m_ck = prep_gpu(clone_dit_model(&ckpt_base, Device::Cpu), dev, dt, false);
+        m_ref.train();
+        m_ck.train();
+        m_ref.set_grad_checkpoint(false);
+        m_ck.set_grad_checkpoint(true);
+        let (x_in, ctx_in, t_in, tau_in, act_in) = gpu_vel_inputs(dev, dt, &xc, &ctxc, &tc, &tauc, &actc);
+        let x_ref = x_in.detach().requires_grad_();
+        let x_ck = x_in.detach().requires_grad_();
+        let y_ref = m_ref.predict_velocity(&x_ref, &ctx_in, &t_in, &tau_in, &act_in).unwrap();
+        let y_ck = m_ck.predict_velocity(&x_ck, &ctx_in, &t_in, &tau_in, &act_in).unwrap();
+        let tol = if dt == DType::F16 { 1e-2 } else { 1e-5 };
+        assert_close(&y_ck.velocity, &y_ref.velocity, tol, tol, &format!("dit grad_ckpt {dt} out"));
+        let g_ref = sq_mean_sum(&[&y_ref.velocity]).backward().unwrap();
+        let g_ck = sq_mean_sum(&[&y_ck.velocity]).backward().unwrap();
+        assert_close(
+            g_ck.get(&x_ck).unwrap(),
+            g_ref.get(&x_ref).unwrap(),
+            tol,
+            tol,
+            &format!("dit grad_ckpt {dt} dx"),
+        );
+        assert_param_grads_close(&m_ref, &m_ck, &g_ref, &g_ck, tol, false, &format!("dit grad_ckpt {dt}"));
+    }
 }

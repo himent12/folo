@@ -16,6 +16,7 @@ fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
     let _ng = no_grad();
     let mut rng = Rng::seed(9901);
 
+    let has_8 = ctx.caps().max_storage_buffers >= 8;
     let dtypes: &[DType] =
         if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
 
@@ -44,37 +45,39 @@ fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
             let y_ref = x_ref.layer_norm_adaln(None, None, Some(&sc_c), Some(&sh_c), 1e-5).unwrap();
             let tol = if dt == DType::F16 { 3e-2 } else { 2e-3 };
 
-            for write_x in [true, false] {
-                let (xo, y) = try_norm_residual_adaln(
-                    &xg,
-                    &dg,
-                    Some(&dbg),
-                    Some(&gg),
-                    Some(&scg),
-                    Some(&shg),
-                    1e-5,
-                    write_x,
-                    dt,
-                )
-                .unwrap()
-                .expect("norm_res_fwd poison");
-                assert_all_finite(&y.to_dtype(DType::F32).unwrap(), &format!("y {label} {dt}"));
-                assert_close(
-                    &y.to_dtype(DType::F32).unwrap(),
-                    &y_ref,
-                    tol,
-                    tol,
-                    &format!("adaln y {label} {dt} wx={write_x}"),
-                );
-                if let Some(xo) = xo {
-                    assert_all_finite(&xo.to_dtype(DType::F32).unwrap(), &format!("xo {label} {dt}"));
+            if has_8 {
+                for write_x in [true, false] {
+                    let (xo, y) = try_norm_residual_adaln(
+                        &xg,
+                        &dg,
+                        Some(&dbg),
+                        Some(&gg),
+                        Some(&scg),
+                        Some(&shg),
+                        1e-5,
+                        write_x,
+                        dt,
+                    )
+                    .unwrap()
+                    .expect("norm_res_fwd poison");
+                    assert_all_finite(&y.to_dtype(DType::F32).unwrap(), &format!("y {label} {dt}"));
                     assert_close(
-                        &xo.to_dtype(DType::F32).unwrap(),
-                        &x_ref,
+                        &y.to_dtype(DType::F32).unwrap(),
+                        &y_ref,
                         tol,
                         tol,
-                        &format!("adaln xo {label} {dt}"),
+                        &format!("adaln y {label} {dt} wx={write_x}"),
                     );
+                    if let Some(xo) = xo {
+                        assert_all_finite(&xo.to_dtype(DType::F32).unwrap(), &format!("xo {label} {dt}"));
+                        assert_close(
+                            &xo.to_dtype(DType::F32).unwrap(),
+                            &x_ref,
+                            tol,
+                            tol,
+                            &format!("adaln xo {label} {dt}"),
+                        );
+                    }
                 }
             }
 
@@ -102,16 +105,18 @@ fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
     }
 
     // `!shader_f16` adapter: F32 still fuses cleanly, while any F16 operand returns `Ok(None)` cleanly.
-    if let Some((no16_dev, _no16_ctx)) = private_no_f16_dev() {
+    if let Some((no16_dev, no16_ctx)) = private_no_f16_dev() {
         let x32 = Tensor::randn([1, 4, 16], 0.0, 1.0, &mut rng).to_device(no16_dev).unwrap();
         let d32 = Tensor::randn([1, 4, 16], 0.0, 1.0, &mut rng).to_device(no16_dev).unwrap();
         let w32 = Tensor::ones([16]).to_device(no16_dev).unwrap();
-        let (xo, y) =
-            try_norm_residual_affine(&x32, &d32, None, None, Some(&w32), None, 1e-5, true, DType::F32)
-                .unwrap()
-                .expect("!shader_f16 F32 must still fuse");
-        assert_all_finite(xo.as_ref().unwrap(), "no16 xo");
-        assert_all_finite(&y, "no16 y");
+        if no16_ctx.caps().max_storage_buffers >= 8 {
+            let (xo, y) =
+                try_norm_residual_affine(&x32, &d32, None, None, Some(&w32), None, 1e-5, true, DType::F32)
+                    .unwrap()
+                    .expect("!shader_f16 F32 must still fuse");
+            assert_all_finite(xo.as_ref().unwrap(), "no16 xo");
+            assert_all_finite(&y, "no16 y");
+        }
         assert!(
             try_norm_residual_affine(&x32, &d32, None, None, Some(&w32), None, 1e-5, true, DType::F16)
                 .unwrap()

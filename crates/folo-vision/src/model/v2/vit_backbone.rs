@@ -21,7 +21,7 @@ mod window;
 use window::{WindowMaskCache, WindowPlan, cached_window_mask, new_window_mask_cache, promote_lru};
 pub use window::{build_window_attn_mask, resolve_window_grid};
 
-use super::{active_attn_dtype, to_dtype_if_needed, to_f32};
+use super::{active_attn_dtype, linear_no_bias_gpu, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init, impl_fuse};
 use crate::model::init::LayerInit;
 
@@ -190,24 +190,6 @@ fn align_input_dtype(x: &Tensor, target: DType) -> folo_core::Result<Tensor> {
     if x.dtype() != target && !active_ac { x.to_dtype(target) } else { Ok(x.clone()) }
 }
 
-fn linear_no_bias_gpu<'a>(layer: &'a Linear, inp: &Tensor) -> Result<(Tensor, Option<&'a Tensor>)> {
-    if !folo_core::is_grad_enabled()
-        && inp.device().is_gpu()
-        && inp.dtype() == layer.weight.dtype()
-        && folo_core::autocast_dtype().is_none()
-        && let Some(bias) = layer.bias.as_ref()
-        && inp.rank() >= 2
-    {
-        let (o, i) = layer.weight.dims2()?;
-        let rows = inp.numel() / i.max(1);
-        let mut out_shape = inp.dims().to_vec();
-        *out_shape.last_mut().expect("rank >= 2") = o;
-        let y = inp.reshape([rows, i])?.matmul(&layer.weight.t()?)?.reshape(out_shape)?;
-        return Ok((y, Some(bias)));
-    }
-    Ok((layer.forward(inp)?, None))
-}
-
 fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
     Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
         let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
@@ -326,7 +308,11 @@ impl VitBlock {
         attn_dt: DType,
     ) -> Result<Tensor> {
         let blk = self.shallow_clone();
-        folo_nn::checkpoint_module(self, &[x], move |xs| blk.forward_tokens(&xs[0], gh, gw, num_reg, attn_dt))
+        // Checkpoint forward runs under `with_no_grad` while backward recomputation runs under
+        // `with_grad`; disable inference-only residual fusion so both passes execute identically.
+        folo_nn::checkpoint_module(self, &[x], move |xs| {
+            blk.forward_tokens_impl(&xs[0], gh, gw, num_reg, attn_dt, false)
+        })
     }
 
     fn run_flash_attn(
@@ -383,6 +369,18 @@ impl VitBlock {
         gw: usize,
         num_reg: usize,
         attn_dt: DType,
+    ) -> Result<Tensor> {
+        self.forward_tokens_impl(x, gh, gw, num_reg, attn_dt, true)
+    }
+
+    fn forward_tokens_impl(
+        &self,
+        x: &Tensor,
+        gh: usize,
+        gw: usize,
+        num_reg: usize,
+        attn_dt: DType,
+        allow_fused: bool,
     ) -> Result<Tensor> {
         let (b, total_n, c) = x
             .dims3()
@@ -480,8 +478,11 @@ impl VitBlock {
             }
         })?;
 
-        let gpu_infer =
-            !folo_core::is_grad_enabled() && folo_core::autocast_dtype().is_none() && x.device().is_gpu();
+        let gpu_infer = allow_fused
+            && !folo_core::is_grad_enabled()
+            && folo_core::autocast_dtype().is_none()
+            && x.device().is_gpu()
+            && x.dtype() == DType::F32;
         let (t1, fc1_in) = if gpu_infer {
             let proj_in = align_input_dtype(&attn, self.proj.weight.dtype())?;
             let (proj_d, proj_b) = linear_no_bias_gpu(&self.proj, &proj_in)?;

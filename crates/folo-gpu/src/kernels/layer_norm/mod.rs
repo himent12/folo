@@ -45,7 +45,7 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 /// Max per-row units (`d / 4` when `VEC4`, else `d`) cached in per-thread registers (4 units × 256 threads).
 pub(super) const NORM_ROW_CACHE_MAX: usize = 1024;
 /// Max per-row units handled by one 32-lane subgroup (4 units × 32 lanes = 128 units; `d <= 512` with `VEC4`).
-pub(super) const NORM_WARP_CACHE_MAX: usize = 128;
+pub(crate) const NORM_WARP_CACHE_MAX: usize = 128;
 /// Minimum `outer` rows before splitting `dweight` / `dbias` / AdaLN column reduction.
 pub(super) const DWB_SPLIT_MIN_OUTER: usize = 256;
 /// Minimum rows per split chunk for `dweight` / `dbias` / AdaLN column reduction.
@@ -156,9 +156,13 @@ fn norm_forward_impl(
     let units = if vec4 { d / 4 } else { d };
     check_u32_span(prod(&[outer, units])?, op)?;
     let warp_row = use_subgroups(ctx) && units <= NORM_WARP_CACHE_MAX;
-    if warp_row {
-        check_u32_span(outer.saturating_add(2), op)?;
-    }
+    let grid = if warp_row {
+        let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
+        residual::check_warp_row_grid(g, op)?;
+        g
+    } else {
+        ctx.grid_1d(outer as u64 * 256, 256)?
+    };
     let spec = row_norm_spec(
         ctx,
         Some(rms),
@@ -177,11 +181,6 @@ fn norm_forward_impl(
     // MEAN binding is never written when `RMS == true`; allocate a tiny scratch dummy so it never aliases `rstd`.
     let dummy_mean = if mean.is_none() { Some(ctx.alloc(4)?) } else { None };
     let mean_buf = mean.unwrap_or_else(|| dummy_mean.as_ref().unwrap().raw());
-    let grid = if warp_row {
-        ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?
-    } else {
-        ctx.grid_1d(outer as u64 * 256, 256)?
-    };
     ctx.dispatch(
         &k,
         &[x, weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b), y, mean_buf, rstd],

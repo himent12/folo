@@ -14,6 +14,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
     use super::detect::{MAX_REG_MAX, MAX_TOPK};
     let u = |n: &str, def: u32| spec.get_u32(n, def) as usize;
     let opt_bools = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), None | Some(SpecVal::Bool(_))));
+    let req_bools = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), Some(SpecVal::Bool(_))));
     let u32_in =
         |k: &str, lo: u32, hi: u32| matches!(spec.get(k), Some(SpecVal::U32(v)) if (lo..=hi).contains(&v));
     let opt_u32_in = |k: &str, lo: u32, hi: u32| spec.get(k).is_none() || u32_in(k, lo, hi);
@@ -173,11 +174,16 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
         }
         "norm_res_fwd" => {
-            opt_bools(&["WARP_ROW"])
+            req_bools(&["ADALN", "WRITE_X", "HAS_DB", "HAS_GATE", "HAS_SC", "HAS_SH", "VEC4", "CACHE"])
+                && opt_bools(&["WARP_ROW"])
                 && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
                 && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "SC_F16", "SH_F16", "Y_F16"])
         }
-        "gated_res_add" => !spec.is_subgroups() && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "Y_F16"]),
+        "gated_res_add" => {
+            req_bools(&["NCHW", "HAS_DB", "HAS_GATE", "VEC4"])
+                && !spec.is_subgroups()
+                && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "Y_F16"])
+        }
         "philox_rng" | "norm_bwd_param" | "norm_adaln_bwd_ac1" | "gn_bwd_param" => u32_in("MODE", 0, 1),
         "norm_adaln_bwd_mod"
         | "norm_adaln_bwd_wb"
@@ -678,15 +684,21 @@ mod tests {
                 sp!(WARP_ROW = 1, CACHE = true, sg),
             ],
             ["norm_res_fwd"] => [
-                sp!(WARP_ROW = true, CACHE = true, nosg),
-                sp!(WARP_ROW = true, CACHE = false, sg),
-                sp!(X_F16 = true, CACHE = true),
-                sp!(CACHE = true, f16),
+                sp!(),
+                sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true),
+                sp!(ADALN = 1, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true),
+                sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),
+                sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = false, WARP_ROW = true, sg),
+                sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, X_F16 = true),
+                sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, f16),
             ],
             ["gated_res_add"] => [
-                sp!(X_F16 = true),
-                sp!(f16),
-                sp!(sg),
+                sp!(),
+                sp!(NCHW = true, HAS_DB = true, HAS_GATE = true),
+                sp!(NCHW = 1, HAS_DB = true, HAS_GATE = true, VEC4 = true),
+                sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, X_F16 = true),
+                sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, f16),
+                sp!(NCHW = false, HAS_DB = true, HAS_GATE = true, VEC4 = true, sg),
             ],
             ["philox_rng", "norm_bwd_param", "gn_bwd_param"] => [sp!(), sp!(MODE = true), sp!(MODE = 2)],
             ["norm_adaln_bwd_ac1"] => [sp!(), sp!(MODE = 2)],

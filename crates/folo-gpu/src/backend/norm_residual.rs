@@ -166,10 +166,17 @@ fn try_norm_residual_impl(
     let Some(total) = outer.checked_mul(d) else { return Ok(None) };
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
-    if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize)
-        || outer.saturating_add(2) > u32::MAX as usize
-    {
+    if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize) {
         return Ok(None);
+    }
+    if total > 0
+        && crate::kernels::use_subgroups(&ctx)
+        && units <= crate::kernels::layer_norm::NORM_WARP_CACHE_MAX
+    {
+        let Ok(g) = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64) else { return Ok(None) };
+        if (g[0] as u64).saturating_mul(g[1] as u64).saturating_mul(2) > u32::MAX as u64 {
+            return Ok(None);
+        }
     }
     if storage_bytes_fit(&ctx, x_dt, total).is_none()
         || storage_bytes_fit(&ctx, d_dt, total).is_none()

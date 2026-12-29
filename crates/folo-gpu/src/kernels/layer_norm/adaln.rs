@@ -134,9 +134,13 @@ pub fn layer_norm_adaln_forward(
     check_u32_span(prod(&[outer, units])?, op)?;
     check_u32_span(stats_len, op)?;
     let warp_row = use_subgroups(ctx) && units <= NORM_WARP_CACHE_MAX;
-    if warp_row {
-        check_u32_span(outer.saturating_add(2), op)?;
-    }
+    let grid = if warp_row {
+        let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
+        super::residual::check_warp_row_grid(g, op)?;
+        g
+    } else {
+        ctx.grid_1d(outer as u64 * 256, 256)?
+    };
     let spec = row_norm_spec(
         ctx,
         None,
@@ -168,11 +172,6 @@ pub fn layer_norm_adaln_forward(
             shift.map_or(0, |s| s.row_stride / div),
         ],
     )?;
-    let grid = if warp_row {
-        ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?
-    } else {
-        ctx.grid_1d(outer as u64 * 256, 256)?
-    };
     ctx.dispatch(
         &k,
         &[

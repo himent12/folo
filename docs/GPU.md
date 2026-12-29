@@ -700,16 +700,17 @@ Transformer blocks in `DiTWorldModel` (`folo-world`) and FOLO v2 attention/ViT b
    When 32-wide subgroups are active and `units ≤ 128` (`D ≤ 512` with `vec4`), `norm_fwd`, `norm_adaln_fwd`, and
    `norm_res_fwd` dispatch `@workgroup_size(64)` (2 independent rows per workgroup, 1 warp per row, up to 4 `vec4`
    units cached in registers per lane) with **zero `workgroupBarrier()` calls** and **zero shared memory**. This
-   replaces 256-thread workgroups that left 62.5–93.8% of lanes idle on `D ≤ 512` rows, preserves exact `ldexp`
-   overflow/underflow/NaN handling, and falls back to the 256-thread cached/streaming/portable paths for wider rows
-   or non-subgroup adapters.
+   replaces 256-thread workgroups that left 62.5–93.8% of lanes idle on `D ≤ 512` rows, applies `ldexp`
+   overflow/underflow rescaling with anchor-shifted scaled mean on extreme-scale rows and NaN/±Inf handling, and
+   falls back to the 256-thread cached/streaming/portable paths for wider rows or non-subgroup adapters.
 2. **Fused gated-residual + LayerNorm/AdaLN (`norm_res_fwd`, `folo_gpu::try_norm_residual_{adaln,affine}`) and
    standalone gated-residual add (`gated_res_add`, `folo_gpu::try_gated_residual_add[_nchw]`).**
-   `norm_res_fwd` (8 storage buffers, WebGPU baseline compatible, stats-free, optional `WRITE_X`) computes
-   `x_out = x + gate * (delta + delta_bias)` in `F32`, writes `x_out` once (or skips the write on the final norm
-   before `final_proj`), and normalizes `x_out` with AdaLN or affine LayerNorm in a single dispatch while supporting
-   independent `F32`/`F16` per-operand dtypes and zero-copy strided `[B, 6*D]` / `[D]` views. `gated_res_add`
-   (5 storage buffers, zero subgroups) fuses standalone token and NCHW gated residual updates.
+   `norm_res_fwd` (8 storage buffers, WebGPU baseline compatible, stats-free, optional `WRITE_X`) accumulates
+   `x + gate * (delta + delta_bias)` in `F32`, rounds once to `x.dtype()` (`x_out`), writes `x_out` when requested
+   (skipping the write on the final norm before `final_proj`), and normalizes that exact `x_out` value with AdaLN
+   or affine LayerNorm in a single dispatch while supporting independent `F32`/`F16` per-operand dtypes and
+   zero-copy strided `[B, 6*D]` / `[D]` views. `gated_res_add` (5 storage buffers, zero subgroups) fuses standalone
+   token and NCHW gated residual updates.
 
 Run `cargo bench -p folo-gpu --bench norm_residual` for paired alternating A/B micro-benchmarks (9 alternating pairs,
 median µs/call, wins, dispatch count, and max abs error). Measured on RTX 4080 SUPER (Vulkan, driver `621.01`,

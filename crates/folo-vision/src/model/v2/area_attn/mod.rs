@@ -196,7 +196,7 @@ impl AreaAttentionBlock {
         })
     }
 
-    fn forward_impl(&self, x: &Tensor, allow_cpu_fast: bool) -> Result<Tensor> {
+    fn forward_impl(&self, x: &Tensor, allow_fast: bool) -> Result<Tensor> {
         let (b, c, h, w) = super::validate_nchw_channels("AreaAttentionBlock", x, self.channels)?;
         let out_dtype = x.dtype();
         let attn_dt = active_attn_dtype(x.device(), out_dtype);
@@ -208,7 +208,7 @@ impl AreaAttentionBlock {
         let qkv = self.qkv.forward(x)?;
         let v_sp = qkv.narrow(1, 2 * c, c)?;
 
-        let use_cpu_fast = allow_cpu_fast
+        let use_cpu_fast = allow_fast
             && !folo_core::is_grad_enabled()
             && out_dtype == DType::F32
             && attn_dt == DType::F32
@@ -250,14 +250,14 @@ impl AreaAttentionBlock {
         };
 
         let proj = self.proj.forward(&cast_if_no_autocast(&combined, self.proj.conv.weight.dtype())?)?;
-        let mid = if allow_cpu_fast {
+        let mid = if allow_fast {
             add_layerscale_residual(x, proj, &self.gamma1, out_dtype)?
         } else {
             add_layerscale_residual_reference(x, &proj, &self.gamma1, out_dtype)?
         };
 
         let ffn_out = self.ffn2.forward(&self.ffn1.forward(&mid)?)?;
-        if allow_cpu_fast {
+        if allow_fast {
             add_layerscale_residual_owned(mid, ffn_out, &self.gamma2, out_dtype)
         } else {
             add_layerscale_residual_reference(&mid, &ffn_out, &self.gamma2, out_dtype)

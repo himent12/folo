@@ -29,6 +29,7 @@ fn fill_non_zero_bias(m: &dyn Module, seed: u64) {
 fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
     with_locked_gpu(|dev, ctx| {
         let _ng = no_grad();
+        let has_8 = ctx.caps().max_storage_buffers >= 8;
         let has_f16 = folo_core::backend::computes_f16(dev);
         let dtypes: &[DType] = if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
         let mut rng = Rng::seed(9201);
@@ -94,7 +95,9 @@ fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
             let got = blk.forward(&xg).unwrap();
             let ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
             assert_eq!(got.dtype(), dt);
-            assert!(ops.contains(&"norm_res_fwd"), "AifiBlock {dt}: missing norm_res_fwd in {ops:?}");
+            if has_8 {
+                assert!(ops.contains(&"norm_res_fwd"), "AifiBlock {dt}: missing norm_res_fwd in {ops:?}");
+            }
             assert!(ops.contains(&"gated_res_add"), "AifiBlock {dt}: missing gated_res_add in {ops:?}");
             let tol = if dt == DType::F16 { 2e-2 } else { 1e-3 };
             close_tensor(&got.to_dtype(DType::F32).unwrap(), &want_aifi, tol, tol, &format!("aifi {dt}"));
@@ -122,7 +125,9 @@ fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
             let got = blk.forward_tokens(&xg, 4, 4, 0, dt).unwrap();
             let ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
             assert_eq!(got.dtype(), DType::F32);
-            assert!(ops.contains(&"norm_res_fwd"), "VitBlock {dt}: missing norm_res_fwd in {ops:?}");
+            if has_8 {
+                assert!(ops.contains(&"norm_res_fwd"), "VitBlock {dt}: missing norm_res_fwd in {ops:?}");
+            }
             assert!(ops.contains(&"gated_res_add"), "VitBlock {dt}: missing gated_res_add in {ops:?}");
             let tol = if dt == DType::F16 { 2e-2 } else { 1e-3 };
             close_tensor(&got, &want_vit, tol, tol, &format!("vit_block {dt}"));
@@ -138,7 +143,10 @@ fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
         ctx.trace_begin();
         let ref_out = model.forward(&x_img).unwrap();
         let ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
-        assert!(ops.contains(&"norm_res_fwd") && ops.contains(&"gated_res_add"), "FoloModelV2 ops={ops:?}");
+        assert!(
+            ops.contains(&"gated_res_add") && (!has_8 || ops.contains(&"norm_res_fwd")),
+            "FoloModelV2 ops={ops:?}"
+        );
 
         model.set_forward_plans(true);
         let ref_bits: Vec<u32> =
@@ -156,5 +164,45 @@ fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
         );
 
         assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+
+        // 5. VitStaBackbone GPU `grad_checkpoint` parity (pure F32 without autocast): checkpointed
+        //    forward (`with_no_grad`) and backward recomputation (`with_grad`) agree on outputs & grads.
+        let vit_cfg = FoloV2Config::new("n", 4).unwrap().with_vit_backbone(Some("vit_t".into()));
+        let mut m_ref = FoloV2Model::with_rng(vit_cfg.clone(), &mut Rng::seed(9206)).unwrap();
+        fill_non_zero_bias(&m_ref, 9207);
+        let mut m_ck = FoloV2Model::with_rng(vit_cfg, &mut Rng::seed(9206)).unwrap();
+        fill_non_zero_bias(&m_ck, 9207);
+        m_ref.set_grad_checkpoint(false);
+        m_ck.set_grad_checkpoint(true);
+        m_ref.to_device(dev).unwrap();
+        m_ck.to_device(dev).unwrap();
+        drop(_ng);
+        m_ref.train();
+        m_ck.train();
+        let x_in =
+            Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(9208)).to_device(dev).unwrap();
+        let x_ref = x_in.detach().requires_grad_();
+        let x_ck = x_in.detach().requires_grad_();
+        let o_ref = m_ref.forward(&x_ref).unwrap();
+        let o_ck = m_ck.forward(&x_ck).unwrap();
+        close_tensor(&o_ck.box_raw, &o_ref.box_raw, 1e-4, 1e-4, "vit grad_ckpt box");
+        close_tensor(&o_ck.cls_raw, &o_ref.cls_raw, 1e-4, 1e-4, "vit grad_ckpt cls");
+        let loss_of = |o: &folo_vision::model::v2::HeadOutputV2| {
+            o.box_raw
+                .mul(&o.box_raw)
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .add(&o.cls_raw.mul(&o.cls_raw).unwrap().mean_all().unwrap())
+                .unwrap()
+        };
+        let g_ref = loss_of(&o_ref).backward().unwrap();
+        let g_ck = loss_of(&o_ck).backward().unwrap();
+        close_tensor(g_ck.get(&x_ck).unwrap(), g_ref.get(&x_ref).unwrap(), 1e-4, 1e-4, "vit grad_ckpt dx");
+        for ((name, pr), (_, pc)) in m_ref.named_parameters().into_iter().zip(m_ck.named_parameters()) {
+            if let (Some(gr), Some(gc)) = (g_ref.get(&pr), g_ck.get(&pc)) {
+                close_tensor(gc, gr, 1e-4, 1e-4, &format!("vit grad_ckpt {name}"));
+            }
+        }
     });
 }

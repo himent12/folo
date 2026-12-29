@@ -14,7 +14,7 @@ use std::sync::RwLock;
 use folo_core::{DType, Device, Tensor};
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
-use super::{active_attn_dtype, cast_if_no_autocast, to_dtype_if_needed, to_f32};
+use super::{active_attn_dtype, cast_if_no_autocast, linear_no_bias_gpu, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
 
@@ -189,24 +189,6 @@ impl Fuse for AifiBlock {
     fn fuse_(&mut self) -> Result<()> {
         Ok(())
     }
-}
-
-fn linear_no_bias_gpu<'a>(layer: &'a Linear, inp: &Tensor) -> Result<(Tensor, Option<&'a Tensor>)> {
-    if !folo_core::is_grad_enabled()
-        && inp.device().is_gpu()
-        && inp.dtype() == layer.weight.dtype()
-        && folo_core::autocast_dtype().is_none()
-        && let Some(bias) = layer.bias.as_ref()
-        && inp.rank() >= 2
-    {
-        let (o, i) = layer.weight.dims2()?;
-        let rows = inp.numel() / i.max(1);
-        let mut out_shape = inp.dims().to_vec();
-        *out_shape.last_mut().expect("rank >= 2") = o;
-        let y = inp.reshape([rows, i])?.matmul(&layer.weight.t()?)?.reshape(out_shape)?;
-        return Ok((y, Some(bias)));
-    }
-    Ok((layer.forward(inp)?, None))
 }
 
 impl Forward for AifiBlock {

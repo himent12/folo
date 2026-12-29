@@ -51,11 +51,15 @@ fn run_dit_block(
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
         checkpoint_block_rope(block, rope, &[&x, cond], move |b, r, xs| {
-            if streams {
-                b.forward_streams(&xs[0], &xs[1], r, grid_h, grid_w)
-            } else {
-                b.forward(&xs[0], &xs[1], r, grid_h, grid_w)
-            }
+            // Checkpoint forward runs under `with_no_grad` while backward recomputation runs under
+            // `with_grad`; disable inference-only fused world ops so both passes execute identically.
+            fused_ops::with_fused_world_ops_disabled(|| {
+                if streams {
+                    b.forward_streams(&xs[0], &xs[1], r, grid_h, grid_w)
+                } else {
+                    b.forward(&xs[0], &xs[1], r, grid_h, grid_w)
+                }
+            })
         })
     } else {
         let m = req.norm(&block.adaln, cond)?;
@@ -358,8 +362,11 @@ impl DiTWorldModel {
             (state, lanes)
         };
         let mut memory_out = None;
-        let use_pipelined =
-            fused_ops::fused_world_ops_enabled() && !is_grad_enabled() && !mhc && state.device().is_gpu();
+        let use_pipelined = fused_ops::fused_world_ops_enabled()
+            && !is_grad_enabled()
+            && folo_core::autocast_dtype().is_none()
+            && !mhc
+            && state.device().is_gpu();
         let mut state = Some(state);
         let mut h_final_pipelined: Option<Tensor> = None;
 

@@ -368,6 +368,14 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     let (pctx, pdev) = private_gpu_ctx(7);
     let trace_dit = prep_gpu(dit_raw(dcfg, 97), pdev, DType::F32, true);
     let _ng = no_grad();
+    struct FusedReset;
+    impl Drop for FusedReset {
+        fn drop(&mut self) {
+            folo_world::model::set_fused_world_ops_override(None);
+        }
+    }
+    let _fused_reset = FusedReset;
+    folo_world::model::set_fused_world_ops_override(Some(true));
     let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
     let actp = to_dev(&t_u32(&[2], [1]), pdev);
     pctx.trace_begin();

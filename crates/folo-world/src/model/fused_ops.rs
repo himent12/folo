@@ -1,5 +1,7 @@
 //! WebGPU-portable fused GPU inference fast paths for `folo-world` built on
-//! [`folo_gpu::group_norm_film_act`] (`adagn_act`) and [`folo_gpu::qk_rmsnorm_rope2d`].
+//! [`folo_gpu::group_norm_film_act`] (`adagn_act`), [`folo_gpu::qk_rmsnorm_rope2d`],
+//! [`folo_gpu::try_norm_residual_adaln`] (`norm_res_fwd`), and [`folo_gpu::try_gated_residual_add`]
+//! (`gated_res_add`).
 //!
 //! Every helper strictly guards GPU availability, adapter storage-buffer limits, float dtype
 //! compatibility, and `!folo_core::is_grad_enabled()`, falling back transparently to the standard
@@ -42,7 +44,8 @@ fn env_fused_world_ops_disabled() -> bool {
     false
 }
 
-/// Whether WebGPU-portable fused GPU world ops (`adagn_act`, `qk_rmsnorm_rope2d`) are enabled.
+/// Whether WebGPU-portable fused GPU world ops (`adagn_act`, `qk_rmsnorm_rope2d`, `norm_res_fwd`,
+/// `gated_res_add`) are enabled.
 #[inline]
 pub(crate) fn fused_world_ops_enabled() -> bool {
     match FUSED_WORLD_OPS_OVERRIDE.with(Cell::get) {
@@ -50,6 +53,21 @@ pub(crate) fn fused_world_ops_enabled() -> bool {
         2 => true,
         _ => !env_fused_world_ops_disabled(),
     }
+}
+
+/// Run `f` with fused inference-only world ops disabled on the current thread (restoring the previous
+/// override on exit/unwind), so activation-checkpointed forward (`with_no_grad`) and backward
+/// recomputation (`with_grad`) execute the exact same unfused op graph.
+pub(crate) fn with_fused_world_ops_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FUSED_WORLD_OPS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FUSED_WORLD_OPS_OVERRIDE.with(|c| c.replace(1));
+    let _reset = Reset(prev);
+    f()
 }
 
 #[inline]
@@ -318,11 +336,13 @@ fn linear_proj_for_residual<'a>(layer: &'a Linear, x: &Tensor) -> Result<(Tensor
         && x.rank() >= 2
     {
         let (o, i) = layer.weight.dims2()?;
-        let rows = x.numel() / i.max(1);
-        let mut out_shape = x.dims().to_vec();
-        *out_shape.last_mut().expect("rank >= 2") = o;
-        let y = x.reshape([rows, i])?.matmul(&layer.weight.t()?)?.reshape(out_shape)?;
-        return Ok((y, Some(bias)));
+        if x.dims().last() == Some(&i) {
+            let rows = x.numel() / i.max(1);
+            let mut out_shape = x.dims().to_vec();
+            *out_shape.last_mut().expect("rank >= 2") = o;
+            let y = x.reshape([rows, i])?.matmul(&layer.weight.t()?)?.reshape(out_shape)?;
+            return Ok((y, Some(bias)));
+        }
     }
     Ok((layer.forward(x)?, None))
 }
