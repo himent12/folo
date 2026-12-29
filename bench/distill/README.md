@@ -29,6 +29,63 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 | [`_shared.py`](_shared.py) | Shared stdlib-only `val2017` leakage guards, prediction format detection/loading, box/record validators, and CLI argument specs used across `bench/distill/` | Shared helper module |
 | [`extract_vfm_dinov2.py`](extract_vfm_dinov2.py) | Extracts precomputed Apache-2.0 DINOv2-Large (`vit_large_patch14_reg4_dinov2.lvd142m`) dense spatial patch tokens into FOLO's `.fvfm` v1 format (direct full-frame resize for exact `(u, v)` alignment with `folo-data`, deterministic orthonormal channel projection, bilinear grid resize to `20×20`, symmetric `i8` quantization, and fail-closed zero-`val2017` guard unless `--allow-val` is passed) | `<output>/meta.json` + `<output>/features.bin` (`.fvfm` v1 bank for `folo train --vfm-dir`) |
 
+## Objects365 human labels and COCO teachers
+
+Use [super_teacher_tta.py](super_teacher_tta.py) once per Hugging Face teacher, then
+[map_obj365_coco.py](map_obj365_coco.py) to fuse predictions per image and export scored COCO
+annotations. Both use [teacher_data.py](teacher_data.py) for the COCO vocabulary and holdout checks.
+The mapper also accepts a single fused WBF JSONL file, or just human annotations if you omit
+`--predictions`. Use a separate destination for each run. Keep the original Objects365 annotations
+outside the output split's `annotations/` directory.
+
+Install `ijson` for large files. The teacher additionally needs Pillow, PyTorch, Transformers with
+D-FINE and RT-DETRv2 support, huggingface_hub and safetensors. The runner verifies the Hub card's
+`apache-2.0` license field and pins processor and weights to the same resolved commit. See
+[D-FINE-X](https://huggingface.co/ustc-community/dfine-xlarge-obj2coco) and
+[RT-DETRv2 R101](https://huggingface.co/PekingU/rtdetr_v2_r101vd). Use `--revision` to repeat a
+specific run. Check dataset and third-party prediction rights separately.
+
+```bash
+# The image root contains the relative paths in the source annotations, including patch folders.
+source_args=(--annotations raw/zhiyuan_objv2_train.json --images-root o365/images/train
+  --val-ann coco/annotations/instances_val2017.json --dev-ann splits/dev1024.json
+  --exclude-holdouts)
+python bench/distill/super_teacher_tta.py "${source_args[@]}" \
+  --model ustc-community/dfine-xlarge-obj2coco --sizes 800 --output dfine.jsonl
+python bench/distill/super_teacher_tta.py "${source_args[@]}" \
+  --model PekingU/rtdetr_v2_r101vd --sizes 640 800 --output rtdetr.jsonl
+python bench/distill/map_obj365_coco.py "${source_args[@]}" \
+  --predictions dfine.jsonl rtdetr.jsonl --min-models 2 \
+  --min-score 0.15 --pseudo-ignore-below 0.30 --output o365/annotations/instances_train.json
+```
+
+- Both holdouts are mandatory COCO manifests with unique IDs and filenames, 5,000 validation
+  images and 1,024 development images. Supply the actual trusted manifests. The scripts check
+  completeness by count and uniqueness. They cannot authenticate a replacement manifest.
+  Any source ID collision, even across datasets, numeric stem, case-insensitive stem or holdout
+  directory match aborts by default. `--exclude-holdouts` drops those images in both stages and
+  reports the count. Malformed manifests and unexpected prediction images always abort.
+- For renamed copies add `--dedup sha256 --val-root coco/val2017 --dev-root splits/dev1024`
+  to both stages. Every listed holdout must be readable. `--dedup dhash` also checks perceptual
+  similarity with Pillow (64-bit difference hash, Hamming distance at most four). This heuristic
+  can miss edits and flag visually similar images. Without these options only metadata is compared.
+- Each scale runs the original and horizontal flip unless you pass `--no-hflip`. The runner
+  converts boxes to original pixel coordinates and fuses views within a teacher. Each model
+  contributes one JSONL record per eligible image, including empty predictions. To add a FOLO
+  teacher, supply a corresponding `folo predict --json` stream with the same unique basenames,
+  dimensions and dense COCO class order. The mapper uses WBF with `box_and_model_avg` for
+  multiple inputs. It indexes the join on disk beside the output, so allow space for the inputs.
+- The [mapping table](map_obj365_coco.py) matches category names against the
+  [Objects365 v1 and v2 inventories](https://github.com/open-mmlab/mmdetection/blob/main/mmdet/datasets/objects365.py).
+  It maps exact names and listed aliases or subtypes to sparse COCO category IDs. Broader labels
+  such as `Stuffed Toy` and `Traffic Sign` are left unmapped. Non-crowd human boxes receive
+  `score=1.0` and own their entire class on that image. Teachers fill only missing classes.
+  The mapper retains scores from 0.15 through 1.0 and drops images with no active supervision.
+  Train with `--set loss.pseudo_weight_gamma=1 --set loss.pseudo_ignore_below=0.30` to weight
+  positives by their scores and mask uncertain boxes below 0.30. Match the export threshold.
+
+Run the offline tests with `python -m unittest discover -s bench/distill`.
+
 ## Multi-model WBF pseudo-labeling
 
 To generate high-precision pseudo-labels for COCO `unlabeled2017` from multiple teacher checkpoints (for example `folo2-x`, `folo2-l`, and `folo2-s`), you can use either the **native JSONL pipeline** (no COCO test-split wrapper required) or the **COCO `folo val --save-json` pipeline**.

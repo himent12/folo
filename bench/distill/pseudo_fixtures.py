@@ -55,6 +55,36 @@ def teacher_detections() -> dict[str, list[dict[str, object]]]:
     }
 
 
+class TeacherCase(TempDirCase):
+    """Synthetic source and miniature inventories, without network or model dependencies."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch
+        import teacher_data
+        self.assertEqual((teacher_data.VAL_COUNT, teacher_data.DEV_COUNT), (5000, 1024))
+        sizes = patch.multiple(teacher_data, VAL_COUNT=3, DEV_COUNT=2)
+        sizes.start()
+        self.addCleanup(sizes.stop)
+        self.val, self.dev = self.root / "val.json", self.root / "dev.json"
+        for path, start, count in [(self.val, 10000, 3), (self.dev, 20000, 2)]:
+            _write_json(path, {"images": [{"id": i, "file_name": f"hold{i}.jpg"}
+                                          for i in range(start, start + count)]})
+        self.im = dict(id=42, file_name="patch1/obj42.jpg", width=100, height=60)
+        self.source = _write_dummy_jpg(self.root / self.im["file_name"])
+        self.ann = _write_json(self.root / "source.json", {
+            "images": [self.im], "categories": [{"id": 38, "name": "Moniter/TV"}],
+            "annotations": [{"image_id": 42, "category_id": 38, "bbox": [1, 2, 20, 15]}]})
+        self.out = self.root / "out.json"
+        self.argv = ["--val-ann", str(self.val), "--dev-ann", str(self.dev), "--output", str(self.out),
+                     "--annotations", str(self.ann), "--images-root", str(self.root)]
+
+    def invoke(self, module, *extra):
+        with contextlib.redirect_stdout(io.StringIO()):
+            module.main([*self.argv, *map(str, extra)])
+        return json.loads(self.out.read_text(encoding="utf-8"))
+
+
 class DatasetCase(TempDirCase):
     prefix = "folo-pseudo-"
 
