@@ -477,8 +477,11 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   across consecutive `plan_from_state` / `plan_from_context_frames` calls (`plan_from_state` carries
   recurrent spatial memory forward, while `plan_from_context_frames` initializes memory to zero).
   On native GPUs the built-in backbones [batch score readbacks](#batched-planner-score-readbacks)
-  when using model rewards. Custom scorers still receive each transition immediately, with its
-  post-step context and raw latents.
+  when using model rewards. Shared handles forward the wrapped model's
+  `WorldModel::supports_deferred_scoring` flag. This defaults to false for custom models, even
+  if they delegate `native_sampler`. Opt in only if subsequent forwards leave both score tensors
+  intact and can safely run ahead of validation. Custom scorers still receive each transition
+  immediately, with its post-step context and raw latents.
   `WorldPlanner` compiles cleanly to `wasm32-unknown-unknown` and executes synchronously on native
   CPU/GPU and `wasm32` CPU tensors; on browser WebGPU (`wasm32` + GPU tensors), blocking GPU→CPU readbacks
   of `reward_tensor`/`done_logits` are unsupported, so browser WebGPU callers should drive
@@ -1376,14 +1379,27 @@ The CPU decodes scores in transition order, keeping separate F64 probabilities f
 and survival. A bad prediction can be detected after later steps have run, but an error
 restores the previous rollout state and leaves the warm start unchanged.
 
-Run `cargo bench -p folo-world --bench planner` for decision latency, waits, submissions
-and replays. The counts cover all timed decisions. The following paired measurements used
+Run `FOLO_GPU_BACKEND=vulkan cargo bench -p folo-world --bench planner` for decision latency,
+waits, submissions and replays. The counts cover all ten timed decisions. The standard
+benchmark runs one revision at a time. The following paired measurements used
 the benchmark's Nano models with four discrete actions, H=4, B=16, one Euler step, shared
 noise and seed 42. Pixel inputs were 64×64 and the 256×256 latent model ran at 32×32×8.
 Each revision ran two warmup decisions, then eight alternating rounds of five decisions
 on a Windows RTX 4080 SUPER (Vulkan). Values are medians of round means in ms per decision.
 The local harness linked both versions of `folo-world` (Rust 1.100.0, opt-level 3) into
-one process with the same cached debug dependencies. These timings apply to that build.
+one process with the same cached debug dependencies. These timings measure seeded
+`plan_from_state` calls in that build, excluding checkpoint loading, context encoding,
+CLI overhead and execution of the chosen action.
+
+To repeat the paired comparison, initialize both planners as in
+[`benches/planner.rs`](../crates/folo-world/benches/planner.rs). Use seed 42 for the model,
+engine and planner, seed 11 for the VAE and seed 7 for the initial Gaussian context
+(standard deviation 0.5). Keep each planner's warm start across rounds and plan from the
+same root on every call. Alternate which version goes first. Synchronize before each timed
+round and compare decisions and state outside the timer. For the extra continuous cases
+below, use two action dimensions bounded by [−1, 1] and replace parameters matching `out_conv.`,
+`film.proj.` or `fuse_out.` in parameter order with zero-mean Gaussian samples
+(standard deviation 0.01, one RNG seeded with 19) before converting the model precision.
 
 | Planner | Input | Precision | Before (`debe1cd0e`) | Batched | Faster rounds |
 |---|---|---|---:|---:|---:|

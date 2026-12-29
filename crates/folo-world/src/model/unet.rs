@@ -288,6 +288,10 @@ impl WorldModel for FlowWorldModel {
     fn native_sampler(&self) -> Option<super::NativeSampler<'_>> {
         Some(super::NativeSampler::Unet(self))
     }
+
+    fn supports_deferred_scoring(&self) -> bool {
+        true
+    }
 }
 
 impl FlowWorldModel {

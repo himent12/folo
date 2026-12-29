@@ -554,14 +554,12 @@ impl<'a, 's> RolloutScores<'a, 's> {
         acc: TrajectoryAccumulator,
         scorer: Option<&'a mut (dyn BranchScorer + 's)>,
     ) -> Self {
-        // Only the native backbones guarantee independent head storage across forwards.
-        // External models and callbacks may reuse tensors or observe intermediate failures.
         let device = engine.state().context.device();
         let gpu = if !cfg!(target_arch = "wasm32")
             && scorer.is_none()
             && device.is_gpu()
+            && engine.model().supports_deferred_scoring()
             && engine.model().config().predict_reward_done
-            && folo_core::with_no_grad(|| engine.model().native_sampler().is_some())
         {
             folo_gpu::context_for(device)
         } else {
@@ -723,6 +721,93 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        FlowWorldModel, NativeSampler, OdeSolver, SampleConfig, VelocityOutput, WorldActionConfig,
+        WorldModelConfig, WorldScale,
+    };
+    use folo_core::rng::Rng;
+    use folo_nn::Module;
+
+    crate::define_shared_world_model!(Shared);
+
+    // Delegating the ODE sampler says nothing about storage in a single Euler forward.
+    struct ReusedReward {
+        inner: FlowWorldModel,
+        scratch: Tensor,
+    }
+
+    impl Module for ReusedReward {
+        fn visit_children(&self, visit: &mut dyn FnMut(&str, &dyn Module)) {
+            visit("inner", &self.inner);
+        }
+    }
+
+    impl WorldModel for ReusedReward {
+        fn config(&self) -> &WorldModelConfig {
+            self.inner.config()
+        }
+
+        fn native_sampler(&self) -> Option<NativeSampler<'_>> {
+            self.inner.native_sampler()
+        }
+
+        fn predict_velocity(
+            &self,
+            x: &Tensor,
+            context: &Tensor,
+            t: &Tensor,
+            tau: &Tensor,
+            action: &Tensor,
+        ) -> Result<VelocityOutput> {
+            let mut out = self.inner.predict_velocity(x, context, t, tau, action)?;
+            self.scratch.copy_from(out.reward.as_ref().unwrap())?;
+            out.reward = Some(self.scratch.clone());
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn shared_models_preserve_score_storage_contract() -> Result<()> {
+        fn run(model: impl WorldModel, deferred: bool) -> Result<(Vec<f64>, Vec<f64>)> {
+            assert!(model.native_sampler().is_some());
+            assert_eq!(model.supports_deferred_scoring(), deferred);
+            let gpu = model.device().is_gpu();
+            let mut engine = BatchedRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 2, 42)?;
+            // Exercise the actual wrapper on every forward, even after plan warmup.
+            engine.set_plans_enabled(false);
+            let acc = TrajectoryAccumulator::new(2, 0.9, 0.25, true);
+            let mut scores = RolloutScores::new(&engine, acc, None);
+            let mut imagined = 0;
+            for h in 0..=SCORE_BATCH {
+                let actions = [Action::Discrete((h % 2) as u32), Action::Discrete(1)];
+                scores.rollout_repeat_steps(&mut engine, &actions, h, 1, &mut imagined)?;
+                let expected = if deferred && gpu { (h + 1) % SCORE_BATCH } else { 0 };
+                assert_eq!(scores.pending.len(), expected);
+            }
+            scores.finish()
+        }
+
+        let dev = folo_gpu::GpuContext::shared()
+            .ok()
+            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+            .and_then(|_| folo_gpu::init().ok())
+            .unwrap_or(Device::Cpu);
+        let make = || -> Result<FlowWorldModel> {
+            let cfg = WorldModelConfig::new(
+                WorldScale::TinyTest,
+                [8, 8],
+                1,
+                WorldActionConfig::Discrete { num_actions: 2 },
+            )
+            .with_reward_done(true);
+            let mut model = FlowWorldModel::new(cfg, &mut Rng::seed(9))?;
+            model.to_device(dev)?;
+            Ok(model)
+        };
+        let buffered = ReusedReward { inner: make()?, scratch: Tensor::zeros_with([2, 1], DType::F32, dev)? };
+        assert_eq!(run(Shared::new(make()?), true)?, run(Shared::new(buffered), false)?);
+        Ok(())
+    }
 
     // Exercise the same narrowing, conversion and ordered decode on CPU-only CI.
     #[test]

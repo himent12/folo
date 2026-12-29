@@ -265,6 +265,10 @@ impl WorldModel for DiTWorldModel {
     fn native_sampler(&self) -> Option<super::NativeSampler<'_>> {
         Some(super::NativeSampler::Dit(self))
     }
+
+    fn supports_deferred_scoring(&self) -> bool {
+        true
+    }
 }
 
 impl DiTWorldModel {
