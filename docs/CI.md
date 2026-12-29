@@ -73,12 +73,14 @@ bare `cargo test` there builds only the app.
   manual acceptance run (docs/MODEL.md §10.4, the overfit test), not for slow ones.
 - **The dev profile** (root `Cargo.toml`) defaults to `opt-level = 3` for runtime dependencies and the six crates
   that tests use to train and predict (folo-core, folo-nn, folo-data, folo-vision, folo-world and folo-omni).
-  The other workspace crates use level 1 for faster rebuilds. Cargo applies each named override to the
-  crate's own build script too. Moving level 3 to `[profile.dev.package."*"]` would also optimise third-party
+  Add new non-engine crates to `[profile.dev.package]` at level 1 for faster rebuilds. Each named override
+  also applies to the crate's own build script. Setting `CARGO_PROFILE_DEV_OPT_LEVEL=0` locally lowers the
+  default for the engine and runtime dependencies and can slow training tests. Named overrides still win.
+  A level 3 wildcard (`[profile.dev.package."*"]`) would override Cargo's cheaper settings for third-party
   build scripts, procedural macros and their dependencies, adding work even to a clean `cargo clippy`.
-  To check a profile change, run `cargo clippy -p folo-core --lib --timings -vv` with
-  an empty target directory. The `rustc` commands for `syn` and `thiserror-impl` should use the default level 0
-  and the command for `folo-core` should include `-C opt-level=3`.
+  To check a profile change with default settings, run `cargo clippy -p folo-core -p folo-api --lib --timings -vv`
+  with an empty target directory. Check the compiler commands for level 0 on `syn` and `thiserror-impl`
+  (no `-C opt-level` flag), `-C opt-level=1` on `folo-api` and `-C opt-level=3` on `folo-core` and `rayon`.
   Local builds keep line tables for backtraces, reducing the debug info each test binary needs to link.
   FOLO Desktop's dev profile (`apps/desktop/Cargo.toml`) keeps `opt-level = 1` with `debug = "line-tables-only"` for its workspace
   crates and builds its dependencies at `opt-level = 2`. On Windows, every build links with rust-lld, which ships with the toolchain (`linker` in
