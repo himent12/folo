@@ -102,6 +102,14 @@ pub struct FoloV2Config {
     /// `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`, omitted on serde).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vit_backbone: Option<String>,
+    /// Top-K candidate count for the opt-in `SparseQueryRefiner` (`0` = disabled, valid `0` or `16..=512`;
+    /// omitted on serde when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sparse_refine_k: usize,
+    /// Number of geometry-biased self-attention + FFN decoder layers in `SparseQueryRefiner` (`0..=4`;
+    /// omitted on serde when `0`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sparse_refine_layers: usize,
     /// BatchNorm epsilon (default `1e-3`).
     pub bn_eps: f64,
     /// BatchNorm momentum (default `0.03`).
@@ -139,6 +147,8 @@ impl FoloV2Config {
             aifi_layers: 0,
             fdr_cls_ctx: false,
             vit_backbone: None,
+            sparse_refine_k: 0,
+            sparse_refine_layers: 0,
             bn_eps: BN_EPS,
             bn_momentum: BN_MOMENTUM,
         };
@@ -182,6 +192,10 @@ impl FoloV2Config {
         pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
         /// Select an opt-in ViT + STA hybrid backbone (`Some("dinov2_s" | "dinov2_s_reg4" | "vit_t")`, or `None` for CNN).
         pub fn with_vit_backbone(vit_backbone: Option<String>);
+        /// Set the top-K candidate count for `SparseQueryRefiner` (`0` disables, else `16..=512`).
+        pub fn with_sparse_refine_k(sparse_refine_k: usize);
+        /// Set the geometry-biased decoder layer count for `SparseQueryRefiner` (`0..=4`).
+        pub fn with_sparse_refine_layers(sparse_refine_layers: usize);
     }
 
     /// Whether the config builds the dual `o2m + o2o` head.
@@ -219,6 +233,8 @@ impl FoloV2Config {
         mc.aifi_layers = (self.aifi_layers > 0).then_some(self.aifi_layers as u32);
         mc.fdr_cls_ctx = self.fdr_cls_ctx.then_some(true);
         mc.vit_backbone = self.vit_backbone.clone();
+        mc.sparse_refine_k = (self.sparse_refine_k > 0).then_some(self.sparse_refine_k as u32);
+        mc.sparse_refine_layers = (self.sparse_refine_layers > 0).then_some(self.sparse_refine_layers as u32);
         mc.validate()?;
         Ok(mc)
     }
@@ -261,6 +277,8 @@ impl FoloV2Config {
             aifi_layers: mc.aifi_layers.unwrap_or(0) as usize,
             fdr_cls_ctx: mc.fdr_cls_ctx.unwrap_or(false),
             vit_backbone: mc.vit_backbone.clone(),
+            sparse_refine_k: mc.sparse_refine_k.unwrap_or(0) as usize,
+            sparse_refine_layers: mc.sparse_refine_layers.unwrap_or(0) as usize,
             bn_eps: mc.bn_eps,
             bn_momentum: mc.bn_momentum,
         };
@@ -293,6 +311,21 @@ impl FoloV2Config {
         check!(self.dfl_margin <= 4, "dfl_margin must be in 0..=4, got {}", self.dfl_margin);
         check!(self.fdr_loops <= 8, "fdr_loops must be in 0..=8, got {}", self.fdr_loops);
         check!(self.aifi_layers <= 4, "aifi_layers must be in 0..=4, got {}", self.aifi_layers);
+        check!(
+            self.sparse_refine_k == 0 || (16..=512).contains(&self.sparse_refine_k),
+            "sparse_refine_k must be 0 or in 16..=512, got {}",
+            self.sparse_refine_k
+        );
+        check!(
+            self.sparse_refine_layers <= 4,
+            "sparse_refine_layers must be in 0..=4, got {}",
+            self.sparse_refine_layers
+        );
+        check!(
+            !(self.sparse_refine_k == 0 && self.sparse_refine_layers > 0),
+            "sparse_refine_layers ({}) requires sparse_refine_k in 16..=512",
+            self.sparse_refine_layers
+        );
         check!(
             !(self.is_legacy_spec() && self.wide_p5),
             "wide_p5 requires spec {FOLO2_SPEC} (not supported on legacy spec {FOLO2_SPEC_LEGACY})"

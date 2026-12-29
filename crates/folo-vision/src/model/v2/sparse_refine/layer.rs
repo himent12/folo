@@ -1,0 +1,192 @@
+//! Geometry-biased multi-head self-attention + 2× SiLU FFN decoder layer for [`super::SparseQueryRefiner`].
+
+use folo_core::Tensor;
+use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
+
+use super::super::{cast_if_no_autocast, to_f32};
+use crate::model::blocks::{Fuse, Init};
+use crate::model::init::LayerInit;
+
+/// Hidden width of the 2-layer pairwise geometric relation bias MLP (`5 → GEO_HIDDEN → heads`).
+pub(super) const GEO_HIDDEN: usize = 16;
+
+/// Maximum rows per GEMM chunk for the `[B·K·K, 5] → [B·K·K, heads]` geometric bias MLP.
+///
+/// Multiple of 16 (`4095 * 16 = 65,520 <= 65,535`) so even `B = 32, K = 512` (`8,388,608` pairs)
+/// never exceeds wgpu's 65,535 workgroup-per-dimension dispatch cap.
+pub(super) const GEO_MLP_MAX_ROWS: usize = 65_520;
+
+/// Apply `LayerNorm` strictly in `F32` (casting 1-D weight/bias from `F16` when needed).
+pub(super) fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
+    let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
+    let b = norm.bias.as_ref().map(|t| to_f32(t.clone())).transpose()?;
+    Ok(x.layer_norm(w.as_ref(), b.as_ref(), norm.epsilon() as f32)?)
+}
+
+/// Apply a `Linear` layer with active-precision/weight-dtype casting and return `F32`.
+pub(super) fn lin_f32(layer: &Linear, inp: &Tensor) -> Result<Tensor> {
+    let y = layer.forward(&cast_if_no_autocast(inp, layer.weight.dtype())?)?;
+    Ok(to_f32(y)?)
+}
+
+/// One Geometry-Biased Query Self-Attention + 2× SiLU FFN decoder layer with zero-init LayerScale.
+///
+/// Tensor / child names: `norm1`, `qkv`, `proj`, `geo1`, `geo2`, `gamma1`, `norm2`, `ffn1`, `ffn2`, `gamma2`.
+pub struct SparseRefineLayer {
+    /// Pre-attention `LayerNorm(d_q)`.
+    pub norm1: LayerNorm,
+    /// `Linear(d_q → 3·d_q, bias=true)` producing `[Q, K, V]`.
+    pub qkv: Linear,
+    /// `Linear(d_q → d_q, bias=true)` attention output projection.
+    pub proj: Linear,
+    /// Pairwise geometric relation bias MLP layer 1: `Linear(5 → geo_hidden, bias=true)`.
+    pub geo1: Linear,
+    /// Pairwise geometric relation bias MLP layer 2: `Linear(geo_hidden → heads, bias=false)`
+    /// (bias-free because attention softmax over keys is shift-invariant per head).
+    pub geo2: Linear,
+    /// Zero-initialized 1-D LayerScale `[d_q]` on the attention residual (`StandardGroups::bn`, no WD/Muon).
+    pub gamma1: Tensor,
+    /// Pre-FFN `LayerNorm(d_q)`.
+    pub norm2: LayerNorm,
+    /// `Linear(d_q → 2·d_q, bias=true)` FFN expansion (followed by `SiLU`).
+    pub ffn1: Linear,
+    /// `Linear(2·d_q → d_q, bias=true)` FFN contraction.
+    pub ffn2: Linear,
+    /// Zero-initialized 1-D LayerScale `[d_q]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).
+    pub gamma2: Tensor,
+    /// Query hidden dimension `d_q` (multiple of `heads`).
+    pub d_q: usize,
+    /// Number of attention heads (`d_q % heads == 0`).
+    pub heads: usize,
+    /// Hidden width of the pairwise geometric relation bias MLP (`5 → geo_hidden → heads`).
+    pub geo_hidden: usize,
+}
+
+impl SparseRefineLayer {
+    /// Construct a `SparseRefineLayer(d_q, heads)` with zero-initialized LayerScale `gamma1`/`gamma2`.
+    pub fn new(d_q: usize, heads: usize, init_ctx: &mut Init) -> Result<Self> {
+        Self::build(d_q, heads, &mut init_ctx.layers())
+    }
+
+    pub(super) fn build(d_q: usize, heads: usize, init_ctx: &mut LayerInit) -> Result<Self> {
+        if d_q == 0 || heads == 0 || !d_q.is_multiple_of(heads) {
+            return Err(Error::Invalid(format!(
+                "SparseRefineLayer: d_q ({d_q}) must be positive and divisible by heads ({heads})"
+            )));
+        }
+        Ok(Self {
+            norm1: LayerNorm::new(d_q)?,
+            qkv: init_ctx.linear(d_q, 3 * d_q),
+            proj: init_ctx.linear(d_q, d_q),
+            geo1: init_ctx.linear(5, GEO_HIDDEN),
+            geo2: init_ctx.linear_no_bias(GEO_HIDDEN, heads),
+            gamma1: Tensor::zeros([d_q]).requires_grad_(),
+            norm2: LayerNorm::new(d_q)?,
+            ffn1: init_ctx.linear(d_q, 2 * d_q),
+            ffn2: init_ctx.linear(2 * d_q, d_q),
+            gamma2: Tensor::zeros([d_q]).requires_grad_(),
+            d_q,
+            heads,
+            geo_hidden: GEO_HIDDEN,
+        })
+    }
+
+    /// Per-head dimension (`d_q / heads`).
+    pub fn head_dim(&self) -> usize {
+        self.d_q / self.heads
+    }
+
+    /// Project pairwise geometric features `[B, K, K, 5]` into additive per-head attention bias
+    /// `[B, heads, K, K]` in `F32`, chunking rows into slices of at most `max_rows` to stay below
+    /// wgpu's 65,535 workgroup-per-dimension limit at large `(B, K)`.
+    pub(super) fn project_geo_bias_with_chunk(&self, geo_rel: &Tensor, max_rows: usize) -> Result<Tensor> {
+        let (b, k, k2, _) = geo_rel.dims4()?;
+        let total_rows = b * k * k2;
+        let max_rows = max_rows.max(1);
+        let geo_flat = geo_rel.reshape([total_rows, 5])?;
+        let out_flat = if total_rows <= max_rows {
+            let geo_h = lin_f32(&self.geo1, &geo_flat)?.silu()?;
+            lin_f32(&self.geo2, &geo_h)?
+        } else {
+            let mut parts = Vec::with_capacity(total_rows.div_ceil(max_rows));
+            let mut start = 0;
+            while start < total_rows {
+                let len = max_rows.min(total_rows - start);
+                let chunk = geo_flat.narrow(0, start, len)?.contiguous()?;
+                let geo_h = lin_f32(&self.geo1, &chunk)?.silu()?;
+                parts.push(lin_f32(&self.geo2, &geo_h)?);
+                start += len;
+            }
+            Tensor::cat(&parts, 0)?
+        };
+        Ok(out_flat.reshape([b, k, k2, self.heads])?.transpose(2, 3)?.transpose(1, 2)?)
+    }
+
+    /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, K, d_q]` and `geo_rel: [B, K, K, 5]`
+    /// (both `F32`), returning `[B, K, d_q]` in `F32`.
+    pub fn forward_with_geo(&self, x: &Tensor, geo_rel: &Tensor) -> Result<Tensor> {
+        let (b, k, d_q) = x.dims3()?;
+        if d_q != self.d_q {
+            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
+        }
+        let hd = self.head_dim();
+        let scale = (hd as f64).powf(-0.5) as f32;
+
+        // Pre-LN 1 + QKV projection.
+        let h1 = layer_norm_f32(&self.norm1, x)?;
+        let qkv = lin_f32(&self.qkv, &h1)?;
+
+        // Pairwise geometric attention bias: [B, K, K, 5] -> [B, heads, K, K] in F32 (chunked for wgpu).
+        let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?;
+
+        // Multi-head attention with additive geometric bias strictly in F32.
+        let attn_out = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+            let head_view = |off: usize| -> folo_core::Result<Tensor> {
+                qkv.narrow(2, off, d_q)?.reshape([b, k, self.heads, hd])?.transpose(1, 2)
+            };
+            let q = head_view(0)?;
+            let k_t = head_view(d_q)?.transpose(2, 3)?;
+            let v = head_view(2 * d_q)?;
+            let scores = q.matmul(&k_t)?.mul_scalar(scale)?.add(&geo_bias)?;
+            let probs = scores.softmax(3)?;
+            probs.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape([b, k, d_q])
+        })?;
+        let attn_proj = lin_f32(&self.proj, &attn_out)?;
+        let t1 = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+            x.add(&attn_proj.mul(&to_f32(self.gamma1.clone())?.reshape([1, 1, d_q])?)?)
+        })?;
+
+        // Pre-LN 2 + 2× SiLU FFN + F32 LayerScale residual.
+        let h2 = layer_norm_f32(&self.norm2, &t1)?;
+        let f1 = lin_f32(&self.ffn1, &h2)?.silu()?;
+        let f2 = lin_f32(&self.ffn2, &f1)?;
+        let t2 = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+            t1.add(&f2.mul(&to_f32(self.gamma2.clone())?.reshape([1, 1, d_q])?)?)
+        })?;
+        Ok(t2)
+    }
+}
+
+impl Module for SparseRefineLayer {
+    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+        f("gamma1", &self.gamma1, TensorKind::Parameter);
+        f("gamma2", &self.gamma2, TensorKind::Parameter);
+    }
+
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("norm1", &self.norm1);
+        f("qkv", &self.qkv);
+        f("proj", &self.proj);
+        f("geo1", &self.geo1);
+        f("geo2", &self.geo2);
+        f("norm2", &self.norm2);
+        f("ffn1", &self.ffn1);
+        f("ffn2", &self.ffn2);
+    }
+}
+
+impl Fuse for SparseRefineLayer {
+    fn fuse_(&mut self) -> Result<()> {
+        Ok(())
+    }
+}

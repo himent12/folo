@@ -160,6 +160,8 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
             area_attn: true,
             aifi_layers: 2,
             fdr_cls_ctx: true,
+            sparse_refine_k: 0,
+            sparse_refine_layers: 0,
         }
     );
     assert!(!checkpoint_profile_for_model(&fmodel, &fmeta.arch_name).has_iou_head);

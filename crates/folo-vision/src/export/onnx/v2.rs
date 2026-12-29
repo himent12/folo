@@ -72,6 +72,12 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
     if let Some(vit) = &cfg.vit_backbone {
         m.insert("folo.v2.vit_backbone".into(), vit.clone());
     }
+    if cfg.sparse_refine_k > 0 {
+        m.insert("folo.v2.sparse_refine_k".into(), cfg.sparse_refine_k.to_string());
+    }
+    if cfg.sparse_refine_layers > 0 {
+        m.insert("folo.v2.sparse_refine_layers".into(), cfg.sparse_refine_layers.to_string());
+    }
 }
 
 impl Graph {
@@ -458,6 +464,12 @@ impl Graph {
         are_outputs: bool,
     ) -> Result<HeadNames> {
         let h = &m.head;
+        if h.sparse.is_some() {
+            return Err(Error::Unsupported(
+                "ONNX export: SparseQueryRefiner (sparse_refine_k > 0) is not yet supported in ONNX opset 17"
+                    .into(),
+            ));
+        }
         let ((r4, nc), e2e) =
             (((4 * h.reg_max) as i64, h.num_classes as i64), m.head_mode() == HeadMode::O2o);
         let fdr_inits = h.fdr.as_ref().map(|f| self.prepare_fdr_inits(f, e2e)).transpose()?;

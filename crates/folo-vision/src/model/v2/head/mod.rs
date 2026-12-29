@@ -19,6 +19,7 @@ use crate::model::init::LayerInit;
 
 use super::config::MAL_CLS_BIAS_PRIOR;
 use super::fdr::LoopedFdrHead;
+use super::sparse_refine::{SparseQueryRefiner, default_sparse_heads};
 
 pub use branches::{BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, O2oClsLevel, PeakSuppress};
 
@@ -46,6 +47,8 @@ pub struct LazyAlignHead {
     pub mal_bias_prior: bool,
     /// Optional weight-shared Looped Fine-Grained Distribution Refinement adapter (`head.fdr.*`).
     pub fdr: Option<LoopedFdrHead>,
+    /// Optional Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Query Refiner (`head.sparse.*`).
+    pub sparse: Option<SparseQueryRefiner>,
 }
 
 /// Combined raw outputs returned by [`LazyAlignHead::forward_with_cross_features_and_aux`].
@@ -112,6 +115,7 @@ impl LazyAlignHead {
             o2o_detach: true,
             mal_bias_prior,
             fdr: None,
+            sparse: None,
         };
         head.reset_priors()?;
         Ok(head)
@@ -144,6 +148,52 @@ impl LazyAlignHead {
                 fdr_cls_ctx,
                 init_ctx,
             )?);
+        }
+        Ok(self)
+    }
+
+    /// Attach a [`SparseQueryRefiner`] (`head.sparse.*`) when `k > 0` (`k == 0` is a no-op).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_sparse(
+        self,
+        in_channels: [usize; 3],
+        strides: [u32; 3],
+        k: usize,
+        layers: usize,
+        d_q: usize,
+        dfl_margin: u32,
+        init_ctx: &mut Init,
+    ) -> Result<Self> {
+        self.build_sparse(in_channels, strides, k, layers, d_q, dfl_margin, &mut init_ctx.layers())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_sparse(
+        mut self,
+        in_channels: [usize; 3],
+        strides: [u32; 3],
+        k: usize,
+        layers: usize,
+        d_q: usize,
+        dfl_margin: u32,
+        init_ctx: &mut LayerInit,
+    ) -> Result<Self> {
+        if k > 0 {
+            self.sparse = Some(
+                SparseQueryRefiner::build(
+                    in_channels,
+                    strides,
+                    k,
+                    layers,
+                    d_q,
+                    default_sparse_heads(d_q),
+                    self.reg_max,
+                    self.num_classes,
+                    self.has_iou_head,
+                    init_ctx,
+                )?
+                .with_dfl_margin(dfl_margin),
+            );
         }
         Ok(self)
     }
@@ -510,8 +560,12 @@ impl LazyAlignHead {
             // Recompute `box_branch` + FDR when `shared_box` cannot be reused (none, `o2o_detach` under
             // autograd, or `fdr_cls_ctx`). Guard BN running stats if `shared_box` already ran on this batch.
             let train_shared = shared_box.is_some() && is_grad_enabled();
-            let (run_modes, with_iou, skip_bn) =
-                if train_shared { (None, false, true) } else { (modes, true, shared_box.is_some()) };
+            let need_sparse_o2o_iou = self.has_iou_head && self.sparse.is_some() && want_cls_ctx;
+            let (run_modes, with_iou, skip_bn) = if train_shared {
+                (None, need_sparse_o2o_iou, true)
+            } else {
+                (modes, true, shared_box.is_some())
+            };
             let box_outs = run_branches(run_modes, 3, |i| {
                 let _no_bn = skip_bn.then(folo_nn::no_bn_stats_update);
                 self.run_box_level(i, cls_feats[i], with_iou, cls_ctx_feats[i].as_ref())
@@ -538,6 +592,9 @@ impl Module for LazyAlignHead {
         }
         if let Some(fdr) = &self.fdr {
             f("fdr", fdr);
+        }
+        if let Some(sparse) = &self.sparse {
+            f("sparse", sparse);
         }
     }
 }

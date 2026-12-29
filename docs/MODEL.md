@@ -962,6 +962,8 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `v2_fdr_loops` | none | `folo2-*` only: optional `usize` (`0..=8`) override for `FoloV2Config.fdr_loops` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_aifi_layers` | none | `folo2-*` only: optional `usize` (`0..=4`) override for `FoloV2Config.aifi_layers` (§11.1; rejected on `folo-*`) |
 | `v2_vit_backbone` | none | `folo2-*` only: optional `"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"` override for `FoloV2Config.vit_backbone` (§11.7; rejected on `folo-*` and incompatible with `spec < 3` or CNN-backbone-only `v2_wide_p5` / `v2_spatial_pe` / `v2_area_attn` / `v2_aifi_layers`) |
+| `v2_sparse_refine_k` | none | `folo2-*` only: optional `usize` (`0` or `16..=512`, e.g. `300`) override for `FoloV2Config.sparse_refine_k` (§11.1, §11.4; rejected on `folo-*`) |
+| `v2_sparse_refine_layers` | none | `folo2-*` only: optional `usize` (`0..=4`, e.g. `2`) override for `FoloV2Config.sparse_refine_layers` (§11.1, §11.4; rejected on `folo-*`) |
 | `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
 | `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
 | `transfer_match_classes` | false | when starting from `--weights`, partially copy classification output rows whose class names match between the source checkpoint and target dataset (keeping fresh init on unmatched classes) |
@@ -2203,7 +2205,8 @@ FOLO v2-Iso (`crates/folo-vision/src/model/v2/`) is a clean-sheet, hardware-co-d
 standard CPU/GPU autograd primitives and ONNX opset-17-expressible ops. `FoloV2Model::forward` returns
 `HeadOutputV2 { box_raw, cls_raw, iou_raw, aux_box_raw, mode, o2o, anchors, reg_max, num_classes }`, which converts into v1's
 `HeadOutput` via `HeadOutputV2::into_head_output()`. `folo2-*` models are first-class across `Trainer`, `Predictor`,
-`folo val`, CPU int8 (`model::quant`), ONNX opset-17 export (`export::onnx::export_v2`), and `folo-wasm`. Newly
+`folo val`, CPU int8 (`model::quant`), ONNX opset-17 export (`export::onnx::export_v2`, covering dense/FDR configs
+without sparse query refinement), and `folo-wasm`. Newly
 built models write `family: "folo2", spec: 3` (pre-compaction `spec: 2` files remain loadable and resumable).
 
 ### 11.1 Scaling and `FoloV2Config`
@@ -2220,8 +2223,9 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 `head = O2m`, `iou_head = false`, `spd_stem = true`, `plus = false`, `fullpad = true`, `mal_bias_prior = false`,
 `fdr_loops = 0` (`0..=8`, omitted on serde when `0`), `mhc_neck = false` (omitted on serde when `false`),
 `wide_p5 = false`, `spatial_pe = false`, `area_attn = false`, `aifi_layers = 0` (`0..=4`), `fdr_cls_ctx = false`,
-`vit_backbone = None` (all six frontier extensions opt-in and omitted on serde when default so existing `spec: 2` and
-`spec: 3` `.folo` files stay bit-identical), `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1`
+`vit_backbone = None`, `sparse_refine_k = 0` (`0` or `16..=512`), `sparse_refine_layers = 0` (`0..=4`)
+(all frontier extensions opt-in and omitted on serde when default so existing `spec: 2` and `spec: 3` `.folo`
+files stay bit-identical), `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1`
 `WsQARepConv3x3` layer to `bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m`
 (`neck.out5`).
 
@@ -2396,6 +2400,24 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   across channels, preserving the input order of each dot product and the sum `(base + bias) + dot`. The transpose
   is discarded when the level releases its weight borrow. The scalar projection handles other bin counts and CPUs
   and recomputes any site with a NaN result.
+- **Opt-in `SparseQueryRefiner` (`head.sparse.*`, when `sparse_refine_k ∈ 16..=512`, `model/v2/sparse_refine/`):**
+  runs after the dense `LazyAlignHead` (and optional `LoopedFdrHead`) strictly on the top-`K` (`k_eff = min(K, A)`)
+  candidate proposals per image selected by `max_c cls_raw` (detached non-blocking indices on CPU and GPU). Scales the
+  query hidden width `d_q` proportionally (`64` on `n`, `96` on `s`, `128` on `m`, `192` on `l`/`x`; `heads = max(2,
+  d_q / 32)` so `head_dim = 32`, `d_s = d_q / 4`). Compresses `[P3, P4, P5]` via `1×1` convolutions (`proj_p3/p4/p5:
+  C_l → d_s`), differentiably DFL-decodes the top-`K` boxes `(x1, y1, x2, y2)`, bilinearly samples all 3 compressed
+  levels at **9 canonical box points** (4 corners, 4 edge midpoints, center), concatenates the `27·d_s` multi-scale
+  edge features with a 7-D box geometry embedding `[cx/W, cy/H, w/W, h/H, log(w/h), max_cls_logit, iou_logit]`,
+  and projects to `[B, K, d_q]`. Applies `sparse_refine_layers` (`0..=4`, e.g. `2`) `SparseRefineLayer` decoder blocks
+  with Pre-LN, multi-head self-attention with an explicit 2-layer MLP additive pairwise geometric bias over
+  `[log(|cx_i - cx_j|/w_i + eps), log(|cy_i - cy_j|/h_i + eps), log(w_j/w_i), log(h_j/h_i), IoU(b_i, b_j)]`,
+  `2×` SiLU FFN, and zero-initialized 1-D LayerScale `gamma1`/`gamma2`. Final `out_norm` feeds zero-initialized
+  residual output heads (`delta_box`, `delta_cls`, optional `delta_iou`) scattered back into `(box_raw, cls_raw,
+  iou_raw)` via `scatter_add`, guaranteeing exact step-0 identity, seamless reuse of the entire loss/decoder/SEBF/
+  DFL-Rank pipeline, and an automatic pre-refinement `aux_box_raw` entry during training for GO-LSD self-distillation
+  (disabling candidate-first lazy head evaluation while active; `folo export --format onnx` / `export_v2` currently
+  returns `Error::Unsupported` when `sparse_refine_k > 0`; `+111K` extra params on `folo2-n`, `+246K` on `s`,
+  `+935K` on `l` at `nc = 80, L = 2`).
 
 ### 11.5 Unified FOLO Training Recipe (`TrainConfig::for_arch`)
 

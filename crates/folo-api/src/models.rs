@@ -52,7 +52,7 @@ api_structs! {
         @opt pub source: Option<ModelSource> => "Where the model comes from: a run, a file under the server's models folder, or published weights downloaded with `folo weights pull` (their id is the published name, e.g. `folo-n`). Left out by older servers.",
         @opt pub about: Option<String> => "What published weights are (the line `folo weights list` prints); absent for other models.",
         @opt pub path: Option<String> => "The weights file on the server's machine (`/` separators): what `folo train --weights`, `val --model` and `export --model` take there. Left out by the mock server and older servers.",
-        @opt pub v2: Option<ModelV2Config> => "Structural FOLO v2 recipe from the file's `folo.config` (docs/MODEL.md §11): spec, depth tier, stem/head flags, and active frontier modules (`fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`). Present for `folo2-*` models; omitted for v1 models and older servers.",
+        @opt pub v2: Option<ModelV2Config> => "Structural FOLO v2 recipe from the file's `folo.config` (docs/MODEL.md §11): spec, depth tier, stem/head flags, and active frontier modules (`fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`, `sparse_refine_k`, `sparse_refine_layers`). Present for `folo2-*` models; omitted for v1 models and older servers.",
     }
     /// [`Model::v2`]: structural FOLO v2 recipe extracted from `folo.config` (docs/MODEL.md §11).
     [Copy, Eq] ModelV2Config {
@@ -64,6 +64,8 @@ api_structs! {
         @flag pub spatial_pe: bool => "Depthwise 5x5 spatial positional encoding inside HyperContext.", @flag pub area_attn: bool => "P4 Area Self-Attention (A2) with DWConv7x7 positional encoding.",
         #[serde(default, skip_serializing_if = "is_zero_u32")] pub aifi_layers: u32 => "P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0` when disabled).",
         @flag pub fdr_cls_ctx: bool => "Inject classification branch feature context into Looped-FDR refinement.",
+        #[serde(default, skip_serializing_if = "is_zero_u32")] pub sparse_refine_k: u32 => "Top-K proposal count for SparseQueryRefiner (`0` when disabled).",
+        #[serde(default, skip_serializing_if = "is_zero_u32")] pub sparse_refine_layers: u32 => "Geometry-biased decoder layers in SparseQueryRefiner (`0` when disabled).",
     }
     /// [`Model::trained_with`]: the few training settings a front end shows next to a model.
     [Copy, Eq] TrainedWith {
@@ -168,6 +170,8 @@ impl ModelV2Config {
             area_attn: false,
             aifi_layers: 0,
             fdr_cls_ctx: false,
+            sparse_refine_k: 0,
+            sparse_refine_layers: 0,
         }
     }
 }

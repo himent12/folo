@@ -267,6 +267,9 @@ impl FoloV2Model {
                 h.o2o_detach,
                 h.levels.len(),
                 h.fdr.as_ref().map(|f| (f.c_box, f.c_cls, f.reg_max, f.loops, f.iou_delta.is_some())),
+                h.sparse.as_ref().map(|sp| {
+                    (sp.k, sp.layers.len(), sp.d_q, sp.d_s, sp.heads, sp.dfl_margin, sp.delta_iou.is_some())
+                }),
                 h.o2o_cls.as_ref().map(Vec::len),
             ),
         )
@@ -277,6 +280,28 @@ impl FoloV2Model {
                 .chain([&fdr.cls_proj, &fdr.iou_delta].into_iter().flatten())
             {
                 hash_conv2d(&mut s, c);
+            }
+        }
+        if let Some(sp) = &h.sparse {
+            for c in [&sp.proj_p3, &sp.proj_p4, &sp.proj_p5] {
+                hash_conv2d(&mut s, c);
+            }
+            (sp.out_norm.epsilon().to_bits(), sp.out_norm.weight.is_some(), sp.out_norm.bias.is_some())
+                .hash(&mut s);
+            for blk in sp.layers.items() {
+                let (n1, n2) = (&blk.norm1, &blk.norm2);
+                (
+                    blk.d_q,
+                    blk.heads,
+                    blk.geo_hidden,
+                    n1.epsilon().to_bits(),
+                    n2.epsilon().to_bits(),
+                    n1.weight.is_some(),
+                    n1.bias.is_some(),
+                    n2.weight.is_some(),
+                    n2.bias.is_some(),
+                )
+                    .hash(&mut s);
             }
         }
         for lv in &h.levels {

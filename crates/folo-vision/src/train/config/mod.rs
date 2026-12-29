@@ -264,6 +264,12 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_vit_backbone: Option<String>,
+    /// FOLO v2 only: override `FoloV2Config::sparse_refine_k` (`0` or `16..=512`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_sparse_refine_k: Option<usize>,
+    /// FOLO v2 only: override `FoloV2Config::sparse_refine_layers` (`0..=4`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_sparse_refine_layers: Option<usize>,
     /// Loss gain for FOLO v2's opt-in `iou_head` localization-quality branch (default `1.0`).
     pub iou_loss_gain: f32,
     /// Loss weight for the opt-in training-only auxiliary backbone supervision head (`AuxBackboneHead` on
@@ -414,6 +420,8 @@ impl Default for TrainConfig {
             v2_aifi_layers: None,
             v2_fdr_cls_ctx: None,
             v2_vit_backbone: None,
+            v2_sparse_refine_k: None,
+            v2_sparse_refine_layers: None,
             iou_loss_gain: 1.0,
             aux_head_gain: 0.0,
             transfer_load_ema: false,
@@ -588,11 +596,21 @@ impl TrainConfig {
             ("dfl_margin", self.dfl_margin.map(|x| x as usize), 4),
             ("v2_fdr_loops", self.v2_fdr_loops, 8),
             ("v2_aifi_layers", self.v2_aifi_layers, 4),
+            ("v2_sparse_refine_layers", self.v2_sparse_refine_layers, 4),
         ] {
             if let Some(v) = v {
                 check!(v <= max, "{k} must be in 0..={max}, got {v}");
             }
         }
+        if let Some(k) = self.v2_sparse_refine_k {
+            check!(k == 0 || (16..=512).contains(&k), "v2_sparse_refine_k must be 0 or in 16..=512, got {k}");
+        }
+        check!(
+            !(self.v2_sparse_refine_layers.unwrap_or(0) > 0
+                && (self.v2_sparse_refine_k == Some(0)
+                    || (self.v2_sparse_refine_k.is_none() && !self.transfer))),
+            "v2_sparse_refine_layers requires v2_sparse_refine_k in 16..=512"
+        );
         for (k, v) in [
             ("nbs", self.nbs),
             ("restarts_cycles", self.restarts_cycles),
@@ -647,8 +665,10 @@ impl TrainConfig {
                 .all(Option::is_none)
                     && self.v2_fdr_loops.is_none()
                     && self.v2_aifi_layers.is_none()
-                    && self.v2_vit_backbone.is_none()),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_vit_backbone apply only to folo2-* models"
+                    && self.v2_vit_backbone.is_none()
+                    && self.v2_sparse_refine_k.is_none()
+                    && self.v2_sparse_refine_layers.is_none()),
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers apply only to folo2-* models"
         );
         if let Some(vit) = &self.v2_vit_backbone {
             check!(

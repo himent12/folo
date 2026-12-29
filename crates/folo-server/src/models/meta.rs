@@ -132,6 +132,8 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
         area_attn: m.config.area_attn.unwrap_or(false),
         aifi_layers: m.config.aifi_layers.unwrap_or(0),
         fdr_cls_ctx: m.config.fdr_cls_ctx.unwrap_or(false),
+        sparse_refine_k: m.config.sparse_refine_k.unwrap_or(0),
+        sparse_refine_layers: m.config.sparse_refine_layers.unwrap_or(0),
     });
     Ok(FileMeta {
         arch: Arch::parse(&format!("folo-{}", m.config.scale)).unwrap_or_default(),

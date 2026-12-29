@@ -100,6 +100,8 @@ fn assert_weights_clean_v2(
             area_attn: c.area_attn.unwrap_or(false),
             aifi_layers: c.aifi_layers.unwrap_or(0),
             fdr_cls_ctx: c.fdr_cls_ctx.unwrap_or(false),
+            sparse_refine_k: c.sparse_refine_k.unwrap_or(0),
+            sparse_refine_layers: c.sparse_refine_layers.unwrap_or(0),
         },
         expected_v2,
         "{}",

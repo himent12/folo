@@ -746,6 +746,56 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
             }
         }
     }
+    if cfg.sparse_refine_k > 0 {
+        let d_q = crate::model::v2::default_sparse_dim(&cfg.scale);
+        let d_s = d_q / 4;
+        let heads = crate::model::v2::default_sparse_heads(d_q);
+        let k = cfg.sparse_refine_k.min(h8 * h8 + h16 * h16 + h32 * h32) as u64;
+        let r4 = 4 * cfg.reg_max;
+        let q_in = 3 * 9 * d_s + 7;
+        let mut proj_act = 0u64;
+        for (cin, h) in levels {
+            st.conv2d_bias(cin, d_s, 1, h);
+            proj_act = add(proj_act, st.sq_bytes(d_s, h));
+        }
+        let lin_w = (q_in * d_q + d_q * r4 + d_q * cfg.num_classes + usize::from(cfg.iou_head) * d_q) as u64;
+        let lin_b = (d_q + 2 * d_q + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64;
+        let per_layer_w = (8 * d_q * d_q + 5 * 16 + 16 * heads) as u64;
+        let per_layer_b = (13 * d_q + 16) as u64;
+        let l = cfg.sparse_refine_layers as u64;
+        st.add_params(
+            add(lin_w, mul(per_layer_w, l)),
+            add(lin_b, mul(per_layer_b, l)),
+            (q_in * d_q).max(3 * d_q * d_q) as u64,
+            0,
+        );
+        // 9-point bilinear sampling across 3 levels (gathered + bilinear weights + U32 indices).
+        let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), k), 4);
+        let sample_peak = mul(mul(36 * d_s as u64, k), 4);
+        // Query projection, out_norm, residual heads, and per-layer attention/FFN (including SiLU input).
+        let q_base_b =
+            mul(mul(k, (q_in + 2 * d_q + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64), 4);
+        let layer_q_b = mul(mul(k, (10 * d_q) as u64), 4);
+        // Pairwise box relations and geometry-biased attention (strictly 0 when `sparse_refine_layers == 0`).
+        let (pair_b, layer_geo_b, geo_peak) = if l > 0 {
+            let pair_b = mul(mul3(k, k, 18), 4);
+            let layer_geo_b = mul(mul3(k, k, (32 + 3 * heads) as u64), 4);
+            let geo_peak = mul(mul3(k, k, 16u64.max(heads as u64)), 4);
+            (pair_b, layer_geo_b, geo_peak)
+        } else {
+            (0, 0, 0)
+        };
+        let train_pass = add(add(sample_b, q_base_b), add(pair_b, mul(add(layer_q_b, layer_geo_b), l)));
+        let train_b = if cfg.has_o2o() {
+            // Training runs `sparse.refine` a second time for the O2O branch (including proj_p3/p4/p5).
+            add(mul(train_pass, 2), proj_act)
+        } else {
+            train_pass
+        };
+        let eval_b = add(add(sample_peak, q_base_b), pair_b.max(layer_geo_b));
+        let single = sample_peak.max(q_base_b).max(geo_peak);
+        st.add_act(train_b, eval_b, single);
+    }
     if cfg.has_o2o() {
         for (cin, h) in levels {
             st.cls_branch_v2(cin, s.c_cls, cfg.num_classes, h);
