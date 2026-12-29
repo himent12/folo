@@ -154,6 +154,7 @@ impl FoloV2Model {
         self.fused
             && !self.is_training()
             && self.head.fdr.as_ref().is_none_or(|f| f.loops == 1)
+            && self.head.sparse.is_none()
             && !nms.multi_label
             && !nms.wants_iou_logits()
             && !crate::model::lazy_gpu::is_dx12_software_adapter(device)

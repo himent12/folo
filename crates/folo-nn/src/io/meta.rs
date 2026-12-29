@@ -292,6 +292,12 @@ pub struct ModelConfig {
     /// (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vit_backbone: Option<String>,
+    /// FOLO v2 only: top-K proposal count for `SparseQueryRefiner` (`None` or `Some(0)` = disabled, else `16..=512`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_refine_k: Option<u32>,
+    /// FOLO v2 only: geometry-biased decoder layer count for `SparseQueryRefiner` (`0..=4`; `None` or `Some(0)` = 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_refine_layers: Option<u32>,
 }
 
 impl ModelConfig {
@@ -327,6 +333,8 @@ impl ModelConfig {
             aifi_layers: None,
             fdr_cls_ctx: None,
             vit_backbone: None,
+            sparse_refine_k: None,
+            sparse_refine_layers: None,
         };
         c.validate()?;
         Ok(c)
@@ -399,8 +407,10 @@ impl ModelConfig {
                     v2_flags.iter().all(Option::is_none)
                         && self.fdr_loops.is_none()
                         && self.aifi_layers.is_none()
-                        && self.vit_backbone.is_none(),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, vit_backbone) are not valid for family `folo`"
+                        && self.vit_backbone.is_none()
+                        && self.sparse_refine_k.is_none()
+                        && self.sparse_refine_layers.is_none(),
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, vit_backbone, sparse_refine_k, sparse_refine_layers) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
@@ -416,6 +426,17 @@ impl ModelConfig {
                     self.aifi_layers.unwrap_or(0) <= 4,
                     "aifi_layers {} (requires <= 4)",
                     self.aifi_layers.unwrap_or(0)
+                );
+                let sr_k = self.sparse_refine_k.unwrap_or(0);
+                let sr_l = self.sparse_refine_layers.unwrap_or(0);
+                check!(
+                    sr_k == 0 || (16..=512).contains(&sr_k),
+                    "sparse_refine_k {sr_k} (requires 0 or 16..=512)"
+                );
+                check!(sr_l <= 4, "sparse_refine_layers {sr_l} (requires <= 4)");
+                check!(
+                    !(sr_k == 0 && sr_l > 0),
+                    "sparse_refine_layers {sr_l} requires sparse_refine_k in 16..=512"
                 );
                 check!(
                     !(self.spec == FOLO2_SPEC_LEGACY && wide),
@@ -661,6 +682,8 @@ mod tests {
             "aifi_layers",
             "fdr_cls_ctx",
             "vit_backbone",
+            "sparse_refine_k",
+            "sparse_refine_layers",
         ] {
             assert!(!s.contains(k), "v1 json must omit `{k}`");
         }
@@ -679,6 +702,8 @@ mod tests {
             ModelConfig { aifi_layers: Some(1), ..c.clone() },
             ModelConfig { fdr_cls_ctx: Some(true), ..c.clone() },
             ModelConfig { vit_backbone: Some("dinov2_s".into()), ..c.clone() },
+            ModelConfig { sparse_refine_k: Some(300), ..c.clone() },
+            ModelConfig { sparse_refine_layers: Some(2), ..c.clone() },
         ] {
             assert!(bad_v1.validate().is_err());
         }
@@ -724,7 +749,16 @@ mod tests {
             assert!(ModelConfig { spec, ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err());
         }
         let v2_default_json = serde_json::to_string(&ModelConfig::new_v2("n", 80).unwrap()).unwrap();
-        for k in ["wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx", "vit_backbone"] {
+        for k in [
+            "wide_p5",
+            "spatial_pe",
+            "area_attn",
+            "aifi_layers",
+            "fdr_cls_ctx",
+            "vit_backbone",
+            "sparse_refine_k",
+            "sparse_refine_layers",
+        ] {
             assert!(!v2_default_json.contains(k), "default v2 json must omit `{k}`");
         }
         for vit in VALID_VIT_BACKBONES {
@@ -755,6 +789,8 @@ mod tests {
                 area_attn: Some(true),
                 aifi_layers: Some(2),
                 fdr_cls_ctx: Some(true),
+                sparse_refine_k: Some(300),
+                sparse_refine_layers: Some(2),
                 ..ModelConfig::new_v2(scale, 80).unwrap()
             };
             v2w.validate().unwrap();
@@ -763,6 +799,23 @@ mod tests {
         assert!(
             ModelConfig { aifi_layers: Some(5), ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err()
         );
+        for bad_sr in [
+            ModelConfig { sparse_refine_k: Some(15), ..ModelConfig::new_v2("n", 4).unwrap() },
+            ModelConfig { sparse_refine_k: Some(513), ..ModelConfig::new_v2("n", 4).unwrap() },
+            ModelConfig {
+                sparse_refine_k: Some(32),
+                sparse_refine_layers: Some(5),
+                ..ModelConfig::new_v2("n", 4).unwrap()
+            },
+            ModelConfig { sparse_refine_layers: Some(1), ..ModelConfig::new_v2("n", 4).unwrap() },
+            ModelConfig {
+                sparse_refine_k: Some(0),
+                sparse_refine_layers: Some(2),
+                ..ModelConfig::new_v2("n", 4).unwrap()
+            },
+        ] {
+            assert!(bad_sr.validate().is_err());
+        }
         assert!(
             ModelConfig {
                 wide_p5: Some(true),

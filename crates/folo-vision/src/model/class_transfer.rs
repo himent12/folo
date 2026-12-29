@@ -113,9 +113,9 @@ pub fn match_class_indices(src_classes: &[String], dst_classes: &[String]) -> Ve
     pairs
 }
 
-/// True when `dims` is a recognized class-output tensor shape (`[nc]` or `[nc, C, 1, 1]`).
+/// True when `dims` is a recognized class-output tensor shape (`[nc]`, `[nc, C]`, or `[nc, C, 1, 1]`).
 fn is_valid_class_output_shape(dims: &[usize], nc: usize) -> bool {
-    matches!(dims, [n] | [n, _, 1, 1] if *n == nc)
+    matches!(dims, [n] | [n, _] | [n, _, 1, 1] if *n == nc)
 }
 
 /// Map an `o2o` class-output destination tensor name back to its `o2m` source counterpart when

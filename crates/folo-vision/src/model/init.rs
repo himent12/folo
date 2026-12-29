@@ -106,11 +106,19 @@ impl LayerInit<'_> {
     }
 
     pub(super) fn linear(&mut self, inputs: usize, outputs: usize) -> Linear {
+        self.linear_with_bias(inputs, outputs, true)
+    }
+
+    pub(super) fn linear_no_bias(&mut self, inputs: usize, outputs: usize) -> Linear {
+        self.linear_with_bias(inputs, outputs, false)
+    }
+
+    fn linear_with_bias(&mut self, inputs: usize, outputs: usize, bias: bool) -> Linear {
         match self {
-            Self::Seeded(i) => Linear::new(inputs, outputs, true, i.rng),
+            Self::Seeded(i) => Linear::new(inputs, outputs, bias, i.rng),
             Self::Load(_) => Linear {
                 weight: Tensor::zeros([outputs, inputs]).requires_grad_(),
-                bias: Some(Tensor::zeros([outputs]).requires_grad_()),
+                bias: bias.then(|| Tensor::zeros([outputs]).requires_grad_()),
             },
         }
     }

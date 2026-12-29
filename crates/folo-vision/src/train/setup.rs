@@ -185,6 +185,8 @@ impl Trainer {
                     aifi_layers: src.aifi_layers,
                     fdr_cls_ctx: src.fdr_cls_ctx,
                     vit_backbone: src.vit_backbone.clone(),
+                    sparse_refine_k: src.sparse_refine_k,
+                    sparse_refine_layers: src.sparse_refine_layers,
                     ..ModelConfig::new_v2_spec(scale, nc, src.spec).ok()?
                 };
                 apply_v2_overrides(&cfg, &mut mc);
@@ -730,13 +732,21 @@ fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
             *dst = flag.then_some(true);
         }
     }
-    for (src, dst) in [(cfg.v2_fdr_loops, &mut mc.fdr_loops), (cfg.v2_aifi_layers, &mut mc.aifi_layers)] {
+    for (src, dst) in [
+        (cfg.v2_fdr_loops, &mut mc.fdr_loops),
+        (cfg.v2_aifi_layers, &mut mc.aifi_layers),
+        (cfg.v2_sparse_refine_k, &mut mc.sparse_refine_k),
+        (cfg.v2_sparse_refine_layers, &mut mc.sparse_refine_layers),
+    ] {
         if let Some(n) = src {
             *dst = (n > 0).then_some(n as u32);
         }
     }
     if let Some(vit) = &cfg.v2_vit_backbone {
         mc.vit_backbone = Some(vit.clone());
+    }
+    if cfg.v2_sparse_refine_k == Some(0) {
+        mc.sparse_refine_layers = None;
     }
     if let Some((_, _, m)) =
         folo_nn::io::scale_row_v2_spec_wide(&mc.scale, mc.spec, mc.wide_p5.unwrap_or(false))

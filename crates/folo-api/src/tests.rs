@@ -45,14 +45,22 @@ fn unknown_enums_additive_fields_and_events() {
         area_attn: true,
         aifi_layers: 2,
         fdr_cls_ctx: true,
+        sparse_refine_k: 300,
+        sparse_refine_layers: 2,
         ..compact_v2
     };
     let fv2 = serde_json::to_value(frontier_v2).unwrap();
     assert_eq!(serde_json::from_value::<ModelV2Config>(fv2.clone()).unwrap(), frontier_v2);
     assert_eq!(serde_json::from_value::<ModelV2Config>(json!({ "spec": 3 })).unwrap(), compact_v2);
     assert_eq!(
-        (&fv2["fdr_loops"], &fv2["mhc_neck"], &fv2["aifi_layers"]),
-        (&json!(1), &json!(true), &json!(2))
+        (
+            &fv2["fdr_loops"],
+            &fv2["mhc_neck"],
+            &fv2["aifi_layers"],
+            &fv2["sparse_refine_k"],
+            &fv2["sparse_refine_layers"]
+        ),
+        (&json!(1), &json!(true), &json!(2), &json!(300), &json!(2))
     );
     for p in [r#""bf16""#, r#""F16""#, "null", "16"] {
         let j = OLD_MODEL.replace(r#""metrics":null"#, &format!(r#""metrics":null,"precision":{p}"#));
@@ -220,7 +228,17 @@ fn schema_leaves_unknown_out() {
     let prof_s = s::<InferenceProfileReport>();
     assert!(prof_s.contains("recommended") && prof_s.contains("meets_budget"));
     let v2_s = s::<ModelV2Config>();
-    for k in ["fdr_loops", "mhc_neck", "wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"] {
+    for k in [
+        "fdr_loops",
+        "mhc_neck",
+        "wide_p5",
+        "spatial_pe",
+        "area_attn",
+        "aifi_layers",
+        "fdr_cls_ctx",
+        "sparse_refine_k",
+        "sparse_refine_layers",
+    ] {
         assert!(v2_s.contains(k), "ModelV2Config schema missing `{k}`: {v2_s}");
     }
 }

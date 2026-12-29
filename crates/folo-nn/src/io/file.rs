@@ -99,6 +99,7 @@ pub fn is_class_output(name: &str) -> bool {
             segs,
             ["head", "cls", "p3" | "p4" | "p5", "out", "weight" | "bias", ""]
                 | ["head", "fdr", "cls_delta", "weight" | "bias", "", ""]
+                | ["head", "sparse", "delta_cls", "weight" | "bias", "", ""]
                 | ["head", "o2o", "cls", "p3" | "p4" | "p5", "out", "weight" | "bias"]
                 | ["head", "o2o", "p3" | "p4" | "p5", "cls", "out", "weight" | "bias"]
                 | ["head", "o2o", "p3" | "p4" | "p5", "suppress", "alpha_raw", ""]
@@ -710,6 +711,8 @@ mod tests {
             "head.cls.p3.out.weight",
             "head.fdr.cls_delta.weight",
             "head.fdr.cls_delta.bias",
+            "head.sparse.delta_cls.weight",
+            "head.sparse.delta_cls.bias",
             "head.o2o.cls.p5.out.bias",
             "head.o2o.p3.cls.out.weight",
             "head.o2o.p4.cls.out.bias",
@@ -721,6 +724,8 @@ mod tests {
             "head.cls.p3.pw1.conv.weight",
             "head.fdr.box_delta.weight",
             "head.fdr.in_proj.weight",
+            "head.sparse.delta_box.weight",
+            "head.sparse.query_proj.weight",
             "head.o2o.p3.cls.c1.conv.weight",
             "head.o2o.p3.suppress.gate.weight",
             "head.box.p3.out.bias",

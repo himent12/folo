@@ -420,6 +420,8 @@ pub fn with_recorded_v2_recipe(
         opt "v2_area_attn" => r.v2_area_attn, d.v2_area_attn; opt "v2_aifi_layers" => r.v2_aifi_layers, d.v2_aifi_layers;
         opt "v2_fdr_cls_ctx" => r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx;
         opt "v2_vit_backbone" => &r.v2_vit_backbone, &d.v2_vit_backbone;
+        opt "v2_sparse_refine_k" => r.v2_sparse_refine_k, d.v2_sparse_refine_k;
+        opt "v2_sparse_refine_layers" => r.v2_sparse_refine_layers, d.v2_sparse_refine_layers;
     );
     cmd.cli = shell_join(&cmd.argv);
     cmd

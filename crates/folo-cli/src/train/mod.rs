@@ -188,6 +188,7 @@ fn start(
     let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
     let prev_teacher = base.distill.as_ref().map(|d| d.teacher.clone());
     let mut cfg = apply_sets(base, &args.set)?;
+    cfg.transfer = weights.is_some();
     finalize_distill_after_sets(&mut cfg, prev_teacher.as_deref(), teacher_count, false)?;
     if let Some(target) = args.auto_batch_target {
         check_auto_batch_target(target)?;

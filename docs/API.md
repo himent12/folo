@@ -313,7 +313,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   `arch_name` (additive): exact architecture string from the weights header (`"folo-n"`..`"folo-x"` or
   `"folo2-n"`..`"folo2-x"`), preserving the v2-Iso family alongside the legacy scale enum `arch`.
   `v2` (additive, present only for `folo2-*` models; omitted for v1 models and older servers): structural FOLO v2 recipe
-  extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"? }`; optional frontier fields are omitted when disabled / `0`).
+  extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "sparse_refine_k"?, "sparse_refine_layers"? }`; optional frontier fields are omitted when disabled / `0`).
 - `GET /api/models/{id}` → `Model` (plus `arch_name` in the JSON body and the matching `x-folo-arch` response header). The weights of a run in progress are not listed, but its `m_<run suffix>-last`
   (and `m_<run suffix>`, once it has a `best.folo`) answer here and on `/weights` as soon as the file exists: how a
   cloud control plane copies a worker run's checkpoint while it trains (docs/CLOUD.md).
@@ -480,7 +480,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   "path"?: "/home/me/.folo/runs/run_7d1e/weights/best.folo", // file path on server (`/` separators); omitted in mock
   "v2"?: { "spec": 3, "plus": false, "iou_head": false,     // additive: FOLO v2 structural recipe (present on folo2-*;
            "spd_stem": true, "fullpad": true,               // optional frontier fields fdr_loops, mhc_neck, wide_p5,
-           "fdr_loops"?: 1, "mhc_neck"?: true } }           // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx omitted when off
+           "fdr_loops"?: 1, "mhc_neck"?: true } }           // spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, sparse_refine_* omitted when off
 ```
 
 ## Training runs
