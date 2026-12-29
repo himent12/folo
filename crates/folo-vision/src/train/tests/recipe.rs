@@ -80,6 +80,101 @@ fn tiny_box_prior_matches_letterboxed_targets_in_all_box_heads_and_ema() {
 }
 
 #[test]
+fn initial_ema_is_an_independent_copy_of_the_seeded_detector() {
+    use std::collections::HashSet;
+
+    use crate::model::HeadMode;
+
+    let data = synthetic_data(4, &["square", "circle"], 13, 0.5);
+    let mut v1 = small_cfg(OptimizerChoice::Sgd);
+    v1.compact_box = Some(true);
+    v1.cls_channels = Some(80);
+    let mut v2 = tiny_v2_cfg();
+    v2.v2_iou_head = Some(true);
+    v2.v2_fdr_loops = Some(1);
+    v2.v2_fdr_cls_ctx = Some(true);
+    v2.v2_fdr_edge_sample = Some(true);
+    v2.v2_mhc_neck = Some(true);
+    v2.v2_spatial_pe = Some(true);
+    v2.v2_area_attn = Some(true);
+    v2.v2_aifi_layers = Some(1);
+    v2.v2_sparse_refine_k = Some(16);
+    v2.v2_sparse_refine_layers = Some(1);
+    v2.ema_mode = folo_nn::EmaMode::Power;
+    for mut cfg in [v1, v2] {
+        cfg.seed = 77123;
+        cfg.head = HeadMode::O2o;
+        let t = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
+        let (live, ema) = (t.detector(), t.ema_detector().unwrap());
+        assert!(live.is_training() && !ema.is_training() && !ema.is_fused());
+        assert_eq!(t.ema.as_ref().unwrap().updates(), 0);
+        let meta = live.metadata().unwrap();
+        assert_eq!(ema.metadata().unwrap().to_map(), meta.to_map());
+        assert_eq!(ema.head_mode(), HeadMode::O2o);
+
+        // Neither the live detector nor its shadow may retain placeholder values or use seed zero.
+        let reference =
+            Detector::from_model_config(&meta.config, &mut folo_core::rng::Rng::seed(t.cfg.seed)).unwrap();
+        let params: HashSet<_> =
+            t.param_groups().iter().flat_map(|g| g.params.iter().map(|(_, p)| p.id())).collect();
+        let mut storage = HashSet::new();
+        let (model, shadow) = (live.named_tensors(), ema.named_tensors());
+        assert_eq!(model.len(), shadow.len());
+        for (a, b) in model.iter().zip(&shadow) {
+            let (x, y) = (&a.tensor, &b.tensor);
+            assert_eq!((&a.name, a.kind, x.layout()), (&b.name, b.kind, y.layout()));
+            assert_eq!((y.device(), y.dtype()), (x.device(), folo_core::DType::F32));
+            assert!(storage.insert(x.storage_ptr_id()) && storage.insert(y.storage_ptr_id()), "{}", a.name);
+            assert!(x.is_leaf() && y.is_leaf() && !y.requires_grad() && !params.contains(&y.id()));
+            assert_eq!(x.requires_grad(), a.kind == folo_nn::TensorKind::Parameter);
+            assert_eq!(params.contains(&x.id()), x.requires_grad());
+        }
+        let expected = snap_bytes(&reference, "");
+        assert!(snap_bytes(live, "") == expected);
+        assert!(snap_bytes(ema, "") == expected);
+    }
+}
+
+#[test]
+fn sparse_ema_keeps_seeded_weights_and_copies_transferred_state() {
+    let dir = TestDir::new("sparse-ema");
+    let path = dir.join("partial.folo");
+    let data = synthetic_data(4, &["circle", "square"], 13, 0.5);
+    let cfg = TrainConfig { seed: 73, ..tiny_v2_cfg() };
+    let model_cfg =
+        crate::FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(16).with_sparse_refine_layers(1);
+    let mut reference = FoloV2Model::with_rng(model_cfg, &mut folo_core::rng::Rng::seed(cfg.seed)).unwrap();
+    reference.set_classes(data.classes.clone()).unwrap();
+
+    // Inherit the sparse topology from the file, but leave both geometry projections at the run seed.
+    let mut supplied = reference.state();
+    supplied.retain(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "backbone.stem.conv.bn.running_mean"
+                | "head.sparse.out_norm.weight"
+                | "head.sparse.delta_cls.bias"
+        )
+    });
+    assert_eq!(supplied.len(), 3);
+    for (_, tensor) in &supplied {
+        folo_nn::init::constant_(tensor, 0.25).unwrap();
+    }
+    folo_nn::io::safetensors::write_file(&path, Some(&reference.metadata().unwrap().to_map()), &supplied)
+        .unwrap();
+
+    let t = trainer_with_weights(cfg, data, &path);
+    let expected = snap_bytes(&reference, "");
+    for model in [t.model_v2().unwrap(), t.ema_model_v2().unwrap()] {
+        let sparse = model.head.sparse.as_ref().unwrap();
+        assert_eq!((sparse.k, sparse.layers.len()), (16, 1));
+        let layer = &sparse.layers[0];
+        assert!(layer.geo1.bias.is_some() && layer.geo2.bias.is_none());
+        assert!(snap_bytes(model, "") == expected);
+    }
+}
+
+#[test]
 fn wsd_onecycle_and_cosine_restarts_build_and_resume_bit_exact() {
     let data = synthetic_data(6, &["circle", "square"], 23, 0.34);
     use LrScheduleKind::{CosineRestarts, OneCycle, Wsd};

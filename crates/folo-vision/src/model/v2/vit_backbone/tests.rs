@@ -25,6 +25,47 @@ fn tiny_spec(num_register_tokens: usize) -> VitBackboneSpec {
 }
 
 #[test]
+fn tiny_vit_ema_copies_embeddings_and_running_stats() {
+    let (spec, channels) = (tiny_spec(4), [8, 16, 16, 16]);
+    let mut rng = Rng::seed(73);
+    let mut live = VitStaBackbone::new(spec, 3, channels, &mut Init::new(&mut rng)).unwrap();
+    live.set_grad_checkpoint(true);
+    let mean = &live.sta_stem.bn.as_ref().unwrap().running_mean;
+    folo_nn::init::constant_(mean, 0.25).unwrap();
+
+    let cfg = crate::ModelConfig::new_v2("n", 2).unwrap();
+    let shadow = VitStaBackbone::build(spec, 3, channels, &mut LayerInit::Ema(&cfg)).unwrap();
+    for t in [&shadow.pos_embed, shadow.register_tokens.as_ref().unwrap()] {
+        assert!(f32v(t).iter().all(|&v| v == 0.0));
+    }
+    let ema = folo_nn::ModelEma::new(shadow, &live).unwrap();
+    let copy = ema.module();
+    assert!(!copy.grad_checkpoint());
+    for (src, dst, trainable) in [
+        (&live.pos_embed, &copy.pos_embed, true),
+        (live.register_tokens.as_ref().unwrap(), copy.register_tokens.as_ref().unwrap(), true),
+        (mean, &copy.sta_stem.bn.as_ref().unwrap().running_mean, false),
+    ] {
+        assert!(f32v(src).iter().any(|&v| v != 0.0));
+        assert_eq!(src.requires_grad(), trainable);
+        assert!(!src.same_storage(dst) && !dst.requires_grad());
+        assert_eq!(src.to_cpu_storage().unwrap().as_bytes(), dst.to_cpu_storage().unwrap().as_bytes());
+    }
+    let (live_ts, copy_ts) = (live.named_tensors(), copy.named_tensors());
+    assert_eq!(live_ts.len(), copy_ts.len());
+    for (a, b) in live_ts.iter().zip(&copy_ts) {
+        assert_eq!((&a.name, a.kind, a.tensor.layout()), (&b.name, b.kind, b.tensor.layout()));
+        assert!(!a.tensor.same_storage(&b.tensor) && !b.tensor.requires_grad());
+        assert_eq!(
+            a.tensor.to_cpu_storage().unwrap().as_bytes(),
+            b.tensor.to_cpu_storage().unwrap().as_bytes(),
+            "{}",
+            a.name
+        );
+    }
+}
+
+#[test]
 fn resolve_window_grid_and_bilinear_matrix_properties() {
     assert_eq!(resolve_window_grid(40, 40, 10), (10, 10));
     assert_eq!(resolve_window_grid(30, 30, 10), (10, 10));
