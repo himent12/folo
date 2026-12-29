@@ -473,42 +473,29 @@ fn load_packed_split(
     ))
 }
 
-fn frame_candidates(frames_dir: &Path) -> Result<impl Iterator<Item = (std::fs::DirEntry, PathBuf)>> {
+fn frame_candidates(frames_dir: &Path) -> Result<impl Iterator<Item = PathBuf>> {
     let entries = std::fs::read_dir(frames_dir).map_err(|e| DataError::io(frames_dir, e))?;
-    Ok(entries.flatten().filter_map(|entry| {
-        let path = entry.path();
-        is_image_path(&path).then_some((entry, path))
-    }))
+    Ok(entries.flatten().map(|entry| entry.path()).filter(|path| is_image_path(path)))
 }
 
-/// The checker needs only paths and reads every file itself. On Windows the listing
-/// supplies the file type, but links still need a following lookup.
+/// The checker only needs paths. Match the loader even when a file is listed
+/// but metadata cannot be read through its full path.
 pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths: Vec<_> = frame_candidates(frames_dir)?
-        .filter_map(|(entry, path)| {
-            if cfg!(windows)
-                && let Ok(kind) = entry.file_type()
-                && !kind.is_symlink()
-            {
-                return kind.is_file().then_some(path);
-            }
-            path.is_file().then_some(path)
-        })
-        .collect();
+    let mut paths: Vec<_> = frame_candidates(frames_dir)?.filter(|path| path.is_file()).collect();
     paths.sort();
     Ok(paths)
 }
 
 /// Sorted frame paths and their combined size, with one lookup per image candidate.
-fn frame_images_with_sizes(frames_dir: &Path) -> Result<(Vec<PathBuf>, u64)> {
-    let mut paths: Vec<_> = frame_candidates(frames_dir)?.map(|(_, path)| path).collect();
+fn frame_images_with_sizes(frames_dir: &Path) -> Result<(Vec<PathBuf>, u128)> {
+    let mut paths: Vec<_> = frame_candidates(frames_dir)?.collect();
     // Path metadata follows links and sees updates through other NTFS hard links
     // that can leave the length in the directory listing stale.
     let probe = |path: &mut PathBuf| {
         if let Ok(meta) = path.metadata()
             && meta.is_file()
         {
-            return meta.len();
+            return u128::from(meta.len());
         }
         // Mark failed lookups and non-files in place. A zero-byte file is still a frame.
         path.clear();
@@ -603,7 +590,9 @@ pub(crate) fn scan_frames_episode(ep_dir: &Path, manifest: &WorldManifest) -> Re
     }
     let (w, h) = probe_size(&frame_paths[0])?;
     let file_len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-    let mut total_bytes = file_len(&steps_path) + frame_bytes;
+    // Narrow only after validation and guard checks, where sizes were summed before.
+    debug_assert!(frame_bytes <= u128::from(u64::MAX));
+    let mut total_bytes = file_len(&steps_path) + frame_bytes as u64;
     let meta_candidate = ep_dir.join("meta.json");
     let meta_path = if meta_candidate.is_file() {
         guard_io(&meta_candidate)?;
