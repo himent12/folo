@@ -4,9 +4,26 @@
 use folo_nn::LayerNorm;
 
 use super::graph::Graph;
-use super::proto::DataType;
+use super::proto::{AttrValue, DataType};
 use crate::Result;
 use crate::model::v2::{AifiBlock, AreaAttentionBlock};
+
+/// Per-level dynamic coordinate & shape tensors for ONNX opset-17 `LoopedFdrHead` 4-edge bilinear sampling.
+pub(super) struct FdrEdgeLevelCtx {
+    ef_flat: String,
+    x_f_flat: String,
+    y_f_flat: String,
+    x_i_flat: String,
+    y_w_flat: String,
+    w_sc: String,
+    w_m1_i: String,
+    h_m1_i: String,
+    w_m1_f: String,
+    h_m1_f: String,
+    idx_expand_shape: String,
+    out_5d_shape: String,
+    out_4d_shape: String,
+}
 
 impl Graph {
     // Area attention and AIFI use different layouts but the same scaled dot-product readout.
@@ -206,5 +223,157 @@ impl Graph {
         let y_cn = self.transpose(&format!("{p}.y_cn"), &t2, &[0, 2, 1]);
         let y_f32 = self.op("Reshape", &format!("{p}.y_nchw"), &[&y_cn, &x_shape]);
         Ok(self.cast_if_half(&format!("{p}.out"), &y_f32, DataType::Float16))
+    }
+
+    /// Precompute per-level dynamic coordinate grids and `GatherElements` target shapes for ONNX opset-17
+    /// 4-edge bilinear feature sampling (`fdr_edge_sample`).
+    pub(super) fn prepare_fdr_edge_level(
+        &mut self,
+        p: &str,
+        edge_feat: &str,
+        feat_shape: &str,
+        b_dim: &str,
+        c_edge: usize,
+    ) -> FdrEdgeLevelCtx {
+        let ce = c_edge as i64;
+        let ef_f32 = self.cast_if_half(&format!("{p}.ef_f32"), edge_feat, DataType::Float);
+        let ef_flat = self.reshape(&format!("{p}.ef_flat"), &ef_f32, &[0, ce, -1]);
+
+        let (i2, i3, i4, empty) = (
+            self.i64_const(&[2], false),
+            self.i64_const(&[3], false),
+            self.i64_const(&[4], false),
+            self.i64_const(&[], false),
+        );
+        let h_1d = self.op("Slice", &format!("{p}.eh_1d"), &[feat_shape, &i2, &i3]);
+        let w_1d = self.op("Slice", &format!("{p}.ew_1d"), &[feat_shape, &i3, &i4]);
+        let h_sc = self.op("Reshape", &format!("{p}.eh_sc"), &[&h_1d, &empty]);
+        let w_sc = self.op("Reshape", &format!("{p}.ew_sc"), &[&w_1d, &empty]);
+
+        let zero_i = self.i64_const(&[0], true);
+        let one_i = self.i64_const(&[1], true);
+        let h_m1_i = self.sub(&format!("{p}.eh_m1_i"), &h_sc, &one_i);
+        let w_m1_i = self.sub(&format!("{p}.ew_m1_i"), &w_sc, &one_i);
+        let h_m1_f = self.cast(&format!("{p}.eh_m1_f"), &h_m1_i, DataType::Float);
+        let w_m1_f = self.cast(&format!("{p}.ew_m1_f"), &w_m1_i, DataType::Float);
+
+        let xr = self.op("Range", &format!("{p}.ex_range"), &[&zero_i, &w_sc, &one_i]);
+        let yr = self.op("Range", &format!("{p}.ey_range"), &[&zero_i, &h_sc, &one_i]);
+        let hw_shape = self.concat(&format!("{p}.ehw_shape"), &[&h_1d, &w_1d], 0);
+        let x_row = self.reshape(&format!("{p}.ex_row"), &xr, &[1, -1]);
+        let y_col = self.reshape(&format!("{p}.ey_col"), &yr, &[-1, 1]);
+        let x_2d = self.op("Expand", &format!("{p}.ex_2d"), &[&x_row, &hw_shape]);
+        let y_2d = self.op("Expand", &format!("{p}.ey_2d"), &[&y_col, &hw_shape]);
+        let x_i_flat = self.reshape(&format!("{p}.ex_i_flat"), &x_2d, &[1, 1, -1]);
+        let y_i_flat = self.reshape(&format!("{p}.ey_i_flat"), &y_2d, &[1, 1, -1]);
+        let x_f_flat = self.cast(&format!("{p}.ex_f_flat"), &x_i_flat, DataType::Float);
+        let y_f_flat = self.cast(&format!("{p}.ey_f_flat"), &y_i_flat, DataType::Float);
+        let y_w_flat = self.mul(&format!("{p}.ey_w_flat"), &y_i_flat, &w_sc);
+
+        let ce_1d = self.i64_const(&[ce], false);
+        let ce4_1d = self.i64_const(&[4 * ce], false);
+        let four_1d = self.i64_const(&[4], false);
+        let hw_1d = self.mul(&format!("{p}.ehw_1d"), &h_1d, &w_1d);
+        let hw4_1d = self.mul(&format!("{p}.ehw4_1d"), &hw_1d, &four_1d);
+        let idx_expand_shape = self.concat(&format!("{p}.eidx_shape"), &[b_dim, &ce_1d, &hw4_1d], 0);
+        let out_5d_shape =
+            self.concat(&format!("{p}.eo5_shape"), &[b_dim, &ce_1d, &four_1d, &h_1d, &w_1d], 0);
+        let out_4d_shape = self.concat(&format!("{p}.eo4_shape"), &[b_dim, &ce4_1d, &h_1d, &w_1d], 0);
+
+        FdrEdgeLevelCtx {
+            ef_flat,
+            x_f_flat,
+            y_f_flat,
+            x_i_flat,
+            y_w_flat,
+            w_sc,
+            w_m1_i,
+            h_m1_i,
+            w_m1_f,
+            h_m1_f,
+            idx_expand_shape,
+            out_5d_shape,
+            out_4d_shape,
+        }
+    }
+
+    /// Emit one FDR step's 4-edge bilinear feature sample `[B, 4·C_e, H, W]` in `F32` (cast to `Float16` if half)
+    /// from `dist_norm: [B, 4, HW]` (`F32`) using universal ONNX opset-17 `Clip` + `Floor` + `GatherElements`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fdr_edge_sample_step(
+        &mut self,
+        sp: &str,
+        ctx: &FdrEdgeLevelCtx,
+        dist_norm: &str,
+        edge_scale: &str,
+        zero_f32: &str,
+        one_f32: &str,
+    ) -> String {
+        let dist_px = self.mul(&format!("{sp}.edge_dist_px"), dist_norm, edge_scale);
+        let [d_l, d_t, d_r, d_b] = self.split_n(&format!("{sp}.edge_split"), &dist_px, &[1, 1, 1, 1], 1);
+        let one_i = self.i64_const(&[1], true);
+
+        let mut side_taps = |tag: &str, d: &str, horiz: bool, minus: bool| -> (String, String, String) {
+            let base = if horiz { &ctx.x_f_flat } else { &ctx.y_f_flat };
+            let raw = if minus {
+                self.sub(&format!("{sp}.e_{tag}_raw"), base, d)
+            } else {
+                self.add(&format!("{sp}.e_{tag}_raw"), base, d)
+            };
+            let max_f = if horiz { &ctx.w_m1_f } else { &ctx.h_m1_f };
+            let max_i = if horiz { &ctx.w_m1_i } else { &ctx.h_m1_i };
+            let u = self.op("Clip", &format!("{sp}.e_{tag}_u"), &[&raw, zero_f32, max_f]);
+            let c0_f = self.op("Floor", &format!("{sp}.e_{tag}_c0f"), &[&u]);
+            let w1 = self.sub(&format!("{sp}.e_{tag}_w1"), &u, &c0_f);
+            let c0 = self.cast(&format!("{sp}.e_{tag}_c0"), &c0_f, DataType::Int64);
+            let c0_p1 = self.add(&format!("{sp}.e_{tag}_c0p1"), &c0, &one_i);
+            let c1 = self.op("Min", &format!("{sp}.e_{tag}_c1"), &[&c0_p1, max_i]);
+            let (p0, p1) = if horiz {
+                (
+                    self.add(&format!("{sp}.e_{tag}_p0"), &ctx.y_w_flat, &c0),
+                    self.add(&format!("{sp}.e_{tag}_p1"), &ctx.y_w_flat, &c1),
+                )
+            } else {
+                let r0 = self.mul(&format!("{sp}.e_{tag}_r0"), &c0, &ctx.w_sc);
+                let r1 = self.mul(&format!("{sp}.e_{tag}_r1"), &c1, &ctx.w_sc);
+                (
+                    self.add(&format!("{sp}.e_{tag}_p0"), &r0, &ctx.x_i_flat),
+                    self.add(&format!("{sp}.e_{tag}_p1"), &r1, &ctx.x_i_flat),
+                )
+            };
+            (p0, p1, w1)
+        };
+
+        let (p0_l, p1_l, w1_l) = side_taps("l", &d_l, true, true);
+        let (p0_t, p1_t, w1_t) = side_taps("t", &d_t, false, true);
+        let (p0_r, p1_r, w1_r) = side_taps("r", &d_r, true, false);
+        let (p0_b, p1_b, w1_b) = side_taps("b", &d_b, false, false);
+
+        let p0_cat = self.concat(&format!("{sp}.edge_p0_cat"), &[&p0_l, &p0_t, &p0_r, &p0_b], 2);
+        let p1_cat = self.concat(&format!("{sp}.edge_p1_cat"), &[&p1_l, &p1_t, &p1_r, &p1_b], 2);
+        let w1_cat = self.concat(&format!("{sp}.edge_w1_cat"), &[&w1_l, &w1_t, &w1_r, &w1_b], 2);
+        let w0_cat = self.sub(&format!("{sp}.edge_w0_cat"), one_f32, &w1_cat);
+
+        let p0_exp = self.op("Expand", &format!("{sp}.edge_p0_exp"), &[&p0_cat, &ctx.idx_expand_shape]);
+        let p1_exp = self.op("Expand", &format!("{sp}.edge_p1_exp"), &[&p1_cat, &ctx.idx_expand_shape]);
+        let v0 = self.node(
+            "GatherElements",
+            &format!("{sp}.edge_v0"),
+            &[&ctx.ef_flat, &p0_exp],
+            &[("axis", AttrValue::Int(2))],
+        );
+        let v1 = self.node(
+            "GatherElements",
+            &format!("{sp}.edge_v1"),
+            &[&ctx.ef_flat, &p1_exp],
+            &[("axis", AttrValue::Int(2))],
+        );
+        let t0 = self.mul(&format!("{sp}.edge_t0"), &w0_cat, &v0);
+        let t1 = self.mul(&format!("{sp}.edge_t1"), &w1_cat, &v1);
+        let lerp = self.add(&format!("{sp}.edge_lerp"), &t0, &t1);
+        let l5 = self.op("Reshape", &format!("{sp}.edge_l5"), &[&lerp, &ctx.out_5d_shape]);
+        let l5t = self.transpose(&format!("{sp}.edge_l5t"), &l5, &[0, 2, 1, 3, 4]);
+        let out_f32 = self.op("Reshape", &format!("{sp}.edge_out_f32"), &[&l5t, &ctx.out_4d_shape]);
+        self.cast_if_half(&format!("{sp}.edge_out"), &out_f32, DataType::Float16)
     }
 }

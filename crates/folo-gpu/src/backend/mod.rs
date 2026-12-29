@@ -5,6 +5,7 @@ mod conv_fused;
 mod convert;
 mod encode;
 mod extra;
+mod fdr_edge;
 mod fdr_mhc;
 mod norm;
 mod ops;
@@ -29,6 +30,7 @@ use folo_core::{
 use self::convert::{Core, elem, strided_of};
 #[cfg(test)]
 pub(crate) use self::encode::conv_input;
+pub use self::fdr_edge::try_fdr_edge_sample;
 pub use self::fdr_mhc::{
     try_channel_scale_f32_gate, try_conv1x1_sites_add, try_fdr_film_silu, try_fdr_summary,
 };

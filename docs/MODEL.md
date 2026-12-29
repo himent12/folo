@@ -50,7 +50,7 @@ Conventions used throughout:
 | **SEBF / W2 / DFL-CGR / DFL-Rank** | `--fusion sebf\|w2`, `--score dfl-cgr\|dfl-cgr-diou\|dfl-loop\|dfl-rank`, `--iou-alpha` (`0.5`), `--iou-rank-blend` | Student-t (`ν = 3`) IRLS exclusive-ownership fusion (`sebf`) or exact closed-form 2-Wasserstein Gaussian box barycenter (`w2`); confidence-gated repulsion (`dfl-cgr`/`dfl-cgr-diou`), 4-round neighbor message passing (`dfl-loop`), 12-unit learned readout (`dfl-rank`), and IoU quality score fusion (`iou_alpha` / `iou_rank_blend`) | §9.4, §11.4 |
 | **DIoU-NMS / Soft-NMS** | `NmsConfig.nms_kind` (`{"kind": "diou" \| "soft_linear" \| "soft_gaussian"}`; default `standard`) | center-distance-aware DIoU-NMS (`IoU − ρ²/c² > iou`) or score-decaying Linear / Gaussian Soft-NMS (`sigma = 0.5`) | §9.3 |
 | **int8 CPU** | `folo quantize`, `--precision int8` (opt-in; default `f32`) | post-training CPU int8 backbone/neck for both `folo-*` and `folo2-*` (`version: 2` per-channel C4 grids, per-part concat decoupling, direct `u8` stem `q8::stem_u8` / `SPD(2×2)` `stem_spd12_u8`, sensitivity-selected `f32_convs`; head stays `f32`) | §9.6 |
-| **FOLO v2-Iso & frontier** | `FoloV2Model` / `FoloV2Config` (`folo2-n/s/m/l/x`, opt-in `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_loops`, `fdr_cls_ctx`, `mhc_neck`, `vit_backbone`) | clean-sheet `ceil16`-aligned detector family (`StemV2`, `WsQARepConv3x3`, `FoloBlock`, `HyperContext`, `FullPadGate`, `LazyAlignHead`, `PeakSuppress`) plus opt-in wide-P5 scaling, `HyperContext` DW `5×5` spatial PE, P4 `AreaAttentionBlock`, P5 `AifiBlock` stack (`1..=4`), `BirkhoffNeckMix`, `LoopedFdrHead` (`fdr_loops`, `fdr_cls_ctx`), and hybrid Windowed+Global ViT + Spatial Tuning Adapter backbones (`VitStaBackbone`: `dinov2_s`, `dinov2_s_reg4`, `vit_t`) | §11 |
+| **FOLO v2-Iso & frontier** | `FoloV2Model` / `FoloV2Config` (`folo2-n/s/m/l/x`, opt-in `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`, `mhc_neck`, `vit_backbone`) | clean-sheet `ceil16`-aligned detector family (`StemV2`, `WsQARepConv3x3`, `FoloBlock`, `HyperContext`, `FullPadGate`, `LazyAlignHead`, `PeakSuppress`) plus opt-in wide-P5 scaling, `HyperContext` DW `5×5` spatial PE, P4 `AreaAttentionBlock`, P5 `AifiBlock` stack (`1..=4`), `BirkhoffNeckMix`, `LoopedFdrHead` (`fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`), and hybrid Windowed+Global ViT + Spatial Tuning Adapter backbones (`VitStaBackbone`: `dinov2_s`, `dinov2_s_reg4`, `vit_t`) | §11 |
 
 ## 1. Design rationale
 
@@ -958,7 +958,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `loss.pseudo_ignore_below` | 0.0 | opt-in confidence threshold `τ ∈ [0, 1)` below which soft-scored pseudo-boxes (`score < τ`) mask covered non-positive anchors out of classification loss and gradient instead of acting as positives or background negatives (§7.3; `0` disables with zero overhead and is omitted on serialization) |
 | `backbone_lr_scale` | 1.0 | opt-in differential LR multiplier (`> 0`) on `backbone.*` parameters (splits any optimizer group containing `backbone.*` parameters into `<group>.backbone` — leaving head-only `.cls` groups intact — and scales `bias.backbone`'s warmup start; default `1.0` keeps standard groups unchanged) |
 | `freeze_backbone_epochs` | 0 | opt-in count of initial epochs (`0..freeze_backbone_epochs`) during which `backbone.*` parameters have `requires_grad = false` and backbone BatchNorms stay in eval mode (EMA BatchNorm recalibration also keeps `backbone.*` frozen in eval mode during these epochs) |
-| `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck`, `v2_wide_p5`, `v2_spatial_pe`, `v2_area_attn`, `v2_fdr_cls_ctx` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`) |
+| `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck`, `v2_wide_p5`, `v2_spatial_pe`, `v2_area_attn`, `v2_fdr_cls_ctx`, `v2_fdr_edge_sample` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`; `v2_fdr_edge_sample = true` requires `fdr_loops > 0`) |
 | `v2_fdr_loops` | none | `folo2-*` only: optional `usize` (`0..=8`) override for `FoloV2Config.fdr_loops` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_aifi_layers` | none | `folo2-*` only: optional `usize` (`0..=4`) override for `FoloV2Config.aifi_layers` (§11.1; rejected on `folo-*`) |
 | `v2_vit_backbone` | none | `folo2-*` only: optional `"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"` override for `FoloV2Config.vit_backbone` (§11.7; rejected on `folo-*` and incompatible with `spec < 3` or CNN-backbone-only `v2_wide_p5` / `v2_spatial_pe` / `v2_area_attn` / `v2_aifi_layers`) |
@@ -2250,7 +2250,7 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 `head = O2m`, `iou_head = false`, `spd_stem = true`, `plus = false`, `fullpad = true`, `mal_bias_prior = false`,
 `fdr_loops = 0` (`0..=8`, omitted on serde when `0`), `mhc_neck = false` (omitted on serde when `false`),
 `wide_p5 = false`, `spatial_pe = false`, `area_attn = false`, `aifi_layers = 0` (`0..=4`), `fdr_cls_ctx = false`,
-`vit_backbone = None`, `sparse_refine_k = 0` (`0` or `16..=512`), `sparse_refine_layers = 0` (`0..=4`)
+`fdr_edge_sample = false` (requires `fdr_loops > 0` when `true`), `vit_backbone = None`, `sparse_refine_k = 0` (`0` or `16..=512`), `sparse_refine_layers = 0` (`0..=4`)
 (all frontier extensions opt-in and omitted on serde when default so existing `spec: 2` and `spec: 3` `.folo`
 files stay bit-identical), `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1`
 `WsQARepConv3x3` layer to `bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m`
@@ -2405,12 +2405,22 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   `fdr_summary` extracts an 8-channel scale-invariant localization summary `[B, 8, H, W]` from `P^(k-1) = softmax(L^(k-1))`
   in `F32` (4 normalized expected edge distances in `[0, 1]` + 4 normalized Shannon entropies in `[0, 1]`), concatenates
   it with the level's box feature map `feat_box [B, c_box, H, W]`, and passes it through a weight-shared residual adapter
-  `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)]) → DWConv3×3(c_box) → FiLM_k(1 + step_gamma_k, bias_k) → SiLU`
+  `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)] [+ edge_proj(fdr_edge_sample(edge_in(feat_box), d))]) → DWConv3×3(c_box) → FiLM_k(1 + step_gamma_k, bias_k) → SiLU`
   followed by zero-initialized `1×1` delta heads `box_delta`, `cls_delta` (excluded by `is_class_output` on cross-class
   transfer), and optional `iou_delta`. When `fdr_cls_ctx = true`, a zero-initialized bias-free
   `cls_proj: Conv2d(c_cls → c_box, 1×1)` (`+2,048` params on `n`/`s`, `+8,192` on `l`) injects `ClsBranchV2`'s
   post-`conv0` classification feature `feat_cls` (precomputed once per level) into every step while preserving exact
-  step-0 identity:
+  step-0 identity. When `fdr_edge_sample = true` (requiring `fdr_loops > 0`), a bias-free bottleneck
+  `edge_in: Conv2d(c_box → c_edge, 1×1)` (`c_edge = max(c_box / 4, 8)`: `8` on `n`/`s`, `12` on `m`, `16` on `l`/`x`)
+  compresses `feat_box` once per level before the FDR loop; inside each step `k`, differentiable 4-edge bilinear
+  sampling (`fdr_edge_sample`, CPU + fused WGSL GPU forward/backward in `F32` interpolation arithmetic) samples
+  `edge_feat` at the 4 predicted boundary midpoints `(clamp(x − d_l, 0, W−1), y)`, `(x, clamp(y − d_t, 0, H−1))`,
+  `(clamp(x + d_r, 0, W−1), y)`, and `(x, clamp(y + d_b, 0, H−1))` using the current summary's distances
+  `d = summary[:, 0..4] · (reg_max − 1)` (differentiable w.r.t. both `edge_feat` and `d`), and a zero-initialized
+  bias-free `edge_proj: Conv2d(4·c_edge → c_box, 1×1)` adds the projected `[B, 4·c_edge, H, W]` boundary features into
+  `in_proj` before `SiLU`, adding `+1,280` params on `n`/`s` (`+2,880` on `m`, `+5,120` on `l`/`x`, `< 0.03` GFLOPs
+  @640 on `n`/`s`) while preserving exact step-0 identity and full candidate-first lazy (`fdr_loops == 1`) and ONNX
+  opset-17 export support:
   ```
   L^(k) = L^(k-1) + box_delta(h_k),    C^(k) = C^(k-1) + cls_delta(h_k)
   ```

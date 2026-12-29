@@ -112,6 +112,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "v2_spd_stem": null, "v2_fullpad": null, "v2_fdr_loops": null,
             "v2_mhc_neck": null, "v2_wide_p5": null,
             "v2_spatial_pe": null, "v2_area_attn": null, "v2_aifi_layers": null, "v2_fdr_cls_ctx": null,
+            "v2_fdr_edge_sample": null,
             "v2_vit_backbone": null, "v2_sparse_refine_k": null, "v2_sparse_refine_layers": null,
             "transfer_bias_lr_cap": null, "save_every_steps": 0u64, "keep_last_epochs": 0u32,
             "repeat_factor_t": 0.0f32, "transfer_match_classes": false, "aux_head_gain": 0.0,
@@ -282,7 +283,9 @@ mod tests {
                 "v2_spatial_pe=true".into(),
                 "v2_area_attn=true".into(),
                 "v2_aifi_layers=2".into(),
+                "v2_fdr_loops=1".into(),
                 "v2_fdr_cls_ctx=true".into(),
+                "v2_fdr_edge_sample=true".into(),
                 "v2_sparse_refine_k=300".into(),
                 "v2_sparse_refine_layers=2".into(),
             ],
@@ -294,11 +297,13 @@ mod tests {
                 frontier.v2_spatial_pe,
                 frontier.v2_area_attn,
                 frontier.v2_aifi_layers,
+                frontier.v2_fdr_loops,
                 frontier.v2_fdr_cls_ctx,
+                frontier.v2_fdr_edge_sample,
                 frontier.v2_sparse_refine_k,
                 frontier.v2_sparse_refine_layers,
             ),
-            (Some(true), Some(true), Some(true), Some(2), Some(true), Some(300), Some(2))
+            (Some(true), Some(true), Some(true), Some(2), Some(1), Some(true), Some(true), Some(300), Some(2))
         );
 
         let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();

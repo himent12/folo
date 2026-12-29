@@ -45,6 +45,7 @@ fn unknown_enums_additive_fields_and_events() {
         area_attn: true,
         aifi_layers: 2,
         fdr_cls_ctx: true,
+        fdr_edge_sample: true,
         sparse_refine_k: 300,
         sparse_refine_layers: 2,
         ..compact_v2
@@ -57,10 +58,11 @@ fn unknown_enums_additive_fields_and_events() {
             &fv2["fdr_loops"],
             &fv2["mhc_neck"],
             &fv2["aifi_layers"],
+            &fv2["fdr_edge_sample"],
             &fv2["sparse_refine_k"],
             &fv2["sparse_refine_layers"]
         ),
-        (&json!(1), &json!(true), &json!(2), &json!(300), &json!(2))
+        (&json!(1), &json!(true), &json!(2), &json!(true), &json!(300), &json!(2))
     );
     for p in [r#""bf16""#, r#""F16""#, "null", "16"] {
         let j = OLD_MODEL.replace(r#""metrics":null"#, &format!(r#""metrics":null,"precision":{p}"#));
@@ -236,6 +238,7 @@ fn schema_leaves_unknown_out() {
         "area_attn",
         "aifi_layers",
         "fdr_cls_ctx",
+        "fdr_edge_sample",
         "sparse_refine_k",
         "sparse_refine_layers",
     ] {

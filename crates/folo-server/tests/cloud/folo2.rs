@@ -100,6 +100,7 @@ fn assert_weights_clean_v2(
             area_attn: c.area_attn.unwrap_or(false),
             aifi_layers: c.aifi_layers.unwrap_or(0),
             fdr_cls_ctx: c.fdr_cls_ctx.unwrap_or(false),
+            fdr_edge_sample: c.fdr_edge_sample.unwrap_or(false),
             sparse_refine_k: c.sparse_refine_k.unwrap_or(0),
             sparse_refine_layers: c.sparse_refine_layers.unwrap_or(0),
         },
@@ -142,7 +143,8 @@ fn remote_folo2_scratch_and_frontier_v2n_transfer_preserve_metadata() {
         .with_spatial_pe(true)
         .with_area_attn(true)
         .with_aifi_layers(1)
-        .with_fdr_cls_ctx(true);
+        .with_fdr_cls_ctx(true)
+        .with_fdr_edge_sample(true);
     let expected_frontier_v2 = ModelV2Config {
         iou_head: true,
         fdr_loops: 1,
@@ -152,6 +154,7 @@ fn remote_folo2_scratch_and_frontier_v2n_transfer_preserve_metadata() {
         area_attn: true,
         aifi_layers: 1,
         fdr_cls_ctx: true,
+        fdr_edge_sample: true,
         ..ModelV2Config::compact_default()
     };
     let src_front_path = r.home.join("models/frontier-v2n.folo");

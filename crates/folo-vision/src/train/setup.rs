@@ -184,6 +184,7 @@ impl Trainer {
                     area_attn: src.area_attn,
                     aifi_layers: src.aifi_layers,
                     fdr_cls_ctx: src.fdr_cls_ctx,
+                    fdr_edge_sample: src.fdr_edge_sample,
                     vit_backbone: src.vit_backbone.clone(),
                     sparse_refine_k: src.sparse_refine_k,
                     sparse_refine_layers: src.sparse_refine_layers,
@@ -728,6 +729,7 @@ fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
         (cfg.v2_spatial_pe, &mut mc.spatial_pe),
         (cfg.v2_area_attn, &mut mc.area_attn),
         (cfg.v2_fdr_cls_ctx, &mut mc.fdr_cls_ctx),
+        (cfg.v2_fdr_edge_sample, &mut mc.fdr_edge_sample),
     ] {
         if let Some(flag) = src {
             *dst = flag.then_some(true);

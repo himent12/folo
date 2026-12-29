@@ -704,6 +704,9 @@ pub fn activate_v2_mhc_fdr(
             fill(&s.step_gamma, step_gamma_lim);
             fill(&s.bias, 0.1);
         }
+        if let Some(ep) = &fdr.edge_proj {
+            fill(&ep.weight, cls_proj_lim);
+        }
     }
 }
 

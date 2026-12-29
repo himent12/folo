@@ -722,21 +722,33 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         let r4 = 4 * cfg.reg_max;
         let in_w = ((s.c_box + 8) * s.c_box) as u64;
         let cls_w = if cfg.fdr_cls_ctx { (s.c_cls * s.c_box) as u64 } else { 0 };
+        let c_edge =
+            if cfg.fdr_edge_sample { crate::model::v2::LoopedFdrHead::edge_channels(s.c_box) } else { 0 };
+        let edge_in_w = (s.c_box * c_edge) as u64;
+        let edge_proj_w = (4 * c_edge * s.c_box) as u64;
         let dw_w = (s.c_box * 9) as u64;
         let bx_w = (s.c_box * r4) as u64;
         let cl_w = (s.c_box * cfg.num_classes) as u64;
         let iou_w = if cfg.iou_head { s.c_box as u64 } else { 0 };
-        let conv_w = in_w + cls_w + dw_w + bx_w + cl_w + iou_w;
+        let conv_w = in_w + cls_w + edge_in_w + edge_proj_w + dw_w + bx_w + cl_w + iou_w;
         let biases = (2 * s.c_box + r4 + cfg.num_classes + usize::from(cfg.iou_head)) as u64;
         let film = (2 * cfg.fdr_loops * s.c_box) as u64;
-        st.add_params(conv_w, biases + film, in_w.max(cls_w).max(bx_w).max(cl_w), 0);
+        st.add_params(
+            conv_w,
+            biases + film,
+            in_w.max(cls_w).max(edge_in_w).max(edge_proj_w).max(bx_w).max(cl_w),
+            0,
+        );
         for &(_, h) in &levels {
             // Retained F32 tensors per loop: softmax/log_softmax/safe_log_p (`3 * r4`), summary (`8`),
             // and F32 FiLM intermediates (`2 * c_box`).
             let f32_loop = mul(mul3((3 * r4 + 8 + 2 * s.c_box) as u64, h as u64, h as u64), 4);
             // Retained active-precision (F16 under AMP, F32 otherwise) conv/delta activations per loop.
-            let act_loop = st
-                .sq_bytes((s.c_box + 8) + 3 * s.c_box + r4 + cfg.num_classes + usize::from(cfg.iou_head), h);
+            let edge_loop_ch = if cfg.fdr_edge_sample { 4 * c_edge + s.c_box } else { 0 };
+            let act_loop = st.sq_bytes(
+                (s.c_box + 8) + 3 * s.c_box + edge_loop_ch + r4 + cfg.num_classes + usize::from(cfg.iou_head),
+                h,
+            );
             let per_loop = add(f32_loop, act_loop);
             let f32_single = mul(mul3(r4 as u64, h as u64, h as u64), 4);
             let eval_b = add(st.sq_bytes(s.c_box + 8, h), f32_single);
@@ -750,6 +762,12 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
                 let cc_b = st.sq_bytes(s.c_box, h);
                 st.add_act(mul(cc_b, 2), cc_b, cc_b);
                 st.push_conv(s.c_cls, s.c_box, 1, 1, h);
+            }
+            if cfg.fdr_edge_sample {
+                let ef_b = st.sq_bytes(c_edge, h);
+                st.add_act(ef_b, ef_b, ef_b);
+                st.push_conv(s.c_box, c_edge, 1, 1, h);
+                st.push_conv(4 * c_edge, s.c_box, 1, 1, h);
             }
             st.push_conv(s.c_box, s.c_box, 3, s.c_box, h);
             st.push_conv(s.c_box, r4, 1, 1, h);

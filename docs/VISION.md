@@ -92,8 +92,10 @@ CPU int8 inference is also supported in `model::quant`):
   attention directly from contiguous NCHW Q/K/V slices in-place onto `pe` and fuses LayerScale residuals without
   intermediate permute or scale allocations), `aifi_layers` (`0..=4`) adds P5 2-D sinusoidal-PE Transformer Encoder
   layers (zero-init `gamma1`/`gamma2`), `fdr_cls_ctx` injects zero-init `cls_proj(feat_cls)` into `LoopedFdrHead`,
-  `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"vit_t"`, `model/v2/vit_backbone.rs`) swaps `BackboneV2` for a
-  pure-Rust/WGSL Windowed+Global ViT + Spatial Tuning Adapter (`VitStaBackbone`) compatible with `NeckV2`,
+  `fdr_edge_sample` (requiring `fdr_loops > 0`) samples compressed box features `edge_in(feat_box)` at the 4
+  predicted boundary midpoints inside every FDR step via `fdr_edge_sample` and adds zero-init `edge_proj` before
+  `SiLU`, `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"vit_t"`, `model/v2/vit_backbone.rs`) swaps `BackboneV2`
+  for a pure-Rust/WGSL Windowed+Global ViT + Spatial Tuning Adapter (`VitStaBackbone`) compatible with `NeckV2`,
   `LazyAlignHead`, `ForwardPlans`, and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
   and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) attach `SparseQueryRefiner`
   (`head.sparse.*`, `model/v2/sparse_refine/`) for top-K multi-scale 9-point box-edge bilinear sampling and
@@ -105,11 +107,13 @@ CPU int8 inference is also supported in `model::quant`):
     levels (`+6,448` fused params on `folo2-n` `nc = 80`), extracting an 8-channel scale-invariant localization summary
     `[4 expected edge distances, 4 Shannon entropies]` from `softmax(L^{(k)})`, modulating with per-step learned FiLM,
     and emitting training-mode `aux_box_raw` for GO-LSD self-distillation. During GPU training (`is_grad_enabled()`),
-    `fdr_summary` and `FdrStepFilm` execute in fused differentiable GPU kernels (`folo_gpu::try_fdr_summary`,
-    `folo_gpu::try_fdr_film_silu`) saving only native-dtype inputs on the autograd tape with zero `[B, C, H, W]` `F32`
-    intermediates. During inference (`!is_grad_enabled()`),
-    `fdr_summary` executes in a single pass on CPU (AVX2+FMA/scalar) or GPU (`folo_gpu::try_fdr_summary`), `in_proj`
-    uses `conv2d_act_cat` to skip materialising `cat(feat_box, summary)`, `FdrStepFilm` folds into `dw_conv` (cached
+    `fdr_summary`, `fdr_edge_sample`, and `FdrStepFilm` execute in fused differentiable GPU kernels
+    (`folo_gpu::try_fdr_summary`, `folo_gpu::try_fdr_edge_sample`, `folo_gpu::try_fdr_film_silu`) saving only
+    native-dtype inputs on the autograd tape with zero `[B, C, H, W]` `F32` intermediates. During inference
+    (`!is_grad_enabled()`), `fdr_summary` and `fdr_edge_sample` execute in a single pass on CPU (AVX2+FMA/scalar) or
+    GPU (`folo_gpu::try_fdr_summary`, `folo_gpu::try_fdr_edge_sample`), `in_proj`
+    uses `conv2d_act_cat` (or `conv2d_add` when `cls_proj`/`edge_proj` are active) to skip materialising
+    `cat(feat_box, summary)`, `FdrStepFilm` folds into `dw_conv` (cached
     per step keyed by tensor IDs and storage versions so `.folo`/ONNX weights stay untouched) for a single fused
     `conv2d_act(..., SiLU)`, delta projections fuse their residual additions via `conv2d_add`, and when
     `fdr_loops == 1` candidate-first prediction skips dense `box_delta`, `iou_out`, and `iou_delta` over the full grid

@@ -261,6 +261,9 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::fdr_cls_ctx` (cls-context injection in `LoopedFdrHead`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_fdr_cls_ctx: Option<bool>,
+    /// FOLO v2 only: override `FoloV2Config::fdr_edge_sample` (4-edge bilinear feature sampling in `LoopedFdrHead`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_fdr_edge_sample: Option<bool>,
     /// FOLO v2 only: override `FoloV2Config::vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_vit_backbone: Option<String>,
@@ -419,6 +422,7 @@ impl Default for TrainConfig {
             v2_area_attn: None,
             v2_aifi_layers: None,
             v2_fdr_cls_ctx: None,
+            v2_fdr_edge_sample: None,
             v2_vit_backbone: None,
             v2_sparse_refine_k: None,
             v2_sparse_refine_layers: None,
@@ -660,6 +664,7 @@ impl TrainConfig {
                     self.v2_spatial_pe,
                     self.v2_area_attn,
                     self.v2_fdr_cls_ctx,
+                    self.v2_fdr_edge_sample,
                 ]
                 .iter()
                 .all(Option::is_none)
@@ -668,7 +673,11 @@ impl TrainConfig {
                     && self.v2_vit_backbone.is_none()
                     && self.v2_sparse_refine_k.is_none()
                     && self.v2_sparse_refine_layers.is_none()),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers apply only to folo2-* models"
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_fdr_edge_sample / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers apply only to folo2-* models"
+        );
+        check!(
+            !(self.v2_fdr_edge_sample == Some(true) && self.v2_fdr_loops == Some(0)),
+            "v2_fdr_edge_sample requires v2_fdr_loops > 0"
         );
         if let Some(vit) = &self.v2_vit_backbone {
             check!(

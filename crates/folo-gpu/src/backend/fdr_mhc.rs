@@ -46,7 +46,7 @@ fn with_dense_bufs<R>(
     .unwrap_or(Ok(None))
 }
 
-fn prep_grad_tensor(
+pub(super) fn prep_grad_tensor(
     ctx: &GpuContext,
     g: &Tensor,
     dev: Device,
