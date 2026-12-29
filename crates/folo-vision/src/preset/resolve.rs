@@ -303,6 +303,8 @@ pub struct ResolvedInference {
     pub edge_table: Option<Arc<LoadedEdgeTable>>,
     /// Ignore embedded checkpoint tables without disabling explicit overrides.
     pub ignore_embedded_tables: bool,
+    /// Multi-view context recorded during preset resolution (governs single-pass embedded edge refinement).
+    pub(crate) multi_view: MultiViewMode,
     /// Explicit override names applied on top of preset/task defaults.
     pub overrides: Vec<String>,
     /// Human-readable explanations of checkpoint-aware adaptations, skipped features, or caveats.
@@ -325,23 +327,125 @@ const EDGE_ADVISORY: &str = "explicit refine_edges enabled on";
 const RANK_ADVISORY: &str = "explicit score=dfl-rank enabled on";
 
 impl ResolvedInference {
-    /// Resolve active model-specific readouts for reporting and threshold calibration.
-    /// Predictors and validators also perform this lookup when given a bare config.
+    fn has_override(&self, name: &str) -> bool {
+        self.overrides.iter().any(|o| o == name)
+    }
+
+    /// Resolve active model-specific readouts for reporting, auto-activation, and threshold calibration.
+    ///
+    /// Under `balanced` and `accurate` presets (default auto-resolution), embedded `folo.rank_table`
+    /// and `folo.edge_table` metadata unlock automatically unless `--no-embedded-tables` or a conflicting
+    /// explicit override was given:
+    /// - Embedded `folo.rank_table` on an `o2m` DFL model enables `score = dfl-rank`, `fusion = sebf`,
+    ///   and `iou = 0.78` for unoverridden fields (and auto-sets `iou_alpha = 0.0` with an advisory note
+    ///   for 27-feature IoU-aware tables when `iou_alpha` was not explicitly overridden).
+    /// - Embedded `folo.edge_table` on a single-pass 3-channel RGB model enables `refine_edges = true`
+    ///   unless `refine_edges` was explicitly overridden.
+    /// - Explicit `fast` preset stays fast (embedded tables are not forced on unless explicitly requested).
+    ///
+    /// Predictors and validators also perform table lookup when given a bare config.
     pub fn with_model_tables(mut self, model: &Detector) -> Result<Self> {
-        if !self.ignore_embedded_tables {
-            let tables = model.embedded_tables();
-            if self.rank_table.is_none() {
-                self.rank_table = tables.rank(self.head, self.score, self.iou_alpha, model.has_iou_head())?;
-            }
-            if self.refine_edges && self.edge_table.is_none() {
-                self.edge_table = tables.edge()?;
-            }
-            self.notes.retain(|note| {
-                !(self.rank_table.is_some() && note.starts_with(RANK_ADVISORY)
-                    || self.edge_table.is_some() && note.starts_with(EDGE_ADVISORY))
-            });
-            self.validate(&model.checkpoint_profile())?;
+        if self.ignore_embedded_tables {
+            return Ok(self);
         }
+        let tables = model.embedded_tables();
+        let profile = model.checkpoint_profile();
+        let auto_unlock = matches!(self.preset, Some(InferencePreset::Balanced | InferencePreset::Accurate));
+
+        let mut auto_enabled_rank = false;
+        if auto_unlock
+            && tables.has_rank()
+            && self.rank_table.is_none()
+            && self.head == HeadMode::O2m
+            && profile.reg_max >= 2
+            && !self.nms_kind.is_soft()
+            && !self.has_override("score")
+        {
+            if self.score != ScoreRule::DflRank {
+                self.score = ScoreRule::DflRank;
+                auto_enabled_rank = true;
+            }
+            if !self.has_override("fusion") && self.fusion != BoxFusion::Sebf {
+                self.fusion = BoxFusion::Sebf;
+                auto_enabled_rank = true;
+            }
+            if !self.has_override("iou") && (self.iou - RANK_IOU).abs() > 1e-6 {
+                self.iou = RANK_IOU;
+                auto_enabled_rank = true;
+            }
+        }
+
+        if self.head == HeadMode::O2m
+            && self.score == ScoreRule::DflRank
+            && self.rank_table.is_none()
+            && let Some(rank) = tables.parse_rank()?
+        {
+            config_error_if!(
+                rank.is_iou_aware() && !model.has_iou_head(),
+                "embedded 27-feature IoU folo.rank_table requires a FOLO v2 model with an iou_head"
+            );
+            if rank.is_iou_aware() && self.iou_alpha > 0.0 {
+                if !self.has_override("iou_alpha") {
+                    self.iou_alpha = 0.0;
+                    self.notes.push(
+                        "auto-set iou_alpha=0.0 for embedded 27-feature IoU folo.rank_table (pass --iou-alpha or --no-embedded-tables to override)"
+                            .into(),
+                    );
+                } else {
+                    return Err(Error::Config(LoadedRankTable::EMBEDDED_ALPHA_ERROR.into()));
+                }
+            }
+            if auto_enabled_rank {
+                self.notes.push(format!(
+                    "auto-enabled embedded {}-feature folo.rank_table (score=dfl-rank, fusion={}, iou={:.2})",
+                    rank.num_features(),
+                    self.fusion.as_str(),
+                    self.iou
+                ));
+            }
+            self.rank_table = Some(rank);
+        }
+
+        let mut auto_enabled_edges = false;
+        if auto_unlock
+            && !self.refine_edges
+            && self.edge_table.is_none()
+            && tables.has_edge()
+            && !self.has_override("refine_edges")
+            && profile.in_channels == 3
+        {
+            if self.multi_view.supports_refine_edges() {
+                self.refine_edges = true;
+                auto_enabled_edges = true;
+            } else {
+                self.notes.push(format!(
+                    "embedded folo.edge_table skipped: RGB edge refinement only applies to single-pass inference (incompatible with {})",
+                    self.multi_view.as_str()
+                ));
+            }
+        }
+        if self.refine_edges
+            && self.edge_table.is_none()
+            && let Some(edge) = tables.edge()?
+        {
+            if auto_enabled_edges {
+                self.notes.push("auto-enabled embedded folo.edge_table (refine_edges=true)".into());
+            }
+            self.edge_table = Some(edge);
+        }
+
+        self.notes.retain(|note| {
+            !(self.rank_table.is_some() && note.starts_with(RANK_ADVISORY)
+                || self.edge_table.is_some() && note.starts_with(EDGE_ADVISORY)
+                || auto_enabled_rank
+                    && (note.contains("skipping COCO-fitted dfl-rank")
+                        || note.contains("skips COCO-fitted dfl-rank")
+                        || note.contains("COCO-fitted dfl-rank and refine_edges are not auto-enabled"))
+                || auto_enabled_edges
+                    && (note.contains("refine_edges is not auto-enabled")
+                        || note.contains("refine_edges are not auto-enabled")))
+        });
+        self.validate(&profile)?;
         Ok(self)
     }
 
@@ -669,6 +773,7 @@ pub fn resolve_inference(
         edge_max_area_frac,
         edge_table,
         ignore_embedded_tables: ov.ignore_embedded_tables,
+        multi_view: ov.multi_view,
         overrides,
         notes,
     };

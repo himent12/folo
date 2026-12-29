@@ -57,9 +57,9 @@ define_value_enums! {
     }
     /// Inference preset controlling the latency/accuracy trade-off (`docs/VISION.md`, `docs/BENCHMARKS.md`).
     pub enum PresetArg [Default] {
-        Fast => "Lowest latency: plain NMS (`iou 0.70`, no fusion, score rescoring, or edge refinement) or NMS-free `o2o` top-k.",
-        #[default] Balanced => "Checkpoint-aware recommendation (default): SEBF + DFL-Rank (`iou 0.78`) on COCO `o2m`, model-free SEBF on\ncustom and `iou_head` `o2m` models, and top-k on `o2o`.",
-        Accurate => "Highest single-pass accuracy: adds RGB edge refinement on COCO `o2m` and analytical SEBF + DFL-Loop\n(`iou 0.78`) on custom `o2m` models.",
+        Fast => "Lowest latency: plain NMS (`iou 0.70`, no fusion, score rescoring, or edge refinement) or NMS-free `o2o` top-k (does not auto-enable embedded calibration tables).",
+        #[default] Balanced => "Checkpoint-aware recommendation (default): auto-activates embedded `folo.rank_table` / `folo.edge_table` when present; otherwise SEBF + DFL-Rank (`iou 0.78`) on COCO `o2m`, model-free SEBF on custom and `iou_head` `o2m` models, and top-k on `o2o`.",
+        Accurate => "Highest single-pass accuracy: auto-activates embedded calibration tables when present; otherwise adds RGB edge refinement on COCO `o2m` and analytical SEBF + DFL-Loop (`iou 0.78`) on custom `o2m` models.",
     }
     /// Task defaults profiled by `folo profile`.
     pub enum ProfileTaskArg [Default] {

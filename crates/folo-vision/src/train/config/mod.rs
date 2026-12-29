@@ -2,8 +2,9 @@
 
 use folo_data::AugmentConfig;
 use folo_nn::optim::{
-    AUTO_RULE, AUTO_V2_SCRATCH_LR0, MuonGeoMode, OptimContract, OptimKind, auto_optimizer_rule,
-    effective_weight_decay,
+    AUTO_RULE, AUTO_V2_SCRATCH_LR0, AUTO_VIT_BACKBONE_LAYER_DECAY, AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_LR0,
+    AUTO_VIT_MOMENTUM, AUTO_VIT_WARMUP_BIAS_LR, AUTO_VIT_WEIGHT_DECAY, MuonGeoMode, OptimContract, OptimKind,
+    auto_optimizer_rule, effective_weight_decay,
 };
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,9 @@ use crate::error::{Error, Result};
 use crate::loss::{BoxLossKind, LossConfig};
 use crate::model::HeadMode;
 
+mod recipe;
 mod validate;
+pub use recipe::TrainRecipe;
 pub use validate::resolve_device;
 
 /// Default box loss gain paired with [`BoxLossKind::Rpiou`] in the unified FOLO training recipe (docs/MODEL.md §11.5).
@@ -27,7 +30,9 @@ pub const DEFAULT_DFL_OT_WEIGHT: f32 = 0.25;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OptimizerChoice {
-    /// MuSGD for every run (`auto_rule` 4–6; rule 6 raises `lr0` to `0.012` for `folo2-*` from scratch), §8.2.
+    /// MuSGD for CNN runs (`auto_rule` 4–7; rule 6 raises `lr0` to `0.012` for `folo2-*` from scratch), and
+    /// AdamW (`lr0 = 5e-4`, `wd = 0.05`, `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`) for
+    /// ViT-backbone `folo2-*` runs (`auto_rule >= 7`), §8.2.
     #[default]
     Auto,
     /// SGD with Nesterov momentum.
@@ -626,10 +631,33 @@ impl TrainConfig {
         self.resolve_optimizer(n_train, num_classes).to_api(self, accumulate, spe as u64)
     }
 
+    /// Whether `optimizer: auto` resolves to the ViT AdamW + LLRD rule (`auto_rule >= 7`, docs/MODEL.md §8.2).
+    pub fn uses_auto_vit(&self) -> bool {
+        self.optimizer == OptimizerChoice::Auto && self.auto_rule >= 7 && self.v2_vit_backbone.is_some()
+    }
+
+    /// Effective `(backbone_lr_scale, backbone_layer_decay)` after applying `auto` rule 7 ViT defaults.
+    ///
+    /// Explicit user overrides (either value != `1.0`) are preserved verbatim.
+    pub fn resolved_backbone_lr(&self) -> (f64, f64) {
+        if self.uses_auto_vit() && self.backbone_lr_scale == 1.0 && self.backbone_layer_decay == 1.0 {
+            (AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_BACKBONE_LAYER_DECAY)
+        } else {
+            (self.backbone_lr_scale, self.backbone_layer_decay)
+        }
+    }
+
     /// The optimizer this config trains with on `n_train` images of `num_classes` classes (§8.2 `auto`).
     pub fn resolve_optimizer(&self, n_train: usize, num_classes: usize) -> ResolvedOptim {
         let configured = folo_nn::optim::MuSgdWeights { muon: self.musgd.muon, sgd: self.musgd.sgd };
         let mut resolved = match self.optimizer {
+            OptimizerChoice::Auto if self.uses_auto_vit() => ResolvedOptim {
+                kind: OptimKind::AdamW,
+                lr0: AUTO_VIT_LR0,
+                momentum: AUTO_VIT_MOMENTUM,
+                warmup_bias_lr: AUTO_VIT_WARMUP_BIAS_LR,
+                musgd: configured,
+            },
             OptimizerChoice::Auto => {
                 let a = auto_optimizer_rule(
                     self.auto_rule,
@@ -697,6 +725,16 @@ impl TrainConfig {
 
     /// Resolved `(decoupled_wd, cautious_wd, effective_wd)` for `resolved_kind`.
     pub(crate) fn resolved_wd_mode(&self, kind: OptimKind, acc: usize) -> (bool, bool, f64) {
+        if self.uses_auto_vit() && kind == OptimKind::AdamW {
+            let untouched_default = (self.weight_decay - FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12
+                || (self.weight_decay - 0.0005).abs() < 1e-12;
+            let wd = if self.wd_eff.is_none() && untouched_default {
+                effective_weight_decay(AUTO_VIT_WEIGHT_DECAY, self.batch, acc, self.nbs)
+            } else {
+                self.effective_wd(acc)
+            };
+            return (false, false, wd);
+        }
         if self.optimizer == OptimizerChoice::Auto
             && self.auto_rule <= 3
             && kind == OptimKind::AdamW

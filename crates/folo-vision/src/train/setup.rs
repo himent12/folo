@@ -164,6 +164,13 @@ impl Trainer {
                     cfg.cls_channels.get_or_insert(w);
                 }
             }
+            if let Some(vit) = &src.vit_backbone
+                && cfg.is_v2()
+                && src.is_v2()
+                && src.scale == cfg.scale()?
+            {
+                cfg.v2_vit_backbone.get_or_insert_with(|| vit.clone());
+            }
         }
         let transfer_mc = opened.as_ref().and_then(|(_, file)| {
             let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);

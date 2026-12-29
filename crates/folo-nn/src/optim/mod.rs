@@ -750,7 +750,19 @@ pub struct AutoChoice {
 }
 
 /// Current version of the `auto` rule (docs/MODEL.md §8.2).
-pub const AUTO_RULE: u32 = 6;
+pub const AUTO_RULE: u32 = 7;
+/// Rule 7 AdamW base LR for FOLO v2 ViT+STA (`v2_vit_backbone`) runs under `optimizer: auto`.
+pub const AUTO_VIT_LR0: f64 = 5e-4;
+/// Rule 7 AdamW β1 for FOLO v2 ViT+STA runs under `optimizer: auto`.
+pub const AUTO_VIT_MOMENTUM: f64 = 0.9;
+/// Rule 7 bias-group warmup start LR for FOLO v2 ViT+STA runs under `optimizer: auto`.
+pub const AUTO_VIT_WARMUP_BIAS_LR: f64 = 0.0;
+/// Rule 7 AdamW weight decay for FOLO v2 ViT+STA runs under `optimizer: auto`.
+pub const AUTO_VIT_WEIGHT_DECAY: f64 = 0.05;
+/// Rule 7 default backbone LR multiplier for FOLO v2 ViT+STA runs under `optimizer: auto`.
+pub const AUTO_VIT_BACKBONE_LR_SCALE: f64 = 0.5;
+/// Rule 7 default layer-wise backbone LR decay (LLRD) for FOLO v2 ViT+STA runs under `optimizer: auto`.
+pub const AUTO_VIT_BACKBONE_LAYER_DECAY: f64 = 0.85;
 /// Rule 6 base LR for FOLO v2 (`folo2-*`) runs trained from scratch under `optimizer: auto`.
 pub const AUTO_V2_SCRATCH_LR0: f64 = 0.012;
 /// Rule 5 MuSGD step weights for runs trained from scratch.

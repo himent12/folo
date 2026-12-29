@@ -24,6 +24,7 @@ crate::util::delegate_methods! {
     /// Initial learning rate recorded in a run's `config.json` / checkpoint (`lr0`), `None` when unrecorded.
     pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> => recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32);
     fn targets_v2_model(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-")) || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"));
+    fn targets_vit_backbone(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("v2_vit_backbone="));
     fn starts_from_weights(cmd: &CliCommand) -> bool => cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="));
     fn push_set(cmd: &mut CliCommand, k: &str, v: impl std::fmt::Display) => cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
     fn push_flag(cmd: &mut CliCommand, flag: &str, v: impl Into<String>) => cmd.argv.extend([flag.to_string(), v.into()]);
@@ -226,7 +227,11 @@ pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u3
     if let Some(r) = rule
         && config.optimizer == Optimizer::Auto
         && r != current
-        && !(r == 5 && current == 6 && !targets_v2_model(&cmd))
+        && !matches!(
+            (r, current),
+            (5, 6 | 7) if !targets_v2_model(&cmd) && !targets_vit_backbone(&cmd)
+        )
+        && !matches!((r, current), (6, 7) if !targets_vit_backbone(&cmd))
     {
         push_set(&mut cmd, "auto_rule", r);
         return refresh_cli(cmd);
@@ -804,6 +809,11 @@ mod tests {
         assert_eq!(r5_v2_t.argv.iter().filter(|a| a.starts_with("auto_rule=")).count(), 1);
         assert!(r5_v2_t.cli.ends_with("--set auto_rule=4"), "{}", r5_v2_t.cli);
         assert_eq!(with_auto_rule(v1_base.clone(), &c, Some(5)).cli, v1_base.cli);
+        assert_eq!(with_auto_rule(base(), &c, Some(6)).cli, base().cli);
+        let mut vit_base = base();
+        push_set(&mut vit_base, "v2_vit_backbone", "dinov2_s_reg4");
+        let vit_base = refresh_cli(vit_base);
+        assert!(with_auto_rule(vit_base, &c, Some(6)).cli.ends_with("--set auto_rule=6"));
 
         let mut frontier = folo_vision::TrainConfig::for_arch("folo2-s");
         frontier.v2_plus = Some(true);

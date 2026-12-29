@@ -17,8 +17,21 @@ pub(super) fn config_of(
     dataset: String,
     arch: String,
     default_head: folo_vision::model::HeadMode,
-) -> TrainConfig {
-    TrainConfig {
+) -> Result<TrainConfig, CliError> {
+    let base = TrainConfig::for_recipe_and_optimizer(arch, args.recipe.into(), args.optimizer.into())
+        .map_err(|e| {
+            invalid_config(e.to_string())
+                .hint("pass a FOLO v2 architecture such as --model folo2-n or --model folo2-l, or use --recipe standard")
+        })?;
+    let (cos_lr, lr_schedule) = match args.lr_schedule {
+        Some(s) => {
+            let kind: LrScheduleKind = s.into();
+            (if kind == LrScheduleKind::Linear { false } else { args.cos_lr }, kind)
+        }
+        None if args.cos_lr => (true, base.lr_schedule),
+        None => (base.cos_lr, base.lr_schedule),
+    };
+    Ok(TrainConfig {
         name,
         dataset,
         data_format: crate::dataset::format_of(args.format),
@@ -32,8 +45,8 @@ pub(super) fn config_of(
         device: args.device.clone(),
         lr0: folo_vision::train::f32_decimal(args.lr0),
         lrf: args.lrf,
-        cos_lr: args.cos_lr,
-        lr_schedule: args.lr_schedule.map_or(LrScheduleKind::Linear, Into::into),
+        cos_lr,
+        lr_schedule,
         amp: args.amp,
         head: args.head.map_or(default_head, Into::into),
         warmup_epochs: args.warmup_epochs,
@@ -48,10 +61,10 @@ pub(super) fn config_of(
             scale: args.scale,
             translate: args.translate,
             close_mosaic: args.close_mosaic,
-            ..AugmentConfig::default()
+            ..base.augment
         },
-        ..TrainConfig::for_arch_and_optimizer(arch, args.optimizer.into())
-    }
+        ..base
+    })
 }
 
 /// Keys whose flags have side effects beyond setting the field; `--set` refuses them.
@@ -567,5 +580,140 @@ mod tests {
             apply_sets(TrainConfig::for_arch("folo2-n"), &["distill.teacher_weights=[0.6,0.4]".into()])
                 .unwrap_err();
         assert_eq!(no_distill.code, "invalid_config");
+    }
+
+    #[test]
+    fn recipe_cli_expansion_override_precedence_and_error_guards() {
+        use clap::Parser;
+        use folo_vision::train::OptimizerChoice;
+
+        let build = |cmd: &str| {
+            let args = super::super::tests::parse_train_cmd(cmd);
+            let base = config_of(
+                &args,
+                "r".into(),
+                "d".into(),
+                args.model.clone(),
+                folo_vision::model::HeadMode::O2m,
+            )?;
+            apply_sets(base, &args.set)
+        };
+
+        // 1. Standard preserves exact default behavior on v1 and v2.
+        let std_v1 = build("folo train --data d --model folo-n --recipe standard").unwrap();
+        assert_eq!(std_v1, build("folo train --data d --model folo-n").unwrap());
+        assert!(!std_v1.cos_lr && std_v1.lr_schedule == LrScheduleKind::Linear);
+
+        // 2. Frontier expands all zero-teacher breakthrough keys on folo2-*.
+        let fr = build("folo train --data d --model folo2-l --recipe frontier").unwrap();
+        fr.validate().unwrap();
+        assert_eq!(
+            (
+                fr.v2_fdr_loops,
+                fr.v2_fdr_cls_ctx,
+                fr.v2_fdr_edge_sample,
+                fr.v2_mhc_neck,
+                fr.v2_iou_head,
+                fr.v2_fullpad,
+                fr.v2_sparse_refine_k,
+                fr.v2_sparse_refine_layers,
+            ),
+            (Some(2), Some(true), Some(true), Some(true), Some(true), Some(true), Some(300), Some(2))
+        );
+        assert_eq!(
+            (
+                fr.sparse_cdn_gain,
+                fr.sparse_aux_gain,
+                fr.loss.mal_gamma,
+                fr.loss.dfl_ot_weight,
+                fr.loss.golsd_weight,
+                fr.loss.tal.eps_free,
+                fr.loss.tal.stal_min_px,
+            ),
+            (1.0, 0.5, 1.5, 0.25, 0.5, true, 16.0)
+        );
+        assert_eq!(
+            (
+                fr.augment.scale_min,
+                fr.augment.scale_max,
+                fr.augment.decay_epochs,
+                fr.multi_scale,
+                fr.multi_scale_interval,
+                fr.keep_last_epochs,
+                fr.ema_mode,
+                fr.cos_lr,
+                fr.lr_schedule,
+            ),
+            (Some(0.1), Some(2.0), 6, 0.25, 16, 5, folo_nn::EmaMode::Power, true, LrScheduleKind::Cosine)
+        );
+
+        // 3. Vit recipe selects scale-matched backbone, grad_checkpoint, and auto AdamW + LLRD.
+        let vit_s = build("folo train --data d --model folo2-s --recipe vit").unwrap();
+        let vit_l = build("folo train --data d --model folo2-l --recipe vit").unwrap();
+        assert_eq!(
+            (vit_s.v2_vit_backbone.as_deref(), vit_l.v2_vit_backbone.as_deref(), vit_l.grad_checkpoint),
+            (Some("vit_t"), Some("dinov2_s_reg4"), true)
+        );
+        assert_eq!(vit_l.resolve_optimizer(20_000, 80).kind, folo_nn::optim::OptimKind::AdamW);
+        assert_eq!(vit_l.resolved_backbone_lr(), (0.5, 0.85));
+
+        // 4. Explicit CLI flags and `--set` apply AFTER the recipe and cleanly override recipe fields.
+        let ov = build(
+            "folo train --data d --model folo2-l --recipe vit --optimizer adamw --lr0 0.0003 --batch 8 --amp \
+             --lr-schedule linear --mosaic 0.5 --set loss.mal_gamma=2.0 --set multi_scale=0.0 \
+             --set grad_checkpoint=false --set ema_mode=legacy --set backbone_lr_scale=0.2",
+        )
+        .unwrap();
+        ov.validate().unwrap();
+        assert_eq!(
+            (
+                ov.optimizer,
+                ov.lr0,
+                ov.batch,
+                ov.amp,
+                ov.effective_lr_schedule(),
+                ov.augment.mosaic,
+                ov.loss.mal_gamma,
+                ov.multi_scale,
+                ov.grad_checkpoint,
+                ov.ema_mode,
+                ov.resolved_backbone_lr(),
+            ),
+            (
+                OptimizerChoice::Adamw,
+                0.0003,
+                8,
+                true,
+                LrScheduleKind::Linear,
+                0.5,
+                2.0,
+                0.0,
+                false,
+                folo_nn::EmaMode::Legacy,
+                (0.2, 1.0),
+            )
+        );
+
+        // 5. Rejects v1 models on frontier/vit, and rejects `--recipe` with `--resume` or `--cloud`.
+        for cmd in [
+            "folo train --data d --model folo-n --recipe frontier",
+            "folo train --data d --model folo-s --recipe vit",
+        ] {
+            let err = build(cmd).unwrap_err();
+            assert_eq!(
+                (err.exit, err.code.as_str()),
+                (crate::output::ExitCode::Usage, "invalid_config"),
+                "{cmd}"
+            );
+            assert!(err.message.contains("folo2"), "{cmd}: {}", err.message);
+        }
+        for bad_cli in [
+            "folo train --resume r/weights/last.folo --recipe frontier",
+            "folo train --resume r/weights/last.folo --recipe standard",
+            "folo train --data d --cloud cc_1 --recipe frontier",
+        ] {
+            let err = crate::cli::Cli::try_parse_from(bad_cli.split_whitespace()).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{bad_cli}: {err}");
+        }
     }
 }

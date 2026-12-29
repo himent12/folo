@@ -471,6 +471,7 @@ impl Store for RealStore {
             InferenceTask::Predict,
             &ov,
         )
+        .and_then(|r| r.with_model_tables(guard.predictor.detector()))
         .map_err(engine_error)?;
         let final_max_det = clamp_predict_max_det(&mut options, resolved.max_det);
         let p = &mut guard.predictor;

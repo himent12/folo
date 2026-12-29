@@ -184,7 +184,7 @@ fn start(
     };
     let suffix = arch.strip_prefix("folo-").unwrap_or(&arch);
     let name = explicit_name.unwrap_or_else(|| format!("{ds_name}-{suffix}"));
-    let mut base = config_of(args, name.clone(), absolute(data_arg), arch, weights_head);
+    let mut base = config_of(args, name.clone(), absolute(data_arg), arch, weights_head)?;
     let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
     let prev_teacher = base.distill.as_ref().map(|d| d.teacher.clone());
     let mut cfg = apply_sets(base, &args.set)?;

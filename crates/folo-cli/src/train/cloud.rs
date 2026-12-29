@@ -44,6 +44,7 @@ const LOCAL_ONLY_FLAGS: &[&str] = &[
     "warmup_epochs",
     "patience",
     "auto_batch_target",
+    "recipe",
 ];
 const CLOUD_ONLY_CONN_FLAGS: &[&str] = &["data_dir", "server", "token", "tls_ca"];
 

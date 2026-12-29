@@ -462,7 +462,8 @@ fn run_folder(root: &TestDir, name: &str, lines: &str) -> (std::path::PathBuf, R
 
 fn to_cfg_args(args: TrainArgs) -> TrainConfig {
     apply_sets(
-        config_of(&args, "r".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m),
+        config_of(&args, "r".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m)
+            .unwrap(),
         &args.set,
     )
     .unwrap()
@@ -687,7 +688,7 @@ fn server_cli_commands_train_the_servers_config() {
         } else {
             args.model.clone()
         };
-        let got = config_of(&args, args.name.clone().unwrap(), data.into(), arch, file_head);
+        let got = config_of(&args, args.name.clone().unwrap(), data.into(), arch, file_head).unwrap();
         let mut want = folo_vision::TrainConfig::from_api_with_arch(&api, arch_override).unwrap();
         (want.dataset, want.data_format, want.workers) = (data.into(), want_format, got.workers);
         assert_eq!(got, want, "{}", cmd.cli);

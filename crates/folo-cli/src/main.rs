@@ -417,6 +417,7 @@ mod tests {
         };
         let c: folo_server::api::TrainConfig = serde_json::from_str(r#"{"dataset_id":"d"}"#).unwrap();
         assert_eq!(t.model, c.arch.as_str());
+        assert_eq!(t.recipe, crate::cli::RecipeArg::Standard);
         assert_eq!(
             (t.epochs, t.batch.fixed_or_default(), t.imgsz, t.seed),
             (c.epochs, c.batch, c.imgsz, c.seed)
@@ -470,6 +471,10 @@ mod tests {
         assert_eq!(opt["type"], "enum");
         assert_eq!(opt["possible_values"].as_array().unwrap().len(), 4);
         assert!(opt["possible_values"].to_string().contains("musgd"), "{}", opt["possible_values"]);
+        let recipe = find_arg(find_cmd(&d, "folo train").unwrap(), "recipe");
+        assert_eq!((&recipe["type"], &recipe["default"]), (&json!("enum"), &json!("standard")));
+        assert_eq!(recipe["possible_values"].as_array().unwrap().len(), 3);
+        assert_eq!(recipe["conflicts_with"], json!(["--cloud", "--resume"]));
     }
 
     #[test]

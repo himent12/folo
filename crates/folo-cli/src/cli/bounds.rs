@@ -172,7 +172,7 @@ macro_rules! define_args {
             #[doc = "With `--refine-edges`: runtime JSON Box-Edges coefficient table emitted by\n`bench/fusion/train_edges.py --json` (replaces the built-in COCO table)."]
             #[arg(long, value_name = "FILE", requires = "refine_edges", conflicts_with_all = $ct)]
             pub edge_table: Option<std::path::PathBuf>,
-            #[doc = "Ignore embedded rank and edge tables. Explicit --rank-table and --edge-table still apply."]
+            #[doc = "Ignore embedded rank and edge tables (also disables automatic activation under balanced/accurate presets). Explicit --rank-table and --edge-table still apply."]
             #[arg(long)]
             pub no_embedded_tables: bool,
         ] $($r)*);

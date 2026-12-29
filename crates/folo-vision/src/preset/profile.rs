@@ -539,8 +539,14 @@ pub fn profile_predictor_while(
         }
     }
 
-    let profile = CheckpointProfile::from_detector(predictor.detector());
-    let resolved = resolve_all_presets(&profile, cfg.task, &cfg.overrides)?;
+    let detector = predictor.detector();
+    let profile = CheckpointProfile::from_detector(detector);
+    let [fast, balanced, accurate] = resolve_all_presets(&profile, cfg.task, &cfg.overrides)?;
+    let resolved = [
+        fast.with_model_tables(detector)?,
+        balanced.with_model_tables(detector)?,
+        accurate.with_model_tables(detector)?,
+    ];
     for r in &resolved {
         r.predict_config().validate()?;
     }

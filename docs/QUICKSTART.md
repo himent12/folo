@@ -77,12 +77,7 @@ folo val --model runs/shapes-n/weights/best.folo --data datasets/shapes
 ([CLI.md](CLI.md#live-streaming-in-folo-predict)).
 `--save DIR` writes annotated image copies, and `--save-video PATH` exports an annotated `.mp4`/`.mkv`/`.webm` video
 with class labels, scores, and `#<track_id>` tags when `--track` is enabled (`ffmpeg` required for video/RTSP decoding
-and video export; HTTP MJPEG and `--stdin-rgb24` work with zero external tools). Both `predict` and `val` default to
-`--preset balanced` ([VISION.md](VISION.md#inference-presets-and-device-profiling-preset)): SEBF + DFL-Rank at IoU
-`0.78` on published COCO `o2m` models, SEBF at IoU `0.70` on custom `o2m` checkpoints (and plain top-k on `o2o`
-models), with `predict` defaults `--conf 0.25 --max-det 300` (`val` uses `--conf 0.001`). Pass `--preset fast` for
-plain NMS at IoU `0.70` or `--preset accurate` for higher accuracy (`folo profile` recommends a preset for your device
-and latency budget). On the 200 val images above, the mean was 9.2 ms per image end to end.
+and video export; HTTP MJPEG and `--stdin-rgb24` work with zero external tools). Both `predict` and `val` default to `--preset balanced` ([VISION.md](VISION.md#inference-presets-and-device-profiling-preset)): when a checkpoint embeds `folo.rank_table` or `folo.edge_table` calibration metadata, `balanced` (and `accurate`) activate them automatically out of the box (including `iou_alpha = 0` for 27-feature IoU tables) without extra flags; otherwise `balanced` uses SEBF + DFL-Rank at IoU `0.78` on published COCO `o2m` models, SEBF at IoU `0.70` on custom `o2m` checkpoints (and plain top-k on `o2o` models), with `predict` defaults `--conf 0.25 --max-det 300` (`val` uses `--conf 0.001`). Pass `--preset fast` for plain NMS at IoU `0.70` (skipping embedded tables) or `--preset accurate` for higher accuracy (`folo profile` recommends a preset for your device and latency budget). On the 200 val images above, the mean was 9.2 ms per image end to end.
 
 `val` reports mAP50, mAP50-95, precision and recall, overall and per class, computed as pycocotools does
 ([METRICS.md](METRICS.md)). Add `--split test` to evaluate on a test split. On a COCO dataset, `--coco` adds the
@@ -128,9 +123,12 @@ with the last 10 epochs mosaic-free, HSV, flips, scale and translate jitter, and
 
 ```sh
 folo train --data my-data --model folo-s --epochs 100 --imgsz 640
+folo train --data my-data --model folo2-l --recipe frontier --amp          # zero-teacher FOLO v2 CNN frontier recipe
+folo train --data my-data --model folo2-l --recipe vit --amp               # zero-teacher FOLO v2 ViT+STA + auto AdamW/LLRD
 ```
 
 Things to know:
+- **Zero-teacher recipes (`--recipe`)**: pass `--recipe frontier` for FOLO v2's full zero-teacher CNN stack or `--recipe vit` for a scale-matched ViT+STA backbone (`vit_t` on `n`/`s`, `dinov2_s_reg4` on `m`/`l`/`x`) with gradient checkpointing and automatic `AdamW` + LLRD (`auto` rule 7). Any explicit flag or `--set key=val` cleanly overrides the recipe.
 - **Training from scratch** supports both detector families: FOLO v1 (`folo-n`, `folo-s`, `folo-m`, `folo-l`, `folo-x`)
   and FOLO v2-Iso (`folo2-n`, `folo2-s`, `folo2-m`, `folo2-l`, `folo2-x`).
   The standard v1 Nano has 2.6 M parameters and 6.5 GFLOPs at 640, and Small has 9.5 M

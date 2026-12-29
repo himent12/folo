@@ -809,10 +809,30 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
     ]);
 
     t.ok("weights tables @folo2-iou.folo -o @embedded.folo --rank-table @rank27.json");
+    // Out-of-the-box: default `val` and `predict` auto-enable embedded 27-feature rank_table and auto-set iou_alpha=0.0.
+    let oob_val = t.ok("val --model @embedded.folo --data {1}");
+    assert_match(
+        &oob_val,
+        json!({"rank_table":"embedded","rank_table_features":27,"score":"dfl-rank","fusion":"sebf","iou_alpha":0.0}),
+    );
+    assert!(varr(&oob_val["effective"]["notes"]).iter().any(|n| vs(n).contains("iou_alpha=0.0")));
+    let oob_pred = t.ok("predict --model @embedded.folo {2}");
+    assert_match(&oob_pred, json!({"rank_table":"embedded","rank_table_features":27,"iou_alpha":0.0}));
+    assert_eq!(
+        (&oob_pred["effective"]["score"], &oob_pred["effective"]["fusion"]),
+        (&json!("dfl-rank"), &json!("sebf"))
+    );
+    // Explicit conflicting `--iou-alpha 0.5` fails closed; `--preset fast` and `--no-embedded-tables` stay unforced.
     t.bad_msgs(&[
-        ("--iou-alpha 0", "val --model @embedded.folo --data {1} --score dfl-rank"),
-        ("embedded 27-feature", "predict --model @embedded.folo {2} --score dfl-rank"),
+        ("iou_alpha == 0.0", "val --model @embedded.folo --data {1} --iou-alpha 0.5"),
+        ("embedded 27-feature", "predict --model @embedded.folo {2} --score dfl-rank --iou-alpha 0.5"),
     ]);
+    let fast_pred = t.ok("predict --model @embedded.folo {2} --preset fast");
+    assert_omits(&fast_pred, &["rank_table", "rank_table_features"]);
+    assert_eq!(
+        (&fast_pred["effective"]["score"], &fast_pred["effective"]["fusion"]),
+        (&json!("none"), &json!("none"))
+    );
     let embedded = t.ok("val --model @embedded.folo --data {1} --score dfl-rank --iou-alpha 0 --save-thresholds @embedded.json");
     assert_match(&embedded, json!({"rank_table":"embedded","rank_table_features":27}));
     assert_eq!(
@@ -897,6 +917,15 @@ fn val_and_predict_runtime_edge_table_end_to_end() {
 
     let p_cus = t.lines("predict --model @folo-n-edges.folo --refine-edges --edge-table @edges-custom.json {1} --conf 0.0 --max-det 10");
     t.ok("weights tables @folo-n-edges.folo -o @embedded.folo --edge-table @edges-custom.json");
+    // Out-of-the-box: default `predict` without `--refine-edges` auto-enables the embedded edge table.
+    let oob_edge = t.lines("predict --model @embedded.folo {1} --conf 0 --max-det 10");
+    assert_eq!(oob_edge[0]["boxes"], p_cus[0]["boxes"]);
+    assert_match(oob_edge.last().unwrap(), json!({"refine_edges": true, "edge_table": "embedded"}));
+    for off in ["--preset fast", "--no-refine-edges", "--no-embedded-tables"] {
+        let skipped = t.ok(&format!("predict --model @embedded.folo {{1}} --conf 0 --max-det 10 {off}"));
+        assert_eq!(skipped["effective"]["refine_edges"], json!(false), "{off}");
+        assert_omits(&skipped, &["edge_table", "edge_table_fingerprint"]);
+    }
     let flags = "predict --model @embedded.folo --refine-edges {1} --conf 0 --max-det 10";
     let auto = t.lines(flags);
     assert_eq!(auto[0]["boxes"], p_cus[0]["boxes"]);
