@@ -99,6 +99,60 @@ class TestAbiAndDevices(unittest.TestCase):
 
 
 class TestImageNormalization(unittest.TestCase):
+    def test_numpy_bgr_layouts_and_frame_reuse(self) -> None:
+        if (np := _helpers.optional_import("numpy")) is None:
+            self.skipTest("NumPy not installed")
+        for channels in (3, 4):
+            frame = np.arange(3 * 7 * channels, dtype=np.uint8).reshape(3, 7, channels)
+            readonly = np.frombuffer(b"!" + frame.tobytes(), dtype=np.uint8, offset=1).reshape(frame.shape)
+            padded_pixels = np.pad(frame, ((0, 0), (0, 0), (0, 1)))[..., :channels]
+            batch = []
+            for source in (frame, readonly, padded_pixels, np.asfortranarray(frame),
+                           frame[:, 1:6], readonly[:, ::2], frame[::-1, ::-1],
+                           frame[..., ::-1], frame.transpose(1, 0, 2), np.broadcast_to(frame[:1], frame.shape)):
+                with self.subTest(channels=channels, strides=source.strides, writable=source.flags.writeable):
+                    height, width, _ = source.shape
+                    before = source.tobytes()
+                    expected = source[..., ::-1].tobytes() if channels == 3 else _helpers.bgra_to_rgba(before)
+                    norm = _memory(source, bgr=True)
+                    self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes), (width, height, channels, 0))
+                    # The serialization fallback produces identical pixels but loses the fast path.
+                    if channels == 4 and source.flags.c_contiguous:
+                        self.assertIsInstance(norm.keepalive[0], bytearray)
+                    else:
+                        self.assertIs(type(norm.keepalive), np.ndarray)
+                        self.assertIsNot(norm.keepalive, source)
+                        self.assertTrue(norm.keepalive.flags.owndata)
+                        self.assertEqual(norm.ptr, norm.keepalive.ctypes.data)
+                    self.assertEqual(_pixels(norm), expected)
+                    self.assertEqual(source.tobytes(), before)
+                    batch.append((norm, expected))
+
+            # A capture loop can overwrite the input while the converted images are still in a batch.
+            frame.fill(0)
+            for norm, expected in batch:
+                self.assertEqual(_pixels(norm), expected)
+
+    def test_numpy_bgr_mask_fill_and_validation(self) -> None:
+        if (np := _helpers.optional_import("numpy")) is None:
+            self.skipTest("NumPy not installed")
+        frame = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
+        masked = np.ma.masked_array(frame, mask=frame % 4 == 0, fill_value=231)
+        for source in (masked, masked[:, 1:]):
+            self.assertEqual(_pixels(_memory(source, bgr=True)), source.filled()[..., ::-1].tobytes())
+
+        class CustomArray(np.ndarray):
+            def tobytes(self) -> bytes:
+                return b"\xa5" * self.size
+
+        for source in (frame, np.zeros((2, 4, 4), dtype=np.uint8)[:, ::2]):
+            custom = source.view(CustomArray)
+            self.assertEqual(_pixels(_memory(custom, bgr=True)), custom.tobytes())
+
+        for invalid in (frame.astype(np.int8), frame[:0], frame[..., :2]):
+            with self.assertRaises(FoloInvalidImageError):
+                normalize_source(invalid, bgr=True)
+
     def test_bgra_swaps_only_red_and_blue_and_skips_padding(self) -> None:
         width, height, row = 17, 3, 68
         pixels = bytes((i * 73 + 19) % 256 for i in range(row * height))

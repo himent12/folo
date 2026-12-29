@@ -168,3 +168,6 @@ jobs:
           FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
           FOLO_CLI="$target_dir/debug/folo" \
           PYTHONPATH=python bash tools/test-tmp.sh python -m unittest discover -s python/tests -p "test_*.py" -v
+          # Require NumPy here so the optional array tests cannot silently skip on a clean runner.
+          "$FOLO_ONNX_PYTHON" -c "import numpy"
+          PYTHONPATH=python:python/tests bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest -v test_unit.TestImageNormalization
