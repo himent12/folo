@@ -216,7 +216,7 @@ fn stem_spd12_f32_tensor_handles_non_contiguous_errors_and_queued_writer_without
         recycle(got);
     }
 
-    // 2. Non-F32 and wrong-channel inputs return Err cleanly.
+    // 2. Non-F32 and wrong-channel inputs return Err cleanly; empty offset views succeed across 1t/4t.
     let mut scratch = alloc(n, o, ohw);
     let x_f16 = Tensor::zeros([n, 3, h, w]).to_dtype(DType::F16).unwrap();
     assert!(stem_spd12_f32_tensor(&x_f16, &cv, QOut::U8 { data: &mut scratch, grid: out_grid }).is_err());
@@ -224,12 +224,31 @@ fn stem_spd12_f32_tensor_handles_non_contiguous_errors_and_queued_writer_without
     assert!(stem_spd12_f32_tensor(&x_c4, &cv, QOut::U8 { data: &mut scratch, grid: out_grid }).is_err());
     recycle(scratch);
 
-    // 3. FIFO 2-worker Rayon pool with a queued sibling `fill_assign` writer on the same input tensor:
-    //    must never deadlock (no read guard spans `run_par`) and must produce a tear-free output matching either
-    //    the pre-write or post-write tensor.
+    let x_empty_off = Tensor::zeros([0, 4]).narrow(1, 1, 3).unwrap().reshape([0, 3, h, w]).unwrap();
+    for t in [1usize, 4] {
+        let mut empty_out = alloc(0, o, ohw);
+        with_threads(t, || {
+            stem_spd12_f32_tensor(&x_empty_off, &cv, QOut::U8 { data: &mut empty_out, grid: out_grid })
+                .unwrap();
+        });
+        recycle(empty_out);
+    }
+
+    // 3. Genuine breadth-first (FIFO) 2-worker Rayon pool with a queued sibling `fill_assign` writer on the
+    //    same input tensor: when worker 2 is occupied, nested `run_par` joins pop the older queued writer on
+    //    worker 1 before running the second band. Must finish within the timeout (no read guard spans `run_par`)
+    //    and produce a tear-free output matching either the pre-write or post-write tensor.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        struct ReleaseOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        #[allow(deprecated)]
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).breadth_first().build().unwrap();
         let mut want_a = alloc(n, o, ohw);
         let mut want_b = alloc(n, o, ohw);
         stem_spd12_f32(
@@ -249,34 +268,38 @@ fn stem_spd12_f32_tensor_handles_non_contiguous_errors_and_queued_writer_without
             QOut::U8 { data: &mut want_b, grid: out_grid },
         );
 
+        let cv_arc = std::sync::Arc::new(cv);
         for iter in 0..8 {
             let x = Tensor::full([n, 3, h, w], 0.1);
-            let mut got = alloc(n, o, ohw);
-            let barrier = std::sync::Barrier::new(2);
-            let busy_done = std::sync::atomic::AtomicBool::new(false);
-            pool.scope(|s| {
-                // Occupy worker 2 while worker 1 runs the fused stem with a FIFO-queued writer on `x`.
-                s.spawn(|_| {
-                    barrier.wait();
-                    while !busy_done.load(std::sync::atomic::Ordering::Acquire) {
-                        std::hint::spin_loop();
-                    }
-                });
-                s.spawn(|_| {
-                    barrier.wait();
-                    rayon::scope_fifo(|sf| {
-                        let got_ref = &mut got;
-                        sf.spawn_fifo(|_| {
-                            stem_spd12_f32_tensor(&x, &cv, QOut::U8 { data: got_ref, grid: out_grid })
-                                .unwrap();
-                        });
-                        sf.spawn_fifo(|_| {
-                            x.fill_assign(0.85).unwrap();
-                        });
-                    });
-                    busy_done.store(true, std::sync::atomic::Ordering::Release);
-                });
+            let cv_ref = std::sync::Arc::clone(&cv_arc);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let busy_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (b_spin, d_spin) = (std::sync::Arc::clone(&barrier), std::sync::Arc::clone(&busy_done));
+            pool.spawn(move || {
+                b_spin.wait();
+                while !d_spin.load(std::sync::atomic::Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
             });
+            pool.spawn(move || {
+                barrier.wait();
+                let _release = ReleaseOnDrop(&busy_done);
+                let mut got = alloc(n, o, ohw);
+                rayon::join(
+                    || {
+                        stem_spd12_f32_tensor(&x, &cv_ref, QOut::U8 { data: &mut got, grid: out_grid })
+                            .unwrap();
+                    },
+                    || {
+                        x.fill_assign(0.85).unwrap();
+                    },
+                );
+                let _ = tx.send(got);
+            });
+            let got = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("queued writer deadlock at iter {iter}"));
             assert!(
                 got[..words] == want_a[..words] || got[..words] == want_b[..words],
                 "queued writer iter {iter}: output torn between pre-write and post-write snapshots"

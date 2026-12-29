@@ -632,6 +632,10 @@ pub fn stem_spd12_f32_tensor(x: &crate::Tensor, cv: &QConv, mut out: QOut<'_>) -
         cv.c == 12 && cv.pointwise() && cv.parts.len() == 1,
         "{OP}: expected single-part 1×1 conv with 12 input channels"
     );
+    if n == 0 || h == 0 || w == 0 {
+        stem_spd12_f32(&[], n, h, w, cv, out);
+        return Ok(());
+    }
     if let Some(range) = x.layout().contiguous_range() {
         if rayon::current_num_threads() <= 1 {
             let guard = x.cell().read();

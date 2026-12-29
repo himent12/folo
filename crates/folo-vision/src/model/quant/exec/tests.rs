@@ -277,42 +277,53 @@ fn stem_v2_fused_spd12_matches_pack_plus_conv_and_invalidates_on_mutation() {
         assert_eq!(after_b, run_stem(Some(&x_rgb0)));
     }
 
-    // Queued sibling writer in a 2-worker FIFO Rayon pool must never deadlock `stem_v2_impl`.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let bf_pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        let x_race = Tensor::full([1, 3, 16, 16], 0.25);
-        let barrier = std::sync::Barrier::new(2);
-        let done = std::sync::atomic::AtomicBool::new(false);
-        bf_pool.scope(|s| {
-            s.spawn(|_| {
-                barrier.wait();
-                while !done.load(std::sync::atomic::Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-            });
-            s.spawn(|_| {
-                barrier.wait();
-                rayon::scope_fifo(|sf| {
-                    sf.spawn_fifo(|_| {
-                        let local_pool = Rc::new(RefCell::new(ScratchPool::default()));
-                        let mut exec = test_exec(&plan, &local_pool);
-                        let act = exec.stem_v2_impl("stem", &stem, &x_race).unwrap();
-                        assert_eq!(act.dims(), [1, o, 8, 8]);
-                    });
-                    sf.spawn_fifo(|_| {
-                        x_race.fill_assign(0.75).unwrap();
-                    });
-                });
-                done.store(true, std::sync::atomic::Ordering::Release);
-            });
-        });
-    }
-
     // Non-1x1 SPD stem must fall back cleanly to the unpacked path without panicking.
     let mut k3_stem = StemV2 { conv: fused_conv(&mut rng, 12, o, 3, 1), spd: true };
     k3_stem.fuse_().unwrap();
     let mut exec = test_exec(&plan, &pool);
     let act = exec.stem_v2_impl("stem", &k3_stem, &x_f32).unwrap();
     assert_eq!(act.dims(), [n, o, oh, ow]);
+
+    // Queued sibling writer in a genuine breadth-first 2-worker Rayon pool must never deadlock `stem_v2_impl`.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        struct ReleaseOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let bf_pool = crate::test_util::breadth_first_pool(2);
+        let x_race = Tensor::full([1, 3, 16, 16], 0.25);
+        let plan_arc = Arc::new(plan);
+        let stem_arc = Arc::new(stem);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (b_spin, d_spin) = (Arc::clone(&barrier), Arc::clone(&done));
+        bf_pool.spawn(move || {
+            b_spin.wait();
+            while !d_spin.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+        });
+        bf_pool.spawn(move || {
+            barrier.wait();
+            let _release = ReleaseOnDrop(&done);
+            rayon::join(
+                || {
+                    let local_pool = Rc::new(RefCell::new(ScratchPool::default()));
+                    let mut exec = test_exec(&plan_arc, &local_pool);
+                    let act = exec.stem_v2_impl("stem", &stem_arc, &x_race).unwrap();
+                    assert_eq!(act.dims(), [1, o, 8, 8]);
+                },
+                || {
+                    x_race.fill_assign(0.75).unwrap();
+                },
+            );
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer in stem_v2_impl");
+    }
 }
