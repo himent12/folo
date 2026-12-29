@@ -602,12 +602,17 @@ fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
         gt_verify: true,
         iou_gain: 0.125,
         close_scale: 0.25,
+        anneal: folo_vision::DistillAnneal::Cosine,
         ..DistillConfig::new(&path)
     };
     for expected in [
         DistillConfig::new(path),
         teacher.clone(),
-        DistillConfig { close_scale: 0.0, ..DistillConfig::new_vfm(&bank, 1.0) },
+        DistillConfig {
+            close_scale: 0.0,
+            anneal: folo_vision::DistillAnneal::Linear,
+            ..DistillConfig::new_vfm(&bank, 1.0)
+        },
         DistillConfig { vfm_dir: Some(bank.clone()), vfm_gain: 0.5, ..teacher },
     ] {
         wr(dir.join("config.json"), json!({"train":{"distill":expected}}).to_string());

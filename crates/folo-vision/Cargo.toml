@@ -23,8 +23,7 @@ folo-gpu.workspace = true
 folo-nn.workspace = true
 rayon.workspace = true
 serde.workspace = true
-# Preserve the exact f64 group rates in folo.optim, including products of layer decay factors.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 

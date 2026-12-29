@@ -10,7 +10,10 @@ fn backbone_path(name: &str) -> Option<&str> {
 }
 
 fn block_index(path: &str) -> Option<usize> {
-    path.strip_prefix("blocks.")?.split_once('.')?.0.parse().ok()
+    // ModuleList uses block0, block1, ...; also accept the dotted blocks.0 convention.
+    let rest = path.strip_prefix("blocks.").or_else(|| path.strip_prefix("block"))?;
+    let (index, _) = rest.split_once('.')?;
+    index.parse().ok()
 }
 
 /// Zero-based (parameter depth, final depth). Only top-level ViT blocks count, never e.g. PSA blocks.
@@ -25,10 +28,9 @@ fn backbone_param_depth(name: &str, max_vit_blocks: usize) -> Option<(usize, usi
         "psa" | "hyper" => (4, 4),
         s if s.starts_with("aifi") => (4, 4),
         "patch_embed" | "pos_embed" | "register_tokens" | "cls_token" => (0, last),
-        "blocks" => (block_index(path)? + 1, last),
         "norm" => (last, last),
         s if s.starts_with("sta_") => (last, last),
-        _ => return None,
+        _ => (block_index(path)? + 1, last),
     })
 }
 
@@ -94,6 +96,37 @@ pub(super) fn split_groups(groups: Vec<ParamGroup>, scale: f64, decay: f64) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vit_block_names_scale_all_twelve_layers_and_ignore_nested_blocks() {
+        for prefix in ["backbone.", "backbone.vit."] {
+            for block in ["block", "blocks."] {
+                let mut expected = vec![
+                    (format!("{prefix}patch_embed.proj.weight"), 13),
+                    (format!("{prefix}pos_embed"), 13),
+                    (format!("{prefix}register_tokens"), 13),
+                    (format!("{prefix}norm.weight"), 0),
+                    (format!("{prefix}sta_p3.weight"), 0),
+                    ("backbone.psa.block0.attn.weight".into(), 0),
+                    ("backbone.unknown.block99.weight".into(), 0),
+                ];
+                for i in 0..12 {
+                    expected.push((format!("{prefix}{block}{i}.attn.weight"), 12 - i));
+                }
+                let params =
+                    expected.iter().map(|(n, _)| (n.clone(), folo_core::Tensor::zeros([1]))).collect();
+                let groups = split_groups(vec![ParamGroup::new("decay", params).lr(1.0)], 0.25, 0.5);
+                for (name, distance) in expected {
+                    let g = groups.iter().find(|g| g.params.iter().any(|(n, _)| n == &name)).unwrap();
+                    assert_eq!(g.base_lr, 0.25 * 0.5_f64.powi(distance), "{name}");
+                }
+            }
+        }
+        assert_eq!(backbone_param_depth("backbone.psa.block0.attn.weight", 12), Some((4, 4)));
+        for name in ["head.block0.weight", "backbone.unknown.block0.weight", "backbone.block0x.weight"] {
+            assert_eq!(backbone_param_depth(name, 12), None, "{name}");
+        }
+    }
 
     #[test]
     fn vit_depth_uses_the_deepest_block_across_all_base_groups() {

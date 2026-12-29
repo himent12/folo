@@ -32,13 +32,13 @@ fn batch_targets(
 
 // The first closed epoch is the endpoint. With no closure, use the last observed epoch.
 fn distill_scale(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> f32 {
-    if closing > 0 && epoch >= epochs - closing {
+    if closing > 0 && epoch >= epochs.saturating_sub(closing) {
         return cfg.close_scale;
     }
     if cfg.anneal == DistillAnneal::None || cfg.close_scale == 1.0 || epoch == 0 {
         return 1.0;
     }
-    let end = epochs - closing.max(1);
+    let end = epochs.saturating_sub(closing.max(1));
     if epoch >= end {
         return cfg.close_scale;
     }

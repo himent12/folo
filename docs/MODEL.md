@@ -990,9 +990,11 @@ For a parameter at depth `d` and final depth `D`, the multiplier is
 | 4 | `psa`, `hyper`, `aifi*` |
 
 For ViT parameter names under `backbone.` or `backbone.vit.`, patch and position embeddings and register/class
-tokens have depth 0. Block `blocks.i` has depth `i + 1`. The final `norm` and `sta_*` have depth `B + 1`,
-where `B` is one plus the largest block index across all groups. Unrecognized backbone parameters keep
-the flat backbone multiplier. The grouping rule does not add a new detector architecture.
+tokens have depth 0. Top-level `block<N>` (FOLO's `ModuleList` naming) and `blocks.<N>` both have depth
+`N + 1`. The final `norm` and `sta_*` have depth `B + 1`, where `B` is one plus the largest top-level
+block index across all groups. For 12 blocks the decay exponents are 13 for embeddings and tokens,
+12 for `block0`, 1 for `block11` and 0 for the final norm and adapters. Nested CNN names such as
+`backbone.psa.block0` retain their stage depth. Unrecognized backbone parameters keep the flat multiplier.
 
 When `--weights` matches the target detector's family and scale, the trainer inherits the source BatchNorm
 epsilon (`bn_eps`), even if the class count changes. This keeps the same denominator `√(running_var + ε)`

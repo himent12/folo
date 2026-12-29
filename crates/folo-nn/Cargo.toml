@@ -16,7 +16,8 @@ folo-core.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Preserve the exact f64 group rates in folo.optim, including products of layer decay factors.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 
 # MoveFileExW for io::publish_new (a rename that never replaces a file; std's rename always replaces).

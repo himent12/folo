@@ -341,8 +341,15 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
             }
         }
     }
-    if d.has_any_active_term() && d.close_scale != start.close_scale {
-        push_set(&mut cmd, "distill.close_scale", d.close_scale);
+    if d.has_any_active_term() {
+        if d.close_scale != start.close_scale {
+            push_set(&mut cmd, "distill.close_scale", d.close_scale);
+        }
+        if d.anneal != start.anneal
+            && let Ok(serde_json::Value::String(schedule)) = serde_json::to_value(d.anneal)
+        {
+            push_set(&mut cmd, "distill.anneal", schedule);
+        }
     }
     refresh_cli(cmd)
 }
@@ -592,6 +599,27 @@ mod tests {
     }
 
     #[test]
+    fn recorded_distillation_annealing_requires_an_active_teacher_or_bank() {
+        let dir = TestDir::new("cli-distill-anneal");
+        for (distill, expected) in [
+            (
+                json!({"teacher":"folo-s", "anneal":"cosine", "close_scale":0.25}),
+                Some("distill.anneal=cosine"),
+            ),
+            (json!({"vfm_dir":"features", "vfm_gain":1.0, "anneal":"linear"}), Some("distill.anneal=linear")),
+            (json!({"teacher":"folo-s", "anneal":"none"}), None),
+            (json!({"anneal":"cosine"}), None),
+        ] {
+            write_cfg(&dir, json!({"distill":distill}));
+            let base = train_command(&cfg(), "data", DatasetFormat::Auto, None);
+            let cmd = with_distill(base, recorded_distill(&dir));
+            let settings =
+                cmd.argv.windows(2).filter(|w| w[0] == "--set" && w[1].starts_with("distill.anneal="));
+            assert!(settings.map(|w| w[1].as_str()).eq(expected), "{}", cmd.cli);
+        }
+    }
+
+    #[test]
     fn recorded_pins_and_checkpoint_fallback() {
         let dir = TestDir::new("cli-recorded");
         let mut c = cfg();
@@ -703,7 +731,13 @@ mod tests {
         };
         ckpt("best.folo", json!({ "auto_rule": 2 }));
         assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(2), Some(100)));
-        ckpt("last.folo", json!({ "auto_rule": 4, "warmup_floor": 0 }));
+        ckpt(
+            "last.folo",
+            json!({ "auto_rule": 4, "warmup_floor": 0, "distill": {"teacher":"folo-s", "anneal":"cosine"} }),
+        );
+        assert!(
+            with_distill(base(&c), recorded_distill(&ckpt_dir)).cli.ends_with("--set distill.anneal=cosine")
+        );
         assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(4), Some(0)));
         let mut recipe = folo_vision::TrainConfig::from_api_with_arch(&c, None).unwrap();
         recipe.augment.scale_min = Some(0.2);

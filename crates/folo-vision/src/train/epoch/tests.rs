@@ -93,6 +93,8 @@ fn annealing_reaches_the_floor_at_closure_or_the_last_epoch() {
             }
             assert_eq!(super::distill_scale(&d, 0, 1, 0), 1.0);
             assert_eq!(super::distill_scale(&d, 0, 1, 1), close_scale);
+            assert_eq!(super::distill_scale(&d, 0, 1, u32::MAX), close_scale);
+            assert_eq!(super::distill_scale(&d, u32::MAX, 0, 0), close_scale);
             assert_eq!(super::distill_scale(&d, 1, 2, 0), close_scale);
             assert_eq!(super::distill_scale(&d, 1, 2, 1), close_scale);
             let flat = DistillConfig { anneal: None, ..d };
