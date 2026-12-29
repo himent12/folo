@@ -1,6 +1,6 @@
 # How FOLO computes detection metrics
 
-Implementation: `crates/folo-vision/src/metrics.rs` (`Evaluator`; the full COCOeval with crowd regions, area
+Implementation: `crates/folo-vision/src/metrics/` (`Evaluator`; the full COCOeval with crowd regions, area
 buckets and AR is `CocoEval`, [below](#full-cocoeval-crowd-regions-area-buckets-ar)). Tests with hand-computed
 answers and parity with pycocotools on 24 seeded scenarios:
 `crates/folo-vision/tests/detect/metrics_coco.rs` (see [Parity with pycocotools](#parity-with-pycocotools)).
@@ -40,6 +40,12 @@ For one image and one class `k`:
 2. For each threshold `t`, walk the predictions in that order. Each one is matched to the **not yet matched** ground
    truth of class `k` with the highest IoU, provided that IoU is `>= t` (ties: the later ground truth, as in
    pycocotools' loop). A matched prediction is a true positive (TP) at `t`, otherwise a false positive (FP).
+
+`Evaluator` computes the overlaps for one prediction at a time and keeps only those at or above 0.50.
+Each truth has one matched bit per threshold. With a single eligible truth, the prediction claims all
+its still-free thresholds up to the IoU. With several, the greedy choice runs independently at each
+threshold. For example, a higher-scoring prediction at IoU 0.60 can leave a duplicate at IoU 0.80
+as a false positive at 0.50 and a true positive at 0.75.
 
 Consequences: a duplicate detection of an already matched object is a FP; a prediction of the wrong class is a FP for
 its class and the object is a miss for its own class; there is no "ignore" region (FOLO datasets have no crowd
