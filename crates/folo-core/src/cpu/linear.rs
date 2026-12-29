@@ -148,7 +148,7 @@ mod tests {
         let z = crate::cpu::try_swiglu_ffn(&x, &gate, &down)?.unwrap();
         check(&row, &down, true)?;
         assert_ne!(to_f32(&y), to_f32(&z));
-        assert!(to_f32(&z).chunks_exact(256).all(|r| r[0] == 0.));
+        assert!(to_f32(&z).as_chunks::<256>().0.iter().all(|r| r[0] == 0.));
         Ok(())
     }
 
