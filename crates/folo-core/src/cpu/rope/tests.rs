@@ -1,7 +1,6 @@
 use super::*;
 use crate::DType;
-use crate::cpu::poison_uninit;
-use crate::cpu::test_support::{assert_tensor_same, to_f32, with_threads_no_grad};
+use crate::cpu::test_support::{assert_tensor_same, to_f32, with_poison_uninit, with_threads_no_grad};
 use crate::ops::qkv_bwd_composite_for_test;
 use crate::rng::Rng;
 use crate::testing::{GradCheck, grad_check_with};
@@ -633,17 +632,8 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         rope2d: Some((&ch, &sh, &cw, &sw, gh, gw)),
     };
 
-    // Tightly scope `poison_uninit` around serial strided + parallel contiguous kernel calls only.
-    {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                poison_uninit(false);
-            }
-        }
-        poison_uninit(true);
-        let _restore = Restore;
-
+    // Serialize `poison_uninit` across parallel unit tests via the shared `test_support` guard.
+    with_poison_uninit(|| -> Result<()> {
         let y_r = rope2d_cpu(&x, &ch, &sh, &cw, &sw, false)?;
         let y_rs = rope2d_cpu(&x_strided, &ch, &sh, &cw, &sw, true)?;
         assert!(to_f32(&y_r).iter().all(|v| v.is_finite()));
@@ -678,7 +668,8 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         assert!(to_f32(dqkv.as_ref().unwrap()).iter().all(|val| val.is_finite()));
         assert!(to_f32(dwq.as_ref().unwrap()).iter().all(|val| val.is_finite()));
         assert!(dwk.is_none());
-    }
+        Ok(())
+    })?;
 
     // Native-only concurrent writer, aliased-table, AB-BA `scale_many_`, and FIFO deadlock stress tests.
     #[cfg(not(target_arch = "wasm32"))]
