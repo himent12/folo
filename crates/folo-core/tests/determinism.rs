@@ -302,3 +302,39 @@ fn philox_and_world_primitives_are_bitwise_reproducible() -> Result<()> {
     });
     Ok(())
 }
+
+#[test]
+fn flash_attn_general_shapes_are_bitwise_reproducible() -> Result<()> {
+    let mut r = Rng::seed(24);
+    let (q_vit, k_vit, v_vit) = (
+        rn(&mut r, &[2, 4, 100, 64], 0.8),
+        rn(&mut r, &[2, 4, 100, 64], 0.8),
+        rn(&mut r, &[2, 4, 100, 64], 0.8),
+    );
+    let (q_c, k_c, v_c) = (
+        rn(&mut r, &[1, 4, 73, 48], 0.8),
+        rn(&mut r, &[1, 4, 73, 48], 0.8),
+        rn(&mut r, &[1, 4, 73, 48], 0.8),
+    );
+    let (q_kv, k_kv, v_kv) = (
+        rn(&mut r, &[1, 8, 1, 64], 0.8),
+        rn(&mut r, &[1, 8, 137, 64], 0.8),
+        rn(&mut r, &[1, 8, 137, 64], 0.8),
+    );
+    let (q_d, k_d, v_d) = (
+        rn(&mut r, &[2, 6, 45, 12], 0.8),
+        rn(&mut r, &[2, 6, 45, 12], 0.8),
+        rn(&mut r, &[2, 6, 45, 12], 0.8),
+    );
+    assert_reproducible("flash_attn_general", &|| {
+        let _ng = no_grad();
+        Ok(vec![
+            Tensor::flash_attn_with(&q_vit, &k_vit, &v_vit, 0.125, false, 0, true)?,
+            Tensor::flash_attn_with(&q_vit, &k_vit, &v_vit, 0.125, false, 0, false)?,
+            Tensor::flash_attn_with(&q_c, &k_c, &v_c, 0.144, true, 0, true)?,
+            Tensor::flash_attn_with(&q_kv, &k_kv, &v_kv, 0.125, true, 136, true)?,
+            Tensor::flash_attn_with(&q_d, &k_d, &v_d, 0.288, false, 0, false)?,
+        ])
+    });
+    Ok(())
+}

@@ -97,6 +97,20 @@ pub(crate) fn with_threads_no_grad<R: Send>(threads: usize, f: impl FnOnce() -> 
     })
 }
 
+/// Run `f` with `cpu::poison_uninit(true)` serialized across parallel unit tests and restored on drop.
+pub(crate) fn with_poison_uninit<R>(f: impl FnOnce() -> R) -> R {
+    static POISON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Guard<'a>(std::sync::MutexGuard<'a, ()>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            crate::cpu::poison_uninit(false);
+        }
+    }
+    let _g = Guard(POISON_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    crate::cpu::poison_uninit(true);
+    f()
+}
+
 pub(crate) fn hash_data(len: usize, seed: u32) -> Vec<f32> {
     (0..len)
         .map(|i| (((i as u32).wrapping_mul(2654435761).wrapping_add(seed) >> 8) % 1000) as f32 / 500.0 - 1.0)

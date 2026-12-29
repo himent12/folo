@@ -539,9 +539,7 @@ mod tests {
             Tensor::randn([32], 0.0, 0.1, &mut rng),
         );
         let want = ref_stem(&x, &w, Some(&b))?;
-        crate::cpu::poison_uninit(true);
-        let got = try_stem_spd12_silu(&x, &w, Some(&b));
-        crate::cpu::poison_uninit(false);
+        let got = crate::cpu::test_support::with_poison_uninit(|| try_stem_spd12_silu(&x, &w, Some(&b)));
         assert_close_max(&to_f32(&got?.expect("poisoned stem")), &want, 1e-5, "poison");
 
         let x_off = x.narrow(0, 1, 1)?;

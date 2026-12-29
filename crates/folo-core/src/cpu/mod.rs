@@ -39,6 +39,8 @@ mod winograd_tests;
 pub use conv::try_project_up2x;
 pub use conv::{try_stem_spd12_silu, uses_winograd4_3x3};
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
+#[cfg(not(target_arch = "wasm32"))]
+use pool_alloc::is_poison_uninit;
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
 pub use pyramid::{try_project_upcat2x, try_project_upcat2x_silu};

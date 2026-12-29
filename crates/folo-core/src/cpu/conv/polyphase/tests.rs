@@ -86,9 +86,7 @@ fn matches_fused_convolution_across_workers_row_tails_and_weight_updates() -> Re
             }
         }
         if c == 256 && h == 24 {
-            crate::cpu::poison_uninit(true);
-            let poisoned = run(8);
-            crate::cpu::poison_uninit(false);
+            let poisoned = crate::cpu::test_support::with_poison_uninit(|| run(8));
             assert_bits_eq(&poisoned?, &actual, "poisoned");
         }
         if c == 64 {
