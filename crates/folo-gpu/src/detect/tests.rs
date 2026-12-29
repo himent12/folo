@@ -368,6 +368,50 @@ fn detect_aux_reduce_subgroup_matches_portable() {
 }
 
 #[test]
+fn detect_ignore_dispatch_masks_overlaps_and_preserves_positives() {
+    // Trace a private context so parallel tests cannot contribute dispatches.
+    let Some((ctx, device)) = crate::tests::alloc_private_dev() else { return };
+    let f = small_fixture(device, 8);
+    let run = |gt, stal_min_px| {
+        let mut tal = default_settings(8).tal;
+        tal.stal_min_px = stal_min_px;
+        let (asg, mut ops) =
+            crate::tests::trace_with(&ctx, || assign(&f.bx, &f.cx, &f.anchors(), &[gt], 8, &tal).unwrap());
+        // Traces also include the anchor copy and buffer clears.
+        ops.retain(|name| name.starts_with("tal_"));
+        (asg.dense.to_vec::<u32>().unwrap(), ops)
+    };
+    let ignore = ImageGt {
+        ignore_boxes: &[[0., 0., 16., 32.], [8., 0., 24., 32.]],
+        ignore_labels: &[0, 2],
+        ..Default::default()
+    };
+    let (mask, ops) = run(ignore, 0.);
+    assert_eq!(ops, ["tal_ignore", "tal_decode"]);
+    let n = f.pts.len();
+    for a in 0..n {
+        // At x = 4, 12, 20, 28 the regions cover one, both, one and neither class.
+        assert_eq!(mask[a], [1, u32::MAX, 3, 0][a % 4]);
+        assert_eq!(mask[n + a], if a % 4 == 3 { 0 } else { (-1.0f32).to_bits() });
+    }
+    let [active] = f.gts();
+    let mixed = ImageGt { boxes: active.boxes, labels: active.labels, ..ignore };
+    for (stal, count) in [(0., 5), (16., 6)] {
+        let (plain, ops) = run(active, stal);
+        let (masked, with_ignore) = run(mixed, stal);
+        assert_eq!(ops.len(), count);
+        assert_eq!(with_ignore[0], "tal_ignore");
+        assert_eq!(with_ignore[1..], ops);
+        assert!(plain[..n].contains(&2));
+        for a in 0..n {
+            let expected = if plain[a] == 0 { &mask } else { &plain };
+            assert_eq!((masked[a], masked[n + a]), (expected[a], expected[n + a]));
+        }
+    }
+    crate::tests::assert_registered(&ctx);
+}
+
+#[test]
 fn detect_stal_rescues_sub_stride_boxes_supports_aux_losses_and_validates() {
     let dev = dev!();
     let f = small_fixture(dev, 8);

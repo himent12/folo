@@ -24,6 +24,13 @@ COCO_IDS = [i for i in range(1, 91) if i not in {12, 26, 29, 30, 45, 66, 68, 69,
 COCO_CATEGORIES = [dict(id=i, name=n) for i, n in zip(COCO_IDS, COCO_NAMES, strict=True)]
 VAL_COUNT, DEV_COUNT = 5000, 1024
 
+# MMDetection's objv2_ignore_list. The prefix varies with the extraction layout.
+KNOWN_MISSING_OBJ365 = {
+    ("patch16", "objects365_v2_00908726.jpg"),
+    ("patch6", "objects365_v1_00320532.jpg"),
+    ("patch6", "objects365_v1_00320534.jpg"),
+}
+
 
 def add_source_args(parser):
     for flag in ("--annotations", "--images-root", "--val-ann", "--dev-ann", "--output"):
@@ -146,9 +153,10 @@ class Holdouts:
         return False
 
 
-def source_images(args, guard, excluded):
+def source_images(args, guard, excluded, stats):
     """Use the annotation ID even when filenames are non-numeric. Require unique WBF keys."""
     seen, names = set(), set()
+    stats["excluded"] = stats["skipped_known_missing"] = 0
     for im in rows(args.annotations, "images"):
         iid = checked_id(im.get("id"))
         name = im.get("file_name")
@@ -162,12 +170,20 @@ def source_images(args, guard, excluded):
         if guard.blocked(name, iid):
             blocked = True
         else:
-            file = image_path(args.images_root, name)
+            try:
+                file = image_path(args.images_root, name)
+            except FileNotFoundError:
+                if PureWindowsPath(name).parts[-2:] not in KNOWN_MISSING_OBJ365:
+                    raise
+                excluded.add(iid)
+                stats["skipped_known_missing"] += 1
+                continue
             blocked = guard.blocked(str(file)) or guard.duplicate(file)
         if blocked:
             if not args.exclude_holdouts:
                 raise ValueError(f"holdout leakage: {iid} {name}")
             excluded.add(iid)
+            stats["excluded"] += 1
             continue
         yield key, file, dict(id=iid, file_name=PureWindowsPath(name).as_posix(),
                               width=im["width"], height=im["height"])

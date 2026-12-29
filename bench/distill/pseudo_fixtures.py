@@ -80,8 +80,9 @@ class TeacherCase(TempDirCase):
                      "--annotations", str(self.ann), "--images-root", str(self.root)]
 
     def invoke(self, module, *extra):
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
             module.main([*self.argv, *map(str, extra)])
+        self.summary = json.loads(output.getvalue())
         return json.loads(self.out.read_text(encoding="utf-8"))
 
 

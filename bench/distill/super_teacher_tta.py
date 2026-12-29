@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 
 from teacher_data import COCO_NAMES, Holdouts, add_source_args, source_images
 from _common import is_strict_int, to_finite_float, write_jsonl_atomic
@@ -91,7 +92,7 @@ def predict_image(image, im, predict, labels, sizes, flip, threshold, iou):
             views.append([{"event": "prediction", "file": im["file_name"],
                            "image": {"width": image.width, "height": image.height}, "boxes": list(boxes)}])
     # Fuse views within a model first so they never count as multiple independent teachers.
-    records, _ = fuse_jsonl_records(views, iou_thr=iou, skip_box_thr=threshold, conf_type="avg")
+    records, _ = fuse_jsonl_records(views, iou_thr=iou, skip_box_thr=threshold, conf_type="box_and_model_avg")
     return dict(records[0], image_id=im["id"])
 
 
@@ -102,14 +103,11 @@ def run(args):
     if len(set(args.sizes)) != len(args.sizes) or any(s <= 0 or s % 32 for s in args.sizes):
         raise ValueError("sizes must be distinct positive multiples of 32")
     guard = Holdouts(args)
-    excluded = set()
     summary = dict(model=args.model, sizes=args.sizes, hflip=args.hflip, images=0, boxes=0)
 
     def predictions():
-        predictor = None
-        for _, file, im in source_images(args, guard, excluded):
-            if predictor is None:
-                predictor, labels, summary["revision"] = load_predictor(args.model, args.revision, args.device)
+        for line in inventory:
+            file, im = json.loads(line)
             with Image.open(file) as src:
                 rec = predict_image(src.convert("RGB"), im, predictor, labels, args.sizes,
                                     args.hflip, args.threshold, args.iou)
@@ -117,8 +115,16 @@ def run(args):
             summary["boxes"] += len(rec["boxes"])
             yield rec
 
-    write_jsonl_atomic(args.output, predictions())
-    return dict(summary, excluded=len(excluded))
+    # Validate the entire split before downloading weights or opening the output stream.
+    # Spool only the approved paths and metadata so a full Objects365 run stays bounded.
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=args.output.parent) as inventory:
+        for _, file, im in source_images(args, guard, set(), summary):
+            inventory.write(json.dumps([str(file), im]) + "\n")
+        inventory.seek(0)
+        predictor, labels, summary["revision"] = load_predictor(args.model, args.revision, args.device)
+        write_jsonl_atomic(args.output, predictions())
+    return summary
 
 
 def main(argv=None):

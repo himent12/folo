@@ -26,25 +26,28 @@ ALIASES = {
     "handbag/satchel": "handbag", "moniter/tv": "tv", "monitor/tv": "tv",
     "dinning table": "dining table", "bowl/basin": "bowl", "orange/tangerine": "orange",
     "tangerine": "orange", "hair dryer": "hair drier", "skiboard": "skis",
-    "luggage": "suitcase", "sailboat": "boat", "ship": "boat", "polar bear": "bear",
+    "sailboat": "boat", "ship": "boat", "polar bear": "bear",
     "suv": "car", "van": "car", "sports car": "car", "race car": "car", "formula 1": "car",
     "pickup truck": "truck", "heavy truck": "truck", "fire truck": "truck",
     **dict.fromkeys(("wild bird", "duck", "pigeon", "goose", "chicken", "penguin", "swan",
                      "parrot", "eagle"), "bird"),
     **dict.fromkeys(("soccer", "baseball", "basketball", "american football", "volleyball",
-                     "tennis", "tennis ball", "golf ball", "other balls"), "sports ball"),
+                     "tennis", "tennis ball", "golf ball"), "sports ball"),
 }
 
 
 def category_map(categories):
     """Map source ID to sparse COCO ID, keeping unmapped IDs explicit for reference checks."""
-    result = {}
+    names = {}
     for cat in categories:
         cid = checked_id(cat.get("id"))
-        if cid in result or not isinstance(cat.get("name"), str) or not cat["name"].strip():
+        if cid in names or not isinstance(cat.get("name"), str) or not cat["name"].strip():
             raise ValueError(f"duplicate or invalid source category {cat}")
-        name = " ".join(cat["name"].casefold().split())
-        name = ALIASES.get(name, name)
+        names[cid] = " ".join(cat["name"].casefold().split())
+    aliases = ALIASES if "suitcase" in names.values() else {**ALIASES, "luggage": "suitcase"}
+    result = {}
+    for cid, raw in names.items():
+        name = aliases.get(raw, raw)
         result[cid] = COCO_IDS[COCO_NAMES.index(name)] if name in COCO_NAMES else None
     if not any(result.values()):
         raise ValueError("no recognized Objects365 categories")
@@ -58,14 +61,20 @@ def clipped_box(coords, width, height, *, xywh=False):
     x, y = max(0., x), max(0., y)
     w, h = min(width, x2) - x, min(height, y2) - y
     if w <= 0 or h <= 0:
-        raise ValueError(f"box has no area inside the image: {coords}")
+        return None
     return [x, y, w, h]
 
 
-def merged_boxes(im, human, predictions, min_score, min_active):
+def merged_boxes(im, human, predictions, min_score, min_active, stats):
     """Human annotations own each represented class across the image, including disjoint boxes."""
-    boxes = [(cid, bbox, 1., False) for cid, bbox in human]
-    covered = {cid for cid, _ in human}
+    boxes = []
+    covered = set()
+    for cid, bbox in human:
+        if bbox is None:
+            stats["dropped_degenerate"] += 1
+            continue
+        boxes.append((cid, bbox, 1., False))
+        covered.add(cid)
     for box in predictions:
         cls = checked_id(box["class"])
         if cls >= 80 or box.get("name", COCO_NAMES[cls]) != COCO_NAMES[cls]:
@@ -73,25 +82,27 @@ def merged_boxes(im, human, predictions, min_score, min_active):
         score = to_finite_float(box["score"], "score")
         if not 0 <= score <= 1:
             raise ValueError(f"invalid score {score}")
-        if score < min_score or COCO_IDS[cls] in covered:
-            continue
         bbox = clipped_box([box[k] for k in ("x1", "y1", "x2", "y2")], im["width"], im["height"])
-        boxes.append((COCO_IDS[cls], bbox, score, True))
+        if bbox is None:
+            stats["dropped_degenerate"] += 1
+        elif score >= min_score and COCO_IDS[cls] not in covered:
+            boxes.append((COCO_IDS[cls], bbox, score, True))
     return boxes if any(score >= min_active for _, _, score, _ in boxes) else []
 
 
 def index_sources(db, args, guard, stats):
+    # The entire index is temporary. Keep schema and rows in one uncommitted transaction.
     db.executescript("""
+        BEGIN;
         CREATE TABLE images (id INTEGER PRIMARY KEY, name TEXT UNIQUE, file TEXT, w INTEGER, h INTEGER);
         CREATE TABLE human (image INTEGER, category INTEGER, bbox TEXT);
         CREATE TABLE teachers (image INTEGER, model INTEGER, record TEXT, PRIMARY KEY(image, model));
         CREATE TABLE kept (image INTEGER PRIMARY KEY);
     """)
     excluded = set()
-    for key, _, im in source_images(args, guard, excluded):
+    for key, _, im in source_images(args, guard, excluded, stats):
         db.execute("INSERT INTO images VALUES (?,?,?,?,?)",
                    (im["id"], key, im["file_name"], im["width"], im["height"]))
-    stats["excluded"] = len(excluded)
     categories = category_map(rows(args.annotations, "categories"))
     for ann in rows(args.annotations, "annotations"):
         iid = checked_id(ann["image_id"])
@@ -148,7 +159,7 @@ def write_split(out, db, args, stats):
         return json.dumps(obj, separators=(",", ":"), allow_nan=False)
     out.write('{"categories":' + dump(COCO_CATEGORIES) + ',"annotations":[')
     number = 0
-    for iid, w, h in db.execute("SELECT id,w,h FROM images ORDER BY id"):
+    for iid, name, w, h in db.execute("SELECT id,file,w,h FROM images ORDER BY id"):
         human = [(cid, clipped_box(json.loads(raw), w, h, xywh=True)) for cid, raw in
                  db.execute("SELECT category,bbox FROM human WHERE image=? ORDER BY rowid", (iid,))]
         records = [json.loads(r) for r, in db.execute(
@@ -156,11 +167,16 @@ def write_split(out, db, args, stats):
         if len(records) != len(args.predictions):
             raise ValueError(f"missing teacher record for image {iid} (use boxes=[] for no detections)")
         if len(records) > 1:
+            # The inventory joins by casefold(), while WBF groups by lower().
+            for record in records:
+                record["file"] = name
             fused, _ = fuse_jsonl_records([[r] for r in records], min_models=args.min_models,
                                           iou_thr=args.iou, conf_type="box_and_model_avg")
+            if len(fused) > 1:
+                raise ValueError(f"unexpected multiple fused records for image {iid}")
             records = fused
         boxes = merged_boxes(dict(width=w, height=h), human, records[0]["boxes"] if records else [],
-                             args.min_score, args.pseudo_ignore_below)
+                             args.min_score, args.pseudo_ignore_below, stats)
         if not boxes:
             stats["dropped_no_active"] += 1
             continue

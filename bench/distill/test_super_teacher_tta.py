@@ -98,6 +98,43 @@ class TestTeacher(TeacherCase):
             self.assertEqual(self.invoke(runner, "--no-hflip", "--sizes", 800)["boxes"], [])
 
     @unittest.skipUnless(Image, "requires Pillow")
+    def test_duplicate_queries_in_one_of_four_views_get_one_vote(self):
+        detection = ([10., 10., 30., 40.], .8, 72)
+        predict = Mock(side_effect=[[detection, detection], [], [], []])
+        rec = runner.predict_image(Image.new("RGB", (100, 60)), self.im, predict, {72: 62},
+                                   [640, 800], True, .05, .55)
+        box, = rec["boxes"]
+        self.assertAlmostEqual(box["score"], .8 / 4)
+
+    @unittest.skipUnless(Image, "requires Pillow")
+    def test_preflight_rejects_late_holdout_and_unknown_missing_before_loading(self):
+        source = json.loads(self.ann.read_text())
+        with patch.object(runner, "load_predictor") as load, patch.object(runner, "write_jsonl_atomic") as write:
+            for iid, error in [(20000, ValueError), (43, FileNotFoundError)]:
+                late = dict(self.im, id=iid, file_name="patch1/later.jpg")
+                _write_json(self.ann, dict(source, images=[self.im, late]))
+                with self.assertRaises(error):
+                    self.invoke(runner)
+            load.assert_not_called()
+            write.assert_not_called()
+
+    @unittest.skipUnless(Image, "requires Pillow")
+    def test_teacher_skips_only_absent_known_file(self):
+        source = json.loads(self.ann.read_text())
+        known = dict(self.im, id=43, file_name="patch6/objects365_v1_00320532.jpg")
+        _write_json(self.ann, dict(source, images=[known, self.im]))
+        Image.new("RGB", (100, 60)).save(self.source)
+        with patch.object(runner, "load_predictor", return_value=(lambda *_: [], {}, "abc")):
+            self.assertEqual(self.invoke(runner)["image_id"], self.im["id"])
+            self.assertEqual(self.summary["skipped_known_missing"], 1)
+            path = self.root / known["file_name"]
+            path.parent.mkdir()
+            self.source.rename(path)
+            _write_json(self.ann, dict(source, images=[known]))
+            self.assertEqual(self.invoke(runner)["image_id"], known["id"])
+            self.assertEqual(self.summary["skipped_known_missing"], 0)
+
+    @unittest.skipUnless(Image, "requires Pillow")
     def test_reject_holdouts_before_inference_even_on_empty_predictions(self):
         source = json.loads(self.ann.read_text())
         with patch.object(runner, "load_predictor") as load:

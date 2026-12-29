@@ -3,6 +3,7 @@
 import json
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,12 +20,14 @@ class TestMapping(TeacherCase):
             "Hair Dryer": 89, "Pickup Truck": 8, "Tennis Racket": 43, "Tennis": 37,
             "Teddy Bear": 88, "Bear": 23, "Toothbrush": 90, " Baseball ": 37,
             "Traffic Sign": None, "Stuffed Toy": None, "Desk": None, "Gloves": None,
-            "Coffee Table": None, "Telephone": None, "Wallet/Purse": None,
+            "Coffee Table": None, "Telephone": None, "Wallet/Purse": None, "Other Balls": None,
+            "Luggage": None, "Suitcase": 33,
         }
         cats = [dict(id=365-i, name=n) for i, n in enumerate(expected)]
         mapped = mapper.category_map(reversed(cats))
         self.assertEqual([mapped[c["id"]] for c in cats], list(expected.values()))
         self.assertEqual(len(set(data.COCO_NAMES)), 80)
+        self.assertEqual(mapper.category_map([dict(id=121, name="Luggage")]), {121: 33})
         with self.assertRaises(ValueError):
             mapper.category_map(cats + cats)
 
@@ -42,7 +45,7 @@ class TestMapping(TeacherCase):
                           for a in result["annotations"]],
                          [(72, 1., False, [1, 2, 20, 15]), (1, .8, True, [0, 0, 100, 60]),
                           (16, .15, True, [1, 2, 5, 5])])
-        self.assertEqual(mapper.merged_boxes(self.im, [], rec["boxes"][2:], .15, .3), [])
+        self.assertEqual(mapper.merged_boxes(self.im, [], rec["boxes"][2:], .15, .3, Counter()), [])
         self.assertEqual(len(self.invoke(mapper)["annotations"]), 1)
 
     def test_multi_teacher_consensus(self):
@@ -53,6 +56,49 @@ class TestMapping(TeacherCase):
         self.assertEqual([r["category_id"] for r in rows], [72, 1])
         self.assertAlmostEqual(rows[1]["score"], .8)
         self.assertAlmostEqual(rows[1]["bbox"][0], .7 / 1.6)
+
+    def test_casefold_equivalent_paths_share_one_teacher_vote_per_model(self):
+        source = json.loads(self.ann.read_text())
+        name = "patch1/straße.jpg"
+        self.source.rename(self.root / name)
+        _write_json(self.ann, dict(source, images=[dict(self.im, file_name=name)]))
+        rec = self.record(jbox(0, 0, 0, 20, 20, .8))
+        a = _write_jsonl(self.root / "a.jsonl", [dict(rec, file="STRASSE.jpg")])
+        b = _write_jsonl(self.root / "b.jsonl", [dict(rec, file=name)])
+        result = self.invoke(mapper, "--predictions", a, b, "--min-models", 2)
+        self.assertEqual([r["category_id"] for r in result["annotations"]], [72, 1])
+        self.assertEqual(result["images"][0]["file_name"], name)
+
+    def test_skip_only_missing_official_patch_files_and_their_annotations(self):
+        source = json.loads(self.ann.read_text())
+        for iid, name in enumerate(("images/v2/patch16/objects365_v2_00908726.jpg",
+                                    "patch6/objects365_v1_00320532.jpg",
+                                    r"patch6\objects365_v1_00320534.jpg"), start=43):
+            source["images"].append(dict(self.im, id=iid, file_name=name))
+            source["annotations"].append(dict(source["annotations"][0], image_id=iid))
+        _write_json(self.ann, source)
+        result = self.invoke(mapper)
+        self.assertEqual(result["images"], [self.im])
+        self.assertEqual(len(result["annotations"]), 1)
+        self.assertEqual(self.summary["skipped_known_missing"], 3)
+        self.assertEqual(self.summary["excluded"], 0)
+        source["images"][-1]["file_name"] = "patch5/objects365_v1_00320534.jpg"
+        _write_json(self.ann, source)
+        with self.assertRaises(FileNotFoundError):
+            self.invoke(mapper, "--exclude-holdouts")
+
+    def test_skip_degenerate_boxes_before_human_class_priority(self):
+        source = json.loads(self.ann.read_text())
+        source["annotations"][0]["bbox"] = [101, 3, 2, 5]
+        _write_json(self.ann, source)
+        preds = _write_jsonl(self.root / "pred.jsonl", [self.record(
+            jbox(1, 1, 2, 1, 5, .8), jbox(2, 0, -8, 10, -1, .8), jbox(62, 1, 2, 5, 6, .7))])
+        row, = self.invoke(mapper, "--predictions", preds)["annotations"]
+        self.assertEqual((row["category_id"], row["score"]), (72, .7))
+        self.assertEqual(self.summary["dropped_degenerate"], 3)
+        for value in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                mapper.clipped_box([value, 0, 0, 0], 100, 60)
 
     def test_rejects_wrong_or_incomplete_teacher_without_replacing_output(self):
         self.out.write_text("prior")

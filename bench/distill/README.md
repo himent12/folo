@@ -65,6 +65,10 @@ python bench/distill/map_obj365_coco.py "${source_args[@]}" \
   Any source ID collision, even across datasets, numeric stem, case-insensitive stem or holdout
   directory match aborts by default. `--exclude-holdouts` drops those images in both stages and
   reports the count. Malformed manifests and unexpected prediction images always abort.
+- Before loading weights or opening the output stream, the runner checks the entire source inventory
+  and stores approved paths and image metadata in a temporary file beside the output. Both stages
+  count absent files from [MMDetection's three known Objects365 v2 omissions](https://github.com/open-mmlab/mmdetection/blob/main/mmdet/datasets/objects365.py#L10-L15)
+  as `skipped_known_missing`. They use the files if present. Other missing source files abort the run.
 - For renamed copies add `--dedup sha256 --val-root coco/val2017 --dev-root splits/dev1024`
   to both stages. Every listed holdout must be readable. `--dedup dhash` also checks perceptual
   similarity with Pillow (64-bit difference hash, Hamming distance at most four). This heuristic
@@ -73,12 +77,15 @@ python bench/distill/map_obj365_coco.py "${source_args[@]}" \
   converts boxes to original pixel coordinates and fuses views within a teacher. Each model
   contributes one JSONL record per eligible image, including empty predictions. To add a FOLO
   teacher, supply a corresponding `folo predict --json` stream with the same unique basenames,
-  dimensions and dense COCO class order. The mapper uses WBF with `box_and_model_avg` for
-  multiple inputs. It indexes the join on disk beside the output, so allow space for the inputs.
+  dimensions and dense COCO class order. Both fusion stages use WBF with `box_and_model_avg`
+  so duplicate queries from one view or model count only once toward consensus. The mapper indexes
+  the join on disk beside the output, so allow space for the inputs.
 - The [mapping table](map_obj365_coco.py) matches category names against the
   [Objects365 v1 and v2 inventories](https://github.com/open-mmlab/mmdetection/blob/main/mmdet/datasets/objects365.py).
   It maps exact names and listed aliases or subtypes to sparse COCO category IDs. Broader labels
-  such as `Stuffed Toy` and `Traffic Sign` are left unmapped. Non-crowd human boxes receive
+  such as `Stuffed Toy`, `Traffic Sign` and `Other Balls` are left unmapped. `Luggage` maps to
+  `suitcase` only in inventories without a separate `Suitcase` category. Boxes with no area after
+  clipping count as `dropped_degenerate`. Non-finite coordinates still abort. Non-crowd human boxes receive
   `score=1.0` and own their entire class on that image. Teachers fill only missing classes.
   The mapper retains scores from 0.15 through 1.0 and drops images with no active supervision.
   Train with `--set loss.pseudo_weight_gamma=1 --set loss.pseudo_ignore_below=0.30` to weight
