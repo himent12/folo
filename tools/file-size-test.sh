@@ -52,19 +52,20 @@ for tool in bash git xargs grep awk sort diff; do
   printf '#!%s\nexec %q "$@"\n' "$(type -P bash)" "$(type -P "$tool")" >"minimal/$tool"
 done
 chmod +x minimal/*
-OSTYPE=msys PATH="$PWD/minimal" check_limits
+POSIXLY_CORRECT=1 OSTYPE=msys PATH="$PWD/minimal" check_limits
 
 # A failed fast path may already have written counts. They must not leak into the retry.
 mkdir bin
 printf '%s\n' '#!/usr/bin/env bash' ': >rg-ran' 'echo partial.rs:1000' 'exit 2' >bin/rg
 chmod +x bin/rg
-OSTYPE=msys PATH="$PWD/bin:$PATH" check_limits
+POSIXLY_CORRECT=1 OSTYPE=msys PATH="$PWD/bin:$PATH" check_limits
 [[ -f ../rg-ran ]]
 rm -- ../empty.rs
 check_limits
 mkdir ../empty.rs
 printf 'untracked\ninside\na directory\n' >../empty.rs/nested.ts
 check_limits
+OSTYPE=cygwin check_limits
 OSTYPE=msys PATH="$PWD/minimal" check_limits
 rm -- ../empty.rs/nested.ts
 rmdir ../empty.rs
@@ -81,6 +82,7 @@ fi
 if [[ $OSTYPE == linux* ]]; then
   ln -s sub ../empty.rs
   check_limits
+  OSTYPE=cygwin check_limits
   rm -- ../empty.rs
 
   # Missing subtrees are fine. Inaccessible ones must fail. Root bypasses mode checks.
@@ -99,6 +101,9 @@ if [[ $OSTYPE == linux* ]]; then
   rm -- private/too-long.rs
   rmdir private
   check_limits
+  : >private
+  check_limits
+  rm -- private
 
   ln -s loop.rs loop.rs
   git add loop.rs

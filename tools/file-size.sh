@@ -12,7 +12,7 @@ oversized_sources() {
 }
 
 # Native ripgrep avoids opening thousands of files through MSYS on Windows.
-counter=(grep -aHc '' --)
+counter=(grep -aHc -e '' --)
 if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]] && command -v rg >/dev/null; then
   counter=(-r rg --no-config --color=never --max-depth=0 --encoding=none --text --with-filename --count --include-zero -e '^' --)
 fi
@@ -30,18 +30,19 @@ if ! over="$(oversized_sources "${counter[@]}" 2>/dev/null)"; then
       # A tracked file replaced by a directory is deleted from the working tree.
       if [[ -d $path ]]; then continue; fi
       # A failed stat alone does not prove deletion. Walk up to the first existing
-      # entry, stopping at broken links. Only a searchable directory permits a skip.
+      # entry, stopping at broken links. A file in place of a parent removes its subtree.
       entry=$path
       while [[ $entry != . && ! -e $entry && ! -L $entry ]]; do
         if [[ $entry == */* ]]; then entry=${entry%/*}; else entry=.; fi
       done
+      if [[ $entry != "$path" && -f $entry ]]; then continue; fi
       if [[ $entry == "$path" || ! -d $entry || ! -x $entry ]]; then
         printf "cannot check source %s\n" "$path" >&2
         exit 2
       fi
     done
     if (( ${#files[@]} )); then
-      grep -aHc "" -- "${files[@]}" || [[ $? == 1 ]]
+      grep -aHc -e "" -- "${files[@]}" || [[ $? == 1 ]]
     fi
   ' count-lines)"
 fi
