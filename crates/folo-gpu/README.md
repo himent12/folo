@@ -51,7 +51,9 @@ WGSL variant and tags the pipeline cache key. When `kernels::use_subgroups(ctx)`
 (`conv2d_depthwise_grad`), partial weight-gradient slab reductions (`conv2d_wgrad_reduce`, 8-column small-weight path;
 large weights use a zero-barrier flat 1-D `vec4` path), detection loss reductions (`det_bce_fwd`, `det_combine`, `det_aux_reduce`), and gradient-norm partials
 (`norm_partials_many`) dispatch 1-barrier 32-wide subgroup variants with portable shared-memory tree fallbacks
-otherwise (`gemm_thin` uses a barrier-free 32-wide `subgroupAdd` reduction along `K` with a 256-byte shared-memory tree
+otherwise (narrow-row forward normalization `norm_fwd`, `norm_adaln_fwd`, and `norm_res_fwd` with `units ≤ 128`
+dispatch zero-barrier 2-row warp-per-row `layer_norm_warp_fwd.wgsl` with 256-thread `layer_norm_fwd.wgsl` /
+`norm_res_fwd.wgsl` portable fallbacks; `gemm_thin` uses a barrier-free 32-wide `subgroupAdd` reduction along `K` with a 256-byte shared-memory tree
 fallback; `topk` uses 2-barrier 32-wide subgroup reductions for tiny `k ≤ 2` selection passes and 1-barrier
 `subgroupInclusiveAdd` scans + `workgroupUniformLoad` in `topk_radix` / `topk_split` / `topk_merge`, falling back to
 2-barrier portable trees + `workgroupUniformLoad`), and `unscale_check*` coalesces overflow flags via `subgroupAny` with
