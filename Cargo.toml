@@ -100,33 +100,27 @@ unsafe_op_in_unsafe_fn = "deny"
 all = { level = "warn", priority = -1 }
 
 [profile.dev]
-opt-level = 1
+# Optimise the engine and runtime dependencies for tests that train and predict. A package."*" override
+# takes precedence over build-override and would also optimise third-party build scripts, proc macros
+# and their dependencies, even for cargo check and Clippy.
+opt-level = 3
 # File and line in backtraces, nothing for a debugger: full debug info costs build time, link time (a PDB per test
 # binary on Windows) and most of a target dir's size.
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
-opt-level = 3
-
-# The engine crates as well: tests train and predict with them, and at opt-level 1 (no inlining across the kernels,
-# no vectorised loops) those tests take several times longer than the crates take to build at 3.
-[profile.dev.package.folo-core]
-opt-level = 3
-
-[profile.dev.package.folo-nn]
-opt-level = 3
-
-[profile.dev.package.folo-data]
-opt-level = 3
-
-[profile.dev.package.folo-vision]
-opt-level = 3
-
-[profile.dev.package.folo-world]
-opt-level = 3
-
-[profile.dev.package.folo-omni]
-opt-level = 3
+# New workspace crates inherit level 3. List new non-engine crates here for faster rebuilds.
+[profile.dev.package]
+folo-api = { opt-level = 1 }
+folo-bench = { opt-level = 1 }
+folo-cli = { opt-level = 1 }
+folo-client = { opt-level = 1 }
+folo-cloud = { opt-level = 1 }
+folo-ffi = { opt-level = 1 }
+folo-gpu = { opt-level = 1 }
+folo-mcp = { opt-level = 1 }
+folo-server = { opt-level = 1 }
+folo-test-support = { opt-level = 1 }
+folo-wasm = { opt-level = 1 }
 
 [profile.release]
 lto = "thin"
