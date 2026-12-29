@@ -18,7 +18,7 @@ pub fn snapshot_f32(x: &Tensor) -> Result<Vec<f32>> {
 }
 
 /// Serial gather while the caller holds a storage read lock.
-pub(super) fn snapshot_into(src: &[f32], l: &Layout, out: &mut [f32]) {
+pub(crate) fn snapshot_into(src: &[f32], l: &Layout, out: &mut [f32]) {
     assert_eq!(out.len(), l.numel());
     if out.is_empty() {
         return;
