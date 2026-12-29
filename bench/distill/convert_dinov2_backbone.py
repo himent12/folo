@@ -626,6 +626,9 @@ def write_folo_safetensors(
         raise
 
 
+_HF_STANDARD_CHECKPOINT_NAMES = frozenset({"model.safetensors", "pytorch_model.bin"})
+
+
 def _load_source_state(
     args: argparse.Namespace,
 ) -> tuple[
@@ -638,7 +641,11 @@ def _load_source_state(
     if args.checkpoint is not None:
         cp = Path(args.checkpoint)
         preproc_path = cp.parent / "preprocessor_config.json"
-        det_mean, det_std = read_hf_preprocessor_norm(preproc_path) if preproc_path.is_file() else (None, None)
+        det_mean, det_std = (
+            read_hf_preprocessor_norm(preproc_path)
+            if cp.name in _HF_STANDARD_CHECKPOINT_NAMES and preproc_path.is_file()
+            else (None, None)
+        )
         if cp.suffix.lower() in (".safetensors", ".folo"):
             _, state = read_safetensors_numpy(cp)
             return state, str(cp), det_mean, det_std

@@ -4,14 +4,14 @@
 //!   `auto_batch` exact `model_params` accounting,
 //! - `StandardGroups` / `MuSgd(Geo)` exclusion of `pos_embed`, `register_tokens`, `ls1`, `ls2`, and `norm*`,
 //!   plus `Detector::backbone_parameters()` coverage,
-//! - Multi-scale & rectangular forward shapes (`480×480`, `640×640`, `384×640`),
+//! - Multi-scale & rectangular forward shapes (`64×64`, `96×96`, `64×96`, `96×128`), window-divisible &
+//!   non-divisible global-fallback paths,
 //! - `fuse()` parity, `.folo` save/load, strict inference load, and partial backbone-only transfer
 //!   (matching `bench/distill/convert_dinov2_backbone.py`),
 //! - 1-step `Trainer` smoke test (with `v2_vit_backbone`, `backbone_lr_scale`, and `aux_head_gain`),
 //! - CPU vs GPU parity (`F32`, `F16` AMP forward+backward, fused `F16` + `ForwardPlans` replay).
 
 use folo_api::RunStatus;
-use folo_core::Device;
 use folo_nn::io::{FloatDType, ModelFile, safetensors};
 use folo_nn::optim::{MuSgd, MuonGeoMode, StandardGroups};
 use folo_nn::{GradScaler, init};
@@ -149,28 +149,64 @@ fn vit_sta_params_serde_groups_and_auto_batch_footprint() {
 fn vit_sta_multiscale_shapes_fuse_io_and_partial_transfer() {
     let dir = TestDir::new("vit-sta-io");
 
-    // Multi-scale & rectangular shapes (`480×480`, `640×640`, `384×640`) on `folo2-s + vit_t`
-    // and `folo2-l + dinov2_s` (using GPU when available to keep test runtime fast, else CPU).
-    let gpu = common::gpu::gpu_with_tc(false);
-    let dev = gpu.as_ref().map_or(Device::Cpu, |(d, _, _)| *d);
+    // Fast CPU multi-scale & rectangular forward shapes on full `folo2-s + vit_t`, `folo2-l + dinov2_s`,
+    // and `folo2-l + dinov2_s_reg4` (small valid multiples of 32 keep CPU CI runtime ~1-2s).
     for (scale, vit, shapes) in [
-        ("s", "vit_t", &[(480usize, 480usize), (640, 640), (384, 640)][..]),
-        ("l", "dinov2_s", &[(480, 480), (640, 640), (384, 640)][..]),
-        ("l", "dinov2_s_reg4", &[(384, 640)][..]),
+        ("s", "vit_t", &[(64usize, 64usize), (64, 96)][..]),
+        ("l", "dinov2_s", &[(32, 64)][..]),
+        ("l", "dinov2_s_reg4", &[(32, 64)][..]),
     ] {
         let mut m = v2_model(vit_cfg(scale, 4, vit), Some(19));
         m.fuse().unwrap();
-        m.to_device(dev).unwrap();
         let _g = no_grad();
         let mut rng = CoreRng::seed(29);
         for &(h, w) in shapes {
-            let x = Tensor::rand_uniform([1, 3, h, w], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+            let x = Tensor::rand_uniform([1, 3, h, w], 0.0, 1.0, &mut rng);
             let out = m.forward(&x).unwrap();
             let anchors = (h / 8) * (w / 8) + (h / 16) * (w / 16) + (h / 32) * (w / 32);
             assert_eq!(out.box_raw.dims(), [1, 64, anchors], "{scale}+{vit} {h}x{w}");
             assert_eq!(out.cls_raw.dims(), [1, 4, anchors], "{scale}+{vit} {h}x{w}");
             assert!(f32_host(&out.box_raw).iter().all(|v| v.is_finite()));
             assert!(f32_host(&out.cls_raw).iter().all(|v| v.is_finite()));
+        }
+    }
+
+    // Exercise exact base-grid, square/rectangular window-divisible (`96×96`, `64×96`, `96×128`), and
+    // non-divisible global-fallback (`160×160` -> `10×10` with `ws=3`) quickly on CPU.
+    {
+        let mut rng = CoreRng::seed(23);
+        let tiny_ws3 = VitBackboneSpec {
+            name: "custom",
+            dim: 16,
+            depth: 2,
+            heads: 2,
+            mlp_ratio: 2,
+            patch_size: 16,
+            window_size: 3,
+            global_layers: [1, 0, 0, 0],
+            num_global_layers: 1,
+            num_register_tokens: 4,
+            base_grid: 4,
+            tap_layers: [0, 0, 1],
+            sta_channels: [4, 8, 8],
+        };
+        let bb = VitStaBackbone::new(
+            tiny_ws3,
+            3,
+            [8, 16, 16, 16],
+            &mut folo_vision::model::blocks::Init::new(&mut rng),
+        )
+        .unwrap();
+        bb.eval();
+        let _g = no_grad();
+        for (h, w) in [(64usize, 64usize), (96, 96), (64, 96), (96, 128), (160, 160)] {
+            let x = Tensor::rand_uniform([1, 3, h, w], 0.0, 1.0, &mut rng);
+            let (p2, p3, p4, p5, gs) = bb.forward_pyramid(&x).unwrap();
+            assert_eq!(p2.dims(), [1, 8, h / 4, w / 4]);
+            assert_eq!(p3.dims(), [1, 16, h / 8, w / 8]);
+            assert_eq!(p4.dims(), [1, 16, h / 16, w / 16]);
+            assert_eq!(p5.dims(), [1, 16, h / 32, w / 32]);
+            assert_eq!(gs.dims(), [1, 8]);
         }
     }
 
@@ -186,7 +222,7 @@ fn vit_sta_multiscale_shapes_fuse_io_and_partial_transfer() {
     let m = v2_model(full_cfg.clone(), Some(31));
     randomize_bn_params(&m, 32, (0.8, 1.2), (-0.1, 0.1));
     m.eval();
-    let x = rand_img_tensor(1, 64, 96, 33);
+    let x = rand_img_tensor(1, 32, 64, 33);
     let y_unfused = run_v2_both_heads(&m, &x);
     let unfused_path = dir.path().join("vit_unfused.folo");
     m.save(&unfused_path).unwrap();
@@ -206,17 +242,17 @@ fn vit_sta_multiscale_shapes_fuse_io_and_partial_transfer() {
     // Partial backbone-only transfer matching `bench/distill/convert_dinov2_backbone.py`:
     // save ONLY ViT tensors (`backbone.patch_embed.*`, `backbone.pos_embed`, `backbone.block*.*`,
     // `backbone.norm.*`) as a `.folo` weights file, then transfer into a fresh model with different nc.
-    let src_vit = v2_model(vit_cfg("l", 80, "dinov2_s"), Some(41));
+    let src_vit = v2_model(vit_cfg("s", 80, "vit_t"), Some(41));
     let vit_only: Vec<(String, Tensor)> = src_vit
         .state()
         .into_iter()
         .filter(|(n, _)| n.starts_with("backbone.") && !n.starts_with("backbone.sta_"))
         .collect();
-    assert_eq!(vit_only.len(), 5 + 12 * 14, "expected 173 pure DINOv2-S ViT tensors");
-    let pretrain_path = dir.path().join("dinov2_s_pretrained.folo");
+    assert_eq!(vit_only.len(), 5 + 12 * 14, "expected 173 pure ViT tensors");
+    let pretrain_path = dir.path().join("vit_t_pretrained.folo");
     safetensors::write_file(&pretrain_path, Some(&src_vit.metadata().unwrap().to_map()), &vit_only).unwrap();
 
-    let dst = v2_model(vit_cfg("l", 5, "dinov2_s"), Some(42));
+    let dst = v2_model(vit_cfg("s", 5, "vit_t"), Some(42));
     let pre_sta = f32s(&dst.backbone.as_vit().unwrap().sta_stem.conv.weight);
     let report = dst.transfer_from(&ModelFile::open(&pretrain_path).unwrap()).unwrap();
     assert_eq!(report.loaded.len(), vit_only.len());
@@ -241,7 +277,7 @@ fn vit_sta_multiscale_shapes_fuse_io_and_partial_transfer() {
 #[test]
 fn vit_sta_trainer_smoke_and_checkpoint_roundtrip() {
     let dir = TestDir::new("vit-sta-train");
-    let ds_cfg = shapes_cfg(4, 2, 64, 12, &["circle", "square"]);
+    let ds_cfg = shapes_cfg(2, 1, 64, 12, &["circle", "square"]);
     let cfg = TrainConfig {
         v2_vit_backbone: Some("vit_t".into()),
         backbone_lr_scale: 0.1,

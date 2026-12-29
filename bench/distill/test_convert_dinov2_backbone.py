@@ -345,17 +345,21 @@ class TestConvertDinov2Backbone(unittest.TestCase):
         np.testing.assert_allclose(dino_conv["backbone.patch_embed.weight"], dw_exp, atol=1e-6)
         np.testing.assert_allclose(dino_conv["backbone.patch_embed.bias"], db_exp, atol=1e-6)
 
-        # Verify CLI reads sibling preprocessor_config.json and honours --norm-mean / --norm-std override.
+        # Verify CLI auto-reads sibling preprocessor_config.json only for standard HF checkpoint names
+        # (`model.safetensors`, `pytorch_model.bin`), honours `--norm-mean`/`--norm-std`, and ignores
+        # sibling preprocessor_config.json in shared directories for custom-named checkpoints.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            src_path = tmp_dir / "vit_t.safetensors"
+            hf_dir = tmp_dir / "hf_repo"
+            hf_dir.mkdir()
+            src_path = hf_dir / "model.safetensors"
             out_pre = tmp_dir / "vit_t_pre.folo"
             out_cli = tmp_dir / "vit_t_cli.folo"
             full_vit = _make_synthetic_hf_vit_classifier_state(
                 dim=192, depth=12, mlp_ratio=4, patch_size=16, grid=14, num_classes=1000
             )
             conv.write_folo_safetensors(src_path, {"source": "synthetic"}, full_vit)
-            (tmp_dir / "preprocessor_config.json").write_text(
+            (hf_dir / "preprocessor_config.json").write_text(
                 json.dumps({"image_mean": [0.4, 0.5, 0.6], "image_std": [0.2, 0.25, 0.3]}),
                 encoding="utf-8",
             )
@@ -388,6 +392,36 @@ class TestConvertDinov2Backbone(unittest.TestCase):
             meta_cli, _ = conv.read_safetensors_numpy(out_cli)
             self.assertEqual(json.loads(meta_cli["folo.norm_mean"]), [0.5, 0.5, 0.5])
             self.assertEqual(json.loads(meta_cli["folo.norm_std"]), [0.5, 0.5, 0.5])
+
+            # Custom-named checkpoint in a shared directory next to a 0.5/0.5 preprocessor_config.json
+            # must NOT inherit the foreign preprocessor_config.json and must keep DINOv2 ImageNet defaults.
+            shared_dir = tmp_dir / "shared"
+            shared_dir.mkdir()
+            (shared_dir / "preprocessor_config.json").write_text(
+                json.dumps({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}),
+                encoding="utf-8",
+            )
+            custom_dino = shared_dir / "dinov2_s.safetensors"
+            out_dino = tmp_dir / "dinov2_s_shared.folo"
+            full_dino = _make_synthetic_hf_state(
+                dim=384, depth=12, mlp_ratio=4, patch_size=14, grid=4, num_reg=0, fast_fill=True
+            )
+            conv.write_folo_safetensors(custom_dino, {"source": "synthetic"}, full_dino)
+            self.assertEqual(
+                conv.main(["--vit-backbone", "dinov2_s", "--checkpoint", str(custom_dino), "--output", str(out_dino)]),
+                0,
+            )
+            meta_dino, loaded_dino = conv.read_safetensors_numpy(out_dino)
+            self.assertEqual(json.loads(meta_dino["folo.norm_mean"]), list(conv.IMAGENET_MEAN))
+            self.assertEqual(json.loads(meta_dino["folo.norm_std"]), list(conv.IMAGENET_STD))
+            pw_exp, pb_exp = conv.fold_imagenet_norm(
+                conv.resample_patch_embed(full_dino["embeddings.patch_embeddings.projection.weight"], 16),
+                full_dino["embeddings.patch_embeddings.projection.bias"],
+                mean=conv.IMAGENET_MEAN,
+                std=conv.IMAGENET_STD,
+            )
+            np.testing.assert_allclose(loaded_dino["backbone.patch_embed.weight"], pw_exp, atol=1e-6)
+            np.testing.assert_allclose(loaded_dino["backbone.patch_embed.bias"], pb_exp, atol=1e-6)
 
     def test_dinov2_requires_layer_scale_while_vit_t_defaults_to_ones(self) -> None:
         for fmt, mk, ls1_key, ls2_key in [
