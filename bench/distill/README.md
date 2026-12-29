@@ -2,7 +2,10 @@
 
 The [mixed-label COCO experiment](../../docs/notes/coco-mixed-640.md) uses this pipeline to combine
 human labels with detections on unlabeled images. Its [measurement record](coco-mixed-640.json)
-lists the checkpoint hashes, paired AP changes and batch-one timings.
+lists the checkpoint hashes, paired AP changes and batch-one timings. Its
+[overlap sensitivity record](coco-mixed-640-overlap-sensitivity.json) holds the post-hoc 4,969-image
+`val2017` diagnostic on the archived A100 replay predictions, including the 31 excluded image IDs,
+prediction digests, paired intervals and reproduction steps.
 
 Distillation and pseudo-labeling scripts under `bench/distill/`:
 

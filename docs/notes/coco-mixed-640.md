@@ -145,3 +145,37 @@ The independent A100 recheck used batch 8 with the same scoring rules. It return
 51.7210 AP in FP32. Rounding at different batch sizes can change the last reported digit. The
 [paired comparison instructions](../../bench/README.md) describe how to rescore saved predictions without
 running either network.
+
+### Overlap sensitivity diagnostic
+
+A later overlap audit scanned a different 235,599-image training split (117,263 `train2017` images plus
+118,336 D-FINE-X `unlabeled2017` images) against the 5,000 `val2017` images and 1,024 development images.
+That active split had zero exact matches on `val2017` and one exact decoded-RGB duplicate on the
+development split. A 64-bit difference hash scan at Hamming distance at most 4 flagged 30 distinct `val2017`
+image IDs, including visually unrelated hash collisions alongside near-duplicates. Visual inspection
+confirmed matching underlying photographs with different encoded pixels, including `train2017` 80010
+matching `val2017` 140556 and `train2017` 215462 matching development image 209113. Adding the previously
+excluded historic exact match `val2017` 521259 gives 31 excluded `val2017` image IDs (200 of 36,781
+annotations removed, leaving 4,969 images and 36,581 annotations).
+
+As a post-hoc diagnostic on the archived A100 FP32 batch-8 predictions of the already selected models, we
+rescored each starting and candidate pair with `pycocotools` on both all 5,000 images and the 4,969-image
+subset using 300 paired image resamples with seed 2316. The
+[overlap sensitivity record](../../bench/distill/coco-mixed-640-overlap-sensitivity.json) holds all 31
+excluded IDs, input and prediction SHA-256 digests, detailed metric breakdowns (including AP50, AP75 and
+size splits) and reproduction steps.
+
+| Detector | 5,000 AP (starting → candidate) | 5,000 paired gain [95% CI] | 4,969 AP (starting → candidate) | 4,969 paired gain [95% CI] | Gain shift |
+|---|---:|---:|---:|---:|---:|
+| Nano · `folo-n` | 40.44 → 41.13 | +0.69 [+0.49, +0.86] | 40.46 → 41.15 | +0.69 [+0.49, +0.87] | +0.0033 |
+| Small · `folo2-s` | 45.92 → 46.80 | +0.89 [+0.64, +1.15] | 45.92 → 46.81 | +0.88 [+0.64, +1.15] | −0.0015 |
+| Large · `folo2-l` | 49.91 → 51.72 | +1.81 [+1.49, +2.03] | 49.93 → 51.74 | +1.80 [+1.53, +2.02] | −0.0061 |
+
+Excluding these images shifted the measured gain by less than 0.007 AP for each model. We calculated
+differences before rounding. All three paired 95% intervals stayed above zero.
+
+The original 239,076-image mixed-label training split was not rescanned. This diagnostic leaves open which
+of the 31 IDs appeared in that earlier split and whether other overlaps exist. Removing the 31 images is a
+post-hoc paired uncertainty diagnostic on fixed archived predictions and is never used for model selection.
+The full 5,000-image `val2017` evaluation remains the primary benchmark, together with the earlier caveats
+on ancestor exposure, edge-table calibration overlap and checkpoint selection.
