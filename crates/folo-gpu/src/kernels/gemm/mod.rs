@@ -3,10 +3,14 @@
 
 mod config;
 pub(crate) mod shader;
+pub(crate) mod split;
+pub(crate) mod thin;
 
 pub use config::{BatchStrides, GemmBias, GemmDesc, TileConfig, pick_config, pick_config_conv};
 pub(crate) use config::{check_config, pointwise_config};
 pub(crate) use shader::gen_gemm;
+pub(crate) use split::split_finish_fits;
+pub(crate) use thin::thin_fits;
 
 use super::check_buf;
 use crate::DType;
@@ -225,14 +229,16 @@ fn gemm_impl(
     };
     if let Some(r) = res {
         check_buf(r, extent(&d.c, d.batch, d.m, d.n, d.ldc)?, d.dtype, "gemm residual")?;
-    } else if cfg.is_none()
-        && d.k > 0
-        && d.dtype == DType::F16
-        && ctx.tensor_cores()
-        && coop::encode_gemm(ctx, d, DType::F16, a, b, bias_buf, c, None)?
-    {
-        return Ok(());
+    } else if cfg.is_none() && d.k > 0 {
+        let will_coop = d.dtype == DType::F16 && ctx.tensor_cores();
+        if thin::try_encode_thin(ctx, d, d.dtype, a, b, bias_buf, c, will_coop)? {
+            return Ok(());
+        }
+        if will_coop && coop::encode_gemm(ctx, d, DType::F16, a, b, bias_buf, c, None)? {
+            return Ok(());
+        }
     }
+    let auto_cfg = cfg.is_none();
     let cfg = match cfg {
         Some(cfg) => cfg,
         None => {
@@ -241,6 +247,27 @@ fn gemm_impl(
             cfg
         }
     };
+    if auto_cfg {
+        let (splits, chunk) = split::plan(d, (cfg.bm, cfg.bn, cfg.bk), false);
+        if splits > 1 {
+            split::run_gemm_split(
+                ctx,
+                d,
+                d.dtype,
+                (cfg.bm, cfg.bn, cfg.bk),
+                (splits, chunk),
+                (a, b, bias_buf, res, c),
+                |pg| {
+                    let spec =
+                        matmul_spec(base_spec(pg, cfg), pg, (cfg.bm, cfg.bn, cfg.bk), vec_flags(pg), 0)
+                            .bool("SPLIT", true)
+                            .bool("OUT_F32", d.dtype == DType::F16);
+                    Ok(Some(ctx.kernel(&GEMM, spec)?))
+                },
+            )?;
+            return Ok(());
+        }
+    }
     let mut spec = matmul_spec(base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0);
     let def = if res.is_some() {
         spec = spec.bool("HAS_RESIDUAL", true);
@@ -257,4 +284,12 @@ fn gemm_impl(
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[&GEMM, &GEMM_CAT, &GEMM_SITES, &GEMM_RES];
+pub(crate) static DEFS: &[&KernelDef] = &[
+    &GEMM,
+    &GEMM_CAT,
+    &GEMM_SITES,
+    &GEMM_RES,
+    &thin::GEMM_THIN,
+    &split::GEMM_SPLIT_FINISH,
+    &split::GEMM_SPLIT_FINISH_RES,
+];

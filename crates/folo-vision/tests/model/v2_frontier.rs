@@ -530,18 +530,33 @@ fn frontier_cpu_vs_gpu_forward_backward_plans_and_lazy_parity() {
         assert_eq!(f32_host(&g_p2.box_raw), f32_host(&g_p3.box_raw), "ForwardPlans 64x64 {mode:?}");
         assert_eq!(f32_host(&r2.box_raw), f32_host(&r3.box_raw), "ForwardPlans 64x96 {mode:?}");
         assert!(max_abs_diff(&f32s(&c_dense.box_raw), &f32_host(&g_p1.box_raw)) < 2e-3);
+        assert!(max_abs_diff(&f32s(&c_dense.cls_raw), &f32_host(&g_p1.cls_raw)) < 2e-3);
 
         let det_dense_cpu = c_dense.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
+        let det_dense_gpu = g_p1.detections(&nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
         assert!(!det_dense_cpu[0].is_empty(), "expected non-empty detections for {mode:?}");
-        for (label, m) in [("CPU lazy", &mf_cpu), ("GPU lazy", &mf_gpu)] {
-            let x = if label.starts_with("CPU") { &x_cpu } else { &x_gpu };
-            assert_dets_close(
-                &lazy_dets_v2(m, x, &nms)[0],
-                &det_dense_cpu[0],
-                2e-3,
-                2e-2,
-                &format!("{label} {mode:?}"),
-            );
+        assert_dets_close(
+            &lazy_dets_v2(&mf_cpu, &x_cpu, &nms)[0],
+            &det_dense_cpu[0],
+            2e-3,
+            2e-2,
+            &format!("CPU lazy {mode:?}"),
+        );
+        let det_lazy_gpu = lazy_dets_v2(&mf_gpu, &x_gpu, &nms);
+        assert_dets_close(&det_lazy_gpu[0], &det_dense_gpu[0], 2e-3, 2e-2, &format!("GPU lazy {mode:?}"));
+        // Compare GPU vs CPU detections as a score-tie-tolerant 1-to-1 match: random-init anchors can sit
+        // within 1 ULP (~2e-8) and legitimately swap rank under differing F32 GPU vs CPU reduction order.
+        assert_eq!(det_lazy_gpu[0].len(), det_dense_cpu[0].len(), "GPU vs CPU det count {mode:?}");
+        let mut used = vec![false; det_dense_cpu[0].len()];
+        for (i, g) in det_lazy_gpu[0].iter().enumerate() {
+            let found = det_dense_cpu[0].iter().enumerate().position(|(j, c)| {
+                !used[j]
+                    && g.class == c.class
+                    && (g.score - c.score).abs() < 2e-3
+                    && g.bbox.to_array().into_iter().zip(c.bbox.to_array()).all(|(u, v)| (u - v).abs() < 2e-2)
+            });
+            let j = found.unwrap_or_else(|| panic!("GPU vs CPU {mode:?}[{i}]: unmatched {g:?}"));
+            used[j] = true;
         }
     }
 

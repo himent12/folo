@@ -19,7 +19,8 @@
 //! - `strided/`: strided gathers and scatters, fills, casts, tiled transpose and index ops for every dtype;
 //!   `cast_many.rs`: batched multi-tensor `F32 -> F16` parameter-shadow cast (`cast_many_f32_to_f16`).
 //! - `reduce/`: reductions, arg-reductions, softmax and top-k (also the tensor wrapper's reduce and softmax).
-//! - `gemm/`: the tiled GEMM descriptors/config (`config.rs`), WGSL generator (`shader.rs`) and dispatch (`mod.rs`);
+//! - `gemm/`: the tiled GEMM descriptors/config (`config.rs`), WGSL generator (`shader.rs`), thin-`M`
+//!   warp-per-column kernel (`thin.rs`), plain-GEMM Split-K (`split.rs`), and dispatch (`mod.rs`);
 //!   `gemm_cat.rs`: GEMMs whose `B` is a concatenation read in place.
 //! - `conv/`: conv2d forward, gradients, split-K, depthwise and per-site convs.
 //! - `coop/`: tensor-core (cooperative-matrix) f16 GEMM and conv.

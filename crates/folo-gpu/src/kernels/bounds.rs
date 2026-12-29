@@ -53,6 +53,9 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "conv_split_finish" => super::conv::split_fits(spec) && !spec.get_bool("HAS_RESIDUAL"),
         "conv_split_finish_res" => super::conv::split_fits(spec) && spec.get_bool("HAS_RESIDUAL"),
         "conv_up2x_split_finish" => super::conv::split_fits(spec),
+        "gemm_thin" => super::gemm::thin_fits(spec),
+        "gemm_split_finish" => super::gemm::split_finish_fits(spec, false),
+        "gemm_split_finish_res" => super::gemm::split_finish_fits(spec, true),
         "gemm" | "gemm_cat" | "gemm_sites" | "gemm_res" => {
             let cfg = super::gemm::TileConfig {
                 bm: spec.get_u32("BM", 128),
@@ -395,6 +398,18 @@ mod tests {
             ["conv_split_finish"] => [sp!(S = 8)],
             ["conv_split_finish_res"] => [sp!(S = 4, HAS_RESIDUAL = true)],
             ["conv_up2x_split_finish"] => [sp!(S = 4, HAS_BIAS = true)],
+            ["gemm_thin"] => [
+                sp!(ROWS = 1, WARPS = 2, VEC = true, CHECK_M = false, BIAS_KIND = 0, ACT = 0, IN_F16 = false, OUT_F16 = false, sg),
+                sp!(ROWS = 4, WARPS = 2, VEC = false, CHECK_M = true, BIAS_KIND = 2, ACT = 2, IN_F16 = true, OUT_F16 = true, f16, nosg),
+                sp!(ROWS = 8, WARPS = 2, VEC = true, CHECK_M = false, BIAS_KIND = 1, ACT = 0, IN_F16 = true, OUT_F16 = false, f16, sg),
+            ],
+            ["gemm_split_finish"] => [
+                sp!(S = 4, VEC = true, BIAS_KIND = 0, ACT = 0, OUT_F16 = false),
+                sp!(S = 8, VEC = false, BIAS_KIND = 2, ACT = 2, OUT_F16 = true, f16),
+            ],
+            ["gemm_split_finish_res"] => [
+                sp!(S = 4, VEC = true, BIAS_KIND = 1, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = true, f16),
+            ],
             ["gemm"] => [sp!(BM = 64, BN = 128, BK = 16, TM = 4, TN = 8)],
             ["gemm_res"] => [sp!(base g64(), HAS_RESIDUAL = true)],
             ["gemm_cat"] => [sp!(base g64(), CAT = 4, CONV_MODE = 1)],
@@ -473,6 +488,31 @@ mod tests {
             ["conv_split_finish"] => [sp!(S = u32::MAX), sp!(S = 9), sp!(S = 4, HAS_RESIDUAL = true)],
             ["conv_split_finish_res"] => [sp!(S = 9, HAS_RESIDUAL = true), sp!(S = 4)],
             ["conv_up2x_split_finish"] => [sp!(S = 9)],
+            ["gemm_thin"] => [
+                sp!(ROWS = 0, WARPS = 2, ACT = 0, IN_F16 = false, OUT_F16 = false),
+                sp!(ROWS = 3, WARPS = 2, ACT = 0, IN_F16 = false, OUT_F16 = false),
+                sp!(ROWS = 1, WARPS = 4, ACT = 0, IN_F16 = false, OUT_F16 = false),
+                sp!(ROWS = 1, WARPS = 2, BIAS_KIND = 3, ACT = 0, IN_F16 = false, OUT_F16 = false),
+                sp!(ROWS = 1, WARPS = 2, BIAS_KIND = true, ACT = 0, IN_F16 = false, OUT_F16 = false),
+                sp!(ROWS = 1, WARPS = 2, IN_F16 = false, OUT_F16 = false),
+                sp!(ROWS = 1, WARPS = 2, ACT = true, IN_F16 = false, OUT_F16 = false),
+                sp!(ROWS = 1, WARPS = 2, ACT = 0, IN_F16 = false, OUT_F16 = true),
+                sp!(ROWS = 1, WARPS = 2, ACT = 0, IN_F16 = true, OUT_F16 = false),
+            ],
+            ["gemm_split_finish"] => [
+                sp!(S = 1, VEC = true, ACT = 0, OUT_F16 = false),
+                sp!(S = 9, VEC = true, ACT = 0, OUT_F16 = false),
+                sp!(S = 4, VEC = true, OUT_F16 = false),
+                sp!(S = 4, VEC = true, ACT = true, OUT_F16 = false),
+                sp!(S = 4, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false),
+                sp!(S = 4, VEC = true, BIAS_KIND = 3, ACT = 0, OUT_F16 = false),
+                sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = true),
+            ],
+            ["gemm_split_finish_res"] => [
+                sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = false),
+                sp!(S = 9, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false),
+                sp!(S = 4, VEC = true, HAS_RESIDUAL = true, OUT_F16 = false),
+            ],
             ["gemm"] => [
                 sp!(base g64(), HAS_RESIDUAL = true), sp!(base g64(), UP2X = true, CONV_MODE = 0),
                 sp!(base g64(), UP2X = true, CONV_MODE = 1, VEC_C = true), sp!(BM = 65536), sp!(TM = 0),
