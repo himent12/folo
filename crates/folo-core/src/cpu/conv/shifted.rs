@@ -107,6 +107,20 @@ unsafe fn deinterleave_f32_even_odd_avx2(src: &[f32], even: &mut [f32], odd: &mu
     vec_n
 }
 
+// The row length is known for the narrow flow grids. Copy each row with
+// its two halo pixels, leaving the same odd-cache-line spacing as usual.
+fn pad_square<const W: usize>(src: &[f32], dst: &mut [f32]) {
+    let pitch = W + 2;
+    assert_eq!(src.len(), W * W);
+    dst[..pitch].fill(0.);
+    for (s, d) in src.as_chunks::<W>().0.iter().zip(dst[pitch..].chunks_exact_mut(pitch)) {
+        d[0] = 0.;
+        d[1..=W].copy_from_slice(s);
+        d[W + 1] = 0.;
+    }
+    dst[(W + 1) * pitch..].fill(0.);
+}
+
 /// The shifted-rows form of one image's (one group's) conv input, read in place as GEMM rows.
 pub(super) struct ShiftedRows {
     /// The phase planes, with slack after the last one.
@@ -120,6 +134,10 @@ pub(super) struct ShiftedRows {
 
 impl ShiftedRows {
     pub(super) fn new(planes: &[&[f32]], g: &ConvGeom, parallel: bool) -> Self {
+        Self::build(planes, g, parallel, false)
+    }
+
+    pub(super) fn build(planes: &[&[f32]], g: &ConvGeom, parallel: bool, narrow: bool) -> Self {
         let ([sy, sx], [ph, pw], [dy, dx]) = (g.p.stride, g.p.padding, g.p.dilation);
         let (h, w) = (g.h, g.w);
         let (hq, wq) = ((h + 2 * ph).div_ceil(sy), (w + 2 * pw).div_ceil(sx));
@@ -150,8 +168,14 @@ impl ShiftedRows {
         let per_ci = phases.len() * pstride;
 
         let mut buf = crate::cpu::alloc_uninit(planes.len() * per_ci + wq + NR);
+        if narrow {
+            assert!(matches!(w, 8 | 16) && h == w && hq == h + 2 && wq == w + 2 && phases.len() == 1);
+        }
         let fill = |(ci, dst): (usize, &mut [f32])| {
             let src = planes[ci];
+            if narrow {
+                return if w == 8 { pad_square::<8>(src, dst) } else { pad_square::<16>(src, dst) };
+            }
             (0..phases.len()).for_each(|s| dst[s * pstride + plane..(s + 1) * pstride].fill(0.0));
             if sx == 1 {
                 let (lo, hi) = (pw.min(wq), (pw + w).min(wq));

@@ -110,8 +110,8 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   for folo2-n. These weighted layer totals exclude dedicated pyramid projections and attention.
 - Other row-major A operands whose packed form fits one K super-block (16 MiB) are not packed at all: the
   micro-kernels broadcast their rows through row pointers, the same FMAs in the same order (bit for bit the packed
-  path), so non-cached convs have no serial packing pass. In `gemm_rows`, aligned full-width tiles (`map.ow == map.wp`)
-  write directly into the destination buffer instead of copying through a `th × tw` scratch tile.
+  path), so non-cached convs have no serial packing pass. In `gemm_rows`, full-width tiles
+  (`map.ow == map.wp`) and compact 8×8 and 16×16 panels write directly into the destination buffer.
 - Register epilogues (`RegEpi`) fuse bias plus identity, SiLU, ReLU, LeakyReLU, or Hardswish directly onto the
   micro-kernel accumulators before storing; other activations run as a pass over each finished row segment in cache.
 - A batched `matmul` splits the pool between its matrices.
@@ -129,6 +129,22 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   channels, 144 or more output sites and a tile covering at least 30 output channels. Shorter
   tiles keep reading through pointers. Both paths zero-pad the final partial panel, use the
   same K blocks and apply the bias and activation once.
+- The 64×64 World and Omni Nano U-Nets use direct 3×3 convolutions on their two smallest grids.
+  With padding one, a shifted input row spans ten floats at 8×8 and eighteen at 16×16.
+  A 16-column GEMM panel can take two spans of eight or one span of sixteen, skipping the
+  two extra columns per row. The kernel writes straight to the output plane. It keeps the
+  zero halo for the edge taps, the original channel and tap order, and the same 256-term
+  partial sums. This runs on AVX2 with FMA under `no_grad` at batch one for square 8×8
+  and 16×16 grids, stride and dilation one, padding one, one group, 128–384 input channels
+  and 128–192 output channels. Winograd and the AVX-512 pair kernel retain their usual paths.
+  Recording is also off during a checkpoint's first forward and during backward. The
+  stride-one input gradient can use these panels for its flipped convolution when the
+  swapped channel counts qualify. The gradient formula and accumulation order stay the same.
+  `cargo bench -p folo-core --bench conv_infer -- flow` compares output bits and alternates
+  timings against the original shifted rows. It weights each layer median by its call count
+  in one full Nano velocity evaluation. The benchmark skips the comparison when compact
+  panels are unavailable. On AVX-512 hosts with AVX2 and FMA, set `FOLO_GEMM_NO_AVX512=1`
+  to exercise this path.
 - Pointwise convs pack B as a plain copy.
 - Depthwise convs have a direct kernel (`cpu/conv/depthwise/`; at stride 1, the AVX2/FMA path pads the plane once,
   accumulates every output vector's taps in registers, and fuses bias / SiLU in registers — applying other activations

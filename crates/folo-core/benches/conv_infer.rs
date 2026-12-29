@@ -6,6 +6,8 @@
 //! or `repair` for Nano's down2 with sparse direct tile recovery.
 //! Pass `pw-n`, `pw-s` or `pw-v2` for pointwise SiLU layers and bias-only output heads of folo-n, folo-s
 //! or folo2-n, including channel concatenations.
+//! Pass `flow` for direct 3×3 convolutions in the World and Omni Nano residual blocks.
+//! This comparison uses 21 fixed pairs per shape and ignores `FOLO_BENCH_BUDGET_MS`.
 
 use folo_core::rng::Rng;
 use folo_core::{Conv2dParams, Tensor, UnaryOp, no_grad};
@@ -102,6 +104,9 @@ fn main() {
 
 fn run() {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    if filter.as_deref() == Some("flow") {
+        return flow().unwrap();
+    }
     let budget = common::budget(150);
     let threads = rayon::current_num_threads();
     // Box and class branch widths for 80 classes and 16 DFL bins.
@@ -214,4 +219,38 @@ fn run() {
         (tt, tf, tm) = (tt + t, tf + f, tm + m);
     }
     print_sum("all", tt, tf, tm, &format!(" ({:.2} GFLOP)", tf / 1e9));
+}
+
+// A full 64×64 Nano velocity evaluation visits four blocks at 8×8 and two at 16×16.
+// Only the first decoder convolution at each level doubles the input channels.
+fn flow() -> folo_core::Result<()> {
+    let avx2 = folo_core::cpu::gemm::uses_avx2();
+    let pairs = folo_core::cpu::gemm::uses_avx512();
+    println!("AVX2/FMA: {avx2}, AVX-512 pairs: {pairs}");
+    if !avx2 || pairs {
+        println!("Compact panels unavailable. Skipping the comparison.");
+        return Ok(());
+    }
+    let mut rng = Rng::seed(2316);
+    let p = Conv2dParams { stride: [1; 2], padding: [1; 2], dilation: [1; 2], groups: 1 };
+    let mut totals = [0.; 2];
+    println!("{} workers, µs per call, direct vs inference", rayon::current_num_threads());
+    for (side, c, o, count) in [(8, 192, 192, 7), (8, 384, 192, 1), (16, 128, 128, 3), (16, 256, 128, 1)] {
+        let x = Tensor::randn([1, c, side, side], 0., 1., &mut rng);
+        let w = Tensor::randn([o, c, 3, 3], 0., 0.03, &mut rng);
+        let b = Tensor::randn([o], 0., 0.1, &mut rng);
+        // Neither path builds a tape. Recording enabled selects the ordinary shifted rows.
+        let run = |infer| {
+            let _guard = if infer { no_grad() } else { folo_core::enable_grad() };
+            x.conv2d_with(&w, Some(&b), &p)
+        };
+        common::assert_bits_eq(&run(false)?, &run(true)?, "flow")?;
+        let [old, new] = common::paired_medians(21, 1, 5, 1e6, run)?;
+        println!("{side}x{side} {c}->{o} ×{count}  {old:.2}  {new:.2}  {:.3}x", old / new);
+        totals[0] += old * count as f64;
+        totals[1] += new * count as f64;
+    }
+    let [old, new] = totals;
+    println!("weighted layer medians  {old:.2}  {new:.2}  {:.3}x", old / new);
+    Ok(())
 }

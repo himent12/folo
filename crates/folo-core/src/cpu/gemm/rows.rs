@@ -72,26 +72,50 @@ define_microkernel!(
         }
     }
     avx2_body: {
-        use std::arch::x86_64::*;
-        let ap = *a;
-        // SAFETY: caller guarantees `kc` floats at every `a[i]`, `kc` row ptrs readable for `j + NR`, and `c`.
-        unsafe {
-            avx2_microkernel_body!(
-                kc, c, ldc, mr, NR, acc, epi,
-                load_b: |p, _k| { let bp = (*rows.add(p)).add(j); (_mm256_loadu_ps(bp), _mm256_loadu_ps(bp.add(8))) },
-                load_a: |p, _k, r| _mm256_broadcast_ss(&*ap[r].add(p)),
-                adv4: {},
-                adv1: {}
-            );
-        }
+        // SAFETY: the ordinary row contract supplies NR contiguous floats.
+        unsafe { rows_a_panel::<8>(kc, a, rows, j, c, ldc, mr, acc, epi) }
     }
 );
+
+/// Same AVX2 row product for adjacent halves and for two eight-pixel rows separated by padding.
+///
+/// # Safety
+/// As for `RowsAKernel`. Each B pointer must cover both eight-float loads at
+/// offsets `j` and `j + SECOND`. Requires AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_a_panel<const SECOND: usize>(
+    kc: usize,
+    a: &[*const f32; MR],
+    rows: *const *const f32,
+    j: usize,
+    c: *mut f32,
+    ldc: usize,
+    mr: usize,
+    acc: bool,
+    epi: Option<&RegEpi>,
+) {
+    use std::arch::x86_64::*;
+    let ap = *a;
+    // SAFETY: the caller provides both spans of every B row and the A and C extents above.
+    unsafe {
+        avx2_microkernel_body!(
+            kc, c, ldc, mr, NR, acc, epi,
+            load_b: |p, _k| { let bp = (*rows.add(p)).add(j); (_mm256_loadu_ps(bp), _mm256_loadu_ps(bp.add(SECOND))) },
+            load_a: |p, _k, r| _mm256_broadcast_ss(&*ap[r].add(p)),
+            adv4: {},
+            adv1: {}
+        );
+    }
+}
 
 /// The B operand of [`gemm_rows`]: `B[kk, j] = *rows[kk].add(j)` for `j < n`, each row readable for `n` floats.
 pub(crate) struct RowPtrs<'a> {
     pub rows: &'a [*const f32],
     pub n: usize,
-    /// Reuse contiguous B panels when the tile has enough output rows to amortize the gather.
+    /// Gather stride-two panels when profitable, or skip the two padding columns of narrow rows.
     pub pack: bool,
 }
 
@@ -150,20 +174,35 @@ pub(crate) fn gemm_rows<A: Operand>(
         zero_and_epi(m, ldo, out, ldo, false, epi);
         return;
     }
+    // With stride one and padding one the shifted row has two extra columns.
+    // Tile over the useful columns only. Each full NR panel spans one or
+    // two complete output rows, including the last panel in each task.
+    const { assert!(NR == 16) };
+    let lhs = lhs_superblock_k(a, m, k, k);
+    #[cfg(target_arch = "x86_64")]
+    let compact = b.pack
+        && matches!((map.ow, map.wp), (8, 10) | (16, 18))
+        && ldo.is_multiple_of(NR)
+        && crate::cpu::has_avx2_fma()
+        && lhs.0.is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let compact = false;
+    let panel_step = if compact { NR / map.ow * map.wp } else { NR };
+    let n = if compact { ldo } else { n };
     let threads = if super::gemm_flops(m, n, k) < PAR_FLOPS { 1 } else { threads };
     let (kern, rkern, akern, rakern) = (kernel(), rows_kernel(), arows_kernel(), rows_a_kernel());
+    #[cfg(target_arch = "x86_64")]
+    let rakern: RowsAKernel = if compact && map.ow == 8 { rows_a_panel::<10> } else { rakern };
     let reg = epi.filter(BiasAct::in_kernel);
     let optr = SendPtr(out.as_mut_ptr());
-    let direct_out = map.ow == map.wp;
-    let (_, ks) = lhs_superblock_k(a, m, k, k);
+    let direct_out = compact || map.ow == map.wp;
+    let (_, ks) = lhs;
     let mut cbuf = if k > ks && !direct_out { crate::cpu::alloc_uninit(m * n) } else { Vec::new() };
     let cbase = SendPtr(cbuf.as_mut_ptr());
     run_lhs_superblocks(m, n, 0..k, a, threads, |sb, i0, i1, j0, j1| {
         let (th, tw) = (i1 - i0, j1 - j0);
         let (b, optr, cbase) = (b, &optr, &cbase);
-        // Packing a panel is only worthwhile when several micro-kernels read it. A row split can
-        // make this tile much shorter than the original convolution's channel count.
-        let pack = b.pack && th >= 5 * MR;
+        let pack = b.pack && !compact && th >= 5 * MR;
         #[cfg(target_arch = "x86_64")]
         let pair_pack = pack && super::pair::enabled(th, tw, KC.min(sb.ksz));
         #[cfg(not(target_arch = "x86_64"))]
@@ -185,7 +224,7 @@ pub(crate) fn gemm_rows<A: Operand>(
                     let rows = &b.rows[sb.s0 + kb..sb.s0 + kb + kc];
                     let mut j = j0;
                     #[cfg(target_arch = "x86_64")]
-                    if super::pair::enabled(th, tw, kc) {
+                    if !compact && super::pair::enabled(th, tw, kc) {
                         let epi = reg.filter(|_| finished);
                         while j1 - j >= 2 * NR {
                             // SAFETY: each input row (or gathered panel pair) covers `2 * NR`
@@ -255,14 +294,17 @@ pub(crate) fn gemm_rows<A: Operand>(
                             let mr = MR.min(i1 - i);
                             let re = reg.filter(|_| finished).map(|e| e.kernel_rows(i, mr));
                             let re = re.as_ref();
-                            // SAFETY: in-place reads cover NR valid columns. Gathered panels have kc × NR
+                            // SAFETY: j is NR-aligned. A compact panel spans one or two full
+                            // output rows, so its last load ends at src+16 or src+18 <= b.n.
+                            // Ordinary in-place reads cover NR columns. Gathered panels have kc × NR
                             // initialized floats, including padding in the last column tile. Tile owned.
                             unsafe {
                                 let cp = ct.add((i - i0) * ldc + (j - j0));
                                 if let Some(ar) = sb.ain {
                                     let ap = ar.panel(i, mr, sb.s0 + kb);
                                     if in_place {
-                                        rakern(kc, &ap, rows.as_ptr(), j, cp, ldc, mr, acc, re);
+                                        let src = j / NR * panel_step;
+                                        rakern(kc, &ap, rows.as_ptr(), src, cp, ldc, mr, acc, re);
                                     } else {
                                         akern(kc, &ap, panel.as_ptr(), cp, ldc, mr, nr, acc, re);
                                     }
@@ -305,7 +347,7 @@ pub(crate) fn gemm_rows<A: Operand>(
             }
         };
         if direct_out {
-            // Identity column mapping (`map.ow == map.wp`, so `ldo == n`): write directly into `out`.
+            // The computed columns are already dense (`ldo == n`).
             // SAFETY: `(i0..i1, j0..j1)` is inside `out` (`m x ldo`) and owned exclusively by this tile.
             let ct = unsafe { optr.0.add(i0 * ldo + j0) };
             run(ct, ldo);
