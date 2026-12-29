@@ -191,13 +191,18 @@ fn eligible(u: Up2xDesc, at: ConvInput) -> bool {
     }
     let w4 = u.w / 4;
     let x_stride4 = if u.n > 1 { at.n_stride / 4 } else { 0 };
-    let y_stride4 = u.c_out * (2 * u.h) * (2 * w4);
+    let Some(x_plane4) = u.c_in.checked_mul(u.h).and_then(|v| v.checked_mul(w4)) else {
+        return false;
+    };
+    let Some(y_stride4) = u.c_out.checked_mul(2 * u.h).and_then(|v| v.checked_mul(2 * w4)) else {
+        return false;
+    };
     let x_end4 = (u.n - 1)
         .checked_mul(x_stride4)
         .and_then(|s| s.checked_add(at.offset / 4))
-        .and_then(|s| s.checked_add(u.c_in * u.h * w4));
+        .and_then(|s| s.checked_add(x_plane4));
     let y_end4 = u.n.checked_mul(y_stride4);
-    let w_end4 = u.c_out.checked_mul((u.c_in / 4) * 9);
+    let w_end4 = (u.c_in / 4).checked_mul(9).and_then(|v| u.c_out.checked_mul(v));
     x_end4.is_some_and(|v| v <= u32::MAX as usize)
         && y_end4.is_some_and(|v| v <= u32::MAX as usize)
         && w_end4.is_some_and(|v| v <= u32::MAX as usize)
@@ -269,6 +274,8 @@ mod tests {
             assert!(!eligible(bad, dense(bad)), "{bad:?}");
         }
         assert!(!eligible(base, ConvInput { offset: 2, n_stride: base.c_in * base.h * base.w }));
+        let huge_ci = Up2xDesc { c_in: usize::MAX - 3, ..base };
+        assert!(!eligible(huge_ci, ConvInput { offset: 0, n_stride: 0 }));
     }
 
     #[test]

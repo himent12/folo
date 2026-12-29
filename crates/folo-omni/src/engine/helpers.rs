@@ -345,7 +345,7 @@ pub(crate) fn validate_prev_n3(
 }
 
 /// Convert a dynamics-space frame `[B, C_z, H_op, W_op]` into perception-space input (`[-1, 1]`
-/// RGB via `model.codec().decode` when `pixel_perception == true`, else identity).
+/// RGB via `model.codec().decode_neg_one` when `pixel_perception == true`, else identity).
 pub(crate) fn frame_for_perception<M: OmniModel + ?Sized>(
     model: &M,
     frame_latent: &Tensor,

@@ -62,6 +62,9 @@ fn spatial_codec_neg_one_default_and_identity_parity() {
     assert_close(&id_dec, &id_ref, 0.0, 0.0, "identity decode_neg_one clamp");
     assert!(PIXEL_IDENTITY_CODEC.encode_neg_one(&Tensor::zeros([1, 4, 4, 4])).is_err());
     assert!(PIXEL_IDENTITY_CODEC.decode_neg_one(&Tensor::zeros([1, 2, 4, 4])).is_err());
+    let u8_rgb = Tensor::zeros_with([1, 3, 4, 4], DType::U8, folo_core::Device::Cpu).unwrap();
+    assert!(PIXEL_IDENTITY_CODEC.encode_neg_one(&u8_rgb).is_err());
+    assert!(PIXEL_IDENTITY_CODEC.decode_neg_one(&u8_rgb).is_err());
 }
 
 #[test]
@@ -107,110 +110,124 @@ fn world_vae_inference_fast_path_matches_training_and_scales() {
     assert!(vae.encode_neg_one(&Tensor::zeros([1, 4, 8, 8])).is_err());
     assert!(vae.encode_neg_one(&Tensor::zeros([1, 3, 6, 8])).is_err());
     assert!(vae.decode_neg_one(&Tensor::zeros([1, 3, 2, 2])).is_err());
+    let u8_rgb = Tensor::zeros_with([1, 3, 8, 8], DType::U8, folo_core::Device::Cpu).unwrap();
+    let u8_lat = Tensor::zeros_with([1, 4, 2, 2], DType::U8, folo_core::Device::Cpu).unwrap();
+    assert!(vae.encode_neg_one(&u8_rgb).is_err());
+    assert!(vae.decode_neg_one(&u8_lat).is_err());
 }
 
 #[test]
 fn world_vae_commuted_nearest_and_pixel_shuffle_grad_check() {
     let mut rng = Rng::seed(4103);
     for upsample in [VaeUpsample::Nearest, VaeUpsample::PixelShuffle] {
-        let vcfg = WorldVaeConfig {
-            downsample: 4,
-            latent_channels: 2,
-            base_channels: 4,
-            groups: 2,
-            latent_scale: 1.0,
-            upsample,
-        };
-        let vae = WorldVae::new(vcfg, &mut Rng::seed(77)).unwrap();
-        let z = Tensor::randn([1, 2, 2, 2], 0.0, 0.35, &mut rng).requires_grad_();
-        let weights = Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut rng);
-
-        let loss = vae.decode_neg_one_unscaled(&z).unwrap().mul(&weights).unwrap().sum_all().unwrap();
-        let grads = loss.backward().unwrap();
-
-        // Check input latent gradient via central finite differences.
-        let dz = f32s(grads.get(&z).expect("latent grad"));
-        let z_orig = f32s(&z);
-        let eps = 2e-3f32;
-        for i in 0..z_orig.len() {
-            let mut zp = z_orig.clone();
-            let mut zm = z_orig.clone();
-            zp[i] += eps;
-            zm[i] -= eps;
-            let lp = {
-                let _ng = no_grad();
-                let t = Tensor::from_vec(zp, [1, 2, 2, 2]).unwrap();
-                vae.decode_neg_one_unscaled(&t)
-                    .unwrap()
-                    .mul(&weights)
-                    .unwrap()
-                    .sum_all()
-                    .unwrap()
-                    .item::<f32>()
-                    .unwrap()
+        // Check both downsample=4 (all up blocks have skip=Some) and downsample=8 (dec.up.0 has
+        // in_ch==out_ch -> skip=None, dec.up.1 has skip=Some) so both skip branches are grad-checked.
+        for (downsample, z_side) in [(4usize, 2usize), (8, 1)] {
+            let vcfg = WorldVaeConfig {
+                downsample,
+                latent_channels: 2,
+                base_channels: 4,
+                groups: 2,
+                latent_scale: 1.0,
+                upsample,
             };
-            let lm = {
-                let _ng = no_grad();
-                let t = Tensor::from_vec(zm, [1, 2, 2, 2]).unwrap();
-                vae.decode_neg_one_unscaled(&t)
-                    .unwrap()
-                    .mul(&weights)
-                    .unwrap()
-                    .sum_all()
-                    .unwrap()
-                    .item::<f32>()
-                    .unwrap()
-            };
-            let fd = (lp - lm) / (2.0 * eps);
-            assert!(
-                (dz[i] - fd).abs() <= 2e-3 * (1.0 + fd.abs()),
-                "{upsample:?} z[{i}]: analytic {} vs fd {fd}",
-                dz[i]
-            );
-        }
+            let vae = WorldVae::new(vcfg, &mut Rng::seed(77 + downsample as u64)).unwrap();
+            let named = vae.named_tensors();
+            if upsample == VaeUpsample::Nearest && downsample == 8 {
+                assert!(named.iter().all(|n| n.name != "dec.up.0.res.skip.weight"));
+                assert!(named.iter().any(|n| n.name == "dec.up.1.res.skip.weight"));
+            }
+            let img_side = z_side * downsample;
+            let z = Tensor::randn([1, 2, z_side, z_side], 0.0, 0.35, &mut rng).requires_grad_();
+            let weights = Tensor::randn([1, 3, img_side, img_side], 0.0, 1.0, &mut rng);
 
-        // Check representative decoder parameter gradients (norm1, skip, conv1, conv2, dec_out).
-        let named = vae.named_tensors();
-        let target_names = [
-            "dec.up.0.res.norm1.weight",
-            "dec.up.0.res.conv1.weight",
-            "dec.up.0.res.conv2.weight",
-            "dec.up.1.res.skip.weight",
-            "dec.out.weight",
-        ];
-        for target in target_names {
-            let Some(entry) = named.iter().find(|n| n.name == target) else {
-                continue;
-            };
-            let g_vec = f32s(grads.get(&entry.tensor).unwrap_or_else(|| panic!("missing grad for {target}")));
-            let orig = f32s(&entry.tensor);
-            for &idx in &[0usize, orig.len() / 2, orig.len() - 1] {
-                let eval_at = |delta: f32| {
-                    let mut v = orig.clone();
-                    v[idx] += delta;
+            let loss = vae.decode_neg_one_unscaled(&z).unwrap().mul(&weights).unwrap().sum_all().unwrap();
+            let grads = loss.backward().unwrap();
+
+            // Check input latent gradient via central finite differences.
+            let dz = f32s(grads.get(&z).expect("latent grad"));
+            let z_orig = f32s(&z);
+            let eps = 2e-3f32;
+            for i in 0..z_orig.len() {
+                let mut zp = z_orig.clone();
+                let mut zm = z_orig.clone();
+                zp[i] += eps;
+                zm[i] -= eps;
+                let lp = {
                     let _ng = no_grad();
-                    entry.tensor.copy_from(&Tensor::from_vec(v, entry.tensor.dims()).unwrap()).unwrap();
-                    let out = vae
-                        .decode_neg_one_unscaled(&z.detach())
+                    let t = Tensor::from_vec(zp, [1, 2, z_side, z_side]).unwrap();
+                    vae.decode_neg_one_unscaled(&t)
                         .unwrap()
                         .mul(&weights)
                         .unwrap()
                         .sum_all()
                         .unwrap()
                         .item::<f32>()
-                        .unwrap();
-                    entry
-                        .tensor
-                        .copy_from(&Tensor::from_vec(orig.clone(), entry.tensor.dims()).unwrap())
-                        .unwrap();
-                    out
+                        .unwrap()
                 };
-                let fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps);
+                let lm = {
+                    let _ng = no_grad();
+                    let t = Tensor::from_vec(zm, [1, 2, z_side, z_side]).unwrap();
+                    vae.decode_neg_one_unscaled(&t)
+                        .unwrap()
+                        .mul(&weights)
+                        .unwrap()
+                        .sum_all()
+                        .unwrap()
+                        .item::<f32>()
+                        .unwrap()
+                };
+                let fd = (lp - lm) / (2.0 * eps);
                 assert!(
-                    (g_vec[idx] - fd).abs() <= 2e-3 * (1.0 + fd.abs()),
-                    "{upsample:?} {target}[{idx}]: analytic {} vs fd {fd}",
-                    g_vec[idx]
+                    (dz[i] - fd).abs() <= 2e-3 * (1.0 + fd.abs()),
+                    "{upsample:?} d={downsample} z[{i}]: analytic {} vs fd {fd}",
+                    dz[i]
                 );
+            }
+
+            // Check representative decoder parameter gradients (norm1, skip, conv1, conv2, dec_out).
+            let target_names = [
+                "dec.up.0.res.norm1.weight",
+                "dec.up.0.res.conv1.weight",
+                "dec.up.0.res.conv2.weight",
+                "dec.up.1.res.skip.weight",
+                "dec.out.weight",
+            ];
+            for target in target_names {
+                let Some(entry) = named.iter().find(|n| n.name == target) else {
+                    continue;
+                };
+                let g_vec =
+                    f32s(grads.get(&entry.tensor).unwrap_or_else(|| panic!("missing grad for {target}")));
+                let orig = f32s(&entry.tensor);
+                for &idx in &[0usize, orig.len() / 2, orig.len() - 1] {
+                    let eval_at = |delta: f32| {
+                        let mut v = orig.clone();
+                        v[idx] += delta;
+                        let _ng = no_grad();
+                        entry.tensor.copy_from(&Tensor::from_vec(v, entry.tensor.dims()).unwrap()).unwrap();
+                        let out = vae
+                            .decode_neg_one_unscaled(&z.detach())
+                            .unwrap()
+                            .mul(&weights)
+                            .unwrap()
+                            .sum_all()
+                            .unwrap()
+                            .item::<f32>()
+                            .unwrap();
+                        entry
+                            .tensor
+                            .copy_from(&Tensor::from_vec(orig.clone(), entry.tensor.dims()).unwrap())
+                            .unwrap();
+                        out
+                    };
+                    let fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps);
+                    assert!(
+                        (g_vec[idx] - fd).abs() <= 2e-3 * (1.0 + fd.abs()),
+                        "{upsample:?} d={downsample} {target}[{idx}]: analytic {} vs fd {fd}",
+                        g_vec[idx]
+                    );
+                }
             }
         }
     }

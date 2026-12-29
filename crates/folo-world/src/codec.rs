@@ -60,6 +60,11 @@ pub struct PixelIdentityCodec;
 pub static PIXEL_IDENTITY_CODEC: PixelIdentityCodec = PixelIdentityCodec;
 
 fn check_rgb_4d(t: &Tensor, op: &str) -> Result<()> {
+    invalid_if!(
+        !t.dtype().is_float(),
+        "PixelIdentityCodec::{op}: expected float tensor, got {:?}",
+        t.dtype()
+    );
     let (_, c, _, _) = expect_dims!(t, dims4, "PixelIdentityCodec::{op}: expected [B, 3, H, W]")?;
     invalid_if!(c != 3, "PixelIdentityCodec::{op}: expected 3 channels, got {c}");
     Ok(())

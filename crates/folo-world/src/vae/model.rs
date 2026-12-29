@@ -237,6 +237,7 @@ impl WorldVae {
     }
 
     fn validate_rgb_input(&self, rgb: &Tensor, op: &str) -> Result<()> {
+        invalid_if!(!rgb.dtype().is_float(), "{op}: expected float tensor, got {:?}", rgb.dtype());
         let (_b, c, h, w) = expect_dims!(rgb, dims4, "{op}: expected [B, 3, H, W]")?;
         invalid_if!(c != 3, "{op}: expected 3 channels, got {c}");
         check_vae_spatial_divisible(h, w, self.config.downsample, op)
@@ -317,6 +318,7 @@ impl WorldVae {
     /// Decode an unscaled latent tensor `[B, latent_channels, H_z, W_z]` directly to RGB `[B, 3, H, W]`
     /// in `[-1, 1]` via smooth differentiable `tanh(x)`.
     pub fn decode_neg_one_unscaled(&self, z: &Tensor) -> Result<Tensor> {
+        invalid_if!(!z.dtype().is_float(), "WorldVae::decode: expected float tensor, got {:?}", z.dtype());
         let (_b, c, _hz, _wz) = expect_dims!(
             z,
             dims4,
