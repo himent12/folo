@@ -473,31 +473,29 @@ fn load_packed_split(
     ))
 }
 
-/// Sorted frame paths and their combined size. Directory entries already carry the
-/// size on Windows. Elsewhere one metadata lookup covers both type and length.
+/// Sorted frame paths and their combined size, with one lookup per image candidate.
 pub(crate) fn sorted_frame_images(frames_dir: &Path) -> Result<(Vec<PathBuf>, u64)> {
     let entries = std::fs::read_dir(frames_dir).map_err(|e| DataError::io(frames_dir, e))?;
-    let mut paths = Vec::new();
-    let mut bytes = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !is_image_path(&path) {
-            continue;
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| is_image_path(p)).collect();
+    // Path metadata follows links and sees updates through other NTFS hard links
+    // that can leave the length in the directory listing stale.
+    let probe = |path: &mut PathBuf| {
+        if let Ok(meta) = path.metadata()
+            && meta.is_file()
+        {
+            return meta.len();
         }
-        // DirEntry metadata doesn't follow links. Fall back to the path for those
-        // and for failed lookups, skipping unreadable targets as Path::is_file does.
-        let metadata = match entry.metadata() {
-            Ok(m) if !m.is_symlink() => m,
-            _ => match path.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            },
-        };
-        if metadata.is_file() {
-            bytes += metadata.len();
-            paths.push(path);
-        }
-    }
+        // Mark failed lookups and non-files in place. A zero-byte file is still a frame.
+        path.clear();
+        0
+    };
+    let bytes = if cfg!(windows) && paths.len() >= 16 && !crate::par::is_serial() {
+        use rayon::prelude::*;
+        paths.par_iter_mut().with_min_len(2).map(probe).sum()
+    } else {
+        paths.iter_mut().map(probe).sum()
+    };
+    paths.retain(|p| !p.as_os_str().is_empty());
     paths.sort();
     Ok((paths, bytes))
 }

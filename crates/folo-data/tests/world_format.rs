@@ -177,6 +177,36 @@ fn loose_frame_scan_preserves_order_and_counts_only_episode_files() {
 }
 
 #[test]
+fn loose_frame_bytes_follow_changes_through_another_hard_link() {
+    let root = TestDir::new("world-frame-hard-link");
+    let ep = root.join("episode");
+    let frames = ep.join("frames");
+    let source = root.join("source.png");
+    write(&source, b"");
+    std::fs::create_dir_all(&frames).unwrap();
+    for i in 0..16 {
+        std::fs::hard_link(&source, frames.join(format!("{i:02}.png"))).unwrap();
+    }
+    // NTFS directory entries for the other names can still report zero bytes.
+    write_png(&source, 16, 16, [1, 2, 3]);
+    std::fs::create_dir(frames.join("ignored.png")).unwrap();
+    let steps = "{\"action\":0}\n".repeat(15);
+    write(&ep.join("steps.jsonl"), &steps);
+    write_discrete_world_manifest(
+        root.path(),
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [16, 16],
+        &["noop"],
+        false,
+        train_splits(&["episode"]),
+    );
+    let ds = open_world(root.path()).unwrap();
+    assert_eq!(ds.train.episode_len(0), 16);
+    assert_eq!(ds.train.storage_bytes(), 16 * source.metadata().unwrap().len() + steps.len() as u64);
+}
+
+#[test]
 fn loose_frame_links_use_target_sizes_and_ignore_dangling_links() {
     #[cfg(unix)]
     use std::os::unix::fs::symlink as symlink_file;
