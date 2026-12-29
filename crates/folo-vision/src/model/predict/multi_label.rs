@@ -1,4 +1,4 @@
-//! Multi-label O2m CPU decode. Keep whole score rows in anchor order so the ordinary
+//! Multi-label O2m CPU decode. Keep candidate pairs or rows in anchor order so the ordinary
 //! NMS path still owns per-class thresholds, candidate caps and tie breaking.
 
 use folo_core::{DType, Tensor};
@@ -8,12 +8,12 @@ use rayon::prelude::*;
 use super::{CPU_DECODE_BLOCK, HeadMode, HeadOutput, dfl_box};
 use crate::boxes::Xyxy;
 use crate::decode::sigmoid;
-use crate::nms::{Detection, DflInputs, NmsConfig, non_max_suppression_with_inputs};
+use crate::nms::{Detection, DflInputs, NmsConfig, nms_sorted_pairs, non_max_suppression_with_inputs};
 
 /// One image's compacted rows, including only the DFL statistics needed by NMS.
 pub(crate) struct MultiLabelRows {
     boxes: Vec<Xyxy>,
-    scores: Vec<f32>,
+    scores: Scores,
     precision: Option<Vec<[f32; 4]>>,
     bin_precision: Option<Vec<[f32; 4]>>,
     entropy: Option<Vec<f32>>,
@@ -29,7 +29,10 @@ impl MultiLabelRows {
             strides: self.strides.as_deref(),
             iou_logits: None,
         };
-        non_max_suppression_with_inputs(&self.boxes, &self.scores, dfl, nc, nms)
+        match self.scores {
+            Scores::Rows(scores) => non_max_suppression_with_inputs(&self.boxes, &scores, dfl, nc, nms),
+            Scores::Pairs(pairs) => nms_sorted_pairs(pairs, |i| self.boxes[i as usize], dfl, nms),
+        }
     }
 }
 
@@ -60,6 +63,105 @@ fn with_image<T>(raw: &Tensor, i: usize, f: impl FnOnce(&[f32]) -> T) -> Result<
         }
         Ok(f(&image))
     })
+}
+
+enum Scores {
+    Rows(Vec<f32>),
+    Pairs(Vec<(u32, u32, f32)>),
+}
+
+// Up to eight classes fit in one byte per anchor. Enumerate set bits
+// from low to high to emit anchor/class order directly, without sorting.
+fn masked_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores)> {
+    let mut indices = Vec::new();
+    let mut pairs = Vec::new();
+    for start in (0..a).step_by(CPU_DECODE_BLOCK) {
+        let end = (start + CPU_DECODE_BLOCK).min(a);
+        let mut masks = [0u8; CPU_DECODE_BLOCK];
+        for (c, row) in cls.chunks_exact(a).enumerate() {
+            let bit = 1u8 << c;
+            for (mask, &x) in masks.iter_mut().zip(&row[start..end]) {
+                *mask |= if x >= floor { bit } else { 0 };
+            }
+        }
+        for (g, group) in masks.chunks(16).enumerate() {
+            if group == [0; 16] {
+                continue;
+            }
+            for (i, &mask) in group.iter().enumerate() {
+                if mask == 0 {
+                    continue;
+                }
+                let j = start + g * 16 + i;
+                let index = indices.len() as u32;
+                indices.push(j);
+                let mut bits = mask;
+                while bits != 0 {
+                    let c = bits.trailing_zeros();
+                    pairs.push((index, c, cls[c as usize * a + j]));
+                    bits &= bits - 1;
+                }
+            }
+            // Without sorting, only bound scratch space on dense heads.
+            if pairs.len() > cls.len() / 8 {
+                return None;
+            }
+        }
+    }
+    // Avoid repeated sigmoid work if the row decoder takes over.
+    for (_, _, logit) in &mut pairs {
+        *logit = sigmoid(*logit);
+    }
+    Some((indices, Scores::Pairs(pairs)))
+}
+
+// Scan contiguous class channels. A fixed-width, non-short-circuit reduction
+// lets LLVM reject a whole group with vector comparisons. Recheck each lane
+// in a hit group, keeping the usual scalar sigmoid for exact score bits.
+fn score_pairs(cls: &[f32], a: usize, floor: f32) -> Option<(Vec<usize>, Scores)> {
+    if a == 0 || !floor.is_finite() || a > u32::MAX as usize || cls.len() / a > u32::MAX as usize {
+        return None;
+    }
+    if cls.len() / a <= u8::BITS as usize {
+        return masked_pairs(cls, a, floor);
+    }
+    let mut pairs = Vec::new();
+    // Sorting is useful only for sparse outputs. Bound the scratch space
+    // and switch to the row scan before sorting if the image is dense.
+    let limit = cls.len() / 32;
+    for (c, row) in cls.chunks_exact(a).enumerate() {
+        let (groups, tail) = row.as_chunks::<16>();
+        let mut collect = |start: usize, logits: &[f32]| {
+            for (i, &x) in logits.iter().enumerate() {
+                if x >= floor {
+                    pairs.push(((start + i) as u32, c as u32, x));
+                }
+            }
+            pairs.len() <= limit
+        };
+        for (i, group) in groups.iter().enumerate() {
+            if group.iter().fold(false, |hit, &x| hit | (x >= floor)) && !collect(i * 16, group) {
+                return None;
+            }
+        }
+        if !collect(groups.len() * 16, tail) {
+            return None;
+        }
+    }
+
+    // One DFL decode per surviving anchor, shared by all its classes.
+    // Compact indices preserve the original order for caps and score ties.
+    pairs.sort_unstable_by_key(|&(j, c, _)| (j, c));
+    let mut indices = Vec::new();
+    for group in pairs.chunk_by_mut(|p, q| p.0 == q.0) {
+        let index = indices.len() as u32;
+        indices.push(group[0].0 as usize);
+        for p in group {
+            p.0 = index;
+            p.2 = sigmoid(p.2);
+        }
+    }
+    Some((indices, Scores::Pairs(pairs)))
 }
 
 fn score_rows(cls: &[f32], a: usize, nc: usize, floor: f32) -> (Vec<usize>, Vec<f32>) {
@@ -120,7 +222,12 @@ impl HeadOutput {
         let images = (0..b)
             .into_par_iter()
             .map(|i| {
-                let (indices, scores) = with_image(&self.cls_raw, i, |cl| score_rows(cl, a, nc, floor))?;
+                let (indices, scores) = with_image(&self.cls_raw, i, |cl| {
+                    score_pairs(cl, a, floor).unwrap_or_else(|| {
+                        let (indices, scores) = score_rows(cl, a, nc, floor);
+                        (indices, Scores::Rows(scores))
+                    })
+                })?;
                 with_image(&self.box_raw, i, |rg| {
                     let n = indices.len();
                     let mut out = MultiLabelRows {
@@ -236,6 +343,93 @@ mod tests {
     }
 
     #[test]
+    fn sparse_pairs_keep_tail_anchors_class_order_and_ties_at_the_cap() {
+        let mut h = head(5);
+        let (a, nc) = (1031, 80);
+        h.anchors.points.truncate(a);
+        h.anchors.strides.truncate(a);
+        h.box_raw = h.box_raw.narrow(0, 0, 1).unwrap().narrow(2, 0, a).unwrap();
+        let mut cls = vec![-30.; a * nc];
+        for j in [15, 16, 1023, 1024, a - 1] {
+            for c in [0, 31, 32, 79] {
+                cls[c * a + j] = 0.;
+            }
+        }
+        cls[79 * a + 16] = f32::NAN;
+        cls[32 * a + a - 1] = f32::INFINITY;
+        h.num_classes = nc;
+        h.cls_raw = Tensor::from_vec(cls, [1, nc, a]).unwrap();
+        let nms = NmsConfig {
+            conf: 0.6,
+            conf_inclusive: true,
+            max_candidates: 8,
+            classes: Some(vec![79, 32, 31]),
+            ..NmsConfig::val()
+        }
+        .with_per_class_conf([(31, 0.5), (32, 0.5), (79, 0.5)].into());
+        let mut images = h.multi_label_on_cpu(&nms).unwrap().unwrap();
+        let rows = images.pop().unwrap();
+        assert_eq!(rows.boxes.len(), 5);
+        assert!(matches!(&rows.scores, Scores::Pairs(p) if p.len() == 19));
+        let (boxes, scores) = h.decode_images().unwrap().pop().unwrap();
+        let expected = crate::nms::non_max_suppression(&boxes, &scores, nc, &nms);
+        assert_eq!(bits(&rows.finish(nc, &nms)), bits(&expected));
+    }
+
+    #[test]
+    fn sparse_scans_keep_floor_boundaries_and_class_bits() {
+        let a = CPU_DECODE_BLOCK + 7;
+        let nms = NmsConfig { conf: f32::MIN_POSITIVE, ..NmsConfig::val() };
+        let floor = logit_floor(&nms);
+        for nc in [1, 4, 8, 9, 80] {
+            let mut cls = vec![f32::NEG_INFINITY; a * nc];
+            for c in 0..nc {
+                for (j, x) in [(15, floor.next_down()), (16, floor), (a - 1, -87.)] {
+                    cls[c * a + j] = x;
+                }
+            }
+            let (indices, Scores::Pairs(pairs)) = score_pairs(&cls, a, floor).unwrap() else {
+                panic!("expected sparse scores");
+            };
+            let (rows, dense) = score_rows(&cls, a, nc, floor);
+            assert_eq!(indices, [16, a - 1]);
+            assert_eq!(indices, rows);
+            assert_eq!(pairs.len(), 2 * nc);
+            for (k, &(i, c, score)) in pairs.iter().enumerate() {
+                assert_eq!((i as usize, c as usize), (k / nc, k % nc));
+                assert_eq!(score.to_bits(), dense[k].to_bits());
+            }
+
+            let limit = cls.len() / if nc <= 8 { 8 } else { 32 };
+            cls.fill(f32::NEG_INFINITY);
+            cls[..limit].fill(floor);
+            assert!(score_pairs(&cls, a, floor).is_some());
+            cls[a * nc - 1] = floor; // overflow in the last channel’s tail
+            assert!(score_pairs(&cls, a, floor).is_none());
+        }
+    }
+
+    #[test]
+    fn dense_scores_fall_back_without_dropping_pairs() {
+        let mut h = head(5);
+        let a = h.num_anchors();
+        h.cls_raw = Tensor::full([2, 3, a], 1.0f32);
+        let val = NmsConfig { max_candidates: 47, ..NmsConfig::val() };
+        let rank = NmsConfig { fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..val.clone() };
+        let decoded = h.decode_images().unwrap();
+        for nms in [val, rank.clone(), NmsConfig { conf: 0., ..rank }] {
+            let rows = h.multi_label_on_cpu(&nms).unwrap().unwrap();
+            let aux = h.dfl_aux_for(&nms).unwrap();
+            for (i, row) in rows.into_iter().enumerate() {
+                assert!(matches!(&row.scores, Scores::Rows(s) if s.len() == a * 3));
+                let (boxes, scores) = &decoded[i];
+                let expected = postprocess_with_inputs(boxes, scores, aux.inputs(i), 3, &nms, h.mode);
+                assert_eq!(bits(&row.finish(3, &nms)), bits(&expected));
+            }
+        }
+    }
+
+    #[test]
     fn prefilter_keeps_inclusive_boundaries_and_lower_class_thresholds() {
         let logits = [f32::NEG_INFINITY, -88.0, -7.1, -1.0, 0.0, 16.8, f32::INFINITY];
         for &x in &logits {
@@ -254,6 +448,11 @@ mod tests {
             NmsConfig { conf: 0.8, score: ScoreRule::DflRank, conf_inclusive: true, ..NmsConfig::val() };
         let (idx, _) = score_rows(&[-30.0, -2.0, -30.0], 3, 1, logit_floor(&nms));
         assert_eq!(idx, [1]); // calibrated pre-NMS floor of 0.10
+        let mut cls = [-30.; 3 * 16];
+        cls[3 * 15 + 1] = -2.;
+        let (idx, scores) = score_pairs(&cls, 3, logit_floor(&nms)).unwrap();
+        assert_eq!(idx, [1]);
+        assert!(matches!(scores, Scores::Pairs(p) if p == [(0, 15, sigmoid(-2.))]));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
