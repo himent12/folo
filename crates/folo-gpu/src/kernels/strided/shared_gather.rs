@@ -234,9 +234,10 @@ pub fn gather_last_shared_buckets(
 }
 
 /// Default bucket policy used by [`gather_last_shared_backward`] and [`crate::try_gather_last_shared`]:
-/// promotes `HW <= 512` (such as 640p `P5` `20×20`) to the register-accumulated `DIRECT` path when
-/// its bitmap is at most 16 MiB and fits device limits, otherwise falls back to
-/// [`gather_last_shared_buckets`] with [`GATHER_SHARED_DEFAULT_BUCKETS`].
+/// uses `DIRECT` (`R == HW`) for `HW <= 128` whenever it fits device limits, additionally promotes
+/// `129 <= HW <= 512` (such as 640p `P5` `20×20`) to `DIRECT` when its bitmap is at most 16 MiB
+/// and fits device limits, and otherwise falls back to [`gather_last_shared_buckets`] with
+/// [`GATHER_SHARED_DEFAULT_BUCKETS`].
 pub fn gather_last_shared_default_buckets(
     ctx: &GpuContext,
     b: usize,
@@ -297,19 +298,7 @@ pub fn gather_last_shared_backward(
     dims: (usize, usize, usize, usize),
     out: &wgpu::Buffer,
 ) -> Result<()> {
-    let Some((r_buckets, direct, _bm_words, bm_bytes)) =
-        gather_last_shared_default_buckets(ctx, dims.0, dims.2, dims.3)
-    else {
-        return gather_last_shared_backward_with_buckets(
-            ctx,
-            grad,
-            idx,
-            dims,
-            out,
-            GATHER_SHARED_DEFAULT_BUCKETS,
-        );
-    };
-    gather_last_shared_backward_plan(ctx, grad, idx, dims, out, r_buckets, direct, bm_bytes)
+    gather_last_shared_backward_with_policy(ctx, grad, idx, dims, out, None)
 }
 
 /// Deterministic two-pass bucketed bitmap backward for [`gather_last_shared`] with explicit bucket cap
@@ -319,43 +308,20 @@ pub fn gather_last_shared_backward_with_buckets(
     ctx: &GpuContext,
     grad: &wgpu::Buffer,
     idx: &wgpu::Buffer,
-    (b, d, hw, e): (usize, usize, usize, usize),
+    dims: (usize, usize, usize, usize),
     out: &wgpu::Buffer,
     max_buckets: usize,
 ) -> Result<()> {
-    let x_elems = prod(&[b, d, hw])?;
-    let y_elems = prod(&[b, d, e])?;
-    let idx_elems = prod(&[b, e])?;
-    check_buf_elems(grad, y_elems, Elem::F32, "gather_last_shared_bwd grad")?;
-    check_buf_elems(idx, idx_elems, Elem::U32, "gather_last_shared_bwd indices")?;
-    check_buf_elems(out, x_elems, Elem::F32, "gather_last_shared_bwd output")?;
-    if x_elems == 0 {
-        return Ok(());
-    }
-    if e == 0 {
-        ctx.clear(out, Elem::F32.buffer_bytes(x_elems)?);
-        return Ok(());
-    }
-    let Some((r_buckets, direct, _bm_words, bm_bytes)) =
-        gather_last_shared_buckets(ctx, b, hw, e, max_buckets)
-    else {
-        return Err(GpuError::Limit(format!(
-            "gather_last_shared_bwd: bitmap for ({b}, {hw}, {e}) exceeds storage buffer limits"
-        )));
-    };
-    gather_last_shared_backward_plan(ctx, grad, idx, (b, d, hw, e), out, r_buckets, direct, bm_bytes)
+    gather_last_shared_backward_with_policy(ctx, grad, idx, dims, out, Some(max_buckets))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn gather_last_shared_backward_plan(
+fn gather_last_shared_backward_with_policy(
     ctx: &GpuContext,
     grad: &wgpu::Buffer,
     idx: &wgpu::Buffer,
     (b, d, hw, e): (usize, usize, usize, usize),
     out: &wgpu::Buffer,
-    r_buckets: usize,
-    direct: bool,
-    bm_bytes: u64,
+    explicit_max_buckets: Option<usize>,
 ) -> Result<()> {
     let x_elems = prod(&[b, d, hw])?;
     let y_elems = prod(&[b, d, e])?;
@@ -374,6 +340,15 @@ fn gather_last_shared_backward_plan(
         x_elems.max(y_elems).max(idx_elems) > u32::MAX as usize,
         format!("gather_last_shared_bwd: shapes ({b}, {d}, {hw}, {e}) exceed u32 indexing")
     );
+    let plan = match explicit_max_buckets {
+        Some(max_b) => gather_last_shared_buckets(ctx, b, hw, e, max_b),
+        None => gather_last_shared_default_buckets(ctx, b, hw, e),
+    };
+    let Some((r_buckets, direct, _bm_words, bm_bytes)) = plan else {
+        return Err(GpuError::Limit(format!(
+            "gather_last_shared_bwd: bitmap for ({b}, {hw}, {e}) exceeds storage buffer limits"
+        )));
+    };
     let words4 = e.div_ceil(32).div_ceil(4);
     // Tile 4 channels per thread only in DIRECT (register-accumulated) mode where it eliminates
     // 4x bitmap reads without increasing DP cache pressure or slashing warp occupancy on hashed RMWs.

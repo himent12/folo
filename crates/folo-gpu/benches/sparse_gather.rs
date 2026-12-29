@@ -6,7 +6,7 @@
 mod common;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, with_no_grad};
+use folo_core::{DType, Device, Tensor};
 use folo_gpu::kernels::strided;
 use folo_gpu::{GpuContext, try_gather_last_shared};
 
@@ -72,9 +72,11 @@ impl SamplerBench {
                 }
                 let base_feat = common::dev_leaf(dev, &[b, d, hw], 0.0, 0.5, DType::F32, rng);
                 let idx = Tensor::from_vec(idx_v, [b, e]).unwrap().to_device(dev).unwrap();
-                let weights = with_no_grad(|| {
-                    Tensor::rand_uniform([b, 1, 4, m], 0.0, 1.0, rng).to_device(dev).unwrap()
-                });
+                let weights = Tensor::rand_uniform([b, 1, 4, m], 0.0, 1.0, rng)
+                    .to_device(dev)
+                    .unwrap()
+                    .detach()
+                    .requires_grad_();
                 let grad_out = common::dev_randn(dev, &[b, k, 9 * d], 0.0, 0.5, DType::F32, rng).detach();
                 LevelCase { hw, base_feat, idx, weights, grad_out }
             })
@@ -231,8 +233,10 @@ fn main() {
         }
         let (g_old, g_new) = (bench.backward(o_old), bench.backward(o_new));
         for ((go, gn), lv) in g_old.iter().zip(&g_new).zip(&bench.levels) {
-            let err = common::max_abs_err(go.get(&lv.base_feat).unwrap(), gn.get(&lv.base_feat).unwrap());
-            assert!(err < 1e-3, "{label}: backward err {err} (hw={})", lv.hw);
+            let err_f = common::max_abs_err(go.get(&lv.base_feat).unwrap(), gn.get(&lv.base_feat).unwrap());
+            assert!(err_f < 1e-3, "{label}: backward d_feat err {err_f} (hw={})", lv.hw);
+            let err_w = common::max_abs_err(go.get(&lv.weights).unwrap(), gn.get(&lv.weights).unwrap());
+            assert!(err_w < 1e-5, "{label}: backward d_weights err {err_w} (hw={})", lv.hw);
         }
         drop((g_old, g_new));
         ctx.release_memory().unwrap();

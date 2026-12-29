@@ -107,8 +107,9 @@ pub(super) fn canonical_9pt_coords(boxes: &TopkBoxes) -> Result<(Tensor, Tensor)
 /// Differentiably sample `feat` (`[B, d_s, H_l, W_l]`, `F32`) bilinearly at `(px, py)` (`[B, K * 9]`),
 /// returning `[B, K, 9 * d_s]` in `F32`.
 ///
-/// Gradients flow cleanly into both `feat` (via `gather_backward`) and `(px, py)` (via the bilinear
-/// interpolation weights `wx0, wx1, wy0, wy1`) on both CPU and GPU.
+/// Gradients flow cleanly into both `feat` (via `folo_gpu::try_gather_last_shared` on GPU and
+/// `gather_backward` on CPU) and `(px, py)` (via the bilinear interpolation weights `wx0, wx1, wy0,
+/// wy1`) on both CPU and GPU.
 pub(super) fn sample_9pt_level(
     feat: &Tensor,
     px: &Tensor,

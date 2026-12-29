@@ -89,7 +89,8 @@ fn sparse_refine_sample_9pt_gpu_parity_fd_and_edge_cases() {
         (1, 4, 1, 1, 32, 16, false),     // 1x1 grid (all taps collide at pixel 0)
         (2, 16, 4, 6, 16, 17, false),    // multi-image rectangular + odd K=17
         (3, 8, 9, 5, 8, 33, false),      // multi-image rectangular + odd K=33
-        (2, 16, 20, 20, 32, 512, false), // K=512 P5 heavy collisions (bucketed R=128)
+        (2, 16, 20, 20, 32, 512, false), // K=512 P5 heavy collisions (DIRECT R=400)
+        (1, 16, 40, 40, 16, 128, false), // P4 40x40 (HW=1600 > 512 -> bucketed R=128)
         (2, 16, 8, 12, 8, 25, true),     // strided upstream grad + edge/OOB coords
     ];
     for &(b, d_s, h_l, w_l, stride, k, strided_up) in cases {

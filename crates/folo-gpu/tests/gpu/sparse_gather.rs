@@ -66,9 +66,9 @@ fn sparse_gather_cpu_vs_gpu_bit_exact_parity_and_edges() {
     let Some((dev, ctx)) = private_dev_with_buffers(4) else { return };
     let mut rng = Rng::seed(4101);
 
-    // 1. Bit-exact CPU vs GPU forward & backward parity across DIRECT (hw <= 128) and bucketed
-    //    (hw > 128), scalar (E % 4 != 0) and vec4 (E % 4 == 0), word boundaries (31/32/33/64/65),
-    //    1x1, unique, and heavy-collision regimes.
+    // 1. Bit-exact CPU vs GPU forward & backward parity across DIRECT (hw <= 512 within 16 MiB)
+    //    and bucketed (hw > 512), DIRECT+C4, scalar (E % 4 != 0) and vec4 (E % 4 == 0), word
+    //    boundaries (31/32/33/64/65/127/128/129/256/257), 1x1, unique, and heavy-collision regimes.
     let cases: &[(usize, usize, usize, usize, &str)] = &[
         (1, 1, 1, 1, "all_zero"),
         (2, 3, 1, 35, "all_zero"),
@@ -235,6 +235,22 @@ fn sparse_gather_cpu_vs_gpu_bit_exact_parity_and_edges() {
     with_no_grad(|| idx_mip.fill_assign(0.0).unwrap());
     assert!(matches!(loss_mip.backward(), Err(CoreError::ModifiedInPlace { .. })));
 
+    // Mutating the underlying GPU tensor behind a `narrow` (offset) `idx` view must also trip ModifiedInPlace.
+    let x_nv = leaf(&Tensor::randn([2, 4, 8], 0.0, 1.0, &mut rng), dev, DType::F32);
+    let idx_base =
+        Tensor::from_vec(make_indices(3, 12, 8, "edges", &mut rng), [3, 12]).unwrap().to_device(dev).unwrap();
+    let idx_narrow = idx_base.narrow(0, 1, 2).unwrap();
+    let y_nv = try_gather_last_shared(&x_nv, &idx_narrow).unwrap().unwrap();
+    let loss_nv = y_nv.sum_all().unwrap();
+    with_no_grad(|| idx_base.fill_assign(0.0).unwrap());
+    assert!(matches!(loss_nv.backward(), Err(CoreError::ModifiedInPlace { .. })));
+
+    // Empty-batch shape whose inner subproduct `d * e` overflows `usize` must return `Ok(None)`, not panic.
+    let x_ovf =
+        Tensor::zeros_with([0, 1, 1], DType::F32, dev).unwrap().broadcast_to([0, usize::MAX / 2, 1]).unwrap();
+    let idx_ovf = Tensor::zeros_with([0, 4], DType::U32, dev).unwrap();
+    assert!(try_gather_last_shared(&x_ovf, &idx_ovf).unwrap().is_none());
+
     assert_registered(&ctx, "sparse_gather parity");
 }
 
@@ -255,9 +271,10 @@ fn sparse_gather_poison_zero_dims_vram_tape_and_bucket_fallback() {
         assert_eq!(dx.dims(), [b, d, hw]);
         assert!(f32s(dx).iter().all(|&v| v == 0.0));
     }
-    // DIRECT (R == HW) and bucketed (R < HW) under poison_uninit(true) must overwrite every element.
+    // DIRECT (R == HW, hw <= 512) and bucketed (R < HW, hw = 600 > 512) under poison_uninit(true)
+    // must overwrite/clear every NaN-poisoned element of both `out` and `d_x`.
     let mut rng = Rng::seed(4109);
-    for hw in [1usize, 17, 128, 129, 300] {
+    for hw in [1usize, 17, 128, 129, 300, 600] {
         let x = leaf(&Tensor::randn([2, 8, hw], 0.0, 1.0, &mut rng), dev, DType::F32);
         let idx_v = make_indices(2, 64, hw, "edges", &mut rng);
         let idx = Tensor::from_vec(idx_v.clone(), [2, 64]).unwrap().to_device(dev).unwrap();
@@ -328,9 +345,16 @@ fn sparse_gather_poison_zero_dims_vram_tape_and_bucket_fallback() {
     let (r_shrunk, direct_shrunk, _, _) = shrink.expect("shrunk bucket fits");
     assert!(r_shrunk < 128 && r_shrunk.is_power_of_two() && !direct_shrunk);
     // Tiny cap below even R=1 bitmap -> `try_gather_last_shared` gracefully returns `Ok(None)`.
+    // Specifically test bitmap-only rejection: B=2, D=1, HW=1, E=1 needs 8 B per tensor (fits 16 B)
+    // while its packed vec4<u32> bitmap needs 2 * 1 * 1 * 16 = 32 B (> 16 B).
+    let x_small = leaf(&Tensor::zeros([2, 1, 1]), dev, DType::F32);
+    let idx_small = Tensor::zeros_with([2, 1], DType::U32, dev).unwrap();
+    set_storage_preflight_cap(Some(16));
+    let bm_only_fallback = try_gather_last_shared(&x_small, &idx_small).unwrap();
     set_storage_preflight_cap(Some(64));
     let fallback = try_gather_last_shared(&base_x, &idx_big).unwrap();
     drop(_cap);
+    assert!(bm_only_fallback.is_none());
     assert!(fallback.is_none());
 
     assert_registered(&ctx, "sparse_gather poison/vram");
