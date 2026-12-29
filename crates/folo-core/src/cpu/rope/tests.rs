@@ -689,11 +689,13 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
 
         let _ng = no_grad();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let deep_copy = |t: &Tensor| Tensor::from_vec(to_f32(t), t.shape().clone()).unwrap();
 
         // 1. Concurrent writer on QKV with `w_q` aliasing `qkv`'s storage (whole-storage update).
-        let aliased_before = qkv.clone();
+        //    Scale by `-2.0` so before (`+1x`), after (`~+2x`), and torn (`-1x`) outputs are all distinct.
+        let aliased_before = deep_copy(&qkv);
         let wq_alias_before = aliased_before.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
-        let aliased_after = qkv.mul_scalar(-1.0)?;
+        let aliased_after = aliased_before.mul_scalar(-2.0)?;
         let wq_alias_after = aliased_after.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
         let (q_before, _, _, _) = qkv_qk_norm_rope2d_cpu(
             &aliased_before,
@@ -703,7 +705,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         let (q_after, _, _, _) =
             qkv_qk_norm_rope2d_cpu(&aliased_after, &QkvCpuParams { w_q: Some(&wq_alias_after), ..p }, false)?;
 
-        let target = aliased_before.clone();
+        let target = deep_copy(&aliased_before);
         let target_wq = target.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
         let got_q = pool.install(|| {
             let (res, _) = rayon::join(
@@ -714,7 +716,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
                 },
                 || {
                     let _g = no_grad();
-                    target.mul_scalar_assign(-1.0).unwrap();
+                    target.mul_scalar_assign(-2.0).unwrap();
                 },
             );
             res
@@ -722,6 +724,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         let g_bits: Vec<u32> = to_f32(&got_q).into_iter().map(f32::to_bits).collect();
         let b_bits: Vec<u32> = to_f32(&q_before).into_iter().map(f32::to_bits).collect();
         let a_bits: Vec<u32> = to_f32(&q_after).into_iter().map(f32::to_bits).collect();
+        assert_ne!(b_bits, a_bits, "forward aliased references must differ");
         assert!(
             g_bits == b_bits || g_bits == a_bits,
             "aliased QKV concurrent writer produced a torn snapshot"
@@ -747,7 +750,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
             rstd_b.as_ref(),
             [true, true, true],
         )?;
-        let bwd_target = aliased_before.clone();
+        let bwd_target = deep_copy(&aliased_before);
         let bwd_wq = bwd_target.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
         let (got_dqkv, got_dwq) = pool.install(|| {
             let (res, _) = rayon::join(
@@ -764,7 +767,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
                 },
                 || {
                     let _g = no_grad();
-                    bwd_target.mul_scalar_assign(-1.0).unwrap();
+                    bwd_target.mul_scalar_assign(-2.0).unwrap();
                 },
             );
             res
@@ -775,6 +778,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         let bw_bits: Vec<u32> = to_f32(dwq_b.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
         let ad_bits: Vec<u32> = to_f32(dqkv_a.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
         let aw_bits: Vec<u32> = to_f32(dwq_a.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
+        assert!(bd_bits != ad_bits || bw_bits != aw_bits, "backward aliased references must differ");
         assert!(
             (gd_bits == bd_bits && gw_bits == bw_bits) || (gd_bits == ad_bits && gw_bits == aw_bits),
             "aliased QKV backward concurrent writer produced a torn snapshot"
@@ -783,19 +787,19 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         // 3. Concurrent writer on `rope2d` with `cos_h` aliasing `x`'s storage (>= ROPE_PAR_MIN).
         let x_big = Tensor::randn([2, 4, 256, 64], 0.0, 1.0, &mut rng); // 131,072 elems -> parallel
         let ch_alias_b = x_big.reshape([2 * 4 * 256 * 64])?.narrow(0, 0, 16 * 16)?.reshape([16, 16])?;
-        let x_big_after = x_big.mul_scalar(-1.0)?;
+        let x_big_after = x_big.mul_scalar(-2.0)?;
         let ch_alias_a = x_big_after.reshape([2 * 4 * 256 * 64])?.narrow(0, 0, 16 * 16)?.reshape([16, 16])?;
         let y_before = rope2d_cpu(&x_big, &ch_alias_b, &sh, &cw, &sw, false)?;
         let y_after = rope2d_cpu(&x_big_after, &ch_alias_a, &sh, &cw, &sw, false)?;
 
-        let t_x = x_big.clone();
+        let t_x = deep_copy(&x_big);
         let t_ch = t_x.reshape([2 * 4 * 256 * 64])?.narrow(0, 0, 16 * 16)?.reshape([16, 16])?;
         let got_y = pool.install(|| {
             let (res, _) = rayon::join(
                 || rope2d_cpu(&t_x, &t_ch, &sh, &cw, &sw, false).unwrap(),
                 || {
                     let _g = no_grad();
-                    t_x.mul_scalar_assign(-1.0).unwrap();
+                    t_x.mul_scalar_assign(-2.0).unwrap();
                 },
             );
             res
@@ -803,6 +807,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         let gy_bits: Vec<u32> = to_f32(&got_y).into_iter().map(f32::to_bits).collect();
         let yb_bits: Vec<u32> = to_f32(&y_before).into_iter().map(f32::to_bits).collect();
         let ya_bits: Vec<u32> = to_f32(&y_after).into_iter().map(f32::to_bits).collect();
+        assert_ne!(yb_bits, ya_bits, "rope2d aliased references must differ");
         assert!(
             gy_bits == yb_bits || gy_bits == ya_bits,
             "aliased rope2d concurrent writer produced a torn snapshot"
@@ -811,7 +816,7 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         // 4. AB-BA lock-order deadlock regression: QKV forward/backward locks `(wq, wk)` while a
         //    concurrent `Tensor::scale_many_(&[&wk, &wq], ...)` writes them in reverse order.
         let (tx_ab, rx_ab) = mpsc::channel();
-        let (qkv_ab, wq_ab, wk_ab) = (qkv.clone(), wq.clone(), wk.clone());
+        let (qkv_ab, wq_ab, wk_ab) = (deep_copy(&qkv), deep_copy(&wq), deep_copy(&wk));
         let (ch_ab, sh_ab, cw_ab, sw_ab) = (ch.clone(), sh.clone(), cw.clone(), sw.clone());
         let (qb_ab, kb_ab, vb_ab, rstd_ab) = (q_b.clone(), k_b.clone(), v_b.clone(), rstd_b.clone());
         std::thread::spawn(move || {
@@ -853,8 +858,8 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         rx_ab.recv_timeout(Duration::from_secs(5)).expect("AB-BA deadlock against scale_many_");
 
         // 5. 1-worker breadth-first FIFO Rayon pool with queued writers must not deadlock (F32, F16, backward).
-        let (target_f32, target_f16) = (x.clone(), x.to_dtype(DType::F16)?);
-        let (qkv_fifo, wq_fifo, wk_fifo) = (qkv.clone(), wq.clone(), wk.clone());
+        let (target_f32, target_f16) = (deep_copy(&x), x.to_dtype(DType::F16)?);
+        let (qkv_fifo, wq_fifo, wk_fifo) = (deep_copy(&qkv), deep_copy(&wq), deep_copy(&wk));
         let (ch_f, sh_f, cw_f, sw_f) = (ch.clone(), sh.clone(), cw.clone(), sw.clone());
         #[allow(deprecated)]
         let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();

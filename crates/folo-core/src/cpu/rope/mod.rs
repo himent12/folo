@@ -6,7 +6,7 @@
 //!
 //! Serial paths allocate any strided/`F16` gather scratch before locking, then borrow contiguous `F32` views
 //! (or gather/convert strided and `F16` views serially) under one deduplicated set of storage read guards
-//! with zero Rayon calls and zero heap allocations while locked. Parallel paths pack all small weight/RoPE
+//! with zero Rayon calls and zero scratch/output allocations while locked. Parallel paths pack all small weight/RoPE
 //! tables into one flat buffer (stack-backed up to 8 KiB) and validate large contiguous `F32` inputs under
 //! one deduplicated read lock, release all guards before entering Rayon, and read large contiguous tensors
 //! per task via non-blocking `try_with_views_dyn` guarded by [`Tensor::storage_write_generation`]. If any
