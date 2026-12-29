@@ -22,6 +22,13 @@ pub(super) struct TopkBoxes {
     pub bh: Tensor,
 }
 
+impl TopkBoxes {
+    /// Pack `(x1, y1, x2, y2)` into a single `[B, K, 4]` `F32` tensor for fused GPU geometric bias.
+    pub(super) fn as_xyxy(&self) -> Result<Tensor> {
+        Ok(Tensor::stack(&[&self.x1, &self.y1, &self.x2, &self.y2], 2)?)
+    }
+}
+
 /// Build the `[3, A]` row-major anchor table `[ax_px..., ay_px..., stride_px...]` for the three pyramid levels.
 pub(super) fn build_anchor_table(level_hw: [(usize, usize); 3], strides: [u32; 3]) -> Vec<f32> {
     let total: usize = level_hw.iter().map(|&(h, w)| h * w).sum();
@@ -346,4 +353,25 @@ pub(super) fn pairwise_box_relations(boxes: &TopkBoxes) -> Result<Tensor> {
     let iou = inter.div(&union)?;
 
     Ok(Tensor::stack(&[&g0, &g1, &g2, &g3, &iou], 3)?)
+}
+
+/// Pairwise 5-D geometric relation features `[B, N, N, 5]` in `F32` directly from a packed `[B, N, 4]`
+/// `[x1, y1, x2, y2]` box tensor (CPU / fallback counterpart to `folo_gpu::try_sparse_geo_bias`).
+pub(super) fn pairwise_box_relations_xyxy(boxes_xyxy: &Tensor) -> Result<Tensor> {
+    let (b, n, c4) = boxes_xyxy.dims3()?;
+    if c4 != 4 {
+        return Err(folo_nn::Error::Invalid(format!(
+            "pairwise_box_relations_xyxy: expected [B, N, 4], got {:?}",
+            boxes_xyxy.dims()
+        )));
+    }
+    let x1 = boxes_xyxy.narrow(2, 0, 1)?.reshape([b, n])?;
+    let y1 = boxes_xyxy.narrow(2, 1, 1)?.reshape([b, n])?;
+    let x2 = boxes_xyxy.narrow(2, 2, 1)?.reshape([b, n])?;
+    let y2 = boxes_xyxy.narrow(2, 3, 1)?.reshape([b, n])?;
+    let cx = x1.add(&x2)?.mul_scalar(0.5)?;
+    let cy = y1.add(&y2)?.mul_scalar(0.5)?;
+    let bw = x2.sub(&x1)?.maximum_scalar(1e-3)?;
+    let bh = y2.sub(&y1)?.maximum_scalar(1e-3)?;
+    pairwise_box_relations(&TopkBoxes { x1, y1, x2, y2, cx, cy, bw, bh })
 }

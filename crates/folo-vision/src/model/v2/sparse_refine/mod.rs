@@ -39,8 +39,7 @@ use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
 use layer::{layer_norm_f32, lin_f32};
 use sample::{
-    box_geometry_embedding, build_anchor_table, canonical_9pt_coords, decode_topk_boxes,
-    pairwise_box_relations, sample_9pt_level,
+    box_geometry_embedding, build_anchor_table, canonical_9pt_coords, decode_topk_boxes, sample_9pt_level,
 };
 
 pub use cdn::{
@@ -457,10 +456,11 @@ impl SparseQueryRefiner {
         //    strictly when intermediate auxiliary deep supervision is requested).
         let mut aux_states = if want_aux { Vec::with_capacity(self.layers.len() - 1) } else { Vec::new() };
         if !self.layers.is_empty() {
-            let geo_rel = folo_core::with_autocast(false, || pairwise_box_relations(&boxes))?;
+            let mut boxes_xyxy = None;
+            let mut geo_rel = None;
             let last_idx = self.layers.len() - 1;
             for (li, blk) in self.layers.items().iter().enumerate() {
-                q = blk.forward_with_geo(&q, &geo_rel)?;
+                q = blk.forward_with_topk_boxes_and_mask(&q, &boxes, &mut boxes_xyxy, &mut geo_rel, None)?;
                 if want_aux && li < last_idx {
                     aux_states.push(q.clone());
                 }

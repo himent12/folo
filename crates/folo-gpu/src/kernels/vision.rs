@@ -9,6 +9,7 @@ pub mod fdr_train;
 mod project;
 mod readout;
 pub mod rope_norm;
+pub mod sparse_geo_bias;
 mod weights;
 pub mod ws_repconv;
 
@@ -25,6 +26,10 @@ pub use fdr_train::{fdr_film_silu_bwd, fdr_film_silu_fwd, fdr_summary_bwd};
 pub(crate) use project::Projection;
 pub use readout::motion_gains;
 pub use rope_norm::{QkRmsNormRope2dConfig, qk_rmsnorm_rope2d};
+pub use sparse_geo_bias::{
+    SPARSE_GEO_BIAS_MAX_HEADS, SPARSE_GEO_BIAS_MAX_HIDDEN, sparse_geo_bias_bwd_boxes,
+    sparse_geo_bias_bwd_param_splits, sparse_geo_bias_bwd_params, sparse_geo_bias_fwd,
+};
 pub use ws_repconv::{ws_repconv_fold_bwd, ws_repconv_fold_fwd};
 
 use super::detect::{MAX_REG_MAX, common_prelude};
@@ -752,6 +757,10 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &bilinear_pts::BILINEAR_PTS_BWD_COORDS,
     &bilinear_pts::BILINEAR_PTS_BWD_MARK,
     &bilinear_pts::BILINEAR_PTS_BWD_ACCUM,
+    &sparse_geo_bias::SPARSE_GEO_BIAS_FWD,
+    &sparse_geo_bias::SPARSE_GEO_BIAS_BWD_BOXES,
+    &sparse_geo_bias::SPARSE_GEO_BIAS_BWD_PARAMS_PART,
+    &sparse_geo_bias::SPARSE_GEO_BIAS_BWD_PARAMS_REDUCE,
     &fdr_train::FDR_SUMMARY_BWD,
     &fdr_train::FDR_FILM_SILU_FWD,
     &fdr_train::FDR_FILM_SILU_BWD_DX_PART,
