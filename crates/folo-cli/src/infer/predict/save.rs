@@ -51,10 +51,6 @@ impl Destination {
 // inspected directory. All other spellings still work through the checked planner.
 fn ordinary(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else { return false };
-    if name.ends_with(['.', ' ']) || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
-    {
-        return false;
-    }
     #[cfg(windows)]
     {
         let stem = name.split('.').next().unwrap().trim_end().as_bytes();
@@ -66,7 +62,7 @@ fn ordinary(name: &OsStr) -> bool {
             return false;
         }
     }
-    true
+    !name.ends_with(['.', ' ']) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
 }
 
 fn redirected(meta: &fs::Metadata) -> bool {
