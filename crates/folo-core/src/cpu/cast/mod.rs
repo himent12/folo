@@ -306,8 +306,8 @@ mod wasm_simd {
 // ---------- Dispatch wrappers ----------
 
 macro_rules! def_cast_slice {
-    ($name:ident, $src:ty, $dst:ty, $x86_min:expr, $x86_feat:ident, $x86_fn:ident, $wasm_min:expr, $wasm_fn:ident, $scalar:expr) => {
-        fn $name(src: &[$src], dst: &mut [$dst]) {
+    ($vis:vis $name:ident, $src:ty, $dst:ty, $x86_min:expr, $x86_feat:ident, $x86_fn:ident, $wasm_min:expr, $wasm_fn:ident, $scalar:expr) => {
+        $vis fn $name(src: &[$src], dst: &mut [$dst]) {
             assert_eq!(src.len(), dst.len());
             // SAFETY: feature detected and lengths asserted above.
             let done = crate::cpu::simd_done!(
@@ -324,7 +324,7 @@ def_cast_slice!(u8_to_f32_slice, u8, f32, 8, has_avx2, u8_to_f32_avx2, 16, u8_to
 def_cast_slice!(f32_to_u8_slice, f32, u8, 8, has_avx2, f32_to_u8_avx2, 16, f32_to_u8, |x| x as u8);
 def_cast_slice!(u32_to_f32_slice, u32, f32, 8, has_avx2, u32_to_f32_avx2, 4, u32_to_f32, |x| x as f32);
 def_cast_slice!(f32_to_f16_slice, f32, f16, 8, has_f16c, f32_to_f16_avx, 8, f32_to_f16, f16::from_f32);
-def_cast_slice!(f16_to_f32_slice, f16, f32, 8, has_f16c, f16_to_f32_avx, 8, f16_to_f32, f16::to_f32);
+def_cast_slice!(pub(crate) f16_to_f32_slice, f16, f32, 8, has_f16c, f16_to_f32_avx, 8, f16_to_f32, f16::to_f32);
 
 fn par_map_slice<S: Copy + Send + Sync, D: Send>(
     src: &[S],

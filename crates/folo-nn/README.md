@@ -30,6 +30,7 @@ normative specs it implements are [MODEL.md](../../docs/MODEL.md) (blocks and tr
 | `tests/gpu/` | `main.rs`: modules, optimizer state and EMAs moved between devices, the fused BatchNorm and Conv paths on the GPU; `muon.rs`: MuSGD's fused Muon step; `optim.rs`: multi-group coalesced GPU optimizer steps and cross-group alias fallback |
 | `benches/nn.rs` | BatchNorm train forward + backward, optimizer and EMA steps, `.folo` save / load |
 | `benches/packed_load.rs` | Open packed detector files and load them strictly into preallocated CPU F32 tensors |
+| `benches/dense_load.rs` | Strictly load already opened dense detector files into preallocated CPU F32 and F16 tensors |
 | `benches/train_step.rs` | One CPU training step of a folo-n-sized network |
 
 ## Start here
@@ -62,12 +63,17 @@ cargo test -p folo-nn                       # unit tests, doctests and tests/
 cargo test -p folo-nn --test gpu            # the GPU tests only
 cargo bench -p folo-nn --bench nn
 cargo bench -p folo-nn --bench packed_load -- folo-n.folo folo-s.folo
+cargo bench -p folo-nn --bench dense_load -- model-f32.folo model-f16.folo
 cargo bench -p folo-nn --bench train_step   # -- --steps N, or -- --loop for a profiler
 ```
 
 `packed_load` reopens each file for three warm-ups and 31 measured loads. It reports median and p90 latency
 and hashes the F32 output bits after timing. The target tensors are allocated once from the logical file shapes,
 so the measurement excludes detector construction and Conv+BN fusion.
+
+`dense_load` uses the same sample counts and opens each file once before timing. It reports F32 destination
+times for both file types and also measures F16 destinations for F16 files. The output hash covers the
+destination bytes after the final load.
 
 `tests/gpu/` needs a hardware GPU adapter (Vulkan, DX12 or Metal) and skips with a note without one;
 `FOLO_GPU_TEST_SOFTWARE=1` runs it on a software adapter. `tests/optim/normuon.rs` includes one `#[ignore]` manual

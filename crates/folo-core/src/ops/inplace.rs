@@ -48,6 +48,37 @@ impl Tensor {
         b.copy_into(&mut dst, self.layout(), View::new(&sr, &ls))
     }
 
+    /// Copy native-endian F32 or F16 bytes into a contiguous CPU tensor, optionally widening F16 to F32.
+    /// Returns `Ok(false)` without writing for unsupported layouts, lengths, dtypes or unaligned widening.
+    /// Successful writes follow [`Self::copy_from`]'s gradient and version rules.
+    pub fn try_copy_from_float_bytes(&self, bytes: &[u8], src: DType) -> Result<bool> {
+        if !self.device().is_cpu()
+            || bytes.is_empty()
+            || self.numel().checked_mul(src.size_in_bytes()) != Some(bytes.len())
+        {
+            return Ok(false);
+        }
+        let Some(range) = self.layout().contiguous_range() else { return Ok(false) };
+        let dst = self.dtype();
+        if src == DType::F16 && dst == DType::F32 {
+            let Ok(values) = bytemuck::try_cast_slice(bytes) else { return Ok(false) };
+            // Stay on this thread while holding the storage lock.
+            self.update_f32(|out| crate::cpu::cast::f16_to_f32_slice(values, out))?;
+        } else if src == dst && src.is_float() {
+            self.check_inplace("copy_from")?;
+            let mut storage = self.cell().write();
+            let cpu = storage.as_cpu_mut("copy_from")?;
+            // Another handle can convert the leaf while we wait for the write lock.
+            if cpu.dtype() != dst {
+                return Err(Error::DTypeMismatch { op: "copy_from", expected: dst, got: cpu.dtype() });
+            }
+            crate::with_cpu_storage!(cpu, v => bytemuck::cast_slice_mut(&mut v[range]).copy_from_slice(bytes));
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Set every element to `value`.
     pub fn fill_assign(&self, value: f32) -> Result<()> {
         self.copy_from(&Tensor::full_with(crate::Shape::scalar(), value as f64, self.dtype(), self.device())?)
@@ -214,6 +245,36 @@ mod tests {
     use crate::ops::test_mock::MockF16Backend;
     use crate::rng::Rng;
     use crate::{DType, Device, Error, Result, Tensor, no_grad};
+
+    #[test]
+    fn float_byte_writes_check_layout_dtype_and_grad_before_mutation() -> Result<()> {
+        let base = Tensor::ones([2, 3]).requires_grad_();
+        let values = [crate::f16::NEG_ZERO; 6];
+        let bytes = bytemuck::cast_slice(&values);
+        let mut unaligned = [0u8; 13];
+        let offset = usize::from(unaligned.as_ptr().cast::<u16>().is_aligned());
+        let odd = &mut unaligned[offset..offset + bytes.len()];
+        odd.copy_from_slice(bytes);
+        assert!(!base.try_copy_from_float_bytes(odd, DType::F16)?);
+        assert!(!base.t()?.try_copy_from_float_bytes(bytes, DType::F16)?);
+        assert!(!base.try_copy_from_float_bytes(&bytes[..11], DType::F16)?);
+        assert!(matches!(base.try_copy_from_float_bytes(bytes, DType::F16), Err(Error::Autograd(_))));
+        assert_eq!(base.storage_version(), 0);
+        let y = base.mul(&base)?.sum_all()?;
+        {
+            let _guard = no_grad();
+            assert!(base.try_copy_from_float_bytes(bytes, DType::F16)?);
+        }
+        assert_eq!(base.storage_version(), 1);
+        assert!(base.to_vec::<f32>()?.iter().all(|x| x.to_bits() == (-0f32).to_bits()));
+        assert!(matches!(y.backward(), Err(Error::ModifiedInPlace { .. })));
+        let half = Tensor::zeros_with([2, 3], DType::F16, Device::Cpu)?;
+        assert!(!half.try_copy_from_float_bytes(&[0; 24], DType::F32)?);
+        assert_eq!(half.storage_version(), 0);
+        assert!(half.try_copy_from_float_bytes(odd, DType::F16)?);
+        assert_eq!(half.to_cpu_storage()?.as_bytes(), bytes);
+        Ok(())
+    }
 
     #[test]
     fn inplace_updates_and_version_detection() -> Result<()> {

@@ -1173,6 +1173,11 @@ In-place updates for optimizers (`sub_assign`, `add_scaled_assign`, `copy_from`,
 refuse to touch a tensor that requires grad unless `no_grad` is active, and bump the storage version: backward
 through a graph that saved the old values fails with `Error::ModifiedInPlace` instead of using stale data.
 
+`Tensor::try_copy_from_float_bytes` accepts native-endian bytes for a nonempty contiguous CPU view.
+It copies matching F16 or F32 values bit for bit and widens aligned F16 input to F32 with the CPU cast kernel.
+It returns `Ok(false)` without writing when the layout, device, byte count, alignment or dtype pair requires
+the caller's fallback.
+
 `Tensor::storage_write_generation()` advances under the exclusive lock, including for unversioned writes.
 CPU readers can compare the generation before and after a set of read-locked tasks to detect writes between
 them. The autograd version can advance while a writer is still waiting for the lock.

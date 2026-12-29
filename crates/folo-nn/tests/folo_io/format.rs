@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use folo_core::rng::Rng;
-use folo_core::{Tensor, f16};
+use folo_core::{DType, Tensor, f16};
 use folo_nn::io::*;
 use folo_nn::*;
 use folo_test_support::TestDir;
@@ -126,6 +126,50 @@ fn reads_a_hand_built_safetensors_blob() {
     let m = tiny();
     ModelFile::import(plain, md).unwrap().load_for_inference(&m).unwrap();
     assert_eq!(m.named_parameters()[0].1.to_vec::<f32>().unwrap(), [0.5, -1.25]);
+}
+
+#[test]
+fn dense_load_matches_tensor_decode_in_views() {
+    struct Target(Tensor);
+    impl Module for Target {
+        fn visit_tensors(&self, visit: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+            visit("weight", &self.0, TensorKind::Parameter);
+        }
+    }
+
+    let halves: Vec<_> = (0..=u16::MAX).map(f16::from_bits).collect();
+    let floats = vec![0., -0., f32::from_bits(1), f32::INFINITY, f32::from_bits(0xff80_4321), -1.25];
+    for (dtype, tensor) in [
+        (FloatDType::F16, Tensor::from_vec(halves, [256, 256]).unwrap()),
+        (FloatDType::F32, Tensor::from_vec(floats, [2, 3]).unwrap()),
+    ] {
+        let mut md = meta(FileKind::Weights, 1);
+        md.dtype = dtype;
+        let [rows, cols] = [tensor.dims()[0], tensor.dims()[1]];
+        let mut bytes = Vec::new();
+        safetensors::write(&mut bytes, Some(&md.to_map()), &[("weight".into(), tensor)]).unwrap();
+        let file = ModelFile::from_bytes(bytes).unwrap();
+        let decoded = file.tensor("weight").unwrap();
+        for dst in [DType::F32, DType::F16] {
+            if dst == DType::F16 && dtype == FloatDType::F32 {
+                continue;
+            }
+            let expected = decoded.to_dtype(dst).unwrap().to_cpu_storage().unwrap();
+            let base = Tensor::ones([rows + 2, cols]).to_dtype(dst).unwrap().requires_grad_();
+            let view = base.narrow(0, 1, rows).unwrap();
+            let strided = Tensor::zeros([cols, rows]).to_dtype(dst).unwrap().t().unwrap();
+            for target in [Target(view), Target(strided)] {
+                let version = target.0.storage_version();
+                file.load_for_inference(&target).unwrap();
+                assert_eq!(target.0.storage_version(), version + 1);
+                assert_eq!(target.0.to_cpu_storage().unwrap().as_bytes(), expected.as_bytes());
+            }
+            for row in [0, rows + 1] {
+                let edge = base.narrow(0, row, 1).unwrap().to_dtype(DType::F32).unwrap();
+                assert_eq!(edge.to_vec::<f32>().unwrap(), vec![1.; cols]);
+            }
+        }
+    }
 }
 
 #[test]
