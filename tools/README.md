@@ -7,6 +7,7 @@ helpers in `apps/desktop/tools/`.
 | file | what it does | who runs it |
 |---|---|---|
 | [`file-size.sh`](file-size.sh) | fails when a tracked source file (`.rs`, `.ts`, `.py`, `.wgsl`, `.sh`, ...; not `web/framework/vendor`) has 1000 lines or more, and lists those files | `site.yml`, step "file sizes", on every pull request; AGENTS.md and CONTRIBUTING.md ask for it before a PR |
+| [`file-size-test.sh`](file-size-test.sh) | checks line counts, tracked edits, excluded files and recovery from a failed ripgrep scan | by hand when changing the source-size check |
 | [`test-tmp.sh`](test-tmp.sh) | runs a test command with `FOLO_TEST_TMP`, `TMPDIR`, `TMP` and `TEMP` pointed at one fresh folder, then fails if the run left a `folo-*` entry there | `ci.yml`, job `rust`, steps "test engine" and "test apps"; `desktop.yml`, the "test" steps of both jobs ([docs/CI.md, Test temp dirs](../docs/CI.md#test-temp-dirs)) |
 | [`ci-retry.sh`](ci-retry.sh) | runs a command up to `ATTEMPTS` times (default 1), retrying only when the process crashed: it died of SIGILL, SIGTRAP, SIGBUS or SIGSEGV, or a whole line of its output is cargo's Windows crash line (access violation, illegal instruction, stack-buffer overrun), npm's `npm error signal SIG...` or V8's `# Fatal error in` banner; never when the output also shows a failing test, a compile or type error or a QA problem | `ci.yml` (clippy, test engine, test apps), `desktop.yml` (job `desktop`), `web.yml` (check, test, qa), `release.yml` (the "build" steps of `cli` and `desktop`); `ATTEMPTS` is 2 only on self-hosted runners ([docs/CI.md, Unstable self-hosted Windows host](../docs/CI.md#unstable-self-hosted-windows-host)) |
 | [`ci-retry-test.sh`](ci-retry-test.sh) | the cases of `ci-retry.sh`: crashes retried once, failing commands that print crash words never | `web.yml`, job `check`, step "ci-retry cases" |
@@ -21,12 +22,18 @@ From the repository root, in bash (Git Bash on Windows):
 ```sh
 bash tools/file-size.sh                      # the check CI runs
 bash tools/file-size.sh 800                  # the same with another limit, to see what is getting close
+bash tools/file-size-test.sh                 # source-size regression cases
 bash tools/test-tmp.sh cargo test --workspace
 TEST_TMP=/path/to/scratch bash tools/test-tmp.sh cargo test -p folo-cli   # the fresh folder under TEST_TMP
 ATTEMPTS=2 bash tools/ci-retry.sh cargo test --workspace
 bash tools/ci-retry-test.sh                  # the retry cases
 node tools/charts/render.mjs                 # see charts/README.md
 ```
+
+`file-size.sh` checks the working copies of tracked sources, including unstaged edits. On Windows, Git Bash
+uses ripgrep (`rg`) when available to speed up the scan. If ripgrep is missing or fails, the script runs the
+full check with `grep`. A file deleted locally is skipped. If the retry fails to read a source file, the
+check fails. No additional installation is required.
 
 `test-tmp.sh` creates its folder under `$TEST_TMP`, else `$RUNNER_TEMP`, else `$TMPDIR`, else `/tmp`, and removes it
 when nothing was left behind.
