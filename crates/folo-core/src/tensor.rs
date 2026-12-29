@@ -458,6 +458,44 @@ impl Tensor {
             .maybe_track_none(name, inputs, || move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
     }
 
+    /// Like [`Tensor::custom_op`], for ops whose backward closure reads ONLY the explicitly listed
+    /// `saved` tensors (neither `inputs` nor `output` is automatically pinned or version-checked).
+    ///
+    /// Use this when an op's backward needs only auxiliary detached metadata (such as compact index
+    /// buffers) without pinning large activation inputs or outputs on the autograd tape.
+    ///
+    /// ```
+    /// use folo_core::{no_grad, Result, Tensor};
+    /// fn mask_scale(x: &Tensor, mask: &Tensor) -> Result<Tensor> {
+    ///     let out = { let _g = no_grad(); x.mul(mask)? };
+    ///     let m = mask.detach();
+    ///     Tensor::custom_op_only_saved("mask_scale", &[x], &[mask], out, move |g| {
+    ///         Ok(vec![Some(g.mul(&m)?)])
+    ///     })
+    /// }
+    /// let x = Tensor::from_slice(&[2.0f32, 3.0], [2])?.requires_grad_();
+    /// let m = Tensor::from_slice(&[0.5f32, 4.0], [2])?;
+    /// assert_eq!(
+    ///     mask_scale(&x, &m)?.sum_all()?.backward()?.get(&x).unwrap().to_vec::<f32>()?,
+    ///     vec![0.5, 4.0]
+    /// );
+    /// # Ok::<(), folo_core::Error>(())
+    /// ```
+    pub fn custom_op_only_saved<F>(
+        name: &'static str,
+        inputs: &[&Tensor],
+        saved: &[&Tensor],
+        output: Tensor,
+        backward: F,
+    ) -> Result<Tensor>
+    where
+        F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+    {
+        Ok(output.detach().maybe_track_only_saved(name, inputs, saved, || {
+            move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))
+        }))
+    }
+
     /// Attach a backward node that version-checks all `inputs` plus any additional `saved` cells.
     pub(crate) fn track_saved_cells<F>(
         self,

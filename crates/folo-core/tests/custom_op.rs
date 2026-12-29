@@ -54,6 +54,34 @@ fn custom_op_grad_and_semantics() -> Result<()> {
     assert_eq!(loss.backward()?.get(&x).unwrap().to_vec::<f32>()?, [2.0, 2.0]);
     folo_core::with_no_grad(|| y.fill_assign(0.0))?;
     assert!(matches!(loss.backward(), Err(Error::ModifiedInPlace { .. })));
+
+    // `custom_op_only_saved` version-checks ONLY `saved` (not `inputs` or `output`) and never pins `inputs`.
+    let x2 = Tensor::from_slice(&[2.0f32, 3.0, 4.0], [3])?.requires_grad_();
+    let act = x2.mul_scalar(2.0)?;
+    let mask = Tensor::from_slice(&[0.5f32, -1.5, 2.0], [3])?;
+    let m_saved = mask.detach();
+    let y_raw = folo_core::with_no_grad(|| act.mul(&mask))?;
+    let y_only = Tensor::custom_op_only_saved("mask_only", &[&act], &[&mask], y_raw.clone(), move |g| {
+        Ok(vec![Some(g.mul(&m_saved)?)])
+    })?;
+    // `act` storage is NOT pinned by `y_only`: once `act` drops, a detached handle has unique ownership.
+    let act_detached = act.detach();
+    let loss_only = y_only.sum_all()?;
+    drop(act);
+    let owned = folo_core::with_no_grad(|| act_detached.try_into_unique_cpu_f32())
+        .expect("custom_op_only_saved must not pin input storage");
+    assert_eq!(owned, vec![4.0, 6.0, 8.0]);
+    // Mutating `y_only` (output) does NOT invalidate `loss_only` because output was not in `saved`.
+    folo_core::with_no_grad(|| y_only.fill_assign(99.0))?;
+    assert_eq!(loss_only.backward()?.get(&x2).unwrap().to_vec::<f32>()?, [1.0, -3.0, 4.0]);
+    // Mutating `mask` (which IS in `saved`) MUST fail with `ModifiedInPlace`.
+    folo_core::with_no_grad(|| mask.fill_assign(0.0))?;
+    assert!(matches!(loss_only.backward(), Err(Error::ModifiedInPlace { .. })));
+    // Without grad or non-requiring input, no backward node is attached.
+    let no_req = Tensor::custom_op_only_saved("mask_no_req", &[&Tensor::ones([3])], &[&mask], y_raw, |_| {
+        Ok(vec![None])
+    })?;
+    assert!(!no_req.requires_grad());
     Ok(())
 }
 

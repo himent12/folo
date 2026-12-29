@@ -107,8 +107,9 @@ pub(super) fn canonical_9pt_coords(boxes: &TopkBoxes) -> Result<(Tensor, Tensor)
 /// Differentiably sample `feat` (`[B, d_s, H_l, W_l]`, `F32`) bilinearly at `(px, py)` (`[B, K * 9]`),
 /// returning `[B, K, 9 * d_s]` in `F32`.
 ///
-/// Gradients flow cleanly into both `feat` (via `gather_backward`) and `(px, py)` (via the bilinear
-/// interpolation weights `wx0, wx1, wy0, wy1`) on both CPU and GPU.
+/// Gradients flow cleanly into both `feat` (via `folo_gpu::try_gather_last_shared` on GPU and
+/// `gather_backward` on CPU) and `(px, py)` (via the bilinear interpolation weights `wx0, wx1, wy0,
+/// wy1`) on both CPU and GPU.
 pub(super) fn sample_9pt_level(
     feat: &Tensor,
     px: &Tensor,
@@ -149,8 +150,16 @@ pub(super) fn sample_9pt_level(
     let w11 = wy1.mul(&wx1)?;
     let weights = Tensor::stack(&[&w00, &w01, &w10, &w11], 1)?.unsqueeze(1)?;
 
-    let idx_exp = idx_4.unsqueeze(1)?.broadcast_to([b, d_s, 4 * m])?.contiguous()?;
-    let gathered = feat.reshape([b, d_s, h_l * w_l])?.gather(2, &idx_exp)?.reshape([b, d_s, 4, m])?;
+    let feat_3d = feat.reshape([b, d_s, h_l * w_l])?;
+    let gathered = if folo_core::is_grad_enabled()
+        && !feat.device().is_cpu()
+        && let Some(g) = folo_gpu::try_gather_last_shared(&feat_3d, &idx_4)?
+    {
+        g.reshape([b, d_s, 4, m])?
+    } else {
+        let idx_exp = idx_4.unsqueeze(1)?.broadcast_to([b, d_s, 4 * m])?.contiguous()?;
+        feat_3d.gather(2, &idx_exp)?.reshape([b, d_s, 4, m])?
+    };
     let sampled = gathered.mul(&weights)?.sum(2, false)?;
     Ok(sampled.reshape([b, d_s, k, 9])?.transpose(1, 2)?.contiguous()?.reshape([b, k, 9 * d_s])?)
 }

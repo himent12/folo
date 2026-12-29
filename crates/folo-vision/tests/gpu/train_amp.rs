@@ -526,3 +526,34 @@ fn gpu_floor_gauge_norm_folo2_frontier_preserves_eval_and_fuse() {
     f16_gpu.to_dtype(DType::F16).unwrap();
     assert_eq!(apply_floor_gauge_norm(&f16_gpu).unwrap(), GaugeNormReport::default());
 }
+
+#[test]
+fn gpu_amp_sparse_refine_cnn_and_vit_two_update_resume_bit_exact() {
+    let (dev, ctx, _lock) = gpu_tc!();
+    let root = TestDir::new("gpu-amp-sparse-refine-resume");
+    let td = synth_data(6, 2, 64, 91, 3);
+
+    for (tag, vit_bb) in [("cnn-amp", None), ("vit-amp", Some("vit_t"))] {
+        let mut cfg = TrainConfig::for_arch("folo2-n");
+        cfg.epochs = 2;
+        cfg.batch = 2;
+        cfg.nbs = 2;
+        cfg.imgsz = 64;
+        cfg.workers = 0;
+        cfg.seed = 42;
+        cfg.device = "gpu:0".into();
+        cfg.amp = true;
+        cfg.head = HeadMode::O2o;
+        cfg.v2_iou_head = Some(true);
+        cfg.v2_sparse_refine_k = Some(32);
+        cfg.v2_sparse_refine_layers = Some(1);
+        cfg.v2_vit_backbone = vit_bb.map(String::from);
+        cfg.warmup_epochs = 0.0;
+        cfg.lr0 = 0.002;
+        cfg.augment = AugmentConfig::none();
+
+        let (a, b, _, _, _) = assert_gpu_resume_bit_exact(dev, cfg, td.clone(), &root.join(tag), tag);
+        assert!(a.schedule().step() >= 2 && a.schedule().step() == b.schedule().step());
+    }
+    assert!(ctx.kernels_without_registry().is_empty());
+}

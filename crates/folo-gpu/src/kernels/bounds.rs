@@ -102,6 +102,14 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "strided_transpose" => {
             matches!(spec.get_u32("EB", 4), 4 | 8) || (spec.get_u32("EB", 4) == 2 && spec.is_f16())
         }
+        "gather_last_shared" => opt_bools(&["VEC4"]) && !spec.is_f16() && !spec.is_subgroups(),
+        "gather_last_shared_bwd_mark" => opt_bools(&["DIRECT"]) && !spec.is_f16() && !spec.is_subgroups(),
+        "gather_last_shared_bwd_accum" => {
+            opt_bools(&["DIRECT", "C4"])
+                && (!spec.get_bool("C4") || spec.get_bool("DIRECT"))
+                && !spec.is_f16()
+                && !spec.is_subgroups()
+        }
         "tal_topk" => {
             (1..=MAX_TOPK).contains(&u("K", 0))
                 && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))
@@ -366,6 +374,13 @@ mod tests {
             ["reduce_var_cols"] => [sp!(VEC4 = true, SMALL = true)],
             ["scatter_add_vec4", "gather_vec4"] => [sp!(IDX64 = true)],
             ["index_add_vec4"] => [sp!(IDX64 = false)],
+            ["gather_last_shared"] => [sp!(VEC4 = false), sp!(VEC4 = true)],
+            ["gather_last_shared_bwd_mark"] => [sp!(DIRECT = false), sp!(DIRECT = true)],
+            ["gather_last_shared_bwd_accum"] => [
+                sp!(DIRECT = false, C4 = false),
+                sp!(DIRECT = true, C4 = false),
+                sp!(DIRECT = true, C4 = true),
+            ],
             ["upsample_2x_vec4", "pool_2x2_s2_vec4", "avg_2x2_s2_bwd_vec4"] => [sp!(f16)],
             ["letterbox_prefilter", "muon_s8", "muon_normuon_rowsq"] => [sp!()],
             ["adaptive_gap_bwd"] => [sp!(VEC4 = true)],
@@ -508,6 +523,19 @@ mod tests {
             ["bn_fused_bwd"] => [sp!(REGS = 2), sp!(REGS = 8, WG = 512)],
             ["move_vec4"] => [sp!(MODE = 2), sp!(RANK = 9)],
             ["strided_transpose"] => [sp!(EB = 1), sp!(EB = 2)],
+            ["gather_last_shared"] => [sp!(VEC4 = 1), sp!(VEC4 = true, f16), sp!(VEC4 = true, sg)],
+            ["gather_last_shared_bwd_mark"] => [
+                sp!(DIRECT = 1),
+                sp!(DIRECT = true, f16),
+                sp!(DIRECT = false, sg),
+            ],
+            ["gather_last_shared_bwd_accum"] => [
+                sp!(DIRECT = 1, C4 = false),
+                sp!(DIRECT = false, C4 = 1),
+                sp!(DIRECT = false, C4 = true),
+                sp!(DIRECT = true, C4 = true, f16),
+                sp!(DIRECT = false, C4 = false, sg),
+            ],
             ["det_dfl_stats"] => [sp!(), sp!(R = 16), sp!(R = 0, MOMENTS = true, ENT = true), sp!(R = 33, MOMENTS = true, ENT = true)],
             ["detect", "sites_decode", "sites_decode_iou"] => [sp!(), sp!(R = 33), sp!(R = 16, STATS_MASK = 4)],
             ["detect"] => [sp!(R = 16, STATS_MASK = true)],

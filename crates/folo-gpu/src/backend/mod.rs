@@ -11,6 +11,7 @@ mod norm;
 mod ops;
 mod plan;
 mod sites;
+mod sparse_gather;
 mod storage;
 mod validate;
 mod vision;
@@ -38,6 +39,8 @@ pub use self::plan::{ForwardPlans, Tensors};
 pub use self::sites::{
     detect_decode_sites_with_iou, detect_decode_sites_with_iou_stats, detect_decode_sites_with_stats,
 };
+pub use self::sparse_gather::try_gather_last_shared;
+pub(crate) use self::vision::ctx_storage_limit;
 pub use self::vision::{
     color_feedback, detect_candidates_with_stats, effective_storage_limit, group_norm_film_act,
     motion_feedback, qk_rmsnorm_rope2d, set_storage_preflight_cap, storage_fits_limit, try_forecast_midpoint,

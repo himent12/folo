@@ -67,6 +67,16 @@ pub(super) fn alloc_min4(ctx: &GpuContext, dt: CoreDType, len: usize) -> Result<
     ctx.alloc(elem(dt).buffer_bytes(len).core()?.max(4)).core()
 }
 
+pub(super) fn alloc_poison_min4(ctx: &GpuContext, dt: CoreDType, len: usize) -> Result<GpuBuffer> {
+    let bytes = elem(dt).buffer_bytes(len).core()?;
+    let buf = ctx.alloc(bytes.max(4)).core()?;
+    if POISON.load(Ordering::Relaxed) && bytes >= 4 {
+        let nan = if elem(dt).bytes() == 2 { 0x7e00_7e00 } else { 0x7fc0_0000 };
+        strided::fill_words(ctx, buf.raw(), bytes as usize / 4, nan, nan).core()?;
+    }
+    Ok(buf)
+}
+
 pub(super) fn alloc_opt_min4(
     ctx: &GpuContext,
     cond: bool,

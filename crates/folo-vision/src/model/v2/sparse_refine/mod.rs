@@ -26,6 +26,8 @@ mod tests_cdn;
 mod tests_cdn_train;
 #[cfg(test)]
 mod tests_edge;
+#[cfg(test)]
+mod tests_gpu;
 
 use std::sync::RwLock;
 

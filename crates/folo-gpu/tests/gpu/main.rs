@@ -20,6 +20,7 @@ mod inline_dfl_sppf_upcat;
 mod peak_suppress;
 mod pool_plan_vram;
 mod qkv_rope;
+mod sparse_gather;
 mod ws_repconv;
 
 pub(crate) use common::*;
