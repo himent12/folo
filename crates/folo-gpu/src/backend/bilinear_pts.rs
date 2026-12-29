@@ -16,18 +16,61 @@ use crate::kernels::vision;
 use crate::pool::GpuBuffer;
 use crate::profile;
 
-/// Deadlock-free multi-storage read acquisition: acquires every distinct storage cell via
-/// non-blocking [`Tensor::try_with_views`], dropping any partial read guards and yielding on
-/// contention so concurrent multi-tensor writers (e.g., reverse-order `Tensor::scale_many_`)
-/// can never AB-BA deadlock. Never perform re-entrant tensor or Rayon work inside `f`.
-fn with_views_deadlock_free<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R {
-    let mut f = Some(f);
-    loop {
-        if let Some(res) = Tensor::try_with_views(ts, |views| (f.take().unwrap())(views)) {
-            return res;
-        }
-        std::thread::yield_now();
+#[cfg(not(target_arch = "wasm32"))]
+const LOCK_SPIN_YIELDS: usize = 256;
+#[cfg(not(target_arch = "wasm32"))]
+const LOCK_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Bounded deadlock-free retry helper: yields briefly for transient multi-thread contention, then
+/// sleeps in short slices up to `LOCK_RETRY_TIMEOUT` before returning a clean backend error on
+/// irrecoverable contention (e.g. a nested same-thread writer/reader cycle).
+fn retry_bounded<R>(op: &'static str, mut attempt: impl FnMut() -> Option<R>) -> Result<R> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        attempt().ok_or_else(|| Error::Backend {
+            backend: "gpu",
+            msg: format!("{op}: tensor storage is write-locked by an active caller on this thread"),
+        })
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for _ in 0..LOCK_SPIN_YIELDS {
+            if let Some(res) = attempt() {
+                return Ok(res);
+            }
+            std::thread::yield_now();
+        }
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(res) = attempt() {
+                return Ok(res);
+            }
+            if start.elapsed() >= LOCK_RETRY_TIMEOUT {
+                return Err(Error::Backend {
+                    backend: "gpu",
+                    msg: format!(
+                        "{op}: timed out waiting for write-locked tensor storage \
+                         (possible nested same-thread writer/reader contention)"
+                    ),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// Deadlock-free bounded multi-storage read acquisition: acquires every distinct storage cell via
+/// non-blocking [`Tensor::try_with_views`], dropping any partial read guards and backing off on
+/// contention so concurrent multi-tensor writers (e.g., reverse-order `Tensor::scale_many_`) can
+/// never AB-BA deadlock and irrecoverable same-thread contention returns a clean error instead of
+/// spinning indefinitely. Never perform re-entrant tensor or Rayon work inside `f`.
+fn try_with_views_bounded<R>(
+    op: &'static str,
+    ts: &[&Tensor],
+    f: impl FnOnce(&[View<'_>]) -> Result<R>,
+) -> Result<R> {
+    let mut f = Some(f);
+    retry_bounded(op, || Tensor::try_with_views(ts, |views| (f.take().unwrap())(views)))?
 }
 
 /// Differentiable fused GPU 2-D bilinear point sampling: given `feat: [B, C, H, W]` (`F32` or `F16`),
@@ -167,7 +210,7 @@ pub fn try_bilinear_pts_sample(
     let _p = profile::scope(|| format!("bilinear_pts_fwd {b}x{c}x{h}x{w} k={k} pts={pts} {work_feat_dt:?}"));
     let out_buf = alloc_poison_min4(&ctx, CoreDType::F32, out_elems)?;
     let (feat_gen, px_gen, py_gen) =
-        with_views_deadlock_free(&[feat_ref, &px_saved, &py_saved], |views| -> Result<(u64, u64, u64)> {
+        try_with_views_bounded(OP, &[feat_ref, &px_saved, &py_saved], |views| -> Result<(u64, u64, u64)> {
             let (fv, pxv, pyv) = (&views[0], &views[1], &views[2]);
             check_device_eq(OP, dev, fv.storage.device())?;
             check_device_eq(OP, dev, pxv.storage.device())?;
@@ -269,7 +312,7 @@ pub fn try_bilinear_pts_sample(
             if let Some(fs) = &feat_saved {
                 lock_list.push(fs);
             }
-            with_views_deadlock_free(&lock_list, |views| -> Result<()> {
+            try_with_views_bounded(OP_BWD, &lock_list, |views| -> Result<()> {
                 let (gv, pxv, pyv) = (&views[0], &views[1], &views[2]);
                 check_device_eq(OP_BWD, dev, gv.storage.device())?;
                 check_device_eq(OP_BWD, dev, pxv.storage.device())?;
@@ -355,4 +398,25 @@ pub fn try_bilinear_pts_sample(
         Ok(vec![d_feat, d_px, d_py])
     })
     .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, retry_bounded};
+
+    #[test]
+    fn bilinear_pts_retry_bounded_recovers_or_errors_cleanly() {
+        let mut tries = 0usize;
+        let ok = retry_bounded("bilinear_pts_test", || {
+            tries += 1;
+            (tries >= 5).then_some(42usize)
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(ok.unwrap(), 42);
+        #[cfg(target_arch = "wasm32")]
+        assert!(matches!(ok, Err(Error::Backend { backend: "gpu", .. })));
+
+        let err = retry_bounded::<()>("bilinear_pts_test", || None);
+        assert!(matches!(err, Err(Error::Backend { backend: "gpu", .. })), "got {err:?}");
+    }
 }

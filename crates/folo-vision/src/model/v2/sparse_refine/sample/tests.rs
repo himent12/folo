@@ -1,0 +1,232 @@
+//! Bounded concurrency, FIFO Rayon queued-writer, saved-generation integrity, and AB-BA lock-order
+//! regression tests for CPU [`super::sample_9pt_level`].
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use folo_core::rng::Rng;
+use folo_core::{DType, Error as CoreError, Tensor, no_grad};
+
+use super::cpu::PAR_ELEMS_THRESHOLD;
+use super::sample_9pt_level;
+
+fn bits(t: &Tensor) -> Vec<u32> {
+    t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
+}
+
+fn deep_copy(t: &Tensor) -> Tensor {
+    Tensor::from_vec(t.to_vec::<f32>().unwrap(), t.shape().clone()).unwrap()
+}
+
+#[test]
+fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlock() {
+    let mut rng = Rng::seed(8411);
+    // B=2, d_s=32, K=64 -> 2 * 64 * 9 * 32 = 36,864 >= PAR_ELEMS_THRESHOLD (hits parallel fwd & bwd).
+    let (b, d_s, h, w, k, stride) = (2usize, 32usize, 4usize, 4usize, 64usize, 8u32);
+    assert!(b * k * 9 * d_s >= PAR_ELEMS_THRESHOLD);
+    let feat_0 = Tensor::rand_uniform([b, d_s, h, w], -1.0, 1.0, &mut rng);
+    let px_0 = Tensor::rand_uniform([b, k * 9], -2.0, 34.0, &mut rng);
+    let py_0 = Tensor::rand_uniform([b, k * 9], -2.0, 34.0, &mut rng);
+    let up_0 = Tensor::rand_uniform([b, k, 9 * d_s], -0.8, 0.8, &mut rng);
+
+    let feat_after = feat_0.mul_scalar(-2.0).unwrap();
+    let up_after = up_0.mul_scalar(-2.0).unwrap();
+    let (y_before, y_after) = folo_core::with_no_grad(|| {
+        (
+            bits(&sample_9pt_level(&feat_0, &px_0, &py_0, stride, k).unwrap()),
+            bits(&sample_9pt_level(&feat_after, &px_0, &py_0, stride, k).unwrap()),
+        )
+    });
+    assert_ne!(y_before, y_after);
+
+    let grad_bits = |up: &Tensor| {
+        let (f, px, py) = (
+            deep_copy(&feat_0).requires_grad_(),
+            deep_copy(&px_0).requires_grad_(),
+            deep_copy(&py_0).requires_grad_(),
+        );
+        let gs = sample_9pt_level(&f, &px, &py, stride, k).unwrap().backward_with(up).unwrap();
+        (bits(gs.get(&f).unwrap()), bits(gs.get(&px).unwrap()), bits(gs.get(&py).unwrap()))
+    };
+    let (gb_before, gb_after) = (grad_bits(&up_0), grad_bits(&up_after));
+    assert_ne!(gb_before, gb_after);
+
+    // 1. 1-worker breadth-first FIFO Rayon pool with queued writers:
+    //    (a) F32 forward; (b) large F16 [2, 32, 32, 32] (65,536 >= 32,768 elems) forward + copy_from;
+    //    (c) backward with upstream-only mutation (tear-free retry permitted).
+    let f16_large = Tensor::rand_uniform([b, d_s, 32, 32], -1.0, 1.0, &mut rng).to_dtype(DType::F16).unwrap();
+    let f16_large_after =
+        f16_large.to_dtype(DType::F32).unwrap().mul_scalar(-2.0).unwrap().to_dtype(DType::F16).unwrap();
+    let (y16_before, y16_after) = folo_core::with_no_grad(|| {
+        (
+            bits(&sample_9pt_level(&f16_large, &px_0, &py_0, stride, k).unwrap()),
+            bits(&sample_9pt_level(&f16_large_after, &px_0, &py_0, stride, k).unwrap()),
+        )
+    });
+    assert_ne!(y16_before, y16_after);
+
+    #[allow(deprecated)]
+    let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    let (tx_f, rx_f) = mpsc::channel();
+    let (f_fifo, fb_fifo, px_fifo, py_fifo, up_fifo) =
+        (deep_copy(&feat_0), deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
+    fifo.spawn(move || {
+        let (y_got, _) = rayon::join(
+            || folo_core::with_no_grad(|| sample_9pt_level(&f_fifo, &px_fifo, &py_fifo, stride, k).unwrap()),
+            || {
+                let _g = no_grad();
+                f_fifo.mul_scalar_assign(-2.0).unwrap();
+            },
+        );
+        let (y16_got, _) = rayon::join(
+            || {
+                folo_core::with_no_grad(|| {
+                    sample_9pt_level(&f16_large, &px_fifo, &py_fifo, stride, k).unwrap()
+                })
+            },
+            || {
+                let _g = no_grad();
+                f16_large.copy_from(&f16_large_after).unwrap();
+            },
+        );
+        let (fb, pxb, pyb) = (
+            fb_fifo.requires_grad_(),
+            deep_copy(&px_fifo).requires_grad_(),
+            deep_copy(&py_fifo).requires_grad_(),
+        );
+        let y_bwd = sample_9pt_level(&fb, &pxb, &pyb, stride, k).unwrap();
+        let (g_got, _) = rayon::join(
+            || {
+                let gs = y_bwd.backward_with(&up_fifo).unwrap();
+                (bits(gs.get(&fb).unwrap()), bits(gs.get(&pxb).unwrap()), bits(gs.get(&pyb).unwrap()))
+            },
+            || {
+                let _g = no_grad();
+                up_fifo.mul_scalar_assign(-2.0).unwrap();
+            },
+        );
+        let _ = tx_f.send((bits(&y_got), bits(&y16_got), g_got));
+    });
+    let (fifo_y, fifo_y16, fifo_g) =
+        rx_f.recv_timeout(Duration::from_secs(5)).expect("1-worker FIFO Rayon pool deadlocked");
+    assert!(fifo_y == y_before || fifo_y == y_after, "FIFO F32 forward produced a torn snapshot");
+    assert!(
+        fifo_y16 == y16_before || fifo_y16 == y16_after,
+        "FIFO F16 [2,32,32,32] produced a torn snapshot"
+    );
+    assert!(fifo_g == gb_before || fifo_g == gb_after, "FIFO backward produced a torn/double-counted grad");
+
+    // 2. Saved-input mutation during FIFO backward MUST fail with ModifiedInPlace (never silently
+    //    recompute d_feat at the mutated column).
+    let (tx_mod, rx_mod) = mpsc::channel();
+    let fb_m = deep_copy(&feat_0).requires_grad_();
+    let pxb_m = Tensor::full([b, k * 9], 4.0).requires_grad_();
+    let pyb_m = Tensor::full([b, k * 9], 4.0).requires_grad_();
+    let up_ones = Tensor::full([b, k, 9 * d_s], 1.0);
+    let y_m = sample_9pt_level(&fb_m, &pxb_m, &pyb_m, stride, k).unwrap();
+    #[allow(deprecated)]
+    let fifo_mod = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    fifo_mod.spawn(move || {
+        let (res, _) = rayon::join(
+            || y_m.backward_with(&up_ones),
+            || {
+                let _g = no_grad();
+                pxb_m.fill_assign(12.0).unwrap();
+            },
+        );
+        let _ = tx_mod.send(res.map(|_| ()));
+    });
+    let mod_res = rx_mod.recv_timeout(Duration::from_secs(5)).expect("FIFO saved-mutation test timed out");
+    assert!(
+        matches!(mod_res, Err(CoreError::ModifiedInPlace { .. })),
+        "mutating saved px during FIFO backward must fail with ModifiedInPlace, got {mod_res:?}"
+    );
+
+    // 3. Reversed writer-first nested FIFO join: `up_fifo.mul_scalar_assign(-2.0)` holds the write
+    //    lock across Rayon; nested backward must return a clean bounded contention error (no hang).
+    let (tx_rev, rx_rev) = mpsc::channel();
+    let fb_r = deep_copy(&feat_0).requires_grad_();
+    let pxb_r = deep_copy(&px_0).requires_grad_();
+    let pyb_r = deep_copy(&py_0).requires_grad_();
+    let y_r = sample_9pt_level(&fb_r, &pxb_r, &pyb_r, stride, k).unwrap();
+    let up_r = deep_copy(&up_0);
+    #[allow(deprecated)]
+    let fifo_rev = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    fifo_rev.spawn(move || {
+        let (_, res) = rayon::join(
+            || {
+                let _g = no_grad();
+                up_r.mul_scalar_assign(-2.0).unwrap();
+            },
+            || y_r.backward_with(&up_r),
+        );
+        let _ = tx_rev.send(res.map(|_| ()));
+    });
+    let rev_res = rx_rev.recv_timeout(Duration::from_secs(5)).expect("reversed writer-first FIFO deadlocked");
+    assert!(
+        matches!(rev_res, Err(CoreError::Backend { backend: "cpu", .. })),
+        "reversed writer-first nested FIFO join must return clean Backend timeout error, got {rev_res:?}"
+    );
+
+    // 4. 2-worker Rayon pool concurrent writer above PAR_ELEMS_THRESHOLD (tear-free fwd & bwd).
+    let pool2 = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let (f2, px2, py2, up2) = (deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
+    let (y2, g2) = pool2.install(|| {
+        let (y_res, _) = rayon::join(
+            || folo_core::with_no_grad(|| sample_9pt_level(&f2, &px2, &py2, stride, k).unwrap()),
+            || {
+                let _g = no_grad();
+                f2.mul_scalar_assign(-2.0).unwrap();
+            },
+        );
+        let (fb, pxb, pyb) = (
+            deep_copy(&feat_0).requires_grad_(),
+            deep_copy(&px2).requires_grad_(),
+            deep_copy(&py2).requires_grad_(),
+        );
+        let yb = sample_9pt_level(&fb, &pxb, &pyb, stride, k).unwrap();
+        let (g_res, _) = rayon::join(
+            || {
+                let gs = yb.backward_with(&up2).unwrap();
+                (bits(gs.get(&fb).unwrap()), bits(gs.get(&pxb).unwrap()), bits(gs.get(&pyb).unwrap()))
+            },
+            || {
+                let _g = no_grad();
+                up2.mul_scalar_assign(-2.0).unwrap();
+            },
+        );
+        (bits(&y_res), g_res)
+    });
+    assert!(y2 == y_before || y2 == y_after, "2-worker forward produced a torn snapshot");
+    assert!(g2 == gb_before || g2 == gb_after, "2-worker backward produced a torn/double-counted grad");
+
+    // 5. Reverse-order AB-BA `Tensor::scale_many_` writer against parallel CPU fwd & bwd.
+    let (tx_ab, rx_ab) = mpsc::channel();
+    let (f_ab, px_ab, py_ab, up_ab) =
+        (deep_copy(&feat_0), deep_copy(&px_0), deep_copy(&py_0), deep_copy(&up_0));
+    std::thread::spawn(move || {
+        let (fw, pxw, pyw, upw) = (f_ab.clone(), px_ab.clone(), py_ab.clone(), up_ab.clone());
+        let (s1, s2) = (Tensor::full([1], 1.0), Tensor::full([1], 1.0));
+        let writer = std::thread::spawn(move || {
+            let _g = no_grad();
+            for _ in 0..30 {
+                let _ = Tensor::scale_many_(&[&pyw, &pxw, &fw], &s1, &s2).unwrap();
+                let _ = Tensor::scale_many_(&[&fw, &pyw, &pxw, &upw], &s1, &s2).unwrap();
+            }
+        });
+        let (fl, pxl, pyl) = (f_ab.requires_grad_(), px_ab.requires_grad_(), py_ab.requires_grad_());
+        for _ in 0..20 {
+            let y = sample_9pt_level(&fl, &pxl, &pyl, stride, k).unwrap();
+            match y.backward_with(&up_ab) {
+                Ok(gs) => {
+                    assert!(gs.get(&fl).is_some() && gs.get(&pxl).is_some() && gs.get(&pyl).is_some());
+                }
+                Err(CoreError::ModifiedInPlace { .. }) => {}
+                Err(e) => panic!("unexpected CPU AB-BA backward error: {e:?}"),
+            }
+        }
+        writer.join().unwrap();
+        let _ = tx_ab.send(());
+    });
+    rx_ab.recv_timeout(Duration::from_secs(5)).expect("CPU AB-BA deadlock against reverse scale_many_");
+}
