@@ -5,7 +5,7 @@ mod cpu;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-use folo_core::{DType, Error as CoreError, Tensor, is_grad_enabled, no_grad};
+use folo_core::{DType, Error as CoreError, Tensor, is_grad_enabled};
 use folo_nn::Result;
 
 use self::cpu::{cpu_sample_9pt_bwd, cpu_sample_9pt_fwd};
@@ -224,13 +224,13 @@ pub(super) fn sample_9pt_level(
     }
 
     let stride_f = stride as f32;
+    // Raw slice kernels and `Tensor::{zeros,from_vec}` never record on autograd; avoid holding
+    // thread-local `no_grad()` across Rayon joins so unrelated queued sibling tasks keep their graph.
     let (out, [feat_gen, px_gen, py_gen]) = if out_elems == 0 {
-        let _ng = no_grad();
         let gens =
             [feat.storage_write_generation(), px.storage_write_generation(), py.storage_write_generation()];
         (Tensor::zeros([b, k, q_out]), gens)
     } else {
-        let _ng = no_grad();
         let (out_vec, gens) = cpu_sample_9pt_fwd(
             feat,
             px,
@@ -279,7 +279,6 @@ pub(super) fn sample_9pt_level(
         if !matches!(g.dtype(), DType::F32 | DType::F16) {
             return Err(CoreError::UnsupportedDType { op: OP_BWD, dtype: g.dtype() });
         }
-        let _ng = no_grad();
         cpu_sample_9pt_bwd(
             OP_NODE,
             OP_BWD,

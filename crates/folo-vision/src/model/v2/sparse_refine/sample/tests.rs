@@ -230,3 +230,47 @@ fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlo
     });
     rx_ab.recv_timeout(Duration::from_secs(5)).expect("CPU AB-BA deadlock against reverse scale_many_");
 }
+
+#[test]
+fn sample_9pt_cpu_fifo_does_not_leak_no_grad_to_sibling_task() {
+    let mut rng = Rng::seed(8422);
+    // B=2, d_s=32, K=64 -> 36,864 >= PAR_ELEMS_THRESHOLD (enters Rayon forward loop).
+    let (b, d_s, h, w, k, stride) = (2usize, 32usize, 4usize, 4usize, 64usize, 8u32);
+    assert!(b * k * 9 * d_s >= PAR_ELEMS_THRESHOLD);
+    let feat = Tensor::rand_uniform([b, d_s, h, w], -1.0, 1.0, &mut rng).requires_grad_();
+    let feat_f16 = Tensor::rand_uniform([b, d_s, 32, 32], -1.0, 1.0, &mut rng)
+        .to_dtype(DType::F16)
+        .unwrap()
+        .requires_grad_();
+    let px = Tensor::rand_uniform([b, k * 9], -2.0, 34.0, &mut rng).requires_grad_();
+    let py = Tensor::rand_uniform([b, k * 9], -2.0, 34.0, &mut rng).requires_grad_();
+    let x_sib = Tensor::from_vec(vec![1.5f32, -2.5, 3.0, 4.0], [4]).unwrap().requires_grad_();
+    let x_sib16 = Tensor::from_vec(vec![-1.0f32, 2.0, -3.5, 0.5], [4]).unwrap().requires_grad_();
+
+    #[allow(deprecated)]
+    let fifo = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    let (tx, rx) = mpsc::channel();
+    fifo.spawn(move || {
+        let (sample_out, sib_out) =
+            rayon::join(|| sample_9pt_level(&feat, &px, &py, stride, k).unwrap(), || x_sib.square().unwrap());
+        let (sample16_out, sib16_out) = rayon::join(
+            || sample_9pt_level(&feat_f16, &px, &py, stride, k).unwrap(),
+            || x_sib16.square().unwrap(),
+        );
+        assert!(sample_out.requires_grad() && sample16_out.requires_grad());
+        let check = |out: &Tensor, leaf: &Tensor| {
+            let req = out.requires_grad();
+            let grad = req.then(|| {
+                out.sum_all().unwrap().backward().unwrap().get(leaf).unwrap().to_vec::<f32>().unwrap()
+            });
+            (req, grad)
+        };
+        let _ = tx.send((check(&sib_out, &x_sib), check(&sib16_out, &x_sib16)));
+    });
+    let ((sib_req, sib_grad), (sib16_req, sib16_grad)) =
+        rx.recv_timeout(Duration::from_secs(5)).expect("FIFO sibling test timed out");
+    assert!(sib_req, "queued FIFO sibling (F32) lost its autograd graph");
+    assert_eq!(sib_grad.unwrap(), vec![3.0f32, -5.0, 6.0, 8.0]);
+    assert!(sib16_req, "queued FIFO sibling (F16) lost its autograd graph");
+    assert_eq!(sib16_grad.unwrap(), vec![-2.0f32, 4.0, -7.0, 1.0]);
+}
