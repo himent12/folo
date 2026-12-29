@@ -202,28 +202,35 @@ fn conv_reads_a_channel_slice_in_place() {
 #[test]
 fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
     use crate::UnaryOp as Act;
-    use crate::kernels::conv::{Conv2dDesc, conv2d, conv2d_with_config};
+    use crate::kernels::conv::{Conv2dDesc, ConvInput, conv2d, conv2d_input_add, conv2d_with_config};
     use crate::kernels::gemm::{pick_config_conv, pointwise_config};
     use crate::kernels::pooling::Window2d;
     use crate::tests::{draw, empty, private_gpu, traced_gemm_tile, upload_tensor};
 
     let (ctx, mut rng) = (private_gpu!(), Rng::new(771));
     ctx.set_tensor_cores(false);
-    for &dtype in crate::tests::f16_dtypes(&ctx) {
-        let (m, n, k) = (80, 20 * 13, 128);
-        let d = GemmDesc {
-            dtype,
-            act: Act::Silu,
-            bias: GemmBias::Row,
-            ..GemmDesc::new(m, n, k, false, false, 1)
-        };
+    let cases = [
+        (20, 13, 80, 128, Act::Silu, 32),
+        (20, 13, 64, 128, Act::Silu, 32),
+        (12, 20, 64, 128, Act::Silu, 16),
+        (20, 13, 64, 64, Act::Silu, 16),
+        (20, 13, 64, 96, Act::Silu, 16),
+        (20, 13, 128, 128, Act::Identity, 16),
+    ];
+    for (dtype, (h, w_dim, m, k, act, bn)) in
+        crate::tests::f16_dtypes(&ctx).iter().flat_map(|&dtype| cases.map(|case| (dtype, case)))
+    {
+        let n = h * w_dim;
+        let d = GemmDesc { dtype, act, bias: GemmBias::Row, ..GemmDesc::new(m, n, k, false, false, 1) };
         assert_eq!(pointwise_config(&ctx, &d), pick_config_conv(&ctx, &d));
-        let (_ng, cfg) = (no_grad(), pointwise_config(&ctx, &d));
+        let _ng = no_grad();
+        let cfg = pointwise_config(&ctx, &d);
+        let tile = TileConfig { bm: 32, bn, bk: 32, tm: 4, tn: 4 };
         if ctx.summary().vendor == 0x10de
             && ctx.summary().backend == "Vulkan"
-            && ctx.caps().max_workgroup_storage >= 16896
+            && ctx.caps().max_workgroup_storage >= tile.workgroup_bytes()
         {
-            assert_eq!((cfg.bm, cfg.bn, cfg.bk), (32, 32, 32));
+            assert_eq!(cfg, tile);
         }
         let a = draw(&mut rng, m * k, 0.25, dtype);
         let (b, bias) = (draw(&mut rng, k * n, 0.25, dtype), draw(&mut rng, m, 0.1, dtype));
@@ -234,8 +241,8 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
         let conv = Conv2dDesc {
             n: 1,
             c_in: k,
-            h: 20,
-            w: 13,
+            h,
+            w: w_dim,
             c_out: m,
             groups: 1,
             win: Window2d::square(1, 1, 0),
@@ -247,7 +254,7 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
         });
         assert_eq!(t1, (cfg.bm, cfg.bn, cfg.bk));
         assert_close(&y.to_vec().unwrap(), &want, atol, rtol, "pointwise 1x1");
-        let parts = [0, 15, 48, 79, k];
+        let parts = [0, 15, 33, 49, k];
         let inputs: Vec<_> = parts.windows(2).map(|p| up(&b[p[0] * n..p[1] * n])).collect();
         let cat: Vec<_> = inputs
             .iter()
@@ -260,13 +267,24 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
         });
         assert_eq!(t2, (cfg.bm, cfg.bn, cfg.bk));
         assert_close(&out.to_vec().unwrap(), &want, atol, rtol, "pointwise 4-part");
-        let tile = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 };
         if cfg != tile && ctx.caps().max_workgroup_storage >= tile.workgroup_bytes() {
             let (z1, z2) = (empty(&ctx, m * n, dtype), empty(&ctx, m * n, dtype));
             conv2d_with_config(&ctx, &conv, x.raw(), w.raw(), Some(z.raw()), z1.raw(), Some(tile)).unwrap();
             gemm_cat(&ctx, &d, w.raw(), &cat, Some(z.raw()), z2.raw(), Some(tile)).unwrap();
             assert_close(&z1.to_vec().unwrap(), &want, atol, rtol, "explicit compact 1x1");
             assert_close(&z2.to_vec().unwrap(), &want, atol, rtol, "explicit compact 4-part");
+        }
+        if act == Act::Identity && ctx.caps().max_storage_buffers >= 5 {
+            let res = draw(&mut rng, m * n, 0.2, dtype);
+            let r = up(&res);
+            let at = ConvInput { offset: 0, n_stride: k * n };
+            let t = traced_gemm_tile(&ctx, "gemm_res", || {
+                conv2d_input_add(&ctx, &conv, (x.raw(), at), w.raw(), Some(z.raw()), r.raw(), y.raw())
+                    .unwrap();
+            });
+            assert_eq!(t, (cfg.bm, cfg.bn, cfg.bk));
+            let expected: Vec<_> = want.iter().zip(res).map(|(v, r)| v + r).collect();
+            assert_close(&y.to_vec().unwrap(), &expected, atol, rtol, "pointwise residual");
         }
     }
 }
