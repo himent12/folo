@@ -5,11 +5,18 @@ import sys
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_pseudo_dataset as mpd
 import map_obj365_coco as mapper
 import teacher_data as data
 from pseudo_fixtures import TeacherCase, _pred_rec, _write_json, _write_jsonl, jbox
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 
 class TestMapping(TeacherCase):
@@ -142,6 +149,120 @@ class TestMapping(TeacherCase):
                 (self.root / im["file_name"]).write_bytes(self.source.read_bytes())
         with self.assertRaisesRegex(ValueError, "holdout leakage"):
             self.invoke(mapper, "--dedup", "sha256", "--val-root", self.root, "--dev-root", self.root)
+        with patch.dict(sys.modules, {"PIL": None}):
+            with self.assertRaisesRegex(ValueError, "holdout leakage"):
+                self.invoke(mapper, "--dedup", "sha256", "--val-root", self.root, "--dev-root", self.root)
+
+    @unittest.skipUnless(Image, "requires Pillow")
+    def test_rgb_dedup_excludes_reencoded_and_exif_oriented_with_negatives_and_guards(self):
+        val_root, dev_root = self.root / "val_imgs", self.root / "dev_imgs"
+        val_root.mkdir()
+        dev_root.mkdir()
+        val_names = [im["file_name"] for im in json.loads(self.val.read_text())["images"]]
+        dev_names = [im["file_name"] for im in json.loads(self.dev.read_text())["images"]]
+
+        # Seed val holdouts with valid distinct images, including a 10x16 black negative-case target.
+        Image.new("RGB", (10, 16), (0, 0, 0)).save(val_root / val_names[0], format="PNG")
+        near_img = Image.new("RGB", (16, 10), (40, 80, 120))
+        near_img.save(val_root / val_names[1], format="PNG")
+        Image.new("RGB", (16, 10), (15, 25, 35)).save(val_root / val_names[2], format="PNG")
+
+        # Pair 1: JPEG source vs PNG dev holdout with different file bytes and identical decoded RGB pixels.
+        pattern = Image.new("RGB", (16, 10), (20, 40, 60))
+        pattern.putpixel((0, 0), (255, 0, 0))
+        pattern.putpixel((15, 9), (0, 255, 0))
+        reenc_src = self.root / "patch1/reencoded.jpg"
+        pattern.save(reenc_src, format="JPEG", quality=95)
+        with Image.open(reenc_src) as decoded:
+            decoded.convert("RGB").save(dev_root / dev_names[0], format="PNG")
+        self.assertNotEqual(reenc_src.read_bytes(), (dev_root / dev_names[0]).read_bytes())
+        self.assertEqual(data.rgb_key(reenc_src), mpd._rgb_key(dev_root / dev_names[0]))
+
+        # Pair 2: EXIF Orientation=6 JPEG source matching upright PNG dev holdout (make_pseudo_dataset convention).
+        upright = Image.new("RGB", (16, 10), (70, 90, 110))
+        upright.putpixel((0, 0), (250, 10, 20))
+        upright.putpixel((15, 0), (10, 240, 30))
+        stored = upright.transpose(Image.Transpose.ROTATE_90)
+        exif = Image.Exif()
+        exif[274] = 6
+        exif_src = self.root / "patch1/exif_rot.jpg"
+        stored.save(exif_src, format="JPEG", quality=100, subsampling=0, exif=exif)
+        with Image.open(exif_src) as opened:
+            from PIL import ImageOps
+            ImageOps.exif_transpose(opened).convert("RGB").save(dev_root / dev_names[1], format="PNG")
+        self.assertNotEqual(exif_src.read_bytes(), (dev_root / dev_names[1]).read_bytes())
+        self.assertEqual(data.rgb_key(exif_src), mpd._rgb_key(dev_root / dev_names[1]))
+        # Non-JPEG with EXIF orientation tag is not transposed (matching make_pseudo_dataset.py).
+        png_exif = self.root / "patch1/non_jpeg_exif.png"
+        stored.save(png_exif, format="PNG", exif=exif)
+        self.assertEqual(data.rgb_key(png_exif), mpd._rgb_key(png_exif))
+        self.assertNotEqual(data.rgb_key(png_exif), data.rgb_key(dev_root / dev_names[1]))
+
+        # Negative cases: swapped dimensions with identical flat pixel bytes (16x10 vs 10x16 black),
+        # plus one-pixel difference from val holdout.
+        Image.new("RGB", (16, 10), (0, 0, 0)).save(self.source, format="PNG")
+        one_px_diff = near_img.copy()
+        one_px_diff.putpixel((0, 0), (41, 80, 120))
+        diff_src = self.root / "patch1/one_px_diff.jpg"
+        one_px_diff.save(diff_src, format="PNG")
+
+        images = [
+            dict(self.im, id=42, file_name="patch1/obj42.jpg", width=16, height=10),
+            dict(self.im, id=43, file_name="patch1/one_px_diff.jpg", width=16, height=10),
+            dict(self.im, id=44, file_name="patch1/reencoded.jpg", width=16, height=10),
+            dict(self.im, id=45, file_name="patch1/exif_rot.jpg", width=16, height=10),
+        ]
+        anns = [{"image_id": im["id"], "category_id": 38, "bbox": [1, 2, 5, 4]} for im in images]
+        _write_json(self.ann, {"images": images, "categories": [{"id": 38, "name": "Moniter/TV"}], "annotations": anns})
+
+        # Backward compatibility: sha256 only compares file bytes, so re-encoded RGB copies pass under sha256.
+        sha_result = self.invoke(mapper, "--dedup", "sha256", "--val-root", val_root, "--dev-root", dev_root)
+        self.assertEqual([im["id"] for im in sha_result["images"]], [42, 43, 44, 45])
+
+        # Exact RGB mode aborts by default without replacing existing output.
+        self.out.write_text("prior", encoding="utf-8")
+        rgb_flags = ("--dedup", "rgb", "--val-root", val_root, "--dev-root", dev_root)
+        with self.assertRaisesRegex(ValueError, "holdout leakage"):
+            self.invoke(mapper, *rgb_flags)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "prior")
+
+        # With --exclude-holdouts, both RGB matches are dropped while both negative cases remain.
+        clean_preds = _write_jsonl(self.root / "clean.jsonl", [
+            _pred_rec("patch1/obj42.jpg", [jbox(0, 1, 1, 5, 5, 0.8)], width=16, height=10),
+            _pred_rec("patch1/one_px_diff.jpg", [jbox(0, 1, 1, 5, 5, 0.8)], width=16, height=10),
+        ])
+        rgb_result = self.invoke(mapper, *rgb_flags, "--exclude-holdouts", "--predictions", clean_preds)
+        self.assertEqual([im["id"] for im in rgb_result["images"]], [42, 43])
+        self.assertEqual(self.summary["excluded"], 2)
+
+        # Predictions still referencing an RGB-excluded image fail closed without replacing output.
+        prior_text = self.out.read_text(encoding="utf-8")
+        stale_preds = _write_jsonl(self.root / "stale.jsonl", [
+            _pred_rec("patch1/obj42.jpg", [], width=16, height=10),
+            _pred_rec("patch1/one_px_diff.jpg", [], width=16, height=10),
+            _pred_rec("patch1/reencoded.jpg", [], width=16, height=10),
+        ])
+        with self.assertRaisesRegex(ValueError, "unknown or excluded prediction"):
+            self.invoke(mapper, *rgb_flags, "--exclude-holdouts", "--predictions", stale_preds)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), prior_text)
+
+        # Guards: missing root, root without --dedup, missing Pillow, missing holdout, corrupt holdout.
+        with self.assertRaisesRegex(ValueError, "both"):
+            self.invoke(mapper, "--dedup", "rgb", "--val-root", val_root)
+        with self.assertRaisesRegex(ValueError, "require --dedup"):
+            self.invoke(mapper, "--val-root", val_root, "--dev-root", dev_root)
+        with patch.dict(sys.modules, {"PIL": None}), self.assertRaisesRegex(ValueError, "requires Pillow"):
+            self.invoke(mapper, *rgb_flags)
+        corrupt = dev_root / dev_names[1]
+        corrupt.write_bytes(b"\xff\xd8\xff\xd9")
+        with self.assertRaises(OSError):
+            self.invoke(mapper, *rgb_flags, "--exclude-holdouts")
+        corrupt.write_bytes(reenc_src.read_bytes()[: len(reenc_src.read_bytes()) // 2])
+        with self.assertRaises(OSError):
+            self.invoke(mapper, *rgb_flags, "--exclude-holdouts")
+        corrupt.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.invoke(mapper, *rgb_flags, "--exclude-holdouts")
 
 
 if __name__ == "__main__":

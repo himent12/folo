@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import argparse, hashlib, json, math, shutil, stat, sys
+import argparse, json, math, shutil, stat, sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -15,25 +15,17 @@ from _common import (  # noqa: E402
 )
 from _shared import (  # noqa: E402,F401
     export_arg, has_val2017_component as _has_val2017_component,
-    load_forbidden_set, norm_stem as _norm_stem, raise_val_leakage, stem_int as _stem_int,
+    load_forbidden_set, norm_stem as _norm_stem, raise_val_leakage,
+    require_pillow, rgb_key, stem_int as _stem_int,
 )
 
 
 def _pillow():
-    try:
-        from PIL import Image, ImageOps
-    except ImportError as exc:
-        raise ValueError("--forbidden-content-mode rgb requires Pillow (pip install Pillow)") from exc
-    return Image, ImageOps
+    return require_pillow("--forbidden-content-mode rgb")
 
 
 def _rgb_key(path: Path) -> str:
-    Image, ImageOps = _pillow()
-    with Image.open(path) as image:
-        if image.format == "JPEG" and image.getexif().get(274, 1) != 1:
-            image = ImageOps.exif_transpose(image)
-        rgb = image if image.mode == "RGB" else image.convert("RGB")
-        return f"{rgb.width}x{rgb.height}:{hashlib.sha256(rgb.tobytes()).hexdigest()}"
+    return rgb_key(path, "--forbidden-content-mode rgb")
 
 
 def _holdout_images(root: Path):

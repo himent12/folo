@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, math, re, sys
+import hashlib, json, math, re, sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -37,6 +37,25 @@ def norm_stem(path_or_name: str) -> str:
 def has_val2017_component(path_or_name: str | Path) -> bool:
     """Return True if any path component matches `val2017` (case-insensitive)."""
     return any(part.lower() == "val2017" for part in split_path_parts(str(path_or_name)))
+
+
+def require_pillow(option: str) -> tuple[Any, Any]:
+    """Import Pillow lazily for RGB pixel checks, raising a clear ValueError if absent."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise ValueError(f"{option} requires Pillow (pip install Pillow)") from exc
+    return Image, ImageOps
+
+
+def rgb_key(path: Path, option: str = "RGB content check") -> str:
+    """Return `WxH:<sha256>` of decoded RGB pixels after applying JPEG EXIF orientation."""
+    Image, ImageOps = require_pillow(option)
+    with Image.open(path) as image:
+        if image.format == "JPEG" and image.getexif().get(274, 1) != 1:
+            image = ImageOps.exif_transpose(image)
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        return f"{rgb.width}x{rgb.height}:{hashlib.sha256(rgb.tobytes()).hexdigest()}"
 
 
 def extract_basename(file_str: Any, label: str) -> str:

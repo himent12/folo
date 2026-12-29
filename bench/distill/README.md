@@ -70,10 +70,18 @@ python bench/distill/map_obj365_coco.py "${source_args[@]}" \
   and stores approved paths and image metadata in a temporary file beside the output. Both stages
   count absent files from [MMDetection's three known Objects365 v2 omissions](https://github.com/open-mmlab/mmdetection/blob/main/mmdet/datasets/objects365.py#L10-L15)
   as `skipped_known_missing`. They use the files if present. Other missing source files abort the run.
-- For renamed copies add `--dedup sha256 --val-root coco/val2017 --dev-root splits/dev1024`
-  to both stages. Every listed holdout must be readable. `--dedup dhash` also checks perceptual
-  similarity with Pillow (64-bit difference hash, Hamming distance at most four). This heuristic
-  can miss edits and flag visually similar images. Without these options only metadata is compared.
+- For renamed or re-encoded copies, pass `--dedup rgb --val-root coco/val2017 --dev-root splits/dev1024`
+  to **both** stages (`super_teacher_tta.py` and `map_obj365_coco.py`) so teacher generation drops
+  matches before inference and the merge stage enforces the same holdout set. `--dedup rgb` is
+  recommended whenever source images may be re-encoded, metadata-altered, or stored in a different
+  format with identical pixels: it requires Pillow, compares dimensions and SHA-256 of decoded RGB
+  pixels after JPEG EXIF orientation (matching [`make_pseudo_dataset.py`](make_pseudo_dataset.py)'s
+  `--forbidden-content-mode rgb` convention), and verifies that every listed holdout is readable and
+  decodable. `--dedup sha256` checks exact raw file bytes only (no Pillow required, but misses
+  different-bytes re-encodings with identical decoded pixels). `--dedup dhash` checks exact file bytes
+  plus perceptual similarity with Pillow (64-bit difference hash, Hamming distance at most four), a
+  heuristic that can miss edits and flag visually similar images. Without `--dedup`, only metadata is
+  compared. Every listed holdout must be readable whenever `--dedup` is enabled.
 - Each scale runs the original and horizontal flip unless you pass `--no-hflip`. The runner
   converts boxes to original pixel coordinates and fuses views within a teacher. Each model
   contributes one JSONL record per eligible image, including empty predictions. To add a FOLO
@@ -155,8 +163,9 @@ directory containing just the held-out development images alongside the validati
 ```
 
 Each directory is scanned recursively and must contain images. The default `bytes` mode uses streaming
-SHA-256. The optional `rgb` mode requires Pillow and compares dimensions and SHA-256 of decoded RGB pixels
-after JPEG EXIF orientation. Keep `--val-annotations` for ID and stem checks. Without a content directory,
+SHA-256. The optional `rgb` mode (recommended whenever images may be re-encoded or metadata-altered)
+requires Pillow and compares dimensions and SHA-256 of decoded RGB pixels after JPEG EXIF orientation.
+Keep `--val-annotations` for ID and stem checks. Without a content directory,
 the exporter skips content checks. With content checks enabled, `pseudo_label.py` verifies the source,
 training and holdout directories and checks for Pillow in RGB mode before inference, including on `--dry-run`.
 

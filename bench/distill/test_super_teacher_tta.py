@@ -221,6 +221,83 @@ class TestTeacher(TeacherCase):
             self.invoke(runner, "--dedup", "dhash", "--val-root", self.root, "--dev-root", self.root)
         load.assert_not_called()
 
+    @unittest.skipUnless(Image, "requires Pillow")
+    def test_rgb_dedup_excludes_reencoded_before_loading_and_enforces_guards(self):
+        from PIL import ImageOps
+        val_root, dev_root = self.root / "val_imgs", self.root / "dev_imgs"
+        val_root.mkdir()
+        dev_root.mkdir()
+        val_names = [im["file_name"] for im in json.loads(self.val.read_text())["images"]]
+        dev_names = [im["file_name"] for im in json.loads(self.dev.read_text())["images"]]
+
+        # Holdouts: swapped-dimension negative target (10x16 black), distinct colors, plus re-encoded and EXIF matches.
+        Image.new("RGB", (10, 16), (0, 0, 0)).save(val_root / val_names[0], format="PNG")
+        Image.new("RGB", (16, 10), (30, 60, 90)).save(val_root / val_names[1], format="PNG")
+        Image.new("RGB", (16, 10), (50, 70, 90)).save(val_root / val_names[2], format="PNG")
+
+        # Clean negative case: 16x10 black (same raw byte buffer as 10x16 black holdout, different dimensions).
+        Image.new("RGB", (16, 10), (0, 0, 0)).save(self.source, format="PNG")
+
+        # Different-bytes identical-decoded-RGB pair (JPEG source vs PNG dev holdout).
+        pattern = Image.new("RGB", (16, 10), (12, 34, 56))
+        pattern.putpixel((2, 3), (255, 255, 0))
+        reenc_src = self.root / "patch1/reenc.jpg"
+        pattern.save(reenc_src, format="JPEG", quality=95)
+        with Image.open(reenc_src) as decoded:
+            decoded.convert("RGB").save(dev_root / dev_names[0], format="PNG")
+        self.assertNotEqual(reenc_src.read_bytes(), (dev_root / dev_names[0]).read_bytes())
+
+        # EXIF Orientation=6 JPEG source matching upright PNG dev holdout.
+        upright = Image.new("RGB", (16, 10), (80, 20, 40))
+        upright.putpixel((0, 0), (10, 200, 255))
+        exif = Image.Exif()
+        exif[274] = 6
+        exif_src = self.root / "patch1/exif.jpg"
+        upright.transpose(Image.Transpose.ROTATE_90).save(exif_src, format="JPEG", quality=100, subsampling=0, exif=exif)
+        with Image.open(exif_src) as opened:
+            ImageOps.exif_transpose(opened).convert("RGB").save(dev_root / dev_names[1], format="PNG")
+
+        clean_im = dict(self.im, id=42, file_name="patch1/obj42.jpg", width=16, height=10)
+        reenc_im = dict(self.im, id=43, file_name="patch1/reenc.jpg", width=16, height=10)
+        exif_im = dict(self.im, id=44, file_name="patch1/exif.jpg", width=10, height=16)
+        _write_json(self.ann, {"images": [clean_im, reenc_im, exif_im]})
+
+        rgb_flags = ("--dedup", "rgb", "--val-root", val_root, "--dev-root", dev_root)
+        # Abort before loading weights when --exclude-holdouts is omitted.
+        with patch.object(runner, "load_predictor") as load:
+            with self.assertRaisesRegex(ValueError, "holdout leakage"):
+                self.invoke(runner, *rgb_flags)
+            self.assertFalse(self.out.exists())
+            with patch.dict(sys.modules, {"PIL": None}), self.assertRaisesRegex(ValueError, "requires Pillow"):
+                self.invoke(runner, *rgb_flags)
+            load.assert_not_called()
+
+        # Backward compatibility: sha256 allows different-bytes identical-RGB images through.
+        with patch.object(runner, "load_predictor", return_value=(lambda views, *_: [[] for _ in views], {}, "abc")):
+            with redirect_stdout(io.StringIO()):
+                runner.main([*self.argv, "--dedup", "sha256", "--val-root", str(val_root), "--dev-root", str(dev_root)])
+        sha_ids = [json.loads(line)["image_id"] for line in self.out.read_text().splitlines()]
+        self.assertEqual(sha_ids, [42, 43, 44])
+
+        # Resuming an earlier sha256 output with --dedup rgb --exclude-holdouts rejects newly excluded records.
+        with patch.object(runner, "load_predictor") as load:
+            with self.assertRaisesRegex(ValueError, "approved shard"):
+                self.invoke(runner, *rgb_flags, "--exclude-holdouts", "--resume")
+            load.assert_not_called()
+
+        # Fresh --dedup rgb --exclude-holdouts runs inference only on the clean negative-case image.
+        with patch.object(runner, "load_predictor", return_value=(lambda views, *_: [[] for _ in views], {}, "abc")):
+            rec = self.invoke(runner, *rgb_flags, "--exclude-holdouts")
+        self.assertEqual(rec["image_id"], 42)
+        self.assertEqual(self.summary["excluded"], 2)
+
+        # Unreadable/corrupt holdout fails closed before model load.
+        (dev_root / dev_names[0]).write_bytes(b"\xff\xd8\xff\xd9")
+        with patch.object(runner, "load_predictor") as load:
+            with self.assertRaises(OSError):
+                self.invoke(runner, *rgb_flags, "--exclude-holdouts")
+            load.assert_not_called()
+
     def test_cli_limits(self):
         with patch.object(runner, "load_predictor") as load, redirect_stderr(io.StringIO()):
             for option in ("--batch-size 0", "--workers -1", "--num-shards 0", "--shard-index -1",
