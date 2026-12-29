@@ -111,10 +111,9 @@ struct DetRecord {
 struct EvalScratch {
     pred_order: Vec<(u64, u32)>,
     gt_order: Vec<(u64, u32)>,
-    ious: Vec<f64>,
+    overlaps: Vec<(usize, f64)>,
+    matched_at: Vec<u16>,
     gt_matched: Vec<bool>,
-    tp_bits: Vec<u16>,
-    ig_bits: Vec<u16>,
     pairs: Vec<(f32, u32, u32)>,
     pred_used: Vec<bool>,
 }
@@ -259,9 +258,12 @@ impl Evaluator {
         let (np, ng, n_reg, coco) = (p1 - p0, g1 - g0, g_reg - g0, self.cfg.coco_compatible);
         let all_bits = (1u16 << NUM_IOU_THRESHOLDS) - 1;
         let s = &mut self.s;
+        if np == 0 {
+            return;
+        }
+        let out = &mut self.dets[class];
+        out.reserve(np);
         if ng == 0 {
-            let out = &mut self.dets[class];
-            out.reserve(np);
             for &(_, pi) in &s.pred_order[p0..p1] {
                 let p = &preds[pi as usize];
                 let ig = if coco && outside_coco_area(&p.bbox) { all_bits } else { 0 };
@@ -269,54 +271,32 @@ impl Evaluator {
             }
             return;
         }
-        s.ious.clear();
-        let mut max_iou = 0.0f64;
+        // Walk detections in score order, with an independent claim bit per IoU threshold.
+        // Most rows have zero or one possible match, even in densely labelled images.
+        reset_vec(&mut s.matched_at, ng, 0);
         for &(_, pi) in &s.pred_order[p0..p1] {
-            let pb = &preds[pi as usize].bbox;
-            for &(_, gi) in &s.gt_order[g0..g1] {
-                let v = iou_f64(pb, &truths[gi as usize].bbox);
-                max_iou = max_iou.max(v);
-                s.ious.push(v);
-            }
-        }
-        reset_vec(&mut s.tp_bits, np, 0);
-        reset_vec(&mut s.ig_bits, np, 0);
-        if max_iou >= self.thresholds[0].min(1.0 - 1e-10) {
-            for (t, &thr) in self.thresholds.iter().enumerate() {
-                let thr_cap = thr.min(1.0 - 1e-10);
-                if max_iou < thr_cap {
-                    break;
-                }
-                reset_vec(&mut s.gt_matched, ng, false);
-                for (d, (tp_d, ig_d)) in s.tp_bits.iter_mut().zip(s.ig_bits.iter_mut()).enumerate() {
-                    let (mut best, mut m) = (thr_cap, usize::MAX);
-                    for (g, &v) in s.ious[d * ng..(d + 1) * ng].iter().enumerate() {
-                        if s.gt_matched[g] {
-                            continue;
-                        }
-                        if m < n_reg && g >= n_reg {
-                            break;
-                        }
-                        if v >= best {
-                            (best, m) = (v, g);
-                        }
-                    }
-                    if m != usize::MAX {
-                        s.gt_matched[m] = true;
-                        *(if m < n_reg { tp_d } else { ig_d }) |= 1 << t;
-                    }
-                }
-            }
-        }
-        let out = &mut self.dets[class];
-        out.reserve(np);
-        for (k, &(_, pi)) in s.pred_order[p0..p1].iter().enumerate() {
             let p = &preds[pi as usize];
-            let mut ig_k = s.ig_bits[k];
-            if coco && outside_coco_area(&p.bbox) {
-                ig_k |= !(s.tp_bits[k] | ig_k) & all_bits;
+            s.overlaps.clear();
+            for (g, &(_, gi)) in s.gt_order[g0..g1].iter().enumerate() {
+                let v = iou_f64(&p.bbox, &truths[gi as usize].bbox);
+                if v >= self.thresholds[0] {
+                    s.overlaps.push((g, v));
+                }
             }
-            out.push(DetRecord { score: p.score, tp: s.tp_bits[k], ig: ig_k });
+            let (tp, mut ig) = match s.overlaps.as_slice() {
+                [] => (0, 0),
+                &[(g, v)] => {
+                    let eligible = (1u16 << self.thresholds.partition_point(|&t| t <= v)) - 1;
+                    let claims = eligible & !s.matched_at[g];
+                    s.matched_at[g] |= claims;
+                    if g < n_reg { (claims, 0) } else { (0, claims) }
+                }
+                overlaps => match_multiple(overlaps, &mut s.matched_at, n_reg, &self.thresholds),
+            };
+            if coco && outside_coco_area(&p.bbox) {
+                ig |= !tp & all_bits;
+            }
+            out.push(DetRecord { score: p.score, tp, ig });
         }
     }
 
@@ -507,6 +487,42 @@ impl Evaluator {
             },
         }
     }
+}
+
+/// A prediction can claim a different truth at each threshold. Scan in the original
+/// order within each group so equal IoUs favour the later truth. Regular truths come first.
+fn match_multiple(
+    overlaps: &[(usize, f64)],
+    matched_at: &mut [u16],
+    n_reg: usize,
+    thresholds: &[f64; NUM_IOU_THRESHOLDS],
+) -> (u16, u16) {
+    let max_iou = overlaps.iter().map(|&(_, v)| v).fold(0.0, f64::max);
+    let (mut tp, mut ig) = (0, 0);
+    for (t, &thr) in thresholds.iter().enumerate() {
+        if max_iou < thr {
+            break;
+        }
+        let bit = 1 << t;
+        let (mut best, mut m) = (thr, usize::MAX);
+        for &(g, v) in overlaps {
+            if m < n_reg && g >= n_reg {
+                break;
+            }
+            if v >= best && matched_at[g] & bit == 0 {
+                (best, m) = (v, g);
+            }
+        }
+        if m != usize::MAX {
+            matched_at[m] |= bit;
+            if m < n_reg {
+                tp |= bit;
+            } else {
+                ig |= bit;
+            }
+        }
+    }
+    (tp, ig)
 }
 
 /// Order-reversing `u32` bijection for every non-NaN `f32`.
@@ -749,6 +765,45 @@ impl EvalReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{det, truth};
+
+    #[test]
+    fn greedy_claims_can_change_truth_and_skip_thresholds() {
+        let mut ev = Evaluator::new(1);
+        let truths = [truth(0, 0., 0., 100., 100.), truth(0, 30., 0., 130., 100.)];
+        // The first detection takes A through .60. The next takes B at .50 (IoU 70/130),
+        // neither at .55 or .60, and A from .65 on. Equal scores preserve this order.
+        ev.add_image(
+            &[
+                det(0., 0., 60., 100., 0.9, 0),
+                det(0., 0., 100., 100., 0.9, 0),
+                det(30., 0., 130., 100., 0.8, 0),
+            ],
+            &truths,
+        );
+        let bits = |ev: &Evaluator| ev.dets[0].iter().map(|d| d.tp).collect::<Vec<_>>();
+        assert_eq!(bits(&ev), [0b111, 0b11_1111_1001, 0b11_1111_1110]);
+
+        // Start a new image. Equal IoUs must leave the earlier truth free for the next box.
+        ev.add_image(&[det(15., 0., 115., 100., 0.9, 0), det(0., 0., 60., 100., 0.8, 0)], &truths);
+        assert_eq!(&bits(&ev)[3..], &[0b1_1111, 0b111]);
+    }
+
+    #[test]
+    fn regular_and_ignored_matches_share_one_prediction_across_thresholds() {
+        let mut ev = Evaluator::with_config(1, EvalConfig::coco());
+        let large = det(0., 0., 120_000., 100_000., 0.9, 0);
+        let regular = det(0., 0., 90_000., 100_000., 0.8, 0);
+        // The ignored truth comes first in the input and has the higher overlap.
+        // At exactly .75 the regular truth still wins. Above .75 the matches swap.
+        ev.add_image(
+            &[large, regular],
+            &[Truth { bbox: large.bbox, class: 0 }, Truth { bbox: regular.bbox, class: 0 }],
+        );
+        let bits: Vec<_> = ev.dets[0].iter().map(|d| (d.tp, d.ig)).collect();
+        let (low, high) = (0b00_0011_1111, 0b11_1100_0000);
+        assert_eq!(bits, [(low, high), (high, low)]);
+    }
 
     #[test]
     fn thresholds_and_desc_f32_key_ordering() {
