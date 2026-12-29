@@ -70,15 +70,20 @@ python bench/distill/map_obj365_coco.py "${source_args[@]}" \
   and stores approved paths and image metadata in a temporary file beside the output. Both stages
   count absent files from [MMDetection's three known Objects365 v2 omissions](https://github.com/open-mmlab/mmdetection/blob/main/mmdet/datasets/objects365.py#L10-L15)
   as `skipped_known_missing`. They use the files if present. Other missing source files abort the run.
-- For renamed or re-encoded copies, pass `--dedup rgb --val-root coco/val2017 --dev-root splits/dev1024`
-  to **both** stages (`super_teacher_tta.py` and `map_obj365_coco.py`) so teacher generation drops
-  matches before inference and the merge stage enforces the same holdout set. `--dedup rgb` is
-  recommended whenever source images may be re-encoded, metadata-altered, or stored in a different
-  format with identical pixels: it requires Pillow, compares dimensions and SHA-256 of decoded RGB
-  pixels after JPEG EXIF orientation (matching [`make_pseudo_dataset.py`](make_pseudo_dataset.py)'s
-  `--forbidden-content-mode rgb` convention), and verifies that every listed holdout is readable and
-  decodable. `--dedup sha256` checks exact raw file bytes only (no Pillow required, but misses
-  different-bytes re-encodings with identical decoded pixels). `--dedup dhash` checks exact file bytes
+- For renamed, re-encoded, or EXIF-retagged copies, pass
+  `--dedup rgb --val-root coco/val2017 --dev-root splits/dev1024` to **both** stages
+  (`super_teacher_tta.py` and `map_obj365_coco.py`) so teacher generation drops matches before
+  inference and the merge stage enforces the same holdout set. `--dedup rgb` is recommended whenever
+  source images may be re-encoded, metadata-altered, or stored in a different format with identical
+  decoded pixels: it requires Pillow, decodes each image once, indexes and compares **both** raw
+  decoded RGB pixels and JPEG EXIF-oriented RGB pixels (dimensions and SHA-256), and verifies that
+  every listed holdout is readable and decodable. Checking both raw and JPEG-oriented views closes
+  EXIF-retagging bypasses because `super_teacher_tta.py` decodes raw pixels without EXIF rotation
+  while `folo-data` applies JPEG EXIF orientation (`make_pseudo_dataset.py --forbidden-content-mode rgb`
+  keeps its existing JPEG-oriented exact RGB check). `--dedup rgb` is scoped strictly to exact
+  decoded RGB matches (raw or JPEG-oriented) and does not catch lossy re-compression, crops, resizes,
+  or pixel edits. `--dedup sha256` checks exact raw file bytes only (no Pillow required, but misses
+  different-bytes copies with identical decoded pixels). `--dedup dhash` checks exact file bytes
   plus perceptual similarity with Pillow (64-bit difference hash, Hamming distance at most four), a
   heuristic that can miss edits and flag visually similar images. Without `--dedup`, only metadata is
   compared. Every listed holdout must be readable whenever `--dedup` is enabled.

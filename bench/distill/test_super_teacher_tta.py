@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import super_teacher_tta as runner
 import teacher_data as data
-from pseudo_fixtures import TeacherCase, _write_json
+from pseudo_fixtures import TeacherCase, _with_jpeg_exif, _write_json
 from wbf_ensemble import fuse_jsonl_records
 
 try:
@@ -230,15 +230,28 @@ class TestTeacher(TeacherCase):
         val_names = [im["file_name"] for im in json.loads(self.val.read_text())["images"]]
         dev_names = [im["file_name"] for im in json.loads(self.dev.read_text())["images"]]
 
-        # Holdouts: swapped-dimension negative target (10x16 black), distinct colors, plus re-encoded and EXIF matches.
+        # Val holdout 0: 10x16 black (swapped-dimension negative target for 16x10 black source).
         Image.new("RGB", (10, 16), (0, 0, 0)).save(val_root / val_names[0], format="PNG")
-        Image.new("RGB", (16, 10), (30, 60, 90)).save(val_root / val_names[1], format="PNG")
-        Image.new("RGB", (16, 10), (50, 70, 90)).save(val_root / val_names[2], format="PNG")
+        # Val holdout 1: lossless 16x10 asymmetric PNG for non-JPEG EXIF negative test.
+        upright_png_img = Image.new("RGB", (16, 10), (30, 60, 90))
+        upright_png_img.putpixel((0, 0), (255, 0, 0))
+        upright_png_img.putpixel((15, 0), (0, 255, 0))
+        upright_png_img.save(val_root / val_names[1], format="PNG")
+        # Val holdout 2: untagged 16x10 JPEG for Direction A (untagged holdout -> EXIF-retagged source).
+        val_untagged = val_root / val_names[2]
+        retag_base = Image.new("RGB", (16, 10), (50, 70, 90))
+        retag_base.putpixel((0, 0), (250, 200, 10))
+        retag_base.putpixel((15, 9), (10, 200, 250))
+        retag_base.save(val_untagged, format="JPEG", quality=95)
 
-        # Clean negative case: 16x10 black (same raw byte buffer as 10x16 black holdout, different dimensions).
+        # Clean negative cases: 16x10 black (swapped dims) and non-JPEG PNG with EXIF=6.
         Image.new("RGB", (16, 10), (0, 0, 0)).save(self.source, format="PNG")
+        exif6 = Image.Exif()
+        exif6[274] = 6
+        non_jpeg_exif = self.root / "patch1/non_jpeg_exif.png"
+        upright_png_img.transpose(Image.Transpose.ROTATE_90).save(non_jpeg_exif, format="PNG", exif=exif6)
 
-        # Different-bytes identical-decoded-RGB pair (JPEG source vs PNG dev holdout).
+        # Pair 1: JPEG source vs PNG dev holdout with different bytes and identical decoded RGB pixels.
         pattern = Image.new("RGB", (16, 10), (12, 34, 56))
         pattern.putpixel((2, 3), (255, 255, 0))
         reenc_src = self.root / "patch1/reenc.jpg"
@@ -247,20 +260,32 @@ class TestTeacher(TeacherCase):
             decoded.convert("RGB").save(dev_root / dev_names[0], format="PNG")
         self.assertNotEqual(reenc_src.read_bytes(), (dev_root / dev_names[0]).read_bytes())
 
-        # EXIF Orientation=6 JPEG source matching upright PNG dev holdout.
+        # Dev holdout 1: EXIF Orientation=6 JPEG (stored 10x16 -> oriented 16x10) for Direction B & upright equivalence.
         upright = Image.new("RGB", (16, 10), (80, 20, 40))
         upright.putpixel((0, 0), (10, 200, 255))
-        exif = Image.Exif()
-        exif[274] = 6
-        exif_src = self.root / "patch1/exif.jpg"
-        upright.transpose(Image.Transpose.ROTATE_90).save(exif_src, format="JPEG", quality=100, subsampling=0, exif=exif)
-        with Image.open(exif_src) as opened:
-            ImageOps.exif_transpose(opened).convert("RGB").save(dev_root / dev_names[1], format="PNG")
+        dev_exif = dev_root / dev_names[1]
+        upright.transpose(Image.Transpose.ROTATE_90).save(dev_exif, format="JPEG", quality=95, exif=exif6)
 
-        clean_im = dict(self.im, id=42, file_name="patch1/obj42.jpg", width=16, height=10)
-        reenc_im = dict(self.im, id=43, file_name="patch1/reenc.jpg", width=16, height=10)
-        exif_im = dict(self.im, id=44, file_name="patch1/exif.jpg", width=10, height=16)
-        _write_json(self.ann, {"images": [clean_im, reenc_im, exif_im]})
+        # Direction A: untagged JPEG holdout re-tagged with EXIF=6 (raw 16x10 pixels match val_untagged).
+        retag_src = self.root / "patch1/retag_exif6.jpg"
+        retag_src.write_bytes(_with_jpeg_exif(val_untagged.read_bytes(), 6))
+        # Direction B: EXIF=6 JPEG holdout with EXIF stripped (raw 10x16 pixels match dev_exif).
+        stripped_src = self.root / "patch1/stripped_exif.jpg"
+        stripped_src.write_bytes(_with_jpeg_exif(dev_exif.read_bytes(), None))
+        # Upright equivalence: upright PNG matching EXIF-oriented view of dev_exif.
+        upright_src = self.root / "patch1/upright_from_exif.png"
+        with Image.open(dev_exif) as opened:
+            ImageOps.exif_transpose(opened).convert("RGB").save(upright_src, format="PNG")
+
+        images = [
+            dict(self.im, id=42, file_name="patch1/obj42.jpg", width=16, height=10),
+            dict(self.im, id=43, file_name="patch1/non_jpeg_exif.png", width=10, height=16),
+            dict(self.im, id=44, file_name="patch1/reenc.jpg", width=16, height=10),
+            dict(self.im, id=45, file_name="patch1/retag_exif6.jpg", width=16, height=10),
+            dict(self.im, id=46, file_name="patch1/stripped_exif.jpg", width=10, height=16),
+            dict(self.im, id=47, file_name="patch1/upright_from_exif.png", width=16, height=10),
+        ]
+        _write_json(self.ann, {"images": images})
 
         rgb_flags = ("--dedup", "rgb", "--val-root", val_root, "--dev-root", dev_root)
         # Abort before loading weights when --exclude-holdouts is omitted.
@@ -272,12 +297,12 @@ class TestTeacher(TeacherCase):
                 self.invoke(runner, *rgb_flags)
             load.assert_not_called()
 
-        # Backward compatibility: sha256 allows different-bytes identical-RGB images through.
+        # Backward compatibility: sha256 allows all different-bytes copies through (and _decode reads raw JPEG pixels).
         with patch.object(runner, "load_predictor", return_value=(lambda views, *_: [[] for _ in views], {}, "abc")):
             with redirect_stdout(io.StringIO()):
                 runner.main([*self.argv, "--dedup", "sha256", "--val-root", str(val_root), "--dev-root", str(dev_root)])
         sha_ids = [json.loads(line)["image_id"] for line in self.out.read_text().splitlines()]
-        self.assertEqual(sha_ids, [42, 43, 44])
+        self.assertEqual(sha_ids, [42, 43, 44, 45, 46, 47])
 
         # Resuming an earlier sha256 output with --dedup rgb --exclude-holdouts rejects newly excluded records.
         with patch.object(runner, "load_predictor") as load:
@@ -285,11 +310,14 @@ class TestTeacher(TeacherCase):
                 self.invoke(runner, *rgb_flags, "--exclude-holdouts", "--resume")
             load.assert_not_called()
 
-        # Fresh --dedup rgb --exclude-holdouts runs inference only on the clean negative-case image.
+        # Fresh --dedup rgb --exclude-holdouts runs inference only on the two clean negative-case images.
         with patch.object(runner, "load_predictor", return_value=(lambda views, *_: [[] for _ in views], {}, "abc")):
-            rec = self.invoke(runner, *rgb_flags, "--exclude-holdouts")
-        self.assertEqual(rec["image_id"], 42)
-        self.assertEqual(self.summary["excluded"], 2)
+            with redirect_stdout(io.StringIO()) as out_buf:
+                runner.main([*self.argv, *map(str, rgb_flags), "--exclude-holdouts"])
+        rgb_summary = json.loads(out_buf.getvalue())
+        kept_ids = [json.loads(line)["image_id"] for line in self.out.read_text().splitlines()]
+        self.assertEqual(kept_ids, [42, 43])
+        self.assertEqual(rgb_summary["excluded"], 4)
 
         # Unreadable/corrupt holdout fails closed before model load.
         (dev_root / dev_names[0]).write_bytes(b"\xff\xd8\xff\xd9")

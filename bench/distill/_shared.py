@@ -48,14 +48,29 @@ def require_pillow(option: str) -> tuple[Any, Any]:
     return Image, ImageOps
 
 
+def _image_rgb_key(image: Any) -> str:
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    return f"{rgb.width}x{rgb.height}:{hashlib.sha256(rgb.tobytes()).hexdigest()}"
+
+
 def rgb_key(path: Path, option: str = "RGB content check") -> str:
     """Return `WxH:<sha256>` of decoded RGB pixels after applying JPEG EXIF orientation."""
     Image, ImageOps = require_pillow(option)
     with Image.open(path) as image:
         if image.format == "JPEG" and image.getexif().get(274, 1) != 1:
             image = ImageOps.exif_transpose(image)
-        rgb = image if image.mode == "RGB" else image.convert("RGB")
-        return f"{rgb.width}x{rgb.height}:{hashlib.sha256(rgb.tobytes()).hexdigest()}"
+        return _image_rgb_key(image)
+
+
+def rgb_keys(path: Path, option: str = "RGB content check") -> tuple[str, ...]:
+    """Return deduplicated decoded RGB key(s): raw, plus JPEG EXIF-oriented when it differs."""
+    Image, ImageOps = require_pillow(option)
+    with Image.open(path) as image:
+        if image.format == "JPEG" and image.getexif().get(274, 1) != 1:
+            raw = _image_rgb_key(image)
+            oriented = _image_rgb_key(ImageOps.exif_transpose(image))
+            return (raw,) if oriented == raw else (raw, oriented)
+        return (_image_rgb_key(image),)
 
 
 def extract_basename(file_str: Any, label: str) -> str:

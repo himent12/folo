@@ -11,12 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_pseudo_dataset as mpd
 import map_obj365_coco as mapper
 import teacher_data as data
-from pseudo_fixtures import TeacherCase, _pred_rec, _write_json, _write_jsonl, jbox
+from pseudo_fixtures import TeacherCase, _pred_rec, _with_jpeg_exif, _write_json, _write_jsonl, jbox
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageFile, ImageOps
 except ImportError:
-    Image = None
+    Image = ImageFile = ImageOps = None
 
 
 class TestMapping(TeacherCase):
@@ -161,63 +161,123 @@ class TestMapping(TeacherCase):
         val_names = [im["file_name"] for im in json.loads(self.val.read_text())["images"]]
         dev_names = [im["file_name"] for im in json.loads(self.dev.read_text())["images"]]
 
-        # Seed val holdouts with valid distinct images, including a 10x16 black negative-case target.
+        # Val holdout 0: 10x16 black (swapped-dimension negative target for 16x10 black source).
         Image.new("RGB", (10, 16), (0, 0, 0)).save(val_root / val_names[0], format="PNG")
-        near_img = Image.new("RGB", (16, 10), (40, 80, 120))
-        near_img.save(val_root / val_names[1], format="PNG")
-        Image.new("RGB", (16, 10), (15, 25, 35)).save(val_root / val_names[2], format="PNG")
 
-        # Pair 1: JPEG source vs PNG dev holdout with different file bytes and identical decoded RGB pixels.
-        pattern = Image.new("RGB", (16, 10), (20, 40, 60))
-        pattern.putpixel((0, 0), (255, 0, 0))
-        pattern.putpixel((15, 9), (0, 255, 0))
+        # Val holdout 1: lossless 16x10 asymmetric PNG for 1-px-diff negative & non-vacuous non-JPEG EXIF test.
+        upright_png_img = Image.new("RGB", (16, 10), (40, 80, 120))
+        upright_png_img.putpixel((0, 0), (250, 10, 20))
+        upright_png_img.putpixel((15, 0), (10, 240, 30))
+        val_upright_png = val_root / val_names[1]
+        upright_png_img.save(val_upright_png, format="PNG")
+
+        # Val holdout 2: untagged 16x10 JPEG for Direction A (untagged holdout -> EXIF-retagged JPEG source).
+        retag_base_img = Image.new("RGB", (16, 10), (20, 40, 60))
+        retag_base_img.putpixel((0, 0), (255, 0, 0))
+        retag_base_img.putpixel((15, 9), (0, 255, 0))
+        val_untagged_jpg = val_root / val_names[2]
+        retag_base_img.save(val_untagged_jpg, format="JPEG", quality=95)
+
+        # Dev holdout 0: PNG decoded from reencoded JPEG source (different bytes, identical decoded pixels).
         reenc_src = self.root / "patch1/reencoded.jpg"
-        pattern.save(reenc_src, format="JPEG", quality=95)
+        retag_base_img.copy().save(reenc_src, format="JPEG", quality=90)
         with Image.open(reenc_src) as decoded:
             decoded.convert("RGB").save(dev_root / dev_names[0], format="PNG")
         self.assertNotEqual(reenc_src.read_bytes(), (dev_root / dev_names[0]).read_bytes())
-        self.assertEqual(data.rgb_key(reenc_src), mpd._rgb_key(dev_root / dev_names[0]))
+        self.assertEqual(data.rgb_keys(reenc_src), (mpd._rgb_key(dev_root / dev_names[0]),))
 
-        # Pair 2: EXIF Orientation=6 JPEG source matching upright PNG dev holdout (make_pseudo_dataset convention).
-        upright = Image.new("RGB", (16, 10), (70, 90, 110))
-        upright.putpixel((0, 0), (250, 10, 20))
-        upright.putpixel((15, 0), (10, 240, 30))
-        stored = upright.transpose(Image.Transpose.ROTATE_90)
-        exif = Image.Exif()
-        exif[274] = 6
-        exif_src = self.root / "patch1/exif_rot.jpg"
-        stored.save(exif_src, format="JPEG", quality=100, subsampling=0, exif=exif)
-        with Image.open(exif_src) as opened:
-            from PIL import ImageOps
-            ImageOps.exif_transpose(opened).convert("RGB").save(dev_root / dev_names[1], format="PNG")
-        self.assertNotEqual(exif_src.read_bytes(), (dev_root / dev_names[1]).read_bytes())
-        self.assertEqual(data.rgb_key(exif_src), mpd._rgb_key(dev_root / dev_names[1]))
-        # Non-JPEG with EXIF orientation tag is not transposed (matching make_pseudo_dataset.py).
-        png_exif = self.root / "patch1/non_jpeg_exif.png"
-        stored.save(png_exif, format="PNG", exif=exif)
-        self.assertEqual(data.rgb_key(png_exif), mpd._rgb_key(png_exif))
-        self.assertNotEqual(data.rgb_key(png_exif), data.rgb_key(dev_root / dev_names[1]))
+        # Dev holdout 1: EXIF Orientation=6 JPEG (stored 10x16 -> oriented 16x10) for Direction B & upright equivalence.
+        exif_hold_img = Image.new("RGB", (16, 10), (70, 90, 110))
+        exif_hold_img.putpixel((0, 0), (250, 10, 20))
+        exif_hold_img.putpixel((15, 0), (10, 240, 30))
+        exif6 = Image.Exif()
+        exif6[274] = 6
+        dev_exif_jpg = dev_root / dev_names[1]
+        exif_hold_img.transpose(Image.Transpose.ROTATE_90).save(dev_exif_jpg, format="JPEG", quality=95, exif=exif6)
 
-        # Negative cases: swapped dimensions with identical flat pixel bytes (16x10 vs 10x16 black),
-        # plus one-pixel difference from val holdout.
+        # Direction A source: same JPEG bytes as val_untagged_jpg, re-tagged with EXIF Orientation=6.
+        retag_src = self.root / "patch1/retagged_exif6.jpg"
+        retag_src.write_bytes(_with_jpeg_exif(val_untagged_jpg.read_bytes(), 6))
+        # make_pseudo_dataset._rgb_key remains oriented-only (would not match untagged holdout), while teacher rgb_keys matches raw.
+        self.assertNotEqual(mpd._rgb_key(retag_src), mpd._rgb_key(val_untagged_jpg))
+        self.assertEqual(len(data.rgb_keys(retag_src)), 2)
+
+        # Direction B source: EXIF stripped from dev_exif_jpg (raw 10x16 pixels match raw side of EXIF holdout).
+        stripped_src = self.root / "patch1/stripped_exif.jpg"
+        stripped_src.write_bytes(_with_jpeg_exif(dev_exif_jpg.read_bytes(), None))
+        self.assertNotEqual(mpd._rgb_key(stripped_src), mpd._rgb_key(dev_exif_jpg))
+
+        # Upright equivalence (holdout EXIF JPEG -> upright PNG source of its oriented 16x10 pixels).
+        upright_from_exif_src = self.root / "patch1/upright_from_exif.png"
+        with Image.open(dev_exif_jpg) as opened:
+            ImageOps.exif_transpose(opened).convert("RGB").save(upright_from_exif_src, format="PNG")
+        self.assertIn(mpd._rgb_key(upright_from_exif_src), data.rgb_keys(dev_exif_jpg))
+
+        # Upright equivalence (EXIF=6 JPEG source -> upright PNG holdout dev_names[0]) plus
+        # different-bytes / identical-decoded-RGB copy (uncompressed PNG vs default PNG).
+        exif_to_upright_src = self.root / "patch1/exif_to_upright.jpg"
+        with Image.open(dev_root / dev_names[0]) as opened:
+            opened.transpose(Image.Transpose.ROTATE_90).save(exif_to_upright_src, format="JPEG", quality=95, exif=exif6)
+        with Image.open(exif_to_upright_src) as opened:
+            ImageOps.exif_transpose(opened).convert("RGB").save(dev_root / dev_names[0], format="PNG")
+        reenc_src.unlink()
+        reenc_src = self.root / "patch1/reencoded.png"
+        with Image.open(dev_root / dev_names[0]) as opened:
+            opened.save(reenc_src, format="PNG", compress_level=0)
+        self.assertNotEqual(reenc_src.read_bytes(), (dev_root / dev_names[0]).read_bytes())
+        self.assertEqual(data.rgb_keys(reenc_src), (mpd._rgb_key(dev_root / dev_names[0]),))
+
+        # Single-decode & dedup checks: symmetric EXIF=6 JPEG deduplicates to 1 key; asymmetric decodes only once.
+        sym_jpg = self.root / "patch1/sym_exif.jpg"
+        Image.new("RGB", (10, 10), (12, 34, 56)).save(sym_jpg, format="JPEG", quality=95, exif=exif6)
+        orig_load = ImageFile.ImageFile.load
+        decodes = []
+
+        def spy_load(img):
+            if img._im is None:
+                decodes.append(img.filename)
+            return orig_load(img)
+
+        with patch.object(ImageFile.ImageFile, "load", spy_load):
+            self.assertEqual(len(data.rgb_keys(sym_jpg)), 1)
+            self.assertEqual(len(data.rgb_keys(dev_exif_jpg)), 2)
+        self.assertEqual(decodes.count(str(sym_jpg)), 1)
+        self.assertEqual(decodes.count(str(dev_exif_jpg)), 1)
+
+        # Negative cases:
+        # 1) Swapped dimensions with identical flat pixel bytes (16x10 black vs 10x16 black holdout).
         Image.new("RGB", (16, 10), (0, 0, 0)).save(self.source, format="PNG")
-        one_px_diff = near_img.copy()
-        one_px_diff.putpixel((0, 0), (41, 80, 120))
-        diff_src = self.root / "patch1/one_px_diff.jpg"
+        # 2) Same 16x10 dimensions differing by a single pixel from val_upright_png.
+        one_px_diff = upright_png_img.copy()
+        one_px_diff.putpixel((0, 0), (249, 10, 20))
+        diff_src = self.root / "patch1/one_px_diff.png"
         one_px_diff.save(diff_src, format="PNG")
+        # 3) Non-JPEG PNG with EXIF=6 (lossless stored pixels = upright_png_img rotated 90 deg CCW):
+        #    must NOT be EXIF-transposed, so it matches untagged stored PNG and does NOT match val_upright_png.
+        stored_lossless = upright_png_img.transpose(Image.Transpose.ROTATE_90)
+        stored_untagged_png = self.root / "patch1/stored_untagged.png"
+        stored_lossless.save(stored_untagged_png, format="PNG")
+        non_jpeg_exif_png = self.root / "patch1/non_jpeg_exif.png"
+        stored_lossless.save(non_jpeg_exif_png, format="PNG", exif=exif6)
+        self.assertEqual(data.rgb_keys(non_jpeg_exif_png), (mpd._rgb_key(stored_untagged_png),))
+        self.assertNotIn(mpd._rgb_key(val_upright_png), data.rgb_keys(non_jpeg_exif_png))
 
         images = [
             dict(self.im, id=42, file_name="patch1/obj42.jpg", width=16, height=10),
-            dict(self.im, id=43, file_name="patch1/one_px_diff.jpg", width=16, height=10),
-            dict(self.im, id=44, file_name="patch1/reencoded.jpg", width=16, height=10),
-            dict(self.im, id=45, file_name="patch1/exif_rot.jpg", width=16, height=10),
+            dict(self.im, id=43, file_name="patch1/one_px_diff.png", width=16, height=10),
+            dict(self.im, id=44, file_name="patch1/non_jpeg_exif.png", width=10, height=16),
+            dict(self.im, id=45, file_name="patch1/reencoded.png", width=16, height=10),
+            dict(self.im, id=46, file_name="patch1/retagged_exif6.jpg", width=16, height=10),
+            dict(self.im, id=47, file_name="patch1/stripped_exif.jpg", width=10, height=16),
+            dict(self.im, id=48, file_name="patch1/upright_from_exif.png", width=16, height=10),
+            dict(self.im, id=49, file_name="patch1/exif_to_upright.jpg", width=10, height=16),
         ]
         anns = [{"image_id": im["id"], "category_id": 38, "bbox": [1, 2, 5, 4]} for im in images]
         _write_json(self.ann, {"images": images, "categories": [{"id": 38, "name": "Moniter/TV"}], "annotations": anns})
 
-        # Backward compatibility: sha256 only compares file bytes, so re-encoded RGB copies pass under sha256.
+        # Backward compatibility: sha256 only compares file bytes, so all different-bytes copies pass under sha256.
         sha_result = self.invoke(mapper, "--dedup", "sha256", "--val-root", val_root, "--dev-root", dev_root)
-        self.assertEqual([im["id"] for im in sha_result["images"]], [42, 43, 44, 45])
+        self.assertEqual([im["id"] for im in sha_result["images"]], [42, 43, 44, 45, 46, 47, 48, 49])
 
         # Exact RGB mode aborts by default without replacing existing output.
         self.out.write_text("prior", encoding="utf-8")
@@ -226,27 +286,30 @@ class TestMapping(TeacherCase):
             self.invoke(mapper, *rgb_flags)
         self.assertEqual(self.out.read_text(encoding="utf-8"), "prior")
 
-        # With --exclude-holdouts, both RGB matches are dropped while both negative cases remain.
+        # With --exclude-holdouts, all 5 RGB matches (re-encoded, both EXIF retag directions, both upright equivalences)
+        # are dropped while all 3 negative cases (swapped dims, 1-px diff, non-JPEG EXIF PNG) remain.
         clean_preds = _write_jsonl(self.root / "clean.jsonl", [
             _pred_rec("patch1/obj42.jpg", [jbox(0, 1, 1, 5, 5, 0.8)], width=16, height=10),
-            _pred_rec("patch1/one_px_diff.jpg", [jbox(0, 1, 1, 5, 5, 0.8)], width=16, height=10),
+            _pred_rec("patch1/one_px_diff.png", [jbox(0, 1, 1, 5, 5, 0.8)], width=16, height=10),
+            _pred_rec("patch1/non_jpeg_exif.png", [jbox(0, 1, 1, 5, 5, 0.8)], width=10, height=16),
         ])
         rgb_result = self.invoke(mapper, *rgb_flags, "--exclude-holdouts", "--predictions", clean_preds)
-        self.assertEqual([im["id"] for im in rgb_result["images"]], [42, 43])
-        self.assertEqual(self.summary["excluded"], 2)
+        self.assertEqual([im["id"] for im in rgb_result["images"]], [42, 43, 44])
+        self.assertEqual(self.summary["excluded"], 5)
 
         # Predictions still referencing an RGB-excluded image fail closed without replacing output.
         prior_text = self.out.read_text(encoding="utf-8")
         stale_preds = _write_jsonl(self.root / "stale.jsonl", [
             _pred_rec("patch1/obj42.jpg", [], width=16, height=10),
-            _pred_rec("patch1/one_px_diff.jpg", [], width=16, height=10),
-            _pred_rec("patch1/reencoded.jpg", [], width=16, height=10),
+            _pred_rec("patch1/one_px_diff.png", [], width=16, height=10),
+            _pred_rec("patch1/non_jpeg_exif.png", [], width=10, height=16),
+            _pred_rec("patch1/retagged_exif6.jpg", [], width=16, height=10),
         ])
         with self.assertRaisesRegex(ValueError, "unknown or excluded prediction"):
             self.invoke(mapper, *rgb_flags, "--exclude-holdouts", "--predictions", stale_preds)
         self.assertEqual(self.out.read_text(encoding="utf-8"), prior_text)
 
-        # Guards: missing root, root without --dedup, missing Pillow, missing holdout, corrupt holdout.
+        # Guards: missing root, root without --dedup, missing Pillow, corrupt/truncated/missing holdouts.
         with self.assertRaisesRegex(ValueError, "both"):
             self.invoke(mapper, "--dedup", "rgb", "--val-root", val_root)
         with self.assertRaisesRegex(ValueError, "require --dedup"):
@@ -254,10 +317,11 @@ class TestMapping(TeacherCase):
         with patch.dict(sys.modules, {"PIL": None}), self.assertRaisesRegex(ValueError, "requires Pillow"):
             self.invoke(mapper, *rgb_flags)
         corrupt = dev_root / dev_names[1]
+        raw_jpg = corrupt.read_bytes()
         corrupt.write_bytes(b"\xff\xd8\xff\xd9")
         with self.assertRaises(OSError):
             self.invoke(mapper, *rgb_flags, "--exclude-holdouts")
-        corrupt.write_bytes(reenc_src.read_bytes()[: len(reenc_src.read_bytes()) // 2])
+        corrupt.write_bytes(raw_jpg[: len(raw_jpg) // 2])
         with self.assertRaises(OSError):
             self.invoke(mapper, *rgb_flags, "--exclude-holdouts")
         corrupt.unlink()

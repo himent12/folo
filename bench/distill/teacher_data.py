@@ -7,7 +7,7 @@ from itertools import takewhile
 from pathlib import Path, PureWindowsPath
 
 from _shared import (
-    IMAGE_EXTS, extract_basename, is_strict_int, read_json, require_pillow, rgb_key, split_path_parts, stem_int,
+    IMAGE_EXTS, extract_basename, is_strict_int, read_json, require_pillow, rgb_keys, split_path_parts, stem_int,
 )
 from _common import sha256_file
 
@@ -41,8 +41,8 @@ def add_source_args(parser):
                         help="Drop overlapping source images explicitly. Malformed manifests still abort.")
     parser.add_argument(
         "--dedup", choices=("sha256", "rgb", "dhash"),
-        help="Compare holdout image content: exact file bytes (sha256), exact decoded oriented RGB pixels "
-             "(rgb, requires Pillow; recommended for re-encoded images), or 64-bit perceptual dHash (dhash, requires Pillow).",
+        help="Compare holdout image content: exact file bytes (sha256), exact decoded raw and JPEG-oriented RGB pixels "
+             "(rgb, requires Pillow; recommended for re-encoded or re-tagged copies), or 64-bit perceptual dHash (dhash, requires Pillow).",
     )
     parser.add_argument("--val-root", type=Path)
     parser.add_argument("--dev-root", type=Path)
@@ -135,7 +135,7 @@ class Holdouts:
                 if self.mode:
                     file = image_path(root, im["file_name"])
                     if self.mode == "rgb":
-                        self.rgb_hashes.add(rgb_key(file, "--dedup rgb"))
+                        self.rgb_hashes.update(rgb_keys(file, "--dedup rgb"))
                     else:
                         self.hashes.add(sha256_file(file))
                         if self.mode == "dhash":
@@ -157,7 +157,7 @@ class Holdouts:
         if not self.mode:
             return False
         if self.mode == "rgb":
-            return rgb_key(file, "--dedup rgb") in self.rgb_hashes
+            return any(key in self.rgb_hashes for key in rgb_keys(file, "--dedup rgb"))
         if sha256_file(file) in self.hashes:
             return True
         if self.mode == "dhash":
