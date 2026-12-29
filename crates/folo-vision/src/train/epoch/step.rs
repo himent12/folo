@@ -6,9 +6,9 @@ use folo_nn::{GradScaler, LiveFiniteCheck, RunningStats};
 use super::super::distill_step::{KdReport, VfmStepInputs};
 use crate::error::Result;
 use crate::loss::{
-    DistillAssignment, DistillConfig, ImageTargets, LossConfig, LossItems, decode_device_loss_values,
-    detection_loss_for_distill_with_wiou_mean, detection_loss_with_wiou_mean, encode_detection_loss_device,
-    go_lsd_loss_for_assignment, o2m_weight, step_loss,
+    DistillAssignment, DistillConfig, ImageTargets, LossConfig, LossItems, TrainingAssignment,
+    decode_device_loss_values, detection_loss_for_distill_with_wiou_mean, detection_loss_with_wiou_mean,
+    encode_detection_loss_device, go_lsd_loss_for_assignment, o2m_weight, step_loss,
 };
 use crate::model::HeadOutput;
 use crate::train::Trainer;
@@ -178,6 +178,83 @@ fn add_opt_loss(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> {
     });
     Ok(())
 }
+
+impl StepInputs<'_> {
+    // Keep separate probes for the pipeline. The standard step reports their sum.
+    fn device_aux_losses(
+        &self,
+        assignment: &folo_gpu::detect::Assignment,
+        stats: &Tensor,
+        iou_gain: f32,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let iou = self
+            .iou_raw
+            .as_ref()
+            .map(|t| folo_gpu::detect::iou_quality_loss(t, &self.box_raw, assignment, stats, iou_gain))
+            .transpose()?;
+        let mut golsd = None;
+        if self.loss_cfg.golsd_weight > 0.0 && !self.aux_box_raw.is_empty() {
+            let per_w = self.loss_cfg.golsd_weight / self.aux_box_raw.len() as f32;
+            for early in &self.aux_box_raw {
+                let term = folo_gpu::detect::go_lsd_loss(
+                    early,
+                    &self.box_raw,
+                    assignment,
+                    stats,
+                    self.loss_cfg.golsd_temp,
+                    per_w,
+                )?;
+                add_opt_loss(&mut golsd, term)?;
+            }
+        }
+        Ok((iou, golsd))
+    }
+
+    pub(super) fn standard_aux_loss(
+        &self,
+        asg: &TrainingAssignment,
+        iou_gain: f32,
+    ) -> Result<Option<Tensor>> {
+        match asg {
+            TrainingAssignment::Device { assignment, stats } => {
+                let (mut loss, golsd) = self.device_aux_losses(assignment, stats, iou_gain)?;
+                if let Some(term) = golsd {
+                    add_opt_loss(&mut loss, term)?;
+                }
+                Ok(loss)
+            }
+            TrainingAssignment::Host(host) => {
+                let mut loss = None;
+                if let Some(iou_t) = &self.iou_raw {
+                    loss = Some(crate::model::v2::iou_quality_loss(
+                        &iou_t.to_dtype(DType::F32)?,
+                        &self.box_raw,
+                        &self.out.anchors,
+                        host,
+                        self.out.reg_max,
+                        iou_gain,
+                    )?);
+                }
+                if self.loss_cfg.golsd_weight > 0.0 && !self.aux_box_raw.is_empty() {
+                    let per_w = self.loss_cfg.golsd_weight / self.aux_box_raw.len() as f32;
+                    for early in &self.aux_box_raw {
+                        let term = go_lsd_loss_for_assignment(
+                            early,
+                            &self.box_raw,
+                            host,
+                            self.out.reg_max,
+                            self.loss_cfg.golsd_temp,
+                            per_w,
+                        )?;
+                        add_opt_loss(&mut loss, term)?;
+                    }
+                }
+                Ok(loss)
+            }
+        }
+    }
+}
+
 /// handles via `cleanup`, flush the GPU queue, and return `(pending_probes, bn_finite, grads_res)`.
 fn submit_pipelined_backward(
     c: &folo_gpu::GpuContext,
@@ -213,7 +290,7 @@ impl Trainer {
     pub(super) fn run_pipelined_step(
         &self,
         c: &folo_gpu::GpuContext,
-        inp: StepInputs<'_>,
+        mut inp: StepInputs<'_>,
         teacher_batch: Option<TeacherBatch>,
         student_pyramid: Option<[Tensor; 3]>,
         vfm_inputs: VfmStepInputs,
@@ -243,7 +320,7 @@ impl Trainer {
             })
             .transpose()?;
         let aux_dev = super::super::aux_head::encode_aux_device_loss(
-            inp.aux_head_out,
+            inp.aux_head_out.take(),
             &inp.out.anchors,
             inp.targets,
             inp.loss_cfg,
@@ -254,36 +331,8 @@ impl Trainer {
                 o2m_dev.stats.narrow(0, 7, 1)?.squeeze(0)?.recip()
             })
             .transpose()?;
-        let iou_loss = inp
-            .iou_raw
-            .as_ref()
-            .map(|t| {
-                folo_gpu::detect::iou_quality_loss(
-                    t,
-                    &inp.box_raw,
-                    &o2m_asg,
-                    &o2m_dev.stats,
-                    self.cfg.iou_loss_gain,
-                )
-            })
-            .transpose()?;
-        let mut golsd_loss: Option<Tensor> = None;
-        if inp.loss_cfg.golsd_weight > 0.0 && !inp.aux_box_raw.is_empty() {
-            let per_w = inp.loss_cfg.golsd_weight / inp.aux_box_raw.len() as f32;
-            for early in &inp.aux_box_raw {
-                add_opt_loss(
-                    &mut golsd_loss,
-                    folo_gpu::detect::go_lsd_loss(
-                        early,
-                        &inp.box_raw,
-                        &o2m_asg,
-                        &o2m_dev.stats,
-                        inp.loss_cfg.golsd_temp,
-                        per_w,
-                    )?,
-                )?;
-            }
-        }
+        let (iou_loss, golsd_loss) =
+            inp.device_aux_losses(&o2m_asg, &o2m_dev.stats, self.cfg.iou_loss_gain)?;
         let (kd_pair, cross_kd_pair, cwd_loss, iou_kd_loss) = match (&teacher_batch, inp.distill, &inv_tss) {
             (Some(t), Some(d), Some(inv_t)) => {
                 let kd_asg = need_kd_asg.then_some(&o2m_asg);
@@ -376,7 +425,7 @@ impl Trainer {
         need_kd_asg: bool,
     ) -> Result<StepOutcome> {
         let need_golsd = inp.loss_cfg.golsd_weight > 0.0 && !inp.aux_box_raw.is_empty();
-        let (mut loss, mut kd_asg) = detection_loss_for_distill_with_wiou_mean(
+        let (mut loss, assignment) = detection_loss_for_distill_with_wiou_mean(
             &inp.box_raw,
             &inp.cls_raw,
             &inp.out.anchors,
@@ -385,64 +434,26 @@ impl Trainer {
             need_kd_asg || inp.iou_raw.is_some() || need_golsd,
             self.wiou_iou_mean,
         )?;
-        let to_host_asg = |asg: &mut Option<DistillAssignment>| -> Result<()> {
-            if let Some(a @ DistillAssignment::Device(_)) = asg.as_ref() {
-                let h = a
-                    .as_host(
+        let aux_loss = match &assignment {
+            Some(a) if loss.is_finite() && (inp.iou_raw.is_some() || need_golsd) => {
+                inp.standard_aux_loss(a, self.cfg.iou_loss_gain)?
+            }
+            _ => None,
+        };
+        let mut kd_asg = assignment.filter(|_| need_kd_asg).map(TrainingAssignment::into_distill);
+        let (kd, cwd_loss_t, iou_kd_loss_t) = match (&teacher_batch, inp.distill) {
+            (Some(t), Some(d)) if loss.is_finite() => {
+                if t.is_host_targets()
+                    && let Some(a @ DistillAssignment::Device(_)) = &kd_asg
+                {
+                    let h = a.as_host(
                         inp.n,
                         inp.out.num_anchors(),
                         inp.out.num_classes,
                         inp.targets,
                         inp.loss_cfg.pseudo_ignore_below,
-                    )?
-                    .into_owned();
-                *asg = Some(DistillAssignment::Host(h));
-            }
-            Ok(())
-        };
-        let mut aux_loss: Option<Tensor> = None;
-        if (inp.iou_raw.is_some() || need_golsd) && loss.is_finite() && kd_asg.is_some() {
-            let need_host = need_kd_asg && teacher_batch.as_ref().is_some_and(TeacherBatch::is_host_targets);
-            if need_host {
-                to_host_asg(&mut kd_asg)?;
-            }
-            let host = kd_asg.as_ref().unwrap().as_host(
-                inp.n,
-                inp.out.num_anchors(),
-                inp.out.num_classes,
-                inp.targets,
-                inp.loss_cfg.pseudo_ignore_below,
-            )?;
-            if let Some(iou_t) = &inp.iou_raw {
-                aux_loss = Some(crate::model::v2::iou_quality_loss(
-                    &iou_t.to_dtype(DType::F32)?,
-                    &inp.box_raw,
-                    &inp.out.anchors,
-                    host.as_ref(),
-                    inp.out.reg_max,
-                    self.cfg.iou_loss_gain,
-                )?);
-            }
-            if need_golsd {
-                let per_w = inp.loss_cfg.golsd_weight / inp.aux_box_raw.len() as f32;
-                for early in &inp.aux_box_raw {
-                    let lg = go_lsd_loss_for_assignment(
-                        early,
-                        &inp.box_raw,
-                        host.as_ref(),
-                        inp.out.reg_max,
-                        inp.loss_cfg.golsd_temp,
-                        per_w,
                     )?;
-                    add_opt_loss(&mut aux_loss, lg)?;
-                }
-            }
-        }
-        let iou_loss = aux_loss;
-        let (kd, cwd_loss_t, iou_kd_loss_t) = match (&teacher_batch, inp.distill) {
-            (Some(t), Some(d)) if loss.is_finite() => {
-                if need_kd_asg && t.is_host_targets() {
-                    to_host_asg(&mut kd_asg)?;
+                    kd_asg = Some(DistillAssignment::Host(h.into_owned()));
                 }
                 let mut dl = t.loss(
                     &inp.box_raw,
@@ -450,16 +461,11 @@ impl Trainer {
                     &inp.out.anchors,
                     loss.target_score_sum,
                     d,
-                    need_kd_asg.then_some(kd_asg.as_ref()).flatten(),
+                    kd_asg.as_ref(),
                 )?;
                 if let Some(co) = &cross_out {
-                    let xdl = t.cross_loss(
-                        co,
-                        &inp.out.anchors,
-                        loss.target_score_sum,
-                        d,
-                        need_kd_asg.then_some(kd_asg.as_ref()).flatten(),
-                    )?;
+                    let xdl =
+                        t.cross_loss(co, &inp.out.anchors, loss.target_score_sum, d, kd_asg.as_ref())?;
                     dl.total = dl.total.add(&xdl.total)?;
                     dl.cls += xdl.cls;
                     dl.dfl += xdl.dfl;
@@ -520,7 +526,7 @@ impl Trainer {
             None => true,
         };
         let bn_probe = inp.snapshot.prepare_live_finite_check()?;
-        let extras = [iou_loss, cwd_loss_t, vfm_loss_t, vfm_p4_loss_t, iou_kd_loss_t];
+        let extras = [aux_loss, cwd_loss_t, vfm_loss_t, vfm_p4_loss_t, iou_kd_loss_t];
         let (aux_vals, bn_finite) = {
             let bn_dev = match &bn_probe {
                 LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device => Some(s),

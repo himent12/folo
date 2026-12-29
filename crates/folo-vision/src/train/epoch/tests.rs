@@ -302,8 +302,22 @@ impl<'a> StepFixture<'a> {
 
 #[test]
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
-    folo_gpu::request_tensor_cores();
-    let Some((dev, ctx)) = test_gpu_context() else { return };
+    // Wait counts cover a whole context. Keep unrelated tests' downloads out of this measurement
+    // and request tensor cores independently of whoever initialized the shared context first.
+    let options = folo_gpu::GpuOptions { tensor_cores: true, ..folo_gpu::GpuOptions::from_env() };
+    let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return;
+    }
+    struct ReleaseGuard(folo_gpu::GpuContext);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = self.0.release_memory();
+        }
+    }
+    let dev = folo_core::Device::Gpu(21);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+    let _release_guard = ReleaseGuard(ctx.clone());
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
@@ -322,6 +336,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
 
     for (head, amp, closed) in modes {
         let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, head, amp);
+        cfg.device = dev.to_string();
         let d = cfg.distill.as_mut().unwrap();
         d.close_scale = 0.25;
         if closed {
@@ -336,7 +351,12 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
             (explicit.cwd_gain, explicit.iou_gain) = (0.15, 0.125);
             (explicit.vfm_gain, explicit.vfm_p4_gain) = (0.2, 0.1);
         }
-        let trainer = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
+        let mut trainer = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
+        if amp {
+            // This one-step fixture never runs the optimizer's dynamic backoff. At the default
+            // initial scale (65536) both paths overflow on T4 before gradients can be compared.
+            trainer.scaler = Some(folo_nn::GradScaler::with_options(1024.0, 2.0, 0.5, 2000).unwrap());
+        }
         let x_in = if amp { x_f32.to_dtype(DType::F16).unwrap() } else { x_f32.clone() };
 
         let batch = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
@@ -390,6 +410,10 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
                     .collect()
             };
             let (vp, vs) = (scaled(pg.get(&p), "pipelined"), scaled(sg.get(&p), "standard"));
+            assert!(
+                vp.iter().chain(&vs).all(|v| v.is_finite()),
+                "{head:?} amp={amp} closed={closed} param {pname}: non-finite gradient"
+            );
             let max_ref = vs.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-3);
             let max_diff = vp.iter().zip(&vs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(
@@ -400,19 +424,29 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     }
 
     // Non-finite rollback safety in run_pipelined_step across IoU, GO-LSD, VFM, and O2M poisoning!
-    let cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
+    let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
+    cfg.device = dev.to_string();
     let trainer = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
     let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
     let buffers = || {
         trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect::<Vec<_>>()
     };
-    for poison in ["iou", "golsd", "vfm", "o2m"] {
+    for (poison, pipelined) in
+        [("iou", true), ("iou", false), ("golsd", true), ("golsd", false), ("vfm", true), ("o2m", true)]
+    {
         let fixture = StepFixture::new(&trainer, &ctx, false);
         let before = buffers();
-        let (step, ()) = fixture.run(&batch, true, Some(poison), || {});
-        assert!(!step.finite && step.grads.is_none(), "poison={poison}: must mark non-finite & drop grads");
+        let (step, ()) = fixture.run(&batch, pipelined, Some(poison), || {});
+        assert!(
+            !step.finite && step.grads.is_none(),
+            "poison={poison} pipelined={pipelined}: must mark non-finite & drop grads"
+        );
         fixture.snapshot.restore().unwrap();
-        assert_eq!(before, buffers(), "poison={poison}: BN running stats must roll back cleanly");
+        assert_eq!(
+            before,
+            buffers(),
+            "poison={poison} pipelined={pipelined}: BN running stats must roll back cleanly"
+        );
     }
 
     // End-to-end 1-epoch Trainer::run() smoke + precompile registry check.
@@ -420,6 +454,63 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let summary = e2e.run().unwrap();
     assert!(summary.epochs_completed == 1 && summary.epochs[0].train_loss.total.is_finite());
     assert!(ctx.kernels_without_registry().is_empty(), "unregistered: {:?}", ctx.kernels_without_registry());
+}
+
+#[test]
+fn gpu_standard_aux_losses_match_host_assignment_with_distinct_refinement_steps() {
+    use crate::loss::{TrainingAssignment, assign_batch_device, detection_loss_for_distill_with_wiou_mean};
+    use crate::test_util::assert_tensors_close;
+
+    let Some((dev, _)) = test_gpu_context() else { return };
+    let anchors = crate::decode::make_anchors(64, 64, &[8, 16, 32], 0.5);
+    let mut rng = Rng::seed(317);
+    let mut logits = |ch| {
+        Tensor::randn([2, ch, anchors.len()], 0.0, 0.7, &mut rng).to_device(dev).unwrap().requires_grad_()
+    };
+    let cfg = LossConfig { reg_max: 4, golsd_weight: 0.7, golsd_temp: 2.0, ..LossConfig::default() };
+    let (bx, cls, iou) = (logits(16), logits(2), logits(1));
+    // At initialization the FDR steps can be identical. Exercise nonzero gradients for both here.
+    let early = vec![logits(16), logits(16)];
+    let targets = sample_targets();
+    let (loss, device) =
+        detection_loss_for_distill_with_wiou_mean(&bx, &cls, &anchors, &targets, &cfg, true, 1.0).unwrap();
+    let device = device.unwrap();
+    assert!(matches!(device, TrainingAssignment::Device { .. }));
+    assert!(loss.target_score_sum > 1.0);
+    let host = TrainingAssignment::Host(assign_batch_device(&bx, &cls, &anchors, &targets, &cfg).unwrap());
+    let inputs = StepInputs {
+        e: 0,
+        n: targets.len(),
+        box_raw: bx.clone(),
+        cls_raw: cls.clone(),
+        iou_raw: Some(iou.clone()),
+        aux_box_raw: early,
+        aux_head_out: None,
+        out: crate::model::HeadOutput {
+            box_raw: bx,
+            cls_raw: cls,
+            mode: HeadMode::O2m,
+            o2o: None,
+            anchors,
+            reg_max: cfg.reg_max,
+            num_classes: 2,
+        },
+        targets: &targets,
+        loss_cfg: &cfg,
+        distill: None,
+        o2o_cfg: &cfg,
+        snapshot: &RunningStats::capture(&folo_nn::Identity).unwrap(),
+    };
+    let fused = inputs.standard_aux_loss(&device, 1.25).unwrap().unwrap();
+    let reference = inputs.standard_aux_loss(&host, 1.25).unwrap().unwrap();
+    assert_tensors_close(&fused, &reference, 1e-4, "IoU quality + GO-LSD");
+    let (got, want) = (fused.backward().unwrap(), reference.backward().unwrap());
+    assert!(got.get(&inputs.box_raw).is_none() && got.get(&inputs.cls_raw).is_none());
+    for leaf in std::iter::once(&iou).chain(&inputs.aux_box_raw) {
+        let grad = got.get(leaf).unwrap();
+        assert!(grad.to_vec::<f32>().unwrap().iter().any(|v| v.abs() > 1e-6));
+        assert_tensors_close(grad, want.get(leaf).unwrap(), 3e-5, "auxiliary gradient");
+    }
 }
 
 #[test]

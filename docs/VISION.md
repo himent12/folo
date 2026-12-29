@@ -374,6 +374,9 @@ Resuming requires the saved group size. Using the model as starting weights perm
   immediately encodes and flushes `backward()` so the GPU never idles before backward, and collects the earlier
   submission while backward executes (dropping the freshly computed gradients and restoring `RunningStats` on any
   non-finite term without touching `GradAccumulator`).
+  When the supervised assignment runs on the GPU, both the standard and pipelined steps use the same
+  fused IoU-quality and GO-LSD losses with the original device target-score sum. The standard step only
+  downloads an assignment if a teacher needs host targets. Host assignments retain the tensor implementations.
 - **GPU Auto-Batch Prober (`train/auto_batch/`):** opt-in (`TrainConfig.auto_batch = true`,
   `auto_batch_target = 0.80` in `0.25..=0.95`), wired into `Trainer::new` before `place_model` (skipped on CPU and on
   checkpoint resume so resumed schedules stay bit-exact). Queries `folo-gpu`'s `MemoryBudget` (`memory_budget()`,
