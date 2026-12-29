@@ -451,6 +451,19 @@ impl OmniActorCritic {
         if greedy { dist.greedy_actions(action_space) } else { dist.sample_actions(action_space, rng) }
     }
 
+    pub(crate) fn select_action_from_features(
+        &self,
+        feats: &Tensor,
+        action_space: &ActionSpace,
+        greedy: bool,
+        rng: &mut Rng,
+    ) -> Result<Action> {
+        validate_action_space_compat(&self.config.action, action_space, "OmniActorCritic::select_action")?;
+        let _ng = no_grad();
+        let mut actions = self.select_actions_from_feats(feats, action_space, greedy, rng)?;
+        actions.pop().ok_or_else(|| OmniError::Invalid("OmniActorCritic::select_action: empty batch".into()))
+    }
+
     /// Fast sub-millisecond reflex action selection directly from a single-stream
     /// [`OmniRolloutState`] (using `self.config.feature_mode` and `FoloOmniModel`'s shared
     /// perception pyramid + cached `prev_n3`).
@@ -465,8 +478,7 @@ impl OmniActorCritic {
         validate_action_space_compat(&self.config.action, action_space, "OmniActorCritic::select_action")?;
         let _ng = no_grad();
         let feats = self.extract_features_from_state(omni, state)?;
-        let mut actions = self.select_actions_from_feats(feats.as_tensor(), action_space, greedy, rng)?;
-        actions.pop().ok_or_else(|| OmniError::Invalid("OmniActorCritic::select_action: empty batch".into()))
+        self.select_action_from_features(feats.as_tensor(), action_space, greedy, rng)
     }
 
     /// Batched action selection over `active_branches` (`<= state.batch_size`) of a

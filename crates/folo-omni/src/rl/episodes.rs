@@ -15,7 +15,7 @@ use crate::planner::ObjectAwareBranchScorer;
 
 use super::config::{OmniRlFeatureMode, OmniRlTrainConfig};
 use super::dist::{move_to, to_cpu_f32_vec as download_f32_vec, unpack_actions};
-use super::features::{extract_rl_features_from_parts, policy_class_map};
+use super::features::{extract_rl_features_from_parts, object_relations, policy_class_map};
 use super::model::OmniActorCritic;
 
 const PRIORITY_EPS: f32 = 1e-3;
@@ -214,6 +214,10 @@ pub(crate) fn map_encoded_episodes<M: OmniModel, T>(
     let [op_w, op_h] = mcfg.operating_size();
     let c_z = codec.latent_channels();
     let rgb_frame_bytes = (image_size[0] as usize) * (image_size[1] as usize) * 3;
+    let is_pixel_id = codec.is_pixel_identity()
+        && c_z == 3
+        && op_w == image_size[0] as usize
+        && op_h == image_size[1] as usize;
     let _ng = no_grad();
 
     (0..ds.len())
@@ -223,39 +227,54 @@ pub(crate) fn map_encoded_episodes<M: OmniModel, T>(
             let orig_size = ds.episode_resolution(ep);
             let trans = ds.get_transitions(ep)?;
             let dones = trans.dones.unwrap_or_else(|| vec![DoneFlag::Running; n - 1]);
-            let mut encoded = Vec::with_capacity(n * c_z * op_h * op_w);
-            for start in (0..n).step_by(32) {
-                let end = (start + 32).min(n);
-                let chunk_len = end - start;
-                let mut rgb_buf = vec![0.0f32; chunk_len * rgb_frame_bytes];
-                for (bi, fi) in (start..end).enumerate() {
-                    let owned_resized;
-                    let rgb: &[u8] = if orig_size == image_size
-                        && let Some(raw) = ds.get_raw_rgb24(ep, fi)
-                        && raw.len() == rgb_frame_bytes
-                    {
-                        raw
-                    } else {
-                        owned_resized =
-                            resize_frame(&ds.get_frame(ep, fi)?, image_size, ResizeMode::default());
-                        &owned_resized.data
-                    };
-                    pack_rgb_01(
-                        rgb,
-                        image_size[0] as usize,
-                        image_size[1] as usize,
-                        &mut rgb_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes],
-                    );
+            let pack_frame = |fi: usize, dst: &mut [f32], to_neg_one: bool| -> Result<()> {
+                let owned_resized;
+                let rgb: &[u8] = if orig_size == image_size
+                    && let Some(raw) = ds.get_raw_rgb24(ep, fi)
+                    && raw.len() == rgb_frame_bytes
+                {
+                    raw
+                } else {
+                    owned_resized = resize_frame(&ds.get_frame(ep, fi)?, image_size, ResizeMode::default());
+                    &owned_resized.data
+                };
+                if to_neg_one {
+                    pack_rgb_neg_one(rgb, image_size[0] as usize, image_size[1] as usize, dst);
+                } else {
+                    pack_rgb_01(rgb, image_size[0] as usize, image_size[1] as usize, dst);
                 }
-                encoded.extend_from_slice(&encode_rgb_chunk(
-                    codec,
-                    rgb_buf,
-                    chunk_len,
-                    image_size[1] as usize,
-                    image_size[0] as usize,
-                    device,
-                )?);
-            }
+                Ok(())
+            };
+            let encoded = if is_pixel_id {
+                let mut buf = vec![0.0f32; n * rgb_frame_bytes];
+                for fi in 0..n {
+                    pack_frame(fi, &mut buf[fi * rgb_frame_bytes..(fi + 1) * rgb_frame_bytes], true)?;
+                }
+                buf
+            } else {
+                let mut buf = Vec::with_capacity(n * c_z * op_h * op_w);
+                for start in (0..n).step_by(32) {
+                    let end = (start + 32).min(n);
+                    let chunk_len = end - start;
+                    let mut rgb_buf = vec![0.0f32; chunk_len * rgb_frame_bytes];
+                    for (bi, fi) in (start..end).enumerate() {
+                        pack_frame(
+                            fi,
+                            &mut rgb_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes],
+                            false,
+                        )?;
+                    }
+                    buf.extend_from_slice(&encode_rgb_chunk(
+                        codec,
+                        rgb_buf,
+                        chunk_len,
+                        image_size[1] as usize,
+                        image_size[0] as usize,
+                        device,
+                    )?);
+                }
+                buf
+            };
             let episode = OmniRlEpisode {
                 num_frames: n,
                 frame_shape: [c_z, op_h, op_w],
@@ -277,6 +296,7 @@ pub(crate) fn encode_single_image(
     target_size: [u32; 2],
     device: Device,
 ) -> Result<Vec<f32>> {
+    let _ng = no_grad();
     let owned;
     let src = if [img.width, img.height] == target_size {
         img
@@ -286,8 +306,59 @@ pub(crate) fn encode_single_image(
     };
     let (w, h) = (target_size[0] as usize, target_size[1] as usize);
     let mut rgb_buf = vec![0.0f32; w * h * 3];
+    if codec.is_pixel_identity() && codec.latent_channels() == 3 && codec.spatial_downsample() == 1 {
+        pack_rgb_neg_one(&src.data, w, h, &mut rgb_buf);
+        return Ok(rgb_buf);
+    }
     pack_rgb_01(&src.data, w, h, &mut rgb_buf);
     encode_rgb_chunk(codec, rgb_buf, 1, h, w, device)
+}
+
+/// Encode one already-resized RGB image into both flat CPU `F32` operating-space values (for
+/// [`OmniRlEpisode::frames`]) and a device-resident `[1, C_z, op_h, op_w]` tensor in
+/// `weight_dtype` in a single codec pass.
+pub(crate) fn encode_single_frame_tensor(
+    img: &Image,
+    codec: &dyn SpatialCodec,
+    target_size: [u32; 2],
+    op_shape: [usize; 3],
+    device: Device,
+    weight_dtype: DType,
+) -> Result<(Vec<f32>, Tensor)> {
+    let _ng = no_grad();
+    let (w, h) = (target_size[0] as usize, target_size[1] as usize);
+    ensure_omni!(
+        [img.width, img.height] == target_size && img.data.len() == w * h * 3,
+        "encode_single_frame_tensor: expected {}x{} RGB image, got {}x{} ({} bytes)",
+        target_size[0],
+        target_size[1],
+        img.width,
+        img.height,
+        img.data.len()
+    );
+    let [c_z, op_h, op_w] = op_shape;
+    if codec.is_pixel_identity() && c_z == 3 && op_w == w && op_h == h {
+        let mut neg1 = vec![0.0f32; w * h * 3];
+        pack_rgb_neg_one(&img.data, w, h, &mut neg1);
+        let dev_t = crate::engine::cast_dtype_device(
+            Tensor::from_slice(&neg1, [1, c_z, op_h, op_w])?,
+            weight_dtype,
+            device,
+        )?;
+        return Ok((neg1, dev_t));
+    }
+    let mut rgb_buf = vec![0.0f32; w * h * 3];
+    pack_rgb_01(&img.data, w, h, &mut rgb_buf);
+    let inp = move_to(Tensor::from_vec(rgb_buf, [1, 3, h, w])?, device)?;
+    let z = with_autocast(false, || codec.encode(&inp))?;
+    ensure_omni!(
+        z.dims() == [1, c_z, op_h, op_w],
+        "encode_single_frame_tensor: codec returned {:?}, expected [1, {c_z}, {op_h}, {op_w}]",
+        z.dims()
+    );
+    let host = download_f32_vec(&z)?;
+    let dev_t = crate::engine::cast_dtype_device(z, weight_dtype, device)?;
+    Ok((host, dev_t))
 }
 
 /// Cache one pass over the real frames. Perception is frame-local (GroupNorm), so each
@@ -313,6 +384,13 @@ pub(crate) fn build_cached_episode(
     let mut features = Vec::with_capacity(n * feature_dim);
     let mut carry = None;
     let frame_size = episode.frame_elems();
+    let is_relations = feature_mode == OmniRlFeatureMode::ObjectRelations;
+    let max_chunk = n.min(32);
+    let zero_mem_pool = (!is_relations && model.memory_channels > 0)
+        .then(|| {
+            Tensor::zeros_with([max_chunk, model.memory_channels, h / 8, w / 8], omni.weight_dtype(), device)
+        })
+        .transpose()?;
 
     with_autocast(false, || -> Result<()> {
         for start in (0..n).step_by(32) {
@@ -325,8 +403,7 @@ pub(crate) fn build_cached_episode(
                 device,
             )?;
             let inputs = omni.encoder.forward_neck_inputs_opt(&frames, false)?;
-            let neck = omni.neck.forward_from_inputs_opt(&inputs, score && scorer.needs_detections())?;
-            drop(inputs);
+            let (neck, _) = omni.neck.forward_into_inputs_opt(inputs, score && scorer.needs_detections())?;
             let mut cls_maps = None;
             if let Some(scored) = &mut rewards {
                 // A logged transition t is scored on its successor frame t + 1.
@@ -349,27 +426,29 @@ pub(crate) fn build_cached_episode(
                 scored.extend(checked_scores_to_f32(&values)?);
             }
             let s3 = policy_class_map(omni, &neck, cls_maps.as_ref(), feature_mode)?;
-            let delta = if model.context_len > 1 {
-                let base = start.saturating_sub(1);
-                let indices: Vec<_> =
-                    (start..end).map(|t| (reset_clamped_start(&episode, t, 2) - base) as u32).collect();
-                let indices = move_to(Tensor::from_vec(indices, [b])?, device)?;
-                let src = match carry.take() {
-                    Some(prev) => Tensor::cat(&[&prev, &neck.n3], 0)?,
-                    None => neck.n3.clone(),
-                };
-                carry = Some(neck.n3.narrow(0, b - 1, 1)?);
-                neck.n3.sub(&src.index_select(0, &indices)?)?
+            let row = if is_relations {
+                object_relations(&s3, neck.n3.dtype())?
             } else {
-                Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), device)?
+                let delta = if model.context_len > 1 {
+                    let base = start.saturating_sub(1);
+                    let indices: Vec<_> =
+                        (start..end).map(|t| (reset_clamped_start(&episode, t, 2) - base) as u32).collect();
+                    let indices = move_to(Tensor::from_vec(indices, [b])?, device)?;
+                    let src = match carry.take() {
+                        Some(prev) => Tensor::cat(&[&prev, &neck.n3], 0)?,
+                        None => neck.n3.clone(),
+                    };
+                    carry = Some(neck.n3.narrow(0, b - 1, 1)?);
+                    neck.n3.sub(&src.index_select(0, &indices)?)?
+                } else {
+                    Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), device)?
+                };
+                let mem = zero_mem_pool
+                    .as_ref()
+                    .map(|z| if b == max_chunk { Ok(z.clone()) } else { z.narrow(0, 0, b) })
+                    .transpose()?;
+                extract_rl_features_from_parts(&neck.n3, &s3, &delta, &neck.n5, mem.as_ref(), feature_mode)?
             };
-            let mem = (model.memory_channels > 0)
-                .then(|| {
-                    Tensor::zeros_with([b, model.memory_channels, h / 8, w / 8], omni.weight_dtype(), device)
-                })
-                .transpose()?;
-            let row =
-                extract_rl_features_from_parts(&neck.n3, &s3, &delta, &neck.n5, mem.as_ref(), feature_mode)?;
             features.extend(download_f32_vec(row.as_tensor())?);
         }
         Ok(())
@@ -378,7 +457,7 @@ pub(crate) fn build_cached_episode(
     Ok(CachedRlEpisode::new(episode, features, feature_dim, feature_mode, rewards, init_priority))
 }
 
-fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> {
+pub(crate) fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> {
     vals.iter()
         .enumerate()
         .map(|(i, &v)| {
@@ -692,6 +771,19 @@ fn encode_rgb_chunk(
 #[inline]
 fn pack_rgb_01(rgb: &[u8], w: usize, h: usize, dst: &mut [f32]) {
     let lut = &crate::engine::helpers::U8_TO_ZERO_ONE_LUT;
+    let plane = w * h;
+    let (r, rest) = dst.split_at_mut(plane);
+    let (g, b) = rest.split_at_mut(plane);
+    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        r[idx] = lut[px[0] as usize];
+        g[idx] = lut[px[1] as usize];
+        b[idx] = lut[px[2] as usize];
+    }
+}
+
+#[inline]
+fn pack_rgb_neg_one(rgb: &[u8], w: usize, h: usize, dst: &mut [f32]) {
+    let lut = &crate::engine::helpers::U8_TO_NEG_ONE_LUT;
     let plane = w * h;
     let (r, rest) = dst.split_at_mut(plane);
     let (g, b) = rest.split_at_mut(plane);

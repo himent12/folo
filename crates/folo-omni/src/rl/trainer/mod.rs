@@ -6,25 +6,32 @@ mod relations;
 mod updates;
 
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad};
-use folo_data::world::{ActionSpace, DoneFlag, Environment, ResizeMode, WorldDataset, resize_frame};
+use folo_core::{Device, Tensor, no_grad, with_autocast};
+use folo_data::world::{Action, ActionSpace, DoneFlag, Environment, ResizeMode, WorldDataset, resize_frame};
 use folo_data::{Image, mix_seed};
 use folo_nn::Module;
 use folo_nn::amp::GradScaler;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
+use folo_vision::model::HeadMode;
+use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::BatchedNoiseMode;
 
-use crate::engine::helpers::{build_action_history, encode_context_frames, init_memory};
+use crate::engine::helpers::init_memory;
 use crate::engine::{BatchedOmniRolloutEngine, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result, ensure_omni, pub_accessors};
+use crate::model::FoloOmniModel;
 use crate::planner::{ObjectAwareBranchScorer, OmniPlannerConfig, plan_with_borrowed_engine};
 
-use super::config::{OmniActorCriticConfig, OmniCollectReport, OmniRlTrainConfig, OmniRlTrainReport};
-use super::dist::move_to;
-use super::episodes::{
-    CachedRlEpisode, OmniRlEpisode, build_cached_episode, encode_single_image, map_encoded_episodes,
-    pack_action_history_tensors, pack_collected_actions, pack_context_tensors,
+use super::config::{
+    OmniActorCriticConfig, OmniCollectReport, OmniRlFeatureMode, OmniRlTrainConfig, OmniRlTrainReport,
 };
+use super::dist::{move_to, to_cpu_f32_vec as download_f32_vec};
+use super::episodes::{
+    CachedRlEpisode, OmniRlEpisode, build_cached_episode, checked_scores_to_f32, encode_single_frame_tensor,
+    encode_single_image, map_encoded_episodes, pack_action_history_tensors, pack_collected_actions,
+    pack_context_tensors,
+};
+use super::features::{OmniRlFeatures, extract_rl_features_from_parts, object_relations, policy_class_map};
 use super::model::{OmniActorCritic, validate_action_space_compat};
 use super::returns::ReturnNormalizer;
 
@@ -423,9 +430,23 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             self.action_space
         );
         let mcfg = self.engine().omni_model().config().clone();
+        if planner_cfg.is_none() {
+            ensure_omni!(
+                !mcfg.pixel_perception,
+                "folo_omni::rl: extracting RL features directly from latent rollout context is unsupported when pixel_perception=true; pass a precomputed OmniPerceptionContext via extract_rl_features_from_ctx_mode"
+            );
+            validate_action_space_compat(
+                &self.actor_critic.config().action,
+                &self.action_space,
+                "OmniActorCritic::select_action",
+            )?;
+        }
         let target_size = [mcfg.image_size[0] as u32, mcfg.image_size[1] as u32];
+        let pixel_hw = [mcfg.image_size[1], mcfg.image_size[0]];
         let [op_w, op_h] = mcfg.operating_size();
         let c_z = self.engine().model().codec().latent_channels();
+        let frame_shape = [c_z, op_h, op_w];
+        let frame_elems = c_z * op_h * op_w;
         let (context_len, feature_dim, feature_mode) = (
             mcfg.context_len,
             self.actor_critic.config().feature_dim,
@@ -439,28 +460,51 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             }
         };
 
+        let score = self.cfg.offline_critic_weight > 0.0 || self.cfg.relation_weight > 0.0;
+        let need_dets = score && self.scorer.needs_detections();
+        let zero_mem = if planner_cfg.is_none()
+            && feature_mode != OmniRlFeatureMode::ObjectRelations
+            && mcfg.memory_channels > 0
+        {
+            let _ng = no_grad();
+            Some(Tensor::zeros_with(
+                [1, mcfg.memory_channels, op_h / 8, op_w / 8],
+                self.engine().omni_model().weight_dtype(),
+                self.cfg.device,
+            )?)
+        } else {
+            None
+        };
+
+        const MAX_INIT_STEPS: usize = 64;
+        const MAX_INIT_FLOATS: usize = 4 * 1024 * 1024;
+        let init_steps = max_steps.min(MAX_INIT_STEPS);
+        let init_frames = init_steps.saturating_add(1);
+
         let (mut total_return, mut total_steps) = (0.0f64, 0usize);
         for ep_i in 0..num_episodes {
             let ep_seed = mix_seed(&[self.cfg.seed, self.episodes.len() as u64, ep_i as u64, 0x4459_4E41]);
             let reset_frame = normalize_frame(env.reset(ep_seed).frame);
-            let mut encoded_frames = encode_single_image(
-                &reset_frame,
-                self.engine().model().codec(),
-                target_size,
-                self.cfg.device,
-            )?;
-            let mut raw_images = vec![reset_frame];
-            let (mut actions, mut rewards, mut dones) =
-                (Vec::with_capacity(max_steps), Vec::with_capacity(max_steps), Vec::with_capacity(max_steps));
+            let (mut actions, mut rewards, mut dones) = (
+                Vec::with_capacity(init_steps),
+                Vec::with_capacity(init_steps),
+                Vec::with_capacity(init_steps),
+            );
             let mut ep_ret = 0.0f64;
 
-            for step_idx in 0..max_steps {
-                let frame_win = &raw_images[raw_images.len().saturating_sub(context_len)..];
-                let act_win = &actions[actions.len().saturating_sub(frame_win.len().saturating_sub(1))..];
-
-                let action = if let Some(pcfg) = planner_cfg {
+            let (episode, prebuilt) = if let Some(pcfg) = planner_cfg {
+                let mut encoded_frames = encode_single_image(
+                    &reset_frame,
+                    self.engine().model().codec(),
+                    target_size,
+                    self.cfg.device,
+                )?;
+                let mut raw_images = vec![reset_frame];
+                for step_idx in 0..max_steps {
+                    let frame_win = &raw_images[raw_images.len().saturating_sub(context_len)..];
+                    let act_win = &actions[actions.len().saturating_sub(frame_win.len().saturating_sub(1))..];
                     let engine = self.rollout_engine.as_mut().expect("rollout_engine always present");
-                    plan_with_borrowed_engine(
+                    let action = plan_with_borrowed_engine(
                         engine,
                         frame_win,
                         act_win,
@@ -469,87 +513,206 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         Some(&self.actor_critic),
                         ep_seed.wrapping_add(step_idx as u64),
                     )?
-                    .best_action
-                } else {
-                    let _ng = no_grad();
-                    let engine = self.rollout_engine.as_ref().expect("rollout_engine always present");
-                    let ctx =
-                        encode_context_frames(engine.model(), frame_win, self.cfg.device, engine.dtype())?;
-                    let ah = build_action_history(
-                        &mcfg.action,
-                        context_len,
-                        act_win,
-                        engine.dtype(),
+                    .best_action;
+                    let out = env.step(&action);
+                    let next_frame = normalize_frame(out.frame);
+                    encoded_frames.extend_from_slice(&encode_single_image(
+                        &next_frame,
+                        self.engine().model().codec(),
+                        target_size,
                         self.cfg.device,
-                    )?;
-                    let state = build_rollout_state(
-                        engine.model(),
-                        ctx,
-                        ah,
-                        engine.dtype(),
-                        self.cfg.device,
-                        step_idx as u64,
-                        ep_seed,
-                        "OmniRlTrainer::collect_env_episodes",
-                    )?;
-                    self.actor_critic.select_action(
-                        engine.omni_model(),
-                        &state,
-                        &self.action_space,
-                        greedy,
-                        &mut self.rng,
-                    )?
+                    )?);
+                    raw_images.push(next_frame);
+                    actions.push(action);
+                    rewards.push(out.reward);
+                    dones.push(out.done);
+                    ep_ret += f64::from(out.reward);
+                    if out.done != DoneFlag::Running {
+                        break;
+                    }
+                }
+                if actions.is_empty() {
+                    continue;
+                }
+                let (actions_discrete, actions_continuous) = pack_collected_actions(&actions, &mcfg.action)?;
+                let episode = OmniRlEpisode {
+                    num_frames: raw_images.len(),
+                    frame_shape,
+                    frames: encoded_frames,
+                    actions_discrete,
+                    actions_continuous,
+                    rewards: Some(rewards),
+                    dones,
                 };
-
-                let out = env.step(&action);
-                let next_frame = normalize_frame(out.frame);
-                encoded_frames.extend_from_slice(&encode_single_image(
-                    &next_frame,
+                (episode, None)
+            } else {
+                // Single-pass actor rollout: encode each unique frame once through the codec and
+                // once through perception (reusing cached prev_n3 across steps), capturing replay
+                // features and optional successor-frame detections inline so no post-episode
+                // re-encoding pass is needed.
+                let weight_dt = self.engine().omni_model().weight_dtype();
+                let (first_host, mut cur_frame_dev) = encode_single_frame_tensor(
+                    &reset_frame,
                     self.engine().model().codec(),
                     target_size,
+                    frame_shape,
                     self.cfg.device,
-                )?);
-                raw_images.push(next_frame);
-                actions.push(action);
-                rewards.push(out.reward);
-                dones.push(out.done);
-                ep_ret += f64::from(out.reward);
-                if out.done != DoneFlag::Running {
-                    break;
-                }
-            }
+                    weight_dt,
+                )?;
+                let init_frame_cap =
+                    init_frames.saturating_mul(frame_elems).min(MAX_INIT_FLOATS).max(frame_elems);
+                let init_feat_cap =
+                    init_frames.saturating_mul(feature_dim).min(MAX_INIT_FLOATS).max(feature_dim);
+                let mut encoded_frames = Vec::with_capacity(init_frame_cap);
+                encoded_frames.extend_from_slice(&first_host);
+                let is_cpu = self.cfg.device.is_cpu();
+                let mut cached_features = if is_cpu { Vec::with_capacity(init_feat_cap) } else { Vec::new() };
+                let mut gpu_feat_rows = if is_cpu { Vec::new() } else { Vec::with_capacity(init_frames) };
+                let mut successor_dets = need_dets.then(|| Vec::with_capacity(init_steps));
+                let mut prev_n3: Option<Tensor> = None;
 
-            if actions.is_empty() {
-                continue;
-            }
+                for step_idx in 0..max_steps {
+                    let (feats, next_n3, dets_opt) = {
+                        let engine = self.rollout_engine.as_ref().expect("rollout_engine always present");
+                        eval_collect_frame(
+                            engine.omni_model(),
+                            &cur_frame_dev,
+                            prev_n3.as_ref(),
+                            zero_mem.as_ref(),
+                            feature_mode,
+                            (need_dets && step_idx > 0).then_some((
+                                pixel_hw,
+                                &self.cfg.nms,
+                                self.cfg.iou_alpha,
+                            )),
+                        )?
+                    };
+                    if is_cpu {
+                        cached_features.extend(download_f32_vec(feats.as_tensor())?);
+                    } else {
+                        gpu_feat_rows.push(feats.as_tensor().clone());
+                    }
+                    if let (Some(dst), Some(dets)) = (successor_dets.as_mut(), dets_opt) {
+                        dst.push(dets);
+                    }
+                    prev_n3 = next_n3;
+
+                    let action = with_autocast(false, || {
+                        self.actor_critic.select_action_from_features(
+                            feats.as_tensor(),
+                            &self.action_space,
+                            greedy,
+                            &mut self.rng,
+                        )
+                    })?;
+                    validate_collected_action(&action, &self.action_space)?;
+
+                    let out = env.step(&action);
+                    let next_frame = normalize_frame(out.frame);
+                    let (next_host, next_dev) = encode_single_frame_tensor(
+                        &next_frame,
+                        self.engine().model().codec(),
+                        target_size,
+                        frame_shape,
+                        self.cfg.device,
+                        weight_dt,
+                    )?;
+                    encoded_frames.extend_from_slice(&next_host);
+                    cur_frame_dev = next_dev;
+                    actions.push(action);
+                    rewards.push(out.reward);
+                    dones.push(out.done);
+                    ep_ret += f64::from(out.reward);
+                    if out.done != DoneFlag::Running {
+                        break;
+                    }
+                }
+                if actions.is_empty() {
+                    continue;
+                }
+                let (last_feats, _, last_dets) = {
+                    let engine = self.rollout_engine.as_ref().expect("rollout_engine always present");
+                    eval_collect_frame(
+                        engine.omni_model(),
+                        &cur_frame_dev,
+                        prev_n3.as_ref(),
+                        zero_mem.as_ref(),
+                        feature_mode,
+                        need_dets.then_some((pixel_hw, &self.cfg.nms, self.cfg.iou_alpha)),
+                    )?
+                };
+                if is_cpu {
+                    cached_features.extend(download_f32_vec(last_feats.as_tensor())?);
+                } else {
+                    gpu_feat_rows.push(last_feats.as_tensor().clone());
+                    let _ng = no_grad();
+                    let stacked = Tensor::cat(&gpu_feat_rows, 0)?;
+                    cached_features = download_f32_vec(&stacked)?;
+                }
+                if let (Some(dst), Some(dets)) = (successor_dets.as_mut(), last_dets) {
+                    dst.push(dets);
+                }
+
+                if encoded_frames.capacity() > encoded_frames.len().saturating_add(frame_elems) {
+                    encoded_frames.shrink_to_fit();
+                }
+                if cached_features.capacity() > cached_features.len().saturating_add(feature_dim) {
+                    cached_features.shrink_to_fit();
+                }
+
+                let num_frames = actions.len() + 1;
+                let (actions_discrete, actions_continuous) = pack_collected_actions(&actions, &mcfg.action)?;
+                let episode = OmniRlEpisode {
+                    num_frames,
+                    frame_shape,
+                    frames: encoded_frames,
+                    actions_discrete,
+                    actions_continuous,
+                    rewards: Some(rewards),
+                    dones,
+                };
+                (episode, Some((cached_features, successor_dets)))
+            };
+
             total_return += ep_ret;
             total_steps += actions.len();
 
-            let (actions_discrete, actions_continuous) = pack_collected_actions(&actions, &mcfg.action)?;
-            let episode = OmniRlEpisode {
-                num_frames: raw_images.len(),
-                frame_shape: [c_z, op_h, op_w],
-                frames: encoded_frames,
-                actions_discrete,
-                actions_continuous,
-                rewards: Some(rewards),
-                dones,
-            };
             episode.validate(&mcfg.action)?;
             let init_prio = self
                 .episodes
                 .iter()
                 .flat_map(|c| c.transition_priorities.iter().copied().chain(std::iter::once(c.priority)))
                 .fold(1.0f32, f32::max);
-            let cached = build_cached_episode(
-                self.engine().omni_model(),
-                episode,
-                feature_dim,
-                feature_mode,
-                &self.scorer,
-                &self.cfg,
-                init_prio,
-            )?;
+            let cached = match prebuilt {
+                Some((cached_features, successor_dets)) => {
+                    let scored_rewards = if score {
+                        let raw_rews = episode.rewards.as_deref().expect("collected rewards");
+                        let values =
+                            self.scorer.score_batch(successor_dets.as_deref(), pixel_hw, raw_rews)?;
+                        Some(checked_scores_to_f32(&values)?)
+                    } else {
+                        None
+                    };
+                    debug_assert_eq!(cached_features.len(), episode.num_frames * feature_dim);
+                    CachedRlEpisode::new(
+                        episode,
+                        cached_features,
+                        feature_dim,
+                        feature_mode,
+                        scored_rewards,
+                        init_prio,
+                    )
+                }
+                None => build_cached_episode(
+                    self.engine().omni_model(),
+                    episode,
+                    feature_dim,
+                    feature_mode,
+                    &self.scorer,
+                    &self.cfg,
+                    init_prio,
+                )?,
+            };
             self.episodes.push(cached);
         }
 
@@ -608,6 +771,85 @@ pub(super) fn build_rollout_state<M: OmniModel>(
         step,
         seed,
         philox_counter: 0,
+    })
+}
+
+fn validate_collected_action(action: &Action, action_space: &ActionSpace) -> Result<()> {
+    match (action, action_space) {
+        (Action::Discrete(idx), ActionSpace::Discrete { names }) => {
+            ensure_omni!(
+                (*idx as usize) < names.len(),
+                "OmniRlTrainer::collect_env_episodes: discrete action {idx} >= num_actions ({})",
+                names.len()
+            );
+            Ok(())
+        }
+        (Action::Continuous(vals), ActionSpace::Continuous { dim, low, high, .. }) => {
+            ensure_omni!(
+                vals.len() == *dim,
+                "OmniRlTrainer::collect_env_episodes: continuous action len ({}) != {dim}",
+                vals.len()
+            );
+            for (d, &v) in vals.iter().enumerate() {
+                ensure_omni!(
+                    v.is_finite() && v >= low[d] && v <= high[d],
+                    "OmniRlTrainer::collect_env_episodes: continuous action[{d}] ({v}) is non-finite or outside [{}, {}]",
+                    low[d],
+                    high[d]
+                );
+            }
+            Ok(())
+        }
+        _ => Err(OmniError::Invalid(format!(
+            "OmniRlTrainer::collect_env_episodes: action {action:?} does not match action_space {action_space:?}"
+        ))),
+    }
+}
+
+/// Evaluate one operating-space frame `[1, C_z, H_op, W_op]` once through perception, extracting
+/// RL state features (reusing `prev_n3` across steps) and optional detections for transition
+/// scoring in the same forward pass.
+fn eval_collect_frame(
+    omni: &FoloOmniModel,
+    frame_dev: &Tensor,
+    prev_n3: Option<&Tensor>,
+    zero_mem: Option<&Tensor>,
+    feature_mode: OmniRlFeatureMode,
+    det_spec: Option<([usize; 2], &NmsConfig, f32)>,
+) -> Result<(OmniRlFeatures, Option<Tensor>, Option<Vec<Detection>>)> {
+    let _ng = no_grad();
+    with_autocast(false, || {
+        let inputs = omni.encoder.forward_neck_inputs_opt(frame_dev, false)?;
+        let (neck, _) = omni.neck.forward_into_inputs_opt(inputs, det_spec.is_some())?;
+        let mut cls_maps = None;
+        let dets_opt = if let Some((pixel_hw, nms, iou_alpha)) = det_spec {
+            let (head, maps) = omni.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
+            // Policies always consume one-to-many class maps, even when scoring O2O boxes.
+            if omni.detect_head.head_mode() == HeadMode::O2m {
+                cls_maps = Some(maps);
+            }
+            Some(head.detections(nms, iou_alpha)?.pop().unwrap_or_default())
+        } else {
+            None
+        };
+        let s3 = policy_class_map(omni, &neck, cls_maps.as_ref(), feature_mode)?;
+        if feature_mode == OmniRlFeatureMode::ObjectRelations {
+            let feats = object_relations(&s3, neck.n3.dtype())?;
+            return Ok((feats, None, dets_opt));
+        }
+        let has_temporal = omni.config().context_len >= 2;
+        let delta_n3 = if has_temporal {
+            match prev_n3 {
+                Some(prev) => neck.n3.sub(prev)?,
+                None => neck.n3.sub(&neck.n3)?,
+            }
+        } else {
+            Tensor::zeros_with(neck.n3.dims(), neck.n3.dtype(), neck.n3.device())?
+        };
+        let feats =
+            extract_rl_features_from_parts(&neck.n3, &s3, &delta_n3, &neck.n5, zero_mem, feature_mode)?;
+        let next_n3 = has_temporal.then_some(neck.n3);
+        Ok((feats, next_n3, dets_opt))
     })
 }
 
