@@ -119,6 +119,10 @@ impl SpatialCodec for ClobberCodec {
         self.decode_calls.fetch_add(1, Ordering::Relaxed);
         self.vae.decode(latents)
     }
+    fn decode_neg_one(&self, latents: &Tensor) -> folo_world::Result<Tensor> {
+        self.decode_calls.fetch_add(1, Ordering::Relaxed);
+        self.vae.decode_neg_one(latents)
+    }
 }
 
 struct ClobberOmni {
@@ -194,8 +198,7 @@ fn eager_temporal_detection_uses_rgb_for_vision_and_latents_for_history() {
             let expected = engine.model().detect_image(frame, &nms, DEFAULT_IOU_FUSION_ALPHA).unwrap();
             assert!(!expected.is_empty());
             let rgb = image_to_neg_one_tensor(frame, Device::Cpu, DType::F32).unwrap();
-            let unit = rgb.add_scalar(1.0).unwrap().mul_scalar(0.5).unwrap();
-            let z = engine.model().vae().encode(&unit).unwrap();
+            let z = engine.model().vae().encode_neg_one(&rgb).unwrap();
             let out = if i == 0 { engine.reset(frame, 19) } else { engine.detect_next(frame, None) }.unwrap();
             assert_eq!(out.detections, expected);
             let latest = engine.rollout_state().context.narrow(1, 4 * (context_len - 1), 4).unwrap();
