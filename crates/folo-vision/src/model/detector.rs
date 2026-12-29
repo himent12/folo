@@ -11,7 +11,10 @@ use folo_nn::io::{LoadReport, Metadata, ModelConfig, ModelFile, Purpose};
 use folo_nn::{Mode, Module, Result};
 
 use crate::boxes::Xyxy;
-use crate::model::v2::{CrossKdFeatures, DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model, HeadOutputV2};
+use crate::model::v2::{
+    CrossKdFeatures, DEFAULT_IOU_FUSION_ALPHA, FoloV2Config, FoloV2Model, HeadOutputV2, SparseTrainContext,
+    SparseTrainOutputs,
+};
 use crate::model::{FoloModel, HeadMode, HeadOutput, quant};
 use crate::nms::{Detection, NmsConfig};
 
@@ -95,6 +98,21 @@ pub struct DetectorTrainingTaps {
     /// Pre-head neck `[P3, P4, P5]` pyramid for CWD and/or VFM distillation.
     pub neck_pyramid: [Tensor; 3],
     /// Intermediate head features when CrossKD is active.
+    pub cross_features: Option<CrossKdFeatures>,
+}
+
+/// Training-pass bundle returned by [`Detector::forward_sparse_train`] for `SparseQueryRefiner`
+/// intermediate-layer auxiliary supervision and/or Contrastive Denoising Training (CDN).
+pub struct DetectorSparseTrainingPass {
+    /// Main head training output.
+    pub output: DetectorOutput,
+    /// Training-only `SparseQueryRefiner` intermediate layer outputs and optional CDN loss.
+    pub sparse: SparseTrainOutputs,
+    /// Optional pre-head neck `[P3, P4, P5]` pyramid.
+    pub neck_pyramid: Option<[Tensor; 3]>,
+    /// Optional backbone `[P3, P4, P5]` taps for `AuxBackboneHead`.
+    pub backbone_taps: Option<[Tensor; 3]>,
+    /// Optional intermediate head features when CrossKD is active.
     pub cross_features: Option<CrossKdFeatures>,
 }
 
@@ -410,6 +428,34 @@ impl Detector {
                     backbone_taps: taps.backbone_taps,
                     neck_pyramid: taps.neck_pyramid,
                     cross_features: taps.cross_features,
+                })
+            }
+        }
+    }
+
+    /// Run one training forward pass with opt-in `SparseQueryRefiner` intermediate-layer auxiliary
+    /// supervision and/or Contrastive Denoising Training (CDN).
+    pub fn forward_sparse_train(
+        &self,
+        x: &Tensor,
+        want_backbone: bool,
+        want_pyramid: bool,
+        want_cross_kd: bool,
+        sparse_ctx: &SparseTrainContext<'_>,
+    ) -> Result<DetectorSparseTrainingPass> {
+        match self {
+            Detector::V1(_) => Err(folo_nn::Error::Invalid(
+                "Detector::forward_sparse_train requires a FOLO v2 model with SparseQueryRefiner".into(),
+            )),
+            Detector::V2(m) => {
+                let pass =
+                    m.forward_sparse_train(x, want_backbone, want_pyramid, want_cross_kd, sparse_ctx)?;
+                Ok(DetectorSparseTrainingPass {
+                    output: DetectorOutput::from_v2(pass.output),
+                    sparse: pass.sparse,
+                    neck_pyramid: pass.neck_pyramid,
+                    backbone_taps: pass.backbone_taps,
+                    cross_features: pass.cross_features,
                 })
             }
         }

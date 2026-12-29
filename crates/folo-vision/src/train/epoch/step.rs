@@ -22,6 +22,8 @@ pub(super) struct StepInputs<'a> {
     pub(super) iou_raw: Option<Tensor>,
     pub(super) aux_box_raw: Vec<Tensor>,
     pub(super) aux_head_out: Option<(Tensor, Tensor)>,
+    pub(super) sparse_aux: Vec<(Tensor, Tensor, Option<Tensor>)>,
+    pub(super) sparse_cdn_loss: Option<Tensor>,
     pub(super) out: HeadOutput,
     pub(super) targets: &'a [ImageTargets],
     pub(super) loss_cfg: &'a LossConfig,
@@ -47,6 +49,11 @@ impl StepInputs<'_> {
             && self.aux_box_raw.iter().all(on_device)
             && supported(&self.box_raw, &self.cls_raw, self.loss_cfg)
             && self.aux_head_out.as_ref().is_none_or(|(b, c)| supported(b, c, self.loss_cfg))
+            && self
+                .sparse_aux
+                .iter()
+                .all(|(b, c, i)| supported(b, c, self.loss_cfg) && i.as_ref().is_none_or(on_device))
+            && self.sparse_cdn_loss.as_ref().is_none_or(on_device)
             && self.out.o2o.as_ref().is_none_or(|(b, c)| supported(b, c, self.o2o_cfg))
     }
 }
@@ -69,9 +76,10 @@ fn backward_with_scaler(total: &Tensor, scaler: Option<&GradScaler>) -> folo_cor
 struct PipelinedFlags {
     has_o2o: bool,
     has_aux: bool,
+    sparse_aux_count: usize,
     has_kd: bool,
     has_xkd: bool,
-    extras: [bool; 8],
+    extras: [bool; 10],
 }
 
 fn unpack_pipelined_probes(
@@ -79,6 +87,7 @@ fn unpack_pipelined_probes(
     flags: &PipelinedFlags,
     w_m: f32,
     aux_head_gain: f32,
+    sparse_aux_gain: f32,
     batch_n: usize,
     bn_ok: bool,
 ) -> Result<(LossItems, Option<KdReport>, bool)> {
@@ -86,20 +95,23 @@ fn unpack_pipelined_probes(
     let mut next_vec = |present: bool| -> Result<Option<Vec<f32>>> {
         Ok(present.then(|| dls.next().expect("stats").to_vec::<f32>()).transpose()?)
     };
-    let (o2m_st, o2o_st, aux_st, kd_st, xkd_st) = (
-        next_vec(true)?.expect("o2m stats"),
-        next_vec(flags.has_o2o)?,
-        next_vec(flags.has_aux)?,
-        next_vec(flags.has_kd)?,
-        next_vec(flags.has_xkd)?,
-    );
-    let mut extra_vals = [None; 8];
+    let o2m_st = next_vec(true)?.expect("o2m stats");
+    let o2o_st = next_vec(flags.has_o2o)?;
+    let aux_st = next_vec(flags.has_aux)?;
+    let mut sparse_aux_sts = Vec::with_capacity(flags.sparse_aux_count);
+    for _ in 0..flags.sparse_aux_count {
+        sparse_aux_sts.push(next_vec(true)?.expect("sparse aux stats"));
+    }
+    let kd_st = next_vec(flags.has_kd)?;
+    let xkd_st = next_vec(flags.has_xkd)?;
+    let mut extra_vals = [None; 10];
     for (slot, &present) in extra_vals.iter_mut().zip(&flags.extras) {
         if present {
             *slot = Some(dls.next().expect("probe").item::<f32>()?);
         }
     }
-    let [_, _, kd_vals @ ..] = extra_vals;
+    let [_, _, cwd, p5v, p4v, p3v, relv, iou_kd, _, _] = extra_vals;
+    let kd_vals = [cwd, p5v, p4v, p3v, relv, iou_kd];
 
     let (o2m_tv, o2m_items, _, _, mut o2m_ok) = decode_device_loss_values(&o2m_st);
     o2m_ok = o2m_ok && o2m_st[7].is_finite() && o2m_st[7] >= 1.0;
@@ -111,6 +123,18 @@ fn unpack_pipelined_probes(
     let (aux_tv, aux_ok) = aux_st
         .as_deref()
         .map_or((0.0, true), |st| (st[0], super::super::aux_head::aux_device_stats_finite(st)));
+    let mut sparse_aux_ok = true;
+    let mut sparse_aux_tv = 0.0f32;
+    if !sparse_aux_sts.is_empty() {
+        let per_w = sparse_aux_gain / sparse_aux_sts.len() as f32;
+        for st in &sparse_aux_sts {
+            if super::super::aux_head::aux_device_stats_finite(st) {
+                sparse_aux_tv += per_w * st[0];
+            } else {
+                sparse_aux_ok = false;
+            }
+        }
+    }
     let (det_kd, kd_ok) = match (&kd_st, &xkd_st) {
         (Some(ks), xs) => {
             let (mut ok, mut c_val, mut d_val) = (ks[2] == 0.0, ks[0] / o2m_tss, ks[1] / o2m_tss);
@@ -140,6 +164,7 @@ fn unpack_pipelined_probes(
     if flags.has_aux {
         total_val += aux_head_gain * aux_tv;
     }
+    total_val += sparse_aux_tv;
     let mut extra_ok = true;
     for v in extra_vals.into_iter().flatten() {
         if v.is_finite() {
@@ -153,6 +178,7 @@ fn unpack_pipelined_probes(
     let finite = o2m_ok
         && o2o_ok
         && aux_ok
+        && sparse_aux_ok
         && kd_ok
         && extra_ok
         && bn_ok
@@ -343,6 +369,27 @@ impl Trainer {
             inp.targets,
             inp.loss_cfg,
         )?;
+        let mut sparse_aux_devs = Vec::with_capacity(inp.sparse_aux.len());
+        let mut sparse_aux_iou_loss = None;
+        if !inp.sparse_aux.is_empty() && self.cfg.sparse_aux_gain > 0.0 {
+            let per_w = self.cfg.sparse_aux_gain / inp.sparse_aux.len() as f32;
+            for (ab, ac, ai) in std::mem::take(&mut inp.sparse_aux) {
+                let (dev_l, asg_l) =
+                    encode_detection_loss_device(&ab, &ac, &inp.out.anchors, inp.targets, inp.loss_cfg)?;
+                if let Some(ai_t) = ai {
+                    let term = folo_gpu::detect::iou_quality_loss(
+                        &ai_t,
+                        &ab,
+                        &asg_l,
+                        &dev_l.stats,
+                        per_w * self.cfg.iou_loss_gain,
+                    )?;
+                    add_opt_loss(&mut sparse_aux_iou_loss, term)?;
+                }
+                sparse_aux_devs.push(dev_l);
+            }
+        }
+        let sparse_cdn_loss = inp.sparse_cdn_loss.take();
         let inv_tss = (teacher_batch.is_some() && inp.distill.is_some())
             .then(|| {
                 let _g = folo_core::no_grad();
@@ -389,21 +436,42 @@ impl Trainer {
         if let Some(a) = &aux_dev {
             total = total.add(&a.total.mul_scalar(self.cfg.aux_head_gain)?)?;
         }
-        let extras = [&iou_loss, &golsd_loss, &cwd_loss, &p5, &p4, &p3, &rel, &iou_kd_loss];
+        if !sparse_aux_devs.is_empty() {
+            let per_w = self.cfg.sparse_aux_gain / sparse_aux_devs.len() as f32;
+            for sa in &sparse_aux_devs {
+                total = total.add(&sa.total.mul_scalar(per_w)?)?;
+            }
+        }
+        let extras = [
+            &iou_loss,
+            &golsd_loss,
+            &cwd_loss,
+            &p5,
+            &p4,
+            &p3,
+            &rel,
+            &iou_kd_loss,
+            &sparse_aux_iou_loss,
+            &sparse_cdn_loss,
+        ];
         for term in extras.into_iter().flatten() {
             total = total.add(term)?;
         }
 
-        let mut probes: Vec<&Tensor> = Vec::with_capacity(13);
+        let mut probes: Vec<&Tensor> = Vec::with_capacity(15 + sparse_aux_devs.len());
         probes.push(&o2m_dev.stats);
         o2o_dev.as_ref().inspect(|o| probes.push(&o.stats));
         aux_dev.as_ref().inspect(|a| probes.push(&a.stats));
+        for sa in &sparse_aux_devs {
+            probes.push(&sa.stats);
+        }
         kd_pair.as_ref().inspect(|(_, st)| probes.push(st));
         cross_kd_pair.as_ref().inspect(|(_, st)| probes.push(st));
         probes.extend(extras.into_iter().flatten());
         let flags = PipelinedFlags {
             has_o2o: o2o_dev.is_some(),
             has_aux: aux_dev.is_some(),
+            sparse_aux_count: sparse_aux_devs.len(),
             has_kd: kd_pair.is_some(),
             has_xkd: cross_kd_pair.is_some(),
             extras: extras.map(Option::is_some),
@@ -418,10 +486,28 @@ impl Trainer {
             &probes,
             || drop(cleanup.take()),
         )?;
-        drop((total, o2m_dev, o2o_dev, aux_dev, kd_pair, cross_kd_pair));
-        drop((iou_loss, golsd_loss, cwd_loss, p5, p4, p3, rel, iou_kd_loss));
-        let (items, kd, finite) =
-            unpack_pipelined_probes(pending, &flags, w_m, self.cfg.aux_head_gain, inp.n, bn_ok)?;
+        drop((total, o2m_dev, o2o_dev, aux_dev, sparse_aux_devs, kd_pair, cross_kd_pair));
+        drop((
+            iou_loss,
+            golsd_loss,
+            cwd_loss,
+            p5,
+            p4,
+            p3,
+            rel,
+            iou_kd_loss,
+            sparse_aux_iou_loss,
+            sparse_cdn_loss,
+        ));
+        let (items, kd, finite) = unpack_pipelined_probes(
+            pending,
+            &flags,
+            w_m,
+            self.cfg.aux_head_gain,
+            self.cfg.sparse_aux_gain,
+            inp.n,
+            bn_ok,
+        )?;
         Ok(StepOutcome {
             finite,
             items,
@@ -513,6 +599,51 @@ impl Trainer {
                 )
             })
             .transpose()?;
+        let mut sparse_aux_ok = true;
+        let mut sparse_aux_losses = Vec::with_capacity(inp.sparse_aux.len());
+        let mut sparse_aux_iou_loss = None;
+        if !inp.sparse_aux.is_empty() && self.cfg.sparse_aux_gain > 0.0 {
+            let per_w = self.cfg.sparse_aux_gain / inp.sparse_aux.len() as f32;
+            for (ab, ac, ai) in inp.sparse_aux {
+                let (sl, asg_l) = detection_loss_for_distill_with_wiou_mean(
+                    &ab,
+                    &ac,
+                    &inp.out.anchors,
+                    inp.targets,
+                    inp.loss_cfg,
+                    ai.is_some(),
+                    self.wiou_iou_mean,
+                )?;
+                if sl.is_finite() {
+                    if let (Some(ai_t), Some(a)) = (ai, asg_l) {
+                        let term = match &a {
+                            TrainingAssignment::Device { assignment, stats } => {
+                                folo_gpu::detect::iou_quality_loss(
+                                    &ai_t,
+                                    &ab,
+                                    assignment,
+                                    stats,
+                                    per_w * self.cfg.iou_loss_gain,
+                                )?
+                            }
+                            TrainingAssignment::Host(host) => crate::model::v2::iou_quality_loss(
+                                &ai_t.to_dtype(DType::F32)?,
+                                &ab,
+                                &inp.out.anchors,
+                                host,
+                                inp.out.reg_max,
+                                per_w * self.cfg.iou_loss_gain,
+                            )?,
+                        };
+                        add_opt_loss(&mut sparse_aux_iou_loss, term)?;
+                    }
+                    sparse_aux_losses.push((sl, per_w));
+                } else {
+                    sparse_aux_ok = false;
+                }
+            }
+        }
+        let sparse_cdn_loss = inp.sparse_cdn_loss;
         let o2o = inp
             .out
             .o2o
@@ -543,15 +674,20 @@ impl Trainer {
             Some(_) => false,
             None => true,
         };
+        for (sl, per_w) in sparse_aux_losses {
+            loss.total = loss.total.add(&sl.total.mul_scalar(per_w)?)?;
+            loss.total_value += per_w * sl.total_value;
+        }
         let bn_probe = inp.snapshot.prepare_live_finite_check()?;
-        let extras = [aux_loss, cwd_loss_t, p5, p4, p3, rel, iou_kd_loss_t];
+        let extras =
+            [aux_loss, cwd_loss_t, p5, p4, p3, rel, iou_kd_loss_t, sparse_aux_iou_loss, sparse_cdn_loss];
         let (aux_vals, bn_finite) = {
             let bn_dev = match &bn_probe {
                 LiveFiniteCheck::DeviceScalar(s) if s.device() == self.device => Some(s),
                 _ => None,
             };
-            let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(8);
-            let mut aux_idx = [None; 7];
+            let mut batch_dl: Vec<&Tensor> = Vec::with_capacity(10);
+            let mut aux_idx = [None; 9];
             let mut bn_idx = None;
             if ctx.is_some() {
                 for (slot, opt) in aux_idx.iter_mut().zip(&extras) {
@@ -573,7 +709,7 @@ impl Trainer {
                 (Some(c), false) => folo_gpu::download_many(c, &batch_dl)?,
                 _ => Vec::new(),
             };
-            let mut vals = [None; 7];
+            let mut vals = [None; 9];
             for (v, (idx, opt)) in vals.iter_mut().zip(aux_idx.into_iter().zip(&extras)) {
                 *v = match (idx, opt) {
                     (Some(i), _) => Some(host[i].item::<f32>()?),
@@ -599,10 +735,14 @@ impl Trainer {
                 (None, _) => {}
             }
         }
-        let [_, kd_vals @ ..] = aux_vals;
-        let kd = build_kd_report(kd.map(|k| (k.cls, k.dfl)), kd_vals, inp.n, true);
-        let finite =
-            loss.is_finite() && kd.is_none_or(KdReport::is_finite) && extra_ok && aux_ok && bn_finite;
+        let [_, cwd, p5v, p4v, p3v, relv, iou_kd, _, _] = aux_vals;
+        let kd = build_kd_report(kd.map(|k| (k.cls, k.dfl)), [cwd, p5v, p4v, p3v, relv, iou_kd], inp.n, true);
+        let finite = loss.is_finite()
+            && kd.is_none_or(KdReport::is_finite)
+            && extra_ok
+            && aux_ok
+            && sparse_aux_ok
+            && bn_finite;
         let grads = finite.then(|| backward_with_scaler(&loss.total, self.scaler.as_ref())).transpose()?;
         let (items, wiou_means) = (loss.items, (loss.mean_iou_loss, loss.mean_iou_loss_o2o));
         drop((loss, inp.out));

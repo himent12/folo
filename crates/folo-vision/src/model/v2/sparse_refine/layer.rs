@@ -125,6 +125,18 @@ impl SparseRefineLayer {
     /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, K, d_q]` and `geo_rel: [B, K, K, 5]`
     /// (both `F32`), returning `[B, K, d_q]` in `F32`.
     pub fn forward_with_geo(&self, x: &Tensor, geo_rel: &Tensor) -> Result<Tensor> {
+        self.forward_with_geo_and_mask(x, geo_rel, None)
+    }
+
+    /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, N, d_q]` and `geo_rel: [B, N, N, 5]`
+    /// with an optional additive `F32` attention mask `attn_mask` broadcastable to `[B, heads, N, N]`
+    /// (`0.0` for allowed keys, `-1e9` for blocked keys), returning `[B, N, d_q]` in `F32`.
+    pub fn forward_with_geo_and_mask(
+        &self,
+        x: &Tensor,
+        geo_rel: &Tensor,
+        attn_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (b, k, d_q) = x.dims3()?;
         if d_q != self.d_q {
             return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
@@ -139,7 +151,7 @@ impl SparseRefineLayer {
         // Pairwise geometric attention bias: [B, K, K, 5] -> [B, heads, K, K] in F32 (chunked for wgpu).
         let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?;
 
-        // Multi-head attention with additive geometric bias strictly in F32.
+        // Multi-head attention with additive geometric bias (and optional block mask) strictly in F32.
         let attn_out = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
             let head_view = |off: usize| -> folo_core::Result<Tensor> {
                 qkv.narrow(2, off, d_q)?.reshape([b, k, self.heads, hd])?.transpose(1, 2)
@@ -147,7 +159,10 @@ impl SparseRefineLayer {
             let q = head_view(0)?;
             let k_t = head_view(d_q)?.transpose(2, 3)?;
             let v = head_view(2 * d_q)?;
-            let scores = q.matmul(&k_t)?.mul_scalar(scale)?.add(&geo_bias)?;
+            let mut scores = q.matmul(&k_t)?.mul_scalar(scale)?.add(&geo_bias)?;
+            if let Some(mask) = attn_mask {
+                scores = scores.add(mask)?;
+            }
             let probs = scores.softmax(3)?;
             probs.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape([b, k, d_q])
         })?;

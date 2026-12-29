@@ -140,6 +140,50 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         st.convs.extend(aux_st.convs);
     }
 
+    if (req.sparse_aux || req.sparse_cdn) && mconf.is_v2() && mconf.sparse_refine_k.unwrap_or(0) > 0 {
+        let v2_cfg = FoloV2Config::from_model_config(&mconf)?;
+        let d_q = crate::model::v2::default_sparse_dim(&v2_cfg.scale);
+        let d_s = d_q / 4;
+        let heads = crate::model::v2::default_sparse_heads(d_q);
+        let r4 = 4 * v2_cfg.reg_max;
+        let nc = v2_cfg.num_classes;
+        let has_iou = usize::from(v2_cfg.iou_head);
+        let l = v2_cfg.sparse_refine_layers as u64;
+        let anchors = total_anchors(imgsz);
+        if req.sparse_aux && l >= 2 {
+            let k = (v2_cfg.sparse_refine_k as u64).min(anchors);
+            let q_head_b = mul(mul(k, (2 * d_q + r4 + nc + has_iou) as u64), 4);
+            let (box_b, cls_b, iou_b) =
+                (mul3(r4 as u64, anchors, 4), mul3(nc as u64, anchors, 4), mul3(has_iou as u64, anchors, 4));
+            let loss_work = add(add(mul(add(box_b, cls_b), 3), mul(anchors, 32)), mul(iou_b, 2));
+            per_sample = add(per_sample, mul(add(q_head_b, loss_work), l - 1));
+            max_single = max_single.max(box_b).max(cls_b);
+        }
+        if req.sparse_cdn {
+            let n_dn = crate::model::v2::SPARSE_CDN_MAX_QUERIES as u64;
+            let q_in = 3 * 9 * d_s + 7;
+            let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), n_dn), 4);
+            let sup_layers = l.max(1);
+            let linear_b = mul(
+                mul(
+                    n_dn,
+                    q_in as u64
+                        + mul(l, (10 * d_q) as u64)
+                        + mul(sup_layers, (2 * d_q + 3 * (r4 + nc + has_iou)) as u64),
+                ),
+                4,
+            );
+            let geo_b =
+                if l > 0 { mul(mul3(n_dn, n_dn, 18 + mul(l, (32 + 3 * heads) as u64)), 4) } else { 0 };
+            let cdn_peak = mul(mul(36 * d_s as u64, n_dn), 4)
+                .max(mul3(4, n_dn, nc as u64))
+                .max(mul3(4, n_dn, r4 as u64))
+                .max(if l > 0 { mul(mul3(n_dn, n_dn, 16u64.max(heads as u64)), 4) } else { 0 });
+            per_sample = add(per_sample, add(add(sample_b, linear_b), geo_b));
+            max_single = max_single.max(cdn_peak);
+        }
+    }
+
     let add_adapter_fixed = |fixed: &mut u64, max_fixed: &mut u64, w: u64, b: u64, max_w: u64| {
         *fixed = add(*fixed, trainable_fixed_bytes(req.optimizer, add(w, b), w, 0));
         *max_fixed = (*max_fixed).max(mul(max_w, 4));

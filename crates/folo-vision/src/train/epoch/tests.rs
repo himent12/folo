@@ -316,6 +316,8 @@ impl<'a> StepFixture<'a> {
             iou_raw: det_out.iou_raw,
             aux_box_raw: det_out.aux_box_raw,
             aux_head_out,
+            sparse_aux: Vec::new(),
+            sparse_cdn_loss: None,
             out: det_out.head,
             targets: batch.targets,
             loss_cfg: &self.loss_cfg,
@@ -530,6 +532,150 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
 }
 
 #[test]
+fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
+    let options = folo_gpu::GpuOptions { tensor_cores: true, ..folo_gpu::GpuOptions::from_env() };
+    let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return;
+    }
+    struct ReleaseGuard(folo_gpu::GpuContext);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = self.0.release_memory();
+        }
+    }
+    let dev = folo_core::Device::Gpu(22);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+    let _release_guard = ReleaseGuard(ctx.clone());
+    let dir = TestDir::new("pipelined-sparse-cdn-parity");
+    let (data, _) = write_yolo_and_vfm_fixture(dir.path(), 64);
+    let targets = sample_targets();
+    let mut rng = Rng::seed(2028);
+    let x_f32 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+
+    let mut cfg = TrainConfig {
+        arch: "folo2-n".into(),
+        epochs: 2,
+        batch: 2,
+        nbs: 2,
+        imgsz: 64,
+        device: dev.to_string(),
+        amp: false,
+        head: HeadMode::O2o,
+        workers: 0,
+        seed: 31,
+        augment: AugmentConfig::none(),
+        v2_iou_head: Some(true),
+        v2_sparse_refine_k: Some(32),
+        v2_sparse_refine_layers: Some(2),
+        iou_loss_gain: 1.0,
+        sparse_aux_gain: 0.5,
+        sparse_cdn_gain: 0.75,
+        sparse_cdn_groups: 3,
+        ..TrainConfig::default()
+    };
+    cfg.loss.cls_loss = ClsLossKind::Vfl;
+    let trainer = Trainer::new(cfg, data, TrainOptions::default()).unwrap();
+    trainer.model.train();
+    let snapshot = RunningStats::capture_training(&trainer.model).unwrap();
+    let loss_cfg = trainer.epoch_loss_cfg(0);
+    let o2o_cfg = loss_cfg.o2o_branch(trainer.cfg.o2o_keeps_tal);
+    let sparse_ctx = crate::model::v2::SparseTrainContext {
+        want_aux_layers: true,
+        cdn: Some(crate::model::v2::SparseCdnInput {
+            targets: &targets,
+            cdn_cfg: crate::model::v2::CdnConfig::with_groups(3),
+            loss_cfg: &loss_cfg,
+            iou_loss_gain: 1.0,
+            cdn_gain: 0.75,
+            seed: 99,
+        }),
+    };
+
+    let run_one = |pipelined: bool, poison: Option<&str>| {
+        let pass = trainer.model.forward_sparse_train(&x_f32, false, false, false, &sparse_ctx).unwrap();
+        let det_out = pass.output;
+        let (box_raw, cls_raw) = (
+            det_out.head.box_raw.to_dtype(DType::F32).unwrap(),
+            det_out.head.cls_raw.to_dtype(DType::F32).unwrap(),
+        );
+        let mut inp = StepInputs {
+            e: 0,
+            n: targets.len(),
+            box_raw,
+            cls_raw,
+            iou_raw: det_out.iou_raw,
+            aux_box_raw: det_out.aux_box_raw,
+            aux_head_out: None,
+            sparse_aux: pass.sparse.aux_layers,
+            sparse_cdn_loss: pass.sparse.cdn_loss,
+            out: det_out.head,
+            targets: &targets,
+            loss_cfg: &loss_cfg,
+            distill: None,
+            o2o_cfg: &o2o_cfg,
+            snapshot: &snapshot,
+        };
+        if let Some(term) = poison {
+            let nan = Tensor::scalar(f32::NAN).to_device(dev).unwrap();
+            match term {
+                "sparse_aux" => inp.sparse_aux[0].0 = inp.sparse_aux[0].0.add(&nan).unwrap(),
+                "sparse_cdn" => inp.sparse_cdn_loss = Some(inp.sparse_cdn_loss.unwrap().add(&nan).unwrap()),
+                _ => panic!("unknown poison {term}"),
+            }
+        }
+        let vfm = VfmStepInputs {
+            preds: super::super::distill_step::VfmStepPreds::default(),
+            targets: VfmBatchTargets { p5: None, p4: None, p3: None },
+        };
+        ctx.sync().unwrap();
+        let w0 = wait_count(&ctx);
+        let step = if pipelined {
+            assert!(inp.can_pipe(trainer.device, None, None));
+            trainer.run_pipelined_step(&ctx, inp, None, None, vfm, None, false).unwrap()
+        } else {
+            trainer.run_standard_step(Some(&ctx), inp, None, None, vfm, None, false).unwrap()
+        };
+        let waits = wait_count(&ctx) - w0;
+        (step, waits)
+    };
+
+    let (std_out, std_waits) = run_one(false, None);
+    snapshot.restore().unwrap();
+    let (pipe_out, pipe_waits) = run_one(true, None);
+    snapshot.restore().unwrap();
+    assert!(std_out.finite && pipe_out.finite);
+    assert!(
+        pipe_waits <= 1 && std_waits >= 2,
+        "sparse aux+cdn pipelined step added synchronous readbacks: pipe={pipe_waits} vs std={std_waits}"
+    );
+    assert!((pipe_out.items.total() - std_out.items.total()).abs() < 2e-4);
+    let (pg, sg) = (pipe_out.grads.unwrap(), std_out.grads.unwrap());
+    for (name, p) in trainer.model.named_parameters() {
+        let vp = pg.get(&p).unwrap().to_vec::<f32>().unwrap();
+        let vs = sg.get(&p).unwrap().to_vec::<f32>().unwrap();
+        assert!(vp.iter().chain(&vs).all(|v| v.is_finite()), "param {name}: non-finite gradient");
+        let max_ref = vs.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-3);
+        let max_diff = vp.iter().zip(&vs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff <= 2e-3 * max_ref + 1e-4, "param {name}: diff={max_diff}");
+    }
+
+    // Poisoning sparse_aux or sparse_cdn must mark non-finite, drop grads, and restore BN stats.
+    let before: Vec<_> =
+        trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect();
+    for (poison, pipelined) in
+        [("sparse_aux", true), ("sparse_aux", false), ("sparse_cdn", true), ("sparse_cdn", false)]
+    {
+        let (step, _) = run_one(pipelined, Some(poison));
+        assert!(!step.finite && step.grads.is_none(), "poison={poison} pipe={pipelined}");
+        snapshot.restore().unwrap();
+        let after: Vec<_> =
+            trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect();
+        assert_eq!(before, after, "BN rollback poison={poison} pipe={pipelined}");
+    }
+}
+
+#[test]
 fn gpu_standard_aux_losses_match_host_assignment_with_distinct_refinement_steps() {
     use crate::loss::{TrainingAssignment, assign_batch_device, detection_loss_for_distill_with_wiou_mean};
     use crate::test_util::assert_tensors_close;
@@ -559,6 +705,8 @@ fn gpu_standard_aux_losses_match_host_assignment_with_distinct_refinement_steps(
         iou_raw: Some(iou.clone()),
         aux_box_raw: early,
         aux_head_out: None,
+        sparse_aux: Vec::new(),
+        sparse_cdn_loss: None,
         out: crate::model::HeadOutput {
             box_raw: bx,
             cls_raw: cls,

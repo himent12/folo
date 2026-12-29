@@ -54,8 +54,11 @@ pub use iou::{DEFAULT_IOU_FUSION_ALPHA, blend_rank_iou_score, fuse_cls_iou_score
 pub use mhc::{BirkhoffNeckMix, SINKHORN_STEPS, sinkhorn_knopp_3x3};
 pub use output::HeadOutputV2;
 pub use sparse_refine::{
-    SPARSE_REFINE_MAX_K, SPARSE_REFINE_MAX_LAYERS, SPARSE_REFINE_MIN_K, SparseQueryRefiner,
-    SparseRefineLayer, default_sparse_dim, default_sparse_heads,
+    CDN_ATTN_MASK_VALUE, CdnConfig, DEFAULT_CDN_BOX_NOISE_SCALE, DEFAULT_CDN_CLS_NOISE_PROB,
+    DEFAULT_SPARSE_CDN_GROUPS, SPARSE_CDN_MAX_GROUPS, SPARSE_CDN_MAX_QUERIES, SPARSE_REFINE_MAX_K,
+    SPARSE_REFINE_MAX_LAYERS, SPARSE_REFINE_MIN_K, SparseCdnInput, SparseQueryRefiner, SparseRefineLayer,
+    SparseRefineOutput, SparseTrainContext, SparseTrainOutputs, SparseTrainingPassV2, default_sparse_dim,
+    default_sparse_heads, sparse_cdn_seed,
 };
 pub use stage2::Stage2V2;
 pub use vit_backbone::{
@@ -506,7 +509,7 @@ impl FoloV2Model {
         layer.forward(&patches)
     }
 
-    fn forward_features_inner(
+    pub(super) fn forward_features_inner(
         &self,
         x: &Tensor,
         keep_backbone: bool,
@@ -601,18 +604,30 @@ impl FoloV2Model {
         Ok((out, cross))
     }
 
-    fn cross_head_from_features(
+    pub(super) fn cross_head_from_features_with_sparse(
         &self,
         feats: [&Tensor; 3],
         h: usize,
         w: usize,
-    ) -> Result<(HeadOutputV2, CrossKdFeatures)> {
+        sparse_ctx: Option<&SparseTrainContext<'_>>,
+    ) -> Result<(HeadOutputV2, CrossKdFeatures, SparseTrainOutputs)> {
         let (b_raw, c_raw, i_raw, mut aux_box_raw, cross) =
             self.head.forward_with_cross_features_and_aux(feats, self.is_training())?;
+        let mut sparse_out = SparseTrainOutputs::default();
         let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
             let o2o = self.head.forward_o2o(feats, Some(&b_raw))?;
-            let (b_ref, c_ref, i_ref, o2o_ref) =
-                self.apply_sparse_train(feats, b_raw, c_raw, i_raw, &mut aux_box_raw, o2o, h, w)?;
+            let (b_ref, c_ref, i_ref, o2o_ref, sp_out) = self.apply_sparse_train_with_ctx(
+                feats,
+                b_raw,
+                c_raw,
+                i_raw,
+                &mut aux_box_raw,
+                o2o,
+                h,
+                w,
+                sparse_ctx,
+            )?;
+            sparse_out = sp_out;
             (HeadMode::O2m, b_ref, c_ref, i_ref, o2o_ref)
         } else if self.head_mode == HeadMode::O2o {
             let shared = (!self.head.fdr.as_ref().is_some_and(|f| f.cls_proj.is_some())).then_some(&b_raw);
@@ -638,7 +653,18 @@ impl FoloV2Model {
                 self.anchors(h, w),
             ),
             cross,
+            sparse_out,
         ))
+    }
+
+    fn cross_head_from_features(
+        &self,
+        feats: [&Tensor; 3],
+        h: usize,
+        w: usize,
+    ) -> Result<(HeadOutputV2, CrossKdFeatures)> {
+        let (out, cross, _) = self.cross_head_from_features_with_sparse(feats, h, w, None)?;
+        Ok((out, cross))
     }
 
     /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` with
@@ -868,74 +894,22 @@ impl FoloV2Model {
         }
     }
 
-    fn apply_sparse_eval(
-        &self,
-        feats: [&Tensor; 3],
-        box_raw: Tensor,
-        cls_raw: Tensor,
-        iou_raw: Option<Tensor>,
-        h: usize,
-        w: usize,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let Some(sparse) = &self.head.sparse else {
-            return Ok((box_raw, cls_raw, iou_raw));
-        };
-        sparse.refine(feats, &box_raw, &cls_raw, iou_raw.as_ref(), h, w)
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn apply_sparse_train(
-        &self,
-        feats: [&Tensor; 3],
-        box_raw: Tensor,
-        cls_raw: Tensor,
-        iou_raw: Option<Tensor>,
-        aux_box_raw: &mut Vec<Tensor>,
-        o2o: Option<(Tensor, Tensor, Option<Tensor>)>,
-        h: usize,
-        w: usize,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>, Option<(Tensor, Tensor)>)> {
-        let Some(sparse) = &self.head.sparse else {
-            return Ok((box_raw, cls_raw, iou_raw, o2o.map(|(b, c, _)| (b, c))));
-        };
-        aux_box_raw.push(box_raw.clone());
-        let (b_ref, c_ref, i_ref) = sparse.refine(feats, &box_raw, &cls_raw, iou_raw.as_ref(), h, w)?;
-        let o2o_ref = match o2o {
-            Some((ob, oc, oi)) => {
-                let detach = self.head.o2o_detach && folo_core::is_grad_enabled();
-                let detached;
-                let o2o_feats = if detach {
-                    detached = feats.map(Tensor::detach);
-                    [&detached[0], &detached[1], &detached[2]]
-                } else {
-                    feats
-                };
-                // Match eval O2O conditioning when `iou_head` is active: use O2O's own `oi` (from
-                // `fdr_cls_ctx` recomputation) or fall back to pre-sparse `iou_raw` (detached when
-                // `o2o_detach` is active), while still discarding refined IoU logits for O2O.
-                let o2o_iou =
-                    oi.or_else(|| iou_raw.as_ref().map(|t| if detach { t.detach() } else { t.clone() }));
-                let (ob_ref, oc_ref, _) = sparse.refine(o2o_feats, &ob, &oc, o2o_iou.as_ref(), h, w)?;
-                Some((ob_ref, oc_ref))
-            }
-            None => None,
-        };
-        Ok((b_ref, c_ref, i_ref, o2o_ref))
-    }
-
-    fn head_from_features(
+    pub(super) fn head_from_features_with_sparse(
         &self,
         feats: [&Tensor; 3],
         h: usize,
         w: usize,
         mode: HeadMode,
-    ) -> Result<HeadOutputV2> {
+        sparse_ctx: Option<&SparseTrainContext<'_>>,
+    ) -> Result<(HeadOutputV2, SparseTrainOutputs)> {
+        let mut sparse_out = SparseTrainOutputs::default();
         let (active_mode, box_raw, cls_raw, iou_raw, aux_box_raw, o2o) = if self.is_training() {
             let (b_raw, c_raw, i_raw, mut aux) =
                 self.head.forward_with_aux(feats, self.head.fdr.is_some())?;
             let o2o = self.head.forward_o2o(feats, Some(&b_raw))?;
-            let (b_ref, c_ref, i_ref, o2o_ref) =
-                self.apply_sparse_train(feats, b_raw, c_raw, i_raw, &mut aux, o2o, h, w)?;
+            let (b_ref, c_ref, i_ref, o2o_ref, sp_out) = self
+                .apply_sparse_train_with_ctx(feats, b_raw, c_raw, i_raw, &mut aux, o2o, h, w, sparse_ctx)?;
+            sparse_out = sp_out;
             (HeadMode::O2m, b_ref, c_ref, i_ref, aux, o2o_ref)
         } else if mode == HeadMode::O2o
             && let Some((b_raw, c_raw, i_raw)) = self.head.forward_o2o(feats, None)?
@@ -947,15 +921,28 @@ impl FoloV2Model {
             let (b_raw, c_raw, i_raw) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?;
             (HeadMode::O2m, b_raw, c_raw, i_raw, Vec::new(), None)
         };
-        Ok(self.make_head_output_with_aux(
-            box_raw,
-            cls_raw,
-            iou_raw,
-            aux_box_raw,
-            active_mode,
-            o2o,
-            self.anchors(h, w),
+        Ok((
+            self.make_head_output_with_aux(
+                box_raw,
+                cls_raw,
+                iou_raw,
+                aux_box_raw,
+                active_mode,
+                o2o,
+                self.anchors(h, w),
+            ),
+            sparse_out,
         ))
+    }
+
+    fn head_from_features(
+        &self,
+        feats: [&Tensor; 3],
+        h: usize,
+        w: usize,
+        mode: HeadMode,
+    ) -> Result<HeadOutputV2> {
+        Ok(self.head_from_features_with_sparse(feats, h, w, mode, None)?.0)
     }
 }
 

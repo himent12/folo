@@ -99,6 +99,12 @@ pub struct AutoBatchRequest {
     /// Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT backbones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grad_checkpoint: bool,
+    /// Whether `SparseQueryRefiner` intermediate-layer auxiliary supervision (`sparse_aux_gain > 0`) is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse_aux: bool,
+    /// Whether `SparseQueryRefiner` Contrastive Denoising Training (`sparse_cdn_gain > 0`) is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse_cdn: bool,
 }
 
 macro_rules! auto_batch_builders {
@@ -141,22 +147,7 @@ impl AutoBatchRequest {
             teacher_params,
             model_config: if cfg.compact_box == Some(true)
                 || cfg.cls_channels.is_some()
-                || (cfg.is_v2()
-                    && (cfg.v2_plus.is_some()
-                        || cfg.v2_iou_head.is_some()
-                        || cfg.v2_spd_stem.is_some()
-                        || cfg.v2_fullpad.is_some()
-                        || cfg.v2_fdr_loops.is_some()
-                        || cfg.v2_mhc_neck.is_some()
-                        || cfg.v2_wide_p5.is_some()
-                        || cfg.v2_spatial_pe.is_some()
-                        || cfg.v2_area_attn.is_some()
-                        || cfg.v2_aifi_layers.is_some()
-                        || cfg.v2_fdr_cls_ctx.is_some()
-                        || cfg.v2_fdr_edge_sample.is_some()
-                        || cfg.v2_vit_backbone.is_some()
-                        || cfg.v2_sparse_refine_k.is_some()
-                        || cfg.v2_sparse_refine_layers.is_some()))
+                || (cfg.is_v2() && cfg.has_v2_overrides())
             {
                 let mut mc = footprint::model_config_for(&cfg.arch, num_classes, cfg.head)?;
                 mc.compact_box = cfg.compact_box == Some(true);
@@ -181,6 +172,8 @@ impl AutoBatchRequest {
             distill_vfm_p3_channels: None,
             aux_head: cfg.aux_head_gain > 0.0,
             grad_checkpoint: cfg.grad_checkpoint,
+            sparse_aux: cfg.sparse_aux_gain > 0.0,
+            sparse_cdn: cfg.sparse_cdn_gain > 0.0,
         };
         req.validate()?;
         Ok(req)
@@ -207,6 +200,10 @@ impl AutoBatchRequest {
         pub fn with_aux_head(enabled: bool) => aux_head = enabled;
         /// Enable or disable per-block gradient checkpointing accounting (`grad_checkpoint = true`).
         pub fn with_grad_checkpoint(enabled: bool) => grad_checkpoint = enabled;
+        /// Enable or disable `SparseQueryRefiner` intermediate-layer auxiliary supervision accounting.
+        pub fn with_sparse_aux(enabled: bool) => sparse_aux = enabled;
+        /// Enable or disable `SparseQueryRefiner` Contrastive Denoising Training (CDN) accounting.
+        pub fn with_sparse_cdn(enabled: bool) => sparse_cdn = enabled;
     }
 
     /// Validate every request field before estimating memory or planning batch sizes.

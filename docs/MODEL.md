@@ -965,6 +965,9 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `v2_vit_backbone` | none | `folo2-*` only: optional `"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"` override for `FoloV2Config.vit_backbone` (§11.7; rejected on `folo-*` and incompatible with `spec < 3` or CNN-backbone-only `v2_wide_p5` / `v2_spatial_pe` / `v2_area_attn` / `v2_aifi_layers`) |
 | `v2_sparse_refine_k` | none | `folo2-*` only: optional `usize` (`0` or `16..=512`, e.g. `300`) override for `FoloV2Config.sparse_refine_k` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_sparse_refine_layers` | none | `folo2-*` only: optional `usize` (`0..=4`, e.g. `2`) override for `FoloV2Config.sparse_refine_layers` (§11.1, §11.4; rejected on `folo-*`) |
+| `sparse_aux_gain` | 0.0 | `folo2-*` only: training-only intermediate-layer auxiliary deep supervision gain (`0.0..=10.0`, omitted when `0.0`) supervising `SparseQueryRefiner` intermediate layer outputs `x_1..x_{L-1}` through the shared `out_norm` + `delta_*` heads when `sparse_refine_layers >= 2` (§11.4; requires `sparse_refine_k ∈ 16..=512`, zero extra inference params or latency) |
+| `sparse_cdn_gain` | 0.0 | `folo2-*` only: training-only Contrastive Denoising Training (CDN) loss gain (`0.0..=10.0`, omitted when `0.0`) supervising paired positive + hard-negative noisy GT queries through `SparseQueryRefiner` with strict block-diagonal isolation (§11.4; requires `sparse_refine_k ∈ 16..=512`, zero extra inference params or latency) |
+| `sparse_cdn_groups` | 5 | `folo2-*` only: paired positive + hard-negative CDN groups per image (`1..=10`, omitted when `5`, dynamically capped so total DN queries per image stay `<= 100`; §11.4) |
 | `iou_loss_gain` | 1.0 | loss gain for `folo2-*` opt-in `iou_head` quality branch (§11.4) |
 | `transfer_load_ema` | false | when starting from `--weights`, load `ema.*` weights (if present) instead of live weights (continuation-safe warm-start) |
 | `transfer_match_classes` | false | when starting from `--weights`, partially copy classification output rows whose class names match between the source checkpoint and target dataset (keeping fresh init on unmatched classes) |
@@ -2491,7 +2494,25 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   DFL-Rank pipeline, and an automatic pre-refinement `aux_box_raw` entry during training for GO-LSD self-distillation
   (disabling candidate-first lazy head evaluation while active; `folo export --format onnx` / `export_v2` currently
   returns `Error::Unsupported` when `sparse_refine_k > 0`; `+111K` extra params on `folo2-n`, `+246K` on `s`,
-  `+935K` on `l` at `nc = 80, L = 2`).
+  `+935K` on `l` at `nc = 80, L = 2`). Two opt-in **training-only** mechanisms (`TrainConfig`: `sparse_aux_gain`,
+  `sparse_cdn_gain`, `sparse_cdn_groups`; omitted from JSON when default; zero inference parameters, `.folo` format
+  changes, or eval overhead) accelerate convergence when `is_training() && is_grad_enabled()`:
+  - **Intermediate-Layer Auxiliary Deep Supervision (`sparse_aux_gain > 0`, `sparse_refine_layers >= 2`):** projects
+    every intermediate decoder state `x_1 .. x_{L-1}` through the shared `out_norm` + `delta_box`/`delta_cls`(/`delta_iou`)
+    heads, scatters residuals into dense logits, and supervises each layer with `detection_loss` (and `iou_quality_loss`
+    when `iou_head` is enabled) weighted by `sparse_aux_gain / (L - 1)` on both CPU and zero-sync pipelined GPU steps.
+  - **Contrastive Denoising Training (`sparse_cdn_gain > 0`, `sparse_cdn_groups ∈ 1..=10`, `sparse_refine/cdn.rs`):**
+    deterministically seeds (from `(seed, epoch, batch, rank)` for bit-exact `--resume`) `G_eff` groups of paired
+    positive (jittered within `[0, λ_box/2]`, residual class prior `dn_cls_base` flipped with `p = 0.25` when
+    `num_classes > 1` before `delta_cls` is added) and hard-negative (jittered in `[λ_box/2, λ_box]`, background
+    target) GT queries per image (capped at `<= 100` total DN queries per image, skipping pseudo-ignored and
+    zero-weight boxes, selecting noise-aware DFL pyramid strides without leaking GT size, and masking padded slots
+    cleanly). DN queries reuse the exact same compressed `[P3, P4, P5]`
+    9-point sampler, `query_proj`, `SparseRefineLayer` stack, `out_norm`, and `delta_*` heads under strict
+    block-diagonal attention isolation (zero GT leakage into matching queries or across DN groups; zero extra matching
+    compute via mathematically equivalent factored per-group execution `[B·G, S, d_q]`), and supervise all DN decoder
+    layers directly with device-native smooth CIoU + normalized Charbonnier L1 box loss, matching `ClsLossKind`
+    (BCE / MAL / VFL / QFL) classification loss, and optional IoU quality BCE loss scaled by `sparse_cdn_gain`.
 
 ### 11.5 Unified FOLO Training Recipe (`TrainConfig::for_arch`)
 

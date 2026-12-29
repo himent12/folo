@@ -607,6 +607,8 @@ pub fn base_auto_batch_req(arch: &str) -> AutoBatchRequest {
         distill_vfm_rel_channels: None,
         aux_head: false,
         grad_checkpoint: false,
+        sparse_aux: false,
+        sparse_cdn: false,
     }
 }
 
