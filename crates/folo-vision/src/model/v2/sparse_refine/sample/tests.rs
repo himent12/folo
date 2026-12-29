@@ -322,12 +322,6 @@ fn sample_9pt_cpu_fifo_does_not_leak_no_grad_to_sibling_task() {
     let pyb_f16 = Tensor::rand_uniform([b, k * 9], -2.0, 200.0, &mut rng).requires_grad_();
     let y_bwd_f16 = sample_9pt_level(&fb_f16, &pxb_f16, &pyb_f16, stride, k).unwrap();
 
-    // Warm the CPU buffer pool with a 131,072-float (> 65,536) buffer so Tensor::zeros would hit
-    // alloc_filled's Rayon par_chunks_mut if zero-dim backward used Tensor::zeros.
-    {
-        let warm = Tensor::from_vec(vec![1.0f32; 2 * 32 * 32 * 64], [2, 32, 32, 64]).unwrap();
-        drop(warm);
-    }
     let fb_zero = Tensor::rand_uniform([2, 32, 32, 64], -1.0, 1.0, &mut rng).requires_grad_();
     let px_zero = Tensor::from_vec(Vec::<f32>::new(), [2, 0]).unwrap().requires_grad_();
     let py_zero = Tensor::from_vec(Vec::<f32>::new(), [2, 0]).unwrap().requires_grad_();
@@ -346,6 +340,12 @@ fn sample_9pt_cpu_fifo_does_not_leak_no_grad_to_sibling_task() {
             rayon::join(|| y_bwd_f32.backward_with(&up_f32).unwrap(), || xb_sib.square().unwrap());
         let (gs_f16, sib_b16) =
             rayon::join(|| y_bwd_f16.backward_with(&up_f32).unwrap(), || xb_sib16.square().unwrap());
+        // Warm this worker's TLS CPU buffer pool with a 131,072-float (> 65,536) buffer right before
+        // the zero-size join so `Tensor::zeros` would hit `alloc_filled`'s Rayon `par_chunks_mut`.
+        {
+            let warm = Tensor::from_vec(vec![1.0f32; 2 * 32 * 32 * 64], [2, 32, 32, 64]).unwrap();
+            drop(warm);
+        }
         let (gs_zero, sib_b0) =
             rayon::join(|| y_bwd_zero.backward_with(&up_zero).unwrap(), || xb_sib0.square().unwrap());
         assert!(
