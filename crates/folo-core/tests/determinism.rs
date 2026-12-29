@@ -338,3 +338,35 @@ fn flash_attn_general_shapes_are_bitwise_reproducible() -> Result<()> {
     });
     Ok(())
 }
+
+#[test]
+fn rope2d_and_qkv_qk_norm_rope2d_are_bitwise_reproducible() -> Result<()> {
+    let mut r = Rng::seed(24);
+    let (b, h, gh, gw, hd) = (2usize, 4usize, 16usize, 16usize, 64usize);
+    let (n, d) = (gh * gw, h * hd);
+    let x = rg(&mut r, &[b, h, n, hd], 1.0);
+    let qkv = rg(&mut r, &[b, n, 3 * d], 1.0);
+    let wq = Tensor::randn([hd], 1.0, 0.2, &mut r).requires_grad_();
+    let wk = Tensor::randn([hd], 1.0, 0.2, &mut r).requires_grad_();
+    let (th, tw) = (rn(&mut r, &[gh, hd / 4], 1.0), rn(&mut r, &[gw, hd / 4], 1.0));
+    let (ch, sh, cw, sw) = (th.cos()?, th.sin()?, tw.cos()?, tw.sin()?);
+    let [gq, gk, gv] = [0, 1, 2].map(|_| rn(&mut r, &[b, h, n, hd], 0.5));
+    assert_reproducible("rope2d_and_qkv_qk_norm_rope2d", &|| {
+        let rx = x.rope2d(&ch, &sh, &cw, &sw)?;
+        let drx = bwd1(&rx, &gq, &x)?;
+        let (q, k, v) = qkv.qkv_qk_norm_rope2d(
+            h,
+            true,
+            Some(&wq),
+            Some(&wk),
+            1e-6,
+            1e-6,
+            Some((&ch, &sh, &cw, &sw, gh, gw)),
+        )?;
+        let loss = q.mul(&gq)?.add(&k.mul(&gk)?)?.add(&v.mul(&gv)?)?.sum_all()?;
+        let mut out = vec![rx, drx, q, k, v];
+        out.extend(take(&loss.backward()?, &[&qkv, &wq, &wk]));
+        Ok(out)
+    });
+    Ok(())
+}

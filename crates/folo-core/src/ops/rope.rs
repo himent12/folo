@@ -7,7 +7,8 @@ use super::{
     cast_dtype, grads, opt_unsupported_f16, push_opt, to_f32_detached, with_views_dyn, with_views_of,
 };
 use crate::backend::{QkvNormRopeParams, Rope2dViews};
-use crate::{CpuStorage, DType, Error, Result, Shape, Storage, Tensor};
+use crate::cpu::rope::QkvCpuParams;
+use crate::{DType, Error, Result, Shape, Storage, Tensor};
 
 fn check_rope_tables(
     base: &Tensor,
@@ -79,69 +80,6 @@ impl SavedRope {
     }
 }
 
-#[inline(always)]
-fn rotate_2d_head(
-    src: &[f32],
-    out: &mut [f32],
-    q: usize,
-    (ch_row, sh_row, cw_row, sw_row): (&[f32], &[f32], &[f32], &[f32]),
-    sign: f32,
-) {
-    for j in 0..q {
-        let (a, b, c, s) = (src[j], src[q + j], ch_row[j], sh_row[j] * sign);
-        (out[j], out[q + j]) = (a * c - b * s, a * s + b * c);
-        let (a, b, c, s) = (src[2 * q + j], src[3 * q + j], cw_row[j], sw_row[j] * sign);
-        (out[2 * q + j], out[3 * q + j]) = (a * c - b * s, a * s + b * c);
-    }
-}
-
-fn rope2d_cpu_f32(
-    x: &Tensor,
-    cos_h: &Tensor,
-    sin_h: &Tensor,
-    cos_w: &Tensor,
-    sin_w: &Tensor,
-    inverse: bool,
-) -> Result<Tensor> {
-    let ((b, heads, n, d), (h, q), (w, _), total) = (x.dims4()?, cos_h.dims2()?, cos_w.dims2()?, x.numel());
-    if total == 0 {
-        return Tensor::zeros_with(x.shape(), DType::F32, x.device());
-    }
-    let [ch_t, sh_t, cw_t, sw_t] = crate::with_no_grad(|| {
-        Ok::<_, Error>([
-            to_f32_detached(cos_h)?,
-            to_f32_detached(sin_h)?,
-            to_f32_detached(cos_w)?,
-            to_f32_detached(sin_w)?,
-        ])
-    })?;
-    let sign = if inverse { -1.0f32 } else { 1.0f32 };
-    let out = with_views_of([x, &ch_t, &sh_t, &cw_t, &sw_t], |vs| -> Result<Vec<f32>> {
-        let [xs, ch, sh, cw, sw] = [0, 1, 2, 3, 4].map(|i| crate::cpu::contiguous_f32(&vs[i], "rope2d"));
-        let (xs, ch, sh, cw, sw) = (xs?, ch?, sh?, cw?, sw?);
-        let (mut dst, plane) = (crate::cpu::alloc_uninit(total), n * d);
-        let run_plane = |p_idx: usize, out_plane: &mut [f32]| {
-            let src_plane = &xs[p_idx * plane..(p_idx + 1) * plane];
-            for yi in 0..h {
-                let (ch_row, sh_row) = (&ch[yi * q..(yi + 1) * q], &sh[yi * q..(yi + 1) * q]);
-                for xi in 0..w {
-                    let off = (yi * w + xi) * d;
-                    rotate_2d_head(
-                        &src_plane[off..off + d],
-                        &mut out_plane[off..off + d],
-                        q,
-                        (ch_row, sh_row, &cw[xi * q..(xi + 1) * q], &sw[xi * q..(xi + 1) * q]),
-                        sign,
-                    );
-                }
-            }
-        };
-        crate::cpu::run_par_chunks(&mut dst, plane, total >= crate::cpu::PAR_MIN && b * heads > 1, run_plane);
-        Ok(dst)
-    })?;
-    Tensor::from_storage(Storage::Cpu(CpuStorage::F32(out)), x.shape().clone())
-}
-
 fn rope2d_composite(
     x: &Tensor,
     cos_h: &Tensor,
@@ -151,7 +89,7 @@ fn rope2d_composite(
     inverse: bool,
 ) -> Result<Tensor> {
     let ((b, heads, n, d), (h, q), (w, _), dt) = (x.dims4()?, cos_h.dims2()?, cos_w.dims2()?, x.dtype());
-    if x.numel() == 0 {
+    if x.dims().contains(&0) {
         return Tensor::zeros_with(x.shape(), dt, x.device());
     }
     crate::with_no_grad(|| {
@@ -176,11 +114,11 @@ fn rope2d_raw(
     sin_w: &Tensor,
     inverse: bool,
 ) -> Result<Tensor> {
-    if x.numel() == 0 {
-        return Tensor::zeros_with(x.shape(), x.dtype(), x.device());
+    if x.device().is_cpu() {
+        return crate::cpu::rope::rope2d_cpu(x, cos_h, sin_h, cos_w, sin_w, inverse);
     }
-    if x.device().is_cpu() && x.dtype() == DType::F32 {
-        return rope2d_cpu_f32(x, cos_h, sin_h, cos_w, sin_w, inverse);
+    if x.dims().contains(&0) {
+        return Tensor::zeros_with(x.shape(), x.dtype(), x.device());
     }
     let has_f16 = [x, cos_h, sin_h, cos_w, sin_w].iter().any(|t| t.dtype() == DType::F16);
     let be = x.backend()?;
@@ -285,21 +223,21 @@ pub(super) fn validate_qkv_cfg<'a>(
     Ok(QkvCfg { b, n, h: num_heads, hd, qk_norm, w_q, w_k, eps_q, eps_k, rope2d })
 }
 
-fn rms_rstd_cpu(xs: &[f32], eps: f32) -> (f32, f32, f32) {
-    let (mut sq, mut amax) = (0.0f32, 0.0f32);
-    for &v in xs {
-        sq += v * v;
-        amax = amax.max(v.abs());
+impl<'a> QkvCfg<'a> {
+    fn as_cpu_params(&self) -> QkvCpuParams<'a> {
+        QkvCpuParams {
+            b: self.b,
+            n: self.n,
+            h: self.h,
+            hd: self.hd,
+            qk_norm: self.qk_norm,
+            w_q: self.w_q,
+            w_k: self.w_k,
+            eps_q: self.eps_q,
+            eps_k: self.eps_k,
+            rope2d: self.rope2d,
+        }
     }
-    let (ms, eps_sqrt) = (sq / (xs.len() as f32), eps.sqrt());
-    if !sq.is_nan() && (sq.is_infinite() || (ms < 1e-30 && eps < 1e-30)) && amax > 0.0 && amax.is_finite() {
-        let s = amax.max(eps_sqrt) as f64;
-        let usq: f64 = xs.iter().map(|&v| ((v as f64) / s).powi(2)).sum();
-        let es = (eps_sqrt as f64) / s;
-        let inv_rms_s = (1.0 / (usq / (xs.len() as f64) + es * es).sqrt()) as f32;
-        return (((inv_rms_s as f64) / s) as f32, (1.0 / s) as f32, inv_rms_s);
-    }
-    (1.0 / (ms + eps).sqrt(), 0.0, 0.0)
 }
 
 fn cast_opt4(mut raw: [Option<Tensor>; 4], dts: [DType; 4]) -> Result<[Option<Tensor>; 4]> {
@@ -309,98 +247,6 @@ fn cast_opt4(mut raw: [Option<Tensor>; 4], dts: [DType; 4]) -> Result<[Option<Te
         }
     }
     Ok(raw)
-}
-
-fn qkv_cpu_f32(
-    qkv: &Tensor,
-    c: &QkvCfg<'_>,
-    save_rstd: bool,
-) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
-    let (b, n, h, hd, d, m) = (c.b, c.n, c.h, c.hd, c.h * c.hd, c.b * c.h * c.n);
-    let snap = |x: &Tensor| -> Result<_> {
-        let [s] = crate::cpu::snapshots_f32([x], "qkv_qk_norm_rope2d")?;
-        Ok(s)
-    };
-    let snap_f32 = |x: &Tensor| crate::with_no_grad(|| snap(&to_f32_detached(x)?));
-    let (wq, wk) = (c.w_q.map(snap_f32).transpose()?, c.w_k.map(snap_f32).transpose()?);
-    let rtabs = c
-        .rope2d
-        .map(|(ch, sh, cw, sw, _, gw)| {
-            Ok::<_, Error>((snap_f32(ch)?, snap_f32(sh)?, snap_f32(cw)?, snap_f32(sw)?, gw))
-        })
-        .transpose()?;
-    let (total, q_dim, xs) = (m * hd, hd / 4, snap(qkv)?);
-    let (mut qo, mut ko, mut vo) =
-        (crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total), crate::cpu::alloc_uninit(total));
-    let mut rstd = if c.qk_norm && save_rstd { crate::cpu::alloc_uninit(2 * m) } else { Vec::new() };
-    // Write complete BHND rows. Each one reads one head of one
-    // packed token and owns the paired Q, K and V destinations.
-    let project = |idx: usize, qd: &mut [f32], kd: &mut [f32], vd: &mut [f32]| {
-        let (bi, hi, ni) = (idx / (h * n), idx / n % h, idx % n);
-        let row = (bi * n + ni) * (3 * d);
-        let (qs, ks) =
-            (&xs[row + hi * hd..row + (hi + 1) * hd], &xs[row + d + hi * hd..row + d + (hi + 1) * hd]);
-        vd.copy_from_slice(&xs[row + 2 * d + hi * hd..row + 2 * d + (hi + 1) * hd]);
-        let stats = if c.qk_norm {
-            let ((rq, siq, iq), (rk, sik, ik)) = (rms_rstd_cpu(qs, c.eps_q), rms_rstd_cpu(ks, c.eps_k));
-            for j in 0..hd {
-                let xhq = if siq == 0.0 { qs[j] * rq } else { (qs[j] * siq) * iq };
-                let xhk = if sik == 0.0 { ks[j] * rk } else { (ks[j] * sik) * ik };
-                (qd[j], kd[j]) =
-                    (wq.as_ref().map_or(xhq, |w| xhq * w[j]), wk.as_ref().map_or(xhk, |w| xhk * w[j]));
-            }
-            (rq, rk)
-        } else {
-            qd.copy_from_slice(qs);
-            kd.copy_from_slice(ks);
-            (0.0, 0.0)
-        };
-        if let Some((ch, sh, cw, sw, gw)) = &rtabs {
-            let (yi, xi) = (ni / gw, ni % gw);
-            let (ch_r, sh_r, cw_r, sw_r) = (
-                &ch[yi * q_dim..(yi + 1) * q_dim],
-                &sh[yi * q_dim..(yi + 1) * q_dim],
-                &cw[xi * q_dim..(xi + 1) * q_dim],
-                &sw[xi * q_dim..(xi + 1) * q_dim],
-            );
-            for s_out in [qd, kd] {
-                for j in 0..q_dim {
-                    let (a, bv, cc, ss) = (s_out[j], s_out[q_dim + j], ch_r[j], sh_r[j]);
-                    (s_out[j], s_out[q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
-                    let (a, bv, cc, ss) = (s_out[2 * q_dim + j], s_out[3 * q_dim + j], cw_r[j], sw_r[j]);
-                    (s_out[2 * q_dim + j], s_out[3 * q_dim + j]) = (a * cc - bv * ss, a * ss + bv * cc);
-                }
-            }
-        }
-        stats
-    };
-    if cfg!(not(target_arch = "wasm32")) && !save_rstd && !crate::is_grad_enabled() && total >= 8192 {
-        use rayon::prelude::*;
-        (qo.par_chunks_mut(hd), ko.par_chunks_mut(hd), vo.par_chunks_mut(hd))
-            .into_par_iter()
-            .with_min_len((1024 / hd).max(1))
-            .enumerate()
-            .for_each(|(idx, (q, k, v))| {
-                project(idx, q, k, v);
-            });
-    } else {
-        for (idx, ((q, k), v)) in qo.chunks_mut(hd).zip(ko.chunks_mut(hd)).zip(vo.chunks_mut(hd)).enumerate()
-        {
-            let (rq, rk) = project(idx, q, k, v);
-            if c.qk_norm && save_rstd {
-                (rstd[idx], rstd[m + idx]) = (rq, rk);
-            }
-        }
-    }
-    let sh = Shape::new(&[b, h, n, hd]);
-    Ok((
-        Tensor::from_storage(Storage::Cpu(CpuStorage::F32(qo)), sh.clone())?,
-        Tensor::from_storage(Storage::Cpu(CpuStorage::F32(ko)), sh.clone())?,
-        Tensor::from_storage(Storage::Cpu(CpuStorage::F32(vo)), sh)?,
-        (c.qk_norm && save_rstd)
-            .then(|| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(rstd)), Shape::new(&[2, b, h, n])))
-            .transpose()?,
-    ))
 }
 
 fn qkv_composite(
@@ -433,6 +279,29 @@ fn qkv_composite(
         }
         Ok((cast_dtype(q, dt)?, cast_dtype(k, dt)?, cast_dtype(v0, dt)?, rstd))
     })
+}
+
+#[cfg(test)]
+pub(crate) fn qkv_bwd_composite_for_test(
+    qkv: &Tensor,
+    p: &QkvCpuParams<'_>,
+    grads_in: [Option<&Tensor>; 3],
+    rstd_qk: Option<&Tensor>,
+    need: [bool; 3],
+) -> Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
+    let c = QkvCfg {
+        b: p.b,
+        n: p.n,
+        h: p.h,
+        hd: p.hd,
+        qk_norm: p.qk_norm,
+        w_q: p.w_q,
+        w_k: p.w_k,
+        eps_q: p.eps_q,
+        eps_k: p.eps_k,
+        rope2d: p.rope2d,
+    };
+    qkv_bwd_composite(qkv, &c, grads_in, rstd_qk, need)
 }
 
 fn qkv_bwd_composite(
@@ -537,15 +406,15 @@ pub(super) fn qkv_qk_norm_rope2d_raw(
 ) -> Result<(Tensor, Tensor, Tensor, Option<Tensor>)> {
     const OP: &str = "qkv_qk_norm_rope2d";
     let out_shape = Shape::new(&[c.b, c.h, c.n, c.hd]);
-    if qkv.numel() == 0 {
+    if qkv.device().is_cpu() {
+        return crate::cpu::rope::qkv_qk_norm_rope2d_cpu(qkv, &c.as_cpu_params(), save_rstd);
+    }
+    if qkv.dims().contains(&0) {
         let z = || Tensor::zeros_with(out_shape.clone(), qkv.dtype(), qkv.device());
         let r = (c.qk_norm && save_rstd)
             .then(|| Tensor::zeros_with([2, c.b, c.h, c.n], DType::F32, qkv.device()))
             .transpose()?;
         return Ok((z()?, z()?, z()?, r));
-    }
-    if qkv.device().is_cpu() && qkv.dtype() == DType::F32 {
-        return qkv_cpu_f32(qkv, c, save_rstd);
     }
     if qkv.dtype() == DType::F16 && !crate::backend::computes_f16(qkv.device()) {
         return crate::with_no_grad(|| {
@@ -576,15 +445,21 @@ pub(super) fn qkv_qk_norm_rope2d_bwd_raw(
     if !need.iter().any(|&v| v) {
         return Ok((None, None, None));
     }
-    if qkv.numel() == 0 {
+    if qkv.device().is_cpu() {
+        return crate::cpu::rope::qkv_qk_norm_rope2d_bwd_cpu(
+            qkv,
+            &c.as_cpu_params(),
+            grads_in,
+            rstd_qk,
+            need,
+        );
+    }
+    if qkv.dims().contains(&0) {
         return Ok((
             need[0].then(|| qkv.zeros_like()).transpose()?,
             (need[1] && c.w_q.is_some()).then(|| c.w_q.unwrap().zeros_like()).transpose()?,
             (need[2] && c.w_k.is_some()).then(|| c.w_k.unwrap().zeros_like()).transpose()?,
         ));
-    }
-    if qkv.device().is_cpu() {
-        return qkv_bwd_composite(qkv, c, grads_in, rstd_qk, need);
     }
     if qkv.dtype() == DType::F16 && !crate::backend::computes_f16(qkv.device()) {
         return crate::with_no_grad(|| {

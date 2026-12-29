@@ -12,6 +12,8 @@ mod norm;
 mod overload;
 mod reduce;
 mod rope;
+#[cfg(test)]
+pub(crate) use rope::qkv_bwd_composite_for_test;
 mod swiglu;
 mod view;
 mod vision;

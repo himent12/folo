@@ -22,6 +22,7 @@ mod pool_alloc;
 mod pyramid;
 pub mod q8;
 pub(crate) mod reduce;
+pub(crate) mod rope;
 #[cfg(test)]
 mod sites_tests;
 mod snapshot;
@@ -45,7 +46,8 @@ pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
 pub use pyramid::{try_project_upcat2x, try_project_upcat2x_silu};
 pub use snapshot::snapshot_f32;
-use snapshot::snapshot_into;
+pub(crate) use snapshot::snapshot_into;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use snapshot::snapshots_f32;
 
 #[cfg(target_arch = "x86_64")]

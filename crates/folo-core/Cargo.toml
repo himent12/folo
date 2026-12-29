@@ -76,3 +76,7 @@ harness = false
 [[bench]]
 name = "p2_projection"
 harness = false
+
+[[bench]]
+name = "rope"
+harness = false

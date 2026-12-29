@@ -1098,23 +1098,20 @@ This runs on CPU F32 under `no_grad` without saved log sums for both non-causal 
 width `1 <= D <= 1024` — including ViT windowed/global tokens (`N = 100, 900, 1604`), rectangular
 AIFI grids (`N = 300`), KV-cache decode (`N_q = 1`), and narrow Differential Attention heads
 (`D = 12`), as well as promoted CPU F16 inputs. Saved log sums, autograd, oversized dimensions,
-WebAssembly, and backward use the reference kernels. Native packed-QKV inference can split
-independent rows in parallel from 8,192 elements per Q, K or V tensor. It applies optional QK RMS
-normalization and 2-D RoPE. The gradient path still saves both inverse standard deviations when
-needed.
+WebAssembly, and backward use the reference kernels. Packed QKV preparation and 2-D RoPE run in the
+dedicated kernel module below.
 
-Parallel attention and packed preparation take snapshots before launching parallel work so all read
-locks are released before Rayon can steal tasks. For small-work or tiny-query (`N_q <= 4`, such as
-KV-cache decode) contiguous CPU inputs where snapshotting `K` and `V` would dominate memory traffic,
-attention pre-allocates output and scratch before taking non-blocking deduplicated read locks and
-executes strictly serially with zero input copies (declining to the scalar fallback if any input is
+Parallel attention takes snapshots before launching parallel work so all read locks are released
+before Rayon can steal tasks. For small-work or tiny-query (`N_q <= 4`, such as KV-cache decode)
+contiguous CPU inputs where snapshotting `K` and `V` would dominate memory traffic, attention
+pre-allocates output and scratch before taking non-blocking deduplicated read locks and executes
+strictly serially with zero input copies (declining to the scalar fallback if any input is
 concurrently write-locked). The buffers return to the CPU pool on drop.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1`. These
 are i7-14700KF medians in milliseconds from nine alternating pairs on the performance cores.
 The scalar control leaves recording enabled with no trainable inputs, so it builds no tape.
-The packed columns include splitting QKV, normalization, rotation and attention. Both packed paths
-use the same input snapshots. All output
+The packed columns include splitting QKV, normalization, rotation and attention. All output
 bits agreed on every row at both worker counts. The [game benchmark](WORLD.md#cpu-game-rollouts)
 measures how much of this carries through the model.
 
@@ -1126,6 +1123,45 @@ measures how much of this carries through the model.
 | 1 × 4 × 480 × 48 | 19.081 | 1.501 | 21.825 | 2.023 | 3.11× |
 | 1 × 8 × 576 × 64 | 80.581 | 4.391 | 84.277 | 6.532 | 3.76× |
 | 1 × 4 × 1024 × 64 | 131.991 | 7.571 | 134.476 | 7.650 | 4.01× |
+
+### Vectorized 2-D RoPE and packed QKV preparation
+
+CPU `Tensor::rope2d` and `Tensor::qkv_qk_norm_rope2d` (forward and backward) live in
+[`crates/folo-core/src/cpu/rope/`](../crates/folo-core/src/cpu/rope/mod.rs):
+
+- **`rope2d` (forward & inverse):** Non-FMA AVX2 rotation (`a * c - b * s`, `a * s + b * c`, with
+  IEEE sign-bit negation for inverse) preserves 0-ULP bitwise parity with the scalar formula across
+  finite values, signed zeros, and infinities (and propagates NaNs consistently). Common widths
+  (`head_dim ∈ {32, 48, 64}`) hoist each row's Y-axis `cos_h` / `sin_h` vectors into registers
+  across all `gw` columns, and parallel execution splits across `(B · H · gh)` spatial rows above
+  `131,072` elements (scaling even when `B = H = 1`).
+- **`qkv_qk_norm_rope2d` forward:** Traverses packed `[B, N, 3·D]` input in token tiles
+  `(b, n0..n1)` (with 8-head write-stream blocking when `H > 8`) so each token's `3·D` slice is read
+  once and RoPE rows stay L1-resident across each head block instead of streaming `qkv` `H` times.
+  Per-head RMSNorm, optional weight scaling, and 2-D RoPE fuse into a single write
+  (`head_dim ∈ {32, 64}` run register-resident single-load / single-store AVX2+FMA with the exact
+  `f64`-rescaled cold path on overflow/underflow/non-finite inputs). Works identically for both
+  inference and `save_rstd` training passes (bitwise identical between `no_grad` and grad-enabled
+  runs).
+- **`qkv_qk_norm_rope2d` backward:** Replaces the ~25-op composite CPU fallback with a single-pass
+  fused AVX2+FMA kernel computing `dqkv`, `dw_q`, and `dw_k`. Weight gradients accumulate into a
+  fixed `(B, N, H, head_dim)`-only block partition reduced by pairwise binary tree so outputs are
+  bitwise reproducible across every Rayon thread count.
+- **Zero-copy lock safety:** All logical dimension products and byte sizes are checked against
+  `usize` overflow and `isize::MAX` before dispatch. Multi-storage read sets are acquired
+  deadlock-free via non-blocking `try_with_views_dyn` (releasing partial guards and yielding on
+  write contention so concurrent multi-tensor writers such as `scale_many_` cannot AB-BA deadlock).
+  Serial runs pre-allocate any strided or `F16` gather scratch before locking, borrow contiguous
+  `F32` views (or gather/convert strided and `F16` views serially) under one deduplicated read guard
+  without entering Rayon. Parallel runs pack all small weight and RoPE tables into one flat buffer
+  (stack-backed up to 8 KiB) and validate large contiguous `F32` inputs together under one
+  deduplicated guard, release all guards before Rayon, and read large contiguous tensors per task
+  via non-blocking `try_with_views_dyn` verified by `Tensor::storage_write_generation()`; if a
+  concurrent writer intervenes, every operand (including all tables) is re-snapshotted together
+  under one deduplicated guard and executed serially.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench rope` (and with `1`) for paired
+alternating A/B numbers against the scalar and composite baselines.
 
 ## Determinism
 CPU results are bitwise identical from run to run and for every rayon thread count:
