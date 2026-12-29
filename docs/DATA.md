@@ -307,6 +307,11 @@ keeps one, as the YOLO reader drops duplicate label lines.
   `unmap_xyxy` / `unmap_box` (and `ImageMeta::unmap_xyxy` on batches) map predictions back. Alongside full-canvas
   `apply`, `apply_planar_f32`, and `apply_rgb0_u8`, `Letterbox::apply_selected_rows` resizes only requested active
   rows (`0..resized[1]`) bit-exact to `apply` for sparse host consumers such as RGB edge refinement.
+  When both dimensions shrink by exactly 2× or 3× (for example, 1920×1080 to 640×360 before padding),
+  `apply_planar_f32` and `apply_rgb0_u8` on x86-64 with AVX2 average each box directly into the network input.
+  They round to the nearest byte before scaling or packing. Active rows narrower than eight pixels use the
+  general resize path. Run `cargo bench -p folo-data --bench letterbox` to time both layouts on decoded RGB
+  frames with a 640×640 canvas and reused output buffers. Set `RAYON_NUM_THREADS` to fix the thread count.
 - `warp_affine` inverts the matrix and steps through each output row in 16.16 fixed point with 11-bit bilinear
   weights; boxes go through the same matrix by their four corners. When the source row does not change along an
   output row (no rotation or shear, as in the default augmentation), each output row blends its two source rows once

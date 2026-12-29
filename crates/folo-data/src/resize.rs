@@ -13,6 +13,8 @@ use crate::simd::bilinear::{
     hinterp_taps_to_rgb, hinterp_taps_to_rgb0_u32, vblend_rgb_to_rgba32, vshift_rgb_to_rgba32,
 };
 use crate::simd::box_filter::{box_hreduce_u32_to_u8, sum_rows_u8_to_u32};
+#[cfg(target_arch = "x86_64")]
+use crate::simd::box_inference::{Output, try_reduce};
 use crate::simd::planar::{
     rgb_to_planar_f32_div255, rgb_to_planar_f32_scale, rgb_to_planar_u8, rgb_to_rgb0_u32,
 };
@@ -335,6 +337,18 @@ impl<'a> RowResizer<'a> {
         unsafe { hinterp_taps_to_planar_u8(v, plan.x0(), plan.wx(), r, g, b) };
     }
 
+    /// Exact integer reductions need no intermediate row for either inference layout.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn inference_box(&self, y: usize, out: Output<'_>) -> bool {
+        let RowOp::Box(BoxFilter { fx, fy }) = self.op else { return false };
+        if fx != fy || !matches!(fx, 2 | 3) {
+            return false;
+        }
+        let band = self.src.stride() * fy;
+        try_reduce(&self.src.data[y * band..][..band], fx, out)
+    }
+
     /// Writes destination row `y` straight into planar `f32` (`v as f32 * scale`).
     #[inline]
     pub(crate) fn row_planar_f32_scale(
@@ -347,6 +361,10 @@ impl<'a> RowResizer<'a> {
         scratch: &mut RowScratch,
     ) {
         let RowOp::Bilinear(plan) = &self.op else {
+            #[cfg(target_arch = "x86_64")]
+            if self.inference_box(y, Output::Planar(r, g, b, scale)) {
+                return;
+            }
             rgb_to_planar_f32_scale(self.rgb_row(y, scratch), r, g, b, scale);
             return;
         };
@@ -378,6 +396,10 @@ impl<'a> RowResizer<'a> {
     #[inline]
     pub(crate) fn row_rgb0_u32(&self, y: usize, dst: &mut [u32], scratch: &mut RowScratch) {
         let RowOp::Bilinear(plan) = &self.op else {
+            #[cfg(target_arch = "x86_64")]
+            if self.inference_box(y, Output::Rgb0(dst)) {
+                return;
+            }
             rgb_to_rgb0_u32(self.rgb_row(y, scratch), dst);
             return;
         };

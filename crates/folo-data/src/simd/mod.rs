@@ -6,6 +6,8 @@
 
 pub(crate) mod bilinear;
 pub(crate) mod box_filter;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod box_inference;
 pub(crate) mod hsv;
 pub(crate) mod planar;
 #[cfg(test)]
