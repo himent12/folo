@@ -7,7 +7,7 @@ mod common;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_no_grad};
-use folo_gpu::{try_fdr_film_silu, try_fdr_summary};
+use folo_gpu::{GpuContext, try_fdr_edge_sample, try_fdr_film_silu, try_fdr_summary};
 
 fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins: &Tensor, out_dt: DType) -> Tensor {
     let (b, _, h, w) = box_logits.dims4().unwrap();
@@ -146,69 +146,141 @@ fn main() {
     let Some((dev, ctx)) = common::init_with_buffers("fdr_train", 6) else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
     let mut rng = Rng::seed(3390);
+    let only = std::env::var("FOLO_BENCH_ONLY").ok();
 
+    if only.as_deref() != Some("edge") {
+        println!(
+            "\n=== LoopedFdrHead Training Step (folo2-l/x B=64 640p, P3/P4/P5 x 2 loops = 6 calls/step, c_box=64, reg_max=16) ==="
+        );
+        println!(
+            "{:<22} {:<7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>10} {:>10} {:>10}",
+            "op",
+            "mode",
+            "unf_ms",
+            "fus_ms",
+            "speedup",
+            "u_disp",
+            "f_disp",
+            "u_tapeMB",
+            "f_tapeMB",
+            "u_peakMB",
+            "f_peakMB"
+        );
+
+        let configs: &[(usize, usize, DType)] = if has_f16 {
+            &[(64, 640, DType::F16), (64, 800, DType::F16), (64, 640, DType::F32)]
+        } else {
+            &[(64, 640, DType::F32)]
+        };
+
+        for &(b, img, dt) in configs {
+            let mode = if dt == DType::F16 { "F16-AMP" } else { "F32" };
+            let bench = FdrStepBench::new(dev, b, 64, 16, img, dt, &mut rng);
+            bench.run(Op::Combined, false);
+            bench.run(Op::Combined, true);
+            ctx.release_memory().unwrap();
+
+            for (op, name) in
+                [(Op::Summary, "fdr_summary"), (Op::Film, "fdr_film_silu"), (Op::Combined, "combined")]
+            {
+                let measure = |fused| {
+                    common::measure_step(
+                        &ctx,
+                        || bench.forward(op, fused),
+                        |outs| {
+                            if op == Op::Combined {
+                                bench.backward(op, &outs)
+                            } else {
+                                bench.backward(op, outs)
+                            }
+                        },
+                    )
+                };
+                let ((u_tape, u_peak, u_disp), (f_tape, f_peak, f_disp)) = (measure(false), measure(true));
+                let (u_ms, f_ms) =
+                    common::time_pair::<5, 2>(&ctx, 5, 1e3, || bench.run(op, false), || bench.run(op, true));
+                println!(
+                    "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+                    format!("{name} B{b}/{img}"),
+                    mode,
+                    u_ms,
+                    f_ms,
+                    u_ms / f_ms,
+                    u_disp,
+                    f_disp,
+                    u_tape,
+                    f_tape,
+                    u_peak,
+                    f_peak
+                );
+            }
+            drop(bench);
+            ctx.release_memory().unwrap();
+        }
+    }
+
+    bench_fdr_edge_sample(dev, &ctx, has_f16, &mut rng);
+}
+
+fn bench_fdr_edge_sample(dev: Device, ctx: &GpuContext, has_f16: bool, rng: &mut Rng) {
+    println!("\n=== fdr_edge_sample GPU Micro-Benchmark (640p P3 & P3+P4+P5, offset_scale=15.0) ===");
     println!(
-        "\n=== LoopedFdrHead Training Step (folo2-l/x B=64 640p, P3/P4/P5 x 2 loops = 6 calls/step, c_box=64, reg_max=16) ==="
+        "{:<24} {:<5} {:>10} {:>10} {:>10} {:>9}",
+        "case", "dtype", "fwd_us", "bwd_us", "total_us", "disp_fb"
     );
-    println!(
-        "{:<22} {:<7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>10} {:>10} {:>10}",
-        "op",
-        "mode",
-        "unf_ms",
-        "fus_ms",
-        "speedup",
-        "u_disp",
-        "f_disp",
-        "u_tapeMB",
-        "f_tapeMB",
-        "u_peakMB",
-        "f_peakMB"
-    );
-
-    let configs: &[(usize, usize, DType)] = if has_f16 {
-        &[(64, 640, DType::F16), (64, 800, DType::F16), (64, 640, DType::F32)]
-    } else {
-        &[(64, 640, DType::F32)]
-    };
-
-    for &(b, img, dt) in configs {
-        let mode = if dt == DType::F16 { "F16-AMP" } else { "F32" };
-        let bench = FdrStepBench::new(dev, b, 64, 16, img, dt, &mut rng);
-        bench.run(Op::Combined, false);
-        bench.run(Op::Combined, true);
-        ctx.release_memory().unwrap();
-
-        for (op, name) in
-            [(Op::Summary, "fdr_summary"), (Op::Film, "fdr_film_silu"), (Op::Combined, "combined")]
-        {
-            let measure = |fused| {
-                common::measure_step(
-                    &ctx,
-                    || bench.forward(op, fused),
-                    |outs| {
-                        if op == Op::Combined { bench.backward(op, &outs) } else { bench.backward(op, outs) }
-                    },
-                )
+    let dts: &[DType] = if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let cases: &[(&str, usize, usize, &[usize])] = &[
+        ("folo2-n P3 B=1", 1, 8, &[80]),
+        ("folo2-n P3 B=16", 16, 8, &[80]),
+        ("folo2-n P3-P5 B=1", 1, 8, &[80, 40, 20]),
+        ("folo2-n P3-P5 B=16", 16, 8, &[80, 40, 20]),
+        ("folo2-l P3 B=1", 1, 16, &[80]),
+        ("folo2-l P3 B=16", 16, 16, &[80]),
+        ("folo2-l P3-P5 B=1", 1, 16, &[80, 40, 20]),
+        ("folo2-l P3-P5 B=16", 16, 16, &[80, 40, 20]),
+    ];
+    for &dt in dts {
+        for &(label, b, c_e, sizes) in cases {
+            let lvls: Vec<_> = sizes
+                .iter()
+                .map(|&s| {
+                    let feat = common::dev_leaf(dev, &[b, c_e, s, s], 0.0, 0.5, dt, rng);
+                    let off = Tensor::rand_uniform([b, 4, s, s], 0.0, 1.0, rng)
+                        .to_device(dev)
+                        .unwrap()
+                        .detach()
+                        .requires_grad_();
+                    let go = common::dev_randn(dev, &[b, 4 * c_e, s, s], 0.0, 0.5, dt, rng).detach();
+                    (feat, off, go)
+                })
+                .collect();
+            let fwd_infer = || {
+                with_no_grad(|| {
+                    for (feat, off, _) in &lvls {
+                        let _ = try_fdr_edge_sample(feat, off, 15.0).unwrap().unwrap();
+                    }
+                });
             };
-            let ((u_tape, u_peak, u_disp), (f_tape, f_peak, f_disp)) = (measure(false), measure(true));
-            let (u_ms, f_ms) =
-                common::time_pair::<5, 2>(&ctx, 5, 1e3, || bench.run(op, false), || bench.run(op, true));
+            let fwd_bwd = || {
+                for (feat, off, go) in &lvls {
+                    let y = try_fdr_edge_sample(feat, off, 15.0).unwrap().unwrap();
+                    let _ = y.backward_with(go).unwrap();
+                }
+            };
+            let (_, disp_fb) = common::trace_count(ctx, fwd_bwd);
+            let fwd_us = common::time_ctx(ctx, common::FAST, fwd_infer) * 1e6;
+            let total_us = common::time_ctx(ctx, common::FAST, fwd_bwd) * 1e6;
+            let bwd_us = (total_us - fwd_us).max(0.0);
             println!(
-                "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
-                format!("{name} B{b}/{img}"),
-                mode,
-                u_ms,
-                f_ms,
-                u_ms / f_ms,
-                u_disp,
-                f_disp,
-                u_tape,
-                f_tape,
-                u_peak,
-                f_peak
+                "{:<24} {:<5} {:>10.1} {:>10.1} {:>10.1} {:>9}",
+                label,
+                common::dt_label(dt),
+                fwd_us,
+                bwd_us,
+                total_us,
+                disp_fb
             );
         }
-        drop(bench);
         ctx.release_memory().unwrap();
     }
 }
