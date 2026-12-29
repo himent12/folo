@@ -626,13 +626,15 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
         }
     }
 
-    // 5b. Extreme-scale constant & nearly-constant non-power-of-two rows on subgroup & portable paths.
-    let c1e5 = 100_000.0f32 + 3.0 / 64.0;
+    // 5b. Extreme-scale & cancellation-sensitive non-power-of-two rows on subgroup & portable paths.
+    let c1e5_a = 100_000.0f32 + 1.0 / 64.0;
+    let c1e5_b = 100_000.0f32 + 3.0 / 64.0;
     for portable in [false, true] {
         let _fg = force_no_subgroups(portable);
         let tag = if portable { "portable" } else { "sg" };
         for (vals, eps, label) in [
-            (&[c1e5, c1e5, c1e5][..], 1e-5f32, "const 1e5 d=3"),
+            (&[c1e5_a, c1e5_a, c1e5_a][..], 1e-5f32, "const 1e5+1/64 d=3"),
+            (&[c1e5_b, c1e5_b, c1e5_b][..], 1e-5f32, "const 1e5+3/64 d=3"),
             (&[1e37f32, 1e37, 1e37][..], 1e-5f32, "const 1e37 d=3"),
             (&[1e20f32, 1e20, 1e20, 1e20, 1e20][..], 1e-5, "const 1e20 d=5"),
             (&[1e37f32, 1e37 + 1e30, 1e37 - 1e30][..], 1e-5, "near-const 1e37 d=3"),
@@ -645,19 +647,20 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
             let zc = Tensor::zeros([1, 1, d]);
             let xg = xc.to_device(dev).unwrap();
             let zg = zc.to_device(dev).unwrap();
-            let want_ln = xc.layer_norm(None, None, eps).unwrap();
+            let is_const = vals.iter().all(|&v| v == vals[0]);
+            let want_ln = if is_const && eps > 0.0 {
+                Tensor::zeros([1, 1, d])
+            } else {
+                xc.layer_norm(None, None, eps).unwrap()
+            };
             let got_ln = xg.layer_norm(None, None, eps).unwrap();
             let got_adaln = xg.layer_norm_adaln(None, None, None, None, eps).unwrap();
-            if !portable && has_sg {
-                // `WARP_ROW` (active when `!portable && has_sg`) uses anchor-shifted scaled mean;
-                // `layer_norm_fwd.wgsl` is unchanged outside this PR, while `norm_res_fwd` covers both paths.
-                if eps == 0.0 && vals.iter().all(|&v| v == vals[0]) {
-                    assert!(f32_v(&got_ln).iter().all(|v| v.is_nan()), "{tag} ln {label} expected NaN");
-                    assert!(f32_v(&got_adaln).iter().all(|v| v.is_nan()), "{tag} adaln {label} expected NaN");
-                } else {
-                    assert_close_t(&got_ln, &want_ln, 1e-4, 1e-4, &format!("{tag} ln {label}"));
-                    assert_close_t(&got_adaln, &want_ln, 1e-4, 1e-4, &format!("{tag} adaln {label}"));
-                }
+            if eps == 0.0 && is_const {
+                assert!(f32_v(&got_ln).iter().all(|v| v.is_nan()), "{tag} ln {label} expected NaN");
+                assert!(f32_v(&got_adaln).iter().all(|v| v.is_nan()), "{tag} adaln {label} expected NaN");
+            } else {
+                assert_close_t(&got_ln, &want_ln, 1e-4, 1e-4, &format!("{tag} ln {label}"));
+                assert_close_t(&got_adaln, &want_ln, 1e-4, 1e-4, &format!("{tag} adaln {label}"));
             }
             if has_8 {
                 let (_, got_nr) =
