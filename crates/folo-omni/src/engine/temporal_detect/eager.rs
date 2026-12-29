@@ -350,3 +350,58 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_data::Image;
+    use folo_data::world::Action;
+    use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
+    use folo_vision::nms::NmsConfig;
+    use folo_world::{WorldActionConfig, WorldVae, WorldVaeConfig};
+
+    use crate::config::{OmniModelConfig, OmniScale};
+    use crate::engine::cut_guard::SceneCutGuardConfig;
+    use crate::engine::helpers::take_single_frame_normalize_calls;
+    use crate::engine::temporal_detect::TemporalDetectEngine;
+    use crate::model::{FoloOmniModel, LatentOmniModel};
+
+    #[test]
+    fn eager_pixel_perception_normalizes_each_frame_once() {
+        let cfg = OmniModelConfig::new(
+            OmniScale::TinyTest,
+            [64, 32],
+            3,
+            2,
+            WorldActionConfig::Discrete { num_actions: 4 },
+        )
+        .with_latent(4, 4)
+        .with_pixel_perception(true)
+        .with_spd_stem(true);
+        let omni = FoloOmniModel::new(cfg, &mut Rng::seed(11)).unwrap();
+        let vae =
+            WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4), &mut Rng::seed(12))
+                .unwrap();
+        let model = LatentOmniModel::new(omni, vae).unwrap();
+        let mut engine = TemporalDetectEngine::new(model, NmsConfig::default(), DEFAULT_IOU_FUSION_ALPHA)
+            .unwrap()
+            .with_scene_cut_guard(SceneCutGuardConfig::recommended().with_min_shot_len(1))
+            .unwrap();
+        let dark = Image::new(64, 32, [14, 24, 52]);
+        let bright = Image::new(64, 32, [235, 220, 40]);
+
+        let _ = take_single_frame_normalize_calls();
+        engine.reset(&dark, 19).unwrap();
+        assert_eq!(take_single_frame_normalize_calls(), 1, "reset should normalize once");
+
+        engine.detect_next(&dark, Some(&Action::Discrete(1))).unwrap();
+        assert_eq!(take_single_frame_normalize_calls(), 1, "action detect_next should normalize once");
+
+        engine.detect_next(&dark, None).unwrap();
+        assert_eq!(take_single_frame_normalize_calls(), 1, "passive detect_next should normalize once");
+
+        engine.detect_next(&bright, None).unwrap();
+        assert_eq!(engine.scene_cut_count(), 1);
+        assert_eq!(take_single_frame_normalize_calls(), 1, "scene-cut cold start should normalize once");
+    }
+}

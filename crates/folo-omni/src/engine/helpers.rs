@@ -907,6 +907,16 @@ pub(super) fn encode_latent_and_rgb<M: OmniModel + ?Sized>(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static SINGLE_FRAME_NORMALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_single_frame_normalize_calls() -> usize {
+    SINGLE_FRAME_NORMALIZE_CALLS.with(|c| c.replace(0))
+}
+
 /// Validate and normalize a single frame.
 fn normalize_single_frame<M: OmniModel + ?Sized>(
     model: &M,
@@ -922,6 +932,8 @@ fn normalize_single_frame<M: OmniModel + ?Sized>(
         frame.width,
         frame.height
     );
+    #[cfg(test)]
+    SINGLE_FRAME_NORMALIZE_CALLS.with(|c| c.set(c.get() + 1));
     let _ng = no_grad();
     with_autocast(false, || Ok(image_to_neg_one_tensor(frame, device, dtype)?))
 }

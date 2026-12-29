@@ -139,7 +139,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
 
         let model = self.rollout.model();
         let is_pixel_identity = model.codec().is_pixel_identity();
-        let (frame_input, perception_rgb) =
+        let (frame_input, mut perception_rgb) =
             if model.omni_model().config().pixel_perception && !is_pixel_identity {
                 // Keep head validation for ranking options and eager abstention/feedback ordering.
                 if self.nms.iou_rank_blend != 0.0
@@ -485,6 +485,8 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     Ok(out)
                 },
             )?;
+            drop(d_inputs);
+            drop(perception_rgb.take());
 
             if d_outs.is_empty() {
                 return Ok(None);
