@@ -272,9 +272,8 @@ unsafe fn apply_epi_512_raw<
         };
         let transpose =
             _mm512_broadcast_i32x4(_mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
-        let [z0, z1, z2, z3] = ge.zero.map(|z| z as i16);
-        let z01 = _mm512_broadcast_i32x4(_mm_setr_epi16(z0, z0, z0, z0, z1, z1, z1, z1));
-        let z23 = _mm512_broadcast_i32x4(_mm_setr_epi16(z2, z2, z2, z2, z3, z3, z3, z3));
+        let z01 = _mm512_broadcast_i32x4(_mm_loadu_si128(ge.z01.as_ptr() as *const __m128i));
+        let z23 = _mm512_broadcast_i32x4(_mm_loadu_si128(ge.z23.as_ptr() as *const __m128i));
         let (lo, hi, mask_ff) = (_mm512_set1_ps(-512.0), _mm512_set1_ps(512.0), _mm512_set1_epi32(0xFF));
         for k in 0..ZVECS {
             let off = 16 * k;

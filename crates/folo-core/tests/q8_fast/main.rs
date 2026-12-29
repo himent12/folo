@@ -97,7 +97,13 @@ fn fast_silu_accuracy_and_extremes() {
         assert!(err <= 2e-6, "silu_q8({x}): rel {err:e}");
     }
     assert!(max_rel <= bound, "max_rel {max_rel:e} > {bound:e}");
-    for x in [f32::from_bits(0x3fc8_331e), 0.5 / std::f32::consts::LOG2_E, -0.5 / std::f32::consts::LOG2_E] {
+    for x in [
+        f32::from_bits(0x3fc8_331e),
+        f32::from_bits(0x3fc3_2f0d),
+        f32::from_bits(0x3f9b_cf35),
+        0.5 / std::f32::consts::LOG2_E,
+        -0.5 / std::f32::consts::LOG2_E,
+    ] {
         let want = x as f64 / (1.0 + (-(x as f64)).exp());
         assert!((silu_q8(x) as f64 - want).abs() / want.abs().max(1.0) <= bound);
     }

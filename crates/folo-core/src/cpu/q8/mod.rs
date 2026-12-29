@@ -21,8 +21,9 @@
 //!   (24-ZMM) / `4 × 48` / hybrid `4 × 24` microkernels, 64-byte-aligned L1 B-panel packing, bit-exact 16-lane
 //!   SiLU, and fused tile-block / `3×3` row-strip drivers (`avx512f + avx512bw + avx512vl + avx512vnni`).
 //! - `rows.rs`: input row-pointer preparation and row-band parallelised padded phase copies (`image_rows`).
-//! - `stem.rs`: direct `u8` RGB0-to-C4 stem ([`QStem`], [`stem_u8`], [`pack_f32_to_rgb0_u8`]) and fused
-//!   `SPD(2×2)` + `1×1` stem ([`stem_spd12_u8`], [`pack_f32_to_spd12_c4`]).
+//! - `stem/` (`mod.rs`, `tests.rs`): direct `u8` RGB0-to-C4 stem ([`QStem`], [`stem_u8`], [`pack_f32_to_rgb0_u8`])
+//!   and fused `SPD(2×2)` + `1×1` stems ([`stem_spd12_u8`], [`stem_spd12_f32`], [`stem_spd12_f32_tensor`],
+//!   [`pack_f32_to_spd12_c4`]).
 //! - `conv.rs`: packed weights ([`QConv`]) and the conv drivers ([`conv`], [`conv_per_channel`]).
 //! - this file: grids, C4 views, AVX2-vectorised packing from and to `f32`, max pools and upsamples on codes.
 //! - `tests.rs`: everything against a scalar integer reference (VNNI/AVX2/AVX-512/portable kernels, epilogues, tails).
@@ -58,7 +59,8 @@ pub use silu::silu_q8;
 #[doc(hidden)]
 pub use stem::pack_rgb0_to_spd12_c4;
 pub use stem::{
-    PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, pack_f32_to_spd12_c4, stem_spd12_f32, stem_spd12_u8, stem_u8,
+    PIXEL_SCALE, QStem, pack_f32_to_rgb0_u8, pack_f32_to_spd12_c4, stem_spd12_f32, stem_spd12_f32_tensor,
+    stem_spd12_u8, stem_u8,
 };
 
 /// Monomorphize an 8-way `(SILU, HAS_RES, OUT_U8)` dispatch onto a const-generic function.

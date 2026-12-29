@@ -266,6 +266,16 @@ pub enum QOut<'a> {
     },
 }
 
+impl QOut<'_> {
+    pub(super) fn reborrow(&mut self) -> QOut<'_> {
+        match self {
+            QOut::U8 { data, grid } => QOut::U8 { data, grid: *grid },
+            QOut::U8PerChannel { data, grids } => QOut::U8PerChannel { data, grids },
+            QOut::F32 { data } => QOut::F32 { data },
+        }
+    }
+}
+
 /// An output pointer shared by tasks that write disjoint elements.
 pub(super) struct OutPtr<T>(pub(super) *mut T);
 impl<T> Clone for OutPtr<T> {

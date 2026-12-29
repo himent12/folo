@@ -247,6 +247,24 @@ fn stem_v2_fused_spd12_matches_pack_plus_conv_and_invalidates_on_mutation() {
     assert_eq!(got_f32, ref_u8[..n * (o / 4) * oh * ow], "fused SPD12 stem must match pack + conv bit-exact");
     q8::recycle(ref_u8);
 
+    // Non-contiguous (transposed) F32 input matches the contiguous path bit-for-bit.
+    let x_strided = x_f32.transpose(2, 3).unwrap().contiguous().unwrap().transpose(2, 3).unwrap();
+    assert!(x_strided.layout().contiguous_range().is_none());
+    {
+        let mut exec = test_exec(&plan, &pool);
+        let act = exec.stem_v2_impl("stem", &stem, &x_strided).unwrap();
+        match act.repr {
+            QActRepr::U8(u) => {
+                assert_eq!(pool.borrow().slice(u.buf.slot())[..n * (o / 4) * oh * ow], got_f32);
+            }
+            QActRepr::F32(_) => panic!("expected U8 output for non-contiguous F32 stem input"),
+        }
+    }
+
+    // Non-F32 error path releases `ScratchPool` borrows cleanly before returning the pooled output buffer.
+    let x_f16 = x_f32.to_dtype(folo_core::DType::F16).unwrap();
+    assert!(test_exec(&plan, &pool).stem_v2_impl("stem", &stem, &x_f16).is_err());
+
     // Step-cache invalidation on in-place weight and bias mutation.
     stem.conv.conv.weight.copy_from(&Tensor::full([o, 12, 1, 1], 0.0)).unwrap();
     let after_w = run_stem(None);
@@ -257,6 +275,38 @@ fn stem_v2_fused_spd12_matches_pack_plus_conv_and_invalidates_on_mutation() {
         let after_b = run_stem(None);
         assert_ne!(after_b, after_w, "bias mutation must invalidate cached SPD12 stem");
         assert_eq!(after_b, run_stem(Some(&x_rgb0)));
+    }
+
+    // Queued sibling writer in a 2-worker FIFO Rayon pool must never deadlock `stem_v2_impl`.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bf_pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let x_race = Tensor::full([1, 3, 16, 16], 0.25);
+        let barrier = std::sync::Barrier::new(2);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        bf_pool.scope(|s| {
+            s.spawn(|_| {
+                barrier.wait();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+            });
+            s.spawn(|_| {
+                barrier.wait();
+                rayon::scope_fifo(|sf| {
+                    sf.spawn_fifo(|_| {
+                        let local_pool = Rc::new(RefCell::new(ScratchPool::default()));
+                        let mut exec = test_exec(&plan, &local_pool);
+                        let act = exec.stem_v2_impl("stem", &stem, &x_race).unwrap();
+                        assert_eq!(act.dims(), [1, o, 8, 8]);
+                    });
+                    sf.spawn_fifo(|_| {
+                        x_race.fill_assign(0.75).unwrap();
+                    });
+                });
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+        });
     }
 
     // Non-1x1 SPD stem must fall back cleanly to the unpacked path without panicking.

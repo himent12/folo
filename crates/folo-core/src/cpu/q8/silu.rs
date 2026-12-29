@@ -9,8 +9,8 @@
 //!    independent vector groups (`silu_q8_avx2_x2`, `silu_q8_avx2_x3`, `silu_q8_avx512_x2`) with a fused
 //!    `d = fmadd(p, 2^n, 1.0)` denominator (`2^0 = 1`).
 //! 3. Exact IEEE-754 hardware division `x_c / d` (`vdivps` / `f32x4_div`), eliminating the 6-op software
-//!    Householder-6 reciprocal and overlapping cleanly with the Horner FMAs, achieving `< 1.3e-7` hybrid error
-//!    (`|err| / max(1, |ref|)`) on both native FMA and Wasm non-FMA targets.
+//!    Householder-6 reciprocal and overlapping cleanly with the Horner FMAs, achieving `< 2.5e-7` hybrid error
+//!    (`|err| / max(1, |ref|)`) on native FMA targets (`< 3e-7` on Wasm non-FMA, tested in `tests/q8_fast/`).
 //!
 //! On each target, the scalar and SIMD paths (`AVX2`/`AVX-512` FMA on `x86_64`, non-FMA `wasm32` SIMD128 on Wasm)
 //! execute the exact same IEEE-754 operations in the same order, producing bit-identical results on all non-NaN inputs
@@ -57,8 +57,8 @@ pub(super) fn fmadd(a: f32, b: f32, c: f32) -> f32 {
 }
 
 /// The epilogue's SiLU, `x / (1 + e^{−x})`, bit-exact within native FMA targets (scalar == AVX2/AVX-512) and
-/// within Wasm non-FMA targets (scalar == Wasm SIMD128) on all non-NaN inputs (`|err| / max(1, |ref|) < 1.3e-7`
-/// over `[-86, 86]`, finite at extremes, `silu_q8(0.0) == 0.0`, `silu_q8(-0.0) == -0.0`,
+/// within Wasm non-FMA targets (scalar == Wasm SIMD128) on all non-NaN inputs (`|err| / max(1, |ref|) < 2.5e-7`
+/// native / `< 3e-7` Wasm over `[-86, 86]`, finite at extremes, `silu_q8(0.0) == 0.0`, `silu_q8(-0.0) == -0.0`,
 /// `silu_q8(+∞) == +∞`, NaN stays NaN).
 #[inline]
 pub fn silu_q8(x: f32) -> f32 {

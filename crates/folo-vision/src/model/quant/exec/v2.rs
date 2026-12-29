@@ -190,9 +190,7 @@ impl<'a> Int8<'a> {
                     if let Some((rgb0, _)) = self.rgb0_input {
                         q8::stem_spd12_u8(rgb0, n, h, w, qc, QOut::U8PerChannel { data, grids });
                     } else {
-                        x.with_f32_slice(|v| {
-                            q8::stem_spd12_f32(v, n, h, w, qc, QOut::U8PerChannel { data, grids });
-                        })?;
+                        q8::stem_spd12_f32_tensor(x, qc, QOut::U8PerChannel { data, grids })?;
                     }
                     Ok([n, o, oh, ow])
                 });
