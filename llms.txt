@@ -8,7 +8,7 @@
 > world rollouts (wasm + WebGPU). Status: v0.1, early. Download COCO detectors with `folo weights pull folo-n` or
 > `folo weights pull folo-s`. Each file supports `predict --model` and `train --weights`. `train --model`
 > selects an architecture for training from scratch. Build from source
-> (README, Install); prebuilt Windows and Linux installers apply once a tagged binary release is published.
+> using the README quickstart. Prebuilt Windows and Linux installers apply once a tagged binary release is published.
 
 Fastest path for an agent:
 - **MCP:** `folo mcp` (stdio; `--data-dir DIR`, default `~/.folo`). It has 57 tools: folo_info, list_datasets, get_dataset,
@@ -34,10 +34,9 @@ Fastest path for an agent:
 - **From a checkout:** `cargo folo ...` (an alias for `cargo run --release -p folo-cli -- ...`).
 
 ## Start here
-- [README](README.md): what FOLO is (Forecast Outcomes, Look Once), speed and accuracy charts against Ultralytics
-  yolo26n, interactive flow world models (`folo-world`), quickstart for detection and world models, Studio and Desktop,
-  agent setup (Claude Code / Codex / Antigravity; JSON configs in docs/MCP.md), architecture at a glance, where each
-  folder is, and project status
+- [README](README.md) introduces FOLO, runs a detector on the bundled dashcam image and compares Nano and Small.
+- [Docs home](docs/HOME.md) covers detector benchmarks, world models, FOLO-Omni forecasts, building with Studio,
+  training, agent setup and project status.
 - [Docs index](docs/README.md): every doc in docs/, grouped by task (use FOLO, drive it from an agent, the apps, the
   internals, measuring, contributing), and a reading order for a new contributor
 - [Quickstart](docs/QUICKSTART.md): the longer walkthrough. It covers building, synthetic data, training on your

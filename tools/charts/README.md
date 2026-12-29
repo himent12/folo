@@ -1,6 +1,6 @@
 # Benchmark charts
 
-The [project README](../../README.md) and the guides for [detectors](../../docs/BENCHMARKS.md),
+The [docs home page](../../docs/HOME.md) and the guides for [detectors](../../docs/BENCHMARKS.md),
 [FOLO-Omni](../../docs/OMNI.md#verified-rtx-4080-super-benchmarks) and
 [world models](../../docs/WORLD.md#december-2026-rollout-measurements) use these standalone SVGs.
 Each figure has a wide and a phone layout in both light and dark themes.
@@ -37,7 +37,8 @@ Run `node --test tools/charts/leaderboard.test.mjs` to check both input formats.
    figure data, related prose and image descriptions together. For the four detectors, use
    [the packed FOLO results](../../bench/baselines/results-blackwell.json) and the
    [YOLO26 head evaluations](../../bench/baselines/results-yolo26-coco.json).
-   Pair each score with the timing for the same box selection method. The keys are
+   Update the detector tables in the [project README](../../README.md#choose-a-detector) and
+   [docs home page](../../docs/HOME.md#object-detection). Pair each score with the timing for the same box selection method. The keys are
    `rank` and `edges` for FOLO, `e2e` and `nms` for YOLO26.
 2. For new [predictor timings](../../bench/baselines/README.md#matched-prediction-latency),
    update the raw result file and regenerate the latency table. The chart reads the

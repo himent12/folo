@@ -5,8 +5,8 @@ the **CLI with `--json`** (docs/CLI.md). Tool calls are written `→ tool { argu
 of the result after `←`; every result also has a one-line text summary. Errors are `isError` results whose text is
 `{ "code", "message", "hint" }` (MCP) or the last stdout line `{"error":{...}}` plus a non-zero exit code (CLI).
 
-Setup: `folo mcp` ([README, "Use FOLO from an agent"](../README.md#use-folo-from-an-agent)). That is the real engine:
-training, `val`, `predict` and `export` run in the `folo mcp` process, and runs persist under `~/.folo/runs/` (the
+Follow the [client setup guide](MCP.md#client-setup) to register `folo mcp`. It uses the real engine.
+Training, `val`, `predict` and `export` run in the `folo mcp` process, and runs persist under `~/.folo/runs/` (the
 data dir; `--data-dir` picks another). Add `--device cpu` to keep inference off the GPU, `--mock` to try the tools on
 simulated data, or `--server http://127.0.0.1:7878` to share runs with FOLO Studio. The examples use a dataset at
 `/data/cats` and images under `/data/photos`; tool arguments take absolute paths or paths relative to the data dir

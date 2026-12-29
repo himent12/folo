@@ -1,6 +1,6 @@
-// The landing page, built from README.md sections found by heading.
+// The landing page, built from Markdown sections found by heading.
 import type { MarkdownIt, Token } from 'markdown-it';
-import { NAV, REPO_URL, slugFor } from './config.ts';
+import { LANDING_SRC, NAV, REPO_URL, slugFor } from './config.ts';
 import { ICONS } from './layout.ts';
 import { relUrl } from './links.ts';
 import { attr, escapeHtml, inlineText, sections as extractSections, type ParsedPage, type Section as SearchSection } from './markdown.ts';
@@ -46,7 +46,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   const { intro, sections } = splitSections(page.tokens, 'h2');
   const need = (title: string) => {
     const s = sections.find((x) => x.title === title);
-    if (!s) throw new Error(`README.md: the landing page needs a "## ${title}" section`);
+    if (!s) throw new Error(`${LANDING_SRC}: the landing page needs a "## ${title}" section`);
     return s;
   };
   const anchors = new Set<string>();
@@ -63,7 +63,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   const [lead, example, preview] = introBlocks.filter((b) => isType(b, 'paragraph_open'));
   const heroShot = imageOf(preview ?? []);
   if (!lead || !example || imageOf(example) || !heroShot) {
-    throw new Error('README.md: the landing page needs an opening paragraph, an example and its image');
+    throw new Error(`${LANDING_SRC}: the landing page needs an opening paragraph, an example and its image`);
   }
   const plain = inlineText(lead[1]).trim();
   const features = introBlocks.find((b) => isType(b, 'bullet_list_open')), status = introBlocks.find((b) => isType(b, 'blockquote_open'));
@@ -81,7 +81,7 @@ export function renderLanding(md: MarkdownIt, page: ParsedPage, slug: string): L
   const app = (s: Section, name: string, href: string) => {
     const bs = blocks(s.tokens), shot = bs.map(imageOf).find(Boolean);
     const at = bs.findIndex((b) => isType(b, 'paragraph_open') && !imageOf(b));
-    if (!shot || at < 0) throw new Error(`README.md: "## ${s.title}" needs a screenshot and a paragraph`);
+    if (!shot || at < 0) throw new Error(`${LANDING_SRC}: "## ${s.title}" needs a screenshot and a paragraph`);
     const para = [...bs[at], ...(/:\s*$/.test(inlineText(bs[at][1])) && bs[at + 1] && isType(bs[at + 1], 'bullet_list_open') ? bs[at + 1] : [])];
     anchors.add(s.id);
     appSections.push({ id: s.id, title: s.title, text: plainText(para) });

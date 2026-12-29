@@ -30,7 +30,7 @@ build from source above. On Linux:
 `curl -fsSL https://github.com/himent12/folo/releases/latest/download/install.sh | sh`. In PowerShell on Windows:
 `irm https://github.com/himent12/folo/releases/latest/download/install.ps1 | iex`. For FOLO Desktop too, download
 `install.ps1` and run `powershell -ExecutionPolicy Bypass -File install.ps1 -Desktop`. The commands below then work
-as plain `folo`. See the README's [Install](../README.md#install) and [RELEASE.md](RELEASE.md).
+as plain `folo`. See [how to build with Studio](HOME.md#install) and [RELEASE.md](RELEASE.md).
 
 ## 2. A first model on synthetic data
 

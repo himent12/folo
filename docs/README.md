@@ -1,8 +1,8 @@
 # FOLO documentation
 
 Every file in `docs/`, grouped by what you want to do, with the question each one answers. The same pages, with
-search, are the [docs website](../site/README.md). The repository's front page is the [README](../README.md); the
-code's own map is [crates/README.md](../crates/README.md) and the README in each crate.
+search, are the [docs website](../site/README.md). The [README](../README.md) covers your first prediction.
+The [docs home page](HOME.md) has the benchmark charts, walkthroughs and app screenshots.
 
 ## Use FOLO
 
@@ -96,7 +96,7 @@ behind the benchmark numbers, negative results included. They are not needed to 
 
 ## A reading order for a new contributor
 
-1. The [README](../README.md): what FOLO is, its architecture at a glance and where each folder is.
+1. Start with the [README](../README.md) to try FOLO and choose a detector.
 2. [CONTRIBUTING](../CONTRIBUTING.md), then [AGENTS](../AGENTS.md): the build, the checks and the rules.
 3. [ARCHITECTURE](ARCHITECTURE.md): the map, the flows and the "Where do I change ...?" table.
 4. [crates/README.md](../crates/README.md), then the README of the crate or folder you will change.

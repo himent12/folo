@@ -204,6 +204,14 @@ try {
     assert.equal(await chart.locator('tbody tr').count(), 4);
     assert.ok(await chart.evaluate((el) => el.getBoundingClientRect().width >= 280 && el.scrollWidth <= el.clientWidth + 1));
     assert.equal(await chart.locator('[download]').evaluate((l: HTMLAnchorElement) => l.href), site + 'folo-detectors.html');
+
+    await page.locator('.doc-groups a[href="overview/"]').click();
+    await page.waitForURL(site + 'overview/');
+    const overview = page.locator('article .prose');
+    assert.equal(await overview.locator('img[src*="logo-wordmark"]').count(), 0);
+    assert.equal(await overview.locator('table tbody tr').count(), 2);
+    assert.ok(await overview.locator('a[href="https://getfolo.net/#detector"]').isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Overview overflows at ' + width);
     await page.close();
   }
 

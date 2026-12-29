@@ -456,6 +456,6 @@ A map for newcomers to the code, and two moves that make the code match it.
 ### Known issues
 - No macOS build yet: `install.sh` stops on macOS. Build from source there.
 - COCO accuracy is behind the incumbent's published models, which had more data and longer schedules
-  ([README, Accuracy](README.md#accuracy)); a comparison at an equal COCO budget has not been run.
+  ([Accuracy](docs/HOME.md#accuracy)); a comparison at an equal COCO budget has not been run.
 - `folo bench` exists but answers `not_implemented` in this release (it runs vision benchmarks since; see
   Unreleased); the speed numbers come from `cargo bench` ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
