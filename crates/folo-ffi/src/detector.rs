@@ -408,14 +408,26 @@ fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
     if folo_data::guard::installed() {
         return Ok(None);
     }
-    let Some(file) = open_regular(path)? else { return Ok(None) };
-    // If staging would exhaust memory, drain earlier decodes before using the serial reader.
+    let Some(mut file) = open_regular(path)? else { return Ok(None) };
+    // The caller bounded len. Read into a fixed slice with one extra byte to detect growth
+    // without reallocating. Retry changed files in order after draining earlier decodes.
+    let len = len as usize;
     let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(len as usize + 1).is_err() {
+    if bytes.try_reserve_exact(len + 1).is_err() {
         return Ok(None);
     }
-    file.take(MAX_ENCODED + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= MAX_ENCODED).then_some(bytes))
+    bytes.resize(len + 1, 0);
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    bytes.truncate(filled);
+    Ok((filled == len).then_some(bytes))
 }
 
 fn decode_files(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
@@ -509,6 +521,10 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     assert!(read_candidate(&padded).unwrap().is_none());
     // Force a capacity error without actually exhausting memory.
     assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
+    // Stale lengths simulate growth and truncation between metadata and read without a race.
+    let len = small.metadata().unwrap().len();
+    assert!(read_regular(&small, len - 1).unwrap().is_none());
+    assert!(read_regular(&small, len + 1).unwrap().is_none());
     assert!(small_image(&std::fs::read(&small).unwrap()));
     assert!(!small_image(&std::fs::read(&large).unwrap()));
     let decoded = decode_on_two_workers(&[&small, &large, &padded]).unwrap();
