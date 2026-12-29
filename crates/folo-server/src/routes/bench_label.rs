@@ -143,7 +143,7 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
         match field.name() {
             Some("image") => {
                 let name = field.file_name().unwrap_or("image").to_string();
-                let bytes = field.bytes().await.map_err(|e| Error::multipart("image", e))?.to_vec();
+                let bytes = field.bytes().await.map_err(|e| Error::multipart("image", e))?.into();
                 uploads.push(crate::label::Upload { name, bytes, boxes: None, provenance: None });
             }
             Some("meta") => {

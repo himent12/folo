@@ -427,6 +427,21 @@ pub fn multipart(
     req_h("POST", uri, &[(header::CONTENT_TYPE, &format!("multipart/form-data; boundary={b}"))], body)
 }
 
+/// Yield between fragments so the multipart parser can't drain the body in one poll.
+pub async fn fragmented(req: Request<Body>) -> Request<Body> {
+    let (parts, body) = req.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let stream = futures_util::stream::unfold(bytes, |mut bytes| async move {
+        if bytes.is_empty() {
+            return None;
+        }
+        tokio::task::yield_now().await;
+        let chunk = bytes.split_to(bytes.len().min(37));
+        Some((Ok::<_, std::convert::Infallible>(chunk), bytes))
+    });
+    Request::from_parts(parts, Body::from_stream(stream))
+}
+
 pub struct SseStream {
     pub body: Body,
     buf: String,
