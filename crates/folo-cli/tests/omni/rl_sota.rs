@@ -3,11 +3,9 @@
 //! `plan --policy` (TD-MPC2 Policy-Guided MPC), `train` SOTA flags (`--sota`, `--best-metric`,
 //! `--freeze-encoder-epochs`, `--aux-vision`, `--vae` latent training & resume), and `detect --no-anticipate`.
 
-mod common;
-
-use common::{
-    Cli, OmniOptions, assert_match, events_of, first_event, save_tiny_omni, save_tiny_policy, save_tiny_vae,
-    tiny_omni, varr, vu, write_rgb,
+use crate::common::{
+    self, Cli, OmniOptions, assert_match, events_of, first_event, save_tiny_omni, save_tiny_policy,
+    save_tiny_vae, tiny_omni, varr, vu, write_rgb,
 };
 use folo_data::ImageFormat;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};

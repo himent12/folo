@@ -1,9 +1,7 @@
 //! Integration tests for `folo dataset merge`, `folo dataset filter`, `folo dataset export`,
 //! and `folo dataset check --perceptual` (64-bit `dHash` near-duplicate and cross-split leakage detection).
 
-mod common;
-
-use common::{Cli, assert_match, folo, folo_cmd, run_cmd_json, s, varr, vs, vu, write_files};
+use crate::common::{Cli, assert_match, folo, folo_cmd, run_cmd_json, s, varr, vs, vu, write_files};
 use serde_json::{Value, json};
 
 fn textured_image(seed: u8) -> image::RgbImage {

@@ -3,9 +3,7 @@
 //! low-coverage transfer warnings, `rl-train --sota` (GeoSpatial + SimNorm + Q-critic),
 //! `plan --fast-future-*`, and `detect --no-reward-done`.
 
-mod common;
-
-use common::{
+use crate::common::{
     Cli, OmniOptions, assert_match, assert_near, events_of, first_event, save_tiny_model, save_tiny_omni, vf,
     write_rgb,
 };
