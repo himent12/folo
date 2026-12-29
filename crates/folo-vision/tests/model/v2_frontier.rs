@@ -19,7 +19,7 @@ use folo_vision::export::onnx::{DynamicAxes, OnnxOptions};
 use folo_vision::model::blocks::{Fuse, Init};
 use folo_vision::model::quant;
 use folo_vision::model::v2::{
-    DEFAULT_AREA_ATTN_AREAS, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, HyperContext, ScalingV2,
+    DEFAULT_AREA_ATTN_AREAS, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, HyperContext, LoopedFdrHead, ScalingV2,
 };
 use folo_vision::train::{AutoBatchRequest, estimate_training_footprint};
 use folo_vision::{Detector, TrainConfig, TrainOptions, Trainer};
@@ -656,7 +656,7 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
         .validate()
         .is_err()
     );
-    for (scale, want_delta) in [("n", 1_280usize), ("s", 1_280), ("l", 5_120)] {
+    for (scale, want_delta) in [("n", 1_280usize), ("s", 1_280)] {
         let mut without = v2_model(v2_cfg(scale, 80).with_fdr_loops(1), Some(81));
         let mut with = v2_model(v2_cfg(scale, 80).with_fdr_loops(1).with_fdr_edge_sample(true), Some(81));
         without.fuse().unwrap();
@@ -664,6 +664,49 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
         assert_eq!(with.num_parameters() - without.num_parameters(), want_delta, "scale={scale}");
         let gflop_delta = v2_fused_gflops(&with, 640) - v2_fused_gflops(&without, 640);
         assert!(gflop_delta < 0.1, "scale={scale} edge_sample GFLOPs delta {gflop_delta:.4} >= 0.1");
+    }
+    // Check medium & large param budgets via LoopedFdrHead + estimate_training_footprint (fast on CPU CI).
+    for (scale, want_delta) in [("m", 2_880usize), ("l", 5_120)] {
+        let sc = ScalingV2::of(&v2_cfg(scale, 80));
+        let h_off = LoopedFdrHead::new_with_options(
+            sc.c_box,
+            sc.c_cls,
+            16,
+            80,
+            1,
+            false,
+            false,
+            false,
+            &mut Init::new(&mut CoreRng::seed(81)),
+        )
+        .unwrap();
+        let h_on = LoopedFdrHead::new_with_options(
+            sc.c_box,
+            sc.c_cls,
+            16,
+            80,
+            1,
+            false,
+            false,
+            true,
+            &mut Init::new(&mut CoreRng::seed(81)),
+        )
+        .unwrap();
+        assert_eq!(h_on.num_parameters() - h_off.num_parameters(), want_delta, "head scale={scale}");
+        let fp = |edge: bool| {
+            let mc =
+                v2_cfg(scale, 80).with_fdr_loops(1).with_fdr_edge_sample(edge).to_model_config().unwrap();
+            let tc = TrainConfig {
+                v2_fdr_loops: Some(1),
+                v2_fdr_edge_sample: Some(edge),
+                ..TrainConfig::for_arch(format!("folo2-{scale}"))
+            };
+            let req = AutoBatchRequest::from_train_config(&tc, 80, 16, None, None, None)
+                .unwrap()
+                .with_model_config(mc);
+            estimate_training_footprint(&req).unwrap()
+        };
+        assert_eq!(fp(true).model_params - fp(false).model_params, want_delta, "footprint scale={scale}");
     }
     let edge_cfg = frontier_cfg("n", 80, 1).with_iou_head(true).with_fdr_edge_sample(true);
     let edge_mc = edge_cfg.to_model_config().unwrap();
@@ -678,10 +721,18 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
     let req = AutoBatchRequest::from_train_config(&tcfg_rt, 80, 16, None, None, None)
         .unwrap()
         .with_model_config(edge_mc);
-    assert_eq!(
-        estimate_training_footprint(&req).unwrap().model_params,
-        v2_model(edge_cfg, Some(82)).num_parameters()
-    );
+    let edge_model = v2_model(edge_cfg, Some(82));
+    assert_eq!(estimate_training_footprint(&req).unwrap().model_params, edge_model.num_parameters());
+    let sg = folo_nn::optim::StandardGroups::from_module(&edge_model);
+    for want in ["head.fdr.edge_in.weight", "head.fdr.edge_proj.weight"] {
+        assert!(
+            sg.decay.iter().any(|(n, _)| n == want)
+                && sg.bn.iter().all(|(n, _)| n != want)
+                && sg.bias.iter().all(|(n, _)| n != want)
+                && !sg.depthwise.contains(want),
+            "StandardGroups mismatch for {want}"
+        );
+    }
 
     // 2. Legacy checkpoint -> transfer into fdr_edge_sample=true preserves step-0 output identically.
     let legacy = v2_model(v2_cfg("n", 4).with_fdr_loops(1).with_fdr_cls_ctx(true), Some(83));
@@ -783,6 +834,15 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
     }
 
     // 5. ONNX opset-17 export (static, DynamicAxes::ALL, F16, O2o, + onnxruntime parity when available).
+    assert!(
+        f32s(&m.head.fdr.as_ref().unwrap().edge_proj.as_ref().unwrap().weight).iter().any(|v| v.abs() > 0.1),
+        "expected active nonzero edge_proj weights"
+    );
+    let f16_path = dir.path().join("edge_fused_f16.folo");
+    m.export(&f16_path, FloatDType::F16).unwrap();
+    let m_f16_cpu =
+        FoloV2Model::from_file_for_inference(&ModelFile::open(&f16_path).unwrap(), Device::Cpu, DType::F32)
+            .unwrap();
     m.set_head_mode(HeadMode::O2m).unwrap();
     let (raw64, f16_64, dec64) = (
         OnnxOptions::new(64),
@@ -796,13 +856,22 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
         (m.to_onnx_with_axes(&dec64, DynamicAxes::ALL).unwrap(), m.to_onnx(&f16_64).unwrap());
     m.set_head_mode(HeadMode::O2o).unwrap();
     let e_o2o = m.to_onnx(&raw64).unwrap();
+
+    // 6. GPU forward/backward parity, native F16 parity, ForwardPlans replay, lazy parity, and AMP.
+    let _glk = gpu_lock();
+    let gpu_ready = folo_gpu::GpuContext::shared()
+        .ok()
+        .filter(|ctx| ctx.summary().device_type != "Cpu")
+        .and_then(|ctx| folo_gpu::init().ok().map(|dev| (ctx, dev)));
+
     if let Some(py) = onnx_python() {
+        let x95 = rand_img_tensor(1, 64, 64, 95);
         let mut cases = Vec::new();
         for (name, mode, exp, opts, xs) in [
-            ("edge_o2m_raw", HeadMode::O2m, &e_raw, &raw64, vec![rand_img_tensor(1, 64, 64, 95)]),
-            ("edge_o2m_f16", HeadMode::O2m, &e_f16, &f16_64, vec![rand_img_tensor(1, 64, 64, 95)]),
+            ("edge_o2m_raw", HeadMode::O2m, &e_raw, &raw64, vec![x95.clone()]),
+            ("edge_o2m_f16", HeadMode::O2m, &e_f16, &f16_64, vec![x95.clone()]),
             ("edge_o2m_dyn", HeadMode::O2m, &e_dyn, &dec64, vec![rand_img_tensor(2, 64, 96, 96)]),
-            ("edge_o2o_raw", HeadMode::O2o, &e_o2o, &raw64, vec![rand_img_tensor(1, 64, 64, 95)]),
+            ("edge_o2o_raw", HeadMode::O2o, &e_o2o, &raw64, vec![x95.clone()]),
         ] {
             crate::onnx::push_case(&mut cases, &dir, name, exp, opts, &xs, |i, inp| {
                 let _g = no_grad();
@@ -818,15 +887,40 @@ fn fdr_edge_sample_end_to_end_io_train_lazy_gpu_and_onnx() {
                 cases.last_mut().unwrap()["tolerance"] = serde_json::json!(2e-2);
             }
         }
+        // Native F16 (GPU when shader_f16, else F16-quantized CPU weights) vs ONNX F16 with active edge_proj.
+        let m_f16_gpu = gpu_ready.as_ref().filter(|(ctx, _)| ctx.caps().shader_f16).map(|&(_, dev)| {
+            (
+                dev,
+                FoloV2Model::from_file_for_inference(&ModelFile::open(&f16_path).unwrap(), dev, DType::F16)
+                    .unwrap(),
+            )
+        });
+        crate::onnx::push_case(&mut cases, &dir, "edge_o2m_f16_native", &e_f16, &f16_64, &[x95], |i, inp| {
+            let _g = no_grad();
+            let out = if let Some((dev, ref mg16)) = m_f16_gpu {
+                let o = mg16
+                    .forward_head(&inp.to_device(dev).unwrap().to_dtype(DType::F16).unwrap(), HeadMode::O2m)
+                    .unwrap();
+                assert_eq!(o.box_raw.dtype(), DType::F16);
+                let host = |t: Tensor| t.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap();
+                folo_vision::model::v2::HeadOutputV2 {
+                    box_raw: host(o.box_raw),
+                    cls_raw: host(o.cls_raw),
+                    iou_raw: o.iou_raw.map(host),
+                    ..o
+                }
+            } else {
+                let r = inp.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap();
+                m_f16_cpu.forward_head(&r, HeadMode::O2m).unwrap()
+            };
+            crate::onnx::ref_v2(&out, false, f16_64.max_det, &dir, &format!("edge_o2m_f16_native-{i}"))
+        });
+        cases.last_mut().unwrap()["tolerance"] = serde_json::json!(1e-2);
+        cases.last_mut().unwrap()["mean_tolerance"] = serde_json::json!(2e-3);
         crate::onnx::run_onnx_check(&py, &dir, cases);
     }
 
-    // 6. GPU forward/backward parity, ForwardPlans replay, lazy candidate-first parity, and AMP.
-    let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-    if ctx.summary().device_type == "Cpu" {
-        return;
-    }
-    let Ok(dev) = folo_gpu::init() else { return };
+    let Some((ctx, dev)) = gpu_ready else { return };
     let x_gpu = x.to_device(dev).unwrap();
     let mut mg = m.fused_eval_clone().unwrap();
     mg.to_device(dev).unwrap();

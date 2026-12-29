@@ -751,11 +751,12 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
             );
             let per_loop = add(f32_loop, act_loop);
             let f32_single = mul(mul3(r4 as u64, h as u64, h as u64), 4);
-            let eval_b = add(st.sq_bytes(s.c_box + 8, h), f32_single);
+            let eval_edge_ch = if cfg.fdr_edge_sample { 4 * c_edge } else { 0 };
+            let eval_b = add(st.sq_bytes(s.c_box + 8 + eval_edge_ch, h), f32_single);
             st.add_act(
                 mul(per_loop, cfg.fdr_loops as u64),
                 eval_b,
-                f32_single.max(st.sq_bytes(cfg.num_classes, h)),
+                f32_single.max(st.sq_bytes(cfg.num_classes, h)).max(st.sq_bytes(eval_edge_ch, h)),
             );
             st.push_conv(s.c_box + 8, s.c_box, 1, 1, h);
             if cfg.fdr_cls_ctx {
@@ -838,6 +839,15 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
         }
         let saved = (st.eval_forward_bytes, st.params, st.conv_weight_params, st.bn_buffers, st.convs.len());
         levels.into_iter().for_each(|(cin, h)| st.v2_box_branch(cin, s.c_box, cfg.reg_max, h, false));
+        if cfg.fdr_loops > 0 && cfg.fdr_edge_sample {
+            // O2O replays box_branch + FDR box refinement under autograd (shared params, separate tape activations).
+            let c_edge = crate::model::v2::LoopedFdrHead::edge_channels(s.c_box);
+            for &(_, h) in &levels {
+                let ef_b = st.sq_bytes(c_edge, h);
+                let edge_loop_b = st.sq_bytes(4 * c_edge + s.c_box, h);
+                st.add_act(add(ef_b, mul(edge_loop_b, cfg.fdr_loops as u64)), 0, 0);
+            }
+        }
         (st.eval_forward_bytes, st.params, st.conv_weight_params, st.bn_buffers) =
             (saved.0, saved.1, saved.2, saved.3);
         st.convs.truncate(saved.4);

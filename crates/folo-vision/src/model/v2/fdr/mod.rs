@@ -3,18 +3,22 @@
 //! Inspired by D-FINE (ICLR 2025) Fine-Grained Distribution Refinement and weight-shared looped depth:
 //! given coarse step-0 box DFL logits `L^(0) [B, 4·reg_max, H, W]`, class logits `C^(0) [B, nc, H, W]`,
 //! optional IoU quality logits `I^(0) [B, 1, H, W]`, the pre-output box feature map `feat_box [B, c_box, H, W]`,
-//! and optional classification feature context `feat_cls [B, c_cls, H, W]` (when `fdr_cls_ctx == true`),
-//! each refinement iteration `k = 0..loops`:
+//! optional classification feature context `feat_cls [B, c_cls, H, W]` (when `fdr_cls_ctx == true`),
+//! and optional compressed edge features `edge_feat = edge_in(feat_box) [B, c_edge, H, W]`
+//! (when `fdr_edge_sample == true`), each refinement iteration `k = 0..loops`:
 //! 1. Extracts an 8-channel scale-invariant localization summary `[B, 8, H, W]` from `P^(k) = softmax(L^(k))`:
 //!    4 normalized expected edge distances in `[0, 1]` and 4 normalized edge Shannon entropies in `[0, 1]`.
-//! 2. Runs a compact weight-shared residual adapter across all pyramid levels and loop steps:
-//!    `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)]) → Conv3×3_dw(c_box) → per-step FiLM → SiLU`,
+//! 2. When `fdr_edge_sample == true`, samples `edge_feat` at the 4 predicted boundary midpoints using
+//!    `F32` raw pre-margin distances `d = summary[:, 0..4] · (reg_max − 1)` via [`fdr_edge_sample`]
+//!    and projects the `[B, 4·c_edge, H, W]` boundary tensor through zero-initialized `edge_proj`.
+//! 3. Runs a compact weight-shared residual adapter across all pyramid levels and loop steps:
+//!    `SiLU(Conv1×1(c_box + 8 → c_box) [+ cls_proj(feat_cls)] [+ edge_proj(sampled_edge)]) → Conv3×3_dw(c_box) → per-step FiLM → SiLU`,
 //!    followed by zero-initialized `1×1` output heads predicting residual logit refinements `ΔL`, `ΔC`,
 //!    and optional `ΔI`.
 //!
-//! Because output deltas (and optional bias-free `cls_proj`) are zero-initialized and weights are shared
-//! across pyramid levels and iterations, step 0 reproduces standard FOLO v2 identically. During training,
-//! intermediate loop box logits (`L^(0)..L^(K-1)`) are returned for GO-LSD self-distillation
+//! Because output deltas (and optional bias-free `cls_proj` / `edge_proj`) are zero-initialized and weights
+//! are shared across pyramid levels and iterations, step 0 reproduces standard FOLO v2 identically. During
+//! training, intermediate loop box logits (`L^(0)..L^(K-1)`) are returned for GO-LSD self-distillation
 //! ([`crate::loss::go_lsd_loss`]).
 
 mod edge_sample;
@@ -421,17 +425,23 @@ impl LoopedFdrHead {
         edge_feat: Option<&Tensor>,
     ) -> Result<Tensor> {
         let feat_dt = feat_box.dtype();
-        let summary = if let Some(s) = fdr_summary_canonical(box_logits, self.reg_max, feat_dt)? {
+        // Keep sampling distances in F32 so F16 native inference/AMP matches ONNX F16 coordinates exactly
+        // without pre-rounding normalized offsets before scaling by `(reg_max - 1)`.
+        let need_f32_off = edge_feat.is_some() && self.edge_proj.is_some() && feat_dt != DType::F32;
+        let sum_dt = if need_f32_off { DType::F32 } else { feat_dt };
+        let summary_raw = if let Some(s) = fdr_summary_canonical(box_logits, self.reg_max, sum_dt)? {
             s
         } else {
             let bins = self.bins_on(box_logits.device())?;
             let s = fdr_summary_ref(box_logits, self.reg_max, &bins)?;
-            if s.dtype() == feat_dt { s } else { s.to_dtype(feat_dt)? }
+            if s.dtype() == sum_dt { s } else { s.to_dtype(sum_dt)? }
         };
         let sampled_edge = match (edge_feat, &self.edge_proj) {
-            (Some(ef), Some(_)) => Some(fdr_edge_sample_scaled(ef, &summary, (self.reg_max - 1) as f32)?),
+            (Some(ef), Some(_)) => Some(fdr_edge_sample_scaled(ef, &summary_raw, (self.reg_max - 1) as f32)?),
             _ => None,
         };
+        let summary =
+            if summary_raw.dtype() == feat_dt { summary_raw } else { summary_raw.to_dtype(feat_dt)? };
         let has_extra = cls_ctx.is_some() || sampled_edge.is_some();
         let finish_pre_silu = |mut pre: Tensor| -> Result<Tensor> {
             if let Some(cc) = cls_ctx {

@@ -38,7 +38,10 @@ const ATOMIC_ADD_FEAT: &str = "\
 fn atomic_add_feat(i: u32, v: f32) {\n\
   var old = atomicLoad(&D_FEAT[i]);\n\
   loop {\n\
-    let nxt = bitcast<u32>(bitcast<f32>(old) + v);\n\
+    let old_f = bitcast<f32>(old);\n\
+    if (is_nan_f(old_f)) { return; }\n\
+    let sum = old_f + v;\n\
+    let nxt = select(bitcast<u32>(sum), 0x7fc00000u, is_nan_f(sum));\n\
     if (nxt == old) { return; }\n\
     let r = atomicCompareExchangeWeak(&D_FEAT[i], old, nxt);\n\
     if (r.exchanged) { break; }\n\
@@ -131,8 +134,8 @@ fn gen_fdr_edge_sample_bwd(spec: &Spec) -> String {
     };
     let acc_init = if need_off { "  var acc_off = 0.0;\n" } else { "" };
     let feat_body = if need_feat {
-        "    let g0 = g * w0; if (g0 != 0.0) { atomic_add_feat(fc + p0, g0); }\n\
-         \x20   if (w1 != 0.0) { let g1 = g * w1; if (g1 != 0.0) { atomic_add_feat(fc + p1, g1); } }\n"
+        "    let g0 = g * w0; if ((bitcast<u32>(g0) & 0x7fffffffu) != 0u) { atomic_add_feat(fc + p0, g0); }\n\
+         \x20   if (w1 != 0.0) { let g1 = g * w1; if ((bitcast<u32>(g1) & 0x7fffffffu) != 0u) { atomic_add_feat(fc + p1, g1); } }\n"
     } else {
         ""
     };

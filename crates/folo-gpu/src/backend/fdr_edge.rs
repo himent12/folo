@@ -31,10 +31,10 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
     const OP_BWD: &str = "fdr_edge_sample_bwd";
 
     let dev = feat.device();
+    check_device_eq(OP, dev, offsets.device())?;
     if dev.is_cpu() {
         return Ok(None);
     }
-    check_device_eq(OP, dev, offsets.device())?;
     if !offset_scale.is_finite() {
         return Err(inv_arg(OP, format!("offset_scale must be finite, got {offset_scale}")));
     }

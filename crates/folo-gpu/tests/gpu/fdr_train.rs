@@ -745,8 +745,9 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     // 3. ModifiedInPlace, DeviceMismatch, NaN, zero-dim (under PoisonGuard), and !shader_f16 fallback.
     assert_modified_in_place(&fl, &try_fdr_edge_sample(&fl, &ol, 1.0).unwrap().unwrap().sum_all().unwrap());
     assert!(matches!(try_fdr_edge_sample(&fl, &o_cpu, 1.0), Err(CoreError::DeviceMismatch { .. })));
+    assert!(matches!(try_fdr_edge_sample(&f_cpu, &ol, 1.0), Err(CoreError::DeviceMismatch { .. })));
 
-    // NaN offset propagation + zero-dim (c_e = 0) clear.
+    // NaN offset propagation, GRAD_OUT = NaN propagation (CAS loop safety), and zero-dim (c_e = 0) clear.
     let mut o_nan = vec![0.3f32; 4 * 2 * 2];
     o_nan[1] = f32::NAN;
     let on_g = leaf_vec(o_nan, [1, 4, 2, 2], dev, DType::F32);
@@ -756,6 +757,17 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     assert!(yn_v[1].is_nan() && yn_v[5].is_nan() && yn_v[0].is_finite());
     let gn = yn_g.backward_with(&full_on([1, 8, 2, 2], 1.0, DType::F32, dev)).unwrap();
     assert!(f32s(gn.get(&on_g).unwrap())[1].is_nan());
+
+    let f_gn = dev_unif([1, 2, 2, 2], -1.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();
+    let o_gn = leaf_vec(vec![0.4f32; 4 * 2 * 2], [1, 4, 2, 2], dev, DType::F32);
+    let y_gn = try_fdr_edge_sample(&f_gn, &o_gn, 1.0).unwrap().unwrap();
+    let mut u_nan = vec![1.0f32; 8 * 2 * 2];
+    // Side 0 (left) at (y=0, x=1): raw = 1 - 0.4 = 0.6 (in_bounds), taps p0=0 and p1=1 on channel 0.
+    u_nan[1] = f32::NAN;
+    let g_un = y_gn.backward_with(&gpu_vec(u_nan, [1, 8, 2, 2], dev, DType::F32)).unwrap();
+    let (df_un, do_un) = (f32s(g_un.get(&f_gn).unwrap()), f32s(g_un.get(&o_gn).unwrap()));
+    assert!(df_un[0].is_nan() && df_un[1].is_nan() && df_un[4].is_finite(), "df_un={df_un:?}");
+    assert!(do_un[1].is_nan() && do_un[2].is_finite(), "do_un={do_un:?}");
 
     let zf = zeros_on([1, 0, 2, 2], DType::F32, dev).requires_grad_();
     let zo = dev_unif([1, 4, 2, 2], 0.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();

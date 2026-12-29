@@ -618,3 +618,45 @@ fn fmt_bytes(bytes: u64) -> String {
     }
     format!("{bytes} B")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::v2::FoloV2Config;
+
+    #[test]
+    fn fdr_edge_sample_accounts_for_o2o_replay_and_eval_working_memory() {
+        let details = |head: HeadMode, edge: bool, loops: usize| {
+            let mut cfg = TrainConfig::for_arch("folo2-n");
+            cfg.head = head;
+            cfg.amp = false;
+            cfg.v2_fdr_loops = Some(loops);
+            cfg.v2_fdr_edge_sample = Some(edge);
+            let mc = FoloV2Config::new("n", 80)
+                .unwrap()
+                .with_head(head)
+                .with_fdr_loops(loops)
+                .with_fdr_edge_sample(edge)
+                .to_model_config()
+                .unwrap();
+            let req = AutoBatchRequest::from_train_config(&cfg, 80, 32, None, None, None)
+                .unwrap()
+                .with_model_config(mc);
+            estimate_footprint_details(&req).unwrap()
+        };
+        let (o2m_off, o2m_on) = (details(HeadMode::O2m, false, 2), details(HeadMode::O2m, true, 2));
+        let (o2o_off, o2o_on) = (details(HeadMode::O2o, false, 2), details(HeadMode::O2o, true, 2));
+        // Shared weights: exact +1,280 params on both O2m and O2o (no double-counting).
+        assert_eq!(o2m_on.fp.model_params - o2m_off.fp.model_params, 1_280);
+        assert_eq!(o2o_on.fp.model_params - o2o_off.fp.model_params, 1_280);
+        // Training activations: O2o replays edge_in + sampled_edge + edge_proj across all loops -> 2x delta.
+        let o2m_act = o2m_on.fp.per_sample_bytes - o2m_off.fp.per_sample_bytes;
+        let o2o_act = o2o_on.fp.per_sample_bytes - o2o_off.fp.per_sample_bytes;
+        assert!(o2m_act > 0 && o2o_act == 2 * o2m_act, "o2m={o2m_act} o2o={o2o_act}");
+        // Eval working memory includes edge_in (c_edge=8) + sampled_edge (4*c_edge=32) = 40 ch/anchor,
+        // scaled by eval_forward_bytes / 2 and the 5/4 pool allowance.
+        let eval_delta = o2m_on.eval_per_sample_bytes - o2m_off.eval_per_sample_bytes;
+        assert_eq!(eval_delta, 8400 * 40 * 4 / 2 * 5 / 4);
+        assert_eq!(o2o_on.eval_per_sample_bytes - o2o_off.eval_per_sample_bytes, eval_delta);
+    }
+}

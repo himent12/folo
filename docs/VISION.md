@@ -111,9 +111,9 @@ CPU int8 inference is also supported in `model::quant`):
     (`folo_gpu::try_fdr_summary`, `folo_gpu::try_fdr_edge_sample`, `folo_gpu::try_fdr_film_silu`) saving only
     native-dtype inputs on the autograd tape with zero `[B, C, H, W]` `F32` intermediates. During inference
     (`!is_grad_enabled()`), `fdr_summary` and `fdr_edge_sample` execute in a single pass on CPU (AVX2+FMA/scalar) or
-    GPU (`folo_gpu::try_fdr_summary`, `folo_gpu::try_fdr_edge_sample`), `in_proj`
-    uses `conv2d_act_cat` (or `conv2d_add` when `cls_proj`/`edge_proj` are active) to skip materialising
-    `cat(feat_box, summary)`, `FdrStepFilm` folds into `dw_conv` (cached
+    GPU (`folo_gpu::try_fdr_summary`, `folo_gpu::try_fdr_edge_sample`), `in_proj` uses `conv2d_act_cat` to skip
+    materialising `cat(feat_box, summary)` while `edge_proj` and the delta projections fuse their residual additions
+    via `conv2d_add`, `FdrStepFilm` folds into `dw_conv` (cached
     per step keyed by tensor IDs and storage versions so `.folo`/ONNX weights stay untouched) for a single fused
     `conv2d_act(..., SiLU)`, delta projections fuse their residual additions via `conv2d_add`, and when
     `fdr_loops == 1` candidate-first prediction skips dense `box_delta`, `iou_out`, and `iou_delta` over the full grid

@@ -2415,12 +2415,13 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   compresses `feat_box` once per level before the FDR loop; inside each step `k`, differentiable 4-edge bilinear
   sampling (`fdr_edge_sample`, CPU + fused WGSL GPU forward/backward in `F32` interpolation arithmetic) samples
   `edge_feat` at the 4 predicted boundary midpoints `(clamp(x − d_l, 0, W−1), y)`, `(x, clamp(y − d_t, 0, H−1))`,
-  `(clamp(x + d_r, 0, W−1), y)`, and `(x, clamp(y + d_b, 0, H−1))` using the current summary's distances
-  `d = summary[:, 0..4] · (reg_max − 1)` (differentiable w.r.t. both `edge_feat` and `d`), and a zero-initialized
-  bias-free `edge_proj: Conv2d(4·c_edge → c_box, 1×1)` adds the projected `[B, 4·c_edge, H, W]` boundary features into
-  `in_proj` before `SiLU`, adding `+1,280` params on `n`/`s` (`+2,880` on `m`, `+5,120` on `l`/`x`, `< 0.03` GFLOPs
-  @640 on `n`/`s`) while preserving exact step-0 identity and full candidate-first lazy (`fdr_loops == 1`) and ONNX
-  opset-17 export support:
+  `(clamp(x + d_r, 0, W−1), y)`, and `(x, clamp(y + d_b, 0, H−1))` using the raw pre-margin DFL distance
+  `d = summary[:, 0..4] · (reg_max − 1)` kept in `F32` across CPU, GPU, and ONNX (differentiable w.r.t. both
+  `edge_feat` and `d`), and a zero-initialized bias-free `edge_proj: Conv2d(4·c_edge → c_box, 1×1)` adds the projected
+  `[B, 4·c_edge, H, W]` boundary features into `in_proj` before `SiLU`, adding `+1,280` params on `n`/`s` (`+2,880` on
+  `m`, `+5,120` on `l`/`x`, `< 0.03` GFLOPs @640 on `n`/`s`) while preserving exact step-0 identity in `F32` (and
+  within `F16` rounding when `fdr_cls_ctx = false` because `in_proj` splits pre-activation `SiLU` fusion to add
+  `edge_proj`) and full candidate-first lazy (`fdr_loops == 1`) and ONNX opset-17 export support:
   ```
   L^(k) = L^(k-1) + box_delta(h_k),    C^(k) = C^(k-1) + cls_delta(h_k)
   ```

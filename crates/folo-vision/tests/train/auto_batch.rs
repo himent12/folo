@@ -435,3 +435,33 @@ fn cpu_and_gpu_auto_batch_probe_and_trainer_resume_e2e() {
         (tp.chosen_batch, tp.chosen_val_batch, tp.grad_accum)
     );
 }
+
+#[test]
+fn fdr_edge_sample_footprint_accounts_for_o2m_and_o2o_activations() {
+    let fp = |head: HeadMode, edge: bool| {
+        let mut cfg = TrainConfig::for_arch("folo2-n");
+        cfg.head = head;
+        cfg.amp = false;
+        cfg.v2_fdr_loops = Some(1);
+        cfg.v2_fdr_edge_sample = Some(edge);
+        let mc = FoloV2Config::new("n", 80)
+            .unwrap()
+            .with_head(head)
+            .with_fdr_loops(1)
+            .with_fdr_edge_sample(edge)
+            .to_model_config()
+            .unwrap();
+        let req = AutoBatchRequest::from_train_config(&cfg, 80, 1000, None, None, None)
+            .unwrap()
+            .with_model_config(mc);
+        estimate_training_footprint(&req).unwrap()
+    };
+    let (o2m_off, o2m_on) = (fp(HeadMode::O2m, false), fp(HeadMode::O2m, true));
+    let (o2o_off, o2o_on) = (fp(HeadMode::O2o, false), fp(HeadMode::O2o, true));
+    assert_eq!(o2m_on.model_params - o2m_off.model_params, 1_280);
+    assert_eq!(o2o_on.model_params - o2o_off.model_params, 1_280);
+    // c_edge=8, 4*c_edge=32, c_box=32 -> 72 ch/anchor * 8400 anchors * 4B * 5/4 pool allowance.
+    let want_o2m_delta = 8400 * 72 * 4 * 5 / 4;
+    assert_eq!(o2m_on.per_sample_bytes - o2m_off.per_sample_bytes, want_o2m_delta);
+    assert_eq!(o2o_on.per_sample_bytes - o2o_off.per_sample_bytes, 2 * want_o2m_delta);
+}

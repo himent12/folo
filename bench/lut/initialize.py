@@ -47,7 +47,8 @@ def model_config(header):
     return {
         "bn_eps": 1e-3, "bn_momentum": 0.03, "dfl_margin": 0, "compact_box": False,
         **dict.fromkeys(("iou_head", "spd_stem", "plus", "fullpad", "mal_bias_prior", "fdr_loops",
-                         "mhc_neck", "wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"), None),
+                         "mhc_neck", "wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx",
+                         "fdr_edge_sample"), None),
         **json.loads(header["folo.config"]),
     }
 
