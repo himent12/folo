@@ -894,6 +894,7 @@ dependencies = [
  "folo-test-support",
  "folo-vision",
  "image",
+ "libc",
  "rayon",
  "serde",
  "serde_json",

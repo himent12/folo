@@ -48,6 +48,10 @@ fn abi_version_library_version_and_devices_json() {
 
 #[test]
 fn batch_files_validate_up_front_then_report_the_first_error_without_output() {
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(check_batch_errors);
+}
+
+fn check_batch_errors() {
     let dir = TestDir::new("ffi-batch-errors");
     let weights = dir.join("tiny.folo");
     save_tiny_v1(&weights, vec!["object".into()], 64, false);
@@ -88,6 +92,20 @@ fn batch_files_validate_up_front_then_report_the_first_error_without_output() {
         ([&*m, &*a, &*b], &missing, FoloStatus::Io),
     ] {
         assert_eq!(check(paths, c"{}", status), folo_data::read_image(path).unwrap_err().to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Metadata succeeds but the exclusive handle prevents speculative opens for reading.
+        let _locked = std::fs::File::options().read(true).share_mode(0).open(&later).unwrap();
+        assert_eq!(
+            check([&a, &b, &m], c"{}", FoloStatus::InvalidImage),
+            folo_data::read_image(&bad).unwrap_err().to_string()
+        );
+        assert_eq!(
+            check([&b, &a, &m], c"{}", FoloStatus::Io),
+            folo_data::read_image(&later).unwrap_err().to_string()
+        );
     }
 }
 

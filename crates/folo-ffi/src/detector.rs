@@ -344,11 +344,34 @@ fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let Ok(meta) = path.symlink_metadata() else { return Ok(None) };
-    if !meta.is_file() || !(1..=MAX_ENCODED).contains(&meta.len()) || folo_data::guard::installed() {
+    if !meta.is_file() || !(1..=MAX_ENCODED).contains(&meta.len()) {
         return Ok(None);
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
-    std::fs::File::open(path)?.take(MAX_ENCODED + 1).read_to_end(&mut bytes)?;
+    read_regular(path, meta.len())
+}
+
+fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+    if folo_data::guard::installed() {
+        return Ok(None);
+    }
+    // A regular file can be replaced by a FIFO after symlink_metadata. Never wait for a writer
+    // or consume bytes from a special file while an earlier decode error is still pending.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::File::options();
+        options.read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        match options.open(path) {
+            Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => file,
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    file.take(MAX_ENCODED + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= MAX_ENCODED).then_some(bytes))
 }
 
@@ -435,6 +458,49 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     assert!(!small_image(&read_candidate(&large).unwrap().unwrap()));
     let decoded = decode_files(&[&small, &large, &padded]).unwrap();
     assert_eq!(decoded, [tiny.clone(), big, tiny]);
+}
+
+#[test]
+#[cfg(unix)]
+fn swapped_fifo_cannot_block_an_earlier_error() {
+    use folo_test_support::{ChildGuard, TestDir};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const CHILD: &str = "FOLO_FFI_FIFO_DIR";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let bad = Path::new(&root).join("bad");
+        let fifo = Path::new(&root).join("changed");
+        // Simulate the swap deterministically by passing the old file's length to the open step.
+        assert!(read_regular(&fifo, 1).unwrap().is_none());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let err = pool.install(|| decode_files(&[&bad, &bad, &fifo])).unwrap_err();
+        assert_eq!(err.to_string(), folo_data::read_image(&bad).unwrap_err().to_string());
+        return;
+    }
+
+    let dir = TestDir::new("ffi-fifo");
+    std::fs::write(dir.join("bad"), b"bad image").unwrap();
+    let fifo = dir.join("changed");
+    let make = Command::new("mkfifo").arg(&fifo).spawn().unwrap();
+    assert!(ChildGuard::new(make).wait().unwrap().success());
+    // Leave the FIFO without a writer. On regression the parent kills and reaps the blocked child
+    // before removing its test directory.
+    let mut child = ChildGuard::new(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "detector::swapped_fifo_cannot_block_an_earlier_error"])
+            .env(CHILD, dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::io::copy(&mut stdout, &mut std::io::sink()));
+    });
+    rx.recv_timeout(Duration::from_secs(15)).expect("FIFO blocked the speculative read").unwrap();
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
