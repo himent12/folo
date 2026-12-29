@@ -92,6 +92,48 @@ python bench/distill/map_obj365_coco.py "${source_args[@]}" \
   Train with `--set loss.pseudo_weight_gamma=1 --set loss.pseudo_ignore_below=0.30` to weight
   positives by their scores and mask uncertain boxes below 0.30. Match the export threshold.
 
+### Batched GPU inference and restart
+
+Using the same `source_args` above, start a CUDA run with four views per image. Reduce
+`--batch-size` if the largest scale exceeds the GPU's memory.
+
+```bash
+python bench/distill/super_teacher_tta.py "${source_args[@]}" \
+  --model ustc-community/dfine-xlarge-obj2coco --sizes 640 800 --hflip \
+  --device cuda --dtype bf16 --batch-size 16 --workers 4 \
+  --resume --checkpoint-every 50 --progress-every 1000 --output dfine-fast.jsonl
+```
+
+- Each forward processes up to `--batch-size` images at one scale and orientation (default 1).
+  `--dtype` defaults to `fp32`. CUDA also accepts `fp16` and `bf16` on supported devices.
+  Use `--dtype fp16` on a T4 or other Turing GPU. The runner checks CUDA and BF16 support before
+  scanning the split. It copies each batch's logits and boxes to the CPU in FP32 and rejects
+  non-finite values before thresholding. Changing precision or batch size can change detections
+  near thresholds.
+- `--workers` defaults to 0 for inline RGB decoding. Each worker can prefetch one batch.
+  Results keep annotation order even when decoding finishes out of order. `--progress-every N`
+  reports progress, throughput and ETA on stderr every N new images (0 disables it).
+  The JSON summary on stdout includes reused images and boxes.
+- For M jobs, give each a distinct output and `--num-shards M --shard-index I` with I from 0
+  through M−1 (defaults 1 and 0 respectively). Every job validates the entire split.
+  Eligible image number `i`, counting from zero after exclusions, goes to job `i % M`.
+  Concatenate all completed shards for one teacher before passing its JSONL to the mapper.
+- Without `--resume`, a failed run leaves the previous output intact and saves no new progress.
+  With `--resume`, rerun the same command after an interruption. Keep the output and its sibling
+  SQLite checkpoint (`dfine-fast.jsonl.part` here) together on persistent storage that supports
+  SQLite locking and atomic replacement. Only one process should write each output. New predictions
+  commit every `--checkpoint-every` batches (default 50) and after the last batch. An interruption
+  can cost the uncommitted batches. The runner atomically publishes the complete JSONL in shard
+  order after inference finishes. A successful export removes any sibling checkpoint, including
+  a stale one from an earlier interrupted run. Reserve the `.part` path for this purpose and
+  allow disk space for the inventory, saved predictions and new output.
+- Resume validates existing predictions against the approved shard, including IDs, paths,
+  dimensions and boxes. Malformed lines, duplicate IDs and holdout matches abort.
+  Checkpoints retain the resolved model revision and require the same resolved `--images-root`
+  and `--annotations` paths. Keep the input files unchanged. A standalone JSONL has no model or
+  settings history, so use a dedicated output per teacher and configuration and pin `--revision`
+  across jobs.
+
 Run the offline tests with `python -m unittest discover -s bench/distill`.
 
 ## Multi-model WBF pseudo-labeling
