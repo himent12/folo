@@ -497,3 +497,77 @@ fn vit_sta_cpu_vs_gpu_f32_amp_and_forward_plans_parity() {
         check_f16_plans(&m_reg_cpu, &[(64, 64), (64, 96)], "dinov2_s_reg4");
     }
 }
+
+#[test]
+fn fdr_edge_sample_composes_with_vit_backbone_and_sparse_refine() {
+    let dir = TestDir::new("v2-edge-vit-sparse");
+    let cfg = vit_cfg("n", 2, "vit_t")
+        .with_iou_head(true)
+        .with_fdr_loops(1)
+        .with_fdr_cls_ctx(true)
+        .with_fdr_edge_sample(true)
+        .with_sparse_refine_k(16)
+        .with_sparse_refine_layers(1);
+    let mc = cfg.to_model_config().unwrap();
+    assert_eq!(FoloV2Config::from_model_config(&mc).unwrap(), cfg);
+
+    let mut tc = TrainConfig::for_arch("folo2-n");
+    tc.v2_iou_head = Some(true);
+    tc.v2_fdr_loops = Some(1);
+    tc.v2_fdr_cls_ctx = Some(true);
+    tc.v2_fdr_edge_sample = Some(true);
+    tc.v2_vit_backbone = Some("vit_t".into());
+    tc.v2_sparse_refine_k = Some(16);
+    tc.v2_sparse_refine_layers = Some(1);
+    tc.validate().unwrap();
+
+    let mut m = v2_model(cfg.clone(), Some(611));
+    activate_mhc_fdr(&m, &mut CoreRng::seed(612), 1.2, 0.12);
+    let req =
+        AutoBatchRequest::from_train_config(&tc, 2, 16, None, None, None).unwrap().with_model_config(mc);
+    assert_eq!(estimate_training_footprint(&req).unwrap().model_params, m.num_parameters());
+
+    let x = rand_img_tensor(1, 64, 64, 613);
+    m.train();
+    let out = m.forward(&x).unwrap();
+    let grads = mean_sq(&out.box_raw)
+        .add(&mean_sq(&out.cls_raw))
+        .unwrap()
+        .add(&mean_sq(out.iou_raw.as_ref().unwrap()))
+        .unwrap()
+        .backward()
+        .unwrap();
+    for name in [
+        "head.fdr.edge_in.weight",
+        "head.fdr.edge_proj.weight",
+        "head.sparse.delta_box.weight",
+        "backbone.block0.qkv.weight",
+    ] {
+        let p = m.named_parameters().into_iter().find(|(n, _)| n == name).unwrap().1;
+        let gv = f32s(grads.get(&p).unwrap());
+        assert!(gv.iter().all(|v| v.is_finite()) && gv.iter().any(|v| v.abs() > 1e-7), "grad on {name}");
+    }
+
+    m.eval();
+    assert!(
+        !m.candidates_first_applies(folo_core::Device::Cpu, &NmsConfig::default()),
+        "sparse_refine_k > 0 disables lazy candidate-first"
+    );
+    let unfused = {
+        let _g = no_grad();
+        m.forward(&x).unwrap()
+    };
+    let path = dir.path().join("vit_sparse_edge.folo");
+    m.save(&path).unwrap();
+    let (rt, rep) =
+        FoloV2Model::from_file(&ModelFile::open(&path).unwrap(), folo_nn::io::Purpose::Training).unwrap();
+    assert!(rep.skipped.is_empty() && rep.missing.is_empty() && rt.config() == &cfg);
+
+    m.fuse().unwrap();
+    let fused = {
+        let _g = no_grad();
+        m.forward(&x).unwrap()
+    };
+    assert_rel_close(&f32s(&unfused.box_raw), &f32s(&fused.box_raw), 1e-4, "vit+sparse+edge fuse box");
+    assert_rel_close(&f32s(&unfused.cls_raw), &f32s(&fused.cls_raw), 1e-4, "vit+sparse+edge fuse cls");
+}

@@ -351,7 +351,7 @@ Resuming requires the saved group size. Using the model as starting weights perm
   `gamma_id[c]`) and `running_mean` by `α_c = clamp(√2 / ‖W_c‖₂, 1.0, 4.0)` and sets `running_var` to
   `α_c² · (v_c + ε) − ε` without altering `γ` or `β`, preserving eval-mode forward outputs and fused weights while
   undoing coupled weight-decay filter shrinkage (batched via `folo_gpu::download_many` on GPU).
-- **Differential backbone LR & backbone freeze (`train/setup.rs`, `train/epoch.rs`):** opt-in
+- **Differential backbone LR & backbone freeze (`train/optim.rs`, `train/epoch.rs`):** opt-in
   `TrainConfig.backbone_lr_scale` (default `1.0`, must be finite and `> 0`) splits `backbone.*` parameters into
   `<group>.backbone` groups at `base_lr * backbone_lr_scale` (also scaling `bias.backbone`'s warmup start from
   `warmup_bias_lr`); `TrainConfig.freeze_backbone_epochs` (default `0`) sets `model.backbone` to eval mode and disables

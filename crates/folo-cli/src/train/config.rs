@@ -303,7 +303,17 @@ mod tests {
                 frontier.v2_sparse_refine_k,
                 frontier.v2_sparse_refine_layers,
             ),
-            (Some(true), Some(true), Some(true), Some(2), Some(1), Some(true), Some(true), Some(300), Some(2))
+            (
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(2),
+                Some(1),
+                Some(true),
+                Some(true),
+                Some(300),
+                Some(2)
+            )
         );
 
         let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();
