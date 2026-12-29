@@ -476,6 +476,9 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   `select_branches` pruning in `BeamSearch`, and receding-horizon warm-start shifting (`step t <- step t+1`)
   across consecutive `plan_from_state` / `plan_from_context_frames` calls (`plan_from_state` carries
   recurrent spatial memory forward, while `plan_from_context_frames` initializes memory to zero).
+  On native GPUs the built-in backbones [batch score readbacks](#batched-planner-score-readbacks)
+  when using model rewards. Custom scorers still receive each transition immediately, with its
+  post-step context and raw latents.
   `WorldPlanner` compiles cleanly to `wasm32-unknown-unknown` and executes synchronously on native
   CPU/GPU and `wasm32` CPU tensors; on browser WebGPU (`wasm32` + GPU tensors), blocking GPU→CPU readbacks
   of `reward_tensor`/`done_logits` are unsupported, so browser WebGPU callers should drive
@@ -1356,6 +1359,52 @@ pre-review table). Because that extra 4-step pass is skipped on mode hits, 10 ti
 between 40 and 80 total GPU plan steps (`64` and `68` replays reflect 100% plan replay, not missed plans).
 Fused `GroupNorm + FiLM + GELU` (#977) also reduced F32 64×64 plan footprint below the 256 MiB cap
 (`0 -> 40/80` replays).*
+
+### Batched planner score readbacks
+
+The next rollout step consumes device-resident state. Only the search needs host scores.
+[WorldPlanner](../crates/folo-world/src/planner/scoring.rs) groups up to 16 transitions into
+one `download_many` submission. Exhaustive search, CEM and MPPI drain the scores at each
+candidate chunk boundary. Beam search drains before pruning, so it can group action repeats
+and the two heads of a single transition. MPPI still verifies an unsampled nominal sequence.
+
+Each queued pair contains the symlog reward and two termination logits. With batch width
+`B`, the queue holds at most `16 × 3 × B` F32 elements (6 KiB at B=32), excluding allocator
+rounding, staging buffers and host copies. A narrow view can keep a whole head alive.
+Only active lanes are transferred. The queue retains no frames, action histories or memory.
+The CPU decodes scores in transition order, keeping separate F64 probabilities for termination
+and survival. A bad prediction can be detected after later steps have run, but an error
+restores the previous rollout state and leaves the warm start unchanged.
+
+Run `cargo bench -p folo-world --bench planner` for decision latency, waits, submissions
+and replays. The counts cover all timed decisions. The following paired measurements used
+the benchmark's Nano models with four discrete actions, H=4, B=16, one Euler step, shared
+noise and seed 42. Pixel inputs were 64×64 and the 256×256 latent model ran at 32×32×8.
+Each revision ran two warmup decisions, then eight alternating rounds of five decisions
+on a Windows RTX 4080 SUPER (Vulkan). Values are medians of round means in ms per decision.
+The local harness linked both versions of `folo-world` (Rust 1.100.0, opt-level 3) into
+one process with the same cached debug dependencies. These timings apply to that build.
+
+| Planner | Input | Precision | Before (`debe1cd0e`) | Batched | Faster rounds |
+|---|---|---|---:|---:|---:|
+| CEM, 2 rounds of 16 samples, 4 elites | Pixel | F32 | 47.65 | 41.04 | 8/8 |
+| CEM | Pixel | F16 | 46.27 | 40.01 | 8/8 |
+| CEM | Latent | F32 | 26.41 | 20.13 | 8/8 |
+| CEM | Latent | F16 | 27.24 | 20.36 | 8/8 |
+| MPPI, 16 samples | Pixel | F16 | 33.02 | 29.58 | 8/8 |
+| MPPI | Latent | F32 | 19.21 | 15.68 | 8/8 |
+| Beam, width 4 | Pixel | F32 | 24.05 | 23.65 | 6/8 |
+| Beam, width 4 | Latent | F32 | 13.23 | 12.16 | 7/8 |
+
+CEM went from 16 waits to 2 per decision, with the same 8 plan replays. Beam search
+went from 8 waits to 4. The small pixel beam difference is inconclusive on a shared GPU.
+With three actions and H=3, exhaustive search over 27 sequences in batches of 16 took
+17.60 → 14.82 ms (latent F32, 8/8). A separate continuous control case used two action
+dimensions, 24 recurrent channels and nonzero output, modulation and memory projections.
+With H=6 and three CEM rounds of 32 samples (8 elites), pixel F16 took 174.70 → 161.30 ms
+and latent F32 took 95.83 → 82.81 ms (eight rounds of three decisions each, 36 → 3 waits).
+Both versions agreed on every action sequence, return, survival probability and branch
+count, and on warm starts and rollout state fingerprints after each round.
 
 ### Batched GPU evaluation (`WorldEvaluator`, `eval_batch_size = 1` vs `4` vs `8`)
 

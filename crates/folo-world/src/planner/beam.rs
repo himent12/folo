@@ -15,7 +15,7 @@ use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 
 use super::cem::finalize_plan_result;
-use super::scoring::{BranchScorer, TrajectoryAccumulator, pad_actions_to_batch, rollout_repeat_steps};
+use super::scoring::{BranchScorer, RolloutScores, TrajectoryAccumulator, pad_actions_to_batch};
 use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32};
 
 /// Persisted warm-start nominal action sequence for continuous beam search.
@@ -92,31 +92,22 @@ fn score_beam_batch<'a, W: WorldModel>(
     init_returns: Vec<f64>,
     init_survivals: Vec<f64>,
     step_actions: &mut Vec<Action>,
-    active: usize,
     h: usize,
     config: &PlannerConfig,
     scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
     imagined_steps: &mut usize,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     pad_actions_to_batch(step_actions, engine.batch_size());
-    let mut acc = TrajectoryAccumulator::from_initial(
+    let acc = TrajectoryAccumulator::from_initial(
         init_returns,
         init_survivals,
         config.discount,
         config.terminal_penalty,
         config.survival_weighting,
     )?;
-    rollout_repeat_steps(
-        engine,
-        &mut acc,
-        step_actions,
-        active,
-        h,
-        config.action_repeat,
-        scorer,
-        imagined_steps,
-    )?;
-    acc.finish_f64()
+    let mut scores = RolloutScores::new(engine, acc, scorer.as_deref_mut());
+    scores.rollout_repeat_steps(engine, step_actions, h, config.action_repeat, imagined_steps)?;
+    scores.finish()
 }
 
 /// Expand child actions for parent beam `p_idx` at horizon step `h`.
@@ -281,7 +272,6 @@ fn plan_beam_in_place<'a, W: WorldModel>(
             cand_returns,
             cand_survivals,
             &mut step_actions,
-            num_candidates,
             h,
             config,
             &mut scorer,
@@ -342,7 +332,6 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                     vec![beam.ret; chunk_len],
                     vec![beam.surv; chunk_len],
                     &mut step_actions,
-                    chunk_len,
                     h,
                     config,
                     &mut scorer,

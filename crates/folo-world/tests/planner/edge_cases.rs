@@ -12,6 +12,97 @@ use folo_world::{
 use super::common::*;
 use super::{continuous_world, discrete_world, mk_planner, plan_state, zero_rollout_state};
 
+#[test]
+fn gpu_batched_scores_match_immediate_scoring_and_restore_on_failure() -> Result<()> {
+    use folo_nn::Module;
+    use folo_world::{BranchScorer, StepScore};
+
+    // A callback forces immediate readback. Pass both probabilities through without
+    // rounding them to f32 or recovering the survival tail by subtraction.
+    struct Immediate;
+    impl BranchScorer for Immediate {
+        fn score_step(&mut self, _: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
+            unreachable!()
+        }
+
+        fn score_step_f64(
+            &mut self,
+            ctx: &BranchScoreContext<'_>,
+            done: &[f64],
+            alive: &[f64],
+            post_context: Option<&Tensor>,
+        ) -> Result<StepScore> {
+            assert!(post_context.is_some());
+            Ok(StepScore {
+                rewards: ctx.model_rewards.iter().copied().map(f64::from).collect(),
+                done_probs: done.to_vec(),
+                alive_probs: alive.to_vec(),
+                terminal_bonus_survival_weighted: None,
+                terminal_bonus_unweighted: None,
+            })
+        }
+    }
+
+    let Some(dev) = gpu() else { return Ok(()) };
+    let make = || {
+        let model = make_flow(tiny_cfg(8, 2, 2).with_memory_channels(8).with_reward_done(true), 42, dev);
+        mk_planner(model, &discrete_space(2), PlannerConfig::beam_search(2, 2))
+    };
+    let (mut batched, mut immediate) = (make(), make());
+    let mut root = batched.engine().state().branch_state(0)?;
+    (root.seed, root.step, root.rng_counter) = (81, 7, 13);
+    let snapshot = |p: &WorldPlanner<folo_world::FlowWorldModel>| {
+        let s = p.engine().state();
+        (
+            bits(&s.context),
+            bits(&s.action_history),
+            bits(s.memory.as_ref().unwrap()),
+            s.seed,
+            s.step,
+            s.rng_counter,
+            p.warm_start_sequence(),
+        )
+    };
+    for cfg in [
+        PlannerConfig::beam_search(2, 2).with_action_repeat(2),
+        PlannerConfig::exhaustive(3),
+        PlannerConfig::mppi(3, 4, 1.0),
+        // Cross the 16-transition readback boundary in both a full and a padded chunk.
+        PlannerConfig::cem(6, 5, 2, 1).with_action_repeat(3).with_noise_mode(BatchedNoiseMode::Independent),
+    ] {
+        batched.set_config(cfg.clone())?;
+        immediate.set_config(cfg)?;
+        assert_eq!(
+            batched.plan_from_state(&root)?,
+            immediate.plan_from_state_with_scorer(&root, &mut Immediate)?
+        );
+        assert_eq!(snapshot(&batched), snapshot(&immediate));
+    }
+
+    let before = snapshot(&batched);
+    let bias = batched
+        .engine()
+        .model()
+        .named_parameters()
+        .into_iter()
+        .find(|(name, _)| name.ends_with("reward_out.bias"))
+        .unwrap()
+        .1;
+    let saved = bias.to_device(folo_core::Device::Cpu)?;
+    let set = |x: &Tensor| folo_core::with_no_grad(|| bias.copy_from(&x.to_device(dev)?));
+    set(&t_f32(&[100.], [1]))?;
+    let err = batched.plan_from_state(&root).unwrap_err();
+    assert!(err.to_string().contains("symexp"), "{err}");
+    assert_eq!(snapshot(&batched), before);
+    set(&saved)?;
+    assert_eq!(
+        batched.plan_from_state(&root)?,
+        immediate.plan_from_state_with_scorer(&root, &mut Immediate)?
+    );
+    assert_eq!(snapshot(&batched), snapshot(&immediate));
+    Ok(())
+}
+
 fn noise_sensitive_world(num_actions: usize, poison_from: Option<usize>) -> impl WorldModel {
     FnWorldModel::new(
         tiny_cfg(8, 1, num_actions).with_reward_done(true),
