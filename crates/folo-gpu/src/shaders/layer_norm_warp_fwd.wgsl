@@ -11,7 +11,8 @@ fn gn_need_scale(sm_y: f32, sq_m: vec2<f32>, inv_m: f32, eps: f32) -> bool {
     let ms = sq_m.x * inv_m;
     let sq_nan = !is_finite1(sq_m.x) && !is_inf1(sq_m.x);
     let finite_scale = select(sm_y, max(sm_y, sq_m.y), is_finite1(sq_m.y));
-    return !sq_nan && (is_inf1(sq_m.x) || finite_scale > 1e18 || (ms < 1e-30 && eps < 1e-30))
+    let cancel = sq_m.y > 0.0 && sq_m.y < sm_y * 1e-4;
+    return !sq_nan && (is_inf1(sq_m.x) || finite_scale > 1e18 || cancel || (ms < 1e-30 && eps < 1e-30))
         && finite_scale > 0.0 && is_finite1(finite_scale);
 }
 
@@ -100,14 +101,13 @@ fn norm_warp_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: 
             mean = ldexp(anchor + z_mean / inv_adj, -shift_s);
         }
     }
-    let av = select(vec4<f32>(anchor), vec4<f32>(0.0), RMS);
-    let zmv = select(vec4<f32>(z_mean), vec4<f32>(0.0), RMS);
+    let ms_s = select(vec4<f32>(ldexp(mean, shift_s)), vec4<f32>(0.0), RMS);
     var usq = 0.0;
     if (need_scale && valid) {
-        if (u0 < units) { let u = (ldexp(v0, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
-        if (u1 < units) { let u = (ldexp(v1, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
-        if (u2 < units) { let u = (ldexp(v2, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
-        if (u3 < units) { let u = (ldexp(v3, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
+        if (u0 < units) { let u = (ldexp(v0, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+        if (u1 < units) { let u = (ldexp(v1, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+        if (u2 < units) { let u = (ldexp(v2, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+        if (u3 < units) { let u = (ldexp(v3, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
     }
     let usq_sum = subgroupAdd(usq);
     var rstd_s = inverseSqrt(sq_x * rc.inv_m + rc.eps); var inv_rms_s = rstd_s;
@@ -126,10 +126,10 @@ fn norm_warp_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: 
     if (!valid) { return; }
     if (lane == 0u) { norm_write_stats(row, mean, rstd_s, stat_scale_pow, stat_shift_s, stat_need_scale); }
     if (need_scale) {
-        if (u0 < units) { Y[base + u0] = norm_apply_out(((ldexp(v0, sv) - av) * inv_adj - zmv) * inv_rms_s, u0, rc); }
-        if (u1 < units) { Y[base + u1] = norm_apply_out(((ldexp(v1, sv) - av) * inv_adj - zmv) * inv_rms_s, u1, rc); }
-        if (u2 < units) { Y[base + u2] = norm_apply_out(((ldexp(v2, sv) - av) * inv_adj - zmv) * inv_rms_s, u2, rc); }
-        if (u3 < units) { Y[base + u3] = norm_apply_out(((ldexp(v3, sv) - av) * inv_adj - zmv) * inv_rms_s, u3, rc); }
+        if (u0 < units) { Y[base + u0] = norm_apply_out(((ldexp(v0, sv) - ms_s) * inv_adj) * inv_rms_s, u0, rc); }
+        if (u1 < units) { Y[base + u1] = norm_apply_out(((ldexp(v1, sv) - ms_s) * inv_adj) * inv_rms_s, u1, rc); }
+        if (u2 < units) { Y[base + u2] = norm_apply_out(((ldexp(v2, sv) - ms_s) * inv_adj) * inv_rms_s, u2, rc); }
+        if (u3 < units) { Y[base + u3] = norm_apply_out(((ldexp(v3, sv) - ms_s) * inv_adj) * inv_rms_s, u3, rc); }
     } else {
         if (u0 < units) { Y[base + u0] = norm_apply_out((v0 - mv) * rstd_s, u0, rc); }
         if (u1 < units) { Y[base + u1] = norm_apply_out((v1 - mv) * rstd_s, u1, rc); }

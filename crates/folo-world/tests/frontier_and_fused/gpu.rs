@@ -383,33 +383,34 @@ fn gpu_dit_frontier_all_features_parity_amp_and_rollout_plans() {
     assert!(eng.plan_replays() > replays_fused);
     set_fused_world_ops_override(None);
 
-    let Some(_) = gpu_f16() else { return };
-    let gf16 = prep_gpu(clone_dit_model(&cpu_model, Device::Cpu), dev, DType::F16, false);
-    assert_rollout_plan_replays(
-        gf16,
-        SampleConfig::new(OdeSolver::Euler, 2),
-        &synth_images(16, &[3, 4]),
-        &[0, 1, 2],
-        92,
-        1,
-        "frontier DiT F16",
-    );
+    if gpu_f16().is_some() {
+        let gf16 = prep_gpu(clone_dit_model(&cpu_model, Device::Cpu), dev, DType::F16, false);
+        assert_rollout_plan_replays(
+            gf16,
+            SampleConfig::new(OdeSolver::Euler, 2),
+            &synth_images(16, &[3, 4]),
+            &[0, 1, 2],
+            92,
+            1,
+            "frontier DiT F16",
+        );
 
-    let gamp = clone_dit_model(&cpu_model, dev);
-    let obj = flow_without_cfg_dropout(0.0);
-    let (xa, ca, aa, ra, da) = (
-        to_dev(&Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), dev),
-        to_dev(&Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng), dev),
-        to_dev(&t_u32(&[0, 1, 2, 3], [2, 2]), dev),
-        to_dev(&t_f32(&[0.5, -0.5], [2]), dev),
-        to_dev(&t_u8(&[0, 1], [2]), dev),
-    );
-    let (lval, grads) = with_autocast(true, || {
-        let l = obj.compute_loss(&gamp, &xa, &ca, &aa, Some(&ra), Some(&da), &mut Rng::seed(93)).unwrap();
-        (l.total_value, l.total.backward().unwrap())
-    });
-    assert!(lval.is_finite());
-    assert_all_grads_finite(&gamp, &grads, None, "frontier AMP");
+        let gamp = clone_dit_model(&cpu_model, dev);
+        let obj = flow_without_cfg_dropout(0.0);
+        let (xa, ca, aa, ra, da) = (
+            to_dev(&Tensor::randn([2, 3, 16, 16], 0.0, 0.5, &mut rng), dev),
+            to_dev(&Tensor::randn([2, 6, 16, 16], 0.0, 0.5, &mut rng), dev),
+            to_dev(&t_u32(&[0, 1, 2, 3], [2, 2]), dev),
+            to_dev(&t_f32(&[0.5, -0.5], [2]), dev),
+            to_dev(&t_u8(&[0, 1], [2]), dev),
+        );
+        let (lval, grads) = with_autocast(true, || {
+            let l = obj.compute_loss(&gamp, &xa, &ca, &aa, Some(&ra), Some(&da), &mut Rng::seed(93)).unwrap();
+            (l.total_value, l.total.backward().unwrap())
+        });
+        assert!(lval.is_finite());
+        assert_all_grads_finite(&gamp, &grads, None, "frontier AMP");
+    }
 
     let (gpu_inf, _ng) = (clone_dit_model(&cpu_model, dev), no_grad());
     let (xc, ctxc, tc, tauc, actc) = (

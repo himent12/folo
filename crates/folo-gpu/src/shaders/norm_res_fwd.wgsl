@@ -9,7 +9,8 @@ fn gn_need_scale(sm_y: f32, sq_m: vec2<f32>, inv_m: f32, eps: f32) -> bool {
     let ms = sq_m.x * inv_m;
     let sq_nan = !is_finite1(sq_m.x) && !is_inf1(sq_m.x);
     let finite_scale = select(sm_y, max(sm_y, sq_m.y), is_finite1(sq_m.y));
-    return !sq_nan && (is_inf1(sq_m.x) || finite_scale > 1e18 || (ms < 1e-30 && eps < 1e-30))
+    let cancel = sq_m.y > 0.0 && sq_m.y < sm_y * 1e-4;
+    return !sq_nan && (is_inf1(sq_m.x) || finite_scale > 1e18 || cancel || (ms < 1e-30 && eps < 1e-30))
         && finite_scale > 0.0 && is_finite1(finite_scale);
 }
 
@@ -80,7 +81,7 @@ fn norm_res_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u
     }
     let sq_m = reduce_sum_max(lid, sgid, lane, sq, dam);
     let need_scale = gn_need_scale(raw_amax, sq_m, rc.inv_m, rc.eps);
-    var shift_s = 0i; var inv_adj = 1.0; var anchor = 0.0; var z_mean = 0.0;
+    var shift_s = 0i; var inv_adj = 1.0;
     var rstd_s = inverseSqrt(sq_m.x * rc.inv_m + rc.eps); var inv_rms_s = rstd_s;
     if (need_scale) {
         let sp = gn_scale_params(raw_amax, sq_m.y, rc.eps_sqrt);
@@ -92,7 +93,7 @@ fn norm_res_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u
             if (!CACHE_ROW) { first_x = norm_load_in_nowrite(base, 0u, rc).x; }
             a0 = ldexp(first_x, shift_s);
         }
-        anchor = reduce_sum1(lid, sgid, lane, a0);
+        let anchor = reduce_sum1(lid, sgid, lane, a0);
         let av = vec4<f32>(anchor);
         var zs = 0.0;
         if (CACHE_ROW && valid) {
@@ -105,17 +106,18 @@ fn norm_res_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u
                 zs += lane_sum((ldexp(norm_load_in_nowrite(base + i, i, rc), sv) - av) * inv_adj);
             }
         }
-        z_mean = reduce_sum1(lid, sgid, lane, zs) / d_f;
-        let zmv = vec4<f32>(z_mean);
+        let z_mean = reduce_sum1(lid, sgid, lane, zs) / d_f;
+        mean = ldexp(anchor + z_mean / inv_adj, -shift_s);
+        let ms_s = vec4<f32>(ldexp(mean, shift_s));
         var usq = 0.0;
         if (CACHE_ROW && valid) {
-            if (u0 < units) { let u = (ldexp(v0, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
-            if (u1 < units) { let u = (ldexp(v1, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
-            if (u2 < units) { let u = (ldexp(v2, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
-            if (u3 < units) { let u = (ldexp(v3, sv) - av) * inv_adj - zmv; usq += lane_sum(u * u); }
+            if (u0 < units) { let u = (ldexp(v0, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (u1 < units) { let u = (ldexp(v1, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (u2 < units) { let u = (ldexp(v2, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
+            if (u3 < units) { let u = (ldexp(v3, sv) - ms_s) * inv_adj; usq += lane_sum(u * u); }
         } else if (!CACHE_ROW && valid) {
             for (var i = lid; i < units; i += 256u) {
-                let u = (ldexp(norm_load_in_nowrite(base + i, i, rc), sv) - av) * inv_adj - zmv;
+                let u = (ldexp(norm_load_in_nowrite(base + i, i, rc), sv) - ms_s) * inv_adj;
                 usq += lane_sum(u * u);
             }
         }
@@ -127,16 +129,15 @@ fn norm_res_fwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u
     if (!valid) { return; }
     if (need_scale) {
         let sv = vec4<i32>(shift_s);
-        let av = vec4<f32>(anchor);
-        let zmv = vec4<f32>(z_mean);
+        let ms_s = vec4<f32>(ldexp(mean, shift_s));
         if (CACHE_ROW) {
-            if (u0 < units) { Y[base + u0] = norm_apply_out(((ldexp(v0, sv) - av) * inv_adj - zmv) * inv_rms_s, u0, rc); }
-            if (u1 < units) { Y[base + u1] = norm_apply_out(((ldexp(v1, sv) - av) * inv_adj - zmv) * inv_rms_s, u1, rc); }
-            if (u2 < units) { Y[base + u2] = norm_apply_out(((ldexp(v2, sv) - av) * inv_adj - zmv) * inv_rms_s, u2, rc); }
-            if (u3 < units) { Y[base + u3] = norm_apply_out(((ldexp(v3, sv) - av) * inv_adj - zmv) * inv_rms_s, u3, rc); }
+            if (u0 < units) { Y[base + u0] = norm_apply_out(((ldexp(v0, sv) - ms_s) * inv_adj) * inv_rms_s, u0, rc); }
+            if (u1 < units) { Y[base + u1] = norm_apply_out(((ldexp(v1, sv) - ms_s) * inv_adj) * inv_rms_s, u1, rc); }
+            if (u2 < units) { Y[base + u2] = norm_apply_out(((ldexp(v2, sv) - ms_s) * inv_adj) * inv_rms_s, u2, rc); }
+            if (u3 < units) { Y[base + u3] = norm_apply_out(((ldexp(v3, sv) - ms_s) * inv_adj) * inv_rms_s, u3, rc); }
         } else {
             for (var i = lid; i < units; i += 256u) {
-                let xh = ((ldexp(norm_load_in_nowrite(base + i, i, rc), sv) - av) * inv_adj - zmv) * inv_rms_s;
+                let xh = ((ldexp(norm_load_in_nowrite(base + i, i, rc), sv) - ms_s) * inv_adj) * inv_rms_s;
                 Y[base + i] = norm_apply_out(xh, i, rc);
             }
         }

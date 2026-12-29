@@ -627,10 +627,12 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
     }
 
     // 5b. Extreme-scale constant & nearly-constant non-power-of-two rows on subgroup & portable paths.
+    let c1e5 = 100_000.0f32 + 3.0 / 64.0;
     for portable in [false, true] {
         let _fg = force_no_subgroups(portable);
         let tag = if portable { "portable" } else { "sg" };
         for (vals, eps, label) in [
+            (&[c1e5, c1e5, c1e5][..], 1e-5f32, "const 1e5 d=3"),
             (&[1e37f32, 1e37, 1e37][..], 1e-5f32, "const 1e37 d=3"),
             (&[1e20f32, 1e20, 1e20, 1e20, 1e20][..], 1e-5, "const 1e20 d=5"),
             (&[1e37f32, 1e37 + 1e30, 1e37 - 1e30][..], 1e-5, "near-const 1e37 d=3"),
@@ -669,6 +671,26 @@ fn norm_residual_f16_mixed_edges_traces_and_plans() {
                 }
             }
         }
+    }
+
+    // 5b2. Asymmetric 1-ULP extreme-scale row: forward `x_hat` and backward `dweight` (with all-ones
+    //      upstream grad) must agree identically on `WARP_ROW` `layer_norm` (`norm_fwd`).
+    if has_sg {
+        folo_core::with_grad(|| {
+            let a = 2.0f32.powi(100);
+            let b = a + 2.0f32.powi(77);
+            let x_g = g_slice(&[a, a, a, b], [1, 4], dev);
+            let w_g = g_full([4], 1.0, dev).requires_grad_();
+            let y_g = x_g.layer_norm(Some(&w_g), None, 1e-5).unwrap();
+            let dw_g = y_g.sum_all().unwrap().backward().unwrap().get(&w_g).unwrap().clone();
+            assert_close_t(
+                &dw_g,
+                &y_g.reshape([4]).unwrap(),
+                1e-5,
+                1e-5,
+                "warp extreme asymmetric fwd vs bwd dweight",
+            );
+        });
     }
 
     // 5c. Raw kernel writable buffer alias rejection (while permitting read-only buffer sharing).
