@@ -462,6 +462,25 @@ fn bootstrap_preserves_draw_order_at_the_last_matching_score() {
 }
 
 #[test]
+fn bootstrap_uses_the_sort_order_for_signed_zero_groups() {
+    let gt = t(0, 0.0, 0.0, 10.0, 10.0);
+    let hit = d(0, 0.0, 0.0, 0.0, 10.0, 10.0);
+    let miss = d(0, 0.0, 20.0, 20.0, 30.0, 30.0);
+    let samples: Vec<_> =
+        (0..8).map(|i| sample(vec![gt], if i < 4 { vec![hit, miss] } else { vec![miss, hit] })).collect();
+    let mut images = prepare_all(&samples, 1, true);
+    // Preparation normalizes both zeros. Exercise the ranker independently of that guarantee:
+    // total_cmp separates each image's two detections into different score groups.
+    for image in &mut images {
+        image.dets[1].score = -0.0;
+    }
+    let measured = report(images.par_iter(), 1).map50_95;
+    let actual = bootstrap(&images, 1, 123, measured);
+    let expected = naive_bootstrap(&images, 1, 123, measured);
+    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+}
+
+#[test]
 fn bootstrap_bracketing_and_bit_exact_parity() {
     // Seeded interval brackets estimate + rare hard class + percentile check.
     let s: Vec<Sample> = (0..20)

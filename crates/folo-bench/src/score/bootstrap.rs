@@ -406,7 +406,7 @@ fn build_class_data(images: &[Prepared], num_classes: usize) -> Vec<ClassData> {
             let keep = raw_dets
                 .iter()
                 .rfind(|d| d.tp != 0)
-                .map_or(0, |last| raw_dets.partition_point(|d| d.score >= last.score));
+                .map_or(0, |last| raw_dets.partition_point(|d| d.score.total_cmp(&last.score).is_ge()));
             raw_dets.truncate(keep);
             let tie_free = raw_dets
                 .windows(2)
@@ -424,7 +424,7 @@ fn build_class_data(images: &[Prepared], num_classes: usize) -> Vec<ClassData> {
                         raw_dets.into_iter().map(|d| TieFreeDet { img: d.img, tp: d.tp }).collect(),
                     )
                 })
-            } else if raw_dets[0].score == raw_dets[raw_dets.len() - 1].score {
+            } else if raw_dets[0].score.to_bits() == raw_dets[raw_dets.len() - 1].score.to_bits() {
                 single_score(&raw_dets, n)
             } else {
                 ClassDets::WithTies(TiedDets::new(&raw_dets, n))
