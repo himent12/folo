@@ -1,8 +1,14 @@
 //! Differentiable top-K DFL box decoding, 9-point multi-scale bilinear feature sampling,
 //! query geometry embeddings, and pairwise geometric relation features for [`super::SparseQueryRefiner`].
 
-use folo_core::{DType, Tensor};
+mod cpu;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
+use folo_core::{DType, Error as CoreError, Tensor, is_grad_enabled};
 use folo_nn::Result;
+
+use self::cpu::{cpu_sample_9pt_bwd, cpu_sample_9pt_fwd};
 
 /// Decoded top-K boxes in input-pixel coordinates (all `[B, K]` in `F32`, differentiable w.r.t. `box_raw`).
 pub(super) struct TopkBoxes {
@@ -104,13 +110,9 @@ pub(super) fn canonical_9pt_coords(boxes: &TopkBoxes) -> Result<(Tensor, Tensor)
     Ok((px, py))
 }
 
-/// Differentiably sample `feat` (`[B, d_s, H_l, W_l]`, `F32`) bilinearly at `(px, py)` (`[B, K * 9]`),
-/// returning `[B, K, 9 * d_s]` in `F32`.
-///
-/// Gradients flow cleanly into both `feat` (via `folo_gpu::try_gather_last_shared` on GPU and
-/// `gather_backward` on CPU) and `(px, py)` (via the bilinear interpolation weights `wx0, wx1, wy0,
-/// wy1`) on both CPU and GPU.
-pub(super) fn sample_9pt_level(
+/// Unfused tensor-composite reference for [`sample_9pt_level`] (also used as fallback when shapes
+/// fall outside the fused GPU kernel contract).
+pub(super) fn sample_9pt_level_unfused(
     feat: &Tensor,
     px: &Tensor,
     py: &Tensor,
@@ -119,6 +121,7 @@ pub(super) fn sample_9pt_level(
 ) -> Result<Tensor> {
     let (b, d_s, h_l, w_l) = feat.dims4()?;
     let m = k * 9;
+    let feat_f32 = if feat.dtype() == DType::F32 { feat.clone() } else { feat.to_dtype(DType::F32)? };
     let max_x = (w_l.saturating_sub(1)) as f32;
     let max_y = (h_l.saturating_sub(1)) as f32;
     let gx = px.div_scalar(stride as f32)?.sub_scalar(0.5)?.clamp(0.0, max_x)?;
@@ -150,7 +153,7 @@ pub(super) fn sample_9pt_level(
     let w11 = wy1.mul(&wx1)?;
     let weights = Tensor::stack(&[&w00, &w01, &w10, &w11], 1)?.unsqueeze(1)?;
 
-    let feat_3d = feat.reshape([b, d_s, h_l * w_l])?;
+    let feat_3d = feat_f32.reshape([b, d_s, h_l * w_l])?;
     let gathered = if folo_core::is_grad_enabled()
         && !feat.device().is_cpu()
         && let Some(g) = folo_gpu::try_gather_last_shared(&feat_3d, &idx_4)?
@@ -162,6 +165,136 @@ pub(super) fn sample_9pt_level(
     };
     let sampled = gathered.mul(&weights)?.sum(2, false)?;
     Ok(sampled.reshape([b, d_s, k, 9])?.transpose(1, 2)?.contiguous()?.reshape([b, k, 9 * d_s])?)
+}
+
+/// Differentiably sample `feat` (`[B, d_s, H_l, W_l]`, `F32` or `F16`) bilinearly at `(px, py)`
+/// (`[B, K * 9]`, `F32`), returning `[B, K, 9 * d_s]` in `F32` with exact `[B, K, d_s, 9]` layout.
+///
+/// Dispatches to the fused WebGPU-portable WGSL sampler (`folo_gpu::try_bilinear_pts_sample`) on GPU
+/// (single forward dispatch for contiguous F32/F16-capable inputs, deterministic backward with zero
+/// floating-point atomics) and a direct cache-friendly CPU bilinear loop (with
+/// `Tensor::custom_op_only_saved` backward, serial F16/strided gather under deduplicated reads,
+/// task-local `try_with_views` over Rayon joins, saved-input generation checks, and bounded contention
+/// retries) on CPU, preserving exact `[B, K, d_s, 9]` channel order and checkpoint weight compatibility
+/// with [`sample_9pt_level_unfused`] for all finite and `NaN` gradients (within FMA tolerance
+/// `<= 1e-5` F32 / `<= 1e-2` F16; on GPU `DIRECT` maps, `±Inf` upstream gradients on colliding
+/// duplicate taps fold `w_hit = Σ w_tap` to avoid spurious `0 * Inf`).
+pub(super) fn sample_9pt_level(
+    feat: &Tensor,
+    px: &Tensor,
+    py: &Tensor,
+    stride: u32,
+    k: usize,
+) -> Result<Tensor> {
+    let (b, d_s, h_l, w_l) = feat.dims4()?;
+    let m_opt = k.checked_mul(9).filter(|&m| px.dims() == [b, m] && py.dims() == [b, m]);
+    if !feat.device().is_cpu() {
+        if stride > 0
+            && m_opt.is_some()
+            && let Some(out) = folo_gpu::try_bilinear_pts_sample(feat, px, py, stride as f32, 9)?
+        {
+            return Ok(out);
+        }
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    }
+
+    let feat_dt = feat.dtype();
+    let Some(m) = m_opt else {
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    };
+    let (Some(hw), Some(q_out)) = (h_l.checked_mul(w_l), d_s.checked_mul(9)) else {
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    };
+    let (Some(out_elems), Some(feat_elems), Some(coord_elems)) = (
+        b.checked_mul(k).and_then(|bk| bk.checked_mul(q_out)),
+        b.checked_mul(d_s).and_then(|bd| bd.checked_mul(hw)),
+        b.checked_mul(m),
+    ) else {
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    };
+    if stride == 0
+        || !matches!(feat_dt, DType::F32 | DType::F16)
+        || px.dtype() != DType::F32
+        || py.dtype() != DType::F32
+        || !px.device().is_cpu()
+        || !py.device().is_cpu()
+        || (out_elems > 0 && hw == 0)
+    {
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    }
+
+    let stride_f = stride as f32;
+    // Raw slice kernels and `Tensor::{zeros,from_vec}` never record on autograd; avoid holding
+    // thread-local `no_grad()` across Rayon joins so unrelated queued sibling tasks keep their graph.
+    let (out, [feat_gen, px_gen, py_gen]) = if out_elems == 0 {
+        let gens =
+            [feat.storage_write_generation(), px.storage_write_generation(), py.storage_write_generation()];
+        (Tensor::zeros([b, k, q_out]), gens)
+    } else {
+        let (out_vec, gens) = cpu_sample_9pt_fwd(
+            feat,
+            px,
+            py,
+            [b, d_s, h_l, w_l],
+            k,
+            stride_f,
+            [feat_elems, coord_elems, out_elems],
+        )?;
+        (Tensor::from_vec(out_vec, [b, k, q_out])?, gens)
+    };
+
+    let (need_feat, need_px, need_py) = if is_grad_enabled() {
+        (feat.requires_grad(), px.requires_grad(), py.requires_grad())
+    } else {
+        (false, false, false)
+    };
+    let need_coords = need_px || need_py;
+    if !(need_feat || need_coords) {
+        return Ok(out);
+    }
+
+    let feat_saved = need_coords.then(|| feat.detach());
+    let (px_saved, py_saved) = (px.detach(), py.detach());
+    let saved_3 = [feat, px, py];
+    let saved_2 = [px, py];
+    let saved_slice: &[&Tensor] = if need_coords { &saved_3 } else { &saved_2 };
+    const OP_NODE: &str = "sample_9pt_level_cpu";
+
+    Ok(Tensor::custom_op_only_saved(OP_NODE, &[feat, px, py], saved_slice, out, move |g| {
+        const OP_BWD: &str = "sample_9pt_level_bwd";
+        if !g.device().is_cpu() {
+            return Err(CoreError::DeviceMismatch {
+                op: OP_BWD,
+                lhs: folo_core::Device::Cpu,
+                rhs: g.device(),
+            });
+        }
+        if g.dims() != [b, k, q_out] {
+            return Err(CoreError::ShapeMismatch {
+                op: OP_BWD,
+                lhs: folo_core::Shape::new(&[b, k, q_out]),
+                rhs: g.shape().clone(),
+            });
+        }
+        if !matches!(g.dtype(), DType::F32 | DType::F16) {
+            return Err(CoreError::UnsupportedDType { op: OP_BWD, dtype: g.dtype() });
+        }
+        cpu_sample_9pt_bwd(
+            OP_NODE,
+            OP_BWD,
+            g,
+            &px_saved,
+            &py_saved,
+            feat_saved.as_ref(),
+            [feat_gen, px_gen, py_gen],
+            [b, d_s, h_l, w_l],
+            k,
+            stride_f,
+            [feat_elems, coord_elems, out_elems],
+            feat_dt,
+            [need_feat, need_px, need_py],
+        )
+    })?)
 }
 
 /// Per-query 7-D geometry embedding `[cx/W, cy/H, w/W, h/H, log(w/h), max_cls_logit, iou_logit]`

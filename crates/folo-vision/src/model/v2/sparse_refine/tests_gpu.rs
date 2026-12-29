@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_api::RunStatus;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad, with_autocast, with_no_grad};
+use folo_core::testing::{GradCheck, grad_check_with};
+use folo_core::{DType, Error as CoreError, Tensor, no_grad, with_autocast, with_no_grad};
 use folo_nn::Module;
 use folo_nn::io::{ModelFile, Namespace};
 use folo_test_support::TestDir;
 
-use super::sample::sample_9pt_level;
+use super::sample::{sample_9pt_level, sample_9pt_level_unfused};
 use super::*;
+use crate::boxes::Xyxy;
+use crate::loss::{ImageTargets, LossConfig};
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::test_util::{
@@ -564,5 +567,281 @@ fn sparse_refine_gpu_cnn_and_vit_two_update_resume_bit_exact() {
         }
     }
 
+    assert!(ctx.kernels_without_registry().is_empty());
+}
+
+#[test]
+fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
+    let mut rng = Rng::seed(8301);
+
+    // 1. CPU finite-difference gradient check for feat, px, and py.
+    {
+        let (b, d_s, h_l, w_l, stride, k) = (2usize, 4usize, 6usize, 7usize, 8u32, 3usize);
+        let feat = Tensor::rand_uniform([b, d_s, h_l, w_l], -0.8, 0.8, &mut rng);
+        let mut px_v = Vec::with_capacity(b * k * 9);
+        let mut py_v = Vec::with_capacity(b * k * 9);
+        for _ in 0..b * k * 9 {
+            let ix = (rng.next_u64() as usize % (w_l - 2)) as f32;
+            let iy = (rng.next_u64() as usize % (h_l - 2)) as f32;
+            px_v.push((ix + rng.uniform(0.2, 0.8) + 0.5) * stride as f32);
+            py_v.push((iy + rng.uniform(0.2, 0.8) + 0.5) * stride as f32);
+        }
+        let px = Tensor::from_vec(px_v, [b, k * 9]).unwrap();
+        let py = Tensor::from_vec(py_v, [b, k * 9]).unwrap();
+        let wt = Tensor::randn([b, k, 9 * d_s], 0.0, 0.4, &mut rng);
+        let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 48, seed: 8302 };
+        grad_check_with(
+            |v| {
+                sample_9pt_level(&v[0], &v[1], &v[2], stride, k)
+                    .map_err(|e| CoreError::Autograd(e.to_string()))?
+                    .mul(&wt)?
+                    .mean_all()
+            },
+            &[feat, px, py],
+            &opts,
+        )
+        .unwrap();
+    }
+
+    // 2. Exact parity against `sample_9pt_level_unfused` for B=2, K=32, d_s=48 (folo2-l width)
+    //    across P3/P4/P5 strides on CPU and GPU.
+    let gpu = hardware_gpu();
+    for &(h_l, w_l, stride) in &[(16usize, 16usize, 8u32), (8, 8, 16), (4, 4, 32)] {
+        let (b, k, d_s) = (2usize, 32usize, 48usize);
+        let feat_c = Tensor::rand_uniform([b, d_s, h_l, w_l], -1.2, 1.2, &mut rng);
+        let max_px = (w_l * stride as usize) as f32;
+        let max_py = (h_l * stride as usize) as f32;
+        let px_c = Tensor::rand_uniform([b, k * 9], -4.0, max_px + 4.0, &mut rng);
+        let py_c = Tensor::rand_uniform([b, k * 9], -4.0, max_py + 4.0, &mut rng);
+        let up_c = Tensor::randn([b, k, 9 * d_s], 0.0, 0.5, &mut rng);
+
+        let (fu, pxu, pyu) = (
+            feat_c.detach().requires_grad_(),
+            px_c.detach().requires_grad_(),
+            py_c.detach().requires_grad_(),
+        );
+        let yu = sample_9pt_level_unfused(&fu, &pxu, &pyu, stride, k).unwrap();
+        let gu = yu.backward_with(&up_c).unwrap();
+
+        let (fc, pxc, pyc) = (
+            feat_c.detach().requires_grad_(),
+            px_c.detach().requires_grad_(),
+            py_c.detach().requires_grad_(),
+        );
+        let yc = sample_9pt_level(&fc, &pxc, &pyc, stride, k).unwrap();
+        let gc = yc.backward_with(&up_c).unwrap();
+
+        let tag = format!("unfused parity {h_l}x{w_l} s={stride}");
+        assert_tensors_close(&yc, &yu, 1e-5, &format!("{tag} cpu fwd"));
+        assert_tensors_close(gc.get(&fc).unwrap(), gu.get(&fu).unwrap(), 1e-4, &format!("{tag} cpu df"));
+        assert_tensors_close(gc.get(&pxc).unwrap(), gu.get(&pxu).unwrap(), 1e-4, &format!("{tag} cpu dpx"));
+        assert_tensors_close(gc.get(&pyc).unwrap(), gu.get(&pyu).unwrap(), 1e-4, &format!("{tag} cpu dpy"));
+
+        if let Some((dev, _)) = &gpu {
+            let (fg, pxg, pyg) = (
+                feat_c.to_device(*dev).unwrap().detach().requires_grad_(),
+                px_c.to_device(*dev).unwrap().detach().requires_grad_(),
+                py_c.to_device(*dev).unwrap().detach().requires_grad_(),
+            );
+            let yg = sample_9pt_level(&fg, &pxg, &pyg, stride, k).unwrap();
+            let gg = yg.backward_with(&up_c.to_device(*dev).unwrap()).unwrap();
+            assert_tensors_close(&yg, &yu, 1e-5, &format!("{tag} gpu fwd"));
+            assert_tensors_close(gg.get(&fg).unwrap(), gu.get(&fu).unwrap(), 1e-4, &format!("{tag} gpu df"));
+            assert_tensors_close(
+                gg.get(&pxg).unwrap(),
+                gu.get(&pxu).unwrap(),
+                1e-4,
+                &format!("{tag} gpu dpx"),
+            );
+            assert_tensors_close(
+                gg.get(&pyg).unwrap(),
+                gu.get(&pyu).unwrap(),
+                1e-4,
+                &format!("{tag} gpu dpy"),
+            );
+        }
+    }
+
+    // 2b. NaN coordinate 4-way exact parity (CPU + GPU vs unfused), shared-storage px==py CPU lock safety,
+    //     F16 unfused fallback promotion, and mismatched-k error parity across CPU and GPU.
+    {
+        let f_c = Tensor::rand_uniform([1, 4, 4, 4], -1.0, 1.0, &mut rng);
+        let mut px_v = vec![12.0f32; 9];
+        let mut py_v = vec![10.0f32; 9];
+        px_v[1] = f32::NAN;
+        py_v[2] = f32::NAN;
+        px_v[3] = f32::NAN;
+        py_v[3] = f32::NAN;
+        let px_c = Tensor::from_vec(px_v, [1, 9]).unwrap();
+        let py_c = Tensor::from_vec(py_v, [1, 9]).unwrap();
+        let up_c = Tensor::rand_uniform([1, 1, 36], -0.8, 0.8, &mut rng);
+
+        let (fu, pxu, pyu) =
+            (f_c.detach().requires_grad_(), px_c.detach().requires_grad_(), py_c.detach().requires_grad_());
+        let yu = sample_9pt_level_unfused(&fu, &pxu, &pyu, 8, 1).unwrap();
+        let gu = yu.backward_with(&up_c).unwrap();
+        let (fc, pxc, pyc) =
+            (f_c.detach().requires_grad_(), px_c.detach().requires_grad_(), py_c.detach().requires_grad_());
+        let yc = sample_9pt_level(&fc, &pxc, &pyc, 8, 1).unwrap();
+        let gc = yc.backward_with(&up_c).unwrap();
+        assert_tensors_close(&yc, &yu, 1e-5, "cpu nan fwd");
+        assert_tensors_close(gc.get(&fc).unwrap(), gu.get(&fu).unwrap(), 1e-4, "cpu nan df");
+        assert_tensors_close(gc.get(&pxc).unwrap(), gu.get(&pxu).unwrap(), 1e-4, "cpu nan dpx");
+        assert_tensors_close(gc.get(&pyc).unwrap(), gu.get(&pyu).unwrap(), 1e-4, "cpu nan dpy");
+        if let Some((dev, _)) = &gpu {
+            let (fg, pxg, pyg) = (
+                f_c.to_device(*dev).unwrap().detach().requires_grad_(),
+                px_c.to_device(*dev).unwrap().detach().requires_grad_(),
+                py_c.to_device(*dev).unwrap().detach().requires_grad_(),
+            );
+            let yg = sample_9pt_level(&fg, &pxg, &pyg, 8, 1).unwrap();
+            let gg = yg.backward_with(&up_c.to_device(*dev).unwrap()).unwrap();
+            assert_tensors_close(&yg, &yu, 1e-5, "gpu nan fwd");
+            assert_tensors_close(gg.get(&fg).unwrap(), gu.get(&fu).unwrap(), 1e-4, "gpu nan df");
+            assert_tensors_close(gg.get(&pxg).unwrap(), gu.get(&pxu).unwrap(), 1e-4, "gpu nan dpx");
+            assert_tensors_close(gg.get(&pyg).unwrap(), gu.get(&pyu).unwrap(), 1e-4, "gpu nan dpy");
+        }
+
+        // Shared StorageCell (px and py aliased to the same tensor) must not deadlock CPU lock path.
+        let shared = px_c.detach().requires_grad_();
+        let f_sh = f_c.detach().requires_grad_();
+        let g_sh = sample_9pt_level(&f_sh, &shared, &shared, 8, 1).unwrap().backward_with(&up_c).unwrap();
+        assert!(g_sh.get(&shared).is_some());
+
+        // F16 unfused fallback promotes feat to F32 without DTypeMismatch.
+        let f16 = f_c.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let y16_u = sample_9pt_level_unfused(&f16, &px_c, &py_c, 8, 1).unwrap();
+        assert_eq!(y16_u.dtype(), DType::F32);
+        let g16_u = y16_u.backward_with(&up_c).unwrap();
+        assert_eq!(g16_u.get(&f16).unwrap().dtype(), DType::F16);
+
+        // Mismatched k fails on both CPU and GPU.
+        assert!(sample_9pt_level(&f_c, &px_c, &py_c, 8, 2).is_err());
+        if let Some((dev, _)) = &gpu {
+            assert!(
+                sample_9pt_level(
+                    &f_c.to_device(*dev).unwrap(),
+                    &px_c.to_device(*dev).unwrap(),
+                    &py_c.to_device(*dev).unwrap(),
+                    8,
+                    2,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    // 3. Full SparseQueryRefiner + CDN forward & backward GPU vs CPU parity.
+    let Some((dev, ctx)) = gpu else { return };
+    let sp_cpu = SparseQueryRefiner::new(
+        [16, 24, 32],
+        [8, 16, 32],
+        32,
+        2,
+        32,
+        2,
+        4,
+        4,
+        true,
+        &mut Init::new(&mut Rng::seed(8310)),
+    )
+    .unwrap();
+    randomize_sparse(&sp_cpu, &mut Rng::seed(8311));
+    let mut sp_gpu = SparseQueryRefiner::new(
+        [16, 24, 32],
+        [8, 16, 32],
+        32,
+        2,
+        32,
+        2,
+        4,
+        4,
+        true,
+        &mut Init::new(&mut Rng::seed(8310)),
+    )
+    .unwrap();
+    copy_matching_state(&sp_cpu, &sp_gpu);
+    sp_gpu.to_device(dev).unwrap();
+
+    let (b, h, w) = (2usize, 64usize, 64usize);
+    let a = 8 * 8 + 4 * 4 + 2 * 2;
+    let p3 = Tensor::rand_uniform([b, 16, 8, 8], -0.6, 0.6, &mut rng);
+    let p4 = Tensor::rand_uniform([b, 24, 4, 4], -0.6, 0.6, &mut rng);
+    let p5 = Tensor::rand_uniform([b, 32, 2, 2], -0.6, 0.6, &mut rng);
+    let bx = Tensor::rand_uniform([b, 16, a], -0.5, 0.5, &mut rng);
+    let mut cls_d = vec![-2.0f32; b * 4 * a];
+    for bi in 0..b {
+        for ai in 0..a {
+            cls_d[(bi * 4) * a + ai] = if ai < 32 { 2.0 + 0.02 * ai as f32 } else { -2.0 - 0.02 * ai as f32 };
+        }
+    }
+    let cx = Tensor::from_vec(cls_d, [b, 4, a]).unwrap();
+    let ix = Tensor::rand_uniform([b, 1, a], -0.5, 0.5, &mut rng);
+
+    let targets = vec![
+        ImageTargets {
+            boxes: vec![Xyxy::new(6.0, 8.0, 28.0, 30.0), Xyxy::new(32.0, 24.0, 58.0, 56.0)],
+            labels: vec![0, 2],
+            weights: None,
+        },
+        ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 44.0, 48.0)], labels: vec![1], weights: None },
+    ];
+    let loss_cfg = LossConfig::default();
+    let train_ctx = SparseTrainContext {
+        want_aux_layers: true,
+        cdn: Some(SparseCdnInput {
+            targets: &targets,
+            cdn_cfg: CdnConfig::with_groups(3),
+            loss_cfg: &loss_cfg,
+            iou_loss_gain: 0.5,
+            cdn_gain: 0.5,
+            seed: sparse_cdn_seed(42, 0, 1, 0),
+        }),
+    };
+
+    let lc: Vec<_> =
+        [&p3, &p4, &p5, &bx, &cx, &ix].into_iter().map(|t| t.detach().requires_grad_()).collect();
+    let lg: Vec<_> = lc.iter().map(|t| t.to_device(dev).unwrap().detach().requires_grad_()).collect();
+
+    let out_c = sp_cpu
+        .refine_with_train([&lc[0], &lc[1], &lc[2]], &lc[3], &lc[4], Some(&lc[5]), h, w, Some(&train_ctx))
+        .unwrap();
+    let out_g = sp_gpu
+        .refine_with_train([&lg[0], &lg[1], &lg[2]], &lg[3], &lg[4], Some(&lg[5]), h, w, Some(&train_ctx))
+        .unwrap();
+
+    assert_tensors_close(&out_g.box_raw, &out_c.box_raw, 2e-3, "cdn refiner box");
+    assert_tensors_close(&out_g.cls_raw, &out_c.cls_raw, 2e-3, "cdn refiner cls");
+    assert_tensors_close(
+        out_g.iou_raw.as_ref().unwrap(),
+        out_c.iou_raw.as_ref().unwrap(),
+        2e-3,
+        "cdn refiner iou",
+    );
+    let cdn_c = out_c.train.cdn_loss.as_ref().expect("cpu cdn_loss");
+    let cdn_g = out_g.train.cdn_loss.as_ref().expect("gpu cdn_loss");
+    assert_tensors_close(cdn_g, cdn_c, 3e-3, "cdn loss");
+
+    let total_loss = |o: &SparseRefineOutput| {
+        o.box_raw
+            .square()
+            .unwrap()
+            .mean_all()
+            .unwrap()
+            .add(&o.cls_raw.square().unwrap().mean_all().unwrap())
+            .unwrap()
+            .add(&o.iou_raw.as_ref().unwrap().square().unwrap().mean_all().unwrap())
+            .unwrap()
+            .add(o.train.cdn_loss.as_ref().unwrap())
+            .unwrap()
+    };
+    let gc = total_loss(&out_c).backward().unwrap();
+    let gg = total_loss(&out_g).backward().unwrap();
+    for i in 0..6 {
+        assert_tensors_close(gg.get(&lg[i]).unwrap(), gc.get(&lc[i]).unwrap(), 5e-3, &format!("cdn in[{i}]"));
+    }
+    for ((name, pc), (_, pg)) in sp_cpu.named_parameters().into_iter().zip(sp_gpu.named_parameters()) {
+        assert_tensors_close(gg.get(&pg).unwrap(), gc.get(&pc).unwrap(), 5e-3, &format!("cdn param.{name}"));
+    }
     assert!(ctx.kernels_without_registry().is_empty());
 }

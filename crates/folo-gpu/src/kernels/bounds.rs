@@ -207,6 +207,20 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && (spec.get_bool("NEED_FEAT") || spec.get_bool("NEED_OFF"))
                 && f16_match(&["FEAT_F16", "OFF_F16", "GRAD_F16"])
         }
+        "bilinear_pts_fwd" => !spec.is_subgroups() && f16_match(&["FEAT_F16"]),
+        "bilinear_pts_bwd_coords" => {
+            !spec.is_subgroups()
+                && opt_bools(&["NEED_PX", "NEED_PY"])
+                && (spec.get_bool("NEED_PX") || spec.get_bool("NEED_PY"))
+                && f16_match(&["FEAT_F16", "GRAD_F16"])
+        }
+        "bilinear_pts_bwd_mark" => opt_bools(&["DIRECT"]) && !spec.is_f16() && !spec.is_subgroups(),
+        "bilinear_pts_bwd_accum" => {
+            opt_bools(&["DIRECT", "C4"])
+                && (!spec.get_bool("C4") || spec.get_bool("DIRECT"))
+                && !spec.is_subgroups()
+                && f16_match(&["GRAD_F16"])
+        }
         "fdr_film_silu_fwd" => {
             opt_bools(&["VEC4"]) && !spec.is_subgroups() && f16_match(&["H_F16", "G_F16", "B_F16"])
         }
@@ -465,6 +479,18 @@ mod tests {
                 sp!(NEED_FEAT = true, NEED_OFF = false, FEAT_F16 = true, OFF_F16 = true, GRAD_F16 = true, f16),
                 sp!(NEED_FEAT = false, NEED_OFF = true, FEAT_F16 = true, OFF_F16 = false, GRAD_F16 = true, f16),
             ],
+            ["bilinear_pts_fwd"] => [sp!(FEAT_F16 = false), sp!(FEAT_F16 = true, f16)],
+            ["bilinear_pts_bwd_coords"] => [
+                sp!(NEED_PX = true, NEED_PY = true, FEAT_F16 = false, GRAD_F16 = false),
+                sp!(NEED_PX = true, NEED_PY = false, FEAT_F16 = true, GRAD_F16 = false, f16),
+                sp!(NEED_PX = false, NEED_PY = true, FEAT_F16 = true, GRAD_F16 = true, f16),
+            ],
+            ["bilinear_pts_bwd_mark"] => [sp!(DIRECT = false), sp!(DIRECT = true)],
+            ["bilinear_pts_bwd_accum"] => [
+                sp!(DIRECT = false, C4 = false, GRAD_F16 = false),
+                sp!(DIRECT = true, C4 = true, GRAD_F16 = false),
+                sp!(DIRECT = true, C4 = false, GRAD_F16 = true, f16),
+            ],
             ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true, G_F16 = false, B_F16 = false, f16), sp!(VEC4 = false, H_F16 = false, G_F16 = false, B_F16 = false)],
             ["fdr_film_silu_bwd_dx_part"] => [
                 sp!(VEC4 = true, H_F16 = true, DY_F16 = true, G_F16 = false, B_F16 = false, NEED_DH = true, NEED_PARAM = true, f16, sg),
@@ -647,6 +673,21 @@ mod tests {
                 sp!(NEED_FEAT = true, NEED_OFF = true, sg),
                 sp!(NEED_FEAT = true, NEED_OFF = true, FEAT_F16 = true),
                 sp!(NEED_FEAT = true, NEED_OFF = true, f16),
+            ],
+            ["bilinear_pts_fwd"] => [sp!(FEAT_F16 = true), sp!(FEAT_F16 = false, f16), sp!(FEAT_F16 = false, sg)],
+            ["bilinear_pts_bwd_coords"] => [
+                sp!(NEED_PX = false, NEED_PY = false),
+                sp!(NEED_PX = true, NEED_PY = true, sg),
+                sp!(NEED_PX = true, NEED_PY = true, FEAT_F16 = true),
+                sp!(NEED_PX = true, NEED_PY = true, f16),
+            ],
+            ["bilinear_pts_bwd_mark"] => [sp!(DIRECT = 1), sp!(DIRECT = true, f16), sp!(DIRECT = false, sg)],
+            ["bilinear_pts_bwd_accum"] => [
+                sp!(DIRECT = 1, C4 = false),
+                sp!(DIRECT = false, C4 = true),
+                sp!(DIRECT = true, C4 = true, sg),
+                sp!(DIRECT = true, C4 = false, GRAD_F16 = true),
+                sp!(DIRECT = true, C4 = false, f16),
             ],
             ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true), sp!(VEC4 = true, f16), sp!(VEC4 = true, sg), sp!(VEC4 = 1)],
             ["fdr_film_silu_bwd_dx_part"] => [sp!(NEED_DH = false, NEED_PARAM = false), sp!(NEED_DH = true, NEED_PARAM = false, sg), sp!(H_F16 = true, NEED_DH = true, NEED_PARAM = true), sp!(NEED_DH = true, NEED_PARAM = true, f16)],

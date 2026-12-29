@@ -2,6 +2,7 @@
 //! and RGB HWC -> CHW normalization, and decoding the detection head into compact above-threshold candidates.
 
 pub mod adagn;
+pub mod bilinear_pts;
 pub mod fdr_edge;
 pub mod fdr_mhc;
 pub mod fdr_train;
@@ -12,6 +13,11 @@ mod weights;
 pub mod ws_repconv;
 
 pub use adagn::{AdagnAct, AdagnActConfig, AdagnFilmBuf, group_norm_film_act};
+pub use bilinear_pts::{
+    BILINEAR_PTS_DEFAULT_BUCKETS, bilinear_pts_bwd_buckets, bilinear_pts_bwd_coords,
+    bilinear_pts_bwd_default_buckets, bilinear_pts_bwd_feat, bilinear_pts_bwd_feat_with_buckets,
+    bilinear_pts_fwd,
+};
 pub use fdr_edge::{fdr_edge_sample_bwd, fdr_edge_sample_fwd};
 pub use fdr_mhc::{SitesBaseMode, channel_scale_f32_gate, conv1x1_sites_add, fdr_summary};
 pub(crate) use fdr_train::film_bwd_tiles;
@@ -742,6 +748,10 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &fdr_mhc::CONV1X1_SITES_ADD,
     &fdr_edge::FDR_EDGE_SAMPLE_FWD,
     &fdr_edge::FDR_EDGE_SAMPLE_BWD,
+    &bilinear_pts::BILINEAR_PTS_FWD,
+    &bilinear_pts::BILINEAR_PTS_BWD_COORDS,
+    &bilinear_pts::BILINEAR_PTS_BWD_MARK,
+    &bilinear_pts::BILINEAR_PTS_BWD_ACCUM,
     &fdr_train::FDR_SUMMARY_BWD,
     &fdr_train::FDR_FILM_SILU_FWD,
     &fdr_train::FDR_FILM_SILU_BWD_DX_PART,
