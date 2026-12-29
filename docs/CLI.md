@@ -260,8 +260,9 @@ the next image while the GPU processes the current one. At most one image is dec
 decode errors, tracking and saved copies follow input order. Single images, CPU runs, larger batches and
 live streams keep their existing decode schedules.
 
-For folder throughput, divide `images` by `seconds` in the final `--json` record. This interval includes
-the first prediction and any saves, and starts after model setup and file selection. Per-image
+For folder throughput, divide `images` by `seconds` in the `done` record from `--json`. If no image
+decodes, a fatal error follows `done`. The interval includes the first prediction and any saves,
+and starts after model setup and file selection. Per-image
 `preprocess_ms` and `total_ms` include decode time even when it overlaps the previous prediction.
 As a result, the sum of `total_ms` across images can exceed elapsed time.
 
