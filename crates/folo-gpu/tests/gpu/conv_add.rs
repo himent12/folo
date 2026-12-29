@@ -96,6 +96,7 @@ fn conv2d_add_parity_f32_f16_tc_nontc_and_no_f16() {
 
 #[test]
 fn conv2d_add_grad_check_amp_plan_aliasing_and_edges() {
+    let _poison; // Drop the private devices before releasing the later write lock.
     let _lk = TEST_LOCK.read().unwrap();
     let Some(tc) = TcDevs::new() else { return };
     let (dev, cp3, mut rng) = (tc.dev_tc, conv_params(1, 1, 1, 1), Rng::seed(5202));
@@ -226,7 +227,7 @@ fn conv2d_add_grad_check_amp_plan_aliasing_and_edges() {
 
     // 6. Zero-dim zero-fill under poison_uninit(true).
     drop(_lk);
-    let _poison = PoisonGuard::enable();
+    _poison = PoisonGuard::enable();
     for &dt in float_dtypes(tc.has_f16()) {
         let r0 = dev_randn([1, 4, 4, 4], 0.5, dev, dt, &mut rng);
         let y0 = zeros_on([1, 0, 4, 4], dt, dev)

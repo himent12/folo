@@ -352,7 +352,7 @@ fn inline_dfl_stats_detect_and_sites_match_cpu_and_dfl_stats_kernel() {
     assert!(run_s(&to_dev(&Tensor::zeros([1, 64, a]), dev, DType::F32), &cls_ext, &anc_gpu, 4).is_err());
     let bad_anc = Tensor::zeros_with([3, a], DType::U32, Device::Cpu).unwrap();
     assert!(run_s(&Tensor::zeros([1, 64, a]), &Tensor::zeros([1, 4, a]), &bad_anc, 3).unwrap().is_none());
-    if let Some((no16_dev, _)) = private_no_f16_dev() {
+    if let Some((no16_dev, _no16_ctx)) = private_no_f16_dev() {
         let an32 = anc_cpu.to_device(no16_dev).unwrap();
         for (dt, want_some) in [(DType::F32, true), (DType::F16, false)] {
             let (bx, cl) = (
@@ -449,7 +449,7 @@ fn sppf_maxpool3_bit_exact_all_modes_poisoned_and_planned() {
     });
 
     assert!(try_sppf_maxpool3(&to_dev(&Tensor::zeros([1, 4, 20, 20]), dev, DType::F32)).unwrap().is_none());
-    if let Some((no16_dev, _)) = private_no_f16_dev() {
+    if let Some((no16_dev, _no16_ctx)) = private_no_f16_dev() {
         with_no_grad(|| {
             for (dt, want) in [(DType::F32, true), (DType::F16, false)] {
                 assert_eq!(
@@ -536,7 +536,7 @@ fn project_upcat2x_batched_v2_tuples_and_tc_routing() {
             assert!(try_on(devs.dev_tc, DType::F16, ts.each_ref()).is_none());
             assert!(try_on(devs.dev_tc, DType::F32, ts.each_ref()).is_some());
         }
-        if let Some((no16_dev, _)) = private_no_f16_dev() {
+        if let Some((no16_dev, _no16_ctx)) = private_no_f16_dev() {
             let zs = [
                 Tensor::zeros([2, 192, 20, 20]),
                 Tensor::zeros([2, 128, 40, 40]),

@@ -42,7 +42,7 @@ pub use self::vision::{
     try_project_upcat2x, try_sppf_maxpool3,
 };
 pub use self::ws_repconv::{try_ws_repconv_fold, ws_repconv_fold};
-use crate::context::GpuContext;
+use crate::context::{GpuContext, WeakGpuContext};
 use crate::error::GpuError;
 use crate::kernels::strided;
 use crate::pool::GpuBuffer;
@@ -241,16 +241,25 @@ pub async fn download_many_async(ctx: &GpuContext, tensors: &[&Tensor]) -> Resul
 static CONTEXT_REG_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    static LOCAL_CONTEXTS: RefCell<(u64, Vec<(Device, GpuContext)>)> = const { RefCell::new((0, Vec::new())) };
+    // A stale snapshot must never own the last queue. Its destructor can run after
+    // wgpu's thread-local lock tracker has already been destroyed.
+    static LOCAL_CONTEXTS: RefCell<(u64, Vec<(Device, WeakGpuContext)>)> = const { RefCell::new((0, Vec::new())) };
 }
 
 /// Registers a [`GpuBackend`] over `ctx` as `device` and records it for [`context_for`].
 pub fn register(ctx: GpuContext, device: Device) -> Result<()> {
     folo_core::backend::register_backend(device, Arc::new(GpuBackend::new(ctx.clone(), device)))?;
     let mut m = contexts().lock().expect("context registry lock");
-    m.retain(|(d, _)| *d != device);
-    m.push((device, ctx));
+    let old = if let Some((_, old)) = m.iter_mut().find(|(d, _)| *d == device) {
+        Some(std::mem::replace(old, ctx))
+    } else {
+        m.push((device, ctx));
+        None
+    };
     CONTEXT_REG_EPOCH.fetch_add(1, Ordering::Release);
+    drop(m);
+    // Replacing the registry entry can now release the last queue.
+    drop(old);
     Ok(())
 }
 
@@ -265,21 +274,21 @@ pub fn context_for(device: Device) -> Option<GpuContext> {
         return None;
     }
     let epoch = CONTEXT_REG_EPOCH.load(Ordering::Acquire);
-    let mut dropped = Vec::new();
-    let found = LOCAL_CONTEXTS.with(|cell| {
+    LOCAL_CONTEXTS.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.0 != epoch {
-            let (fresh, new_epoch) = {
-                let m = contexts().lock().expect("context registry lock");
-                (m.clone(), CONTEXT_REG_EPOCH.load(Ordering::Acquire))
-            };
-            dropped = std::mem::replace(&mut cache.1, fresh);
-            cache.0 = new_epoch;
+        if cache.0 == epoch {
+            let (_, ctx) = cache.1.iter().find(|(d, _)| *d == device)?;
+            if let Some(ctx) = ctx.upgrade() {
+                return Some(ctx);
+            }
+            // Registration raced the epoch load and released the previous context.
         }
-        cache.1.iter().find(|(d, _)| *d == device).map(|(_, c)| c.clone())
-    });
-    drop(dropped);
-    found
+        let m = contexts().lock().expect("context registry lock");
+        cache.1.clear();
+        cache.1.extend(m.iter().map(|(d, ctx)| (*d, ctx.downgrade())));
+        cache.0 = CONTEXT_REG_EPOCH.load(Ordering::Acquire);
+        m.iter().find(|(d, _)| *d == device).map(|(_, ctx)| ctx.clone())
+    })
 }
 
 /// Fast-path conversion for contiguous packed `[oh, ow, 3]` `U8` RGB tensors in one GPU buffer into

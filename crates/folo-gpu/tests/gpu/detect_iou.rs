@@ -289,7 +289,7 @@ fn detect_iou_forward_plans_and_zero_runner_up_dispatches() {
 fn detect_iou_backend_validation_and_broadcast_overflow() {
     let _guard = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev_with_buffers(5) else { return };
-    let (be, b, rm, nc, a) = (GpuBackend::new(ctx, dev), 1usize, 4usize, 4usize, 6usize);
+    let (be, b, rm, nc, a) = (GpuBackend::new(ctx.clone(), dev), 1usize, 4usize, 4usize, 6usize);
     let p = DetectDecode { reg_max: rm, num_classes: nc, conf: 0.25 };
     let z = |s: &[usize], dt| zeros_on(s, dt, dev);
     let (bx, cl, io, anc) = (

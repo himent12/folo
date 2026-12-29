@@ -1583,10 +1583,22 @@ about 5 s on the RTX 4080 SUPER, most of it compiling pipelines.
 - To cross-check another backend locally, run with `FOLO_GPU_BACKEND=dx12` (passes) or
   `FOLO_GPU_ADAPTER=<name>`.
 
+In `cargo test -p folo-gpu --test gpu`, each private fixture registers a fresh context. Both the core backend
+registry and the GPU context registry keep the latest entry for each device ordinal. The test harness leases
+one ordinal per live private fixture, including nested precision variants. A later fixture can replace that
+entry once the guard drops, so the number of private entries tracks peak overlap across tests.
+Keep the guard bound (use `_ctx` if unused) until the last operation on that device or its tensors.
+
 ## folo-core backend
 
 `folo_gpu::init()` registers `GpuBackend` over `GpuContext::shared()` as `Device::Gpu(0)`; custom setups build
 `GpuBackend::new(ctx, device)` and call `folo_core::backend::register_backend` themselves.
+The thread-local cache for `folo_gpu::context_for` holds weak references. Replacing a registration invalidates
+cached lookups without leaving a worker's stale snapshot responsible for destroying the old GPU queue at thread exit.
+The separate `folo_core::backend::backend` cache can retain strong references for GPU ordinals 0 through 7.
+The integration harness starts private ordinals at 10 to stay outside that range. If you replace a registration,
+finish using the old device and its tensors first and serialize writers to the same ordinal. `folo_gpu::register`
+updates the core backend and GPU context registries in separate steps.
 
 ```rust
 let dev = folo_gpu::init()?;                          // Device::Gpu(0)
