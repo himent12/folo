@@ -587,7 +587,7 @@ impl<M: OmniModel> RolloutPlan<'_, M> {
                 out.push(if pixel {
                     sampled.frame.clone()
                 } else {
-                    model.codec().decode(&sampled.frame)?.mul_scalar(2.0)?.sub_scalar(1.0)?
+                    model.codec().decode_neg_one(&sampled.frame)?
                 });
                 mask |= RGB;
             }

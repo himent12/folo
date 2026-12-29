@@ -22,8 +22,28 @@ pub trait SpatialCodec: Send + Sync {
     /// Encode RGB pixels `[B, 3, H, W]` in `[0, 1]` into latents `[B, C_z, H / s, W / s]`.
     fn encode(&self, pixels: &Tensor) -> Result<Tensor>;
 
+    /// Encode RGB pixels `[B, 3, H, W]` already normalized to `[-1, 1]` into latents
+    /// `[B, C_z, H / s, W / s]`.
+    ///
+    /// Codecs whose encoder consumes `[-1, 1]` pixels natively (such as [`crate::WorldVae`] and
+    /// [`PixelIdentityCodec`]) override this to skip the redundant `[-1, 1] -> [0, 1] -> [-1, 1]`
+    /// rescaling round-trip.
+    fn encode_neg_one(&self, pixels_neg_one: &Tensor) -> Result<Tensor> {
+        let pixels_01 = pixels_neg_one.add_scalar(1.0)?.mul_scalar(0.5)?;
+        self.encode(&pixels_01)
+    }
+
     /// Decode latents `[B, C_z, H / s, W / s]` back into RGB pixels `[B, 3, H, W]` in `[0, 1]`.
     fn decode(&self, latents: &Tensor) -> Result<Tensor>;
+
+    /// Decode latents `[B, C_z, H / s, W / s]` directly into RGB pixels `[B, 3, H, W]` in `[-1, 1]`.
+    ///
+    /// Codecs whose decoder produces `[-1, 1]` pixels natively (such as [`crate::WorldVae`] and
+    /// [`PixelIdentityCodec`]) override this to skip the redundant `[-1, 1] -> [0, 1] -> [-1, 1]`
+    /// rescaling round-trip.
+    fn decode_neg_one(&self, latents: &Tensor) -> Result<Tensor> {
+        Ok(self.decode(latents)?.mul_scalar(2.0)?.sub_scalar(1.0)?)
+    }
 
     /// True ONLY when this codec is the linear `[0, 1] <-> [-1, 1]` pixel identity transform
     /// ([`PixelIdentityCodec`]), allowing callers to skip redundant rescale passes.
@@ -40,6 +60,11 @@ pub struct PixelIdentityCodec;
 pub static PIXEL_IDENTITY_CODEC: PixelIdentityCodec = PixelIdentityCodec;
 
 fn check_rgb_4d(t: &Tensor, op: &str) -> Result<()> {
+    invalid_if!(
+        !t.dtype().is_float(),
+        "PixelIdentityCodec::{op}: expected float tensor, got {:?}",
+        t.dtype()
+    );
     let (_, c, _, _) = expect_dims!(t, dims4, "PixelIdentityCodec::{op}: expected [B, 3, H, W]")?;
     invalid_if!(c != 3, "PixelIdentityCodec::{op}: expected 3 channels, got {c}");
     Ok(())
@@ -63,9 +88,19 @@ impl SpatialCodec for PixelIdentityCodec {
         Ok(pixels.mul_scalar(2.0)?.sub_scalar(1.0)?)
     }
 
+    fn encode_neg_one(&self, pixels_neg_one: &Tensor) -> Result<Tensor> {
+        check_rgb_4d(pixels_neg_one, "encode_neg_one")?;
+        Ok(pixels_neg_one.clone())
+    }
+
     fn decode(&self, latents: &Tensor) -> Result<Tensor> {
         check_rgb_4d(latents, "decode")?;
         Ok(latents.clamp(-1.0, 1.0)?.add_scalar(1.0)?.mul_scalar(0.5)?)
+    }
+
+    fn decode_neg_one(&self, latents: &Tensor) -> Result<Tensor> {
+        check_rgb_4d(latents, "decode_neg_one")?;
+        Ok(latents.clamp(-1.0, 1.0)?)
     }
 }
 

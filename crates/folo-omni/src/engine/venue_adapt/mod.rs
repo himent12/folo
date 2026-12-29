@@ -357,8 +357,7 @@ fn encode_unlabeled_frames<M: OmniModel>(
             if is_pixel {
                 out.push(neg1.detach());
             } else {
-                let unit = neg1.add_scalar(1.0)?.mul_scalar(0.5)?;
-                let z = codec.encode(&unit)?;
+                let z = codec.encode_neg_one(&neg1)?;
                 let (zb, zc, zh, zw) = z.dims4()?;
                 ensure_omni!(
                     (zb, zc, zh, zw) == (1, c_z, lat_h, lat_w),

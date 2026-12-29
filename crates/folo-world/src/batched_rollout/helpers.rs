@@ -71,12 +71,9 @@ pub(crate) fn encode_context_rgb<W: WorldModel>(
                 ))
             })?;
             let latents = {
-                let pixels_01 = ctx_rgb
-                    .reshape([total_frames, 3, h as usize, w as usize])?
-                    .add_scalar(1.0)?
-                    .mul_scalar(0.5)?;
+                let pixels_neg_one = ctx_rgb.reshape([total_frames, 3, h as usize, w as usize])?;
                 drop(ctx_rgb);
-                codec.encode(&pixels_01)?
+                codec.encode_neg_one(&pixels_neg_one)?
             };
             let (lb, lc, lh, lw) = latents.dims4()?;
             invalid_if!(
@@ -748,7 +745,7 @@ impl RolloutPlanRunner {
                 let rgb = if is_pixel_identity {
                     if next_ctx_aliases_rgb { frame.take() } else { frame.clone() }.expect("sampled frame")
                 } else {
-                    model.codec().decode(frame.as_ref().expect("sampled frame"))?.mul_scalar(2.0)?.sub_scalar(1.0)?
+                    model.codec().decode_neg_one(frame.as_ref().expect("sampled frame"))?
                 };
                 push(SLOT_RGB_FRAME, rgb);
             }

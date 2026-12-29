@@ -85,9 +85,11 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   maps RGB pixels `[0, 1]` ↔ `[-1, 1]` (`latent_channels = 3`, `spatial_downsample = 1`), while
   `WorldVae` implements a compact ResNet-style convolutional VAE (`4×` or `8×` spatial downsampling,
   arbitrary `latent_channels`, runtime `latent_scale`, selectable decoder 2× upsampling via
-  `VaeUpsample::{Nearest, PixelShuffle}` with `Nearest` default and `PixelShuffle` using
-  `Conv3x3(in_ch -> 4 * out_ch) -> pixel_shuffle(2)` + `VaeResBlock`, smooth `(tanh(x) + 1) / 2` `[0, 1]`
-  RGB output) satisfying the same `SpatialCodec` trait with zero host uploads and full
+  `VaeUpsample::{Nearest, PixelShuffle}` with `Nearest` default commuting `norm1` and the `1×1` skip
+  before `conv2d_up2x` and `PixelShuffle` using `Conv3x3(in_ch -> 4 * out_ch) -> pixel_shuffle(2)` +
+  `VaeResBlock`, fused residual `conv2d_add`, zero-copy `mu`-only inference encoding, and smooth
+  `tanh` / `(tanh(x) + 1) / 2` RGB output via `SpatialCodec::{encode_neg_one, decode_neg_one}`)
+  satisfying the same `SpatialCodec` trait with zero host uploads and full
   `ForwardPlans::run_many` + `wasm32` support. `WorldVaeTrainer` trains `WorldVae` with a composite `F32`
   objective (`VaeLossConfig`: Charbonnier L1 `1.0`, MSE `1.0`, spatial-gradient `0.5`, differentiable
   valid-window `5×5`/`3×3` patch `1 - SSIM` `0.25`, 2nd-order `d2x`/`d2y` Charbonnier Laplacian `0.25`,

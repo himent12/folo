@@ -314,7 +314,7 @@ pub(super) fn decode_batched_latents<M: OmniModel>(
         if codec.is_pixel_identity() {
             if cfg.clamp_output { Ok(z.clamp(-1.0, 1.0)?) } else { Ok(z) }
         } else {
-            Ok(codec.decode(&z)?.mul_scalar(2.0)?.sub_scalar(1.0)?)
+            Ok(codec.decode_neg_one(&z)?)
         }
     })
 }

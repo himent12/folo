@@ -122,8 +122,7 @@ impl OmniEngine {
         }
         let _ng = no_grad();
         let lat = with_autocast(false, || -> Result<Tensor, String> {
-            let pixels_01 = neg1.add_scalar(1.0).and_then(|t| t.mul_scalar(0.5)).map_err(err)?;
-            let mut lat = codec.encode(&pixels_01).map_err(err)?;
+            let mut lat = codec.encode_neg_one(&neg1).map_err(err)?;
             if lat.dtype() != dtype {
                 lat = lat.to_dtype(dtype).map_err(err)?;
             }

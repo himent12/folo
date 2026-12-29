@@ -84,8 +84,16 @@ let right = vec4<f32>(b.yw, c.yw);
     }
 }
 
+/// Epilogue activation supported by [`strip_shader`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HaloAct {
+    Identity,
+    Silu,
+    Tanh,
+}
+
 /// Generate the strip convolution kernel for this tile, residual and activation.
-pub(super) fn strip_shader(shape: Strip, res: bool, silu: bool) -> String {
+pub(super) fn strip_shader(shape: Strip, res: bool, act: HaloAct) -> String {
     let Strip { rows, cols, channels, lanes, stride, rgb } = shape;
     let (vectors, step) = (cols / 4, channels / lanes);
     let threads = rows * vectors * step;
@@ -103,6 +111,11 @@ pub(super) fn strip_shader(shape: Strip, res: bool, silu: bool) -> String {
     );
     if res {
         src.push_str("@group(0) @binding(5) var<storage, read> R: array<vec4<T>>;\n");
+    }
+    if act == HaloAct::Tanh {
+        src.push_str(
+            "fn tanh_safe(x: vec4<f32>) -> vec4<f32> {\n    let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);\n    return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, is_nan);\n}\n",
+        );
     }
     let _ = writeln!(
         src,
@@ -172,12 +185,14 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
     let extra = if res { " + vec4<f32>(R[j])" } else { "" };
     for i in 0..lanes {
         let channel = step * i;
-        let store = if silu {
-            format!(
+        let store = match act {
+            HaloAct::Silu => format!(
                 "let z = total{i} + vec4<f32>(f32(B[m])){extra}; Y[j] = vec4<T>(z / (vec4<f32>(1.) + exp(-z)));"
-            )
-        } else {
-            format!("Y[j] = vec4<T>(total{i} + vec4<f32>(f32(B[m])){extra});")
+            ),
+            HaloAct::Tanh => {
+                format!("let z = total{i} + vec4<f32>(f32(B[m])){extra}; Y[j] = vec4<T>(tanh_safe(z));")
+            }
+            HaloAct::Identity => format!("Y[j] = vec4<T>(total{i} + vec4<f32>(f32(B[m])){extra});"),
         };
         let _ = writeln!(
             src,

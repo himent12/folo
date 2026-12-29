@@ -199,17 +199,18 @@ fn conv2d_at(
     g.b.outer = at.n_stride;
 
     let nvidia_vk = ctx.summary().vendor == 0x10de && ctx.summary().backend == "Vulkan";
-    // Thin stride-1 F16 3×3 SiLU inference layers (`M <= 8`, or `C_in <= 8 && M <= 16`, e.g. `folo-n` `stage2`
-    // `16->8`/`8->16`) underfill 16×16 tensor-core MMA rows; route them straight to `HALO_SILU`
-    // (1.3-2.0× faster on RTX 4080 SUPER) while keeping stride-2 RGB stems (`3->16`) on `coop_gemm`.
+    // Thin stride-1 F16 3×3 inference layers underfill 16×16 tensor-core MMA rows:
+    // - SiLU layers (`M <= 8`, or `C_in <= 8 && M <= 16`, e.g. `folo-n` `stage2` `16->8`/`8->16`) -> `HALO_SILU`
+    // - 3-channel RGB heads (`M == 3`, Identity/Tanh, e.g. `WorldVae::dec_out`, `FlowWorldModel::out_conv`) -> `HALO_OUT3*`
+    let thin_tc_halo = (d.act == UnaryOp::Silu && (d.c_out <= 8 || (d.c_in <= 8 && d.c_out <= 16)))
+        || (d.c_out == 3 && res.is_none() && matches!(d.act, UnaryOp::Identity | UnaryOp::Tanh));
     if plan == ConvPlan::default()
         && d.dtype == DType::F16
         && ctx.tensor_cores()
         && !folo_core::is_grad_enabled()
         && !d.is_pointwise()
         && d.win.stride == (1, 1)
-        && d.act == UnaryOp::Silu
-        && (d.c_out <= 8 || (d.c_in <= 8 && d.c_out <= 16))
+        && thin_tc_halo
         && let Some(bias_buf) = bias
     {
         let base = gemm::pick_config_conv(ctx, &g);

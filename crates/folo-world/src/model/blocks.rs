@@ -383,7 +383,7 @@ fn cpu_residual_eligible(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> bo
         && skip.is_none_or(|s| native(s) && s.dims() == [*n, cfg.out_channels, *h, *w])
 }
 
-fn residual_conv(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> Result<Tensor> {
+pub(crate) fn residual_conv(conv: &Conv2d, x: &Tensor, skip: Option<&Tensor>) -> Result<Tensor> {
     let bias = conv.bias.as_ref();
     let p = conv.config().params();
     #[cfg(not(target_arch = "wasm32"))]

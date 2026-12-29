@@ -49,6 +49,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "conv2d_depthwise" => super::conv::depthwise_fits(spec),
         "conv2d_depthwise_grad" => super::conv::depthwise_grad_fits(spec),
         "conv_halo_silu" | "conv_halo_silu_res" => super::conv::halo_silu_fits(spec),
+        "conv_halo_up2x" => matches!(spec.get("HAS_BIAS"), Some(SpecVal::Bool(_))),
         "conv_split_finish" => super::conv::split_fits(spec) && !spec.get_bool("HAS_RESIDUAL"),
         "conv_split_finish_res" => super::conv::split_fits(spec) && spec.get_bool("HAS_RESIDUAL"),
         "conv_up2x_split_finish" => super::conv::split_fits(spec),
@@ -374,6 +375,8 @@ mod tests {
                 sp!(VEC4 = false, BIAS = true),
             ],
             ["conv_halo_silu", "conv_halo_silu_res"] => [sp!(MODE = 0), sp!(MODE = 5)],
+            ["conv_halo_out3", "conv_halo_out3_tanh"] => [sp!(), sp!(f16)],
+            ["conv_halo_up2x"] => [sp!(HAS_BIAS = true), sp!(HAS_BIAS = false, f16)],
             ["conv_split_finish"] => [sp!(S = 8)],
             ["conv_split_finish_res"] => [sp!(S = 4, HAS_RESIDUAL = true)],
             ["conv_up2x_split_finish"] => [sp!(S = 4, HAS_BIAS = true)],
@@ -451,6 +454,7 @@ mod tests {
 
         check_cases!(false;
             ["conv_halo_silu", "conv_halo_silu_res"] => [sp!(), sp!(MODE = false), sp!(MODE = 6)],
+            ["conv_halo_up2x"] => [sp!(), sp!(HAS_BIAS = 1)],
             ["conv_split_finish"] => [sp!(S = u32::MAX), sp!(S = 9), sp!(S = 4, HAS_RESIDUAL = true)],
             ["conv_split_finish_res"] => [sp!(S = 9, HAS_RESIDUAL = true), sp!(S = 4)],
             ["conv_up2x_split_finish"] => [sp!(S = 9)],

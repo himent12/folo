@@ -37,7 +37,7 @@ impl<M: OmniModel> Trials<'_, M> {
         let frames = if self.model.codec().is_pixel_identity() {
             pixels
         } else {
-            self.model.codec().encode(&pixels.add_scalar(1.)?.mul_scalar(0.5)?)?
+            self.model.codec().encode_neg_one(&pixels)?
         };
         let inputs = world.encoder.forward_neck_inputs_opt(&frames.to_dtype(world.weight_dtype())?, false)?;
         let neck = world.neck.forward_from_inputs_opt(&inputs, false)?;

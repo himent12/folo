@@ -101,8 +101,7 @@ impl LatentOmniModel {
     }
 
     fn encode_rgb_neg1(&self, rgb_neg1_to_1: &Tensor) -> Result<Tensor> {
-        let unit = rgb_neg1_to_1.add_scalar(1.0)?.mul_scalar(0.5)?;
-        Ok(self.vae.encode(&unit)?)
+        Ok(self.vae.encode_neg_one(rgb_neg1_to_1)?)
     }
 
     fn forward_vision_with_opt_prior(

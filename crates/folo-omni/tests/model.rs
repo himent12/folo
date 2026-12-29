@@ -488,6 +488,11 @@ fn world_model_trait_rollout_engine_and_latent_omni() {
         )
         .unwrap();
     assert!(dets.len() <= 21 && dets_p.len() == dets.len() && latent.omni().is_training());
+    assert!(
+        latent
+            .forward_vision(&Tensor::zeros_with([1, 3, 128, 128], DType::U8, Device::Cpu).unwrap())
+            .is_err()
+    );
 
     let mut lat_eng = RolloutEngine::new(latent, SampleConfig::new(OdeSolver::Euler, 1), 13).unwrap();
     lat_eng.reset_frames(&[img.clone(), img], Some(13)).unwrap();

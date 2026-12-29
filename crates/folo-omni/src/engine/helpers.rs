@@ -345,7 +345,7 @@ pub(crate) fn validate_prev_n3(
 }
 
 /// Convert a dynamics-space frame `[B, C_z, H_op, W_op]` into perception-space input (`[-1, 1]`
-/// RGB via `model.codec().decode` when `pixel_perception == true`, else identity).
+/// RGB via `model.codec().decode_neg_one` when `pixel_perception == true`, else identity).
 pub(crate) fn frame_for_perception<M: OmniModel + ?Sized>(
     model: &M,
     frame_latent: &Tensor,
@@ -353,8 +353,7 @@ pub(crate) fn frame_for_perception<M: OmniModel + ?Sized>(
     if !model.omni_model().config().pixel_perception {
         return Ok(frame_latent.clone());
     }
-    let decoded_01 = model.codec().decode(frame_latent)?;
-    Ok(decoded_01.mul_scalar(2.0)?.sub_scalar(1.0)?)
+    Ok(model.codec().decode_neg_one(frame_latent)?)
 }
 
 /// Extract [`OmniPerceptionContext`] from a dynamics-space `context` tensor (`[B, C_z * L, H_op, W_op]`),
@@ -836,8 +835,7 @@ pub(super) fn encode_neg_one_batch_via_codec<M: OmniModel + ?Sized>(
     let (exp_h, exp_w) = ((h as usize) / ds, (w as usize) / ds);
     let _ng = no_grad();
     with_autocast(false, || -> Result<Tensor> {
-        let pixels_01 = neg1_nchw.add_scalar(1.0)?.mul_scalar(0.5)?;
-        let latents = codec.encode(&pixels_01)?;
+        let latents = codec.encode_neg_one(neg1_nchw)?;
         let (lb, lc, lh, lw) = latents.dims4()?;
         ensure_omni!(
             (lb, lc, lh, lw) == (n_frames, c_z, exp_h, exp_w),
