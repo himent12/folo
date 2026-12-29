@@ -1,5 +1,6 @@
-//! Tiled GEMM: `C = alpha · op(A) · op(B) (+ bias) → act`, batched, with transposed variants, f16 storage,
-//! concatenated `B` (`gemm_cat`), and implicit-GEMM convolutions (`conv`).
+//! Tiled GEMM (`C = alpha · op(A) · op(B) (+ bias) → act`), thin-`M` warp-per-column GEMM (`thin`), plain-GEMM
+//! Split-K (`split`), batched/transposed variants, f16 storage, concatenated `B` (`gemm_cat`), and implicit-GEMM
+//! convolutions (`conv`).
 
 mod config;
 pub(crate) mod shader;
