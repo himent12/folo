@@ -18,7 +18,7 @@ alongside Neon). Keep both independent PR reviews on every PR regardless of who 
 | Gemini 4 Neon | Default for all work (orchestration, implementation, play-testing, writing) and required independent PR review | `{ providerInstanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } }` |
 | GPT-6.3 Astra | Required independent PR review only (and UI review rubrics alongside Neon) | `{ providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }` |
 
-For complex orchestration, architecture, or kernel work, Neon can use `thought_level: "xhigh"`.
+For complex orchestration, architecture, or kernel work, use Neon with `thought_level: "xhigh"`.
 
 ## 1. Main orchestrator
 
@@ -49,9 +49,9 @@ For complex orchestration, architecture, or kernel work, Neon can use `thought_l
    and any follow-ups.
 5. **Independent code review and play-testing**
    - In every review round, launch **two fresh, independent read-only reviewers** against the PR diff (`origin/main..HEAD`):
-     1. **Gemini 4 Neon (`high`)** via a fresh `delegate_task` (`target = { providerInstanceId: "antigravity", model:
-        "gemini-4-neon", options: { thought_level: "high" } }`) or, when orchestrating inside Antigravity, a fresh
-        independent read-only Neon reviewer subagent. Never let the implementing agent grade its own PR.
+     1. **Gemini 4 Neon (`high`)** via a fresh `delegate_task`:
+        `target = { providerInstanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } }`
+        Never let the implementing agent grade its own PR.
      2. **GPT-6.3 Astra (`high`, standard)** via `delegate_task`:
         `target = { providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }`
    - Pass `role: "review"`, `isolation: "shared"`, the PR number and URL, the absolute path of your checkout, and the
