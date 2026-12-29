@@ -25,7 +25,7 @@ use folo_nn::{
 
 use super::blocks::CondEmbed;
 use super::{
-    BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, checkpoint_block_rope,
+    BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, checkpoint_block_rope, fused_ops,
     impl_latent_world_model, match_dtype_into, step_bottleneck_memory, validate_latent_vae_pair,
     validate_xt_and_context, zero_linear,
 };
@@ -51,11 +51,15 @@ fn run_dit_block(
 ) -> Result<Tensor> {
     if ckpt && is_grad_enabled() {
         checkpoint_block_rope(block, rope, &[&x, cond], move |b, r, xs| {
-            if streams {
-                b.forward_streams(&xs[0], &xs[1], r, grid_h, grid_w)
-            } else {
-                b.forward(&xs[0], &xs[1], r, grid_h, grid_w)
-            }
+            // Checkpoint forward runs under `with_no_grad` while backward recomputation runs under
+            // `with_grad`; disable inference-only fused world ops so both passes execute identically.
+            fused_ops::with_fused_world_ops_disabled(|| {
+                if streams {
+                    b.forward_streams(&xs[0], &xs[1], r, grid_h, grid_w)
+                } else {
+                    b.forward(&xs[0], &xs[1], r, grid_h, grid_w)
+                }
+            })
         })
     } else {
         let m = req.norm(&block.adaln, cond)?;
@@ -65,6 +69,48 @@ fn run_dit_block(
             block.forward_projected_owned(x, m, rope, grid_h, grid_w)
         }
     }
+}
+
+/// Run a contiguous slice of single-stream [`DiTBlock`]s in GPU inference mode, pipelining each
+/// block's FFN gated residual directly into the next block's `norm1` AdaLN (or `final_adaln` on the
+/// very last block with `write_x = false`).
+#[allow(clippy::too_many_arguments)]
+fn run_dit_blocks_pipelined(
+    blocks: &[Arc<DiTBlock>],
+    rope: &RoPE2d,
+    mut x: Tensor,
+    cond: &Tensor,
+    [grid_h, grid_w]: [usize; 2],
+    final_adaln: Option<(&LayerNorm, &Tensor, &Tensor)>,
+    req: &mut VelocityRequest<'_>,
+) -> Result<(Option<Tensor>, Option<Tensor>)> {
+    if blocks.is_empty() {
+        return Ok((Some(x), None));
+    }
+    let mut cur_m = req.norm(&blocks[0].adaln, cond)?;
+    let mut pre_normed: Option<Tensor> = None;
+    for i in 0..blocks.len() {
+        if i + 1 < blocks.len() {
+            let next_blk = &blocks[i + 1];
+            let next_m = req.norm(&next_blk.adaln, cond)?;
+            let (x_next, h_next) = blocks[i].forward_projected_pipelined(
+                x,
+                pre_normed,
+                cur_m,
+                Some((&next_blk.norm1, &next_m.scale_msa, &next_m.shift_msa, true)),
+                rope,
+                grid_h,
+                grid_w,
+            )?;
+            x = x_next.expect("intermediate pipelined block writes x_out");
+            pre_normed = h_next;
+            cur_m = next_m;
+        } else {
+            let tail = final_adaln.map(|(n, sc, sh)| (n, sc, sh, false));
+            return blocks[i].forward_projected_pipelined(x, pre_normed, cur_m, tail, rope, grid_h, grid_w);
+        }
+    }
+    unreachable!()
 }
 
 /// Rearrange token patches `[B, h_p * w_p, c_z * p * p]` back to `[B, c_z, h_p * p, w_p * p]`.
@@ -307,7 +353,7 @@ impl DiTWorldModel {
         let mid_idx = self.blocks.len().div_ceil(2);
         let mhc = self.config.mhc_streams >= 2;
         let s = self.config.mhc_streams;
-        let (mut state, lanes) = {
+        let (state, lanes) = {
             let tokens = req.stem(&self.patch_embed, |grid| {
                 Ok(grid.reshape([b, d, n_tokens])?.transpose(1, 2)?.contiguous()?)
             })?;
@@ -316,28 +362,76 @@ impl DiTWorldModel {
             (state, lanes)
         };
         let mut memory_out = None;
+        let use_pipelined = fused_ops::fused_world_ops_enabled()
+            && !is_grad_enabled()
+            && folo_core::autocast_dtype().is_none()
+            && !mhc
+            && state.device().is_gpu();
+        let mut state = Some(state);
+        let mut h_final_pipelined: Option<Tensor> = None;
 
         for loop_step in 0..self.config.loop_steps {
+            let is_last_loop = loop_step + 1 == self.config.loop_steps;
+            let mut cur = state.take().expect("state present at loop start");
             if let Some(lm) = &self.loop_mod {
-                state = if mhc {
-                    lm.modulate_3d(&state.reshape([lanes * s, n_tokens, d])?, loop_step)?
+                cur = if mhc {
+                    lm.modulate_3d(&cur.reshape([lanes * s, n_tokens, d])?, loop_step)?
                         .reshape([lanes, s, n_tokens, d])?
                 } else {
-                    lm.modulate_3d(&state, loop_step)?
+                    lm.modulate_3d(&cur, loop_step)?
                 };
             }
-            for blk in &self.blocks[..mid_idx] {
-                state = run_dit_block(blk, &self.rope2d, state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
+            let run_mem_here = loop_step == 0 && self.spatial_memory.is_some();
+            if use_pipelined && !run_mem_here {
+                if is_last_loop && !self.blocks.is_empty() {
+                    let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
+                    let (_, h_fin) = run_dit_blocks_pipelined(
+                        &self.blocks,
+                        &self.rope2d,
+                        cur,
+                        &cond,
+                        [h_p, w_p],
+                        Some((&self.final_norm, &final_scale, &final_shift)),
+                        &mut req,
+                    )?;
+                    h_final_pipelined = h_fin;
+                    break;
+                }
+                let (x_next, _) = run_dit_blocks_pipelined(
+                    &self.blocks,
+                    &self.rope2d,
+                    cur,
+                    &cond,
+                    [h_p, w_p],
+                    None,
+                    &mut req,
+                )?;
+                state = x_next;
+                continue;
             }
-            if loop_step == 0
-                && let Some(cell) = &self.spatial_memory
-            {
+            if use_pipelined {
+                let (x_mid, _) = run_dit_blocks_pipelined(
+                    &self.blocks[..mid_idx],
+                    &self.rope2d,
+                    cur,
+                    &cond,
+                    [h_p, w_p],
+                    None,
+                    &mut req,
+                )?;
+                cur = x_mid.expect("pre-memory slice writes state");
+            } else {
+                for blk in &self.blocks[..mid_idx] {
+                    cur = run_dit_block(blk, &self.rope2d, cur, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
+                }
+            }
+            if run_mem_here && let Some(cell) = &self.spatial_memory {
                 let (saved, feat_grid) = if mhc {
-                    let collapsed = ManifoldHyperConnect::collapse_streams(&state)?;
+                    let collapsed = ManifoldHyperConnect::collapse_streams(&cur)?;
                     let grid = collapsed.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
-                    (Some((state, collapsed)), grid)
+                    (Some((cur, collapsed)), grid)
                 } else {
-                    let grid = state.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
+                    let grid = cur.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
                     (None, grid)
                 };
                 let (fused, h_next) =
@@ -345,7 +439,7 @@ impl DiTWorldModel {
                 drop(feat_grid);
                 let fused_tok = fused.reshape([lanes, d, n_tokens])?.transpose(1, 2)?.contiguous()?;
                 drop(fused);
-                state = match saved {
+                cur = match saved {
                     Some((streams, mem_tok)) => {
                         let delta = match_dtype_into(fused_tok, streams.dtype())?
                             .sub(&match_dtype_into(mem_tok, streams.dtype())?)?;
@@ -355,22 +449,54 @@ impl DiTWorldModel {
                 };
                 memory_out = Some(h_next);
             }
-            for blk in &self.blocks[mid_idx..] {
-                state = run_dit_block(blk, &self.rope2d, state, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
+            if use_pipelined {
+                if is_last_loop && !self.blocks[mid_idx..].is_empty() {
+                    let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
+                    let (_, h_fin) = run_dit_blocks_pipelined(
+                        &self.blocks[mid_idx..],
+                        &self.rope2d,
+                        cur,
+                        &cond,
+                        [h_p, w_p],
+                        Some((&self.final_norm, &final_scale, &final_shift)),
+                        &mut req,
+                    )?;
+                    h_final_pipelined = h_fin;
+                    break;
+                }
+                let (x_next, _) = run_dit_blocks_pipelined(
+                    &self.blocks[mid_idx..],
+                    &self.rope2d,
+                    cur,
+                    &cond,
+                    [h_p, w_p],
+                    None,
+                    &mut req,
+                )?;
+                state = x_next;
+            } else {
+                for blk in &self.blocks[mid_idx..] {
+                    cur = run_dit_block(blk, &self.rope2d, cur, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
+                }
+                state = Some(cur);
             }
         }
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.
-        let h_final = {
-            let tokens = if mhc {
-                let collapsed = ManifoldHyperConnect::collapse_streams(&state)?;
-                drop(state);
-                collapsed
-            } else {
-                state
-            };
-            let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
-            self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?
+        let h_final = match h_final_pipelined {
+            Some(h) => h,
+            None => {
+                let s_cur = state.expect("non-pipelined path produces state");
+                let tokens = if mhc {
+                    let collapsed = ManifoldHyperConnect::collapse_streams(&s_cur)?;
+                    drop(s_cur);
+                    collapsed
+                } else {
+                    s_cur
+                };
+                let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
+                self.final_norm.forward_adaln(&tokens, Some(&final_scale), Some(&final_shift))?
+            }
         };
         let (reward, done_logits) = match self.reward_done_head.as_ref().filter(|_| req.need_heads) {
             Some(head) => req.heads(|s| head.forward(&h_final.narrow(0, s, b)?, &cond.narrow(0, s, b)?))?,

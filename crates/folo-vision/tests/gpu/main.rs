@@ -11,6 +11,7 @@ mod plan;
 mod soft_weights;
 mod stal;
 mod train_amp;
+mod v2_residual;
 
 use common::gpu::{
     assert_decode_gap, assert_f16_predictor_matches_f32, close_tensor, folo_model, noisy_image, on_dev,

@@ -44,6 +44,14 @@ fn add_layerscale_residual(x: &Tensor, delta: Tensor, gamma: &Tensor, out_dtype:
     match layerscale::try_layerscale_residual_cpu(x, delta, gamma, out_dtype)? {
         layerscale::ResidualOutcome::Computed(out) => Ok(out),
         layerscale::ResidualOutcome::Fallback(delta) => {
+            if !folo_core::is_grad_enabled()
+                && folo_core::autocast_dtype().is_none()
+                && x.device().is_gpu()
+                && let Some(y) =
+                    folo_gpu::try_gated_residual_add_nchw(x, &delta, None, Some(gamma), out_dtype)?
+            {
+                return Ok(y);
+            }
             add_layerscale_residual_reference(x, &delta, gamma, out_dtype)
         }
     }
@@ -58,6 +66,14 @@ fn add_layerscale_residual_owned(
     match layerscale::try_layerscale_residual_cpu_owned(x, delta, gamma, out_dtype)? {
         layerscale::OwnedResidualOutcome::Computed(out) => Ok(out),
         layerscale::OwnedResidualOutcome::Fallback { x, delta } => {
+            if !folo_core::is_grad_enabled()
+                && folo_core::autocast_dtype().is_none()
+                && x.device().is_gpu()
+                && let Some(y) =
+                    folo_gpu::try_gated_residual_add_nchw(&x, &delta, None, Some(gamma), out_dtype)?
+            {
+                return Ok(y);
+            }
             add_layerscale_residual_reference(&x, &delta, gamma, out_dtype)
         }
     }
@@ -180,7 +196,7 @@ impl AreaAttentionBlock {
         })
     }
 
-    fn forward_impl(&self, x: &Tensor, allow_cpu_fast: bool) -> Result<Tensor> {
+    fn forward_impl(&self, x: &Tensor, allow_fast: bool) -> Result<Tensor> {
         let (b, c, h, w) = super::validate_nchw_channels("AreaAttentionBlock", x, self.channels)?;
         let out_dtype = x.dtype();
         let attn_dt = active_attn_dtype(x.device(), out_dtype);
@@ -192,7 +208,7 @@ impl AreaAttentionBlock {
         let qkv = self.qkv.forward(x)?;
         let v_sp = qkv.narrow(1, 2 * c, c)?;
 
-        let use_cpu_fast = allow_cpu_fast
+        let use_cpu_fast = allow_fast
             && !folo_core::is_grad_enabled()
             && out_dtype == DType::F32
             && attn_dt == DType::F32
@@ -234,14 +250,14 @@ impl AreaAttentionBlock {
         };
 
         let proj = self.proj.forward(&cast_if_no_autocast(&combined, self.proj.conv.weight.dtype())?)?;
-        let mid = if allow_cpu_fast {
+        let mid = if allow_fast {
             add_layerscale_residual(x, proj, &self.gamma1, out_dtype)?
         } else {
             add_layerscale_residual_reference(x, &proj, &self.gamma1, out_dtype)?
         };
 
         let ffn_out = self.ffn2.forward(&self.ffn1.forward(&mid)?)?;
-        if allow_cpu_fast {
+        if allow_fast {
             add_layerscale_residual_owned(mid, ffn_out, &self.gamma2, out_dtype)
         } else {
             add_layerscale_residual_reference(&mid, &ffn_out, &self.gamma2, out_dtype)

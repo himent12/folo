@@ -368,12 +368,28 @@ fn gpu_fused_dit_block_and_world_model_parity_trace_and_plans() {
     let (pctx, pdev) = private_gpu_ctx(7);
     let trace_dit = prep_gpu(dit_raw(dcfg, 97), pdev, DType::F32, true);
     let _ng = no_grad();
+    struct FusedReset;
+    impl Drop for FusedReset {
+        fn drop(&mut self) {
+            folo_world::model::set_fused_world_ops_override(None);
+        }
+    }
+    let _fused_reset = FusedReset;
+    folo_world::model::set_fused_world_ops_override(Some(true));
     let [xp, ctxp, tp, taup] = trace_inputs(16, pdev, &mut rng);
     let actp = to_dev(&t_u32(&[2], [1]), pdev);
     pctx.trace_begin();
     let _ = trace_dit.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap();
     let ops = pctx.trace_end();
-    assert_eq!(ops.iter().filter(|o| o.name == "norm_adaln_fwd").count(), 2 * depth + 1);
+    let adaln_n = ops.iter().filter(|o| o.name == "norm_adaln_fwd").count();
+    let res_adaln_n = ops.iter().filter(|o| o.name == "norm_res_fwd").count();
+    if pctx.caps().max_storage_buffers >= 8 {
+        assert_eq!(adaln_n, 1, "only block 0 norm1 uses standalone norm_adaln_fwd");
+        assert_eq!(res_adaln_n, 2 * depth, "subsequent gated-residual + AdaLN steps fuse into norm_res_fwd");
+    } else {
+        assert_eq!(adaln_n, 2 * depth + 1);
+        assert_eq!(res_adaln_n, 0);
+    }
     assert_eq!(ops.iter().filter(|o| o.name == "swiglu_split_fwd").count(), depth);
     assert!(pctx.kernels_without_registry().is_empty());
     assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_plan");

@@ -297,7 +297,7 @@ The wgpu backend ([GPU.md](GPU.md)).
   tiled transpose / branchless `vec4` `f16 ↔ f32` cast, ceiling-division split-K reductions, online softmax (single
   global read for rows `≤ 1024`, register-cached small-`D` columns; 1-barrier 32-wide subgroup reductions natively with
   a portable shared-memory fallback), workgroup-parallel bitonic/selection top-k, value-only inference max pooling,
-  native f16 `avg_pool2d` and backward, `2×2` `vec4` upsample, concat, zero-subgroup WebGPU-portable single-dispatch `adagn_act` (6 buffers) and `qk_rmsnorm_rope2d` (7 buffers), fused detection/distillation losses, and grouped
+  native f16 `avg_pool2d` and backward, `2×2` `vec4` upsample, concat, zero-barrier warp-per-row LayerNorm/RMSNorm/AdaLN (`layer_norm_warp_fwd.wgsl` with 256-thread portable fallback), fused gated-residual `norm_res_fwd` (8 buffers) and `gated_res_add` (5 buffers), zero-subgroup WebGPU-portable single-dispatch `adagn_act` (6 buffers) and `qk_rmsnorm_rope2d` (7 buffers), fused detection/distillation losses, and grouped
   Muon / multi-tensor optimizer updates. Each kernel is tested against the CPU reference. f16 storage and compute when
   the adapter supports `shader-f16`, with f32 accumulation.
 - `folo_gpu::GpuBackend` implements folo-core's `Backend`: `folo_gpu::init()` registers the default adapter as

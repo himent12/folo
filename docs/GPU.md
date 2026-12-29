@@ -36,7 +36,7 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   `SUBGROUP` (plus `SUBGROUP_BARRIER` for tensor cores) when supported. When `kernels::use_subgroups(ctx)` is true
   (native adapters with `SUBGROUP` and reported subgroup width `(32, 32)`; always `false` on `wasm32` / browser
   WebGPU), row reductions (`reduce_rows`, `arg_reduce_rows`), softmax (`softmax`, `softmax_backward`), normalization
-  (`layer_norm`, `group_norm`, `adagn_act`, BatchNorm), depthwise weight gradients (`conv2d_depthwise_grad`), partial
+  (`layer_norm`, `norm_res_fwd`, `group_norm`, `adagn_act`, BatchNorm), depthwise weight gradients (`conv2d_depthwise_grad`), partial
   weight-gradient slab reductions (`conv2d_wgrad_reduce`), detection loss and suppression reductions (`det_bce_fwd`,
   `det_combine`, `det_aux_reduce`, `peak_suppress`), and gradient-norm partials (`norm_partials_many`) use 1-barrier
   32-wide subgroup reductions (`gemm_thin` uses a barrier-free 32-wide `subgroupAdd` reduction along `K` with a
@@ -440,7 +440,7 @@ unrolled loops grow with a constant: the split-K finish's `S` (at most 8, coveri
 (`1 | 2 | 4 | 8`), `WARPS` (`2`), `BIAS_KIND`, and `ACT`, the GEMMs' tile configuration (a valid
 `TileConfig` / `CoopConfig`) and `CAT` (at most 4), the elementwise and strided kernels' `RANK` (at most 8) and
 `EB`, the multi-tensor kernels' `J` (at most 16, covering `optim_many`, `optim_cautious_{count,apply}`, `unscale_check_many`, `norm_partials_many`, `scale_many`, `cast_many_f32_to_f16`, and the multi-tensor Muon kernels `muon_{gather,apply,apply_norm,apply_cautious,normuon_update,cautious_count,cautious_count_norm,dw_lmo,dw_lmo_caut,dw_lmo_norm}`), the direct depthwise kernels' taps (forward at most 32x32, weight
-gradient at most 49), the tiled and whole-plane `vec4` stride-1 max-pool kernels' `KH`/`KW` (`2..=7` or `{3, 5, 7}` for `PLANE_VEC4`/`TILED_VEC4`), `PLANE_CAP` (`256 | 512`), and `MODE` (`max_pool2d`, `pool`, `pool_idx`, `pool_bw_idx`), plus `sppf_maxpool3`'s `MODE` (`0..=2`) and `PLANE_CAP` (`100 | 256 | 512` for `vec4`, `256 | 512 | 1024 | 2048` for scalar), the assigner's `K`, `K2`, `WG`, `HAS_STAL`, `HAS_WEIGHTS`, and `R` (plus `det_dfl_stats`, `detect`, `sites_decode`, and `sites_decode_iou` `R` and `STATS_MASK` `0..=3`), and the Muon grouped GEMM's tile configuration (`MuonTile` and `S4`/`S8`/`DIAG_BIAS`/`INPLACE_SR` mode flags), plus `adagn_act`'s `ACT` (`0..=2`) and `qk_rmsnorm_rope2d`'s `GRP` (`8 | 16 | 32 | 64 | 256`). A kernel outside a bound still compiles when a run asks for
+gradient at most 49), the tiled and whole-plane `vec4` stride-1 max-pool kernels' `KH`/`KW` (`2..=7` or `{3, 5, 7}` for `PLANE_VEC4`/`TILED_VEC4`), `PLANE_CAP` (`256 | 512`), and `MODE` (`max_pool2d`, `pool`, `pool_idx`, `pool_bw_idx`), plus `sppf_maxpool3`'s `MODE` (`0..=2`) and `PLANE_CAP` (`100 | 256 | 512` for `vec4`, `256 | 512 | 1024 | 2048` for scalar), the assigner's `K`, `K2`, `WG`, `HAS_STAL`, `HAS_WEIGHTS`, and `R` (plus `det_dfl_stats`, `detect`, `sites_decode`, and `sites_decode_iou` `R` and `STATS_MASK` `0..=3`), and the Muon grouped GEMM's tile configuration (`MuonTile` and `S4`/`S8`/`DIAG_BIAS`/`INPLACE_SR` mode flags), plus `adagn_act`'s `ACT` (`0..=2`), `qk_rmsnorm_rope2d`'s `GRP` (`8 | 16 | 32 | 64 | 256`), and `norm_fwd`/`norm_adaln_fwd`/`norm_res_fwd`/`gated_res_add`'s `WARP_ROW` and mixed-`f16` operand flags. A kernel outside a bound still compiles when a run asks for
 it. A kernel that fails or panics on a worker is compiled again by the thread that needs it, which reports the
 error. `GpuContext::release_memory` drops the pipelines workers finished that no thread took (a list of another
 shape names kernels this run never uses); ones still queued or compiling stay. Native only.
@@ -505,7 +505,8 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | bias + activation | `kernels::elementwise::bias_act` | f32 | `act(x + bias[(i / inner) % C])`, or the activation alone |
 | reduce | `kernels::reduce::reduce`, `reduce_as`, `reduce_split_as` | f32, f16 (f32 accumulation) | sum, mean, max, min over the middle axis of `[outer, R, inner]`, i.e. any dim, including mixed-dtype `F16 -> F32` / `F32 -> F16` with 2-pass split-K (`reduce_split_as`). `inner == 1`: one workgroup per row with 1-barrier 32-wide subgroup reductions (`subgroupAdd` / `subgroupMax` / `subgroupMin` + `subgroupBallot`/`subgroupShuffle` NaN propagation, portable shared-memory tree fallback); otherwise `reduce_cols` assigns four lanes per column with coalesced loads |
 | softmax / log_softmax | `kernels::reduce::softmax`, `softmax_rows` | f32, f16 (f32 max, sum and exponentials) | last dim, one workgroup per row, single-pass online softmax (Milakov–Gimelshein) caching up to 4 elements per thread in registers when `n ≤ 1024` (1 global read of `X`, 2-pass online for longer rows), using 1-barrier 32-wide `subgroupShuffleDown` + `subgroupShuffleXor` butterfly reductions with a portable shared-memory fallback |
-| LayerNorm (+ AdaLN) / RMSNorm | `kernels::layer_norm::*` (`layer_norm/{mod,adaln,shader}.rs`) | f32, f16 activations; f32 or f16 params & per-batch AdaLN scale/shift; f32 stats & param grads | last dim (`[outer, d]` / `[B, S, d]`), one 256-thread workgroup per row, `vec4` loads/stores when `d % 4 == 0`, per-thread register caching up to 4 units (`d ≤ 4096` with `VEC4`, `d ≤ 1024` scalar), 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` normalization guard, zero-copy strided `(offset, row_stride)` per-batch AdaLN `(1 + scale) * y + shift` (`norm_adaln_fwd` / `norm_adaln_bwd_dx`), and coalesced split-K `(32, 8)` column/sequence reductions (`norm_bwd_*` / `norm_adaln_bwd_*`) |
+| LayerNorm (+ AdaLN) / RMSNorm | `kernels::layer_norm::*` (`layer_norm/{mod,adaln,shader}.rs`) | f32, f16 activations; f32 or f16 params & per-batch AdaLN scale/shift; f32 stats & param grads | last dim (`[outer, d]` / `[B, S, d]`), 2-row 64-thread warp-per-row forward (`layer_norm_warp_fwd.wgsl`, zero barriers, zero shared memory) when 32-wide subgroups are active and `units ≤ 128` (`d ≤ 512` with `VEC4`), falling back to one 256-thread workgroup per row (`units ≤ 1024` register-cached or streaming above, 1-barrier 32-wide subgroup or 8-barrier portable shared-memory tree), `vec4` loads/stores when `d % 4 == 0`, extreme-scale `ldexp` normalization guard, zero-copy strided `(offset, row_stride)` per-batch AdaLN `(1 + scale) * y + shift` (`norm_adaln_fwd` / `norm_adaln_bwd_dx`), and coalesced split-K `(32, 8)` column/sequence reductions (`norm_bwd_*` / `norm_adaln_bwd_*`) |
+| [Fused Gated-Residual + LayerNorm/AdaLN & Gated-Residual Add (`norm_res_fwd`, `gated_res_add`)](#warp-per-row-normalization-and-fused-gated-residual-layernormadaln) | `kernels::layer_norm::{norm_residual_forward, gated_residual_add}` (`folo_gpu::{try_norm_residual_adaln, try_norm_residual_affine, try_gated_residual_add, try_gated_residual_add_nchw}`) | independent f32/f16 per operand (`f32` arithmetic & IEEE-754-safe `f16` stores) | Inference-only single-dispatch fusions (`ForwardPlans`-compatible, WebGPU baseline `≤ 8` storage buffers): `norm_res_fwd` (8 bindings, stats-free, optional `WRITE_X`) fuses `x_out = x + gate * (delta + delta_bias)` with LayerNorm + AdaLN (`(1 + scale) * x_hat + shift`) or affine LayerNorm (`weight * x_hat + bias`) using 2-row 64-thread barrier-free warp-per-row execution (`units ≤ 128`, `layer_norm_warp_fwd.wgsl`) or 256-thread cached/streaming/portable execution (`norm_res_fwd.wgsl`) with zero-copy strided `[B, 6*D]` / broadcast `[D]` views; `gated_res_add` (5 bindings, 100% WebGPU portable) fuses standalone `[B, S, D]` token and `[B, C, H, W]` NCHW gated residuals (wired into `DiTWorldModel`, `AifiBlock`, `VitBlock`, and `AreaAttentionBlock`) |
 | SwiGLU / SwiGLU-split | `kernels::swiglu::*` | f32, f16 (f32 register arithmetic) | fused `silu(gate) * up` (`swiglu_fwd`/`swiglu_bwd`, flat or zero-copy row-strided views) and packed `[..., 2*H] -> [..., H]` (`swiglu_split_fwd`/`swiglu_split_bwd`, 2–3 bindings), `vec4` when aligned, recomputing `sigmoid(gate)` in backward registers without saving `silu(gate)` |
 | RoPE2d & fused QKV+QK-RMSNorm+RoPE2d | `kernels::rope::{rope2d, qkv_qk_norm_rope2d_fwd, qkv_qk_norm_rope2d_bwd}` (`rope/{mod,qkv,qkv_shader}.rs`) | f32, f16 activations; independent f32, f16 weights & trig tables (f32 arithmetic) | fused 2-D spatial rotary embedding over `[B * H, h, w, 4 * q]` (`rope2d.wgsl`, `vec4` when `q % 4 == 0`, single-dispatch forward `sign = +1` and adjoint backward `sign = -1`) and single-dispatch QKV split + `ldexp` scale-safe QK-RMSNorm + 2-D RoPE forward (`qkv_norm[_rope2d]_fwd[_rstd]`) with fused `dQKV` + split-K `(32, 8)` `dW_Q`/`dW_K` backward (`qkv_norm[_rope2d]_bwd_{dx,dw}`) |
 | FlashAttention | `kernels::flash_attn::{flash_attn_forward, flash_attn_backward}` (`flash_attn/{mod,fwd_coop,fwd_scalar,bwd,bwd_coop,bwd_scalar}.rs`) | f32, f16 (online f32 softmax & `[B, H, N_q]` f32 `LSE`) | fused online-softmax FlashAttention-2 forward & atomic-free backward without materialising `[B, H, N_q, N_kv]`: `coop_mat16x16<f16> -> f32` Tensor-Core path (`hd ∈ {16, 32, …, 128}`) across all sequence lengths `N` with zero shared-memory transposes, register-resident `A` fragments, swizzled bank-conflict-free `Ss`, non-contracted `no_fma` logit scaling, coalesced `vec4<f16>` I/O, forward adaptive `BR ∈ {16, 32, 64}` / `BC ∈ {32, 64}` (`≤ 32 KiB` SMEM) with unrolled scalar `f32` accumulators and `32768.0` (`2^15`) `P` prescaling (peaked-softmax-safe), persistent `coop_mat16x16<f32, C>` backward accumulators (`OUTER ∈ {16, 32, 64}`, double-buffered register prefetch on `bwd_dq` for `hd ≤ 64`, scaled `Ps` reload for `dK`), `vec4` `bwd_d`, and subgroup-uniform finite-max `P^T`/`dS` dynamic scaling (targeting `16384.0` in `f16`, `GradScaler(65536)`- and peaked-softmax-safe with per-element `NaN`/`Inf` isolation), plus portable `vec4` tiled (32-wide subgroup shuffle / shared-memory tree fallback, `≤ 16 KiB` shared memory on `hd ≤ 64`) and general streaming (`hd ≤ 1024`) `f32`/`f16` paths with `Br = 16` small-`N` occupancy |
@@ -688,6 +689,65 @@ of the multi-workgroup spatial-split baseline while still collapsing 6 dispatche
 | `640×192` Nano P5 `[1,4,24×80,48]` | 85.6 | 15.1 | 5.65× | 84.5 | 15.6 | 5.41× | 2 → 1 |
 | `640×192` Small P5 `[1,4,24×80,64]` | 90.8 | 16.3 | 5.57× | 85.8 | 16.0 | 5.35× | 2 → 1 |
 | `640×192` Wide `[1,8,24×80,128]` | 252.7 | 78.6 | 3.22× | 216.9 | 62.5 | 3.47× | 2 → 1 |
+
+### Warp-per-row normalization and fused gated-residual LayerNorm/AdaLN
+
+Transformer blocks in `DiTWorldModel` (`folo-world`) and FOLO v2 attention/ViT backbones (`AreaAttentionBlock`,
+`AifiBlock`, `VitBlock` in `folo-vision`) spend a large share of non-GEMM inference time on narrow-width
+(`D ∈ 192..=512`) normalizations and residual-update chains (`out_proj.bias + gate * delta + residual + next LayerNorm/AdaLN`):
+
+1. **Warp-per-row forward normalization (`shaders/layer_norm_warp_fwd.wgsl`, `WARP_ROW = true`).**
+   When 32-wide subgroups are active and `units ≤ 128` (`D ≤ 512` with `vec4`), `norm_fwd`, `norm_adaln_fwd`, and
+   `norm_res_fwd` dispatch `@workgroup_size(64)` (2 independent rows per workgroup, 1 warp per row, up to 4 `vec4`
+   units cached in registers per lane) with **zero `workgroupBarrier()` calls** and **zero shared memory**. This
+   replaces 256-thread workgroups that left 62.5–93.8% of lanes idle on `D ≤ 512` rows, applies `ldexp`
+   overflow/underflow rescaling with anchor-shifted scaled mean on extreme-scale rows and NaN/±Inf handling, and
+   falls back to the 256-thread cached/streaming/portable paths for wider rows or non-subgroup adapters.
+2. **Fused gated-residual + LayerNorm/AdaLN (`norm_res_fwd`, `folo_gpu::try_norm_residual_{adaln,affine}`) and
+   standalone gated-residual add (`gated_res_add`, `folo_gpu::try_gated_residual_add[_nchw]`).**
+   `norm_res_fwd` (8 storage buffers, WebGPU baseline compatible, stats-free, optional `WRITE_X`) accumulates
+   `x + gate * (delta + delta_bias)` in `F32`, rounds once to `x.dtype()` (`x_out`), writes `x_out` when requested
+   (skipping the write on the final norm before `final_proj`), and normalizes that exact `x_out` value with AdaLN
+   or affine LayerNorm in a single dispatch while supporting independent `F32`/`F16` per-operand dtypes and
+   zero-copy strided `[B, 6*D]` / `[D]` views. `gated_res_add` (5 storage buffers, zero subgroups) fuses standalone
+   token and NCHW gated residual updates.
+
+Run `cargo bench -p folo-gpu --bench norm_residual` for paired alternating A/B micro-benchmarks (9 alternating pairs,
+median µs/call, wins, dispatch count, and max abs error). Measured on RTX 4080 SUPER (Vulkan, driver `621.01`,
+`FOLO_GPU_TENSOR_CORES=1`, release build):
+
+**`norm_res_fwd` & `gated_res_add` micro-benchmarks (RTX 4080 SUPER, 9 alternating pairs):**
+
+| Kernel & shape | F32 unfused → fused (µs) | F32 speedup | F16 / mixed unfused → fused (µs) | F16 speedup | Dispatches |
+|---|---:|---:|---:|---:|---:|
+| `norm_res_fwd` DiT-N B=1 `[1,256,256]` +bias | 13.01 → 4.15 | 3.14× (9/9) | 10.92 → 4.12 | 2.65× (9/9) | 4 → 1 |
+| `norm_res_fwd` DiT-S B=1 `[1,256,384]` +bias | 14.75 → 4.60 | 3.21× (9/9) | 10.96 → 4.30 | 2.55× (9/9) | 4 → 1 |
+| `norm_res_fwd` DiT-S B=16 `[16,256,384]` +bias | 32.76 → 12.87 | 2.55× (8/9) | 18.79 → 9.29 | 2.02× (9/9) | 4 → 1 |
+| `norm_res_fwd` DiT-M B=16 `[16,256,512]` +bias | 31.55 → 16.16 | 1.95× (9/9) | 22.62 → 11.97 | 1.89× (9/9) | 4 → 1 |
+| `norm_res_fwd` AIFI 640p `[1,400,256]` affine | 12.98 → 4.60 | 2.82× (9/9) | 15.94 → 4.11 (`F32/F16`) | 3.88× (9/9) | 4/6 → 1 |
+| `norm_res_fwd` DINOv2-S 640p `[1,1600,384]` affine | 16.16 → 6.65 | 2.43× (9/9) | 21.07 → 6.00 (`F32/F16`) | 3.51× (9/9) | 4/6 → 1 |
+| `gated_res_add` Token DiT-S B=16 `[16,256,384]` | 18.37 → 7.70 | 2.39× (9/9) | 12.65 → 5.46 | 2.32× (9/9) | 3 → 1 |
+| `gated_res_add` NCHW AreaAttn P5 `[1,256,20,20]` | 5.81 → 2.75 | 2.11× (9/9) | 13.76 → 2.74 | 5.02× (9/9) | 2/5 → 1 |
+| `gated_res_add` NCHW AreaAttn P4 B=8 `[8,128,40,40]` | 15.70 → 8.51 | 1.84× (9/9) | 26.15 → 6.24 | 4.19× (9/9) | 2/5 → 1 |
+
+**Warp-per-row standalone norms & end-to-end `ForwardPlans` models (RTX 4080 SUPER, 7 alternating `main` vs `HEAD` pairs):**
+
+| Workload (`ForwardPlans` on models) | dtype | base → head | speedup (wins) | Dispatches |
+|---|---|---:|---:|---:|
+| `layer_norm [4096×256]` (warp-per-row vs 256t) | F32 / F16 | 19.87 → 5.58 µs / 21.12 → 5.06 µs | **3.56× / 4.18×** (7/7) | 1 → 1 |
+| `layer_norm_adaln [16,256,256]` (warp-per-row vs 256t) | F32 / F16 | 20.26 → 5.51 µs / 21.88 → 5.33 µs | **3.68× / 4.10×** (7/7) | 1 → 1 |
+| `layer_norm [1600×384]` (DINOv2-S 640p, warp vs 256t) | F32 / F16 | 7.98 → 4.14 µs / 8.49 → 3.63 µs | **1.93× / 2.34×** (6/7, 7/7) | 1 → 1 |
+| `DiT-N Std` 64p 1-step B=16 (`BatchedRolloutEngine`) | F16TC | 1.997 → **1.469 ms** | **1.36× (−26.4%, 7/7)** | 168 → 138 |
+| `DiT-N Std` 64p 3-step B=1 (`RolloutEngine`) | F16TC | 1.668 → **1.440 ms** | **1.16× (−13.7%, 7/7)** | 382 → 292 |
+| `DiT-S Std` 64p 3-step B=1 (`RolloutEngine`) | F32 | 6.171 → **5.866 ms** | **1.05× (−4.9%, 6/7)** | 470 → 350 |
+| `DiT-S Std` 64p 1-step B=16 (`BatchedRolloutEngine`) | F16TC | 3.876 → **3.653 ms** | **1.06× (−5.8%, 7/7)** | 202 → 162 |
+| `DiT-N / DiT-S DiffAttn` 64p 3-step B=1 | F16TC | 3.596 → 3.280 ms / 4.961 → 4.658 ms | **1.10× / 1.07×** (5/7, 6/7) | 1012→922 / 1316→1196 |
+| `folo2-s dinov2_s` 640p B=1 (`FoloV2Model`) | F16TC / F32 | 3.808 → **3.221 ms** / 9.071 → **8.480 ms** | **1.18× (−15.4%, 7/7)** / **1.07×** (6/7) | 463→319 / 327→267 |
+| `folo2-s vit_t` 640p B=1 (`FoloV2Model`) | F16TC | 2.106 → **1.919 ms** | **1.10× (−8.9%, 6/7)** | 463 → 319 |
+| `folo2-n frontier (area_attn + aifi)` 640p B=1 | F32 | 1.273 → **1.149 ms** | **1.11× (−9.7%, 6/7)** | 138 → 131 |
+
+Small B=1 standalone norms (`256` rows) sit near the ~2.6–3.0 µs Vulkan launch floor (`1.01×–1.16×`), and GEMM/VAE-heavy
+F32 runs see smaller end-to-end relative gains (~1–5%).
 
 ### GEMM design
 
@@ -1924,7 +1984,7 @@ and folo-s from 105 to 140 / 167 to 246, on a host shared with other jobs (alter
 - Backend: no automatic compiler-level DAG fusion for arbitrary elementwise chains. Hand-fused kernels cover the hot
   detector, world, and training paths — including Conv + bias + activation (`conv2d_act`, `conv2d_act_cat`), fused
   residual convs (`conv2d_add`, `conv_halo_res`), 2× upsample convs (`conv2d_up2x`), `FlashAttention`,
-  `qkv_qk_norm_rope2d`, `qk_rmsnorm_rope2d`, `layer_norm_adaln`, `adagn_act` (GroupNorm + FiLM + activation), `swiglu`,
+  `qkv_qk_norm_rope2d`, `qk_rmsnorm_rope2d`, `layer_norm_adaln`, `norm_res_fwd`, `gated_res_add`, `adagn_act` (GroupNorm + FiLM + activation), `swiglu`,
   BatchNorm + activation, `sppf_maxpool3`, `project_upcat2x`, `peak_suppress`, `fdr_summary`, `fdr_film_silu`, `conv1x1_sites_add`,
   `ws_repconv_fold`, detection loss (`folo_gpu::detect`), multi-tensor gradient clipping (`norm_partials_many`, `scale_many`), and
   multi-tensor optimizer updates (`optimizer_step_many`, `muon_step_many`); arbitrary un-specialised elementwise

@@ -121,3 +121,7 @@ harness = false
 [[bench]]
 name = "bilinear_pts"
 harness = false
+
+[[bench]]
+name = "norm_residual"
+harness = false

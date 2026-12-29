@@ -1,12 +1,18 @@
 //! Fused WGSL LayerNorm, LayerNorm + AdaLN modulation, and RMSNorm forward and backward kernels over the
 //! last dimension (`[outer, d]` / `[B, S, d]`).
 //!
-//! Forward (`norm_fwd` / `norm_adaln_fwd`): one 256-thread workgroup per row, native `F32` or `F16`
-//! activations and params (`F32` stats/accumulation), `vec4` loads/stores when `d % 4 == 0`, per-thread
-//! register caching up to 4 units (`d <= 4096` with `VEC4`, `d <= 1024` scalar), 1-barrier 32-wide subgroup
-//! reductions with a portable 8-barrier shared-memory tree fallback, scale-normalized variance/RMS fallback
-//! for extreme finite magnitudes (`1e20`, `1e-23`, `eps = 0`), and zero-copy `(offset, row_stride)` AdaLN
-//! `scale`/`shift` views (directly binding `AdaLNZero` `[B, 6*D]` and `FiLM` `[B, 2*D]` `narrow` slices).
+//! Forward (`norm_fwd` / `norm_adaln_fwd` / `norm_res_fwd`): 2-row 64-thread warp-per-row execution
+//! (zero barriers, zero shared memory) when 32-wide subgroups are available and `units <= 128` (`d <= 512`
+//! with `VEC4`), falling back to one 256-thread workgroup per row (`units <= 1024` register-cached or
+//! streaming for wider rows, with 1-barrier subgroup or 8-barrier portable shared-memory reductions).
+//! Native `F32` or `F16` activations and params (`F32` stats/accumulation), `vec4` loads/stores when
+//! `d % 4 == 0`, scale-normalized variance/RMS fallback for extreme finite magnitudes (`1e20`, `1e-23`,
+//! `eps = 0`), and zero-copy `(offset, row_stride)` AdaLN `scale`/`shift`/`gate` views (directly binding
+//! `AdaLNZero` `[B, 6*D]` and `FiLM` `[B, 2*D]` `narrow` slices).
+//!
+//! Inference residual fusion (`residual`): `norm_res_fwd` fuses `x_out = x + gate * (delta + delta_bias)`
+//! with LayerNorm/AdaLN in a single dispatch (zero `stats` buffer writes, optional `WRITE_X`), and
+//! `gated_res_add` fuses standalone `[B, S, D]` token and `[B, C, H, W]` NCHW gated residuals.
 //!
 //! Backward:
 //! 1. `norm_bwd_dx` / `norm_adaln_bwd_dx`: one 256-thread workgroup per row computes `dx` (tracking
@@ -19,9 +25,11 @@
 //!    DiT blocks when `splits == 1`, or finishing split-K and optional affine `dw`/`db` in tiny passes.
 
 mod adaln;
+mod residual;
 mod shader;
 
 pub use adaln::{AdalnBuf, layer_norm_adaln_backward, layer_norm_adaln_forward};
+pub use residual::{GatedResAddConfig, NormResConfig, gated_residual_add, norm_residual_forward};
 pub(super) use shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, row_norm_common};
 
 use super::{
@@ -36,6 +44,8 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 /// Max per-row units (`d / 4` when `VEC4`, else `d`) cached in per-thread registers (4 units × 256 threads).
 pub(super) const NORM_ROW_CACHE_MAX: usize = 1024;
+/// Max per-row units handled by one 32-lane subgroup (4 units × 32 lanes = 128 units; `d <= 512` with `VEC4`).
+pub(crate) const NORM_WARP_CACHE_MAX: usize = 128;
 /// Minimum `outer` rows before splitting `dweight` / `dbias` / AdaLN column reduction.
 pub(super) const DWB_SPLIT_MIN_OUTER: usize = 256;
 /// Minimum rows per split chunk for `dweight` / `dbias` / AdaLN column reduction.
@@ -56,7 +66,7 @@ static NORM_BWD_PARAM: KernelDef = KernelDef::generated("norm_bwd_param", &[R, R
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(super) static DEFS: &[super::KernelGroup] =
-    &[&[&NORM_FWD, &NORM_BWD_DX, &NORM_BWD_DWB, &NORM_BWD_PARAM], adaln::ADALN_DEFS];
+    &[&[&NORM_FWD, &NORM_BWD_DX, &NORM_BWD_DWB, &NORM_BWD_PARAM], adaln::ADALN_DEFS, residual::RESIDUAL_DEFS];
 
 pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
     if !eps.is_finite() || eps < 0.0 {
@@ -66,12 +76,14 @@ pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
 }
 
 /// Construct the shared specialization for row normalization.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn row_norm_spec(
     ctx: &GpuContext,
     rms: Option<bool>,
     vec4: bool,
     units: usize,
     dtype: DType,
+    allow_warp: bool,
     has_flags: &[(&'static str, bool)],
     f16_flags: &[(&'static str, bool)],
 ) -> Spec {
@@ -82,13 +94,16 @@ pub(super) fn row_norm_spec(
     for &(k, v) in has_flags {
         sp = sp.bool(k, v);
     }
-    spec_opt_flags(
+    let sg = use_subgroups(ctx);
+    let warp_row = allow_warp && sg && units <= NORM_WARP_CACHE_MAX;
+    let sp = spec_opt_flags(
         sp.bool("VEC4", vec4)
             .bool("CACHE", units <= NORM_ROW_CACHE_MAX)
             .f16(dtype == DType::F16)
-            .subgroups(use_subgroups(ctx)),
+            .subgroups(sg),
         f16_flags,
-    )
+    );
+    spec_opt_flags(sp, &[("WARP_ROW", warp_row)])
 }
 
 pub(super) fn check_param_buf(
@@ -140,12 +155,21 @@ fn norm_forward_impl(
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
     check_u32_span(prod(&[outer, units])?, op)?;
+    let warp_row = use_subgroups(ctx) && units <= NORM_WARP_CACHE_MAX;
+    let grid = if warp_row {
+        let g = ctx.grid_1d(outer.div_ceil(2) as u64 * 64, 64)?;
+        residual::check_warp_row_grid(g, op)?;
+        g
+    } else {
+        ctx.grid_1d(outer as u64 * 256, 256)?
+    };
     let spec = row_norm_spec(
         ctx,
         Some(rms),
         vec4,
         units,
         dtype,
+        true,
         &[("HAS_W", weight.is_some()), ("HAS_B", bias.is_some())],
         &[
             ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16)),
@@ -161,7 +185,7 @@ fn norm_forward_impl(
         &k,
         &[x, weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b), y, mean_buf, rstd],
         &p,
-        ctx.grid_1d(outer as u64 * 256, 256)?,
+        grid,
     )
 }
 
@@ -249,6 +273,7 @@ fn norm_backward_impl(
         vec4,
         units,
         dtype,
+        false,
         &[("HAS_W", weight.is_some())],
         &[("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16))],
     );

@@ -80,7 +80,10 @@ x1_hat = (1 - tau) * c_last + delta,   v_theta = (x1_hat - x_t) / max(1 - t, 0.0
   `folo_gpu::qk_rmsnorm_rope2d` for both `Q` and `K` (`4 → 2` dispatches per block) on every GPU with
   `max_storage_buffers >= 7`, while standard `MultiHeadAttention` (`DiTBlock` & `BottleneckAttnBlock`) keeps
   1-dispatch packed `qkv_qk_norm_rope2d` on `>= 10`-buffer GPUs and automatically routes through 7-buffer
-  `folo_gpu::qk_rmsnorm_rope2d` on 7–9 buffer WebGPU adapters.
+  `folo_gpu::qk_rmsnorm_rope2d` on 7–9 buffer WebGPU adapters. On single-stream `DiTWorldModel` (`mhc_streams < 2`)
+  with `autocast_dtype().is_none()`, every block pipelines `out_proj.bias + gate + residual + next LayerNorm/AdaLN`
+  into 8-buffer `folo_gpu::try_norm_residual_adaln` (`norm_res_fwd`, skipping `x_out` writeback on `final_norm`),
+  and uses 5-buffer `folo_gpu::try_gated_residual_add` (`gated_res_add`) at loop/memory boundaries.
 - **Spatial codec boundary (`SpatialCodec`, `WorldVae`, `LatentFlowWorldModel`):** `PixelIdentityCodec`
   maps RGB pixels `[0, 1]` ↔ `[-1, 1]` (`latent_channels = 3`, `spatial_downsample = 1`), while
   `WorldVae` implements a compact ResNet-style convolutional VAE (`4×` or `8×` spatial downsampling,

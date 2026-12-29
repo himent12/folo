@@ -90,13 +90,16 @@ CPU int8 inference is also supported in `model::quant`):
   fused-friendly `DWConv5×5` residual PE on `V` inside `HyperContext`, `area_attn` adds P4 Area Self-Attention (`A2` +
   `DWConv7×7` PE + zero-init `gamma1`/`gamma2`; on CPU `F32` `no_grad` it computes per-area online-softmax multi-head
   attention directly from contiguous NCHW Q/K/V slices in-place onto `pe` and fuses LayerScale residuals without
-  intermediate permute or scale allocations), `aifi_layers` (`0..=4`) adds P5 2-D sinusoidal-PE Transformer Encoder
-  layers (zero-init `gamma1`/`gamma2`), `fdr_cls_ctx` injects zero-init `cls_proj(feat_cls)` into `LoopedFdrHead`,
+  intermediate permute or scale allocations; on GPU `no_grad` without autocast it fuses NCHW LayerScale residuals via
+  `folo_gpu::try_gated_residual_add_nchw`), `aifi_layers` (`0..=4`) adds P5 2-D sinusoidal-PE Transformer Encoder
+  layers (zero-init `gamma1`/`gamma2`, pipelining GPU `no_grad` residual+bias+LayerNorm via
+  `folo_gpu::try_norm_residual_affine` and `try_gated_residual_add`), `fdr_cls_ctx` injects zero-init `cls_proj(feat_cls)` into `LoopedFdrHead`,
   `fdr_edge_sample` (requiring `fdr_loops > 0`) samples compressed box features `edge_in(feat_box)` at the 4
   predicted boundary midpoints inside every FDR step via `fdr_edge_sample` and adds zero-init `edge_proj` before
   `SiLU`, `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"vit_t"`, `model/v2/vit_backbone.rs`) swaps `BackboneV2`
   for a pure-Rust/WGSL Windowed+Global ViT + Spatial Tuning Adapter (`VitStaBackbone`) compatible with `NeckV2`,
-  `LazyAlignHead`, `ForwardPlans`, opt-in training-only per-block gradient checkpointing (`grad_checkpoint` via
+  `LazyAlignHead`, `ForwardPlans` (pipelining GPU `no_grad` residual+bias+LayerNorm via
+  `folo_gpu::try_norm_residual_affine` and `try_gated_residual_add`, disabled inside `grad_checkpoint` closures), opt-in training-only per-block gradient checkpointing (`grad_checkpoint` via
   `folo_nn::checkpoint_module`, reflected in `auto_batch/footprint.rs` with zero `no_grad`/`ForwardPlans` overhead and
   omitted from inference `ModelConfig`), and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
   and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) attach `SparseQueryRefiner`

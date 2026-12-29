@@ -16,6 +16,7 @@ mod group_norm_film_act;
 mod index;
 mod matmul;
 mod norm;
+mod norm_residual;
 mod pooling;
 mod reduce;
 mod transfer;
