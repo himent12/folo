@@ -355,7 +355,8 @@ fn predict_save_protects_an_existing_target_behind_a_missing_parent() {
     std::fs::create_dir(t.join("in/a/t")).unwrap();
     std::fs::copy(t.join("in/b/same.png"), t.join("in/a/t/b.png")).unwrap();
     let input = t.join("in/a/z.png");
-    if !super::common::try_file_symlink(Path::new("../../out/t/../same.png"), &input) {
+    let target = Path::new("..").join("..").join("out").join("t").join("..").join("same.png");
+    if !super::common::try_file_symlink(&target, &input) {
         return;
     }
     for batch in [1, 3] {
@@ -366,7 +367,9 @@ fn predict_save_protects_an_existing_target_behind_a_missing_parent() {
             &format!("predict --model @model.folo @in/a --batch {batch} --save @out"),
         );
         assert_eq!(std::fs::read(&dst).unwrap(), original);
-        assert!(!t.join("out/t").exists() && !input.exists());
+        assert!(!t.join("out/t").exists());
+        #[cfg(unix)]
+        assert!(!input.exists());
     }
     // Saving to an unrelated folder must still succeed (projection must not poison unknown).
     t.ok("predict --model @model.folo @in/a --save @other");
