@@ -1171,11 +1171,11 @@ projection (**319.3 FPS** F16 with `fusion=ON, ant=ON`), `set_emit_anticipated(b
 speculative null-action next-frame decoding (**464.4 FPS** F16 with `rd=OFF`), plus O(1)-forked multi-step
 `anticipate(&actions)` returning `Vec<AnticipatedStep>` without mutating live stream state.
 
-With `pixel_perception = true`, the GPU streaming path normalizes each observed frame once. The d4 VAE
-encodes it before plan replay. The detection plan reads the same RGB tensor for the perception encoder
-and rolls only the VAE latents into the context. A one-frame context keeps the new latent directly.
-Resets, scene cuts, reliability gating, ranking options and unsupported candidate decoding still use eager
-execution for these models.
+With `pixel_perception = true`, the d4 VAE and the perception encoder share one normalized RGB tensor
+per observed frame. On GPU this saves a second upload. Only VAE latents enter the rolling context.
+A one-frame context keeps the new latent directly. GPU plans encode the frame before replay.
+Resets, scene cuts, reliability gating, ranking options and unsupported candidate decoding use the same
+shared input during eager execution.
 
 Clearing the pending detection prior with `set_pending_prior(None)` preserves recurrent memory
 predicted for a passive observation, including when anticipation used sampled noise. Both execution

@@ -5,7 +5,6 @@ use folo_core::{Tensor, no_grad, with_autocast};
 use folo_data::Image;
 use folo_vision::model::HeadMode;
 use folo_vision::nms::Detection;
-use folo_world::image_to_neg_one_tensor;
 
 use crate::error::Result;
 use crate::model::{FoloOmniModel, OmniNeckFeatures, OmniPerceptionContext, PreparedObjectPrior};
@@ -15,7 +14,7 @@ use crate::uncertainty::surprise::{
 };
 
 use super::super::OmniModel;
-use super::super::helpers::{encode_single_frame, ensure_tight_dense};
+use super::super::helpers::{encode_latent_and_rgb, encode_single_frame, ensure_tight_dense};
 use super::super::rollout::OmniRolloutState;
 use super::{PriorStepOut, TemporalDetectEngine, TemporalDetectOutput};
 
@@ -167,18 +166,15 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         })
     }
 
-    fn encode_percept_neck(
-        &self,
-        frame: &Image,
-        frame_latent: &Tensor,
-    ) -> Result<(OmniNeckFeatures, Tensor)> {
-        let omni = self.rollout.omni_model();
-        let frame_percept = if omni.config().pixel_perception {
-            image_to_neg_one_tensor(frame, self.rollout.device(), self.rollout.dtype())?
-        } else {
-            frame_latent.clone()
-        };
-        encode_neck_and_scene(omni, &frame_percept)
+    /// Prepare dynamics and perception inputs with one RGB conversion and device upload.
+    fn eager_frame_inputs(&self, frame: &Image, caller: &str) -> Result<(Tensor, Tensor)> {
+        let model = self.rollout.model();
+        let (device, dtype) = (self.rollout.device(), self.rollout.dtype());
+        if self.rollout.omni_model().config().pixel_perception && !model.codec().is_pixel_identity() {
+            return encode_latent_and_rgb(model, frame, device, dtype, caller);
+        }
+        let input = encode_single_frame(model, frame, device, dtype, caller)?;
+        Ok((input.clone(), input))
     }
 
     pub(super) fn run_cold_start_frame(
@@ -188,19 +184,13 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame_index: u64,
         caller: &str,
     ) -> Result<TemporalDetectOutput> {
-        let frame_latent = encode_single_frame(
-            self.rollout.model(),
-            prepared_frame,
-            self.rollout.device(),
-            self.rollout.dtype(),
-            caller,
-        )?;
-
         let _ng = no_grad();
         with_autocast(false, || -> Result<TemporalDetectOutput> {
+            let (frame_latent, perception) = self.eager_frame_inputs(prepared_frame, caller)?;
             let omni = self.rollout.omni_model();
             let [img_w, img_h] = omni.config().image_size;
-            let (neck_raw, scene_vec) = self.encode_percept_neck(prepared_frame, &frame_latent)?;
+            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &perception)?;
+            drop(perception);
             let (head, cls_maps_det) =
                 omni.detect_head.forward_with_cls_maps_mode(&neck_raw, [img_h, img_w], true)?;
             let detections = head.detections(&self.nms, self.iou_alpha)?.pop().unwrap_or_default();
@@ -252,21 +242,17 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
         frame: &Image,
         prev_action_tensor: Option<&Tensor>,
     ) -> Result<TemporalDetectOutput> {
-        let frame_latent = encode_single_frame(
-            self.rollout.model(),
-            frame,
-            self.rollout.device(),
-            self.rollout.dtype(),
-            "TemporalDetectEngine::detect_next",
-        )?;
         let context_len = self.rollout.model().config().context_len;
         let use_history = self.rollout.model().supports_action_history() && context_len > 1;
 
         let _ng = no_grad();
         with_autocast(false, || -> Result<TemporalDetectOutput> {
+            let (frame_latent, perception) =
+                self.eager_frame_inputs(frame, "TemporalDetectEngine::detect_next")?;
             let omni = self.rollout.omni_model();
             let [img_w, img_h] = omni.config().image_size;
-            let (neck_raw, scene_vec) = self.encode_percept_neck(frame, &frame_latent)?;
+            let (neck_raw, scene_vec) = encode_neck_and_scene(omni, &perception)?;
+            drop(perception);
             let prev_state = self.rollout.state();
             let next_action_history = self.roll_action_history(prev_action_tensor, None)?;
 

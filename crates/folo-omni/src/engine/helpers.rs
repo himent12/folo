@@ -890,8 +890,25 @@ pub(crate) fn encode_single_frame<M: OmniModel + ?Sized>(
     encode_neg_one_batch_via_codec(model, &neg1, 1, device, dtype, caller)
 }
 
-/// Validate and normalize once when both RGB perception and the codec need the frame.
-pub(super) fn normalize_single_frame<M: OmniModel + ?Sized>(
+/// Return the dynamics latent and the exact RGB tensor used to build it. A split perception
+/// encoder needs the original normalized pixels, not a reconstruction of the latent.
+pub(super) fn encode_latent_and_rgb<M: OmniModel + ?Sized>(
+    model: &M,
+    frame: &Image,
+    device: Device,
+    dtype: DType,
+    caller: &str,
+) -> Result<(Tensor, Tensor)> {
+    let _ng = no_grad();
+    with_autocast(false, || {
+        let rgb = normalize_single_frame(model, frame, device, dtype, caller)?;
+        let latent = encode_neg_one_batch_via_codec(model, &rgb, 1, device, dtype, caller)?;
+        Ok((latent, rgb))
+    })
+}
+
+/// Validate and normalize a single frame.
+fn normalize_single_frame<M: OmniModel + ?Sized>(
     model: &M,
     frame: &Image,
     device: Device,
@@ -905,7 +922,8 @@ pub(super) fn normalize_single_frame<M: OmniModel + ?Sized>(
         frame.width,
         frame.height
     );
-    Ok(image_to_neg_one_tensor(frame, device, dtype)?)
+    let _ng = no_grad();
+    with_autocast(false, || Ok(image_to_neg_one_tensor(frame, device, dtype)?))
 }
 
 /// Sample step noise with the rollout stream, independent of the action prior.

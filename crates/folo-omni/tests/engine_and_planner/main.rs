@@ -6,6 +6,7 @@
 pub mod common;
 
 mod batched;
+mod eager_rgb_reuse;
 mod fast_inference_mpc;
 mod fused_and_frontier;
 mod neck_algebra_parity;
