@@ -18,19 +18,23 @@ use crate::profile;
 /// Differentiable fused GPU 2-D bilinear point sampling: given `feat: [B, C, H, W]` (`F32` or `F16`),
 /// pixel-space coordinates `px: [B, M]` (`F32`), `py: [B, M]` (`F32`), positive finite `stride`, and
 /// group size `pts >= 1` (`M = K · pts`), samples `feat` at
-/// `(clamp(px / stride - 0.5, 0, W - 1), clamp(py / stride - 0.5, 0, H - 1))` in `F32` arithmetic
-/// and returns `[B, K, C · pts]` in `F32` with layout `[B, K, C, pts]`.
+/// `(min_num(max_num(px / stride - 0.5, 0), W - 1), min_num(max_num(py / stride - 0.5, 0), H - 1))`
+/// (`NaN -> 0.0`, matching `folo-core::Tensor::clamp`) in `F32` arithmetic and returns `[B, K, C · pts]`
+/// in `F32` with exact `[B, K, C, pts]` layout.
 ///
 /// For `pts == 1`, the output is `[B, M, C]`; for `pts == 9`, the output matches
-/// `SparseQueryRefiner::sample_9pt_level` (`[B, K, d_s, 9]` flattened to `[B, K, 9 · d_s]`) directly
-/// with zero transpose, zero contiguous copy, and zero 4× intermediate gather allocation.
+/// `SparseQueryRefiner::sample_9pt_level`'s `[B, K, d_s, 9]` layout and checkpoint weights directly
+/// (within FMA tolerance `<= 1e-5` F32 / `<= 1e-2` F16 vs unfused) with zero transpose, zero contiguous
+/// copy, and zero 4× intermediate gather allocation.
 ///
-/// Under `!is_grad_enabled()` (or detached inputs), runs in a single `bilinear_pts_fwd` dispatch with
-/// zero autograd tape overhead (`ForwardPlans`-compatible). Under `is_grad_enabled()`, attaches a
-/// [`Tensor::custom_op_only_saved`] node saving only `(px, py)` when coordinates are frozen (e.g.,
-/// CDN queries, pinning zero `feat` activations on the tape) or `(feat, px, py)` when coordinates
-/// require gradients, computing `d_feat` deterministically with zero float atomics (`bilinear_pts_bwd_mark`
-/// and `bilinear_pts_bwd_accum`) and `d_px`/`d_py` via atomic-free per-point reduction
+/// Under `!is_grad_enabled()` (or detached inputs), contiguous `F32` / `shader_f16`-capable `F16`
+/// inputs run in a single `bilinear_pts_fwd` dispatch with zero autograd tape overhead
+/// (`ForwardPlans`-compatible; non-contiguous views gather first and `!shader_f16` casts `F16` on
+/// device). Under `is_grad_enabled()`, attaches a [`Tensor::custom_op_only_saved`] node saving only
+/// `(px, py)` when coordinates are frozen (e.g., CDN queries, pinning zero `feat` activations on the
+/// tape) or `(feat, px, py)` when coordinates require gradients, computing `d_feat` deterministically
+/// with integer `atomicOr` marking and zero floating-point atomics (`bilinear_pts_bwd_mark` and
+/// `bilinear_pts_bwd_accum`) and `d_px`/`d_py` via atomic-free per-point reduction
 /// (`bilinear_pts_bwd_coords`). When `!shader_f16` and `feat` is `F16`, casts to `F32` on-device with
 /// zero host-device syncs.
 ///

@@ -8,10 +8,23 @@ use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
 use folo_gpu::{set_storage_preflight_cap, try_bilinear_pts_sample};
 
 use super::{
-    PoisonGuard, TEST_LOCK, assert_modified_in_place, assert_ops, assert_registered, assert_slice_close,
-    check_replay, dev_unif, f32_bits, f32s, full_on, gpu_finite_diff_sampled, leaf, leaf_vec,
-    measure_vram_delta, private_dev_with_buffers, private_no_f16_dev, rounded, to_dev, zeros_on,
+    PoisonGuard, TEST_LOCK, assert_modified_in_place, assert_nan_pattern_matches, assert_ops,
+    assert_registered, assert_slice_close, check_nan_grads, check_replay, dev_unif, f32_bits, f32s, full_on,
+    gpu_finite_diff_sampled, gpu_vec, leaf, leaf_vec, measure_vram_delta, private_dev_with_buffers,
+    private_no_f16_dev, rounded, to_dev, zeros_on,
 };
+
+struct PreflightCapGuard(Option<u64>);
+impl PreflightCapGuard {
+    fn set(cap: u64) -> Self {
+        Self(set_storage_preflight_cap(Some(cap)))
+    }
+}
+impl Drop for PreflightCapGuard {
+    fn drop(&mut self) {
+        set_storage_preflight_cap(self.0);
+    }
+}
 
 fn unfused_bilinear_pts_ref(feat: &Tensor, px: &Tensor, py: &Tensor, stride: f32, pts: usize) -> Tensor {
     let (b, c, h, w) = feat.dims4().unwrap();
@@ -407,18 +420,106 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
         with_no_grad(|| fg_cdn.copy_from(&fg_cdn.add_scalar(1.0).unwrap()).unwrap());
         assert!(y_cdn.backward().is_ok());
 
-        // NaN propagation (px = NaN, grad_out = NaN).
-        let mut px_nan = vec![8.0f32; 9];
-        px_nan[2] = f32::NAN;
-        let fn_g = dev_unif([1, 2, 3, 3], -1.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();
-        let pxn_g = leaf_vec(px_nan, [1, 9], dev, DType::F32);
-        let pyn_g = leaf_vec(vec![8.0f32; 9], [1, 9], dev, DType::F32);
-        let yn = try_bilinear_pts_sample(&fn_g, &pxn_g, &pyn_g, 8.0, 9).unwrap().unwrap();
-        let yn_v = f32s(&yn);
-        assert!(yn_v[2].is_nan() && yn_v[11].is_nan() && yn_v[0].is_finite());
-        let gn = yn.backward_with(&full_on([1, 1, 18], 1.0, DType::F32, dev)).unwrap();
-        assert!(f32s(gn.get(&pxn_g).unwrap())[2].is_nan() && f32s(gn.get(&pyn_g).unwrap())[2].is_nan());
-        assert!(f32s(gn.get(&fn_g).unwrap()).iter().all(|v| v.is_finite()));
+        // Exact folo-core NaN-coordinate parity (px=NaN, py=NaN, and both=NaN clamp cleanly to 0.0
+        // with zero coord grad on the NaN axis while preserving the finite axis and d_feat).
+        {
+            let f_nan_c = Tensor::rand_uniform([1, 3, 3, 4], -1.2, 1.2, &mut rng);
+            let mut px_nan_v = vec![12.0f32; 9];
+            let mut py_nan_v = vec![10.0f32; 9];
+            px_nan_v[1] = f32::NAN;
+            py_nan_v[2] = f32::NAN;
+            px_nan_v[3] = f32::NAN;
+            py_nan_v[3] = f32::NAN;
+            let px_nan_c = Tensor::from_vec(px_nan_v, [1, 9]).unwrap();
+            let py_nan_c = Tensor::from_vec(py_nan_v, [1, 9]).unwrap();
+            let u_nan_c = Tensor::rand_uniform([1, 1, 27], -0.8, 0.8, &mut rng);
+
+            let (fr, pxr, pyr) = (
+                f_nan_c.detach().requires_grad_(),
+                px_nan_c.detach().requires_grad_(),
+                py_nan_c.detach().requires_grad_(),
+            );
+            let yr = unfused_bilinear_pts_ref(&fr, &pxr, &pyr, 8.0, 9);
+            let gr = yr.backward_with(&u_nan_c).unwrap();
+
+            let (fg_n, pxg_n, pyg_n) = (
+                leaf(&f_nan_c, dev, DType::F32),
+                leaf(&px_nan_c, dev, DType::F32),
+                leaf(&py_nan_c, dev, DType::F32),
+            );
+            let yg_n = try_bilinear_pts_sample(&fg_n, &pxg_n, &pyg_n, 8.0, 9).unwrap().unwrap();
+            let gg_n = yg_n.backward_with(&to_dev(&u_nan_c, dev, DType::F32)).unwrap();
+            assert_slice_close(&f32s(&yg_n), &f32s(&yr), 2e-5, 2e-5, "nan coord fwd");
+            assert_slice_close(
+                &f32s(gg_n.get(&fg_n).unwrap()),
+                &f32s(gr.get(&fr).unwrap()),
+                5e-5,
+                5e-5,
+                "nan coord df",
+            );
+            assert_slice_close(
+                &f32s(gg_n.get(&pxg_n).unwrap()),
+                &f32s(gr.get(&pxr).unwrap()),
+                5e-5,
+                5e-5,
+                "nan coord dpx",
+            );
+            assert_slice_close(
+                &f32s(gg_n.get(&pyg_n).unwrap()),
+                &f32s(gr.get(&pyr).unwrap()),
+                5e-5,
+                5e-5,
+                "nan coord dpy",
+            );
+            assert_eq!(f32s(gg_n.get(&pxg_n).unwrap())[1], 0.0);
+            assert_eq!(f32s(gg_n.get(&pyg_n).unwrap())[2], 0.0);
+            assert_eq!(f32s(gg_n.get(&pxg_n).unwrap())[3], 0.0);
+            assert_eq!(f32s(gg_n.get(&pyg_n).unwrap())[3], 0.0);
+        }
+
+        // Real grad_out = NaN propagation across interior, clamped OOB, and singleton 1x1 axes.
+        for &(h_n, w_n, px_vals, py_vals, tag) in &[
+            (
+                3usize,
+                3usize,
+                [10.0f32, -8.0, 14.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+                [10.0f32, -8.0, 14.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+                "grad_nan interior+oob",
+            ),
+            (
+                1usize,
+                1usize,
+                [4.0f32, -4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+                [4.0f32, -4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+                "grad_nan singleton 1x1",
+            ),
+        ] {
+            let f_c = Tensor::rand_uniform([1, 2, h_n, w_n], -1.0, 1.0, &mut rng);
+            let px_c = Tensor::from_vec(px_vals.to_vec(), [1, 9]).unwrap();
+            let py_c = Tensor::from_vec(py_vals.to_vec(), [1, 9]).unwrap();
+            let mut u_v = vec![0.5f32; 18];
+            u_v[0] = f32::NAN;
+            u_v[1] = f32::NAN;
+            let u_c = Tensor::from_vec(u_v, [1, 1, 18]).unwrap();
+
+            let (fr, pxr, pyr) = (
+                f_c.detach().requires_grad_(),
+                px_c.detach().requires_grad_(),
+                py_c.detach().requires_grad_(),
+            );
+            let yr = unfused_bilinear_pts_ref(&fr, &pxr, &pyr, 8.0, 9);
+            let gr = yr.backward_with(&u_c).unwrap();
+
+            let (fg_u, pxg_u, pyg_u) =
+                (leaf(&f_c, dev, DType::F32), leaf(&px_c, dev, DType::F32), leaf(&py_c, dev, DType::F32));
+            let yg_u = try_bilinear_pts_sample(&fg_u, &pxg_u, &pyg_u, 8.0, 9).unwrap().unwrap();
+            let gg_u = yg_u.backward_with(&gpu_vec(f32s(&u_c), [1, 1, 18], dev, DType::F32)).unwrap();
+            assert_nan_pattern_matches(&yg_u, &yr, 2e-5, 2e-5, tag);
+            check_nan_grads(&gg_u, &gr, &[(&fg_u, &fr), (&pxg_u, &pxr), (&pyg_u, &pyr)], 5e-5, tag);
+            assert!(f32s(gg_u.get(&pxg_u).unwrap())[0].is_nan());
+            assert_eq!(f32s(gg_u.get(&pxg_u).unwrap())[1], 0.0);
+            assert_eq!(f32s(gg_u.get(&pyg_u).unwrap())[1], 0.0);
+        }
 
         // Zero-dim cases under PoisonGuard: B=0, C=0, K=0, H=0.
         let zf_c = zeros_on([1, 0, 3, 3], DType::F32, dev).requires_grad_();
@@ -456,17 +557,19 @@ fn bilinear_pts_fd_edges_nan_poison_partial_grads_and_determinism() {
         let zc0 = zeros_on([0, 9], DType::F32, dev);
         assert!(try_bilinear_pts_sample(&ovf_r, &zc0, &zc0, 8.0, 9).unwrap().is_none());
 
-        // Storage cap fallback when even R=1 bitmap doesn't fit.
-        let prev = set_storage_preflight_cap(Some(256));
-        let fb = try_bilinear_pts_sample(
-            &dev_unif([1, 2, 4, 4], -1.0, 1.0, dev, DType::F32, &mut rng).requires_grad_(),
-            &dev_unif([1, 2700], 0.0, 32.0, dev, DType::F32, &mut rng),
-            &dev_unif([1, 2700], 0.0, 32.0, dev, DType::F32, &mut rng),
-            8.0,
-            9,
-        );
-        set_storage_preflight_cap(prev);
-        assert!(fb.unwrap().is_none());
+        // Bitmap-only storage cap fallback: B=64, C=H=W=M=pts=1 -> feat/px/py/out are 256 B each (fit 512 B),
+        // while even the R=1 occupancy bitmap is 64 * 1 * 1 * 16 = 1024 B > 512 B -> Ok(None).
+        {
+            let _cap = PreflightCapGuard::set(512);
+            let f_bm = dev_unif([64, 1, 1, 1], -1.0, 1.0, dev, DType::F32, &mut rng).requires_grad_();
+            let px_bm = dev_unif([64, 1], 0.0, 1.0, dev, DType::F32, &mut rng);
+            let py_bm = dev_unif([64, 1], 0.0, 1.0, dev, DType::F32, &mut rng);
+            assert!(try_bilinear_pts_sample(&f_bm, &px_bm, &py_bm, 1.0, 1).unwrap().is_none());
+            // Under no_grad (no bitmap needed), the same 256 B tensors succeed!
+            assert!(
+                with_no_grad(|| try_bilinear_pts_sample(&f_bm, &px_bm, &py_bm, 1.0, 1).unwrap()).is_some()
+            );
+        }
     }
 
     // 3. 16-replay bitwise determinism under heavy collisions (DIRECT 4x4 & BUCKETED 60x60).

@@ -1,11 +1,31 @@
 //! Differentiable top-K DFL box decoding, 9-point multi-scale bilinear feature sampling,
 //! query geometry embeddings, and pairwise geometric relation features for [`super::SparseQueryRefiner`].
 
+use folo_core::backend::View;
 use folo_core::{DType, Error as CoreError, Tensor, is_grad_enabled, no_grad};
 use folo_nn::Result;
 use rayon::prelude::*;
 
 const PAR_ELEMS_THRESHOLD: usize = 32_768;
+
+fn cpu_f32_contiguous(t: &Tensor) -> folo_core::Result<Tensor> {
+    let t = if t.dtype() == DType::F32 { t.detach() } else { t.detach().to_dtype(DType::F32)? };
+    if t.is_contiguous() { Ok(t) } else { t.contiguous() }
+}
+
+fn view_f32_slice<'a>(v: &View<'a>, op: &'static str) -> folo_core::Result<&'a [f32]> {
+    let data = v.storage.as_cpu(op)?.as_f32(op)?;
+    let range = v.layout.contiguous_range().ok_or_else(|| CoreError::InvalidShape {
+        op,
+        shape: v.layout.shape().clone(),
+        msg: "expected contiguous view".into(),
+    })?;
+    data.get(range).ok_or_else(|| CoreError::InvalidShape {
+        op,
+        shape: v.layout.shape().clone(),
+        msg: "view exceeds storage bounds".into(),
+    })
+}
 
 /// Decoded top-K boxes in input-pixel coordinates (all `[B, K]` in `F32`, differentiable w.r.t. `box_raw`).
 pub(super) struct TopkBoxes {
@@ -119,32 +139,17 @@ struct BilinearTap {
     wy1: f32,
     in_x: bool,
     in_y: bool,
-    is_nan: bool,
 }
 
 #[inline]
 fn decode_bilinear_tap(px: f32, py: f32, h: usize, w: usize, stride: f32) -> BilinearTap {
-    if px.is_nan() || py.is_nan() {
-        return BilinearTap {
-            p00: 0,
-            p01: 0,
-            p10: 0,
-            p11: 0,
-            wx0: 0.0,
-            wx1: 0.0,
-            wy0: 0.0,
-            wy1: 0.0,
-            in_x: false,
-            in_y: false,
-            is_nan: true,
-        };
-    }
     let max_x = (w - 1) as f32;
     let max_y = (h - 1) as f32;
     let raw_x = px / stride - 0.5;
     let raw_y = py / stride - 0.5;
-    let gx = raw_x.clamp(0.0, max_x);
-    let gy = raw_y.clamp(0.0, max_y);
+    // Match folo-core's `clamp(0.0, max)` (`min_num(max_num(raw, 0.0), max)`): NaN maps cleanly to 0.0.
+    let gx = raw_x.max(0.0).min(max_x);
+    let gy = raw_y.max(0.0).min(max_y);
     let x0 = (gx.floor() as usize).min(w - 1);
     let y0 = (gy.floor() as usize).min(h - 1);
     let x1 = (x0 + 1).min(w - 1);
@@ -164,9 +169,8 @@ fn decode_bilinear_tap(px: f32, py: f32, h: usize, w: usize, stride: f32) -> Bil
         wx1,
         wy0,
         wy1,
-        in_x: raw_x >= 0.0 && raw_x <= max_x,
-        in_y: raw_y >= 0.0 && raw_y <= max_y,
-        is_nan: false,
+        in_x: !raw_x.is_nan() && raw_x >= 0.0 && raw_x <= max_x,
+        in_y: !raw_y.is_nan() && raw_y >= 0.0 && raw_y <= max_y,
     }
 }
 
@@ -198,7 +202,6 @@ fn cpu_sample_9pt_fwd(
             wy1: 0.0,
             in_x: false,
             in_y: false,
-            is_nan: false,
         }; 9];
         for pi in 0..9 {
             taps[pi] = decode_bilinear_tap(px[m0 + pi], py[m0 + pi], h, w, stride);
@@ -208,15 +211,11 @@ fn cpu_sample_9pt_fwd(
             let fc = &feat_b[ci * hw..(ci + 1) * hw];
             let dst = &mut out_q[ci * 9..(ci + 1) * 9];
             for (d, &t) in dst.iter_mut().zip(&taps) {
-                *d = if t.is_nan {
-                    f32::NAN
-                } else {
-                    let w00 = t.wy0 * t.wx0;
-                    let w01 = t.wy0 * t.wx1;
-                    let w10 = t.wy1 * t.wx0;
-                    let w11 = t.wy1 * t.wx1;
-                    w11.mul_add(fc[t.p11], w10.mul_add(fc[t.p10], w01.mul_add(fc[t.p01], w00 * fc[t.p00])))
-                };
+                let w00 = t.wy0 * t.wx0;
+                let w01 = t.wy0 * t.wx1;
+                let w10 = t.wy1 * t.wx0;
+                let w11 = t.wy1 * t.wx1;
+                *d = w11.mul_add(fc[t.p11], w10.mul_add(fc[t.p10], w01.mul_add(fc[t.p01], w00 * fc[t.p00])));
             }
         }
     };
@@ -261,7 +260,6 @@ fn cpu_sample_9pt_bwd_batch(
             wy1: 0.0,
             in_x: false,
             in_y: false,
-            is_nan: false,
         }; 9];
         for pi in 0..9 {
             taps[pi] = decode_bilinear_tap(px_b[m0 + pi], py_b[m0 + pi], h, w, stride);
@@ -271,9 +269,6 @@ fn cpu_sample_9pt_bwd_batch(
                 let df_c = &mut df[ci * hw..(ci + 1) * hw];
                 let g_c = &grad_q[ci * 9..(ci + 1) * 9];
                 for (&g, &t) in g_c.iter().zip(&taps) {
-                    if t.is_nan {
-                        continue;
-                    }
                     df_c[t.p00] += g * (t.wy0 * t.wx0);
                     df_c[t.p01] += g * (t.wy0 * t.wx1);
                     df_c[t.p10] += g * (t.wy1 * t.wx0);
@@ -285,15 +280,6 @@ fn cpu_sample_9pt_bwd_batch(
             && let Some(fb) = feat_b
         {
             for (pi, &t) in taps.iter().enumerate() {
-                if t.is_nan {
-                    if let Some(dpx) = dpx_b.as_deref_mut() {
-                        dpx[m0 + pi] = f32::NAN;
-                    }
-                    if let Some(dpy) = dpy_b.as_deref_mut() {
-                        dpy[m0 + pi] = f32::NAN;
-                    }
-                    continue;
-                }
                 let do_x = need_px && t.in_x;
                 let do_y = need_py && t.in_y;
                 let mut acc_x = 0.0f32;
@@ -334,6 +320,7 @@ pub(super) fn sample_9pt_level_unfused(
 ) -> Result<Tensor> {
     let (b, d_s, h_l, w_l) = feat.dims4()?;
     let m = k * 9;
+    let feat_f32 = if feat.dtype() == DType::F32 { feat.clone() } else { feat.to_dtype(DType::F32)? };
     let max_x = (w_l.saturating_sub(1)) as f32;
     let max_y = (h_l.saturating_sub(1)) as f32;
     let gx = px.div_scalar(stride as f32)?.sub_scalar(0.5)?.clamp(0.0, max_x)?;
@@ -365,7 +352,7 @@ pub(super) fn sample_9pt_level_unfused(
     let w11 = wy1.mul(&wx1)?;
     let weights = Tensor::stack(&[&w00, &w01, &w10, &w11], 1)?.unsqueeze(1)?;
 
-    let feat_3d = feat.reshape([b, d_s, h_l * w_l])?;
+    let feat_3d = feat_f32.reshape([b, d_s, h_l * w_l])?;
     let gathered = if folo_core::is_grad_enabled()
         && !feat.device().is_cpu()
         && let Some(g) = folo_gpu::try_gather_last_shared(&feat_3d, &idx_4)?
@@ -380,12 +367,14 @@ pub(super) fn sample_9pt_level_unfused(
 }
 
 /// Differentiably sample `feat` (`[B, d_s, H_l, W_l]`, `F32` or `F16`) bilinearly at `(px, py)`
-/// (`[B, K * 9]`, `F32`), returning `[B, K, 9 * d_s]` in `F32` with layout `[B, K, d_s, 9]`.
+/// (`[B, K * 9]`, `F32`), returning `[B, K, 9 * d_s]` in `F32` with exact `[B, K, d_s, 9]` layout.
 ///
 /// Dispatches to the fused WebGPU-portable WGSL sampler (`folo_gpu::try_bilinear_pts_sample`) on GPU
-/// (single forward dispatch, deterministic atomic-free backward) and a direct cache-friendly CPU
-/// bilinear loop (with `Tensor::custom_op_only_saved` backward) on CPU, preserving 100% channel-order
-/// and checkpoint compatibility with [`sample_9pt_level_unfused`].
+/// (single forward dispatch for contiguous F32/F16-capable inputs, deterministic backward with zero
+/// floating-point atomics) and a direct cache-friendly CPU bilinear loop (with
+/// `Tensor::custom_op_only_saved` backward) on CPU, preserving exact `[B, K, d_s, 9]` channel order
+/// and checkpoint weight compatibility with [`sample_9pt_level_unfused`] (within FMA tolerance
+/// `<= 1e-5` F32 / `<= 1e-2` F16).
 pub(super) fn sample_9pt_level(
     feat: &Tensor,
     px: &Tensor,
@@ -393,8 +382,11 @@ pub(super) fn sample_9pt_level(
     stride: u32,
     k: usize,
 ) -> Result<Tensor> {
+    let (b, d_s, h_l, w_l) = feat.dims4()?;
+    let m_opt = k.checked_mul(9).filter(|&m| px.dims() == [b, m] && py.dims() == [b, m]);
     if !feat.device().is_cpu() {
         if stride > 0
+            && m_opt.is_some()
             && let Some(out) = folo_gpu::try_bilinear_pts_sample(feat, px, py, stride as f32, 9)?
         {
             return Ok(out);
@@ -402,38 +394,49 @@ pub(super) fn sample_9pt_level(
         return sample_9pt_level_unfused(feat, px, py, stride, k);
     }
 
-    let (b, d_s, h_l, w_l) = feat.dims4()?;
-    let m = k * 9;
     let feat_dt = feat.dtype();
+    let Some(m) = m_opt else {
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    };
+    let (Some(hw), Some(q_out)) = (h_l.checked_mul(w_l), d_s.checked_mul(9)) else {
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    };
+    let (Some(out_elems), Some(feat_elems), Some(coord_elems)) = (
+        b.checked_mul(k).and_then(|bk| bk.checked_mul(q_out)),
+        b.checked_mul(d_s).and_then(|bd| bd.checked_mul(hw)),
+        b.checked_mul(m),
+    ) else {
+        return sample_9pt_level_unfused(feat, px, py, stride, k);
+    };
+    let _ = (feat_elems, coord_elems);
     if stride == 0
         || !matches!(feat_dt, DType::F32 | DType::F16)
         || px.dtype() != DType::F32
         || py.dtype() != DType::F32
         || !px.device().is_cpu()
         || !py.device().is_cpu()
-        || px.dims() != [b, m]
-        || py.dims() != [b, m]
-        || (b * d_s * k > 0 && (h_l == 0 || w_l == 0))
+        || (out_elems > 0 && hw == 0)
     {
         return sample_9pt_level_unfused(feat, px, py, stride, k);
     }
 
     let stride_f = stride as f32;
-    let out_elems = b * k * 9 * d_s;
     let out = if out_elems == 0 {
         let _ng = no_grad();
-        Tensor::zeros([b, k, 9 * d_s])
+        Tensor::zeros([b, k, q_out])
     } else {
         let _ng = no_grad();
-        let f_f32 = if feat_dt == DType::F32 { feat.detach() } else { feat.detach().to_dtype(DType::F32)? };
-        let px_d = px.detach();
-        let py_d = py.detach();
-        let out_vec = f_f32.with_f32_slice(|fs| {
-            px_d.with_f32_slice(|pxs| {
-                py_d.with_f32_slice(|pys| cpu_sample_9pt_fwd(fs, pxs, pys, [b, d_s, h_l, w_l], k, stride_f))
-            })
-        })???;
-        Tensor::from_vec(out_vec, [b, k, 9 * d_s])?
+        let f_f32 = cpu_f32_contiguous(feat)?;
+        let px_d = cpu_f32_contiguous(px)?;
+        let py_d = cpu_f32_contiguous(py)?;
+        let out_vec = Tensor::with_views(&[&f_f32, &px_d, &py_d], |views| -> folo_core::Result<Vec<f32>> {
+            const OP: &str = "sample_9pt_level";
+            let fs = view_f32_slice(&views[0], OP)?;
+            let pxs = view_f32_slice(&views[1], OP)?;
+            let pys = view_f32_slice(&views[2], OP)?;
+            Ok(cpu_sample_9pt_fwd(fs, pxs, pys, [b, d_s, h_l, w_l], k, stride_f))
+        })?;
+        Tensor::from_vec(out_vec, [b, k, q_out])?
     };
 
     let (need_feat, need_px, need_py) = if is_grad_enabled() {
@@ -451,7 +454,6 @@ pub(super) fn sample_9pt_level(
     let saved_3 = [feat, px, py];
     let saved_2 = [px, py];
     let saved_slice: &[&Tensor] = if need_coords { &saved_3 } else { &saved_2 };
-    let hw = h_l * w_l;
 
     Ok(Tensor::custom_op_only_saved("sample_9pt_level_cpu", &[feat, px, py], saved_slice, out, move |g| {
         const OP_BWD: &str = "sample_9pt_level_bwd";
@@ -462,10 +464,10 @@ pub(super) fn sample_9pt_level(
                 rhs: g.device(),
             });
         }
-        if g.dims() != [b, k, 9 * d_s] {
+        if g.dims() != [b, k, q_out] {
             return Err(CoreError::ShapeMismatch {
                 op: OP_BWD,
-                lhs: folo_core::Shape::new(&[b, k, 9 * d_s]),
+                lhs: folo_core::Shape::new(&[b, k, q_out]),
                 rhs: g.shape().clone(),
             });
         }
@@ -485,18 +487,28 @@ pub(super) fn sample_9pt_level(
             return Ok(vec![df, dpx, dpy]);
         }
 
-        let g_f32 = if g.dtype() == DType::F32 { g.detach() } else { g.detach().to_dtype(DType::F32)? };
-        let f_f32 = feat_saved
-            .as_ref()
-            .map(|fs| if feat_dt == DType::F32 { Ok(fs.clone()) } else { fs.to_dtype(DType::F32) })
-            .transpose()?;
-        let mut df_vec = if need_feat { vec![0.0f32; b * d_s * hw] } else { Vec::new() };
-        let mut dpx_vec = if need_px { vec![0.0f32; b * m] } else { Vec::new() };
-        let mut dpy_vec = if need_py { vec![0.0f32; b * m] } else { Vec::new() };
+        let g_f32 = cpu_f32_contiguous(g)?;
+        let px_c = cpu_f32_contiguous(&px_saved)?;
+        let py_c = cpu_f32_contiguous(&py_saved)?;
+        let f_f32 = feat_saved.as_ref().map(cpu_f32_contiguous).transpose()?;
+        let mut df_vec = if need_feat { vec![0.0f32; feat_elems] } else { Vec::new() };
+        let mut dpx_vec = if need_px { vec![0.0f32; coord_elems] } else { Vec::new() };
+        let mut dpy_vec = if need_py { vec![0.0f32; coord_elems] } else { Vec::new() };
         let batch_feat = d_s * hw;
-        let batch_grad = k * 9 * d_s;
+        let batch_grad = k * q_out;
 
-        let mut run_bwd = |fs: Option<&[f32]>, pxs: &[f32], pys: &[f32], gs: &[f32]| {
+        let mut lock_list = Vec::with_capacity(4);
+        lock_list.push(&px_c);
+        lock_list.push(&py_c);
+        lock_list.push(&g_f32);
+        if let Some(f_t) = &f_f32 {
+            lock_list.push(f_t);
+        }
+        Tensor::with_views(&lock_list, |views| -> folo_core::Result<()> {
+            let pxs = view_f32_slice(&views[0], OP_BWD)?;
+            let pys = view_f32_slice(&views[1], OP_BWD)?;
+            let gs = view_f32_slice(&views[2], OP_BWD)?;
+            let fs = f_f32.as_ref().map(|_| view_f32_slice(&views[3], OP_BWD)).transpose()?;
             if out_elems >= PAR_ELEMS_THRESHOLD && b > 1 {
                 let df_chunks: Vec<Option<&mut [f32]>> = if need_feat {
                     df_vec.chunks_mut(batch_feat).map(Some).collect()
@@ -548,20 +560,8 @@ pub(super) fn sample_9pt_level(
                     );
                 }
             }
-        };
-
-        px_saved.with_f32_slice(|pxs| {
-            py_saved.with_f32_slice(|pys| {
-                g_f32.with_f32_slice(|gs| {
-                    if let Some(f_t) = &f_f32 {
-                        f_t.with_f32_slice(|fs| run_bwd(Some(fs), pxs, pys, gs))
-                    } else {
-                        run_bwd(None, pxs, pys, gs);
-                        Ok(())
-                    }
-                })
-            })
-        })????;
+            Ok(())
+        })?;
 
         let d_feat = need_feat
             .then(|| {

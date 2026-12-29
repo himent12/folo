@@ -662,6 +662,75 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
         }
     }
 
+    // 2b. NaN coordinate 4-way exact parity (CPU + GPU vs unfused), shared-storage px==py CPU lock safety,
+    //     F16 unfused fallback promotion, and mismatched-k error parity across CPU and GPU.
+    {
+        let f_c = Tensor::rand_uniform([1, 4, 4, 4], -1.0, 1.0, &mut rng);
+        let mut px_v = vec![12.0f32; 9];
+        let mut py_v = vec![10.0f32; 9];
+        px_v[1] = f32::NAN;
+        py_v[2] = f32::NAN;
+        px_v[3] = f32::NAN;
+        py_v[3] = f32::NAN;
+        let px_c = Tensor::from_vec(px_v, [1, 9]).unwrap();
+        let py_c = Tensor::from_vec(py_v, [1, 9]).unwrap();
+        let up_c = Tensor::rand_uniform([1, 1, 36], -0.8, 0.8, &mut rng);
+
+        let (fu, pxu, pyu) =
+            (f_c.detach().requires_grad_(), px_c.detach().requires_grad_(), py_c.detach().requires_grad_());
+        let yu = sample_9pt_level_unfused(&fu, &pxu, &pyu, 8, 1).unwrap();
+        let gu = yu.backward_with(&up_c).unwrap();
+        let (fc, pxc, pyc) =
+            (f_c.detach().requires_grad_(), px_c.detach().requires_grad_(), py_c.detach().requires_grad_());
+        let yc = sample_9pt_level(&fc, &pxc, &pyc, 8, 1).unwrap();
+        let gc = yc.backward_with(&up_c).unwrap();
+        assert_tensors_close(&yc, &yu, 1e-5, "cpu nan fwd");
+        assert_tensors_close(gc.get(&fc).unwrap(), gu.get(&fu).unwrap(), 1e-4, "cpu nan df");
+        assert_tensors_close(gc.get(&pxc).unwrap(), gu.get(&pxu).unwrap(), 1e-4, "cpu nan dpx");
+        assert_tensors_close(gc.get(&pyc).unwrap(), gu.get(&pyu).unwrap(), 1e-4, "cpu nan dpy");
+        if let Some((dev, _)) = &gpu {
+            let (fg, pxg, pyg) = (
+                f_c.to_device(*dev).unwrap().detach().requires_grad_(),
+                px_c.to_device(*dev).unwrap().detach().requires_grad_(),
+                py_c.to_device(*dev).unwrap().detach().requires_grad_(),
+            );
+            let yg = sample_9pt_level(&fg, &pxg, &pyg, 8, 1).unwrap();
+            let gg = yg.backward_with(&up_c.to_device(*dev).unwrap()).unwrap();
+            assert_tensors_close(&yg, &yu, 1e-5, "gpu nan fwd");
+            assert_tensors_close(gg.get(&fg).unwrap(), gu.get(&fu).unwrap(), 1e-4, "gpu nan df");
+            assert_tensors_close(gg.get(&pxg).unwrap(), gu.get(&pxu).unwrap(), 1e-4, "gpu nan dpx");
+            assert_tensors_close(gg.get(&pyg).unwrap(), gu.get(&pyu).unwrap(), 1e-4, "gpu nan dpy");
+        }
+
+        // Shared StorageCell (px and py aliased to the same tensor) must not deadlock CPU lock path.
+        let shared = px_c.detach().requires_grad_();
+        let f_sh = f_c.detach().requires_grad_();
+        let g_sh = sample_9pt_level(&f_sh, &shared, &shared, 8, 1).unwrap().backward_with(&up_c).unwrap();
+        assert!(g_sh.get(&shared).is_some());
+
+        // F16 unfused fallback promotes feat to F32 without DTypeMismatch.
+        let f16 = f_c.to_dtype(DType::F16).unwrap().detach().requires_grad_();
+        let y16_u = sample_9pt_level_unfused(&f16, &px_c, &py_c, 8, 1).unwrap();
+        assert_eq!(y16_u.dtype(), DType::F32);
+        let g16_u = y16_u.backward_with(&up_c).unwrap();
+        assert_eq!(g16_u.get(&f16).unwrap().dtype(), DType::F16);
+
+        // Mismatched k fails on both CPU and GPU.
+        assert!(sample_9pt_level(&f_c, &px_c, &py_c, 8, 2).is_err());
+        if let Some((dev, _)) = &gpu {
+            assert!(
+                sample_9pt_level(
+                    &f_c.to_device(*dev).unwrap(),
+                    &px_c.to_device(*dev).unwrap(),
+                    &py_c.to_device(*dev).unwrap(),
+                    8,
+                    2,
+                )
+                .is_err()
+            );
+        }
+    }
+
     // 3. Full SparseQueryRefiner + CDN forward & backward GPU vs CPU parity.
     let Some((dev, ctx)) = gpu else { return };
     let sp_cpu = SparseQueryRefiner::new(
