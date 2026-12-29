@@ -362,8 +362,11 @@ translate) to `s x s` → copy-paste → mixup → HSV (integer hexcone HSV) →
 luminance grayscale, random erasing). The mosaic and its affine run as one step
 (`mosaic_affine`, matching `random_affine` of `mosaic4` pixel for pixel while carrying pre-clip box areas into
 `min_area_ratio` filtering): the warp reads the four tiles where they lie on the
-`2s x 2s` canvas instead of painting the canvas first (with rotation or shear the canvas is painted and warped as
-before). HSV uses gather-free 256-bit AVX2/FMA kernels on CPUs with AVX2/FMA (division-free `vrcpps` + 1-step FMA
+`2s x 2s` canvas instead of painting the canvas first (covering Large-Scale Jitter scales down to `1/32` on the
+zero-canvas row-warp fast path; with rotation or shear the canvas is painted and warped as before). Inside
+`TrainTransform`, tile resizing is deferred until after the affine matrix is sampled and cropped to the exact warp
+viewport (`resize_region`), skipping off-viewport rows and columns (and unvisited tiles) bit-exact on multi-scale
+and non-cached runs. HSV uses gather-free 256-bit AVX2/FMA kernels on CPUs with AVX2/FMA (division-free `vrcpps` + 1-step FMA
 Newton-Raphson reciprocals on FMA CPUs, exact IEEE-754 reciprocals on non-FMA AVX2, linear gain scaling, byte-packed
 sector dispatch, and exact division-free `/ 255` and `/ 65280` integer arithmetic), matching the scalar per-pixel
 kernel on all 2^24 colours. Inside `DataLoader`, workers write straight into their disjoint planar batch slots, fusing
@@ -406,7 +409,7 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
   Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache, multi_scale, multi_scale_interval, repeat_factor_t, vfm, vfm_p4, vfm_p3 }`. `workers` defaults to the logical CPU count, at most 16.
+  u8_images, cache, multi_scale, multi_scale_interval, repeat_factor_t, vfm, vfm_p4, vfm_p3 }`. `workers` defaults to the logical CPU count, at most 16; `prefetch_batches` defaults to 3.
   When `multi_scale` is in `(0.0, 0.5]`, each block of `multi_scale_interval` consecutive batches (default `1`,
   must be `>= 1`) deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
@@ -484,12 +487,17 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   standard unweighted datasets), and `meta` has the dataset index, original size,
   letterbox ratio and pad of each image.
 - The epoch order is a shuffle seeded by `(seed, epoch)`; sample position `p` draws all its randomness from
-  `Rng::derive(&[seed, epoch, p])`. Workers claim positions from a shared `Gate` (tracking one active `current_batch`
-  with batch buffer allocation outside the mutex), and a collator thread restores order in O(1) via a power-of-two
-  ring buffer (`p & ring_mask`, zero hashing), so **output is bit-identical for any number of workers** (including
-  `workers: 0`, which runs inline).
-- In-flight work is bounded (a window of positions plus `prefetch_batches` finished batches). Dropping the epoch
-  iterator stops and joins every thread. `EpochIter::throughput()` reports images/s.
+  `Rng::derive(&[seed, epoch, p])`. A persistent worker + collator thread pool (`src/loader/workers.rs`) is reused
+  across epochs of a `DataLoader` so OS threads and `buffers::pooled` TLS image/scratch pools stay warm across epoch
+  boundaries without per-epoch respawn or OS page zero-fault storms. Workers claim positions lock-free from an atomic
+  `Gate` (`src/loader/gate.rs`, zero-lock `advance` when no worker is stalled and a sharded power-of-two batch-allocation
+  ring), and the collator restores order in O(1) via a power-of-two ring buffer (`p & ring_mask`, zero hashing), so
+  **output is bit-identical for any number of workers** (including `workers: 0`, which runs inline).
+- In-flight work is bounded (a window of positions plus `prefetch_batches` finished batches). Dropping an `EpochIter`
+  cancels any remaining work and parks the persistent pool at an idle barrier until the next epoch; dropping the
+  `DataLoader` shuts down and joins every thread cleanly, releasing all pooled TLS buffers. `EpochIter::throughput()`
+  reports images/s, and `EpochIter::estimated_batch_bytes()` reports the upper-bound per-batch pixel payload for
+  downstream staging budgets.
 - Inside workers, image kernels run single-threaded (`folo_data::par::serial`); outside, they split rows with rayon.
 - The workers and the collator reuse image-sized byte buffers and small row/plan scratch (`src/buffers.rs`):
   - Image-sized `Vec<u8>` buffers (`≥ 64 KiB`, used for decoded/resized/warped images and PNG decode) pass through a

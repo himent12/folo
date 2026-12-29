@@ -600,12 +600,18 @@ fn rows_fit(inv: &Affine, width: usize, height: usize) -> bool {
     let [a, b, c, d, ..] = inv.0;
     let fone = (1i64 << FRAC) as f64;
     let du = (a * fone).round() as i64 as i128;
-    (d * fone).round() as i64 == 0
-        && du.abs() <= 4 << FRAC
-        && (0..height).all(|y| {
-            let fu0 = ((a * 0.5 + b * (y as f64 + 0.5) + c - 0.5) * fone).round() as i64 as i128;
-            i64::try_from(fu0 + du * (width.max(1) as i128 - 1)).is_ok()
-        })
+    if (d * fone).round() as i64 != 0 || du.abs() > 32 << FRAC {
+        return false;
+    }
+    if height == 0 {
+        return true;
+    }
+    let span = du * (width.max(1) as i128 - 1);
+    let ok = |y: usize| {
+        let fu0 = ((a * 0.5 + b * (y as f64 + 0.5) + c - 0.5) * fone).round() as i64 as i128;
+        i64::try_from(fu0 + span).is_ok()
+    };
+    ok(0) && ok(height - 1)
 }
 
 struct RowSpan {

@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "letterbox"
 harness = false
+
+[[bench]]
+name = "loader_throughput"
+harness = false

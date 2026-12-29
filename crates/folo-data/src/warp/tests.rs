@@ -183,11 +183,13 @@ fn empty_overflow_huge_step_and_parallel_edge_cases() {
     warp_general(&src, &m_huge.inverse().unwrap(), 257, [114; 3], &mut general);
     assert_eq!(warp_affine(&src, &m_huge, 257, 1, [114; 3]).data, general);
 
-    // Positions leaving `i64` or step > 4 src px/dst px take the general path.
+    // Positions leaving `i64` or step > 32 src px/dst px take the general path; LSJ scales down to 0.05 fit.
     let m_wrap = Affine::scale(2f64.powi(-39), 1.0).then(&Affine::translate(-0.5, 0.0));
     let inv_wrap = m_wrap.inverse().unwrap();
     assert!(!rows_fit(&inv_wrap, 512, 1) && !rows_fit(&inv_wrap, 1, 1));
-    assert!(!rows_fit(&Affine::scale(0.2, 1.0).inverse().unwrap(), 10, 1));
+    assert!(!rows_fit(&Affine::scale(0.02, 1.0).inverse().unwrap(), 10, 1));
+    assert!(rows_fit(&Affine::scale(0.05, 1.0).inverse().unwrap(), 10, 1));
+    assert!(rows_fit(&Affine::scale(0.1, 1.0).inverse().unwrap(), 10, 1));
     assert!(rows_fit(&Affine::scale(0.25, 1.0).inverse().unwrap(), 10, 1));
     #[cfg(not(debug_assertions))]
     {

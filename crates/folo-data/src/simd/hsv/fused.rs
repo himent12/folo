@@ -241,10 +241,10 @@ mod avx2 {
                 let (w, sp, mut x) = (src.len() / 3, src.as_ptr(), 0);
                 let (rev16, rev8, $init_pat) = (unsafe { mask_rev16() }, unsafe { mask_rev8() }, $init_f32);
                 macro_rules! hsv16 {
-                    ($ptr:expr) => {{
+                    ($ptr:expr, $fast:literal) => {{
                         let (vr, vg, vb) = deinterleave_rgb16_avx2($ptr);
-                        let lo = $hsv_8(_mm256_cvtepu8_epi32(vr), _mm256_cvtepu8_epi32(vg), _mm256_cvtepu8_epi32(vb), t);
-                        let hi = $hsv_8(
+                        let lo = $hsv_8::<$fast>(_mm256_cvtepu8_epi32(vr), _mm256_cvtepu8_epi32(vg), _mm256_cvtepu8_epi32(vb), t);
+                        let hi = $hsv_8::<$fast>(
                             _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vr)),
                             _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vg)),
                             _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vb)),
@@ -253,37 +253,56 @@ mod avx2 {
                         (lo, hi)
                     }};
                 }
+                let fast_hsv = t.fast_v && t.fast_s && !t.zero_sat;
                 match dst {
                     PlanarRow::U8 { r, g, b } => {
                         let ptrs = [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()];
-                        while x + 16 <= w {
-                            // SAFETY: `x + 16 <= w`, so 48 bytes readable at `sp + x * 3` and 16 writable at `dst_x`.
-                            unsafe {
-                                let (lo, hi) = hsv16!(sp.add(x * 3));
-                                store_planar16_u8(lo, hi, ptrs, if flip_lr { w - x - 16 } else { x }, flip_lr, rev16);
-                            }
-                            x += 16;
+                        macro_rules! run_rgb_u8 {
+                            ($fast:literal) => {
+                                while x + 16 <= w {
+                                    // SAFETY: `x + 16 <= w`, so 48 bytes readable at `sp + x * 3` and 16 writable at `dst_x`.
+                                    unsafe {
+                                        let (lo, hi) = hsv16!(sp.add(x * 3), $fast);
+                                        store_planar16_u8(lo, hi, ptrs, if flip_lr { w - x - 16 } else { x }, flip_lr, rev16);
+                                    }
+                                    x += 16;
+                                }
+                            };
+                        }
+                        if fast_hsv {
+                            run_rgb_u8!(true);
+                        } else {
+                            run_rgb_u8!(false);
                         }
                     }
                     PlanarRow::F32Div255 { r, g, b } => {
                         let ptrs = [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()];
-                        while x + 16 <= w {
-                            // SAFETY: `x + 16 <= w`, so 48 bytes readable at `sp + x * 3` and 16 `f32`s writable at `dst_x`.
-                            unsafe {
-                                let (lo, hi) = hsv16!(sp.add(x * 3));
-                                let (dst_x, first, second) = if flip_lr {
-                                    (w - x - 16, rev8_rgb(hi, rev8), rev8_rgb(lo, rev8))
-                                } else {
-                                    (x, lo, hi)
-                                };
-                                for ((a, b), dp) in [first.0, first.1, first.2].into_iter().zip([second.0, second.1, second.2]).zip(ptrs) {
-                                    let $f = _mm256_cvtepi32_ps(a);
-                                    _mm256_storeu_ps(dp.add(dst_x), $div255);
-                                    let $f = _mm256_cvtepi32_ps(b);
-                                    _mm256_storeu_ps(dp.add(dst_x + 8), $div255);
+                        macro_rules! run_rgb_f32 {
+                            ($fast:literal) => {
+                                while x + 16 <= w {
+                                    // SAFETY: `x + 16 <= w`, so 48 bytes readable at `sp + x * 3` and 16 `f32`s writable at `dst_x`.
+                                    unsafe {
+                                        let (lo, hi) = hsv16!(sp.add(x * 3), $fast);
+                                        let (dst_x, first, second) = if flip_lr {
+                                            (w - x - 16, rev8_rgb(hi, rev8), rev8_rgb(lo, rev8))
+                                        } else {
+                                            (x, lo, hi)
+                                        };
+                                        for ((a, b), dp) in [first.0, first.1, first.2].into_iter().zip([second.0, second.1, second.2]).zip(ptrs) {
+                                            let $f = _mm256_cvtepi32_ps(a);
+                                            _mm256_storeu_ps(dp.add(dst_x), $div255);
+                                            let $f = _mm256_cvtepi32_ps(b);
+                                            _mm256_storeu_ps(dp.add(dst_x + 8), $div255);
+                                        }
+                                    }
+                                    x += 16;
                                 }
-                            }
-                            x += 16;
+                            };
+                        }
+                        if fast_hsv {
+                            run_rgb_f32!(true);
+                        } else {
+                            run_rgb_f32!(false);
                         }
                     }
                 }
@@ -314,7 +333,7 @@ mod avx2 {
                     PlanarRow::U8 { r, g, b } => {
                         let ptrs = [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()];
                         macro_rules! run_u8 {
-                            ($t_opt:expr) => {{
+                            ($t_opt:expr, $fast:literal) => {{
                                 while x + 16 <= x_end {
                                     // SAFETY: caller guarantees every tap in `x_start..x_end` has `k + 1 < v.len() / 4` and `x + 16 <= width`.
                                     unsafe {
@@ -323,7 +342,7 @@ mod avx2 {
                                             warp_sample_8(vp, rfu + du8, du, du4, vround),
                                         );
                                         if let Some(t) = $t_opt {
-                                            (c0, c1) = ($hsv_8(c0.0, c0.1, c0.2, t), $hsv_8(c1.0, c1.1, c1.2, t));
+                                            (c0, c1) = ($hsv_8::<$fast>(c0.0, c0.1, c0.2, t), $hsv_8::<$fast>(c1.0, c1.1, c1.2, t));
                                         }
                                         store_planar16_u8(c0, c1, ptrs, if flip_lr { width - x - 16 } else { x }, flip_lr, rev16);
                                     }
@@ -333,7 +352,7 @@ mod avx2 {
                                     unsafe {
                                         let mut c = warp_sample_8(vp, rfu, du, du4, vround);
                                         if let Some(t) = $t_opt {
-                                            c = $hsv_8(c.0, c.1, c.2, t);
+                                            c = $hsv_8::<$fast>(c.0, c.1, c.2, t);
                                         }
                                         let dst_x = if flip_lr { width - x - 8 } else { x };
                                         for (ch, dp) in [c.0, c.1, c.2].into_iter().zip(ptrs) {
@@ -345,31 +364,41 @@ mod avx2 {
                             }};
                         }
                         match hsv {
-                            Some(t) => run_u8!(Some(t)),
-                            None => run_u8!(Option::<&HsvTables>::None),
+                            Some(t) if t.fast_v && t.fast_s && !t.zero_sat => run_u8!(Some(t), true),
+                            Some(t) => run_u8!(Some(t), false),
+                            None => run_u8!(Option::<&HsvTables>::None, false),
                         }
                     }
                     PlanarRow::F32Div255 { r, g, b } => {
                         let ptrs = [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()];
-                        while x + 8 <= x_end {
-                            // SAFETY: caller guarantees every tap in `x_start..x_end` has `k + 1 < v.len() / 4` and `x + 8 <= width`.
-                            unsafe {
-                                let mut c = warp_sample_8(vp, rfu, du, du4, vround);
-                                if let Some(t) = hsv {
-                                    c = $hsv_8(c.0, c.1, c.2, t);
+                        macro_rules! run_f32 {
+                            ($t_opt:expr, $fast:literal) => {
+                                while x + 8 <= x_end {
+                                    // SAFETY: caller guarantees every tap in `x_start..x_end` has `k + 1 < v.len() / 4` and `x + 8 <= width`.
+                                    unsafe {
+                                        let mut c = warp_sample_8(vp, rfu, du, du4, vround);
+                                        if let Some(t) = $t_opt {
+                                            c = $hsv_8::<$fast>(c.0, c.1, c.2, t);
+                                        }
+                                        let dst_x = if flip_lr {
+                                            c = rev8_rgb(c, rev8);
+                                            width - x - 8
+                                        } else {
+                                            x
+                                        };
+                                        for (ch, dp) in [c.0, c.1, c.2].into_iter().zip(ptrs) {
+                                            let $f = _mm256_cvtepi32_ps(ch);
+                                            _mm256_storeu_ps(dp.add(dst_x), $div255);
+                                        }
+                                    }
+                                    (rfu, x) = (rfu + du8, x + 8);
                                 }
-                                let dst_x = if flip_lr {
-                                    c = rev8_rgb(c, rev8);
-                                    width - x - 8
-                                } else {
-                                    x
-                                };
-                                for (ch, dp) in [c.0, c.1, c.2].into_iter().zip(ptrs) {
-                                    let $f = _mm256_cvtepi32_ps(ch);
-                                    _mm256_storeu_ps(dp.add(dst_x), $div255);
-                                }
-                            }
-                            (rfu, x) = (rfu + du8, x + 8);
+                            };
+                        }
+                        match hsv {
+                            Some(t) if t.fast_v && t.fast_s && !t.zero_sat => run_f32!(Some(t), true),
+                            Some(t) => run_f32!(Some(t), false),
+                            None => run_f32!(Option::<&HsvTables>::None, false),
                         }
                     }
                 }

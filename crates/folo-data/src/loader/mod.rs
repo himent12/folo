@@ -1,54 +1,60 @@
 //! Multi-threaded, deterministic batching data loader.
 //!
 //! Each epoch has a fixed sample order (a seeded shuffle of `(seed, epoch)`) and every sample position has its own
-//! RNG stream `(seed, epoch, position)`. Worker threads claim positions from a shared counter, decode and augment,
-//! and send results to a collator thread that restores the order and builds [`Batch`]es. The output is therefore
-//! identical for any number of workers. In-flight work is bounded by a window of positions plus a bounded batch
-//! channel; dropping the epoch iterator stops and joins all threads.
+//! RNG stream `(seed, epoch, position)`. A persistent pool of worker threads claims positions lock-free from an
+//! atomic gate, decodes and augments straight into disjoint planar batch slots, and sends results to a persistent
+//! collator thread that restores order in O(1) and builds [`Batch`]es. The output is therefore identical for any
+//! number of workers. In-flight work is bounded by a window of positions plus a bounded batch channel; dropping an
+//! epoch iterator cancels remaining work and parks the workers until the next epoch, and dropping the [`DataLoader`]
+//! shuts down and joins every thread.
 
 mod canvas;
 mod config;
+mod gate;
 mod pool;
 mod rfs;
 #[cfg(test)]
 mod tests;
+mod workers;
 
 use canvas::Canvases;
 pub use config::{
     Batch, ImageMeta, LoaderConfig, Throughput, multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at,
 };
+use gate::Gate;
 pub use pool::BatchRecycler;
 use rfs::RepeatFactorSampler;
+use workers::WorkerPool;
 
 use crate::augment::{FetchedSample, ProducedMeta, TrainTransform};
-use crate::buffers;
 use crate::dataset::{Dataset, Issue, IssueKind};
 use crate::error::{DataError, Result, bail_cfg};
-use crate::par;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
 use crate::vfm::{VfmContext, VfmLoc, VfmSamples, check_vfm_output_size, collate_vfm};
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender};
 use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-struct Shared {
+pub(super) struct Shared {
     ds: Arc<dyn Dataset>,
     cfg: LoaderConfig,
     /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
     output_size: [u32; 2],
+    /// Maximum pixel count per batch image buffer (used for buffer reservation and staging budgets).
+    estimated_batch_bytes: usize,
     canvases: Option<Canvases>,
     failures: Mutex<BTreeMap<usize, String>>,
     /// With [`CacheMode::Ram`].
     ram: Option<RamCache>,
     /// Reusable batch pixel buffers shared across batches and epochs of this loader.
     batch_pool: Arc<BatchBufPool>,
+    /// Persistent worker + collator thread pool reused across epochs (checked out by `EpochIter`).
+    worker_pool: Mutex<Option<WorkerPool>>,
     /// Pre-resolved `dataset_index -> Option<VfmLoc>` lookup table when `cfg.vfm` is `Some`.
     vfm_slots: Option<Box<[Option<VfmLoc>]>>,
     /// Precomputed Repeat-Factor Sampling schedule when `cfg.repeat_factor_t > 0.0`.
@@ -289,6 +295,13 @@ impl DataLoader {
         } else {
             0
         };
+        let estimated_batch_bytes = cfg
+            .batch_size
+            .min(raw_epoch_len.max(1))
+            .saturating_mul(3)
+            .saturating_mul(max_w as usize)
+            .saturating_mul(max_h as usize)
+            .saturating_mul(elem_bytes);
         let ram = match cfg.cache {
             CacheMode::Ram if cfg.multi_scale > 0.0 => Some(RamCache::new_raw(&*ds, max_w)?),
             CacheMode::Ram if ow == oh => Some(RamCache::new(&*ds, cfg.imgsz)?),
@@ -300,10 +313,12 @@ impl DataLoader {
                 ds,
                 cfg,
                 output_size,
+                estimated_batch_bytes,
                 canvases,
                 failures: Mutex::new(BTreeMap::new()),
                 ram,
                 batch_pool: Arc::new(BatchBufPool::new(reserve_cap)),
+                worker_pool: Mutex::new(None),
                 vfm_slots,
                 rfs,
             }),
@@ -419,6 +434,7 @@ impl DataLoader {
             images: 0,
             batches: 0,
             num_batches,
+            estimated_batch_bytes: self.shared.estimated_batch_bytes,
             pool: self.shared.batch_pool.clone(),
             inner: Inner::Sync {
                 shared: self.shared.clone(),
@@ -428,205 +444,44 @@ impl DataLoader {
                 offset,
             },
         };
-        if cfg.workers > 0 {
-            it.inner = spawn(self.shared.clone(), transform, order, epoch, num_batches, offset);
+        if cfg.workers > 0 && num_batches > 0 {
+            let mut worker_pool = {
+                let mut slot = self.shared.worker_pool.lock().unwrap_or_else(|p| p.into_inner());
+                slot.take().filter(WorkerPool::is_healthy)
+            }
+            .unwrap_or_else(|| WorkerPool::new(cfg.workers));
+            let (rx, gate) =
+                worker_pool.start_epoch(self.shared.clone(), transform, order, epoch, num_batches, offset);
+            it.inner = Inner::Threads {
+                shared: self.shared.clone(),
+                rx: Some(rx),
+                gate,
+                worker_pool: Some(worker_pool),
+            };
         }
         it
     }
 }
 
-struct BatchEntry {
-    alloc: Arc<OnceLock<Arc<BatchAlloc>>>,
-    next_slot: usize,
-    len: usize,
-    size: [u32; 2],
-}
-
-impl BatchEntry {
-    fn new(len: usize, size: [u32; 2]) -> Self {
-        BatchEntry { alloc: Arc::new(OnceLock::new()), next_slot: 0, len, size }
-    }
-
-    fn take_slot(&mut self) -> (Arc<OnceLock<Arc<BatchAlloc>>>, usize, bool) {
-        let idx = self.next_slot;
-        assert!(idx < self.len, "batch slot issued past batch length");
-        self.next_slot += 1;
-        (self.alloc.clone(), idx, self.next_slot == self.len)
-    }
-}
-
-struct Gate {
-    state: Mutex<GateState>,
-    cv: Condvar,
-    stop: AtomicBool,
-    shared: Arc<Shared>,
-    offset: usize,
-    epoch: u32,
-}
-
-struct GateState {
-    next: usize,
-    done: usize,
-    current_batch: Option<BatchEntry>,
-}
-
-impl Gate {
-    fn claim(&self, total: usize, window: usize) -> Option<(usize, Option<Slot>)> {
-        let (pos, batch_len, batch_size_wh, cell, slot_idx) = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            loop {
-                if self.stop.load(Ordering::Acquire) || st.next >= total {
-                    return None;
-                }
-                if st.next < st.done.saturating_add(window) {
-                    let pos = st.next;
-                    st.next += 1;
-                    // An image-dependent canvas has one sample per batch. Its worker
-                    // allocates the slot after decoding, outside the gate lock.
-                    if matches!(self.shared.canvases, Some(Canvases::ByImage(_))) {
-                        return Some((pos, None));
-                    }
-                    let bs = self.shared.cfg.batch_size;
-                    let b = pos / bs;
-                    let lo = b * bs;
-                    let batch_len = bs.min(total - lo);
-                    let entry = st.current_batch.get_or_insert_with(|| {
-                        BatchEntry::new(
-                            batch_len,
-                            self.shared.batch_wh(self.epoch, b, self.offset + lo, batch_len),
-                        )
-                    });
-                    let batch_size_wh = entry.size;
-                    let (cell, slot_idx, last) = entry.take_slot();
-                    if last {
-                        st.current_batch = None;
-                    }
-                    break (pos, batch_len, batch_size_wh, cell, slot_idx);
-                }
-                st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
-            }
-        };
-        if self.stop.load(Ordering::Acquire) {
-            return None;
-        }
-        let alloc = cell
-            .get_or_init(|| {
-                Arc::new(BatchAlloc::new(
-                    batch_len,
-                    batch_size_wh,
-                    self.shared.cfg.u8_images,
-                    self.shared.batch_pool.clone(),
-                ))
-            })
-            .clone();
-        drop(cell);
-        Some((pos, Some(Slot::new(alloc, slot_idx))))
-    }
-
-    fn advance(&self, done: usize) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).done = done;
-        self.cv.notify_all();
-    }
-
-    fn shutdown(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).current_batch = None;
-        self.cv.notify_all();
-    }
-}
-
-struct DoneSample {
+pub(super) struct DoneSample {
     meta: ProducedMeta,
     slot: Slot,
 }
 
 enum Inner {
-    Sync { shared: Arc<Shared>, transform: TrainTransform, order: Arc<Vec<usize>>, epoch: u32, offset: usize },
-    Threads { rx: Option<Receiver<Result<Batch>>>, gate: Arc<Gate>, threads: Vec<JoinHandle<()>> },
-}
-
-fn spawn(
-    shared: Arc<Shared>,
-    transform: TrainTransform,
-    order: Arc<Vec<usize>>,
-    epoch: u32,
-    num_batches: usize,
-    offset: usize,
-) -> Inner {
-    let cfg = &shared.cfg;
-    let total = order.len();
-    let window = cfg
-        .batch_size
-        .saturating_mul(cfg.prefetch_batches.saturating_add(1))
-        .saturating_add(cfg.workers)
-        .min(total.max(1))
-        .max(1);
-    let gate = Arc::new(Gate {
-        state: Mutex::new(GateState { next: 0, done: 0, current_batch: None }),
-        cv: Condvar::new(),
-        stop: false.into(),
-        shared: shared.clone(),
-        offset,
-        epoch,
-    });
-    let (sample_tx, sample_rx) = unbounded::<(usize, Result<DoneSample>)>();
-    let (batch_tx, batch_rx) = bounded::<Result<Batch>>(cfg.prefetch_batches.max(1));
-    let mut threads = Vec::with_capacity(cfg.workers + 1);
-    for w in 0..cfg.workers {
-        let (shared, order, gate, tx) = (shared.clone(), order.clone(), gate.clone(), sample_tx.clone());
-        let handle = std::thread::Builder::new()
-            .name(format!("folo-data-{w}"))
-            .spawn(move || {
-                buffers::pooled(|| {
-                    par::serial(|| {
-                        while let Some((pos, slot)) = gate.claim(total, window) {
-                            let out = if let Some(mut slot) = slot {
-                                shared
-                                    .produce_into(
-                                        &transform,
-                                        slot.size(),
-                                        epoch,
-                                        offset + pos,
-                                        order[pos],
-                                        &mut slot.planar_dst(),
-                                    )
-                                    .map(|meta| DoneSample { meta, slot })
-                            } else {
-                                shared.produce_by_image(order[pos])
-                            };
-                            if tx.send((pos, out)).is_err() {
-                                break;
-                            }
-                        }
-                    })
-                })
-            })
-            .expect("failed to spawn a data loader thread");
-        threads.push(handle);
-    }
-    drop(sample_tx);
-    let collator = {
-        let (shared, gate) = (shared.clone(), gate.clone());
-        std::thread::Builder::new()
-            .name("folo-data-collate".into())
-            .spawn(move || {
-                buffers::pooled(|| {
-                    run_ring_collator(
-                        num_batches,
-                        shared.cfg.batch_size,
-                        total,
-                        window,
-                        sample_rx,
-                        batch_tx,
-                        |hi| gate.advance(hi),
-                        finish_batch,
-                    );
-                })
-            })
-            .expect("failed to spawn the data loader collator")
-    };
-    threads.push(collator);
-    Inner::Threads { rx: Some(batch_rx), gate, threads }
+    Sync {
+        shared: Arc<Shared>,
+        transform: TrainTransform,
+        order: Arc<Vec<usize>>,
+        epoch: u32,
+        offset: usize,
+    },
+    Threads {
+        shared: Arc<Shared>,
+        rx: Option<Receiver<Result<Batch>>>,
+        gate: Arc<Gate>,
+        worker_pool: Option<WorkerPool>,
+    },
 }
 
 /// Collates out-of-order `(pos, Result<T>)` worker outputs into ordered batches using an O(1) power-of-two ring buffer.
@@ -638,6 +493,23 @@ pub(crate) fn run_ring_collator<T, B>(
     window: usize,
     sample_rx: Receiver<(usize, Result<T>)>,
     batch_tx: Sender<Result<B>>,
+    advance: impl FnMut(usize),
+    finish: impl FnMut(&mut Vec<T>) -> B,
+) {
+    run_ring_collator_with_hook(num_batches, bs, total, window, sample_rx, batch_tx, |_| {}, advance, finish);
+}
+
+/// Like [`run_ring_collator`], invoking `on_batch_ready(b)` once every sample of batch `b` has
+/// arrived and before `finish` (or error cleanup) and `advance` run.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_ring_collator_with_hook<T, B>(
+    num_batches: usize,
+    bs: usize,
+    total: usize,
+    window: usize,
+    sample_rx: Receiver<(usize, Result<T>)>,
+    batch_tx: Sender<Result<B>>,
+    mut on_batch_ready: impl FnMut(usize),
     mut advance: impl FnMut(usize),
     mut finish: impl FnMut(&mut Vec<T>) -> B,
 ) {
@@ -672,6 +544,7 @@ pub(crate) fn run_ring_collator<T, B>(
                 }
             }
         }
+        on_batch_ready(b);
         let batch = match first_err {
             Some(e) => {
                 batch_buf.clear();
@@ -746,7 +619,7 @@ fn assemble_batch(
 }
 
 /// Assembles a [`Batch`] from completed [`DoneSample`]s without copying pixel data.
-fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
+pub(super) fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     let n = items.len();
     let total_boxes: usize = items.iter().map(|item| item.meta.boxes.len()).sum();
     let (mut targets, mut target_weights, mut meta, mut vfm_samples) =
@@ -766,12 +639,14 @@ fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     assemble_batch(images, images_u8, [n, 3, h, w], targets, target_weights, meta, &vfm_samples)
 }
 
-/// Iterator over one epoch's batches. Dropping it stops the workers and joins them.
+/// Iterator over one epoch's batches. Dropping it cancels any remaining work and parks the loader's
+/// persistent worker pool until the next epoch (or joins it if another pool is already parked).
 pub struct EpochIter {
     started: Instant,
     images: usize,
     batches: usize,
     num_batches: usize,
+    estimated_batch_bytes: usize,
     pool: Arc<BatchBufPool>,
     inner: Inner,
 }
@@ -780,6 +655,12 @@ impl EpochIter {
     /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to the producing loader's pool.
     pub fn recycler(&self) -> BatchRecycler {
         BatchRecycler::new(self.pool.clone())
+    }
+
+    /// Upper-bound pixel payload size in bytes for one full batch produced by this iterator (accounting
+    /// for `multi_scale` maximum resolution and `u8` vs `f32` element size).
+    pub fn estimated_batch_bytes(&self) -> usize {
+        self.estimated_batch_bytes
     }
     /// Images per second delivered so far.
     pub fn throughput(&self) -> Throughput {
@@ -878,11 +759,18 @@ impl Iterator for EpochIter {
 
 impl Drop for EpochIter {
     fn drop(&mut self) {
-        if let Inner::Threads { rx, gate, threads } = &mut self.inner {
+        if let Inner::Threads { shared, rx, gate, worker_pool } = &mut self.inner {
             gate.shutdown();
             drop(rx.take()); // unblocks the collator's send
-            for t in threads.drain(..) {
-                let _ = t.join();
+            if let Some(mut pool) = worker_pool.take() {
+                pool.finish_epoch(gate);
+                if pool.is_healthy() {
+                    let mut slot = shared.worker_pool.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(pool);
+                    }
+                    // Otherwise drop `pool` outside the lock so any auxiliary pool shuts down cleanly.
+                }
             }
         }
     }

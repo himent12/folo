@@ -447,6 +447,18 @@ impl Trainer {
         let rfs_positives_only = cfg.repeat_factor_t > 0.0
             && cfg.loss.pseudo_ignore_below > 0.0
             && (!is_resume || saved_len.is_some());
+        let u8_images = folo_gpu::context_for(device).is_some();
+        let vfm_p3 = cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p3());
+        let vfm_p4 = cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4());
+        // Keep prefetch conservative when dense VFM feature targets are attached so multi-scale VFM
+        // tensors do not retain excess host RAM during backpressure.
+        let prefetch_batches = if vfm_store.is_some() {
+            if vfm_p3 { 1 } else { 2 }
+        } else if u8_images {
+            4
+        } else {
+            2
+        };
         let loader = DataLoader::new_with_rfs_ignore_below(
             data.train.clone(),
             LoaderConfig {
@@ -458,15 +470,15 @@ impl Trainer {
                 seed: cfg.seed,
                 augment: Some(cfg.augment),
                 epochs: cfg.epochs,
-                prefetch_batches: 2,
-                u8_images: folo_gpu::context_for(device).is_some(),
+                prefetch_batches,
+                u8_images,
                 cache: opts.cache,
                 multi_scale: cfg.multi_scale,
                 multi_scale_interval: cfg.multi_scale_interval,
                 repeat_factor_t: cfg.repeat_factor_t,
                 vfm: vfm_store.clone(),
-                vfm_p3: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p3()),
-                vfm_p4: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4()),
+                vfm_p3,
+                vfm_p4,
             },
             if rfs_positives_only { cfg.loss.pseudo_ignore_below } else { 0.0 },
         )?;

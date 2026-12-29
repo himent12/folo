@@ -2,6 +2,8 @@
 //! staging buffer ([`folo_gpu::GpuContext::stage`]) while the current step runs, so the training thread only
 //! encodes a buffer copy and a `u8 → f32 / 255` conversion per batch.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
 
@@ -11,34 +13,72 @@ use folo_gpu::{GpuContext, Staged};
 
 use crate::error::{Error, Result};
 
+/// Maximum total host staging bytes across queued, blocked-producer, and in-flight consumer buffers in [`Feeder`].
+const FEED_STAGE_MAX_BYTES: usize = 256 << 20;
+
+/// Maximum queued staged batches buffered in `Feeder`'s channel (`2` queued + `1` blocked in `tx.send`
+/// + `1` in consumer / async remap = `4`, matching `folo-gpu`'s `STAGING_KEEP = 4` without pool churn).
+const FEED_STAGE_MAX_DEPTH: usize = 2;
+
+/// Computes a bounded staging channel depth in `0..=FEED_STAGE_MAX_DEPTH` from the per-batch byte size,
+/// accounting for `folo-gpu`'s pool size-class rounding and the 2 live buffers outside the channel
+/// (1 blocked producer + 1 consumer/remap). Returns `0` (rendezvous) for oversized batches.
+pub(crate) fn stage_depth_for_bytes(batch_bytes: usize) -> usize {
+    if batch_bytes == 0 {
+        return FEED_STAGE_MAX_DEPTH;
+    }
+    let aligned = (batch_bytes as u64).checked_next_multiple_of(4).map_or(u64::MAX, |n| n.max(4));
+    let class_bytes = folo_gpu::pool::size_class(aligned);
+    let total_slots = (FEED_STAGE_MAX_BYTES as u64 / class_bytes) as usize;
+    total_slots.saturating_sub(2).min(FEED_STAGE_MAX_DEPTH)
+}
+
 /// One epoch's batches, staged ahead on a thread. Dropping it stops the thread (and the loader).
 pub(crate) struct Feeder {
     rx: Option<Receiver<Result<(Batch, Staged)>>>,
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Feeder {
-    /// Stage `iter`'s batches for `ctx`, keeping one batch ahead of the consumer (plus the one being staged).
+    /// Stage `iter`'s batches for `ctx`, keeping up to `stage_depth_for_bytes` batches staged ahead of
+    /// the consumer (bounded by [`FEED_STAGE_MAX_BYTES`]) with immediate buffer recycling and clean cancellation.
     fn new(
         iter: EpochIter,
         ctx: GpuContext,
         keep_pixels: bool,
         prepare: impl Fn(&mut Batch) + Send + 'static,
     ) -> Result<Self> {
-        let (tx, rx) = sync_channel(1);
+        let depth = stage_depth_for_bytes(iter.estimated_batch_bytes());
+        let (tx, rx) = sync_channel(depth);
         let recycler = iter.recycler();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
         let thread = std::thread::Builder::new()
             .name("folo-feed".into())
             .spawn(move || {
                 for b in iter {
+                    if stop_bg.load(Ordering::Acquire) {
+                        if let Ok(mut b) = b {
+                            recycler.recycle_batch(&mut b);
+                        }
+                        return;
+                    }
                     let item = b.map_err(Error::from).and_then(|mut b| {
                         prepare(&mut b);
+                        if stop_bg.load(Ordering::Acquire) {
+                            recycler.recycle_batch(&mut b);
+                            return Err(Error::Failed("batch feeder stopped".into()));
+                        }
                         let staged = ctx.stage(&b.images_u8).map_err(|e| Error::Core(e.into()))?;
                         if !keep_pixels {
                             recycler.recycle_batch(&mut b);
                         }
                         Ok((b, staged))
                     });
+                    if stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
                     let failed = item.is_err();
                     if tx.send(item).is_err() || failed {
                         return;
@@ -46,7 +86,7 @@ impl Feeder {
                 }
             })
             .map_err(|e| Error::Failed(format!("failed to spawn the batch feeder: {e}")))?;
-        Ok(Feeder { rx: Some(rx), thread: Some(thread) })
+        Ok(Feeder { rx: Some(rx), stop, thread: Some(thread) })
     }
 }
 
@@ -69,7 +109,9 @@ impl Iterator for Feeder {
 
 impl Drop for Feeder {
     fn drop(&mut self) {
-        // Closing the channel makes the thread's next send fail; it then drops the loader and exits.
+        // Mark stopped before dropping the receiver so the feeder thread skips any pending staging work,
+        // recycles its current batch buffer, drops `EpochIter` (parking loader workers), and exits cleanly.
+        self.stop.store(true, Ordering::Release);
         self.rx = None;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -164,5 +206,68 @@ mod tests {
             other => panic!("expected a device-lost error, got {:?}", other.map(|r| r.map(|_| ()))),
         }
         assert!(feed.next().is_none(), "the feeder stops after the error");
+    }
+
+    #[test]
+    fn stage_depth_scales_with_memory_budget() {
+        assert_eq!(stage_depth_for_bytes(0), FEED_STAGE_MAX_DEPTH);
+        // 640px bs=24 (~28.1 MiB -> 32 MiB class): 256/32 - 2 = 6 -> capped at 2 (4 live = STAGING_KEEP).
+        assert_eq!(stage_depth_for_bytes(24 * 3 * 640 * 640), 2);
+        // 800px bs=24 (~43.9 MiB -> 48 MiB class): 256/48 - 2 = 3 -> capped at 2.
+        assert_eq!(stage_depth_for_bytes(24 * 3 * 800 * 800), 2);
+        // Exact 64 MiB class boundary: 4 * 64 MiB = 256 MiB -> depth 2.
+        assert_eq!(stage_depth_for_bytes(64 << 20), 2);
+        // Just over 64 MiB rounds to 80 MiB class: 256/80 = 3 -> 3 - 2 = 1.
+        assert_eq!(stage_depth_for_bytes((64 << 20) + 1), 1);
+        assert_eq!(stage_depth_for_bytes(80 << 20), 1);
+        // Just over 80 MiB rounds to 96 MiB class: 256/96 = 2 -> 2 - 2 = 0 (rendezvous).
+        assert_eq!(stage_depth_for_bytes((80 << 20) + 1), 0);
+        // Oversized batches use rendezvous (`sync_channel(0)`) instead of exceeding the budget.
+        assert_eq!(stage_depth_for_bytes(100 << 20), 0);
+        assert_eq!(stage_depth_for_bytes(200 << 20), 0);
+        assert_eq!(stage_depth_for_bytes(512 << 20), 0);
+    }
+
+    #[test]
+    fn feeder_preserves_order_recycles_and_stops_cleanly_on_early_drop() {
+        let Ok(ctx) = GpuContext::new() else {
+            eprintln!("note: skipping GPU test, no adapter");
+            return;
+        };
+        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+            eprintln!("note: skipping GPU test on a software adapter");
+            return;
+        }
+        let cfg = SyntheticConfig { images: 12, imgsz: 64, val_fraction: 0.0, ..SyntheticConfig::default() };
+        let ds = std::sync::Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap());
+        let lc = LoaderConfig {
+            batch_size: 2,
+            imgsz: 64,
+            workers: 2,
+            shuffle: false,
+            u8_images: true,
+            augment: None,
+            ..LoaderConfig::default()
+        };
+        let loader = DataLoader::new(ds, lc).unwrap();
+        let feed = Feeder::new(loader.epoch(0), ctx.clone(), false, |_| {}).unwrap();
+        let mut seen = Vec::new();
+        for item in feed {
+            let (batch, staged) = item.unwrap();
+            assert!(batch.images_u8.is_empty(), "keep_pixels=false recycles batch pixels");
+            assert_eq!(staged.len(), (2 * 3 * 64 * 64) as u64);
+            seen.extend(batch.meta.iter().map(|m| m.index));
+        }
+        assert_eq!(seen, (0..12).collect::<Vec<_>>());
+
+        // Early drop after 1 batch must exit cleanly and allow subsequent epochs on the same loader.
+        let mut early = Feeder::new(loader.epoch(1), ctx.clone(), false, |_| {}).unwrap();
+        assert!(early.next().unwrap().is_ok());
+        drop(early);
+        let after: Vec<_> = Feeder::new(loader.epoch(2), ctx, false, |_| {})
+            .unwrap()
+            .map(|r| r.unwrap().0.meta.len())
+            .collect();
+        assert_eq!(after, vec![2; 6]);
     }
 }

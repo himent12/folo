@@ -18,8 +18,8 @@ pub(crate) fn warp_interior_fits_avx2(
     let last_rel = rel_fu0 as i128 + (count as i128 - 1) * du as i128;
     has_avx2()
         && count >= min_count
-        && (2..=32000).contains(&cols)
-        && du.abs() <= 4 << 16
+        && (2..=30000).contains(&cols)
+        && du.abs() <= 32 << 16
         && (0..hi_excl).contains(&(rel_fu0 as i128))
         && (0..hi_excl).contains(&last_rel)
 }

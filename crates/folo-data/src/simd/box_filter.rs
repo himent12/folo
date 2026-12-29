@@ -7,13 +7,36 @@
 #[inline]
 pub(crate) fn sum_rows_u8_to_u32(acc: &mut [u32], src_band: &[u8], stride: usize) {
     assert!(acc.len() == stride && stride > 0 && src_band.len().is_multiple_of(stride));
+    sum_rows_u8_to_u32_sub(acc, src_band, stride, 0, stride);
+}
+
+/// Sums byte columns `[col_off .. col_off + sub_len)` across all rows in `src_band` (each of `stride` bytes)
+/// into `acc` (`sub_len` `u32`s), overwriting `acc`.
+#[inline]
+pub(crate) fn sum_rows_u8_to_u32_sub(
+    acc: &mut [u32],
+    src_band: &[u8],
+    stride: usize,
+    col_off: usize,
+    sub_len: usize,
+) {
+    assert!(
+        acc.len() == sub_len
+            && stride > 0
+            && col_off.checked_add(sub_len).is_some_and(|e| e <= stride)
+            && src_band.len().is_multiple_of(stride)
+    );
     match src_band.len() / stride {
         0 => acc.fill(0),
-        1 => set_u8_to_u32(acc, src_band),
+        1 => set_u8_to_u32(acc, &src_band[col_off..col_off + sub_len]),
         _ => {
-            sum2_u8_to_u32(acc, &src_band[..stride], &src_band[stride..2 * stride]);
+            sum2_u8_to_u32(
+                acc,
+                &src_band[col_off..col_off + sub_len],
+                &src_band[stride + col_off..stride + col_off + sub_len],
+            );
             for row in src_band[2 * stride..].chunks_exact(stride) {
-                add_u8_to_u32(acc, row);
+                add_u8_to_u32(acc, &row[col_off..col_off + sub_len]);
             }
         }
     }
