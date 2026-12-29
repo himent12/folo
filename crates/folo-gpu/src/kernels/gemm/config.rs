@@ -199,7 +199,7 @@ pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
     const MAX_WG: usize = 65_535;
     let batch = d.batch.0.saturating_mul(d.batch.1);
     if d.m <= 16 {
-        if (d.n <= 32 || d.n.div_ceil(32).saturating_mul(batch) <= 256) && d.n.div_ceil(32) <= MAX_WG {
+        if (d.n <= 64 || d.n.div_ceil(32).saturating_mul(batch) <= 256) && d.n.div_ceil(32) <= MAX_WG {
             let cfg = if d.k >= 32 && TileConfig::COMPACT_16X32_BK32.workgroup_bytes() <= max_wg {
                 TileConfig::COMPACT_16X32_BK32
             } else {
@@ -209,7 +209,7 @@ pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
                 return cfg;
             }
         }
-        if d.n.div_ceil(128) <= MAX_WG && TileConfig::ROWS16.workgroup_bytes() <= max_wg {
+        if d.n > 64 && d.n.div_ceil(128) <= MAX_WG && TileConfig::ROWS16.workgroup_bytes() <= max_wg {
             return TileConfig::ROWS16;
         }
     }
@@ -501,6 +501,8 @@ mod tests {
             // Batched narrow-N with M <= 32 must stay on compact tiles rather than overshooting to bn=128.
             let b16 = GemmDesc::new(16, 16, 64, false, false, 512);
             assert_eq!(pick_config_for(max_wg, &b16), TileConfig::COMPACT_16X32_BK32);
+            let b16_n48 = GemmDesc::new(16, 48, 64, false, false, 512);
+            assert_eq!(pick_config_for(max_wg, &b16_n48), TileConfig::COMPACT_16X32_BK32);
             let b24_n32 = GemmDesc::new(24, 32, 64, false, false, 256);
             assert_eq!(pick_config_for(max_wg, &b24_n32), TileConfig::COMPACT_32X32);
             let b24_n48 = GemmDesc::new(24, 48, 64, false, false, 256);
