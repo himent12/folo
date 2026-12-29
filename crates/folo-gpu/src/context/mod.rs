@@ -71,7 +71,9 @@ pub const DEFAULT_WAIT_SPIN: std::time::Duration = std::time::Duration::from_mil
 
 const FIRST_DISPATCHES_PER_BATCH: u32 = 16;
 const STAGING_KEEP: usize = 4;
-const MAX_ANCHOR_CACHE: usize = 8;
+// A 640px run with multi_scale=0.25 revisits 11 grids (480..=800 in steps of 32).
+// Keep the whole range hot, including 800px base recipes (13 grids after rounding).
+const MAX_ANCHOR_CACHE: usize = 16;
 const UNIFORM_CHUNK: u64 = 64 * 1024;
 
 static TENSOR_CORES_REQUESTED: AtomicBool = AtomicBool::new(false);

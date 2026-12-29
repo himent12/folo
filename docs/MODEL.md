@@ -781,12 +781,21 @@ negatives. Any non-positive anchor falling inside a widened ignore box (`candida
 margin `tal.eps`) is excluded from classification loss and gradient (`0` loss, `0` gradient) for that box's class
 (or for all classes when two or more distinct ignore classes cover the same anchor); active TAL positives always
 take precedence and receive normal supervision. This applies identically across BCE, MAL, VFL, and QFL on both
-CPU and GPU (using the existing `DENSE` target buffer with negative sentinel values and zero extra GPU buffers),
+CPU and GPU (using the existing `DENSE` target buffer with negative sentinel values on GPU),
 and combines cleanly with `loss.pseudo_weight_gamma` for boxes with `score_g >= τ` (and with
 `augment.copy_paste_min_weight`, which prevents `augment.copy_paste` from pasting uncertain low-confidence donor
 crops onto clean images). Startup and resume report how
 many training boxes fall below `loss.pseudo_ignore_below` and warn if none do. When `loss.pseudo_ignore_below == 0.0`,
 both CPU and GPU execute the unchanged zero-overhead fast path.
+
+On GPU the trainer uploads one range per image and five words per uncertain box. One thread per
+anchor initializes the mask before TAL overwrites positive locations, including batches with no
+active boxes. This adds no host readback. BCE with MAL, VFL and QFL can all use pipelined backward
+with these masks, soft weights, auxiliary supervision and GO-LSD. MAL is exclusive to BCE. The usual
+device limits on the box loss, TAL top-k and DFL bin count still apply, and a teacher that produces
+host targets still needs the standard step. Multi-scale batches use the actual NCHW height and width
+for target conversion. The 16-entry GPU anchor cache holds all 11 grids from 480 to 800 pixels for
+`imgsz=640`, `multi_scale=0.25`. Changing canvas size still changes the amount of convolution work.
 
 For new runs with `--set repeat_factor_t=0.01 --set loss.pseudo_ignore_below=0.30`, for example, a box scored
 `0.20` still masks classification gradients but contributes to neither the class frequency nor the image's

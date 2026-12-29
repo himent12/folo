@@ -402,11 +402,8 @@ fn gt_tail_words(d: &DetectDesc, gts: &[ImageGt<'_>]) -> Vec<u32> {
     tail
 }
 
-fn ignore_dense_init(d: &DetectDesc, anchors: &AnchorTable<'_>, gts: &[ImageGt<'_>]) -> Vec<u32> {
-    let ba = d.b * d.a;
-    let mut dense = vec![0u32; 2 * ba];
-    let neg_one = (-1.0f32).to_bits();
-    let (eps, min_size) = (d.eps, d.min_box_size);
+fn ignore_regions(d: &DetectDesc, gts: &[ImageGt<'_>]) -> Result<Vec<u32>> {
+    let min_size = d.min_box_size;
     let widen = |lo: f32, hi: f32| {
         if hi - lo < min_size {
             let c = (lo + hi) * 0.5;
@@ -415,32 +412,22 @@ fn ignore_dense_init(d: &DetectDesc, anchors: &AnchorTable<'_>, gts: &[ImageGt<'
             (lo, hi)
         }
     };
-    let pts_px: Vec<[f32; 2]> =
-        anchors.points.iter().zip(anchors.strides).map(|(&[x, y], &s)| [x * s, y * s]).collect();
+    let count: usize = gts.iter().map(|g| g.ignore_boxes.len()).sum();
+    let words = d.b + 1 + 5 * count;
+    if words > u32::MAX as usize {
+        return Err(err("too many ignore regions"));
+    }
+    let mut packed = Vec::with_capacity(words);
+    packed.resize(d.b + 1, 0);
     for (i, g) in gts.iter().enumerate() {
-        if g.ignore_boxes.is_empty() {
-            continue;
-        }
-        let base = i * d.a;
+        packed[i] = packed.len() as u32;
         for (bx, &lbl) in g.ignore_boxes.iter().zip(g.ignore_labels) {
             let ((x1, x2), (y1, y2)) = (widen(bx[0], bx[2]), widen(bx[1], bx[3]));
-            let code = lbl + 1;
-            for (a, &[px, py]) in pts_px.iter().enumerate() {
-                if px - x1 > eps && x2 - px > eps && py - y1 > eps && y2 - py > eps {
-                    let cell = base + a;
-                    let cur = dense[cell];
-                    if cur == 0 {
-                        dense[cell] = code;
-                        dense[ba + cell] = neg_one;
-                    } else if cur != code {
-                        dense[cell] = u32::MAX;
-                        dense[ba + cell] = neg_one;
-                    }
-                }
-            }
+            packed.extend([x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(), lbl + 1]);
         }
     }
-    dense
+    packed[d.b] = words as u32;
+    Ok(packed)
 }
 
 fn assign_impl(
@@ -465,6 +452,13 @@ fn assign_impl(
     if !gt_tail.is_empty() {
         bufs.ctx.write(&meta_buf, anchor_bytes, bytemuck::cast_slice(&gt_tail)).map_err(gpu)?;
     }
+    // Group queue writes before the anchor copy. Uploading after the copy would flush it separately.
+    let regions = if gts.iter().any(|g| !g.ignore_boxes.is_empty()) {
+        let packed = ignore_regions(&d, gts)?;
+        Some(bufs.ctx.upload(bytemuck::cast_slice(&packed)).map_err(gpu)?)
+    } else {
+        None
+    };
     bufs.ctx.copy(&anchor_buf, 0, meta_buf.raw(), 0, anchor_bytes);
     let meta_raw = meta_buf.raw().clone();
     let meta = tensor_from_buffer(device, DType::U32, [total_words], meta_buf)?;
@@ -472,17 +466,10 @@ fn assign_impl(
     let (picks, pick) = bufs.alloc(DType::U32, &[d.b, d.g, d.k, 3], false)?;
     let (_own, own) = bufs.alloc(DType::U32, &[2, d.b, d.a], true)?;
     let (slots, slot) = bufs.alloc(DType::U32, &[d.b, d.g, d.k, 2], false)?;
-    let has_ignore = gts.iter().any(|g| !g.ignore_boxes.is_empty());
-    let (dense_t, dense_b) = if has_ignore {
-        let init = ignore_dense_init(&d, anchors, gts);
-        let bytes = (init.len() * 4).max(4) as u64;
-        let buf = bufs.ctx.alloc(bytes).map_err(gpu)?;
-        bufs.ctx.write(&buf, 0, bytemuck::cast_slice(&init)).map_err(gpu)?;
-        let raw = buf.raw().clone();
-        (tensor_from_buffer(device, DType::U32, [2, d.b, d.a], buf)?, raw)
-    } else {
-        bufs.alloc(DType::U32, &[2, d.b, d.a], true)?
-    };
+    let (dense_t, dense_b) = bufs.alloc(DType::U32, &[2, d.b, d.a], regions.is_none())?;
+    if let Some(regions) = regions {
+        k::init_ignore(&bufs.ctx, &d, &meta_raw, regions.raw(), &dense_b).map_err(gpu)?;
+    }
     let (misc, misc_b) = bufs.alloc(DType::U32, &[4], true)?;
     let (_gt_info, gt_info_b) = if d.stal_min_px > 0.0 && d.slots() > 0 {
         let (t, b) = bufs.alloc(DType::U32, &[d.b, d.g], false)?;

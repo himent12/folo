@@ -30,6 +30,27 @@ pub(super) struct StepInputs<'a> {
     pub(super) snapshot: &'a RunningStats,
 }
 
+impl StepInputs<'_> {
+    pub(super) fn can_pipe(
+        &self,
+        device: folo_core::Device,
+        teacher: Option<&TeacherBatch>,
+        cross: Option<&TeacherOutput>,
+    ) -> bool {
+        let on_device = |t: &Tensor| t.device() == device;
+        let supported = |b: &Tensor, c: &Tensor, cfg: &LossConfig| {
+            on_device(b) && on_device(c) && crate::loss::device_loss_supported(b, cfg)
+        };
+        teacher.is_none_or(|t| !t.is_host_targets())
+            && cross.is_none_or(|co| on_device(&co.box_raw) && on_device(&co.cls_raw))
+            && self.iou_raw.as_ref().is_none_or(on_device)
+            && self.aux_box_raw.iter().all(on_device)
+            && supported(&self.box_raw, &self.cls_raw, self.loss_cfg)
+            && self.aux_head_out.as_ref().is_none_or(|(b, c)| supported(b, c, self.loss_cfg))
+            && self.out.o2o.as_ref().is_none_or(|(b, c)| supported(b, c, self.o2o_cfg))
+    }
+}
+
 pub(super) struct StepOutcome {
     pub(super) finite: bool,
     pub(super) items: LossItems,

@@ -126,6 +126,9 @@ fn gen_flagged(tmpl: &str, spec: &Spec, allowed: &[&str]) -> String {
     })
 }
 
+static IGNORE: KernelDef = KernelDef::generated("tal_ignore", &[R, R, RW], |_| {
+    gen_common(include_str!("../shaders/tal_ignore.wgsl"))
+});
 static DECODE: KernelDef = KernelDef::generated("tal_decode", &[R, R, RW, RW], |_| {
     gen_common(include_str!("../shaders/tal_decode.wgsl"))
 });
@@ -430,8 +433,26 @@ fn cls_loss_params(p: Params, d: &DetectDesc) -> Result<Params> {
 /// Workgroup storage (bytes) used by `tal_stal_rescue` (`SD`, `SA`, `SW`, `CANDS[8]`, `UFLAG`).
 pub const STAL_RESCUE_WORKGROUP_STORAGE: usize = (256 * 3 + 8 + 1) * 4;
 
+/// Initialize the dense background from packed uncertain regions, even for batches without active GT.
+pub(crate) fn init_ignore(
+    ctx: &GpuContext,
+    d: &DetectDesc,
+    meta: &wgpu::Buffer,
+    regions: &wgpu::Buffer,
+    dense: &wgpu::Buffer,
+) -> Result<()> {
+    let ba = d.b * d.a;
+    let k = ctx.kernel(&IGNORE, Spec::new())?;
+    ctx.dispatch(
+        &k,
+        &[meta, regions, dense],
+        &Params::new().uz(ba)?.uz(d.a)?.f(d.eps),
+        ctx.grid_1d(ba as u64, 256)?,
+    )
+}
+
 /// The assigner: decode, top-k per gt, conflict resolution, soft targets, and optional STAL rescue.
-/// `own`, `dense` and `misc` must be zeroed by the caller; `gt_info` (`B · G` u32) is required when
+/// Zero `own` and `misc` and initialize `dense` to zeros or an ignore mask. `gt_info` (`B · G` u32) is required when
 /// `d.stal_min_px > 0.0 && d.slots() > 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn assign(
@@ -770,6 +791,7 @@ pub fn multi_label_candidates_iou(
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[
+    &IGNORE,
     &DECODE,
     &TOPK,
     &OWNER,
