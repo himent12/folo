@@ -109,7 +109,8 @@ Every single-image prediction returns both compact C structs (`FoloPrediction.de
 
 Filename batches, including Python's `Detector.predict_batch`, preserve input order and report the first
 failing path. After validation, FOLO can decode up to eight small regular JPEG or PNG files at once on the
-existing Rayon pool. Guarded reads and special files stay serial. Each result's `preprocess_ms` includes
+existing Rayon pool on Windows and on Linux with `/proc/self/fd` available. Other platforms, guarded reads
+and special files use the serial reader. Each result's `preprocess_ms` includes
 the elapsed time to read and decode the batch divided by the number of images.
 
 Supported `options_json` fields for prediction (omitting `preset` defaults to `"balanced"`, matching `folo predict`;

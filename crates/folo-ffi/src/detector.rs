@@ -354,25 +354,61 @@ fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
+// Even an O_NONBLOCK read-only open can take a waiting FIFO writer. Pin the directory entry
+// without opening it for I/O, then open only the pinned regular file, never the path a second time.
+#[cfg(target_os = "linux")]
+fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    };
+
+    let pin = std::fs::File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
+    let Ok(pinned) = pin.metadata() else { return Ok(None) };
+    if !pinned.is_file() || folo_data::guard::installed() {
+        return Ok(None);
+    }
+    // A missing or restricted procfs must not change the error reported for the caller's path.
+    let fd = format!("/proc/self/fd/{}", pin.as_raw_fd());
+    let Ok(file) = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(fd) else {
+        return Ok(None);
+    };
+    let same =
+        file.metadata().is_ok_and(|m| m.is_file() && m.dev() == pinned.dev() && m.ino() == pinned.ino());
+    Ok(same.then_some(file))
+}
+
+#[cfg(windows)]
+fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileType,
+    };
+
+    // Do not follow a replacement link. Verify the handle before attempting a synchronous read.
+    let file = std::fs::File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    // SAFETY: file owns this live handle throughout GetFileType.
+    let kind = unsafe { GetFileType(file.as_raw_handle()) };
+    let ordinary = kind == FILE_TYPE_DISK
+        && file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+    Ok(ordinary.then_some(file))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn open_regular(_path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    Ok(None)
+}
+
 fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
     if folo_data::guard::installed() {
         return Ok(None);
     }
-    // A regular file can be replaced by a FIFO after symlink_metadata. Never wait for a writer
-    // or consume bytes from a special file while an earlier decode error is still pending.
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut options = std::fs::File::options();
-        options.read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-        let file = options.open(path)?;
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return Ok(None);
-        }
-        file
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path)?;
+    let Some(file) = open_regular(path)? else { return Ok(None) };
     // If staging would exhaust memory, drain earlier decodes before using the serial reader.
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(len as usize + 1).is_err() {
@@ -383,7 +419,11 @@ fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 fn decode_files(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
-    if paths.len() < 3 || folo_data::guard::installed() || rayon::current_num_threads() == 1 {
+    if !cfg!(any(target_os = "linux", windows))
+        || paths.len() < 3
+        || folo_data::guard::installed()
+        || rayon::current_num_threads() == 1
+    {
         return paths.iter().copied().map(folo_data::read_image).collect();
     }
     let mut images = Vec::new();
@@ -469,8 +509,8 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     assert!(read_candidate(&padded).unwrap().is_none());
     // Force a capacity error without actually exhausting memory.
     assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
-    assert!(small_image(&read_candidate(&small).unwrap().unwrap()));
-    assert!(!small_image(&read_candidate(&large).unwrap().unwrap()));
+    assert!(small_image(&std::fs::read(&small).unwrap()));
+    assert!(!small_image(&std::fs::read(&large).unwrap()));
     let decoded = decode_on_two_workers(&[&small, &large, &padded]).unwrap();
     assert_eq!(decoded, [tiny.clone(), big, tiny]);
 }
@@ -493,6 +533,55 @@ fn batch_matches_serial_exif_rotation_and_bmp_fallback() {
     assert_eq!(decoded, [rotated.clone(), img, rotated]);
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn check_waiting_writer(fifo: &Path, bad: &Path) {
+    use std::io::Write;
+
+    let good = fifo.with_file_name("good.png");
+    let first = Image::new(3, 4, [10; 3]);
+    let last = Image::new(4, 3, [20; 3]);
+    folo_data::write_image(&first, &good, folo_data::ImageFormat::Png).unwrap();
+    let payload = folo_data::encode(&last, folo_data::ImageFormat::Png).unwrap();
+    let pipe = fifo.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let status = std::fs::canonicalize("/proc/thread-self/status").unwrap();
+        tx.send(status).unwrap();
+        let mut file = std::fs::File::options().write(true).open(pipe).unwrap();
+        file.write_all(&payload).unwrap();
+    });
+    // Wait for the writer to sleep inside open, not just for its thread to start. The parent
+    // bounds the whole subprocess, including this rendezvous and the final blocking read.
+    let status = rx.recv().unwrap();
+    while !std::fs::read_to_string(&status).unwrap().contains("State:\tS") {
+        std::thread::yield_now();
+    }
+    // Simulate stale metadata on both paths. An early reader would release the only writer and
+    // leave the serial open waiting forever, or deliver EPIPE instead of the complete PNG.
+    assert!(read_regular(fifo, 1).unwrap().is_none());
+    let err = decode_on_two_workers(&[bad, bad, fifo]).unwrap_err();
+    assert_eq!(err.to_string(), folo_data::read_image(bad).unwrap_err().to_string());
+    assert!(read_regular(fifo, 1).unwrap().is_none());
+    let images = decode_on_two_workers(&[&good, &good, fifo]).unwrap();
+    writer.join().unwrap();
+    assert_eq!(images, [first.clone(), first, last]);
+}
+
+#[cfg(windows)]
+#[test]
+fn speculative_reads_reject_windows_devices_and_replacement_links() {
+    assert!(read_regular(Path::new("NUL"), 1).unwrap().is_none());
+    let dir = folo_test_support::TestDir::new("ffi-reparse");
+    let target = dir.join("target");
+    let link = dir.join("link");
+    std::fs::write(&target, b"data").unwrap();
+    assert_eq!(read_candidate(&target).unwrap().unwrap(), b"data");
+    // File symlinks need Developer Mode or a privilege unavailable on some Windows runners.
+    if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+        assert!(read_regular(&link, 4).unwrap().is_none());
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn swapped_fifo_cannot_block_an_earlier_error() {
@@ -508,6 +597,10 @@ fn swapped_fifo_cannot_block_an_earlier_error() {
         assert!(read_regular(&fifo, 1).unwrap().is_none());
         let err = decode_on_two_workers(&[&bad, &bad, &fifo]).unwrap_err();
         assert_eq!(err.to_string(), folo_data::read_image(&bad).unwrap_err().to_string());
+        #[cfg(target_os = "linux")]
+        if Path::new("/proc/thread-self/status").is_file() {
+            check_waiting_writer(&fifo, &bad);
+        }
         std::fs::write(Path::new(&root).join("passed"), []).unwrap();
         return;
     }
