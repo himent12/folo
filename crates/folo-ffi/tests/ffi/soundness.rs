@@ -115,7 +115,7 @@ fn check_batch_errors() {
     {
         use std::os::unix::fs::PermissionsExt;
         let original = later.metadata().unwrap().permissions();
-        std::fs::set_permissions(&later, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&later, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Privileged test runners can still read files with mode 000.
         if std::fs::File::open(&later).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
             check_unreadable();
