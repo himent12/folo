@@ -26,13 +26,24 @@ fn tiny_spec(num_register_tokens: usize) -> VitBackboneSpec {
 
 #[test]
 fn resolve_window_grid_and_bilinear_matrix_properties() {
+    // Divisible exact fast-path grids.
     assert_eq!(resolve_window_grid(40, 40, 10), (10, 10));
     assert_eq!(resolve_window_grid(30, 30, 10), (10, 10));
-    assert_eq!(resolve_window_grid(24, 40, 10), (8, 10));
-    assert_eq!(resolve_window_grid(32, 32, 10), (8, 8));
-    assert_eq!(resolve_window_grid(26, 40, 10), (26, 40));
-    assert_eq!(resolve_window_grid(8, 10, 10), (8, 10));
+    assert_eq!(resolve_window_grid(50, 50, 10), (10, 10));
     assert_eq!(resolve_window_grid(4, 4, 2), (2, 2));
+    // Non-divisible square & rectangular grids keep constant ws×ws (clamped to axis when axis < ws).
+    assert_eq!(resolve_window_grid(32, 32, 10), (10, 10));
+    assert_eq!(resolve_window_grid(36, 36, 10), (10, 10));
+    assert_eq!(resolve_window_grid(46, 46, 10), (10, 10));
+    assert_eq!(resolve_window_grid(48, 48, 10), (10, 10));
+    assert_eq!(resolve_window_grid(24, 40, 10), (10, 10));
+    assert_eq!(resolve_window_grid(26, 40, 10), (10, 10));
+    assert_eq!(resolve_window_grid(7, 7, 4), (4, 4));
+    assert_eq!(resolve_window_grid(7, 11, 4), (4, 4));
+    assert_eq!(resolve_window_grid(4, 12, 10), (4, 10));
+    assert_eq!(resolve_window_grid(12, 4, 10), (10, 4));
+    // Global attention when ws == 0 or grid fits inside one window.
+    assert_eq!(resolve_window_grid(8, 10, 10), (8, 10));
     assert_eq!(resolve_window_grid(40, 40, 0), (40, 40));
 
     // 1-D bilinear matrix rows always sum to 1 and preserve constant/identity vectors.
@@ -172,4 +183,210 @@ fn tiny_vit_sta_multiscale_fuse_and_finite_diff_grad_check() {
             );
         }
     }
+}
+
+/// Independent per-window unpadded reference for `VitBlock::forward_tokens` (extracts only real
+/// tokens of each `(wy, wx)` window and runs unmasked FlashAttention on them).
+fn reference_unpadded_window_block(
+    blk: &VitBlock,
+    x: &Tensor,
+    gh: usize,
+    gw: usize,
+    num_reg: usize,
+) -> Tensor {
+    let (b, _, c) = x.dims3().unwrap();
+    let wp = WindowPlan::resolve(gh, gw, blk.window_size);
+    let scale = (blk.head_dim() as f64).powf(-0.5) as f32;
+    let qkv = blk.qkv.forward(&layer_norm_f32(&blk.norm1, x).unwrap()).unwrap();
+    let qkv_reg = (num_reg > 0).then(|| qkv.narrow(1, 0, num_reg).unwrap());
+    let qkv_sp = qkv.narrow(1, num_reg, gh * gw).unwrap().reshape([b, gh, gw, 3 * c]).unwrap();
+
+    let mut reg_accum: Option<Tensor> = None;
+    let mut row_strips = Vec::with_capacity(wp.nw_h);
+    for wy in 0..wp.nw_h {
+        let y0 = wy * wp.wh;
+        let vh = (gh - y0).min(wp.wh);
+        let mut col_tiles = Vec::with_capacity(wp.nw_w);
+        for wx in 0..wp.nw_w {
+            let x0 = wx * wp.ww;
+            let vw = (gw - x0).min(wp.ww);
+            let tile = qkv_sp
+                .narrow(1, y0, vh)
+                .unwrap()
+                .narrow(2, x0, vw)
+                .unwrap()
+                .contiguous()
+                .unwrap()
+                .reshape([b, vh * vw, 3 * c])
+                .unwrap();
+            let win_in = if let Some(reg) = &qkv_reg { Tensor::cat(&[reg, &tile], 1).unwrap() } else { tile };
+            let win_out = blk.run_flash_attn(&win_in, b, num_reg + vh * vw, scale).unwrap();
+            if num_reg > 0 {
+                let ro = win_out.narrow(1, 0, num_reg).unwrap();
+                reg_accum = Some(match reg_accum {
+                    Some(acc) => acc.add(&ro).unwrap(),
+                    None => ro,
+                });
+            }
+            let sp_out = win_out.narrow(1, num_reg, vh * vw).unwrap().reshape([b, vh, vw, c]).unwrap();
+            col_tiles.push(sp_out);
+        }
+        row_strips.push(Tensor::cat(&col_tiles, 2).unwrap());
+    }
+    let out_sp = Tensor::cat(&row_strips, 1).unwrap().reshape([b, gh * gw, c]).unwrap();
+    let attn = if let Some(acc) = reg_accum {
+        let out_reg = acc.mul_scalar(1.0 / wp.num_windows() as f32).unwrap();
+        Tensor::cat(&[&out_reg, &out_sp], 1).unwrap()
+    } else {
+        out_sp
+    };
+    let t1 =
+        x.add(&blk.proj.forward(&attn).unwrap().mul(&blk.ls1.reshape([1, 1, c]).unwrap()).unwrap()).unwrap();
+    let h = blk.fc1.forward(&layer_norm_f32(&blk.norm2, &t1).unwrap()).unwrap().gelu().unwrap();
+    t1.add(&blk.fc2.forward(&h).unwrap().mul(&blk.ls2.reshape([1, 1, c]).unwrap()).unwrap()).unwrap()
+}
+
+#[test]
+fn padded_window_mask_invariants_exact_reference_and_grad_check() {
+    // 1. Mask invariants: every window ALWAYS contains >= 1 valid spatial token at (ry=0, rx=0),
+    //    never producing an all-masked softmax row, and valid count equals num_win * num_reg + gh * gw.
+    for &(gh, gw, ws) in &[
+        (7usize, 7usize, 4usize),
+        (7, 11, 4),
+        (10, 10, 3),
+        (32, 32, 10),
+        (34, 34, 10),
+        (36, 36, 10),
+        (38, 38, 10),
+        (42, 42, 10),
+        (44, 44, 10),
+        (46, 46, 10),
+        (48, 48, 10),
+        (24, 40, 10),
+        (26, 40, 10),
+        (4, 12, 10),
+    ] {
+        let wp = WindowPlan::resolve(gh, gw, ws);
+        assert!(wp.is_padded(), "expected padded plan for ({gh}, {gw}, ws={ws})");
+        assert!(wp.pad_h < wp.wh && wp.pad_w < wp.ww);
+        for num_reg in [0usize, 4] {
+            let mask = build_window_attn_mask(gh, gw, wp.wh, wp.ww, num_reg);
+            let seq_w = num_reg + wp.win_tokens();
+            assert_eq!(mask.len(), wp.num_windows() * seq_w);
+            let mut total_valid = 0usize;
+            for w in 0..wp.num_windows() {
+                let slice = &mask[w * seq_w..(w + 1) * seq_w];
+                // Register positions + top-left spatial token (0, 0) are ALWAYS unmasked.
+                for &v in &slice[..num_reg] {
+                    assert_eq!(v, 0.0);
+                }
+                assert_eq!(slice[num_reg], 0.0, "window {w} top-left spatial token must be valid");
+                let valid_in_win = slice.iter().filter(|&&v| v == 0.0).count();
+                assert!(valid_in_win > num_reg);
+                total_valid += valid_in_win;
+            }
+            assert_eq!(total_valid, wp.num_windows() * num_reg + gh * gw);
+        }
+    }
+
+    // 2. Exact mathematical parity of padded windowed VitBlock vs independent unpadded per-window
+    //    reference on non-divisible square (7×7), rectangular (7×11), and axis-clamped rectangular
+    //    (3×7, 7×3) grids with ws=4 (B=2, reg=0/4), for forward output and EVERY parameter + input gradient!
+    for num_reg in [0usize, 4] {
+        let mut rng = Rng::seed(202 + num_reg as u64);
+        let blk = VitBlock::new(16, 2, 2, 4, &mut Init::new(&mut rng)).unwrap();
+        for &(gh, gw) in &[(7usize, 7usize), (7, 11), (3, 7), (7, 3)] {
+            let x_base = Tensor::randn([2, num_reg + gh * gw, 16], 0.0, 0.5, &mut rng);
+            let w_loss = Tensor::randn([2, num_reg + gh * gw, 16], 0.0, 0.5, &mut rng);
+
+            let x_pad = x_base.detach().requires_grad_();
+            let y_pad = blk.forward_tokens(&x_pad, gh, gw, num_reg, DType::F32).unwrap();
+            let g_pad = y_pad.mul(&w_loss).unwrap().mean_all().unwrap().backward().unwrap();
+
+            let x_ref = x_base.detach().requires_grad_();
+            let y_ref = reference_unpadded_window_block(&blk, &x_ref, gh, gw, num_reg);
+            let g_ref = y_ref.mul(&w_loss).unwrap().mean_all().unwrap().backward().unwrap();
+
+            let yp = f32v(&y_pad);
+            assert!(yp.iter().all(|v| v.is_finite()), "non-finite padded output ({gh}x{gw}, reg={num_reg})");
+            let dy = max_abs_diff(&yp, &f32v(&y_ref));
+            assert!(dy < 1e-5, "padded vs reference forward diff ({gh}x{gw}, reg={num_reg}): {dy}");
+
+            let dx_d = max_abs_diff(&f32v(g_pad.get(&x_pad).unwrap()), &f32v(g_ref.get(&x_ref).unwrap()));
+            assert!(dx_d < 1e-5, "padded vs reference dx diff ({gh}x{gw}, reg={num_reg}): {dx_d}");
+            for (name, p) in blk.named_parameters() {
+                let gp = f32v(g_pad.get(&p).unwrap_or_else(|| panic!("missing padded grad `{name}`")));
+                let gr = f32v(g_ref.get(&p).unwrap_or_else(|| panic!("missing ref grad `{name}`")));
+                assert!(gp.iter().all(|v| v.is_finite()), "non-finite grad `{name}`");
+                let d = max_abs_diff(&gp, &gr);
+                assert!(d < 1e-5, "padded vs reference grad `{name}` ({gh}x{gw}, reg={num_reg}): {d}");
+            }
+
+            // Finite-difference gradient check on B=1 through padded windowed VitBlock.
+            let x1 = Tensor::randn([1, num_reg + gh * gw, 16], 0.0, 0.4, &mut rng);
+            let w1 = Tensor::randn([1, num_reg + gh * gw, 16], 0.0, 0.5, &mut rng);
+            grad_check_with(
+                |xs| {
+                    blk.forward_tokens(&xs[0], gh, gw, num_reg, DType::F32)
+                        .map_err(|e| folo_core::Error::Autograd(e.to_string()))?
+                        .mul(&w1)?
+                        .mean_all()
+                },
+                std::slice::from_ref(&x1),
+                &GradCheck {
+                    eps: 5e-3,
+                    atol: 3e-3,
+                    rtol: 2e-2,
+                    max_checks: 20,
+                    seed: 31 + gh as u64 + gw as u64,
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    // 3. Exact bit-identical fast path on divisible grids (`4×4` with ws=2, `10×10` with ws=5 / ws=10):
+    //    never populates the padded mask cache and matches direct unpadded reference bit-for-bit.
+    for &(gh, gw, ws) in &[(4usize, 4usize, 2usize), (10, 10, 5), (10, 10, 10)] {
+        let mut rng = Rng::seed(303 + ws as u64);
+        let blk = VitBlock::new(16, 2, 2, ws, &mut Init::new(&mut rng)).unwrap();
+        let x = Tensor::randn([1, gh * gw, 16], 0.0, 0.5, &mut rng);
+        let _g = no_grad();
+        let y0 = blk.forward_tokens(&x, gh, gw, 0, DType::F32).unwrap();
+        let y1 = blk.forward_tokens(&x, gh, gw, 0, DType::F32).unwrap();
+        assert!(
+            blk.window_mask_cache.read().unwrap().is_empty(),
+            "divisible/global ({gh}x{gw}, ws={ws}) must not touch window_mask_cache"
+        );
+        assert_eq!(
+            y0.to_cpu_storage().unwrap().as_bytes(),
+            y1.to_cpu_storage().unwrap().as_bytes(),
+            "divisible fast path determinism ({gh}x{gw}, ws={ws})"
+        );
+        let y_ref = reference_unpadded_window_block(&blk, &x, gh, gw, 0);
+        assert!(max_abs_diff(&f32v(&y0), &f32v(&y_ref)) < 1e-6);
+    }
+
+    // 4. Zero-grid guard, extra_plan_tensors (including replaced public VitBlock with its own mask cache),
+    //    and bounded LRU cap (WINDOW_MASK_CACHE_CAPACITY = 64).
+    let zero_wp = WindowPlan::resolve(0, 4, 4);
+    assert!(!zero_wp.is_padded() && zero_wp.num_windows() == 0);
+    let mut rng = Rng::seed(404);
+    let spec_ws3 = VitBackboneSpec { window_size: 3, ..tiny_spec(4) };
+    let mut bb_ws3 = VitStaBackbone::new(spec_ws3, 3, [8, 16, 16, 16], &mut Init::new(&mut rng)).unwrap();
+    // 96×96 -> 6×6 (divisible by 3): 1 interp matrix, 0 window masks.
+    assert_eq!(bb_ws3.extra_plan_tensors(Device::Cpu, 96, 96).unwrap().len(), 1);
+    // 64×96 -> 4×6 (pad_h=2, pad_w=0): 2 interp matrices + 1 window mask = 3.
+    assert_eq!(bb_ws3.extra_plan_tensors(Device::Cpu, 64, 96).unwrap().len(), 3);
+    // Replacing a public block with a standalone VitBlock registers its distinct mask cache cleanly.
+    bb_ws3.blocks.items_mut()[0] = VitBlock::new(16, 2, 2, 3, &mut Init::new(&mut rng)).unwrap();
+    let extra_replaced = bb_ws3.extra_plan_tensors(Device::Cpu, 64, 96).unwrap();
+    assert_eq!(extra_replaced.len(), 3);
+    assert!(!bb_ws3.blocks.items()[0].window_mask_cache.read().unwrap().is_empty());
+    // Bounded LRU cap (WINDOW_MASK_CACHE_CAPACITY = 64).
+    let cache = window::new_window_mask_cache();
+    for k in 0..(window::WINDOW_MASK_CACHE_CAPACITY + 16) {
+        window::cached_window_mask(&cache, Device::Cpu, 5 + k * 2, 7, 4, 0).unwrap();
+    }
+    assert_eq!(cache.read().unwrap().len(), window::WINDOW_MASK_CACHE_CAPACITY);
 }

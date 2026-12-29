@@ -63,7 +63,7 @@ pub use sparse_refine::{
 pub use stage2::Stage2V2;
 pub use vit_backbone::{
     V2Backbone, VIT_LAYERSCALE_INIT, VIT_NORM_EPS, VitBackboneSpec, VitBlock, VitStaBackbone,
-    build_bilinear_matrix_1d, resolve_window_grid,
+    build_bilinear_matrix_1d, build_window_attn_mask, resolve_window_grid,
 };
 
 pub(super) fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> {

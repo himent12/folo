@@ -85,11 +85,6 @@ fn trainable_fixed_bytes(kind: OptimKind, params: u64, conv_weights: u64, bn_buf
     add(add(mul(params, 8), optimizer_state_bytes(kind, params, conv_weights)), mul(bn_buffers, 4))
 }
 
-/// Analytically estimate GPU memory footprint without allocating tensors.
-pub fn estimate_training_footprint(req: &AutoBatchRequest) -> Result<MemoryFootprint> {
-    Ok(estimate_footprint_details(req)?.fp)
-}
-
 pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<FootprintDetails> {
     req.validate()?;
     let mconf = match &req.model_config {
@@ -593,12 +588,30 @@ impl ModelStats {
         self.add_params(0, add(add(pos_elems, reg_elems), mul(dim as u64, 2)), pos_elems.max(dim as u64), 0);
         let hidden = dim * spec.mlp_ratio;
         let f32_tok = mul3(toks as u64, dim as u64, 4);
+        let (wh, ww) = crate::model::v2::resolve_window_grid(g, g, spec.window_size);
+        let win_padded = !g.is_multiple_of(wh) || !g.is_multiple_of(ww);
+        let first_pad_blk = (0..spec.depth).find(|&i| !spec.is_global_layer(i));
+        let (pad_tr, pad_ev, pad_one) = if win_padded {
+            let nw = g.div_ceil(wh).saturating_mul(g.div_ceil(ww)) as u64;
+            let sw = wh.saturating_mul(ww).saturating_add(spec.num_register_tokens) as u64;
+            let attn_e = mul3(mul(nw, spec.heads as u64), sw, sw);
+            let pad_qkv = mul3(mul(nw, sw).saturating_sub(toks as u64), (3 * dim) as u64, self.elem());
+            let probs_b = mul(attn_e, if self.amp { 6 } else { 4 });
+            let one = mul(attn_e, 4).max(mul3(mul(nw, sw), (3 * dim) as u64, self.elem()));
+            (add(probs_b, mul(pad_qkv, 2)), mul(attn_e, 4), one)
+        } else {
+            (0, 0, 0)
+        };
         for block_idx in 0..spec.depth {
             let full = !grad_checkpoint || block_idx == 0;
             self.add_params(0, mul(dim as u64, 6), dim as u64, 0);
             // Per-block checkpointing retains only the block boundary input (plus upstream grad
             // headroom) while one block rematerializes at a time; params and eval cost are unchanged.
             self.add_act(mul(f32_tok, if full { 8 } else { 2 }), mul(f32_tok, 4), f32_tok);
+            if win_padded && !spec.is_global_layer(block_idx) {
+                let pad_full = !grad_checkpoint || first_pad_blk == Some(block_idx);
+                self.add_act(if pad_full { pad_tr } else { 0 }, pad_ev, pad_one);
+            }
             self.linear_bias_inner(dim, 3 * dim, toks, full);
             self.linear_bias_inner(dim, dim, toks, full);
             self.linear_bias_inner(dim, hidden, toks, full);
