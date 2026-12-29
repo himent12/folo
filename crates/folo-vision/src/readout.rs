@@ -1,8 +1,80 @@
 //! Shared fixed-shape JSON conversion and canonical fingerprints for inference readouts.
 
-use std::fmt::Display;
+#[cfg(test)]
+mod tests;
 
-use crate::Result;
+use std::fmt::Display;
+use std::sync::{Arc, OnceLock};
+
+use folo_nn::io::Metadata;
+
+use crate::fusion::ScoreRule;
+use crate::{Error, LoadedEdgeTable, LoadedRankTable, Result};
+
+// Keep JSON intact through inference loads, clones and export. A malformed unused table
+// must never prevent loading the other table or running plain inference.
+struct Embedded<T> {
+    json: String,
+    parsed: OnceLock<std::result::Result<Arc<T>, String>>,
+}
+
+impl<T> Embedded<T> {
+    fn new(json: &str) -> Arc<Self> {
+        Arc::new(Self { json: json.to_owned(), parsed: OnceLock::new() })
+    }
+
+    fn get(&self, key: &str, parse: fn(&str) -> Result<T>) -> Result<Arc<T>> {
+        self.parsed
+            .get_or_init(|| {
+                parse(&self.json).map(Arc::new).map_err(|e| format!("invalid embedded {key}: {e}"))
+            })
+            .clone()
+            .map_err(Error::Config)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct EmbeddedTables {
+    rank: Option<Arc<Embedded<LoadedRankTable>>>,
+    edge: Option<Arc<Embedded<LoadedEdgeTable>>>,
+}
+
+impl EmbeddedTables {
+    pub(crate) fn from_metadata(meta: &Metadata) -> Self {
+        Self {
+            rank: meta.rank_table_json().map(Embedded::new),
+            edge: meta.edge_table_json().map(Embedded::new),
+        }
+    }
+
+    pub(crate) fn store(&self, meta: &mut Metadata) {
+        if let Some(rank) = &self.rank {
+            meta.extra.insert(Metadata::RANK_TABLE.into(), rank.json.clone());
+        }
+        if let Some(edge) = &self.edge {
+            meta.extra.insert(Metadata::EDGE_TABLE.into(), edge.json.clone());
+        }
+    }
+
+    pub(crate) fn rank(&self, score: ScoreRule, alpha: f32) -> Result<Option<Arc<LoadedRankTable>>> {
+        let (ScoreRule::DflRank, Some(rank)) = (score, &self.rank) else {
+            return Ok(None);
+        };
+        let rank = rank.get(Metadata::RANK_TABLE, LoadedRankTable::from_json_str)?;
+        config_error_if!(
+            rank.is_iou_aware() && alpha > 0.0,
+            "embedded 27-feature IoU folo.rank_table requires iou_alpha == 0.0 (pass --iou-alpha 0 or --no-embedded-tables)"
+        );
+        Ok(Some(rank))
+    }
+
+    pub(crate) fn edge(&self) -> Result<Option<Arc<LoadedEdgeTable>>> {
+        self.edge
+            .as_ref()
+            .map(|edge| edge.get(Metadata::EDGE_TABLE, LoadedEdgeTable::from_json_str))
+            .transpose()
+    }
+}
 
 /// Narrow a JSON number only after checking both its source and destination range.
 pub(crate) fn finite(table: &str, field: impl Display, i: usize, v: f64) -> Result<f32> {

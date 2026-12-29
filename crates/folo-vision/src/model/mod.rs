@@ -252,6 +252,7 @@ pub struct FoloModel {
     classes: Vec<String>,
     imgsz: u32,
     coco_fit: AtomicBool,
+    tables: std::sync::RwLock<crate::readout::EmbeddedTables>,
     mode: Mode,
     fused: bool,
     head_mode: HeadMode,
@@ -336,6 +337,7 @@ impl FoloModel {
             classes,
             imgsz: 640,
             coco_fit: AtomicBool::new(false),
+            tables: Default::default(),
             mode: Mode::new(),
             fused: false,
             head_mode,
@@ -384,6 +386,7 @@ impl FoloModel {
         clone.set_classes(self.classes.clone())?;
         clone.set_imgsz(self.imgsz);
         clone.set_coco_fit(self.coco_fit());
+        *clone.tables.get_mut().unwrap() = self.embedded_tables();
         clone.set_head_mode(self.head_mode)?;
         if self.fused {
             clone.fuse()?;

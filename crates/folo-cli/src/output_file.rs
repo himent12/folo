@@ -92,6 +92,35 @@ impl OutputFile {
         Self::create(command, Some(output), false, PathBuf::new(), "", "")
     }
 
+    /// Stage an explicit output and atomically publish it, allowing replacement only on request.
+    pub(crate) fn write_explicit(
+        command: &'static str,
+        path: &Path,
+        overwrite: bool,
+        write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        ensure_parent(path).map_err(|e| io_error(path, e))?;
+        let mut output = Self::create(command, Some(path.to_owned()), false, PathBuf::new(), "", "")?;
+        output.write_with(write)?;
+        if overwrite {
+            folo_nn::io::rename_over(output.tmp(), path)
+        } else {
+            folo_nn::io::publish_new(output.tmp(), path)
+        }
+        .map_err(|e| {
+            if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists {
+                CliError::new(
+                    ExitCode::Runtime,
+                    "output_exists",
+                    format!("{} exists", folo_api::json::path(path)),
+                )
+                .hint("pass --overwrite to replace the output or choose another path")
+            } else {
+                io_error(path, e)
+            }
+        })
+    }
+
     fn create(
         command: &'static str,
         given: Option<PathBuf>,

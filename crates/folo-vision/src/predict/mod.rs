@@ -8,6 +8,7 @@ mod paired;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::{Image, Letterbox, LetterboxOptions};
@@ -28,6 +29,7 @@ use crate::boxes::Xyxy;
 use crate::edges::EdgeRefineOptions;
 use crate::error::{Error, Result};
 use crate::eval::{ThresholdCalibration, validate_per_class_conf};
+use crate::fusion::LoadedRankTable;
 use crate::model::v2::FoloV2Model;
 use crate::model::{Detector, DetectorOutput, FoloModel, HeadMode, HeadOutput};
 use crate::nms::{Detection, NmsConfig, postprocess};
@@ -56,6 +58,9 @@ pub struct Predictor {
 // Per-predictor overrides outside PredictConfig. Profiling temporarily clears them as a unit.
 #[derive(Default)]
 struct RuntimeOptions {
+    // Keep auto-selected coefficients out of config() so copying the caller's settings
+    // to a different checkpoint or disabling scoring does not turn them into overrides.
+    embedded_rank: Option<Arc<LoadedRankTable>>,
     per_class_conf: Option<BTreeMap<u32, f32>>,
     conf_inclusive: bool,
     multi_label: bool,
@@ -211,9 +216,13 @@ pub(crate) fn check_refinement(enabled: bool, in_channels: usize) -> Result<()> 
     Ok(())
 }
 
-fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()> {
+fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<Option<Arc<LoadedRankTable>>> {
     cfg.validate()?;
-    if cfg.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
+    let mut embedded = None;
+    if !cfg.ignore_embedded_tables && cfg.rank_table.is_none() {
+        embedded = model.embedded_tables().rank(cfg.score, cfg.iou_alpha)?;
+    }
+    if cfg.rank_table.as_deref().or(embedded.as_deref()).is_some_and(LoadedRankTable::is_iou_aware)
         && !model.has_iou_head()
     {
         return Err(Error::Config(
@@ -225,7 +234,7 @@ fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()
         "edge_table requires a 3-channel RGB model, got in_channels = {}",
         model.in_channels()
     );
-    Ok(())
+    Ok(embedded)
 }
 
 impl Predictor {
@@ -294,13 +303,14 @@ impl Predictor {
 
     /// Wrap any [`Detector`] (`folo-*` or `folo2-*`), fusing it and enabling forward plans.
     pub fn from_detector(mut model: Detector, cfg: PredictConfig) -> Result<Self> {
-        validate_config_for_model(&model, &cfg)?;
+        let embedded_rank = validate_config_for_model(&model, &cfg)?;
         if let Some(h) = cfg.head {
             model.set_head_mode(h)?;
         }
         model.fuse()?;
         model.set_forward_plans(true);
-        Ok(Predictor { model, cfg, options: RuntimeOptions::default(), fallback: None })
+        let options = RuntimeOptions { embedded_rank, ..Default::default() };
+        Ok(Predictor { model, cfg, options, fallback: None })
     }
 
     /// [`Predictor::from_detector`] at `precision` (`F32` or `F16` with automatic fallback).
@@ -410,10 +420,11 @@ impl Predictor {
 
     /// Change the settings. `head: None` keeps the current branch.
     pub fn set_config(&mut self, cfg: PredictConfig) -> Result<()> {
-        validate_config_for_model(&self.model, &cfg)?;
+        let embedded_rank = validate_config_for_model(&self.model, &cfg)?;
         if let Some(h) = cfg.head {
             self.model.set_head_mode(h)?;
         }
+        self.options.embedded_rank = embedded_rank;
         self.cfg = cfg;
         Ok(())
     }
@@ -477,6 +488,9 @@ impl Predictor {
 
     pub(crate) fn nms_config(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
         let mut nms = self.cfg.nms();
+        if let Some(rank) = &self.options.embedded_rank {
+            nms.rank_table = Some(Arc::clone(rank));
+        }
         nms.multi_label = self.options.multi_label;
         if let Some(c) = nms_override.and_then(|ov| ov.conf.as_ref()) {
             (nms.conf, nms.per_class_conf, nms.conf_inclusive) =
@@ -597,10 +611,16 @@ impl Predictor {
         edges: bool,
     ) -> Result<Vec<Prediction>> {
         self.check_edge_table(edges)?;
+        // Edge refinement can be requested per call, independently of the predictor defaults.
+        let mut options = self.cfg.edge_options();
+        let embedded;
+        if edges && !self.cfg.ignore_embedded_tables && options.table.is_none() {
+            embedded = self.model.embedded_tables().edge()?;
+            options.table = embedded.as_deref();
+        }
         const CPU_BATCH_CHUNK: usize = 2;
         let run = |chunk: &[&Image]| {
-            let output =
-                ViewOutput { mirror: mirrored, edges: edges.then(|| (chunk, self.cfg.edge_options())) };
+            let output = ViewOutput { mirror: mirrored, edges: edges.then_some((chunk, options)) };
             if self.model.has_int8_u8_stem() {
                 return self.run_here_rgb0_u8(chunk, rect, target, nms_override, output);
             }

@@ -113,6 +113,15 @@ impl LoadedRankTable {
 
     /// Serialize this table back to the canonical JSON schema written by `bench/fusion/train_rank.py`.
     pub fn to_json_string(&self) -> Result<String> {
+        self.serialize_json(true)
+    }
+
+    /// Compact JSON for embedding in a detector header.
+    pub fn to_compact_json_string(&self) -> Result<String> {
+        self.serialize_json(false)
+    }
+
+    fn serialize_json(&self, pretty: bool) -> Result<String> {
         fn encode<const F: usize>(t: &RankTable<F>) -> RawRankTable {
             RawRankTable {
                 num_features: F,
@@ -129,7 +138,7 @@ impl LoadedRankTable {
             Self::Base(t) => encode(t),
             Self::Iou(t) => encode(t),
         };
-        serde_json::to_string_pretty(&raw)
+        if pretty { serde_json::to_string_pretty(&raw) } else { serde_json::to_string(&raw) }
             .map_err(|e| Error::Config(format!("failed to serialize DFL-Rank table: {e}")))
     }
 }

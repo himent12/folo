@@ -451,6 +451,9 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
     let extra = match &mut out_meta {
         FileMetadata::Detect(m) => {
             (m.metrics, m.created) = (None, None);
+            // Readouts fitted to one source detector do not describe the averaged weights.
+            m.extra.remove(crate::io::Metadata::RANK_TABLE);
+            m.extra.remove(crate::io::Metadata::EDGE_TABLE);
             if all_coco_fit {
                 m.extra.insert("folo.coco_fit".into(), "true".into());
             } else {

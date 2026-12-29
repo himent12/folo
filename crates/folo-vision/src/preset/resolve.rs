@@ -252,6 +252,8 @@ pub struct PresetOverrides {
     pub edge_max_area_frac: Option<f32>,
     /// Explicit runtime Box-Edges coefficient table override (requires `refine_edges == true`).
     pub edge_table: Option<Arc<LoadedEdgeTable>>,
+    /// Ignore embedded checkpoint tables without disabling explicit overrides.
+    pub ignore_embedded_tables: bool,
     /// Multi-view inference context (`SinglePass` by default).
     pub multi_view: MultiViewMode,
 }
@@ -299,6 +301,8 @@ pub struct ResolvedInference {
     pub edge_max_area_frac: Option<f32>,
     /// Optional runtime Box-Edges coefficient table.
     pub edge_table: Option<Arc<LoadedEdgeTable>>,
+    /// Ignore embedded checkpoint tables without disabling explicit overrides.
+    pub ignore_embedded_tables: bool,
     /// Explicit override names applied on top of preset/task defaults.
     pub overrides: Vec<String>,
     /// Human-readable explanations of checkpoint-aware adaptations, skipped features, or caveats.
@@ -318,6 +322,22 @@ pub fn nms_kind_as_str(kind: NmsKind) -> &'static str {
 }
 
 impl ResolvedInference {
+    /// Resolve active model-specific readouts for reporting and threshold calibration.
+    /// Predictors and validators also perform this lookup when given a bare config.
+    pub fn with_model_tables(mut self, model: &Detector) -> Result<Self> {
+        if !self.ignore_embedded_tables {
+            let tables = model.embedded_tables();
+            if self.rank_table.is_none() {
+                self.rank_table = tables.rank(self.score, self.iou_alpha)?;
+            }
+            if self.refine_edges && self.edge_table.is_none() {
+                self.edge_table = tables.edge()?;
+            }
+            self.validate(&model.checkpoint_profile())?;
+        }
+        Ok(self)
+    }
+
     /// Build a [`PredictConfig`] carrying these resolved settings.
     pub fn predict_config(&self) -> PredictConfig {
         PredictConfig {
@@ -337,6 +357,7 @@ impl ResolvedInference {
             rank_table: self.rank_table.clone(),
             edge_max_area_frac: self.edge_max_area_frac,
             edge_table: self.edge_table.clone(),
+            ignore_embedded_tables: self.ignore_embedded_tables,
         }
     }
 
@@ -372,6 +393,7 @@ impl ResolvedInference {
             iou_alpha: self.iou_alpha,
             edge_max_area_frac: self.edge_max_area_frac,
             edge_table: self.edge_table.clone(),
+            ignore_embedded_tables: self.ignore_embedded_tables,
             ..ValConfig::new(self.imgsz, batch)
         }
     }
@@ -421,6 +443,7 @@ impl ResolvedInference {
             && self.refine_edges == other.refine_edges
             && self.edge_max_area_frac.map(f32::to_bits) == other.edge_max_area_frac.map(f32::to_bits)
             && self.edge_table == other.edge_table
+            && self.ignore_embedded_tables == other.ignore_embedded_tables
     }
 }
 
@@ -592,7 +615,7 @@ pub fn resolve_inference(
         crate::predict::check_refinement(true, profile.in_channels)?;
         if tier != CheckpointTier::CocoO2m && ov.edge_table.is_none() {
             notes.push(format!(
-                "explicit refine_edges enabled on {} checkpoint (fitted on COCO 640px o2m + SEBF + DFL-Rank; validate on your dataset)",
+                "explicit refine_edges enabled on {} checkpoint (the built-in table was fitted on COCO 640px o2m + SEBF + DFL-Rank; validate on your dataset)",
                 tier.as_str()
             ));
         }
@@ -608,7 +631,7 @@ pub fn resolve_inference(
     }
     if ov.score == Some(ScoreRule::DflRank) && tier != CheckpointTier::CocoO2m && head == HeadMode::O2m {
         notes.push(format!(
-            "explicit score=dfl-rank enabled on {} checkpoint (fitted on COCO o2m with reg_max=16 and strides [8, 16, 32])",
+            "explicit score=dfl-rank enabled on {} checkpoint (the built-in table was fitted on COCO o2m with reg_max=16 and strides [8, 16, 32])",
             tier.as_str()
         ));
     }
@@ -634,6 +657,7 @@ pub fn resolve_inference(
         refine_edges,
         edge_max_area_frac,
         edge_table,
+        ignore_embedded_tables: ov.ignore_embedded_tables,
         overrides,
         notes,
     };
