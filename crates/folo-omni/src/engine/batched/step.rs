@@ -235,6 +235,10 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                                 && p.prev == prev.map(super::state::tensor_sig)
                                 && p.tag == make_prepared_prior_tag(&self.state.context, omni) =>
                         {
+                            #[cfg(test)]
+                            {
+                                self.shared_perception_hits += 1;
+                            }
                             (Some(p.prior?), p.next_n3)
                         }
                         _ => self.plan_perception(future, prev, use_broadcast_root)?,
@@ -362,8 +366,12 @@ mod tests {
         let actions = [Action::Discrete(1), Action::Discrete(3)];
         let mut eng = BatchedOmniRolloutEngine::new(make_perturbed_model(47), cfg, 2, 13).unwrap();
         eng.reset_broadcast(&[make_img(1), make_img(3)], &[], None).unwrap();
-        // Broadcast roots and enabled grad/autocast must bypass sharing cleanly.
-        assert!(eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().is_none());
+        // Broadcast roots bypass sharing even under no_grad; enabled grad bypasses non-broadcast states.
+        assert!(
+            folo_core::with_no_grad(|| eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial))
+                .unwrap()
+                .is_none()
+        );
         eng.step_batch_latents(&actions).unwrap();
         assert!(eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().is_none());
 
@@ -386,10 +394,12 @@ mod tests {
             let after = eng.state().clone();
 
             eng.restore_state(&state).unwrap();
+            let hits_before = eng.shared_perception_hits;
             let (shared, prior) = eng.prepare_imagination(mode).unwrap().unwrap();
             assert_eq!(tensor_bits(&shared.tensor), tensor_bits(&features.tensor));
             let p3_id = prior.next_n3.as_ref().unwrap().id();
             let actual = eng.step_imagination(&actions, &cfg, true, Some(prior)).unwrap();
+            assert_eq!(eng.shared_perception_hits, hits_before + 1);
             assert_eq!(eng.active_prev_n3().unwrap().id(), p3_id);
             for (a, b) in [
                 (&actual.raw_latents, &expected.raw_latents),
@@ -404,18 +414,46 @@ mod tests {
             assert_eq!(eng.state().philox_counter, after.philox_counter);
         }
 
-        // Cross-engine handoff is rejected even with matching weights and state.
-        let mut peer =
-            BatchedOmniRolloutEngine::new(eng.omni_model().clone_weights().unwrap(), cfg, 2, 13).unwrap();
-        peer.restore_state(eng.state()).unwrap();
-        let (_, foreign) = peer.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().unwrap();
-        let foreign_id = foreign.next_n3.as_ref().unwrap().id();
+        // Changing only engine_id isolates provenance rejection with identical context/prev/tag.
         let snap = eng.state().clone();
-        let expected_cross = eng.step_batch_latents(&actions).unwrap();
+        let expected_id = eng.step_batch_latents(&actions).unwrap();
         eng.restore_state(&snap).unwrap();
-        let actual_cross = eng.step_imagination(&actions, &cfg, true, Some(foreign)).unwrap();
-        assert_ne!(eng.active_prev_n3().unwrap().id(), foreign_id);
-        assert_eq!(tensor_bits(&actual_cross.raw_latents), tensor_bits(&expected_cross.raw_latents));
+        let (_, mut bad_id) = eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().unwrap();
+        bad_id.engine_id ^= 1;
+        let bad_p3_id = bad_id.next_n3.as_ref().unwrap().id();
+        let hits_before = eng.shared_perception_hits;
+        let actual_id = eng.step_imagination(&actions, &cfg, true, Some(bad_id)).unwrap();
+        assert_eq!(eng.shared_perception_hits, hits_before);
+        assert_ne!(eng.active_prev_n3().unwrap().id(), bad_p3_id);
+        assert_eq!(tensor_bits(&actual_id.raw_latents), tensor_bits(&expected_id.raw_latents));
+
+        // Switching prior_mode after prepare_imagination rejects the FullEncode handoff.
+        eng.restore_state(&snap).unwrap();
+        let (_, stale_mode) = eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().unwrap();
+        eng.set_prior_mode(BatchedPriorMode::FuturePyramidReuse);
+        let expected_fp = eng.step_batch_latents(&actions).unwrap();
+        eng.restore_state(&snap).unwrap();
+        let hits_before = eng.shared_perception_hits;
+        let actual_fp = eng.step_imagination(&actions, &cfg, true, Some(stale_mode)).unwrap();
+        assert_eq!(eng.shared_perception_hits, hits_before);
+        assert_eq!(tensor_bits(&actual_fp.raw_latents), tensor_bits(&expected_fp.raw_latents));
+        eng.set_prior_mode(BatchedPriorMode::FullEncode);
+
+        // In-place context mutation after prepare_imagination invalidates the handoff via storage_version.
+        eng.restore_state(&snap).unwrap();
+        let (_, stale_ctx) = eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().unwrap();
+        let stale_ctx_p3 = stale_ctx.next_n3.as_ref().unwrap().id();
+        let mutated = Tensor::randn(eng.state().context.dims(), 0.0, 0.3, &mut Rng::seed(61));
+        eng.state().context.copy_from(&mutated).unwrap();
+        let mut ref_ctx =
+            BatchedOmniRolloutEngine::new(eng.omni_model().clone_weights().unwrap(), cfg, 2, 13).unwrap();
+        ref_ctx.restore_state(eng.state()).unwrap();
+        let expected_ctx = ref_ctx.step_batch_latents(&actions).unwrap();
+        let hits_before = eng.shared_perception_hits;
+        let actual_ctx = eng.step_imagination(&actions, &cfg, true, Some(stale_ctx)).unwrap();
+        assert_eq!(eng.shared_perception_hits, hits_before);
+        assert_ne!(eng.active_prev_n3().unwrap().id(), stale_ctx_p3);
+        assert_eq!(tensor_bits(&actual_ctx.raw_latents), tensor_bits(&expected_ctx.raw_latents));
 
         // Injector writes leave the encoder's P3 valid but invalidate the prepared prior.
         let (_, stale) = eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().unwrap();
@@ -427,7 +465,9 @@ mod tests {
             BatchedOmniRolloutEngine::new(eng.omni_model().clone_weights().unwrap(), cfg, 2, 13).unwrap();
         ref_eng.restore_state(eng.state()).unwrap();
         let expected_mut = ref_eng.step_batch_latents(&actions).unwrap();
+        let hits_before = eng.shared_perception_hits;
         let actual_mut = eng.step_imagination(&actions, &cfg, true, Some(stale)).unwrap();
+        assert_eq!(eng.shared_perception_hits, hits_before);
         assert_ne!(eng.active_prev_n3().unwrap().id(), stale_id);
         assert_eq!(tensor_bits(&actual_mut.raw_latents), tensor_bits(&expected_mut.raw_latents));
 

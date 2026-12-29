@@ -1334,7 +1334,7 @@ frame between the policy and the next dynamics step. This applies to frozen pixe
 `FoloOmniModel` rollouts on CPU F32 with `FullEncode` and an object prior. The trainer pools policy
 features with the updated memory, then keeps only the prepared prior and the exact P3 needed for
 motion while sampling the next action. Root policy features come from replay. The final frame
-supplies only bootstrap features.
+supplies bootstrap and optional curiosity features without preparing another dynamics prior.
 
 For batch size `B` and horizon `H`, sharing reduces full perception rows per iteration from
 `2 × B × H` to `B × (H + 1)`, excluding the unchanged reset P3 pass. Horizon one saves no work.
