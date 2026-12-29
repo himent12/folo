@@ -162,6 +162,23 @@ pub const MAX_GAIN: f32 = 1e6;
 pub const TEMPERATURE: std::ops::RangeInclusive<f32> = 0.05..=100.0;
 
 impl DistillConfig {
+    /// Scale every teacher loss once, keeping the checkpoint recipe unchanged.
+    pub(crate) fn scaled(&self, factor: f32) -> Self {
+        let mut d = self.clone();
+        if factor != 1.0 {
+            // CrossKD already multiplies the scaled class and DFL gains by cross_kd_gain.
+            d.cls_gain *= factor;
+            d.dfl_gain *= factor;
+            d.cwd_gain *= factor;
+            d.iou_gain *= factor;
+            d.vfm_gain *= factor;
+            d.vfm_p4_gain *= factor;
+            d.vfm_p3_gain *= factor;
+            d.vfm_rel_gain *= factor;
+        }
+        d
+    }
+
     /// Default distillation settings for `teacher`.
     pub fn new(teacher: impl Into<String>) -> Self {
         Self { teacher: teacher.into(), ..Self::default() }

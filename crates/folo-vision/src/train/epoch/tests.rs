@@ -21,7 +21,7 @@ use crate::test_util::test_gpu_context;
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 #[test]
-fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
+fn distill_scaled_preserves_the_recipe_and_scales_each_teacher_term_once() {
     let mut d = DistillConfig {
         teacher: "first.folo,second.folo".into(),
         teacher_weights: Some(vec![1.0, 3.0]),
@@ -53,9 +53,17 @@ fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
         vfm_rel_gain: 0.5,
         ..d.clone()
     };
+    assert_eq!(d.scaled(0.25), reduced);
     assert_eq!(super::epoch_distill_cfg(&d, 0, 2, 1), Some(d.clone()));
     for _ in 0..2 {
         assert_eq!(super::epoch_distill_cfg(&d, 1, 2, 1).as_ref(), Some(&reduced));
+    }
+    for anneal in [crate::DistillAnneal::Linear, crate::DistillAnneal::Cosine] {
+        let recipe = DistillConfig { anneal, close_scale: 0.0, ..d.clone() };
+        let mid = super::epoch_distill_cfg(&recipe, 1, 3, 1).unwrap();
+        assert_eq!((mid.vfm_p3_gain, mid.vfm_rel_gain), (0.125, 1.0));
+        assert_eq!(mid.cross_kd_gain, recipe.cross_kd_gain);
+        assert!(super::epoch_distill_cfg(&recipe, 2, 3, 1).is_none());
     }
     let mut bank = DistillConfig::new_vfm("features", 0.5);
     bank.close_scale = 0.0;

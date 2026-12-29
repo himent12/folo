@@ -244,7 +244,8 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     widths or families. In `train/epoch/mod.rs`, `distill.anneal` controls how detector and feature-bank gains
     reach `distill.close_scale`. The default `none` applies a step at mosaic closure. `linear` and `cosine`
     decay from epoch zero to the first closed epoch, or to the last epoch if mosaic never closes.
-    Resume derives the gains from the original recipe and current epoch (MODEL.md §8.9).
+    Each epoch calls `DistillConfig::scaled` for active distillation, including P3, P4 and P5 cosine gains
+    and the P5 patch affinity gain. Resume derives them from the original recipe and current epoch (MODEL.md §8.9).
 
 ## Box ops, NMS and metrics
 They work on plain slices so they are reusable everywhere: IoU / GIoU / DIoU / CIoU (`boxes::iou` computes enclosing

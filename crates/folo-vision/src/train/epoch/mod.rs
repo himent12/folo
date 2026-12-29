@@ -56,22 +56,7 @@ fn distill_scale(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> 
 // the original gains, even when the last epochs use only supervised losses.
 fn epoch_distill_cfg(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> Option<DistillConfig> {
     let scale = distill_scale(cfg, epoch, epochs, closing);
-    if scale == 0.0 {
-        return None;
-    }
-    let mut d = cfg.clone();
-    if scale != 1.0 {
-        // CrossKD multiplies these two gains by cross_kd_gain, so leave its multiplier alone.
-        d.cls_gain *= scale;
-        d.dfl_gain *= scale;
-        d.cwd_gain *= scale;
-        d.iou_gain *= scale;
-        d.vfm_gain *= scale;
-        d.vfm_p4_gain *= scale;
-        d.vfm_p3_gain *= scale;
-        d.vfm_rel_gain *= scale;
-    }
-    Some(d)
+    (scale != 0.0).then(|| cfg.scaled(scale))
 }
 
 struct RestoreGrad(Vec<(Tensor, bool)>);

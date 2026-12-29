@@ -611,6 +611,8 @@ fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
         DistillConfig {
             close_scale: 0.0,
             anneal: folo_vision::DistillAnneal::Linear,
+            vfm_p3_gain: 0.25,
+            vfm_rel_gain: 0.75,
             ..DistillConfig::new_vfm(&bank, 1.0)
         },
         DistillConfig { vfm_dir: Some(bank.clone()), vfm_gain: 0.5, ..teacher },

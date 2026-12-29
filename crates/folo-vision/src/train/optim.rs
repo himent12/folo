@@ -66,3 +66,43 @@ pub(super) fn is_cls_head_param(name: &str) -> bool {
         || (name.starts_with("head.o2o.") && name.contains(".cls."))
         || name.starts_with("aux_head.cls.")
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::train::tests::{small_cfg, synthetic_data};
+    use crate::train::{OptimizerChoice, TrainConfig, TrainOptions, Trainer};
+
+    #[test]
+    fn vit_sta_optimizer_decays_real_block_names_and_preserves_adapter_rates() {
+        let cfg = TrainConfig {
+            arch: "folo2-s".into(),
+            v2_vit_backbone: Some("vit_t".into()),
+            backbone_lr_scale: 0.5,
+            backbone_layer_decay: 0.75,
+            ema: false,
+            ..small_cfg(OptimizerChoice::Adamw)
+        };
+        let t = Trainer::new(cfg, synthetic_data(4, &["circle"], 1, 0.5), TrainOptions::default()).unwrap();
+        let check = |prefix: &str, distance| {
+            let mut seen = false;
+            for group in t.param_groups() {
+                if group.params.iter().any(|(name, _)| name.starts_with(prefix)) {
+                    assert_eq!(
+                        group.base_lr,
+                        t.optimizer().lr0 * (0.5 * 0.75_f64.powi(distance)),
+                        "{prefix}"
+                    );
+                    seen = true;
+                }
+            }
+            assert!(seen, "missing parameters for {prefix}");
+        };
+        check("backbone.pos_embed", 13);
+        check("backbone.patch_embed.", 13);
+        for i in 0..12 {
+            check(&format!("backbone.block{i}."), 12 - i);
+        }
+        check("backbone.norm.", 0);
+        check("backbone.sta_", 0);
+    }
+}
