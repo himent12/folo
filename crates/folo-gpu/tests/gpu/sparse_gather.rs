@@ -245,11 +245,16 @@ fn sparse_gather_cpu_vs_gpu_bit_exact_parity_and_edges() {
     with_no_grad(|| idx_base.fill_assign(0.0).unwrap());
     assert!(matches!(loss_nv.backward(), Err(CoreError::ModifiedInPlace { .. })));
 
-    // Empty-batch shape whose inner subproduct `d * e` overflows `usize` must return `Ok(None)`, not panic.
-    let x_ovf =
+    // Zero-dim shapes whose right-to-left (`d * e`) or left-to-right (`b * d`) subproducts overflow
+    // `usize` must return `Ok(None)`, not panic inside `Shape::contiguous_strides` or `Shape::numel`.
+    let x_ovf_r =
         Tensor::zeros_with([0, 1, 1], DType::F32, dev).unwrap().broadcast_to([0, usize::MAX / 2, 1]).unwrap();
-    let idx_ovf = Tensor::zeros_with([0, 4], DType::U32, dev).unwrap();
-    assert!(try_gather_last_shared(&x_ovf, &idx_ovf).unwrap().is_none());
+    let idx_ovf_r = Tensor::zeros_with([0, 4], DType::U32, dev).unwrap();
+    assert!(try_gather_last_shared(&x_ovf_r, &idx_ovf_r).unwrap().is_none());
+    let x_ovf_l =
+        Tensor::zeros_with([2, 1, 0], DType::F32, dev).unwrap().broadcast_to([2, usize::MAX, 0]).unwrap();
+    let idx_ovf_l = Tensor::zeros_with([2, 0], DType::U32, dev).unwrap();
+    assert!(try_gather_last_shared(&x_ovf_l, &idx_ovf_l).unwrap().is_none());
 
     assert_registered(&ctx, "sparse_gather parity");
 }
@@ -285,12 +290,10 @@ fn sparse_gather_poison_zero_dims_vram_tape_and_bucket_fallback() {
             .remove(&x)
             .unwrap();
         let x_cpu = x.to_device(folo_core::Device::Cpu).unwrap().detach().requires_grad_();
-        let dx_cpu = cpu_gather_shared_ref(&x_cpu, &Tensor::from_vec(idx_v, [2, 64]).unwrap())
-            .backward_with(&Tensor::ones([2, 8, 64]))
-            .unwrap()
-            .remove(&x_cpu)
-            .unwrap();
-        assert_eq!(f32_bits(&dx), f32_bits(&dx_cpu), "poison hw={hw}");
+        let y_cpu = cpu_gather_shared_ref(&x_cpu, &Tensor::from_vec(idx_v, [2, 64]).unwrap());
+        let dx_cpu = y_cpu.backward_with(&Tensor::ones([2, 8, 64])).unwrap().remove(&x_cpu).unwrap();
+        assert_eq!(f32_bits(&y), f32_bits(&y_cpu), "poison fwd hw={hw}");
+        assert_eq!(f32_bits(&dx), f32_bits(&dx_cpu), "poison bwd hw={hw}");
     }
 
     // 2. Non-pinning & compact tape VRAM verification:

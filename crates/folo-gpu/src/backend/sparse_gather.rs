@@ -42,14 +42,17 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
     let track = folo_core::is_grad_enabled() && x.requires_grad();
     let Some(ctx) = ctx_ready(dev, if track { 4 } else { 3 }, false) else { return Ok(None) };
 
-    // Multiply right-to-left so empty-batch shapes like `[0, usize::MAX, 2]` cannot overflow
-    // `Shape::contiguous_strides()` when wrapping outputs or gradients.
-    let (Some(x_inner), Some(y_inner)) = (d.checked_mul(hw), d.checked_mul(e)) else {
+    // Check both left-to-right (`Shape::numel`) and right-to-left (`Shape::contiguous_strides`)
+    // subproducts so zero-dim shapes like `[2, usize::MAX, 0]` or `[0, usize::MAX, 2]` cannot panic.
+    let (Some(bd), Some(x_inner), Some(y_inner)) = (b.checked_mul(d), d.checked_mul(hw), d.checked_mul(e))
+    else {
         return Ok(None);
     };
-    let (Some(x_elems), Some(y_elems), Some(idx_elems)) =
-        (b.checked_mul(x_inner), b.checked_mul(y_inner), b.checked_mul(e))
-    else {
+    let (Some(x_elems), Some(y_elems), Some(idx_elems)) = (
+        bd.checked_mul(hw).filter(|&n| b.checked_mul(x_inner) == Some(n)),
+        bd.checked_mul(e).filter(|&n| b.checked_mul(y_inner) == Some(n)),
+        b.checked_mul(e),
+    ) else {
         return Ok(None);
     };
     if x_elems.max(y_elems).max(idx_elems) > u32::MAX as usize {
@@ -75,6 +78,16 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
     let out_buf = alloc_poison_min4(&ctx, CoreDType::F32, y_elems)?;
     let idx_gen = Tensor::with_views(&[x, &idx_saved], |views| -> Result<u64> {
         let (xv, iv) = (&views[0], &views[1]);
+        // Revalidate devices and dtypes under the deduplicated read locks so a concurrent
+        // `to_dtype_` / `to_device_` between preflight and lock acquisition cannot alias raw bits.
+        check_device_eq(OP, dev, xv.storage.device())?;
+        check_device_eq(OP, dev, iv.storage.device())?;
+        if xv.storage.dtype() != CoreDType::F32 {
+            return Err(Error::UnsupportedDType { op: OP, dtype: xv.storage.dtype() });
+        }
+        if iv.storage.dtype() != CoreDType::U32 {
+            return Err(Error::UnsupportedDType { op: OP, dtype: iv.storage.dtype() });
+        }
         let write_gen = idx_saved.storage_write_generation();
         if y_elems == 0 || hw == 0 {
             super::validate::check_layout_fits(xv.layout, xv.storage.len(), OP)?;
@@ -120,12 +133,21 @@ pub fn try_gather_last_shared(x: &Tensor, idx: &Tensor) -> Result<Option<Tensor>
                 ctx_bwd.clear(dx_buf.raw(), dx_bytes);
             } else {
                 Tensor::with_views(&[&g_f32, &idx_saved], |views| -> Result<()> {
+                    let (gv, iv) = (&views[0], &views[1]);
+                    check_device_eq(OP_BWD, dev, gv.storage.device())?;
+                    check_device_eq(OP_BWD, dev, iv.storage.device())?;
+                    if gv.storage.dtype() != CoreDType::F32 {
+                        return Err(Error::UnsupportedDType { op: OP_BWD, dtype: gv.storage.dtype() });
+                    }
+                    if iv.storage.dtype() != CoreDType::U32 {
+                        return Err(Error::UnsupportedDType { op: OP_BWD, dtype: iv.storage.dtype() });
+                    }
                     let current = idx_saved.storage_write_generation();
                     if current != idx_gen {
                         return Err(Error::ModifiedInPlace { op: OP_NODE, recorded: idx_gen, current });
                     }
-                    let gd = dense_raw_view(&ctx_bwd, &views[0], OP_BWD)?;
-                    let id = dense_raw_view(&ctx_bwd, &views[1], OP_BWD)?;
+                    let gd = dense_raw_view(&ctx_bwd, gv, OP_BWD)?;
+                    let id = dense_raw_view(&ctx_bwd, iv, OP_BWD)?;
                     let _p = profile::scope(|| format!("gather_last_shared_bwd {b}x{d}x{hw} e={e}"));
                     strided::gather_last_shared_backward(
                         &ctx_bwd,
