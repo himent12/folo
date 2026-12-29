@@ -95,14 +95,16 @@ bare `cargo test` there builds only the app.
   overrides `folo-desktop` and `folo-ui` to `opt-level = 1` (each named override also applies to that crate's own
   build script). Setting `CARGO_PROFILE_DEV_OPT_LEVEL=0` locally lowers the default for engine and runtime
   dependencies while keeping the two named overrides at level 1. Avoiding a wildcard override keeps third-party build
-  scripts, procedural macros and their host dependencies at Cargo's level 0 default, and stops Cargo from rebuilding
-  shared host crates and native build scripts (`aws-lc-sys`, `ring`) between `cargo clippy` and `cargo test`. To
-  check the Desktop profile with default settings, run `cargo clippy -p folo-ui --lib --timings -vv` in
-  `apps/desktop` with an empty target directory and check the compiler commands for level 0 (no `-C opt-level` flag)
-  on host `syn` (`--emit=dep-info,metadata,link`) and procedural macros such as `thiserror-impl` (Linux) or
-  `windows-implement` (Windows), `-C opt-level=1` on `folo-ui` and `-C opt-level=2` on `taffy`. On Windows, every
-  build links with rust-lld, which ships with the toolchain (`linker` in `.cargo/config.toml`), instead of link.exe;
-  it needs no extra install on a runner (apps/desktop/README.md has the numbers).
+  scripts, procedural macros and their host dependencies at Cargo's level 0 default. With the default profile
+  settings and matching features, it also stops Cargo from rebuilding shared host crates (and on Linux, the
+  `aws-lc-sys` and `ring` native build scripts via `cc` → `libc`) between `cargo clippy --workspace --all-targets`
+  and `cargo test --workspace`. To check the Desktop profile with default settings, run
+  `cargo clippy -p folo-ui --lib --timings -vv` in `apps/desktop` with an empty target directory and check the
+  compiler commands for level 0 (no `-C opt-level` flag) on host `syn` (`--emit=dep-info,metadata,link`) and
+  procedural macros such as `thiserror-impl` (Linux) or `windows-implement` (Windows), `-C opt-level=1` on `folo-ui`
+  and `-C opt-level=2` on `taffy`. On Windows, every build links with rust-lld, which ships with the toolchain
+  (`linker` in `.cargo/config.toml`), instead of link.exe; it needs no extra install on a runner
+  (apps/desktop/README.md has the numbers).
 - **A new job needs a reason to run on every pull request.** Give a new part of the repo its own workflow with a
   `paths` filter, as above. If a Rust test starts reading a file under `web/`, `site/`, `design/` or
   `apps/desktop/`, add that file to `ci.yml`'s `paths`.
