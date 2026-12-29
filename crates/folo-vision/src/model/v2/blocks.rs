@@ -174,6 +174,19 @@ impl WsQARepConv3x3 {
     }
 
     pub(super) fn build(c_in: usize, c_out: usize, init_ctx: &mut LayerInit) -> Self {
+        // A strict fused load replaces both tensors. Use the same frozen, biased
+        // placeholder as Conv+BN instead of building and folding training branches.
+        if matches!(init_ctx, LayerInit::Load(meta) if meta.fused) {
+            let layer = init_ctx.conv(c_in, c_out, 3, 1);
+            return Self {
+                branches: None,
+                bn: None,
+                fused: Some(layer.conv),
+                act: layer.act,
+                in_channels: c_in,
+                out_channels: c_out,
+            };
+        }
         let mut mk_w = |kh: usize, kw: usize, fan: usize| {
             init_ctx.uniform([c_out, c_in, kh, kw], 0.5 * init::default_conv_bound(fan)).requires_grad_()
         };
@@ -839,6 +852,27 @@ mod tests {
     use crate::model::blocks::{PsaBlock, Sppf};
     use crate::test_util::{assert_tensors_close, hardware_gpu};
     use folo_core::rng::Rng;
+
+    #[test]
+    fn fused_rep_load_builds_only_the_final_convolution() {
+        use folo_nn::io::{FileKind, Metadata, ModelConfig};
+
+        let cfg = ModelConfig::new_v2("n", 1).unwrap();
+        let mut meta = Metadata::new(FileKind::Weights, cfg, vec!["a".into()], 64).unwrap();
+        meta.fused = true;
+        // Inspect the layer before model-level fusion could hide a redundant branch fold.
+        for ci in [4, 8] {
+            let rep = WsQARepConv3x3::build(ci, 4, &mut LayerInit::Load(&meta));
+            assert!(rep.branches.is_none() && rep.bn.is_none());
+            assert_eq!(rep.act, Activation::Silu);
+            let conv = rep.fused.unwrap();
+            assert_eq!(*conv.config(), Conv2dConfig::new(ci, 4, 3));
+            for t in [&conv.weight, conv.bias.as_ref().unwrap()] {
+                assert!(!t.requires_grad());
+                assert!(t.to_vec::<f32>().unwrap().iter().all(|&v| v == 0.0));
+            }
+        }
+    }
 
     #[test]
     fn sppf_fused_max_pool_bit_exact_and_psa_hyper_conv_add_parity() {

@@ -448,8 +448,9 @@ preprocess / inference / postprocess timing split.
 
 When opening a v1 or v2 detector for inference, the strict loader allocates zero-filled
 placeholders for weights it would otherwise draw at random. For fused files it builds
-ordinary Conv+BN layers directly as convolutions with bias. The loader still checks every
-tensor before returning a model. Training and transfer keep the seeded initialization
+ordinary Conv+BN layers and v2 `WS-QARepConv3x3` layers directly as convolutions with bias.
+This skips allocating and folding the RepConv training branches. The loader still checks
+every tensor before returning a model. Training and transfer keep the seeded initialization
 so that layers skipped during partial loading retain their starting values.
 
 Use `folo_vision::val::validate_rect_detector` or `folo val --rect` to evaluate the same

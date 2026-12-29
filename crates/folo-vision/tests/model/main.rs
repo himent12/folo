@@ -213,12 +213,12 @@ fn check_strict_inference_load(config: ModelConfig) {
     randomize_bn_params(&source, 393, (0.8, 1.2), (-0.1, 0.1));
     let x = rand_img_tensor(1, 64, 96, 394);
 
-    for fused in [false, true] {
+    for (fused, dtype) in [(false, DType::F32), (true, DType::F32), (true, DType::F16)] {
         let mut reference = Detector::new(&config).unwrap();
         let mut bytes = Vec::new();
         if fused {
             source.fuse().unwrap();
-            source.to_dtype(DType::F16).unwrap();
+            source.to_dtype(dtype).unwrap();
             write_weights(&mut bytes, &source.metadata().unwrap(), &source).unwrap();
             reference.fuse().unwrap();
         } else {
@@ -248,8 +248,8 @@ fn check_strict_inference_load(config: ModelConfig) {
             assert_bits_eq(&a.iou_raw.unwrap(), &iou, "IoU");
         }
         if fused {
-            let half = Detector::from_file_for_inference(&file, Device::Cpu, DType::F16).unwrap();
-            assert_same_state(&half, &source);
+            let native = Detector::from_file_for_inference(&file, Device::Cpu, dtype).unwrap();
+            assert_same_state(&native, &source);
         }
     }
 }
@@ -273,6 +273,29 @@ fn folo2_strict_inference_matches_seeded_load() {
         .with_area_attn(true)
         .with_aifi_layers(1);
     check_strict_inference_load(cfg.to_model_config().unwrap());
+}
+
+#[test]
+fn folo2_legacy_strict_inference_matches_seeded_load() {
+    check_strict_inference_load(v2_cfg("n", 3).with_spec(2).to_model_config().unwrap());
+}
+
+#[test]
+fn folo2_strict_inference_requires_both_fused_rep_tensors() {
+    use folo_nn::io::{ModelFile, Purpose, safetensors};
+
+    let model = v2_fused(v2_cfg("n", 3));
+    let meta = model.metadata().unwrap().to_map();
+    for suffix in ["weight", "bias"] {
+        let missing = format!("backbone.stage2.rep0.conv.{suffix}");
+        let mut tensors = model.state();
+        tensors.retain(|(name, _)| name != &missing);
+        let mut bytes = Vec::new();
+        safetensors::write(&mut bytes, Some(&meta), &tensors).unwrap();
+        let file = ModelFile::from_bytes(bytes).unwrap();
+        assert!(matches!(FoloV2Model::from_file(&file, Purpose::Inference),
+            Err(folo_nn::Error::Load(msg)) if msg.contains(&missing)));
+    }
 }
 
 #[test]
