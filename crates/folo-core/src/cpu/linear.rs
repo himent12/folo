@@ -15,6 +15,7 @@ struct Panels {
 // including a first-use marker. The serial pack must not dispatch Rayon here.
 fn panels(v: &View<'_>, defer: bool) -> Result<Option<Arc<Vec<f32>>>> {
     let raw = f32s(v, "linear panels")?;
+    debug_assert!(v.layout.is_contiguous() && v.layout.fits(raw.len()));
     let [n, k] = *v.layout.dims() else { unreachable!("validated matrix") };
     let mut first = false;
     let slot = v.derived(derived_key("linear NR panels", v.layout), || {
@@ -42,8 +43,19 @@ pub(super) fn weights(v: &View<'_>) -> Result<Arc<Vec<f32>>> {
 }
 
 /// Try `x * weight.T` for one or two rows of native F32 inference, before bias.
-/// Returns false without writing `out` on first use or unsupported inputs.
+/// Returns `false` without writing `out` on the first use of an uncached weight layout,
+/// on an intervening weight write, or on unsupported inputs.
 pub fn try_linear_rows(x: &Tensor, weight: &Tensor, out: &mut [f32]) -> Result<bool> {
+    try_linear_rows_with(x, weight, out, || {})
+}
+
+#[inline(always)]
+fn try_linear_rows_with(
+    x: &Tensor,
+    weight: &Tensor,
+    out: &mut [f32],
+    before_x: impl FnOnce(),
+) -> Result<bool> {
     let [n, k] = *weight.dims() else { return Ok(false) };
     // Nano time, action, fusion, FiLM and AdaLN projections. At most 1.5 MiB
     // per view, one KC block, no output padding or long-reduction split.
@@ -60,6 +72,7 @@ pub fn try_linear_rows(x: &Tensor, weight: &Tensor, out: &mut [f32]) -> Result<b
     }
     let (packed, generation) = weight.with_view(|v| (panels(&v, true), weight.storage_write_generation()));
     let Some(packed) = packed? else { return Ok(false) };
+    before_x();
     // Avoid nested reads. Check that both operands coexisted while x is locked.
     x.with_f32_slice(|xs| {
         if weight.storage_write_generation() != generation {
@@ -165,6 +178,43 @@ mod tests {
             check(&x.to_dtype(DType::F16)?, &w, false)?;
             assert!(!try_linear_rows(&x, &w, &mut [0.; 255])?);
         }
+        check(&x, &w, false)?;
+        check(&x, &w, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn all_eligible_shapes_match_gemm_for_one_and_two_rows() -> Result<()> {
+        let (_ng, mut rng) = (no_grad(), Rng::seed(619));
+        for (k, n) in [(128, 256), (256, 256), (256, 512), (256, 1536)] {
+            let w = Tensor::randn([n, k], 0., 0.05, &mut rng);
+            let x1 = Tensor::randn([1, k], 0., 1., &mut rng);
+            let x2 = Tensor::randn([2, k], 0., 1., &mut rng);
+            check(&x1, &w, false)?;
+            check(&x1, &w, true)?;
+            check(&x2, &w, true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intervening_weight_write_bails_out_without_writing_output() -> Result<()> {
+        let (_ng, mut rng) = (no_grad(), Rng::seed(809));
+        let w = Tensor::randn([256, 128], 0., 0.05, &mut rng);
+        let x = Tensor::randn([2, 128], 0., 1., &mut rng);
+        // Warm the packed panels first so the generation guard is reached.
+        check(&x, &w, false)?;
+        check(&x, &w, true)?;
+
+        let mut out = vec![f32::NAN; 2 * 256];
+        let hit = try_linear_rows_with(&x, &w, &mut out, || {
+            w.narrow(0, 0, 1).unwrap().fill_assign(0.75).unwrap();
+        })?;
+        assert!(!hit);
+        assert!(out.iter().all(|v| v.is_nan()));
+
+        // The intervening write also cleared the derived cache, so the next call re-primes
+        // and the following call computes with the updated weights.
         check(&x, &w, false)?;
         check(&x, &w, true)?;
         Ok(())
