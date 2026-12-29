@@ -496,8 +496,9 @@ crate::data_structs! {
 }
 
 impl TrainTransform {
-    /// A training transform for `epoch` of `epochs` (0 = unknown length), honouring `close_mosaic`.
+    /// A training transform for zero-based `epoch`, applying decay and closure when `epochs` is known (nonzero).
     pub fn train(imgsz: u32, augment: AugmentConfig, epoch: u32, epochs: u32) -> Self {
+        let augment = augment.for_epoch(epoch, epochs);
         TrainTransform { imgsz, augment: Some(augment), mosaic: augment.mosaic_active(epoch, epochs) }
     }
 

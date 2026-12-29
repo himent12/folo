@@ -52,7 +52,8 @@ the determinism rules.
    records.
 2. The `Dataset` trait in the same file: labels in memory, images decoded on `get`.
 3. `DataLoader` in `src/loader/mod.rs`: how samples are ordered, seeded, multi-scale sized and batched.
-4. `TrainTransform` in `src/augment/pipeline.rs`: the training transform, mosaic to flips.
+4. `TrainTransform::train` in `src/augment/pipeline.rs` applies the epoch schedule from `AugmentConfig`
+   before sampling. The affine step in `geometry.rs` supports symmetric and large-scale jitter.
 5. `Letterbox` and `letterbox` in `src/letterbox.rs`: the letterbox geometry that validation and folo-vision's
    predictor use.
 

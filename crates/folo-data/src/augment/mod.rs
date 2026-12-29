@@ -40,6 +40,10 @@ fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Augmentation parameters. The JSON shape matches `TrainConfig.augment` in `docs/API.md`; fields missing from the
 /// JSON take the defaults below (the YOLO defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,6 +74,12 @@ pub struct AugmentConfig {
     pub flipud: f32,
     /// Random scale range `1 ± scale` (default 0.5).
     pub scale: f32,
+    /// Lower affine scale bound for large-scale jitter. Set both bounds to override `1 ± scale`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_min: Option<f32>,
+    /// Upper affine scale bound. The uniform range must satisfy `0.05 <= scale_min <= scale_max <= 4`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_max: Option<f32>,
     /// Random translation as a fraction of the output size, `± translate` (default 0.1).
     pub translate: f32,
     /// Random rotation range in degrees, `± degrees` (default 0.0).
@@ -79,6 +89,9 @@ pub struct AugmentConfig {
     /// Turn mosaic (and mixup / copy-paste) off for the last `close_mosaic` epochs (default 10), at most half of
     /// the run ([`AugmentConfig::close_mosaic_epochs`]).
     pub close_mosaic: u32,
+    /// Epochs before mosaic closes over which to taper mixing probabilities and scale jitter (0 disables).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub decay_epochs: u32,
     /// Drop boxes narrower or shorter than this many output pixels (default 2.0).
     pub min_box_px: f32,
     /// Drop boxes that kept less than this fraction of their area after clipping (default 0.1).
@@ -106,10 +119,13 @@ impl Default for AugmentConfig {
             fliplr: 0.5,
             flipud: 0.0,
             scale: 0.5,
+            scale_min: None,
+            scale_max: None,
             translate: 0.1,
             degrees: 0.0,
             shear: 0.0,
             close_mosaic: 10,
+            decay_epochs: 0,
             min_box_px: 2.0,
             min_area_ratio: 0.1,
             max_aspect: 100.0,
@@ -147,6 +163,31 @@ impl AugmentConfig {
     /// ([`AugmentConfig::close_mosaic_epochs`]). With `epochs == 0` (unknown length) it is always on.
     pub fn mosaic_active(&self, epoch: u32, epochs: u32) -> bool {
         epochs == 0 || epoch.saturating_add(self.close_mosaic_epochs(epochs)) < epochs
+    }
+
+    /// Derive the transform from the original recipe each epoch, including after a resume.
+    /// For close start C and window D = min(decay_epochs, C), strength is (C - epoch) / D
+    /// clamped to [0, 1]. A run closed from the start has zero strength throughout.
+    fn for_epoch(mut self, epoch: u32, epochs: u32) -> Self {
+        if self.decay_epochs == 0 || epochs == 0 {
+            return self;
+        }
+        let close_start = epochs - self.close_mosaic_epochs(epochs);
+        // With no open epochs the numerator is always zero.
+        let window = self.decay_epochs.min(close_start).max(1);
+        let remaining = close_start.saturating_sub(epoch);
+        if remaining >= window {
+            return self;
+        }
+        let strength = remaining as f32 / window as f32;
+        self.mosaic *= strength;
+        self.mixup *= strength;
+        self.copy_paste *= strength;
+        self.scale *= strength;
+        let taper = |bound: f32| 1.0 + (bound - 1.0) * strength;
+        self.scale_min = self.scale_min.map(taper);
+        self.scale_max = self.scale_max.map(taper);
+        self
     }
 
     /// The box filter these parameters describe.
@@ -197,6 +238,16 @@ impl AugmentConfig {
         if !(self.scale.is_finite() && (0.0..1.0).contains(&self.scale)) {
             return Err(format!("augment.scale must be in [0, 1), got {}", self.scale));
         }
+        match (self.scale_min, self.scale_max) {
+            (None, None) => {}
+            (Some(lo), Some(hi)) if 0.05 <= lo && lo <= hi && hi <= 4.0 => {}
+            (Some(lo), Some(hi)) => {
+                return Err(format!(
+                    "expected 0.05 <= augment.scale_min <= augment.scale_max <= 4.0, got {lo} and {hi}"
+                ));
+            }
+            _ => return Err("augment.scale_min and augment.scale_max must be set together".into()),
+        }
         if self.max_aspect.is_nan() || self.max_aspect <= 1.0 {
             return Err(format!("augment.max_aspect must be > 1, got {}", self.max_aspect));
         }
@@ -207,6 +258,65 @@ impl AugmentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_bounds_are_a_finite_ordered_pair() {
+        let cfg = |scale_min, scale_max| AugmentConfig { scale_min, scale_max, ..Default::default() };
+        for (lo, hi) in [(0.05, 4.0), (0.15, 0.15), (0.2, 2.0)] {
+            cfg(Some(lo), Some(hi)).validate().unwrap();
+        }
+        for (lo, hi) in [
+            (None, Some(1.0)),
+            (Some(1.0), None),
+            (Some(2.0), Some(1.0)),
+            (Some(0.049), Some(1.0)),
+            (Some(0.5), Some(4.01)),
+            (Some(f32::NAN), Some(1.0)),
+            (Some(0.5), Some(f32::NAN)),
+            (Some(0.5), Some(f32::INFINITY)),
+        ] {
+            assert!(cfg(lo, hi).validate().is_err(), "{lo:?}, {hi:?}");
+        }
+    }
+
+    #[test]
+    fn linear_decay_uses_the_saved_close_boundary() {
+        let cfg = AugmentConfig {
+            mixup: 0.5,
+            copy_paste: 0.25,
+            scale_min: Some(0.25),
+            scale_max: Some(2.0),
+            close_mosaic: 4,
+            decay_epochs: 6,
+            ..Default::default()
+        };
+        let restored: AugmentConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        let resumed = AugmentConfig { close_mosaic_fixed: Some(4), ..restored };
+        let symmetric = AugmentConfig { scale_min: None, scale_max: None, ..cfg };
+        for (epoch, numerator) in
+            [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0].into_iter().enumerate()
+        {
+            let epoch = epoch as u32;
+            let f = numerator as f32 / 6.0;
+            let tf = TrainTransform::train(64, cfg, epoch, 20);
+            assert_eq!(tf.mosaic, epoch < 16);
+            let a = tf.augment.unwrap();
+            assert_eq!((a.mosaic, a.mixup, a.copy_paste), (f, 0.5 * f, 0.25 * f));
+            assert_eq!((a.scale_min, a.scale_max), (Some(1.0 - 0.75 * f), Some(1.0 + f)));
+            assert_eq!(symmetric.for_epoch(epoch, 20).scale, 0.5 * f);
+            assert_eq!(a.translate, cfg.translate);
+            assert_eq!(resumed.for_epoch(epoch, 20), AugmentConfig { close_mosaic_fixed: Some(4), ..a });
+        }
+        assert_eq!(cfg.for_epoch(99, 0), cfg);
+        assert_eq!(cfg.for_epoch(0, 1), cfg);
+        // Capped close = 2, so only two epochs are available for decay.
+        assert_eq!(cfg.for_epoch(0, 4), cfg);
+        assert_eq!(cfg.for_epoch(1, 4).mosaic, 0.5);
+        assert_eq!(cfg.for_epoch(2, 4).mosaic, 0.0);
+        assert_eq!(resumed.for_epoch(0, 4).mosaic, 0.0);
+        let no_close = AugmentConfig { close_mosaic: 0, ..cfg };
+        assert_eq!(no_close.for_epoch(19, 20).mosaic, 1.0 / 6.0);
+    }
 
     #[test]
     fn api_json_shape() {

@@ -204,6 +204,28 @@ fn start_weights(dir: &str) -> TestFile {
 }
 
 #[test]
+fn large_scale_jitter_resumes_bit_exactly_during_decay() {
+    let dir = run_dir("lsj-decay");
+    let augment = AugmentConfig {
+        scale_min: Some(0.2),
+        scale_max: Some(2.0),
+        mixup: 0.5,
+        copy_paste: 0.25,
+        decay_epochs: 2,
+        close_mosaic: 1,
+        ..Default::default()
+    };
+    let cfg = TrainConfig { augment, ..common::cpu_tiny_train_cfg(3) };
+    run_and_assert_resume_bit_exact(
+        cfg,
+        &data(&shapes(2, 1, 64)),
+        &dir.join("full"),
+        &dir.join("resumed"),
+        "lsj decay",
+    );
+}
+
+#[test]
 fn micro_run_learns_checkpoints_and_resumes_bit_exactly() {
     let (ds, dir_a, dir_b) = (shapes(9, 2, 64), run_dir("a"), run_dir("b"));
     let (opts, log_a) = train_opts(Some(&dir_a));

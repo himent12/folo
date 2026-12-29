@@ -325,10 +325,24 @@ keeps one, as the YOLO reader drops duplicate label lines.
 | `hsv` | `[0.015, 0.7, 0.4]` | hue shift (fraction of a turn), saturation and value gains: `1 ± U(-1, 1) * g` |
 | `fliplr` / `flipud` | 0.5 / 0.0 | flip probabilities |
 | `scale` | 0.5 | random scale `1 ± scale` |
+| `scale_min` / `scale_max` | unset | large-scale jitter (LSJ) overrides `scale` with a uniform draw between two finite bounds, `0.05 ≤ scale_min ≤ scale_max ≤ 4` |
 | `translate` | 0.1 | random translation, fraction of the output size |
 | `degrees` / `shear` | 0.0 / 0.0 | rotation and shear ranges in degrees |
 | `close_mosaic` | 10 | mosaic, copy-paste and mixup are off for the last N epochs, at most half of the run (`min(N, floor(epochs / 2))`; needs `LoaderConfig::epochs`) |
+| `decay_epochs` | 0 | linearly reduce mosaic, copy-paste, mixup and scale jitter before mosaic closes |
 | `min_box_px`, `min_area_ratio`, `max_aspect` | 2, 0.1, 100 | boxes narrower than 2 px, keeping < 10 % of their area, or thinner than 1:100 after a geometric op are dropped |
+
+Set both LSJ bounds together. Equal bounds fix the scale. For example, `0.2` and `2.0` let the affine step
+shrink the image to a fifth of its size or zoom in up to twofold. Pixels, boxes and VFM targets share the
+same transform. The output dimensions and box filters stay unchanged.
+
+With `decay_epochs = 0`, mosaic, copy-paste and mixup stop abruptly and scale jitter continues.
+With decay enabled, all three probabilities and the distance of each scale bound from 1 taper together.
+For 20 epochs, `close_mosaic = 4` and `decay_epochs = 6`, zero-based epochs 10 through 15 use
+`6/6, 5/6, 4/6, 3/6, 2/6, 1/6` of the original strength. Epochs 16 through 19 use zero and scale stays
+at 1. Translation, rotation, shear, colour and flips keep their configured settings.
+See [the training recipe](MODEL.md#86-data-and-augmentation-folo-data-implements-the-trainer-configures)
+for the schedule on short runs.
 
 `TrainTransform` runs, per sample: mosaic (4 images resized to long side `s`, with each image's boxes clipped to its
 visible tile on the `2s x 2s` canvas) or letterbox to `s x s` → random affine (centre, rotate + scale, shear,

@@ -193,6 +193,20 @@ publishes (under 144 KiB across all 57 tools, making up a large share of the ful
 out, `folo describe <command>` prints one command). Negative numbers are values (`--lr0 -1` reaches the range check and
 is `invalid_config`).
 
+### Large-scale jitter and augmentation decay
+
+For local detector training, set both affine scale bounds to override `--scale`. Add `augment.decay_epochs`
+to taper image mixing and scale jitter before `--close-mosaic`. Either feature can be used independently.
+
+```sh
+folo train --data data.yaml --epochs 100 --close-mosaic 10 \
+  --set augment.scale_min=0.2 --set augment.scale_max=2.0 --set augment.decay_epochs=15
+```
+
+The bounds must satisfy `0.05 ≤ scale_min ≤ scale_max ≤ 4`. With the settings above, decay starts at
+zero-based epoch 75 and reaches unit scale with no mosaic, mixup or copy-paste at epoch 90.
+See [Augmentation](DATA.md#augmentation) for the defaults and box filters.
+
 ### Scaling background classification distillation
 
 With `--teacher`, use `--set distill.background_cls_scale=0.25` to retain a quarter of the classification

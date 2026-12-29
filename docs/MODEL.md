@@ -923,6 +923,8 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `multi_scale` | 0.0 | multi-scale training fraction in `0.0..=0.5` (samples square multiples of 32 in `[imgsz·(1−f), imgsz·(1+f)]`, docs/DATA.md) |
 | `multi_scale_interval` | 1 | consecutive batches to hold each sampled multi-scale resolution (`>= 1`; e.g. `16` amortises shape switches and teacher plans) |
 | `close_mosaic` | 10 | epochs at the end with mosaic off, at most half of the run (§8.6) |
+| `augment.scale_min` / `augment.scale_max` | unset | optional large-scale jitter bounds for the affine transform (§8.6) |
+| `augment.decay_epochs` | 0 | epochs of linear decay for mixing probabilities and scale jitter before mosaic closes (§8.6) |
 | `ema` | true | `false`: no EMA (§8.5) |
 | `ema_mode` | `legacy` | EMA decay schedule (§8.5): `legacy` exponential ramp (default) or opt-in `power` (`PC-PEMA`, Prior-Shifted LR-Phase-Coupled Power-Law EMA); missing in older configs reads as `legacy` |
 | `ema_run_fraction` | 0.25 | a fine-tune's EMA window as a fraction of its optimizer steps, at most 10,000 (§8.5); `0`: the default window for every run, as in configs written before the key |
@@ -1337,7 +1339,10 @@ Training pipeline per sample, in order:
    clipped to `[0, s]²`. A box is kept iff `w' > 2`, `h' > 2`, `w'·h' / (w·g · h·g + 1e-16) > 0.1` and
    `max(w'/(h'+1e-16), h'/(w'+1e-16)) < 100`, where `w, h` are its size before the warp. Defaults: `degrees = 0`,
    `translate = 0.1`, `scale = 0.5`, `shear = 0`, `perspective = 0` (no perspective term in v1).
-3. **Mixup** `0.0` (off in v1).
+   For **large-scale jitter**, set both `augment.scale_min` and `augment.scale_max` with finite values satisfying
+   `0.05 ≤ scale_min ≤ scale_max ≤ 4`. The same draw then uses `g ~ U(scale_min, scale_max)`. Equal endpoints
+   give a fixed scale. Leaving both unset preserves the original random stream and scale range.
+3. **Copy-paste and mixup** both default to `0.0`. See [Augmentation](DATA.md#augmentation) for donor selection.
 4. **HSV jitter** (gains `h = 0.015`, `s = 0.7`, `v = 0.4`): draw `d_k = U(−1, 1) · gain_k` for `k ∈ {h, s, v}`.
    In 8-bit HSV (`H ∈ [0, 180)`, `S, V ∈ [0, 255]`, OpenCV's convention):
    `H' = trunc((H + d_h · 180) mod 180)` (`mod` with a non-negative result), `S' = trunc(clamp(S · (1 + d_s), 0, 255))`,
@@ -1346,12 +1351,20 @@ Training pipeline per sample, in order:
 5. **Flips**: vertical with `flipud = 0.0`, horizontal with `fliplr = 0.5` (`x1' = s − x2`, `x2' = s − x1`).
 
 Finally boxes are converted to the loader's normalised `cx, cy, w, h`. For the last `c = min(close_mosaic,
-floor(epochs / 2))` epochs (`e >= epochs − c`; `close_mosaic = 10`), mosaic and mixup are 0 and steps 2, 4 and 5
+floor(epochs / 2))` epochs (`e >= epochs − c`; `close_mosaic = 10`), mosaic, copy-paste and mixup are 0 and steps 2, 4 and 5
 stay on. The cap keeps mosaic on for at least half of a short run (with `close_mosaic >= epochs` a run would never
 see a mosaic); runs of at least `2 · close_mosaic` epochs are unaffected. To train without mosaic, set
 `mosaic = 0`. Checkpoints record the closing epochs in `folo.train` (`close_mosaic_epochs`), and a resume keeps
 them; a checkpoint without the key predates the cap and resumes with `min(close_mosaic, epochs)`. Validation uses no
 augmentation: resize as above and pad to a square `s × s` (§9.2) only.
+
+**Optional linear decay.** With `augment.decay_epochs > 0`, let `C = epochs − c` and
+`D = min(decay_epochs, C)`. At zero-based epoch `e`, use `f = clamp((C − e) / D, 0, 1)` (or zero if
+`C = 0`). Multiply the original mosaic, copy-paste and mixup probabilities and symmetric `scale` by `f`.
+For explicit bounds replace each endpoint `b` with `1 + (b − 1) · f`. This reaches unit scale at closure.
+With `close_mosaic = 0`, the taper ends at the run boundary and the last training epoch retains `1/D`
+strength. Unknown run length disables decay. Each epoch uses the original checkpoint recipe, so resuming
+midway gives the same schedule. BatchNorm, learning rate and distillation still switch at the usual closure.
 
 ### 8.7 Validation schedule and checkpoints
 - Validate after every epoch and always after the last, on a pre-folded eval clone (`FoloModel::fused_eval_clone()`,
