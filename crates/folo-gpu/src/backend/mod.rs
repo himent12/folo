@@ -14,6 +14,7 @@ mod ops;
 mod plan;
 mod sites;
 mod sparse_gather;
+mod sparse_geo_bias;
 mod storage;
 mod validate;
 mod vision;
@@ -46,6 +47,7 @@ pub use self::sites::{
     detect_decode_sites_with_iou, detect_decode_sites_with_iou_stats, detect_decode_sites_with_stats,
 };
 pub use self::sparse_gather::try_gather_last_shared;
+pub use self::sparse_geo_bias::try_sparse_geo_bias;
 pub(crate) use self::vision::ctx_storage_limit;
 pub use self::vision::{
     color_feedback, detect_candidates_with_stats, effective_storage_limit, group_norm_film_act,

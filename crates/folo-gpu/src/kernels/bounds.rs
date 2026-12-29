@@ -237,6 +237,29 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && !spec.is_subgroups()
                 && f16_match(&["GRAD_F16"])
         }
+        "sparse_geo_bias_fwd" => {
+            u32_in("P_MODE", 0, 2) && !spec.is_subgroups() && f16_match(&["W1_F16", "B1_F16", "W2_F16"])
+        }
+        "sparse_geo_bias_bwd_boxes" => {
+            u32_in("P_MODE", 0, 2)
+                && !spec.is_subgroups()
+                && f16_match(&["W1_F16", "B1_F16", "W2_F16", "GRAD_F16"])
+        }
+        "sparse_geo_bias_bwd_params_part" => {
+            u32_in("P_MODE", 0, 2)
+                && opt_bools(&["H_WIDE"])
+                && !spec.is_subgroups()
+                && f16_match(&["W1_F16", "B1_F16", "W2_F16", "GRAD_F16"])
+        }
+        "sparse_geo_bias_bwd_params_reduce" => {
+            !spec.is_subgroups()
+                && opt_bools(&["NEED_W1", "NEED_B1", "NEED_W2"])
+                && (spec.get_bool("NEED_W1") || spec.get_bool("NEED_B1") || spec.get_bool("NEED_W2"))
+                && (!spec.get_bool("W1_F16") || spec.get_bool("NEED_W1"))
+                && (!spec.get_bool("B1_F16") || spec.get_bool("NEED_B1"))
+                && (!spec.get_bool("W2_F16") || spec.get_bool("NEED_W2"))
+                && f16_match(&["W1_F16", "B1_F16", "W2_F16"])
+        }
         "fdr_film_silu_fwd" => {
             opt_bools(&["VEC4"]) && !spec.is_subgroups() && f16_match(&["H_F16", "G_F16", "B_F16"])
         }
@@ -519,6 +542,23 @@ mod tests {
                 sp!(DIRECT = true, C4 = true, GRAD_F16 = false),
                 sp!(DIRECT = true, C4 = false, GRAD_F16 = true, f16),
             ],
+            ["sparse_geo_bias_fwd"] => [
+                sp!(P_MODE = 0, W1_F16 = false, B1_F16 = false, W2_F16 = false),
+                sp!(P_MODE = 1, W1_F16 = true, B1_F16 = false, W2_F16 = true, f16),
+                sp!(P_MODE = 2, W1_F16 = true, B1_F16 = true, W2_F16 = true, f16),
+            ],
+            ["sparse_geo_bias_bwd_boxes"] => [
+                sp!(P_MODE = 0, W1_F16 = false, B1_F16 = false, W2_F16 = false, GRAD_F16 = false),
+                sp!(P_MODE = 2, W1_F16 = true, B1_F16 = true, W2_F16 = false, GRAD_F16 = true, f16),
+            ],
+            ["sparse_geo_bias_bwd_params_part"] => [
+                sp!(P_MODE = 0, H_WIDE = false, W1_F16 = false, B1_F16 = false, W2_F16 = false, GRAD_F16 = false),
+                sp!(P_MODE = 2, H_WIDE = true, W1_F16 = false, B1_F16 = false, W2_F16 = true, GRAD_F16 = true, f16),
+            ],
+            ["sparse_geo_bias_bwd_params_reduce"] => [
+                sp!(NEED_W1 = true, NEED_B1 = true, NEED_W2 = true, W1_F16 = false, B1_F16 = false, W2_F16 = false),
+                sp!(NEED_W1 = false, NEED_B1 = false, NEED_W2 = true, W1_F16 = false, B1_F16 = false, W2_F16 = true, f16),
+            ],
             ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true, G_F16 = false, B_F16 = false, f16), sp!(VEC4 = false, H_F16 = false, G_F16 = false, B_F16 = false)],
             ["fdr_film_silu_bwd_dx_part"] => [
                 sp!(VEC4 = true, H_F16 = true, DY_F16 = true, G_F16 = false, B_F16 = false, NEED_DH = true, NEED_PARAM = true, f16, sg),
@@ -738,6 +778,38 @@ mod tests {
                 sp!(DIRECT = true, C4 = true, sg),
                 sp!(DIRECT = true, C4 = false, GRAD_F16 = true),
                 sp!(DIRECT = true, C4 = false, f16),
+            ],
+            ["sparse_geo_bias_fwd"] => [
+                sp!(),
+                sp!(P_MODE = 3),
+                sp!(P_MODE = 0, sg),
+                sp!(P_MODE = 0, W1_F16 = true),
+                sp!(P_MODE = 0, f16),
+            ],
+            ["sparse_geo_bias_bwd_boxes"] => [
+                sp!(),
+                sp!(P_MODE = 3),
+                sp!(P_MODE = 1, sg),
+                sp!(P_MODE = 1, GRAD_F16 = true),
+                sp!(P_MODE = 1, f16),
+            ],
+            ["sparse_geo_bias_bwd_params_part"] => [
+                sp!(),
+                sp!(P_MODE = 3, H_WIDE = false),
+                sp!(P_MODE = 0, H_WIDE = 1),
+                sp!(P_MODE = 0, H_WIDE = false, sg),
+                sp!(P_MODE = 0, H_WIDE = false, W2_F16 = true),
+                sp!(P_MODE = 0, H_WIDE = false, f16),
+            ],
+            ["sparse_geo_bias_bwd_params_reduce"] => [
+                sp!(NEED_W1 = false, NEED_B1 = false, NEED_W2 = false),
+                sp!(NEED_W1 = true, NEED_B1 = false, NEED_W2 = false, sg),
+                sp!(NEED_W1 = true, NEED_B1 = false, NEED_W2 = false, W1_F16 = true),
+                sp!(NEED_W1 = true, NEED_B1 = false, NEED_W2 = false, f16),
+                sp!(NEED_W1 = false, NEED_B1 = false, NEED_W2 = true, W1_F16 = true, f16),
+                sp!(NEED_W1 = true, NEED_B1 = false, NEED_W2 = false, B1_F16 = true, f16),
+                sp!(NEED_W1 = true, NEED_B1 = false, NEED_W2 = false, W2_F16 = true, f16),
+                sp!(NEED_W1 = 1, NEED_B1 = true, NEED_W2 = false),
             ],
             ["fdr_film_silu_fwd"] => [sp!(VEC4 = true, H_F16 = true), sp!(VEC4 = true, f16), sp!(VEC4 = true, sg), sp!(VEC4 = 1)],
             ["fdr_film_silu_bwd_dx_part"] => [sp!(NEED_DH = false, NEED_PARAM = false), sp!(NEED_DH = true, NEED_PARAM = false, sg), sp!(H_F16 = true, NEED_DH = true, NEED_PARAM = true), sp!(NEED_DH = true, NEED_PARAM = true, f16)],

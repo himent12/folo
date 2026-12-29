@@ -1,21 +1,24 @@
 use std::collections::HashSet;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{DType, Tensor, no_grad, with_autocast};
+use folo_nn::amp::unscale_;
 use folo_nn::io::ModelFile;
 use folo_nn::optim::StandardGroups;
-use folo_nn::{Module, init};
+use folo_nn::{Error, GradScaler, Module, init};
 use folo_test_support::TestDir;
 
 use super::layer::GEO_MLP_MAX_ROWS;
-use super::sample::{box_geometry_embedding, build_anchor_table, decode_topk_boxes};
+use super::sample::{
+    box_geometry_embedding, build_anchor_table, decode_topk_boxes, pairwise_box_relations_xyxy,
+};
 use super::*;
 use crate::boxes::Xyxy;
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::test_util::{
-    assert_all_params_finite_nonzero, assert_tensors_close, copy_uniform, f32v, hardware_gpu,
-    randomize_linear, tiny_synth_dataset,
+    assert_all_params_finite_nonzero, assert_tensors_close, copy_matching_state, copy_uniform, f32v,
+    hardware_gpu, randomize_linear, tiny_synth_dataset,
 };
 use crate::train::{
     AutoBatchRequest, TrainConfig, TrainData, TrainOptions, Trainer, estimate_training_footprint,
@@ -567,4 +570,157 @@ fn sparse_refine_with_vit_backbone() {
         .with_model_config(sp_cfg.to_model_config().unwrap());
     let est = estimate_training_footprint(&req).unwrap();
     assert_eq!(est.model_params, actual_params, "vit_t + sparse footprint params must match exactly");
+}
+
+#[test]
+fn sparse_refine_layer_boxes_shape_validation_and_amp_f16_parity() {
+    let mut rng = Rng::seed(111);
+    let blk_cpu = SparseRefineLayer::new(64, 2, &mut Init::new(&mut Rng::seed(112))).unwrap();
+    let x_c = Tensor::rand_uniform([2, 18, 64], -0.8, 0.8, &mut rng);
+
+    // 1. Mismatched `boxes_xyxy` shapes fail with `Error::Invalid` on CPU and GPU before either path runs.
+    let bad_shapes: &[&[usize]] = &[&[2, 1, 4], &[1, 18, 4], &[2, 18, 5], &[2, 18]];
+    for &shape in bad_shapes {
+        let bad = Tensor::zeros(shape);
+        assert!(
+            matches!(blk_cpu.forward_with_boxes_and_mask(&x_c, &bad, None), Err(Error::Invalid(_))),
+            "CPU expected Error::Invalid for boxes shape {shape:?}"
+        );
+    }
+
+    let Some((dev, ctx)) = hardware_gpu() else { return };
+    let mut blk_check = SparseRefineLayer::new(64, 2, &mut Init::new(&mut Rng::seed(112))).unwrap();
+    copy_matching_state(&blk_cpu, &blk_check);
+    blk_check.to_device(dev).unwrap();
+    let x_check = x_c.to_device(dev).unwrap();
+    for &shape in bad_shapes {
+        let bad_g = Tensor::zeros(shape).to_device(dev).unwrap();
+        assert!(
+            matches!(blk_check.forward_with_boxes_and_mask(&x_check, &bad_g, None), Err(Error::Invalid(_))),
+            "GPU expected Error::Invalid for boxes shape {shape:?}"
+        );
+    }
+
+    // 2. Direct GPU parity of `forward_with_boxes_and_mask` (fused `try_sparse_geo_bias`) vs
+    //    `forward_with_geo_and_mask` (unfused `pairwise_box_relations_xyxy` + `project_geo_bias_with_chunk`)
+    //    under AMP (`with_autocast(true)`) with `GradScaler` AND with native `F16` layer weights.
+    let (b, n, d_q, heads) = (2usize, 18usize, 96usize, 6usize); // heads=6 exercises non-multiple-of-4 tail
+    let mut bv = Vec::with_capacity(b * n * 4);
+    for _ in 0..b * n {
+        let x1 = rng.uniform(0.0, 480.0);
+        let y1 = rng.uniform(0.0, 480.0);
+        bv.extend_from_slice(&[x1, y1, x1 + rng.uniform(4.0, 120.0), y1 + rng.uniform(4.0, 120.0)]);
+    }
+    let q_c = Tensor::rand_uniform([b, n, d_q], -0.8, 0.8, &mut rng);
+    let bx_c = Tensor::from_vec(bv, [b, n, 4]).unwrap();
+    let up_c = Tensor::randn([b, n, d_q], 0.0, 0.25, &mut rng);
+
+    let make_pair = |seed: u64, f16_weights: bool| {
+        let mut a = SparseRefineLayer::new(d_q, heads, &mut Init::new(&mut Rng::seed(seed))).unwrap();
+        {
+            let _ng = no_grad();
+            copy_uniform(&a.gamma1, -0.25, 0.25, &mut Rng::seed(seed + 1));
+            copy_uniform(&a.gamma2, -0.25, 0.25, &mut Rng::seed(seed + 2));
+        }
+        let mut b_blk = SparseRefineLayer::new(d_q, heads, &mut Init::new(&mut Rng::seed(seed))).unwrap();
+        copy_matching_state(&a, &b_blk);
+        a.to_device(dev).unwrap();
+        b_blk.to_device(dev).unwrap();
+        if f16_weights {
+            a.to_dtype(DType::F16).unwrap();
+            b_blk.to_dtype(DType::F16).unwrap();
+        }
+        (a, b_blk)
+    };
+
+    // 2a. AMP (`with_autocast(true)`) + `GradScaler` (65536x scale): both paths keep geo MLP strictly F32.
+    if ctx.caps().shader_f16 {
+        let (blk_fus, blk_unf) = make_pair(120, false);
+        let (qf, bxf) = (
+            q_c.to_device(dev).unwrap().detach().requires_grad_(),
+            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
+        );
+        let (qu, bxu) = (
+            q_c.to_device(dev).unwrap().detach().requires_grad_(),
+            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
+        );
+        let up_g = up_c.to_device(dev).unwrap();
+        let scaler = GradScaler::new();
+        let scale = scaler.scale() as f32;
+
+        let (yf, gf) = with_autocast(true, || {
+            let y = blk_fus.forward_with_boxes_and_mask(&qf, &bxf, None).unwrap();
+            let loss = y.mul(&up_g).unwrap().sum_all().unwrap().mul_scalar(scale).unwrap();
+            let g = loss.backward().unwrap();
+            (y, g)
+        });
+        let (yu, gu) = with_autocast(true, || {
+            let geo_rel = with_autocast(false, || pairwise_box_relations_xyxy(&bxu)).unwrap();
+            let y = blk_unf.forward_with_geo_and_mask(&qu, &geo_rel, None).unwrap();
+            let loss = y.mul(&up_g).unwrap().sum_all().unwrap().mul_scalar(scale).unwrap();
+            let g = loss.backward().unwrap();
+            (y, g)
+        });
+        assert_eq!((yf.dtype(), yu.dtype()), (DType::F32, DType::F32));
+        assert_tensors_close(&yf, &yu, 5e-4, "amp fwd");
+
+        let mut f_grads: Vec<Tensor> = vec![gf.get(&qf).unwrap().clone(), gf.get(&bxf).unwrap().clone()];
+        let mut u_grads: Vec<Tensor> = vec![gu.get(&qu).unwrap().clone(), gu.get(&bxu).unwrap().clone()];
+        let names: Vec<String> = blk_fus
+            .named_parameters()
+            .into_iter()
+            .zip(blk_unf.named_parameters())
+            .map(|((name, pf), (_, pu))| {
+                f_grads.push(gf.get(&pf).unwrap().clone());
+                u_grads.push(gu.get(&pu).unwrap().clone());
+                name
+            })
+            .collect();
+        let f_refs: Vec<&Tensor> = f_grads.iter().collect();
+        let u_refs: Vec<&Tensor> = u_grads.iter().collect();
+        assert!(unscale_(&f_refs, scaler.inv_scale()).unwrap(), "fused AMP grads overflowed");
+        assert!(unscale_(&u_refs, scaler.inv_scale()).unwrap(), "unfused AMP grads overflowed");
+        assert_tensors_close(&f_grads[0], &u_grads[0], 2e-3, "amp dq");
+        assert_tensors_close(&f_grads[1], &u_grads[1], 2e-3, "amp dboxes");
+        for (idx, name) in names.iter().enumerate() {
+            assert_tensors_close(&f_grads[idx + 2], &u_grads[idx + 2], 5e-3, &format!("amp {name}"));
+        }
+
+        // 2b. Native F16 layer weights (no autocast): fused and unfused agree on forward & grads.
+        let (blk_fus16, blk_unf16) = make_pair(130, true);
+        let (qf16, bxf16) = (
+            q_c.to_device(dev).unwrap().detach().requires_grad_(),
+            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
+        );
+        let (qu16, bxu16) = (
+            q_c.to_device(dev).unwrap().detach().requires_grad_(),
+            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
+        );
+        let yf16 = blk_fus16.forward_with_boxes_and_mask(&qf16, &bxf16, None).unwrap();
+        let gf16 = yf16.backward_with(&up_g).unwrap();
+        let geo16 = pairwise_box_relations_xyxy(&bxu16).unwrap();
+        let yu16 = blk_unf16.forward_with_geo_and_mask(&qu16, &geo16, None).unwrap();
+        let gu16 = yu16.backward_with(&up_g).unwrap();
+        assert_eq!((yf16.dtype(), yu16.dtype()), (DType::F32, DType::F32));
+        assert_tensors_close(&yf16, &yu16, 1e-3, "f16-weights fwd");
+        assert_tensors_close(gf16.get(&qf16).unwrap(), gu16.get(&qu16).unwrap(), 3e-3, "f16-weights dq");
+        assert_tensors_close(
+            gf16.get(&bxf16).unwrap(),
+            gu16.get(&bxu16).unwrap(),
+            3e-3,
+            "f16-weights dboxes",
+        );
+        for ((name, pf), (_, pu)) in
+            blk_fus16.named_parameters().into_iter().zip(blk_unf16.named_parameters())
+        {
+            assert_eq!(gf16.get(&pf).unwrap().dtype(), DType::F16, "f16-weights {name} grad dtype");
+            assert_tensors_close(
+                gf16.get(&pf).unwrap(),
+                gu16.get(&pu).unwrap(),
+                5e-2,
+                &format!("f16-weights {name}"),
+            );
+        }
+    }
+    assert!(ctx.kernels_without_registry().is_empty());
 }

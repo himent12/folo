@@ -123,5 +123,9 @@ name = "bilinear_pts"
 harness = false
 
 [[bench]]
+name = "sparse_geo_bias"
+harness = false
+
+[[bench]]
 name = "norm_residual"
 harness = false

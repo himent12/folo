@@ -12,9 +12,7 @@ use folo_nn::{Error, Result};
 
 use super::SparseQueryRefiner;
 use super::layer::{layer_norm_f32, lin_f32};
-use super::sample::{
-    TopkBoxes, box_geometry_embedding, canonical_9pt_coords, pairwise_box_relations, sample_9pt_level,
-};
+use super::sample::{TopkBoxes, box_geometry_embedding, canonical_9pt_coords, sample_9pt_level};
 use crate::assign::{is_pseudo_ignore, pseudo_gt_weight};
 use crate::boxes::Xyxy;
 use crate::loss::{ClsLossKind, ImageTargets, LossConfig, zero_connected};
@@ -882,9 +880,16 @@ pub(super) fn run_cdn_branch(
     if sp.layers.is_empty() {
         states.push(q);
     } else {
-        let geo_rel = folo_core::with_autocast(false, || pairwise_box_relations(&dn.grouped_boxes))?;
+        let mut boxes_xyxy = None;
+        let mut geo_rel = None;
         for blk in sp.layers.items() {
-            q = blk.forward_with_geo_and_mask(&q, &geo_rel, dn.group_mask.as_ref())?;
+            q = blk.forward_with_topk_boxes_and_mask(
+                &q,
+                &dn.grouped_boxes,
+                &mut boxes_xyxy,
+                &mut geo_rel,
+                dn.group_mask.as_ref(),
+            )?;
             states.push(q.clone());
         }
     }

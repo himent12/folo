@@ -4,6 +4,7 @@ use folo_core::Tensor;
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
 use super::super::{cast_if_no_autocast, to_f32};
+use super::sample::{TopkBoxes, pairwise_box_relations, pairwise_box_relations_xyxy};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
 
@@ -97,29 +98,60 @@ impl SparseRefineLayer {
     }
 
     /// Project pairwise geometric features `[B, K, K, 5]` into additive per-head attention bias
-    /// `[B, heads, K, K]` in `F32`, chunking rows into slices of at most `max_rows` to stay below
-    /// wgpu's 65,535 workgroup-per-dimension limit at large `(B, K)`.
+    /// `[B, heads, K, K]` strictly in `F32` (disabling autocast and promoting `geo1`/`geo2`
+    /// weights/biases to `F32` to match the fused GPU kernel and `SparseRefineLayer`'s `F32`
+    /// attention), chunking rows into slices of at most `max_rows` to stay below wgpu's 65,535
+    /// workgroup-per-dimension limit at large `(B, K)`.
     pub(super) fn project_geo_bias_with_chunk(&self, geo_rel: &Tensor, max_rows: usize) -> Result<Tensor> {
         let (b, k, k2, _) = geo_rel.dims4()?;
         let total_rows = b * k * k2;
         let max_rows = max_rows.max(1);
-        let geo_flat = geo_rel.reshape([total_rows, 5])?;
-        let out_flat = if total_rows <= max_rows {
-            let geo_h = lin_f32(&self.geo1, &geo_flat)?.silu()?;
-            lin_f32(&self.geo2, &geo_h)?
-        } else {
-            let mut parts = Vec::with_capacity(total_rows.div_ceil(max_rows));
-            let mut start = 0;
-            while start < total_rows {
-                let len = max_rows.min(total_rows - start);
-                let chunk = geo_flat.narrow(0, start, len)?.contiguous()?;
-                let geo_h = lin_f32(&self.geo1, &chunk)?.silu()?;
-                parts.push(lin_f32(&self.geo2, &geo_h)?);
-                start += len;
-            }
-            Tensor::cat(&parts, 0)?
+        folo_core::with_autocast(false, || -> Result<Tensor> {
+            let geo_flat = to_f32(geo_rel.clone())?.reshape([total_rows, 5])?;
+            let w1_t = to_f32(self.geo1.weight.clone())?.t()?;
+            let b1 = self.geo1.bias.as_ref().map(|t| to_f32(t.clone())).transpose()?;
+            let w2_t = to_f32(self.geo2.weight.clone())?.t()?;
+            let b2 = self.geo2.bias.as_ref().map(|t| to_f32(t.clone())).transpose()?;
+            let apply_mlp = |rows: &Tensor| -> folo_core::Result<Tensor> {
+                let mut h = rows.matmul(&w1_t)?;
+                if let Some(bias) = &b1 {
+                    h = h.add(bias)?;
+                }
+                let h = h.silu()?;
+                let mut y = h.matmul(&w2_t)?;
+                if let Some(bias) = &b2 {
+                    y = y.add(bias)?;
+                }
+                Ok(y)
+            };
+            let out_flat = if total_rows <= max_rows {
+                apply_mlp(&geo_flat)?
+            } else {
+                let mut parts = Vec::with_capacity(total_rows.div_ceil(max_rows));
+                let mut start = 0;
+                while start < total_rows {
+                    let len = max_rows.min(total_rows - start);
+                    let chunk = geo_flat.narrow(0, start, len)?.contiguous()?;
+                    parts.push(apply_mlp(&chunk)?);
+                    start += len;
+                }
+                Tensor::cat(&parts, 0)?
+            };
+            Ok(out_flat.reshape([b, k, k2, self.heads])?.transpose(2, 3)?.transpose(1, 2)?)
+        })
+    }
+
+    /// Try computing the additive per-head pairwise geometric bias `[B, heads, N, N]` in `F32` directly
+    /// from packed `boxes_xyxy: [B, N, 4]` via the fused GPU WGSL kernel (`folo_gpu::try_sparse_geo_bias`),
+    /// returning `Ok(None)` on CPU or when weights/shapes fall outside the fused kernel contract.
+    pub(super) fn try_geo_bias_from_boxes(&self, boxes_xyxy: &Tensor) -> Result<Option<Tensor>> {
+        if boxes_xyxy.device().is_cpu() {
+            return Ok(None);
+        }
+        let (Some(b1), None) = (&self.geo1.bias, &self.geo2.bias) else {
+            return Ok(None);
         };
-        Ok(out_flat.reshape([b, k, k2, self.heads])?.transpose(2, 3)?.transpose(1, 2)?)
+        Ok(folo_gpu::try_sparse_geo_bias(boxes_xyxy, &self.geo1.weight, b1, &self.geo2.weight)?)
     }
 
     /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, K, d_q]` and `geo_rel: [B, K, K, 5]`
@@ -137,19 +169,87 @@ impl SparseRefineLayer {
         geo_rel: &Tensor,
         attn_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let (b, k, d_q) = x.dims3()?;
+        let (_, _, d_q) = x.dims3()?;
         if d_q != self.d_q {
             return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
         }
+        let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?;
+        self.forward_with_bias_and_mask(x, &geo_bias, attn_mask)
+    }
+
+    /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, N, d_q]` directly from packed
+    /// `boxes_xyxy: [B, N, 4]` (`F32`, `[x1, y1, x2, y2]` in input pixels) with an optional additive
+    /// `F32` attention mask `attn_mask`, using the fused GPU WGSL kernel when available and falling
+    /// back to `pairwise_box_relations` + `project_geo_bias_with_chunk` otherwise.
+    pub fn forward_with_boxes_and_mask(
+        &self,
+        x: &Tensor,
+        boxes_xyxy: &Tensor,
+        attn_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b, n, d_q) = x.dims3()?;
+        if d_q != self.d_q {
+            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
+        }
+        if boxes_xyxy.dims() != [b, n, 4] {
+            return Err(Error::Invalid(format!(
+                "SparseRefineLayer: boxes_xyxy {:?} does not match expected [{b}, {n}, 4]",
+                boxes_xyxy.dims()
+            )));
+        }
+        if let Some(geo_bias) = self.try_geo_bias_from_boxes(boxes_xyxy)? {
+            return self.forward_with_bias_and_mask(x, &geo_bias, attn_mask);
+        }
+        let geo_rel = folo_core::with_autocast(false, || pairwise_box_relations_xyxy(boxes_xyxy))?;
+        let geo_bias = self.project_geo_bias_with_chunk(&geo_rel, GEO_MLP_MAX_ROWS)?;
+        self.forward_with_bias_and_mask(x, &geo_bias, attn_mask)
+    }
+
+    /// Shared multi-layer helper for [`super::SparseQueryRefiner`] and CDN: tries the fused GPU
+    /// `try_sparse_geo_bias` path from lazily packed `boxes_xyxy` (skipping `pairwise_box_relations`
+    /// completely on GPU), or lazily materializes and reuses `cached_geo_rel` on CPU / fallback.
+    pub(super) fn forward_with_topk_boxes_and_mask(
+        &self,
+        x: &Tensor,
+        boxes: &TopkBoxes,
+        boxes_xyxy: &mut Option<Tensor>,
+        cached_geo_rel: &mut Option<Tensor>,
+        attn_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (_, _, d_q) = x.dims3()?;
+        if d_q != self.d_q {
+            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
+        }
+        if !x.device().is_cpu() {
+            let xyxy = match boxes_xyxy {
+                Some(t) => t,
+                None => boxes_xyxy.insert(folo_core::with_autocast(false, || boxes.as_xyxy())?),
+            };
+            if let Some(geo_bias) = self.try_geo_bias_from_boxes(xyxy)? {
+                return self.forward_with_bias_and_mask(x, &geo_bias, attn_mask);
+            }
+        }
+        let geo_rel = match cached_geo_rel {
+            Some(t) => t,
+            None => cached_geo_rel.insert(folo_core::with_autocast(false, || pairwise_box_relations(boxes))?),
+        };
+        let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?;
+        self.forward_with_bias_and_mask(x, &geo_bias, attn_mask)
+    }
+
+    fn forward_with_bias_and_mask(
+        &self,
+        x: &Tensor,
+        geo_bias: &Tensor,
+        attn_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b, k, d_q) = x.dims3()?;
         let hd = self.head_dim();
         let scale = (hd as f64).powf(-0.5) as f32;
 
         // Pre-LN 1 + QKV projection.
         let h1 = layer_norm_f32(&self.norm1, x)?;
         let qkv = lin_f32(&self.qkv, &h1)?;
-
-        // Pairwise geometric attention bias: [B, K, K, 5] -> [B, heads, K, K] in F32 (chunked for wgpu).
-        let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?;
 
         // Multi-head attention with additive geometric bias (and optional block mask) strictly in F32.
         let attn_out = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
@@ -159,7 +259,7 @@ impl SparseRefineLayer {
             let q = head_view(0)?;
             let k_t = head_view(d_q)?.transpose(2, 3)?;
             let v = head_view(2 * d_q)?;
-            let mut scores = q.matmul(&k_t)?.mul_scalar(scale)?.add(&geo_bias)?;
+            let mut scores = q.matmul(&k_t)?.mul_scalar(scale)?.add(geo_bias)?;
             if let Some(mask) = attn_mask {
                 scores = scores.add(mask)?;
             }

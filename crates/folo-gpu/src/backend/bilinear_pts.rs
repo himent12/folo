@@ -64,7 +64,7 @@ fn retry_bounded<R>(op: &'static str, mut attempt: impl FnMut() -> Option<R>) ->
 /// contention so concurrent multi-tensor writers (e.g., reverse-order `Tensor::scale_many_`) can
 /// never AB-BA deadlock and irrecoverable same-thread contention returns a clean error instead of
 /// spinning indefinitely. Never perform re-entrant tensor or Rayon work inside `f`.
-fn try_with_views_bounded<R>(
+pub(super) fn try_with_views_bounded<R>(
     op: &'static str,
     ts: &[&Tensor],
     f: impl FnOnce(&[View<'_>]) -> Result<R>,

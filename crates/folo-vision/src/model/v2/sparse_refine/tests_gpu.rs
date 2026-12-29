@@ -845,3 +845,100 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
     }
     assert!(ctx.kernels_without_registry().is_empty());
 }
+
+#[test]
+fn sparse_refine_layer_fused_geo_bias_gpu_parity_and_dispatch_collapse() {
+    let Some((dev, ctx)) = hardware_gpu() else { return };
+    let mut rng = Rng::seed(8401);
+
+    // 1. Direct `SparseRefineLayer::forward_with_boxes_and_mask` GPU vs unfused CPU parity
+    //    across `heads = 4` (`folo2-m`) and `heads = 6` (`folo2-l`), with and without CDN mask.
+    for &(d_q, heads, with_mask) in &[(64usize, 4usize, false), (192, 6, true)] {
+        let (b, n) = (2usize, 18usize);
+        let blk_cpu = SparseRefineLayer::new(d_q, heads, &mut Init::new(&mut Rng::seed(8410))).unwrap();
+        with_no_grad(|| {
+            copy_uniform(&blk_cpu.gamma1, -0.25, 0.25, &mut rng);
+            copy_uniform(&blk_cpu.gamma2, -0.25, 0.25, &mut rng);
+        });
+        let mut blk_gpu = SparseRefineLayer::new(d_q, heads, &mut Init::new(&mut Rng::seed(8410))).unwrap();
+        copy_matching_state(&blk_cpu, &blk_gpu);
+        blk_gpu.to_device(dev).unwrap();
+
+        let q_c = Tensor::rand_uniform([b, n, d_q], -0.8, 0.8, &mut rng);
+        let mut bv = Vec::with_capacity(b * n * 4);
+        for k in 0..b * n {
+            let x1 = rng.uniform(0.0, 480.0);
+            let y1 = rng.uniform(0.0, 480.0);
+            let (x2, y2) = if k % 9 == 0 {
+                (x1, y1) // degenerate zero-size box
+            } else {
+                (x1 + rng.uniform(4.0, 120.0), y1 + rng.uniform(4.0, 120.0))
+            };
+            bv.extend_from_slice(&[x1, y1, x2, y2]);
+        }
+        let bx_c = Tensor::from_vec(bv, [b, n, 4]).unwrap();
+        let mask_c = with_mask.then(|| {
+            let mut m = vec![CDN_ATTN_MASK_VALUE; b * n * n];
+            for bi in 0..b {
+                for i in 0..n {
+                    for j in 0..n {
+                        if (i / 6) == (j / 6) {
+                            m[(bi * n + i) * n + j] = 0.0;
+                        }
+                    }
+                }
+            }
+            Tensor::from_vec(m, [b, 1, n, n]).unwrap()
+        });
+        let up_c = Tensor::randn([b, n, d_q], 0.0, 0.4, &mut rng);
+
+        let (qc, bxc) = (q_c.detach().requires_grad_(), bx_c.detach().requires_grad_());
+        let yc = blk_cpu.forward_with_boxes_and_mask(&qc, &bxc, mask_c.as_ref()).unwrap();
+        let gc = yc.backward_with(&up_c).unwrap();
+
+        let (qg, bxg) = (
+            q_c.to_device(dev).unwrap().detach().requires_grad_(),
+            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
+        );
+        let mask_g = mask_c.as_ref().map(|m| m.to_device(dev).unwrap());
+        let yg = blk_gpu.forward_with_boxes_and_mask(&qg, &bxg, mask_g.as_ref()).unwrap();
+        let gg = yg.backward_with(&up_c.to_device(dev).unwrap()).unwrap();
+
+        let tag = format!("dq={d_q} h={heads} mask={with_mask}");
+        assert_tensors_close(&yg, &yc, 5e-4, &format!("{tag} fwd"));
+        assert_tensors_close(gg.get(&qg).unwrap(), gc.get(&qc).unwrap(), 1e-3, &format!("{tag} dq"));
+        assert_tensors_close(gg.get(&bxg).unwrap(), gc.get(&bxc).unwrap(), 1e-3, &format!("{tag} dbox"));
+        for ((name, pc), (_, pg)) in blk_cpu.named_parameters().into_iter().zip(blk_gpu.named_parameters()) {
+            assert_tensors_close(gg.get(&pg).unwrap(), gc.get(&pc).unwrap(), 2e-3, &format!("{tag} {name}"));
+        }
+    }
+
+    // 2. Dispatch-count collapse at B=2, N=300 (exceeds GEO_MLP_MAX_ROWS = 65_520):
+    //    fused `try_geo_bias_from_boxes` runs in 1 dispatch vs >= 30 unfused dispatches.
+    let mut blk_g = SparseRefineLayer::new(128, 4, &mut Init::new(&mut Rng::seed(8420))).unwrap();
+    blk_g.to_device(dev).unwrap();
+    let bx_big =
+        Tensor::rand_uniform([2, 300, 4], 10.0, 500.0, &mut rng).to_device(dev).unwrap().requires_grad_();
+    ctx.trace_begin();
+    let y_fus = blk_g.try_geo_bias_from_boxes(&bx_big).unwrap().expect("fused GPU geo bias");
+    let fus_ops = ctx.trace_end();
+    assert_eq!(
+        fus_ops.iter().map(|o| o.name).collect::<Vec<_>>(),
+        vec!["sparse_geo_bias_fwd"],
+        "expected single fused forward dispatch"
+    );
+    let up_big = Tensor::full_with([2, 4, 300, 300], 0.01, DType::F32, dev).unwrap();
+    ctx.trace_begin();
+    let _g_fus = y_fus.backward_with_consuming(&up_big).unwrap();
+    let bwd_ops = ctx.trace_end();
+    assert_eq!(
+        bwd_ops.iter().map(|o| o.name).collect::<Vec<_>>(),
+        vec![
+            "sparse_geo_bias_bwd_boxes",
+            "sparse_geo_bias_bwd_params_part",
+            "sparse_geo_bias_bwd_params_reduce",
+        ],
+        "expected 3 fused backward dispatches"
+    );
+    assert!(ctx.kernels_without_registry().is_empty());
+}
