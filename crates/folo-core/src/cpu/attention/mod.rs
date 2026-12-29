@@ -3,9 +3,9 @@
 //!
 //! Carries up to eight queries down a key column together (with a dedicated eight-key-at-a-time
 //! single-query path for `N_q = 1` KV-cache decode and `N_q % 8 = 1` tails). Every reduction visits
-//! features and keys in increasing index order without FMA contraction, keeping results bitwise
-//! identical to the scalar reference across all shapes, causal masks, layouts, and Rayon worker
-//! counts.
+//! features and keys in increasing index order without FMA contraction, keeping finite/infinite
+//! outputs bitwise identical to the scalar reference (and matching NaN positions) across all
+//! supported shapes, causal masks, layouts, and Rayon worker counts.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -15,13 +15,12 @@ mod tests;
 use super::elementwise::SendPtr;
 use super::{alloc_uninit, f32s, recycle, snapshots_f32};
 use crate::backend::FlashAttnParams;
-use crate::ops::with_views_of;
+use crate::ops::try_with_views_dyn;
 use crate::{Result, Tensor};
 use rayon::prelude::*;
 
 pub(super) const QUERIES: usize = 8;
 const KEYS_SCALAR: usize = 4;
-pub(super) const COLS: usize = 8;
 /// Cap per-worker score scratch at `32 * MAX_KEYS` bytes (512 KiB).
 pub(super) const MAX_KEYS: usize = 16_384;
 /// Cap head width to match the GPU FlashAttention limit (`MAX_DEPTH * 8 * 8 = 64 KiB` max scratch).
@@ -29,7 +28,8 @@ pub(super) const MAX_DEPTH: usize = 1024;
 /// Minimum `B * H * N_q * max_k * D` proxy before fanning out across Rayon workers.
 const PAR_WORK_MIN: usize = 32_768;
 
-/// Choose an L1-resident key tile length (`<= 16 KiB` of `V` + `<= 4 KiB` of `scores`) for `P @ V`.
+/// Choose a key tile length for `P @ V`: keeps the `V` tile at `<= 16 KiB` for `d <= 256` (up to
+/// `64 KiB` at `d = 1024` with the minimum 16-key tile) and `scores` tile at `<= 4 KiB`.
 #[inline(always)]
 pub(super) fn pv_kv_tile(d: usize) -> usize {
     (4096 / d.max(1)).clamp(16, 128)
@@ -37,11 +37,7 @@ pub(super) fn pv_kv_tile(d: usize) -> usize {
 
 /// The caller has already validated the three CPU F32 tensors.
 pub(crate) fn forward(inputs: [&Tensor; 3], p: FlashAttnParams) -> Result<Option<Tensor>> {
-    #[cfg(target_arch = "x86_64")]
-    let allow_avx2 = super::has_avx2();
-    #[cfg(not(target_arch = "x86_64"))]
-    let allow_avx2 = false;
-    forward_impl(inputs, p, allow_avx2)
+    forward_impl(inputs, p, true)
 }
 
 pub(super) fn forward_impl(
@@ -65,6 +61,15 @@ pub(super) fn forward_impl(
     {
         return Ok(None);
     }
+    let Some(bh) = b.checked_mul(h) else { return Ok(None) };
+    let Some(q_elems) = bh.checked_mul(n_q).and_then(|n| n.checked_mul(d)) else { return Ok(None) };
+    let Some(kv_elems) = bh.checked_mul(n_kv).and_then(|n| n.checked_mul(d)) else { return Ok(None) };
+    let Some(out_stride) = (if p.out_bnhd { h.checked_mul(d) } else { Some(d) }) else {
+        return Ok(None);
+    };
+    if q.numel() != q_elems || k.numel() != kv_elems || v.numel() != kv_elems {
+        return Ok(None);
+    }
     let causal = p.causal && p.past_len < n_kv;
     let max_k_all = if causal {
         let Some(end) = p.past_len.checked_add(n_q) else { return Ok(None) };
@@ -72,12 +77,19 @@ pub(super) fn forward_impl(
     } else {
         n_kv
     };
+    let q_blocks = n_q.div_ceil(QUERIES);
+    let Some(total_tiles) = bh.checked_mul(q_blocks) else { return Ok(None) };
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = allow_avx2 && super::has_avx2();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = {
+        let _ = allow_avx2;
+        false
+    };
 
     let shape = if p.out_bnhd { [b, n_q, h, d] } else { [b, h, n_q, d] };
-    let out_stride = if p.out_bnhd { h * d } else { d };
-    let q_blocks = n_q.div_ceil(QUERIES);
-    let total_tiles = b * h * q_blocks;
-    let work = (b * h * n_q).saturating_mul(max_k_all).saturating_mul(d);
+    let work = (bh * n_q).saturating_mul(max_k_all).saturating_mul(d);
     let can_par = total_tiles > 1 && work >= PAR_WORK_MIN && rayon::current_num_threads() > 1;
     // For tiny query counts (e.g. KV-cache decode), each K/V float is read once, so
     // snapshotting K and V costs more memory traffic than computing directly in place.
@@ -85,13 +97,13 @@ pub(super) fn forward_impl(
 
     let run_tile_slices =
         |t: usize, qs: &[f32], ks: &[f32], vs: &[f32], y_ptr: SendPtr<f32>, scratch: &mut WorkerScratch| {
-            let bh = t / q_blocks;
+            let bh_i = t / q_blocks;
             let qb = t % q_blocks;
-            let (bi, hi) = (bh / h, bh % h);
+            let (bi, hi) = (bh_i / h, bh_i % h);
             let q_start = qb * QUERIES;
             let m = QUERIES.min(n_q - q_start);
-            let q_off = (bh * n_q + q_start) * d;
-            let kv_off = bh * n_kv * d;
+            let q_off = (bh_i * n_q + q_start) * d;
+            let kv_off = bh_i * n_kv * d;
             let out_off = if p.out_bnhd { ((bi * n_q + q_start) * h + hi) * d } else { q_off };
             let (k_common, k_limit, causal_base) = if causal {
                 let base = p.past_len + q_start;
@@ -103,8 +115,8 @@ pub(super) fn forward_impl(
                 q: &qs[q_off..q_off + m * d],
                 k: &ks[kv_off..kv_off + k_limit * d],
                 v: &vs[kv_off..kv_off + k_limit * d],
-                // SAFETY: each tile `(bi, hi, qb)` owns a disjoint set of `m` output rows of length `d`
-                // spaced by `out_stride` (`d` for BHND, `h * d` for BNHD).
+                // SAFETY: `q_elems == b * h * n_q * d` was verified without overflow above; each tile
+                // `(bi, hi, qb)` owns a disjoint set of `m` output rows of length `d` spaced by `out_stride`.
                 out_ptr: unsafe { y_ptr.ptr().add(out_off) },
                 out_stride,
                 m,
@@ -115,22 +127,24 @@ pub(super) fn forward_impl(
                 scale: p.scale,
             };
             #[cfg(target_arch = "x86_64")]
-            if allow_avx2 {
-                // SAFETY: caller verified AVX2 support; all slice bounds match `tile`.
+            if use_avx2 {
+                // SAFETY: `use_avx2` verified runtime AVX2 support; all slice bounds match `tile`.
                 unsafe { avx2::run_tile_avx2(tile, scratch) };
                 return;
             }
-            let _ = allow_avx2;
+            let _ = use_avx2;
             run_tile_scalar(tile, scratch);
         };
 
     if zero_copy_serial && q.is_contiguous() && k.is_contiguous() && v.is_contiguous() {
-        // Pre-allocate output and scratch before taking read locks (a poisoned pool fill can use Rayon).
-        // The compute loop below runs strictly serially so no Rayon work stealing happens under locks.
-        let mut y = alloc_uninit(q.numel());
+        // Pre-allocate output and scratch before taking non-blocking read locks (a poisoned pool
+        // fill can use Rayon). `try_with_views_dyn` deduplicates cells and avoids lock-order
+        // deadlocks against concurrent multi-tensor writers; if any input is write-locked we
+        // decline so the scalar fallback locks one tensor at a time.
+        let mut y = alloc_uninit(q_elems);
         let mut scratch = WorkerScratch::new(max_k_all, d);
         let y_ptr = SendPtr(y.as_mut_ptr());
-        let ran = with_views_of([q, k, v], |views| -> Result<bool> {
+        let outcome = try_with_views_dyn(&[q, k, v], |views| -> Result<bool> {
             let (Some(qr), Some(kr), Some(vr)) = (
                 views[0].layout.contiguous_range(),
                 views[1].layout.contiguous_range(),
@@ -143,20 +157,38 @@ pub(super) fn forward_impl(
                 &f32s(&views[1], "flash_attn")?[kr],
                 &f32s(&views[2], "flash_attn")?[vr],
             );
+            if qs.len() != q_elems || ks.len() != kv_elems || vs.len() != kv_elems {
+                return Ok(false);
+            }
             for t in 0..total_tiles {
                 run_tile_slices(t, qs, ks, vs, y_ptr, &mut scratch);
             }
             Ok(true)
-        })?;
+        });
         drop(scratch);
-        if ran {
-            return Tensor::from_vec(y, shape).map(Some);
+        match outcome {
+            Some(Ok(true)) => return Tensor::from_vec(y, shape).map(Some),
+            Some(Err(e)) => {
+                recycle(y);
+                return Err(e);
+            }
+            None => {
+                recycle(y);
+                return Ok(None);
+            }
+            Some(Ok(false)) => recycle(y),
         }
-        recycle(y);
     }
 
-    let [q, k, v] = snapshots_f32([q, k, v], "flash_attn")?;
-    let mut y = alloc_uninit(q.len());
+    // Snapshot one tensor at a time (matching `flash_attn_cpu_f32`) so no code path ever blocks
+    // holding more than one storage lock simultaneously.
+    let [q] = snapshots_f32([q], "flash_attn")?;
+    let [k] = snapshots_f32([k], "flash_attn")?;
+    let [v] = snapshots_f32([v], "flash_attn")?;
+    if q.len() != q_elems || k.len() != kv_elems || v.len() != kv_elems {
+        return Ok(None);
+    }
+    let mut y = alloc_uninit(q_elems);
     let y_ptr = SendPtr(y.as_mut_ptr());
     if can_par {
         (0..total_tiles).into_par_iter().with_min_len(1).for_each_init(
@@ -172,8 +204,9 @@ pub(super) fn forward_impl(
     Tensor::from_vec(y, shape).map(Some)
 }
 
-/// Per-worker pooled scratch (`scores`, `packed` transposed queries, and `y_acc` output rows),
-/// backed by `folo-core`'s buffer cache so warm calls perform zero heap allocations or zero-fills.
+/// Per-worker scratch (`scores`, `packed` transposed queries, and `y_acc` output rows), allocated
+/// via `alloc_uninit` and recycled into `folo-core`'s buffer cache on drop (reusing cached buffers
+/// without heap allocation or zero-fill when above the pool's minimum size).
 pub(super) struct WorkerScratch {
     buf: Vec<f32>,
     scores_len: usize,
@@ -219,7 +252,9 @@ pub(super) struct Tile<'a> {
 
 #[inline(always)]
 pub(super) fn update_peak_scalar(peak: &mut f32, z: f32) {
-    if z > *peak || z.is_nan() {
+    if z.is_nan() {
+        *peak = f32::NAN;
+    } else if z > *peak {
         *peak = z;
     }
 }

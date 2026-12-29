@@ -1104,8 +1104,9 @@ needed.
 Parallel attention and packed preparation take snapshots before launching parallel work so all read
 locks are released before Rayon can steal tasks. For small-work or tiny-query (`N_q <= 4`, such as
 KV-cache decode) contiguous CPU inputs where snapshotting `K` and `V` would dominate memory traffic,
-attention pre-allocates output and scratch before taking deduplicated read locks and executes
-strictly serially with zero input copies. The buffers return to the CPU pool on drop.
+attention pre-allocates output and scratch before taking non-blocking deduplicated read locks and
+executes strictly serially with zero input copies (declining to the scalar fallback if any input is
+concurrently write-locked). The buffers return to the CPU pool on drop.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1`. These
 are i7-14700KF medians in milliseconds from nine alternating pairs on the performance cores.

@@ -8,16 +8,19 @@
 use std::arch::x86_64::*;
 
 use super::{
-    COLS, QUERIES, Tile, WorkerScratch, pack_queries, pv_kv_tile, softmax_tile_scores, update_peak_scalar,
+    QUERIES, Tile, WorkerScratch, pack_queries, pv_kv_tile, softmax_tile_scores, update_peak_scalar,
     write_tile_out,
 };
+
+const COLS: usize = 8;
 
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn max_nan_exact_avx2(peak: __m256, z: __m256) -> __m256 {
     let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(z, peak);
     let is_nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(z, z);
-    _mm256_blendv_ps(peak, z, _mm256_or_ps(gt, is_nan))
+    let best = _mm256_blendv_ps(peak, z, gt);
+    _mm256_blendv_ps(best, _mm256_set1_ps(f32::NAN), is_nan)
 }
 
 /// In-register 8×8 `f32` matrix transpose using AVX2.
@@ -181,6 +184,7 @@ unsafe fn qk_diagonal_avx2(packed: &[f32], tile: &Tile<'_>, scores: &mut [f32], 
 
     for kj in tile.k_common..tile.k_limit {
         let r_start = kj - tile.causal_base;
+        let mut row = [0f32; QUERIES];
         // SAFETY: `kj < tile.k_limit`, `tile.k.len() >= tile.k_limit * d`, `scores.len() >= tile.k_limit * 8`.
         unsafe {
             let kb0 = k_ptr.add(kj * d);
@@ -189,9 +193,10 @@ unsafe fn qk_diagonal_avx2(packed: &[f32], tile: &Tile<'_>, scores: &mut [f32], 
                 let qv = _mm256_loadu_ps(p_ptr.add(i * QUERIES));
                 a0 = _mm256_add_ps(a0, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(i))));
             }
-            _mm256_storeu_ps(s_ptr.add(kj * QUERIES), _mm256_mul_ps(a0, vscale));
+            let z = _mm256_mul_ps(a0, vscale);
+            _mm256_storeu_ps(s_ptr.add(kj * QUERIES), z);
+            _mm256_storeu_ps(row.as_mut_ptr(), z);
         }
-        let row = &scores[kj * QUERIES..(kj + 1) * QUERIES];
         for j in r_start..tile.m {
             update_peak_scalar(&mut peak[j], row[j]);
         }
@@ -258,9 +263,7 @@ unsafe fn pv_common_avx2(
     d: usize,
 ) {
     let vinv = unsafe { _mm256_loadu_ps(inv.as_ptr()) };
-    let s_base = scores.as_mut_ptr();
     let v_base = v.as_ptr();
-    let y_base = y.as_mut_ptr();
     let d_vec = d & !7;
     let pv_tile = pv_kv_tile(d);
 
@@ -268,45 +271,60 @@ unsafe fn pv_common_avx2(
     while kb < k_common {
         let first = kb == 0;
         let kb_end = (kb + pv_tile).min(k_common);
-        // Scale this L1 tile of scores right before consuming it in `P @ V`.
-        for kj in kb..kb_end {
-            // SAFETY: `kj < k_common` and `scores.len() >= k_common * 8`.
-            unsafe {
-                let sp = s_base.add(kj * QUERIES);
-                _mm256_storeu_ps(sp, _mm256_mul_ps(_mm256_loadu_ps(sp), vinv));
+        // Re-derive raw pointers per tile so slice accesses in `d_vec < d` below never alias them.
+        {
+            let s_base = scores.as_mut_ptr();
+            let y_base = y.as_mut_ptr();
+            // Scale this L1 tile of scores right before consuming it in `P @ V`.
+            for kj in kb..kb_end {
+                // SAFETY: `kj < k_common` and `scores.len() >= k_common * 8`.
+                unsafe {
+                    let sp = s_base.add(kj * QUERIES);
+                    _mm256_storeu_ps(sp, _mm256_mul_ps(_mm256_loadu_ps(sp), vinv));
+                }
             }
-        }
-        let mut x = 0usize;
-        while x < d_vec {
-            // SAFETY: `x + 8 <= d`, all slice lengths verified by caller.
-            unsafe {
-                match (m, first) {
-                    (8, true) => pv_strip8_fixed_avx2::<8, true>(s_base, v_base, y_base, kb, kb_end, d, x),
-                    (8, false) => pv_strip8_fixed_avx2::<8, false>(s_base, v_base, y_base, kb, kb_end, d, x),
-                    (4, true) => pv_strip8_fixed_avx2::<4, true>(s_base, v_base, y_base, kb, kb_end, d, x),
-                    (4, false) => pv_strip8_fixed_avx2::<4, false>(s_base, v_base, y_base, kb, kb_end, d, x),
-                    _ => {
-                        let mut acc = [_mm256_setzero_ps(); QUERIES];
-                        if !first {
-                            for (r, slot) in acc.iter_mut().enumerate().take(m) {
-                                *slot = _mm256_loadu_ps(y_base.add(r * d + x));
-                            }
+            let mut x = 0usize;
+            while x < d_vec {
+                // SAFETY: `x + 8 <= d`, all slice lengths verified by caller.
+                unsafe {
+                    match (m, first) {
+                        (8, true) => {
+                            pv_strip8_fixed_avx2::<8, true>(s_base, v_base, y_base, kb, kb_end, d, x)
                         }
-                        for kj in kb..kb_end {
-                            let vv = _mm256_loadu_ps(v_base.add(kj * d + x));
-                            let sp = s_base.add(kj * QUERIES);
-                            for (r, slot) in acc.iter_mut().enumerate().take(m) {
-                                *slot =
-                                    _mm256_add_ps(*slot, _mm256_mul_ps(_mm256_broadcast_ss(&*sp.add(r)), vv));
-                            }
+                        (8, false) => {
+                            pv_strip8_fixed_avx2::<8, false>(s_base, v_base, y_base, kb, kb_end, d, x)
                         }
-                        for (r, &val) in acc.iter().enumerate().take(m) {
-                            _mm256_storeu_ps(y_base.add(r * d + x), val);
+                        (4, true) => {
+                            pv_strip8_fixed_avx2::<4, true>(s_base, v_base, y_base, kb, kb_end, d, x)
+                        }
+                        (4, false) => {
+                            pv_strip8_fixed_avx2::<4, false>(s_base, v_base, y_base, kb, kb_end, d, x)
+                        }
+                        _ => {
+                            let mut acc = [_mm256_setzero_ps(); QUERIES];
+                            if !first {
+                                for (r, slot) in acc.iter_mut().enumerate().take(m) {
+                                    *slot = _mm256_loadu_ps(y_base.add(r * d + x));
+                                }
+                            }
+                            for kj in kb..kb_end {
+                                let vv = _mm256_loadu_ps(v_base.add(kj * d + x));
+                                let sp = s_base.add(kj * QUERIES);
+                                for (r, slot) in acc.iter_mut().enumerate().take(m) {
+                                    *slot = _mm256_add_ps(
+                                        *slot,
+                                        _mm256_mul_ps(_mm256_broadcast_ss(&*sp.add(r)), vv),
+                                    );
+                                }
+                            }
+                            for (r, &val) in acc.iter().enumerate().take(m) {
+                                _mm256_storeu_ps(y_base.add(r * d + x), val);
+                            }
                         }
                     }
                 }
+                x += COLS;
             }
-            x += COLS;
         }
         if d_vec < d {
             if first {

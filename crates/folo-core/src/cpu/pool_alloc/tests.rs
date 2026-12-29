@@ -337,22 +337,15 @@ fn batched_credit_tls_zero_global_rmw_hot_path_and_mt_stress() {
     STRESS_CACHE.clear();
     assert_drained(&STRESS_CACHE);
 
-    struct PoisonGuard;
-    impl Drop for PoisonGuard {
-        fn drop(&mut self) {
-            poison_uninit(false);
-        }
-    }
-    let _pg = PoisonGuard;
-    recycle(vec![3.25f32; N]);
-    poison_uninit(true);
-    let poisoned = alloc_uninit(N);
-    assert!(
-        poisoned.len() == N && poisoned.iter().all(|v| v.is_nan()),
-        "poison_uninit(true) must fill recycled buffers with NaN"
-    );
-    recycle(poisoned);
-    poison_uninit(false);
+    crate::cpu::test_support::with_poison_uninit(|| {
+        recycle(vec![3.25f32; N]);
+        let poisoned = alloc_uninit(N);
+        assert!(
+            poisoned.len() == N && poisoned.iter().all(|v| v.is_nan()),
+            "poison_uninit(true) must fill recycled buffers with NaN"
+        );
+        recycle(poisoned);
+    });
     clear_buffer_cache();
 }
 

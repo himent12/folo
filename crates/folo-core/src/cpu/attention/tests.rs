@@ -1,5 +1,8 @@
 use super::*;
-use crate::cpu::test_support::{assert_tensor_same, sparse_tensor, to_f32, with_threads_no_grad};
+use crate::cpu::test_support::{
+    assert_tensor_bits_eq, assert_tensor_same, sparse_tensor, to_f32, with_poison_uninit,
+    with_threads_no_grad,
+};
 use crate::{no_grad, rng::Rng};
 
 fn params(out_bnhd: bool) -> FlashAttnParams {
@@ -91,6 +94,7 @@ fn promoted_half_inputs_match_a_single_rounded_scalar_result() -> Result<()> {
 #[test]
 fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
     let mut rng = Rng::seed(75134);
+    let custom_nan = f32::from_bits(0x7fc0_1234);
     for (n_q, n_kv, d, causal, past_len) in [
         (64, 64, 16, false, 0),
         (13, 19, 12, false, 0),
@@ -100,7 +104,7 @@ fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
     ] {
         let mut q_vals = vec![(0, -0.0f32)];
         if n_q > 1 {
-            q_vals.push((d, f32::NAN));
+            q_vals.push((d, custom_nan));
         }
         if n_q > 2 {
             q_vals.push((2 * d, 1e20));
@@ -113,7 +117,7 @@ fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
         let mut v_vec = to_f32(&Tensor::randn([1, 1, n_kv, d], 0., 0.5, &mut rng));
         // Put NaN and +Inf in the last key's V to ensure causal masking never touches future V via `0 * Inf`.
         if causal && n_kv > 1 {
-            v_vec[(n_kv - 1) * d] = f32::NAN;
+            v_vec[(n_kv - 1) * d] = custom_nan;
             if d > 1 {
                 v_vec[(n_kv - 1) * d + 1] = f32::INFINITY;
             }
@@ -124,7 +128,7 @@ fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
         for allow_avx2 in [false, true] {
             let p = FlashAttnParams { scale: 1., causal, past_len, out_bnhd: false, save_lse: false };
             let got = forward_impl([&q, &k, &v], p, allow_avx2)?.unwrap();
-            assert_tensor_same(&got, &reference, "extreme");
+            assert_tensor_bits_eq(&got, &reference, "extreme");
             if !causal && n_q > 3 {
                 for (i, row) in to_f32(&got).chunks_exact(d).enumerate() {
                     assert!(row.iter().all(|x| if i == 1 { x.is_nan() } else { x.is_finite() }));
@@ -149,17 +153,21 @@ fn general_shapes_causal_kv_cache_and_deep_heads_match_reference_bitwise() -> Re
         (1, 2, 1, 17, 7, false, 0),
         (1, 4, 1, 64, 64, true, 63), // KV-cache single-token decode (d == 64 register fast path)
         (2, 3, 1, 75, 48, true, 40), // KV-cache single-token decode (general d, past_len < n_kv - 1)
-        (1, 2, 1, 13, 160, false, 0), // single-query deep head > STACK_DEPTH
-        (2, 3, 3, 11, 13, false, 0), // small partial query + odd d
-        (2, 2, 4, 7, 12, true, 3),   // KV-cache chunked prefill + DiffAttn d = 12
-        (1, 4, 5, 5, 20, true, 0),   // small causal with diagonal band
+        (1, 2, 1, 13, 160, false, 0), // single-query deep head (> 128)
+        (1, 2, 2, 15, 20, true, 2),  // m == 2 tail + causal diagonal
+        (2, 3, 3, 11, 13, false, 0), // m == 3 small partial query + odd d
+        (2, 2, 4, 7, 12, true, 3),   // m == 4 KV-cache chunked prefill + DiffAttn d = 12
+        (1, 4, 5, 5, 20, true, 0),   // m == 5 small causal with diagonal band
+        (1, 2, 6, 13, 5, false, 0),  // m == 6 with d < 8 (d_vec == 0)
+        (1, 2, 7, 19, 29, true, 4),  // m == 7 with odd d + causal diagonal
         (1, 3, 9, 13, 36, true, 0),  // 8 + 1 query tail with causal diagonal + single-query tail
         (1, 2, 12, 12, 64, true, 0), // 8 + 4 query tail (m == 4 specialized path)
         (1, 2, 12, 12, 64, true, 20), // past_len >= n_kv disables causal masking
+        (1, 2, 12, 145, 12, false, 0), // multi-tile P@V (145 > pv_kv_tile(12) == 128) with d % 8 != 0
+        (1, 2, 9, 45, 141, true, 5), // multi-tile P@V (45 > pv_kv_tile(141) == 29) with d > 128 & odd d
         (2, 3, 100, 100, 64, false, 0), // VitStaBackbone 10x10 window (100 % 8 == 4)
         (1, 4, 65, 73, 24, true, 8), // parallel multi-block causal + n_q % 8 == 1
-        (1, 2, 36, 36, 136, false, 0), // d > STACK_DEPTH with d % 8 == 0
-        (1, 2, 17, 23, 141, true, 5), // d > STACK_DEPTH with odd d + causal
+        (1, 2, 36, 36, 136, false, 0), // d > 128 with d % 8 == 0
     ];
     for &(b, h, n_q, n_kv, d, causal, past_len) in cases {
         let scale = (d as f64).powf(-0.5) as f32;
@@ -184,6 +192,36 @@ fn general_shapes_causal_kv_cache_and_deep_heads_match_reference_bitwise() -> Re
                 })?;
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_copy_serial_handles_aliased_inputs_and_declines_write_locked_storage() -> Result<()> {
+    let mut rng = Rng::seed(4102);
+    for (n_q, d) in [(1usize, 64usize), (4, 20)] {
+        let x = Tensor::randn([1, 2, n_q, d], 0., 0.8, &mut rng);
+        let p = FlashAttnParams {
+            scale: (d as f64).powf(-0.5) as f32,
+            causal: true,
+            past_len: 0,
+            out_bnhd: true,
+            save_lse: false,
+        };
+        let reference = Tensor::flash_attn_with(&x, &x, &x, p.scale, p.causal, p.past_len, p.out_bnhd)?;
+        let _ng = no_grad();
+        assert_tensor_same(&forward([&x, &x, &x], p)?.expect("aliased zero-copy"), &reference, "aliased");
+        assert_tensor_same(
+            &forward_impl([&x, &x, &x], p, false)?.expect("aliased portable"),
+            &reference,
+            "aliased portable",
+        );
+        // If another thread/caller holds a write lock on an input, `zero_copy_serial` declines cleanly
+        // without blocking or deadlocking.
+        let k = Tensor::randn([1, 2, n_q, d], 0., 0.8, &mut rng);
+        let v = Tensor::randn([1, 2, n_q, d], 0., 0.8, &mut rng);
+        let busy = k.update_f32(|_| forward([&x, &k, &v], p))??;
+        assert!(busy.is_none(), "write-locked zero_copy_serial input must decline cleanly");
     }
     Ok(())
 }
@@ -244,21 +282,17 @@ fn saved_lse_grad_mode_and_oversized_guards_use_reference() -> Result<()> {
 
 #[test]
 fn poisoned_uninit_buffers_never_leak_into_outputs() -> Result<()> {
-    struct PoisonGuard;
-    impl Drop for PoisonGuard {
-        fn drop(&mut self) {
-            crate::cpu::poison_uninit(false);
-        }
-    }
     let mut rng = Rng::seed(991133);
-    // Cover m=1 (d==64 & general d), m=4, m=3, m=8, odd d, d > 128, causal diagonal, and both layouts.
+    // Cover m=1 (d==64 & general d), m=4, m=3, m=8, odd d, multi-tile P@V with d % 8 != 0,
+    // deep d > 128, causal diagonal, and both layouts.
     let cases = [
         (1usize, 2usize, 1usize, 19usize, 64usize, true, 12usize),
         (1, 2, 1, 17, 13, false, 0),
         (1, 2, 4, 15, 20, true, 2),
         (1, 2, 11, 19, 13, true, 3),
         (1, 2, 16, 16, 64, false, 0),
-        (1, 2, 12, 17, 140, true, 4),
+        (1, 2, 12, 145, 12, false, 0),
+        (1, 2, 12, 45, 140, true, 4),
     ];
     let refs: Vec<_> = cases
         .iter()
@@ -273,23 +307,23 @@ fn poisoned_uninit_buffers_never_leak_into_outputs() -> Result<()> {
         })
         .collect::<Result<_>>()?;
 
-    let _pg = PoisonGuard;
-    crate::cpu::poison_uninit(true);
-    let _ng = no_grad();
-    for (q, k, v, scale, causal, past_len, r_bhnd, r_bnhd) in &refs {
-        for (out_bnhd, want) in [(false, r_bhnd), (true, r_bnhd)] {
-            let p = FlashAttnParams {
-                scale: *scale,
-                causal: *causal,
-                past_len: *past_len,
-                out_bnhd,
-                save_lse: false,
-            };
-            for allow_avx2 in [false, true] {
-                let got = forward_impl([q, k, v], p, allow_avx2)?.expect("fast path");
-                assert_tensor_same(&got, want, "poison_uninit");
+    with_poison_uninit(|| -> Result<()> {
+        let _ng = no_grad();
+        for (q, k, v, scale, causal, past_len, r_bhnd, r_bnhd) in &refs {
+            for (out_bnhd, want) in [(false, r_bhnd), (true, r_bnhd)] {
+                let p = FlashAttnParams {
+                    scale: *scale,
+                    causal: *causal,
+                    past_len: *past_len,
+                    out_bnhd,
+                    save_lse: false,
+                };
+                for allow_avx2 in [false, true] {
+                    let got = forward_impl([q, k, v], p, allow_avx2)?.expect("fast path");
+                    assert_tensor_same(&got, want, "poison_uninit");
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
