@@ -41,7 +41,7 @@ pub fn clean_floats(v: &mut Value) {
                 && let f = x as f32
                 && f.is_finite()
                 && f as f64 == x
-                && let Ok(clean) = f.to_string().parse::<f64>()
+                && let Some(clean) = decimal_f32(f)
                 && clean != x
                 && let Some(num) = serde_json::Number::from_f64(clean)
             {
@@ -52,6 +52,23 @@ pub fn clean_floats(v: &mut Value) {
         Value::Object(o) => o.values_mut().for_each(clean_floats),
         _ => {}
     }
+}
+
+/// Match `f.to_string().parse::<f64>()` without allocating a string for every box coordinate.
+fn decimal_f32(f: f32) -> Option<f64> {
+    use std::io::Write;
+
+    // Below 2^24 every integer is distinct in f32. Above it even an integral value can
+    // have a shorter decimal representation that parses to a different f64.
+    if f.abs() < 16_777_216.0 && f.trunc() == f {
+        return Some(f64::from(f));
+    }
+    // Even the smallest negative subnormal fits (sign, "0.", 44 zeros and a digit).
+    let mut bytes = [0; 64];
+    let mut rest = bytes.as_mut_slice();
+    write!(rest, "{f}").ok()?;
+    let unused = rest.len();
+    std::str::from_utf8(&bytes[..bytes.len() - unused]).ok()?.parse().ok()
 }
 
 /// A path as FOLO reports it in JSON: `/` separators (Windows accepts them) and no `\\?\` verbatim prefix.
@@ -122,6 +139,22 @@ pub fn serialize_ms<S: serde::Serializer>(ms: &f64, s: S) -> Result<S::Ok, S::Er
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn clean_floats_matches_display_across_f32_exponents() {
+        // Signed zero, subnormals, adjacent powers of two, integral values beyond 2^24 and extrema.
+        for exponent in 0..255u32 {
+            for mantissa in [0, 1, 0x15_5555, 0x40_0001, 0x7f_ffff] {
+                let v = f32::from_bits(exponent << 23 | mantissa);
+                for f in [v, -v] {
+                    let mut value = json!(f);
+                    clean_floats(&mut value);
+                    let want = f.to_string().parse::<f64>().unwrap();
+                    assert_eq!(value.as_f64().unwrap().to_bits(), want.to_bits(), "{f}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn floats_and_milliseconds_clean_noise() {
