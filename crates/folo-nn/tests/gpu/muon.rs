@@ -405,7 +405,6 @@ fn musgd_multi_group_geomuon_alias_and_overflow() {
 #[test]
 fn musgd_fused_gpu_normuon_and_cautious_parity() {
     let dev = gpu!();
-    let ctx = folo_gpu::context_for(dev).expect("gpu context");
     let shapes: [&[usize]; 10] = [
         &[32, 16, 3, 3],
         &[130, 40],
@@ -516,7 +515,11 @@ fn musgd_fused_gpu_normuon_and_cautious_parity() {
         }
     }
 
-    // Verify fused GPU path keeps dispatch count tiny (does NOT fall back to per-tensor tensor ops).
+    // Work counters cover an entire context. Give just the dispatch probe a private device
+    // so parallel optimizer tests on the shared GPU cannot consume its dispatch budget.
+    let ctx = folo_gpu::GpuContext::new().unwrap();
+    let dev = Device::Gpu(1);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
     let mut rng = Rng::seed(4242);
     let many_ps: Vec<Tensor> = (0..16)
         .map(|i| {
@@ -549,7 +552,11 @@ fn musgd_fused_gpu_normuon_and_cautious_parity() {
     let before_d = ctx.work_stats().dispatches;
     fused_opt.step(&gg).unwrap();
     let used_d = ctx.work_stats().dispatches - before_d;
-    assert!(used_d <= 120, "expected fused GPU NorMuon+Cautious fast path, got {used_d} dispatches");
+    assert!(
+        (1..=120).contains(&used_d),
+        "expected fused GPU NorMuon+Cautious fast path, got {used_d} dispatches"
+    );
+    assert_eq!(ctx.kernels_without_registry(), Vec::<String>::new());
     assert_all_kernels_registered();
 }
 
