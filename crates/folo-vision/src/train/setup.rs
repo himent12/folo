@@ -455,12 +455,8 @@ impl Trainer {
                 let matched = (0..n_train)
                     .filter(|&i| data.train.image_path(i).and_then(|p| store.lookup_path(p)).is_some())
                     .count();
-                let gains = match (d.vfm_gain > 0.0, d.vfm_p4_gain > 0.0) {
-                    (true, true) => format!("vfm_gain {}, vfm_p4_gain {}", d.vfm_gain, d.vfm_p4_gain),
-                    (true, false) => format!("vfm_gain {}", d.vfm_gain),
-                    (false, true) => format!("vfm_p4_gain {}", d.vfm_p4_gain),
-                    (false, false) => unreachable!("has_vfm() requires vfm_gain > 0 or vfm_p4_gain > 0"),
-                };
+                let gains = d.vfm_gains().into_iter().filter(|&(_, gain)| gain > 0.0)
+                    .map(|(name, gain)| format!("{name} {gain}")).collect::<Vec<_>>().join(", ");
                 pending_logs.push((
                     LogLevel::Info,
                     format!(
@@ -524,6 +520,7 @@ impl Trainer {
                 multi_scale_interval: cfg.multi_scale_interval,
                 repeat_factor_t: cfg.repeat_factor_t,
                 vfm: vfm_store.clone(),
+                vfm_p3: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p3()),
                 vfm_p4: cfg.distill.as_ref().is_some_and(|d| d.has_vfm_p4()),
             },
             if rfs_positives_only { cfg.loss.pseudo_ignore_below } else { 0.0 },
@@ -616,10 +613,14 @@ impl Trainer {
                     .filter(|_| d.cross_kd_gain > 0.0)
                     .and_then(|t| t.primary_v2_head_widths().map(|tw| (model.cross_kd_widths(), tw)));
                 let neck = model.neck_channels();
-                let vfm_p5 = vfm_store.as_ref().filter(|_| d.has_vfm_p5()).map(|s| (neck[2], s.channels()));
-                let vfm_p4 = vfm_store.as_ref().filter(|_| d.has_vfm_p4()).map(|s| (neck[1], s.channels()));
-                crate::loss::distill::DistillAdapters::from_seed_with_vfm_scales(
-                    cwd_ch, cross_ch, vfm_p5, vfm_p4, cfg.seed,
+                let level = |active, ch| vfm_store.as_ref().filter(|_| active).map(|s| (ch, s.channels()));
+                let vfm = [
+                    level(d.has_vfm_p3(), neck[0]),
+                    level(d.has_vfm_p4(), neck[1]),
+                    level(d.has_vfm_p5(), neck[2]),
+                ];
+                crate::loss::distill::DistillAdapters::from_seed_with_vfm_pyramid(
+                    cwd_ch, cross_ch, vfm, cfg.seed,
                 )
             })
             .transpose()?
@@ -842,7 +843,9 @@ fn apply_auto_batch(
     let mut req = super::AutoBatchRequest::from_train_config(cfg, nc, n_train, t_arch, t_head, t_params)?
         .with_model_config(mconf.clone())
         .with_distill_vfm_channels(vfm_p5_ch)
-        .with_distill_vfm_p4_channels(vfm_p4_ch);
+        .with_distill_vfm_p4_channels(vfm_p4_ch)
+        .with_distill_vfm_p3_channels(cfg.distill.as_ref().filter(|d| d.has_vfm_p3()).and(vfm_channels))
+        .with_distill_vfm_rel_channels(cfg.distill.as_ref().filter(|d| d.has_vfm_rel()).and(vfm_channels));
     if let Some(tc) = t_cfg {
         req = req.with_teacher_config(tc);
     }

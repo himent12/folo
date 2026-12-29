@@ -44,6 +44,8 @@ fn epoch_distill_cfg(cfg: &DistillConfig, closed: bool) -> Option<DistillConfig>
         d.iou_gain *= scale;
         d.vfm_gain *= scale;
         d.vfm_p4_gain *= scale;
+        d.vfm_p3_gain *= scale;
+        d.vfm_rel_gain *= scale;
     }
     Some(d)
 }
@@ -100,9 +102,7 @@ impl Trainer {
         let need_kd_asg = with_teacher && distill.is_some_and(DistillConfig::needs_assignment);
         let want_cwd = with_teacher && distill.is_some_and(|d| d.cwd_gain > 0.0);
         let want_cross_kd = with_teacher && distill.is_some_and(|d| d.cross_kd_gain > 0.0);
-        let want_vfm_p5 = distill.is_some_and(DistillConfig::has_vfm_p5);
-        let want_vfm_p4 = distill.is_some_and(DistillConfig::has_vfm_p4);
-        let want_vfm = want_vfm_p5 || want_vfm_p4;
+        let want_vfm = distill.is_some_and(DistillConfig::has_vfm);
         self.acc.zero();
         let (nb, acc_n) = (self.nb, self.accumulate);
         let decay = self.opt.groups().iter().position(|g| g.name == "decay").unwrap_or(0);
@@ -177,7 +177,7 @@ impl Trainer {
                 let s_pyr = want_cwd
                     .then(|| self.distill_adapters.as_ref().expect("cwd adapters").project_pyramid(pyr))
                     .transpose()?;
-                let vp = project_vfm_scales(self.distill_adapters.as_ref(), pyr, want_vfm_p5, want_vfm_p4)?;
+                let vp = project_vfm_scales(self.distill_adapters.as_ref(), pyr, distill)?;
                 Ok((s_pyr, vp))
             };
             let project_cross = |cf: crate::model::v2::CrossKdFeatures| -> Result<_> {
@@ -206,7 +206,7 @@ impl Trainer {
                     let (s_pyr, vp) = project_distill(&pyr)?;
                     (out, s_pyr, vp, None, None)
                 } else {
-                    (self.model.forward(&x)?, None, VfmStepPreds::none(), None, None)
+                    (self.model.forward(&x)?, None, VfmStepPreds::default(), None, None)
                 }
             };
             let cross_out = match (&self.teacher, cross_in) {
@@ -234,7 +234,7 @@ impl Trainer {
                 o2o_cfg: &o2o_cfg,
                 snapshot: &snapshot,
             };
-            let vfm_inputs = VfmStepInputs::zip(vfm_preds, vfm_batch);
+            let vfm_inputs = VfmStepInputs { preds: vfm_preds, targets: vfm_batch };
             let step = if let Some(c) = &ctx
                 && inp.can_pipe(self.device, teacher_batch.as_ref(), cross_out.as_ref())
             {

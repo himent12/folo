@@ -522,3 +522,46 @@ fn multi_scale_480_640_800_and_multi_dir_vfm_store() {
     }
     assert!(seen_p5.len() >= 3 && saw_missing_slot, "seen_p5={seen_p5:?}");
 }
+
+#[test]
+fn multiscale_vfm_pyramid_resamples_the_same_bank_at_each_cell_center() {
+    let tmp = TempDir::new("vfm-pyramid");
+    let root = init_ds(&tmp);
+    write_yolo_item(&root, "train", "grid.png", 128, 128, [0; 3], Some("0 0.5 0.5 0.5 0.5\n"));
+    let ds = load_train_split(&root);
+    let bank = open_bank(&tmp.join("vfm"), 8, 4, &[("grid.png", linear_uv_feature(8, 8, 0.25))]);
+    let cfg = LoaderConfig {
+        vfm_p3: true,
+        vfm_p4: true,
+        multi_scale: 0.25,
+        shuffle: false,
+        ..loader_cfg(1, 640, 2, 13, Some(AugmentConfig::none()))
+    };
+    assert!(DataLoader::new(ds.clone(), LoaderConfig { vfm_p4: false, ..cfg.clone() }).is_err());
+    let loader = DataLoader::new(ds, LoaderConfig { vfm: Some(bank), ..cfg }).unwrap();
+    for side in [480, 640, 768, 800] {
+        let epoch = (0..256).find(|&e| folo_data::multi_scale_imgsz(640, 0.25, 13, e, 0) == side).unwrap();
+        let batch = loader.epoch(epoch).next().unwrap().unwrap();
+        let side = side as usize;
+        assert_eq!(batch.shape, [1, 3, side, side]);
+        for (stride, shape, target, mask) in [
+            (32, batch.vfm_shape, batch.vfm_target, batch.vfm_mask),
+            (16, batch.vfm_p4_shape, batch.vfm_p4_target, batch.vfm_p4_mask),
+            (8, batch.vfm_p3_shape, batch.vfm_p3_target, batch.vfm_p3_mask),
+        ] {
+            let n = side / stride;
+            assert_eq!(shape, Some([1, 4, n, n]));
+            let grid = Grid { target: &target.unwrap(), mask: &mask.unwrap(), side: n };
+            assert_eq!((grid.target.len(), grid.mask.len()), (4 * n * n, n * n));
+            let coord = |i| ((i as f32 + 0.5) / n as f32).clamp(0.0625, 0.9375);
+            for y in 0..n {
+                for x in 0..n {
+                    let (valid, got) = grid.cell(0, y, x);
+                    let want = l2_norm4([0.5, coord(x), coord(y), 0.25]);
+                    assert_eq!(valid, 1.0);
+                    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5));
+                }
+            }
+        }
+    }
+}

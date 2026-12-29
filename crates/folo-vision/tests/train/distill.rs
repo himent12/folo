@@ -748,3 +748,57 @@ fn dual_scale_vfm_p4_p5_v1_and_v2_resume_adapter_lifecycle_and_zero_export_cost(
             .any(|l| l.starts_with("epoch 4: distillation vfm ") && !l.contains("vfm_p4"))
     );
 }
+
+#[test]
+fn multiscale_vfm_p3_p4_p5_and_relation_resume_and_export() {
+    let dir = TestDir::new("distill-vfm-pyramid");
+    let (data, files) = vfm_data(&dir, 57);
+    let distill = DistillConfig {
+        vfm_p3_gain: 0.25,
+        vfm_rel_gain: 0.75,
+        ..DistillConfig::new_vfm_dual(vfm_bank(&dir, 8, &files), 1.0, 0.5)
+    };
+    // Exercise two different grid sizes even on this two-batch fixture.
+    let size = |seed, batch| folo_data::multi_scale_imgsz(96, 0.25, seed, 0, batch);
+    let seed = (0..64).find(|&s| size(s, 0) != size(s, 1)).unwrap();
+    let cfg = TrainConfig {
+        batch: 2,
+        nbs: 2,
+        imgsz: 96,
+        multi_scale: 0.25,
+        seed,
+        distill: Some(distill),
+        ..micro_v2(2)
+    };
+    let (a, b) = (dir.join("full"), dir.join("resumed"));
+    let (full, resumed) = check_adapter_resume(cfg, &data, &a, &b, "multiscale VFM", |ad| {
+        assert!(ad.has_vfm_p3() && ad.has_vfm_p4() && ad.has_vfm_p5());
+    });
+    for logs in [&full, &resumed] {
+        assert_has_log(logs, &["epoch 2: distillation vfm ", " vfm_p4 ", " vfm_p3 ", " vfm_rel "]);
+    }
+    let last = b.join("weights/last.folo");
+    let names = adapter_names(&last);
+    for suffix in ["weight", "bias"] {
+        assert!(names.contains(&format!("distill_adapter.vfm_p3.{suffix}")));
+    }
+    check_exports(&last, true, 71);
+}
+
+#[test]
+fn vfm_relation_alone_changes_the_student_without_adapters() {
+    let dir = TestDir::new("vfm-raw-p5");
+    let (data, files) = vfm_data(&dir, 58);
+    let d = DistillConfig { vfm_rel_gain: 1.0, ..DistillConfig::new_vfm(vfm_bank(&dir, 8, &files), 0.0) };
+    let run = |distill| {
+        let cfg = TrainConfig { distill, ..micro(1) };
+        let (opts, log) = train_opts(None);
+        let mut trainer = Trainer::new(cfg, data.clone(), opts).unwrap();
+        assert!(trainer.distill_adapters().is_none());
+        trainer.run().unwrap();
+        (weights_hash(&trainer), log_messages(&log))
+    };
+    let (trained, logs) = run(Some(d));
+    assert_ne!(trained, run(None).0);
+    assert_has_log(&logs, &["epoch 1: distillation vfm_rel "]);
+}

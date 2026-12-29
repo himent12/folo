@@ -118,6 +118,19 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
             && with_vfm_dual.per_sample_bytes > with_vfm_p4.per_sample_bytes
     );
 
+    let extra = |p3, rel| {
+        estimate_training_footprint(&req_with("folo2-l", |r| {
+            r.amp = true;
+            r.distill_vfm_p3_channels = p3;
+            r.distill_vfm_rel_channels = rel;
+        }))
+        .unwrap()
+    };
+    let p3 = extra(Some(384), None);
+    let rel = extra(None, Some(384));
+    assert!(p3.per_sample_bytes > with_vfm_p4.per_sample_bytes && p3.fixed_bytes > no_vfm.fixed_bytes);
+    assert!(rel.per_sample_bytes > no_vfm.per_sample_bytes && rel.fixed_bytes == no_vfm.fixed_bytes);
+
     // AuxBackboneHead adds training-only fixed + per-sample memory without changing model_params (v1 & v2).
     for arch in ["folo2-n", "folo-n"] {
         let no_aux = estimate_training_footprint(&req_with(arch, |r| r.amp = true)).unwrap();
@@ -238,6 +251,8 @@ fn analytic_footprint_auto_batch_plans_limits_and_validation() {
         AutoBatchRequest { max_batch: Some(0), ..req.clone() },
         AutoBatchRequest { distill_vfm_channels: Some(0), ..req.clone() },
         AutoBatchRequest { distill_vfm_p4_channels: Some(0), ..req.clone() },
+        AutoBatchRequest { distill_vfm_p3_channels: Some(0), ..req.clone() },
+        AutoBatchRequest { distill_vfm_rel_channels: Some(0), ..req.clone() },
         AutoBatchRequest { val_batch: 4097, ..req.clone() },
         AutoBatchRequest { teacher_arch: Some("folo-q".into()), ..req },
     ] {

@@ -167,7 +167,7 @@ fn format_and_parse_spec_preserve_commas_in_multi_bank_paths() {
 }
 
 #[test]
-fn dual_scale_p4_p5_reuses_donor_reads_with_zero_extra_io() {
+fn vfm_pyramid_reuses_donor_reads_across_levels() {
     use crate::warp::Affine;
 
     let root = TestDir::new("vfm-zero-extra-io");
@@ -202,16 +202,27 @@ fn dual_scale_p4_p5_reuses_donor_reads_with_zero_extra_io() {
     let m = Affine::scale(0.5, 0.5);
     let pastes = [PasteOp { src: [16, 16, 80, 80], dst: [32, 32, 96, 96] }];
 
-    let run = |want_p4| {
-        let ctx = VfmContext { store: &store, lookup: &lookup, want_p4 };
+    let run = |want_p4, want_p3| {
+        let ctx = VfmContext { store: &store, lookup: &lookup, want_p4, want_p3 };
         store.reset_reads();
         let mut s = warp_vfm_from_tiles(&ctx, &tiles, &m, [128, 128], false, false).unwrap();
         let r_warp = store.total_reads();
         apply_copy_paste_vfm(&ctx, &mut s, 4, [128, 128], &pastes).unwrap();
         (s, r_warp, store.total_reads() - r_warp)
     };
-    let (s_p5, reads_warp_p5, reads_cp_p5) = run(false);
-    let (s_dual, reads_warp_dual, reads_cp_dual) = run(true);
+    let (s_p5, reads_warp_p5, reads_cp_p5) = run(false, false);
+    let (s_dual, reads_warp_dual, reads_cp_dual) = run(true, false);
+    let (triple, warp, paste) = run(true, true);
+    assert_eq!((warp, paste), (4, 1));
+    assert_eq!(triple.p5, s_dual.p5);
+    assert_eq!(triple.p4, s_dual.p4);
+    let p3 = triple.p3.unwrap();
+    let (fine, warp, paste) = run(false, true);
+    assert!(fine.p4.is_none());
+    assert_eq!((warp, paste), (4, 1));
+    assert_eq!(fine.p3.as_ref().unwrap(), &p3);
+    assert_eq!((p3.channels, p3.gh, p3.gw), (c, 16, 16));
+    assert!(p3.mask.iter().all(|&v| v == 1.0));
     assert_eq!((reads_warp_p5, reads_cp_p5, reads_warp_dual, reads_cp_dual), (4, 1, 4, 1));
     assert!(s_p5.p4.is_none() && s_dual.p5 == s_p5.p5);
     let p4 = s_dual.p4.as_ref().expect("P4 sample populated");

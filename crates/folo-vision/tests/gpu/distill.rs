@@ -458,3 +458,60 @@ fn gpu_cwd_and_vfm_loss_route_to_fused_kernels_in_f32_and_f16() {
     }
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }
+
+#[test]
+fn gpu_vfm_p3_projection_and_raw_p5_relation_f32_and_amp() {
+    use folo_nn::Module;
+    use folo_vision::loss::{DistillAdapters, vfm_p3_cosine_loss, vfm_relation_loss};
+
+    let Some((dev, ctx, _guard)) = gpu_with_tc(false) else { return };
+    let mut rng = Rng::seed(941);
+    for relation in [false, true] {
+        let (b, cs, cv, h, w) = if relation { (2, 16, 12, 5, 10) } else { (2, 8, 12, 12, 16) };
+        let student = Tensor::randn([b, cs, h, w], 0., 1., &mut rng);
+        let target = Tensor::randn([b, cv, h, w], 0., 1., &mut rng);
+        let mask =
+            Tensor::from_vec((0..b * h * w).map(|i| f32::from(i % 3 != 0)).collect(), [b, 1, h, w]).unwrap();
+        for amp in [false, true] {
+            if amp && !ctx.caps().shader_f16 {
+                continue;
+            }
+            let run = |device| {
+                let mut adapters = DistillAdapters::from_seed_with_vfm_pyramid(
+                    None,
+                    None,
+                    [(!relation).then_some((cs, cv)), None, None],
+                    942,
+                )
+                .unwrap();
+                if let Some(ad) = adapters.as_mut() {
+                    ad.to_device(device).unwrap();
+                }
+                let x = if amp { student.to_dtype(DType::F16).unwrap() } else { student.clone() };
+                let x = on_dev(&x, device).detach().requires_grad_();
+                let t = on_dev(&target, device).detach().requires_grad_();
+                let m = on_dev(&mask, device).detach().requires_grad_();
+                let adapter = adapters.as_ref().and_then(|ad| ad.vfm_p3.as_ref());
+                let loss = folo_core::with_autocast(amp && device == dev, || match adapter {
+                    Some(a) => vfm_p3_cosine_loss(&x, a, &t, &m, 0.75),
+                    None => vfm_relation_loss(&x, &t, &m, 0.75),
+                })
+                .unwrap();
+                assert_eq!(loss.dtype(), DType::F32);
+                let grads = loss.backward().unwrap();
+                assert!(grads.get(&t).is_none() && grads.get(&m).is_none());
+                let mut values = vec![loss.item::<f32>().unwrap()];
+                values.extend(f32s(&grads.get(&x).unwrap().to_dtype(DType::F32).unwrap()));
+                if let Some(a) = adapter {
+                    values.extend(f32s(grads.get(&a.weight).unwrap()));
+                }
+                values
+            };
+            let (cpu, gpu) = (run(Device::Cpu), run(dev));
+            let tol = if amp && !relation { 2e-3 } else { 2e-5 };
+            let tag = if relation { "P5 relation" } else { "P3 cosine" };
+            close_scale(&gpu[..1], &cpu[..1], tol, tol, true, tag);
+            close_scale(&gpu[1..], &cpu[1..], tol * 0.1, tol, true, tag);
+        }
+    }
+}

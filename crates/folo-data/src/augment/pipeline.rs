@@ -544,7 +544,7 @@ impl TrainTransform {
         want_p4: bool,
     ) -> Result<(Transformed, VfmSamples)> {
         let lookup = |i: usize| ds.image_path(i).and_then(|p| store.lookup_path(p));
-        let vfm_ctx = VfmContext { store, lookup: &lookup, want_p4 };
+        let vfm_ctx = VfmContext { store, lookup: &lookup, want_p4, want_p3: false };
         let (tr, vfm) = self.apply_rect_inner(
             size,
             index,
@@ -579,7 +579,8 @@ impl TrainTransform {
         store: &VfmStore,
         rng: &mut Rng,
     ) -> Result<(Transformed, VfmSample, VfmSample)> {
-        let (tr, VfmSamples { p5, p4 }) = self.apply_dataset_vfm_inner(size, ds, index, store, rng, true)?;
+        let (tr, VfmSamples { p5, p4, .. }) =
+            self.apply_dataset_vfm_inner(size, ds, index, store, rng, true)?;
         Ok((tr, p5, p4.expect("want_p4 always produces P4 VfmSample")))
     }
 

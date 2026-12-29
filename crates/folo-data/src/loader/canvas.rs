@@ -22,6 +22,7 @@ pub(super) fn check_config(cfg: &LoaderConfig) -> Result<()> {
         || cfg.repeat_factor_t != 0.0
         || cfg.vfm.is_some()
         || cfg.vfm_p4
+        || cfg.vfm_p3
     {
         bail_cfg!(
             "validation canvases require unshuffled data without augmentation, RAM cache, multi-scale, repeat-factor sampling or VFM"

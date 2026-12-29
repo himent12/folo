@@ -374,7 +374,7 @@ Resuming requires the saved group size. Using the model as starting weights perm
   buffers follow) a feeder thread stages each `u8` batch for upload while the previous step runs, accumulation and
   clipping stay on the device, and the pipelined GPU batch path (`train/epoch/step.rs`) runs with **zero mid-step host
   syncs** across all device-supported FOLO v1/v2 training configurations (`o2m`, `o2o`, `AuxBackboneHead`, fused GPU
-  `iou_quality_loss`, fused GPU `go_lsd_loss`, dual-scale P5/P4 `vfm_cosine_loss`, and device-normalised `teacher`
+  `iou_quality_loss`, fused GPU `go_lsd_loss`, P3/P4/P5 `vfm_cosine_loss`, raw P5 `vfm_relation_loss`, and device-normalised `teacher`
   dense/BCKD/GT-verify/CWD/CrossKD/IoU-KD): it encodes forward, every loss term, and
   `RunningStats::prepare_live_finite_check` into one non-blocking `folo_gpu::download_many_deferred` submission,
   immediately encodes and flushes `backward()` so the GPU never idles before backward, and collects the earlier

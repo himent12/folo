@@ -143,6 +143,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             ("vfm_dir", json!(null)),
             ("vfm_gain", json!(0.0)),
             ("vfm_p4_gain", json!(0.0)),
+            ("vfm_p3_gain", json!(0.0)),
+            ("vfm_rel_gain", json!(0.0)),
             ("iou_gain", json!(0.0)),
             ("close_scale", json!(1.0)),
         ] {

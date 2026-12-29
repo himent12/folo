@@ -596,6 +596,9 @@ fn vfm_config_validation_and_serde() {
     // 1. Standalone VFM P5, P4-only, and dual-scale P4+P5 configs validate and round-trip.
     let standalone = DistillConfig::new_vfm("/data/vfm_train,/data/vfm_unlabeled", 1.0);
     let p4_only = DistillConfig::new_vfm_dual("/data/vfm", 0.0, 0.5);
+    let p3 = DistillConfig { vfm_p3_gain: MAX_GAIN, ..DistillConfig::new_vfm("/data/vfm", 0.0) };
+    let rel = DistillConfig { vfm_rel_gain: MAX_GAIN, ..DistillConfig::new_vfm("/data/vfm", 0.0) };
+    assert!(p3.has_vfm_p3() && !p3.has_vfm_rel() && rel.has_vfm_rel() && !rel.has_vfm_p3());
     let dual = DistillConfig::new_vfm_dual("/data/vfm", 1.0, 0.5);
     let combined = DistillConfig {
         vfm_dir: Some("/data/vfm".into()),
@@ -607,6 +610,8 @@ fn vfm_config_validation_and_serde() {
     for (c, teacher, p5, p4) in [
         (&standalone, false, true, false),
         (&p4_only, false, false, true),
+        (&p3, false, false, false),
+        (&rel, false, false, false),
         (&dual, false, true, true),
         (&combined, true, true, true),
     ] {
@@ -616,11 +621,18 @@ fn vfm_config_validation_and_serde() {
     }
 
     let json = serde_json::to_string(&DistillConfig::new("folo-s")).unwrap();
-    assert!(["vfm_dir", "vfm_gain", "vfm_p4_gain"].iter().all(|f| !json.contains(f)), "{json}");
+    assert!(
+        ["vfm_dir", "vfm_gain", "vfm_p4_gain", "vfm_p3_gain", "vfm_rel_gain"]
+            .iter()
+            .all(|f| !json.contains(f)),
+        "{json}"
+    );
 
     let vfm_dir = Some("/data/vfm".into());
     let mut bad = vec![
         DistillConfig { vfm_gain: 1.0, ..DistillConfig::new("folo-s") },
+        DistillConfig { vfm_p3_gain: 0.5, ..DistillConfig::new("folo-s") },
+        DistillConfig { vfm_rel_gain: 0.5, ..DistillConfig::new("folo-s") },
         DistillConfig { vfm_p4_gain: 0.5, ..DistillConfig::new("folo-s") },
         DistillConfig { vfm_p4_gain: 0.5, ..DistillConfig::default() },
         DistillConfig { vfm_dir: Some("  ".into()), vfm_gain: 1.0, ..DistillConfig::default() },
@@ -635,6 +647,8 @@ fn vfm_config_validation_and_serde() {
         bad.extend([
             DistillConfig { vfm_dir: vfm_dir.clone(), vfm_gain: g, ..Default::default() },
             DistillConfig { vfm_dir: vfm_dir.clone(), vfm_p4_gain: g, ..Default::default() },
+            DistillConfig { vfm_p3_gain: g, ..dual.clone() },
+            DistillConfig { vfm_rel_gain: g, ..dual.clone() },
         ]);
     }
     assert!(bad.iter().all(|b| b.validate().is_err()));
@@ -655,9 +669,8 @@ fn vfm_cosine_loss_grad_check_properties_edge_cases_and_gpu_parity() {
         check_grads(|v| vfm_cosine_loss(&v[0], &target, mask, 0.75), std::slice::from_ref(&pred));
     }
     let p5 = Tensor::randn([b, c_s, h, w], 0.0, 1.0, &mut rng);
-    let ad = DistillAdapters::from_seed_with_vfm_scales(None, None, Some((c_s, c_v)), Some((c_s, c_v)), 72)
-        .unwrap()
-        .unwrap();
+    let ad =
+        DistillAdapters::from_seed_with_vfm_pyramid(None, None, [Some((c_s, c_v)); 3], 72).unwrap().unwrap();
     check_grads(
         |v| vfm_p5_cosine_loss(&v[0], ad.vfm_p5.as_ref().unwrap(), &target, &part_mask, 0.75),
         std::slice::from_ref(&p5),
@@ -666,6 +679,15 @@ fn vfm_cosine_loss_grad_check_properties_edge_cases_and_gpu_parity() {
         |v| vfm_p4_cosine_loss(&v[0], ad.vfm_p4.as_ref().unwrap(), &target, &part_mask, 0.5),
         std::slice::from_ref(&p5),
     );
+
+    let zero = Tensor::zeros([b, 1, h, w]);
+    for mask in [&full_mask, &part_mask, &zero] {
+        check_grads(
+            |v| vfm_p3_cosine_loss(&v[0], ad.vfm_p3.as_ref().unwrap(), &target, mask, 0.5),
+            std::slice::from_ref(&p5),
+        );
+        check_grads(|v| vfm_relation_loss(&v[0], &target, mask, 0.75), std::slice::from_ref(&p5));
+    }
 
     let aligned = target.mul_scalar(3.5).unwrap().detach().requires_grad_();
     assert_near_zero(
@@ -925,4 +947,28 @@ fn teacher_weights_validation_normalization_and_serde() {
         mismatch.code() == "invalid_config" && msg.contains("2 weight(s)") && msg.contains("expected 3"),
         "{msg}"
     );
+}
+
+#[test]
+fn vfm_relation_loss_weights_pairs_per_image_and_detaches_bank() {
+    // Three patches in each image. In image 0 the two valid patches are orthogonal for the
+    // student, identical for the teacher. The singleton in image 1 contributes only its diagonal.
+    let student = Tensor::from_vec(vec![1., 0., f32::NAN, 0., 2., 0., 1., 0., 0., 1., 0., 0.], [2, 2, 1, 3])
+        .unwrap()
+        .requires_grad_();
+    let target =
+        Tensor::from_vec(vec![2., 1., f32::INFINITY, 3., 0., 0.], [2, 1, 1, 3]).unwrap().requires_grad_();
+    let mask = Tensor::from_vec(vec![1., 1., 0., 1., 0., 0.], [2, 1, 1, 3]).unwrap().requires_grad_();
+    let loss = vfm_relation_loss(&student, &target, &mask, 0.75).unwrap();
+    assert!((loss.item::<f32>().unwrap() - 0.75 * 2.0 * 2.0 / 5.0).abs() < 1e-6);
+    let grads = loss.backward().unwrap();
+    assert!(grads.get(&target).is_none() && grads.get(&mask).is_none());
+    let grad = f32v(grads.get(&student).unwrap());
+    assert!(grad.iter().all(|x| x.is_finite()));
+    assert!(grad[1].abs() > 0.1 && grad[2] == 0.0 && grad[5..].iter().all(|&v| v == 0.0));
+    for (m, gain) in [(&mask, 0.0), (&Tensor::zeros([2, 1, 1, 3]), 1.0)] {
+        assert_zero(vfm_relation_loss(&student, &target, m, gain).unwrap(), std::slice::from_ref(&student));
+    }
+    assert!(vfm_relation_loss(&student, &target.t().unwrap(), &mask, 1.0).is_err());
+    assert!(vfm_relation_loss(&student, &target, &mask, f32::NAN).is_err());
 }

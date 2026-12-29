@@ -1,5 +1,5 @@
 //! Training-only `1×1` linear projection adapters ([`DistillAdapters`]) for CWD neck feature
-//! distillation, CrossKD (`folo2-*` teacher with `folo-*` or `folo2-*` student), and VFM P5/P4 KD (`docs/MODEL.md` §8.9).
+//! distillation, CrossKD (`folo2-*` teacher with `folo-*` or `folo2-*` student), and VFM P5/P4/P3 KD (`docs/MODEL.md` §8.9).
 //!
 //! All adapter tensors live under the `distill_adapter.*` namespace ([`folo_nn::io::Namespace::DistillAdapter`]),
 //! so checkpoints persist adapter weights and optimizer state bit-exactly for `--resume` while
@@ -57,10 +57,10 @@ fn forward_triple(convs: &[Conv2d; 3], feats: &[Tensor; 3]) -> Result<[Tensor; 3
 }
 
 /// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation, cross-scale
-/// FOLO v2 CrossKD, and precomputed VFM P5/P4 dense feature distillation.
+/// FOLO v2 CrossKD, and precomputed VFM P5/P4/P3 dense feature distillation.
 ///
 /// Tensor names follow `distill_adapter.{cwd,cross_box,cross_cls}.{p3,p4,p5}.{weight,bias}`,
-/// `distill_adapter.vfm_p5.{weight,bias}`, and `distill_adapter.vfm_p4.{weight,bias}`.
+/// `distill_adapter.vfm_p5.{weight,bias}`, `distill_adapter.vfm_p4.{weight,bias}`, and `distill_adapter.vfm_p3.{weight,bias}`.
 pub struct DistillAdapters {
     /// Per-level `[P3, P4, P5]` `1×1` Conv2d projections `C_s[l] -> C_t[l]` for CWD neck features.
     pub cwd: Option<[Conv2d; 3]>,
@@ -72,6 +72,8 @@ pub struct DistillAdapters {
     pub vfm_p5: Option<Conv2d>,
     /// Optional `1×1` Conv2d projection `C_P4_student -> C_vfm` for precomputed VFM P4 distillation.
     pub vfm_p4: Option<Conv2d>,
+    /// Optional training-only P3 projection from student channels to VFM channels.
+    pub vfm_p3: Option<Conv2d>,
 }
 
 impl DistillAdapters {
@@ -108,6 +110,20 @@ impl DistillAdapters {
         vfm_p4_channels: Option<(usize, usize)>,
         rng: &mut Rng,
     ) -> Result<Self> {
+        Self::new_with_vfm_pyramid(
+            cwd_channels,
+            cross_kd_widths,
+            [None, vfm_p4_channels, vfm_p5_channels],
+            rng,
+        )
+    }
+
+    fn new_with_vfm_pyramid(
+        cwd_channels: Option<([usize; 3], [usize; 3])>,
+        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
+        [p3, p4, p5]: [Option<(usize, usize)>; 3],
+        rng: &mut Rng,
+    ) -> Result<Self> {
         let cwd = cwd_channels.map(|(s, t)| make_adapter_triple(s, t, rng)).transpose()?;
         let (cross_box, cross_cls) = match cross_kd_widths {
             Some(((sb, sc), (tb, tc))) if sb != tb || sc != tc => (
@@ -116,9 +132,11 @@ impl DistillAdapters {
             ),
             _ => (None, None),
         };
-        let vfm_p5 = vfm_p5_channels.map(|(s, v)| make_adapter_conv(s, v, rng)).transpose()?;
-        let vfm_p4 = vfm_p4_channels.map(|(s, v)| make_adapter_conv(s, v, rng)).transpose()?;
-        Ok(Self { cwd, cross_box, cross_cls, vfm_p5, vfm_p4 })
+        // Keep the P5 and P4 initialization streams unchanged when P3 is enabled.
+        let mut make = |channels: Option<(usize, usize)>| {
+            channels.map(|(s, v)| make_adapter_conv(s, v, rng)).transpose()
+        };
+        Ok(Self { cwd, cross_box, cross_cls, vfm_p5: make(p5)?, vfm_p4: make(p4)?, vfm_p3: make(p3)? })
     }
 
     /// Build [`DistillAdapters`] deterministically from a run's `seed` (without touching the student
@@ -149,24 +167,29 @@ impl DistillAdapters {
         vfm_p4_channels: Option<(usize, usize)>,
         seed: u64,
     ) -> Result<Option<Self>> {
-        let mut rng = Rng::seed(seed ^ ADAPTER_SEED_SALT);
-        let ad = Self::new_with_vfm_scales(
+        Self::from_seed_with_vfm_pyramid(
             cwd_channels,
             cross_kd_widths,
-            vfm_p5_channels,
-            vfm_p4_channels,
-            &mut rng,
-        )?;
+            [None, vfm_p4_channels, vfm_p5_channels],
+            seed,
+        )
+    }
+
+    /// Build optional `(student_channels, bank_channels)` projections in `[P3, P4, P5]` order.
+    pub fn from_seed_with_vfm_pyramid(
+        cwd_channels: Option<([usize; 3], [usize; 3])>,
+        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
+        vfm: [Option<(usize, usize)>; 3],
+        seed: u64,
+    ) -> Result<Option<Self>> {
+        let mut rng = Rng::seed(seed ^ ADAPTER_SEED_SALT);
+        let ad = Self::new_with_vfm_pyramid(cwd_channels, cross_kd_widths, vfm, &mut rng)?;
         Ok((!ad.is_empty()).then_some(ad))
     }
 
     /// True when no adapters were constructed.
     pub fn is_empty(&self) -> bool {
-        self.cwd.is_none()
-            && self.cross_box.is_none()
-            && self.cross_cls.is_none()
-            && self.vfm_p5.is_none()
-            && self.vfm_p4.is_none()
+        self.cwd.is_none() && self.cross_box.is_none() && self.cross_cls.is_none() && !self.has_vfm()
     }
 
     /// True when CWD neck feature projection adapters are present.
@@ -189,9 +212,14 @@ impl DistillAdapters {
         self.vfm_p4.is_some()
     }
 
-    /// True when either the P5 or P4 VFM projection adapter is present.
+    /// True when the P3 VFM projection adapter is present.
+    pub fn has_vfm_p3(&self) -> bool {
+        self.vfm_p3.is_some()
+    }
+
+    /// True when any VFM projection adapter is present.
     pub fn has_vfm(&self) -> bool {
-        self.vfm_p5.is_some() || self.vfm_p4.is_some()
+        self.has_vfm_p5() || self.has_vfm_p4() || self.has_vfm_p3()
     }
 
     /// Project student P5 features (`[B, C_P5, H/32, W/32]`) into VFM channel space `[B, C_vfm, H/32, W/32]`.
@@ -212,6 +240,16 @@ impl DistillAdapters {
             ));
         };
         forward_adapter_conv(conv, p4)
+    }
+
+    /// Project student P3 features into the VFM channel space at stride 8.
+    pub fn project_vfm_p3(&self, p3: &Tensor) -> Result<Tensor> {
+        let Some(conv) = &self.vfm_p3 else {
+            return Err(Error::Invalid(
+                "DistillAdapters::project_vfm_p3: VFM P3 adapter is not enabled".into(),
+            ));
+        };
+        forward_adapter_conv(conv, p3)
     }
 
     /// Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].
@@ -263,9 +301,11 @@ impl Module for DistillAdapters {
                 }
             }
         }
-        for (name, conv) in
-            [("distill_adapter.vfm_p5", &self.vfm_p5), ("distill_adapter.vfm_p4", &self.vfm_p4)]
-        {
+        for (name, conv) in [
+            ("distill_adapter.vfm_p5", &self.vfm_p5),
+            ("distill_adapter.vfm_p4", &self.vfm_p4),
+            ("distill_adapter.vfm_p3", &self.vfm_p3),
+        ] {
             if let Some(c) = conv {
                 f(name, c);
             }

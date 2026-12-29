@@ -1,5 +1,5 @@
 //! Precomputed Vision Foundation Model (VFM) `.fvfm` binary feature banks and exact
-//! augmentation-aligned stride-32 (`P5`) and opt-in stride-16 (`P4`) bilinear feature warping.
+//! augmentation-aligned stride-32 (`P5`) and opt-in stride-16 (`P4`) and stride-8 (`P3`) bilinear feature warping.
 //!
 //! A `.fvfm` directory holds:
 //! - `meta.json`: format metadata (`version = 1`, `dtype = "i8"`, `layout = "hwc"`,
@@ -22,9 +22,9 @@ mod warp;
 
 pub(crate) use warp::{
     PasteOp, VfmContext, VfmSamples, VfmTile, apply_copy_paste_vfm, blend_mixup_vfm, check_vfm_output_size,
-    collate_vfm_dual, flip_vfm_in_place, warp_vfm_from_tiles,
+    collate_vfm, flip_vfm_in_place, warp_vfm_from_tiles,
 };
-pub use warp::{VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
+pub use warp::{VFM_P3_STRIDE, VFM_P4_STRIDE, VFM_P5_STRIDE, VfmSample};
 
 use crate::error::{DataError, Result, bail_cfg, bail_fmt};
 use std::borrow::Cow;

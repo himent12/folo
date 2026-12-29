@@ -7,7 +7,7 @@ use common::{env, stats_f64, time_ms};
 use folo_core::backend::synchronize;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use folo_vision::loss::distill::distill_loss_fused;
+use folo_vision::loss::distill::{distill_loss_fused, vfm_relation_loss};
 use folo_vision::loss::{DistillConfig, DistillLoss, DistillTargets, TeacherView, distill_loss};
 
 const B: usize = 16;
@@ -33,6 +33,26 @@ fn main() {
     let dev = folo_gpu::init().expect("a GPU");
     let ctx = folo_gpu::context_for(dev).expect("context");
     let rounds: usize = env("FOLO_BENCH_ROUNDS", 5);
+    if std::env::var_os("FOLO_BENCH_VFM").is_some() {
+        let rng = &mut Rng::seed(0);
+        for side in [15, 20, 25] {
+            let make = |channels, rng: &mut Rng| {
+                Tensor::randn([B, channels, side, side], 0.0, 1.0, rng).to_device(dev).unwrap()
+            };
+            let (student, target) = (make(512, rng).requires_grad_(), make(384, rng));
+            let mask = Tensor::full_with([B, 1, side, side], 1.0, DType::F32, dev).unwrap();
+            let stats = time_ms(3, 10 * rounds, || {
+                let loss = vfm_relation_loss(&student, &target, &mask, 1.0).unwrap();
+                drop(loss.backward().unwrap());
+                synchronize(dev).unwrap();
+            });
+            println!(
+                "P5 patch affinity F32 B={B} 512/384 channels {side}x{side} forward + backward median {:.3} ms",
+                stats.median
+            );
+        }
+        return;
+    }
     let cfg = DistillConfig::new("t");
     println!("kd_step: {} ({}), B {B}, nc {NC}, A {A}, reg_max {R}", ctx.summary().name, dev);
     let rng = &mut Rng::seed(0);

@@ -297,6 +297,9 @@ mod tests {
                 vfm_p4_target: None,
                 vfm_p4_mask: None,
                 vfm_p4_shape: None,
+                vfm_p3_target: None,
+                vfm_p3_mask: None,
+                vfm_p3_shape: None,
             };
             select_pixels(&mut batch, &[false, true, true, false, true]).unwrap();
             assert_eq!(batch.shape, [3, 3, 1, 2]);

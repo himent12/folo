@@ -31,6 +31,9 @@ fn empty_batch(images: Vec<f32>, shape: [usize; 4], targets: Vec<[f32; 6]>) -> B
         vfm_p4_target: None,
         vfm_p4_mask: None,
         vfm_p4_shape: None,
+        vfm_p3_target: None,
+        vfm_p3_mask: None,
+        vfm_p3_shape: None,
     }
 }
 

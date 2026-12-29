@@ -173,6 +173,7 @@ pub(super) fn recalibrate_bn_stats_with_options(
             repeat_factor_t: 0.0,
             vfm: None,
             vfm_p4: false,
+            vfm_p3: false,
         },
     )?;
 
