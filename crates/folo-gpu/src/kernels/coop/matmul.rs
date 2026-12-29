@@ -104,10 +104,39 @@ pub(crate) fn encode_gemm_res(
     if res.is_some() && ctx.caps().max_storage_buffers < 5 {
         return Ok(false);
     }
+    let auto_cfg = cfg.is_none();
     let batch = d.batch.0.saturating_mul(d.batch.1);
     let Some(cfg) = resolve_for(ctx, cfg, d.k, || tune_bk(pick_config(d.m, d.n, batch), d.k))? else {
         return Ok(false);
     };
+    if auto_cfg {
+        let (splits, chunk) = crate::kernels::gemm::split::plan(d, (cfg.bm, cfg.bn, cfg.bk), true);
+        if splits > 1 {
+            let double_buf = d.k > cfg.bk as usize;
+            let (a_col, b_col) = col_major_tiles(ctx, cfg, d.trans_a, d.trans_b, double_buf);
+            return crate::kernels::gemm::split::run_gemm_split(
+                ctx,
+                d,
+                out,
+                (cfg.bm, cfg.bn, cfg.bk),
+                (splits, chunk),
+                (a, b, bias, res, c),
+                |pg| {
+                    let spec = matmul_spec(
+                        base_spec(pg, DType::F32, cfg),
+                        pg,
+                        (cfg.bm, cfg.bn, cfg.bk),
+                        vec_flags(pg),
+                        0,
+                    )
+                    .bool("A_COL", a_col)
+                    .bool("B_COL", b_col)
+                    .bool("SPLIT", true);
+                    Ok(build_def(ctx, &COOP, spec))
+                },
+            );
+        }
+    }
     let double_buf = d.k > cfg.bk as usize;
     let (a_col, b_col) = col_major_tiles(ctx, cfg, d.trans_a, d.trans_b, double_buf);
     let mut spec = matmul_spec(base_spec(d, out, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0)

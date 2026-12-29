@@ -290,7 +290,8 @@ The wgpu backend ([GPU.md](GPU.md)).
   an inference call once (a forward, or the whole device side of candidate-first prediction) and replay it as a flat list
   of dispatches over buffers the plan owns, bit-identically, retired when a listed tensor changes; `Predictor` turns
   them on for its model.
-- Kernels in WGSL: tiled GEMM (shared-memory tiles, vec4 loads) and native 16×16×16 f16 tensor-core cooperative
+- Kernels in WGSL: tiled GEMM (shared-memory tiles, vec4 loads, compact low-occupancy tiles, thin-`M` warp-per-column
+  `gemm_thin`, and plain-GEMM split-K) and native 16×16×16 f16 tensor-core cooperative
   matrices, convolution as implicit GEMM (no im2col buffer) with direct depthwise forward/backward and candidate-first
   site kernels, pruned `vec4` contiguous/broadcast elementwise + fused activations, `vec4` strided copies / 32×32
   tiled transpose / branchless `vec4` `f16 ↔ f32` cast, ceiling-division split-K reductions, online softmax (single

@@ -59,3 +59,40 @@ fn matmul_batches_beyond_one_dispatch() {
         v[0].transpose(0, 1)?.matmul(&v[1].reshape([2, 1, 2, 3])?.expand([2, 70000, 2, 3])?)
     });
 }
+
+#[test]
+fn matmul_thin_and_split_k_forward_and_backward() {
+    let dev = dev!();
+    // Thin-M conditioning/AdaLN projections (M = 1, 3, 4, 8; trans_b via transpose(0, 1)) + autograd grads.
+    for (seed, (m, n, k)) in
+        [(100u64, (1, 1536, 256)), (101, (3, 65, 97)), (102, (4, 256, 680)), (103, (8, 384, 384))]
+    {
+        let a = randn(&[m, k], seed);
+        let w = randn(&[n, k], seed + 50);
+        check(dev, &[a, w], 1e-3, 1e-3, &format!("thin {m}x{k}x{n}"), |v| {
+            v[0].matmul(&v[1].transpose(0, 1)?)
+        });
+    }
+    // Plain Split-K DiT MLP projections (forward + backward dA and dW).
+    for (seed, (m, n, k)) in [(110u64, (256, 256, 680)), (111, (64, 67, 683))] {
+        let a = randn(&[m, k], seed);
+        let w = randn(&[n, k], seed + 50);
+        check(dev, &[a, w], 2e-3, 1e-3, &format!("split-k {m}x{k}x{n}"), |v| {
+            v[0].matmul(&v[1].transpose(0, 1)?)
+        });
+    }
+    // Mixed-dtype F16 x F16 -> F32 (`matmul_as`) on thin-M and Split-K shapes.
+    if folo_core::backend::computes_f16(dev) {
+        use crate::tests::{assert_close, f32_v, on16, q_tensor};
+        for (seed, (m, n, k)) in [(120u64, (1, 256, 256)), (121, (3, 67, 129)), (122, (64, 64, 680))] {
+            let a = randn(&[m, k], seed);
+            let w = randn(&[n, k], seed + 50);
+            let want = q_tensor(&a).matmul(&q_tensor(&w).transpose(0, 1).unwrap()).unwrap();
+            let got = on16(a, dev)
+                .matmul_scaled_as(&on16(w, dev).transpose(0, 1).unwrap(), 1.0, folo_core::DType::F32)
+                .unwrap();
+            assert_eq!(got.dtype(), folo_core::DType::F32);
+            assert_close(&f32_v(&got), &f32_v(&want), 2e-2, 2e-3, &format!("matmul_as {m}x{k}x{n}"));
+        }
+    }
+}

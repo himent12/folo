@@ -138,10 +138,23 @@ pub(crate) fn tune_bk(cfg: CoopConfig, k: usize) -> CoopConfig {
 
 /// Picks a tile configuration for an `m × n` output (times `batch`).
 pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
+    const MAX_WG: usize = 65_535;
     if m <= 16 {
+        if (n <= 32 || n.div_ceil(32).saturating_mul(batch) <= 128) && n.div_ceil(32) <= MAX_WG {
+            return CoopConfig::C16X32;
+        }
+        if (n <= 64 || n.div_ceil(64).saturating_mul(batch) <= 128) && n.div_ceil(64) <= MAX_WG {
+            return CoopConfig::C16X64;
+        }
         return CoopConfig::C16X256;
     }
     if m <= 32 {
+        if (n <= 32 || n.div_ceil(32).saturating_mul(batch) <= 128) && n.div_ceil(32) <= MAX_WG {
+            return CoopConfig::C32X32;
+        }
+        if (n <= 64 || n.div_ceil(64).saturating_mul(batch) <= 128) && n.div_ceil(64) <= MAX_WG {
+            return CoopConfig::C32X64;
+        }
         return CoopConfig::C32X128;
     }
     for cfg in [CoopConfig::C128X128, CoopConfig::C64X128] {
@@ -149,6 +162,15 @@ pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
         let groups = m.div_ceil(bm).saturating_mul(n.div_ceil(bn)).saturating_mul(batch);
         if groups >= 128 && (m.div_ceil(bm).saturating_mul(bm) as f64 / m as f64) <= 1.25 {
             return cfg;
+        }
+    }
+    let groups_64 = m.div_ceil(64).saturating_mul(n.div_ceil(64)).saturating_mul(batch);
+    if groups_64 < 80 {
+        if n <= 64 && m.div_ceil(16) <= MAX_WG && n.div_ceil(32) <= MAX_WG {
+            return CoopConfig::C16X32;
+        }
+        if m.div_ceil(32) <= MAX_WG && n.div_ceil(32) <= MAX_WG {
+            return CoopConfig::C32X32;
         }
     }
     CoopConfig::C64X64
@@ -213,5 +235,18 @@ fn resolve_for(
             let c = pick();
             Ok(fits_for(ctx, c, k > c.bk as usize).then_some(c))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_config_keeps_batched_narrow_n_compact() {
+        assert_eq!(pick_config(16, 16, 512), CoopConfig::C16X32);
+        assert_eq!(pick_config(16, 48, 512), CoopConfig::C16X64);
+        assert_eq!(pick_config(24, 32, 256), CoopConfig::C32X32);
+        assert_eq!(pick_config(24, 48, 256), CoopConfig::C32X64);
     }
 }

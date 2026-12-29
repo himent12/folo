@@ -16,9 +16,14 @@ const MIN_GROUPS: usize = 320;
 const MIN_CHUNK_TILES: usize = 9;
 const MAX_SPLITS: usize = 8;
 const MAX_PARTIAL_ELEMS: usize = 16 << 20;
-/// Minimum output volume worth paying a second `conv_split_finish` reduction pass for; smaller outputs launch
-/// tiny finish grids (`<= 8` `vec4` workgroups) whose dispatch overhead outweighs split-K parallelism.
+/// Minimum output volume worth paying a second `conv_split_finish` reduction pass for on tensor-core (`bk = 32`)
+/// or moderately occupied layers; regular (`bk <= 16`) non-tensor-core convs still enable split-K on smaller
+/// outputs when severely under-occupied with a long reduction loop (`groups <= SMALL_OUT_MAX_GROUPS &&
+/// k_tiles >= SMALL_OUT_MIN_K_TILES`, e.g. 64×64 P4/P5 `3×3` convs).
 const MIN_SPLIT_OUT_ELEMS: usize = 8_000;
+const SMALL_OUT_MIN_ELEMS: usize = 128;
+const SMALL_OUT_MAX_GROUPS: usize = 32;
+const SMALL_OUT_MIN_K_TILES: usize = 36;
 
 /// Optional extra inputs / output mode carried through [`run_conv_split`].
 #[derive(Clone, Copy)]
@@ -60,9 +65,14 @@ pub(crate) fn plan(
     let k_tiles = k.div_ceil(bk);
     let groups = tiles.saturating_mul(batch);
     let cap = MAX_SPLITS.min(k_tiles).min(MAX_PARTIAL_ELEMS / out_elems.max(1)).min(65535 / batch.max(1));
+    let small_out_skip = out_elems < MIN_SPLIT_OUT_ELEMS
+        && !(bk <= 16
+            && out_elems >= SMALL_OUT_MIN_ELEMS
+            && groups <= SMALL_OUT_MAX_GROUPS
+            && k_tiles >= SMALL_OUT_MIN_K_TILES);
     let splits = match want {
         Some(s) => s.min(cap),
-        None if groups >= MIN_GROUPS || out_elems < MIN_SPLIT_OUT_ELEMS => 1,
+        None if groups >= MIN_GROUPS || small_out_skip => 1,
         None => TARGET_GROUPS.div_ceil(groups.max(1)).min(k_tiles / MIN_CHUNK_TILES).min(cap),
     }
     .max(1);
@@ -337,9 +347,12 @@ mod tests {
         assert_eq!(plan(8, 2304, 16, 16, 16 * 512 * 400, None).0, 2);
         assert_eq!(plan(16, 576, 50, 16, 16 * 64 * 6400, None).0, 1);
         assert_eq!(plan(16, 4608, 1, 30000, 30000 * 64, Some(8)).0, 2);
-        // Tiny outputs (e.g. 64x64 P4/P5) skip automatic split-K, while explicit `want` still overrides.
+        // Tiny outputs (e.g. 64x64 P4/P5) skip automatic split-K on tensor-core `bk = 32`, while severely
+        // under-occupied long-K regular (`bk = 16`) convs still split K, and explicit `want` always overrides.
         assert_eq!(plan(32, 2304, 8, 1, 256 * 16, None).0, 1);
         assert_eq!(plan(32, 2304, 8, 1, 256 * 16, Some(4)).0, 4);
+        assert_eq!(plan(16, 288, 8, 1, 256 * 16, None).0, 1);
+        assert_eq!(plan(16, 1152, 8, 1, 128 * 16, None).0, 8);
         assert_eq!(plan(32, 576, 2, 2, 8_000, None).0, 2);
     }
 }

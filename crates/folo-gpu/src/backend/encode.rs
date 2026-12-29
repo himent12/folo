@@ -64,14 +64,42 @@ fn encode_gemm_f16_out_f32(
     else {
         return Ok(());
     };
-    if d.k > 0
-        && ctx.tensor_cores()
-        && coop::encode_gemm(ctx, d, crate::DType::F32, a, b, bias_buf, c, None).core()?
-    {
-        return Ok(());
+    if d.k > 0 {
+        let will_coop = ctx.tensor_cores();
+        if gemm::thin::try_encode_thin(ctx, d, crate::DType::F32, a, b, bias_buf, c, will_coop).core()? {
+            return Ok(());
+        }
+        if will_coop && coop::encode_gemm(ctx, d, crate::DType::F32, a, b, bias_buf, c, None).core()? {
+            return Ok(());
+        }
     }
     let cfg = gemm::pick_config(ctx, d);
     gemm::check_config(ctx, cfg).core()?;
+    let (splits, chunk) = gemm::split::plan(d, (cfg.bm, cfg.bn, cfg.bk), false);
+    if splits > 1 {
+        gemm::split::run_gemm_split(
+            ctx,
+            d,
+            crate::DType::F32,
+            (cfg.bm, cfg.bn, cfg.bk),
+            (splits, chunk),
+            (a, b, bias_buf, None, c),
+            |pg| {
+                let spec = gemm::matmul_spec(
+                    gemm::base_spec(pg, cfg),
+                    pg,
+                    (cfg.bm, cfg.bn, cfg.bk),
+                    gemm::vec_flags(pg),
+                    0,
+                )
+                .bool("SPLIT", true)
+                .bool("OUT_F32", true);
+                Ok(Some(ctx.kernel(&gemm::GEMM, spec)?))
+            },
+        )
+        .core()?;
+        return Ok(());
+    }
     let spec = gemm::matmul_spec(gemm::base_spec(d, cfg), d, (cfg.bm, cfg.bn, cfg.bk), gemm::vec_flags(d), 0)
         .bool("OUT_F32", true);
     let k = ctx.kernel(&gemm::GEMM, spec).core()?;
