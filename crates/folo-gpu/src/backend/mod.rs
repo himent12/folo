@@ -1,6 +1,7 @@
 //! folo-core's [`Backend`] on a [`GpuContext`]: tensors on `Device::Gpu(i)` live in pooled wgpu buffers.
 
 mod adaln_swiglu;
+mod bilinear_pts;
 mod conv_fused;
 mod convert;
 mod encode;
@@ -28,6 +29,7 @@ use folo_core::{
     CpuStorage, DType as CoreDType, Device, DeviceStorage, Error, Result, Shape, Storage, Tensor,
 };
 
+pub use self::bilinear_pts::try_bilinear_pts_sample;
 use self::convert::{Core, elem, strided_of};
 #[cfg(test)]
 pub(crate) use self::encode::conv_input;

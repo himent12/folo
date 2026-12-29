@@ -2,6 +2,7 @@
 
 mod amp_and_rope2d;
 mod amp_shadow_and_oom;
+mod bilinear_pts;
 mod common;
 mod conv_add;
 mod conv_cat_train;

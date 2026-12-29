@@ -117,3 +117,7 @@ harness = false
 [[bench]]
 name = "sparse_gather"
 harness = false
+
+[[bench]]
+name = "bilinear_pts"
+harness = false
