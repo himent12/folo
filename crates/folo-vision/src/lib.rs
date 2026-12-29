@@ -83,7 +83,9 @@ pub use eval::{
     SizeBucketReport, ThresholdCalibration, TinyClassReport, TinyEvalConfig, TinyEvalReport, TinyEvaluator,
 };
 pub use fusion::{LoadedRankTable, RankTable};
-pub use loss::{DistillConfig, ImageTargets, LossConfig, LossItems, LossOutput, detection_loss};
+pub use loss::{
+    DistillAnneal, DistillConfig, ImageTargets, LossConfig, LossItems, LossOutput, detection_loss,
+};
 pub use metrics::{EvalConfig, EvalReport, Evaluator, Truth};
 pub use model::v2::{FoloV2Config, FoloV2Model};
 pub use model::{Detector, DetectorOutput, FoloModel, HeadOutput, ModelConfig};

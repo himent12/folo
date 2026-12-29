@@ -143,6 +143,11 @@ fn legacy_versioned_defaults_and_round_trips() {
     }
     let json = serde_json::to_string(&cfg).unwrap();
     assert!(json.contains("backbone_lr_scale") && json.contains("freeze_backbone_epochs"));
+    assert!(!json.contains("backbone_layer_decay"));
+    assert_eq!(serde_json::from_str::<TrainConfig>(&json).unwrap().backbone_layer_decay, 1.0);
+    for bad in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+        assert!(TrainConfig { backbone_layer_decay: bad, ..cfg.clone() }.validate().is_err());
+    }
     let loaded = without_keys(&cfg, &["backbone_lr_scale", "freeze_backbone_epochs"]);
     assert_eq!((loaded.backbone_lr_scale, loaded.freeze_backbone_epochs), (1.0, 0));
     TrainConfig { backbone_lr_scale: 0.1, freeze_backbone_epochs: 5, ..cfg.clone() }.validate().unwrap();

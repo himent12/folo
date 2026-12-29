@@ -132,13 +132,21 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
 
     let long_run = project.join("v2-long");
     let fl = format!(
-        "--device cpu --model folo2-n --imgsz 64 --batch 4 --epochs {UNSTOPPED_EPOCHS} --workers 1 --close-mosaic 1 --name v2-long"
+        "--device cpu --model folo2-n --imgsz 64 --batch 4 --epochs {UNSTOPPED_EPOCHS} --workers 1 --close-mosaic 1 --set backbone_layer_decay=0.75 --name v2-long"
     );
     let stopped = train_until_stopped(&argv(&["--data", s(&data), "--project", s(&project)], &fl), &long_run);
     let finished = vu(&stopped.last().unwrap()["epochs_completed"]);
     assert!(finished >= 1);
     t.bad("train --resume @runs/v2-long/weights/last.folo --model folo-n");
     let last = long_run.join("weights/last.folo");
+    let groups = || {
+        let meta = read_folo_meta(&last);
+        let optim: serde_json::Value = serde_json::from_str(&meta["folo.optim"]).unwrap();
+        optim["groups"].clone()
+    };
+    let before = groups();
+    assert!(before.as_array().unwrap().iter().any(|g| g["name"] == "decay.backbone.4"));
     let a = argv(&["--resume", s(&last)], "--model folo2-n --json-events epoch");
     assert!(vu(&train_until_stopped(&a, &long_run).last().unwrap()["epochs_completed"]) > finished);
+    assert_eq!(groups(), before);
 }

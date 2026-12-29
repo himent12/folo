@@ -17,7 +17,9 @@ use super::distill_step::{
 use super::feed;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
-use crate::loss::{BoxLossKind, DistillConfig, LossConfig, targets_from_normalized_with_weights};
+use crate::loss::{
+    BoxLossKind, DistillAnneal, DistillConfig, LossConfig, targets_from_normalized_with_weights,
+};
 
 fn batch_targets(
     shape: [usize; 4],
@@ -28,26 +30,33 @@ fn batch_targets(
     targets_from_normalized_with_weights(rows, weights, n, height as u32, width as u32)
 }
 
+// The first closed epoch is the endpoint. With no closure, use the last observed epoch.
+fn distill_scale(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> f32 {
+    if closing > 0 && epoch >= epochs.saturating_sub(closing) {
+        return cfg.close_scale;
+    }
+    if cfg.anneal == DistillAnneal::None || cfg.close_scale == 1.0 || epoch == 0 {
+        return 1.0;
+    }
+    let end = epochs.saturating_sub(closing.max(1));
+    if epoch >= end {
+        return cfg.close_scale;
+    }
+    let t = f64::from(epoch) / f64::from(end);
+    let remaining = if cfg.anneal == DistillAnneal::Cosine {
+        0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+    } else {
+        1.0 - t
+    };
+    let floor = f64::from(cfg.close_scale);
+    (floor + (1.0 - floor) * remaining) as f32
+}
+
 // Derive the gains once per epoch from the original recipe. Checkpoints and resumed runs keep
 // the original gains, even when the last epochs use only supervised losses.
-fn epoch_distill_cfg(cfg: &DistillConfig, closed: bool) -> Option<DistillConfig> {
-    let scale = if closed { cfg.close_scale } else { 1.0 };
-    if scale == 0.0 {
-        return None;
-    }
-    let mut d = cfg.clone();
-    if scale != 1.0 {
-        // CrossKD multiplies these two gains by cross_kd_gain, so leave its multiplier alone.
-        d.cls_gain *= scale;
-        d.dfl_gain *= scale;
-        d.cwd_gain *= scale;
-        d.iou_gain *= scale;
-        d.vfm_gain *= scale;
-        d.vfm_p4_gain *= scale;
-        d.vfm_p3_gain *= scale;
-        d.vfm_rel_gain *= scale;
-    }
-    Some(d)
+fn epoch_distill_cfg(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> Option<DistillConfig> {
+    let scale = distill_scale(cfg, epoch, epochs, closing);
+    (scale != 0.0).then(|| cfg.scaled(scale))
 }
 
 struct RestoreGrad(Vec<(Tensor, bool)>);
@@ -96,7 +105,11 @@ impl Trainer {
         }
         let loss_cfg = self.epoch_loss_cfg(e);
         let o2o_cfg = loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
-        let epoch_distill = self.cfg.distill.as_ref().and_then(|d| epoch_distill_cfg(d, closed));
+        let epoch_distill = self
+            .cfg
+            .distill
+            .as_ref()
+            .and_then(|d| epoch_distill_cfg(d, e, self.cfg.epochs, self.mosaic_closing_epochs()));
         let distill = epoch_distill.as_ref();
         let with_teacher = self.teacher.is_some() && distill.is_some();
         let need_kd_asg = with_teacher && distill.is_some_and(DistillConfig::needs_assignment);
@@ -410,9 +423,13 @@ impl Trainer {
         };
         feed::batch_source(iter, self.device)
     }
-    pub(super) fn is_mosaic_closed(&self, e: u32) -> bool {
+    fn mosaic_closing_epochs(&self) -> u32 {
         let a = &self.cfg.augment;
-        a.mosaic > 0.0 && a.close_mosaic_epochs(self.cfg.epochs) > 0 && !a.mosaic_active(e, self.cfg.epochs)
+        if a.mosaic > 0.0 { a.close_mosaic_epochs(self.cfg.epochs) } else { 0 }
+    }
+    pub(super) fn is_mosaic_closed(&self, e: u32) -> bool {
+        let closing = self.mosaic_closing_epochs();
+        closing > 0 && e >= self.cfg.epochs - closing
     }
     fn epoch_loss_cfg(&self, e: u32) -> LossConfig {
         let mut c = self.loss_cfg;
@@ -427,7 +444,16 @@ impl Trainer {
     fn apply_schedule(&mut self, e: u32) {
         self.sched.apply(self.opt.as_mut());
         let (c, t) = (self.sched.contract(), self.sched.step());
-        if self.cfg.backbone_lr_scale != 1.0 && t < c.warmup_iters && c.warmup_bias_lr != 0.0 {
+        if self.cfg.backbone_layer_decay != 1.0 && t < c.warmup_iters && c.warmup_bias_lr != 0.0 {
+            // Scale the entire bias ramp, including its nonzero start. Use the restored base rates
+            // to avoid subtractive cancellation for early layers with very small multipliers.
+            let progress = t as f64 / c.warmup_iters as f64;
+            let lf = self.sched.lf(t);
+            for g in self.opt.groups_mut().iter_mut().filter(|g| g.name.starts_with("bias.backbone.")) {
+                let start = c.warmup_bias_lr * (g.base_lr / self.resolved.lr0);
+                g.lr = start + (g.base_lr * lf - start) * progress;
+            }
+        } else if self.cfg.backbone_lr_scale != 1.0 && t < c.warmup_iters && c.warmup_bias_lr != 0.0 {
             let shift = (1.0 - t as f64 / c.warmup_iters as f64)
                 * c.warmup_bias_lr
                 * (1.0 - self.cfg.backbone_lr_scale);

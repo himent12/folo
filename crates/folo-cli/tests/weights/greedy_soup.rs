@@ -87,6 +87,10 @@ fn weights_soup_greedy_describe_and_cli_constraints() {
         "greedy_min_delta",
         json!({"long": "--greedy-min-delta", "type": "number", "default": "0.0", "bounds": {"minimum": 0.0, "maximum": 1.0}, "requires": ["--greedy-data"]}),
     );
+    chk(
+        "top_k",
+        json!({"long": "--top-k", "requires": ["--greedy-data"], "conflicts_with": ["--greedy-min-delta"], "bounds": {"minimum": 1}}),
+    );
     chk("half", json!({"long": "--half", "type": "boolean", "requires": ["--greedy-data"]}));
     chk(
         "imgsz",
@@ -103,6 +107,10 @@ fn weights_soup_greedy_describe_and_cli_constraints() {
     for extra in [
         "--greedy-data ds --weights 0.5,0.5",
         "--greedy-min-delta 0.01",
+        "--top-k 1",
+        "--greedy-data ds --top-k 0",
+        "--greedy-data ds --top-k 3",
+        "--greedy-data ds --top-k 2 --greedy-min-delta 0",
         "--half",
         "--greedy-data ds --recalibrate-batches 4",
         "--greedy-data ds --seed 1",
@@ -116,6 +124,28 @@ fn weights_soup_greedy_describe_and_cli_constraints() {
     let ps = crate::common::s;
     let args = ["weights", "soup", ps(&a), ps(&b), "-o", ps(&o), "--greedy-data", "", "--json"];
     crate::common::folo_err(&args, 2, "usage");
+}
+
+#[test]
+fn weights_soup_top_k_averages_ranked_inputs_without_greedy_trials() {
+    let t = Cli::new("weights-top-k");
+    write_quadrant_yolo(&t.join("ds"));
+    save_quadrant_trio(&t, [1, 2, 3]);
+    for (k, indices) in [(1, vec![2]), (2, vec![2, 1]), (3, vec![2, 1, 0])] {
+        let lines = t.lines(&format!("weights soup @corrupted_c.folo @good_b.folo @good_a.folo -o @soup.folo --greedy-data @ds --top-k {k} --device cpu --workers 0 --imgsz 64"));
+        let report = &lines[0]["greedy"];
+        let (soup, prov) = soup_prov(&t.join("soup.folo"));
+        let bias = soup.tensor("head.cls.p5.out.bias").unwrap().to_vec::<f32>().unwrap();
+        let expected = if k == 3 { -2.0 / 3.0 } else { 4.0 };
+        assert!((bias[0] - expected).abs() < 1e-6);
+        for g in [report, &prov["greedy"]] {
+            assert_match(g, json!({"top_k": k, "selected_indices": indices, "trials": []}));
+            assert!(g.get("min_delta").is_none());
+        }
+        let weights = varr(&lines[0]["weights"]);
+        assert_eq!(weights.len(), k);
+        assert!(weights.iter().all(|w| (vf(w) - 1.0 / k as f64).abs() < 1e-6));
+    }
 }
 
 #[test]

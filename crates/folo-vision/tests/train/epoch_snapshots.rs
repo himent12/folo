@@ -23,6 +23,8 @@ fn tiny_v2_cfg(epochs: u32, keep_last_epochs: u32) -> TrainConfig {
         optimizer: OptimizerChoice::Musgd,
         lr0: 0.01,
         aux_head_gain: 0.3,
+        backbone_lr_scale: 0.1,
+        backbone_layer_decay: 0.75,
         ema: true,
         keep_last_epochs,
         seed: 17,
@@ -173,6 +175,11 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_matches_zero_baseline()
         ResumeOverrides::default(),
     )
     .unwrap();
+    assert_eq!(resumed.config().backbone_layer_decay, 0.75);
+    assert_eq!(tr_on.param_groups().len(), resumed.param_groups().len());
+    for (saved, loaded) in tr_on.param_groups().iter().zip(resumed.param_groups()) {
+        assert_eq!((&saved.name, saved.base_lr), (&loaded.name, loaded.base_lr));
+    }
     assert_eq!((resumed.config().keep_last_epochs, resumed.run().unwrap().epochs_completed), (2, 4));
     assert_eq!(epoch_snapshot_files(&weights_res), ["epoch_003.folo", "epoch_004.folo"]);
     for name in ["last.folo", "epoch_003.folo", "epoch_004.folo"] {

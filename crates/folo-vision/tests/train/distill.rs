@@ -332,6 +332,37 @@ fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
 }
 
 #[test]
+fn cosine_annealing_resumes_at_the_current_epoch_without_mosaic() {
+    let dir = TestDir::new("distill-cosine-resume");
+    let teacher = teacher_file(&dir, 2, 123);
+    let tiny = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
+    let mut cfg = crate::common::cpu_tiny_train_cfg(3);
+    cfg.augment.mosaic = 0.0;
+    cfg.backbone_layer_decay = 0.75;
+    cfg.distill = Some(DistillConfig {
+        anneal: folo_vision::DistillAnneal::Cosine,
+        close_scale: 0.0,
+        ..DistillConfig::new(&teacher)
+    });
+    let (full, resumed) = run_and_assert_resume_bit_exact(
+        cfg,
+        &tiny,
+        &dir.join("full"),
+        &dir.join("resumed"),
+        "cosine distillation",
+    );
+    for log in [full, resumed] {
+        let msgs = log_messages(&log);
+        assert_has_log(&msgs, &["epoch 2: distillation cls"]);
+        assert!(!msgs.iter().any(|l| l.starts_with("epoch 3: distillation")));
+    }
+    let file = ModelFile::open(dir.join("resumed/weights/last.folo")).unwrap();
+    let stored = &file.checkpoint().unwrap().train["distill"];
+    assert_eq!(stored["anneal"], "cosine");
+    assert_eq!(stored["cls_gain"], 0.5);
+}
+
+#[test]
 fn fractional_close_scale_matches_explicit_gains_for_the_same_updates() {
     let dir = TestDir::new("distill-fractional-close");
     let teacher = teacher_file(&dir, 2, 123);

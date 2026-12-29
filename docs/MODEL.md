@@ -42,7 +42,7 @@ Conventions used throughout:
 | **S-AEIoU** | `loss.box_loss = saeiou` (opt-in) | Scale-Normalized Algebraic Edge IoU: scale-normalized focal-IoU `(1 − u)(1 + β·u)` + shape-weighted per-edge inverse-sqrt penalty (`rpiou_beta = 0.5`, `rpiou_kappa = 2.0`, `rpiou_delta = 0.5`; zero `atan`/`exp`, sharing R-PIoU's exponent-split DFL Jacobian on GPU backward) | §7.2 |
 | **Inner-CIoU / WIoU v3** | `loss.box_loss = inner_ciou \| wiou_v3` (opt-in) | auxiliary-box Inner-CIoU (`inner_ratio = 0.7`) or dynamic non-monotonic Wise-IoU v3 (`wiou_alpha = 1.9`, `wiou_delta = 3.0`, `wiou_momentum = 0.01`, EMAs in `folo.wiou_iou_mean` and `folo.wiou_iou_mean_o2o`) | §7.2 |
 | **VFL / QFL** | `loss.cls_loss = vfl \| qfl` (opt-in; default `bce`) | Varifocal Loss (`vfl_alpha = 0.75`, `vfl_gamma = 2.0`) or Quality Focal Loss (`qfl_beta = 2.0`); fused on CPU and GPU | §7.4 |
-| **Backbone LR / freeze** | `backbone_lr_scale` (`1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
+| **Backbone LR / freeze** | `backbone_lr_scale` and `backbone_layer_decay` (both `1.0`), `freeze_backbone_epochs` (`0`) | differential LR multiplier on `<group>.backbone` groups and initial backbone weight/BN freezing for transfer fine-tuning | §8.1 |
 | **OT-DFL** | `loss.dfl_ot_weight = 0.25` (default in `for_arch`; legacy `0.0`) | exact `O(R)` log-space 1-D optimal-transport cumulative tail barrier added to DFL (active when `reg_max > 2`) | §7.4, §11.5 |
 | **CRPS-DFL** | `loss.dfl_crps_weight > 0` (opt-in; default `0.0`) | closed-form `O(R)` 1-D excess CRPS / squared Energy Distance over dual-ended CDF masses `F_k` and `S_k` (`reg_max >= 2`, tails never cancel) | §7.4 |
 | **Distillation (CWD / CrossKD / VFM / multi-teacher)** | `distill.teacher` (single or comma-separated), `teacher_weights`, `cwd_gain`, `cross_kd_gain`, `bckd_gamma`, `background_cls_scale`, `gt_verify`, `vfm_dir`, `vfm_gain`, `vfm_p4_gain`, `vfm_p3_gain`, `vfm_rel_gain`, `iou_gain` | frozen single-teacher or equal/weighted multi-teacher F32 logit KD, Channel-Wise neck feature KD (`cwd_gain`), Box + Cls CrossKD (`cross_kd_gain`), teacher IoU-head KD (`iou_gain`), and P3/P4/P5 VFM cosine KD with training-only projections and raw P5 patch affinity KD | §8.9 |
@@ -957,6 +957,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `loss.pseudo_weight_gamma` | 0.0 | opt-in exponent `γ ∈ [0, 10]` for soft-weighted pseudo-label training (`w_g = score_g^γ` scaling TAL `target_scores` on CPU and GPU, §7.3; `0` disables with zero overhead and is omitted on serialization) |
 | `loss.pseudo_ignore_below` | 0.0 | opt-in confidence threshold `τ ∈ [0, 1)` below which soft-scored pseudo-boxes (`score < τ`) mask covered non-positive anchors out of classification loss and gradient instead of acting as positives or background negatives (§7.3; `0` disables with zero overhead and is omitted on serialization) |
 | `backbone_lr_scale` | 1.0 | opt-in differential LR multiplier (`> 0`) on `backbone.*` parameters (splits any optimizer group containing `backbone.*` parameters into `<group>.backbone` — leaving head-only `.cls` groups intact — and scales `bias.backbone`'s warmup start; default `1.0` keeps standard groups unchanged) |
+| `backbone_layer_decay` | 1.0 | multiplier per stage toward the input, in `(0, 1]`. The default preserves existing groups and is omitted from JSON. |
 | `freeze_backbone_epochs` | 0 | opt-in count of initial epochs (`0..freeze_backbone_epochs`) during which `backbone.*` parameters have `requires_grad = false` and backbone BatchNorms stay in eval mode (EMA BatchNorm recalibration also keeps `backbone.*` frozen in eval mode during these epochs) |
 | `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck`, `v2_wide_p5`, `v2_spatial_pe`, `v2_area_attn`, `v2_fdr_cls_ctx`, `v2_fdr_edge_sample` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`; `v2_fdr_edge_sample = true` requires `fdr_loops > 0`) |
 | `v2_fdr_loops` | none | `folo2-*` only: optional `usize` (`0..=8`) override for `FoloV2Config.fdr_loops` (§11.1, §11.4; rejected on `folo-*`) |
@@ -975,14 +976,37 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `keep_last_epochs` | 0 | opt-in rolling retention count in `0..=100` (`0` disables, omitted from serialized config); when `> 0`, writes unfused `weights/epoch_NNN.folo` snapshots (`folo.kind = "weights"`, `folo.fused = "false"`, 1-based `folo.epoch`, epoch `folo.metrics`, live + optional `ema.*` weights, excluding `ema.__*` / `optim.*` / `sched.*` / `distill_adapter.*` / `aux_head.*`) off the training thread from the already-downloaded host checkpoint tensors and prunes older `epoch_<digits>.folo` snapshots for SWA model soups (§8.7) |
 | `repeat_factor_t` | 0.0 | opt-in class-balanced Repeat-Factor Sampling threshold `t ∈ [0.0, 1.0]` (Gupta et al. 2019; `0` disables with zero overhead and is omitted from serialized config); oversamples images containing rare classes (`r_c = max(1, sqrt(t / f_c))`, `r_i = max_{c ∈ i} r_c`) inside the training `DataLoader` with a constant per-epoch sample count so `batches_per_epoch`, LR schedules, and `--resume` stay exact (docs/DATA.md) |
 
+**Layer-wise learning rates.** For example, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8`
+trains the final backbone stage at half the base LR and the stem at `0.5 · 0.8⁴ = 0.2048` times that LR.
+For a parameter at depth `d` and final depth `D`, the multiplier is
+`backbone_lr_scale · backbone_layer_decay^(D − d)`. It also scales the bias warmup start.
+
+| Depth | FOLO v1 and v2 backbone modules |
+|---|---|
+| 0 | `stem`, `down2`, `stage2` |
+| 1 | `down3`, `stage3` |
+| 2 | `down4`, `stage4`, `area_attn` |
+| 3 | `down5`, `stage5`, `sppf` |
+| 4 | `psa`, `hyper`, `aifi*` |
+
+For ViT parameter names under `backbone.` or `backbone.vit.`, patch and position embeddings and register/class
+tokens have depth 0. Top-level `block<N>` (FOLO's `ModuleList` naming) and `blocks.<N>` both have depth
+`N + 1`. The final `norm` and `sta_*` have depth `B + 1`, where `B` is one plus the largest top-level
+block index across all groups. For 12 blocks the decay exponents are 13 for embeddings and tokens,
+12 for `block0`, 1 for `block11` and 0 for the final norm and adapters. Nested CNN names such as
+`backbone.psa.block0` retain their stage depth. Unrecognized backbone parameters keep the flat multiplier.
+
 When `--weights` matches the target detector's family and scale, the trainer inherits the source BatchNorm
 epsilon (`bn_eps`), even if the class count changes. This keeps the same denominator `√(running_var + ε)`
 when folding transferred layers for evaluation. BatchNorm momentum keeps its training default of `0.03`.
 
 ### 8.2 Optimizer and parameter groups
-Three base groups, assigned by tensor name (when `backbone_lr_scale != 1.0`, each group that contains `backbone.*`
-parameters is split to emit a matching `<group>.backbone` group at `base_lr · backbone_lr_scale`, leaving head-only
-groups intact):
+SGD, AdamW and MuSGD first assign three base groups by tensor name. A flat `backbone_lr_scale != 1.0`
+splits out `<group>.backbone`. With `backbone_layer_decay < 1.0`, the trainer instead splits out
+`<group>.backbone.<D − d>` in increasing exponent order. Each group keeps its decay and depthwise rules.
+Head-only groups, including MuSGD's class boost, stay intact. Checkpoints store the group rates in `folo.optim`
+and the recipe in `folo.train` so resume can restore the same grouping and schedule.
+
 - `decay`: every conv weight (`*.conv.weight` and the head `Conv2d` `*.out.weight`), weight decay `wd`.
 - `bn`: BatchNorm weights (`*.bn.weight`), weight decay 0.
 - `bias`: BatchNorm biases (`*.bn.bias`) and head `Conv2d` biases (`*.out.bias`), weight decay 0.
@@ -1395,6 +1419,8 @@ midway gives the same schedule. BatchNorm, learning rate and distillation still 
   prunes older `epoch_<digits>.folo` files to retain the `keep_last_epochs` most recent snapshots (continuing
   seamlessly across `--resume`). Each snapshot passes `FoloFile::open`, `folo weights soup --recalibrate-data`, and
   validation-guided Greedy Model Soup (`folo weights soup --greedy-data`, Wortsman et al. ICML 2022) directly.
+  Add `--top-k K` to `--greedy-data DIR` to average the K highest-scoring snapshots with equal weights.
+  This ranks the supplied snapshots on the same split, independently of the training optimizer groups.
 - v1 reports training losses only (API `Epoch.train_loss`). Validation loss is not computed.
 
 ### 8.8 Mixed precision (`amp`)
@@ -1446,7 +1472,8 @@ have no effect on the inference architecture, exported weights format or HTTP AP
 | `cross_kd_gain` | 0.0 | opt-in Box + Cls CrossKD loss weight for any `folo2-*` teacher with a `folo-*` (v1) or `folo2-*` (v2) student (`0` to `1e6`); uses the zero-adapter fast path when intermediate head widths `(c_box, c_cls)` match (e.g. `folo2-s → folo2-n`), and automatically attaches training-only `1×1` Conv2d adapters (`distill_adapter.cross_{box,cls}.{p3,p4,p5}`) across mismatched widths or families (e.g. `folo2-x → folo-n` compact or `folo2-l → folo2-n`) before running the frozen teacher head tail |
 | `cwd_gain` | 0.0 | opt-in Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain (`0` to `1e6`) on `[P3, P4, P5]` pre-head neck features via training-only `1×1` Conv2d adapters (`distill_adapter.cwd.{p3,p4,p5}`) |
 | `cwd_temperature` | 4.0 | spatial softmax temperature `T_cwd ∈ [0.05, 100]` for `cwd_loss` (omitted from serde JSON at the default `4.0`) |
-| `close_scale` | 1.0 | fraction of the distillation loss to retain when mosaic closes, from 0 to 1 inclusive |
+| `close_scale` | 1.0 | final fraction of the distillation loss to retain, from 0 to 1 inclusive |
+| `anneal` | `none` | `none`, `linear` or `cosine`. The default step schedule is omitted from JSON. |
 | `vfm_dir` | none | optional `.fvfm` v1 precomputed VFM feature-bank directory, or comma-separated list of directories with identical `(grid_h, grid_w, channels)` (docs/DATA.md, `VfmStore`; required when any VFM gain is positive) |
 | `vfm_gain` | 0.0 | opt-in P5 (`stride 32`) dense VFM cosine distillation gain (`0` to `1e6`; `folo train --vfm-dir` defaults it to `1.0` unless overridden by `--set distill.vfm_gain=...`) |
 | `vfm_p4_gain` | 0.0 | opt-in P4 (`stride 16`) dense VFM cosine distillation gain (`0` to `1e6`, omitted from serde JSON at `0.0`); supervises student P4 (`[B, C_P4, H/16, W/16]`) from the exact same `.fvfm` bank alongside `vfm_gain` or standalone (`vfm_gain = 0`) |
@@ -1454,16 +1481,24 @@ have no effect on the inference architecture, exported weights format or HTTP AP
 | `vfm_rel_gain` | 0.0 | P5 patch affinity gain, 0 to 1e6. Compares raw student patches without an adapter, even if P5 cosine is enabled. Omitted from JSON at zero. |
 | `iou_gain` | 0.0 | opt-in teacher localization-quality IoU-head distillation gain (`0` to `1e6`, omitted from serde JSON at `0.0`); requires a `folo2-*` student with `v2_iou_head = true` and at least one teacher with `iou_head = true` (zero extra inference parameters or latency) |
 
-**Distillation after mosaic closes.** Set `distill.close_scale` to reduce the pull of the teacher during the last
+**Distillation schedule.** Set `distill.close_scale` to reduce the pull of the teacher during the last
 epochs. For example, `0.25` retains one quarter of the configured classification, DFL, CWD, IoU, VFM cosine and patch affinity
 gains. CrossKD already multiplies the classification and DFL gains, so it receives the scale once. The supervised
 detection loss, auxiliary head, teacher mixture and temperatures stay unchanged.
 
-The same closing window as `bn_freeze_close_mosaic` applies. If mosaic is off from the start or the closing
-window has zero epochs, the original gains apply throughout. At zero scale the trainer skips the teacher and
-distillation adapter forward passes and the VFM target upload during that window. The loader can still prepare
-VFM data. Checkpoints store the original gains and the scale, so a resumed run derives the gains from its
-current epoch. The teacher files and configured feature banks must still be available at setup and resume.
+Let `E` be the number of epochs, `e` the zero-based epoch, `s = distill.close_scale` and `c` the effective
+closing window from §8.6 (zero when mosaic is disabled). With `anneal = "none"`, the multiplier is 1 until
+`e = E − c`, then `s` for the remaining epochs. Without a closing window it stays at 1.
+
+For smooth schedules set `T = E − c` if `c > 0`, otherwise `T = E − 1` (the last epoch). For
+`t = min(e / T, 1)`, the multiplier is `s + (1 − s) · (1 − t)` for `linear` and
+`s + (1 − s) · (1 + cos(πt)) / 2` for `cosine`. Both start at full strength and hold `s` from the first
+closed epoch onward. A single epoch with no closure keeps full strength. A legacy checkpoint with every
+epoch closed uses `s` from epoch zero.
+
+At zero scale the trainer skips the teacher and distillation adapter forwards and VFM target upload.
+The loader can still prepare VFM data. Checkpoints store the original gains and schedule, so a resumed run
+derives the gains from its current epoch. The teacher files and feature banks must remain available.
 
 **Teacher (and multi-teacher ensembles).** Loaded once when the trainer is built (a new run and a resume alike; a missing
 file fails the run with an error naming `distill.teacher`; a resume may also turn distillation on or change it,

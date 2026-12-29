@@ -494,7 +494,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   docs/MODEL.md §8.9) is `400 invalid_config`, for a new run and a resume alike: distillation is a setting of
   `folo train --teacher` or `--vfm-dir`. Resuming a checkpoint preserves its recorded distillation settings.
   `GET /api/runs/{id}/cli` includes the teacher and feature bank flags that apply and the non-default
-  `--set distill.*` values, including `distill.close_scale` for detector teachers, feature banks or both.
+  `--set distill.*` values, including `distill.close_scale` and `distill.anneal` (`cosine` or `linear`) for
+  detector teachers, feature banks or both. The default `none` schedule is omitted.
   **GPU VRAM-budget auto-batch** (feature `train_auto_batch`, local runs only): `POST /api/runs` accepts
   `"batch": "auto"` (equivalent to `"auto_batch": true` with the default batch upper bound) or `"auto_batch": true`
   with an optional `"auto_batch_target"` fraction in `0.25..=0.95` (default `0.80`). `auto_batch_target` without

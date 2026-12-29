@@ -241,7 +241,11 @@ A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity an
     and Box + Cls CrossKD (`distill/cross_kd.rs`, `distill.cross_kd_gain`, `folo2-*` teacher with `folo-*` or `folo2-*`
     student) using the zero-adapter fast path when intermediate `(c_box, c_cls)` widths match or training-only `1×1`
     `DistillAdapters` (`distill/adapters.rs`, persisted under `distill_adapter.*` in checkpoints only) across mismatched
-    widths or families.
+    widths or families. In `train/epoch/mod.rs`, `distill.anneal` controls how detector and feature-bank gains
+    reach `distill.close_scale`. The default `none` applies a step at mosaic closure. `linear` and `cosine`
+    decay from epoch zero to the first closed epoch, or to the last epoch if mosaic never closes.
+    Each epoch calls `DistillConfig::scaled` for active distillation, including P3, P4 and P5 cosine gains
+    and the P5 patch affinity gain. Resume derives them from the original recipe and current epoch (MODEL.md §8.9).
 
 ## Box ops, NMS and metrics
 They work on plain slices so they are reusable everywhere: IoU / GIoU / DIoU / CIoU (`boxes::iou` computes enclosing
@@ -343,6 +347,9 @@ Resuming requires the saved group size. Using the model as starting weights perm
   `bn_freeze_close_mosaic = true` so EMA stats stay aligned with frozen affine transforms, and keeping `backbone.*`
   frozen in eval mode while `epoch < freeze_backbone_epochs`; also reused by `folo weights soup --recalibrate-data` and
   validation-guided Greedy Model Soup `folo weights soup --greedy-data` alongside `val::validate_detector`).
+  With `--greedy-data DIR --top-k K`, the command ranks candidates by validation mAP50-95 and averages
+  exactly the best K with equal weights. Ties follow input order. The average can score below the best
+  individual checkpoint because this mode skips greedy acceptance trials.
 - **Floor Conv+BN Gauge Normalization (`train/gauge.rs`):** opt-in (`TrainConfig.gauge_norm`), applied once at setup
   when a new run starts from transferred weights (skipped on checkpoint resume) via `apply_floor_gauge_norm`. For every
   unfused, bias-free `F32` `ConvBnAct` layer and every unfused `F32` FOLO v2 `WsQARepConv3x3` block (using each output
@@ -351,10 +358,13 @@ Resuming requires the saved group size. Using the model as starting weights perm
   `gamma_id[c]`) and `running_mean` by `α_c = clamp(√2 / ‖W_c‖₂, 1.0, 4.0)` and sets `running_var` to
   `α_c² · (v_c + ε) − ε` without altering `γ` or `β`, preserving eval-mode forward outputs and fused weights while
   undoing coupled weight-decay filter shrinkage (batched via `folo_gpu::download_many` on GPU).
-- **Differential backbone LR & backbone freeze (`train/optim.rs`, `train/epoch.rs`):** opt-in
-  `TrainConfig.backbone_lr_scale` (default `1.0`, must be finite and `> 0`) splits `backbone.*` parameters into
-  `<group>.backbone` groups at `base_lr * backbone_lr_scale` (also scaling `bias.backbone`'s warmup start from
-  `warmup_bias_lr`); `TrainConfig.freeze_backbone_epochs` (default `0`) sets `model.backbone` to eval mode and disables
+- **Backbone learning rates and freezing** (`train/optim.rs`, `train/backbone_lr.rs`, `train/epoch/mod.rs`).
+  A nondefault `backbone_lr_scale` (finite and positive) splits out `<group>.backbone` at a flat multiplier.
+  With `backbone_layer_decay` below 1, the trainer creates `<group>.backbone.<distance>` groups and applies
+  `backbone_lr_scale * backbone_layer_decay^distance` to the base LR and bias warmup start. Distance counts
+  CNN stages or ViT blocks back from the final depth (MODEL.md §8.1). Both settings default to 1 and
+  `backbone_layer_decay` must be in `(0, 1]`. The optimizer checkpoint stores each group's scaled base LR.
+  `TrainConfig.freeze_backbone_epochs` (default `0`) sets `model.backbone` to eval mode and disables
   `requires_grad` on backbone parameters for epochs `0..freeze_backbone_epochs` (restored via RAII `RestoreGrad` on
   epoch exit; EMA BatchNorm recalibration also keeps `backbone.*` frozen in eval mode during those epochs).
 - **Non-finite batches:** batches with a non-finite loss or BatchNorm statistic are skipped and their running

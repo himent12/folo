@@ -43,6 +43,25 @@ fn is_unscaled(v: &f32) -> bool {
     *v == 1.0
 }
 
+/// Schedule for reducing the distillation gains to [`DistillConfig::close_scale`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DistillAnneal {
+    /// Keep full gains until the first closed-mosaic epoch.
+    #[default]
+    None,
+    /// Follow a half cosine from epoch zero to mosaic closure or the final epoch.
+    Cosine,
+    /// Interpolate linearly over the same interval.
+    Linear,
+}
+
+impl DistillAnneal {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
 /// `TrainConfig.distill` (docs/MODEL.md §8.9): teacher path/name and distillation loss settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -106,6 +125,9 @@ pub struct DistillConfig {
     /// The default keeps all terms unchanged. Zero skips the teacher and adapter forwards.
     #[serde(skip_serializing_if = "is_unscaled")]
     pub close_scale: f32,
+    /// How to approach [`Self::close_scale`] (default is a step at mosaic closure).
+    #[serde(skip_serializing_if = "DistillAnneal::is_none")]
+    pub anneal: DistillAnneal,
 }
 
 impl Default for DistillConfig {
@@ -129,6 +151,7 @@ impl Default for DistillConfig {
             vfm_rel_gain: 0.0,
             iou_gain: 0.0,
             close_scale: 1.0,
+            anneal: DistillAnneal::None,
         }
     }
 }
@@ -139,6 +162,23 @@ pub const MAX_GAIN: f32 = 1e6;
 pub const TEMPERATURE: std::ops::RangeInclusive<f32> = 0.05..=100.0;
 
 impl DistillConfig {
+    /// Scale every teacher loss once, keeping the checkpoint recipe unchanged.
+    pub(crate) fn scaled(&self, factor: f32) -> Self {
+        let mut d = self.clone();
+        if factor != 1.0 {
+            // CrossKD already multiplies the scaled class and DFL gains by cross_kd_gain.
+            d.cls_gain *= factor;
+            d.dfl_gain *= factor;
+            d.cwd_gain *= factor;
+            d.iou_gain *= factor;
+            d.vfm_gain *= factor;
+            d.vfm_p4_gain *= factor;
+            d.vfm_p3_gain *= factor;
+            d.vfm_rel_gain *= factor;
+        }
+        d
+    }
+
     /// Default distillation settings for `teacher`.
     pub fn new(teacher: impl Into<String>) -> Self {
         Self { teacher: teacher.into(), ..Self::default() }

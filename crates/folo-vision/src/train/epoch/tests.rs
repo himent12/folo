@@ -21,7 +21,7 @@ use crate::test_util::test_gpu_context;
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 #[test]
-fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
+fn distill_scaled_preserves_the_recipe_and_scales_each_teacher_term_once() {
     let mut d = DistillConfig {
         teacher: "first.folo,second.folo".into(),
         teacher_weights: Some(vec![1.0, 3.0]),
@@ -38,9 +38,9 @@ fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
         ..DistillConfig::new_vfm_dual("features", 1.0, 0.5)
     };
     let old = serde_json::to_value(&d).unwrap();
-    assert!(old.get("close_scale").is_none());
+    assert!(old.get("close_scale").is_none() && old.get("anneal").is_none());
     assert_eq!(serde_json::from_value::<DistillConfig>(old).unwrap(), d);
-    assert_eq!(super::epoch_distill_cfg(&d, true), Some(d.clone()));
+    assert_eq!(super::epoch_distill_cfg(&d, 1, 2, 1), Some(d.clone()));
     d.close_scale = 0.25;
     let reduced = DistillConfig {
         cls_gain: 0.5,
@@ -53,14 +53,22 @@ fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
         vfm_rel_gain: 0.5,
         ..d.clone()
     };
-    assert_eq!(super::epoch_distill_cfg(&d, false), Some(d.clone()));
+    assert_eq!(d.scaled(0.25), reduced);
+    assert_eq!(super::epoch_distill_cfg(&d, 0, 2, 1), Some(d.clone()));
     for _ in 0..2 {
-        assert_eq!(super::epoch_distill_cfg(&d, true).as_ref(), Some(&reduced));
+        assert_eq!(super::epoch_distill_cfg(&d, 1, 2, 1).as_ref(), Some(&reduced));
+    }
+    for anneal in [crate::DistillAnneal::Linear, crate::DistillAnneal::Cosine] {
+        let recipe = DistillConfig { anneal, close_scale: 0.0, ..d.clone() };
+        let mid = super::epoch_distill_cfg(&recipe, 1, 3, 1).unwrap();
+        assert_eq!((mid.vfm_p3_gain, mid.vfm_rel_gain), (0.125, 1.0));
+        assert_eq!(mid.cross_kd_gain, recipe.cross_kd_gain);
+        assert!(super::epoch_distill_cfg(&recipe, 2, 3, 1).is_none());
     }
     let mut bank = DistillConfig::new_vfm("features", 0.5);
     bank.close_scale = 0.0;
-    assert!(super::epoch_distill_cfg(&bank, true).is_none());
-    assert_eq!(super::epoch_distill_cfg(&bank, false), Some(bank));
+    assert!(super::epoch_distill_cfg(&bank, 1, 2, 1).is_none());
+    assert_eq!(super::epoch_distill_cfg(&bank, 0, 2, 1), Some(bank));
     for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
         d.close_scale = invalid;
         assert!(d.validate().unwrap_err().contains("distill.close_scale"));
@@ -73,6 +81,36 @@ fn epoch_targets_use_nchw_canvas_and_keep_scores() {
         super::batch_targets([1, 3, 64, 96], &[[0., 1., 0.5, 0.5, 0.5, 0.5]], Some(&[0.2])).unwrap();
     assert_eq!(targets[0].boxes, [Xyxy::new(24., 16., 72., 48.)]);
     assert_eq!(targets[0].weights.as_deref(), Some(&[0.2][..]));
+}
+
+#[test]
+fn annealing_reaches_the_floor_at_closure_or_the_last_epoch() {
+    use crate::DistillAnneal::{Cosine, Linear, None};
+    for close_scale in [0.0, 0.25] {
+        for (anneal, quarter) in [(Linear, 0.75), (Cosine, 0.8535534)] {
+            let d = DistillConfig { close_scale, anneal, ..DistillConfig::new("teacher") };
+            for (epochs, closing) in [(6, 2), (5, 0)] {
+                let scales = [1.0, quarter, 0.5, 1.0 - quarter, 0.0, 0.0];
+                for e in 0..epochs {
+                    let scale = super::distill_scale(&d, e, epochs, closing);
+                    let want = close_scale + (1.0 - close_scale) * scales[e as usize];
+                    assert!((scale - want).abs() < 1e-6, "{anneal:?} epoch {e}");
+                    let kd = super::epoch_distill_cfg(&d, e, epochs, closing);
+                    assert_eq!(kd.map(|x| x.cls_gain), (scale != 0.0).then_some(d.cls_gain * scale));
+                }
+            }
+            assert_eq!(super::distill_scale(&d, 0, 1, 0), 1.0);
+            assert_eq!(super::distill_scale(&d, 0, 1, 1), close_scale);
+            assert_eq!(super::distill_scale(&d, 0, 1, u32::MAX), close_scale);
+            assert_eq!(super::distill_scale(&d, u32::MAX, 0, 0), close_scale);
+            assert_eq!(super::distill_scale(&d, 1, 2, 0), close_scale);
+            assert_eq!(super::distill_scale(&d, 1, 2, 1), close_scale);
+            let flat = DistillConfig { anneal: None, ..d };
+            assert_eq!(super::distill_scale(&flat, 3, 6, 2), 1.0);
+            assert_eq!(super::distill_scale(&flat, 4, 6, 2), close_scale);
+            assert_eq!(super::distill_scale(&flat, 5, 6, 0), 1.0);
+        }
+    }
 }
 
 fn wait_count(ctx: &folo_gpu::GpuContext) -> u64 {
@@ -374,7 +412,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         if closed {
             d.background_cls_scale = 0.25;
         }
-        let scheduled = super::epoch_distill_cfg(d, closed).unwrap();
+        let scheduled = super::epoch_distill_cfg(d, u32::from(closed), 2, 1).unwrap();
         // Independent reference for the closed-window losses and every parameter gradient.
         // The CrossKD multiplier stays at 0.7 because it uses the reduced class and DFL gains.
         let mut explicit = d.clone();
