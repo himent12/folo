@@ -69,6 +69,9 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
     if cfg.aifi_layers > 0 {
         m.insert("folo.v2.aifi_layers".into(), cfg.aifi_layers.to_string());
     }
+    if let Some(vit) = &cfg.vit_backbone {
+        m.insert("folo.v2.vit_backbone".into(), vit.clone());
+    }
 }
 
 impl Graph {
@@ -237,7 +240,10 @@ impl Graph {
     }
 
     pub(super) fn body_v2(&mut self, m: &FoloV2Model, x: &str, project_neck: bool) -> Result<[String; 3]> {
-        let (b, n) = (&m.backbone, &m.neck);
+        let b = m.backbone.as_cnn().ok_or_else(|| {
+            Error::Unsupported("ONNX export is not yet supported for FOLO v2 ViT backbones".into())
+        })?;
+        let n = &m.neck;
         let y = self.stem_v2("backbone.stem", &b.stem, x)?;
         let y = self.conv("backbone.down2", &b.down2, &y)?;
         let p2 = match &b.stage2 {

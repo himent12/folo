@@ -416,6 +416,7 @@ pub fn with_recorded_v2_recipe(
         opt "v2_wide_p5" => r.v2_wide_p5, d.v2_wide_p5; opt "v2_spatial_pe" => r.v2_spatial_pe, d.v2_spatial_pe;
         opt "v2_area_attn" => r.v2_area_attn, d.v2_area_attn; opt "v2_aifi_layers" => r.v2_aifi_layers, d.v2_aifi_layers;
         opt "v2_fdr_cls_ctx" => r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx;
+        opt "v2_vit_backbone" => &r.v2_vit_backbone, &d.v2_vit_backbone;
     );
     cmd.cli = shell_join(&cmd.argv);
     cmd

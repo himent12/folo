@@ -87,7 +87,10 @@ fn hyper_context<E: Exec>(
 /// Backbone and SPD-PAN neck of `model` (`FoloV2Model`) on `x` (`[B, in_channels, H, W]`, `f32`, already
 /// checked) through `e`: the head's three `f32` inputs `[P3_head, P4_head, out5]`.
 pub fn features_v2<E: Exec>(model: &FoloV2Model, e: &mut E, x: &Tensor) -> Result<[Tensor; 3]> {
-    let (bb, nk) = (&model.backbone, &model.neck);
+    let bb = model.backbone.as_cnn().ok_or_else(|| {
+        folo_nn::Error::Invalid("CPU int8 quantization is not supported for ViT backbones".into())
+    })?;
+    let nk = &model.neck;
     let mut nb = NameBuf::new();
 
     let down = |e: &mut E, name, conv, inp: &E::A, next_f32| run_conv(e, name, conv, &[inp], None, next_f32);

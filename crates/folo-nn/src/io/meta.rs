@@ -167,6 +167,9 @@ pub const FOLO2_SPEC_LEGACY: u32 = 2;
 /// Current compact FOLO v2 architecture spec (`folo2`, docs/MODEL.md §11).
 pub const FOLO2_SPEC: u32 = 3;
 
+/// Supported opt-in ViT + Spatial Tuning Adapter (STA) hybrid backbones for FOLO v2 (`folo.config.vit_backbone`).
+pub const VALID_VIT_BACKBONES: [&str; 3] = ["dinov2_s", "dinov2_s_reg4", "vit_t"];
+
 /// `(depth, width, max_channels)` of a v2 scale for `spec` (`2` legacy or `3` compact) and `wide_p5`.
 ///
 /// `wide_p5 = true` is valid only on `spec = 3` and reallocates P5 capacity (`"n": 1024`, `"s": 1024`,
@@ -285,6 +288,10 @@ pub struct ModelConfig {
     /// FOLO v2 only: inject `ClsBranchV2` feature context into `LoopedFdrHead` (`None` or `Some(false)` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fdr_cls_ctx: Option<bool>,
+    /// FOLO v2 only (spec 3): opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone
+    /// (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vit_backbone: Option<String>,
 }
 
 impl ModelConfig {
@@ -319,6 +326,7 @@ impl ModelConfig {
             area_attn: None,
             aifi_layers: None,
             fdr_cls_ctx: None,
+            vit_backbone: None,
         };
         c.validate()?;
         Ok(c)
@@ -390,8 +398,9 @@ impl ModelConfig {
                 check!(
                     v2_flags.iter().all(Option::is_none)
                         && self.fdr_loops.is_none()
-                        && self.aifi_layers.is_none(),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx) are not valid for family `folo`"
+                        && self.aifi_layers.is_none()
+                        && self.vit_backbone.is_none(),
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, vit_backbone) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
@@ -412,6 +421,24 @@ impl ModelConfig {
                     !(self.spec == FOLO2_SPEC_LEGACY && wide),
                     "wide_p5 is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
                 );
+                if let Some(vit) = &self.vit_backbone {
+                    check!(
+                        VALID_VIT_BACKBONES.contains(&vit.as_str()),
+                        "unknown vit_backbone `{vit}` (expected {})",
+                        VALID_VIT_BACKBONES.join(", ")
+                    );
+                    check!(
+                        self.spec == FOLO2_SPEC,
+                        "vit_backbone is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
+                    );
+                    check!(
+                        !wide
+                            && !self.spatial_pe.unwrap_or(false)
+                            && !self.area_attn.unwrap_or(false)
+                            && self.aifi_layers.unwrap_or(0) == 0,
+                        "vit_backbone cannot be combined with CNN backbone extensions (wide_p5, spatial_pe, area_attn, aifi_layers)"
+                    );
+                }
                 if self.spec == FOLO2_SPEC_LEGACY && wide {
                     None
                 } else {
@@ -633,6 +660,7 @@ mod tests {
             "area_attn",
             "aifi_layers",
             "fdr_cls_ctx",
+            "vit_backbone",
         ] {
             assert!(!s.contains(k), "v1 json must omit `{k}`");
         }
@@ -650,6 +678,7 @@ mod tests {
             ModelConfig { area_attn: Some(true), ..c.clone() },
             ModelConfig { aifi_layers: Some(1), ..c.clone() },
             ModelConfig { fdr_cls_ctx: Some(true), ..c.clone() },
+            ModelConfig { vit_backbone: Some("dinov2_s".into()), ..c.clone() },
         ] {
             assert!(bad_v1.validate().is_err());
         }
@@ -695,8 +724,28 @@ mod tests {
             assert!(ModelConfig { spec, ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err());
         }
         let v2_default_json = serde_json::to_string(&ModelConfig::new_v2("n", 80).unwrap()).unwrap();
-        for k in ["wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx"] {
+        for k in ["wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx", "vit_backbone"] {
             assert!(!v2_default_json.contains(k), "default v2 json must omit `{k}`");
+        }
+        for vit in VALID_VIT_BACKBONES {
+            let v2_vit =
+                ModelConfig { vit_backbone: Some(vit.into()), ..ModelConfig::new_v2("l", 80).unwrap() };
+            v2_vit.validate().unwrap();
+            assert!(rt(&v2_vit).contains(vit));
+        }
+        for bad_vit in [
+            ModelConfig { vit_backbone: Some("vit_huge".into()), ..ModelConfig::new_v2("l", 4).unwrap() },
+            ModelConfig {
+                vit_backbone: Some("dinov2_s".into()),
+                ..ModelConfig::new_v2_spec("l", 4, FOLO2_SPEC_LEGACY).unwrap()
+            },
+            ModelConfig {
+                vit_backbone: Some("dinov2_s".into()),
+                aifi_layers: Some(1),
+                ..ModelConfig::new_v2("l", 4).unwrap()
+            },
+        ] {
+            assert!(bad_vit.validate().is_err());
         }
         for (scale, wide_max) in [("n", 1024), ("s", 1024), ("m", 896), ("l", 512), ("x", 768)] {
             let v2w = ModelConfig {

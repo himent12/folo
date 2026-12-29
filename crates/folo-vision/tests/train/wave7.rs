@@ -638,7 +638,7 @@ fn floor_gauge_norm_folo2_frontier_cpu_fuse_legacy_and_trainer_determinism() {
     legacy.eval();
     {
         let _g = folo_core::no_grad();
-        legacy.backbone.stage2.reps().iter().for_each(|r| shrink_rep_branches(r, 0.35));
+        legacy.backbone.cnn().stage2.reps().iter().for_each(|r| shrink_rep_branches(r, 0.35));
     }
     let run_eval = |m: &FoloV2Model| {
         let _g = folo_core::no_grad();

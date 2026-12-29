@@ -261,6 +261,9 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::fdr_cls_ctx` (cls-context injection in `LoopedFdrHead`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_fdr_cls_ctx: Option<bool>,
+    /// FOLO v2 only: override `FoloV2Config::vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_vit_backbone: Option<String>,
     /// Loss gain for FOLO v2's opt-in `iou_head` localization-quality branch (default `1.0`).
     pub iou_loss_gain: f32,
     /// Loss weight for the opt-in training-only auxiliary backbone supervision head (`AuxBackboneHead` on
@@ -410,6 +413,7 @@ impl Default for TrainConfig {
             v2_area_attn: None,
             v2_aifi_layers: None,
             v2_fdr_cls_ctx: None,
+            v2_vit_backbone: None,
             iou_loss_gain: 1.0,
             aux_head_gain: 0.0,
             transfer_load_ema: false,
@@ -642,9 +646,24 @@ impl TrainConfig {
                 .iter()
                 .all(Option::is_none)
                     && self.v2_fdr_loops.is_none()
-                    && self.v2_aifi_layers.is_none()),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx apply only to folo2-* models"
+                    && self.v2_aifi_layers.is_none()
+                    && self.v2_vit_backbone.is_none()),
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_vit_backbone apply only to folo2-* models"
         );
+        if let Some(vit) = &self.v2_vit_backbone {
+            check!(
+                folo_nn::io::VALID_VIT_BACKBONES.contains(&vit.as_str()),
+                "v2_vit_backbone: unknown `{vit}` (expected {})",
+                folo_nn::io::VALID_VIT_BACKBONES.join(", ")
+            );
+            check!(
+                self.v2_wide_p5 != Some(true)
+                    && self.v2_spatial_pe != Some(true)
+                    && self.v2_area_attn != Some(true)
+                    && self.v2_aifi_layers.unwrap_or(0) == 0,
+                "v2_vit_backbone cannot be combined with CNN backbone extensions (v2_wide_p5, v2_spatial_pe, v2_area_attn, v2_aifi_layers)"
+            );
+        }
         if let Some(beta2) = m.normuon_beta2 {
             folo_nn::optim::NorMuonConfig::new(beta2)
                 .validate()

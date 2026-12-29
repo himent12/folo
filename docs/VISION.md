@@ -91,7 +91,10 @@ CPU int8 inference is also supported in `model::quant`):
   `DWConv7×7` PE + zero-init `gamma1`/`gamma2`; on CPU `F32` `no_grad` it computes per-area online-softmax multi-head
   attention directly from contiguous NCHW Q/K/V slices in-place onto `pe` and fuses LayerScale residuals without
   intermediate permute or scale allocations), `aifi_layers` (`0..=4`) adds P5 2-D sinusoidal-PE Transformer Encoder
-  layers (zero-init `gamma1`/`gamma2`), and `fdr_cls_ctx` injects zero-init `cls_proj(feat_cls)` into `LoopedFdrHead`.
+  layers (zero-init `gamma1`/`gamma2`), `fdr_cls_ctx` injects zero-init `cls_proj(feat_cls)` into `LoopedFdrHead`, and
+  `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"vit_t"`, `model/v2/vit_backbone.rs`) swaps `BackboneV2` for a
+  pure-Rust/WGSL Windowed+Global ViT + Spatial Tuning Adapter (`VitStaBackbone`) compatible with `NeckV2`,
+  `LazyAlignHead`, `ForwardPlans`, and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`).
 - **Opt-in Looped-FDR & Birkhoff neck mixing (`fdr/`, `mhc.rs`):** both default off (`fdr_loops = 0`,
   `mhc_neck = false`, omitted on serde for 100% backward compatibility with existing `.folo` checkpoints) and are
   zero-initialized for exact step-0 identity:

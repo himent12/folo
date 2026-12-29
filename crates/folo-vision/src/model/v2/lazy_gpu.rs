@@ -133,49 +133,129 @@ impl FoloV2Model {
     /// keys so mutating public layer fields never replays stale dispatches.
     pub(super) fn plan_signature(&self) -> u64 {
         let mut s = FnvHasher::new();
-        let (b, n, h) = (&self.backbone, &self.neck, &self.head);
-        b.stem.spd.hash(&mut s);
-        for c in [
-            &b.stem.conv,
-            &b.down2,
-            &b.down3,
-            &b.down4,
-            &b.down5,
-            &b.sppf.cv1,
-            &b.sppf.cv2,
-            &b.hyper.av_proj,
-            &b.hyper.out_proj,
-            &n.p2_proj,
-            &n.down3,
-            &n.down4,
-        ]
-        .into_iter()
-        .chain(&b.hyper.pe)
-        .chain(b.area_attn.iter().flat_map(|aa| [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2]))
-        {
+        let (n, h) = (&self.neck, &self.head);
+        match &self.backbone {
+            super::V2Backbone::Cnn(b) => {
+                0u8.hash(&mut s);
+                b.stem.spd.hash(&mut s);
+                for c in [
+                    &b.stem.conv,
+                    &b.down2,
+                    &b.down3,
+                    &b.down4,
+                    &b.down5,
+                    &b.sppf.cv1,
+                    &b.sppf.cv2,
+                    &b.hyper.av_proj,
+                    &b.hyper.out_proj,
+                ]
+                .into_iter()
+                .chain(&b.hyper.pe)
+                .chain(b.area_attn.iter().flat_map(|aa| [&aa.qkv, &aa.pe, &aa.proj, &aa.ffn1, &aa.ffn2]))
+                {
+                    hash_cba(&mut s, c);
+                }
+                match &b.stage2 {
+                    super::Stage2V2::Folo(fb) => {
+                        1u8.hash(&mut s);
+                        hash_folo_block(&mut s, fb);
+                    }
+                    super::Stage2V2::RepList(list) => {
+                        (0u8, list.len()).hash(&mut s);
+                        list.iter().for_each(|r| hash_rep(&mut s, r));
+                    }
+                }
+                for blk in [&b.stage3, &b.stage4, &b.stage5] {
+                    hash_folo_block(&mut s, blk);
+                }
+                (
+                    b.sppf.k,
+                    b.hyper.m_edges,
+                    b.hyper.c_g,
+                    b.hyper.pe.is_some(),
+                    b.area_attn.as_ref().map(|a| (a.channels, a.heads, a.areas)),
+                    b.aifi.len(),
+                )
+                    .hash(&mut s);
+                for blk in b.aifi.items() {
+                    let (n1, n2) = (&blk.norm1, &blk.norm2);
+                    (
+                        blk.channels,
+                        blk.heads,
+                        n1.epsilon().to_bits(),
+                        n2.epsilon().to_bits(),
+                        n1.weight.is_some(),
+                        n1.bias.is_some(),
+                        n2.weight.is_some(),
+                        n2.bias.is_some(),
+                    )
+                        .hash(&mut s);
+                }
+            }
+            super::V2Backbone::Vit(vit) => {
+                1u8.hash(&mut s);
+                hash_conv2d(&mut s, &vit.patch_embed);
+                (
+                    (
+                        vit.spec.dim,
+                        vit.spec.depth,
+                        vit.spec.heads,
+                        vit.spec.mlp_ratio,
+                        vit.spec.patch_size,
+                        vit.spec.window_size,
+                        vit.spec.global_layers,
+                        vit.spec.num_global_layers,
+                    ),
+                    (
+                        vit.spec.num_register_tokens,
+                        vit.spec.base_grid,
+                        vit.spec.tap_layers,
+                        vit.out_channels,
+                        vit.register_tokens.is_some(),
+                        vit.norm.epsilon().to_bits(),
+                        vit.norm.weight.is_some(),
+                        vit.norm.bias.is_some(),
+                    ),
+                )
+                    .hash(&mut s);
+                for blk in vit.blocks.items() {
+                    let (n1, n2) = (&blk.norm1, &blk.norm2);
+                    (
+                        blk.dim,
+                        blk.heads,
+                        blk.window_size,
+                        n1.epsilon().to_bits(),
+                        n2.epsilon().to_bits(),
+                        n1.weight.is_some(),
+                        n1.bias.is_some(),
+                        n2.weight.is_some(),
+                        n2.bias.is_some(),
+                    )
+                        .hash(&mut s);
+                }
+                for c in [
+                    &vit.sta_stem,
+                    &vit.sta_s4,
+                    &vit.sta_s8,
+                    &vit.sta_s16,
+                    &vit.sta_p2_proj,
+                    &vit.sta_p3_proj,
+                    &vit.sta_p4_proj,
+                    &vit.sta_p5_down,
+                    &vit.sta_p5_proj,
+                ] {
+                    hash_cba(&mut s, c);
+                }
+            }
+        }
+        for c in [&n.p2_proj, &n.down3, &n.down4] {
             hash_cba(&mut s, c);
         }
-        match &b.stage2 {
-            super::Stage2V2::Folo(fb) => {
-                1u8.hash(&mut s);
-                hash_folo_block(&mut s, fb);
-            }
-            super::Stage2V2::RepList(list) => {
-                (0u8, list.len()).hash(&mut s);
-                list.iter().for_each(|r| hash_rep(&mut s, r));
-            }
-        }
-        for blk in [&b.stage3, &b.stage4, &b.stage5, &n.td4, &n.out3, &n.out4, &n.out5] {
+        for blk in [&n.td4, &n.out3, &n.out4, &n.out5] {
             hash_folo_block(&mut s, blk);
         }
         (
             (
-                b.sppf.k,
-                b.hyper.m_edges,
-                b.hyper.c_g,
-                b.hyper.pe.is_some(),
-                b.area_attn.as_ref().map(|a| (a.channels, a.heads, a.areas)),
-                b.aifi.len(),
                 n.pad_p3.as_ref().map(|g| g.c_tgt),
                 n.pad_p4.as_ref().map(|g| g.c_tgt),
                 n.mhc_mix.as_ref().map(|m| (m.channels, m.d_ctx)),
@@ -191,20 +271,6 @@ impl FoloV2Model {
             ),
         )
             .hash(&mut s);
-        for blk in b.aifi.items() {
-            let (n1, n2) = (&blk.norm1, &blk.norm2);
-            (
-                blk.channels,
-                blk.heads,
-                n1.epsilon().to_bits(),
-                n2.epsilon().to_bits(),
-                n1.weight.is_some(),
-                n1.bias.is_some(),
-                n2.weight.is_some(),
-                n2.bias.is_some(),
-            )
-                .hash(&mut s);
-        }
         if let Some(fdr) = &h.fdr {
             for c in [&fdr.in_proj, &fdr.dw_conv, &fdr.box_delta, &fdr.cls_delta]
                 .into_iter()

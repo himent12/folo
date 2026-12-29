@@ -1,6 +1,6 @@
 //! Configuration and `ceil16`-aligned channel scaling for the FOLO v2 detector family (`folo2-n/s/m/l/x`).
 
-use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY};
+use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY, VALID_VIT_BACKBONES};
 use folo_nn::{BN_EPS, BN_MOMENTUM, Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +98,10 @@ pub struct FoloV2Config {
     /// `LoopedFdrHead::step_hidden` when `fdr_loops > 0` (`false` = disabled; omitted on serde when `false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fdr_cls_ctx: bool,
+    /// Opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone (`"dinov2_s"`,
+    /// `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`, omitted on serde).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vit_backbone: Option<String>,
     /// BatchNorm epsilon (default `1e-3`).
     pub bn_eps: f64,
     /// BatchNorm momentum (default `0.03`).
@@ -134,6 +138,7 @@ impl FoloV2Config {
             area_attn: false,
             aifi_layers: 0,
             fdr_cls_ctx: false,
+            vit_backbone: None,
             bn_eps: BN_EPS,
             bn_momentum: BN_MOMENTUM,
         };
@@ -175,6 +180,8 @@ impl FoloV2Config {
         pub fn with_aifi_layers(aifi_layers: usize);
         /// Enable or disable classification-context injection into `LoopedFdrHead`.
         pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
+        /// Select an opt-in ViT + STA hybrid backbone (`Some("dinov2_s" | "dinov2_s_reg4" | "vit_t")`, or `None` for CNN).
+        pub fn with_vit_backbone(vit_backbone: Option<String>);
     }
 
     /// Whether the config builds the dual `o2m + o2o` head.
@@ -211,6 +218,7 @@ impl FoloV2Config {
         mc.area_attn = self.area_attn.then_some(true);
         mc.aifi_layers = (self.aifi_layers > 0).then_some(self.aifi_layers as u32);
         mc.fdr_cls_ctx = self.fdr_cls_ctx.then_some(true);
+        mc.vit_backbone = self.vit_backbone.clone();
         mc.validate()?;
         Ok(mc)
     }
@@ -252,6 +260,7 @@ impl FoloV2Config {
             area_attn: mc.area_attn.unwrap_or(false),
             aifi_layers: mc.aifi_layers.unwrap_or(0) as usize,
             fdr_cls_ctx: mc.fdr_cls_ctx.unwrap_or(false),
+            vit_backbone: mc.vit_backbone.clone(),
             bn_eps: mc.bn_eps,
             bn_momentum: mc.bn_momentum,
         };
@@ -288,6 +297,21 @@ impl FoloV2Config {
             !(self.is_legacy_spec() && self.wide_p5),
             "wide_p5 requires spec {FOLO2_SPEC} (not supported on legacy spec {FOLO2_SPEC_LEGACY})"
         );
+        if let Some(vit) = &self.vit_backbone {
+            check!(
+                VALID_VIT_BACKBONES.contains(&vit.as_str()),
+                "unknown vit_backbone `{vit}` (expected {})",
+                VALID_VIT_BACKBONES.join(", ")
+            );
+            check!(
+                !self.is_legacy_spec(),
+                "vit_backbone requires spec {FOLO2_SPEC} (not supported on legacy spec {FOLO2_SPEC_LEGACY})"
+            );
+            check!(
+                !self.wide_p5 && !self.spatial_pe && !self.area_attn && self.aifi_layers == 0,
+                "vit_backbone cannot be combined with CNN backbone extensions (wide_p5, spatial_pe, area_attn, aifi_layers)"
+            );
+        }
         check!(
             self.bn_eps.is_finite() && self.bn_eps > 0.0,
             "bn_eps must be finite and > 0, got {}",
@@ -340,9 +364,9 @@ impl ScalingV2 {
             stage2_m,
             bb_m,
             mut stage5_m,
-            neck_m,
-            out3_m,
-            out5_m,
+            mut neck_m,
+            mut out3_m,
+            mut out5_m,
             hyper_edges,
             c_box,
             c_cls,
@@ -366,6 +390,19 @@ impl ScalingV2 {
                 "m" => (896, 2),
                 "l" => (512, 3),
                 "x" => (768, 3),
+                _ => unreachable!("validated above"),
+            };
+        }
+        if cfg.vit_backbone.is_some() {
+            // ViT-STA holds the backbone capacity in its 12 Transformer layers; cap large-scale neck width
+            // to match the ViT embedding dimension (e.g. 384 for DINOv2-S on `folo2-l`) and keep neck depth
+            // compact (`m = 1` + `plus`), keeping `folo2-l + dinov2_s` ~29M and `folo2-s + vit_t` ~9.1M.
+            (max_channels, neck_m, out3_m, out5_m) = match cfg.scale.as_str() {
+                "n" => (768, 1, 1, 1),
+                "s" => (768, 1, 1, 1),
+                "m" => (512, 1, 1, 1),
+                "l" => (384, 1, 1, 1),
+                "x" => (384, 1, 1, 1),
                 _ => unreachable!("validated above"),
             };
         }

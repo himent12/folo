@@ -201,7 +201,7 @@ fn pseudo_label_batch_determinism_normalization_filtering_and_frozen_weights() {
     ref_v2.eval();
 
     let cfg = set_fields!(VisionTeacherConfig::default(); enabled = true, max_detections = 16);
-    let retained_w = raw_v2.backbone.stem.conv.conv.weight.clone();
+    let retained_w = raw_v2.backbone.first_weight().clone();
     let teacher = FrozenVisionTeacher::new(raw_v2, classes.clone(), &classes, cfg.clone()).unwrap();
     assert!(!teacher.is_training() && !teacher.any_requires_grad());
     let fp_before = teacher.fingerprint().unwrap();
