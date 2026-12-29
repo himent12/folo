@@ -154,6 +154,8 @@ fn folo2_frontier_lut1_pack_reload_metadata_and_parity() {
         assert!(b.iter().all(|v| v.is_finite()) && cosine_sim(a, b) > 0.99, "CPU LUT1 {tag}");
     }
 
+    // gpu_dev disables tensor cores on the shared context. Serialize with AMP dispatch checks.
+    let _lock = crate::common::gpu_lock();
     if let Some(dev) = crate::common::gpu_dev() {
         let det_gpu = Detector::from_file_for_inference(&packed_file, dev, DType::F32).unwrap();
         let (gb, gc, gi) = forward_v2_f32(&det_gpu, &x.to_device(dev).unwrap());
