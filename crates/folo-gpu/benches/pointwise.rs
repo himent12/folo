@@ -101,7 +101,7 @@ fn main() {
                 .map(|(b, &rows)| CatPart { buf: b.raw(), rows, offset: 0, outer: rows * n })
                 .collect();
             let out = GpuTensor::empty(&ctx, &[m, n], dtype).unwrap();
-            let base = if p5 && act == UnaryOp::Silu {
+            let base = if p5 && act == UnaryOp::Silu && k >= 128 {
                 TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 }
             } else {
                 pick_config_conv(&ctx, &g)

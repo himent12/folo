@@ -240,11 +240,16 @@ fn compact_projection(d: &GemmDesc, vendor: u32, backend: &str, storage: u32) ->
     {
         return None;
     }
+    let narrow_act = match d.act {
+        UnaryOp::Identity => true,
+        UnaryOp::Silu => d.k < 128 || d.n % 32 == 16,
+        _ => false,
+    };
     if d.n <= 400
         && d.m <= 256
         && d.m.is_multiple_of(32)
         && d.k <= 512
-        && matches!(d.act, UnaryOp::Identity | UnaryOp::Silu)
+        && narrow_act
         && storage >= NARROW.workgroup_bytes()
     {
         return Some(NARROW);
@@ -311,27 +316,78 @@ mod tests {
     fn narrow_projection_only_for_small_aligned_inference_grids() {
         assert!(NARROW.valid());
         assert_eq!(NARROW.threads(), 32);
+        assert_eq!(NARROW.workgroup_bytes(), 12_800);
+        assert_eq!(POINTWISE.workgroup_bytes(), 16_896);
+
         let d = GemmDesc { bias: GemmBias::Row, ..GemmDesc::new(128, 400, 256, false, false, 1) };
-        let tile = |g: GemmDesc| compact_projection(&g, 0x10de, "Vulkan", POINTWISE.workgroup_bytes());
-        assert_eq!(tile(d.clone()), Some(NARROW));
-        assert_eq!(tile(GemmDesc { n: 128, k: 64, m: 64, ..d.clone() }), Some(NARROW));
-        assert_eq!(compact_projection(&d, 0x10de, "Vulkan", NARROW.workgroup_bytes() - 1), None);
+        let at = |g: &GemmDesc, storage: u32| compact_projection(g, 0x10de, "Vulkan", storage);
+        let tile = |g: GemmDesc| at(&g, POINTWISE.workgroup_bytes());
+
+        // Identity stays on NARROW across both half-tile and non-half-tile grids at >= 12,800 B.
+        for g in [
+            d.clone(),
+            GemmDesc { n: 128, k: 64, m: 64, ..d.clone() },
+            GemmDesc { n: 260, k: 128, ..d.clone() },
+            GemmDesc { n: 280, ..d.clone() },
+            GemmDesc { n: 384, ..d.clone() },
+        ] {
+            assert_eq!(at(&g, 12_800), Some(NARROW));
+            assert_eq!(at(&g, 12_799), None);
+        }
         for other in [
             GemmDesc { n: 124, ..d.clone() },
             GemmDesc { n: 399, ..d.clone() },
             GemmDesc { n: 404, ..d.clone() },
             GemmDesc { m: 80, ..d.clone() },
+            GemmDesc { m: 288, ..d.clone() },
             GemmDesc { k: 80, ..d.clone() },
+            GemmDesc { k: 544, ..d.clone() },
             GemmDesc { batch: (2, 1), ..d.clone() },
+            GemmDesc { batch: (1, 2), ..d.clone() },
             GemmDesc { bias: GemmBias::None, ..d.clone() },
             GemmDesc { act: UnaryOp::Relu, ..d.clone() },
         ] {
             assert_eq!(tile(other), None);
         }
+
+        // Wide-K SiLU: half-tile grids (N % 32 == 16) pick NARROW at 12,800 B;
+        // non-half-tile grids (e.g. N=260, 128, 280, 384) fall back to POINTWISE at 16,896 B.
         let silu = GemmDesc { act: UnaryOp::Silu, m: 256, k: 512, ..d };
-        assert_eq!(tile(silu.clone()), Some(NARROW));
-        assert_eq!(tile(GemmDesc { n: 404, ..silu.clone() }), Some(POINTWISE));
-        assert_eq!(tile(GemmDesc { k: 544, ..silu.clone() }), Some(POINTWISE));
-        assert_eq!(tile(GemmDesc { m: 288, ..silu }), Some(POINTWISE));
+        for n in [144, 240, 272, 400] {
+            let g = GemmDesc { n, k: 128, m: 64, ..silu.clone() };
+            assert_eq!(at(&g, 12_800), Some(NARROW));
+            assert_eq!(at(&g, 12_799), None);
+        }
+        assert_eq!(at(&silu, 12_800), Some(NARROW));
+        assert_eq!(at(&silu, 12_799), None);
+        for n in [128, 260, 280, 384] {
+            let g = GemmDesc { n, k: 128, m: 64, ..silu.clone() };
+            assert_eq!(at(&g, 16_896), Some(POINTWISE));
+            assert_eq!(at(&g, 16_895), None);
+            assert_eq!(at(&g, 12_800), None);
+        }
+
+        // Low-K SiLU (K = 64, 96): selects NARROW even on non-half-tile grids like N = 260.
+        for k in [64, 96] {
+            for n in [128, 260, 280, 384] {
+                let g = GemmDesc { n, k, m: 64, ..silu.clone() };
+                assert_eq!(at(&g, 12_800), Some(NARROW));
+                assert_eq!(at(&g, 12_799), None);
+            }
+            assert_eq!(tile(GemmDesc { n: 404, k, m: 64, ..silu.clone() }), None);
+            assert_eq!(tile(GemmDesc { n: 240, k, m: 80, ..silu.clone() }), None);
+        }
+
+        // Exact 16,896 B fallback when wide-K SiLU exceeds NARROW bounds.
+        for fallback in [
+            GemmDesc { n: 404, ..silu.clone() },
+            GemmDesc { k: 544, ..silu.clone() },
+            GemmDesc { m: 288, ..silu.clone() },
+            GemmDesc { m: 80, n: 240, k: 128, ..silu },
+        ] {
+            assert_eq!(at(&fallback, 16_896), Some(POINTWISE));
+            assert_eq!(at(&fallback, 16_895), None);
+            assert_eq!(at(&fallback, 12_800), None);
+        }
     }
 }

@@ -209,11 +209,18 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
 
     let (ctx, mut rng) = (private_gpu!(), Rng::new(771));
     ctx.set_tensor_cores(false);
-    let cases = [(80, Act::Silu, 32), (64, Act::Silu, 16), (128, Act::Identity, 16)];
-    for (dtype, (m, act, bn)) in
+    let cases = [
+        (20, 13, 80, 128, Act::Silu, 32),
+        (20, 13, 64, 128, Act::Silu, 32),
+        (12, 20, 64, 128, Act::Silu, 16),
+        (20, 13, 64, 64, Act::Silu, 16),
+        (20, 13, 64, 96, Act::Silu, 16),
+        (20, 13, 128, 128, Act::Identity, 16),
+    ];
+    for (dtype, (h, w_dim, m, k, act, bn)) in
         crate::tests::f16_dtypes(&ctx).iter().flat_map(|&dtype| cases.map(|case| (dtype, case)))
     {
-        let (n, k) = (20 * 13, 128);
+        let n = h * w_dim;
         let d = GemmDesc { dtype, act, bias: GemmBias::Row, ..GemmDesc::new(m, n, k, false, false, 1) };
         assert_eq!(pointwise_config(&ctx, &d), pick_config_conv(&ctx, &d));
         let _ng = no_grad();
@@ -234,8 +241,8 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
         let conv = Conv2dDesc {
             n: 1,
             c_in: k,
-            h: 20,
-            w: 13,
+            h,
+            w: w_dim,
             c_out: m,
             groups: 1,
             win: Window2d::square(1, 1, 0),
@@ -247,7 +254,7 @@ fn compact_projection_cat_and_plain_match_cpu_at_partial_tiles() {
         });
         assert_eq!(t1, (cfg.bm, cfg.bn, cfg.bk));
         assert_close(&y.to_vec().unwrap(), &want, atol, rtol, "pointwise 1x1");
-        let parts = [0, 15, 48, 79, k];
+        let parts = [0, 15, 33, 49, k];
         let inputs: Vec<_> = parts.windows(2).map(|p| up(&b[p[0] * n..p[1] * n])).collect();
         let cat: Vec<_> = inputs
             .iter()
