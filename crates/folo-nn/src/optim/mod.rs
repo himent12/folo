@@ -609,20 +609,26 @@ fn collect_state(
 }
 
 fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
-    t.dims().len() == 1
+    let leaf = name.rsplit('.').next();
+    let is_1d_scale = t.dims().len() == 1
         && matches!(
-            name.rsplit('.').next(),
-            Some("gamma_id" | "alpha_raw" | "step_gamma" | "mix_logits" | "gamma1" | "gamma2")
-        )
+            leaf,
+            Some(
+                "gamma_id" | "alpha_raw" | "step_gamma" | "mix_logits" | "gamma1" | "gamma2" | "ls1" | "ls2"
+            )
+        );
+    let is_token_embed = matches!(leaf, Some("pos_embed" | "register_tokens"));
+    is_1d_scale || is_token_embed
 }
 
-/// docs/MODEL.md §8.2's three groups: `decay`, `bn` (norm γ and 1-D scale/gate params), and `bias`.
+/// docs/MODEL.md §8.2's three groups: `decay`, `bn` (norm γ, 1-D scale/gate, and ViT token-embedding params), and `bias`.
 #[derive(Debug, Clone, Default)]
 pub struct StandardGroups {
     /// Weights that get weight decay.
     pub decay: Vec<(String, Tensor)>,
     /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`), 1-D scale/gate parameters
-    /// (`gamma_id`, `alpha_raw`, `step_gamma`, `mix_logits`, `gamma1`, `gamma2`), `ManifoldHyperConnect`/
+    /// (`gamma_id`, `alpha_raw`, `step_gamma`, `mix_logits`, `gamma1`, `gamma2`, `ls1`, `ls2`), ViT
+    /// positional/register embeddings (`pos_embed`, `register_tokens`), `ManifoldHyperConnect`/
     /// `DynamicRouter` routing biases and gates, and `DiffMultiHeadAttention` `lambda_*` vectors with no weight decay.
     pub bn: Vec<(String, Tensor)>,
     /// Biases (normalisation β and layer biases).

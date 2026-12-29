@@ -184,6 +184,7 @@ impl Trainer {
                     area_attn: src.area_attn,
                     aifi_layers: src.aifi_layers,
                     fdr_cls_ctx: src.fdr_cls_ctx,
+                    vit_backbone: src.vit_backbone.clone(),
                     ..ModelConfig::new_v2_spec(scale, nc, src.spec).ok()?
                 };
                 apply_v2_overrides(&cfg, &mut mc);
@@ -733,6 +734,9 @@ fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
         if let Some(n) = src {
             *dst = (n > 0).then_some(n as u32);
         }
+    }
+    if let Some(vit) = &cfg.v2_vit_backbone {
+        mc.vit_backbone = Some(vit.clone());
     }
     if let Some((_, _, m)) =
         folo_nn::io::scale_row_v2_spec_wide(&mc.scale, mc.spec, mc.wide_p5.unwrap_or(false))

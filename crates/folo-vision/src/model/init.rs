@@ -131,4 +131,12 @@ impl LayerInit<'_> {
             Self::Load(_) => Tensor::zeros(shape),
         }
     }
+
+    pub(super) fn randn(&mut self, shape: impl Into<folo_core::Shape>, std: f32) -> Tensor {
+        let shape = shape.into();
+        match self {
+            Self::Seeded(i) => Tensor::randn(shape, 0.0, std, i.rng),
+            Self::Load(_) => Tensor::zeros(shape),
+        }
+    }
 }

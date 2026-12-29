@@ -666,7 +666,7 @@ mod tests {
         );
         let grads = sq_sum(&cross_out.box_raw, &cross_out.cls_raw, true).backward().unwrap();
         assert!(
-            grads.get(&student.backbone.stem.conv.conv.weight).is_some()
+            grads.get(student.backbone.first_weight()).is_some()
                 && grads
                     .get(&student.head.levels[0].box_branch.conv0.branches.as_ref().unwrap().w3x3)
                     .is_some()

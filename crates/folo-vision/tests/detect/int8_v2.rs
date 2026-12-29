@@ -187,8 +187,8 @@ fn folo2_int8_dot_folo_io_invalidation_predictor_and_validator() {
     assert!(v1.int8().is_none() && v1_clone.int8().is_some());
 
     let mut tampered = m.fused_eval_clone().unwrap();
-    let shifted = tampered.backbone.stem.conv.conv.weight.add_scalar(0.5).unwrap();
-    tampered.backbone.stem.conv.conv.weight.copy_from(&shifted).unwrap();
+    let shifted = tampered.backbone.first_weight().add_scalar(0.5).unwrap();
+    tampered.backbone.first_weight().copy_from(&shifted).unwrap();
     assert!(
         tampered
             .set_int8(Some(loaded.int8().unwrap().clone()))
@@ -413,7 +413,7 @@ fn hypercontext_and_fullpad_gate_fused_cpu_parity_and_concurrency() {
             );
         }
     }
-    let mhc = &m.backbone.hyper;
+    let mhc = &m.backbone.cnn().hyper;
     let x_hc = Tensor::rand_uniform(
         [1, mhc.av_proj.conv.config().in_channels, 16, 16],
         -1.,

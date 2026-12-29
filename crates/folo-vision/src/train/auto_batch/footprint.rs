@@ -515,6 +515,42 @@ impl ModelStats {
         self.linear_bias(c, 2 * c, toks);
         self.linear_bias(2 * c, c, toks);
     }
+    fn vit_sta_backbone(
+        &mut self,
+        spec: crate::model::v2::VitBackboneSpec,
+        in_ch: usize,
+        [c_p2, c_p3, c_p4, c_p5]: [usize; 4],
+        imgsz: usize,
+    ) {
+        let (h2, h4, h8, h16, h32) = (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32);
+        let g = imgsz / spec.patch_size;
+        let dim = spec.dim;
+        let toks = g.saturating_mul(g).saturating_add(spec.num_register_tokens);
+        self.conv2d_bias(in_ch, dim, spec.patch_size, g);
+        let pos_elems = mul3(spec.base_grid as u64, spec.base_grid as u64, dim as u64);
+        let reg_elems = mul(spec.num_register_tokens as u64, dim as u64);
+        self.add_params(0, add(add(pos_elems, reg_elems), mul(dim as u64, 2)), pos_elems.max(dim as u64), 0);
+        let hidden = dim * spec.mlp_ratio;
+        let f32_tok = mul3(toks as u64, dim as u64, 4);
+        for _ in 0..spec.depth {
+            self.add_params(0, mul(dim as u64, 6), dim as u64, 0);
+            self.add_act(mul(f32_tok, 8), mul(f32_tok, 4), f32_tok);
+            self.linear_bias(dim, 3 * dim, toks);
+            self.linear_bias(dim, dim, toks);
+            self.linear_bias(dim, hidden, toks);
+            self.linear_bias(hidden, dim, toks);
+        }
+        let [cs4, cs8, cs16] = spec.sta_channels;
+        self.conv(in_ch, cs4, 3, 1, h2);
+        self.conv(cs4, cs4, 3, 1, h4);
+        self.conv(cs4, cs8, 3, 1, h8);
+        self.conv(cs8, cs16, 3, 1, h16);
+        self.pw(cs4, c_p2, h4);
+        self.pw(dim + cs8, c_p3, h8);
+        self.pw(dim + cs16, c_p4, h16);
+        self.conv(dim, dim, 3, dim, h32);
+        self.pw(dim, c_p5, h32);
+    }
     fn v2_box_branch(&mut self, cin: usize, c_box: usize, reg_max: usize, h: usize, iou_head: bool) {
         self.ws_qarep(cin, c_box, h);
         self.ws_qarep(c_box, c_box, h);
@@ -611,29 +647,35 @@ fn analyze_folo_v2_model(cfg: &FoloV2Config, imgsz: usize, amp: bool, record_con
     let (c0, c1, c3, c4) = (s.ch(64), s.ch(128), s.ch(256), s.ch(512));
     let (c5, c6, c7, c8) = (s.ch(512), s.ch(512), s.ch(1024), s.ch(1024));
     let (c9, c13, c16, c19, c22) = (c8, s.ch(512), s.ch(256), s.ch(512), s.ch(1024));
-    if cfg.spd_stem {
-        st.pw(4 * cfg.in_channels, c0, h2)
+    if let Some(vit_name) = &cfg.vit_backbone {
+        let spec = crate::model::v2::VitBackboneSpec::from_name(vit_name)
+            .expect("validated FoloV2Config::vit_backbone");
+        st.vit_sta_backbone(spec, cfg.in_channels, [c1, c4, c6, c9], imgsz);
     } else {
-        st.conv(cfg.in_channels, c0, 3, 1, h2)
+        if cfg.spd_stem {
+            st.pw(4 * cfg.in_channels, c0, h2)
+        } else {
+            st.conv(cfg.in_channels, c0, 3, 1, h2)
+        }
+        st.conv(c0, c1, 3, 1, h4);
+        if cfg.is_legacy_spec() {
+            (0..s.stage2_m).for_each(|_| st.ws_qarep(c1, c1, h4));
+        } else {
+            st.folo_block(c1, c1, s.stage2_m, c1 / 2, h4);
+        }
+        st.conv(c1, c3, 3, 1, h8);
+        st.folo_block(c3, c4, s.bb_m, c3 / 2, h8);
+        st.conv(c4, c5, 3, 1, h16);
+        st.folo_block(c5, c6, s.bb_m, c6 / 2, h16);
+        if cfg.area_attn {
+            st.area_attn(c6, h16);
+        }
+        st.conv(c6, c7, 3, 1, h32);
+        st.folo_block(c7, c8, s.stage5_m, c8 / 2, h32);
+        st.sppf(c8, c9, h32);
+        st.hyper_context(c9, s.hyper_edges, cfg.spatial_pe, h32);
+        (0..cfg.aifi_layers).for_each(|_| st.aifi_block(c9, h32));
     }
-    st.conv(c0, c1, 3, 1, h4);
-    if cfg.is_legacy_spec() {
-        (0..s.stage2_m).for_each(|_| st.ws_qarep(c1, c1, h4));
-    } else {
-        st.folo_block(c1, c1, s.stage2_m, c1 / 2, h4);
-    }
-    st.conv(c1, c3, 3, 1, h8);
-    st.folo_block(c3, c4, s.bb_m, c3 / 2, h8);
-    st.conv(c4, c5, 3, 1, h16);
-    st.folo_block(c5, c6, s.bb_m, c6 / 2, h16);
-    if cfg.area_attn {
-        st.area_attn(c6, h16);
-    }
-    st.conv(c6, c7, 3, 1, h32);
-    st.folo_block(c7, c8, s.stage5_m, c8 / 2, h32);
-    st.sppf(c8, c9, h32);
-    st.hyper_context(c9, s.hyper_edges, cfg.spatial_pe, h32);
-    (0..cfg.aifi_layers).for_each(|_| st.aifi_block(c9, h32));
     st.max_single_tensor = st.max_single_tensor.max(st.sq_bytes(c9 + c6, h16));
     st.folo_block(c9 + c6, c13, s.neck_m, c13 / 2, h16);
     st.pw(4 * c1, c1, h8);

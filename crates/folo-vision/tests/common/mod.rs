@@ -645,11 +645,12 @@ pub fn sorted_json_paths(dir: &Path) -> Vec<PathBuf> {
 pub fn activate_v2_attention(m: &FoloV2Model, rng: &mut CoreRng, lim: f32) {
     let mut fill =
         |t: &Tensor| init::copy_(t, &Tensor::rand_uniform(t.shape().clone(), -lim, lim, rng)).unwrap();
-    if let Some(aa) = &m.backbone.area_attn {
+    let bb = m.backbone.cnn();
+    if let Some(aa) = &bb.area_attn {
         fill(&aa.gamma1);
         fill(&aa.gamma2);
     }
-    for blk in m.backbone.aifi.items() {
+    for blk in bb.aifi.items() {
         fill(&blk.gamma1);
         fill(&blk.gamma2);
     }

@@ -116,7 +116,7 @@ fn teacher_supports_cross_kd_and_cross_forward_grad_flow() {
     }
 
     let assert_no_teacher_grads = |t: &Teacher, g: &folo_core::Grads| {
-        assert!(g.get(&student_v2.backbone.stem.conv.conv.weight).is_some());
+        assert!(g.get(student_v2.backbone.first_weight()).is_some());
         for p in t.models.iter().flat_map(|m| m.parameters()) {
             assert!(g.get(&p).is_none(), "teacher parameters must never accumulate grads");
         }

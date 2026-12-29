@@ -21,6 +21,7 @@ mod lazy_gpu;
 pub mod mhc;
 mod output;
 mod stage2;
+pub mod vit_backbone;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -52,6 +53,10 @@ pub use iou::{DEFAULT_IOU_FUSION_ALPHA, blend_rank_iou_score, fuse_cls_iou_score
 pub use mhc::{BirkhoffNeckMix, SINKHORN_STEPS, sinkhorn_knopp_3x3};
 pub use output::HeadOutputV2;
 pub use stage2::Stage2V2;
+pub use vit_backbone::{
+    V2Backbone, VIT_LAYERSCALE_INIT, VIT_NORM_EPS, VitBackboneSpec, VitBlock, VitStaBackbone,
+    build_bilinear_matrix_1d, resolve_window_grid,
+};
 
 pub(super) fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> {
     if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
@@ -207,8 +212,8 @@ pub struct FoloV2Model {
     plans: folo_gpu::ForwardPlans,
     /// The int8 plan of the backbone and neck on the CPU ([`FoloV2Model::set_int8`]; off until set).
     int8: Option<Arc<quant::Int8Plan>>,
-    /// Backbone (`backbone.*`).
-    pub backbone: BackboneV2,
+    /// Backbone (`backbone.*`): default CNN [`BackboneV2`] or opt-in [`VitStaBackbone`].
+    pub backbone: V2Backbone,
     /// SPD-PAN neck + relocated head-input FiLM gates (`neck.*`).
     pub neck: NeckV2,
     /// Decoupled `LazyAlignHead` (`head.*`).
@@ -237,28 +242,34 @@ impl FoloV2Model {
         let (c13, c16, c19, c22) = (s.ch(512), s.ch(256), s.ch(512), s.ch(1024));
         let c_p2 = c1;
         let c_g = c9 / 2;
-        let stage2 = if config.is_legacy_spec() {
-            Stage2V2::RepList(ModuleList::with_prefix(
-                "rep",
-                (0..s.stage2_m).map(|_| WsQARepConv3x3::build(c1, c1, i)).collect(),
-            ))
+        let mut backbone = if let Some(vit_name) = &config.vit_backbone {
+            let spec = VitBackboneSpec::from_name(vit_name)
+                .ok_or_else(|| Error::Invalid(format!("FoloV2Model: unknown vit_backbone `{vit_name}`")))?;
+            V2Backbone::Vit(Box::new(VitStaBackbone::build(spec, config.in_channels, [c1, c4, c6, c9], i)?))
         } else {
-            Stage2V2::Folo(Box::new(FoloBlock::build(c1, c1, s.stage2_m, c1 / 2, i)))
-        };
-        let mut backbone = BackboneV2 {
-            stem: StemV2::build(config.in_channels, c0, config.spd_stem, i),
-            down2: i.conv(c0, c1, 3, 2),
-            stage2,
-            down3: i.conv(c1, c3, 3, 2),
-            stage3: FoloBlock::build(c3, c4, s.bb_m, c3 / 2, i),
-            down4: i.conv(c4, c5, 3, 2),
-            stage4: FoloBlock::build(c5, c6, s.bb_m, c6 / 2, i),
-            area_attn: None,
-            down5: i.conv(c6, c7, 3, 2),
-            stage5: FoloBlock::build(c7, c8, s.stage5_m, c8 / 2, i),
-            sppf: Sppf::build(c8, c9, 5, i),
-            hyper: HyperContext::build(c9, s.hyper_edges, config.spatial_pe, i),
-            aifi: ModuleList::with_prefix("aifi", Vec::new()),
+            let stage2 = if config.is_legacy_spec() {
+                Stage2V2::RepList(ModuleList::with_prefix(
+                    "rep",
+                    (0..s.stage2_m).map(|_| WsQARepConv3x3::build(c1, c1, i)).collect(),
+                ))
+            } else {
+                Stage2V2::Folo(Box::new(FoloBlock::build(c1, c1, s.stage2_m, c1 / 2, i)))
+            };
+            V2Backbone::Cnn(Box::new(BackboneV2 {
+                stem: StemV2::build(config.in_channels, c0, config.spd_stem, i),
+                down2: i.conv(c0, c1, 3, 2),
+                stage2,
+                down3: i.conv(c1, c3, 3, 2),
+                stage3: FoloBlock::build(c3, c4, s.bb_m, c3 / 2, i),
+                down4: i.conv(c4, c5, 3, 2),
+                stage4: FoloBlock::build(c5, c6, s.bb_m, c6 / 2, i),
+                area_attn: None,
+                down5: i.conv(c6, c7, 3, 2),
+                stage5: FoloBlock::build(c7, c8, s.stage5_m, c8 / 2, i),
+                sppf: Sppf::build(c8, c9, 5, i),
+                hyper: HyperContext::build(c9, s.hyper_edges, config.spatial_pe, i),
+                aifi: ModuleList::with_prefix("aifi", Vec::new()),
+            }))
         };
 
         let pad_p3 = config.fullpad.then(|| FullPadGate::build(c_g, c16, i)).transpose()?;
@@ -298,16 +309,18 @@ impl FoloV2Model {
             })
             .transpose()?;
         let head = head.build_fdr(config.fdr_loops, config.fdr_cls_ctx, i)?;
-        backbone.area_attn = config
-            .area_attn
-            .then(|| AreaAttentionBlock::build(c6, default_area_heads(c6), DEFAULT_AREA_ATTN_AREAS, i))
-            .transpose()?;
-        if config.aifi_layers > 0 {
-            let aifi_heads = default_aifi_heads(c9);
-            let blocks = (0..config.aifi_layers)
-                .map(|_| AifiBlock::build(c9, aifi_heads, i))
-                .collect::<Result<Vec<_>>>()?;
-            backbone.aifi = ModuleList::with_prefix("aifi", blocks);
+        if let V2Backbone::Cnn(bb) = &mut backbone {
+            bb.area_attn = config
+                .area_attn
+                .then(|| AreaAttentionBlock::build(c6, default_area_heads(c6), DEFAULT_AREA_ATTN_AREAS, i))
+                .transpose()?;
+            if config.aifi_layers > 0 {
+                let aifi_heads = default_aifi_heads(c9);
+                let blocks = (0..config.aifi_layers)
+                    .map(|_| AifiBlock::build(c9, aifi_heads, i))
+                    .collect::<Result<Vec<_>>>()?;
+                bb.aifi = ModuleList::with_prefix("aifi", blocks);
+            }
         }
         let head_mode = config.head;
         let classes = (0..config.num_classes).map(|k| format!("class{k}")).collect();
@@ -401,6 +414,9 @@ impl FoloV2Model {
 
     /// Run the backbone and SPD-PAN neck in int8 on the CPU with the ranges of `cal`, or in `f32` with `None`.
     pub fn set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()> {
+        if cal.is_some() && self.backbone.as_vit().is_some() {
+            return Err(Error::Invalid("CPU int8 quantization is not supported for ViT backbones".into()));
+        }
         self.int8 = validate_set_int8(
             self,
             self.fused,
@@ -474,28 +490,33 @@ impl FoloV2Model {
         {
             return Ok((quant::exec::features_v2(self, plan, x)?, None));
         }
-        let b = &self.backbone;
         let n = &self.neck;
 
         // In inference, let the pool reuse each transient after its last consumer.
         // Only the feature taps need to stay live through the backbone.
-        let p2 = {
-            let down = b.down2.forward(&b.stem.forward(x)?)?;
-            b.stage2.forward(&down)?
+        let (p2, p3, p4, p5, g_scene) = match &self.backbone {
+            V2Backbone::Cnn(b) => {
+                let p2 = {
+                    let down = b.down2.forward(&b.stem.forward(x)?)?;
+                    b.stage2.forward(&down)?
+                };
+                let p3 = b.stage3.forward(&b.down3.forward(&p2)?)?;
+                let mut p4 = b.stage4.forward(&b.down4.forward(&p3)?)?;
+                if let Some(a) = &b.area_attn {
+                    p4 = a.forward(&p4)?;
+                }
+                let (mut p5, g_scene) = {
+                    let mut y = b.stage5.forward(&b.down5.forward(&p4)?)?;
+                    y = b.sppf.forward(&y)?;
+                    b.hyper.forward_with_scene(&y)?
+                };
+                for blk in b.aifi.items() {
+                    p5 = blk.forward(&p5)?;
+                }
+                (p2, p3, p4, p5, g_scene)
+            }
+            V2Backbone::Vit(vit) => vit.forward_pyramid(x)?,
         };
-        let p3 = b.stage3.forward(&b.down3.forward(&p2)?)?;
-        let mut p4 = b.stage4.forward(&b.down4.forward(&p3)?)?;
-        if let Some(a) = &b.area_attn {
-            p4 = a.forward(&p4)?;
-        }
-        let (mut p5, g_scene) = {
-            let mut y = b.stage5.forward(&b.down5.forward(&p4)?)?;
-            y = b.sppf.forward(&y)?;
-            b.hyper.forward_with_scene(&y)?
-        };
-        for blk in b.aifi.items() {
-            p5 = blk.forward(&p5)?;
-        }
         let bb_taps = keep_backbone.then(|| [p3.clone(), p4.clone(), p5.clone()]);
 
         let reuse = self.fused
@@ -702,8 +723,15 @@ impl FoloV2Model {
         }
         let mut extra = Vec::new();
         let pe_dt = active_attn_dtype(dev, dt);
-        for blk in self.backbone.aifi.items() {
-            extra.push(blk.cached_pe(dev, pe_dt, h / 32, w / 32)?);
+        match &self.backbone {
+            V2Backbone::Cnn(b) => {
+                for blk in b.aifi.items() {
+                    extra.push(blk.cached_pe(dev, pe_dt, h / 32, w / 32)?);
+                }
+            }
+            V2Backbone::Vit(vit) => {
+                extra.extend(vit.extra_plan_tensors(dev, h, w)?);
+            }
         }
         if let Some(mhc) = &self.neck.mhc_mix {
             extra.push(mhc.cached_mixing_matrix()?);
@@ -840,7 +868,7 @@ impl_detector_common!(
     stem_name: "backbone.stem.conv",
     fwd_label: "FoloV2Model::forward",
     candidate_requirements: ("eval-mode model (CPU F32 or GPU)", "CPU F32 eval-mode model"),
-    weight: |s| &s.backbone.stem.conv.conv.weight,
+    weight: |s| s.backbone.first_weight(),
     features_fn: |s, x| s.forward_features(x),
     rgb0_features_fn: |s, plan, rgb0, b, h, w| crate::model::quant::exec::features_v2_rgb0_u8(s, plan, rgb0, b, h, w)
 );

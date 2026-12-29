@@ -319,15 +319,16 @@ mod tests {
                 .get(t)
                 .is_some_and(|g| g.to_vec::<f32>().unwrap().iter().any(|v| v.is_finite() && v.abs() > 1e-9))
         };
+        let bb = model.backbone.cnn();
         for (name, param) in [
-            ("stem", &model.backbone.stem.conv.conv.weight),
-            ("stage3", &model.backbone.stage3.cv2.conv.weight),
-            ("stage4", &model.backbone.stage4.cv2.conv.weight),
-            ("area_attn", &model.backbone.area_attn.as_ref().unwrap().gamma1),
-            ("stage5", &model.backbone.stage5.cv2.conv.weight),
-            ("sppf", &model.backbone.sppf.cv2.conv.weight),
-            ("hyper", &model.backbone.hyper.out_proj.conv.weight),
-            ("aifi", &model.backbone.aifi.items()[0].gamma1),
+            ("stem", &bb.stem.conv.conv.weight),
+            ("stage3", &bb.stage3.cv2.conv.weight),
+            ("stage4", &bb.stage4.cv2.conv.weight),
+            ("area_attn", &bb.area_attn.as_ref().unwrap().gamma1),
+            ("stage5", &bb.stage5.cv2.conv.weight),
+            ("sppf", &bb.sppf.cv2.conv.weight),
+            ("hyper", &bb.hyper.out_proj.conv.weight),
+            ("aifi", &bb.aifi.items()[0].gamma1),
         ] {
             assert!(has_nonzero(param), "{name} grad missing");
         }

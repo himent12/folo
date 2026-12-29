@@ -49,7 +49,7 @@ fn v2_fused_gflops(m: &FoloV2Model, imgsz: usize) -> f64 {
         c2d(f, &b.cv2.conv, h);
     };
     let (h2, h4, h8, h16, h32) = (imgsz / 2, imgsz / 4, imgsz / 8, imgsz / 16, imgsz / 32);
-    let (bb, nk) = (&m.backbone, &m.neck);
+    let (bb, nk) = (m.backbone.cnn(), &m.neck);
     for (c, h) in [
         (&bb.stem.conv, h2),
         (&bb.down2, h4),

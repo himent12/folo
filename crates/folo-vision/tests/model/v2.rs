@@ -77,7 +77,7 @@ fn v2_scaling_budgets_shapes_priors_groups_and_invariants() {
     // MAL bias prior, v1 stem fallback, config validation, and StandardGroups weight decay exclusion
     let m_bce = v2_model(v2_cfg("n", 80).with_iou_head(true).with_spd_stem(false), None);
     let b0 = |m: &FoloV2Model| f32s(m.head.levels[0].cls_branch.out.bias.as_ref().unwrap())[0];
-    assert!(!m_bce.backbone.stem.spd && (b0(&m_bce) - init::cls_bias_prior(80, 8)).abs() < 1e-5);
+    assert!(!m_bce.backbone.cnn().stem.spd && (b0(&m_bce) - init::cls_bias_prior(80, 8)).abs() < 1e-5);
     let m_mal = v2_model(v2_cfg("n", 80).with_mal_bias_prior(true).with_iou_head(true), None);
     assert!((b0(&m_mal) - MAL_CLS_BIAS_PRIOR).abs() < 1e-5);
     let base = v2_cfg("n", 4);
@@ -266,6 +266,7 @@ fn ws_qarep_equivalence_full_model_fuse_parity_and_o2o_detach() {
     assert!(
         m.is_fused()
             && m.backbone
+                .cnn()
                 .stage2
                 .reps()
                 .iter()
@@ -397,7 +398,7 @@ fn cpu_gpu_forward_backward_amp_and_f16_stability_parity() {
         loss = loss.add(&mean_sq(&ob)).unwrap().add(&mean_sq(&oc)).unwrap();
     }
     assert!(
-        f32s(loss.backward().unwrap().get(&m_tr.backbone.stem.conv.conv.weight).unwrap())
+        f32s(loss.backward().unwrap().get(m_tr.backbone.first_weight()).unwrap())
             .iter()
             .all(|v| v.is_finite())
     );
