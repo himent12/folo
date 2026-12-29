@@ -126,6 +126,16 @@ pub trait WorldModel: Module {
         None
     }
 
+    /// Allow the GPU planner to run later transitions before reading reward and done scores.
+    ///
+    /// Opt in only when both heads stay valid and unchanged on the rollout device across
+    /// subsequent forwards, and running ahead of score validation has no observable side effects.
+    /// This includes single-step forwards that bypass [`Self::native_sampler`]. Models that
+    /// reuse mutable output buffers must keep the default immediate scoring.
+    fn supports_deferred_scoring(&self) -> bool {
+        false
+    }
+
     /// Whether this model accepts `context_len`-step action histories (`[B, L]` discrete or
     /// `[B, L, A]` / `[B, L, A + 1]` continuous) in [`Self::predict_velocity`].
     ///
@@ -220,6 +230,9 @@ macro_rules! define_shared_world_model {
             }
             fn native_sampler(&self) -> Option<$crate::NativeSampler<'_>> {
                 self.0.native_sampler()
+            }
+            fn supports_deferred_scoring(&self) -> bool {
+                self.0.supports_deferred_scoring()
             }
             fn supports_action_history(&self) -> bool {
                 self.0.supports_action_history()
@@ -586,6 +599,10 @@ macro_rules! impl_latent_world_model {
 
             fn native_sampler(&self) -> Option<crate::model::NativeSampler<'_>> {
                 self.$field.native_sampler()
+            }
+
+            fn supports_deferred_scoring(&self) -> bool {
+                self.$field.supports_deferred_scoring()
             }
         }
     };

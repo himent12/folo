@@ -8,7 +8,7 @@
 //! asynchronously via `folo_gpu::download_many_async` and pass the decoded slices to
 //! [`TrajectoryAccumulator::accumulate_values`].
 
-use folo_core::{Device, Tensor};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::mix_seed;
 use folo_data::world::Action;
 
@@ -535,35 +535,125 @@ pub(crate) struct BatchEvalOutput {
     pub imagined_steps: usize,
 }
 
-/// Roll out `repeat` latent steps of `step_actions`, accumulating active-branch scores into `acc`
-/// and adding `active_branches * repeat` to `imagined_steps`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rollout_repeat_steps<'a, W: WorldModel>(
-    engine: &mut BatchedRolloutEngine<W>,
-    acc: &mut TrajectoryAccumulator,
-    step_actions: &[Action],
-    active_branches: usize,
-    horizon_step: usize,
-    repeat: usize,
-    scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
-    imagined_steps: &mut usize,
-) -> Result<()> {
-    for r in 0..repeat {
-        let rollout_step = horizon_step * repeat + r;
-        let step = engine.step_batch_latents(step_actions)?;
-        *imagined_steps = imagined_steps.saturating_add(active_branches);
-        acc.accumulate_step_with_context(
-            &step,
-            Some(&engine.state().context),
-            active_branches,
-            horizon_step,
-            r,
-            rollout_step,
-            step_actions,
-            scorer.as_deref_mut(),
-        )?;
+/// Bound retained GPU outputs independently of horizon and action repeat. Each entry
+/// holds only two heads (at most 3 * batch_size floats), never frames or memory.
+const SCORE_BATCH: usize = 16;
+
+/// Scores up to the next planning decision (one candidate chunk or one beam expansion).
+pub(super) struct RolloutScores<'a, 's> {
+    acc: TrajectoryAccumulator,
+    scorer: Option<&'a mut (dyn BranchScorer + 's)>,
+    gpu: Option<folo_gpu::GpuContext>,
+    pending: Vec<[Tensor; 2]>,
+    first_step: usize,
+}
+
+impl<'a, 's> RolloutScores<'a, 's> {
+    pub(super) fn new<W: WorldModel>(
+        engine: &BatchedRolloutEngine<W>,
+        acc: TrajectoryAccumulator,
+        scorer: Option<&'a mut (dyn BranchScorer + 's)>,
+    ) -> Self {
+        let device = engine.state().context.device();
+        let gpu = if !cfg!(target_arch = "wasm32")
+            && scorer.is_none()
+            && device.is_gpu()
+            && engine.model().supports_deferred_scoring()
+            && engine.model().config().predict_reward_done
+        {
+            folo_gpu::context_for(device)
+        } else {
+            None
+        };
+        Self { acc, scorer, gpu, pending: Vec::new(), first_step: 0 }
     }
-    Ok(())
+
+    fn flush(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let gpu = self.gpu.as_ref().expect("queued GPU scores");
+        let refs: Vec<_> = self.pending.as_flattened().iter().collect();
+        let host = folo_gpu::download_many(gpu, &refs)?;
+        self.pending.clear();
+        self.accumulate_pairs(host.as_chunks::<2>().0)
+    }
+
+    fn accumulate_pairs(&mut self, host: &[[Tensor; 2]]) -> Result<()> {
+        for (i, [reward, done]) in host.iter().enumerate() {
+            let rewards = reward.with_f32_slice(|v| decode_symlog_rewards(v, "rewards"))??;
+            let (dones, alive) = done.with_f32_slice(|v| decode_done_logits_f64(v, "done_probs"))??;
+            self.acc.accumulate_f64_probs(self.first_step + i, &rewards, &dones, &alive)?;
+        }
+        Ok(())
+    }
+
+    /// Stage only standard head pairs. An unexpected schema takes the ordinary
+    /// validation path, including its reward-before-logits error order.
+    fn queue(&mut self, step: &BatchedRolloutStep, rollout_step: usize) -> Result<bool> {
+        let (Ok(Some(reward)), Ok(Some(done))) =
+            (step.checked_reward_tensor("rewards"), step.checked_done_logits("done_probs"))
+        else {
+            return Ok(false);
+        };
+        let _ng = no_grad();
+        let cast = |t: &Tensor| -> Result<Tensor> {
+            Ok(narrow_batch(t, step.batch_size(), self.acc.returns.len())?.to_dtype(DType::F32)?)
+        };
+        if self.pending.is_empty() {
+            self.first_step = rollout_step;
+        }
+        self.pending.push([cast(reward)?, cast(done)?]);
+        Ok(true)
+    }
+
+    pub(super) fn rollout_repeat_steps<W: WorldModel>(
+        &mut self,
+        engine: &mut BatchedRolloutEngine<W>,
+        step_actions: &[Action],
+        horizon_step: usize,
+        repeat: usize,
+        imagined_steps: &mut usize,
+    ) -> Result<()> {
+        let active = self.acc.returns.len();
+        for r in 0..repeat {
+            let rollout_step = horizon_step * repeat + r;
+            let step = engine.step_batch_latents(step_actions);
+            // Drain earlier predictions before propagating a later rollout or cast error.
+            let queued = match &step {
+                Ok(s) if self.gpu.is_some() => self.queue(s, rollout_step),
+                _ => Ok(false),
+            };
+            if !matches!(queued, Ok(true))
+                || self.pending.len() == SCORE_BATCH
+                // Do not speculate across a caller-supplied counter's overflow boundary.
+                || engine.state().step == u64::MAX
+                || engine.state().rng_counter == u64::MAX
+            {
+                self.flush()?;
+            }
+            let step = step?;
+            *imagined_steps = imagined_steps.saturating_add(active);
+            if !queued? {
+                self.acc.accumulate_step_with_context(
+                    &step,
+                    Some(&engine.state().context),
+                    active,
+                    horizon_step,
+                    r,
+                    rollout_step,
+                    step_actions,
+                    self.scorer.as_deref_mut(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.flush()?;
+        self.acc.finish_f64()
+    }
 }
 
 /// Repeat the first action to fill unused slots in a nonempty partial batch.
@@ -603,35 +693,166 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
         let chunk_len = chunk.len();
         engine.restore_state(chunk_root_state(root_state, engine.noise_mode(), iter_tag, chunk_idx))?;
 
-        let mut acc = TrajectoryAccumulator::new(
+        let acc = TrajectoryAccumulator::new(
             chunk_len,
             config.discount,
             config.terminal_penalty,
             config.survival_weighting,
         );
 
+        let mut scores = RolloutScores::new(engine, acc, scorer.as_deref_mut());
         for h in 0..horizon {
             step_actions.clear();
             for seq in chunk {
                 step_actions.push(seq[h].clone());
             }
             pad_actions_to_batch(&mut step_actions, batch_size);
-            rollout_repeat_steps(
-                engine,
-                &mut acc,
-                &step_actions,
-                chunk_len,
-                h,
-                repeat,
-                &mut scorer,
-                &mut imagined_steps,
-            )?;
+            scores.rollout_repeat_steps(engine, &step_actions, h, repeat, &mut imagined_steps)?;
         }
 
-        let (chunk_r, chunk_s) = acc.finish_f64()?;
+        let (chunk_r, chunk_s) = scores.finish()?;
         returns.extend(chunk_r);
         survivals.extend(chunk_s);
     }
 
     Ok(BatchEvalOutput { returns, survivals, imagined_steps })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FlowWorldModel, NativeSampler, OdeSolver, SampleConfig, VelocityOutput, WorldActionConfig,
+        WorldModelConfig, WorldScale,
+    };
+    use folo_core::rng::Rng;
+    use folo_nn::Module;
+
+    crate::define_shared_world_model!(Shared);
+
+    // Delegating the ODE sampler says nothing about storage in a single Euler forward.
+    struct ReusedReward {
+        inner: FlowWorldModel,
+        scratch: Tensor,
+    }
+
+    impl Module for ReusedReward {
+        fn visit_children(&self, visit: &mut dyn FnMut(&str, &dyn Module)) {
+            visit("inner", &self.inner);
+        }
+    }
+
+    impl WorldModel for ReusedReward {
+        fn config(&self) -> &WorldModelConfig {
+            self.inner.config()
+        }
+
+        fn native_sampler(&self) -> Option<NativeSampler<'_>> {
+            self.inner.native_sampler()
+        }
+
+        fn predict_velocity(
+            &self,
+            x: &Tensor,
+            context: &Tensor,
+            t: &Tensor,
+            tau: &Tensor,
+            action: &Tensor,
+        ) -> Result<VelocityOutput> {
+            let mut out = self.inner.predict_velocity(x, context, t, tau, action)?;
+            self.scratch.copy_from(out.reward.as_ref().unwrap())?;
+            out.reward = Some(self.scratch.clone());
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn shared_models_preserve_score_storage_contract() -> Result<()> {
+        fn run(model: impl WorldModel, deferred: bool) -> Result<(Vec<f64>, Vec<f64>)> {
+            assert!(model.native_sampler().is_some());
+            assert_eq!(model.supports_deferred_scoring(), deferred);
+            let gpu = model.device().is_gpu();
+            let mut engine = BatchedRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 2, 42)?;
+            // Exercise the actual wrapper on every forward, even after plan warmup.
+            engine.set_plans_enabled(false);
+            let acc = TrajectoryAccumulator::new(2, 0.9, 0.25, true);
+            let mut scores = RolloutScores::new(&engine, acc, None);
+            let mut imagined = 0;
+            for h in 0..=SCORE_BATCH {
+                let actions = [Action::Discrete((h % 2) as u32), Action::Discrete(1)];
+                scores.rollout_repeat_steps(&mut engine, &actions, h, 1, &mut imagined)?;
+                let expected = if deferred && gpu { (h + 1) % SCORE_BATCH } else { 0 };
+                assert_eq!(scores.pending.len(), expected);
+            }
+            scores.finish()
+        }
+
+        let dev = folo_gpu::GpuContext::shared()
+            .ok()
+            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+            .and_then(|_| folo_gpu::init().ok())
+            .unwrap_or(Device::Cpu);
+        let make = || -> Result<FlowWorldModel> {
+            let cfg = WorldModelConfig::new(
+                WorldScale::TinyTest,
+                [8, 8],
+                1,
+                WorldActionConfig::Discrete { num_actions: 2 },
+            )
+            .with_reward_done(true);
+            let mut model = FlowWorldModel::new(cfg, &mut Rng::seed(9))?;
+            model.to_device(dev)?;
+            Ok(model)
+        };
+        let buffered = ReusedReward { inner: make()?, scratch: Tensor::zeros_with([2, 1], DType::F32, dev)? };
+        assert_eq!(run(Shared::new(make()?), true)?, run(Shared::new(buffered), false)?);
+        Ok(())
+    }
+
+    // Exercise the same narrowing, conversion and ordered decode on CPU-only CI.
+    #[test]
+    fn queued_scores_ignore_padding_and_preserve_tails_and_first_error() -> Result<()> {
+        let step = |reward: f32, logit: f32| -> Result<BatchedRolloutStep> {
+            Ok(BatchedRolloutStep {
+                frames: None,
+                raw_latents: Tensor::zeros([3, 1, 1, 1]),
+                reward_tensor: Some(
+                    Tensor::from_vec(vec![reward, -0.5, f32::NAN], [3])?.to_dtype(DType::F16)?,
+                ),
+                done_logits: Some(Tensor::from_vec(vec![0., logit, 20., 0., f32::INFINITY, 0.], [3, 2])?),
+                step: 1,
+            })
+        };
+        let mut direct = TrajectoryAccumulator::new(2, 0.8, 0.25, true);
+        let mut scores = RolloutScores {
+            acc: direct.clone(),
+            scorer: None,
+            gpu: None,
+            pending: Vec::new(),
+            first_step: 0,
+        };
+        for (i, s) in [step(0.25, 40.)?, step(-1., -20.)?].iter().enumerate() {
+            assert!(scores.queue(s, 7 + i)?);
+            direct.accumulate_step(
+                s,
+                2,
+                7 + i,
+                0,
+                7 + i,
+                &[Action::Discrete(0), Action::Discrete(1)],
+                None,
+            )?;
+        }
+        assert!(scores.queue(&step(100., 0.)?, 9)?);
+        assert!(scores.queue(&step(0., f32::NAN)?, 10)?);
+        let pairs = std::mem::take(&mut scores.pending);
+        let err = scores.accumulate_pairs(&pairs).unwrap_err();
+        assert!(err.to_string().contains("symexp(100)"), "{err}");
+        assert_eq!(scores.acc.returns, direct.returns);
+        assert_eq!(scores.acc.survivals, direct.survivals);
+        assert!(scores.acc.survivals[0] > 0. && scores.acc.survivals[0] < f64::EPSILON);
+        let err = scores.accumulate_pairs(&pairs[3..]).unwrap_err();
+        assert!(err.to_string().contains("non-finite logits"), "{err}");
+        Ok(())
+    }
 }

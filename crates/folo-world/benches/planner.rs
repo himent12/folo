@@ -3,7 +3,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{GpuBenchEnv, build_latent_flow, build_pixel_flow, fmt_refusal, time_ms};
+use std::time::Instant;
+
+use common::{GpuBenchEnv, build_latent_flow, build_pixel_flow, fmt_refusal};
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor};
 use folo_data::world::ActionSpace;
@@ -19,6 +21,7 @@ fn bench_planner_suite<W: WorldModel>(
     decisions: usize,
 ) {
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1);
+    let gpu = folo_gpu::context_for(dev).unwrap();
     let configs = [
         ("BeamSearch (H=4, W=4, A=4 -> B=16)", PlannerConfig::beam_search(4, 4).with_seed(42), 16usize),
         ("CEM (H=4, N=16, E=4, it=2)", PlannerConfig::cem(4, 16, 4, 2).with_seed(42), 16usize),
@@ -34,17 +37,26 @@ fn bench_planner_suite<W: WorldModel>(
         for _ in 0..2 {
             let _ = planner.plan_from_state(&root_state).unwrap();
         }
+        // Both heads are enabled. Each decision waits for its scores, including
+        // the final one. Keep the warmup fence out of the work counters.
+        gpu.sync().unwrap();
+        let before = gpu.work_stats();
         let rep0 = planner.engine().plan_replays();
         let mut last = None;
-        let ms = time_ms(dev, 0, decisions, |_| {
+        let start = Instant::now();
+        for _ in 0..decisions {
             last = Some(planner.plan_from_state(&root_state).unwrap());
-        });
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / decisions as f64;
+        let after = gpu.work_stats();
+        let waits = (after.spin_waits - before.spin_waits) + (after.blocked_waits - before.blocked_waits);
         let res = last.unwrap();
         println!(
-            "{label:<36} | {ms:7.2} ms/dec ({:6.1} Hz) | br={:<3} steps={:<3} | replays={}{}",
+            "{label:<36} | {ms:7.2} ms/dec ({:6.1} Hz) | br={:<3} steps={:<3} | waits={waits} submits={} replays={}{}",
             1000.0 / ms,
             res.branches_evaluated,
             res.imagined_steps,
+            after.submissions - before.submissions,
             planner.engine().plan_replays() - rep0,
             fmt_refusal(planner.engine().plan_refusal())
         );
