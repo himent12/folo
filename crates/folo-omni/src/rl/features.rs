@@ -718,9 +718,12 @@ pub fn extract_rl_features_from_future_mode(
             && let Some(p) = prev_n3
         {
             ensure_omni!(
-                p.dims() == [b, cn3, h3, w3],
-                "{CALLER}: prev_n3 shape {:?} != f3 shape [{b}, {cn3}, {h3}, {w3}]",
-                p.dims()
+                p.dims() == [b, cn3, h3, w3] && p.device() == f3.device() && p.dtype().is_float(),
+                "{CALLER}: prev_n3 ({:?}, {:?}, {:?}) incompatible with f3 ([{b}, {cn3}, {h3}, {w3}], {:?})",
+                p.dims(),
+                p.dtype(),
+                p.device(),
+                f3.device()
             );
         }
         let neck = OmniNeckFeatures {

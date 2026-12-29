@@ -184,13 +184,16 @@ impl Environment for RecordingEnv {
     }
 }
 
-/// Transparent wrapper with a counting codec verifying each unique frame in `collect_env_episodes`
-/// is encoded once under `no_grad()` (never `context_len + 1` times per step).
+/// Transparent wrapper with a counting codec (intentionally leaving `encode_neg_one` at its
+/// default trait impl) verifying each unique frame in `collect_env_episodes` is encoded once via
+/// `encode(&pixels_01)` under `no_grad()` with exact `U8_TO_ZERO_ONE_LUT` inputs (zero rounding
+/// drift from `[-1, 1] -> [0, 1]` conversion).
 struct CountingCodec {
     inner: WorldVae,
     encode_calls: Arc<AtomicUsize>,
     encode_frames: Arc<AtomicUsize>,
     saw_grad_enabled: Arc<AtomicBool>,
+    saw_non_lut01_pixel: Arc<AtomicBool>,
 }
 
 impl SpatialCodec for CountingCodec {
@@ -206,21 +209,19 @@ impl SpatialCodec for CountingCodec {
         if is_grad_enabled() {
             self.saw_grad_enabled.store(true, Ordering::SeqCst);
         }
-        self.inner.encode(pixels)
-    }
-    fn encode_neg_one(&self, pixels_neg_one: &Tensor) -> folo_world::Result<Tensor> {
-        self.encode_calls.fetch_add(1, Ordering::SeqCst);
-        self.encode_frames.fetch_add(pixels_neg_one.dims()[0], Ordering::SeqCst);
-        if is_grad_enabled() {
-            self.saw_grad_enabled.store(true, Ordering::SeqCst);
+        let vals = pixels.to_vec::<f32>()?;
+        let mut exact_lut = [0u32; 256];
+        for (i, slot) in exact_lut.iter_mut().enumerate() {
+            let v = if i == 255 { 1.0f32 } else { (i as f32) * (1.0 / 255.0) };
+            *slot = v.to_bits();
         }
-        self.inner.encode_neg_one(pixels_neg_one)
+        if vals.iter().any(|v| !exact_lut.contains(&v.to_bits())) {
+            self.saw_non_lut01_pixel.store(true, Ordering::SeqCst);
+        }
+        self.inner.encode(pixels)
     }
     fn decode(&self, latents: &Tensor) -> folo_world::Result<Tensor> {
         self.inner.decode(latents)
-    }
-    fn decode_neg_one(&self, latents: &Tensor) -> folo_world::Result<Tensor> {
-        self.inner.decode_neg_one(latents)
     }
 }
 
@@ -264,15 +265,15 @@ impl OmniModel for CountingLatentModel {
 #[test]
 fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_errors() {
     // 1. Discrete (greedy & stochastic) + Continuous (greedy & stochastic) across all feature modes,
-    //    checking exact action trajectories, reports, and post-collection training state against a
-    //    reference trainer seeded with the same episodes.
-    for (env_name, continuous, mode, greedy, ctx_len, mem_ch, use_o2o, force_done0) in [
-        ("arena", false, OmniRlFeatureMode::LegacyPool, true, 4, 4, false, false),
-        ("arena", false, OmniRlFeatureMode::GeoSpatial, false, 4, 4, false, false),
-        ("arena", false, OmniRlFeatureMode::GeoSpatial, true, 3, 0, true, true),
-        ("arena", false, OmniRlFeatureMode::ObjectRelations, false, 4, 4, false, false),
-        ("drive", true, OmniRlFeatureMode::GeoSpatial, true, 4, 4, false, false),
-        ("drive", true, OmniRlFeatureMode::ObjectRelations, false, 2, 0, false, false),
+    //    including step-0 and mid-episode termination, checking exact action trajectories and
+    //    post-collection training state against an independent full-window reference.
+    for (env_name, continuous, mode, greedy, ctx_len, mem_ch, use_o2o, force_done_step) in [
+        ("arena", false, OmniRlFeatureMode::LegacyPool, true, 4, 4, false, None),
+        ("arena", false, OmniRlFeatureMode::GeoSpatial, false, 4, 4, false, Some(2)),
+        ("arena", false, OmniRlFeatureMode::GeoSpatial, true, 3, 0, true, Some(0)),
+        ("arena", false, OmniRlFeatureMode::ObjectRelations, false, 4, 4, false, None),
+        ("drive", true, OmniRlFeatureMode::GeoSpatial, true, 4, 4, false, Some(2)),
+        ("drive", true, OmniRlFeatureMode::ObjectRelations, false, 2, 0, false, None),
     ] {
         let mut env = RecordingEnv::new(
             create_env(
@@ -281,9 +282,7 @@ fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_er
             )
             .unwrap(),
         );
-        if force_done0 {
-            env.force_done_step = Some(0);
-        }
+        env.force_done_step = force_done_step;
         let space = env.action_space();
         let act_cfg = WorldActionConfig::from_action_space(&space).unwrap();
         let classes = vec!["player".into(), "star".into(), "bouncer".into(), "wall".into()];
@@ -333,79 +332,79 @@ fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_er
         let rep = tr.collect_env_episodes(&mut env, 2, 5, greedy, None).unwrap();
         assert_eq!(rep.episodes_collected, 2);
         assert_eq!(rep.total_pool_episodes, 3);
-        if force_done0 {
-            assert_eq!(rep.transitions_collected, 2, "early-term at step 0 should collect 1 step/ep");
+        if let Some(d_step) = force_done_step {
+            assert_eq!(
+                rep.transitions_collected,
+                2 * (d_step + 1),
+                "early-term at step {d_step} should collect {} steps/ep",
+                d_step + 1
+            );
         } else {
             assert!(rep.transitions_collected >= 2);
         }
         assert_eq!(env.actions.len(), rep.transitions_collected);
 
-        // Verify post-collection imagination + offline critic + BC training matches an independent
-        // reference built via full-window OmniRolloutEngine::reset + select_action (for greedy
-        // rollouts) and repeats identically across fresh trainers.
+        // Verify both greedy AND stochastic action trajectories match an independent full-window
+        // OmniRolloutEngine::reset_frames + select_action reference (using the same trainer RNG
+        // seed stream), and for greedy rollouts (where trainer RNG is untouched) verify exact
+        // post-collection training parity against from_episodes / build_cached_episode.
+        let mut ref_env = RecordingEnv::new(
+            create_env(
+                env_name,
+                EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 12, continuous: Some(continuous) },
+            )
+            .unwrap(),
+        );
+        ref_env.force_done_step = force_done_step;
+        let mut ref_rng = Rng::seed(folo_data::mix_seed(&[tcfg.seed, 0x524C_5452]));
+        let mut ref_eps = vec![seed_ep.clone()];
+        for &ep_seed in &env.seeds {
+            let first = ref_env.reset(ep_seed).frame;
+            let mut raw = vec![first];
+            let (mut acts_d, mut acts_c, mut rews, mut dns) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..5 {
+                let win = &raw[raw.len().saturating_sub(ctx_len)..];
+                let eng = rollout_reset(model.clone_weights().unwrap(), win, 1, true, ep_seed);
+                let act = ac.select_action(&model, &eng.fork_state(), &space, greedy, &mut ref_rng).unwrap();
+                let out = ref_env.step(&act);
+                raw.push(out.frame);
+                match &act {
+                    Action::Discrete(i) => acts_d.push(*i),
+                    Action::Continuous(v) => acts_c.extend_from_slice(v),
+                }
+                rews.push(out.reward);
+                dns.push(out.done);
+                if out.done != DoneFlag::Running {
+                    break;
+                }
+            }
+            let mut frames_f32 = Vec::with_capacity(raw.len() * 3 * 32 * 32);
+            for img in &raw {
+                for c in 0..3 {
+                    for p in 0..(32 * 32) {
+                        let b = img.data[p * 3 + c];
+                        frames_f32.push(if b == 255 { 1.0 } else { f32::from(b) * (2.0 / 255.0) - 1.0 });
+                    }
+                }
+            }
+            ref_eps.push(OmniRlEpisode {
+                num_frames: raw.len(),
+                frame_shape: [3, 32, 32],
+                frames: frames_f32,
+                actions_discrete: acts_d,
+                actions_continuous: acts_c,
+                rewards: Some(rews),
+                dones: dns,
+            });
+        }
+        assert_eq!(
+            env.actions, ref_env.actions,
+            "actions diverged from full-window reference on {env_name} {mode:?} greedy={greedy}"
+        );
+        let train1 = tr.train_iterations(2).unwrap();
+        assert_finite_training(&train1, 2);
         if greedy {
-            let mut ref_env = RecordingEnv::new(
-                create_env(
-                    env_name,
-                    EnvConfig {
-                        resolution: [32, 32],
-                        fps: 15.0,
-                        max_steps: 12,
-                        continuous: Some(continuous),
-                    },
-                )
-                .unwrap(),
-            );
-            if force_done0 {
-                ref_env.force_done_step = Some(0);
-            }
-            let mut ref_rng = Rng::seed(1);
-            let mut ref_eps = vec![seed_ep.clone()];
-            for &ep_seed in &env.seeds {
-                let first = ref_env.reset(ep_seed).frame;
-                let mut raw = vec![first];
-                let (mut acts_d, mut acts_c, mut rews, mut dns) =
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                for _ in 0..5 {
-                    let win = &raw[raw.len().saturating_sub(ctx_len)..];
-                    let eng = rollout_reset(model.clone_weights().unwrap(), win, 1, true, ep_seed);
-                    let act =
-                        ac.select_action(&model, &eng.fork_state(), &space, true, &mut ref_rng).unwrap();
-                    let out = ref_env.step(&act);
-                    raw.push(out.frame);
-                    match &act {
-                        Action::Discrete(i) => acts_d.push(*i),
-                        Action::Continuous(v) => acts_c.extend_from_slice(v),
-                    }
-                    rews.push(out.reward);
-                    dns.push(out.done);
-                    if out.done != DoneFlag::Running {
-                        break;
-                    }
-                }
-                let mut frames_f32 = Vec::with_capacity(raw.len() * 3 * 32 * 32);
-                for img in &raw {
-                    for c in 0..3 {
-                        for p in 0..(32 * 32) {
-                            let b = img.data[p * 3 + c];
-                            frames_f32.push(if b == 255 { 1.0 } else { f32::from(b) * (2.0 / 255.0) - 1.0 });
-                        }
-                    }
-                }
-                ref_eps.push(OmniRlEpisode {
-                    num_frames: raw.len(),
-                    frame_shape: [3, 32, 32],
-                    frames: frames_f32,
-                    actions_discrete: acts_d,
-                    actions_continuous: acts_c,
-                    rewards: Some(rews),
-                    dones: dns,
-                });
-            }
-            assert_eq!(
-                env.actions, ref_env.actions,
-                "greedy actions diverged from reference on {env_name} {mode:?}"
-            );
             let mut tr_ref = OmniRlTrainer::from_episodes(
                 model.clone_weights().unwrap(),
                 ac.clone_weights().unwrap(),
@@ -414,42 +413,16 @@ fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_er
                 ref_eps,
             )
             .unwrap();
-            let train1 = tr.train_iterations(2).unwrap();
             let train_ref = tr_ref.train_iterations(2).unwrap();
-            assert_finite_training(&train1, 2);
             assert_eq!(
                 train1, train_ref,
                 "post-collect training diverged from build_cached_episode on {env_name} {mode:?}"
             );
-        } else {
-            let mut env2 = RecordingEnv::new(
-                create_env(
-                    env_name,
-                    EnvConfig {
-                        resolution: [32, 32],
-                        fps: 15.0,
-                        max_steps: 12,
-                        continuous: Some(continuous),
-                    },
-                )
-                .unwrap(),
-            );
-            if force_done0 {
-                env2.force_done_step = Some(0);
-            }
-            let mut tr2 = OmniRlTrainer::from_episodes(model, ac, space, tcfg, vec![seed_ep]).unwrap();
-            let rep2 = tr2.collect_env_episodes(&mut env2, 2, 5, greedy, None).unwrap();
-            assert_eq!(env.actions, env2.actions, "non-deterministic actions on {env_name} {mode:?}");
-            assert_eq!(rep, rep2);
-
-            let train1 = tr.train_iterations(2).unwrap();
-            let train2 = tr2.train_iterations(2).unwrap();
-            assert_finite_training(&train1, 2);
-            assert_eq!(train1, train2);
         }
     }
 
-    // 2. Error guards: NaN reward and pixel_perception=true must fail cleanly without mutating pool.
+    // 2. Error guards: NaN reward, NaN continuous policy action (caught before env.step!), and
+    //    pixel_perception=true must fail cleanly without mutating the replay pool.
     let mcfg = tiny_arena_model_cfg(2, 0);
     let mut nan_env = RecordingEnv::new(super::arena_env(32, 4));
     nan_env.force_nan_reward = true;
@@ -465,6 +438,63 @@ fn collect_env_episodes_single_pass_parity_discrete_continuous_early_term_and_er
     assert!(matches!(err, OmniError::Invalid(ref m) if m.contains("non-finite")), "unexpected err: {err:?}");
     assert_eq!(nan_env.actions.len(), 2, "NaN reward is validated after episode completion");
     assert_eq!(tr.num_episodes(), 1, "failed collect must not mutate replay pool");
+
+    // NaN continuous policy output must be caught before calling env.step.
+    let mut nan_cont_env = RecordingEnv::new(
+        create_env(
+            "drive",
+            EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 6, continuous: Some(true) },
+        )
+        .unwrap(),
+    );
+    let cspace = nan_cont_env.action_space();
+    let ccfg = OmniModelConfig::new(
+        OmniScale::TinyTest,
+        [32, 32],
+        4,
+        4,
+        WorldActionConfig::from_action_space(&cspace).unwrap(),
+    )
+    .with_class_names(common::arena_classes());
+    let nan_ac = new_ac(
+        OmniActorCriticConfig::for_model_mode(&ccfg, OmniRlFeatureMode::GeoSpatial)
+            .with_hidden_dim(16)
+            .with_num_layers(1)
+            .with_num_critics(1),
+        1305,
+    );
+    {
+        let _ng = no_grad();
+        for nt in nan_ac.actor.named_tensors() {
+            let nans =
+                Tensor::from_vec(vec![f32::NAN; nt.tensor.numel()], nt.tensor.dims().to_vec()).unwrap();
+            nt.tensor.copy_from(&nans).unwrap();
+        }
+    }
+    let cseed = OmniRlEpisode {
+        num_frames: 2,
+        frame_shape: [3, 32, 32],
+        frames: vec![0.0; 2 * 3 * 32 * 32],
+        actions_discrete: Vec::new(),
+        actions_continuous: vec![0.0; cspace.size()],
+        rewards: Some(vec![0.0]),
+        dones: vec![DoneFlag::Running],
+    };
+    let mut ctr = OmniRlTrainer::from_episodes(
+        new_perturbed_model(ccfg, 1304),
+        nan_ac,
+        cspace,
+        rl_cfg(1, 2, 1, 1306),
+        vec![cseed],
+    )
+    .unwrap();
+    let cerr = ctr.collect_env_episodes(&mut nan_cont_env, 1, 4, true, None).unwrap_err();
+    assert!(
+        matches!(cerr, OmniError::Invalid(ref m) if m.contains("non-finite")),
+        "unexpected err: {cerr:?}"
+    );
+    assert!(nan_cont_env.actions.is_empty(), "non-finite continuous action must fail before env.step");
+    assert_eq!(ctr.num_episodes(), 1, "failed collect must not mutate replay pool");
 
     // pixel_perception=true error guard before stepping (latent_channels=3 at 128x128 -> 32x32
     // allows constructing the trainer from seed latent frames, then collect_env_episodes rejects
@@ -513,13 +543,17 @@ fn collect_env_episodes_encodes_each_latent_frame_exactly_once_under_no_grad() {
     let encode_calls = Arc::new(AtomicUsize::new(0));
     let encode_frames = Arc::new(AtomicUsize::new(0));
     let saw_grad_enabled = Arc::new(AtomicBool::new(false));
+    let saw_non_lut01_pixel = Arc::new(AtomicBool::new(false));
+    let vae_ref =
+        WorldVae::new(WorldVaeConfig::new(4, 4).with_base_channels(8), &mut Rng::seed(1401)).unwrap();
     let model = CountingLatentModel {
-        omni,
+        omni: omni.clone_weights().unwrap(),
         codec: CountingCodec {
             inner: vae,
             encode_calls: encode_calls.clone(),
             encode_frames: encode_frames.clone(),
             saw_grad_enabled: saw_grad_enabled.clone(),
+            saw_non_lut01_pixel: saw_non_lut01_pixel.clone(),
         },
     };
     let ac = new_ac(
@@ -538,20 +572,84 @@ fn collect_env_episodes_encodes_each_latent_frame_exactly_once_under_no_grad() {
         rewards: Some(vec![0.0]),
         dones: vec![DoneFlag::Running],
     };
-    let mut env = super::arena_env(128, 10);
+    let mut env = RecordingEnv::new(super::arena_env(128, 10));
+    let tcfg = rl_cfg(1, 2, 1, 1404);
     let mut tr = OmniRlTrainer::from_episodes(
         model,
-        ac,
-        env.action_space().clone(),
-        rl_cfg(1, 2, 1, 1404),
-        vec![seed_ep],
+        ac.clone_weights().unwrap(),
+        env.action_space(),
+        tcfg.clone(),
+        vec![seed_ep.clone()],
     )
     .unwrap();
 
-    let rep = tr.collect_env_episodes(env.as_mut(), 2, 4, true, None).unwrap();
+    let rep = tr.collect_env_episodes(&mut env, 2, 4, true, None).unwrap();
     let expected_unique_frames = rep.transitions_collected + rep.episodes_collected;
     assert_eq!(encode_calls.load(Ordering::SeqCst), expected_unique_frames);
     assert_eq!(encode_frames.load(Ordering::SeqCst), expected_unique_frames);
     assert!(!saw_grad_enabled.load(Ordering::SeqCst), "codec.encode must run under no_grad()");
-    assert_finite_training(&tr.train_iterations(1).unwrap(), 1);
+    assert!(
+        !saw_non_lut01_pixel.load(Ordering::SeqCst),
+        "custom codec.encode must receive exact U8_TO_ZERO_ONE_LUT [0, 1] inputs"
+    );
+    let train_collected = tr.train_iterations(1).unwrap();
+    assert_finite_training(&train_collected, 1);
+
+    // Cross-check bit-exact training parity against an independent LatentOmniModel trainer seeded
+    // with the exact same episodes encoded via vae_ref.encode(&pixels_01) -> build_cached_episode.
+    let mut ref_env = super::arena_env(128, 10);
+    let mut ref_eps = vec![seed_ep];
+    let mut act_cursor = 0usize;
+    for &ep_seed in &env.seeds {
+        let mut raw = vec![ref_env.reset(ep_seed).frame];
+        let (mut acts_d, mut rews, mut dns) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let act = env.actions[act_cursor].clone();
+            act_cursor += 1;
+            let out = ref_env.step(&act);
+            raw.push(out.frame);
+            let Action::Discrete(i) = act else { unreachable!() };
+            acts_d.push(i);
+            rews.push(out.reward);
+            dns.push(out.done);
+            if out.done != DoneFlag::Running {
+                break;
+            }
+        }
+        let mut lat_frames = Vec::with_capacity(raw.len() * 4 * 32 * 32);
+        let _ng = no_grad();
+        for img in &raw {
+            let mut rgb = vec![0.0f32; 3 * 128 * 128];
+            for c in 0..3 {
+                for p in 0..(128 * 128) {
+                    let b = img.data[p * 3 + c];
+                    rgb[c * 128 * 128 + p] = if b == 255 { 1.0 } else { f32::from(b) * (1.0 / 255.0) };
+                }
+            }
+            let z = vae_ref.encode(&Tensor::from_vec(rgb, [1, 3, 128, 128]).unwrap()).unwrap();
+            lat_frames.extend(z.to_vec::<f32>().unwrap());
+        }
+        ref_eps.push(OmniRlEpisode {
+            num_frames: raw.len(),
+            frame_shape: [4, 32, 32],
+            frames: lat_frames,
+            actions_discrete: acts_d,
+            actions_continuous: Vec::new(),
+            rewards: Some(rews),
+            dones: dns,
+        });
+    }
+    let mut tr_ref = OmniRlTrainer::from_episodes(
+        LatentOmniModel::new(omni, vae_ref).unwrap(),
+        ac,
+        ref_env.action_space(),
+        tcfg,
+        ref_eps,
+    )
+    .unwrap();
+    assert_eq!(
+        train_collected,
+        tr_ref.train_iterations(1).unwrap(),
+        "LatentOmniModel collect_env_episodes diverged from build_cached_episode"
+    );
 }

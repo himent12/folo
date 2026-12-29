@@ -227,26 +227,28 @@ pub(crate) fn map_encoded_episodes<M: OmniModel, T>(
             let orig_size = ds.episode_resolution(ep);
             let trans = ds.get_transitions(ep)?;
             let dones = trans.dones.unwrap_or_else(|| vec![DoneFlag::Running; n - 1]);
+            let pack_frame = |fi: usize, dst: &mut [f32], to_neg_one: bool| -> Result<()> {
+                let owned_resized;
+                let rgb: &[u8] = if orig_size == image_size
+                    && let Some(raw) = ds.get_raw_rgb24(ep, fi)
+                    && raw.len() == rgb_frame_bytes
+                {
+                    raw
+                } else {
+                    owned_resized = resize_frame(&ds.get_frame(ep, fi)?, image_size, ResizeMode::default());
+                    &owned_resized.data
+                };
+                if to_neg_one {
+                    pack_rgb_neg_one(rgb, image_size[0] as usize, image_size[1] as usize, dst);
+                } else {
+                    pack_rgb_01(rgb, image_size[0] as usize, image_size[1] as usize, dst);
+                }
+                Ok(())
+            };
             let encoded = if is_pixel_id {
                 let mut buf = vec![0.0f32; n * rgb_frame_bytes];
                 for fi in 0..n {
-                    let owned_resized;
-                    let rgb: &[u8] = if orig_size == image_size
-                        && let Some(raw) = ds.get_raw_rgb24(ep, fi)
-                        && raw.len() == rgb_frame_bytes
-                    {
-                        raw
-                    } else {
-                        owned_resized =
-                            resize_frame(&ds.get_frame(ep, fi)?, image_size, ResizeMode::default());
-                        &owned_resized.data
-                    };
-                    pack_rgb_neg_one(
-                        rgb,
-                        image_size[0] as usize,
-                        image_size[1] as usize,
-                        &mut buf[fi * rgb_frame_bytes..(fi + 1) * rgb_frame_bytes],
-                    );
+                    pack_frame(fi, &mut buf[fi * rgb_frame_bytes..(fi + 1) * rgb_frame_bytes], true)?;
                 }
                 buf
             } else {
@@ -256,25 +258,13 @@ pub(crate) fn map_encoded_episodes<M: OmniModel, T>(
                     let chunk_len = end - start;
                     let mut rgb_buf = vec![0.0f32; chunk_len * rgb_frame_bytes];
                     for (bi, fi) in (start..end).enumerate() {
-                        let owned_resized;
-                        let rgb: &[u8] = if orig_size == image_size
-                            && let Some(raw) = ds.get_raw_rgb24(ep, fi)
-                            && raw.len() == rgb_frame_bytes
-                        {
-                            raw
-                        } else {
-                            owned_resized =
-                                resize_frame(&ds.get_frame(ep, fi)?, image_size, ResizeMode::default());
-                            &owned_resized.data
-                        };
-                        pack_rgb_neg_one(
-                            rgb,
-                            image_size[0] as usize,
-                            image_size[1] as usize,
+                        pack_frame(
+                            fi,
                             &mut rgb_buf[bi * rgb_frame_bytes..(bi + 1) * rgb_frame_bytes],
-                        );
+                            false,
+                        )?;
                     }
-                    buf.extend_from_slice(&encode_rgb_neg_one_chunk(
+                    buf.extend_from_slice(&encode_rgb_chunk(
                         codec,
                         rgb_buf,
                         chunk_len,
@@ -316,11 +306,12 @@ pub(crate) fn encode_single_image(
     };
     let (w, h) = (target_size[0] as usize, target_size[1] as usize);
     let mut rgb_buf = vec![0.0f32; w * h * 3];
-    pack_rgb_neg_one(&src.data, w, h, &mut rgb_buf);
     if codec.is_pixel_identity() && codec.latent_channels() == 3 && codec.spatial_downsample() == 1 {
+        pack_rgb_neg_one(&src.data, w, h, &mut rgb_buf);
         return Ok(rgb_buf);
     }
-    encode_rgb_neg_one_chunk(codec, rgb_buf, 1, h, w, device)
+    pack_rgb_01(&src.data, w, h, &mut rgb_buf);
+    encode_rgb_chunk(codec, rgb_buf, 1, h, w, device)
 }
 
 /// Encode one already-resized RGB image into both flat CPU `F32` operating-space values (for
@@ -346,9 +337,9 @@ pub(crate) fn encode_single_frame_tensor(
         img.data.len()
     );
     let [c_z, op_h, op_w] = op_shape;
-    let mut neg1 = vec![0.0f32; w * h * 3];
-    pack_rgb_neg_one(&img.data, w, h, &mut neg1);
     if codec.is_pixel_identity() && c_z == 3 && op_w == w && op_h == h {
+        let mut neg1 = vec![0.0f32; w * h * 3];
+        pack_rgb_neg_one(&img.data, w, h, &mut neg1);
         let dev_t = crate::engine::cast_dtype_device(
             Tensor::from_slice(&neg1, [1, c_z, op_h, op_w])?,
             weight_dtype,
@@ -356,8 +347,10 @@ pub(crate) fn encode_single_frame_tensor(
         )?;
         return Ok((neg1, dev_t));
     }
-    let inp = move_to(Tensor::from_vec(neg1, [1, 3, h, w])?, device)?;
-    let z = with_autocast(false, || codec.encode_neg_one(&inp))?;
+    let mut rgb_buf = vec![0.0f32; w * h * 3];
+    pack_rgb_01(&img.data, w, h, &mut rgb_buf);
+    let inp = move_to(Tensor::from_vec(rgb_buf, [1, 3, h, w])?, device)?;
+    let z = with_autocast(false, || codec.encode(&inp))?;
     ensure_omni!(
         z.dims() == [1, c_z, op_h, op_w],
         "encode_single_frame_tensor: codec returned {:?}, expected [1, {c_z}, {op_h}, {op_w}]",
@@ -761,18 +754,31 @@ fn reset_clamped_start(ep: &OmniRlEpisode, t: usize, context_len: usize) -> usiz
     (window_start..scan_end).rev().find(|&k| ep.dones[k] != DoneFlag::Running).map_or(window_start, |k| k + 1)
 }
 
-fn encode_rgb_neg_one_chunk(
+fn encode_rgb_chunk(
     codec: &dyn SpatialCodec,
-    neg_one_buf: Vec<f32>,
+    rgb_buf: Vec<f32>,
     chunk_len: usize,
     h: usize,
     w: usize,
     device: Device,
 ) -> Result<Vec<f32>> {
-    let cpu_rgb = Tensor::from_vec(neg_one_buf, [chunk_len, 3, h, w])?;
+    let cpu_rgb = Tensor::from_vec(rgb_buf, [chunk_len, 3, h, w])?;
     let inp = if codec.is_pixel_identity() { cpu_rgb } else { move_to(cpu_rgb, device)? };
-    let z = with_autocast(false, || codec.encode_neg_one(&inp))?;
+    let z = with_autocast(false, || codec.encode(&inp))?;
     download_f32_vec(&z)
+}
+
+#[inline]
+fn pack_rgb_01(rgb: &[u8], w: usize, h: usize, dst: &mut [f32]) {
+    let lut = &crate::engine::helpers::U8_TO_ZERO_ONE_LUT;
+    let plane = w * h;
+    let (r, rest) = dst.split_at_mut(plane);
+    let (g, b) = rest.split_at_mut(plane);
+    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        r[idx] = lut[px[0] as usize];
+        g[idx] = lut[px[1] as usize];
+        b[idx] = lut[px[2] as usize];
+    }
 }
 
 #[inline]

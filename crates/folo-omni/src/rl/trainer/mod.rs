@@ -7,7 +7,7 @@ mod updates;
 
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad, with_autocast};
-use folo_data::world::{ActionSpace, DoneFlag, Environment, ResizeMode, WorldDataset, resize_frame};
+use folo_data::world::{Action, ActionSpace, DoneFlag, Environment, ResizeMode, WorldDataset, resize_frame};
 use folo_data::{Image, mix_seed};
 use folo_nn::Module;
 use folo_nn::amp::GradScaler;
@@ -476,12 +476,20 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             None
         };
 
+        const MAX_INIT_STEPS: usize = 64;
+        const MAX_INIT_FLOATS: usize = 4 * 1024 * 1024;
+        let init_steps = max_steps.min(MAX_INIT_STEPS);
+        let init_frames = init_steps.saturating_add(1);
+
         let (mut total_return, mut total_steps) = (0.0f64, 0usize);
         for ep_i in 0..num_episodes {
             let ep_seed = mix_seed(&[self.cfg.seed, self.episodes.len() as u64, ep_i as u64, 0x4459_4E41]);
             let reset_frame = normalize_frame(env.reset(ep_seed).frame);
-            let (mut actions, mut rewards, mut dones) =
-                (Vec::with_capacity(max_steps), Vec::with_capacity(max_steps), Vec::with_capacity(max_steps));
+            let (mut actions, mut rewards, mut dones) = (
+                Vec::with_capacity(init_steps),
+                Vec::with_capacity(init_steps),
+                Vec::with_capacity(init_steps),
+            );
             let mut ep_ret = 0.0f64;
 
             let (episode, prebuilt) = if let Some(pcfg) = planner_cfg {
@@ -551,13 +559,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     self.cfg.device,
                     weight_dt,
                 )?;
-                let mut encoded_frames = Vec::with_capacity((max_steps + 1) * frame_elems);
+                let init_frame_cap =
+                    init_frames.saturating_mul(frame_elems).min(MAX_INIT_FLOATS).max(frame_elems);
+                let init_feat_cap =
+                    init_frames.saturating_mul(feature_dim).min(MAX_INIT_FLOATS).max(feature_dim);
+                let mut encoded_frames = Vec::with_capacity(init_frame_cap);
                 encoded_frames.extend_from_slice(&first_host);
                 let is_cpu = self.cfg.device.is_cpu();
-                let mut cached_features =
-                    if is_cpu { Vec::with_capacity((max_steps + 1) * feature_dim) } else { Vec::new() };
-                let mut gpu_feat_rows = if is_cpu { Vec::new() } else { Vec::with_capacity(max_steps + 1) };
-                let mut successor_dets = need_dets.then(|| Vec::with_capacity(max_steps));
+                let mut cached_features = if is_cpu { Vec::with_capacity(init_feat_cap) } else { Vec::new() };
+                let mut gpu_feat_rows = if is_cpu { Vec::new() } else { Vec::with_capacity(init_frames) };
+                let mut successor_dets = need_dets.then(|| Vec::with_capacity(init_steps));
                 let mut prev_n3: Option<Tensor> = None;
 
                 for step_idx in 0..max_steps {
@@ -594,6 +605,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                             &mut self.rng,
                         )
                     })?;
+                    validate_collected_action(&action, &self.action_space)?;
 
                     let out = env.step(&action);
                     let next_frame = normalize_frame(out.frame);
@@ -639,6 +651,13 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 }
                 if let (Some(dst), Some(dets)) = (successor_dets.as_mut(), last_dets) {
                     dst.push(dets);
+                }
+
+                if encoded_frames.capacity() > encoded_frames.len().saturating_add(frame_elems) {
+                    encoded_frames.shrink_to_fit();
+                }
+                if cached_features.capacity() > cached_features.len().saturating_add(feature_dim) {
+                    cached_features.shrink_to_fit();
                 }
 
                 let num_frames = actions.len() + 1;
@@ -753,6 +772,38 @@ pub(super) fn build_rollout_state<M: OmniModel>(
         seed,
         philox_counter: 0,
     })
+}
+
+fn validate_collected_action(action: &Action, action_space: &ActionSpace) -> Result<()> {
+    match (action, action_space) {
+        (Action::Discrete(idx), ActionSpace::Discrete { names }) => {
+            ensure_omni!(
+                (*idx as usize) < names.len(),
+                "OmniRlTrainer::collect_env_episodes: discrete action {idx} >= num_actions ({})",
+                names.len()
+            );
+            Ok(())
+        }
+        (Action::Continuous(vals), ActionSpace::Continuous { dim, low, high, .. }) => {
+            ensure_omni!(
+                vals.len() == *dim,
+                "OmniRlTrainer::collect_env_episodes: continuous action len ({}) != {dim}",
+                vals.len()
+            );
+            for (d, &v) in vals.iter().enumerate() {
+                ensure_omni!(
+                    v.is_finite() && v >= low[d] && v <= high[d],
+                    "OmniRlTrainer::collect_env_episodes: continuous action[{d}] ({v}) is non-finite or outside [{}, {}]",
+                    low[d],
+                    high[d]
+                );
+            }
+            Ok(())
+        }
+        _ => Err(OmniError::Invalid(format!(
+            "OmniRlTrainer::collect_env_episodes: action {action:?} does not match action_space {action_space:?}"
+        ))),
+    }
 }
 
 /// Evaluate one operating-space frame `[1, C_z, H_op, W_op]` once through perception, extracting
