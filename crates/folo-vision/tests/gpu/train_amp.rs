@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{
-    assert_gpu_resume_bit_exact, capture_stem_weight, ckpt_tensors, close_slice, f32s, gpu_train_cfg, on_dev,
-    poison_restore_opts, stopping_opts, synth_data,
+    assert_ckpts_eq, assert_gpu_resume_bit_exact, capture_stem_weight, ckpt_tensors, close_slice, f32s,
+    gpu_train_cfg, on_dev, poison_restore_opts, stopping_opts, synth_data,
 };
 use crate::common::{
     assert_frontier_v2_gauge_norm_and_fuse, frontier_v2_gauge_fixture, patch_safetensors_meta,
@@ -26,6 +26,61 @@ use folo_vision::train::{AMP_KEY, GaugeNormReport, ResumeOverrides, apply_floor_
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
 const TEST_SCALE: f32 = 1024.0;
+
+#[test]
+fn gpu_packed_transfer_initializes_live_and_ema_after_matching_and_gauge_norm() {
+    use folo_nn::io::{FileKind, FloatDType, Metadata, pack_lut1_block, safetensors};
+
+    let (dev, _lock) = gpu!();
+    let path = TestFile::new("gpu-transfer", "partial.folo");
+    let mut mc = ModelConfig::new("n", 2).unwrap();
+    mc.bn_eps = 1.0 / 1024.0;
+    let classes = vec!["other".into(), "circle".into()];
+    let mut meta = Metadata::new(FileKind::Weights, mc, classes, 128).unwrap();
+    meta.dtype = FloatDType::F16;
+    meta.extra.insert("folo.packing".into(), "lut1-init".into());
+    // A small filter triggers the maximum 4x gauge correction. Only the second
+    // source bias matches a target class, despite the equal number of classes.
+    let bytes = pack_lut1_block(&[0.05; 16 * 27], &[16, 3, 3, 3], 4).unwrap();
+    let stem = "backbone.stem.conv.weight";
+    let tensors = [
+        (stem.into(), Tensor::from_slice(&bytes, [bytes.len()]).unwrap()),
+        (
+            "head.cls.p3.out.bias".into(),
+            Tensor::from_slice(&[2.0_f32, 3.0], [2]).unwrap().to_dtype(DType::F16).unwrap(),
+        ),
+    ];
+    safetensors::write_file(&path, Some(&meta.to_map()), &tensors).unwrap();
+    let decoded = ModelFile::open(&path).unwrap().tensor(stem).unwrap().to_dtype(DType::F32).unwrap();
+    let expected: Vec<_> = f32s(&decoded).into_iter().map(|v| v * 4.0).collect();
+    let mut cfg = gpu_train_cfg(1, 2, 2, false);
+    cfg.seed = 97;
+    cfg.gauge_norm = true;
+    cfg.transfer_match_classes = true;
+    cfg.loss.mal_gamma = 1.5;
+    let opts = TrainOptions { weights: Some(path.to_path_buf()), ..Default::default() };
+    let trainer = Trainer::new(cfg, synth_data(4, 2, 128, 9, 2), opts).unwrap();
+    let (live, ema) = (trainer.model(), trainer.ema_model().unwrap());
+    for model in [live, ema] {
+        assert_eq!(model.device(), dev);
+        assert_eq!(f32s(&model.backbone.stem.conv.weight), expected);
+        let bn = model.backbone.stem.bn.as_ref().unwrap();
+        assert_eq!(bn.eps, meta.config.bn_eps);
+        assert_eq!(f32s(&bn.running_var), [16.0 + 15.0 / 1024.0; 16]);
+        let bias = model.head.levels[0].cls_branch.out.bias.as_ref().unwrap();
+        assert_eq!(f32s(bias), [3.0, -4.595_12]);
+    }
+    let weight = &live.backbone.stem.conv.weight;
+    assert!(
+        trainer
+            .param_groups()
+            .iter()
+            .flat_map(|g| &g.params)
+            .any(|(n, p)| n == stem && p.id() == weight.id())
+    );
+    assert!(live.is_training() && !ema.is_training());
+    assert!(!weight.same_storage(&ema.backbone.stem.conv.weight));
+}
 
 #[test]
 fn gpu_f32_training_learns_resumes_and_recovers_from_nonfinite_batches() {
@@ -556,4 +611,106 @@ fn gpu_amp_sparse_refine_cnn_and_vit_two_update_resume_bit_exact() {
         assert!(a.schedule().step() >= 2 && a.schedule().step() == b.schedule().step());
     }
     assert!(ctx.kernels_without_registry().is_empty());
+}
+
+#[test]
+fn gpu_vit_sparse_transfer_initializes_ema_and_resumes_bit_exact() {
+    use folo_nn::EmaMode;
+    use folo_nn::io::{FileKind, Metadata, safetensors};
+
+    let (dev, _lock) = gpu!();
+    let root = TestDir::new("gpu-vit-sparse-transfer");
+    let weights = root.join("partial_vit_sparse.folo");
+    let mut mc = ModelConfig::new_v2("n", 2).unwrap();
+    mc.head = HeadMode::O2o.as_str().into();
+    mc.iou_head = Some(true);
+    mc.vit_backbone = Some("vit_t".into());
+    mc.sparse_refine_k = Some(32);
+    mc.sparse_refine_layers = Some(1);
+    mc.bn_eps = 1.0 / 1024.0;
+    let classes = vec!["other".into(), "circle".into()];
+    let meta = Metadata::new(FileKind::Weights, mc, classes, 64).unwrap();
+    let pos_name = "backbone.pos_embed";
+    let sta_name = "backbone.sta_stem.conv.weight";
+    let tensors = [
+        (pos_name.into(), Tensor::full([1, 1600, 192], 0.125)),
+        (sta_name.into(), Tensor::full([32, 3, 3, 3], 0.05)),
+        ("head.cls.p3.out.bias".into(), Tensor::from_slice(&[2.0_f32, 3.0], [2]).unwrap()),
+        ("head.sparse.delta_cls.bias".into(), Tensor::from_slice(&[0.5_f32, 0.75], [2]).unwrap()),
+    ];
+    safetensors::write_file(&weights, Some(&meta.to_map()), &tensors).unwrap();
+
+    let td = synth_data(6, 2, 64, 93, 3);
+    let mut cfg = TrainConfig::for_arch("folo2-n");
+    cfg.epochs = 2;
+    cfg.batch = 2;
+    cfg.nbs = 2;
+    cfg.imgsz = 64;
+    cfg.workers = 0;
+    cfg.seed = 42;
+    cfg.device = "gpu:0".into();
+    cfg.amp = false;
+    cfg.head = HeadMode::O2o;
+    cfg.grad_checkpoint = true;
+    cfg.gauge_norm = true;
+    cfg.transfer_match_classes = true;
+    cfg.ema_mode = EmaMode::Power;
+    cfg.loss.mal_gamma = 1.5;
+    cfg.sparse_cdn_gain = 0.5;
+    cfg.warmup_epochs = 0.0;
+    cfg.augment = AugmentConfig::none();
+
+    let opts = |stop| TrainOptions { weights: Some(weights.clone()), ..stopping_opts(stop, None) };
+    let mut cont = Trainer::new(cfg.clone(), td.clone(), opts(None)).unwrap();
+    let (live, ema) = (cont.model_v2().unwrap(), cont.ema_model_v2().unwrap());
+    assert!(live.is_training() && !ema.is_training());
+    assert!(live.grad_checkpoint() && !ema.grad_checkpoint());
+    for model in [live, ema] {
+        assert_eq!(model.device(), dev);
+        let vit = model.backbone.as_vit().expect("inherited vit_backbone");
+        assert!(f32s(&vit.pos_embed).iter().all(|&v| v == 0.125));
+        assert!(f32s(&vit.sta_stem.conv.weight).iter().all(|&v| (v - 0.2).abs() < 1e-6));
+        let bn = vit.sta_stem.bn.as_ref().unwrap();
+        assert_eq!(bn.eps, meta.config.bn_eps);
+        assert_eq!(f32s(&bn.running_var), [16.0 + 15.0 / 1024.0; 32]);
+        let cls_b = model.head.levels[0].cls_branch.out.bias.as_ref().unwrap();
+        assert_eq!(f32s(cls_b), [3.0, -4.595_12]);
+        let sp = model.head.sparse.as_ref().expect("inherited sparse refiner");
+        assert_eq!(f32s(sp.delta_cls.bias.as_ref().unwrap()), [0.75, 0.0]);
+    }
+    let live_pe = &live.backbone.as_vit().unwrap().pos_embed;
+    let ema_pe = &ema.backbone.as_vit().unwrap().pos_embed;
+    assert!(!live_pe.same_storage(ema_pe));
+    assert!(
+        cont.param_groups()
+            .iter()
+            .flat_map(|g| &g.params)
+            .any(|(n, p)| n == pos_name && p.id() == live_pe.id())
+    );
+
+    let sc = cont.run().unwrap();
+    assert_eq!((sc.status, sc.epochs_completed), (RunStatus::Completed, 2));
+    assert!(cont.schedule().step() >= 2);
+    let pa = root.join("vit-sparse-a.folo");
+    cont.save_checkpoint(&pa).unwrap();
+
+    let mut part = Trainer::new(cfg, td.clone(), opts(Some(1))).unwrap();
+    let sp = part.run().unwrap();
+    assert_eq!((sp.status, sp.epochs_completed), (RunStatus::Stopped, 1));
+    let ckpt = root.join("vit-sparse-ep1.folo");
+    part.save_checkpoint(&ckpt).unwrap();
+
+    let mut res = Trainer::resume(
+        &ckpt,
+        td,
+        stopping_opts(None, None),
+        ResumeOverrides { device: Some("gpu:0".into()), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!((res.device(), res.epochs_completed()), (dev, 1));
+    assert!(res.model_v2().unwrap().grad_checkpoint() && !res.ema_model_v2().unwrap().grad_checkpoint());
+    assert_eq!(res.run().unwrap().epochs_completed, 2);
+    let pb = root.join("vit-sparse-b.folo");
+    res.save_checkpoint(&pb).unwrap();
+    assert_ckpts_eq(&pa, &pb, "vit-sparse-transfer-resume");
 }

@@ -361,6 +361,11 @@ Resuming requires the saved group size. Using the model as starting weights perm
   With `--greedy-data DIR --top-k K`, the command ranks candidates by validation mAP50-95 and averages
   exactly the best K with equal weights. Ties follow input order. The average can score below the best
   individual checkpoint because this mode skips greedy acceptance trials.
+- **Pretrained weights (`train/transfer.rs`).** For a new run with `--weights`, the trainer builds the seeded
+  detector on the CPU and sets the class priors before partial loading. It copies matching tensors and any
+  requested class rows, then applies optional gauge normalization. Unmatched rows keep their seeded values
+  and priors. The trainer moves the resulting detector to the training device once and initializes the EMA
+  from those weights. A resume restores the checkpoint's live and EMA states separately and skips transfer.
 - **Floor Conv+BN Gauge Normalization (`train/gauge.rs`):** opt-in (`TrainConfig.gauge_norm`), applied once at setup
   when a new run starts from transferred weights (skipped on checkpoint resume) via `apply_floor_gauge_norm`. For every
   unfused, bias-free `F32` `ConvBnAct` layer and every unfused `F32` FOLO v2 `WsQARepConv3x3` block (using each output
@@ -368,7 +373,7 @@ Resuming requires the saved group size. Using the model as starting weights perm
   diagonal `gamma_id`), any live channel with `1e-4 < ‖W_c‖₂ < √2` scales all active linear branches (including
   `gamma_id[c]`) and `running_mean` by `α_c = clamp(√2 / ‖W_c‖₂, 1.0, 4.0)` and sets `running_var` to
   `α_c² · (v_c + ε) − ε` without altering `γ` or `β`, preserving eval-mode forward outputs and fused weights while
-  undoing coupled weight-decay filter shrinkage (batched via `folo_gpu::download_many` on GPU).
+  undoing coupled weight-decay filter shrinkage. Direct calls on GPU models batch reads via `folo_gpu::download_many`.
 - **Backbone learning rates and freezing** (`train/optim.rs`, `train/backbone_lr.rs`, `train/epoch/mod.rs`).
   A nondefault `backbone_lr_scale` (finite and positive) splits out `<group>.backbone` at a flat multiplier.
   With `backbone_layer_decay` below 1, the trainer creates `<group>.backbone.<distance>` groups and applies
