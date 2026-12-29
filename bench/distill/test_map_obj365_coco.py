@@ -234,7 +234,7 @@ class TestMapping(TeacherCase):
         decodes = []
 
         def spy_load(img):
-            if img._im is None:
+            if img.tile:
                 decodes.append(img.filename)
             return orig_load(img)
 
