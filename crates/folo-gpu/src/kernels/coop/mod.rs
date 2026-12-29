@@ -140,19 +140,19 @@ pub(crate) fn tune_bk(cfg: CoopConfig, k: usize) -> CoopConfig {
 pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
     const MAX_WG: usize = 65_535;
     if m <= 16 {
-        if n.div_ceil(32).saturating_mul(batch) <= 128 && n.div_ceil(32) <= MAX_WG {
+        if (n <= 32 || n.div_ceil(32).saturating_mul(batch) <= 128) && n.div_ceil(32) <= MAX_WG {
             return CoopConfig::C16X32;
         }
-        if n.div_ceil(64).saturating_mul(batch) <= 128 && n.div_ceil(64) <= MAX_WG {
+        if (n <= 64 || n.div_ceil(64).saturating_mul(batch) <= 128) && n.div_ceil(64) <= MAX_WG {
             return CoopConfig::C16X64;
         }
         return CoopConfig::C16X256;
     }
     if m <= 32 {
-        if n.div_ceil(32).saturating_mul(batch) <= 128 && n.div_ceil(32) <= MAX_WG {
+        if (n <= 32 || n.div_ceil(32).saturating_mul(batch) <= 128) && n.div_ceil(32) <= MAX_WG {
             return CoopConfig::C32X32;
         }
-        if n.div_ceil(64).saturating_mul(batch) <= 128 && n.div_ceil(64) <= MAX_WG {
+        if (n <= 64 || n.div_ceil(64).saturating_mul(batch) <= 128) && n.div_ceil(64) <= MAX_WG {
             return CoopConfig::C32X64;
         }
         return CoopConfig::C32X128;
@@ -235,5 +235,18 @@ fn resolve_for(
             let c = pick();
             Ok(fits_for(ctx, c, k > c.bk as usize).then_some(c))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_config_keeps_batched_narrow_n_compact() {
+        assert_eq!(pick_config(16, 16, 512), CoopConfig::C16X32);
+        assert_eq!(pick_config(16, 48, 512), CoopConfig::C16X64);
+        assert_eq!(pick_config(24, 32, 256), CoopConfig::C32X32);
+        assert_eq!(pick_config(24, 48, 256), CoopConfig::C32X64);
     }
 }

@@ -1,6 +1,9 @@
 //! GEMM tests: every transpose combination, odd sizes, batches, bias + activation, f16.
 
-use super::{Rng, assert_close, close, draw, empty, f16_dtypes, gpu, sg_guard, tensor, upload_tensor, zeros};
+use super::{
+    Rng, assert_close, close, draw, empty, f16_dtypes, gpu, private_gpu, sg_guard, tensor, trace_names,
+    upload_tensor, zeros,
+};
 use crate::kernels::gemm::{self, BatchStrides, GemmBias, GemmDesc, TileConfig as TC};
 use crate::{DType, UnaryOp};
 
@@ -243,6 +246,7 @@ fn gemm_thin_subgroups_and_portable_parity() {
         (3, 17, 129),
         (4, 64, 680),
         (5, 33, 64),
+        (6, 48, 128),
         (7, 19, 128),
         (8, 256, 256),
         // Below MIN_THIN_K falls back cleanly to compact GEMM.
@@ -424,13 +428,18 @@ fn gemm_plain_split_k_parity_and_edges() {
 #[test]
 fn compact_gemm_configs_valid_and_pick_bounds() {
     let ctx = gpu!();
-    for cfg in
-        [TC::COMPACT_32X64, TC::COMPACT_32X32, TC::COMPACT_32X16, TC::COMPACT_16X32_BK32, TC::COMPACT_16X32]
-    {
+    for cfg in [
+        TC::COMPACT_32X64,
+        TC::COMPACT_32X32,
+        TC::COMPACT_32X16,
+        TC::COMPACT_16X32_BK32,
+        TC::COMPACT_16X32,
+        TC::WIDE_16K,
+    ] {
         assert!(cfg.valid(), "{cfg:?}");
         assert!(cfg.workgroup_bytes() <= 16_384, "{cfg:?} must fit 16 KiB WebGPU limit");
     }
-    // Wide N with small M must never exceed 65535 workgroups on X.
+    // Wide N with small M must never exceed 65535 workgroups on X (even on 16/32 KiB devices via WIDE_16K).
     let wide = GemmDesc::new(8, 3_000_000, 64, false, false, 1);
     let cfg_w = gemm::pick_config(&ctx, &wide);
     assert!(wide.n.div_ceil(cfg_w.bn as usize) <= 65_535, "{cfg_w:?}");
@@ -444,4 +453,32 @@ fn compact_gemm_configs_valid_and_pick_bounds() {
     assert_eq!(gemm::pick_config_conv(&ctx, &p4), TC::COMPACT_32X16);
     let huge_m = GemmDesc::new(3_000_000, 16, 64, false, false, 1);
     assert!(huge_m.m.div_ceil(gemm::pick_config_conv(&ctx, &huge_m).bm as usize) <= 65_535);
+}
+
+#[test]
+fn gemm_dispatch_routing_traces_thin_and_split_k() {
+    let ctx = private_gpu!();
+    // Thin-M (M = 1, 6, 8; K >= 64; trans_b) routes to `gemm_thin`.
+    for &(m, n, k) in &[(1, 256, 256), (6, 48, 128), (8, 256, 256)] {
+        let d = GemmDesc::new(m, n, k, false, true, 1);
+        let (a, b, c) =
+            (zeros(&ctx, m * k, DType::F32), zeros(&ctx, n * k, DType::F32), zeros(&ctx, m * n, DType::F32));
+        let ops = trace_names(&ctx, || gemm::gemm(&ctx, &d, a.raw(), b.raw(), None, c.raw()).unwrap());
+        assert_eq!(ops, ["gemm_thin"], "expected gemm_thin for {m}x{n}x{k}, got {ops:?}");
+    }
+    // Below MIN_THIN_K falls back cleanly to regular `gemm`.
+    let d_short = GemmDesc::new(1, 64, 63, false, true, 1);
+    let (a, b, c) =
+        (zeros(&ctx, 63, DType::F32), zeros(&ctx, 64 * 63, DType::F32), zeros(&ctx, 64, DType::F32));
+    let ops = trace_names(&ctx, || gemm::gemm(&ctx, &d_short, a.raw(), b.raw(), None, c.raw()).unwrap());
+    assert_eq!(ops, ["gemm"], "expected regular gemm for K=63, got {ops:?}");
+    // Long-K low-occupancy dense GEMM routes to regular `gemm` + `gemm_split_finish`.
+    let d_split = GemmDesc::new(64, 64, 680, false, true, 1);
+    let (a, b, c) = (
+        zeros(&ctx, 64 * 680, DType::F32),
+        zeros(&ctx, 64 * 680, DType::F32),
+        zeros(&ctx, 64 * 64, DType::F32),
+    );
+    let ops = trace_names(&ctx, || gemm::gemm(&ctx, &d_split, a.raw(), b.raw(), None, c.raw()).unwrap());
+    assert_eq!(ops, ["gemm", "gemm_split_finish"], "expected split-K for 64x64x680, got {ops:?}");
 }

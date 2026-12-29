@@ -691,7 +691,9 @@ of the multi-workgroup spatial-split baseline while still collapsing 6 dispatche
 `kernels/gemm/` (`mod.rs`, `config.rs`, `shader.rs`, `thin.rs`, `split.rs`) holds the tiled GEMM generator plus the
 thin-`M` warp-per-column and plain-GEMM Split-K paths.
 
-- A workgroup of 256 threads computes a `BM × BN` tile of C. Each thread owns a `TM × TN` block of `vec4<f32>`
+- A workgroup of 32, 64, 128, or 256 threads computes a `BM × BN` tile of C (`256` on `LARGE`/`MEDIUM`/`SMALL`/`ROWS32`,
+  `128` on `SMALL_16K`/`WIDE_16K`/`ROWS16`/`COMPACT_32X64`, `64` on `COMPACT_32X32`/`POINTWISE`, `32` on
+  `COMPACT_32X16`/`COMPACT_16X32[_BK32]`). Each thread owns a `TM × TN` block of `vec4<f32>`
   accumulators held in individual registers, arranged as interleaved vec4 groups so that workgroup reads have no
   bank conflicts.
 - K is walked in steps of `BK`. The next A and B tiles are prefetched from global memory into registers while
@@ -704,15 +706,18 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   load along k and scatter four scalars down the k-major tile.
 - Tile configs: `LARGE` 128×128×8 with 8×8 per thread, `MEDIUM` 64×128×16 with 4×8, `SMALL` 64×64×16 with 4×4, plus
   compact 16 KiB-safe low-occupancy tiles (`COMPACT_16X32[_BK32]` 16×32, `COMPACT_32X16` 32×16, `COMPACT_32X32` 32×32,
-  `COMPACT_32X64` 32×64, and `POINTWISE` 32×32×32 for aligned `K ≥ 64`). `pick_config` uses compact `16×32` / `32×32`
-  / `32×64` tiles for thin `M ≤ 32` (falling back to `ROWS16`/`ROWS32` when `N` is very wide), takes the largest
-  `LARGE`/`MEDIUM` config that still yields at least 64 workgroups and wastes no more than 25% of its rows, and drops
-  to `32×16` (`N ≤ 64`) or `32×32` (`POINTWISE` when `K % 32 == 0`) when `64×64` tiling would yield fewer than 80
-  workgroups. The forward convs pick through `pick_config_conv`, which first tries `ROWS32` 32×128×32 (4×4, 256
-  threads) for `M ≤ 32` and `ROWS16` 16×128×32 (4×4, 128 threads) for `M ≤ 16` on wide planes, then compact `32×16`
-  (`N ≤ 16`) / `32×32` (`N ≤ 32`) tiles for small spatial planes (such as 64×64 P4/P5 feature maps) while keeping
-  `SMALL` for regular mid-size conv grids where `spatial_tile` and `halo` expect it. Single-image 1×1 projections also
-  check the [compact tile](#smaller-workgroups-for-single-image-projections) described below.
+  `COMPACT_32X64` 32×64, and `WIDE_16K` 64×128×8 at 12,416 B when `ceil(N / 64) > 65,535` on 16/32 KiB devices), as
+  well as `POINTWISE` 32×32×32 (16,896 B, gated by `max_workgroup_storage`, falling back to `COMPACT_32X32` on 16 KiB
+  devices) for aligned `K ≥ 64`. `pick_config` keeps narrow-`N` (`N ≤ 32` / `N ≤ 64`) and low-occupancy thin `M ≤ 32`
+  GEMMs on compact `16×32` / `32×32` / `32×64` tiles (falling back to `ROWS16`/`ROWS32` or `WIDE_16K` when `N` is very
+  wide), takes the largest `LARGE`/`MEDIUM` config that still yields at least 64 workgroups and wastes no more than 25%
+  of its rows, and drops to `32×16` (`N ≤ 64`) or `32×32` (`POINTWISE` when `K % 32 == 0` and storage permits) when
+  `64×64` tiling would yield fewer than 80 workgroups. The forward convs pick through `pick_config_conv`, which first
+  tries `ROWS32` 32×128×32 (4×4, 256 threads) for `M ≤ 32` and `ROWS16` 16×128×32 (4×4, 128 threads) for `M ≤ 16` on
+  wide planes, then compact `32×16` (`N ≤ 16`) / `32×32` (`N ≤ 32`) tiles for small spatial planes (such as 64×64 P4/P5
+  feature maps) while keeping `SMALL` for regular mid-size conv grids where `spatial_tile` and `halo` expect it.
+  Single-image 1×1 projections also check the [compact tile](#smaller-workgroups-for-single-image-projections) described
+  below.
 - **Thin-`M` warp-per-column GEMM/GEMV** (`kernels::gemm::thin`, `gemm_thin`): for `!trans_a && trans_b` linear
   projections with `K ≥ 64` and `M ≤ 8` on F32/F16-noTC (or `M ≤ 4` on F16 Tensor Cores), such as `DiTWorldModel`
   AdaLN / `CondEmbed` / FiLM conditioning projections, 64-thread workgroups (`WARPS = 2` warps, 32 lanes per output
@@ -723,7 +728,7 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
 - **Plain-GEMM Split-K** (`kernels::gemm::split`, `gemm_split_finish` / `gemm_split_finish_res`, shared by both
   regular `gemm` and tensor-core `coop_gemm`): when a dense-output plain GEMM (`CONV_MODE = 0`, `total_elems ≥ 4,096`)
   schedules fewer than 128 workgroups on long reductions (`k_tiles / MIN_CHUNK_TILES ≥ 2`, with `MIN_CHUNK_TILES = 8`
-  for regular `BK = 16` and `7` for tensor-core `BK = 32`, e.g. `DiTWorldModel` SwiGLU `w_down` `K = 680/1024`), `K` is
+  for regular tiles and `7` for tensor-core `BK = 32`, e.g. `DiTWorldModel` SwiGLU `w_down` `K = 680/1024`), `K` is
   split into up to 8 `f32` partial slabs and reduced once in `gemm_split_finish[_res]` (`vec4` when `N % 4 == 0`),
   fusing `alpha`, row/column bias, optional residual, and activation in F32 registers before final dtype conversion.
 - `CONV_MODE = 1` turns the same generator into implicit-GEMM conv. The B tile is gathered straight from the NCHW

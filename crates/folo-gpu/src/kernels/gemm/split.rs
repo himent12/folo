@@ -33,6 +33,7 @@ pub(crate) fn split_finish_fits(spec: &Spec, has_res: bool) -> bool {
         .iter()
         .all(|k| matches!(spec.get(k), None | Some(SpecVal::Bool(_))));
     opt_bools
+        && !spec.is_subgroups()
         && matches!(spec.get("S"), Some(SpecVal::U32(s)) if (2..=MAX_SPLITS as u32).contains(&s))
         && matches!(spec.get("BIAS_KIND"), None | Some(SpecVal::U32(0..=2)))
         && matches!(spec.get("ACT"), Some(SpecVal::U32(_)))

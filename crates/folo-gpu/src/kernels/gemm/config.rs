@@ -134,6 +134,9 @@ impl TileConfig {
     pub const SMALL: Self = Self { bm: 64, bn: 64, bk: 16, tm: 4, tn: 4 };
     /// 64×64 tiles, depth 8, 8×4 per thread, 128 threads (~8.1 KiB padded): fallback for 16 KiB devices.
     pub(crate) const SMALL_16K: Self = Self { bm: 64, bn: 64, bk: 8, tm: 8, tn: 4 };
+    /// 64×128 tiles, depth 8, 8×8 per thread, 128 threads (12,416 B padded): `BN = 128` fallback for wide-`N`
+    /// grids (`ceil(N / 64) > 65_535`) on 16/32 KiB workgroup-storage devices.
+    pub(crate) const WIDE_16K: Self = Self { bm: 64, bn: 128, bk: 8, tm: 8, tn: 8 };
     /// 32×128 tiles, depth 32, 4×4 per thread, 256 threads (40.5 KiB padded): `M <= 32`.
     pub const ROWS32: Self = Self { bm: 32, bn: 128, bk: 32, tm: 4, tn: 4 };
     /// 16×128 tiles, depth 32, 4×4 per thread, 128 threads (36.5 KiB padded): `M <= 16`.
@@ -189,11 +192,14 @@ pub(crate) fn check_config(ctx: &GpuContext, cfg: TileConfig) -> Result<()> {
 
 /// Picks a tile config from the problem size and the device's workgroup memory.
 pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
+    pick_config_for(ctx.caps().max_workgroup_storage, d)
+}
+
+pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
     const MAX_WG: usize = 65_535;
-    let max_wg = ctx.caps().max_workgroup_storage;
     let batch = d.batch.0.saturating_mul(d.batch.1);
     if d.m <= 16 {
-        if d.n.div_ceil(32).saturating_mul(batch) <= 256 && d.n.div_ceil(32) <= MAX_WG {
+        if (d.n <= 32 || d.n.div_ceil(32).saturating_mul(batch) <= 256) && d.n.div_ceil(32) <= MAX_WG {
             let cfg = if d.k >= 32 && TileConfig::COMPACT_16X32_BK32.workgroup_bytes() <= max_wg {
                 TileConfig::COMPACT_16X32_BK32
             } else {
@@ -221,9 +227,10 @@ pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
         }
     }
     if d.m <= 32 {
-        let cfg = if d.n.div_ceil(32).saturating_mul(batch) < 128 && d.n.div_ceil(32) <= MAX_WG {
+        let cfg = if (d.n <= 32 || d.n.div_ceil(32).saturating_mul(batch) < 128) && d.n.div_ceil(32) <= MAX_WG
+        {
             Some(TileConfig::COMPACT_32X32)
-        } else if d.n.div_ceil(64).saturating_mul(batch) < 256 && d.n.div_ceil(64) <= MAX_WG {
+        } else if (d.n <= 64 || d.n.div_ceil(64).saturating_mul(batch) < 256) && d.n.div_ceil(64) <= MAX_WG {
             Some(TileConfig::COMPACT_32X64)
         } else if d.n.div_ceil(128) <= MAX_WG && TileConfig::ROWS32.workgroup_bytes() <= max_wg {
             Some(TileConfig::ROWS32)
@@ -248,6 +255,9 @@ pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
         if cfg.workgroup_bytes() <= max_wg {
             return cfg;
         }
+    }
+    if d.n.div_ceil(64) > MAX_WG && TileConfig::WIDE_16K.workgroup_bytes() <= max_wg {
+        return TileConfig::WIDE_16K;
     }
     if TileConfig::SMALL.workgroup_bytes() <= max_wg { TileConfig::SMALL } else { TileConfig::SMALL_16K }
 }
@@ -466,6 +476,35 @@ mod tests {
             assert_eq!(at(&fallback, 16_896), Some(POINTWISE));
             assert_eq!(at(&fallback, 16_895), None);
             assert_eq!(at(&fallback, 12_800), None);
+        }
+    }
+
+    #[test]
+    fn pick_config_respects_storage_limits_wide_n_and_batched_narrow_n() {
+        assert!(TileConfig::WIDE_16K.valid());
+        assert_eq!(TileConfig::WIDE_16K.workgroup_bytes(), 12_416);
+        // Wide-N fallbacks must never exceed 65,535 workgroups on X across 16, 32, and 48 KiB adapters.
+        for max_wg in [16_384u32, 32_768, 49_152] {
+            for d in [
+                GemmDesc::new(1, 4_194_241, 1, false, false, 1),
+                GemmDesc::new(8, 3_000_000, 64, false, false, 1),
+                GemmDesc::new(24, 5_000_000, 64, false, false, 1),
+            ] {
+                let cfg = pick_config_for(max_wg, &d);
+                assert!(cfg.valid(), "max_wg={max_wg} {cfg:?}");
+                assert!(cfg.workgroup_bytes() <= max_wg, "max_wg={max_wg} {cfg:?}");
+                assert!(
+                    d.n.div_ceil(cfg.bn as usize) <= 65_535,
+                    "max_wg={max_wg} {d:?} -> {cfg:?} exceeds MAX_WG"
+                );
+            }
+            // Batched narrow-N with M <= 32 must stay on compact tiles rather than overshooting to bn=128.
+            let b16 = GemmDesc::new(16, 16, 64, false, false, 512);
+            assert_eq!(pick_config_for(max_wg, &b16), TileConfig::COMPACT_16X32_BK32);
+            let b24_n32 = GemmDesc::new(24, 32, 64, false, false, 256);
+            assert_eq!(pick_config_for(max_wg, &b24_n32), TileConfig::COMPACT_32X32);
+            let b24_n48 = GemmDesc::new(24, 48, 64, false, false, 256);
+            assert_eq!(pick_config_for(max_wg, &b24_n48), TileConfig::COMPACT_32X64);
         }
     }
 }

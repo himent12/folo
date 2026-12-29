@@ -152,12 +152,6 @@ fn gen_gemm_thin(spec: &Spec) -> String {
     s.push_str("    }\n  }\n");
 
     s.push_str("  let alpha = pf(7u); let act_alpha = pf(17u);\n");
-    let col_bias_load = if bias == 2 {
-        "  var bcol: f32 = 0.0; if (col_ok) { bcol = f32(MBIAS[offBias + col]); }\n"
-    } else {
-        ""
-    };
-    s.push_str(col_bias_load);
 
     let emit_epilogue = |s: &mut String, m: u32, sum_expr: &str, ind: &str| {
         let _ = writeln!(s, "{ind}var v = ({sum_expr}) * alpha;");
@@ -175,6 +169,9 @@ fn gen_gemm_thin(spec: &Spec) -> String {
             let _ = writeln!(s, "  let s{m} = subgroupAdd(acc{m});");
         }
         s.push_str("  if (lane == 0u && col_ok) {\n");
+        if bias == 2 {
+            s.push_str("    let bcol = f32(MBIAS[offBias + col]);\n");
+        }
         for m in 0..rows {
             if check_m {
                 let _ = writeln!(s, "    if (m_ok{m}) {{");
@@ -188,6 +185,11 @@ fn gen_gemm_thin(spec: &Spec) -> String {
         }
         s.push_str("  }\n");
     } else {
+        if bias == 2 {
+            s.push_str(
+                "  var bcol: f32 = 0.0; if (lane == 0u && col_ok) { bcol = f32(MBIAS[offBias + col]); }\n",
+            );
+        }
         for m in 0..rows {
             let _ = writeln!(
                 s,

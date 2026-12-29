@@ -507,11 +507,13 @@ mod tests {
                 sp!(S = 4, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false),
                 sp!(S = 4, VEC = true, BIAS_KIND = 3, ACT = 0, OUT_F16 = false),
                 sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = true),
+                sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = false, sg),
             ],
             ["gemm_split_finish_res"] => [
                 sp!(S = 4, VEC = true, ACT = 0, OUT_F16 = false),
                 sp!(S = 9, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false),
                 sp!(S = 4, VEC = true, HAS_RESIDUAL = true, OUT_F16 = false),
+                sp!(S = 4, VEC = true, ACT = 0, HAS_RESIDUAL = true, OUT_F16 = false, sg),
             ],
             ["gemm"] => [
                 sp!(base g64(), HAS_RESIDUAL = true), sp!(base g64(), UP2X = true, CONV_MODE = 0),
