@@ -334,7 +334,9 @@ keeps one, as the YOLO reader drops duplicate label lines.
 
 Set both LSJ bounds together. Equal bounds fix the scale. For example, `0.2` and `2.0` let the affine step
 shrink the image to a fifth of its size or zoom in up to twofold. Pixels, boxes and VFM targets share the
-same transform. The output dimensions and box filters stay unchanged.
+same transform. The output dimensions and box filters stay unchanged. When the bounds exactly equal
+`1 − scale` and `1 + scale` in `f32`, FOLO omits the redundant pair from saved configs and uses the
+symmetric calculation throughout decay, so both recipes produce identical batches.
 
 With `decay_epochs = 0`, mosaic, copy-paste and mixup stop abruptly and scale jitter continues.
 With decay enabled, all three probabilities and the distance of each scale bound from 1 taper together.

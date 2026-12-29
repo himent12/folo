@@ -47,7 +47,7 @@ fn is_zero_u32(v: &u32) -> bool {
 /// Augmentation parameters. The JSON shape matches `TrainConfig.augment` in `docs/API.md`; fields missing from the
 /// JSON take the defaults below (the YOLO defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct AugmentConfig {
     /// Probability of building a 4-image mosaic (default 1.0).
     pub mosaic: f32,
@@ -103,6 +103,20 @@ pub struct AugmentConfig {
     /// closes mosaic for `min(close_mosaic, epochs)`.
     #[serde(skip)]
     pub close_mosaic_fixed: Option<u32>,
+}
+
+// Serde's remote derive keeps the field defaults and omissions in one place while
+// allowing us to normalize a copy of the recipe before writing it.
+impl Serialize for AugmentConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(&self.canonical_scale(), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AugmentConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
 }
 
 impl Default for AugmentConfig {
@@ -165,10 +179,24 @@ impl AugmentConfig {
         epochs == 0 || epoch.saturating_add(self.close_mosaic_epochs(epochs)) < epochs
     }
 
+    // Interpolating rounded endpoints can differ by one ULP from scaling the radius.
+    // Keep an invalid low bound visible to validation even when it matches 1 - scale.
+    fn canonical_scale(mut self) -> Self {
+        if self.scale_min == Some(1.0 - self.scale)
+            && self.scale_max == Some(1.0 + self.scale)
+            && 1.0 - self.scale >= 0.05
+        {
+            self.scale_min = None;
+            self.scale_max = None;
+        }
+        self
+    }
+
     /// Derive the transform from the original recipe each epoch, including after a resume.
     /// For close start C and window D = min(decay_epochs, C), strength is (C - epoch) / D
     /// clamped to [0, 1]. A run closed from the start has zero strength throughout.
     fn for_epoch(mut self, epoch: u32, epochs: u32) -> Self {
+        self = self.canonical_scale();
         if self.decay_epochs == 0 || epochs == 0 {
             return self;
         }
@@ -277,6 +305,15 @@ mod tests {
         ] {
             assert!(cfg(lo, hi).validate().is_err(), "{lo:?}, {hi:?}");
         }
+        let scale = 0.96;
+        let invalid = AugmentConfig {
+            scale,
+            scale_min: Some(1.0 - scale),
+            scale_max: Some(1.0 + scale),
+            ..Default::default()
+        };
+        let restored: AugmentConfig = serde_json::from_value(serde_json::to_value(invalid).unwrap()).unwrap();
+        assert!(restored.validate().is_err());
     }
 
     #[test]

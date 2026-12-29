@@ -399,6 +399,9 @@ pub fn with_recorded_v2_recipe(
         eps "wsd_decay_fraction" => r.wsd_decay_fraction, d.wsd_decay_fraction, 1e-12; serde "wsd_tail" => r.wsd_tail, d.wsd_tail;
         eq "restarts_cycles" => r.restarts_cycles, d.restarts_cycles; eps "multi_scale" => r.multi_scale, d.multi_scale, 1e-6;
         eq "ema_bn_recalibrate_batches" => r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches;
+        opt "augment.scale_min" => r.augment.scale_min, d.augment.scale_min;
+        opt "augment.scale_max" => r.augment.scale_max, d.augment.scale_max;
+        eq "augment.decay_epochs" => r.augment.decay_epochs, d.augment.decay_epochs;
     );
     // The swarm API can only obtain compact_box or cls_channels from the registered weights.
     // Reusing those weights reproduces the choice without an unsupported --set.
@@ -684,6 +687,23 @@ mod tests {
         assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(2), Some(100)));
         ckpt("last.folo", json!({ "auto_rule": 4, "warmup_floor": 0 }));
         assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(4), Some(0)));
+        let mut recipe = folo_vision::TrainConfig::from_api_with_arch(&c, None).unwrap();
+        recipe.augment.scale_min = Some(0.2);
+        recipe.augment.scale_max = Some(2.0);
+        recipe.augment.decay_epochs = 6;
+        let recorded = serde_json::to_value(recipe).unwrap();
+        ckpt("last.folo", recorded.clone());
+        write_cfg(&dir, recorded);
+        for source in [&dir, &ckpt_dir] {
+            let cmd = with_recorded_v2_recipe(base(&c), &c, None, source);
+            assert_eq!(
+                cmd.cli,
+                format!(
+                    "{} --set augment.scale_min=0.2 --set augment.scale_max=2 --set augment.decay_epochs=6",
+                    base(&c).cli
+                )
+            );
+        }
         write_cfg(&ckpt_dir, json!({ "auto_rule": 3, "warmup_floor": 50 }));
         assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(3), Some(50)));
     }
