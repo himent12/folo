@@ -132,6 +132,38 @@ fn initial_ema_is_an_independent_copy_of_the_seeded_detector() {
         let expected = snap_bytes(&reference, "");
         assert!(snap_bytes(live, "") == expected);
         assert!(snap_bytes(ema, "") == expected);
+
+        // Verify `Detector::for_ema` skips random init (zero placeholders) and propagates
+        // non-default BatchNorm options directly onto every shadow `BatchNorm2d` layer.
+        let mut custom_mc = meta.config.clone();
+        custom_mc.bn_eps = 1e-5;
+        custom_mc.bn_momentum = 0.07;
+        let raw_shadow = crate::model::Detector::for_ema(&custom_mc).unwrap();
+        let mut bn_checked = 0usize;
+        raw_shadow.for_each_module(&mut |_name, m| {
+            if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
+                assert_eq!((bn.eps, bn.momentum), (custom_mc.bn_eps, custom_mc.bn_momentum));
+                bn_checked += 1;
+            }
+        });
+        assert!(bn_checked > 0);
+        let placeholder_keys: &[&str] = if raw_shadow.is_v2() {
+            &[
+                "backbone.stem.conv.conv.weight",
+                "backbone.stage2.rep0.w3x3",
+                "backbone.hyper.ffn1.weight",
+                "head.fdr.edge_in.weight",
+                "head.sparse.layer0.qkv.weight",
+            ]
+        } else {
+            &["backbone.stem.conv.weight", "head.box.p3.out.weight"]
+        };
+        let raw_map: std::collections::HashMap<_, _> =
+            raw_shadow.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+        for key in placeholder_keys {
+            let t = raw_map.get(*key).unwrap_or_else(|| panic!("missing `{key}`"));
+            assert!(f32v(t).iter().all(|&v| v == 0.0), "expected zero placeholder for `{key}`");
+        }
     }
 }
 
