@@ -203,6 +203,53 @@ fn predict_save_preserves_dangling_input_entries_and_names_the_threatened_source
 }
 
 #[test]
+fn predict_save_cannot_replace_an_input_directory_link() {
+    let t = save_fixture("cli-predict-save-ancestor");
+    let real = t.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = t.join("in/b/same.png");
+    let bytes = std::fs::read(&link).unwrap();
+    std::fs::write(real.join("child.png"), &bytes).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    let _links = (DirLink::new(&real, link.clone()), DirLink::new(&t.join("in/b"), t.join("out/a")));
+    let before = std::fs::read_link(&link).unwrap();
+    for flags in ["--batch 1", "--batch 2", "--max-frames 1"] {
+        t.err_msg(
+            2,
+            "usage",
+            "in/b/same.png/child.png",
+            &format!("predict --model @model.folo @in --save @out {flags}"),
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), before);
+        assert_eq!(std::fs::read(link.join("child.png")).unwrap(), bytes);
+        assert!(!t.join("out/b").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn predict_save_cannot_feed_an_annotation_to_a_dangling_input() {
+    let t = save_fixture("cli-predict-save-feedback");
+    let link = t.join("in/b/same.png");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../../new/a/same.png", &link).unwrap();
+    for flags in ["--batch 1", "--batch 2", "--max-frames 1"] {
+        t.err_msg(
+            2,
+            "usage",
+            "in/b/same.png",
+            &format!("predict --model @model.folo @in --save @new {flags}"),
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../../new/a/same.png"));
+        assert!(!t.join("new").exists());
+    }
+    // A different folder leaves the broken input as an ordinary per-image error.
+    let lines = t.lines("predict --model @model.folo @in --save @out");
+    assert_match(&lines[1], json!({"event":"error","error":{"code":"image_decode_failed"}}));
+    assert!(t.join("out/a/same.png").is_file() && !link.exists());
+}
+
+#[test]
 fn predict_save_does_not_report_a_write_error_for_a_failed_decode() {
     let t = save_fixture("cli-predict-save-failed-decode");
     std::fs::write(t.join("in/a/same.png"), b"not an image").unwrap();

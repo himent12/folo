@@ -246,12 +246,13 @@ produce `.png` copies and other images produce `.jpg` copies. If two annotations
 the later one gets `_2`, `_3`, and so on in selection order. This includes case differences and
 two output subfolders linked to the same directory.
 
-For ordinary names in a new or empty output tree, FOLO checks the tree once before planning the
-copies. Otherwise it checks the destinations against all discovered inputs, including images skipped
-by either flag. A copy that would replace an input entry, even a dangling image link, is a `usage`
-error naming the threatened input before any copies are written. Existing unrelated output files
-can still be replaced. If an I/O error prevents checking a replacement, the affected write fails
-with `io_error`. An image that fails to decode never attempts a write.
+For regular files with ordinary names in a new or empty output tree, FOLO checks the tree once
+before planning the copies. Otherwise it checks the destinations against all discovered inputs,
+including images skipped by either flag. A copy cannot replace an input entry or a directory link
+used to reach it. FOLO also refuses to create an annotation that a dangling input link would read.
+These conflicts produce a `usage` error naming the threatened input before any copies are written.
+Existing unrelated output files can still be replaced. If an I/O error prevents checking a write,
+the affected write fails with `io_error`. An image that fails to decode never attempts a write.
 
 ### Measuring folder throughput
 

@@ -178,12 +178,14 @@ fn link_key(path: &Path) -> io::Result<PathBuf> {
 enum Reservation<'a> {
     Taken,
     Input(&'a Path),
+    LinkTarget(&'a Path),
     Free(Check),
 }
 
 #[derive(Default)]
 struct Checked<'a> {
     inputs: HashMap<PathBuf, &'a Path>,
+    missing_targets: HashMap<String, &'a Path>,
     unknown: Option<&'a Path>,
     parents: HashMap<PathBuf, PathBuf>,
     #[cfg(unix)]
@@ -257,24 +259,79 @@ impl UnixEntries {
 impl<'a> Checked<'a> {
     fn new(images: &'a [(PathBuf, PathBuf)]) -> Self {
         let mut checked = Self::default();
+        let mut ancestors = HashSet::new();
         for (src, _) in images {
+            // Replacing a directory link loses access to all the inputs below it.
+            // Check each distinct ancestor only once, including explicit sources.
+            for dir in src.ancestors().skip(1) {
+                if !ancestors.insert(dir) {
+                    break;
+                }
+                if dir.file_name().is_some() {
+                    match fs::symlink_metadata(dir) {
+                        Ok(meta) if redirected(&meta) => {
+                            let key = checked.existing(dir);
+                            checked.protect(key, src);
+                        }
+                        Err(_) => {
+                            checked.unknown.get_or_insert(src);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // Protect resolved targets as before. A dangling final link still
             // has a directory entry that the atomic rename would replace.
             let target = fs::canonicalize(src);
+            let missing = target.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound);
             #[cfg(unix)]
             let key = checked.existing(target.as_deref().unwrap_or(src));
             #[cfg(not(unix))]
             let key = target.or_else(|_| link_key(src));
-            match key {
-                Ok(key) => {
-                    checked.inputs.entry(key).or_insert(src);
-                }
-                Err(_) => {
-                    checked.unknown.get_or_insert(src);
-                }
+            checked.protect(key, src);
+            if missing && checked.protect_missing_target(src).is_err() {
+                checked.unknown.get_or_insert(src);
             }
         }
         checked
+    }
+
+    fn protect(&mut self, key: io::Result<PathBuf>, src: &'a Path) {
+        match key {
+            Ok(key) => {
+                self.inputs.entry(key).or_insert(src);
+            }
+            Err(_) => {
+                self.unknown.get_or_insert(src);
+            }
+        }
+    }
+
+    // A save must not turn a failed decode into a prediction of an earlier
+    // annotation. Resolve relative link targets from their own parent.
+    fn protect_missing_target(&mut self, src: &'a Path) -> io::Result<()> {
+        let mut path = src.to_owned();
+        let mut seen = HashSet::new();
+        loop {
+            let target = fs::read_link(&path)?;
+            path = path.parent().unwrap_or(Path::new(".")).join(target);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if redirected(&meta) => {
+                    let entry = self.existing(&path)?;
+                    if !seen.insert(entry.clone()) {
+                        return Ok(());
+                    }
+                    self.inputs.entry(entry).or_insert(src);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let entry = self.entry(&path)?;
+                    self.missing_targets.entry(entry.to_string_lossy().to_lowercase()).or_insert(src);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+                Ok(_) => return Err(io::Error::other("input link target changed")),
+            }
+        }
     }
 
     fn entry(&mut self, dst: &Path) -> io::Result<PathBuf> {
@@ -326,11 +383,15 @@ impl<'a> Checked<'a> {
         // link target, including Windows short names and case-folded Unix names.
         let actual = exists.then(|| self.existing(lookup)).transpose()?;
         let entry = actual.as_deref().unwrap_or(&entry);
-        if !self.used.insert(entry.to_string_lossy().to_lowercase()) {
+        let name = entry.to_string_lossy().to_lowercase();
+        if !exists && let Some(src) = self.missing_targets.get(&name) {
+            return Ok(Reservation::LinkTarget(src));
+        }
+        if !self.used.insert(name) {
             return Ok(Reservation::Taken);
         }
         if !exists {
-            return Ok(Reservation::Free(Check::Absent));
+            return self.free(Check::Absent);
         }
         if let Some(src) = self.inputs.get(entry) {
             return Ok(Reservation::Input(src));
@@ -346,10 +407,14 @@ impl<'a> Checked<'a> {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        self.free(Check::Ready)
+    }
+
+    fn free(&self, check: Check) -> io::Result<Reservation<'a>> {
         if let Some(src) = self.unknown {
             return Err(io::Error::other(format!("cannot verify input {}", json::path(src))));
         }
-        Ok(Reservation::Free(Check::Ready))
+        Ok(Reservation::Free(check))
     }
 }
 
@@ -359,9 +424,11 @@ pub(super) fn plan(
     images: &[(PathBuf, PathBuf)],
     stride: usize,
     limit: usize,
+    may_have_dangling_links: bool,
 ) -> Result<Vec<Destination>, CliError> {
     let selected = images.iter().step_by(stride).take(limit);
-    let fresh = empty_tree(dir)
+    let fresh = !may_have_dangling_links
+        && empty_tree(dir)
         && selected
             .clone()
             .all(|(_, rel)| rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s))));
@@ -397,6 +464,13 @@ pub(super) fn plan(
                         json::path(src)
                     ))
                     .hint("pass a --save folder outside the source folders"));
+                }
+                Some(Ok(Reservation::LinkTarget(src))) => {
+                    return Err(usage_err(format!(
+                        "--save would make the input link {} read an annotation",
+                        json::path(src)
+                    ))
+                    .hint("choose a --save folder outside the input link targets"));
                 }
                 Some(Ok(Reservation::Free(check))) => Ok(check),
                 Some(Err(e)) => Err(e),
@@ -463,7 +537,7 @@ mod tests {
             if kind == 2 {
                 fs::write(out.join("unrelated"), []).unwrap();
             }
-            let planned = plan(&out, &all, 2, 4).unwrap();
+            let planned = plan(&out, &all, 2, 4, false).unwrap();
             let names = ["B.jpg", "b_2.jpg", "b_3.jpg", "b.png"].map(|n| out.join(n));
             assert_eq!(planned.iter().map(|d| &d.path).collect::<Vec<_>>(), names.iter().collect::<Vec<_>>());
             assert!(matches!(planned[0].format, ImageFormat::Jpeg(92)));
@@ -480,7 +554,7 @@ mod tests {
         let out = t.join("out");
         fs::create_dir(&out).unwrap();
         fs::write(out.join("prior"), []).unwrap();
-        let names = plan(&out, &[(src, "frame.png".into())], 1, 1).unwrap();
+        let names = plan(&out, &[(src, "frame.png".into())], 1, 1, false).unwrap();
         fs::write(out.join("frame.png"), b"other annotation").unwrap();
         assert_eq!(names[0].output().unwrap_err().code, "io_error");
     }
@@ -545,7 +619,7 @@ mod tests {
         fs::write(&src, []).unwrap();
         let mut all =
             ["a/new/img.png", "b/new/img.png"].map(|rel| (src.clone(), PathBuf::from(rel))).to_vec();
-        let planned = plan(&out, &all, 1, 2).unwrap();
+        let planned = plan(&out, &all, 1, 2, false).unwrap();
         assert_eq!(planned[1].path, out.join("b/new/img_2.png"));
         assert!(!shared.join("new").exists());
         fs::create_dir(shared.join("new")).unwrap();
@@ -553,7 +627,7 @@ mod tests {
         fs::write(&skipped, b"protected").unwrap();
         all.push((skipped, "img.png".into()));
         for root in [out.clone(), out.join("missing/..")] {
-            assert_eq!(plan(&root, &all, 1, 1).unwrap_err().code, "usage");
+            assert_eq!(plan(&root, &all, 1, 1, false).unwrap_err().code, "usage");
         }
     }
 
@@ -569,7 +643,7 @@ mod tests {
             return;
         }
         let all = vec![(src, name.to_owned()); 2];
-        let names = plan(&root, &all, 1, 2).unwrap();
+        let names = plan(&root, &all, 1, 2, false).unwrap();
         assert_eq!(names[0].path, root.join(name));
         assert_eq!(names[1].path, root.join(OsStr::from_bytes(b"\xff_2.png")));
         assert!(!root.exists());
