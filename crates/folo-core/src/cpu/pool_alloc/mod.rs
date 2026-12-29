@@ -661,6 +661,11 @@ fn with_slot<R>(f: impl FnOnce(Option<&SlotEntry>) -> R) -> R {
 pub fn poison_uninit(on: bool) {
     POISON.store(on, Ordering::Relaxed);
 }
+/// Whether [`poison_uninit`] is currently active.
+#[inline]
+pub(crate) fn is_poison_uninit() -> bool {
+    POISON.load(Ordering::Relaxed)
+}
 /// Cap the bytes held by the CPU buffer cache (default 1 GiB; 0 disables caching). Shrinks immediately.
 pub fn set_buffer_cache_limit(bytes: usize) {
     CACHE.set_limit(bytes);
@@ -681,11 +686,7 @@ fn take(n: usize) -> Option<Vec<f32>> {
 
 /// A buffer of `n` floats with unspecified contents (for kernels that overwrite every element).
 pub(crate) fn alloc_uninit(n: usize) -> Vec<f32> {
-    if POISON.load(Ordering::Relaxed) {
-        alloc_filled(n, f32::NAN)
-    } else {
-        take(n).unwrap_or_else(|| vec![0.0; n])
-    }
+    if is_poison_uninit() { alloc_filled(n, f32::NAN) } else { take(n).unwrap_or_else(|| vec![0.0; n]) }
 }
 /// A zeroed buffer of `n` floats.
 pub(crate) fn alloc_zeroed(n: usize) -> Vec<f32> {

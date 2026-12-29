@@ -12,12 +12,13 @@ mod avx2;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
+
 use super::elementwise::SendPtr;
-use super::{alloc_uninit, f32s, recycle, snapshots_f32};
+use super::{alloc_uninit, f32s, is_poison_uninit, par_for, recycle, snapshots_f32};
 use crate::backend::FlashAttnParams;
 use crate::ops::try_with_views_dyn;
 use crate::{Result, Tensor};
-use rayon::prelude::*;
 
 pub(super) const QUERIES: usize = 8;
 const KEYS_SCALAR: usize = 4;
@@ -25,8 +26,15 @@ const KEYS_SCALAR: usize = 4;
 pub(super) const MAX_KEYS: usize = 16_384;
 /// Cap head width to match the GPU FlashAttention limit (`MAX_DEPTH * 8 * 8 = 64 KiB` max scratch).
 pub(super) const MAX_DEPTH: usize = 1024;
+/// Maximum per-thread scratch retained in TLS (160 KiB: covers up to `N_kv = 4096, D = 512`
+/// without reallocating or touching the buffer cache); larger tiles fall back to `alloc_uninit`/`recycle`.
+const TLS_SCRATCH_CAP: usize = 40_960;
 /// Minimum `B * H * N_q * max_k * D` proxy before fanning out across Rayon workers.
 const PAR_WORK_MIN: usize = 32_768;
+
+thread_local! {
+    static ATTN_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Choose a key tile length for `P @ V`: keeps the `V` tile at `<= 16 KiB` for `d <= 256` (up to
 /// `64 KiB` at `d = 1024` with the minimum 16-key tile) and `scores` tile at `<= 4 KiB`.
@@ -95,46 +103,50 @@ pub(super) fn forward_impl(
     // snapshotting K and V costs more memory traffic than computing directly in place.
     let zero_copy_serial = !can_par || n_q <= 4;
 
-    let run_tile_slices =
-        |t: usize, qs: &[f32], ks: &[f32], vs: &[f32], y_ptr: SendPtr<f32>, scratch: &mut WorkerScratch| {
-            let bh_i = t / q_blocks;
-            let qb = t % q_blocks;
-            let (bi, hi) = (bh_i / h, bh_i % h);
-            let q_start = qb * QUERIES;
-            let m = QUERIES.min(n_q - q_start);
-            let q_off = (bh_i * n_q + q_start) * d;
-            let kv_off = bh_i * n_kv * d;
-            let out_off = if p.out_bnhd { ((bi * n_q + q_start) * h + hi) * d } else { q_off };
-            let (k_common, k_limit, causal_base) = if causal {
-                let base = p.past_len + q_start;
-                (n_kv.min(base + 1), n_kv.min(base + m), base)
-            } else {
-                (n_kv, n_kv, 0)
-            };
-            let tile = Tile {
-                q: &qs[q_off..q_off + m * d],
-                k: &ks[kv_off..kv_off + k_limit * d],
-                v: &vs[kv_off..kv_off + k_limit * d],
-                // SAFETY: `q_elems == b * h * n_q * d` was verified without overflow above; each tile
-                // `(bi, hi, qb)` owns a disjoint set of `m` output rows of length `d` spaced by `out_stride`.
-                out_ptr: unsafe { y_ptr.ptr().add(out_off) },
-                out_stride,
-                m,
-                d,
-                k_common,
-                k_limit,
-                causal_base,
-                scale: p.scale,
-            };
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                // SAFETY: `use_avx2` verified runtime AVX2 support; all slice bounds match `tile`.
-                unsafe { avx2::run_tile_avx2(tile, scratch) };
-                return;
-            }
-            let _ = use_avx2;
-            run_tile_scalar(tile, scratch);
+    let run_tile_slices = |t: usize,
+                           qs: &[f32],
+                           ks: &[f32],
+                           vs: &[f32],
+                           y_ptr: SendPtr<f32>,
+                           scratch: &mut WorkerScratch<'_>| {
+        let bh_i = t / q_blocks;
+        let qb = t % q_blocks;
+        let (bi, hi) = (bh_i / h, bh_i % h);
+        let q_start = qb * QUERIES;
+        let m = QUERIES.min(n_q - q_start);
+        let q_off = (bh_i * n_q + q_start) * d;
+        let kv_off = bh_i * n_kv * d;
+        let out_off = if p.out_bnhd { ((bi * n_q + q_start) * h + hi) * d } else { q_off };
+        let (k_common, k_limit, causal_base) = if causal {
+            let base = p.past_len + q_start;
+            (n_kv.min(base + 1), n_kv.min(base + m), base)
+        } else {
+            (n_kv, n_kv, 0)
         };
+        let tile = Tile {
+            q: &qs[q_off..q_off + m * d],
+            k: &ks[kv_off..kv_off + k_limit * d],
+            v: &vs[kv_off..kv_off + k_limit * d],
+            // SAFETY: `q_elems == b * h * n_q * d` was verified without overflow above; each tile
+            // `(bi, hi, qb)` owns a disjoint set of `m` output rows of length `d` spaced by `out_stride`.
+            out_ptr: unsafe { y_ptr.ptr().add(out_off) },
+            out_stride,
+            m,
+            d,
+            k_common,
+            k_limit,
+            causal_base,
+            scale: p.scale,
+        };
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: `use_avx2` verified runtime AVX2 support; all slice bounds match `tile`.
+            unsafe { avx2::run_tile_avx2(tile, scratch) };
+            return;
+        }
+        let _ = use_avx2;
+        run_tile_scalar(tile, scratch);
+    };
 
     if zero_copy_serial && q.is_contiguous() && k.is_contiguous() && v.is_contiguous() {
         // Pre-allocate output and scratch before taking non-blocking read locks (a poisoned pool
@@ -142,30 +154,30 @@ pub(super) fn forward_impl(
         // deadlocks against concurrent multi-tensor writers; if any input is write-locked we
         // decline so the scalar fallback locks one tensor at a time.
         let mut y = alloc_uninit(q_elems);
-        let mut scratch = WorkerScratch::new(max_k_all, d);
         let y_ptr = SendPtr(y.as_mut_ptr());
-        let outcome = try_with_views_dyn(&[q, k, v], |views| -> Result<bool> {
-            let (Some(qr), Some(kr), Some(vr)) = (
-                views[0].layout.contiguous_range(),
-                views[1].layout.contiguous_range(),
-                views[2].layout.contiguous_range(),
-            ) else {
-                return Ok(false);
-            };
-            let (qs, ks, vs) = (
-                &f32s(&views[0], "flash_attn")?[qr],
-                &f32s(&views[1], "flash_attn")?[kr],
-                &f32s(&views[2], "flash_attn")?[vr],
-            );
-            if qs.len() != q_elems || ks.len() != kv_elems || vs.len() != kv_elems {
-                return Ok(false);
-            }
-            for t in 0..total_tiles {
-                run_tile_slices(t, qs, ks, vs, y_ptr, &mut scratch);
-            }
-            Ok(true)
+        let outcome = with_worker_scratch(max_k_all, d, |scratch| {
+            try_with_views_dyn(&[q, k, v], |views| -> Result<bool> {
+                let (Some(qr), Some(kr), Some(vr)) = (
+                    views[0].layout.contiguous_range(),
+                    views[1].layout.contiguous_range(),
+                    views[2].layout.contiguous_range(),
+                ) else {
+                    return Ok(false);
+                };
+                let (qs, ks, vs) = (
+                    &f32s(&views[0], "flash_attn")?[qr],
+                    &f32s(&views[1], "flash_attn")?[kr],
+                    &f32s(&views[2], "flash_attn")?[vr],
+                );
+                if qs.len() != q_elems || ks.len() != kv_elems || vs.len() != kv_elems {
+                    return Ok(false);
+                }
+                for t in 0..total_tiles {
+                    run_tile_slices(t, qs, ks, vs, y_ptr, scratch);
+                }
+                Ok(true)
+            })
         });
-        drop(scratch);
         match outcome {
             Some(Ok(true)) => return Tensor::from_vec(y, shape).map(Some),
             Some(Err(e)) => {
@@ -191,36 +203,29 @@ pub(super) fn forward_impl(
     let mut y = alloc_uninit(q_elems);
     let y_ptr = SendPtr(y.as_mut_ptr());
     if can_par {
-        (0..total_tiles).into_par_iter().with_min_len(1).for_each_init(
-            || WorkerScratch::new(max_k_all, d),
-            |scratch, t| run_tile_slices(t, &q, &k, &v, y_ptr, scratch),
-        );
+        par_for(total_tiles, &|t| {
+            with_worker_scratch(max_k_all, d, |scratch| run_tile_slices(t, &q, &k, &v, y_ptr, scratch));
+        });
     } else {
-        let mut scratch = WorkerScratch::new(max_k_all, d);
-        for t in 0..total_tiles {
-            run_tile_slices(t, &q, &k, &v, y_ptr, &mut scratch);
-        }
+        with_worker_scratch(max_k_all, d, |scratch| {
+            for t in 0..total_tiles {
+                run_tile_slices(t, &q, &k, &v, y_ptr, scratch);
+            }
+        });
     }
     Tensor::from_vec(y, shape).map(Some)
 }
 
-/// Per-worker scratch (`scores`, `packed` transposed queries, and `y_acc` output rows), allocated
-/// via `alloc_uninit` and recycled into `folo-core`'s buffer cache on drop (reusing cached buffers
-/// without heap allocation or zero-fill when above the pool's minimum size).
-pub(super) struct WorkerScratch {
-    buf: Vec<f32>,
+/// Per-worker scratch (`scores`, `packed` transposed queries, and `y_acc` output rows).
+/// Tiles up to [`TLS_SCRATCH_CAP`] floats (160 KiB) reuse a thread-local buffer with zero heap
+/// allocation; larger tiles borrow from `folo-core`'s pooled `alloc_uninit`/`recycle` cache.
+pub(super) struct WorkerScratch<'a> {
+    buf: &'a mut [f32],
     scores_len: usize,
     packed_len: usize,
 }
 
-impl WorkerScratch {
-    fn new(max_k: usize, d: usize) -> Self {
-        let scores_len = max_k * QUERIES;
-        let packed_len = d * QUERIES;
-        let y_len = d * QUERIES;
-        Self { buf: alloc_uninit(scores_len + packed_len + y_len), scores_len, packed_len }
-    }
-
+impl WorkerScratch<'_> {
     #[inline(always)]
     pub(super) fn split_mut(&mut self) -> (&mut [f32], &mut [f32], &mut [f32]) {
         let (scores, rest) = self.buf.split_at_mut(self.scores_len);
@@ -229,10 +234,46 @@ impl WorkerScratch {
     }
 }
 
-impl Drop for WorkerScratch {
+struct RecycleGuard(Vec<f32>);
+
+impl Drop for RecycleGuard {
     fn drop(&mut self) {
-        recycle(std::mem::take(&mut self.buf));
+        recycle(std::mem::take(&mut self.0));
     }
+}
+
+fn with_worker_scratch<R>(max_k: usize, d: usize, f: impl FnOnce(&mut WorkerScratch<'_>) -> R) -> R {
+    let scores_len = max_k * QUERIES;
+    let packed_len = d * QUERIES;
+    let total = scores_len + packed_len + d * QUERIES;
+    if total <= TLS_SCRATCH_CAP {
+        let mut f = Some(f);
+        let res = ATTN_SCRATCH.try_with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else { return None };
+            if buf.len() < total {
+                let target = total.next_power_of_two().min(TLS_SCRATCH_CAP);
+                let add = target - buf.len();
+                if buf.capacity() < target {
+                    buf.reserve_exact(add);
+                }
+                buf.resize(target, 0.0);
+            }
+            if is_poison_uninit() {
+                buf[..total].fill(f32::NAN);
+            }
+            let mut scratch = WorkerScratch { buf: &mut buf[..total], scores_len, packed_len };
+            Some((f.take().unwrap())(&mut scratch))
+        });
+        if let Ok(Some(out)) = res {
+            return out;
+        }
+        let mut guard = RecycleGuard(alloc_uninit(total));
+        let mut scratch = WorkerScratch { buf: &mut guard.0[..total], scores_len, packed_len };
+        return (f.take().unwrap())(&mut scratch);
+    }
+    let mut guard = RecycleGuard(alloc_uninit(total));
+    let mut scratch = WorkerScratch { buf: &mut guard.0[..total], scores_len, packed_len };
+    f(&mut scratch)
 }
 
 #[derive(Clone, Copy)]
@@ -360,7 +401,7 @@ fn run_single_query_scalar(tile: Tile<'_>, scores: &mut [f32], y: &mut [f32]) {
     unsafe { write_tile_out(y_row, out_ptr, out_stride, 1, d) };
 }
 
-fn run_tile_scalar(tile: Tile<'_>, scratch: &mut WorkerScratch) {
+fn run_tile_scalar(tile: Tile<'_>, scratch: &mut WorkerScratch<'_>) {
     let (scores_flat, packed_flat, y) = scratch.split_mut();
     if tile.m == 1 {
         run_single_query_scalar(tile, scores_flat, y);

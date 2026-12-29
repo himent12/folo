@@ -521,7 +521,7 @@ unsafe fn run_single_query_avx2(tile: Tile<'_>, scores: &mut [f32], y: &mut [f32
 }
 
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn run_tile_avx2(tile: Tile<'_>, scratch: &mut WorkerScratch) {
+pub(super) unsafe fn run_tile_avx2(tile: Tile<'_>, scratch: &mut WorkerScratch<'_>) {
     let (scores, packed, y) = scratch.split_mut();
     if tile.m == 1 {
         // SAFETY: AVX2 enabled; `scores.len() >= tile.k_limit` and `y.len() >= tile.d`.

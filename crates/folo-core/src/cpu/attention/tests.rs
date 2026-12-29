@@ -100,6 +100,7 @@ fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
         (13, 19, 12, false, 0),
         (1, 25, 64, false, 0),
         (13, 19, 20, true, 3),
+        (8, 8, 64, true, 0),
         (9, 9, 64, true, 0),
     ] {
         let mut q_vals = vec![(0, -0.0f32)];
@@ -134,10 +135,14 @@ fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
                     assert!(row.iter().all(|x| if i == 1 { x.is_nan() } else { x.is_finite() }));
                 }
             }
-            if causal && past_len == 0 && n_q == 9 {
-                // Row 0 sees only key 0 (finite V); future NaN/Inf at key 8 must not leak into rows 0..8.
+            if causal && past_len == 0 && (n_q == 8 || n_q == 9) {
+                // Row 0 sees only key 0 (finite V); future NaN/Inf at the final key must not leak into earlier rows.
                 let rows = to_f32(&got);
                 assert!(rows[..d].iter().all(|x| x.is_finite()));
+                if n_q == 8 {
+                    // In the single-block diagonal (k_common=1, k_limit=8), rows 0..7 never see key 7.
+                    assert!(rows[2 * d..7 * d].iter().all(|x| x.is_finite()));
+                }
             }
         }
     }
@@ -164,10 +169,11 @@ fn general_shapes_causal_kv_cache_and_deep_heads_match_reference_bitwise() -> Re
         (1, 2, 12, 12, 64, true, 0), // 8 + 4 query tail (m == 4 specialized path)
         (1, 2, 12, 12, 64, true, 20), // past_len >= n_kv disables causal masking
         (1, 2, 12, 145, 12, false, 0), // multi-tile P@V (145 > pv_kv_tile(12) == 128) with d % 8 != 0
-        (1, 2, 9, 45, 141, true, 5), // multi-tile P@V (45 > pv_kv_tile(141) == 29) with d > 128 & odd d
+        (1, 2, 9, 45, 141, true, 32), // multi-tile P@V (k_common=33 > pv_kv_tile(141)==29) with d > 128 & odd d
         (2, 3, 100, 100, 64, false, 0), // VitStaBackbone 10x10 window (100 % 8 == 4)
-        (1, 4, 65, 73, 24, true, 8), // parallel multi-block causal + n_q % 8 == 1
+        (1, 4, 65, 73, 24, true, 8),  // parallel multi-block causal + n_q % 8 == 1
         (1, 2, 36, 36, 136, false, 0), // d > 128 with d % 8 == 0
+        (1, 1, 1, 5120, 8, false, 0), // exceeds TLS_SCRATCH_CAP (exercises pooled RecycleGuard fallback)
     ];
     for &(b, h, n_q, n_kv, d, causal, past_len) in cases {
         let scale = (d as f64).powf(-0.5) as f32;
@@ -292,7 +298,8 @@ fn poisoned_uninit_buffers_never_leak_into_outputs() -> Result<()> {
         (1, 2, 11, 19, 13, true, 3),
         (1, 2, 16, 16, 64, false, 0),
         (1, 2, 12, 145, 12, false, 0),
-        (1, 2, 12, 45, 140, true, 4),
+        (1, 2, 12, 45, 140, true, 32),
+        (1, 1, 1, 5120, 8, false, 0),
     ];
     let refs: Vec<_> = cases
         .iter()

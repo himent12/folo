@@ -1087,9 +1087,10 @@ the shared unmasked prefix `0..k_common` at full SIMD width while restricting th
 `k_common..k_limit` (`<= 7` keys) to active lanes only so future `NaN`/`Inf` values never leak. For
 another use of this axis choice on different hardware see
 [Irabor and Casas, October 2026](https://arxiv.org/abs/2610.29489). Worker scratch (`scores`, packed
-queries, and tile output accumulators) comes from `folo-core`'s buffer cache (`<= 576 KiB` per active
-worker at the maximum supported width) and is recycled on drop. Parallel execution fans out across
-every independent `(batch, head, query_block)` tile for both `BHND` and `BNHD` outputs.
+queries, and tile output accumulators) reuses a thread-local buffer up to 160 KiB per worker (falling
+back to `folo-core`'s buffer cache up to `576 KiB` for wider `N_kv > 4096` tiles). Parallel execution
+fans out through `cpu::par_for` across every independent `(batch, head, query_block)` tile for both
+`BHND` and `BNHD` outputs.
 
 This runs on CPU F32 under `no_grad` without saved log sums for both non-causal and causal attention
 (with arbitrary `past_len`), equal or unequal `(N_q, N_kv)` (up to `N_kv <= 16,384`), and any head
