@@ -9,7 +9,10 @@
 use std::cell::Cell;
 
 use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
-use folo_nn::{DiffMultiHeadAttention, Forward, GroupNorm, Linear, MultiHeadAttention, RmsNorm, RoPE2d};
+use folo_nn::{
+    AdaLNZero, DiffMultiHeadAttention, Forward, GroupNorm, LayerNorm, Linear, MultiHeadAttention, RmsNorm,
+    RoPE2d,
+};
 
 use super::match_dtype;
 use crate::error::{Result, WorldError};
@@ -306,7 +309,80 @@ fn try_gpu_qk_rope2d_qkv(
     Ok(Some(GpuQkvRope { q, k, v, b, n, d }))
 }
 
-fn try_gpu_mha_qk_rope2d(
+fn linear_proj_for_residual<'a>(layer: &'a Linear, x: &Tensor) -> Result<(Tensor, Option<&'a Tensor>)> {
+    if !is_grad_enabled()
+        && x.device().is_gpu()
+        && x.dtype() == layer.weight.dtype()
+        && folo_core::autocast_dtype().is_none()
+        && let Some(bias) = layer.bias.as_ref()
+        && x.rank() >= 2
+    {
+        let (o, i) = layer.weight.dims2()?;
+        let rows = x.numel() / i.max(1);
+        let mut out_shape = x.dims().to_vec();
+        *out_shape.last_mut().expect("rank >= 2") = o;
+        let y = x.reshape([rows, i])?.matmul(&layer.weight.t()?)?.reshape(out_shape)?;
+        return Ok((y, Some(bias)));
+    }
+    Ok((layer.forward(x)?, None))
+}
+
+/// Like [`mha_rope2d_tokens`], but on GPU inference splits off `out_proj.bias` so the caller can fuse
+/// `delta + out_proj.bias` directly into the following gated-residual + LayerNorm/AdaLN dispatch.
+pub(crate) fn mha_rope2d_tokens_for_residual<'a>(
+    attn: &'a MultiHeadAttention,
+    x: &Tensor,
+    rope2d: &RoPE2d,
+    grid_h: usize,
+    grid_w: usize,
+) -> Result<(Tensor, Option<&'a Tensor>)> {
+    if !fused_world_ops_enabled() || is_grad_enabled() || !x.device().is_gpu() {
+        return Ok((mha_rope2d_tokens(attn, x, rope2d, grid_h, grid_w)?, None));
+    }
+    if let Some(merged) = try_gpu_mha_qk_rope2d_merged(attn, x, rope2d, grid_h, grid_w)? {
+        return linear_proj_for_residual(&attn.out_proj, &merged);
+    }
+    let cfg = attn.config();
+    let Ok((b, n, d)) = x.dims3() else {
+        return Ok((attn.forward_with(x, None, Some((rope2d, grid_h, grid_w)), None, None)?, None));
+    };
+    if d != cfg.dim || b == 0 || n == 0 || grid_h.checked_mul(grid_w) != Some(n) {
+        return Ok((attn.forward_with(x, None, Some((rope2d, grid_h, grid_w)), None, None)?, None));
+    }
+    let h = cfg.num_heads;
+    let hd = d / h;
+    if rope2d.head_dim() != hd || grid_h > rope2d.max_h() || grid_w > rope2d.max_w() {
+        return Ok((attn.forward_with(x, None, Some((rope2d, grid_h, grid_w)), None, None)?, None));
+    }
+    let ch = rope2d.cos_h.narrow(0, 0, grid_h)?;
+    let sh = rope2d.sin_h.narrow(0, 0, grid_h)?;
+    let cw = rope2d.cos_w.narrow(0, 0, grid_w)?;
+    let sw = rope2d.sin_w.narrow(0, 0, grid_w)?;
+    let (qk_norm, w_q, w_k, eps_q, eps_k) = match (&attn.q_norm, &attn.k_norm) {
+        (Some(qn), Some(kn)) => {
+            (true, qn.weight.as_ref(), kn.weight.as_ref(), qn.epsilon() as f32, kn.epsilon() as f32)
+        }
+        _ => (false, None, None, 1e-6f32, 1e-6f32),
+    };
+    let scale = (hd as f64).powf(-0.5) as f32;
+    let qkv = attn.qkv.forward(x)?;
+    let merged = qkv.fused_qkv_flash_attn(
+        h,
+        qk_norm,
+        w_q,
+        w_k,
+        eps_q,
+        eps_k,
+        Some((&ch, &sh, &cw, &sw, grid_h, grid_w)),
+        scale,
+        cfg.causal,
+        true,
+    )?;
+    drop(qkv);
+    linear_proj_for_residual(&attn.out_proj, &merged)
+}
+
+fn try_gpu_mha_qk_rope2d_merged(
     attn: &MultiHeadAttention,
     x: &Tensor,
     rope2d: &RoPE2d,
@@ -339,6 +415,19 @@ fn try_gpu_mha_qk_rope2d(
     let scale = (hd as f64).powf(-0.5) as f32;
     let out = Tensor::flash_attn_with(&q, &k, &v, scale, cfg.causal, 0, true)?.reshape([b, n, d])?;
     drop((q, k, v));
+    Ok(Some(out))
+}
+
+fn try_gpu_mha_qk_rope2d(
+    attn: &MultiHeadAttention,
+    x: &Tensor,
+    rope2d: &RoPE2d,
+    grid_h: usize,
+    grid_w: usize,
+) -> Result<Option<Tensor>> {
+    let Some(out) = try_gpu_mha_qk_rope2d_merged(attn, x, rope2d, grid_h, grid_w)? else {
+        return Ok(None);
+    };
     Ok(Some(attn.out_proj.forward(&out)?))
 }
 
@@ -365,7 +454,38 @@ pub(crate) fn diff_attn_rope2d_tokens(
     Ok(attn.forward_with(x, None, Some((rope2d, grid_h, grid_w)), None)?)
 }
 
+/// Like [`diff_attn_rope2d_tokens`], splitting off `out_proj.bias` on GPU inference so the caller can
+/// fuse `delta + out_proj.bias` into the following gated-residual + LayerNorm/AdaLN dispatch.
+pub(crate) fn diff_attn_rope2d_tokens_for_residual<'a>(
+    attn: &'a DiffMultiHeadAttention,
+    x: &Tensor,
+    rope2d: &RoPE2d,
+    grid_h: usize,
+    grid_w: usize,
+) -> Result<(Tensor, Option<&'a Tensor>)> {
+    if fused_world_ops_enabled()
+        && !is_grad_enabled()
+        && let Some(merged) = try_gpu_diff_attn_qk_rope2d_merged(attn, x, rope2d, grid_h, grid_w)?
+    {
+        return linear_proj_for_residual(&attn.out_proj, &merged);
+    }
+    Ok((attn.forward_with(x, None, Some((rope2d, grid_h, grid_w)), None)?, None))
+}
+
 fn try_gpu_diff_attn_qk_rope2d(
+    attn: &DiffMultiHeadAttention,
+    x: &Tensor,
+    rope2d: &RoPE2d,
+    grid_h: usize,
+    grid_w: usize,
+) -> Result<Option<Tensor>> {
+    let Some(merged) = try_gpu_diff_attn_qk_rope2d_merged(attn, x, rope2d, grid_h, grid_w)? else {
+        return Ok(None);
+    };
+    Ok(Some(attn.out_proj.forward(&merged)?))
+}
+
+fn try_gpu_diff_attn_qk_rope2d_merged(
     attn: &DiffMultiHeadAttention,
     x: &Tensor,
     rope2d: &RoPE2d,
@@ -435,7 +555,77 @@ fn try_gpu_diff_attn_qk_rope2d(
         drop(ctx_f32);
         normed.transpose(1, 2)?.reshape([b, n, d])?
     };
-    Ok(Some(attn.out_proj.forward(&merged)?))
+    Ok(Some(merged))
+}
+
+/// Fused GPU inference `x_out = x + gate * (delta + delta_bias)` + non-affine LayerNorm + AdaLN
+/// `y = (1 + scale) * LN(x_out) + shift`, falling back cleanly to unfused ops on CPU, autograd,
+/// mixed dtypes, constrained adapters, or when `FOLO_NO_FUSED_WORLD_OPS=1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dit_gated_residual_adaln(
+    x: &Tensor,
+    delta: &Tensor,
+    delta_bias: Option<&Tensor>,
+    gate: &Tensor,
+    norm: &LayerNorm,
+    scale: &Tensor,
+    shift: &Tensor,
+    write_x: bool,
+) -> Result<(Option<Tensor>, Tensor)> {
+    if fused_world_ops_enabled()
+        && !is_grad_enabled()
+        && folo_core::autocast_dtype().is_none()
+        && x.device().is_gpu()
+        && x.dtype() == delta.dtype()
+        && norm.weight.is_none()
+        && norm.bias.is_none()
+        && let Some(out) = folo_gpu::try_norm_residual_adaln(
+            x,
+            delta,
+            delta_bias,
+            Some(gate),
+            Some(scale),
+            Some(shift),
+            norm.epsilon() as f32,
+            write_x,
+            x.dtype(),
+        )?
+    {
+        return Ok(out);
+    }
+    let d = match delta_bias {
+        Some(b) => delta.add(b)?,
+        None => delta.clone(),
+    };
+    let gated = AdaLNZero::gate(&d, gate)?;
+    let x_new = match_dtype(x, gated.dtype())?.add(&gated)?;
+    let y = norm.forward_adaln(&x_new, Some(scale), Some(shift))?;
+    Ok((write_x.then_some(x_new), y))
+}
+
+/// Fused GPU inference `y = x + gate * (delta + delta_bias)` for standalone DiT residual updates
+/// (e.g. before midpoint spatial memory or looped step modulation), falling back to unfused ops otherwise.
+pub(crate) fn dit_gated_residual_add(
+    x: &Tensor,
+    delta: &Tensor,
+    delta_bias: Option<&Tensor>,
+    gate: &Tensor,
+) -> Result<Tensor> {
+    if fused_world_ops_enabled()
+        && !is_grad_enabled()
+        && folo_core::autocast_dtype().is_none()
+        && x.device().is_gpu()
+        && x.dtype() == delta.dtype()
+        && let Some(y) = folo_gpu::try_gated_residual_add(x, delta, delta_bias, Some(gate), x.dtype())?
+    {
+        return Ok(y);
+    }
+    let d = match delta_bias {
+        Some(b) => delta.add(b)?,
+        None => delta.clone(),
+    };
+    let gated = AdaLNZero::gate(&d, gate)?;
+    Ok(match_dtype(x, gated.dtype())?.add(&gated)?)
 }
 
 fn opt_weight_gpu_ok(w: Option<&Tensor>, dev: folo_core::Device, has_f16: bool) -> bool {

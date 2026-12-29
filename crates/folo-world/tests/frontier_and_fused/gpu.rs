@@ -144,7 +144,8 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     let cfg_diff = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4).with_diff_attn(true).with_reward_done(true);
     let base_diff = dit_raw(cfg_diff.clone(), 31);
     perturb_layers(&base_diff, 32, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
-    let base_std = dit_raw(tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4), 33);
+    let cfg_std = tiny_dit_cfg(16, 2, 5).with_dims(64, 2, 4);
+    let base_std = dit_raw(cfg_std.clone(), 33);
     perturb_layers(&base_std, 34, 0.15, &["adaln.proj.", "final_film.proj.", "final_proj."]);
 
     let (x_c, ctx_c) = (
@@ -193,11 +194,40 @@ fn gpu_fused_qk_rmsnorm_rope2d_dit_and_mha_parity_trace_and_plans() {
     };
     let (unfused_ops, fused_ops) = (run_trace(false), run_trace(true));
     assert_eq!(fused_ops.iter().filter(|o| o.name == "qk_rmsnorm_rope2d").count(), 2 * cfg_diff.depth);
+    assert_eq!(
+        fused_ops.iter().filter(|o| o.name == "norm_res_fwd").count(),
+        2 * cfg_diff.depth,
+        "expected pipelined norm_res_fwd for every DiT attn->norm2 and mlp->next_norm/final_norm boundary"
+    );
     assert!(
-        fused_ops.len() + 2 * cfg_diff.depth <= unfused_ops.len()
-            && pctx.kernels_without_registry().is_empty()
+        fused_ops.len() + 6 * cfg_diff.depth <= unfused_ops.len()
+            && pctx.kernels_without_registry().is_empty(),
+        "unfused={} fused={}",
+        unfused_ops.len(),
+        fused_ops.len()
     );
     assert_velocity_plan_replay(&trace_dit, [&xp, &ctxp, &tp, &taup, &actp], "dit_qk_rope_plan");
+
+    // Standard (non-diff_attn) DiTWorldModel also collapses out_proj.bias + gate + residual + norm into
+    // `norm_res_fwd` and hits zero unregistered kernels.
+    let trace_std = clone_dit_model(&base_std, pdev);
+    trace_std.eval();
+    let run_std = |fused: bool| {
+        set_fused_world_ops_override(Some(fused));
+        pctx.trace_begin();
+        let _ = trace_std.predict_velocity(&xp, &ctxp, &tp, &taup, &actp).unwrap();
+        pctx.trace_end()
+    };
+    let (std_unfused, std_fused) = (run_std(false), run_std(true));
+    assert_eq!(std_fused.iter().filter(|o| o.name == "norm_res_fwd").count(), 2 * cfg_std.depth);
+    assert!(
+        std_fused.len() + 5 * cfg_std.depth <= std_unfused.len()
+            && pctx.kernels_without_registry().is_empty(),
+        "std unfused={} fused={}",
+        std_unfused.len(),
+        std_fused.len()
+    );
+    assert_velocity_plan_replay(&trace_std, [&xp, &ctxp, &tp, &taup, &actp], "dit_std_norm_res_plan");
 
     // Non-square (grid_h = 3 != grid_w = 5) fused-vs-unfused parity + WorldVae fused adagn_act parity.
     let (gh_ns, gw_ns) = (3usize, 5usize);

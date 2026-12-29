@@ -44,6 +44,14 @@ fn add_layerscale_residual(x: &Tensor, delta: Tensor, gamma: &Tensor, out_dtype:
     match layerscale::try_layerscale_residual_cpu(x, delta, gamma, out_dtype)? {
         layerscale::ResidualOutcome::Computed(out) => Ok(out),
         layerscale::ResidualOutcome::Fallback(delta) => {
+            if !folo_core::is_grad_enabled()
+                && folo_core::autocast_dtype().is_none()
+                && x.device().is_gpu()
+                && let Some(y) =
+                    folo_gpu::try_gated_residual_add_nchw(x, &delta, None, Some(gamma), out_dtype)?
+            {
+                return Ok(y);
+            }
             add_layerscale_residual_reference(x, &delta, gamma, out_dtype)
         }
     }
@@ -58,6 +66,14 @@ fn add_layerscale_residual_owned(
     match layerscale::try_layerscale_residual_cpu_owned(x, delta, gamma, out_dtype)? {
         layerscale::OwnedResidualOutcome::Computed(out) => Ok(out),
         layerscale::OwnedResidualOutcome::Fallback { x, delta } => {
+            if !folo_core::is_grad_enabled()
+                && folo_core::autocast_dtype().is_none()
+                && x.device().is_gpu()
+                && let Some(y) =
+                    folo_gpu::try_gated_residual_add_nchw(&x, &delta, None, Some(gamma), out_dtype)?
+            {
+                return Ok(y);
+            }
             add_layerscale_residual_reference(&x, &delta, gamma, out_dtype)
         }
     }

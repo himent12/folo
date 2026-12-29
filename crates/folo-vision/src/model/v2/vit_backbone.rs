@@ -190,6 +190,24 @@ fn align_input_dtype(x: &Tensor, target: DType) -> folo_core::Result<Tensor> {
     if x.dtype() != target && !active_ac { x.to_dtype(target) } else { Ok(x.clone()) }
 }
 
+fn linear_no_bias_gpu<'a>(layer: &'a Linear, inp: &Tensor) -> Result<(Tensor, Option<&'a Tensor>)> {
+    if !folo_core::is_grad_enabled()
+        && inp.device().is_gpu()
+        && inp.dtype() == layer.weight.dtype()
+        && folo_core::autocast_dtype().is_none()
+        && let Some(bias) = layer.bias.as_ref()
+        && inp.rank() >= 2
+    {
+        let (o, i) = layer.weight.dims2()?;
+        let rows = inp.numel() / i.max(1);
+        let mut out_shape = inp.dims().to_vec();
+        *out_shape.last_mut().expect("rank >= 2") = o;
+        let y = inp.reshape([rows, i])?.matmul(&layer.weight.t()?)?.reshape(out_shape)?;
+        return Ok((y, Some(bias)));
+    }
+    Ok((layer.forward(inp)?, None))
+}
+
 fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
     Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
         let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
@@ -462,8 +480,52 @@ impl VitBlock {
             }
         })?;
 
-        let t1 = res_scale(x, &to_f32(lin(&self.proj, &attn)?)?, &self.ls1)?;
-        let h = to_dtype_if_needed(lin(&self.fc1, &layer_norm_f32(&self.norm2, &t1)?)?, attn_dt)?.gelu()?;
+        let gpu_infer =
+            !folo_core::is_grad_enabled() && folo_core::autocast_dtype().is_none() && x.device().is_gpu();
+        let (t1, fc1_in) = if gpu_infer {
+            let proj_in = align_input_dtype(&attn, self.proj.weight.dtype())?;
+            let (proj_d, proj_b) = linear_no_bias_gpu(&self.proj, &proj_in)?;
+            if let Some((Some(t1_f), n2_f)) = folo_gpu::try_norm_residual_affine(
+                x,
+                &proj_d,
+                proj_b,
+                Some(&self.ls1),
+                self.norm2.weight.as_ref(),
+                self.norm2.bias.as_ref(),
+                self.norm2.epsilon() as f32,
+                true,
+                self.fc1.weight.dtype(),
+            )? {
+                (t1_f, n2_f)
+            } else {
+                let p_out = match proj_b {
+                    Some(b) => proj_d.add(b)?,
+                    None => proj_d,
+                };
+                let t1 = res_scale(x, &to_f32(p_out)?, &self.ls1)?;
+                let n2 = align_input_dtype(&layer_norm_f32(&self.norm2, &t1)?, self.fc1.weight.dtype())?;
+                (t1, n2)
+            }
+        } else {
+            let t1 = res_scale(x, &to_f32(lin(&self.proj, &attn)?)?, &self.ls1)?;
+            let n2 = align_input_dtype(&layer_norm_f32(&self.norm2, &t1)?, self.fc1.weight.dtype())?;
+            (t1, n2)
+        };
+        let h = to_dtype_if_needed(self.fc1.forward(&fc1_in)?, attn_dt)?.gelu()?;
+        if gpu_infer {
+            let fc2_in = align_input_dtype(&h, self.fc2.weight.dtype())?;
+            let (fc2_d, fc2_b) = linear_no_bias_gpu(&self.fc2, &fc2_in)?;
+            if let Some(y) =
+                folo_gpu::try_gated_residual_add(&t1, &fc2_d, fc2_b, Some(&self.ls2), DType::F32)?
+            {
+                return Ok(y);
+            }
+            let f2_out = match fc2_b {
+                Some(b) => fc2_d.add(b)?,
+                None => fc2_d,
+            };
+            return res_scale(&t1, &to_f32(f2_out)?, &self.ls2);
+        }
         res_scale(&t1, &to_f32(lin(&self.fc2, &h)?)?, &self.ls2)
     }
 }

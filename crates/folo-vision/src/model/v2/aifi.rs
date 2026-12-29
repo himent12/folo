@@ -191,6 +191,24 @@ impl Fuse for AifiBlock {
     }
 }
 
+fn linear_no_bias_gpu<'a>(layer: &'a Linear, inp: &Tensor) -> Result<(Tensor, Option<&'a Tensor>)> {
+    if !folo_core::is_grad_enabled()
+        && inp.device().is_gpu()
+        && inp.dtype() == layer.weight.dtype()
+        && folo_core::autocast_dtype().is_none()
+        && let Some(bias) = layer.bias.as_ref()
+        && inp.rank() >= 2
+    {
+        let (o, i) = layer.weight.dims2()?;
+        let rows = inp.numel() / i.max(1);
+        let mut out_shape = inp.dims().to_vec();
+        *out_shape.last_mut().expect("rank >= 2") = o;
+        let y = inp.reshape([rows, i])?.matmul(&layer.weight.t()?)?.reshape(out_shape)?;
+        return Ok((y, Some(bias)));
+    }
+    Ok((layer.forward(inp)?, None))
+}
+
 impl Forward for AifiBlock {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (b, c, h, w) = super::validate_nchw_channels("AifiBlock", x, self.channels)?;
@@ -226,13 +244,59 @@ impl Forward for AifiBlock {
             Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, true)?.reshape([b, n, c])
         })?;
 
-        let t1 = res_scale(&t0, &to_f32(lin(&self.proj, &attn)?)?, &self.gamma1)?;
+        let gpu_infer =
+            !folo_core::is_grad_enabled() && folo_core::autocast_dtype().is_none() && x.device().is_gpu();
+        let (t1, f1_in) = if gpu_infer {
+            let proj_in = cast_if_no_autocast(&attn, self.proj.weight.dtype())?;
+            let (proj_d, proj_b) = linear_no_bias_gpu(&self.proj, &proj_in)?;
+            if let Some((Some(t1_f), n2_f)) = folo_gpu::try_norm_residual_affine(
+                &t0,
+                &proj_d,
+                proj_b,
+                Some(&self.gamma1),
+                self.norm2.weight.as_ref(),
+                self.norm2.bias.as_ref(),
+                self.norm2.epsilon() as f32,
+                true,
+                self.ffn1.weight.dtype(),
+            )? {
+                (t1_f, n2_f)
+            } else {
+                let p_out = match proj_b {
+                    Some(b) => proj_d.add(b)?,
+                    None => proj_d,
+                };
+                let t1 = res_scale(&t0, &to_f32(p_out)?, &self.gamma1)?;
+                let n2 = cast_if_no_autocast(&layer_norm_f32(&self.norm2, &t1)?, self.ffn1.weight.dtype())?;
+                (t1, n2)
+            }
+        } else {
+            let t1 = res_scale(&t0, &to_f32(lin(&self.proj, &attn)?)?, &self.gamma1)?;
+            let n2 = cast_if_no_autocast(&layer_norm_f32(&self.norm2, &t1)?, self.ffn1.weight.dtype())?;
+            (t1, n2)
+        };
 
         // Pre-Norm 2 + 2× SiLU MLP (in native `attn_dt`) + F32 LayerScale residual.
-        let f1 = to_dtype_if_needed(lin(&self.ffn1, &layer_norm_f32(&self.norm2, &t1)?)?, attn_dt)?.silu()?;
-        let t2 = res_scale(&t1, &to_f32(lin(&self.ffn2, &f1)?)?, &self.gamma2)?;
+        let f1 = to_dtype_if_needed(self.ffn1.forward(&f1_in)?, attn_dt)?.silu()?;
+        let t2_out = if gpu_infer {
+            let ffn2_in = cast_if_no_autocast(&f1, self.ffn2.weight.dtype())?;
+            let (ffn2_d, ffn2_b) = linear_no_bias_gpu(&self.ffn2, &ffn2_in)?;
+            if let Some(y) =
+                folo_gpu::try_gated_residual_add(&t1, &ffn2_d, ffn2_b, Some(&self.gamma2), out_dtype)?
+            {
+                y
+            } else {
+                let f2_out = match ffn2_b {
+                    Some(b) => ffn2_d.add(b)?,
+                    None => ffn2_d,
+                };
+                to_dtype_if_needed(res_scale(&t1, &to_f32(f2_out)?, &self.gamma2)?, out_dtype)?
+            }
+        } else {
+            to_dtype_if_needed(res_scale(&t1, &to_f32(lin(&self.ffn2, &f1)?)?, &self.gamma2)?, out_dtype)?
+        };
 
-        Ok(to_dtype_if_needed(t2, out_dtype)?.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
+        Ok(t2_out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
     }
 }
 

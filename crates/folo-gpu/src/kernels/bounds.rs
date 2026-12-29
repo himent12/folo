@@ -168,6 +168,16 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "optim_cautious_apply" => {
             u32_in("NS", 0, 1) && opt_bools(&["DECOUPLED", "FLAG", "CAUTIOUS_WD", "NESTEROV"])
         }
+        "norm_fwd" | "norm_adaln_fwd" => {
+            opt_bools(&["WARP_ROW"])
+                && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
+        }
+        "norm_res_fwd" => {
+            opt_bools(&["WARP_ROW"])
+                && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
+                && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "SC_F16", "SH_F16", "Y_F16"])
+        }
+        "gated_res_add" => !spec.is_subgroups() && f16_match(&["X_F16", "D_F16", "DB_F16", "G_F16", "Y_F16"]),
         "philox_rng" | "norm_bwd_param" | "norm_adaln_bwd_ac1" | "gn_bwd_param" => u32_in("MODE", 0, 1),
         "norm_adaln_bwd_mod"
         | "norm_adaln_bwd_wb"
@@ -308,12 +318,24 @@ mod tests {
             ],
             ["norm_fwd"] => [
                 sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, sg),
-                sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, W_F16 = true, B_F16 = true, f16, sg),
+                sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, WARP_ROW = true, sg),
+                sp!(RMS = false, HAS_W = true, HAS_B = true, VEC4 = true, CACHE = true, W_F16 = true, B_F16 = true, WARP_ROW = true, f16, sg),
             ],
             ["norm_bwd_dx"] => [sp!(RMS = true, HAS_W = true, VEC4 = true, CACHE = true)],
             ["norm_bwd_dwb"] => [sp!(RMS = false, VEC4 = true)],
             ["norm_bwd_param"] => [sp!(RMS = true, VEC4 = false, MODE = 0)],
-            ["norm_adaln_fwd"] => [sp!(HAS_W = false, HAS_B = false, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, SC_F16 = true, SH_F16 = true, f16, sg)],
+            ["norm_adaln_fwd"] => [
+                sp!(HAS_W = false, HAS_B = false, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, SC_F16 = true, SH_F16 = true, f16, sg),
+                sp!(HAS_W = false, HAS_B = false, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, SC_F16 = true, SH_F16 = true, WARP_ROW = true, f16, sg),
+            ],
+            ["norm_res_fwd"] => [
+                sp!(ADALN = true, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, WARP_ROW = true, sg),
+                sp!(ADALN = false, WRITE_X = true, HAS_DB = true, HAS_GATE = true, HAS_SC = true, HAS_SH = true, VEC4 = true, CACHE = true, D_F16 = true, Y_F16 = true, f16, nosg),
+            ],
+            ["gated_res_add"] => [
+                sp!(NCHW = false, HAS_DB = false, HAS_GATE = true, VEC4 = true),
+                sp!(NCHW = true, HAS_DB = false, HAS_GATE = true, VEC4 = true, X_F16 = true, D_F16 = true, Y_F16 = true, f16),
+            ],
             ["norm_adaln_bwd_dx"] => [sp!(HAS_W = false, HAS_SC = true, VEC4 = true, CACHE = true, SC_F16 = true, f16, sg)],
             ["norm_adaln_bwd_ac"] => [sp!(VEC4 = true, f16)],
             ["norm_adaln_bwd_ac1"] => [sp!(VEC4 = false, MODE = 1)],
@@ -650,6 +672,22 @@ mod tests {
             ["tal_targets"] => [sp!(K = 0), sp!(K = 10, K2 = 65536), sp!(K = 10, HAS_WEIGHTS = 1), sp!(K = 10, HAS_STAL = 1), sp!(K = 10, K2 = 0, HAS_STAL = true, HAS_WEIGHTS = true)],
             ["tal_stal_rescue"] => [sp!(K = 0), sp!(K = 65), sp!(K = 10, HAS_WEIGHTS = 1)],
             ["det_box"] => [sp!(R = 33), sp!(R = 1, K = 10), sp!(R = 16, K = 0), sp!(R = 16, K = 65), sp!(R = 16, K = 10, MODE = 2), sp!(R = 16, K = 10, BOX_KIND = 3), sp!(R = 16, K = 10, HAS_OT = 1), sp!(R = 2, K = 10, HAS_OT = true)],
+            ["norm_fwd", "norm_adaln_fwd"] => [
+                sp!(WARP_ROW = true, CACHE = true, nosg),
+                sp!(WARP_ROW = true, CACHE = false, sg),
+                sp!(WARP_ROW = 1, CACHE = true, sg),
+            ],
+            ["norm_res_fwd"] => [
+                sp!(WARP_ROW = true, CACHE = true, nosg),
+                sp!(WARP_ROW = true, CACHE = false, sg),
+                sp!(X_F16 = true, CACHE = true),
+                sp!(CACHE = true, f16),
+            ],
+            ["gated_res_add"] => [
+                sp!(X_F16 = true),
+                sp!(f16),
+                sp!(sg),
+            ],
             ["philox_rng", "norm_bwd_param", "gn_bwd_param"] => [sp!(), sp!(MODE = true), sp!(MODE = 2)],
             ["norm_adaln_bwd_ac1"] => [sp!(), sp!(MODE = 2)],
             ["norm_adaln_bwd_mod", "norm_adaln_bwd_wb", "swiglu_bwd"] => [sp!(MODE = 0), sp!(MODE = 4)],

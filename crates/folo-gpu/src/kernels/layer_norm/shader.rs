@@ -1,8 +1,8 @@
 //! WGSL shader generators for fused LayerNorm, RMSNorm, and LayerNorm + AdaLN modulation kernels.
 
 use super::super::{
-    WGSL_LANE_SUM, emit_binds, vec_prelude_for, wg256_entry, wg256_reduce_sum_fn, wgsl_1d, wgsl_sh_decls,
-    wgsl_sum8_col,
+    WGSL_LANE_SUM, emit_binds, vec_prelude_for, wg_entry, wg256_entry, wg256_reduce_sum_fn, wgsl_1d,
+    wgsl_sh_decls, wgsl_sum8_col,
 };
 use crate::pipeline::Spec;
 
@@ -188,15 +188,39 @@ pub(super) fn gen_row_norm_fwd(s: &Spec, adaln: bool) -> String {
             "",
         )
     };
+    let warp = s.get_bool("WARP_ROW");
+    let load_hook = if warp {
+        "fn norm_load_in(idx: u32, u: u32, r: NormFwdRow) -> vec4<f32> { return V4(X[idx]); }\n"
+    } else {
+        ""
+    };
     let hooks = format!(
         "{binds}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, a: u32, b: u32, c: u32, d: u32 }};\n\
          fn norm_fwd_row(row: u32) -> NormFwdRow {{ {row_init} }}\n\
+         {load_hook}\
          fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{\n\
            let rstd = select(rstd_s, ldexp(rstd_s, shift_s), need_scale); {wr_st}\n}}\n\
          fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> E {{\n\
            var v = xh; if (HAS_W) {{ v *= PW4(W[idx]); }} if (HAS_B) {{ v += PB4(B[idx]); }}{adaln_out} return OUT(v);\n}}\n"
     );
-    row_norm_common(s, adaln, &pre, &hooks, include_str!("../../shaders/layer_norm_fwd.wgsl"), "norm_fwd_run")
+    if warp {
+        let rms_const = if adaln { "const RMS: bool = false;\n" } else { "" };
+        format!(
+            "{}{pre}{rms_const}{WGSL_LANE_SUM}{LANE_HELPERS}{hooks}{}{}",
+            vec_prelude_for(s),
+            include_str!("../../shaders/layer_norm_warp_fwd.wgsl"),
+            wg_entry(64, "norm_warp_fwd_run", true),
+        )
+    } else {
+        row_norm_common(
+            s,
+            adaln,
+            &pre,
+            &hooks,
+            include_str!("../../shaders/layer_norm_fwd.wgsl"),
+            "norm_fwd_run",
+        )
+    }
 }
 
 pub(super) fn gen_row_norm_bwd_dx(s: &Spec, adaln: bool) -> String {

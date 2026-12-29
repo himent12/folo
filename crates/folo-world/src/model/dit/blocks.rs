@@ -108,6 +108,21 @@ impl DiTAttention {
             Self::Differential(a) => fused_ops::diff_attn_rope2d_tokens(a, x, rope2d, grid_h, grid_w),
         }
     }
+
+    fn forward_rope2d_for_residual(
+        &self,
+        x: &Tensor,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<(Tensor, Option<&Tensor>)> {
+        match self {
+            Self::Standard(a) => fused_ops::mha_rope2d_tokens_for_residual(a, x, rope2d, grid_h, grid_w),
+            Self::Differential(a) => {
+                fused_ops::diff_attn_rope2d_tokens_for_residual(a, x, rope2d, grid_h, grid_w)
+            }
+        }
+    }
 }
 
 /// Diffusion Transformer block with zero-initialised AdaLN-Zero conditioning, QK-RMSNorm 2-D RoPE
@@ -279,12 +294,71 @@ impl DiTBlock {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<Tensor> {
+        if fused_ops::fused_world_ops_enabled() && !folo_core::is_grad_enabled() && x.device().is_gpu() {
+            let (x_out, _) = self.forward_projected_pipelined(x, None, m, None, rope2d, grid_h, grid_w)?;
+            return Ok(x_out.expect("standalone block always writes residual"));
+        }
         {
             let attn_gated = self.attn_branch(&x, &m, rope2d, grid_h, grid_w)?;
             x = match_dtype_into(x, attn_gated.dtype())?.add(&attn_gated)?;
         }
         let ffn_gated = self.ffn_branch(&x, &m)?;
         Ok(match_dtype_into(x, ffn_gated.dtype())?.add(&ffn_gated)?)
+    }
+
+    /// Pipelined GPU inference block pass fusing `out_proj.bias + gate_msa + residual + norm2_adaln`
+    /// into one dispatch and fusing `gate_mlp + residual` directly into an optional following
+    /// `(next_norm, next_scale, next_shift, write_x)` dispatch (next block's `norm1` or `final_norm`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_projected_pipelined(
+        &self,
+        x: Tensor,
+        pre_normed: Option<Tensor>,
+        m: folo_nn::AdaLNZeroMod,
+        next_norm: Option<(&LayerNorm, &Tensor, &Tensor, bool)>,
+        rope2d: &RoPE2d,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let h1 = match pre_normed {
+            Some(h) => h,
+            None => self.norm1.forward_adaln(&x, Some(&m.scale_msa), Some(&m.shift_msa))?,
+        };
+        let (attn_delta, attn_bias) = self.attn.forward_rope2d_for_residual(&h1, rope2d, grid_h, grid_w)?;
+        drop(h1);
+        let (x_mid, h2) = fused_ops::dit_gated_residual_adaln(
+            &x,
+            &attn_delta,
+            attn_bias,
+            &m.gate_msa,
+            &self.norm2,
+            &m.scale_mlp,
+            &m.shift_mlp,
+            true,
+        )?;
+        drop((x, attn_delta));
+        let x = x_mid.expect("norm2 fused residual always writes x_out");
+        let ffn_delta = self.ffn.forward(&h2)?;
+        drop(h2);
+        match next_norm {
+            Some((norm_next, sc_next, sh_next, write_x)) => {
+                let (x_next, h_next) = fused_ops::dit_gated_residual_adaln(
+                    &x,
+                    &ffn_delta,
+                    None,
+                    &m.gate_mlp,
+                    norm_next,
+                    sc_next,
+                    sh_next,
+                    write_x,
+                )?;
+                Ok((x_next, Some(h_next)))
+            }
+            None => {
+                let x_next = fused_ops::dit_gated_residual_add(&x, &ffn_delta, None, &m.gate_mlp)?;
+                Ok((Some(x_next), None))
+            }
+        }
     }
 
     pub(super) fn forward_streams_projected(
