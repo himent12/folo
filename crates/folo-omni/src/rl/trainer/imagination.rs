@@ -137,6 +137,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 None
             };
 
+            let mut next_prior = None;
             for step_h in 0..h {
                 step_feats.push(cur_feats.clone());
                 let (actions, raw_u) = if use_q_critic && group > 1 && step_h == 0 {
@@ -158,8 +159,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     step_actions_disc.push(disc);
                 }
 
-                let step_out =
-                    self.engine_mut().step_batch_latents_with_options(&actions, &sample_cfg, emit_future)?;
+                let step_out = self.engine_mut().step_imagination(
+                    &actions,
+                    &sample_cfg,
+                    emit_future,
+                    next_prior.take(),
+                )?;
                 if needs_dets {
                     let active_scores = step_out.extract_active_scores(b, uses_neural_rew)?;
                     let fp = step_out.future_pyramid.as_ref().ok_or_else(|| {
@@ -202,6 +207,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     )?;
                     prev_future_f3 = Some(fp.f3.detach());
                     match_dtype(next_f.as_tensor(), DType::F32)?.detach()
+                } else if step_h + 1 < h
+                    && let Some((features, prior)) = self.engine().prepare_imagination(feature_mode)?
+                {
+                    // The terminal state needs only bootstrap features.
+                    next_prior = Some(prior);
+                    match_dtype(features.as_tensor(), DType::F32)?.detach()
                 } else {
                     let eng = self.engine();
                     let next_f = extract_rl_features_from_batched_state_mode(
