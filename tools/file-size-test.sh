@@ -49,7 +49,7 @@ fi
 # Exercise Git Bash's missing-rg path even on a machine that has rg on PATH.
 mkdir minimal
 for tool in bash git xargs grep awk sort diff; do
-  printf '#!/bin/bash\nexec %q "$@"\n' "$(type -P "$tool")" >"minimal/$tool"
+  printf '#!%s\nexec %q "$@"\n' "$(type -P bash)" "$(type -P "$tool")" >"minimal/$tool"
 done
 chmod +x minimal/*
 OSTYPE=msys PATH="$PWD/minimal" check_limits
@@ -62,6 +62,12 @@ OSTYPE=msys PATH="$PWD/bin:$PATH" check_limits
 [[ -f ../rg-ran ]]
 rm -- ../empty.rs
 check_limits
+mkdir ../empty.rs
+printf 'untracked\ninside\na directory\n' >../empty.rs/nested.ts
+check_limits
+OSTYPE=msys PATH="$PWD/minimal" check_limits
+rm -- ../empty.rs/nested.ts
+rmdir ../empty.rs
 
 # A genuine failure of both tools must not produce a successful check.
 printf '%s\n' '#!/usr/bin/env bash' 'exit 2' >bin/grep
@@ -73,17 +79,23 @@ fi
 [[ ! -s actual ]]
 
 if [[ $OSTYPE == linux* ]]; then
+  ln -s sub ../empty.rs
+  check_limits
+  rm -- ../empty.rs
+
   # Missing subtrees are fine. Inaccessible ones must fail. Root bypasses mode checks.
   mkdir private
   printf 'a\nb\nc\nd\ne\nf\ng\n' >private/too-long.rs
   git add private/too-long.rs
-  chmod 000 private
-  status=0
-  bash "$check" 7 >actual 2>err || status=$?
-  chmod 700 private
-  if (( EUID != 0 )); then
-    [[ $status != 0 && ! -s actual ]]
-  fi
+  (
+    trap 'chmod 700 private' EXIT
+    chmod 000 private
+    status=0
+    bash "$check" 7 >actual 2>err || status=$?
+    if (( EUID != 0 )); then
+      [[ $status != 0 && ! -s actual ]]
+    fi
+  )
   rm -- private/too-long.rs
   rmdir private
   check_limits

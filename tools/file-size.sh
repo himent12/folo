@@ -27,6 +27,8 @@ if ! over="$(oversized_sources "${counter[@]}" 2>/dev/null)"; then
         files+=("$path")
         continue
       fi
+      # A tracked file replaced by a directory is deleted from the working tree.
+      if [[ -d $path ]]; then continue; fi
       # A failed stat alone does not prove deletion. Walk up to the first existing
       # entry, stopping at broken links. Only a searchable directory permits a skip.
       entry=$path
