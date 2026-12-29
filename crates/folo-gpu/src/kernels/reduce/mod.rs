@@ -8,15 +8,22 @@
 //! is always f32, so an f16 reduction or softmax accumulates in f32 and rounds once on the store.
 
 mod arg;
+mod topk;
 mod var;
 
 pub use arg::arg_reduce;
 use arg::{ARG, ARG_ROWS};
+pub use topk::topk;
+pub(crate) use topk::topk_fits;
+use topk::{
+    TOPK, TOPK_BITONIC_INIT, TOPK_BITONIC_LOCAL, TOPK_BITONIC_STEP, TOPK_FINISH, TOPK_MERGE, TOPK_RADIX,
+    TOPK_SPLIT,
+};
 pub use var::reduce_var;
 pub(crate) use var::var_rows_fits;
 use var::{VAR_COLS, VAR_ROWS};
 
-use super::{WGSL_MAIN_1D, check_buf, emit_binds, prod, use_subgroups, wg256_entry};
+use super::{check_buf, emit_binds, prod, use_subgroups, wg256_entry};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -323,68 +330,6 @@ pub fn softmax_rows(
 // ----- folo-core backend: arg-reductions, softmax over any dim, long-row splitting, top-k -----------------------
 
 static SOFTMAX_COLS: KernelDef = KernelDef::generated("softmax_cols", &[R, RW], gen_softmax_cols);
-/// Maximum row length sorted in-place in shared memory with a single-read bitonic sort for [`TOPK`].
-const TOPK_BITONIC_MAX: usize = 512;
-
-const TOPK_MAIN_BITONIC_BODY: &str = "\
-  let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let d = pu(1u); let k = pu(2u); let base = row * d;\n\
-  var n_pad = 2u; while (n_pad < d) { n_pad = n_pad << 1u; }\n\
-  for (var t = 0u; t < 2u; t++) { let idx = lid + t * 256u; if (idx < n_pad) {\n\
-    if (valid && idx < d) { sh_k[idx] = key(X[base + idx]); sh_i[idx] = idx; } else { sh_k[idx] = 0u; sh_i[idx] = TOPK_EMPTY; } } }\n\
-  workgroupBarrier(); let half = n_pad >> 1u;\n\
-  for (var size = 2u; size <= n_pad; size = size << 1u) { for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {\n\
-    if (lid < half) { let lo = lid & (stride - 1u); let p = ((lid - lo) << 1u) | lo; let q = p | stride;\n\
-      let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
-      if (select(better_slot(kp, ip, kq, iq), better_slot(kq, iq, kp, ip), (p & size) == 0u)) { sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip; } }\n\
-    workgroupBarrier(); } }\n\
-  if (!valid) { return; }\n\
-  for (var j = lid; j < k; j += 256u) { let idx = sh_i[j]; V[row * k + j] = X[base + idx]; I[2u * (row * k + j)] = idx; I[2u * (row * k + j) + 1u] = 0u; }\n}\n";
-
-fn gen_topk_select(sg: bool) -> String {
-    let (sh_n, reduce) = if sg {
-        (
-            8u32,
-            "    for (var off = 16u; off > 0u; off >>= 1u) { let ok = subgroupShuffleDown(bk, off); let oi = subgroupShuffleDown(bi, off); if (lane < off && better_slot(ok, oi, bk, bi)) { bk = ok; bi = oi; } }\n\
-             \x20   if (lane == 0u) { sh_k[min(sgid, 7u)] = bk; sh_i[min(sgid, 7u)] = bi; } workgroupBarrier();\n\
-             \x20   var rk = sh_k[lane & 7u]; var ri = sh_i[lane & 7u];\n\
-             \x20   for (var off = 4u; off > 0u; off >>= 1u) { let ok = subgroupShuffleXor(rk, off); let oi = subgroupShuffleXor(ri, off); if (better_slot(ok, oi, rk, ri)) { rk = ok; ri = oi; } }\n\
-             \x20   pk = rk; pi = ri;\n",
-        )
-    } else {
-        (
-            256u32,
-            "    sh_k[lid] = bk; sh_i[lid] = bi; workgroupBarrier();\n\
-             \x20   for (var s = 128u; s > 0u; s >>= 1u) { if (lid < s) { let ok = sh_k[lid + s]; let oi = sh_i[lid + s]; if (better_slot(ok, oi, sh_k[lid], sh_i[lid])) { sh_k[lid] = ok; sh_i[lid] = oi; } } workgroupBarrier(); }\n\
-             \x20   pk = sh_k[0]; pi = sh_i[0];\n",
-        )
-    };
-    format!(
-        "{}fn topk_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-         \x20 let row = wid.y * nwg.x + wid.x; let valid = row < pu(0u); let d = pu(1u); let k = pu(2u); let base = row * d;\n\
-         \x20 var pk = 0u; var pi = TOPK_EMPTY;\n\
-         \x20 for (var j = 0u; j < k; j++) {{ var bk = 0u; var bi = TOPK_EMPTY;\n\
-         \x20   if (valid) {{ for (var i = lid; i < d; i += 256u) {{ let ki = key(X[base + i]);\n\
-         \x20     if (j > 0u && !before(pk, pi, ki, i)) {{ continue; }} if (bi == TOPK_EMPTY || before(ki, i, bk, bi)) {{ bk = ki; bi = i; }} }} }}\n\
-         {reduce}    if (lid == 0u && valid) {{ V[row * k + j] = X[base + pi]; I[2u * (row * k + j)] = pi; I[2u * (row * k + j) + 1u] = 0u; }}\n\
-         \x20   if (j + 1u < k) {{ workgroupBarrier(); }} }}\n}}{}",
-        super::wgsl_sh_decls(&["sh_k", "sh_i"], "u32", sh_n as usize),
-        wg256_entry("topk_run", sg),
-    )
-}
-
-fn gen_topk(s: &Spec) -> String {
-    let main = if s.get_bool("BITONIC") {
-        format!(
-            "{}{WGSL_MAIN_1D}{TOPK_MAIN_BITONIC_BODY}",
-            super::wgsl_sh_decls(&["sh_k", "sh_i"], "u32", 512)
-        )
-    } else {
-        gen_topk_select(s.is_subgroups())
-    };
-    format!("{}{main}", include_str!("../../shaders/topk.wgsl"))
-}
-
-static TOPK: KernelDef = KernelDef::generated("topk", &[R, RW, RW], gen_topk);
 
 /// Ceiling-division split plan `(splits, chunk_len)` for a reduction over `[outer, r, inner]`.
 const MIN_SPLIT_CHUNK: usize = 1024;
@@ -488,39 +433,25 @@ pub fn softmax_dim(
     ctx.dispatch(&k, &[x, y], &p, ctx.grid_1d(n as u64, 256)?)
 }
 
-/// The `k` largest (`largest`) or smallest entries of each of `rows` dense f32 rows of length `d`, sorted,
-/// ties broken by lower index (`f32::total_cmp`). Values go to `values` (`[rows, k]`), `i64` indices to `indices`.
-#[allow(clippy::too_many_arguments)]
-pub fn topk(
-    ctx: &GpuContext,
-    x: &wgpu::Buffer,
-    values: &wgpu::Buffer,
-    indices: &wgpu::Buffer,
-    rows: usize,
-    d: usize,
-    k: usize,
-    largest: bool,
-) -> Result<()> {
-    shape_error_if!(k > d, format!("topk: k = {k} exceeds the row length {d}"));
-    check_buf(x, prod(&[rows, d])?, DType::F32, "topk input")?;
-    check_buf(values, prod(&[rows, k])?, DType::F32, "topk values")?;
-    check_buf(indices, prod(&[rows, k, 2])?, DType::F32, "topk indices")?;
-    if rows * k == 0 {
-        return Ok(());
-    }
-    let bitonic = d <= TOPK_BITONIC_MAX;
-    let spec = Spec::new()
-        .bool("LARGEST", largest)
-        .bool("BITONIC", bitonic)
-        .subgroups(!bitonic && use_subgroups(ctx));
-    let kern = ctx.kernel(&TOPK, spec)?;
-    let p = Params::new().uz(rows)?.uz(d)?.uz(k)?;
-    ctx.dispatch(&kern, &[x, values, indices], &p, ctx.grid_1d(rows as u64 * 256, 256)?)
-}
-
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&ROWS, &COLS, &SOFTMAX, &ARG, &ARG_ROWS, &SOFTMAX_COLS, &TOPK, &VAR_ROWS, &VAR_COLS];
+pub(crate) static DEFS: &[&KernelDef] = &[
+    &ROWS,
+    &COLS,
+    &SOFTMAX,
+    &ARG,
+    &ARG_ROWS,
+    &SOFTMAX_COLS,
+    &TOPK,
+    &TOPK_RADIX,
+    &TOPK_SPLIT,
+    &TOPK_MERGE,
+    &TOPK_BITONIC_INIT,
+    &TOPK_BITONIC_LOCAL,
+    &TOPK_BITONIC_STEP,
+    &TOPK_FINISH,
+    &VAR_ROWS,
+    &VAR_COLS,
+];
 
 #[cfg(test)]
 mod tests {
