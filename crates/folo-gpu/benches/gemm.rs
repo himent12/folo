@@ -48,36 +48,48 @@ fn bench_path(ctx: &GpuContext, d: &GemmDesc, path: Path) -> f64 {
     d.flops() / bench_secs(ctx, d, path) / 1e9
 }
 
+fn tile_wg_bytes(cfg: TileConfig) -> u32 {
+    2 * cfg.bk * (cfg.bm + 1 + cfg.bn + 1) * 4
+}
+
 fn bench_thin_and_split_k(ctx: &GpuContext) {
     println!("\n=== Thin-M (gemm_thin) & Plain Split-K (gemm_split_finish) ===");
     println!("{:<44} | {:>10} | {:>10} | {:>8}", "case", "baseline", "auto", "speedup");
     println!("{:-<82}", "");
-    let shapes = [
-        ("thin-M AdaLN 1x1536x256 (B^T)", 1, 1536, 256, TileConfig::SMALL, CoopConfig::C16X256),
-        ("thin-M AdaLN 1x2304x384 (B^T)", 1, 2304, 384, TileConfig::SMALL, CoopConfig::C16X256),
-        ("thin-M AdaLN 4x1536x256 (B^T)", 4, 1536, 256, TileConfig::SMALL, CoopConfig::C16X256),
-        ("split-K DiT-N w_down 256x256x680", 256, 256, 680, TileConfig::SMALL, CoopConfig::C64X64),
-        ("split-K DiT-S w_down 256x384x1024", 256, 384, 1024, TileConfig::SMALL, CoopConfig::C64X64),
-    ];
-    let print_pair = |label: &str, base_s: f64, opt_s: f64| {
-        println!(
-            "{label:<44} | {:>7.2} us | {:>7.2} us | {:>7.2}x",
-            base_s * 1e6,
-            opt_s * 1e6,
-            base_s / opt_s
-        );
+    let max_wg = ctx.caps().max_workgroup_storage;
+    // Match pre-PR fallback tile that fits this adapter's workgroup storage limit (e.g. 16 KiB WebGPU).
+    let base_tile = [TileConfig::SMALL, TileConfig { bm: 64, bn: 64, bk: 8, tm: 8, tn: 4 }]
+        .into_iter()
+        .find(|&c| c.valid() && tile_wg_bytes(c) <= max_wg);
+    let fit_coop = |preferred: CoopConfig| {
+        [preferred, CoopConfig::C64X64, CoopConfig::C16X64, CoopConfig::C16X32]
+            .into_iter()
+            .find(|&c| c.valid() && c.workgroup_bytes() <= max_wg)
     };
-    for &(label, m, n, k, base_tile, _) in &shapes {
+    let shapes = [
+        ("thin-M AdaLN 1x1536x256 (B^T)", 1, 1536, 256, CoopConfig::C16X256),
+        ("thin-M AdaLN 1x2304x384 (B^T)", 1, 2304, 384, CoopConfig::C16X256),
+        ("thin-M AdaLN 4x1536x256 (B^T)", 4, 1536, 256, CoopConfig::C16X256),
+        ("split-K DiT-N w_down 256x256x680", 256, 256, 680, CoopConfig::C64X64),
+        ("split-K DiT-S w_down 256x384x1024", 256, 384, 1024, CoopConfig::C64X64),
+    ];
+    let print_pair = |label: &str, base_s: Option<f64>, opt_s: f64| match base_s {
+        Some(b) => {
+            println!("{label:<44} | {:>7.2} us | {:>7.2} us | {:>7.2}x", b * 1e6, opt_s * 1e6, b / opt_s)
+        }
+        None => println!("{label:<44} | {:>10} | {:>7.2} us | {:>8}", "n/a", opt_s * 1e6, "-"),
+    };
+    for &(label, m, n, k, _) in &shapes {
         let d = GemmDesc::new(m, n, k, false, true, 1);
-        let base_s = bench_secs(ctx, &d, Path::Tiles(base_tile));
+        let base_s = base_tile.map(|cfg| bench_secs(ctx, &d, Path::Tiles(cfg)));
         let opt_s = bench_secs(ctx, &d, Path::Auto);
         print_pair(&format!("f32 {label}"), base_s, opt_s);
     }
     if ctx.caps().shader_f16 {
         common::with_tensor_cores(ctx, false, || {
-            for &(label, m, n, k, base_tile, _) in &shapes {
+            for &(label, m, n, k, _) in &shapes {
                 let d = GemmDesc { dtype: DType::F16, ..GemmDesc::new(m, n, k, false, true, 1) };
-                let base_s = bench_secs(ctx, &d, Path::Tiles(base_tile));
+                let base_s = base_tile.map(|cfg| bench_secs(ctx, &d, Path::Tiles(cfg)));
                 let opt_s = bench_secs(ctx, &d, Path::Auto);
                 print_pair(&format!("f16-noTC {label}"), base_s, opt_s);
             }
@@ -85,9 +97,9 @@ fn bench_thin_and_split_k(ctx: &GpuContext) {
     }
     if ctx.caps().coop_f16 {
         common::with_tensor_cores(ctx, true, || {
-            for &(label, m, n, k, _, base_coop) in &shapes {
+            for &(label, m, n, k, preferred_coop) in &shapes {
                 let d = GemmDesc { dtype: DType::F16, ..GemmDesc::new(m, n, k, false, true, 1) };
-                let base_s = bench_secs(ctx, &d, Path::Coop(Some(base_coop)));
+                let base_s = fit_coop(preferred_coop).map(|cfg| bench_secs(ctx, &d, Path::Coop(Some(cfg))));
                 let opt_s = bench_secs(ctx, &d, Path::Auto);
                 print_pair(&format!("f16-TC {label}"), base_s, opt_s);
             }
