@@ -188,7 +188,7 @@ fn rfs_constant_epoch_distinct_duplicate_aug_worker_and_shard_parity() {
 }
 
 #[test]
-fn rfs_composes_with_vfm_p4_target_weights_multi_scale_and_drop_last() {
+fn rfs_composes_with_vfm_pyramid_target_weights_multi_scale_and_drop_last() {
     use crate::bbox::BBox;
     use crate::vfm::VfmStore;
     use folo_test_support::TestDir;
@@ -259,6 +259,7 @@ fn rfs_composes_with_vfm_p4_target_weights_multi_scale_and_drop_last() {
         repeat_factor_t: 0.25,
         vfm: Some(store),
         vfm_p4: true,
+        vfm_p3: true,
         augment: Some(crate::augment::AugmentConfig { mosaic: 1.0, fliplr: 0.5, ..Default::default() }),
         ..Default::default()
     };
@@ -273,6 +274,8 @@ fn rfs_composes_with_vfm_p4_target_weights_multi_scale_and_drop_last() {
         assert_eq!(batch.vfm_p4_shape, Some([4, ch, want_s / 16, want_s / 16]));
         assert!(batch.vfm_target.is_some() && batch.vfm_mask.is_some());
         assert!(batch.vfm_p4_target.is_some() && batch.vfm_p4_mask.is_some());
+        assert_eq!(batch.vfm_p3_shape, Some([4, ch, want_s / 8, want_s / 8]));
+        assert!(batch.vfm_p3_target.is_some() && batch.vfm_p3_mask.is_some());
         if let Some(tw) = &batch.target_weights {
             assert_eq!(tw.len(), batch.targets.len());
             assert!(tw.iter().all(|&w| w > 0.0 && w <= 1.0));

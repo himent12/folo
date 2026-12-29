@@ -380,6 +380,9 @@ fn batch_buffer_pooling_reuses_allocations_and_preserves_outputs() {
                         vfm_p4_target: None,
                         vfm_p4_mask: None,
                         vfm_p4_shape: None,
+                        vfm_p3_target: None,
+                        vfm_p3_mask: None,
+                        vfm_p3_shape: None,
                     };
                 }
                 snap

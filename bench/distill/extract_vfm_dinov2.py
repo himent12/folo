@@ -1,4 +1,8 @@
-"""Extract precomputed Apache-2.0 DINOv2-Large dense spatial features into FOLO's `.fvfm` v1 bank format."""
+"""Extract a single .fvfm v1 bank for P3/P4/P5 cosine and P5 patch affinity distillation.
+
+FOLO samples all training grids from this bank at the actual batch size. Keep the compact
+20x20 default or use --grid-h 37 --grid-w 37 to retain every native patch at 518px with ViT-L/14.
+"""
 
 from __future__ import annotations
 
@@ -237,6 +241,16 @@ def validate_extract_args(args: argparse.Namespace) -> None:
     if args.limit is not None and args.limit < 1: raise ValueError(f"--limit must be >= 1, got {args.limit}")
 
 
+def grid_summary(args: argparse.Namespace, native: tuple[int, int], count: int) -> str:
+    """Report the storage cost and flag interpolation beyond the teacher's patch resolution."""
+    h, w = args.grid_h, args.grid_w
+    gib = count * (4 + h * w * args.channels) / (1 << 30)
+    note = ""
+    if h > native[0] or w > native[1]:
+        note = " (upsampling adds no teacher patches, FOLO can upsample at training time)"
+    return f"native {native[0]}x{native[1]}, stored {h}x{w}x{args.channels}, features.bin {gib:.2f} GiB{note}"
+
+
 def _extract_with_timm(args: argparse.Namespace) -> dict[str, Any]:
     validate_extract_args(args)
     try:
@@ -254,6 +268,7 @@ def _extract_with_timm(args: argparse.Namespace) -> dict[str, Any]:
     if args.input_size % patch_h or args.input_size % patch_w:
         raise ValueError(f"--input-size {args.input_size} must be divisible by patch size ({patch_h}, {patch_w})")
     grid_in_h, grid_in_w = args.input_size // patch_h, args.input_size // patch_w
+    print("[extract_vfm]", grid_summary(args, (grid_in_h, grid_in_w), len(entries)), file=sys.stderr)
     num_prefix = int(getattr(model, "num_prefix_tokens", 1))
     model_dim = int(getattr(model, "num_features", getattr(model, "embed_dim", 1024)))
     if args.channels > model_dim: raise ValueError(f"--channels {args.channels} exceeds model feature dim {model_dim}")

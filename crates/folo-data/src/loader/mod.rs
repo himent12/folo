@@ -28,7 +28,7 @@ use crate::par;
 use crate::ram_cache::{CacheMode, RamCache};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
-use crate::vfm::{VfmContext, VfmLoc, VfmSamples, check_vfm_output_size, collate_vfm_dual};
+use crate::vfm::{VfmContext, VfmLoc, VfmSamples, check_vfm_output_size, collate_vfm};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
@@ -123,6 +123,7 @@ impl Shared {
             store,
             lookup: &lookup,
             want_p4: self.cfg.vfm_p4,
+            want_p3: self.cfg.vfm_p3,
         });
         let run = || {
             transform.apply_into_planar(
@@ -239,6 +240,9 @@ impl DataLoader {
         }
         if ds.is_empty() {
             bail_cfg!("dataset is empty");
+        }
+        if cfg.vfm_p3 && cfg.vfm.is_none() {
+            bail_cfg!("LoaderConfig::vfm_p3 requires LoaderConfig::vfm to be set");
         }
         if cfg.vfm_p4 && cfg.vfm.is_none() {
             bail_cfg!("LoaderConfig::vfm_p4 requires LoaderConfig::vfm to be set");
@@ -717,8 +721,11 @@ fn assemble_batch(
     meta: Vec<ImageMeta>,
     vfm_samples: &[Option<VfmSamples>],
 ) -> Batch {
-    let ((vfm_target, vfm_mask, vfm_shape), (vfm_p4_target, vfm_p4_mask, vfm_p4_shape)) =
-        collate_vfm_dual(vfm_samples);
+    let [
+        (vfm_target, vfm_mask, vfm_shape),
+        (vfm_p4_target, vfm_p4_mask, vfm_p4_shape),
+        (vfm_p3_target, vfm_p3_mask, vfm_p3_shape),
+    ] = collate_vfm(vfm_samples);
     Batch {
         images,
         images_u8,
@@ -732,6 +739,9 @@ fn assemble_batch(
         vfm_p4_target,
         vfm_p4_mask,
         vfm_p4_shape,
+        vfm_p3_target,
+        vfm_p3_mask,
+        vfm_p3_shape,
     }
 }
 

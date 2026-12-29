@@ -33,6 +33,8 @@ fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
         bckd_gamma: 1.5,
         background_cls_scale: 0.5,
         gt_verify: true,
+        vfm_p3_gain: 0.25,
+        vfm_rel_gain: 2.0,
         ..DistillConfig::new_vfm_dual("features", 1.0, 0.5)
     };
     let old = serde_json::to_value(&d).unwrap();
@@ -47,6 +49,8 @@ fn close_scale_preserves_the_recipe_and_scales_each_teacher_term_once() {
         iou_gain: 0.0625,
         vfm_gain: 0.25,
         vfm_p4_gain: 0.125,
+        vfm_p3_gain: 0.0625,
+        vfm_rel_gain: 0.5,
         ..d.clone()
     };
     assert_eq!(super::epoch_distill_cfg(&d, false), Some(d.clone()));
@@ -171,6 +175,7 @@ fn full_v2_cfg(teacher_path: &Path, vfm_dir: &str, head: HeadMode, amp: bool) ->
     (d.cls_gain, d.dfl_gain, d.temperature, d.bckd_gamma, d.gt_verify) = (0.5, 1.5, 2.0, 1.0, true);
     (d.cross_kd_gain, d.cwd_gain, d.cwd_temperature, d.iou_gain) = (0.7, 0.6, 3.0, 0.5);
     (d.vfm_dir, d.vfm_gain, d.vfm_p4_gain) = (Some(vfm_dir.into()), 0.8, 0.4);
+    (d.vfm_p3_gain, d.vfm_rel_gain) = (0.2, 0.6);
     base_v2_train_cfg("folo2-n", 2, 64, head, amp, 17, d)
 }
 
@@ -201,6 +206,7 @@ struct StepBatch<'a> {
     targets: &'a [ImageTargets],
     p5: &'a (Tensor, Tensor),
     p4: &'a (Tensor, Tensor),
+    p3: Option<&'a (Tensor, Tensor)>,
 }
 
 // Capture training state before either timing window. The benchmark includes
@@ -252,7 +258,7 @@ impl<'a> StepFixture<'a> {
             let s_pyr = with_teacher.then(|| {
                 trainer.distill_adapters.as_ref().unwrap().project_pyramid(&taps.neck_pyramid).unwrap()
             });
-            let vp = project_vfm_scales(trainer.distill_adapters.as_ref(), &taps.neck_pyramid, true, true)
+            let vp = project_vfm_scales(trainer.distill_adapters.as_ref(), &taps.neck_pyramid, self.distill)
                 .unwrap();
             (taps.output, s_pyr, vp, cross_in, aux_raw)
         };
@@ -293,7 +299,10 @@ impl<'a> StepFixture<'a> {
                 _ => panic!("unknown term {term}"),
             }
         }
-        let vfm_inputs = VfmStepInputs::zip(vp, VfmBatchTargets { p5: Some(p5), p4: Some(batch.p4.clone()) });
+        let vfm_inputs = VfmStepInputs {
+            preds: vp,
+            targets: VfmBatchTargets { p5: Some(p5), p4: Some(batch.p4.clone()), p3: batch.p3.cloned() },
+        };
         let start = before_step();
         let out = if pipelined {
             assert!(inp.can_pipe(trainer.device, teacher_batch.as_ref(), cross_out.as_ref()));
@@ -335,6 +344,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let targets = sample_targets();
     let mut rng = Rng::seed(2026);
     let x_f32 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+    let vfm_p3 = vfm_pair(2, 8, dev, &mut rng);
     let (vfm_p5, vfm_p4) = (vfm_pair(2, 2, dev, &mut rng), vfm_pair(2, 4, dev, &mut rng));
 
     let mut modes =
@@ -372,6 +382,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
             (explicit.cls_gain, explicit.dfl_gain) = (0.125, 0.375);
             (explicit.cwd_gain, explicit.iou_gain) = (0.15, 0.125);
             (explicit.vfm_gain, explicit.vfm_p4_gain) = (0.2, 0.1);
+            (explicit.vfm_p3_gain, explicit.vfm_rel_gain) = (0.05, 0.15);
         }
         let mut trainer = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
         if amp {
@@ -381,7 +392,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         }
         let x_in = if amp { x_f32.to_dtype(DType::F16).unwrap() } else { x_f32.clone() };
 
-        let batch = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
+        let batch = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4, p3: Some(&vfm_p3) };
         let run_step = |pipelined: bool, poison: Option<&str>| {
             let mut fixture = StepFixture::new(&trainer, &ctx, trainer.cfg.o2o_keeps_tal);
             fixture.distill = Some(if pipelined { &scheduled } else { &explicit });
@@ -412,6 +423,8 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
             ("kd.cwd", pk.cwd.unwrap(), sk.cwd.unwrap()),
             ("kd.vfm", pk.vfm.unwrap(), sk.vfm.unwrap()),
             ("kd.vfm_p4", pk.vfm_p4.unwrap(), sk.vfm_p4.unwrap()),
+            ("kd.vfm_p3", pk.vfm_p3.unwrap(), sk.vfm_p3.unwrap()),
+            ("kd.vfm_rel", pk.vfm_rel.unwrap(), sk.vfm_rel.unwrap()),
             ("kd.iou", pk.iou.unwrap(), sk.iou.unwrap()),
         ] {
             assert!(
@@ -449,7 +462,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let mut cfg = full_v2_cfg(&teacher_path, &vfm_dir, HeadMode::O2m, false);
     cfg.device = dev.to_string();
     let trainer = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
-    let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
+    let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4, p3: Some(&vfm_p3) };
     let buffers = || {
         trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect::<Vec<_>>()
     };
@@ -594,7 +607,7 @@ fn bench_folo2s_pipelined_vs_standard_step() {
         (d.vfm_dir, d.vfm_gain, d.vfm_p4_gain) = (Some(vfm_dir.clone()), 1.0, 0.5);
         let cfg = base_v2_train_cfg("folo2-s", batch, imgsz as u32, HeadMode::O2m, amp, 19, d);
         let trainer = Trainer::new(cfg, data80.clone(), TrainOptions::default()).unwrap();
-        let inputs = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4 };
+        let inputs = StepBatch { x: &x_in, targets: &targets, p5: &vfm_p5, p4: &vfm_p4, p3: None };
         let run_step = |pipelined: bool| -> (f64, u64) {
             let fixture = StepFixture::new(&trainer, &ctx, false);
             ctx.sync().unwrap();

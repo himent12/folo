@@ -1,11 +1,13 @@
-//! Exact augmentation-aligned bilinear VFM feature warping for stride-32 (`P5`) and opt-in
-//! stride-16 (`P4`) grids, sharing each donor `.fvfm` record read across both scales.
+//! Bilinear VFM warping at P5 and opt-in P4 and P3, sharing each donor record read.
 
 use crate::error::Result;
 use crate::warp::Affine;
 use std::cell::RefCell;
 
 use super::{VfmLoc, VfmStore};
+
+/// Stride of FOLO's P3 representation (`H / 8 × W / 8`).
+pub const VFM_P3_STRIDE: u32 = 8;
 
 /// Stride of FOLO's P4 representation (`H / 16 × W / 16`).
 pub const VFM_P4_STRIDE: u32 = 16;
@@ -24,26 +26,21 @@ crate::data_structs! {
     }
 }
 
-/// Per-sample aligned VFM target(s): P5 (`stride 32`), plus optional P4 (`stride 16`).
+/// Per-sample aligned VFM target(s): P5 (`stride 32`), plus optional P4 and P3.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VfmSamples {
     pub p5: VfmSample,
     pub p4: Option<VfmSample>,
+    pub p3: Option<VfmSample>,
 }
 
 impl VfmSamples {
-    fn for_each_mut(&mut self, mut f: impl FnMut(&mut VfmSample)) {
-        f(&mut self.p5);
-        if let Some(p4) = self.p4.as_mut() {
-            f(p4);
-        }
-    }
-
-    fn for_both_mut(&mut self, other: &Self, mut f: impl FnMut(&mut VfmSample, &VfmSample)) {
-        f(&mut self.p5, &other.p5);
-        if let (Some(a4), Some(b4)) = (self.p4.as_mut(), other.p4.as_ref()) {
-            f(a4, b4);
-        }
+    fn levels_mut(&mut self) -> [(u32, Option<&mut VfmSample>); 3] {
+        [
+            (VFM_P5_STRIDE, Some(&mut self.p5)),
+            (VFM_P4_STRIDE, self.p4.as_mut()),
+            (VFM_P3_STRIDE, self.p3.as_mut()),
+        ]
     }
 }
 
@@ -75,6 +72,7 @@ pub(crate) struct VfmContext<'a> {
     pub store: &'a VfmStore,
     pub lookup: &'a dyn Fn(usize) -> Option<VfmLoc>,
     pub want_p4: bool,
+    pub want_p3: bool,
 }
 
 thread_local! {
@@ -95,7 +93,7 @@ fn with_vfm_scratch<R>(rec_bytes: usize, channels: usize, f: impl FnOnce(&mut [u
     })
 }
 
-/// Validate that `size` has stride-32 P5 (and therefore stride-16 P4) grid dimensions (`>= 32`, multiple of 32).
+/// Validate that `size` has stride-32 P5 (and therefore P4 and P3) grid dimensions (`>= 32`, multiple of 32).
 pub(crate) fn check_vfm_output_size([ow, oh]: [u32; 2]) -> Result<(usize, usize)> {
     if ow < VFM_P5_STRIDE
         || oh < VFM_P5_STRIDE
@@ -155,7 +153,7 @@ fn empty_sample(channels: usize, gh: usize, gw: usize) -> VfmSample {
 }
 
 /// Map every cell center `((gx + 0.5) * stride, (gy + 0.5) * stride)` back through `inv` into its owning
-/// donor tile and normalized `(u, v) ∈ [0, 1]^2`. Shared verbatim between P5 (`stride 32`) and P4 (`stride 16`).
+/// donor tile and normalized `(u, v) ∈ [0, 1]^2`. Applied independently at each enabled stride.
 fn map_tiles_to_grid(
     tiles: &[VfmTile],
     inv: &Affine,
@@ -213,8 +211,7 @@ fn fill_cells(
 }
 
 /// Bilinearly warp precomputed VFM features from `tiles` through affine `m` (and optional flips)
-/// onto the stride-32 P5 grid — and, when `ctx.want_p4`, also onto the stride-16 P4 grid in the
-/// same pass over each donor record buffer (zero extra positional file reads).
+/// onto each enabled grid in one pass over each donor record buffer.
 pub(crate) fn warp_vfm_from_tiles(
     ctx: &VfmContext<'_>,
     tiles: &[VfmTile],
@@ -225,18 +222,23 @@ pub(crate) fn warp_vfm_from_tiles(
 ) -> Result<VfmSamples> {
     let (gw5, gh5) = check_vfm_output_size(out_size)?;
     let c = ctx.store.channels();
-    let mut p5 = empty_sample(c, gh5, gw5);
-    let mut p4 = ctx.want_p4.then(|| empty_sample(c, gh5 * 2, gw5 * 2));
+    let mut samples = VfmSamples {
+        p5: empty_sample(c, gh5, gw5),
+        p4: ctx.want_p4.then(|| empty_sample(c, gh5 * 2, gw5 * 2)),
+        p3: ctx.want_p3.then(|| empty_sample(c, gh5 * 4, gw5 * 4)),
+    };
     let Some(inv) = m.inverse() else {
-        return Ok(VfmSamples { p5, p4 });
+        return Ok(samples);
     };
 
     debug_assert!(tiles.len() <= 4);
     let mut tile_used = [false; 4];
-    let hits_p5 = map_tiles_to_grid(tiles, &inv, out_size, VFM_P5_STRIDE, flip_ud, flip_lr, &mut tile_used);
-    let hits_p4 = ctx
-        .want_p4
-        .then(|| map_tiles_to_grid(tiles, &inv, out_size, VFM_P4_STRIDE, flip_ud, flip_lr, &mut tile_used));
+    let mut grids = samples.levels_mut().map(|(stride, level)| {
+        level.map(|out| {
+            let hits = map_tiles_to_grid(tiles, &inv, out_size, stride, flip_ud, flip_lr, &mut tile_used);
+            (out, hits)
+        })
+    });
 
     let (grid_h, grid_w, rec_bytes) = (ctx.store.grid_h(), ctx.store.grid_w(), ctx.store.record_bytes());
     with_vfm_scratch(rec_bytes, c, |rec_buf, tmp| -> Result<()> {
@@ -254,21 +256,17 @@ pub(crate) fn warp_vfm_from_tiles(
                 last_loc = Some(loc);
             }
             let q = &rec_buf[4..];
-            let mut fill = |hits: &[Option<(u8, f64, f64)>], out: &mut VfmSample| {
+            for (out, hits) in grids.iter_mut().flatten() {
                 let cells = hits.iter().enumerate().filter_map(|(p, h)| {
                     h.filter(|&(hti, _, _)| hti as usize == ti).map(|(_, u, v)| (p, u, v))
                 });
                 fill_cells(q, last_scale, [grid_h, grid_w, c], cells, tmp, out);
-            };
-            fill(&hits_p5, &mut p5);
-            if let (Some(h4), Some(out4)) = (hits_p4.as_deref(), p4.as_mut()) {
-                fill(h4, out4);
             }
         }
         Ok(())
     })?;
 
-    Ok(VfmSamples { p5, p4 })
+    Ok(samples)
 }
 
 fn map_copy_paste_to_grid(
@@ -313,8 +311,7 @@ fn clear_cells(dst: &mut VfmSample, cells: &[(usize, f64, f64)]) {
     }
 }
 
-/// Update `dst` P5 (and optional P4) VFM cells overwritten by `copy_paste` crops from `donor_index`,
-/// sharing a single `.fvfm` record read across both scales.
+/// Update all cells overwritten by copy-paste crops, reading the donor record once.
 pub(crate) fn apply_copy_paste_vfm(
     ctx: &VfmContext<'_>,
     dst: &mut VfmSamples,
@@ -325,27 +322,27 @@ pub(crate) fn apply_copy_paste_vfm(
     if pastes.is_empty() || donor_size[0] == 0 || donor_size[1] == 0 {
         return Ok(());
     }
-    let uv_p5 = map_copy_paste_to_grid(dst.p5.gh, dst.p5.gw, VFM_P5_STRIDE, donor_size, pastes);
-    let uv_p4 =
-        dst.p4.as_ref().map(|p4| map_copy_paste_to_grid(p4.gh, p4.gw, VFM_P4_STRIDE, donor_size, pastes));
-    if uv_p5.is_empty() && uv_p4.as_ref().is_none_or(Vec::is_empty) {
+    let grids = dst.levels_mut().map(|(stride, level)| {
+        level.and_then(|out| {
+            let cells = map_copy_paste_to_grid(out.gh, out.gw, stride, donor_size, pastes);
+            (!cells.is_empty()).then_some((out, cells))
+        })
+    });
+    if grids.iter().all(Option::is_none) {
         return Ok(());
     }
     let Some(loc) = (ctx.lookup)(donor_index) else {
-        clear_cells(&mut dst.p5, &uv_p5);
-        if let (Some(p4), Some(cells)) = (dst.p4.as_mut(), uv_p4.as_deref()) {
-            clear_cells(p4, cells);
+        for (out, cells) in grids.into_iter().flatten() {
+            clear_cells(out, &cells);
         }
         return Ok(());
     };
-    let (c, grid_h, grid_w, rec_bytes) =
-        (dst.p5.channels, ctx.store.grid_h(), ctx.store.grid_w(), ctx.store.record_bytes());
-    with_vfm_scratch(rec_bytes, c, |rec_buf, tmp| -> Result<()> {
-        let scale = ctx.store.read_record_raw(loc, rec_buf)?;
-        let q = &rec_buf[4..];
-        fill_cells(q, scale, [grid_h, grid_w, c], uv_p5, tmp, &mut dst.p5);
-        if let (Some(p4), Some(cells)) = (dst.p4.as_mut(), uv_p4) {
-            fill_cells(q, scale, [grid_h, grid_w, c], cells, tmp, p4);
+    let store = ctx.store;
+    let dims = [store.grid_h(), store.grid_w(), store.channels()];
+    with_vfm_scratch(store.record_bytes(), store.channels(), |rec_buf, tmp| -> Result<()> {
+        let scale = store.read_record_raw(loc, rec_buf)?;
+        for (out, cells) in grids.into_iter().flatten() {
+            fill_cells(&rec_buf[4..], scale, dims, cells, tmp, out);
         }
         Ok(())
     })
@@ -387,9 +384,14 @@ fn blend_mixup_sample(a: &mut VfmSample, b: &VfmSample, wa: u32) {
     });
 }
 
-/// Blend two aligned P5 (and optional P4) VFM samples under mixup (`lam = wa / 256.0`), L2-normalizing valid cells.
+/// Blend two aligned VFM pyramids under mixup (`lam = wa / 256.0`), L2-normalizing valid cells.
 pub(crate) fn blend_mixup_vfm(a: &mut VfmSamples, b: &VfmSamples, wa: u32) {
-    a.for_both_mut(b, |sa, sb| blend_mixup_sample(sa, sb, wa));
+    blend_mixup_sample(&mut a.p5, &b.p5, wa);
+    for (sa, sb) in [(&mut a.p4, &b.p4), (&mut a.p3, &b.p3)] {
+        if let (Some(sa), Some(sb)) = (sa, sb) {
+            blend_mixup_sample(sa, sb, wa);
+        }
+    }
 }
 
 fn flip_plane(plane: &mut [f32], gh: usize, gw: usize, flip_ud: bool, flip_lr: bool) {
@@ -406,18 +408,19 @@ fn flip_plane(plane: &mut [f32], gh: usize, gw: usize, flip_ud: bool, flip_lr: b
     }
 }
 
-/// Flip aligned P5 (and optional P4) VFM samples vertically and/or horizontally in place.
+/// Flip aligned VFM pyramids vertically and/or horizontally in place.
 pub(crate) fn flip_vfm_in_place(vfm: &mut VfmSamples, flip_ud: bool, flip_lr: bool) {
     if !flip_ud && !flip_lr {
         return;
     }
-    vfm.for_each_mut(|s| {
+    for (_, level) in vfm.levels_mut() {
+        let Some(s) = level else { continue };
         let (gh, gw, hw) = (s.gh, s.gw, s.gh * s.gw);
         for plane in s.target.chunks_exact_mut(hw) {
             flip_plane(plane, gh, gw, flip_ud, flip_lr);
         }
         flip_plane(&mut s.mask, gh, gw, flip_ud, flip_lr);
-    });
+    }
 }
 
 /// Collated batch VFM buffers for one scale: `(target, mask, shape)`.
@@ -443,8 +446,11 @@ fn collate_scale(
     (Some(target), Some(mask), Some([n, c, gh, gw]))
 }
 
-/// Collate per-sample VFM feature maps into contiguous P5 (`[B, C_vfm, H/32, W/32]`) and optional P4
-/// (`[B, C_vfm, H/16, W/16]`) batch buffers.
-pub(crate) fn collate_vfm_dual(samples: &[Option<VfmSamples>]) -> (CollatedVfm, CollatedVfm) {
-    (collate_scale(samples, |s| Some(&s.p5)), collate_scale(samples, |s| s.p4.as_ref()))
+/// Collate aligned maps at the batch's actual P5, P4 and P3 dimensions.
+pub(crate) fn collate_vfm(samples: &[Option<VfmSamples>]) -> [CollatedVfm; 3] {
+    [
+        collate_scale(samples, |s| Some(&s.p5)),
+        collate_scale(samples, |s| s.p4.as_ref()),
+        collate_scale(samples, |s| s.p3.as_ref()),
+    ]
 }

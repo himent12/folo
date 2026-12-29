@@ -221,7 +221,9 @@ fn distill_feat_vfm_parity_f32_f16_mixed_channels_and_nof16() {
     let _lk = TEST_LOCK.read().unwrap();
     let Some((dev, ctx)) = private_dev_with_buffers(6) else { return };
     let mut rng = Rng::seed(4040);
-    for &(b, c, h, w) in &[(2usize, 7, 3, 5), (2, 32, 8, 8), (1, 256, 10, 12), (2, 384, 5, 7)] {
+    for &(b, c, h, w) in
+        &[(2usize, 7, 3, 5), (2, 32, 8, 8), (1, 256, 10, 12), (2, 384, 5, 7), (2, 32, 80, 80)]
+    {
         assert!(supports_vfm(dev, [b, c, h, w]));
         let (pc, tc, mc) = (
             Tensor::randn([b, c, h, w], 0.0, 1.2, &mut rng),

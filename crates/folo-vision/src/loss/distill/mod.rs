@@ -26,7 +26,9 @@ pub use fused::{
     distill_loss_fused, distill_loss_fused_device, distill_loss_fused_with_context, fused_supported,
 };
 pub use iou::{iou_distill_loss, iou_distill_loss_with_inv_normaliser};
-pub use vfm::{vfm_cosine_loss, vfm_p4_cosine_loss, vfm_p5_cosine_loss};
+pub use vfm::{
+    vfm_cosine_loss, vfm_p3_cosine_loss, vfm_p4_cosine_loss, vfm_p5_cosine_loss, vfm_relation_loss,
+};
 
 /// Default CWD spatial softmax temperature (`4.0`).
 pub const DEFAULT_CWD_TEMPERATURE: f32 = 4.0;
@@ -90,6 +92,12 @@ pub struct DistillConfig {
     /// Opt-in precomputed VFM P4 (stride-16) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
     #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub vfm_p4_gain: f32,
+    /// Stride-8 P3 cosine feature gain, zero disables the P3 warp and adapter.
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
+    pub vfm_p3_gain: f32,
+    /// Patch cosine affinity gain on unprojected P5 features, zero disables relation distillation.
+    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
+    pub vfm_rel_gain: f32,
     /// Opt-in localization-quality IoU-head distillation gain (`0.0` = disabled; requires a FOLO v2
     /// student with `iou_head = true` and at least one teacher with `iou_head = true`; docs/MODEL.md §8.9).
     #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
@@ -117,6 +125,8 @@ impl Default for DistillConfig {
             vfm_dir: None,
             vfm_gain: 0.0,
             vfm_p4_gain: 0.0,
+            vfm_p3_gain: 0.0,
+            vfm_rel_gain: 0.0,
             iou_gain: 0.0,
             close_scale: 1.0,
         }
@@ -164,12 +174,31 @@ impl DistillConfig {
         self.vfm_p4_gain > 0.0 && self.has_vfm_dir()
     }
 
-    /// Whether any precomputed VFM dense feature distillation (P5 and/or P4) is active.
-    pub fn has_vfm(&self) -> bool {
-        (self.vfm_gain > 0.0 || self.vfm_p4_gain > 0.0) && self.has_vfm_dir()
+    /// Whether stride-8 P3 cosine distillation is active.
+    pub fn has_vfm_p3(&self) -> bool {
+        self.vfm_p3_gain > 0.0 && self.has_vfm_dir()
     }
 
-    /// Whether at least one distillation term (detector teacher or VFM P5/P4) is active.
+    /// Whether patch affinity distillation on raw P5 features is active.
+    pub fn has_vfm_rel(&self) -> bool {
+        self.vfm_rel_gain > 0.0 && self.has_vfm_dir()
+    }
+
+    pub(crate) fn vfm_gains(&self) -> [(&'static str, f32); 4] {
+        [
+            ("vfm_gain", self.vfm_gain),
+            ("vfm_p4_gain", self.vfm_p4_gain),
+            ("vfm_p3_gain", self.vfm_p3_gain),
+            ("vfm_rel_gain", self.vfm_rel_gain),
+        ]
+    }
+
+    /// Whether any VFM term is active.
+    pub fn has_vfm(&self) -> bool {
+        self.has_vfm_dir() && self.vfm_gains().iter().any(|&(_, gain)| gain > 0.0)
+    }
+
+    /// Whether at least one distillation term (detector teacher or VFM) is active.
     pub fn has_any_active_term(&self) -> bool {
         self.has_teacher() || self.has_vfm()
     }
@@ -186,8 +215,6 @@ impl DistillConfig {
             ("distill.dfl_gain", self.dfl_gain, 0.0, MAX_GAIN, None),
             ("distill.cross_kd_gain", self.cross_kd_gain, 0.0, MAX_GAIN, None),
             ("distill.cwd_gain", self.cwd_gain, 0.0, MAX_GAIN, None),
-            ("distill.vfm_gain", self.vfm_gain, 0.0, MAX_GAIN, None),
-            ("distill.vfm_p4_gain", self.vfm_p4_gain, 0.0, MAX_GAIN, None),
             ("distill.iou_gain", self.iou_gain, 0.0, MAX_GAIN, None),
             ("distill.background_cls_scale", self.background_cls_scale, 0.0, 1.0, None),
             ("distill.close_scale", self.close_scale, 0.0, 1.0, None),
@@ -205,16 +232,17 @@ impl DistillConfig {
         if self.vfm_dir.as_deref().is_some_and(|d| d.trim().is_empty()) {
             return Err("distill.vfm_dir must not be empty".into());
         }
-        for (name, on) in
-            [("distill.vfm_gain", self.vfm_gain > 0.0), ("distill.vfm_p4_gain", self.vfm_p4_gain > 0.0)]
-        {
-            if on && !self.has_vfm_dir() {
-                return Err(format!("{name} > 0 requires distill.vfm_dir to be set"));
+        for (name, gain) in self.vfm_gains() {
+            if !(0.0..=MAX_GAIN).contains(&gain) {
+                return Err(format!("distill.{name} must be a number from 0 to {MAX_GAIN}, got {gain}"));
+            }
+            if gain > 0.0 && !self.has_vfm_dir() {
+                return Err(format!("distill.{name} > 0 requires distill.vfm_dir to be set"));
             }
         }
         if !self.has_any_active_term() {
             return Err(
-                "distill.teacher must name a .folo weights file or published weights (or set distill.vfm_dir with distill.vfm_gain > 0 or distill.vfm_p4_gain > 0)"
+                "distill.teacher must name a .folo weights file or published weights (or set distill.vfm_dir with a positive VFM gain)"
                     .into(),
             );
         }

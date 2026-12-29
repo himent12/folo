@@ -24,6 +24,7 @@ crate::data_structs! {
         pub multi_scale_interval: usize = 1 => "Number of consecutive batches to hold each sampled multi-scale resolution (default `1`, resample every batch; must be `>= 1`). Ignored when `multi_scale == 0.0`.",
         pub repeat_factor_t: f32 => "Opt-in class-balanced Repeat-Factor Sampling threshold `t` in `[0.0, 1.0]` (Gupta et al. 2019; default `0.0`, disabled with zero overhead). When `> 0.0`, rare-class images are oversampled deterministically with constant [`DataLoader::epoch_len`](crate::DataLoader::epoch_len) across epochs.",
         pub vfm: Option<Arc<VfmStore>> => "Optional precomputed VFM feature bank for exact augmentation-aligned stride-32 (`P5`) feature targets. `None` (default) incurs zero overhead and leaves [`Batch::vfm_target`] / [`Batch::vfm_mask`] `None`.",
+        pub vfm_p3: bool => "Also warp each donor record to the batch's stride-8 P3 grid (default `false`, requires [`Self::vfm`]).",
         pub vfm_p4: bool => "Also sample exact augmentation-aligned stride-16 (`P4`) VFM targets from the already-read `.fvfm` donor record buffer (default `false`; requires [`Self::vfm`] to be `Some`). When `false`, incurs zero overhead and leaves [`Batch::vfm_p4_target`] / [`Batch::vfm_p4_mask`] / [`Batch::vfm_p4_shape`] `None`.",
     }
 }
@@ -104,6 +105,9 @@ crate::data_structs! {
         pub vfm_p4_target: Option<Vec<f32>> => "Optional aligned stride-16 P4 VFM target features (`[B, C_vfm, H/16, W/16]` contiguous `f32`, NCHW) when [`LoaderConfig::vfm`] and [`LoaderConfig::vfm_p4`] are set; `None` otherwise.",
         pub vfm_p4_mask: Option<Vec<f32>> => "Optional aligned stride-16 P4 VFM valid mask (`[B, 1, H/16, W/16]` contiguous `f32`, `1.0` valid / `0.0` pad or missing image) when [`LoaderConfig::vfm`] and [`LoaderConfig::vfm_p4`] are set; `None` otherwise.",
         pub vfm_p4_shape: Option<[usize; 4]> => "Shape `[B, C_vfm, H/16, W/16]` of [`Batch::vfm_p4_target`] (and `[B, 1, H/16, W/16]` of [`Batch::vfm_p4_mask`]), `None` when [`LoaderConfig::vfm_p4`] is false.",
+        pub vfm_p3_target: Option<Vec<f32>> => "Optional aligned stride-8 P3 VFM target features (`[B, C_vfm, H/8, W/8]` contiguous `f32`, NCHW) when [`LoaderConfig::vfm`] and [`LoaderConfig::vfm_p3`] are set; `None` otherwise.",
+        pub vfm_p3_mask: Option<Vec<f32>> => "Optional aligned stride-8 P3 VFM valid mask (`[B, 1, H/8, W/8]` contiguous `f32`, `1.0` valid / `0.0` pad or missing image) when [`LoaderConfig::vfm`] and [`LoaderConfig::vfm_p3`] are set; `None` otherwise.",
+        pub vfm_p3_shape: Option<[usize; 4]> => "Shape `[B, C_vfm, H/8, W/8]` of [`Batch::vfm_p3_target`] (and `[B, 1, H/8, W/8]` of [`Batch::vfm_p3_mask`]), `None` when [`LoaderConfig::vfm_p3`] is false.",
     }
     /// Throughput of an epoch so far.
     @plain Clone, Copy, Debug, PartialEq Throughput {

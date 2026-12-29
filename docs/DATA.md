@@ -396,7 +396,7 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   maps a prediction back to the original image. The RAM cache stores the fitted image before padding.
   Estimate its footprint with `ram_cache_bytes_rect`.
 - `LoaderConfig { batch_size, imgsz, workers, shuffle, drop_last, seed, augment, epochs, prefetch_batches,
-  u8_images, cache, multi_scale, multi_scale_interval, repeat_factor_t, vfm, vfm_p4 }`. `workers` defaults to the logical CPU count, at most 16.
+  u8_images, cache, multi_scale, multi_scale_interval, repeat_factor_t, vfm, vfm_p4, vfm_p3 }`. `workers` defaults to the logical CPU count, at most 16.
   When `multi_scale` is in `(0.0, 0.5]`, each block of `multi_scale_interval` consecutive batches (default `1`,
   must be `>= 1`) deterministically samples a square multiple-of-32 resolution in
   `[round_to_32(imgsz * (1 - multi_scale)), round_to_32(imgsz * (1 + multi_scale))]` (clamped `>= 64`), seeded by
@@ -427,11 +427,12 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   (default `None`, zero overhead and zero RNG stream perturbation when unset), `DataLoader` requires output dimensions
   divisible by `VFM_P5_STRIDE` (`32`) and attaches `Batch::vfm_target: Option<Vec<f32>>` (`[B, C_vfm, H/32, W/32]`
   NCHW), `Batch::vfm_mask: Option<Vec<f32>>` (`[B, 1, H/32, W/32]`), and `Batch::vfm_shape: Option<[usize; 4]>`.
-  When `LoaderConfig::vfm_p4` is `true` (default `false`; requires `vfm.is_some()`), `TrainTransform` reuses each
-  already-read donor `.fvfm` record buffer (zero extra positional file reads) through the exact same geometric core to
-  also bilinearly sample the stride-16 P4 grid (`VFM_P4_STRIDE = 16`, cell centers `((gx + 0.5)·16, (gy + 0.5)·16)`),
-  attaching `Batch::vfm_p4_target` (`[B, C_vfm, H/16, W/16]`), `Batch::vfm_p4_mask` (`[B, 1, H/16, W/16]`), and
-  `Batch::vfm_p4_shape` (`vfm_p4 = false` leaves all three `None` with zero overhead).
+  `LoaderConfig::vfm_p4` and `LoaderConfig::vfm_p3` independently enable stride-16 P4 and stride-8 P3.
+  Both default to false and require a bank. Each enabled level samples its own cell centers from the same
+  donor record using the batch's actual height and width. P4 adds `Batch::vfm_p4_target`, `vfm_p4_mask`
+  and `vfm_p4_shape` for `H/16 × W/16`. P3 adds `Batch::vfm_p3_target`, `vfm_p3_mask` and `vfm_p3_shape`
+  for `H/8 × W/8`. Disabled levels leave their three fields empty. P5 patch affinity uses the existing P5
+  buffers. No separate bank is needed for different strides or multi-scale batches.
   Each `.fvfm` directory holds `meta.json` (`version = 1`, `model`, `license`, `grid_h`, `grid_w`, `channels`,
   `dtype = "i8"`, `layout = "hwc"`, `count == files.len()`, `record_bytes == 4 + grid_h * grid_w * channels`) and
   `features.bin` (`count * record_bytes` bytes; each record starts with a positive finite little-endian `f32` `scale`

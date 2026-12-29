@@ -331,8 +331,14 @@ pub fn with_distill(mut cmd: CliCommand, distill: Option<folo_vision::DistillCon
         if d.vfm_gain != folo_vision::loss::DEFAULT_VFM_GAIN {
             push_set(&mut cmd, "distill.vfm_gain", d.vfm_gain);
         }
-        if d.vfm_p4_gain != start.vfm_p4_gain {
-            push_set(&mut cmd, "distill.vfm_p4_gain", d.vfm_p4_gain);
+        for (name, gain) in [
+            ("distill.vfm_p4_gain", d.vfm_p4_gain),
+            ("distill.vfm_p3_gain", d.vfm_p3_gain),
+            ("distill.vfm_rel_gain", d.vfm_rel_gain),
+        ] {
+            if gain != 0.0 {
+                push_set(&mut cmd, name, gain);
+            }
         }
     }
     if d.has_any_active_term() && d.close_scale != start.close_scale {
@@ -622,6 +628,15 @@ mod tests {
         assert_eq!(
             with_distill(base(&c), Some(weighted_d)).cli,
             "folo train --data D:/coco --format coco --teacher 't1.folo,t2.folo' --set 'distill.teacher_weights=[0.6,0.4]'"
+        );
+        let pyramid = folo_vision::DistillConfig {
+            vfm_p3_gain: 0.25,
+            vfm_rel_gain: 0.75,
+            ..folo_vision::DistillConfig::new_vfm("D:/vfm", 0.0)
+        };
+        assert_eq!(
+            with_distill(base(&c), Some(pyramid)).cli,
+            "folo train --data D:/coco --format coco --vfm-dir D:/vfm --set distill.vfm_gain=0 --set distill.vfm_p3_gain=0.25 --set distill.vfm_rel_gain=0.75"
         );
         assert_eq!(
             with_distill(base(&c), Some(folo_vision::DistillConfig::new_vfm("D:/vfm", 0.5))).cli,

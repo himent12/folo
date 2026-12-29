@@ -203,6 +203,7 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
     for (cs, h, opt_c_vfm) in [
         (st.neck_channels[2], imgsz / 32, req.distill_vfm_channels),
         (st.neck_channels[1], imgsz / 16, req.distill_vfm_p4_channels),
+        (st.neck_channels[0], imgsz / 8, req.distill_vfm_p3_channels),
     ] {
         let Some(c_vfm) = opt_c_vfm else { continue };
         let (w, b) = (mul(cs as u64, c_vfm as u64), c_vfm as u64);
@@ -217,6 +218,18 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         let act_b = add(mul(elems_s, s_elem), mul3(elems_v, s_elem, 2));
         per_sample = add(per_sample, add(act_b, add(mul3(elems_v, 6, 4), mul3(elems_m, 4, 4))));
         max_single = max_single.max(mul(elems_v, 4));
+    }
+    if let Some(cv) = req.distill_vfm_rel_channels {
+        // Raw P5 needs no adapter. Budget F32 normalization, two Grams, the pair mask,
+        // squared differences and backward scratch at the largest sampled canvas.
+        let side = (imgsz / 32) as u64;
+        let n = mul(side, side);
+        let pairs = mul(n, n);
+        let student = mul(n, st.neck_channels[2] as u64);
+        let bank = mul(n, cv as u64);
+        let features = add(mul(student, 6), mul(bank, 4));
+        per_sample = add(per_sample, mul(add(features, mul(pairs, 6)), 4));
+        max_single = max_single.max(mul(pairs.max(student).max(bank), 4));
     }
     let (fixed_bytes, eval) =
         (add(pool_round(fixed), FIXED_WORKSPACE_BYTES), analyze_model(&mconf, imgsz, false, false)?);

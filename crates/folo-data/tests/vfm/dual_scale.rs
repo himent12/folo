@@ -40,6 +40,7 @@ fn dual_scale_p4_p5_geometry_flips_affine_mosaic_mixup_copy_paste_multiscale_and
     );
 
     let (b_p5, b_dual) = (letterboxed(&ds, &store, 5, false), letterboxed(&ds, &store, 5, true));
+    assert!(b_dual.vfm_p3_target.is_none() && b_dual.vfm_p3_mask.is_none() && b_dual.vfm_p3_shape.is_none());
     assert!(b_p5.vfm_p4_target.is_none() && b_p5.vfm_p4_mask.is_none() && b_p5.vfm_p4_shape.is_none());
     assert_eq!(
         (

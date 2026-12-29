@@ -393,6 +393,18 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
             .is_err()
     );
 
+    for (key, want) in [("vfm_p3_gain", (0.5, 0.0)), ("vfm_rel_gain", (0.0, 0.5))] {
+        let cfg = apply(
+            TrainConfig::default(),
+            &[&format!("distill.vfm_dir={v1_s}"), &format!("distill.{key}=0.5")],
+        )
+        .unwrap();
+        assert!(cfg.validate().is_ok());
+        let d = res_distill(&["--vfm-dir", &v2_s], &cfg);
+        assert!(!d.has_vfm_p5() && d.has_vfm());
+        assert_eq!((d.vfm_p3_gain, d.vfm_rel_gain), want);
+    }
+
     let vfm_stored = distill_cfg(folo_vision::DistillConfig::new_vfm(v1_s.clone(), 1.0));
     let (p4_stored, dual_stored) = (vfm_cfg(&v1_s, 0.0, 0.5), vfm_cfg(&v1_s, 1.0, 0.5));
     for (extra, cfg, want_dir, want_p5, want_p4) in [

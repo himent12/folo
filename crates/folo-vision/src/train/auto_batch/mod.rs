@@ -87,6 +87,12 @@ pub struct AutoBatchRequest {
     /// Optional precomputed VFM P4 dense feature channel width (`C_vfm`) when `distill.vfm_p4_gain > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distill_vfm_p4_channels: Option<usize>,
+    /// Bank channel count for P3 cosine distillation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distill_vfm_p3_channels: Option<usize>,
+    /// Bank channel count for raw P5 patch affinity distillation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distill_vfm_rel_channels: Option<usize>,
     /// Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aux_head: bool,
@@ -144,6 +150,8 @@ impl AutoBatchRequest {
             cross_kd_teacher_config: None,
             distill_vfm_channels: None,
             distill_vfm_p4_channels: None,
+            distill_vfm_rel_channels: None,
+            distill_vfm_p3_channels: None,
             aux_head: cfg.aux_head_gain > 0.0,
         };
         req.validate()?;
@@ -161,6 +169,10 @@ impl AutoBatchRequest {
         pub fn with_distill_cross_kd(enabled: bool) => distill_cross_kd = enabled;
         /// Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
         pub fn with_distill_vfm_channels(channels: Option<usize>) => distill_vfm_channels = channels;
+        /// Include P3 cosine distillation in memory accounting.
+        pub fn with_distill_vfm_p3_channels(channels: Option<usize>) => distill_vfm_p3_channels = channels;
+        /// Include raw P5 patch affinity distillation in memory accounting.
+        pub fn with_distill_vfm_rel_channels(channels: Option<usize>) => distill_vfm_rel_channels = channels;
         /// Attach precomputed VFM P4 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
         pub fn with_distill_vfm_p4_channels(channels: Option<usize>) => distill_vfm_p4_channels = channels;
         /// Enable or disable training-only auxiliary backbone supervision head accounting (`aux_head_gain > 0`).
@@ -185,6 +197,11 @@ impl AutoBatchRequest {
             ),
             (self.max_batch != Some(0), "max_batch must be at least 1 when set"),
             (self.distill_vfm_channels != Some(0), "distill_vfm_channels must be at least 1 when set"),
+            (self.distill_vfm_p3_channels != Some(0), "distill_vfm_p3_channels must be at least 1 when set"),
+            (
+                self.distill_vfm_rel_channels != Some(0),
+                "distill_vfm_rel_channels must be at least 1 when set",
+            ),
             (self.distill_vfm_p4_channels != Some(0), "distill_vfm_p4_channels must be at least 1 when set"),
             (self.val_batch <= MAX_VAL_BATCH, "val_batch out of range"),
         ] {

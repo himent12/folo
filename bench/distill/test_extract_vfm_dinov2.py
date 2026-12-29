@@ -15,6 +15,18 @@ import extract_vfm_dinov2 as vfm  # noqa: E402
 class ExtractVfmDinov2Tests(TempDirCase):
     prefix = "folo-vfm-"
 
+    def test_grid_cost_and_oversampling_warning(self) -> None:
+        base = ["--images-dir", "images", "--output", "bank"]
+        for flags, side, cost, warn in [
+            ([], 20, "0.14 GiB", False),
+            (["--grid-h", "37", "--grid-w", "37"], 37, "0.49 GiB", False),
+            (["--grid-h", "80", "--grid-w", "80"], 80, "2.29 GiB", True),
+        ]:
+            summary = vfm.grid_summary(vfm.parse_args(base + flags), (37, 37), 1000)
+            self.assertIn(f"stored {side}x{side}x384", summary)
+            self.assertIn(cost, summary)
+            self.assertEqual("upsampling" in summary, warn)
+
     def test_fvfm_round_trip_quantization_and_meta_schema(self) -> None:
         grid_h, grid_w, channels = 4, 5, 16
         f0 = np.random.default_rng(7).standard_normal((grid_h, grid_w, channels)).astype(np.float32)
