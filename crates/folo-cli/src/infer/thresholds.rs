@@ -77,15 +77,15 @@ pub(super) fn report_tables(
     rank_path: Option<&Path>,
     edge_path: Option<&Path>,
 ) {
-    if let (Some(path), Some(table)) = (rank_path, resolved.rank_table.as_deref()) {
-        record["rank_table"] = json!(record_path(path));
+    if let Some(table) = resolved.rank_table.as_deref() {
+        record["rank_table"] = rank_path.map_or_else(|| json!("embedded"), |path| json!(record_path(path)));
         record["rank_table_features"] = json!(table.num_features());
     }
     if let Some(max_frac) = resolved.edge_max_area_frac {
         record["edge_max_area_frac"] = json!(max_frac);
     }
-    if let (Some(path), Some(table)) = (edge_path, resolved.edge_table.as_deref()) {
-        record["edge_table"] = json!(record_path(path));
+    if let Some(table) = resolved.edge_table.as_deref() {
+        record["edge_table"] = edge_path.map_or_else(|| json!("embedded"), |path| json!(record_path(path)));
         record["edge_table_fingerprint"] = json!(table.fingerprint());
     }
 }

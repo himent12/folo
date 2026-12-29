@@ -74,6 +74,8 @@ All values are strings; structured values are JSON encoded into a string.
 | `folo.metrics` | no | JSON object: for detection, best validation metrics `{ "map50", "map50_95", "precision", "recall", "best_f1_conf"? }` (`best_f1_conf`: the confidence precision and recall are taken at, docs/METRICS.md; absent in files written before it) on checkpoints and exported weights, or that epoch's validation metrics on rolling `weights/epoch_NNN.folo` snapshots (`keep_last_epochs > 0`); for non-detection tasks, any JSON object (non-object JSON values are rejected) |
 | `folo.amp` | checkpoint, if `folo.train` has `"amp": true` | JSON: the loss scaler of a mixed-precision run (docs/MODEL.md §8.8), `{ "scale": 16384.0, "growth_factor": 2.0, "backoff_factor": 0.5, "growth_interval": 2000, "growth_tracker": <finite steps since the last growth or backoff, below growth_interval>, "skipped_steps": <steps skipped for overflow in the run>, "skip_streak": <steps skipped in a row up to now, at most skipped_steps> }`. `scale` lies in `[2^-126, 2^126]` (it and its inverse are normal f32 values). Every scale the default factors reach from `2^16` is a power of two, so the number round-trips exactly and a resume continues bit-exactly, including a run of skipped steps that spans the checkpoint (it still fails at the trainer's limit). A mixed-precision checkpoint without it does not resume |
 | `folo.best` | checkpoint | JSON: early-stopping state `{ "epoch": <best epoch, -1 if none>, "fitness": <best fitness, null if none> }`, see docs/MODEL.md (validation schedule) |
+| `folo.rank_table` | no | Compact DFL-Rank JSON from `bench/fusion/train_rank.py` with `num_features` 25 or 27. The 27-feature variant requires a v2 IoU head and `iou_alpha = 0`. |
+| `folo.edge_table` | no | Compact Box-Edges v1 JSON from `bench/fusion/train_edges.py --json` for RGB detectors. |
 | `folo.coco_fit` | no | `"true"` on COCO-fitted detection checkpoints/weights (used by preset resolution to gate COCO-calibrated `DFL-Rank` rules; preserved by `folo weights soup` only when every input carries `folo.coco_fit = "true"`) |
 | `folo.wiou_iou_mean` | checkpoint, if `wiou_v3` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-many head |
 | `folo.wiou_iou_mean_o2o` | checkpoint, if `wiou_v3` + `o2o` | Decimal `f32` string holding the WIoU v3 running EMA `L_IoU_bar` for the one-to-one head |
@@ -148,6 +150,22 @@ Unified FOLO-Omni (`FoloOmniModel`, [OMNI.md](OMNI.md)) weights and checkpoints 
   `action_prior.logits_out.weight` for discrete or `action_prior.mean_out.weight` for continuous actions) before
   allocating model weights. Because `FoloOmniModel` uses `GroupNorm` throughout (zero `BatchNorm`), F16 exports
   (`export_omni_f16`) are always unfused (`fuse = false`, `folo.fused` omitted).
+
+### Detector calibration tables
+
+Each optional table is a JSON object encoded as a metadata string. Omit the key when absent.
+The schema and numerical checks are identical to those for external tables in
+[`LoadedRankTable`](../crates/folo-vision/src/fusion/rank/table.rs) and
+[`LoadedEdgeTable`](../crates/folo-vision/src/edges/table.rs).
+Readers can inspect the raw strings without parsing either table. Only DFL-Rank scoring and
+RGB edge refinement select them, independently. Explicit tables take precedence.
+Older files fall back to the built-in COCO coefficients.
+
+[`folo weights tables`](CLI.md#detector-calibration-tables) edits the header and copies all tensor
+bytes, including packed blocks, EMA and optimizer state. Detection weight export, Conv+BN
+fusion and LUT packing preserve both keys. `folo train --weights`, `folo weights soup`
+and `folo quantize` discard them because transfer, averaging and int8 inference can change
+the detector outputs. Fit new tables for the resulting model.
 
 ## Packed detector weights
 

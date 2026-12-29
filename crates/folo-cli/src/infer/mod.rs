@@ -296,7 +296,7 @@ pub(super) fn check_edge_max_area_frac(command: &str, frac: Option<f32>) -> Resu
     Ok(())
 }
 
-pub(super) fn load_edge_table(
+pub(crate) fn load_edge_table(
     command: &str,
     path: Option<&Path>,
     refine_edges: bool,
@@ -311,7 +311,7 @@ pub(super) fn load_edge_table(
     Ok(Some(Arc::new(table)))
 }
 
-pub(super) fn load_rank_table(
+pub(crate) fn load_rank_table(
     command: &str,
     path: Option<&Path>,
     explicit_score: Option<ScoreArg>,
@@ -652,6 +652,7 @@ macro_rules! prepare_common_infer {
             refine_edges: crate::infer::profile::toggle(a.refine_edges, a.no_refine_edges),
             edge_max_area_frac: a.edge_max_area_frac,
             edge_table,
+            ignore_embedded_tables: a.no_embedded_tables,
             multi_view: views.mode(folo_vision::preset::MultiViewMode::SinglePass),
             ..folo_vision::preset::PresetOverrides::default()
         };
@@ -687,6 +688,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     }
     let resolved =
         resolve_inference(&checkpoint, Some(args.preset.into()), folo_api::InferenceTask::Val, &ov)
+            .and_then(|r| r.with_model_tables(&model))
             .map_err(eng)?;
     let imgsz = resolved.imgsz;
     if args.fit_area && !bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)) {

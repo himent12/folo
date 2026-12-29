@@ -395,7 +395,10 @@ impl DetectOptions {
         detector: &super::Detector,
         mode: MultiViewMode,
     ) -> Result<(ResolvedInference, NmsConfig), String> {
-        let resolved = self.resolve(&detector.checkpoint_profile(), detector.base_cfg.imgsz, mode)?;
+        let resolved = self
+            .resolve(&detector.checkpoint_profile(), detector.base_cfg.imgsz, mode)?
+            .with_model_tables(detector.predictor.borrow().detector())
+            .map_err(err)?;
         let nms = nms_from_resolved(&resolved, self.per_class_conf, self.conf_inclusive)?;
         Ok((resolved, nms))
     }

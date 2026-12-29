@@ -561,6 +561,21 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// Optional compact JSON for a 25- or 27-feature DFL-Rank table.
+    pub const RANK_TABLE: &str = "folo.rank_table";
+    /// Optional compact JSON for a Box-Edges v1 table.
+    pub const EDGE_TABLE: &str = "folo.edge_table";
+
+    /// Raw DFL-Rank JSON. Only the inference consumer validates the table schema.
+    pub fn rank_table_json(&self) -> Option<&str> {
+        self.extra.get(Self::RANK_TABLE).map(String::as_str)
+    }
+
+    /// Raw Box-Edges JSON. Only the inference consumer validates the table schema.
+    pub fn edge_table_json(&self) -> Option<&str> {
+        self.extra.get(Self::EDGE_TABLE).map(String::as_str)
+    }
+
     /// Metadata for a file of `kind` (`F32`, unfused, current crate version).
     pub fn new(kind: FileKind, config: ModelConfig, classes: Vec<String>, imgsz: u32) -> Result<Self> {
         let m = Self {

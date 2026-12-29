@@ -247,6 +247,7 @@ impl Detector {
         pub fn imgsz(&self) -> u32;
         /// Whether this checkpoint is recognized as COCO-fitted (`folo.coco_fit = "true"` or published COCO release).
         pub fn coco_fit(&self) -> bool;
+        pub(crate) fn embedded_tables(&self) -> crate::readout::EmbeddedTables;
         /// Detection head strides (`[8, 16, 32]`).
         pub fn strides(&self) -> [u32; 3];
         /// Channel widths `[C_P3, C_P4, C_P5]` of the three neck feature maps entering the head.

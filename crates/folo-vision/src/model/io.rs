@@ -268,14 +268,23 @@ macro_rules! impl_model_io {
                 )?;
                 let coco_fit = strict_infer && crate::preset::file_has_coco_fit(file);
                 self.coco_fit.store(coco_fit, std::sync::atomic::Ordering::Relaxed);
+                *self.tables.write().unwrap() = if strict_infer {
+                    crate::readout::EmbeddedTables::from_metadata(file.metadata())
+                } else {
+                    Default::default()
+                };
                 Ok(report)
+            }
+
+            pub(crate) fn embedded_tables(&self) -> crate::readout::EmbeddedTables {
+                self.tables.read().unwrap().clone()
             }
 
             /// The metadata of a weights file of this model (`folo.arch`, `folo.config`, `folo.classes`,
             /// `folo.imgsz`, `folo.fused`, and `folo.quant` when an int8 plan is active).
             pub fn metadata(&self) -> folo_nn::Result<folo_nn::io::Metadata> {
                 let $mc_self = self;
-                crate::model::io::build_metadata(
+                let mut meta = crate::model::io::build_metadata(
                     self,
                     $meta_config,
                     self.classes.clone(),
@@ -283,7 +292,9 @@ macro_rules! impl_model_io {
                     self.fused,
                     self.coco_fit(),
                     self.int8(),
-                )
+                )?;
+                self.embedded_tables().store(&mut meta);
+                Ok(meta)
             }
 
             /// Every tensor (parameters and buffers) with its name, in canonical order.

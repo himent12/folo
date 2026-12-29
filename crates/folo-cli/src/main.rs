@@ -239,7 +239,10 @@ fn run(cli: Cli, out: Out) -> Result<(), CliError> {
     match cli.command {
         Command::Serve(args) => serve::serve(args, out),
         Command::Describe(args) => {
-            let surface = describe::describe(&Cli::command(), &args.command, !args.no_mcp_tools)?;
+            let surface = match args.command.as_slice() {
+                [path] if path.to_ascii_lowercase().ends_with(".folo") => weights::inspect(path.as_ref())?,
+                _ => describe::describe(&Cli::command(), &args.command, !args.no_mcp_tools)?,
+            };
             if out.json {
                 out.record(&surface);
             } else {

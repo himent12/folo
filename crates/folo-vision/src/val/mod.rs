@@ -63,9 +63,11 @@ pub struct ValConfig {
     /// flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and
     /// merge detections symmetrically (`false` by default; zero overhead when disabled).
     pub tta_hflip: bool,
+    /// Skip checkpoint calibration tables. Explicit tables still take precedence.
+    pub ignore_embedded_tables: bool,
     /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
     pub edge_max_area_frac: Option<f32>,
-    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses built-in COCO weights).
+    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).
     pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>>,
 }
 
@@ -92,6 +94,7 @@ impl ValConfig {
             tta_hflip: false,
             edge_max_area_frac: None,
             edge_table: None,
+            ignore_embedded_tables: false,
         }
     }
 
@@ -216,6 +219,7 @@ impl<'a> ValModel<'a> {
         }
     }
     delegate_val_model! {
+        fn embedded_tables(&self) -> crate::readout::EmbeddedTables;
         fn is_training(&self) -> bool;
         fn head_mode(&self) -> HeadMode;
         fn has_o2o(&self) -> bool;
@@ -387,8 +391,9 @@ fn validate_views(
     mut mode: Views<'_>,
 ) -> Result<(ValResult, usize, [usize; 3])> {
     let t0 = Instant::now();
-    check_config_inner(&model, ds.class_names().len(), cfg)?;
     let (views, edges, trim) = mode.settings();
+    let effective = checked_config(&model, ds.class_names().len(), cfg, edges)?;
+    let cfg = effective.as_ref();
     if cfg.edge_table.is_some() && !edges {
         return Err(Error::Config("edge_table requires refine_edges = true".into()));
     }
@@ -672,15 +677,41 @@ fn validate_views(
 
 /// Validate config before reading any images (FOLO v1).
 pub fn check_config(model: &FoloModel, classes: usize, cfg: &ValConfig) -> Result<()> {
-    check_config_inner(&ValModel::V1(model), classes, cfg)
+    checked_config(&ValModel::V1(model), classes, cfg, false).map(drop)
 }
 
 /// [`check_config`] for a unified [`Detector`] (`folo-*` or `folo2-*`).
 pub fn check_config_detector(model: &Detector, classes: usize, cfg: &ValConfig) -> Result<()> {
-    check_config_inner(&ValModel::from_detector(model), classes, cfg)
+    checked_config(&ValModel::from_detector(model), classes, cfg, false).map(drop)
 }
 
-fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> Result<()> {
+fn checked_config<'a>(
+    model: &ValModel<'_>,
+    classes: usize,
+    cfg: &'a ValConfig,
+    edges: bool,
+) -> Result<std::borrow::Cow<'a, ValConfig>> {
+    let mut effective = std::borrow::Cow::Borrowed(cfg);
+    if !cfg.ignore_embedded_tables {
+        let tables = model.embedded_tables();
+        if cfg.nms.rank_table.is_none()
+            && let Some(rank) = tables.rank(
+                cfg.head.unwrap_or(model.head_mode()),
+                cfg.nms.score,
+                cfg.iou_alpha,
+                model.has_iou_head(),
+            )?
+        {
+            effective.to_mut().nms.rank_table = Some(rank);
+        }
+        if edges
+            && cfg.edge_table.is_none()
+            && let Some(edge) = tables.edge()?
+        {
+            effective.to_mut().edge_table = Some(edge);
+        }
+    }
+    let cfg = effective.as_ref();
     if model.is_training() {
         return Err(Error::Config("validate: the model is in training mode; call eval() first".into()));
     }
@@ -755,7 +786,7 @@ fn check_config_inner(model: &ValModel<'_>, classes: usize, cfg: &ValConfig) -> 
         cfg.imgsz,
         cfg.batch
     );
-    Ok(())
+    Ok(effective)
 }
 
 /// Conservative GPU screening threshold for IoU-head `Outputs::Pairs` compaction, or `None` when the

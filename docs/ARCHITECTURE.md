@@ -504,7 +504,7 @@ trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or `proxy::H
 
 ### folo-cli
 The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `profile`, `export`,
-`quantize`, `bench`, `dataset check|stats|synth|convert|split|merge|filter|export`, `weights list|pull|soup`, `cloud`,
+`quantize`, `bench`, `dataset check|stats|synth|convert|split|merge|filter|export`, `weights list|pull|tables|soup`, `cloud`,
 `label`, `world` (`envs|synth|stats|check|pack|split|import|vae|train|eval|bench|rollout|plan|export|inspect`), `omni`
 (`synth|train|rl-train|rl-fit|detect|diagnose|rollout|plan|bench|readiness|export`), `rl`
 (`agents|base-models|register|envs|generate|train|runs|stop|policies`), and `mcp` (Model Context Protocol server over

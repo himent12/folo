@@ -47,13 +47,16 @@ pub struct PredictConfig {
     /// merge detections symmetrically (`false` by default; zero overhead when disabled).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tta_hflip: bool,
-    /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses built-in 25-feature COCO weights).
+    /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses embedded then built-in 25-feature COCO weights).
     #[serde(skip)]
     pub rank_table: Option<Arc<LoadedRankTable>>,
+    /// Skip checkpoint calibration tables. Explicit tables still take precedence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_embedded_tables: bool,
     /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_max_area_frac: Option<f32>,
-    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses built-in COCO weights).
+    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).
     #[serde(skip)]
     pub edge_table: Option<Arc<LoadedEdgeTable>>,
 }
@@ -77,6 +80,7 @@ impl Default for PredictConfig {
             rank_table: None,
             edge_max_area_frac: None,
             edge_table: None,
+            ignore_embedded_tables: false,
         }
     }
 }

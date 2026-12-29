@@ -652,6 +652,17 @@ impl ModelFile {
         self.0.as_detect_metadata().expect("ModelFile always wraps Detect metadata")
     }
 
+    /// Copy this detection file with edits to its raw metadata only. Preserves all physical
+    /// tensor descriptors and bytes, including LUT packing, EMA and training state. The caller
+    /// must keep metadata consistent with the original tensors.
+    pub fn write_with_metadata_edits(
+        &self,
+        writer: &mut dyn std::io::Write,
+        edit: impl FnOnce(&mut BTreeMap<String, String>),
+    ) -> Result<()> {
+        self.0.container.write_with_metadata_edits(self.raw_bytes(), writer, self.metadata(), edit)
+    }
+
     delegate_folo! {
         /// Parsed checkpoint contracts (`None` for a weights file).
         pub fn checkpoint(&self) -> Option<&CheckpointMeta>;

@@ -87,8 +87,8 @@ impl Predictor {
         Ok((predictions, chosen))
     }
 
-    fn view_nms_override(&self) -> (NmsConfig, NmsConfig, NmsOverride) {
-        let final_nms = self.nms_config(None);
+    fn view_nms_override(&self) -> Result<(NmsConfig, NmsConfig, NmsOverride)> {
+        let final_nms = self.nms_config(None)?;
         let view_nms = ViewPair::view_nms(&final_nms);
         let ov = NmsOverride {
             conf: Some(ConfOverride {
@@ -98,7 +98,7 @@ impl Predictor {
             }),
             max_det: Some(view_nms.max_det),
         };
-        (final_nms, view_nms, ov)
+        Ok((final_nms, view_nms, ov))
     }
 
     fn set_shared_timing(preds: &mut [Prediction], timing: [f64; 3]) {
@@ -139,7 +139,7 @@ impl Predictor {
             return Ok(Vec::new());
         }
         imgs.iter().try_for_each(|im| check_image(im))?;
-        let (final_nms, _, ov) = self.view_nms_override();
+        let (final_nms, _, ov) = self.view_nms_override()?;
         let (inv_n, mut timing) = (1. / imgs.len() as f64, [0.0f64; 3]);
         let (mut orig, flipped) = if !edges && !self.device().is_cpu() {
             let (mut batch, up_ms) = ScaledViews::new(self, imgs, 2)?;
@@ -168,7 +168,7 @@ impl Predictor {
         if self.cfg.tta_hflip {
             return self.predict_views_hflip(imgs, views);
         }
-        let (final_nms, _, ov) = self.view_nms_override();
+        let (final_nms, _, ov) = self.view_nms_override()?;
         let (refs, inv_n) = (imgs.iter().collect::<Vec<_>>(), 1. / imgs.len() as f64);
         let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count())?;
         let (mut timing, mut passes, fixed) =
@@ -223,7 +223,7 @@ impl Predictor {
         imgs: &[Image],
         views: ViewSet,
     ) -> Result<(Vec<Prediction>, Vec<Option<usize>>)> {
-        let (final_nms, view_nms, ov) = self.view_nms_override();
+        let (final_nms, view_nms, ov) = self.view_nms_override()?;
         let (refs, inv_n) = (imgs.iter().collect::<Vec<_>>(), 1. / imgs.len() as f64);
         let (mut batch, upload_ms) = ScaledViews::new(self, &refs, views.count() * 2)?;
         let (mut timing, fixed) = ([upload_ms * inv_n, 0., 0.], views.fixed_count());
@@ -330,8 +330,12 @@ mod tests {
         assert_eq!(got.len(), images.len());
         for (i, p) in got.iter().enumerate() {
             let (a, b) = (&left[i], &right[i]);
-            let expected =
-                pair.merge(&a.detections, &b.detections, [a.width, a.height], &pred.nms_config(None));
+            let expected = pair.merge(
+                &a.detections,
+                &b.detections,
+                [a.width, a.height],
+                &pred.nms_config(None).unwrap(),
+            );
             assert!(!expected.is_empty() && p.detections == expected);
         }
     }

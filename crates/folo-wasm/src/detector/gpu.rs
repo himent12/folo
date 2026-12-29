@@ -10,7 +10,7 @@ use folo_data::Image;
 use folo_gpu::GpuContext;
 use folo_vision::boxes::Xyxy;
 use folo_vision::decode::{bin_precision, side_precision};
-use folo_vision::edges::refine_image_boxes;
+use folo_vision::edges::refine_image_boxes_with_options;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{HeadOutputV2, fuse_cls_iou_scores};
 use folo_vision::nms::{
@@ -276,8 +276,12 @@ impl Detector {
         };
 
         if refine_edges {
+            let options = folo_vision::EdgeRefineOptions {
+                max_area_frac: cfg.edge_max_area_frac,
+                table: cfg.edge_table.as_deref(),
+            };
             for ((img, lb), ds) in imgs.iter().zip(batch.letterboxes()).zip(raw_dets.iter_mut()) {
-                refine_image_boxes(img, lb, ds.as_mut_slice());
+                refine_image_boxes_with_options(img, lb, ds, options).map_err(BatchError::from_vision)?;
             }
         }
         let dets = self.predictor.borrow().finish_detections(&batch, raw_dets);

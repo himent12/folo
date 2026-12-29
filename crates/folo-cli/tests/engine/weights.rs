@@ -50,9 +50,17 @@ fn weights_names_export_and_coco_val() {
     // A same-named file in the shared cache must never turn a scratch run into transfer.
     let sc = t.lines("train --data {1} --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 0 --name scratch --model folo-n");
     assert!(!sc.iter().any(|l| l["message"].as_str().is_some_and(|m| m.starts_with("transferred "))));
+    super::common::insert_meta_keys(
+        &cache.join("folo-n.folo"),
+        &[("folo.rank_table", "{}"), ("folo.edge_table", "{}")],
+    );
     let tu = t.lines("train --data {1} --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 0 --name tuned --weights folo-n");
     assert!(tu.iter().any(|l| l["event"] == "log"
         && l["message"].as_str().is_some_and(|m| m.starts_with("transferred 417 of 417 tensors"))));
+    assert_match(
+        &t.ok("describe @runs/tuned/weights/last.folo"),
+        json!({"rank_table":false, "edge_table":false}),
+    );
     assert_eq!(t.ok("val --model folo-n --data {1} --workers 1")["coco"], Value::Null);
 
     t.usage("val --model @base-weights.folo --data {1} --coco");

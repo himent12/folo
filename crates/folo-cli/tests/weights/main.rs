@@ -11,6 +11,7 @@ mod common;
 mod greedy_soup;
 mod pull;
 mod soup;
+mod tables;
 
 use std::path::Path;
 

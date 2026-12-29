@@ -404,6 +404,31 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
         ("iou_head", "val --model {0} --data {1} --score dfl-rank --rank-table @rank27.json --iou-alpha 0.0"),
     ]);
 
+    t.ok("weights tables @folo2-iou.folo -o @embedded.folo --rank-table @rank27.json");
+    t.bad_msgs(&[
+        ("--iou-alpha 0", "val --model @embedded.folo --data {1} --score dfl-rank"),
+        ("embedded 27-feature", "predict --model @embedded.folo {2} --score dfl-rank"),
+    ]);
+    let embedded = t.ok("val --model @embedded.folo --data {1} --score dfl-rank --iou-alpha 0 --save-thresholds @embedded.json");
+    assert_match(&embedded, json!({"rank_table":"embedded","rank_table_features":27}));
+    assert_eq!(
+        read_json::<Value>(&t.join("embedded.json"))["calibration_settings"]["rank_table"],
+        json!(table27.fingerprint())
+    );
+    let flags = "--score dfl-rank --iou-alpha 0 --conf 0 --max-det 10";
+    let auto = t.lines(&format!("predict --model @embedded.folo {{2}} {flags}"));
+    let sidecar =
+        t.lines(&format!("predict --model @folo2-iou.folo {{2}} {flags} --rank-table @rank27.json"));
+    assert_eq!(auto[0]["boxes"], sidecar[0]["boxes"]);
+    insert_meta_keys(&t.join("embedded.folo"), &[("folo.rank_table", "invalid")]);
+    let overridden =
+        t.lines(&format!("predict --model @embedded.folo {{2}} {flags} --rank-table @rank27.json"));
+    assert_eq!(auto[0]["boxes"], overridden[0]["boxes"]);
+    t.bad_msgs(&[("folo.rank_table", "val --model @embedded.folo --data {1} --score dfl-rank")]);
+    t.ok("val --model @embedded.folo --data {1} --score none");
+    let plain = t.ok("predict --model @embedded.folo {2} --score dfl-rank --no-embedded-tables");
+    assert_omits(&plain, &["rank_table", "rank_table_features"]);
+
     let want_rt = json!({"rank_table_features": 27, "refine_edges": true, "edge_max_area_frac": 0.25});
     let v_rt = t.ok("val --model @folo2-iou.folo --data {1} --score dfl-rank --rank-table @rank27.json --save-thresholds @rank27-thresholds.json --conf 0.001 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25");
     assert_match(&v_rt, want_rt.clone());
@@ -467,6 +492,14 @@ fn val_and_predict_runtime_edge_table_end_to_end() {
     assert!(dc["thresholds"].get("mismatch").is_none());
 
     let p_cus = t.lines("predict --model @folo-n-edges.folo --refine-edges --edge-table @edges-custom.json {1} --conf 0.0 --max-det 10");
+    t.ok("weights tables @folo-n-edges.folo -o @embedded.folo --edge-table @edges-custom.json");
+    let flags = "predict --model @embedded.folo --refine-edges {1} --conf 0 --max-det 10";
+    let auto = t.lines(flags);
+    assert_eq!(auto[0]["boxes"], p_cus[0]["boxes"]);
+    assert_eq!(auto.last().unwrap()["edge_table"], "embedded");
+    for override_flag in ["--no-embedded-tables", "--edge-table @edges-builtin.json"] {
+        assert_eq!(t.lines(&format!("{flags} {override_flag}"))[0]["boxes"], p_def[0]["boxes"]);
+    }
     let (def_b, cus_b) = (varr(&p_def[0]["boxes"]), varr(&p_cus[0]["boxes"]));
     assert!(!def_b.is_empty() && def_b.len() == cus_b.len());
     assert!(def_b.iter().zip(cus_b).any(|(a, b)| {

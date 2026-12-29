@@ -650,8 +650,10 @@ fn setup_session(
     if let Some(sz) = replaced_imgsz {
         checkpoint.imgsz = sz;
     }
-    let resolve = |preset, overrides: &PresetOverrides| {
-        resolve_inference(&checkpoint, Some(preset), folo_api::InferenceTask::Predict, overrides).map_err(eng)
+    let resolve = |preset, overrides: &PresetOverrides, detector: &folo_vision::Detector| {
+        resolve_inference(&checkpoint, Some(preset), folo_api::InferenceTask::Predict, overrides)
+            .and_then(|r| r.with_model_tables(detector))
+            .map_err(eng)
     };
     let (resolved, mut predictor) = if let Some(budget_ms) = args.budget_ms {
         let pcfg = ProfileConfig {
@@ -666,11 +668,11 @@ fn setup_session(
                 .map_err(eng)?;
         out.record(&json!({ "event": "profile", "profile": &report }));
         print_profile_human(out, &report);
-        let resolved = resolve(report.selected, &pcfg.overrides)?;
+        let resolved = resolve(report.selected, &pcfg.overrides, predictor.detector())?;
         predictor.apply_resolved(&resolved).map_err(eng)?;
         (resolved, predictor)
     } else {
-        let resolved = resolve(args.preset.into(), &ov)?;
+        let resolved = resolve(args.preset.into(), &ov, &model)?;
         let predictor = Predictor::from_resolved(model, &resolved).map_err(eng)?;
         (resolved, predictor)
     };

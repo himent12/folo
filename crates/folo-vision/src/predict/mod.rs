@@ -8,6 +8,7 @@ mod paired;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::{Image, Letterbox, LetterboxOptions};
@@ -28,6 +29,7 @@ use crate::boxes::Xyxy;
 use crate::edges::EdgeRefineOptions;
 use crate::error::{Error, Result};
 use crate::eval::{ThresholdCalibration, validate_per_class_conf};
+use crate::fusion::LoadedRankTable;
 use crate::model::v2::FoloV2Model;
 use crate::model::{Detector, DetectorOutput, FoloModel, HeadMode, HeadOutput};
 use crate::nms::{Detection, NmsConfig, postprocess};
@@ -211,11 +213,27 @@ pub(crate) fn check_refinement(enabled: bool, in_channels: usize) -> Result<()> 
     Ok(())
 }
 
+// A strict load through model().load() can replace the tables without changing the
+// predictor settings. Resolve against the current model, which caches the parsed JSON.
+fn embedded_rank(model: &Detector, cfg: &PredictConfig) -> Result<Option<Arc<LoadedRankTable>>> {
+    if cfg.ignore_embedded_tables
+        || cfg.rank_table.is_some()
+        || cfg.score != crate::fusion::ScoreRule::DflRank
+    {
+        return Ok(None);
+    }
+    model.embedded_tables().rank(
+        cfg.head.unwrap_or(model.head_mode()),
+        cfg.score,
+        cfg.iou_alpha,
+        model.has_iou_head(),
+    )
+}
+
 fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()> {
     cfg.validate()?;
-    if cfg.rank_table.as_deref().is_some_and(crate::fusion::LoadedRankTable::is_iou_aware)
-        && !model.has_iou_head()
-    {
+    embedded_rank(model, cfg)?;
+    if cfg.rank_table.as_deref().is_some_and(LoadedRankTable::is_iou_aware) && !model.has_iou_head() {
         return Err(Error::Config(
             "27-feature IoU rank_table requires a FOLO v2 model with an iou_head".into(),
         ));
@@ -475,7 +493,15 @@ impl Predictor {
         Ok(self)
     }
 
-    pub(crate) fn nms_config(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
+    fn nms_config(&self, nms_override: Option<&NmsOverride>) -> Result<NmsConfig> {
+        let mut nms = self.base_nms(nms_override);
+        if let Some(rank) = embedded_rank(&self.model, &self.cfg)? {
+            nms.rank_table = Some(rank);
+        }
+        Ok(nms)
+    }
+
+    fn base_nms(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
         let mut nms = self.cfg.nms();
         nms.multi_label = self.options.multi_label;
         if let Some(c) = nms_override.and_then(|ov| ov.conf.as_ref()) {
@@ -597,10 +623,16 @@ impl Predictor {
         edges: bool,
     ) -> Result<Vec<Prediction>> {
         self.check_edge_table(edges)?;
+        // Edge refinement can be requested per call, independently of the predictor defaults.
+        let mut options = self.cfg.edge_options();
+        let embedded;
+        if edges && !self.cfg.ignore_embedded_tables && options.table.is_none() {
+            embedded = self.model.embedded_tables().edge()?;
+            options.table = embedded.as_deref();
+        }
         const CPU_BATCH_CHUNK: usize = 2;
         let run = |chunk: &[&Image]| {
-            let output =
-                ViewOutput { mirror: mirrored, edges: edges.then(|| (chunk, self.cfg.edge_options())) };
+            let output = ViewOutput { mirror: mirrored, edges: edges.then_some((chunk, options)) };
             if self.model.has_int8_u8_stem() {
                 return self.run_here_rgb0_u8(chunk, rect, target, nms_override, output);
             }
@@ -681,7 +713,7 @@ impl Predictor {
     ) -> Result<Vec<Prediction>> {
         self.wait_for_device()?;
         let pre = ms(start);
-        let (nms, n) = (self.nms_config(nms_override), batch.len() as f64);
+        let (nms, n) = (self.nms_config(nms_override)?, batch.len() as f64);
         let finish = |mut dets: Vec<Vec<Detection>>| {
             output.adjust(&mut dets, &batch.letterboxes, EdgeInput::Tensor(&batch.input));
             self.finish_detections(&batch, dets)
@@ -736,7 +768,7 @@ impl Predictor {
             // The direct int8 stem consumes one packed u32 per pixel.
             rgb0[..imgs.len() * h * w].chunks_exact_mut(w).for_each(<[_]>::reverse);
         }
-        let (pre, nms, b) = (ms(t0), self.nms_config(nms_override), imgs.len());
+        let (pre, nms, b) = (ms(t0), self.nms_config(nms_override)?, imgs.len());
         macro_rules! run_rgb0 {
             ($m:expr, $allow_lazy:expr, $decode:expr) => {
                 if $allow_lazy && $m.candidates_first_applies(Device::Cpu, &nms) {
@@ -825,7 +857,8 @@ impl Predictor {
         decoded: Vec<(Vec<Xyxy>, Vec<f32>)>,
         nc: usize,
     ) -> Vec<Vec<Detection>> {
-        let (nms, mode) = (self.nms_config(None), self.model.head_mode());
+        // Decoded boxes and scores have no DFL entropy or stride inputs for the rank readout.
+        let (nms, mode) = (self.base_nms(None), self.model.head_mode());
         let dets = decoded.into_par_iter().map(|(b, sc)| postprocess(&b, &sc, nc, &nms, mode)).collect();
         self.finish_detections(batch, dets)
     }

@@ -92,6 +92,53 @@ impl OutputFile {
         Self::create(command, Some(output), false, PathBuf::new(), "", "")
     }
 
+    /// Stage an explicit output and atomically publish it, protecting the input files even
+    /// when creating missing directories makes a path containing `..` resolve to an input.
+    pub(crate) fn write_explicit(
+        command: &'static str,
+        path: &Path,
+        overwrite: bool,
+        protected: &[Option<&Path>],
+        write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        let exists = || {
+            CliError::new(
+                ExitCode::Runtime,
+                "output_exists",
+                format!("{} exists", folo_api::json::path(path)),
+            )
+            .hint("pass --overwrite to replace the output or choose another path")
+        };
+        if !overwrite && std::fs::symlink_metadata(path).is_ok() {
+            return Err(exists());
+        }
+        ensure_parent(path).map_err(|e| io_error(path, e))?;
+        let check_inputs = || {
+            if protected.iter().flatten().any(|input| crate::serve_lock::same_dir(path, input)) {
+                return Err(crate::output::usage_err(
+                    "--output must differ from the input weights and table paths",
+                ));
+            }
+            Ok(())
+        };
+        check_inputs()?;
+        let mut output = Self::create(command, Some(path.to_owned()), false, PathBuf::new(), "", "")?;
+        output.write_with(write)?;
+        if overwrite {
+            check_inputs()?;
+            folo_nn::io::rename_over(output.tmp(), path)
+        } else {
+            folo_nn::io::publish_new(output.tmp(), path)
+        }
+        .map_err(|e| {
+            if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists {
+                exists()
+            } else {
+                io_error(path, e)
+            }
+        })
+    }
+
     fn create(
         command: &'static str,
         given: Option<PathBuf>,
@@ -381,6 +428,17 @@ mod tests {
 
     fn names(dir: &TestDir) -> Vec<String> {
         dir_names(dir.path())
+    }
+
+    #[test]
+    fn existing_output_skips_the_writer() {
+        let (dir, model) = fixture("cli-output-preflight");
+        let err = OutputFile::write_explicit("weights tables", &model, false, &[], |_| {
+            panic!("an existing output must be rejected before streaming")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "output_exists");
+        assert_eq!(names(&dir), ["best.folo"]);
     }
 
     #[test]

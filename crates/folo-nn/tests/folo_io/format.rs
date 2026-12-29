@@ -97,6 +97,27 @@ fn hand_built(with_meta: bool) -> Vec<u8> {
 }
 
 #[test]
+fn calibration_edits_preserve_physical_order_data_and_unrelated_metadata() {
+    let source = ModelFile::from_bytes(hand_built(true)).unwrap();
+    assert_eq!(source.metadata().rank_table_json(), None);
+    let mut bytes = Vec::new();
+    source
+        .write_with_metadata_edits(&mut bytes, |m| {
+            m.insert(Metadata::RANK_TABLE.into(), "opaque rank".into());
+            m.insert(Metadata::EDGE_TABLE.into(), "opaque edge".into());
+        })
+        .unwrap();
+    let edited = ModelFile::from_bytes(bytes).unwrap();
+    assert_eq!(source.tensor_infos(), edited.tensor_infos());
+    assert_eq!(parse_independently(source.raw_bytes()).data, parse_independently(edited.raw_bytes()).data);
+    assert_eq!(edited.metadata().rank_table_json(), Some("opaque rank"));
+    assert_eq!(edited.metadata().edge_table_json(), Some("opaque edge"));
+    for (key, value) in &source.metadata().extra {
+        assert_eq!(&edited.metadata().extra[key], value);
+    }
+}
+
+#[test]
 fn reads_a_hand_built_safetensors_blob() {
     let tiny =
         || Sequential::new().push_named("c", Conv2d::new(Conv2dConfig::new(2, 1, 1), &mut Rng::seed(1)));

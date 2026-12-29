@@ -54,7 +54,7 @@ define_subcommands! {
     #[allow(clippy::large_enum_variant)]
     pub enum Command {
         Serve(ServeArgs) => "Run the HTTP API (docs/API.md) and serve FOLO Studio.",
-        Describe(DescribeArgs) => "Print the CLI surface (commands, arguments, types, defaults, help) as JSON: all of it, or one command.",
+        Describe(DescribeArgs) => "Print the CLI surface, one command, or a detection .folo file summary as JSON.",
         Doctor(DoctorArgs) => "Check the environment: version, OS, CPU, memory, GPU adapters and the one FOLO picks, web app build.",
         #[command(allow_negative_numbers = true)] Train(TrainArgs) => "Train a detector.",
         Stop(StopArgs) => "Ask a running `folo train` to stop after its current batch (it keeps the last epoch's checkpoint; a request\nthat comes after its last batch ends `completed`).\n\nA run is the CLI's to stop while a `folo train` process holds its folder, also a FOLO server's run resumed in\nplace with `folo train --resume`; a server's run folder (`run.json`) that no `folo train` holds is stopped in\nStudio or with POST /api/runs/{id}/stop. A run of an older FOLO can be stopped once it is resumed with this\nversion (it then gets its folo-train.json); a finished one needs no stop.",
@@ -65,7 +65,7 @@ define_subcommands! {
         Quantize(QuantizeArgs) => "Calibrate int8 inference on sample images and write the weights with the calibration (docs/MODEL.md §9.6).",
         #[command(subcommand)] Bench(BenchCommand) => "Vision benchmarks (docs/BENCH.md): frozen sets of labeled images with a plan of stress conditions, and the\nentries (FOLO models, predictions made elsewhere) that ran them with their scores.",
         #[command(subcommand)] Dataset(DatasetCommand) => "Inspect and generate datasets.",
-        #[command(subcommand)] Weights(WeightsCommand) => "Pretrained weights and checkpoints: list or download published weights, or average compatible `.folo`\nfiles into a model soup.",
+        #[command(subcommand)] Weights(WeightsCommand) => "List or download pretrained weights, edit calibration tables, or average compatible checkpoints.",
         #[command(subcommand)] Cloud(CloudCommand) => "Cloud compute (docs/CLOUD.md): providers, connections, offers and instances of the data dir, with or without\na server running.",
         #[command(subcommand)] Label(LabelCommand) => "Agent labeling (docs/LABELING.md): jobs of unlabeled images, boxes drawn by Claude Code, Codex or\nAntigravity, review, and the dataset made from them.",
         World(WorldArgs) => "World models (docs/WORLD.md): environments, episode datasets, training, evaluation, benchmarks, rollouts and weights.",
@@ -94,7 +94,7 @@ define_args! {
     }
     /// `folo describe`.
     pub struct DescribeArgs {
-        @pos(command: Vec<String>, "Only this command, e.g. `train` or `dataset check` (its arguments and subcommands, without `mcp_tools`)."),
+        @pos(command: Vec<String>, "Describe one command, e.g. `train` or `dataset check`, or inspect a detection MODEL.folo file."),
         @flag(no_mcp_tools, "Leave out `mcp_tools` (the `folo mcp` tool schemas), which most of the full output is."),
     }
     /// `folo stop`.
@@ -251,6 +251,7 @@ define_args! {
 define_subcommands! {
     /// `folo weights`.
     pub enum WeightsCommand {
+        Tables(WeightsTablesArgs) => "Attach or strip detector calibration tables without changing tensor data.",
         List => "Published weights, whether each is downloaded, and its cache path ($FOLO_WEIGHTS_DIR or\n<FOLO_HOME or ~/.folo>/weights).",
         Pull(WeightsPullArgs) => "Download published weights from the repository's GitHub release (over HTTPS; the GitHub CLI `gh`\nonly as a fallback when that is refused) and verify their SHA-256 against the release's SHA256SUMS.",
         #[command(allow_negative_numbers = true)] Soup(WeightsSoupArgs) => "Average two or more compatible `.folo` checkpoints or weights files into one model soup.",
@@ -269,6 +270,17 @@ define_subcommands! {
 }
 
 define_args! {
+    /// `folo weights tables`.
+    #[command(group(clap::ArgGroup::new("edits").args(["rank_table", "edge_table", "clear_rank_table", "clear_edge_table"]).required(true).multiple(true)))]
+    pub struct WeightsTablesArgs {
+        @pos(input: PathBuf, "Detection .folo weights or checkpoint."),
+        @arg(output: PathBuf, [short = 'o', long, value_name = "PATH"], "Write the updated .folo file atomically."),
+        @arg(rank_table: Option<PathBuf>, [long, value_name = "JSON", conflicts_with = "clear_rank_table"], "Attach a 25-feature or 27-feature IoU-aware DFL-Rank table."),
+        @arg(edge_table: Option<PathBuf>, [long, value_name = "JSON", conflicts_with = "clear_edge_table"], "Attach a Box-Edges v1 table."),
+        @flag(clear_rank_table, "Remove the embedded DFL-Rank table."),
+        @flag(clear_edge_table, "Remove the embedded Box-Edges table."),
+        @flag(overwrite, "Replace an existing output. The input and JSON files are protected."),
+    }
     /// `folo weights pull`.
     pub struct WeightsPullArgs {
         @pos(name: String, "Published name (`folo weights list`), e.g. folo-n."),

@@ -214,6 +214,33 @@ impl Container {
         Ok(Container { metadata: raw.metadata, tensors, data_start })
     }
 
+    pub(super) fn write_with_metadata_edits(
+        &self,
+        bytes: &[u8],
+        writer: &mut dyn Write,
+        fallback: &super::Metadata,
+        edit: impl FnOnce(&mut BTreeMap<String, String>),
+    ) -> Result<()> {
+        // Re-read the physical header in order. The logical container has consumed
+        // folo.packing and replaced packed blocks' U8 descriptors with decoded shapes.
+        let raw: RawHeader = serde_json::from_slice(&bytes[8..self.data_start])
+            .map_err(|e| Error::Format(format!("header JSON: {e}")))?;
+        let mut meta = raw.metadata.unwrap_or_default();
+        if !meta.contains_key("folo.format") {
+            meta.extend(fallback.to_map());
+        }
+        edit(&mut meta);
+        let mut header = format!("{{\"__metadata__\":{}", to_json(&meta));
+        for (name, info) in raw.entries {
+            let _ = write!(header, ",{}:{}", to_json(&name), to_json(&info));
+        }
+        header.push('}');
+        write_header(writer, header)?;
+        writer
+            .write_all(&bytes[self.data_start..])
+            .map_err(|source| Error::Io { path: "<writer>".into(), source })
+    }
+
     /// Raw little-endian bytes of `info` within `bytes`.
     pub fn data<'a>(&self, bytes: &'a [u8], info: &TensorInfo) -> &'a [u8] {
         &bytes[self.data_start + info.offsets.0..self.data_start + info.offsets.1]
@@ -292,18 +319,24 @@ pub fn write(
         offset += nbytes;
     }
     header.push('}');
-    while !(8 + header.len()).is_multiple_of(8) {
-        header.push(' ');
-    }
+    write_header(w, header)?;
     let io = |e| Error::Io { path: "<writer>".into(), source: e };
-    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(io)?;
-    w.write_all(header.as_bytes()).map_err(io)?;
     for &i in &order {
         let t = &tensors[i].1;
         let host = t.to_cpu_storage()?;
         w.write_all(&swap_le(host.as_bytes(), t.dtype().size_in_bytes())).map_err(io)?;
     }
     Ok(())
+}
+
+fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> {
+    while !(8 + header.len()).is_multiple_of(8) {
+        header.push(' ');
+    }
+    let io = |e| Error::Io { path: "<writer>".into(), source: e };
+    ensure_err!(header.len() as u64 <= MAX_HEADER, Format, "header exceeds the {MAX_HEADER}-byte limit");
+    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(io)?;
+    w.write_all(header.as_bytes()).map_err(io)
 }
 
 /// Create a uniquely named temp file next to `path` (`<path>.<pid>.<n>.tmp`, `create_new`).
@@ -354,7 +387,7 @@ struct RawHeader {
     entries: Vec<(String, RawInfo)>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct RawInfo {
     dtype: String,
     shape: Vec<u64>,

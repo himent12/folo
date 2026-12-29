@@ -7,7 +7,7 @@ use std::time::Instant;
 use folo_core::Tensor;
 use folo_data::{DataLoader, Dataset, FileDataset, LoaderConfig, Split};
 use folo_nn::Module;
-use folo_nn::io::{FloatDType, ModelFile, write_export};
+use folo_nn::io::{FloatDType, Metadata, ModelFile, write_export};
 use folo_vision::model::quant::{self, Calibration, Method, SensitivityPolicy};
 use folo_vision::train::resolve_device;
 use folo_vision::{Detector, Precision};
@@ -261,6 +261,9 @@ fn write_with_propagate(
     meta.fused = true;
     meta.imgsz = imgsz;
     propagate(file, &mut meta);
+    // Int8 changes the detector's outputs. Refit the readouts for this execution path.
+    meta.extra.remove(Metadata::RANK_TABLE);
+    meta.extra.remove(Metadata::EDGE_TABLE);
     cal.store(&mut meta).map_err(nn_error)?;
     let tensors = model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
     output.write_with(|w| write_export(w, &meta, tensors, FloatDType::F32).map_err(nn_error))?;

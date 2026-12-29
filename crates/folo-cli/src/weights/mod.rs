@@ -3,6 +3,9 @@
 
 pub(crate) mod download;
 mod soup;
+mod tables;
+
+pub(crate) use tables::inspect;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,6 +56,7 @@ pub fn run(cmd: WeightsCommand, out: Out) -> Result<(), CliError> {
             Ok(())
         }
         WeightsCommand::Pull(args) => pull(args, out),
+        WeightsCommand::Tables(args) => tables::run(args, out),
         WeightsCommand::Soup(args) => soup::soup(args, out),
     }
 }

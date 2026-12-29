@@ -338,7 +338,13 @@ fn quantize_then_int8_val_and_predict() {
     let image = first_file(&tiny.images);
     let t = Cli::new("cli-quantize-int8").cpu().with(&[&tiny.best, &tiny.data, &image]);
 
-    let r = t.ok("quantize --model {0} --data {1} --output @tiny-int8.folo --images 6");
+    std::fs::copy(&tiny.best, t.join("calibrated.folo")).unwrap();
+    common::insert_meta_keys(
+        &t.join("calibrated.folo"),
+        &[("folo.rank_table", "{}"), ("folo.edge_table", "{}")],
+    );
+    let r = t.ok("quantize --model @calibrated.folo --data {1} --output @tiny-int8.folo --images 6");
+    assert_match(&t.ok("describe @tiny-int8.folo"), json!({"rank_table":false, "edge_table":false}));
     assert_match(&r, json!({"images": 6, "method": "percentile", "tail": 1e-4}));
     assert!(vu(&r["boundaries"]) > 50, "{r}");
 

@@ -581,10 +581,28 @@ smaller boxes. Custom per-model coefficient tables fitted with `bench/fusion/tra
 load at runtime via `LoadedEdgeTable::from_json_file` / `from_json_str` (`edges/table.rs`,
 re-exported at the crate root) and attach through `EdgeRefineOptions`,
 `PredictConfig::with_edge_table`, `ValConfig::with_edge_table`, `PresetOverrides::edge_table`,
-and CLI `--edge-table FILE` (requiring `refine_edges = true` and borrowing `weights.rs` with zero
-extra allocations when `None`). The offline training row exporter `edges/fit.rs` honors
+and CLI `--edge-table FILE` (requiring `refine_edges = true`). The offline training row exporter `edges/fit.rs` honors
 `FOLO_EDGE_RANK_TABLE` (validating `FOLO_EDGE_IOU_ALPHA == 0.0` and `iou_head` for 27-feature
 tables) so per-model Box-Edges fits match the target model's DFL-Rank distribution.
+
+### Embedded detector calibration
+
+Strict inference loads of v1 and v2 detectors retain the optional
+[calibration JSON](FORMAT.md#detector-calibration-tables) through fusion and export.
+`Predictor` and the `val::validate*` functions parse and cache each table on first use.
+`ScoreRule::DflRank` selects the rank table on the one-to-many head. The one-to-one
+head skips ranking. Reloading compatible weights replaces the cached tables, even if the
+predictor settings stay the same. Edge refinement selects the edge table, including
+per-call requests such as `predict_with_edges(image, true)`. An inactive table is never parsed.
+A malformed selected table returns `Error::Config` naming the key.
+
+Explicit `PredictConfig::rank_table`, `ValConfig::nms.rank_table` and either config's `edge_table`
+override their embedded counterparts independently. Set `ignore_embedded_tables = true` on
+`PredictConfig`, `ValConfig` or `PresetOverrides` to skip embedded tables and fall back to the
+built-in COCO coefficients wherever an explicit table is absent. The default is `false`.
+Both embedded and explicit 27-feature rank tables require a v2 IoU head and `iou_alpha = 0.0`.
+Use `ResolvedInference::with_model_tables` to include the selected tables when recording
+threshold calibration or reporting the effective configuration.
 
 ### Paired views
 
