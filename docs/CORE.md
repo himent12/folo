@@ -17,7 +17,7 @@ ops/                             the Tensor ops: view (incl. pixel_shuffle/unshu
 backend/                         the Backend trait and the device registry
 cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4),
                                  polyphase/, stem_spd.rs, project_spd.rs, up2x.rs), norm/ (layer_norm, rms.rs, conditioned.rs),
-                                 swiglu.rs, attention.rs, pyramid.rs, snapshot.rs,
+                                 swiglu.rs, attention/ (mod.rs, avx2.rs, tests.rs), pyramid.rs, snapshot.rs,
                                  elementwise/ (AVX-512F avx512_ops.rs, AVX2 & Wasm SIMD128 wasm_ops.rs / wasm_simd.rs, 8x8 transpose),
                                  softmax/ (cache-tiled online softmax & fused backward), reduce/, cast/ (F16C & Wasm SIMD128),
                                  index/ (AVX2 & Wasm SIMD128), pool/ (pooling, 2x2 upsampling, AVX2 space_to_depth_2x2),
@@ -1069,32 +1069,43 @@ windows](WORLD.md#cpu-feed-forward-windows) for trained rollouts.
 
 ### Eight-query self-attention
 
-The native [attention kernel](../crates/folo-core/src/cpu/attention.rs) assigns one query to each of
-eight lanes. For query block `i..i+8`, it transposes just those rows into a `D × 8` panel. For four
-keys `j..j+4`, each feature adds an outer product to the 8 × 4 dot products. Each lane then evaluates
-the usual max-shifted softmax over keys. A second pass takes the outer product of eight probabilities
-with eight value channels at a time. This writes the requested `BHND` or `BNHD` layout directly.
+The native [attention kernel](../crates/folo-core/src/cpu/attention/mod.rs) (`attention/mod.rs` and
+`attention/avx2.rs`) assigns one query to each of up to eight lanes. For query block `i..i+m`
+(`1 <= m <= 8`), multi-query tiles (`m >= 2`) transpose those rows into a `D × 8` panel (via
+in-register 8×8 AVX2 transposes when `m == 8`). For eight keys at a time on AVX2 (four on the
+portable fallback), each feature adds an outer product to the `8 × 8` (`8 × 4`) dot products. Each
+active lane then evaluates the usual max-shifted softmax over visible keys, followed by an L1-tiled
+`P @ V` pass (fusing `1 / sum` scaling into each key tile so `V` stays L1-resident across head
+channels) that writes the requested `BHND` or `BNHD` layout directly. Single-query tiles (`m == 1`,
+covering KV-cache decode and `N_q % 8 == 1` tails) use a dedicated 8-key-at-a-time AVX2 path with
+in-register 8×8 key transposes and register-resident `P @ V` at `D == 64`.
 
-The point of changing axes is to keep the reduction order. Multiplications and additions are separate,
-features and keys are visited in increasing order, and the exponentials and reciprocal are the same
-as in the scalar loop. No probability is dropped. For another use of this axis choice on different
-hardware see [Irabor and Casas, October 2026](https://arxiv.org/abs/2610.29489). FOLO uses a short
-fixed-width tile and stores eight complete score rows, without online rescaling. An active task uses
-`32 N` bytes of score scratch (at most 128 KiB) and up to 4 KiB of packed queries. Tasks own disjoint
-output rows. AVX2 is detected at runtime on x86-64, with the same loop available as portable Rust.
+The point of changing axes is to keep the reduction order. Multiplications and additions are separate
+(explicit non-FMA AVX2), features and keys are visited in increasing order, and the exponentials and
+reciprocal are the same as in the scalar loop. No probability is dropped, and causal masking handles
+the shared unmasked prefix `0..k_common` at full SIMD width while restricting the diagonal band
+`k_common..k_limit` (`<= 7` keys) to active lanes only so future `NaN`/`Inf` values never leak. For
+another use of this axis choice on different hardware see
+[Irabor and Casas, October 2026](https://arxiv.org/abs/2610.29489). Worker scratch (`scores`, packed
+queries, and tile output accumulators) comes from `folo-core`'s buffer cache (`<= 576 KiB` per active
+worker at the maximum supported width) and is recycled on drop. Parallel execution fans out across
+every independent `(batch, head, query_block)` tile for both `BHND` and `BNHD` outputs.
 
-This runs on CPU F32 under `no_grad` for noncausal equal-length attention without saved log sums.
-Lengths must be multiples of eight in 64–4096 and head widths multiples of eight in 16–128. This
-includes the existing F32 computation for promoted CPU F16 inputs. Other shapes, masks, WebAssembly
-and backward use the previous attention kernels. Native packed-QKV inference can split independent
-rows in parallel from 8,192 elements per Q, K or V tensor. It applies optional QK RMS normalization
-and 2-D RoPE. The gradient path still saves both inverse standard deviations when needed.
+This runs on CPU F32 under `no_grad` without saved log sums for both non-causal and causal attention
+(with arbitrary `past_len`), equal or unequal `(N_q, N_kv)` (up to `N_kv <= 16,384`), and any head
+width `1 <= D <= 1024` — including ViT windowed/global tokens (`N = 100, 900, 1604`), rectangular
+AIFI grids (`N = 300`), KV-cache decode (`N_q = 1`), and narrow Differential Attention heads
+(`D = 12`), as well as promoted CPU F16 inputs. Saved log sums, autograd, oversized dimensions,
+WebAssembly, and backward use the reference kernels. Native packed-QKV inference can split
+independent rows in parallel from 8,192 elements per Q, K or V tensor. It applies optional QK RMS
+normalization and 2-D RoPE. The gradient path still saves both inverse standard deviations when
+needed.
 
-Both attention and packed preparation take snapshots before they launch parallel work. Each stage
-uses `12 B H N D` bytes for a complete F32 QKV snapshot, or 768 KiB at 1 × 4 × 256 × 64. These
-stages run in sequence. The snapshots give every task stable input even if a different worker
-subsequently updates a tensor. A worker can run a waiting writer while stealing work, so all read
-locks in these F32 kernels are released before parallel execution. Input casts are separate. The buffers return to the CPU pool on drop.
+Parallel attention and packed preparation take snapshots before launching parallel work so all read
+locks are released before Rayon can steal tasks. For small-work or tiny-query (`N_q <= 4`, such as
+KV-cache decode) contiguous CPU inputs where snapshotting `K` and `V` would dominate memory traffic,
+attention pre-allocates output and scratch before taking deduplicated read locks and executes
+strictly serially with zero input copies. The buffers return to the CPU pool on drop.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1`. These
 are i7-14700KF medians in milliseconds from nine alternating pairs on the performance cores.
