@@ -32,7 +32,8 @@ node tools/charts/render.mjs                 # see charts/README.md
 
 `file-size.sh` checks the working copies of tracked sources, including unstaged edits. On Windows, Git Bash
 uses ripgrep (`rg`) when available to speed up the scan. If ripgrep is missing or fails, the script runs the
-full check with `grep`. No additional installation is required.
+full check with `grep`. A file deleted locally is skipped. If the retry fails to read a source file, the
+check fails. No additional installation is required.
 
 `test-tmp.sh` creates its folder under `$TEST_TMP`, else `$RUNNER_TEMP`, else `$TMPDIR`, else `/tmp`, and removes it
 when nothing was left behind.

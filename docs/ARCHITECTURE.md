@@ -83,7 +83,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | `site/` | the docs website, with [HOME.md](HOME.md) as the landing page and the [root README](../README.md) as the overview | [site/README.md](../site/README.md) |
 | `examples/` | pointer README to [`himent12/folo-examples`](https://github.com/himent12/folo-examples) (all worked apps, PoE2 60+ Hz Co-Pilot, dashcam, arena, shapes, COCO, Colab, `bench_external.py`) | [examples/README.md](../examples/README.md) |
 | `bench/` | measurement scripts outside Cargo for matched prediction latency, Ultralytics baselines, fine-tuning and ONNX parity | [bench/README.md](../bench/README.md), [BENCHMARKS.md](BENCHMARKS.md) |
-| `tools/` | CI and development helpers: `file-size.sh`, `test-tmp.sh`, `ci-retry.sh` (+ `ci-retry-test.sh`), `bench-ab.ps1`, `boat.py`, `charts/` | [tools/README.md](../tools/README.md) |
+| `tools/` | CI and development helpers including `file-size.sh` (+ `file-size-test.sh`), `test-tmp.sh`, `ci-retry.sh` (+ `ci-retry-test.sh`), `bench-ab.ps1`, `boat.py`, `charts/` | [tools/README.md](../tools/README.md) |
 | `scripts/` | `build-wasm.sh` / `.ps1` (folo-wasm into `web/public/folo-wasm/`), `install.sh` / `.ps1` (the CLI from a release) | [scripts/README.md](../scripts/README.md) |
 | `.github/` | CI workflows (`ci`, `web`, `wasm`, `desktop`, `site`, `release`), issue and PR templates | [CI.md](CI.md), [RELEASE.md](RELEASE.md) |
 | `Cargo.toml`, `.cargo/`, `rust-toolchain.toml`, `rustfmt.toml` | the workspace and its build settings | [AGENTS.md](../AGENTS.md) |

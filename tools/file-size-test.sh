@@ -2,7 +2,9 @@
 # Exercise the source-size check from a subdirectory of a disposable worktree.
 set -euo pipefail
 check="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/file-size.sh"
-parent="$(cd "${FOLO_TEST_TMP:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}" && pwd -P)"
+parent="${FOLO_TEST_TMP:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+mkdir -p -- "$parent"
+parent="$(cd "$parent" && pwd -P)"
 dir="$(mktemp -d "$parent/folo-file-size.XXXXXXXX")"
 [[ "$dir" == "$parent"/folo-file-size.???????? && -d "$dir" ]] || exit 1
 trap 'cd "$parent" && rm -rf -- "$dir"' EXIT
@@ -10,7 +12,12 @@ trap 'cd "$parent" && rm -rf -- "$dir"' EXIT
 cd "$dir"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 git init -q
+bash "$check" 0 >/dev/null
+: >empty.rs
+git add empty.rs
+bash "$check" 1 >/dev/null
 mkdir -p sub web/framework/vendor
+printf 'a\0b\nc\nd\ne\nf\ng' >bytes.rs
 printf 'a\nb\nc\nd\ne\n' >web/framework/vendor/ignored.ts
 printf 'a\nb\n' >unchanged.rs
 printf '\n\n\n' >'sub/three blanks.py'
@@ -20,22 +27,42 @@ git update-index --assume-unchanged -- unchanged.rs
 printf 'c\nd\ne\n' >>unchanged.rs
 printf 'a\nb\nc\nd\ne\n' >untracked.rs
 
-expected="$(printf '%7d %s\n' 5 unchanged.rs 4 -leading-dash.sh 3 'sub/three blanks.py')"
+expected="$(printf '%7d %s\n' 6 bytes.rs 5 unchanged.rs 4 -leading-dash.sh 3 'sub/three blanks.py')"
 check_limits() {
   local status=0
   bash "$check" 3 >actual 2>err || status=$?
   [[ $status == 1 ]]
   diff -u <(printf '%s\n' "$expected") actual
   grep -q '3 lines or more' err
-  bash "$check" 6 >/dev/null
+  bash "$check" 7 >/dev/null
 }
 
 cd sub
 check_limits
 
+# Exercise Git Bash's missing-rg path even on a machine that has rg on PATH.
+mkdir minimal
+for tool in bash git xargs grep awk sort diff; do
+  printf '#!/bin/bash\nexec %q "$@"\n' "$(type -P "$tool")" >"minimal/$tool"
+done
+chmod +x minimal/*
+OSTYPE=msys PATH="$PWD/minimal" check_limits
+
 # A failed fast path may already have written counts. They must not leak into the retry.
 mkdir bin
-printf '%s\n' '#!/usr/bin/env bash' 'echo partial.rs:1000' 'exit 2' >bin/rg
+printf '%s\n' '#!/usr/bin/env bash' ': >rg-ran' 'echo partial.rs:1000' 'exit 2' >bin/rg
 chmod +x bin/rg
-PATH="$PWD/bin:$PATH" check_limits
+OSTYPE=msys PATH="$PWD/bin:$PATH" check_limits
+[[ -f ../rg-ran ]]
+rm -- ../empty.rs
+check_limits
+
+# A genuine failure of both tools must not produce a successful check.
+printf '%s\n' '#!/usr/bin/env bash' 'exit 2' >bin/grep
+chmod +x bin/grep
+if OSTYPE=msys PATH="$PWD/bin:$PATH" bash "$check" 7 >actual 2>err; then
+  echo "line counter failure was swallowed" >&2
+  exit 1
+fi
+[[ ! -s actual ]]
 echo "source-size checks passed"
