@@ -278,6 +278,21 @@ fn vit_sta_grad_checkpoint_cpu_parity_frozen_and_footprint() {
         estimate_training_footprint(&cnn_off).unwrap(),
         estimate_training_footprint(&cnn_off.with_grad_checkpoint(true)).unwrap()
     );
+
+    // Transfer runs may carry partial v2 overrides whose prerequisites come from the checkpoint
+    // (e.g. `v2_sparse_refine_layers=1` inheriting `sparse_refine_k` from `--weights`):
+    // `from_train_config` must defer to `.with_model_config(...)` instead of failing early,
+    // while non-transfer runs still reject the incomplete override.
+    let partial_transfer =
+        TrainConfig { transfer: true, v2_sparse_refine_layers: Some(1), ..TrainConfig::for_arch("folo2-l") };
+    let req_partial = AutoBatchRequest::from_train_config(&partial_transfer, 80, 1000, None, None, None)
+        .expect("transfer run with partial v2 override must defer model_config to caller");
+    assert!(req_partial.model_config.is_none());
+    let partial_scratch = TrainConfig { transfer: false, ..partial_transfer };
+    assert!(
+        AutoBatchRequest::from_train_config(&partial_scratch, 80, 1000, None, None, None).is_err(),
+        "non-transfer run with incomplete v2 override must still be rejected"
+    );
 }
 
 #[test]

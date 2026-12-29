@@ -164,7 +164,10 @@ impl AutoBatchRequest {
                 if cfg.is_v2() {
                     super::setup::apply_v2_overrides(cfg, &mut mc);
                 }
-                Some(mc)
+                // Transfer runs may pass partial overrides (e.g. `v2_sparse_refine_layers` or
+                // `v2_fdr_edge_sample`) whose prerequisites live in the checkpoint; defer to
+                // the caller's `.with_model_config(mconf)` when standalone validation fails.
+                (!(cfg.transfer && mc.validate().is_err())).then_some(mc)
             } else {
                 None
             },
