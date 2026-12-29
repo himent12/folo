@@ -4,7 +4,7 @@
 //! (`vpdpbusd`) and a portable one, chosen at run time; both give the same integers.
 //!
 //! The epilogue turns a finished tile into outputs: [`Epi::apply`] (portable) and its AVX2 twin, bit for bit the
-//! same (the SiLU is [`super::silu::silu_q8`], division-free and bit-exact on both paths). The twin runs on any
+//! same (the SiLU is [`super::silu::silu_q8`], bit-exact on both paths). The twin runs on any
 //! CPU with AVX2 and FMA, VNNI or not; `FOLO_Q8_SCALAR` turns off both vector paths.
 
 use std::sync::OnceLock;

@@ -401,6 +401,30 @@ fn pack_f32_to_spd12_tail(
     }
 }
 
+fn pack_f32_to_spd12_row(
+    x: &[f32],
+    img: usize,
+    hw: usize,
+    w: usize,
+    oy: usize,
+    (o0, o1, o2): (&mut [u32], &mut [u32], &mut [u32]),
+    ow: usize,
+) {
+    let base = img * 3 * hw;
+    let (e, o) = ((2 * oy) * w, (2 * oy + 1) * w);
+    let (re, ro) = (&x[base + e..base + e + w], &x[base + o..base + o + w]);
+    let (ge, go) = (&x[base + hw + e..base + hw + e + w], &x[base + hw + o..base + hw + o + w]);
+    let (be, bo) =
+        (&x[base + 2 * hw + e..base + 2 * hw + e + w], &x[base + 2 * hw + o..base + 2 * hw + o + w]);
+    #[cfg(target_arch = "x86_64")]
+    if super::kernel::uses_avx2() {
+        // SAFETY: AVX2+FMA detected; row slices cover `w = 2 * ow` and `ow` elements.
+        unsafe { pack_f32_to_spd12_row_avx2((re, ge, be), (ro, go, bo), (o0, o1, o2), ow) };
+        return;
+    }
+    pack_f32_to_spd12_tail((re, ge, be), (ro, go, bo), (o0, o1, o2), 0, ow);
+}
+
 /// Pack planar `[n, 3, h, w]` `f32` pixels in `[0, 1]` (even `h, w`) directly into `[n, 3, h/2, w/2]` C4 words
 /// for `SPD(2×2)` (`12` channels = 3 C4 groups: `[R_tl, G_tl, B_tl, R_tr]`, `[G_tr, B_tr, R_bl, G_bl]`,
 /// `[B_bl, R_br, G_br, B_br]`), bit-exact between scalar and AVX2.
@@ -420,20 +444,8 @@ pub fn pack_f32_to_spd12_c4(x: &[f32], n: usize, h: usize, w: usize, out: &mut [
     if out_need == 0 {
         return;
     }
-    spd12_rows(n, ohw, ow, out, |img, oy, (o0, o1, o2)| {
-        let base = img * 3 * hw;
-        let (e, o) = ((2 * oy) * w, (2 * oy + 1) * w);
-        let (re, ro) = (&x[base + e..base + e + w], &x[base + o..base + o + w]);
-        let (ge, go) = (&x[base + hw + e..base + hw + e + w], &x[base + hw + o..base + hw + o + w]);
-        let (be, bo) =
-            (&x[base + 2 * hw + e..base + 2 * hw + e + w], &x[base + 2 * hw + o..base + 2 * hw + o + w]);
-        #[cfg(target_arch = "x86_64")]
-        if super::kernel::uses_avx2() {
-            // SAFETY: AVX2+FMA detected; row slices cover `w = 2 * ow` and `ow` elements.
-            unsafe { pack_f32_to_spd12_row_avx2((re, ge, be), (ro, go, bo), (o0, o1, o2), ow) };
-            return;
-        }
-        pack_f32_to_spd12_tail((re, ge, be), (ro, go, bo), (o0, o1, o2), 0, ow);
+    spd12_rows(n, ohw, ow, out, |img, oy, outs| {
+        pack_f32_to_spd12_row(x, img, hw, w, oy, outs, ow);
     });
 }
 
@@ -441,7 +453,8 @@ pub fn pack_f32_to_spd12_c4(x: &[f32], n: usize, h: usize, w: usize, out: &mut [
 type StemWeights<'a> = (&'a [i32], Option<&'a [i32]>, &'a [f32], &'a [f32], usize, bool);
 
 fn stem_run_bands(
-    x_rgb0: &[u32],
+    x_len: usize,
+    in_mul: usize,
     (n, h, w): (usize, usize, usize),
     (oh, ow, o): (usize, usize, usize),
     out: QOut<'_>,
@@ -463,7 +476,8 @@ fn stem_run_bands(
 ) {
     let hw = h.checked_mul(w).unwrap_or_else(|| panic!("{label}: h * w overflow"));
     let n_hw = n.checked_mul(hw).unwrap_or_else(|| panic!("{label}: n * h * w overflow"));
-    assert!(x_rgb0.len() >= n_hw, "{label}: input too short");
+    let x_need = n_hw.checked_mul(in_mul).unwrap_or_else(|| panic!("{label}: input size overflow"));
+    assert!(x_len >= x_need, "{label}: input too short");
     let ohw = oh.checked_mul(ow).unwrap_or_else(|| panic!("{label}: oh * ow overflow"));
     let og = o / 4;
     let n_ohw = n.checked_mul(ohw).unwrap_or_else(|| panic!("{label}: n * oh * ow overflow"));
@@ -527,54 +541,174 @@ fn stem_run_bands(
     });
 }
 
-/// Fused `SPD(2×2)` + `1×1` int8 stem over pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` pixels (`h, w` even):
-/// packs each output row into a 4 KiB L1-resident 3-group strip and immediately runs `cv` (`c = 12, k = 1,
-/// stride = 1, pad = 0`, single-part), eliminating the `1.2 MB` `spd_buf` intermediate allocation and RAM round-trip
-/// while staying bit-for-bit identical to `pack_rgb0_to_spd12` + [`super::conv`].
-pub fn stem_spd12_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, cv: &QConv, out: QOut<'_>) {
-    assert!(
-        h.is_multiple_of(2) && w.is_multiple_of(2),
-        "q8::stem_spd12_u8: spatial dims ({h}, {w}) must be even"
-    );
+fn stem_spd12_with(
+    x_len: usize,
+    in_mul: usize,
+    (n, h, w): (usize, usize, usize),
+    cv: &QConv,
+    out: QOut<'_>,
+    label: &str,
+    pack_row: impl Fn(usize, usize, usize, (&mut [u32], &mut [u32], &mut [u32])) + Sync,
+) {
+    assert!(h.is_multiple_of(2) && w.is_multiple_of(2), "{label}: spatial dims ({h}, {w}) must be even");
     assert!(
         cv.c == 12 && cv.pointwise() && cv.parts.len() == 1,
-        "q8::stem_spd12_u8: expected single-part 1×1 conv with 12 input channels"
+        "{label}: expected single-part 1×1 conv with 12 input channels"
     );
     let ((oh, ow), p0) = ((h / 2, w / 2), &cv.parts[0]);
     let winfo = (&p0.a[..], Some(&p0.corr[..]), &p0.scale[..], &cv.bias[..], 3usize, cv.silu);
-    stem_run_bands(
-        x_rgb0,
-        (n, h, w),
-        (oh, ow, cv.o),
-        out,
-        "q8::stem_spd12_u8",
-        |r0, r1, hw, strip_w, dispatch| {
-            let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
-            let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
-            let (s0, rest) = strip.split_at_mut(strip_w);
-            let (s1, s2) = rest.split_at_mut(strip_w);
-            for row_idx in r0..r1 {
-                let (img, oy) = (row_idx / oh, row_idx % oh);
-                let src = &x_rgb0[img * hw..(img + 1) * hw];
-                pack_rgb0_to_spd12_row(
-                    &src[(2 * oy) * w..(2 * oy + 1) * w],
-                    &src[(2 * oy + 1) * w..(2 * oy + 2) * w],
-                    &mut s0[..ow],
-                    &mut s1[..ow],
-                    &mut s2[..ow],
-                    ow,
-                );
-                dispatch(
-                    true,
-                    &[s0.as_ptr(), s1.as_ptr(), s2.as_ptr()],
-                    img,
-                    oy,
-                    winfo,
-                    (&mut acc, &mut qw, &mut fv),
-                );
-            }
-        },
+    stem_run_bands(x_len, in_mul, (n, h, w), (oh, ow, cv.o), out, label, |r0, r1, hw, strip_w, dispatch| {
+        let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
+        let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
+        let (s0, rest) = strip.split_at_mut(strip_w);
+        let (s1, s2) = rest.split_at_mut(strip_w);
+        for row_idx in r0..r1 {
+            let (img, oy) = (row_idx / oh, row_idx % oh);
+            pack_row(img, hw, oy, (&mut s0[..ow], &mut s1[..ow], &mut s2[..ow]));
+            dispatch(
+                true,
+                &[s0.as_ptr(), s1.as_ptr(), s2.as_ptr()],
+                img,
+                oy,
+                winfo,
+                (&mut acc, &mut qw, &mut fv),
+            );
+        }
+    });
+}
+
+/// Fused `SPD(2×2)` + `1×1` int8 stem over pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` pixels (`h, w` even):
+/// packs each output row into a 4 KiB L1-resident 3-group strip and immediately runs `cv` (`c = 12, k = 1,
+/// stride = 1, pad = 0`, single-part), eliminating the `1.2 MB` `spd_buf` intermediate allocation and RAM round-trip
+/// while staying bit-for-bit identical to `pack_rgb0_to_spd12_c4` + [`super::conv`].
+pub fn stem_spd12_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, cv: &QConv, out: QOut<'_>) {
+    let ow = w / 2;
+    stem_spd12_with(x_rgb0.len(), 1, (n, h, w), cv, out, "q8::stem_spd12_u8", |img, hw, oy, (s0, s1, s2)| {
+        let src = &x_rgb0[img * hw..(img + 1) * hw];
+        pack_rgb0_to_spd12_row(
+            &src[(2 * oy) * w..(2 * oy + 1) * w],
+            &src[(2 * oy + 1) * w..(2 * oy + 2) * w],
+            s0,
+            s1,
+            s2,
+            ow,
+        );
+    });
+}
+
+/// Fused `SPD(2×2)` + `1×1` int8 stem over planar `[n, 3, h, w]` `f32` pixels in `[0, 1]` (`h, w` even):
+/// packs each output row into a 4 KiB L1-resident 3-group strip and immediately runs `cv` (`c = 12, k = 1,
+/// stride = 1, pad = 0`, single-part), eliminating the `1.2 MB` `spd_buf` intermediate allocation and RAM round-trip
+/// while staying bit-for-bit identical to [`pack_f32_to_spd12_c4`] + [`super::conv`].
+pub fn stem_spd12_f32(x: &[f32], n: usize, h: usize, w: usize, cv: &QConv, out: QOut<'_>) {
+    let ow = w / 2;
+    stem_spd12_with(x.len(), 3, (n, h, w), cv, out, "q8::stem_spd12_f32", |img, hw, oy, outs| {
+        pack_f32_to_spd12_row(x, img, hw, w, oy, outs, ow);
+    });
+}
+
+/// Tensor entry point for [`stem_spd12_f32`] that never holds `x`'s storage read lock across a Rayon fork.
+///
+/// For contiguous CPU `F32` inputs, serial calls read `x` in place under one guard and parallel calls acquire
+/// `try_read()` per leaf band with `write_generation()` validation (zero copy in the uncontended fast path).
+/// On concurrent write contention or non-contiguous views, falls back to a serial snapshot before parallel
+/// execution so queued sibling writers on the same Rayon pool can never deadlock or tear.
+pub fn stem_spd12_f32_tensor(x: &crate::Tensor, cv: &QConv, mut out: QOut<'_>) -> crate::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const OP: &str = "q8::stem_spd12_f32_tensor";
+    if !x.device().is_cpu() {
+        return Err(crate::Error::NotSupported { op: OP, backend: "cpu" });
+    }
+    if x.dtype() != crate::DType::F32 {
+        return Err(crate::Error::DTypeMismatch { op: OP, expected: crate::DType::F32, got: x.dtype() });
+    }
+    let (n, c, h, w) = x.dims4()?;
+    if c != 3 {
+        return Err(crate::Error::invalid_arg(OP, format!("expected 3 input channels, got {c}")));
+    }
+    assert!(h.is_multiple_of(2) && w.is_multiple_of(2), "{OP}: spatial dims ({h}, {w}) must be even");
+    assert!(
+        cv.c == 12 && cv.pointwise() && cv.parts.len() == 1,
+        "{OP}: expected single-part 1×1 conv with 12 input channels"
     );
+    if n == 0 || h == 0 || w == 0 {
+        stem_spd12_f32(&[], n, h, w, cv, out);
+        return Ok(());
+    }
+    if let Some(range) = x.layout().contiguous_range() {
+        if rayon::current_num_threads() <= 1 {
+            let guard = x.cell().read();
+            let xs = guard.as_cpu(OP)?.as_f32(OP)?;
+            let src =
+                xs.get(range).ok_or_else(|| crate::Error::invalid_arg(OP, "storage shorter than view"))?;
+            stem_spd12_f32(src, n, h, w, cv, out);
+            return Ok(());
+        }
+        let ((oh, ow), p0) = ((h / 2, w / 2), &cv.parts[0]);
+        let winfo = (&p0.a[..], Some(&p0.corr[..]), &p0.scale[..], &cv.bias[..], 3usize, cv.silu);
+        let generation = x.cell().write_generation();
+        let raced = AtomicBool::new(false);
+        stem_run_bands(
+            range.len(),
+            3,
+            (n, h, w),
+            (oh, ow, cv.o),
+            out.reborrow(),
+            OP,
+            |r0, r1, hw, strip_w, dispatch| {
+                if raced.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(guard) = x.cell().try_read() else {
+                    raced.store(true, Ordering::Relaxed);
+                    return;
+                };
+                if x.cell().write_generation() != generation {
+                    raced.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let Ok(xs) = guard.as_cpu(OP).and_then(|c| c.as_f32(OP)) else {
+                    raced.store(true, Ordering::Relaxed);
+                    return;
+                };
+                let Some(src) = xs.get(range.clone()) else {
+                    raced.store(true, Ordering::Relaxed);
+                    return;
+                };
+                let mut strip: smallvec::SmallVec<[u32; 3 * 512]> = smallvec::smallvec![0u32; 3 * strip_w];
+                let (mut acc, mut qw, mut fv) = ([[0; NR]; MR], [0u32; NR], [[0f32; NR]; MR]);
+                let (s0, rest) = strip.split_at_mut(strip_w);
+                let (s1, s2) = rest.split_at_mut(strip_w);
+                for row_idx in r0..r1 {
+                    let (img, oy) = (row_idx / oh, row_idx % oh);
+                    pack_f32_to_spd12_row(
+                        src,
+                        img,
+                        hw,
+                        w,
+                        oy,
+                        (&mut s0[..ow], &mut s1[..ow], &mut s2[..ow]),
+                        ow,
+                    );
+                    dispatch(
+                        true,
+                        &[s0.as_ptr(), s1.as_ptr(), s2.as_ptr()],
+                        img,
+                        oy,
+                        winfo,
+                        (&mut acc, &mut qw, &mut fv),
+                    );
+                }
+            },
+        );
+        if !raced.load(Ordering::Relaxed) && x.cell().write_generation() == generation {
+            return Ok(());
+        }
+    }
+    let [snap] = crate::cpu::snapshot::snapshots_f32([x], OP)?;
+    stem_spd12_f32(&snap, n, h, w, cv, out);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -638,7 +772,8 @@ pub fn stem_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, stem: &QStem, out: 
     let winfo = (&stem.a[..], None, &stem.scale[..], &stem.bias[..], ks, stem.silu);
     let fast_k3s2p1 = k == 3 && s == 2 && p == 1;
     stem_run_bands(
-        x_rgb0,
+        x_rgb0.len(),
+        1,
         (n, h, w),
         (oh, ow, stem.o),
         out,
@@ -723,124 +858,4 @@ pub fn stem_u8(x_rgb0: &[u32], n: usize, h: usize, w: usize, stem: &QStem, out: 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cpu::q8::tests::{c4, pixel_u8_ref, rand_rgb0};
-    use crate::cpu::q8::{Grid, SLACK, alloc, conv, recycle};
-    use crate::cpu::test_support::{assert_bits_eq, rand_f32};
-    use crate::rng::Rng;
-
-    #[test]
-    fn pixel_rounding_matches_both_sides_of_every_half_step() {
-        for byte in 0..255 {
-            let half = (byte as f32 + 0.5) / 255.0;
-            for v in [half.next_down(), half, half.next_up()] {
-                assert_eq!(f32_to_pixel_u8(v), pixel_u8_ref(v), "{v:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn pack_f32_to_spd12_c4_matches_scalar_bit_exact() {
-        let mut rng = Rng::seed(0x5BD1_2001);
-        #[rustfmt::skip]
-        let shapes = [(1usize, 2usize, 2usize), (1, 4, 6), (1, 4, 14), (1, 6, 16), (2, 4, 18), (1, 10, 34), (2, 8, 64), (1, 6, 320),
-                      (1, 256, 256), (3, 128, 128)];
-        for (n, h, w) in shapes {
-            let ((oh, ow, hw), ohw) = ((h / 2, w / 2, h * w), (h / 2) * (w / 2));
-            let mut x = rand_f32(&mut rng, n * 3 * hw, -0.15, 1.15);
-            x[..6].copy_from_slice(&[
-                f32::NAN,
-                0.5 / 255.0,
-                1.5 / 255.0,
-                254.5 / 255.0,
-                f32::NEG_INFINITY,
-                f32::INFINITY,
-            ]);
-            let (mut got, mut want) = (vec![0u32; n * 3 * ohw], vec![0u32; n * 3 * ohw]);
-            pack_f32_to_spd12_c4(&x, n, h, w, &mut got);
-            for img in 0..n {
-                let dst = &mut want[img * 3 * ohw..(img + 1) * 3 * ohw];
-                for oy in 0..oh {
-                    for ox in 0..ow {
-                        let p: [u8; 12] = std::array::from_fn(|k| {
-                            let (c, q) = (k % 3, k / 3);
-                            let v = x[(img * 3 + c) * hw + (2 * oy + q / 2) * w + 2 * ox + q % 2];
-                            pixel_u8_ref(v)
-                        });
-                        for g in 0..3 {
-                            dst[g * ohw + oy * ow + ox] =
-                                u32::from_le_bytes(p[4 * g..4 * g + 4].try_into().unwrap());
-                        }
-                    }
-                }
-            }
-            assert_eq!(got, want, "pack_f32_to_spd12_c4 mismatch for ({n}, {h}, {w})");
-        }
-    }
-
-    #[test]
-    fn stem_spd12_u8_matches_pack_plus_conv_bit_exact() {
-        let mut rng = Rng::seed(0x5BD1_2002);
-        let (pixel_grids, out_grid) =
-            ([Grid { scale: PIXEL_SCALE, zero: 0 }; 12], Grid::from_range(-1.5, 4.5));
-        #[rustfmt::skip]
-        let cases = [
-            (1usize, 3usize, 1usize, 8usize, true), (1, 3, 7, 8, false), (1, 3, 8, 12, true),
-            (1, 3, 9, 12, false), (1, 3, 15, 16, true), (1, 3, 16, 16, true), (1, 3, 23, 20, true),
-            (1, 3, 24, 16, false), (1, 3, 25, 16, true), (2, 4, 49, 16, true), (1, 6, 160, 16, true),
-            (1, 4, 320, 12, true),
-        ];
-        for (n, oh, ow, o, silu) in cases {
-            let ((h, w), ohw) = ((2 * oh, 2 * ow), oh * ow);
-            let hw = h * w;
-            let (x_rgb0, wt, bias) = (
-                rand_rgb0(&mut rng, n * hw),
-                rand_f32(&mut rng, o * 12, -0.6, 0.6),
-                rand_f32(&mut rng, o, -0.4, 0.4),
-            );
-            let cv = QConv::new(&wt, &bias, (o, 12, 1), 1, 0, silu, &pixel_grids);
-
-            // Reference: pack `x_rgb0` into `[n, 3, oh, ow]` C4 words, then run `q8::conv`.
-            let mut spd = vec![0u32; n * 3 * ohw + SLACK];
-            for img in 0..n {
-                let src = &x_rgb0[img * hw..(img + 1) * hw];
-                let (g0, rest) = spd[img * 3 * ohw..(img + 1) * 3 * ohw].split_at_mut(ohw);
-                let (g1, g2) = rest.split_at_mut(ohw);
-                for oy in 0..oh {
-                    pack_rgb0_to_spd12_tail(
-                        &src[(2 * oy) * w..(2 * oy + 1) * w],
-                        &src[(2 * oy + 1) * w..(2 * oy + 2) * w],
-                        &mut g0[oy * ow..(oy + 1) * ow],
-                        &mut g1[oy * ow..(oy + 1) * ow],
-                        &mut g2[oy * ow..(oy + 1) * ow],
-                        0,
-                        ow,
-                    );
-                }
-            }
-            let spd_view = c4(&spd, 0, 3 * ohw, 12, 0);
-            let pc_grids: Vec<Grid> =
-                (0..o).map(|i| Grid::from_range(-1.2 - 0.05 * i as f32, 3.0 + 0.1 * i as f32)).collect();
-            fn mk_out<'a>(pc: bool, data: &'a mut [u32], grids: &'a [Grid], grid: Grid) -> QOut<'a> {
-                if pc { QOut::U8PerChannel { data, grids } } else { QOut::U8 { data, grid } }
-            }
-            for pc in [false, true] {
-                let (mut got, mut want) = (alloc(n, o, ohw), alloc(n, o, ohw));
-                stem_spd12_u8(&x_rgb0, n, h, w, &cv, mk_out(pc, &mut got, &pc_grids, out_grid));
-                conv(&[spd_view], n, oh, ow, &cv, None, mk_out(pc, &mut want, &pc_grids, out_grid));
-                assert_eq!(
-                    &got[..n * (o / 4) * ohw],
-                    &want[..n * (o / 4) * ohw],
-                    "stem_spd12_u8 pc={pc} n={n} {oh}x{ow} o={o} silu={silu}"
-                );
-                recycle(got);
-                recycle(want);
-            }
-            let (mut got_f, mut want_f) = (vec![0.0f32; n * o * ohw], vec![0.0f32; n * o * ohw]);
-            stem_spd12_u8(&x_rgb0, n, h, w, &cv, QOut::F32 { data: &mut got_f });
-            conv(&[spd_view], n, oh, ow, &cv, None, QOut::F32 { data: &mut want_f });
-            assert_bits_eq(&got_f, &want_f, "stem_spd12_u8 F32");
-        }
-    }
-}
+mod tests;

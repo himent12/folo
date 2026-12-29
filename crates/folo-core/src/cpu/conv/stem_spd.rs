@@ -429,8 +429,7 @@ unsafe fn stem_spd12_oc_avx2<const O: usize>(
                     v0 = _mm256_add_ps(v0, vbs[j]);
                     v1 = _mm256_add_ps(v1, vbs[j]);
                 }
-                v0 = crate::cpu::elementwise::silu8(v0);
-                v1 = crate::cpu::elementwise::silu8(v1);
+                [v0, v1] = crate::cpu::elementwise::silu8_x2([v0, v1]);
                 if tx + 16 <= tlen {
                     let d = dsts[j].add(tx);
                     _mm256_storeu_ps(d, v0);

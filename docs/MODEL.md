@@ -2122,11 +2122,12 @@ weights (`folo.quant`, docs/FORMAT.md), and `folo val` / `folo predict --precisi
   channel's zero point, so it is exact.
 - **Conv.** `acc[o] = Σ q · u` in i32 (u8 × s8; exact: no product or partial sum saturates), then
   `y = fma(acc − corr, s_o, bias)` (or per-part FMA accumulation into `0.0` followed by `+ bias` when decoupled),
-  division-free minimax SiLU (`q8::silu_q8`, docs/CORE.md) when the conv uses SiLU (else identity), the residual via FMA
+  bit-exact minimax SiLU (`q8::silu_q8`, docs/CORE.md) when the conv uses SiLU (else identity), the residual via FMA
   (`fma(u_r − zero_r(o), scale_r(o), y)`) if any, and the per-channel output code
   `clamp(round_half_even(clamp(y / scale_out(o), −512, 512)) + zero_out(o), 0, 255)` (multiplying by the `f32`
-  reciprocal of `scale_out(o)`). Every step is `f32` arithmetic in a fixed order, so the result does not depend on
-  the CPU, the kernel or the thread count.
+  reciprocal of `scale_out(o)`). Every step is `f32` arithmetic in a fixed order, so within each arithmetic model
+  (native FMA on x86-64/AArch64; non-FMA mul+add on Wasm) the result does not depend on the SIMD width, kernel, or
+  thread count.
 - **Calibration.** The `f32` model runs on sample images (default: 512 training images, letterboxed as for
   validation) twice: the first pass records each boundary's per-tensor and per-channel minimum and maximum, the second
   a 2048-bin per-tensor histogram and 256-bin per-channel histograms between them. Each range is then the `p`, `1 − p`

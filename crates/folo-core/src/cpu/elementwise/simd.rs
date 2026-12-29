@@ -264,8 +264,17 @@ macro_rules! scalar_v {
     (mul $a:expr, $b:expr) => {
         ($a) * ($b)
     };
+    (div $a:expr, $b:expr) => {
+        ($a) / ($b)
+    };
     (abs $a:expr) => {
         f32::from_bits(($a).to_bits() & 0x7FFF_FFFF)
+    };
+    (neg_abs $a:expr) => {
+        f32::from_bits(($a).to_bits() | 0x8000_0000)
+    };
+    (select_sign $pos:expr, $neg:expr, $x:expr) => {
+        if ($x).is_sign_negative() { $neg } else { $pos }
     };
     (sign $a:expr) => {
         ($a).to_bits() & 0x8000_0000
@@ -326,6 +335,9 @@ pub(super) use scalar_v;
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_v {
+    (div $a:expr, $b:expr) => (std::arch::x86_64::_mm256_div_ps($a, $b));
+    (neg_abs $a:expr) => (std::arch::x86_64::_mm256_or_ps($a, std::arch::x86_64::_mm256_set1_ps(-0.0)));
+    (select_sign $pos:expr, $neg:expr, $x:expr) => (std::arch::x86_64::_mm256_blendv_ps($pos, $neg, $x));
     (sign $a:expr) => (std::arch::x86_64::_mm256_and_ps(std::arch::x86_64::_mm256_set1_ps(-0.0), $a));
     (or_sign $a:expr, $s:expr) => (std::arch::x86_64::_mm256_or_ps($a, $s));
     (max_b $a:expr, $b:expr) => (std::arch::x86_64::_mm256_max_ps($a, $b));
@@ -456,29 +468,22 @@ macro_rules! fma_silu_body {
         // z rounds t*log2(e) to an integer n in [-150, 0] at unit spacing. Offset the
         // rounding constant by an even integer so ties still round to the same n. Its
         // low nine bits now hold n + 190, the biased exponent of 2^(n + 63).
-        let (one, zero, magic0) = ($v!(splat 1.0), $v!(splat 0.0), $v!(splat EXP_MAGIC_0 + 190.0));
-        let t = $v!(max_b $v!(sub zero, $v!(abs $x)), $v!(splat -104.0));
+        let (one, magic0) = ($v!(splat 1.0), $v!(splat EXP_MAGIC_0 + 190.0));
+        let t = $v!(max_b $v!(neg_abs $x), $v!(splat -104.0));
         let z = $fmadd!(t, $v!(splat LOG2E), magic0);
         let n = $v!(sub z, magic0);
         let r = $fnmadd!(n, $v!(splat LN2_LO), $fnmadd!(n, $v!(splat LN2_HI), t));
-        // Balanced Estrin tree for 1 + c1*r + c2*r^2 + c3*r^3 + c4*r^4 + c5*r^5:
-        // depth 3 FMAs instead of Horner's 5 serial FMAs.
-        let r2 = $v!(mul r, r);
-        let p01 = $fmadd!(r, $v!(splat EXP5_C1), one);
-        let p23 = $fmadd!(r, $v!(splat EXP5_C3), $v!(splat EXP5_C2));
-        let p45 = $fmadd!(r, $v!(splat EXP5_C5), $v!(splat EXP5_C4));
-        let y = $fmadd!($fmadd!(p45, r2, p23), r2, p01);
+        let mut y = $fmadd!($v!(splat EXP5_C5), r, $v!(splat EXP5_C4));
+        y = $fmadd!(y, r, $v!(splat EXP5_C3));
+        y = $fmadd!(y, r, $v!(splat EXP5_C2));
+        y = $fmadd!(y, r, $v!(splat EXP5_C1));
+        y = $fmadd!(y, r, one);
         // Both powers of two and y * 2^(n + 63) are normal. As in the split
         // exponent construction, only the final scaling can round into the subnormal range.
         let scale = $v!(cast_f $v!(ishl $v!(cast_i z), 23));
         let e = $v!(mul $v!(mul y, scale), $v!(splat f32::from_bits(64 << 23)));
         let d = $v!(add one, e);
-        let r0 = $v!(cast_f $v!(isub $v!(isplat RECIP_MAGIC as i32), $v!(cast_i d)));
-        let e0 = $fnmadd!(d, r0, one);
-        let u = $fmadd!(r0, e0, r0);
-        let e2 = $v!(mul e0, e0);
-        let rec = $fmadd!(u, $fmadd!(e2, e2, e2), u);
-        $v!(mul $x, $v!(select $v!(ge $x, zero), rec, $v!(mul e, rec)))
+        $v!(div $v!(select_sign $x, $v!(mul $x, e), $x), d)
     }};
 }
 #[cfg(target_arch = "x86_64")]
@@ -523,6 +528,55 @@ pub(crate) fn silu8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
         };
     }
     fma_silu_body!(avx2_v, fm, fnm, x)
+}
+
+/// Paired fused conv/GEMM epilogue `x * sigmoid(x)` on two independent 8-lane AVX2 + FMA vectors (16 floats),
+/// sharing constant broadcasts and overlapping Horner FMAs with hardware `vdivps`; bitwise identical to
+/// `[silu8(x[0]), silu8(x[1])]` and [`silu_epilogue_scalar`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(crate) fn silu8_x2([x0, x1]: [std::arch::x86_64::__m256; 2]) -> [std::arch::x86_64::__m256; 2] {
+    use std::arch::x86_64::*;
+    let (one, magic0, sign, lo) = (
+        _mm256_set1_ps(1.0),
+        _mm256_set1_ps(EXP_MAGIC_0 + 190.0),
+        _mm256_set1_ps(-0.0),
+        _mm256_set1_ps(-104.0),
+    );
+    let (t0, t1) = (_mm256_max_ps(_mm256_or_ps(x0, sign), lo), _mm256_max_ps(_mm256_or_ps(x1, sign), lo));
+    let log2e = _mm256_set1_ps(LOG2E);
+    let (z0, z1) = (_mm256_fmadd_ps(t0, log2e, magic0), _mm256_fmadd_ps(t1, log2e, magic0));
+    let (n0, n1) = (_mm256_sub_ps(z0, magic0), _mm256_sub_ps(z1, magic0));
+    let (ln2_hi, ln2_lo) = (_mm256_set1_ps(LN2_HI), _mm256_set1_ps(LN2_LO));
+    let (r0, r1) = (
+        _mm256_fnmadd_ps(n0, ln2_lo, _mm256_fnmadd_ps(n0, ln2_hi, t0)),
+        _mm256_fnmadd_ps(n1, ln2_lo, _mm256_fnmadd_ps(n1, ln2_hi, t1)),
+    );
+    let (c5, c4) = (_mm256_set1_ps(EXP5_C5), _mm256_set1_ps(EXP5_C4));
+    let (mut y0, mut y1) = (_mm256_fmadd_ps(c5, r0, c4), _mm256_fmadd_ps(c5, r1, c4));
+    let c3 = _mm256_set1_ps(EXP5_C3);
+    (y0, y1) = (_mm256_fmadd_ps(y0, r0, c3), _mm256_fmadd_ps(y1, r1, c3));
+    let c2 = _mm256_set1_ps(EXP5_C2);
+    (y0, y1) = (_mm256_fmadd_ps(y0, r0, c2), _mm256_fmadd_ps(y1, r1, c2));
+    let c1 = _mm256_set1_ps(EXP5_C1);
+    (y0, y1) = (_mm256_fmadd_ps(y0, r0, c1), _mm256_fmadd_ps(y1, r1, c1));
+    (y0, y1) = (_mm256_fmadd_ps(y0, r0, one), _mm256_fmadd_ps(y1, r1, one));
+    let s63 = _mm256_set1_ps(f32::from_bits(64 << 23));
+    let (e0, e1) = (
+        _mm256_mul_ps(
+            _mm256_mul_ps(y0, _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_castps_si256(z0)))),
+            s63,
+        ),
+        _mm256_mul_ps(
+            _mm256_mul_ps(y1, _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_castps_si256(z1)))),
+            s63,
+        ),
+    );
+    let (d0, d1) = (_mm256_add_ps(one, e0), _mm256_add_ps(one, e1));
+    let (num0, num1) =
+        (_mm256_blendv_ps(x0, _mm256_mul_ps(x0, e0), x0), _mm256_blendv_ps(x1, _mm256_mul_ps(x1, e1), x1));
+    [_mm256_div_ps(num0, d0), _mm256_div_ps(num1, d1)]
 }
 
 macro_rules! dispatch_x86_wasm {
@@ -673,5 +727,37 @@ define_bwd_slice!(
 define_bwd_slice!(silu_bwd_slice, silu_bwd_broadcast_g, silu_deriv16, silu_deriv8, silu_deriv_scalar);
 define_bwd_slice!(softplus_bwd_slice, softplus_bwd_broadcast_g, sigmoid16, sigmoid8, sigmoid_scalar);
 
-define_bias_inplace!(silu_bias_inplace, has_avx2_fma, "avx2,fma", silu16, silu8, silu_epilogue_scalar);
+pub(crate) fn silu_bias_inplace(v: &mut [f32], bias: f32) {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn run_avx2(v: &mut [f32], bias: f32) {
+        use std::arch::x86_64::*;
+        let (b, n, dp, mut i) = (_mm256_set1_ps(bias), v.len(), v.as_mut_ptr(), 0usize);
+        // SAFETY: `i + 16 <= n` and `i + 8 <= n` stay inside `v`.
+        unsafe {
+            while i + 16 <= n {
+                let [r0, r1] = silu8_x2([
+                    _mm256_add_ps(_mm256_loadu_ps(dp.add(i)), b),
+                    _mm256_add_ps(_mm256_loadu_ps(dp.add(i + 8)), b),
+                ]);
+                _mm256_storeu_ps(dp.add(i), r0);
+                _mm256_storeu_ps(dp.add(i + 8), r1);
+                i += 16;
+            }
+            if i + 8 <= n {
+                _mm256_storeu_ps(dp.add(i), silu8(_mm256_add_ps(_mm256_loadu_ps(dp.add(i)), b)));
+                i += 8;
+            }
+        }
+        let tail = &mut v[i..];
+        x86_loop!(avx2, tail; tail, tail, raw => silu8(_mm256_add_ps(raw, b)));
+    }
+    dispatch_x86_wasm!(
+        len: v.len(),
+        avx512: () => define_bias_inplace!(@run avx512, "avx512f", _mm512_set1_ps, _mm512_add_ps, v, bias, x => crate::cpu::elementwise::avx512_ops::silu16(x)),
+        avx2: (has_avx2_fma, "avx2,fma") => unsafe { run_avx2(v, bias) },
+        wasm: super::wasm_simd::silu_bias_inplace(v, bias),
+        scalar: v.iter_mut().for_each(|x| *x = silu_epilogue_scalar(*x + bias))
+    );
+}
 define_bias_inplace!(sigmoid_bias_inplace, has_avx2, "avx2", sigmoid16, sigmoid8, sigmoid_scalar);

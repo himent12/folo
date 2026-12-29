@@ -22,6 +22,7 @@ const EXTREMES: &[f32] = &[
     -100.0, -20.0, -10.0, -1.0, -0.5, -1e-7, -f32::MIN_POSITIVE, -f32::from_bits(1), -0.0, 0.0,
     f32::from_bits(1), f32::MIN_POSITIVE, 1e-7, 0.5, 1.0, 10.0, 20.0, 100.0, -104.0, -88.0, 88.72, 89.0,
     f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(0x7fc0_1234),
+    f32::from_bits(0xffc0_4321),
 ];
 const ODD_LENS: &[usize] = &[0, 1, 7, 15, 16, 17, 31, 33, 1024, 65537];
 
