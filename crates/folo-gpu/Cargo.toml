@@ -113,3 +113,7 @@ harness = false
 [[bench]]
 name = "topk"
 harness = false
+
+[[bench]]
+name = "sparse_gather"
+harness = false

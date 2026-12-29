@@ -7,6 +7,12 @@
 //! transposes, and branchless integer `vec4` `f16` <-> `f32` / `u8 -> float` casts.
 
 mod fast;
+mod shared_gather;
+
+pub use shared_gather::{
+    GATHER_SHARED_DEFAULT_BUCKETS, gather_last_shared, gather_last_shared_backward,
+    gather_last_shared_backward_with_buckets, gather_last_shared_buckets, gather_last_shared_default_buckets,
+};
 
 use std::fmt::Write as _;
 
@@ -719,7 +725,7 @@ pub(crate) fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(super) static DEFS: &[super::KernelGroup] =
-    &[&[&MOVE, &SCATTER, &FILL, &CAST, &SCATTER_ADD], fast::FAST_DEFS];
+    &[&[&MOVE, &SCATTER, &FILL, &CAST, &SCATTER_ADD], fast::FAST_DEFS, shared_gather::SHARED_GATHER_DEFS];
 
 #[cfg(test)]
 mod tests {

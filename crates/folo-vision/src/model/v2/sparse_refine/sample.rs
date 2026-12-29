@@ -149,8 +149,16 @@ pub(super) fn sample_9pt_level(
     let w11 = wy1.mul(&wx1)?;
     let weights = Tensor::stack(&[&w00, &w01, &w10, &w11], 1)?.unsqueeze(1)?;
 
-    let idx_exp = idx_4.unsqueeze(1)?.broadcast_to([b, d_s, 4 * m])?.contiguous()?;
-    let gathered = feat.reshape([b, d_s, h_l * w_l])?.gather(2, &idx_exp)?.reshape([b, d_s, 4, m])?;
+    let feat_3d = feat.reshape([b, d_s, h_l * w_l])?;
+    let gathered = if folo_core::is_grad_enabled()
+        && !feat.device().is_cpu()
+        && let Some(g) = folo_gpu::try_gather_last_shared(&feat_3d, &idx_4)?
+    {
+        g.reshape([b, d_s, 4, m])?
+    } else {
+        let idx_exp = idx_4.unsqueeze(1)?.broadcast_to([b, d_s, 4 * m])?.contiguous()?;
+        feat_3d.gather(2, &idx_exp)?.reshape([b, d_s, 4, m])?
+    };
     let sampled = gathered.mul(&weights)?.sum(2, false)?;
     Ok(sampled.reshape([b, d_s, k, 9])?.transpose(1, 2)?.contiguous()?.reshape([b, k, 9 * d_s])?)
 }

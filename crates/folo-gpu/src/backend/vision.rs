@@ -33,7 +33,7 @@ pub fn set_storage_preflight_cap(cap: Option<u64>) -> Option<u64> {
 }
 
 /// Effective single-storage-buffer byte ceiling for `ctx` (honoring any test preflight cap).
-pub(super) fn ctx_storage_limit(ctx: &GpuContext) -> u64 {
+pub(crate) fn ctx_storage_limit(ctx: &GpuContext) -> u64 {
     let hw = ctx.caps().max_buffer_size.min(ctx.caps().max_storage_buffer_binding_size);
     let cap = STORAGE_PREFLIGHT_CAP.load(Ordering::Relaxed);
     if cap > 0 { hw.min(cap) } else { hw }
