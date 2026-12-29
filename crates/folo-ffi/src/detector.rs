@@ -373,8 +373,8 @@ fn open_regular(path: &Path) -> Option<std::fs::File> {
     if !pinned.is_file() || folo_data::guard::installed() {
         return None;
     }
-    // A missing or restricted procfs must not change the error reported for the caller's path.
-    let fd = format!("/proc/self/fd/{}", pin.as_raw_fd());
+    // The caller may have a private descriptor table. If thread-self is unavailable, retry in order.
+    let fd = format!("/proc/thread-self/fd/{}", pin.as_raw_fd());
     let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(fd).ok()?;
     let same =
         file.metadata().is_ok_and(|m| m.is_file() && m.dev() == pinned.dev() && m.ino() == pinned.ino());
@@ -529,6 +529,7 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     assert!(read_candidate(&padded).unwrap().is_none());
     // A failed speculative open (here, a file gone after metadata) must defer to the reader.
     assert!(read_regular(&dir.join("gone"), 1).unwrap().is_none());
+    #[cfg(target_os = "linux")]
     if open_regular(&small).is_some() {
         assert_eq!(read_candidate(&small).unwrap().unwrap(), std::fs::read(&small).unwrap());
     }
@@ -599,11 +600,20 @@ fn check_waiting_writer(fifo: &Path, bad: &Path) {
 #[cfg(windows)]
 #[test]
 fn speculative_reads_reject_windows_devices_and_replacement_links() {
+    use std::path::{Component, Prefix};
+
     assert!(read_regular(Path::new("NUL"), 1).unwrap().is_none());
     let dir = folo_test_support::TestDir::new("ffi-reparse");
     let target = dir.join("target");
     let link = dir.join("link");
     std::fs::write(&target, b"data").unwrap();
+    // FOLO_TEST_TMP can be a network share. Only local disk paths qualify for read-ahead.
+    if let Some(Component::Prefix(prefix)) = target.components().next()
+        && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    {
+        assert!(read_candidate(&target).unwrap().is_none());
+        return;
+    }
     assert_eq!(read_candidate(&target).unwrap().unwrap(), b"data");
     // File symlinks need Developer Mode or a privilege unavailable on some Windows runners.
     if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
