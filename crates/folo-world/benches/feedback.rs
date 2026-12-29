@@ -1,7 +1,8 @@
 //! Paired, free-running tests of local color feedback on 64×64 pixel models.
 //! Set FOLO_BENCH_UNET or FOLO_BENCH_DIT, plus either FOLO_BENCH_DATA (validation
 //! episodes) or FOLO_BENCH_GAME (a discrete simulator). Set FOLO_BENCH_CPU_CHECK to a
-//! window count for short CPU timing and a rollout fingerprint. Set FOLO_BENCH_CPU_DUMP
+//! window count for short CPU timing and a rollout fingerprint. FOLO_BENCH_CPU_HEUN
+//! selects Heun instead of Euler for that check. Set FOLO_BENCH_CPU_DUMP
 //! to a new file to compare predicted frames between builds. Set FOLO_BENCH_CONTROLS
 //! for matched noise and evaluation-budget controls. FOLO_BENCH_MOTION selects
 //! learned feedback. FOLO_BENCH_MOTION_DUMP exports training pairs to a new
@@ -429,7 +430,11 @@ mod native {
             .with_deterministic_init(env_flag("FOLO_BENCH_ZERO_INIT"))
             .with_antithetic_mean(env_flag("FOLO_BENCH_ANTITHETIC"));
         if let Ok(count) = std::env::var("FOLO_BENCH_CPU_CHECK") {
-            engine.set_sample_config(base.with_cfg_scale(env_parse("FOLO_BENCH_CFG", 1.))).unwrap();
+            let mut sample = base.with_cfg_scale(env_parse("FOLO_BENCH_CFG", 1.));
+            if env_flag("FOLO_BENCH_CPU_HEUN") {
+                sample.solver = OdeSolver::Heun;
+            }
+            engine.set_sample_config(sample).unwrap();
             check_cpu(&mut engine, &cases, ctx, count.parse().unwrap());
             return;
         }

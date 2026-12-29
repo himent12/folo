@@ -360,6 +360,16 @@ impl<W: WorldModel> RolloutEngine<W> {
     /// Advance the rollout by one step using `action` and an explicit per-step [`SampleConfig`].
     pub fn step_with_config(&mut self, action: &Action, cfg: &SampleConfig) -> Result<RolloutStep> {
         cfg.validate_for_codec(self.model.codec())?;
+        // Enter Rayon once for the whole solve, including the context shift. Custom models
+        // and codecs can observe caller-local state even when they delegate native sampling.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.runner.device.is_cpu() && built_in_model::<W>() {
+            return crate::model::fused_ops::in_cpu_pool(|| self.step_validated(action, cfg));
+        }
+        self.step_validated(action, cfg)
+    }
+
+    fn step_validated(&mut self, action: &Action, cfg: &SampleConfig) -> Result<RolloutStep> {
         let _ng = no_grad();
         with_autocast(false, || -> Result<RolloutStep> {
             let (_, _, h, w) = self.state.context.dims4()?;
@@ -427,6 +437,17 @@ impl<W: WorldModel> RolloutEngine<W> {
         }
         encode_single_action_tensor(cfg, action, use_history, self.runner.dtype, self.runner.device)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn built_in_model<W: WorldModel>() -> bool {
+    use std::any::TypeId;
+
+    let model = TypeId::of::<W>();
+    model == TypeId::of::<crate::FlowWorldModel>()
+        || model == TypeId::of::<crate::DiTWorldModel>()
+        || model == TypeId::of::<crate::LatentFlowWorldModel>()
+        || model == TypeId::of::<crate::LatentDiTWorldModel>()
 }
 
 fn build_discrete_action_cache(
