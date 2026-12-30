@@ -32,6 +32,15 @@ macro_rules! same_sign_mask {
     }};
 }
 
+/// Add the number of lanes set in a mask to `count`, four `u64` lanes that no slice is long enough to wrap.
+#[cfg(target_arch = "x86_64")]
+macro_rules! add_lanes {
+    ($count:expr, $mask:expr) => {{
+        let ones = _mm256_and_si256(_mm256_castps_si256($mask), _mm256_set1_epi32(1));
+        $count = _mm256_add_epi64($count, _mm256_sad_epu8(ones, _mm256_setzero_si256()));
+    }};
+}
+
 /// `u * mask` with the lanes of `mask` as `1.0` and `0.0`, which keeps the NaNs of [`masked`].
 #[cfg(target_arch = "x86_64")]
 macro_rules! masked_ps {
@@ -107,18 +116,18 @@ unsafe fn adamw_advance_avx2(g: &[f32], m: &mut [f32], v: &mut [f32], c: AdamWPa
             } else {
                 _mm256_div_ps(nm, _mm256_add_ps(_mm256_div_ps(_mm256_sqrt_ps(nv), bc2_sqrt), eps))
             };
-            count = _mm256_sub_epi32(count, _mm256_castps_si256(same_sign_mask!(u, vg)));
+            add_lanes!(count, same_sign_mask!(u, vg));
         }
         i += 8;
     }
     lane_sum(count) + adamw_advance_scalar(&g[i..], &mut m[i..], &mut v[i..], c)
 }
 
-/// Sum of eight unsigned lanes (each counts at most one element in eight, so none wraps below 2^35 elements).
+/// Sum of the lanes of an [`add_lanes!`] count.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn lane_sum(count: std::arch::x86_64::__m256i) -> usize {
-    let mut lanes = [0u32; 8];
+    let mut lanes = [0u64; 4];
     // SAFETY: `lanes` holds 32 bytes.
     unsafe { std::arch::x86_64::_mm256_storeu_si256(lanes.as_mut_ptr().cast(), count) };
     lanes.iter().map(|&c| c as usize).sum()
@@ -270,7 +279,7 @@ unsafe fn sgd_advance_avx2<const DECOUPLED: bool, const MOM: bool>(
                 _mm256_storeu_ps(b_ptr.add(i), nb);
                 u = if c.nesterov { _mm256_add_ps(d, _mm256_mul_ps(mu, nb)) } else { nb };
             }
-            count = _mm256_sub_epi32(count, _mm256_castps_si256(same_sign_mask!(u, d)));
+            add_lanes!(count, same_sign_mask!(u, d));
         }
         i += 8;
     }
@@ -392,7 +401,7 @@ unsafe fn count_agreeing_avx2(o: &[f32], g: &[f32]) -> usize {
     while i + 8 <= o.len() {
         // SAFETY: `i + 8` is at most the length of both slices.
         let (vo, vg) = unsafe { (_mm256_loadu_ps(o.as_ptr().add(i)), _mm256_loadu_ps(g.as_ptr().add(i))) };
-        count = _mm256_sub_epi32(count, _mm256_castps_si256(same_sign_mask!(vo, vg)));
+        add_lanes!(count, same_sign_mask!(vo, vg));
         i += 8;
     }
     lane_sum(count) + count_agreeing_scalar(&o[i..], &g[i..])

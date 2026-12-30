@@ -234,7 +234,7 @@ fn pack_lut1_entries(meta: &Metadata, tensors: &[(String, Tensor)]) -> Result<Pa
             Ok((name.clone(), f16_t, false, numel))
         }
     };
-    // Largest first, so the last tasks to start are short.
+    // By size, so large tensors tend to start early and few threads wait for one at the end.
     let mut order: Vec<usize> = (0..tensors.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(tensors[i].1.numel()));
     let mut built: Vec<_> = order.into_par_iter().with_max_len(1).map(|i| (i, build(&tensors[i]))).collect();

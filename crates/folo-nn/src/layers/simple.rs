@@ -67,7 +67,8 @@ impl Module for Linear {
 /// are many inputs.
 ///
 /// Both have the same bits, except that the GEMM adds up long products with a small result in parts, and how many
-/// depends on which side leads. No product with both sides above 256 is that small.
+/// depends on which side leads (`k_split_parts` in folo-core's `cpu/gemm/blocked.rs`, from 2048 rows on). No product
+/// with both sides above 256 is that small.
 fn grad_product_leads_with_output([rows, i, o]: [usize; 3]) -> bool {
     (o <= i || rows <= i) && (rows < 2048 || o > 256)
 }

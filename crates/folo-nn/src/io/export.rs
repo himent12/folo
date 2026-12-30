@@ -39,6 +39,7 @@ pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(
     let index: HashMap<&str, usize> = tensors.iter().enumerate().map(|(i, (n, _))| (n.as_str(), i)).collect();
     let get = |name: &str| index.get(name).map(|&i| &tensors[i].1);
     let (mut names, mut pairs, mut consumed) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut missing = None;
     for (name, _) in &tensors {
         let Some(p) = name.strip_suffix("bn.weight").filter(|p| p.is_empty() || p.ends_with('.')) else {
             continue;
@@ -47,17 +48,30 @@ pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(
             get(&format!("{p}{s}"))
                 .ok_or_else(|| Error::Invalid(format!("fuse: `{name}` has a BatchNorm but no `{p}{s}`")))
         };
-        pairs.push((
-            need("conv.weight")?,
-            get(&format!("{p}conv.bias")),
-            [need("bn.weight")?, need("bn.bias")?, need("bn.running_mean")?, need("bn.running_var")?],
-        ));
+        let pair = || -> Result<ConvBn> {
+            let conv = need("conv.weight")?;
+            let bn =
+                [need("bn.weight")?, need("bn.bias")?, need("bn.running_mean")?, need("bn.running_var")?];
+            Ok((conv, get(&format!("{p}conv.bias")), bn))
+        };
+        match pair() {
+            Ok(pair) => pairs.push(pair),
+            Err(e) => {
+                missing = Some(e);
+                break;
+            }
+        }
         names.push(format!("{p}conv.weight"));
         for s in ["bn.weight", "bn.bias", "bn.running_mean", "bn.running_var", "conv.bias"] {
             consumed.insert(format!("{p}{s}"));
         }
     }
-    let mut fused: HashMap<String, _> = names.into_iter().zip(fuse_all(&pairs, eps)?).collect();
+    let fused = fuse_all(&pairs, eps)?;
+    // An error of an earlier pair comes first.
+    if let Some(e) = missing {
+        return Err(e);
+    }
+    let mut fused: HashMap<String, _> = names.into_iter().zip(fused).collect();
     if let Some((name, _)) =
         tensors.iter().find(|(n, _)| (n.starts_with("bn.") || n.contains(".bn.")) && !consumed.contains(n))
     {
@@ -348,6 +362,15 @@ mod tests {
         for threads in [1, 4] {
             let e = fuse(threads, &tensors).unwrap_err().to_string();
             assert!(e.contains("weight is [7], expected [128]"), "{threads} threads: {e}");
+        }
+        // A pair without its conv is reported in its turn: after a bad shape before it, and before one behind it.
+        for (gone, want) in [("m.2", "weight is [7], expected [128]"), ("m.0", "no `m.0.conv.weight`")] {
+            let set: Vec<_> =
+                tensors.iter().filter(|(n, _)| *n != format!("{gone}.conv.weight")).cloned().collect();
+            for threads in [1, 4] {
+                let e = fuse(threads, &set).unwrap_err().to_string();
+                assert!(e.contains(want), "{threads} threads without {gone}: {e}");
+            }
         }
     }
 }

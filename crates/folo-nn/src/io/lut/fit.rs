@@ -264,11 +264,12 @@ fn fit_scales(weights: &[f32], group: usize, book: &[f32], codes: &[u8], scales:
     }
 }
 
-/// Fit `weights` in groups of `group` to a codebook that starts as `book` (sorted, at most 256 entries). With
-/// `escape`, code `book.len()` marks literals.
+/// Fit `weights` (at least one) in groups of `group` to a codebook that starts as `book` (sorted, at most 256
+/// entries). With `escape`, code `book.len()` marks literals.
 pub(super) fn fit(weights: &[f32], group: usize, mut book: Vec<f32>, escape: bool) -> Fit {
     let levels = book.len();
-    assert!((2..=256 - usize::from(escape)).contains(&levels) && weights.len().is_multiple_of(group));
+    assert!((2..=256 - usize::from(escape)).contains(&levels));
+    assert!(!weights.is_empty() && weights.len().is_multiple_of(group));
     let mut scales = rms_scales(weights, group);
     let mut codes = vec![0u8; weights.len()];
     let keep = escape.then_some(levels as u8);
