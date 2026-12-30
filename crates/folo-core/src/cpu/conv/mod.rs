@@ -4,6 +4,8 @@
 mod backward_input;
 mod backward_weight;
 mod depthwise;
+#[cfg(test)]
+mod gradient_tests;
 mod im2col;
 #[cfg(test)]
 mod kernel_tests;
@@ -193,6 +195,12 @@ static SCRATCH_BUDGET: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 pub(crate) fn set_image_scratch_budget(floats: usize) {
     SCRATCH_BUDGET.store(floats, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Floats per channel a gradient kernel may copy a plane into, padding included. Extreme dilations and paddings
+/// would pad far more than there is to read; past this, the kernels take a path that visits only taps in the input.
+fn scratch_limit(g: &ConvGeom) -> usize {
+    g.ohw().saturating_add(g.h * g.w).saturating_mul(4).saturating_add(1024)
 }
 
 /// How many of `n` images whose scratch is `scratch` floats each may run at once (at least one).

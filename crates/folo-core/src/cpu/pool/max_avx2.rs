@@ -84,35 +84,49 @@ macro_rules! define_pool_simd {
             dc.len() * $lanes
         }
 
+        /// Strided max over `k >= 1` taps; returns the elements written, which is all of `dst`.
+        ///
+        /// # Safety
+        /// The CPU supports the kernel's instruction set, `dst.len()` is at least the lane count, and `src` holds
+        /// `(k - 1) * stride + dst.len()` floats (`stride` counts as 1 if `UNIT_STRIDE`).
         $(#[$meta])*
         pub(super) unsafe fn $max_strided<const UNIT_STRIDE: bool>(
             src: &[f32], k: usize, stride: usize, dst: &mut [f32],
         ) -> usize {
-            let (ow, stride, mut ox) = (dst.len(), if UNIT_STRIDE { 1 } else { stride }, 0);
-            // SAFETY: caller asserted `src.len() >= (k - 1) * stride + ow` and `ox + $lanes <= ow`.
+            let (ow, stride) = (dst.len(), if UNIT_STRIDE { 1 } else { stride });
+            debug_assert!(ow >= $lanes);
+            // SAFETY: the caller guarantees the length of `src` and `ow >= $lanes`, so `ox + $lanes <= ow`.
             unsafe {
-                while ox + $lanes <= ow {
+                for ox in (0..ow).step_by($lanes) {
+                    // The last vector overlaps the one before it instead of leaving a branchy scalar tail.
+                    let ox = ox.min(ow - $lanes);
                     let base = src.as_ptr().add(ox);
                     let mut m = $v!(ld base);
                     for t in 1..k {
                         m = $v!(max_step m, $v!(ld base.add(if UNIT_STRIDE { t } else { t * stride })));
                     }
                     $v!(st dst.as_mut_ptr().add(ox), m);
-                    ox += $lanes;
                 }
             }
-            ox
+            ow
         }
 
+        /// [`max_strided_idx`] of all of `dst`; returns the elements written.
+        ///
+        /// # Safety
+        /// As for the values-only kernel, with `vals` and `idxs` both as long as its `src`, and `dst.i32` (`dst.i64`
+        /// unless `UNIT_STRIDE`) as long as `dst.v`.
         $(#[$meta])*
         pub(super) unsafe fn $max_strided_idx<const UNIT_STRIDE: bool>(
             vals: &[f32], idxs: &[i32], k: usize, stride: usize, row_base: i32, dst: &mut crate::cpu::pool::max_avx2::IdxDst<'_>,
         ) -> usize {
-            let (ow, stride, mut ox) = (dst.v.len(), if UNIT_STRIDE { 1 } else { stride }, 0);
+            let (ow, stride) = (dst.v.len(), if UNIT_STRIDE { 1 } else { stride });
             let (neg1, zero, vbase) = ($v!(isplat -1), $v!(izero), $v!(isplat row_base));
-            // SAFETY: caller asserted all slice bounds and `ox + $lanes <= ow`.
+            debug_assert!(ow >= $lanes);
+            // SAFETY: the caller guarantees every slice length and `ow >= $lanes`, so `ox + $lanes <= ow`.
             unsafe {
-                while ox + $lanes <= ow {
+                for ox in (0..ow).step_by($lanes) {
+                    let ox = ox.min(ow - $lanes);
                     let (vp, ip) = (vals.as_ptr().add(ox), idxs.as_ptr().add(ox));
                     let (mut m, mut mi) = ($v!(ld vp), $v!(ld_i ip));
                     for t in 1..k {
@@ -125,10 +139,9 @@ macro_rules! define_pool_simd {
                     } else {
                         $v!(st_i64_clamped dst.i64.as_mut_ptr().add(ox), mi, zero);
                     }
-                    ox += $lanes;
                 }
             }
-            ox
+            ow
         }
 
         $(#[$meta])*

@@ -4,7 +4,7 @@
 //! resume, RolloutEngine/BatchedRolloutEngine/GPU ForwardPlans parity, and long-horizon recall.
 
 use super::memory_fixture::{
-    BpttBatch, assert_gpu_memory_rollout, assert_memory_swap, delayed_cue_dataset, eval_delayed_cue,
+    BpttBatch, assert_gpu_memory_rollout, assert_learns_recall, delayed_cue_dataset, eval_delayed_cue,
     train_delayed_cue,
 };
 
@@ -271,18 +271,8 @@ fn delta_memory_flow_dit_io_resume_rollout_and_gpu_plans() {
 
 #[test]
 fn delta_memory_delayed_cue_long_horizon_recall() {
-    let (ds, red, blue, gray) = delayed_cue_dataset(8, "reveal");
-    let (smse, spsnr, _, _) =
-        eval_delayed_cue(&train_delayed_cue(&ds, tiny_cfg(8, 2, 2).with_memory_channels(0), 25), &red, &blue);
-    let delta_model = train_delayed_cue(
-        &ds,
-        tiny_cfg(8, 2, 2).with_memory_channels(16).with_memory_kind(MemoryKind::DeltaNet),
-        85,
-    );
-    let (dmse, dpsnr, dred, dblue) = eval_delayed_cue(&delta_model, &red, &blue);
-    assert!(
-        dmse < smse * 0.5 && dpsnr > spsnr + 3.0 && dred > 60.0 && dblue < -60.0,
-        "DeltaNet recall failed: {dmse} vs {smse}"
-    );
-    assert_memory_swap(&delta_model, &red, &blue, &gray, [1, 16, 4, 1]);
+    let task = delayed_cue_dataset(8, "reveal");
+    let stateless = train_delayed_cue(&task.0, tiny_cfg(8, 2, 2).with_memory_channels(0), 25);
+    let delta = tiny_cfg(8, 2, 2).with_memory_channels(16).with_memory_kind(MemoryKind::DeltaNet);
+    assert_learns_recall(&task, delta, eval_delayed_cue(&stateless, &task.1, &task.2), [1, 16, 4, 1]);
 }
