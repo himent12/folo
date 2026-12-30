@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use folo_data::world::{
-    ActionSpace, DoneFlag, EnvConfig, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset, Policy,
-    PolicyKind, ScriptedPolicy, create_env,
+    ActionSpace, DoneFlag, EnvConfig, EpisodeTransitions, FrameNormalize, InMemoryEpisode,
+    InMemoryWorldDataset, Policy, PolicyKind, ScriptedPolicy, SequenceLoader, SequenceLoaderConfig,
+    create_env,
 };
 use folo_data::{Image, Split};
 
@@ -238,4 +239,26 @@ pub fn record_env_dataset(
 
 pub fn arena_ds(episodes: usize, steps: usize, size: u32, seed: u64) -> Arc<InMemoryWorldDataset> {
     record_env_dataset("arena", size, episodes, steps, seed, Split::Train)
+}
+
+pub fn seq_loader(
+    ds: Arc<InMemoryWorldDataset>,
+    batch_size: usize,
+    ctx: usize,
+    size: [u32; 2],
+) -> SequenceLoader {
+    SequenceLoader::new(
+        ds,
+        SequenceLoaderConfig {
+            batch_size,
+            context_len: ctx,
+            rollout_len: 1,
+            size,
+            u8_frames: false,
+            normalize: FrameNormalize::NegOneToOne,
+            workers: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }

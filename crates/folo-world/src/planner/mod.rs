@@ -28,7 +28,7 @@ mod mppi;
 mod scoring;
 mod value_bootstrap;
 
-use folo_core::rng::Rng;
+use folo_core::{Tensor, no_grad, rng::Rng};
 use folo_data::{
     Image, mix_seed,
     world::{Action, ActionSpace},
@@ -619,10 +619,10 @@ impl<W: WorldModel> WorldPlanner<W> {
         reset: impl FnOnce(&mut Self) -> Result<()>,
         scorer: Option<&mut (dyn BranchScorer + 'a)>,
     ) -> Result<PlanResult> {
-        let prev_engine = self.engine.fork_state();
+        let prev_engine = snapshot_state(&self.engine)?;
         let res = (|| {
             reset(self)?;
-            let root_state = self.engine.fork_state();
+            let root_state = snapshot_state(&self.engine)?;
             self.plan_from_batched_root(&root_state, scorer)
         })();
         if res.is_err() {
@@ -685,6 +685,25 @@ impl<W: WorldModel> WorldPlanner<W> {
         self.ws.commit(&self.config, effective_step, next_ws);
         Ok(result)
     }
+}
+
+/// Engine state to return to after other branches have run. See [`own_memory`].
+fn snapshot_state<W: WorldModel>(engine: &BatchedRolloutEngine<W>) -> Result<BatchedRolloutState> {
+    let mut state = engine.fork_state();
+    own_memory(&mut state.memory)?;
+    Ok(state)
+}
+
+/// Copy the memory of a saved state. It is the model's own output tensor, and a model may write its next
+/// output into the same buffer. The engine computes the rest of the state itself.
+fn own_memory(memory: &mut Option<Tensor>) -> Result<()> {
+    if let Some(memory) = memory {
+        let _ng = no_grad();
+        let copy = Tensor::zeros_like(memory)?;
+        copy.copy_from(memory)?;
+        *memory = copy;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_action_space_matches_model(

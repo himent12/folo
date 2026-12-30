@@ -280,6 +280,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   frozen `WorldVae` to `WorldTrainer::new_latent` (or reusing a pre-built `LatentEpisodeCache`) encodes every
   training episode once up front in `no_grad` batches sized automatically by `auto_latent_encode_batch` to stay
   within the 64 MiB GPU binding budget (optionally pre-encoding horizontally flipped frames when `augment.flip_lr > 0`).
+  The CPU pool decodes the frames of a batch in parallel while the GPU still encodes up to three earlier ones.
   Subsequent epochs slice compact host `f32` latent tensors directly without re-running `WorldVae::encode`. A
   deterministic 64-bit FNV-1a VAE fingerprint covering config, `latent_scale`, and every parameter tensor is verified
   on cache reuse and checkpoint resume so mismatched VAEs or recalibrated scales are rejected early.
@@ -350,8 +351,10 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
 - **Schedule:** Warmup-Stable-Decay (`DecayKind::Wsd`, cosine tail over the final 20%) with
   `warmup_bias_lr = 0.0`.
 - **EMA:** `PC-PEMA` (`ModelEma::with_power`, updated via `update_with_lf` coupled to the schedule LR factor).
-- **AMP:** Optional `folo_core::autocast` + `GradScaler` + `GradAccumulator::unscale_clip`, skipping
-  optimizer/EMA/schedule updates on non-finite gradients.
+- **AMP:** Optional `folo_core::autocast` + `GradScaler`, skipping optimizer/EMA/schedule updates on
+  non-finite gradients.
+- **Host waits:** The losses and the finite check of the gradients come back in
+  [one readback per optimizer step](#one-readback-per-optimizer-step), also with gradient accumulation.
 - **Truncated BPTT (`WorldTrainConfig::bptt_steps`):** Default `1` (single-step Markov). Setting
   `bptt_steps > 1` (e.g. `4`–`9`) configures `SequenceLoader` with `rollout_len = bptt_steps` and unrolls
   `FlowObjective::compute_loss_with_memory` sequentially across consecutive steps, threading autograd
@@ -1428,8 +1431,7 @@ action prefix once under shared noise, because a state then depends only on the 
 to it. Four actions over four steps take `4 + 16 + 64 + 256 = 340` branch steps, not `4 × 256 = 1024`.
 It drains the scores after each step of the tree. Independent noise, custom scorers and searches
 over one step or that fit in one batch still roll every sequence out in full and drain at chunk
-boundaries. The search copies a prefix's recurrent memory before it branches, so a model may reuse its
-memory output buffers. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
+boundaries. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
 either way, 1024 here.
 
 Each queued pair contains the symlog reward and two termination logits. With batch width
@@ -1439,6 +1441,10 @@ Only active lanes are transferred. The queue retains no frames, action histories
 The CPU decodes scores in transition order, keeping separate F64 probabilities for termination
 and survival. A bad prediction can be detected after later steps have run, but an error
 restores the previous rollout state and leaves the warm start unchanged.
+
+Every planner copies the recurrent memory of a state it returns to: the root, a prefix before it
+branches, a beam that waits for the next step and the state restored after an error. A custom model may
+therefore write its next memory into the same output buffer.
 
 Run `FOLO_GPU_BACKEND=vulkan cargo bench -p folo-world --bench planner` for decision latency,
 waits, submissions and replays. The counts cover all ten timed decisions. The standard

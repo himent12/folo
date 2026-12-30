@@ -5,7 +5,6 @@
 
 use std::ops::Range;
 
-use folo_core::{Tensor, no_grad};
 use folo_data::world::{Action, ActionSpace};
 
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
@@ -16,7 +15,7 @@ use super::cem::finalize_plan_result;
 use super::scoring::{
     BatchEvalOutput, BranchScorer, RolloutScores, TrajectoryAccumulator, evaluate_trajectories,
 };
-use super::{PlanResult, PlannerConfig, checked_pow_usize};
+use super::{PlanResult, PlannerConfig, checked_pow_usize, snapshot_state};
 
 /// Evaluate all `A^H` discrete action sequences in parallel GPU batches and return the exact
 /// highest-return trajectory (full `f64` ranking with deterministic lexicographic tie-breaking).
@@ -84,7 +83,7 @@ impl<W: WorldModel> PrefixTree<'_, W> {
         while depth < self.config.horizon {
             let children = returns.len() * self.num_actions;
             if children > batch {
-                let parents = self.snapshot()?;
+                let parents = snapshot_state(self.engine)?;
                 for start in (0..children).step_by(batch) {
                     self.engine.restore_state(parents.clone())?;
                     let range = start..(start + batch).min(children);
@@ -99,19 +98,6 @@ impl<W: WorldModel> PrefixTree<'_, W> {
         self.out.returns.extend(returns);
         self.out.survivals.extend(survivals);
         Ok(())
-    }
-
-    /// State to return to once other branches have run. Memory is the model's own output tensor, and a model may
-    /// write its next output into the same buffer, so keep a copy. The engine computes the rest itself.
-    fn snapshot(&self) -> Result<BatchedRolloutState> {
-        let mut state = self.engine.fork_state();
-        if let Some(memory) = &mut state.memory {
-            let _ng = no_grad();
-            let copy = Tensor::zeros_like(memory)?;
-            copy.copy_from(memory)?;
-            *memory = copy;
-        }
-        Ok(state)
     }
 
     /// Imagine the given children. Child `c` continues prefix `c / num_actions` with action `c % num_actions`.

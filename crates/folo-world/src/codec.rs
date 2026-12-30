@@ -135,6 +135,17 @@ pub(crate) fn tensor_to_cpu_f32(t: &Tensor) -> Result<Vec<f32>> {
     Ok(f32_t.to_vec::<f32>()?)
 }
 
+/// [`tensor_to_cpu_f32`] for tensors that share a device, with one wait for all of them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn tensors_to_cpu_f32(tensors: &[&Tensor]) -> Result<Vec<Vec<f32>>> {
+    let Some(ctx) = tensors.first().and_then(|t| folo_gpu::context_for(t.device())) else {
+        return tensors.iter().map(|t| tensor_to_cpu_f32(t)).collect();
+    };
+    let tensors = tensors.iter().map(|t| t.to_dtype(DType::F32)).collect::<folo_core::Result<Vec<_>>>()?;
+    let host = folo_gpu::download_many(&ctx, &tensors.iter().collect::<Vec<_>>())?;
+    host.iter().map(|t| Ok(t.to_vec::<f32>()?)).collect()
+}
+
 /// Move `m` to `(dtype, device)` when any tensor differs from the target dtype or device.
 pub(crate) fn move_module_to(m: &mut dyn Module, dt: DType, dev: Device) -> Result<()> {
     let tensors = m.named_tensors();
@@ -225,29 +236,64 @@ pub(crate) fn checked_latent_frame_elems(c: usize, h: usize, w: usize, op: &str)
     checked_dims_prod(&[c, h, w], op, "latent frame size")
 }
 
-/// Download optional scalar tensors in a single packed GPU->CPU transfer, returning `0.0` for `None`.
-pub(crate) fn download_packed_scalars<const N: usize>(slots: [Option<&Tensor>; N]) -> Result<[f32; N]> {
-    let mut out = [0.0f32; N];
-    let mut indices = [None; N];
-    let vals = folo_core::with_autocast(false, || -> Result<Vec<f32>> {
-        let mut parts = Vec::with_capacity(N);
-        for (slot_i, opt) in slots.into_iter().enumerate() {
-            if let Some(t) = opt {
-                indices[slot_i] = Some(parts.len());
-                parts.push(t.detach().reshape([1])?);
-            }
-        }
+/// Up to `N` scalar tensors read back together. CPU scalars are read immediately. Device scalars stay
+/// packed in one device tensor until [`Self::finish`], so more work can be queued before waiting.
+#[derive(Debug, Clone)]
+pub(crate) enum PackedScalars<const N: usize> {
+    /// Values already on the host.
+    Host([f32; N]),
+    /// The present scalars in slot order, and which slots they fill.
+    Device { packed: Tensor, present: [bool; N] },
+}
+
+impl<const N: usize> PackedScalars<N> {
+    /// Detach and pack `slots`. A missing scalar reads back as `0.0`.
+    pub(crate) fn new(slots: [Option<&Tensor>; N]) -> Result<Self> {
+        let parts =
+            slots.iter().flatten().map(|t| Ok(t.detach().reshape([1])?)).collect::<Result<Vec<Tensor>>>()?;
         if parts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Self::Host([0.0; N]));
         }
-        Ok(Tensor::cat(&parts, 0)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
-    })?;
-    for (slot_i, idx) in indices.into_iter().enumerate() {
-        if let Some(i) = idx {
-            out[slot_i] = vals[i];
+        let packed = folo_core::with_autocast(false, || Tensor::cat(&parts, 0))?;
+        let on_host = packed.device().is_cpu();
+        let pending = Self::Device { packed, present: slots.map(|t| t.is_some()) };
+        if on_host { Ok(Self::Host(pending.finish()?)) } else { Ok(pending) }
+    }
+
+    /// The values, when they are already on the host.
+    pub(crate) fn host(&self) -> Option<&[f32; N]> {
+        match self {
+            Self::Host(values) => Some(values),
+            Self::Device { .. } => None,
         }
     }
-    Ok(out)
+
+    /// The packed device tensor that still has to be read back.
+    pub(crate) fn device_tensor(&self) -> Option<&Tensor> {
+        match self {
+            Self::Host(_) => None,
+            Self::Device { packed, .. } => Some(packed),
+        }
+    }
+
+    /// Spread the contents of [`Self::device_tensor`] over the slots.
+    pub(crate) fn unpack(&self, packed: &[f32]) -> [f32; N] {
+        match self {
+            Self::Host(values) => *values,
+            Self::Device { present, .. } => {
+                let mut rest = packed.iter();
+                present.map(|p| if p { *rest.next().expect("one value per present scalar") } else { 0.0 })
+            }
+        }
+    }
+
+    /// Wait for the values.
+    pub(crate) fn finish(self) -> Result<[f32; N]> {
+        match &self {
+            Self::Host(values) => Ok(*values),
+            Self::Device { packed, .. } => Ok(self.unpack(&packed.to_device(Device::Cpu)?.to_vec::<f32>()?)),
+        }
+    }
 }
 
 /// Check both element-count overflow and the byte limit of a contiguous f32 vector.
@@ -274,17 +320,76 @@ pub(crate) fn unpack_dataset_rgb_chunk(
     let elements = frame_capacity(range.len(), rgb_elems, format_args!("{op}: RGB chunk size"))?;
     let mut rgb_buf = vec![0.0f32; elements];
     let mut flip_buf = if include_flipped { vec![0.0f32; elements] } else { Vec::new() };
-    for (bi, fi) in range.enumerate() {
-        let dst = &mut rgb_buf[bi * rgb_elems..(bi + 1) * rgb_elems];
+    let mut flipped = flip_buf.chunks_exact_mut(rgb_elems);
+    let jobs = range.zip(rgb_buf.chunks_exact_mut(rgb_elems)).map(|(fi, dst)| (fi, dst, flipped.next()));
+    decode_in_parallel(jobs.collect(), |(fi, dst, flipped)| {
         with_dataset_rgb24(ds, ep, fi, target_size, op, |rgb| {
             unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, false, dst);
-            if include_flipped {
-                let dst_f = &mut flip_buf[bi * rgb_elems..(bi + 1) * rgb_elems];
-                unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, true, dst_f);
+            if let Some(flipped) = flipped {
+                unpack_rgb24_to_chw_01(rgb, w as usize, h as usize, true, flipped);
             }
-        })?;
-    }
+        })
+    })?;
     Ok((rgb_buf, flip_buf))
+}
+
+/// Run one decoding job per frame on the CPU pool. Returns the error of the first failing frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_in_parallel<J: Send>(
+    jobs: Vec<J>,
+    decode: impl Fn(J) -> Result<()> + Sync,
+) -> Result<()> {
+    use rayon::prelude::*;
+
+    if jobs.len() < 2 {
+        return jobs.into_iter().try_for_each(decode);
+    }
+    let done: Vec<Result<()>> =
+        folo_core::cpu::in_pool(|| jobs.into_par_iter().with_max_len(1).map(&decode).collect());
+    done.into_iter().collect()
+}
+
+/// Reads tensors back in order as `f32`, each with a tag, while the GPU already computes the next ones.
+/// Only a few are in flight, which bounds the memory of the queued work. CPU tensors pass straight through.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ReadbackQueue<T, F: FnMut(T, Vec<f32>) -> Result<()>> {
+    pending: std::collections::VecDeque<(T, folo_gpu::DeferredDownload)>,
+    sink: F,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T, F: FnMut(T, Vec<f32>) -> Result<()>> ReadbackQueue<T, F> {
+    const MAX_IN_FLIGHT: usize = 3;
+
+    /// `sink` receives every tag with its values, in the order they were pushed.
+    pub(crate) fn new(sink: F) -> Self {
+        Self { pending: Default::default(), sink }
+    }
+
+    pub(crate) fn push(&mut self, tag: T, t: &Tensor) -> Result<()> {
+        let Some(ctx) = folo_gpu::context_for(t.device()) else {
+            return (self.sink)(tag, tensor_to_cpu_f32(t)?);
+        };
+        if self.pending.len() == Self::MAX_IN_FLIGHT {
+            self.receive()?;
+        }
+        let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
+        self.pending.push_back((tag, folo_gpu::download_deferred(&ctx, &t)?));
+        Ok(())
+    }
+
+    /// Deliver everything still in flight.
+    pub(crate) fn finish(mut self) -> Result<()> {
+        while !self.pending.is_empty() {
+            self.receive()?;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<()> {
+        let (tag, download) = self.pending.pop_front().expect("a pending download");
+        (self.sink)(tag, download.finish()?.to_vec::<f32>()?)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -521,4 +626,58 @@ fn neg_one_to_u8(v: f32) -> u8 {
         return 0;
     }
     ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_queue_delivers_every_tensor_in_order_and_stops_at_a_sink_error() {
+        let gpu = folo_gpu::GpuContext::shared()
+            .ok()
+            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+            .and_then(|_| folo_gpu::init().ok());
+        for dev in std::iter::once(Device::Cpu).chain(gpu) {
+            let tensor = |i: usize| {
+                let t = Tensor::full([i + 1], i as f32).to_device(dev).unwrap();
+                if i % 2 == 0 { t } else { t.to_dtype(DType::F16).unwrap() }
+            };
+            let mut got = Vec::new();
+            let mut queue = ReadbackQueue::new(|tag: usize, values: Vec<f32>| {
+                got.push((tag, values));
+                Ok(())
+            });
+            (0..8).for_each(|i| queue.push(i, &tensor(i)).unwrap());
+            queue.finish().unwrap();
+            assert_eq!(got, (0..8).map(|i| (i, vec![i as f32; i + 1])).collect::<Vec<_>>(), "{dev:?}");
+
+            let mut queue = ReadbackQueue::new(|tag: usize, _: Vec<f32>| {
+                invalid_if!(tag == 1, "bad tensor");
+                Ok(())
+            });
+            let pushed: Result<()> = (0..3).try_for_each(|i| queue.push(i, &tensor(i)));
+            assert!(pushed.and_then(|()| queue.finish()).is_err(), "{dev:?}");
+        }
+    }
+
+    #[test]
+    fn parallel_decoding_fills_every_frame_and_reports_the_first_failure() {
+        let mut out = vec![0usize; 64];
+        decode_in_parallel(out.iter_mut().enumerate().collect(), |(i, slot)| {
+            *slot = i + 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(out.iter().enumerate().all(|(i, &v)| v == i + 1));
+        for _ in 0..8 {
+            let err = decode_in_parallel((0..64).collect(), |i: usize| {
+                invalid_if!(i % 20 == 7, "frame {i}");
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("frame 7"), "{err}");
+        }
+        decode_in_parallel(Vec::<usize>::new(), |_| unreachable!()).unwrap();
+    }
 }

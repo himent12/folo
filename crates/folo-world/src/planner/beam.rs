@@ -16,7 +16,7 @@ use crate::rollout::RolloutState;
 
 use super::cem::finalize_plan_result;
 use super::scoring::{BranchScorer, RolloutScores, TrajectoryAccumulator, pad_actions_to_batch};
-use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32};
+use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32, own_memory};
 
 /// Persisted warm-start nominal action sequence for continuous beam search.
 #[doc(hidden)]
@@ -348,9 +348,14 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                         survs[slot],
                         &beam.actions,
                         act,
-                        || {
+                        || -> Result<RolloutState> {
                             if need_child_states {
-                                engine.state().branch_state(slot)
+                                let mut child = engine.state().branch_state(slot)?;
+                                // A slice of several lanes is already a copy.
+                                if batch_size == 1 {
+                                    own_memory(&mut child.memory)?;
+                                }
+                                Ok(child)
                             } else {
                                 Ok(beam.extra.clone())
                             }
