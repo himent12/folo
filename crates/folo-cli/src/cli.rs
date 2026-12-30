@@ -223,7 +223,7 @@ define_args! {
         @arg(batch: BatchArg, [long, value_name = "N|auto", default_value_t = BatchArg::Fixed(16)], "Batch size [1..=1024], or `auto` to probe GPU VRAM and pick the largest safe batch with gradient\naccumulation."),
         @arg(auto_batch_target: Option<f64>, [long, value_name = "FRACTION", conflicts_with = "cloud"], "With `--batch auto`: target GPU VRAM utilization fraction [0.25..=0.95] [default: 0.80]."),
         @def(imgsz: u32 = 640, "Square input size in pixels [64..=4096, multiple of 32]."),
-        @arg(device: String, [long, default_value = "auto", conflicts_with = "cloud"], "Device: auto, cpu or gpu:<n>."),
+        @arg(device: String, [long, default_value = "auto", conflicts_with = "cloud"], "Device: auto, cpu, gpu:<n>, comma-separated local GPUs (`gpu:0,1`, `gpu:0,1,2,3`), or `gpu:all` to train across all top-tier local hardware GPUs."),
         @arg(workers: Option<usize>, [long, conflicts_with = "cloud"], "Data loader worker threads [default: min(cores, 16)]."),
         @arg(cache: CacheArg, [long, value_enum, default_value_t = CacheArg::None, conflicts_with = "cloud"], "Keep the training images between epochs: `ram` decodes each once and keeps it resized in memory (faster\nepochs for large JPEGs; refused up front when it does not fit). The batches are the same either way."),
         @enum_def(optimizer: OptimizerArg = OptimizerArg::Auto, "Optimizer."),

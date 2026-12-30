@@ -95,7 +95,10 @@ enum CacheResize {
 }
 
 /// Images decoded once (optionally resized to `imgsz`), by dataset index.
-pub(crate) struct RamCache {
+///
+/// Safe to share across multiple [`crate::DataLoader`] instances (for example, ranks of an
+/// in-process multi-GPU swarm) via `Arc<RamCache>` so the dataset is reserved and cached once.
+pub struct RamCache {
     resize: CacheResize,
     slots: Vec<OnceLock<Entry>>,
     _reserved: Reservation,
@@ -384,9 +387,37 @@ impl RamCache {
         Ok(RamCache { resize, slots: (0..ds.len()).map(|_| OnceLock::new()).collect(), _reserved: reserved })
     }
 
+    /// Creates a shared cache matching a square [`crate::DataLoader`] configured with `imgsz` and `multi_scale`.
+    pub fn for_square_loader(ds: &dyn Dataset, imgsz: u32, multi_scale: f32) -> Result<Arc<Self>> {
+        if multi_scale > 0.0 {
+            let max_w = crate::loader::multi_scale_bounds(imgsz, multi_scale).1.max(imgsz);
+            Self::new_raw(ds, max_w).map(Arc::new)
+        } else {
+            Self::new(ds, imgsz).map(Arc::new)
+        }
+    }
+
+    /// Number of dataset slots tracked by this cache.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether this cache tracks zero images.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub(crate) fn matches_square(&self, imgsz: u32, multi_scale: f32) -> bool {
+        if multi_scale > 0.0 {
+            matches!(self.resize, CacheResize::None)
+        } else {
+            matches!(self.resize, CacheResize::LongSide(sz) if sz == imgsz)
+        }
+    }
+
     /// Sample `i` resized, and its decoded size, shared from the cache (loaded with `load` and kept on first
     /// access). Callers must treat the returned entry as read-only and never recycle its pixel buffer.
-    pub fn get(&self, i: usize, load: impl FnOnce() -> Result<Sample>) -> Result<Entry> {
+    pub(crate) fn get(&self, i: usize, load: impl FnOnce() -> Result<Sample>) -> Result<Entry> {
         let slot = &self.slots[i];
         if let Some(e) = slot.get() {
             return Ok(e.clone());

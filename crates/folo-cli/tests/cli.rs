@@ -30,9 +30,102 @@ fn describe_json_is_one_object() {
     assert_eq!(vh, vj);
     let model = described_arg(&vj, "model");
     assert_match(model, json!({"aliases": ["--arch"], "conflicts_with": ["--weights"]}));
+    let device_help = vs(&described_arg(&vj, "device")["help"]);
+    assert_contains_all(device_help, &["gpu:0,1", "gpu:all"]);
     let grp =
         json!([{"name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"]}]);
     assert_eq!(vj["groups"], grp);
+}
+
+#[test]
+fn train_multi_gpu_device_validation_and_missing_gpus() {
+    let t = Cli::new("train-multi-gpu-device").env("FOLO_GPU_BACKEND", "webgpu");
+    let (code, _, stderr) = t.run("dataset synth @synth --images 6 --imgsz 64 --classes circle,square");
+    assert_eq!(code, 0, "{stderr}");
+
+    // Syntax / duplicate / mixed device errors exit 2 (`invalid_config`).
+    for bad in ["gpu:0,0", "cpu,gpu:0", "gpu:0,", "gpu:all,0"] {
+        t.err_msg(2, "invalid_config", bad, &format!("train --data @synth --device {bad} --epochs 1"));
+    }
+    // Missing hardware GPUs with `gpu:all` or `gpu:0,1` exit 3 (`device_not_found`).
+    for missing in ["gpu:all", "gpu:0,1"] {
+        t.err_msg(
+            3,
+            "device_not_found",
+            "gpu:0",
+            &format!("train --data @synth --device {missing} --epochs 1"),
+        );
+    }
+
+    // CLI resumes a library-saved 2-worker CPU swarm checkpoint (`device = "cpu"`, `swarm_size = 2`).
+    let synth_dir = t.join("synth");
+    let loaded = folo_data::open(&synth_dir).unwrap();
+    let train_data = folo_vision::TrainData {
+        train: std::sync::Arc::new(loaded.split(folo_data::Split::Train).clone()),
+        val: std::sync::Arc::new(loaded.split(folo_data::Split::Val).clone()),
+        classes: loaded.classes.clone(),
+    };
+    let cfg = folo_vision::TrainConfig {
+        arch: "folo-n".into(),
+        dataset: folo_api::json::path(&synth_dir),
+        imgsz: 64,
+        batch: 2,
+        nbs: 2,
+        epochs: 2,
+        workers: 0,
+        device: "cpu".into(),
+        augment: folo_data::AugmentConfig::none(),
+        ..folo_vision::TrainConfig::default()
+    };
+    struct StopAfter(u32);
+    impl folo_vision::train::EpochHook for StopAfter {
+        fn pauses(&mut self, epoch: u32) -> bool {
+            epoch == self.0
+        }
+        fn pause(&mut self, _: u32, stop: &std::sync::atomic::AtomicBool) {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let swarm_run_dir = t.join("cpu-swarm-run");
+    let part = folo_vision::train_local_swarm(
+        cfg,
+        vec![folo_core::Device::Cpu, folo_core::Device::Cpu],
+        train_data,
+        folo_vision::TrainOptions {
+            run_dir: Some(swarm_run_dir.clone()),
+            after_epoch: Some(Box::new(StopAfter(1))),
+            ..folo_vision::TrainOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((part.status, part.epochs_completed), (folo_api::RunStatus::Stopped, 1));
+    let saved = std::fs::read(swarm_run_dir.join("weights/last.folo")).unwrap();
+    let copy = |name: &str, bytes: &[u8]| {
+        let weights = t.join(name).join("weights");
+        std::fs::create_dir_all(&weights).unwrap();
+        std::fs::write(weights.join("last.folo"), bytes).unwrap();
+    };
+    copy("auto-swarm-run", &saved);
+    // `--device auto` without a GPU also continues all workers on the CPU, and says so.
+    for (args, note) in [("@cpu-swarm-run", false), ("@auto-swarm-run", true)] {
+        let device = if note { " --device auto" } else { "" };
+        let (code, lines, stderr) = t.run(&format!("train --resume {args}/weights/last.folo{device}"));
+        assert_eq!(code, 0, "{stderr}");
+        let done = lines.iter().rfind(|v| v["event"] == "done").expect("done record");
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["epochs_completed"], 2);
+        assert_eq!(stderr.contains("with 2 workers on the CPU"), note, "{stderr}");
+    }
+
+    // A corrupt worker count is refused before anything is sized by it.
+    let mut corrupt = saved;
+    let key = b"swarm_size";
+    let at = corrupt.windows(key.len()).position(|w| w == key).expect("swarm_size in the checkpoint");
+    let digit = at + corrupt[at..].iter().position(|b| *b == b'2').unwrap();
+    assert!(digit - at < key.len() + 5);
+    corrupt[digit] = b'9';
+    copy("corrupt-swarm-run", &corrupt);
+    t.err_msg(1, "invalid_weights", "swarm_size is 9", "train --resume @corrupt-swarm-run/weights/last.folo");
 }
 
 #[test]

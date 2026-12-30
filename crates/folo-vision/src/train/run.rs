@@ -6,7 +6,7 @@ use folo_api::{LogLevel, RunEvent, RunStatus};
 use folo_nn::Module;
 use folo_nn::io::BestState;
 
-use super::device::{device_loss_message, device_lost, failure_report};
+use super::device::{device_loss_message, device_lost, failure_report, resume_advice};
 use super::epoch::Clock;
 use super::{OptimizerChoice, TrainSummary, Trainer};
 use crate::error::{Error, Result};
@@ -42,16 +42,29 @@ impl Trainer {
 
     /// Run to the end (all epochs, early stopping, or the stop flag).
     pub fn run(&mut self) -> Result<TrainSummary> {
+        self.check_at_boundary()?;
+        let r = self.run_unreported();
+        self.report_end(r)
+    }
+
+    /// Refuses to continue a trainer that stopped inside an epoch.
+    pub(super) fn check_at_boundary(&self) -> Result<()> {
         config_error_if!(
             !self.at_boundary,
             "this run stopped inside epoch {}; continue it with Trainer::resume from its last checkpoint",
             self.epoch + 1
         );
+        Ok(())
+    }
+
+    /// [`Self::run`] with the raw error and no final status event: a local swarm picks the root cause
+    /// among its ranks first, then reports it once through rank 0's [`Self::report_end`].
+    pub(super) fn run_unreported(&mut self) -> Result<TrainSummary> {
         self.emitter.status(RunStatus::Running, None);
         let r = self.run_inner();
         let written = self.settle_write();
         self.prefetched = None;
-        self.report_end(r.and_then(|s| written.map(|()| s)))
+        r.and_then(|s| written.map(|()| s))
     }
 
     pub(super) fn report_end(&mut self, r: Result<TrainSummary>) -> Result<TrainSummary> {
@@ -62,16 +75,15 @@ impl Trainer {
             }
             Err(e) => {
                 let lost = device_lost(&e);
-                let e = if lost {
-                    Error::Failed(device_loss_message(
-                        &e,
-                        self.last_saved.as_ref().map(|(p, n)| (p.as_path(), *n)),
-                    ))
-                } else {
-                    e
-                };
+                let last = self.last_saved.as_ref().map(|(p, n)| (p.as_path(), *n));
+                // Running out of memory keeps its own error and code, so its resume command is a log line.
+                let oom_resume = last.filter(|_| e.is_gpu_out_of_memory()).map(|l| resume_advice(Some(l)));
+                let e = if lost { Error::Failed(device_loss_message(&e, last)) } else { e };
                 let (line, message) = failure_report(&e, lost);
                 self.emitter.log(LogLevel::Error, line);
+                if let Some(advice) = oom_resume {
+                    self.log_info(advice);
+                }
                 self.emitter.failed(e.code(), message);
                 Err(e)
             }
@@ -152,6 +164,9 @@ impl Trainer {
             early_stopped = true;
         }
         while self.epoch < epochs && !early_stopped {
+            if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
+                return Err(err);
+            }
             if self.stopping() {
                 stopped = true;
                 break;
@@ -211,6 +226,9 @@ impl Trainer {
                     stopped = true;
                     break;
                 }
+            }
+            if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
+                return Err(err);
             }
             let val = self.validate_epoch()?;
             let metrics = val_metrics(&val.report);

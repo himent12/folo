@@ -126,7 +126,8 @@ pub struct TrainConfig {
     pub batch: usize,
     /// Square training and validation size: a multiple of 32, at least 64 (MODEL.md §8.1).
     pub imgsz: u32,
-    /// `auto`, `cpu` or `gpu:<n>` ([`resolve_device`]).
+    /// `auto`, `cpu`, `gpu:<n>`, or for a local swarm `gpu:0,1,...` / `gpu:all`
+    /// ([`resolve_devices`](super::resolve_devices)).
     pub device: String,
     /// Optimizer.
     pub optimizer: OptimizerChoice,

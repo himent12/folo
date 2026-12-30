@@ -389,6 +389,14 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   Use `output_size()` for the nominal size. Each side must be at least 8 pixels. The loader reports the
   longer side in `config().imgsz`. Unequal sides require `multi_scale = 0.0`. Equal sides use the same
   sampling and transforms as `DataLoader::new`.
+- `DataLoader::new_with_shared_ram(dataset, cfg, ignore_below, ram)` caches decoded images in an existing
+  `Arc<RamCache>` instead of reserving its own, for several loaders over one dataset in one process (the ranks of
+  a [local multi-GPU swarm](VISION.md#synchronous-local-sgd)). Create it once with
+  `RamCache::for_square_loader(dataset, imgsz, multi_scale)` and pass a clone of the `Arc` to each loader. The
+  memory is reserved once and given back when the last clone is dropped, and an image one loader decodes is a hit
+  for the others. The cache must match the dataset's length and the loader's `imgsz` (or a nonzero `multi_scale`),
+  else the constructor fails. Batches are the same as without it. `ignore_below` is the repeat-factor score threshold
+  of `new_with_rfs_ignore_below` (`0.0` counts every box).
 - `DataLoader::new_val_canvases(dataset, cfg, canvases)` takes one preferred
   `[width, height]` per dataset index. Each side must be at least 8 pixels and
   the area must fit `cfg.imgsz²`. Use unshuffled validation without augmentation,
@@ -477,7 +485,7 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   so co-mounted v1 controllers and mounted subtrees resolve). The reservation is process-wide and held until the
   loader is dropped, so two loaders created before either has filled are not both admitted against the same
   memory (a filled cache counts twice, in its reservation and in the memory it took: a further one is refused
-  rather than risked). An image that cannot be read is not cached (the loader substitutes as without a cache).
+  rather than risked). Loaders of one dataset share a single reservation through `DataLoader::new_with_shared_ram`. An image that cannot be read is not cached (the loader substitutes as without a cache).
 - Batches: `images` is `n * 3 * s * s` `f32` in `0..1` (`NCHW`, RGB), or, with `u8_images`, `images_u8` holds the same
   pixels as `u8` (`value / 255` is the float; a quarter of the bytes, for a GPU that converts them itself, as the
   trainer and validation do on a GPU) and `images` is empty. `shape = [n, 3, s, s]`, `targets` rows are

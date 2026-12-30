@@ -204,10 +204,7 @@ impl TrainConfig {
         if let Some(d) = &self.distill {
             d.validate().map_err(Error::Config)?;
         }
-        let device = resolve_device(&self.device)?;
-        if !self.device.trim().eq_ignore_ascii_case("auto") {
-            super::super::can_place(device)?;
-        }
+        super::super::resolve_devices(&self.device)?;
         Ok(())
     }
 }

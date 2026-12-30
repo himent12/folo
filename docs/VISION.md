@@ -22,7 +22,7 @@ metrics/{mod.rs, matching.rs, tests.rs}, eval/, cocoeval.rs  Evaluator (mAP, PR 
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (single & multi-teacher ensemble distillation),
                    gauge (Floor Conv+BN Gauge Normalization), bn_recal (EMA BatchNorm recalibration),
-                   swarm (synchronous local SGD), checkpoint, events, writer/
+                   swarm (synchronous local SGD), local_swarm (in-process multi-GPU LocalExchange & LocalSwarmTrainer), checkpoint, events, writer/
 val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
 predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), paired.rs (paired prediction)
 preset/            coco.rs (canonical 80-class COCO check), resolve.rs (centralized fast/balanced/accurate preset resolution), profile.rs (automatic device & model latency-budget profiler)
@@ -333,8 +333,24 @@ Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `Nm
 
 ### Synchronous local SGD
 
-`TrainOptions.swarm` supplies a zero-based rank, group size and an `Exchange` for
-[Colab swarm training](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm). The data loader partitions a
+`TrainOptions.swarm` supplies a zero-based rank, group size and an `Exchange` for both
+[Colab swarm training](CLOUD.md#train-one-detector-on-a-colab-gpu-swarm) and local multi-GPU training
+(`train/local_swarm/`). For local machines with multiple GPUs, `LocalExchange` implements `Exchange` in-process
+over `Mutex + Condvar` with zero networking, deterministic rank-ordered `f64` weighted reduction (matching the remote
+reducer bit-for-bit, rayon-parallelized above 32,768 elements), follower `GradScaler` collection, leader `Boundary`
+broadcast, per-rank phase/epoch tracking for deadlock-free cross-collective and epoch mismatch rejection, and a
+lock-free `Exchange::is_aborted` signal so healthy ranks bail out after their current batch when a peer fails
+mid-epoch. `LocalSwarmTrainer` (`train_local_swarm` / `resume_local_swarm`) spawns one thread per local device,
+partitions CPU `DataLoader` workers across ranks (restoring the full count on rank 0 for validation and checkpoints),
+shares one `folo_data::RamCache` across all ranks under `--cache ram`, coordinates shared per-GPU `auto_batch` probing
+across heterogeneous cards, wires rank-0 validation, checkpoints and `EventSink`, and joins every thread before
+returning. `parse_device_list` and `resolve_devices` (`train/device.rs`) parse `gpu:0,1,...` and `gpu:all`
+(deduplicating cross-backend views per physical card signature while preserving both identical multi-GPU cards and
+distinct cards on different backends, with the card `FOLO_GPU_ADAPTER` picks at `gpu:0`) and fall back to the
+zero-overhead single-device `Trainer` path (normalizing single-GPU `gpu:all` to its `gpu:<n>` ordinal in checkpoints)
+whenever only one GPU is selected. When a rank fails, rank 0 reports the end of the run after every rank has joined:
+the `failed` status keeps the failing rank's error code, and the resume command names the last checkpoint rank 0
+saved. The data loader partitions a
 shared permutation. Each rank runs ordinary local optimizer steps. The largest shard determines the common
 schedule, optimizer choice and EMA window. Intermediate synchronizations average the live parameters and
 BatchNorm buffers after every 128 accumulation windows shared by all ranks. An epoch ends with a mean

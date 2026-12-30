@@ -52,7 +52,7 @@ pub(super) struct Shared {
     canvases: Option<Canvases>,
     failures: Mutex<BTreeMap<usize, String>>,
     /// With [`CacheMode::Ram`].
-    ram: Option<RamCache>,
+    ram: Option<Arc<RamCache>>,
     /// Reusable batch pixel buffers shared across batches and epochs of this loader.
     batch_pool: Arc<BatchBufPool>,
     /// Persistent worker + collator thread pool reused across epochs (checked out by `EpochIter`).
@@ -166,7 +166,7 @@ impl DataLoader {
     /// Creates a loader. Fails on an empty dataset or invalid settings.
     pub fn new(ds: Arc<dyn Dataset>, cfg: LoaderConfig) -> Result<Self> {
         let imgsz = cfg.imgsz;
-        Self::new_inner(ds, cfg, [imgsz, imgsz], None, 0.0)
+        Self::new_inner(ds, cfg, [imgsz, imgsz], None, 0.0, None)
     }
 
     /// Like [`Self::new`], but exclude scores strictly below `ignore_below` from repeat-factor
@@ -181,7 +181,25 @@ impl DataLoader {
             bail_cfg!("RFS ignore threshold must be finite and in [0, 1), got {ignore_below}");
         }
         let imgsz = cfg.imgsz;
-        Self::new_inner(ds, cfg, [imgsz, imgsz], None, ignore_below)
+        Self::new_inner(ds, cfg, [imgsz, imgsz], None, ignore_below, None)
+    }
+
+    /// Like [`Self::new_with_rfs_ignore_below`], sharing an existing [`RamCache`] across loaders
+    /// (for example, ranks of a local multi-GPU swarm) without multiplying memory reservations.
+    pub fn new_with_shared_ram(
+        ds: Arc<dyn Dataset>,
+        cfg: LoaderConfig,
+        ignore_below: f32,
+        ram: Arc<RamCache>,
+    ) -> Result<Self> {
+        if !(0.0..1.0).contains(&ignore_below) {
+            bail_cfg!("RFS ignore threshold must be finite and in [0, 1), got {ignore_below}");
+        }
+        if ram.len() != ds.len() || !ram.matches_square(cfg.imgsz, cfg.multi_scale) {
+            bail_cfg!("shared RAM cache does not match dataset size or loader resolution");
+        }
+        let imgsz = cfg.imgsz;
+        Self::new_inner(ds, cfg, [imgsz, imgsz], None, ignore_below, Some(ram))
     }
 
     /// Letterbox validation samples to preferred `[width, height]` canvases in dataset order.
@@ -200,7 +218,14 @@ impl DataLoader {
                 "expected one canvas per image with sides of at least 8 and at most {side}×{side} pixels in total"
             );
         }
-        Self::new_inner(ds, cfg, [side, side], Some(Canvases::ByIndex(canvases.into_boxed_slice())), 0.0)
+        Self::new_inner(
+            ds,
+            cfg,
+            [side, side],
+            Some(Canvases::ByIndex(canvases.into_boxed_slice())),
+            0.0,
+            None,
+        )
     }
 
     /// Creates a deterministic loader producing fixed rectangular `[B, 3, height, width]` batches for
@@ -211,7 +236,7 @@ impl DataLoader {
     /// `cfg.imgsz` is normalised to `width.max(height)`.
     pub fn new_rect(ds: Arc<dyn Dataset>, mut cfg: LoaderConfig, size: [u32; 2]) -> Result<Self> {
         cfg.imgsz = size[0].max(size[1]);
-        Self::new_inner(ds, cfg, size, None, 0.0)
+        Self::new_inner(ds, cfg, size, None, 0.0, None)
     }
 
     fn new_inner(
@@ -220,6 +245,7 @@ impl DataLoader {
         output_size: [u32; 2],
         canvases: Option<Canvases>,
         rfs_ignore_below: f32,
+        shared_ram: Option<Arc<RamCache>>,
     ) -> Result<Self> {
         if cfg.batch_size == 0 {
             bail_cfg!("batch_size must be at least 1");
@@ -307,11 +333,14 @@ impl DataLoader {
             .saturating_mul(max_w as usize)
             .saturating_mul(max_h as usize)
             .saturating_mul(elem_bytes);
-        let ram = match cfg.cache {
-            CacheMode::Ram if cfg.multi_scale > 0.0 => Some(RamCache::new_raw(&*ds, max_w)?),
-            CacheMode::Ram if ow == oh => Some(RamCache::new(&*ds, cfg.imgsz)?),
-            CacheMode::Ram => Some(RamCache::new_rect(&*ds, output_size)?),
-            CacheMode::None => None,
+        let ram = match (shared_ram, cfg.cache) {
+            (Some(shared), _) => Some(shared),
+            (None, CacheMode::Ram) if cfg.multi_scale > 0.0 => {
+                Some(Arc::new(RamCache::new_raw(&*ds, max_w)?))
+            }
+            (None, CacheMode::Ram) if ow == oh => Some(Arc::new(RamCache::new(&*ds, cfg.imgsz)?)),
+            (None, CacheMode::Ram) => Some(Arc::new(RamCache::new_rect(&*ds, output_size)?)),
+            (None, CacheMode::None) => None,
         };
         Ok(DataLoader {
             shared: Arc::new(Shared {

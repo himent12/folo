@@ -15,6 +15,7 @@ mod epoch;
 mod events;
 pub(crate) mod feed;
 pub mod gauge;
+pub mod local_swarm;
 mod optim;
 mod run;
 mod setup;
@@ -37,9 +38,15 @@ pub use config::{
     OptimizerChoice, ResolvedOptim, TrainConfig, TrainRecipe, WsdTailKind, default_workers, f32_decimal,
     resolve_device,
 };
-pub use device::{amp_available, amp_not_supported, amp_support, can_place, place_model};
+pub use device::{
+    amp_available, amp_not_supported, amp_support, can_place, discover_all_hardware_adapters,
+    discover_hardware_adapters, format_device_list, is_all_gpus_spec, parse_device_list,
+    parse_device_list_for, place_model, resolve_devices, select_all_hardware_adapters,
+    select_hardware_adapters,
+};
 pub use events::{EventSink, channel_sink, event_record, rfc3339_now};
 pub use gauge::{GAUGE_TARGET_NORM, GaugeNormReport, apply_floor_gauge_norm};
+pub use local_swarm::{LocalExchange, LocalSwarmTrainer, resume_local_swarm, train_local_swarm};
 pub use run::{early_stopped_at, update_best};
 pub use setup::{resumed_close_mosaic, schedule_warnings};
 pub use teacher::{resolve_teacher, resolve_teachers};

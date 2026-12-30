@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use folo_api::json;
 use folo_data::{Dataset, Split};
-use folo_vision::{TrainData, TrainOptions, Trainer};
+use folo_vision::{LocalSwarmTrainer, TrainConfig, TrainData, TrainOptions, Trainer};
 
 use crate::bench::{io_err, rt_err};
 use crate::cli::TrainArgs;
@@ -46,6 +46,55 @@ pub(super) fn check_auto_batch_target(target: f64) -> Result<(), CliError> {
     Ok(())
 }
 
+pub(super) enum ActiveTrainer {
+    Single(Box<Trainer>),
+    Swarm(Box<LocalSwarmTrainer>),
+}
+
+impl ActiveTrainer {
+    fn batches_per_epoch(&self) -> usize {
+        match self {
+            Self::Single(t) => t.batches_per_epoch(),
+            Self::Swarm(s) => s.batches_per_epoch(),
+        }
+    }
+
+    fn config(&self) -> &TrainConfig {
+        match self {
+            Self::Single(t) => t.config(),
+            Self::Swarm(s) => s.config(),
+        }
+    }
+
+    fn auto_batch_plan(&self) -> Option<&folo_vision::AutoBatchPlan> {
+        match self {
+            Self::Single(t) => t.auto_batch_plan(),
+            Self::Swarm(s) => s.auto_batch_plan(),
+        }
+    }
+
+    fn accumulate(&self) -> usize {
+        match self {
+            Self::Single(t) => t.accumulate(),
+            Self::Swarm(s) => s.accumulate(),
+        }
+    }
+
+    fn resolved_train(&self) -> folo_api::ResolvedTrain {
+        match self {
+            Self::Single(t) => t.resolved_train(),
+            Self::Swarm(s) => s.resolved_train(),
+        }
+    }
+
+    fn run(&mut self) -> folo_vision::Result<folo_vision::train::TrainSummary> {
+        match self {
+            Self::Single(t) => t.run(),
+            Self::Swarm(s) => s.run(),
+        }
+    }
+}
+
 pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     usage_if!(
         args.hsv.len() != 3,
@@ -60,15 +109,20 @@ pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
     if args.amp || args.resume.as_deref().is_some_and(checkpoint_uses_amp) {
         folo_gpu::context::request_tensor_cores();
     }
-    crate::engine::init_device(&args.device);
+    let init_spec = if args.resume.is_some() && !args.explicit.iter().any(|f| f == "device") {
+        args.resume.as_deref().and_then(checkpoint_device).unwrap_or_else(|| args.device.clone())
+    } else {
+        args.device.clone()
+    };
+    let init_devices = crate::engine::init_train_device(&init_spec);
     let stop = Arc::new(AtomicBool::new(false));
     watch_interrupt(stop.clone(), "stopping after the current batch (interrupt again to abort)…");
     let nb = Arc::new(AtomicU64::new(0));
     let fresh = args.resume.is_none();
     // `claim` is held until this returns: `folo stop` asks this process only while it is.
     let (mut trainer, run_dir, claim) = match &args.resume {
-        Some(ckpt) => resume(&args, ckpt, out, stop.clone(), nb.clone())?,
-        None => start(&args, out, stop.clone(), nb.clone())?,
+        Some(ckpt) => resume(&args, ckpt, out, stop.clone(), nb.clone(), init_devices.as_deref())?,
+        None => start(&args, out, stop.clone(), nb.clone(), init_devices.as_deref())?,
     };
     watch_stop_file(&run_dir, stop);
     nb.store(trainer.batches_per_epoch() as u64, Ordering::Relaxed);
@@ -101,6 +155,14 @@ fn checkpoint_uses_amp(ckpt: &Path) -> bool {
         .ok()
         .and_then(|f| f.checkpoint().and_then(|c| c.train.get("amp")?.as_bool()))
         == Some(true)
+}
+
+/// Stored `folo.train.device` of `ckpt`, used to initialize multi-GPU backends when `--resume`
+/// omits `--device`.
+fn checkpoint_device(ckpt: &Path) -> Option<String> {
+    folo_nn::io::ModelFile::open(ckpt)
+        .ok()
+        .and_then(|f| f.checkpoint().and_then(|c| c.train.get("device")?.as_str().map(str::to_string)))
 }
 
 /// Removes the folder of a new run that failed before writing any checkpoint or step snapshot.
@@ -162,7 +224,8 @@ fn start(
     out: Out,
     stop: Arc<AtomicBool>,
     nb: Arc<AtomicU64>,
-) -> Result<(Trainer, PathBuf, RunClaim), CliError> {
+    init_devices: Option<&[folo_core::Device]>,
+) -> Result<(ActiveTrainer, PathBuf, RunClaim), CliError> {
     let explicit_name = args.name.as_deref().map(check_run_name).transpose()?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let (ds, ds_name) = open_dataset(data_arg, crate::dataset::format_of(args.format))?;
@@ -202,7 +265,14 @@ fn start(
             .hint("pass `--batch auto` alongside `--auto-batch-target`"));
         }
     }
+    if folo_vision::train::is_all_gpus_spec(&cfg.device)
+        && let Some(devs) = init_devices
+        && !devs.is_empty()
+    {
+        cfg.device = folo_vision::train::format_device_list(devs);
+    }
     cfg.validate().map_err(|e| engine_error("train", e))?;
+    let devices = folo_vision::train::resolve_devices(&cfg.device).map_err(|e| engine_error("train", e))?;
     let data = train_data(&ds)?;
     let (run_dir, claim) = reserve_dir(&args.project, &name).map_err(|e| {
         io_err(format!("cannot create a run folder under {}: {e}", json::path(&args.project)))
@@ -216,7 +286,12 @@ fn start(
         cache: args.cache.into(),
         ..TrainOptions::default()
     };
-    match Trainer::new(cfg, data, opts) {
+    let created = if devices.len() == 1 {
+        Trainer::new(cfg, data, opts).map(|t| ActiveTrainer::Single(Box::new(t)))
+    } else {
+        LocalSwarmTrainer::new(cfg, devices, data, opts).map(|s| ActiveTrainer::Swarm(Box::new(s)))
+    };
+    match created {
         Ok(t) => Ok((t, run_dir, claim)),
         Err(e) => {
             drop(claim);

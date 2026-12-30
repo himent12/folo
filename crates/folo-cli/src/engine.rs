@@ -90,15 +90,108 @@ pub fn engine_error(command: &str, e: folo_vision::Error) -> CliError {
     hint.map_or(err.clone(), |h| err.hint(h))
 }
 
-/// Registers the GPU backend when `--device` may use a GPU (`auto`, `gpu`, `gpu:<n>`).
+/// Registers the GPU backend(s) when `--device` may use one or more GPUs (`auto`, `gpu`, `gpu:<n>`,
+/// `gpu:0,1,...`, or `gpu:all`).
 pub fn init_device(device: &str) {
+    let _ = init_train_device(device);
+}
+
+/// Like [`init_device`], also returning the resolved hardware device list for `gpu:all` / `cuda:all`
+/// when all discovered GPUs registered cleanly so `folo train` can normalize `cfg.device` once
+/// without repeating `GpuContext::enumerate` probes.
+///
+/// Every spec numbers the cards alike, as `folo serve` and `folo-ffi` do:
+/// - `gpu:0` (also `auto`, `gpu` and `cuda`) is the adapter [`folo_gpu::init`] opens: the one
+///   `FOLO_GPU_ADAPTER` picks, else the best one. Alone it needs no adapter enumeration here.
+/// - `gpu:<n>` from 1 on indexes [`folo_vision::train::discover_hardware_adapters`], whose ordinal 0
+///   is that same adapter.
+/// - `gpu:all` / `cuda:all` registers the top-tier hardware adapters of that list under their ordinals,
+///   by adapter index, so a software adapter in `FOLO_GPU_ADAPTER` cannot replace one.
+pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> {
     let d = device.trim().to_ascii_lowercase();
-    let explicit = d.starts_with("gpu") || d.starts_with("cuda");
-    if (explicit || d == "auto" || d.is_empty())
+    if d == "cpu" {
+        return None;
+    }
+    if d == "auto" || d.is_empty() || matches!(d.as_str(), "gpu" | "cuda") {
+        let explicit = d.starts_with("gpu") || d.starts_with("cuda");
+        if let Err(e) = folo_gpu::init()
+            && explicit
+        {
+            eprintln!("warning: no usable GPU: {e}");
+        }
+        return None;
+    }
+    if folo_vision::train::is_all_gpus_spec(&d) {
+        let adapters = folo_vision::train::discover_all_hardware_adapters();
+        if adapters.is_empty() {
+            eprintln!("warning: no usable GPU found for `{device}`");
+            return None;
+        }
+        let max = folo_api::MAX_SWARM_SIZE as usize;
+        if adapters.len() > max {
+            return None;
+        }
+        let mut registered = Vec::with_capacity(adapters.len());
+        for (ordinal, summary) in &adapters {
+            if register_gpu_ordinal(*ordinal, summary) {
+                registered.push(folo_core::Device::Gpu(*ordinal));
+            }
+        }
+        return (registered.len() == adapters.len()).then_some(registered);
+    }
+    let Ok(devices) = folo_vision::train::parse_device_list(&d) else {
+        return None;
+    };
+    let ordinals: Vec<usize> = devices
+        .into_iter()
+        .filter_map(|dev| match dev {
+            folo_core::Device::Gpu(i) => Some(i),
+            folo_core::Device::Cpu => None,
+        })
+        .collect();
+    if ordinals.is_empty() {
+        return None;
+    }
+    if ordinals.contains(&0)
         && let Err(e) = folo_gpu::init()
-        && explicit
     {
         eprintln!("warning: no usable GPU: {e}");
+    }
+    if ordinals == [0] {
+        return None;
+    }
+    let adapters = folo_vision::train::discover_hardware_adapters();
+    if adapters.is_empty() {
+        eprintln!("warning: no usable GPU found for `{device}`");
+        return None;
+    }
+    for ordinal in ordinals.into_iter().filter(|&o| o != 0) {
+        if let Some(summary) = adapters.get(ordinal) {
+            let _ = register_gpu_ordinal(ordinal, summary);
+        }
+    }
+    None
+}
+
+fn register_gpu_ordinal(ordinal: usize, summary: &folo_gpu::AdapterSummary) -> bool {
+    let dev = folo_core::Device::Gpu(ordinal);
+    if folo_core::backend::backend(dev).is_ok() {
+        return true;
+    }
+    let opts =
+        folo_gpu::GpuOptions { adapter: Some(summary.index.to_string()), ..folo_gpu::GpuOptions::from_env() };
+    match folo_gpu::GpuContext::with_options(&opts) {
+        Ok(ctx) => match folo_gpu::register(ctx, dev) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("warning: failed to register {dev} ({}): {e}", summary.name);
+                false
+            }
+        },
+        Err(e) => {
+            eprintln!("warning: failed to initialize {dev} ({}): {e}", summary.name);
+            false
+        }
     }
 }
 

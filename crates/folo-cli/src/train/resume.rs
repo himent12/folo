@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use folo_api::json;
 use folo_vision::train::ResumeOverrides;
-use folo_vision::{TrainConfig, TrainOptions, Trainer};
+use folo_vision::{LocalSwarmTrainer, TrainConfig, TrainOptions, Trainer};
 use serde_json::{Value, json};
 
 use crate::bench::{io_err, not_found_err, rt_err, usage_err};
@@ -17,7 +17,8 @@ use crate::output::{CliError, Out};
 use super::progress::progress_sink;
 use super::stop::RunClaim;
 use super::{
-    apply_distill_cli_flags, check_auto_batch_target, finalize_distill_after_sets, invalid_config, train_data,
+    ActiveTrainer, apply_distill_cli_flags, check_auto_batch_target, finalize_distill_after_sets,
+    invalid_config, train_data,
 };
 
 pub(super) fn resume(
@@ -26,7 +27,8 @@ pub(super) fn resume(
     out: Out,
     stop: Arc<AtomicBool>,
     nb: Arc<AtomicU64>,
-) -> Result<(Trainer, PathBuf, RunClaim), CliError> {
+    init_devices: Option<&[folo_core::Device]>,
+) -> Result<(ActiveTrainer, PathBuf, RunClaim), CliError> {
     if !ckpt.is_file() {
         return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(ckpt))));
     }
@@ -68,6 +70,41 @@ pub(super) fn resume(
     }
     check_resume_flags(args, &stored)?;
     let distill = resume_distill(args, &stored)?;
+    let saved_swarm_size = c.train.get("swarm_size").and_then(|v| v.as_u64()).unwrap_or(1);
+    if saved_swarm_size > u64::from(folo_api::MAX_SWARM_SIZE) {
+        return Err(rt_err(
+            "invalid_weights",
+            format!(
+                "folo.train.swarm_size is {saved_swarm_size}, more than the {} workers a swarm can have",
+                folo_api::MAX_SWARM_SIZE
+            ),
+        ));
+    }
+    let device_explicit = args.explicit.iter().any(|f| f == "device");
+    let device_spec = if device_explicit { args.device.as_str() } else { stored.device.as_str() };
+    let normalized_all = if folo_vision::train::is_all_gpus_spec(device_spec)
+        && let Some(devs) = init_devices
+        && !devs.is_empty()
+    {
+        Some(devs.to_vec())
+    } else {
+        None
+    };
+    let mut devices = match &normalized_all {
+        Some(devs) => devs.clone(),
+        None => folo_vision::train::resolve_devices(device_spec).map_err(|e| engine_error("train", e))?,
+    };
+    // Library-saved CPU swarm checkpoints store `device = "cpu"` alongside `swarm_size > 1`.
+    // Expand `[Device::Cpu]` to `saved_swarm_size` workers so `folo train --resume` continues them.
+    if saved_swarm_size > 1 && devices == [folo_core::Device::Cpu] {
+        if !device_spec.trim().eq_ignore_ascii_case("cpu") {
+            out.human(format!(
+                "no GPU for --device {device_spec}: resuming this {saved_swarm_size}-worker swarm with \
+                 {saved_swarm_size} workers on the CPU"
+            ));
+        }
+        devices = vec![folo_core::Device::Cpu; saved_swarm_size as usize];
+    }
     let run_dir = ckpt
         .parent()
         .filter(|p| p.file_name().is_some_and(|n| n == "weights"))
@@ -113,13 +150,26 @@ pub(super) fn resume(
         cache: args.cache.into(),
         ..TrainOptions::default()
     };
+    let device_override = match &normalized_all {
+        Some(devs) => Some(folo_vision::train::format_device_list(devs)),
+        None => device_explicit.then(|| args.device.clone()),
+    };
     let overrides = ResumeOverrides {
         workers: args.workers,
-        device: args.explicit.iter().any(|f| f == "device").then(|| args.device.clone()),
+        device: device_override,
         data_format: Some(format),
         distill,
     };
-    Ok((Trainer::resume(ckpt, data, opts, overrides).map_err(|e| engine_error("train", e))?, run_dir, claim))
+    let trainer = if devices.len() == 1 {
+        Trainer::resume(ckpt, data, opts, overrides)
+            .map(|t| ActiveTrainer::Single(Box::new(t)))
+            .map_err(|e| engine_error("train", e))?
+    } else {
+        LocalSwarmTrainer::resume(ckpt, devices, data, opts, overrides)
+            .map(|s| ActiveTrainer::Swarm(Box::new(s)))
+            .map_err(|e| engine_error("train", e))?
+    };
+    Ok((trainer, run_dir, claim))
 }
 
 /// Computes the resume distillation override (`None` when neither `--teacher`, `--vfm-dir`, nor `--set` is passed).
