@@ -420,38 +420,27 @@ fn drop_loader_before_live_epoch_iter_never_self_joins() {
 
 #[test]
 fn unexpected_worker_unwind_shuts_down_gate_without_deadlock() {
-    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
-
-    // Guard the test-only fault-injection atomic in case tests run in parallel.
-    static INJECT_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = INJECT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            workers::INJECT_WORKER_PANIC_POS.store(usize::MAX, Ordering::Release);
-        }
-    }
-    let _reset = Reset;
 
     // `total = 64 > window = 2 * (1 + 1) + 4 = 8`, so healthy peer workers park on `gate.wait_cv`
     // while worker 0 unwinds after claiming `pos = 0` (before sending on `tx`).
     let ds = tiny_ds(64);
-    let loader = DataLoader::new(
-        ds,
-        LoaderConfig {
-            batch_size: 2,
-            imgsz: 32,
-            workers: 4,
-            prefetch_batches: 1,
-            shuffle: false,
-            augment: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let cfg = LoaderConfig {
+        batch_size: 2,
+        imgsz: 32,
+        workers: 4,
+        prefetch_batches: 1,
+        shuffle: false,
+        augment: None,
+        ..Default::default()
+    };
+    let loader = DataLoader::new(ds.clone(), cfg.clone()).unwrap();
+    let sibling = DataLoader::new(ds, cfg).unwrap();
     let t0 = Instant::now();
-    workers::INJECT_WORKER_PANIC_POS.store(0, Ordering::Release);
+    loader.inject_worker_panic_at(0);
+    // An unrelated loader must neither observe nor consume `loader`'s injected panic.
+    let sibling_batches: Vec<Batch> = sibling.epoch(0).map(Result::unwrap).collect();
+    assert_eq!(sibling_batches.len(), 32);
     let mut it = loader.epoch(0);
     let first = it.next().expect("iterator must yield an error instead of truncating silently");
     assert!(first.is_err(), "expected pipeline error after injected worker unwind, got Ok");

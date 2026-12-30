@@ -14,15 +14,12 @@ use crate::error::Result;
 use crate::par;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 type SampleItem = (usize, Result<DoneSample>);
 type CollatorIo = (Receiver<SampleItem>, Sender<Result<Batch>>);
-
-#[cfg(test)]
-pub(super) static INJECT_WORKER_PANIC_POS: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 struct EpochJob {
     shared: Arc<Shared>,
@@ -159,8 +156,10 @@ impl WorkerPool {
                                 };
                                 while let Some((pos, slot)) = job.gate.claim() {
                                     #[cfg(test)]
-                                    if pos == INJECT_WORKER_PANIC_POS.load(Ordering::Acquire)
-                                        && INJECT_WORKER_PANIC_POS
+                                    if pos == job.shared.inject_worker_panic_pos.load(Ordering::Acquire)
+                                        && job
+                                            .shared
+                                            .inject_worker_panic_pos
                                             .compare_exchange(
                                                 pos,
                                                 usize::MAX,

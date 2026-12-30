@@ -37,6 +37,8 @@ use crossbeam_channel::{Receiver, Sender};
 use pool::{BatchAlloc, BatchBufPool, Slot};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -59,6 +61,9 @@ pub(super) struct Shared {
     vfm_slots: Option<Box<[Option<VfmLoc>]>>,
     /// Precomputed Repeat-Factor Sampling schedule when `cfg.repeat_factor_t > 0.0`.
     rfs: Option<RepeatFactorSampler>,
+    /// Test-only fault-injection position (`usize::MAX` = disabled), scoped strictly to this loader.
+    #[cfg(test)]
+    inject_worker_panic_pos: AtomicUsize,
 }
 
 /// Maximum consecutive substitutes tried for an unreadable image.
@@ -321,6 +326,8 @@ impl DataLoader {
                 worker_pool: Mutex::new(None),
                 vfm_slots,
                 rfs,
+                #[cfg(test)]
+                inject_worker_panic_pos: AtomicUsize::new(usize::MAX),
             }),
         })
     }
@@ -399,6 +406,11 @@ impl DataLoader {
     /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to this loader's buffer pool.
     pub fn recycler(&self) -> BatchRecycler {
         BatchRecycler::new(self.shared.batch_pool.clone())
+    }
+
+    #[cfg(test)]
+    fn inject_worker_panic_at(&self, pos: usize) {
+        self.shared.inject_worker_panic_pos.store(pos, Ordering::Release);
     }
 
     /// Starts `epoch` (0-based) and returns an iterator over its batches.
