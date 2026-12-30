@@ -169,6 +169,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "optim_cautious_apply" => {
             u32_in("NS", 0, 1) && opt_bools(&["DECOUPLED", "FLAG", "CAUTIOUS_WD", "NESTEROV"])
         }
+        "optim_many_hetero"
+        | "ema_update_many"
+        | "unscale_check_and_norm_many"
+        | "norm_scaled_part"
+        | "norm_scaled_clip" => super::optim::precompilable(name, spec),
         "norm_fwd" | "norm_adaln_fwd" => {
             opt_bools(&["WARP_ROW"])
                 && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))

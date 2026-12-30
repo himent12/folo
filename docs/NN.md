@@ -91,9 +91,10 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   Both skip parameters without a gradient, update CPU tensors with non-FMA AVX2-vectorized fused loops (`optim/simd/`,
   bitwise identical to scalar and also used by Muon updates, gradient accumulation/clipping, and CPU AMP
   unscaling/norm checks; parallel over parameters for large steps), update non-CPU parameters on the GPU with batched
-  multi-tensor calls (`Tensor::optimizer_step_many_`: 16 parameters per dispatch, coalescing across identical
-  `(OptimStep, Device)` buckets including mixed-step `AdamW` groups, with the per-element op order of the
-  single-parameter kernel `Tensor::optimizer_step_` as fallback), and fall back to tensor ops with the same
+  multi-tensor calls (`Tensor::optimizer_step_many_hetero_` packing heterogeneous LLRD groups — up to 14 `AdamW`
+  tensors / 11 with mixed `param_steps`, or 15 `SGD` tensors per dispatch — and `Tensor::optimizer_step_many_` when
+  a bucket is uniform, with the per-element op order of the single-parameter kernel `Tensor::optimizer_step_` as
+  fallback), and fall back to tensor ops with the same
   arithmetic elsewhere.
 - `GradAccumulator` sums gradients over a window of backward passes into private buffers (reused across windows),
   implements `GradSource` for the step, and provides both MODEL.md's global-norm clipping (`clip_grad_norm`) and
@@ -101,25 +102,31 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   and `GradAccumulator::clip_grad_agc(clip_factor, eps, skip_1d)` returning `AgcStats { clipped_units, total_units, max_ratio }`,
   clipping each output unit's gradient norm against `clip_factor * max(‖W_i‖_F, eps)` with exact `f64` unit norms and
   leaving non-finite units untouched). On the GPU a pass
-  adds with one multi-tensor `buf = buf + g` call (16 buffers per dispatch), and global-norm clipping stays on the device: the norm (in `f32`) and
-  the factor `max_norm / (n + 1e-6)` (or 1) are device scalars that scale every buffer, so no value is read back
-  (`clip_grad_norm` then returns NaN instead of the norm). On the GPU the largest magnitude, the sum of squares and
-  the scaling are multi-tensor calls (`Tensor::norm_partials_many`, `Tensor::scale_many_`: 16 buffers per
-  dispatch, one partial per 256 elements, then one reduction), about 60 dispatches per window instead of ten tensor
-  ops per buffer. The maximum and the scaling equal the tensor ops bit for bit; the sum of squares adds the same
-  f32 terms in another (fixed) order.
+  adds with one multi-tensor `buf = buf + g` call (up to 30 buffers per dispatch via `ema_update_many`), and global-norm clipping stays on the device: the norm (in `f32`) and
+  the balanced two-factor clip multipliers `(f1, f2)` (with product `max_norm / (n + 1e-6)`, or `(1, 1)` when unclipped) are device scalars that scale every buffer, so no value is read back
+  (`clip_grad_norm` then returns NaN instead of the norm). On the GPU the fused single-pass unscale+norm reduction
+  (`Tensor::unscale_norm_clip_prepare_`, up to 30 buffers per dispatch, one power-of-two scaled partial per 256
+  elements, then 1–2 reduction dispatches) pairs with early-exit `Tensor::scale_many_` (up to 30 buffers per
+  dispatch, skipping gradient memory traffic on unclipped steps), with `Tensor::norm_partials_many` as fallback,
+  and `global_grad_norm` uses `Tensor::scaled_norm_many` (falling back to host `f64` when `scale <= f32::MIN_POSITIVE`
+  for exact subnormals). On the legacy `norm_partials_many` path the maximum and the scaling equal the tensor
+  ops bit for bit, and the sum of squares adds the same f32 terms in another (fixed) order. The fused path unscales in
+  place and splits the clip factor differently (`f1` is a power of two, `f2` carries the rest), so it matches the CPU
+  reference within a tolerance (relative error `<= 1e-4`), not bit for bit.
 - **Cautious update masking (`optim/cautious.rs`):** opt-in per-group sign-aligned update masking (Liang et al. 2024)
   for `AdamW`, `Sgd`, and `MuSgd`: zeroes coordinates where the proposed update `u` disagrees in sign with the
   reference gradient `g` (`d = g + wd·p` for coupled SGD) and rescales active entries by `n / max(active, 1)` while
   preserving `NaN` propagation (serialized as `"cautious": true` in `folo.optim` groups; omitted when `false`).
 - Mixed precision: `GradAccumulator::unscale_clip(inv_scale, max_norm)` unscales the accumulated gradients, clips
-  them and returns whether all are finite, with one readback on the GPU: with clipping the unscale is folded into the
-  clip factors and the finiteness check is the clipping norm itself (the overflow-safe sum makes it non-finite
-  exactly when a gradient is); without, it is `amp::unscale_` (below). For non-blocking GPU readbacks,
+  them and returns whether all are finite, with one readback on the GPU: with clipping the fused single-pass
+  `unscale_norm_clip_prepare_` unscales in place, produces scaled L2-norm partials, and computes `(finite_scalar, f1, f2)`
+  in one read pass over all gradients (falling back to two-pass `norm_partials_many` with folded unscale on backends
+  without it), and the finiteness check is the reduced norm itself (non-finite exactly when any unscaled gradient is);
+  without clipping, it is `amp::unscale_` (below). For non-blocking GPU readbacks,
   `GradAccumulator::unscale_clip_device_prepare` / `DeviceUnscaleClip::apply` (returning a `DeviceUnscaleClip` with
   `finite_scalar()`) and `GradAccumulator::unscale_prepare_device` (wrapping `amp::unscale_prepare_device_`) split
-  the finiteness scalar from the in-place scaling pass so callers can overlap the host readback wait with scaling and
-  schedule preparation.
+  the finiteness scalar from the conditional early-exit scaling pass so callers can overlap the host readback wait with
+  scaling and schedule preparation.
 - Recipe helpers: `accumulate_steps(nbs, batch)`, `effective_weight_decay`, `auto_optimizer` (§8.2 `auto`).
 - `Optimizer::contract()` / `apply_contract()` / `state_tensors()` / `load_state()` are the `folo.optim` contract
   and `optim.*` tensors of FORMAT.md. `MuSgd::with_weights(groups, MuSgdWeights { muon, sgd })` sets MuSGD's step

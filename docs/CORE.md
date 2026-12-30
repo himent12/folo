@@ -1399,7 +1399,8 @@ This is the contract for folo-gpu and any other device.
   into `&mut Storage` arguments (running statistics, parameters, optimizer state) that folo-core has write-locked,
   checked to be contiguous and distinct. The trait has further optional hooks with the same `NotSupported` default
   (`conv2d_act_at`, `conv2d_act_sites`, the multi-tensor `optimizer_step_many` /
-  `unscale_check_many` / `norm_partials_many` / `scale_many` / `muon_step_many` updates, `unscale_check`,
+  `optimizer_step_many_hetero` / `unscale_check_many` / `unscale_norm_clip_prepare` / `scaled_norm_many` /
+  `norm_partials_many` / `scale_many` / `muon_step_many` updates and reductions, `unscale_check`,
   `detect_class_sites`, `detect_decode_sites`, `rand_uniform_philox`, `rand_normal_philox`), plus composing defaults
   such as `conv2d_act_at_tiles` (delegates to `conv2d_act_at`); each one's doc comment in
   `backend/mod.rs` names the `Tensor` method that reaches it.
