@@ -19,7 +19,7 @@ use crate::profile;
 /// [`Tensor::custom_op_only_saved`] saving ONLY compact `idx` (never pinning `x` or `out` on the
 /// autograd tape) and computes `d_x` deterministically in strictly ascending `e` source order using
 /// the two-pass bucketed occupancy bitmap kernel (`gather_last_shared_bwd_mark` +
-/// `gather_last_shared_bwd_accum`), eliminating non-deterministic `f32` CAS scatter-add drift.
+/// `gather_last_shared_bwd_accum`).
 ///
 /// Returns `Ok(None)` on CPU or when dtypes/ranks/hardware limits fall outside the kernel contract;
 /// returns `Err(DeviceMismatch)` or `Err(ShapeMismatch)` on batch/device mismatches.

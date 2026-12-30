@@ -399,8 +399,7 @@ impl GpuBackend {
     /// Direct zero-cleared `index_select` or `gather` backward (`F32` and `F16`).
     ///
     /// For `F16` gradients (on both `shader_f16` and non-`shader_f16` adapters), casts `grad` to
-    /// `F32`, accumulates via atomic `F32` scatter/index-add into an `F32` buffer, and casts the
-    /// result back to `F16`.
+    /// `F32`, accumulates in source order into an `F32` buffer, and casts the result back to `F16`.
     pub(super) fn run_index_backward(
         &self,
         grad: View<'_>,
