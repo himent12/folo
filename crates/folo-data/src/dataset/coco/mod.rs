@@ -447,8 +447,8 @@ mod gt {
     }
 }
 
-/// Parses the file from memory, which is much faster, unless it is large next to the `free` memory, does not fit there
-/// or is broken. The text is dropped before this returns.
+/// Parses the file from memory, which is much faster, unless it is large next to the `free` memory or does not fit
+/// there. The text is dropped before this returns.
 fn parse_ground_truth(mut file: std::fs::File, free: impl Fn() -> u64) -> serde_json::Result<gt::File> {
     const SMALL: u64 = 16 << 20;
     let in_memory = |file: &mut std::fs::File| {
@@ -457,12 +457,15 @@ fn parse_ground_truth(mut file: std::fs::File, free: impl Fn() -> u64) -> serde_
         if len > SMALL && len > free() / 4 {
             return None;
         }
-        let bytes = crate::read::read_open(file).ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
-        pieces::ground_truth(text).or_else(|| serde_json::from_str(text).ok())
+        crate::read::read_open(file).ok()
     };
-    if let Some(f) = in_memory(&mut file) {
-        return Ok(f);
+    if let Some(bytes) = in_memory(&mut file) {
+        let parse = |text| pieces::ground_truth(text).or_else(|| serde_json::from_str(text).ok());
+        // Reading from a stream counts the columns in its messages a little differently.
+        return std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(parse)
+            .map_or_else(|| serde_json::from_reader(&bytes[..]), Ok);
     }
     // A pipe cannot go back, but was not read either.
     let _ = file.rewind();

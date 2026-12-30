@@ -61,7 +61,7 @@ fn sections_in(text: &str, read_full: bool, piece: usize) -> Option<Sections> {
             }
             "categories" => {
                 let (categories, end) = value::<Option<Value>>(text, at)?;
-                if categories.as_ref().is_some_and(|v| is_deep(v, 0)) {
+                if is_deep_text(&text[at..end]) {
                     return None;
                 }
                 out.categories = categories;
@@ -106,6 +106,23 @@ fn is_deep(v: &Value, depth: usize) -> bool {
             Value::Object(o) => o.values().any(|v| is_deep(v, depth + 1)),
             _ => false,
         }
+}
+
+/// [`is_deep`] for the text of a valid value. A parsed one has lost what a repeated key replaced, which the whole parse
+/// reads all the same.
+fn is_deep_text(json: &str) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    json.bytes().any(|b| {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            b'[' | b'{' if !in_string => depth += 1,
+            b']' | b'}' if !in_string => depth -= 1,
+            _ => {}
+        }
+        depth > MAX_NESTING
+    })
 }
 
 fn skip_ws(text: &str, mut at: usize) -> usize {
@@ -362,6 +379,42 @@ mod tests {
         let (got, whole) = (sections_in(odd, true, 10).unwrap(), Sections::parse_whole(odd, true).unwrap());
         assert_eq!((got.images, got.categories), (whole.images, whole.categories));
         assert!(got.annotations.iter().chain(&whole.annotations).all(Vec::is_empty));
+    }
+
+    #[test]
+    fn nesting_that_a_repeated_key_hides_is_as_deep_as_in_the_whole_parse() {
+        let nested = |n: usize| format!("{}0{}", "[".repeat(n), "]".repeat(n));
+        let pad = " ".repeat(MIN_BYTES);
+        let pools = [1, 2].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+        for n in [1, 61, 62, 63, 64, 65, 122, 123, 124, 125, 126, 127, 128, 129] {
+            let deep = nested(n);
+            let head = r#"{"images":[{"id":1,"file_name":"x.png"}]"#;
+            for text in [
+                format!(r#"{head},"categories":[{{"id":1,"name":"x","extra":{deep},"extra":0}}]}}{pad}"#),
+                format!(r#"{head},"categories":{deep},"categories":[{{"id":1,"name":"x"}}]}}{pad}"#),
+                format!(r#"{head},"annotations":[{{"image_id":1,"bbox":{deep},"bbox":[1,2,3,4]}}]}}{pad}"#),
+                format!(r#"{head},"annotations":[{{"image_id":1,"bbox":[{{"a":{deep},"a":0}}]}}]}}{pad}"#),
+            ] {
+                // In one piece or several.
+                let flat = |r: serde_json::Result<Sections>| {
+                    r.map(|s| {
+                        (s.images, s.categories, s.annotations.into_iter().flatten().collect::<Vec<_>>())
+                    })
+                    .map_err(|e| e.to_string())
+                };
+                let whole = [true, false].map(|full| flat(Sections::parse_whole(&text, full)));
+                for pool in &pools {
+                    let got = pool.install(|| {
+                        [Sections::parse(text.as_bytes()), Sections::parse_categories(text.as_bytes())]
+                    });
+                    let threads = pool.current_num_threads();
+                    assert!(got.map(flat) == whole, "{n} on {threads}: {}", text.trim_end());
+                }
+            }
+        }
+        let long = format!(r#"[{{"a[{{":"{}\\\"{}"}},[]]"#, "[".repeat(100), "{".repeat(100));
+        assert!(serde_json::from_str::<Value>(&long).is_ok() && !is_deep_text(&long));
+        assert!(!is_deep_text(&nested(MAX_NESTING)) && is_deep_text(&nested(MAX_NESTING + 1)));
     }
 
     #[test]

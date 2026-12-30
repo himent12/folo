@@ -967,13 +967,18 @@ mod tests {
 
     #[test]
     fn few_frames_are_made_after_one_that_fails() {
-        let made = AtomicUsize::new(0);
-        let got = try_map_frames(10_000, |i| {
-            made.fetch_add(1, Ordering::Relaxed);
-            if i % 5 == 2 { Err(ferr(format!("frame {i}"))) } else { Ok(i) }
-        });
-        assert!(got.unwrap_err().to_string().ends_with("frame 2"));
-        assert!(made.into_inner() <= 2 * rayon::current_num_threads());
-        assert!(try_map_frames(1000, Ok).unwrap().into_iter().eq(0..1000));
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let made = AtomicUsize::new(0);
+            let fail = |i| {
+                made.fetch_add(1, Ordering::Relaxed);
+                if i % 5 == 2 { Err(ferr(format!("frame {i}"))) } else { Ok(i) }
+            };
+            let got = pool.install(|| try_map_frames(10_000, fail));
+            assert!(got.unwrap_err().to_string().ends_with("frame 2"));
+            // Frames 0 and 1, and at most a batch from the one that fails.
+            assert!(made.into_inner() <= 2 + 2 * threads);
+            assert!(pool.install(|| try_map_frames(1000, Ok)).unwrap().into_iter().eq(0..1000));
+        }
     }
 }
