@@ -3,18 +3,17 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
-use axum::{Json, Router};
 use folo_api::{
     BenchEntry, BenchEntryImagePage, BenchEntryList, BenchList, BenchLoopList, BenchPredictions, CreateBench,
     CreateLabelJob, DesignBench, ImportLabelImages, LabelAgentList, LabelDatasetRequest, LabelEvent,
-    LabelImagePage, LabelImageStatus, LabelImagesAdded, LabelJobList, ReviewLabelImages, RunLogs,
-    StartBenchEntry, StartBenchLoop, StartLabeling, UpdateBench, UpdateLabelImage, UpdateLabelJob,
-    UploadImageMeta,
+    LabelImageStatus, LabelJobList, ReviewLabelImages, RunLogs, StartBenchEntry, StartBenchLoop,
+    StartLabeling, UpdateBench, UpdateLabelImage, UpdateLabelJob, UploadImageMeta,
 };
 use folo_bench::Condition;
 use futures_util::Stream;
@@ -40,12 +39,12 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/label/agents", get(handler!(json | s | Ok(LabelAgentList { agents: s.labeler()?.agents() }))))
         .route(
             "/label/jobs",
-            get(handler!(sync | s | Ok(LabelJobList { jobs: s.labeler()?.list() })))
+            get(handler!(json | s | Ok(LabelJobList { jobs: s.labeler()?.list() })))
                 .post(handler!(created |s, r: CreateLabelJob| s.labeler()?.create(r))),
         )
         .route(
             "/label/jobs/{id}",
-            get(handler!(sync | s, id | s.labeler()?.get(id)))
+            get(handler!(json | s, id | s.labeler()?.get(id)))
                 .put(handler!(json |s, id, r: UpdateLabelJob| s.labeler()?.update(id, r)))
                 .delete(handler!(no_content | s, id | s.labeler()?.delete(id))),
         )
@@ -60,7 +59,7 @@ pub(super) fn routes() -> Router<AppState> {
                 .delete(handler!(no_content | s, id, i | s.labeler()?.delete_image(id, i))),
         )
         .route("/label/jobs/{id}/start", post(handler!(json |s, id, r: StartLabeling| s.labeler()?.start(id, r))))
-        .route("/label/jobs/{id}/stop", post(handler!(sync | s, id | s.labeler()?.stop(id))))
+        .route("/label/jobs/{id}/stop", post(handler!(json | s, id | s.labeler()?.stop(id))))
         .route("/label/jobs/{id}/review", post(handler!(json |s, id, r: ReviewLabelImages| s.labeler()?.review(id, &r))))
         .route("/label/jobs/{id}/events", get(label_events))
         .route(
@@ -72,21 +71,21 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/label/jobs/{id}/dataset", post(handler!(created |s, id, r: LabelDatasetRequest| s.label_dataset(id, r))))
         .route("/label/jobs/{id}/dataset/preview", post(handler!(json |s, id, r: LabelDatasetRequest| s.labeler()?.preview_dataset(id, &r))))
-        .route("/bench/catalog", get(handler!(sync | s | Ok(s.benches()?.catalog()))))
+        .route("/bench/catalog", get(handler!(json | s | Ok(s.benches()?.catalog()))))
         .route(
             "/bench/benchmarks",
-            get(handler!(sync | s | Ok(BenchList { benchmarks: s.benches()?.list() }))).post(create_bench),
+            get(handler!(json | s | Ok(BenchList { benchmarks: s.benches()?.list() }))).post(create_bench),
         )
         .route(
             "/bench/benchmarks/{id}",
-            get(handler!(sync | s, id | s.benches()?.get(id)))
+            get(handler!(json | s, id | s.benches()?.get(id)))
                 .put(handler!(json |s, id, r: UpdateBench| s.benches()?.update(id, r)))
                 .delete(handler!(no_content | s, id | s.benches()?.delete(id))),
         )
         .route("/bench/benchmarks/{id}/design", post(handler!(json |s, id, r: DesignBench| s.benches()?.design(s, id, r))))
         .route(
             "/bench/benchmarks/{id}/images",
-            get(handler!(sync |s, id, ?p: BenchImagesParams| {
+            get(handler!(json |s, id, ?p: BenchImagesParams| {
                 let variant = parse_variant(p.condition, p.severity)?;
                 s.benches()?.images(id, p.offset, clamp_limit(p.limit), variant)
             })),
@@ -94,13 +93,13 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/bench/benchmarks/{id}/images/{image_id}", get(bench_image))
         .route(
             "/bench/benchmarks/{id}/entries",
-            get(handler!(sync | s, id | Ok(BenchEntryList { entries: s.benches()?.entries(id)? })))
+            get(handler!(json | s, id | Ok(BenchEntryList { entries: s.benches()?.entries(id)? })))
                 .post(handler!(created |s, id, ?p: StartEntryParams, r: StartBenchEntry| s.benches()?.start_entry_with_id(s, id, r, p.entry_id)))
                 .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
         .route(
             e,
-            get(handler!(sync | s, id, eid | s.benches()?.entry(id, eid)))
+            get(handler!(json | s, id, eid | s.benches()?.entry(id, eid)))
                 .delete(handler!(no_content | s, id, eid | s.benches()?.delete_entry(id, eid))),
         )
         .route(&format!("{e}/result"), get(handler!(json | s, id, eid | s.benches()?.result(id, eid))))
@@ -114,11 +113,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route(&format!("{e}/finish"), post(handler!(json | s, id, eid | s.benches()?.finish_open(id, eid))))
         .route(
             "/bench/benchmarks/{id}/loops",
-            get(handler!(sync | s, id | Ok(BenchLoopList { loops: s.benches()?.loops(id)? }))).post(start_loop),
+            get(handler!(json | s, id | Ok(BenchLoopList { loops: s.benches()?.loops(id)? }))).post(start_loop),
         )
         .route(
             l,
-            get(handler!(sync | s, id, lid | s.benches()?.get_loop(id, lid)))
+            get(handler!(json | s, id, lid | s.benches()?.get_loop(id, lid)))
                 .delete(handler!(no_content | s, id, lid | s.benches()?.delete_loop(id, lid))),
         )
         .route(&format!("{l}/stop"), post(handler!(json | s, id, lid | s.benches()?.stop_loop(id, lid))))
@@ -130,7 +129,7 @@ const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum total proposed boxes permitted across all entries in one multipart `meta` upload.
 const MAX_META_TOTAL_BOXES: usize = 50_000;
 
-async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Result<Json<LabelImagesAdded>> {
+async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Result<Response> {
     st.store.labeler()?.get(&id)?;
     if !is_multipart(&req) {
         let ApiJson(body) = ApiJson::<ImportLabelImages>::from_request(req, &st).await?;
@@ -405,7 +404,7 @@ async fn label_images(
     State(st): St,
     ApiPath(id): Path1,
     ApiQuery(p): ApiQuery<LabelImagesParams>,
-) -> Result<Json<LabelImagePage>> {
+) -> Result<Response> {
     let status = p
         .status
         .as_deref()
@@ -426,10 +425,7 @@ async fn label_images(
         offset: p.offset,
         limit: clamp_limit(p.limit),
     };
-    if q.path.is_some() {
-        return json(&st, move |s| s.labeler()?.query(&id, &q)).await;
-    }
-    Ok(Json(st.store.labeler()?.query(&id, &q)?))
+    json(&st, move |s| s.labeler()?.query(&id, &q)).await
 }
 
 fn snapshot_sse_frames(

@@ -8,7 +8,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use folo_api::{LogLevel, LogLine, QueueRequest, Run, RunEstimate, RunEvent, RunList, TrainConfig};
+use folo_api::{LogLevel, LogLine, QueueRequest, Run, RunEvent, RunList, TrainConfig};
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -30,7 +30,7 @@ use super::{
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/runs", get(handler!(sync | s | Ok(RunList { runs: s.list_runs()? }))).post(create_run))
+        .route("/runs", get(handler!(json | s | Ok(RunList { runs: s.list_runs()? }))).post(create_run))
         .route("/runs/estimate", post(estimate_run))
         .route(
             "/runs/{id}",
@@ -244,7 +244,7 @@ async fn create_run(State(st): St, ApiJson(body): ApiJson<Value>) -> Result<Resp
     .await
 }
 
-async fn estimate_run(State(st): St, ApiJson(body): ApiJson<Value>) -> Result<Json<RunEstimate>> {
+async fn estimate_run(State(st): St, ApiJson(body): ApiJson<Value>) -> Result<Response> {
     let (config, options) = parse_train_options(run_fields(body, false)?, false)?;
     json(&st, move |s| s.estimate_run_with_options(config, options)).await
 }

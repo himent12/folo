@@ -1,16 +1,20 @@
 //! Serving latency over real loopback sockets. Run with `cargo bench -p folo-server --bench serving`; append
-//! `-- sse`, `-- predict`, `-- json`, `-- images` or `-- recheck` for one section.
+//! `-- sse`, `-- predict`, `-- json`, `-- images`, `-- recheck`, `-- logs`, `-- metrics`, `-- thumbs`, `-- label` or
+//! `-- upload` for one section.
 //!
 //! It uses only the crate's public API and a plain `TcpStream` client (`TCP_NODELAY` on), so the same file measures
 //! any revision. `FOLO_BENCH_MODEL` names a `.folo` file to predict with (default: an untrained folo-n at 320 px)
 //! and `FOLO_BENCH_DEVICE` the device (default `cpu`).
 
+mod files;
+mod history;
 mod store;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use folo_server::{MockStore, Options, RealStore, Server, Store};
@@ -34,6 +38,21 @@ fn main() {
     }
     if run("recheck") {
         recheck();
+    }
+    if run("logs") {
+        history::logs();
+    }
+    if run("metrics") {
+        history::metrics();
+    }
+    if run("thumbs") {
+        files::thumbs();
+    }
+    if run("label") {
+        files::label();
+    }
+    if run("upload") {
+        files::upload();
     }
 }
 
@@ -170,6 +189,37 @@ fn timed(rounds: usize, mut f: impl FnMut()) -> [f64; 3] {
 
 fn row(name: &str, [p50, p90, max]: [f64; 3], note: &str) {
     println!("  {name:<46} p50 {p50:8.3} ms   p90 {p90:8.3} ms   max {max:8.3} ms   {note}");
+}
+
+/// `GET /api/health` on an idle server, then while four clients (as many as the server has async workers) repeat `load`.
+fn bystander(live: &Live, what: &str, load: &(dyn Fn(&mut Conn) + Sync)) {
+    let mut c = live.connect();
+    let mut health = || {
+        let t = Instant::now();
+        assert_eq!(c.call("GET", "/api/health", "", b"").status, 200);
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    health();
+    row("health, idle server", quantiles((0..200).map(|_| health()).collect()), "");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let mut c = live.connect();
+                while !done.load(Ordering::Relaxed) {
+                    load(&mut c);
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let mut lat = Vec::new();
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(15));
+            lat.push(health());
+        }
+        done.store(true, Ordering::Relaxed);
+        row(&format!("health, {what}"), quantiles(lat), "");
+    });
 }
 
 /// Time from a trainer's `send` to the subscriber's read, for live events that come in close groups (a step's metrics,

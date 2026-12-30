@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
+use axum::response::Response;
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use folo_api::{InferencePreset, InferenceProfileRequest, PredictResponse, Split, ValReport, ValRequest};
+use folo_api::{InferencePreset, InferenceProfileRequest, Split, ValReport, ValRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::AppState;
@@ -299,7 +300,7 @@ fn check_thresholds(p: &PredictInput) -> Result<()> {
     check_predict_options(&p.options)
 }
 
-async fn predict(State(st): St, req: Request) -> Result<Json<PredictResponse>> {
+async fn predict(State(st): St, req: Request) -> Result<Response> {
     let (input, spec) = if is_multipart(&req) {
         parse_multipart(Multipart::from_request(req, &st).await?).await?
     } else {

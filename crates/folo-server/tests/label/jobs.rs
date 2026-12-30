@@ -207,7 +207,12 @@ async fn upload_label_review_and_make_a_dataset() {
     assert_eq!(page.images[0].boxes, [BBox { class: 0, x1: 50.0, y1: 10.0, x2: 150.0, y2: 60.0 }]);
     assert_eq!(page.images[5].boxes, [BBox { class: 0, x1: 50.0, y1: 10.0, x2: 64.0, y2: 60.0 }]);
     assert_eq!(f.images(&job.id, "?status=pending").await.total, 0);
-    assert_eq!(f.images(&job.id, "?offset=4&limit=5").await.images.len(), 2);
+    // Every image is labeled, so pages with and without the filter are the same.
+    for (paging, first, len) in [("offset=0&limit=4", 0, 4), ("offset=4&limit=5", 4, 2), ("offset=9", 6, 0)] {
+        let all = f.images(&job.id, &format!("?{paging}")).await;
+        assert_eq!((all.total, &all.images[..]), (6, &page.images[first..first + len]), "{paging}");
+        assert_eq!(all, f.images(&job.id, &format!("?status=labeled&{paging}")).await, "{paging}");
+    }
     f.app.err_get(&format!("{uri}/images?status=done"), 400, "invalid_query").await;
     let e = f.app.err_post(&format!("{uri}/start"), json!({ "agent": "claude" }), 400, "invalid_body").await;
     assert!(e.message.contains("every image is labeled") && e.hint.unwrap().contains("scope"));

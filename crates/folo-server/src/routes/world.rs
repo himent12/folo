@@ -95,7 +95,7 @@ async fn start_experiment(
 /// Router mounted under `/api/world`.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/envs", get(handler!(sync | s | Ok(WorldEnvList { envs: s.worlds()?.list_envs()? }))))
+        .route("/envs", get(handler!(json | s | Ok(WorldEnvList { envs: s.worlds()?.list_envs()? }))))
         .route("/rl/experiments", post(start_experiment).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/rl/experiments/{id}",

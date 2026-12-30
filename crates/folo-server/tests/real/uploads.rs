@@ -249,12 +249,14 @@ async fn hostile_colliding_clashing_and_wrapped_archives_are_refused() {
     // File/folder name clashes.
     let (dir, file) = (ET::Directory, ET::Regular);
     for (entries, clash) in [
-        ([("images/", dir), ("images", file)], "images"),
-        ([("x", file), ("x/y.txt", file)], "x"),
-        ([("labels/a.txt", file), ("labels/a.txt/b", dir)], "labels/a.txt"),
+        (&[("images/", dir), ("images", file)][..], "images"),
+        (&[("x", file), ("x/y.txt", file)], "x"),
+        (&[("labels/a.txt", file), ("labels/a.txt/b", dir)], "labels/a.txt"),
+        (&[("labels/a.txt", file), ("labels/b/", dir), ("labels/b", file)], "labels/b"),
+        (&[("labels/a.txt", file), ("labels/b/c.txt", file), ("labels/b", file)], "labels/b"),
     ] {
         let mut b = tar::Builder::new(Vec::new());
-        for (name, kind) in entries {
+        for &(name, kind) in entries {
             let data: &[u8] = if kind.is_dir() { b"" } else { b"one" };
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(kind);
