@@ -17,9 +17,11 @@ use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::train::{OptimizerChoice, ResumeOverrides};
 use folo_vision::{DistillConfig, TrainConfig, TrainData, TrainOptions, Trainer};
 
-/// Exact weights hash of one epoch of [`micro`] without a teacher, derived on origin/main at 1436ad68 with AVX2+FMA.
+/// Exact weights hash of one epoch of [`micro`] without a teacher with AVX2+FMA, derived on Linux from fc9230a7 plus
+/// the conv gradient kernels of #1635. Those round differently: the weights moved by 1.4e-4 of the epoch's update, as
+/// far as 1 ULP of noise in the old kernels' gradients moves them.
 const NO_TEACHER_HASHES: &[(&str, u64)] =
-    &[("x86_64-windows-msvc", 0x350c_83fc_7129_2041), ("x86_64-linux-gnu", 0x2128_e27a_015f_8e8e)];
+    &[("x86_64-windows-msvc", 0x2919_9696_fe80_ed16), ("x86_64-linux-gnu", 0x2919_9696_fe80_ed16)];
 
 pub(super) fn data() -> TrainData {
     synth_train_data(&shapes_cfg(8, 2, 64, 3, &["circle", "square"]))

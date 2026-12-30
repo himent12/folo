@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 #[cfg(target_arch = "x86_64")]
 use super::depthwise::avx2::{add_row_avx2, add_stride2_avx2};
 use super::depthwise::{depthwise_backward_input, dw_iy, precompute_kx_cols};
-use super::{ConvGeom, conv2d_forward, for_each_image};
+use super::{ConvGeom, conv2d_forward, for_each_image, scratch_limit};
 use crate::backend::Conv2dParams;
 use crate::cpu::elementwise::SendPtr;
 use crate::cpu::gemm::{ColumnMap, MR, NR, RowPtrs, Strided, gemm_ex, gemm_rows, with_scratch};
@@ -32,37 +32,45 @@ struct Phase {
 }
 
 /// The phases of an axis of `n` inputs and `n_out` outputs, and the zeros its shifts read before and after the
-/// output gradient.
-fn axis_phases(g: &ConvGeom, axis: usize) -> (SmallVec<[Phase; 2]>, [usize; 2]) {
-    let (n, k, n_out) = ([g.h, g.w][axis], [g.kh, g.kw][axis], [g.oh, g.ow][axis] as isize);
-    let (s, p, d) = (g.p.stride[axis], g.p.padding[axis] as isize, g.p.dilation[axis] as isize);
+/// output gradient. `None` if a shift does not fit an `isize`.
+fn axis_phases(g: &ConvGeom, axis: usize) -> Option<(SmallVec<[Phase; 2]>, [usize; 2])> {
+    let (n, k, s) = ([g.h, g.w][axis], [g.kh, g.kw][axis], g.p.stride[axis]);
+    let n_out = isize::try_from([g.oh, g.ow][axis]).ok()?;
+    let (step, p) = (isize::try_from(s).ok()?, isize::try_from(g.p.padding[axis]).ok()?);
     let mut pad = [0isize; 2];
-    let phases = (0..s.min(n))
-        .map(|at| {
-            let len = (n - at).div_ceil(s);
-            let first = |tap: usize| at as isize + p - tap as isize * d;
-            let taps = (0..k)
-                .filter(|&tap| first(tap).rem_euclid(s as isize) == 0)
-                .map(|tap| (tap, first(tap).div_euclid(s as isize)))
-                .inspect(|&(_, q)| pad = [pad[0].max(-q), pad[1].max(q + len as isize - n_out)])
-                .collect();
-            Phase { at, len, taps }
-        })
-        .collect();
-    (phases, pad.map(|v| v as usize))
+    let mut phases = SmallVec::new();
+    for at in 0..s.min(n) {
+        let len = (n - at).div_ceil(s);
+        let mut taps = SmallVec::new();
+        for tap in 0..k {
+            let offset = isize::try_from(tap.checked_mul(g.p.dilation[axis])?).ok()?;
+            let first = p.checked_add_unsigned(at)?.checked_sub(offset)?;
+            if first.rem_euclid(step) == 0 {
+                let q = first.div_euclid(step);
+                let after = q.checked_add_unsigned(len)?.checked_sub(n_out)?;
+                pad = [pad[0].max(q.checked_neg()?), pad[1].max(after)];
+                taps.push((tap, q));
+            }
+        }
+        phases.push(Phase { at, len, taps });
+    }
+    Some((phases, pad.map(|v| v as usize)))
 }
 
-/// True if [`backward_input_phases`] takes `g` (with finite weights). Stride 2 only: with more phases each GEMM gets too small.
+/// True if [`backward_input_phases`] takes `g` (with finite weights). Strides 1 and 2 only: with more phases each GEMM
+/// gets too small.
 pub(super) fn uses_phases(g: &ConvGeom) -> bool {
     let small = |s: usize| s == 1 || s == 2;
     if g.is_depthwise() || g.is_pointwise() || !g.p.stride.into_iter().all(small) || transposed_dx(g) {
         return false;
     }
     // Extreme dilations pad far more than there is to read.
-    let [(_, y), (_, x)] = [axis_phases(g, 0), axis_phases(g, 1)];
-    (g.oh + y[0] + y[1])
-        .checked_mul(g.ow + x[0] + x[1])
-        .is_some_and(|padded| padded <= 4 * (g.ohw() + g.h * g.w) + 1024)
+    let padded = |axis: usize, n_out: usize| {
+        let (_, [before, after]) = axis_phases(g, axis)?;
+        n_out.checked_add(before)?.checked_add(after)
+    };
+    let plane = padded(0, g.oh).zip(padded(1, g.ow)).and_then(|(h, w)| h.checked_mul(w));
+    plane.is_some_and(|plane| plane <= scratch_limit(g))
 }
 
 /// True if [`conv2d_backward_input`] writes every element of `gx`, so it need not be zeroed first.
@@ -170,7 +178,8 @@ fn band_rows(rows: usize, wq: usize, least: usize, most: usize) -> usize {
 /// place. It runs in bands of rows that stay in L2, whose phases are interleaved into `gx` as soon as they are done.
 fn backward_input_phases(gy: &[f32], wt: &[f32], gx: &mut [f32], g: &ConvGeom) {
     let (cg, og, hw, khw, ohw) = (g.cg(), g.og(), g.h * g.w, g.kh * g.kw, g.ohw());
-    let ((ys, [top, bottom]), (xs, [left, right])) = (axis_phases(g, 0), axis_phases(g, 1));
+    let [(ys, [top, bottom]), (xs, [left, right])] =
+        [0, 1].map(|axis| axis_phases(g, axis).expect("checked by uses_phases"));
     let (hq, wq) = (top + g.oh + bottom, left + g.ow + right);
     // An odd number of cache lines between planes, so that their rows do not alias in L1.
     let pitch = ((hq * wq).div_ceil(NR) | 1) * NR;
@@ -243,22 +252,25 @@ fn backward_input_phases(gy: &[f32], wt: &[f32], gx: &mut [f32], g: &ConvGeom) {
                         }
                         for ((xi, x), out) in xs.iter().enumerate().zip(tmp.chunks_mut(m * band * width)) {
                             ptrs.clear();
+                            let mut last = 0;
                             for oi in 0..og {
                                 for &(_, sy) in &y.taps {
                                     let row = oi * pitch + ((top + r0) as isize + sy) as usize * wq;
                                     ptrs.extend(x.taps.iter().map(|&(_, sx)| {
-                                        &raw const padded[row + (left as isize + sx) as usize]
+                                        let at = row + (left as isize + sx) as usize;
+                                        last = last.max(at);
+                                        &raw const padded[at]
                                     }));
                                 }
                             }
                             let k = ptrs.len();
                             let a = starts[yi * xs.len() + xi] + (grp * cg + c0) * k;
-                            // Every pointer is followed by `n` rows of `wq` floats: the shifts keep them inside the
-                            // padded plane but for the columns past the last one, which the slack covers.
-                            debug_assert!(ptrs.iter().all(|&p| {
-                                let end = p.wrapping_add(n * wq);
-                                end <= padded.as_ptr_range().end
-                            }));
+                            // The GEMM reads `n` rows of `wq` floats from every pointer: the shifts keep them inside
+                            // the padded plane but for the columns past the last one, which the slack covers.
+                            assert!(
+                                last + n * wq <= padded.len(),
+                                "conv input gradient: rows past the padding"
+                            );
                             let b = RowPtrs { rows: &ptrs, n: n * wq, pack: false };
                             let map = ColumnMap { wp: wq, ow: x.len };
                             let out = &mut out[..m * n * x.len];
@@ -328,7 +340,8 @@ fn col2im(col: &[f32], gx: &mut [f32], g: &ConvGeom, parallel: bool) {
     let avx2 = has_avx2();
     let plane = |(ci, gxp): (usize, &mut [f32])| {
         for r in 0..khw {
-            let (ky, (d, cols)) = (r / g.kw, &kx_cols[r % g.kw]);
+            let (ky, (base, cols)) = (r / g.kw, &kx_cols[r % g.kw]);
+            let base = *base;
             if cols.is_empty() {
                 continue;
             }
@@ -337,7 +350,6 @@ fn col2im(col: &[f32], gx: &mut [f32], g: &ConvGeom, parallel: bool) {
                 let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
                 let dst = &mut gxp[iy * g.w..(iy + 1) * g.w];
                 let sslice = &crow[oy * g.ow..(oy + 1) * g.ow][cols.clone()];
-                let base = (cols.start as isize * sw as isize + *d) as usize;
                 if sw == 1 {
                     let dslice = &mut dst[base..base + cols.len()];
                     #[cfg(target_arch = "x86_64")]

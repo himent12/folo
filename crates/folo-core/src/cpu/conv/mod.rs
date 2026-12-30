@@ -197,6 +197,12 @@ pub(crate) fn set_image_scratch_budget(floats: usize) {
     SCRATCH_BUDGET.store(floats, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Floats per channel a gradient kernel may copy a plane into, padding included. Extreme dilations and paddings
+/// would pad far more than there is to read; past this, the kernels take a path that visits only taps in the input.
+fn scratch_limit(g: &ConvGeom) -> usize {
+    g.ohw().saturating_add(g.h * g.w).saturating_mul(4).saturating_add(1024)
+}
+
 /// How many of `n` images whose scratch is `scratch` floats each may run at once (at least one).
 fn image_lanes(n: usize, scratch: usize) -> usize {
     let budget = SCRATCH_BUDGET.load(std::sync::atomic::Ordering::Relaxed);

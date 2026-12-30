@@ -575,24 +575,37 @@ in the short blocks, so the gain is sensitive to scheduling and workload.
   every row of A by it while it is in L1, and moves on, so no packed copy of the gradient is ever written to memory.
   K is cut into parts by shape alone and the partial sums are added in order. Rows and columns of C are cut to fit the
   threads, which cannot change a bit. A batch prepares its shifted rows in waves of `lanes` images (above).
+- **Small maps.** Rows read in place are contiguous within one image only, so a depth block ends with its image. At up
+  to 36 output pixels per image, each task copies its rows of A for as many whole images as fit in `KC` steps instead.
+- **Infinities and NaNs.** Rows read in place multiply padding by the gradient and dropped columns by zero, which makes
+  NaN of an infinity. Such a sum is never finite, so a weight gradient that is not finite, from an input or a gradient
+  that is not, is computed again tap by tap. The check reads only the weight gradient when all is well. Paddings and
+  dilations that would make a padded plane several times larger than the input and output together (`scratch_limit`)
+  take the same path, or `col2im` for the input gradient.
 - **Depthwise** (`cpu/conv/depthwise/`). For 3×3 kernels with horizontal stride and dilation 1, the AVX2+FMA weight
-  gradient sums all nine taps in registers in one pass over the plane and skips the taps outside the input. The other
-  shapes use non-FMA AVX2 row updates (`mul_add_row_avx2`) and 8-lane dot products (`dot_avx2`, plus 8-lane Wasm
-  SIMD128 `dot_wasm`).
+  gradient sums all nine taps in registers in one pass over the plane and skips the taps outside the input. It folds
+  the running sums every 256 steps, which keeps large planes as precise as sums by row. The other shapes use non-FMA
+  AVX2 row updates (`mul_add_row_avx2`) and 8-lane dot products (`dot_avx2`, plus 8-lane Wasm SIMD128 `dot_wasm`).
 
-`cargo bench -p folo-core --bench conv_train` times every conv of one folo-n training step (320 px, batch 8), weighted
-by its call count. Against the col2im, pack-everything and row-at-a-time kernels these replaced, on an i7-1360P (AVX2,
-no AVX-512; both versions in one process, alternated call by call):
+`cargo bench -p folo-core --bench conv_train` times all 87 convs of one folo-n training step (320 px, batch 8), C2PSA's
+seven included, weighted by their call counts. The ratios below compare them with the col2im, pack-everything and
+row-at-a-time kernels these replaced, on an i7-1360P (AVX2, no AVX-512). The bench itself times one build: for the
+ratios, a throwaway program linked both versions of the crate and alternated them call by call on the bench's shapes,
+and each ratio is the median over adjacent pairs of calls. Ranges cover two runs.
 
 | Convs | 1 thread | 12 threads |
 |---|---|---|
-| 3×3 stride 2, input gradient | 1.17–1.25x | 1.15–1.22x |
-| 3×3 stride 2, weight gradient | 1.22–1.40x | 1.31–1.34x |
-| 3×3 stride 1, weight gradient (same bits) | 1.13–1.19x | 1.06–1.10x |
-| 1×1, weight gradient | 1.35–1.58x | 1.39–1.50x |
-| depthwise 3×3, input gradient | 2.18–2.31x | 1.81–2.17x |
-| depthwise 3×3, weight gradient | 3.06–3.31x | 2.39–2.48x |
-| all convs of the step, forward included | 1.14–1.16x | 1.12–1.15x |
+| 3×3 stride 2, input gradient | 1.10–1.11x | 1.05–1.14x |
+| 3×3 stride 2, weight gradient | 1.42–1.46x | 1.35–1.36x |
+| 3×3 stride 1, weight gradient (same bits) | 1.09–1.18x | 1.09–1.11x |
+| 1×1, weight gradient | 1.30–1.35x | 1.50–1.51x |
+| depthwise 3×3, input gradient | 2.61–2.65x | 2.39–2.46x |
+| depthwise 3×3, weight gradient | 2.80x | 2.18–2.21x |
+| all convs of the step, forward included | 1.12x | 1.14–1.15x |
+
+The same program on 14 dense shapes of 1 to 36 output pixels at batch 8 to 1024 gives weight gradients 1.21–3.00x as
+fast on 1 thread and 1.19–3.61x on 8. An infinity or a NaN in a dense conv's input or gradient makes its weight
+gradient 4 to 11 times slower.
 
 ### Reusing the Small detector's coarse maps on CPU
 

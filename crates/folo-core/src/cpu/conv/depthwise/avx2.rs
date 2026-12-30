@@ -136,7 +136,7 @@ def_avx2_row_ops!(mul_add_row_avx2, mul_add_stride2_avx2; extra: (wv: f32); scal
 def_avx2_row_ops!(add_row_avx2, add_stride2_avx2; extra: (); scale_v: |s| s; scale_s: |s| s);
 
 /// Add `Σ g · x` over eight-column steps `cols` to `acc[row][kx]`, for `x` at `rows[row] + col + kx`. Lanes of the last
-/// step outside `tail` are skipped.
+/// step outside `cols` are skipped.
 ///
 /// # Safety
 /// The CPU supports AVX2 and FMA, `gp` holds `cols.end` floats and every row `cols.end + 2`.
@@ -176,6 +176,10 @@ unsafe fn add_taps_avx2<const ROWS: usize>(
     *acc = sums;
 }
 
+/// Steps [`wgrad_k3_avx2`] adds to one lane before it folds them into the plane's sums. One running sum over a large
+/// plane loses the low bits of every later term: 5e-4 of a constant 640×640 plane.
+const FOLD_STEPS: usize = 256;
+
 /// One plane's weight gradient for a 3×3 kernel with horizontal stride and dilation 1: `Σ gp[oy, ox] · xp[iy, ix]` for
 /// each of the nine taps, all of them summed in registers in one pass over the plane. Taps outside the input are
 /// skipped rather than multiplied by zero, so an infinite gradient at the border stays out of them.
@@ -186,7 +190,8 @@ pub(super) fn wgrad_k3_avx2(xp: &[f32], gp: &[f32], g: &ConvGeom) -> [f32; 9] {
     // Columns whose three taps are all inside the input.
     let lo = pw.min(g.ow);
     let hi = (g.w + pw).saturating_sub(2).clamp(lo, g.ow);
-    let mut acc = [[_mm256_setzero_ps(); 3]; 3];
+    let zero = [[_mm256_setzero_ps(); 3]; 3];
+    let (mut acc, mut total, mut steps) = (zero, zero, 0);
     let mut border = [[0f32; 3]; 3];
     for oy in 0..g.oh {
         let grow = &gp[oy * g.ow..(oy + 1) * g.ow];
@@ -206,6 +211,13 @@ pub(super) fn wgrad_k3_avx2(xp: &[f32], gp: &[f32], g: &ConvGeom) -> [f32; 9] {
         }
         // Column `ox` reads `row[ox - pw..ox - pw + 3]`, and `hi - pw + 2 <= w`.
         let (gin, cols) = (&grow[lo..hi], 0..hi - lo);
+        steps += cols.len().div_ceil(8);
+        if steps > FOLD_STEPS {
+            for (t, a) in total.as_flattened_mut().iter_mut().zip(acc.as_flattened()) {
+                *t = _mm256_add_ps(*t, *a);
+            }
+            (acc, steps) = (zero, cols.len().div_ceil(8));
+        }
         if let [Some(a), Some(b), Some(c)] = rows {
             let rows = [a, b, c].map(|r| r[lo - pw..hi - pw + 2].as_ptr());
             // SAFETY: AVX2+FMA enabled; `gin` holds `hi - lo` floats and each row two more.
@@ -221,8 +233,9 @@ pub(super) fn wgrad_k3_avx2(xp: &[f32], gp: &[f32], g: &ConvGeom) -> [f32; 9] {
     }
     std::array::from_fn(|t| {
         let mut lanes = [0f32; 8];
+        let sum = _mm256_add_ps(total[t / 3][t % 3], acc[t / 3][t % 3]);
         // SAFETY: `lanes` holds 8 floats.
-        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc[t / 3][t % 3]) };
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), sum) };
         lanes.iter().fold(border[t / 3][t % 3], |s, v| s + v)
     })
 }

@@ -1,8 +1,10 @@
-//! Every conv of one folo-n training step (320 px, batch 8), forward and both gradients, weighted by its call count:
+//! All 87 convs of one folo-n training step (320 px, batch 8, 80 classes), C2PSA's included, forward and both
+//! gradients, weighted by their call counts:
 //! `cargo bench -p folo-core --bench conv_train`. `RAYON_NUM_THREADS` sets the pool, `FOLO_BENCH_BUDGET_MS` (default
 //! 40) the time per shape and direction, and an argument filters by group (`k3s1`, `k3s2`, `1x1`, `dw`) or by a
 //! shape prefix such as `"64->64 k3 s2"`.
-//! `FOLO_BENCH_TOTALS=1` prints the group totals only, for alternating two builds.
+//! `FOLO_BENCH_TOTALS=1` prints the group totals only, for alternating two builds. On a shared machine, link both
+//! versions of the crate into one program and alternate them call by call, as for the ratios in docs/CORE.md.
 
 use std::hint::black_box;
 
@@ -28,11 +30,13 @@ const SHAPES: &[Shape] = &[
     ("1x1", 64, 80, 1, 1, 40, 1),    ("1x1", 80, 80, 1, 1, 40, 2),    ("1x1", 128, 128, 1, 1, 20, 1),
     ("1x1", 64, 32, 1, 1, 20, 2),    ("1x1", 64, 64, 1, 1, 20, 2),    ("1x1", 192, 128, 1, 1, 20, 4),
     ("1x1", 384, 128, 1, 1, 20, 1),  ("1x1", 128, 80, 1, 1, 20, 1),   ("1x1", 80, 80, 1, 1, 20, 2),
-    ("1x1", 256, 256, 1, 1, 10, 1),  ("1x1", 128, 64, 1, 1, 10, 4),   ("1x1", 128, 128, 1, 1, 10, 2),
-    ("1x1", 384, 256, 1, 1, 10, 3),  ("1x1", 256, 128, 1, 1, 10, 1),  ("1x1", 512, 256, 1, 1, 10, 1),
+    ("1x1", 256, 256, 1, 1, 10, 3),  ("1x1", 128, 64, 1, 1, 10, 4),   ("1x1", 128, 128, 1, 1, 10, 3),
+    ("1x1", 384, 256, 1, 1, 10, 3),  ("1x1", 256, 128, 1, 1, 10, 2),  ("1x1", 512, 256, 1, 1, 10, 1),
     ("1x1", 256, 80, 1, 1, 10, 1),   ("1x1", 80, 80, 1, 1, 10, 2),    ("1x1", 64, 64, 1, 1, 10, 1),
+    ("1x1", 128, 256, 1, 1, 10, 2),
     ("dw", 64, 64, 3, 1, 40, 1),     ("dw", 80, 80, 3, 1, 40, 1),     ("dw", 128, 128, 3, 1, 20, 1),
     ("dw", 80, 80, 3, 1, 20, 1),     ("dw", 256, 256, 3, 1, 10, 1),   ("dw", 80, 80, 3, 1, 10, 1),
+    ("dw", 128, 128, 3, 1, 10, 1),
 ];
 
 const BATCH: usize = 8;
