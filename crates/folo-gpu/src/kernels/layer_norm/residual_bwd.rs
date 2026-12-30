@@ -1,5 +1,5 @@
 //! Differentiable backward GPU kernels for fused `Gated-Residual Add (+ optional delta_bias)`
-//! (`gated_res_bwd_dd`, `gated_res_bwd`, `split_col_sum_finish`) and mixed-dtype affine LayerNorm
+//! (`gated_res_bwd_dd`, `gated_res_bwd`) and mixed-dtype affine LayerNorm
 //! backward over interleaved `(mean, rstd)` stats (`norm_res_bwd_dx`, `norm_res_bwd_dwb`).
 //!
 //! - `gated_res_bwd`: fused single-pass coalesced `(32, 8)` split-K backward reading `G` once to
@@ -10,8 +10,12 @@
 //!   `STATS [outer, 2]`, using zero-barrier 2-row 64-thread `WARP_ROW` execution for `units <= 128`
 //!   (`d <= 512` with `VEC4`) and falling back to 256-thread cached/streaming/portable execution.
 //! - `norm_res_bwd_dwb`: mixed-dtype coalesced `(32, 8)` split-K column reduction for `F32` `dweight`
-//!   and `dbias`, finishing multi-split pairs in 1 dispatch via `split_col_sum_finish`.
+//!   and `dbias`, finishing multi-split pairs in 1 dispatch via `split_col_sum_finish` (`kernels::split_sum`).
+//!
+//! `norm_bwd_one_pass` (`one_pass_bwd`) replaces the last two where it fits: 32-wide subgroups, `d <= 1024` (`d <= 256`
+//! when `d % 4 != 0`), from 256 rows on, with every gradient wanted.
 
+use super::one_pass_bwd::{OnePassBwd, RowStats, norm_backward_one_pass, one_pass_fits};
 use super::residual::{check_no_rw_alias, check_warp_row_grid, vec4_io};
 use super::shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, param_f32_prelude};
 use super::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, NORM_ROW_CACHE_MAX, NORM_WARP_CACHE_MAX};
@@ -21,7 +25,7 @@ use crate::error::{GpuError, Result};
 use crate::kernels::gemm::check_dtype;
 use crate::kernels::{
     WGSL_LANE_SUM, WGSL_MAIN_1D, check_storage_buf, check_storage_slots, check_u32_span, emit_binds, prod,
-    push_uz, spec_opt_flags, split_k_plan, strided, use_subgroups, wg_entry, wg256_entry,
+    push_uz, spec_opt_flags, split_k_plan, split_sum, strided, use_subgroups, wg_entry, wg256_entry,
     wg256_reduce_sum_fn, wgsl_sh_decls, wgsl_sum8_col,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
@@ -32,8 +36,6 @@ static GATED_RES_BWD_DD: KernelDef =
     KernelDef::generated("gated_res_bwd_dd", &[R, R, RW], gen_gated_res_bwd_dd);
 static GATED_RES_BWD: KernelDef =
     KernelDef::generated("gated_res_bwd", &[R, R, R, R, RW, RW, RW], gen_gated_res_bwd);
-static SPLIT_COL_SUM_FINISH: KernelDef =
-    KernelDef::generated("split_col_sum_finish", &[R, R, RW, RW], gen_split_col_sum_finish);
 static NORM_RES_BWD_DX: KernelDef =
     KernelDef::generated("norm_res_bwd_dx", &[R, R, R, R, RW], gen_norm_res_bwd_dx);
 static NORM_RES_BWD_DWB: KernelDef =
@@ -41,7 +43,7 @@ static NORM_RES_BWD_DWB: KernelDef =
 
 /// Residual-backward kernel definitions registered into `layer_norm::DEFS`.
 pub(super) static RESIDUAL_BWD_DEFS: &[&KernelDef] =
-    &[&GATED_RES_BWD_DD, &GATED_RES_BWD, &SPLIT_COL_SUM_FINISH, &NORM_RES_BWD_DX, &NORM_RES_BWD_DWB];
+    &[&GATED_RES_BWD_DD, &GATED_RES_BWD, &NORM_RES_BWD_DX, &NORM_RES_BWD_DWB];
 
 fn gen_gated_res_bwd_dd(s: &Spec) -> String {
     let vec = s.get_bool("VEC4");
@@ -145,28 +147,6 @@ fn gen_gated_res_bwd(s: &Spec) -> String {
          \x20   let out_i = sidx * units + col;\n\
          {out_wr}\
          \x20 }}\n\
-         }}\n"
-    )
-}
-
-fn gen_split_col_sum_finish(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let pf = param_f32_prelude(vec);
-    let binds = emit_binds(&[("PA", "PF"), ("PB", "PF")], &[("OA", "PF"), ("OB", "PF")]);
-    format!(
-        "{pf}{binds}{WGSL_MAIN_1D}\
-         \x20 let col = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 let units = pu(0u); let splits = pu(1u);\n\
-         \x20 if (col >= units) {{ return; }}\n\
-         \x20 var sa = vec4<f32>(0.0); var sb = vec4<f32>(0.0);\n\
-         \x20 let do_a = (MODE & 1u) != 0u; let do_b = (MODE & 2u) != 0u;\n\
-         \x20 for (var sp = 0u; sp < splits; sp += 1u) {{\n\
-         \x20   let p = sp * units + col;\n\
-         \x20   if (do_a) {{ sa += PF4(PA[p]); }}\n\
-         \x20   if (do_b) {{ sb += PF4(PB[p]); }}\n\
-         \x20 }}\n\
-         \x20 if (do_a) {{ OA[col] = PFOUT(sa); }}\n\
-         \x20 if (do_b) {{ OB[col] = PFOUT(sb); }}\n\
          }}\n"
     )
 }
@@ -363,33 +343,6 @@ fn gen_norm_res_bwd_dwb(s: &Spec) -> String {
     )
 }
 
-fn dispatch_split_col_finish(
-    ctx: &GpuContext,
-    parts: (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
-    outs: (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
-    units: usize,
-    splits: usize,
-    vec4: bool,
-) -> Result<()> {
-    let (part_a, part_b) = parts;
-    let (out_a, out_b) = outs;
-    let mode = u32::from(out_a.is_some()) | (u32::from(out_b.is_some()) << 1);
-    debug_assert!(mode != 0);
-    let dummy = ctx.dummy();
-    let sc0 = out_a.is_none().then(|| ctx.alloc(16)).transpose()?;
-    let sc1 = out_b.is_none().then(|| ctx.alloc(16)).transpose()?;
-    let oa = out_a.unwrap_or_else(|| sc0.as_ref().unwrap().raw());
-    let ob = out_b.unwrap_or_else(|| sc1.as_ref().unwrap().raw());
-    let k = ctx.kernel(&SPLIT_COL_SUM_FINISH, Spec::new().u32("MODE", mode).bool("VEC4", vec4))?;
-    let p = push_uz(Params::new(), &[units, splits])?;
-    ctx.dispatch(
-        &k,
-        &[part_a.unwrap_or(dummy), part_b.unwrap_or(dummy), oa, ob],
-        &p,
-        ctx.grid_1d(units as u64, 256)?,
-    )
-}
-
 /// Configuration for [`gated_residual_add_backward`].
 #[derive(Clone, Copy, Debug)]
 pub struct GatedResBwdConfig {
@@ -552,13 +505,12 @@ pub fn gated_residual_add_backward(
     )?;
 
     if splits > 1 {
-        dispatch_split_col_finish(
+        split_sum::split_col_sum_finish(
             ctx,
             (part_db.as_ref().map(|b| b.raw()), part_gt.as_ref().map(|b| b.raw())),
             (d_db, d_gate),
-            units,
             splits,
-            vec4,
+            cfg.d,
         )?;
     }
     Ok(())
@@ -653,6 +605,16 @@ pub fn norm_residual_ln_backward(
         check_u32_span(stats_len, OP)?;
     }
 
+    if let (Some(x), Some(stats), Some(dx), Some(dweight), Some(_)) = (x, stats, dx, dweight, dbias)
+        && one_pass_fits(ctx, cfg.outer, units)
+    {
+        let (x, g, stats) = ((x, cfg.x_dtype), (g, cfg.g_dtype), RowStats::Pairs(stats));
+        let (outer, d) = (cfg.outer, cfg.d);
+        return norm_backward_one_pass(
+            ctx,
+            &OnePassBwd { x, g, weight, stats, dx, dweight, dbias, outer, d },
+        );
+    }
     if let Some(dx_b) = dx {
         let sg = use_subgroups(ctx);
         let warp_row = sg && units <= NORM_WARP_CACHE_MAX;
@@ -707,13 +669,12 @@ pub fn norm_residual_ln_backward(
     let p_dwb = push_uz(Params::new(), &[cfg.outer, units, col_groups, splits, chunk])?;
     ctx.dispatch(&k_dwb, &[x_buf, g, s_buf, ow, ob], &p_dwb, ctx.grid_1d(groups as u64 * 256, 256)?)?;
     if splits > 1 {
-        dispatch_split_col_finish(
+        split_sum::split_col_sum_finish(
             ctx,
             (part_w.as_ref().map(|b| b.raw()), part_b.as_ref().map(|b| b.raw())),
             (dweight, dbias),
-            units,
             splits,
-            vec4,
+            cfg.d,
         )?;
     }
     Ok(())
@@ -731,7 +692,6 @@ mod tests {
                 &GATED_RES_BWD,
                 Spec::new().flags(&["NEED_DD", "NEED_DB", "NEED_GATE", "HAS_DB", "HAS_GATE", "VEC4"], true),
             ),
-            (&SPLIT_COL_SUM_FINISH, Spec::new().u32("MODE", 3).bool("VEC4", true)),
             (&NORM_RES_BWD_DX, Spec::new().flags(&["HAS_W", "VEC4", "CACHE"], true)),
             (&NORM_RES_BWD_DX, Spec::new().flags(&["HAS_W", "VEC4", "CACHE"], false)),
             (&NORM_RES_BWD_DWB, Spec::new().u32("MODE", 3).bool("VEC4", true)),

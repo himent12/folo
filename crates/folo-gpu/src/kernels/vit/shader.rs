@@ -39,14 +39,39 @@ fn zero_expr(vec4: bool, f16: bool) -> &'static str {
     }
 }
 
+/// Unpacks the windowed layout's parameters (`pu(4u)` to `pu(10u)`).
+pub(super) fn wgsl_window_params() -> &'static str {
+    "  let num_win = pu(4u); let nw_w = pu(5u); let wh = pu(6u); let ww = pu(7u);\n\
+     \x20 let gw = pu(8u); let num_reg = pu(9u); let seq_w = pu(10u);\n"
+}
+
+/// `src`: where the windowed layout keeps unit `j` of head `hi` for the spatial token `tok` of image `bi`.
+pub(super) fn wgsl_window_src() -> &'static str {
+    "    let sp = tok - num_reg; let y = sp / gw; let x = sp - y * gw;\n\
+     \x20   let wy = y / wh; let ry = y - wy * wh; let wx = x / ww; let rx = x - wx * ww;\n\
+     \x20   let wi = wy * nw_w + wx; let si = num_reg + ry * ww + rx;\n\
+     \x20   let src = (((bi * num_win + wi) * heads + hi) * seq_w + si) * hd_u + j;\n"
+}
+
 fn gen_vit_qkv_split(spec: &Spec) -> String {
+    gen_split(spec, false)
+}
+
+/// The QKV split, of `QKV + BIAS` when `bias` (`T_F16` and `B_F16` then give the two dtypes).
+pub(super) fn gen_split(spec: &Spec, bias: bool) -> String {
     let vec4 = spec.get_bool("VEC4");
     let f16 = spec.is_f16();
     let windowed = spec.get_bool("WINDOWED");
-    let elem = elem_alias(vec4, f16);
     let mut s = String::with_capacity(1536);
-    let _ = writeln!(s, "alias E = {elem};");
-    s.push_str(&emit_binds(&[("QKV", "E")], &[("Q_OUT", "E"), ("K_OUT", "E"), ("V_OUT", "E")]));
+    let outs = [("Q_OUT", "E"), ("K_OUT", "E"), ("V_OUT", "E")];
+    if bias {
+        s.push_str(&typed_io("E", "VE", Some("OUT"), f16 && spec.get_bool("T_F16"), vec4));
+        s.push_str(&typed_io("EB", "VB", None, f16 && spec.get_bool("B_F16"), vec4));
+        s.push_str(&emit_binds(&[("QKV", "E"), ("BIAS", "EB")], &outs));
+    } else {
+        let _ = writeln!(s, "alias E = {};", elem_alias(vec4, f16));
+        s.push_str(&emit_binds(&[("QKV", "E")], &outs));
+    }
     s.push_str(WGSL_MAIN_1D);
     s.push_str(
         "  let gid = linear_id(wid, nwg, lid, 256u);\n\
@@ -76,12 +101,18 @@ fn gen_vit_qkv_split(spec: &Spec) -> String {
              \x20 let src_q = (bi * total_n + ni) * (3u * c_u) + hi * hd_u + j;\n",
         );
     }
-    s.push_str(
+    s.push_str(if bias {
+        "  let bc = hi * hd_u + j;\n\
+         \x20 Q_OUT[gid] = OUT(VE(QKV[src_q]) + VB(BIAS[bc]));\n\
+         \x20 K_OUT[gid] = OUT(VE(QKV[src_q + c_u]) + VB(BIAS[bc + c_u]));\n\
+         \x20 V_OUT[gid] = OUT(VE(QKV[src_q + 2u * c_u]) + VB(BIAS[bc + 2u * c_u]));\n\
+         }\n"
+    } else {
         "  Q_OUT[gid] = QKV[src_q];\n\
          \x20 K_OUT[gid] = QKV[src_q + c_u];\n\
          \x20 V_OUT[gid] = QKV[src_q + 2u * c_u];\n\
-         }\n",
-    );
+         }\n"
+    });
     s
 }
 
@@ -120,17 +151,15 @@ fn gen_vit_qkv_pack_bwd(spec: &Spec) -> String {
     }
     let _ = writeln!(
         s,
-        "  let num_win = pu(4u); let nw_w = pu(5u); let wh = pu(6u); let ww = pu(7u);\n\
-         \x20 let gw = pu(8u); let num_reg = pu(9u); let seq_w = pu(10u);\n\
+        "{}\
          \x20 if (tok >= num_reg) {{\n\
-         \x20   let sp = tok - num_reg; let y = sp / gw; let x = sp - y * gw;\n\
-         \x20   let wy = y / wh; let ry = y - wy * wh; let wx = x / ww; let rx = x - wx * ww;\n\
-         \x20   let wi = wy * nw_w + wx; let si = num_reg + ry * ww + rx;\n\
-         \x20   let src = (((bi * num_win + wi) * heads + hi) * seq_w + si) * hd_u + j;\n\
+         {}\
          \x20   D_QKV[dst_q] = {q_direct};\n\
          \x20   D_QKV[dst_q + c_u] = {k_direct};\n\
          \x20   D_QKV[dst_q + 2u * c_u] = {v_direct};\n\
-         \x20 }} else {{"
+         \x20 }} else {{",
+        wgsl_window_params(),
+        wgsl_window_src(),
     );
     if has_dq {
         s.push_str("    var aq = vec4<f32>(0.0);\n");

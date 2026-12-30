@@ -43,6 +43,16 @@ pub struct VitBlock {
     pub(super) window_mask_cache: WindowMaskCache,
 }
 
+/// `qkv` with the bias that no fused attention has taken yet, in `qkv`'s dtype. Like the fused split, it adds in `F32`
+/// and rounds once, so the bias gradient is an `F32` sum, and a device without `shader-f16` can add at all.
+fn add_qkv_bias(qkv: &Tensor, bias: Option<&Tensor>) -> folo_core::Result<Tensor> {
+    let Some(bias) = bias else { return Ok(qkv.clone()) };
+    folo_core::with_autocast(false, || {
+        let sum = to_f32(qkv.clone())?.add(&to_f32(bias.clone())?)?;
+        to_dtype_if_needed(sum, qkv.dtype())
+    })
+}
+
 impl VitBlock {
     /// Build a `VitBlock(dim, heads, mlp_ratio, window_size)` with `ls1`/`ls2` initialized to [`VIT_LAYERSCALE_INIT`].
     pub fn new(
@@ -147,6 +157,7 @@ impl VitBlock {
     fn run_masked_attn(
         &self,
         qkv: &Tensor,
+        qkv_bias: Option<&Tensor>,
         (b, num_win, seq): (usize, usize, usize),
         scale: f32,
         mask: &Tensor,
@@ -154,9 +165,13 @@ impl VitBlock {
     ) -> folo_core::Result<Tensor> {
         let (c, h, hd, batch, attn_dt) = (self.dim, self.heads, self.head_dim(), b * num_win, qkv.dtype());
         let key_mask = mask.reshape([num_win, seq])?;
-        if fuse_attn && let Some(out) = folo_gpu::try_vit_qkv_flash_attn_key_mask(qkv, h, &key_mask, scale)? {
+        if fuse_attn
+            && let Some(out) =
+                folo_gpu::try_vit_qkv_bias_flash_attn_key_mask(qkv, qkv_bias, h, &key_mask, scale)?
+        {
             return Ok(out);
         }
+        let qkv = &add_qkv_bias(qkv, qkv_bias)?;
         let view = |off| qkv.narrow(2, off, c)?.reshape([batch, seq, h, hd])?.transpose(1, 2);
         let (q, k, v) = (view(0)?, view(c)?, view(2 * c)?);
         if fuse_attn
@@ -224,14 +239,7 @@ impl VitBlock {
             })?)
         };
 
-        let qkv = to_dtype_if_needed(lin(&self.qkv, &layer_norm_f32(&self.norm1, x)?)?, attn_dt)?;
         let wp = WindowPlan::resolve(gh, gw, self.window_size);
-        let pad_mask = wp
-            .is_padded()
-            .then(|| {
-                cached_window_mask(&self.window_mask_cache, qkv.device(), gh, gw, self.window_size, num_reg)
-            })
-            .transpose()?;
         let slots = folo_gpu::effective_storage_slots(x.device()).unwrap_or(0);
         let (fuse_attn, fuse_nr, fuse_add, fuse_act) = (
             !in_checkpoint || slots >= 8,
@@ -239,14 +247,39 @@ impl VitBlock {
             !in_checkpoint || slots >= 7,
             !in_checkpoint || slots >= 5,
         );
+        let padded = wp.is_padded() && !wp.is_global();
+        // In training, the fused attention also adds the `qkv` bias and sums its gradient. Both passes of a checkpoint
+        // must do so: `Linear` rounds an `F32` bias to `F16` before it adds, the fused split only afterwards.
+        let (qkv, qkv_bias) = {
+            let n1 = align_input_dtype(&layer_norm_f32(&self.norm1, x)?, self.qkv.weight.dtype())?;
+            if fuse_attn && x.device().is_gpu() && (in_checkpoint || folo_core::is_grad_enabled()) {
+                linear_no_bias_gpu(&self.qkv, &n1)?
+            } else {
+                (self.qkv.forward(&n1)?, None)
+            }
+        };
+        // A cast between the projection and the bias could overflow where their sum would not.
+        let (qkv, qkv_bias) =
+            if qkv.dtype() == attn_dt { (qkv, qkv_bias) } else { (add_qkv_bias(&qkv, qkv_bias)?, None) };
+        let qkv = to_dtype_if_needed(qkv, attn_dt)?;
+        let pad_mask = wp
+            .is_padded()
+            .then(|| {
+                cached_window_mask(&self.window_mask_cache, qkv.device(), gh, gw, self.window_size, num_reg)
+            })
+            .transpose()?;
         let attn = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
             let win_opt = (!wp.is_global() && !wp.is_padded()).then_some((gh, gw, wp.wh, wp.ww, num_reg));
             if fuse_attn
-                && (wp.is_global() || !wp.is_padded())
-                && let Some(y) = folo_gpu::try_vit_qkv_flash_attn(&qkv, self.heads, scale, win_opt)?
+                && !padded
+                && let Some(y) =
+                    folo_gpu::try_vit_qkv_bias_flash_attn(&qkv, qkv_bias, self.heads, scale, win_opt)?
             {
                 return Ok(y);
             }
+            // Padded windows hand the bias on to the masked attention.
+            let (qkv, qkv_bias) =
+                if padded { (qkv.clone(), qkv_bias) } else { (add_qkv_bias(&qkv, qkv_bias)?, None) };
             if wp.is_global() {
                 return self.run_flash_attn(&qkv, b, total_n, scale);
             }
@@ -275,7 +308,7 @@ impl VitBlock {
             };
             let run_win_attn = |qkv_w: &Tensor, seq_w: usize| -> folo_core::Result<Tensor> {
                 if let Some(mask) = pad_mask.as_ref() {
-                    self.run_masked_attn(qkv_w, (b, num_win, seq_w), scale, mask, fuse_attn)
+                    self.run_masked_attn(qkv_w, qkv_bias, (b, num_win, seq_w), scale, mask, fuse_attn)
                 } else {
                     self.run_flash_attn(qkv_w, b * num_win, seq_w, scale)
                 }

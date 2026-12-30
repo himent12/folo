@@ -13,7 +13,7 @@
 //!    `dx` (recomputing pre-activation `z` in registers when `act != None` so no extra `[N, C, H, W]` tensor
 //!    is saved), register-cached when `units <= 1024`.
 //! 2. Without FiLM: `gn_bwd_dwb` / `gn_bwd_param` (or `gn_act_bwd_dwb` / `gn_act_bwd_param` when `act != None`)
-//!    reduces `(N, H, W)` per channel with split-K finishing via `reduce::reduce_as`.
+//!    reduces `(N, H, W)` per channel with split-K finishing in `split_col_sum_finish`.
 //! 3. With FiLM: `gn_film_bwd_nc` reduces `(H, W)` per `(split, n, c)` in a single pass over `X` and `G` into
 //!    a compact packed `F32` scratch buffer `PART`, followed by tiny `gn_film_bwd_reduce_c` (`dw`/`db`) and
 //!    `gn_film_bwd_reduce_nc` (`dfilm_scale`/`dfilm_shift`) finishing passes.
@@ -34,7 +34,7 @@ mod split_shader;
 use super::layer_norm::{check_eps, check_param_buf};
 use super::{
     check_storage_buf, check_storage_slots, check_strided_param_buf, check_u32_span, prod, push_uz,
-    run_split_sum_pair, spec_opt_flags, split_k_plan, strided, use_subgroups,
+    spec_opt_flags, split_k_plan, split_sum, strided, use_subgroups,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -662,7 +662,7 @@ pub fn group_norm_film_act_backward(
         (None, None) => unreachable!(),
     };
     let k = ctx.kernel(def, spec)?;
-    run_split_sum_pair(ctx, splits, c, outs, |o0, o1| {
+    split_sum::run_split_sum_pair(ctx, splits, c, outs, |o0, o1| {
         let mut bufs = [ctx.dummy(); 7];
         let mut n_b = if with_act {
             bufs[..5].copy_from_slice(&[x, grad, wb, bb, stats]);

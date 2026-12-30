@@ -6,7 +6,7 @@ use super::super::{
 };
 use crate::pipeline::Spec;
 
-pub(super) fn param_f32_prelude(vec: bool) -> &'static str {
+pub(in crate::kernels) fn param_f32_prelude(vec: bool) -> &'static str {
     if vec {
         "alias PF = vec4<f32>;\nfn PF4(x: PF) -> vec4<f32> { return x; }\nfn PFOUT(v: vec4<f32>) -> PF { return v; }\n"
     } else {

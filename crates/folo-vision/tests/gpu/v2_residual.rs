@@ -10,9 +10,10 @@ use folo_vision::model::v2::{
     AifiBlock, AreaAttentionBlock, CDN_ATTN_MASK_VALUE, FoloV2Config, FoloV2Model, SparseRefineLayer,
 };
 
-use crate::common::gpu::{close_tensor, with_locked_gpu};
+use crate::common::gpu::{close_scale, close_tensor, f32s, with_locked_gpu};
 
 mod padded_window;
+mod qkv_bias;
 
 fn fill_non_zero_bias(m: &dyn Module, seed: u64) {
     let mut rng = Rng::seed(seed);
@@ -274,8 +275,14 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
                 );
             }
 
-            assert!(fwd_ops.contains(&"vit_qkv_split"), "{tag}: missing vit_qkv_split in {fwd_ops:?}");
-            assert!(bwd_ops.contains(&"vit_qkv_pack_bwd"), "{tag}: missing vit_qkv_pack_bwd in {bwd_ops:?}");
+            assert!(
+                fwd_ops.contains(&"vit_qkv_split_bias"),
+                "{tag}: missing vit_qkv_split_bias in {fwd_ops:?}"
+            );
+            assert!(
+                bwd_ops.contains(&"vit_qkv_pack_bias_bwd"),
+                "{tag}: missing vit_qkv_pack_bias_bwd in {bwd_ops:?}"
+            );
             if ws > 0 {
                 assert!(fwd_ops.contains(&"vit_win_unpart_fwd"), "{tag}: missing vit_win_unpart_fwd");
                 assert!(bwd_ops.contains(&"vit_win_unpart_bwd"), "{tag}: missing vit_win_unpart_bwd");
@@ -365,8 +372,11 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
             let g_ck = loss_c.mul_scalar(scale).unwrap().backward().unwrap();
             let ck_bwd_ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
 
-            // Checkpointed forward runs under `no_grad` -> `vit_qkv_split`, `vit_win_unpart_fwd`, `norm_res_fwd`, `gated_res_add`.
-            assert!(ck_fwd_ops.contains(&"vit_qkv_split"), "{mlbl}: ckpt fwd missing vit_qkv_split");
+            // Checkpointed forward runs under `no_grad` -> `vit_qkv_split_bias`, `vit_win_unpart_fwd`, `norm_res_fwd`, `gated_res_add`.
+            assert!(
+                ck_fwd_ops.contains(&"vit_qkv_split_bias"),
+                "{mlbl}: ckpt fwd missing vit_qkv_split_bias"
+            );
             assert!(
                 ck_fwd_ops.contains(&"vit_win_unpart_fwd"),
                 "{mlbl}: ckpt fwd missing vit_win_unpart_fwd"
@@ -376,12 +386,15 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
             }
             assert!(ck_fwd_ops.contains(&"bias_act_fwd"), "{mlbl}: ckpt fwd missing bias_act_fwd");
             assert!(ck_fwd_ops.contains(&"gated_res_add"), "{mlbl}: ckpt fwd missing gated_res_add");
-            // Checkpointed backward recomputes under `with_grad` -> `vit_qkv_split` + `vit_qkv_pack_bwd` + `norm_res_train_fwd` + `bias_act_bwd` + `gated_res_bwd`!
+            // Checkpointed backward recomputes under `with_grad` -> `vit_qkv_split_bias` + `vit_qkv_pack_bias_bwd` + `norm_res_train_fwd` + `bias_act_bwd` + `gated_res_bwd`!
             assert!(
-                ck_bwd_ops.contains(&"vit_qkv_split"),
-                "{mlbl}: ckpt bwd missing recompute vit_qkv_split"
+                ck_bwd_ops.contains(&"vit_qkv_split_bias"),
+                "{mlbl}: ckpt bwd missing recompute vit_qkv_split_bias"
             );
-            assert!(ck_bwd_ops.contains(&"vit_qkv_pack_bwd"), "{mlbl}: ckpt bwd missing vit_qkv_pack_bwd");
+            assert!(
+                ck_bwd_ops.contains(&"vit_qkv_pack_bias_bwd"),
+                "{mlbl}: ckpt bwd missing vit_qkv_pack_bias_bwd"
+            );
             assert!(
                 ck_bwd_ops.contains(&"vit_win_unpart_bwd"),
                 "{mlbl}: ckpt bwd missing vit_win_unpart_bwd"
@@ -570,7 +583,7 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
         // 2. 8-buffer WebGPU adapter consistency under `grad_checkpoint`:
         //    Cap effective storage slots to 8 and verify BOTH checkpoint passes (`with_no_grad`
         //    forward and `with_grad` recomputation) skip `norm_res_{fwd,train_fwd}` identically,
-        //    still fuse `vit_qkv_split`/`vit_win_unpart`/`gated_res_add`, and match uncheckpointed.
+        //    still fuse `vit_qkv_split_bias`/`vit_win_unpart`/`gated_res_add`, and match uncheckpointed.
         let _cap = StorageCapGuard(folo_gpu::set_storage_slots_cap(Some(8)));
         assert_eq!(folo_gpu::effective_storage_slots(dev), Some(8));
 
@@ -643,9 +656,9 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
                 "8-buf {mlbl} ckpt bwd must decompose norm_res: {bwd_ops:?}"
             );
             // Both passes still fuse QKV/windowed FlashAttention, `bias_act`, and `gated_res_add`.
-            assert!(fwd_ops.contains(&"vit_qkv_split") && fwd_ops.contains(&"vit_win_unpart_fwd"));
+            assert!(fwd_ops.contains(&"vit_qkv_split_bias") && fwd_ops.contains(&"vit_win_unpart_fwd"));
             assert!(fwd_ops.contains(&"bias_act_fwd") && fwd_ops.contains(&"gated_res_add"));
-            assert!(bwd_ops.contains(&"vit_qkv_pack_bwd") && bwd_ops.contains(&"vit_win_unpart_bwd"));
+            assert!(bwd_ops.contains(&"vit_qkv_pack_bias_bwd") && bwd_ops.contains(&"vit_win_unpart_bwd"));
             assert!(bwd_ops.contains(&"bias_act_bwd") && bwd_ops.contains(&"gated_res_bwd"));
 
             let tol = if use_amp { 2e-2 } else { 5e-4 };
