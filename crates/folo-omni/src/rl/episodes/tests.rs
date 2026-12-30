@@ -114,7 +114,10 @@ fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
     let mut truncated = cached.clone();
     truncated.episode.dones[0] = DoneFlag::Truncated;
     let sample_b = |eps: &[CachedRlEpisode], ac: &OmniActorCritic| {
-        sample_offline_critic_batch(eps, ac, 32, 0.9, 0.95, Device::Cpu, &mut Rng::seed(7)).unwrap().unwrap()
+        let draw = OfflineCriticDraw::sample(eps, ac, 32, 0.95, Device::Cpu, &mut Rng::seed(7));
+        let draw = draw.unwrap().unwrap();
+        let host = draw.bootstrap().to_vec();
+        draw.finish(eps, &host, 0.9, 0.95).unwrap()
     };
     let batch = sample_b(&[cached.clone(), truncated], &q_ac);
     for (act, tgt) in batch

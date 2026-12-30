@@ -5,14 +5,15 @@
 //! `bptt=1` & `bptt=2`, Self-Forcing `sf_steps=2`, EMA self-perceptual loss, `sota()`, `sota_v2()`,
 //! gradient accumulation) plus in-loop Joint validation (`val_psnr_1step` + `val_det_loss`).
 //!
-//! Run on GPU in release mode: `cargo bench -p folo-omni --bench omni_train_speed`
+//! Run on GPU in release mode: `cargo bench -p folo-omni --bench omni_train_speed -- [--cpu] [--only SUBSTRING]`
+//! `weights=` hashes the trained model, so two revisions with equal hashes trained bit-identically.
 
 mod common;
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::{init_bench_device, make_arena_omni, make_synth_arena, sync};
+use common::{WorkMeter, init_bench_device, make_arena_omni, make_synth_arena, module_hash, sync};
 use folo_api::OmniTrainMode;
 use folo_core::{DType, Device};
 use folo_data::world::WorldDataset;
@@ -105,15 +106,21 @@ fn run_train_case(case: &TrainCase, train_ds: Arc<dyn WorldDataset>, dev: Device
         OmniTrainer::new_world(make_model(case.size, case.memory_channels, 42), train_ds, None, cfg, None)
             .expect("OmniTrainer::new_world");
     let _ = trainer.run_steps(case.warmup_steps, None, None).expect("warmup");
-    sync(dev);
+    let meter = WorkMeter::start(dev);
     let t0 = Instant::now();
     let out = trainer.run_steps(case.bench_steps, None, None).expect("bench");
     sync(dev);
     let ms_per_step = t0.elapsed().as_secs_f64() * 1000.0 / (out.steps_taken.max(1) as f64);
+    let work = meter.report(out.steps_taken);
     let sps = ((case.batch_size * case.grad_accum * case.bptt_steps) as f64) * 1000.0 / ms_per_step;
     println!(
-        "{:<46} | {:7.2} ms/step | {:7.1} samples/s | loss={:.4} (skip={})",
-        case.label, ms_per_step, sps, out.final_train_loss.total, out.steps_skipped
+        "{:<46} | {:7.2} ms/step | {:7.1} samples/s | loss={:.4} (skip={}){work} weights={:016x}",
+        case.label,
+        ms_per_step,
+        sps,
+        out.final_train_loss.total,
+        out.steps_skipped,
+        module_hash(trainer.model())
     );
 }
 
@@ -204,10 +211,14 @@ fn main() {
             mk("Joint 128x128 B=4 AMP  sota_v2()", 128, 4, true, 5, 8, sota2),
         ]);
     }
-    for case in &cases {
+    let only = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1));
+    for case in cases.iter().filter(|c| only.is_none_or(|s| c.label.contains(s.as_str()))) {
         run_train_case(case, if case.size == 64 { ds64.clone() } else { ds128.clone() }, dev);
     }
 
+    if only.is_some() {
+        return;
+    }
     println!("\n=== 2. In-Loop Joint Validation (64x64 Nano, 4 val eps, horizon=8, 4-step Euler) ===");
     println!("{:-<108}", "");
     bench_validation(

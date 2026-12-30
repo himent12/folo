@@ -17,6 +17,7 @@ use super::super::batch::{
 };
 use super::super::config::OmniAdaptScope;
 use super::super::latent::auto_latent_encode_batch;
+use super::super::window::unscale_and_read;
 use super::{OmniTrainer, TrainDataSource};
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, ensure_omni};
@@ -491,7 +492,7 @@ impl OmniTrainer {
     }
 
     /// Resolve `pending` microbatch losses AND run `unscale_clip` + optimizer update in ONE
-    /// single GPU→CPU sync (`folo_gpu::download_many_deferred`) whenever running on GPU without
+    /// single GPU→CPU sync ([`unscale_and_read`]) whenever running on GPU without
     /// a due auxiliary vision batch, overlapping gradient scaling (`plan.apply()`) with readback.
     pub(super) fn flush_and_apply_window_no_aux(
         &mut self,
@@ -503,10 +504,7 @@ impl OmniTrainer {
             && pending
                 .iter()
                 .all(|(item, _)| matches!(item, PendingMicrobatchLoss::Deferred { known_finite: true, .. }));
-        if all_deferred_known_finite
-            && self.acc.has_grads()
-            && let Some(ctx) = folo_gpu::context_for(self.cfg.device)
-        {
+        if all_deferred_known_finite && self.acc.has_grads() && !self.cfg.device.is_cpu() {
             let (clip, inv_scale) = (self.cfg.grad_clip as f64, self.inv_scale(window_samples));
 
             let joined;
@@ -523,10 +521,10 @@ impl OmniTrainer {
                 joined = with_autocast(false, || Tensor::cat(&tensors, 0))?;
                 &joined
             };
-            if let Some((loss_tensor, grads_finite)) =
-                self.unscale_on_device(&ctx, inv_scale, clip, Some(joined_losses))?
+            if let Some((host, grads_finite)) =
+                unscale_and_read(&mut self.acc, self.cfg.device, inv_scale, clip, &[joined_losses])?
             {
-                let raw_vals = loss_tensor.expect("requested losses").to_vec::<f32>()?;
+                let raw_vals = host[0].to_vec::<f32>()?;
                 let values =
                     raw_vals.as_chunks::<NUM_LOSS_SLOTS>().0.iter().map(OmniLossTensors::values_from_array);
                 let window_finite = losses.resolve_window(pending, values);
@@ -536,44 +534,6 @@ impl OmniTrainer {
 
         let wf = flush_pending_window(pending, losses)?;
         self.apply_optimizer_step(window_samples, wf)
-    }
-
-    /// Submit the finite flag together with any pending losses. Clipping can
-    /// run during readback. A missing device plan leaves CPU fallback to the caller.
-    fn unscale_on_device(
-        &mut self,
-        ctx: &folo_gpu::GpuContext,
-        inv_scale: f32,
-        clip: f64,
-        losses: Option<&Tensor>,
-    ) -> Result<Option<(Option<Tensor>, bool)>> {
-        let download = |flag: &Tensor| {
-            if let Some(loss) = losses {
-                folo_gpu::download_many_deferred(ctx, &[loss, flag])
-            } else {
-                folo_gpu::download_many_deferred(ctx, &[flag])
-            }
-        };
-        let flag;
-        let mut downloads = if clip > 0.0 {
-            let Some(plan) = self.acc.unscale_clip_device_prepare(inv_scale, clip)? else {
-                return Ok(None);
-            };
-            let dl = download(plan.finite_scalar())?;
-            plan.apply()?;
-            ctx.flush();
-            dl
-        } else {
-            let Some(status) = self.acc.unscale_prepare_device(inv_scale)? else { return Ok(None) };
-            flag = status;
-            download(&flag)?
-        }
-        .into_iter();
-        let loss = losses.map(|_| downloads.next().expect("loss").finish()).transpose()?;
-        let status = downloads.next().expect("finite flag").finish()?;
-        let finite =
-            if clip > 0.0 { status.item::<f32>()?.is_finite() } else { status.to_vec::<u32>()?[0] == 0 };
-        Ok(Some((loss, finite)))
     }
 
     fn finish_optimizer_step(&mut self, finite: bool) -> Result<bool> {
@@ -596,15 +556,11 @@ impl OmniTrainer {
 
         let grads_finite = if !window_finite {
             false
-        } else if self.acc.has_grads()
-            && let Some(ctx) = folo_gpu::context_for(self.cfg.device)
-        {
-            match self.unscale_on_device(&ctx, inv_scale, clip, None)? {
+        } else {
+            match unscale_and_read(&mut self.acc, self.cfg.device, inv_scale, clip, &[])? {
                 Some((_, finite)) => finite,
                 None => self.acc.unscale_clip(inv_scale, clip)?,
             }
-        } else {
-            self.acc.unscale_clip(inv_scale, clip)?
         };
 
         self.finish_optimizer_step(window_finite && grads_finite)

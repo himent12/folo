@@ -9,8 +9,10 @@ use folo_data::world::Action;
 use folo_world::SampleConfig;
 
 use crate::error::{OmniError, Result};
-use crate::model::PreparedObjectPrior;
-use crate::rl::features::{extract_rl_features_from_ctx_mode, geospatial_static_externals};
+use crate::model::{FuturePyramid, PreparedObjectPrior};
+use crate::rl::features::{
+    extract_rl_features_from_ctx_mode, extract_rl_features_from_future_mode, geospatial_static_externals,
+};
 use crate::rl::{OmniRlFeatureMode, OmniRlFeatures};
 
 use super::super::helpers::{PreparedPriorTag, make_prepared_prior_tag};
@@ -129,6 +131,53 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         Ok((OmniRlFeatures::new(features)?, prior, next_n3))
     }
 
+    /// [`extract_rl_features_from_future_mode`] on the current memory. On a GPU the pooling is one recorded
+    /// plan, since a closed-loop rollout repeats it at every step.
+    pub(crate) fn future_policy_features(
+        &self,
+        future: &FuturePyramid,
+        prev_n3: Option<&Tensor>,
+        mode: OmniRlFeatureMode,
+    ) -> Result<OmniRlFeatures> {
+        let omni = self.model.omni_model();
+        let relations = mode == OmniRlFeatureMode::ObjectRelations;
+        let memory = self.state.memory.as_ref();
+        let (_, _, h3, w3) = future.f3.dims4()?;
+        if self.device.is_cpu() {
+            return extract_rl_features_from_future_mode(omni, future, prev_n3, memory, mode);
+        }
+        // Object relations read class maps only, and only they read the middle level.
+        let mut inputs = vec![&future.f3, &future.f5];
+        let f4_idx = push_opt_input(&mut inputs, relations.then_some(&future.f4));
+        let prev_idx = push_opt_input(&mut inputs, prev_n3.filter(|_| !relations));
+        let memory_idx = push_opt_input(&mut inputs, memory.filter(|_| !relations));
+        let key = [
+            8 | (u64::from(crate::model::fused_omni_ops_enabled()) << 1),
+            mode as u64,
+            u64::from(prev_idx.is_some()),
+            u64::from(memory_idx.is_some()),
+        ];
+        // Plain pooling reads no coordinate grids.
+        let geometry = if mode == OmniRlFeatureMode::LegacyPool {
+            Vec::new()
+        } else {
+            geospatial_static_externals(h3, w3, omni.config().num_classes, self.device, mode)?
+        };
+        let list_ext = |f: &mut dyn FnMut(&Tensor)| self.externals.iter().chain(&geometry).for_each(f);
+        let mut outs = self.perception_plans.run_many::<OmniError>(&key, &inputs, &list_ext, |ins| {
+            // Tensors that are not inputs are checked but never read.
+            let fp = FuturePyramid {
+                f3: ins[0].clone(),
+                f4: f4_idx.map_or(&future.f4, |i| ins[i]).clone(),
+                f5: ins[1].clone(),
+            };
+            let prev = prev_idx.map_or(prev_n3, |i| Some(ins[i]));
+            let memory = memory_idx.map_or(memory, |i| Some(ins[i]));
+            Ok(vec![extract_rl_features_from_future_mode(omni, &fp, prev, memory, mode)?.tensor])
+        })?;
+        OmniRlFeatures::new(outs.pop().ok_or_else(|| OmniError::Invalid("missing policy features".into()))?)
+    }
+
     pub(crate) fn step_imagination(
         &mut self,
         actions: &[Action],
@@ -153,7 +202,9 @@ mod tests {
     use crate::test_util::{
         make_img, max_diff, perturb_zero_inits, private_gpu_with, tensor_bits, tiny_disc_cfg,
     };
-    use crate::{OmniRlFeatureMode, extract_rl_features_from_batched_state_mode};
+    use crate::{
+        OmniRlFeatureMode, extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
+    };
 
     /// The CPU form is covered next to the dynamics step.
     #[test]
@@ -207,6 +258,63 @@ mod tests {
                         assert_eq!(bits(&got.reward_tensor), bits(&want.reward_tensor), "{label}");
                         assert_eq!(bits(&got.done_logits), bits(&want.done_logits), "{label}");
                     }
+                }
+                assert_eq!(eng.perception_plan_refusal(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_future_policy_features_match_unplanned_pooling() {
+        let Some((dev, ctx)) = private_gpu_with(249, None) else { return };
+        let _ng = no_grad();
+        let sample = SampleConfig::new(OdeSolver::Euler, 1);
+        let actions = [2, 0].map(Action::Discrete);
+        for dtype in [DType::F32, DType::F16] {
+            if dtype == DType::F16 && !ctx.caps().shader_f16 {
+                continue;
+            }
+            for memory_channels in [8, 0] {
+                let mut rng = Rng::seed(48);
+                let cfg = tiny_disc_cfg(3).with_memory_channels(memory_channels).with_reward_done(true);
+                let mut model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+                perturb_zero_inits(&model, 0.15, false, &mut rng);
+                model.to_dtype(dtype).unwrap();
+                model.to_device(dev).unwrap();
+                model.eval();
+                let mut eng = BatchedOmniRolloutEngine::new(model, sample, 2, 13).unwrap();
+                eng.reset_broadcast(&[make_img(1), make_img(3)], &[], None).unwrap();
+                let mut prev = None;
+                // Each mode runs unplanned, recorded, then replayed on different frames.
+                for step in 0..4 {
+                    let out = eng.step_imagination(&actions, &sample, true, None).unwrap();
+                    let future = out.future_pyramid.unwrap();
+                    let before = eng.perception_plan_replays();
+                    for mode in [
+                        OmniRlFeatureMode::LegacyPool,
+                        OmniRlFeatureMode::GeoSpatial,
+                        OmniRlFeatureMode::ObjectRelations,
+                    ] {
+                        let memory = eng.state().memory.as_ref();
+                        let want = extract_rl_features_from_future_mode(
+                            eng.omni_model(),
+                            &future,
+                            prev.as_ref(),
+                            memory,
+                            mode,
+                        )
+                        .unwrap();
+                        let got = eng.future_policy_features(&future, prev.as_ref(), mode).unwrap();
+                        assert_eq!(
+                            tensor_bits(&got.tensor),
+                            tensor_bits(&want.tensor),
+                            "{dtype} memory {memory_channels} {mode:?} step {step}"
+                        );
+                    }
+                    // The first step has no previous pyramid, so its plans differ from the later ones. Object
+                    // relations ignore the previous pyramid, so theirs replays one step sooner.
+                    assert_eq!(eng.perception_plan_replays() - before, [0, 0, 1, 3][step]);
+                    prev = Some(future.f3.detach());
                 }
                 assert_eq!(eng.perception_plan_refusal(), None);
             }
