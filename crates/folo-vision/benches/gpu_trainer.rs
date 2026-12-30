@@ -3,9 +3,13 @@
 //! (`FOLO_BENCH_ARCHS=folo-n,folo2-l+dinov2_s_reg4`, `FOLO_BENCH_MODES=f32,amp,o2o-amp,kd-amp,vfm-amp`,
 //! `FOLO_BENCH_IMGSZ=640`, `FOLO_BENCH_IMAGES=256`, `FOLO_BENCH_BATCH=16`, `FOLO_BENCH_ACC=4`,
 //! `FOLO_BENCH_WORKERS=2`). `kd-amp` distills from a seeded teacher of the same architecture and `vfm-amp` from a
-//! seeded 384-channel feature bank at P5 and P4. Peaks cover the training steps of epoch 2: `live` is what the step
-//! needs, `held` adds the buffers the pool keeps for reuse, and `auto-batch` is the estimate `--batch auto` plans
-//! with. `weights` hashes the trained weights and EMA, to compare two builds.
+//! seeded 384-channel feature bank at P5 and P4. Peaks cover the training steps of epoch 2 and count the pooled GPU
+//! buffers: `live` is what the step needs, `held` adds the buffers the pool keeps for reuse. Neither sees the mapped
+//! staging buffers of the feeder, so `device` is the most that wgpu's allocator had handed out after any step of
+//! epoch 1, staging included (sampling it is too slow for the timed epoch). `auto-batch` is the estimate
+//! `--batch auto` plans with. `weights` hashes the trained weights and EMA, to compare two builds. That says little
+//! while AMP is still lowering its loss scale, since a skipped step changes no weight: check `updates` and give short
+//! runs more steps (`FOLO_BENCH_ACC=1`).
 
 mod common;
 
@@ -25,8 +29,12 @@ use folo_vision::model::HeadMode;
 use folo_vision::train::{OptimizerChoice, estimate_training_footprint};
 use folo_vision::{AutoBatchRequest, TrainConfig, TrainData, TrainOptions, Trainer};
 
-fn make_data(images: usize, imgsz: u32) -> TrainData {
-    let cfg = SyntheticConfig {
+/// Channels of the seeded feature bank, as in DINOv2-S.
+const VFM_CHANNELS: usize = 384;
+
+/// The images of every mode: `images` to train on and 16 to validate.
+fn synthetic(images: usize, imgsz: u32) -> SyntheticConfig {
+    SyntheticConfig {
         images: images + 16,
         classes: vec!["circle".into(), "square".into(), "triangle".into(), "star".into()],
         imgsz,
@@ -38,23 +46,25 @@ fn make_data(images: usize, imgsz: u32) -> TrainData {
         vary_aspect: false,
         val_fraction: 16.0 / (images + 16) as f32,
         ..SyntheticConfig::default()
-    };
+    }
+}
+
+fn make_data(images: usize, imgsz: u32) -> TrainData {
+    let cfg = synthetic(images, imgsz);
     let train = SyntheticDataset::new(cfg.clone(), Split::Train).expect("train dataset");
     let val = SyntheticDataset::new(cfg.clone(), Split::Val).expect("val dataset");
     TrainData { train: Arc::new(train), val: Arc::new(val), classes: cfg.classes }
 }
 
-/// The same images on disk, with a seeded feature bank shaped like DINOv2-S at `imgsz` (384 channels, stride 16).
+/// The same images on disk, with a seeded feature bank of [`VFM_CHANNELS`] at stride 16.
 fn make_vfm_data(images: usize, imgsz: u32, dir: &TestDir) -> (TrainData, String) {
-    let val_fraction = 8.0 / (images + 8) as f32;
-    let cfg = SyntheticConfig { images: images + 8, imgsz, val_fraction, ..SyntheticConfig::default() };
-    write_yolo(&cfg, &dir.join("ds"), ImageFormat::Png).expect("images");
+    write_yolo(&synthetic(images, imgsz), &dir.join("ds"), ImageFormat::Png).expect("images");
     let ds = folo_data::open(dir.join("ds")).expect("dataset");
     let (train, val) = (ds.split(Split::Train).clone(), ds.split(Split::Val).clone());
     let name =
         |i| train.image_path(i).expect("path").file_name().expect("name").to_string_lossy().into_owned();
     let files: Vec<String> = (0..train.len()).map(name).collect();
-    let (grid, channels) = (imgsz as usize / 16, 384);
+    let (grid, channels) = (imgsz as usize / 16, VFM_CHANNELS);
     let record: Vec<u8> = (0..grid * grid * channels).map(|i| (i * 19 % 251) as u8).collect();
     let bin: Vec<u8> =
         files.iter().flat_map(|_| (1.0f32 / 64.0).to_le_bytes().into_iter().chain(record.clone())).collect();
@@ -133,6 +143,7 @@ fn run_case(ctx: &GpuContext, spec: &str, mode: &str, imgsz: u32, mut data: Trai
         cfg.distill = Some(DistillConfig::new_vfm_dual(bank, 1.0, 0.5));
     }
     let teacher = mode.starts_with("kd-").then(|| arch.to_string());
+    let vfm = mode.starts_with("vfm-").then_some(VFM_CHANNELS);
     let estimate = AutoBatchRequest::from_train_config(
         &cfg,
         data.classes.len(),
@@ -141,22 +152,25 @@ fn run_case(ctx: &GpuContext, spec: &str, mode: &str, imgsz: u32, mut data: Trai
         Some(head),
         None,
     )
+    .map(|req| req.with_distill_vfm_channels(vfm).with_distill_vfm_p4_channels(vfm))
     .and_then(|req| estimate_training_footprint(&req))
     .map(|fp| fp.fixed_bytes + batch as u64 * fp.per_sample_bytes)
     .expect("estimate");
     type StepStamp = (u32, u64, Instant, f32);
     let times: Arc<Mutex<Vec<StepStamp>>> = Arc::default();
     let sink = times.clone();
-    let peak: Arc<Mutex<PeakMemory>> = Arc::default();
+    let peak: Arc<Mutex<(PeakMemory, u64)>> = Arc::default();
     let (peak_sink, ctx) = (peak.clone(), ctx.clone());
     let opts = TrainOptions {
         step_interval: Duration::ZERO,
         cache: CacheMode::Ram,
         events: Some(Box::new(move |ev| {
             if let RunEvent::Step(s) = ev {
+                let mut peak = peak_sink.lock().expect("lock");
                 match (s.epoch, s.step - u64::from(s.epoch - 1) * s.steps_per_epoch) {
+                    (1, _) => peak.1 = peak.1.max(ctx.device_memory().map_or(0, |(allocated, _)| allocated)),
                     (2, 1) => ctx.reset_peak_memory(),
-                    (2, k) if k == s.steps_per_epoch => *peak_sink.lock().expect("lock") = ctx.peak_memory(),
+                    (2, k) if k == s.steps_per_epoch => peak.0 = ctx.peak_memory(),
                     _ => {}
                 }
                 sink.lock().expect("lock").push((s.epoch, s.step, Instant::now(), s.imgs_per_s));
@@ -199,17 +213,19 @@ fn run_case(ctx: &GpuContext, spec: &str, mode: &str, imgsz: u32, mut data: Trai
     let pos_meds: Vec<f64> = by_pos.iter_mut().map(|v| median(v)).collect();
     let cycle_ms: f64 = pos_meds.iter().sum();
     let skips = trainer.loss_scaler().map_or(0, |s| s.skipped_steps());
-    let peak = *peak.lock().expect("lock");
+    let updates = trainer.schedule().step();
+    let (peak, device) = *peak.lock().expect("lock");
     println!(
         "  {spec:<8} {mode:<8} steady {:>6.1} img/s  (ep2 {:>6.1})  cycle {:>6.1} ms  pos {:?}  \
-         peak live {:.1} MiB held {:.1} MiB (auto-batch {:.1})  \
-         skips {skips}  weights {:016x}",
+         peak live {:.1} MiB held {:.1} MiB device {:.1} MiB (auto-batch {:.1})  \
+         updates {updates} skips {skips}  weights {:016x}",
         steady_images as f64 / total_dt_s.max(1e-9),
         ep2.last().map_or(0.0, |r| r.3 as f64),
         cycle_ms,
         pos_meds.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>(),
         mib(peak.peak_live_bytes),
         mib(peak.peak_held_bytes),
+        mib(device),
         mib(estimate),
         weights_hash(&trainer),
     );

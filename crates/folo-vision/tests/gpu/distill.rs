@@ -528,7 +528,7 @@ fn gpu_amp_training_with_staged_vfm_targets_resumes_bit_exact() {
     }
     let dir = TestDir::new("gpu-vfm-resume");
     let (data, files) =
-        crate::common::yolo_data(&dir, crate::common::shapes_cfg(6, 2, 64, 83, &["circle", "square"]));
+        crate::common::yolo_data(&dir, crate::common::shapes_cfg(20, 2, 64, 83, &["circle", "square"]));
     let bank = crate::common::write_vfm_bank(&dir.join("bank"), "dinov2-test", 12, &files, |slot, i| {
         ((slot * 13 + i * 19) % 97) as f32 / 97.0 - 0.5
     });
@@ -542,8 +542,14 @@ fn gpu_amp_training_with_staged_vfm_targets_resumes_bit_exact() {
         imgsz: 64,
         workers: 2,
         distill: Some(distill),
-        ..gpu_train_cfg(2, 2, 4, true)
+        ..gpu_train_cfg(2, 2, 2, true)
     };
-    let (.., log) = assert_gpu_resume_bit_exact(dev, cfg, data, &dir.join("runs"), "amp");
+    let (a, .., log) = assert_gpu_resume_bit_exact(dev, cfg, data, &dir.join("runs"), "amp");
+    // AMP skips steps until its loss scale fits, and runs that change no weight are equal whatever they read.
+    let (updates, per_epoch) = (a.schedule().step(), a.batches_per_epoch() as u64);
+    assert!(
+        updates > per_epoch,
+        "{updates} updates in 2 epochs of {per_epoch} steps: one may have made none"
+    );
     assert!(log.iter().any(|l| l.contains(" vfm_p3 ") && l.contains(" vfm_rel ")), "{log:?}");
 }

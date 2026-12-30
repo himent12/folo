@@ -60,10 +60,18 @@ impl Trainer {
     /// [`Self::run`] with the raw error and no final status event: a local swarm picks the root cause
     /// among its ranks first, then reports it once through rank 0's [`Self::report_end`].
     pub(super) fn run_unreported(&mut self) -> Result<TrainSummary> {
+        /// Drops the epoch fed ahead when the run ends, also by a panic. Its feeder thread would otherwise wait
+        /// with staged GPU buffers for as long as the trainer lives.
+        struct EndPrefetch<'a>(&'a mut Trainer);
+        impl Drop for EndPrefetch<'_> {
+            fn drop(&mut self) {
+                self.0.prefetched = None;
+            }
+        }
         self.emitter.status(RunStatus::Running, None);
-        let r = self.run_inner();
-        let written = self.settle_write();
-        self.prefetched = None;
+        let run = EndPrefetch(self);
+        let r = run.0.run_inner();
+        let written = run.0.settle_write();
         r.and_then(|s| written.map(|()| s))
     }
 

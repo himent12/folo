@@ -12,7 +12,8 @@ use folo_nn::{Module, RunningStats};
 use folo_test_support::TestDir;
 
 use super::super::distill_step::{
-    StagedVfm, VfmBatchTargets, VfmStepInputs, load_vfm_batch_targets, project_vfm_scales, vfm_scales,
+    StagedVfm, VfmBatchTargets, VfmStepInputs, load_vfm_batch_targets, project_vfm_scales, stage_vfm,
+    vfm_scales,
 };
 use super::step::StepInputs;
 use crate::boxes::Xyxy;
@@ -269,6 +270,14 @@ fn step_backward_consumes_its_graph_and_keeps_every_gradient_bit() {
     }
 }
 
+/// Frees a test context's buffer pool when the test ends.
+struct ReleaseGuard(folo_gpu::GpuContext);
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.release_memory();
+    }
+}
+
 struct StepBatch<'a> {
     x: &'a Tensor,
     targets: &'a [ImageTargets],
@@ -386,15 +395,17 @@ impl<'a> StepFixture<'a> {
     }
 }
 
-/// The feeder stages the targets of exactly the scales the losses read, and the device gets the loader's bits.
+/// The feeder stages the targets of exactly the scales the losses read, those above the staging budget stay on the
+/// host, and either way the device gets the loader's bits.
 #[test]
 fn gpu_epoch_source_stages_the_vfm_targets_its_losses_read() {
     let Ok(ctx) = folo_gpu::GpuContext::new() else { return };
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;
     }
-    let dev = folo_core::Device::Gpu(22);
-    folo_gpu::register(ctx, dev).unwrap();
+    let dev = folo_core::Device::Gpu(26);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+    let _release_guard = ReleaseGuard(ctx.clone());
     assert_eq!(vfm_scales(None), [false; 3]);
     let dir = TestDir::new("epoch-source-vfm");
     let (data, bank) = write_yolo_and_vfm_fixture(dir.path(), 64);
@@ -422,9 +433,25 @@ fn gpu_epoch_source_stages_the_vfm_targets_its_losses_read() {
             };
             let got = load(&mut batch, staged, dev).unwrap();
             assert_eq!(got.each_ref().map(Option::is_some), scales);
-            assert_eq!(got, load(&mut host.unwrap(), StagedVfm::default(), folo_core::Device::Cpu).unwrap());
+            let host = host.unwrap();
+            assert_eq!(got, load(&mut host.clone(), StagedVfm::default(), folo_core::Device::Cpu).unwrap());
             let err = load(&mut batch, StagedVfm::default(), dev).unwrap_err();
             assert!(err.to_string().contains("missing vfm_target"), "{err}");
+
+            // 25 KiB hold the 24 KiB of pixels and the P5 target (a 512 B buffer), but not P4 (1.5 KiB) or P3 (6 KiB).
+            let mut tight = host.clone();
+            let part = stage_vfm(&ctx, &mut tight, scales, 25 << 10).unwrap();
+            assert_eq!(part.each_ref().map(Option::is_some), [true, false, false]);
+            assert_eq!(got, load(&mut tight, part, dev).unwrap());
+
+            let staged = stage_vfm(&ctx, &mut host.clone(), scales, u64::MAX).unwrap();
+            let err = load(&mut host.clone(), staged, folo_core::Device::Gpu(27)).unwrap_err();
+            assert!(err.to_string().contains("no GPU context for gpu:27"), "{err}");
+            let mut wrong = host;
+            let staged = stage_vfm(&ctx, &mut wrong, scales, u64::MAX).unwrap();
+            wrong.vfm_shape = wrong.vfm_shape.map(|[b, c, h, w]| [b, c + 1, h, w]);
+            let err = load(&mut wrong, staged, dev).unwrap_err();
+            assert!(err.to_string().contains("staged VFM buffer holds"), "{err}");
         }
         assert!(fed.next().is_none());
     }
@@ -438,12 +465,6 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;
-    }
-    struct ReleaseGuard(folo_gpu::GpuContext);
-    impl Drop for ReleaseGuard {
-        fn drop(&mut self) {
-            let _ = self.0.release_memory();
-        }
     }
     let dev = folo_core::Device::Gpu(21);
     folo_gpu::register(ctx.clone(), dev).unwrap();
@@ -623,12 +644,6 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
     let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;
-    }
-    struct ReleaseGuard(folo_gpu::GpuContext);
-    impl Drop for ReleaseGuard {
-        fn drop(&mut self) {
-            let _ = self.0.release_memory();
-        }
     }
     let dev = folo_core::Device::Gpu(22);
     folo_gpu::register(ctx.clone(), dev).unwrap();

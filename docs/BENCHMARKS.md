@@ -2060,39 +2060,47 @@ so treat them as typical, not best.
 ### Trainer memory and VFM uploads (2026-12-30)
 
 The trainer frees each activation as soon as backward has used it, and stages VFM distillation targets on the feeder
-thread. Both leave the trained weights bit-identical: every row below ended with the same hash of live and EMA weights
-before and after. RTX 4080 SUPER, Vulkan with tensor cores, 640 px, `gpu_trainer` on f9527fd3b and on this change.
-"Live" is what the training steps need at their peak; "held" adds the buffers the pool keeps for reuse.
+thread. Both leave the trained weights bit-identical: before and after, every row below ended with the same hash of live
+and EMA weights, after 11 to 16 applied updates (AMP skipped the first 2 to 5 while its loss scale settled). RTX 4080
+SUPER, Vulkan with tensor cores, 640 px, 32 batches per epoch, `gpu_trainer` with b420401c1's `src/train` and with this
+change.
 
-| arch, mode, batch | live MiB | held MiB | `--batch auto` estimate |
-|---|---|---|---|
-| folo2-n, amp, 16 | 1332 → **1231** (−7.6%) | 1891 → 1751 | 2285 |
-| folo2-n, amp, 8 | 704 → **639** (−9.3%) | 1401 → 1329 | 1175 |
-| folo2-s, amp, 8 | 1436 → **1264** (−12.0%) | 2130 → 1956 | 2212 |
-| folo2-s, f32, 4 | 1383 → **1226** (−11.4%) | 1713 → 1547 | 1719 |
-| folo2-s, o2o amp, 4 | 863 → **760** (−12.0%) | 1150 → 1056 | 1313 |
-| folo2-s, detector teacher amp, 4 | 855 → **749** (−12.4%) | 1156 → 1080 | 1388 |
-| folo2-l, amp, 4 | 2013 → **1760** (−12.6%) | 2402 → 2269 | 2796 |
-| folo2-l + dinov2_s_reg4, amp, 4 | 2608 → **2454** (−5.9%) | 3275 → 3131 | 5448 |
-| folo2-n, VFM P5 + P4 amp, 16 | 1410 → **1290** (−8.5%) | 1697 → 1559 | 2290 |
-| folo2-s, VFM P5 + P4 amp, 8 | 1461 → **1295** (−11.4%) | 1877 → 1729 | 2214 |
+"Live" and "held" are peaks of the pooled GPU buffers: what the training steps need, and that plus the buffers the pool
+keeps for reuse. They do not include the feeder's mapped staging buffers. "Allocated" does: it is the most wgpu's
+allocator had handed out after any step of the first epoch, a sample rather than a peak, so it can be below "held".
 
-- **Step time, no VFM**: unchanged within noise. Alternating the old and the new backward every other epoch in one
-  process gave a median of −0.3% to +0.3% for folo2-n (three runs of 46 pairs), −0.3% and +0.7% for folo2-s (36 and 46),
-  +0.3% for folo2-l (36) and −0.3% with DINOv2 (36); every interquartile range includes zero. Separate processes (24
-  alternated pairs each, median step before → after): folo2-n 15.2 → 15.0 ms, folo2-s 17.6 → 17.2 ms, folo2-l 23.7 →
-  23.8 ms. folo2-n is the noisiest: its median pair was 3.7% slower, with an interquartile range of −8% to +21%.
-- **Step time, VFM P5 + P4** (384 channels, 8 loader workers), alternated processes, median of the pairs:
+| arch, mode, batch | live MiB | held MiB | allocated MiB | `--batch auto` estimate |
+|---|---|---|---|---|
+| folo2-n, amp, 16 | 1332 → **1231** (−7.6%) | 1892 → 1752 | 1693 → 1553 | 2285 |
+| folo2-n, amp, 8 | 704 → **639** (−9.3%) | 1402 → 1329 | 875 → 803 | 1175 |
+| folo2-s, amp, 8 | 1436 → **1264** (−12.0%) | 2127 → 1956 | 1752 → 1617 | 2212 |
+| folo2-s, f32, 4 | 1383 → **1226** (−11.4%) | 1713 → 1547 | 1714 → 1540 | 1719 |
+| folo2-s, o2o amp, 4 | 863 → **760** (−12.0%) | 1150 → 1056 | 1004 → 938 | 1313 |
+| folo2-s, detector teacher amp, 4 | 855 → **749** (−12.4%) | 1156 → 1080 | 1081 → 1005 | 1388 |
+| folo2-l, amp, 4 | 2013 → **1759** (−12.6%) | 2402 → 2269 | 2301 → 2167 | 2796 |
+| folo2-l + dinov2_s_reg4, amp, 4 | 2614 → **2453** (−6.2%) | 3274 → 3129 | 3052 → 2907 | 5448 |
+| folo2-n, VFM P5 + P4 amp, 16 | 1410 → **1289** (−8.5%) | 1969 → 1834 | 1771 → 1695 | 2708 |
+| folo2-s, VFM P5 + P4 amp, 8 | 1478 → **1296** (−12.3%) | 2191 → 1998 | 1794 → 1675 | 2432 |
 
-  | arch, batch | pairs | ms per step | paired change (interquartile range) |
+- **Step time, VFM P5 + P4** (384 channels, 8 loader workers), alternated processes on b420401c1:
+
+  | arch, batch | pairs | median ms per step | median paired change (interquartile range) |
   |---|---|---|---|
-  | folo2-n, 16 | 12 | 21.8 → **18.2** | **−21%** (−27% to −8%) |
-  | folo2-s, 8 | 8 | 21.3 → **16.3** | **−24%** (−29% to −16%); −7% in a noisier run of 6 pairs |
-  | folo2-l, 4 | 8 | 24.9 → 24.7 | −3% (−8% to +1%), within noise |
+  | folo2-n, 16 | 9 | 29.5 → **21.2** | **−30%** (−33% to −21%), faster in every pair |
+  | folo2-s, 8 | 10 | 20.7 → 19.6 | −7% (−13% to +5%), faster in 6 pairs |
+  | folo2-l, 4 | 10 | 24.6 → 24.2 | −1.5% (−2.8% to −1.0%), faster in every pair |
 
   The training thread used to spend 16 ms of a folo2-n batch-16 step uploading 49 MB of targets and now spends 1 ms
   (traced on 2dd06e30). A loader too slow for the GPU (2 workers) stays the limit: +3% there, within noise.
-- **CPU** (`train_step`): peak process memory 1240 → 1173 MiB; the step time (270–290 ms) did not change measurably.
+- **Staging budget**: the two staged batches that can overlap share 256 MiB, so a target that would take its batch above
+  128 MiB is uploaded by the training thread as before. At 640 px and batch 16 that is P3, not P5 or P4.
+- **Step time, no VFM**: unchanged within noise. Alternating the old and the new backward every other epoch in one
+  process (on f9527fd3b) gave a median of −0.3% to +0.3% for folo2-n (three runs of 46 pairs), −0.3% and +0.7% for
+  folo2-s (36 and 46), +0.3% for folo2-l (36) and −0.3% with DINOv2 (36); every interquartile range includes zero.
+  Alternated processes on b420401c1 (10 pairs each): folo2-n 14.3 → 13.9 ms, median pair +1.4% (−5.5% to +3.6%);
+  folo2-s 16.2 → 16.4 ms, median pair +0.3% (−6.4% to +13.1%).
+- **CPU** (`train_step`, on f9527fd3b): peak process memory 1240 → 1173 MiB; the step time (270–290 ms) did not change
+  measurably.
 - **`--batch auto`** keeps its estimates. They cover the live peak in every row, but folo2-n at batch 8 holds more than its
   estimate, so the saving is safety margin.
 - **Pixels** needed no change: the training thread waits 0.02 ms for a batch and spends 0.02 ms on its upload (0.4 ms
@@ -2101,13 +2109,14 @@ before and after. RTX 4080 SUPER, Vulkan with tensor cores, 640 px, `gpu_trainer
 
 ```bash
 FOLO_GPU_BACKEND=vulkan FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_WORKERS=8 FOLO_BENCH_ARCHS=folo2-n \
-  FOLO_BENCH_MODES=amp,vfm-amp FOLO_BENCH_BATCH=16 FOLO_BENCH_IMAGES=128 cargo bench -p folo-vision --bench gpu_trainer
+  FOLO_BENCH_MODES=amp,vfm-amp FOLO_BENCH_BATCH=16 FOLO_BENCH_IMAGES=512 cargo bench -p folo-vision --bench gpu_trainer
 FOLO_BENCH_GRAPH=ab FOLO_BENCH_STEPS=20 cargo bench -p folo-vision --bench train_step
 ```
 
-The other rows change `FOLO_BENCH_ARCHS`, `FOLO_BENCH_MODES` and `FOLO_BENCH_BATCH` (batch 8: 64 images, batch 4: 32; the
-step times use twice the images). For the "before" column, put f9527fd3b's `src/train` under this `benches/gpu_trainer.rs`.
-Other builds kept the CPU 70–90% busy for most of the measurements.
+The other rows change `FOLO_BENCH_ARCHS`, `FOLO_BENCH_MODES` and `FOLO_BENCH_BATCH` (batch 8: 256 images, batch 4: 128).
+Shorter runs compare nothing: AMP skips every step while it lowers its loss scale, so check `updates` before trusting
+`weights`. For the "before" column, put b420401c1's `src/train` under this `benches/gpu_trainer.rs`. Other builds kept the
+CPU 70–90% busy for most of the measurements.
 
 ## NMS-free head (o2o)
 

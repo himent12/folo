@@ -4,6 +4,7 @@ use folo_core::{CpuStorage, DType, Device, Tensor};
 use folo_data::Batch;
 use folo_gpu::{GpuContext, Staged};
 
+use super::feed::targets_within;
 use crate::error::{Error, Result};
 use crate::loss::distill::{DistillAdapters, DistillConfig, vfm_cosine_loss, vfm_relation_loss};
 
@@ -106,12 +107,25 @@ fn take_vfm_targets(batch: &mut Batch) -> [Option<Vec<f32>>; 3] {
     [batch.vfm_target.take(), batch.vfm_p4_target.take(), batch.vfm_p3_target.take()]
 }
 
-/// Move the wanted `scales` of `batch`'s targets to staging buffers, off the training thread. The masks are
-/// hundreds of times smaller and stay on the host: the staging pool keeps only a few free buffers.
-pub(super) fn stage_vfm(ctx: &GpuContext, batch: &mut Batch, scales: [bool; 3]) -> Result<StagedVfm> {
+/// Move the wanted `scales` of `batch`'s targets to staging buffers, off the training thread, and drop the others.
+/// A target that does not fit in `budget` bytes beside the pixels stays in `batch`. So do the masks: they are hundreds
+/// of times smaller, and the staging pool keeps only a few free buffers.
+pub(super) fn stage_vfm(
+    ctx: &GpuContext,
+    batch: &mut Batch,
+    scales: [bool; 3],
+    budget: u64,
+) -> Result<StagedVfm> {
+    let targets = [&mut batch.vfm_target, &mut batch.vfm_p4_target, &mut batch.vfm_p3_target];
+    for (t, want) in targets.into_iter().zip(scales) {
+        t.take_if(|_| !want);
+    }
+    let targets = [&mut batch.vfm_target, &mut batch.vfm_p4_target, &mut batch.vfm_p3_target];
+    let bytes = targets.each_ref().map(|t| t.as_ref().map(|t| size_of_val(t.as_slice())));
+    let fits = targets_within(batch.images_u8.len(), bytes, budget);
     let mut out = StagedVfm::default();
-    for ((slot, want), target) in out.iter_mut().zip(scales).zip(take_vfm_targets(batch)) {
-        if let Some(t) = target.filter(|_| want) {
+    for ((slot, fits), target) in out.iter_mut().zip(fits).zip(targets) {
+        if let Some(t) = target.take_if(|_| fits) {
             *slot = Some(ctx.stage(CpuStorage::F32(t).as_bytes()).map_err(|e| Error::Core(e.into()))?);
         }
     }
@@ -153,10 +167,14 @@ pub(super) fn load_vfm_batch_targets(
 
 fn staged_f32(device: Device, staged: &Staged, shape: [usize; 4]) -> Result<Tensor> {
     let bytes = 4 * shape.iter().product::<usize>() as u64;
-    let ctx = folo_gpu::context_for(device).filter(|_| staged.len() == bytes);
-    let ctx = ctx.ok_or_else(|| {
-        Error::Failed(format!("staged VFM buffer holds {} bytes, expected {bytes}", staged.len()))
-    })?;
+    if staged.len() != bytes {
+        return Err(Error::Failed(format!(
+            "staged VFM buffer holds {} bytes, expected {bytes}",
+            staged.len()
+        )));
+    }
+    let ctx = folo_gpu::context_for(device)
+        .ok_or_else(|| Error::Failed(format!("no GPU context for {device} to read staged VFM targets")))?;
     let buf = ctx.upload_staged(staged).map_err(|e| Error::Core(e.into()))?;
     Ok(folo_gpu::tensor_from_buffer(device, DType::F32, shape, buf)?)
 }

@@ -20,9 +20,34 @@ pub(super) type TrainSource = Box<dyn Iterator<Item = Result<(Batch, Option<Stag
 /// Maximum total host staging bytes across queued, blocked-producer, and in-flight consumer buffers in [`Feeder`].
 const FEED_STAGE_MAX_BYTES: usize = 256 << 20;
 
+/// One batch's share of [`FEED_STAGE_MAX_BYTES`] when none is queued: the consumer holds one staged batch while the
+/// producer waits with the next.
+pub(super) const STAGE_BATCH_MAX_BYTES: u64 = FEED_STAGE_MAX_BYTES as u64 / 2;
+
 /// Maximum queued staged batches buffered in `Feeder`'s channel (`2` queued + `1` blocked in `tx.send`
 /// + `1` in consumer / async remap = `4`, matching `folo-gpu`'s `STAGING_KEEP = 4` without pool churn).
 const FEED_STAGE_MAX_DEPTH: usize = 2;
+
+/// The size class `folo-gpu`'s staging pool allocates for `bytes` bytes.
+fn staging_class(bytes: usize) -> u64 {
+    let aligned = (bytes as u64).checked_next_multiple_of(4).map_or(u64::MAX, |n| n.max(4));
+    folo_gpu::pool::size_class(aligned)
+}
+
+/// Which `targets` (sizes in bytes, `None` for an absent one) fit in `budget` beside a batch's `pixels`, taken in
+/// order. One that does not fit leaves its room to the next.
+pub(super) fn targets_within<const N: usize>(
+    pixels: usize,
+    targets: [Option<usize>; N],
+    budget: u64,
+) -> [bool; N] {
+    let mut left = budget.saturating_sub(staging_class(pixels));
+    targets.map(|t| {
+        let rest = t.and_then(|bytes| left.checked_sub(staging_class(bytes)));
+        left = rest.unwrap_or(left);
+        rest.is_some()
+    })
+}
 
 /// Computes a bounded staging channel depth in `0..=FEED_STAGE_MAX_DEPTH` from the per-batch byte size,
 /// accounting for `folo-gpu`'s pool size-class rounding and the 2 live buffers outside the channel
@@ -31,9 +56,7 @@ pub(crate) fn stage_depth_for_bytes(batch_bytes: usize) -> usize {
     if batch_bytes == 0 {
         return FEED_STAGE_MAX_DEPTH;
     }
-    let aligned = (batch_bytes as u64).checked_next_multiple_of(4).map_or(u64::MAX, |n| n.max(4));
-    let class_bytes = folo_gpu::pool::size_class(aligned);
-    let total_slots = (FEED_STAGE_MAX_BYTES as u64 / class_bytes) as usize;
+    let total_slots = (FEED_STAGE_MAX_BYTES as u64 / staging_class(batch_bytes)) as usize;
     total_slots.saturating_sub(2).min(FEED_STAGE_MAX_DEPTH)
 }
 
@@ -148,12 +171,14 @@ pub(crate) fn batch_source(iter: EpochIter, device: Device) -> Result<super::Bat
 }
 
 /// [`batch_source`] for a training epoch, also staging the VFM targets of the `scales` (P5, P4, P3) its losses
-/// use. They are several times the size of the pixels, so at most one such batch waits ahead of the consumer.
+/// use. They are several times the size of the pixels, so at most one such batch waits ahead of the consumer, and
+/// targets above [`STAGE_BATCH_MAX_BYTES`] stay on the host for the consumer to upload.
 pub(super) fn train_source(iter: EpochIter, device: Device, scales: [bool; 3]) -> Result<TrainSource> {
     Ok(match folo_gpu::context_for(device) {
         Some(c) if scales.contains(&true) => {
             let ctx = c.clone();
-            let feeder = Feeder::new(iter, c, 0, false, move |b| stage_vfm(&ctx, b, scales))?;
+            let feeder =
+                Feeder::new(iter, c, 0, false, move |b| stage_vfm(&ctx, b, scales, STAGE_BATCH_MAX_BYTES))?;
             Box::new(feeder.map(|r| r.map(|(b, s, v)| (b, Some(s), v))))
         }
         _ => Box::new(batch_source(iter, device)?.map(|r| r.map(|(b, s)| (b, s, StagedVfm::default())))),
@@ -249,6 +274,29 @@ mod tests {
         assert_eq!(stage_depth_for_bytes(100 << 20), 0);
         assert_eq!(stage_depth_for_bytes(200 << 20), 0);
         assert_eq!(stage_depth_for_bytes(512 << 20), 0);
+    }
+
+    #[test]
+    fn targets_above_a_batchs_staging_share_stay_on_the_host() {
+        // 384 channels at 640 px: P5 is 20x20, P4 40x40 and P3 80x80 `f32` cells per image.
+        let pixels = |b: usize| b * 3 * 640 * 640;
+        let vfm = |b: usize, c: usize| [20usize, 40, 80].map(|g| Some(4 * b * c * g * g));
+        let fits = |b, c| targets_within(pixels(b), vfm(b, c), STAGE_BATCH_MAX_BYTES);
+        assert_eq!(fits(4, 384), [true, true, true]);
+        assert_eq!(fits(16, 384), [true, true, false]);
+        assert_eq!(fits(16, 768), [true, true, false]);
+        assert_eq!(fits(32, 768), [true, false, false]);
+        assert_eq!(fits(128, 384), [false; 3], "the pixels alone take the share");
+        // An absent or oversized target leaves its room to the next, and the limit itself still fits.
+        let mib = |n: usize| Some(n << 20);
+        assert_eq!(targets_within(16 << 20, [None, mib(128), mib(112)], 128 << 20), [false, false, true]);
+        assert_eq!(targets_within(16 << 20, [mib(112), mib(1), None], 128 << 20), [true, false, false]);
+        // Two overlapping batches never exceed the budget of the whole feeder.
+        for (b, c) in (1..=64).flat_map(|b| [384, 768, 1024].map(|c| (b, c))) {
+            let staged = vfm(b, c).into_iter().zip(fits(b, c)).filter(|t| t.1).filter_map(|t| t.0);
+            let batch = staging_class(pixels(b)) + staged.map(staging_class).sum::<u64>();
+            assert!(2 * batch <= FEED_STAGE_MAX_BYTES as u64, "batch {b}, {c} channels: {batch} B");
+        }
     }
 
     #[test]

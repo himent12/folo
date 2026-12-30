@@ -171,6 +171,11 @@ fn prefetched_epoch_does_not_outlive_the_run() {
         (s.status, s.epochs_completed, s.early_stopped, t.prefetched.is_none()),
         (RunStatus::Completed, 2, false, true)
     );
+    // A panic after the next epoch started feeding, caught by a caller that keeps the trainer.
+    let events: EventSink = Box::new(|e: &RunEvent| assert!(!matches!(e, RunEvent::Epoch(_)), "sink panics"));
+    let mut t = micro(3, 100, TrainOptions { events: Some(events), ..TrainOptions::default() });
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run())).is_err());
+    assert!(t.prefetched.is_none());
 }
 
 #[test]

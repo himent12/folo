@@ -134,7 +134,7 @@ and `train_step`.
 | Bench | Measures | Needs |
 |---|---|---|
 | `gpu` | The detector on the GPU: forward, predict and training step per scale and precision | GPU |
-| `gpu_trainer` | End-to-end GPU `Trainer` throughput (`img/s`), per-window cycle ms, peak VRAM beside the `--batch auto` estimate, and a hash of the trained weights, for any arch (`folo2-l+dinov2_s_reg4` adds a ViT backbone) in `f32`, `amp`, `o2o-amp`, `kd-amp` (detector teacher) or `vfm-amp` (feature bank) | GPU |
+| `gpu_trainer` | End-to-end GPU `Trainer` throughput (`img/s`), per-window cycle ms, peak VRAM beside the `--batch auto` estimate, applied updates, and a hash of the trained weights, for any arch (`folo2-l+dinov2_s_reg4` adds a ViT backbone) in `f32`, `amp`, `o2o-amp`, `kd-amp` (detector teacher) or `vfm-amp` (feature bank) | GPU |
 | `sahi_tta` | Single-image and batched SAHI tiled inference + 3-scale hflip TTA latency on CPU (`int8`) and GPU (`f16`) | GPU (optional) |
 | `cpu_e2e` | The CPU predictor end to end at batch 1 | Set `FOLO_BENCH_EDGES=1` with `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` for the trained edge refinement path. |
 | `pyramid` | FOLO-n stride-two backbone convolutions and top-down entry projections with paired timings and numerical checks, including [wider v1 and v2 joins](../../docs/CORE.md#reusing-projections-across-detector-widths) with `FOLO_BENCH_WIDE=1`, `FOLO_BENCH_BATCH=2` | `RAYON_NUM_THREADS`, optionally `FOLO_BENCH_ITERS`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N` |
