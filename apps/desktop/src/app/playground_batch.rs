@@ -33,15 +33,15 @@ fn prepare_batch_input(
             let bytes = std::fs::read(&path)
                 .map_err(|e| ApiError::new("read_failed", format!("Could not read {name}: {e}")))?;
             let hash = bytes_fingerprint(&bytes);
-            let dims = decode_upright(&bytes)
-                .ok_or_else(|| ApiError::new("decode_failed", format!("{name} could not be decoded")))?
-                .dimensions();
+            let img = decode_upright(&bytes)
+                .ok_or_else(|| ApiError::new("decode_failed", format!("{name} could not be decoded")))?;
+            let dims = (img.width(), img.height());
             Ok((PredictInput::File { name, bytes: Arc::new(bytes) }, Some(dims), Some(hash)))
         }
         PlayBatchSource::Dataset { dataset_id, image_id } if local => {
             Ok(match api.image(&dataset_id, &image_id, None)? {
                 ImageData::Encoded(bytes) => {
-                    let dims = decode_upright(&bytes).map(|im| im.dimensions());
+                    let dims = decode_upright(&bytes).map(|im| (im.width(), im.height()));
                     (PredictInput::File { name, bytes: Arc::new(bytes) }, dims, None)
                 }
                 ImageData::Rgba { width, height, .. } => {

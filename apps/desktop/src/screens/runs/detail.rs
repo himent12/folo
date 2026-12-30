@@ -444,7 +444,7 @@ impl FoloApp {
         let ips_now = ips.last().copied();
         let ips_avg = (!ips.is_empty()).then(|| ips.iter().sum::<f32>() / ips.len() as f32);
         let pts: Vec<(f32, f32)> = ips.iter().enumerate().map(|(i, v)| (i as f32, *v)).collect();
-        let smooth: Vec<f32> = crate::charts::ema(&pts, 0.85).into_iter().map(|p| p.1).collect();
+        let smooth: Vec<f32> = crate::charts::ema(&pts, 0.85).iter().map(|p| p.1).collect();
         let (time_label, time_secs, time_detail) = if stale {
             ("Time left", None, "Awaiting update".to_owned())
         } else if live || r.status == RunStatus::Queued {

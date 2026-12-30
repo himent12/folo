@@ -45,8 +45,9 @@ impl Edge {
         self.dx * (y - self.ay) - self.dy * (x - self.ax) - self.min
     }
 
-    fn x_at(&self, y: i64) -> Option<f64> {
-        (self.dy != 0).then(|| self.ax as f64 + (y - self.ay) as f64 * self.dx as f64 / self.dy as f64)
+    /// How far the edge moves to the right per unit down: `None` for a horizontal edge.
+    fn slope(&self) -> Option<f64> {
+        (self.dy != 0).then(|| self.dx as f64 / self.dy as f64)
     }
 }
 
@@ -71,7 +72,8 @@ fn triangle_coverage(triangles: &[Point<ScaledPixels>], clip: [f32; 4], rect: IR
     let clip = clip.map(fixed);
     for t in triangles.as_chunks::<3>().0 {
         let Some((v, edges)) = tri_setup(t) else { continue };
-        let [s0, s1, s2] = edges.map(|e| -256 * e.dy);
+        let slopes = edges.map(|e| e.slope());
+        let steps = edges.map(|e| -256 * e.dy);
         let ymin = v[0].1.min(v[1].1).min(v[2].1).max(clip[1]);
         let ymax = v[0].1.max(v[1].1).max(v[2].1).min(clip[3]);
         let xmin = v[0].0.min(v[1].0).min(v[2].0).max(clip[0]);
@@ -89,33 +91,45 @@ fn triangle_coverage(triangles: &[Point<ScaledPixels>], clip: [f32; 4], rect: IR
                     continue;
                 }
                 let (mut lo, mut hi) = (xmin as f64, xmax as f64);
-                for e in &edges {
-                    if let Some(x) = e.x_at(sy) {
-                        if e.dy < 0 { lo = lo.max(x) } else { hi = hi.min(x) }
+                for (e, slope) in edges.iter().zip(slopes) {
+                    if let Some(slope) = slope {
+                        let x = e.ax as f64 + (sy - e.ay) as f64 * slope;
+                        if e.dy < 0 {
+                            if x > lo {
+                                lo = x;
+                            }
+                        } else if x < hi {
+                            hi = x;
+                        }
                     }
                 }
-                if lo > hi + 256. {
-                    continue;
-                }
+                // Rounding moves `lo` and `hi` by less than two units of 1/256 pixel. Widened by two, they hold every
+                // covered sample. The exact edge tests below then drop what is not covered, from both ends.
                 let off = 128 + ox;
-                let clip_i0 = ((clip[0] - off + 255) >> 8) as i32;
-                let clip_i1 = ((clip[2] - off + 255) >> 8) as i32;
-                let i0 = ((((lo as i64) - off) >> 8) as i32 - 1).max(rect.x0).max(clip_i0);
-                let i1 = ((((hi as i64) - off) >> 8) as i32 + 2).min(rect.x1).min(clip_i1);
+                let first = |x: i64| ((x - off + 255) >> 8) as i32;
+                let i0 = first(lo as i64 - 2).max(first(clip[0])).max(rect.x0);
+                let i1 = first(hi as i64 + 2).min(first(clip[2])).min(rect.x1);
                 if i0 >= i1 {
                     continue;
                 }
-                let sx0 = i0 as i64 * 256 + off;
-                let (mut e0, mut e1, mut e2) =
-                    (edges[0].eval(sx0, sy), edges[1].eval(sx0, sy), edges[2].eval(sx0, sy));
-                let (mask_max, inc) = (COUNT_MAX << (2 * k), 1u8 << (2 * k));
-                for b in &mut bits[row + (i0 - rect.x0) as usize..row + (i1 - rect.x0) as usize] {
-                    if (e0 | e1 | e2) >= 0 && (*b & mask_max) != mask_max {
-                        *b += inc;
-                    }
-                    e0 += s0;
-                    e1 += s1;
-                    e2 += s2;
+                let outside = |e: [i64; 3]| (e[0] | e[1] | e[2]) < 0;
+                let span = &mut bits[row + (i0 - rect.x0) as usize..row + (i1 - rect.x0) as usize];
+                let (mut a, mut b) = (0, span.len());
+                let left = edges.map(|e| e.eval(i0 as i64 * 256 + off, sy));
+                let mut e = left;
+                while a < b && outside(e) {
+                    a += 1;
+                    e = std::array::from_fn(|n| e[n] + steps[n]);
+                }
+                e = std::array::from_fn(|n| left[n] + steps[n] * (b as i64 - 1));
+                while a < b && outside(e) {
+                    b -= 1;
+                    e = std::array::from_fn(|n| e[n] - steps[n]);
+                }
+                // A triangle is convex: every sample between two covered ones is covered.
+                let (full, one) = (COUNT_MAX << (2 * k), 1u8 << (2 * k));
+                for v in &mut span[a..b] {
+                    *v += if *v & full == full { 0 } else { one };
                 }
             }
         }
@@ -136,12 +150,20 @@ pub(crate) fn compute_geometry_hash(p: &PathData) -> u64 {
     }
     match &p.kind {
         PathKind::Fill(rule) => h = mix(h, *rule as u64),
-        PathKind::Triangles => {
-            h = mix(h, 0x7e1 | (p.triangles.len() as u64) << 12);
-            for pt in &p.triangles {
-                h = mix_f2(h, pt.x.0, pt.y.0);
+        PathKind::Triangles => match &p.outline {
+            Some((outline, scale_factor)) => {
+                h = mix(mix(h, 0x7e2 | (outline.len() as u64) << 12), scale_factor.to_bits() as u64);
+                for pt in outline {
+                    h = mix_f2(h, pt.x.0, pt.y.0);
+                }
             }
-        }
+            None => {
+                h = mix(h, 0x7e1 | (p.triangles().len() as u64) << 12);
+                for pt in p.triangles() {
+                    h = mix_f2(h, pt.x.0, pt.y.0);
+                }
+            }
+        },
         PathKind::Stroke(s) => {
             h = mix(mix_f2(h, s.width.0, s.miter_limit), 16 | (s.cap as u64) << 8 | (s.join as u64) << 4);
             if let Some(d) = &s.dash {
@@ -175,7 +197,7 @@ impl PathMask {
 
     pub fn new(p: &PathData, rect: IRect, clip: [f32; 4]) -> Self {
         if p.kind == PathKind::Triangles {
-            return Self { rect, data: triangle_coverage(&p.triangles, clip, rect) };
+            return Self { rect, data: triangle_coverage(p.triangles(), clip, rect) };
         }
         let (w, h) = (rect.width().max(0) as u32, rect.height().max(0) as u32);
         let len = w as usize * h as usize;
@@ -462,6 +484,24 @@ mod tests {
             ] {
                 assert_eq!(triangle_coverage(&tris, clip, rect), reference(&tris, clip, rect));
             }
+        }
+
+        // Chart shapes: thin columns under a noisy curve, its slanted hairlines, and long almost level slivers.
+        let curve: Vec<_> = (0..90).map(|i| (i as f32 * 0.77 - 3., next_f() * 1.5 + 8.)).collect();
+        let mut tris = Vec::new();
+        for w in curve.windows(2) {
+            let [(x0, y0), (x1, y1)] = [w[0], w[1]];
+            tris.extend(tri([(x0, y0), (x1, y1), (x1, 40.)]));
+            tris.extend(tri([(x0, y0), (x1, 40.), (x0, 40.)]));
+            tris.extend(tri([(x0, y0), (x1, y1), (x1 + 0.4, y1)]));
+        }
+        for i in 0..12 {
+            let y = i as f32 * 3.1;
+            tris.extend(tri([(-900., y), (900., y + 0.02 * i as f32), (900., y + 0.3)]));
+        }
+        let wide = IRect::new(-2, -1, 62, 38);
+        for clip in [OPEN, [7.3, 3.9, 41.6, 30.2]] {
+            assert_eq!(triangle_coverage(&tris, clip, wide), reference(&tris, clip, wide));
         }
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use folo_ui::RenderImage;
+use image::{DynamicImage, GenericImageView};
 
 use crate::api::*;
 
@@ -125,7 +126,9 @@ crate::impl_fns! {
     fn take_ready(s: ImgSlot) -> Option<Arc<RenderImage>> => if let ImgSlot::Ready(img) = s { Some(img) } else { None };
     /// Convert backend image data into a BGRA `RenderImage`.
     pub fn to_render_image(data: ImageData) -> Option<Arc<RenderImage>> => to_render_image_within(data, None);
-    fn decode_image(data: ImageData) -> Option<image::RgbaImage> => match data { ImageData::Rgba { width, height, pixels } => image::RgbaImage::from_raw(width, height, pixels), ImageData::Encoded(bytes) => decode_upright(&bytes) };
+    fn decode_image(data: ImageData) -> Option<DynamicImage> => match data { ImageData::Rgba { width, height, pixels } => image::RgbaImage::from_raw(width, height, pixels).map(Into::into), ImageData::Encoded(bytes) => decode_upright(&bytes) };
+    /// Decode an encoded image upright into a BGRA `RenderImage`, with its size.
+    pub fn upright_render(bytes: &[u8]) -> Option<(Arc<RenderImage>, u32, u32)> => { let img = decode_upright(bytes)?; let (w, h) = img.dimensions(); Some((render_image(img)?, w, h)) };
 }
 
 impl ImageCache {
@@ -237,30 +240,31 @@ impl ImageCache {
     }
 }
 
-/// Decode an encoded image applying JPEG EXIF orientation (matching `folo_data::decode`).
-pub fn decode_upright(bytes: &[u8]) -> Option<image::RgbaImage> {
+/// Decode an encoded image applying JPEG EXIF orientation (matching `folo_data::decode`), in the file's own pixel format.
+pub fn decode_upright(bytes: &[u8]) -> Option<DynamicImage> {
     let mut img = image::load_from_memory(bytes).ok()?;
     if let Some(o) = folo_data::jpeg_exif_orientation(bytes).and_then(image::metadata::Orientation::from_exif)
     {
         img.apply_orientation(o);
     }
-    Some(img.to_rgba8())
+    Some(img)
 }
 
 /// Give low-resolution world pixels crisp edges through the renderer's linear sampler.
 /// Integer expansion is limited to a 256 px texture and never alters the session data.
 pub(crate) fn world_frame_image(data: ImageData) -> Option<Arc<RenderImage>> {
-    let img = decode_image(data)?;
+    let img = decode_image(data)?.into_rgba8();
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
     let scale = (256 / w.max(h)).min(8);
-    render_rgba(if scale > 1 {
+    let img = if scale > 1 {
         image::imageops::resize(&img, w * scale, h * scale, image::imageops::FilterType::Nearest)
     } else {
         img
-    })
+    };
+    render_image(img.into())
 }
 
 /// [`to_render_image`], downscaled proportionally so the long side is at most `max_side`.
@@ -271,18 +275,29 @@ pub fn to_render_image_within(data: ImageData, max_side: Option<u32>) -> Option<
         let long = w.max(h);
         if long > m {
             let side = |v: u32| (u64::from(v) * u64::from(m) / u64::from(long)).max(1) as u32;
-            img = image::imageops::thumbnail(&img, side(w), side(h));
+            img = image::imageops::thumbnail(&img.into_rgba8(), side(w), side(h)).into();
         }
     }
-    render_rgba(img)
+    render_image(img)
 }
 
-fn render_rgba(img: image::RgbaImage) -> Option<Arc<RenderImage>> {
+fn render_image(img: DynamicImage) -> Option<Arc<RenderImage>> {
     let (w, h) = img.dimensions();
-    let mut px = img.into_raw();
-    for p in px.as_chunks_mut::<4>().0 {
-        p.swap(0, 2);
-    }
+    let px = match img {
+        // Most photos: fill the four channels in one pass, in place of a conversion and then a swap.
+        DynamicImage::ImageRgb8(rgb) => {
+            let px: Vec<[u8; 4]> =
+                rgb.as_raw().as_chunks::<3>().0.iter().map(|&[r, g, b]| [b, g, r, 255]).collect();
+            px.into_flattened()
+        }
+        img => {
+            let mut px = img.into_rgba8().into_raw();
+            for p in px.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            px
+        }
+    };
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::from_raw(w, h, px)?)])))
 }
 
@@ -523,12 +538,82 @@ mod tests {
                 &jpeg[2..],
             ]
             .concat();
-            let (engine, shown) = (folo_data::decode(&bytes).unwrap(), decode_upright(&bytes).unwrap());
+            let (engine, shown) =
+                (folo_data::decode(&bytes).unwrap(), decode_upright(&bytes).unwrap().into_rgba8());
             assert_eq!(shown.dimensions(), (engine.width, engine.height), "orientation {o}");
             let rgb: Vec<u8> = shown.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
             assert!(rgb == engine.data, "orientation {o}");
             let s = to_render_image(ImageData::Encoded(bytes)).unwrap().size(0);
             assert_eq!((s.width.0 as u32, s.height.0 as u32), (engine.width, engine.height));
+        }
+    }
+
+    #[test]
+    fn every_pixel_format_shows_the_same_colors_in_bgra() {
+        let rgba = image::RgbaImage::from_fn(9, 5, |x, y| {
+            image::Rgba([x as u8 * 28, y as u8 * 50, 255 - x as u8 * 11, if x % 3 == 0 { 90 } else { 255 }])
+        });
+        let img = DynamicImage::from(rgba);
+        for img in [
+            img.to_rgb8().into(),
+            img.to_luma8().into(),
+            img.to_luma_alpha8().into(),
+            img.to_rgb16().into(),
+            img.to_rgba16().into(),
+            img,
+        ] {
+            let mut png = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let want: Vec<u8> = img.to_rgba8().pixels().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+            let (shown, w, h) = upright_render(png.get_ref()).unwrap();
+            assert_eq!((w, h, shown.as_bytes(0).unwrap()), (9, 5, &want[..]), "{:?}", img.color());
+            let shown = to_render_image(ImageData::Encoded(png.into_inner())).unwrap();
+            assert_eq!(shown.as_bytes(0).unwrap(), &want[..]);
+        }
+        assert!(upright_render(b"not an image").is_none());
+    }
+
+    /// Time from encoded bytes to a drawable image. The hash checks that two revisions give the same pixels. Run it by
+    /// hand, in release: `cargo test --release -p folo-desktop bench_decode_images -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_decode_images() {
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        println!("{:<22} {:>9} {:>9}  pixels", "image", "p50", "p95");
+        for (name, w, h, format, rgba) in [
+            ("thumb 320x240 jpeg", 320, 240, ImageFormat::Jpeg, false),
+            ("1920x1280 jpeg", 1920, 1280, ImageFormat::Jpeg, false),
+            ("4000x3000 jpeg", 4000, 3000, ImageFormat::Jpeg, false),
+            ("1920x1280 png", 1920, 1280, ImageFormat::Png, false),
+            ("1920x1280 png + alpha", 1920, 1280, ImageFormat::Png, true),
+        ] {
+            let px = |x: u32, y: u32| {
+                let n = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+                [
+                    (x * 255 / w) as u8,
+                    (y * 255 / h) as u8,
+                    ((x / 16 + y / 16) * 9) as u8 ^ (n >> 29) as u8,
+                    255,
+                ]
+            };
+            let img = DynamicImage::from(RgbaImage::from_fn(w, h, |x, y| Rgba(px(x, y))));
+            let img = if rgba { img } else { img.to_rgb8().into() };
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut bytes, format).unwrap();
+            let bytes = bytes.into_inner();
+            let (mut times, mut hash) = (Vec::new(), 0u64);
+            for _ in 0..if w < 1000 { 400 } else { 24 } {
+                let data = ImageData::Encoded(bytes.clone());
+                let start = std::time::Instant::now();
+                let shown = to_render_image_within(data, Some(ImageCache::FULL_MAX_SIDE)).unwrap();
+                times.push(start.elapsed());
+                hash = shown.as_bytes(0).unwrap().iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| {
+                    (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3)
+                });
+            }
+            times.sort_unstable();
+            let ms = |i: usize| times[times.len() * i / 100].as_secs_f64() * 1000.;
+            println!("{name:<22} {:>8.3}m {:>8.3}m  {hash:016x}", ms(50), ms(95));
         }
     }
 }

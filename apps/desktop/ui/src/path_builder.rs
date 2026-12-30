@@ -99,17 +99,72 @@ pub fn paint_path(
     path: &BuiltPath<Pixels>,
     color: impl Into<Background>,
 ) {
-    let bounds = path.bounds.scale(cx.scale_factor);
-    let clip = cx.content_mask.scale(cx.scale_factor).bounds;
-    if bounds.intersect(&clip).is_empty() {
-        return;
-    }
-    scene.push_path(crate::scene::Path {
-        bounds,
-        clip,
-        path: crate::path_cache::scaled_path_data(path, cx.scale_factor),
-        paint: color.into().opacity(cx.opacity),
+    push_path(scene, cx, path.bounds, color.into(), || {
+        crate::path_cache::scaled_path_data(path, cx.scale_factor)
     });
+}
+
+fn push_path(
+    scene: &mut Scene,
+    cx: &StylePaint,
+    bounds: Bounds<Pixels>,
+    color: Background,
+    path: impl FnOnce() -> Arc<PathData>,
+) {
+    let bounds = bounds.scale(cx.scale_factor);
+    let clip = cx.content_mask.scale(cx.scale_factor).bounds;
+    if !bounds.intersect(&clip).is_empty() {
+        scene.push_path(crate::scene::Path { bounds, clip, path: path(), paint: color.opacity(cx.opacity) });
+    }
+}
+
+/// Fills the area between `curve` (left to right) and the horizontal line at `bottom`. It paints what a
+/// [`PathBuilder::fill`] of that outline paints. A chart's curve takes longer to tessellate than the rest of the chart
+/// takes to paint, so the renderer does it, on its own threads, and only when it has no mask for the area yet.
+pub fn paint_area(
+    scene: &mut Scene,
+    cx: &StylePaint,
+    curve: &[Point<Pixels>],
+    bottom: Pixels,
+    color: impl Into<Background>,
+) {
+    let ([first, .., last], color) = (curve, color.into()) else { return };
+    let mut outline = Vec::with_capacity(curve.len() + 2);
+    outline.push(point(first.x, bottom));
+    outline.extend_from_slice(curve);
+    outline.push(point(last.x, bottom));
+    if let Some(bounds) = area_bounds(curve, bottom) {
+        push_path(scene, cx, bounds, color, || Arc::new(PathData::from_outline(outline, cx.scale_factor)));
+    } else if let Ok(path) = polygon(&outline).build() {
+        paint_path(scene, cx, &path, color);
+    }
+}
+
+/// The bounding box of the triangles of [`paint_area`], if the points alone decide it: every outermost point is a
+/// corner of a part that has an area. A gradient spans these bounds, so an estimate would change its colors.
+fn area_bounds(curve: &[Point<Pixels>], bottom: Pixels) -> Option<Bounds<Pixels>> {
+    let [first, second, ..] = curve else { return None };
+    let [.., before, last] = curve else { return None };
+    let rises = curve.windows(2).all(|w| w[0].x < w[1].x);
+    let above = bottom.0.is_finite() && curve.iter().all(|p| p.y <= bottom && p.y.0.is_finite());
+    let open_ends = first.y.min(second.y) < bottom && last.y.min(before.y) < bottom;
+    if !(rises && above && open_ends && first.x.0.is_finite() && last.x.0.is_finite()) {
+        return None;
+    }
+    let top = curve.iter().fold(bottom, |top, p| top.min(p.y));
+    Some(Bounds::from_corners(point(first.x, top), point(last.x, bottom)))
+}
+
+fn polygon(outline: &[Point<Pixels>]) -> PathBuilder {
+    let mut b = PathBuilder::fill();
+    b.add_polygon(outline, true);
+    b
+}
+
+/// The triangles of the filled polygon through `outline`, in device pixels. Empty if lyon cannot tessellate it.
+pub(crate) fn tessellate_outline(outline: &[Point<Pixels>], scale_factor: f32) -> Vec<Point<ScaledPixels>> {
+    let Ok(path) = polygon(outline).build_uncached() else { return Vec::new() };
+    path.triangles.iter().map(|p| p.scale(scale_factor)).collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -442,4 +497,104 @@ fn built_path(buf: lyon::tessellation::VertexBuffers<lyon::math::Point, u16>) ->
     }
     let bounds = Bounds::from_corners(point(px(min.0), px(min.1)), point(px(max.0), px(max.1)));
     BuiltPath { triangles: Arc::from(triangles), bounds, cache_hash: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paint(area: bool, curve: &[Point<Pixels>], bottom: f32, scale_factor: f32) -> Vec<scene::Path> {
+        let mask = Bounds::from_corners(point(px(-50.), px(-50.)), point(px(900.), px(900.)));
+        let cx = StylePaint {
+            rem_size: px(16.),
+            scale_factor,
+            opacity: 0.5,
+            content_mask: ContentMask { bounds: mask },
+        };
+        let color =
+            linear_gradient(180., linear_color_stop(crate::red(), 0.), linear_color_stop(crate::blue(), 1.));
+        let mut scene = Scene::new();
+        if area {
+            paint_area(&mut scene, &cx, curve, px(bottom), color);
+        } else if curve.len() > 1 {
+            let mut b = PathBuilder::fill();
+            b.move_to(point(curve[0].x, px(bottom)));
+            curve.iter().for_each(|&p| b.line_to(p));
+            b.line_to(point(curve[curve.len() - 1].x, px(bottom)));
+            b.close();
+            if let Ok(path) = b.build() {
+                paint_path(&mut scene, &cx, &path, color);
+            }
+        }
+        let paths = scene.primitives.iter().map(|p| match p {
+            Primitive::Path(p) => p.clone(),
+            _ => panic!("a path"),
+        });
+        paths.collect()
+    }
+
+    /// An area is painted from exactly the bounds and triangles of the same filled path, tessellated later or not.
+    #[test]
+    fn areas_equal_filled_paths() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u32 << 24) as f32
+        };
+        let mut cases: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
+        for i in 0..120 {
+            let (n, kind) = ([2, 3, 30, 300][i % 4], i / 4 % 5);
+            let curve = (0..n).map(|k| {
+                let f = k as f32 / (n - 1) as f32;
+                let y = match kind {
+                    0 => random(),
+                    1 => (-3. * f).exp() * (0.8 + 0.2 * random()),
+                    2 => 1. - (-3. * f).exp(),
+                    3 => 0.4,
+                    // Touches the bottom line, also at both ends, but never runs along it there.
+                    _ => (f * 9.).fract().min(1. - f) * (k % 3 != 2) as u8 as f32,
+                };
+                (10.3 + i as f32 * 0.37 + 500. * f, 20. + 200. * (1. - y))
+            });
+            cases.push((curve.collect(), kind != 4 || n > 2));
+        }
+        cases.extend([
+            (vec![], false),
+            (vec![(1., 1.)], false),
+            // Flat along the bottom at one end, all of it, below it, going back, and straight up.
+            (vec![(1., 220.), (5., 220.), (9., 10.)], false),
+            (vec![(1., 10.), (5., 220.), (9., 220.)], false),
+            (vec![(1., 220.), (5., 220.)], false),
+            (vec![(1., 10.), (5., 300.), (9., 30.)], false),
+            (vec![(1., 10.), (9., 40.), (5., 30.)], false),
+            (vec![(1., 10.), (5., 90.), (5., 0.), (5., 90.), (9., 30.)], false),
+            // Outside the content mask.
+            (vec![(2000., 10.), (2001., 30.)], true),
+        ]);
+        // lyon takes finite points only.
+        for broken in [(5., f32::NAN), (f32::NAN, 5.), (5., f32::NEG_INFINITY), (f32::INFINITY, 5.)] {
+            let curve = [(1., 10.), broken].map(|(x, y)| point(px(x), px(y)));
+            assert_eq!(area_bounds(&curve, px(220.)), None);
+        }
+        let mut hashes = std::collections::HashSet::new();
+        for (curve, later) in cases {
+            let curve: Vec<_> = curve.into_iter().map(|(x, y)| point(px(x), px(y))).collect();
+            assert_eq!(area_bounds(&curve, px(220.)).is_some(), later, "{curve:?}");
+            for scale in [1., 1.5] {
+                let (area, path) = (paint(true, &curve, 220., scale), paint(false, &curve, 220., scale));
+                assert_eq!(area.len(), path.len(), "{curve:?}");
+                for (a, b) in area.iter().zip(&path) {
+                    assert_eq!(a.path.outline.is_some(), later);
+                    assert!(!later || a.path.triangles.get().is_none(), "nothing is tessellated yet");
+                    assert!(hashes.insert(a.path.geometry_hash()), "each geometry has its own hash");
+                    assert_eq!(
+                        paint(true, &curve, 220., scale)[0].path.geometry_hash(),
+                        a.path.geometry_hash()
+                    );
+                    assert!(a.path.triangles() == b.path.triangles(), "{curve:?}");
+                    assert_eq!((a.bounds, a.clip, a.paint), (b.bounds, b.clip, b.paint), "{curve:?}");
+                }
+            }
+        }
+    }
 }

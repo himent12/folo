@@ -1,21 +1,18 @@
 //! Side-by-side Multi-Run Compare screen (`Route::RunCompare`): overlaid mAP & training loss
 //! curves, selectable baseline, per-run chip isolation, and hyperparameter & outcome diff table.
 
-use std::sync::Arc;
-
 use crate::screens::kit::prelude::*;
 
 use super::compare_data::{
-    CompareMapMetric, CompareXAxis, HyperparamRow, LossSeriesCacheKey, RUN_COMPARE_MAX, best_map_winners,
-    build_loss_points, build_map_points, default_compare_runs, reconcile_compare_runs, same_dataset,
-    shared_x_max,
+    CompareMapMetric, CompareXAxis, HyperparamRow, RUN_COMPARE_MAX, best_map_winners, build_loss_points,
+    build_map_points, default_compare_runs, reconcile_compare_runs, same_dataset, shared_x_max,
 };
 use super::{
     LOSS_EMA, apply_loss_y, chart_card, delta_color, dot_px, duration_of, epoch_tick, hover_cb, pad_row,
     run_end, tnum_sm,
 };
 use crate::api::{Run, time};
-use crate::charts::{LineChart, Series, line_chart};
+use crate::charts::{LineChart, Points, Series, extents, line_chart};
 use crate::controls::tip;
 use crate::screens::kit::{compare_make_baseline, compare_need_two};
 use crate::screens::{detail_header, page_header};
@@ -365,47 +362,14 @@ impl FoloApp {
         let pinned = self.run_compare.pinned_run.clone();
         let ema = if smooth_on { LOSS_EMA } else { 0.0 };
 
-        let map_pts: Vec<Vec<(f32, f32)>> = chosen
-            .iter()
-            .map(|r| {
-                self.ready_run_data(&r.id)
-                    .map(|d| build_map_points(r, d, map_metric, x_axis))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let loss_key = LossSeriesCacheKey {
-            runs: chosen
-                .iter()
-                .map(|r| {
-                    let (n, last_step, spe) = self
-                        .ready_run_data(&r.id)
-                        .map(|d| (d.metrics.steps.len(), d.metrics.steps.last().map_or(0, |s| s.step), d.spe))
-                        .unwrap_or((0, 0, r.steps_per_epoch));
-                    (r.id.clone(), n, last_step, r.epochs, spe)
-                })
-                .collect(),
-            loss_part,
-            x_axis,
+        let points = |build: &dyn Fn(&Run, &crate::store::RunData) -> Points| -> Vec<Points> {
+            let of = |r: &Run| self.ready_run_data(&r.id).map(|d| build(r, d)).unwrap_or_default();
+            chosen.iter().map(of).collect()
         };
-        let loss_arcs: Vec<Arc<Vec<(f32, f32)>>> = match &self.run_compare.loss_cache {
-            Some((k, cached)) if *k == loss_key => cached.clone(),
-            _ => {
-                let built: Vec<_> = chosen
-                    .iter()
-                    .map(|r| {
-                        Arc::new(
-                            self.ready_run_data(&r.id)
-                                .map(|d| build_loss_points(r, d, loss_part, x_axis))
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect();
-                self.run_compare.loss_cache = Some((loss_key, built.clone()));
-                built
-            }
-        };
+        let map_pts = points(&|r, d| build_map_points(r, d, map_metric, x_axis));
+        let loss_pts = points(&|r, d| build_loss_points(r, d, loss_part, x_axis));
 
-        let x_max = shared_x_max(chosen, &map_pts, x_axis).max(shared_x_max(chosen, &loss_arcs, x_axis));
+        let x_max = shared_x_max(chosen, &map_pts, x_axis).max(shared_x_max(chosen, &loss_pts, x_axis));
         let (hover_on, hover_val) = (self.run_compare.hover_on, self.run_compare.hover);
         let hover_of = |id: &str| hover_val.filter(|_| hover_on == Some(id));
         let view = cx.entity().downgrade();
@@ -413,7 +377,7 @@ impl FoloApp {
             hover_cb(view.clone(), id, |this| (&mut this.run_compare.hover, &mut this.run_compare.hover_on))
         };
 
-        let style_series = |run: &Run, pts: Arc<Vec<(f32, f32)>>, smooth: f32| -> Series {
+        let style_series = |run: &Run, pts: Points, smooth: f32| -> Series {
             let slot = self.run_compare.styles.slot(&run.id);
             let mut s = Series::new(run.name.clone(), run_slot_color(&t, slot), pts).smooth(smooth);
             if pinned.as_deref().is_some_and(|p| p != run.id) {
@@ -446,26 +410,15 @@ impl FoloApp {
             c
         };
 
-        let map_series = chosen
-            .iter()
-            .enumerate()
-            .map(|(slot, r)| style_series(r, Arc::new(map_pts[slot].clone()), 0.0))
-            .collect();
+        let map_series =
+            chosen.iter().enumerate().map(|(slot, r)| style_series(r, map_pts[slot].clone(), 0.0)).collect();
         let mut map_chart = init_chart("cmp-map", map_series);
-        map_chart.unit_max = Some(map_pts.iter().flat_map(|p| p.iter()).map(|p| p.1).fold(0.0f32, f32::max));
+        map_chart.unit_max = Some(map_pts.iter().map(|p| extents(p).y.1).fold(0.0f32, f32::max));
 
-        let loss_series = chosen
-            .iter()
-            .enumerate()
-            .map(|(slot, r)| style_series(r, loss_arcs[slot].clone(), ema))
-            .collect();
-        let loss_max = loss_arcs.iter().flat_map(|p| p.iter()).map(|p| p.1).fold(0.0f32, f32::max);
-        let loss_min = loss_arcs
-            .iter()
-            .flat_map(|p| p.iter())
-            .map(|p| p.1)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .fold(f32::INFINITY, f32::min);
+        let loss_series =
+            chosen.iter().enumerate().map(|(slot, r)| style_series(r, loss_pts[slot].clone(), ema)).collect();
+        let loss_max = loss_pts.iter().map(|p| extents(p).y.1).fold(0.0f32, f32::max);
+        let loss_min = loss_pts.iter().map(|p| extents(p).positive_y).fold(f32::INFINITY, f32::min);
         let mut loss_chart = init_chart("cmp-loss", loss_series);
         apply_loss_y(&mut loss_chart, log_on, loss_min, loss_max);
 
@@ -496,8 +449,8 @@ impl FoloApp {
         );
         let loss_legend = make_legend(
             loss_hv,
-            loss_arcs.iter().any(|p| !p.is_empty()),
-            loss_arcs
+            loss_pts.iter().any(|p| !p.is_empty()),
+            loss_pts
                 .iter()
                 .map(|pts| {
                     if smooth_on {

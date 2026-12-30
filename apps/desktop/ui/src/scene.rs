@@ -3,7 +3,8 @@
 //! It is the seam between the window (which paints into it) and the renderer (`raster`).
 
 use crate::{
-    Background, Bounds, Corners, DevicePixels, Edges, Hsla, Point, ScaledPixels, Size, image::RenderImage,
+    Background, Bounds, Corners, DevicePixels, Edges, Hsla, Pixels, Point, ScaledPixels, Size,
+    image::RenderImage,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -229,25 +230,32 @@ pub struct PathData {
     pub id: u64,
     pub(crate) contours: Vec<Contour>,
     pub(crate) kind: PathKind,
-    pub(crate) triangles: Vec<Point<ScaledPixels>>,
+    pub(crate) triangles: OnceLock<Vec<Point<ScaledPixels>>>,
+    /// A closed polygon and the scale factor, for triangles that are made when first needed.
+    pub(crate) outline: Option<(Vec<Point<Pixels>>, f32)>,
     pub(crate) geometry_hash: OnceLock<u64>,
 }
 
 impl PathData {
     /// Wraps contour geometry with a new id.
     pub fn new(contours: Vec<Contour>, kind: PathKind) -> Self {
-        Self { id: next_id(), contours, kind, triangles: Vec::new(), geometry_hash: OnceLock::new() }
+        Self {
+            id: next_id(),
+            contours,
+            kind,
+            triangles: OnceLock::new(),
+            outline: None,
+            geometry_hash: OnceLock::new(),
+        }
     }
     /// Wraps triangles (three points each) with a new id.
     pub fn from_triangles(triangles: Vec<Point<ScaledPixels>>) -> Self {
         debug_assert_eq!(triangles.len() % 3, 0);
-        Self {
-            id: next_id(),
-            contours: Vec::new(),
-            kind: PathKind::Triangles,
-            triangles,
-            geometry_hash: OnceLock::new(),
-        }
+        Self { triangles: triangles.into(), ..Self::new(Vec::new(), PathKind::Triangles) }
+    }
+    /// The filled polygon through `outline`, with a new id. The first call of [`Self::triangles`] tessellates it.
+    pub(crate) fn from_outline(outline: Vec<Point<Pixels>>, scale_factor: f32) -> Self {
+        Self { outline: Some((outline, scale_factor)), ..Self::new(Vec::new(), PathKind::Triangles) }
     }
     /// The contours (empty for `PathKind::Triangles`).
     pub fn contours(&self) -> &[Contour] {
@@ -259,7 +267,10 @@ impl PathData {
     }
     /// The triangles (three points per triangle) when `kind` is `PathKind::Triangles`.
     pub fn triangles(&self) -> &[Point<ScaledPixels>] {
-        &self.triangles
+        self.triangles.get_or_init(|| {
+            let Some((outline, scale_factor)) = &self.outline else { return Vec::new() };
+            crate::path_builder::tessellate_outline(outline, *scale_factor)
+        })
     }
     pub(crate) fn geometry_hash(&self) -> u64 {
         *self.geometry_hash.get_or_init(|| crate::raster::path::compute_geometry_hash(self))

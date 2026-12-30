@@ -15,9 +15,8 @@ use super::marks::{
     End, disc, end_gutter, end_ink, end_radius, is_ink, merged_end, one_live, paint_best, paint_end,
     paint_end_names,
 };
-use super::series::{
-    cached_envelope, chip_label, cursor_value, cursor_x, ease, finite_pt, memo, smoothed, snap_series,
-};
+use super::points::{cached_envelope, extents, finite_pt, smoothed};
+use super::series::{chip_label, cursor_value, cursor_x, ease, snap_series};
 use super::{
     LineChart, Marker, Series, elide_text, hover_canvas, paint_rect, paint_rounded, paint_text,
     paint_text_aligned, rect, text_width,
@@ -70,24 +69,12 @@ pub(super) fn fill_area(
     color: Hsla,
     top_opacity: f32,
 ) {
-    if pts.len() < 2 {
-        return;
-    }
-    let mut b = PathBuilder::fill();
-    b.move_to(point(pts[0].x, bottom));
-    for p in pts {
-        b.line_to(*p);
-    }
-    b.line_to(point(pts[pts.len() - 1].x, bottom));
-    b.close();
-    if let Ok(path) = b.build() {
-        let grad = linear_gradient(
-            180.,
-            linear_color_stop(alpha(color, top_opacity), 0.),
-            linear_color_stop(alpha(color, 0.), 1.),
-        );
-        window.paint_path(path, grad);
-    }
+    let grad = linear_gradient(
+        180.,
+        linear_color_stop(alpha(color, top_opacity), 0.),
+        linear_color_stop(alpha(color, 0.), 1.),
+    );
+    window.paint_area(pts, bottom, grad);
 }
 
 pub fn line_chart(t: &Theme, mut spec: LineChart) -> AnyElement {
@@ -367,21 +354,18 @@ fn paint_line_chart(
     cx: &mut App,
 ) {
     let (label_size, annot_size) = (ty::XS.size, ty::SM.size);
-    let mut extents = [f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY];
+    let mut bounds_of = [f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY];
     for s in &spec.series {
-        let e = memo(&s.points, [2, 0, 0, 0], |pts| {
-            let (mut lo, mut hi) = ((f32::INFINITY, f32::INFINITY), (f32::NEG_INFINITY, f32::NEG_INFINITY));
-            for &(x, y) in pts.iter().filter(|p| finite_pt(p)) {
-                lo = (lo.0.min(x), lo.1.min(y));
-                hi = (hi.0.max(x), hi.1.max(y));
-            }
-            vec![lo, hi]
-        });
-        extents =
-            [extents[0].min(e[0].0), extents[1].max(e[1].0), extents[2].min(e[0].1), extents[3].max(e[1].1)];
+        let e = extents(&s.points);
+        bounds_of = [
+            bounds_of[0].min(e.x.0),
+            bounds_of[1].max(e.x.1),
+            bounds_of[2].min(e.y.0),
+            bounds_of[3].max(e.y.1),
+        ];
     }
-    let has_data = extents[2].is_finite();
-    let [x0, mut x1, y0, y1] = base_domain(extents, spec.x_range);
+    let has_data = bounds_of[2].is_finite();
+    let [x0, mut x1, y0, y1] = base_domain(bounds_of, spec.x_range);
     if x1 <= x0 {
         x1 = x0 + 1.0;
     }

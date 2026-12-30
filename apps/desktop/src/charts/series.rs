@@ -1,11 +1,12 @@
-//! Series data processing: EMA smoothing, column envelopes, cursor snapping, and live-update easing.
+//! Series data processing: comparison colors, cursor snapping, and live-update easing.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Instant;
 
 use folo_ui::{SharedString, Window};
 
+use super::points::{Points, finite_pt, smoothed};
 use super::{LineChart, Series};
 
 /// Series identity is independent of the current baseline and the table's
@@ -37,18 +38,11 @@ impl ComparisonSlots {
     }
 }
 
-/// Shared series point slice.
-pub type Points = Arc<Vec<(f32, f32)>>;
-
 const EASE_MS: f32 = 240.;
 const EASE_MAX_POINTS: usize = 512;
 
 crate::impl_fns! {
-    pub(super) fn finite_pt(p: &(f32, f32)) -> bool => p.0.is_finite() && p.1.is_finite();
     pub(super) fn series_data(s: &Series) -> Points => if s.smooth > 0.0 { smoothed(&s.points, s.smooth) } else { s.points.clone() };
-    /// Memoised EMA of `points` per allocation and smoothing weight.
-    pub fn smoothed(points: &Points, w: f32) -> Points => memo(points, [0, w.to_bits(), 0, 0], |p| ema(p, w));
-    pub(super) fn cached_envelope(points: &Points, x0: f32, x1: f32, columns: usize) -> Points => memo(points, [1, x0.to_bits(), x1.to_bits(), columns as u32], |p| envelope(p, x0, x1, columns));
     pub(super) fn chip_label(spec: &LineChart, x: f32) -> String => { let v = cursor_value(spec, x); if spec.x_name.is_empty() { v } else { format!("{} {v}", spec.x_name) } };
     pub(super) fn cursor_value(spec: &LineChart, x: f32) -> String => spec.cursor_fmt.as_ref().map_or_else(|| (spec.x_fmt)(x), |f| f(x));
     /// X value the cursor snaps to at `hx` within `[x0, x1]` (first series point within 6% of span).
@@ -56,88 +50,8 @@ crate::impl_fns! {
     fn ease_out(p: f32) -> f32 => 1. - (1. - p.clamp(0., 1.)).powi(3);
 }
 
-/// TensorBoard-style debiased EMA smoothing, skipping non-finite samples.
-pub fn ema(points: &[(f32, f32)], w: f32) -> Vec<(f32, f32)> {
-    let w = if w.is_finite() { w.clamp(0.0, 0.999_999) } else { 0.0 };
-    let (mut last, mut k, mut out) = (0.0, 0i32, Vec::with_capacity(points.len()));
-    for &(x, y) in points.iter().filter(|p| finite_pt(p)) {
-        k = k.saturating_add(1);
-        last = last * w + (1.0 - w) * y;
-        let debias = 1.0 - w.powi(k);
-        out.push((x, if debias > 0.0 { last / debias } else { y }));
-    }
-    out
-}
-
-/// Downsample to ≤ 2 points per column (column min + max), preserving the final finite point.
-fn envelope(points: &[(f32, f32)], x0: f32, x1: f32, columns: usize) -> Vec<(f32, f32)> {
-    if columns == 0 || !x0.is_finite() || !x1.is_finite() || x1 <= x0 || points.len() <= columns * 2 {
-        return points.iter().copied().filter(finite_pt).collect();
-    }
-    let (mut out, span, mut i) = (Vec::with_capacity(columns * 2), x1 - x0, 0);
-    for c in 0..columns {
-        let end = x0 + span * (c + 1) as f32 / columns as f32;
-        let (mut seen, mut lo, mut hi) = (false, (0.0, f32::INFINITY), (0.0, f32::NEG_INFINITY));
-        while i < points.len() && (!points[i].0.is_finite() || points[i].0 <= end || c == columns - 1) {
-            let p = points[i];
-            i += 1;
-            if !finite_pt(&p) {
-                continue;
-            }
-            seen = true;
-            if p.1 < lo.1 {
-                lo = p;
-            }
-            if p.1 > hi.1 {
-                hi = p;
-            }
-        }
-        if seen {
-            let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) };
-            out.push(first);
-            if second != first {
-                out.push(second);
-            }
-        }
-    }
-    if let Some(last) = points.iter().rev().copied().find(finite_pt)
-        && out.last() != Some(&last)
-    {
-        out.push(last);
-    }
-    out
-}
-
-type Memo = HashMap<(usize, [u32; 4]), (Weak<Vec<(f32, f32)>>, Points)>;
-
 thread_local! {
-    static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(HashMap::new());
     static EASES: std::cell::RefCell<HashMap<SharedString, Ease>> = std::cell::RefCell::new(HashMap::new());
-}
-
-pub(super) fn memo(
-    src: &Points,
-    params: [u32; 4],
-    f: impl FnOnce(&[(f32, f32)]) -> Vec<(f32, f32)>,
-) -> Points {
-    let key = (Arc::as_ptr(src) as usize, params);
-    MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        if let Some((w, v)) = m.get(&key)
-            && w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, src))
-        {
-            return v.clone();
-        }
-        // Only sweep on a miss. A replaced training history may own a large EMA,
-        // so don't keep its samples until hundreds of other series have loaded.
-        m.retain(|_, (w, _)| w.strong_count() > 0);
-        if m.len() >= 256 {
-            m.clear();
-        }
-        let v = Arc::new(f(src));
-        m.insert(key, (Arc::downgrade(src), v.clone()));
-        v
-    })
 }
 
 /// Y value at `x` when `points` has a finite sample within 6% of `span`.
@@ -220,8 +134,47 @@ pub fn nearest(points: &[(f32, f32)], x: f32) -> Option<usize> {
 struct Ease {
     key: (u64, Vec<SharedString>),
     from: Vec<Option<Points>>,
-    to: Vec<Points>,
+    to: Vec<Shown>,
     start: Option<Instant>,
+}
+
+/// A series as the chart last drew it.
+enum Shown {
+    Points(Points),
+    /// The source and length of a growing series that is too long to ease. Its points are not held here, because the
+    /// run's next step would then have to copy the whole history.
+    Long(Arc<()>, usize),
+}
+
+impl Shown {
+    fn new(points: &Points) -> Self {
+        match points.source() {
+            Some(source) if points.len() > EASE_MAX_POINTS => Self::Long(source.clone(), points.len()),
+            _ => Self::Points(points.clone()),
+        }
+    }
+
+    fn is(&self, points: &Points) -> bool {
+        match self {
+            Self::Points(p) => same_points(p, points),
+            Self::Long(source, len) => {
+                points.source().is_some_and(|s| Arc::ptr_eq(s, source)) && points.len() == *len
+            }
+        }
+    }
+
+    /// Where a series that grew to `new` starts to move from: `None` if it jumps there.
+    fn start(&self, from: Option<&Points>, p: f32, new: &Points) -> Option<Points> {
+        let Self::Points(old) = self else { return None };
+        if new.len() > EASE_MAX_POINTS {
+            return None;
+        }
+        let cur = match from {
+            Some(f) if p < 1. => tween(f, old, ease_out(p)).into(),
+            _ => old.clone(),
+        };
+        is_append(&cur, new).then_some(cur)
+    }
 }
 
 /// Interpolate shared points vertically and slide appended points out from the old tail.
@@ -245,7 +198,7 @@ fn is_append(from: &[(f32, f32)], to: &[(f32, f32)]) -> bool {
 }
 
 fn same_points(a: &Points, b: &Points) -> bool {
-    Arc::ptr_eq(a, b)
+    a.ptr_eq(b)
         || (a.len() == b.len()
             && a.iter()
                 .zip(b.iter())
@@ -260,9 +213,13 @@ pub fn ease_key(id: &str) -> u64 {
     h.finish()
 }
 
+fn shown(to: &[Points]) -> Vec<Shown> {
+    to.iter().map(Shown::new).collect()
+}
+
 impl Ease {
     fn idle(key: (u64, Vec<SharedString>), to: &[Points]) -> Self {
-        Self { key, from: vec![None; to.len()], to: to.to_vec(), start: None }
+        Self { key, from: vec![None; to.len()], to: shown(to), start: None }
     }
 }
 
@@ -283,10 +240,9 @@ fn ease_frame(
             *e = Ease::idle(key, to);
             return None;
         }
-        let unchanged =
-            e.key == key && e.to.len() == to.len() && e.to.iter().zip(to).all(|(a, b)| same_points(a, b));
+        let unchanged = e.key == key && e.to.len() == to.len() && e.to.iter().zip(to).all(|(a, b)| a.is(b));
         if unchanged {
-            e.to = to.to_vec();
+            e.to = shown(to);
         } else {
             let p = progress(e.start).min(1.);
             let related = e.key == key && e.to.len() == to.len() && e.from.len() == to.len();
@@ -297,20 +253,11 @@ fn ease_frame(
                     .iter()
                     .zip(&e.to)
                     .zip(to)
-                    .map(|((f, old), new)| {
-                        if same_points(old, new) {
-                            return None;
-                        }
-                        let cur = match f {
-                            Some(f) if p < 1. => tween(f, old, ease_out(p)),
-                            _ => old.to_vec(),
-                        };
-                        (new.len() <= EASE_MAX_POINTS && is_append(&cur, new)).then(|| Arc::new(cur))
-                    })
+                    .map(|((f, old), new)| if old.is(new) { None } else { old.start(f.as_ref(), p, new) })
                     .collect()
             };
             let moving = from.iter().any(Option::is_some);
-            *e = Ease { key, from, to: to.to_vec(), start: moving.then_some(now) };
+            *e = Ease { key, from, to: shown(to), start: moving.then_some(now) };
         }
         let p = progress(e.start);
         if p >= 1. || e.from.iter().all(Option::is_none) {
@@ -322,8 +269,8 @@ fn ease_frame(
         Some(
             e.from
                 .iter()
-                .zip(&e.to)
-                .map(|(f, t)| f.as_ref().map_or(t.clone(), |f| Arc::new(tween(f, t, k))))
+                .zip(to)
+                .map(|(f, t)| f.as_ref().map_or_else(|| t.clone(), |f| tween(f, t, k).into()))
                 .collect(),
         )
     })
@@ -342,19 +289,20 @@ pub(super) fn ease(spec: &mut LineChart, window: &mut Window, now: Instant) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::points::GrowingPoints;
     use super::*;
     use std::time::Duration;
 
     fn series(name: &'static str, pts: Vec<(f32, f32)>) -> Vec<Series> {
-        vec![Series::new(name, folo_ui::hsla(0., 0., 0., 1.), Arc::new(pts))]
+        vec![Series::new(name, folo_ui::hsla(0., 0., 0., 1.), pts)]
     }
 
     fn pts(n: usize) -> Points {
-        Arc::new((0..n).map(|i| (i as f32, i as f32)).collect())
+        (0..n).map(|i| (i as f32, i as f32)).collect::<Vec<_>>().into()
     }
 
     #[test]
-    fn slots_ema_envelope_and_memo() {
+    fn comparison_slots_keep_each_items_color() {
         let mut slots = ComparisonSlots::default();
         for (ids, want) in [
             (&["a", "b", "c", "d"][..], &[0, 1, 2, 3][..]),
@@ -366,33 +314,6 @@ mod tests {
             slots.sync(&ids.iter().map(|&s| s.into()).collect::<Vec<_>>());
             assert_eq!(ids.iter().map(|&id| slots.slot(id)).collect::<Vec<_>>(), want);
         }
-        let flat: Vec<_> = (0..10).map(|i| (i as f32, 5.)).collect();
-        assert!(ema(&flat, 0.9).iter().all(|p| (p.1 - 5.).abs() < 1e-4));
-        let mut spike: Vec<_> = (0..1000).map(|i| (i as f32, 1.)).collect();
-        spike[500].1 = 9.;
-        let e = envelope(&spike, 0., 999., 50);
-        assert!(e.len() <= 100 && e.iter().any(|p| p.1 == 9.));
-        let tail: Vec<_> = (0..1000).map(|i| (i as f32, if i < 990 { i as f32 } else { 2. })).collect();
-        let te = envelope(&tail, 0., 999., 50);
-        assert!(te.last() == Some(&(999., 2.)) && te.windows(2).all(|w| w[0].0 <= w[1].0));
-        let (a, b) = (Arc::new(vec![(0., 1.), (1., 3.)]), Arc::new(vec![(0., 1.), (1., 3.)]));
-        let s1 = smoothed(&a, 0.5);
-        assert!(Arc::ptr_eq(&s1, &smoothed(&a, 0.5)) && !Arc::ptr_eq(&s1, &smoothed(&b, 0.5)));
-        assert!(!Arc::ptr_eq(&s1, &smoothed(&a, 0.9)));
-        let abandoned = Arc::downgrade(&smoothed(&b, 0.5));
-        drop(b);
-        let _ = smoothed(&a, 0.8);
-        assert!(abandoned.upgrade().is_none());
-        let s = ema(&[(0., 2.), (1., f32::NAN), (2., f32::INFINITY), (3., 6.)], 0.5);
-        assert!(s.len() == 2 && s.iter().all(finite_pt) && (s[0].1 - 2.).abs() < 1e-4);
-        assert!(ema(&[(0., 3.), (1., 5.)], 1.).iter().all(|p| p.1.is_finite()));
-        assert!(ema(&[(0., 3.), (1., 5.)], f32::NAN).iter().all(|p| p.1.is_finite()));
-        let mut dense: Vec<_> = (0..400).map(|i| (i as f32, 1.)).collect();
-        dense[100..200].iter_mut().for_each(|p| p.1 = f32::NAN);
-        dense[399].1 = f32::INFINITY;
-        let env = envelope(&dense, 0., 399., 20);
-        assert!(!env.is_empty() && env.iter().all(finite_pt) && env.last() == Some(&(398., 1.)));
-        assert!(envelope(&dense, 0., 399., 0).iter().all(|p| p.1.is_finite()));
     }
 
     #[test]
@@ -443,6 +364,24 @@ mod tests {
         let long = SharedString::from("test-long");
         assert!(ease_frame(&long, key(), &[pts(600)], t0, false).is_none());
         assert!(ease_frame(&long, key(), &[pts(601)], t0, false).is_none());
+
+        // A long history is compared by identity, and easing it holds on to none of its points.
+        let (grow, mut run) = (SharedString::from("test-grow"), GrowingPoints::default());
+        run.extend((0..600).map(|i| (i as f32, 1.)));
+        run.extend([(600., 1.)]);
+        let at = run.snapshot().as_ptr();
+        let both = |run: &GrowingPoints, short: usize| [run.snapshot(), pts(short)];
+        let keys = || (1u64, vec![SharedString::from("run"), SharedString::from("short")]);
+        assert!(ease_frame(&grow, keys(), &both(&run, 10), t0, false).is_none());
+        let moving = ease_frame(&grow, keys(), &both(&run, 11), t0, false).unwrap();
+        assert!(moving[0].ptr_eq(&run.snapshot()) && moving[1].len() == 11);
+        // Only the short series moves, and it keeps moving while the long one stays as it is.
+        let soon = t0 + Duration::from_millis(50);
+        assert!(ease_frame(&grow, keys(), &both(&run, 11), soon, false).is_some());
+        drop(moving);
+        run.extend([(601., 2.)]);
+        assert_eq!(run.snapshot().as_ptr(), at);
+        assert!(ease_frame(&grow, keys(), &both(&run, 11), soon, false).is_none());
 
         let (hide, mid) = (SharedString::from("test-hide"), t0 + Duration::from_millis(100));
         let names =

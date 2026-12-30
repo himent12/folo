@@ -2,13 +2,11 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::api::*;
+use crate::charts::{GrowingPoints, Points};
 
 use super::{Load, Store};
-
-pub type Pts = Arc<Vec<(f32, f32)>>;
 
 /// Maximum log lines retained in memory per run before older head lines are dropped.
 pub const LOG_BUFFER_CAP: usize = 2000;
@@ -61,13 +59,13 @@ impl LogHistory {
 /// Chart-ready series derived from a run's metric history (x = fractional epochs / epoch index).
 #[derive(Clone, Default)]
 pub struct Derived {
-    pub loss: [Pts; 4],
-    pub lr: Pts,
-    pub ips: Pts,
-    pub map50: Pts,
-    pub map50_95: Pts,
-    pub precision: Pts,
-    pub recall: Pts,
+    pub loss: [Points; 4],
+    pub lr: Points,
+    pub ips: Points,
+    pub map50: Points,
+    pub map50_95: Points,
+    pub precision: Points,
+    pub recall: Points,
     pub lr_max: f32,
     pub ips_max: f32,
     pub loss_max: [f32; 4],
@@ -78,58 +76,114 @@ pub struct Derived {
 pub struct RunData {
     pub metrics: RunMetrics,
     pub spe: u64,
-    derived: RefCell<Option<Derived>>,
+    history: RefCell<History>,
+}
+
+/// The series behind [`Derived`]. They take only what was logged since they were last read: a run keeps every step, so
+/// rebuilding them for each new one would cost more and more as it trains.
+struct History {
+    /// How many steps and epochs the series hold.
+    taken: (usize, usize),
+    loss: [GrowingPoints; 4],
+    lr: GrowingPoints,
+    ips: GrowingPoints,
+    map50: GrowingPoints,
+    map50_95: GrowingPoints,
+    precision: GrowingPoints,
+    recall: GrowingPoints,
+    lr_max: f32,
+    ips_max: f32,
+    loss_max: [f32; 4],
+    loss_min: [f32; 4],
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            taken: (0, 0),
+            loss: Default::default(),
+            lr: Default::default(),
+            ips: Default::default(),
+            map50: Default::default(),
+            map50_95: Default::default(),
+            precision: Default::default(),
+            recall: Default::default(),
+            lr_max: 0.,
+            ips_max: 0.,
+            loss_max: [0.; 4],
+            loss_min: [f32::INFINITY; 4],
+        }
+    }
+}
+
+const LOSSES: [fn(&Step) -> f32; 4] = [|s| s.loss.box_, |s| s.loss.cls, |s| s.loss.dfl, |s| s.loss.total];
+
+impl History {
+    /// Take the steps and epochs that `metrics` gained. `spe` must be the same each time.
+    fn catch_up(&mut self, metrics: &RunMetrics, spe: f32) {
+        if self.taken.0 > metrics.steps.len() || self.taken.1 > metrics.epochs.len() {
+            *self = Self::default();
+        }
+        let (steps, epochs) = (&metrics.steps[self.taken.0..], &metrics.epochs[self.taken.1..]);
+        self.taken = (metrics.steps.len(), metrics.epochs.len());
+        if !steps.is_empty() {
+            let x = |s: &Step| s.step as f32 / spe;
+            let finite = |f: fn(&Step) -> f32| steps.iter().map(f).filter(|v| v.is_finite());
+            for (i, f) in LOSSES.into_iter().enumerate() {
+                self.loss[i].extend(steps.iter().map(|s| (x(s), f(s))));
+                self.loss_max[i] = finite(f).fold(self.loss_max[i], f32::max);
+                self.loss_min[i] = finite(f).filter(|v| *v > 0.).fold(self.loss_min[i], f32::min);
+            }
+            self.lr.extend(steps.iter().map(|s| (x(s), s.lr)));
+            self.lr_max = finite(|s| s.lr).fold(self.lr_max, f32::max);
+            self.ips.extend(steps.iter().filter(|s| s.imgs_per_s.is_finite()).map(|s| (x(s), s.imgs_per_s)));
+            self.ips_max = finite(|s| s.imgs_per_s).fold(self.ips_max, f32::max);
+        }
+        if !epochs.is_empty() {
+            let points = |f: fn(&ValMetrics) -> f32| epochs.iter().map(move |e| (e.epoch as f32, f(&e.val)));
+            self.map50.extend(points(|v| v.map50));
+            self.map50_95.extend(points(|v| v.map50_95));
+            self.precision.extend(points(|v| v.precision));
+            self.recall.extend(points(|v| v.recall));
+        }
+    }
+
+    fn snapshot(&self) -> Derived {
+        Derived {
+            loss: self.loss.each_ref().map(GrowingPoints::snapshot),
+            lr: self.lr.snapshot(),
+            ips: self.ips.snapshot(),
+            map50: self.map50.snapshot(),
+            map50_95: self.map50_95.snapshot(),
+            precision: self.precision.snapshot(),
+            recall: self.recall.snapshot(),
+            lr_max: self.lr_max,
+            ips_max: self.ips_max,
+            loss_max: self.loss_max,
+            loss_min: self.loss_min,
+        }
+    }
 }
 
 impl RunData {
     crate::impl_fns! {
-        pub fn new(metrics: RunMetrics, spe: u64) -> Self => Self { metrics, spe: spe.max(1), derived: RefCell::new(None) };
-        pub fn set_spe(&mut self, spe: u64) => if spe > 0 && spe != self.spe { self.spe = spe; self.derived.replace(None); };
-        pub fn push_step(&mut self, s: Step) => if self.metrics.steps.last().is_none_or(|l| s.step > l.step) { self.metrics.steps.push(s); self.derived.replace(None); };
+        pub fn new(metrics: RunMetrics, spe: u64) -> Self => Self { metrics, spe: spe.max(1), history: RefCell::default() };
+        pub fn set_spe(&mut self, spe: u64) => if spe > 0 && spe != self.spe { self.spe = spe; self.history.take(); };
+        pub fn push_step(&mut self, s: Step) => if self.metrics.steps.last().is_none_or(|l| s.step > l.step) { self.metrics.steps.push(s); };
         /// Discard steps past the last finished epoch (stale interrupted tail after resume).
-        pub fn cut_to_last_epoch(&mut self) => { let last = self.metrics.epochs.last().map_or(0, |e| e.epoch); self.metrics.steps.retain(|s| s.epoch <= last); self.derived.replace(None); };
-        pub fn push_epoch(&mut self, e: Epoch) => if self.metrics.epochs.last().is_none_or(|l| e.epoch > l.epoch) { self.metrics.epochs.push(e); self.derived.replace(None); };
+        pub fn cut_to_last_epoch(&mut self) => { let last = self.metrics.epochs.last().map_or(0, |e| e.epoch); self.metrics.steps.retain(|s| s.epoch <= last); self.history.take(); };
+        pub fn push_epoch(&mut self, e: Epoch) => if self.metrics.epochs.last().is_none_or(|l| e.epoch > l.epoch) { self.metrics.epochs.push(e); };
         pub fn last_step(&self) -> Option<&Step> => self.metrics.steps.last();
         pub fn last_epoch(&self) -> Option<&Epoch> => self.metrics.epochs.last();
         /// Recent finite throughput samples (imgs/s), newest last.
         pub fn recent_ips(&self, n: usize) -> Vec<f32> => { let s = &self.metrics.steps; s[s.len().saturating_sub(n)..].iter().map(|s| s.imgs_per_s).filter(|v| v.is_finite()).collect() };
     }
 
+    /// The chart series for everything recorded so far.
     pub fn derived(&self) -> Derived {
-        if let Some(d) = self.derived.borrow().as_ref() {
-            return d.clone();
-        }
-        let spe = self.spe as f32;
-        let (steps, eps) = (&self.metrics.steps, &self.metrics.epochs);
-        let pts = |f: fn(&Step) -> f32| Arc::new(steps.iter().map(|s| (s.step as f32 / spe, f(s))).collect());
-        let epts = |f: fn(&Epoch) -> f32| Arc::new(eps.iter().map(|e| (e.epoch as f32, f(e))).collect());
-        let fmax = |f: fn(&Step) -> f32| steps.iter().map(f).filter(|v| v.is_finite()).fold(0f32, f32::max);
-        let fmin = |f: fn(&Step) -> f32| {
-            steps.iter().map(f).filter(|v| v.is_finite() && *v > 0.).fold(f32::INFINITY, f32::min)
-        };
-        let loss_fns: [fn(&Step) -> f32; 4] =
-            [|s| s.loss.box_, |s| s.loss.cls, |s| s.loss.dfl, |s| s.loss.total];
-        let d = Derived {
-            loss: loss_fns.map(pts),
-            lr: pts(|s| s.lr),
-            ips: Arc::new(
-                steps
-                    .iter()
-                    .filter(|s| s.imgs_per_s.is_finite())
-                    .map(|s| (s.step as f32 / spe, s.imgs_per_s))
-                    .collect(),
-            ),
-            map50: epts(|e| e.val.map50),
-            map50_95: epts(|e| e.val.map50_95),
-            precision: epts(|e| e.val.precision),
-            recall: epts(|e| e.val.recall),
-            lr_max: fmax(|s| s.lr),
-            ips_max: fmax(|s| s.imgs_per_s),
-            loss_max: loss_fns.map(fmax),
-            loss_min: loss_fns.map(fmin),
-        };
-        self.derived.replace(Some(d.clone()));
-        d
+        let mut history = self.history.borrow_mut();
+        history.catch_up(&self.metrics, self.spe as f32);
+        history.snapshot()
     }
 }
 
@@ -352,6 +406,8 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::api::mock::MockBackend;
 
@@ -412,6 +468,88 @@ mod tests {
         ];
         let d = RunData::new(RunMetrics { steps, epochs: vec![] }, 10).derived();
         assert_eq!((d.ips.len(), d.ips_max, d.lr_max, d.loss_max), (2, 145.0, 0.01, [1.2, 0.8, 0.5, 2.5]));
+    }
+
+    /// The series as they were built before they could take single steps: from the whole history at once.
+    fn whole(d: &RunData) -> Derived {
+        let (spe, steps, epochs) = (d.spe as f32, &d.metrics.steps, &d.metrics.epochs);
+        let pts = |f: fn(&Step) -> f32| -> Points {
+            steps.iter().map(|s| (s.step as f32 / spe, f(s))).collect::<Vec<_>>().into()
+        };
+        let epts = |f: fn(&Epoch) -> f32| -> Points {
+            epochs.iter().map(|e| (e.epoch as f32, f(e))).collect::<Vec<_>>().into()
+        };
+        let finite = |f: fn(&Step) -> f32| steps.iter().map(f).filter(|v| v.is_finite());
+        let ips = steps.iter().map(|s| (s.step as f32 / spe, s.imgs_per_s)).filter(|p| p.1.is_finite());
+        Derived {
+            loss: LOSSES.map(pts),
+            lr: pts(|s| s.lr),
+            ips: ips.collect::<Vec<_>>().into(),
+            map50: epts(|e| e.val.map50),
+            map50_95: epts(|e| e.val.map50_95),
+            precision: epts(|e| e.val.precision),
+            recall: epts(|e| e.val.recall),
+            lr_max: finite(|s| s.lr).fold(0f32, f32::max),
+            ips_max: finite(|s| s.imgs_per_s).fold(0f32, f32::max),
+            loss_max: LOSSES.map(|f| finite(f).fold(0f32, f32::max)),
+            loss_min: LOSSES.map(|f| finite(f).filter(|v| *v > 0.).fold(f32::INFINITY, f32::min)),
+        }
+    }
+
+    /// Everything in `d`, with floats as bits so that broken values compare too.
+    fn bits(d: &Derived) -> (Vec<Vec<(u32, u32)>>, Vec<u32>) {
+        let series = d.loss.iter().chain([&d.lr, &d.ips, &d.map50, &d.map50_95, &d.precision, &d.recall]);
+        let limits = d.loss_max.iter().chain(&d.loss_min).chain([&d.lr_max, &d.ips_max]);
+        (
+            series.map(|p| p.iter().map(|p| (p.0.to_bits(), p.1.to_bits())).collect()).collect(),
+            limits.map(|v| v.to_bits()).collect(),
+        )
+    }
+
+    #[test]
+    fn series_that_grow_by_step_equal_a_full_rebuild() {
+        let step = |n: u64| {
+            let v = |k: u64| match (n * 7 + k * 5) % 23 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => 0.,
+                r => r as f32 / (1. + n as f32),
+            };
+            let loss = Loss { box_: v(0), cls: v(1), dfl: v(2), total: v(3) };
+            Step { loss, lr: v(4), imgs_per_s: v(5), ..mk_step(n, ((n - 1) / 10 + 1) as u32, 10, 9) }
+        };
+        let mut d = RunData::new(RunMetrics { steps: vec![], epochs: vec![] }, 10);
+        assert_eq!(bits(&d.derived()), bits(&whole(&d)));
+        for n in 1..=90 {
+            d.push_step(step(n));
+            // An older or repeated step is not recorded.
+            d.push_step(step(n.div_ceil(2)));
+            if n % 10 == 0 {
+                d.push_epoch(mk_epoch(n as u32 / 10));
+            }
+            match n {
+                37 => d.set_spe(25),
+                38 => d.set_spe(10),
+                64 => d.cut_to_last_epoch(),
+                _ => {}
+            }
+            // Steps also arrive in batches between two redraws.
+            if n % 4 != 1 {
+                assert_eq!(bits(&d.derived()), bits(&whole(&d)), "after step {n}");
+            }
+        }
+        assert_eq!(d.metrics.steps.len(), 86);
+
+        // A redraw reads the same series again, and a step appends to them without copying the history.
+        let at = |d: &RunData| d.derived().loss.map(|p| p.as_ptr());
+        let before = d.derived();
+        assert!(before.lr.ptr_eq(&d.derived().lr) && before.map50.ptr_eq(&d.derived().map50));
+        drop(before);
+        let start = at(&d);
+        for n in 91..=100 {
+            d.push_step(step(n));
+            assert_eq!(at(&d), start);
+        }
     }
 
     #[test]

@@ -26,6 +26,8 @@ mod label_jobs_tests;
 mod lists;
 #[cfg(test)]
 mod lists_and_models_tests;
+#[cfg(test)]
+mod live_history_tests;
 mod navigation;
 mod new_run;
 mod overlay_state;
