@@ -372,8 +372,8 @@ Long histories and busy servers, medians of four alternated pairs (same PC, agai
   whole file.
 - **Busy servers**: handlers make their JSON on the blocking pool, and answers of 64 KiB or more are compressed there too
   (`routes/large.rs`), one per CPU thread at a time. Before, both ran on the async workers, which then answered nobody
-  else. The large answers themselves take as long as before, and the thread switch adds about 0.05 ms to small ones that
-  used to skip it, such as `GET /label/jobs/{id}`.
+  else. The large answers themselves take as long as before with gzip and about 6% longer without it. The thread switch
+  adds at most about 0.05 ms to small ones that used to skip it, such as `GET /label/jobs/{id}`.
 - **Dataset uploads** no longer check a file's folders again when the archive already has a file there.
 - **Checks** gain from parallel file system calls. The files were in the system's cache; a cold disk or a network share
   was not measured.
