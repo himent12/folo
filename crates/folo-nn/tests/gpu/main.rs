@@ -685,3 +685,54 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
         close(gpu.grad(&dp).unwrap(), cpu.grad(&p).unwrap(), 1e-5, 1e-5, "huge clip");
     }
 }
+
+#[test]
+fn autocast_linear_matches_the_composite_bit_for_bit() {
+    let dev = gpu!();
+    if !folo_core::backend::computes_f16(dev) {
+        return;
+    }
+    let mut rng = Rng::seed(735);
+    let composite = |l: &Linear, x: &Tensor| -> folo_core::Result<Tensor> {
+        let (o, i) = l.weight.dims2()?;
+        let mut dims = x.dims().to_vec();
+        *dims.last_mut().unwrap() = o;
+        let mut y = x.reshape([x.numel() / i, i])?.matmul(&l.weight.t()?)?;
+        if let Some(b) = &l.bias {
+            let out = folo_core::with_no_grad(|| y.add(&b.to_dtype(DType::F16)?))?;
+            y = Tensor::custom_op("bias", &[&y, b], out, |g| {
+                Ok(vec![Some(g.clone()), Some(g.reduce_sum_as([0], false, DType::F32)?)])
+            })?;
+        }
+        y.reshape(dims)
+    };
+    for (has_bias, dims) in [(true, vec![2, 9, 32]), (false, vec![2, 9, 32]), (true, vec![18, 32])] {
+        let mut l = Linear::new(32, 24, has_bias, &mut rng);
+        l.to_device(dev).unwrap();
+        for x_dtype in [DType::F32, DType::F16] {
+            let leaf = to_gpu_leaf(&Tensor::randn(dims.clone(), 0.0, 1.0, &mut rng), dev);
+            let run = |f: &dyn Fn(&Tensor) -> Tensor, seed_dtype: DType| {
+                let _amp = folo_core::autocast();
+                let y = f(&leaf.to_dtype(x_dtype).unwrap());
+                assert_eq!(y.dtype(), DType::F16);
+                let g = y.backward_with(&y.detach().to_dtype(seed_dtype).unwrap()).unwrap();
+                (y, g)
+            };
+            let what = format!("bias {has_bias} {dims:?} {x_dtype}");
+            let linear = |x: &Tensor| l.forward(x).unwrap();
+            let (y, got) = run(&linear, DType::F16);
+            let (want_y, want) = run(&|x| composite(&l, x).unwrap(), DType::F16);
+            assert_bits_eq(&y, &want_y, &what);
+            // The composite's last `reshape` turns down an F32 seed for its F16 output; the one node takes it.
+            let (_, seeded_f32) = run(&linear, DType::F32);
+            assert_eq!((got.len(), seeded_f32.len()), (want.len(), want.len()), "{what}");
+            for t in [Some(&leaf), Some(&l.weight), l.bias.as_ref()].into_iter().flatten() {
+                let (g, w, s) = (got.get(t).unwrap(), want.get(t).unwrap(), seeded_f32.get(t).unwrap());
+                assert_eq!((g.dtype(), s.dtype()), (w.dtype(), w.dtype()), "{what}");
+                assert_bits_eq(g, w, &what);
+                close(s, w, 2e-2, 2e-2, &what);
+            }
+        }
+    }
+    assert_all_kernels_registered();
+}

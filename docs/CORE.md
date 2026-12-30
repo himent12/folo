@@ -1244,14 +1244,16 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
   `matmul`, `conv2d`, and `where_cond`; output storage only for `softmax` / `log_softmax`). `Error::ModifiedInPlace` is
   checked against those saved storages rather than every forward input, so mutating an input storage that a backward
   closure does not read is allowed while mutating any saved activation, mask, index, or output fails cleanly.
-- `loss.backward()` / `loss.backward_with(grad)` builds a dense slot-indexed post-order graph (`topo_order`, slots
-  `0..nodes.len()`), accumulates intermediate gradients in a flat `Vec<Option<Tensor>>` without `HashMap` lookups on
-  the reverse walk, and returns `Grads` (keyed by tensor id, leaves only); graphs are retained, so backward can run
-  twice.
+- `loss.backward()` / `loss.backward_with(grad)` numbers the nodes and leaves it reaches (`topo_order`), accumulates
+  gradients in a flat `Vec<Option<Tensor>>` on the reverse walk, and returns `Grads` (keyed by tensor id, leaves
+  only); graphs are retained, so backward can run twice. The numbering borrows the graph, and it needs a hash map
+  only for inputs that more than one handle leads to: a reference count of one means no second edge can. The visiting
+  order fixes the order in which the gradients of a shared input are summed, so changing it changes bits.
 - `Tensor::backward_consuming()` and `Tensor::backward_with_consuming(grad)` take `self` by value and release each
   visited node's saved storages (before invoking its backward closure), backward closure, and intermediate gradients
   progressively along the reverse walk. Each visited node can be consumed at most once: running backward again on a
-  clone or another root sharing an already-consumed node returns `Error::Autograd`.
+  clone or another root sharing an already-consumed node returns `Error::Autograd`. A node that nothing else holds is
+  freed as soon as it has run, and its state is taken without a lock.
 - Graph teardown is iterative (`Arc::into_inner` in `Node::drop`, so deep graphs do not overflow the stack even under
   concurrent drops). `Tensor::storage_ref_count()` reports the live `Arc<StorageCell>` handle count (tensors, views,
   and saved autograd nodes sharing that storage).
@@ -1260,10 +1262,16 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
   forward pass and recomputing it under `with_grad` + saved `with_autocast` on backward, verifying leaf params,
   output shape/dtype/device, storage versions for all declared inputs/params (including frozen tensors that may
   be mutated before backward), and rejecting any unlisted `requires_grad` leaf captured by `f` (nested checkpoints
-  supported; `f` must be deterministic across forward and backward recomputation).
+  supported; `f` must be deterministic across forward and backward recomputation). A recomputed segment is walked
+  once, so its activations are freed as the walk passes them, also under `backward()`. Nodes that `f` captured from
+  outside the segment are kept.
 - Fan-in gradients are summed in place when the running sum is a fresh tensor nothing else holds.
 - `testing::grad_check` compares autograd against central finite differences (f64 loss accumulation); every
   differentiable op has a check in `crates/folo-core/tests/grad.rs`.
+
+`cargo bench -p folo-core --bench autograd_tape` measures what recording and walking a graph costs the host. It runs
+on a backend that allocates real shapes and computes nothing, so its times, allocation counts and peak device bytes
+belong to the tape and not to the kernels.
 
 ## In-place updates
 In-place updates for optimizers (`sub_assign`, `add_scaled_assign`, `copy_from`, `fill_assign`, `update_f32`, ...)
@@ -1300,7 +1308,8 @@ oversized/prefix-narrowed `self` storage, large multi-threaded tensors, or broad
   output, backward)` uses storage-free `GraphEdge`s to pin and version-check only the explicitly passed `saved` tensors
   (leaving `inputs` and `output` unpinned on the tape, e.g. saving only compact index tensors for sparse GPU gathers),
   while `Tensor::custom_op_no_saved` is the zero-saved-storage counterpart for strictly linear / stateless ops whose
-  backward depends only on the upstream gradient (pinning zero `StorageCell`s on the autograd tape).
+  backward depends only on the upstream gradient (pinning zero `StorageCell`s on the autograd tape). Prefer these two:
+  `custom_op` keeps `output` alive until the backward has run, even if the closure never reads it.
 - Fused ops with composite fallbacks (`ops/fused.rs`, `ops/conv_up2x.rs`, `ops/rope.rs`, `ops/flash_attn.rs`):
   `Tensor::conv2d_act` (conv + bias + activation), `Tensor::conv2d_act_cat` (the same over a channel concatenation,
   without writing it — inference and differentiable GPU training), `Tensor::conv2d_up2x` (algebraically exact

@@ -32,6 +32,7 @@ normative specs it implements are [MODEL.md](../../docs/MODEL.md) (blocks and tr
 | `benches/packed_load.rs` | Open packed detector files and load them strictly into preallocated CPU F32 tensors |
 | `benches/dense_load.rs` | Strictly load already opened dense detector files into preallocated CPU F32 and F16 tensors |
 | `benches/train_step.rs` | One CPU training step of a folo-n-sized network |
+| `benches/host_overhead.rs` | Host time, allocations and peak device memory per layer, on a device that computes nothing |
 
 ## Start here
 
@@ -66,6 +67,7 @@ cargo bench -p folo-nn --bench nn -- conditioning  # first three calls after a w
 cargo bench -p folo-nn --bench packed_load -- folo-n.folo folo-s.folo
 cargo bench -p folo-nn --bench dense_load -- model-f32.folo model-f16.folo
 cargo bench -p folo-nn --bench train_step   # -- --steps N, or -- --loop for a profiler
+cargo bench -p folo-nn --bench host_overhead  # -- linear for the cases whose name contains `linear`
 ```
 
 `packed_load` reopens each file for three warm-ups and 31 measured loads. It reports median and p90 latency

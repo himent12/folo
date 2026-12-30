@@ -3,7 +3,7 @@
 use smallvec::SmallVec;
 
 use crate::autocast::{autocast_dtype, with_autocast};
-use crate::autograd::{with_grad, with_no_grad};
+use crate::autograd::{InputGrads, backward_unshared, with_grad, with_no_grad};
 use crate::{Error, Result, Tensor};
 
 /// Run `f(inputs)` without retaining intermediate activations, recomputing `f` during backward to obtain
@@ -83,9 +83,10 @@ where
             return Ok(smallvec::smallvec![None; local_inputs.len() + saved_params.len()]);
         }
 
-        let mut inner = y.backward_with(g)?;
-        let mut out_grads: SmallVec<[Option<Tensor>; 2]> =
-            SmallVec::with_capacity(local_inputs.len() + saved_params.len());
+        // The replayed segment is walked once, so its activations are freed as the walk passes them. A graph `f`
+        // captured from outside keeps its nodes: the outer walk may still reach them.
+        let mut inner = backward_unshared(y, g.detach())?;
+        let mut out_grads = InputGrads::with_capacity(local_inputs.len() + saved_params.len());
         for li in &local_inputs {
             out_grads.push(inner.remove(li));
         }

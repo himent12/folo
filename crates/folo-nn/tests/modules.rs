@@ -307,3 +307,100 @@ fn linear_shared_storage_and_replaced_parameters_match_the_graph() -> Result<()>
     check(&l, &x)?;
     Ok(())
 }
+
+/// `Linear` as the graph of separate ops its one node replaces.
+fn linear_composite(l: &Linear, x: &Tensor) -> Result<Tensor> {
+    let (o, i) = l.weight.dims2()?;
+    let mut dims = x.dims().to_vec();
+    *dims.last_mut().unwrap() = o;
+    let mut y = x.reshape([x.numel() / i, i])?.matmul(&l.weight.t()?)?;
+    if let Some(b) = &l.bias {
+        y = y.add(b)?;
+    }
+    Ok(y.reshape(dims)?)
+}
+
+#[test]
+fn recorded_linear_matches_the_composite_bit_for_bit() -> Result<()> {
+    let mut rng = Rng::seed(733);
+    let base = Tensor::randn([3, 5, 24], 0., 1., &mut rng);
+    let inputs = [
+        ("3-D", base.clone()),
+        ("2-D", base.reshape([15, 24])?),
+        ("strided", Tensor::randn([24, 5, 3], 0., 1., &mut rng).transpose(0, 2)?),
+        ("4-D", base.reshape([3, 1, 5, 24])?),
+    ];
+    for (tag, input) in &inputs {
+        for case in 0..16 {
+            let [has_bias, x_grad, w_grad, b_grad] = [0, 1, 2, 3].map(|bit| case >> bit & 1 == 1);
+            let l = Linear::new(24, 10, has_bias, &mut rng);
+            l.weight.set_requires_grad(w_grad);
+            if let Some(b) = &l.bias {
+                b.set_requires_grad(b_grad);
+            }
+            let x = input.detach();
+            x.set_requires_grad(x_grad);
+            // A non-leaf input that two branches share: gradient sums must keep their order too.
+            let run = |f: &dyn Fn(&Tensor) -> Result<Tensor>| -> Result<Tensor> {
+                let h = x.mul_scalar(1.5)?;
+                Ok(f(&h)?.add(&f(&h.silu()?)?)?)
+            };
+            let (y, want) = (run(&|h| l.forward(h))?, run(&|h| linear_composite(&l, h))?);
+            let tag = format!("{tag} case {case:04b}");
+            assert_eq!((y.dims(), bits(&y)), (want.dims(), bits(&want)), "{tag}: forward");
+            assert_eq!(y.requires_grad(), want.requires_grad(), "{tag}");
+            if !y.requires_grad() {
+                continue;
+            }
+            let seed = Tensor::randn(y.dims(), 0., 1., &mut rng);
+            let (got, want) = (y.backward_with(&seed)?, want.backward_with(&seed)?);
+            assert_eq!(got.len(), want.len(), "{tag}");
+            for t in [Some(&x), Some(&l.weight), l.bias.as_ref()].into_iter().flatten() {
+                assert_eq!(got.get(t).map(bits), want.get(t).map(bits), "{tag}: gradient of {:?}", t.dims());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_and_batch_norm_pin_only_what_their_backward_reads() -> Result<()> {
+    use folo_core::Error::ModifiedInPlace;
+    let mut rng = Rng::seed(734);
+    let zero = |t: &Tensor| no_grad_run(|| t.fill_assign(0.));
+    let l = Linear::new(8, 6, true, &mut rng);
+    let leaf = Tensor::randn([2, 3, 8], 0., 1., &mut rng).requires_grad_();
+
+    let x = leaf.mul_scalar(2.)?;
+    let y = l.forward(&x)?;
+    assert_eq!((y.storage_ref_count(), x.storage_ref_count()), (1, 3), "x: handle, closure, version check");
+    zero(&y)?;
+    zero(l.bias.as_ref().unwrap())?;
+    assert_eq!(y.sum_all()?.backward()?.len(), 3);
+    zero(&x)?;
+    assert!(matches!(y.sum_all()?.backward(), Err(ModifiedInPlace { op: "linear", .. })));
+    let y = l.forward(&leaf)?;
+    zero(&l.weight)?;
+    assert!(matches!(y.sum_all()?.backward(), Err(ModifiedInPlace { op: "linear", .. })));
+
+    // A frozen weight needs no gradient, so its input is free to go.
+    l.weight.set_requires_grad(false);
+    let x = leaf.mul_scalar(2.)?;
+    let y = l.forward(&x)?;
+    assert_eq!(x.storage_ref_count(), 1);
+    zero(&x)?;
+    assert_eq!(y.sum_all()?.backward()?.len(), 2);
+
+    let bn = BatchNorm2d::new(4);
+    bn.train();
+    for act in [Activation::Identity, Activation::Silu, Activation::Relu] {
+        let x = Tensor::randn([2, 4, 3, 3], 0., 1., &mut rng).requires_grad_();
+        let y = bn.forward_act(&x, act)?;
+        assert_eq!(y.storage_ref_count(), 1, "{act:?}");
+        zero(&y)?;
+        assert_eq!(y.sum_all()?.backward()?.len(), 3, "{act:?}");
+        zero(&x)?;
+        assert!(matches!(y.sum_all()?.backward(), Err(ModifiedInPlace { .. })), "{act:?}");
+    }
+    Ok(())
+}

@@ -2,9 +2,10 @@
 
 use std::borrow::Borrow;
 
+use folo_core::backend::computes_f16;
 use folo_core::cpu::gemm::{Strided, gemm};
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, UnaryOp, is_grad_enabled};
+use folo_core::{DType, DimVec, Shape, Tensor, UnaryOp, is_grad_enabled, with_no_grad};
 
 use crate::init;
 use crate::module::{Forward, Module, TensorKind};
@@ -65,8 +66,9 @@ impl Forward for Linear {
         let last = *x.dims().last().ok_or_else(|| Error::Invalid("Linear: scalar input".into()))?;
         invalid_if!(last != i, "Linear: input {:?} has {last} features, layer expects {i}", x.dims());
         let rows = x.numel() / i.max(1);
-        let mut out_shape = x.dims().to_vec();
+        let mut out_shape = DimVec::from_slice(x.dims());
         *out_shape.last_mut().expect("rank >= 1") = o;
+        let out_shape = Shape::from(out_shape);
         if !is_grad_enabled()
             && rows > 0
             && i > 0
@@ -114,29 +116,71 @@ impl Forward for Linear {
             }
             return Ok(Tensor::from_vec(out, out_shape)?);
         }
-        let mut y = x.reshape([rows, i])?.matmul(&self.weight.t()?)?;
-        if let Some(b) = &self.bias {
-            if b.dtype() == DType::F32
-                && y.dtype() == DType::F16
-                && folo_core::autocast_dtype() == Some(DType::F16)
-            {
-                let cache_bias = !is_grad_enabled() || b.is_leaf();
-                let out = {
-                    let _g = folo_core::no_grad();
-                    let b16 = if cache_bias { b.to_f16_cached()? } else { b.to_dtype(DType::F16)? };
-                    y.add(&b16)?
-                };
-                let (y_req, b_req) = (y.requires_grad(), b.requires_grad());
-                y = Tensor::custom_op("linear_bias_autocast", &[&y, b], out, move |g| {
-                    let gy = y_req.then(|| g.clone());
-                    let gb = b_req.then(|| g.reduce_sum_as([0], false, DType::F32)).transpose()?;
-                    Ok(vec![gy, gb])
-                })?;
-            } else {
-                y = y.add(b)?;
+        self.forward_recorded(x, [rows, i, o], out_shape)
+    }
+}
+
+impl Linear {
+    /// `y = x · Wᵀ + b`, recorded as one node with the kernels `reshape`, `t`, `matmul`, `add` and `reshape` run.
+    ///
+    /// The backward reads only `x` and `W`, in the dtype they were multiplied in, so the graph pins neither the
+    /// product before the bias nor the output.
+    fn forward_recorded(&self, x: &Tensor, [rows, i, o]: [usize; 3], out_shape: Shape) -> Result<Tensor> {
+        let (w, bias, grad) = (&self.weight, self.bias.as_ref(), is_grad_enabled());
+        let autocast = folo_core::autocast_dtype() == Some(DType::F16) && computes_f16(x.device());
+        // Without this cast (an integer input, say) `matmul` decides, and reports what it does not accept.
+        let to_f16 = autocast
+            && [x, w].iter().all(|t| t.dtype().is_float())
+            && [x, w].iter().any(|t| t.dtype() == DType::F32);
+        // A shadow lives as long as the tensor it is kept on: right for weights, not for activations.
+        let as_f16 = |t: Tensor, keep: bool| if keep { t.to_f16_cached() } else { t.to_dtype(DType::F16) };
+        let keep_x = !grad || !x.requires_grad() || (x.is_leaf() && x.rank() == 2);
+        let keep_w = !grad || !w.requires_grad() || w.is_leaf();
+
+        let (out, x_run, w_run, bias_f16) = with_no_grad(|| -> folo_core::Result<_> {
+            let (mut x_run, mut w_run) = (x.reshape([rows, i])?, w.t()?);
+            if to_f16 {
+                (x_run, w_run) = (as_f16(x_run, keep_x)?, as_f16(w_run, keep_w)?);
             }
+            let mut y = x_run.matmul(&w_run)?;
+            let bias_f16 =
+                autocast && y.dtype() == DType::F16 && bias.is_some_and(|b| b.dtype() == DType::F32);
+            if let Some(b) = bias {
+                y = if bias_f16 { y.add(&as_f16(b.clone(), !grad || b.is_leaf())?)? } else { y.add(b)? };
+            }
+            Ok((y.reshape(out_shape)?, x_run, w_run, bias_f16))
+        })?;
+        let inputs = [x, w, bias.unwrap_or(w)];
+        let inputs = &inputs[..2 + usize::from(bias.is_some())];
+        if !grad || !inputs.iter().any(|t| t.requires_grad()) {
+            return Ok(out);
         }
-        Ok(y.reshape(out_shape)?)
+
+        let (x_dtype, w_dtype, x_shape) = (x.dtype(), w.dtype(), x.shape().clone());
+        let bias_grad = bias.map(|b| b.requires_grad().then(|| b.shape().clone()));
+        // Each operand is read only for the other one's gradient.
+        let read = [w.requires_grad().then_some(x_run), x.requires_grad().then_some(w_run)];
+        let saved: Vec<&Tensor> = read.iter().flatten().collect();
+        let [x_run, w_run] = read.clone();
+        let y = Tensor::custom_op_only_saved("linear", inputs, &saved, out, move |g| {
+            let g = g.reshape([rows, o])?;
+            // `g` has the dtype of the product, so these casts only act when an F32 gradient seeds an F16 output.
+            let product = |a: &Tensor, b: &Tensor, to: DType| {
+                a.to_dtype(g.dtype())?.matmul_as(&b.to_dtype(g.dtype())?, to)
+            };
+            let gx = w_run.as_ref().map(|w| product(&g, &w.t()?, x_dtype)?.reshape(&x_shape)).transpose()?;
+            let gw = x_run.as_ref().map(|x| product(&x.t()?, &g, w_dtype)?.t()).transpose()?;
+            let mut grads = vec![gx, gw];
+            if let Some(wanted) = &bias_grad {
+                let sum = |shape: &Shape| match bias_f16 {
+                    true => g.reduce_sum_as([0], false, DType::F32),
+                    false => g.sum_to(shape),
+                };
+                grads.push(wanted.as_ref().map(sum).transpose()?);
+            }
+            Ok(grads)
+        })?;
+        Ok(y)
     }
 }
 

@@ -1,12 +1,12 @@
 //! Soundness and edge-case tests for storage-free `GraphEdge` and `backward_consuming`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use folo_core::backend::register_backend;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Error, Result, Tensor, autocast, is_grad_enabled, with_no_grad};
+use folo_core::{DType, Device, Error, Result, Tensor, autocast, checkpoint, is_grad_enabled, with_no_grad};
 
 use super::{TrackingBackend, assert_bit_exact, assert_both_bwd_err};
 
@@ -269,5 +269,67 @@ fn autocast_matmul_non_leaf_f16_detaches_captures() -> Result<()> {
         }
     }
     assert_eq!(stats.live(), base_live, "all temporary activations must be released");
+    Ok(())
+}
+
+#[test]
+fn checkpoint_replay_frees_activations_as_it_walks() -> Result<()> {
+    let dev = Device::Gpu(60);
+    let (be, stats) = TrackingBackend::new(dev, false);
+    register_backend(dev, be)?;
+    let (n, layers) = (4096usize, 8usize);
+    let x = Tensor::randn([n], 0.0, 1.0, &mut Rng::seed(1008)).to_device(dev)?.detach().requires_grad_();
+
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let (probe, live) = (samples.clone(), stats.clone());
+    let y = checkpoint(&[&x], &[], move |xs| {
+        let mut h = xs[0].clone();
+        for _ in 0..layers {
+            let (out, probe, live) = (h.silu()?, probe.clone(), live.clone());
+            // `square` saves its input, so each layer holds two activations until its gradient is done.
+            h = Tensor::custom_op_no_saved("mem_probe", &[&out], out.detach(), move |g| {
+                probe.lock().unwrap().push(live.live());
+                Ok(vec![Some(g.clone())])
+            })?
+            .square()?;
+        }
+        Ok(h)
+    })?;
+    let base = stats.live();
+    // Kept graphs replay too: the outer walk may run again, the replayed segment never does.
+    for _ in 0..2 {
+        let grads = y.backward_with(&y.detach())?;
+        assert_eq!(grads.get(&x).unwrap().dims(), [n]);
+        drop(grads);
+        assert_eq!(stats.live(), base);
+        let seen = std::mem::take(&mut *samples.lock().unwrap());
+        assert_eq!(seen.len(), layers);
+        let per_layer = 2 * n * DType::F32.size_in_bytes();
+        assert!(seen.windows(2).all(|w| w[0] - w[1] >= per_layer), "live bytes per layer: {seen:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_replay_keeps_a_captured_outer_graph() -> Result<()> {
+    let mut rng = Rng::seed(1009);
+    let x = Tensor::randn([4, 4], 0.0, 1.0, &mut rng).requires_grad_();
+    let w = Tensor::randn([4, 4], 0.0, 1.0, &mut rng).requires_grad_();
+    // `h` is recorded outside the segment: replays reach its nodes through the closure and must not consume them.
+    let h = w.square()?.silu()?;
+    let segment = |xs: &[Tensor], h: &Tensor| xs[0].matmul(h)?.silu()?.mul(h);
+    let captured = h.clone();
+    let y = checkpoint(&[&x], std::slice::from_ref(&w), move |xs| segment(xs, &captured))?;
+    let want = segment(std::slice::from_ref(&x), &h)?.sum_all()?.backward()?;
+    let loss = y.sum_all()?;
+    for _ in 0..3 {
+        let got = loss.backward()?;
+        for (name, p) in [("x", &x), ("w", &w)] {
+            assert_bit_exact(name, got.get(p).unwrap(), want.get(p).unwrap())?;
+        }
+    }
+    // The captured graph itself still works, on its own and next to the segment.
+    assert_eq!(h.sum_all()?.backward()?.len(), 1);
+    assert_eq!(loss.add(&h.sum_all()?)?.backward()?.len(), 2);
     Ok(())
 }
