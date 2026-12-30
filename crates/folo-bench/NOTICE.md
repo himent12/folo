@@ -1,13 +1,14 @@
 # NOTICE
 
-The attribution for the code folo-bench adapts ([README.md](README.md)).
+The attribution for the code that FOLO's `crates/folo-bench` adapts. The release archives of `folo` and `folo-desktop`,
+which contain that code, include this file as `NOTICE-IJG.md`.
 
 This software is based in part on the work of the Independent JPEG Group.
 
-`dct` in `src/conditions/jpeg.rs` follows the forward DCT of `jfdctint.c` from the Independent JPEG Group's libjpeg
-9a, as translated to Rust in the [`image`](https://github.com/image-rs/image) crate (0.25.10,
-`src/codecs/jpeg/transform.rs`; MIT or Apache-2.0). FOLO's changes: it transforms eight blocks at a time, handles
-rows and columns in one function and keeps the rounding constant that `image` uses in the second pass.
+`dct` in `crates/folo-bench/src/conditions/jpeg.rs` follows the forward DCT of `jfdctint.c` from the Independent JPEG
+Group's libjpeg 9a, as translated to Rust in the [`image`](https://github.com/image-rs/image) crate (0.25.10,
+`src/codecs/jpeg/transform.rs`; MIT or Apache-2.0). FOLO's changes: it transforms eight blocks at a time, handles rows
+and columns in one function and keeps the rounding constant that `image` uses in the second pass.
 
 The original's conditions of distribution and use, as they appear in `image`:
 

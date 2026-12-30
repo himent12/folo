@@ -92,7 +92,7 @@ fn predict_protects_unselected_inputs_through_a_save_link() {
     assert_eq!(std::fs::read(t.join("input/sub/a.jpg")).unwrap(), b"skipped");
 }
 
-fn save_fixture(tag: &str) -> Cli {
+pub(super) fn save_fixture(tag: &str) -> Cli {
     let t = Cli::new(tag).cpu();
     super::common::save_tiny_model(&t.join("model.folo"), &["box"], Some(32), 3);
     for (dir, color) in [("a", [255u8, 0, 0]), ("b", [0u8, 0, 255])] {
@@ -102,47 +102,6 @@ fn save_fixture(tag: &str) -> Cli {
     }
     std::fs::create_dir(t.join("out")).unwrap();
     t
-}
-
-#[test]
-fn predict_save_overlaps_copies_and_keeps_records_in_order() {
-    let t = save_fixture("cli-predict-save-order");
-    std::fs::remove_dir_all(t.join("in")).unwrap();
-    std::fs::create_dir_all(t.join("in/d")).unwrap();
-    // Large images take longer to encode, so later copies are ready first.
-    let names = ["a.png", "b.jpg", "bad.jpg", "c.png", "d/e.png", "d/f.jpg", "g.png", "h.jpg"];
-    for (i, name) in names.iter().enumerate().filter(|(_, n)| **n != "bad.jpg") {
-        let side = if i % 3 == 0 { 400 } else { 32 };
-        let pixel = |x, y| image::Rgb([(x * 5) as u8, (y * 3) as u8, i as u8 * 20]);
-        image::RgbImage::from_fn(side, side, pixel).save(t.join("in").join(name)).unwrap();
-    }
-    std::fs::write(t.join("in/bad.jpg"), b"not an image").unwrap();
-    // A file already in the output folder makes every other name a checked one.
-    std::fs::write(t.join("out/b.jpg"), b"replaced").unwrap();
-    let options = "--conf 0 --max-det 3";
-    for batch in [1, 3] {
-        let (code, lines, human) =
-            t.run(&format!("predict --model @model.folo @in {options} --batch {batch} --save @out"));
-        assert_eq!(code, 0, "{human}");
-        assert_eq!(lines.len(), names.len() + 1);
-        for (line, name) in lines.iter().zip(names) {
-            assert!(vs(&line["file"]).ends_with(name), "{name}: {line}");
-            if name == "bad.jpg" {
-                assert_eq!(line["error"]["code"], "image_decode_failed");
-                continue;
-            }
-            // One image at a time is saved on the calling thread.
-            let single = format!("predict --model @model.folo @in/{name} {options} --save @single");
-            let saved = t.lines(&single)[0]["saved"].clone();
-            assert_eq!(
-                std::fs::read(vs(&line["saved"])).unwrap(),
-                std::fs::read(vs(&saved)).unwrap(),
-                "{name}"
-            );
-        }
-        let left = std::fs::read_dir(t.join("out")).unwrap().map(|e| e.unwrap().file_name());
-        assert!(left.into_iter().all(|n| !n.to_string_lossy().ends_with(".tmp")));
-    }
 }
 
 #[test]

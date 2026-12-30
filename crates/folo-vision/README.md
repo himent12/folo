@@ -143,6 +143,7 @@ and `train_step`.
 | `train_step` | One CPU training step: folo-n, 4 classes, 320 px, batch 16 (MODEL.md §10.6's configuration). `FOLO_BENCH_GRAPH=ab` alternates a kept and a consumed autograd graph. | |
 | `model` | The CPU forward pass (unfused and fused), `predict_raw` and the predictor | |
 | `tracking` | CPU ByteTracker update p50/p95 over 300-frame moving, ambiguous and missed-detection sequences with 4 to 300 objects. Excludes inference and input generation. | |
+| `onnx_export` | ONNX export of fused folo-s and folo2-s models with random weights, in memory, in `f32` and `f16` | |
 | `post` | Decode + NMS, the `o2o` top-k, batched NMS, RGB box refinement, the assigner and the evaluator. Append `-- --edges` to time only RGB refinement on 1 to 32 boxes, or `-- --dense` to replay multi-label CPU post-processing on trained outputs. | For `--dense`, set `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES`. Add `FOLO_BENCH_E2E=1` to time the complete predictor too. |
 | `eval_bench` | COCO-scale `Evaluator` (`add_image` vs `add_batch_par` at batch 32 / 5000, default / `coco_compatible` / `record_diagnostics`, `compute`) and Soft-NMS / DIoU-NMS throughput on spread-out and clustered boxes | |
 | `readout` | What follows the forward pass by default: NMS + SEBF + DFL-Rank with the built-in and embedded tables, then RGB Box-Edges. Prints a digest of the output bits per row to compare two builds. | `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` add the complete predictor at batch 1, 8 and 24 (`FOLO_BENCH_GPU=1`: on the GPU). |

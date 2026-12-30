@@ -2,7 +2,7 @@
 //! copy into a temporary file. The caller renames the copies and prints their records strictly in input order.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,7 @@ use folo_data::{Image, ImageFormat};
 use folo_vision::{Detection, TrackedDetection};
 use serde_json::Value;
 
+use crate::bench::rt_err;
 use crate::output::{CliError, Out};
 use crate::output_file::{StagedFile, ensure_parent, parent_dir};
 
@@ -78,6 +79,14 @@ struct Copy<'a> {
     staged: Receiver<Staged>,
 }
 
+impl Copy<'_> {
+    /// Stands in for the result of a worker that panicked, or that no worker was left to make.
+    fn lost(&self) -> Staged {
+        let path = folo_api::json::path(self.destination.path());
+        Err(rt_err("internal", format!("cannot write {path}: the thread saving it stopped unexpectedly")))
+    }
+}
+
 /// Saves copies in the background and reports images in input order.
 ///
 /// Dropping it, for example after an error, waits for the workers and removes every copy that was not published.
@@ -89,6 +98,7 @@ pub(super) struct Saver<'a> {
     cancelled: Arc<AtomicBool>,
     pending: VecDeque<(Option<Copy<'a>>, Report)>,
     pending_bytes: usize,
+    max_pending_bytes: usize,
 }
 
 impl<'a> Saver<'a> {
@@ -111,8 +121,16 @@ impl<'a> Saver<'a> {
             std::thread::Builder::new().name("folo-save".into()).spawn(work).ok()
         };
         let workers = (0..threads).map_while(spawn).collect();
-        let pending = VecDeque::new();
-        Self { out, video, jobs: Some(jobs), workers, cancelled, pending, pending_bytes: 0 }
+        Self {
+            out,
+            video,
+            jobs: Some(jobs),
+            workers,
+            cancelled,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            max_pending_bytes: MAX_PENDING_BYTES,
+        }
     }
 
     /// The worker count for `copies` images. One copy has nothing to overlap with.
@@ -123,8 +141,33 @@ impl<'a> Saver<'a> {
         std::thread::available_parallelism().map_or(4, usize::from).min(MAX_WORKERS).min(copies)
     }
 
+    /// Publishes everything pending if opening one of `inputs` could block, as a FIFO does until something writes to
+    /// it. Finished images and a failed save are then known before the wait.
+    pub(super) fn before_open<'p>(
+        &mut self,
+        mut inputs: impl Iterator<Item = &'p Path>,
+    ) -> Result<(), CliError> {
+        if !self.pending.is_empty() && inputs.any(|path| !path.is_file()) {
+            self.finish()?;
+        }
+        Ok(())
+    }
+
+    /// Publishes the oldest images until there is room for another one with `bytes` of pixels to save.
+    fn make_room(&mut self, bytes: usize) -> Result<(), CliError> {
+        while self.pending.len() >= 2 * self.workers.len().max(1)
+            || (bytes > 0
+                && self.pending_bytes > 0
+                && self.pending_bytes.saturating_add(bytes) > self.max_pending_bytes)
+        {
+            self.publish_next()?;
+        }
+        Ok(())
+    }
+
     /// Prints `report` after those of all earlier images.
     pub(super) fn report(&mut self, report: Report) -> Result<(), CliError> {
+        self.make_room(0)?;
         self.pending.push_back((None, report));
         self.publish_ready()
     }
@@ -146,11 +189,7 @@ impl<'a> Saver<'a> {
         report: Report,
     ) -> Result<(), CliError> {
         let bytes = frame.canvas.data.len();
-        while self.pending.len() >= 2 * self.workers.len().max(1)
-            || (self.pending_bytes > 0 && self.pending_bytes + bytes > MAX_PENDING_BYTES)
-        {
-            self.publish_next()?;
-        }
+        self.make_room(bytes)?;
         let (path, format) = match destination.planned() {
             Some(planned) if parent_dir(planned.0).is_dir() => planned,
             // This image fails, or creates folders, only once every earlier one has succeeded.
@@ -164,7 +203,8 @@ impl<'a> Saver<'a> {
         let (done, staged) = sync_channel(1);
         let job = Job { frame, path: path.to_owned(), format, keep_pixels: self.video.is_some(), done };
         match &self.jobs {
-            Some(jobs) if !self.workers.is_empty() => jobs.send(job).expect("the queue outlives the saver"),
+            // Fails only once every worker has panicked. The job goes with it, so `staged` reports that in order.
+            Some(jobs) if !self.workers.is_empty() => drop(jobs.send(job)),
             _ => job.run(),
         }
         self.pending.push_back((Some(Copy { destination, bytes, staged }), report));
@@ -175,9 +215,9 @@ impl<'a> Saver<'a> {
     /// Publishes the oldest images up to the first copy that is still being made.
     fn publish_ready(&mut self) -> Result<(), CliError> {
         while let Some((copy, _)) = self.pending.front() {
-            let staged = match copy.as_ref().map(|c| c.staged.try_recv()) {
-                Some(Err(TryRecvError::Empty)) => break,
-                staged => staged.map(|s| s.expect("image save worker panicked")),
+            let staged = match copy.as_ref().map(|c| (c, c.staged.try_recv())) {
+                Some((_, Err(TryRecvError::Empty))) => break,
+                staged => staged.map(|(copy, staged)| staged.unwrap_or_else(|_| copy.lost())),
             };
             self.publish(staged)?;
         }
@@ -187,7 +227,7 @@ impl<'a> Saver<'a> {
     /// Waits for the oldest image and publishes it.
     fn publish_next(&mut self) -> Result<(), CliError> {
         let Some((copy, _)) = self.pending.front() else { return Ok(()) };
-        let staged = copy.as_ref().map(|c| c.staged.recv().expect("image save worker panicked"));
+        let staged = copy.as_ref().map(|copy| copy.staged.recv().unwrap_or_else(|_| copy.lost()));
         self.publish(staged)
     }
 
@@ -235,8 +275,6 @@ impl Drop for Saver<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use folo_test_support::TestDir;
 
     use crate::output_file::dir_names;
@@ -269,12 +307,34 @@ mod tests {
         Report { record: None, line: String::new() }
     }
 
-    fn run(threads: usize, destinations: &[Destination]) -> Result<(), CliError> {
+    fn run_with(
+        threads: usize,
+        destinations: &[Destination],
+        frame: impl Fn(usize) -> Frame,
+    ) -> Result<(), CliError> {
         let mut saver = Saver::new(Out { json: true }, None, threads);
         for (i, destination) in destinations.iter().enumerate() {
             saver.save(destination, frame(i), report())?;
         }
         saver.finish()
+    }
+
+    fn run(threads: usize, destinations: &[Destination]) -> Result<(), CliError> {
+        run_with(threads, destinations, frame)
+    }
+
+    /// A saver with one worker whose first copy finishes after `delay`.
+    fn behind_a_slow_copy(destination: &Destination, delay: std::time::Duration) -> Saver<'_> {
+        let mut saver = Saver::new(Out { json: true }, None, 1);
+        let (done, staged) = sync_channel(1);
+        let path = destination.path().to_owned();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            Job { frame: frame(0), path, format: ImageFormat::Png, keep_pixels: false, done }.run();
+        });
+        saver.pending.push_back((Some(Copy { destination, bytes: 100, staged }), report()));
+        saver.pending_bytes = 100;
+        saver
     }
 
     #[test]
@@ -308,6 +368,70 @@ mod tests {
             assert!(err.message.contains("2.jpg"), "{}", err.message);
             assert_eq!(dir_names(&out), ["0.jpg", "1.jpg", "2.jpg"], "{threads} threads");
         }
+    }
+
+    #[test]
+    fn a_panicking_worker_is_an_error_in_input_order() {
+        for threads in [1, 2, 4] {
+            let t = TestDir::new("predict-saver-panic");
+            let names: Vec<_> = (0..12).map(|i| format!("{i}.png")).collect();
+            let out = t.join("out");
+            let destinations = plan(&out, &t.join("in"), &names);
+            let err = run_with(threads, &destinations, |i| {
+                let mut frame = frame(i);
+                if i >= 2 {
+                    // Drawing on a canvas without its pixels is out of bounds. In time this stops every worker.
+                    frame.canvas.data.clear();
+                }
+                frame
+            })
+            .unwrap_err();
+            assert_eq!((err.exit, err.code.as_str()), (crate::output::ExitCode::Runtime, "internal"));
+            assert!(err.message.contains("2.png"), "{}", err.message);
+            assert_eq!(dir_names(&out), ["0.png", "1.png"], "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn reports_and_pixels_behind_a_slow_copy_are_bounded() {
+        let t = TestDir::new("predict-saver-bounds");
+        let names = ["0.png", "1.png", "2.png"].map(String::from);
+        let out = t.join("out");
+        let destinations = plan(&out, &t.join("in"), &names);
+        std::fs::create_dir_all(&out).unwrap();
+        let delay = std::time::Duration::from_millis(200);
+
+        let mut saver = behind_a_slow_copy(&destinations[0], delay);
+        for _ in 0..50 {
+            saver.report(report()).unwrap();
+            assert!(saver.pending.len() <= 2, "{} pending", saver.pending.len());
+        }
+        saver.finish().unwrap();
+
+        let mut saver = behind_a_slow_copy(&destinations[0], delay);
+        saver.max_pending_bytes = 100;
+        for (i, destination) in destinations.iter().enumerate().skip(1) {
+            saver.save(destination, frame(i), report()).unwrap();
+            assert!(saver.pending.len() <= 1, "{} pending", saver.pending.len());
+        }
+        saver.finish().unwrap();
+        assert_eq!(dir_names(&out), names);
+    }
+
+    #[test]
+    fn only_an_input_that_can_block_waits_for_pending_copies() {
+        let t = TestDir::new("predict-saver-open");
+        let out = t.join("out");
+        let destinations = plan(&out, &t.join("in"), &["0.png".into()]);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut saver = behind_a_slow_copy(&destinations[0], std::time::Duration::from_millis(200));
+        let regular = t.join("in/0.png");
+        saver.before_open([regular.as_path()].into_iter()).unwrap();
+        assert_eq!(saver.pending.len(), 1);
+        // A folder stands in for a FIFO, which not every system has.
+        saver.before_open([regular.as_path(), t.path()].into_iter()).unwrap();
+        assert!(saver.pending.is_empty());
+        assert_eq!(dir_names(&out), ["0.png"]);
     }
 
     #[test]

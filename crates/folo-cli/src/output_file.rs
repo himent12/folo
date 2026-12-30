@@ -1,5 +1,7 @@
-//! Atomic, no-overwrite output files for `export`, `quantize`, and `bench compare`: writes into a sibling
-//! `.folo-<pid>-<n>.tmp` file via its exclusively created handle, then publishes with `publish_new` / `publish_free`.
+//! Atomic output files, written to a sibling `.folo-<pid>-<n>.tmp` file through its exclusively created handle.
+//! `OutputFile` (`export`, `quantize`, `bench compare`) never overwrites: it publishes with `publish_new` /
+//! `publish_free`. `StagedFile` (`predict --save`) replaces its destination when published and is removed otherwise.
+//! `write_atomic` stages and publishes in one call, and `parent_dir` is the folder a path's temporary file goes to.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
