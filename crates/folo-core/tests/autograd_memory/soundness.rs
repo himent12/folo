@@ -331,5 +331,9 @@ fn checkpoint_replay_keeps_a_captured_outer_graph() -> Result<()> {
     // The captured graph itself still works, on its own and next to the segment.
     assert_eq!(h.sum_all()?.backward()?.len(), 1);
     assert_eq!(loss.add(&h.sum_all()?)?.backward()?.len(), 2);
+
+    // A consuming outer walk that passes the captured nodes first leaves nothing for the replay.
+    let err = loss.add(&h.sum_all()?)?.backward_consuming().unwrap_err();
+    assert!(err.to_string().contains("already consumed"), "{err}");
     Ok(())
 }

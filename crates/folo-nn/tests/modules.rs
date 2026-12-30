@@ -2,11 +2,13 @@
 
 use folo_core::rng::Rng;
 use folo_core::testing::GradCheck;
-use folo_core::{Tensor, no_grad};
+use folo_core::{DType, Tensor, autocast, no_grad};
 use folo_nn::*;
 
 mod common;
-use common::{assert_max_diff, bits, close_f64 as close, f32s, gc};
+#[path = "../../folo-core/benches/common/null_backend.rs"]
+mod null_backend;
+use common::{assert_bits_eq, assert_max_diff, bits, close_f64 as close, f32s, gc, randomize_bn};
 
 fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
     let _g = no_grad();
@@ -329,6 +331,7 @@ fn recorded_linear_matches_the_composite_bit_for_bit() -> Result<()> {
         ("2-D", base.reshape([15, 24])?),
         ("strided", Tensor::randn([24, 5, 3], 0., 1., &mut rng).transpose(0, 2)?),
         ("4-D", base.reshape([3, 1, 5, 24])?),
+        ("1-D", Tensor::randn([24], 0., 1., &mut rng)),
     ];
     for (tag, input) in &inputs {
         for case in 0..16 {
@@ -358,6 +361,114 @@ fn recorded_linear_matches_the_composite_bit_for_bit() -> Result<()> {
             for t in [Some(&x), Some(&l.weight), l.bias.as_ref()].into_iter().flatten() {
                 assert_eq!(got.get(t).map(bits), want.get(t).map(bits), "{tag}: gradient of {:?}", t.dims());
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recorded_linear_with_computed_and_tied_operands() -> Result<()> {
+    let mut rng = Rng::seed(736);
+    let x = Tensor::randn([7, 12], 0., 1., &mut rng).requires_grad_();
+    let w = Tensor::randn([12, 12], 0., 1., &mut rng).requires_grad_();
+    let b = Tensor::randn([12], 0., 1., &mut rng).requires_grad_();
+    let mut check = |tag: &str, leaves: &[&Tensor], f: &dyn Fn(bool) -> Result<Tensor>| -> Result<()> {
+        let (y, want) = (f(true)?, f(false)?);
+        assert_bits_eq(&y, &want, tag);
+        let seed = Tensor::randn(y.dims(), 0., 1., &mut rng);
+        let (got, want) = (y.backward_with(&seed)?, want.backward_with(&seed)?);
+        assert_eq!((got.len(), want.len()), (leaves.len(), leaves.len()), "{tag}");
+        for t in leaves {
+            assert_bits_eq(got.get(t).unwrap(), want.get(t).unwrap(), &format!("{tag} {:?}", t.dims()));
+        }
+        Ok(())
+    };
+    let forward =
+        |l: &Linear, x: &Tensor, one_node| if one_node { l.forward(x) } else { linear_composite(l, x) };
+
+    // Weight and bias come out of other ops, and two calls share them.
+    check("computed", &[&x, &w, &b], &|one_node| {
+        let l = Linear::from_tensors(w.mul_scalar(1.5)?, Some(b.silu()?))?;
+        Ok(forward(&l, &x, one_node)?.add(&forward(&l, &x.silu()?, one_node)?)?)
+    })?;
+    check("tied leaf", &[&w], &|one_node| forward(&Linear::from_tensors(w.clone(), None)?, &w, one_node))?;
+    check("tied non-leaf", &[&w, &b], &|one_node| {
+        let h = w.silu()?;
+        forward(&Linear::from_tensors(h.clone(), Some(b.clone()))?, &h, one_node)
+    })?;
+
+    // Three operands from one tensor: its gradient is input + weight + bias, summed in that order.
+    let tied = Linear::from_tensors(w.clone(), Some(w.narrow(0, 3, 1)?.reshape([12])?))?;
+    let y = tied.forward(&w)?;
+    let seed = Tensor::randn(y.dims(), 0., 1., &mut rng);
+    let own = |t: &Tensor| t.detach().requires_grad_();
+    let (x, l) = (own(&w), Linear::from_tensors(own(&w), tied.bias.as_ref().map(own))?);
+    let parts = l.forward(&x)?.backward_with(&seed)?;
+    let want = parts.get(&x).unwrap().add(parts.get(&l.weight).unwrap())?;
+    want.narrow(0, 3, 1)?.add_assign(&parts.get(l.bias.as_ref().unwrap()).unwrap().reshape([1, 12])?)?;
+    assert_bits_eq(y.backward_with(&seed)?.get(&w).unwrap(), &want, "tied input, weight and bias");
+    Ok(())
+}
+
+#[test]
+fn linear_backward_keeps_f32_precision_under_an_f16_seed() -> Result<()> {
+    // 65536 is finite in F32 and infinite in F16.
+    let x = Tensor::ones([1, 1]).requires_grad_();
+    let l = Linear::from_tensors(Tensor::full([1, 1], 65536.).requires_grad_(), None)?;
+    let grads = l.forward(&x)?.backward_with(&Tensor::ones([1, 1]).to_dtype(DType::F16)?)?;
+    assert_eq!((f32s(grads.get(&x).unwrap()), f32s(grads.get(&l.weight).unwrap())), (vec![65536.], vec![1.]));
+
+    let mut rng = Rng::seed(737);
+    let x = Tensor::randn([2, 3, 8], 0., 1., &mut rng).requires_grad_();
+    let l = Linear::new(8, 6, true, &mut rng);
+    let y = l.forward(&x)?;
+    let seed = Tensor::randn(y.dims(), 0., 1., &mut rng).to_dtype(DType::F16)?;
+    let (got, want) = (y.backward_with(&seed)?, y.backward_with(&seed.to_dtype(DType::F32)?)?);
+    for t in [&x, &l.weight, l.bias.as_ref().unwrap()] {
+        assert_eq!(got.get(t).unwrap().dtype(), DType::F32);
+        assert_bits_eq(got.get(t).unwrap(), want.get(t).unwrap(), "F16 seed");
+    }
+    Ok(())
+}
+
+/// The CPU does not compute in F16, so this checks the dtypes on a backend that has no kernels. Autograd refuses a
+/// gradient whose dtype is not its input's.
+#[test]
+fn linear_gradients_have_their_operands_dtypes_for_every_seed() -> Result<()> {
+    let dtypes = [DType::F32, DType::F16];
+    let leaf = |dims: &[usize], dtype| -> Result<Tensor> {
+        Ok(Tensor::zeros_with(dims, dtype, null_backend::null_device())?.requires_grad_())
+    };
+    let _amp = autocast();
+    for case in 0..16 {
+        let [x_dtype, w_dtype, b_dtype, seed] = [0, 1, 2, 3].map(|bit| dtypes[case >> bit & 1]);
+        let x = leaf(&[2, 3, 8], x_dtype)?;
+        let l = Linear::from_tensors(leaf(&[6, 8], w_dtype)?, Some(leaf(&[6], b_dtype)?))?;
+        let y = l.forward(&x)?;
+        assert_eq!(y.dtype(), DType::F16);
+        let grads = y.backward_with(&y.detach().to_dtype(seed)?)?;
+        for t in [&x, &l.weight, l.bias.as_ref().unwrap()] {
+            let what = format!("x {x_dtype}, weight {w_dtype}, bias {b_dtype}, seed {seed}");
+            assert_eq!(grads.get(t).unwrap().dtype(), t.dtype(), "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_batch_norm_backward_uses_the_scale_and_shift_of_its_forward() -> Result<()> {
+    let mut rng = Rng::seed(738);
+    for act in [Activation::Identity, Activation::Silu, Activation::Relu] {
+        let bn = BatchNorm2d::new(4);
+        randomize_bn(&bn, 4, &mut rng);
+        let x = Tensor::randn([2, 4, 3, 3], 0., 1., &mut rng).requires_grad_();
+        let seed = Tensor::randn(x.dims(), 0., 1., &mut rng);
+        let y = bn.forward_act(&x, act)?;
+        let want = y.backward_with(&seed)?;
+        no_grad_run(|| bn.weight.fill_assign(7.).and_then(|_| bn.bias.fill_assign(-3.)))?;
+        let got = y.backward_with(&seed)?;
+        for t in [&x, &bn.weight, &bn.bias] {
+            assert_bits_eq(got.get(t).unwrap(), want.get(t).unwrap(), &format!("{act:?} {:?}", t.dims()));
         }
     }
     Ok(())

@@ -310,15 +310,20 @@ impl Drop for Node {
     }
 }
 
-/// Hasher for [`TensorId`] keys. Ids come from a counter, so one odd multiplication gives distinct low bits (the
-/// bucket) and well-mixed high bits (the tag); SipHash's protection against chosen keys has nothing to protect.
+/// Hasher for [`TensorId`] keys. Ids come from a counter, so SipHash's protection against chosen keys has nothing to
+/// protect.
+///
+/// The map takes the bucket from the low bits and the tag from the high ones. A multiplication mixes only upwards, so
+/// ids a power of two apart would share their low bits. Folding the high half down spreads them, at the price of the
+/// perfect spread that consecutive ids had.
 #[derive(Default)]
 struct IdHasher(u64);
 
 impl Hasher for IdHasher {
     #[inline]
     fn write_u64(&mut self, id: u64) {
-        self.0 = (self.0 ^ id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h = (self.0 ^ id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
     }
     fn write(&mut self, bytes: &[u8]) {
         bytes.iter().for_each(|&b| self.write_u64(b as u64));
@@ -330,6 +335,21 @@ impl Hasher for IdHasher {
 }
 
 type IdMap<V> = HashMap<TensorId, V, BuildHasherDefault<IdHasher>>;
+
+#[test]
+fn id_hash_spreads_ids_a_power_of_two_apart() {
+    for shift in 0..32 {
+        let buckets: std::collections::HashSet<u64> = (0..1024u64)
+            .map(|i| {
+                let mut h = IdHasher::default();
+                h.write_u64(12_345 + (i << shift));
+                h.finish() % 1024
+            })
+            .collect();
+        // Random placement fills 647 buckets on average, the bare product a single one from 2^10 on.
+        assert!(buckets.len() > 256, "ids 2^{shift} apart fill {} of 1024 buckets", buckets.len());
+    }
+}
 
 /// Gradients from [`Tensor::backward`], keyed by tensor identity.
 #[derive(Default)]
@@ -360,6 +380,24 @@ impl std::fmt::Debug for Grads {
 
 const NO_GRAD_SLOT: u32 = u32::MAX;
 
+/// `n` as a slot number or an offset into the input slots, both of which stay below [`NO_GRAD_SLOT`].
+#[inline]
+fn slot_index(n: usize) -> Result<u32> {
+    match u32::try_from(n) {
+        Ok(n) if n != NO_GRAD_SLOT => Ok(n),
+        _ => Err(Error::Autograd(format!("backward: the graph has {NO_GRAD_SLOT} or more nodes or edges"))),
+    }
+}
+
+#[test]
+fn slot_indices_stop_below_the_no_grad_marker() {
+    let max = NO_GRAD_SLOT as usize;
+    assert_eq!((slot_index(0).unwrap(), slot_index(max - 1).unwrap()), (0, NO_GRAD_SLOT - 1));
+    for n in [max, max.saturating_add(1), usize::MAX] {
+        assert!(matches!(slot_index(n), Err(Error::Autograd(_))), "{n}");
+    }
+}
+
 /// The part of the graph a backward pass reaches, as dense slots in discovery order (slot 0 is the root).
 struct Graph {
     /// The leaf each slot delivers to, or `None` for a recorded node.
@@ -382,7 +420,7 @@ impl Graph {
 /// Number the slots `root` reaches, and return the node of each (`None` for leaves).
 ///
 /// The visiting order fixes the order in which gradients of a shared input are summed, hence their bits.
-fn topo_order(root: &Tensor) -> (Graph, Vec<Option<&Node>>) {
+fn topo_order(root: &Tensor) -> Result<(Graph, Vec<Option<&Node>>)> {
     let mut g = Graph {
         leaves: Vec::with_capacity(64),
         input_slots: Vec::with_capacity(128),
@@ -396,22 +434,25 @@ fn topo_order(root: &Tensor) -> (Graph, Vec<Option<&Node>>) {
     let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
 
     type Nodes<'a> = Vec<Option<&'a Node>>;
-    fn push<'a>(g: &mut Graph, nodes: &mut Nodes<'a>, id: TensorId, node: Option<&'a Node>) -> u32 {
-        let slot = nodes.len() as u32;
-        g.first_input.push(g.input_slots.len() as u32);
+    fn push<'a>(g: &mut Graph, nodes: &mut Nodes<'a>, id: TensorId, node: Option<&'a Node>) -> Result<u32> {
+        let (slot, first_input) = (slot_index(nodes.len())?, g.input_slots.len());
+        // The end bounds the start too, and every index into the run.
+        let end = first_input.saturating_add(node.map_or(0, |n| n.inputs.len()));
+        slot_index(end)?;
+        g.first_input.push(first_input as u32);
         g.leaves.push(node.is_none().then_some(id));
         nodes.push(node);
         match node {
             Some(n) => {
                 g.consumed |= n.is_consumed();
-                g.input_slots.resize(g.input_slots.len() + n.inputs.len(), NO_GRAD_SLOT);
+                g.input_slots.resize(end, NO_GRAD_SLOT);
             }
             None => g.order.push(slot),
         }
-        slot
+        Ok(slot)
     }
 
-    push(&mut g, &mut nodes, root.id(), root.node());
+    push(&mut g, &mut nodes, root.id(), root.node())?;
     stack.extend(root.node().map(|_| (0, 0)));
     while let Some((u, next)) = stack.last_mut() {
         let (slot, i) = (*u as usize, *next as usize);
@@ -430,23 +471,23 @@ fn topo_order(root: &Tensor) -> (Graph, Vec<Option<&Node>>) {
             EdgeTarget::Node(n) => (Some(&**n), Arc::strong_count(n) == 1),
             EdgeTarget::Leaf { inner, .. } => (None, Weak::weak_count(inner) == 1),
         };
-        let mut fresh = |g: &mut Graph| {
-            let idx = push(g, &mut nodes, edge.id, target);
+        let mut fresh = |g: &mut Graph| -> Result<u32> {
+            let idx = push(g, &mut nodes, edge.id, target)?;
             stack.extend(target.map(|_| (idx, 0)));
-            idx
+            Ok(idx)
         };
         let input = if sole {
-            fresh(&mut g)
+            fresh(&mut g)?
         } else {
             match shared.entry(edge.id) {
                 Entry::Occupied(e) => *e.get(),
-                Entry::Vacant(e) => *e.insert(fresh(&mut g)),
+                Entry::Vacant(e) => *e.insert(fresh(&mut g)?),
             }
         };
         let at = g.first_input[slot] as usize + i;
         g.input_slots[at] = input;
     }
-    (g, nodes)
+    Ok((g, nodes))
 }
 
 fn accumulate(acc: Tensor, g: &Tensor) -> Result<Tensor> {
@@ -495,7 +536,7 @@ fn check_root(op: &'static str, root: &Tensor, seed: &Tensor) -> Result<()> {
 
 /// Number the graph under `root`, refusing one that an earlier walk consumed.
 fn plan(root: &Tensor) -> Result<(Graph, Vec<Option<&Node>>)> {
-    let (graph, nodes) = topo_order(root);
+    let (graph, nodes) = topo_order(root)?;
     if graph.consumed {
         let first = graph.order.iter().rev().filter_map(|&u| nodes[u as usize]).find(|n| n.is_consumed());
         return Err(consumed_err(first.map_or("?", |n| n.op)));

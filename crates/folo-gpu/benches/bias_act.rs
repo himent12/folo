@@ -217,8 +217,8 @@ impl BenchSparseLayer {
     }
 }
 
-/// Mirror production `folo_nn::Linear::forward` AMP bias addition (`to_f16_cached()` in `no_grad`
-/// + `linear_bias_autocast` backward via direct `reduce_sum_as([0], F32)`).
+/// AMP bias addition as a node of its own: `to_f16_cached()` in `no_grad`, and a backward that sums straight to
+/// F32. `folo_nn::Linear` runs the same kernels inside its one `linear` node.
 fn unfused_amp_linear_bias(x: &Tensor, b: &Tensor) -> Tensor {
     let shape = x.dims().to_vec();
     let d = *shape.last().unwrap();
@@ -273,7 +273,7 @@ fn main() {
                 let y = if fused {
                     try_bias_act(&x, Some(&bi), act, out_dt).unwrap().unwrap()
                 } else {
-                    // Mirror production `Linear::forward` AMP bias-add + optional `to_f32` + activation.
+                    // The kernels of `Linear`'s AMP bias addition, an optional cast to F32 and the activation.
                     let pre = unfused_amp_linear_bias(&x, &bi);
                     let pre = if pre.dtype() == out_dt { pre } else { pre.to_dtype(out_dt).unwrap() };
                     match act {

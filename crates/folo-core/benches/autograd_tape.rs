@@ -23,7 +23,8 @@ const N: usize = 1604;
 const C: usize = 384;
 const H: usize = 6;
 
-/// One Pre-LN transformer block with autocast linears, as `VitBlock` records it.
+/// One Pre-LN transformer block with autocast linears, recorded as separate ops. `folo_nn::Linear` is one node, so
+/// a real block has fewer nodes than this one, which is kept as it is to compare tapes on the same graph.
 #[derive(Clone)]
 struct Block {
     norm: [(Tensor, Tensor); 2],
@@ -148,7 +149,8 @@ fn run(name: &str, nodes: usize, consuming: bool, forward: &dyn Fn() -> Result<T
 fn main() {
     let blocks: Vec<Block> = (0..12).map(|_| Block::new()).collect();
     let x = input(&[B, N, C]);
-    // 45 recorded nodes per block (20 in the linears, 12 split the heads, 8 scale and add), and the loss.
+    // 45 recorded nodes per block (20 in the linears, which take five ops each here, 12 split the heads, 8 scale and
+    // add), and the loss.
     let vit_nodes = 12 * 45 + 2;
     for (suffix, consuming) in [("", false), ("-consuming", true)] {
         run(&format!("vit{suffix}"), vit_nodes, consuming, &|| vit(&blocks, &x, false)?.mean_all());

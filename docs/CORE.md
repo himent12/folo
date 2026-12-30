@@ -1264,7 +1264,9 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
   be mutated before backward), and rejecting any unlisted `requires_grad` leaf captured by `f` (nested checkpoints
   supported; `f` must be deterministic across forward and backward recomputation). A recomputed segment is walked
   once, so its activations are freed as the walk passes them, also under `backward()`. Nodes that `f` captured from
-  outside the segment are kept.
+  outside the segment are kept. The outer walk does not know that the segment needs them, though: if it is a
+  `backward_consuming()` and passes them before it replays the segment, the replay fails with "already consumed".
+  Pass such a tensor in `inputs` instead.
 - Fan-in gradients are summed in place when the running sum is a fresh tensor nothing else holds.
 - `testing::grad_check` compares autograd against central finite differences (f64 loss accumulation); every
   differentiable op has a check in `crates/folo-core/tests/grad.rs`.

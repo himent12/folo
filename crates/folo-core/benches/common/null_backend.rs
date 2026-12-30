@@ -174,7 +174,8 @@ pub fn args() -> (Option<String>, Option<usize>) {
     let (mut filter, mut steps, mut args) = (None, None, std::env::args().skip(1));
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--steps" => steps = args.next().and_then(|n| n.parse().ok()),
+            // The report needs at least one timed step.
+            "--steps" => steps = args.next().and_then(|n| n.parse().ok()).map(|n: usize| n.max(1)),
             a if a.starts_with("--") => {}
             _ => filter = Some(a),
         }

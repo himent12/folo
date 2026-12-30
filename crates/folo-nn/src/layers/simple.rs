@@ -137,7 +137,7 @@ impl Linear {
         let keep_x = !grad || !x.requires_grad() || (x.is_leaf() && x.rank() == 2);
         let keep_w = !grad || !w.requires_grad() || w.is_leaf();
 
-        let (out, x_run, w_run, bias_f16) = with_no_grad(|| -> folo_core::Result<_> {
+        let (out, x_run, w_run) = with_no_grad(|| -> folo_core::Result<_> {
             let (mut x_run, mut w_run) = (x.reshape([rows, i])?, w.t()?);
             if to_f16 {
                 (x_run, w_run) = (as_f16(x_run, keep_x)?, as_f16(w_run, keep_w)?);
@@ -148,8 +148,9 @@ impl Linear {
             if let Some(b) = bias {
                 y = if bias_f16 { y.add(&as_f16(b.clone(), !grad || b.is_leaf())?)? } else { y.add(b)? };
             }
-            Ok((y.reshape(out_shape)?, x_run, w_run, bias_f16))
+            Ok((y.reshape(out_shape)?, x_run, w_run))
         })?;
+        // A tensor that fills more than one operand sums its gradients in this order.
         let inputs = [x, w, bias.unwrap_or(w)];
         let inputs = &inputs[..2 + usize::from(bias.is_some())];
         if !grad || !inputs.iter().any(|t| t.requires_grad()) {
@@ -157,14 +158,25 @@ impl Linear {
         }
 
         let (x_dtype, w_dtype, x_shape) = (x.dtype(), w.dtype(), x.shape().clone());
-        let bias_grad = bias.map(|b| b.requires_grad().then(|| b.shape().clone()));
+        let bias_grad = bias.map(|b| b.requires_grad().then(|| (b.shape().clone(), b.dtype())));
+        let run_dtype = x_run.dtype();
+        // A 2-D input that needed no cast is still `x` itself, and capturing its node would pin the graph behind it.
+        let x_run = if x_run.requires_grad() { x_run.detach() } else { x_run };
         // Each operand is read only for the other one's gradient.
         let read = [w.requires_grad().then_some(x_run), x.requires_grad().then_some(w_run)];
-        let saved: Vec<&Tensor> = read.iter().flatten().collect();
+        let (mut saved, mut n) = ([x; 2], 0);
+        for t in read.iter().flatten() {
+            saved[n] = t;
+            n += 1;
+        }
         let [x_run, w_run] = read.clone();
-        let y = Tensor::custom_op_only_saved("linear", inputs, &saved, out, move |g| {
-            let g = g.reshape([rows, o])?;
-            // `g` has the dtype of the product, so these casts only act when an F32 gradient seeds an F16 output.
+        let y = Tensor::custom_op_only_saved("linear", inputs, &saved[..n], out, move |g| {
+            let mut g = g.reshape([rows, o])?;
+            // A seed may be narrower or wider than the output. The products run in the wider dtype of the two:
+            // an F32 operand need not fit in F16.
+            if g.dtype() == DType::F16 && run_dtype == DType::F32 {
+                g = g.to_dtype(DType::F32)?;
+            }
             let product = |a: &Tensor, b: &Tensor, to: DType| {
                 a.to_dtype(g.dtype())?.matmul_as(&b.to_dtype(g.dtype())?, to)
             };
@@ -172,9 +184,9 @@ impl Linear {
             let gw = x_run.as_ref().map(|x| product(&x.t()?, &g, w_dtype)?.t()).transpose()?;
             let mut grads = vec![gx, gw];
             if let Some(wanted) = &bias_grad {
-                let sum = |shape: &Shape| match bias_f16 {
-                    true => g.reduce_sum_as([0], false, DType::F32),
-                    false => g.sum_to(shape),
+                let sum = |(shape, dtype): &(Shape, DType)| match g.dtype() == *dtype {
+                    true => g.sum_to(shape),
+                    false => g.reduce_sum_as([0], false, *dtype),
                 };
                 grads.push(wanted.as_ref().map(sum).transpose()?);
             }

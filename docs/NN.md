@@ -51,8 +51,13 @@ are normative, this one is the map.
 
 A recorded `Linear` is one node, `linear`, with the kernels of `reshape`, `t`, `matmul`, `add` and `reshape`. It keeps
 the input only if the weight needs a gradient and the weight only if the input does, in the dtype they were multiplied
-in. It keeps neither the output nor the product before the bias. Under autocast that dtype is F16, and the F16 copies of
-the weight and bias are cached on them.
+in. It keeps neither the output nor the product before the bias. Under autocast that dtype is F16 if the device's backend
+computes in F16 (`computes_f16`; the CPU does not). The F16 copies of the weight and bias are cached on them when they
+are leaves or frozen, or under `no_grad`. A weight or bias that another op computed is cast on every call.
+
+The gradient that seeds the backward may be F16 or F32 whatever the output is. The products then run in the wider of
+the two dtypes, and each gradient has the dtype of its operand. A tensor that fills more than one operand (a tied
+weight, say) sums its gradients in the order input, weight, bias.
 
 Under `no_grad`, native CPU F32 `Linear` layers can reuse packed weights for
 [one or two rows of conditioning features](CORE.md#cpu-conditioning-projections).
