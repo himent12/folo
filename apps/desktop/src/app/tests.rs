@@ -520,7 +520,7 @@ fn runs_filter_recovery_toasts_non_finite_ips_inspector_focus_and_close_confirm(
     let live = h.act_settle(|t, _| {
         let id = t.store.live_run().unwrap().id.clone();
         if let Some(Load::Ready(d)) = t.store.run_data.get_mut(&id) {
-            let next = d.metrics.steps.last().map_or(1, |s| s.step + 1);
+            let next = d.metrics().steps.last().map_or(1, |s| s.step + 1);
             d.push_step(mk(next, f32::NAN));
         }
         id

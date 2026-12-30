@@ -308,7 +308,7 @@ impl FoloApp {
 
     fn export_run_epochs(&mut self, run_id: &str, cx: &mut Cx<'_>) -> Option<(Run, Vec<Epoch>)> {
         let r = self.store.run(run_id)?.clone();
-        let epochs = self.ready_run_data(run_id).map(|d| d.metrics.epochs.clone()).unwrap_or_default();
+        let epochs = self.ready_run_data(run_id).map(|d| d.metrics().epochs.clone()).unwrap_or_default();
         if epochs.is_empty() {
             self.toast_detail(
                 Tone::Neutral,
@@ -334,7 +334,7 @@ impl FoloApp {
 
     pub fn export_run_per_class_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) {
         let Some(r) = self.store.run(run_id).cloned() else { return };
-        let epochs = self.ready_run_data(run_id).map(|d| d.metrics.epochs.clone()).unwrap_or_default();
+        let epochs = self.ready_run_data(run_id).map(|d| d.metrics().epochs.clone()).unwrap_or_default();
         let classes = self.run_classes(&r);
         let rows = build_latest_per_class(&epochs, &classes);
         if rows.is_empty() {

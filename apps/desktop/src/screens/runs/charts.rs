@@ -53,7 +53,7 @@ impl FoloApp {
             let epochs: Vec<(f32, Option<f32>)> = self
                 .ready_run_data(&r.id)
                 .map(|x| {
-                    x.metrics
+                    x.metrics()
                         .epochs
                         .iter()
                         .map(|e| {
@@ -83,7 +83,7 @@ impl FoloApp {
             color: t.text_tertiary,
             lane: Some(0),
         };
-        let spe = self.ready_run_data(&r.id).map_or(r.steps_per_epoch, |d| d.spe);
+        let spe = self.ready_run_data(&r.id).map_or(r.steps_per_epoch, |d| d.spe());
         let cursor_epoch: Rc<dyn Fn(f32) -> String> = Rc::new(move |x| epoch_at(x, spe));
         let base = |id: &'static str, series: Vec<Series>, height: f32| {
             let mut c = LineChart::new(id.to_string(), series);
@@ -478,7 +478,7 @@ impl FoloApp {
         fitted_total(r.epoch, self.run_last_step_epoch(r))
     }
     fn run_last_step_epoch(&self, r: &Run) -> Option<u32> {
-        self.ready_run_data(&r.id)?.metrics.steps.last().map(|s| s.epoch)
+        self.ready_run_data(&r.id)?.metrics().steps.last().map(|s| s.epoch)
     }
 }
 

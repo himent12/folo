@@ -73,7 +73,8 @@ render, layout or paint. On top of those, steady frames intern element ids acros
 off-screen quads/text/hitboxes early, pool `UniformList` row buffers, and suppress redraws on clamped wheel input.
 `Window::paint_area` (the area under a chart's curve) puts only the outline in the scene. The renderer tessellates it
 with the same lyon call as `PathBuilder::fill`, on its thread pool, and only when it has no coverage mask for that
-outline yet. Bounds that the points alone do not decide (a gradient spans them) take the usual path.
+outline yet. The triangles' bounds, which a gradient spans, are kept with the mask. Areas with a broken (non-finite)
+point are not painted.
 
 ## Build, test, bench
 

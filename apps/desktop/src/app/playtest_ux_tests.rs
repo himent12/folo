@@ -431,7 +431,7 @@ fn responsive_layout_failed_run_map_card_broken_labels_playground_toolbar_and_ov
         });
         h.mutate_settle(|t| {
             if let Some(Load::Ready(rd)) = t.store.run_data.get(&rid) {
-                let (mut m, spe) = (rd.metrics.clone(), rd.spe);
+                let (mut m, spe) = (rd.metrics().clone(), rd.spe());
                 m.steps.retain(|st| st.epoch <= 4);
                 m.epochs.retain(|ep| ep.epoch <= 4);
                 m.epochs.iter_mut().for_each(|ep| {

@@ -73,9 +73,12 @@ pub struct Derived {
 }
 
 /// Full metric history of a run, extended live by SSE events.
+///
+/// The records and the epoch length are private: the chart series take in only what was appended, so a change to an
+/// older record has to reset them.
 pub struct RunData {
-    pub metrics: RunMetrics,
-    pub spe: u64,
+    metrics: RunMetrics,
+    spe: u64,
     history: RefCell<History>,
 }
 
@@ -84,6 +87,8 @@ pub struct RunData {
 struct History {
     /// How many steps and epochs the series hold.
     taken: (usize, usize),
+    /// The steps per epoch that their x values were worked out with.
+    spe: u64,
     loss: [GrowingPoints; 4],
     lr: GrowingPoints,
     ips: GrowingPoints,
@@ -101,6 +106,7 @@ impl Default for History {
     fn default() -> Self {
         Self {
             taken: (0, 0),
+            spe: 0,
             loss: Default::default(),
             lr: Default::default(),
             ips: Default::default(),
@@ -119,15 +125,15 @@ impl Default for History {
 const LOSSES: [fn(&Step) -> f32; 4] = [|s| s.loss.box_, |s| s.loss.cls, |s| s.loss.dfl, |s| s.loss.total];
 
 impl History {
-    /// Take the steps and epochs that `metrics` gained. `spe` must be the same each time.
-    fn catch_up(&mut self, metrics: &RunMetrics, spe: f32) {
-        if self.taken.0 > metrics.steps.len() || self.taken.1 > metrics.epochs.len() {
-            *self = Self::default();
+    /// Take the steps and epochs that `metrics` gained, or all of them again if it lost some or `spe` changed.
+    fn catch_up(&mut self, metrics: &RunMetrics, spe: u64) {
+        if self.spe != spe || self.taken.0 > metrics.steps.len() || self.taken.1 > metrics.epochs.len() {
+            *self = Self { spe, ..Self::default() };
         }
         let (steps, epochs) = (&metrics.steps[self.taken.0..], &metrics.epochs[self.taken.1..]);
         self.taken = (metrics.steps.len(), metrics.epochs.len());
         if !steps.is_empty() {
-            let x = |s: &Step| s.step as f32 / spe;
+            let x = |s: &Step| s.step as f32 / spe as f32;
             let finite = |f: fn(&Step) -> f32| steps.iter().map(f).filter(|v| v.is_finite());
             for (i, f) in LOSSES.into_iter().enumerate() {
                 self.loss[i].extend(steps.iter().map(|s| (x(s), f(s))));
@@ -168,7 +174,12 @@ impl History {
 impl RunData {
     crate::impl_fns! {
         pub fn new(metrics: RunMetrics, spe: u64) -> Self => Self { metrics, spe: spe.max(1), history: RefCell::default() };
-        pub fn set_spe(&mut self, spe: u64) => if spe > 0 && spe != self.spe { self.spe = spe; self.history.take(); };
+        /// Every step and epoch recorded so far.
+        pub fn metrics(&self) -> &RunMetrics => &self.metrics;
+        /// Steps per epoch.
+        pub fn spe(&self) -> u64 => self.spe;
+        /// Change the steps per epoch. Zero (not known yet) is ignored.
+        pub fn set_spe(&mut self, spe: u64) => if spe > 0 { self.spe = spe; };
         pub fn push_step(&mut self, s: Step) => if self.metrics.steps.last().is_none_or(|l| s.step > l.step) { self.metrics.steps.push(s); };
         /// Discard steps past the last finished epoch (stale interrupted tail after resume).
         pub fn cut_to_last_epoch(&mut self) => { let last = self.metrics.epochs.last().map_or(0, |e| e.epoch); self.metrics.steps.retain(|s| s.epoch <= last); self.history.take(); };
@@ -179,10 +190,17 @@ impl RunData {
         pub fn recent_ips(&self, n: usize) -> Vec<f32> => { let s = &self.metrics.steps; s[s.len().saturating_sub(n)..].iter().map(|s| s.imgs_per_s).filter(|v| v.is_finite()).collect() };
     }
 
+    /// Change any of the records.
+    #[cfg(test)]
+    pub fn edit_metrics(&mut self, edit: impl FnOnce(&mut RunMetrics)) {
+        edit(&mut self.metrics);
+        self.history.take();
+    }
+
     /// The chart series for everything recorded so far.
     pub fn derived(&self) -> Derived {
         let mut history = self.history.borrow_mut();
-        history.catch_up(&self.metrics, self.spe as f32);
+        history.catch_up(&self.metrics, self.spe);
         history.snapshot()
     }
 }
@@ -550,6 +568,31 @@ mod tests {
             d.push_step(step(n));
             assert_eq!(at(&d), start);
         }
+    }
+
+    #[test]
+    fn series_follow_edited_records_and_a_new_epoch_length() {
+        let steps = (1..=30).map(|n| mk_step(n, ((n - 1) / 10 + 1) as u32, 10, 3)).collect();
+        let mut d = RunData::new(RunMetrics { steps, epochs: (1..=3).map(mk_epoch).collect() }, 10);
+        let mut seen = vec![bits(&d.derived())];
+        let mut check = |d: &RunData, what: &str| {
+            let now = bits(&d.derived());
+            assert_eq!(now, bits(&whole(d)), "{what}");
+            assert!(!seen.contains(&now), "{what} changes the series");
+            seen.push(now);
+        };
+        // The number of records stays the same.
+        d.edit_metrics(|m| m.steps[3].loss.total = 9.);
+        check(&d, "an edited step");
+        d.edit_metrics(|m| m.epochs[0].val.map50 = 0.9);
+        check(&d, "an edited epoch");
+        d.set_spe(25);
+        check(&d, "a new epoch length");
+        // Not through `set_spe`: the series themselves notice it.
+        d.spe = 5;
+        check(&d, "an epoch length set directly");
+        d.set_spe(0);
+        assert_eq!(d.spe(), 5);
     }
 
     #[test]

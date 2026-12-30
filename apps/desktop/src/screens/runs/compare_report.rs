@@ -45,7 +45,7 @@ fn column_names(runs: &[Run]) -> Vec<String> {
 impl FoloApp {
     crate::impl_fns! {
         pub(super) fn comparison_settings(&self, runs: &[Run]) -> Vec<HyperparamRow> => hyperparam_rows_with_arch(runs, |r| self.store.run_dataset_name(r), |w| self.model_name_or_id(w), |r| self.store.run_arch(r));
-        pub(super) fn comparison_best_val(&self, run: &Run) -> Option<&ValMetrics> => { let best = run.best.as_ref()?; self.ready_run_data(&run.id)?.metrics.epochs.iter().find(|e| e.epoch == best.epoch).map(|e| &e.val) };
+        pub(super) fn comparison_best_val(&self, run: &Run) -> Option<&ValMetrics> => { let best = run.best.as_ref()?; self.ready_run_data(&run.id)?.metrics().epochs.iter().find(|e| e.epoch == best.epoch).map(|e| &e.val) };
     }
 
     fn run_report(&self, runs: &[Run]) -> Report {

@@ -17,13 +17,13 @@ const DEMO_NO_RESUME: &str = "Demo data can't resume runs";
 
 impl FoloApp {
     fn last_finished_epoch(&self, r: &Run) -> Option<u32> {
-        Some(self.ready_run_data(&r.id)?.metrics.epochs.last().map_or(0, |e| e.epoch))
+        Some(self.ready_run_data(&r.id)?.metrics().epochs.last().map_or(0, |e| e.epoch))
     }
 
     /// The last epoch with completed validation metrics (0 until the first evaluation finishes).
     pub(crate) fn evaluated_epoch(&self, r: &Run) -> u32 {
         if let Some(d) = self.ready_run_data(&r.id) {
-            return d.metrics.epochs.last().map_or(0, |e| e.epoch);
+            return d.metrics().epochs.last().map_or(0, |e| e.epoch);
         }
         if r.epoch == 0 {
             return 0;
@@ -278,7 +278,7 @@ impl FoloApp {
                 d.derived(),
                 d.recent_ips(120),
                 d.last_epoch().cloned(),
-                d.metrics.epochs.len().checked_sub(2).map(|i| d.metrics.epochs[i].val.map50_95),
+                d.metrics().epochs.len().checked_sub(2).map(|i| d.metrics().epochs[i].val.map50_95),
             )),
             Load::Failed(e) => Err(Some(e.clone())),
             _ => Err(None),

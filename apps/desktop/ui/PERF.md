@@ -402,7 +402,8 @@ the longer a run had trained. What changed:
 - The series grow in place, and smoothing, envelopes, extents and Run Compare's x units continue over the new points
   only (`src/charts/points.rs`, `src/store/live.rs`). Tests compare the results bit for bit with a full pass.
 - The area under a curve is tessellated on the render threads (`Window::paint_area`). lyon gets the same outline, so
-  the triangles are the same. In a profile of a live step it had been 31 % of the UI thread's frame.
+  the triangles are the same, and so are their bounds, which a gradient spans. In a profile of a live step it had been
+  31 % of the UI thread's frame.
 - Path coverage (`triangle_coverage`) finds the covered span of each sample row and then fills it, where it used to
   test every pixel of a wider span.
 - A decoded photo goes from RGB to BGRA in one pass, without an RGBA copy.
@@ -461,6 +462,13 @@ one row for longer, for a profiler.
 cargo test --release -p folo-desktop bench_live_history -- --ignored --nocapture
 cargo test --release -p folo-desktop bench_decode_images -- --ignored --nocapture
 ```
+
+`a77265049` does not have these two tests, so add them to its working tree first (they only use what it already has):
+
+1. Copy `src/app/live_history_tests.rs`, and its `#[cfg(test)] mod live_history_tests;` line in `src/app/mod.rs`.
+2. Copy the test `bench_decode_images` into the tests of `src/store/images.rs`.
+
+Build each revision in its own `CARGO_TARGET_DIR`: cargo gives the test binaries of both the same name.
 
 ## Not measured
 

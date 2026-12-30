@@ -6,10 +6,10 @@ use super::{
     Target,
     blend::{ONE, Src, Tint, alpha16, fill_rect, sat},
     gradient::GradientSpan,
-    items::{IRect, finish, mix, mix_f2},
+    items::{IRect, bounds_rect, finish, mix, mix_f2},
     sprite::{AlphaLut, draw_mask},
 };
-use crate::{FillRule, LineCap, LineJoin, PathData, PathKind, Point, ScaledPixels, Underline};
+use crate::{Bounds, FillRule, LineCap, LineJoin, PathData, PathKind, Point, ScaledPixels, Underline};
 
 // ── 4x MSAA triangle rasterizer ─────────────────────────────────────────────────────────────────────
 
@@ -47,7 +47,7 @@ impl Edge {
 
     /// How far the edge moves to the right per unit down: `None` for a horizontal edge.
     fn slope(&self) -> Option<f64> {
-        (self.dy != 0).then(|| self.dx as f64 / self.dy as f64)
+        (self.dy != 0).then_some(self.dx as f64 / self.dy as f64)
     }
 }
 
@@ -87,7 +87,8 @@ fn triangle_coverage(triangles: &[Point<ScaledPixels>], clip: [f32; 4], rect: IR
             let row = (j - rect.y0) as usize * w;
             for (k, &(ox, oy)) in SAMPLES.iter().enumerate() {
                 let sy = j as i64 * 256 + 128 + oy;
-                if sy < clip[1] || sy >= clip[3] {
+                // Above or below the triangle, an almost level edge can meet the row billions of pixels away.
+                if sy < ymin || sy > ymax || sy >= clip[3] {
                     continue;
                 }
                 let (mut lo, mut hi) = (xmin as f64, xmax as f64);
@@ -120,6 +121,9 @@ fn triangle_coverage(triangles: &[Point<ScaledPixels>], clip: [f32; 4], rect: IR
                 while a < b && outside(e) {
                     a += 1;
                     e = std::array::from_fn(|n| e[n] + steps[n]);
+                }
+                if a == b {
+                    continue;
                 }
                 e = std::array::from_fn(|n| left[n] + steps[n] * (b as i64 - 1));
                 while a < b && outside(e) {
@@ -185,6 +189,8 @@ pub(crate) fn svg_miter_limit(lyon_limit: f32) -> f32 {
 pub(crate) struct PathMask {
     pub rect: IRect,
     pub data: Vec<u8>,
+    /// The path's own bounds, if they were not known when it went into the scene.
+    pub bounds: Option<Bounds<ScaledPixels>>,
 }
 
 const MSAA_4X: [(f32, f32); 4] =
@@ -197,11 +203,13 @@ impl PathMask {
 
     pub fn new(p: &PathData, rect: IRect, clip: [f32; 4]) -> Self {
         if p.kind == PathKind::Triangles {
-            return Self { rect, data: triangle_coverage(p.triangles(), clip, rect) };
+            let t = p.tessellation();
+            let rect = t.bounds.map_or(rect, |b| rect.intersect(&bounds_rect(&b)));
+            return Self { rect, data: triangle_coverage(&t.triangles, clip, rect), bounds: t.bounds };
         }
         let (w, h) = (rect.width().max(0) as u32, rect.height().max(0) as u32);
         let len = w as usize * h as usize;
-        let empty = || Self { rect, data: vec![0; len] };
+        let empty = || Self { rect, data: vec![0; len], bounds: None };
         let Some(mut mask) = tiny_skia::Mask::new(w, h) else { return empty() };
         let (ox, oy) = (rect.x0 as f32, rect.y0 as f32);
         let mut b = tiny_skia::PathBuilder::new();
@@ -257,7 +265,7 @@ impl PathMask {
                 *s |= ((m != 0) as u8) << (2 * k);
             }
         }
-        Self { rect, data: samples }
+        Self { rect, data: samples, bounds: None }
     }
 }
 
@@ -431,6 +439,8 @@ mod tests {
             [(-LIMIT * 2., -LIMIT * 2.), (LIMIT * 2., -LIMIT), (0., LIMIT * 2.)],
             [(-LIMIT, LIMIT), (LIMIT, -LIMIT), (LIMIT, LIMIT)],
             [(2.375, 1.125), (2.375 + 1. / 256., 1.125), (2.375, 5.875)],
+            // Its long side is almost level: a row above the triangle meets that line 2^31 pixels away.
+            [(-LIMIT, 224. / 256.), (LIMIT, 223. / 256.), (0., 100.)],
         ] {
             tris.extend(tri(t));
         }

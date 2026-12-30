@@ -468,8 +468,8 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
         h.mutate_frame(|t| {
             assert_eq!(t.run_of(&rid).status, RunStatus::Running);
             let hist = t.run_data_of(&rid);
-            assert!(!hist.metrics.steps.is_empty() && hist.metrics.steps.len() < 512);
-            let mut next = *hist.metrics.steps.last().unwrap();
+            assert!(!hist.metrics().steps.is_empty() && hist.metrics().steps.len() < 512);
+            let mut next = *hist.metrics().steps.last().unwrap();
             next.step += 1;
             let l = &mut next.loss;
             (l.box_, l.cls, l.dfl, l.total) = (l.box_ * 0.25, l.cls * 0.25, l.dfl * 0.25, l.total * 0.25);

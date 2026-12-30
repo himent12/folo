@@ -106,7 +106,7 @@ impl FoloApp {
                 .run_data
                 .get(&r.id)
                 .and_then(|l| l.ready())
-                .map(|d| d.metrics.epochs.iter().map(|e| e.epoch).max().unwrap_or(0));
+                .map(|d| d.metrics().epochs.iter().map(|e| e.epoch).max().unwrap_or(0));
             finished_epochs(r.status, r.epoch, top)
         });
         let mut f = Facts(&t, Vec::new());

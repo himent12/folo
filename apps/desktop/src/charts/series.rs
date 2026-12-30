@@ -1,7 +1,7 @@
 //! Series data processing: comparison colors, cursor snapping, and live-update easing.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use folo_ui::{SharedString, Window};
@@ -142,14 +142,17 @@ struct Ease {
 enum Shown {
     Points(Points),
     /// The source and length of a growing series that is too long to ease. Its points are not held here, because the
-    /// run's next step would then have to copy the whole history.
-    Long(Arc<()>, usize),
+    /// run's next step would then have to copy the whole history. The source is weak, because `memo` keeps a series'
+    /// results for as long as its source lives.
+    Long(Weak<()>, usize),
 }
 
 impl Shown {
     fn new(points: &Points) -> Self {
         match points.source() {
-            Some(source) if points.len() > EASE_MAX_POINTS => Self::Long(source.clone(), points.len()),
+            Some(source) if points.len() > EASE_MAX_POINTS => {
+                Self::Long(Arc::downgrade(source), points.len())
+            }
             _ => Self::Points(points.clone()),
         }
     }
@@ -158,7 +161,9 @@ impl Shown {
         match self {
             Self::Points(p) => same_points(p, points),
             Self::Long(source, len) => {
-                points.source().is_some_and(|s| Arc::ptr_eq(s, source)) && points.len() == *len
+                let source = source.upgrade();
+                source.is_some_and(|a| points.source().is_some_and(|b| Arc::ptr_eq(&a, b)))
+                    && points.len() == *len
             }
         }
     }
@@ -314,6 +319,26 @@ mod tests {
             slots.sync(&ids.iter().map(|&s| s.into()).collect::<Vec<_>>());
             assert_eq!(ids.iter().map(|&id| slots.slot(id)).collect::<Vec<_>>(), want);
         }
+    }
+
+    /// A chart remembers what it last drew, also of a run that is gone. That must not keep the run's results alive.
+    #[test]
+    fn a_long_series_that_was_drawn_is_forgotten_with_its_run() {
+        let (id, now) = (SharedString::from("test-gone"), Instant::now());
+        let mut run = GrowingPoints::default();
+        run.extend((0..600).map(|i| (i as f32, 1.)));
+        let key = || (1u64, vec![SharedString::from("run")]);
+        for _ in 0..2 {
+            assert!(ease_frame(&id, key(), &[run.snapshot()], now, false).is_none());
+        }
+        // Only the kept result holds the source of the smoothed series.
+        let kept = Arc::downgrade(smoothed(&run.snapshot(), 0.9).source().unwrap());
+        smoothed(&pts(3), 0.9);
+        assert!(kept.upgrade().is_some());
+        drop(run);
+        smoothed(&pts(4), 0.9);
+        assert!(kept.upgrade().is_none());
+        assert!(ease_frame(&id, key(), &[pts(4)], now, false).is_none());
     }
 
     #[test]

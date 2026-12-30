@@ -123,6 +123,7 @@ fn memo<F: Fold + 'static>(src: &Points, params: [u32; 4], fold: impl FnOnce() -
         m.calls += 1;
         let calls = m.calls;
         if let Some(e) = m.entries.get_mut(&(address, params))
+            && Weak::ptr_eq(&e.series, &series)
             && e.taken <= src.len()
         {
             e.used = calls;
@@ -134,6 +135,8 @@ fn memo<F: Fold + 'static>(src: &Points, params: [u32; 4], fold: impl FnOnce() -
             }
             return e.out.get_or_insert_with(|| e.fold.points()).clone();
         }
+        // A replaced training history may own a large EMA, so drop its results now, not when the memo is full.
+        m.entries.retain(|_, e| e.series.strong_count() > 0);
         let mut fold = fold();
         fold.extend(src);
         let out = fold.points();
@@ -141,8 +144,6 @@ fn memo<F: Fold + 'static>(src: &Points, params: [u32; 4], fold: impl FnOnce() -
             // An old snapshot of a series that has grown since: keep the newer result.
             return out;
         }
-        // A replaced training history may own a large EMA, so drop its results now, not when the memo is full.
-        m.entries.retain(|_, e| e.series.strong_count() > 0);
         if m.entries.len() >= MEMO_MAX {
             m.entries.retain(|_, e| calls - e.used < MEMO_MAX as u64 / 2);
         }

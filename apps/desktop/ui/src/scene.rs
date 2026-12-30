@@ -230,10 +230,20 @@ pub struct PathData {
     pub id: u64,
     pub(crate) contours: Vec<Contour>,
     pub(crate) kind: PathKind,
-    pub(crate) triangles: OnceLock<Vec<Point<ScaledPixels>>>,
-    /// A closed polygon and the scale factor, for triangles that are made when first needed.
+    pub(crate) tessellation: OnceLock<Tessellation>,
+    /// A closed polygon and the scale factor, for a tessellation that is made when first needed.
     pub(crate) outline: Option<(Vec<Point<Pixels>>, f32)>,
     pub(crate) geometry_hash: OnceLock<u64>,
+}
+
+/// A path's triangles in device pixels.
+#[derive(Debug, Default)]
+pub(crate) struct Tessellation {
+    /// Three points per triangle.
+    pub triangles: Vec<Point<ScaledPixels>>,
+    /// The triangles' bounding box, for a path that went into the scene before they were made. lyon merges points that
+    /// almost touch, so only the triangles tell. `None`: the scene's bounds are already exact.
+    pub bounds: Option<Bounds<ScaledPixels>>,
 }
 
 impl PathData {
@@ -243,7 +253,7 @@ impl PathData {
             id: next_id(),
             contours,
             kind,
-            triangles: OnceLock::new(),
+            tessellation: OnceLock::new(),
             outline: None,
             geometry_hash: OnceLock::new(),
         }
@@ -251,7 +261,8 @@ impl PathData {
     /// Wraps triangles (three points each) with a new id.
     pub fn from_triangles(triangles: Vec<Point<ScaledPixels>>) -> Self {
         debug_assert_eq!(triangles.len() % 3, 0);
-        Self { triangles: triangles.into(), ..Self::new(Vec::new(), PathKind::Triangles) }
+        let tessellation = Tessellation { triangles, bounds: None }.into();
+        Self { tessellation, ..Self::new(Vec::new(), PathKind::Triangles) }
     }
     /// The filled polygon through `outline`, with a new id. The first call of [`Self::triangles`] tessellates it.
     pub(crate) fn from_outline(outline: Vec<Point<Pixels>>, scale_factor: f32) -> Self {
@@ -267,8 +278,11 @@ impl PathData {
     }
     /// The triangles (three points per triangle) when `kind` is `PathKind::Triangles`.
     pub fn triangles(&self) -> &[Point<ScaledPixels>] {
-        self.triangles.get_or_init(|| {
-            let Some((outline, scale_factor)) = &self.outline else { return Vec::new() };
+        &self.tessellation().triangles
+    }
+    pub(crate) fn tessellation(&self) -> &Tessellation {
+        self.tessellation.get_or_init(|| {
+            let Some((outline, scale_factor)) = &self.outline else { return Tessellation::default() };
             crate::path_builder::tessellate_outline(outline, *scale_factor)
         })
     }
