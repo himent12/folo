@@ -12,15 +12,16 @@ const DATE_STYLES = {
   clock: { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false },
   minute: { hour: '2-digit', minute: '2-digit', hour12: false },
 } as const satisfies Record<string, Intl.DateTimeFormatOptions>;
-const dateFormats = new Map<keyof typeof DATE_STYLES, Intl.DateTimeFormat>(), WINTER = new Date(Date.UTC(2026, 0, 1)), SUMMER = new Date(Date.UTC(2026, 6, 1));
-let [winterOffset, summerOffset] = [Number.NaN, Number.NaN];
-/** Local en-US date text. `toLocaleString` builds a formatter per call (about 60 µs), so one is kept per style until the system's UTC offsets change (a new time zone). */
+const dateFormats = new Map<keyof typeof DATE_STYLES, Intl.DateTimeFormat>();
+/**
+ * Local en-US date text. `toLocaleString` builds a formatter per call (about 60 µs), so one is kept per style. A kept
+ * formatter would also keep the time zone it was built in, so it writes UTC and the date is moved by its own local offset,
+ * which `Date` always reads from the current zone.
+ */
 function dateText(d: Date, style: keyof typeof DATE_STYLES): string {
-  const [w, s] = [WINTER.getTimezoneOffset(), SUMMER.getTimezoneOffset()];
-  if (w !== winterOffset || s !== summerOffset) ([winterOffset, summerOffset] = [w, s], dateFormats.clear());
   let f = dateFormats.get(style);
-  if (!f) dateFormats.set(style, (f = new Intl.DateTimeFormat('en-US', DATE_STYLES[style])));
-  return f.format(d);
+  if (!f) dateFormats.set(style, (f = new Intl.DateTimeFormat('en-US', { ...DATE_STYLES[style], timeZone: 'UTC' })));
+  return f.format(d.getTime() - d.getTimezoneOffset() * 60_000);
 }
 const trimSig = (x: number) => { const a = Math.abs(x); return String(Number(nf(a >= 100 ? 0 : a >= 10 ? 1 : 2).format(x).replace(/,/g, ''))); };
 const SUP: Record<string, string> = { '-': '⁻', '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹' };
@@ -122,5 +123,5 @@ export const usd = (x: number | null | undefined): string => (!ok(x) ? '—' : x
 export const usdRange = (lo: number, hi: number): string => { const a = usd(Math.min(lo, hi)), b = usd(Math.max(lo, hi)); return a === b ? a : `${a}–${b}`; };
 export function timeOfDay(iso: string | null | undefined, now = Date.now()): string {
   const d = parseDate(iso);
-  return !d ? '—' : d.toDateString() === new Date(now).toDateString() ? dateText(d, 'minute') : date(iso);
+  return !d ? '—' : d.toDateString() === new Date(now).toDateString() ? dateText(d, 'minute') : dateText(d, 'date');
 }

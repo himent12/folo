@@ -115,9 +115,11 @@ describe('cloud, evaluated, scoreSummary, and format', () => {
 
   it('writes dates exactly as toLocaleString does, in the current time zone, with formatters it keeps', () => {
     const at = { hour: '2-digit', minute: '2-digit', hour12: false } as const, day = { month: 'short', day: 'numeric' } as const, sec = { second: '2-digit' } as const;
-    const isos = Array.from({ length: 200 }, (_, i) => new Date(Date.UTC(2026, 0, 1) + i * (43 * 3_600_000 + 60_001)).toISOString()), home = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const isos = Array.from({ length: 200 }, (_, i) => new Date(Date.UTC(2026, 0, 1) + i * (43 * 3_600_000 + 60_001)).toISOString()), home = new Intl.DateTimeFormat().resolvedOptions().timeZone, savedTz = process.env.TZ;
+    // Lagos and Casablanca share their January and July offsets, but not the one during Ramadan. Los Angeles and Vancouver part in newer zone data.
+    const ramadan = '2026-03-01T23:30:05Z';
     const same = () => {
-      for (const iso of [...isos, new Date(2026, 6, 4, 0, 0, 0).toISOString()]) {
+      for (const iso of [...isos, ramadan, '2026-12-01T12:00:05Z', new Date(2026, 6, 4, 0, 0, 0).toISOString()]) {
         const d = new Date(iso);
         expect([clock(iso), date(iso), exactTime(iso), timeOfDay(iso, d.getTime())]).toEqual([
           d.toLocaleTimeString('en-US', { ...at, ...sec }), d.toLocaleString('en-US', { ...day, ...at }),
@@ -128,7 +130,12 @@ describe('cloud, evaluated, scoreSummary, and format', () => {
     try {
       const seen = ['Asia/Tokyo', 'America/New_York', 'Europe/London'].map((tz) => { process.env.TZ = tz; same(); return clock('2026-07-01T12:00:05Z'); });
       expect(seen).toEqual(['21:00:05', '08:00:05', '13:00:05']);
-    } finally { process.env.TZ = home; }
+      const near = ['Africa/Lagos', 'Africa/Casablanca', 'America/Los_Angeles', 'America/Vancouver'].map((tz) => { process.env.TZ = tz; same(); return clock('2026-03-01T12:30:05Z'); });
+      expect(near).toEqual(['13:30:05', '12:30:05', '04:30:05', '04:30:05']);
+    } finally {
+      process.env.TZ = savedTz ?? home; // Deleting it alone leaves Node in the last zone set.
+      if (savedTz === undefined) delete process.env.TZ;
+    }
     expect([null, undefined, '', 'not a date'].map((x) => [clock(x), date(x), exactTime(x)])).toEqual(Array(4).fill(['—', '—', undefined]));
     const built = vi.spyOn(Intl, 'DateTimeFormat'), before = isos.map(clock);
     built.mockClear(); expect([isos.map(clock), built.mock.calls.length]).toEqual([before, 0]); built.mockRestore();

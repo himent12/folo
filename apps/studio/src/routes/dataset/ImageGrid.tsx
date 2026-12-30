@@ -197,21 +197,26 @@ const NO_BOXES: never[] = [];
 
 /**
  * Collects callbacks for the next animation frame and runs them in one frame callback, so the tiles they mount share one
- * flush and one layout. A frame request per tile lays the page out once per tile. A new `seq` (a scroll step) starts a new
- * batch behind the frame requests made before it, as the grid's own measurement must run first.
+ * flush and, as nothing else writes between, one layout. A frame request per tile forces a layout per tile. A new `seq`
+ * (a scroll step) starts a new batch behind the frame requests made before it, as the grid's own measurement must run
+ * first.
  */
 export function frameBatch() {
-  let open: { seq: number; fns: Set<() => void>; id: number } | null = null;
+  let open: { seq: number; fns: Set<() => void>; id: number; fired: boolean } | null = null;
   return (seq: number, fn: () => void): (() => void) => {
     if (open?.seq !== seq) {
-      const next = { seq, fns: new Set<() => void>(), id: 0 };
-      next.id = requestAnimationFrame(() => { if (open === next) open = null; for (const f of next.fns) f(); });
+      const next = { seq, fns: new Set<() => void>(), id: 0, fired: false };
+      next.id = requestAnimationFrame(() => {
+        next.fired = true;
+        if (open === next) open = null;
+        try { for (const f of next.fns) f(); } finally { next.fns.clear(); }
+      });
       open = next;
     }
     const batch = open;
     batch.fns.add(fn);
     return () => {
-      if (!batch.fns.delete(fn) || batch.fns.size) return;
+      if (!batch.fns.delete(fn) || batch.fns.size || batch.fired) return;
       cancelAnimationFrame(batch.id);
       if (open === batch) open = null;
     };

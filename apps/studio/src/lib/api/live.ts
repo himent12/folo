@@ -36,10 +36,15 @@ export function keepStepsPerEpoch(next: Run, cur: Run | null | undefined): Run {
   return !(next.steps_per_epoch > 0) && cur?.id === next.id && cur.steps_per_epoch > 0 ? { ...next, steps_per_epoch: cur.steps_per_epoch } : next;
 }
 
-/** Items of a list sorted by `key` that come before `limit`: the list itself when that is all of them. */
-function before<T>(list: T[], key: (x: T) => number, limit: number): T[] {
+/** How many items of a list sorted by `key` come before `limit`, counted from the end, where a replay lands. */
+function countBefore<T>(list: readonly T[], key: (x: T) => number, limit: number): number {
   let n = list.length;
   while (n > 0 && key(list[n - 1]!) >= limit) n--;
+  return n;
+}
+/** Those items: the list itself when that is all of them, else a new list, which tells an `AppendLog` that history changed. */
+function before<T>(list: T[], key: (x: T) => number, limit: number): T[] {
+  const n = countBefore(list, key, limit);
   return n === list.length ? list : list.slice(0, n);
 }
 const stepOf = (s: Step) => s.step, epochOf = (e: Epoch) => e.epoch;
@@ -47,8 +52,8 @@ const stepOf = (s: Step) => s.step, epochOf = (e: Epoch) => e.epoch;
 /** Applies replayed steps, then replayed epochs, over a history: each one replaces everything held from its own position on. */
 export function applyReplay(steps: Step[], epochs: Epoch[], replay: { steps: readonly Step[]; epochs: readonly Epoch[] }): [Step[], Epoch[]] {
   [steps, epochs] = [[...steps], [...epochs]];
-  for (const s of replay.steps) { steps = before(steps, stepOf, s.step); steps.push(s); epochs = before(epochs, epochOf, s.epoch); }
-  for (const e of replay.epochs) { epochs = before(epochs, epochOf, e.epoch); epochs.push(e); }
+  for (const s of replay.steps) { steps.length = countBefore(steps, stepOf, s.step); steps.push(s); epochs.length = countBefore(epochs, epochOf, s.epoch); }
+  for (const e of replay.epochs) { epochs.length = countBefore(epochs, epochOf, e.epoch); epochs.push(e); }
   return [steps, epochs];
 }
 
