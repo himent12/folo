@@ -1,566 +1,445 @@
-//! Explicit non-FMA x86-64 AVX2 microkernels for bit-exact CPU self-attention.
+//! AVX2+FMA kernels of the forward tile (see [`tile`](super::tile) for the order of every reduction).
 //!
-//! Uses `KEYS = 8` independent accumulator chains in `Q @ K^T` to cover `vaddps` latency, L1-tiled
-//! `P @ V` with fused `1 / sum` scaling to avoid re-streaming `V` from L2/L3, and a dedicated
-//! 8-key-at-a-time single-query kernel (in-register 8×8 transpose) for `N_q = 1` KV-cache decode
-//! and `N_q % 8 = 1` tails.
+//! Scores use eight keys by eight lanes, enough independent chains to cover the FMA latency, and `P @ V` keeps as
+//! many output vectors in registers as fit. A lone query (KV-cache decode, or `N_q % 8 == 1`) has no lanes to
+//! share, so its kernels put eight keys in a vector instead. Both visit features and keys in the same order and
+//! give the same bits.
 
 use std::arch::x86_64::*;
 
-use super::{
-    QUERIES, Tile, WorkerScratch, pack_queries, pv_kv_tile, softmax_tile_scores, update_peak_scalar,
-    write_tile_out,
-};
+use super::tile::{Lanes, QUERIES, Tile, hide_future_keys, normalise, pack_queries, sum8, value_tile};
 
-const COLS: usize = 8;
-
-#[target_feature(enable = "avx2")]
+/// `e^x` for `x <= 0`, within 1 ulp down to the smallest subnormal. `-inf` gives 0 and NaN stays NaN.
+#[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn max_nan_exact_avx2(peak: __m256, z: __m256) -> __m256 {
-    let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(z, peak);
-    let is_nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(z, z);
-    let best = _mm256_blendv_ps(peak, z, gt);
-    _mm256_blendv_ps(best, _mm256_set1_ps(f32::NAN), is_nan)
+pub(super) fn exp8(x: __m256) -> __m256 {
+    let splat = |x: f32| _mm256_set1_ps(x);
+    // The second operand of `max` survives if either is NaN. `e^-104` already rounds to zero.
+    let x = _mm256_max_ps(splat(-104.0), x);
+    // Adding 1.5 * 2^23 rounds to an integer `n` and leaves it in the low mantissa bits. The extra 127 + 64 turns
+    // those into the exponent field of `2^(n + 64)`, which is normal for every `n` in `-150..=0`.
+    const SHIFT: f32 = 12_582_912.0 + 191.0;
+    let shifted = _mm256_fmadd_ps(x, splat(std::f32::consts::LOG2_E), splat(SHIFT));
+    let n = _mm256_sub_ps(shifted, splat(SHIFT));
+    let power = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_castps_si256(shifted)));
+    // ln 2 in two parts, then the polynomial of `fast_exp`.
+    let r = _mm256_fnmadd_ps(n, splat(0.693_359_4), x);
+    let r = _mm256_fnmadd_ps(n, splat(-2.121_944_4e-4), r);
+    let mut p = splat(1.987_569_1e-4);
+    for c in [1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 0.5] {
+        p = _mm256_fmadd_ps(p, r, splat(c));
+    }
+    let y = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(p, r), r, r), splat(1.0));
+    // Only the last product can round, once, into the subnormals.
+    _mm256_mul_ps(_mm256_mul_ps(y, power), splat(1.0 / (1u64 << 32) as f32 / (1u64 << 32) as f32))
 }
 
-/// In-register 8×8 `f32` matrix transpose using AVX2.
-#[target_feature(enable = "avx2")]
+/// All-ones in the first `n < 8` lanes.
+#[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn transpose8x8_ps(r: [__m256; 8]) -> [__m256; 8] {
-    let t0 = _mm256_unpacklo_ps(r[0], r[1]);
-    let t1 = _mm256_unpackhi_ps(r[0], r[1]);
-    let t2 = _mm256_unpacklo_ps(r[2], r[3]);
-    let t3 = _mm256_unpackhi_ps(r[2], r[3]);
-    let t4 = _mm256_unpacklo_ps(r[4], r[5]);
-    let t5 = _mm256_unpackhi_ps(r[4], r[5]);
-    let t6 = _mm256_unpacklo_ps(r[6], r[7]);
-    let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+fn first_lanes(n: usize) -> __m256i {
+    _mm256_cmpgt_epi32(_mm256_set1_epi32(n as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7))
+}
 
-    let u0 = _mm256_shuffle_ps::<0x44>(t0, t2);
-    let u1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
-    let u2 = _mm256_shuffle_ps::<0x44>(t1, t3);
-    let u3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
-    let u4 = _mm256_shuffle_ps::<0x44>(t4, t6);
-    let u5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
-    let u6 = _mm256_shuffle_ps::<0x44>(t5, t7);
-    let u7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
-
+/// Columns `i..i + 4` of eight rows `d` floats apart, one vector per column.
+///
+/// # Safety
+/// `p` must be readable at `r * d + i..r * d + i + 4` for `r < 8`.
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn columns4(p: *const f32, d: usize, i: usize) -> [__m256; 4] {
+    // Rows `r` and `r + 4` share a vector, so the transpose never crosses a 128-bit lane.
+    let pair = |r: usize| {
+        // SAFETY: guaranteed by the caller.
+        let (low, high) = unsafe { (_mm_loadu_ps(p.add(r * d + i)), _mm_loadu_ps(p.add((r + 4) * d + i))) };
+        _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(low), high)
+    };
+    let (a, b, c, e) = (pair(0), pair(1), pair(2), pair(3));
+    let (ab, ce) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, e));
+    let (ab_high, ce_high) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, e));
     [
-        _mm256_permute2f128_ps::<0x20>(u0, u4),
-        _mm256_permute2f128_ps::<0x20>(u1, u5),
-        _mm256_permute2f128_ps::<0x20>(u2, u6),
-        _mm256_permute2f128_ps::<0x20>(u3, u7),
-        _mm256_permute2f128_ps::<0x31>(u0, u4),
-        _mm256_permute2f128_ps::<0x31>(u1, u5),
-        _mm256_permute2f128_ps::<0x31>(u2, u6),
-        _mm256_permute2f128_ps::<0x31>(u3, u7),
+        _mm256_shuffle_ps::<0x44>(ab, ce),
+        _mm256_shuffle_ps::<0xEE>(ab, ce),
+        _mm256_shuffle_ps::<0x44>(ab_high, ce_high),
+        _mm256_shuffle_ps::<0xEE>(ab_high, ce_high),
     ]
 }
 
-/// Pack 8 queries (`[8, d]`) into `packed[..d * 8]` (`[d, 8]`) using 8×8 AVX2 in-register transposes.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn pack_queries_8_avx2(q: &[f32], d: usize, packed: &mut [f32]) {
-    let q_ptr = q.as_ptr();
-    let p_ptr = packed.as_mut_ptr();
-    let d_vec = d & !7;
-    let mut i = 0usize;
-    // SAFETY: `q.len() >= 8 * d`, `packed.len() >= d * 8`, and `i + 8 <= d_vec <= d`.
-    unsafe {
-        while i < d_vec {
-            let rows = [
-                _mm256_loadu_ps(q_ptr.add(i)),
-                _mm256_loadu_ps(q_ptr.add(d + i)),
-                _mm256_loadu_ps(q_ptr.add(2 * d + i)),
-                _mm256_loadu_ps(q_ptr.add(3 * d + i)),
-                _mm256_loadu_ps(q_ptr.add(4 * d + i)),
-                _mm256_loadu_ps(q_ptr.add(5 * d + i)),
-                _mm256_loadu_ps(q_ptr.add(6 * d + i)),
-                _mm256_loadu_ps(q_ptr.add(7 * d + i)),
-            ];
-            let cols = transpose8x8_ps(rows);
-            for (t, col) in cols.into_iter().enumerate() {
-                _mm256_storeu_ps(p_ptr.add((i + t) * QUERIES), col);
-            }
-            i += 8;
-        }
-    }
-    for r in 0..QUERIES {
-        let q_row = &q[r * d..r * d + d];
-        for c in d_vec..d {
-            packed[c * QUERIES + r] = q_row[c];
-        }
-    }
-}
-
-/// Compute `scores[0..k_common] = (Q @ K^T) * scale` and per-query `peak` using 8-key AVX2 panels.
-#[target_feature(enable = "avx2")]
-unsafe fn qk_common_avx2(
-    packed: &[f32],
-    k: &[f32],
-    scores: &mut [f32],
-    k_common: usize,
-    d: usize,
-    scale: f32,
-) -> [f32; QUERIES] {
-    let neg_zero = _mm256_set1_ps(-0.0);
-    let vscale = _mm256_set1_ps(scale);
-    let mut vpeak = _mm256_set1_ps(f32::NEG_INFINITY);
-    let p_ptr = packed.as_ptr();
-    let k_ptr = k.as_ptr();
-    let s_ptr = scores.as_mut_ptr();
-    let (d2, d3) = (2 * d, 3 * d);
-
-    let mut kj = 0usize;
-    // SAFETY: `packed.len() >= d * 8`, `k.len() >= k_common * d`, `scores.len() >= k_common * 8`.
-    unsafe {
-        while kj + 8 <= k_common {
-            let kb0 = k_ptr.add(kj * d);
-            let kb4 = kb0.add(4 * d);
-            let (mut a0, mut a1, mut a2, mut a3) = (neg_zero, neg_zero, neg_zero, neg_zero);
-            let (mut a4, mut a5, mut a6, mut a7) = (neg_zero, neg_zero, neg_zero, neg_zero);
-            for i in 0..d {
-                let qv = _mm256_loadu_ps(p_ptr.add(i * QUERIES));
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(i))));
-                a1 = _mm256_add_ps(a1, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(d + i))));
-                a2 = _mm256_add_ps(a2, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(d2 + i))));
-                a3 = _mm256_add_ps(a3, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(d3 + i))));
-                a4 = _mm256_add_ps(a4, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb4.add(i))));
-                a5 = _mm256_add_ps(a5, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb4.add(d + i))));
-                a6 = _mm256_add_ps(a6, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb4.add(d2 + i))));
-                a7 = _mm256_add_ps(a7, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb4.add(d3 + i))));
-            }
-            for (r, a) in [a0, a1, a2, a3, a4, a5, a6, a7].into_iter().enumerate() {
-                let z = _mm256_mul_ps(a, vscale);
-                _mm256_storeu_ps(s_ptr.add((kj + r) * QUERIES), z);
-                vpeak = max_nan_exact_avx2(vpeak, z);
-            }
-            kj += 8;
-        }
-        if kj + 4 <= k_common {
-            let kb0 = k_ptr.add(kj * d);
-            let (mut a0, mut a1, mut a2, mut a3) = (neg_zero, neg_zero, neg_zero, neg_zero);
-            for i in 0..d {
-                let qv = _mm256_loadu_ps(p_ptr.add(i * QUERIES));
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(i))));
-                a1 = _mm256_add_ps(a1, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(d + i))));
-                a2 = _mm256_add_ps(a2, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(d2 + i))));
-                a3 = _mm256_add_ps(a3, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(d3 + i))));
-            }
-            for (r, a) in [a0, a1, a2, a3].into_iter().enumerate() {
-                let z = _mm256_mul_ps(a, vscale);
-                _mm256_storeu_ps(s_ptr.add((kj + r) * QUERIES), z);
-                vpeak = max_nan_exact_avx2(vpeak, z);
-            }
-            kj += 4;
-        }
-        while kj < k_common {
-            let kb0 = k_ptr.add(kj * d);
-            let mut a0 = neg_zero;
-            for i in 0..d {
-                let qv = _mm256_loadu_ps(p_ptr.add(i * QUERIES));
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(i))));
-            }
-            let z = _mm256_mul_ps(a0, vscale);
-            _mm256_storeu_ps(s_ptr.add(kj * QUERIES), z);
-            vpeak = max_nan_exact_avx2(vpeak, z);
-            kj += 1;
-        }
-        let mut peak = [0f32; QUERIES];
-        _mm256_storeu_ps(peak.as_mut_ptr(), vpeak);
-        peak
-    }
-}
-
-/// Compute causal diagonal scores `k_common..k_limit` (`<= 7` keys) and update `peak` on active lanes.
-#[target_feature(enable = "avx2")]
-unsafe fn qk_diagonal_avx2(packed: &[f32], tile: &Tile<'_>, scores: &mut [f32], peak: &mut [f32; QUERIES]) {
-    let neg_zero = _mm256_set1_ps(-0.0);
-    let vscale = _mm256_set1_ps(tile.scale);
-    let p_ptr = packed.as_ptr();
-    let k_ptr = tile.k.as_ptr();
-    let s_ptr = scores.as_mut_ptr();
-    let d = tile.d;
-
-    for kj in tile.k_common..tile.k_limit {
-        let r_start = kj - tile.causal_base;
-        let mut row = [0f32; QUERIES];
-        // SAFETY: `kj < tile.k_limit`, `tile.k.len() >= tile.k_limit * d`, `scores.len() >= tile.k_limit * 8`.
+#[target_feature(enable = "avx2,fma")]
+fn pack8(q: &[f32], d: usize, packed: &mut [Lanes]) {
+    assert!(q.len() == 8 * d && packed.len() == d);
+    let full = d & !3;
+    for i in (0..full).step_by(4) {
+        // SAFETY: `i + 4 <= d`, so the eight rows and the four packed columns are in bounds.
         unsafe {
-            let kb0 = k_ptr.add(kj * d);
-            let mut a0 = neg_zero;
-            for i in 0..d {
-                let qv = _mm256_loadu_ps(p_ptr.add(i * QUERIES));
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(qv, _mm256_broadcast_ss(&*kb0.add(i))));
+            for (c, col) in columns4(q.as_ptr(), d, i).into_iter().enumerate() {
+                _mm256_storeu_ps(packed.as_mut_ptr().add(i + c).cast(), col);
             }
-            let z = _mm256_mul_ps(a0, vscale);
-            _mm256_storeu_ps(s_ptr.add(kj * QUERIES), z);
-            _mm256_storeu_ps(row.as_mut_ptr(), z);
         }
-        for j in r_start..tile.m {
-            update_peak_scalar(&mut peak[j], row[j]);
+    }
+    for (i, p) in packed.iter_mut().enumerate().skip(full) {
+        *p = std::array::from_fn(|lane| q[lane * d + i]);
+    }
+}
+
+/// `scores[key] = Q k * scale` for `K` consecutive keys.
+///
+/// # Safety
+/// `k` must hold `K` rows of `packed.len()` floats and `scores` `K` rows.
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn score_panel<const K: usize>(packed: &[Lanes], k: *const f32, scale: __m256, scores: *mut Lanes) {
+    let d = packed.len();
+    let mut acc = [_mm256_set1_ps(-0.0); K];
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let rows: [*const f32; K] = std::array::from_fn(|r| k.add(r * d));
+        for (i, q) in packed.iter().enumerate() {
+            let q = _mm256_loadu_ps(q.as_ptr());
+            for (acc, row) in acc.iter_mut().zip(rows) {
+                *acc = _mm256_fmadd_ps(q, _mm256_broadcast_ss(&*row.add(i)), *acc);
+            }
+        }
+        for (r, acc) in acc.into_iter().enumerate() {
+            _mm256_storeu_ps(scores.add(r).cast(), _mm256_mul_ps(acc, scale));
         }
     }
 }
 
-/// Accumulate `y[r][x..x+8] += scores[kj][r] * v[kj][x..x+8]` for a fixed `M` query count over `kb..kb_end`.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
+fn score_tile(packed: &[Lanes], k: &[f32], scale: f32, scores: &mut [Lanes]) {
+    let (d, n, scale) = (packed.len(), scores.len(), _mm256_set1_ps(scale));
+    assert!(k.len() == n * d);
+    let mut key = 0;
+    while key < n {
+        // SAFETY: each panel covers at most the `n - key` remaining rows of `k` and `scores`.
+        unsafe {
+            let (k, s) = (k.as_ptr().add(key * d), scores.as_mut_ptr().add(key));
+            key += match n - key {
+                8.. => {
+                    score_panel::<8>(packed, k, scale, s);
+                    8
+                }
+                4.. => {
+                    score_panel::<4>(packed, k, scale, s);
+                    4
+                }
+                _ => {
+                    score_panel::<1>(packed, k, scale, s);
+                    1
+                }
+            };
+        }
+    }
+}
+
+/// Running maximum in `$peak` that ignores NaN, which `$nan` remembers.
+macro_rules! track_peak {
+    ($peak:expr, $nan:expr, $z:expr) => {{
+        let z = $z;
+        $peak = _mm256_max_ps(z, $peak);
+        $nan = _mm256_or_ps($nan, _mm256_cmp_ps::<_CMP_UNORD_Q>(z, z));
+    }};
+}
+
+/// Largest score (NaN if any is) and sum of `exp(score - peak)` per lane, leaving the exponentials in `scores`.
+#[target_feature(enable = "avx2,fma")]
+fn exponentiate_tile(scores: &mut [Lanes]) -> (Lanes, Lanes) {
+    let load = |row: &Lanes| {
+        // SAFETY: a row is eight floats.
+        unsafe { _mm256_loadu_ps(row.as_ptr()) }
+    };
+    let (mut peak, mut nan) = ([_mm256_set1_ps(f32::NEG_INFINITY); 4], _mm256_setzero_ps());
+    let (quads, rest) = scores.as_chunks::<4>();
+    for quad in quads {
+        for (peak, row) in peak.iter_mut().zip(quad) {
+            track_peak!(*peak, nan, load(row));
+        }
+    }
+    for row in rest {
+        track_peak!(peak[0], nan, load(row));
+    }
+    let peak = _mm256_max_ps(_mm256_max_ps(peak[0], peak[1]), _mm256_max_ps(peak[2], peak[3]));
+    let peak = _mm256_blendv_ps(peak, _mm256_set1_ps(f32::NAN), nan);
+    let mut parts = [_mm256_setzero_ps(); 8];
+    for block in scores.chunks_mut(8) {
+        for (part, row) in parts.iter_mut().zip(block) {
+            let e = exp8(_mm256_sub_ps(load(row), peak));
+            // SAFETY: a row is eight floats.
+            unsafe { _mm256_storeu_ps(row.as_mut_ptr(), e) };
+            *part = _mm256_add_ps(*part, e);
+        }
+    }
+    let add = |a, b| _mm256_add_ps(a, b);
+    let (low, high) = (
+        add(add(parts[0], parts[1]), add(parts[2], parts[3])),
+        add(add(parts[4], parts[5]), add(parts[6], parts[7])),
+    );
+    (to_lanes(peak), to_lanes(add(low, high)))
+}
+
+#[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn pv_strip8_fixed_avx2<const M: usize, const FIRST: bool>(
-    s_base: *const f32,
-    v_base: *const f32,
-    y_base: *mut f32,
-    kb: usize,
-    kb_end: usize,
+fn to_lanes(v: __m256) -> Lanes {
+    let mut lanes = [0.0; QUERIES];
+    // SAFETY: `lanes` holds eight floats.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
+    lanes
+}
+
+/// `scores[key] = q k * scale` for `8 * B` keys of a lone query. One block alone would wait on its FMA chain.
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+fn score_blocks<const B: usize>(q: &[f32], k: &[f32], scale: f32, scores: &mut [Lanes; B]) {
+    let (d, full) = (q.len(), q.len() & !3);
+    assert!(k.len() == 8 * B * d);
+    let mut acc = [_mm256_set1_ps(-0.0); B];
+    for i in (0..full).step_by(4) {
+        for (b, acc) in acc.iter_mut().enumerate() {
+            // SAFETY: `i + 4 <= d` and `k` holds eight rows of `d` per block.
+            let cols = unsafe { columns4(k.as_ptr().add(8 * b * d), d, i) };
+            for (&q, col) in q[i..i + 4].iter().zip(cols) {
+                *acc = _mm256_fmadd_ps(_mm256_set1_ps(q), col, *acc);
+            }
+        }
+    }
+    for (i, &q) in q.iter().enumerate().skip(full) {
+        for (b, acc) in acc.iter_mut().enumerate() {
+            let col: Lanes = std::array::from_fn(|r| k[(8 * b + r) * d + i]);
+            // SAFETY: `col` holds eight floats.
+            *acc = _mm256_fmadd_ps(_mm256_set1_ps(q), unsafe { _mm256_loadu_ps(col.as_ptr()) }, *acc);
+        }
+    }
+    *scores = acc.map(|acc| to_lanes(_mm256_mul_ps(acc, _mm256_set1_ps(scale))));
+}
+
+/// [`score_tile`] for a lone query, eight keys to a vector.
+#[target_feature(enable = "avx2,fma")]
+fn score_single(q: &[f32], k: &[f32], scale: f32, scores: &mut [f32]) {
+    let d = q.len();
+    let (blocks, rest) = scores.as_chunks_mut::<8>();
+    let (k_blocks, k_rest) = k.split_at(blocks.len() * 8 * d);
+    let (quads, blocks) = blocks.as_chunks_mut::<4>();
+    let (k_quads, k_blocks) = k_blocks.split_at(quads.len() * 32 * d);
+    for (quad, k) in quads.iter_mut().zip(k_quads.chunks_exact(32 * d)) {
+        score_blocks::<4>(q, k, scale, quad);
+    }
+    for (block, k) in blocks.as_chunks_mut::<1>().0.iter_mut().zip(k_blocks.chunks_exact(8 * d)) {
+        score_blocks::<1>(q, k, scale, block);
+    }
+    for (score, k) in rest.iter_mut().zip(k_rest.chunks_exact(d)) {
+        *score = q.iter().zip(k).fold(-0.0f32, |acc, (&q, &k)| q.mul_add(k, acc)) * scale;
+    }
+}
+
+/// [`exponentiate_tile`] for a lone query. The lanes are its eight interleaved partial sums. `scores` is padded to
+/// whole vectors, and what lies past `keys` gets zero weight.
+#[target_feature(enable = "avx2,fma")]
+fn exponentiate_single(scores: &mut [f32], keys: usize) -> (f32, f32) {
+    scores[keys..].fill(f32::NEG_INFINITY);
+    let (blocks, rest) = scores.as_chunks_mut::<8>();
+    assert!(rest.is_empty());
+    let (mut peak, mut nan) = (_mm256_set1_ps(f32::NEG_INFINITY), _mm256_setzero_ps());
+    for block in blocks.iter() {
+        // SAFETY: a block is eight floats.
+        track_peak!(peak, nan, unsafe { _mm256_loadu_ps(block.as_ptr()) });
+    }
+    let peak = to_lanes(_mm256_blendv_ps(peak, _mm256_set1_ps(f32::NAN), nan))
+        .into_iter()
+        .fold(f32::NEG_INFINITY, |peak, z| if z > peak || z.is_nan() { z } else { peak });
+    let (vpeak, mut parts) = (_mm256_set1_ps(peak), _mm256_setzero_ps());
+    for block in blocks {
+        // SAFETY: a block is eight floats.
+        unsafe {
+            let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(block.as_ptr()), vpeak));
+            _mm256_storeu_ps(block.as_mut_ptr(), e);
+            parts = _mm256_add_ps(parts, e);
+        }
+    }
+    (peak, sum8(to_lanes(parts)))
+}
+
+/// `y[r] (+)= sum over keys of w[key * lanes + r] * v[key]`.
+#[derive(Clone, Copy)]
+struct Values {
+    w: *const f32,
+    /// Distance between the weights of consecutive keys.
+    lanes: usize,
+    v: *const f32,
+    keys: usize,
     d: usize,
+    y: *mut f32,
+    /// Distance between output rows.
+    stride: usize,
+    /// Overwrite `y`, which may be uninitialised.
+    first: bool,
+}
+
+/// [`Values`] for `M` rows and the `N` vectors from column `x`, the last one through `mask` if `MASKED`.
+///
+/// # Safety
+/// Every pointer of `a` must cover its `M` rows, `a.keys` keys and `a.d` columns, and `x + 8 * N` may exceed
+/// `a.d` only by lanes that `mask` disables.
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn value_strip<const M: usize, const N: usize, const MASKED: bool>(
+    a: &Values,
     x: usize,
+    mask: __m256i,
 ) {
-    // SAFETY: caller guarantees `x + 8 <= d`, `kb_end * d <= v.len()`, `kb_end * 8 <= scores.len()`, and `M * d <= y.len()`.
+    // SAFETY: guaranteed by the caller.
     unsafe {
-        let mut acc = [_mm256_setzero_ps(); M];
-        if !FIRST {
-            for (r, slot) in acc.iter_mut().enumerate() {
-                *slot = _mm256_loadu_ps(y_base.add(r * d + x));
+        let load = |p: *const f32| {
+            if MASKED { _mm256_maskload_ps(p, mask) } else { _mm256_loadu_ps(p) }
+        };
+        let mut acc = [[_mm256_setzero_ps(); N]; M];
+        if !a.first {
+            for (r, acc) in acc.iter_mut().enumerate() {
+                for (n, acc) in acc.iter_mut().enumerate() {
+                    *acc = load(a.y.add(r * a.stride + x + n * 8));
+                }
             }
         }
-        let mut kj = kb;
-        while kj + 2 <= kb_end {
-            let vv0 = _mm256_loadu_ps(v_base.add(kj * d + x));
-            let sp0 = s_base.add(kj * QUERIES);
-            for (r, slot) in acc.iter_mut().enumerate() {
-                *slot = _mm256_add_ps(*slot, _mm256_mul_ps(_mm256_broadcast_ss(&*sp0.add(r)), vv0));
-            }
-            let vv1 = _mm256_loadu_ps(v_base.add((kj + 1) * d + x));
-            let sp1 = s_base.add((kj + 1) * QUERIES);
-            for (r, slot) in acc.iter_mut().enumerate() {
-                *slot = _mm256_add_ps(*slot, _mm256_mul_ps(_mm256_broadcast_ss(&*sp1.add(r)), vv1));
-            }
-            kj += 2;
-        }
-        if kj < kb_end {
-            let vv = _mm256_loadu_ps(v_base.add(kj * d + x));
-            let sp = s_base.add(kj * QUERIES);
-            for (r, slot) in acc.iter_mut().enumerate() {
-                *slot = _mm256_add_ps(*slot, _mm256_mul_ps(_mm256_broadcast_ss(&*sp.add(r)), vv));
+        for key in 0..a.keys {
+            let (w, v) = (a.w.add(key * a.lanes), a.v.add(key * a.d + x));
+            let v: [__m256; N] = std::array::from_fn(|n| load(v.add(n * 8)));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let w = _mm256_broadcast_ss(&*w.add(r));
+                for (acc, v) in acc.iter_mut().zip(v) {
+                    *acc = _mm256_fmadd_ps(w, v, *acc);
+                }
             }
         }
-        for (r, &val) in acc.iter().enumerate() {
-            _mm256_storeu_ps(y_base.add(r * d + x), val);
+        for (r, acc) in acc.iter().enumerate() {
+            for (n, &acc) in acc.iter().enumerate() {
+                let y = a.y.add(r * a.stride + x + n * 8);
+                if MASKED { _mm256_maskstore_ps(y, mask, acc) } else { _mm256_storeu_ps(y, acc) }
+            }
         }
     }
 }
 
-/// L1-cache-tiled `P @ V` over `0..k_common` with fused `scores * inv` scaling.
-/// Initializes every output float of `y[..m * d]` when `k_common > 0`.
-#[target_feature(enable = "avx2")]
-unsafe fn pv_common_avx2(
-    scores: &mut [f32],
-    v: &[f32],
-    y: &mut [f32],
-    inv: [f32; QUERIES],
-    m: usize,
-    k_common: usize,
-    d: usize,
-) {
-    let vinv = unsafe { _mm256_loadu_ps(inv.as_ptr()) };
-    let v_base = v.as_ptr();
-    let d_vec = d & !7;
-    let pv_tile = pv_kv_tile(d);
-
-    let mut kb = 0usize;
-    while kb < k_common {
-        let first = kb == 0;
-        let kb_end = (kb + pv_tile).min(k_common);
-        // Re-derive raw pointers per tile so slice accesses in `d_vec < d` below never alias them.
-        {
-            let s_base = scores.as_mut_ptr();
-            let y_base = y.as_mut_ptr();
-            // Scale this L1 tile of scores right before consuming it in `P @ V`.
-            for kj in kb..kb_end {
-                // SAFETY: `kj < k_common` and `scores.len() >= k_common * 8`.
-                unsafe {
-                    let sp = s_base.add(kj * QUERIES);
-                    _mm256_storeu_ps(sp, _mm256_mul_ps(_mm256_loadu_ps(sp), vinv));
-                }
-            }
-            let mut x = 0usize;
-            while x < d_vec {
-                // SAFETY: `x + 8 <= d`, all slice lengths verified by caller.
-                unsafe {
-                    match (m, first) {
-                        (8, true) => {
-                            pv_strip8_fixed_avx2::<8, true>(s_base, v_base, y_base, kb, kb_end, d, x)
-                        }
-                        (8, false) => {
-                            pv_strip8_fixed_avx2::<8, false>(s_base, v_base, y_base, kb, kb_end, d, x)
-                        }
-                        (4, true) => {
-                            pv_strip8_fixed_avx2::<4, true>(s_base, v_base, y_base, kb, kb_end, d, x)
-                        }
-                        (4, false) => {
-                            pv_strip8_fixed_avx2::<4, false>(s_base, v_base, y_base, kb, kb_end, d, x)
-                        }
-                        _ => {
-                            let mut acc = [_mm256_setzero_ps(); QUERIES];
-                            if !first {
-                                for (r, slot) in acc.iter_mut().enumerate().take(m) {
-                                    *slot = _mm256_loadu_ps(y_base.add(r * d + x));
-                                }
-                            }
-                            for kj in kb..kb_end {
-                                let vv = _mm256_loadu_ps(v_base.add(kj * d + x));
-                                let sp = s_base.add(kj * QUERIES);
-                                for (r, slot) in acc.iter_mut().enumerate().take(m) {
-                                    *slot = _mm256_add_ps(
-                                        *slot,
-                                        _mm256_mul_ps(_mm256_broadcast_ss(&*sp.add(r)), vv),
-                                    );
-                                }
-                            }
-                            for (r, &val) in acc.iter().enumerate().take(m) {
-                                _mm256_storeu_ps(y_base.add(r * d + x), val);
-                            }
-                        }
-                    }
-                }
-                x += COLS;
-            }
-        }
-        if d_vec < d {
-            if first {
-                for r in 0..m {
-                    y[r * d + d_vec..r * d + d].fill(0.0);
-                }
-            }
-            for kj in kb..kb_end {
-                let s = &scores[kj * QUERIES..(kj + 1) * QUERIES];
-                let v_tail = &v[kj * d + d_vec..kj * d + d];
-                for r in 0..m {
-                    let w = s[r];
-                    let yr = &mut y[r * d + d_vec..r * d + d];
-                    for (dst, &z) in yr.iter_mut().zip(v_tail) {
-                        *dst += w * z;
-                    }
-                }
-            }
-        }
-        kb = kb_end;
-    }
-}
-
-/// Accumulate a single `y_row += w * v_row` using AVX2 + scalar tail (exact non-FMA order).
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn axpy_row_avx2(y_row: &mut [f32], v_row: &[f32], w: f32) {
-    let d = y_row.len();
-    let d_vec = d & !7;
-    let vw = _mm256_set1_ps(w);
-    let yp = y_row.as_mut_ptr();
-    let vp = v_row.as_ptr();
-    let mut x = 0usize;
-    // SAFETY: `x + 8 <= d_vec <= d == y_row.len() <= v_row.len()`.
+/// [`Values`] for `M` rows, as wide as the registers allow.
+///
+/// # Safety
+/// Every pointer of `a` must cover its `M` rows, `a.keys` keys and `a.d` columns.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn value_rows<const M: usize>(a: &Values) {
+    let (d, mut x, all) = (a.d, 0, _mm256_set1_epi32(-1));
+    // SAFETY: every unmasked strip ends at or before `d`, and the mask covers the `d - x < 8` columns left.
     unsafe {
-        while x < d_vec {
-            let cur = _mm256_loadu_ps(yp.add(x));
-            let prod = _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(x)));
-            _mm256_storeu_ps(yp.add(x), _mm256_add_ps(cur, prod));
+        while M == 1 && x + 64 <= d {
+            value_strip::<M, 8, false>(a, x, all);
+            x += 64;
+        }
+        while M <= 2 && x + 32 <= d {
+            value_strip::<M, 4, false>(a, x, all);
+            x += 32;
+        }
+        while M <= 6 && x + 16 <= d {
+            value_strip::<M, 2, false>(a, x, all);
+            x += 16;
+        }
+        while x + 8 <= d {
+            value_strip::<M, 1, false>(a, x, all);
             x += 8;
         }
-    }
-    for (dst, &vv) in y_row[d_vec..].iter_mut().zip(&v_row[d_vec..]) {
-        *dst += w * vv;
+        if x < d {
+            value_strip::<M, 1, true>(a, x, first_lanes(d - x));
+        }
     }
 }
 
-/// Eight-key dot product for a single query `q` against `k[0..8, 0..d]` in exact increasing `d` order.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn dot8_single_query_avx2(q_ptr: *const f32, k_ptr: *const f32, d: usize, d_vec: usize) -> __m256 {
-    let mut acc = _mm256_set1_ps(-0.0);
-    let (d2, d3) = (2 * d, 3 * d);
-    // SAFETY: caller guarantees `q_ptr` covers `d` floats and `k_ptr` covers `8 * d` floats.
+/// Multiply rows of eight weights by the reciprocal sums. A lone query has eight copies of its own.
+#[target_feature(enable = "avx2,fma")]
+fn scale_weights(w: &mut [f32], inv: &Lanes) {
+    // SAFETY: `inv` and every block hold eight floats.
     unsafe {
-        let kb4 = k_ptr.add(4 * d);
-        let mut i = 0usize;
-        while i < d_vec {
-            let rows = [
-                _mm256_loadu_ps(k_ptr.add(i)),
-                _mm256_loadu_ps(k_ptr.add(d + i)),
-                _mm256_loadu_ps(k_ptr.add(d2 + i)),
-                _mm256_loadu_ps(k_ptr.add(d3 + i)),
-                _mm256_loadu_ps(kb4.add(i)),
-                _mm256_loadu_ps(kb4.add(d + i)),
-                _mm256_loadu_ps(kb4.add(d2 + i)),
-                _mm256_loadu_ps(kb4.add(d3 + i)),
-            ];
-            let cols = transpose8x8_ps(rows);
-            for (t, col) in cols.into_iter().enumerate() {
-                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_broadcast_ss(&*q_ptr.add(i + t)), col));
-            }
-            i += 8;
+        let v = _mm256_loadu_ps(inv.as_ptr());
+        let (blocks, rest) = w.as_chunks_mut::<8>();
+        for block in blocks {
+            _mm256_storeu_ps(block.as_mut_ptr(), _mm256_mul_ps(_mm256_loadu_ps(block.as_ptr()), v));
         }
-        while i < d {
-            let kv = _mm256_setr_ps(
-                *k_ptr.add(i),
-                *k_ptr.add(d + i),
-                *k_ptr.add(d2 + i),
-                *k_ptr.add(d3 + i),
-                *kb4.add(i),
-                *kb4.add(d + i),
-                *kb4.add(d2 + i),
-                *kb4.add(d3 + i),
-            );
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_broadcast_ss(&*q_ptr.add(i)), kv));
-            i += 1;
-        }
+        rest.iter_mut().zip(inv).for_each(|(w, inv)| *w *= inv);
     }
-    acc
 }
 
-/// Dedicated `m == 1` AVX2 path (KV-cache decode and `n_q % 8 == 1` tails): 8 keys at a time in QK
-/// via in-register 8×8 transpose + register-resident (`d == 64`) or L1-streaming AVX2 `P @ V`.
-#[target_feature(enable = "avx2")]
-unsafe fn run_single_query_avx2(tile: Tile<'_>, scores: &mut [f32], y: &mut [f32]) {
-    let Tile { q, k, v, out_ptr, out_stride, d, k_limit, scale, .. } = tile;
-    let q_ptr = q.as_ptr();
-    let k_ptr = k.as_ptr();
-    let s_ptr = scores.as_mut_ptr();
-    let vscale = _mm256_set1_ps(scale);
-    let mut vpeak = _mm256_set1_ps(f32::NEG_INFINITY);
-    let d_vec = d & !7;
-
-    let mut kj = 0usize;
-    // SAFETY: `q.len() >= d`, `k.len() >= k_limit * d`, `scores.len() >= k_limit`.
-    unsafe {
-        while kj + 16 <= k_limit {
-            let a0 = dot8_single_query_avx2(q_ptr, k_ptr.add(kj * d), d, d_vec);
-            let a1 = dot8_single_query_avx2(q_ptr, k_ptr.add((kj + 8) * d), d, d_vec);
-            let z0 = _mm256_mul_ps(a0, vscale);
-            let z1 = _mm256_mul_ps(a1, vscale);
-            _mm256_storeu_ps(s_ptr.add(kj), z0);
-            _mm256_storeu_ps(s_ptr.add(kj + 8), z1);
-            vpeak = max_nan_exact_avx2(vpeak, z0);
-            vpeak = max_nan_exact_avx2(vpeak, z1);
-            kj += 16;
-        }
-        if kj + 8 <= k_limit {
-            let a0 = dot8_single_query_avx2(q_ptr, k_ptr.add(kj * d), d, d_vec);
-            let z0 = _mm256_mul_ps(a0, vscale);
-            _mm256_storeu_ps(s_ptr.add(kj), z0);
-            vpeak = max_nan_exact_avx2(vpeak, z0);
-            kj += 8;
-        }
-    }
-    let mut peak_lanes = [0f32; 8];
-    // SAFETY: `peak_lanes` holds 8 floats.
-    unsafe { _mm256_storeu_ps(peak_lanes.as_mut_ptr(), vpeak) };
-    let mut peak = f32::NEG_INFINITY;
-    for lane in peak_lanes {
-        update_peak_scalar(&mut peak, lane);
-    }
-    while kj < k_limit {
-        let mut acc = -0.0f32;
-        for (&qv, &kv) in q.iter().zip(&k[kj * d..(kj + 1) * d]) {
-            acc += qv * kv;
-        }
-        let z = acc * scale;
-        scores[kj] = z;
-        update_peak_scalar(&mut peak, z);
-        kj += 1;
-    }
-
-    let mut sum = 0.0f32;
-    for s in &mut scores[..k_limit] {
-        let e = (*s - peak).exp();
-        *s = e;
-        sum += e;
-    }
-    let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
-    let y_row = &mut y[..d];
-
-    if d == 64 {
-        let v_ptr = v.as_ptr();
-        // Keep all 64 output channels in 8 YMM registers for the entire single-pass V sweep.
-        // SAFETY: `d == 64`, `v.len() >= k_limit * 64`, `y_row.len() == 64`.
-        unsafe {
-            let (mut y0, mut y1, mut y2, mut y3) =
-                (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
-            let (mut y4, mut y5, mut y6, mut y7) =
-                (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
-            for (kj, &s) in scores[..k_limit].iter().enumerate() {
-                let vw = _mm256_set1_ps(s * inv);
-                let vp = v_ptr.add(kj * 64);
-                y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw, _mm256_loadu_ps(vp)));
-                y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(8))));
-                y2 = _mm256_add_ps(y2, _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(16))));
-                y3 = _mm256_add_ps(y3, _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(24))));
-                y4 = _mm256_add_ps(y4, _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(32))));
-                y5 = _mm256_add_ps(y5, _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(40))));
-                y6 = _mm256_add_ps(y6, _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(48))));
-                y7 = _mm256_add_ps(y7, _mm256_mul_ps(vw, _mm256_loadu_ps(vp.add(56))));
-            }
-            let yp = y_row.as_mut_ptr();
-            _mm256_storeu_ps(yp, y0);
-            _mm256_storeu_ps(yp.add(8), y1);
-            _mm256_storeu_ps(yp.add(16), y2);
-            _mm256_storeu_ps(yp.add(24), y3);
-            _mm256_storeu_ps(yp.add(32), y4);
-            _mm256_storeu_ps(yp.add(40), y5);
-            _mm256_storeu_ps(yp.add(48), y6);
-            _mm256_storeu_ps(yp.add(56), y7);
-        }
+/// # Safety
+/// See [`run_tile`](super::tile::run_tile), which also checked every length.
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn run_tile(
+    t: &Tile<'_>,
+    out: *mut f32,
+    stride: usize,
+    lse: Option<&mut [f32]>,
+    scratch: &mut [f32],
+) {
+    let Tile { q, k, v, m, d, common, limit, scale } = *t;
+    let lanes = if m == 1 { 1 } else { QUERIES };
+    let (weights, packed) = scratch.split_at_mut((limit * lanes).next_multiple_of(8));
+    let inv = if m == 1 {
+        score_single(q, k, scale, &mut weights[..limit]);
+        let (peak, sum) = exponentiate_single(weights, limit);
+        normalise(&[peak; QUERIES], &[sum; QUERIES], lse)
     } else {
-        y_row.fill(0.0);
-        for (&s, v_row) in scores[..k_limit].iter().zip(v.chunks_exact(d)) {
-            // SAFETY: AVX2 enabled on this function; `y_row.len() == v_row.len() == d`.
-            unsafe { axpy_row_avx2(y_row, v_row, s * inv) };
+        let (packed, scores) =
+            (&mut packed.as_chunks_mut::<QUERIES>().0[..d], weights.as_chunks_mut::<QUERIES>().0);
+        if m == QUERIES {
+            pack8(q, d, packed)
+        } else {
+            pack_queries(q, d, packed)
+        }
+        score_tile(packed, k, scale, scores);
+        hide_future_keys(scores, common);
+        let (peak, sum) = exponentiate_tile(scores);
+        normalise(&peak, &sum, lse)
+    };
+    for start in (0..common).step_by(value_tile(d)) {
+        let end = common.min(start + value_tile(d));
+        scale_weights(&mut weights[start * lanes..end * lanes], &inv);
+        let a = Values {
+            w: weights[start * lanes..].as_ptr(),
+            lanes,
+            v: v[start * d..].as_ptr(),
+            keys: end - start,
+            d,
+            y: out,
+            stride,
+            first: start == 0,
+        };
+        // SAFETY: weights and values cover keys `start..end`, and the caller owns the `m` output rows, which the
+        // first pass initialises.
+        unsafe {
+            match m {
+                1 => value_rows::<1>(&a),
+                2 => value_rows::<2>(&a),
+                3 => value_rows::<3>(&a),
+                4 => value_rows::<4>(&a),
+                5 => value_rows::<5>(&a),
+                6 => value_rows::<6>(&a),
+                7 => value_rows::<7>(&a),
+                _ => value_rows::<8>(&a),
+            }
         }
     }
-    // SAFETY: `tile.out_ptr` owns this single output row of length `d`.
-    unsafe { write_tile_out(y_row, out_ptr, out_stride, 1, d) };
-}
-
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn run_tile_avx2(tile: Tile<'_>, scratch: &mut WorkerScratch<'_>) {
-    let (scores, packed, y) = scratch.split_mut();
-    if tile.m == 1 {
-        // SAFETY: AVX2 enabled; `scores.len() >= tile.k_limit` and `y.len() >= tile.d`.
-        unsafe { run_single_query_avx2(tile, scores, y) };
+    if common == limit {
         return;
     }
-    let Tile { q, k, v, out_ptr, out_stride, m, d, k_common, k_limit, causal_base, scale } = tile;
-    if m == QUERIES {
-        // SAFETY: AVX2 enabled; `q.len() == 8 * d` and `packed.len() >= d * 8`.
-        unsafe { pack_queries_8_avx2(q, d, packed) };
-    } else {
-        pack_queries(q, m, d, packed);
+    // Row `lane` also sees the first `lane` keys of the triangle.
+    scale_weights(&mut weights[common * lanes..], &inv);
+    for lane in 1..m {
+        let a = Values {
+            w: weights[common * lanes + lane..].as_ptr(),
+            lanes,
+            v: v[common * d..].as_ptr(),
+            keys: lane.min(limit - common),
+            d,
+            // SAFETY: the caller owns row `lane < m`.
+            y: unsafe { out.add(lane * stride) },
+            stride,
+            first: false,
+        };
+        // SAFETY: as above for one row, over keys below `limit`.
+        unsafe { value_rows::<1>(&a) };
     }
-
-    // SAFETY: AVX2 enabled; all slices match `d`, `k_common`, and `k_limit`.
-    let mut peak = unsafe { qk_common_avx2(packed, k, scores, k_common, d, scale) };
-    if k_common < k_limit {
-        // SAFETY: AVX2 enabled; causal diagonal range is `k_common..k_limit`.
-        unsafe { qk_diagonal_avx2(packed, &tile, scores, &mut peak) };
-    }
-    let score_rows = scores[..k_limit * QUERIES].as_chunks_mut::<QUERIES>().0;
-    let inv = softmax_tile_scores(score_rows, peak, m, k_common, k_limit, causal_base);
-    let y_active = &mut y[..m * d];
-
-    if k_common > 0 {
-        // SAFETY: AVX2 enabled; `pv_common_avx2` initializes every element of `y_active` on `kb == 0`.
-        unsafe { pv_common_avx2(scores, v, y_active, inv, m, k_common, d) };
-    } else {
-        y_active.fill(0.0);
-    }
-    for kj in k_common..k_limit {
-        let r_start = kj - causal_base;
-        let v_row = &v[kj * d..(kj + 1) * d];
-        for r in r_start..m {
-            let w = scores[kj * QUERIES + r] * inv[r];
-            // SAFETY: AVX2 enabled; `y_row.len() == v_row.len() == d`.
-            unsafe { axpy_row_avx2(&mut y_active[r * d..(r + 1) * d], v_row, w) };
-        }
-    }
-    // SAFETY: `tile.out_ptr` owns `m` output rows of length `d` spaced by `out_stride`.
-    unsafe { write_tile_out(y_active, out_ptr, out_stride, m, d) };
 }

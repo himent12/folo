@@ -7,7 +7,6 @@ use rayon::prelude::*;
 use crate::backend::{Backend, BinaryOp, Conv2dParams, Pool2dParams, ReduceOp, UnaryOp, View};
 use crate::{CpuStorage, DType, Device, Element, Error, Layout, Result, Shape, Storage, with_cpu_storage};
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod attention;
 pub(crate) mod cast;
 mod conv;
@@ -35,6 +34,7 @@ mod softmax;
 mod swiglu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use swiglu::try_swiglu_ffn;
+mod swiglu_split;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
@@ -44,7 +44,6 @@ mod winograd_tests;
 pub use conv::try_project_up2x;
 pub use conv::{try_stem_spd12_silu, uses_winograd4_3x3};
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
-#[cfg(not(target_arch = "wasm32"))]
 use pool_alloc::is_poison_uninit;
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};
@@ -737,6 +736,10 @@ impl Backend for CpuBackend {
             let (outer, d) = check_norm_views(op, &x, Some(&g), [w.as_ref(), None], [None, Some(&r)])?;
             let (dx, dw) = norm::rms_norm_backward(&contiguous_f32(&x, op)?, &contiguous_f32(&g, op)?, opt_contig(w, op)?.as_deref(), &contiguous_f32(&r, op)?, outer, d, nw);
             Ok((f32_storage(dx), dw.map(f32_storage)))
+        }
+        fn swiglu_split(&self, x: View<'_>) -> Result<Storage> { Ok(f32_storage(swiglu_split::forward(&contiguous_f32(&x, "swiglu_split")?, x.layout.dims().last().map_or(0, |d| d / 2)))) }
+        fn swiglu_split_backward(&self, x: View<'_>, g: View<'_>) -> Result<Storage> {
+            Ok(f32_storage(swiglu_split::backward(&contiguous_f32(&x, "swiglu_split")?, &contiguous_f32(&g, "swiglu_split")?, x.layout.dims().last().map_or(0, |d| d / 2))))
         }
         fn conv2d(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams) -> Result<Storage> { conv_forward(&[x], w, bias, p, None, false, None, false) }
         fn conv2d_act(&self, x: View<'_>, w: View<'_>, bias: Option<View<'_>>, p: &Conv2dParams, act: Option<UnaryOp>) -> Result<Storage> { conv_forward(&[x], w, bias, p, act, true, None, true) }

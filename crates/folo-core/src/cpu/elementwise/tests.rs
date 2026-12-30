@@ -530,12 +530,15 @@ fn log_tanh_softplus_gelu_simd_accuracy_and_edges() {
         assert!((o[0][i] as f64 - x64.tanh()).abs() <= 5e-7 * x64.tanh().abs() + 2.0 * sub);
         let wsp = x64.max(0.0) + (-x64.abs()).exp().ln_1p();
         assert_close_or_inf(o[3][i], wsp, 6e-7 * wsp + 2.0 * sub);
-        let wge = if x64.abs() >= 10.0 {
-            if x64 >= 0.0 { x64 } else { 0.0 }
-        } else {
-            0.5 * x64 * (1.0 + (k64 * (x64 + 0.044_715 * x64.powi(3))).tanh())
+        // x / 2 * (1 + tanh(u)) = x * sigmoid(2u), without the cancellation of 1 + tanh(u) for negative x.
+        let u2 = 2.0 * k64 * (x64 + 0.044_715 * x64.powi(3));
+        let (sig, rest) = (1.0 / (1.0 + (-u2).exp()), 1.0 / (1.0 + u2.exp()));
+        let wge = match x64.abs() >= 10.0 {
+            true => x64.max(0.0),
+            false => x64 * sig,
         };
-        assert_close_or_inf(o[4][i], wge, 2e-6 * wge.abs() + 2e-6);
+        // Relative to the value, down to 1e-37: only the rounding of 2u is amplified by the exponential.
+        assert_close_or_inf(o[4][i], wge, (4e-7 + 2.5e-7 * u2.abs().min(88.0)) * wge.abs() + sub);
         if g.is_finite() {
             let e2 = (-2.0 * x64.abs()).exp();
             let wtb = g as f64 * (4.0 * e2 / ((1.0 + e2) * (1.0 + e2)));
@@ -543,10 +546,9 @@ fn log_tanh_softplus_gelu_simd_accuracy_and_edges() {
             let wd = if x64.abs() >= 10.0 {
                 if x64 >= 0.0 { 1.0 } else { 0.0 }
             } else {
-                let t = (k64 * (x64 + 0.044_715 * x64.powi(3))).tanh();
-                0.5 * (1.0 + t + x64 * (1.0 - t * t) * k64 * (1.0 + 3.0 * 0.044_715 * x64 * x64))
+                sig + x64 * sig * rest * 2.0 * k64 * (1.0 + 3.0 * 0.044_715 * x64 * x64)
             };
-            assert!((o[5][i] as f64 - g as f64 * wd).abs() <= 4e-6 * (g as f64).abs().max(1.0));
+            assert!((o[5][i] as f64 - g as f64 * wd).abs() <= 1e-6 * (g as f64).abs().max(1.0));
         }
     }
     assert_eq!(

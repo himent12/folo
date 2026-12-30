@@ -34,7 +34,7 @@ pub(super) const LN1P_C2: f32 = 2.000_965_5e-1;
 pub(super) const LN1P_C3: f32 = 1.402_164e-1;
 pub(super) const LN1P_C4: f32 = 1.389_356_6e-1;
 
-pub(super) const GELU_SQRT_2_OVER_PI: f32 = 0.797_884_6;
+pub(super) const GELU_TWO_SQRT_2_OVER_PI: f32 = 1.595_769_2;
 pub(super) const GELU_COEF: f32 = 0.044_715;
 pub(super) const GELU_COEF_3: f32 = 0.134_145;
 pub(super) const GELU_SAT_LIMIT: f32 = 10.0;
@@ -118,12 +118,13 @@ macro_rules! define_log_tanh {
         $(#[$meta])*
         pub(crate) fn $gelu(x: $v!(ty)) -> $v!(ty) {
             use crate::cpu::elementwise::simd_log_tanh::*;
-            let (zero, half, one, lim) =
-                ($v!(splat 0.0), $v!(splat 0.5), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
+            let (zero, one, lim) = ($v!(splat 0.0), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
             let xc = $v!(min_b $v!(max_b x, $v!(splat -GELU_SAT_LIMIT)), lim);
-            let x3 = $v!(mul $v!(mul xc, xc), xc);
-            let u = $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add xc, $v!(mul $v!(splat GELU_COEF), x3)));
-            let raw = $v!(mul $v!(mul half, xc), $v!(add one, $tanh(u)));
+            // x / 2 * (1 + tanh(u)) = x * sigmoid(2u): one exponential, and nothing cancels for negative x.
+            let poly = $v!(add one, $v!(mul $v!(splat GELU_COEF), $v!(mul xc, xc)));
+            let e = $exp_neg_abs($v!(mul $v!(splat GELU_TWO_SQRT_2_OVER_PI), $v!(mul xc, poly)));
+            let rec = $recip_1_plus(e);
+            let raw = $v!(mul xc, $v!(select $v!(ge xc, zero), rec, $v!(mul e, rec)));
             let sat = $v!(select $v!(ge x, zero), x, zero);
             $v!(select $v!(is_nan x), x, $v!(select $v!(ge $v!(abs x), lim), sat, raw))
         }
@@ -131,14 +132,17 @@ macro_rules! define_log_tanh {
         $(#[$meta])*
         pub(crate) fn $gelu_deriv(x: $v!(ty)) -> $v!(ty) {
             use crate::cpu::elementwise::simd_log_tanh::*;
-            let (zero, half, one, lim) =
-                ($v!(splat 0.0), $v!(splat 0.5), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
+            let (zero, one, lim) = ($v!(splat 0.0), $v!(splat 1.0), $v!(splat GELU_SAT_LIMIT));
             let xc = $v!(min_b $v!(max_b x, $v!(splat -GELU_SAT_LIMIT)), lim);
             let x2 = $v!(mul xc, xc);
-            let u = $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add xc, $v!(mul $v!(splat GELU_COEF), $v!(mul x2, xc))));
-            let du =
-                $v!(mul $v!(splat GELU_SQRT_2_OVER_PI), $v!(add one, $v!(mul $v!(splat GELU_COEF_3), x2)));
-            let raw = $v!(mul half, $v!(add $v!(add one, $tanh(u)), $v!(mul $v!(mul xc, $tanh_deriv(u)), du)));
+            let scale = $v!(splat GELU_TWO_SQRT_2_OVER_PI);
+            let poly = $v!(add one, $v!(mul $v!(splat GELU_COEF), x2));
+            let e = $exp_neg_abs($v!(mul scale, $v!(mul xc, poly)));
+            let rec = $recip_1_plus(e);
+            let er = $v!(mul e, rec);
+            // sigmoid(2u) + x * sigmoid'(2u) * (2u)'.
+            let slope = $v!(mul scale, $v!(add one, $v!(mul $v!(splat GELU_COEF_3), x2)));
+            let raw = $v!(add $v!(select $v!(ge xc, zero), rec, er), $v!(mul $v!(mul xc, $v!(mul er, rec)), slope));
             let sat = $v!(select $v!(ge x, zero), one, zero);
             $v!(select $v!(is_nan x), x, $v!(select $v!(ge $v!(abs x), lim), sat, raw))
         }

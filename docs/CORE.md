@@ -17,7 +17,7 @@ ops/                             the Tensor ops: view (incl. pixel_shuffle/unshu
 backend/                         the Backend trait and the device registry
 cpu/                             the CPU backend: gemm/, conv/ (direct, depthwise, Winograd F(2x2)/F(4x4),
                                  polyphase/, stem_spd.rs, project_spd.rs, up2x.rs), norm/ (layer_norm, rms.rs, conditioned.rs),
-                                 swiglu.rs, attention/ (mod.rs, avx2.rs, tests.rs), pyramid.rs, snapshot.rs,
+                                 swiglu.rs, swiglu_split.rs, attention/ (forward and backward), pyramid.rs, snapshot.rs,
                                  elementwise/ (AVX-512F avx512_ops.rs, AVX2 & Wasm SIMD128 wasm_ops.rs / wasm_simd.rs, 8x8 transpose),
                                  softmax/ (cache-tiled online softmax & fused backward), reduce/, cast/ (F16C & Wasm SIMD128),
                                  index/ (AVX2 & Wasm SIMD128), pool/ (pooling, 2x2 upsampling, AVX2 space_to_depth_2x2),
@@ -870,7 +870,8 @@ for timings and numerical drift on trained models.
   `r1`) instead of a serial Horner chain, reducing multiply-add dependency depth while preserving exact
   scalar/AVX2/AVX-512F/Wasm-SIMD128 bit parity. Omitting FMA guarantees identical bits across contiguous/strided paths,
   slice boundaries, thread counts, and `avx2`-only callers such as `folo-nn`'s `BatchNorm2d`. The fused conv/GEMM
-  epilogue (`silu8` / `silu_bias_inplace`) keeps its FMA formulation.
+  epilogue (`silu8` / `silu_bias_inplace`) keeps its FMA formulation. `Gelu` evaluates `x / 2 · (1 + tanh u)` as
+  `x · sigmoid(2u)`: the same function, but the negative tail does not cancel, and its gradient takes one exponential.
 - **LayerNorm & RMSNorm (`cpu/norm/{mod.rs, rms.rs, wasm_simd.rs, conditioned.rs}`):** fused forward and backward CPU
   kernels with fixed `REDUCE_BLOCK` pairwise tree reductions for thread-count-invariant bits. `layer_norm` dispatches
   16-wide AVX-512F row stats and apply loops (respecting `FOLO_NO_AVX512`, with an 8-lane masked step matching AVX2 on
@@ -1080,6 +1081,11 @@ through other views. A single use between writes never allocates the panels.
 
 ### Token windows for CPU SwiGLU
 
+This section is about inference. A recorded graph calls `Tensor::swiglu_split` between two linear layers. On CPU its
+kernels ([`swiglu_split.rs`](../crates/folo-core/src/cpu/swiglu_split.rs)) read each packed row once per direction
+with the bits of the separate `SiLU` and `mul`, and the backward pass shares one exponential between the value and
+the slope of the gate.
+
 The DiT feed-forward layer applies two linear maps, with a gate between them.
 The gate acts independently on each token. A group of tokens therefore needs
 no intermediate results from the rest of the sequence. Write `X` for a
@@ -1155,60 +1161,56 @@ windows](WORLD.md#cpu-feed-forward-windows) for trained rollouts.
 
 ### Eight-query self-attention
 
-The native [attention kernel](../crates/folo-core/src/cpu/attention/mod.rs) (`attention/mod.rs` and
-`attention/avx2.rs`) assigns one query to each of up to eight lanes. For query block `i..i+m`
-(`1 <= m <= 8`), multi-query tiles (`m >= 2`) transpose those rows into a `D × 8` panel (via
-in-register 8×8 AVX2 transposes when `m == 8`). For eight keys at a time on AVX2 (four on the
-portable fallback), each feature adds an outer product to the `8 × 8` (`8 × 4`) dot products. Each
-active lane then evaluates the usual max-shifted softmax over visible keys, followed by an L1-tiled
-`P @ V` pass (fusing `1 / sum` scaling into each key tile so `V` stays L1-resident across head
-channels) that writes the requested `BHND` or `BNHD` layout directly. Single-query tiles (`m == 1`,
-covering KV-cache decode and `N_q % 8 == 1` tails) use a dedicated 8-key-at-a-time AVX2 path with
-in-register 8×8 key transposes and register-resident `P @ V` at `D == 64`.
+`Tensor::flash_attn`, `flash_attn_with` and `fused_qkv_flash_attn` run on
+[one set of CPU kernels](../crates/folo-core/src/cpu/attention/mod.rs), whether or not a graph is
+recorded: any `(N_q, N_kv, D)`, causal masks with `past_len`, and head-major or token-major outputs.
 
-The point of changing axes is to keep the reduction order. Multiplications and additions are separate
-(explicit non-FMA AVX2), features and keys are visited in increasing order, and the exponentials and
-reciprocal are the same as in the scalar loop. No probability is dropped, and causal masking handles
-the shared unmasked prefix `0..k_common` at full SIMD width while restricting the diagonal band
-`k_common..k_limit` (`<= 7` keys) to active lanes only so future `NaN`/`Inf` values never leak. For
-another use of this axis choice on different hardware see
-[Irabor and Casas, October 2026](https://arxiv.org/abs/2610.29489). Worker scratch (`scores`, packed
-queries, and tile output accumulators; `8 * (max_k + 2 * D)` floats) reuses a thread-local buffer up
-to 160 KiB per worker (retained until the thread exits, independent of the CPU buffer cache) and
-falls back to `folo-core`'s buffer cache (up to `576 KiB`) when total scratch exceeds 160 KiB.
-Parallel execution fans out through `cpu::par_for` across every independent `(batch, head,
-query_block)` tile for both `BHND` and `BNHD` outputs.
+**Forward (`tile.rs`, `avx2.rs`).** Up to eight queries of a head form a tile, one per SIMD lane, and
+the tile is transposed to `D × 8`. Blocks of keys then add one outer product per feature to their
+scores. Each lane subtracts its largest score, applies an `exp` that is within 1 ulp of the true
+value for `x <= 0`, and sums. The weighted values are added into strips of output features held in
+registers, over key tiles that stay in L1. A lone query (KV-cache decode, or the last of `N_q % 8 == 1`)
+transposes keys instead of queries. Training also keeps each query's log sum of exponentials.
 
-This runs on CPU F32 under `no_grad` without saved log sums for both non-causal and causal attention
-(with arbitrary `past_len`), equal or unequal `(N_q, N_kv)` (up to `N_kv <= 16,384`), and any head
-width `1 <= D <= 1024` — including ViT windowed/global tokens (`N = 100, 900, 1604`), rectangular
-AIFI grids (`N = 300`), KV-cache decode (`N_q = 1`), and narrow Differential Attention heads
-(`D = 12`), as well as promoted CPU F16 inputs. Saved log sums, autograd, oversized dimensions,
-WebAssembly, and backward use the reference kernels. Packed QKV preparation and 2-D RoPE run in the
-dedicated kernel module below.
+**Backward (`backward.rs`).** With `p = exp(scale · q·k − lse)` and `m = o·g`, the gradient needs
+`ds = scale · p · (g·v − m)`, then `dQ = ds K`, `dK = dsᵀ Q` and `dV = pᵀ G`. For a block of 64
+queries (32 under a causal mask) and 96 keys these are five small matrix products, which run on the
+[GEMM](#gemm) micro-kernels from packed panels. Queries of one head share `dK` and `dV`. A head of
+many queries is therefore cut into at most eight parts with private sums, added in order afterwards.
+The number of parts depends only on the shape, and the private sums hold at most 64 MiB.
 
-Parallel attention takes snapshots before launching parallel work so all read locks are released
-before Rayon can steal tasks. For small-work or tiny-query (`N_q <= 4`, such as KV-cache decode)
-contiguous CPU inputs where snapshotting `K` and `V` would dominate memory traffic, attention
-pre-allocates output and scratch before taking non-blocking deduplicated read locks and executes
-strictly serially with zero input copies (declining to the scalar fallback if any input is
-concurrently write-locked). The buffers return to the CPU pool on drop.
+What holds for the results:
 
-Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1`. These
-are i7-14700KF medians in milliseconds from nine alternating pairs on the performance cores.
-The scalar control leaves recording enabled with no trainable inputs, so it builds no tape.
-The packed columns include splitting QKV, normalization, rotation and attention. All output
-bits agreed on every row at both worker counts. The [game benchmark](WORLD.md#cpu-game-rollouts)
-measures how much of this carries through the model.
+- The bits depend on neither the thread count, the platform's `exp`, nor whether a graph is recorded.
+- A query's output does not depend on the others in its tile, so a KV-cache decode step equals the
+  same row of the full causal pass.
+- Anything computed for a key behind a causal mask is discarded before it reaches a sum. A NaN or
+  infinity in the future cannot leak.
+- The AVX2+FMA and the portable kernels (other CPUs and WebAssembly) round differently. They agree
+  within a tolerance, checked against an `f64` reference, and not bit for bit.
 
-| B × heads × tokens × width | Attention scalar | Attention 8 workers | Packed scalar | Packed 8 workers | Packed 1-worker speedup |
-|---|---:|---:|---:|---:|---:|
-| 1 × 4 × 64 × 48 | 0.455 | 0.071 | 0.525 | 0.142 | 2.07× |
-| 1 × 4 × 256 × 64 | 7.766 | 0.655 | 8.926 | 0.675 | 3.14× |
-| 4 × 4 × 256 × 64 | 33.698 | 2.241 | 35.011 | 3.016 | 3.28× |
-| 1 × 4 × 480 × 48 | 19.081 | 1.501 | 21.825 | 2.023 | 3.11× |
-| 1 × 8 × 576 × 64 | 80.581 | 4.391 | 84.277 | 6.532 | 3.76× |
-| 1 × 4 × 1024 × 64 | 131.991 | 7.571 | 134.476 | 7.650 | 4.01× |
+Large contiguous inputs are read in place. Every task takes its own short, non-blocking read lock and
+checks the storage's write generation. If a writer interferes, the call starts again from snapshots
+taken under one deduplicated guard. No lock is held while Rayon can steal work.
+
+Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1` to compare
+against plain scalar loops. The table compares whole calls with the version before these kernels
+(an i7-14700KF shared with other builds, both versions linked into one program and alternated call
+by call, medians in milliseconds). It recorded graphs with serial scalar loops, and used AVX2
+without FMA for inference.
+
+| B × heads × N_q × N_kv × D | Inference, 1 thread | Inference, 8 threads | Training, 1 thread | Training, 8 threads |
+|---|---:|---:|---:|---:|
+| ViT-S at 224 px: 1 × 6 × 257 × 257 × 64 | 1.97 → 1.14 (1.7×) | 0.56 → 0.27 (2.1×) | 34.2 → 4.43 (7.7×) | 35.3 → 0.98 (35.9×) |
+| ViT-S at 640 px: 1 × 6 × 1604 × 1604 × 64 | 78.4 → 41.5 (1.9×) | 14.6 → 8.92 (1.6×) | 1221 → 140 (8.7×) | 1263 → 25.7 (49.1×) |
+| ViT windows: 16 × 6 × 100 × 100 × 64 | 6.15 → 3.20 (1.9×) | 1.59 → 0.57 (2.8×) | 82.6 → 10.9 (7.6×) | 84.1 → 2.18 (38.7×) |
+| DiT: 4 × 4 × 256 × 256 × 64 | 6.46 → 3.74 (1.7×) | 1.39 → 0.63 (2.2×) | 88.5 → 12.0 (7.4×) | 88.8 → 2.22 (40.1×) |
+| Narrow heads: 1 × 16 × 256 × 256 × 12 | 3.83 → 0.86 (4.5×) | 0.78 → 0.22 (3.5×) | 25.0 → 3.56 (7.0×) | 27.4 → 0.95 (28.8×) |
+| Causal: 1 × 8 × 512 × 512 × 64 | 6.49 → 3.33 (1.9×) | 1.42 → 0.72 (2.0×) | 92.3 → 13.9 (6.6×) | 92.1 → 2.93 (31.5×) |
+| Decode: 1 × 8 × 1 × 1024 × 64 | 0.14 → 0.13 (1.1×) | 0.12 → 0.04 (2.9×) | 3.28 → 1.33 (2.5×) | 3.26 → 0.45 (7.3×) |
+
+Training is forward plus backward. On one thread the 1,024-key decode step is limited by reading 4 MiB
+of keys and values, so faster kernels gain little there.
 
 ### Vectorized 2-D RoPE and packed QKV preparation
 
@@ -1253,7 +1255,7 @@ alternating A/B numbers against the scalar and composite baselines.
 CPU results are bitwise identical from run to run and for every rayon thread count:
 - full and long-row reductions use fixed blocks (8192 elements) combined by a fixed-order pairwise tree;
 - reductions over inner dims give each output element to one task;
-- the GEMM's K split depends only on the shape;
+- the GEMM's K split depends only on the shape, and so do the private sums of attention gradients;
 - accumulating scatters (`index_add`, `scatter_add` and the `index_select` / `gather` / `topk` gradients) partition
   work by destination and add sources in index order.
 

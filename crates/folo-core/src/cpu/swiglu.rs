@@ -2,38 +2,13 @@
 //! Reuse packed weight panels and feed only the gate portion to the second product.
 
 use super::gemm::{MIN_SPLIT_K, MR, NR, gemm_arows, with_scratch};
+use super::swiglu_split::gate_product;
 use super::{alloc_uninit, f32s, linear::weights, snapshot_into};
 use crate::{DType, Result, Tensor};
 use rayon::prelude::*;
 
 const OP: &str = "swiglu_ffn";
 const MAX_PANELS: usize = 6;
-
-// The ordinary SiLU in swiglu_split uses a different exponential from the
-// FMA convolution epilogue. Use the same elementwise approximation here.
-fn gate_product(gate: &mut [f32], up: &[f32]) {
-    assert_eq!(gate.len(), up.len());
-    #[cfg(target_arch = "x86_64")]
-    if super::has_avx2() && gate.len().is_multiple_of(8) {
-        #[target_feature(enable = "avx2")]
-        fn avx2(gate: &mut [f32], up: &[f32]) {
-            use std::arch::x86_64::{_mm256_loadu_ps, _mm256_mul_ps, _mm256_storeu_ps};
-            for (g, u) in gate.as_chunks_mut::<8>().0.iter_mut().zip(up.as_chunks::<8>().0) {
-                // SAFETY: each array has exactly eight elements. The gate
-                // is unique and disjoint from the up projection.
-                unsafe {
-                    let s = super::elementwise::silu_op8(_mm256_loadu_ps(g.as_ptr()));
-                    _mm256_storeu_ps(g.as_mut_ptr(), _mm256_mul_ps(s, _mm256_loadu_ps(u.as_ptr())));
-                }
-            }
-        }
-        // SAFETY: AVX2 was detected above.
-        return unsafe { avx2(gate, up) };
-    }
-    for (v, &r) in gate.iter_mut().zip(up) {
-        *v = super::elementwise::silu(*v) * r;
-    }
-}
 
 /// Native F32 inference for the pair of bias-free projections
 /// `down(silu(gate(x)) * up(x))` with shared gate and up storage.

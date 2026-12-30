@@ -336,6 +336,21 @@ fn flash_attn_general_shapes_are_bitwise_reproducible() -> Result<()> {
             Tensor::flash_attn_with(&q_d, &k_d, &v_d, 0.288, false, 0, false)?,
         ])
     });
+    // One head of many queries splits into parts whose key and value gradients are summed privately.
+    let long = [0, 1, 2].map(|_| rg(&mut r, &[1, 2, 300, 24], 0.8));
+    let (g, g_vit) = (rn(&mut r, &[1, 300, 2, 24], 1.0), rn(&mut r, &[2, 4, 100, 64], 1.0));
+    let vit = [&q_vit, &k_vit, &v_vit].map(|x| x.detach().requires_grad_());
+    assert_reproducible("flash_attn_backward", &|| {
+        let mut out = Vec::new();
+        for (x, g, causal, bnhd) in
+            [(&long, &g, false, true), (&long, &g, true, true), (&vit, &g_vit, false, false)]
+        {
+            let y = Tensor::flash_attn_with(&x[0], &x[1], &x[2], 0.2, causal, 0, bnhd)?;
+            out.extend(take(&y.backward_with(g)?, &x.each_ref()));
+            out.push(y);
+        }
+        Ok(out)
+    });
     Ok(())
 }
 

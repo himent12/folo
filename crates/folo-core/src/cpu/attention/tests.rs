@@ -1,336 +1,342 @@
+//! Forward pass against an `f64` reference, and the bit-for-bit promises: any thread count, any tiling, with or
+//! without a graph.
+
 use super::*;
 use crate::cpu::test_support::{
-    assert_tensor_bits_eq, assert_tensor_same, sparse_tensor, to_f32, with_poison_uninit,
-    with_threads_no_grad,
+    assert_same_slice, assert_tensor_bits_eq, assert_tensor_same, hash_data, sparse_tensor, tensor_bits,
+    to_f32, with_poison_uninit, with_threads,
 };
 use crate::{no_grad, rng::Rng};
 
-fn params(out_bnhd: bool) -> FlashAttnParams {
-    FlashAttnParams { scale: -0.135, out_bnhd, save_lse: false, causal: false, past_len: 0 }
+pub(super) fn params(scale: f32, causal: Option<usize>, out_bnhd: bool) -> FlashAttnParams {
+    let past_len = causal.unwrap_or(0);
+    FlashAttnParams { scale, causal: causal.is_some(), past_len, out_bnhd, save_lse: true }
+}
+
+pub(super) struct Reference {
+    pub(super) y: Vec<f64>,
+    pub(super) lse: Vec<f64>,
+    pub(super) grads: [Vec<f64>; 3],
+}
+
+/// Attention and its gradients for the output gradient `grad`, by definition and in `f64`.
+pub(super) fn reference([q, k, v]: [&Tensor; 3], grad: Option<&Tensor>, p: FlashAttnParams) -> Reference {
+    let ((b, h, nq, d), nkv) = (q.dims4().unwrap(), k.dims4().unwrap().2);
+    let wide = |t: &Tensor| to_f32(t).into_iter().map(f64::from).collect::<Vec<_>>();
+    let ([qs, ks, vs], gs) = ([q, k, v].map(wide), grad.map_or(vec![0.0; b * h * nq * d], wide));
+    let mut out = Reference {
+        y: vec![0.0; qs.len()],
+        lse: vec![0.0; b * h * nq],
+        grads: [&qs, &ks, &vs].map(|x| vec![0.0; x.len()]),
+    };
+    let scale = f64::from(p.scale);
+    for (row, lse) in out.lse.iter_mut().enumerate() {
+        let (head, qi) = (row / nq, row % nq);
+        let visible = if p.causal { nkv.min(p.past_len.saturating_add(qi + 1)) } else { nkv };
+        let at = if p.out_bnhd { ((head / h * nq + qi) * h + head % h) * d } else { row * d };
+        let (q, g) = (&qs[row * d..][..d], &gs[at..][..d]);
+        let key = |x: usize| (head * nkv + x) * d;
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+        let scores: Vec<f64> = (0..visible).map(|x| dot(q, &ks[key(x)..][..d]) * scale).collect();
+        let peak = scores.iter().fold(f64::NEG_INFINITY, |m, &s| if s > m || s.is_nan() { s } else { m });
+        let sum: f64 = scores.iter().map(|s| (s - peak).exp()).sum();
+        *lse = peak + sum.ln();
+        let weights: Vec<f64> = scores.iter().map(|s| (s - peak).exp() / sum).collect();
+        for (x, w) in weights.iter().enumerate() {
+            (0..d).for_each(|i| out.y[at + i] += w * vs[key(x) + i]);
+        }
+        let mean = dot(&out.y[at..][..d], g);
+        for (x, w) in weights.iter().enumerate() {
+            let ds = w * (dot(g, &vs[key(x)..][..d]) - mean) * scale;
+            for i in 0..d {
+                out.grads[0][row * d + i] += ds * ks[key(x) + i];
+                out.grads[1][key(x) + i] += ds * q[i];
+                out.grads[2][key(x) + i] += w * g[i];
+            }
+        }
+    }
+    out
+}
+
+/// [`assert_within`] `tol` of the largest finite element of `want`.
+#[track_caller]
+pub(super) fn assert_near(got: &[f32], want: &[f64], tol: f64, ctx: &str) {
+    let size = want.iter().filter(|x| x.is_finite()).fold(1e-30f64, |m, x| m.max(x.abs()));
+    assert_within(got, want, tol * size, ctx);
+}
+
+/// `got` is NaN or infinite where `want` is, and elsewhere differs by at most `bound`.
+#[track_caller]
+fn assert_within(got: &[f32], want: &[f64], bound: f64, ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: len");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let g = f64::from(g);
+        let close = if w.is_finite() { (g - w).abs() <= bound } else { g == w || g.is_nan() && w.is_nan() };
+        assert!(close, "{ctx}[{i}]: {g} vs {w} (bound {bound})");
+    }
+}
+
+/// `(batch, heads, queries, keys, width, past_len if causal)`.
+pub(super) type Case = (usize, usize, usize, usize, usize, Option<usize>);
+#[rustfmt::skip]
+pub(super) const CASES: &[Case] = &[
+    (1, 2, 1, 1, 1, None),          (1, 2, 1, 17, 7, None),       (1, 4, 1, 64, 64, Some(63)),
+    (2, 3, 1, 75, 48, Some(40)),    (1, 2, 1, 13, 160, None),     (1, 2, 2, 15, 20, Some(2)),
+    (2, 3, 3, 11, 13, None),        (2, 2, 4, 7, 12, Some(3)),    (1, 4, 5, 5, 20, Some(0)),
+    (1, 2, 6, 13, 5, None),         (1, 2, 7, 19, 29, Some(4)),   (1, 3, 9, 13, 36, Some(0)),
+    (1, 2, 12, 12, 64, Some(20)),   (1, 2, 12, 145, 12, None),    (1, 2, 9, 45, 141, Some(32)),
+    (2, 3, 100, 100, 64, None),     (1, 4, 65, 73, 24, Some(8)),  (1, 2, 36, 36, 136, None),
+    (1, 1, 1, 5120, 8, None),       (1, 1, 33, 9, 3, Some(1)),    (1, 1, 70, 200, 17, Some(5)),
+    (1, 1, 3, 2, 1030, None),       (1, 1, 1, 16_385, 2, None),
+];
+
+pub(super) fn inputs((b, h, nq, nkv, d, _): Case, rng: &mut Rng) -> [Tensor; 3] {
+    [nq, nkv, nkv].map(|n| Tensor::randn([b, h, n, d], 0.0, 0.9, rng))
 }
 
 #[test]
-fn snapshots_release_shared_storage_and_keep_the_pre_update_values() -> Result<()> {
-    let x = Tensor::arange(0., 24., 1.)?.reshape([3, 8])?;
-    let (a, b) = (x.narrow(1, 2, 4)?.transpose(0, 1)?, x.narrow(0, 1, 1)?.broadcast_to([3, 8])?);
-    let [flat, transposed, repeated] = snapshots_f32([&x, &a, &b], "attention")?;
-    let _ng = no_grad();
-    x.mul_scalar_assign(-1.)?;
-    assert_eq!(
-        (flat[23], &transposed[..]),
-        (23., &[2., 10., 18., 3., 11., 19., 4., 12., 20., 5., 13., 21.][..])
-    );
-    assert!(repeated.chunks(8).all(|row| row == &flat[8..16]));
-    Ok(())
-}
-
-#[test]
-fn interleaved_heads_match_scalar_on_shared_strided_storage() -> Result<()> {
-    let mut rng = Rng::seed(2316);
-    let t = Tensor::randn([2, 72, 3, 3 * 24], 0., 1.2, &mut rng).transpose(1, 2)?;
-    let [q, k, v] = [0, 1, 2].map(|i| t.narrow(3, i * 24, 24).unwrap());
-    let inputs = [&q, &k, &v];
-    assert!(forward(inputs, params(true))?.is_none());
-    for layout in [false, true] {
-        let p = params(layout);
-        let call = || Tensor::flash_attn_with(&q, &k, &v, p.scale, false, 0, layout);
-        let reference = call()?;
-        for workers in [1, 4] {
-            with_threads_no_grad(workers, || -> Result<()> {
-                assert_tensor_same(&forward(inputs, p)?.unwrap(), &reference, "direct");
-                assert_tensor_same(&forward_impl(inputs, p, false)?.unwrap(), &reference, "portable");
-                assert_tensor_same(&call()?, &reference, "auto");
-                Ok(())
-            })?;
+fn every_shape_matches_the_f64_reference_on_every_thread_count() -> Result<()> {
+    let mut rng = Rng::seed(202604);
+    for &case in CASES {
+        let [q, k, v] = inputs(case, &mut rng);
+        for bnhd in [false, true] {
+            let p = params((case.4 as f32).powf(-0.5), case.5, bnhd);
+            let want = reference([&q, &k, &v], None, p);
+            for simd in [false, has_simd()] {
+                let ctx = format!("{case:?} bnhd={bnhd} simd={simd}");
+                let run = || forward_impl([&q, &k, &v], p, simd).unwrap();
+                let (y, lse) = with_threads(1, run);
+                // An output is an average of values that may cancel, so its error scales with the values (up to 4).
+                assert_within(&to_f32(&y), &want.y, 2e-6, &ctx);
+                let lse = lse.unwrap();
+                assert_near(&to_f32(&lse), &want.lse, 1e-6, &format!("{ctx} lse"));
+                let (y4, lse4) = with_threads(4, run);
+                assert_tensor_bits_eq(&y4, &y, &ctx);
+                assert_tensor_bits_eq(&lse4.unwrap(), &lse, &ctx);
+            }
         }
     }
     Ok(())
 }
 
 #[test]
-fn fused_qkv_and_scalar_reference_agree_at_supported_depths() -> Result<()> {
+fn recording_a_graph_does_not_change_the_output() -> Result<()> {
     let mut rng = Rng::seed(7989);
-    for d in [12, 16, 48, 64, 128] {
-        let qkv = Tensor::randn([2, 72, 3 * 2 * d + 3], 0., 0.8, &mut rng).narrow(2, 3, 3 * 2 * d)?;
+    for d in [12, 16, 48, 64] {
+        let qkv = Tensor::randn([2, 72, 6 * d + 3], 0., 0.8, &mut rng).narrow(2, 3, 6 * d)?.requires_grad_();
         let [a, b] = [0, 1].map(|_| Tensor::randn([d], 1., 0.15, &mut rng));
-        let [th, tw] = [9, 8].map(|dim| Tensor::randn([dim, d / 4], 0., 0.5, &mut rng));
+        let [th, tw] = [9, 8].map(|n| Tensor::randn([n, d / 4], 0., 0.5, &mut rng));
         let (ch, sh, cw, sw) = (th.cos()?, th.sin()?, tw.cos()?, tw.sin()?);
-        let call = || {
-            qkv.fused_qkv_flash_attn(
-                2,
-                true,
-                Some(&a),
-                Some(&b),
-                1e-6,
-                1e-6,
-                Some((&ch, &sh, &cw, &sw, 9, 8)),
-                0.125,
-                false,
-                true,
-            )
-        };
-        let reference = call()?;
+        let rope = Some((&ch, &sh, &cw, &sw, 9, 8));
+        let fused =
+            || qkv.fused_qkv_flash_attn(2, true, Some(&a), Some(&b), 1e-6, 1e-6, rope, 0.125, false, true);
+        let q = qkv.narrow(2, 0, d)?.reshape([2, 1, 72, d])?;
+        let plain = || Tensor::flash_attn_with(&q, &q, &q, 0.125, true, 0, false);
+        let recorded = [fused()?, plain()?];
+        assert!(recorded.iter().all(Tensor::requires_grad));
         let _guard = no_grad();
-        assert_tensor_same(&call()?, &reference, "fused_qkv");
+        assert_tensor_bits_eq(&fused()?, &recorded[0], "fused");
+        assert_tensor_bits_eq(&plain()?, &recorded[1], "plain");
     }
     Ok(())
 }
 
 #[test]
-fn promoted_half_inputs_match_a_single_rounded_scalar_result() -> Result<()> {
+fn decode_steps_and_chunks_equal_the_rows_of_a_full_causal_pass() -> Result<()> {
+    let mut rng = Rng::seed(31);
+    for (n, d) in [(21, 64), (18, 11)] {
+        let [q, k, v] = inputs((1, 2, n, n, d, None), &mut rng);
+        for simd in [false, has_simd()] {
+            let (full, lse) = forward_impl([&q, &k, &v], params(0.2, Some(0), false), simd)?;
+            let lse = lse.unwrap();
+            for chunk in [1, 3, 5] {
+                for start in (0..n).step_by(chunk) {
+                    let m = chunk.min(n - start);
+                    // A cache holds only the keys seen so far.
+                    let (k, v) = (k.narrow(2, 0, start + m)?, v.narrow(2, 0, start + m)?);
+                    let p = params(0.2, Some(start), false);
+                    let (y, l) = forward_impl([&q.narrow(2, start, m)?, &k, &v], p, simd)?;
+                    let ctx = format!("{n}x{d}, {m} from {start}, simd={simd}");
+                    assert_tensor_bits_eq(&y, &full.narrow(2, start, m)?, &ctx);
+                    assert_tensor_bits_eq(&l.unwrap(), &lse.narrow(2, start, m)?, &ctx);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn strided_and_aliased_inputs_match_contiguous_copies() -> Result<()> {
+    let mut rng = Rng::seed(2316);
+    let t = Tensor::randn([2, 72, 3, 3 * 24], 0., 1.2, &mut rng).transpose(1, 2)?;
+    let [q, k, v] = [0, 1, 2].map(|i| t.narrow(3, i * 24, 24).unwrap());
+    let one_key = k.narrow(2, 5, 1)?.expand([2, 3, 72, 24])?;
+    for views in [[&q, &k, &v], [&q, &q, &q], [&q, &one_key, &v]] {
+        let copies = views.map(|x| x.contiguous().unwrap());
+        for bnhd in [false, true] {
+            let p = params(-0.135, None, bnhd);
+            let want = forward(copies.each_ref(), p)?;
+            for threads in [1, 4] {
+                let got = with_threads(threads, || forward(views, p))?;
+                assert_tensor_bits_eq(&got.0, &want.0, "strided");
+                assert_tensor_bits_eq(&got.1.unwrap(), want.1.as_ref().unwrap(), "strided lse");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn promoted_half_inputs_are_rounded_once() -> Result<()> {
     use crate::DType::{F16, F32};
     let mut rng = Rng::seed(57120);
     let [q, k, v] = [0, 1, 2].map(|_| Tensor::randn([1, 2, 64, 24], 0., 1., &mut rng).to_dtype(F16).unwrap());
     let [q32, k32, v32] = [&q, &k, &v].map(|x| x.to_dtype(F32).unwrap());
-    let p = params(true);
-    let reference = Tensor::flash_attn_with(&q32, &k32, &v32, p.scale, false, 0, true)?;
-    let _guard = no_grad();
-    let got = Tensor::flash_attn_with(&q, &k, &v, p.scale, false, 0, true)?;
+    let want = Tensor::flash_attn_with(&q32, &k32, &v32, 0.3, false, 0, true)?.to_dtype(F16)?;
+    let got = Tensor::flash_attn_with(&q, &k, &v, 0.3, false, 0, true)?;
     assert_eq!(got.dtype(), F16);
-    assert_tensor_same(&got.to_dtype(F32)?, &reference.to_dtype(F16)?.to_dtype(F32)?, "half");
+    assert_tensor_same(&got.to_dtype(F32)?, &want.to_dtype(F32)?, "half");
     Ok(())
 }
 
 #[test]
-fn extreme_logits_and_nan_queries_do_not_leak_to_other_lanes() -> Result<()> {
+fn extreme_logits_and_non_finite_rows_stay_in_their_lane() -> Result<()> {
     let mut rng = Rng::seed(75134);
-    let custom_nan = f32::from_bits(0x7fc0_1234);
-    for (n_q, n_kv, d, causal, past_len) in [
-        (64, 64, 16, false, 0),
-        (13, 19, 12, false, 0),
-        (1, 25, 64, false, 0),
-        (13, 19, 20, true, 3),
-        (8, 8, 64, true, 0),
-        (9, 9, 64, true, 0),
+    let (nan, inf) = (f32::from_bits(0x7fc0_1234), f32::INFINITY);
+    let rows = [-0.0, nan, 1e20, -1e20, inf, -inf, 1e-40, f32::MIN_POSITIVE];
+    for (nq, nkv, d, causal) in [
+        (64, 64, 16, None),
+        (13, 19, 12, None),
+        (13, 19, 20, Some(3)),
+        (8, 8, 64, Some(0)),
+        (9, 9, 7, Some(0)),
     ] {
-        let mut q_vals = vec![(0, -0.0f32)];
-        if n_q > 1 {
-            q_vals.push((d, custom_nan));
+        // Query `r` is `rows[r]` along the first feature, and later queries are zero.
+        let entries: Vec<_> = rows.iter().take(nq).enumerate().map(|(r, &x)| (r * d, x)).collect();
+        let q = sparse_tensor([1, 1, nq, d], &entries);
+        let k = Tensor::randn([1, 1, nkv, d], 0., 0.5, &mut rng);
+        let mut v = to_f32(&Tensor::randn([1, 1, nkv, d], 0., 0.5, &mut rng));
+        if causal.is_some() {
+            (v[(nkv - 1) * d], v[(nkv - 1) * d + 1]) = (nan, inf);
         }
-        if n_q > 2 {
-            q_vals.push((2 * d, 1e20));
+        let v = Tensor::from_vec(v, [1, 1, nkv, d])?;
+        let p = params(1.0, causal, false);
+        let want = reference([&q, &k, &v], None, p);
+        for simd in [false, has_simd()] {
+            let ctx = format!("{nq}x{nkv}x{d} {causal:?} simd={simd}");
+            let (y, lse) = forward_impl([&q, &k, &v], p, simd)?;
+            assert_near(&to_f32(&y), &want.y, 1e-6, &ctx);
+            assert_near(&to_f32(&lse.unwrap()), &want.lse, 1e-6, &ctx);
         }
-        if n_q > 3 {
-            q_vals.push((3 * d, -1e20));
-        }
-        let q = sparse_tensor([1, 1, n_q, d], &q_vals);
-        let k = Tensor::randn([1, 1, n_kv, d], 0., 0.5, &mut rng);
-        let mut v_vec = to_f32(&Tensor::randn([1, 1, n_kv, d], 0., 0.5, &mut rng));
-        // Put NaN and +Inf in the last key's V to ensure causal masking never touches future V via `0 * Inf`.
-        if causal && n_kv > 1 {
-            v_vec[(n_kv - 1) * d] = custom_nan;
-            if d > 1 {
-                v_vec[(n_kv - 1) * d + 1] = f32::INFINITY;
-            }
-        }
-        let v = Tensor::from_vec(v_vec, [1, 1, n_kv, d])?;
-        let reference = Tensor::flash_attn_with(&q, &k, &v, 1., causal, past_len, false)?;
-        let _guard = no_grad();
-        for allow_avx2 in [false, true] {
-            let p = FlashAttnParams { scale: 1., causal, past_len, out_bnhd: false, save_lse: false };
-            let got = forward_impl([&q, &k, &v], p, allow_avx2)?.unwrap();
-            assert_tensor_bits_eq(&got, &reference, "extreme");
-            if !causal && n_q > 3 {
-                for (i, row) in to_f32(&got).chunks_exact(d).enumerate() {
-                    assert!(row.iter().all(|x| if i == 1 { x.is_nan() } else { x.is_finite() }));
-                }
-            }
-            if causal && past_len == 0 && (n_q == 8 || n_q == 9) {
-                // Row 0 sees only key 0 (finite V); future NaN/Inf at the final key must not leak into earlier rows.
-                let rows = to_f32(&got);
-                assert!(rows[..d].iter().all(|x| x.is_finite()));
-                if n_q == 8 {
-                    // In the single-block diagonal (k_common=1, k_limit=8), rows 0..7 never see key 7.
-                    assert!(rows[2 * d..7 * d].iter().all(|x| x.is_finite()));
-                }
-            }
+        // Only NaN and infinite queries, and rows that see the poisoned last value, are NaN.
+        let finite = want.y.chunks(d).map(|row| row.iter().all(|x| x.is_finite())).collect::<Vec<_>>();
+        let sees_last = |r: usize| causal.is_some_and(|past| past + r + 1 >= nkv);
+        assert!(finite.iter().enumerate().all(|(r, &ok)| ok != ([1, 4, 5].contains(&r) || sees_last(r))));
+    }
+    Ok(())
+}
+
+#[test]
+fn uniform_scores_average_the_values_exactly() -> Result<()> {
+    // Zero dot products of either sign: every weight is exactly 1/16.
+    for nq in [1usize, 4, 8, 9] {
+        let mut k = vec![0.0f32; 16 * 8];
+        (k[0], k[64]) = (-0.0, -0.0);
+        let (q, k) = (Tensor::zeros([1, 1, nq, 8]), Tensor::from_vec(k, [1, 1, 16, 8])?);
+        let v = Tensor::arange(0.0, 128.0, 1.0)?.reshape([1, 1, 16, 8])?;
+        let want: Vec<f32> = (0..nq * 8).map(|i| 60.0 + (i % 8) as f32).collect();
+        for (scale, simd) in [(1.0, false), (-1.0, false), (1.0, has_simd()), (-1.0, has_simd())] {
+            let (y, lse) = forward_impl([&q, &k, &v], params(scale, None, false), simd)?;
+            assert_same_slice(&to_f32(&y), &want, "uniform");
+            assert_near(&to_f32(&lse.unwrap()), &vec![16f64.ln(); nq], 1e-7, "uniform lse");
         }
     }
     Ok(())
 }
 
 #[test]
-fn general_shapes_causal_kv_cache_and_deep_heads_match_reference_bitwise() -> Result<()> {
-    let mut rng = Rng::seed(202604);
-    let cases: &[(usize, usize, usize, usize, usize, bool, usize)] = &[
-        // (b, h, n_q, n_kv, d, causal, past_len)
-        (1, 2, 1, 1, 1, false, 0),
-        (1, 2, 1, 17, 7, false, 0),
-        (1, 4, 1, 64, 64, true, 63), // KV-cache single-token decode (d == 64 register fast path)
-        (2, 3, 1, 75, 48, true, 40), // KV-cache single-token decode (general d, past_len < n_kv - 1)
-        (1, 2, 1, 13, 160, false, 0), // single-query deep head (> 128)
-        (1, 2, 2, 15, 20, true, 2),  // m == 2 tail + causal diagonal
-        (2, 3, 3, 11, 13, false, 0), // m == 3 small partial query + odd d
-        (2, 2, 4, 7, 12, true, 3),   // m == 4 KV-cache chunked prefill + DiffAttn d = 12
-        (1, 4, 5, 5, 20, true, 0),   // m == 5 small causal with diagonal band
-        (1, 2, 6, 13, 5, false, 0),  // m == 6 with d < 8 (d_vec == 0)
-        (1, 2, 7, 19, 29, true, 4),  // m == 7 with odd d + causal diagonal
-        (1, 3, 9, 13, 36, true, 0),  // 8 + 1 query tail with causal diagonal + single-query tail
-        (1, 2, 12, 12, 64, true, 0), // 8 + 4 query tail (m == 4 specialized path)
-        (1, 2, 12, 12, 64, true, 20), // past_len >= n_kv disables causal masking
-        (1, 2, 12, 145, 12, false, 0), // multi-tile P@V (145 > pv_kv_tile(12) == 128) with d % 8 != 0
-        (1, 2, 9, 45, 141, true, 32), // multi-tile P@V (k_common=33 > pv_kv_tile(141)==29) with d > 128 & odd d
-        (2, 3, 100, 100, 64, false, 0), // VitStaBackbone 10x10 window (100 % 8 == 4)
-        (1, 4, 65, 73, 24, true, 8),  // parallel multi-block causal + n_q % 8 == 1
-        (1, 2, 36, 36, 136, false, 0), // d > 128 with d % 8 == 0
-        (1, 1, 1, 5120, 8, false, 0), // exceeds TLS_SCRATCH_CAP (exercises pooled RecycleGuard fallback)
-    ];
-    for &(b, h, n_q, n_kv, d, causal, past_len) in cases {
-        let scale = (d as f64).powf(-0.5) as f32;
-        let q = Tensor::randn([b, h, n_q, d], 0., 0.9, &mut rng);
-        let k = Tensor::randn([b, h, n_kv, d], 0., 0.9, &mut rng);
-        let v = Tensor::randn([b, h, n_kv, d], 0., 0.9, &mut rng);
-        for out_bnhd in [false, true] {
-            let p = FlashAttnParams { scale, causal, past_len, out_bnhd, save_lse: false };
-            let reference = Tensor::flash_attn_with(&q, &k, &v, scale, causal, past_len, out_bnhd)?;
-            let label = format!(
-                "b={b} h={h} nq={n_q} nkv={n_kv} d={d} causal={causal} past={past_len} bnhd={out_bnhd}"
-            );
-            for workers in [1, 4] {
-                with_threads_no_grad(workers, || -> Result<()> {
-                    let portable = forward_impl([&q, &k, &v], p, false)?.expect("portable fast path");
-                    let native = forward([&q, &k, &v], p)?.expect("native fast path");
-                    let auto = Tensor::flash_attn_with(&q, &k, &v, scale, causal, past_len, out_bnhd)?;
-                    assert_tensor_same(&portable, &reference, &format!("{label} portable w={workers}"));
-                    assert_tensor_same(&native, &reference, &format!("{label} native w={workers}"));
-                    assert_tensor_same(&auto, &reference, &format!("{label} auto w={workers}"));
-                    Ok(())
-                })?;
-            }
-        }
+fn empty_shapes_and_unreachable_masks() -> Result<()> {
+    for dims in [[0, 1, 8, 8], [1, 0, 8, 8], [1, 1, 8, 0]] {
+        let x = Tensor::zeros(dims);
+        let (y, lse) = forward([&x; 3], params(1.0, Some(0), true))?;
+        assert_eq!((y.dims(), lse.unwrap().dims()), (&[dims[0], 8, dims[1], dims[3]][..], &dims[..3]));
     }
+    let x = Tensor::randn([1, 1, 16, 16], 0., 1., &mut Rng::seed(3));
+    let open = forward([&x; 3], params(0.25, None, false))?.0;
+    let far = forward([&x; 3], params(0.25, Some(usize::MAX - 2), false))?.0;
+    assert_tensor_bits_eq(&far, &open, "past_len beyond every key");
+    let p = FlashAttnParams { save_lse: false, ..params(0.25, None, false) };
+    let (y, lse) = forward([&x; 3], p)?;
+    assert!(lse.is_none());
+    assert_tensor_bits_eq(&y, &open, "without log sums");
     Ok(())
 }
 
 #[test]
-fn zero_copy_serial_handles_aliased_inputs_and_declines_write_locked_storage() -> Result<()> {
-    let mut rng = Rng::seed(4102);
-    for (n_q, d) in [(1usize, 64usize), (4, 20)] {
-        let x = Tensor::randn([1, 2, n_q, d], 0., 0.8, &mut rng);
-        let p = FlashAttnParams {
-            scale: (d as f64).powf(-0.5) as f32,
-            causal: true,
-            past_len: 0,
-            out_bnhd: true,
-            save_lse: false,
-        };
-        let reference = Tensor::flash_attn_with(&x, &x, &x, p.scale, p.causal, p.past_len, p.out_bnhd)?;
-        let _ng = no_grad();
-        assert_tensor_same(&forward([&x, &x, &x], p)?.expect("aliased zero-copy"), &reference, "aliased");
-        assert_tensor_same(
-            &forward_impl([&x, &x, &x], p, false)?.expect("aliased portable"),
-            &reference,
-            "aliased portable",
-        );
-        // If another thread/caller holds a write lock on an input, `zero_copy_serial` declines cleanly
-        // without blocking or deadlocking.
-        let k = Tensor::randn([1, 2, n_q, d], 0., 0.8, &mut rng);
-        let v = Tensor::randn([1, 2, n_q, d], 0., 0.8, &mut rng);
-        let busy = k.update_f32(|_| forward([&x, &k, &v], p))??;
-        assert!(busy.is_none(), "write-locked zero_copy_serial input must decline cleanly");
-    }
-    Ok(())
-}
-
-#[test]
-fn signed_zero_scores_and_peak_match_reference_bitwise() -> Result<()> {
-    // Exercise -0.0 dot products and peak transitions across single-query and multi-query tiles.
-    for n_q in [1usize, 4, 8, 9] {
-        let d = 8usize;
-        let n_kv = 17usize;
-        let q = Tensor::zeros([1, 1, n_q, d]);
-        let mut kv = vec![0.0f32; n_kv * d];
-        kv[0] = -0.0;
-        kv[d] = 0.0;
-        kv[8 * d] = -0.0;
-        let k = Tensor::from_vec(kv, [1, 1, n_kv, d])?;
-        let v = Tensor::arange(1.0, (n_kv * d + 1) as f32, 1.0)?.reshape([1, 1, n_kv, d])?;
-        for scale in [1.0f32, -1.0f32] {
-            let reference = Tensor::flash_attn_with(&q, &k, &v, scale, false, 0, false)?;
-            let _guard = no_grad();
-            for allow_avx2 in [false, true] {
-                let p =
-                    FlashAttnParams { scale, causal: false, past_len: 0, out_bnhd: false, save_lse: false };
-                let got = forward_impl([&q, &k, &v], p, allow_avx2)?.unwrap();
-                assert_tensor_same(&got, &reference, "signed_zero");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn saved_lse_grad_mode_and_oversized_guards_use_reference() -> Result<()> {
-    let q = Tensor::zeros([1, 1, 16, 16]);
-    // Grad enabled returns None (reference path).
-    assert!(forward([&q; 3], params(false))?.is_none());
-
-    let _guard = no_grad();
-    // save_lse returns None.
-    assert!(forward([&q; 3], FlashAttnParams { save_lse: true, ..params(false) })?.is_none());
-    // past_len >= n_kv disables causal masking cleanly even near usize::MAX.
-    let huge_past = FlashAttnParams { causal: true, past_len: usize::MAX - 2, ..params(false) };
-    let got_huge = forward([&q; 3], huge_past)?.expect("past_len >= n_kv fast path");
-    assert_tensor_same(&got_huge, &forward([&q; 3], params(false))?.unwrap(), "huge_past");
-    // Zero dims return None.
-    for z in [Tensor::zeros([0, 1, 8, 8]), Tensor::zeros([1, 0, 8, 8]), Tensor::zeros([1, 1, 8, 0])] {
-        assert!(forward([&z; 3], params(false))?.is_none());
-    }
-    // Depth above MAX_DEPTH returns None.
-    let deep = Tensor::zeros([1, 1, 4, MAX_DEPTH + 1]);
-    assert!(forward([&deep; 3], params(false))?.is_none());
-    // Keys above MAX_KEYS return None.
-    let many_k = Tensor::zeros([1, 1, MAX_KEYS + 1, 4]);
-    let one_q = Tensor::zeros([1, 1, 1, 4]);
-    assert!(forward([&one_q, &many_k, &many_k], params(false))?.is_none());
-    Ok(())
-}
-
-#[test]
-fn poisoned_uninit_buffers_never_leak_into_outputs() -> Result<()> {
+fn uninitialised_buffers_never_leak() -> Result<()> {
     let mut rng = Rng::seed(991133);
-    // Cover m=1 (d==64 & general d), m=4, m=3, m=8, odd d, multi-tile P@V with d % 8 != 0,
-    // deep d > 128, causal diagonal, and both layouts.
-    let cases = [
-        (1usize, 2usize, 1usize, 19usize, 64usize, true, 12usize),
-        (1, 2, 1, 17, 13, false, 0),
-        (1, 2, 4, 15, 20, true, 2),
-        (1, 2, 11, 19, 13, true, 3),
-        (1, 2, 16, 16, 64, false, 0),
-        (1, 2, 12, 145, 12, false, 0),
-        (1, 2, 12, 45, 140, true, 32),
-        (1, 1, 1, 5120, 8, false, 0),
-    ];
-    let refs: Vec<_> = cases
-        .iter()
-        .map(|&(b, h, n_q, n_kv, d, causal, past_len)| -> Result<_> {
-            let scale = (d as f64).powf(-0.5) as f32;
-            let q = Tensor::randn([b, h, n_q, d], 0., 0.8, &mut rng);
-            let k = Tensor::randn([b, h, n_kv, d], 0., 0.8, &mut rng);
-            let v = Tensor::randn([b, h, n_kv, d], 0., 0.8, &mut rng);
-            let r_bhnd = Tensor::flash_attn_with(&q, &k, &v, scale, causal, past_len, false)?;
-            let r_bnhd = Tensor::flash_attn_with(&q, &k, &v, scale, causal, past_len, true)?;
-            Ok((q, k, v, scale, causal, past_len, r_bhnd, r_bnhd))
-        })
-        .collect::<Result<_>>()?;
-
-    with_poison_uninit(|| -> Result<()> {
-        let _ng = no_grad();
-        for (q, k, v, scale, causal, past_len, r_bhnd, r_bnhd) in &refs {
-            for (out_bnhd, want) in [(false, r_bhnd), (true, r_bnhd)] {
-                let p = FlashAttnParams {
-                    scale: *scale,
-                    causal: *causal,
-                    past_len: *past_len,
-                    out_bnhd,
-                    save_lse: false,
-                };
-                for allow_avx2 in [false, true] {
-                    let got = forward_impl([q, k, v], p, allow_avx2)?.expect("fast path");
-                    assert_tensor_same(&got, want, "poison_uninit");
-                }
-            }
+    for &case in CASES.iter().filter(|case| case.2 * case.3 < 4000) {
+        let x = inputs(case, &mut rng);
+        for (bnhd, simd) in [(false, false), (true, false), (false, has_simd()), (true, has_simd())] {
+            let run = || forward_impl(x.each_ref(), params(0.3, case.5, bnhd), simd);
+            let (want, (y, lse)) = (run()?, with_poison_uninit(run)?);
+            assert_tensor_bits_eq(&y, &want.0, "poisoned");
+            assert_tensor_bits_eq(&lse.unwrap(), &want.1.unwrap(), "poisoned lse");
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// A write between two tasks must not show up in half of the output.
+#[test]
+fn concurrent_writers_never_mix_two_versions_of_an_input() -> Result<()> {
+    let dims = [1, 4, 64, 32];
+    let [a, b] = [1, 2].map(|seed| Tensor::from_vec(hash_data(4 * 64 * 32, seed), dims).unwrap());
+    let [q, k] = [3, 1].map(|seed| Tensor::from_vec(hash_data(4 * 64 * 32, seed), dims).unwrap());
+    let run = |k: &Tensor| forward([&q, k, &q], params(0.4, None, true)).map(|(y, _)| tensor_bits(&y));
+    let want = [run(&a)?, run(&b)?];
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| -> Result<()> {
+        s.spawn(|| {
+            for source in [&b, &a].into_iter().cycle() {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                k.update_f32(|k| source.with_f32_slice(|x| k.copy_from_slice(x)).unwrap()).unwrap();
+                std::thread::yield_now();
+            }
+        });
+        let result = with_threads(4, || {
+            (0..60).try_for_each(|_| run(&k).map(|got| assert!(want.contains(&got), "torn read")))
+        });
+        done.store(true, Ordering::Relaxed);
+        result
     })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn exponential_is_within_one_ulp_and_exact_at_the_ends() {
+    use std::arch::x86_64::*;
+    if !has_simd() {
+        return;
+    }
+    let exp8 = |x: [f32; 8]| {
+        let mut y = [0.0; 8];
+        // SAFETY: AVX2+FMA detected, and both arrays hold eight floats.
+        unsafe { _mm256_storeu_ps(y.as_mut_ptr(), avx2::exp8(_mm256_loadu_ps(x.as_ptr()))) };
+        y
+    };
+    let steps = 200_000;
+    for start in (0..steps).step_by(8) {
+        let x: [f32; 8] = std::array::from_fn(|i| -105.0 * ((start + i) as f32 / steps as f32));
+        for (x, y) in x.into_iter().zip(exp8(x)) {
+            let exact = f64::from(x).exp();
+            let ulp = f64::from((exact as f32).next_up()) - f64::from(exact as f32);
+            assert!((f64::from(y) - exact).abs() <= ulp, "e^{x}: {y} vs {exact}");
+        }
+    }
+    let ends = [0.0, -0.0, f32::NEG_INFINITY, f32::MIN, -1e-40, -104.0, f32::NAN, -200.0];
+    assert_same_slice(&exp8(ends), &[1.0, 1.0, 0.0, 0.0, 1.0, 0.0, f32::NAN, 0.0], "ends");
 }

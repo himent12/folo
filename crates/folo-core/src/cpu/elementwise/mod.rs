@@ -36,9 +36,9 @@ pub(crate) use inplace_simd::{InplaceOp, add_slices_inplace, binary_inplace, mul
 #[cfg(target_arch = "x86_64")]
 pub(crate) use avx512_ops::{gelu16, has_avx512f, silu16};
 pub use simd::SILU_MAX_REL_ERR;
-pub(crate) use simd::{exp_scalar, silu_bias_inplace, silu_epilogue_scalar};
+pub(crate) use simd::{exp_scalar, silu_bias_inplace, silu_bwd_slice, silu_epilogue_scalar, silu_slice};
 #[cfg(target_arch = "x86_64")]
-pub(crate) use simd::{exp8, silu_op8, silu8, silu8_x2};
+pub(crate) use simd::{exp8, silu_deriv8, silu_op8, silu8, silu8_x2};
 pub(crate) use simd_log_tanh::ln_scalar;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use simd_log_tanh::{gelu8, ln8};
