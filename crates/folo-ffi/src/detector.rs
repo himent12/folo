@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
 use crate::error::{FfiError, FfiResult, check_non_empty_path, lock_unpoisoned, read_model_file, to_json};
+use crate::ingest::FramePool;
 use crate::options::{LoadOptions, MAX_MATRIX_NMS_CANDIDATES, PredictOptions, ProfileOptions};
 use crate::types::{
     FoloBatchPrediction, FoloDetector, FoloPrediction, HandleTable, StagedPrediction, alloc_batch_prediction,
@@ -62,6 +63,8 @@ impl Drop for HeadRestoreGuard<'_> {
 /// Thread-safe handle payload stored in the global detector table.
 pub(crate) struct DetectorHandle {
     inner: Mutex<DetectorInner>,
+    /// Outside `inner`, so a second caller can copy its frames while the first one predicts.
+    pub(crate) frames: FramePool,
 }
 
 pub(crate) static DETECTORS: HandleTable<DetectorHandle, FoloDetector> = HandleTable::new("detector");
@@ -108,6 +111,7 @@ pub(crate) fn load_detector(path: &Path, opts: &LoadOptions) -> FfiResult<Detect
             default_head,
             precision_fallback: target.precision_fallback,
         }),
+        frames: FramePool::default(),
     })
 }
 

@@ -44,6 +44,15 @@ flags.
   using non-reused monotonic tokens. Null, forged, cross-type, or already-freed handles return
   `FOLO_ERR_INVALID_HANDLE` instead of dereferencing invalid memory, and `folo_detector_free()` /
   `folo_tracker_free()` are safe on `NULL` and double-free.
+- **Caller pixels are only borrowed for the call**: `folo_detector_predict_rgb`, `_rgba`, `_image` and `_batch_rgb`
+  check every view first, then copy it to packed RGB, large ones on several threads. All `data_len` bytes, row padding
+  included, must be initialized, and no thread may write to them until the call returns. After that you may reuse or
+  free the source.
+- **Detectors keep idle frame buffers**: after a call, a detector keeps its packed RGB copies for the next one, so a
+  video loop does not allocate a large buffer per frame. This applies to frames of 256 KiB to 64 MiB of packed RGB
+  (`width * height * 3`, so 640x480 but not 320x240). Smaller and larger frames are allocated and freed on each call.
+  The idle buffers of one detector total at most 64 MiB. Calls in progress hold their own frames on top of that.
+  `folo_detector_free()` releases the idle buffers.
 - **Heap result ownership**:
   - Free `out_json` strings with `folo_string_free()`, predictions with `folo_prediction_free()`, batch predictions
     with `folo_batch_prediction_free()`, and track lists with `folo_track_list_free()`.

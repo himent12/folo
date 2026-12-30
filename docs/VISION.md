@@ -160,7 +160,8 @@ Post-training CPU int8 quantisation of the backbone and neck for both FOLO v1 (`
 `exec/mod.rs`) and FOLO v2 (`folo2-*`, `walk/v2.rs`, `exec/v2.rs`; the head stays `f32`, MODEL.md §9.6).
 A shared zero-allocation graph walk (`walk/`) drives calibration, sensitivity analysis, execution, and reference:
 - **Calibration & sensitivity (`calib.rs`, `sensitivity.rs`):** `Calibrator` runs two `f32` passes over sample images
-  (min/max, then 2048-bin per-tensor and 256-bin per-channel histograms) and `Calibrator::finish` returns a `VERSION_V2`
+  (min/max, then 2048-bin per-tensor and 256-bin per-channel histograms, counted channel by channel on the CPU pool
+  in `calib/stats.rs` with the same result on any thread count) and `Calibrator::finish` returns a `VERSION_V2`
   `Calibration` with per-channel `channel_ranges` and `u8_stem: true` (`f32_convs` empty, `weights: None`). `calibrate`
   attaches the 64-bit FNV-1a weight fingerprint; `calibrate_sample` wires sensitivity-aware selective `f32` via
   `Calibration::with_sensitivity_f32` (`SensitivityPolicy::default()`), ranking eligible convs by folded-weight SQNR
