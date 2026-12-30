@@ -29,8 +29,6 @@ const MIN_SECRET_CHARS: usize = 8;
 const STREAM_CHUNK: usize = 64 * 1024;
 /// Most memory set aside for a body before its bytes arrive.
 const MAX_RESERVE: u64 = 64 * 1024 * 1024;
-/// Idle connections kept open to a server: as many as `folo mcp --server` has requests in flight for one tool call.
-const IDLE_CONNECTIONS: usize = 8;
 
 /// The code of an [`Error`] that never reached the server (refused, timed out, TLS failure, a cut connection).
 pub const UNREACHABLE: &str = "server_unreachable";
@@ -310,21 +308,19 @@ impl Client {
         if let Some(ca) = ca {
             tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&ca.certs));
         }
-        // Never follow redirects: FOLO endpoints do not redirect, and following one could hit an unexpected host.
-        let builder = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .max_idle_connections_per_host(IDLE_CONNECTIONS)
-            .timeout_connect(Some(connect))
-            .timeout_global(Some(request))
-            .tls_config(tls.build());
-        Client {
-            base: base.trim_end_matches('/').to_string(),
-            token: None,
-            agent: builder.build().into(),
-            deadline: None,
-        }
+        let agent = agent_config(Some(connect), Some(request), tls.build()).build().into();
+        Client { base: base.trim_end_matches('/').to_string(), token: None, agent, deadline: None }
+    }
+
+    /// This client with a connection pool of its own, which keeps `idle` connections open between requests instead of
+    /// 3: for callers that send as many at the same time. The pool hands out the connection that was idle longest, so
+    /// large uploads one after another are faster through a small one, where each soon has a warm connection.
+    pub fn with_idle_connections(&self, idle: usize) -> Client {
+        let (now, timeouts) = (self.agent.config(), self.agent.config().timeouts());
+        let agent = agent_config(timeouts.connect, timeouts.global, now.tls_config().clone())
+            .max_idle_connections_per_host(idle)
+            .build();
+        Client { agent: agent.into(), ..self.clone() }
     }
 
     /// Sends `token` as `Authorization: Bearer` (an empty token sends none).
@@ -727,6 +723,21 @@ impl Client {
 
 fn header_str(headers: &HeaderMap, name: http::header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn agent_config(
+    connect: Option<Duration>,
+    request: Option<Duration>,
+    tls: ureq::tls::TlsConfig,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    // Never follow redirects: FOLO endpoints do not redirect, and following one could hit an unexpected host.
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .timeout_connect(connect)
+        .timeout_global(request)
+        .tls_config(tls)
 }
 
 fn is_content_encoded(headers: &HeaderMap) -> bool {

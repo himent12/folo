@@ -307,12 +307,20 @@ fn a_declared_length_reserves_no_more_than_the_limit() {
 
 #[test]
 fn connections_of_parallel_requests_are_reused() {
+    const PARALLEL: usize = 8;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     // Short, so that a request the server never answers fails the test instead of stopping it.
-    let client = Client::with_timeouts(&base, Duration::from_secs(5), Duration::from_secs(20));
+    let client = Client::with_timeouts(&base, Duration::from_secs(5), Duration::from_secs(20)).token("t");
+    let client = client.with_idle_connections(PARALLEL);
+    let (now, timeouts) = (client.agent.config(), client.agent.config().timeouts());
+    assert_eq!(
+        (now.max_redirects(), now.http_status_as_error(), timeouts.connect, timeouts.global, &*client.base),
+        (0, false, Some(Duration::from_secs(5)), Some(Duration::from_secs(20)), &*base)
+    );
+    assert_eq!(client.token.as_deref(), Some("t"));
     let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (count, together) = (accepted.clone(), Arc::new(std::sync::Barrier::new(IDLE_CONNECTIONS)));
+    let (count, together) = (accepted.clone(), Arc::new(std::sync::Barrier::new(PARALLEL)));
     // The server lives until the test process ends: its connections stay open in the client's pool.
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -330,12 +338,12 @@ fn connections_of_parallel_requests_are_reused() {
     });
     for _ in 0..3 {
         std::thread::scope(|s| {
-            for _ in 0..IDLE_CONNECTIONS {
+            for _ in 0..PARALLEL {
                 s.spawn(|| client.get::<serde_json::Value>("/runs").unwrap());
             }
         });
     }
-    assert_eq!(accepted.load(Ordering::SeqCst), IDLE_CONNECTIONS);
+    assert_eq!(accepted.load(Ordering::SeqCst), PARALLEL);
 }
 
 #[test]
