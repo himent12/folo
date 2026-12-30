@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use folo_core::backend::{Conv2dParams, backend};
-use folo_core::{DType, Result, Shape, Tensor};
+use folo_core::{DType, Error, Result, Shape, Tensor};
 
 /// Stride 1, no padding: every `1×1` convolution here.
 pub(in crate::model::v2) const CONV1X1: Conv2dParams =
@@ -18,8 +18,8 @@ pub(in crate::model::v2) const CONV1X1: Conv2dParams =
 type Arrived<const N: usize> = Arc<Mutex<HashMap<ThreadId, [Option<Tensor>; N]>>>;
 
 /// Records `outputs` as the results of one operation on `inputs`. `backward` receives the gradient of each
-/// output that contributed (`None` for the others) and returns one gradient per input. `saved` lists the tensors
-/// `backward` reads that callers could modify in place.
+/// output that contributed (`None` for the others), dense and in that output's dtype, and returns one gradient per
+/// input. `saved` lists the tensors `backward` reads that callers could modify in place.
 pub(in crate::model::v2) fn multi_output<const N: usize>(
     name: &'static str,
     inputs: &[&Tensor],
@@ -46,10 +46,16 @@ pub(in crate::model::v2) fn multi_output<const N: usize>(
     }
     let mut out = outputs;
     for (i, y) in out.iter_mut().enumerate() {
-        let cells = arrived.clone();
+        let (cells, dt) = (arrived.clone(), y.dtype());
         *y = Tensor::custom_op_no_saved(name, &[&hub], y.detach(), move |g| {
-            lock(&cells).entry(std::thread::current().id()).or_insert([const { None }; N])[i] =
-                Some(g.contiguous()?);
+            // Only a root gradient can differ in dtype. The backend's convolution gradients take the bytes they
+            // are given, so convert it here.
+            let g = match g.dtype() {
+                got if got == dt => g.contiguous()?,
+                DType::F32 | DType::F16 => g.to_dtype(dt)?.contiguous()?,
+                dtype => return Err(Error::UnsupportedDType { op: name, dtype }),
+            };
+            lock(&cells).entry(std::thread::current().id()).or_insert([const { None }; N])[i] = Some(g);
             Ok(vec![Some(Tensor::full([1], (1u32 << i) as f32))])
         })?;
     }

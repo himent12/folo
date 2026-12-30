@@ -1,9 +1,12 @@
 //! FOLO v2 `LoopedFdrHead` and `LazyAlignHead` on the GPU at the real `folo2-l` + DINOv2 head geometry
 //! (P3 80x80, P4 40x40, P5 20x20, `c_box = 64`, `c_cls = 128`, `reg_max = 16`, 80 classes, 2 FDR loops with
 //! class context, edge sampling and the IoU head). Reports F16-AMP training (forward + backward) and fused
-//! inference time, dispatches and VRAM, and the same for training the neck that feeds the head. Run with `cargo bench -p folo-vision --bench fdr_head`
-//! (`FOLO_BENCH_PART=fdr,head,infer,neck`, `FOLO_BENCH_BATCH=24`, `FOLO_BENCH_ITERS=20`; `FOLO_GPU_PROFILE=1`
-//! adds GPU time per kernel).
+//! inference time, dispatches and VRAM, and the same for training the neck that feeds the head. Run with
+//! `cargo bench -p folo-vision --bench fdr_head` (`FOLO_BENCH_PART=fdr,head,infer,neck`, `FOLO_BENCH_BATCH=24`,
+//! `FOLO_BENCH_ITERS=20`; `FOLO_GPU_PROFILE=1` adds GPU time per kernel).
+//!
+//! Steps repeat with unchanged weights and no optimizer, so the timings leave out what a training step adds after
+//! each weight update: rebuilding the fused step's concatenated and packed weights, a few small dispatches.
 
 mod common;
 

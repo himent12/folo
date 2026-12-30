@@ -342,6 +342,9 @@ impl LoopedFdrHead {
                             grads[i_edge_proj] = Some(d_rest.narrow(1, SUMMARY, edge_ch)?.contiguous()?);
                         }
                     }
+                    if !need[i_feat] && !need_edges {
+                        return Ok(grads);
+                    }
                     let (w_feat, w_rest) = tape.w.split(c)?;
                     if need[i_feat] {
                         grads[i_feat] = Some(conv_input_grad(&dz, &w_feat, &feat, &CONV1X1)?);
@@ -551,7 +554,7 @@ mod tests {
     /// The CPU has no fused step, so it checks values and every gradient independently.
     #[test]
     fn fused_step_matches_separate_ops_on_the_cpu() {
-        let Some((dev, ctx)) = private_gpu_context(65) else { return };
+        let Some((dev, ctx)) = private_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 7 {
             return;
         }
@@ -577,7 +580,7 @@ mod tests {
     /// must not start at a lower scale than with the separate ops. At the scale both accept, gradients are right.
     #[test]
     fn grad_scaler_backs_off_no_further_than_with_separate_ops() {
-        let Some((dev, ctx)) = private_gpu_context(70) else { return };
+        let Some((dev, ctx)) = private_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 7 || !ctx.caps().shader_f16 {
             return;
         }
@@ -612,6 +615,31 @@ mod tests {
         }
     }
 
+    /// A root gradient may be wider than the output it seeds. Its values count, not its bytes.
+    #[test]
+    fn an_f32_root_gradient_equals_the_same_f16_one() {
+        let Some((dev, ctx)) = private_gpu_context() else { return };
+        if ctx.caps().max_storage_buffers < 7 || !ctx.caps().shader_f16 {
+            return;
+        }
+        let fdr = head(dev, true, true);
+        let [fb, fc, bx, cx, ix] =
+            values(1.0).map(|t| t.to_device(dev).unwrap().to_dtype(DType::F16).unwrap().detach());
+        let (b, c, i, _) =
+            with_autocast(true, || fdr.refine_loop(&fb, Some(&fc), bx, Some(cx), Some(ix), false).unwrap());
+        for (name, y) in [("box", b), ("class", c.unwrap()), ("IoU", i.unwrap())] {
+            assert_eq!(y.dtype(), DType::F16);
+            let seeded = |dt: DType| {
+                let ones = Tensor::ones(y.shape().clone()).to_device(dev).unwrap().to_dtype(dt).unwrap();
+                y.backward_with(&ones).unwrap()
+            };
+            let (wide, narrow) = (seeded(DType::F32), seeded(DType::F16));
+            for (p_name, p) in fdr.named_parameters() {
+                assert_eq!(wide.get(&p).map(f32v), narrow.get(&p).map(f32v), "{name} output: d_{p_name}");
+            }
+        }
+    }
+
     #[test]
     fn fused_step_runs_without_shader_f16() {
         let opts = GpuOptions { enable_f16: false, tensor_cores: false, ..GpuOptions::from_env() };
@@ -625,11 +653,12 @@ mod tests {
         let got = pass(dev, false, 1.0, m, &vals);
         check(&got, &pass(Device::Cpu, false, 1.0, m, &vals), 1.0, (2e-5, 1e-4), "no shader-f16");
         assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+        ctx.release_memory().unwrap();
     }
 
     #[test]
     fn fused_step_passes_finite_differences() {
-        let Some((dev, ctx)) = private_gpu_context(66) else { return };
+        let Some((dev, ctx)) = private_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 7 {
             return;
         }
@@ -665,7 +694,7 @@ mod tests {
 
     #[test]
     fn frozen_parts_cost_nothing_and_in_place_writes_are_caught() {
-        let Some((dev, ctx)) = private_gpu_context(63) else { return };
+        let Some((dev, ctx)) = private_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 7 {
             return;
         }
@@ -706,7 +735,7 @@ mod tests {
     /// Without gradients the fused hidden map serves native F16 and F32, and follows every weight update.
     #[test]
     fn fused_inference_tracks_weights_in_every_dtype() {
-        let Some((dev, ctx)) = private_gpu_context(67) else { return };
+        let Some((dev, ctx)) = private_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 7 {
             return;
         }
@@ -748,7 +777,7 @@ mod tests {
     /// A recorded forward replays with the fused weights it read, and records again after an update.
     #[test]
     fn forward_plans_replay_the_fused_step() {
-        let Some((dev, ctx)) = private_gpu_context(64) else { return };
+        let Some((dev, ctx)) = private_gpu_context() else { return };
         if ctx.caps().max_storage_buffers < 7 {
             return;
         }
