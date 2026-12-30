@@ -866,12 +866,16 @@ for timings and numerical drift on trained models.
 ### BatchNorm statistics
 folo-nn's train-mode BatchNorm on the CPU (`crates/folo-nn/src/layers/batchnorm/`, [NN.md](NN.md)) is built on
 these kernels:
-- It takes its statistics in one read of x, in `f64` and in blocks of 256 floats per plane: the 8-lane plane sums of
-  the old two-pass code (so the mean is bit for bit its mean), and each block's sum of squared deviations from its own
-  mean, merged per plane and per channel with Chan's formula (no cancellation).
+- It takes its statistics in `f64`, in one read of each plane: the 8-lane sum that fixes the mean's bits, and `Σx²`
+  (each square is exact in `f64`), so `m2 = Σx² − (Σx)²/n`. That difference is used only where its rounding error is
+  below 2⁻³⁰ of it (`|mean| / σ` under about 25 for large planes, 180 for small ones). Every other plane, constant and
+  non-finite ones included, takes a second read of squared deviations from the mean of each 256-value block. Blocks
+  and planes merge with Chan's formula (no cancellation).
 - It applies SiLU / ReLU in its own passes (forward and backward), bit for bit BatchNorm then `Tensor::silu` / `relu`
   (`cpu::silu` / `cpu::silu_backward` are the shared formulas).
-- Its per-plane loops run as AVX2 when the CPU has it (the same loops compiled under `target_feature`, bit for bit).
+- Its per-plane loops (`batchnorm/cpu/`) are written with AVX2 + FMA intrinsics where the CPU has both, and as
+  portable loops elsewhere, bit for bit the same. A closure passed to a `#[target_feature]` function is not reliably
+  inlined into it and then runs as SSE2 or scalar code, so the vector loops are such functions themselves.
 
 ### int8 convs
 `cpu::q8` holds the kernels of int8 inference (docs/MODEL.md §9.6 has the arithmetic; folo-vision's

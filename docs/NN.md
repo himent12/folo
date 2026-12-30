@@ -36,7 +36,7 @@ are normative, this one is the map.
 | layer | notes |
 |---|---|
 | `Conv2d` | groups, stride, padding, dilation, optional bias. Init per MODEL.md §2.9: weight then bias, `U(±1/sqrt(fan_in))` |
-| `BatchNorm2d` | `eps = 1e-3`, `momentum = 0.03`. Train: batch mean and biased variance, running update with the unbiased variance under `no_grad`; `N·H·W < 2` is an error. Eval: running statistics. On the CPU, train mode is one fused kernel (`f64` statistics in `256`-float L1 blocks, hand-written L1-blocked backward in `256`-float tiles — `bwd_act_and_sum` + `bwd_write_dx` — fused per channel when a channel's planes fit in `32_768` floats, recorded as one node that keeps the input but not the output), about 5× faster than composite ops. On the GPU, train mode is folo-gpu's fused BatchNorm kernels (Welford statistics, the running update inside the kernel, subgroup-reduced finalization, analytic backward) recorded as one `batch_norm2d_act` custom op; `forward_act(x, act)` fuses the following SiLU / ReLU in as well. That node does not keep the output either. Other devices compose tensor ops |
+| `BatchNorm2d` | `eps = 1e-3`, `momentum = 0.03`. Train: batch mean and biased variance, running update with the unbiased variance under `no_grad`; `N·H·W < 2` is an error. Eval: running statistics. On the CPU, train mode is one fused kernel (`batchnorm/cpu/`: `f64` statistics, activation fused in, hand-written backward, AVX2 + FMA with bit-identical portable loops), recorded as one node that keeps the input but not the output. Channels are its parallel tasks, so both passes over a channel find its planes in cache; images also split when a channel has `32_768` values or more and there are fewer than 8 channels per thread, and below `16_384` values it stays on the calling thread. No result depends on the thread count. On the GPU, train mode is folo-gpu's fused BatchNorm kernels (Welford statistics, the running update inside the kernel, subgroup-reduced finalization, analytic backward) recorded as one `batch_norm2d_act` custom op; `forward_act(x, act)` fuses the following SiLU / ReLU in as well. That node does not keep the output either. Other devices compose tensor ops |
 | `ConvBnAct` | MODEL.md's `Conv` (§2.1): bias-free conv, BN, activation. `fuse_()` folds the BN into the conv; `new_fused` builds the fused structure for loading `folo.fused` files. Forward: fused → `Tensor::conv2d_act` (on the GPU one kernel with bias and activation in the epilogue when nothing is recorded); train → conv then `BatchNorm2d::forward_act`; eval on a non-CPU device (or on the CPU under `no_grad`) → the BN folded into the conv weights on the fly (small per-channel ops, still differentiable) then `conv2d_act`; eval on the CPU with recording → conv, BN, activation. `forward_cat(&[..])` is `forward(cat(.., 1))` that reads the parts in place when the conv runs fused (`Tensor::conv2d_act_cat`) |
 | `Linear`, `Activation` (Identity, SiLU, ReLU, LeakyReLU, Sigmoid, Tanh, Hardswish, GELU), `MaxPool2d`, `Upsample` (nearest), `PixelShuffle`, `PixelUnshuffle`, `Concat` (several inputs, so not a `Forward`), `Identity`, `Sequential`, `ModuleList` | |
 | `GroupNorm`, `LayerNorm`, `RmsNorm` | Normalisation over NCHW channel groups (`GroupNorm`, default `eps = 1e-5`) or the last dimension (`LayerNorm` `1e-5`, `RmsNorm` `1e-6`), with `.eps(f64)` and `.affine(bool)` builders; 1-D `weight` parameters land in `StandardGroups::bn` (no weight decay) |
@@ -142,7 +142,9 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   and `optim.*` tensors of FORMAT.md. `MuSgd::with_weights(groups, MuSgdWeights { muon, sgd })` sets MuSGD's step
   weights (MODEL.md §8.2; default 0.2 / 1.0), `MuSgd::with_ortho(groups, weights, ortho)` sets its
   orthogonalisation schedule (`MuonOrtho::Polar4` default, `Polar5`, `Polar3Cs9`, or legacy `Ns5`; `orthogonalize_with` /
-  `orthogonalize_many_with` expose the schedules directly), `MuSgd::with_ortho_and_geo(groups, weights, ortho, geo)`
+  `orthogonalize_many_with` expose the schedules directly; on the CPU every matrix runs at its own size, in parallel,
+  so its direction depends neither on the other weights nor on the thread count),
+  `MuSgd::with_ortho_and_geo(groups, weights, ortho, geo)`
   selects Conv-GeoMuon (`MuonGeoMode::Geo`: true 2-D flattened conv aspect scaling + exact zero-GEMM per-channel Polar
   LMO for depthwise convs; default `Legacy`), and `MuSgd::with_normuon(beta2)` / `with_norm_mode(MuonNormMode)`
   (`optim/normuon.rs`, `MuonNormMode::{None, NorMuon(NorMuonConfig)}`, defaults `beta2 = 0.95`, `eps = 1e-10`) enables
@@ -262,7 +264,27 @@ accumulation, clipping and EMA in a step loop.
 
 ## Benchmarks
 `cargo bench -p folo-nn --bench nn` reports BatchNorm train forward + backward (fused vs composite), the SGD, AdamW,
-MuSGD and EMA steps over a folo-n-sized parameter set, and `.folo` save / load (reference release numbers on an RTX
-4080 SUPER host: MuSGD `Polar4` 2.64M `10.15 ms`, EMA `0.11 ms`, BN fused + SiLU `8.68 / 3.54 / 0.75 ms`). The GPU
+MuSGD and EMA steps over a folo-n-sized parameter set, and `.folo` save / load. The GPU
 paths are measured on the real detector by `cargo bench -p folo-vision --bench gpu` (docs/BENCHMARKS.md, "FOLO on the
 GPU").
+
+`cargo bench -p folo-nn --bench norm_optim` times the CPU normalisation layers and optimizer steps at folo-n's shapes.
+It uses only public API, so a change can be compared by building it on both commits, copying the two executables and
+alternating them:
+
+```sh
+cargo bench -p folo-nn --bench norm_optim --no-run   # on each commit; copy the printed executable to base.exe / new.exe
+for i in 1 2 3 4 5; do RAYON_NUM_THREADS=1 ./base.exe; RAYON_NUM_THREADS=1 ./new.exe; done
+```
+
+Medians before → after the AVX2 + FMA BatchNorm kernels and the unpadded CPU MuSGD, on an i7-14700KF, pinned to one
+P-core (5 rounds) or eight (3 rounds) at High priority while other jobs used roughly half of the machine (so compare
+the ratios, not the absolute times):
+
+| case (forward / backward, ms) | 1 thread | 8 threads |
+|---|---|---|
+| BatchNorm + SiLU `[8, 16, 160, 160]` | 9.04 / 13.90 → 4.64 / 6.64 | 2.04 / 3.13 → 1.01 / 1.99 |
+| BatchNorm + SiLU `[8, 64, 80, 80]` | 8.94 / 13.47 → 4.60 / 5.69 | 1.83 / 3.24 → 0.99 / 1.51 |
+| BatchNorm + SiLU `[8, 64, 40, 40]` | 2.33 / 2.90 → 1.08 / 1.31 | 0.45 / 0.57 → 0.22 / 0.28 |
+| BatchNorm + SiLU `[8, 256, 10, 10]` | 0.61 / 0.83 → 0.38 / 0.47 | 0.15 / 0.19 → 0.11 / 0.13 |
+| MuSGD step, 2.6M parameters | 166 → 83 | 49.7 → 17.5 |

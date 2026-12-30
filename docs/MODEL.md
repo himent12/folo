@@ -1161,8 +1161,7 @@ checkpoint's `folo.optim` (FORMAT.md), so a resume continues with them; YOLO26's
 0.674 / 2.737 (the `muon_w`, `sgd_w`, `cls_w` of `yolo26n.pt`'s `train_args`), which fine-tuned BCCD worse here
 (docs/notes/hill/r2-learn.md). Same
 `lr0` / `momentum` / `warmup_bias_lr` handling as `sgd`. FOLO runs the orthogonalisation in `f32` (the
-reference: `bfloat16`); on the CPU matrices are batched by column count with zero-padded rows, which changes no value
-(including `‖A₀‖_F`). On a GPU the momentum and both parameter updates are folo-gpu's multi-tensor optimizer kernels,
+reference: `bfloat16`); on the CPU each matrix is orthogonalised at its own size, the largest first. On a GPU the momentum and both parameter updates are folo-gpu's multi-tensor optimizer kernels,
 and the rest of the Muon step fuses `decay` and `decay.cls` under Polar-FOLO (when they share `(μ, nesterov)` and
 folded scales stay finite; legacy `ns5` keeps per-group calls for per-group rounding and aliasing semantics) into one call for all
 matrices (`Tensor::muon_step_many_`, `kernels::muon`: the Nesterov mix, `2^-80` overflow-safe normalisation under Polar-FOLO / Polar3-CS9 and unscaled normalisation for legacy `ns5`, optional `muon_s4` or `muon_s8`, each

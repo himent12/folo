@@ -207,7 +207,7 @@ fn avx2_fallback_and_parallel_modes_are_bitwise_equal() {
 
     let p1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let p8 = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
-    for dims in [[2, 16, 19, 17], [1, 16, 17, 15]] {
+    for dims in [[2, 64, 19, 17], [4, 2, 96, 97]] {
         let (x, gamma, beta, w) = rand_case(dims, 29, 0.2, 1.4);
         for act in [ACT_NONE, ACT_SILU, ACT_RELU] {
             assert_eq!(

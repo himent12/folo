@@ -302,31 +302,12 @@ pub(crate) fn muon_dw_polar_fused_slice(
     }
 }
 
-/// In-place per-batch Frobenius normalization for CPU `orthogonalize_many_geo`.
-/// Returns `(norms, eps_scales)` (non-empty when `use_s4` is true).
-pub(crate) fn ortho_normalize_batch(
-    x: &mut [f32],
-    batch: usize,
-    stride: usize,
-    use_s4: bool,
-    ns_eps: f32,
-) -> (Vec<f32>, Vec<f32>) {
-    assert_eq!(x.len(), batch * stride);
-    let (mut norms, mut eps_ss) = if use_s4 {
-        (Vec::with_capacity(batch), Vec::with_capacity(batch))
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    for bi in 0..batch {
-        let slice = &mut x[bi * stride..(bi + 1) * stride];
-        let sc = if use_s4 && max_abs_f32_slice(slice) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
-        let eps_s = if use_s4 { sc * ns_eps } else { ns_eps };
-        let norm = sum_sq_f32_slice(slice, sc).sqrt() + eps_s;
-        scale_div_slice(slice, sc, norm);
-        if use_s4 {
-            norms.push(norm);
-            eps_ss.push(eps_s);
-        }
-    }
-    (norms, eps_ss)
+/// In-place Frobenius normalization of one CPU matrix for `ortho_cpu`: `(norm, eps)`, both in the units of the
+/// (possibly downscaled, when `use_s4`) matrix.
+pub(crate) fn ortho_normalize(x: &mut [f32], use_s4: bool, ns_eps: f32) -> (f32, f32) {
+    let sc = if use_s4 && max_abs_f32_slice(x) > BIG_THRESH { DOWN_SCALE } else { 1.0 };
+    let eps = sc * ns_eps;
+    let norm = sum_sq_f32_slice(x, sc).sqrt() + eps;
+    scale_div_slice(x, sc, norm);
+    (norm, eps)
 }

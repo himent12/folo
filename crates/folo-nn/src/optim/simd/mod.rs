@@ -17,7 +17,7 @@ pub(crate) use norm::{
 };
 pub(crate) use vec_ops::{
     BIG_THRESH, DOWN_SCALE, axpby_slice, muon_dw_polar_fused_slice, muon_dw_polar_step_slice,
-    muon_momentum_nesterov_slice, ortho_normalize_batch, sum_sq_f32_slice,
+    muon_momentum_nesterov_slice, ortho_normalize, sum_sq_f32_slice,
 };
 
 /// Packed `f32` coefficients for a single AdamW parameter update (shared by SIMD and cautious CPU paths).

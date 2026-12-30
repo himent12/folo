@@ -188,6 +188,39 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     mopt.step(&grads_map(&[(&pa, bb), (&pb, ba)])).unwrap();
 }
 
+/// On the CPU a weight's direction depends on that weight alone: not on the others in the list (which share its column
+/// count here, 16 times apart in rows), nor on the thread count.
+#[test]
+fn cpu_directions_do_not_depend_on_companions_or_threads() {
+    let mut rng = Rng::seed(41);
+    let shapes: [&[usize]; 9] = [
+        &[64, 64],
+        &[32, 64],
+        &[64, 4],
+        &[64, 1, 8, 8],
+        &[7, 64],
+        &[64, 16, 2, 2],
+        &[9, 1, 3, 3],
+        &[1, 64],
+        &[0, 64],
+    ];
+    let us: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, 0.0, 0.3, &mut rng)).collect();
+    let pools = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+    for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar5, MuonOrtho::Polar3Cs9] {
+        let alone: Vec<_> = us.iter().map(|u| bits(&orthogonalize_with(u, ortho).unwrap())).collect();
+        for pool in &pools {
+            let many = pool.install(|| orthogonalize_many_with(&us, ortho).unwrap());
+            for ((u, o), want) in us.iter().zip(&many).zip(&alone) {
+                assert_eq!(o.dims(), u.dims());
+                assert!(bits(o) == *want, "{ortho:?} {:?}", u.dims());
+                if u.numel() > 0 {
+                    close(&f32s(o), &scaled_ortho_ref(u, ortho), 5e-4);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn musgd_matches_reference_steps() {
     for (weights, ortho) in [
