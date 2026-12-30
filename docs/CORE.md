@@ -1233,7 +1233,7 @@ What holds for the results:
 
 - The bits depend on neither the thread count, the platform's `exp`, nor whether a graph is recorded.
 - A query's output does not depend on the others in its tile, so a KV-cache decode step equals the
-  same row of the full causal pass.
+  same row of the full causal pass. Only the bits of a NaN, which Rust does not specify, can differ.
 - Anything computed for a key behind a causal mask is discarded before it reaches a sum. A NaN or
   infinity in the future cannot leak.
 - The AVX2+FMA and the portable kernels (other CPUs and WebAssembly) round differently. They agree

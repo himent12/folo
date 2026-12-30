@@ -1,9 +1,9 @@
 //! AVX2+FMA kernels of the forward tile (see [`tile`](super::tile) for the order of every reduction).
 //!
-//! Scores use twelve keys by eight lanes, more independent chains than the FMA latency needs, and `P @ V` keeps as
-//! many output vectors in registers as fit. A lone query (KV-cache decode, or `N_q % 8 == 1`) has no lanes to
-//! share, so its kernels put eight keys in a vector instead. Both visit features and keys in the same order and
-//! give the same bits.
+//! Scores use twelve keys by eight lanes, so that one load of the queries serves twelve sums, more than the FMA
+//! latency needs. `P @ V` keeps as many output vectors in registers as fit. A lone query (KV-cache decode, or
+//! `N_q % 8 == 1`) has no lanes to share, so its kernels put eight keys in a vector instead. Both visit features
+//! and keys in the same order and give the same bits, except those of a NaN.
 
 use std::arch::x86_64::*;
 use std::ops::Range;
