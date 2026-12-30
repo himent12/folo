@@ -423,12 +423,13 @@ impl Tensor {
 
     /// This op input as its backward closure keeps it: a tensor to read under `no_grad`.
     ///
-    /// Shares the handle instead of making a detached one. The node an input came from is held by the op's
-    /// [`GraphEdge`] anyway. A leaf that requires grad is detached, so that the edge can still tell when the caller has
-    /// dropped it. Only for inputs: any other tensor would hold its graph from inside the closure.
+    /// Shares the handle of a result instead of making a detached one. The node it came from is held by the op's
+    /// [`GraphEdge`] anyway. A leaf is always detached: it may start to require grad later, and the edges of other ops
+    /// must be able to tell when the caller has dropped it. Only for inputs: any other tensor would hold its graph from
+    /// inside the closure.
     #[inline]
     pub(crate) fn captured(&self) -> Tensor {
-        if self.0.node.is_none() && self.requires_grad() { self.detach() } else { self.clone() }
+        if self.is_leaf() { self.detach() } else { self.clone() }
     }
 
     /// `self` cut from the graph, reusing the handle when nothing else holds it.

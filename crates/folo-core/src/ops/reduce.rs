@@ -155,7 +155,11 @@ impl Tensor {
         Ok(out.maybe_track_none(OP, &[self], || {
             let (in_shape, kept) = (self.shape().clone(), reduced_shape(self.dims(), &d, true));
             move |g| {
-                let g = g.to_dtype(DType::F32)?.mul_scalar(scale)?.to_dtype(dt)?;
+                let g = if dt == DType::F16 {
+                    g.to_dtype(DType::F32)?.mul_scalar(scale)?.to_dtype(dt)?
+                } else {
+                    g.mul_scalar(scale)?
+                };
                 Ok(grads![Some(g.spread(&kept, &in_shape)?)])
             }
         }))

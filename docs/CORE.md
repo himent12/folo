@@ -1353,8 +1353,9 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
   handle, where the next value of that type finds it. An allocation that a weak handle can still reach is never reused.
   A list grows to the number of values that were alive at once and stops at 4,096, about 3 MB per thread for the three
   types. Backward closures of up to 128 bytes live in their node (`src/closure.rs`) and need no allocation either.
-- A backward closure keeps an input it reads with `Tensor::captured()`, which shares the input's handle. Everything
-  else a closure keeps (its own output, a cast copy) must be `detach()`ed, or it holds its graph from inside.
+- A backward closure keeps an input it reads with `Tensor::captured()`, which shares the handle of another op's result
+  and detaches a leaf. Everything else a closure keeps (its own output, a cast copy) must be `detach()`ed, or it holds
+  its graph from inside.
 - `mean` records one node, not a sum, a scale and two casts. Its value and gradient run the same kernels in the same
   order as before, so the bits are those of the composite.
 - A thread-local `no_grad()` guard disables recording (`enable_grad()` / `with_grad()` temporarily re-enable it).

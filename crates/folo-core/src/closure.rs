@@ -1,5 +1,6 @@
 //! [`BackwardFn`]: the backward closure of a graph node, stored in the node itself.
 
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, align_of, size_of};
 
@@ -17,13 +18,18 @@ type Buffer = MaybeUninit<[u64; WORDS]>;
 /// Every recorded op makes one. The nodes that hold them reuse their allocations ([`crate::shared`]), so an inline
 /// closure costs no call to the allocator.
 pub(crate) struct BackwardFn {
-    /// A closure of the type that `call` and `drop` were made for.
-    data: Buffer,
+    /// A closure of the type that `call` and `drop` were made for. It may own an atomic or a lock, which change through
+    /// `&self`.
+    data: UnsafeCell<Buffer>,
     call: unsafe fn(*const Buffer, &Tensor) -> Result<InputGrads>,
     drop: unsafe fn(*mut Buffer),
-    /// The closure is `Send + Sync` and drops like one, whatever the fields above say.
+    /// Drops like the closure, whatever the fields above say.
     _closure: PhantomData<Box<Signature>>,
 }
+
+// SAFETY: a shared `BackwardFn` gives threads no more than a shared reference to the closure in it (`call`), and
+// `new` only takes closures that are `Sync`.
+unsafe impl Sync for BackwardFn {}
 
 impl BackwardFn {
     #[inline]
@@ -36,8 +42,11 @@ impl BackwardFn {
             unsafe { Self::inline(f) }
         } else {
             let f: Box<Signature> = Box::new(f);
-            const { assert!(size_of::<Box<Signature>>() <= size_of::<Buffer>()) };
-            // SAFETY: a box is two words.
+            const {
+                assert!(size_of::<Box<Signature>>() <= size_of::<Buffer>());
+                assert!(align_of::<Box<Signature>>() <= align_of::<Buffer>());
+            }
+            // SAFETY: just checked.
             unsafe { Self::inline(f) }
         }
     }
@@ -67,20 +76,20 @@ impl BackwardFn {
         let mut data = Buffer::uninit();
         // SAFETY: `F` fits the buffer, the caller promises.
         unsafe { data.as_mut_ptr().cast::<F>().write(f) };
-        Self { data, call: call::<F>, drop: drop::<F>, _closure: PhantomData }
+        Self { data: UnsafeCell::new(data), call: call::<F>, drop: drop::<F>, _closure: PhantomData }
     }
 
     #[inline]
     pub(crate) fn call(&self, g: &Tensor) -> Result<InputGrads> {
         // SAFETY: `data` holds the closure `call` was made for until `self` is dropped.
-        unsafe { (self.call)(&self.data, g) }
+        unsafe { (self.call)(self.data.get(), g) }
     }
 }
 
 impl Drop for BackwardFn {
     fn drop(&mut self) {
         // SAFETY: `data` holds the closure `drop` was made for, and nothing uses it afterwards.
-        unsafe { (self.drop)(&mut self.data) }
+        unsafe { (self.drop)(self.data.get_mut()) }
     }
 }
 
@@ -88,7 +97,8 @@ impl Drop for BackwardFn {
 mod tests {
     use super::*;
     use smallvec::smallvec;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// Closures of every size around the limit run, survive moves, and drop what they captured exactly once.
     #[test]
@@ -119,6 +129,23 @@ mod tests {
         check::<{ WORDS - 1 }>();
         check::<WORDS>();
         check::<{ 4 * WORDS }>();
+    }
+
+    /// A closure may own state that changes through `&self`, also while several threads run it.
+    #[test]
+    fn closures_may_own_interior_mutability() {
+        let (calls, last) = (AtomicUsize::new(0), Mutex::new(0.0));
+        let f = BackwardFn::new(move |g| {
+            *last.lock().unwrap() += 1.0;
+            let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(smallvec![Some(g.mul_scalar(n as f32)?)])
+        });
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| f.call(&Tensor::scalar(1.0)).unwrap());
+            }
+        });
+        assert_eq!(f.call(&Tensor::scalar(1.0)).unwrap()[0].as_ref().unwrap().item::<f32>().unwrap(), 3.0);
     }
 
     #[test]

@@ -171,6 +171,35 @@ fn mean_is_one_node_with_the_bits_of_a_scaled_sum() -> Result<()> {
     Ok(())
 }
 
+/// `mean` takes and refuses the same seed dtypes as the scaled sum it stands for.
+#[test]
+fn mean_takes_the_seeds_a_scaled_sum_takes() -> Result<()> {
+    let dev = Device::Gpu(73);
+    register_backend(dev, TrackingBackend::new(dev, true).0)?;
+    let (mut taken, mut refused) = (0, 0);
+    for (dtype, device) in [(DType::F32, Device::Cpu), (DType::F32, dev), (DType::F16, dev)] {
+        let x = Tensor::randn([3, 4], 0.0, 1.0, &mut Rng::seed(6)).to_device(device)?.to_dtype(dtype)?;
+        let x = x.requires_grad_();
+        let mean = x.mean(1, false)?;
+        let sum = x.reduce_sum_as(1, false, DType::F32)?.mul_scalar(0.25)?.to_dtype(dtype)?;
+        for seed in [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64] {
+            let name = format!("{dtype} on {device}, seed {seed}");
+            let seed = Tensor::ones([3]).to_dtype(seed)?.to_device(device)?;
+            match (mean.backward_with(&seed), sum.backward_with(&seed)) {
+                (Ok(a), Ok(b)) => {
+                    let f32s = |g: &Grads| g.get(&x).expect("gradient").to_dtype(DType::F32);
+                    assert_bit_exact(&name, &f32s(&a)?, &f32s(&b)?)?;
+                    taken += 1;
+                }
+                (Err(_), Err(_)) => refused += 1,
+                (a, b) => panic!("{name}: mean {:?}, sum {:?}", a.err(), b.err()),
+            }
+        }
+    }
+    assert!(taken >= 3 && refused >= 8, "{taken} taken, {refused} refused");
+    Ok(())
+}
+
 /// A closure that saves a leaf must not keep the leaf's own handle: a leaf switched off and then dropped gets its
 /// gradient after all (see `EdgeTarget::Leaf`), one that is still there does not.
 #[test]
@@ -196,6 +225,25 @@ fn a_saved_leaf_is_seen_to_be_dropped() -> Result<()> {
     Ok(())
 }
 
+/// The same for a leaf that did not require grad yet when an earlier op saved it.
+#[test]
+fn a_leaf_saved_before_it_required_grad_is_seen_to_be_dropped() -> Result<()> {
+    let mut rng = Rng::seed(4);
+    let w = Tensor::randn([3, 3], 0.0, 1.0, &mut rng).requires_grad_();
+    let x = Tensor::randn([3, 3], 0.0, 1.0, &mut rng);
+    let early = w.mul(&x)?;
+    x.set_requires_grad(true);
+    let (id, loss) = (x.id(), x.square()?.sum_all()?);
+    x.set_requires_grad(false);
+    assert!(loss.backward()?.is_empty(), "switched off");
+    drop(x);
+    for g in [loss.backward()?, loss.backward_consuming()?] {
+        assert!(g.iter().any(|(i, _)| i == id), "dropped");
+    }
+    assert_eq!(early.sum_all()?.backward()?.len(), 1);
+    Ok(())
+}
+
 /// Nodes and tensors made on one thread are walked, dropped and reused on others, also while a thread shuts down.
 #[test]
 fn graphs_cross_threads() -> Result<()> {
@@ -205,7 +253,7 @@ fn graphs_cross_threads() -> Result<()> {
     }
     let mut rng = Rng::seed(21);
     let xs = leaves(&mut rng);
-    let seeds: Vec<u64> = (0..6).collect();
+    let seeds: Vec<u64> = (0..if cfg!(miri) { 2 } else { 6 }).collect();
     let want: Vec<Grads> = seeds
         .iter()
         .map(|&s| random_graph(&mut Rng::seed(s), &xs, 20)?.0.backward())

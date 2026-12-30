@@ -3,6 +3,9 @@
 //! A training step makes and drops thousands of tensors, storage cells and graph nodes, each a few hundred bytes. The
 //! last handle to drop empties the allocation and puts it on a free list of its own thread, where the next
 //! [`Shared::new`] finds it, still in cache, without a call to the allocator.
+//!
+//! Lists are per thread and never shrink. If one thread makes the values and another always drops them, the allocations
+//! gather on the second one, up to [`MAX_FREE`] per type, and the first one goes to the allocator as without a list.
 
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
@@ -141,10 +144,10 @@ impl<T: Recycle> Shared<T> {
         Arc::ptr_eq(&a.0, &b.0)
     }
 
-    /// Identity of the allocation: distinct from that of every other live value of this type.
+    /// Address of the value: distinct from that of every other live value of this type.
     #[inline]
     pub(crate) fn as_ptr(this: &Self) -> *const T {
-        Arc::as_ptr(&this.0).cast()
+        std::ptr::from_ref(&**this)
     }
 
     #[inline]
@@ -185,7 +188,8 @@ impl<T: Recycle> Drop for Shared<T> {
         let mut arc = unsafe { ManuallyDrop::take(&mut self.0) };
         match Self::unique_slot(&mut arc) {
             Some(slot) => {
-                // Runs before the free list is borrowed: dropping a value may drop and make others.
+                // Runs before the free list is borrowed: dropping a value may drop and make others. If that panics,
+                // the assignment still empties the slot, so `arc` does not drop the value again.
                 *slot = None;
                 Self::keep(arc);
             }
@@ -329,6 +333,22 @@ mod tests {
             },
         );
         assert!(DROPS.iter().all(|d| d.load(Ordering::Relaxed) == ROUNDS));
+    }
+
+    #[test]
+    fn a_drop_that_panics_runs_once() {
+        struct Bomb(#[expect(dead_code, reason = "a second drop would free it again")] Box<u8>);
+        recycle!(Bomb);
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+                panic!("bomb");
+            }
+        }
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let bomb = Shared::new(Bomb(Box::new(1)));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(bomb))).is_err());
+        assert_eq!((DROPS.load(Ordering::Relaxed), free::<Bomb>()), (1, 0));
     }
 
     #[test]
