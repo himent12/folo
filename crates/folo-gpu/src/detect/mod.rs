@@ -288,15 +288,8 @@ fn check(
     reg_max: usize,
     tal: &TalSettings,
 ) -> Result<DetectDesc> {
-    for t in [box_raw, cls_raw] {
-        if t.dtype() != DType::F32 {
-            return Err(Error::DTypeMismatch {
-                op: "folo_gpu::detect",
-                expected: DType::F32,
-                got: t.dtype(),
-            });
-        }
-    }
+    let (box_dtype, cls_dtype) =
+        (float_kdt(box_raw.dtype(), "folo_gpu::detect")?, float_kdt(cls_raw.dtype(), "folo_gpu::detect")?);
     if box_raw.device() != cls_raw.device() {
         return Err(Error::DeviceMismatch {
             op: "folo_gpu::detect",
@@ -372,6 +365,8 @@ fn check(
         tal_nwd_weight: tal.nwd_weight,
         stal_min_px: tal.stal_min_px,
         has_gt_weights: gts.iter().any(|g| g.weights.is_some()),
+        box_dtype,
+        cls_dtype,
         ..DetectDesc::base(b, a, nc)
     })
 }
@@ -430,6 +425,66 @@ fn ignore_regions(d: &DetectDesc, gts: &[ImageGt<'_>]) -> Result<Vec<u32>> {
     Ok(packed)
 }
 
+/// Static-cache namespace of [`device_targets`].
+const TARGETS_NS: u8 = 4;
+/// Target batches kept per context. The heads of one step share a batch, so older ones are never read again.
+const TARGETS_CAP: usize = 2;
+
+/// One batch's assigner inputs on the device, read-only once written.
+struct DeviceTargets {
+    meta: Tensor,
+    regions: Option<GpuBuffer>,
+}
+
+/// The packed anchors, targets, and ignore regions of a batch. Every upload flushes the open command batch, so the
+/// heads of one training step share one upload, found by comparing the packed words themselves.
+fn device_targets(
+    bufs: &Buffers,
+    d: &DetectDesc,
+    anchors: &AnchorTable<'_>,
+    gts: &[ImageGt<'_>],
+) -> Result<Arc<DeviceTargets>> {
+    let ctx = &bufs.ctx;
+    let tail = gt_tail_words(d, gts);
+    let regions =
+        if gts.iter().any(|g| !g.ignore_boxes.is_empty()) { ignore_regions(d, gts)? } else { vec![] };
+    let ordinal = match bufs.device {
+        Device::Cpu => 0,
+        Device::Gpu(id) => id as u64 + 1,
+    };
+    let mut key = Vec::with_capacity(6 + 2 * d.a + (tail.len() + regions.len()).div_ceil(2) + 1);
+    key.extend([
+        ordinal,
+        d.a as u64,
+        d.b as u64,
+        d.g as u64,
+        u64::from(d.has_gt_weights),
+        regions.len() as u64,
+    ]);
+    let pair = |lo: u32, hi: u32| u64::from(lo) | u64::from(hi) << 32;
+    for (p, s) in anchors.points.iter().zip(anchors.strides) {
+        key.extend([pair(p[0].to_bits(), p[1].to_bits()), u64::from(s.to_bits())]);
+    }
+    for words in [&tail, &regions] {
+        key.extend(words.chunks(2).map(|w| pair(w[0], w.get(1).copied().unwrap_or(0))));
+    }
+    // A captured plan would replay these targets, so reusing them must taint it exactly as uploading them does.
+    ctx.record_taint("an upload");
+    ctx.cached_static_value(TARGETS_NS, &key, TARGETS_CAP, || {
+        let anchor_buf = ctx.cached_anchors(anchors.points, anchors.strides).map_err(gpu)?;
+        let anchor_bytes = (d.gt_box_offset() * 4) as u64;
+        let meta = ctx.alloc((d.meta_words() * 4).max(4) as u64).map_err(gpu)?;
+        ctx.write(&meta, anchor_bytes, bytemuck::cast_slice(&tail)).map_err(gpu)?;
+        // Group queue writes before the anchor copy. Uploading after the copy would flush it separately.
+        let regions = (!regions.is_empty())
+            .then(|| ctx.upload(bytemuck::cast_slice(&regions)).map_err(gpu))
+            .transpose()?;
+        ctx.copy(&anchor_buf, 0, meta.raw(), 0, anchor_bytes);
+        let meta = tensor_from_buffer(bufs.device, DType::U32, [d.meta_words()], meta)?;
+        Ok(DeviceTargets { meta, regions })
+    })
+}
+
 fn assign_impl(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -444,30 +499,15 @@ fn assign_impl(
     let ctx = context_for(device).ok_or_else(|| err(format!("{device} is not a folo-gpu device")))?;
     let bufs = Buffers { ctx, device };
     let ((bt, box_buf), (ct, cls_buf)) = (dense(box_raw)?, dense(cls_raw)?);
-    let anchor_bytes = (d.gt_box_offset() * 4) as u64;
-    let total_words = d.meta_words();
-    let anchor_buf = bufs.ctx.cached_anchors(anchors.points, anchors.strides).map_err(gpu)?;
-    let gt_tail = gt_tail_words(&d, gts);
-    let meta_buf = bufs.ctx.alloc((total_words * 4).max(4) as u64).map_err(gpu)?;
-    if !gt_tail.is_empty() {
-        bufs.ctx.write(&meta_buf, anchor_bytes, bytemuck::cast_slice(&gt_tail)).map_err(gpu)?;
-    }
-    // Group queue writes before the anchor copy. Uploading after the copy would flush it separately.
-    let regions = if gts.iter().any(|g| !g.ignore_boxes.is_empty()) {
-        let packed = ignore_regions(&d, gts)?;
-        Some(bufs.ctx.upload(bytemuck::cast_slice(&packed)).map_err(gpu)?)
-    } else {
-        None
-    };
-    bufs.ctx.copy(&anchor_buf, 0, meta_buf.raw(), 0, anchor_bytes);
-    let meta_raw = meta_buf.raw().clone();
-    let meta = tensor_from_buffer(device, DType::U32, [total_words], meta_buf)?;
+    let targets = device_targets(&bufs, &d, anchors, gts)?;
+    let meta = targets.meta.clone();
+    let meta_raw = saved_buf(&meta, "target table is not dense")?;
     let (_pd, pd) = bufs.alloc(DType::F32, &[d.b, d.a, 4], false)?;
     let (picks, pick) = bufs.alloc(DType::U32, &[d.b, d.g, d.k, 3], false)?;
     let (_own, own) = bufs.alloc(DType::U32, &[2, d.b, d.a], true)?;
     let (slots, slot) = bufs.alloc(DType::U32, &[d.b, d.g, d.k, 2], false)?;
-    let (dense_t, dense_b) = bufs.alloc(DType::U32, &[2, d.b, d.a], regions.is_none())?;
-    if let Some(regions) = regions {
+    let (dense_t, dense_b) = bufs.alloc(DType::U32, &[2, d.b, d.a], targets.regions.is_none())?;
+    if let Some(regions) = &targets.regions {
         k::init_ignore(&bufs.ctx, &d, &meta_raw, regions.raw(), &dense_b).map_err(gpu)?;
     }
     let (misc, misc_b) = bufs.alloc(DType::U32, &[4], true)?;
@@ -495,7 +535,12 @@ fn assign_impl(
     Ok((bufs, Assignment { desc: d, picks, slots, dense: dense_t, meta, misc }, (bt, box_buf), (ct, cls_buf)))
 }
 
-/// Runs the task-aligned assigner on raw head outputs (`box_raw`, `cls_raw`) on a folo-gpu device.
+/// `t` in a dtype the device's kernels load: unchanged, or widened to `F32` where `F16` needs `shader-f16`.
+fn head_input(t: &Tensor, detach: bool) -> Result<Tensor> {
+    prep_f16_in(t, context_for(t.device()).is_some_and(|c| !c.caps().shader_f16), detach)
+}
+
+/// Runs the task-aligned assigner on raw head outputs (`box_raw`, `cls_raw`, each `F32` or `F16`) on a folo-gpu device.
 pub fn assign(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -504,7 +549,8 @@ pub fn assign(
     reg_max: usize,
     tal: &TalSettings,
 ) -> Result<Assignment> {
-    Ok(assign_impl(box_raw, cls_raw, anchors, gts, reg_max, tal)?.1)
+    let (box_raw, cls_raw) = (head_input(box_raw, true)?, head_input(cls_raw, true)?);
+    Ok(assign_impl(&box_raw, &cls_raw, anchors, gts, reg_max, tal)?.1)
 }
 
 struct Saved {
@@ -526,7 +572,7 @@ impl Saved {
         let (_g, gbuf) = prep_upstream_grad(g, self.device, "folo_gpu::detect")?;
         let buf = |t: &Tensor| saved_buf(t, "saved tensor is not dense");
         let bufs = Buffers { ctx: self.ctx.clone(), device: self.device };
-        let (dbox, dbox_b) = bufs.alloc(DType::F32, &[d.b, 4 * d.reg_max, d.a], true)?;
+        let (dbox, dbox_b) = bufs.alloc(self.box_raw.dtype(), &[d.b, 4 * d.reg_max, d.a], true)?;
         let stats_b = buf(&self.stats)?;
         k::box_terms(
             &self.ctx,
@@ -541,7 +587,7 @@ impl Saved {
             &gbuf,
         )
         .map_err(gpu)?;
-        let (dcls, dcls_b) = bufs.alloc(DType::F32, &[d.b, d.nc, d.a], false)?;
+        let (dcls, dcls_b) = bufs.alloc(self.cls_raw.dtype(), &[d.b, d.nc, d.a], false)?;
         k::bce_backward(&self.ctx, d, &buf(&self.cls_raw)?, &buf(&self.dense)?, &stats_b, &gbuf, &dcls_b)
             .map_err(gpu)?;
         Ok(vec![Some(dbox), Some(dcls), None, None, None, None])
@@ -549,6 +595,9 @@ impl Saved {
 }
 
 /// Runs the fused detection loss on a folo-gpu device (`assign` + cls/box/DFL forward + custom backward).
+///
+/// `box_raw` and `cls_raw` are each `F32` or `F16`. The loss is computed in `F32` either way, and each gradient is
+/// rounded to its input's dtype as `Tensor::to_dtype` rounds, so an `F16` head needs no `F32` copy.
 pub fn detection_loss(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -587,6 +636,7 @@ pub fn detection_loss_with_assignment(
             s.mal_gamma, s.cls_loss
         )));
     }
+    let (box_raw, cls_raw) = (&head_input(box_raw, false)?, &head_input(cls_raw, false)?);
     let (bufs, asg, (box_t, box_buf), (cls_t, cls_buf)) =
         assign_impl(box_raw, cls_raw, anchors, gts, s.reg_max, &s.tal)?;
     let (cls_kind, cls_p0, cls_p1) = match s.cls_loss {

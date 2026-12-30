@@ -114,10 +114,12 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && !spec.is_f16()
                 && !spec.is_subgroups()
         }
+        "tal_decode" => u32_in("R", 2, MAX_REG_MAX as u32) && opt_bools(&["VEC4"]) && f16_match(&["BOX_F16"]),
         "tal_topk" => {
             (1..=MAX_TOPK).contains(&u("K", 0))
                 && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))
                 && opt_bools(&["HAS_STAL"])
+                && f16_match(&["CLS_F16"])
         }
         "tal_targets" => {
             (1..=MAX_TOPK).contains(&u("K", 0))
@@ -131,7 +133,14 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && opt_u32_in("MODE", 0, 1)
                 && opt_u32_in("BOX_KIND", 0, 2)
                 && opt_bools(&["HAS_NWD", "HAS_OT", "HAS_CRPS", "SAFE_SPLIT"])
+                && f16_match(&["BOX_F16"])
                 && !(spec.get_bool("HAS_OT") && u("R", 0) <= 2)
+        }
+        "det_bce_fwd" | "det_bce_bwd" => {
+            opt_u32_in("KIND", 0, 2)
+                && opt_bools(&["FOCAL", "VEC4"])
+                && f16_match(&["CLS_F16"])
+                && (name == "det_bce_fwd" || !spec.is_subgroups())
         }
         "det_dfl_stats" => {
             u32_in("R", 1, MAX_REG_MAX as u32)

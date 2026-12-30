@@ -3,11 +3,11 @@
 //!
 //! [`assign_batch`]: super::assign_batch
 
-use folo_core::{Result, Tensor};
+use folo_core::{DType, Result, Tensor};
 
 use super::{
     BatchAssignment, BoxLossKind, ClsLossKind, ImageTargets, LossConfig, LossItems, LossOutput,
-    TrainingAssignment, check_inputs, check_targets, nan_loss,
+    TrainingAssignment, check_head, check_inputs, check_targets, device_loss_supported, nan_loss,
 };
 use crate::assign::{is_pseudo_ignore, pseudo_gt_weight};
 use crate::boxes::Xyxy;
@@ -136,7 +136,24 @@ pub(super) fn detection_loss_device_with_assignment(
     ))
 }
 
-/// Encodes the GPU detection loss kernels without reading `stats` back to the host.
+/// Head outputs in the dtype their detection loss reads. The folo-gpu kernels load `F16` logits and round each
+/// gradient once, exactly as casting to `F32` and back does, so the casts and `F32` copies are skipped. Two cases
+/// still cast: the host terms, and tensors with another gradient consumer (`shared`), whose gradients must be
+/// summed in `F32` before they are rounded.
+pub(crate) fn loss_head_inputs(
+    box_raw: &Tensor,
+    cls_raw: &Tensor,
+    cfg: &LossConfig,
+    shared: bool,
+) -> Result<(Tensor, Tensor)> {
+    if !shared && device_loss_supported(box_raw, cfg) {
+        return Ok((box_raw.clone(), cls_raw.clone()));
+    }
+    Ok((box_raw.to_dtype(DType::F32)?, cls_raw.to_dtype(DType::F32)?))
+}
+
+/// Encodes the GPU detection loss kernels without reading `stats` back to the host. `box_raw` and `cls_raw` may be
+/// `F32` or `F16`.
 pub(crate) fn encode_detection_loss_device(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -144,7 +161,7 @@ pub(crate) fn encode_detection_loss_device(
     targets: &[ImageTargets],
     cfg: &LossConfig,
 ) -> Result<(folo_gpu::detect::DeviceLoss, folo_gpu::detect::Assignment)> {
-    let (b, nc, _) = check_inputs(box_raw, cls_raw, anchors, cfg)?;
+    let (b, nc, _) = check_head(box_raw, cls_raw, anchors, cfg)?;
     check_targets(targets, b, nc)?;
     with_device_targets(anchors, targets, cfg.pseudo_weight_gamma, cfg.pseudo_ignore_below, |anchors, gts| {
         folo_gpu::detect::detection_loss_with_assignment(

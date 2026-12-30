@@ -626,8 +626,8 @@ both branches and are trained with dual assignment; `head = "o2m"` files (every 
   values in this branch, so such a run resumes bit-exactly.)
   Weights after `e` completed epochs: `w_m = max(1 − e / max(E − 1, 1), 0) · (0.8 − 0.1) + 0.1`, `w_o = 1 − w_m`
   (starting at `w_m = 0.8`, ending at 0.1). The reported loss items (§7.4) are the same weighted sums of the two
-  branches' items. With `amp` (§8.8) both branches run under autocast and both losses in f32 on f32 copies of their
-  outputs, like the o2m loss (`tests/gpu/train_amp.rs` trains a dual head under amp against the f32 run).
+  branches' items. With `amp` (§8.8) both branches run under autocast and both losses in f32, read from their
+  f16 outputs like the o2m loss (`tests/gpu/train_amp.rs` trains a dual head under amp against the f32 run).
 - Inference uses o2o only, with no NMS, and computes only that branch: take the `k = min(max_det, A)` anchors with
   the highest max-class score (ties: smaller anchor), then the top `k` (anchor, class) pairs among them (ties: the
   anchor's rank, then the class), then apply `conf` (validation: `conf = 0.001`, §9.3). Single-label prediction
@@ -1442,7 +1442,9 @@ Opt-in (`amp = true`, `folo train --amp`; default `false`), as `torch.autocast` 
 - **Forward** under folo-core's `autocast`: every conv and matrix product runs in f16 on the GPU's tensor cores
   (f16 operands, f32 accumulation) with f16 copies of the weights, so activations are f16; softmax runs in f32.
   BatchNorm takes the f16 activations with f32 γ, β and running statistics; its batch statistics and every sum are
-  f32 (§2.1 unchanged otherwise). The head outputs are cast to f32 and the loss (§7, assigner included) is f32.
+  f32 (§2.1 unchanged otherwise). The loss (§7, assigner included) is f32: folo-gpu's kernels load
+  the f16 head outputs directly and round each output's gradient to f16 once, the same bits as a cast to f32 and back.
+  A host loss, or outputs that distillation (§8.9) also differentiates, still use f32 copies.
 - **Backward** of `L · S`, where `S` is the loss scale (a power of two): the input gradients of the convs are f16
   (tensor cores), their weight gradients are written straight to f32, so the **master weights, the optimizer state
   (§8.2), the gradient accumulation (§8.3) and the EMA (§8.5) stay f32**.

@@ -10,8 +10,8 @@
 //! [`crate::model::FoloModel`], [`crate::model::v2::FoloV2Model`], [`folo_nn::ModelEma`], exported weights,
 //! ONNX, and LUT1, so inference has **zero** extra parameters, FLOPs, or latency.
 
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor};
 use folo_nn::io::ModelConfig;
 use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Error, Forward, Module, Result, init};
 
@@ -208,13 +208,7 @@ pub(super) fn encode_aux_device_loss(
     loss_cfg: &LossConfig,
 ) -> crate::error::Result<Option<folo_gpu::detect::DeviceLoss>> {
     let Some((ab, ac)) = aux_out else { return Ok(None) };
-    let (dev, _asg) = encode_detection_loss_device(
-        &ab.to_dtype(DType::F32)?,
-        &ac.to_dtype(DType::F32)?,
-        anchors,
-        targets,
-        loss_cfg,
-    )?;
+    let (dev, _asg) = encode_detection_loss_device(&ab, &ac, anchors, targets, loss_cfg)?;
     Ok(Some(dev))
 }
 
@@ -230,6 +224,7 @@ mod tests {
     use crate::boxes::Xyxy;
     use crate::loss::{LossConfig, detection_loss};
     use crate::model::v2::FoloV2Model;
+    use folo_core::DType;
     use folo_nn::io::Namespace;
 
     fn tiny_targets() -> Vec<ImageTargets> {

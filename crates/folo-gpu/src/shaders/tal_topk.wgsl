@@ -1,8 +1,8 @@
 // Task-aligned assigner, steps 1-3 (docs/MODEL.md §7.3): one WG per (gt g, image b).
-// Spec: K, WG, ALPHA_SQRT, BETA_INT (0 = pow), HAS_STAL (optional bool).
+// Spec: K, WG, ALPHA_SQRT, BETA_INT (0 = pow), HAS_STAL (optional bool), CLS_F16 (optional bool, logit type `TC`).
 // Params: 0=A, 1=NC, 2=G, 3=gt off, 4=label off, 5=count off, 6=eps, 7=min box, 8=alpha, 9=beta, 10=nwd_w [, 11=stal_min_px, 12=stal_min_k].
 @group(0) @binding(1) var<storage, read> PD: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> CLS: array<f32>;
+@group(0) @binding(2) var<storage, read> CLS: array<TC>;
 @group(0) @binding(3) var<storage, read> META: array<u32>;
 @group(0) @binding(4) var<storage, read_write> PICK: array<u32>;
 
@@ -103,9 +103,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 var u = anchor_u(gt, PD[b * na + a], nwd_w, lam);
 // @if HAS_STAL
                 if (stal_c > 0.0) { u = max(u, nwd_box(gt, PD[b * na + a], stal_c)); }
-                let m = eval_m_bits(1.0 / (1.0 + fexp(-CLS[cls_row + a])), u);
+                let m = eval_m_bits(1.0 / (1.0 + fexp(-LC(CLS[cls_row + a]))), u);
 // @else
-                let m = pow_alpha(1.0 / (1.0 + fexp(-CLS[cls_row + a]))) * pow_beta(u);
+                let m = pow_alpha(1.0 / (1.0 + fexp(-LC(CLS[cls_row + a])))) * pow_beta(u);
 // @endif
                 var pos = len;
                 if (len < K) { len = len + 1u; } else if (m > LM[seg + K - 1u]) { pos = K - 1u; } else { continue; }
@@ -136,7 +136,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 let s = bitcast<f32>(META[3u * a + 2u]); let px = bitcast<f32>(META[3u * a]) * s; let py = bitcast<f32>(META[3u * a + 1u]) * s;
                 if (min(min(px - cb.x, py - cb.y), min(cb.z - px, cb.w - py)) > eps) { continue; }
                 let pd_a = PD[b * na + a]; let u = max(anchor_u(gt, pd_a, nwd_w, lam), nwd_box(gt, pd_a, stal_c));
-                let m = eval_m_bits(1.0 / (1.0 + fexp(-CLS[cls_row + a])), u); var pos = len0;
+                let m = eval_m_bits(1.0 / (1.0 + fexp(-LC(CLS[cls_row + a]))), u); var pos = len0;
                 if (len0 < K) { len0 = len0 + 1u; } else if (m > LM[K - 1u] || (m == LM[K - 1u] && a < LA[K - 1u])) { pos = K - 1u; } else { continue; }
                 while (pos > 0u && (m > LM[pos - 1u] || (m == LM[pos - 1u] && a < LA[pos - 1u]))) {
                     LM[pos] = LM[pos - 1u]; LA[pos] = LA[pos - 1u]; LU[pos] = LU[pos - 1u]; pos = pos - 1u;

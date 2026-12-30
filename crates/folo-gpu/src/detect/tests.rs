@@ -456,3 +456,171 @@ fn detect_stal_rescues_sub_stride_boxes_supports_aux_losses_and_validates() {
     }
     assert!(crate::GpuContext::shared().unwrap().kernels_without_registry().is_empty());
 }
+
+/// Bits of a tensor widened to `F32`, so equal vectors mean bit-equal values.
+fn bits(t: &Tensor) -> Vec<u32> {
+    t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect()
+}
+
+/// `(stats, d box_raw, d cls_raw)` of one loss at upstream gradient 1024 (a `GradScaler` factor).
+fn loss_and_grads(
+    (bx, cx): (&Tensor, &Tensor),
+    (anchors, gts): (&AnchorTable<'_>, &[ImageGt<'_>]),
+    cfg: &LossSettings,
+    cast: bool,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let (b_leaf, c_leaf) = (bx.detach().requires_grad_(), cx.detach().requires_grad_());
+    let input = |t: &Tensor| if cast { t.to_dtype(DType::F32).unwrap() } else { t.clone() };
+    let loss = detection_loss(&input(&b_leaf), &input(&c_leaf), anchors, gts, cfg).unwrap();
+    let grads = loss.total.mul_scalar(1024.0).unwrap().backward().unwrap();
+    let (gb, gc) = (grads.get(&b_leaf).unwrap(), grads.get(&c_leaf).unwrap());
+    assert_eq!((gb.dtype(), gc.dtype()), (bx.dtype(), cx.dtype()));
+    (bits(&loss.stats), bits(gb), bits(gc))
+}
+
+/// Every classification kernel variant, spread over the box, DFL, and assigner modes.
+fn loss_modes(reg_max: usize) -> Vec<LossSettings> {
+    let base = default_settings(reg_max);
+    let stal = TalSettings { stal_min_px: 32.0, eps_free: true, ..base.tal };
+    let (vfl, qfl) = (ClsLossKind::Vfl, ClsLossKind::Qfl);
+    vec![
+        base,
+        LossSettings { mal_gamma: 1.5, dfl_ot_weight: 0.25, tal: stal, ..base },
+        LossSettings { cls_loss: vfl, box_loss: BoxLossKind::Rpiou, ..base },
+        LossSettings { cls_loss: vfl, vfl_gamma: 0.0, dfl_crps_weight: 0.5, ..base },
+        LossSettings { cls_loss: qfl, box_loss: BoxLossKind::Saeiou, nwd_weight: 0.5, ..base },
+        LossSettings { cls_loss: qfl, qfl_beta: 2.5, rpiou_kappa: 1e7, box_loss: BoxLossKind::Rpiou, ..base },
+        LossSettings {
+            cls_loss: qfl,
+            qfl_beta: 0.0,
+            tal: TalSettings { topk2: Some(1), ..base.tal },
+            ..base
+        },
+    ]
+}
+
+/// F16 heads against F32 casts made before the loss, in every loss mode, with `tag` naming the device.
+fn check_f16_heads(dev: Device, tag: &str) {
+    let f = small_fixture(dev, 8);
+    let gts = f.gts();
+    // 16 anchors take four per thread; the first 15 take the scalar kernels.
+    for a in [16usize, 15] {
+        let anchors = AnchorTable { points: &f.pts[..a], strides: &f.strides[..a] };
+        let head = |t: &Tensor, dt| t.narrow(2, 0, a).unwrap().contiguous().unwrap().to_dtype(dt).unwrap();
+        for (i, cfg) in loss_modes(8).iter().enumerate() {
+            for (box_dt, cls_dt) in [(DType::F16, DType::F16), (DType::F32, DType::F16)] {
+                let (bx, cx) = (head(&f.bx, box_dt), head(&f.cx, cls_dt));
+                let native = loss_and_grads((&bx, &cx), (&anchors, &gts), cfg, false);
+                let cast = loss_and_grads((&bx, &cx), (&anchors, &gts), cfg, true);
+                assert!(native == cast, "{tag}: A={a}, mode {i}, {box_dt:?}/{cls_dt:?}");
+                assert!(native.1.iter().chain(&native.2).any(|&v| v << 1 != 0), "{tag}: zero gradient");
+            }
+        }
+    }
+}
+
+#[test]
+fn detect_f16_heads_match_an_f32_cast_bit_for_bit() {
+    let dev = dev!();
+    if folo_core::backend::computes_f16(dev) {
+        check_f16_heads(dev, "native f16");
+    }
+}
+
+#[test]
+fn detect_f16_heads_without_shader_f16_match_an_f32_cast() {
+    let Some((ctx, dev)) = crate::tests::alloc_private_no_f16_dev() else { return };
+    check_f16_heads(dev, "without shader-f16");
+    crate::tests::assert_registered(&ctx);
+}
+
+#[test]
+fn detect_lanes_match_scalar_kernels_bit_for_bit() {
+    let dev = dev!();
+    let f = small_fixture(dev, 8);
+    let gts = f.gts();
+    // A far anchor changes no assignment and turns A = 16 into 17, which only the scalar kernels take.
+    let (mut pts, mut strides) = (f.pts.clone(), f.strides.clone());
+    pts.push([500.5, 500.5]);
+    strides.push(8.0);
+    let odd = AnchorTable { points: &pts, strides: &strides };
+    let widen = |t: &Tensor| Tensor::cat(&[t.clone(), t.narrow(2, 0, 1).unwrap()], 2).unwrap();
+    let (bx, cx) = (widen(&f.bx), widen(&f.cx));
+    let first16 = |v: &[u32]| -> Vec<u32> { v.chunks(17).flat_map(|row| row[..16].to_vec()).collect() };
+    for (i, cfg) in loss_modes(8).iter().enumerate() {
+        let four = loss_and_grads((&f.bx, &f.cx), (&f.anchors(), &gts), cfg, false);
+        let one = loss_and_grads((&bx, &cx), (&odd, &gts), cfg, false);
+        assert_eq!((&four.1, &four.2), (&first16(&one.1), &first16(&one.2)), "mode {i}");
+    }
+}
+
+#[test]
+fn detect_non_finite_logits_reach_the_flag_in_every_variant() {
+    let dev = dev!();
+    let f = small_fixture(dev, 8);
+    let gts = f.gts();
+    for a in [16usize, 13] {
+        let anchors = AnchorTable { points: &f.pts[..a], strides: &f.strides[..a] };
+        let head = |t: &Tensor| t.narrow(2, 0, a).unwrap().contiguous().unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for in_box in [true, false] {
+                let poison = |t: &Tensor, on: bool| {
+                    let mut v = t.to_vec::<f32>().unwrap();
+                    if on {
+                        *v.last_mut().unwrap() = bad;
+                    }
+                    Tensor::from_vec(v, t.dims()).unwrap().to_device(dev).unwrap()
+                };
+                let (bx, cx) = (poison(&head(&f.bx), in_box), poison(&head(&f.cx), !in_box));
+                for cfg in loss_modes(8) {
+                    let st = detection_loss(&bx, &cx, &anchors, &gts, &cfg).unwrap().stats;
+                    let st = st.to_vec::<f32>().unwrap();
+                    assert!(st[6] == 1.0 && st[0].is_nan(), "A={a} {bad} in_box={in_box}: {st:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn detect_heads_of_one_step_share_a_target_upload() {
+    let Some((ctx, dev)) = crate::tests::alloc_private_dev() else { return };
+    let f = small_fixture(dev, 8);
+    let cfg = default_settings(8);
+    let ignore = [[0.0f32, 0.0, 16.0, 32.0]];
+    let run = |boxes: &[[f32; 4]], ignore: &[[f32; 4]], weights: Option<&[f32]>| {
+        let labels = vec![1u32; boxes.len()];
+        let ignore_labels = vec![0u32; ignore.len()];
+        let gt =
+            ImageGt { boxes, labels: &labels, weights, ignore_boxes: ignore, ignore_labels: &ignore_labels };
+        let before = ctx.work_stats().submissions;
+        let (loss, asg) = detection_loss_with_assignment(&f.bx, &f.cx, &f.anchors(), &[gt], &cfg).unwrap();
+        let uploads = ctx.work_stats().submissions - before;
+        ctx.flush();
+        (uploads, bits(&loss.stats), asg.meta.to_vec::<u32>().unwrap())
+    };
+    // Leave work in the open batch, so an upload has something to flush.
+    let run = |boxes: &[[f32; 4]], ignore: &[[f32; 4]], weights| {
+        let _open = f.bx.add_scalar(1.0).unwrap();
+        run(boxes, ignore, weights)
+    };
+    let first = run(&f.gt_boxes, &[], None);
+    assert!(first.0 > 0, "new targets are uploaded");
+    assert_eq!(run(&f.gt_boxes, &[], None), (0, first.1.clone(), first.2.clone()));
+    // Any difference in boxes, ignore regions, or weights is a different batch.
+    let moved = run(&[[4.0, 4.0, 28.0, 27.0]], &[], None);
+    assert!(moved.0 > 0 && moved.2 != first.2);
+    assert!(run(&f.gt_boxes, &ignore, None).0 > 0);
+    assert!(run(&f.gt_boxes, &[], Some(&[0.5])).0 > 0);
+    // Evicted by now, and packed again to the same values.
+    let again = run(&f.gt_boxes, &[], None);
+    assert!(again.0 > 0);
+    assert_eq!((again.1, again.2), (first.1, first.2));
+
+    // A captured plan would replay stale targets, so a cached batch must refuse capture like an uploaded one.
+    let guard = ctx.record_begin().unwrap();
+    assign(&f.bx, &f.cx, &f.anchors(), &f.gts(), 8, &cfg.tal).unwrap();
+    let err = ctx.build_plan(guard.finish(), &[], &[], &[]).err().unwrap();
+    assert!(err.contains("upload"), "{err}");
+    crate::tests::assert_registered(&ctx);
+}

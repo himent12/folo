@@ -123,6 +123,10 @@ name = "detect_aux"
 harness = false
 
 [[bench]]
+name = "detect_loss"
+harness = false
+
+[[bench]]
 name = "topk"
 harness = false
 
