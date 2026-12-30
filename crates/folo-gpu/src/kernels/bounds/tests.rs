@@ -3,6 +3,7 @@ use super::*;
 macro_rules! sp {
     (@ $s:expr;) => { $s };
     (@ $s:expr; f16 $(, $($r:tt)*)?) => { sp!(@ $s.f16(true); $($($r)*)?) };
+    (@ $s:expr; coop $(, $($r:tt)*)?) => { sp!(@ $s.coop(true); $($($r)*)?) };
     (@ $s:expr; sg $(, $($r:tt)*)?) => { sp!(@ $s.subgroups(true); $($($r)*)?) };
     (@ $s:expr; nosg $(, $($r:tt)*)?) => { sp!(@ $s.subgroups(false); $($($r)*)?) };
     (@ $s:expr; $k:ident = true $(, $($r:tt)*)?) => { sp!(@ $s.bool(stringify!($k), true); $($($r)*)?) };
@@ -326,6 +327,27 @@ fn call_site_constants_fit_and_others_do_not() {
         ["cwd_bwd"] => [sp!(S_F16 = false, T_F16 = true, VEC4 = false, CACHE_N = 0, f16, nosg)],
         ["vfm_fwd"] => [sp!(P_F16 = true, T_F16 = false, M_F16 = false, VEC4 = true, f16, sg)],
         ["vfm_bwd"] => [sp!(P_F16 = true, T_F16 = true, M_F16 = false, VEC4 = true, f16)],
+        ["flash_attn_fwd_coop", "flash_attn_fwd_coop_lse", "flash_attn_fwd_coop_mask", "flash_attn_fwd_coop_mask_lse"] => [
+            sp!(HD = 64, BR = 64, BC = 32, CAUSAL = false, OUT_BNHD = true, f16, coop, sg),
+            sp!(HD = 32, BR = 16, BC = 64, CAUSAL = true, OUT_BNHD = false, f16, coop, sg),
+        ],
+        ["flash_attn_fwd_scalar", "flash_attn_fwd_scalar_lse", "flash_attn_fwd_scalar_mask", "flash_attn_fwd_scalar_mask_lse"] => [
+            sp!(REGS = 4, BR = 16, BC = 32, X_F16 = false, CAUSAL = false, OUT_BNHD = true, sg),
+            sp!(REGS = 6, BR = 32, BC = 16, X_F16 = true, CAUSAL = true, OUT_BNHD = false, f16, nosg),
+        ],
+        ["flash_attn_fwd_gen", "flash_attn_fwd_gen_lse", "flash_attn_fwd_gen_mask", "flash_attn_fwd_gen_mask_lse"] => [
+            sp!(X_F16 = false, CAUSAL = false, OUT_BNHD = true), sp!(X_F16 = true, CAUSAL = true, OUT_BNHD = false, f16),
+        ],
+        ["flash_attn_bwd_d", "flash_attn_bwd_d_ld"] => [sp!(GRP = 16, VEC4 = true, X_F16 = true, OUT_BNHD = true, f16, sg)],
+        ["flash_attn_bwd_dq_coop"] => [
+            sp!(HD = 64, OUTER = 64, DOUBLE_BUF = true, CAUSAL = false, OUT_BNHD = true, HAS_KEY_MASK = true, f16, coop, sg),
+            sp!(HD = 128, OUTER = 64, DOUBLE_BUF = false, CAUSAL = false, OUT_BNHD = true, f16, coop, sg),
+        ],
+        ["flash_attn_bwd_dkv_coop"] => [sp!(HD = 64, OUTER = 32, CAUSAL = true, OUT_BNHD = false, NEED_DK = true, NEED_DV = true, HAS_KEY_MASK = true, f16, coop, sg)],
+        ["flash_attn_bwd_dq_scalar"] => [sp!(REGS = 4, BR = 16, BC = 32, X_F16 = false, CAUSAL = false, OUT_BNHD = true, HAS_KEY_MASK = true, sg)],
+        ["flash_attn_bwd_dkv_scalar"] => [sp!(REGS = 4, BR = 16, BC = 16, X_F16 = true, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = true, HAS_KEY_MASK = true, f16, nosg)],
+        ["flash_attn_bwd_dq_gen"] => [sp!(X_F16 = false, CAUSAL = true, OUT_BNHD = false, HAS_KEY_MASK = true)],
+        ["flash_attn_bwd_dkv_gen"] => [sp!(X_F16 = true, CAUSAL = false, OUT_BNHD = true, NEED_DK = true, NEED_DV = false, HAS_KEY_MASK = true, f16)],
     );
 
     check_cases!(false;
@@ -655,5 +677,23 @@ fn call_site_constants_fit_and_others_do_not() {
         ["cwd_bwd"] => [sp!(CACHE_N = 8, f16, S_F16 = true)],
         ["vfm_fwd"] => [sp!(P_F16 = true, T_F16 = false, M_F16 = false)],
         ["vfm_bwd"] => [sp!(P_F16 = false, T_F16 = false, M_F16 = false, sg)],
+        ["flash_attn_fwd_coop", "flash_attn_fwd_coop_mask"] => [
+            sp!(HD = 24, BR = 16, BC = 32, CAUSAL = false, OUT_BNHD = false, f16, coop, sg),
+            sp!(HD = 64, BR = 16, BC = 32, CAUSAL = false, OUT_BNHD = false, f16, sg),
+            sp!(HD = 64, BR = 16, BC = 64, CAUSAL = false, OUT_BNHD = false, f16, coop, sg),
+        ],
+        ["flash_attn_fwd_scalar", "flash_attn_fwd_scalar_mask"] => [
+            sp!(REGS = 5, BR = 16, BC = 16, X_F16 = false, CAUSAL = false, OUT_BNHD = false, sg),
+            sp!(REGS = 4, BR = 16, BC = 32, X_F16 = false, CAUSAL = false, OUT_BNHD = false, nosg),
+        ],
+        ["flash_attn_bwd_d", "flash_attn_bwd_d_ld"] => [sp!(GRP = 256, VEC4 = true, X_F16 = false, OUT_BNHD = false, sg)],
+        ["flash_attn_bwd_dq_coop"] => [
+            sp!(HD = 64, OUTER = 64, DOUBLE_BUF = true, CAUSAL = false, OUT_BNHD = true, HAS_KEY_MASK = 1, f16, coop, sg),
+            sp!(HD = 128, OUTER = 64, DOUBLE_BUF = true, CAUSAL = false, OUT_BNHD = true, f16, coop, sg),
+            sp!(HD = 48, OUTER = 64, DOUBLE_BUF = true, CAUSAL = false, OUT_BNHD = true, f16, coop, sg),
+        ],
+        ["flash_attn_bwd_dkv_coop"] => [sp!(HD = 64, OUTER = 32, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = false, f16, coop, sg)],
+        ["flash_attn_bwd_dq_scalar"] => [sp!(REGS = 4, BR = 32, BC = 16, X_F16 = false, CAUSAL = false, OUT_BNHD = true, nosg)],
+        ["flash_attn_bwd_dkv_gen"] => [sp!(X_F16 = false, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = false)],
     );
 }

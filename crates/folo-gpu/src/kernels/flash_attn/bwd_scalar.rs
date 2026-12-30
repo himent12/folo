@@ -41,7 +41,7 @@ pub(super) fn can_use_dkv_tiled(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool 
     dkv_shared_bytes(sh_d, 16, use_subgroups(ctx)) <= ctx.caps().max_workgroup_storage
 }
 
-fn scalar_bwd_setup(spec: &Spec) -> (u32, bool, u32, u32, u32, u32, u32, bool, bool, bool) {
+fn scalar_bwd_setup(spec: &Spec) -> (u32, bool, u32, u32, u32, u32, u32, bool, bool, bool, bool) {
     let (regs, sg) = (clamp_regs(spec), spec.is_subgroups());
     let (br, bc) = (
         if sg { clamp_blk(spec, "BR") } else { 16 },
@@ -59,11 +59,13 @@ fn scalar_bwd_setup(spec: &Spec) -> (u32, bool, u32, u32, u32, u32, u32, bool, b
         spec.is_f16() && spec.get_bool("X_F16"),
         spec.get_bool("CAUSAL"),
         spec.get_bool("OUT_BNHD"),
+        spec.get_bool("HAS_KEY_MASK"),
     )
 }
 
 fn gen_bwd_dq_scalar(spec: &Spec) -> String {
-    let (regs, sg, br, bc, threads, sh_d, kv_len, x_f16, causal, out_bnhd) = scalar_bwd_setup(spec);
+    let (regs, sg, br, bc, threads, sh_d, kv_len, x_f16, causal, out_bnhd, has_key_mask) =
+        scalar_bwd_setup(spec);
 
     let mut s = String::with_capacity(6144);
     s.push_str(&vec4_x_prelude(x_f16));
@@ -71,7 +73,9 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
     let do_off = bnhd_off(out_bnhd, "q_row", "d4");
     let max_k = if causal { format!("min(n_kv, past + min(q0 + {br}u, n_q))") } else { "n_kv".into() };
     let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
-    s.push_str(&emit_binds(&bwd_reads("XV"), &[("DQ", "XV")]));
+    let km_load = if has_key_mask { " && key_valid(KEY_MASK[mask_base + gk])" } else { "" };
+    let km_kcol = if has_key_mask { " && key_valid(KEY_MASK[mask_base + k_col])" } else { "" };
+    s.push_str(&emit_binds(&bwd_reads("XV", has_key_mask), &[("DQ", "XV")]));
     if sg {
         let _ = writeln!(
             s,
@@ -84,7 +88,15 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
             "var<workgroup> KVs: array<vec4<f32>, {kv_len}>;\nvar<workgroup> sh_dot: array<f32, {dot_len}>;"
         );
     }
-    emit_scalar_main_hdr(&mut s, threads, br, "q0", "q_row", &format!(" let do_row = {do_off};"));
+    emit_scalar_main_hdr(
+        &mut s,
+        threads,
+        br,
+        has_key_mask,
+        "q0",
+        "q_row",
+        &format!(" let do_row = {do_off};"),
+    );
     for u in 0..regs {
         let _ = writeln!(
             s,
@@ -95,10 +107,15 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
             u * TP
         );
     }
+    let ld_load = if has_key_mask {
+        "let ld_v = LD[bh * n_q + q_row]; l_i = ld_v.x; d_i = ld_v.y;"
+    } else {
+        "l_i = LSE[bh * n_q + q_row]; d_i = D[bh * n_q + q_row];"
+    };
     let _ = writeln!(
         s,
         "  var l_i = -1e38; var d_i = 0.0;\n\
-         \x20 if (q_row < n_q) {{ l_i = LSE[bh * n_q + q_row]; d_i = D[bh * n_q + q_row]; }}\n\
+         \x20 if (q_row < n_q) {{ {ld_load} }}\n\
          \x20 let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
          \x20 let max_k = {max_k};\n\
          \x20 for (var k0 = 0u; k0 < max_k; k0 += {bc}u) {{"
@@ -108,7 +125,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         emit_scalar_tile_load(
             &mut s,
             (kv_len, threads, sh_d),
-            ("k0", "n_kv", "gk"),
+            ("k0", "n_kv", "gk", km_load),
             (
                 "let off = kv_base + gk * d4 + d; Ks[idx] = XVL(K[off]); Vs[idx] = XVL(V[off]);",
                 "Ks[idx] = vec4<f32>(0.0); Vs[idx] = vec4<f32>(0.0);",
@@ -118,7 +135,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         let _ = writeln!(
             s,
             "    for (var c = 0u; c < {bc}u; c += 1u) {{\n\
-             \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond};\n\
+             \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond}{km_kcol};\n\
              \x20     let kb = c * {sh_d}u + tp;\n\
              \x20     var s_acc = 0.0; var dp_acc = 0.0;"
         );
@@ -146,7 +163,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         emit_scalar_tile_load(
             &mut s,
             (kv_len, threads, sh_d),
-            ("k0", "n_kv", "gk"),
+            ("k0", "n_kv", "gk", km_load),
             ("KVs[idx] = XVL(V[kv_base + gk * d4 + d]);", "KVs[idx] = vec4<f32>(0.0);", ""),
         );
         emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "do", "KVs");
@@ -159,14 +176,14 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         emit_scalar_tile_load(
             &mut s,
             (kv_len, threads, sh_d),
-            ("k0", "n_kv", "gk"),
+            ("k0", "n_kv", "gk", km_load),
             ("KVs[idx] = XVL(K[kv_base + gk * d4 + d]);", "KVs[idx] = vec4<f32>(0.0);", ""),
         );
         emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "q", "KVs");
         let _ = writeln!(
             s,
             "    for (var c = 0u; c < {bc}u; c += 1u) {{\n\
-             \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond};\n\
+             \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond}{km_kcol};\n\
              \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = ({SH_DOT4}) * scale;\n\
              \x20     let p = select(0.0, exp(s_v - l_i), ok);\n\
              \x20     let ds = select(0.0, p * (dp_reg[c] - d_i) * scale, ok); let kb = c * {sh_d}u + tp;\n\
@@ -192,7 +209,8 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
 }
 
 fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
-    let (regs, sg, br, bq, threads, sh_d, q_len, x_f16, causal, out_bnhd) = scalar_bwd_setup(spec);
+    let (regs, sg, br, bq, threads, sh_d, q_len, x_f16, causal, out_bnhd, has_key_mask) =
+        scalar_bwd_setup(spec);
     let (need_dk, need_dv, cache_qdo) = (spec.get_bool("NEED_DK"), spec.get_bool("NEED_DV"), sg && regs <= 4);
 
     let mut s = String::with_capacity(6144);
@@ -201,7 +219,7 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
     let do_off = bnhd_off(out_bnhd, "gq", "d4");
     let q0_start = if causal { "select(0u, k0 - past, k0 > past)" } else { "0u" };
     let causal_cond = if causal { " && (k_row <= past + q_col)" } else { "" };
-    s.push_str(&emit_binds(&bwd_reads("XV"), &[("DK", "XV"), ("DV", "XV")]));
+    s.push_str(&emit_binds(&bwd_reads("XV", has_key_mask), &[("DK", "XV"), ("DV", "XV")]));
     let _ = writeln!(
         s,
         "var<workgroup> Qs: array<vec4<f32>, {q_len}>;\n\
@@ -213,13 +231,19 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
         let dot_len = br * bq * TP;
         let _ = writeln!(s, "var<workgroup> sh_dot: array<f32, {dot_len}>;");
     }
-    emit_scalar_main_hdr(&mut s, threads, br, "k0", "k_row", "");
+    emit_scalar_main_hdr(&mut s, threads, br, has_key_mask, "k0", "k_row", "");
+    let k_ok_decl = if has_key_mask {
+        "  let k_ok = (k_row < n_kv) && key_valid(KEY_MASK[mask_base + k_row]);"
+    } else {
+        "  let k_ok = k_row < n_kv;"
+    };
+    let _ = writeln!(s, "{k_ok_decl}");
     for u in 0..regs {
         let _ = writeln!(
             s,
             "  var k_{u} = vec4<f32>(0.0); var v_{u} = vec4<f32>(0.0);\n\
              \x20 var dk_{u} = vec4<f32>(0.0); var dv_{u} = vec4<f32>(0.0);\n\
-             \x20 if (k_row < n_kv && tp + {}u < d4) {{ let off = kv_base + k_row * d4 + tp + {}u; k_{u} = XVL(K[off]); v_{u} = XVL(V[off]); }}",
+             \x20 if (k_ok && tp + {}u < d4) {{ let off = kv_base + k_row * d4 + tp + {}u; k_{u} = XVL(K[off]); v_{u} = XVL(V[off]); }}",
             u * TP,
             u * TP
         );
@@ -228,16 +252,16 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
     emit_scalar_tile_load(
         &mut s,
         (q_len, threads, sh_d),
-        ("q0", "n_q", "gq"),
+        ("q0", "n_q", "gq", ""),
         (
             &format!("Qs[idx] = XVL(Q[q_base + gq * d4 + d]); dOs[idx] = XVL(DO[{do_off} + d]);"),
             "Qs[idx] = vec4<f32>(0.0); dOs[idx] = vec4<f32>(0.0);",
-            &emit_load_ls_ds(bq),
+            &emit_load_ls_ds(bq, has_key_mask),
         ),
     );
 
     let ok_hdr = format!(
-        "let q_col = q0 + c; let l_q = Ls[c]; let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond};"
+        "let q_col = q0 + c; let l_q = Ls[c]; let ok = k_ok && (q_col < n_q) && lse_valid(l_q){causal_cond};"
     );
     if sg {
         let qv = |u: u32| if cache_qdo { format!("qv_{u}") } else { format!("Qs[qb + {}u]", u * TP) };
@@ -341,16 +365,28 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
 
 fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
-    let (causal, out_bnhd, max_u) =
-        (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"), (GEN_MAX_HD / 64) as u32);
+    let (causal, out_bnhd, has_key_mask, max_u) = (
+        spec.get_bool("CAUSAL"),
+        spec.get_bool("OUT_BNHD"),
+        spec.get_bool("HAS_KEY_MASK"),
+        (GEN_MAX_HD / 64) as u32,
+    );
     let (need_dk, need_dv) = (spec.get_bool("NEED_DK"), spec.get_bool("NEED_DV"));
     let do_off = bnhd_off(out_bnhd, if dkv { "q" } else { "q_row" }, "hd");
     let (rws, row_var, load_u, dot_u, ok_var, l_var, d_var) = if dkv {
         (
             &[("DK", "XE"), ("DV", "XE")][..],
             "k_row",
-            "dk_acc[u] = 0.0; dv_acc[u] = 0.0; if (d < hd) { k_reg[u] = XL(K[ko + d]); v_reg[u] = XL(V[ko + d]); } else { k_reg[u] = 0.0; v_reg[u] = 0.0; }",
-            "if (d < hd) { a += k_reg[u] * XL(Q[qo + d]); b += v_reg[u] * XL(DO[doo + d]); }",
+            if has_key_mask {
+                "dk_acc[u] = 0.0; dv_acc[u] = 0.0; if (k_ok && d < hd) { k_reg[u] = XL(K[ko + d]); v_reg[u] = XL(V[ko + d]); } else { k_reg[u] = 0.0; v_reg[u] = 0.0; }"
+            } else {
+                "dk_acc[u] = 0.0; dv_acc[u] = 0.0; if (d < hd) { k_reg[u] = XL(K[ko + d]); v_reg[u] = XL(V[ko + d]); } else { k_reg[u] = 0.0; v_reg[u] = 0.0; }"
+            },
+            if has_key_mask {
+                "if (q_ok && d < hd) { a += k_reg[u] * XL(Q[qo + d]); b += v_reg[u] * XL(DO[doo + d]); }"
+            } else {
+                "if (d < hd) { a += k_reg[u] * XL(Q[qo + d]); b += v_reg[u] * XL(DO[doo + d]); }"
+            },
             "q_ok",
             "l_q",
             "d_q",
@@ -360,8 +396,12 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
             &[("DQ", "XE")][..],
             "q_row",
             "dq_acc[u] = 0.0; if (d < hd) { q_reg[u] = XL(Q[q_off + d]); do_reg[u] = XL(DO[do_off + d]); } else { q_reg[u] = 0.0; do_reg[u] = 0.0; }",
-            "if (d < hd) { a += q_reg[u] * XL(K[ko + d]); b += do_reg[u] * XL(V[ko + d]); }",
-            "row_ok",
+            if has_key_mask {
+                "if (k_ok && d < hd) { a += q_reg[u] * XL(K[ko + d]); b += do_reg[u] * XL(V[ko + d]); }"
+            } else {
+                "if (d < hd) { a += q_reg[u] * XL(K[ko + d]); b += do_reg[u] * XL(V[ko + d]); }"
+            },
+            if has_key_mask { "k_ok" } else { "row_ok" },
             "l_i",
             "d_i",
         )
@@ -371,28 +411,41 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
         let sel = |a, b| {
             format!("if (d < hd) {{ {}{} }}", if need_dk { a } else { "" }, if need_dv { b } else { "" })
         };
+        let k_ok_line = if has_key_mask { " let k_ok = key_valid(KEY_MASK[mask_base + k_row]);" } else { "" };
+        let ld_q = if has_key_mask {
+            "let ld_v = LD[bh * n_q + q]; let l_q = ld_v.x; let d_q = ld_v.y; let q_ok = k_ok && lse_valid(l_q);"
+        } else {
+            "let l_q = LSE[bh * n_q + q]; let d_q = D[bh * n_q + q];"
+        };
         (
             format!(
-                "  let q_base = bh * n_q * hd; let ko = (bh * n_kv + k_row) * hd;\n\
+                "  let q_base = bh * n_q * hd; let ko = (bh * n_kv + k_row) * hd;{k_ok_line}\n\
                  \x20 var k_reg: array<f32, {max_u}>; var v_reg: array<f32, {max_u}>; var dk_acc: array<f32, {max_u}>; var dv_acc: array<f32, {max_u}>;"
             ),
             format!(
                 "  for (var q = {q_start}; q < n_q; q += 1u) {{\n\
-                 \x20   let l_q = LSE[bh * n_q + q]; let d_q = D[bh * n_q + q]; let qo = q_base + q * hd; let doo = {do_off}; var a = 0.0; var b = 0.0;"
+                 \x20   {ld_q} let qo = q_base + q * hd; let doo = {do_off}; var a = 0.0; var b = 0.0;"
             ),
             sel("dk_acc[u] += ds * XL(Q[qo + d]); ", "dv_acc[u] += p * XL(DO[doo + d]);"),
             sel("DK[ko + d] = XOUT(dk_acc[u]); ", "DV[ko + d] = XOUT(dv_acc[u]);"),
         )
     } else {
         let max_k = if causal { "min(n_kv, past + q_row + 1u)" } else { "n_kv" };
+        let ld_i = if has_key_mask {
+            "let ld_v = LD[bh * n_q + q_row]; let l_i = ld_v.x; let d_i = ld_v.y;"
+        } else {
+            "let l_i = LSE[bh * n_q + q_row]; let d_i = D[bh * n_q + q_row];"
+        };
+        let k_ok_line =
+            if has_key_mask { " let k_ok = row_ok && key_valid(KEY_MASK[mask_base + k]);" } else { "" };
         (
             format!(
                 "  let q_off = (bh * n_q + q_row) * hd; let do_off = {do_off}; let kv_base = bh * n_kv * hd;\n\
-                 \x20 let l_i = LSE[bh * n_q + q_row]; let d_i = D[bh * n_q + q_row]; let row_ok = lse_valid(l_i);\n\
+                 \x20 {ld_i} let row_ok = lse_valid(l_i);\n\
                  \x20 var q_reg: array<f32, {max_u}>; var do_reg: array<f32, {max_u}>; var dq_acc: array<f32, {max_u}>;"
             ),
             format!(
-                "  let max_k = {max_k};\n  for (var k = 0u; k < max_k; k += 1u) {{\n    let ko = kv_base + k * hd; var a = 0.0; var b = 0.0;"
+                "  let max_k = {max_k};\n  for (var k = 0u; k < max_k; k += 1u) {{\n    let ko = kv_base + k * hd;{k_ok_line} var a = 0.0; var b = 0.0;"
             ),
             "if (d < hd) { dq_acc[u] += ds * XL(K[ko + d]); }".into(),
             "if (d < hd) { DQ[q_off + d] = XOUT(dq_acc[u]); }".into(),
@@ -402,7 +455,8 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     emit_gen_main_hdr(
         &mut s,
         x_f16,
-        &bwd_reads("XE"),
+        has_key_mask,
+        &bwd_reads("XE", has_key_mask),
         rws,
         "var<workgroup> sh_a: array<f32, 64>; var<workgroup> sh_b: array<f32, 64>;",
         row_var,
@@ -412,7 +466,7 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     let _ = writeln!(s, "{loop_hdr}");
     emit_gen_u_loop(&mut s, "    ", max_u, dot_u);
     emit_gen_reduce64(&mut s, true);
-    let ok_decl = if dkv { "    let q_ok = lse_valid(l_q);\n" } else { "" };
+    let ok_decl = if dkv && !has_key_mask { "    let q_ok = lse_valid(l_q);\n" } else { "" };
     let _ = writeln!(
         s,
         "{ok_decl}    let p = select(0.0, exp(sh_a[0] * scale - {l_var}), {ok_var});\n\
@@ -425,6 +479,7 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_bwd_dkv_impl(
     ctx: &GpuContext,
     def: &'static KernelDef,
@@ -432,11 +487,22 @@ fn dispatch_bwd_dkv_impl(
     bwd_in: BwdIn<'_>,
     (dk, dv): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
     cfg: FlashAttnConfig,
+    num_win: Option<usize>,
     (dim_p, outer_blocks): (Option<usize>, usize),
 ) -> Result<()> {
     let d = ctx.dummy();
     let spec = spec.bool("NEED_DK", dk.is_some()).bool("NEED_DV", dv.is_some());
-    dispatch_flash_bwd(ctx, def, spec, bwd_in, &[dk.unwrap_or(d), dv.unwrap_or(d)], cfg, dim_p, outer_blocks)
+    dispatch_flash_bwd(
+        ctx,
+        def,
+        spec,
+        bwd_in,
+        &[dk.unwrap_or(d), dv.unwrap_or(d)],
+        cfg,
+        dim_p,
+        num_win,
+        outer_blocks,
+    )
 }
 
 pub(super) fn dispatch_bwd_dq_scalar(
@@ -444,6 +510,7 @@ pub(super) fn dispatch_bwd_dq_scalar(
     bwd_in: BwdIn<'_>,
     dq: &wgpu::Buffer,
     cfg: FlashAttnConfig,
+    num_win: Option<usize>,
 ) -> Result<()> {
     let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
     let (br, bc) = (if sg && cfg.n_q > 128 { 32u32 } else { 16 }, if sg && regs <= 4 { 32u32 } else { 16 });
@@ -457,6 +524,7 @@ pub(super) fn dispatch_bwd_dq_scalar(
         &[dq],
         cfg,
         Some(cfg.head_dim / 4),
+        num_win,
         cfg.n_q.div_ceil(br as usize),
     )
 }
@@ -467,6 +535,7 @@ pub(super) fn dispatch_bwd_dkv_scalar(
     dk: Option<&wgpu::Buffer>,
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
+    num_win: Option<usize>,
 ) -> Result<()> {
     let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
     let br = if sg && cfg.n_kv > 128 { 32u32 } else { 16 };
@@ -484,6 +553,7 @@ pub(super) fn dispatch_bwd_dkv_scalar(
         bwd_in,
         (dk, dv),
         cfg,
+        num_win,
         (Some(cfg.head_dim / 4), cfg.n_kv.div_ceil(br as usize)),
     )
 }
@@ -493,6 +563,7 @@ pub(super) fn dispatch_bwd_dq_gen(
     bwd_in: BwdIn<'_>,
     dq: &wgpu::Buffer,
     cfg: FlashAttnConfig,
+    num_win: Option<usize>,
 ) -> Result<()> {
     dispatch_flash_bwd(
         ctx,
@@ -502,6 +573,7 @@ pub(super) fn dispatch_bwd_dq_gen(
         &[dq],
         cfg,
         Some(cfg.head_dim),
+        num_win,
         cfg.n_q,
     )
 }
@@ -512,6 +584,7 @@ pub(super) fn dispatch_bwd_dkv_gen(
     dk: Option<&wgpu::Buffer>,
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
+    num_win: Option<usize>,
 ) -> Result<()> {
     dispatch_bwd_dkv_impl(
         ctx,
@@ -520,6 +593,7 @@ pub(super) fn dispatch_bwd_dkv_gen(
         bwd_in,
         (dk, dv),
         cfg,
+        num_win,
         (Some(cfg.head_dim), cfg.n_kv),
     )
 }

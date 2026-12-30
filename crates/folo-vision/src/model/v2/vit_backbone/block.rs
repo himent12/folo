@@ -147,30 +147,32 @@ impl VitBlock {
     fn run_masked_attn(
         &self,
         qkv: &Tensor,
-        b: usize,
-        num_win: usize,
-        seq: usize,
+        (b, num_win, seq): (usize, usize, usize),
         scale: f32,
         mask: &Tensor,
+        fuse_attn: bool,
     ) -> folo_core::Result<Tensor> {
-        let (c, h, hd) = (self.dim, self.heads, self.head_dim());
-        let batch = b * num_win;
-        let attn_dt = qkv.dtype();
-        let head_view = |off: usize| -> folo_core::Result<Tensor> {
-            qkv.narrow(2, off, c)?.reshape([batch, seq, h, hd])?.transpose(1, 2)
-        };
-        let q = head_view(0)?;
-        let k_t = head_view(c)?.transpose(2, 3)?;
-        let v = head_view(2 * c)?;
-        let scores = q
-            .matmul_scaled_as(&k_t, scale, DType::F32)?
+        let (c, h, hd, batch, attn_dt) = (self.dim, self.heads, self.head_dim(), b * num_win, qkv.dtype());
+        let key_mask = mask.reshape([num_win, seq])?;
+        if fuse_attn && let Some(out) = folo_gpu::try_vit_qkv_flash_attn_key_mask(qkv, h, &key_mask, scale)? {
+            return Ok(out);
+        }
+        let view = |off| qkv.narrow(2, off, c)?.reshape([batch, seq, h, hd])?.transpose(1, 2);
+        let (q, k, v) = (view(0)?, view(c)?, view(2 * c)?);
+        if fuse_attn
+            && let Some(out) =
+                folo_gpu::try_flash_attn_key_mask(&q, &k, &v, &key_mask, scale, false, 0, true)?
+        {
+            return out.reshape([batch, seq, c]);
+        }
+        let probs = q
+            .matmul_scaled_as(&k.transpose(2, 3)?, scale, DType::F32)?
             .reshape([b, num_win, h * seq, seq])?
             .add(mask)?
-            .reshape([batch, h, seq, seq])?;
-        let probs = scores.softmax(3)?;
+            .reshape([batch, h, seq, seq])?
+            .softmax(3)?;
         let mm_dt = if folo_core::backend::computes_f16(qkv.device()) { attn_dt } else { DType::F32 };
-        let probs_mm = to_dtype_if_needed(probs, mm_dt)?;
-        let v_mm = to_dtype_if_needed(v, mm_dt)?;
+        let (probs_mm, v_mm) = (to_dtype_if_needed(probs, mm_dt)?, to_dtype_if_needed(v, mm_dt)?);
         let out = probs_mm.matmul(&v_mm)?.transpose(1, 2)?.contiguous()?.reshape([batch, seq, c])?;
         to_dtype_if_needed(out, attn_dt)
     }
@@ -273,7 +275,7 @@ impl VitBlock {
             };
             let run_win_attn = |qkv_w: &Tensor, seq_w: usize| -> folo_core::Result<Tensor> {
                 if let Some(mask) = pad_mask.as_ref() {
-                    self.run_masked_attn(qkv_w, b, num_win, seq_w, scale, mask)
+                    self.run_masked_attn(qkv_w, (b, num_win, seq_w), scale, mask, fuse_attn)
                 } else {
                     self.run_flash_attn(qkv_w, b * num_win, seq_w, scale)
                 }

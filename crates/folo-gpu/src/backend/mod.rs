@@ -10,6 +10,7 @@ mod encode;
 mod extra;
 mod fdr_edge;
 mod fdr_mhc;
+mod flash_attn;
 mod norm;
 mod norm_residual;
 mod ops;
@@ -44,6 +45,7 @@ pub use self::fdr_edge::try_fdr_edge_sample;
 pub use self::fdr_mhc::{
     try_channel_scale_f32_gate, try_conv1x1_sites_add, try_fdr_film_silu, try_fdr_summary,
 };
+pub use self::flash_attn::{try_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask};
 pub use self::norm_residual::{
     try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln, try_norm_residual_affine,
 };

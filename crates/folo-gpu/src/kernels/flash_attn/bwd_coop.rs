@@ -23,6 +23,9 @@
 //!   intra-tile normal dynamic range and all-small subgroup support down to `1e-35`) for both `P^T` (in `dV`
 //!   and `Ps` reload) and `dS`/`dS^T` (in `dQ`/`dK`), with per-element non-finite isolation (`NaN`/`Inf`
 //!   never pollutes the scale or neighboring rows).
+//! - With `HAS_KEY_MASK`, a zero weight is not enough to drop a row, because the MMAs still compute
+//!   `0 * Inf = NaN`: masked `K`/`V` rows and the `Q`/`dO` rows of queries with no visible key are staged as
+//!   zeros, and the `dK`/`dV` rows of masked keys and `dQ` rows of such queries are stored as exact zeros.
 
 use std::fmt::Write as _;
 
@@ -49,7 +52,7 @@ static FLASH_BWD_DKV_COOP: KernelDef =
 
 pub(super) static DEFS: &[&KernelDef] = &[&FLASH_BWD_DQ_COOP, &FLASH_BWD_DKV_COOP];
 
-fn bwd_shared_bytes(outer: u32, hd: u32, with_ld: bool, double_buf: bool) -> u32 {
+fn bwd_shared_bytes(outer: u32, hd: u32, with_ld: bool, double_buf: bool, has_key_mask: bool) -> u32 {
     let n_sg = outer / 16;
     let sd = hd + PAD;
     let buf_rows = if double_buf { 4 * INNER } else { 2 * INNER }.max(outer);
@@ -57,27 +60,39 @@ fn bwd_shared_bytes(outer: u32, hd: u32, with_ld: bool, double_buf: bool) -> u32
     let ss = n_sg * SS_ELEMS_PER_SG * 4;
     let ps = n_sg * PS_ELEMS_PER_SG * 2;
     let extra_ld = if with_ld { 2 * INNER * 4 } else { 0 };
-    buf_bytes + ss + ps + extra_ld
+    let extra_km =
+        if !with_ld && has_key_mask { (if double_buf { 2 * INNER } else { INNER }) * 4 } else { 0 };
+    buf_bytes + ss + ps + extra_ld + extra_km
 }
 
-pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool {
-    coop_eligible(ctx, cfg, bwd_shared_bytes(16, cfg.head_dim as u32, true, false))
+pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig, has_key_mask: bool) -> bool {
+    let min_smem = bwd_shared_bytes(16, cfg.head_dim as u32, true, false, has_key_mask)
+        .max(bwd_shared_bytes(16, cfg.head_dim as u32, false, false, has_key_mask));
+    coop_eligible(ctx, cfg, min_smem)
 }
 
-fn pick_outer(ctx: &GpuContext, cfg: FlashAttnConfig, n_outer: usize, with_ld: bool) -> u32 {
+fn pick_outer(
+    ctx: &GpuContext,
+    cfg: FlashAttnConfig,
+    n_outer: usize,
+    with_ld: bool,
+    has_key_mask: bool,
+) -> u32 {
     let hd = cfg.head_dim as u32;
-    pick_coop_outer(ctx, cfg, n_outer, |b| bwd_shared_bytes(b, hd, with_ld, false))
+    pick_coop_outer(ctx, cfg, n_outer, |b| bwd_shared_bytes(b, hd, with_ld, false, has_key_mask))
 }
 
-fn pick_dq_double_buf(ctx: &GpuContext, cfg: FlashAttnConfig, outer: u32) -> bool {
+/// Whether `bwd_dq` can prefetch a tile into registers: `hd <= 64`, with the lanes covering whole rows.
+pub(super) fn dq_double_buf_supported(hd: u32, outer: u32) -> bool {
+    let (d4, threads) = (hd / 4, 32 * (outer / 16));
+    hd <= 64 && threads.is_multiple_of(d4) && (INNER * d4).is_multiple_of(threads)
+}
+
+fn pick_dq_double_buf(ctx: &GpuContext, cfg: FlashAttnConfig, outer: u32, has_key_mask: bool) -> bool {
     let hd = cfg.head_dim as u32;
-    let d4 = hd / 4;
-    let threads = 32 * (outer / 16);
-    hd <= 64
-        && cfg.n_kv > INNER as usize
-        && threads.is_multiple_of(d4)
-        && (INNER * d4).is_multiple_of(threads)
-        && bwd_shared_bytes(outer, hd, false, true) <= ctx.caps().max_workgroup_storage
+    cfg.n_kv > INNER as usize
+        && dq_double_buf_supported(hd, outer)
+        && bwd_shared_bytes(outer, hd, false, true, has_key_mask) <= ctx.caps().max_workgroup_storage
 }
 
 /// Emit `if (all_ok) { ... } else { ... }` over `c in 0..16`, passing `(c, masked)` to `body`.
@@ -94,6 +109,7 @@ fn emit_all_ok_16(s: &mut String, ind: &str, mut body: impl FnMut(&mut String, u
 }
 
 /// Emit register prefetch of `[INNER, hd]` pair into `pa_0..`, `pb_0..` (requires `d4 | threads`).
+#[allow(clippy::too_many_arguments)]
 fn emit_prefetch_pair_regs(
     s: &mut String,
     indent: &str,
@@ -101,6 +117,7 @@ fn emit_prefetch_pair_regs(
     threads: u32,
     base_row: &str,
     limit: &str,
+    extra_cond: &str,
     load_body: impl Fn(&str, &str, &str, &str) -> String,
 ) {
     let row_step = threads / (hd / 4);
@@ -109,7 +126,7 @@ fn emit_prefetch_pair_regs(
         let _ = writeln!(
             s,
             "{indent}{{ let gr = {base_row} + {r_expr};\n\
-             {indent}  if (gr < {limit}) {{ {} }} else {{ pa_{u} = vec4<f16>(f16(0.0)); pb_{u} = vec4<f16>(f16(0.0)); }} }}",
+             {indent}  if (gr < {limit}{extra_cond}) {{ {} }} else {{ pa_{u} = vec4<f16>(f16(0.0)); pb_{u} = vec4<f16>(f16(0.0)); }} }}",
             load_body("gr", "ld_c4", &format!("pa_{u}"), &format!("pb_{u}"))
         );
     }
@@ -231,6 +248,8 @@ fn emit_scale_to_ps(s: &mut String, out_scale: &str, val_expr: impl Fn(u32) -> S
 }
 
 /// Emit coalesced `vec4<f16>` epilogue storing `acc_0..acc_{k_tiles-1}` (with optional `* scale_expr`) via `Ss`.
+///
+/// `row_valid` maps an output row to its WGSL validity test; rows that fail it are stored as exact zeros.
 #[allow(clippy::too_many_arguments)]
 fn emit_epilogue_vec4(
     s: &mut String,
@@ -241,15 +260,25 @@ fn emit_epilogue_vec4(
     limit: &str,
     k_tiles: u32,
     scale_expr: Option<&str>,
+    row_valid: Option<fn(&str) -> String>,
 ) {
     let d4 = k_tiles * 4;
     let mul_s = scale_expr.map(|e| format!(" * {e}")).unwrap_or_default();
+    let ok_setup = row_valid.map_or(String::new(), |valid| {
+        format!(
+            "    let row0_ok = row0 < {limit} && {};\n\
+             \x20   let row1_ok = row1 < {limit} && {};\n",
+            valid("row0"),
+            valid("row1")
+        )
+    });
     let _ = writeln!(
         s,
         "  {{\n\
          \x20   let er = lane >> 2u; let ec4 = lane & 3u; let ec = ec4 * 4u;\n\
          \x20   let row0 = {outer0} + sg * 16u + er; let row1 = row0 + 8u;\n\
-         \x20   let e0 = s_base + er * {STRIDE_S}u + ec; let e1 = e0 + {}u;",
+         \x20   let e0 = s_base + er * {STRIDE_S}u + ec; let e1 = e0 + {}u;\n\
+         {ok_setup}",
         8 * STRIDE_S
     );
     let mut dt = 0u32;
@@ -261,19 +290,30 @@ fn emit_epilogue_vec4(
             let _ = writeln!(s, "    coopStoreT({acc_pfx}_{}, &Ss[s_base + 16u], {STRIDE_S}u);", dt + 1);
         }
         let _ = writeln!(s, "    subgroupBarrier();");
-        for (row, e) in [("row0", "e0"), ("row1", "e1")] {
+        for (row, row_ok, e) in [("row0", "row0_ok", "e0"), ("row1", "row1_ok", "e1")] {
             let _ =
                 writeln!(s, "    if ({row} < {limit}) {{\n      let o = {base_v4} + {row} * {d4}u + ec4;");
+            if row_valid.is_some() {
+                let _ = writeln!(s, "      if ({row_ok}) {{");
+            }
+            let ind = if row_valid.is_some() { "        " } else { "      " };
             for p in 0..=u32::from(pair) {
                 let s0 = p * 16;
                 let _ = writeln!(
                     s,
-                    "      {out_buf}[o + {}u] = XVOUT(vec4<f32>(Ss[{e} + {s0}u], Ss[{e} + {}u], Ss[{e} + {}u], Ss[{e} + {}u]){mul_s});",
+                    "{ind}{out_buf}[o + {}u] = XVOUT(vec4<f32>(Ss[{e} + {s0}u], Ss[{e} + {}u], Ss[{e} + {}u], Ss[{e} + {}u]){mul_s});",
                     (dt + p) * 4,
                     s0 + 1,
                     s0 + 2,
                     s0 + 3
                 );
+            }
+            if row_valid.is_some() {
+                let _ = writeln!(s, "      }} else {{");
+                for p in 0..=u32::from(pair) {
+                    let _ = writeln!(s, "        {out_buf}[o + {}u] = vec4<f16>(f16(0.0));", (dt + p) * 4);
+                }
+                let _ = writeln!(s, "      }}");
             }
             let _ = writeln!(s, "    }}");
         }
@@ -283,6 +323,16 @@ fn emit_epilogue_vec4(
         dt += if pair { 2 } else { 1 };
     }
     let _ = writeln!(s, "  }}");
+}
+
+/// WGSL test that query `row` sees at least one key (key-masked kernels, which bind `LD`).
+fn q_row_valid(row: &str) -> String {
+    format!("lse_valid(LD[bh * n_q + {row}].x)")
+}
+
+/// WGSL test that key `row` is not masked out (key-masked kernels, which bind `KEY_MASK`).
+fn k_row_valid(row: &str) -> String {
+    format!("key_valid(KEY_MASK[mask_base + {row}])")
 }
 
 fn emit_ds_scale_accum(
@@ -310,11 +360,9 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     let (hd, br) = (clamp_hd(spec), clamp_outer_blk(spec, "OUTER"));
     let (n_sg, k_tiles, d4, stride_d) = (br / 16, hd / 16, hd / 4, hd + PAD);
     let threads = 32 * n_sg;
-    let (causal, out_bnhd) = (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"));
-    let double_buf = spec.get_bool("DOUBLE_BUF")
-        && hd <= 64
-        && threads.is_multiple_of(d4)
-        && (INNER * d4).is_multiple_of(threads);
+    let (causal, out_bnhd, has_key_mask) =
+        (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"), spec.get_bool("HAS_KEY_MASK"));
+    let double_buf = spec.get_bool("DOUBLE_BUF") && dq_double_buf_supported(hd, br);
 
     let (half_buf, ss_len, ps_len) = (INNER * stride_d, n_sg * SS_ELEMS_PER_SG, n_sg * PS_ELEMS_PER_SG);
     let slot_stride = 2 * half_buf;
@@ -328,14 +376,19 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
         16,
     );
 
+    let km_len = if double_buf { 2 * INNER } else { INNER };
+    let extra_wg =
+        if has_key_mask { format!("var<workgroup> Km: array<u32, {km_len}>;\n") } else { String::new() };
+
     let mut s = String::with_capacity(8192);
     emit_coop_header(
         &mut s,
         true,
-        &bwd_reads("vec4<f16>"),
+        has_key_mask,
+        &bwd_reads("vec4<f16>", has_key_mask),
         &[("DQ", "vec4<f16>")],
         (buf_len, ss_len, ps_len),
-        "",
+        &extra_wg,
         (br, hd, STRIDE_P),
         ("q0", "q_sg0", "q_row"),
     );
@@ -350,10 +403,15 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
             format!("va = DO[q_base4 + {gr} * {d4}u + {c4}];")
         }
     });
+    let ld_load = if has_key_mask {
+        "let ld_v = LD[bh * n_q + q_row]; l_i = ld_v.x; d_i = ld_v.y;"
+    } else {
+        "l_i = LSE[bh * n_q + q_row]; d_i = D[bh * n_q + q_row];"
+    };
     let _ = writeln!(
         s,
         "  var l_i = -1e38; var d_i = 0.0;\n\
-         \x20 if (q_row < n_q) {{ l_i = LSE[bh * n_q + q_row]; d_i = D[bh * n_q + q_row]; }}\n\
+         \x20 if (q_row < n_q) {{ {ld_load} }}\n\
          \x20 let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
          \x20 let sg_rows_ok = subgroupAll(row_ok);"
     );
@@ -370,6 +428,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
     let full_causal = if causal { " && (k0 + 31u <= past + q_sg0)" } else { "" };
     let slot_expr = if double_buf { "cur_off" } else { "0u" };
+    let prefetch_km_cond = if has_key_mask { " && key_valid(KEY_MASK[mask_base + gr])" } else { "" };
 
     if double_buf {
         let iters = INNER / (threads / d4);
@@ -383,21 +442,48 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
             let _ = writeln!(s, "  var pa_{u} = vec4<f16>(f16(0.0)); var pb_{u} = vec4<f16>(f16(0.0));");
         }
         let _ = writeln!(s, "  if (nt > 0u) {{");
-        emit_prefetch_pair_regs(&mut s, "    ", hd, threads, "0u", "n_kv", |gk, c4, a, b| {
-            format!("let o = kv_base4 + {gk} * {d4}u + {c4}; {a} = K[o]; {b} = V[o];")
-        });
+        emit_prefetch_pair_regs(
+            &mut s,
+            "    ",
+            hd,
+            threads,
+            "0u",
+            "n_kv",
+            prefetch_km_cond,
+            |gk, c4, a, b| format!("let o = kv_base4 + {gk} * {d4}u + {c4}; {a} = K[o]; {b} = V[o];"),
+        );
         emit_store_pair_regs(&mut s, "    ", hd, threads, stride_d, "0u", half_buf);
+        if has_key_mask {
+            let _ = writeln!(
+                s,
+                "    if (tid < {INNER}u) {{ Km[tid] = select(0u, 1u, tid < n_kv && key_valid(KEY_MASK[mask_base + tid])); }}"
+            );
+        }
+        let pm_decl = if has_key_mask { "\n    var pm_nxt = 0u;" } else { "" };
         let _ = writeln!(
             s,
             "  }}\n  workgroupBarrier();\n\
              \x20 for (var t = 0u; t < nt; t += 1u) {{\n\
              \x20   let k0 = t * {INNER}u; let cur_off = (t & 1u) * {slot_stride}u;\n\
-             \x20   let nxt_off = ((t + 1u) & 1u) * {slot_stride}u; let more = t + 1u < nt;\n\
+             \x20   let nxt_off = ((t + 1u) & 1u) * {slot_stride}u; let more = t + 1u < nt;{pm_decl}\n\
              \x20   if (more) {{\n      let k_nxt = k0 + {INNER}u;"
         );
-        emit_prefetch_pair_regs(&mut s, "      ", hd, threads, "k_nxt", "n_kv", |gk, c4, a, b| {
-            format!("let o = kv_base4 + {gk} * {d4}u + {c4}; {a} = K[o]; {b} = V[o];")
-        });
+        emit_prefetch_pair_regs(
+            &mut s,
+            "      ",
+            hd,
+            threads,
+            "k_nxt",
+            "n_kv",
+            prefetch_km_cond,
+            |gk, c4, a, b| format!("let o = kv_base4 + {gk} * {d4}u + {c4}; {a} = K[o]; {b} = V[o];"),
+        );
+        if has_key_mask {
+            let _ = writeln!(
+                s,
+                "      if (tid < {INNER}u) {{ let gk = k_nxt + tid; pm_nxt = select(0u, 1u, gk < n_kv && key_valid(KEY_MASK[mask_base + gk])); }}"
+            );
+        }
         let _ = writeln!(s, "    }}");
     } else {
         let _ = writeln!(s, "  for (var k0 = 0u; k0 < max_k; k0 += {INNER}u) {{");
@@ -411,18 +497,49 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
             Some(half_buf),
             "k0",
             "n_kv",
-            |gk, c4| format!("let o = kv_base4 + {gk} * {d4}u + {c4}; va = K[o]; vb = V[o];"),
+            |gk, c4| {
+                if has_key_mask {
+                    format!(
+                        "if (key_valid(KEY_MASK[mask_base + {gk}])) {{ let o = kv_base4 + {gk} * {d4}u + {c4}; va = K[o]; vb = V[o]; }}"
+                    )
+                } else {
+                    format!("let o = kv_base4 + {gk} * {d4}u + {c4}; va = K[o]; vb = V[o];")
+                }
+            },
         );
+        if has_key_mask {
+            let _ = writeln!(
+                s,
+                "    if (tid < {INNER}u) {{ let gk = k0 + tid; Km[tid] = select(0u, 1u, gk < n_kv && key_valid(KEY_MASK[mask_base + gk])); }}"
+            );
+        }
         let _ = writeln!(s, "    workgroupBarrier();");
     }
 
-    let _ = writeln!(s, "    let all_ok = sg_rows_ok && (k0 + 32u <= n_kv){full_causal};");
+    let km_pfx = if double_buf { "km_cur + " } else { "" };
+    if has_key_mask {
+        if double_buf {
+            let _ = writeln!(s, "    let km_cur = (t & 1u) * {INNER}u;");
+        }
+        let _ = writeln!(
+            s,
+            "    let tile_k_all_ok = subgroupAll(Km[{km_pfx}lane] != 0u);\n\
+             \x20   let all_ok = sg_rows_ok && (k0 + 32u <= n_kv){full_causal} && tile_k_all_ok;"
+        );
+    } else {
+        let _ = writeln!(s, "    let all_ok = sg_rows_ok && (k0 + 32u <= n_kv){full_causal};");
+    }
     emit_coop_matmul_t(&mut s, "fq", slot_expr, 0, k_tiles, stride_d);
     for c in 0..16u32 {
         let _ = writeln!(s, "    var p_{c}: f32;");
     }
-    let dq_ok =
-        format!("let k_col = k0 + half * 16u + col; let ok = row_ok && (k_col < n_kv){causal_cond}; ");
+    let dq_ok = if has_key_mask {
+        format!(
+            "let lc = half * 16u + col; let k_col = k0 + lc; let ok = row_ok && (k_col < n_kv){causal_cond} && (Km[{km_pfx}lc] != 0u); "
+        )
+    } else {
+        format!("let k_col = k0 + half * 16u + col; let ok = row_ok && (k_col < n_kv){causal_cond}; ")
+    };
     emit_all_ok_16(&mut s, "    ", |s, c, masked| {
         let (ok_decl, p_expr) =
             if masked { (dq_ok.as_str(), "select(0.0, exp(sv - l_i), ok)") } else { ("", "exp(sv - l_i)") };
@@ -445,12 +562,19 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     if double_buf {
         let _ = writeln!(s, "    if (more) {{");
         emit_store_pair_regs(&mut s, "      ", hd, threads, stride_d, "nxt_off", half_buf);
+        if has_key_mask {
+            let _ = writeln!(
+                s,
+                "      let km_nxt = ((t + 1u) & 1u) * {INNER}u; if (tid < {INNER}u) {{ Km[km_nxt + tid] = pm_nxt; }}"
+            );
+        }
         let _ = writeln!(s, "      workgroupBarrier();\n    }}\n  }}");
     } else {
         let _ = writeln!(s, "    workgroupBarrier();\n  }}");
     }
 
-    emit_epilogue_vec4(&mut s, "dq", "DQ", "q_base4", "q0", "n_q", k_tiles, Some("scale"));
+    let q_valid = has_key_mask.then_some(q_row_valid as fn(&str) -> String);
+    emit_epilogue_vec4(&mut s, "dq", "DQ", "q_base4", "q0", "n_q", k_tiles, Some("scale"), q_valid);
     let _ = writeln!(s, "}}");
     s
 }
@@ -459,11 +583,12 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     let (hd, bc) = (clamp_hd(spec), clamp_outer_blk(spec, "OUTER"));
     let (n_sg, k_tiles, d4, stride_d) = (bc / 16, hd / 16, hd / 4, hd + PAD);
     let threads = 32 * n_sg;
-    let (causal, out_bnhd, need_dk, need_dv) = (
+    let (causal, out_bnhd, need_dk, need_dv, has_key_mask) = (
         spec.get_bool("CAUSAL"),
         spec.get_bool("OUT_BNHD"),
         spec.get_bool("NEED_DK"),
         spec.get_bool("NEED_DV"),
+        spec.get_bool("HAS_KEY_MASK"),
     );
 
     let (half_buf, ss_len, ps_len) = (INNER * stride_d, n_sg * SS_ELEMS_PER_SG, n_sg * PS_ELEMS_PER_SG);
@@ -480,14 +605,23 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     emit_coop_header(
         &mut s,
         true,
-        &bwd_reads("vec4<f16>"),
+        has_key_mask,
+        &bwd_reads("vec4<f16>", has_key_mask),
         &[("DK", "vec4<f16>"), ("DV", "vec4<f16>")],
         (buf_len, ss_len, ps_len),
         &format!("var<workgroup> Ls: array<f32, {INNER}>;\nvar<workgroup> Ds: array<f32, {INNER}>;\n"),
         (bc, hd, STRIDE_P),
         ("k0", "k_sg0", "k_row"),
     );
-    let _ = writeln!(s, "  let sg_k_ok = k_sg0 + 16u <= n_kv;");
+    if has_key_mask {
+        let _ = writeln!(
+            s,
+            "  let k_ok = (k_row < n_kv) && key_valid(KEY_MASK[mask_base + k_row]);\n\
+             \x20 let sg_k_ok = subgroupAll(k_ok);"
+        );
+    } else {
+        let _ = writeln!(s, "  let sg_k_ok = k_sg0 + 16u <= n_kv;");
+    }
 
     if !need_dk && !need_dv {
         let _ = writeln!(s, "}}");
@@ -495,11 +629,23 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     }
 
     emit_coop_stage_a(&mut s, "fk", bc, hd, threads, stride_d, "k0", "n_kv", |gk, c4| {
-        format!("va = K[kv_base4 + {gk} * {d4}u + {c4}];")
+        if has_key_mask {
+            format!(
+                "if (key_valid(KEY_MASK[mask_base + {gk}])) {{ va = K[kv_base4 + {gk} * {d4}u + {c4}]; }}"
+            )
+        } else {
+            format!("va = K[kv_base4 + {gk} * {d4}u + {c4}];")
+        }
     });
     if need_dk {
         emit_coop_stage_a(&mut s, "fv", bc, hd, threads, stride_d, "k0", "n_kv", |gk, c4| {
-            format!("va = V[kv_base4 + {gk} * {d4}u + {c4}];")
+            if has_key_mask {
+                format!(
+                    "if (key_valid(KEY_MASK[mask_base + {gk}])) {{ va = V[kv_base4 + {gk} * {d4}u + {c4}]; }}"
+                )
+            } else {
+                format!("va = V[kv_base4 + {gk} * {d4}u + {c4}];")
+            }
         });
         for dt in 0..k_tiles {
             let _ = writeln!(s, "  var dk_{dt} = coop_mat16x16<f32, C>();");
@@ -519,15 +665,16 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
 
     let _ = writeln!(s, "  for (var q0 = q0_start; q0 < n_q; q0 += {INNER}u) {{");
     emit_load_vec4(&mut s, "    ", INNER, hd, threads, stride_d, Some(half_buf), "q0", "n_q", |gq, c4| {
-        if out_bnhd {
+        let load = if out_bnhd {
             format!(
                 "va = Q[q_base4 + {gq} * {d4}u + {c4}]; vb = DO[((bi * n_q + {gq}) * heads + hi) * {d4}u + {c4}];"
             )
         } else {
             format!("let o = q_base4 + {gq} * {d4}u + {c4}; va = Q[o]; vb = DO[o];")
-        }
+        };
+        if has_key_mask { format!("if ({}) {{ {load} }}", q_row_valid(gq)) } else { load }
     });
-    s.push_str(&emit_load_ls_ds(INNER));
+    s.push_str(&emit_load_ls_ds(INNER, has_key_mask));
     let _ = writeln!(
         s,
         "    workgroupBarrier();\n\
@@ -547,8 +694,9 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     if need_dv {
         let _ = writeln!(s, "{p_ind}var lm = 0.0; var chk = 0.0;");
     }
+    let k_ok_expr = if has_key_mask { "k_ok" } else { "(k_row < n_kv)" };
     let dkv_ok = format!(
-        "let q_col = q0 + lc; let l_q = Ls[lc]; let ok = (k_row < n_kv) && (q_col < n_q) && lse_valid(l_q){causal_cond}; "
+        "let q_col = q0 + lc; let l_q = Ls[lc]; let ok = {k_ok_expr} && (q_col < n_q) && lse_valid(l_q){causal_cond}; "
     );
     emit_all_ok_16(&mut s, p_ind, |s, c, masked| {
         let tail = if need_dv { " lm = max(lm, pv); chk += pv;" } else { "" };
@@ -596,14 +744,15 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     }
     let _ = writeln!(s, "    workgroupBarrier();\n  }}");
 
+    let k_valid = has_key_mask.then_some(k_row_valid as fn(&str) -> String);
     if need_dk {
-        emit_epilogue_vec4(&mut s, "dk", "DK", "kv_base4", "k0", "n_kv", k_tiles, Some("scale"));
+        emit_epilogue_vec4(&mut s, "dk", "DK", "kv_base4", "k0", "n_kv", k_tiles, Some("scale"), k_valid);
         if need_dv {
             let _ = writeln!(s, "  subgroupBarrier();");
         }
     }
     if need_dv {
-        emit_epilogue_vec4(&mut s, "dv", "DV", "kv_base4", "k0", "n_kv", k_tiles, None);
+        emit_epilogue_vec4(&mut s, "dv", "DV", "kv_base4", "k0", "n_kv", k_tiles, None, k_valid);
     }
     let _ = writeln!(s, "}}");
     s
@@ -614,17 +763,29 @@ pub(super) fn dispatch_bwd_dq_coop(
     bwd_in: BwdIn<'_>,
     dq: &wgpu::Buffer,
     cfg: FlashAttnConfig,
+    num_win: Option<usize>,
 ) -> Result<()> {
-    let br = pick_outer(ctx, cfg, cfg.n_q, false);
+    let has_km = num_win.is_some();
+    let br = pick_outer(ctx, cfg, cfg.n_q, false, has_km);
     let spec = flash_base_spec(
         Spec::new()
             .u32("HD", cfg.head_dim as u32)
             .u32("OUTER", br)
-            .bool("DOUBLE_BUF", pick_dq_double_buf(ctx, cfg, br)),
+            .bool("DOUBLE_BUF", pick_dq_double_buf(ctx, cfg, br, has_km)),
         cfg,
         false,
     );
-    dispatch_flash_bwd(ctx, &FLASH_BWD_DQ_COOP, spec, bwd_in, &[dq], cfg, None, cfg.n_q.div_ceil(br as usize))
+    dispatch_flash_bwd(
+        ctx,
+        &FLASH_BWD_DQ_COOP,
+        spec,
+        bwd_in,
+        &[dq],
+        cfg,
+        None,
+        num_win,
+        cfg.n_q.div_ceil(br as usize),
+    )
 }
 
 pub(super) fn dispatch_bwd_dkv_coop(
@@ -633,8 +794,10 @@ pub(super) fn dispatch_bwd_dkv_coop(
     dk: Option<&wgpu::Buffer>,
     dv: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
+    num_win: Option<usize>,
 ) -> Result<()> {
-    let bc = pick_outer(ctx, cfg, cfg.n_kv, true);
+    let has_km = num_win.is_some();
+    let bc = pick_outer(ctx, cfg, cfg.n_kv, true, has_km);
     let spec = flash_base_spec(Spec::new().u32("HD", cfg.head_dim as u32).u32("OUTER", bc), cfg, false)
         .bool("NEED_DK", dk.is_some())
         .bool("NEED_DV", dv.is_some());
@@ -647,6 +810,7 @@ pub(super) fn dispatch_bwd_dkv_coop(
         &[dk.unwrap_or(d), dv.unwrap_or(d)],
         cfg,
         None,
+        num_win,
         cfg.n_kv.div_ceil(bc as usize),
     )
 }

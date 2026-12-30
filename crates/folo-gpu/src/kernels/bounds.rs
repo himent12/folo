@@ -221,6 +221,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "vit_win_unpart_bwd" => {
             req_bools(&["VEC4"]) && !spec.is_subgroups() && f16_match(&["G_F16", "OUT_F16"])
         }
+        _ if name.starts_with("flash_attn_") => super::flash_attn::flash_attn_fits(name, spec),
         "bias_act_fwd" => {
             u32_in("ACT", 0, 1)
                 && req_bools(&["HAS_BIAS", "VEC4"])
