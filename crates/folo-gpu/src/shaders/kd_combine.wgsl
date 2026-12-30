@@ -16,7 +16,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     if (lid == 0u) {
         var c = S[0].x * pf(2u); var d = S[0].y * pf(3u); var total = (c + d) * pf(4u);
         let bad = MISC[0] != 0u;
-        if (bad) { let nan = bitcast<f32>(0x7fc00000u); c = nan; d = nan; total = nan; }
+        if (bad) { let nan = qnan_f(); c = nan; d = nan; total = nan; }
         STATS[0] = c; STATS[1] = d; STATS[2] = select(0.0, 1.0, bad); STATS[3] = 0.0; TOTAL[0] = total;
     }
 }

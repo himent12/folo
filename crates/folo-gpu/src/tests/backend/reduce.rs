@@ -4,8 +4,8 @@ use folo_core::backend::{Backend, ReduceOp, View};
 use folo_core::{DType, Device, Tensor, autocast};
 
 use super::fixtures::{
-    FreshCtx, assert_close_t, assert_same, check_one, check_same, close_t, dev, f16_round, f32_t, f32_v,
-    force_no_subgroups, randn, to_dev,
+    FreshCtx, assert_close_t, assert_same, check, check_f16_fwd_bwd, check_one, check_same, close_t, dev,
+    f16_dtypes, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups, randn, to_dev,
 };
 use crate::tests::{read_pod, upload_pod};
 
@@ -44,6 +44,40 @@ fn reductions_and_softmax() {
         });
     }
     check_one(dev, &randn(&[2, 3, 160, 160], 13), 2e-3, 1e-4, "bn statistics", |t| t.sum([0, 2, 3], false));
+}
+
+/// The gradient of a bias shared by many tokens sums columns long enough to be split.
+#[test]
+fn bias_gradient_over_many_tokens_matches_cpu_and_finite_differences() {
+    let dev = dev!();
+    for (tokens, d) in [(4096usize, 48usize), (1031, 17)] {
+        let (x, b, tag) = (f16_randn(&[tokens, d], 31), f16_randn(&[d], 32), format!("bias {tokens}x{d}"));
+        let inputs = [x.clone(), b.clone()];
+        check(dev, &inputs, 2e-3, 1e-4, &tag, |v| v[0].add(&v[1]));
+        for &dt in f16_dtypes(dev) {
+            if dt == DType::F16 {
+                check_f16_fwd_bwd(dev, &inputs, 33, Some(2e-3), &[2e-3], &tag, |v| v[0].add(&v[1]));
+            }
+            // Quadratic in the bias, so the central difference is exact up to rounding even with a large step.
+            let xg = to_dev(&x, dev, dt);
+            let loss = |b: &Tensor| {
+                let y = f32_t(&xg.add(b).unwrap());
+                y.mul(&y).unwrap().mean([0usize], false).unwrap().sum_all().unwrap()
+            };
+            let bg = to_dev(&b, dev, dt).detach().requires_grad_();
+            let grad = f32_v(&f32_t(loss(&bg).backward().unwrap().get(&bg).unwrap()));
+            for j in [0, d / 2, d - 1] {
+                let at = |h: f32| {
+                    let mut v = f32_v(&b);
+                    v[j] += h;
+                    let moved = Tensor::from_vec(v, [d]).unwrap();
+                    f64::from(f32_v(&loss(&to_dev(&moved, dev, dt)))[0])
+                };
+                let num = at(0.5) - at(-0.5);
+                assert!((f64::from(grad[j]) - num).abs() < 5e-3, "{tag} {dt} [{j}]: {} vs {num}", grad[j]);
+            }
+        }
+    }
 }
 
 #[test]

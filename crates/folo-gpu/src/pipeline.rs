@@ -384,7 +384,7 @@ pub(crate) fn render(def: &KernelDef, spec: &Spec) -> String {
     format!("{}{}{}", spec.header(), PRELUDE, body)
 }
 
-/// Render a portable shader and check that it works without subgroup support.
+/// Render a portable shader and check that it works without subgroup support and in a browser.
 #[cfg(test)]
 #[track_caller]
 pub(crate) fn portable_wgsl(def: &KernelDef, spec: Spec) -> String {
@@ -396,7 +396,24 @@ pub(crate) fn portable_wgsl(def: &KernelDef, spec: Spec) -> String {
         def.name,
         spec.describe()
     );
+    check_browser(def.name, &spec, &wgsl)
+        .unwrap_or_else(|e| panic!("portable {} ({}): naga refuses it:\n{e}", def.name, spec.describe()));
     wgsl
+}
+
+/// Holds a shader of a test to the browser rules, or returns naga's error if it is not valid WGSL to begin with.
+/// `FOLO_GPU_TEST_WGSL_DIR` keeps the valid ones for `tests/tint.mjs`.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn check_browser(name: &str, spec: &Spec, src: &str) -> std::result::Result<(), String> {
+    let broken = crate::wgsl_strict::check(src)?;
+    let what = format!("{name} ({})", spec.describe());
+    assert!(broken.is_empty(), "{what}: Chrome would refuse this shader:\n{}", broken.join("\n"));
+    if let Some(dir) = std::env::var_os("FOLO_GPU_TEST_WGSL_DIR") {
+        let file = format!("{name}-{:016x}.wgsl", crate::pipeline_cache::checksum(src.as_bytes()));
+        std::fs::write(std::path::Path::new(&dir).join(file), src).expect("write the shader");
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -476,6 +493,9 @@ impl Kernel {
         #[cfg(not(target_arch = "wasm32"))]
         let t0 = trace::start();
         let src = render(def, spec);
+        // A shader that naga refuses is the device's to report.
+        #[cfg(test)]
+        let _ = check_browser(def.name, spec, &src);
         #[cfg(not(target_arch = "wasm32"))]
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

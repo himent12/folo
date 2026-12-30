@@ -8,8 +8,7 @@ fn adagn_lane_sum(v: vec4<f32>) -> f32 { if (VEC) { return (v.x + v.y) + (v.z + 
 fn lane_amax_bits(v: vec4<f32>) -> vec4<u32> { return bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu); }
 fn amax_bits_to_f32(am_u: vec4<u32>) -> f32 {
     let m = select(am_u.x, max(max(am_u.x, am_u.y), max(am_u.z, am_u.w)), VEC);
-    if (m >= 0x7f800000u) { return bitcast<f32>(0x7f800000u); }
-    return bitcast<f32>(m);
+    return bitcast<f32>(min(m, 0x7f800000u)); // NaN -> +inf, at run time: Tint rejects a constant infinity
 }
 fn adagn_lane_amax_or_inf(v: vec4<f32>) -> f32 { return amax_bits_to_f32(lane_amax_bits(v)); }
 fn adagn_tanh4(x: vec4<f32>) -> vec4<f32> {
@@ -93,8 +92,8 @@ fn stats_finish_shifted(k: f32, a4: vec4<f32>, s1: vec4<f32>, s2: vec4<f32>) -> 
     let d01 = r1 - r0; let m01 = r0 + 0.5 * d01; let q01 = q4.x + q4.y + (0.5 * k * d01) * d01;
     let d23 = r3 - r2; let m23 = r2 + 0.5 * d23; let q23 = q4.z + q4.w + (0.5 * k * d23) * d23;
     let d_all = m23 - m01;
-    let fin = (bitcast<vec4<u32>>(a4) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u);
-    return vec3<f32>(4.0 * k, a4.x + (m01 + 0.5 * d_all), select(bitcast<f32>(0x7fc00000u), q01 + q23 + (k * d_all) * d_all, all(fin)));
+    let fin = (bitcast<vec4<u32>>(a4) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u); let nan_bits = 0x7fc00000u;
+    return vec3<f32>(4.0 * k, a4.x + (m01 + 0.5 * d_all), select(bitcast<f32>(nan_bits), q01 + q23 + (k * d_all) * d_all, all(fin)));
 }
 fn stats_slice(base: u32, units: u32, lid: u32, valid: bool) -> vec4<f32> {
     if (!valid || lid >= units) { return vec4<f32>(0.0); }

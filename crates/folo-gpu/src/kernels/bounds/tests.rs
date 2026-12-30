@@ -20,10 +20,21 @@ macro_rules! check_cases {
             for name in [$($name),+] {
                 for s in [$($spec),+] {
                     assert_eq!(precompilable(name, &s), $want, "{name} {}", s.describe());
+                    if $want {
+                        browser_accepts(name, &s);
+                    }
                 }
             }
         )+
     };
+}
+
+/// Holds most kernels to the browser rules on machines without a GPU. A few of the specs name only the constants
+/// that a bound reads, so naga cannot parse their shaders and there is nothing to check.
+#[track_caller]
+fn browser_accepts(name: &str, spec: &Spec) {
+    let def = crate::kernels::find_def(name, spec).expect("a registered kernel");
+    let _ = crate::pipeline::check_browser(name, spec, &crate::pipeline::render(def, spec));
 }
 
 #[test]

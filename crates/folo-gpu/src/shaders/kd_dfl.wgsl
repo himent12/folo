@@ -35,7 +35,7 @@ fn anchor(i: u32) -> f32 {
     var u: array<f32, R>; var v: array<f32, R>; var et: array<f32, R>;
     for (var side = 0u; side < 4u; side++) {
         let base = (b * 4u + side) * R * na + a;
-        var mt = -3.40282347e38; var mq = -3.40282347e38; var ms = -3.40282347e38;
+        var mt = -3.4028234663852886e38; var mq = -3.4028234663852886e38; var ms = -3.4028234663852886e38;
         var live = 0u;
         for (var r = 0u; r < R; r++) {
             let k = base + r * na;

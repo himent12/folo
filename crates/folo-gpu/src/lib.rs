@@ -89,3 +89,5 @@ pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wgsl_strict;
