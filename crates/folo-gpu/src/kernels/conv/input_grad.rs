@@ -322,7 +322,7 @@ fn subpixel_fits(
 fn subpixel_eligible(ctx: &GpuContext, d: &Conv2dDesc, coop: bool) -> bool {
     let Some((m, k, n_cells, _)) = subpixel_dims(d) else { return false };
     let tile_mn = if coop {
-        coop::stride2_dx_tile(m, n_cells)
+        coop::stride2_dx_tile(m, n_cells, d.n * d.groups)
     } else {
         let mut g = GemmDesc::new(m, n_cells, k, false, false, d.n);
         g.batch = (d.n, d.groups);
@@ -550,14 +550,20 @@ mod tests {
     #[test]
     fn subpixel_respects_grid_and_binding_limits() {
         let normal = s2_desc(128, 80, 80, 128);
-        assert!(subpixel_fits(&normal, true, coop::stride2_dx_tile(4 * 128, 1600), 65_535, 128 << 20));
+        assert!(subpixel_fits(&normal, true, coop::stride2_dx_tile(4 * 128, 1600, 1), 65_535, 128 << 20));
         let huge_cin = s2_desc(1_100_000, 3, 3, 1);
-        assert!(!subpixel_fits(&huge_cin, true, coop::stride2_dx_tile(4 * 1_100_000, 4), 65_535, u64::MAX));
+        assert!(!subpixel_fits(
+            &huge_cin,
+            true,
+            coop::stride2_dx_tile(4 * 1_100_000, 4, 1),
+            65_535,
+            u64::MAX
+        ));
         let huge_hw = s2_desc(16, 8192, 4096, 16);
-        assert!(!subpixel_fits(&huge_hw, true, coop::stride2_dx_tile(64, 4096 * 2048), 65_535, u64::MAX));
+        assert!(!subpixel_fits(&huge_hw, true, coop::stride2_dx_tile(64, 4096 * 2048, 1), 65_535, u64::MAX));
         let big_w = s2_desc(2048, 8, 8, 2048);
-        assert!(!subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16), 65_535, 64 << 20));
-        assert!(subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16), 65_535, 128 << 20));
+        assert!(!subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16, 1), 65_535, 64 << 20));
+        assert!(subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16, 1), 65_535, 128 << 20));
         assert!(!subpixel_fits(&normal, false, (64, 64), 65_535, 128 << 20));
     }
 }

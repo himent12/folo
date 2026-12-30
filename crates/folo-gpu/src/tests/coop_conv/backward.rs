@@ -337,7 +337,7 @@ fn coop_conv_backward_large_scale_stays_finite() {
     let dx = zeros(&ctx, 32 * 6400, DType::F16);
     let tile =
         traced_tile(&ctx, || conv::conv2d_backward_input(&ctx, &d_sp, gg.raw(), gw.raw(), dx.raw()).unwrap());
-    assert!(tile == (64, 128) && dx.to_vec().unwrap().iter().all(|v| v.is_finite()));
+    assert!(tile == (64, 64) && dx.to_vec().unwrap().iter().all(|v| v.is_finite()));
     for (c, expect) in [
         ((16, 64, 40, 40, 128, 1, sq(1, 1, 0)), 16.0 * 1600.0 * 3.6e9),
         ((16, 3, 64, 64, 32, 1, sq(3, 2, 1)), 16.0 * 1024.0 * 3.6e9),

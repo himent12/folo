@@ -35,7 +35,8 @@ fn teacher_plans_and_shaders() {
         assert!(!wide_pointwise(&desc(32, side, 512, co)));
         assert!(!wide_pointwise(&Conv2dDesc { groups: 2, ..d }));
         assert!(!wide_pointwise(&Conv2dDesc { win: sq(3, 1, 1), ..d }));
-        let cfg = conv_tile(pick_config_weight_grad(co, ci), (co, ci), true, crowded(co, ci, 32));
+        let cfg =
+            conv_tile(pick_config_weight_grad(co, ci), (co, ci), true, crowded(co, ci, 32).then_some(10));
         assert_eq!(cfg, CoopConfig::C128X64_S4);
         let tile = (cfg.bm, cfg.bn, cfg.bk);
         assert!(!conv::can_pointwise_wgrad(&d, cfg.bk as usize, ci * co));

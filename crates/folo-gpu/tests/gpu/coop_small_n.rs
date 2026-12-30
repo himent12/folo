@@ -232,7 +232,7 @@ fn coop_p5_bk16_single_buf_and_thin_bypass_parity_vs_cpu() {
         ([16, 12, 32, 32, 16, 1], p1, si, "coop_gemm", &["BK=16", "DOUBLE_BUF=0"][..]),
         ([1, 16, 20, 20, 32, 1], p1, id, "coop_gemm", &["BK=16", "DOUBLE_BUF=0"][..]),
         ([1, 32, 20, 20, 384, 1], s1, si, "coop_gemm", &["BM=32", "BN=32", "FAST_DIV9=1"][..]),
-        ([1, 144, 20, 20, 384, 1], s1, si, "coop_gemm", &["BM=128", "BN=64", "FAST_DIV9=1"][..]),
+        ([1, 144, 20, 20, 384, 1], s1, si, "coop_gemm", &["BM=64", "BN=64", "FAST_DIV9=1"][..]),
         ([16, 32, 16, 16, 64, 1], s1, si, "coop_gemm", &["FAST_DIV9=1"][..]),
         ([1, 19, 13, 15, 29, 1], s1, id, "coop_gemm", &["FAST_DIV9=1"][..]),
         ([16, 16, 16, 16, 32, 1], s2, id, "coop_gemm", &["FAST_DIV9=1"][..]),

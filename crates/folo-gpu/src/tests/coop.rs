@@ -14,9 +14,10 @@ pub(super) fn coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)> {
     let ctx = CTX
         .get_or_init(|| {
             let base = super::ctx()?;
-            if coop_k::adapter_unavailable_reason(base.adapter()).is_some()
-                || !GpuOptions::from_env().enable_f16
-            {
+            let reason = coop_k::adapter_unavailable_reason(base.adapter())
+                .or_else(|| (!GpuOptions::from_env().enable_f16).then(|| "f16 is disabled".into()));
+            if let Some(reason) = reason {
+                eprintln!("skipping tensor-core tests on {}: {reason}", base.summary());
                 return None;
             }
             let opts = GpuOptions { tensor_cores: true, ..GpuOptions::from_env() };
@@ -219,20 +220,23 @@ fn crowded_and_split_gemms_take_the_large_tiles() {
 #[test]
 fn coop_gemm_keeps_non_finite_inputs_in_their_rows() {
     let (ctx, _g) = coop!();
-    let (m, n, k) = (70, 130, 45);
+    let (m, n) = (70, 130);
     let mut rng = Rng::new(55);
-    let (mut a, b) = (draw(&mut rng, m * k, 1.0, DType::F16), draw(&mut rng, n * k, 1.0, DType::F16));
-    a[k + 3] = f32::NAN;
-    a[65 * k + 44] = f32::INFINITY;
-    let (ga, gb) = (upload_tensor(&ctx, &a, DType::F16), upload_tensor(&ctx, &b, DType::F16));
-    for cfg in [CC::C64X128_S4, CC::C128X64_S4, CC::C64X64] {
-        for out in [DType::F16, DType::F32] {
-            let gc = zeros(&ctx, m * n, out);
-            let d = fd(m, n, k, false, true, 1);
-            coop_k::gemm(&ctx, &d, out, ga.raw(), gb.raw(), None, gc.raw(), Some(cfg)).unwrap();
-            for (i, row) in gc.to_vec().unwrap().chunks(n).enumerate() {
-                let bad = row.iter().filter(|v| !v.is_finite()).count();
-                assert_eq!(bad, if i == 1 || i == 65 { n } else { 0 }, "{cfg:?} {out:?} row {i}");
+    // Scalar staging, then `vec4<f16>` staging.
+    for k in [45, 48] {
+        let (mut a, b) = (draw(&mut rng, m * k, 1.0, DType::F16), draw(&mut rng, n * k, 1.0, DType::F16));
+        a[k + 3] = f32::NAN;
+        a[65 * k + 44] = f32::INFINITY;
+        let (ga, gb) = (upload_tensor(&ctx, &a, DType::F16), upload_tensor(&ctx, &b, DType::F16));
+        for cfg in [CC::C64X128_S4, CC::C128X64_S4, CC::C64X64] {
+            for out in [DType::F16, DType::F32] {
+                let gc = zeros(&ctx, m * n, out);
+                let d = fd(m, n, k, false, true, 1);
+                coop_k::gemm(&ctx, &d, out, ga.raw(), gb.raw(), None, gc.raw(), Some(cfg)).unwrap();
+                for (i, row) in gc.to_vec().unwrap().chunks(n).enumerate() {
+                    let bad = row.iter().filter(|v| !v.is_finite()).count();
+                    assert_eq!(bad, if i == 1 || i == 65 { n } else { 0 }, "{cfg:?} {out:?} k {k} row {i}");
+                }
             }
         }
     }
@@ -276,7 +280,9 @@ fn coop_rejects_misuse() {
     let (d64, bad) = (fd(64, 64, 64, false, false, 1), CC { bm: 48, bn: 128, bk: 32, wgm: 2, wgn: 4 });
     assert!(coop_k::gemm(&ctx, &d32, DType::F32, buf.raw(), buf.raw(), None, buf.raw(), None).is_err());
     assert!(coop_k::gemm(&ctx, &d64, DType::F16, sm.raw(), sm.raw(), None, sm.raw(), None).is_err());
-    assert!(coop_k::gemm(&ctx, &d, DType::F16, ok.raw(), ok.raw(), None, ok.raw(), Some(bad)).is_err());
+    for bad in [bad, CC { bm: u32::MAX, ..bad }, CC { bn: u32::MAX, ..bad }] {
+        assert!(coop_k::gemm(&ctx, &d, DType::F16, ok.raw(), ok.raw(), None, ok.raw(), Some(bad)).is_err());
+    }
     let plain = super::ctx().unwrap();
     if !plain.caps().coop_f16 {
         let p = zeros(&plain, 64, DType::F16);

@@ -1,6 +1,7 @@
 //! Whether a device can run the tensor-core kernels: adapter checks, wgpu's experimental opt-in (with the
 //! safety conditions FOLO keeps), and the start-up self-test against a CPU reference.
 
+use super::CoopConfig;
 use super::matmul::encode_gemm;
 #[cfg(doc)]
 use super::shader::gen_coop;
@@ -117,7 +118,7 @@ fn check_mat(
 }
 
 /// Runs start-up tensor-core self-tests against CPU references (16×16 probe, ragged bias+SiLU GEMM in f32/f16,
-/// and transposed column-major `coopLoad` GEMM).
+/// transposed column-major `coopLoad` GEMM, and a two-step single-buffered GEMM staged as `vec4<f16>`).
 pub(crate) fn self_test(ctx: &GpuContext) -> Result<()> {
     let a: Vec<f32> = (0..256).map(|i| ((i * 7 % 13) as f32 - 6.0) / 4.0).collect();
     let b: Vec<f32> = (0..256).map(|i| ((i * 5 % 11) as f32 - 5.0) / 8.0).collect();
@@ -173,5 +174,23 @@ pub(crate) fn self_test(ctx: &GpuContext) -> Result<()> {
     let got_t: Vec<f32> = bytemuck::pod_collect_to_vec(&ctx.read(gct.raw(), 0, DType::F32.bytes(mt * nt))?);
     check_mat(&got_t, mt, nt, 1e-4, "transposed GEMM", |i, j| {
         (0..kt).map(|k| at[k * mt + i] * bt[j * kt + k]).sum()
+    })?;
+
+    let cfg = CoopConfig::C64X128_S4;
+    if cfg.workgroup_bytes_for(false, false, false) > ctx.caps().max_workgroup_storage {
+        return Ok(());
+    }
+    let (m, n, kd) = (64, 128, 48);
+    let a: Vec<f32> = (0..m * kd).map(|i| ((i * 7 % 17) as f32 - 8.0) / 8.0).collect();
+    let b: Vec<f32> = (0..n * kd).map(|i| ((i * 5 % 19) as f32 - 9.0) / 16.0).collect();
+    let d = GemmDesc { dtype: DType::F16, ..GemmDesc::new(m, n, kd, false, true, 1) };
+    let (ga, gb) = (ctx.upload(&to_f16_bytes(&a))?, ctx.upload(&to_f16_bytes(&b))?);
+    let gc = ctx.alloc(DType::F32.bytes(m * n))?;
+    if !encode_gemm(ctx, &d, DType::F32, ga.raw(), gb.raw(), ctx.dummy(), gc.raw(), Some(cfg))? {
+        return Err(GpuError::Wgpu(ctx.tensor_cores_status()));
+    }
+    let got: Vec<f32> = bytemuck::pod_collect_to_vec(&ctx.read(gc.raw(), 0, DType::F32.bytes(m * n))?);
+    check_mat(&got, m, n, 1e-4, "vec4-staged GEMM", |i, j| {
+        (0..kd).map(|k| a[i * kd + k] * b[j * kd + k]).sum()
     })
 }
