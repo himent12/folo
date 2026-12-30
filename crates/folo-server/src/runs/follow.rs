@@ -82,6 +82,8 @@ pub(super) fn trim_line(line: &[u8]) -> &[u8] {
 }
 
 /// The volume and the number of `file` on it. They stay the same while it grows, and a file renamed over it has others.
+/// Windows may not know them, and on ReFS two files can share a number: then only the other checks of
+/// [`Follow::holds`] tell a replaced file.
 #[cfg(unix)]
 fn file_id(_: &File, meta: &Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
