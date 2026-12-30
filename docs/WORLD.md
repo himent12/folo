@@ -280,6 +280,7 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   frozen `WorldVae` to `WorldTrainer::new_latent` (or reusing a pre-built `LatentEpisodeCache`) encodes every
   training episode once up front in `no_grad` batches sized automatically by `auto_latent_encode_batch` to stay
   within the 64 MiB GPU binding budget (optionally pre-encoding horizontally flipped frames when `augment.flip_lr > 0`).
+  The CPU pool decodes the frames of a batch in parallel while the GPU still encodes up to three earlier ones.
   Subsequent epochs slice compact host `f32` latent tensors directly without re-running `WorldVae::encode`. A
   deterministic 64-bit FNV-1a VAE fingerprint covering config, `latent_scale`, and every parameter tensor is verified
   on cache reuse and checkpoint resume so mismatched VAEs or recalibrated scales are rejected early.
@@ -350,8 +351,10 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
 - **Schedule:** Warmup-Stable-Decay (`DecayKind::Wsd`, cosine tail over the final 20%) with
   `warmup_bias_lr = 0.0`.
 - **EMA:** `PC-PEMA` (`ModelEma::with_power`, updated via `update_with_lf` coupled to the schedule LR factor).
-- **AMP:** Optional `folo_core::autocast` + `GradScaler` + `GradAccumulator::unscale_clip`, skipping
-  optimizer/EMA/schedule updates on non-finite gradients.
+- **AMP:** Optional `folo_core::autocast` + `GradScaler`, skipping optimizer/EMA/schedule updates on
+  non-finite gradients.
+- **Host waits:** The losses and the finite check of the gradients come back in
+  [one readback per optimizer step](#one-readback-per-optimizer-step), also with gradient accumulation.
 - **Truncated BPTT (`WorldTrainConfig::bptt_steps`):** Default `1` (single-step Markov). Setting
   `bptt_steps > 1` (e.g. `4`–`9`) configures `SequenceLoader` with `rollout_len = bptt_steps` and unrolls
   `FlowObjective::compute_loss_with_memory` sequentially across consecutive steps, threading autograd
@@ -1428,8 +1431,7 @@ action prefix once under shared noise, because a state then depends only on the 
 to it. Four actions over four steps take `4 + 16 + 64 + 256 = 340` branch steps, not `4 × 256 = 1024`.
 It drains the scores after each step of the tree. Independent noise, custom scorers and searches
 over one step or that fit in one batch still roll every sequence out in full and drain at chunk
-boundaries. The search copies a prefix's recurrent memory before it branches, so a model may reuse its
-memory output buffers. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
+boundaries. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
 either way, 1024 here.
 
 Each queued pair contains the symlog reward and two termination logits. With batch width
@@ -1439,6 +1441,13 @@ Only active lanes are transferred. The queue retains no frames, action histories
 The CPU decodes scores in transition order, keeping separate F64 probabilities for termination
 and survival. A bad prediction can be detected after later steps have run, but an error
 restores the previous rollout state and leaves the warm start unchanged.
+
+A custom model may write its next memory into an output buffer it has already returned, also when every
+branch views the same buffer. Every planner copies the memory of a state it returns to: the root, a prefix
+before it branches, a beam that waits for the next step and the state restored after an error. Within one
+solve, the sampler copies the incoming memory before the first of several velocity evaluations, and the
+memory it returns when guidance or `antithetic_mean` still runs evaluations after it. Built-in models return
+fresh memory, so their solves skip both copies.
 
 Run `FOLO_GPU_BACKEND=vulkan cargo bench -p folo-world --bench planner` for decision latency,
 waits, submissions and replays. The counts cover all ten timed decisions. The standard
@@ -1503,6 +1512,53 @@ The search waits more often because it reads the scores of every tree step: 7 ti
 instead of 4 at batch 64, and 22 instead of 16 at batch 16. The code of the other planners did not
 change, yet their results moved between −10% and +14% in the same runs. The cause is unknown, so treat
 changes of that size as inconclusive.
+
+### One readback per optimizer step
+
+A training step used to wait for the GPU twice: for its losses, then for the finite check of the
+gradients. The value head also waited for every target/eval batch and the latent cache for every chunk and
+each VAE weight. Now:
+
+- [`window.rs`](../crates/folo-world/src/train/window.rs) keeps the losses of all microbatches on the
+  device and reads them together with the finite flag of the unscaled gradients. Clipping runs while the
+  host waits. If a loss or gradient is not finite, the step is skipped and the AMP scale backs off as before.
+- The backward pass frees each activation once it has been used, which lowers peak memory.
+- The VAE trainer, value head and latent cache decode the frames of a batch on the CPU pool.
+- VAE evaluation, value targets and the latent cache leave up to three results in flight while the
+  next batch is prepared. The VAE fingerprint reads all weights in one submission and keeps its value.
+
+`benches/training.rs` ran on an RTX 4080 SUPER (Vulkan, tensor cores on, Windows), alternating
+executables of `0a8e25f21` and this change for six pairs per case. Values are medians of the runs' median ms
+per optimizer step or batch, including data loading. The new version was faster in all six pairs of every case.
+
+| Case | Before, ms | After, ms | Change | Peak memory, MiB | Waits per step |
+|---|---:|---:|---:|---:|---:|
+| Latent cache, 256×256, B=8, PNG frames | 7.96 | 4.50 | −44% | 180 → 180 | 11.8 → 0.5 |
+| Latent cache, raw frames | 6.89 | 4.39 | −36% | 180 → 180 | 11.8 → 0.8 |
+| VAE evaluation, 256×256, B=4, F32, PNG | 5.80 | 3.35 | −42% | 131 → 131 | 1.0 → 0.9 |
+| VAE evaluation, raw | 5.21 | 3.34 | −36% | 131 → 131 | 1.0 → 0.9 |
+| VAE training, 256×256, B=4, AMP, PNG | 10.90 | 9.36 | −14% | 391 → 343 | 2.3 → 1.3 |
+| VAE training, 256×256, B=4, AMP, raw | 9.75 | 8.72 | −11% | 391 → 343 | 2.3 → 1.3 |
+| VAE training, 64×64, B=16, F32 | 7.08 | 6.62 | −6% | 199 → 161 | 2.3 → 1.3 |
+| VAE training, 64×64, B=16, AMP | 4.48 | 4.13 | −8% | 138 → 113 | 2.3 → 1.3 |
+| Value head, 64×64, B=32, F32 | 6.32 | 5.92 | −6% | 24 → 20 | 5.7 → 1.5 |
+| Value head, AMP | 6.31 | 5.79 | −8% | 16 → 15 | 5.7 → 1.5 |
+| UNet Nano, 64×64, B=16, F32 | 24.79 | 23.77 | −4% | 563 → 473 | 2.0 → 1.0 |
+| UNet Nano, AMP | 15.24 | 13.71 | −10% | 398 → 336 | 2.0 → 1.0 |
+| UNet Nano, AMP, 2 × B=8 accumulated | 16.65 | 15.30 | −8% | 288 → 251 | 3.0 → 1.0 |
+| UNet Nano, AMP, B=8, memory, `bptt_steps = 2` | 17.20 | 16.30 | −5% | 403 → 323 | 2.0 → 1.0 |
+| UNet Nano on 32×32×8 latents, B=16, AMP | 8.47 | 7.84 | −7% | 248 → 196 | 2.0 → 0.9 |
+
+Earlier rounds ran next to other builds and GPU jobs and were too noisy to show the UNet's gain: the new
+version won 37 of 60 pairs. GPU kernels take most of that step, so on a busy computer expect the lower
+memory use but not a visible speedup.
+
+A pipelined case still waits once per batch when the GPU is slower than the CPU, but the two then work at
+the same time.
+
+Losses and final weights were bit-identical in every VAE, value-head and cache run, and for all three
+trainers on the CPU. GPU UNet training differs from run to run in both versions, so there the unit tests
+compare the new readback with separate ones bit for bit.
 
 ### Batched GPU evaluation (`WorldEvaluator`, `eval_batch_size = 1` vs `4` vs `8`)
 

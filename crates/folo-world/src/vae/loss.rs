@@ -4,7 +4,7 @@
 use folo_core::{DType, Tensor, with_autocast};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::download_packed_scalars;
+use crate::codec::PackedScalars;
 use crate::error::{Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32};
 use crate::flow::{charbonnier_mean, charbonnier_mean_from_sq};
 use crate::model::match_dtype;
@@ -127,6 +127,21 @@ impl VaeLoss {
         mu: &Tensor,
         logvar: &Tensor,
     ) -> Result<Self> {
+        let (total, scalars) = Self::compute_deferred(cfg, recon, target, mu, logvar)?;
+        let [total_value, mse, kl, l1, grad, ssim_loss, laplacian] = scalars.finish()?;
+        let psnr = mse_to_psnr(mse);
+        Ok(Self { total, l1, mse, grad, ssim_loss, laplacian, kl, total_value, psnr })
+    }
+
+    /// [`Self::compute`] without waiting for the device. The scalars are
+    /// `[total, mse, kl, l1, grad, ssim_loss, laplacian]`.
+    pub(super) fn compute_deferred(
+        cfg: &VaeLossConfig,
+        recon: &Tensor,
+        target: &Tensor,
+        mu: &Tensor,
+        logvar: &Tensor,
+    ) -> Result<(Tensor, PackedScalars<7>)> {
         cfg.validate()?;
         let (_, _, h, w) = expect_dims!(recon, dims4, "VaeLoss: recon must be [B, 3, H, W]")?;
         invalid_if!(
@@ -142,7 +157,7 @@ impl VaeLoss {
             logvar.dims()
         );
 
-        with_autocast(false, || -> Result<Self> {
+        with_autocast(false, || -> Result<(Tensor, PackedScalars<7>)> {
             let recon_f32 = match_dtype(recon, DType::F32)?;
             let target_f32 = match_dtype(target, DType::F32)?;
             let mu_f32 = match_dtype(mu, DType::F32)?;
@@ -217,17 +232,16 @@ impl VaeLoss {
             let total =
                 total.ok_or_else(|| WorldError::Invalid("VaeLoss produced no active terms".into()))?;
 
-            let [l1, mse, kl, total_value, grad, ssim_loss, laplacian] = download_packed_scalars([
-                Some(&l1_t),
+            let scalars = PackedScalars::new([
+                Some(&total),
                 Some(&mse_t),
                 Some(&kl_t),
-                Some(&total),
+                Some(&l1_t),
                 grad_t.as_ref(),
                 ssim_t.as_ref(),
                 laplacian_t.as_ref(),
             ])?;
-            let psnr = mse_to_psnr(mse);
-            Ok(Self { total, l1, mse, grad, ssim_loss, laplacian, kl, total_value, psnr })
+            Ok((total, scalars))
         })
     }
 }

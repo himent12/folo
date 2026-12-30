@@ -35,6 +35,7 @@ use folo_data::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::batched_rollout::helpers::own_memory;
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
 use crate::config::WorldActionConfig;
 use crate::error::{
@@ -619,10 +620,10 @@ impl<W: WorldModel> WorldPlanner<W> {
         reset: impl FnOnce(&mut Self) -> Result<()>,
         scorer: Option<&mut (dyn BranchScorer + 'a)>,
     ) -> Result<PlanResult> {
-        let prev_engine = self.engine.fork_state();
+        let prev_engine = snapshot_state(&self.engine)?;
         let res = (|| {
             reset(self)?;
-            let root_state = self.engine.fork_state();
+            let root_state = snapshot_state(&self.engine)?;
             self.plan_from_batched_root(&root_state, scorer)
         })();
         if res.is_err() {
@@ -685,6 +686,13 @@ impl<W: WorldModel> WorldPlanner<W> {
         self.ws.commit(&self.config, effective_step, next_ws);
         Ok(result)
     }
+}
+
+/// Engine state to return to after other branches have run. The engine computes everything but the memory itself.
+fn snapshot_state<W: WorldModel>(engine: &BatchedRolloutEngine<W>) -> Result<BatchedRolloutState> {
+    let mut state = engine.fork_state();
+    own_memory(&mut state.memory)?;
+    Ok(state)
 }
 
 pub(crate) fn validate_action_space_matches_model(

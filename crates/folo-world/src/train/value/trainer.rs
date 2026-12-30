@@ -1,7 +1,7 @@
 //! Native TD(λ) + slow EMA target network trainer ([`ValueHeadTrainer`]) for [`WorldValueHead`].
 
 use folo_core::rng::Rng;
-use folo_core::{Device, Tensor, no_grad, with_autocast};
+use folo_core::{Tensor, no_grad, with_autocast};
 use folo_data::world::{DoneFlag, WorldDataset};
 use folo_nn::amp::GradScaler;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer};
@@ -12,7 +12,7 @@ use super::{
     ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig, ValueHeadTrainReport, compute_lambda_returns,
     extract_value_transitions,
 };
-use crate::codec::{PIXEL_IDENTITY_CODEC, SpatialCodec, tensor_to_cpu_f32, to_device_if_needed};
+use crate::codec::{PIXEL_IDENTITY_CODEC, PackedScalars, ReadbackQueue, SpatialCodec, to_device_if_needed};
 use crate::error::{Result, WorldError, check_divisible_hw};
 use crate::model::WorldValueHead;
 use crate::train::latent::LatentEpisodeCache;
@@ -226,28 +226,31 @@ impl ValueHeadTrainer {
         let _ng = no_grad();
         self.target_model.eval();
         let eval_bs = self.cfg.batch_size.max(self.cfg.encode_batch_size);
-        let mut all_targets = Vec::with_capacity(self.episodes.len());
+        let mut boot_vals: Vec<Vec<f32>> =
+            self.episodes.iter().map(|ep| Vec::with_capacity(ep.num_frames)).collect();
+        let mut values = ReadbackQueue::new(|ep_idx: usize, vals: Vec<f32>| {
+            boot_vals[ep_idx].extend(vals);
+            Ok(())
+        });
 
         with_autocast(false, || -> Result<()> {
             for (ep_idx, ep) in self.episodes.iter().enumerate() {
-                let mut boot_vals = Vec::with_capacity(ep.num_frames);
                 let frame_coords: Vec<(usize, usize)> = (0..ep.num_frames).map(|t| (ep_idx, t)).collect();
                 for chunk in frame_coords.chunks(eval_bs) {
                     let x = self.pack_state_batch(chunk)?;
-                    boot_vals.extend(tensor_to_cpu_f32(&self.target_model.predict_value(&x)?)?);
+                    values.push(ep_idx, &self.target_model.predict_value(&x)?)?;
                 }
-                let returns = compute_lambda_returns(
-                    &ep.rewards,
-                    &ep.dones,
-                    &boot_vals,
-                    self.cfg.gamma,
-                    self.cfg.lambda,
-                )?;
-                all_targets.push(returns);
             }
             Ok(())
         })?;
-        Ok(all_targets)
+        values.finish()?;
+        self.episodes
+            .iter()
+            .zip(&boot_vals)
+            .map(|(ep, boot)| {
+                compute_lambda_returns(&ep.rewards, &ep.dones, boot, self.cfg.gamma, self.cfg.lambda)
+            })
+            .collect()
     }
 
     fn evaluate_against_targets(&self, ep_targets: &[Vec<f32>]) -> Result<(f32, f32, f32, f32, f32)> {
@@ -258,6 +261,19 @@ impl ValueHeadTrainer {
 
         let (mut sum_ce, mut sum_mse, mut sum_mae, mut sum_pred, mut sum_tgt) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
         let mut count = 0usize;
+        let mut scores = ReadbackQueue::new(|tgt_vec: Vec<f32>, packed_vals: Vec<f32>| {
+            let n = tgt_vec.len();
+            sum_ce += f64::from(packed_vals[0]) * (n as f64);
+            for (&p, &t) in packed_vals[1..].iter().zip(&tgt_vec) {
+                let diff = f64::from(p) - f64::from(t);
+                sum_mse += diff * diff;
+                sum_mae += diff.abs();
+                sum_pred += f64::from(p);
+                sum_tgt += f64::from(t);
+            }
+            count += n;
+            Ok(())
+        });
 
         with_autocast(false, || -> Result<()> {
             for chunk in coords.chunks(eval_bs) {
@@ -270,23 +286,11 @@ impl ValueHeadTrainer {
                 let logits = self.model.forward_logits(&x)?;
                 let ce = self.model.loss_from_logits(&logits, &y)?;
                 let pred = self.model.decode_logits(&logits)?;
-                let packed_vals = tensor_to_cpu_f32(&Tensor::cat(&[ce.reshape([1])?, pred], 0)?)?;
-                let ce_val = packed_vals[0];
-                let pred_vec = &packed_vals[1..];
-
-                let n = chunk.len();
-                sum_ce += f64::from(ce_val) * (n as f64);
-                for (&p, &t) in pred_vec.iter().zip(&tgt_vec) {
-                    let diff = f64::from(p) - f64::from(t);
-                    sum_mse += diff * diff;
-                    sum_mae += diff.abs();
-                    sum_pred += f64::from(p);
-                    sum_tgt += f64::from(t);
-                }
-                count += n;
+                scores.push(tgt_vec, &Tensor::cat(&[ce.reshape([1])?, pred], 0)?)?;
             }
             Ok(())
         })?;
+        scores.finish()?;
 
         let denom = count.max(1) as f64;
         Ok((
@@ -336,13 +340,13 @@ impl ValueHeadTrainer {
             let logits = self.model.forward_logits(batch_x)?;
             self.model.loss_from_logits(&logits, batch_y)
         })?;
-        let loss_val = to_device_if_needed(loss_tensor.clone(), Device::Cpu)?.item::<f32>()?;
+        let scalars = PackedScalars::new([Some(&loss_tensor)])?;
         let model = &self.model;
         let target_model = &self.target_model;
         let decay = self.cfg.target_ema_decay;
-        backward_and_step(
-            &loss_tensor,
-            loss_val.is_finite(),
+        let [loss] = backward_and_step(
+            loss_tensor,
+            scalars,
             &mut self.acc,
             self.scaler.as_mut(),
             &mut self.optimizer,
@@ -350,7 +354,7 @@ impl ValueHeadTrainer {
             f64::from(self.cfg.grad_clip),
             |_| ema_update_target(target_model, model, decay),
         )?;
-        Ok(loss_val)
+        Ok(loss)
     }
 }
 

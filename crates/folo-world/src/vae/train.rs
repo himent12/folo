@@ -22,7 +22,8 @@ use super::io::{WorldVaeMeta, load_world_vae, save_world_vae};
 use super::loss::{VaeLoss, VaeLossConfig, mse_to_psnr};
 use super::model::WorldVae;
 use crate::codec::{
-    SpatialCodec, tensor_to_cpu_f32, to_device_if_needed, unpack_rgb24_to_chw_01, with_dataset_rgb24,
+    ReadbackQueue, SpatialCodec, decode_in_parallel, tensor_to_cpu_f32, to_device_if_needed,
+    unpack_rgb24_to_chw_01, with_dataset_rgb24,
 };
 use crate::error::Result;
 use crate::train::{
@@ -369,6 +370,11 @@ impl WorldVaeTrainer {
         with_autocast(false, || -> Result<f32> {
             let mut total_sq_err = 0.0f64;
             let mut total_elems = 0u64;
+            let mut errors = ReadbackQueue::new(|n: u64, mse: Vec<f32>| {
+                total_sq_err += (mse[0] as f64) * (n as f64);
+                total_elems += n;
+                Ok(())
+            });
             for (idx, chunk) in val_frames.chunks(self.cfg.batch_size).enumerate() {
                 if self.cfg.eval_max_batches > 0 && idx >= self.cfg.eval_max_batches {
                     break;
@@ -378,11 +384,9 @@ impl WorldVaeTrainer {
                 let z = eval_model.encode(&frames)?;
                 let recon = eval_model.decode(&z)?;
                 let diff = recon.to_dtype(DType::F32)?.sub(&frames.to_dtype(DType::F32)?)?;
-                let mse = diff.square()?.mean_all()?.to_device(Device::Cpu)?.item::<f32>()?;
-                let n = frames.numel() as u64;
-                total_sq_err += (mse as f64) * (n as f64);
-                total_elems += n;
+                errors.push(frames.numel() as u64, &diff.square()?.mean_all()?)?;
             }
+            errors.finish()?;
             invalid_if!(total_elems == 0, "WorldVaeTrainer::evaluate: dataset contains no frames");
             let mean_mse = (total_sq_err / (total_elems as f64)) as f32;
             Ok(mse_to_psnr(mean_mse))
@@ -426,12 +430,11 @@ impl WorldVaeTrainer {
                 }
                 let b = chunk_idx.len();
                 let frames = self.load_train_chunk(chunk_idx)?;
-                let loss = self.step_batch(&frames, &epoch_loss_cfg)?;
-                let rank = (loss.total_value as f64)
-                    + if delta_kl_w != 0.0 { delta_kl_w * (loss.kl as f64) } else { 0.0 };
-                sum_loss += (loss.total_value as f64) * (b as f64);
+                let [total, mse, kl] = self.step_batch(&frames, &epoch_loss_cfg)?.map(f64::from);
+                let rank = total + if delta_kl_w != 0.0 { delta_kl_w * kl } else { 0.0 };
+                sum_loss += total * (b as f64);
                 sum_rank_loss += rank * (b as f64);
-                sum_mse += (loss.mse as f64) * (b as f64);
+                sum_mse += mse * (b as f64);
                 samples += b as u64;
             }
             if stopped {
@@ -605,24 +608,25 @@ impl WorldVaeTrainer {
         Ok((latent_scale, false))
     }
 
-    fn step_batch(&mut self, frames: &Tensor, loss_cfg: &VaeLossConfig) -> Result<VaeLoss> {
+    /// Take one optimizer step and return the total loss, MSE and KL.
+    fn step_batch(&mut self, frames: &Tensor, loss_cfg: &VaeLossConfig) -> Result<[f32; 3]> {
         let (enc_input, recon_target) = if self.cfg.augment.is_active() {
             augment_vae_pair(frames, &self.cfg.augment, &mut self.aug_rng)?
         } else {
             (frames.clone(), frames.clone())
         };
-        let loss = {
+        let (loss, scalars) = {
             let _amp = self.cfg.amp.then(folo_core::autocast);
             let (mu, logvar) = self.model.encode_dist(&enc_input)?;
             let z = self.model.reparameterize(&mu, &logvar, &mut self.rng)?;
             let recon = self.model.decode_unscaled(&z)?;
-            VaeLoss::compute(loss_cfg, &recon, &recon_target, &mu, &logvar)?
+            VaeLoss::compute_deferred(loss_cfg, &recon, &recon_target, &mu, &logvar)?
         };
         let model = &self.model;
         let ema = &mut self.ema;
-        backward_and_step(
-            &loss.total,
-            loss.total_value.is_finite(),
+        let [total, mse, kl, ..] = backward_and_step(
+            loss,
+            scalars,
             &mut self.acc,
             self.scaler.as_mut(),
             &mut self.optimizer,
@@ -635,7 +639,7 @@ impl WorldVaeTrainer {
                 Ok(())
             },
         )?;
-        Ok(loss)
+        Ok([total, mse, kl])
     }
 
     fn is_stopped(&self) -> bool {
@@ -673,12 +677,12 @@ fn load_frame_batch(
     if let Some(ram) = cache {
         ram.fill_chw_01_batch(coords, &mut buf)?;
     } else {
-        for (bi, &(ep, fi)) in coords.iter().enumerate() {
-            let dst = &mut buf[bi * frame_elems..(bi + 1) * frame_elems];
+        let jobs = coords.iter().zip(buf.chunks_exact_mut(frame_elems)).collect();
+        decode_in_parallel(jobs, |(&(ep, fi), dst)| {
             with_dataset_rgb24(ds, ep, fi, target_size, "WorldVaeTrainer", |rgb| {
                 unpack_rgb24_to_chw_01(rgb, w, h, false, dst);
-            })?;
-        }
+            })
+        })?;
     }
     to_device_if_needed(Tensor::from_vec(buf, [b, 3, h, w])?, device)
 }

@@ -2,14 +2,13 @@
 
 mod self_forcing;
 
-use folo_api::WorldLoss;
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, with_autocast};
 use folo_data::world::SequenceBatch;
 
 use self_forcing::{apply_bptt_self_forcing, select_bptt_sf_lanes};
 
-use crate::codec::to_device_dtype;
+use crate::codec::{PackedScalars, to_device_dtype};
 use crate::config::WorldModelConfig;
 use crate::error::Result;
 use crate::flow::{FlowLossTensors, FlowObjective, apply_context_noise};
@@ -44,8 +43,7 @@ pub(super) struct BpttOptions {
 /// (`no_grad`) 1-step `t = 0` prediction from step `k - 1` (clamped to `[-1, 1]` in pixel space,
 /// unclamped when `model_cfg.latent_space == true`), while keeping differentiable recurrent memory
 /// state `h_k` threaded cleanly through BPTT autograd. All scalar loss components accumulate
-/// on-device across the unroll and are downloaded in a single packed GPU->CPU transfer before
-/// returning.
+/// on-device across the unroll and are returned packed for a single readback.
 pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
     objective: &FlowObjective,
     model: &W,
@@ -54,7 +52,7 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
     model_cfg: &WorldModelConfig,
     opts: BpttOptions,
     flow_rng: &mut Rng,
-) -> Result<(Option<Tensor>, WorldLoss, bool)> {
+) -> Result<(Tensor, PackedScalars<6>)> {
     let bptt_steps = opts.bptt_steps;
     let device = opts.device;
     let [b, t, _, _, _] = batch.shape;
@@ -154,28 +152,22 @@ pub(super) fn compute_bptt_microbatch<W: WorldModel + ?Sized>(
     let inv_k = 1.0f32 / (bptt_steps as f32);
     let scale =
         |t: Tensor| -> Result<Tensor> { if bptt_steps > 1 { Ok(t.mul_scalar(inv_k)?) } else { Ok(t) } };
-    let (avg_tensor, packed) = with_autocast(false, || -> Result<(Tensor, FlowLossTensors)> {
+    with_autocast(false, || -> Result<(Tensor, PackedScalars<6>)> {
         let avg_tot = scale(total_tensor.expect("bptt_steps >= 1"))?;
         let avg_vel = scale(sum_vel.expect("bptt_steps >= 1"))?;
         let avg_rew = sum_rew.map(scale).transpose()?;
         let avg_done = sum_done.map(scale).transpose()?;
-        let packed = FlowLossTensors {
+        let scalars = FlowLossTensors {
             total: avg_tot.clone(),
             velocity: avg_vel,
             reward: avg_rew,
             done: avg_done,
             shortcut: None,
             meanflow: None,
-        };
-        Ok((avg_tot, packed))
-    })?;
-
-    let [flow, reward, done, _shortcut, _meanflow, total] = packed.download_scalars(device)?;
-    let loss = WorldLoss { flow, reward, done, total };
-    if !total.is_finite() {
-        return Ok((None, loss, false));
-    }
-    Ok((Some(avg_tensor), loss, true))
+        }
+        .pack_scalars()?;
+        Ok((avg_tot, scalars))
+    })
 }
 
 fn mask_boundary_lanes(
@@ -272,9 +264,10 @@ mod tests {
             context_noise_std: 0.0,
             device: Device::Cpu,
         };
-        let (tot_opt, loss, finite) =
+        let (total, scalars) =
             compute_bptt_microbatch(&obj, &model, None, &batch, &cfg, opts, &mut Rng::seed(7)).unwrap();
-        assert!(finite && loss.total.is_finite() && tot_opt.is_some());
+        let [reported, ..] = scalars.finish().unwrap();
+        assert!(reported.is_finite() && reported == total.item::<f32>().unwrap());
 
         // Directly prove forward masking AND backward gradient cut through the real model graph on step 1.
         let h0_leaf = Tensor::randn([3, 8, 1, 1], 0.0, 0.5, &mut rng).requires_grad_();

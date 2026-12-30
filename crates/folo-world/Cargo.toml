@@ -80,3 +80,7 @@ harness = false
 [[bench]]
 name = "fused_world_e2e"
 harness = false
+
+[[bench]]
+name = "training"
+harness = false

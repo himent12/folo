@@ -5,7 +5,7 @@ use folo_data::world::{ActionSpace, EpisodeTransitions, WorldDataset};
 
 use super::vae_fingerprint;
 use crate::codec::{
-    SpatialCodec, checked_latent_frame_elems, checked_rgb_frame_elems, frame_capacity, tensor_to_cpu_f32,
+    ReadbackQueue, SpatialCodec, checked_latent_frame_elems, checked_rgb_frame_elems, frame_capacity,
     to_device_if_needed, unpack_dataset_rgb_chunk,
 };
 use crate::error::{Result, WorldError, check_divisible_hw, check_pos_usize};
@@ -104,15 +104,39 @@ impl LatentEpisodeCache {
         let device = vae.device();
         let _ng = no_grad();
         let mut episodes = Vec::with_capacity(ds.len());
-
         for ep in 0..ds.len() {
             let n = ds.episode_len(ep);
-            let orig_size = ds.episode_resolution(ep);
-            let transitions = ds.get_transitions(ep)?;
             let total_latents = frame_capacity(n, frame_elems, "LatentEpisodeCache: episode latent buffer")?;
-            let mut latents = Vec::with_capacity(total_latents);
-            let mut latents_flipped = include_flipped.then(|| Vec::with_capacity(total_latents));
+            episodes.push(CachedLatentEpisode {
+                id: ds.episode_id(ep).to_string(),
+                num_frames: n,
+                orig_size: ds.episode_resolution(ep),
+                latents: Vec::with_capacity(total_latents),
+                latents_flipped: include_flipped.then(|| Vec::with_capacity(total_latents)),
+                transitions: ds.get_transitions(ep)?,
+            });
+        }
 
+        // The next chunk is decoded while the GPU encodes the previous ones.
+        let mut latents =
+            ReadbackQueue::new(|(ep, flipped, chunk_len): (usize, bool, usize), vals: Vec<f32>| {
+                let expected = chunk_len * frame_elems;
+                invalid_if!(
+                    vals.len() != expected,
+                    "LatentEpisodeCache: WorldVae::encode returned {} elems, expected {expected}",
+                    vals.len()
+                );
+                let ep: &mut CachedLatentEpisode = &mut episodes[ep];
+                let out = if flipped {
+                    ep.latents_flipped.as_mut().expect("flipped latents")
+                } else {
+                    &mut ep.latents
+                };
+                out.extend_from_slice(&vals);
+                Ok(())
+            });
+        for ep in 0..ds.len() {
+            let n = ds.episode_len(ep);
             for start in (0..n).step_by(encode_batch_size) {
                 let end = (start + encode_batch_size).min(n);
                 let chunk_len = end - start;
@@ -125,32 +149,16 @@ impl LatentEpisodeCache {
                     "LatentEpisodeCache",
                     include_flipped,
                 )?;
-                let encode = |buf| {
-                    encode_rgb_chunk(
-                        vae,
-                        buf,
-                        chunk_len,
-                        h as usize,
-                        w as usize,
-                        device,
-                        chunk_len * frame_elems,
-                    )
-                };
-                latents.extend_from_slice(&encode(rgb_buf)?);
-                if let Some(ref mut flipped_out) = latents_flipped {
-                    flipped_out.extend_from_slice(&encode(rgb_flip_buf)?);
+                for (flipped, buf) in [(false, rgb_buf), (true, rgb_flip_buf)] {
+                    if !flipped || include_flipped {
+                        let rgb = Tensor::from_vec(buf, [chunk_len, 3, h as usize, w as usize])?;
+                        let z = with_autocast(false, || vae.encode(&to_device_if_needed(rgb, device)?))?;
+                        latents.push((ep, flipped, chunk_len), &z)?;
+                    }
                 }
             }
-
-            episodes.push(CachedLatentEpisode {
-                id: ds.episode_id(ep).to_string(),
-                num_frames: n,
-                orig_size,
-                latents,
-                latents_flipped,
-                transitions,
-            });
         }
+        latents.finish()?;
 
         let vae_fp = vae_fingerprint(vae)?;
         Ok(Self {
@@ -277,25 +285,4 @@ impl LatentEpisodeCache {
             .map(|e| (e.latents.len() + e.latents_flipped.as_ref().map_or(0, Vec::len)) * size_of::<f32>())
             .sum()
     }
-}
-
-fn encode_rgb_chunk(
-    vae: &WorldVae,
-    rgb_buf: Vec<f32>,
-    batch: usize,
-    h: usize,
-    w: usize,
-    device: Device,
-    expected_elems: usize,
-) -> Result<Vec<f32>> {
-    with_autocast(false, || -> Result<Vec<f32>> {
-        let t = to_device_if_needed(Tensor::from_vec(rgb_buf, [batch, 3, h, w])?, device)?;
-        let vals = tensor_to_cpu_f32(&vae.encode(&t)?)?;
-        invalid_if!(
-            vals.len() != expected_elems,
-            "LatentEpisodeCache: WorldVae::encode returned {} elems, expected {expected_elems}",
-            vals.len()
-        );
-        Ok(vals)
-    })
 }

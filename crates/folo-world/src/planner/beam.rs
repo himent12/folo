@@ -9,6 +9,7 @@ use folo_core::rng::Rng;
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 
+use crate::batched_rollout::helpers::own_memory;
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
 use crate::error::Result;
 use crate::model::WorldModel;
@@ -348,9 +349,12 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                         survs[slot],
                         &beam.actions,
                         act,
-                        || {
+                        || -> Result<RolloutState> {
                             if need_child_states {
-                                engine.state().branch_state(slot)
+                                let mut child = engine.state().branch_state(slot)?;
+                                // All lanes can view one buffer, so even a single lane may need a copy.
+                                own_memory(&mut child.memory)?;
+                                Ok(child)
                             } else {
                                 Ok(beam.extra.clone())
                             }

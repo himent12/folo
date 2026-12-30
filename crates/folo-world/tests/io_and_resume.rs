@@ -9,15 +9,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{
-    continuous_space, flow_raw, perturb_layers, record_env_dataset, rollout_e, state_bits, t_f32, t_u32,
-    tiny_cfg, tiny_cont_cfg, tiny_train_cfg, verify_bit_exact_resume, verify_world_io_and_f16,
+    continuous_space, flow_raw, perturb_layers, record_env_dataset, rollout_e, seq_loader, state_bits, t_f32,
+    t_u32, tiny_cfg, tiny_cont_cfg, tiny_train_cfg, verify_bit_exact_resume, verify_world_io_and_f16,
 };
 use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_data::Split;
-use folo_data::world::{
-    Action, ActionSpace, FrameNormalize, InMemoryWorldDataset, SequenceLoader, SequenceLoaderConfig,
-};
+use folo_data::world::{Action, ActionSpace, InMemoryWorldDataset};
 use folo_nn::Module;
 use folo_nn::io::{BestState, FoloFile, ModelFile, RngState, TaskKind};
 use folo_test_support::TestDir;
@@ -28,28 +26,6 @@ use folo_world::{
     inspect_world_meta, load_world_weights, load_world_weights_from_bytes, save_world_checkpoint,
     save_world_weights, write_world_weights_to_bytes,
 };
-
-fn seq_loader(
-    ds: Arc<InMemoryWorldDataset>,
-    batch_size: usize,
-    ctx: usize,
-    size: [u32; 2],
-) -> SequenceLoader {
-    SequenceLoader::new(
-        ds,
-        SequenceLoaderConfig {
-            batch_size,
-            context_len: ctx,
-            rollout_len: 1,
-            size,
-            u8_frames: false,
-            normalize: FrameNormalize::NegOneToOne,
-            workers: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-}
 
 fn save_legacy_ckpt(path: &Path, spec: u32, cfg: &WorldTrainConfig, ds: &Arc<InMemoryWorldDataset>) {
     let model = FlowWorldModel::new_for_spec(
@@ -149,6 +125,20 @@ fn trainer_checkpoint_bit_exact_resume_and_events() {
         };
         verify_bit_exact_resume(&dir.join(format!("run-{opt:?}")), base_cfg, ds.clone(), None);
     }
+}
+
+#[test]
+fn accumulation_beyond_an_epoch_takes_one_step_per_epoch() {
+    let ds = record_env_dataset("arena", 32, 1, 8, 23, Split::Train);
+    let run = |grad_accum_steps| {
+        let cfg = WorldTrainConfig { grad_accum_steps, batch_size: 2, ..tiny_train_cfg(32, 2, 9, 2) };
+        let mut trainer = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
+        let summary = trainer.train().unwrap();
+        (summary.steps_completed, summary.final_train_loss, state_bits(trainer.model()))
+    };
+    let longest = run(usize::MAX);
+    assert_eq!(longest.0, 2);
+    assert!(longest == run(1000));
 }
 
 #[test]
