@@ -111,6 +111,128 @@ fn interleaved_scan_matches_planar_at_the_end_of_dense_and_sparse_buffers() {
     }
 }
 
+// The kernel behind `features` and the portable path must agree bit for bit.
+#[track_caller]
+fn check_kernel(label: &str, canvas: &Canvas<'_>, bbox: [f32; 4]) {
+    let bits = |s: &StripStats| {
+        let totals = [s.raw, s.front, s.den, s.den2].map(f32::to_bits);
+        (s.steps.map(|row| row.map(f32::to_bits)), totals)
+    };
+    let strips = Strips::new(canvas, bbox);
+    for (side, got) in strip_stats(canvas, &strips).iter().enumerate() {
+        let want = strip_stats_scalar(canvas, &strips, side);
+        assert_eq!(bits(got), bits(&want), "{label} {bbox:?} side {side}");
+    }
+}
+
+#[test]
+fn strip_kernel_matches_the_scalar_reference_on_every_layout() {
+    let mut rng = folo_test_support::FixtureRng::new(0xED6E);
+    for (w, h, out) in [(2u32, 2u32, 9u32), (7, 5, 32), (61, 90, 96), (400, 90, 256)] {
+        let img = pattern_img(w, h, |x, y, k| (x * 131 + y * 89 + k * 57) ^ (x * y + k * 3));
+        let lb = Letterbox::compute(w, h, out, out, &Default::default());
+        let resized = Letterbox { out: lb.resized, pad: [0.; 2], ..lb }.apply(&img, 114);
+        let (mut planar, rgb0) = (make_planar_f32(&img, &lb), make_rgb0(&img, &lb));
+        let (meta, planar_u8) = planar_u8(&img, &lb, 114);
+        let rows: Vec<usize> = (0..lb.resized[1] as usize).collect();
+        let map: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
+        let compact = lb.apply_selected_rows(&img, &rows);
+        let bounds = lb_bounds(&lb);
+        let [bw, bh] = [bounds[2] - bounds[0], bounds[3] - bounds[1]];
+        // The whole image and its last pixels put taps on the end of the buffer.
+        let mut boxes = vec![bounds, [bounds[2] - 2., bounds[3] - 2., bounds[2], bounds[3]]];
+        boxes.extend((0..12).map(|_| {
+            let (x, y) = (bounds[0] + rng.range(0., bw - 2.), bounds[1] + rng.range(0., bh - 2.));
+            [x, y, x + rng.range(2., bounds[2] - x), y + rng.range(2., bounds[3] - y)]
+        }));
+        let n = out as usize;
+        for &b in &boxes {
+            check_kernel("rgb", &Canvas::rgb(&resized, lb.pad), b);
+            check_kernel("sparse rgb", &Canvas::sparse_rgb(&compact, &map, &lb), b);
+            check_kernel("rgb0", &Canvas::rgb0(&rgb0, n, &lb), b);
+            check_kernel("planar u8", &Canvas::planar(&planar_u8, n, &meta), b);
+            check_kernel("planar f32", &Canvas::planar_f32(&planar, n, n, &lb), b);
+        }
+        // Values outside 0..=1 saturate and NaN reads as zero, as in the scalar cast.
+        for (i, v) in planar.iter_mut().enumerate() {
+            match i % 11 {
+                0 => *v = f32::NAN,
+                3 => *v = f32::INFINITY,
+                5 => *v = -3.5,
+                8 => *v = 1e12,
+                _ => {}
+            }
+        }
+        for &b in &boxes {
+            check_kernel("extreme f32", &Canvas::planar_f32(&planar, n, n, &lb), b);
+        }
+    }
+}
+
+// Dense RGB holds no padding, so the origin of its indices lies before the buffer: by whole rows below a top
+// pad and by whole pixels right of a left pad. A tap of one axis alone is then before the buffer too, and only
+// its sum with the other axis is inside. The debug assertion on each read checks that sum.
+#[test]
+fn strip_kernel_reads_padded_rgb_from_inside_the_buffer() {
+    let (w, h) = (48., 40.);
+    let img = pattern_img(48, 40, |x, y, k| (x * 131 + y * 89 + k * 57) ^ (x * y + k * 3));
+    for pad in [
+        [28., 0.],
+        [0., 28.],
+        [9., 16.],
+        [28.75, 0.5],
+        [0.5, 28.25],
+        [6.5, 3.25],
+        [-3., 0.],
+        [0., -3.],
+        [-2.5, -7.25],
+        [11.5, -4.],
+        [-4., 11.5],
+    ] {
+        let canvas = Canvas::rgb(&img, pad);
+        let [x, y] = pad;
+        let corner = [x, y, x + 9.5, y + 7.25];
+        // Away from the last row and column, where a fractional pad has no second pixel to blend.
+        for bbox in
+            [corner, [x + 1., y + 1., x + w - 10., y + h - 10.], [x + 17.25, y + 11.5, x + 30.125, y + 29.]]
+        {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (strips, src) = (Strips::new(&canvas, bbox), simd::Source::of(&canvas.pixels));
+                for side in 0..4 {
+                    let inside = src.covers(&strips.taps[side], &strips.along[side % 2]);
+                    assert!(inside, "pad {pad:?} {bbox:?} side {side} skips the kernel");
+                }
+            }
+            check_kernel(&format!("pad {pad:?}"), &canvas, bbox);
+        }
+        // The left side meets the case above under a top pad, and the top side beside a left pad.
+        let Pixels::RgbU8 { origin, .. } = canvas.pixels else { unreachable!() };
+        let taps = Strips::new(&canvas, corner).taps;
+        let before = [0, 1].map(|side: usize| taps[side].iter().any(|t| t.index < origin));
+        assert_eq!(before, [y >= 1., x >= 1.], "pad {pad:?}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn kernel_bounds_accept_only_reads_inside_the_buffer() {
+    let covers = |pixels: Pixels<'_>, tap: usize, along: usize| {
+        let at = |index| Tap { index, next: index, fraction: 0. };
+        simd::Source::of(&pixels).covers(&[at(tap); STEPS + 1], &[at(along); ALONG])
+    };
+    // Eight bytes fit at offsets 0 to 82.
+    let rgb = |origin| Pixels::RgbU8 { data: &[0; 90], origin };
+    assert!(covers(rgb(0), 60, 22) && !covers(rgb(0), 60, 23));
+    assert!(covers(rgb(100), 60, 122) && !covers(rgb(100), 60, 123));
+    assert!(covers(rgb(100), 60, 40) && !covers(rgb(100), 60, 39) && !covers(rgb(100), 0, 0));
+    assert!(!covers(rgb(0), usize::MAX, 1));
+    // The last color plane decides: elements 0 to 8 of 10 have a neighbor in it.
+    let planar = || Pixels::PlanarF32 { data: &[0.; 30], plane: 10 };
+    assert!(covers(planar(), 5, 3) && !covers(planar(), 5, 4));
+    assert!(!covers(planar(), usize::MAX / 2, 0));
+}
+
 #[test]
 fn all_four_sides_keep_the_scalar_projection_order() {
     let x: [[f32; COLS]; 4] =

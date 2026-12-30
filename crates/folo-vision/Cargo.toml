@@ -122,3 +122,7 @@ harness = false
 [[bench]]
 name = "eval_bench"
 harness = false
+
+[[bench]]
+name = "readout"
+harness = false

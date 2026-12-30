@@ -182,9 +182,10 @@ JPEG decoding and model loading.
 
 Each side still uses the full 21 by 16 grid. The sampler computes 21
 positions across the edge and 16 along it, then combines their indices and
-interpolation weights. That takes 148 one-dimensional address calculations
-per box, down from 2,688. Both image layouts still interpolate horizontally
-before interpolating vertically.
+interpolation weights. Opposite sides share the positions along the edge.
+That takes 116 one-dimensional address calculations per box (4 × 21 across
+and 2 × 16 along), down from 2,688. Both image layouts still interpolate
+horizontally before interpolating vertically.
 
 The six contrast statistics occupy separate arrays so that independent
 positions can be processed together. Both hidden layers now apply each
@@ -220,3 +221,60 @@ To time the full predictor with this option, set `FOLO_BENCH_EDGES=1`,
 `FOLO_BENCH_WEIGHTS` to the downloaded file and `FOLO_BENCH_IMAGES` to
 a directory of JPEGs. Run `cargo bench -p folo-vision --bench cpu_e2e`.
 This uses square 640-pixel inputs, SEBF, DFL-Rank and IoU 0.78.
+
+### Sampling the scans together
+
+With AVX2, one register lane holds one of the 16 scans, so an interval is
+sampled on every scan at once. The remaining work follows from that layout.
+
+- A tap reuses the pixels of its neighbor when both fall between the same
+  two rows or columns. Around a small box that is most of the 21 taps.
+- Opposite sides share their scan positions and interval weights.
+- Contrast is transposed once, after which every sum runs in the same order
+  as the portable code. No operation is fused. The features are therefore
+  identical bit for bit, and so are the boxes.
+- A side that reaches the last pixels of the buffer takes the portable path,
+  because the vector loads read eight bytes at a time.
+
+Edge refinement alone on one performance core of an i7-1360P, in
+microseconds per image. The output bits matched in every row.
+
+| Input to the sampler | Image | Boxes | Median before | Median after | Speedup | Fastest before | Fastest after |
+|---|---|---:|---:|---:|---:|---:|---:|
+| CPU network input (F32 planes) | 640 × 640 | 1 | 30.3 | 11.1 | 2.7× | 22.9 | 7.4 |
+| CPU network input (F32 planes) | 640 × 640 | 32 | 1,024.5 | 370.0 | 2.8× | 921.8 | 304.1 |
+| CPU network input (F32 planes) | 1280 × 720 | 32 | 1,007.3 | 347.7 | 2.9× | 933.5 | 284.2 |
+| Decoded RGB | 640 × 640 | 1 | 12.1 | 7.0 | 1.7× | 10.1 | 5.9 |
+| Decoded RGB | 640 × 640 | 32 | 401.4 | 226.2 | 1.8× | 357.9 | 190.9 |
+| Decoded RGB | 1280 × 720 | 32 | 720.8 | 556.6 | 1.3× | 638.7 | 437.8 |
+
+The boxes are random, up to 256 pixels a side. For the 1280 × 720 RGB image
+most of the remaining time is the resize. Prefetching the samples did not
+help.
+
+The gain depends on what else the machine is doing. No other build was
+running when this session started, but one began before it ended. In two
+sessions beside other builds, everything took about twice as long and 32
+boxes gained 2.0× to 2.2× on the CPU network input and 1.1× to 1.7× on
+decoded RGB. With all 16 threads, also beside other builds, they gained 1.6×
+to 2.0× and 1.0× to 1.4×.
+
+To repeat the comparison, build the benchmark once per version. The version
+without the kernel is its parent commit plus `benches/readout.rs` and the
+`[[bench]]` entry. Give each checkout its own target directory, because Cargo
+can otherwise link one version's library into both binaries.
+
+```sh
+CARGO_TARGET_DIR=target/readout cargo bench -p folo-vision --bench readout --no-run
+RAYON_NUM_THREADS=1 FOLO_BENCH_ROUNDS=41 taskset -c 2 ./readout-before
+RAYON_NUM_THREADS=1 FOLO_BENCH_ROUNDS=41 taskset -c 2 ./readout-after
+```
+
+`--no-run` prints the path of the binary, copied here to `readout-before` and
+`readout-after`. We ran them in ten pairs and swapped which build went first
+in every pair. One run takes 41 samples per row, each the mean of enough
+calls to fill about 0.4 ms. The median columns give the median of the ten
+run medians, and the fastest columns the best of all 410 samples. The new
+build had the lower median in all ten pairs of every row but the last, where
+it had nine. Two binaries with the same library differed by up to 2% on an
+idle machine.
