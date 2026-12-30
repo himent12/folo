@@ -465,7 +465,8 @@ mod tests {
         let devices = [Some(Device::Cpu), gpu.as_ref().map(|(dev, _)| *dev)];
         for dev in devices.into_iter().flatten() {
             for (clip, amp) in [(0.0, false), (0.0, true), (0.05, false), (0.05, true), (1e6, true)] {
-                // Finite, then a NaN loss, then an infinite gradient from sqrt at zero, then finite again.
+                // b = 1 steps with a finite loss, a NaN loss and a finite loss again. b = 0 keeps the loss
+                // finite, but sqrt at zero makes the gradient of every step infinite.
                 for (b, xs) in [(1.0, [0.7, f32::NAN, -1.1]), (0.0, [0.7, 0.2, -1.1])] {
                     let (mut p, mut q) = (Problem::new(dev, b, amp), Problem::new(dev, b, amp));
                     for x in xs {

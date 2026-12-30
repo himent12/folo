@@ -9,10 +9,12 @@ use folo_data::world::Action;
 use folo_world::SampleConfig;
 
 use crate::error::{OmniError, Result};
-use crate::model::{FuturePyramid, PreparedObjectPrior};
-use crate::rl::features::{
-    extract_rl_features_from_ctx_mode, extract_rl_features_from_future_mode, geospatial_static_externals,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::FuturePyramid;
+use crate::model::PreparedObjectPrior;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::rl::features::extract_rl_features_from_future_mode;
+use crate::rl::features::{extract_rl_features_from_ctx_mode, geospatial_static_externals};
 use crate::rl::{OmniRlFeatureMode, OmniRlFeatures};
 
 use super::super::helpers::{PreparedPriorTag, make_prepared_prior_tag};
@@ -133,6 +135,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
 
     /// [`extract_rl_features_from_future_mode`] on the current memory. On a GPU the pooling is one recorded
     /// plan, since a closed-loop rollout repeats it at every step.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn future_policy_features(
         &self,
         future: &FuturePyramid,
@@ -312,8 +315,11 @@ mod tests {
                         );
                     }
                     // The first step has no previous pyramid, so its plans differ from the later ones. Object
-                    // relations ignore the previous pyramid, so theirs replays one step sooner.
-                    assert_eq!(eng.perception_plan_replays() - before, [0, 0, 1, 3][step]);
+                    // relations ignore the previous pyramid, so theirs replays one step sooner. Nothing replays
+                    // when plans are off (`FOLO_GPU_NO_PLAN=1`) or the kernels are being profiled.
+                    let planned = ctx.forward_plans() && !ctx.profiling();
+                    let replays = if planned { [0, 0, 1, 3][step] } else { 0 };
+                    assert_eq!(eng.perception_plan_replays() - before, replays);
                     prev = Some(future.f3.detach());
                 }
                 assert_eq!(eng.perception_plan_refusal(), None);

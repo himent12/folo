@@ -1362,7 +1362,9 @@ preparing another dynamics prior.
 Predicted rewards, done logits, candidate boxes, curiosity, target critic values and the bootstrap values of
 the offline critic batch share one download after a horizon of up to 16 steps, or about 64 MiB of candidates.
 A longer horizon adds a download for each full queue. Sampled actions are still read at each step, with one
-download for the mean and spread of a continuous policy.
+download for the mean and spread of a continuous policy. Logged value traces go through the target critic in
+chunks of 1,024 frames. Every chunk is uploaded and encoded before the shared download, so long episodes queue
+several chunks at once.
 
 Each critic and actor step waits for the GPU once: its loss, its reported value or entropy and the finite
 check of its gradients share one download, and its graph is freed as the backward pass consumes it. A step
@@ -2370,7 +2372,8 @@ Each run makes three warmup calls and prints a fingerprint of its results.
 The same benchmark compares `af8775656` with the version that reads the loss, the reported value or entropy and the
 finite check of the gradients together, and that reads the logged bootstrap values with the predicted rewards. Values
 are medians in ms over eight alternating rounds on an RTX 4080 SUPER (Vulkan, Windows, tensor cores off), while other
-programs also used the GPU. The change is the median of per-round ratios.
+programs also used the GPU. The speedup is the median of per-round ratios. F16 and F32 are the precision of the world
+model. The actor and critics train in F32 in both, because the benchmark leaves critic AMP (`amp`) off.
 
 | Case (Nano, `64×64`) | F16 before | F16 after | Speedup | Faster rounds | F32 speedup | Faster rounds | Waits | F16 peak memory |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -2384,6 +2387,9 @@ Treat the default cases as unchanged within noise. Returns, losses and trained a
 every round, and on the CPU. An iteration still runs about 3,800 to 6,000 dispatches, which this change barely reduces.
 A download that has already arrived counts as no wait, so the waits can vary by one or two between runs. Joint training
 showed no measurable change.
+
+To repeat it, follow the steps of section 6 with `--only "F16 rl" --samples 6`, and also copy `benches/common/mod.rs` to the older
+revision. It counts the waits and hashes the trained weights.
 
 ### GPU training & validation throughput (`omni_train_speed -- --tensor-cores`, Nano)
 

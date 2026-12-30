@@ -557,6 +557,9 @@ pub(crate) struct OfflineCriticBatch {
     pub discrete_actions: Option<Tensor>,
 }
 
+/// Rows of a value trace per target critic pass.
+const TRACE_CHUNK: usize = 1024;
+
 /// Logged transitions drawn for the critic. Their bootstrap values are still on the device, so a caller can
 /// read them together with other results.
 pub(crate) struct OfflineCriticDraw {
@@ -620,7 +623,7 @@ impl OfflineCriticDraw {
             coords.iter().map(|&(i, t)| (i, t + 1)).collect()
         };
         let bootstrap = rows
-            .chunks(if traces { 1024 } else { rows.len() })
+            .chunks(if traces { TRACE_CHUNK } else { rows.len().max(1) })
             .map(|chunk| {
                 let x = pack_cached_features_tensor(episodes, chunk, fdim, fmode, dev)?;
                 actor_critic.predict_target_value(&x)
