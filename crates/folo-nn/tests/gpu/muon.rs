@@ -309,6 +309,34 @@ fn fused_muon_parity_edge_cases_and_overflow() {
     );
 }
 
+/// A list may mix devices, also within one column count: CPU directions keep the bits they have alone, and every
+/// direction comes back at its own index on its own device.
+#[test]
+fn gpu_companions_do_not_change_cpu_directions() {
+    let dev = gpu!();
+    let mut rng = Rng::seed(19);
+    let cpu: Vec<Tensor> = [[32usize, 64], [64, 64], [7, 64], [48, 64], [64, 5], [16, 64]]
+        .iter()
+        .map(|s| Tensor::randn(*s, 0.0, 0.3, &mut rng))
+        .collect();
+    let on_gpu = |i: usize| i == 1 || i == 3;
+    let us: Vec<Tensor> =
+        cpu.iter().enumerate().map(|(i, t)| if on_gpu(i) { to_dev(t, dev) } else { t.clone() }).collect();
+    for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar3Cs9] {
+        let many = orthogonalize_many_with(&us, ortho).unwrap();
+        for (i, (u, o)) in us.iter().zip(&many).enumerate() {
+            let what = format!("{ortho:?} matrix {i}");
+            assert_eq!((o.dims(), o.device()), (u.dims(), u.device()), "{what}");
+            let alone = orthogonalize_with(&cpu[i], ortho).unwrap();
+            if on_gpu(i) {
+                close_or_nan(&to_dev(o, Device::Cpu), &alone, &what);
+            } else {
+                assert_bits_eq(o, &alone, &what);
+            }
+        }
+    }
+}
+
 #[test]
 fn musgd_multi_group_geomuon_alias_and_overflow() {
     let dev = gpu!();

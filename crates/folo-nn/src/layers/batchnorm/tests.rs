@@ -179,13 +179,6 @@ fn one_pass_statistics_match_two_pass_reference() {
 
 #[test]
 fn avx2_fallback_and_parallel_modes_are_bitwise_equal() {
-    use std::sync::atomic::Ordering::SeqCst;
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            FORCE_FALLBACK.store(false, SeqCst);
-        }
-    }
     let snap = |act: u8, x: &Tensor, g: &Tensor, b: &Tensor, w: &Tensor| {
         let (y, m, v) = match act {
             ACT_SILU => train_cpu::<ACT_SILU>(x, g, b, BN_EPS).unwrap(),
@@ -198,16 +191,19 @@ fn avx2_fallback_and_parallel_modes_are_bitwise_equal() {
     {
         let (x, gamma, beta, w) = rand_case(dims, 13, 0.3, 1.5);
         let run = |fallback: bool| {
-            let _reset = Reset;
-            FORCE_FALLBACK.store(fallback, SeqCst);
-            snap(ACT_SILU, &x, &gamma, &beta, &w)
+            // A pool of its own: the flag belongs to its only worker and goes away with it.
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            pool.install(|| {
+                FORCE_FALLBACK.set(fallback);
+                snap(ACT_SILU, &x, &gamma, &beta, &w)
+            })
         };
         assert_eq!(run(false), run(true), "{dims:?}");
     }
 
     let p1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let p8 = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
-    for dims in [[2, 16, 19, 17], [1, 16, 17, 15]] {
+    for dims in [[2, 64, 19, 17], [4, 2, 96, 97]] {
         let (x, gamma, beta, w) = rand_case(dims, 29, 0.2, 1.4);
         for act in [ACT_NONE, ACT_SILU, ACT_RELU] {
             assert_eq!(

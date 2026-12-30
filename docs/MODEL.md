@@ -1104,7 +1104,8 @@ and `1 / α` is folded directly into step 0's `(a₀, b₀, c₀)` (`a₀/α`, `
 extra GEMM. `musgd.ortho = polar5` runs the 5-step Polar-FOLO schedule (`POLAR5_COEFFS`, 15 GEMMs) for tighter
 high-condition-number orthogonalisation; `musgd.ortho = ns5` keeps the legacy fixed 5-step Newton–Schulz coefficients
 `(3.4445, -4.7750, 2.0315)` (configs and checkpoints written before `musgd.ortho` default to `ns5` so they resume
-with legacy 5-step Newton–Schulz — bit-exact on CPU; see FORMAT.md). In 3-seed equal-budget AMP training A/Bs on `folo-n`, `polar4` beats `ns5` on synthetic shapes from
+with legacy 5-step Newton–Schulz — bit-exact on CPU within one FOLO version, up to `f32` rounding across versions; see
+FORMAT.md). In 3-seed equal-budget AMP training A/Bs on `folo-n`, `polar4` beats `ns5` on synthetic shapes from
 scratch (best mAP50-95 `0.9416` vs `0.9376`, `+0.0040`; final `0.9416` vs `0.9375`, `+0.0041`) and improves final
 mAP50-95 on BCCD fine-tuning (`0.6254` vs `0.6216`, `+0.0038`, matching best `0.6312` vs `0.6313`) with zero non-finite
 batches and 20% fewer orthogonalisation GEMMs.
@@ -1161,10 +1162,12 @@ checkpoint's `folo.optim` (FORMAT.md), so a resume continues with them; YOLO26's
 0.674 / 2.737 (the `muon_w`, `sgd_w`, `cls_w` of `yolo26n.pt`'s `train_args`), which fine-tuned BCCD worse here
 (docs/notes/hill/r2-learn.md). Same
 `lr0` / `momentum` / `warmup_bias_lr` handling as `sgd`. FOLO runs the orthogonalisation in `f32` (the
-reference: `bfloat16`); on the CPU matrices are batched by column count with zero-padded rows, which changes no value
-(including `‖A₀‖_F`). On a GPU the momentum and both parameter updates are folo-gpu's multi-tensor optimizer kernels,
-and the rest of the Muon step fuses `decay` and `decay.cls` under Polar-FOLO (when they share `(μ, nesterov)` and
-folded scales stay finite; legacy `ns5` keeps per-group calls for per-group rounding and aliasing semantics) into one call for all
+reference: `bfloat16`); on the CPU each matrix is orthogonalised at its own size, the largest first. (Earlier
+versions padded CPU matrices with zero rows, which summed the products in another order, so a CPU MuSGD run resumed
+from one of them continues within `f32` rounding, not bit for bit.) On a GPU the momentum and both parameter updates are
+folo-gpu's multi-tensor optimizer kernels, and the rest of the Muon step fuses `decay` and `decay.cls` under
+Polar-FOLO (when they share `(μ, nesterov)` and folded scales stay finite; legacy `ns5` keeps per-group calls for
+per-group rounding and aliasing semantics) into one call for all
 matrices (`Tensor::muon_step_many_`, `kernels::muon`: the Nesterov mix, `2^-80` overflow-safe normalisation under Polar-FOLO / Polar3-CS9 and unscaled normalisation for legacy `ns5`, optional `muon_s4` or `muon_s8`, each
 polynomial step as grouped symmetric/rectangular `vec4` GEMMs over every matrix at once, and `p −= lr · scale · O`);
 only the summation order of the products and of the norm differs from the tensor ops. Tests: `crates/folo-nn/tests/optim/`

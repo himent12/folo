@@ -1,7 +1,7 @@
 //! Newton-Schulz, Polar-FOLO orthogonalisation, and MuSGD reference step tests.
 
 use folo_core::rng::Rng;
-use folo_core::{Tensor, no_grad};
+use folo_core::{DType, Tensor, no_grad};
 use folo_nn::optim::*;
 
 use crate::{G1, G2, bits, close, f32s, grads_map, param, sgd_ref_f64};
@@ -186,6 +186,54 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
         bb.copy_from(&Tensor::from_slice(&[-0.2f32, 0.1, 0.4, -0.1], [2, 2]).unwrap()).unwrap();
     }
     mopt.step(&grads_map(&[(&pa, bb), (&pb, ba)])).unwrap();
+}
+
+/// On the CPU a weight's direction depends on that weight alone: not on the others in the list (which share its column
+/// count here, 16 times apart in rows), nor on the thread count. The GEMMs of the largest one split across threads.
+#[test]
+fn cpu_directions_do_not_depend_on_companions_or_threads() {
+    let mut rng = Rng::seed(41);
+    let shapes: [&[usize]; 10] = [
+        &[64, 64],
+        &[32, 64],
+        &[64, 4],
+        &[64, 1, 8, 8],
+        &[7, 64],
+        &[64, 16, 2, 2],
+        &[9, 1, 3, 3],
+        &[1, 64],
+        &[256, 512],
+        &[0, 64],
+    ];
+    let us: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, 0.0, 0.3, &mut rng)).collect();
+    let pools = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+    for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar5, MuonOrtho::Polar3Cs9] {
+        let alone: Vec<_> = us.iter().map(|u| orthogonalize_with(u, ortho).unwrap()).collect();
+        for (u, o) in us.iter().zip(&alone).filter(|(u, _)| u.numel() > 0) {
+            close(&f32s(o), &scaled_ortho_ref(u, ortho), 5e-4);
+        }
+        for pool in &pools {
+            let many = pool.install(|| orthogonalize_many_with(&us, ortho).unwrap());
+            for (o, want) in many.iter().zip(&alone) {
+                assert_eq!(o.dims(), want.dims());
+                assert!(bits(o) == bits(want), "{ortho:?} {:?}", want.dims());
+            }
+        }
+    }
+}
+
+/// The CPU does not compute in `F16`: such a matrix is refused in a list as it is alone, whether or not another one
+/// shares its column count.
+#[test]
+fn an_f16_matrix_is_refused_on_the_cpu() {
+    let randn = |s: [usize; 2]| Tensor::randn(s, 0.0, 0.3, &mut Rng::seed(43));
+    let half = randn([64, 64]).to_dtype(DType::F16).unwrap();
+    for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar3Cs9] {
+        assert!(orthogonalize_with(&half, ortho).is_err());
+        for companion in [randn([32, 64]), randn([5, 9])] {
+            assert!(orthogonalize_many_with(&[companion, half.clone()], ortho).is_err());
+        }
+    }
 }
 
 #[test]

@@ -322,8 +322,9 @@ matches `step` so existing checkpoints stay byte-for-byte identical, and rejecte
 parameter names, or values exceeding `step`. Older AdamW checkpoints without `param_steps` restore every parameter's
 counter to `step`, except that the trainer restores `backbone.*` counters to `0` when resuming at or before
 `freeze_backbone_epochs` (older checkpoints already past the freeze boundary keep the global-step fallback).
-When `muon_ortho` is absent, resuming restores legacy `"ns5"` (5-step Newton–Schulz: bit-exact with pre-Polar `"ns5"`
-on the CPU and deterministic save/resume within the same binary; GPU `"ns5"` runs through the current 4-aligned
+When `muon_ortho` is absent, resuming restores legacy `"ns5"` (5-step Newton–Schulz: equal to pre-Polar `"ns5"` within
+`f32` rounding on the CPU, which no longer pads matrices with zero rows, and deterministic save/resume within the same
+binary; GPU `"ns5"` runs through the current 4-aligned
 symmetric `muon_gemm` kernel rather than preserving pre-Polar GPU tile reduction order or binding-limit boundaries),
 while a reader that predates any of these keys rejects a file that has it (unknown field) rather than continuing with different
 settings.

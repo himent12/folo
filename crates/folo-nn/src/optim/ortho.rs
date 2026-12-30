@@ -3,8 +3,8 @@
 use folo_core::{DType, Tensor};
 use serde::{Deserialize, Serialize};
 
-use super::cpu_fast;
-use super::simd::{BIG_THRESH, DOWN_SCALE, axpby_slice, ortho_normalize_batch, sum_sq_f32_slice};
+use super::simd::{BIG_THRESH, DOWN_SCALE, axpby_slice, ortho_normalize, sum_sq_f32_slice};
+use super::{PAR_THRESHOLD, cpu_fast};
 use crate::Result;
 
 /// Geometric spectral conditioning mode of [`super::MuSgd`] (`Conv-GeoMuon`).
@@ -66,7 +66,8 @@ pub const POLAR3_CS9_COEFFS: [Cs9StepCoeffs; 3] = [
 ];
 /// Added to the Frobenius norm before [`orthogonalize`] divides by it.
 pub const NS_EPS: f32 = 1e-7;
-/// A bucket of [`orthogonalize_many`] keeps its row counts within this factor (bounds the zero padding).
+/// Row counts within a bucket of the tensor-op path (matrices off the CPU) stay within this factor, which bounds the
+/// zero padding. CPU matrices are neither bucketed nor padded.
 const BUCKET_SPAN: usize = 16;
 
 /// Orthogonalisation polynomial schedule used by [`super::MuSgd`]'s Muon step.
@@ -177,31 +178,10 @@ fn add_diag(aa_b: &mut [f32], rmax: usize, delta: f32) {
     }
 }
 
-fn axpby_whole(dst: &Tensor, src: &Tensor, a: f32, b: f32) -> Result<()> {
+/// `dst = a·dst + b·src` on CPU tensors.
+fn axpby(dst: &Tensor, src: &Tensor, a: f32, b: f32) -> Result<()> {
     src.with_f32_slice(|s| dst.update_f32(|d| axpby_slice(d, s, a, b)))??;
     Ok(())
-}
-
-fn for_each_batch_slice(
-    dst: &Tensor,
-    src: &Tensor,
-    batch: usize,
-    mut f: impl FnMut(usize, &mut [f32], &[f32]),
-) -> Result<()> {
-    let stride = dst.numel() / batch;
-    src.with_f32_slice(|s| {
-        dst.update_f32(|d| {
-            for bi in 0..batch {
-                f(bi, &mut d[bi * stride..(bi + 1) * stride], &s[bi * stride..(bi + 1) * stride]);
-            }
-        })
-    })??;
-    Ok(())
-}
-
-fn apply_scaled_update(x: &Tensor, mat: &Tensor, batch: usize, k: f32, inv_as: &[f32]) -> Result<()> {
-    let bx = mat.matmul(x)?;
-    for_each_batch_slice(x, &bx, batch, |bi, x_b, bx_b| axpby_slice(x_b, bx_b, k * inv_as[bi], inv_as[bi]))
 }
 
 fn tensor_inv_alpha(
@@ -232,56 +212,75 @@ fn gram(x: &Tensor) -> Result<Tensor> {
     Ok(x.matmul(&x.transpose(1, 2)?.contiguous()?)?)
 }
 
-fn ortho_cpu_batch(x: &mut Tensor, rmax: usize, ortho: MuonOrtho) -> Result<()> {
-    let (batch, use_s4) = (x.dims()[0], ortho.schatten4());
-    let stride = x.numel() / batch;
-    let (norms, eps_ss) = x.update_f32(|xs| ortho_normalize_batch(xs, batch, stride, use_s4, NS_EPS))?;
+/// Orthogonalise the CPU matrix `x` (`[1, r, c]`, `r <= c`) in place.
+fn ortho_cpu(x: &Tensor, ortho: MuonOrtho) -> Result<()> {
+    let (r, use_s4) = (x.dims()[1], ortho.schatten4());
+    let (norm, eps_s) = x.update_f32(|xs| ortho_normalize(xs, use_s4, NS_EPS))?;
+    // Step 0 rescales by the Schatten norm `alpha`: powers 1, 2 and 4 of `1/alpha`. Later steps have `alpha = 1`.
+    let inv_powers = |t: &Tensor, sqrts: usize| -> Result<(f32, f32, f32)> {
+        let sq = t.with_f32_slice(|v| sum_sq_f32_slice(v, 1.0))?;
+        Ok(inv_alpha_powers((0..sqrts).fold(sq, |v, _| v.sqrt()) + eps_s / norm))
+    };
     if let Some(cs9) = ortho.cs9_schedule() {
         for (step, &(gamma, delta, eta, xi, c4)) in cs9.iter().enumerate() {
             let am = gram(x)?;
             let aa = am.matmul(&am)?;
-            if step == 0 {
-                let mut inv_as = Vec::with_capacity(batch);
-                for_each_batch_slice(&aa, &am, batch, |bi, aa_b, am_b| {
-                    let alpha8 = sum_sq_f32_slice(aa_b, 1.0).sqrt().sqrt().sqrt() + eps_ss[bi] / norms[bi];
-                    let (inv_a, ia2, ia4) = inv_alpha_powers(alpha8);
-                    axpby_slice(aa_b, am_b, ia4, gamma * ia2);
-                    add_diag(aa_b, rmax, delta);
-                    inv_as.push(inv_a);
-                })?;
-                let s2 = aa.matmul(&aa)?;
-                for_each_batch_slice(&s2, &am, batch, |bi, s2_b, am_b| {
-                    axpby_slice(s2_b, am_b, c4, eta * inv_as[bi] * inv_as[bi]);
-                })?;
-                apply_scaled_update(x, &s2, batch, xi, &inv_as)?;
-            } else {
-                axpby_whole(&aa, &am, 1.0, gamma)?;
-                aa.update_f32(|s| s.chunks_exact_mut(rmax * rmax).for_each(|b| add_diag(b, rmax, delta)))?;
-                let s2 = aa.matmul(&aa)?;
-                axpby_whole(&s2, &am, c4, eta)?;
-                axpby_whole(x, &s2.matmul(x)?, xi, 1.0)?;
-            }
+            let (ia, ia2, ia4) = if step == 0 { inv_powers(&aa, 3)? } else { (1.0, 1.0, 1.0) };
+            axpby(&aa, &am, ia4, gamma * ia2)?;
+            aa.update_f32(|s| add_diag(s, r, delta))?;
+            let s2 = aa.matmul(&aa)?;
+            axpby(&s2, &am, c4, eta * ia * ia)?;
+            axpby(x, &s2.matmul(x)?, xi * ia, ia)?;
         }
         return Ok(());
     }
     for (step, &(a, b, c)) in ortho.schedule().iter().enumerate() {
         let am = gram(x)?;
         let aa = am.matmul(&am)?;
-        if step == 0 && use_s4 {
-            let mut inv_as = Vec::with_capacity(batch);
-            for_each_batch_slice(&aa, &am, batch, |bi, aa_b, am_b| {
-                let alpha = sum_sq_f32_slice(am_b, 1.0).sqrt().sqrt() + eps_ss[bi] / norms[bi];
-                let (inv_a, inv_a2, inv_a4) = inv_alpha_powers(alpha);
-                axpby_slice(aa_b, am_b, c * inv_a4, b * inv_a2);
-                inv_as.push(inv_a);
-            })?;
-            apply_scaled_update(x, &aa, batch, a, &inv_as)?;
-        } else {
-            axpby_whole(&aa, &am, c, b)?;
-            axpby_whole(x, &aa.matmul(x)?, a, 1.0)?;
-        }
+        let (ia, ia2, ia4) = if step == 0 && use_s4 { inv_powers(&am, 2)? } else { (1.0, 1.0, 1.0) };
+        axpby(&aa, &am, c * ia4, b * ia2)?;
+        axpby(x, &aa.matmul(x)?, a * ia, ia)?;
     }
     Ok(())
+}
+
+/// The scaled update direction of `u` from its orthogonalised matrix `o` (`t`: orthogonalised transposed).
+fn direction(o: &Tensor, t: bool, u: &Tensor, geo: MuonGeoMode) -> Result<Tensor> {
+    let o = if t { o.transpose(0, 1)? } else { o.clone() };
+    let s = if geo == MuonGeoMode::Legacy { muon_scale(u.dims()) } else { muon_scale_geo(u.dims()) };
+    let o = o.contiguous()?.reshape(u.shape().clone())?;
+    Ok(if s != 1.0 { o.mul_scalar(s)? } else { o })
+}
+
+/// [`orthogonalize_many_geo`] for the matrices that pass [`cpu_fast`], each at its own size: `(index into us,
+/// direction)` in any order. Batching only saves dispatches, which cost nothing here, while zero padding to a common
+/// row count multiplies the cubic work.
+fn ortho_cpu_many(
+    us: &[Tensor],
+    mats: &[(usize, Tensor, bool)],
+    ortho: MuonOrtho,
+    geo: MuonGeoMode,
+) -> Result<Vec<(usize, Tensor)>> {
+    use rayon::prelude::*;
+    let one = |&(i, ref m, t): &(usize, Tensor, bool)| -> Result<(usize, Tensor)> {
+        let _g = folo_core::no_grad();
+        let (r, c) = (m.dims()[0], m.dims()[1]);
+        let x = Tensor::from_vec(m.to_vec::<f32>()?, [1, r, c])?;
+        if x.numel() > 0 {
+            ortho_cpu(&x, ortho)?;
+        }
+        Ok((i, direction(&x.reshape([r, c])?, t, &us[i], geo)?))
+    };
+    // Largest first, so the last tasks to start are short. The GEMMs of a large matrix split further.
+    let cost = |m: &Tensor| m.dims()[0].saturating_mul(m.numel());
+    let mut order: Vec<_> = mats.iter().collect();
+    order.sort_by_key(|(_, m, _)| std::cmp::Reverse(cost(m)));
+    let total = order.iter().fold(0usize, |a, (_, m, _)| a.saturating_add(cost(m)));
+    if order.len() > 1 && total >= PAR_THRESHOLD {
+        folo_core::cpu::in_pool(|| order.into_par_iter().with_max_len(1).map(one).collect())
+    } else {
+        order.into_iter().map(one).collect()
+    }
 }
 
 fn ortho_tensor_batch(mut x: Tensor, rmax: usize, ortho: MuonOrtho) -> Result<Tensor> {
@@ -348,6 +347,12 @@ pub(super) fn orthogonalize_many_geo(
         let m = if t { m.transpose(0, 1)?.contiguous()? } else { m.contiguous()? };
         mats.push((i, m, t));
     }
+    // A companion on a GPU must not move CPU matrices to the padded path.
+    let (cpu, mats): (Vec<_>, Vec<_>) = mats.into_iter().partition(|(_, m, _)| cpu_fast(&[m]));
+    let mut out: Vec<Option<Tensor>> = vec![None; us.len()];
+    for (i, o) in ortho_cpu_many(us, &cpu, ortho, geo)? {
+        out[i] = Some(o);
+    }
     let mut by_cols: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut order: Vec<usize> = (0..mats.len()).collect();
     order.sort_by_key(|&k| (mats[k].1.dims()[1], std::cmp::Reverse(mats[k].1.dims()[0]), k));
@@ -358,7 +363,6 @@ pub(super) fn orthogonalize_many_geo(
             _ => by_cols.push((c, vec![k])),
         }
     }
-    let mut out: Vec<Option<Tensor>> = vec![None; us.len()];
     for (_, ks) in by_cols {
         let rmax = mats[ks[0]].1.dims()[0];
         let padded = ks
@@ -369,32 +373,16 @@ pub(super) fn orthogonalize_many_geo(
                 if r == rmax { Ok(m.clone()) } else { m.pad(&[(0, rmax - r), (0, 0)], 0.0) }
             })
             .collect::<folo_core::Result<Vec<_>>>()?;
-        let mut x = if padded.len() == 1
-            && padded[0].numel() > 0
-            && padded[0].device().is_cpu()
-            && padded[0].dtype() == DType::F32
-        {
-            Tensor::from_vec(padded[0].with_f32_slice(<[f32]>::to_vec)?, [1, rmax, padded[0].dims()[1]])?
-        } else {
-            Tensor::stack(&padded, 0)?
-        };
+        let mut x = Tensor::stack(&padded, 0)?;
         if x.numel() > 0 {
-            if cpu_fast(&[&x]) {
-                ortho_cpu_batch(&mut x, rmax, ortho)?;
-            } else {
-                x = ortho_tensor_batch(x, rmax, ortho)?;
-            }
+            x = ortho_tensor_batch(x, rmax, ortho)?;
         }
         for (j, &k) in ks.iter().enumerate() {
             let (i, m, t) = &mats[k];
             let (r, c) = (m.dims()[0], m.dims()[1]);
             let o = x.narrow(0, j, 1)?.narrow(1, 0, r)?.reshape([r, c])?;
-            let o = if *t { o.transpose(0, 1)? } else { o };
-            let u = &us[*i];
-            let s = if geo == MuonGeoMode::Legacy { muon_scale(u.dims()) } else { muon_scale_geo(u.dims()) };
-            let o = o.contiguous()?.reshape(u.shape().clone())?;
-            out[*i] = Some(if s != 1.0 { o.mul_scalar(s)? } else { o });
+            out[*i] = Some(direction(&o, *t, &us[*i], geo)?);
         }
     }
-    Ok(out.into_iter().map(|o| o.expect("every matrix is in a bucket")).collect())
+    Ok(out.into_iter().map(|o| o.expect("every matrix has a direction")).collect())
 }
