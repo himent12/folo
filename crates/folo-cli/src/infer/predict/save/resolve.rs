@@ -20,12 +20,6 @@ pub(super) fn redirected(meta: &fs::Metadata) -> bool {
     }
 }
 
-// A one-component relative path has an empty parent, which is not a valid
-// argument to canonicalize. It denotes the current directory.
-pub(super) fn parent_dir(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
-}
-
 /// Walk `tail` from `start` (already canonical if non-empty), canonicalizing each
 /// existing directory component and recording peak missing directories popped by `..`.
 /// When `skip_last_normal` is true, a trailing normal component is attached without
@@ -295,5 +289,5 @@ pub(super) fn link_key(path: &Path) -> io::Result<PathBuf> {
 #[cfg(not(any(windows, unix)))]
 pub(super) fn link_key(path: &Path) -> io::Result<PathBuf> {
     let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
-    Ok(fs::canonicalize(parent_dir(path))?.join(name))
+    Ok(fs::canonicalize(crate::output_file::parent_dir(path))?.join(name))
 }

@@ -6,6 +6,7 @@ mod images;
 mod mjpeg;
 mod rgb24;
 mod save;
+mod saver;
 mod stream;
 mod track;
 mod video;
@@ -32,12 +33,13 @@ use crate::cli::{PredictArgs, bounds};
 use crate::draw::{annotate, annotate_tracked};
 use crate::engine::engine_error;
 use crate::output::{CliError, Out, record_path};
+use crate::output_file::StagedFile;
 
 use super::profile::{check_budget_ms, print_profile_human};
 use super::thresholds::LoadedThresholds;
 use super::{
     ViewCounts, Views, check_pos, class_name, ensure_parent, has_explicit, invalid_config, open_model,
-    precision_of, prepare_common_infer, write_atomic,
+    precision_of, prepare_common_infer,
 };
 use images::{collect_images, run_images};
 use mjpeg::{HttpConnect, MjpegSource};
@@ -360,6 +362,23 @@ fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError>
     Ok(PredictOptions { tta, tile })
 }
 
+fn draw(canvas: &mut folo_data::Image, tracks: Option<&[TrackedDetection]>, detections: &[Detection]) {
+    match tracks {
+        Some(active) => annotate_tracked(canvas, active),
+        None => annotate(canvas, detections),
+    }
+}
+
+fn save_error(dst: &Path, e: impl std::fmt::Display) -> CliError {
+    io_err(format!("cannot write {}: {e}", json::path(dst)))
+}
+
+/// Encodes a copy and syncs it next to `dst`, whose folder exists.
+fn stage_copy(canvas: &folo_data::Image, dst: &Path, format: ImageFormat) -> Result<StagedFile, CliError> {
+    let encoded = folo_data::encode(canvas, format).map_err(|e| save_error(dst, e))?;
+    StagedFile::write(dst, &encoded).map_err(|e| save_error(dst, e))
+}
+
 fn save_frame<'a>(
     canvas: &mut folo_data::Image,
     tracks: Option<&[TrackedDetection]>,
@@ -370,15 +389,10 @@ fn save_frame<'a>(
     if destination.is_none() && video.is_none() {
         return Ok(None);
     }
-    match tracks {
-        Some(active) => annotate_tracked(canvas, active),
-        None => annotate(canvas, detections),
-    }
-    if let Some((dst, fmt)) = destination {
-        let io = |e: String| io_err(format!("cannot write {}: {e}", json::path(dst)));
-        ensure_parent(dst).map_err(|e| io(e.to_string()))?;
-        let encoded = folo_data::encode(canvas, fmt).map_err(|e| io(e.to_string()))?;
-        write_atomic(dst, &encoded).map_err(|e| io(e.to_string()))?;
+    draw(canvas, tracks, detections);
+    if let Some((dst, format)) = destination {
+        ensure_parent(dst).map_err(|e| save_error(dst, e))?;
+        stage_copy(canvas, dst, format)?.publish(dst).map_err(|e| save_error(dst, e))?;
     }
     if let Some(writer) = video {
         writer.write_frame(canvas)?;
@@ -811,7 +825,6 @@ mod tests {
 
     use super::*;
     use crate::output::ExitCode;
-    use crate::output_file::dir_names;
 
     #[test]
     fn an_image_line_counts_its_boxes_and_lists_none_for_none() {
@@ -877,45 +890,5 @@ mod tests {
             assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
             assert!(e.message.contains(needle), "{}", e.message);
         }
-    }
-
-    #[test]
-    fn write_new_replaces_atomically_handles_long_names_and_cleans_up_on_error() {
-        let dir = TestDir::new("infer-write-new");
-        let dst = dir.join("out.png");
-        write_atomic(&dst, b"first").unwrap();
-        assert_eq!(std::fs::read(&dst).unwrap(), b"first");
-        write_atomic(&dst, b"second").unwrap();
-        assert_eq!(
-            (std::fs::read(&dst).unwrap(), dir_names(dir.path())),
-            (b"second".to_vec(), vec!["out.png".into()])
-        );
-
-        let (src, linked) = (dir.join("source.png"), dir.join("linked.png"));
-        std::fs::write(&src, b"original").unwrap();
-        std::fs::hard_link(&src, &linked).unwrap();
-        write_atomic(&linked, b"annotated").unwrap();
-        assert_eq!(
-            (std::fs::read(&src).unwrap(), std::fs::read(&linked).unwrap()),
-            (b"original".to_vec(), b"annotated".to_vec())
-        );
-
-        let long_dst = dir.join(format!("{}.png", "a".repeat(246)));
-        write_atomic(&long_dst, b"long").unwrap();
-        assert_eq!(std::fs::read(&long_dst).unwrap(), b"long");
-
-        let colliding_name = format!("{}{}-0.tmp", folo_nn::io::TEMP_PREFIX, std::process::id());
-        let colliding = dir.join(&colliding_name);
-        let counter = std::sync::atomic::AtomicU64::new(0);
-        super::super::write_atomic_with(&colliding, b"exact", &counter).unwrap();
-        assert_eq!(
-            (counter.load(std::sync::atomic::Ordering::Relaxed), std::fs::read(&colliding).unwrap()),
-            (2, b"exact".to_vec())
-        );
-
-        let existing_dir = dir.join("taken");
-        std::fs::create_dir(&existing_dir).unwrap();
-        assert!(write_atomic(&existing_dir, b"nope").is_err() && existing_dir.is_dir());
-        assert!(dir_names(dir.path()).iter().all(|n| n == &colliding_name || !n.ends_with(".tmp")));
     }
 }

@@ -17,11 +17,12 @@
 //! variant, so every image and every variant has its own noise.
 //!
 //! Files: `catalog.rs` (each condition's id, name, group, description and the docs table), `transform.rs`
-//! ([`apply`]: pixels and boxes), `encoding.rs` ([`variant_seed`], decoding, the canonical JPEG), `render.rs`
-//! ([`render`]) and `tests.rs`. This file: [`Condition`] and the parameter tables.
+//! ([`apply`]: pixels and boxes), `encoding.rs` ([`variant_seed`], decoding, the canonical JPEG), `jpeg.rs` (its
+//! encoder), `render.rs` ([`render`]) and `tests.rs`. This file: [`Condition`] and the parameter tables.
 
 mod catalog;
 mod encoding;
+mod jpeg;
 mod render;
 mod transform;
 

@@ -315,6 +315,8 @@ jobs:
           name="folo-$TARGET"
           mkdir -p "pkg/$name" dist
           cp "$CARGO_TARGET_DIR/$TARGET/release/folo$EXE" README.md LICENSE-MIT LICENSE-APACHE "pkg/$name/"
+          # folo-bench's JPEG encoder derives from IJG code, whose conditions ask binary releases to say so.
+          cp crates/folo-bench/NOTICE.md "pkg/$name/NOTICE-IJG.md"
           if [ "$RUNNER_OS" = Windows ]; then
             archive="$name.zip"
             # Windows' own bsdtar writes the zip (7-Zip is not on the self-hosted runner).
@@ -386,6 +388,8 @@ jobs:
           archive=folo-desktop-x86_64-pc-windows-msvc.zip
           mkdir -p pkg dist
           cp "$CARGO_TARGET_DIR/dist/folo-desktop.exe" LICENSE-MIT LICENSE-APACHE pkg/
+          # As in the cli job: the app links folo-bench.
+          cp crates/folo-bench/NOTICE.md pkg/NOTICE-IJG.md
           (cd pkg && "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -a -c -f "../dist/$archive" ./*)
           cd dist
           sum=$(sha256sum "$archive")

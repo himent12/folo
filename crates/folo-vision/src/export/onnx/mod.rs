@@ -449,7 +449,7 @@ fn build_export(
         ExportModel::V1(_) => m.retain(|k, _| !k.starts_with("folo.v2.")),
         ExportModel::V2(model) => v2::add_metadata(&mut m, model, opts.decode),
     }
-    Ok(g.finish(input, outputs, m))
+    g.finish(input, outputs, m)
 }
 
 #[cfg(test)]
