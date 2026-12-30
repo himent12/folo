@@ -235,6 +235,22 @@ mod tests {
     }
 
     #[test]
+    fn pages_stay_right_after_a_full_index_keeps_every_second_position() {
+        let dir = TestDir::new("logs-index-full");
+        let (path, index) = (dir.join("log.jsonl"), Mutex::new(LogIndex::default()));
+        let full = MAX_MARKS as u64 * FIRST_STRIDE;
+        std::fs::write(&path, (0..full + 100).map(|i| line(i) + "\n").collect::<String>()).unwrap();
+        for after in [0, 63, 64, 127, 128, full / 2 + 65, full - 1, full, full + 98] {
+            let got = read_logs(&index, &path, &LogsQuery { limit: 2, after: Some(after) });
+            let messages: Vec<_> = got.lines.iter().map(|l| &*l.message).collect();
+            let want = [after, after + 1].map(|i| format!("line \"{i}\""));
+            assert_eq!((got.total, messages), (full + 100, want.iter().map(|m| &**m).collect()), "{after}");
+        }
+        let index = lock_m(&index);
+        assert_eq!((index.stride, index.full_reads), (2 * FIRST_STRIDE, 1));
+    }
+
+    #[test]
     fn a_replaced_or_missing_log_is_read_again_from_its_start() {
         let dir = TestDir::new("logs-index-replaced");
         let (path, index) = (dir.join("log.jsonl"), Mutex::new(LogIndex::default()));
