@@ -231,7 +231,8 @@ fn files(det: *const FoloDetector, dir: &TestDir, iters: usize) {
             *v = v.saturating_add((seed >> 28) as u8);
         }
         let jpeg = folo_data::encode(&img, folo_data::ImageFormat::Jpeg(85)).expect("encode");
-        let paths: Vec<_> = (0..32)
+        let batches: &[usize] = if w > 2000 { &[1, 2, 3, 8] } else { &[1, 2, 3, 8, 32] };
+        let paths: Vec<_> = (0..batches[batches.len() - 1])
             .map(|i| {
                 let path = dir.join(format!("{label}-{i}.jpg"));
                 std::fs::write(&path, &jpeg).expect("write");
@@ -239,7 +240,7 @@ fn files(det: *const FoloDetector, dir: &TestDir, iters: usize) {
             })
             .collect();
         let ptrs: Vec<_> = paths.iter().map(|p| p.as_ptr()).collect();
-        for n in if w > 2000 { vec![1, 2, 3, 8] } else { vec![1, 2, 3, 8, 32] } {
+        for &n in batches {
             let mut wall = Vec::new();
             for i in 0..iters.div_ceil(4) + 2 {
                 let mut out = ptr::null_mut();
@@ -263,25 +264,10 @@ fn files(det: *const FoloDetector, dir: &TestDir, iters: usize) {
     }
 }
 
-fn main() {
-    let dir = TestDir::new("ffi-bridge-bench");
-    let only = env("FOLO_BENCH_ONLY", "frames,results,tracker,files");
-    let section = |name: &str| only.split(',').any(|s| s.trim() == name);
-    let (device, precision) = (env("FOLO_BENCH_DEVICE", "cpu"), env("FOLO_BENCH_PRECISION", "f32"));
-    let imgsz: u32 = env("FOLO_BENCH_IMGSZ", "640").parse().expect("FOLO_BENCH_IMGSZ");
-    let iters: usize = env("FOLO_BENCH_ITERS", "40").parse().expect("FOLO_BENCH_ITERS");
-    let iters = iters.max(1);
+/// Whole calls on caller pixels, at each batch size in `FOLO_BENCH_BATCHES`.
+fn frames(det: *const FoloDetector, iters: usize) {
     let conf: f32 = env("FOLO_BENCH_CONF", "0.25").parse().expect("FOLO_BENCH_CONF");
-    let path = weights(&dir);
-    let det = load(&path, &format!(r#"{{"device":"{device}","precision":"{precision}","imgsz":{imgsz}}}"#));
     let opts = CString::new(format!(r#"{{"preset":"balanced","conf":{conf}}}"#)).unwrap();
-    println!(
-        "ffi bridge: {} on {}, requested {device} at {precision}, imgsz {imgsz}, {} threads, {iters} iters",
-        path.display(),
-        resolved(det),
-        rayon::current_num_threads()
-    );
-
     let frames = [
         Frame::new("640x640 rgb", [640, 640], 3, 0),
         Frame::new("1280x720 rgb", [1280, 720], 3, 0),
@@ -290,8 +276,7 @@ fn main() {
         Frame::new("1920x1080 rgb", [1920, 1080], 3, 0),
         Frame::new("1920x1080 rgba", [1920, 1080], 4, 0),
     ];
-    let batches = if section("frames") { env("FOLO_BENCH_BATCHES", "1,8,16") } else { String::new() };
-    for n in batches.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for n in env("FOLO_BENCH_BATCHES", "1,8,16").split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let n: usize = n.parse().expect("FOLO_BENCH_BATCHES");
         for f in &frames {
             let sources = vec![f.data.clone(); n];
@@ -322,11 +307,36 @@ fn main() {
             }
         }
     }
-    if section("results") {
-        results(det, iters);
-    }
+}
+
+fn main() {
+    let only = env("FOLO_BENCH_ONLY", "frames,results,tracker,files");
+    let section = |name: &str| only.split(',').any(|s| s.trim() == name);
+    let iters: usize = env("FOLO_BENCH_ITERS", "40").parse().expect("FOLO_BENCH_ITERS");
+    let iters = iters.max(1);
     if section("tracker") {
         tracker(iters);
+    }
+    if !["frames", "results", "files"].into_iter().any(section) {
+        return;
+    }
+
+    let dir = TestDir::new("ffi-bridge-bench");
+    let (device, precision) = (env("FOLO_BENCH_DEVICE", "cpu"), env("FOLO_BENCH_PRECISION", "f32"));
+    let imgsz: u32 = env("FOLO_BENCH_IMGSZ", "640").parse().expect("FOLO_BENCH_IMGSZ");
+    let path = weights(&dir);
+    let det = load(&path, &format!(r#"{{"device":"{device}","precision":"{precision}","imgsz":{imgsz}}}"#));
+    println!(
+        "ffi bridge: {} on {}, requested {device} at {precision}, imgsz {imgsz}, {} threads, {iters} iters",
+        path.display(),
+        resolved(det),
+        rayon::current_num_threads()
+    );
+    if section("frames") {
+        frames(det, iters);
+    }
+    if section("results") {
+        results(det, iters);
     }
     if section("files") {
         files(det, &dir, iters);

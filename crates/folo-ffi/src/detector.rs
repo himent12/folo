@@ -1,6 +1,7 @@
 //! Detector handle registry, `.folo` loading, single/batch prediction, and hardware preset profiling.
 
 use std::io::{Cursor, Read};
+use std::panic::RefUnwindSafe;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -239,13 +240,30 @@ pub(crate) fn predict_batch_owned(
     })
 }
 
-// Bound what decoding several files at once holds beyond the RGB batch the predictor needs anyway: the encoded
-// files of one group, and the decoders' own buffers (at most 8 bytes per pixel, for 16-bit RGBA).
-const GROUP_FILES: usize = 32;
-const GROUP_ENCODED: usize = 32 << 20;
-const GROUP_PIXELS: u64 = 1 << 25;
+/// What one call may hold while it decodes files in groups, beyond the RGB batch the predictor needs anyway.
+/// Concurrent calls each have their own limits, so their memory adds up.
+struct DecodeLimits {
+    /// Files read ahead.
+    files: usize,
+    /// Encoded bytes of the files read ahead.
+    encoded: u64,
+    /// Pixels decoding at once. A decoder's own buffers take at most 8 bytes per pixel (16-bit RGBA), so 268 MB.
+    /// Each file decoding at the time may add [`MAX_HEADER`].
+    pixels: u64,
+}
+
+const DECODE_LIMITS: DecodeLimits = DecodeLimits { files: 32, encoded: 32 << 20, pixels: 1 << 25 };
+/// Largest file and longest side that decode beside others. Anything larger uses the serial reader.
 const MAX_ENCODED: u64 = 8 << 20;
 const MAX_SIDE: u32 = 4096;
+/// Most bytes a PNG's metadata may expand to. A JPEG's header needs a copy of the file, so at most [`MAX_ENCODED`].
+const MAX_HEADER: u64 = 8 << 20;
+// Any one file fits the limits.
+const _: () = assert!(MAX_ENCODED <= DECODE_LIMITS.encoded);
+const _: () = assert!(MAX_SIDE as u64 * MAX_SIDE as u64 <= DECODE_LIMITS.pixels);
+
+/// Files read ahead, with their encoded bytes.
+type Group<'a> = Vec<(&'a Path, Vec<u8>)>;
 
 fn decode_file_bytes(path: &Path, bytes: &[u8]) -> folo_data::Result<Image> {
     folo_data::decode(bytes).map_err(|err| match err {
@@ -263,82 +281,102 @@ fn small_image(bytes: &[u8]) -> Option<u64> {
     };
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(8 << 20);
+    limits.max_alloc = Some(MAX_HEADER);
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     reader.limits(limits);
     reader.into_dimensions().ok().map(|(w, h)| u64::from(w) * u64::from(h))
 }
 
-fn decode_group(group: &mut Vec<(&Path, Vec<u8>)>, images: &mut Vec<Image>) -> folo_data::Result<()> {
-    // Results stay beside their files, so even a codec panic surfaces in input order and cannot mask an earlier error.
+/// Decodes `group` onto the end of `images` and empties it, with at most `limit` pixels decoding at once.
+fn decode_group(
+    group: &mut Group<'_>,
+    images: &mut Vec<Image>,
+    limit: u64,
+    decode: impl Fn(&Path, &[u8]) -> folo_data::Result<Image> + Sync + RefUnwindSafe,
+) -> folo_data::Result<()> {
+    let decode_beside = |(path, bytes): &(&Path, Vec<u8>)| {
+        std::panic::catch_unwind(|| folo_data::par::serial(|| decode(path, bytes)))
+    };
+    // Results wait beside their files, so even a codec panic surfaces in input order and cannot mask an earlier
+    // error. A file without one decodes when its turn comes.
     let mut results: Vec<Option<std::thread::Result<_>>> = Vec::new();
+    let mut larger = Vec::new();
     if group.len() > 1 {
-        let decode = |(path, bytes): &(&Path, Vec<u8>)| {
-            std::panic::catch_unwind(|| folo_data::par::serial(|| decode_file_bytes(path, bytes)))
-        };
-        // A file within an equal share of the pixel limit decodes as soon as its size is known.
+        // A file within an equal share of the limit decodes as soon as its size is known.
+        let share = limit / group.len() as u64;
         let first: Vec<_> = group
             .par_iter()
             .map(|file| {
                 let size = std::panic::catch_unwind(|| small_image(&file.1)).ok().flatten();
-                (size, size.filter(|&n| n <= GROUP_PIXELS / GROUP_FILES as u64).map(|_| decode(file)))
+                (size, size.filter(|&n| n <= share).map(|_| decode_beside(file)))
             })
             .collect();
-        let larger: Vec<_> = first
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (size, result))| size.filter(|_| result.is_none()).map(|size| (i, size)))
-            .collect();
-        results.extend(first.into_iter().map(|(_, result)| result));
-        // The larger ones follow, as many at once as fit the limit. One alone uses the ordinary decoder.
-        let mut larger = &larger[..];
-        while !larger.is_empty() {
-            let mut pixels = 0;
-            let fits = |(_, size): &&(usize, u64)| {
-                pixels += size;
-                pixels <= GROUP_PIXELS
-            };
-            let (now, later) = larger.split_at(larger.iter().take_while(fits).count().max(1));
-            if now.len() > 1 {
-                let decoded: Vec<_> = now.par_iter().map(|&(i, _)| decode(&group[i])).collect();
-                now.iter().zip(decoded).for_each(|(&(i, _), result)| results[i] = Some(result));
-            }
-            larger = later;
+        for (i, (size, result)) in first.into_iter().enumerate() {
+            larger.extend(size.filter(|_| result.is_none()).map(|size| (i, size)));
+            results.push(result);
         }
     }
     results.resize_with(group.len(), || None);
-    for ((path, bytes), result) in group.drain(..).zip(results) {
-        images.push(match result {
-            Some(result) => result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
-            None => decode_file_bytes(path, &bytes)?,
-        });
+
+    let mut done = 0;
+    let mut finish = |end: usize, results: &mut [Option<std::thread::Result<_>>]| {
+        for ((path, bytes), result) in group[done..end].iter().zip(&mut results[done..end]) {
+            images.push(match result.take() {
+                Some(result) => result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                None => decode(path, bytes)?,
+            });
+        }
+        done = end;
+        Ok(())
+    };
+    // The larger files follow, as many at once as fit the limit. Everything before them finishes first, so an
+    // early failure does not wait for, or allocate, the rest of the group.
+    let mut larger = &larger[..];
+    while let Some(&(start, _)) = larger.first() {
+        finish(start, &mut results)?;
+        let mut pixels = 0;
+        let fits = |(_, size): &&(usize, u64)| {
+            pixels += size;
+            pixels <= limit
+        };
+        let (now, later) = larger.split_at(larger.iter().take_while(fits).count().max(1));
+        // One alone decodes when its turn comes.
+        if now.len() > 1 {
+            let decoded: Vec<_> = now.par_iter().map(|&(i, _)| decode_beside(&group[i])).collect();
+            now.iter().zip(decoded).for_each(|(&(i, _), result)| results[i] = Some(result));
+        }
+        larger = later;
     }
+    finish(group.len(), &mut results)?;
+    group.clear();
     Ok(())
 }
 
-// Read in caller order. Do not stat ahead of a guard or open a special file until earlier decodes
-// have succeeded. Metadata is only a hint, so bound the read even if the file grows.
-fn read_candidate(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+// The size of a regular file that may be read ahead. Do not stat ahead of a guard.
+fn candidate_len(path: &Path) -> Option<u64> {
     if folo_data::guard::installed() {
-        return Ok(None);
+        return None;
     }
     // Windows device and UNC namespaces can address named pipes. Even metadata may open a handle.
     #[cfg(windows)]
     if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
         && !matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
     {
-        return Ok(None);
+        return None;
     }
-    let Ok(meta) = path.symlink_metadata() else { return Ok(None) };
-    if !meta.is_file() || !(1..=MAX_ENCODED).contains(&meta.len()) {
-        return Ok(None);
-    }
+    let meta = path.symlink_metadata().ok()?;
     #[cfg(windows)]
     if is_reparse_point(&meta) {
-        return Ok(None);
+        return None;
     }
-    match read_regular(path, meta.len()) {
+    (meta.is_file() && (1..=MAX_ENCODED).contains(&meta.len())).then_some(meta.len())
+}
+
+// Read in caller order. Do not open a special file until earlier decodes have succeeded. `len` from
+// `candidate_len` is only a hint, so bound the read even if the file grows.
+fn read_candidate(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+    match read_regular(path, len) {
         // A nonblocking read can report WouldBlock. Retry in order.
         Err(err) if cfg!(unix) && err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         result => result,
@@ -433,28 +471,38 @@ fn decode_files(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
     {
         return paths.iter().copied().map(folo_data::read_image).collect();
     }
+    read_groups(paths, &DECODE_LIMITS, |group, images| {
+        decode_group(group, images, DECODE_LIMITS.pixels, decode_file_bytes)
+    })
+}
+
+/// Reads `paths` in order into groups within `limits`. `decode` empties each group onto the end of the images.
+fn read_groups<'a>(
+    paths: &[&'a Path],
+    limits: &DecodeLimits,
+    mut decode: impl FnMut(&mut Group<'a>, &mut Vec<Image>) -> folo_data::Result<()>,
+) -> folo_data::Result<Vec<Image>> {
     let mut images = Vec::new();
-    let (mut group, mut encoded) = (Vec::with_capacity(GROUP_FILES.min(paths.len())), 0);
+    let mut group = Vec::with_capacity(limits.files.min(paths.len()));
     for &path in paths {
-        match read_candidate(path) {
-            Ok(Some(bytes)) => {
-                encoded += bytes.len();
-                group.push((path, bytes));
-            }
+        let len = candidate_len(path);
+        let held: u64 = group.iter().map(|(_, bytes): &(_, Vec<u8>)| bytes.len() as u64).sum();
+        if len.is_some_and(|len| held + len > limits.encoded) {
+            decode(&mut group, &mut images)?;
+        }
+        match len.map_or(Ok(None), |len| read_candidate(path, len)) {
+            Ok(Some(bytes)) => group.push((path, bytes)),
             other => {
-                decode_group(&mut group, &mut images)?;
+                decode(&mut group, &mut images)?;
                 other.map_err(|source| DataError::Io { path: path.into(), source })?;
                 images.push(folo_data::read_image(path)?);
             }
         }
-        if group.len() == GROUP_FILES || encoded >= GROUP_ENCODED {
-            decode_group(&mut group, &mut images)?;
-        }
-        if group.is_empty() {
-            encoded = 0;
+        if group.len() == limits.files {
+            decode(&mut group, &mut images)?;
         }
     }
-    decode_group(&mut group, &mut images)?;
+    decode(&mut group, &mut images)?;
     Ok(images)
 }
 
@@ -523,13 +571,15 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     folo_data::write_image(&long, &wide, png).unwrap();
     std::fs::copy(&small, &padded).unwrap();
     std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
-    assert!(read_candidate(dir.path()).unwrap().is_none());
-    assert!(read_candidate(&padded).unwrap().is_none());
+    assert_eq!(candidate_len(dir.path()), None);
+    assert_eq!(candidate_len(&padded), None);
     // A failed speculative open (here, a file gone after metadata) must defer to the reader.
     assert!(read_regular(&dir.join("gone"), 1).unwrap().is_none());
     #[cfg(target_os = "linux")]
     if open_regular(&small).is_some() {
-        assert_eq!(read_candidate(&small).unwrap().unwrap(), std::fs::read(&small).unwrap());
+        let bytes = std::fs::read(&small).unwrap();
+        assert_eq!(candidate_len(&small), Some(bytes.len() as u64));
+        assert_eq!(read_candidate(&small, bytes.len() as u64).unwrap(), Some(bytes));
     }
     // Force a capacity error without actually exhausting memory.
     assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
@@ -543,41 +593,148 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     assert_eq!(decoded, [tiny.clone(), long, tiny.clone(), tiny.clone(), tiny]);
 }
 
-#[test]
-fn large_groups_keep_input_order_and_the_first_error() {
-    let dir = folo_test_support::TestDir::new("ffi-batch-groups");
-    let png = folo_data::ImageFormat::Png;
-    // Three of these fill a group's pixel limit, so a batch of them decodes in several runs.
-    let side = 3300;
-    assert!(3 * side * side <= GROUP_PIXELS && 4 * side * side > GROUP_PIXELS);
-    let (big, bad, gone) = (dir.join("big.png"), dir.join("bad.png"), dir.join("gone.png"));
-    let large = Image::new(side as u32, side as u32, [9; 3]);
-    folo_data::write_image(&large, &big, png).unwrap();
-    std::fs::write(&bad, b"\x89PNG\r\n\x1a\nnot a png").unwrap();
-    let small: Vec<_> = (0..GROUP_FILES as u8 + 3)
-        .map(|i| {
-            let (path, img) = (dir.join(format!("{i}.png")), Image::new(5 + u32::from(i), 4, [i; 3]));
-            folo_data::write_image(&img, &path, png).unwrap();
-            (path, img)
-        })
-        .collect();
+/// Writes a noisy `side` x `side` PNG, cut short if `broken`: its header still reads, but it does not decode.
+#[cfg(test)]
+fn write_png(path: &Path, side: u32, broken: bool) -> Image {
+    let mut img = Image::new(side, side, [0; 3]);
+    for (i, v) in img.data.iter_mut().enumerate() {
+        *v = (i * i * 31 + i * 7 + side as usize) as u8;
+    }
+    let mut png = folo_data::encode(&img, folo_data::ImageFormat::Png).unwrap();
+    if broken {
+        png.truncate(png.len() / 2);
+        assert_eq!(small_image(&png), Some(u64::from(side) * u64::from(side)));
+    }
+    std::fs::write(path, png).unwrap();
+    img
+}
 
-    // More files than one group holds, with the large ones in the middle.
-    let paths: Vec<&Path> = small.iter().map(|(path, _)| path.as_path()).collect();
-    let mut mixed = paths.clone();
-    mixed.splice(2..2, [big.as_path(); 4]);
-    let mut want: Vec<&Image> = small.iter().map(|(_, img)| img).collect();
-    want.splice(2..2, [&large; 4]);
-    let decoded = decode_on_two_workers(&mixed).unwrap();
-    assert!(decoded.iter().eq(want), "images are not in input order");
+/// Decodes `paths` as one group with `limit` pixels at once. Also returns the names of the files it decoded, sorted.
+#[cfg(test)]
+fn decode_one_group(paths: &[&Path], limit: u64) -> (folo_data::Result<Vec<Image>>, Vec<String>) {
+    let mut group = paths.iter().map(|&p| (p, std::fs::read(p).unwrap())).collect();
+    let (mut images, seen) = (Vec::new(), Mutex::new(Vec::new()));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let result = pool.install(|| {
+        decode_group(&mut group, &mut images, limit, |path, bytes| {
+            seen.lock().unwrap().push(path.file_name().unwrap().to_str().unwrap().to_owned());
+            decode_file_bytes(path, bytes)
+        })
+    });
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort();
+    (result.map(|()| images), seen)
+}
+
+#[test]
+fn an_early_failure_stops_before_the_next_larger_files_decode() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-early-error");
+    let [junk, cut, a, b, c, d] = ["junk", "cut", "a", "b", "c", "d"].map(|name| dir.join(name));
+    std::fs::write(&junk, b"?").unwrap();
+    write_png(&cut, 4, true);
+    let [a_img, b_img, c_img, d_img] = [&a, &b, &c, &d].map(|path| write_png(path, 8, false));
+    // Two of the 8x8 images decode at once, and none of them fits an equal share.
+    let limit = 128;
+
+    let (images, seen) = decode_one_group(&[&a, &b, &c, &d], limit);
+    assert_eq!(images.unwrap(), [a_img, b_img, c_img, d_img]);
+    assert_eq!(seen, ["a", "b", "c", "d"]);
+    // One file fails without a size to read, the other while the small files decode.
+    for (bad, name) in [(&junk, "junk"), (&cut, "cut")] {
+        let want = folo_data::read_image(bad).unwrap_err().to_string();
+        let (err, seen) = decode_one_group(&[bad, &a, &b, &c, &d], limit);
+        assert_eq!((err.unwrap_err().to_string(), seen), (want.clone(), vec![name.to_owned()]));
+        // Between two windows, only the one before it has run.
+        let (err, seen) = decode_one_group(&[&a, &b, bad, &c, &d], limit);
+        assert_eq!((err.unwrap_err().to_string(), seen), (want, vec!["a".into(), "b".into(), name.into()]));
+    }
+}
+
+#[test]
+fn a_larger_file_reports_its_error_before_a_later_small_one() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-error-order");
+    let [good, large, small] = ["good", "large", "small"].map(|name| dir.join(name));
+    write_png(&good, 8, false);
+    write_png(&large, 8, true);
+    write_png(&small, 4, true);
+    let want = folo_data::read_image(&large).unwrap_err().to_string();
+    // The small file fails first, while the larger ones wait: two that decode together, or one alone.
+    for (paths, limit) in [(&[&*good, &large, &small][..], 128), (&[&*large, &small], 64)] {
+        let (err, seen) = decode_one_group(paths, limit);
+        assert_eq!(err.unwrap_err().to_string(), want);
+        assert_eq!(seen.len(), paths.len(), "both failing files must have decoded: {seen:?}");
+    }
+}
+
+#[test]
+fn groups_stay_within_their_limits_and_keep_input_order() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-groups");
+    let files: Vec<_> = (0..7).map(|i| dir.join(format!("{i}.png"))).collect();
+    let img = write_png(&files[0], 6, false);
+    for path in &files[1..] {
+        std::fs::copy(&files[0], path).unwrap();
+    }
+    let len = files[0].metadata().unwrap().len();
+    // Too large to read ahead, but still a valid image.
+    let padded = dir.join("padded.png");
+    std::fs::copy(&files[0], &padded).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
+    // Platforms and paths without read-ahead never form a group.
+    if candidate_len(&files[0]).is_none() || open_regular(&files[0]).is_none() {
+        return;
+    }
+
+    let mut paths: Vec<_> = files.iter().map(|path| path.as_path()).collect();
+    paths.insert(3, &padded);
+    let groups = |files, encoded| {
+        let mut sizes = Vec::new();
+        let limits = DecodeLimits { files, encoded, pixels: 1 << 20 };
+        let images = read_groups(&paths, &limits, |group, images| {
+            let held: u64 = group.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+            assert!(group.len() <= files && held <= encoded, "{} files, {held} bytes", group.len());
+            sizes.extend((!group.is_empty()).then_some(group.len()));
+            decode_group(group, images, limits.pixels, decode_file_bytes)
+        });
+        assert_eq!(images.unwrap(), vec![img.clone(); paths.len()]);
+        sizes
+    };
+    // Three files, the padded one, then four. A file that would exceed the bytes starts the next group, and what was
+    // held before the padded one no longer counts after it.
+    assert_eq!(groups(9, 2 * len), [2, 1, 2, 2]);
+    assert_eq!(groups(9, 3 * len - 1), [2, 1, 2, 2]);
+    assert_eq!(groups(9, 3 * len), [3, 3, 1]);
+    assert_eq!(groups(2, 9 * len), [2, 1, 2, 2]);
+    assert_eq!(groups(9, 9 * len), [3, 4]);
+}
+
+#[test]
+fn mixed_sizes_across_groups_keep_input_order_and_the_first_error() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-mixed");
+    let limits = DecodeLimits { files: 8, encoded: 1 << 20, pixels: 3000 };
+    let decode = |paths: &[&Path]| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            read_groups(paths, &limits, |group, images| {
+                decode_group(group, images, limits.pixels, decode_file_bytes)
+            })
+        })
+    };
+    // Four in a row need two windows: three fit the pixel limit, and the fourth is alone.
+    let sides = [5, 6, 30, 30, 30, 30, 7, 8, 9, 10, 30, 11];
+    let files: Vec<_> = sides.iter().enumerate().map(|(i, _)| dir.join(format!("{i}.png"))).collect();
+    let images: Vec<_> = files.iter().zip(sides).map(|(path, side)| write_png(path, side, false)).collect();
+    let paths: Vec<_> = files.iter().map(|path| path.as_path()).collect();
+    assert_eq!(decode(&paths).unwrap(), images);
 
     // The first failing path wins, whether reading or decoding it fails and whichever group it is in.
+    let (bad, gone) = (dir.join("bad.png"), dir.join("gone.png"));
+    write_png(&bad, 30, true);
     for (first, second) in [(&bad, &gone), (&gone, &bad)] {
-        for at in [0, 7, GROUP_FILES] {
+        for at in [0, 3, 7, limits.files] {
             let mut paths = paths.clone();
             paths.insert(at, first);
             paths.insert(at + 2, second);
-            let err = decode_on_two_workers(&paths).unwrap_err();
+            let err = decode(&paths).unwrap_err();
             assert_eq!(err.to_string(), folo_data::read_image(first).unwrap_err().to_string());
         }
     }
@@ -649,10 +806,11 @@ fn speculative_reads_reject_windows_devices_and_replacement_links() {
     if let Some(Component::Prefix(prefix)) = target.components().next()
         && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
     {
-        assert!(read_candidate(&target).unwrap().is_none());
+        assert_eq!(candidate_len(&target), None);
         return;
     }
-    assert_eq!(read_candidate(&target).unwrap().unwrap(), b"data");
+    assert_eq!(candidate_len(&target), Some(4));
+    assert_eq!(read_candidate(&target, 4).unwrap().unwrap(), b"data");
     // File symlinks need Developer Mode or a privilege unavailable on some Windows runners.
     if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
         assert!(read_regular(&link, 4).unwrap().is_none());

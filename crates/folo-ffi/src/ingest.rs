@@ -143,7 +143,8 @@ fn copy_all(pixels: &[Pixels<'_>], images: &mut [Image]) {
             p.copy_rows(first, out);
         }
     };
-    let helpers = (bytes.div_ceil(TASK_BYTES).max(1) - 1).min(workers);
+    // This thread is one of the `workers` that copy, so a pool of one leaves everything to it.
+    let helpers = (bytes.div_ceil(TASK_BYTES).max(1) - 1).min(workers.saturating_sub(1));
     if helpers == 0 {
         return copy();
     }
