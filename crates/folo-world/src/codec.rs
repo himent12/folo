@@ -641,7 +641,7 @@ mod tests {
         for dev in std::iter::once(Device::Cpu).chain(gpu) {
             let tensor = |i: usize| {
                 let t = Tensor::full([i + 1], i as f32).to_device(dev).unwrap();
-                if i % 2 == 0 { t } else { t.to_dtype(DType::F16).unwrap() }
+                if i.is_multiple_of(2) { t } else { t.to_dtype(DType::F16).unwrap() }
             };
             let mut got = Vec::new();
             let mut queue = ReadbackQueue::new(|tag: usize, values: Vec<f32>| {

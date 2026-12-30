@@ -84,6 +84,7 @@ pub(crate) fn finish_window<const N: usize>(
 mod tests {
     use super::*;
     use folo_core::{DType, Device};
+    use folo_nn::optim::GradSource;
 
     fn devices() -> Vec<Device> {
         let gpu = folo_gpu::GpuContext::shared()
@@ -121,7 +122,7 @@ mod tests {
         }
 
         fn grads(&self, acc: &GradAccumulator) -> Vec<Vec<f32>> {
-            self.0.iter().map(|p| acc.get(p).map(|g| host(&g)).unwrap_or_default()).collect()
+            self.0.iter().map(|p| acc.grad(p).map(host).unwrap_or_default()).collect()
         }
     }
 

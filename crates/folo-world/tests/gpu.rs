@@ -188,21 +188,24 @@ fn gpu_trainer_skips_a_non_finite_batch_and_trains_on_the_next() {
         let cfg = WorldTrainConfig { lr0: 1e-3, amp, grad_clip, device: dev, ..tiny_train_cfg(32, 2, 9, 1) };
         let mut trainer = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
         let state = |t: &WorldTrainer| (state_bits(t.model()), state_bits(t.ema_model().unwrap()));
-        let (before, steps) = (state(&trainer), trainer.step_count());
+        let before = state(&trainer);
         assert!(!trainer.step_batch(&poisoned).unwrap().total.is_finite());
-        assert_eq!((state(&trainer), trainer.step_count()), (before.clone(), steps), "amp {amp} {grad_clip}");
-        assert!(trainer.step_batch(&batch).unwrap().total.is_finite());
-        assert_eq!(trainer.step_count(), steps + 1);
-        assert_ne!(state(&trainer).0, before.0, "amp {amp} clip {grad_clip}");
+        assert!(state(&trainer) == before && trainer.step_count() == 0, "amp {amp} clip {grad_clip}");
+        // Warmup starts from a learning rate of zero, so the second step is the first to move the weights.
+        for step in 1..=2 {
+            assert!(trainer.step_batch(&batch).unwrap().total.is_finite());
+            assert_eq!(trainer.step_count(), step);
+            assert_eq!(state(&trainer).0 == before.0, step == 1, "amp {amp} clip {grad_clip} step {step}");
+        }
     }
 }
 
 #[test]
-fn gpu_latent_cache_and_vae_evaluation_match_one_batch_at_a_time() {
+fn gpu_latent_cache_matches_encoding_one_batch_at_a_time() {
     let Some(dev) = gpu() else { return };
     let _guard = no_grad();
     let vae = prep_gpu(tiny_vae_eval(4, 4, 0.5, 10), dev, DType::F32, true);
-    // More chunks than the readback queue holds, across episodes of a different length.
+    // More chunks than the readback queue holds, with a short last one in every episode.
     let ds = arena_ds(3, 10, 32, 7);
     let cache = LatentEpisodeCache::build_with_flip(&*ds, &vae, [32, 32], 4, true).unwrap();
     for (ep, episode) in ds.episodes.iter().enumerate() {
