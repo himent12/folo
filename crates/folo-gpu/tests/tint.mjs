@@ -7,7 +7,7 @@
 //
 // Subgroup and cooperative-matrix variants are native only and are skipped. Needs a WebGPU adapter with shader-f16.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,7 +27,21 @@ if (!dir || !chrome) {
 const all = readdirSync(dir).filter((f) => f.endsWith(".wgsl"));
 const shaders = all
   .map((name) => ({ name, code: readFileSync(join(dir, name), "utf8") }))
-  .filter(({ code }) => !/\bsubgroup|wgpu_cooperative_matrix/.test(code));
+  .filter(({ code }) => !/\bsubgroup|wgpu_cooperative_matrix/.test(withoutComments(code)));
+if (!shaders.length) {
+  console.error(`tint.mjs: no portable shaders in ${dir}`);
+  process.exit(2);
+}
+
+/** Comments may name subgroups in a shader that uses none. Block comments nest. */
+function withoutComments(code) {
+  let text = code.replace(/\/\/.*/g, "");
+  for (let before; before !== text; ) {
+    before = text;
+    text = text.replace(/\/\*(?:(?!\/\*|\*\/)[^])*\*\//g, " ");
+  }
+  return text;
+}
 
 async function compileAll() {
   const post = (body) => fetch("/result", { method: "POST", body: JSON.stringify(body) });
@@ -59,7 +73,9 @@ const server = createServer((req, res) => {
   }
 });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
-const profile = mkdtempSync(join(tmpdir(), "folo-tint-"));
+const scratch = process.env.FOLO_TEST_TMP || tmpdir();
+mkdirSync(scratch, { recursive: true });
+const profile = mkdtempSync(join(scratch, "folo-tint-"));
 const url = `http://127.0.0.1:${server.address().port}/`;
 const args = ["--headless=new", "--no-first-run", "--disable-extensions", `--user-data-dir=${profile}`, url];
 const browser = spawn(chrome, args, { stdio: "ignore" });

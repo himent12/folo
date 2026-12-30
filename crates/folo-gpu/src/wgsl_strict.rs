@@ -3,15 +3,15 @@
 //! Chrome compiles WGSL with Tint. A kernel can pass every native test and still be refused there, and the model
 //! then falls back to the CPU. [`check`] parses and validates a shader with naga, then reports the errors of this
 //! kind that our kernels have had:
-//! - an infinite or NaN const-expression, such as `bitcast<f32>(0x7f800000u)`. A `let` operand makes it a run-time
-//!   expression, which is allowed;
+//! - an infinite or NaN const-expression, such as `bitcast<f32>(0x7f800000u)` or `unpack2x16float(0x7c00u)`. A `let`
+//!   operand makes it a run-time expression, which is allowed;
 //! - a float literal outside the range of its type, which naga rounds to the largest finite value;
 //! - operators that the grammar only mixes with parentheses: `a == b | c`, `a << 1u + b`, `a && b || c`.
 //!
 //! It does not repeat Tint's uniformity analysis. `tests/tint.mjs` runs Chrome itself over the dumped shaders.
 
 use wgpu::naga::{
-    Expression, Function, Handle, Literal, Module, ScalarKind, Span,
+    Expression, Function, Handle, Literal, MathFunction, Module, ScalarKind, Span,
     front::wgsl,
     valid::{Capabilities, ValidationFlags, Validator},
 };
@@ -65,20 +65,28 @@ fn const_nonfinite(m: &Module, src: &str) -> Vec<String> {
     let mut report = |span: Span, what: &str| {
         out.push(format!("line {}: {what}", span.location(src).line_number));
     };
+    let bad_literal = |e: &Expression| matches!(e, Expression::Literal(Literal::F16(v)) if !v.is_finite());
+    // Module constants need no check for `bitcast`, which naga refuses there.
+    for (h, _) in m.global_expressions.iter().filter(|(_, e)| bad_literal(e)) {
+        report(m.global_expressions.get_span(h), "constant outside the range of f16");
+    }
     let functions = m.functions.iter().map(|(_, f)| f).chain(m.entry_points.iter().map(|e| &e.function));
     for f in functions {
         for (h, e) in f.expressions.iter() {
-            match *e {
-                Expression::Literal(Literal::F16(v)) if !v.is_finite() => {
-                    report(f.expressions.get_span(h), "constant outside the range of f16");
-                }
+            if bad_literal(e) {
+                report(f.expressions.get_span(h), "constant outside the range of f16");
+            }
+            let (arg, finite): (_, fn(u32) -> bool) = match *e {
                 Expression::As { expr, kind: ScalarKind::Float, convert: None } => {
-                    let lanes = const_lanes(m, f, expr).unwrap_or_default();
-                    if lanes.iter().any(|&b| !f32::from_bits(b).is_finite()) {
-                        report(f.expressions.get_span(h), "infinite or NaN const-expression");
-                    }
+                    (expr, |b| f32::from_bits(b).is_finite())
                 }
-                _ => {}
+                Expression::Math { fun: MathFunction::Unpack2x16float, arg, .. } => (arg, |b| {
+                    [b as u16, (b >> 16) as u16].iter().all(|&b| half::f16::from_bits(b).is_finite())
+                }),
+                _ => continue,
+            };
+            if !const_lanes(m, f, arg).unwrap_or_default().into_iter().all(finite) {
+                report(f.expressions.get_span(h), "infinite or NaN const-expression");
             }
         }
     }
@@ -117,6 +125,19 @@ fn tokens(src: &str) -> Vec<Tok<'_>> {
         let rest = &src[i..];
         let end = if rest.starts_with("//") {
             i += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        } else if rest.starts_with("/*") {
+            // Block comments nest.
+            let mut depth = 0;
+            while i < b.len() {
+                let (open, close) = (b[i..].starts_with(b"/*"), b[i..].starts_with(b"*/"));
+                line += usize::from(b[i] == b'\n');
+                i += if open || close { 2 } else { 1 };
+                depth += i32::from(open) - i32::from(close);
+                if depth == 0 {
+                    break;
+                }
+            }
             continue;
         } else if b[i].is_ascii_whitespace() {
             line += usize::from(b[i] == b'\n');
@@ -254,10 +275,17 @@ mod tests {
     use super::check;
 
     fn found(body: &str) -> Vec<String> {
-        let src = format!(
-            "enable f16;\nconst B: u32 = 0x7fc00000u;\n@compute @workgroup_size(1)\nfn main() {{ {body} }}"
-        );
-        check(&src).unwrap_or_else(|e| panic!("{body}: {e}"))
+        found_in("", body)
+    }
+
+    fn found_in(module: &str, body: &str) -> Vec<String> {
+        check(&shader(module, body)).unwrap_or_else(|e| panic!("{module} {body}: {e}"))
+    }
+
+    fn shader(module: &str, body: &str) -> String {
+        format!(
+            "enable f16;\nconst B: u32 = 0x7fc00000u;\n{module}\n@compute @workgroup_size(1)\nfn main() {{ {body} }}"
+        )
     }
 
     /// Every verdict here is the one Chrome 159 gives.
@@ -269,6 +297,8 @@ mod tests {
             "var x = bitcast<f32>((0xffu << 23u) | 1u);",
             "var x = bitcast<vec4<f32>>(vec4<u32>(0xff800000u));",
             "var x = bitcast<vec2<f32>>(vec2<u32>(0u, 0x7f800000u));",
+            "var x = unpack2x16float(0x00007c00u);",
+            "var x = unpack2x16float(0xfe000000u).y;",
             "var x = -3.40282347e38;",
             "var u = 3u; var b = u == 0u | u > 4u;",
             "var u = 3u; let b = (vec2<u32>(u) == vec2<u32>(0u) | vec2<bool>(true));",
@@ -283,6 +313,8 @@ mod tests {
             "let bits = 0x7f800000u; var x = bitcast<f32>(bits);",
             "var u = 3u; var x = bitcast<f32>(u | 0x7f800000u);",
             "var x = bitcast<vec4<f32>>(vec4<u32>(0x7f000000u));",
+            "var x = unpack2x16float(0x7bff3c00u);",
+            "var u = 0x7c00u; var x = unpack2x16float(u);",
             "var x = -3.4028234663852886e38; var y = 65504.0h; var z = 1e-60;",
             "var u = 3u; let b = (u == 0u) | (u > 4u);",
             "var u = 3u; let b = u >= 1u && (u >> 1u) + 2u <= u << 2u;",
@@ -293,5 +325,25 @@ mod tests {
         for body in accepted {
             assert_eq!(found(body), Vec::<String>::new(), "{body}");
         }
+    }
+
+    #[test]
+    fn checks_module_constants_and_skips_comments() {
+        for body in ["", "var x = C;"] {
+            let errors = found_in("const C: f16 = f16(70000.0f);", body);
+            assert_eq!(errors, ["line 3: constant outside the range of f16"], "{body}");
+        }
+        // naga refuses these itself, so they need no rule here.
+        for (module, body) in [
+            ("const C: f32 = bitcast<f32>(0x7f800000u);", ""),
+            ("const C: f16 = 65520.0;", ""),
+            ("", "var x: vec2<f16> = bitcast<vec2<f16>>(0x7c00u);"),
+        ] {
+            assert!(check(&shader(module, body)).is_err(), "{module} {body}");
+        }
+        let comment = "/* a == b | c; 3.5e38\n/* nested */ x << 1u + y */";
+        assert_eq!(found(&format!("{comment} var x = 1.0;")), Vec::<String>::new());
+        let after = found(&format!("{comment} var x = -3.40282347e38;"));
+        assert_eq!(after, ["line 6: literal 3.40282347e38 is outside the range of its type"]);
     }
 }
