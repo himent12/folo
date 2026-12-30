@@ -310,7 +310,7 @@ fn reduce_cols_vec4_matches_cpu_and_propagates_nan() {
     let ctx = gpu!();
     let cs = [[3, 17, 4], [2, 70, 260], [2, 128, 512], [2, 8193, 4], [2, 8193, 260]];
     check_split(&ctx, 131, &cs, &[[2, 70, 260], [2, 8193, 16]], 2);
-    let tiny = raw_buf(ctx.device().unwrap(), 4, wgpu::BufferUsages::STORAGE);
+    let tiny = raw_buf(ctx.wgpu_device(), 4, wgpu::BufferUsages::STORAGE);
     assert_eq!(run_split(&ctx, ReduceOp::Sum, &tiny, [1, 0, 4], DType::F32), [0.0; 4]);
     assert_registered(&ctx);
 }

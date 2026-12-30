@@ -180,6 +180,8 @@ fn high_water_decays_and_evicts_cached_buffers_on_real_gpu() {
 fn memory_budget_tracks_peaks_headroom_and_limit_diagnostics() {
     use crate::{AllocationKind, GpuError, HeadroomBlocker};
     let ctx = try_private_gpu!();
+    // With tensor cores on, the self-test that runs when a context is created leaves its buffers in the pool.
+    ctx.release_memory().unwrap();
     ctx.reset_peak_memory();
     let (bl, cl) = (ctx.memory_budget().limits, ctx.caps());
     assert_eq!(bl.max_buffer_size, cl.max_buffer_size);

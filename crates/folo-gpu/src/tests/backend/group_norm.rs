@@ -229,7 +229,7 @@ fn group_norm_edge_cases_and_validation() {
         assert!(layer_norm_forward_typed(&ctx, r, None, None, r, r, r, 2, 4, bad_eps, F32).is_err());
         assert!(rms_norm_forward_typed(&ctx, r, None, r, r, 2, 4, bad_eps, F32).is_err());
     }
-    let ro = |sz| raw_buf(ctx.device().unwrap(), sz, wgpu::BufferUsages::STORAGE);
+    let ro = |sz| raw_buf(ctx.wgpu_device(), sz, wgpu::BufferUsages::STORAGE);
     if ctx.caps().shader_f16 {
         let odd6 = ro(6);
         let p16 = Some((&odd6, F16));

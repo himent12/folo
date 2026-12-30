@@ -140,6 +140,13 @@ fn neck_pair_on(cfg: &OmniModelConfig, seed: u64, dev: Device) -> (OmniNeck, Omn
     (mk(), mk())
 }
 
+/// Distance between neighbouring F16 values at the largest magnitude in `t`. Tensor cores and the plain kernels
+/// round at different points, so two correct F16 results can be a few of these apart.
+fn f16_step(t: &Tensor) -> f32 {
+    let max = to_cpu_f32(t).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    (max.max(f32::MIN_POSITIVE).log2().floor() - 10.0).exp2()
+}
+
 fn check_gpu_neck_grids(
     cfg: &OmniModelConfig,
     seed: u64,
@@ -147,22 +154,33 @@ fn check_gpu_neck_grids(
     grids: &[(&str, PerceptionPyramid)],
     check_n2: bool,
 ) {
+    let exact = neck_on(cfg, seed, dev, DType::F32);
     for dt in gpu_dtypes(dev) {
         let gn = neck_on(cfg, seed, dev, dt);
         let _ng = no_grad();
-        for (_, pyr) in grids {
+        for (lbl, pyr) in grids {
             let gp = pyr_to(pyr, dev, dt, false);
             let (got, want) = (gn.forward(&gp).unwrap(), ref_neck_forward(&gn, &gp));
-            let chk = |g: &Tensor, w: &Tensor| {
+            let chk = |g: &Tensor, w: &Tensor, what: &str| {
                 let (md, me) = max_and_mean_abs_diff(g, w);
-                assert!(if dt == DType::F32 { md < 1e-5 } else { md < 1e-2 && me < 1e-3 });
+                let (max_tol, mean_tol) =
+                    if dt == DType::F32 { (1e-5, 1e-5) } else { (4.0 * f16_step(w), 1e-3) };
+                assert!(
+                    md < max_tol && me < mean_tol,
+                    "{lbl} {dt:?} {what}: max {md} (limit {max_tol}), mean {me} (limit {mean_tol})"
+                );
             };
-            if check_n2 {
-                chk(got.n2.as_ref().unwrap(), want.n2.as_ref().unwrap());
-            } else {
-                for (g, w) in [(&got.n3, &want.n3), (&got.n4, &want.n4), (&got.n5, &want.n5)] {
-                    chk(g, w);
+            let levels = |o: &OmniNeckFeatures| {
+                if check_n2 {
+                    vec![o.n2.clone().unwrap()]
+                } else {
+                    vec![o.n3.clone(), o.n4.clone(), o.n5.clone()]
                 }
+            };
+            let full = exact.forward(&pyr_to(pyr, dev, DType::F32, false)).unwrap();
+            for ((g, w), f) in levels(&got).iter().zip(&levels(&want)).zip(&levels(&full)) {
+                chk(g, w, "fused vs reference");
+                chk(g, f, "fused vs F32");
             }
         }
     }
