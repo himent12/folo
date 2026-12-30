@@ -9,6 +9,7 @@ mod detector;
 mod device;
 mod error;
 mod export;
+mod ingest;
 mod options;
 mod tracker;
 mod types;
@@ -28,9 +29,10 @@ use crate::error::{
     to_json,
 };
 use crate::export::export_model;
+use crate::ingest::Pixels;
 use crate::options::{ExportOptions, LoadOptions, PredictOptions, ProfileOptions, TrackerOptions};
 use crate::tracker::{TRACKERS, create_tracker, reset_tracker, update_tracker_handle};
-use crate::types::{free_batch_prediction, free_prediction, free_track_list, image_from_view};
+use crate::types::{free_batch_prediction, free_prediction, free_track_list};
 
 pub use crate::error::FoloStatus;
 pub use crate::types::{
@@ -269,7 +271,8 @@ ffi_out_fns! {
             return Err(FfiError::null_ptr("image"));
         }
         let opts = PredictOptions::parse(read_opt_cstr(options_json, "options_json")?)?;
-        predict_image_owned(&handle, &image_from_view(&*image)?, &opts, 0.0)
+        let frame = handle.frames.ingest(&[Pixels::new(&*image)?]);
+        predict_image_owned(&handle, &frame[0], &opts, 0.0)
     };
     /// Runs batched inference on `count` image file paths. Free `*out_batch` at most once with [`folo_batch_prediction_free`].
     ///
@@ -294,11 +297,11 @@ ffi_out_fns! {
     /// - `out_batch` must be a valid, aligned, writable pointer to `*mut FoloBatchPrediction`.
     fn folo_detector_predict_batch_rgb(detector: *const FoloDetector, images: *const FoloImageView, count: usize, options_json: *const c_char) -> (out_batch: *mut *mut FoloBatchPrediction) => {
         let (handle, opts) = predict_context(detector, options_json)?;
-        let (views, mut owned) = read_batch_and_reserve::<FoloImageView, folo_data::Image>(images, count, "images")?;
+        let (views, mut pixels) = read_batch_and_reserve::<FoloImageView, Pixels<'_>>(images, count, "images")?;
         for view in views {
-            owned.push(image_from_view(view)?);
+            pixels.push(Pixels::new(view)?);
         }
-        predict_batch_owned(&handle, &owned, &opts, 0.0)
+        predict_batch_owned(&handle, &handle.frames.ingest(&pixels), &opts, 0.0)
     };
     /// Profiles `fast`, `balanced`, and `accurate` presets on the detector's live device and weights.
     /// Pass `image_path == NULL` (or `""`) to use FOLO's deterministic synthetic probe image.
@@ -324,7 +327,7 @@ ffi_out_fns! {
             if rgb_data.is_null() && rgb_len == 0 && width == 0 && height == 0 {
                 Ok(None)
             } else {
-                Ok(Some(image_from_view(&FoloImageView::packed(rgb_data, rgb_len, width, height, 3))?))
+                Ok(Some(Pixels::new(&FoloImageView::packed(rgb_data, rgb_len, width, height, 3))?.to_image()))
             }
         })
     };

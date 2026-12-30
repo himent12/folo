@@ -6,12 +6,16 @@
 //! histogram of [`BINS`] (per-tensor) and [`CH_BINS`] (per-channel) bins between them. [`Calibrator::finish`]
 //! then picks each range by [`Method`].
 
+mod stats;
+
 use std::collections::BTreeMap;
 
 use folo_core::Tensor;
 use folo_nn::{ConvBnAct, Forward, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use self::stats::{BoundaryStats, first_non_finite};
 use super::QParam;
 use super::walk::{self, Exec};
 use crate::model::blocks::{C3k2, C3k2Block};
@@ -228,110 +232,6 @@ fn collect_c3k2_names(prefix: &str, b: &C3k2, out: &mut Vec<String>) {
     out.push(format!("{prefix}.cv2"));
 }
 
-#[derive(Default)]
-struct Stats {
-    min: f32,
-    max: f32,
-    seen: bool,
-    hist: Vec<u64>,
-}
-
-impl Stats {
-    fn add(&mut self, v: &[f32], pass: u8, bins: usize) {
-        if pass == 0 {
-            for &x in v {
-                if !self.seen {
-                    (self.min, self.max, self.seen) = (x, x, true);
-                }
-                self.min = self.min.min(x);
-                self.max = self.max.max(x);
-            }
-            return;
-        }
-        if self.hist.is_empty() {
-            self.hist = vec![0; bins];
-        }
-        let span = (self.max as f64 - self.min as f64).max(1e-12);
-        let (lo, w) = (self.min as f64, span / bins as f64);
-        for &x in v {
-            let b = (((x as f64 - lo) / w) as isize).clamp(0, bins as isize - 1) as usize;
-            self.hist[b] += 1;
-        }
-    }
-
-    /// `[lo, hi]` by `method`.
-    fn range(&self, method: Method) -> [f32; 2] {
-        let bins = self.hist.len();
-        if bins == 0 || method == Method::MinMax || self.max <= self.min {
-            return [self.min, self.max];
-        }
-        let w = (self.max as f64 - self.min as f64) / bins as f64;
-        let edge = |i: usize| self.min as f64 + w * i as f64;
-        let total: u64 = self.hist.iter().sum();
-        match method {
-            Method::MinMax => unreachable!(),
-            Method::Percentile { p } => {
-                let cut = (p.clamp(0.0, 0.5) * total as f64) as u64;
-                let (mut lo, mut acc) = (0usize, 0u64);
-                while lo < bins && acc + self.hist[lo] <= cut {
-                    acc += self.hist[lo];
-                    lo += 1;
-                }
-                let (mut hi, mut acc) = (bins, 0u64);
-                while hi > 0 && acc + self.hist[hi - 1] <= cut {
-                    acc += self.hist[hi - 1];
-                    hi -= 1;
-                }
-                let lo = lo.min(bins - 1);
-                let hi = hi.clamp(lo + 1, bins);
-                [edge(lo) as f32, edge(hi) as f32]
-            }
-            Method::Mse => self.mse_range(w, bins),
-        }
-    }
-
-    /// Search `lo` over the lowest and `hi` over the highest edges with prefix sums.
-    fn mse_range(&self, w: f64, n: usize) -> [f32; 2] {
-        let c = |i: usize| self.min as f64 + w * (i as f64 + 0.5);
-        let (mut s0, mut s1, mut s2) = (vec![0f64; n + 1], vec![0f64; n + 1], vec![0f64; n + 1]);
-        for i in 0..n {
-            let (h, x) = (self.hist[i] as f64, c(i));
-            s0[i + 1] = s0[i] + h;
-            s1[i + 1] = s1[i] + h * x;
-            s2[i + 1] = s2[i] + h * x * x;
-        }
-        let edge = |i: usize| self.min as f64 + w * i as f64;
-        let zero = (((0.0 - self.min as f64) / w).floor().max(0.0) as usize).min(n);
-        let step = (n / 512).max(1);
-        let los: Vec<usize> = (0..=zero).step_by(step).chain([zero]).collect();
-        let his: Vec<usize> = (zero.max(1)..=n).rev().step_by(step).chain([zero.max(1)]).collect();
-        let mut best = (f64::INFINITY, 0, n);
-        for &l in &los {
-            for &h in &his {
-                if h <= l {
-                    continue;
-                }
-                let (el, eh) = (edge(l).min(0.0), edge(h).max(0.0));
-                let d = (eh - el) / 255.0;
-                let below = s2[l] - 2.0 * el * s1[l] + el * el * s0[l];
-                let above = (s2[n] - s2[h]) - 2.0 * eh * (s1[n] - s1[h]) + eh * eh * (s0[n] - s0[h]);
-                let inside = (s0[h] - s0[l]) * d * d / 12.0;
-                let e = below + above + inside;
-                if e < best.0 {
-                    best = (e, l, h);
-                }
-            }
-        }
-        [edge(best.1) as f32, edge(best.2) as f32]
-    }
-}
-
-#[derive(Default)]
-struct BoundaryStats {
-    tensor: Stats,
-    channels: Vec<Stats>,
-}
-
 /// Collects the boundary statistics of calibration images: [`Calibrator::observe`] every batch, call
 /// [`Calibrator::next_pass`], observe the same batches again, then [`Calibrator::finish`].
 #[derive(Default)]
@@ -412,12 +312,15 @@ impl Calibrator {
             )));
         }
         validate_method(method)?;
-        let ranges = self.stats.iter().map(|(k, s)| (k.clone(), s.tensor.range(method))).collect();
-        let channel_ranges = self
-            .stats
-            .iter()
-            .map(|(k, s)| (k.clone(), s.channels.iter().map(|cs| cs.range(method)).collect()))
-            .collect();
+        let (ranges, channel_ranges) = folo_core::cpu::in_pool(|| {
+            self.stats
+                .par_iter()
+                .map(|(k, s)| {
+                    let channels: Vec<[f32; 2]> = s.channels.iter().map(|c| c.range(method)).collect();
+                    ((k.clone(), s.tensor.range(method)), (k.clone(), channels))
+                })
+                .unzip()
+        });
         Ok(Calibration {
             version: VERSION_V2,
             method,
@@ -432,26 +335,16 @@ impl Calibrator {
 
     fn record(&mut self, name: &str, t: &Tensor) -> Result<()> {
         let (n, c, h, w) = t.dims4()?;
-        let hw = h * w;
-        let v = t.to_vec::<f32>()?;
-        if let Some(&bad) = v.iter().find(|x| !x.is_finite()) {
-            return Err(folo_nn::Error::Invalid(format!(
-                "int8 calibration: non-finite activation ({bad}) at `{name}`"
-            )));
-        }
         let pass = self.pass;
-        let entry = self.stats.entry(name.to_string()).or_default();
-        entry.tensor.add(&v, pass, BINS);
-        if entry.channels.len() != c {
-            entry.channels = (0..c).map(|_| Stats::default()).collect();
-        }
-        for img in 0..n {
-            for (ch, ch_stats) in entry.channels.iter_mut().enumerate().take(c) {
-                let base = (img * c + ch) * hw;
-                ch_stats.add(&v[base..base + hw], pass, CH_BINS);
+        t.with_f32_slice(|v| {
+            if let Some(bad) = first_non_finite(v) {
+                return Err(folo_nn::Error::Invalid(format!(
+                    "int8 calibration: non-finite activation ({bad}) at `{name}`"
+                )));
             }
-        }
-        Ok(())
+            self.stats.entry(name.to_string()).or_default().record(v, [n, c, h * w], pass);
+            Ok(())
+        })?
     }
 }
 
@@ -671,49 +564,6 @@ pub fn calibrate_sample_detector(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn stats(v: &[f32]) -> Stats {
-        let mut s = Stats::default();
-        s.add(v, 0, BINS);
-        s.add(v, 1, BINS);
-        s
-    }
-
-    #[test]
-    fn ranges_have_their_known_answers() {
-        let v: Vec<f32> = (0..20480).map(|i| i as f32).collect();
-        let s = stats(&v);
-        assert_eq!(s.range(Method::MinMax), [0.0, 20479.0]);
-        assert_eq!(s.range(Method::Percentile { p: 0.0 }), [0.0, 20479.0]);
-        let [lo, hi] = s.range(Method::Percentile { p: 0.01 });
-        assert!((lo - 204.8).abs() < 12.0 && (hi - (20479.0 - 204.8)).abs() < 12.0, "[{lo}, {hi}]");
-        let [lo, hi] = s.range(Method::Mse);
-        assert!(lo == 0.0 && hi > 20479.0 * 0.98, "[{lo}, {hi}]");
-        let mut v: Vec<f32> = (0..1_000_000).map(|i| (i % 100) as f32).collect();
-        v.push(10_000.0);
-        let s = stats(&v);
-        assert_eq!(s.range(Method::MinMax), [0.0, 10_000.0]);
-        let [lo, hi] = s.range(Method::Mse);
-        assert!(lo == 0.0 && (3_900.0..4_900.0).contains(&hi), "[{lo}, {hi}]");
-    }
-
-    #[test]
-    fn stats_handles_constant_channels_wide_spans_and_clamped_percentile() {
-        // Constant (e.g. dead ReLU) channel: w == 0 must not produce NaN in Percentile or Mse.
-        let methods = [Method::MinMax, Method::Percentile { p: 0.01 }, Method::Mse];
-        for (val, s) in [(0.0, stats(&[0.0; 64])), (3.5, stats(&[3.5; 64]))] {
-            assert!(methods.iter().all(|&m| s.range(m) == [val, val]));
-        }
-        // Wide span exceeding f32::MAX must not overflow to Inf/NaN in histogramming or range search.
-        let wide = stats(&[-2.0e38, -1.0e38, 0.0, 1.0e38, 2.0e38]);
-        for m in methods {
-            let [lo, hi] = wide.range(m);
-            assert!(lo.is_finite() && hi.is_finite() && lo <= hi && lo >= -2.0e38 && hi <= 2.0e38);
-        }
-        // Clamped internal percentile never walks past `bins` or emits `hi > max`.
-        let [lo, hi] = stats(&[0.0, 1.0, 2.0, 3.0]).range(Method::Percentile { p: 0.5 });
-        assert!(lo.is_finite() && hi.is_finite() && lo < hi && lo >= 0.0 && hi <= 3.0);
-    }
 
     #[test]
     fn calibrator_rejects_invalid_percentile_and_nonfinite_activations() {
