@@ -262,7 +262,8 @@ ffi_out_fns! {
     /// Free `*out_prediction` at most once with [`folo_prediction_free`].
     ///
     /// # Safety
-    /// - `image` must be a valid, aligned pointer to a [`FoloImageView`] whose `data` is readable for `data_len` bytes.
+    /// - `image` must be a valid, aligned pointer to a [`FoloImageView`] whose `data` holds `data_len` readable,
+    ///   initialized bytes that do not change during the call.
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
     fn folo_detector_predict_image(detector: *const FoloDetector, image: *const FoloImageView, options_json: *const c_char) -> (out_prediction: *mut *mut FoloPrediction) => {
@@ -292,7 +293,8 @@ ffi_out_fns! {
     /// Free `*out_batch` at most once with [`folo_batch_prediction_free`].
     ///
     /// # Safety
-    /// - If `count > 0`, `images` must be an aligned pointer to `count` valid [`FoloImageView`] structs.
+    /// - If `count > 0`, `images` must be an aligned pointer to `count` valid [`FoloImageView`] structs, each
+    ///   as for [`folo_detector_predict_image`].
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_batch` must be a valid, aligned, writable pointer to `*mut FoloBatchPrediction`.
     fn folo_detector_predict_batch_rgb(detector: *const FoloDetector, images: *const FoloImageView, count: usize, options_json: *const c_char) -> (out_batch: *mut *mut FoloBatchPrediction) => {
@@ -319,7 +321,7 @@ ffi_out_fns! {
     /// Free `*out_json` at most once with [`folo_string_free`].
     ///
     /// # Safety
-    /// - When non-null, `rgb_data` must be readable for `rgb_len` bytes.
+    /// - When non-null, `rgb_data` must hold `rgb_len` readable, initialized bytes that do not change during the call.
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
     fn folo_detector_profile_rgb(detector: *const FoloDetector, rgb_data: *const u8, rgb_len: usize, width: u32, height: u32, options_json: *const c_char) -> (out_json: *mut *mut c_char) => {
@@ -357,7 +359,7 @@ ffi_predict_packed! {
     /// Free `*out_prediction` at most once with [`folo_prediction_free`].
     ///
     /// # Safety
-    /// - `rgb_data` must be readable for `rgb_len` bytes when non-null.
+    /// - When non-null, `rgb_data` must hold `rgb_len` readable, initialized bytes that do not change during the call.
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
     fn folo_detector_predict_rgb(rgb_data, rgb_len, 3);
@@ -365,7 +367,7 @@ ffi_predict_packed! {
     /// Free `*out_prediction` at most once with [`folo_prediction_free`].
     ///
     /// # Safety
-    /// - `rgba_data` must be readable for `rgba_len` bytes when non-null.
+    /// - When non-null, `rgba_data` must hold `rgba_len` readable, initialized bytes that do not change during the call.
     /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
     /// - `out_prediction` must be a valid, aligned, writable pointer to `*mut FoloPrediction`.
     fn folo_detector_predict_rgba(rgba_data, rgba_len, 4);

@@ -1,7 +1,8 @@
 //! Activation statistics of one quantised boundary: minimum and maximum, histograms, and the range search.
 //!
 //! [`BoundaryStats::record`] spreads the channels of an activation over the current Rayon pool. Every statistic is
-//! an order-free merge (minimum, maximum, integer counts), so the result does not depend on the thread count.
+//! an order-free merge (minimum, maximum with [one zero](canonical_zero), integer counts), so the result does not
+//! depend on the thread count, bit for bit.
 
 use rayon::prelude::*;
 
@@ -35,13 +36,19 @@ impl Binning {
     }
 }
 
+/// `0.0` for either zero. `f32::min` and `f32::max` may return `-0.0` or `0.0` when both occur, so without this the
+/// sign of a stored range end, and its JSON, would depend on the order of the merge.
+fn canonical_zero(x: f32) -> f32 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
 impl Stats {
     fn merge_range(&mut self, [lo, hi]: [f32; 2]) {
         if !self.seen {
             (self.min, self.max, self.seen) = (lo, hi, true);
         }
-        self.min = self.min.min(lo);
-        self.max = self.max.max(hi);
+        self.min = canonical_zero(self.min.min(lo));
+        self.max = canonical_zero(self.max.max(hi));
     }
 
     fn binning(&self, bins: usize) -> Binning {
@@ -153,6 +160,7 @@ pub(super) struct BoundaryStats {
 impl BoundaryStats {
     /// Add the finite activation `v` (`[n, c, hw]`) to the ranges (`pass == 0`) or to the histograms between them.
     pub(super) fn record(&mut self, v: &[f32], [n, c, hw]: [usize; 3], pass: u8) {
+        debug_assert_eq!(v.len(), n * c * hw);
         if self.channels.len() != c {
             self.channels = (0..c).map(|_| Stats::default()).collect();
         }
@@ -244,7 +252,8 @@ mod tests {
         assert!(lo.is_finite() && hi.is_finite() && lo < hi && lo >= 0.0 && hi <= 3.0);
     }
 
-    /// The serial per-element accumulation that [`BoundaryStats::record`] must reproduce exactly.
+    /// The serial per-element accumulation that [`BoundaryStats::record`] must reproduce bit for bit, with its zeros
+    /// made canonical.
     fn add_serial(s: &mut Stats, v: &[f32], pass: u8, bins: usize) {
         if pass == 0 {
             for &x in v {
@@ -254,6 +263,7 @@ mod tests {
                 s.min = s.min.min(x);
                 s.max = s.max.max(x);
             }
+            (s.min, s.max) = (canonical_zero(s.min), canonical_zero(s.max));
             return;
         }
         if s.hist.is_empty() {
@@ -311,15 +321,48 @@ mod tests {
                 let pairs =
                     got.channels.iter().zip(&expected.channels).chain([(&got.tensor, &expected.tensor)]);
                 for (i, (got, want)) in pairs.enumerate() {
-                    assert_eq!(
-                        (got.min, got.max, got.seen),
-                        (want.min, want.max, want.seen),
-                        "{shape:?} {i}"
-                    );
+                    let ends = |s: &Stats| (s.min.to_bits(), s.max.to_bits(), s.seen);
+                    assert_eq!(ends(got), ends(want), "{shape:?} {i} on {threads} threads");
                     // An image without pixels leaves the histogram unallocated here and all zero there.
                     assert!(got.hist == want.hist || hw == 0, "{shape:?} {i} on {threads} threads");
                     for m in [Method::MinMax, Method::Percentile { p: 1e-3 }, Method::Mse] {
-                        assert_eq!(got.range(m), want.range(m), "{shape:?} {i} {m:?}");
+                        let bits = |s: &Stats| s.range(m).map(f32::to_bits);
+                        assert_eq!(bits(got), bits(want), "{shape:?} {i} {m:?} on {threads} threads");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_zeros_and_subnormals_keep_their_bits_in_any_order() {
+        let tiny = f32::from_bits(1);
+        // At most four values each, so even the smallest shape holds all of them.
+        let cases: [(&[f32], f32, f32); 5] = [
+            (&[1.0, -0.0, 0.0, 1.0], 0.0, 1.0),
+            (&[-1.0, 0.0, -0.0, -1.0], -1.0, 0.0),
+            (&[0.0, -0.0, -0.0], 0.0, 0.0),
+            (&[-0.0], 0.0, 0.0),
+            (&[-0.0, tiny, 0.0, -tiny], -tiny, tiny),
+        ];
+        let pools =
+            [1, 2, 5].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("test pool"));
+        // Few values per plane, vector tails, and planes large enough to run as separate tasks.
+        for shape in [[2, 2, 1], [1, 3, 37], [2, 5, MIN_TASK / 2 + 3]] {
+            for (values, min, max) in cases {
+                for rotate in 0..values.len() {
+                    let v: Vec<f32> =
+                        (rotate..).map(|i| values[i % values.len()]).take(shape.iter().product()).collect();
+                    let mut serial = BoundaryStats::default();
+                    record_serial(&mut serial, &v, shape, 0);
+                    for pool in &pools {
+                        let mut s = BoundaryStats::default();
+                        pool.install(|| (0..2).for_each(|pass| s.record(&v, shape, pass)));
+                        let bits = |s: &Stats| s.range(Method::MinMax).map(f32::to_bits);
+                        let at = format!("{values:?} from {rotate} in {shape:?}");
+                        assert_eq!(bits(&s.tensor), [min, max].map(f32::to_bits), "{at}");
+                        assert!(s.channels.iter().map(bits).eq(serial.channels.iter().map(bits)), "{at}");
+                        assert_eq!(s.tensor.hist.iter().sum::<u64>(), v.len() as u64, "{at}");
                     }
                 }
             }
@@ -334,5 +377,7 @@ mod tests {
         v[MIN_TASK - 1] = f32::INFINITY;
         v[MIN_TASK] = f32::NEG_INFINITY;
         assert_eq!(first_non_finite(&v), Some(f32::INFINITY));
+        v[7] = f32::NAN;
+        assert!(first_non_finite(&v).is_some_and(f32::is_nan));
     }
 }

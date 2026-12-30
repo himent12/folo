@@ -5,6 +5,9 @@
 //! `FOLO_BENCH_IMAGES_N=8`, `FOLO_BENCH_BATCH=1`, `FOLO_BENCH_IMGSZ=640`, `FOLO_BENCH_ITERS=5`). Without weights it
 //! calibrates random `folo-n` and `folo2-n` models on synthetic images.
 //!
+//! `forward (+head)` is the whole model, for scale. An observed pass runs the backbone and neck only, so the cost of
+//! the statistics is more than the difference between the two.
+//!
 //! The `digest` lines hash the serialized calibration, so two builds that print the same digest chose bit-identical
 //! ranges.
 
@@ -35,7 +38,7 @@ fn run(tag: &str, model: &Detector, batches: &[Tensor], images: usize, iters: us
         let _g = no_grad();
         batches.iter().map(|x| model.forward(x).expect("forward")).collect::<Vec<_>>()
     });
-    println!("{tag:<8} forward only          {:>8.2} ms/img", per_image(forward.median));
+    println!("{tag:<8} forward (+head)       {:>8.2} ms/img", per_image(forward.median));
 
     let observe = |c: &mut Calibrator| {
         batches.iter().for_each(|x| c.observe_detector(model, x).expect("observe"));
@@ -89,6 +92,7 @@ fn main() {
         env("FOLO_BENCH_IMGSZ", 640),
         env("FOLO_BENCH_ITERS", 5),
     );
+    let iters = iters.max(1);
     let images: Vec<Image> = match env_opt::<String>("FOLO_BENCH_IMAGES") {
         Some(dir) => load_images(dir, n),
         None => (0..n as u64).map(|i| synth_image(640, 480, i)).collect(),

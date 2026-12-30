@@ -31,7 +31,8 @@ impl<'a> Pixels<'a> {
     /// Validates `view` without reading its pixels.
     ///
     /// # Safety
-    /// If `view.data` is non-null, it must be valid for reads of `view.data_len` bytes throughout `'a`.
+    /// If `view.data` is non-null, all `view.data_len` bytes there (row padding included) must be readable and
+    /// initialized, and must not change throughout `'a`.
     pub(crate) unsafe fn new(view: &FoloImageView) -> FfiResult<Self> {
         let (vw, vh, vc, len, sb) =
             (view.width, view.height, view.channels, view.data_len, view.stride_bytes);
@@ -76,8 +77,10 @@ impl<'a> Pixels<'a> {
         self.width as usize * self.height as usize * 3
     }
 
-    /// The pixels as an owned image, in `data` (exactly [`Self::rgb_len`] bytes).
-    fn copy_into(&self, mut data: Vec<u8>) -> Image {
+    /// The pixels as an owned image, in `spare` when there is one.
+    fn copy_into(&self, spare: Option<Vec<u8>>) -> Image {
+        let mut data = spare.unwrap_or_else(|| vec![0; self.rgb_len()]);
+        data.resize(self.rgb_len(), 0);
         let row = self.width as usize * 3;
         let rows = (TASK_BYTES / row).max(1);
         if data.len() <= TASK_BYTES {
@@ -106,12 +109,13 @@ impl<'a> Pixels<'a> {
     }
 
     pub(crate) fn to_image(&self) -> Image {
-        self.copy_into(vec![0; self.rgb_len()])
+        self.copy_into(None)
     }
 }
 
 /// RGB buffers a detector keeps between calls, so a video loop does not pay for a fresh multi-megabyte allocation
-/// per frame. Bounded by [`MAX_SPARE_BYTES`], dropping the least recently used first.
+/// per frame. Bounded by [`MAX_SPARE_BYTES`], dropping the least recently used first. The lock covers only moving
+/// buffers in and out: they are allocated, resized, filled and freed outside it.
 #[derive(Default)]
 pub(crate) struct FramePool {
     spare: Mutex<Vec<Vec<u8>>>,
@@ -120,41 +124,45 @@ pub(crate) struct FramePool {
 impl FramePool {
     /// Copies `pixels` into owned images whose buffers return here when the frames drop.
     pub(crate) fn ingest(&self, pixels: &[Pixels<'_>]) -> Frames<'_> {
-        let buffers: Vec<Vec<u8>> = {
+        if pixels.is_empty() {
+            return Frames { pool: self, images: Vec::new() };
+        }
+        let spares: Vec<Option<Vec<u8>>> = {
             let mut spare = lock_unpoisoned(&self.spare);
             pixels.iter().map(|p| take(&mut spare, p.rgb_len())).collect()
         };
-        let total: usize = pixels.iter().map(Pixels::rgb_len).sum();
+        let total = pixels.iter().fold(0usize, |sum, p| sum.saturating_add(p.rgb_len()));
         let images = if pixels.len() < 2 || total <= TASK_BYTES {
-            pixels.iter().zip(buffers).map(|(p, data)| p.copy_into(data)).collect()
+            pixels.iter().zip(spares).map(|(p, spare)| p.copy_into(spare)).collect()
         } else {
-            pixels.par_iter().zip(buffers).map(|(p, data)| p.copy_into(data)).collect()
+            pixels.par_iter().zip(spares).map(|(p, spare)| p.copy_into(spare)).collect()
         };
         Frames { pool: self, images }
     }
 }
 
-/// The smallest spare buffer that holds `len` bytes, or a new one. Its contents are unspecified.
-fn take(spare: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
+/// The smallest spare buffer with room for `len` bytes. Its length and contents are those of its last frame.
+fn take(spare: &mut Vec<Vec<u8>>, len: usize) -> Option<Vec<u8>> {
     let best = (0..spare.len())
         .filter(|&i| len >= MIN_SPARE_BYTES && spare[i].capacity() >= len)
-        .min_by_key(|&i| spare[i].capacity());
-    let Some(best) = best else { return vec![0; len] };
-    let mut data = spare.remove(best);
-    data.resize(len, 0);
-    data
+        .min_by_key(|&i| spare[i].capacity())?;
+    Some(spare.remove(best))
 }
 
-/// Keep `data` for a later [`take`], dropping the least recently used buffers beyond [`MAX_SPARE_BYTES`].
-fn give(spare: &mut Vec<Vec<u8>>, data: Vec<u8>) {
-    if !(MIN_SPARE_BYTES..=MAX_SPARE_BYTES).contains(&data.capacity()) {
-        return;
-    }
-    spare.push(data);
+/// Keep `used` for a later [`take`]. Returns the buffers to free: those of a size not worth keeping, and the least
+/// recently used beyond [`MAX_SPARE_BYTES`].
+fn give(spare: &mut Vec<Vec<u8>>, used: impl Iterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
+    let (keep, mut free): (Vec<_>, Vec<_>) =
+        used.partition(|b| (MIN_SPARE_BYTES..=MAX_SPARE_BYTES).contains(&b.capacity()));
+    spare.extend(keep);
     let mut held: usize = spare.iter().map(Vec::capacity).sum();
+    let mut old = 0;
     while held > MAX_SPARE_BYTES {
-        held -= spare.remove(0).capacity();
+        held -= spare[old].capacity();
+        old += 1;
     }
+    free.extend(spare.drain(..old));
+    free
 }
 
 /// Owned RGB images of one call. Their buffers return to the [`FramePool`] on every exit path.
@@ -173,8 +181,13 @@ impl Deref for Frames<'_> {
 
 impl Drop for Frames<'_> {
     fn drop(&mut self) {
-        let mut spare = lock_unpoisoned(&self.pool.spare);
-        self.images.drain(..).for_each(|img| give(&mut spare, img.data));
+        if self.images.is_empty() {
+            return;
+        }
+        let used = self.images.drain(..).map(|img| img.data);
+        // The guard is a temporary of this statement, so the lock is released before `free` drops.
+        let free = give(&mut lock_unpoisoned(&self.pool.spare), used);
+        drop(free);
     }
 }
 
@@ -302,6 +315,10 @@ mod tests {
             .into_iter()
             .chain([(1, 1), (31, 7)])
             .flat_map(|(w, h)| [(3, 0), (3, 5), (4, 0), (4, 9)].map(|(c, pad)| frame(w, h, c, pad, c + pad)))
+            // A single row, whose stride may reach far past the end of the buffer.
+            .chain(
+                [(3, 0), (3, 1 << 20), (4, 1 << 20)].map(|(c, pad)| frame(TASK_BYTES / 3 + 5, 1, c, pad, c)),
+            )
             .collect();
         // SAFETY: Every view points into the source kept alive beside it.
         let pixels: Vec<_> =
@@ -345,18 +362,25 @@ mod tests {
 
     #[test]
     fn spare_buffers_stay_bounded_and_drop_the_oldest_first() {
+        let buffers =
+            |sizes: &[usize]| sizes.iter().map(|&n| Vec::with_capacity(n)).collect::<Vec<Vec<u8>>>();
+        let mb = |held: &[Vec<u8>]| held.iter().map(|b| b.capacity() >> 20).collect::<Vec<_>>();
         let mut spare = Vec::new();
-        for mb in [1usize, 20, 30, 40] {
-            give(&mut spare, Vec::with_capacity(mb << 20));
-        }
-        assert_eq!(spare.iter().map(|b| b.capacity() >> 20).collect::<Vec<_>>(), [40]);
-        give(&mut spare, Vec::with_capacity(MAX_SPARE_BYTES + 1));
-        give(&mut spare, Vec::with_capacity(MIN_SPARE_BYTES - 1));
-        assert_eq!(spare.len(), 1);
-        give(&mut spare, Vec::with_capacity(2 << 20));
-        // The best fit wins, whatever its position.
-        assert_eq!(take(&mut spare, 1 << 20).capacity() >> 20, 2);
-        assert_eq!(take(&mut spare, 41 << 20).len(), 41 << 20);
-        assert_eq!(spare.len(), 1);
+        // One batch over the limit, then another: each frees the oldest and keeps the order.
+        assert_eq!(
+            mb(&give(&mut spare, buffers(&[1 << 20, 20 << 20, 30 << 20, 32 << 20]).into_iter())),
+            [1, 20]
+        );
+        assert_eq!(mb(&give(&mut spare, buffers(&[40 << 20]).into_iter())), [30, 32]);
+        assert_eq!(mb(&spare), [40]);
+        // Neither size is kept, and neither costs the buffer that is.
+        let odd = buffers(&[MAX_SPARE_BYTES + 1, MIN_SPARE_BYTES - 1]);
+        assert_eq!(give(&mut spare, odd.into_iter()).len(), 2);
+        assert!(give(&mut spare, buffers(&[2 << 20]).into_iter()).is_empty());
+        assert_eq!(mb(&spare), [40, 2]);
+        // The best fit wins, whatever its position. Too large and too small requests leave the pool alone.
+        assert_eq!(take(&mut spare, 1 << 20).map(|b| b.capacity() >> 20), Some(2));
+        assert!(take(&mut spare, 41 << 20).is_none() && take(&mut spare, MIN_SPARE_BYTES - 1).is_none());
+        assert_eq!(mb(&spare), [40]);
     }
 }

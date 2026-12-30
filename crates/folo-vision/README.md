@@ -139,7 +139,7 @@ and `train_step`.
 | `cpu_e2e` | The CPU predictor end to end at batch 1 | Set `FOLO_BENCH_EDGES=1` with `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` for the trained edge refinement path. |
 | `pyramid` | FOLO-n stride-two backbone convolutions and top-down entry projections with paired timings and numerical checks, including [wider v1 and v2 joins](../../docs/CORE.md#reusing-projections-across-detector-widths) with `FOLO_BENCH_WIDE=1`, `FOLO_BENCH_BATCH=2` | `RAYON_NUM_THREADS`, optionally `FOLO_BENCH_ITERS`, `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, `FOLO_BENCH_IMAGES_N` |
 | `int8_e2e` | int8 against `f32` CPU prediction end to end (rows 7 and 8), in-process alternation | `FOLO_BENCH_WEIGHTS` (a `folo quantize` output), `FOLO_BENCH_IMAGES` |
-| `calibrate` | int8 calibration stage by stage: both observation passes against the bare forward, range search by method, sensitivity, fingerprint. Prints a digest of each calibration to compare builds. | optionally `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES` |
+| `calibrate` | int8 calibration stage by stage: both observation passes, next to a full forward for scale, range search by method, sensitivity, fingerprint. Prints a digest of each calibration to compare builds. | optionally `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES` |
 | `train_step` | One CPU training step: folo-n, 4 classes, 320 px, batch 16 (MODEL.md §10.6's configuration) | |
 | `model` | The CPU forward pass (unfused and fused), `predict_raw` and the predictor | |
 | `tracking` | CPU ByteTracker update p50/p95 over 300-frame moving, ambiguous and missed-detection sequences with 4 to 300 objects. Excludes inference and input generation. | |

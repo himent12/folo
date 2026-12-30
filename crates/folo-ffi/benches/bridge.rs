@@ -7,6 +7,9 @@
 //! A single-image row splits each call with the predictor's own [`FoloTiming`](folo_ffi::FoloTiming): `bridge` is the
 //! wall time minus `timing.total_ms` of the same call, so a noisy forward pass cancels out. Batched CPU forwards
 //! overlap, so batch rows report wall time only. Use a small `FOLO_BENCH_IMGSZ` there to expose the ingest cost.
+//!
+//! Every batch item has its own source buffer, as frames from several cameras would. All of them hold the same
+//! picture, and each call reads the same buffers again, so a source that fits the CPU cache stays warm.
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -14,8 +17,9 @@ use std::ptr;
 use std::time::Instant;
 
 use folo_ffi::{
-    FoloDetector, FoloImageView, folo_batch_prediction_free, folo_detector_free, folo_detector_load,
-    folo_detector_predict_batch_rgb, folo_detector_predict_image, folo_last_error, folo_prediction_free,
+    FoloDetector, FoloImageView, folo_batch_prediction_free, folo_detector_free, folo_detector_info_json,
+    folo_detector_load, folo_detector_predict_batch_rgb, folo_detector_predict_image, folo_last_error,
+    folo_prediction_free, folo_string_free,
 };
 use folo_nn::Module;
 use folo_test_support::TestDir;
@@ -38,7 +42,7 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
-/// One source frame: pixels plus the view that describes them.
+/// One source frame: pixels plus the layout that describes them.
 struct Frame {
     label: &'static str,
     data: Vec<u8>,
@@ -61,10 +65,11 @@ impl Frame {
         Self { label, data, size, channels, stride: if pad == 0 { 0 } else { stride } }
     }
 
-    fn view(&self) -> FoloImageView {
+    /// The view of `data`, a copy of this frame's pixels.
+    fn view(&self, data: &[u8]) -> FoloImageView {
         FoloImageView {
-            data: self.data.as_ptr(),
-            data_len: self.data.len(),
+            data: data.as_ptr(),
+            data_len: data.len(),
             width: self.size[0],
             height: self.size[1],
             channels: self.channels,
@@ -118,18 +123,32 @@ fn load(path: &Path, opts: &str) -> *mut FoloDetector {
     det
 }
 
+/// What the detector runs on, which can differ from the request (`auto`, or a precision the device lacks).
+fn resolved(det: *const FoloDetector) -> String {
+    let mut json = ptr::null_mut();
+    // SAFETY: The handle is live, and `json` receives one string that is freed once below.
+    check(unsafe { folo_detector_info_json(det, &mut json) });
+    let text = unsafe { std::ffi::CStr::from_ptr(json) }.to_string_lossy().into_owned();
+    unsafe { folo_string_free(json) };
+    let info: serde_json::Value = serde_json::from_str(&text).expect("detector info");
+    let field = |name: &str| info[name].as_str().unwrap_or("none").to_string();
+    format!("{} (adapter {}) at {}", field("device"), field("adapter"), field("precision"))
+}
+
 fn main() {
     let dir = TestDir::new("ffi-bridge-bench");
     let (device, precision) = (env("FOLO_BENCH_DEVICE", "cpu"), env("FOLO_BENCH_PRECISION", "f32"));
     let imgsz: u32 = env("FOLO_BENCH_IMGSZ", "640").parse().expect("FOLO_BENCH_IMGSZ");
     let iters: usize = env("FOLO_BENCH_ITERS", "40").parse().expect("FOLO_BENCH_ITERS");
+    let iters = iters.max(1);
     let conf: f32 = env("FOLO_BENCH_CONF", "0.25").parse().expect("FOLO_BENCH_CONF");
     let path = weights(&dir);
     let det = load(&path, &format!(r#"{{"device":"{device}","precision":"{precision}","imgsz":{imgsz}}}"#));
     let opts = CString::new(format!(r#"{{"preset":"balanced","conf":{conf}}}"#)).unwrap();
     println!(
-        "ffi bridge: {} on {device} ({precision}), imgsz {imgsz}, {} threads, {iters} iters",
+        "ffi bridge: {} on {}, requested {device} at {precision}, imgsz {imgsz}, {} threads, {iters} iters",
         path.display(),
+        resolved(det),
         rayon::current_num_threads()
     );
 
@@ -141,14 +160,16 @@ fn main() {
         Frame::new("1920x1080 rgb", [1920, 1080], 3, 0),
         Frame::new("1920x1080 rgba", [1920, 1080], 4, 0),
     ];
-    for n in env("FOLO_BENCH_BATCHES", "1,8,16").split(',').map(|s| s.trim().parse::<usize>().expect("batch"))
-    {
+    let batches = env("FOLO_BENCH_BATCHES", "1,8,16");
+    for n in batches.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let n: usize = n.parse().expect("FOLO_BENCH_BATCHES");
         for f in &frames {
-            let (view, mut wall, mut bridge, mut dets) = (f.view(), Vec::new(), Vec::new(), 0);
-            let views = vec![view; n];
+            let sources = vec![f.data.clone(); n];
+            let views: Vec<_> = sources.iter().map(|data| f.view(data)).collect();
+            let (mut wall, mut bridge, mut dets) = (Vec::new(), Vec::new(), 0);
             for i in 0..iters + 4 {
                 let (w, b, d) =
-                    if n == 1 { single(det, &view, &opts) } else { (batch(det, &views, &opts), 0.0, 0) };
+                    if n == 1 { single(det, &views[0], &opts) } else { (batch(det, &views, &opts), 0.0, 0) };
                 if i >= 4 {
                     wall.push(w);
                     bridge.push(b);
