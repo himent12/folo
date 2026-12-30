@@ -8,8 +8,8 @@ use super::engine::WorldEngine;
 use super::{WorldLoadOptions, WorldRuntime};
 use crate::detector::err;
 use crate::runtime::{
-    BuiltEngine, RuntimeMeta, SharedModel, build_runtime_engine, load_gpu_runtime, load_latent_pair_generic,
-    load_owned_bytes_with_fallback, load_with_backend_fallback,
+    BuiltEngine, RuntimeMeta, SharedModel, build_runtime_engine, has_folo_header, load_gpu_runtime,
+    load_latent_pair_generic, load_owned_bytes_with_fallback, load_with_backend_fallback,
 };
 
 impl WorldRuntime {
@@ -47,6 +47,7 @@ impl WorldRuntime {
         opts.validate()?;
         load_with_backend_fallback(
             opts.backend,
+            has_folo_header(model_bytes) && has_folo_header(vae_bytes),
             |_| {
                 load_latent_pair_generic(
                     model_bytes,

@@ -9,7 +9,7 @@ use crate::js_util::{
     bytes_of, checked_rgba_len, copy_exact_rgba, is_js_array, js_err, js_opt_bool, js_opt_f32, js_opt_u8,
     parse_dim, parse_optional_seed, parse_required_world_step_options, parse_seed_or, parse_u32_handle,
     parse_world_action, parse_world_load_options_with_vae, parse_world_plan_options,
-    parse_world_step_options, plan_and_step_to_js, read_js_array_len, set_js_props, to_js,
+    parse_world_step_options, plan_and_step_to_js, read_js_array_len, set_js_props, to_js, zeroed,
 };
 use crate::world::{WorldRuntime, WorldStepOutput};
 
@@ -87,11 +87,11 @@ impl FoloWorld {
                 .map(|i| {
                     let item = Reflect::get_u32(&rgba, i)
                         .map_err(|_| js_err(format!("resetRgba: cannot read frames[{i}]")))?;
-                    copy_exact_rgba(&item, expected, w, h, "resetRgba")
+                    copy_exact_rgba(&item, expected, w, h, "resetRgba", zeroed)
                 })
                 .collect::<Result<Vec<_>, _>>()?
         } else {
-            vec![copy_exact_rgba(&rgba, expected, w, h, "resetRgba")?]
+            vec![copy_exact_rgba(&rgba, expected, w, h, "resetRgba", zeroed)?]
         };
         let slices: Vec<&[u8]> = owned_frames.iter().map(Vec::as_slice).collect();
         self.inner.reset_rgba(&slices, w, h, seed).map_err(js_err)

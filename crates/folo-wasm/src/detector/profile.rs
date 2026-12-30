@@ -13,11 +13,11 @@ use folo_vision::preset::{
 
 use super::options::{Backend, ProfileOptions, ProfileResult};
 use super::{Detector, Instant, err, ms, validate_rgba};
-use crate::runtime::rgb_image_to_rgba;
+use crate::simd::rgb_to_rgba;
 
 fn synthetic_probe_rgba(width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     let img = synthetic_probe_image(width, height);
-    (rgb_image_to_rgba(&img), img.width, img.height)
+    (rgb_to_rgba(&img.data), img.width, img.height)
 }
 
 impl Detector {

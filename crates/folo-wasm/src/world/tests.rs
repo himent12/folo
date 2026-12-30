@@ -7,10 +7,10 @@ use folo_world::{
     WorldWeightsMeta,
 };
 
-use super::step::neg_one_planar_to_rgba;
 use super::*;
 use crate::detector::BackendChoice;
 use crate::runtime::TxnGuard;
+use crate::simd::neg_one_planar_to_rgba;
 
 fn tiny_world_runtime(num_actions: usize, seed: u64) -> WorldRuntime {
     let cfg = folo_world::WorldModelConfig::new(

@@ -60,6 +60,7 @@ pub use omni::{
     OmniStepOptions, OmniStepOutput, OmniTemporalOptions, OmniTemporalOutput,
 };
 pub use omni_js::FoloOmni;
+use runtime::{PooledBytes, RgbaPool};
 pub use tracker::{
     TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig, TrackerInfo, TrackerOptions,
 };
@@ -96,19 +97,6 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// RAII wrapper returning the pooled RGBA input buffer to [`Detector`] when an async call completes.
-struct PooledBytes {
-    inner: Rc<Detector>,
-    buf: Vec<u8>,
-}
-
-impl Drop for PooledBytes {
-    fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.buf);
-        self.inner.return_rgba_buffer(buf);
-    }
-}
-
 /// True when `v` is an image input (`Uint8Array` / `Uint8ClampedArray` or object carrying a defined `data` field).
 fn is_image_arg(v: &JsValue) -> Result<bool, JsValue> {
     if v.is_instance_of::<js_sys::Uint8Array>() || v.is_instance_of::<js_sys::Uint8ClampedArray>() {
@@ -129,6 +117,7 @@ type ParsedProfileCall = (Option<(PooledBytes, u32, u32)>, ProfileOptions);
 #[wasm_bindgen]
 pub struct FoloDetector {
     inner: Rc<Detector>,
+    pool: Rc<RgbaPool>,
 }
 
 impl FoloDetector {
@@ -150,8 +139,7 @@ impl FoloDetector {
             return Err(len_err(byte_len));
         }
         let opts: O = parse_options(options_.as_ref())?;
-        let mut pooled =
-            PooledBytes { inner: self.inner.clone(), buf: self.inner.take_rgba_buffer(expected) };
+        let mut pooled = self.pool.take(expected).map_err(|e| js_err(format!("{op}: {e}")))?;
         if let Some(view) = view {
             if view.length() as usize != expected {
                 return Err(len_err(view.length() as usize));
@@ -222,7 +210,7 @@ impl FoloDetector {
         let bytes = bytes_of(&bytes, "load")?;
         let opts: LoadOptions = parse_options(options_.as_ref())?;
         let det = Detector::load(bytes, opts).await.map_err(js_err)?;
-        Ok(FoloDetector { inner: Rc::new(det) })
+        Ok(FoloDetector { inner: Rc::new(det), pool: Rc::default() })
     }
 
     /// `"webgpu"` or `"cpu"`.

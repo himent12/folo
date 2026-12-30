@@ -19,12 +19,14 @@ use crate::omni::{
     OmniPlanOptions, OmniPolicyInfo, OmniResetOutput, OmniRuntime, OmniStepOptions, OmniStepOutput,
     OmniTemporalOptions,
 };
+use crate::runtime::RgbaPool;
 use crate::world::WorldActionValue;
 
 /// Unified FOLO-Omni Vision + World model (`folo-omni-*`) loaded from `.folo` bytes.
 #[wasm_bindgen]
 pub struct FoloOmni {
     inner: Rc<OmniRuntime>,
+    pool: Rc<RgbaPool>,
 }
 
 #[wasm_bindgen]
@@ -42,7 +44,7 @@ impl FoloOmni {
         opts.vae_bytes = vae_bytes;
         opts.validate().map_err(js_err)?;
         let rt = OmniRuntime::load(bytes, opts).await.map_err(js_err)?;
-        Ok(FoloOmni { inner: Rc::new(rt) })
+        Ok(FoloOmni { inner: Rc::new(rt), pool: Rc::default() })
     }
 
     /// Model architecture, capability flags, action space, backend, precision, and diagnostics.
@@ -66,12 +68,12 @@ impl FoloOmni {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        let prepared = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detect")
+        let prepared = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detect", &self.pool)
             .and_then(|(buf, w, h)| Ok((buf, w, h, parse_options::<DetectOptions>(options_.as_ref())?)));
         let inner = self.inner.clone();
         wasm_bindgen_futures::future_to_promise(async move {
             let (rgba, w, h, opts) = prepared?;
-            to_js(&inner.detect_rgba(&rgba, w, h, opts).await.map_err(js_err)?)
+            to_js(&inner.detect_rgba(&rgba.buf, w, h, opts).await.map_err(js_err)?)
         })
     }
 
@@ -91,9 +93,10 @@ impl FoloOmni {
         height: Option<JsValue>,
         seed: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        let (rgba, w, h) = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "resetRgba")?;
+        let (rgba, w, h) =
+            prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "resetRgba", &self.pool)?;
         let seed = parse_seed_or(seed.as_ref(), "resetRgba", self.inner.default_seed())?;
-        reset_output_to_js(self.inner.reset_rgba(&rgba, w, h, seed).map_err(js_err)?)
+        reset_output_to_js(self.inner.reset_rgba(&rgba.buf, w, h, seed).map_err(js_err)?)
     }
 
     /// Advance the autoregressive FOLO-Omni world model by one step. (TypeScript: declared in `TS_TYPES`.)
@@ -118,7 +121,8 @@ impl FoloOmni {
         options_: Option<JsValue>,
     ) -> Promise {
         let prepared = (|| -> Result<_, JsValue> {
-            let (rgba, w, h) = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detectNext")?;
+            let (rgba, w, h) =
+                prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detectNext", &self.pool)?;
             let prev_act =
                 js_present(prev_action.as_ref()).map(|v| parse_world_action(v, "detectNext")).transpose()?;
             let opts: OmniTemporalOptions = parse_omni_step_opts(options_.as_ref())?;
@@ -127,7 +131,7 @@ impl FoloOmni {
         })();
         self.run_gen(|inner, g| async move {
             let (rgba, w, h, prev_act, opts) = prepared?;
-            to_js(&inner.detect_next_at(&rgba, w, h, prev_act, opts, Some(g)).await.map_err(js_err)?)
+            to_js(&inner.detect_next_at(&rgba.buf, w, h, prev_act, opts, Some(g)).await.map_err(js_err)?)
         })
     }
 
