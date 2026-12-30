@@ -291,6 +291,7 @@ mod tests {
     use crate::model::v2::{FoloV2Config, FoloV2Model};
     use crate::test_util::{copy_uniform, f32v, private_gpu_context};
     use folo_core::rng::Rng;
+    use folo_core::testing::{GradCheck, grad_check_with};
     use folo_core::{Device, Grads, with_autocast};
     use folo_nn::Conv2dConfig;
 
@@ -438,6 +439,87 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Checks `op`'s shared backward against central differences, with a different random gradient into each branch.
+    /// The differences always run in `F32`. With `amp` the backward runs in `F16`, where it adds the branches as
+    /// half sums. `x` is an input as well, or frozen, which sums the branches before the first gradient instead of
+    /// before the weight's.
+    fn check_shared_gradients(
+        dev: Device,
+        params: &[Tensor],
+        (amp, train_x, scale): (bool, bool, f32),
+        op: impl Fn(&Paired, Vec<Tensor>) -> Result<Paired>,
+    ) {
+        let mut inputs = vec![Tensor::rand_uniform([2, 4, 6, 6], -1.0, 1.0, &mut Rng::seed(2936))];
+        let frozen = (!train_x).then(|| inputs.remove(0));
+        inputs.extend_from_slice(params);
+        let eval = |v: &[Tensor]| -> Result<Tensor> {
+            // `grad_check_with` probes without gradients.
+            let amp = amp && is_grad_enabled();
+            let (x, p) = match &frozen {
+                Some(x) => (x, v),
+                None => (&v[0], &v[1..]),
+            };
+            let x = x.to_device(dev)?.to_dtype(if amp { DType::F16 } else { DType::F32 })?;
+            let p = p.iter().map(|t| t.to_device(dev)).collect::<folo_core::Result<_>>()?;
+            let y = with_autocast(amp, || op(&Paired { o2m: x.clone(), o2o: x }, p))?;
+            assert!(y.o2m.same_storage(&y.o2o), "the branches ran separately");
+            let y = Tensor::cat(&[y.o2m, y.o2o], 0)?.to_dtype(DType::F32)?;
+            Ok(y.mul_scalar(scale)?.to_device(Device::Cpu)?)
+        };
+        let (atol, rtol) = if amp { (5e-3, 2e-2) } else { (2e-3, 1e-2) };
+        let opts = GradCheck { eps: 1e-2, atol: atol * f64::from(scale), rtol, max_checks: 16, seed: 2937 };
+        grad_check_with(|v| eval(v).map_err(|e| CoreError::Autograd(e.to_string())), &inputs, &opts)
+            .unwrap_or_else(|e| panic!("amp={amp} train_x={train_x} scale={scale}: {e}"));
+    }
+
+    /// `(amp, train_x, scale)`: at 40000 the gradients of both branches fit `F16`, but some of their sums do not.
+    fn gradient_cases(ctx: &folo_gpu::GpuContext) -> Vec<(bool, bool, f32)> {
+        let mut cases = vec![(false, true, 1.0), (false, false, 1.0)];
+        if ctx.caps().shader_f16 {
+            cases.extend([(true, true, 1.0), (true, false, 1.0), (true, false, 40000.0)]);
+        }
+        cases
+    }
+
+    #[test]
+    fn paired_conv_passes_finite_differences() {
+        let Some((dev, ctx)) = private_gpu_context() else { return };
+        let mut rng = Rng::seed(2938);
+        let params = [vec![5, 4, 1, 1], vec![5]].map(|d| Tensor::rand_uniform(d, -0.8, 0.8, &mut rng));
+        for case in gradient_cases(&ctx) {
+            check_shared_gradients(dev, &params, case, |x, p| {
+                let mut conv = Conv2d::new(Conv2dConfig::new(4, 5, 1), &mut Rng::seed(0));
+                let [w, b] = p.try_into().expect("weight and bias");
+                (conv.weight, conv.bias) = (w, Some(b));
+                paired_conv(&conv, x)
+            });
+        }
+    }
+
+    #[test]
+    fn paired_rep_conv_passes_finite_differences() {
+        let Some((dev, ctx)) = private_gpu_context() else { return };
+        let mut rng = Rng::seed(2939);
+        let weights = [[3, 3], [1, 3], [3, 1], [1, 1]]
+            .map(|[h, w]| Tensor::rand_uniform([4, 4, h, w], -0.3, 0.3, &mut rng));
+        let vectors =
+            [(0.6, 1.4), (0.6, 1.4), (-0.5, 0.5)].map(|(lo, hi)| Tensor::rand_uniform([4], lo, hi, &mut rng));
+        let params = [weights.as_slice(), &vectors].concat();
+        for case in gradient_cases(&ctx) {
+            check_shared_gradients(dev, &params, case, |x, p| {
+                let mut rep = WsQARepConv3x3::new(4, 4, &mut Init::new(&mut Rng::seed(0)));
+                rep.to_device(dev)?;
+                rep.train();
+                let [w3x3, w1x3, w3x1, w1x1, gamma, scale, shift] = p.try_into().expect("7 parameters");
+                let b = rep.branches.as_mut().expect("training branches");
+                (b.w3x3, b.w1x3, b.w3x1, b.w1x1, b.gamma_id) = (w3x3, w1x3, w3x1, w1x1, Some(gamma));
+                let bn = rep.bn.as_mut().expect("training BatchNorm");
+                (bn.weight, bn.bias) = (scale, shift);
+                paired_rep_conv(&rep, x)
+            });
         }
     }
 
