@@ -12,8 +12,10 @@ use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 
 use super::cem::finalize_plan_result;
+use super::lanes::{can_pack, pack_lanes, unpack_lanes};
 use super::scoring::{
     BatchEvalOutput, BranchScorer, RolloutScores, TrajectoryAccumulator, evaluate_trajectories,
+    pad_actions_to_batch,
 };
 use super::{PlanResult, PlannerConfig, checked_pow_usize, snapshot_state};
 
@@ -21,8 +23,9 @@ use super::{PlanResult, PlannerConfig, checked_pow_usize, snapshot_state};
 /// highest-return trajectory (full `f64` ranking with deterministic lexicographic tie-breaking).
 ///
 /// Under shared noise a state depends only on the actions that led to it, so sequences with a common prefix
-/// imagine that prefix once. If one batch holds every sequence that saves nothing, so they roll out in full, as
-/// with independent noise and custom scorers. Both report the same `imagined_steps`.
+/// imagine that prefix once. If one batch holds every sequence, [`evaluate_trajectories`] shares them for models
+/// that accept any batch size, and rolls them out in full for others, as with independent noise and custom
+/// scorers. All report the same `imagined_steps`.
 pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
     engine: &mut BatchedRolloutEngine<W>,
     root_state: &BatchedRolloutState,
@@ -50,8 +53,10 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
                 .saturating_mul(config.horizon)
                 .saturating_mul(config.action_repeat),
         };
-        let mut tree = PrefixTree { engine, num_actions: names.len(), config, out };
+        let pack = can_pack(engine, false);
+        let mut tree = PrefixTree { engine, num_actions: names.len(), config, pack, used: 0, out };
         tree.expand(0, vec![0.0], vec![1.0])?;
+        unpack_lanes(tree.engine, (0..tree.used).collect())?;
         tree.out
     } else {
         evaluate_trajectories(engine, root_state, &sequences, config, 0, scorer)?
@@ -72,6 +77,10 @@ struct PrefixTree<'a, W: WorldModel> {
     engine: &'a mut BatchedRolloutEngine<W>,
     num_actions: usize,
     config: &'a PlannerConfig,
+    /// Whether a step may leave out spare lanes.
+    pack: bool,
+    /// Children in the last step.
+    used: usize,
     out: BatchEvalOutput,
 }
 
@@ -85,7 +94,7 @@ impl<W: WorldModel> PrefixTree<'_, W> {
             if children > batch {
                 let parents = snapshot_state(self.engine)?;
                 for start in (0..children).step_by(batch) {
-                    self.engine.restore_state(parents.clone())?;
+                    self.engine.restore_lanes(parents.clone())?;
                     let range = start..(start + batch).min(children);
                     let (r, s) = self.step(depth, range, &returns, &survivals)?;
                     self.expand(depth + 1, r, s)?;
@@ -109,12 +118,19 @@ impl<W: WorldModel> PrefixTree<'_, W> {
         survivals: &[f64],
     ) -> Result<(Vec<f64>, Vec<f64>)> {
         let config = self.config;
-        let (parents, actions) = child_lanes(children.clone(), self.num_actions, self.engine.batch_size());
+        let batch = if self.pack { children.len() } else { self.engine.batch_size() };
+        let (parents, mut actions) = child_lanes(children.clone(), self.num_actions, batch);
+        self.used = children.len();
         // All lanes start from the same root.
-        if depth > 0 {
+        if self.pack {
+            let lanes = if depth > 0 { parents.clone() } else { (0..self.used).collect() };
+            pack_lanes(self.engine, lanes)?;
+            pad_actions_to_batch(&mut actions, self.engine.state().batch_size);
+        } else if depth > 0 {
             self.engine.select_branches(&parents)?;
         }
-        let parents = &parents[..children.len()];
+        let parents = &parents[..self.used];
+        let lanes: Vec<usize> = (0..self.used).collect();
         let acc = TrajectoryAccumulator::from_initial(
             parents.iter().map(|&p| returns[p]).collect(),
             parents.iter().map(|&p| survivals[p]).collect(),
@@ -123,7 +139,7 @@ impl<W: WorldModel> PrefixTree<'_, W> {
             config.survival_weighting,
         )?;
         let mut scores = RolloutScores::new(self.engine, acc, None);
-        scores.rollout_repeat_steps(self.engine, &actions, depth, config.action_repeat, &mut 0)?;
+        scores.rollout_repeat_steps(self.engine, &actions, &lanes, depth, config.action_repeat, &mut 0)?;
         scores.finish()
     }
 }

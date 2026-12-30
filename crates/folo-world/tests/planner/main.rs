@@ -4,6 +4,7 @@
 #[path = "../common/mod.rs"]
 pub(crate) mod common;
 mod edge_cases;
+mod lane_packing;
 
 use common::*;
 use folo_core::Tensor;

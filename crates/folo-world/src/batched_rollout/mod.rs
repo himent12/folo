@@ -172,6 +172,16 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         self.core.select_branches(branch_indices)
     }
 
+    /// See [`BatchedRolloutCore::gather_lanes`].
+    pub(crate) fn gather_lanes(&mut self, lanes: &[usize]) -> Result<()> {
+        self.core.gather_lanes(lanes)
+    }
+
+    /// See [`BatchedRolloutCore::restore_lanes`].
+    pub(crate) fn restore_lanes(&mut self, state: BatchedRolloutState) -> Result<()> {
+        self.core.restore_lanes(&self.model, state)
+    }
+
     /// Decode a latent tensor `[N, C_z, H_z, W_z]` (e.g. `step.raw_latents` or a single winning
     /// branch slice `step.raw_latents.narrow(0, best, 1)?`) into RGB frames `[N, 3, H, W]` in
     /// `[-1.0, 1.0]` using [`WorldModel::codec`] and the engine's active [`Self::sample_config`]

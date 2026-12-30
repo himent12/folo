@@ -140,6 +140,16 @@ pub trait WorldModel: Module {
         false
     }
 
+    /// Allow the planner to call this model with fewer samples than the engine's batch size.
+    ///
+    /// Under shared noise a planner gives trajectories that agree so far one sample and leaves out unused
+    /// ones. Opt in only if the model accepts every batch size up to the engine's and predicts each
+    /// sample from its own inputs, up to rounding. Models that keep buffers of a fixed batch size must keep
+    /// the default.
+    fn supports_variable_batch(&self) -> bool {
+        false
+    }
+
     /// Whether this model accepts `context_len`-step action histories (`[B, L]` discrete or
     /// `[B, L, A]` / `[B, L, A + 1]` continuous) in [`Self::predict_velocity`].
     ///
@@ -237,6 +247,9 @@ macro_rules! define_shared_world_model {
             }
             fn supports_deferred_scoring(&self) -> bool {
                 self.0.supports_deferred_scoring()
+            }
+            fn supports_variable_batch(&self) -> bool {
+                self.0.supports_variable_batch()
             }
             fn supports_action_history(&self) -> bool {
                 self.0.supports_action_history()
@@ -607,6 +620,10 @@ macro_rules! impl_latent_world_model {
 
             fn supports_deferred_scoring(&self) -> bool {
                 self.$field.supports_deferred_scoring()
+            }
+
+            fn supports_variable_batch(&self) -> bool {
+                self.$field.supports_variable_batch()
             }
         }
     };

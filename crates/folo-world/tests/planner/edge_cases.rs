@@ -14,7 +14,7 @@ use super::{continuous_world, discrete_world, mk_planner, plan_state, zero_rollo
 
 // A callback forces immediate readback. Pass both probabilities through without
 // rounding them to f32 or recovering the survival tail by subtraction.
-struct Immediate;
+pub(crate) struct Immediate;
 impl BranchScorer for Immediate {
     fn score_step(&mut self, _: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
         unreachable!()
