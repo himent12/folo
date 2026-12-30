@@ -70,6 +70,7 @@ pub mod dataset;
 mod error;
 pub mod guard;
 mod image;
+mod jpeg;
 mod letterbox;
 mod loader;
 pub mod pack;

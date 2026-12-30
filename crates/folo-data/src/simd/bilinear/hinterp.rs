@@ -1,4 +1,4 @@
-//! Tap-based horizontal bilinear interpolation kernels for `resize.rs` and `letterbox.rs`.
+//! Tap-based horizontal bilinear interpolation kernels for `resize/` and `letterbox.rs`.
 
 use super::hinterp_px_scalar;
 use crate::simd::DIV255_LUT;

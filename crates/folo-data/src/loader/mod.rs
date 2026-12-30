@@ -100,7 +100,7 @@ impl Shared {
             let j = (i + k) % n;
             let got = match &self.ram {
                 Some(c) => c.get(j, || self.ds.get(j)).map(|entry| FetchedSample::Shared { index: j, entry }),
-                None => self.ds.get(j).map(|s| FetchedSample::decoded(j, s)),
+                None => FetchedSample::load(&*self.ds, j),
             };
             match got {
                 Ok(f) => return Ok(f),

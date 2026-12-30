@@ -460,6 +460,15 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   `copy_paste`, `mixup` (valid-aware `lam·f1 + (1 − lam)·f2` blending), `flipud` / `fliplr`, and `multi_scale` —
   bilinearly samples the donor HWC `i8·scale` grid, and L2-normalizes every valid token vector. Padding, out-of-bounds
   cells, and dataset images absent from `VfmStore` emit `mask = 0.0` cleanly without failing training.
+- Without the RAM cache, a JPEG is decoded only where the sample shows it (`src/jpeg/`). The loader reads the file and
+  its headers, which give the size that the mosaic and the affine need, and decodes afterwards: rows below the visible
+  part stay encoded, blocks beside or above it are stepped over without an inverse transform, and a mosaic tile
+  outside the crop is not decoded at all. **The batches are the same bit for bit**, and so are the substitutes for
+  unreadable images: decoding is put off only for files whose headers and markers guarantee that it cannot fail. This
+  covers baseline JPEGs, grey or YCbCr at 4:4:4, 4:2:2 or 4:2:0, with or without restart markers, on x86-64 CPUs with
+  AVX2 (elsewhere hidden tiles are still skipped, and visible ones decoded whole). Progressive and other files, and
+  corrupt data, go through `image` as before. A custom `Dataset` opts in with `Dataset::encoded_image`; the default
+  keeps calling `get`.
 - On square batches, `cache: CacheMode::Ram` (`folo train --cache ram`) keeps every image decoded and resized to long side `imgsz`
   (what `resize_long_side` makes of it; when `multi_scale > 0`, kept at full decoded resolution so every sampled
   batch resizes directly from the decoded image without double-resizing) in memory, filled the first time a worker
@@ -503,8 +512,8 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   - Image-sized `Vec<u8>` buffers (`≥ 64 KiB`, used for decoded/resized/warped images and PNG decode) pass through a
     per-thread TLS pool (up to 32 MiB per thread) in front of the process-wide pool, bounded together at `MAX_BYTES`
     (512 MiB) via `TOTAL_POOLED_BYTES` and emptied when the last pooled thread leaves `pooled()`.
-  - Small per-thread scratch slots (`TLS_SCRATCH`: up to 4 × 256 KiB `u8` and 8 × 32 Ki `u32` slots plus a reusable
-    file-read buffer up to 4 MiB per thread for `read_image` and a bounded 4 MiB `box_downsample` buffer for
+  - Small per-thread scratch slots (`TLS_SCRATCH`: up to 4 × 256 KiB `u8` and 8 × 32 Ki `u32` slots plus up to
+    five reusable file-read buffers of at most 4 MiB per thread and a bounded 4 MiB `box_downsample` buffer for
     single-frame inference `Letterbox`/`RowResizer`, kept separate from `TOTAL_POOLED_BYTES` and cleared on
     leaving `pooled()`) back file reads, mosaic, mixup, resize, and letterbox row/plan scratch with zero mutex contention.
   A fresh buffer of a megabyte faults its pages in on first write, which with 8-16 loader threads at once cost
@@ -571,4 +580,5 @@ timings and loader images/s with 1, `min(8, cores)` and `cores` workers (overrid
 it through the scan cache), `--same-epoch` measures every round on epoch 1 after a warm-up pass over the same batches
 (so two builds compared one after the other read equally warm files). `cargo run --release -p folo-data --example
 loader_profile -- PATH [N]` splits a mosaic sample's time and allocations into its stages (file read, decode, resize,
-mosaic + affine, HSV, flips, collate) on a real dataset; docs/notes/hill/r6-loader.md has the numbers.
+mosaic + affine, HSV, flips, collate) on a real dataset; docs/notes/hill/r6-loader.md has the numbers. It decodes whole
+images; `cargo bench -p folo-data --bench loader_throughput -- --data PATH` times the loader itself, which does not.
