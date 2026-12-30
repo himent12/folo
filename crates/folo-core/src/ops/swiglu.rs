@@ -31,13 +31,10 @@ impl Tensor {
         if !Tensor::needs_track(&[self, up]) {
             return Ok(out);
         }
-        let (gate_inp, gate, up_inp, up_d) = (self.clone(), self.detach(), up.clone(), up.detach());
+        let (need_gate, need_up) = (self.requires_grad(), up.requires_grad());
+        let (gate, up_d) = (self.captured(), up.captured());
         Ok(out.track_saved_cells(op, &[self, up], SmallVec::new(), move |g| {
             let f32_on_f16 = check_bwd_grad_f16(&gate, g, op)?;
-            let (need_gate, need_up) = (gate_inp.requires_grad(), up_inp.requires_grad());
-            if !need_gate && !need_up {
-                return Ok(smallvec::smallvec![None, None]);
-            }
             let res = if f32_on_f16 {
                 None
             } else {
