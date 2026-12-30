@@ -31,6 +31,7 @@
 //!   `rope/`: fused F32/F16 2-D spatial RoPE (`rope2d`) and fused QKV+QK-RMSNorm+RoPE2d (`qkv.rs`);
 //!   `flash_attn/`: fused online-softmax FlashAttention forward + backward (Tensor-Core `coop_f16` + portable);
 //!   `vit/`: fused differentiable ViT QKV head split/pack and divisible window partition/unpartition;
+//!   `bias_act.rs`: fused differentiable `bias + GELU/SiLU + output cast` forward & split-K backward;
 //!   `rng.rs`: deterministic Philox-4x32-10 PRNG;
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing, detection-head candidates, WebGPU-portable single-dispatch inference
@@ -51,6 +52,7 @@
 //! `pooling.rs` (max pooling; its [`pooling::Window2d`] also describes conv windows). `bounds.rs` limits what a
 //! kernel list may ask a generator for.
 
+pub mod bias_act;
 pub(crate) mod bounds;
 pub mod cast_many;
 pub mod conv;
@@ -133,6 +135,7 @@ type KernelGroup = &'static [&'static KernelDef];
 /// groups as a unit so that adding a shader never requires updating a list of indices.
 pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
     static MODULES: &[&[KernelGroup]] = &[
+        &[bias_act::DEFS],
         &[conv::DEFS],
         &[coop::DEFS],
         &[detect::DEFS],

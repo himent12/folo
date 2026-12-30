@@ -1,6 +1,8 @@
 //! folo-core's [`Backend`] on a [`GpuContext`]: tensors on `Device::Gpu(i)` live in pooled wgpu buffers.
 
 mod adaln_swiglu;
+mod bias_act;
+mod bias_softmax;
 mod bilinear_pts;
 mod conv_fused;
 mod convert;
@@ -32,6 +34,8 @@ use folo_core::{
     CpuStorage, DType as CoreDType, Device, DeviceStorage, Error, Result, Shape, Storage, Tensor,
 };
 
+pub use self::bias_act::try_bias_act;
+pub use self::bias_softmax::try_bias_mask_softmax;
 pub use self::bilinear_pts::try_bilinear_pts_sample;
 use self::convert::{Core, elem, strided_of};
 #[cfg(test)]

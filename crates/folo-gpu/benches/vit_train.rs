@@ -17,7 +17,10 @@ use std::time::Instant;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_autocast, with_no_grad};
-use folo_gpu::{GpuContext, try_gated_residual_add, try_norm_residual_affine, try_vit_qkv_flash_attn};
+use folo_gpu::{
+    BiasAct, GpuContext, try_bias_act, try_gated_residual_add, try_norm_residual_affine,
+    try_vit_qkv_flash_attn,
+};
 use folo_nn::{Forward, LayerNorm, Linear, Module, TensorKind, checkpoint_module};
 
 const DIM: usize = 384;
@@ -240,7 +243,12 @@ impl BenchVitBlock {
             let n2 = align(&ln_f32(&self.norm2, &t1), self.fc1.weight.dtype());
             (t1, n2)
         };
-        let h = to_dt(self.fc1.forward(&fc1_in).unwrap(), attn_dt).gelu().unwrap();
+        let h = if fused {
+            let (fc1_d, fc1_b) = linear_nb(&self.fc1, &fc1_in);
+            try_bias_act(&fc1_d, Some(fc1_b), BiasAct::Gelu, attn_dt).unwrap().unwrap()
+        } else {
+            to_dt(self.fc1.forward(&fc1_in).unwrap(), attn_dt).gelu().unwrap()
+        };
         if fused {
             let (fc2_d, fc2_b) = linear_nb(&self.fc2, &align(&h, self.fc2.weight.dtype()));
             try_gated_residual_add(&t1, &fc2_d, Some(fc2_b), Some(&self.ls2), DType::F32).unwrap().unwrap()
@@ -528,6 +536,37 @@ fn main() {
                 x.add(&d_f.mul(&ls.reshape([1, 1, DIM]).unwrap()).unwrap()).unwrap()
             };
             let gs = y.backward_with(&g32).unwrap();
+            (y, gs)
+        });
+
+        let fc1_d16 = common::dev_randn(dev, &[b, TOTAL_N, MLP_DIM], 0.0, 0.8, DType::F16, &mut rng);
+        let fc1_b32 = common::dev_randn(dev, &[MLP_DIM], 0.0, 0.2, DType::F32, &mut rng);
+        let _ = fc1_b32.to_f16_cached().unwrap();
+        let fc1_g16 = common::dev_randn(dev, &[b, TOTAL_N, MLP_DIM], 0.0, 0.3, DType::F16, &mut rng);
+        bench_train_pair(&ctx, "bias_act GELU (fc1 bias+GELU, F16 out)", 7, 2, 4, |fused| {
+            let (x, bi) = (fc1_d16.detach().requires_grad_(), fc1_b32.detach().requires_grad_());
+            let y = if fused {
+                try_bias_act(&x, Some(&bi), BiasAct::Gelu, DType::F16).unwrap().unwrap()
+            } else {
+                // Mirror production `Linear::forward` AMP bias-add (`to_f16_cached` + `reduce_sum_as([0], F32)`) + `gelu`.
+                let rows = b * TOTAL_N;
+                let y2 = x.reshape([rows, MLP_DIM]).unwrap();
+                let out = with_no_grad(|| {
+                    let b16 = bi.to_f16_cached().unwrap();
+                    y2.add(&b16).unwrap()
+                });
+                let (y_req, b_req) = (y2.requires_grad(), bi.requires_grad());
+                let pre = Tensor::custom_op("linear_bias_autocast", &[&y2, &bi], out, move |g| {
+                    let gy = y_req.then(|| g.clone());
+                    let gb = b_req.then(|| g.reduce_sum_as([0], false, DType::F32)).transpose()?;
+                    Ok(vec![gy, gb])
+                })
+                .unwrap()
+                .reshape([b, TOTAL_N, MLP_DIM])
+                .unwrap();
+                pre.gelu().unwrap()
+            };
+            let gs = y.backward_with(&fc1_g16).unwrap();
             (y, gs)
         });
     }

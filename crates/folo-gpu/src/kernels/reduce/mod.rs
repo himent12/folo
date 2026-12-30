@@ -8,11 +8,14 @@
 //! is always f32, so an f16 reduction or softmax accumulates in f32 and rounds once on the store.
 
 mod arg;
+mod bias_softmax;
 mod topk;
 mod var;
 
 pub use arg::arg_reduce;
 use arg::{ARG, ARG_ROWS};
+use bias_softmax::SOFTMAX_BIAS_MASK_FWD;
+pub use bias_softmax::{BiasMaskSoftmaxConfig, MaskBuf, softmax_bias_mask_forward};
 pub use topk::topk;
 pub(crate) use topk::topk_fits;
 use topk::{
@@ -438,6 +441,7 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &ROWS,
     &COLS,
     &SOFTMAX,
+    &SOFTMAX_BIAS_MASK_FWD,
     &ARG,
     &ARG_ROWS,
     &SOFTMAX_COLS,
