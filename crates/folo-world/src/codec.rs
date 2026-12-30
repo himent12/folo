@@ -261,6 +261,7 @@ impl<const N: usize> PackedScalars<N> {
     }
 
     /// The values, when they are already on the host.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn host(&self) -> Option<&[f32; N]> {
         match self {
             Self::Host(values) => Some(values),
@@ -269,6 +270,7 @@ impl<const N: usize> PackedScalars<N> {
     }
 
     /// The packed device tensor that still has to be read back.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn device_tensor(&self) -> Option<&Tensor> {
         match self {
             Self::Host(_) => None,
