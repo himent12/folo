@@ -38,12 +38,12 @@ fn call_site_constants_fit_and_others_do_not() {
     check_cases!(true;
         ["conv2d_depthwise"] => [
             sp!(KH = 3, KW = 3, SW = 2, DH = 1, DW = 1),
-            sp!(KH = 7, KW = 7, SH = 1, SW = 1, DH = 1, DW = 1, TILED = true, VEC4_OUT = true),
+            sp!(KH = 7, KW = 7, SH = 1, SW = 1, DH = 1, DW = 1, ROWS = 4, VEC4 = true), sp!(KH = 1, KW = 49, ROWS = 4),
             sp!(KH = 31, KW = 31, SW = 1, DH = 1, DW = 1),
         ],
         ["conv2d_depthwise_grad"] => [
-            sp!(KH = 7, KW = 7, MODE = 1, VEC4 = true, sg), sp!(KH = 7, KW = 7, MODE = 0, VX4 = true),
-            sp!(KH = 5, KW = 5, SH = 1, SW = 1, DH = 1, DW = 1, MODE = 0, TILED = true, VEC4_OUT = true),
+            sp!(KH = 7, KW = 7, MODE = 1, ROWS = 4, VEC4 = true, sg), sp!(KH = 7, KW = 7, MODE = 1, sg),
+            sp!(KH = 5, KW = 5, SH = 1, SW = 1, DH = 1, DW = 1, MODE = 0, ROWS = 4, VEC4 = true),
             sp!(KH = 3, KW = 3, SH = 2, SW = 2, DH = 1, DW = 1, MODE = 0, S2 = true, VEC2_OUT = true),
             sp!(KH = 99, KW = 99, MODE = 0),
         ],
@@ -151,6 +151,9 @@ fn call_site_constants_fit_and_others_do_not() {
         ["softmax_bwd_cols"] => [sp!(LOG = true, VEC4 = true, f16)],
         ["bn_fused_fwd"] => [sp!(REGS = 0, WG = 512, VEC4 = true, sg), sp!(REGS = 4, WG = 512, VEC4 = true, sg)],
         ["bn_fused_bwd"] => [sp!(REGS = 0, WG = 512, VEC4 = true, STRIDED = true, nosg), sp!(REGS = 8, WG = 256, VEC4 = true, nosg)],
+        ["bn_band_fwd", "bn_band_bwd"] => [sp!(ACT = 1, VEC4 = true, f16, sg), sp!(ACT = 1, VEC4 = true, STRIDED = true, nosg)],
+        ["bn_band_stats"] => [sp!(RUNNING = true, sg), sp!(RUNNING = false, nosg)],
+        ["bn_band_sums"] => [sp!(sg), sp!(nosg)],
         ["max_pool2d"] => [
             sp!(S2_VEC4 = true, f16), sp!(TILED = true, KH = 5, KW = 5, f16),
             sp!(PLANE_VEC4 = true, PLANE_CAP = 256, KH = 5, KW = 5, f16),
@@ -443,12 +446,11 @@ fn call_site_constants_fit_and_others_do_not() {
         ],
         ["conv2d_depthwise"] => [
             sp!(KH = 65536, KW = 65536), sp!(KH = 3, KW = 3, SW = 65536), sp!(KH = 3, KW = 0),
-            sp!(KH = 8, KW = 3, SH = 1, SW = 1, TILED = true), sp!(KH = 3, KW = 3, SH = 2, SW = 1, TILED = true),
-            sp!(KH = 1, KW = 3, SH = 1, SW = 1, TILED = true),
+            sp!(KH = 10, KW = 5, ROWS = 4), sp!(KH = 3, KW = 3, SH = 2, SW = 1, ROWS = 4), sp!(KH = 3, KW = 3, ROWS = 5),
         ],
         ["conv2d_depthwise_grad"] => [
-            sp!(KH = 8, KW = 8, MODE = 1), sp!(KH = 8, KW = 8, MODE = 0, VX4 = true), sp!(KH = 0, KW = 3, MODE = 0, VX4 = true),
-            sp!(KH = 8, KW = 3, SH = 1, SW = 1, MODE = 0, TILED = true), sp!(KH = 3, KW = 3, SH = 1, SW = 1, MODE = 0, S2 = true),
+            sp!(KH = 8, KW = 8, MODE = 1), sp!(KH = 8, KW = 8, MODE = 0, ROWS = 4), sp!(KH = 0, KW = 3, MODE = 0, ROWS = 4),
+            sp!(KH = 3, KW = 3, DW = 2, MODE = 1, ROWS = 4), sp!(KH = 3, KW = 3, SH = 1, SW = 1, MODE = 0, S2 = true),
         ],
         ["bn_fused_fwd"] => [sp!(REGS = 16), sp!(REGS = 4, WG = 128)],
         ["bn_fused_bwd"] => [sp!(REGS = 2), sp!(REGS = 8, WG = 512)],
