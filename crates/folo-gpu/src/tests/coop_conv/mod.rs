@@ -84,8 +84,8 @@ pub(super) fn gemm_dims(d: &Conv2dDesc) -> (usize, usize, usize, usize) {
 }
 
 pub(super) fn picked_config(d: &Conv2dDesc) -> CoopConfig {
-    let (m, n, _, batch) = gemm_dims(d);
-    coop_k::pick_config_conv_batched(m, n, batch)
+    let (m, n, k, batch) = gemm_dims(d);
+    coop_k::windowed_config((m, n, k), batch, true)
 }
 
 pub(super) fn embed(

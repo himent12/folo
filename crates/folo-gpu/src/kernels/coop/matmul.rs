@@ -3,16 +3,18 @@
 use std::sync::Arc;
 
 use super::shader::{COOP, COOP_CAT, COOP_RES};
-use super::{CoopConfig, col_major_tiles, pick_config, pick_config_conv_batched, resolve_for, tune_bk};
+use super::{
+    CoopConfig, col_major_tiles, conv_config_batched, double_buffered, pick_config, resolve_for, tune_bk,
+};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::gemm::{
-    GemmDesc, bias_code, gemm_params, grid_mn, matmul_spec, validate_gemm_buffers, vec_flags,
+    GemmDesc, bias_code, gemm_params, grid_mn, matmul_spec, split, validate_gemm_buffers, vec_flags,
 };
 use crate::pipeline::{Kernel, KernelDef, Params, Spec};
 
-pub(super) fn base_spec(d: &GemmDesc, out: DType, cfg: CoopConfig) -> Spec {
+pub(super) fn base_spec(d: &GemmDesc, out: DType, cfg: CoopConfig, double_buf: bool) -> Spec {
     Spec::new()
         .u32("BM", cfg.bm)
         .u32("BN", cfg.bn)
@@ -22,7 +24,7 @@ pub(super) fn base_spec(d: &GemmDesc, out: DType, cfg: CoopConfig) -> Spec {
         .u32("ACT", d.act.code())
         .u32("BIAS_KIND", bias_code(d.bias))
         .bool("OUT_F16", out == DType::F16)
-        .bool("DOUBLE_BUF", d.k > cfg.bk as usize)
+        .bool("DOUBLE_BUF", double_buf)
         .f16(true)
         .coop(true)
 }
@@ -73,6 +75,18 @@ pub fn gemm(
     Ok(())
 }
 
+/// Depth from which split-K's reduction costs less than what 64×64 tiles save over 32×32 ones.
+const MIN_BIG_SPLIT_K: usize = 1536;
+
+/// [`pick_config`], but keeps 64×64 tiles for a small, deep output when split-K fills the GPU with them.
+fn pick_gemm(d: &GemmDesc, batch: usize) -> CoopConfig {
+    let (cfg, big) = (tune_bk(pick_config(d.m, d.n, batch), d.k), CoopConfig::C64X64);
+    let (splits, _) = split::plan(d, (big.bm, big.bn, big.bk), true);
+    let groups = big.groups(d.m, d.n, batch.saturating_mul(splits));
+    let deep = d.m > 32 && d.n > 32 && d.k >= MIN_BIG_SPLIT_K;
+    if deep && cfg == CoopConfig::C32X32 && splits > 1 && groups >= 128 { big } else { cfg }
+}
+
 /// Encodes a validated GEMM on tensor cores. Returns `false` if build fails.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gemm(
@@ -106,42 +120,43 @@ pub(crate) fn encode_gemm_res(
     }
     let auto_cfg = cfg.is_none();
     let batch = d.batch.0.saturating_mul(d.batch.1);
-    let Some(cfg) = resolve_for(ctx, cfg, d.k, || tune_bk(pick_config(d.m, d.n, batch), d.k))? else {
+    let plan = |c: CoopConfig| {
+        let (splits, chunk) = if auto_cfg { split::plan(d, (c.bm, c.bn, c.bk), true) } else { (1, d.k) };
+        let groups = c.groups(d.m, d.n, batch.saturating_mul(splits));
+        Ok((double_buffered(c, chunk, groups), (splits, chunk)))
+    };
+    let Some((cfg, double_buf, (splits, chunk))) = resolve_for(ctx, cfg, || pick_gemm(d, batch), plan)?
+    else {
         return Ok(false);
     };
-    if auto_cfg {
-        let (splits, chunk) = crate::kernels::gemm::split::plan(d, (cfg.bm, cfg.bn, cfg.bk), true);
-        if splits > 1 {
-            let double_buf = d.k > cfg.bk as usize;
-            let (a_col, b_col) = col_major_tiles(ctx, cfg, d.trans_a, d.trans_b, double_buf);
-            return crate::kernels::gemm::split::run_gemm_split(
-                ctx,
-                d,
-                out,
-                (cfg.bm, cfg.bn, cfg.bk),
-                (splits, chunk),
-                (a, b, bias, res, c),
-                |pg| {
-                    let spec = matmul_spec(
-                        base_spec(pg, DType::F32, cfg),
-                        pg,
-                        (cfg.bm, cfg.bn, cfg.bk),
-                        vec_flags(pg),
-                        0,
-                    )
-                    .bool("A_COL", a_col)
-                    .bool("B_COL", b_col)
-                    .bool("SPLIT", true);
-                    Ok(build_def(ctx, &COOP, spec))
-                },
-            );
-        }
-    }
-    let double_buf = d.k > cfg.bk as usize;
     let (a_col, b_col) = col_major_tiles(ctx, cfg, d.trans_a, d.trans_b, double_buf);
-    let mut spec = matmul_spec(base_spec(d, out, cfg), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0)
-        .bool("A_COL", a_col)
-        .bool("B_COL", b_col);
+    if splits > 1 {
+        return split::run_gemm_split(
+            ctx,
+            d,
+            out,
+            (cfg.bm, cfg.bn, cfg.bk),
+            (splits, chunk),
+            (a, b, bias, res, c),
+            |pg| {
+                let spec = matmul_spec(
+                    base_spec(pg, DType::F32, cfg, double_buf),
+                    pg,
+                    (cfg.bm, cfg.bn, cfg.bk),
+                    vec_flags(pg),
+                    0,
+                )
+                .bool("A_COL", a_col)
+                .bool("B_COL", b_col)
+                .bool("SPLIT", true);
+                Ok(build_def(ctx, &COOP, spec))
+            },
+        );
+    }
+    let mut spec =
+        matmul_spec(base_spec(d, out, cfg, double_buf), d, (cfg.bm, cfg.bn, cfg.bk), vec_flags(d), 0)
+            .bool("A_COL", a_col)
+            .bool("B_COL", b_col);
     let def = if res.is_some() {
         spec = spec.bool("HAS_RESIDUAL", true);
         &COOP_RES
@@ -169,14 +184,17 @@ pub(crate) fn encode_gemm_cat(
     parts: u32,
     vec_b: bool,
 ) -> Result<bool> {
-    let Some(cfg) =
-        resolve_for(ctx, None, d.k, || tune_bk(pick_config_conv_batched(d.m, d.n, d.batch.0), d.k))?
-    else {
-        return Ok(false);
-    };
+    let Some(cfg) = conv_config_batched(ctx, d.m, d.n, d.k, d.batch.0) else { return Ok(false) };
     let (va, _, vc) = vec_flags(d);
-    let spec = matmul_spec(base_spec(d, DType::F16, cfg), d, (cfg.bm, cfg.bn, cfg.bk), (va, vec_b, vc), 0)
-        .u32("CAT", parts);
+    let double_buf = double_buffered(cfg, d.k, cfg.groups(d.m, d.n, d.batch.0));
+    let spec = matmul_spec(
+        base_spec(d, DType::F16, cfg, double_buf),
+        d,
+        (cfg.bm, cfg.bn, cfg.bk),
+        (va, vec_b, vc),
+        0,
+    )
+    .u32("CAT", parts);
     let Some(k) = build_def(ctx, &COOP_CAT, spec) else { return Ok(false) };
     debug_assert!(rest.len() <= 3);
     let mut all = [ctx.dummy(); 7];

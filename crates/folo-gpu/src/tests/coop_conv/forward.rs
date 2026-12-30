@@ -7,7 +7,7 @@ use super::{
 use crate::kernels::conv::{self, Conv2dDesc, ConvInput, ConvPart, split};
 use crate::kernels::coop::{self, CoopConfig};
 use crate::tests::coop::{CONFIGS, assert_within};
-use crate::tests::{Rng, draw, empty, sq, traced_splits, upload_tensor, win};
+use crate::tests::{Rng, conv_desc, draw, empty, sq, traced_splits, upload_tensor, win};
 use crate::{DType, GpuContext as Ctx, GpuTensor as T, UnaryOp};
 
 type PartsOut = (Vec<T>, Vec<(ConvInput, usize)>);
@@ -221,9 +221,9 @@ fn coop_conv_reads_parts_and_slices_in_place() {
 fn coop_pointwise_convs_take_the_forward_tiles() {
     let ((ctx, _g), mut rng) = (coop!(), Rng::new(97));
     let (c0, c1, up) = (4, 8, |v: &[f32]| upload_tensor(&ctx, v, DType::F16));
-    for (n, size, c_out, cfg) in [(4, 64, 64, CoopConfig::C64X64), (1, 80, 128, CoopConfig::C64X128)] {
+    // 128 and 600 groups of 64x128: only the second crowds the GPU enough for the wide tile.
+    for (n, size, c_out, cfg) in [(4, 64, 64, CoopConfig::C64X64), (6, 80, 128, CoopConfig::C64X128_S4)] {
         let hw = size * size;
-        assert!(coop::pick_config_conv(c_out, hw) == cfg && coop::pick_config(c_out, hw, n) != cfg);
         let d = cd((n, c0 + c1, size, size, c_out, 1, sq(1, 1, 0)));
         let x = f16_rand(&mut rng, n * (c0 + c1) * hw);
         let (wt, b) = (f16_rand(&mut rng, c_out * (c0 + c1)), f16_rand(&mut rng, c_out));
@@ -248,4 +248,98 @@ fn coop_pointwise_convs_take_the_forward_tiles() {
             conv::conv2d_cat(&ctx, &d, &make_parts(&bufs, &meta), gw.raw(), Some(gb.raw()), y).unwrap()
         });
     }
+}
+
+/// An output that is also an input goes through a temporary when the launch does not split `K` (which already
+/// writes partial slabs first): one buffer cannot be bound for reading and writing in a dispatch.
+#[test]
+fn convs_write_over_their_own_inputs() {
+    let ((ctx, _g), mut rng) = (coop!(), Rng::new(98));
+    let up = |v: &[f32]| upload_tensor(&ctx, v, DType::F16);
+    // Whether the forward passes and the input gradient split: 600 and 300 groups, 400 in both, few in both.
+    let shapes = [(2, 192, 80, [false, true]), (4, 64, 80, [false, false]), (2, 192, 20, [true, true])];
+    for (n, c, side, splits) in shapes {
+        let d = cd((n, c, side, side, c, 1, sq(3, 1, 1)));
+        let len = n * c * side * side;
+        let [x, res] = [0, 1].map(|_| draw(&mut rng, len, 1.0, DType::F16));
+        let (gw, b) = (up(&draw(&mut rng, c * c * 9, 0.1, DType::F16)), draw(&mut rng, c, 1.0, DType::F16));
+        let (gx, gres, gb) = (up(&x), up(&res), up(&b));
+        type Run<'a> = &'a dyn Fn(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer);
+        let coop_conv: Run = &|x, _, y| {
+            coop::conv2d(&ctx, &d, DType::F16, x, gw.raw(), Some(gb.raw()), y, None).unwrap();
+        };
+        let routed: Run = &|x, _, y| {
+            conv::conv2d(&ctx, &d, x, gw.raw(), Some(gb.raw()), y).unwrap();
+        };
+        let input_grad: Run = &|x, _, y| conv::conv2d_backward_input(&ctx, &d, x, gw.raw(), y).unwrap();
+        let residual: Run = &|x, r, y| {
+            let at = ConvInput { offset: 0, n_stride: c * side * side };
+            conv::conv2d_input_add(&ctx, &d, (x, at), gw.raw(), Some(gb.raw()), r, y).unwrap();
+        };
+        let cases = [("coop", coop_conv), ("routed", routed), ("dX", input_grad), ("residual", residual)];
+        for (tc, (what, run)) in [true, false].into_iter().flat_map(|tc| cases.map(|c| (tc, c))) {
+            if !tc && what == "coop" {
+                continue;
+            }
+            ctx.set_tensor_cores(tc);
+            let gy = empty(&ctx, len, DType::F16);
+            let chunks = traced_splits(&ctx, || run(gx.raw(), gres.raw(), gy.raw()));
+            let split = splits[usize::from(what == "dX")];
+            assert!(!tc || (chunks > 1) == split, "{what}: {chunks} chunks for {n}x{c} at {side} px");
+            let want: Vec<u32> = gy.to_vec().unwrap().iter().map(|v| v.to_bits()).collect();
+            for over_res in [false, true].into_iter().take(1 + usize::from(what == "residual")) {
+                let io = up(if over_res { &res } else { &x });
+                let (x, r) = if over_res { (gx.raw(), io.raw()) } else { (io.raw(), gres.raw()) };
+                run(x, r, io.raw());
+                let same = io.to_vec().unwrap().iter().zip(&want).all(|(v, w)| v.to_bits() == *w);
+                assert!(
+                    same,
+                    "{what} over its input (residual {over_res}, tensor cores {tc}) for {n}x{c} at {side} px"
+                );
+            }
+        }
+        ctx.set_tensor_cores(true);
+    }
+}
+
+/// Forward, stride-1 and stride-2 input-gradient launches with enough groups for the 128-long tiles.
+#[test]
+fn busy_windowed_passes_take_the_large_tiles() {
+    let ((ctx, _g), mut rng) = (coop!(), Rng::new(99));
+    // Small integers keep every sum exact, so both kernels must give the same values.
+    let mut ints = |n| {
+        let v: Vec<f32> = rng.vec(n, -2.49, 2.49).iter().map(|v| v.round()).collect();
+        upload_tensor(&ctx, &v, DType::F16)
+    };
+    let cases = [
+        (true, (3, 5, 80, 80, 128, 1, sq(3, 1, 1)), (128, 64)),
+        (false, (5, 64, 80, 80, 5, 1, sq(3, 1, 1)), (64, 128)),
+        (false, (20, 32, 80, 80, 9, 1, sq(3, 2, 1)), (64, 128)),
+    ];
+    for (forward, case, tile) in cases {
+        let d = conv_desc(case, UnaryOp::Identity, DType::F16);
+        let (oh, ow) = d.output().unwrap();
+        let (x_len, y_len) = (d.n * d.c_in * d.h * d.w, d.n * d.c_out * oh * ow);
+        let (from, to) = if forward { (x_len, y_len) } else { (y_len, x_len) };
+        let (gi, gw) = (ints(from), ints(d.c_out * d.c_in * 9));
+        let run = |tc: bool| {
+            ctx.set_tensor_cores(tc);
+            let go = empty(&ctx, to, DType::F16);
+            let pass = || {
+                if forward {
+                    conv::conv2d(&ctx, &d, gi.raw(), gw.raw(), None, go.raw()).unwrap();
+                } else {
+                    conv::conv2d_backward_input(&ctx, &d, gi.raw(), gw.raw(), go.raw()).unwrap();
+                }
+            };
+            if tc {
+                assert_eq!(traced_tile(&ctx, pass), tile, "{case:?}")
+            } else {
+                pass()
+            }
+            go.to_vec().unwrap()
+        };
+        assert!(run(true) == run(false), "{case:?}");
+    }
+    ctx.set_tensor_cores(true);
 }
