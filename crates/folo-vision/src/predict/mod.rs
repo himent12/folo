@@ -175,8 +175,7 @@ impl ViewOutput<'_> {
     }
 }
 
-/// Map the boxes back to image pixels in place. A few hundred boxes per image take about a microsecond, less than
-/// handing them to the pool.
+/// Map the boxes back to image pixels in place. This is too little arithmetic to hand to the pool.
 fn unmap_detections(mut dets: Vec<Vec<Detection>>, letterboxes: &[Letterbox]) -> Vec<Vec<Detection>> {
     dets.truncate(letterboxes.len());
     for (dets, lb) in dets.iter_mut().zip(letterboxes) {

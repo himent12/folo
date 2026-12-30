@@ -277,8 +277,8 @@ When there are at least 128 candidates and at least four times as many candidate
 greedy IoU and DIoU NMS first sort only the best `2 × max_det` candidates. Ties still favor the
 earlier input index. Once that group yields `max_det` survivors, no lower-ranked box can change
 the result. Fusion still assigns every suppressed box to its first matching winner, including boxes
-outside the sorted group. If overlap leaves too few winners and more are possible, NMS sorts
-the remaining candidates and runs the full pass. Soft-NMS and Matrix-NMS keep their own ordering.
+outside the sorted group. If overlap leaves too few winners and more are possible, NMS makes the
+group four times as large and tries again, up to the full list. Soft-NMS and Matrix-NMS keep their own ordering.
 
 The fast paths return the bits of the plain definition. Candidate extraction tests 16 scores at a time against the
 lowest class threshold and looks closer only where one reaches it. The AVX2 IoU pass divides only in blocks where some
@@ -291,7 +291,8 @@ register-sized `(u64, u32)` tuples sorted in place without indirection) and accu
 `Evaluator::add_batch_par` takes a batch of `(image id, predictions, truths)` and matches its images on the rayon pool
 (`metrics/matching.rs`), then folds the results back in input order, so the report is bit-identical to calling
 `add_image` / `add_image_with_id` once per image. Batches of fewer than 4 images, or with fewer than 2048 boxes in total
-(1024 with diagnostics on), run serially, which takes no longer. `folo val` and epoch validation score every batch through it.
+(1024 with diagnostics on), run serially, which takes no longer. `folo val` and epoch validation score every batch
+through it.
 When `EvalConfig::record_diagnostics` is enabled (opt-in via `EvalConfig::with_diagnostics()`, zero overhead when off),
 `Evaluator` also records per-image error breakdowns (`eval::ImageDiagnostics`: TP, FP, FN, localization errors, class
 confusions, duplicate predictions, background FPs, per-image F1, and mean TP IoU) across both sequential
