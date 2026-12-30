@@ -34,3 +34,7 @@ folo-client.workspace = true
 folo-core.workspace = true
 folo-test-support.workspace = true
 jsonschema.workspace = true
+
+[[bench]]
+name = "tools"
+harness = false

@@ -152,9 +152,14 @@ struct WireModel {
     arch_name: Option<String>,
 }
 
+/// Most reads one tool call has in flight: the runs of `compare_runs`, the images of a sample grid.
+const OVERLAPPING_READS: usize = 8;
+
 /// A [`Store`] backed by a `folo serve` HTTP API.
 pub struct HttpStore {
     client: Client,
+    /// `client` with a pool for reads that overlap. Uploads stay on their own few connections, which keeps them warm.
+    reads: Client,
     deadline: Option<Instant>,
     probe: Arc<SharedProbe>,
 }
@@ -259,8 +264,10 @@ impl HttpStore {
             Some(ca) => Client::with_tls_ca(base, Duration::from_secs(5), Duration::from_secs(600), ca),
             None => Client::new(base),
         };
+        let client = client.token(token.unwrap_or_default());
         HttpStore {
-            client: client.token(token.unwrap_or_default()),
+            reads: client.with_idle_connections(OVERLAPPING_READS),
+            client,
             deadline: None,
             probe: Arc::new(SharedProbe::default()),
         }
@@ -276,6 +283,7 @@ impl HttpStore {
         let effective = self.deadline.map_or(deadline, |d| d.min(deadline));
         HttpStore {
             client: self.client.until(effective),
+            reads: self.reads.until(effective),
             deadline: Some(effective),
             probe: Arc::clone(&self.probe),
         }
@@ -393,7 +401,7 @@ impl HttpStore {
 
     /// `GET /api/system` of the server, including additive `cpu_simd` when present.
     pub fn system_with_simd(&self) -> Result<(SystemResponse, Option<folo_server::system::CpuSimd>), Error> {
-        wire::get_with_additive(&self.client, "/system", "cpu_simd")
+        wire::get_with_additive(&self.reads, "/system", "cpu_simd")
     }
 
     fn need(&self, f: Feat) -> Result<(), Error> {
@@ -401,7 +409,7 @@ impl HttpStore {
     }
 
     pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        self.client.get(path).map_err(store_error)
+        self.reads.get(path).map_err(store_error)
     }
 
     pub(crate) fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, Error> {
@@ -531,7 +539,7 @@ impl Store for HttpStore {
     fn image(&self, id: &str, image_id: &str, thumb: Option<u32>) -> Result<ImageData, Error> {
         let q = thumb.map_or(String::new(), |t| format!("?thumb={t}"));
         let path = seg2("dataset", "/datasets", id, "/images", "image", image_id, &q)?;
-        let (headers, bytes) = self.client.get_bytes(&path).map_err(store_error)?;
+        let (headers, bytes) = self.reads.get_bytes(&path).map_err(store_error)?;
         Ok(ImageData {
             content_type: static_content_type(header_str(&headers, http::header::CONTENT_TYPE).unwrap_or("")),
             bytes,
@@ -667,7 +675,7 @@ impl Store for HttpStore {
     }
 
     fn get_run_with_preemption(&self, id: &str) -> Result<(Run, Option<CloudPreemptionStatus>), Error> {
-        wire::get_with_additive(&self.client, &seg("run", "/runs", id, "")?, "cloud_preemption")
+        wire::get_with_additive(&self.reads, &seg("run", "/runs", id, "")?, "cloud_preemption")
     }
 
     fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run, Error> {

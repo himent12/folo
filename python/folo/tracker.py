@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ctypes
-import json
+import struct
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
+from ._decode import DETECTION, decode_tracks
 from ._ffi import (
     CFoloDetection, CFoloTrackList, PathLike, _MAX_U32, _NativeHandle,
     _is_strict_int, _options, encode_options_json, get_lib,
@@ -24,6 +25,18 @@ def _native_detection(x1: Any, y1: Any, x2: Any, y2: Any, score: Any, cid: Any) 
     except (TypeError, ValueError) as exc:
         raise _invalid_config(f"detection coordinates and score must be numeric: {exc}") from exc
     return CFoloDetection(*coords, cid)
+
+
+def _pack_detection(item: Any, names: Dict[int, str]) -> bytes:
+    """One detection as the bytes of a ``FoloDetection``, recording its class name."""
+    if type(item) is DetectionBox and type(class_id := item.class_id) is int:
+        try: packed = DETECTION.pack(item.x1, item.y1, item.x2, item.y2, item.conf, class_id)
+        except (struct.error, OverflowError, TypeError): pass  # Converted or rejected by the checks below.
+        else:
+            if item.class_name:
+                names[class_id] = item.class_name
+            return packed
+    return bytes(_coerce_detection(item, names))
 
 
 def _coerce_detection(item: Any, names: Dict[int, str]) -> CFoloDetection:
@@ -82,29 +95,19 @@ class Tracker(_NativeHandle):
             raise _invalid_config("class_names must be a sequence of names or a {class_id: name} mapping, not a str/bytes")
         items: Iterable[Any] = detections.boxes if isinstance(detections, PredictionResult) else detections
         frame_names: Dict[int, str] = {}
-        c_dets = [_coerce_detection(item, frame_names) for item in items]
+        packed = [_pack_detection(item, frame_names) for item in items]
 
         with self._lock:
             handle = self._require_handle_unlocked()
             self._known_names.update(frame_names)
-            count, tracks_ptr = len(c_dets), ctypes.POINTER(CFoloTrackList)()
-            arr = (CFoloDetection * count)(*c_dets) if count else None
+            count, tracks_ptr = len(packed), ctypes.POINTER(CFoloTrackList)()
+            arr = (CFoloDetection * count).from_buffer_copy(b"".join(packed)) if count else None
             rc = self._lib.folo_tracker_update(handle, arr, count, ctypes.byref(tracks_ptr))
             try:
                 tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
-                parsed: Dict[str, Any] = json.loads(tl.json.decode("utf-8")) if tl.json else {}
-                boxes = tuple(
-                    DetectionBox(
-                        t.x1, t.y1, t.x2, t.y2, t.score, t.class_id,
-                        self._resolve_class_name(t.class_id, class_names),
-                        track_id=t.track_id, age=t.age, hits=t.hits,
-                    )
-                    for i in range(tl.count)
-                    for t in (tl.tracks[i],)
-                )
-                return TrackResult(
-                    frame_id=tl.frame_id, active_count=int(parsed.get("active_count", tl.count)),
-                    lost_count=int(parsed.get("lost_count", 0)), tracks=boxes, raw_json=parsed,
+                return decode_tracks(
+                    ctypes.cast(tl.tracks, ctypes.c_void_p).value or 0, tl.count, tl.frame_id, tl.json or b"{}",
+                    lambda class_id: self._resolve_class_name(class_id, class_names),
                 )
             finally:
                 if tracks_ptr:

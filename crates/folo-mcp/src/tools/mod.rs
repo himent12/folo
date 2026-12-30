@@ -219,6 +219,8 @@ mod label_tests;
 #[cfg(test)]
 mod omni_tests;
 #[cfg(test)]
+mod runs_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod world_tests;

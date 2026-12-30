@@ -3,22 +3,20 @@
 from __future__ import annotations
 
 import ctypes
-import json
 import os
+from functools import lru_cache
 from itertools import groupby
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
+from ._decode import PREDICTION, decode_prediction
 from ._ffi import (
     CFoloBatchPrediction, CFoloImageView, CFoloPrediction, PathLike,
     _NativeHandle, _is_strict_int, _options, _require_bool,
     encode_cstr, encode_options_json, get_lib,
 )
-from ._images import FileImageSource, MemoryImageSource, NormalizedSource, normalize_source
+from ._images import FileImageSource, MemoryImageSource, NormalizedSource, normalize_source, runs_no_user_code
 from .errors import FoloStatus, _invalid_config, _status_error
-from .types import (
-    DetectionBox, DetectorInfo, DevicesReport, EffectiveInference,
-    ExportResult, PredictionResult, ProfileReport, Timing,
-)
+from .types import DetectorInfo, DevicesReport, ExportResult, PredictionResult, ProfileReport
 
 
 def _fspath_str(path: PathLike, *, name: str) -> str:
@@ -37,7 +35,7 @@ def _enabled_flags(**flags: bool) -> Dict[str, bool]:
     return {name: True for name, value in flags.items() if _require_bool(value, name=name)}
 
 
-def _build_predict_options(
+def _encode_predict_options(
     *, per_class_conf: Optional[Mapping[Union[int, str], float]],
     conf_inclusive: bool, detailed_timing: bool, **raw_opts: Any,
 ) -> Optional[bytes]:
@@ -60,28 +58,16 @@ def _build_predict_options(
     return encode_options_json(opts)
 
 
-def _prediction_from_c(pred: CFoloPrediction, classes: Tuple[str, ...]) -> PredictionResult:
-    parsed: Dict[str, Any] = json.loads(pred.json.decode("utf-8")) if pred.json else {}
-    json_boxes = parsed.get("boxes") if isinstance(parsed.get("boxes"), list) else ()
-    boxes = []
-    for i in range(pred.num_detections):
-        d = pred.detections[i]
-        cid = d.class_id
-        if 0 <= cid < len(classes):
-            cname = classes[cid]
-        elif i < len(json_boxes) and isinstance(json_boxes[i], dict):
-            cname = str(json_boxes[i].get("name", ""))
-        else:
-            cname = ""
-        boxes.append(DetectionBox(d.x1, d.y1, d.x2, d.y2, d.score, cid, cname))
-    t, iou_rb = pred.timing, parsed.get("iou_rank_blend")
-    return PredictionResult(
-        width=pred.width, height=pred.height, boxes=tuple(boxes),
-        timing=Timing(t.preprocess_ms, t.inference_ms, t.postprocess_ms, t.total_ms),
-        device=str(parsed.get("device", "")), precision=str(parsed.get("precision", "")),
-        effective=EffectiveInference.from_dict(parsed.get("effective") or {}),
-        iou_rank_blend=float(iou_rb) if iou_rb is not None else None, raw_json=parsed,
-    )
+# `typed` keeps apart arguments that compare equal but encode differently (`1`, `1.0` and `True`).
+_cached_predict_options = lru_cache(maxsize=64, typed=True)(_encode_predict_options)
+
+
+def _build_predict_options(**opts: Any) -> Optional[bytes]:
+    """The options JSON of a call. A loop repeats its settings on every frame, so scalar ones are encoded once."""
+    if opts["per_class_conf"] is None and (opts["nms_kind"] is None or isinstance(opts["nms_kind"], str)):
+        try: return _cached_predict_options(**opts)
+        except TypeError: pass  # An unhashable value: encoding it raises the SDK's own error.
+    return _encode_predict_options(**opts)
 
 
 class Detector(_NativeHandle):
@@ -153,7 +139,7 @@ class Detector(_NativeHandle):
                 view = normalized.to_c_view()
                 rc = self._lib.folo_detector_predict_image(handle, ctypes.byref(view), opts_bytes, ctypes.byref(pred_ptr))
             try:
-                return _prediction_from_c(self._lib._checked_result(rc, pred_ptr, "prediction"), classes)
+                return decode_prediction(PREDICTION.unpack_from(self._lib._checked_result(rc, pred_ptr, "prediction")), classes)
             finally:
                 if pred_ptr:
                     self._lib.folo_prediction_free(pred_ptr)
@@ -175,7 +161,7 @@ class Detector(_NativeHandle):
         try:
             batch = self._lib._checked_result(rc, batch_ptr, "batch prediction")
             classes = self._info.classes
-            return [_prediction_from_c(batch.items[i], classes) for i in range(batch.count)]
+            return [decode_prediction(PREDICTION.unpack_from(batch.items[i]), classes) for i in range(batch.count)]
         finally:
             if batch_ptr:
                 self._lib.folo_batch_prediction_free(batch_ptr)
@@ -205,7 +191,9 @@ class Detector(_NativeHandle):
             refine_edges=refine_edges, multi_label=multi_label,
             per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
-        normalized = [normalize_source(s, bgr=bgr) for s in sources]
+        # A generator, or a source with code of its own, may reuse an image or buffer that an earlier item lent.
+        borrow = type(sources) in (list, tuple) and all(map(runs_no_user_code, sources))
+        normalized = [normalize_source(s, bgr=bgr, borrow=borrow) for s in sources]
         with self._lock:
             handle = self._require_handle_unlocked()
             if not normalized:

@@ -74,8 +74,23 @@ impl Inner {
         &self,
         f: impl FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
+        self.start(f).await
+    }
+
+    /// Starts a store call on the blocking pool now, for calls that overlap: over `--server` each one is a network
+    /// round trip. Dropping the returned future does not stop the call, only the wait for it.
+    pub fn start<T: Send + 'static, F: FnOnce(&dyn Store) -> Result<T, Error> + Send + 'static>(
+        &self,
+        f: F,
+    ) -> impl Future<Output = Result<T, Error>> + use<T, F> {
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || f(&*store)).await.map_err(tools::join)?
+        let task = tokio::task::spawn_blocking(move || f(&*store));
+        async move { task.await.map_err(tools::join)? }
+    }
+
+    /// Whether store calls are requests to a server and not calls in this process.
+    pub fn is_remote(&self) -> bool {
+        self.proxy.is_some()
     }
 
     /// Records the fingerprint of a resource snapshot and returns its revision (bumped on every change).
@@ -622,10 +637,11 @@ impl ServerHandler for FoloMcp {
                 json_resource(uri, json!({ "epochs": m.epochs, "last_step": m.steps.last() }))
             }
             FoloUri::Samples(id, epoch, tile) => {
+                let remote = self.inner.is_remote();
                 let jpeg = self
                     .read_blocking(&uri, Some(NotFoundTarget::Run(id.clone())), move |s| {
                         c.dataset(s, &s.get_run(&id)?.config.dataset_id)?;
-                        crate::render::sample_grid(s, &id, epoch, tile)
+                        crate::render::sample_grid(s, &id, epoch, tile, remote)
                     })
                     .await?;
                 blob_resource(uri, &jpeg, "image/jpeg")

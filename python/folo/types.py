@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Dict, Iterator, Optional, Tuple, Type, TypeVar, Union, overload
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator, Optional, Tuple, Type, TypeVar, Union, overload
 
 _T = TypeVar("_T")
 
@@ -30,8 +31,33 @@ def _from_spec(
     return cls(**kw)
 
 
-class _BoxSequence:
+_R = TypeVar("_R", bound="_NativeResult")
+
+
+class _NativeResult:
+    """A box sequence whose ``raw_json`` is parsed from the native JSON text the first time it is read."""
+
     _items_attr: ClassVar[str]
+
+    @classmethod
+    def _with_json(cls: Type[_R], raw: bytes, **fields: Any) -> _R:
+        """Builds the frozen dataclass from every field but ``raw_json``, keeping ``raw`` to parse on demand."""
+        result = object.__new__(cls)
+        result.__dict__.update(fields, _raw_json=raw)
+        return result
+
+    if not TYPE_CHECKING:
+        # Only called for attributes that are not set, so an ordinary field access never comes here.
+        def __getattr__(self, name: str) -> Any:
+            state = self.__dict__
+            if name == "raw_json":
+                if (raw := state.get("_raw_json")) is not None:
+                    # setdefault: threads that race here all get the same dict.
+                    state.setdefault("raw_json", json.loads(raw))
+                    state.pop("_raw_json", None)
+                if "raw_json" in state:
+                    return state["raw_json"]
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def _items(self) -> Tuple[DetectionBox, ...]:
         return getattr(self, self._items_attr)
@@ -155,7 +181,7 @@ class EffectiveInference:
 
 
 @dataclass(frozen=True)
-class PredictionResult(_BoxSequence):
+class PredictionResult(_NativeResult):
     """Single-image detection result returned by :meth:`folo.Detector.predict`."""
 
     _items_attr = "boxes"
@@ -171,7 +197,7 @@ class PredictionResult(_BoxSequence):
 
 
 @dataclass(frozen=True)
-class TrackResult(_BoxSequence):
+class TrackResult(_NativeResult):
     """Active tracked objects returned by :meth:`folo.Tracker.update`."""
 
     _items_attr = "tracks"

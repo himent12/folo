@@ -23,7 +23,7 @@ server from the `folo mcp` flags, `folo describe` includes the tool schemas, `fo
 | `src/label/` | Agent labeling for the tools and `folo label`: `Labels` (`mod.rs`, a store's or a bare labeler in this process, or `/api/label` of a `folo serve`, with fallbacks for servers without `label_image_filters` or `label_revisions`), the operations (`ops.rs`: status, review queue, views, box edits on a revision, review, export; errors without hints), the hints in each front end's words (`hints.rs`), the compact forms and the boxes in pixels of a view (`compact.rs`), and the view drawn on the image (`view.rs`: outlines, numbered tags, pixel ticks) |
 | `src/bench/` | Vision benchmarks for the benchmark tools and `folo bench`: `Benchmarks` (`mod.rs`, a store's `Benches` in this process, or `/api/bench` of a `folo serve` that lists `vision_bench`), `ops.rs` (compact results, starting/uploading/following entries; tests in `ops_tests/`), `compare.rs` (head-to-head entry comparison), and `hints.rs` (front-end hints) |
 | `src/resources.rs` | `folo://` URIs (`FoloUri`), the resource listing and templates, JSON snapshots |
-| `src/render.rs` | `folo://runs/{id}/samples/{epoch}`: an epoch's validation samples as one annotated JPEG grid |
+| `src/render.rs` | `folo://runs/{id}/samples/{epoch}`: an epoch's validation samples as one annotated JPEG grid, up to 8 images fetched, decoded and scaled at a time |
 | `src/prompts.rs` | The prompts `train_on_folder`, `label_folder` and `diagnose_run` |
 | `src/proxy.rs`, `src/proxy_wire.rs`, `src/proxy_world.rs`, `src/proxy_tests.rs` | `HttpStore`: the `Store` + `WorldStore` of `--server`, forwarding the request / response calls (including `/api/world/*` when `world_models` is advertised) to a running `folo serve` through `folo_client::Client` (`proxy_wire.rs` holds multipart encoding and older-server header probing); `subscribe` / `subscribe_run_sse` answer `not_implemented` |
 | `src/paths.rs` | `PathPolicy`: relative input paths resolve against `--data-dir`; with `--confine`, canonical paths must stay inside it (its tests are `paths_tests.rs`) |
@@ -46,7 +46,7 @@ One `ToolDef` per tool in `TOOLS` (`src/tools/mod.rs`), dispatched by name in `s
 | `curate.rs` | `audit_dataset` (exact + perceptual dHash leakage), `merge_datasets`, `filter_dataset` |
 | `dataset_export.rs` | `dataset_export` (COCO Detection JSON export with split selection, `copy`/`link`/`reference` image modes, `--confine`, and `--mock`/remote guards) |
 | `models.rs`, `models_tests.rs` | `list_models`, `val`, `predict`, `predict_batch`, `profile_model`, `export`, plus upfront validation, option-forwarding, and calibrated threshold tests |
-| `runs.rs` | `train` (and resume), `run_status`, `list_runs`, `stop_run`, `reorder_run`, `compare_runs` |
+| `runs.rs`, `runs_tests.rs` | `train` (and resume), `run_status`, `list_runs`, `stop_run`, `reorder_run`, `compare_runs` |
 | `cloud.rs` | `cloud_connections`, `cloud_offers`, `cloud_instances`, `cloud_terminate` |
 | `label.rs` | The ten labeling tools on `crate::label::Labels`: path handling, `--confine` of a job's images (and the refusals through a server), MCP hints, the `view_label_image` image content |
 | `bench.rs` | The nine benchmark tools on `crate::bench::Benchmarks`: argument checks, the path of a predictions file, the refusal under `--confine`, `bench_entry`'s `wait` and fitted results, `compare_bench_entries`, MCP hints and one-line summaries |
@@ -101,13 +101,16 @@ One `ToolDef` per tool in `TOOLS` (`src/tools/mod.rs`), dispatched by name in `s
 cargo test -p folo-mcp                  # unit tests: schemas, arguments, paging, URIs, paths, an unreachable --server,
                                         # the labeling tools (scripted agent, loopback folo serve), the benchmark tools
 cargo test -p folo-cli --test mcp       # end to end: spawns `folo mcp` and speaks raw JSON-RPC
+cargo bench -p folo-mcp --bench tools   # latency of requests, embedded and through a server 10 ms away
 ```
 
 - The end-to-end tests live in `crates/folo-cli/tests/mcp/` because they run the `folo` binary: `harness.rs`
   (JSON-RPC client, schema checks), `protocol.rs` (each supported revision, size limits), `presets.rs` (cross-surface CLI/HTTP/MCP preset and `profile_model` parity), `real_store.rs` (the
   real store on the CPU), `bench.rs` (a published model's benchmark entry, followed to its score), `world.rs` (world tools, MPC lookahead rollout, and `folo://world/*` resources over stdio), `proxy.rs` (against `folo serve --mock`, with a token), `confine.rs` (`--read-only`
   and `--confine`). docs/MCP.md, Tests, lists what they cover.
-- Nothing needs a GPU; `real_store.rs` runs with `--device cpu`. No test is `#[ignore]`d. No benchmarks.
+- Nothing needs a GPU; `real_store.rs` runs with `--device cpu`. No test is `#[ignore]`d.
+- `benches/tools.rs` takes `[rounds] [round_trip_ms] [filter]` and prints one `name<TAB>median_us` line per case. To
+  compare two versions, keep the first binary (`--no-run` prints its path) and run the two in turns.
 
 ## Further reading
 

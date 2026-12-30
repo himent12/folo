@@ -27,6 +27,8 @@ pub const MAX_BODY: u64 = 256 * 1024 * 1024;
 const MAX_ERROR_BODY: u64 = 1024 * 1024;
 const MIN_SECRET_CHARS: usize = 8;
 const STREAM_CHUNK: usize = 64 * 1024;
+/// Most memory set aside for a body before its bytes arrive.
+const MAX_RESERVE: u64 = 64 * 1024 * 1024;
 
 /// The code of an [`Error`] that never reached the server (refused, timed out, TLS failure, a cut connection).
 pub const UNREACHABLE: &str = "server_unreachable";
@@ -306,20 +308,19 @@ impl Client {
         if let Some(ca) = ca {
             tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&ca.certs));
         }
-        // Never follow redirects: FOLO endpoints do not redirect, and following one could hit an unexpected host.
-        let builder = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .timeout_connect(Some(connect))
-            .timeout_global(Some(request))
-            .tls_config(tls.build());
-        Client {
-            base: base.trim_end_matches('/').to_string(),
-            token: None,
-            agent: builder.build().into(),
-            deadline: None,
-        }
+        let agent = agent_config(Some(connect), Some(request), tls.build()).build().into();
+        Client { base: base.trim_end_matches('/').to_string(), token: None, agent, deadline: None }
+    }
+
+    /// This client with a connection pool of its own, which keeps `idle` connections open between requests instead of
+    /// 3: for callers that send as many at the same time. The pool hands out the connection that was idle longest, so
+    /// large uploads one after another are faster through a small one, where each soon has a warm connection.
+    pub fn with_idle_connections(&self, idle: usize) -> Client {
+        let (now, timeouts) = (self.agent.config(), self.agent.config().timeouts());
+        let agent = agent_config(timeouts.connect, timeouts.global, now.tls_config().clone())
+            .max_idle_connections_per_host(idle)
+            .build();
+        Client { agent: agent.into(), ..self.clone() }
     }
 
     /// Sends `token` as `Authorization: Bearer` (an empty token sends none).
@@ -455,8 +456,10 @@ impl Client {
         &self,
         res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(HeaderMap, Vec<u8>)> {
-        let (headers, mut body) = self.check_response(res)?;
-        let bytes = body.with_config().limit(MAX_BODY).read_to_vec().map_err(|e| self.unreachable(e))?;
+        let (headers, body) = self.check_response(res)?;
+        let body = body.into_with_config().limit(MAX_BODY).reader();
+        let bytes =
+            read_body(&headers, body, u64::MAX).map_err(|e| self.unreachable(ureq::Error::from(e)))?;
         Ok((headers, bytes))
     }
 
@@ -534,10 +537,7 @@ impl Client {
             return Err(too_large());
         }
         let limit = max_bytes.min(MAX_BODY);
-        let mut bytes = Vec::new();
-        body.into_reader()
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
+        let bytes = read_body(&headers, body.into_reader(), limit.saturating_add(1))
             .map_err(|e| self.unreachable(e))?;
         if (bytes.len() as u64) > limit {
             return Err(too_large());
@@ -725,9 +725,34 @@ fn header_str(headers: &HeaderMap, name: http::header::HeaderName) -> Option<&st
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+fn agent_config(
+    connect: Option<Duration>,
+    request: Option<Duration>,
+    tls: ureq::tls::TlsConfig,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    // Never follow redirects: FOLO endpoints do not redirect, and following one could hit an unexpected host.
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .timeout_connect(connect)
+        .timeout_global(request)
+        .tls_config(tls)
+}
+
 fn is_content_encoded(headers: &HeaderMap) -> bool {
     header_str(headers, CONTENT_ENCODING)
         .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"))
+}
+
+/// Reads a body, but no more than `most` bytes of it, into a buffer of its declared length, so that a large one is not
+/// copied each time it outgrows its buffer. The length is only the server's word, so it reserves no more than `most`,
+/// and [`MAX_RESERVE`] at most.
+fn read_body(headers: &HeaderMap, body: impl Read, most: u64) -> std::io::Result<Vec<u8>> {
+    let declared = header_str(headers, CONTENT_LENGTH).and_then(parse_ascii_u64).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(declared.min(most).min(MAX_RESERVE) as usize);
+    body.take(most).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn read_error_body(body: ureq::Body) -> Vec<u8> {
