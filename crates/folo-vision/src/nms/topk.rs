@@ -1,7 +1,7 @@
 //! One-to-one (NMS-free) top-k post-processing (docs/MODEL.md §6.6).
 
 use crate::boxes::Xyxy;
-use crate::nms::{Candidate, Detection, NmsConfig, class_allowed};
+use crate::nms::{Candidate, Detection, NmsConfig, best_class, class_allowed};
 
 fn by_score<K: Ord>(a: &(f32, K), b: &(f32, K)) -> std::cmp::Ordering {
     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
@@ -43,11 +43,7 @@ pub fn topk_detections(
         .chunks_exact(num_classes)
         .enumerate()
         .filter_map(|(a, row)| {
-            let (bc, bs) = row
-                .iter()
-                .enumerate()
-                .skip(1)
-                .fold((0, row[0]), |(bc, bs), (c, &s)| if s > bs { (c, s) } else { (bc, bs) });
+            let (bc, bs) = best_class(row, min_conf)?;
             cfg.score_passes(bs, min_conf).then_some((bs, (a as u32, bc as u32)))
         })
         .collect();

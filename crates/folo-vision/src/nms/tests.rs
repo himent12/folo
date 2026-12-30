@@ -459,6 +459,197 @@ fn capped_nms_edge_cases_and_threshold_boundaries() {
 }
 
 #[test]
+fn iou_ties_overflow_and_every_threshold_sign_match_reference() {
+    // Integer boxes on a small grid put many IoUs exactly on 1/3 and 1/2. The last boxes have areas that overflow
+    // `f32`, where the union is infinite or NaN.
+    let mut s = 0x71E5_0001u64;
+    let mut boxes: Vec<_> = (0..190)
+        .map(|_| {
+            let mut v = || (lcg(&mut s) * 5.0).floor();
+            let (x, y) = (v(), v());
+            b(x, y, x + v(), y + v())
+        })
+        .collect();
+    boxes.extend([
+        b(-1e20, -1e20, 1e20, 1e20),
+        b(0., 0., 1e20, 1e20),
+        b(-3e38, -3e38, 3e38, 3e38),
+        b(1., 1., 3e38, 2.),
+    ]);
+    let scores: Vec<_> = (0..boxes.len()).map(|i| ((i * 31) % 17) as f32 * 0.05).collect();
+    let classes: Vec<_> = (0..boxes.len()).map(|i| (i % 3) as u32).collect();
+    for thr in [f32::NEG_INFINITY, -0.1, -0.0, 0.0, 1e-30, 1.0 / 3.0, 0.5, 1.0, f32::INFINITY, f32::NAN] {
+        for (cap, agnostic, own) in
+            [(20, false, false), (20, false, true), (20, true, true), (400, true, false)]
+        {
+            for diou in [false, true] {
+                assert_eq!(
+                    kernel::batched_nms_inner(&boxes, &scores, &classes, thr, cap, agnostic, own, diou),
+                    naive_batched_ref(&boxes, &scores, &classes, thr, cap, agnostic, own, diou),
+                    "thr={thr} cap={cap} ag={agnostic} own={own} diou={diou}"
+                );
+            }
+        }
+    }
+}
+
+/// Concentric boxes have DIoU = IoU, so a height a few units of roundoff around `thr` times the winner's lands on
+/// both sides of the threshold. That is where a too tight `f32` prefilter would drop a box the exact check removes.
+#[test]
+fn diou_prefilter_keeps_every_box_near_the_threshold() {
+    let mut removed = 0;
+    for thr in [0.0f32, 1e-20, 1e-7, 1e-6, 2e-6, 0.3, 0.5, 0.7, 0.95, 1.0] {
+        for size in [1e-22f32, 1e-16, 1e-3, 1.0, 37.3, 5e3, 1e10, 8e18, 1e19] {
+            for shift in [0.0f32, 3.7, 1021.3] {
+                let (cx, cy) = (shift * size, shift * size * 0.77);
+                let winner = b(cx - size, cy - size * 0.6, cx + size, cy + size * 0.6);
+                let mut boxes = vec![winner];
+                for step in -24i32..=24 {
+                    let h = size * 0.6 * thr * (1.0 + step as f32 * f32::EPSILON);
+                    boxes.push(b(winner.x1, cy - h, winner.x2, cy + h));
+                }
+                let n = boxes.len();
+                // One winner against all others: the reference is the exact DIoU itself.
+                let (kept, owner) = diou_nms_sorted_with_owner(&boxes, thr, 1);
+                assert_eq!(kept, [0]);
+                for i in 1..n {
+                    let hit = crate::boxes::iou(&winner, &boxes[i], crate::boxes::IouKind::Diou) > thr;
+                    assert_eq!(owner[i] == 0, hit, "thr={thr} size={size} shift={shift} box {i}");
+                    removed += usize::from(hit);
+                }
+            }
+        }
+    }
+    assert!(removed > 1000, "the cases must reach both sides of the threshold, removed {removed}");
+}
+
+#[test]
+fn candidate_extraction_matches_a_plain_scan() {
+    let mut s = 0xCA4D_1DA7u64;
+    let special =
+        [0.25, 0.25f32.next_down(), 0.25f32.next_up(), f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0];
+    let per_class = |v: &[(u32, f32)]| Some(v.iter().copied().collect());
+    for nc in [1usize, 2, 15, 16, 17, 33, 80] {
+        let (a, stride) = (300usize, nc + 4);
+        let data: Vec<f32> = (0..a * stride)
+            .map(|i| match (i / stride) % 3 {
+                // Quiet rows, rows with one or two scores at the threshold, and busy rows.
+                0 => lcg(&mut s) * 0.05,
+                1 if lcg(&mut s) * (nc as f32) < 1.5 => special[(lcg(&mut s) * 7.0) as usize],
+                1 => lcg(&mut s) * 0.05,
+                _ => lcg(&mut s) * 0.5,
+            })
+            .collect();
+        let base = NmsConfig { conf: 0.25, ..Default::default() };
+        for cfg in [
+            base.clone(),
+            NmsConfig { conf_inclusive: true, ..base.clone() },
+            NmsConfig { classes: Some(vec![0, 16, 40]), ..base.clone() },
+            NmsConfig { nms_kind: NmsKind::SoftLinear, ..base.clone() },
+            NmsConfig { per_class_conf: per_class(&[(0, 0.4), (1, 0.01), (16, 0.3)]), ..base.clone() },
+            NmsConfig { per_class_conf: per_class(&[(0, f32::NAN), (1, 0.3)]), ..base.clone() },
+            NmsConfig { conf: f32::NAN, ..base.clone() },
+            NmsConfig { conf: -1.0, ..base.clone() },
+        ] {
+            for multi_label in [false, true] {
+                let cfg = NmsConfig { multi_label, ..cfg.clone() };
+                let ok = |s: f32, c: usize| {
+                    (!cfg.nms_kind.is_soft() || s.is_finite()) && cand_allowed(&cfg, s, c as u32)
+                };
+                let mut want = Vec::new();
+                for i in 0..a {
+                    let row = &data[i * stride + 4..][..nc];
+                    if multi_label {
+                        want.extend((0..nc).filter(|&c| ok(row[c], c)).map(|c| (i, c, row[c].to_bits())));
+                        continue;
+                    }
+                    let mut best: Option<usize> = None;
+                    for c in (0..nc).filter(|&c| !cfg.nms_kind.is_soft() || row[c].is_finite()) {
+                        if best.is_none_or(|b| row[c] > row[b]) {
+                            best = Some(c);
+                        }
+                    }
+                    want.extend(best.filter(|&c| ok(row[c], c)).map(|c| (i, c, row[c].to_bits())));
+                }
+                let got: Vec<_> = extract_candidates(&data, a, nc, stride, 4, &cfg)
+                    .iter()
+                    .map(|c| (c.idx as usize, c.class as usize, c.score.to_bits()))
+                    .collect();
+                assert_eq!(got, want, "nc={nc} cfg={cfg:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn crowded_nms_settles_on_any_prefix_step() {
+    // Clusters of 40 identical boxes in score order: the winners are 40 ranks apart, so each cap needs another
+    // number of prefix extensions, up to the full list. The second half is noise below every cluster.
+    let n = 2000;
+    let mut s = 0xC10D_0040u64;
+    let boxes: Vec<_> = (0..n)
+        .map(|i| {
+            let x = if i < n / 2 { (i / 40) as f32 * 30. } else { (lcg(&mut s) * 30.0).floor() * 25. };
+            b(x, 0., x + 20., 20.)
+        })
+        .collect();
+    let scores: Vec<_> = (0..n).map(|i| if i < n / 2 { 1.0 - (i / 8) as f32 * 1e-3 } else { 0.2 }).collect();
+    let classes: Vec<_> = (0..n).map(|i| (i / 40 % 2) as u32).collect();
+    check_batched_parity(&boxes, &scores, &classes, &[1, 2, 3, 7, 20, 60, 400], "crowded");
+}
+
+#[test]
+fn candidate_cap_keeps_the_best_in_order() {
+    let mut s = 0xCA9_0001u64;
+    let odd = [f32::NAN, -f32::NAN, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, -0.5];
+    for n in [1usize, 5, 200] {
+        let cands: Vec<Cand> = (0..n as u32)
+            .map(|i| {
+                let v = (lcg(&mut s) * 14.0) as usize;
+                let score = odd.get(v).copied().unwrap_or((lcg(&mut s) * 6.0).floor() / 6.0);
+                Cand { score, idx: i / 3, class: i % 3 }
+            })
+            .collect();
+        let bits = |v: &[Cand]| v.iter().map(|c| (c.idx, c.class, c.score.to_bits())).collect::<Vec<_>>();
+        for max in [0, 1, 2, n / 2, n - 1, n, n + 1] {
+            let mut want = cands.clone();
+            want.sort_by(|a, b| kernel::nan_last(b.score).total_cmp(&kernel::nan_last(a.score)));
+            want.truncate(max);
+            want.sort_by_key(|c| (c.idx, c.class));
+            let mut got = cands.clone();
+            cap_candidates(&mut got, max, |&c| c);
+            assert_eq!(bits(&got), bits(&want), "n={n} max={max}");
+        }
+    }
+}
+
+#[test]
+fn shuffled_pairs_give_the_result_of_ordered_ones() {
+    // Equal scores everywhere, so the result depends on the order that the sort restores. The largest ids use every
+    // bit of the packed key.
+    let mut s = 0x5EED_9A17u64;
+    let boxes: Vec<_> =
+        (0..64).map(|i| b((i % 8) as f32 * 6., (i / 8) as f32 * 6., (i % 8) as f32 * 6. + 9., 60.)).collect();
+    for ids in [[0u32, 1, 40, 79], [3, 1024, 70_000, u32::MAX]] {
+        for (anchors, anchor_of) in [(200u32, 1u32), (900, 4_000_000)] {
+            let pairs: Vec<_> = (0..anchors)
+                .flat_map(|a| ids.map(|c| (a * anchor_of, c)))
+                .map(|(a, c)| (a, c, (lcg(&mut s) * 4.0).floor() * 0.25))
+                .collect();
+            let mut shuffled = pairs.clone();
+            for k in (1..shuffled.len()).rev() {
+                shuffled.swap(k, (lcg(&mut s) * (k + 1) as f32) as usize);
+            }
+            let bbox = |a: u32| boxes[(a / anchor_of) as usize % boxes.len()];
+            let cfg = NmsConfig { conf: 0.1, max_det: 50, ..NmsConfig::val() };
+            let want = nms_sorted_pairs(pairs, bbox, DflInputs::default(), &cfg);
+            assert!(want.len() > 20);
+            assert_eq!(non_max_suppression_pairs(shuffled, bbox, &cfg), want);
+        }
+    }
+}
+
+#[test]
 fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
     let n = 128;
     let mut boxes: Vec<_> =

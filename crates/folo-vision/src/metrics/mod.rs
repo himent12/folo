@@ -13,7 +13,12 @@ use crate::nms::Detection;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+mod accumulate;
 mod matching;
+#[cfg(test)]
+use accumulate::desc_f32_key;
+use accumulate::{ClassEval, class_eval, conf_grid};
+pub(crate) use accumulate::{accumulate_ap, sort_dets_by_class_score};
 #[cfg(test)]
 use matching::match_multiple;
 use matching::{ChunkAccum, DirectSink, EvalScratch, eval_one_image};
@@ -26,8 +31,11 @@ const NUM_CONF_POINTS: usize = 1001;
 const CONF_EXPORT_STEP: usize = 10;
 const COCO_MAX_AREA: f64 = 1e10;
 const PAR_EVAL_MIN_IMAGES: usize = 4;
-const PAR_EVAL_MIN_WORK: usize = 128;
-const PAR_EVAL_DIAG_MIN_WORK: usize = 32;
+/// Boxes of a batch from which matching it on the pool repays waking the pool. Diagnostics cost more per box.
+const PAR_EVAL_MIN_WORK: usize = 2048;
+pub(crate) const PAR_EVAL_DIAG_MIN_WORK: usize = 1024;
+/// Boxes per task of a parallel batch: fewer take less time than handing the task over.
+const PAR_EVAL_MIN_CHUNK_WORK: usize = 512;
 
 thread_local! {
     static EVAL_SCRATCH: RefCell<EvalScratch> = RefCell::new(EvalScratch::default());
@@ -220,8 +228,7 @@ impl Evaluator {
         let (nc, cfg, thresholds, base_index) =
             (self.num_classes, &self.cfg, &self.thresholds, self.num_images);
         let threads = rayon::current_num_threads().max(1);
-        let min_chunk_work = if cfg.record_diagnostics { 512 } else { 2048 };
-        let max_useful_chunks = (total_work / min_chunk_work).max(2);
+        let max_useful_chunks = (total_work / PAR_EVAL_MIN_CHUNK_WORK).max(2);
         let target_chunks =
             if images.len() <= threads * 4 { threads } else { threads * 2 }.min(max_useful_chunks);
         let chunk_size = images.len().div_ceil(target_chunks).max(1);
@@ -458,136 +465,10 @@ impl Evaluator {
     }
 }
 
-/// Order-reversing `u32` bijection for every non-NaN `f32`.
-#[inline]
-pub(crate) fn desc_f32_key(s: f32) -> u32 {
-    let b = s.to_bits();
-    !(b ^ (((b as i32) >> 31) as u32 | 0x8000_0000))
-}
-
-/// Pack non-NaN detections as `((class << 32) | desc_score_key, idx)` and sort into `out` (reusing capacity).
-pub(crate) fn sort_dets_by_class_score(dets: &[Detection], out: &mut Vec<(u64, u32)>) {
-    out.clear();
-    out.extend(
-        dets.iter()
-            .enumerate()
-            .filter(|(_, d)| !d.score.is_nan())
-            .map(|(i, d)| (((d.class as u64) << 32) | desc_f32_key(d.score) as u64, i as u32)),
-    );
-    out.sort_unstable();
-}
-
 #[inline]
 pub(crate) fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
     v.clear();
     v.resize(n, val);
-}
-
-#[inline]
-fn conf_grid(i: usize) -> f32 {
-    i as f32 / (NUM_CONF_POINTS - 1) as f32
-}
-
-/// Shared zero-allocation 10-threshold 101-point COCO AP & final recall accumulation over sorted `(tp_bits, ig_bits)`.
-pub(crate) fn accumulate_ap(
-    records: impl Iterator<Item = (u16, u16)>,
-    n_gt: u64,
-    recall_pts: &[f64; NUM_RECALL_POINTS],
-) -> ([f64; NUM_IOU_THRESHOLDS], [f64; NUM_IOU_THRESHOLDS], [f64; NUM_RECALL_POINTS]) {
-    let n = n_gt as f64;
-    let (mut tp, mut fp, mut cur_b) =
-        ([0u64; NUM_IOU_THRESHOLDS], [0u64; NUM_IOU_THRESHOLDS], [0usize; NUM_IOU_THRESHOLDS]);
-    let mut bucket_max = [[0.0f64; NUM_RECALL_POINTS]; NUM_IOU_THRESHOLDS];
-    for (tp_bits, ig_bits) in records {
-        if tp_bits == 0 && ig_bits == 0 {
-            for f in &mut fp {
-                *f += 1;
-            }
-            continue;
-        }
-        for t in 0..NUM_IOU_THRESHOLDS {
-            if (ig_bits >> t) & 1 == 0 {
-                if (tp_bits >> t) & 1 == 1 {
-                    tp[t] += 1;
-                    let tp_f = tp[t] as f64;
-                    let rc = tp_f / n;
-                    let mut b = cur_b[t];
-                    while b + 1 < NUM_RECALL_POINTS && rc >= recall_pts[b + 1] {
-                        b += 1;
-                    }
-                    cur_b[t] = b;
-                    let p = tp_f / (tp_f + fp[t] as f64 + f64::EPSILON);
-                    if p > bucket_max[t][b] {
-                        bucket_max[t][b] = p;
-                    }
-                } else {
-                    fp[t] += 1;
-                }
-            }
-        }
-    }
-    let (mut ap, mut recall) = ([0.0; NUM_IOU_THRESHOLDS], [0.0; NUM_IOU_THRESHOLDS]);
-    for t in 0..NUM_IOU_THRESHOLDS {
-        recall[t] = tp[t] as f64 / n;
-        let bm = &mut bucket_max[t];
-        let mut running = 0.0f64;
-        for v in bm.iter_mut().rev() {
-            if *v > running {
-                running = *v;
-            } else {
-                *v = running;
-            }
-        }
-        ap[t] = bm.iter().sum::<f64>() / NUM_RECALL_POINTS as f64;
-    }
-    (ap, recall, bucket_max[0])
-}
-
-struct ClassEval {
-    ap: [f64; NUM_IOU_THRESHOLDS],
-    pr: [f64; NUM_RECALL_POINTS],
-    p: Vec<f64>,
-    r: Vec<f64>,
-    f1: Vec<f64>,
-}
-
-impl ClassEval {
-    fn ap_mean(&self) -> f64 {
-        self.ap.iter().sum::<f64>() / NUM_IOU_THRESHOLDS as f64
-    }
-}
-
-fn class_eval(recs: &[DetRecord], n_gt: u64, recall_pts: &[f64; NUM_RECALL_POINTS]) -> ClassEval {
-    let (mut p, mut r, mut f1) =
-        (vec![0.0; NUM_CONF_POINTS], vec![0.0; NUM_CONF_POINTS], vec![0.0; NUM_CONF_POINTS]);
-    if recs.is_empty() {
-        return ClassEval { ap: [0.0; NUM_IOU_THRESHOLDS], pr: [0.0; NUM_RECALL_POINTS], p, r, f1 };
-    }
-    let mut sorted = recs.to_vec();
-    if sorted.len() > 1 {
-        sorted.sort_by(|a, b| b.score.total_cmp(&a.score));
-    }
-    let (ap, _, pr) = accumulate_ap(sorted.iter().map(|d| (d.tp, d.ig)), n_gt, recall_pts);
-
-    let (nd, n_gt_f) = (sorted.len(), n_gt as f64);
-    let (mut j, mut tp, mut n) = (0usize, 0u64, 0u64);
-    let (mut prec, mut rec, mut f1_v) = (0.0f64, 0.0f64, 0.0f64);
-    for i in (0..NUM_CONF_POINTS).rev() {
-        let c = conf_grid(i);
-        let j0 = j;
-        while j < nd && sorted[j].score >= c {
-            tp += (sorted[j].tp & 1) as u64;
-            n += u64::from(sorted[j].ig & 1 == 0);
-            j += 1;
-        }
-        if j != j0 {
-            prec = if n > 0 { tp as f64 / n as f64 } else { 0.0 };
-            rec = tp as f64 / n_gt_f;
-            f1_v = if prec + rec > 0.0 { 2.0 * prec * rec / (prec + rec) } else { 0.0 };
-        }
-        (p[i], r[i], f1[i]) = (prec, rec, f1_v);
-    }
-    ClassEval { ap, pr, p, r, f1 }
 }
 
 /// Metrics for one class that has at least one ground truth.
