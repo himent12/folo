@@ -13,7 +13,7 @@ pub(crate) fn guarded_is_dir(p: &Path) -> bool {
 }
 
 /// [`Path::is_file`] of a listed entry, which asks the file system only about links.
-pub(crate) fn entry_is_file(entry: &std::fs::DirEntry, path: &Path) -> bool {
+fn entry_is_file(entry: &std::fs::DirEntry, path: &Path) -> bool {
     match entry.file_type() {
         Ok(t) if !t.is_symlink() => t.is_file(),
         _ => path.is_file(),
@@ -55,7 +55,7 @@ pub(crate) fn sort_below(dir: &Path, paths: &mut [PathBuf]) {
 /// Compares component by component: a separator ends a name, so it sorts before every other byte.
 fn cmp_names(a: &[u8], b: &[u8]) -> Ordering {
     let rank = |c: u8| if std::path::is_separator(c as char) { 0 } else { c };
-    match a.iter().zip(b).position(|(x, y)| x != y) {
+    match a.iter().zip(b).position(|(&x, &y)| rank(x) != rank(y)) {
         Some(i) => rank(a[i]).cmp(&rank(b[i])),
         None => a.len().cmp(&b.len()),
     }
@@ -93,8 +93,10 @@ struct Named {
 }
 
 impl Names {
+    /// `None` when `dir` cannot be listed, or when it can but its files cannot be reached: then each one is asked for.
     fn list(dir: &Path) -> Option<Self> {
         let mut out = Names { complete: true, ..Default::default() };
+        let mut reached = false;
         for e in std::fs::read_dir(dir).ok()? {
             let Ok(e) = e else {
                 out.complete = false;
@@ -104,6 +106,12 @@ impl Names {
             // Some file systems fold non-ASCII letters to ASCII ones.
             out.complete &= exact.is_ascii();
             let regular_file = e.file_type().is_ok_and(|t| t.is_file());
+            if regular_file && !reached {
+                reached = e.path().is_file();
+                if !reached {
+                    return None;
+                }
+            }
             out.entries
                 .entry(exact.to_ascii_lowercase())
                 .and_modify(|n| n.regular_file = false)
@@ -171,7 +179,11 @@ mod tests {
     #[test]
     fn sort_below_matches_path_order() {
         let mut rng = Rng::new(3);
-        let parts = ["a", "A", "a-b", "a.b", "a b", "a!", "ab", "b", "é", "z_9", "0", "10", "9", "images"];
+        // `a/b` and `a\b` are the same path on Windows, where both separators may meet.
+        let parts = [
+            "a", "A", "a-b", "a.b", "a b", "a!", "ab", "b", "é", "z_9", "0", "10", "9", "a/b", "a\\b",
+            "images",
+        ];
         for dir in ["", ".", "ds", "ds/", "D:/x/images", "/x"] {
             let mut paths: Vec<PathBuf> = (0..300)
                 .map(|_| {
@@ -188,6 +200,26 @@ mod tests {
         let mut elsewhere = vec![PathBuf::from("b/a"), PathBuf::from("a-b"), PathBuf::from("a/b")];
         sort_below(Path::new("b"), &mut elsewhere);
         assert_eq!(elsewhere, ["a/b", "a-b", "b/a"].map(PathBuf::from));
+    }
+
+    /// Folders that may be listed but not entered: their files are there and cannot be read.
+    #[cfg(unix)]
+    #[test]
+    fn folders_that_cannot_be_entered_answer_like_the_file_system() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folo_test_support::TestDir::new("dataset-files-locked");
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let file = inner.join("image_1.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let mode = |m| std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o444);
+        // The superuser may enter it all the same.
+        let readable = file.is_file();
+        let folder = Folder { path: inner.clone(), names: Names::list(&inner).map(Arc::new) };
+        let (found, listed) = (folder.file(Path::new("image_1.jpg")), files_with_ext(&inner, &["jpg"]));
+        mode(0o755);
+        assert_eq!((found.is_some(), listed.len()), (readable, usize::from(readable)));
     }
 
     #[test]

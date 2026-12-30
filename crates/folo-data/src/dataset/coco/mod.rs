@@ -11,7 +11,7 @@ use crate::world::{bail_fmt, guard_io};
 use parse::{IdKey, ParsedBbox, ParsedImage, ParsedScore, Sections, whole_number_value};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// Ordinary words that contain `val` or `test` and name no split.
@@ -447,23 +447,35 @@ mod gt {
     }
 }
 
+/// Parses the file from memory, which is much faster, unless it is large next to the `free` memory, does not fit there
+/// or is broken. The text is dropped before this returns.
+fn parse_ground_truth(mut file: std::fs::File, free: impl Fn() -> u64) -> serde_json::Result<gt::File> {
+    const SMALL: u64 = 16 << 20;
+    let in_memory = |file: &mut std::fs::File| {
+        let len = file.metadata().ok().filter(std::fs::Metadata::is_file)?.len();
+        // An allocation seldom fails where the system promises more memory than it has, so ask first.
+        if len > SMALL && len > free() / 4 {
+            return None;
+        }
+        let bytes = crate::read::read_open(file).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        pieces::ground_truth(text).or_else(|| serde_json::from_str(text).ok())
+    };
+    if let Some(f) = in_memory(&mut file) {
+        return Ok(f);
+    }
+    // A pipe cannot go back, but was not read either.
+    let _ = file.rewind();
+    serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file))
+}
+
 /// Reads a COCO instances file strictly, keeping crowd regions and areas.
 pub fn read_coco_ground_truth(path: impl AsRef<Path>) -> Result<CocoGroundTruth> {
     let path = path.as_ref();
     guard_io(path)?;
-    let mut file = std::fs::File::open(path).map_err(|e| DataError::io(path, e))?;
-    let not_coco =
-        |e: String| DataError::Format(format!("{}: not a COCO instances file: {e}", path.display()));
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| not_coco(e.to_string()))?;
-    let f: gt::File = match std::str::from_utf8(&bytes).ok().and_then(pieces::ground_truth) {
-        Some(f) => f,
-        // Reading from a stream counts the columns in its messages a little differently.
-        None => serde_json::from_slice(&bytes)
-            .or_else(|_| serde_json::from_reader(&bytes[..]))
-            .map_err(|e| not_coco(e.to_string()))?,
-    };
-    drop(bytes);
+    let file = std::fs::File::open(path).map_err(|e| DataError::io(path, e))?;
+    let f = parse_ground_truth(file, crate::ram_cache::available_memory)
+        .map_err(|e| DataError::Format(format!("{}: not a COCO instances file: {e}", path.display())))?;
     let (mut index, mut images) =
         (HashMap::with_capacity(f.images.len()), Vec::with_capacity(f.images.len()));
     for im in f.images {
@@ -533,6 +545,39 @@ fn detect_coco(path: &Path) -> Result<super::Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ground_truth_is_the_same_from_memory_and_from_a_stream() {
+        let dir = folo_test_support::TestDir::new("coco-gt-memory");
+        let path = dir.join("gt.json");
+        let anns = |n: usize| {
+            let ann = |i| format!(r#"{{"image_id":{},"category_id":1,"bbox":[0,1,2,{i}]}}"#, i % 9);
+            (0..n).map(ann).collect::<Vec<_>>().join(",\n")
+        };
+        let large = anns(400_000);
+        for (text, len) in [
+            (format!(r#"{{"images":[],"annotations":[{large}]}}"#), Some(400_000)),
+            (format!(r#"{{"images":[],"annotations":[{}]}}"#, anns(3)), Some(3)),
+            (format!(r#"{{"images":[],"annotations":[{large}],}}"#), None),
+            (format!(r#"{{"images":[],"annotations":[{},{{}}]}}"#, anns(3)), None),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let want = serde_json::from_reader::<_, gt::File>(text.as_bytes());
+            for free in [0, u64::MAX] {
+                let got = parse_ground_truth(std::fs::File::open(&path).unwrap(), || free);
+                match (got, &want) {
+                    (Ok(got), Ok(want)) => {
+                        let boxes = |f: &gt::File| {
+                            f.annotations.iter().map(|a| (a.image_id, a.bbox)).collect::<Vec<_>>()
+                        };
+                        assert!(boxes(&got) == boxes(want) && Some(got.annotations.len()) == len);
+                    }
+                    (Err(got), Err(want)) => assert!(len.is_none() && got.to_string() == want.to_string()),
+                    _ => panic!("{len:?} with {free} bytes free"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn streaming_parse_matches_value_parse_and_id_keys() {

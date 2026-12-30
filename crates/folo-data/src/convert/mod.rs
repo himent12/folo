@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{BufReader, BufWriter, ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -28,11 +28,21 @@ const TEXT_WRITERS: usize = if cfg!(windows) { 4 } else { usize::MAX };
 const COPY_BUFFER: usize = 256 << 10;
 
 /// `write(0)` to `write(n - 1)`, which create small files, on up to [`TEXT_WRITERS`] threads. The error, if any, is the
-/// first one in order.
+/// first one in order; files after one that failed are skipped.
 fn write_texts<T: Send>(n: usize, write: impl Fn(usize) -> Result<T> + Send + Sync) -> Result<Vec<T>> {
     let min_len = (n / TEXT_WRITERS).max(1);
+    // Files before the first failure so far still get their turn, because an earlier one may fail too.
+    let failed = AtomicUsize::new(usize::MAX);
+    let write = |i| {
+        (i < failed.load(Ordering::Relaxed)).then(|| {
+            write(i).inspect_err(|_| {
+                failed.fetch_min(i, Ordering::Relaxed);
+            })
+        })
+    };
     let written: Vec<_> = (0..n).into_par_iter().with_min_len(min_len).map(write).collect();
-    written.into_iter().collect()
+    // Whatever was skipped comes after an error.
+    written.into_iter().flatten().collect()
 }
 
 crate::data_structs! {
@@ -407,7 +417,7 @@ pub(super) fn reserve_and_materialize_images(
             let xml_name = format!("{stem}.xml");
             validate_single_component(&xml_name)?;
             let dest = dir.join(xml_name);
-            if !create_with(&dest, || text(i, file_name))? {
+            if !create_with(&dest, |file| file.write_all(text(i, file_name).as_bytes()))? {
                 return Ok(None);
             }
             xml_dest = Some(dest);
@@ -477,10 +487,16 @@ enum Reserved {
     Nothing,
 }
 
-/// Creates `path` with `text`, unless it exists.
-fn create_with(path: &Path, text: impl FnOnce() -> String) -> Result<bool> {
+/// Creates `path` and fills it with `write`, unless it exists. Nothing is left of a file that could not be filled.
+fn create_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<bool> {
     match open_exclusive(path) {
-        Ok(mut file) => file.write_all(text().as_bytes()).map(|()| true).map_err(|e| DataError::io(path, e)),
+        Ok(mut file) => match write(&mut file) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                discard(file, path);
+                Err(DataError::io(path, e))
+            }
+        },
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(DataError::io(path, err)),
     }
@@ -500,7 +516,7 @@ fn reserve_image(link_src: Option<&Path>, dest: &Path) -> Result<LinkAttempt> {
             Err(err) if should_fallback_from_link(&err) => reserve_image(None, dest),
             Err(err) => Err(DataError::io(src, err)),
         },
-        None => Ok(if create_with(dest, String::new)? {
+        None => Ok(if create_with(dest, |_| Ok(()))? {
             LinkAttempt::CopyReserved
         } else {
             LinkAttempt::AlreadyExists
@@ -610,5 +626,33 @@ mod tests {
         let got: Vec<String> =
             unique_names(paths.into_iter()).into_iter().map(|(s, e)| format!("{s}{e}")).collect();
         assert_eq!(got, vec!["a.jpg", "a_1.png", "A_2.jpg", "a_1_1.jpg"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_filled_is_removed() {
+        let dir = folo_test_support::TestDir::new("convert-create");
+        let path = dir.join("a.xml");
+        let full = |file: &mut std::fs::File| {
+            file.write_all(b"<annotation>")?;
+            Err(ErrorKind::StorageFull.into())
+        };
+        assert!(create_with(&path, full).unwrap_err().to_string().contains("a.xml"));
+        assert!(!path.exists());
+        assert!(create_with(&path, |file| file.write_all(b"whole")).unwrap());
+        // A file that was there before is neither changed nor removed.
+        assert!(!create_with(&path, full).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"whole");
+    }
+
+    #[test]
+    fn text_writers_stop_after_the_first_error_in_order() {
+        let (n, tried) = (100_000, AtomicUsize::new(0));
+        let got = write_texts(n, |i| {
+            tried.fetch_add(1, Ordering::Relaxed);
+            if i == 40 || i % 1000 == 999 { Err(DataError::Config(format!("text {i}"))) } else { Ok(i) }
+        });
+        assert_eq!(got.unwrap_err().to_string(), DataError::Config("text 40".into()).to_string());
+        assert!(tried.into_inner() < n);
+        assert!(write_texts(n, Ok).unwrap().into_iter().eq(0..n));
     }
 }

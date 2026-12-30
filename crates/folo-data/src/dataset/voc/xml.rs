@@ -57,32 +57,36 @@ pub(crate) fn escape_text(text: &str) -> String {
     out
 }
 
-fn decode_char_ref(num: &str, digits: &str, radix: u32, kind: &str, line: usize) -> Result<char, String> {
+fn decode_char_ref(
+    num: &str,
+    digits: &str,
+    radix: u32,
+    kind: &str,
+    line: impl Fn() -> usize,
+) -> Result<char, String> {
     let valid_digit = |b: u8| if radix == 16 { b.is_ascii_hexdigit() } else { b.is_ascii_digit() };
+    let invalid = || format!("line {}: invalid {kind} character reference '&{num};'", line());
     if digits.is_empty() || !digits.bytes().all(valid_digit) {
-        return Err(format!("line {line}: invalid {kind} character reference '&{num};'"));
+        return Err(invalid());
     }
-    let code = u32::from_str_radix(digits, radix)
-        .map_err(|_| format!("line {line}: invalid {kind} character reference '&{num};'"))?;
-    valid_xml_char(code).ok_or_else(|| format!("line {line}: invalid XML code point '&{num};'"))
+    let code = u32::from_str_radix(digits, radix).map_err(|_| invalid())?;
+    valid_xml_char(code).ok_or_else(|| format!("line {}: invalid XML code point '&{num};'", line()))
 }
 
 /// Decodes XML character entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#...;`, `&#x...;`).
-/// `line` gives the line that `raw` starts on, for messages.
-pub(crate) fn decode_entities(raw: &str, line: impl FnOnce() -> usize) -> Result<Cow<'_, str>, String> {
+/// `line_at` gives the line of a position in `raw`. Only messages need it.
+pub(crate) fn decode_entities(raw: &str, line_at: impl Fn(usize) -> usize) -> Result<Cow<'_, str>, String> {
     if !raw.contains('&') {
         return Ok(Cow::Borrowed(raw));
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
-    let mut cur_line = line();
     while let Some(amp) = rest.find('&') {
-        let prefix = &rest[..amp];
-        cur_line += prefix.bytes().filter(|&b| b == b'\n').count();
-        out.push_str(prefix);
+        let line = || line_at(raw.len() - rest.len() + amp);
+        out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
         let Some(semi) = after.find(';') else {
-            return Err(format!("line {cur_line}: unterminated XML entity starting with '&'"));
+            return Err(format!("line {}: unterminated XML entity starting with '&'", line()));
         };
         let entity = &after[..semi];
         let ch = match entity {
@@ -92,12 +96,10 @@ pub(crate) fn decode_entities(raw: &str, line: impl FnOnce() -> usize) -> Result
             "quot" => '"',
             "apos" => '\'',
             num if let Some(hex) = num.strip_prefix("#x").or_else(|| num.strip_prefix("#X")) => {
-                decode_char_ref(num, hex, 16, "hex", cur_line)?
+                decode_char_ref(num, hex, 16, "hex", line)?
             }
-            num if let Some(dec) = num.strip_prefix('#') => {
-                decode_char_ref(num, dec, 10, "numeric", cur_line)?
-            }
-            other => return Err(format!("line {cur_line}: unknown XML entity '&{other};'")),
+            num if let Some(dec) = num.strip_prefix('#') => decode_char_ref(num, dec, 10, "numeric", line)?,
+            other => return Err(format!("line {}: unknown XML entity '&{other};'", line())),
         };
         out.push(ch);
         rest = &after[semi + 1..];
@@ -268,7 +270,7 @@ impl<'a> Parser<'a> {
                         let line = self.line_at(val_start);
                         return Err(format!("line {line}: unescaped '<' inside attribute value"));
                     }
-                    let _ = decode_entities(raw_val, || self.line_at(val_start))?;
+                    let _ = decode_entities(raw_val, |at| self.line_at(val_start + 1 + at))?;
                 }
             }
         }
@@ -324,7 +326,7 @@ impl<'a> Parser<'a> {
                     let line = self.line_at(start);
                     return Err(format!("line {line}: ']]>' is not allowed in element text"));
                 }
-                push_text(&mut text, decode_entities(raw, || self.line_at(start))?);
+                push_text(&mut text, decode_entities(raw, |at| self.line_at(start + at))?);
             }
         }
     }
@@ -365,12 +367,14 @@ mod tests {
             (Some("a < b & c"), Some("110"))
         );
 
-        assert_eq!(decode_entities("&lt;&gt;&amp;&quot;&apos;&#65;&#x42;", || 1).unwrap(), "<>&\"'AB");
+        // Counting lines takes a pass over the document, so only errors may ask for them.
+        let no_line = |_| unreachable!();
+        assert_eq!(decode_entities("&lt;&gt;&amp;&quot;&apos;&#65;&#x42;", no_line).unwrap(), "<>&\"'AB");
         assert_eq!(escape_text("a < b & \"c\" 'd' > e"), "a &lt; b &amp; &quot;c&quot; &apos;d&apos; &gt; e");
-        assert!(decode_entities("&unknown;", || 3).unwrap_err().contains("line 3"));
-        assert!(decode_entities("&amp", || 2).unwrap_err().contains("line 2"));
+        assert!(decode_entities("&unknown;", |_| 3).unwrap_err().contains("line 3"));
+        assert!(decode_entities("&amp", |_| 2).unwrap_err().contains("line 2"));
         for bad in ["&#0;", "&#+65;", "&#x+41;"] {
-            assert!(decode_entities(bad, || 1).is_err(), "{bad}");
+            assert!(decode_entities(bad, |_| 1).is_err(), "{bad}");
         }
         for (doc, needle) in [
             ("", "empty"),
@@ -379,6 +383,12 @@ mod tests {
             ("<annotation><size>", "unclosed"),
             ("<annotation><!-- unclosed", "unclosed XML comment"),
             ("<annotation/> trailing", "trailing"),
+            (
+                "<annotation>\n<name>a &amp;\n\n&bad;</name></annotation>",
+                "line 4: unknown XML entity '&bad;'",
+            ),
+            ("<annotation\n a='1\n&#xZ;'/>", "line 3: invalid hex character reference '&#xZ;'"),
+            ("<annotation a='&amp;\n&'>;</annotation>", "line 2: unterminated XML entity"),
         ] {
             assert!(parse_document(doc).unwrap_err().contains(needle), "{doc}");
         }

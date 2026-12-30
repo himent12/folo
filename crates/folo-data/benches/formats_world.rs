@@ -3,9 +3,10 @@
 //! `cargo bench -p folo-data --bench formats_world [-- --only TEXT --images 20000 --rounds 5 --coco PATH]`
 //!
 //! Each case prints one `case <TAB> milliseconds <TAB> unit` line: the fastest of `--rounds` runs. `--only TEXT` runs
-//! the cases whose name contains `TEXT`. `--work DIR` keeps the generated datasets in `DIR` and reuses them, which a
-//! comparison of two commits needs: build this bench at each, copy both executables aside and alternate them over one
-//! work folder. `--coco PATH` also opens a real COCO dataset (labels and image headers).
+//! the cases whose name contains `TEXT`. `--work DIR` keeps the generated datasets in `DIR`, in a folder per number of
+//! images, and reuses them, which a comparison of two commits needs: build this bench at each, copy both executables
+//! aside and alternate them over one work folder. `--coco PATH` also opens a real COCO dataset (labels and image
+//! headers).
 
 use folo_data::convert::convert;
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
@@ -27,6 +28,34 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The cases that need the generated datasets.
+const DATASET_CASES: [&str; 10] = [
+    "open yolo",
+    "open yolo labels only",
+    "open yolo scan cache",
+    "open coco json",
+    "coco ground truth",
+    "open voc",
+    "convert coco reference",
+    "convert voc no images",
+    "convert coco copy",
+    "convert yolo copy",
+];
+/// The cases that need the generated shards.
+const FEP_CASES: [&str; 11] = [
+    "fep write raw",
+    "fep open",
+    "fep verify digest",
+    "fep random frames",
+    "fep transitions",
+    "fep synth raw",
+    "fep synth png",
+    "fep decode png",
+    "fep repack png to raw",
+    "fep repack png to jpeg",
+    "fep check png",
+];
 
 struct Args {
     only: Option<String>,
@@ -55,6 +84,10 @@ impl Args {
         self.only.as_deref().is_none_or(|o| name.contains(o))
     }
 
+    fn wants_any(&self, names: &[&str]) -> bool {
+        names.iter().any(|n| self.wants(n))
+    }
+
     /// Prints the fastest of `rounds` runs of `f`; `setup` runs before each, untimed.
     fn case<S>(&self, name: &str, unit: &str, mut setup: impl FnMut() -> S, mut f: impl FnMut(S)) {
         if !self.wants(name) {
@@ -73,7 +106,7 @@ impl Args {
 
 /// `images` JPEGs with YOLO labels, COCO JSON (with segmentation polygons, as in COCO) and VOC XML for the same boxes.
 fn write_datasets(root: &Path, images: usize) {
-    let marker = root.join(format!("ready-{images}"));
+    let marker = root.join("ready");
     if marker.is_file() {
         return;
     }
@@ -186,9 +219,10 @@ fn write_datasets(root: &Path, images: usize) {
 }
 
 fn bench_datasets(a: &Args, root: &Path) {
-    if !["open", "coco", "voc", "convert"].iter().any(|k| a.only.as_deref().is_none_or(|o| o.contains(k))) {
+    if !a.wants_any(&DATASET_CASES) {
         return;
     }
+    let root = &root.join(format!("{}-images", a.images));
     write_datasets(root, a.images);
     let (yaml, json, voc) =
         (root.join("ds/data.yaml"), root.join("ds/annotations/instances_train.json"), root.join("voc"));
@@ -224,7 +258,7 @@ fn bench_datasets(a: &Args, root: &Path) {
             black_box(open_with(&voc, &opts(true)).unwrap());
         },
     );
-    if a.wants("convert") {
+    if a.wants_any(&DATASET_CASES[6..]) {
         let ds = folo_data::open_splits(&yaml, &opts(true), &[Split::Train]).unwrap();
         let small = open_with(root.join("ds/small.yaml"), &opts(true)).unwrap();
         let out = || TestDir::new("formats-world-convert");
@@ -305,7 +339,7 @@ impl Episode {
 }
 
 fn bench_fep(a: &Args) {
-    if !a.only.as_deref().is_none_or(|o| o.contains("fep") || "fep".contains(o)) {
+    if !a.wants_any(&FEP_CASES) {
         return;
     }
     let dir = TestDir::new("formats-world-fep");

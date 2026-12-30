@@ -390,75 +390,6 @@ pub(crate) fn scratch_u32(len: usize) -> ScratchU32 {
     ScratchU32::new(len)
 }
 
-/// A large file is read in pieces of this many bytes when it is read by several threads.
-const PIECE: usize = 4 << 20;
-
-/// [`std::fs::read`]. A large file that comes from the file cache (or from a drive about as fast) is read by several
-/// threads, because then copying is what takes the time.
-pub(crate) fn read_whole(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek};
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata().map_or(0, |m| m.len());
-    if len >= 4 * PIECE as u64 {
-        if let Some(bytes) = read_in_pieces(path, &mut file, len) {
-            return Ok(bytes);
-        }
-        file.rewind()?;
-    }
-    let mut out = Vec::new();
-    out.try_reserve_exact(len as usize)?;
-    file.read_to_end(&mut out)?;
-    Ok(out)
-}
-
-/// `None` when the file is slow to read or changing, or when a read fails: reading it in order then settles it.
-fn read_in_pieces(path: &std::path::Path, file: &mut std::fs::File, len: u64) -> Option<Vec<u8>> {
-    use rayon::prelude::*;
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
-    use std::mem::MaybeUninit;
-    /// A disk that takes longer for the first piece would only have to seek between several readers.
-    const FAST: std::time::Duration = std::time::Duration::from_millis(4);
-
-    fn fill(file: &mut File, at: usize, piece: &mut [MaybeUninit<u8>]) -> std::io::Result<()> {
-        file.seek(SeekFrom::Start(at as u64))?;
-        piece.chunks_mut(256 << 10).try_for_each(|part| {
-            part.fill(MaybeUninit::new(0));
-            // SAFETY: every byte of `part` was just set, and `u8` has the layout of `MaybeUninit<u8>`.
-            file.read_exact(unsafe { &mut *(part as *mut [MaybeUninit<u8>] as *mut [u8]) })
-        })
-    }
-
-    if cfg!(target_arch = "wasm32") || crate::par::is_serial() || rayon::current_num_threads() < 2 {
-        return None;
-    }
-    let len = usize::try_from(len).ok()?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).ok()?;
-    let (first, rest) = out.spare_capacity_mut()[..len].split_at_mut_checked(PIECE)?;
-    let start = std::time::Instant::now();
-    fill(file, 0, first).ok()?;
-    if start.elapsed() > FAST {
-        return None;
-    }
-    rest.par_chunks_mut(PIECE)
-        .enumerate()
-        .try_for_each_init(
-            || File::open(path),
-            |f, (i, piece)| {
-                fill(f.as_mut().map_err(|e| e.kind())?, (i + 1) * PIECE, piece).map_err(|e| e.kind())
-            },
-        )
-        .ok()?;
-    file.seek(SeekFrom::Start(len as u64)).ok()?;
-    if file.read(&mut [0]).ok()? != 0 {
-        return None;
-    }
-    // SAFETY: `first` and all of `rest`, so `len` bytes, were set.
-    unsafe { out.set_len(len) };
-    Some(out)
-}
-
 /// Reads `path` into a reusable per-thread buffer, avoiding a fresh heap allocation per image file on worker threads.
 /// Give it back with [`recycle_file`].
 pub(crate) fn read_file(path: &std::path::Path) -> crate::error::Result<Vec<u8>> {
@@ -513,21 +444,6 @@ pub(crate) static TEST_POOL_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn read_whole_reads_large_files_exactly() {
-        let dir = folo_test_support::TestDir::new("read-whole");
-        for len in [0usize, 1000, (16 << 20) - 1, (17 << 20) + 12_345] {
-            let (path, want) = (dir.join("f"), (0..len).map(|i| (i * 7 + i / 251) as u8).collect::<Vec<_>>());
-            std::fs::write(&path, &want).unwrap();
-            assert!(read_whole(&path).unwrap() == want, "{len}");
-            let pieces = || read_in_pieces(&path, &mut std::fs::File::open(&path).unwrap(), len as u64);
-            assert!(pieces().is_none_or(|got| len >= PIECE && got == want), "{len}");
-            assert!(crate::par::serial(pieces).is_none());
-        }
-        assert_eq!(read_whole(&dir.join("absent")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(read_whole(dir.path()).is_err(), std::fs::read(dir.path()).is_err());
-    }
 
     #[test]
     fn classes_pooled_scratch_and_file_buf_reuse() {

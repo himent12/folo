@@ -79,9 +79,7 @@ impl DataError {
 
 /// Guards `path` and reads its contents as raw bytes.
 pub(crate) fn read_guarded(path: &std::path::Path) -> Result<Vec<u8>> {
-    crate::guard::check(path)
-        .and_then(|()| crate::buffers::read_whole(path))
-        .map_err(|e| DataError::io(path, e))
+    crate::guard::check(path).and_then(|()| crate::read::read_whole(path)).map_err(|e| DataError::io(path, e))
 }
 
 /// Guards `path` and reads its contents as UTF-8 text.

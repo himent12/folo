@@ -423,9 +423,7 @@ impl<'a> CheckCtx<'a> {
         };
         let frames_hash = |ep: usize| {
             let Ok(block) = shard.episode(ep) else { return FNV_OFFSET_BASIS };
-            let frames: Vec<&[u8]> =
-                (0..block.num_frames).filter_map(|i| block.frame_bytes(i).ok()).collect();
-            fnv1a_parts(FNV_OFFSET_BASIS, &frames)
+            fnv1a_parts(FNV_OFFSET_BASIS, (0..block.num_frames).filter_map(|i| block.frame_bytes(i).ok()))
         };
         let (verified, hashes) = rayon::join(
             || if self.opts.verify_digests { shard.verify_digest() } else { Ok(()) },

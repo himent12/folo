@@ -2,7 +2,7 @@
 
 use crate::error::{DataError, Result, read_guarded};
 use crate::image::{Image, ImageFormat, decode, encode};
-use crate::world::digest::{FNV_OFFSET_BASIS, fnv1a_parts, write_hashed};
+use crate::world::digest::{FNV_OFFSET_BASIS, fnv1a_parts, fnv1a_update, write_hashed};
 use crate::world::manifest::FrameCodec;
 use crate::world::types::DoneFlag;
 use crate::world::{bail_cfg, bail_fmt, checked_rgb_bytes};
@@ -259,7 +259,8 @@ pub(crate) fn encode_owned_frame(img: Image, codec: FrameCodec, jpeg_quality: u8
     }
 }
 
-/// `(0..n).map(f)`, in parallel. The error, if any, is the first one in order.
+/// `(0..n).map(f)`, a few in parallel at a time: frames are large, so few should follow one that fails. The error, if
+/// any, is the first one in order.
 pub(crate) fn try_map_frames<T: Send>(
     n: usize,
     f: impl Fn(usize) -> Result<T> + Send + Sync,
@@ -267,7 +268,15 @@ pub(crate) fn try_map_frames<T: Send>(
     if crate::par::is_serial() {
         return (0..n).map(f).collect();
     }
-    (0..n).into_par_iter().map(f).collect::<Vec<_>>().into_iter().collect()
+    let ahead = 2 * rayon::current_num_threads();
+    let mut out = Vec::with_capacity(n);
+    for from in (0..n).step_by(ahead) {
+        let batch: Vec<_> = (from..n.min(from + ahead)).into_par_iter().map(&f).collect();
+        for frame in batch {
+            out.push(frame?);
+        }
+    }
+    Ok(out)
 }
 
 // Check shard dimensions without allocating an Image for callers that can borrow the payload.
@@ -490,7 +499,7 @@ impl<W: Write + Seek> FepWriter<W> {
         for entry in &self.index {
             let bytes = entry.to_bytes();
             self.out.write_all(&bytes).map_err(|e| DataError::io("fep index", e))?;
-            self.payload_hash = fnv1a_parts(self.payload_hash, &[&bytes]);
+            self.payload_hash = fnv1a_update(self.payload_hash, &bytes);
         }
         self.header.episode_count = to_u32(self.index.len(), "too many episodes in shard")?;
         self.header.index_offset = index_offset;
@@ -707,7 +716,7 @@ impl FepShard {
 
     /// Verifies the 64-bit FNV-1a digest stored in the header against `[64..EOF]` (payload + trailing index).
     pub fn verify_digest(&self) -> Result<()> {
-        let got = fnv1a_parts(FNV_OFFSET_BASIS, &[&self.bytes[FEP_HEADER_SIZE..]]);
+        let got = fnv1a_parts(FNV_OFFSET_BASIS, std::iter::once(&self.bytes[FEP_HEADER_SIZE..]));
         if got != self.header.payload_hash {
             bail_fmt!(
                 "corrupt .fep shard: payload FNV-1a digest mismatch (expected 0x{:016x}, got 0x{got:016x})",
@@ -948,5 +957,23 @@ impl<'a> ShardRoller<'a> {
             w.finish()?;
         }
         Ok(self.paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn few_frames_are_made_after_one_that_fails() {
+        let made = AtomicUsize::new(0);
+        let got = try_map_frames(10_000, |i| {
+            made.fetch_add(1, Ordering::Relaxed);
+            if i % 5 == 2 { Err(ferr(format!("frame {i}"))) } else { Ok(i) }
+        });
+        assert!(got.unwrap_err().to_string().ends_with("frame 2"));
+        assert!(made.into_inner() <= 2 * rayon::current_num_threads());
+        assert!(try_map_frames(1000, Ok).unwrap().into_iter().eq(0..1000));
     }
 }

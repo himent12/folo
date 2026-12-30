@@ -1,6 +1,6 @@
 //! Pascal VOC layout detection, `ImageSets/Main` split scanning, and guarded image path resolution.
 
-use super::super::files::{Folder, Folders, entry_is_file};
+use super::super::files::{Folder, Folders};
 use super::super::labels::strip_bom;
 use super::super::{
     IssueKind, LoadReport, Split, files_with_ext, guarded_is_dir, guarded_is_file, is_annotations_dir,
@@ -33,10 +33,8 @@ fn find_annotations_dir(dir: &Path) -> Option<PathBuf> {
 
 fn has_xml_files(dir: &Path) -> bool {
     let Ok(rd) = crate::guard::check(dir).and_then(|_| std::fs::read_dir(dir)) else { return false };
-    rd.filter_map(|e| e.ok()).any(|e| {
-        let p = e.path();
-        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) && entry_is_file(&e, &p)
-    })
+    rd.filter_map(|e| e.ok().map(|e| e.path()))
+        .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) && p.is_file())
 }
 
 fn has_voc_xml_files(dir: &Path) -> bool {
@@ -244,7 +242,11 @@ pub(crate) struct ImageFinder<'a> {
     xml_dirs: Mutex<HashMap<PathBuf, FoldersByText>>,
 }
 
-type FoldersByText = HashMap<Option<String>, Arc<Vec<Folder>>>;
+#[derive(Default)]
+struct FoldersByText {
+    without: Option<Arc<Vec<Folder>>>,
+    with: HashMap<String, Arc<Vec<Folder>>>,
+}
 
 impl<'a> ImageFinder<'a> {
     /// A finder for about `images` images.
@@ -269,10 +271,8 @@ impl<'a> ImageFinder<'a> {
     fn dirs_for_xml(&self, xml_path: &Path, folder: Option<&str>) -> Arc<Vec<Folder>> {
         let xml_dir = crate::paths::parent_dir(xml_path);
         let known = |m: &HashMap<PathBuf, FoldersByText>| {
-            m.get(xml_dir).and_then(|by_text| {
-                // `HashMap<Option<String>, _>` cannot be asked with an `Option<&str>`; one folder has few texts.
-                by_text.iter().find(|(text, _)| text.as_deref() == folder).map(|(_, dirs)| dirs.clone())
-            })
+            let known = m.get(xml_dir)?;
+            folder.map_or(known.without.as_ref(), |text| known.with.get(text)).cloned()
         };
         if let Some(dirs) = known(&self.xml_dirs.lock().unwrap_or_else(|p| p.into_inner())) {
             return dirs;
@@ -289,7 +289,11 @@ impl<'a> ImageFinder<'a> {
         }
         let dirs = Arc::new(dirs);
         let mut all = self.xml_dirs.lock().unwrap_or_else(|p| p.into_inner());
-        all.entry(xml_dir.to_path_buf()).or_default().insert(folder.map(String::from), dirs.clone());
+        let known = all.entry(xml_dir.to_path_buf()).or_default();
+        match folder {
+            Some(text) => drop(known.with.insert(text.to_string(), dirs.clone())),
+            None => known.without = Some(dirs.clone()),
+        }
         dirs
     }
 }

@@ -449,7 +449,7 @@ pub(crate) fn floor_i32(x: f32) -> i32 {
     t - i32::from((t as f32 > x) & (x.abs() < WHOLE_F32))
 }
 
-/// `x.rem_euclid(1.0)` for finite `x` (never `-0.0`), without the library call.
+/// `x.rem_euclid(1.0)` for finite `x`, without the library call. A zero may have the other sign.
 #[inline(always)]
 pub(crate) fn fract_euclid(x: f32) -> f32 {
     let small = if x.abs() < WHOLE_F32 { x } else { 0.0 };

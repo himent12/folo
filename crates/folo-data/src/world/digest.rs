@@ -20,6 +20,9 @@ const UNIT: usize = 4096;
 const LANES: usize = 8;
 /// Less than this is hashed byte by byte.
 const MIN_BYTES: usize = 1 << 20;
+/// Units hashed at a time (64 MB of whole ones). Parts may overlap, as the frames of a damaged shard can, so there is
+/// no other limit on how many units they have and on the memory those need.
+const BATCH: usize = 16 << 10;
 
 #[inline]
 pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -30,37 +33,43 @@ pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 /// [`fnv1a_update`] with all of `parts` in order.
-pub(crate) fn fnv1a_parts(hash: u64, parts: &[&[u8]]) -> u64 {
-    if worth_splitting(parts) {
-        in_units(hash, parts)
-    } else {
-        parts.iter().fold(hash, |h, p| fnv1a_update(h, p))
-    }
+pub(crate) fn fnv1a_parts<'a>(hash: u64, parts: impl Iterator<Item = &'a [u8]> + Clone) -> u64 {
+    if worth_splitting(parts.clone()) { in_units(hash, parts) } else { parts.fold(hash, fnv1a_update) }
 }
 
 /// Writes `parts` to `out` and returns [`fnv1a_parts`]. Large data is hashed while it is written.
 pub(crate) fn write_hashed(out: &mut impl Write, hash: u64, parts: &[&[u8]]) -> std::io::Result<u64> {
     let mut write = || parts.iter().try_for_each(|p| out.write_all(p));
-    if !worth_splitting(parts) {
+    if !worth_splitting(parts.iter().copied()) {
         write()?;
-        return Ok(fnv1a_parts(hash, parts));
+        return Ok(parts.iter().fold(hash, |h, p| fnv1a_update(h, p)));
     }
     let mut digest = hash;
     rayon::in_place_scope(|s| {
-        s.spawn(|_| digest = in_units(hash, parts));
+        s.spawn(|_| digest = in_units(hash, parts.iter().copied()));
         write()
     })?;
     Ok(digest)
 }
 
-fn worth_splitting(parts: &[&[u8]]) -> bool {
-    parts.iter().map(|p| p.len()).sum::<usize>() >= MIN_BYTES
-        && !crate::par::is_serial()
+fn worth_splitting<'a>(parts: impl Iterator<Item = &'a [u8]>) -> bool {
+    !crate::par::is_serial()
         && rayon::current_num_threads() > 2
+        && parts.fold(0usize, |sum, p| sum.saturating_add(p.len())) >= MIN_BYTES
 }
 
-fn in_units(mut hash: u64, parts: &[&[u8]]) -> u64 {
-    let units = Units::new(parts);
+fn in_units<'a>(mut hash: u64, parts: impl Iterator<Item = &'a [u8]>) -> u64 {
+    let mut units = parts.flat_map(|p| p.chunks(UNIT));
+    loop {
+        let batch = Units::new(units.by_ref().take(BATCH).collect());
+        if batch.all.is_empty() {
+            return hash;
+        }
+        hash = hash_batch(hash, &batch);
+    }
+}
+
+fn hash_batch(mut hash: u64, units: &Units<'_>) -> u64 {
     let lows = |start: &(dyn Fn(usize) -> [u16; 16] + Sync)| units.run(start, low_bytes_whole, low_bytes_one);
 
     let after = lows(&|_| std::array::from_fn(|half| half as u16));
@@ -96,8 +105,7 @@ struct Units<'a> {
 }
 
 impl<'a> Units<'a> {
-    fn new(parts: &[&'a [u8]]) -> Self {
-        let all: Vec<&[u8]> = parts.iter().flat_map(|p| p.chunks(UNIT)).collect();
+    fn new(all: Vec<&'a [u8]>) -> Self {
         let (whole, mut rest): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i].len() == UNIT);
         let (whole, left) = whole.as_chunks::<LANES>();
         rest.extend(left);
@@ -205,13 +213,26 @@ mod tests {
                 left = rest;
             }
             let want = parts.iter().fold(start, |h, p| fnv1a_update(h, p));
-            assert_eq!(in_units(start, &parts), want, "{case}");
-            assert_eq!(fnv1a_parts(start, &parts), want, "{case}");
+            assert_eq!(in_units(start, parts.iter().copied()), want, "{case}");
+            assert_eq!(fnv1a_parts(start, parts.iter().copied()), want, "{case}");
             let mut out = Vec::new();
             assert_eq!(write_hashed(&mut out, start, &parts).unwrap(), want);
             assert_eq!(out, parts.concat());
         }
         let mut full = std::io::Cursor::new([0u8; 10]);
         assert!(write_hashed(&mut full.get_mut().as_mut_slice(), 1, &[&data]).is_err());
+    }
+
+    #[test]
+    fn more_units_than_a_batch_hash_like_bytes_in_order() {
+        let mut rng = Rng::new(6);
+        let data: Vec<u8> = (0..3 * UNIT + 5).map(|_| rng.next_u32() as u8).collect();
+        // Overlapping parts, of one unit and of several.
+        for (len, count) in [(3, 2 * BATCH + 9), (data.len() - 40, BATCH / 4 + 1), (UNIT, BATCH)] {
+            let parts = (0..count).map(|i| &data[i % 40..][..len]);
+            let want = parts.clone().fold(1, fnv1a_update);
+            assert_eq!(in_units(1, parts.clone()), want, "{len}");
+            assert_eq!(fnv1a_parts(1, parts), want, "{len}");
+        }
     }
 }

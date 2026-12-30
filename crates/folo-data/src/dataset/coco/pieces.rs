@@ -37,6 +37,10 @@ fn sections_in(text: &str, read_full: bool, piece: usize) -> Option<Sections> {
     let mut out = Sections { images: None, categories: None, annotations: Vec::new() };
     members(text, |key, at| {
         let is_array = text.as_bytes().get(at) == Some(&b'[');
+        // The whole parse looks at a value of another kind more closely than `skip` does.
+        if matches!(key, "images" | "annotations") && !is_array && !text[at..].starts_with("null") {
+            return None;
+        }
         match key {
             "images" => {
                 out.images = is_array.then(Vec::new);
@@ -202,7 +206,8 @@ fn array<'a, T: Deserialize<'a> + Send>(
         let ahead = 1..=4 * rayon::current_num_threads();
         let mut cuts: Vec<usize> = match first {
             Some(first) => {
-                ahead.into_par_iter().filter_map(|k| cut(text, start + k * piece, piece, first)).collect()
+                let cut_ahead = |k: usize| cut(text, start.checked_add(k.checked_mul(piece)?)?, piece, first);
+                ahead.into_par_iter().filter_map(cut_ahead).collect()
             }
             None => Vec::new(),
         };
@@ -340,6 +345,11 @@ mod tests {
             r#"{"images":[],}"#.into(),
             r#"{"images":[], images:1}"#.into(),
             r#"{"images":[{"id":1e999}]}"#.into(),
+            r#"{"images":[],"annotations":1e999}"#.into(),
+            r#"{"images":[],"annotations":"\ud800"}"#.into(),
+            r#"{"images":{"a":"\ud800"},"annotations":[]}"#.into(),
+            r#"{"images":[],"annotations":3}"#.into(),
+            r#"{"images":[],"annotations":nullx}"#.into(),
             format!(r#"{{"images":[],"annotations":[{{"image_id":1,"bbox":{deep}}}]}}"#),
             format!(r#"{{"images":[],"categories":{deep}}}"#),
         ] {
@@ -348,9 +358,23 @@ mod tests {
         for text in [r#"{"annotations":[]}"#, r#"{"images":[],"images":[]}"#, r#"{"images":null}"#] {
             assert!(ground_truth_in(text, 10).is_none(), "{text}");
         }
-        let odd = r#"{"images":null,"annotations":3,"annotations":[{"image_id":1}],"annotations":{},"categories":null}"#;
+        let odd = r#"{"images":null,"annotations":[{"image_id":1}],"annotations":null,"categories":null}"#;
         let (got, whole) = (sections_in(odd, true, 10).unwrap(), Sections::parse_whole(odd, true).unwrap());
         assert_eq!((got.images, got.categories), (whole.images, whole.categories));
         assert!(got.annotations.iter().chain(&whole.annotations).all(Vec::is_empty));
+    }
+
+    #[test]
+    fn large_files_get_the_errors_of_the_whole_parse() {
+        let anns = |tail: &str| {
+            let ann = r#"{"image_id":1,"bbox":[1,2,3,4],"category_id":1}"#;
+            format!(r#"{{"images":[],"annotations":[{}]{tail}}}"#, vec![ann; MIN_BYTES / 40].join(","))
+        };
+        assert!(Sections::parse(anns("").as_bytes()).is_ok());
+        for tail in [r#","annotations":1e999"#, r#","annotations":"\ud800""#, r#","images":"\ud800""#] {
+            let text = anns(tail);
+            let whole = Sections::parse_whole(&text, true).unwrap_err().to_string();
+            assert_eq!(Sections::parse(text.as_bytes()).unwrap_err().to_string(), whole, "{tail}");
+        }
     }
 }
