@@ -78,7 +78,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | §8.9 Distillation | `src/loss/distill/`, `src/loss/mod.rs` (`step_loss`), `src/train/teacher/`, `src/train/distill_step.rs`, `src/train/epoch/` |
 | §9.1 Fusion | `FoloModel::fuse` in `src/model/mod.rs`, `FoloV2Model::fuse` in `src/model/v2/mod.rs`; folo-nn `fuse_conv_bn` |
 | §9.2 Letterbox | `src/predict/`; folo-data `src/letterbox.rs` |
-| §9.3 NMS, §9.4 Box fusion | `src/nms/` (`mod.rs`, `kernel.rs`, `topk.rs`), `src/fusion/mod.rs` |
+| §9.3 NMS, §9.4 Box fusion | `src/nms/` (`mod.rs`, `kernel.rs`, `soft.rs`, `matrix.rs`, `topk.rs`), `src/fusion/mod.rs` |
 | §9.5 Candidate-first evaluation | `src/model/lazy.rs`, `src/model/lazy_gpu.rs`, `src/model/v2/lazy.rs`, `src/model/v2/lazy_gpu.rs` |
 | §9.6 int8 inference | `src/model/quant/`, `FoloModel::set_int8`, `FoloV2Model::set_int8`; folo-core `src/cpu/q8/` |
 | §10 Verification plan | `tests/model/` (`v1.rs`, `v2.rs`, §10.1, §10.2), `tests/train/assign_loss.rs` (§10.3), `tests/train/` (§10.4) |
@@ -99,7 +99,7 @@ and [VISION.md](../../docs/VISION.md) is the tour of the implementation.
 | Change a block or a layer table | `src/model/blocks.rs` or `src/model/mod.rs`; the same change in `src/export/onnx/blocks.rs`; `tests/model/` (when names change, re-bless `tests/golden/folo-n-names.txt` with `FOLO_BLESS=1 cargo test -p folo-vision --test model golden_names`); the parameter count in the `src/model/mod.rs` doctest; MODEL.md §2, §4, §5 |
 | Add a training recipe key | The field and its default in `TrainConfig` (`src/train/config/mod.rs`, validated in `src/train/config/validate.rs`); where it acts (`setup.rs`, `optim.rs`, `epoch/` or `run.rs`); `tests/train/`; MODEL.md §8.1. To set it over the API: `TrainConfig` in `crates/folo-api/src/runs.rs`, `TrainConfig::from_api`, and API.md |
 | Change a loss term | `src/loss/terms/`; on a GPU, folo-gpu's `src/detect/`, `src/kernels/detect.rs`, `src/kernels/detect_aux.rs` and the shaders `det_bce_fwd.wgsl`, `det_bce_bwd.wgsl`, `det_box.wgsl` and `detect_common.wgsl` behind `src/loss/device.rs`; `tests/train/assign_loss.rs` and `tests/gpu/` (`loss.rs`, `loss_math.rs`); MODEL.md §7.4 |
-| Change the post-process | `src/nms/` (`mod.rs`, `kernel.rs`, `topk.rs`) or `src/fusion/mod.rs`; `tests/detect/` (`nms_fusion.rs`, `elc.rs`, `track_thresholds.rs`) and `tests/gpu/lazy_head.rs` (candidate-first must equal the dense path); MODEL.md §9.3, §9.4 |
+| Change the post-process | `src/nms/` (`mod.rs`, `kernel.rs`, `soft.rs`, `matrix.rs`, `topk.rs`) or `src/fusion/mod.rs`; `tests/detect/` (`nms_fusion.rs`, `elc.rs`, `track_thresholds.rs`) and `tests/gpu/lazy_head.rs` (candidate-first must equal the dense path); MODEL.md §9.3, §9.4 |
 | Change a metric | `src/metrics/` or `src/cocoeval.rs`; `tests/detect/metrics_coco.rs` and `tests/detect/track_thresholds.rs`; METRICS.md |
 | Change the ONNX export | `src/export/onnx/graph.rs` (layer helpers), `blocks.rs` (v1), `v2.rs` (FOLO v2-Iso) or `decode.rs`; the unit tests and the op table in `src/export/onnx/mod.rs`; `tests/model/onnx.rs`; CLI.md (`folo export`) |
 
