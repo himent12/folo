@@ -14,6 +14,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
 use serde::{Deserialize, Serialize};
 
+use crate::batched_rollout::helpers::own_memory;
 use crate::config::WorldActionConfig;
 use crate::error::{
     Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32, check_pos_usize, check_unit_f32,
@@ -357,6 +358,13 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
     } else {
         None
     };
+    // Every evaluation reads the incoming memory, and the last conditioned one returns the next. A custom
+    // model may write into the buffer of either while other evaluations of this solve still run.
+    let own_memories = repeated && solve.is_none() && !folo_core::is_grad_enabled();
+    let mut incoming = memory.filter(|_| own_memories).cloned();
+    own_memory(&mut incoming)?;
+    let memory = incoming.as_ref().or(memory);
+    let own_next_memory = own_memories && (null_action.is_some() || cfg.antithetic_mean);
     let midpoint = cfg.solver == OdeSolver::Midpoint;
     let branches = if null_action.is_some() { 2 } else { 1 };
     let batch_grid = device.is_gpu() && batch_grid_fits(b, cfg.num_steps, midpoint, branches);
@@ -418,6 +426,9 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
             }
         };
         let mut cond = predict(action, false)?;
+        if last && own_next_memory {
+            own_memory(&mut cond.memory_out)?;
+        }
         let uncond = if paired {
             let null = cond.velocity.narrow(0, 1, 1)?;
             cond.velocity = cond.velocity.narrow(0, 0, 1)?;

@@ -352,7 +352,7 @@ pub(crate) fn decode_in_parallel<J: Send>(
 }
 
 /// Reads tensors back in order as `f32`, each with a tag, while the GPU already computes the next ones.
-/// Only a few are in flight, which bounds the memory of the queued work. CPU tensors pass straight through.
+/// Only a few are in flight, which bounds the memory of the queued work. CPU tensors skip the queue once it is empty.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ReadbackQueue<T, F: FnMut(T, Vec<f32>) -> Result<()>> {
     pending: std::collections::VecDeque<(T, folo_gpu::DeferredDownload)>,
@@ -370,6 +370,7 @@ impl<T, F: FnMut(T, Vec<f32>) -> Result<()>> ReadbackQueue<T, F> {
 
     pub(crate) fn push(&mut self, tag: T, t: &Tensor) -> Result<()> {
         let Some(ctx) = folo_gpu::context_for(t.device()) else {
+            self.drain()?;
             return (self.sink)(tag, tensor_to_cpu_f32(t)?);
         };
         if self.pending.len() == Self::MAX_IN_FLIGHT {
@@ -382,6 +383,10 @@ impl<T, F: FnMut(T, Vec<f32>) -> Result<()>> ReadbackQueue<T, F> {
 
     /// Deliver everything still in flight.
     pub(crate) fn finish(mut self) -> Result<()> {
+        self.drain()
+    }
+
+    fn drain(&mut self) -> Result<()> {
         while !self.pending.is_empty() {
             self.receive()?;
         }
@@ -630,7 +635,7 @@ fn neg_one_to_u8(v: f32) -> u8 {
     ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
@@ -653,6 +658,19 @@ mod tests {
             (0..8).for_each(|i| queue.push(i, &tensor(i)).unwrap());
             queue.finish().unwrap();
             assert_eq!(got, (0..8).map(|i| (i, vec![i as f32; i + 1])).collect::<Vec<_>>(), "{dev:?}");
+
+            // CPU tensors between device tensors wait for their turn.
+            let mut got = Vec::new();
+            let mut queue = ReadbackQueue::new(|tag: usize, _: Vec<f32>| {
+                got.push(tag);
+                Ok(())
+            });
+            for i in 0..6 {
+                let t = if i % 3 == 2 { tensor(i).to_device(Device::Cpu).unwrap() } else { tensor(i) };
+                queue.push(i, &t).unwrap();
+            }
+            queue.finish().unwrap();
+            assert_eq!(got, [0, 1, 2, 3, 4, 5], "{dev:?}");
 
             let mut queue = ReadbackQueue::new(|tag: usize, _: Vec<f32>| {
                 invalid_if!(tag == 1, "bad tensor");

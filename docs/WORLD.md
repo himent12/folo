@@ -1442,9 +1442,12 @@ The CPU decodes scores in transition order, keeping separate F64 probabilities f
 and survival. A bad prediction can be detected after later steps have run, but an error
 restores the previous rollout state and leaves the warm start unchanged.
 
-Every planner copies the recurrent memory of a state it returns to: the root, a prefix before it
-branches, a beam that waits for the next step and the state restored after an error. A custom model may
-therefore write its next memory into the same output buffer.
+A custom model may write its next memory into an output buffer it has already returned, also when every
+branch views the same buffer. Every planner copies the memory of a state it returns to: the root, a prefix
+before it branches, a beam that waits for the next step and the state restored after an error. Within one
+solve, the sampler copies the incoming memory before the first of several velocity evaluations, and the
+memory it returns when guidance or `antithetic_mean` still runs evaluations after it. Built-in models return
+fresh memory, so their solves skip both copies.
 
 Run `FOLO_GPU_BACKEND=vulkan cargo bench -p folo-world --bench planner` for decision latency,
 waits, submissions and replays. The counts cover all ten timed decisions. The standard
@@ -1513,7 +1516,7 @@ changes of that size as inconclusive.
 ### One readback per optimizer step
 
 A training step used to wait for the GPU twice: for its losses, then for the finite check of the
-gradients. The value head also waited for every encoded batch and the latent cache for every chunk and
+gradients. The value head also waited for every target/eval batch and the latent cache for every chunk and
 each VAE weight. Now:
 
 - [`window.rs`](../crates/folo-world/src/train/window.rs) keeps the losses of all microbatches on the
@@ -1530,8 +1533,8 @@ per optimizer step or batch, including data loading. The new version was faster 
 
 | Case | Before, ms | After, ms | Change | Peak memory, MiB | Waits per step |
 |---|---:|---:|---:|---:|---:|
-| Latent cache, 256×256, B=8, PNG frames | 9.10 | 5.14 | −44% | 180 → 180 | 13.4 → 0.6 |
-| Latent cache, raw frames | 7.87 | 5.02 | −36% | 180 → 180 | 13.4 → 0.9 |
+| Latent cache, 256×256, B=8, PNG frames | 7.96 | 4.50 | −44% | 180 → 180 | 11.8 → 0.5 |
+| Latent cache, raw frames | 6.89 | 4.39 | −36% | 180 → 180 | 11.8 → 0.8 |
 | VAE evaluation, 256×256, B=4, F32, PNG | 5.80 | 3.35 | −42% | 131 → 131 | 1.0 → 0.9 |
 | VAE evaluation, raw | 5.21 | 3.34 | −36% | 131 → 131 | 1.0 → 0.9 |
 | VAE training, 256×256, B=4, AMP, PNG | 10.90 | 9.36 | −14% | 391 → 343 | 2.3 → 1.3 |

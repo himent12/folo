@@ -109,8 +109,8 @@ impl WorldTrainer {
 
             let mut epoch_acc = LossAccum::default();
             // Losses and sample counts of the open gradient window.
-            let mut window: Vec<StepScalars> = Vec::with_capacity(self.cfg.grad_accum_steps);
-            let mut window_n: Vec<usize> = Vec::with_capacity(self.cfg.grad_accum_steps);
+            let mut window: Vec<StepScalars> = Vec::new();
+            let mut window_n: Vec<usize> = Vec::new();
             let mut window_t0 = Instant::now();
 
             let iter = self.source.epoch(epoch);

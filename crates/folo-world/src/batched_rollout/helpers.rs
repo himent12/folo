@@ -234,10 +234,24 @@ pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
     if tight {
         return Ok(t.detach());
     }
+    dense_copy(t)
+}
+
+/// Copy `t` into dense storage of its own.
+fn dense_copy(t: &Tensor) -> Result<Tensor> {
     let _ng = no_grad();
     let dst = Tensor::zeros_like(t)?;
     dst.copy_from(t)?;
     Ok(dst)
+}
+
+/// Copy a memory state that is still read after other model calls. It is the model's own output tensor, and a
+/// custom model may write its next output into the same buffer.
+pub(crate) fn own_memory(memory: &mut Option<Tensor>) -> Result<()> {
+    if let Some(memory) = memory {
+        *memory = dense_copy(memory)?;
+    }
+    Ok(())
 }
 
 /// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`

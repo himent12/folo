@@ -28,13 +28,14 @@ mod mppi;
 mod scoring;
 mod value_bootstrap;
 
-use folo_core::{Tensor, no_grad, rng::Rng};
+use folo_core::rng::Rng;
 use folo_data::{
     Image, mix_seed,
     world::{Action, ActionSpace},
 };
 use serde::{Deserialize, Serialize};
 
+use crate::batched_rollout::helpers::own_memory;
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
 use crate::config::WorldActionConfig;
 use crate::error::{
@@ -687,23 +688,11 @@ impl<W: WorldModel> WorldPlanner<W> {
     }
 }
 
-/// Engine state to return to after other branches have run. See [`own_memory`].
+/// Engine state to return to after other branches have run. The engine computes everything but the memory itself.
 fn snapshot_state<W: WorldModel>(engine: &BatchedRolloutEngine<W>) -> Result<BatchedRolloutState> {
     let mut state = engine.fork_state();
     own_memory(&mut state.memory)?;
     Ok(state)
-}
-
-/// Copy the memory of a saved state. It is the model's own output tensor, and a model may write its next
-/// output into the same buffer. The engine computes the rest of the state itself.
-fn own_memory(memory: &mut Option<Tensor>) -> Result<()> {
-    if let Some(memory) = memory {
-        let _ng = no_grad();
-        let copy = Tensor::zeros_like(memory)?;
-        copy.copy_from(memory)?;
-        *memory = copy;
-    }
-    Ok(())
 }
 
 pub(crate) fn validate_action_space_matches_model(

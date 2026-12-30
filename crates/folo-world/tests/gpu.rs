@@ -7,10 +7,11 @@ use common::*;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
-use folo_nn::{AdaLNZero, Forward, RoPE2d};
+use folo_nn::{AdaLNZero, Forward, Module, RoPE2d};
 use folo_world::{
-    AdaGnResBlock, DiTBlock, LatentEpisodeCache, OdeSolver, SampleConfig, SpatialCodec, WorldModel,
-    WorldTrainConfig, WorldTrainer, WorldVae, WorldVaeConfig,
+    AdaGnResBlock, DiTBlock, FlowWorldModel, LatentEpisodeCache, OdeSolver, Result, SampleConfig,
+    SpatialCodec, VelocityOutput, WorldModel, WorldModelConfig, WorldTrainConfig, WorldTrainer, WorldVae,
+    WorldVaeConfig,
 };
 
 #[test]
@@ -175,6 +176,75 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
     .train()
     .unwrap();
     assert!(sum.epochs_completed == 1 && sum.final_train_loss.total.is_finite() && sum.steps_completed >= 1);
+}
+
+/// A recurrent model that hides its native backbone, like a custom one.
+struct Custom(FlowWorldModel);
+
+impl Module for Custom {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("inner", &self.0);
+    }
+}
+
+impl WorldModel for Custom {
+    fn config(&self) -> &WorldModelConfig {
+        self.0.config()
+    }
+    fn supports_action_history(&self) -> bool {
+        self.0.supports_action_history()
+    }
+    fn memory_shape(&self, batch: usize, hw: [usize; 2]) -> Option<[usize; 4]> {
+        self.0.memory_shape(batch, hw)
+    }
+    fn predict_velocity(
+        &self,
+        x: &Tensor,
+        ctx: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        a: &Tensor,
+    ) -> Result<VelocityOutput> {
+        self.0.predict_velocity(x, ctx, t, tau, a)
+    }
+    fn predict_velocity_with_memory(
+        &self,
+        x: &Tensor,
+        ctx: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        a: &Tensor,
+        memory: Option<&Tensor>,
+    ) -> Result<VelocityOutput> {
+        self.0.predict_velocity_with_memory(x, ctx, t, tau, a, memory)
+    }
+}
+
+#[test]
+fn gpu_plans_replay_guided_solves_of_a_custom_recurrent_model() {
+    let Some(dev) = gpu() else { return };
+    let cfg = tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true);
+    let sample = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5);
+    let run = |planned: bool| {
+        let mut engine = rollout_e(Custom(make_flow(cfg.clone(), 61, dev)), sample, 7);
+        engine.set_plans_enabled(planned);
+        engine.reset_frames(&[synth_image(32, 32, 3), synth_image(32, 32, 4)], None).unwrap();
+        let steps: Vec<_> = (0..6)
+            .map(|i| {
+                let step = engine.step(&Action::Discrete(i % 5)).unwrap();
+                (bits(&step.raw_latent), bits(engine.state().memory.as_ref().unwrap()))
+            })
+            .collect();
+        if planned {
+            assert!(
+                engine.plan_replays() >= 3 && engine.plan_refusal().is_none(),
+                "{:?}",
+                engine.plan_refusal()
+            );
+        }
+        steps
+    };
+    assert!(run(true) == run(false));
 }
 
 #[test]

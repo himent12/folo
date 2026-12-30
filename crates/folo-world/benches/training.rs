@@ -194,7 +194,8 @@ impl Bench {
         if !self.wants(label) {
             return;
         }
-        let frames: usize = (0..ds.len()).map(|ep| ds.episode_len(ep)).sum();
+        // Encoding starts a new batch at every episode.
+        let batches: usize = (0..ds.len()).map(|ep| ds.episode_len(ep).div_ceil(batch)).sum();
         self.reset_peak();
         let mut fp = Fingerprint::new();
         let mut times = Vec::new();
@@ -207,7 +208,7 @@ impl Bench {
                 fp.feed(cache.episode(ep).unwrap().latents.iter().copied());
             }
         }
-        self.report(label, &times, frames.div_ceil(batch), self.waits() - waits, &fp);
+        self.report(label, &times, batches, self.waits() - waits, &fp);
     }
 
     fn vae_eval(&self, label: &str, ds: &Arc<dyn WorldDataset>, cfg: WorldVaeConfig, batch: usize) {

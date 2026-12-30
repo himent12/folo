@@ -107,6 +107,10 @@ pub trait WorldModel: Module {
     /// Stateless models ignore `memory` and delegate to [`Self::predict_velocity`]. Models with
     /// recurrent memory return the next state in [`VelocityOutput::memory_out`]; passing `memory = None`
     /// starts from an on-device zero memory state.
+    ///
+    /// Outside autograd, `memory_out` may live in a buffer that later calls write again: samplers and planners
+    /// copy the memory they still need. The velocity and the reward and done heads must stay valid until
+    /// the solve ends.
     fn predict_velocity_with_memory(
         &self,
         x_t: &Tensor,

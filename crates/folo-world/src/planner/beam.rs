@@ -9,6 +9,7 @@ use folo_core::rng::Rng;
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
 
+use crate::batched_rollout::helpers::own_memory;
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
 use crate::error::Result;
 use crate::model::WorldModel;
@@ -16,7 +17,7 @@ use crate::rollout::RolloutState;
 
 use super::cem::finalize_plan_result;
 use super::scoring::{BranchScorer, RolloutScores, TrajectoryAccumulator, pad_actions_to_batch};
-use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32, own_memory};
+use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32};
 
 /// Persisted warm-start nominal action sequence for continuous beam search.
 #[doc(hidden)]
@@ -351,10 +352,8 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                         || -> Result<RolloutState> {
                             if need_child_states {
                                 let mut child = engine.state().branch_state(slot)?;
-                                // A slice of several lanes is already a copy.
-                                if batch_size == 1 {
-                                    own_memory(&mut child.memory)?;
-                                }
+                                // All lanes can view one buffer, so even a single lane may need a copy.
+                                own_memory(&mut child.memory)?;
                                 Ok(child)
                             } else {
                                 Ok(beam.extra.clone())

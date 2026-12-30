@@ -128,6 +128,20 @@ fn trainer_checkpoint_bit_exact_resume_and_events() {
 }
 
 #[test]
+fn accumulation_beyond_an_epoch_takes_one_step_per_epoch() {
+    let ds = record_env_dataset("arena", 32, 1, 8, 23, Split::Train);
+    let run = |grad_accum_steps| {
+        let cfg = WorldTrainConfig { grad_accum_steps, batch_size: 2, ..tiny_train_cfg(32, 2, 9, 2) };
+        let mut trainer = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
+        let summary = trainer.train().unwrap();
+        (summary.steps_completed, summary.final_train_loss, state_bits(trainer.model()))
+    };
+    let longest = run(usize::MAX);
+    assert_eq!(longest.0, 2);
+    assert!(longest == run(1000));
+}
+
+#[test]
 fn resize_resume_validation_f32_nan_and_metadata_regressions() {
     let dir = TestDir::new("world-r1-reg");
     let cfg32 = tiny_cfg(32, 2, 9);
