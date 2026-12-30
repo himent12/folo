@@ -48,7 +48,7 @@ def prediction_metadata(raw: bytes) -> _Metadata:
     """
     if (timing := raw.rfind(b'],"timing":{')) >= 0:
         end = raw.find(b"}", timing)
-        if raw.startswith(b',"device":', end + 1):
+        if end >= 0 and raw.startswith(b',"device":', end + 1):
             return _metadata_of_tail(raw[end + 2 :])
     return _metadata(json.loads(raw))
 

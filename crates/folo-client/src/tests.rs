@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -267,7 +267,7 @@ fn bodies_are_read_whole_whatever_length_they_declare() {
     let (whole, empty) = (http_resp("200 OK", "", &body), http_resp("200 OK", "", b""));
     let answers = [whole, empty, undeclared, chunked.to_vec(), too_long, cut];
     let (base, handle) = serve_raw(answers.iter().chain(&answers).cloned().collect());
-    let client = Client::new(&base);
+    let client = Client::with_timeouts(&base, Duration::from_secs(5), Duration::from_secs(20));
     for limited in [false, true] {
         let get = || {
             if limited { client.get_bytes_limited("/b", u64::MAX) } else { client.get_bytes("/b") }
@@ -281,10 +281,36 @@ fn bodies_are_read_whole_whatever_length_they_declare() {
     handle.join().unwrap();
 }
 
+/// An encoded body may be longer than the limit, so only reading it tells, but its declared length reserves nothing
+/// beyond the limit.
+#[test]
+fn a_declared_length_reserves_no_more_than_the_limit() {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_LENGTH, "67108864".parse().unwrap());
+    for (most, len) in [(0, 0), (5, 5), (4097, 4097), (u64::MAX, 6000)] {
+        let bytes = read_body(&headers, std::io::repeat(7).take(6000), most).unwrap();
+        assert_eq!(bytes, vec![7; len]);
+        assert!(most == u64::MAX || bytes.capacity() <= 64 * 1024, "{most}: {}", bytes.capacity());
+    }
+    let encoded = |length: u32, body: &[u8]| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: x-packed\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        [head.as_bytes(), body].concat()
+    };
+    let (base, handle) = serve_raw(vec![encoded(67_108_864, &[7; 5000]), encoded(4096, &[7; 4096])]);
+    let client = Client::with_timeouts(&base, Duration::from_secs(5), Duration::from_secs(20));
+    assert_eq!(client.get_bytes_limited("/b", 4096).unwrap_err().code(), "payload_too_large");
+    assert_eq!(client.get_bytes_limited("/b", 4096).unwrap().1, [7; 4096]);
+    handle.join().unwrap();
+}
+
 #[test]
 fn connections_of_parallel_requests_are_reused() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    // Short, so that a request the server never answers fails the test instead of stopping it.
+    let client = Client::with_timeouts(&base, Duration::from_secs(5), Duration::from_secs(20));
     let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (count, together) = (accepted.clone(), Arc::new(std::sync::Barrier::new(IDLE_CONNECTIONS)));
     // The server lives until the test process ends: its connections stay open in the client's pool.
@@ -293,8 +319,9 @@ fn connections_of_parallel_requests_are_reused() {
             count.fetch_add(1, Ordering::SeqCst);
             let together = together.clone();
             std::thread::spawn(move || {
-                let mut buf = [0u8; 2048];
-                while let Ok(1..) = stream.read(&mut buf) {
+                let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+                // A request ends at its empty line, in however many reads it arrives.
+                for _ in lines.map_while(|line| line.ok()).filter(String::is_empty) {
                     together.wait();
                     let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]");
                 }

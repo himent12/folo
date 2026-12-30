@@ -5,12 +5,28 @@ use folo_server::Store;
 use image::{Rgb, RgbImage};
 
 use crate::errors::Error;
-use crate::fan_out;
 use crate::label::view::{class_color, encode_jpeg, fill};
 
 const COLS: u32 = 4;
-/// Images fetched, decoded and scaled at the same time.
+/// Images fetched, decoded and scaled at the same time, and the most tiles kept beside the grid.
 const WORKERS: usize = 8;
+
+/// `f` of every item, in order. Each run of `workers` items starts, all at the same time, only once the results before
+/// it have been taken.
+fn in_chunks<T: Sync, R: Send>(
+    workers: usize,
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> impl Iterator<Item = R> {
+    items.chunks(workers).flat_map(move |chunk| {
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = chunk.iter().map(|item| scope.spawn(|| f(item))).collect();
+            let results =
+                tasks.into_iter().map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+            results.collect::<Vec<R>>()
+        })
+    })
+}
 
 fn outline(
     img: &mut RgbImage,
@@ -39,9 +55,17 @@ fn outline(
     }
 }
 
-/// Renders the grid for `run_id` at `epoch` as JPEG bytes, in cells of `tile × tile` pixels.
-pub fn sample_grid(store: &dyn Store, run_id: &str, epoch: u32, tile: u32) -> Result<Vec<u8>, Error> {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(WORKERS);
+/// Renders the grid for `run_id` at `epoch` as JPEG bytes, in cells of `tile × tile` pixels. The images of a `remote`
+/// store take the network's time, not a core's, so it asks for as many at a time on a small machine.
+pub fn sample_grid(
+    store: &dyn Store,
+    run_id: &str,
+    epoch: u32,
+    tile: u32,
+    remote: bool,
+) -> Result<Vec<u8>, Error> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = if remote { WORKERS } else { cores.min(WORKERS) };
     sample_grid_with(workers, store, run_id, epoch, tile)
 }
 
@@ -59,7 +83,7 @@ fn sample_grid_with(
         let scale = tile as f32 / s.width.max(s.height).max(1) as f32;
         (scale, (s.width as f32 * scale).round() as u32, (s.height as f32 * scale).round() as u32)
     };
-    let images = fan_out::map(workers, &samples, |s| {
+    let images = in_chunks(workers, &samples, |s| {
         let data = store.image(&s.dataset_id, &s.image_id, Some(tile)).ok()?;
         let (_, tw, th) = fit(s);
         let img = image::load_from_memory(&data.bytes).ok()?;
@@ -84,7 +108,28 @@ fn sample_grid_with(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    #[test]
+    fn a_chunk_overlaps_and_starts_only_when_the_last_one_is_taken() {
+        let (started, together) = (AtomicUsize::new(0), Barrier::new(3));
+        let items: Vec<usize> = (0..9).collect();
+        let mut results = in_chunks(3, &items, |i| {
+            started.fetch_add(1, Ordering::SeqCst);
+            together.wait();
+            i * 2
+        });
+        for i in 0..9 {
+            assert_eq!(results.next(), Some(i * 2));
+            assert_eq!(started.load(Ordering::SeqCst), (i / 3 + 1) * 3);
+        }
+        assert_eq!(results.next(), None);
+        let panicking = || in_chunks(2, &[1, 2], |_| -> () { panic!("item") }).count();
+        assert!(std::panic::catch_unwind(panicking).is_err());
+    }
 
     #[test]
     fn a_grid_is_the_same_on_any_number_of_workers() {

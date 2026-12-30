@@ -14,7 +14,7 @@ from ._ffi import (
     _NativeHandle, _is_strict_int, _options, _require_bool,
     encode_cstr, encode_options_json, get_lib,
 )
-from ._images import FileImageSource, MemoryImageSource, NormalizedSource, normalize_source
+from ._images import FileImageSource, MemoryImageSource, NormalizedSource, normalize_source, runs_no_user_code
 from .errors import FoloStatus, _invalid_config, _status_error
 from .types import DetectorInfo, DevicesReport, ExportResult, PredictionResult, ProfileReport
 
@@ -191,8 +191,8 @@ class Detector(_NativeHandle):
             refine_edges=refine_edges, multi_label=multi_label,
             per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
-        # A generator may reuse one image or buffer for the next frame, so only finished collections are borrowed from.
-        borrow = type(sources) in (list, tuple)
+        # A generator, or a source with code of its own, may reuse an image or buffer that an earlier item lent.
+        borrow = type(sources) in (list, tuple) and all(map(runs_no_user_code, sources))
         normalized = [normalize_source(s, bgr=bgr, borrow=borrow) for s in sources]
         with self._lock:
             handle = self._require_handle_unlocked()

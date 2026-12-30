@@ -461,8 +461,9 @@ impl Client {
         res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(HeaderMap, Vec<u8>)> {
         let (headers, body) = self.check_response(res)?;
-        let bytes = read_body(&headers, body.into_with_config().limit(MAX_BODY).reader())
-            .map_err(|e| self.unreachable(ureq::Error::from(e)))?;
+        let body = body.into_with_config().limit(MAX_BODY).reader();
+        let bytes =
+            read_body(&headers, body, u64::MAX).map_err(|e| self.unreachable(ureq::Error::from(e)))?;
         Ok((headers, bytes))
     }
 
@@ -540,7 +541,7 @@ impl Client {
             return Err(too_large());
         }
         let limit = max_bytes.min(MAX_BODY);
-        let bytes = read_body(&headers, body.into_reader().take(limit.saturating_add(1)))
+        let bytes = read_body(&headers, body.into_reader(), limit.saturating_add(1))
             .map_err(|e| self.unreachable(e))?;
         if (bytes.len() as u64) > limit {
             return Err(too_large());
@@ -733,12 +734,13 @@ fn is_content_encoded(headers: &HeaderMap) -> bool {
         .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"))
 }
 
-/// Reads a whole body into a buffer of its declared length, so that a large one is not copied each time it outgrows
-/// its buffer. The length is only the server's word, so it reserves [`MAX_RESERVE`] at most.
-fn read_body(headers: &HeaderMap, mut body: impl Read) -> std::io::Result<Vec<u8>> {
+/// Reads a body, but no more than `most` bytes of it, into a buffer of its declared length, so that a large one is not
+/// copied each time it outgrows its buffer. The length is only the server's word, so it reserves no more than `most`,
+/// and [`MAX_RESERVE`] at most.
+fn read_body(headers: &HeaderMap, body: impl Read, most: u64) -> std::io::Result<Vec<u8>> {
     let declared = header_str(headers, CONTENT_LENGTH).and_then(parse_ascii_u64).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(declared.min(MAX_RESERVE) as usize);
-    body.read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity(declared.min(most).min(MAX_RESERVE) as usize);
+    body.take(most).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

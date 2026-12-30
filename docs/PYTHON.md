@@ -7,8 +7,8 @@ object detection, hardware preset profiling, ByteTrack multi-object tracking, an
 - **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
   CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
 - **Optional NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` RGB or RGBA `numpy.ndarray`
-  buffers and most `PIL.Image.Image` objects directly to Rust with zero extra buffer copy, or pass file paths or raw
-  byte buffers.
+  buffers and, with Pillow 13 or newer, most `PIL.Image.Image` objects directly to Rust with zero extra buffer copy, or
+  pass file paths or raw byte buffers.
 - **Exact parity with `folo predict`**: shares the same `folo-vision` engine, `fast` / `balanced` / `accurate`
   presets, `folo.coco_fit` metadata rules, and `folo profile` hardware benchmarking.
 
@@ -77,7 +77,7 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
 | `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided RGB/RGBA slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames. |
-| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. Pillow 11.2 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. |
+| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
@@ -86,10 +86,16 @@ separate packed RGB or RGBA buffer, preserving alpha, and leaves the frame uncha
 your program has imported `cv2`, then NumPy, then the standard library; the pixels are the same. You can pass cropped
 or stepped views without making a contiguous copy first.
 
-NumPy arrays, `bytearray`s and writable `memoryview`s are always borrowed, so do not change them until the call returns.
-`predict_batch` also borrows Pillow images and, with NumPy imported, read-only `memoryview`s when you pass a list or
-tuple. From any other iterable it copies those two as it reads them, because iterators such as `PIL.ImageSequence`
-decode every frame into the same image. Copy a NumPy array or writable buffer yourself if your iterator reuses it.
+**Do not change a borrowed image until the call returns**, also not from another thread. With `bgr=True`, and for arrays
+and views whose rows are not contiguous, the SDK reads a copy instead. Otherwise it borrows:
+
+- NumPy arrays, `bytearray`s and writable `memoryview`s, always. Copy them yourself if your iterator reuses one buffer
+  for every frame.
+- Pillow images (13.0 and newer) and, with NumPy imported, read-only `memoryview`s: in `predict` and `profile`, and in
+  `predict_batch` when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s and
+  buffer tuples. From any other iterable, or next to an object of another type, it copies these two as it reads them:
+  iterators such as `PIL.ImageSequence` decode every frame into the same image, and a custom object's `tobytes()` may
+  change an image before it in the list.
 
 ## Hardware latency-budget profiling
 

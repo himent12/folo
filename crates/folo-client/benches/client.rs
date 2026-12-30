@@ -44,6 +44,9 @@ fn serve(stream: TcpStream, data: &[u8]) -> Option<()> {
         let mut left = length;
         while left > 0 {
             let n = input.read(&mut sink[..left.min(MIB as u64) as usize]).ok()?;
+            if n == 0 {
+                return None;
+            }
             left -= n as u64;
         }
         let path = request.split(' ').nth(1)?.strip_prefix("/api")?;

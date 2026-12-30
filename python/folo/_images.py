@@ -6,6 +6,7 @@ import ctypes
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import PurePath
 from typing import Any, NamedTuple, Optional, Tuple, Union
 
 from ._ffi import CFoloImageView, _MAX_U32, _decode_fspath, _is_strict_int
@@ -87,14 +88,22 @@ def _loaded(module: str, attr: str) -> Any:
     return getattr(sys.modules.get(module), attr, None)
 
 
+def _swap_with_cv2(np: Any, source: Any) -> Any:
+    """OpenCV's packed copy of ``source`` with red and blue swapped, or ``None`` unless it returned exactly that."""
+    if (cv2 := sys.modules.get("cv2")) is None: return None
+    try:  # An incomplete or mocked module may lack any of these or answer with anything.
+        rgb = cv2.cvtColor(source, cv2.COLOR_BGR2RGB if source.shape[2] == 3 else cv2.COLOR_BGRA2RGBA)
+        if type(rgb) is np.ndarray and rgb.shape == source.shape and rgb.dtype == np.uint8 and rgb.flags.c_contiguous:
+            return None if np.may_share_memory(rgb, source) else rgb
+    except Exception: pass
+    return None
+
+
 def _swap_ndarray(source: Any) -> Any:
     """Copies a plain HWC ``uint8`` BGR/BGRA ndarray into a packed RGB/RGBA one."""
     np, (height, width, channels), strides = sys.modules["numpy"], source.shape, source.strides
-    if (convert := _loaded("cv2", "cvtColor")) is not None and strides[2] == 1 and strides[1] == channels and strides[0] >= width * channels:
-        try:
-            rgb = convert(source, _loaded("cv2", "COLOR_BGR2RGB" if channels == 3 else "COLOR_BGRA2RGBA"))
-            if type(rgb) is np.ndarray and rgb.shape == source.shape and rgb.dtype == np.uint8 and rgb.flags.c_contiguous: return rgb
-        except Exception: pass  # The NumPy copy below accepts every layout.
+    if strides[2] == 1 and strides[1] == channels and strides[0] >= width * channels and (rgb := _swap_with_cv2(np, source)) is not None:
+        return rgb
     rgb = np.empty(source.shape, dtype=np.uint8)
     # Whole rows, then red and blue over them, a few rows at a time so all three copies of a block stay in cache.
     rows = max(1, _SWAP_BLOCK_BYTES // (width * channels))
@@ -111,7 +120,8 @@ def _swap_bgr_bytes(raw: Union[bytes, bytearray, memoryview], width: int, height
     with memoryview(raw) as base, base.cast("B") as mv:
         row_bytes, stride = _check_buffer_len(len(mv), width, height, channels, stride_bytes, bgr=True)
         if (ndarray := _loaded("numpy", "ndarray")) is not None:
-            return _swap_ndarray(ndarray((height, width, channels), dtype="u1", buffer=mv, strides=(stride, channels, 1)))
+            # One row may declare any stride, also one too large for NumPy.
+            return _swap_ndarray(ndarray((height, width, channels), dtype="u1", buffer=mv, strides=(row_bytes if height == 1 else stride, channels, 1)))
         out = _pack_rows(mv, height, row_bytes, stride)
     out[::channels], out[2::channels] = out[2::channels], out[::channels]
     return out
@@ -211,18 +221,34 @@ def _is_pil_image(source: Any) -> bool:
     )
 
 
+def _has_pillow_pixels(source: Any) -> bool:
+    """Whether ``source`` is a Pillow image whose ``tobytes()`` is Pillow's own, so its storage is what that returns."""
+    image_type = _loaded("PIL.Image", "Image")
+    return isinstance(image_type, type) and isinstance(source, image_type) and getattr(source.tobytes, "__func__", None) is image_type.tobytes
+
+
 def _normalize_pillow(source: Any, *, bgr: bool, borrow: bool) -> MemoryImageSource:
     """Borrows a Pillow image's pixels when allowed and its storage is one packed block, else serializes them."""
+    # First of all: loading can change the mode and size (a TIFF with an orientation), and it reports decode errors.
+    if _has_pillow_pixels(source): source.load()
     mode = str(source.mode)
     img, channels = source if mode in ("RGB", "RGBA") else source.convert("RGB"), 4 if mode == "RGBA" else 3
-    if (image_type := _loaded("PIL.Image", "Image")) is None or not isinstance(img, image_type):
-        return _buffer_to_memory_source(img.tobytes(), *img.size, channels, 0, bgr=bgr)
+    if not _has_pillow_pixels(img): return _buffer_to_memory_source(img.tobytes(), *img.size, channels, 0, bgr=bgr)
     width, height, _, _ = _validate_dims(*img.size, channels, 0)
     if bgr: return _buffer_to_memory_source(img.tobytes("raw", "BGRA" if channels == 4 else "BGR"), width, height, channels, 0, bgr=False)
-    img.load()  # Decode errors surface here, never as a refused export.
     if borrow and (pixels := borrow_pixels(img, width, height)) is not None:
         return MemoryImageSource(pixels.ptr, width * height * 4, width, height, 4, 0, (img, pixels.owner))
     return _buffer_to_memory_source(img.tobytes(), width, height, channels, 0, bgr=False)
+
+
+def runs_no_user_code(source: Any) -> bool:
+    """Whether :func:`normalize_source` of ``source`` calls only the SDK, NumPy and Pillow, by its type.
+
+    Anything else, such as an object with its own ``tobytes()``, could change an image borrowed before it.
+    """
+    kind = type(source)
+    if kind in (tuple, ImageInput) or isinstance(source, (str, PurePath)) or kind is _loaded("numpy", "ndarray"): return True
+    return str(kind.__module__).partition(".")[0] == "PIL" and _has_pillow_pixels(source)
 
 
 def normalize_source(source: Any, *, bgr: bool = False, borrow: bool = True) -> NormalizedSource:

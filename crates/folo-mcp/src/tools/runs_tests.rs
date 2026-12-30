@@ -1,7 +1,8 @@
 //! `run_status` and `compare_runs` through `--server`: what overlaps, in which order results and errors come back.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use folo_api::{LogLevel, LogLine};
 use folo_server::store::{LogsQuery, MetricsQuery};
@@ -14,7 +15,7 @@ use super::results::json_len;
 use super::runs::drop_oldest;
 use crate::test_support::{TestHttp, api_err, call_err, call_ok, proxy_mcp, send_json};
 
-/// Opens for good once `need` callers wait at it.
+/// Opens for good once `need` callers have arrived at it.
 struct Gate {
     need: usize,
     arrived: Mutex<usize>,
@@ -22,43 +23,67 @@ struct Gate {
 }
 
 impl Gate {
-    fn pass(&self) -> bool {
-        let mut arrived = self.arrived.lock().unwrap();
-        *arrived += 1;
+    fn new(need: usize) -> Arc<Gate> {
+        Arc::new(Gate { need, arrived: Mutex::new(0), open: Condvar::new() })
+    }
+
+    fn arrive(&self) {
+        *self.arrived.lock().unwrap() += 1;
         self.open.notify_all();
-        let limit = Duration::from_secs(10);
+    }
+
+    /// Whether the gate opened within ten seconds.
+    fn wait(&self) -> bool {
+        let (arrived, limit) = (self.arrived.lock().unwrap(), Duration::from_secs(10));
         !self.open.wait_timeout_while(arrived, limit, |n| *n < self.need).unwrap().1.timed_out()
     }
 }
 
-/// The run routes of a `folo serve` with mock data. A metrics or log answer comes only after `need` of them were asked
-/// for at the same time, so a client that sends one request after another gets an error.
-fn gated_server(need: usize) -> TestHttp {
-    let gate = Arc::new(Gate { need, arrived: Mutex::new(0), open: Condvar::new() });
+/// Serves `answer(run id, "" | "metrics?…" | "logs?…")` for the run routes, each request on its own thread.
+fn run_server(answer: impl Fn(&str, &str) -> (&'static str, String) + Send + Sync + 'static) -> TestHttp {
+    let answer = Arc::new(answer);
     TestHttp::serve(None, move |stream, request, _| {
-        let (mut stream, gate) = (stream.try_clone().unwrap(), Arc::clone(&gate));
+        let (mut stream, answer) = (stream.try_clone().unwrap(), answer.clone());
         std::thread::spawn(move || {
-            fn answer<T: Serialize>(r: Result<T, crate::errors::Error>) -> (&'static str, String) {
-                match r {
-                    Ok(v) => ("200 OK", serde_json::to_string(&v).unwrap()),
-                    Err(e) => api_err("404 Not Found", &e.body.code, &e.body.message),
-                }
-            }
-            let store = MockStore::new();
             let path = request.line().split(' ').nth(1).unwrap().strip_prefix("/api/runs/").unwrap();
             let (id, part) = path.split_once('/').unwrap_or((path, ""));
-            let (status, body) = if part.is_empty() {
-                answer(store.get_run(id))
-            } else if !gate.pass() {
-                api_err("500 Internal Server Error", "internal", "the requests did not overlap")
-            } else if part.starts_with("metrics") {
-                answer(store.run_metrics(id, &MetricsQuery::every(u64::MAX)))
-            } else {
-                answer(store.run_logs(id, &LogsQuery::last(5000)))
-            };
+            let (status, body) = answer(id, part);
             send_json(&mut stream, status, &body);
         });
         true
+    })
+}
+
+/// What a `folo serve` with mock data answers.
+fn mock_answer(id: &str, part: &str) -> (&'static str, String) {
+    fn json<T: Serialize>(r: Result<T, crate::errors::Error>) -> (&'static str, String) {
+        match r {
+            Ok(v) => ("200 OK", serde_json::to_string(&v).unwrap()),
+            Err(e) => api_err("404 Not Found", &e.body.code, &e.body.message),
+        }
+    }
+    let store = MockStore::new();
+    if part.is_empty() {
+        json(store.get_run(id))
+    } else if part.starts_with("metrics") {
+        json(store.run_metrics(id, &MetricsQuery::every(u64::MAX)))
+    } else {
+        json(store.run_logs(id, &LogsQuery::last(5000)))
+    }
+}
+
+/// Mock data, but a metrics or log answer comes only after `need` of them were asked for at the same time, so a client
+/// that sends one request after another gets an error.
+fn gated_server(need: usize) -> TestHttp {
+    let gate = Gate::new(need);
+    run_server(move |id, part| {
+        if !part.is_empty() {
+            gate.arrive();
+            if !gate.wait() {
+                return api_err("500 Internal Server Error", "internal", "the requests did not overlap");
+            }
+        }
+        mock_answer(id, part)
     })
 }
 
@@ -96,6 +121,68 @@ async fn proxied_run_requests_overlap_and_keep_their_order() {
         call_err(&proxied, "run_status", json!({ "run_id": "missing_a" })).await.body.code,
         "run_not_found"
     );
+}
+
+/// The error of the first run comes back while a request for a later one is still unanswered, and so does that of
+/// the metrics while the log is.
+#[tokio::test]
+async fn an_error_does_not_wait_for_the_requests_after_it() {
+    let dir = TestDir::new("mcp-stalled");
+    let ids: Vec<String> = MockStore::new().list_runs().unwrap().into_iter().map(|r| r.id).take(2).collect();
+    for (tool, args, stalled) in [
+        ("compare_runs", json!({ "run_ids": ["missing", ids[0], ids[1]] }), 2),
+        ("run_status", json!({ "run_id": ids[0] }), 1),
+    ] {
+        let (asked, release, answered) = (Gate::new(stalled), Gate::new(1), Arc::new(AtomicUsize::new(0)));
+        let (asked_srv, release_srv, answered_srv) = (asked, release.clone(), answered.clone());
+        let server = run_server(move |id, part| {
+            // `compare_runs` stalls on the metrics of the runs it finds, `run_status` on the log.
+            if part.starts_with(if stalled == 2 { "metrics" } else { "logs" }) {
+                asked_srv.arrive();
+                release_srv.wait();
+                answered_srv.fetch_add(1, Ordering::SeqCst);
+            } else if id == "missing" || part.starts_with("metrics") {
+                asked_srv.wait();
+                return api_err("404 Not Found", "run_not_found", "the first error");
+            }
+            mock_answer(id, part)
+        });
+        let e = call_err(&proxy_mcp(&server.url, dir.path(), false), tool, args).await;
+        assert_eq!((e.body.code.as_str(), answered.load(Ordering::SeqCst)), ("run_not_found", 0), "{tool}");
+        release.arrive();
+    }
+}
+
+/// Once a run is known to be missing, the metrics of the runs after it are not asked for any more.
+#[tokio::test]
+async fn a_missing_run_cancels_the_requests_not_sent_yet() {
+    let dir = TestDir::new("mcp-cancelled");
+    let found = MockStore::new().list_runs().unwrap()[0].id.clone();
+    let (asked, release, metrics) = (Gate::new(1), Gate::new(1), Arc::new(AtomicUsize::new(0)));
+    let (release_srv, metrics_srv) = (release.clone(), metrics.clone());
+    let server = run_server(move |id, part| {
+        if !part.is_empty() {
+            metrics_srv.fetch_add(1, Ordering::SeqCst);
+        } else if id == "missing" {
+            asked.wait();
+        } else {
+            asked.arrive();
+            release_srv.wait();
+        }
+        mock_answer(id, part)
+    });
+    let proxied = proxy_mcp(&server.url, dir.path(), false);
+    let idle = Arc::strong_count(&proxied.inner.store);
+    let e = call_err(&proxied, "compare_runs", json!({ "run_ids": ["missing", found] })).await;
+    assert_eq!(e.body.code, "run_not_found");
+    release.arrive();
+    // The read of the second run holds the store until it is done.
+    let start = Instant::now();
+    while Arc::strong_count(&proxied.inner.store) > idle {
+        assert!(start.elapsed() < Duration::from_secs(20), "the second run is still being read");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(metrics.load(Ordering::SeqCst), 0);
 }
 
 /// Dropping log lines in one step keeps exactly what dropping them one at a time and measuring after each keeps.

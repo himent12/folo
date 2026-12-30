@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use folo_api::{LogLevel, LogLine, QueueRequest, Run, RunMetrics};
 use folo_server::store::{
@@ -16,7 +18,6 @@ use super::results::{
     MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, enum_word, json_len, out, page_of_window, page_window, short,
 };
 use crate::errors::{Error, invalid_arguments};
-use crate::fan_out;
 use crate::server::Inner;
 use crate::types::*;
 
@@ -167,19 +168,13 @@ impl Inner {
     pub(super) async fn run_status(&self, a: RunStatusArgs) -> Result<Output, Error> {
         check_range("log_lines", a.log_lines, 0, 200)?;
         let (id, n) = (a.run_id, a.log_lines as usize);
-        let remote = self.is_remote();
-        let (run, preemption, metrics, mut log) = self
-            .blocking(move |s| {
-                // The run first: metrics read before it could lack the last epoch of a run it calls finished.
-                let (run, preemption) = s.get_run_with_preemption(&id)?;
-                let (metrics, log) = fan_out::both(
-                    remote,
-                    || s.run_metrics(&id, &MetricsQuery::every(u64::MAX)),
-                    || s.run_logs(&id, &LogsQuery::last(WARNING_SCAN_LINES)),
-                );
-                Ok((run, preemption, metrics?, log?.lines))
-            })
-            .await?;
+        let of = id.clone();
+        // The run first: metrics read before it could lack the last epoch of a run it calls finished.
+        let (run, preemption) = self.blocking(move |s| s.get_run_with_preemption(&of)).await?;
+        let of = id.clone();
+        let metrics = self.start(move |s| s.run_metrics(&of, &MetricsQuery::every(u64::MAX)));
+        let log = self.start(move |s| s.run_logs(&id, &LogsQuery::last(WARNING_SCAN_LINES)));
+        let (metrics, mut log) = (metrics.await?, log.await?.lines);
         let cloud_preemption = preemption.map(|p| {
             crate::map_fields!(p => CloudPreemptionSummary {
                 retries, max_retries, recovering, preempted_instances
@@ -236,21 +231,46 @@ impl Inner {
         out(&crate::map_fields!(run => ReorderResult { status, queue_position; run_id: run.id }), summary)
     }
 
+    /// The runs of `ids` and their metrics, each run read at the same time as the others. Awaited in the order of
+    /// `ids`, so the error is the first failing run's, and it does not wait for the runs after it: their requests in
+    /// flight finish unseen, and the ones not sent yet never are.
+    async fn runs_with_metrics(&self, ids: Vec<String>) -> Result<Vec<(Run, RunMetrics)>, Error> {
+        let first_failed = Arc::new(AtomicUsize::new(usize::MAX));
+        let reads: Vec<_> = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let first_failed = first_failed.clone();
+                self.start(move |s| {
+                    let given_up = || first_failed.load(Ordering::SeqCst) < i;
+                    let read = || {
+                        if !given_up() {
+                            let run = s.get_run(&id)?;
+                            if !given_up() {
+                                return Ok(Some((run, s.run_metrics(&id, &MetricsQuery::every(u64::MAX))?)));
+                            }
+                        }
+                        Ok(None)
+                    };
+                    read().inspect_err(|_| {
+                        first_failed.fetch_min(i, Ordering::SeqCst);
+                    })
+                })
+            })
+            .collect();
+        let mut runs = Vec::with_capacity(reads.len());
+        for read in reads {
+            // Nothing is left out: only a run after a failed one gives up, and that error has returned by now.
+            runs.extend(read.await?);
+        }
+        Ok(runs)
+    }
+
     pub(super) async fn compare_runs(&self, a: CompareArgs) -> Result<Output, Error> {
         ensure_with((2..=8).contains(&a.run_ids.len()), || {
             format!("run_ids must hold 2 to 8 ids, got {}", a.run_ids.len())
         })?;
-        let ids = a.run_ids;
-        let workers = if self.is_remote() { ids.len() } else { 1 };
-        let runs: Vec<(Run, RunMetrics)> = self
-            .blocking(move |s| {
-                fan_out::map(workers, &ids, |id| {
-                    Ok((s.get_run(id)?, s.run_metrics(id, &MetricsQuery::every(u64::MAX))?))
-                })
-                .into_iter()
-                .collect()
-            })
-            .await?;
+        let runs = self.runs_with_metrics(a.run_ids).await?;
         let entries: Vec<_> = runs
             .iter()
             .map(|(run, m)| CompareEntry {
