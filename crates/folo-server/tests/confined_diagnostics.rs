@@ -94,6 +94,17 @@ async fn a_failed_registration_does_not_read_what_the_guard_refuses() {
     std::fs::write(denied_sub.join("secret.txt"), "top-secret-contents").unwrap();
     assert_eq!(fp_before, fp(&allowed_ds));
 
+    // The same in a folder large enough to be read on several threads.
+    let many = allowed_ds.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    (0..100).for_each(|i| std::fs::write(many.join(format!("{i:03}.txt")), "x").unwrap());
+    let fp_many = fp(&many);
+    assert_eq!(fp_many.files, 100);
+    std::fs::write(many.join("custom.yaml"), "refused").unwrap();
+    std::fs::create_dir_all(many.join("forbidden")).unwrap();
+    std::fs::write(many.join("forbidden/secret.txt"), "top-secret-contents").unwrap();
+    assert_eq!(fp_many, fp(&many));
+
     let fp_deep = fp(&t.join("b/forbidden/missing_a/missing_b"));
     assert_eq!((fp_deep.files, fp_deep.bytes, fp_deep.hash.as_str()), (0, 0, "cbf29ce484222325"));
 

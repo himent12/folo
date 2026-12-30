@@ -355,12 +355,13 @@ fn serial_fingerprint(dirs: &[PathBuf], exclude: &[PathBuf]) -> Fingerprint {
                     walk(root, &cur.join(n), ex, seen, out);
                 }
             }
-            Ok(md) => {
+            Ok(md) if md.is_file() => {
                 out.0.extend_from_slice(rel.as_bytes());
                 out.0.extend_from_slice(&md.len().to_le_bytes());
                 out.0.extend_from_slice(&mtime_nanos(&md).to_le_bytes());
                 (out.1, out.2) = (out.1 + 1, out.2 + md.len());
             }
+            Ok(_) => {}
             Err(_) => {
                 out.0.extend_from_slice(rel.as_bytes());
                 out.0.push(b'!');
@@ -403,8 +404,14 @@ fn fingerprint_tree(root: &Path) -> Vec<PathBuf> {
     use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
     #[cfg(windows)]
     use std::os::windows::fs::{symlink_dir, symlink_file};
-    let _ = symlink_file(root.join("nowhere"), root.join("many/0100-dangling"));
-    let _ = symlink_dir(root, root.join("many/0101-loop"));
+    for made in [
+        symlink_file(root.join("nowhere"), root.join("many/0100-dangling")),
+        symlink_dir(root, root.join("many/0101-loop")),
+    ] {
+        if let Err(e) = made {
+            eprintln!("note: fingerprints are tested without a symlink, which this user cannot make: {e}");
+        }
+    }
     vec![root.join("many/cache.json"), root.join("edge")]
 }
 
@@ -419,9 +426,19 @@ fn parallel_fingerprints_equal_the_serial_definition() {
         vec![root.join("few/0001 \u{e9}.txt")],
         vec![],
     ];
+    let pools = [1, 2, 8].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
     for dirs in &lists {
         for ex in [&[][..], &exclude] {
-            assert_eq!(Fingerprint::of(dirs, ex), serial_fingerprint(dirs, ex), "{dirs:?} without {ex:?}");
+            let want = serial_fingerprint(dirs, ex);
+            assert_eq!(Fingerprint::of(dirs, ex), want, "{dirs:?} without {ex:?}");
+            for pool in &pools {
+                // The last batch of a folder may be too small for the pool, or hold a single entry.
+                for batch in [1, PROBE_PAR_MIN, 2 * PROBE_PAR_MIN + 3, PROBE_BATCH] {
+                    let threads = pool.current_num_threads();
+                    let got = Fingerprint::on(dirs, ex, Some(pool), batch);
+                    assert_eq!(got, want, "{dirs:?} without {ex:?}: {threads} threads, batches of {batch}");
+                }
+            }
         }
     }
     assert_ne!(Fingerprint::of(&lists[0], &[]), Fingerprint::of(&lists[0], &exclude));

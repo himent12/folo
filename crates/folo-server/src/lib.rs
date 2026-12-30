@@ -58,8 +58,8 @@ pub use runs::STOP_REQUESTED;
 pub use store::Store;
 pub use tls::{TlsConfig, TlsError, TlsErrorKind};
 
-/// Level of the gzip answers. On this API's JSON it takes about a third of the time of the default (6) for 4-5% more
-/// bytes, so it is ahead on any link faster than a few Mbit/s; level 1 is faster still but 48-64% larger.
+/// Level of the gzip answers. Compressing this API's JSON takes about a third of the time of the default (6), for 4-5%
+/// more bytes, so it is ahead on any link faster than a few Mbit/s; level 1 is faster still but 48-64% larger.
 const GZIP_LEVEL: CompressionLevel = CompressionLevel::Precise(4);
 
 /// Which browser origins may call the API.

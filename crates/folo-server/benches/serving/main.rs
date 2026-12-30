@@ -56,17 +56,22 @@ impl Live {
     fn connect(&self) -> Conn {
         let s = TcpStream::connect(self.addr).unwrap();
         s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
         Conn { host: self.addr.to_string(), r: BufReader::with_capacity(256 * 1024, s) }
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
+        // Wait for the server's tasks: on Windows, a folder with a file still open in it cannot be deleted.
         if let Some(rt) = self.rt.take() {
-            rt.shutdown_background();
+            rt.shutdown_timeout(Duration::from_secs(10));
         }
     }
 }
+
+/// Longest silence from the server before the bench gives up.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One keep-alive HTTP/1.1 connection.
 struct Conn {
@@ -98,14 +103,23 @@ impl Conn {
         self.r.get_mut().write_all(&msg).unwrap();
     }
 
+    /// The next line, with its line ending. Panics when the server has closed the connection or says nothing for
+    /// [`READ_TIMEOUT`].
+    fn line(&mut self, line: &mut String) {
+        line.clear();
+        assert!(
+            self.r.read_line(line).expect("a line from the server") > 0,
+            "the server closed the connection"
+        );
+    }
+
     fn head(&mut self) -> (u16, Vec<(String, String)>) {
         let mut line = String::new();
-        self.r.read_line(&mut line).unwrap();
+        self.line(&mut line);
         let status = line.split(' ').nth(1).and_then(|s| s.parse().ok()).expect("a status line");
         let mut headers = Vec::new();
         loop {
-            line.clear();
-            self.r.read_line(&mut line).unwrap();
+            self.line(&mut line);
             let Some((k, v)) = line.trim_end().split_once(':') else { break };
             headers.push((k.to_ascii_lowercase(), v.trim().to_string()));
         }
@@ -119,8 +133,7 @@ impl Conn {
         if a.header("transfer-encoding") == Some("chunked") {
             let mut line = String::new();
             loop {
-                line.clear();
-                self.r.read_line(&mut line).unwrap();
+                self.line(&mut line);
                 let n = usize::from_str_radix(line.trim(), 16).unwrap();
                 let at = a.body.len();
                 a.body.resize(at + n + 2, 0);
@@ -169,10 +182,12 @@ fn sse() {
         let mut c = live.connect();
         c.send("GET", "/api/runs/run_bench/events", "Accept: text/event-stream\r\n", b"");
         assert_eq!(c.head().0, 200);
+        // Keep-alive comments end a silence without ending the wait, hence a deadline for the whole stream.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut line = String::new();
         while !line.starts_with("event: status") {
-            line.clear();
-            c.r.read_line(&mut line).unwrap();
+            assert!(Instant::now() < deadline, "no first event");
+            c.line(&mut line);
         }
         std::thread::sleep(Duration::from_millis(50));
         let (epoch, bursts) = (Instant::now(), 60usize);
@@ -191,8 +206,8 @@ fn sse() {
         });
         let mut lat = Vec::new();
         while lat.len() < bursts * per_burst {
-            line.clear();
-            c.r.read_line(&mut line).unwrap();
+            assert!(Instant::now() < deadline, "{} of {} events", lat.len(), bursts * per_burst);
+            c.line(&mut line);
             if let Some(at) = line.strip_prefix("data: {\"step\":").and_then(|s| s.split(',').next()) {
                 lat.push((epoch.elapsed().as_nanos() as u64 - at.parse::<u64>().unwrap()) as f64 / 1e6);
             }
