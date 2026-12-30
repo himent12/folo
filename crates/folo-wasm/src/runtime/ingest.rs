@@ -17,11 +17,22 @@ pub(crate) struct RgbaPool(RefCell<Vec<u8>>);
 
 impl RgbaPool {
     /// A buffer of exactly `len` bytes with unspecified contents, returned to the pool when dropped.
-    pub(crate) fn take(self: &Rc<Self>, len: usize) -> PooledBytes {
-        let mut buf = std::mem::take(&mut *self.0.borrow_mut());
-        buf.resize(len, 0);
-        PooledBytes { pool: self.clone(), buf }
+    pub(crate) fn take(self: &Rc<Self>, len: usize) -> Result<PooledBytes, String> {
+        let buf = with_len(std::mem::take(&mut *self.0.borrow_mut()), len)?;
+        Ok(PooledBytes { pool: self.clone(), buf })
     }
+}
+
+/// `buf` with length `len` and unspecified contents. A buffer that is too small is freed before its replacement is
+/// allocated at exactly `len` bytes: `Vec::resize` would keep both alive and ask for twice the old capacity, which
+/// wasm32 cannot address once that is 1 GiB. Running out of memory is an `Err`, not a trap.
+pub(crate) fn with_len(mut buf: Vec<u8>, len: usize) -> Result<Vec<u8>, String> {
+    if buf.capacity() < len {
+        buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| format!("cannot allocate {len} bytes"))?;
+    }
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
 /// An input frame owned by one call, across its `await`s.
@@ -132,16 +143,30 @@ mod tests {
     #[test]
     fn pool_reuses_storage_and_survives_overlapping_calls() {
         let pool = Rc::new(RgbaPool::default());
-        let first = pool.take(64);
+        let first = pool.take(64).unwrap();
         let storage = first.buf.as_ptr();
         drop(first);
-        let (again, overlapping) = (pool.take(48), pool.take(16));
+        let (again, overlapping) = (pool.take(48).unwrap(), pool.take(16).unwrap());
         assert_eq!((again.buf.as_ptr(), again.buf.len(), overlapping.buf.len()), (storage, 48, 16));
         assert_ne!(overlapping.buf.as_ptr(), storage);
         drop(again);
         drop(overlapping);
-        let kept = pool.take(64);
+        let kept = pool.take(64).unwrap();
         assert_eq!(kept.buf.as_ptr(), storage, "the larger buffer is the one kept");
-        assert_eq!(pool.take(0).buf.len(), 0);
+        assert_eq!(pool.take(0).unwrap().buf.len(), 0);
+    }
+
+    #[test]
+    fn pool_grows_to_the_exact_size_and_reports_an_impossible_one() {
+        let pool = Rc::new(RgbaPool::default());
+        for len in [1000, 1001, 1500] {
+            let taken = pool.take(len).unwrap();
+            assert_eq!((taken.buf.len(), taken.buf.capacity()), (len, len), "not doubled");
+        }
+        // One byte more than any allocation may hold, as a doubled 1 GiB buffer is on wasm32.
+        let len = isize::MAX as usize + 1;
+        let err = pool.take(len).err().expect("larger than the address space allows");
+        assert_eq!(err, format!("cannot allocate {len} bytes"));
+        assert_eq!(pool.take(8).unwrap().buf, [0; 8], "usable after a failure");
     }
 }

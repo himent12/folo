@@ -9,8 +9,8 @@ use super::engine::OmniEngine;
 use super::options::OmniLoadOptions;
 use crate::detector::err;
 use crate::runtime::{
-    BuiltEngine, RuntimeMeta, SharedModel, build_runtime_engine, load_gpu_runtime, load_latent_pair_generic,
-    load_owned_bytes_with_fallback, load_with_backend_fallback,
+    BuiltEngine, RuntimeMeta, SharedModel, build_runtime_engine, has_folo_header, load_gpu_runtime,
+    load_latent_pair_generic, load_owned_bytes_with_fallback, load_with_backend_fallback,
 };
 
 /// Maximum single-buffer allocation budget (256 MiB) for an omni checkpoint's frame, context, or memory.
@@ -28,6 +28,7 @@ impl OmniRuntime {
         if let Some(ref vae_bytes) = opts.vae_bytes {
             return load_with_backend_fallback(
                 opts.backend,
+                has_folo_header(&bytes) && has_folo_header(vae_bytes),
                 |_| {
                     let pair = load_latent_pair_generic(
                         &bytes,

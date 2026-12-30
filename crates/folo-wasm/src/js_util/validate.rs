@@ -242,8 +242,18 @@ pub(crate) fn validate_world_plan_option_ranges(map: &Map<String, Value>) -> Res
     Ok(())
 }
 
-pub(crate) fn parse_track_boxes_json(items: Vec<Value>) -> Result<Vec<TrackInputBox>, String> {
+/// One element of the `FoloTracker.update` array.
+pub(crate) enum ParsedBox {
+    Ready(TrackInputBox),
+    /// Not yet checked.
+    Json(Value),
+}
+
+/// Check and convert the elements still in JSON form. The first non-object or overflowing element is reported before
+/// any other error.
+pub(crate) fn finish_track_boxes(items: Vec<ParsedBox>) -> Result<Vec<TrackInputBox>, String> {
     for (i, item) in items.iter().enumerate() {
+        let ParsedBox::Json(item) = item else { continue };
         let Some(map) = item.as_object() else {
             return Err(format!("update: boxes[{i}] must be an object"));
         };
@@ -255,5 +265,17 @@ pub(crate) fn parse_track_boxes_json(items: Vec<Value>) -> Result<Vec<TrackInput
             }
         }
     }
-    serde_json::from_value(Value::Array(items)).map_err(|e| format!("update: invalid detection boxes: {e}"))
+    items
+        .into_iter()
+        .map(|item| match item {
+            ParsedBox::Ready(b) => Ok(b),
+            ParsedBox::Json(v) => {
+                serde_json::from_value(v).map_err(|e| format!("update: invalid detection boxes: {e}"))
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn parse_track_boxes_json(items: Vec<Value>) -> Result<Vec<TrackInputBox>, String> {
+    finish_track_boxes(items.into_iter().map(ParsedBox::Json).collect())
 }

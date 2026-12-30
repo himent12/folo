@@ -14,7 +14,7 @@ Model stepping against built-in environments.
 sh scripts/build-wasm.sh            # or: powershell -File scripts\build-wasm.ps1
 ```
 
-writes `apps/studio/public/folo-wasm/` (git-ignored): `folo_wasm.js` (an ES module), `folo_wasm_bg.wasm` (about 11.5 MB,
+writes `apps/studio/public/folo-wasm/` (git-ignored): `folo_wasm.js` (an ES module), `folo_wasm_bg.wasm` (about 11.6 MB,
 3.8 MB gzipped, after `wasm-opt`) and TypeScript declarations (`folo_wasm.d.ts`). Requirements: the `wasm32-unknown-unknown` target
 (the script adds it with rustup) and `wasm-bindgen-cli` at exactly the version of `wasm-bindgen` in `Cargo.lock`
 (`cargo install wasm-bindgen-cli --version <v> --locked`; the script looks on `PATH` and in `$FOLO_TOOLS/bin`).
@@ -600,8 +600,9 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   there.
 - **Memory.** `ModelFile::from_bytes` parses in place (no mmap in the browser); the wasm heap holds the file once
   while loading and the fused F32 model after. `FoloWorld` and `FoloOmni` with `backend: "auto"` check for a WebGPU
-  device before parsing, so a browser without one builds the model once, for the CPU, without a second copy of the
-  file. `FoloDetector` and `FoloOmni` each keep one idle input buffer between frames.
+  device before parsing, so a browser without one builds the model once, for the CPU. For a pixel-space model that
+  also saves the second copy of the file kept for the fallback; a latent model loaded with its VAE still copies both
+  files while parsing. `FoloDetector` and `FoloOmni` each keep one idle input buffer between frames.
 
 ## Performance
 folo-n at 640 (a 640 × 640 image, `rect` letterbox, conf 0.25, a small shapes model), median of 20 calls after 3

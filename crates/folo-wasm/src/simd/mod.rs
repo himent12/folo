@@ -146,8 +146,10 @@ pub(crate) fn neg_one_planar_to_rgba(planar: &[f32], width: u32, height: u32) ->
         let done = unsafe { wasm_simd::neg_one_planar_to_rgba_simd128(r, g, b, &mut rgba) };
         // The last `plane % 4` pixels go through the scalar converter as a frame of their own.
         let n = plane - done;
-        let tail: Vec<f32> = [r, g, b].iter().flat_map(|p| p[done..].iter().copied()).collect();
-        rgba[done * 4..].copy_from_slice(&folo_world::codec::neg_one_planar_to_rgba(&tail, n as u32, 1)?);
+        if n > 0 {
+            let tail: Vec<f32> = [r, g, b].iter().flat_map(|p| p[done..].iter().copied()).collect();
+            rgba[done * 4..].copy_from_slice(&folo_world::codec::neg_one_planar_to_rgba(&tail, n as u32, 1)?);
+        }
         return Ok(rgba);
     }
     folo_world::codec::neg_one_planar_to_rgba(planar, width, height)

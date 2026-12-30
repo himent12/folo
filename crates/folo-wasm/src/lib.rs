@@ -139,7 +139,7 @@ impl FoloDetector {
             return Err(len_err(byte_len));
         }
         let opts: O = parse_options(options_.as_ref())?;
-        let mut pooled = self.pool.take(expected);
+        let mut pooled = self.pool.take(expected).map_err(|e| js_err(format!("{op}: {e}")))?;
         if let Some(view) = view {
             if view.length() as usize != expected {
                 return Err(len_err(view.length() as usize));

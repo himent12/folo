@@ -1,7 +1,7 @@
 name: wasm
 # folo-wasm (FOLO in the browser, docs/WASM.md) for wasm32: clippy, then the release build and its JS bindings
-# through scripts/build-wasm.sh, exactly as Studio would build it. It runs when folo-wasm, a crate it depends on, the
-# lock file or the build script changes, and on every push to main.
+# through scripts/build-wasm.sh, exactly as Studio would build it, and the checks that need only that build. It runs
+# when folo-wasm, a crate it depends on, the lock file or the build script changes, and on every push to main.
 on:
   pull_request:
     paths:
@@ -54,8 +54,10 @@ jobs:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
       - run: cargo clippy --target wasm32-unknown-unknown -p folo-wasm -- -D warnings
       - run: sh scripts/build-wasm.sh
-      # The documented JS API type-checks against the generated declarations.
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # How the module reads JS values: no browser or model file, about a second.
+      - run: node crates/folo-wasm/tests/js_api.mjs
+      # The documented JS API type-checks against the generated declarations.
       - run: npx --yes -p typescript@6.0 tsc -p crates/folo-wasm/demo/tsconfig.json

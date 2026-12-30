@@ -16,7 +16,7 @@ use crate::detector::{Backend, err};
 use crate::world::{WorldPrecision, WorldPrecisionChoice};
 
 pub(crate) use codec::*;
-pub(crate) use ingest::{PooledBytes, RgbaFrame, RgbaPool};
+pub(crate) use ingest::{PooledBytes, RgbaFrame, RgbaPool, with_len};
 
 /// Implement `pub const fn as_str(self) -> &'static str` and optional [`std::fmt::Display`] for an enum.
 macro_rules! impl_enum_str {

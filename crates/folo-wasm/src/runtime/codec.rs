@@ -186,9 +186,11 @@ where
     Fut: Future<Output = Result<T, String>>,
     BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
 {
+    let readable = has_folo_header(&bytes);
     let mut raw = Some(bytes);
     load_with_backend_fallback(
         backend,
+        readable,
         |keep_source| {
             let buf = if keep_source {
                 raw.as_ref().expect("bytes available for first load").clone()
@@ -287,10 +289,17 @@ pub(crate) fn cpu_precision_fallback(precision: WorldPrecisionChoice) -> Option<
         .then(|| "f16 inference requires GPU with shader-f16; running in f32".to_string())
 }
 
+/// Whether `file` starts with a complete `.folo` header. Reads the header only, never the tensors.
+pub(crate) fn has_folo_header(file: &[u8]) -> bool {
+    folo_nn::io::safetensors::Container::parse(file).is_ok()
+}
+
 /// Try loading onto WebGPU when `backend != Cpu`, falling back to CPU on `BackendChoice::Auto`.
-/// `parse` receives `keep_source`: `true` only when a second CPU fallback parse may still be needed.
+/// `parse` receives `keep_source`: `true` only when a second CPU fallback parse may still be needed. When not
+/// `readable` ([`has_folo_header`]), `parse` is known to fail, so its error is returned without a WebGPU check first.
 pub(crate) async fn load_with_backend_fallback<M, T, Parse, LoadGpu, Fut, BuildCpu>(
     backend: BackendChoice,
+    readable: bool,
     parse: Parse,
     load_gpu: LoadGpu,
     build_cpu: BuildCpu,
@@ -301,7 +310,12 @@ where
     Fut: Future<Output = Result<T, String>>,
     BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
 {
-    let probe = async || folo_gpu::init_async().await.map(drop).map_err(err);
+    let probe = async || {
+        if !readable {
+            return Err("not a .folo file".into());
+        }
+        folo_gpu::init_async().await.map(drop).map_err(err)
+    };
     load_with_probe(backend, probe, parse, load_gpu, build_cpu).await
 }
 

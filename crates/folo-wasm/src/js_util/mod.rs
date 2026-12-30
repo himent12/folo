@@ -1,4 +1,5 @@
-//! Safe JS reflection, typed-array copies, action/box parsing, and JS object packing helpers.
+//! JS values in and out of the bindings: safe reflection and JSON conversion of options (`validate.rs` checks them),
+//! detection boxes (`track.rs`), frame and byte-buffer copies, actions, and packing results into JS objects.
 
 mod track;
 mod validate;
@@ -12,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
-use crate::runtime::{PooledBytes, RgbaPool};
+use crate::runtime::{PooledBytes, RgbaPool, with_len};
 use crate::tracker::TrackerOptions;
 use crate::world::{WorldLoadOptions, WorldPlanOptions, WorldStepOptions};
 
@@ -33,22 +34,36 @@ extern "C" {
     fn is_array(v: &JsValue) -> Result<bool, JsValue>;
     #[wasm_bindgen(js_namespace = Object, js_name = keys, catch)]
     fn object_keys(v: &JsValue) -> Result<js_sys::Array, JsValue>;
+
+    /// Any JS object, for its `toJSON` property.
+    type MaybeToJson;
+    #[wasm_bindgen(method, getter, catch, js_name = toJSON)]
+    fn to_json(this: &MaybeToJson) -> Result<JsValue, JsValue>;
 }
 
 pub(crate) fn is_js_array(v: &JsValue) -> Result<bool, JsValue> {
     is_array(v).map_err(|_| js_err("options are not readable"))
 }
 
-fn for_each_own_prop(
+fn own_keys(cur: &JsValue) -> Result<js_sys::Array, JsValue> {
+    object_keys(cur).map_err(|_| js_err("options are not readable"))
+}
+
+fn unreadable_prop(name: &str) -> JsValue {
+    js_err(format!("invalid options: cannot read property `{name}`"))
+}
+
+/// Read the properties `keys[from..]` of `cur` in order, each once.
+fn for_each_prop(
     cur: &JsValue,
+    keys: &js_sys::Array,
+    from: u32,
     mut f: impl FnMut(String, JsValue) -> Result<(), JsValue>,
 ) -> Result<(), JsValue> {
-    let keys = object_keys(cur).map_err(|_| js_err("options are not readable"))?;
-    for i in 0..keys.length() {
+    for i in from..keys.length() {
         let key = keys.get(i);
         let Some(name) = key.as_string() else { continue };
-        let prop = Reflect::get(cur, &key)
-            .map_err(|_| js_err(format!("invalid options: cannot read property `{name}`")))?;
+        let prop = Reflect::get(cur, &key).map_err(|_| unreadable_prop(&name))?;
         f(name, prop)?;
     }
     Ok(())
@@ -58,8 +73,7 @@ fn maybe_to_json(v: &JsValue) -> Result<Option<JsValue>, JsValue> {
     if !v.is_object() {
         return Ok(None);
     }
-    let to_json = Reflect::get(v, &"toJSON".into())
-        .map_err(|_| js_err("invalid options: cannot read property `toJSON`"))?;
+    let to_json = v.unchecked_ref::<MaybeToJson>().to_json().map_err(|_| unreadable_prop("toJSON"))?;
     let Ok(func) = to_json.dyn_into::<js_sys::Function>() else {
         return Ok(None);
     };
@@ -131,9 +145,19 @@ pub(crate) fn js_to_json_value_with(
     if depth > 8 {
         return Err(js_err("invalid options: object nesting too deep"));
     }
-    let owned = maybe_to_json(v)?;
-    let cur = owned.as_ref().unwrap_or(v);
+    match maybe_to_json(v)? {
+        Some(replaced) => js_content_to_json(&replaced, path, depth, reject_omitted),
+        None => js_content_to_json(v, path, depth, reject_omitted),
+    }
+}
 
+/// [`js_to_json_value_with`] for a value whose `toJSON` was already looked up.
+fn js_content_to_json(
+    cur: &JsValue,
+    path: &str,
+    depth: usize,
+    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
+) -> Result<Option<Value>, JsValue> {
     if cur.is_undefined() || cur.is_function() || cur.is_symbol() {
         return Ok(None);
     }
@@ -149,10 +173,7 @@ pub(crate) fn js_to_json_value_with(
     if !cur.is_object() {
         return Err(js_err("invalid options: unsupported JS value"));
     }
-    if cur.is_instance_of::<js_sys::Number>()
-        || cur.is_instance_of::<js_sys::JsString>()
-        || cur.is_instance_of::<js_sys::Boolean>()
-    {
+    if is_boxed_primitive(cur) {
         let unwrap_err = |_| js_err(format!("invalid options: cannot unwrap {path}"));
         let value_of = Reflect::get(cur, &"valueOf".into())
             .map_err(unwrap_err)?
@@ -183,16 +204,34 @@ pub(crate) fn js_to_json_value_with(
         return Ok(Some(Value::Array(items)));
     }
     let mut map = Map::new();
-    for_each_own_prop(cur, |name, prop| {
-        let child = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-        if let Some(val) = js_to_json_value_with(&prop, &child, depth + 1, reject_omitted)? {
-            map.insert(name, val);
-        } else {
-            reject_omitted(path, &name, prop.is_undefined()).map_err(js_err)?;
-        }
-        Ok(())
+    for_each_prop(cur, &own_keys(cur)?, 0, |name, prop| {
+        insert_json_prop(&mut map, name, &prop, path, depth, reject_omitted)
     })?;
     Ok(Some(Value::Object(map)))
+}
+
+/// Convert property `name` of the object at `path` and add it to `map`, unless JSON omits it.
+fn insert_json_prop(
+    map: &mut Map<String, Value>,
+    name: String,
+    prop: &JsValue,
+    path: &str,
+    depth: usize,
+    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
+) -> Result<(), JsValue> {
+    let child = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
+    if let Some(val) = js_to_json_value_with(prop, &child, depth + 1, reject_omitted)? {
+        map.insert(name, val);
+    } else {
+        reject_omitted(path, &name, prop.is_undefined()).map_err(js_err)?;
+    }
+    Ok(())
+}
+
+fn is_boxed_primitive(v: &JsValue) -> bool {
+    v.is_instance_of::<js_sys::Number>()
+        || v.is_instance_of::<js_sys::JsString>()
+        || v.is_instance_of::<js_sys::Boolean>()
 }
 
 fn json_number_from_f64(f: f64, path: &str) -> Result<Value, JsValue> {
@@ -252,7 +291,7 @@ pub(crate) fn parse_load_options_with_vae<T: DeserializeOwned + Default>(
     };
     let mut map = Map::new();
     let mut vae_bytes = None;
-    for_each_own_prop(cur, |name, prop| {
+    for_each_prop(cur, &own_keys(cur)?, 0, |name, prop| {
         if name == "vaeBytes" {
             if js_present(Some(&prop)).is_some() {
                 if !allow_vae_bytes {
@@ -452,9 +491,9 @@ pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
     Ok(view.map_or_else(Vec::new, |v| v.to_vec()))
 }
 
-/// A plain owned buffer for [`copy_exact_rgba`].
-pub(crate) fn zeroed(len: usize) -> Vec<u8> {
-    vec![0; len]
+/// A new buffer for [`copy_exact_rgba`].
+pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, String> {
+    with_len(Vec::new(), len)
 }
 
 /// Take an `expected`-byte buffer from `alloc` before re-acquiring the view so any wasm memory growth detaching `v`
@@ -463,11 +502,11 @@ fn copy_detached_safe_bytes<B: AsMut<[u8]>>(
     v: &JsValue,
     expected: usize,
     op: &str,
-    alloc: impl FnOnce(usize) -> B,
+    alloc: impl FnOnce(usize) -> Result<B, String>,
     empty_err: impl FnOnce() -> String,
     detach_err: impl FnOnce(usize) -> String,
 ) -> Result<B, JsValue> {
-    let mut out = alloc(expected);
+    let mut out = alloc(expected).map_err(|e| js_err(format!("{op}: {e}")))?;
     let (view, post_len) = byte_view(v, op)?;
     let Some(view) = view else {
         return Err(js_err(empty_err()));
@@ -485,7 +524,7 @@ pub(crate) fn copy_exact_rgba<B: AsMut<[u8]>>(
     w: u32,
     h: u32,
     op: &str,
-    alloc: impl FnOnce(usize) -> B,
+    alloc: impl FnOnce(usize) -> Result<B, String>,
 ) -> Result<B, JsValue> {
     let (_, byte_len) = byte_view(v, op)?;
     if byte_len != expected {

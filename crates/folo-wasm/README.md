@@ -42,6 +42,7 @@ module from `folo-wasm/folo_wasm.js` under its base URL (`apps/studio/src/lib/in
 | `tests/tracker.rs` | Native tracker integration tests: ByteTrack parity with `folo_vision::ByteTracker`, multi-frame ID persistence, stage-2 low-confidence occlusion recovery, coasting/retirement, `min_hits`, `class_aware`, `reset()`, end-to-end `folo2` → `Tracker`, and invalid config rejection |
 | `tests/world.rs` | Native world-model integration tests: pixel-space & VAE latent-space (`load_with_vae`) CPU & WebGPU loading, bit-exact RGBA / reward / done parity against native `RolloutEngine` (discrete & continuous, Euler/Midpoint/Heun + CFG, recurrent `SpatialMemoryCell`, rectangular `WxH`), `reset_rgba` & `reset_env` shadow-env parity, O(1) `fork` / `restore` / `drop_snapshot` + eviction, `f16`, MPC `plan` / `plan_and_step` parity across CPU & WebGPU (`Exhaustive`, `Beam`, `Cem`, `Mppi`), and invalid option/file/VAE-mismatch rejection |
 | `tests/omni/` | Native FOLO-Omni integration tests (`main.rs`, `policy.rs`, `letterbox_passive.rs`): pixel-space & paired `WorldVae` latent-space CPU & WebGPU loading (including F16 exported weights & malformed/mismatched byte rejection), `detect_rgba` parity & resizing (`Stretch` vs aspect-preserving `Letterbox` on non-square frames), `reset_env` / `reset_rgba` + `step_async` + O(1) snapshots, streaming `detect_next_rgba` (`use_predictive_fusion`, `fit_mode`), action-free `anticipate_passive_async` non-destructive live-state preservation & horizon bounds, `plan_and_step` across all `OmniPlanObjective` variants, and v1/v2 `omni-rl` policy lifecycle |
+| `tests/js_api.mjs` | How the built module reads JS values, in plain Node (no browser or model file): `FoloTracker.update` getters, `toJSON`, aliases, error messages and signed zeros, and `auto` loads rejecting files without a `.folo` header before any WebGPU check. Runs in `wasm.yml` |
 | `demo/index.html` | A standalone page: pick a model and an image, pick the backend, detect, benchmark |
 | `demo/test.mjs` | End-to-end check in headless Chrome (Playwright): each backend, latency, boxes against `folo predict --json` |
 | `demo/api-check.ts`, `demo/tsconfig.json` | Type-checks the documented JS API (`FoloDetector`, `FoloTracker`, `FoloWorld`, `FoloOmni`) against the generated declarations |
@@ -81,7 +82,8 @@ rustup when missing) and `wasm-bindgen-cli` at exactly the `wasm-bindgen` versio
 
 ```sh
 cargo test -p folo-wasm                                  # native: CPU path, GPU path, JSON shape, options
-sh scripts/build-wasm.sh && apps/studio/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
+sh scripts/build-wasm.sh && node crates/folo-wasm/tests/js_api.mjs   # the module's JS inputs, in Node
+apps/studio/node_modules/.bin/tsc -p crates/folo-wasm/demo/tsconfig.json
 node crates/folo-wasm/demo/test.mjs --model shapes-n.folo --image img.jpg [--expect native.json]
 ```
 

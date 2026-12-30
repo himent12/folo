@@ -221,6 +221,7 @@ fn fit_rgba(
     scratch: &mut RgbaScratch,
 ) {
     let [rw, rh] = win.resized;
+    assert!(rw > 0 && rh > 0, "cannot fit a {w}x{h} frame into an empty {rw}x{rh} window");
     canvas.pad_rows(0..win.top);
     canvas.pad_rows(win.top + rh..win.out[1]);
 
