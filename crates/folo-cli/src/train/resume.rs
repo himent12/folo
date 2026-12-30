@@ -220,6 +220,12 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
                 return Err(invalid_config("--weights cannot change a resumed run (it continues from its checkpoint)")
                     .hint("leave --weights out to resume the run, or start a new run from those weights without --resume"));
             }
+            "recipe" => {
+                return Err(invalid_config(
+                    "--recipe cannot be used with --resume (a resumed run keeps its checkpoint's settings)",
+                )
+                .hint("leave --recipe out to resume the run, or start a new run without --resume"));
+            }
             _ => continue,
         };
         check_pair(k, stored_value, given)?;

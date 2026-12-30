@@ -2,8 +2,9 @@
 
 use folo_data::AugmentConfig;
 use folo_nn::optim::{
-    AUTO_RULE, AUTO_V2_SCRATCH_LR0, MuonGeoMode, OptimContract, OptimKind, auto_optimizer_rule,
-    effective_weight_decay,
+    AUTO_RULE, AUTO_V2_SCRATCH_LR0, AUTO_VIT_BACKBONE_LAYER_DECAY, AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_LR0,
+    AUTO_VIT_MOMENTUM, AUTO_VIT_WARMUP_BIAS_LR, AUTO_VIT_WEIGHT_DECAY, MuonGeoMode, OptimContract, OptimKind,
+    auto_optimizer_rule, effective_weight_decay,
 };
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,9 @@ use crate::error::{Error, Result};
 use crate::loss::{BoxLossKind, LossConfig};
 use crate::model::HeadMode;
 
+mod recipe;
 mod validate;
+pub use recipe::TrainRecipe;
 pub use validate::resolve_device;
 
 /// Default box loss gain paired with [`BoxLossKind::Rpiou`] in the unified FOLO training recipe (docs/MODEL.md §11.5).
@@ -27,7 +30,9 @@ pub const DEFAULT_DFL_OT_WEIGHT: f32 = 0.25;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OptimizerChoice {
-    /// MuSGD for every run (`auto_rule` 4–6; rule 6 raises `lr0` to `0.012` for `folo2-*` from scratch), §8.2.
+    /// MuSGD for CNN runs (`auto_rule` 4–7; rule 6 raises `lr0` to `0.012` for `folo2-*` from scratch), and
+    /// AdamW (`lr0 = 5e-4`, `wd = 0.05`, `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`) for
+    /// ViT-backbone `folo2-*` runs (`auto_rule >= 7`), §8.2.
     #[default]
     Auto,
     /// SGD with Nesterov momentum.
@@ -136,6 +141,10 @@ pub struct TrainConfig {
     pub momentum: f64,
     /// Weight decay before the batch scaling of §8.2.
     pub weight_decay: f64,
+    /// Whether `weight_decay` (or `wd_eff`) was explicitly set (e.g. by [`TrainRecipe::Vit`] or `--set`),
+    /// preventing `auto_rule >= 7` ViT auto-substitution from overriding explicit values like `0.0005` / `0.004`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weight_decay_explicit: bool,
     /// Warmup length in epochs (§8.4).
     pub warmup_epochs: f64,
     /// Warmup floor in iterations (0 by default; missing in older configs defaults to 100).
@@ -225,6 +234,11 @@ pub struct TrainConfig {
     /// Per-stage LR decay toward the input, in (0, 1]. One preserves flat backbone groups.
     #[serde(skip_serializing_if = "is_one")]
     pub backbone_layer_decay: f64,
+    /// Whether `backbone_lr_scale` or `backbone_layer_decay` was explicitly set (e.g. by
+    /// [`TrainRecipe::Vit`] or `--set`), preventing `auto_rule >= 7` ViT auto-substitution from
+    /// overriding explicit `(1.0, 1.0)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backbone_lr_explicit: bool,
     /// Number of initial epochs during which `backbone.*` weights and BN running stats stay frozen
     /// ([`TrainConfig::ema_bn_recalibrate_batches`] also keeps `backbone.*` BN layers frozen in eval
     /// mode during these epochs).
@@ -390,6 +404,7 @@ impl Default for TrainConfig {
             lrf: 0.01,
             momentum: 0.937,
             weight_decay: 0.0005,
+            weight_decay_explicit: false,
             warmup_epochs: 3.0,
             warmup_floor: 0,
             warmup_momentum: 0.8,
@@ -429,6 +444,7 @@ impl Default for TrainConfig {
             cls_lr_close_scale: 1.0,
             backbone_lr_scale: 1.0,
             backbone_layer_decay: 1.0,
+            backbone_lr_explicit: false,
             freeze_backbone_epochs: 0,
             auto_batch: false,
             auto_batch_target: super::DEFAULT_AUTO_BATCH_UTILIZATION,
@@ -626,10 +642,37 @@ impl TrainConfig {
         self.resolve_optimizer(n_train, num_classes).to_api(self, accumulate, spe as u64)
     }
 
+    /// Whether `optimizer: auto` resolves to the ViT AdamW + LLRD rule (`auto_rule >= 7`, docs/MODEL.md §8.2).
+    pub fn uses_auto_vit(&self) -> bool {
+        self.optimizer == OptimizerChoice::Auto && self.auto_rule >= 7 && self.v2_vit_backbone.is_some()
+    }
+
+    /// Effective `(backbone_lr_scale, backbone_layer_decay)` after applying `auto` rule 7 ViT defaults.
+    ///
+    /// Explicit user overrides (including explicit `1.0` when `backbone_lr_explicit` is set) are preserved verbatim.
+    pub fn resolved_backbone_lr(&self) -> (f64, f64) {
+        if self.uses_auto_vit()
+            && !self.backbone_lr_explicit
+            && self.backbone_lr_scale == 1.0
+            && self.backbone_layer_decay == 1.0
+        {
+            (AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_BACKBONE_LAYER_DECAY)
+        } else {
+            (self.backbone_lr_scale, self.backbone_layer_decay)
+        }
+    }
+
     /// The optimizer this config trains with on `n_train` images of `num_classes` classes (§8.2 `auto`).
     pub fn resolve_optimizer(&self, n_train: usize, num_classes: usize) -> ResolvedOptim {
         let configured = folo_nn::optim::MuSgdWeights { muon: self.musgd.muon, sgd: self.musgd.sgd };
         let mut resolved = match self.optimizer {
+            OptimizerChoice::Auto if self.uses_auto_vit() => ResolvedOptim {
+                kind: OptimKind::AdamW,
+                lr0: AUTO_VIT_LR0,
+                momentum: AUTO_VIT_MOMENTUM,
+                warmup_bias_lr: AUTO_VIT_WARMUP_BIAS_LR,
+                musgd: configured,
+            },
             OptimizerChoice::Auto => {
                 let a = auto_optimizer_rule(
                     self.auto_rule,
@@ -697,6 +740,16 @@ impl TrainConfig {
 
     /// Resolved `(decoupled_wd, cautious_wd, effective_wd)` for `resolved_kind`.
     pub(crate) fn resolved_wd_mode(&self, kind: OptimKind, acc: usize) -> (bool, bool, f64) {
+        if self.uses_auto_vit() && kind == OptimKind::AdamW {
+            let untouched_default = (self.weight_decay - FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12
+                || (self.weight_decay - 0.0005).abs() < 1e-12;
+            let wd = if self.wd_eff.is_none() && !self.weight_decay_explicit && untouched_default {
+                effective_weight_decay(AUTO_VIT_WEIGHT_DECAY, self.batch, acc, self.nbs)
+            } else {
+                self.effective_wd(acc)
+            };
+            return (false, false, wd);
+        }
         if self.optimizer == OptimizerChoice::Auto
             && self.auto_rule <= 3
             && kind == OptimKind::AdamW

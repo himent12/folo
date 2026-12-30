@@ -61,6 +61,8 @@ fn weights_names_export_and_coco_val() {
         &t.ok("describe @runs/tuned/weights/last.folo"),
         json!({"rank_table":false, "edge_table":false}),
     );
+    assert_eq!(t.ok("val --model folo-n --data {1} --workers 1 --no-embedded-tables")["coco"], Value::Null);
+    std::fs::copy(t.join("base-weights.folo"), cache.join("folo-n.folo")).unwrap();
     assert_eq!(t.ok("val --model folo-n --data {1} --workers 1")["coco"], Value::Null);
 
     t.usage("val --model @base-weights.folo --data {1} --coco");

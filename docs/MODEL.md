@@ -1017,14 +1017,22 @@ and the recipe in `folo.train` so resume can restore the same grouping and sched
 
 Effective weight decay: `wd = weight_decay · batch · accumulate / nbs`.
 
-`auto` (rule 6): MuSGD (below) with `lr0 = 0.012` (`folo_nn::optim::AUTO_V2_SCRATCH_LR0`) for FOLO v2 (`folo2-*`)
-runs trained from scratch and `lr0 = 0.01` for all other runs (v1 `folo-*` runs and any transfer fine-tune), with
-`momentum = 0.937` and `warmup_bias_lr = 0.1` for every run, short or long; from scratch with the step weights
-`muon = sgd = 0.5` (`folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS`, the defaults of Ultralytics' `MuSGD` class), from
-pretrained weights with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0, the reference trainer's). Whether a run starts
-from weights is `TrainConfig.transfer`, which the trainer sets from `--weights` and stores with the run, so a resume
-resolves the same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`, `momentum`, `warmup_bias_lr` and `musgd.*` as given.
-Rule 5 is rule 6 with `lr0 = 0.01` for every run; rule 4 is rule 5 with `musgd.*` for every run.
+`auto` (rule 7):
+- For FOLO v2 ViT+STA runs (`v2_vit_backbone` set directly or inherited from `--weights`): **AdamW** with `lr0 = 5e-4`
+  (`folo_nn::optim::AUTO_VIT_LR0`), `β1 = 0.9` (`AUTO_VIT_MOMENTUM`), `warmup_bias_lr = 0.0` (`AUTO_VIT_WARMUP_BIAS_LR`),
+  `weight_decay = 0.05` (`AUTO_VIT_WEIGHT_DECAY`, clearing SGD `decoupled_wd`/`cautious_wd` flags automatically), and
+  default differential backbone LR `backbone_lr_scale = 0.5` (`AUTO_VIT_BACKBONE_LR_SCALE`) with layer-wise decay
+  `backbone_layer_decay = 0.85` (`AUTO_VIT_BACKBONE_LAYER_DECAY`) whenever both are left at `1.0` (explicit overrides on
+  `weight_decay`, `wd_eff`, `backbone_lr_scale`, or `backbone_layer_decay` are respected).
+- For all CNN runs (`v2_vit_backbone = None`): identical to rule 6 — MuSGD (below) with `lr0 = 0.012`
+  (`folo_nn::optim::AUTO_V2_SCRATCH_LR0`) for FOLO v2 (`folo2-*`) runs trained from scratch and `lr0 = 0.01` for all
+  other runs (v1 `folo-*` runs and any transfer fine-tune), with `momentum = 0.937` and `warmup_bias_lr = 0.1` for every
+  run, short or long; from scratch with the step weights `muon = sgd = 0.5` (`folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS`,
+  the defaults of Ultralytics' `MuSGD` class), from pretrained weights with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0,
+  the reference trainer's). Whether a run starts from weights is `TrainConfig.transfer`, which the trainer sets from
+  `--weights` and stores with the run, so a resume resolves the same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`,
+  `momentum`, `warmup_bias_lr` and `musgd.*` as given. Rule 6 is rule 7 without the ViT AdamW branch; rule 5 is rule 6
+  with `lr0 = 0.01` for every run; rule 4 is rule 5 with `musgd.*` for every run.
 
 Why the step weights (docs/notes/hill/r2-learn.md): from scratch 0.5 / 0.5 trains folo-n on the COCO proxy to AP 0.1234
 against 0.1135 with 0.2 / 1.0 (three seeds each, every seed above every other; Ultralytics 8.4.198's own MuSGD on
@@ -1045,7 +1053,8 @@ Rule 3: `iterations = ceil(N_train / max(batch, nbs)) · epochs`. If `iterations
 `lr0 = max(round(0.002 · 5 / (4 + nc), 6), 0.001)` and `β1 = 0.9` (e.g. 0.00125 for `nc = 4`, 0.001 from `nc = 6`
 on, so 0.001 for `nc = 80`). In both cases `warmup_bias_lr = 0.0`.
 
-`TrainConfig.auto_rule` (current: 6) versions this rule: rule 6 is rule 5 with `lr0 = 0.012` (`AUTO_V2_SCRATCH_LR0`)
+`TrainConfig.auto_rule` (current: 7) versions this rule: rule 7 adds automatic ViT AdamW + LLRD resolution when
+`v2_vit_backbone` is active; rule 6 is rule 5 with `lr0 = 0.012` (`AUTO_V2_SCRATCH_LR0`)
 for FOLO v2 (`folo2-*`) runs trained from scratch (`transfer = false`, see §11.5; v1 `folo-*` runs and `folo2-*`
 transfer runs keep `lr0 = 0.01`); rules 5, 4 and 3 are the above; rule 2 picks SGD (`lr0 = 0.01`,
 `momentum = 0.9`) instead of MuSGD for long runs; rule 1 is rule 2 without the AdamW floor. On the COCO proxy of
@@ -2539,10 +2548,25 @@ checkpoints keep their stored config via `TrainConfig::default()`, and every key
    SGD/MuSGD runs (`Auto`, `Sgd`, `Musgd`; omitted automatically when `optimizer = adamw`, which keeps `0.0005`
    standard AdamW decay). Because `weight_decay` is set directly (`wd_eff = None`), standard §8.2 batch scaling and
    `--set weight_decay=...` overrides continue to work normally.
-6. **`auto_rule = 6` (`AUTO_V2_SCRATCH_LR0 = 0.012`):** under `optimizer = auto`, `folo2-*` runs trained from scratch
-   (`transfer = false`) resolve to `lr0 = 0.012` (with MuSGD step weights `0.5 / 0.5`), while transfer fine-tuning
-   (`transfer = true`) and v1 (`folo-*`) runs keep `lr0 = 0.01`, and `auto_rule <= 5` checkpoints keep their
-   historical rule's LR (`0.01` for rules 4–5 and long runs, or the AdamW fit for short runs under rules 1–3).
+6. **`auto_rule = 7` (`AUTO_V2_SCRATCH_LR0 = 0.012` on CNN, `AUTO_VIT_LR0 = 5e-4` AdamW + LLRD on ViT):** under
+   `optimizer = auto`, ViT-backbone `folo2-*` runs resolve to AdamW (`lr0 = 5e-4`, `β1 = 0.9`, `wd = 0.05`,
+   `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`), CNN `folo2-*` runs trained from scratch (`transfer = false`)
+   resolve to MuSGD `lr0 = 0.012` (step weights `0.5 / 0.5`), transfer fine-tuning (`transfer = true`) and v1 (`folo-*`)
+   runs keep MuSGD `lr0 = 0.01`, and `auto_rule <= 6` checkpoints keep their historical rule bit-exactly.
+
+**First-class zero-teacher recipes (`TrainRecipe` / `folo train --recipe`):**
+`TrainConfig::for_recipe(arch, recipe)` exposes three pure zero-teacher presets (no external teacher weights or VFM banks):
+- `Standard` (default): exact `TrainConfig::for_arch(arch)` defaults on both `folo-*` and `folo2-*`.
+- `Frontier` (`folo2-*` only): enables `v2_fdr_loops = 2`, `v2_fdr_cls_ctx = true`, `v2_fdr_edge_sample = true`,
+  `v2_mhc_neck = true`, `v2_iou_head = true`, `v2_fullpad = true`, `v2_sparse_refine_k = 300`,
+  `v2_sparse_refine_layers = 2`, `sparse_cdn_gain = 1.0`, `sparse_aux_gain = 0.5`, `loss.mal_gamma = 1.5`,
+  `loss.dfl_ot_weight = 0.25`, `loss.golsd_weight = 0.5`, `loss.tal.eps_free = true`, `loss.tal.stal_min_px = 16.0`,
+  `augment.scale_min = 0.1`, `augment.scale_max = 2.0`, `augment.decay_epochs = 6`, `multi_scale = 0.25`,
+  `multi_scale_interval = 16`, `keep_last_epochs = 5`, `ema_mode = Power`, and cosine LR (`cos_lr = true`,
+  `lr_schedule = Cosine`).
+- `Vit` (`folo2-*` only): everything in `Frontier` plus scale-matched `v2_vit_backbone` (`vit_t` for `n`/`s`,
+  `dinov2_s_reg4` for `m`/`l`/`x`), `grad_checkpoint = true`, and `optimizer = Auto` (auto-resolving AdamW + LLRD under
+  `auto_rule = 7`). Explicit CLI flags and `--set` overrides always apply after the recipe.
 
 *Empirical validation (RTX 4080 SUPER, AMP, pycocotools-exact COCOeval; zero extra inference parameters or FLOPs):*
 
@@ -2659,7 +2683,10 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
   from `9,955 → 3,828 MiB` peak live (`−61.5%`, `1,220 → 454 MiB/img`, `218.1 → 273.2 ms/step` `+25.3%`).
 - **Optimizer grouping and transfer:** `StandardGroups` routes `pos_embed`, `register_tokens`, `ls1`, `ls2`, and
   `norm*.weight` to the no-weight-decay / no-Muon `bn` group (and all `.bias` tensors to `bias`). `Detector::backbone_parameters()`
-  covers every ViT and STA parameter, so `backbone_lr_scale` and `freeze_backbone_epochs` apply uniformly.
+  covers every ViT and STA parameter, so `backbone_lr_scale`, `backbone_layer_decay`, and `freeze_backbone_epochs` apply
+  uniformly. Under `optimizer = auto` (`auto_rule >= 7`), any ViT run (configured via `--recipe vit`, `--set v2_vit_backbone=...`,
+  or inherited via `--weights`) automatically selects `AdamW` (`lr0 = 5e-4`, `wd = 0.05`) with `backbone_lr_scale = 0.5`
+  and `backbone_layer_decay = 0.85` unless overridden.
 - **Apache-2.0 DINOv2 weight converter:** [`bench/distill/convert_dinov2_backbone.py`](../bench/distill/convert_dinov2_backbone.py)
   converts official Apache-2.0 `facebook/dinov2-small` and `facebook/dinov2-with-registers-small` checkpoints (via
   HuggingFace Hub, `transformers`, `timm`, or local `.safetensors`/`.pth`) into `.folo` weights files using FlexiViT

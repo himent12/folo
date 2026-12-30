@@ -100,8 +100,8 @@ pub use preset::{
 pub use tile::{TileConfig, TileMergeMetric, TileRect};
 pub use track::{ByteTracker, CoastingTrack, SequenceFrame, TrackConfig, TrackPriorBox, TrackedDetection};
 pub use train::{
-    AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, TrainConfig, TrainData, TrainOptions, Trainer,
-    auto_batch_plan, probe_batch_size,
+    AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, TrainConfig, TrainData, TrainOptions, TrainRecipe,
+    Trainer, auto_batch_plan, probe_batch_size,
 };
 pub use tta::{PredictOptions, TtaConfig};
 

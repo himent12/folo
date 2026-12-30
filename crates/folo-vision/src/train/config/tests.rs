@@ -456,3 +456,176 @@ fn optional_training_knobs_defaults_omission_bounds_and_round_trip() {
         assert!(err.contains("repeat_factor_t"), "{err}");
     }
 }
+
+#[test]
+fn auto_rule_7_vit_optimizer_and_legacy_compat() {
+    use folo_nn::optim::{
+        AUTO_MUSGD_SCRATCH_WEIGHTS, AUTO_V2_SCRATCH_LR0, AUTO_VIT_BACKBONE_LAYER_DECAY,
+        AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_LR0, AUTO_VIT_MOMENTUM, AUTO_VIT_WARMUP_BIAS_LR,
+        AUTO_VIT_WEIGHT_DECAY,
+    };
+
+    assert_eq!(AUTO_RULE, 7);
+
+    // Scratch ViT on `for_arch("folo2-l")` (which starts with MuSGD cautious_wd=true, wd=0.004)
+    // auto-resolves to AdamW + LLRD under rule 7.
+    let mut vit = TrainConfig::for_arch("folo2-l");
+    vit.v2_vit_backbone = Some("dinov2_s_reg4".into());
+    assert!(vit.uses_auto_vit());
+    let opt = vit.resolve_optimizer(20_000, 80);
+    assert_eq!(
+        (opt.kind, opt.lr0, opt.momentum, opt.warmup_bias_lr),
+        (OptimKind::AdamW, AUTO_VIT_LR0, AUTO_VIT_MOMENTUM, AUTO_VIT_WARMUP_BIAS_LR)
+    );
+    assert_eq!(vit.resolved_wd_mode(opt.kind, vit.accumulate()), (false, false, AUTO_VIT_WEIGHT_DECAY));
+    assert_eq!(vit.resolved_backbone_lr(), (AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_BACKBONE_LAYER_DECAY));
+    let api = vit.resolved_train(20_000, 80);
+    assert_eq!(
+        (api.optimizer, api.lr0, api.betas, api.warmup_bias_lr),
+        (folo_api::ResolvedOptimizer::Adamw, AUTO_VIT_LR0, Some([0.9, 0.999]), 0.0)
+    );
+    assert!((api.weight_decay - AUTO_VIT_WEIGHT_DECAY).abs() < 1e-12);
+
+    // Also works when constructed from `TrainConfig::default()` (`weight_decay = 0.0005`).
+    let vit_def = TrainConfig {
+        arch: "folo2-l".into(),
+        v2_vit_backbone: Some("vit_t".into()),
+        ..TrainConfig::default()
+    };
+    assert_eq!(vit_def.resolved_wd_mode(OptimKind::AdamW, vit_def.accumulate()), (false, false, 0.05));
+
+    // Explicit user overrides for weight_decay, wd_eff, backbone_lr_scale, backbone_layer_decay, and optimizer.
+    let custom_wd = TrainConfig { weight_decay: 0.02, ..vit.clone() };
+    assert!((custom_wd.resolved_wd_mode(OptimKind::AdamW, custom_wd.accumulate()).2 - 0.02).abs() < 1e-12);
+    let custom_eff = TrainConfig { wd_eff: Some(0.01), ..vit.clone() };
+    assert!((custom_eff.resolved_wd_mode(OptimKind::AdamW, custom_eff.accumulate()).2 - 0.01).abs() < 1e-12);
+    // Explicit `weight_decay` matching CNN defaults (`0.0005` / `0.004`) and explicit `(1.0, 1.0)` LLRD
+    // are preserved across resolution and JSON round-trips (such as checkpoint `--resume`).
+    for explicit_wd in [0.0005, FOLO2_CAUTIOUS_WEIGHT_DECAY] {
+        let cfg = round_trip(TrainConfig {
+            weight_decay: explicit_wd,
+            weight_decay_explicit: true,
+            backbone_lr_scale: 1.0,
+            backbone_layer_decay: 1.0,
+            backbone_lr_explicit: true,
+            ..vit.clone()
+        });
+        assert!(cfg.weight_decay_explicit && cfg.backbone_lr_explicit);
+        let acc = cfg.accumulate();
+        let want = effective_weight_decay(explicit_wd, cfg.batch, acc, cfg.nbs);
+        assert!((cfg.resolved_wd_mode(OptimKind::AdamW, acc).2 - want).abs() < 1e-12);
+        assert_eq!(cfg.resolved_backbone_lr(), (1.0, 1.0));
+    }
+    assert_eq!(TrainConfig { backbone_lr_scale: 0.2, ..vit.clone() }.resolved_backbone_lr(), (0.2, 1.0));
+    assert_eq!(TrainConfig { backbone_layer_decay: 0.75, ..vit.clone() }.resolved_backbone_lr(), (1.0, 0.75));
+    let explicit_musgd = TrainConfig { optimizer: OptimizerChoice::Musgd, ..vit.clone() };
+    assert!(!explicit_musgd.uses_auto_vit());
+    assert_eq!(explicit_musgd.resolve_optimizer(20_000, 80).kind, OptimKind::MuSgd);
+    assert_eq!(explicit_musgd.resolved_backbone_lr(), (1.0, 1.0));
+
+    // Legacy `auto_rule <= 6` keeps exact pre-rule-7 behavior even when `v2_vit_backbone` is set.
+    let r6_vit = TrainConfig { auto_rule: 6, ..vit };
+    assert!(!r6_vit.uses_auto_vit());
+    let r6_opt = r6_vit.resolve_optimizer(20_000, 80);
+    assert_eq!(
+        (r6_opt.kind, r6_opt.lr0, r6_opt.musgd),
+        (OptimKind::MuSgd, AUTO_V2_SCRATCH_LR0, AUTO_MUSGD_SCRATCH_WEIGHTS)
+    );
+    assert_eq!(r6_vit.resolved_backbone_lr(), (1.0, 1.0));
+
+    // Non-ViT CNN runs under rule 7 stay 100% identical to rule 6.
+    let cnn = TrainConfig::for_arch("folo2-l");
+    assert!(!cnn.uses_auto_vit());
+    assert_eq!(
+        cnn.resolve_optimizer(20_000, 80),
+        TrainConfig { auto_rule: 6, ..cnn.clone() }.resolve_optimizer(20_000, 80)
+    );
+    assert_eq!(cnn.resolved_backbone_lr(), (1.0, 1.0));
+}
+
+#[test]
+fn train_recipes_expand_validate_and_reject_v1_frontier_or_vit() {
+    for arch in ["folo-n", "folo2-n"] {
+        assert_eq!(
+            TrainConfig::for_recipe(arch, TrainRecipe::Standard).unwrap(),
+            TrainConfig::for_arch(arch)
+        );
+    }
+    for v1 in ["folo-n", "folo-s", "folo-m", "folo-l", "folo-x"] {
+        for recipe in [TrainRecipe::Frontier, TrainRecipe::Vit] {
+            let err = TrainConfig::for_recipe(v1, recipe).unwrap_err().to_string();
+            assert!(err.contains("folo2"), "{v1} {recipe}: {err}");
+        }
+    }
+
+    for scale in ["n", "s", "m", "l", "x"] {
+        let arch = format!("folo2-{scale}");
+        let f = TrainConfig::for_recipe(&arch, TrainRecipe::Frontier).unwrap();
+        f.validate().unwrap();
+        assert_eq!(
+            (
+                f.v2_fdr_loops,
+                f.v2_fdr_cls_ctx,
+                f.v2_fdr_edge_sample,
+                f.v2_mhc_neck,
+                f.v2_iou_head,
+                f.v2_fullpad,
+                f.v2_sparse_refine_k,
+                f.v2_sparse_refine_layers,
+                f.v2_vit_backbone.as_deref(),
+                f.grad_checkpoint,
+            ),
+            (
+                Some(2),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(300),
+                Some(2),
+                None,
+                false,
+            )
+        );
+        assert_eq!(
+            (
+                f.sparse_cdn_gain,
+                f.sparse_aux_gain,
+                f.loss.mal_gamma,
+                f.loss.dfl_ot_weight,
+                f.loss.golsd_weight,
+                f.loss.tal.eps_free,
+                f.loss.tal.stal_min_px,
+            ),
+            (1.0, 0.5, 1.5, 0.25, 0.5, true, 16.0)
+        );
+        assert_eq!(
+            (
+                f.augment.scale_min,
+                f.augment.scale_max,
+                f.augment.decay_epochs,
+                f.multi_scale,
+                f.multi_scale_interval,
+                f.keep_last_epochs,
+                f.ema_mode,
+                f.cos_lr,
+                f.lr_schedule,
+            ),
+            (Some(0.1), Some(2.0), 6, 0.25, 16, 5, folo_nn::EmaMode::Power, true, LrScheduleKind::Cosine)
+        );
+        assert!(f.distill.is_none());
+
+        let v = TrainConfig::for_recipe(&arch, TrainRecipe::Vit).unwrap();
+        v.validate().unwrap();
+        let want_vit = if matches!(scale, "n" | "s") { "vit_t" } else { "dinov2_s_reg4" };
+        assert_eq!(
+            (v.v2_vit_backbone.as_deref(), v.grad_checkpoint, v.optimizer),
+            (Some(want_vit), true, OptimizerChoice::Auto)
+        );
+        assert!(v.uses_auto_vit());
+        assert_eq!(v.resolve_optimizer(20_000, 80).kind, OptimKind::AdamW);
+        assert_eq!(v.resolved_backbone_lr(), (0.5, 0.85));
+        assert!(v.distill.is_none());
+    }
+}

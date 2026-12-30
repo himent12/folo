@@ -636,8 +636,12 @@ override their embedded counterparts independently. Set `ignore_embedded_tables 
 `PredictConfig`, `ValConfig` or `PresetOverrides` to skip embedded tables and fall back to the
 built-in COCO coefficients wherever an explicit table is absent. The default is `false`.
 Both embedded and explicit 27-feature rank tables require a v2 IoU head and `iou_alpha = 0.0`.
-Use `ResolvedInference::with_model_tables` to include the selected tables when recording
-threshold calibration or reporting the effective configuration.
+Under `balanced` and `accurate` presets (default auto-resolution), `ResolvedInference::with_model_tables`
+automatically unlocks embedded `folo.rank_table` (`score = dfl-rank`, `fusion = sebf`, `iou = 0.78`,
+and auto-sets `iou_alpha = 0.0` with an advisory note for 27-feature IoU tables when `iou_alpha` was
+not explicitly overridden) and single-pass RGB `folo.edge_table` (`refine_edges = true`) unless
+`ignore_embedded_tables` or a conflicting override is set. Explicit `fast` keeps plain fast inference
+without forcing embedded tables on.
 
 ### Paired views
 
@@ -756,12 +760,15 @@ checkpoint-aware resolver (`resolve_inference`):
     `iou_head`). Custom checkpoints fine-tuned on new data while retaining the 80 COCO class names therefore safely stay
     in `CustomO2m` instead of silently inheriting COCO-fitted post-processing.
   - `fast`: lowest latency (`fusion = none`, `score = none`, `iou = 0.70`, `refine_edges = false`, or NMS-free `o2o`
-    top-k). Reproduces legacy plain post-processing (`docs/BENCHMARKS.md`: Nano 38.93 / Small 44.67 COCO AP).
-  - `balanced`: checkpoint-aware default recommendation. Enables `sebf` + `dfl-rank` at `iou = 0.78` on verified
+    top-k; does not auto-enable embedded calibration tables). Reproduces legacy plain post-processing (`docs/BENCHMARKS.md`: Nano 38.93 / Small 44.67 COCO AP).
+  - `balanced`: checkpoint-aware default recommendation. When a checkpoint embeds `folo.rank_table` or `folo.edge_table`
+    metadata, `ResolvedInference::with_model_tables` unlocks them automatically (setting `sebf` + `dfl-rank` + `iou = 0.78`,
+    auto-zeroing `iou_alpha` for 27-feature IoU tables, and enabling single-pass RGB `refine_edges = true` unless
+    overridden or disabled with `ignore_embedded_tables`). Otherwise enables `sebf` + `dfl-rank` at `iou = 0.78` on verified
     `CocoO2m` checkpoints (matching `docs/BENCHMARKS.md`'s Nano 40.14 / Small 45.58 AP); uses model-free `sebf` at
     `iou = 0.70` (preserving raw score calibration) on `CustomO2m` and `IouHeadO2m` checkpoints; keeps NMS-free top-k on
     `O2o` checkpoints.
-  - `accurate`: adds single-pass RGB edge refinement (`refine_edges = true`) on verified `CocoO2m` checkpoints
+  - `accurate`: also unlocks embedded calibration tables automatically when present; otherwise adds single-pass RGB edge refinement (`refine_edges = true`) on verified `CocoO2m` checkpoints
     (matching `docs/BENCHMARKS.md`'s Nano 40.36 / Small 45.73 AP) and analytical `sebf` + `dfl-loop` (`iou = 0.78`) on
     `CustomO2m` checkpoints without blindly applying COCO-fitted `dfl-rank` or `refine_edges` to incompatible heads or
     custom models.

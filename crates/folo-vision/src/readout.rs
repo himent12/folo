@@ -57,6 +57,21 @@ impl EmbeddedTables {
         }
     }
 
+    pub(crate) fn has_rank(&self) -> bool {
+        self.rank.is_some()
+    }
+
+    pub(crate) fn has_edge(&self) -> bool {
+        self.edge.is_some()
+    }
+
+    pub(crate) fn parse_rank(&self) -> Result<Option<Arc<LoadedRankTable>>> {
+        self.rank
+            .as_ref()
+            .map(|rank| rank.get(Metadata::RANK_TABLE, LoadedRankTable::from_json_str))
+            .transpose()
+    }
+
     pub(crate) fn rank(
         &self,
         head: HeadMode,
@@ -64,10 +79,12 @@ impl EmbeddedTables {
         alpha: f32,
         has_iou_head: bool,
     ) -> Result<Option<Arc<LoadedRankTable>>> {
-        let (HeadMode::O2m, ScoreRule::DflRank, Some(rank)) = (head, score, &self.rank) else {
+        let (HeadMode::O2m, ScoreRule::DflRank) = (head, score) else {
             return Ok(None);
         };
-        let rank = rank.get(Metadata::RANK_TABLE, LoadedRankTable::from_json_str)?;
+        let Some(rank) = self.parse_rank()? else {
+            return Ok(None);
+        };
         config_error_if!(
             rank.is_iou_aware() && !has_iou_head,
             "embedded 27-feature IoU folo.rank_table requires a FOLO v2 model with an iou_head"

@@ -429,8 +429,9 @@ fn run(
         multi_view,
         ..PresetOverrides::default()
     };
-    let resolved =
-        resolve_inference(&profile, req.preset, InferenceTask::Predict, &overrides).map_err(engine_error)?;
+    let resolved = resolve_inference(&profile, req.preset, InferenceTask::Predict, &overrides)
+        .and_then(|r| r.with_model_tables(p.detector()))
+        .map_err(engine_error)?;
     let mut options = req.options.clone();
     if let Some(tile) = &mut options.tile {
         tile.max_det = tile.max_det.min(resolved.max_det);

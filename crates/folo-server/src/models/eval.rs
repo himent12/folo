@@ -249,6 +249,7 @@ pub fn val_with_spec(
     let ov = spec.to_preset_overrides(imgsz, MultiViewMode::SinglePass);
     let resolved =
         resolve_inference(&model.checkpoint_profile(), spec.effective_preset(), InferenceTask::Val, &ov)
+            .and_then(|r| r.with_model_tables(&model))
             .map_err(engine_error)?;
     let cfg = val_config_for_api(&resolved, diag.is_some());
     let hashed = Arc::new(HashedDataset::new(part.clone(), ds.root.clone()));
