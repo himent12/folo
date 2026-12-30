@@ -916,8 +916,8 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   and group count). `conv2d_subpixel_pack` packs the weight once into `[groups, 4·C_in/g, 4·C_out/g]` with row
   order `ci·4 + qy·2 + qx`, and the GEMM epilogue performs the 2×2 pixel shuffle directly into `dX` (aligned
   `vec4` stores when `W % 4 == 0`, scalar bounds-checked stores otherwise) with zero intermediate shuffle buffer —
-  2 dispatches instead of 5. Tensor cores always take this path (with `C64X128` for `M ≥ 128, N ≥ 1600`), while
-  the regular generator uses it for `C_in/g ≤ 32` and switches to tap-masked stride phases above that where
+  2 dispatches instead of 5. Tensor cores always take this path (with `C64X128_S4`, or `C64X64` when 128 columns
+  would pad), while the regular generator uses it for `C_in/g ≤ 32` and switches to tap-masked stride phases above that where
   compute FLOPs (`1×` vs `16/9×`) dominate. Like WGSL shaders generally, this path assumes finite `dY` inputs:
   out-of-phase taps in the packed 2×2 weight are `0.0`, so an `±inf` in an adjacent `dY` pixel can yield `NaN`
   (`0 · inf`), whereas the CPU reference and stride-phase path skip out-of-phase taps.
@@ -937,7 +937,7 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   each image's spatial plane is contiguous, so `dW = ∑_n dY_n · X_nᵀ`
   runs as a division-free batched per-image split-K `A·Bᵀ` GEMM over `K = H·W` with `vec4` loads on both `dY` and
   `X` when `H·W % 4 == 0` (using narrow `PW32`/`PW32X64`/`PW64X32` tiles on the regular generator and
-  `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C64X128` on tensor cores). When `splits > 1`,
+  `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C128X64_S4` on tensor cores). When `splits > 1`,
   `conv2d_wgrad_reduce` sums the f32 partial slabs into `gw` using a zero-barrier 4×-unrolled flat 1-D
   `@workgroup_size(64)` `vec4` path for wide weights (`(wn/4 ≥ 4096 && splits ≤ 256) || (wn/4 ≥ 2048 && splits ≤ 64)`)
   and an 8-column coalesced 256-thread reducer for smaller weights (1-barrier 32-wide `subgroupShuffleDown` in
@@ -945,7 +945,7 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   falling back to `reduce_cols` when `wn % 4 != 0`).
 - **Wide pointwise weight gradients** keep the batch folded into K when per-image slabs exceed the cap.
   For ungrouped FOLO2-X projections at batch 32 (20×20 with 960, 1600 or 1920 inputs and 960 outputs,
-  or 40×40 with 1280 inputs and 640 outputs), the cooperative `C64X128` kernel uses `CONV_MODE = 3` with
+  or 40×40 with 1280 inputs and 640 outputs), the cooperative `C128X64_S4` kernel uses `CONV_MODE = 3` with
   `VEC_B`. Each lane reads four contiguous pixels per input channel and stages them in the same shared tile
   as the scalar window loader. The image index is computed per vector because a 32-pixel tile can span two
   400-pixel planes. The split boundaries, f32 partials and reduction order stay the same.
@@ -1649,17 +1649,17 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   `conv2d_backward_weight_as` send f16 gradients to its `CONV_MODE` 2 / 3 kernels (mixed-precision training,
   below). Depthwise convs and f32 keep the regular kernels; so do calls with an explicit `TileConfig`.
 - **Gradients (mixed-precision training).** 3×3 stride-2 dilation-1 input gradients run as the fused 2×2 sub-pixel
-  conv (`CONV_MODE = 1` with `SUBPIXEL` over `conv2d_subpixel_pack`, picking `C64X128` for `M ≥ 128, N ≥ 1600` or
-  `M ≥ 64, N ≥ 6400`);
+  conv (`CONV_MODE = 1` with `SUBPIXEL` over `conv2d_subpixel_pack`, on `C64X128_S4` unless 128 columns would pad);
   non-depthwise unpadded 1×1 stride-1 dilation-1 input gradients run directly as a `TRANS_A` GEMM without a separate
   weight-transpose dispatch (on tensor cores when enabled and accepted, falling back to the regular `TRANS_A` GEMM if
   cooperative encoding declines); other input gradients use
   `CONV_MODE = 2` (tap-masked for stride-1 and stride-phase windows up to 32 taps). For weight gradients, 1×1
   stride-1 unpadded convs that fit the per-image plan run as the division-free `vec4` per-image split-K `A·Bᵀ` GEMM (`CONV_MODE = 0`, `TRANS_B`
-  with `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C64X128` tiles, falling back to `C128X128` only when
+  with `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C128X64_S4` tiles, falling back to `C128X128` only when
   64-row tiles exceed the 65,535 grid limit), and other convs run `CONV_MODE = 3` (with `PER_IMG` per-image
   split-K + hoisted column decoding up to 8 columns when `want ≥ N`, `C16X32` for `M ≤ 16, N ≤ 32` stems, `C16X64` /
-  `C32X32` / `C32X64` for other narrow weights, and `B_COL` column-major tiles), reducing f32 partial slabs through
+  `C32X32` / `C32X64` for other narrow weights, `C128X64_S4` for wide ones, and `B_COL` column-major
+  tiles), reducing f32 partial slabs through
   `conv2d_wgrad_reduce`. The loop bounds derive from `workgroup_id` and uniforms, so they stay uniform. The weight
   gradient is written as f32 (straight to the f32 master weight, no f16 rounding or overflow) or f16.
   `src/tests/coop_conv/` checks both against an f64 CPU reference with the bound below, on every conv shape
@@ -1688,38 +1688,51 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   they are uniform per subgroup). `K` is walked 32 at a time (or 16 with `BK = 16` when `K <= 16`, e.g. the 12-channel
   SPD stem) with the f32 generator's scheme: the next `A` / `B` tiles are loaded into registers (vec4 when aligned;
   3×3 forward conv `B` gathered division-free via `(k * 7282) >> 16`, incremental tap stepping, and `(r * 11) >> 5`
-  when `K + BK <= 32768`) while the current ones, double-buffered f16 in workgroup memory (`DOUBLE_BUF = true` when
-  `K > BK`; single-buffered `As0`/`Bs0` only when `K <= BK` to halve shared memory and skip a dead second MMA) with 8
-  halves of padding per row, feed
+  when `K + BK <= 32768`) while the current ones, staged in workgroup memory (`DOUBLE_BUF`,
+  below) with 8 halves of padding per row, feed
   `coopLoadT` (row-major plain operands) or `coopLoad` (column-major `A_COL` / `B_COL` tiles for `TRANS_A`, `TRANS_B`,
   and `CONV_MODE = 3` weight gradients whenever they fit workgroup storage, eliminating scalar shared-memory scatters)
-  + `coopMultiplyAdd`; one barrier per step, skipped after the final `K` tile. Per-axis `CHECK_M` / `CHECK_N` /
+  + `coopMultiplyAdd`; one barrier per step, skipped after the final `K` tile. A side whose vec4 loads
+  are contiguous in its tile is staged as `array<vec4<f16>>`, one store per load instead of four; the others
+  stay `array<f16>`. (Do not stage as `u32` or f32 vectors: driver 621.01 then reads elements 0, 1, 4, 5, 8, 9, … of each row.) Per-axis
+  `CHECK_M` / `CHECK_N` /
   `CHECK_K` flags omit bounds checks on aligned dimensions. The K loop starts each half with a `break` check instead
   of wrapping it in an `if`, because naga treats values derived from the loop counter as non-uniform. Epilogue:
   cooperative matrices have no per-element access, so each subgroup stores one fragment at a time into its own
   1 KiB f32 scratch slice (synchronised per subgroup with `subgroupBarrier()` instead of workgroup-wide barriers in
   both GEMM and sub-pixel epilogues, since each subgroup owns a disjoint slice), and its 32 lanes apply `alpha`, bias
   and activation to 8 elements each and store them with bounds checks. Configs: 128×128 (4×2 fragments per subgroup,
-  256 threads), 64×128 (2×2, 256 threads), 64×64 (2×2, 128 threads / 4 subgroups, 23–24 KiB workgroup memory),
+  256 threads), 64×128 (2×2, 256 threads), `C64X128_S4` and `C128X64_S4` (2×4 and 4×2, 128 threads / 4 subgroups,
+  single-buffered, under 24 KiB), 64×64 (2×2, 128 threads / 4 subgroups, 23–24 KiB workgroup memory),
   32×128 (2×2, 128 threads / 4 subgroups), 32×64 (1×2, 128 threads), 32×32 (1×1, 128 threads, 14 KiB), 16×256
   (1×2, 256 threads) for wide `M ≤ 16` spatial planes, 16×64 (1×1, 128 threads) and 16×32 (1×1, 64 threads / 2
   subgroups, 10 KiB) for shallow and stem weight gradients; `coop::pick_config` picks by `M`, `N`, and occupancy for
   plain GEMMs (keeping narrow `N ≤ 32` / `N ≤ 64` and low-occupancy `M ≤ 16` on `C16X32` / `C16X64` and `M ≤ 32` on
   `C32X32` / `C32X64` even at high batch, using `C16X32` / `C32X32` whenever `64×64` tiling would yield fewer than 80
   workgroups, plus shared plain-GEMM Split-K via `kernels::gemm::split` for long-`K` low-occupancy shapes),
-  `pick_config_conv` / `pick_config_stride2_dx` pick for conv input gradients (with `C64X128` for stride-2
-  `M ≥ 128, N ≥ 1600` or `M ≥ 64, N ≥ 6400`), and weight gradients have `pick_config_weight_grad` /
-  `pick_config_pointwise_wgrad`. The forward convs (implicit GEMM, the 1×1 GEMM and the concatenation GEMM, routed or
+  `pick_config_conv` / `pick_config_stride2_dx` pick for conv input gradients (see the occupancy rules
+  below), and weight gradients have `pick_config_weight_grad` / `pick_config_pointwise_wgrad`. The forward convs (implicit GEMM, the 1×1 GEMM and the concatenation GEMM, routed or
   through `coop::conv2d` without a config) pick through `coop::pick_config_conv` (`pick_config_conv_batched` for
   batch-1 `C32X32` at `n <= 400, 17 <= m <= 512` and `C32X64` at `401 <= n <= 1600, 33 <= m <= 256`, keeping long-`K > 1152`
   3×3 split-K layers on `pick_config_conv`) instead: the flat tiles for `M ≤ 32` as above (with `BK = 16` when
-  `K <= 16`), 64×128 for outputs of at least 128 channels per
-  group and 6400 pixels (80 px and up), 64×64 otherwise. Thin stride-1 3×3 F16 SiLU inference layers
+  `K <= 16`), and otherwise 64×64 or a 128-thread 128-long tile as below. Thin stride-1 3×3 F16 SiLU inference layers
   (`C_out <= 8` or `C_in <= 8, C_out <= 16`, such as `16→8` and `8→16`) bypass tensor cores and run on
   `conv_halo_silu`; stride-2 RGB stems stay on `coop_gemm`. On folo-n / folo-s's convs at batch 16, 128×128 was never
   the fastest and 64×64 took 14–63% less time than it at 40 and 20 px and on the stride-2 convs; the switch raised
   folo-s's batch-16 f16 tensor-core forward throughput by 25% (pipelined; batch-1 GPU time unchanged;
   docs/notes/hill/r2-gpu-gemm.md, PR 3). 45–48 KiB of workgroup memory at 128×128.
+- **Occupancy.** With enough workgroups, single-buffered 128-thread groups under 24 KiB beat double-buffered
+  256-thread ones of up to 48 KiB by 1.4–1.7× on ViT forward and input-gradient GEMMs. The likely reason is that
+  several small groups share a shader core, so one multiplies while another stages its tiles. `double_buffered`
+  therefore uses one buffer for 128-thread tiles above 64×64, for 64×64 from 512 groups (`CROWDED`), and when
+  `K ≤ BK`. The picks follow:
+  - Plain GEMMs and 1×1 convs take `C64X128_S4` from 512 groups when 128 columns pad at most 10% more than 64
+    (`fits_128`); 1×1 weight gradients take `C128X64_S4` under the same rule on their rows.
+  - A small output with `K ≥ 1536` keeps 64×64 tiles with split-K instead of 32×32 (`pick_gemm`), which more than
+    halves a ViT-S `proj` weight gradient. Below that depth the reduction costs more than the tiles save.
+  - Windowed forward convs and weight gradients gather `B` one tap at a time, so a tall `C128X64_S4` tile shares
+    each gather between more rows. Input gradients read the weight that way and take the wide `C64X128_S4`.
+  - Few groups (batch 1, small planes) keep the compact double-buffered tiles.
 - **Accuracy.** Products of f16 values are exact in f32, so the only difference from the regular f16 kernels is
   the f32 summation order. `src/tests/coop.rs` checks the kernels against the f64 CPU on the same f16 inputs with a
   per-element bound of `K · 2^-23 · Σ|a·b|` (one ulp per addition, which also covers tensor cores that truncate
@@ -1734,7 +1747,7 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
 
 ## Benchmarks
 
-`cargo bench -p folo-gpu --bench gemm | conv | elementwise`. Times are wall-clock, best of three runs. Submissions
+`cargo bench -p folo-gpu --bench gemm | tensor_core | conv | elementwise`. Times are wall-clock, best of three runs. Submissions
 go out in groups of 8 so the GPU runs while the CPU encodes. RTX 4080 SUPER, Vulkan, driver 621.01, release
 build:
 
@@ -1759,6 +1772,38 @@ build:
 | `f16` (no TC) Split-K DiT `w_down` `256×256×680` / `256×384×1024` (`Bᵀ`) | 41.32 / 58.78 | **16.38 / 26.99** | **2.52× / 2.18×** |
 | `f16` (TC) thin-`M` AdaLN `1×1536×256` / `1×2304×384` / `4×1536×256` (`Bᵀ`) | 9.77 / 13.16 / 9.59 | **5.70 / 7.09 / 4.49** | **1.71× / 1.86× / 2.14×** |
 | `f16` (TC) Split-K DiT `w_down` `256×256×680` / `256×384×1024` (`Bᵀ`) | 17.30 / 16.82 | **8.38 / 11.26** | **2.06× / 1.49×** |
+
+Tensor-core throughput at the shapes of a 640 px ViT + folo2-l AMP training step (`--bench tensor_core`), in TFLOP/s
+before → after single-buffered 128-thread tiles and `vec4<f16>` staging. The peak is about 104 TFLOP/s at 2.55 GHz.
+Best of 6–9 alternated runs per build, on a GPU shared with other jobs (runs started only when it was idle):
+
+| Shape (F16 in, B = 24, 640 px) | Forward | Input gradient | Weight gradient |
+|---|---|---|---|
+| ViT-S qkv 38496×384→1152 | 51.0 → **82.3** (1.61×) | 51.3 → **78.0** (1.52×) | 51.4 → **55.8** (1.08×) |
+| ViT-S proj 38496×384→384 | 53.9 → **81.9** (1.52×) | 53.8 → **79.4** (1.48×) | 26.6 → **68.8** (2.59×) |
+| ViT-S fc1 38496×384→1536 | 53.5 → **85.2** (1.59×) | 52.2 → **78.4** (1.50×) | 65.2 → **73.6** (1.13×) |
+| ViT-S fc2 38496×1536→384 | 52.8 → **84.6** (1.60×) | 54.0 → **83.1** (1.54×) | 65.6 → **71.9** (1.10×) |
+| ViT-B qkv 38496×768→2304 | 58.5 → **88.6** (1.51×) | 57.3 → **81.8** (1.43×) | 56.8 → **76.1** (1.34×) |
+| ViT-B proj 38496×768→768 | 55.0 → **85.0** (1.55×) | 55.3 → **81.9** (1.48×) | 66.6 → **73.8** (1.11×) |
+| ViT-B fc1 38496×768→3072 | 58.7 → **90.2** (1.54×) | 57.2 → **83.9** (1.47×) | 53.4 → **68.6** (1.28×) |
+| ViT-B fc2 38496×3072→768 | 57.8 → **88.5** (1.53×) | 58.0 → **84.7** (1.46×) | 52.7 → **68.8** (1.31×) |
+| 1×1 s1 896→256@80 | 68.1 → **78.8** (1.16×) | 65.8 → **83.3** (1.27×) | 41.8 → **48.9** (1.17×) |
+| 1×1 s1 480→384@80 | 69.0 → **86.5** (1.25×) | 64.0 → **75.6** (1.18×) | 47.2 → **51.9** (1.10×) |
+| 1×1 s1 576→384@40 | 67.2 → **72.8** (1.08×) | 75.5 → **77.5** (1.03×) | 47.0 → **57.7** (1.23×) |
+| 1×1 s1 768→384@20 | 55.9 → **67.8** (1.21×) | 64.2 → **74.3** (1.16×) | 49.9 → **61.5** (1.23×) |
+| 1×1 s1 48→128@160 | 20.5 → **19.9** (0.97×) | 21.0 → **20.6** (0.98×) | 10.6 → **10.4** (0.98×) |
+| 3×3 s1 128→128@80 | 61.2 → **78.7** (1.29×) | 55.0 → **57.9** (1.05×) | 60.4 → **73.5** (1.22×) |
+| 3×3 s1 192→192@40 | 56.7 → **72.1** (1.27×) | 49.3 → **55.2** (1.12×) | 52.5 → **63.3** (1.21×) |
+| 3×3 s1 192→192@20 | 40.4 → **46.4** (1.15×) | 36.4 → **39.9** (1.10×) | 46.0 → **57.4** (1.25×) |
+| 3×3 s1 256→64@80 | 52.5 → **67.4** (1.28×) | 53.7 → **57.3** (1.07×) | 58.2 → **64.7** (1.11×) |
+| 3×3 s2 48→48@320 | 32.5 → **42.5** (1.31×) | 28.3 → **34.9** (1.23×) | 25.2 → **30.7** (1.22×) |
+| 3×3 s2 48→96@160 | 35.9 → **51.2** (1.43×) | 33.1 → **39.8** (1.20×) | 27.7 → **37.3** (1.35×) |
+| 3×3 s2 256→256@80 | 52.9 → **77.4** (1.46×) | 35.6 → **42.7** (1.20×) | 52.5 → **68.7** (1.31×) |
+| 3×3 s2 384→384@40 | 45.4 → **61.7** (1.36×) | 29.1 → **40.1** (1.38×) | 52.6 → **68.2** (1.30×) |
+
+In a whole folo2-l + `dinov2_s_reg4` step (forward and backward at 640 px, F16 AMP, a mean loss instead of the real
+one, no optimizer), GPU time went from 86.9 to 71.5 ms at batch 8 and from 177.8 to 161.7 ms at batch 16 (best of 3
+and 2 runs). At batch 8 the GEMMs took 30.5 → 21.2 ms and the convs 15.4 → 12.0 ms of it.
 
 | conv2d, N = 8, 80×80, 64 → 128 | ms | GFLOPS |
 |---|---|---|

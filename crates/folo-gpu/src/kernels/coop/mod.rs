@@ -28,6 +28,7 @@ pub(crate) static DEFS: &[&crate::pipeline::KernelDef] =
 
 const PAD: u32 = 8;
 const FRAG: u32 = 256;
+const MAX_WG: usize = 65_535;
 
 /// Tile configuration of the tensor-core kernels (`bm × bn` tile, `wgm · wgn` subgroups of 32, `bk` depth).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,10 @@ impl CoopConfig {
     pub const C128X128: Self = Self { bm: 128, bn: 128, bk: 32, wgm: 2, wgn: 4 };
     /// 64×128 tiles, 2×2 fragments/subgroup (256 threads).
     pub const C64X128: Self = Self { bm: 64, bn: 128, bk: 32, wgm: 2, wgn: 4 };
+    /// 64×128 tiles, 2×4 fragments/subgroup (128 threads).
+    pub const C64X128_S4: Self = Self { bm: 64, bn: 128, bk: 32, wgm: 2, wgn: 2 };
+    /// 128×64 tiles, 4×2 fragments/subgroup (128 threads).
+    pub const C128X64_S4: Self = Self { bm: 128, bn: 64, bk: 32, wgm: 2, wgn: 2 };
     /// 64×64 tiles, 2×2 fragments/subgroup (128 threads).
     pub const C64X64: Self = Self { bm: 64, bn: 64, bk: 32, wgm: 2, wgn: 2 };
     /// 32×128 tiles, 2×2 fragments/subgroup (128 threads).
@@ -82,6 +87,14 @@ impl CoopConfig {
     /// Invocations per workgroup (`64`, `128` or `256`).
     pub const fn threads(&self) -> u32 {
         self.subgroups() * 32
+    }
+    /// [`Self::threads`] scaled to the tile area, for planning how many groups fill the GPU.
+    fn weight(&self) -> u32 {
+        self.threads().max(self.bm * self.bn / 32).min(256)
+    }
+    /// Workgroups covering `batch` outputs of `m × n`.
+    fn groups(&self, m: usize, n: usize, batch: usize) -> usize {
+        m.div_ceil(self.bm as usize).saturating_mul(n.div_ceil(self.bn as usize)).saturating_mul(batch)
     }
     fn fm(&self) -> u32 {
         self.bm / 16 / self.wgm
@@ -132,13 +145,62 @@ pub(crate) fn col_major_tiles(
     (a_col, b_col)
 }
 
+/// Workgroups from which every core holds several, so larger single-buffered tiles pay off.
+const CROWDED: usize = 512;
+
+/// Whether tiles are staged in two buffers, loading one while multiplying the other. From 64×64 up, `groups`
+/// that crowd the GPU use one: a second resident workgroup hides the staging stall better than the prefetch.
+pub(crate) fn double_buffered(cfg: CoopConfig, k: usize, groups: usize) -> bool {
+    let area = cfg.bm * cfg.bn;
+    let single = cfg.threads() <= 128 && (area > 64 * 64 || (area == 64 * 64 && groups >= CROWDED));
+    k > cfg.bk as usize && !single
+}
+
 pub(crate) fn tune_bk(cfg: CoopConfig, k: usize) -> CoopConfig {
     if k > 0 && k <= 16 { cfg.with_bk(16) } else { cfg }
 }
 
+/// Whether tiles 128 long pad a `len`-long axis at most a tenth more than tiles 64 long.
+fn fits_128(len: usize) -> bool {
+    let tiles = len.div_ceil(64);
+    tiles.next_multiple_of(2) * 10 <= tiles * 11
+}
+
+/// Tile of a windowed conv pass with an `m × n` output per image and depth `k` (`tall` as in [`conv_tile`]).
+pub(crate) fn windowed_config((m, n, k): (usize, usize, usize), batch: usize, tall: bool) -> CoopConfig {
+    // Long-K non-pointwise convs (e.g. K = 2304 at P4/P5) already split K into 4-8 workgroup
+    // slices, so halving BM from 64 to 32 only doubles input-B traffic without adding occupancy.
+    let base = if k > 1152 && ((m > 256 && n <= 400) || (m >= 128 && (401..=1600).contains(&n))) {
+        pick_config_conv(m, n)
+    } else {
+        pick_config_conv_batched(m, n, batch)
+    };
+    let large = matches!(base, CoopConfig::C64X64 | CoopConfig::C64X128);
+    // Input gradients read the weight one scalar at a time, so sharing it across a wide tile beats less padding.
+    tune_bk(if large && !tall { CoopConfig::C64X128_S4 } else { conv_tile(base, (m, n), tall, true) }, k)
+}
+
+fn crowded(m: usize, n: usize, batch: usize) -> bool {
+    CoopConfig::C64X128_S4.groups(m, n, batch) >= CROWDED
+}
+
+/// Swaps a conv's 64-row tile for the 128-thread one that suits its pass: `B` loads dominate the forward and
+/// weight-gradient passes and tall tiles share them (`tall`), other passes prefer wide tiles, and too few groups
+/// (`!large`) or an axis that would pad keep 64×64.
+fn conv_tile(cfg: CoopConfig, (m, n): (usize, usize), tall: bool, large: bool) -> CoopConfig {
+    if !matches!(cfg, CoopConfig::C64X64 | CoopConfig::C64X128) || n.div_ceil(128) > MAX_WG {
+        cfg
+    } else if n.div_ceil(64) > MAX_WG || (large && !tall && fits_128(n)) {
+        CoopConfig::C64X128_S4
+    } else if large && tall && fits_128(m) {
+        CoopConfig::C128X64_S4
+    } else {
+        CoopConfig::C64X64
+    }
+}
+
 /// Picks a tile configuration for an `m × n` output (times `batch`).
 pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
-    const MAX_WG: usize = 65_535;
     if m <= 16 {
         if (n <= 32 || n.div_ceil(32).saturating_mul(batch) <= 128) && n.div_ceil(32) <= MAX_WG {
             return CoopConfig::C16X32;
@@ -157,14 +219,13 @@ pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
         }
         return CoopConfig::C32X128;
     }
-    for cfg in [CoopConfig::C128X128, CoopConfig::C64X128] {
-        let (bm, bn) = (cfg.bm as usize, cfg.bn as usize);
-        let groups = m.div_ceil(bm).saturating_mul(n.div_ceil(bn)).saturating_mul(batch);
-        if groups >= 128 && (m.div_ceil(bm).saturating_mul(bm) as f64 / m as f64) <= 1.25 {
-            return cfg;
-        }
+    if m.div_ceil(64) > MAX_WG {
+        return CoopConfig::C128X128;
     }
-    let groups_64 = m.div_ceil(64).saturating_mul(n.div_ceil(64)).saturating_mul(batch);
+    if n.div_ceil(64) > MAX_WG || (crowded(m, n, batch) && fits_128(n)) {
+        return CoopConfig::C64X128_S4;
+    }
+    let groups_64 = CoopConfig::C64X64.groups(m, n, batch);
     if groups_64 < 80 {
         if n <= 64 && m.div_ceil(16) <= MAX_WG && n.div_ceil(32) <= MAX_WG {
             return CoopConfig::C16X32;
@@ -214,12 +275,13 @@ pub(crate) fn conv_config_batched(
     k: usize,
     batch: usize,
 ) -> Option<CoopConfig> {
-    let c = tune_bk(pick_config_conv_batched(m, n, batch), k);
-    fits_for(ctx, c, k > c.bk as usize).then_some(c)
+    let c = tune_bk(conv_tile(pick_config_conv_batched(m, n, batch), (m, n), false, crowded(m, n, batch)), k);
+    fits_for(ctx, c, k).then_some(c)
 }
 
-fn fits_for(ctx: &GpuContext, cfg: CoopConfig, double_buf: bool) -> bool {
-    cfg.valid() && cfg.workgroup_bytes_for(false, false, double_buf) <= ctx.caps().max_workgroup_storage
+fn fits_for(ctx: &GpuContext, cfg: CoopConfig, k: usize) -> bool {
+    let bytes = cfg.workgroup_bytes_for(false, false, double_buffered(cfg, k, 0));
+    cfg.valid() && bytes <= ctx.caps().max_workgroup_storage
 }
 
 fn resolve_for(
@@ -229,11 +291,11 @@ fn resolve_for(
     pick: impl FnOnce() -> CoopConfig,
 ) -> Result<Option<CoopConfig>> {
     match cfg {
-        Some(c) if fits_for(ctx, c, k > c.bk as usize) => Ok(Some(c)),
+        Some(c) if fits_for(ctx, c, k) => Ok(Some(c)),
         Some(c) => Err(shape_err(format!("invalid tensor-core tile config {c:?} for this device"))),
         None => {
             let c = pick();
-            Ok(fits_for(ctx, c, k > c.bk as usize).then_some(c))
+            Ok(fits_for(ctx, c, k).then_some(c))
         }
     }
 }
@@ -248,5 +310,41 @@ mod tests {
         assert_eq!(pick_config(16, 48, 512), CoopConfig::C16X64);
         assert_eq!(pick_config(24, 32, 256), CoopConfig::C32X32);
         assert_eq!(pick_config(24, 48, 256), CoopConfig::C32X64);
+    }
+
+    #[test]
+    fn crowded_outputs_take_128_thread_tiles_that_do_not_pad() {
+        use CoopConfig as C;
+        // ViT-S forward at batch 24, 8 and 1, then a width that would pad 128-column tiles by a third.
+        assert_eq!(pick_config(38_496, 384, 1), C::C64X128_S4);
+        assert_eq!(pick_config(12_832, 384, 1), C::C64X128_S4);
+        assert_eq!(pick_config(1_604, 384, 1), C::C64X64);
+        assert_eq!(pick_config(38_496, 192, 1), C::C64X64);
+        assert!([128, 256, 700, 6400].into_iter().all(fits_128));
+        assert!([1, 64, 192, 320, 400].into_iter().all(|n| !fits_128(n)));
+        // Windowed forward and weight gradients share `B` across tall tiles, input gradients take wide ones.
+        assert_eq!(windowed_config((256, 6400, 2304), 24, true), C::C128X64_S4);
+        assert_eq!(windowed_config((256, 6400, 2304), 24, false), C::C64X128_S4);
+        assert_eq!(windowed_config((192, 1600, 1728), 24, true), C::C64X64);
+        assert_eq!(windowed_config((192, 400, 1728), 24, false), C::C64X128_S4);
+        assert_eq!(windowed_config((192, 400, 1728), 1, true), C::C32X32);
+        // Axes past the dispatch limit keep a tile that fits it.
+        for (m, n) in [(4_194_241, 64), (64, 4_194_241), (40, 4_194_241), (4_194_240, 4_194_240)] {
+            let c = pick_config(m, n, 1);
+            assert!(m.div_ceil(c.bm as usize) <= MAX_WG && n.div_ceil(c.bn as usize) <= MAX_WG, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn single_buffering_follows_tile_size_and_occupancy() {
+        for c in [CoopConfig::C64X128_S4, CoopConfig::C128X64_S4] {
+            assert!(c.valid() && c.with_bk(16).valid() && !double_buffered(c, 4096, 1));
+            assert!(2 * c.workgroup_bytes_for(false, false, false) <= 48 << 10);
+        }
+        assert!(double_buffered(CoopConfig::C64X64, 4096, CROWDED - 1));
+        assert!(!double_buffered(CoopConfig::C64X64, 4096, CROWDED));
+        assert!(double_buffered(CoopConfig::C32X32, 4096, usize::MAX));
+        assert!(double_buffered(CoopConfig::C64X128, 4096, usize::MAX));
+        assert!(!double_buffered(CoopConfig::C32X32, 32, 1));
     }
 }

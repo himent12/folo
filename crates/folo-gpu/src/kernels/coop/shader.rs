@@ -44,6 +44,18 @@ fn emit_tile_store(
     (vec, trans, col): (bool, bool, bool),
 ) {
     let swap = trans && !col;
+    if vec && !swap {
+        for u in 0..plan.count {
+            let body = format!(
+                "    {arr}[{} * {}u + {}] = {reg}{u};\n",
+                plan.outer(u),
+                stride / 4,
+                plan.inner_expr()
+            );
+            st.push_str(&plan.guarded(body));
+        }
+        return;
+    }
     for u in 0..plan.count {
         let (o, i, mut body) = (plan.outer(u), plan.inner_expr(), String::new());
         if vec {
@@ -118,6 +130,11 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     let vec_b = c.vb && (!conv_mode || pointwise_b);
     let trans_b = (c.tb && !conv_mode) || pointwise_b;
     let (a_reg, b_reg) = (wgsl_ty(true, c.va), wgsl_ty(true, vec_b));
+    // Tiles whose loads run along the stored lines are staged as `vec4<f16>`: one store per load instead of four.
+    // Only f16 pointees are sound here, the driver mis-addresses `coopLoad` through u32 or f32 arrays.
+    let (va_sh, vb_sh) = (c.va && (!c.ta || a_col), vec_b && (!trans_b || b_col));
+    let (ea, eb) = (if va_sh { 4 } else { 1 }, if vb_sh { 4 } else { 1 });
+    let (a_sty, b_sty) = (wgsl_ty(true, va_sh), wgsl_ty(true, vb_sh));
     emit_bindings(
         &mut s,
         &c,
@@ -128,13 +145,19 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         "MRES",
     );
     let second_bufs = if double_buf {
-        format!(" var<workgroup> As1: array<f16, {a_len}>; var<workgroup> Bs1: array<f16, {b_len}>;")
+        format!(
+            " var<workgroup> As1: array<{a_sty}, {}>; var<workgroup> Bs1: array<{b_sty}, {}>;",
+            a_len / ea,
+            b_len / eb
+        )
     } else {
         String::new()
     };
     let _ = writeln!(
         s,
-        "var<workgroup> As0: array<f16, {a_len}>; var<workgroup> Bs0: array<f16, {b_len}>;{second_bufs} var<workgroup> Cs: array<f32, {}>;\n@compute @workgroup_size({threads}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32, @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{",
+        "var<workgroup> As0: array<{a_sty}, {}>; var<workgroup> Bs0: array<{b_sty}, {}>;{second_bufs} var<workgroup> Cs: array<f32, {}>;\n@compute @workgroup_size({threads}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32, @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{",
+        a_len / ea,
+        b_len / eb,
         subgroups * FRAG
     );
     emit_header_offsets(&mut s, &c);
@@ -289,24 +312,25 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
         let emit_ld = |out: &mut String,
                        (var, kind, arr, wg): (&str, &str, &str, &str),
                        (col, k_outer): (bool, bool),
-                       (f, s, kk): (u32, u32, u32)| {
+                       (f, s, kk, e): (u32, u32, u32, u32)| {
             let op = if col { "coopLoad" } else { "coopLoadT" };
             for idx_i in 0..f {
                 let off = if k_outer {
-                    format!("{}u + {wg} * {}u + {}u", kk * 16 * s, f * 16, idx_i * 16)
+                    format!("{}u + {wg} * {}u + {}u", kk * 16 * s / e, f * 16 / e, idx_i * 16 / e)
                 } else {
-                    format!("({wg} * {}u + {}u) * {s}u + {}u", f * 16, idx_i * 16, kk * 16)
+                    format!("({wg} * {}u + {}u) * {}u + {}u", f * 16, idx_i * 16, s / e, kk * 16 / e)
                 };
                 let _ = writeln!(
                     out,
-                    "      let {var}{idx_i} = {op}<coop_mat16x16<f16, {kind}>>(&{arr}{buf}[{off}], {s}u);"
+                    "      let {var}{idx_i} = {op}<coop_mat16x16<f16, {kind}>>(&{arr}{buf}[{off}], {}u);",
+                    s / e
                 );
             }
         };
         for kk in 0..c.bk / 16 {
             out.push_str("    {\n");
-            emit_ld(&mut out, ("fa", "A", "As", "wm"), (a_col, a_col), (fm, sa, kk));
-            emit_ld(&mut out, ("fb", "B", "Bs", "wn"), (b_col, !b_col), (fnn, sb, kk));
+            emit_ld(&mut out, ("fa", "A", "As", "wm"), (a_col, a_col), (fm, sa, kk, ea));
+            emit_ld(&mut out, ("fb", "B", "Bs", "wn"), (b_col, !b_col), (fnn, sb, kk, eb));
             for i in 0..fm {
                 for j in 0..fnn {
                     let _ = writeln!(out, "      acc{i}_{j} = coopMultiplyAdd(fa{i}, fb{j}, acc{i}_{j});");
@@ -430,6 +454,8 @@ mod tests {
             CoopConfig::C32X64,
             CoopConfig::C64X64,
             CoopConfig::C64X128,
+            CoopConfig::C64X128_S4,
+            CoopConfig::C128X64_S4,
             CoopConfig::C128X128,
             CoopConfig::C32X128,
             CoopConfig::C16X256,
@@ -470,6 +496,24 @@ mod tests {
                 && src.contains("if (col < N)")
                 && !src.contains(" < K)")
         );
+    }
+
+    #[test]
+    fn contiguous_vec4_loads_are_staged_as_vec4() {
+        // A `[m][k]` + B `[n][k]` (forward): both run along the stored lines, one shared store per load.
+        let base = coop_spec(CoopConfig::C64X128_S4).u32("CONV_MODE", 0).flags(&["VEC_A", "VEC_B"], true);
+        let src = gen_coop(&base.clone().flags(&["TRANS_B", "B_COL"], true).bool("DOUBLE_BUF", false));
+        assert!(src.contains("var<workgroup> As0: array<vec4<f16>, 640>;"));
+        assert!(src.contains("var<workgroup> Bs0: array<vec4<f16>, 1280>;"));
+        assert!(src.contains("As0[(tid / 8u + 0u) * 10u + (tid % 8u)] = ra0;"));
+        assert!(src.contains("(&As0[(wm * 32u + 16u) * 10u + 4u], 10u);") && !src.contains("As1"));
+        // Without column-major tiles a transposed load crosses the stored lines and stays scalar.
+        let src = gen_coop(&base.flags(&["TRANS_A", "TRANS_B"], true));
+        assert!(src.contains("As0: array<f16, 2560>;") && src.contains("Bs0: array<f16, 4352>;"));
+        assert!(!src.contains("<workgroup> As0: array<vec4"));
+        // Implicit-GEMM conv loads are scalar taps, only the packed weights are vec4.
+        let src = gen_coop(&coop_spec(CoopConfig::C128X64_S4).u32("CONV_MODE", 1).bool("VEC_A", true));
+        assert!(src.contains("As0: array<vec4<f16>, 1280>;") && src.contains("Bs0: array<f16, 2304>;"));
     }
 
     #[test]

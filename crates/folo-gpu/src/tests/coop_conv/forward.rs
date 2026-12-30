@@ -221,9 +221,9 @@ fn coop_conv_reads_parts_and_slices_in_place() {
 fn coop_pointwise_convs_take_the_forward_tiles() {
     let ((ctx, _g), mut rng) = (coop!(), Rng::new(97));
     let (c0, c1, up) = (4, 8, |v: &[f32]| upload_tensor(&ctx, v, DType::F16));
-    for (n, size, c_out, cfg) in [(4, 64, 64, CoopConfig::C64X64), (1, 80, 128, CoopConfig::C64X128)] {
+    // 128 and 600 groups of 64x128: only the second crowds the GPU enough for the wide tile.
+    for (n, size, c_out, cfg) in [(4, 64, 64, CoopConfig::C64X64), (6, 80, 128, CoopConfig::C64X128_S4)] {
         let hw = size * size;
-        assert!(coop::pick_config_conv(c_out, hw) == cfg && coop::pick_config(c_out, hw, n) != cfg);
         let d = cd((n, c0 + c1, size, size, c_out, 1, sq(1, 1, 0)));
         let x = f16_rand(&mut rng, n * (c0 + c1) * hw);
         let (wt, b) = (f16_rand(&mut rng, c_out * (c0 + c1)), f16_rand(&mut rng, c_out));

@@ -35,8 +35,8 @@ fn teacher_plans_and_shaders() {
         assert!(!wide_pointwise(&desc(32, side, 512, co)));
         assert!(!wide_pointwise(&Conv2dDesc { groups: 2, ..d }));
         assert!(!wide_pointwise(&Conv2dDesc { win: sq(3, 1, 1), ..d }));
-        let cfg = pick_config_weight_grad(co, ci);
-        assert_eq!(cfg, CoopConfig::C64X128);
+        let cfg = conv_tile(pick_config_weight_grad(co, ci), (co, ci), true, crowded(co, ci, 32));
+        assert_eq!(cfg, CoopConfig::C128X64_S4);
         let tile = (cfg.bm, cfg.bn, cfg.bk);
         assert!(!conv::can_pointwise_wgrad(&d, cfg.bk as usize, ci * co));
         let mut g = GemmDesc::new(co, ci, d.n * side * side, false, false, 1);
@@ -46,7 +46,7 @@ fn teacher_plans_and_shaders() {
             &d,
             &g,
             (side, side),
-            (cfg.bm, cfg.bn, cfg.bk, cfg.threads()),
+            (cfg.bm, cfg.bn, cfg.bk, cfg.weight()),
             MAX_WG,
             false,
         )
@@ -58,7 +58,7 @@ fn teacher_plans_and_shaders() {
             for vec_b in [true, false] {
                 plan.vec_abc.1 = vec_b;
                 let spec = plan
-                    .spec(base_spec(&g, DType::F32, cfg), &d, tile, (side, side))
+                    .spec(base_spec(&g, DType::F32, cfg, false), &d, tile, (side, side))
                     .bool("B_COL", b_col)
                     .u32("WG_RUN", 8);
                 let src = render(&COOP, &spec);

@@ -179,6 +179,8 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(BM = 16, BN = 32, BK = 32, WGM = 1, WGN = 2, WG_RUN = 16, B_COL = true),
             c32_dx(), sp!(base cg(32, 64), CONV_MODE = 1, DX_DIRECT_W = false, FAST_DIV9 = true),
             sp!(base cg(64, 64), CONV_MODE = 1, UP2X = true),
+            sp!(base cg(64, 128), DOUBLE_BUF = false, TRANS_B = true, B_COL = true),
+            sp!(base cg(128, 64), CONV_MODE = 1, DOUBLE_BUF = false),
         ],
         ["conv2d_wgrad_reduce"] => [sp!(FLAT = true), sp!(FLAT = false, sg)],
         ["strided_transpose"] => [sp!(EB = 4), sp!(EB = 2, f16)],

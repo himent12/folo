@@ -61,7 +61,8 @@ pub(crate) const FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_COOPERA
 ///    `enable wgpu_cooperative_matrix;`, and they only `coopLoad`/`coopLoadT`/`coopStoreT` through
 ///    compile-time-sized workgroup arrays whose fragment bounds their generators ([`gen_coop`] and
 ///    `flash_attn::{fwd_coop, bwd_coop}`) assert; global storage is touched only by ordinary bounds-checked
-///    WGSL loads/stores.
+///    WGSL loads/stores. Those arrays hold `f16` or `vec4<f16>`: with other element types the driver has been seen
+///    to skip elements along a row.
 /// 3. Every cooperative op executes in workgroup-uniform control flow with 32/64/128/256 invocations (multiples of 32).
 /// 4. Devices must pass [`self_test`] before use; otherwise the experimental device is dropped.
 /// 5. No safe API exposes the raw experimental `wgpu::Device`.

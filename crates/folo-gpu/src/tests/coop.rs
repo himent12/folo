@@ -39,9 +39,11 @@ macro_rules! coop {
 pub(super) use coop;
 
 const U32: f64 = 1.0 / (1u64 << 23) as f64;
-pub(super) const CONFIGS: [CC; 9] = [
+pub(super) const CONFIGS: [CC; 11] = [
     CC::C128X128,
     CC::C64X128,
+    CC::C64X128_S4,
+    CC::C128X64_S4,
     CC::C64X64,
     CC::C32X128,
     CC::C32X64,
@@ -175,6 +177,65 @@ fn coop_gemm_epilogue_bias_act_alpha_batches() {
     let d32 = GemmDesc { alpha: 0.125, ..fd(400, 400, 64, true, false, 2) };
     run_gemm(&ctx, &d32, DType::F16, None, false, 32);
     run_gemm(&ctx, &fd(64, 400, 400, false, true, 2), DType::F16, None, false, 33);
+}
+
+#[test]
+fn crowded_and_split_gemms_take_the_large_tiles() {
+    let (ctx, _g) = coop!();
+    let spec_of = |d: &GemmDesc, out: DType, a: usize, b: usize| {
+        let (ga, gb) = (zeros(&ctx, a, DType::F16), zeros(&ctx, b, DType::F16));
+        let gc = zeros(&ctx, d.m * d.n, out);
+        ctx.trace_begin();
+        coop_k::gemm(&ctx, d, out, ga.raw(), gb.raw(), None, gc.raw(), None).unwrap();
+        ctx.trace_end().into_iter().map(|o| format!("{} {}", o.name, o.spec)).collect::<Vec<_>>()
+    };
+    let has = |op: &str, keys: &[&str]| keys.iter().all(|k| op.contains(k));
+    // A crowded forward GEMM: single-buffered 64x128 tiles, equal to the regular kernel.
+    let (m, n, k) = (32_768, 128, 35);
+    let fwd = fd(m, n, k, false, true, 1);
+    let ops = spec_of(&fwd, DType::F16, m * k, n * k);
+    assert!(ops.len() == 1 && has(&ops[0], &["BM=64", "BN=128", "WGN=2", "DOUBLE_BUF=0"]), "{ops:?}");
+    let mut rng = Rng::new(50);
+    let [a, b] = [m * k, n * k].map(|l| upload_tensor(&ctx, &draw(&mut rng, l, 1.0, DType::F16), DType::F16));
+    let [tc, plain] = [true, false].map(|on| {
+        ctx.set_tensor_cores(on);
+        let c = zeros(&ctx, m * n, DType::F16);
+        gemm::gemm(&ctx, &fwd, a.raw(), b.raw(), None, c.raw()).unwrap();
+        c.to_vec().unwrap()
+    });
+    ctx.set_tensor_cores(true);
+    assert!(tc.iter().zip(&plain).all(|(t, p)| (t - p).abs() <= 1e-3 * (1.0 + p.abs())));
+    // A long-K weight gradient: 64x64 tiles and split-K instead of 32x32 tiles.
+    let dw = fd(256, 256, 1_797, true, false, 1);
+    let ops = spec_of(&dw, DType::F32, 256 * 1_797, 256 * 1_797);
+    assert!(ops.len() == 2 && has(&ops[0], &["coop_gemm", "BM=64", "BN=64", "SPLIT=1"]), "{ops:?}");
+    assert!(ops[1].starts_with("gemm_split_finish"));
+    run_gemm(&ctx, &dw, DType::F32, None, false, 51);
+    // At a short K the reduction would cost more than the larger tiles save.
+    let ops = spec_of(&fd(512, 512, 512, false, false, 1), DType::F16, 512 * 512, 512 * 512);
+    assert!(ops.len() == 1 && has(&ops[0], &["coop_gemm", "BM=32", "BN=32"]), "{ops:?}");
+}
+
+#[test]
+fn coop_gemm_keeps_non_finite_inputs_in_their_rows() {
+    let (ctx, _g) = coop!();
+    let (m, n, k) = (70, 130, 45);
+    let mut rng = Rng::new(55);
+    let (mut a, b) = (draw(&mut rng, m * k, 1.0, DType::F16), draw(&mut rng, n * k, 1.0, DType::F16));
+    a[k + 3] = f32::NAN;
+    a[65 * k + 44] = f32::INFINITY;
+    let (ga, gb) = (upload_tensor(&ctx, &a, DType::F16), upload_tensor(&ctx, &b, DType::F16));
+    for cfg in [CC::C64X128_S4, CC::C128X64_S4, CC::C64X64] {
+        for out in [DType::F16, DType::F32] {
+            let gc = zeros(&ctx, m * n, out);
+            let d = fd(m, n, k, false, true, 1);
+            coop_k::gemm(&ctx, &d, out, ga.raw(), gb.raw(), None, gc.raw(), Some(cfg)).unwrap();
+            for (i, row) in gc.to_vec().unwrap().chunks(n).enumerate() {
+                let bad = row.iter().filter(|v| !v.is_finite()).count();
+                assert_eq!(bad, if i == 1 || i == 65 { n } else { 0 }, "{cfg:?} {out:?} row {i}");
+            }
+        }
+    }
 }
 
 #[test]
