@@ -143,6 +143,8 @@ fn a_lone_key_takes_the_whole_gradient_exactly() -> Result<()> {
         each_kernel_set([nq, 1, 258], None, [&one, &cancel([0, 256, 257]), &one, &one], exact)?;
         each_kernel_set([nq, 1, 258], None, [&one, &one, &cancel([0, 256, 257]), &one], exact)?;
         each_kernel_set([nq, 1, 17], None, [&one, &one, &cancel([0, 1, 16]), &one], exact)?;
+        // A score of -3.4e37 is low but finite, so the query is not empty.
+        each_kernel_set([nq, 1, 17], None, [&one, &|_, _| -2e36, &one, &one], exact)?;
     }
     // The first row of a causal mask, with an output gradient for that row alone.
     let noise = |seed: usize| move |n: usize, i: usize| (((n * 977 + i) * 7919 + seed) % 1013) as f32 - 506.0;

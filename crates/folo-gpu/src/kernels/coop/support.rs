@@ -60,10 +60,11 @@ pub(crate) const FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_COOPERA
 ///    subgroups ([`unavailable_reason`]).
 /// 2. Only this module's kernels (and [`PROBE`]) and `kernels::flash_attn::{fwd_coop, bwd_coop}` contain
 ///    `enable wgpu_cooperative_matrix;`, and they only `coopLoad`/`coopLoadT`/`coopStoreT` through
-///    compile-time-sized workgroup arrays whose fragment bounds their generators ([`gen_coop`] and
-///    `flash_attn::{fwd_coop, bwd_coop}`) assert; global storage is touched only by ordinary bounds-checked
-///    WGSL loads/stores. Those arrays hold `f16` or `vec4<f16>`: with other element types the driver has been seen
-///    to skip elements along a row.
+///    compile-time-sized workgroup arrays whose fragment bounds their generators ([`gen_coop`], and
+///    `CoopTile::assert_bounds` in `flash_attn::coop_wgsl`) assert; global storage is touched only by ordinary
+///    bounds-checked WGSL loads/stores. `f16` matrices are loaded from arrays of `f16` or `vec4<f16>`, and `f32`
+///    matrices stored to arrays of `f32` or `vec4<f32>`, with strides and offsets in array elements: with other
+///    element types the driver has been seen to skip elements along a row. [`self_test`] covers all four.
 /// 3. Every cooperative op executes in workgroup-uniform control flow with 32/64/128/256 invocations (multiples of 32).
 /// 4. Devices must pass [`self_test`] before use; otherwise the experimental device is dropped.
 /// 5. No safe API exposes the raw experimental `wgpu::Device`.
@@ -73,6 +74,7 @@ pub(crate) fn experimental_opt_in() -> wgpu::ExperimentalFeatures {
     unsafe { wgpu::ExperimentalFeatures::enabled() }
 }
 
+/// `A @ B` staged in arrays of scalars, and `A @ B^T` in padded arrays of `vec4`s (rows of 24 and 36 scalars).
 pub(super) static PROBE: KernelDef = KernelDef {
     name: "coop_probe",
     storage: &[Access::Read, Access::Read, Access::ReadWrite],
@@ -81,15 +83,24 @@ pub(super) static PROBE: KernelDef = KernelDef {
          @group(0) @binding(2) var<storage, read> GB: array<f16>;\n\
          @group(0) @binding(3) var<storage, read_write> GC: array<f32>;\n\
          var<workgroup> sa: array<f16, 256>; var<workgroup> sb: array<f16, 256>; var<workgroup> sc: array<f32, 256>;\n\
+         var<workgroup> vb: array<vec4<f16>, 96>; var<workgroup> vc: array<vec4<f32>, 144>;\n\
          @compute @workgroup_size(32)\n\
          fn main(@builtin(local_invocation_index) lid: u32) {\n\
          \x20 for (var i = lid; i < 256u; i += 32u) { sa[i] = GA[i]; sb[i] = GB[i]; }\n\
+         \x20 for (var i = lid; i < 64u; i += 32u) {\n\
+         \x20   let g = i * 4u; vb[(i / 4u) * 6u + (i & 3u)] = vec4<f16>(GB[g], GB[g + 1u], GB[g + 2u], GB[g + 3u]);\n\
+         \x20 }\n\
          \x20 workgroupBarrier();\n\
          \x20 let a = coopLoadT<coop_mat16x16<f16, A>>(&sa[0], 16u);\n\
          \x20 let b = coopLoadT<coop_mat16x16<f16, B>>(&sb[0], 16u);\n\
          \x20 var c = coopMultiplyAdd(a, b, coop_mat16x16<f32, C>());\n\
-         \x20 coopStoreT(c, &sc[0], 16u);\n  workgroupBarrier();\n\
-         \x20 for (var i = lid; i < 256u; i += 32u) { GC[i] = sc[i]; }\n}\n",
+         \x20 coopStoreT(c, &sc[0], 16u);\n\
+         \x20 let bt = coopLoad<coop_mat16x16<f16, B>>(&vb[0], 6u);\n\
+         \x20 var ct = coopMultiplyAdd(a, bt, coop_mat16x16<f32, C>());\n\
+         \x20 coopStoreT(ct, &vc[0], 9u);\n  workgroupBarrier();\n\
+         \x20 for (var i = lid; i < 256u; i += 32u) {\n\
+         \x20   GC[i] = sc[i]; GC[256u + i] = vc[(i / 16u) * 9u + ((i / 4u) & 3u)][i & 3u];\n\
+         \x20 }\n}\n",
     ),
 };
 
@@ -117,16 +128,19 @@ fn check_mat(
     Ok(())
 }
 
-/// Runs start-up tensor-core self-tests against CPU references (16×16 probe, ragged bias+SiLU GEMM in f32/f16,
+/// Runs start-up tensor-core self-tests against CPU references (16×16 scalar and `vec4` probes, ragged bias+SiLU GEMM in f32/f16,
 /// transposed column-major `coopLoad` GEMM, and a two-step single-buffered GEMM staged as `vec4<f16>`).
 pub(crate) fn self_test(ctx: &GpuContext) -> Result<()> {
     let a: Vec<f32> = (0..256).map(|i| ((i * 7 % 13) as f32 - 6.0) / 4.0).collect();
     let b: Vec<f32> = (0..256).map(|i| ((i * 5 % 11) as f32 - 5.0) / 8.0).collect();
-    let (ga, gb, gc) = (ctx.upload(&to_f16_bytes(&a))?, ctx.upload(&to_f16_bytes(&b))?, ctx.alloc(256 * 4)?);
+    let (ga, gb, gc) = (ctx.upload(&to_f16_bytes(&a))?, ctx.upload(&to_f16_bytes(&b))?, ctx.alloc(512 * 4)?);
     let k = ctx.kernel(&PROBE, Spec::new().f16(true).coop(true))?;
     ctx.dispatch(&k, &[ga.raw(), gb.raw(), gc.raw()], &Params::new(), [1, 1, 1])?;
-    let got: Vec<f32> = bytemuck::pod_collect_to_vec(&ctx.read(gc.raw(), 0, 256 * 4)?);
+    let got: Vec<f32> = bytemuck::pod_collect_to_vec(&ctx.read(gc.raw(), 0, 512 * 4)?);
     check_mat(&got, 16, 16, 1e-3, "probe", |i, j| (0..16).map(|k| a[i * 16 + k] * b[k * 16 + j]).sum())?;
+    check_mat(&got[256..], 16, 16, 1e-3, "vec4 probe", |i, j| {
+        (0..16).map(|k| a[i * 16 + k] * b[j * 16 + k]).sum()
+    })?;
 
     let (m, n, kd) = (70, 90, 75);
     let a: Vec<f32> = (0..m * kd).map(|i| ((i * 7 % 13) as f32 - 6.0) / 8.0).collect();

@@ -11,14 +11,15 @@
 //!   weights down to `~2e-9` stay normal `f16` numbers.
 //! - Finite tiles take a vectorized path, with a bit mask for the keys a row may see (causal, key mask, end of
 //!   the sequence); tiles with `NaN` or `Inf` logits take the exact scalar path.
+//! - Causal tiles keep `NaN` and `Inf` in `V` away from the rows that must not see them (`coop_wgsl::WGSL_FLAGS`).
 //! - A key mask is read once per tile as a subgroup ballot, one tile ahead, and tiles without a visible key are
 //!   skipped before their `K` and `V` are read.
 
 use std::fmt::Write as _;
 
 use super::coop_wgsl::{
-    CoopTile, clamp_hd, clamp_outer_blk, coop_eligible, emit_key_ballot, emit_next_keys, key_bit_guard,
-    lane_of, pick_coop_outer, reduce4,
+    CoopTile, clamp_hd, clamp_outer_blk, coop_eligible, emit_flagged_rows, emit_key_ballot, emit_next_keys,
+    key_bit_guard, lane_of, pick_coop_outer, reduce4,
 };
 use super::{FlashAttnConfig, FwdArgs, bnhd_off, dispatch_flash_fwd, flash_base_spec};
 use crate::context::GpuContext;
@@ -55,7 +56,7 @@ pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool {
 
 fn pick_tile(ctx: &GpuContext, cfg: FlashAttnConfig) -> (u32, u32) {
     let hd = cfg.head_dim as u32;
-    let br = pick_coop_outer(ctx, cfg, cfg.n_q, 0, |b| tile(hd, b, 32).shared_bytes());
+    let br = pick_coop_outer(ctx, cfg, cfg.n_q, |b| tile(hd, b, 32).shared_bytes());
     let bc =
         if hd <= 32 && cfg.n_kv > 32 && tile(hd, br, 64).shared_bytes() <= ctx.caps().max_workgroup_storage {
             64
@@ -86,8 +87,13 @@ fn emit_finite_softmax(s: &mut String, ind: &str, n_vec: u32, partial: bool) {
     if partial {
         emit_ok(s, ind, n_vec);
     }
+    // Hidden keys count as `-F32::MAX`, which no finite logit is below.
     let sv = |g: u32| {
-        if partial { format!("select(vec4<f32>(-3e38), sv_{g}, ok_{g})") } else { format!("sv_{g}") }
+        if partial {
+            format!("select(vec4<f32>(-3.4028234663852886e38), sv_{g}, ok_{g})")
+        } else {
+            format!("sv_{g}")
+        }
     };
     let mut mx = sv(0);
     for g in 1..n_vec {
@@ -187,7 +193,15 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     if save_lse {
         rws.push(("LSE", "f32"));
     }
-    t.emit_header(&mut s, "flash_attn_fwd_coop", &reads, &rws, has_key_mask, "", ("q0", "q_sg0", "q_row"));
+    t.emit_header(
+        &mut s,
+        "flash_attn_fwd_coop",
+        &reads,
+        &rws,
+        (causal, has_key_mask),
+        "",
+        ("q0", "q_sg0", "q_row"),
+    );
     t.emit_stage(&mut s, "fq", "q0", "n_q", |_, g, c, u| format!("va_{u} = Q[q_base4 + {g} * {d4}u + {c}];"));
 
     let _ = writeln!(
@@ -206,6 +220,9 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
         ("n_kv".into(), "n_kv")
     };
     let _ = writeln!(s, "  let max_k = {max_k}; let row_k = {row_k};");
+    if causal {
+        let _ = writeln!(s, "  let nf0 = (past + q0 + 1u) / {bc}u * {bc}u;");
+    }
     if has_key_mask {
         emit_key_ballot(&mut s, "  ", "var ", chunks, "lane");
     }
@@ -214,7 +231,11 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     if has_key_mask {
         emit_next_keys(&mut s, bc, chunks);
     }
-    t.emit_load(&mut s, "    ", bc, true, "k0", "n_kv", |r, g, c, u| {
+    if causal {
+        let _ = writeln!(s, "    let tri = k0 >= nf0;");
+    }
+    let isolate = if causal { &["vb"][..] } else { &[] };
+    t.emit_load(&mut s, "    ", bc, true, "k0", "n_kv", isolate, |r, g, c, u| {
         let load = format!("let o = kv_base4 + {g} * {d4}u + {c}; va_{u} = K[o]; vb_{u} = V[o];");
         if has_key_mask { key_bit_guard(r, bc, &load) } else { load }
     });
@@ -267,7 +288,25 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     }
     let _ = writeln!(s, "    if (k0 + {bc}u < max_k) {{ workgroupBarrier(); }}\n  }}");
 
-    // 4. Normalize and write O (and LSE).
+    // 4. Add the flagged `vec4`s of `V`, by the rule of the exact path: `-Inf` logits weigh nothing.
+    if causal {
+        let mut body = format!(
+            "    let kv = kv_base4 + k * {d4}u; var sc = 0.0;\n\
+             \x20   for (var c = 0u; c < {d4}u; c += 1u) {{ sc += dot(XVL(Q[q_base4 + q_row * {d4}u + c]), XVL(K[kv + c])); }}\n\
+             \x20   sc = logit(sc, scale); if (bitcast<u32>(sc) == 0xff800000u) {{ continue; }}\n\
+             \x20   let p = exp(sc - m_i) * 32768.0; let v0 = kv + half * 2u;\n"
+        );
+        for (dt, h) in (0..k_tiles).flat_map(|dt| [(dt, 0), (dt, 1)]) {
+            let _ = writeln!(
+                body,
+                "    {{ let v = V[v0 + {}u]; if (nonfinite4(v)) {{ o_{dt}_{h} += p * XVL(v); }} }}",
+                dt * 4 + h
+            );
+        }
+        emit_flagged_rows(&mut s, "q_row < n_q", "k", ["nf0", "row_k"], &body);
+    }
+
+    // 5. Normalize and write O (and LSE).
     let _ = writeln!(
         s,
         "  if (q_row < n_q) {{\n\

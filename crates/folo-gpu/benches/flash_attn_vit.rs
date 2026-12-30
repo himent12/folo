@@ -200,7 +200,8 @@ fn wall_us(ctx: &GpuContext, rounds: usize, bufs: &Bufs) -> f64 {
     common::median((0..rounds).map(|_| round(reps)).collect())
 }
 
-/// Tensor-core operations of `[forward, D, dQ, dK + dV]`: 2, 0, 3 and 4 GEMMs of `2 N^2 hd` each per head.
+/// Tensor-core operations of `[forward, D, dQ, dK + dV]`: 2, 0, 3 and 4 GEMMs of `2 N^2 hd` each per head. Padded keys
+/// count as if they were visible, so the kernels that skip them show a dense-equivalent rate, not their utilisation.
 fn flops(case: &Case) -> [f64; 4] {
     let [b, heads, n, hd] = case.shape;
     let pairs = if case.causal { n * (n + 1) / 2 } else { n * n };
@@ -268,8 +269,9 @@ fn main() {
             }
             let fl = flops(&case);
             let peak = |i: usize| 100.0 * fl[i] / us[i] / 1e6 / PEAK_TFLOPS;
+            let note = if case.mask == Mask::None { "" } else { "  (dense-equivalent)" };
             println!(
-                "{:<24} {mode:>4} {:>9.1} {:>7.1} {:>9.1} {:>9.1} {:>9.1}  {:>4.0}% {:>4.0}% {:>4.0}%",
+                "{:<24} {mode:>4} {:>9.1} {:>7.1} {:>9.1} {:>9.1} {:>9.1}  {:>4.0}% {:>4.0}% {:>4.0}%{note}",
                 case.name,
                 us[0],
                 us[1],

@@ -57,7 +57,7 @@ impl CoopTile {
     pub fn d4(self) -> u32 {
         self.hd / 4
     }
-    fn stride_d(self) -> u32 {
+    pub fn stride_d(self) -> u32 {
         self.hd + PAD
     }
     fn stride_p(self) -> u32 {
@@ -123,7 +123,7 @@ impl CoopTile {
         tag: &str,
         reads: &[(&str, &str)],
         rws: &[(&str, &str)],
-        has_key_mask: bool,
+        (causal, has_key_mask): (bool, bool),
         extra_wg: &str,
         (tile0, sg0, row): (&str, &str, &str),
     ) {
@@ -133,6 +133,7 @@ impl CoopTile {
         s.push_str(WGSL_FLASH_HELPERS);
         s.push_str(WGSL_BIT_HELPERS);
         s.push_str(WGSL_COOP_HELPERS);
+        s.push_str(if causal { WGSL_FLAGS } else { "" });
         s.push_str(&emit_binds(reads, rws));
         let mask_setup = if has_key_mask {
             "  let num_win = pu(5u); let mask_base = (bi % num_win) * n_kv;\n"
@@ -169,6 +170,10 @@ impl CoopTile {
             self.stride_s / 4,
             self.stride_p() / 4,
         );
+        if causal {
+            // Workgroup memory starts undefined; the barrier of the first `emit_stage` publishes this.
+            let _ = writeln!(s, "  if (tid < 4u) {{ atomicStore(&Nf[tid], 0u); }}");
+        }
     }
 
     /// Emit loads of `rows` rows into `Buf[0..]` (and a second operand into `Buf[half_buf..]` when `pair`).
@@ -176,6 +181,8 @@ impl CoopTile {
     /// `body(r, g, c, u)` assigns `va_{u}` (and `vb_{u}`) for tile row `r`, global row `g` and `vec4` column
     /// `c`; rows at or past `limit` stay zero. Each invocation issues its loads together before it stores any
     /// of them: waiting for one load at a time is what limits these kernels.
+    ///
+    /// `isolate` names the operands (`va`, `vb`) whose non-finite rows a `tri` tile must flag (see [`WGSL_FLAGS`]).
     #[allow(clippy::too_many_arguments)]
     pub fn emit_load(
         self,
@@ -185,6 +192,7 @@ impl CoopTile {
         pair: bool,
         base: &str,
         limit: &str,
+        isolate: &[&str],
         body: impl Fn(&str, &str, &str, u32) -> String,
     ) {
         let (d4, threads, sd4) = (self.d4(), self.threads(), self.stride_d() / 4);
@@ -213,6 +221,20 @@ impl CoopTile {
                     body(&format!("r_{u}"), &format!("g_{u}"), &col, u)
                 );
             }
+            if !isolate.is_empty() {
+                // The sum is finite only if every term is; one that overflows merely takes the closer look.
+                let sum: Vec<_> =
+                    chunk.iter().flat_map(|u| isolate.iter().map(move |v| format!("{v}_{u}"))).collect();
+                let _ = writeln!(s, "{ind}  if (tri) {{ if (nonfinite4({})) {{", sum.join(" + "));
+                for &u in chunk {
+                    let bad: Vec<_> = isolate.iter().map(|v| format!("nonfinite4({v}_{u})")).collect();
+                    let zero: String =
+                        isolate.iter().map(|v| format!("{v}_{u} = vec4<f16>(f16(0.0)); ")).collect();
+                    let bad = bad.join(" || ");
+                    let _ = writeln!(s, "{ind}    if ({bad}) {{ {zero}nf_set({base} - nf0 + r_{u}); }}");
+                }
+                let _ = writeln!(s, "{ind}  }} }}");
+            }
             for &u in chunk {
                 let col = if whole_rows { "ld_c4".to_string() } else { format!("c_{u}") };
                 let vb = if pair {
@@ -235,7 +257,7 @@ impl CoopTile {
         limit: &str,
         body: impl Fn(&str, &str, &str, u32) -> String,
     ) {
-        self.emit_load(s, "  ", self.outer, false, base, limit, body);
+        self.emit_load(s, "  ", self.outer, false, base, limit, &[], body);
         let _ = writeln!(s, "  workgroupBarrier();");
         for kt in 0..self.k_tiles() {
             let at = self.buf(&format!("sg * {}u + ", 4 * self.stride_d()), kt * 16);
@@ -315,8 +337,33 @@ const WGSL_COOP_HELPERS: &str = "\
 fn ok4(bits: u32, g: u32) -> vec4<bool> { return (vec4<u32>(bits >> (4u * g)) & vec4<u32>(1u, 2u, 4u, 8u)) != vec4<u32>(0u); }\n\
 fn mag4(v: vec4<f32>) -> vec4<u32> { return (bitcast<vec4<u32>>(v) << vec4<u32>(1u)) + vec4<u32>(0x01000000u); }\n\
 fn mag_f32(m: u32) -> f32 { return bitcast<f32>(sat_sub(m, 0x01000000u) >> 1u); }\n\
-fn nonfinite1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) >= 0x7f800000u; }\n\
-fn lse_valid4(v: vec4<f32>) -> vec4<bool> { return ((bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u)) | !(v <= vec4<f32>(-1e37)); }\n";
+fn nonfinite1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) >= 0x7f800000u; }\n";
+
+/// Flags of non-finite streamed rows, in causal kernels.
+///
+/// An MMA computes `0 * Inf = NaN`, so a zero weight does not keep such a row out of the resident rows that must
+/// not see it. In the tiles that some resident row sees only in part (`tri`), the load therefore stages non-finite
+/// `vec4`s as zeros and flags their row ([`CoopTile::emit_load`]). After the loop, each lane adds what the flagged
+/// rows contribute to its own row, if that sees them, from the storage buffers ([`emit_flagged_rows`]).
+///
+/// Flag `i` belongs to row `nf0 + i`, where `nf0` is the first row of the first such tile. They span at most
+/// `outer + inner <= 128` rows.
+const WGSL_FLAGS: &str = "\
+var<workgroup> Nf: array<atomic<u32>, 4>;\n\
+fn nonfinite4(v: vec4<f16>) -> bool { return any((bitcast<vec4<u32>>(vec4<f32>(v)) & vec4<u32>(0x7fffffffu)) >= vec4<u32>(0x7f800000u)); }\n\
+fn nf_set(i: u32) { atomicOr(&Nf[(i >> 5u) & 3u], 1u << (i & 31u)); }\n\
+fn nf_bits(i: u32) -> u32 { return atomicLoad(&Nf[(i >> 5u) & 3u]) >> (i & 31u); }\n\
+fn tile_flags(tri: bool, i: u32) -> u32 { if (tri) { return nf_bits(i); } return 0u; }\n";
+
+/// Emit `body` for every flagged row `{row}` in `first..end` when the lane's own row passes `live`.
+pub(super) fn emit_flagged_rows(s: &mut String, live: &str, row: &str, [first, end]: [&str; 2], body: &str) {
+    let _ = writeln!(
+        s,
+        "  if ({live} && (nf_bits(0u) | nf_bits(32u) | nf_bits(64u) | nf_bits(96u)) != 0u) {{\n\
+         \x20   for (var {row} = {first}; {row} < {end}; {row} += 1u) {{\n\
+         \x20   if ((nf_bits({row} - nf0) & 1u) == 0u) {{ continue; }}\n{body}  }} }}"
+    );
+}
 
 /// Emit `km_{chunk}`: which of a tile's keys are visible, as one bit per key and 32 keys per chunk.
 ///
@@ -388,20 +435,17 @@ pub(super) fn coop_eligible(ctx: &GpuContext, cfg: FlashAttnConfig, min_smem: u3
 }
 
 /// Select a cooperative outer tile within the workgroup storage limit.
-///
-/// Small jobs of fewer than `min_groups` workgroups of 32 rows use 16.
 pub(super) fn pick_coop_outer(
     ctx: &GpuContext,
     cfg: FlashAttnConfig,
     n_outer: usize,
-    min_groups: usize,
     smem_for: impl Fn(u32) -> u32,
 ) -> u32 {
     let max_wg = ctx.caps().max_workgroup_storage;
     let bh = cfg.b * cfg.heads;
     if n_outer > 32 && bh * n_outer.div_ceil(64) >= 128 && smem_for(64) <= max_wg {
         64
-    } else if n_outer > 16 && bh * n_outer.div_ceil(32) >= min_groups && smem_for(32) <= max_wg {
+    } else if n_outer > 16 && smem_for(32) <= max_wg {
         32
     } else {
         16

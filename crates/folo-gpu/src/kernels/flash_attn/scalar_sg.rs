@@ -75,23 +75,28 @@ impl SgTile {
     }
 
     /// Entry point; thread `tp` of its row group holds rows `row_{r}` of the block that starts at `first`.
+    ///
+    /// Shuffles and ballots address threads by subgroup invocation ID. Nothing ties that to the local invocation
+    /// index, so rows and columns follow the former, and `tid` only spreads the loads of shared rows.
     fn emit_main(&self, s: &mut String, first: &str) {
         let mask = if self.key_mask {
-            "\n  let num_win = pu(6u); let mask_base = (bi % num_win) * n_kv; let lane = tid & 31u;"
+            "\n  let num_win = pu(6u); let mask_base = (bi % num_win) * n_kv;"
         } else {
             ""
         };
         let _ = writeln!(
             s,
             "@compute @workgroup_size({})\n\
-             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{\n\
+             fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32,\n\
+             \x20       @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32) {{\n\
              \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let d4 = pu(3u);\n\
              \x20 let past = pu(4u); let scale = pf(5u);\n\
              \x20 let {first} = wid.x * {}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;{mask}\n\
-             \x20 let grp = tid / {TP}u; let tp = tid - grp * {TP}u;\n\
+             \x20 let grp = sgid * {}u + lane / {TP}u; let tp = lane % {TP}u;\n\
              \x20 let q_base = bh * n_q * d4; let kv_base = bh * n_kv * d4;",
             self.threads(),
             self.br,
+            32 / TP,
         );
         for r in 0..self.rr {
             let _ = writeln!(s, "  let row_{r} = {first} + grp * {}u + {r}u;", self.rr);
@@ -245,6 +250,9 @@ fn emit_fwd_chunks(s: &mut String, t: &SgTile) {
     for k in chunk() {
         t.emit_staged(s, &format!("k{k}"), "Ks", &format!("base + {}u", k * sh_d));
         t.emit_dot(s, &format!("s{k}"), "q", &format!("k{k}"));
+        for r in 0..t.rr {
+            let _ = writeln!(s, "      s{k}_{r} = logit(s{k}_{r}, scale);");
+        }
     }
     let bits: Vec<_> = (0..t.rr).map(|r| format!("ok_{r}")).collect();
     // The sum is finite only if every term is; one that overflows merely takes the exact path.
@@ -313,9 +321,6 @@ pub(super) fn gen_fwd(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String
     t.emit_main(&mut s, "q0");
     t.emit_zeros(&mut s, &["q", "o"]);
     t.emit_row_loads(&mut s, |r| format!("row_{r} < n_q"), &[("q", "Q", "q_base + row_{r} * d4".into())]);
-    for (r, u) in t.cells() {
-        let _ = writeln!(s, "  q_{r}_{u} *= scale;");
-    }
     for r in 0..t.rr {
         // `-F32::MAX` stands for "no key yet": the first finite maximum scales the empty sums by `exp(-MAX) = 0`.
         let _ = writeln!(s, "  var m_{r} = -3.4028234663852886e38; var l_{r} = 0.0;");
@@ -361,7 +366,7 @@ pub(super) fn gen_dq(spec: &Spec) -> String {
         } else {
             format!("ls_{r} = LSE[bh * n_q + row_{r}]; ds_{r} = D[bh * n_q + row_{r}];")
         };
-        let _ = writeln!(s, "  var ls_{r} = -1e38; var ds_{r} = 0.0; if (row_{r} < n_q) {{ {load} }}");
+        let _ = writeln!(s, "  var ls_{r} = neg_inf_f(); var ds_{r} = 0.0; if (row_{r} < n_q) {{ {load} }}");
     }
     t.emit_key_ends(&mut s, |r| format!("row_{r} < n_q && lse_valid(ls_{r})"));
     t.emit_key_tiles(&mut s);
@@ -372,7 +377,7 @@ pub(super) fn gen_dq(spec: &Spec) -> String {
     t.emit_dot(&mut s, "dp", "do", "v");
     t.emit_guarded(&mut s, |r| {
         format!(
-            "\n        let w_{r} = exp(s_{r} * scale - ls_{r}) * (dp_{r} - ds_{r}) * scale;{}",
+            "\n        let w_{r} = exp(logit(s_{r}, scale) - ls_{r}) * (dp_{r} - ds_{r}) * scale;{}",
             t.axpy(r, ("dq", "w", "k"))
         )
     });
@@ -426,8 +431,8 @@ pub(super) fn gen_dkv(spec: &Spec) -> String {
     // One bit per tile query that counts at all, and from it one per query that counts for row `r`.
     let _ = writeln!(
         s,
-        "    let ql = min(tid & 31u, {}u);\n\
-         \x20   let qm = subgroupBallot((tid & 31u) < {bq}u && q0 + ql < n_q && lse_valid(Ls[ql])).x;",
+        "    let ql = min(lane, {}u);\n\
+         \x20   let qm = subgroupBallot(lane < {bq}u && q0 + ql < n_q && lse_valid(Ls[ql])).x;",
         bq - 1
     );
     for r in 0..t.rr {
@@ -450,7 +455,7 @@ pub(super) fn gen_dkv(spec: &Spec) -> String {
         t.emit_dot(&mut s, "dp", "v", "do");
     }
     t.emit_guarded(&mut s, |r| {
-        let mut body = format!("\n        let p_{r} = exp(s_{r} * scale - ls);");
+        let mut body = format!("\n        let p_{r} = exp(logit(s_{r}, scale) - ls);");
         if need_dv {
             body.push_str(&t.axpy(r, ("dv", "p", "do")));
         }

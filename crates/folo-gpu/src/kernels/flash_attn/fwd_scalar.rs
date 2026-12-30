@@ -151,7 +151,7 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
         "    var sc: array<f32, {bc}>; var ok_bits = 0u; var has_blk = false; var m_blk = 0.0; var blk_nan = false;\n\
          \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
          \x20     let k_col = k0 + c; let ok = (k_col < n_kv){causal_cond}{km_kcol_cond};\n\
-         \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = ({SH_DOT4}) * scale;\n\
+         \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = logit({SH_DOT4}, scale);\n\
          \x20     sc[c] = select(0.0, s_v, ok);\n\
          \x20     if (ok) {{ ok_bits |= (1u << c); if (isnan1(s_v)) {{ blk_nan = true; has_blk = true; }} else if (!has_blk) {{ m_blk = s_v; has_blk = true; }} else {{ m_blk = max(m_blk, s_v); }} }}\n    }}"
     );
@@ -239,7 +239,7 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     let ind = if has_key_mask { "      " } else { "    " };
     let _ = writeln!(
         s,
-        "{ind}let sc = sh[0] * scale;\n\
+        "{ind}let sc = logit(sh[0], scale);\n\
          {ind}let m_new = select(sc, max_nan(m_i, sc), has_m);\n\
          {ind}let m_i_neginf = !has_m || (bitcast<u32>(m_i) == 0xff800000u);\n\
          {ind}let alpha = select(exp(select(m_new, m_i, !m_i_neginf) - m_new), 0.0, m_i_neginf);\n\

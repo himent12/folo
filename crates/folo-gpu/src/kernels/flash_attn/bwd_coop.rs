@@ -11,16 +11,18 @@
 //! - `P` is recomputed as `exp(S * scale - LSE)`, with `no_fma` as in `fwd_coop`. `P` and `dS` are scaled per
 //!   subgroup and tile so their largest finite value is `16384` in `f16` (down to `1e-35`), and `NaN`/`Inf`
 //!   entries neither set that scale nor touch other rows.
-//! - With `HAS_KEY_MASK`, a zero weight is not enough to drop a row, because the MMAs still compute
-//!   `0 * Inf = NaN`: masked `K`/`V` rows and the `Q`/`dO` rows of queries with no visible key are staged as
-//!   zeros, and the `dK`/`dV` rows of masked keys and `dQ` rows of such queries are stored as exact zeros.
-//!   Tiles with nothing visible are skipped, as is the whole loop of a workgroup whose keys are all masked.
+//! - A zero weight is not enough to drop a row, because the MMAs still compute `0 * Inf = NaN`. Masked `K`/`V`
+//!   rows are staged as zeros, the `Q`/`dO` rows of queries with no visible key are zeroed once staged, and the
+//!   `dK`/`dV` rows of masked keys and `dQ` rows of such queries are stored as exact zeros. Rows with `NaN` or `Inf`
+//!   that a causal tile hides from only some of the resident rows are added after the loop
+//!   (`coop_wgsl::WGSL_FLAGS`).
+//! - Key tiles with nothing visible are skipped, as is the whole loop of a workgroup whose keys are all masked.
 
 use std::fmt::Write as _;
 
 use super::coop_wgsl::{
-    CoopTile, clamp_hd, clamp_outer_blk, coop_eligible, emit_key_ballot, emit_next_keys, key_bit_guard,
-    pick_coop_outer, reduce4,
+    CoopTile, clamp_hd, clamp_outer_blk, coop_eligible, emit_flagged_rows, emit_key_ballot, emit_next_keys,
+    key_bit_guard, pick_coop_outer, reduce4,
 };
 use super::{BwdIn, FlashAttnConfig, bwd_reads, dispatch_flash_bwd, flash_base_spec};
 use crate::context::GpuContext;
@@ -50,21 +52,16 @@ pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool {
     coop_eligible(ctx, cfg, tile(cfg.head_dim as u32, 16).shared_bytes() + LD_BYTES)
 }
 
-/// Emit `{x}_g = value(g)` for the four `vec4`s of a lane, and zero where `ok(g)` is false unless the tile is
-/// `full`. The masks exist only in the partial branch: keeping them live through a tile costs registers, and
-/// with them resident workgroups.
-fn emit_masked4(s: &mut String, x: &str, ok: impl Fn(u32) -> String, value: impl Fn(u32) -> String) {
-    let _ = writeln!(
-        s,
-        "    var {x}_0: vec4<f32>; var {x}_1: vec4<f32>; var {x}_2: vec4<f32>; var {x}_3: vec4<f32>;"
-    );
-    let _ = writeln!(s, "    if (full) {{");
+/// Emit `{x}_g = value(g)` for the four `vec4`s of a lane. Pairs missing from `okb`, which only a tile that is not
+/// `full` has, weigh exactly zero.
+fn emit_masked4(s: &mut String, x: &str, value: impl Fn(u32) -> String) {
     for g in 0..4 {
-        let _ = writeln!(s, "      {x}_{g} = {};", value(g));
+        let _ = writeln!(s, "    var {x}_{g} = {};", value(g));
     }
-    let _ = writeln!(s, "    }} else {{");
+    let _ = writeln!(s, "    if (!full) {{");
     for g in 0..4 {
-        let _ = writeln!(s, "      {x}_{g} = select(vec4<f32>(0.0), {}, {});", value(g), ok(g));
+        let _ =
+            writeln!(s, "      {x}_{g} = select(vec4<f32>(0.0), {x}_{g}, ok4(okb >> (16u * half), {g}u));");
     }
     let _ = writeln!(s, "    }}");
 }
@@ -102,14 +99,15 @@ fn emit_accs(s: &mut String, t: CoopTile, acc: &str) {
 
 /// Store the accumulators `{acc}_0..` (times `mul`) to `out` through `Ss`, two fragments at a time.
 ///
-/// `keep` is a WGSL test on this lane's `row`; rows that fail it are stored as exact zeros.
+/// `keep` is a WGSL test on this lane's `row`; rows that fail it are stored as exact zeros, whatever `0 * Inf` left
+/// in their accumulators.
 fn emit_epilogue(
     s: &mut String,
     t: CoopTile,
     acc: &str,
     (out, base4, row, limit): (&str, &str, &str, &str),
     mul: &str,
-    keep: Option<&str>,
+    keep: &str,
 ) {
     for dt in (0..t.k_tiles()).step_by(2) {
         let pair = dt + 1 < t.k_tiles();
@@ -125,18 +123,34 @@ fn emit_epilogue(
             dt * 4
         );
         for g in 0..4 {
-            let v = format!("Ss[s_row + {g}u]{mul}");
-            let v = keep.map_or(v.clone(), |k| format!("select(vec4<f32>(0.0), {v}, {k})"));
-            let _ = writeln!(s, "    {out}[e + {g}u] = XVOUT({v});");
+            let _ = writeln!(
+                s,
+                "    {out}[e + {g}u] = XVOUT(select(vec4<f32>(0.0), Ss[s_row + {g}u]{mul}, {keep}));"
+            );
         }
         let _ = writeln!(s, "  }}\n  subgroupBarrier();");
     }
 }
 
-/// `bwd_dkv` stages `DEAD_LSE` (`2^127`) for queries that see no key or do not exist: `exp(S - DEAD_LSE)` is zero
-/// for every finite `S`, and `live4` tells them apart from a real (possibly `NaN`) LSE where `S` is not finite.
-const WGSL_DEAD_LSE: &str = "const DEAD_LSE: f32 = 0x1p127f;\n\
-fn live4(l: vec4<f32>) -> vec4<bool> { return bitcast<vec4<u32>>(l) != vec4<u32>(0x7f000000u); }\n";
+/// Emit the weights `p` (of `dV`) and `w` (of `dK` or `dQ`) of the pair of query `q` and key `k`, from storage.
+fn emit_pair_weights(out_bnhd: bool, d4: u32, (q, k): (&str, &str), [lse, d]: [&str; 2]) -> String {
+    format!(
+        "    let qo = q_base4 + {q} * {d4}u; let kv = kv_base4 + {k} * {d4}u; var sc = 0.0; var dp = 0.0;\n\
+         \x20   for (var c = 0u; c < {d4}u; c += 1u) {{\n\
+         \x20     sc += dot(XVL(Q[qo + c]), XVL(K[kv + c])); dp += dot(XVL({}), XVL(V[kv + c]));\n    }}\n\
+         \x20   let p = exp(logit(sc, scale) - {lse}); let w = p * (dp - {d}) * scale;\n",
+        load_do(out_bnhd, d4, q, "c")
+    )
+}
+
+/// Emit `out[c] += value(c)` for the columns of the lane's own row that [`emit_epilogue`] stored from this lane.
+fn emit_row_add(d4: u32, row0: &str, adds: &[(&str, String)]) -> String {
+    let adds: String =
+        adds.iter().map(|(out, v)| format!(" {out}[e + c] = XVOUT(XVL({out}[e + c]) + {v});")).collect();
+    format!(
+        "    let e = {row0}; for (var c = 0u; c < {d4}u; c += 1u) {{ if (((c >> 2u) & 1u) == half) {{{adds} }} }}\n"
+    )
+}
 
 fn load_do(out_bnhd: bool, d4: u32, g: &str, c: &str) -> String {
     if out_bnhd {
@@ -158,7 +172,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
         "flash_attn_bwd_dq_coop",
         &bwd_reads("vec4<f16>", has_key_mask),
         &[("DQ", "vec4<f16>")],
-        has_key_mask,
+        (causal, has_key_mask),
         "",
         ("q0", "q_sg0", "q_row"),
     );
@@ -178,12 +192,15 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     };
     let _ = writeln!(
         s,
-        "  var l_i = -1e38; var d_i = 0.0;\n\
+        "  var l_i = neg_inf_f(); var d_i = 0.0;\n\
          \x20 if (q_row < n_q) {{ {ld_load} }}\n\
          \x20 let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
          \x20 let max_k = {max_k}; let row_k = select(0u, {row_k}, row_ok);"
     );
     emit_accs(&mut s, t, "dq");
+    if causal {
+        let _ = writeln!(s, "  let nf0 = (past + q0 + 1u) / {INNER}u * {INNER}u;");
+    }
     if has_key_mask {
         emit_key_ballot(&mut s, "  ", "var ", 1, "lane");
     }
@@ -192,25 +209,29 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     if has_key_mask {
         emit_next_keys(&mut s, INNER, 1);
     }
-    t.emit_load(&mut s, "    ", INNER, true, "k0", "n_kv", |r, g, c, u| {
+    if causal {
+        let _ = writeln!(s, "    let tri = k0 >= nf0;");
+    }
+    let isolate = if causal { &["va"][..] } else { &[] };
+    t.emit_load(&mut s, "    ", INNER, true, "k0", "n_kv", isolate, |r, g, c, u| {
         let load = format!("let o = kv_base4 + {g} * {d4}u + {c}; va_{u} = K[o]; vb_{u} = V[o];");
         if has_key_mask { key_bit_guard(r, INNER, &load) } else { load }
     });
-    let km = if has_key_mask { " & km_0" } else { "" };
     let _ = writeln!(
         s,
         "    workgroupBarrier();\n\
-         \x20   let okb = bits_below(sat_sub(row_k, k0)){km}; let full = subgroupAll(okb == 0xffffffffu);"
+         \x20   let okb = bits_below(sat_sub(row_k, k0)){}{}; let full = subgroupAll(okb == 0xffffffffu);",
+        if has_key_mask { " & km_0" } else { "" },
+        if causal { " & ~tile_flags(tri, k0 - nf0)" } else { "" }
     );
-    let ok = |g: u32| format!("ok4(okb >> (16u * half), {g}u)");
 
     // P = exp(Q @ K^T * scale - LSE), then dS = P * (dO @ V^T - D) and dQ += dS @ K.
     t.emit_matmul_t(&mut s, "fq", 0);
     t.emit_logits(&mut s, 0);
-    emit_masked4(&mut s, "p", ok, |g| format!("exp(sv_{g} - l_i)"));
+    emit_masked4(&mut s, "p", |g| format!("exp(sv_{g} - l_i)"));
     let _ = writeln!(s, "    subgroupBarrier();");
     t.emit_matmul_t(&mut s, "fdo", t.half_buf());
-    emit_masked4(&mut s, "ds", ok, |g| format!("p_{g} * (Ss[s_row + {g}u] - d_i)"));
+    emit_masked4(&mut s, "ds", |g| format!("p_{g} * (Ss[s_row + {g}u] - d_i)"));
     emit_scale_to_ps(&mut s, "ds", "ds_scale");
     emit_accum(&mut s, t, 0, "dq", "ds_scale");
     if has_key_mask {
@@ -218,15 +239,41 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     }
     let _ = writeln!(s, "    workgroupBarrier();\n  }}");
 
-    let keep = has_key_mask.then_some("row_ok");
-    emit_epilogue(&mut s, t, "dq", ("DQ", "q_base4", "q_row", "n_q"), " * scale", keep);
+    emit_epilogue(&mut s, t, "dq", ("DQ", "q_base4", "q_row", "n_q"), " * scale", "row_ok");
+    if causal {
+        let body = emit_pair_weights(out_bnhd, d4, ("q_row", "k"), ["l_i", "d_i"])
+            + &emit_row_add(d4, "qo", &[("DQ", "w * XVL(K[kv + c])".into())]);
+        emit_flagged_rows(&mut s, "row_ok", "k", ["nf0", "row_k"], &body);
+    }
     let _ = writeln!(s, "}}");
     s
 }
 
-/// WGSL test that query `q` exists and sees a key (key-masked kernels, which bind `LD`).
-fn q_visible(q: &str) -> String {
-    format!("({q} < n_q && lse_valid(LD[bh * n_q + {q}].x))")
+/// Emit the rare case of a tile with a query that sees no key (or only keys at `-Inf`): zero its staged `Q` and `dO`
+/// rows, whose `NaN` or `Inf` the MMAs would spread to every key. All subgroups see the same `qm`, and agree.
+fn emit_zero_dead_queries(s: &mut String, t: CoopTile) {
+    let (d4, zero) = (t.d4(), "vec4<f16>(f16(0.0))");
+    let _ = writeln!(
+        s,
+        "    let dead = ~qm & bits_below(sat_sub(n_q, q0));\n\
+         \x20   if (dead != 0u) {{\n\
+         \x20     for (var i = tid; i < {}u; i += {}u) {{ let r = i / {d4}u; let at = r * {}u + (i - r * {d4}u);\n\
+         \x20       if (((dead >> r) & 1u) != 0u) {{ Buf[at] = {zero}; Buf[at + {}u] = {zero}; }}\n      }}\n\
+         \x20     workgroupBarrier();\n    }}",
+        INNER * d4,
+        t.threads(),
+        t.stride_d() / 4,
+        t.half_buf() / 4,
+    );
+}
+
+/// WGSL `(LSE, D)` of query `q`.
+fn ls_ds(has_key_mask: bool, q: &str) -> [String; 2] {
+    if has_key_mask {
+        [format!("LD[bh * n_q + {q}].x"), format!("LD[bh * n_q + {q}].y")]
+    } else {
+        [format!("LSE[bh * n_q + {q}]"), format!("D[bh * n_q + {q}]")]
+    }
 }
 
 fn gen_bwd_dkv_coop(spec: &Spec) -> String {
@@ -246,9 +293,9 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
         "flash_attn_bwd_dkv_coop",
         &bwd_reads("vec4<f16>", has_key_mask),
         &[("DK", "vec4<f16>"), ("DV", "vec4<f16>")],
-        has_key_mask,
+        (causal, has_key_mask),
         &format!(
-            "{WGSL_DEAD_LSE}var<workgroup> Ls: array<vec4<f32>, {0}>;\nvar<workgroup> Ds: array<vec4<f32>, {0}>;\n",
+            "var<workgroup> Ls: array<vec4<f32>, {0}>;\nvar<workgroup> Ds: array<vec4<f32>, {0}>;\n",
             INNER / 4
         ),
         ("k0", "k_sg0", "k_row"),
@@ -301,26 +348,17 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
         if causal { "sat_sub(k0, past)" } else { "0u" },
         if causal { "sat_sub(k_row, past)" } else { "0u" }
     );
-    if has_key_mask {
-        let _ = writeln!(
-            s,
-            "  let q_first = q0_start + lane; var qm = subgroupBallot({}).x;",
-            q_visible("q_first")
-        );
+    if causal {
+        let _ = writeln!(s, "  let nf0 = q0_start;");
     }
 
     let _ = writeln!(s, "  for (var q0 = q0_start; q0 < q_end; q0 += {INNER}u) {{");
-    if has_key_mask {
-        let _ = writeln!(
-            s,
-            "    let qn = q0 + {INNER}u + lane; let qn_ok = {};\n\
-             \x20   if (qm == 0u) {{ qm = subgroupBallot(qn_ok).x; continue; }}",
-            q_visible("qn")
-        );
+    if causal {
+        let _ = writeln!(s, "    let tri = past + q0 < k0 + {}u;", t.outer - 1);
     }
     let _ = writeln!(
         s,
-        "    var ls_v = vec4<f32>(-1e38); var ds_v = vec4<f32>(0.0);\n\
+        "    var ls_v = vec4<f32>(neg_inf_f()); var ds_v = vec4<f32>(0.0);\n\
          \x20   if (tid < {}u) {{ let q = q0 + tid * 4u; let o = bh * n_q + q;",
         INNER / 4
     );
@@ -333,16 +371,23 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
         let _ = writeln!(s, "      if (q + {i}u < n_q) {{ {load} }}");
     }
     let _ = writeln!(s, "    }}");
-    t.emit_load(&mut s, "    ", INNER, true, "q0", "n_q", |r, g, c, u| {
-        let load =
-            format!("va_{u} = Q[q_base4 + {g} * {d4}u + {c}]; vb_{u} = {};", load_do(out_bnhd, d4, g, c));
-        if has_key_mask { format!("if (((qm >> {r}) & 1u) != 0u) {{ {load} }}") } else { load }
+    let isolate = if causal { &["va", "vb"][..] } else { &[] };
+    t.emit_load(&mut s, "    ", INNER, true, "q0", "n_q", isolate, |_, g, c, u| {
+        format!("va_{u} = Q[q_base4 + {g} * {d4}u + {c}]; vb_{u} = {};", load_do(out_bnhd, d4, g, c))
     });
+    // `qm`: which queries of the tile exist and see a key. All subgroups read the same.
     let _ = writeln!(
         s,
-        "    if (tid < {}u) {{ let live = lse_valid4(ls_v); Ls[tid] = select(vec4<f32>(DEAD_LSE), ls_v, live); Ds[tid] = select(vec4<f32>(0.0), ds_v, live); }}\n\
-         \x20   workgroupBarrier();",
+        "    if (tid < {}u) {{ Ls[tid] = ls_v; Ds[tid] = ds_v; }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   let qm = subgroupBallot(lse_valid(Ls[lane >> 2u][lane & 3u])).x;",
         INNER / 4
+    );
+    emit_zero_dead_queries(&mut s, t);
+    let hidden = if causal { " & ~(bits_below(sat_sub(row_q, q0)) | tile_flags(tri, q0 - nf0))" } else { "" };
+    let _ = writeln!(
+        s,
+        "    let okb = select(0u, qm{hidden}, k_ok); let full = subgroupAll(okb == 0xffffffffu);"
     );
 
     // P^T = exp(K @ Q^T * scale - LSE), and dV += P^T @ dO.
@@ -351,24 +396,7 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     for g in 0..4 {
         let _ = writeln!(s, "    let l_{g} = Ls[half * 4u + {g}u];");
     }
-    // Only a causal tile can hide some of its queries from some of its keys.
-    let ok = |g: u32| format!("ok4(okb >> (16u * half), {g}u)");
-    if causal {
-        let q_bits = if has_key_mask { "qm" } else { "bits_below(sat_sub(n_q, q0))" };
-        let _ = writeln!(
-            s,
-            "    let okb = select(0u, {q_bits} & ~bits_below(sat_sub(row_q, q0)), k_ok);\n\
-             \x20   let full = subgroupAll(okb == 0xffffffffu);"
-        );
-        emit_masked4(&mut s, "p", ok, |g| format!("exp(sv_{g} - l_{g})"));
-    } else {
-        for g in 0..4 {
-            let _ = writeln!(
-                s,
-                "    let p_{g} = select(vec4<f32>(0.0), exp(sv_{g} - l_{g}), vec4<bool>(k_ok) & live4(l_{g}));"
-            );
-        }
-    }
+    emit_masked4(&mut s, "p", |g| format!("exp(sv_{g} - l_{g})"));
     if need_dv {
         emit_scale_to_ps(&mut s, "p", "p_scale");
         emit_accum(&mut s, t, t.half_buf(), "dv", "p_scale");
@@ -378,28 +406,27 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     // dS^T = P^T * (V @ dO^T - D), and dK += dS^T @ Q.
     if need_dk {
         t.emit_matmul_t(&mut s, "fv", t.half_buf());
-        let ds_of = |g: u32| format!("p_{g} * (Ss[s_row + {g}u] - Ds[half * 4u + {g}u])");
-        if causal {
-            emit_masked4(&mut s, "ds", ok, ds_of);
-        } else {
-            for g in 0..4 {
-                let _ = writeln!(s, "    let ds_{g} = {};", ds_of(g));
-            }
-        }
+        emit_masked4(&mut s, "ds", |g| format!("p_{g} * (Ss[s_row + {g}u] - Ds[half * 4u + {g}u])"));
         emit_scale_to_ps(&mut s, "ds", "ds_scale");
         emit_accum(&mut s, t, 0, "dk", "ds_scale");
     }
-    if has_key_mask {
-        let _ = writeln!(s, "    qm = subgroupBallot(qn_ok).x;");
-    }
     let _ = writeln!(s, "    workgroupBarrier();\n  }}");
 
-    let keep = has_key_mask.then_some("k_ok");
+    let mut adds = Vec::new();
     if need_dk {
-        emit_epilogue(&mut s, t, "dk", ("DK", "kv_base4", "k_row", "n_kv"), " * scale", keep);
+        emit_epilogue(&mut s, t, "dk", ("DK", "kv_base4", "k_row", "n_kv"), " * scale", "k_ok");
+        adds.push(("DK", "w * XVL(Q[qo + c])".to_string()));
     }
     if need_dv {
-        emit_epilogue(&mut s, t, "dv", ("DV", "kv_base4", "k_row", "n_kv"), "", keep);
+        emit_epilogue(&mut s, t, "dv", ("DV", "kv_base4", "k_row", "n_kv"), "", "k_ok");
+        adds.push(("DV", format!("p * XVL({})", load_do(out_bnhd, d4, "q", "c"))));
+    }
+    if causal {
+        let [lse, d] = ls_ds(has_key_mask, "q");
+        let body = format!("    if (!lse_valid({lse})) {{ continue; }}\n")
+            + &emit_pair_weights(out_bnhd, d4, ("q", "k_row"), [&lse, &d])
+            + &emit_row_add(d4, "kv", &adds);
+        emit_flagged_rows(&mut s, "k_ok", "q", ["row_q", "min(n_q, nf0 + 128u)"], &body);
     }
     let _ = writeln!(s, "}}");
     s
@@ -412,7 +439,7 @@ pub(super) fn dispatch_bwd_dq_coop(
     cfg: FlashAttnConfig,
     num_win: Option<usize>,
 ) -> Result<()> {
-    let br = pick_coop_outer(ctx, cfg, cfg.n_q, 0, |b| tile(cfg.head_dim as u32, b).shared_bytes());
+    let br = pick_coop_outer(ctx, cfg, cfg.n_q, |b| tile(cfg.head_dim as u32, b).shared_bytes());
     let spec = flash_base_spec(Spec::new().u32("HD", cfg.head_dim as u32).u32("OUTER", br), cfg, false);
     dispatch_flash_bwd(
         ctx,
@@ -435,10 +462,7 @@ pub(super) fn dispatch_bwd_dkv_coop(
     cfg: FlashAttnConfig,
     num_win: Option<usize>,
 ) -> Result<()> {
-    // A causal block starts at the query of its first key. Small blocks keep small inputs from reading earlier
-    // queries, whose `NaN` or `Inf` rows reach every key of the block (`0 * NaN` in the MMA).
-    let bc =
-        pick_coop_outer(ctx, cfg, cfg.n_kv, 64, |b| tile(cfg.head_dim as u32, b).shared_bytes() + LD_BYTES);
+    let bc = pick_coop_outer(ctx, cfg, cfg.n_kv, |b| tile(cfg.head_dim as u32, b).shared_bytes() + LD_BYTES);
     let spec = flash_base_spec(Spec::new().u32("HD", cfg.head_dim as u32).u32("OUTER", bc), cfg, false)
         .bool("NEED_DK", dk.is_some())
         .bool("NEED_DV", dv.is_some());

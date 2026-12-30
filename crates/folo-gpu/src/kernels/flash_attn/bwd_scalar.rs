@@ -108,7 +108,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
     };
     let _ = writeln!(
         s,
-        "  var l_i = -1e38; var d_i = 0.0;\n\
+        "  var l_i = neg_inf_f(); var d_i = 0.0;\n\
          \x20 if (q_row < n_q) {{ {ld_load} }}\n\
          \x20 let row_ok = (q_row < n_q) && lse_valid(l_i);\n\
          \x20 let max_k = {max_k};\n\
@@ -131,7 +131,7 @@ fn gen_bwd_dq_scalar(spec: &Spec) -> String {
         s,
         "    for (var c = 0u; c < {bc}u; c += 1u) {{\n\
          \x20     let k_col = k0 + c; let ok = row_ok && (k_col < n_kv){causal_cond}{km_kcol};\n\
-         \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = ({SH_DOT4}) * scale;\n\
+         \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = logit({SH_DOT4}, scale);\n\
          \x20     let p = select(0.0, exp(s_v - l_i), ok);\n\
          \x20     let ds = select(0.0, p * (dp_reg[c] - d_i) * scale, ok); let kb = c * {sh_d}u + tp;\n\
          \x20     if (ok) {{"
@@ -211,7 +211,7 @@ fn gen_bwd_dkv_scalar(spec: &Spec) -> String {
         s,
         "    var p_reg: array<f32, {bq}>;\n\
          \x20   for (var c = 0u; c < {bq}u; c += 1u) {{\n\
-         \x20     {ok_hdr} let db = (r * {bq}u + c) * {TP}u; let s_v = ({SH_DOT4}) * scale;\n\
+         \x20     {ok_hdr} let db = (r * {bq}u + c) * {TP}u; let s_v = logit({SH_DOT4}, scale);\n\
          \x20     p_reg[c] = select(0.0, exp(s_v - l_q), ok);\n    }}"
     );
     if need_dv {
@@ -364,7 +364,7 @@ fn gen_bwd_gen(spec: &Spec, dkv: bool) -> String {
     let ok_decl = if dkv && !has_key_mask { "    let q_ok = lse_valid(l_q);\n" } else { "" };
     let _ = writeln!(
         s,
-        "{ok_decl}    let p = select(0.0, exp(sh_a[0] * scale - {l_var}), {ok_var});\n\
+        "{ok_decl}    let p = select(0.0, exp(logit(sh_a[0], scale) - {l_var}), {ok_var});\n\
          \x20   let ds = select(0.0, p * (sh_b[0] - {d_var}) * scale, {ok_var});\n    if ({ok_var}) {{"
     );
     emit_gen_u_loop(&mut s, "      ", max_u, &upd_u);

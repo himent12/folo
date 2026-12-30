@@ -3,7 +3,7 @@
 //! - [`fwd_coop`] / [`bwd_coop`]: Tensor-Core (`coop_mat16x16<f16> -> f32`) fast path when
 //!   `ctx.tensor_cores() && dtype == F16 && hd ∈ {16, 32, ..., 128}` (`hd % 16 == 0`). A subgroup owns 16 rows of
 //!   one side and streams tiles of the other through one shared-memory buffer ([`coop_wgsl`]), in `vec4`s, with
-//!   `F32` accumulators, `P` scaled by `32768.0` in the forward and by a per-subgroup power of two in the backward,
+//!   `F32` accumulators, `P` scaled by `32768.0` in the forward and by `16384 / max` per subgroup in the backward,
 //!   so `GradScaler(65536.0)` and peaked softmaxes neither overflow nor underflow `F16` at any `N`.
 //! - [`scalar_sg`]: `F32`/`F16` tiles for devices with 32-wide subgroups, `hd % 4 == 0 && hd <= 128`.
 //! - [`fwd_scalar`] / [`bwd_scalar`]: the same tiles without subgroups (at most 16 KiB of shared memory for
@@ -85,7 +85,7 @@ pub(super) fn emit_load_ls_ds(count: u32, has_key_mask: bool) -> String {
     };
     format!(
         "    if (tid < {count}u) {{\n\
-         \x20     let gq = q0 + tid; var lv = -1e38; var dv_s = 0.0;\n\
+         \x20     let gq = q0 + tid; var lv = neg_inf_f(); var dv_s = 0.0;\n\
          \x20     if (gq < n_q) {{ {load} }}\n\
          \x20     Ls[tid] = lv; Ds[tid] = dv_s;\n    }}\n"
     )
@@ -468,12 +468,19 @@ pub struct FlashAttnGradOut<'a> {
 /// Runtime `let bits` avoids WGSL const-evaluation rejection of non-finite `bitcast<f32>` in Chrome Dawn/Tint.
 /// `qnan_f` also takes a bit from `heads` in `pu(0)` (`>= 1` in every dispatch), because NVIDIA's Vulkan
 /// compiler folds arithmetic on a NaN it knows at compile time to a finite value.
+///
+/// Only a row without a visible key has an LSE of `-Inf`; every other value, however low, belongs to a live row.
+///
+/// `logit(s, scale)` scales a finished dot product. Every kernel must do that in the same order, or a large
+/// `S - LSE` of the backward pass keeps the difference in rounding; and the bit it takes from `heads` stops the
+/// compiler from contracting `s * scale - m` into one `FMA`, which does not cancel for equal logits.
 pub(super) const WGSL_FLASH_HELPERS: &str = "\
 fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }\n\
 fn neg_inf_f() -> f32 { let bits = 0xff800000u; return bitcast<f32>(bits); }\n\
 fn qnan_f() -> f32 { let bits = 0x7fc00000u | min(pu(0u), 1u); return bitcast<f32>(bits); }\n\
 fn max_nan(a: f32, b: f32) -> f32 { if (isnan1(a) || isnan1(b)) { return qnan_f(); } return max(a, b); }\n\
-fn lse_valid(l: f32) -> bool { return isnan1(l) || !(l <= -1e37); }\n\
+fn lse_valid(l: f32) -> bool { return bitcast<u32>(l) != 0xff800000u; }\n\
+fn logit(s: f32, scale: f32) -> f32 { return bitcast<f32>(bitcast<u32>(s * scale) | select(0u, 1u, pu(0u) == 0u)); }\n\
 fn key_valid(m: f32) -> bool { let b = bitcast<u32>(m); return !isnan1(m) && ((b & 0x80000000u) == 0u || (b & 0x7fffffffu) == 0u); }\n";
 
 /// `bits_below(n)`: the lowest `n` bits set. `sat_sub(a, b)`: `a - b`, or zero.
@@ -563,7 +570,9 @@ pub(crate) fn flash_attn_fits(name: &str, spec: &Spec) -> bool {
                 && blk_ok("BR")
                 && blk_ok("BC")
                 && if spec.is_subgroups() {
-                    rows_ok()
+                    // `dK`/`dV` picks its tile by shared memory, `dQ` by registers.
+                    let dkv = name == "flash_attn_bwd_dkv_scalar";
+                    rows_ok() && (dkv || spec.get_u32("BC", 16) == 16 || spec.get_u32("REGS", 4) <= 4)
                 } else {
                     spec.get("RR").is_none() && spec.get_u32("BR", 16) == 16 && spec.get_u32("BC", 16) == 16
                 }
