@@ -444,6 +444,119 @@ class TestConvertDinov2Backbone(unittest.TestCase):
                     np.ones((16,), "<f4"),
                 )
 
+    def test_dinov2_base_and_large_specs_mapping_and_metadata(self) -> None:
+        expected_specs = {
+            "dinov2_b": (768, 12, 12, 0, "l", "facebook/dinov2-base", "vit_base_patch14_dinov2.lvd142m"),
+            "dinov2_b_reg4": (
+                768,
+                12,
+                12,
+                4,
+                "l",
+                "facebook/dinov2-with-registers-base",
+                "vit_base_patch14_reg4_dinov2.lvd142m",
+            ),
+            "dinov2_l_reg4": (
+                1024,
+                24,
+                16,
+                4,
+                "x",
+                "facebook/dinov2-with-registers-large",
+                "vit_large_patch14_reg4_dinov2.lvd142m",
+            ),
+        }
+        for name, (dim, depth, heads, n_reg, scale, hf_id, timm_id) in expected_specs.items():
+            spec = conv.VIT_SPECS[name]
+            self.assertEqual(spec["dim"], dim)
+            self.assertEqual(spec["depth"], depth)
+            self.assertEqual(spec["heads"], heads)
+            self.assertEqual(spec["mlp_ratio"], 4)
+            self.assertEqual(spec["patch_size"], 16)
+            self.assertEqual(spec["base_grid"], 40)
+            self.assertEqual(spec["num_register_tokens"], n_reg)
+            self.assertTrue(spec["requires_layer_scale"])
+            self.assertEqual(spec["default_scale"], scale)
+            self.assertEqual(spec["default_hf"], hf_id)
+            self.assertEqual(spec["default_timm"], timm_id)
+            self.assertEqual(spec["license"], "Apache-2.0")
+
+            # Verify metadata & .folo config JSON for each flagship backbone.
+            meta = conv.build_folo_metadata(
+                vit_backbone=name,
+                source_model=hf_id,
+                source_license=spec["license"],
+            )
+            self.assertEqual(meta["folo.arch"], f"folo2-{scale}")
+            self.assertEqual(meta["folo.source_license"], "Apache-2.0")
+            self.assertEqual(meta["folo.source_model"], hf_id)
+            self.assertEqual(meta["folo.imagenet_norm_folded"], "true")
+            cfg = json.loads(meta["folo.config"])
+            self.assertEqual(cfg["vit_backbone"], name)
+            self.assertEqual(cfg["scale"], scale)
+
+            # Verify full depth (12 or 24 blocks) key mapping, 14->16 PI-resize, pos_embed resampling,
+            # register token checks, and Q/K/V concatenation for both HF and timm layouts.
+            for fmt, mk in [("hf", _make_synthetic_hf_state), ("timm", _make_synthetic_timm_state)]:
+                raw = mk(dim=16, depth=depth, mlp_ratio=4, patch_size=14, grid=4, num_reg=n_reg)
+                converted = conv.convert_state_dict(
+                    raw,
+                    vit_backbone=name,
+                    dim=16,
+                    depth=depth,
+                    mlp_ratio=4,
+                    patch_size=16,
+                    base_grid=6,
+                    num_register_tokens=n_reg,
+                    fold_norm=True,
+                )
+                expected_count = 5 + int(n_reg > 0) + depth * 14
+                self.assertEqual(len(converted), expected_count, f"{fmt}/{name}")
+                self.assertEqual(converted["backbone.patch_embed.weight"].shape, (16, 3, 16, 16))
+                self.assertEqual(converted["backbone.pos_embed"].shape, (1, 36, 16))
+                self.assertEqual(converted[f"backbone.block{depth - 1}.qkv.weight"].shape, (48, 16))
+                self.assertEqual(converted[f"backbone.block{depth - 1}.ls2"].shape, (16,))
+                if n_reg > 0:
+                    self.assertEqual(converted["backbone.register_tokens"].shape, (1, 4, 16))
+                else:
+                    self.assertNotIn("backbone.register_tokens", converted)
+
+            # Register-required backbones reject checkpoints missing register_tokens.
+            if n_reg > 0:
+                missing_reg = _make_synthetic_hf_state(dim=16, depth=depth, patch_size=14, grid=4, num_reg=0)
+                with self.assertRaises(KeyError):
+                    conv.convert_state_dict(missing_reg, vit_backbone=name, dim=16, depth=depth, base_grid=6)
+
+        # End-to-end CLI round-trip for dinov2_b_reg4 (full 768-dim, 12 blocks, 4 register tokens).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_path = tmp_dir / "dinov2_b_reg4_src.safetensors"
+            out_path = tmp_dir / "dinov2_b_reg4.folo"
+            full_b = _make_synthetic_hf_state(
+                dim=768, depth=12, mlp_ratio=4, patch_size=14, grid=4, num_reg=4, fast_fill=True
+            )
+            conv.write_folo_safetensors(src_path, {"source": "synthetic"}, full_b)
+            rc = conv.main(
+                [
+                    "--vit-backbone",
+                    "dinov2_b_reg4",
+                    "--checkpoint",
+                    str(src_path),
+                    "--output",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            meta_b, loaded_b = conv.read_safetensors_numpy(out_path)
+            self.assertEqual(meta_b["folo.arch"], "folo2-l")
+            self.assertEqual(meta_b["folo.source_license"], "Apache-2.0")
+            self.assertEqual(json.loads(meta_b["folo.config"])["vit_backbone"], "dinov2_b_reg4")
+            self.assertEqual(len(loaded_b), 6 + 12 * 14)
+            self.assertEqual(loaded_b["backbone.patch_embed.weight"].shape, (768, 3, 16, 16))
+            self.assertEqual(loaded_b["backbone.pos_embed"].shape, (1, 1600, 768))
+            self.assertEqual(loaded_b["backbone.register_tokens"].shape, (1, 4, 768))
+            self.assertEqual(loaded_b["backbone.block11.fc1.weight"].shape, (3072, 768))
+
 
 if __name__ == "__main__":
     unittest.main()

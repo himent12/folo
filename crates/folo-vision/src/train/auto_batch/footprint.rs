@@ -4,6 +4,7 @@ use folo_nn::io::ModelConfig;
 use folo_nn::optim::OptimKind;
 use serde::{Deserialize, Serialize};
 
+use super::wgrad::ConvWgradShape;
 use super::{AutoBatchRequest, parse_arch};
 use crate::error::{Error, Result};
 use crate::model::head::Detect;
@@ -13,10 +14,6 @@ use crate::model::{HeadMode, Scaling};
 const POOL_OVERHEAD_NUM: u64 = 5;
 const POOL_OVERHEAD_DEN: u64 = 4;
 pub(super) const FIXED_WORKSPACE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_PARTIAL_ELEMS: usize = 16 << 20;
-const MAX_DEPTHWISE_TAPS: usize = 49;
-
-type Tile = (usize, usize, usize, usize);
 
 #[inline]
 fn mul(a: u64, b: u64) -> u64 {
@@ -54,16 +51,6 @@ pub(super) struct FootprintDetails {
     pub eval_per_sample_bytes: u64,
     pub eval_max_single_tensor: u64,
     pub convs: Vec<ConvWgradShape>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ConvWgradShape {
-    cin: usize,
-    cout: usize,
-    k: usize,
-    groups: usize,
-    oh: usize,
-    ow: usize,
 }
 
 pub(super) fn model_config_for(arch: &str, nc: usize, head: HeadMode) -> Result<ModelConfig> {
@@ -157,19 +144,28 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         if req.sparse_cdn {
             let n_dn = crate::model::v2::SPARSE_CDN_MAX_QUERIES as u64;
             let q_in = 3 * 9 * d_s + 7;
-            let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), n_dn), 4);
+            let iter_steps = if v2_cfg.sparse_refine_iter && l >= 2 { l - 1 } else { 0 };
+            let sample_once = mul(mul(3 * (72 * d_s as u64 + 36), n_dn), 4);
+            let sample_b = mul(sample_once, 1 + iter_steps);
             let sup_layers = l.max(1);
-            let linear_b = mul(
+            let iter_linear_b = mul(iter_steps, mul(mul(n_dn, (q_in + 4 * d_q + 2 * r4 + 12) as u64), 4));
+            let linear_b = add(
                 mul(
-                    n_dn,
-                    q_in as u64
-                        + mul(l, (10 * d_q) as u64)
-                        + mul(sup_layers, (2 * d_q + 3 * (r4 + nc + has_iou)) as u64),
+                    mul(
+                        n_dn,
+                        q_in as u64
+                            + mul(l, (10 * d_q) as u64)
+                            + mul(sup_layers, (2 * d_q + 3 * (r4 + nc + has_iou)) as u64),
+                    ),
+                    4,
                 ),
-                4,
+                iter_linear_b,
             );
-            let geo_b =
-                if l > 0 { mul(mul3(n_dn, n_dn, 18 + mul(l, (32 + 3 * heads) as u64)), 4) } else { 0 };
+            let geo_b = if l > 0 {
+                mul(mul3(n_dn, n_dn, mul(1 + iter_steps, 18) + mul(l, (32 + 3 * heads) as u64)), 4)
+            } else {
+                0
+            };
             let cdn_peak = mul(mul(36 * d_s as u64, n_dn), 4)
                 .max(mul3(4, n_dn, nc as u64))
                 .max(mul3(4, n_dn, r4 as u64))
@@ -285,115 +281,6 @@ pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<Footp
         eval_max_single_tensor: eval.max_single_tensor,
         convs: st.convs,
     })
-}
-
-pub(super) fn max_wgrad_scratch_bytes(convs: &[ConvWgradShape], batch: usize, amp: bool) -> u64 {
-    convs.iter().map(|&c| conv_wgrad_scratch_bytes(c, batch, amp)).max().unwrap_or(0)
-}
-
-fn slabs_bytes(slabs: usize, wn: usize) -> u64 {
-    if slabs > 1 { mul3(slabs as u64, wn as u64, 4) } else { 0 }
-}
-
-fn conv_wgrad_scratch_bytes(c: ConvWgradShape, batch: usize, amp: bool) -> u64 {
-    if batch == 0 || c.groups == 0 {
-        return 0;
-    }
-    let (cin_g, cout_g, khkw) = (c.cin / c.groups, c.cout / c.groups, c.k.saturating_mul(c.k));
-    let (wn, ohow) = (c.cout.saturating_mul(cin_g).saturating_mul(khkw), c.oh.saturating_mul(c.ow));
-    let np = batch.saturating_mul(ohow);
-    if wn == 0 || np == 0 {
-        return 0;
-    }
-    if c.groups == c.cin && c.cin == c.cout && khkw <= MAX_DEPTHWISE_TAPS {
-        let np_u = if c.ow.is_multiple_of(4) { np / 4 } else { np };
-        if np_u == 0 {
-            return 0;
-        }
-        let ch = 1024usize
-            .div_ceil(c.cout.max(1))
-            .clamp(1, np.div_ceil(4096))
-            .min(MAX_PARTIAL_ELEMS / wn)
-            .min(np_u)
-            .max(1);
-        return slabs_bytes(np_u.div_ceil(np_u.div_ceil(ch)), wn);
-    }
-    let ncols = cin_g.saturating_mul(khkw);
-    let plan_sp = |groups: usize, tiles: usize, bk: usize, threads: usize, min_k: usize| {
-        let target = (512 * 256 / threads).min(1024);
-        let max_sp = ohow
-            .div_ceil(min_k * bk)
-            .min((MAX_PARTIAL_ELEMS / batch.saturating_mul(wn).max(1)).max(1))
-            .min(65_535 / batch.saturating_mul(groups).max(1))
-            .max(1);
-        let want = target.div_ceil(tiles.saturating_mul(batch).max(1)).min(max_sp).max(1);
-        if want <= 1 { 1 } else { ohow.div_ceil(ohow.div_ceil(want).next_multiple_of(bk)) }
-    };
-    let eval_gemm = |pw: Tile, (bm, bn, bk, threads): Tile| {
-        if c.k == 1
-            && c.groups == 1
-            && ohow >= pw.2
-            && batch <= 65_535
-            && batch.saturating_mul(wn) <= MAX_PARTIAL_ELEMS
-        {
-            let tiles = cout_g.div_ceil(pw.0).saturating_mul(cin_g.div_ceil(pw.1));
-            return slabs_bytes(batch.saturating_mul(plan_sp(1, tiles, pw.2, pw.3, 8)), wn);
-        }
-        let tiles = cout_g.div_ceil(bm).saturating_mul(ncols.div_ceil(bn)).saturating_mul(c.groups);
-        let want = (512 * 256 / threads)
-            .min(1024)
-            .div_ceil(tiles.max(1))
-            .min(np.div_ceil(16 * bk))
-            .min(MAX_PARTIAL_ELEMS / wn)
-            .min(65_535 / c.groups)
-            .max(1);
-        let per_img = ohow >= bk
-            && batch.saturating_mul(c.groups) <= 65_535
-            && batch.saturating_mul(wn) <= MAX_PARTIAL_ELEMS
-            && want >= batch;
-        slabs_bytes(
-            if per_img { batch.saturating_mul(plan_sp(c.groups, tiles, bk, threads, 16)) } else { want },
-            wn,
-        )
-    };
-    let reg = eval_gemm(pick_pw_tile(cout_g, cin_g), pick_wg_tile(cout_g, ncols));
-    if !amp { reg } else { reg.max(eval_gemm(pick_coop_tile(cout_g, cin_g), pick_coop_tile(cout_g, ncols))) }
-}
-
-fn pick_coop_tile(m: usize, n: usize) -> Tile {
-    const W: usize = 65_535;
-    match (m, n) {
-        _ if m.div_ceil(64) > W => (128, 128, 32, 256),
-        (0..=16, 0..=32) => (16, 32, 32, 64),
-        (0..=16, _) if n.div_ceil(64) <= W => (16, 64, 32, 128),
-        (0..=16, _) => (16, 256, 32, 256),
-        _ if (n <= 32 || (m <= 32 && n <= 64)) && m.div_ceil(32) <= W && n.div_ceil(32) <= W => {
-            (32, 32, 32, 128)
-        }
-        (0..=32, 0..=192) if n.div_ceil(64) <= W => (32, 64, 32, 128),
-        (0..=32, _) => (32, 128, 32, 128),
-        _ if n >= 128 || n.div_ceil(64) > W => (64, 128, 32, 256),
-        _ => (64, 64, 32, 128),
-    }
-}
-
-fn pick_pw_tile(m: usize, n: usize) -> Tile {
-    match (m, n) {
-        (0..=32, 0..=32) => (32, 32, 16, 64),
-        (0..=32, 33..=64) => (32, 64, 16, 128),
-        (33..=64, 0..=32) => (64, 32, 16, 128),
-        _ => pick_wg_tile(m, n),
-    }
-}
-
-fn pick_wg_tile(m: usize, n: usize) -> Tile {
-    match m {
-        0..=16 if n <= 32 => (16, 32, 32, 32),
-        _ if n < 128 => (64, 64, 16, 256),
-        0..=32 => (32, 128, 32, 256),
-        _ if m.div_ceil(128) * 128 * 4 <= m * 5 => (128, 128, 8, 256),
-        _ => (64, 128, 16, 256),
-    }
 }
 
 #[derive(Default)]
@@ -623,7 +510,11 @@ impl ModelStats {
         self.conv(cs4, cs8, 3, 1, h8);
         self.conv(cs8, cs16, 3, 1, h16);
         self.pw(cs4, c_p2, h4);
+        // Upsampled ViT P3 tap and STA channel concatenations (significant on dim=768/1024 backbones).
+        self.add_cat(dim, h8);
+        self.add_cat(dim + cs8, h8);
         self.pw(dim + cs8, c_p3, h8);
+        self.add_cat(dim + cs16, h16);
         self.pw(dim + cs16, c_p4, h16);
         self.conv(dim, dim, 3, dim, h32);
         self.pw(dim, c_p5, h32);
@@ -877,9 +768,11 @@ fn analyze_folo_v2_model(
         let per_layer_w = (8 * d_q * d_q + 5 * 16 + 16 * heads) as u64;
         let per_layer_b = (13 * d_q + 16) as u64;
         let l = cfg.sparse_refine_layers as u64;
+        let iter_steps = if cfg.sparse_refine_iter && l >= 2 { l - 1 } else { 0 };
+        let iter_gammas = mul(iter_steps, d_q as u64);
         st.add_params(
             add(lin_w, mul(per_layer_w, l)),
-            add(lin_b, mul(per_layer_b, l)),
+            add(add(lin_b, mul(per_layer_b, l)), iter_gammas),
             (q_in * d_q).max(3 * d_q * d_q) as u64,
             0,
         );
@@ -899,14 +792,20 @@ fn analyze_folo_v2_model(
         } else {
             (0, 0, 0)
         };
-        let train_pass = add(add(sample_b, q_base_b), add(pair_b, mul(add(layer_q_b, layer_geo_b), l)));
+        let iter_step_b = add(add(sample_b, pair_b), mul(mul(k, (q_in + 6 * d_q + 3 * r4 + 12) as u64), 4));
+        let iter_train_b = mul(iter_step_b, iter_steps);
+        let train_pass =
+            add(add(add(sample_b, q_base_b), add(pair_b, mul(add(layer_q_b, layer_geo_b), l))), iter_train_b);
         let train_b = if cfg.has_o2o() {
             // Training runs `sparse.refine` a second time for the O2O branch (including proj_p3/p4/p5).
             add(mul(train_pass, 2), proj_act)
         } else {
             train_pass
         };
-        let eval_b = add(add(sample_peak, q_base_b), pair_b.max(layer_geo_b));
+        let eval_b = add(
+            add(add(sample_peak, q_base_b), pair_b.max(layer_geo_b)),
+            if iter_steps > 0 { proj_act } else { 0 },
+        );
         let single = sample_peak.max(q_base_b).max(geo_peak);
         st.add_act(train_b, eval_b, single);
     }

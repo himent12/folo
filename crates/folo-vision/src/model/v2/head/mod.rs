@@ -178,7 +178,23 @@ impl LazyAlignHead {
         dfl_margin: u32,
         init_ctx: &mut Init,
     ) -> Result<Self> {
-        self.build_sparse(in_channels, strides, k, layers, d_q, dfl_margin, &mut init_ctx.layers())
+        self.with_sparse_options(in_channels, strides, k, layers, false, d_q, dfl_margin, init_ctx)
+    }
+
+    /// Attach a [`SparseQueryRefiner`] (`head.sparse.*`) with optional iterative per-layer box re-sampling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_sparse_options(
+        self,
+        in_channels: [usize; 3],
+        strides: [u32; 3],
+        k: usize,
+        layers: usize,
+        iterative: bool,
+        d_q: usize,
+        dfl_margin: u32,
+        init_ctx: &mut Init,
+    ) -> Result<Self> {
+        self.build_sparse(in_channels, strides, k, layers, iterative, d_q, dfl_margin, &mut init_ctx.layers())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -188,6 +204,7 @@ impl LazyAlignHead {
         strides: [u32; 3],
         k: usize,
         layers: usize,
+        iterative: bool,
         d_q: usize,
         dfl_margin: u32,
         init_ctx: &mut LayerInit,
@@ -206,7 +223,8 @@ impl LazyAlignHead {
                     self.has_iou_head,
                     init_ctx,
                 )?
-                .with_dfl_margin(dfl_margin),
+                .with_dfl_margin(dfl_margin)
+                .with_iterative(iterative)?,
             );
         }
         Ok(self)

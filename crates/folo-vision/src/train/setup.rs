@@ -195,6 +195,7 @@ impl Trainer {
                     vit_backbone: src.vit_backbone.clone(),
                     sparse_refine_k: src.sparse_refine_k,
                     sparse_refine_layers: src.sparse_refine_layers,
+                    sparse_refine_iter: src.sparse_refine_iter,
                     ..ModelConfig::new_v2_spec(scale, nc, src.spec).ok()?
                 };
                 apply_v2_overrides(&cfg, &mut mc);
@@ -396,6 +397,11 @@ impl Trainer {
         config_error_if!(
             cfg.sparse_aux_gain > 0.0 && mconf.sparse_refine_layers.unwrap_or(0) <= 1,
             "sparse_aux_gain requires a folo2-* model with sparse_refine_layers in 2..=4"
+        );
+        config_error_if!(
+            mconf.sparse_refine_iter.unwrap_or(false)
+                && (mconf.sparse_refine_k.unwrap_or(0) == 0 || mconf.sparse_refine_layers.unwrap_or(0) < 2),
+            "v2_sparse_refine_iter requires a folo2-* model with sparse_refine_k in 16..=512 and sparse_refine_layers in 2..=4"
         );
         let vfm_store = cfg
             .distill
@@ -702,6 +708,7 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
         (cfg.v2_area_attn, &mut mc.area_attn),
         (cfg.v2_fdr_cls_ctx, &mut mc.fdr_cls_ctx),
         (cfg.v2_fdr_edge_sample, &mut mc.fdr_edge_sample),
+        (cfg.v2_sparse_refine_iter, &mut mc.sparse_refine_iter),
     ] {
         if let Some(flag) = src {
             *dst = flag.then_some(true);
@@ -722,6 +729,10 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
     }
     if cfg.v2_sparse_refine_k == Some(0) {
         mc.sparse_refine_layers = None;
+        mc.sparse_refine_iter = None;
+    }
+    if cfg.v2_sparse_refine_layers.is_some_and(|l| l < 2) && cfg.v2_sparse_refine_iter.is_none() {
+        mc.sparse_refine_iter = None;
     }
     if let Some((_, _, m)) =
         folo_nn::io::scale_row_v2_spec_wide(&mc.scale, mc.spec, mc.wide_p5.unwrap_or(false))

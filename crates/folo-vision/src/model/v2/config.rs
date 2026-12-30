@@ -103,7 +103,8 @@ pub struct FoloV2Config {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fdr_edge_sample: bool,
     /// Opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone (`"dinov2_s"`,
-    /// `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`, omitted on serde).
+    /// `"dinov2_s_reg4"`, `"dinov2_b"`, `"dinov2_b_reg4"`, `"dinov2_l_reg4"`, or `"vit_t"`;
+    /// `None` = standard CNN `BackboneV2`, omitted on serde).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vit_backbone: Option<String>,
     /// Top-K candidate count for the opt-in `SparseQueryRefiner` (`0` = disabled, valid `0` or `16..=512`;
@@ -114,6 +115,10 @@ pub struct FoloV2Config {
     /// omitted on serde when `0`).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub sparse_refine_layers: usize,
+    /// Opt-in iterative per-layer multi-scale box re-sampling inside `SparseQueryRefiner` (requires
+    /// `sparse_refine_k > 0` and `sparse_refine_layers >= 2`; `false` = disabled, omitted on serde).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sparse_refine_iter: bool,
     /// BatchNorm epsilon (default `1e-3`).
     pub bn_eps: f64,
     /// BatchNorm momentum (default `0.03`).
@@ -154,6 +159,7 @@ impl FoloV2Config {
             vit_backbone: None,
             sparse_refine_k: 0,
             sparse_refine_layers: 0,
+            sparse_refine_iter: false,
             bn_eps: BN_EPS,
             bn_momentum: BN_MOMENTUM,
         };
@@ -197,12 +203,14 @@ impl FoloV2Config {
         pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
         /// Enable or disable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead`.
         pub fn with_fdr_edge_sample(fdr_edge_sample: bool);
-        /// Select an opt-in ViT + STA hybrid backbone (`Some("dinov2_s" | "dinov2_s_reg4" | "vit_t")`, or `None` for CNN).
+        /// Select an opt-in ViT + STA hybrid backbone (`Some("dinov2_s" | "dinov2_s_reg4" | "dinov2_b" | "dinov2_b_reg4" | "dinov2_l_reg4" | "vit_t")`, or `None` for CNN).
         pub fn with_vit_backbone(vit_backbone: Option<String>);
         /// Set the top-K candidate count for `SparseQueryRefiner` (`0` disables, else `16..=512`).
         pub fn with_sparse_refine_k(sparse_refine_k: usize);
         /// Set the geometry-biased decoder layer count for `SparseQueryRefiner` (`0..=4`).
         pub fn with_sparse_refine_layers(sparse_refine_layers: usize);
+        /// Enable or disable iterative per-layer multi-scale box re-sampling in `SparseQueryRefiner`.
+        pub fn with_sparse_refine_iter(sparse_refine_iter: bool);
     }
 
     /// Whether the config builds the dual `o2m + o2o` head.
@@ -243,6 +251,7 @@ impl FoloV2Config {
         mc.vit_backbone = self.vit_backbone.clone();
         mc.sparse_refine_k = (self.sparse_refine_k > 0).then_some(self.sparse_refine_k as u32);
         mc.sparse_refine_layers = (self.sparse_refine_layers > 0).then_some(self.sparse_refine_layers as u32);
+        mc.sparse_refine_iter = self.sparse_refine_iter.then_some(true);
         mc.validate()?;
         Ok(mc)
     }
@@ -288,6 +297,7 @@ impl FoloV2Config {
             vit_backbone: mc.vit_backbone.clone(),
             sparse_refine_k: mc.sparse_refine_k.unwrap_or(0) as usize,
             sparse_refine_layers: mc.sparse_refine_layers.unwrap_or(0) as usize,
+            sparse_refine_iter: mc.sparse_refine_iter.unwrap_or(false),
             bn_eps: mc.bn_eps,
             bn_momentum: mc.bn_momentum,
         };
@@ -334,6 +344,12 @@ impl FoloV2Config {
         check!(
             !(self.sparse_refine_k == 0 && self.sparse_refine_layers > 0),
             "sparse_refine_layers ({}) requires sparse_refine_k in 16..=512",
+            self.sparse_refine_layers
+        );
+        check!(
+            !self.sparse_refine_iter || (self.sparse_refine_k > 0 && self.sparse_refine_layers >= 2),
+            "sparse_refine_iter requires sparse_refine_k in 16..=512 and sparse_refine_layers >= 2 (got k={}, layers={})",
+            self.sparse_refine_k,
             self.sparse_refine_layers
         );
         check!(

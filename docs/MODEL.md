@@ -962,9 +962,10 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `v2_plus`, `v2_iou_head`, `v2_spd_stem`, `v2_fullpad`, `v2_mhc_neck`, `v2_wide_p5`, `v2_spatial_pe`, `v2_area_attn`, `v2_fdr_cls_ctx`, `v2_fdr_edge_sample` | none | `folo2-*` only: optional `bool` overrides on `FoloV2Config` (§11.1; rejected on `folo-*`; `v2_fdr_edge_sample = true` requires `fdr_loops > 0`) |
 | `v2_fdr_loops` | none | `folo2-*` only: optional `usize` (`0..=8`) override for `FoloV2Config.fdr_loops` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_aifi_layers` | none | `folo2-*` only: optional `usize` (`0..=4`) override for `FoloV2Config.aifi_layers` (§11.1; rejected on `folo-*`) |
-| `v2_vit_backbone` | none | `folo2-*` only: optional `"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"` override for `FoloV2Config.vit_backbone` (§11.7; rejected on `folo-*` and incompatible with `spec < 3` or CNN-backbone-only `v2_wide_p5` / `v2_spatial_pe` / `v2_area_attn` / `v2_aifi_layers`) |
+| `v2_vit_backbone` | none | `folo2-*` only: optional `"dinov2_s"`, `"dinov2_s_reg4"`, `"dinov2_b"`, `"dinov2_b_reg4"`, `"dinov2_l_reg4"`, or `"vit_t"` override for `FoloV2Config.vit_backbone` (§11.7; rejected on `folo-*` and incompatible with `spec < 3` or CNN-backbone-only `v2_wide_p5` / `v2_spatial_pe` / `v2_area_attn` / `v2_aifi_layers`) |
 | `v2_sparse_refine_k` | none | `folo2-*` only: optional `usize` (`0` or `16..=512`, e.g. `300`) override for `FoloV2Config.sparse_refine_k` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_sparse_refine_layers` | none | `folo2-*` only: optional `usize` (`0..=4`, e.g. `2`) override for `FoloV2Config.sparse_refine_layers` (§11.1, §11.4; rejected on `folo-*`) |
+| `v2_sparse_refine_iter` | none | `folo2-*` only: optional `bool` override for `FoloV2Config.sparse_refine_iter` enabling iterative per-layer 9-point box re-sampling in `SparseQueryRefiner` (§11.1, §11.4; requires `sparse_refine_k ∈ 16..=512` and `sparse_refine_layers ∈ 2..=4`) |
 | `sparse_aux_gain` | 0.0 | `folo2-*` only: training-only intermediate-layer auxiliary deep supervision gain (`0.0..=10.0`, omitted when `0.0`) supervising `SparseQueryRefiner` intermediate layer outputs `x_1..x_{L-1}` through the shared `out_norm` + `delta_*` heads when `sparse_refine_layers >= 2` (§11.4; requires `sparse_refine_k ∈ 16..=512`, zero extra inference params or latency) |
 | `sparse_cdn_gain` | 0.0 | `folo2-*` only: training-only Contrastive Denoising Training (CDN) loss gain (`0.0..=10.0`, omitted when `0.0`) supervising paired positive + hard-negative noisy GT queries through `SparseQueryRefiner` with strict block-diagonal isolation (§11.4; requires `sparse_refine_k ∈ 16..=512`, zero extra inference params or latency) |
 | `sparse_cdn_groups` | 5 | `folo2-*` only: paired positive + hard-negative CDN groups per image (`1..=10`, omitted when `5`, dynamically capped so total DN queries per image stay `<= 100`; §11.4) |
@@ -2299,7 +2300,7 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 `head = O2m`, `iou_head = false`, `spd_stem = true`, `plus = false`, `fullpad = true`, `mal_bias_prior = false`,
 `fdr_loops = 0` (`0..=8`, omitted on serde when `0`), `mhc_neck = false` (omitted on serde when `false`),
 `wide_p5 = false`, `spatial_pe = false`, `area_attn = false`, `aifi_layers = 0` (`0..=4`), `fdr_cls_ctx = false`,
-`fdr_edge_sample = false` (requires `fdr_loops > 0` when `true`), `vit_backbone = None`, `sparse_refine_k = 0` (`0` or `16..=512`), `sparse_refine_layers = 0` (`0..=4`)
+`fdr_edge_sample = false` (requires `fdr_loops > 0` when `true`), `vit_backbone = None`, `sparse_refine_k = 0` (`0` or `16..=512`), `sparse_refine_layers = 0` (`0..=4`), `sparse_refine_iter = false` (requires `sparse_refine_k > 0` and `sparse_refine_layers >= 2`)
 (all frontier extensions opt-in and omitted on serde when default so existing `spec: 2` and `spec: 3` `.folo`
 files stay bit-identical), `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1`
 `WsQARepConv3x3` layer to `bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m`
@@ -2504,7 +2505,19 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   DFL-Rank pipeline, and an automatic pre-refinement `aux_box_raw` entry during training for GO-LSD self-distillation
   (disabling candidate-first lazy head evaluation while active; `folo export --format onnx` / `export_v2` currently
   returns `Error::Unsupported` when `sparse_refine_k > 0`; `+111K` extra params on `folo2-n`, `+246K` on `s`,
-  `+935K` on `l` at `nc = 80, L = 2`). Two opt-in **training-only** mechanisms (`TrainConfig`: `sparse_aux_gain`,
+  `+935K` on `l` at `nc = 80, L = 2`).
+  - **Opt-in Iterative Per-Layer Multi-Scale Box Re-Sampling (`sparse_refine_iter = true`, requiring
+    `sparse_refine_k ∈ 16..=512` and `sparse_refine_layers ∈ 2..=4`; omitted from JSON when `false`):** keeps the
+    compressed `[P3, P4, P5]` pyramid alive across the decoder loop and adds only `(L − 1) · d_q` parameters
+    (`iter_gamma0..iter_gamma{L-2}`, zero-initialized 1-D LayerScale vectors routed to `StandardGroups::bn`, e.g.
+    `+192` params on `folo2-l, L = 2`). After each intermediate layer `l < L − 1`, predicts `d_box_mid` through the
+    shared `out_norm` + `delta_box` heads, updates the running box logits `cur_box_k = topk_box_raw + d_box_mid`,
+    differentiably re-decodes `cur_boxes`, re-samples 9-point `[P3, P4, P5]` features via `sample_9pt_level` (fused
+    WGSL `bilinear_pts` on GPU), recomputes box geometry + pairwise `geo_rel`, and injects
+    `q = q + iter_gamma[l] * query_proj([s_p3, s_p4, s_p5, geom])` before layer `l + 1` (exact step-0 identity when
+    `delta_box = 0, iter_gamma = 0`; mirrors the exact same iterative re-sampling inside `run_cdn_branch` when CDN
+    is active, and reuses `q_mid`/`d_box_mid` for `sparse_aux_gain` without redundant projections).
+  Two opt-in **training-only** mechanisms (`TrainConfig`: `sparse_aux_gain`,
   `sparse_cdn_gain`, `sparse_cdn_groups`; omitted from JSON when default; zero inference parameters, `.folo` format
   changes, or eval overhead) accelerate convergence when `is_training() && is_grad_enabled()`:
   - **Intermediate-Layer Auxiliary Deep Supervision (`sparse_aux_gain > 0`, `sparse_refine_layers >= 2`):** projects
@@ -2606,18 +2619,21 @@ feature taps (`stage3`, `stage4` [+ optional `area_attn`], and `psa` on v1 or `s
 Opt-in (`FoloV2Config::vit_backbone`, `ModelConfig::vit_backbone`, `TrainConfig::v2_vit_backbone` / `--set v2_vit_backbone=...`,
 default `None`, omitted from JSON when unset so CNN `folo2-*` models remain bit-identical). Inspired by DEIMv2 and
 RF-DETR, setting `vit_backbone` swaps `BackboneV2` for a pure-Rust/WGSL hybrid [`VitStaBackbone`](../crates/folo-vision/src/model/v2/vit_backbone.rs)
-that pairs a 12-block windowed+global Vision Transformer with a lightweight 3-stage convolutional Spatial Tuning Adapter
+that pairs a 12- or 24-block windowed+global Vision Transformer with a lightweight 3-stage convolutional Spatial Tuning Adapter
 (STA) detail stream, emitting the exact `[P2, P3, P4, P5]` pyramid and `g_scene` descriptor expected by `NeckV2`,
 `LazyAlignHead`, `LoopedFdrHead`, `AuxBackboneHead`, `DistillAdapters`, `Trainer`, `Predictor`, `Val`, and `.folo`
 checkpoints.
 
-**Built-in backbone specifications (`VitBackboneSpec`):**
+**Built-in backbone specifications (`VitBackboneSpec`, [`vit_backbone/spec.rs`](../crates/folo-vision/src/model/v2/vit_backbone/spec.rs)):**
 
 | `vit_backbone` | `dim` | `depth` | `heads` | `mlp_ratio` | `patch` | `window` | global blocks | `register_tokens` | taps (`P3, P4, P5`) | STA channels (`s4, s8, s16`) |
 |---|---:|---:|---:|---:|---:|---:|---|---:|---|---|
 | `"vit_t"` | 192 | 12 | 3 | 4 | 16 | 10 | `{2, 5, 8, 11}` | 0 | `{5, 8, 11}` | `[32, 64, 128]` |
 | `"dinov2_s"` | 384 | 12 | 6 | 4 | 16 | 10 | `{2, 5, 8, 11}` | 0 | `{5, 8, 11}` | `[48, 96, 192]` |
 | `"dinov2_s_reg4"` | 384 | 12 | 6 | 4 | 16 | 10 | `{2, 5, 8, 11}` | 4 | `{5, 8, 11}` | `[48, 96, 192]` |
+| `"dinov2_b"` | 768 | 12 | 12 | 4 | 16 | 10 | `{2, 5, 8, 11}` | 0 | `{5, 8, 11}` | `[64, 128, 256]` |
+| `"dinov2_b_reg4"` | 768 | 12 | 12 | 4 | 16 | 10 | `{2, 5, 8, 11}` | 4 | `{5, 8, 11}` | `[64, 128, 256]` |
+| `"dinov2_l_reg4"` | 1024 | 24 | 16 | 4 | 16 | 10 | `{5, 11, 17, 23}` | 4 | `{11, 17, 23}` | `[64, 128, 256]` |
 
 **ViT-aware neck scaling and parameter counts (`nc = 80`, `o2m`, `spec: 3`):**
 Because the ViT encoder provides deep multi-layer global context, `ScalingV2::of` trims the `NeckV2` widths/depths on
@@ -2629,6 +2645,9 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
 | `folo2-s` + `vit_t` | 64, 256, 256, 384 | 128, 256, 384 | 9,877,680 | **9,076,240** | `< 9.50M` `yolo26s` budget |
 | `folo2-l` + `dinov2_s` | 128, 384, 384, 384 | 256, 384, 384 | 31,192,000 | **29,405,568** | `~29.4M` DEIMv2-L / RF-DETR-Base class |
 | `folo2-l` + `dinov2_s_reg4` | 128, 384, 384, 384 | 256, 384, 384 | 31,193,536 | **29,407,104** | `+1,536` params (4 register tokens) |
+| `folo2-l` + `dinov2_b` | 128, 384, 384, 384 | 256, 384, 384 | 96,536,176 | **94,749,232** | `~86M` Apache-2.0 DINOv2-Base backbone |
+| `folo2-l` + `dinov2_b_reg4` | 128, 384, 384, 384 | 256, 384, 384 | 96,539,248 | **94,752,304** | `+3,072` params (4 register tokens) |
+| `folo2-x` + `dinov2_l_reg4` | 160, 480, 480, 480 | 320, 480, 480 | 319,208,576 | **316,611,328** | `~304M` 24-block Apache-2.0 DINOv2-Large backbone |
 
 **Architecture details:**
 - **Patch embedding and dynamic 2-D positional encoding:** `backbone.patch_embed` (`Conv2d(in_channels → dim, 16×16, s=16, bias=true)`)
@@ -2637,13 +2656,13 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
   fly (`align_corners = false`, separable 1-D `F32` bilinear matrices with exact CPU/GPU autograd, cached per
   `(Device, src_len, dst_len)` for GPU `ForwardPlans`) for any other square or rectangular resolution (`480×480`,
   `384×640`, etc.).
-- **Windowed + Global Pre-LN Transformer blocks (`backbone.block0..11.*`):** each block applies `F32` Pre-LN
+- **Windowed + Global Pre-LN Transformer blocks (`backbone.block0..{depth-1}.*`):** each block applies `F32` Pre-LN
   (`norm1`, `LayerNorm(eps = 1e-6)`), fused `qkv: Linear(dim → 3·dim)` + multi-head self-attention in
   `active_attn_dtype` (`F16` Tensor Cores under AMP or `F16` inference with `F32` softmax, `F32` otherwise) +
   `proj: Linear(dim → dim)` + `F32` LayerScale (`ls1`, init `1e-2`), followed by `norm2` → `fc1: Linear(dim → 4·dim)` →
   `GELU` → `fc2: Linear(4·dim → dim)` + `F32` LayerScale (`ls2`), with a final `backbone.norm` (`LayerNorm(dim, eps = 1e-6)`).
-  Global blocks `{2, 5, 8, 11}` attend across all spatial tokens (plus optional `backbone.register_tokens` `[1, 4, dim]`)
-  using `Tensor::flash_attn_with`.
+  Global blocks (`{2, 5, 8, 11}` for depth 12, `{5, 11, 17, 23}` for depth 24) attend across all spatial tokens (plus
+  optional `backbone.register_tokens` `[1, 4, dim]`) using `Tensor::flash_attn_with`.
   Non-global blocks use `resolve_window_grid(gh, gw, window_size)` (`vit_backbone/window.rs`):
   - When `window_size == 0` or `gh <= ws && gw <= ws`, attention runs globally via `Tensor::flash_attn_with` with zero padding.
   - When `gh % wh == 0 && gw % ww == 0` (e.g. `480×480`, `640×640`, `800×800` at `ws = 10`), non-global blocks take the
@@ -2661,9 +2680,10 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
     and their attended outputs averaged across windows before the next block.
 - **Spatial Tuning Adapter (STA, `backbone.sta_*`):** a compact 3-stage Conv+BN+SiLU stem (`sta_stem` s2 → `sta_s4` P2 →
   `sta_s8` P3 → `sta_s16` P4) extracts crisp local edge/small-object features. `sta_p2_proj` (`1×1` Conv+BN+SiLU) projects
-  `sta_s4` to `P2`. ViT taps from blocks `{5, 8, 11}` (`block 11` passes through `backbone.norm`) are reshaped to NCHW
-  (stripping register tokens) and fused via `1×1` Conv+BN+SiLU: `sta_p3_proj` fuses `[up2(tap5), sta_s8]` into `P3`
-  (backbone tap width `ch(512)` before `NeckV2`'s `out3` produces `ch(256)`), `sta_p4_proj` fuses `[tap8, sta_s16]` into
+  `sta_s4` to `P2`. ViT taps from `tap_layers` (`{5, 8, 11}` for depth 12, `{11, 17, 23}` for depth 24; the final block
+  passes through `backbone.norm`) are reshaped to NCHW
+  (stripping register tokens) and fused via `1×1` Conv+BN+SiLU: `sta_p3_proj` fuses `[up2(tap0), sta_s8]` into `P3`
+  (backbone tap width `ch(512)` before `NeckV2`'s `out3` produces `ch(256)`), `sta_p4_proj` fuses `[tap1, sta_s16]` into
   `P4`, and `sta_p5_down` (depthwise `3×3` stride-2 Conv+BN with `Identity` activation, no SiLU) followed by
   `sta_p5_proj` (`1×1` Conv+BN+SiLU) produces `P5`. Spatial global average pooling of `P5` pairwise-averaged along
   channels produces `g_scene` (`[B, c9 / 2]` in `F32`) for `FullPadGate`.
@@ -2683,19 +2703,22 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
   from `9,955 → 3,828 MiB` peak live (`−61.5%`, `1,220 → 454 MiB/img`, `218.1 → 273.2 ms/step` `+25.3%`).
 - **Optimizer grouping and transfer:** `StandardGroups` routes `pos_embed`, `register_tokens`, `ls1`, `ls2`, and
   `norm*.weight` to the no-weight-decay / no-Muon `bn` group (and all `.bias` tensors to `bias`). `Detector::backbone_parameters()`
-  covers every ViT and STA parameter, so `backbone_lr_scale`, `backbone_layer_decay`, and `freeze_backbone_epochs` apply
-  uniformly. Under `optimizer = auto` (`auto_rule >= 7`), any ViT run (configured via `--recipe vit`, `--set v2_vit_backbone=...`,
-  or inherited via `--weights`) automatically selects `AdamW` (`lr0 = 5e-4`, `wd = 0.05`) with `backbone_lr_scale = 0.5`
-  and `backbone_layer_decay = 0.85` unless overridden.
+  covers every ViT and STA parameter, so `backbone_lr_scale`, `backbone_layer_decay` (dynamically scaling across all 12
+  or 24 transformer blocks), and `freeze_backbone_epochs` apply uniformly. Under `optimizer = auto` (`auto_rule >= 7`),
+  any ViT run (configured via `--recipe vit`, `--set v2_vit_backbone=...`, or inherited via `--weights`) automatically
+  selects `AdamW` (`lr0 = 5e-4`, `wd = 0.05`) with `backbone_lr_scale = 0.5` and `backbone_layer_decay = 0.85` unless
+  overridden.
 - **Apache-2.0 DINOv2 weight converter:** [`bench/distill/convert_dinov2_backbone.py`](../bench/distill/convert_dinov2_backbone.py)
-  converts official Apache-2.0 `facebook/dinov2-small` and `facebook/dinov2-with-registers-small` checkpoints (via
-  HuggingFace Hub, `transformers`, `timm`, or local `.safetensors`/`.pth`) into `.folo` weights files using FlexiViT
-  bicubic pseudo-inverse `14×14 → 16×16` patch resampling, `align_corners = false` bilinear `pos_embed` interpolation
-  (`37×37 → 40×40`), and per-model RGB `(x − mean) / std` folding into `patch_embed` for FOLO's `[0, 1]` RGB inputs
-  (ImageNet stats for `dinov2_s*`, `(0.5, 0.5, 0.5)` for `vit_t`, auto-reading `preprocessor_config.json` / `timm`
-  data config when present, or explicit `--norm-mean` / `--norm-std`).
-  Load directly with `folo train --weights dinov2_s_folo2l.folo --set v2_vit_backbone=dinov2_s --set backbone_lr_scale=0.1`
-  (partial transfer loads all 173/174 ViT tensors while keeping STA, `NeckV2`, and `LazyAlignHead` freshly initialized).
+  converts official Apache-2.0 `facebook/dinov2-small`, `facebook/dinov2-with-registers-small`,
+  `facebook/dinov2-base`, `facebook/dinov2-with-registers-base`, and `facebook/dinov2-with-registers-large` checkpoints
+  (via HuggingFace Hub, `transformers`, `timm`, or local `.safetensors`/`.pth`) into `.folo` weights files using
+  FlexiViT bicubic pseudo-inverse `14×14 → 16×16` patch resampling, `align_corners = false` bilinear `pos_embed`
+  interpolation (`37×37 → 40×40`), and per-model RGB `(x − mean) / std` folding into `patch_embed` for FOLO's `[0, 1]`
+  RGB inputs (ImageNet stats for `dinov2_*`, `(0.5, 0.5, 0.5)` for `vit_t`, auto-reading `preprocessor_config.json` /
+  `timm` data config when present, or explicit `--norm-mean` / `--norm-std`).
+  Load directly with `folo train --weights dinov2_b_reg4_folo2l.folo --set v2_vit_backbone=dinov2_b_reg4 --set backbone_lr_scale=0.1`
+  (partial transfer loads all 173/174 ViT tensors for depth-12 models or 342 ViT tensors for `dinov2_l_reg4` while
+  keeping STA, `NeckV2`, and `LazyAlignHead` freshly initialized).
 - **Constraints:** `vit_backbone` requires `family = "folo2"`, `spec >= 3`, and rejects CNN-backbone-only extensions
   (`wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers > 0`). CPU `int8` quantization (`folo quantize` / `set_int8`) and
   ONNX export currently target the CNN `BackboneV2` and return a clear unsupported error when `vit_backbone` is set.

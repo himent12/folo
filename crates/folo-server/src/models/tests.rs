@@ -164,6 +164,7 @@ fn small_plus_catalog_uses_the_deeper_network_cost() {
             fdr_edge_sample: true,
             sparse_refine_k: 0,
             sparse_refine_layers: 0,
+            sparse_refine_iter: false,
         }
     );
     assert!(!checkpoint_profile_for_model(&fmodel, &fmeta.arch_name).has_iou_head);

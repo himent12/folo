@@ -44,6 +44,7 @@ export interface ModelV2Config {
   mal_bias_prior?: boolean; fdr_loops?: number; mhc_neck?: boolean; wide_p5?: boolean;
   spatial_pe?: boolean; area_attn?: boolean; aifi_layers?: number; fdr_cls_ctx?: boolean;
   fdr_edge_sample?: boolean; sparse_refine_k?: number; sparse_refine_layers?: number;
+  sparse_refine_iter?: boolean;
 }
 export interface Model {
   id: string; name: string; arch: Arch; imgsz: number; classes: string[]; params: number; flops_g: number; bytes: number;

@@ -362,6 +362,7 @@ impl FoloV2Model {
             config.strides,
             config.sparse_refine_k,
             config.sparse_refine_layers,
+            config.sparse_refine_iter,
             default_sparse_dim(&config.scale),
             config.dfl_margin,
             i,

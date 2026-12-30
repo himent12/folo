@@ -28,11 +28,15 @@ mod tests_cdn_train;
 mod tests_edge;
 #[cfg(test)]
 mod tests_gpu;
+#[cfg(test)]
+mod tests_iter;
 
 use std::sync::RwLock;
 
 use folo_core::{DType, Device, Tensor};
-use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, LayerNorm, Linear, Module, ModuleList, Result};
+use folo_nn::{
+    Conv2d, Conv2dConfig, Error, Forward, LayerNorm, Linear, Module, ModuleList, Result, TensorKind,
+};
 
 use super::{cast_if_no_autocast, to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init};
@@ -94,7 +98,8 @@ fn promote_lru(cache: &mut Vec<AnchorCacheEntry>, key: AnchorCacheKey) -> Option
 /// Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Cross-Object Query Refiner (`head.sparse.*`).
 ///
 /// Tensor / child names: `proj_p3`, `proj_p4`, `proj_p5`, `query_proj`, `layer0..layer{L-1}`,
-/// `out_norm`, `delta_box`, `delta_cls`, optional `delta_iou`.
+/// optional `iter_gamma0..iter_gamma{L-2}` (when `iterative`), `out_norm`, `delta_box`, `delta_cls`,
+/// optional `delta_iou`.
 pub struct SparseQueryRefiner {
     /// P3 feature compression `Conv2d(C_P3 → d_s, 1×1, bias=true)`.
     pub proj_p3: Conv2d,
@@ -106,6 +111,10 @@ pub struct SparseQueryRefiner {
     pub query_proj: Linear,
     /// Stack of `L` geometry-biased self-attention + FFN decoder layers (`layer0..layer{L-1}`).
     pub layers: ModuleList<SparseRefineLayer>,
+    /// Zero-initialized per-transition 1-D LayerScale gates (`iter_gamma0..iter_gamma{L-2}`, `[d_q]`,
+    /// `StandardGroups::bn`, no WD/Muon) injecting refreshed 9-point features between intermediate
+    /// decoder layers when `iterative` is enabled (empty when `!iterative`).
+    iter_gammas: Vec<Tensor>,
     /// Final Pre-LN normalization `LayerNorm(d_q)` before zero-init residual output heads.
     pub out_norm: LayerNorm,
     /// Zero-initialized residual DFL box logit head `Linear(d_q → 4·reg_max)`.
@@ -114,6 +123,9 @@ pub struct SparseQueryRefiner {
     pub delta_cls: Linear,
     /// Optional zero-initialized residual IoU quality logit head `Linear(d_q → 1)`.
     pub delta_iou: Option<Linear>,
+    /// Whether to predict intermediate box deltas and re-sample `[P3, P4, P5]` + pairwise geometry
+    /// after each intermediate decoder layer `l < L - 1`.
+    iterative: bool,
     /// Neck input channel widths `[C_P3, C_P4, C_P5]`.
     pub in_channels: [usize; 3],
     /// Detection head strides `[8, 16, 32]`.
@@ -222,10 +234,12 @@ impl SparseQueryRefiner {
             proj_p5,
             query_proj,
             layers: ModuleList::with_prefix("layer", blocks),
+            iter_gammas: Vec::new(),
             out_norm,
             delta_box,
             delta_cls,
             delta_iou,
+            iterative: false,
             in_channels,
             strides,
             k,
@@ -244,6 +258,46 @@ impl SparseQueryRefiner {
     pub fn with_dfl_margin(mut self, dfl_margin: u32) -> Self {
         self.dfl_margin = dfl_margin;
         self
+    }
+
+    /// Whether iterative per-layer multi-scale box re-sampling (`sparse_refine_iter`) is enabled.
+    pub fn is_iterative(&self) -> bool {
+        self.iterative
+    }
+
+    /// Per-transition 1-D LayerScale gates (`iter_gamma0..iter_gamma{L-2}`, empty when `!is_iterative()`).
+    pub fn iter_gammas(&self) -> &[Tensor] {
+        &self.iter_gammas
+    }
+
+    /// Enable or disable iterative per-layer multi-scale box re-sampling (`sparse_refine_iter`).
+    ///
+    /// Requires `layers.len() >= 2`. Allocates `L - 1` zero-initialized 1-D LayerScale gates
+    /// (`iter_gamma0..iter_gamma{L-2}`, shape `[d_q]`, `F32` on `query_proj.weight.device()`,
+    /// `StandardGroups::bn`) so step-0 is bit-exact identity without consuming any RNG state.
+    /// Calling `with_iterative(true)` when iterative refinement is already enabled preserves any
+    /// existing learned gate tensors.
+    pub fn with_iterative(mut self, iterative: bool) -> Result<Self> {
+        if iterative {
+            if self.layers.len() < 2 {
+                return Err(Error::Invalid(format!(
+                    "SparseQueryRefiner: iterative refinement requires layers >= 2, got {}",
+                    self.layers.len()
+                )));
+            }
+            let want = self.layers.len() - 1;
+            if !self.iterative || self.iter_gammas.len() != want {
+                let dev = self.query_proj.weight.device();
+                self.iter_gammas = (0..want)
+                    .map(|_| Ok(Tensor::zeros_with([self.d_q], DType::F32, dev)?.requires_grad_()))
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            self.iterative = true;
+        } else {
+            self.iterative = false;
+            self.iter_gammas.clear();
+        }
+        Ok(self)
     }
 
     /// Return the cached `[1, 1, reg_max, 1]` DFL bin ramp on `dev` in `F32`.
@@ -447,25 +501,84 @@ impl SparseQueryRefiner {
         let cdn_loss = active_cdn
             .map(|cdn_in| cdn::run_cdn_branch(self, &p3, &p4, &p5, level_hw, &bins, img_hf, img_wf, cdn_in))
             .transpose()?;
-        drop((p3, p4, p5));
+        let iter_feats = if self.iterative {
+            Some((p3, p4, p5))
+        } else {
+            drop((p3, p4, p5));
+            None
+        };
 
         let q_in = Tensor::cat(&[&s_p3, &s_p4, &s_p5, &geom], 2)?;
         let mut q = lin_f32(&self.query_proj, &q_in)?;
 
         // 4. L Geometry-Biased Self-Attention + FFN decoder layers (collecting intermediate x_1..x_{L-1}
-        //    strictly when intermediate auxiliary deep supervision is requested).
-        let mut aux_states = if want_aux { Vec::with_capacity(self.layers.len() - 1) } else { Vec::new() };
+        //    strictly when intermediate auxiliary deep supervision is requested, and optionally re-sampling
+        //    9-point [P3, P4, P5] features + refreshing geometry at each intermediate layer's updated boxes).
+        let mut aux_states: Vec<(Tensor, Option<(Tensor, Tensor)>)> =
+            if want_aux { Vec::with_capacity(self.layers.len() - 1) } else { Vec::new() };
         if !self.layers.is_empty() {
+            let mut cur_boxes = boxes;
             let mut boxes_xyxy = None;
             let mut geo_rel = None;
             let last_idx = self.layers.len() - 1;
             for (li, blk) in self.layers.items().iter().enumerate() {
-                q = blk.forward_with_topk_boxes_and_mask(&q, &boxes, &mut boxes_xyxy, &mut geo_rel, None)?;
-                if want_aux && li < last_idx {
-                    aux_states.push(q.clone());
+                q = blk.forward_with_topk_boxes_and_mask(
+                    &q,
+                    &cur_boxes,
+                    &mut boxes_xyxy,
+                    &mut geo_rel,
+                    None,
+                )?;
+                if li < last_idx {
+                    if self.iterative {
+                        let q_mid = layer_norm_f32(&self.out_norm, &q)?;
+                        let d_box_mid = lin_f32(&self.delta_box, &q_mid)?.transpose(1, 2)?.contiguous()?;
+                        if want_aux {
+                            aux_states.push((q.clone(), Some((q_mid, d_box_mid.clone()))));
+                        }
+                        let (rp3, rp4, rp5) =
+                            iter_feats.as_ref().expect("iterative keeps compressed pyramid");
+                        let (next_q_in, next_boxes) = folo_core::with_autocast(false, || -> Result<_> {
+                            let cur_box_k = topk_box_raw.add(&d_box_mid)?;
+                            let next_boxes = decode_topk_boxes(
+                                &cur_box_k,
+                                &anchors_tbl,
+                                &idx_u32,
+                                &bins,
+                                self.reg_max,
+                                self.dfl_margin,
+                                img_hf,
+                                img_wf,
+                            )?;
+                            let (px, py) = canonical_9pt_coords(&next_boxes)?;
+                            let r_p3 = sample_9pt_level(rp3, &px, &py, self.strides[0], k_eff)?;
+                            let r_p4 = sample_9pt_level(rp4, &px, &py, self.strides[1], k_eff)?;
+                            let r_p5 = sample_9pt_level(rp5, &px, &py, self.strides[2], k_eff)?;
+                            let r_geom = box_geometry_embedding(
+                                &next_boxes,
+                                &topk_max_cls,
+                                &topk_iou,
+                                img_hf,
+                                img_wf,
+                            )?;
+                            let next_q_in = Tensor::cat(&[&r_p3, &r_p4, &r_p5, &r_geom], 2)?;
+                            Ok((next_q_in, next_boxes))
+                        })?;
+                        let q_ref = lin_f32(&self.query_proj, &next_q_in)?;
+                        q = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+                            let gamma = to_f32(self.iter_gammas[li].clone())?.reshape([1, 1, self.d_q])?;
+                            q.add(&q_ref.mul(&gamma)?)
+                        })?;
+                        cur_boxes = next_boxes;
+                        boxes_xyxy = None;
+                        geo_rel = None;
+                    } else if want_aux {
+                        aux_states.push((q.clone(), None));
+                    }
                 }
             }
         }
+        drop(iter_feats);
 
         // 5. Shared Pre-LN + zero-init residual heads + scatter_add back into dense tensors.
         let idx_cls = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
@@ -473,9 +586,17 @@ impl SparseQueryRefiner {
         })?;
         let idx_iou =
             iou_f32.as_ref().map(|_| folo_core::with_autocast(false, || idx_u32.unsqueeze(1))).transpose()?;
-        let project_and_scatter = |q_state: &Tensor| -> Result<(Tensor, Tensor, Option<Tensor>)> {
-            let q_out = layer_norm_f32(&self.out_norm, q_state)?;
-            let d_box = lin_f32(&self.delta_box, &q_out)?.transpose(1, 2)?.contiguous()?;
+        let project_and_scatter = |q_state: &Tensor,
+                                   pre: Option<(Tensor, Tensor)>|
+         -> Result<(Tensor, Tensor, Option<Tensor>)> {
+            let (q_out, d_box) = match pre {
+                Some((q_mid, d_box_mid)) => (q_mid, d_box_mid),
+                None => {
+                    let q_out = layer_norm_f32(&self.out_norm, q_state)?;
+                    let d_box = lin_f32(&self.delta_box, &q_out)?.transpose(1, 2)?.contiguous()?;
+                    (q_out, d_box)
+                }
+            };
             let d_cls = lin_f32(&self.delta_cls, &q_out)?.transpose(1, 2)?.contiguous()?;
             let d_iou = match (&self.delta_iou, &iou_f32) {
                 (Some(head), Some(_)) => Some(lin_f32(head, &q_out)?.transpose(1, 2)?.contiguous()?),
@@ -495,10 +616,10 @@ impl SparseQueryRefiner {
         };
 
         let mut aux_layers = Vec::with_capacity(aux_states.len());
-        for q_aux in &aux_states {
-            aux_layers.push(project_and_scatter(q_aux)?);
+        for (q_aux, pre) in aux_states {
+            aux_layers.push(project_and_scatter(&q_aux, pre)?);
         }
-        let (box_ref, cls_ref, iou_ref) = project_and_scatter(&q)?;
+        let (box_ref, cls_ref, iou_ref) = project_and_scatter(&q, None)?;
 
         let box_out = to_dtype_if_needed(box_ref, box_dt)?;
         let cls_out = to_dtype_if_needed(cls_ref, cls_dt)?;
@@ -516,6 +637,12 @@ impl SparseQueryRefiner {
 }
 
 impl Module for SparseQueryRefiner {
+    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+        for (i, gamma) in self.iter_gammas.iter().enumerate() {
+            f(&format!("iter_gamma{i}"), gamma, TensorKind::Parameter);
+        }
+    }
+
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("proj_p3", &self.proj_p3);
         f("proj_p4", &self.proj_p4);

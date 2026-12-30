@@ -96,7 +96,8 @@ CPU int8 inference is also supported in `model::quant`):
   `folo_gpu::try_norm_residual_affine` and `try_gated_residual_add`), `fdr_cls_ctx` injects zero-init `cls_proj(feat_cls)` into `LoopedFdrHead`,
   `fdr_edge_sample` (requiring `fdr_loops > 0`) samples compressed box features `edge_in(feat_box)` at the 4
   predicted boundary midpoints inside every FDR step via `fdr_edge_sample` and adds zero-init `edge_proj` before
-  `SiLU`, `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"vit_t"`, `model/v2/vit_backbone.rs`) swaps `BackboneV2`
+  `SiLU`, `vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"dinov2_b"`, `"dinov2_b_reg4"`, `"dinov2_l_reg4"`,
+  `"vit_t"`, `model/v2/vit_backbone.rs` + `vit_backbone/spec.rs`) swaps `BackboneV2`
   for a pure-Rust/WGSL Windowed+Global ViT + Spatial Tuning Adapter (`VitStaBackbone`) compatible with `NeckV2`,
   `LazyAlignHead`, `ForwardPlans` (fusing GPU QKV/windowed FlashAttention via `folo_gpu::try_vit_qkv_flash_attn` and
   residual+bias+LayerNorm via `folo_gpu::try_norm_residual_affine` and `try_gated_residual_add` across inference,
@@ -106,8 +107,9 @@ CPU int8 inference is also supported in `model::quant`):
   intermediate `F16` bias add), opt-in training-only per-block gradient checkpointing (`grad_checkpoint` via
   `folo_nn::checkpoint_module`, reflected in `auto_batch/footprint.rs` with zero `no_grad`/`ForwardPlans` overhead and
   omitted from inference `ModelConfig`), and Apache-2.0 DINOv2 transfer weights (`bench/distill/convert_dinov2_backbone.py`),
-  and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) attach `SparseQueryRefiner`
-  (`head.sparse.*`, `model/v2/sparse_refine/`) for top-K multi-scale 9-point box-edge bilinear sampling and
+  and `sparse_refine_k` (`16..=512`) + `sparse_refine_layers` (`0..=4`) + opt-in `sparse_refine_iter` attach `SparseQueryRefiner`
+  (`head.sparse.*`, `model/v2/sparse_refine/`) for top-K multi-scale 9-point box-edge bilinear sampling, optional
+  iterative per-layer box re-sampling (`iter_gamma0..iter_gamma{L-2}` zero-init LayerScale gates), and
   geometry-biased cross-object query self-attention with zero-init `scatter_add` residual updates, plus opt-in
   training-only intermediate-layer auxiliary deep supervision (`sparse_aux_gain`) and Contrastive Denoising Training
   (`sparse_cdn_gain`, `sparse_cdn_groups`, `model/v2/sparse_refine/cdn.rs`) with zero inference parameters or overhead.

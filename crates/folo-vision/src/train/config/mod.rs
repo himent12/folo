@@ -283,7 +283,8 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::fdr_edge_sample` (4-edge bilinear feature sampling in `LoopedFdrHead`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_fdr_edge_sample: Option<bool>,
-    /// FOLO v2 only: override `FoloV2Config::vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`) when `Some`.
+    /// FOLO v2 only: override `FoloV2Config::vit_backbone` (`"dinov2_s"`, `"dinov2_s_reg4"`, `"dinov2_b"`,
+    /// `"dinov2_b_reg4"`, `"dinov2_l_reg4"`, or `"vit_t"`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_vit_backbone: Option<String>,
     /// FOLO v2 only: override `FoloV2Config::sparse_refine_k` (`0` or `16..=512`) when `Some`.
@@ -292,6 +293,11 @@ pub struct TrainConfig {
     /// FOLO v2 only: override `FoloV2Config::sparse_refine_layers` (`0..=4`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_sparse_refine_layers: Option<usize>,
+    /// FOLO v2 only: override `FoloV2Config::sparse_refine_iter` (iterative per-layer multi-scale box
+    /// re-sampling in `SparseQueryRefiner`, requiring `v2_sparse_refine_k > 0` and
+    /// `v2_sparse_refine_layers >= 2`) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_sparse_refine_iter: Option<bool>,
     /// Loss gain for FOLO v2's opt-in `iou_head` localization-quality branch (default `1.0`).
     pub iou_loss_gain: f32,
     /// Loss weight for the opt-in training-only auxiliary backbone supervision head (`AuxBackboneHead` on
@@ -463,6 +469,7 @@ impl Default for TrainConfig {
             v2_vit_backbone: None,
             v2_sparse_refine_k: None,
             v2_sparse_refine_layers: None,
+            v2_sparse_refine_iter: None,
             iou_loss_gain: 1.0,
             aux_head_gain: 0.0,
             sparse_aux_gain: 0.0,

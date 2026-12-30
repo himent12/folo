@@ -270,7 +270,17 @@ impl FoloV2Model {
                     .as_ref()
                     .map(|f| (f.c_box, f.c_cls, f.c_edge, f.reg_max, f.loops, f.iou_delta.is_some())),
                 h.sparse.as_ref().map(|sp| {
-                    (sp.k, sp.layers.len(), sp.d_q, sp.d_s, sp.heads, sp.dfl_margin, sp.delta_iou.is_some())
+                    (
+                        sp.k,
+                        sp.layers.len(),
+                        sp.d_q,
+                        sp.d_s,
+                        sp.heads,
+                        sp.dfl_margin,
+                        sp.delta_iou.is_some(),
+                        sp.is_iterative(),
+                        sp.iter_gammas().len(),
+                    )
                 }),
                 h.o2o_cls.as_ref().map(Vec::len),
             ),

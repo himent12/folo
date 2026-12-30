@@ -168,7 +168,8 @@ pub const FOLO2_SPEC_LEGACY: u32 = 2;
 pub const FOLO2_SPEC: u32 = 3;
 
 /// Supported opt-in ViT + Spatial Tuning Adapter (STA) hybrid backbones for FOLO v2 (`folo.config.vit_backbone`).
-pub const VALID_VIT_BACKBONES: [&str; 3] = ["dinov2_s", "dinov2_s_reg4", "vit_t"];
+pub const VALID_VIT_BACKBONES: [&str; 6] =
+    ["dinov2_s", "dinov2_s_reg4", "dinov2_b", "dinov2_b_reg4", "dinov2_l_reg4", "vit_t"];
 
 /// `(depth, width, max_channels)` of a v2 scale for `spec` (`2` legacy or `3` compact) and `wide_p5`.
 ///
@@ -292,7 +293,8 @@ pub struct ModelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fdr_edge_sample: Option<bool>,
     /// FOLO v2 only (spec 3): opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone
-    /// (`"dinov2_s"`, `"dinov2_s_reg4"`, or `"vit_t"`; `None` = standard CNN `BackboneV2`).
+    /// (`"dinov2_s"`, `"dinov2_s_reg4"`, `"dinov2_b"`, `"dinov2_b_reg4"`, `"dinov2_l_reg4"`, or `"vit_t"`;
+    /// `None` = standard CNN `BackboneV2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vit_backbone: Option<String>,
     /// FOLO v2 only: top-K proposal count for `SparseQueryRefiner` (`None` or `Some(0)` = disabled, else `16..=512`).
@@ -301,6 +303,10 @@ pub struct ModelConfig {
     /// FOLO v2 only: geometry-biased decoder layer count for `SparseQueryRefiner` (`0..=4`; `None` or `Some(0)` = 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sparse_refine_layers: Option<u32>,
+    /// FOLO v2 only: iterative per-layer multi-scale 9-point box re-sampling in `SparseQueryRefiner`
+    /// (`None` or `Some(false)` = disabled; requires `sparse_refine_k in 16..=512` and `sparse_refine_layers >= 2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_refine_iter: Option<bool>,
 }
 
 impl ModelConfig {
@@ -339,6 +345,7 @@ impl ModelConfig {
             vit_backbone: None,
             sparse_refine_k: None,
             sparse_refine_layers: None,
+            sparse_refine_iter: None,
         };
         c.validate()?;
         Ok(c)
@@ -407,6 +414,7 @@ impl ModelConfig {
                     self.area_attn,
                     self.fdr_cls_ctx,
                     self.fdr_edge_sample,
+                    self.sparse_refine_iter,
                 ];
                 check!(
                     v2_flags.iter().all(Option::is_none)
@@ -415,7 +423,7 @@ impl ModelConfig {
                         && self.vit_backbone.is_none()
                         && self.sparse_refine_k.is_none()
                         && self.sparse_refine_layers.is_none(),
-                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, vit_backbone, sparse_refine_k, sparse_refine_layers) are not valid for family `folo`"
+                    "v2-only fields (iou_head, spd_stem, plus, fullpad, mal_bias_prior, fdr_loops, mhc_neck, wide_p5, spatial_pe, area_attn, aifi_layers, fdr_cls_ctx, fdr_edge_sample, vit_backbone, sparse_refine_k, sparse_refine_layers, sparse_refine_iter) are not valid for family `folo`"
                 );
                 Some(scale_row(&self.scale))
             }
@@ -446,6 +454,10 @@ impl ModelConfig {
                 check!(
                     !(sr_k == 0 && sr_l > 0),
                     "sparse_refine_layers {sr_l} requires sparse_refine_k in 16..=512"
+                );
+                check!(
+                    !self.sparse_refine_iter.unwrap_or(false) || (sr_k > 0 && sr_l >= 2),
+                    "sparse_refine_iter requires sparse_refine_k in 16..=512 and sparse_refine_layers in 2..=4"
                 );
                 check!(
                     !(self.spec == FOLO2_SPEC_LEGACY && wide),
@@ -709,6 +721,7 @@ mod tests {
             "vit_backbone",
             "sparse_refine_k",
             "sparse_refine_layers",
+            "sparse_refine_iter",
         ] {
             assert!(!s.contains(k), "v1 json must omit `{k}`");
         }
@@ -730,6 +743,7 @@ mod tests {
             ModelConfig { vit_backbone: Some("dinov2_s".into()), ..c.clone() },
             ModelConfig { sparse_refine_k: Some(300), ..c.clone() },
             ModelConfig { sparse_refine_layers: Some(2), ..c.clone() },
+            ModelConfig { sparse_refine_iter: Some(true), ..c.clone() },
         ] {
             assert!(bad_v1.validate().is_err());
         }
@@ -785,6 +799,7 @@ mod tests {
             "vit_backbone",
             "sparse_refine_k",
             "sparse_refine_layers",
+            "sparse_refine_iter",
         ] {
             assert!(!v2_default_json.contains(k), "default v2 json must omit `{k}`");
         }
@@ -820,6 +835,7 @@ mod tests {
                 fdr_edge_sample: Some(true),
                 sparse_refine_k: Some(300),
                 sparse_refine_layers: Some(2),
+                sparse_refine_iter: Some(true),
                 ..ModelConfig::new_v2(scale, 80).unwrap()
             };
             v2w.validate().unwrap();
@@ -861,9 +877,26 @@ mod tests {
                 sparse_refine_layers: Some(2),
                 ..ModelConfig::new_v2("n", 4).unwrap()
             },
+            ModelConfig { sparse_refine_iter: Some(true), ..ModelConfig::new_v2("n", 4).unwrap() },
+            ModelConfig {
+                sparse_refine_k: Some(32),
+                sparse_refine_iter: Some(true),
+                ..ModelConfig::new_v2("n", 4).unwrap()
+            },
+            ModelConfig {
+                sparse_refine_k: Some(32),
+                sparse_refine_layers: Some(1),
+                sparse_refine_iter: Some(true),
+                ..ModelConfig::new_v2("n", 4).unwrap()
+            },
         ] {
             assert!(bad_sr.validate().is_err());
         }
+        assert!(
+            ModelConfig { sparse_refine_iter: Some(false), ..ModelConfig::new_v2("n", 4).unwrap() }
+                .validate()
+                .is_ok()
+        );
         assert!(
             ModelConfig {
                 wide_p5: Some(true),
