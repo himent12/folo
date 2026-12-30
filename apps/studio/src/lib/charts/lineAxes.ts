@@ -126,7 +126,7 @@ const sameStamped = (cur: Pt[] | undefined, prev: PointStamp) =>
   !(prev.arr && (prev.arr.length !== prev.len || prev.arr[0] !== prev.first || prev.arr[prev.arr.length - 1] !== prev.last)) &&
   (cur === prev.arr || samePoints(cur, prev.arr));
 
-/** Per-series memoised `pathsOf` with `{ stats: { built, reused } }` telemetry. A new scale alone keeps the sampled points. */
+/** Per-series memoised `pathsOf` with `{ stats: { built, reused } }` telemetry. A new scale alone keeps the sampled points of a series with `grows` or `rev`. */
 export function memoPathsOf() {
   type Paths = ReturnType<typeof pathsOf>;
   type Entry = { points: PointStamp; lower: PointStamp; rev: number | undefined; area: boolean; out: Paths[number] };
@@ -134,6 +134,8 @@ export function memoPathsOf() {
   let geo: unknown[] = [], cache = new Map<string, Entry>(), samples = new Map<string, Sampled>();
   const stats = { built: 0, reused: 0 };
   const sample = (s: Series, buckets: number, yLog: boolean): Pt[] => {
+    // Without `grows` or `rev`, a point changed in place would go unnoticed.
+    if (!s.grows && s.rev === undefined) return sampleOf(s, buckets, yLog);
     const hit = samples.get(s.id);
     if (hit && hit.buckets === buckets && hit.yLog === yLog && hit.rev === s.rev && hit.points.arr === s.points && sameStamped(s.points, hit.points)) return hit.out;
     const out = sampleOf(s, buckets, yLog);

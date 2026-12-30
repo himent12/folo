@@ -52,5 +52,8 @@ describe('charts of a run that grows', () => {
       const before = at(500, -53); points.push({ x: points.length, y: 9 });
       expect(at(500, -53, false, 1)).not.toBe(before);
     }
+    const loose: Series[] = [{ id: 'a', label: 'a', color: 'red', points: Array.from({ length: 1000 }, (_, i) => ({ x: i, y: 1 })) }], memo = memoPathsOf();
+    memo(loose, 'linear', 300, margin, 200, x, scale(1), false); loose[0]!.points[501] = { x: 501, y: 500 };
+    expect(memo(loose, 'linear', 300, margin, 200, x, scale(0.5), false)).toEqual(pathsOf(loose, 'linear', 300, margin, 200, x, scale(0.5), false));
   });
 });

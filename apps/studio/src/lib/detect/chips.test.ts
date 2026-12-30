@@ -26,7 +26,7 @@ function plain(boxes: (ChipBox | null)[], b: ChipBounds, H: number, small: boole
       const xs = side === 'beside' ? [own!.l - w - 3, own!.r + 3].filter((x) => x >= b.minX && x + w <= b.maxX) : new Set([x0, ...slid]);
       for (const x of xs) {
         const covers = near.filter((o) => y < o.b - 2 && y + H > o.t + 2 && x < o.r - 2 && x + w > o.l + 2).length, nudge = side === 'beside' ? 0 : Math.abs(x - x0);
-        const at: Spot = { x, y, side, cost: covers * 100 + (rank * 10 + (nudge > 0 ? 5 + nudge / 100 : 0)) };
+        const at: Spot = { x, y, side, cost: covers * 100 + rank * 10 + (nudge > 0 ? 5 + nudge / 100 : 0) };
         if (!any || at.cost < any.cost) any = at;
         if (!chips.some((c) => x < c.x + c.w && x + w > c.x) && !(covers && (small || side === 'beside')) && (!best || at.cost < best.cost)) best = at;
       }
@@ -49,6 +49,18 @@ describe('label chips', () => {
       const W = 200 + r() * 900, H = 150 + r() * 600, max = [30, 120, 500][scene % 3]!, snap = [0, 1, 8][(scene >> 1) % 3]!, small = scene % 2 === 1, h = small ? 14 : CHIP_H;
       const boxes = Array.from({ length: 1 + Math.floor(r() * 50) }, () => anyBox(r, W, H, max, snap)), bounds = { minX: 4, maxX: W - 4, minY: 2, maxY: H - 2 };
       expect(placeChips(boxes, bounds, h, { small }), `scene ${scene}`).toEqual(plain(boxes, bounds, h, small));
+    }
+  });
+
+  it('break a near tie as the rules do, on whole-pixel boxes shown at a fraction of their size', () => {
+    const bounds = { minX: 4, maxX: 636, minY: 2, maxY: 478 }, shown = (x: number, y: number, r: number, b: number, w: number): ChipBox => ({ x: x * 0.8, y: y * 0.8, bw: (r - x) * 0.8, bh: (b - y) * 0.8, w, reserve: Math.min(r - x, b - y) * 0.8 >= 20 });
+    // Two slides cost 215.27 but for the last bit, and lie 54 px apart.
+    const tie = [shown(620, 5, 704, 575, 44), shown(641, 5, 652, 80, 38), shown(5, 5, 795, 60, 38)];
+    expect([placeChips(tie, bounds)[0]!.dx, memoPlaceChips()(tie, bounds)[0]!.dx]).toEqual([25.200000000000045, 25.200000000000045]);
+    const r = random(9), near = (v: number, by: number) => v + Math.floor(r() * (2 * by + 1)) - by;
+    for (let scene = 0; scene < 1500; scene++) {
+      const boxes = [shown(near(620, 12), near(5, 3), near(704, 12), 575, near(44, 6)), shown(near(641, 12), 5, near(664, 12), near(80, 9), 38), shown(5, 5, 795, near(60, 9), 38)];
+      expect(placeChips(boxes, bounds), `scene ${scene}`).toEqual(plain(boxes, bounds, CHIP_H, false));
     }
   });
 

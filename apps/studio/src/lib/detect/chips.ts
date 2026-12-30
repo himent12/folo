@@ -60,10 +60,12 @@ function place(boxes: readonly (ChipBox | null)[], b: ChipBounds, H: number, sma
     for (let k = 0; k < hits; k++) if (x < hitR[k]! && x + w > hitL[k]!) return true;
     return false;
   };
-  /** Boxes a chip at `x` covers, each costing 100 on top of `base`. Stops counting once that reaches `limit`. */
-  const coversRow = (x: number, w: number, base: number, limit: number) => {
+  /** What a chip costs that covers `count` boxes. Always summed in this order: chips can tie but for the last bit. */
+  const costOf = (count: number, rank: number, slid: number) => count * 100 + rank + slid;
+  /** Boxes a chip at `x` covers. Stops counting once its cost reaches `limit`. */
+  const coversRow = (x: number, w: number, rank: number, slid: number, limit: number) => {
     let count = 0;
-    for (let k = 0; k < covers; k++) if (x < coverR[k]! && x + w > coverL[k]! && ++count * 100 + base >= limit) break;
+    for (let k = 0; k < covers; k++) if (x < coverR[k]! && x + w > coverL[k]! && costOf(++count, rank, slid) >= limit) break;
     return count;
   };
 
@@ -78,8 +80,8 @@ function place(boxes: readonly (ChipBox | null)[], b: ChipBounds, H: number, sma
       return nudge === 0 || ((nudge <= MAX_NUDGE || (x >= own!.x - 2 && x + w <= own!.r + 2)) && Math.min(x + w, own!.r) - Math.max(x, own!.x) >= Math.min(8, own!.w));
     };
     const add = (x: number) => { if (reaches(x)) xs.add(x); };
-    // Every x tried is one of these: where the chip starts out, slid along its box, or beside it.
-    const from = own ? Math.min(x0 - MAX_NUDGE, own.x - w - 3) : x0, to = own ? Math.max(x0 + MAX_NUDGE, own.r + 3) + w : x0 + w;
+    // Every x tried is one of these: where the chip starts out, slid along its box, or beside it. A pixel wider, as sums round.
+    const from = (own ? Math.min(x0 - MAX_NUDGE, own.x - w - 3) : x0) - 1, to = (own ? Math.max(x0 + MAX_NUDGE, own.r + 3) : x0) + w + 1;
     /** A box around this one is no obstacle to its chip. */
     const surrounds = (l: number, r: number, t: number, e: number) => own !== null && l <= own.x && t <= own.y && r >= own.r && e >= own.b;
     rows.length = 0;
@@ -109,10 +111,10 @@ function place(boxes: readonly (ChipBox | null)[], b: ChipBounds, H: number, sma
 
     let hasBest = false, bestX = 0, bestY = 0, bestSide: ChipSide = 'inside', bestCost = 0;
     let hasFallback = false, fbX = 0, fbY = 0, fbSide: ChipSide = 'inside', fbCost = 0;
-    const consider = (x: number, y: number, side: ChipSide, base: number, uncovered: boolean) => {
+    const consider = (x: number, y: number, side: ChipSide, rank: number, slid: number, uncovered: boolean) => {
       // The fallback never costs more than the best, so a chip that cannot beat the best changes neither.
-      if (hasBest && base >= bestCost) return;
-      const hit = hitsRow(x, w), cv = coversRow(x, w, base, hasBest ? bestCost : hit && hasFallback ? fbCost : Infinity), cost = cv * 100 + base;
+      if (hasBest && costOf(0, rank, slid) >= bestCost) return;
+      const hit = hitsRow(x, w), cv = coversRow(x, w, rank, slid, hasBest ? bestCost : hit && hasFallback ? fbCost : Infinity), cost = costOf(cv, rank, slid);
       if (!hasFallback || cost < fbCost) (hasFallback = true, fbX = x, fbY = y, fbSide = side, fbCost = cost);
       if (!hit && (!uncovered || !cv) && (!hasBest || cost < bestCost)) (hasBest = true, bestX = x, bestY = y, bestSide = side, bestCost = cost);
     };
@@ -143,11 +145,11 @@ function place(boxes: readonly (ChipBox | null)[], b: ChipBounds, H: number, sma
         for (let s = 0; s < 2; s++) {
           const x = s === 0 ? own!.x - w - 3 : own!.r + 3;
           if (x < b.minX || x + w > b.maxX) continue;
-          consider(x, ry, 'beside', rank, true);
+          consider(x, ry, 'beside', rank, 0, true);
         }
         continue;
       }
-      for (const x of xs) { const nudge = Math.abs(x - x0); consider(x, ry, row.side, rank + (nudge > 0 ? 5 + nudge / 100 : 0), small); }
+      for (const x of xs) { const nudge = Math.abs(x - x0); consider(x, ry, row.side, rank, nudge > 0 ? 5 + nudge / 100 : 0, small); }
     }
 
     const pickX = hasBest ? bestX : fbX, pickY = hasBest ? bestY : fbY, pickSide = (hasBest ? bestSide : fbSide) as ChipSide;
