@@ -6,12 +6,13 @@
 //!   (`C_off ∈ {4, 8}`, reading channels `0..4` scaled by `offset_scale`), writing
 //!   `OUT [B, 4·C_e, H, W]` in `FEAT`'s dtype with `F32` interpolation arithmetic
 //!   (3 storage buffers, zero subgroups, zero barriers, WebGPU-portable).
-//! - `fdr_edge_sample_bwd`: single-dispatch fused backward computing `D_FEAT` (`[B, C_e, H, W]` in `F32`
-//!   via CAS `atomicCompareExchangeWeak` float32 scatter-add) and/or `D_OFF` (`[B, C_off, H, W]` in `OFF`'s
-//!   dtype, zeroing channels `4..8` when `C_off == 8`, zero atomics) with independent `F32`/`F16` dtypes
-//!   (5 storage buffers, zero subgroups, zero barriers, WebGPU-portable).
+//! - `fdr_edge_sample_bwd`: `D_OFF` (`[B, C_off, H, W]` in `OFF`'s dtype, zeroing channels `4..8` when
+//!   `C_off == 8`) from each sample's own two taps (4 storage buffers), then `D_FEAT` in `FEAT`'s dtype by
+//!   gathering (`fdr_edge_feat_bwd` in [`super::fdr_refine`], 3 storage buffers). Both passes are free of
+//!   atomics, barriers and subgroups.
 
 use super::fdr_mhc::{check_storage_buf_fit, check_u32_len};
+use super::fdr_refine::{EdgeReach, fdr_edge_feat_bwd};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -28,26 +29,11 @@ pub(super) static FDR_EDGE_SAMPLE_FWD: KernelDef =
 
 /// Kernel definition for `fdr_edge_sample_bwd`.
 pub(super) static FDR_EDGE_SAMPLE_BWD: KernelDef =
-    KernelDef::generated("fdr_edge_sample_bwd", &[R, R, R, RW, RW], gen_fdr_edge_sample_bwd);
+    KernelDef::generated("fdr_edge_sample_bwd", &[R, R, R, RW], gen_fdr_edge_sample_bwd);
 
-const NAN_HELPERS: &str = "\
+pub(super) const NAN_HELPERS: &str = "\
 fn is_nan_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }\n\
 fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }\n";
-
-const ATOMIC_ADD_FEAT: &str = "\
-fn atomic_add_feat(i: u32, v: f32) {\n\
-  var old = atomicLoad(&D_FEAT[i]);\n\
-  loop {\n\
-    let old_f = bitcast<f32>(old);\n\
-    if (is_nan_f(old_f)) { return; }\n\
-    let sum = old_f + v;\n\
-    let nxt = select(bitcast<u32>(sum), 0x7fc00000u, is_nan_f(sum));\n\
-    if (nxt == old) { return; }\n\
-    let r = atomicCompareExchangeWeak(&D_FEAT[i], old, nxt);\n\
-    if (r.exchanged) { break; }\n\
-    old = r.old_value;\n\
-  }\n\
-}\n";
 
 const EDGE_COORD_DECODE: &str = "\
   let c_e = pu(1u); let h = pu(2u); let w = pu(3u); let c_off = pu(4u); let off_scale = pf(5u);\n\
@@ -56,7 +42,8 @@ const EDGE_COORD_DECODE: &str = "\
   let off_idx = (b * c_off + side) * hw + p;\n\
   let d_in = ld_off(OFF[off_idx]); let d = d_in * off_scale;\n";
 
-const EDGE_CLAMP_TAPS: &str = "\
+/// The two taps `(p0, w0)`, `(p1, w1)` of the sample at distance `d` from pixel `(x, y)` toward `side`.
+pub(super) const EDGE_TAPS: &str = "\
   let horiz = (side == 0u || side == 2u);\n\
   let sign = select(1.0, -1.0, side < 2u);\n\
   let base_coord = select(f32(y), f32(x), horiz);\n\
@@ -68,7 +55,9 @@ const EDGE_CLAMP_TAPS: &str = "\
   let c1 = min(c0 + 1u, lim_u);\n\
   let w1 = u - f32(c0); let w0 = 1.0 - w1;\n\
   let p0 = select(c0 * w + x, y * w + c0, horiz);\n\
-  let p1 = select(c1 * w + x, y * w + c1, horiz);\n\
+  let p1 = select(c1 * w + x, y * w + c1, horiz);\n";
+
+const EDGE_BASES: &str = "\
   let f_base = b * c_e * hw;\n\
   let o_base = (b * 4u + side) * c_e * hw + p;\n";
 
@@ -91,7 +80,7 @@ fn gen_fdr_edge_sample_fwd(spec: &Spec) -> String {
          \x20   for (var c = 0u; c < c_e; c++) {{ OUT[o_base + c * hw] = qn; }}\n\
          \x20   return;\n\
          \x20 }}\n\
-         {EDGE_CLAMP_TAPS}\
+         {EDGE_TAPS}{EDGE_BASES}\
          \x20 for (var c = 0u; c < c_e; c++) {{\n\
          \x20   let fc = f_base + c * hw;\n\
          \x20   let v0 = ld_feat(FEAT[fc + p0]);\n\
@@ -104,73 +93,32 @@ fn gen_fdr_edge_sample_fwd(spec: &Spec) -> String {
 
 fn gen_fdr_edge_sample_bwd(spec: &Spec) -> String {
     let f16 = spec.is_f16();
-    let feat_f16 = f16 && spec.get_bool("FEAT_F16");
-    let off_f16 = f16 && spec.get_bool("OFF_F16");
-    let grad_f16 = f16 && spec.get_bool("GRAD_F16");
-    let need_feat = spec.get_bool("NEED_FEAT");
-    let need_off = spec.get_bool("NEED_OFF");
-
     let io = format!(
         "{}{}{}",
-        scalar_io("FE", "ld_feat", None, feat_f16),
-        scalar_io("OE", "ld_off", need_off.then_some("st_off"), off_f16),
-        scalar_io("GE", "ld_grad", None, grad_f16),
+        scalar_io("FE", "ld_feat", None, f16 && spec.get_bool("FEAT_F16")),
+        scalar_io("OE", "ld_off", Some("st_off"), f16 && spec.get_bool("OFF_F16")),
+        scalar_io("GE", "ld_grad", None, f16 && spec.get_bool("GRAD_F16")),
     );
-    let binds = emit_binds(
-        &[("FEAT", "FE"), ("OFF", "OE"), ("GRAD_OUT", "GE")],
-        &[("D_FEAT", "atomic<u32>"), ("D_OFF", "OE")],
-    );
-    let atomic_fn = if need_feat { ATOMIC_ADD_FEAT } else { "" };
-    let zero_ent = if need_off {
-        "  if (c_off == 8u) { D_OFF[(b * 8u + 4u + side) * hw + p] = st_off(0.0); }\n"
-    } else {
-        ""
-    };
-    let on_nan_off = if need_off { "    D_OFF[off_idx] = st_off(qnan_f());\n" } else { "" };
-    let early_oob = if need_off && !need_feat {
-        "  if (!in_bounds) { D_OFF[off_idx] = st_off(0.0); return; }\n"
-    } else {
-        ""
-    };
-    let acc_init = if need_off { "  var acc_off = 0.0;\n" } else { "" };
-    let feat_body = if need_feat {
-        "    let g0 = g * w0; if ((bitcast<u32>(g0) & 0x7fffffffu) != 0u) { atomic_add_feat(fc + p0, g0); }\n\
-         \x20   if (w1 != 0.0) { let g1 = g * w1; if ((bitcast<u32>(g1) & 0x7fffffffu) != 0u) { atomic_add_feat(fc + p1, g1); } }\n"
-    } else {
-        ""
-    };
-    let off_body = if need_off {
-        let inner = "let v0 = ld_feat(FEAT[fc + p0]); let v1 = ld_feat(FEAT[fc + p1]); acc_off = fma(g, v1 - v0, acc_off);";
-        if need_feat { format!("    if (in_bounds) {{ {inner} }}\n") } else { format!("    {inner}\n") }
-    } else {
-        String::new()
-    };
-    let off_store = if need_off {
-        "  D_OFF[off_idx] = st_off(select(0.0, acc_off * sign * off_scale, in_bounds));\n"
-    } else {
-        ""
-    };
-
+    let binds = emit_binds(&[("FEAT", "FE"), ("OFF", "OE"), ("GRAD_OUT", "GE")], &[("D_OFF", "OE")]);
     format!(
-        "{io}{NAN_HELPERS}{binds}{atomic_fn}{WGSL_MAIN_1D}\
+        "{io}{NAN_HELPERS}{binds}{WGSL_MAIN_1D}\
          \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
          {EDGE_COORD_DECODE}\
-         {zero_ent}\
-         \x20 if (is_nan_f(d)) {{\n{on_nan_off}    return;\n  }}\n\
-         {EDGE_CLAMP_TAPS}\
-         \x20 let in_bounds = (coord_raw > 0.0) && (coord_raw < max_c);\n\
-         {early_oob}{acc_init}\
+         \x20 if (c_off == 8u) {{ D_OFF[(b * 8u + 4u + side) * hw + p] = st_off(0.0); }}\n\
+         \x20 if (is_nan_f(d)) {{ D_OFF[off_idx] = st_off(qnan_f()); return; }}\n\
+         {EDGE_TAPS}{EDGE_BASES}\
+         \x20 if (!(coord_raw > 0.0 && coord_raw < max_c)) {{ D_OFF[off_idx] = st_off(0.0); return; }}\n\
+         \x20 var acc = 0.0;\n\
          \x20 for (var c = 0u; c < c_e; c++) {{\n\
          \x20   let fc = f_base + c * hw;\n\
-         \x20   let g = ld_grad(GRAD_OUT[o_base + c * hw]);\n\
-         {feat_body}{off_body}\
+         \x20   acc = fma(ld_grad(GRAD_OUT[o_base + c * hw]), ld_feat(FEAT[fc + p1]) - ld_feat(FEAT[fc + p0]), acc);\n\
          \x20 }}\n\
-         {off_store}\
+         \x20 D_OFF[off_idx] = st_off(acc * sign * off_scale);\n\
          }}\n"
     )
 }
 
-fn check_edge_dims(
+pub(super) fn check_edge_dims(
     [b, c_e, h, w]: [usize; 4],
     c_off: usize,
     offset_scale: f32,
@@ -241,16 +189,15 @@ pub fn fdr_edge_sample_fwd(
     ctx.dispatch(&k, &[feat, offsets, out], &p, ctx.grid_1d(pixels4 as u64, 256)?)
 }
 
-/// Single-dispatch fused backward for `fdr_edge_sample`: computes `d_feat_f32` (`[B, C_e, H, W]` in `F32`,
-/// cleared to zero before CAS scatter-add) and/or `d_off` (`[B, C_off, H, W]` in `off_dtype`, zeroing
-/// channels `4..8` when `C_off == 8`).
+/// Backward for `fdr_edge_sample`: `d_off` (`[B, C_off, H, W]` in `off_dtype`, zeroing channels `4..8` when
+/// `C_off == 8`) and `d_feat` (`[B, C_e, H, W]` in `feat_dtype`), one dispatch each.
 #[allow(clippy::too_many_arguments)]
 pub fn fdr_edge_sample_bwd(
     ctx: &GpuContext,
     feat: &wgpu::Buffer,
     offsets: &wgpu::Buffer,
     grad_out: &wgpu::Buffer,
-    d_feat_f32: Option<&wgpu::Buffer>,
+    d_feat: Option<&wgpu::Buffer>,
     d_off: Option<&wgpu::Buffer>,
     [b, c_e, h, w]: [usize; 4],
     c_off: usize,
@@ -258,21 +205,21 @@ pub fn fdr_edge_sample_bwd(
     [feat_dtype, off_dtype, grad_dtype]: [DType; 3],
 ) -> Result<()> {
     const OP: &str = "fdr_edge_sample_bwd";
-    let (need_feat, need_off) = (d_feat_f32.is_some(), d_off.is_some());
-    check_storage_slots(ctx, 5, OP)?;
+    check_storage_slots(ctx, 4, OP)?;
     check_dtypes(ctx, &[feat_dtype, off_dtype, grad_dtype], OP)?;
     let (_, pixels4, feat_elems, off_elems, out_elems) =
         check_edge_dims([b, c_e, h, w], c_off, offset_scale, OP)?;
     check_aligned_storage_fit(ctx, feat, feat_elems, feat_dtype, "fdr_edge_sample_bwd feat")?;
     check_aligned_storage_fit(ctx, offsets, off_elems, off_dtype, "fdr_edge_sample_bwd offsets")?;
     check_aligned_storage_fit(ctx, grad_out, out_elems, grad_dtype, "fdr_edge_sample_bwd grad_out")?;
-    if let Some(df) = d_feat_f32 {
-        check_aligned_storage_fit(ctx, df, feat_elems, DType::F32, "fdr_edge_sample_bwd d_feat")?;
+    if let Some(df) = d_feat {
+        check_aligned_storage_fit(ctx, df, feat_elems, feat_dtype, "fdr_edge_sample_bwd d_feat")?;
     }
     if let Some(do_buf) = d_off {
         check_aligned_storage_fit(ctx, do_buf, off_elems, off_dtype, "fdr_edge_sample_bwd d_off")?;
     }
-    if (!need_feat && !need_off) || pixels4 == 0 {
+    super::check_no_rw_alias(&[Some(feat), Some(offsets), Some(grad_out)], &[d_feat, d_off], OP)?;
+    if pixels4 == 0 {
         return Ok(());
     }
     if c_e == 0 {
@@ -285,26 +232,34 @@ pub fn fdr_edge_sample_bwd(
     }
     check_u32_len(pixels4.max(feat_elems).max(off_elems).max(out_elems), OP)?;
 
-    if let Some(df) = d_feat_f32 {
-        ctx.clear(df, DType::F32.bytes(feat_elems));
+    if let Some(do_buf) = d_off {
+        let spec = spec_f16_flags(
+            Spec::new(),
+            &[
+                ("FEAT_F16", feat_dtype == DType::F16),
+                ("OFF_F16", off_dtype == DType::F16),
+                ("GRAD_F16", grad_dtype == DType::F16),
+            ],
+        );
+        let k = ctx.kernel(&FDR_EDGE_SAMPLE_BWD, spec)?;
+        let p = push_uz(Params::new(), &[pixels4, c_e, h, w, c_off])?.f(offset_scale);
+        ctx.dispatch(&k, &[feat, offsets, grad_out, do_buf], &p, ctx.grid_1d(pixels4 as u64, 256)?)?;
     }
-    let spec = spec_f16_flags(
-        Spec::new().bool("NEED_FEAT", need_feat).bool("NEED_OFF", need_off),
-        &[
-            ("FEAT_F16", feat_dtype == DType::F16),
-            ("OFF_F16", off_dtype == DType::F16),
-            ("GRAD_F16", grad_dtype == DType::F16),
-        ],
-    );
-    let k = ctx.kernel(&FDR_EDGE_SAMPLE_BWD, spec)?;
-    let p = push_uz(Params::new(), &[pixels4, c_e, h, w, c_off])?.f(offset_scale);
-    let d = ctx.dummy();
-    ctx.dispatch(
-        &k,
-        &[feat, offsets, grad_out, d_feat_f32.unwrap_or(d), d_off.unwrap_or(d)],
-        &p,
-        ctx.grid_1d(pixels4 as u64, 256)?,
-    )
+    if let Some(df) = d_feat {
+        fdr_edge_feat_bwd(
+            ctx,
+            offsets,
+            grad_out,
+            (0, 4 * c_e),
+            df,
+            [b, c_e, h, w],
+            c_off,
+            offset_scale,
+            EdgeReach::Any,
+            [feat_dtype, off_dtype, grad_dtype],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,18 +279,13 @@ mod tests {
             assert_eq!(wgsl.contains("enable f16"), ff || of);
             assert_no_const_nonfinite(&wgsl, "fdr_edge_sample_fwd");
         }
-        for (nf, no) in [(true, false), (false, true), (true, true)] {
-            for (ff, of, gf) in [(false, false, false), (true, false, true), (true, true, true)] {
-                let s = spec_f16_flags(
-                    Spec::new().bool("NEED_FEAT", nf).bool("NEED_OFF", no),
-                    &[("FEAT_F16", ff), ("OFF_F16", of), ("GRAD_F16", gf)],
-                );
-                let wgsl = portable_wgsl(&FDR_EDGE_SAMPLE_BWD, s);
-                assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
-                assert_eq!(wgsl.contains("enable f16"), ff || of || gf);
-                assert_eq!(wgsl.contains("atomicCompareExchangeWeak"), nf);
-                assert_no_const_nonfinite(&wgsl, "fdr_edge_sample_bwd");
-            }
+        for (ff, of, gf) in [(false, false, false), (true, false, true), (true, true, true)] {
+            let s = spec_f16_flags(Spec::new(), &[("FEAT_F16", ff), ("OFF_F16", of), ("GRAD_F16", gf)]);
+            let wgsl = portable_wgsl(&FDR_EDGE_SAMPLE_BWD, s);
+            assert!(!wgsl.contains("workgroupBarrier"), "unexpected barrier:\n{wgsl}");
+            assert_eq!(wgsl.contains("enable f16"), ff || of || gf);
+            assert!(!wgsl.contains("atomic"), "unexpected atomics:\n{wgsl}");
+            assert_no_const_nonfinite(&wgsl, "fdr_edge_sample_bwd");
         }
     }
 
@@ -400,7 +350,7 @@ mod tests {
     #[test]
     fn fdr_edge_sample_raw_kernels_match_cpu_f32_and_f16() {
         let Some(ctx) = ctx() else { return };
-        if ctx.caps().max_storage_buffers < 5 {
+        if ctx.caps().max_storage_buffers < 4 {
             return;
         }
         let mut rng = Rng::seed(4401);
@@ -459,6 +409,7 @@ mod tests {
                 );
                 let out16 = ctx.alloc(DType::F16.bytes(want_out.len())).unwrap();
                 let do16 = ctx.alloc(DType::F16.bytes(off.len())).unwrap();
+                let df16 = ctx.alloc(DType::F16.bytes(feat.len())).unwrap();
                 fdr_edge_sample_fwd(
                     &ctx,
                     fb16.raw(),
@@ -476,7 +427,7 @@ mod tests {
                     fb16.raw(),
                     ob16.raw(),
                     gb16.raw(),
-                    Some(df_b.raw()),
+                    Some(df16.raw()),
                     Some(do16.raw()),
                     [b, c_e, h, w],
                     c_off,
@@ -490,7 +441,12 @@ mod tests {
                     ..=2e-3,
                     "edge f16 fwd",
                 );
-                assert_close_slice(&read_pod(&ctx, df_b.raw(), feat.len()), &w16_df, ..=2e-4, "edge f16 df");
+                assert_close_slice(
+                    &read_dtype(&ctx, df16.raw(), feat.len(), DType::F16),
+                    &w16_df,
+                    ..=5e-3,
+                    "edge f16 df",
+                );
                 assert_close_slice(
                     &read_dtype(&ctx, do16.raw(), off.len(), DType::F16),
                     &w16_do,

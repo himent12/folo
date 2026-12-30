@@ -747,7 +747,7 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     assert!(matches!(try_fdr_edge_sample(&fl, &o_cpu, 1.0), Err(CoreError::DeviceMismatch { .. })));
     assert!(matches!(try_fdr_edge_sample(&f_cpu, &ol, 1.0), Err(CoreError::DeviceMismatch { .. })));
 
-    // NaN offset propagation, GRAD_OUT = NaN propagation (CAS loop safety), and zero-dim (c_e = 0) clear.
+    // NaN offset propagation, GRAD_OUT = NaN propagation, and zero-dim (c_e = 0) clear.
     let mut o_nan = vec![0.3f32; 4 * 2 * 2];
     o_nan[1] = f32::NAN;
     let on_g = leaf_vec(o_nan, [1, 4, 2, 2], dev, DType::F32);
@@ -805,12 +805,9 @@ fn fdr_edge_sample_diff_parity_edges_plans_and_nof16() {
     let yd = assert_ops(&ctx, &["fdr_edge_sample_fwd"], "edge fwd", || {
         try_fdr_edge_sample(&fd, &od, 15.0).unwrap().unwrap()
     });
-    let expected_bwd = if dt == DType::F16 {
-        &["clear", "fdr_edge_sample_bwd", "cast_f16_vec4"][..]
-    } else {
-        &["clear", "fdr_edge_sample_bwd"][..]
-    };
-    assert_ops(&ctx, expected_bwd, "edge bwd", || yd.backward_with(&ud).unwrap());
+    assert_ops(&ctx, &["fdr_edge_sample_bwd", "fdr_edge_feat_bwd"], "edge bwd", || {
+        yd.backward_with(&ud).unwrap()
+    });
 
     let (fd_ng, od_ng) = (fd.detach(), od.detach());
     let y_ng = with_no_grad(|| try_fdr_edge_sample(&fd_ng, &od_ng, 15.0).unwrap().unwrap());

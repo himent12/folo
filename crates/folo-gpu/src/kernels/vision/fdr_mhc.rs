@@ -1,8 +1,11 @@
-//! WebGPU-portable single-dispatch inference kernels for FOLO v2 `FullPadGate × BirkhoffNeckMix`
+//! WebGPU-portable single-dispatch kernels for FOLO v2 `FullPadGate × BirkhoffNeckMix`
 //! and `LoopedFdrHead`:
 //! - `channel_scale_f32_gate`: fused per-`(batch, channel)` `F32` gate scaling over NCHW `F32`/`F16`
 //!   tensors (eliminates `F16 ↔ F32` cast round-trips; 3 storage buffers, zero subgroups, with
-//!   packed-`u32` `F16` fallback when `!shader_f16`).
+//!   packed-`u32` `F16` fallback when `!shader_f16`). It also computes the gradient of `X` alone.
+//! - `channel_scale_f32_gate_bwd`: gradients of `X` and of the gate in one pass, one workgroup per
+//!   `(batch, channel)` plane, so each gate gradient is a fixed-order sum without atomics or partials
+//!   (5 storage buffers, optional subgroups).
 //! - `fdr_summary`: single-pass `[B, 4·reg_max, H, W] -> [B, 8, H, W]` normalized expected distance
 //!   and Shannon entropy summary using `H(P) = ln(Z) - (Σ e·u) / Z` (2 storage buffers, zero
 //!   subgroups, `F32`/`F16`/packed-`F16` inputs, `F32`/native-`F16` output).
@@ -16,8 +19,9 @@ use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::detect::{MAX_REG_MAX, common_prelude};
 use crate::kernels::strided::{FN_F16_DECODE, FN_F16_ENCODE};
 use crate::kernels::{
-    WGSL_MAIN_1D, WGSL_MAIN_64, check_buf, check_storage_slots, emit_binds, prod, push_uz, scalar_io,
-    spec_f16_flags, vec_prelude_for, wgsl_1d, wgsl_packed_f16_load, wgsl_packed_f16_word_main,
+    WGSL_MAIN_1D, WGSL_MAIN_64, check_buf, check_dtypes, check_storage_slots, emit_binds, prod, push_uz,
+    scalar_io, spec_f16_flags, use_subgroups, vec_prelude_for, wg256_entry, wg256_reduce_sums, wgsl_1d,
+    wgsl_packed_f16_load, wgsl_packed_f16_word_main, wgsl_sh_decls,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -26,6 +30,10 @@ use Access::{Read as R, ReadWrite as RW};
 /// Kernel definition for `channel_scale_f32_gate`.
 pub(super) static CHANNEL_SCALE_F32_GATE: KernelDef =
     KernelDef::generated("channel_scale_f32_gate", &[R, R, RW], gen_channel_scale_f32_gate);
+
+/// Kernel definition for `channel_scale_f32_gate_bwd`.
+pub(super) static CHANNEL_SCALE_F32_GATE_BWD: KernelDef =
+    KernelDef::generated("channel_scale_f32_gate_bwd", &[R, R, R, RW, RW], gen_channel_scale_f32_gate_bwd);
 
 /// Kernel definition for `fdr_summary`.
 pub(super) static FDR_SUMMARY: KernelDef = KernelDef::generated("fdr_summary", &[R, RW], gen_fdr_summary);
@@ -151,6 +159,30 @@ fn gen_channel_scale_f32_gate(spec: &Spec) -> String {
             "pu(0u)",
             "  Y[i] = OUT(V4(X[i]) * GATE[i / pu(1u)]);\n",
         ),
+    )
+}
+
+fn gen_channel_scale_f32_gate_bwd(spec: &Spec) -> String {
+    let sg = spec.is_subgroups();
+    let store_dx = if spec.get_bool("NEED_DX") { "DX[i] = OUT(d * g); " } else { "" };
+    let reduce =
+        wg256_reduce_sums(sg, &[("acc", "sh")], Some("valid"), |v| format!("        DG[bc] = {};\n", v[0]));
+    format!(
+        "{}{}{}\
+         fn scale_bwd_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
+           let bc = wid.y * nwg.x + wid.x; let valid = bc < pu(0u); let plane = pu(1u); var acc = 0.0;\n\
+           if (valid) {{\n\
+             let g = GATE[bc]; let base = bc * plane;\n\
+             for (var t = lid; t < plane; t += 256u) {{\n\
+               let i = base + t; let d = V4(DY[i]); {store_dx}let p = d * V4(X[i]);\n\
+               acc += select(p.x, (p.x + p.y) + (p.z + p.w), VEC);\n\
+             }}\n\
+           }}\n\
+         {reduce}}}{}",
+        vec_prelude_for(spec),
+        emit_binds(&[("X", "E"), ("GATE", "f32"), ("DY", "E")], &[("DX", "E"), ("DG", "f32")]),
+        wgsl_sh_decls(&["sh"], "f32", if sg { 8 } else { 256 }),
+        wg256_entry("scale_bwd_run", sg),
     )
 }
 
@@ -342,6 +374,44 @@ pub fn channel_scale_f32_gate(
     ctx.dispatch(&k, &[x, gate, y], &p, ctx.grid_1d(threads as u64, 256)?)
 }
 
+/// Gradients of [`channel_scale_f32_gate`]: `DX = cast(DY · gate)` in `dtype` when `dx` is given, and
+/// `DG[b, c] = Σ_p DY · X` in `F32`.
+pub fn channel_scale_f32_gate_bwd(
+    ctx: &GpuContext,
+    [x, gate, dy]: [&wgpu::Buffer; 3],
+    dx: Option<&wgpu::Buffer>,
+    dg: &wgpu::Buffer,
+    [b, c, h, w]: [usize; 4],
+    dtype: DType,
+) -> Result<()> {
+    const OP: &str = "channel_scale_f32_gate_bwd";
+    check_storage_slots(ctx, 5, OP)?;
+    check_dtypes(ctx, &[dtype], OP)?;
+    let (hw, bc) = (prod(&[h, w])?, prod(&[b, c])?);
+    let total = prod(&[bc, hw])?;
+    for buf in [Some(x), Some(dy), dx].into_iter().flatten() {
+        check_storage_buf_fit(ctx, buf, total, dtype, false, OP)?;
+    }
+    for buf in [gate, dg] {
+        check_storage_buf_fit(ctx, buf, bc, DType::F32, false, OP)?;
+    }
+    super::check_no_rw_alias(&[Some(x), Some(gate), Some(dy)], &[dx, Some(dg)], OP)?;
+    if bc == 0 {
+        return Ok(());
+    }
+    check_u32_len(total.max(bc), OP)?;
+    let vec4 = hw.is_multiple_of(4);
+    let spec = Spec::new()
+        .bool("VEC4", vec4)
+        .bool("NEED_DX", dx.is_some())
+        .f16(dtype == DType::F16)
+        .subgroups(use_subgroups(ctx));
+    let k = ctx.kernel(&CHANNEL_SCALE_F32_GATE_BWD, spec)?;
+    let p = push_uz(Params::new(), &[bc, if vec4 { hw / 4 } else { hw }])?;
+    let grid = ctx.grid_1d(bc as u64 * 256, 256)?;
+    ctx.dispatch(&k, &[x, gate, dy, dx.unwrap_or(ctx.dummy()), dg], &p, grid)
+}
+
 /// Single-dispatch `[B, 4·reg_max, H, W] -> [B, 8, H, W]` scale-invariant FDR localization summary.
 #[allow(clippy::too_many_arguments)]
 pub fn fdr_summary(
@@ -445,7 +515,7 @@ pub fn conv1x1_sites_add(
 mod tests {
     use super::*;
     use crate::pipeline::portable_wgsl;
-    use crate::tests::{ctx, f16_round, read_dtype, read_pod, upload_dtype, upload_pod};
+    use crate::tests::{ctx, f16_round, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod};
     use folo_core::rng::Rng;
 
     #[test]
@@ -528,6 +598,61 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn channel_scale_backward_matches_cpu_and_rejects_bad_buffers() {
+        use crate::kernels::assert_close_slice;
+        let Some(ctx) = ctx() else { return };
+        let mut rng = Rng::seed(2928);
+        let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+        // Planes below, at and above one pass of the workgroup, vector and scalar, plus a folded grid.
+        for dims @ [b, c, h, w] in
+            [[2, 3, 40, 40], [1, 5, 3, 5], [3, 2, 1, 1], [2, 4, 16, 64], [1, 70_000, 1, 2]]
+        {
+            let (hw, n) = (h * w, b * c * h * w);
+            let mut vals = |n: usize, a: f32| (0..n).map(|_| rng.uniform(-a, a)).collect::<Vec<f32>>();
+            let (x, dy, g) = (vals(n, 2.0), vals(n, 1.0), vals(b * c, 1.9));
+            for &dt in dtypes {
+                let round = |v: &[f32]| if dt == DType::F16 { f16_round(v) } else { v.to_vec() };
+                let (xr, dyr) = (round(&x), round(&dy));
+                let want_dx: Vec<f32> = dyr.iter().enumerate().map(|(i, &d)| d * g[i / hw]).collect();
+                let want_dg: Vec<f32> = (0..b * c)
+                    .map(|i| {
+                        (i * hw..(i + 1) * hw).map(|p| f64::from(xr[p]) * f64::from(dyr[p])).sum::<f64>()
+                    })
+                    .map(|v| v as f32)
+                    .collect();
+                let (xb, dyb, gb) =
+                    (upload_dtype(&ctx, &x, dt), upload_dtype(&ctx, &dy, dt), upload_pod(&ctx, &g));
+                let (dxb, dgb) = (ctx.alloc(dt.bytes(n)).unwrap(), ctx.alloc(4 * g.len() as u64).unwrap());
+                let reads = [xb.raw(), gb.raw(), dyb.raw()];
+                for (portable, need_dx) in [(false, true), (true, true), (true, false)] {
+                    let _g = sg_guard(portable);
+                    let dx = need_dx.then_some(dxb.raw());
+                    channel_scale_f32_gate_bwd(&ctx, reads, dx, dgb.raw(), dims, dt).unwrap();
+                    let tag = format!("{dims:?} {dt:?} portable={portable} dx={need_dx}");
+                    assert_close_slice(
+                        &read_pod(&ctx, dgb.raw(), g.len()),
+                        &want_dg,
+                        ..=3e-4,
+                        &format!("dg {tag}"),
+                    );
+                    let tol = if dt == DType::F16 { 1e-3 } else { 1e-6 };
+                    assert_close_slice(
+                        &read_dtype(&ctx, dxb.raw(), n, dt),
+                        &want_dx,
+                        ..=tol,
+                        &format!("dx {tag}"),
+                    );
+                }
+                let bwd = |dx, dg, dims| channel_scale_f32_gate_bwd(&ctx, reads, dx, dg, dims, dt);
+                assert!(bwd(Some(xb.raw()), dgb.raw(), dims).is_err(), "aliased dx");
+                assert!(bwd(Some(dxb.raw()), gb.raw(), dims).is_err(), "aliased gate");
+                assert!(bwd(Some(dxb.raw()), dgb.raw(), [b, c, h + 64, w + 64]).is_err(), "short input");
+                assert!(bwd(Some(dxb.raw()), dgb.raw(), [0, c, h, w]).is_ok());
+            }
+        }
     }
 
     #[test]

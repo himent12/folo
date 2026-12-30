@@ -56,7 +56,7 @@ pub(crate) fn film_bwd_tiles(m_units: usize) -> usize {
     m_units.div_ceil(FILM_BWD_CHUNK_TARGET).clamp(1, FILM_BWD_MAX_TILES)
 }
 
-const TANH_SAFE_HELPER: &str = "\
+pub(super) const TANH_SAFE_HELPER: &str = "\
 fn tanh_safe(x: f32) -> f32 { if ((bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u) { return x; } if (abs(x) >= 20.0) { return select(-1.0, 1.0, x >= 0.0); } return tanh(clamp(x, -20.0, 20.0)); }\n";
 
 fn film_vec_lits(vec4: bool) -> (&'static str, &'static str, &'static str) {
@@ -107,6 +107,20 @@ fn film_1d_main(vec4: bool, tail: &str) -> String {
 // 1. Differentiable fdr_summary backward
 // ---------------------------------------------------------------------------
 
+/// WGSL computing `grad = ∂(dist·gd + ent·ge)/∂logit[k]` inside the per-bin loop of a summary backward.
+pub(super) fn summary_grad_expr(cache_v: bool, cache_ev: bool) -> String {
+    if cache_ev {
+        return "      let e = ev[k]; var grad = 0.0;\n\
+         \x20     if (e > 0.0) { grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - v[k])); }\n"
+            .to_string();
+    }
+    let u_expr = if cache_v { "v[k]" } else { "load_box(base + k * hw) - m" };
+    format!(
+        "      let u = {u_expr}; var grad = 0.0;\n\
+         \x20     if (u > -103.0) {{ let e = fexp(u); if (e > 0.0) {{ grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - u)); }} }}\n"
+    )
+}
+
 fn gen_fdr_summary_bwd(spec: &Spec) -> String {
     let in_f16 = spec.is_f16() && spec.get_bool("IN_F16");
     let grad_f16 = spec.is_f16() && spec.get_bool("GRAD_F16");
@@ -114,17 +128,7 @@ fn gen_fdr_summary_bwd(spec: &Spec) -> String {
     let cache_v = r_cap >= 2;
     let cache_ev = (2..=16).contains(&r_cap);
 
-    let pass3 = if cache_ev {
-        "      let e = ev[k]; var grad = 0.0;\n\
-         \x20     if (e > 0.0) { grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - v[k])); }\n"
-            .to_string()
-    } else {
-        let u_expr = if cache_v { "v[k]" } else { "load_box(base + k * hw) - m" };
-        format!(
-            "      let u = {u_expr}; var grad = 0.0;\n\
-             \x20     if (u > -103.0) {{ let e = fexp(u); if (e > 0.0) {{ grad = (e * inv_z) * (gd * (f32(k) * inv_rm1 - dist_norm) + ge_s * (mean_u - u)); }} }}\n"
-        )
-    };
+    let pass3 = summary_grad_expr(cache_v, cache_ev);
     let on_nan =
         "      let qn = st_dx(qnan_f()); for (var k = 0u; k < rm; k++) { D_BOX[base + k * hw] = qn; }\n";
     let pre_max = format!(

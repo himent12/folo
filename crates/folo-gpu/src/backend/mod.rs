@@ -11,6 +11,7 @@ mod encode;
 mod extra;
 mod fdr_edge;
 mod fdr_mhc;
+mod fdr_refine;
 mod flash_attn;
 mod norm;
 mod norm_residual;
@@ -49,6 +50,10 @@ pub(crate) use self::encode::conv_input;
 pub use self::fdr_edge::try_fdr_edge_sample;
 pub use self::fdr_mhc::{
     try_channel_scale_f32_gate, try_conv1x1_sites_add, try_fdr_film_silu, try_fdr_summary,
+};
+pub use self::fdr_refine::{
+    fdr_dwfilm, fdr_dwfilm_backward, fdr_dwfilm_table, fdr_edge_feat_backward, fdr_edge_summary,
+    fdr_edge_summary_backward, fdr_refine_supported,
 };
 pub use self::flash_attn::{
     try_flash_attn_key_mask, try_vit_qkv_bias_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask,
