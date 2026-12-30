@@ -175,18 +175,26 @@ impl ViewOutput<'_> {
     }
 }
 
-fn unmap_detections(dets: Vec<Vec<Detection>>, letterboxes: &[Letterbox]) -> Vec<Vec<Detection>> {
-    dets.into_par_iter()
-        .zip(letterboxes.par_iter())
-        .map(|(d, lb)| {
-            d.into_iter()
-                .map(|d| {
-                    let [x1, y1, x2, y2] = lb.unmap_xyxy([d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2]);
-                    Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..d }
-                })
-                .collect()
-        })
-        .collect()
+/// Map the boxes back to image pixels in place. A few hundred boxes per image take about a microsecond, less than
+/// handing them to the pool.
+fn unmap_detections(mut dets: Vec<Vec<Detection>>, letterboxes: &[Letterbox]) -> Vec<Vec<Detection>> {
+    dets.truncate(letterboxes.len());
+    for (dets, lb) in dets.iter_mut().zip(letterboxes) {
+        for d in dets {
+            d.bbox = Xyxy::from_array(lb.unmap_xyxy(d.bbox.to_array()));
+        }
+    }
+    dets
+}
+
+/// Post-process every image of a batch on the pool, or a single one right here: the predicting thread usually is
+/// not a pool worker, and waking one costs more than a typical image's NMS.
+fn map_images<T: Send>(images: Vec<T>, f: impl Fn(T) -> Vec<Detection> + Sync + Send) -> Vec<Vec<Detection>> {
+    if images.len() < 2 {
+        images.into_iter().map(f).collect()
+    } else {
+        images.into_par_iter().map(f).collect()
+    }
 }
 
 fn host_fallback_tensor(
@@ -724,7 +732,7 @@ impl Predictor {
                 let cands = $m.predict_candidates(&batch.input, &nms)?;
                 let inf = ms(t1);
                 let t2 = Instant::now();
-                let dets = cands.into_par_iter().map(|c| $m.finish_candidates(&c, &nms)).collect();
+                let dets = map_images(cands, |c| $m.finish_candidates(&c, &nms));
                 (finish(dets), inf, ms(t2))
             }};
         }
@@ -776,7 +784,7 @@ impl Predictor {
                     let cands = $m.predict_candidates_rgb0_u8_with_plan(&plan, &rgb0, b, h, w, &nms)?;
                     let inf = ms(t1);
                     let t2 = Instant::now();
-                    let dets = cands.into_par_iter().map(|c| $m.finish_candidates(&c, &nms)).collect();
+                    let dets = map_images(cands, |c| $m.finish_candidates(&c, &nms));
                     (dets, inf, ms(t2))
                 } else {
                     let t1 = Instant::now();
@@ -859,7 +867,7 @@ impl Predictor {
     ) -> Vec<Vec<Detection>> {
         // Decoded boxes and scores have no DFL entropy or stride inputs for the rank readout.
         let (nms, mode) = (self.base_nms(None), self.model.head_mode());
-        let dets = decoded.into_par_iter().map(|(b, sc)| postprocess(&b, &sc, nc, &nms, mode)).collect();
+        let dets = map_images(decoded, |(b, sc)| postprocess(&b, &sc, nc, &nms, mode));
         self.finish_detections(batch, dets)
     }
 

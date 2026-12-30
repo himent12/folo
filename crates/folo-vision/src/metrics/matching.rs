@@ -169,11 +169,12 @@ pub(super) fn eval_one_image(
     let (mut pi, mut gi) = (0, 0);
     while pi < s.pred_order.len() {
         let class = (s.pred_order[pi].0 >> 32) as u32;
-        let p_end = pi + s.pred_order[pi..].partition_point(|&(k, _)| (k >> 32) as u32 == class);
+        // A class has a few detections of an image, so scanning them beats a binary search over the rest.
+        let p_end = pi + s.pred_order[pi..].iter().take_while(|&&(k, _)| (k >> 32) as u32 == class).count();
         while gi < s.gt_order.len() && ((s.gt_order[gi].0 >> 1) as u32) < class {
             gi += 1;
         }
-        let g_end = gi + s.gt_order[gi..].partition_point(|&(k, _)| (k >> 1) as u32 == class);
+        let g_end = gi + s.gt_order[gi..].iter().take_while(|&&(k, _)| (k >> 1) as u32 == class).count();
         let g_reg =
             if coco { gi + s.gt_order[gi..g_end].partition_point(|&(k, _)| (k & 1) == 0) } else { g_end };
         let n_p = cfg.max_dets_per_class.map_or(p_end - pi, |m| (p_end - pi).min(m));

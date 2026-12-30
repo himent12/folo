@@ -11,6 +11,7 @@ use rayon::prelude::*;
 mod config;
 mod kernel;
 mod matrix;
+mod radix;
 mod soft;
 mod topk;
 pub use config::{CALIBRATED_PRE_CONF, DEFAULT_SOFT_NMS_SIGMA, Detection, NmsConfig, NmsKind};
@@ -19,6 +20,7 @@ pub use kernel::{
     nms_sorted_with_owner,
 };
 pub use matrix::matrix_nms_sorted;
+pub(crate) use radix::sort_by_int_key;
 pub use soft::soft_nms_sorted;
 pub use topk::{topk_candidates, topk_detections};
 
@@ -97,7 +99,9 @@ fn class_local_diou_owners(
     own
 }
 
+/// Keep the `max` best-scoring items in their order, which ascends by anchor and class and so also ranks equal scores.
 fn cap_candidates<T>(items: &mut Vec<T>, max: usize, cand_of: impl Fn(&T) -> Cand) {
+    debug_assert!(items.is_sorted_by_key(|t| (cand_of(t).idx, cand_of(t).class)));
     if items.len() <= max {
         return;
     }
@@ -105,17 +109,16 @@ fn cap_candidates<T>(items: &mut Vec<T>, max: usize, cand_of: impl Fn(&T) -> Can
         items.clear();
         return;
     }
-    items.select_nth_unstable_by(max - 1, |a, b| {
-        let (ca, cb) = (cand_of(a), cand_of(b));
-        kernel::nan_last(cb.score)
-            .total_cmp(&kernel::nan_last(ca.score))
-            .then(ca.idx.cmp(&cb.idx))
-            .then(ca.class.cmp(&cb.class))
-    });
-    items.truncate(max);
-    items.sort_unstable_by_key(|t| {
-        let c = cand_of(t);
-        (c.idx, c.class)
+    let rank = |t: &T| kernel::score_rank(cand_of(t).score);
+    let mut ranks: Vec<u32> = items.iter().map(rank).collect();
+    let (better, &mut last, _) = ranks.select_nth_unstable(max - 1);
+    // Of the items that tie with the last one to keep, the first ones stay.
+    let mut ties = 1 + better.iter().filter(|&&r| r == last).count();
+    items.retain(|t| {
+        let r = rank(t);
+        let tie = r == last && ties > 0;
+        ties -= usize::from(tie);
+        r < last || tie
     });
 }
 
@@ -441,7 +444,13 @@ pub fn non_max_suppression_pairs_with_inputs(
     dfl: DflInputs<'_>,
     cfg: &NmsConfig,
 ) -> Vec<Detection> {
-    pairs.sort_unstable_by_key(|&(a, c, _)| (a, c));
+    if !pairs.is_sorted_by_key(|&(a, c, _)| (a, c)) {
+        // The GPU appends pairs in whatever order its workgroups reach them.
+        let (anchors, classes) = pairs.iter().fold((0, 0), |(aa, cc), &(a, c, _)| (aa | a, cc | c));
+        let [anchor_bits, class_bits] = [anchors, classes].map(|v| u32::BITS - v.leading_zeros());
+        let key = |&(a, c, _): &(u32, u32, f32)| (u64::from(a) << class_bits) | u64::from(c);
+        sort_by_int_key(&mut pairs, anchor_bits + class_bits, key);
+    }
     nms_sorted_pairs(pairs, bbox_of, dfl, cfg)
 }
 
@@ -462,6 +471,49 @@ pub(crate) fn nms_sorted_pairs(
     finish(cands, cfg, bbox_of, dfl)
 }
 
+/// Highest score, ignoring NaN, and negative infinity without any. Lane-wise maxima, because a plain float reduction
+/// does not vectorise.
+#[inline]
+fn highest(scores: &[f32]) -> f32 {
+    let max = |a: f32, b: f32| if b > a { b } else { a };
+    let (groups, tail) = scores.as_chunks::<8>();
+    let mut lanes = [f32::NEG_INFINITY; 8];
+    for group in groups {
+        for (lane, &s) in lanes.iter_mut().zip(group) {
+            *lane = max(*lane, s);
+        }
+    }
+    lanes.iter().chain(tail).fold(f32::NEG_INFINITY, |m, &s| max(m, s))
+}
+
+/// Position of the first score equal to `value`, or the length without one.
+#[inline]
+fn first_equal(scores: &[f32], value: f32) -> usize {
+    let (groups, _) = scores.as_chunks::<16>();
+    let skip = groups.iter().take_while(|g| !g.iter().fold(false, |hit, &s| hit | (s == value))).count() * 16;
+    skip + scores[skip..].iter().take_while(|&&s| s != value).count()
+}
+
+/// The first class with the highest score of a row. `None` when no score reaches `floor`, as in nearly every row of a
+/// dense output, or when the row starts with NaN, which no later score replaces.
+#[inline]
+fn best_class(row: &[f32], floor: f32) -> Option<(usize, f32)> {
+    let best = highest(row);
+    (best >= floor && !row[0].is_nan()).then(|| {
+        let c = first_equal(row, best);
+        (c, row[c])
+    })
+}
+
+/// Whether any score reaches `floor`. Nearly every row of a dense output holds no candidate, and this is all the
+/// extraction does for such a row. Each group is reduced without an early exit so that the loop vectorises.
+#[inline]
+fn any_reaches(scores: &[f32], floor: f32) -> bool {
+    let (groups, tail) = scores.as_chunks::<16>();
+    groups.iter().any(|g| g.iter().fold(false, |hit, &s| hit | (s >= floor)))
+        || tail.iter().any(|&s| s >= floor)
+}
+
 fn extract_candidates(
     data: &[f32],
     anchors: usize,
@@ -476,23 +528,29 @@ fn extract_candidates(
         .then(|| (0..num_classes).map(|c| cfg.candidate_conf_for_class(c as u32)).collect());
     let (scalar_conf, finite_only) = (cfg.candidate_conf_for_class(0), cfg.nms_kind.is_soft());
     let passes = |s: f32, c: usize| cfg.score_passes(s, class_thrs.as_ref().map_or(scalar_conf, |v| v[c]));
+    // No score below the lowest class threshold passes, with `>` or `>=`. A NaN threshold passes nothing.
+    let floor = class_thrs.as_ref().map_or(scalar_conf, |v| v.iter().copied().fold(f32::NAN, f32::min));
 
     let rows = |lo: usize, hi: usize, out: &mut Vec<Cand>| {
         for a in lo..hi {
             let row = &data[a * stride + offset..][..num_classes];
             if cfg.multi_label {
-                for (c, &s) in row.iter().enumerate() {
-                    if (!finite_only || s.is_finite()) && passes(s, c) && class_allowed(cfg, c as u32) {
-                        out.push(Cand { score: s, idx: a as u32, class: c as u32 });
+                for (g, group) in row.chunks(16).enumerate().filter(|(_, group)| any_reaches(group, floor)) {
+                    for (c, &s) in (g * 16..).zip(group) {
+                        if (!finite_only || s.is_finite()) && passes(s, c) && class_allowed(cfg, c as u32) {
+                            out.push(Cand { score: s, idx: a as u32, class: c as u32 });
+                        }
                     }
                 }
-            } else if let Some((best, bs)) =
-                row.iter().enumerate().filter(|&(_, &s)| !finite_only || s.is_finite()).fold(
-                    None,
-                    |b: Option<(usize, f32)>, (c, &s)| {
-                        if b.is_none_or(|(_, bs)| s > bs) { Some((c, s)) } else { b }
-                    },
-                )
+                continue;
+            }
+            let best = if finite_only {
+                let finite = row.iter().copied().enumerate().filter(|(_, s)| s.is_finite());
+                finite.reduce(|best, next| if next.1 > best.1 { next } else { best })
+            } else {
+                best_class(row, floor)
+            };
+            if let Some((best, bs)) = best
                 && passes(bs, best)
                 && class_allowed(cfg, best as u32)
             {

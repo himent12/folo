@@ -155,8 +155,7 @@ pub(super) fn batched_soft_dispatch(
     if agnostic {
         return run_one(boxes, scores, &|i| score_thr_for(classes[i]));
     }
-    let order: Vec<u32> = (0..n as u32).collect();
-    let (bucketed, ranges) = bucket_by_class(&order, classes);
+    let (bucketed, ranges) = bucket_by_class(n, |i| classes[i]);
     let run_bucket = |&(lo, hi): &(usize, usize)| -> Vec<(usize, f32)> {
         let ids = &bucketed[lo..hi];
         let thr = score_thr_for(classes[ids[0] as usize]);
