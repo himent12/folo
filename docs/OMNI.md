@@ -2346,11 +2346,12 @@ For CEM with objects, the median over all rounds fell from 185.16 to 87.28 ms, b
 Go by the change, which compares runs made next to each other.
 
 The control dispatches the same GPU work in both versions and still moved by −10% in F32. The cause is unknown. Treat
-changes of that size as inconclusive, along with beam search and the reward-and-policy case. A shorter F16 recheck of
-four rounds again favored exhaustive search (−49%), CEM (−39%) and MPPI (−24%), but the reward-only RL iteration read
-+7% and the control −19%. Plans, returns and trained
-actors were bit-identical in every round. On the CPU with four threads, exhaustive search took 2417 → 1198 ms (4/4 rounds).
-CEM with a policy took 2653 → 2549 ms (3/4), which is inconclusive.
+changes of that size as inconclusive, along with beam search and the reward-and-policy case. Two shorter F16 rechecks of
+four rounds again favored exhaustive search (−49% both times), CEM (−39% and −24%) and MPPI (−24% and −15%). The
+reward-only RL iteration read +7% and −12%, and the control −19% and −1%. F16 beam search won 12 of 33 rounds overall,
+with medians between 0% and +11%, so it may be slightly slower. Plans, returns and trained actors were bit-identical in
+every round. On the CPU with four threads, exhaustive search took 2417 → 1198 ms (4/4 rounds). CEM with a policy took
+2653 → 2549 ms (3/4), which is inconclusive.
 
 To repeat it, copy `benches/imagination.rs` and its `[[bench]]` entry to the older revision and build both with
 `cargo bench --profile fast --no-run -p folo-omni --bench imagination`. Run one case at a time with
