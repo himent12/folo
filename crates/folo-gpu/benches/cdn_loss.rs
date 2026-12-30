@@ -1,7 +1,8 @@
 //! Paired A/B warm timing, dispatch count, and tape/peak VRAM benchmark for Wave-3 PR #21:
 //! Fused Differentiable WGSL `SparseQueryRefiner` CDN Loss (`folo_gpu::{try_sparse_cdn_decode,
 //! try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss}`) and Single-Upload Packed `DnBatch` staging
-//! vs the unfused 11-upload + per-op autograd composite across `B=24, N_dn=100, nc=80, reg_max=16, L=2/3`.
+//! vs the unfused composite (10 host uploads + 1 GPU clear, per-op autograd) across
+//! `B=1/16/24, N_dn=40/100, nc=80, reg_max=16, L=2/3`.
 
 mod common;
 
@@ -206,32 +207,10 @@ impl CdnBench {
         }
     }
 
-    fn upload_staging_unfused(&self) {
-        let _ng = no_grad();
-        let n = self.b * self.n_dn;
-        let ch = 4 * self.reg_max;
-        let bb = Tensor::from_vec(self.h_box_base.clone(), [self.b, self.n_dn, ch])
-            .unwrap()
-            .to_device(self.dev)
-            .unwrap();
-        let _cb = Tensor::from_vec(self.h_cls_base.clone(), [self.b, self.n_dn, self.nc])
-            .unwrap()
-            .to_device(self.dev)
-            .unwrap();
-        let _mc = Tensor::from_vec(self.h_max_cls.clone(), [self.b, self.n_dn])
-            .unwrap()
-            .to_device(self.dev)
-            .unwrap();
-        let _ib = Tensor::zeros_with([self.b, self.n_dn], DType::F32, self.dev).unwrap();
-        let ax = Tensor::from_vec(self.h_ax.clone(), [n]).unwrap().to_device(self.dev).unwrap();
-        let ay = Tensor::from_vec(self.h_ay.clone(), [n]).unwrap().to_device(self.dev).unwrap();
-        let st = Tensor::from_vec(self.h_st.clone(), [n]).unwrap().to_device(self.dev).unwrap();
-        let _gt = Tensor::from_vec(self.h_gt.clone(), [n, 4]).unwrap().to_device(self.dev).unwrap();
-        let _oh = Tensor::from_vec(self.h_onehot.clone(), [n, self.nc]).unwrap().to_device(self.dev).unwrap();
-        let _pw = Tensor::from_vec(self.h_pos_w.clone(), [n]).unwrap().to_device(self.dev).unwrap();
-        let _am = Tensor::from_vec(self.h_active.clone(), [n, 1]).unwrap().to_device(self.dev).unwrap();
-        let dist = bb
-            .reshape([n, 4, self.reg_max])
+    /// Per-op DFL decode of `[N, 4 * reg_max]` logits, including the `dfl_margin` shrinkage.
+    fn decode_unfused(&self, logits: &Tensor, ax: &Tensor, ay: &Tensor, st: &Tensor) -> [Tensor; 4] {
+        let dist = logits
+            .reshape([ax.numel(), 4, self.reg_max])
             .unwrap()
             .softmax(2)
             .unwrap()
@@ -239,15 +218,51 @@ impl CdnBench {
             .unwrap()
             .sum(2, false)
             .unwrap();
-        let _x1 = ax.sub(&dist.narrow(1, 0, 1).unwrap().squeeze(1).unwrap().mul(&st).unwrap()).unwrap();
-        let _y1 = ay.sub(&dist.narrow(1, 1, 1).unwrap().squeeze(1).unwrap().mul(&st).unwrap()).unwrap();
-        let _x2 = ax.add(&dist.narrow(1, 2, 1).unwrap().squeeze(1).unwrap().mul(&st).unwrap()).unwrap();
-        let _y2 = ay.add(&dist.narrow(1, 3, 1).unwrap().squeeze(1).unwrap().mul(&st).unwrap()).unwrap();
+        let side = |i: usize| dist.narrow(1, i, 1).unwrap().squeeze(1).unwrap().mul(st).unwrap();
+        let (x1, y1) = (ax.sub(&side(0)).unwrap(), ay.sub(&side(1)).unwrap());
+        let (x2, y2) = (ax.add(&side(2)).unwrap(), ay.add(&side(3)).unwrap());
+        if self.box_cfg.dfl_margin == 0 {
+            return [x1, y1, x2, y2];
+        }
+        let shrink = |lo: &Tensor, hi: &Tensor| {
+            let w = hi.sub(lo).unwrap().relu().unwrap();
+            let half = w.sub_scalar(0.5).unwrap().mul_scalar(0.5).unwrap();
+            half.clamp(0.0, self.box_cfg.dfl_margin as f32).unwrap()
+        };
+        let (dx, dy) = (shrink(&x1, &x2), shrink(&y1, &y2));
+        [x1.add(&dx).unwrap(), y1.add(&dy).unwrap(), x2.sub(&dx).unwrap(), y2.sub(&dy).unwrap()]
     }
 
-    fn upload_staging_packed(&self) {
+    /// Staging before packing: 10 host uploads, 1 GPU clear (`iou_base`), and the per-op decode. Returns
+    /// every staged tensor followed by the decoded `x1, y1, x2, y2`.
+    fn upload_staging_unfused(&self) -> Vec<Tensor> {
         let _ng = no_grad();
-        let n = self.b * self.n_dn;
+        let (b, q, n) = (self.b, self.n_dn, self.b * self.n_dn);
+        let ch = 4 * self.reg_max;
+        let up =
+            |v: &[f32], dims: &[usize]| Tensor::from_slice(v, dims).unwrap().to_device(self.dev).unwrap();
+        let mut out = vec![
+            up(&self.h_box_base, &[b, q, ch]),
+            up(&self.h_cls_base, &[b, q, self.nc]),
+            up(&self.h_max_cls, &[b, q]),
+            Tensor::zeros_with([b, q], DType::F32, self.dev).unwrap(),
+            up(&self.h_ax, &[n]),
+            up(&self.h_ay, &[n]),
+            up(&self.h_st, &[n]),
+            up(&self.h_pos_w, &[n]),
+            up(&self.h_gt, &[n, 4]),
+            up(&self.h_onehot, &[n, self.nc]),
+            up(&self.h_active, &[n, 1]),
+        ];
+        out.extend(self.decode_unfused(&out[0], &out[4], &out[5], &out[6]));
+        out
+    }
+
+    /// Packed staging: 1 host upload, zero-copy views, and the fused decode. Same outputs, in order, as
+    /// [`Self::upload_staging_unfused`].
+    fn upload_staging_packed(&self) -> Vec<Tensor> {
+        let _ng = no_grad();
+        let (b, q, n) = (self.b, self.n_dn, self.b * self.n_dn);
         let ch = 4 * self.reg_max;
         let align4 = |x: usize| (x + 3) & !3;
         let off_box = 0;
@@ -271,69 +286,34 @@ impl CdnBench {
         packed[off_oh..off_oh + n * self.nc].copy_from_slice(&self.h_onehot);
         packed[off_am..off_am + n].copy_from_slice(&self.h_active);
         let p = Tensor::from_vec(packed, [total]).unwrap().to_device(self.dev).unwrap();
-        let bb = p.narrow(0, off_box, n * ch).unwrap().reshape([self.b, self.n_dn, ch]).unwrap();
-        let anc = p.narrow(0, off_anc, 4 * n).unwrap().reshape([4, n]).unwrap();
-        let _pd = try_sparse_cdn_decode(&bb, &anc, self.reg_max, self.box_cfg.dfl_margin).unwrap().unwrap();
+        let view = |off: usize, dims: &[usize]| {
+            p.narrow(0, off, dims.iter().product()).unwrap().reshape(dims).unwrap()
+        };
+        let mut out = vec![
+            view(off_box, &[b, q, ch]),
+            view(off_cls, &[b, q, self.nc]),
+            view(off_mc, &[b, q]),
+            view(off_ib, &[b, q]),
+            view(off_anc, &[n]),
+            view(off_anc + n, &[n]),
+            view(off_anc + 2 * n, &[n]),
+            view(off_anc + 3 * n, &[n]),
+            view(off_gt, &[n, 4]),
+            view(off_oh, &[n, self.nc]),
+            view(off_am, &[n, 1]),
+        ];
+        let anc = view(off_anc, &[4, n]);
+        let pd =
+            try_sparse_cdn_decode(&out[0], &anc, self.reg_max, self.box_cfg.dfl_margin).unwrap().unwrap();
+        out.extend((0..4).map(|i| pd.narrow(1, i, 1).unwrap().squeeze(1).unwrap()));
+        out
     }
 
     fn layer_unfused(&self, l: usize) -> Tensor {
         let n = self.b * self.n_dn;
         let ch = 4 * self.reg_max;
         let box_logits = self.box_base.add(&self.d_box[l]).unwrap().reshape([n, ch]).unwrap();
-        let dist = box_logits
-            .reshape([n, 4, self.reg_max])
-            .unwrap()
-            .softmax(2)
-            .unwrap()
-            .mul(&self.bins_1d)
-            .unwrap()
-            .sum(2, false)
-            .unwrap();
-        let mut x1 = self
-            .dn_ax
-            .sub(&dist.narrow(1, 0, 1).unwrap().squeeze(1).unwrap().mul(&self.dn_st).unwrap())
-            .unwrap();
-        let mut y1 = self
-            .dn_ay
-            .sub(&dist.narrow(1, 1, 1).unwrap().squeeze(1).unwrap().mul(&self.dn_st).unwrap())
-            .unwrap();
-        let mut x2 = self
-            .dn_ax
-            .add(&dist.narrow(1, 2, 1).unwrap().squeeze(1).unwrap().mul(&self.dn_st).unwrap())
-            .unwrap();
-        let mut y2 = self
-            .dn_ay
-            .add(&dist.narrow(1, 3, 1).unwrap().squeeze(1).unwrap().mul(&self.dn_st).unwrap())
-            .unwrap();
-        if self.box_cfg.dfl_margin > 0 {
-            let mf = self.box_cfg.dfl_margin as f32;
-            let dx = x2
-                .sub(&x1)
-                .unwrap()
-                .relu()
-                .unwrap()
-                .sub_scalar(0.5)
-                .unwrap()
-                .mul_scalar(0.5)
-                .unwrap()
-                .clamp(0.0, mf)
-                .unwrap();
-            let dy = y2
-                .sub(&y1)
-                .unwrap()
-                .relu()
-                .unwrap()
-                .sub_scalar(0.5)
-                .unwrap()
-                .mul_scalar(0.5)
-                .unwrap()
-                .clamp(0.0, mf)
-                .unwrap();
-            x1 = x1.add(&dx).unwrap();
-            y1 = y1.add(&dy).unwrap();
-            x2 = x2.sub(&dx).unwrap();
-            y2 = y2.sub(&dy).unwrap();
-        }
+        let [x1, y1, x2, y2] = self.decode_unfused(&box_logits, &self.dn_ax, &self.dn_ay, &self.dn_st);
         let gx1 = self.gt_boxes.narrow(1, 0, 1).unwrap().squeeze(1).unwrap();
         let gy1 = self.gt_boxes.narrow(1, 1, 1).unwrap().squeeze(1).unwrap();
         let gx2 = self.gt_boxes.narrow(1, 2, 1).unwrap().squeeze(1).unwrap();
@@ -450,9 +430,19 @@ impl CdnBench {
         let pos_loss = match self.cls_cfg.cls_loss {
             ClsLossKind::Bce => bce_pos.mul(&self.pos_onehot).unwrap(),
             ClsLossKind::Vfl => bce_pos.mul(&t_mat).unwrap(),
+            ClsLossKind::Qfl if self.cls_cfg.qfl_beta == 0.0 => bce_pos.mul(&self.pos_onehot).unwrap(),
             ClsLossKind::Qfl => {
-                let d = cls_logits.sigmoid().unwrap().sub(&t_mat).unwrap();
-                d.square().unwrap().mul(&bce_pos).unwrap().mul(&self.pos_onehot).unwrap()
+                let beta = self.cls_cfg.qfl_beta;
+                let d2 = cls_logits.sigmoid().unwrap().sub(&t_mat).unwrap().square().unwrap();
+                let abs = || d2.add_scalar(1e-12).unwrap().sqrt().unwrap();
+                let w = if beta == 2.0 {
+                    d2
+                } else if beta == 1.0 {
+                    abs()
+                } else {
+                    abs().powf(beta).unwrap()
+                };
+                w.mul(&bce_pos).unwrap().mul(&self.pos_onehot).unwrap()
             }
         };
         let l_cls =
@@ -530,6 +520,7 @@ fn main() {
     };
     let vfl = CdnClsLossConfig { cls_loss: ClsLossKind::Vfl, ..mal };
     let qfl = CdnClsLossConfig { cls_loss: ClsLossKind::Qfl, ..mal };
+    let qfl15 = CdnClsLossConfig { qfl_beta: 1.5, ..qfl };
 
     println!("\n=== SparseQueryRefiner CDN Loss & Single-Upload Packed DnBatch: Fused WGSL vs Unfused ===");
     println!(
@@ -549,15 +540,31 @@ fn main() {
     // 1. prepare_dn_batch upload + decode benchmark (B=24, N_dn=100, nc=80, reg_max=16).
     {
         let bench = CdnBench::new(dev, 24, 100, 16, 80, 2, 1, mal, &mut rng);
-        let (_, ud) = common::trace_count(&ctx, || bench.upload_staging_unfused());
-        let (_, fd) = common::trace_count(&ctx, || bench.upload_staging_packed());
+        // Compute dispatches only (`trace_count` would also count the unfused side's buffer clear).
+        let dispatches = |f: &dyn Fn() -> Vec<Tensor>| {
+            let before = ctx.work_stats().dispatches;
+            let out = f();
+            ctx.sync().unwrap();
+            (out, ctx.work_stats().dispatches - before)
+        };
+        let (u_out, ud) = dispatches(&|| bench.upload_staging_unfused());
+        let (f_out, fd) = dispatches(&|| bench.upload_staging_packed());
+        // Verify parity before timing: staged tensors bit for bit, decoded boxes within rounding.
+        assert_eq!(u_out.len(), f_out.len());
+        for (i, (u, f)) in u_out.iter().zip(&f_out).enumerate() {
+            assert_eq!(u.dims(), f.dims(), "staging output {i}");
+            let (err, tol) = (common::max_abs_err(u, f), if i < 11 { 0.0 } else { 1e-3 });
+            assert!(err <= tol, "staging output {i} differs by {err}");
+        }
+        drop((u_out, f_out));
         let (u_ms, f_ms) = common::time_pair::<7, 2>(
             &ctx,
             10,
             1e3,
-            || bench.upload_staging_unfused(),
-            || bench.upload_staging_packed(),
+            || drop(bench.upload_staging_unfused()),
+            || drop(bench.upload_staging_packed()),
         );
+        println!("prepare_dn_batch transfers: 10 host uploads + 1 GPU clear -> 1 host upload");
         println!(
             "{:<36} {:>8.3} {:>8.3} {:>7.2}x {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
             "prepare_dn_batch B=24 N=100 nc=80",
@@ -581,6 +588,7 @@ fn main() {
         ("B=24 N=100 nc=80 R=16 L=2 MAL", 24, 100, 16, 80, 2, 1, mal),
         ("B=24 N=100 nc=80 R=16 L=2 VFL", 24, 100, 16, 80, 2, 1, vfl),
         ("B=24 N=100 nc=80 R=16 L=2 QFL", 24, 100, 16, 80, 2, 1, qfl),
+        ("B=24 N=100 nc=80 R=16 L=2 QFL b=1.5", 24, 100, 16, 80, 2, 1, qfl15),
         ("B=24 N=100 nc=80 R=16 L=3 MAL", 24, 100, 16, 80, 3, 1, mal),
     ];
 

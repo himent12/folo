@@ -23,6 +23,8 @@ mod tests;
 #[cfg(test)]
 mod tests_cdn;
 #[cfg(test)]
+mod tests_cdn_staging;
+#[cfg(test)]
 mod tests_cdn_train;
 #[cfg(test)]
 mod tests_edge;

@@ -31,7 +31,13 @@ fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
     }
 }
 
-fn small_refiner(layers: usize, reg_max: usize, nc: usize, iou: bool, rng: &mut Rng) -> SparseQueryRefiner {
+pub(super) fn small_refiner(
+    layers: usize,
+    reg_max: usize,
+    nc: usize,
+    iou: bool,
+    rng: &mut Rng,
+) -> SparseQueryRefiner {
     let sp = SparseQueryRefiner::new(
         [8, 12, 16],
         [8, 16, 32],
@@ -70,7 +76,7 @@ fn small_inputs(b: usize, reg_max: usize, nc: usize, rng: &mut Rng) -> ([Tensor;
     ([p3, p4, p5], box_raw, cls_raw, iou_raw)
 }
 
-fn sample_targets_32() -> Vec<ImageTargets> {
+pub(super) fn sample_targets_32() -> Vec<ImageTargets> {
     vec![
         ImageTargets {
             boxes: vec![Xyxy::new(4.0, 4.0, 18.0, 20.0), Xyxy::new(12.0, 10.0, 29.0, 28.0)],

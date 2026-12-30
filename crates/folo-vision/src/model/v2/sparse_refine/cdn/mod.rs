@@ -7,6 +7,7 @@
 //! immediately after backward.
 
 mod loss;
+mod staging;
 
 use folo_core::rng::Rng;
 use folo_core::{Device, Tensor, no_grad};
@@ -23,6 +24,8 @@ use crate::loss::{ImageTargets, LossConfig, zero_connected};
 #[cfg(test)]
 pub(super) use loss::cdn_layer_loss_ref;
 pub(super) use loss::{DecodedDnBoxes, cdn_layer_loss, decode_dn_boxes_raw};
+pub(super) use staging::DnLayout;
+use staging::DnStaging;
 
 /// Default number of paired (positive + hard-negative) CDN groups per image.
 pub const DEFAULT_SPARSE_CDN_GROUPS: usize = 5;
@@ -137,9 +140,9 @@ struct ActiveGt {
     weight: f32,
 }
 
-/// Prepared batch of denoising queries on `dev`, backed by a single host→device packed staging upload
-/// with zero-copy contiguous `narrow` + `reshape` views in `[B * G, S, ...]` and `[B, N_dn, ...]`
-/// (`N_dn = G * S`) layouts.
+/// Prepared batch of denoising queries on `dev` in `[B * G, S, ...]` and `[B, N_dn, ...]`
+/// (`N_dn = G * S`) layouts: zero-copy views of a single packed host→device upload, or one buffer per
+/// staging segment when the packed buffer would exceed the device's storage-binding limit.
 pub(super) struct DnBatch {
     pub b: usize,
     pub g_eff: usize,
@@ -439,8 +442,8 @@ fn fill_dn_group_mask(dst: &mut [f32], g_eff: usize, max_gt: usize, gt_counts: &
 
 /// Prepare a deterministic batch of paired positive + hard-negative denoising queries on `dev`
 /// using **one single packed host→device upload** and zero-copy contiguous `narrow` + `reshape`
-/// views. Returns `Ok(None)` when every image in the batch has 0 active GT boxes.
-#[allow(clippy::too_many_arguments)]
+/// views, or one upload per segment when the packed buffer would exceed the device's storage-binding
+/// limit. Returns `Ok(None)` when every image in the batch has 0 active GT boxes.
 pub(super) fn prepare_dn_batch(
     sp: &SparseQueryRefiner,
     cdn_in: &SparseCdnInput<'_>,
@@ -449,6 +452,22 @@ pub(super) fn prepare_dn_batch(
     img_w: f32,
     bins: &Tensor,
     dev: Device,
+) -> Result<Option<DnBatch>> {
+    let limit = folo_gpu::effective_storage_limit(dev);
+    prepare_dn_batch_within(sp, cdn_in, level_hw, img_h, img_w, bins, dev, limit)
+}
+
+/// [`prepare_dn_batch`] with an explicit packed-buffer byte `limit` (`None` = unlimited).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_dn_batch_within(
+    sp: &SparseQueryRefiner,
+    cdn_in: &SparseCdnInput<'_>,
+    level_hw: [(usize, usize); 3],
+    img_h: f32,
+    img_w: f32,
+    bins: &Tensor,
+    dev: Device,
+    limit: Option<u64>,
 ) -> Result<Option<DnBatch>> {
     let b = cdn_in.targets.len();
     let active = collect_active_gts(cdn_in.targets, sp.num_classes, img_w, img_h, cdn_in.loss_cfg)?;
@@ -466,34 +485,18 @@ pub(super) fn prepare_dn_batch(
     let ch_box = 4 * sp.reg_max;
     let nc = sp.num_classes;
 
-    // Pack every F32 staging tensor into 1 contiguous host Vec<f32> (4-float aligned segment starts
-    // so downstream `ew` / `vec4` kernels stay aligned, with `[ax, ay, st, pos_weight]` contiguous
-    // as `[4, n_tot]` so fused GPU kernels read all 4 rows from a single binding with zero copies).
-    let align4 = |x: usize| (x + 3) & !3;
     let need_group_mask = !gt_counts.iter().all(|&c| c == max_gt);
-    let mask_len = if need_group_mask { b * g_eff * group_size * group_size } else { 0 };
+    let lay = DnLayout::new(n_tot, sp.reg_max, nc, need_group_mask.then_some([b * g_eff, group_size]))?;
+    let (off_box, off_cls, off_max_cls) = (lay.boxes.off, lay.cls.off, lay.max_cls.off);
+    let (off_gt, off_onehot, off_active) = (lay.gt.off, lay.onehot.off, lay.active.off);
+    let [off_ax, off_ay, off_st, off_pos_w] = [0, 1, 2, 3].map(|row| lay.anchors.off + row * n_tot);
 
-    let off_box = 0usize;
-    let off_cls = align4(off_box + n_tot * ch_box);
-    let off_max_cls = align4(off_cls + n_tot * nc);
-    let off_iou_base = align4(off_max_cls + n_tot);
-    let off_anchors = align4(off_iou_base + n_tot);
-    let off_ax = off_anchors;
-    let off_ay = off_anchors + n_tot;
-    let off_st = off_anchors + 2 * n_tot;
-    let off_pos_w = off_anchors + 3 * n_tot;
-    let off_gt = align4(off_anchors + 4 * n_tot);
-    let off_onehot = align4(off_gt + n_tot * 4);
-    let off_active = align4(off_onehot + n_tot * nc);
-    let off_mask = align4(off_active + n_tot);
-    let total_len = off_mask + mask_len;
-
-    let mut packed = vec![0.0f32; total_len];
+    let mut packed = vec![0.0f32; lay.total];
     packed[off_ax..off_ax + n_tot].fill(0.5 * sp.strides[0] as f32);
     packed[off_ay..off_ay + n_tot].fill(0.5 * sp.strides[0] as f32);
     packed[off_st..off_st + n_tot].fill(sp.strides[0] as f32);
     if need_group_mask {
-        fill_dn_group_mask(&mut packed[off_mask..off_mask + mask_len], g_eff, max_gt, &gt_counts);
+        fill_dn_group_mask(&mut packed[lay.mask.off..lay.mask.off + lay.mask.len], g_eff, max_gt, &gt_counts);
     }
 
     let mut rng = Rng::seed(cdn_in.seed);
@@ -592,26 +595,21 @@ pub(super) fn prepare_dn_batch(
         pos_weight,
         active_mask,
     ) = folo_core::with_autocast(false, || -> Result<_> {
-        // Single host→device upload for all CDN staging tensors.
-        let packed_dev = Tensor::from_vec(packed, [total_len])?.to_device(dev)?;
+        // One host→device upload for all CDN staging tensors when the device can bind it.
+        let staged = DnStaging::upload(packed, dev, limit)?;
 
-        let dn_box_base =
-            packed_dev.narrow(0, off_box, n_tot * ch_box)?.reshape([b * g_eff, group_size, ch_box])?;
-        let dn_cls_base = packed_dev.narrow(0, off_cls, n_tot * nc)?.reshape([b * g_eff, group_size, nc])?;
-        let dn_max_cls = packed_dev.narrow(0, off_max_cls, n_tot)?.reshape([b, n_dn])?;
-        let dn_iou_base = packed_dev.narrow(0, off_iou_base, n_tot)?.reshape([b, n_dn])?;
-        let dn_anchors_and_weight = packed_dev.narrow(0, off_anchors, 4 * n_tot)?.reshape([4, n_tot])?;
-        let dn_ax = packed_dev.narrow(0, off_ax, n_tot)?;
-        let dn_ay = packed_dev.narrow(0, off_ay, n_tot)?;
-        let dn_st = packed_dev.narrow(0, off_st, n_tot)?;
-        let pos_weight = packed_dev.narrow(0, off_pos_w, n_tot)?;
-        let gt_boxes = packed_dev.narrow(0, off_gt, n_tot * 4)?.reshape([n_tot, 4])?;
-        let pos_onehot = packed_dev.narrow(0, off_onehot, n_tot * nc)?.reshape([n_tot, nc])?;
-        let active_mask = packed_dev.narrow(0, off_active, n_tot)?.reshape([n_tot, 1])?;
+        let dn_box_base = staged.take(lay.boxes, &[b * g_eff, group_size, ch_box])?;
+        let dn_cls_base = staged.take(lay.cls, &[b * g_eff, group_size, nc])?;
+        let dn_max_cls = staged.take(lay.max_cls, &[b, n_dn])?;
+        let dn_iou_base = staged.take(lay.iou_base, &[b, n_dn])?;
+        let dn_anchors_and_weight = staged.take(lay.anchors, &[4, n_tot])?;
+        let row = |i: usize| dn_anchors_and_weight.narrow(0, i, 1)?.squeeze(0);
+        let (dn_ax, dn_ay, dn_st, pos_weight) = (row(0)?, row(1)?, row(2)?, row(3)?);
+        let gt_boxes = staged.take(lay.gt, &[n_tot, 4])?;
+        let pos_onehot = staged.take(lay.onehot, &[n_tot, nc])?;
+        let active_mask = staged.take(lay.active, &[n_tot, 1])?;
         let group_mask = need_group_mask
-            .then(|| {
-                packed_dev.narrow(0, off_mask, mask_len)?.reshape([b * g_eff, 1, group_size, group_size])
-            })
+            .then(|| staged.take(lay.mask, &[b * g_eff, 1, group_size, group_size]))
             .transpose()?;
 
         let (sx1, sy1, sx2, sy2) = if !dev.is_cpu()

@@ -20,6 +20,7 @@ use crate::context::GpuContext;
 use crate::detect::ClsLossKind;
 use crate::error::Result;
 use crate::kernels::detect::MAX_REG_MAX;
+use crate::kernels::strided::fill_words;
 use crate::kernels::{check_storage_slots, prod, push_uz};
 use crate::pipeline::{Access, KernelDef, Params, Spec, SpecVal};
 
@@ -416,7 +417,7 @@ pub fn sparse_cdn_box_fwd(
         ],
     )?;
     if p.n == 0 {
-        ctx.clear(loss_out, 4);
+        fill_words(ctx, loss_out, 1, 0, 0)?;
         return Ok(());
     }
 
@@ -517,9 +518,8 @@ pub fn sparse_cdn_box_bwd(
     let need_iou = grad_d_iou.is_some() && has_iou;
     if let Some(gi) = grad_d_iou
         && !has_iou
-        && p.n > 0
     {
-        ctx.clear(gi, DType::F32.bytes(p.n));
+        fill_words(ctx, gi, p.n, 0, 0)?;
     }
     if !(need_box || need_iou) || p.n == 0 {
         return Ok(());
@@ -605,7 +605,7 @@ pub fn sparse_cdn_cls_fwd(
         ],
     )?;
     if total == 0 {
-        ctx.clear(loss_out, 4);
+        fill_words(ctx, loss_out, 1, 0, 0)?;
         return Ok(());
     }
 

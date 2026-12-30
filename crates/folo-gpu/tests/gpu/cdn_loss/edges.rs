@@ -31,6 +31,110 @@ impl Drop for PreflightCapGuard {
     }
 }
 
+/// CIoU aspect penalty `v` and its detached weight `alpha` for one decoded box, in `f64`.
+fn aspect_terms(pd: &[f32], gt: &[f32], iou: f64) -> (f64, f64) {
+    let aspect = |b: &[f32]| {
+        let (w, h) = (f64::from(b[2]) - f64::from(b[0]), f64::from(b[3]) - f64::from(b[1]));
+        let u = (w - h) / (w + h);
+        u / (1.0 + 0.28125 * u * u)
+    };
+    let v = 4.0 / std::f64::consts::PI.powi(2) * (aspect(gt) - aspect(pd)).powi(2);
+    (v, v / (v - iou + 1.0))
+}
+
+/// Finite differences of the fused box loss that cannot pass on small gradients or detached drift.
+///
+/// The backward treats the CIoU weight `alpha` and the IoU target `iou_det` as constants, but the forward
+/// recomputes both at every perturbed point, so its plain difference is not the gradient. Each evaluation
+/// here swaps the recomputed terms for their unperturbed values. Only the two bins per side that move the
+/// decoded distance most are perturbed (picked from the inputs, not from the gradient under test), on
+/// positive queries, and the comparison is relative.
+fn fd_box_loss_frozen(
+    [box_base, d_box, d_iou, anchors, gt]: [&Tensor; 5],
+    cfg: CdnBoxLossConfig,
+    pd_weight: Option<&Tensor>,
+    label: &str,
+) {
+    let (n, r) = (gt.dims()[0], cfg.reg_max);
+    let (anc, gt_v, bb, di) = (f32s(anchors), f32s(gt), f32s(box_base), f32s(d_iou));
+    let (db, w) = (f32s(d_box), pd_weight.map(f32s));
+    let pos_w = &anc[3 * n..];
+    // Loss with `alpha` and `iou_det` held at `frozen` (`None` returns them for the base point).
+    let eval = |db_t: &Tensor, di_t: &Tensor, frozen: Option<&[(f64, f64)]>| -> (f64, Vec<(f64, f64)>) {
+        let o = try_sparse_cdn_box_loss(box_base, db_t, Some(di_t), anchors, gt, cfg).unwrap().unwrap();
+        let (pd, iou, z) = (f32s(&o.pd_boxes), f32s(&o.iou_det), f32s(di_t));
+        let mut loss = f64::from(f32s(&o.loss)[0]);
+        let mut detached = Vec::with_capacity(n);
+        for q in 0..n {
+            let iou_q = f64::from(iou[q]);
+            let (v, alpha) = aspect_terms(&pd[q * 4..q * 4 + 4], &gt_v[q * 4..q * 4 + 4], iou_q);
+            if let Some(f) = frozen {
+                let (alpha0, iou0) = f[q];
+                let (bs, is) = (f64::from(cfg.box_scale), f64::from(cfg.iou_scale));
+                loss +=
+                    f64::from(pos_w[q]) * (bs * v * (alpha0 - alpha) + is * f64::from(z[q]) * (iou_q - iou0));
+            }
+            detached.push((alpha, iou_q));
+        }
+        if let Some(w) = &w {
+            loss += pd.iter().zip(w).map(|(&b, &w)| f64::from(b) * f64::from(w)).sum::<f64>();
+        }
+        (loss, detached)
+    };
+
+    let (db_l, di_l) = (d_box.detach().requires_grad_(), d_iou.detach().requires_grad_());
+    let o = try_sparse_cdn_box_loss(box_base, &db_l, Some(&di_l), anchors, gt, cfg).unwrap().unwrap();
+    let obj = match pd_weight {
+        Some(w) => o.loss.add(&o.pd_boxes.mul(w).unwrap().sum_all().unwrap()).unwrap(),
+        None => o.loss,
+    };
+    let g = obj.backward().unwrap();
+    let (g_box, g_iou) = (f32s(g.get(&db_l).unwrap()), f32s(g.get(&di_l).unwrap()));
+    let (_, frozen) = eval(d_box, d_iou, None);
+
+    let h = 1e-2f32;
+    let central = |base: &[f32], like: &Tensor, j: usize, run: &dyn Fn(&Tensor) -> f64| -> f64 {
+        let at = |x: f32| {
+            let mut v = base.to_vec();
+            v[j] = x;
+            run(&Tensor::from_vec(v, like.dims()).unwrap().to_device(like.device()).unwrap())
+        };
+        let (hi, lo) = (base[j] + h, base[j] - h);
+        (at(hi) - at(lo)) / (f64::from(hi) - f64::from(lo))
+    };
+    let (mut checked, mut strongest) = (0usize, 0.0f64);
+    for q in (0..n).filter(|&q| pos_w[q] > 0.0) {
+        for side in 0..4 {
+            let row = (q * 4 + side) * r;
+            let e: Vec<f64> = (0..r).map(|k| f64::from(bb[row + k] + db[row + k]).exp()).collect();
+            let z: f64 = e.iter().sum();
+            let dist = e.iter().enumerate().map(|(k, e)| e * k as f64).sum::<f64>() / z;
+            let pull = |k: usize| (e[k] / z * (k as f64 - dist)).abs();
+            let mut bins: Vec<usize> = (0..r).collect();
+            bins.sort_by(|&a, &b| pull(b).total_cmp(&pull(a)));
+            for &k in &bins[..2] {
+                let j = row + k;
+                let num = central(&db, d_box, j, &|t| eval(t, d_iou, Some(&frozen)).0);
+                let ana = f64::from(g_box[j]);
+                assert!(
+                    (ana - num).abs() <= 1e-2 * num.abs() + 1e-4,
+                    "{label} d_box q={q} side={side} bin={k}: analytical {ana} vs numerical {num}"
+                );
+                checked += usize::from(num.abs() > 5e-3);
+                strongest = strongest.max(num.abs());
+            }
+        }
+        let num = central(&di, d_iou, q, &|t| eval(d_box, t, Some(&frozen)).0);
+        let ana = f64::from(g_iou[q]);
+        assert!((ana - num).abs() <= 1e-2 * num.abs() + 1e-4, "{label} d_iou q={q}: {ana} vs {num}");
+    }
+    let total = 8 * pos_w.iter().filter(|&&w| w > 0.0).count();
+    assert!(
+        checked * 4 >= total * 3 && strongest > 2e-2,
+        "{label}: only {checked}/{total} bins had a meaningful gradient (largest {strongest})"
+    );
+}
+
 #[test]
 fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
     let _poison = PoisonGuard::enable();
@@ -38,65 +142,53 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
     let mut rng = Rng::seed(2120);
 
     // 1. GPU finite-difference checks:
-    //    (a) Smooth box + IoU + iterative pd_boxes (box_scale=0 checks exact decode_bwd, box_scale=1 checks CIoU+L1).
+    //    (a) Box + IoU + iterative pd_boxes on positive queries with detached terms held fixed.
     {
-        let (b, n_dn, reg_max) = (2usize, 4usize, 8usize);
+        let (b, n_dn, reg_max) = (2usize, 8usize, 8usize);
         let n = b * n_dn;
         let s = make_synth_cdn(b, n_dn, reg_max, 4, &mut rng);
-        // Replace GT with smooth non-degenerate overlapping boxes so max/min/relu are smooth under FD.
-        let mut gt_v = vec![0.0f32; n * 4];
-        let anc_v = f32s(&s.anchors_and_weight);
-        for q in 0..n {
-            let (ax, ay, st) = (anc_v[q], anc_v[n + q], anc_v[2 * n + q]);
-            gt_v[q * 4] = ax - 2.3 * st;
-            gt_v[q * 4 + 1] = ay - 1.9 * st;
-            gt_v[q * 4 + 2] = ax + 2.7 * st;
-            gt_v[q * 4 + 3] = ay + 2.1 * st;
-        }
         let bb_g = to_dev(&s.box_base, dev, DType::F32).detach();
         let anc_g = to_dev(&s.anchors_and_weight, dev, DType::F32).detach();
-        let gt_g = Tensor::from_vec(gt_v, [n, 4]).unwrap().to_device(dev).unwrap().detach();
-        let db_g = leaf(&s.d_box, dev, DType::F32);
-        let di_g = leaf(&s.d_iou, dev, DType::F32);
+        let db_g = to_dev(&s.d_box, dev, DType::F32).detach();
+        let di_g = to_dev(&s.d_iou, dev, DType::F32).detach();
+        // GT boxes offset from the decoded ones by a fixed fraction of their size, so no max/min/relu
+        // kink is within reach of a perturbation: enclosing, enclosed, two shifted, disjoint, and one
+        // about ten times wider than tall, where the CIoU aspect term carries weight.
+        let pd =
+            f32s(&try_sparse_cdn_decode(&bb_g.add(&db_g).unwrap(), &anc_g, reg_max, 1).unwrap().unwrap());
+        let offsets = [
+            [-0.3f32, -0.2, 0.25, 0.6],
+            [0.2, 0.15, -0.25, -0.1],
+            [0.25, -0.2, 0.3, -0.35],
+            [-0.25, 0.3, -0.3, 0.3],
+            [1.4, 0.2, 1.9, 0.4],
+            [-1.0, 0.35, 1.0, -0.35],
+        ];
+        let mut positives = 0usize;
+        let mut gt_v = Vec::with_capacity(n * 4);
+        for (q, bx) in pd.chunks(4).enumerate() {
+            let (w, h) = (bx[2] - bx[0], bx[3] - bx[1]);
+            let f = offsets[positives % offsets.len()];
+            positives += usize::from(f32s(&s.pos_weight)[q] > 0.0);
+            gt_v.extend([bx[0] + f[0] * w, bx[1] + f[1] * h, bx[2] + f[2] * w, bx[3] + f[3] * h]);
+        }
+        assert!(positives >= offsets.len(), "every offset pattern needs a positive query");
+        let gt_g = gpu_vec(gt_v, [n, 4], dev, DType::F32);
         let pd_w = dev_unif([n, 4], -0.2, 0.2, dev, DType::F32, &mut rng);
-
-        // Exact decode_bwd + IoU BCE (zero detached alpha drift).
-        let cfg_dec = CdnBoxLossConfig {
+        let inputs = [&bb_g, &db_g, &di_g, &anc_g, &gt_g];
+        let cfg = CdnBoxLossConfig {
             reg_max,
             dfl_margin: 1,
             img_h: 320.0,
             img_w: 320.0,
-            box_scale: 0.0,
+            box_scale: 1.0,
             iou_scale: 1.0,
-            need_boxes_grad: true,
+            need_boxes_grad: false,
         };
-        gpu_finite_diff_sampled(
-            &[db_g.clone(), di_g.clone()],
-            |xs| {
-                let o = try_sparse_cdn_box_loss(&bb_g, &xs[0], Some(&xs[1]), &anc_g, &gt_g, cfg_dec)
-                    .unwrap()
-                    .unwrap();
-                o.loss.add(&o.pd_boxes.mul(&pd_w).unwrap().sum_all().unwrap()).unwrap()
-            },
-            Some(24),
-            1e-2,
-            "cdn_box_decode_iou fd",
-        );
-
-        // Combined CIoU + Charbonnier L1 + IoU BCE.
-        let cfg_box = CdnBoxLossConfig { box_scale: 1.0, need_boxes_grad: false, ..cfg_dec };
-        gpu_finite_diff_sampled(
-            &[db_g, di_g],
-            |xs| {
-                try_sparse_cdn_box_loss(&bb_g, &xs[0], Some(&xs[1]), &anc_g, &gt_g, cfg_box)
-                    .unwrap()
-                    .unwrap()
-                    .loss
-            },
-            Some(24),
-            2.5e-2,
-            "cdn_box_ciou_l1 fd",
-        );
+        fd_box_loss_frozen(inputs, cfg, None, "cdn box ciou+l1+iou fd");
+        // `box_scale == 0` leaves only `sparse_cdn_decode_bwd` behind the `d_box` gradient.
+        let iter = CdnBoxLossConfig { box_scale: 0.0, need_boxes_grad: true, ..cfg };
+        fd_box_loss_frozen(inputs, iter, Some(&pd_w), "cdn iterative decode fd");
 
         // (b) Cls loss FD across ALL 4 modes (BCE, MAL 1.5, VFL, QFL 1.5).
         let cb_g = to_dev(&s.cls_base, dev, DType::F32).detach();
@@ -373,6 +465,33 @@ fn cdn_loss_fd_edges_gradscaler_poison_determinism_and_dispatch() {
         assert_nan_pattern_matches(&ob_n.loss, &lb_nr, 2e-3, 1e-4, "nan box fwd");
         check_nan_grads(&gb_n, &gr_bn, &[(&db_n, &db_r)], 5e-4, "nan box bwd");
         check_nan_grads(&gc_n, &gr_cn, &[(&dc_n, &dc_r)], 5e-4, "nan cls bwd");
+
+        // Non-finite DFL logits in a positive query (q = 3): one NaN bin, one +Inf bin, or no live bin.
+        for (tag, bins, val) in [
+            ("nan bin", 2..3, f32::NAN),
+            ("+inf bin", 0..1, f32::INFINITY),
+            ("all -inf", 0..8, f32::NEG_INFINITY),
+        ] {
+            let mut v = f32s(&s.d_box);
+            let row = (3 * 4 + 1) * 8;
+            v[row + bins.start..row + bins.end].fill(val);
+            let db_c = Tensor::from_vec(v, s.d_box.dims()).unwrap().requires_grad_();
+            let db_x = leaf(&db_c.detach(), dev, DType::F32);
+            let (lr, iou_r, pd_r) =
+                box_loss_ref(&s.box_base, &db_c, None, &s.anchors_and_weight, &s.gt_boxes, cfg_b);
+            let o = try_sparse_cdn_box_loss(&bb_g, &db_x, None, &anc_g, &gt_g, cfg_b).unwrap().unwrap();
+            assert!(f32s(&lr)[0].is_nan(), "{tag}: the reference loss must be NaN");
+            assert_nan_pattern_matches(&o.loss, &lr, 2e-3, 1e-4, tag);
+            assert_nan_pattern_matches(&o.pd_boxes, &pd_r, 2e-3, 1e-4, tag);
+            assert_nan_pattern_matches(&o.iou_det, &iou_r, 1e-4, 1e-4, tag);
+            check_nan_grads(
+                &o.loss.backward().unwrap(),
+                &lr.backward().unwrap(),
+                &[(&db_x, &db_c)],
+                5e-4,
+                tag,
+            );
+        }
 
         // Zero-dim N == 0 and nc == 0 under PoisonGuard -> scalar loss MUST be exact 0.0 (never NaN!).
         let z_bb = zeros_on([0, 32], DType::F32, dev);

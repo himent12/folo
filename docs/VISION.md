@@ -112,7 +112,7 @@ CPU int8 inference is also supported in `model::quant`):
   iterative per-layer box re-sampling (`iter_gamma0..iter_gamma{L-2}` zero-init LayerScale gates), and
   geometry-biased cross-object query self-attention with zero-init `scatter_add` residual updates, plus opt-in
   training-only intermediate-layer auxiliary deep supervision (`sparse_aux_gain`) and Contrastive Denoising Training
-  (`sparse_cdn_gain`, `sparse_cdn_groups`, `model/v2/sparse_refine/cdn/{mod,loss}.rs`) with zero inference parameters or overhead.
+  (`sparse_cdn_gain`, `sparse_cdn_groups`, `model/v2/sparse_refine/cdn/{mod,loss,staging}.rs`) with zero inference parameters or overhead.
 - **Opt-in Looped-FDR & Birkhoff neck mixing (`fdr/`, `mhc.rs`):** both default off (`fdr_loops = 0`,
   `mhc_neck = false`, omitted on serde for 100% backward compatibility with existing `.folo` checkpoints) and are
   zero-initialized for exact step-0 identity:

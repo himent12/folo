@@ -15,10 +15,13 @@ pub(super) const CLS_FWD_WG: u32 = 256;
 pub(super) const REDUCE_WG: u32 = 256;
 pub(super) const MAX_REDUCE_WGS: usize = 256;
 
+/// `qnan_f` takes a bit from the element count in `pu(0)` (`>= 1` in every dispatch) so the NaN is unknown at
+/// compile time: NVIDIA's Vulkan compiler folds arithmetic on a constant NaN (`ax - qnan * st`) to a finite
+/// value, which would hide a diverged DFL logit from the loss.
 const COMMON_MATH: &str = "\
 fn is_nan_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }\n\
 fn is_finite_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }\n\
-fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }\n\
+fn qnan_f() -> f32 { let bits = 0x7fc00000u | min(pu(0u), 1u); return bitcast<f32>(bits); }\n\
 fn maxn(a: f32, b: f32) -> f32 { return select(select(max(a, b), a, is_nan_f(b)), b, is_nan_f(a)); }\n\
 fn minn(a: f32, b: f32) -> f32 { return select(select(min(a, b), a, is_nan_f(b)), b, is_nan_f(a)); }\n\
 fn max_wa(a: f32, b: f32) -> f32 { return select(select(0.0, 0.5, a == b), 1.0, a > b); }\n\
