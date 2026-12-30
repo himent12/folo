@@ -7,7 +7,7 @@ use crate::world::boxes::{FrameBox, WorldBoxSidecar, env_entity_classes, save_wo
 use crate::world::env::{EnvConfig, create_env};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage};
 use crate::world::policy::{Policy, PolicyKind, ScriptedPolicy};
-use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame, prepare_shards_dir};
+use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_owned_frame, prepare_shards_dir};
 use crate::world::types::{Action, DoneFlag};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -101,7 +101,7 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
     let first = env.reset(ep_seed);
     let [w, h] = env.resolution();
     let mut frames = Vec::with_capacity(cfg.max_steps as usize + 1);
-    frames.push(encode_frame(&first.frame, cfg.codec, cfg.jpeg_quality)?);
+    frames.push(encode_owned_frame(first.frame, cfg.codec, cfg.jpeg_quality)?);
     let mut frame_boxes =
         if cfg.include_boxes { Vec::with_capacity(cfg.max_steps as usize + 1) } else { Vec::new() };
     if cfg.include_boxes {
@@ -121,7 +121,7 @@ fn rollout_episode(cfg: &WorldSynthConfig, ep_idx: usize) -> Result<GeneratedEpi
             Action::Continuous(v) => actions_continuous.extend_from_slice(v),
         }
         let step = env.step(&act);
-        frames.push(encode_frame(&step.frame, cfg.codec, cfg.jpeg_quality)?);
+        frames.push(encode_owned_frame(step.frame, cfg.codec, cfg.jpeg_quality)?);
         if cfg.include_boxes {
             frame_boxes.push(env.render_boxes());
         }
@@ -176,7 +176,7 @@ pub fn write_world_synth_claimed(
     prepare_shards_dir(claim.dir())?;
 
     // Generate all episodes deterministically in parallel, preserving index order.
-    let episodes: Vec<GeneratedEpisode> =
+    let mut episodes: Vec<GeneratedEpisode> =
         (0..cfg.episodes).into_par_iter().map(|i| rollout_episode(cfg, i)).collect::<Result<_>>()?;
 
     let (n_train, mut splits) = (cfg.train_count(), WorldSplits::default());
@@ -195,17 +195,16 @@ pub fn write_world_synth_claimed(
                 })
         })
         .transpose()?;
+    let (train, val) = episodes.split_at_mut(n_train);
     for (si, (split_name, slice, dst)) in
-        [("train", &episodes[..n_train], &mut splits.train), ("val", &episodes[n_train..], &mut splits.val)]
-            .into_iter()
-            .enumerate()
+        [("train", train, &mut splits.train), ("val", val, &mut splits.val)].into_iter().enumerate()
     {
         if slice.is_empty() {
             continue;
         }
         ep_counts[si] = slice.len();
         let mut roller = ShardRoller::new(claim.dir(), split_name, hdr, cfg.max_shard_bytes);
-        for ep in slice {
+        for ep in &*slice {
             frame_counts[si] += ep.frames.len();
             roller.write_episode(&EpisodeWrite {
                 id: &ep.id,
@@ -223,8 +222,10 @@ pub fn write_world_synth_claimed(
         shard_counts[si] = paths.len();
         dst.extend(paths);
         if let Some(classes) = &box_classes {
-            let ep_map =
-                slice.iter().map(|ep| (ep.id.clone(), ep.frame_boxes.clone())).collect::<BTreeMap<_, _>>();
+            let ep_map = slice
+                .iter_mut()
+                .map(|ep| (ep.id.clone(), std::mem::take(&mut ep.frame_boxes)))
+                .collect::<BTreeMap<_, _>>();
             save_world_boxes(
                 claim.dir(),
                 split_name,

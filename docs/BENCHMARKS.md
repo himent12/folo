@@ -425,7 +425,7 @@ cargo bench -p folo-vision --bench train_step
 
 # Focused crate microbenchmarks (GPU kernels, data loader, vision-benchmark transforms & scorer)
 cargo bench -p folo-gpu --bench gemm           # also: tensor_core, conv, conv_model, elementwise, backend
-cargo bench -p folo-data --bench pipeline
+cargo bench -p folo-data --bench pipeline      # also: loader_throughput, letterbox, formats_world
 cargo bench -p folo-bench --bench conditions   # also: score
 ```
 

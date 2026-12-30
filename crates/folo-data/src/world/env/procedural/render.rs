@@ -4,9 +4,8 @@ use super::sim::{SimState, SmRng};
 use super::spec::{ProceduralBackdrop, ProceduralEnvSpec, ProceduralShape};
 use crate::image::Image;
 use crate::synthetic::raster::{Canvas, Paint, Prim};
-use crate::world::augment::apply_rgb_lut;
 use crate::world::env::{
-    clone_bg, draw_hud_bar, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32,
+    Backdrop, FrameCanvas, draw_hud_bar, entity_paint, fill_canvas_rect, flat_paint, rect_prim, rgb_f32,
 };
 
 const PROJECTILE_RGB: [u8; 3] = [245, 240, 95];
@@ -152,14 +151,9 @@ fn draw_border_frame(canvas: &mut Canvas, color: [f32; 3]) {
     }
 }
 
-/// Renders the live simulation state onto a copy of `bg_cache`, applying an optional precomputed RGB lighting LUT.
-pub(crate) fn render_frame(
-    spec: &ProceduralEnvSpec,
-    state: &SimState,
-    bg_cache: &Canvas,
-    lighting_lut: Option<&[[u8; 256]; 3]>,
-) -> Image {
-    let mut canvas = clone_bg(bg_cache);
+/// Renders the live simulation state over `backdrop` (which applies the episode's lighting LUT, if it has one).
+pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, backdrop: &Backdrop) -> Image {
+    let mut canvas = FrameCanvas::new(backdrop);
     let (wf, hf) = (spec.resolution[0] as f32, spec.resolution[1] as f32);
     let scale = wf.min(hf);
 
@@ -212,11 +206,7 @@ pub(crate) fn render_frame(
         );
     }
 
-    let mut img = canvas.to_image_clean();
-    if let Some(lut) = lighting_lut {
-        apply_rgb_lut(&mut img.data, lut);
-    }
-    img
+    canvas.to_image_clean()
 }
 
 #[inline]
@@ -335,7 +325,7 @@ pub(crate) fn shape_pixel_bounds(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_shape(
-    canvas: &mut Canvas,
+    canvas: &mut FrameCanvas,
     shape: ProceduralShape,
     cx: f32,
     cy: f32,

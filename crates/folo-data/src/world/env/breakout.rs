@@ -7,8 +7,9 @@ use crate::image::Image;
 use crate::synthetic::raster::Prim;
 use crate::world::boxes::{FrameBox, env_entity_classes};
 use crate::world::env::{
-    Environment, circle_aabb_hit_normal, clone_bg, define_env, entity, fill_canvas_rect, gradient_canvas,
-    impl_env_common, parse_1d_paddle, push_box, rect_centered, rect_prim, shaded_paint, step_out,
+    Backdrop, Environment, FrameCanvas, circle_aabb_hit_normal, define_env, entity, fill_canvas_rect,
+    gradient_canvas, impl_env_common, parse_1d_paddle, push_box, rect_centered, rect_prim, shaded_paint,
+    step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -49,6 +50,8 @@ struct BreakoutState {
     ball_r: f32,
     ball_speed: f32,
     bricks: Vec<Brick>,
+    /// The background with the active bricks drawn on it: they only change when the ball breaks one.
+    wall: Option<std::sync::Arc<Backdrop>>,
 }
 
 define_env!(
@@ -70,7 +73,19 @@ impl BreakoutEnv {
         for [x0, y0, x1, y1] in [[0, 0, w, m], [0, 0, m, h], [w.saturating_sub(m), 0, w, h]] {
             fill_canvas_rect(&mut c, x0, y0, x1, y1, rail);
         }
-        self.bg_cache = std::sync::Arc::new(c);
+        self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
+    }
+
+    fn draw_wall(&mut self) {
+        let bricks = self.s.bricks.iter().filter(|b| b.active);
+        self.s.wall = Some(std::sync::Arc::new(self.bg_cache.draw_over(|canvas| {
+            for b in bricks {
+                canvas.draw(
+                    &[rect_prim(b.x0, b.y0, b.x1, b.y1)],
+                    &shaded_paint(b.color, 0.06, ([0.8, 0.8], 0.15), 0.06),
+                );
+            }
+        })));
     }
 }
 
@@ -123,8 +138,10 @@ impl Environment for BreakoutEnv {
             ball_r,
             ball_speed,
             bricks,
+            wall: None,
         };
         self.build_bg_cache();
+        self.draw_wall();
         step_out(self, 0.0, DoneFlag::Running)
     }
 
@@ -210,18 +227,15 @@ impl Environment for BreakoutEnv {
             }
         }
 
+        if events & event::BRICK_BREAK != 0 {
+            self.draw_wall();
+        }
         super::finish_step!(self, reward, events, done)
     }
 
     fn render(&self) -> Image {
         let s = &self.s;
-        let mut canvas = clone_bg(&self.bg_cache);
-        for b in s.bricks.iter().filter(|b| b.active) {
-            canvas.draw(
-                &[rect_prim(b.x0, b.y0, b.x1, b.y1)],
-                &shaded_paint(b.color, 0.06, ([0.8, 0.8], 0.15), 0.06),
-            );
-        }
+        let mut canvas = FrameCanvas::new(s.wall.as_deref().unwrap_or(&self.bg_cache));
         canvas.draw(
             &[rect_prim(
                 s.paddle_x - s.paddle_hw,

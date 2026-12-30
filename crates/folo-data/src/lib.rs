@@ -77,6 +77,7 @@ pub mod pack;
 pub mod par;
 pub mod paths;
 mod ram_cache;
+mod read;
 pub mod resize;
 mod rng;
 mod simd;

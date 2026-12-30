@@ -11,8 +11,8 @@
 use crate::image::Image;
 use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    Environment, GridBoard, clone_bg, define_env, draw_top_hud_bar, entity, entity_paint, fill_canvas_rect,
-    flat_paint, impl_env_common, parse_4dir, rect_prim, step_out,
+    Backdrop, Environment, FrameCanvas, GridBoard, define_env, draw_top_hud_bar, entity, entity_paint,
+    fill_canvas_rect, flat_paint, impl_env_common, parse_4dir, rect_prim, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::collections::VecDeque;
@@ -88,7 +88,7 @@ impl SnakeEnv {
                 fill_canvas_rect(&mut c, tx0, ty0, tx1, ty1, col);
             }
         }
-        self.bg_cache = std::sync::Arc::new(c);
+        self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
     }
 
     fn spawn_apple(&mut self) -> Option<(i32, i32)> {
@@ -175,7 +175,7 @@ impl Environment for SnakeEnv {
 
     fn render(&self) -> Image {
         let s = &self.s;
-        let mut canvas = clone_bg(&self.bg_cache);
+        let mut canvas = FrameCanvas::new(&self.bg_cache);
         let (w, b) = (self.base.cfg.resolution[0] as usize, self.board());
         let cmin = b.cmin();
 

@@ -4,7 +4,6 @@ use crate::Split;
 use crate::dataset::voc::{format_voc_xml_with, xml::valid_xml_char};
 use crate::dataset::{LoadedDataset, VocCoordMode};
 use crate::error::Result;
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,7 @@ const MAX_VOC_STEM_BYTES: usize = 200;
 
 use super::{
     clean_ext, deterministic_entries, mkdir, probe_entry_sizes, reserve_and_materialize_images,
-    select_splits, validate_common_entries, write_lines_atomic, write_text_atomic,
+    select_splits, validate_common_entries, write_lines_atomic,
 };
 
 crate::data_enums! {
@@ -85,18 +84,16 @@ pub fn export_voc(ds: &LoadedDataset, out: &Path, opts: &VocExportOptions) -> Re
         let (reserved, linked_images, copied_images) = reserve_and_materialize_images(
             &ordered,
             &img_dir,
-            Some(&ann_dir),
+            Some((&ann_dir, &|i, file_name| {
+                let (w, h) = sizes[i];
+                format_voc_xml_with(file_name, folder, w, h, &ds.classes, &ordered[i].boxes, opts.coord_mode)
+            })),
             opts.images == VocImageMode::Link,
             opts.images != VocImageMode::None,
             &mut taken,
             sanitize_voc_stem_and_ext,
         )?;
         let skipped_images = if opts.images == VocImageMode::None { ordered.len() } else { 0 };
-
-        ordered.par_iter().zip(&reserved).zip(&sizes).try_for_each(|((e, (stem, file_name)), &(w, h))| {
-            let xml = format_voc_xml_with(file_name, folder, w, h, &ds.classes, &e.boxes, opts.coord_mode);
-            write_text_atomic(&ann_dir.join(format!("{stem}.xml")), &xml)
-        })?;
 
         let stems: Vec<String> = reserved.into_iter().map(|(s, _)| s).collect();
         let image_set_file = sets_dir.join(format!("{split}.txt"));

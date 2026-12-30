@@ -2,9 +2,12 @@
 
 use crate::error::{DataError, Result, read_guarded};
 use crate::image::{Image, ImageFormat, decode, encode};
+use crate::world::digest::{FNV_OFFSET_BASIS, fnv1a_parts, fnv1a_update, write_hashed};
 use crate::world::manifest::FrameCodec;
 use crate::world::types::DoneFlag;
 use crate::world::{bail_cfg, bail_fmt, checked_rgb_bytes};
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -23,23 +26,6 @@ pub const FEP_INDEX_ENTRY_SIZE: usize = 32;
 const FLAG_HAS_REWARDS: u32 = 1 << 0;
 const FLAG_HAS_DONES: u32 = 1 << 1;
 const FLAG_CONTINUOUS: u32 = 1 << 2;
-
-pub(super) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-#[inline]
-pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-#[inline]
-pub(crate) fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    fnv1a_update(FNV_OFFSET_BASIS, bytes)
-}
 
 fn ferr(msg: impl Into<String>) -> DataError {
     DataError::Format(msg.into())
@@ -265,6 +251,34 @@ pub fn encode_frame(img: &Image, codec: FrameCodec, jpeg_quality: u8) -> Result<
     }
 }
 
+/// [`encode_frame`] for an image that is no longer needed.
+pub(crate) fn encode_owned_frame(img: Image, codec: FrameCodec, jpeg_quality: u8) -> Result<Vec<u8>> {
+    match codec {
+        FrameCodec::RawRgb24 => Ok(img.data),
+        _ => encode_frame(&img, codec, jpeg_quality),
+    }
+}
+
+/// `(0..n).map(f)`, a few in parallel at a time: frames are large, so few should follow one that fails. The error, if
+/// any, is the first one in order.
+pub(crate) fn try_map_frames<T: Send>(
+    n: usize,
+    f: impl Fn(usize) -> Result<T> + Send + Sync,
+) -> Result<Vec<T>> {
+    if crate::par::is_serial() {
+        return (0..n).map(f).collect();
+    }
+    let ahead = 2 * rayon::current_num_threads();
+    let mut out = Vec::with_capacity(n);
+    for from in (0..n).step_by(ahead) {
+        let batch: Vec<_> = (from..n.min(from + ahead)).into_par_iter().map(&f).collect();
+        for frame in batch {
+            out.push(frame?);
+        }
+    }
+    Ok(out)
+}
+
 // Check shard dimensions without allocating an Image for callers that can borrow the payload.
 pub(super) fn validate_raw_frame(bytes: &[u8], width: u32, height: u32) -> Result<(), String> {
     let expected =
@@ -349,24 +363,33 @@ impl<W: Write + Seek> FepWriter<W> {
         self.index.len()
     }
 
-    fn write_payload(&mut self, bytes: &[u8]) -> Result<()> {
-        let next =
-            self.cursor.checked_add(bytes.len() as u64).ok_or_else(|| cerr("fep shard size overflow"))?;
-        if let Err(e) = self.out.write_all(bytes) {
-            self.failed = true;
-            return Err(DataError::io("fep payload", e));
+    fn write_payload(&mut self, parts: &[&[u8]]) -> Result<()> {
+        let end = parts
+            .iter()
+            .try_fold(self.cursor, |at, p| at.checked_add(p.len() as u64))
+            .ok_or_else(|| cerr("fep shard size overflow"))?;
+        match write_hashed(&mut self.out, self.payload_hash, parts) {
+            Ok(hash) => (self.payload_hash, self.cursor) = (hash, end),
+            Err(e) => {
+                self.failed = true;
+                return Err(DataError::io("fep payload", e));
+            }
         }
-        self.payload_hash = fnv1a_update(self.payload_hash, bytes);
-        self.cursor = next;
         Ok(())
     }
 
     /// Appends one episode to the shard.
     pub fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> {
+        self.write_episode_frames(ep, ep.frames)
+    }
+
+    /// [`Self::write_episode`] with `frames` instead of the episode's own.
+    fn write_episode_frames(&mut self, ep: &EpisodeWrite<'_>, frames: &[impl AsRef<[u8]>]) -> Result<()> {
+        let frames: Vec<&[u8]> = frames.iter().map(AsRef::as_ref).collect();
         if self.failed {
             bail_fmt!("FepWriter is poisoned after a prior I/O failure");
         }
-        let n = ep.frames.len();
+        let n = frames.len();
         if n < 2 {
             bail_cfg!("episode {:?} needs at least 2 frames, got {n}", ep.id);
         }
@@ -400,7 +423,7 @@ impl<W: Write + Seek> FepWriter<W> {
         if self.header.codec == FrameCodec::RawRgb24 {
             let expected = checked_rgb_bytes(ep.width, ep.height)
                 .ok_or_else(|| cerr("raw frame dimensions overflow"))?;
-            if let Some((fi, f)) = ep.frames.iter().enumerate().find(|(_, f)| f.len() != expected) {
+            if let Some((fi, f)) = frames.iter().enumerate().find(|(_, f)| f.len() != expected) {
                 bail_cfg!("episode {:?} frame {fi} has {} bytes, expected {expected}", ep.id, f.len());
             }
         }
@@ -423,13 +446,13 @@ impl<W: Write + Seek> FepWriter<W> {
         head.resize(align_up(head.len(), 4, true)?, 0);
 
         let mut frame_off = 0u64;
-        for f in ep.frames {
+        for f in &frames {
             head.extend_from_slice(&frame_off.to_le_bytes());
             frame_off = frame_off
                 .checked_add(f.len() as u64)
                 .ok_or_else(|| cerr("episode frame offsets overflow u64"))?;
         }
-        for f in ep.frames {
+        for f in &frames {
             head.extend_from_slice(&to_u32(f.len(), "single frame exceeds u32::MAX bytes")?.to_le_bytes());
         }
         if self.header.continuous_actions {
@@ -449,14 +472,13 @@ impl<W: Write + Seek> FepWriter<W> {
         }
         head.resize(align_up(head.len(), 8, true)?, 0);
 
-        self.write_payload(&head)?;
-        for f in ep.frames {
-            self.write_payload(f)?;
-        }
-        let trail_pad = ((8 - ((self.cursor - start_offset) % 8)) % 8) as usize;
-        if trail_pad > 0 {
-            self.write_payload(&[0u8; 8][..trail_pad])?;
-        }
+        // `head` is a multiple of 8 bytes long.
+        let trail_pad = (frame_off.wrapping_neg() % 8) as usize;
+        let mut parts = Vec::with_capacity(n + 2);
+        parts.push(head.as_slice());
+        parts.extend(frames);
+        parts.push(&[0u8; 8][..trail_pad]);
+        self.write_payload(&parts)?;
         self.index.push(EpisodeIndexEntry {
             offset: start_offset,
             length: self.cursor - start_offset,
@@ -578,9 +600,26 @@ impl<'a> ParsedEpisodeBlock<'a> {
     }
 }
 
+/// A shard's bytes: read from a file, or shared with the caller.
+enum ShardBytes {
+    Read(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl std::ops::Deref for ShardBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            ShardBytes::Read(b) => b,
+            ShardBytes::Shared(b) => b,
+        }
+    }
+}
+
 /// An opened `.fep` v1 binary shard supporting O(1) random access to episodes and frames.
 pub struct FepShard {
-    bytes: Arc<[u8]>,
+    bytes: ShardBytes,
     header: FepHeader,
     index: Vec<EpisodeIndexEntry>,
 }
@@ -591,11 +630,15 @@ impl FepShard {
     /// Note: digest verification is opt-in via [`Self::verify_digest`] (called automatically by
     /// `check_world` when `verify_digests` is enabled).
     pub fn open(path: &Path) -> Result<Self> {
-        Self::from_bytes(Arc::from(read_guarded(path)?))
+        Self::parse(ShardBytes::Read(read_guarded(path)?))
     }
 
     /// Opens a `.fep` shard from in-memory bytes.
     pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self> {
+        Self::parse(ShardBytes::Shared(bytes))
+    }
+
+    fn parse(bytes: ShardBytes) -> Result<Self> {
         let header = FepHeader::from_bytes(&bytes)?;
         let idx_off = to_usize(header.index_offset, "index_offset overflows usize")?;
         let idx_bytes =
@@ -673,7 +716,7 @@ impl FepShard {
 
     /// Verifies the 64-bit FNV-1a digest stored in the header against `[64..EOF]` (payload + trailing index).
     pub fn verify_digest(&self) -> Result<()> {
-        let got = fnv1a_bytes(&self.bytes[FEP_HEADER_SIZE..]);
+        let got = fnv1a_parts(FNV_OFFSET_BASIS, std::iter::once(&self.bytes[FEP_HEADER_SIZE..]));
         if got != self.header.payload_hash {
             bail_fmt!(
                 "corrupt .fep shard: payload FNV-1a digest mismatch (expected 0x{:016x}, got 0x{got:016x})",
@@ -822,11 +865,20 @@ fn read_u64(buf: &[u8], off: usize) -> Result<u64> {
 }
 
 fn read_u32_vec(buf: &[u8], pos: usize, count: usize) -> Result<Vec<u32>> {
-    (0..count).map(|i| read_u32(buf, pos + i * 4)).collect()
+    read_words(buf, pos, count, |v| v)
 }
 
 fn read_f32_vec(buf: &[u8], pos: usize, count: usize) -> Result<Vec<f32>> {
-    (0..count).map(|i| Ok(f32::from_bits(read_u32(buf, pos + i * 4)?))).collect()
+    read_words(buf, pos, count, f32::from_bits)
+}
+
+fn read_words<T>(buf: &[u8], pos: usize, count: usize, of: impl Fn(u32) -> T) -> Result<Vec<T>> {
+    let words = count.checked_mul(4).and_then(|n| buf.get(pos..pos.checked_add(n)?));
+    match words {
+        Some(b) => Ok(b.as_chunks::<4>().0.iter().map(|w| of(u32::from_le_bytes(*w))).collect()),
+        // Word by word, to say where the data ends.
+        None => (0..count).map(|i| Ok(of(read_u32(buf, pos + i * 4)?))).collect(),
+    }
 }
 
 pub(crate) struct ShardRoller<'a> {
@@ -852,13 +904,17 @@ impl<'a> ShardRoller<'a> {
     }
 
     pub(crate) fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> {
+        self.write_episode_frames(ep, ep.frames)
+    }
+
+    fn write_episode_frames(&mut self, ep: &EpisodeWrite<'_>, frames: &[impl AsRef<[u8]>]) -> Result<()> {
         self.roll_if_full()?;
         if self.writer.is_none() {
             let rel = format!("shards/{}-{:04}.fep", self.split_name, self.paths.len());
             self.writer = Some(FepWriter::create(&self.dir.join(&rel), self.header)?);
             self.paths.push(rel);
         }
-        self.writer.as_mut().expect("opened").write_episode(ep)
+        self.writer.as_mut().expect("opened").write_episode_frames(ep, frames)
     }
 
     pub(crate) fn write_dataset_episode(
@@ -870,22 +926,30 @@ impl<'a> ShardRoller<'a> {
         self.roll_if_full()?;
         let n = ds.episode_len(ep);
         let res = ds.episode_resolution(ep);
-        let frames = (0..n)
-            .map(|f| encode_frame(&ds.get_frame(ep, f)?, self.header.codec, jpeg_quality))
-            .collect::<Result<Vec<_>>>()?;
+        let codec = self.header.codec;
+        let frames = try_map_frames(n, |f| {
+            if codec == FrameCodec::RawRgb24
+                && let Some(raw) = ds.get_raw_rgb24(ep, f)
+                && validate_raw_frame(raw, res[0], res[1]).is_ok()
+            {
+                return Ok(Cow::Borrowed(raw));
+            }
+            encode_owned_frame(ds.get_frame(ep, f)?, codec, jpeg_quality).map(Cow::Owned)
+        })?;
         let tr = ds.get_transitions(ep)?;
         let meta = ds.get_meta_json(ep)?;
-        self.write_episode(&EpisodeWrite {
+        let write = EpisodeWrite {
             id: ds.episode_id(ep),
             width: res[0],
             height: res[1],
-            frames: &frames,
+            frames: &[],
             actions_discrete: &tr.actions_discrete,
             actions_continuous: &tr.actions_continuous,
             rewards: tr.rewards.as_deref(),
             dones: tr.dones.as_deref(),
             meta_json: meta.as_deref(),
-        })
+        };
+        self.write_episode_frames(&write, &frames)
     }
 
     pub(crate) fn finish(mut self) -> Result<Vec<String>> {
@@ -893,5 +957,28 @@ impl<'a> ShardRoller<'a> {
             w.finish()?;
         }
         Ok(self.paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn few_frames_are_made_after_one_that_fails() {
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let made = AtomicUsize::new(0);
+            let fail = |i| {
+                made.fetch_add(1, Ordering::Relaxed);
+                if i % 5 == 2 { Err(ferr(format!("frame {i}"))) } else { Ok(i) }
+            };
+            let got = pool.install(|| try_map_frames(10_000, fail));
+            assert!(got.unwrap_err().to_string().ends_with("frame 2"));
+            // Frames 0 and 1, and at most a batch from the one that fails.
+            assert!(made.into_inner() <= 2 + 2 * threads);
+            assert!(pool.install(|| try_map_frames(1000, Ok)).unwrap().into_iter().eq(0..1000));
+        }
     }
 }

@@ -9,11 +9,12 @@ use super::{
 };
 use crate::image::Image;
 use crate::synthetic::math;
+use crate::synthetic::raster::{round_u8, with_avx2};
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
     PxBounds, alloc_rgb_frame, class_id_of, draw_flash_borders_u8, draw_hud_bar_u8, draw_hud_pips_u8,
-    draw_hud_strip_u8, fill_rect_u8 as fill_rect, fog_factor, lerp_rgb_u8 as lerp_rgb, push_box, put_px_u8,
-    px_range, rect_centered,
+    draw_hud_strip_u8, fill_rect_u8 as fill_rect, floor_i32, fog_factor, fract_euclid,
+    lerp_rgb_u8 as lerp_rgb, push_box, put_px_u8, px_range, rect_centered,
 };
 
 #[inline]
@@ -88,6 +89,117 @@ fn reticle_bounds(w: usize, h: usize) -> [usize; 4] {
     [cxi.saturating_sub(ret_r), cyi.saturating_sub(ret_r), (cxi + ret_r + 1).min(w), (cyi + ret_r + 1).min(h)]
 }
 
+const FOG_RGB: [u8; 3] = [26, 22, 44];
+
+/// Pixels of a row whose rays are traced together, so the compiler can use SIMD for the arithmetic.
+const BLOCK: usize = 16;
+
+with_avx2! {
+    /// Colours one row of background pixels: the canyon floor, a wall or the sky, whichever the rays through
+    /// `(nx, ny)` from the `ship`, rolled by `[sin, cos]`, meet first. `nx` is `(x + 0.5 - cx) * inv_focal`.
+    fn canyon_row(
+        ship: [f32; 3],
+        roll: [f32; 2],
+        cx: f32,
+        inv_focal: f32,
+        ny: f32,
+        row: &mut [[u8; 3]],
+    ) = canyon_row_body;
+}
+
+#[inline(always)]
+fn canyon_row_body(ship: [f32; 3], roll: [f32; 2], cx: f32, inv_focal: f32, ny: f32, row: &mut [[u8; 3]]) {
+    for (i, px) in row.chunks_mut(BLOCK).enumerate() {
+        let nx = std::array::from_fn(|k| ((i * BLOCK + k) as i32 as f32 + 0.5 - cx) * inv_focal);
+        canyon_block(ship, roll, nx, ny, px);
+    }
+}
+
+#[inline(always)]
+fn canyon_block(
+    [ship_x, ship_y, ship_z]: [f32; 3],
+    [sr, cr]: [f32; 2],
+    nx: [f32; BLOCK],
+    ny: f32,
+    out: &mut [[u8; 3]],
+) {
+    let (mut surface, mut mix) = ([SKY; BLOCK], [0.0f32; BLOCK]);
+    // Both hits and every surface's shade are computed for each pixel, then selected: no branches, so no scalar code.
+    for i in 0..BLOCK {
+        let (dx, dy) = (nx[i] * cr + ny * sr, -nx[i] * sr + ny * cr);
+        let t_floor = if dy < -1e-4 { ship_y / (-dy) } else { f32::INFINITY };
+        let side = if dx < -1e-4 { -TRENCH_HALF_W } else { TRENCH_HALF_W };
+        let t_wall = if dx.abs() > 1e-4 { (side - ship_x) / dx } else { f32::INFINITY };
+        let wall_y = if t_wall < f32::INFINITY { ship_y + t_wall * dy } else { -1.0 };
+        let hits_wall = (t_wall < t_floor) & (t_wall < VIEW_DIST) & (0.0..=TRENCH_H).contains(&wall_y);
+
+        let z_frac = fract_euclid((ship_z + t_wall) * 0.22);
+        let band = floor_i32(wall_y * 1.15);
+        let wall = if (wall_y > TRENCH_H - 0.32) & (z_frac < 0.35) {
+            LAMP
+        } else if z_frac < 0.09 {
+            RIB
+        } else {
+            WALL + (band & 1)
+        };
+        let side_k = if dx > 0.0 { 1.0 } else { 0.84 };
+        let wall_mix = (fog_factor(t_wall, 0.0020) * side_k).clamp(0.0, 1.0);
+
+        let (wx, wz) = (ship_x + t_floor * dx, ship_z + t_floor);
+        let (gx, gz) = (fract_euclid(wx * 0.5), fract_euclid(wz * 0.28));
+        let tile = floor_i32(wx).wrapping_add(floor_i32(wz * 0.28)) & 1;
+        let floor = if (gx < 0.07) | (gx > 0.93) | (gz < 0.08) | (gz > 0.92) { GRID } else { TILE + tile };
+        let floor_mix = fog_factor(t_floor, 0.0022);
+
+        let hits_floor = t_floor < VIEW_DIST;
+        surface[i] = if hits_wall {
+            wall
+        } else if hits_floor {
+            floor
+        } else {
+            SKY
+        };
+        mix[i] = if hits_wall {
+            wall_mix
+        } else if hits_floor {
+            floor_mix
+        } else {
+            (dy * 1.8).clamp(0.0, 1.0)
+        };
+    }
+    let mut rgb = [[0.0f32; 3]; BLOCK];
+    for ((rgb, surface), t) in rgb.iter_mut().zip(surface).zip(mix) {
+        let ([from, to], inv) = (SURFACES[surface as usize & 7], 1.0 - t);
+        *rgb = std::array::from_fn(|c| from[c] * inv + to[c] * t);
+    }
+    let mut bytes = [[0u8; 3]; BLOCK];
+    bytes.as_flattened_mut().iter_mut().zip(rgb.as_flattened()).for_each(|(b, &v)| *b = round_u8(v));
+    out.copy_from_slice(&bytes[..out.len()]);
+}
+
+// Canyon surfaces, as indices into `SURFACES`; `WALL` and `TILE` are followed by their second shade.
+const SKY: i32 = 0;
+const LAMP: i32 = 1;
+const RIB: i32 = 2;
+const WALL: i32 = 3;
+const GRID: i32 = 5;
+const TILE: i32 = 6;
+
+/// Each surface's colour at mix 0 (in full fog; the horizon for the sky) and at mix 1.
+const SURFACES: [[[f32; 3]; 2]; 8] = {
+    const FOG: [f32; 3] = [FOG_RGB[0] as f32, FOG_RGB[1] as f32, FOG_RGB[2] as f32];
+    [
+        [[62.0, 38.0, 86.0], [10.0, 14.0, 34.0]],
+        [FOG, [248.0, 178.0, 68.0]],
+        [FOG, [98.0, 50.0, 44.0]],
+        [FOG, [156.0, 78.0, 56.0]],
+        [FOG, [126.0, 62.0, 50.0]],
+        [FOG, [52.0, 165.0, 195.0]],
+        [FOG, [32.0, 28.0, 52.0]],
+        [FOG, [24.0, 21.0, 42.0]],
+    ]
+};
+
 impl Flight3dEnv {
     pub(super) fn focal(&self) -> f32 {
         (self.base.cfg.resolution[0].min(self.base.cfg.resolution[1]) as f32) * 0.78
@@ -129,60 +241,14 @@ impl Flight3dEnv {
         let (cx, cy, focal) = (wf * 0.5, hf * 0.5, self.focal());
         let inv_focal = 1.0 / focal;
         let (sr, cr) = math::sin_cos(s.roll);
-        let fog_col = [26u8, 22, 44];
         let mut data = alloc_rgb_frame(w, h, "flight3d image size overflow");
 
         // 1. Exact analytical 3D ray-vs-canyon background (sky, terraced walls, scrolling perspective floor grid).
         for y in 0..h {
             let ny = (cy - (y as f32 + 0.5)) * inv_focal + s.pitch;
             let row = &mut data[y * w * 3..(y + 1) * w * 3];
-            for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let nx = (x as f32 + 0.5 - cx) * inv_focal;
-                let (dx, dy) = (nx * cr + ny * sr, -nx * sr + ny * cr);
-
-                let t_floor = if dy < -1e-4 { s.ship_y / (-dy) } else { f32::INFINITY };
-                let t_wall = if dx < -1e-4 {
-                    (-TRENCH_HALF_W - s.ship_x) / dx
-                } else if dx > 1e-4 {
-                    (TRENCH_HALF_W - s.ship_x) / dx
-                } else {
-                    f32::INFINITY
-                };
-
-                let wall_y = if t_wall.is_finite() { s.ship_y + t_wall * dy } else { -1.0 };
-                let hits_wall = t_wall < t_floor && t_wall < VIEW_DIST && (0.0..=TRENCH_H).contains(&wall_y);
-                let hits_floor = !hits_wall && t_floor < VIEW_DIST;
-
-                *px = if hits_floor {
-                    let (wx, wz) = (s.ship_x + t_floor * dx, s.ship_z + t_floor);
-                    let (gx, gz) = ((wx * 0.5).rem_euclid(1.0), (wz * 0.28).rem_euclid(1.0));
-                    let base = if gx < 0.07 || gx > 0.93 || gz < 0.08 || gz > 0.92 {
-                        [52, 165, 195]
-                    } else if ((wx.floor() as i32 + (wz * 0.28).floor() as i32) & 1) == 0 {
-                        [32, 28, 52]
-                    } else {
-                        [24, 21, 42]
-                    };
-                    lerp_rgb(fog_col, base, fog_factor(t_floor, 0.0022))
-                } else if hits_wall {
-                    let wz = s.ship_z + t_wall;
-                    let band = (wall_y * 1.15).floor() as i32;
-                    let z_frac = (wz * 0.22).rem_euclid(1.0);
-                    let base = if wall_y > TRENCH_H - 0.32 && z_frac < 0.35 {
-                        [248, 178, 68]
-                    } else if z_frac < 0.09 {
-                        [98, 50, 44]
-                    } else if band & 1 == 0 {
-                        [156, 78, 56]
-                    } else {
-                        [126, 62, 50]
-                    };
-                    let side_k = if dx > 0.0 { 1.0 } else { 0.84 };
-                    lerp_rgb(fog_col, base, (fog_factor(t_wall, 0.0020) * side_k).clamp(0.0, 1.0))
-                } else {
-                    lerp_rgb([62, 38, 86], [10, 14, 34], (dy * 1.8).clamp(0.0, 1.0))
-                };
-            }
+            let (ship, row) = ([s.ship_x, s.ship_y, s.ship_z], row.as_chunks_mut::<3>().0);
+            canyon_row(ship, [sr, cr], cx, inv_focal, ny, row);
         }
 
         // Faint starfield in upper sky.
@@ -235,7 +301,7 @@ impl Flight3dEnv {
                     let outer_r = ring_outer_radius(r.r, focal, dz, wf, hf);
                     let fog = fog_factor(dz, 0.0018);
                     let (ring_col, rim_col) =
-                        (lerp_rgb(fog_col, RING_RGB, fog), lerp_rgb(fog_col, [250, 240, 125], fog));
+                        (lerp_rgb(FOG_RGB, RING_RGB, fog), lerp_rgb(FOG_RGB, [250, 240, 125], fog));
                     let mid2 = (outer_r * 0.86) * (outer_r * 0.86);
                     for_each_ring_pixel(sx, sy, outer_r, [w, h], 0, |px, py, d2| {
                         put_px_u8(&mut data, w, px, py, if d2 >= mid2 { rim_col } else { ring_col });
@@ -253,9 +319,9 @@ impl Flight3dEnv {
                             let hw = pillar_half_width(hz.r, focal, dz);
                             let fog = fog_factor(dz, 0.0020);
                             let (col_a, col_b, col_hi) = (
-                                lerp_rgb(fog_col, PILLAR_RGB, fog),
-                                lerp_rgb(fog_col, [120, 36, 32], fog),
-                                lerp_rgb(fog_col, [252, 200, 75], fog),
+                                lerp_rgb(FOG_RGB, PILLAR_RGB, fog),
+                                lerp_rgb(FOG_RGB, [120, 36, 32], fog),
+                                lerp_rgb(FOG_RGB, [252, 200, 75], fog),
                             );
                             for_each_pillar_row(
                                 [bx, by],
@@ -287,9 +353,9 @@ impl Flight3dEnv {
                             let rad = asteroid_radius(hz.r, focal, dz, wf, hf);
                             let fog = fog_factor(dz, 0.0020);
                             let (body, shade, core) = (
-                                lerp_rgb(fog_col, ASTEROID_RGB, fog),
-                                lerp_rgb(fog_col, [145, 76, 30], fog),
-                                lerp_rgb(fog_col, [255, 75, 55], fog),
+                                lerp_rgb(FOG_RGB, ASTEROID_RGB, fog),
+                                lerp_rgb(FOG_RGB, [145, 76, 30], fog),
+                                lerp_rgb(FOG_RGB, [255, 75, 55], fog),
                             );
                             let ((x0, x1), (y0, y1)) =
                                 (px_range(sx - rad, sx + rad, w), px_range(sy - rad, sy + rad, h));

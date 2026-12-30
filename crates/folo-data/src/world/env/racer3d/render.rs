@@ -12,7 +12,8 @@ use crate::synthetic::math;
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
     PxBounds, alloc_rgb_frame, class_id_of, draw_flash_borders_u8, draw_hud_bar_u8, draw_hud_pips_u8,
-    draw_hud_strip_u8, fill_rect_u8 as fill_rect, lerp_rgb_u8 as lerp_rgb, push_box, put_px_u8, px_range,
+    draw_hud_strip_u8, fill_rect_u8 as fill_rect, fill_rgb, floor_i32, fract_euclid, lerp_rgb_u8 as lerp_rgb,
+    push_box, put_px_u8, px_range,
 };
 use std::f32::consts::TAU;
 
@@ -40,6 +41,40 @@ fn seg_y_span(p0: ProjSeg, p1: ProjSeg, max_y: f32, h: usize) -> Option<(usize, 
     let y_top = (p1.sy.ceil() as isize).max(0) as usize;
     let y_bot = (p0.sy.min(max_y).ceil() as isize).min(h as isize).max(0) as usize;
     (y_top < y_bot).then_some((y_top, y_bot, (p0.sy - p1.sy).max(0.01)))
+}
+
+/// Colours the pixels of `row` from `first` on whose centres pass `test`. All of those lie within `reach` of `centre`,
+/// give or take the rounding of `test`.
+#[inline]
+fn fill_near(
+    row: &mut [[u8; 3]],
+    first: usize,
+    [centre, reach]: [f32; 2],
+    colour: [u8; 3],
+    test: impl Fn(f32) -> bool,
+) {
+    let from = ((centre - reach - 2.0) as usize).max(first);
+    let to = ((centre + reach + 2.0) as usize).min(row.len());
+    for (x, px) in row.iter_mut().enumerate().take(to).skip(from) {
+        if test(x as f32 + 0.5) {
+            *px = colour;
+        }
+    }
+}
+
+/// How many of the `w` pixels of a row come before the first whose centre is `past` `edge`.
+#[inline]
+fn pixels_until(w: usize, edge: f32, past: impl Fn(f32) -> bool) -> usize {
+    let past = |x: usize| past(x as f32 + 0.5);
+    // At most a pixel off, for any `edge` in the row.
+    let mut x = (edge as usize).min(w);
+    while x > 0 && past(x - 1) {
+        x -= 1;
+    }
+    while x < w && !past(x) {
+        x += 1;
+    }
+    x
 }
 
 #[inline]
@@ -219,7 +254,7 @@ impl Racer3dEnv {
             } else {
                 [36, 118, 54]
             };
-            data[y * w * 3..(y + 1) * w * 3].as_chunks_mut::<3>().0.fill(col);
+            fill_rgb(&mut data[y * w * 3..(y + 1) * w * 3], col);
         }
 
         // Sun disc near horizon shifted by sky parallax.
@@ -239,13 +274,13 @@ impl Racer3dEnv {
 
         // Parallax mountain ridges + distant skyline silhouette.
         for x in 0..w {
-            let u = (x as f32 / wf + s.sky_offset).rem_euclid(1.0);
+            let u = fract_euclid(x as f32 / wf + s.sky_offset);
             let ((m1, _), (m2, _)) = (math::sin_cos(u * TAU * 3.0), math::sin_cos(u * TAU * 7.0 + 1.1));
             let peak_h = (hf * (0.09 + 0.045 * m1.abs() + 0.025 * m2.abs())).round() as usize;
             for y in horizon_y.saturating_sub(peak_h)..horizon_y {
                 put_px_u8(&mut data, w, x, y, [68, 56, 98]);
             }
-            let blk = (((x as f32 / wf + s.sky_offset * 1.8).rem_euclid(1.0)) * 24.0).floor() as usize;
+            let blk = floor_i32(fract_euclid(x as f32 / wf + s.sky_offset * 1.8) * 24.0) as usize;
             let spire = (hf
                 * if blk.is_multiple_of(5) {
                     0.055
@@ -283,29 +318,35 @@ impl Racer3dEnv {
                 let (curb_l, curb_r, lane_w) = (road_l - curb_w, road_r + curb_w, (rw * 0.032).max(0.8));
                 let row = &mut data[y * w * 3..(y + 1) * w * 3];
 
-                for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let fx = x as f32 + 0.5;
-                    *px = if fx < curb_l || fx > curb_r {
-                        grass_col
-                    } else if fx < road_l || fx > road_r {
-                        curb_col
-                    } else if is_start {
-                        let chk = (((fx - road_l) / (rw * 0.25)).floor() as i32 + (y as i32 / 2)) & 1 == 0;
-                        if chk { [242, 244, 248] } else { [26, 28, 34] }
-                    } else {
-                        let lane_u = (fx - cx) / rw;
-                        if let Some(bp) = pad_on_seg
-                            && (lane_u - bp.lane_x).abs() < 0.24
-                        {
-                            if ((y as i32) & 1) == 0 { BOOST_RGB } else { [252, 224, 65] }
-                        } else if band
-                            && ((lane_u + 0.333).abs() * rw < lane_w || (lane_u - 0.333).abs() * rw < lane_w)
-                        {
-                            [228, 232, 240]
-                        } else {
-                            road_col
-                        }
-                    };
+                let [c0, r0] = [curb_l, road_l].map(|edge| pixels_until(w, edge, |fx| fx >= edge));
+                let [r1, c1] = [road_r, curb_r].map(|edge| pixels_until(w, edge, |fx| fx > edge));
+                fill_rgb(&mut row[..c0 * 3], grass_col);
+                fill_rgb(&mut row[c0 * 3..r0 * 3], curb_col);
+                fill_rgb(&mut row[r0 * 3..r1 * 3], road_col);
+                fill_rgb(&mut row[r1 * 3..c1 * 3], curb_col);
+                fill_rgb(&mut row[c1 * 3..], grass_col);
+
+                let road = &mut row.as_chunks_mut::<3>().0[..r1];
+                if is_start {
+                    for (x, px) in road.iter_mut().enumerate().skip(r0) {
+                        let u = (x as f32 + 0.5 - road_l) / (rw * 0.25);
+                        let chk = (floor_i32(u) + (y as i32 / 2)) & 1 == 0;
+                        *px = if chk { [242, 244, 248] } else { [26, 28, 34] };
+                    }
+                    continue;
+                }
+                if band {
+                    for lane in [-0.333f32, 0.333] {
+                        fill_near(road, r0, [cx + lane * rw, lane_w], [228, 232, 240], |fx| {
+                            ((fx - cx) / rw - lane).abs() * rw < lane_w
+                        });
+                    }
+                }
+                if let Some(bp) = pad_on_seg {
+                    let col = if y % 2 == 0 { BOOST_RGB } else { [252, 224, 65] };
+                    fill_near(road, r0, [cx + bp.lane_x * rw, 0.24 * rw], col, |fx| {
+                        ((fx - cx) / rw - bp.lane_x).abs() < 0.24
+                    });
                 }
             }
         }

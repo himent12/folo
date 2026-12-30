@@ -8,9 +8,9 @@ use crate::image::Image;
 use crate::synthetic::raster::Prim;
 use crate::world::boxes::{FrameBox, env_entity_classes};
 use crate::world::env::{
-    Environment, circle_aabb_hit_normal, clone_bg, define_env, draw_hud_bar, entity, entity_paint,
-    fill_canvas_rect, gradient_canvas, impl_env_common, parse_1d_paddle, push_box, rect_centered, rect_prim,
-    step_out,
+    Backdrop, Environment, FrameCanvas, circle_aabb_hit_normal, define_env, draw_hud_bar, entity,
+    entity_paint, fill_canvas_rect, gradient_canvas, impl_env_common, parse_1d_paddle, push_box,
+    rect_centered, rect_prim, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -83,7 +83,7 @@ impl PongEnv {
             );
             y += dash_h * 2;
         }
-        self.bg_cache = std::sync::Arc::new(c);
+        self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
     }
 
     fn serve_ball(&mut self) {
@@ -233,7 +233,7 @@ impl Environment for PongEnv {
 
     fn render(&self) -> Image {
         let s = &self.s;
-        let mut canvas = clone_bg(&self.bg_cache);
+        let mut canvas = FrameCanvas::new(&self.bg_cache);
 
         let w = self.base.cfg.resolution[0] as usize;
         let hud_h = self.play_y_bounds().0.round() as usize;

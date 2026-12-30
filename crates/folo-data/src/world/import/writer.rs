@@ -11,7 +11,9 @@ use crate::world::import::{WorldImportConfig, WorldImportReport};
 use crate::world::manifest::{
     WORLD_FORMAT_VERSION, WORLD_MANIFEST_FILE, WorldManifest, WorldSplits, WorldStorage,
 };
-use crate::world::shard::{EpisodeWrite, FepHeader, ShardRoller, encode_frame, prepare_shards_dir};
+use crate::world::shard::{
+    EpisodeWrite, FepHeader, ShardRoller, encode_owned_frame, prepare_shards_dir, try_map_frames,
+};
 use crate::world::split::{WorldSplitConfig, split_episode_indices};
 use crate::world::types::ActionSpace;
 use crate::world::{bail_fmt, guard_io};
@@ -70,33 +72,34 @@ fn load_and_encode_episode_frames(
     if ep.frame_paths.len() < 2 {
         bail_fmt!("episode {:?} has {} frames (need at least 2)", ep.id, ep.frame_paths.len());
     }
-    let mut encoded = Vec::with_capacity(ep.frame_paths.len());
-    let mut ep_size: Option<[u32; 2]> = cfg.target_size;
-    for (fi, path) in ep.frame_paths.iter().enumerate() {
+    // The first frame sets the size unless there is a target.
+    let load = |fi: usize, expected: Option<[u32; 2]>| -> Result<([u32; 2], Vec<u8>)> {
+        let path = &ep.frame_paths[fi];
         guard_io(path)?;
         let img = read_image(path)?;
         let img = if let Some(target) = cfg.target_size {
             resize_frame(&img, target, cfg.resize_mode)
         } else {
-            if let Some([ew, eh]) = ep_size {
-                if img.width != ew || img.height != eh {
-                    bail_fmt!(
-                        "episode {:?} frame {fi} ({}) has resolution {}x{}, expected {ew}x{eh} \
-                         (set `target_size` to resize mixed resolutions)",
-                        ep.id,
-                        crate::paths::shown(path),
-                        img.width,
-                        img.height
-                    );
-                }
-            } else {
-                ep_size = Some([img.width, img.height]);
+            if let Some([ew, eh]) = expected
+                && (img.width != ew || img.height != eh)
+            {
+                bail_fmt!(
+                    "episode {:?} frame {fi} ({}) has resolution {}x{}, expected {ew}x{eh} \
+                     (set `target_size` to resize mixed resolutions)",
+                    ep.id,
+                    crate::paths::shown(path),
+                    img.width,
+                    img.height
+                );
             }
             img
         };
-        encoded.push(encode_frame(&img, cfg.codec, cfg.jpeg_quality)?);
-    }
-    Ok((ep_size.expect("non-empty episode"), encoded))
+        let size = cfg.target_size.unwrap_or([img.width, img.height]);
+        Ok((size, encode_owned_frame(img, cfg.codec, cfg.jpeg_quality)?))
+    };
+    let (size, first) = load(0, None)?;
+    let rest = try_map_frames(ep.frame_paths.len() - 1, |i| Ok(load(i + 1, Some(size))?.1))?;
+    Ok((size, std::iter::once(first).chain(rest).collect()))
 }
 
 fn write_loose_episode(

@@ -8,8 +8,8 @@ use crate::image::Image;
 use crate::synthetic::math;
 use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    Environment, clone_bg, define_env, entity, flat_paint, impl_env_common, parse_car_action, shaded_paint,
-    step_out,
+    Backdrop, Environment, FrameCanvas, define_env, entity, flat_paint, impl_env_common, parse_car_action,
+    shaded_paint, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::TAU;
@@ -117,7 +117,7 @@ impl DriveEnv {
                 };
             }
         }
-        self.bg_cache = std::sync::Arc::new(c);
+        self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
     }
 }
 
@@ -222,7 +222,7 @@ impl Environment for DriveEnv {
 
     fn render(&self) -> Image {
         let s = &self.s;
-        let mut canvas = clone_bg(&self.bg_cache);
+        let mut canvas = FrameCanvas::new(&self.bg_cache);
         let gate_r = (self.base.min_dim() * 0.044).max(3.0);
         for (i, &g) in s.gates.iter().enumerate() {
             let (col, r) = if i == s.next_gate {

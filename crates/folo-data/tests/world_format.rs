@@ -316,3 +316,68 @@ fn corrupt_fep_shards_and_manifest_mismatches_are_rejected() {
     let rep = check_world(&ds_dir, &WorldCheckOptions::default()).unwrap();
     assert!(rep.issues.iter().any(|i| i.kind == WorldCheckKind::CorruptShard), "{:?}", rep.issues);
 }
+
+/// Shards this large are read, written and hashed on several threads.
+#[test]
+fn a_large_shard_has_the_byte_by_byte_digest_and_loads_exactly() {
+    let dir = TestDir::new("world-fep-large");
+    let path = dir.join("large.fep");
+    let frames: Vec<Vec<u8>> = (0..80usize)
+        .map(|f| (0..320 * 240 * 3).map(|i| (i * (f + 3) + i / 251 + f) as u8).collect())
+        .collect();
+    let mut writer = FepWriter::create(&path, fep_header(FrameCodec::RawRgb24, false, 4, 320, 240)).unwrap();
+    for (id, frames) in [("a", &frames[..2]), ("b", &frames[2..])] {
+        let n = frames.len() - 1;
+        let (rewards, dones) = (vec![0.5; n], vec![DoneFlag::Running; n]);
+        write_fep_ep(&mut writer, id, [320, 240], frames, &vec![1; n], Some(&rewards), Some(&dones));
+    }
+    let header = writer.finish().unwrap();
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() > 16 << 20);
+    let digest = bytes[64..]
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    assert_eq!(header.payload_hash, digest);
+    let shard = FepShard::open(&path).unwrap();
+    shard.verify_digest().unwrap();
+    for (i, want) in frames.iter().enumerate() {
+        let (ep, frame) = if i < 2 { (0, i) } else { (1, i - 2) };
+        assert!(shard.frame_bytes(ep, frame).unwrap() == want.as_slice(), "{i}");
+    }
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    assert!(FepShard::from_bytes(bytes.into()).unwrap().verify_digest().is_err());
+}
+
+#[test]
+fn bad_frames_are_reported_in_order_although_frames_are_decoded_in_parallel() {
+    let root = TestDir::new("world-bad-frames");
+    let bad = [7usize, 20, 31, 95];
+    let frames: Vec<_> =
+        (0..120).map(|f| (!bad.contains(&f)).then(|| synth_frame(16, 16, f as u8))).collect();
+    let steps = "{\"action\":0,\"reward\":0.5,\"done\":0}\n".repeat(119);
+    write_loose_ep(&root.join("episodes/train/ep"), &frames, &steps, None);
+    write_discrete_world_manifest(
+        root.path(),
+        WorldStorage::Frames,
+        FrameCodec::Png,
+        [16, 16],
+        &["a", "b", "c"],
+        true,
+        train_splits(&["episodes/train"]),
+    );
+    let out = TestDir::new("world-bad-frames-out");
+    for codec in [FrameCodec::RawRgb24, FrameCodec::Jpeg] {
+        let to = out.join(format!("{codec:?}"));
+        let err = pack_frames_to_fep(root.path(), &to, codec, 90, None).unwrap_err().to_string();
+        assert!(err.contains("000007.png"), "{err}");
+    }
+    let report = check_world(root.path(), &WorldCheckOptions::default()).unwrap();
+    let found: Vec<String> = report
+        .issues
+        .iter()
+        .filter_map(|i| i.file.file_name()?.to_str()?.strip_suffix(".png").map(str::to_owned))
+        .collect();
+    assert_eq!(found, bad.map(|f| format!("{f:06}")));
+}

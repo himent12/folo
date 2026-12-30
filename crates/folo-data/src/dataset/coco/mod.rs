@@ -1,6 +1,7 @@
 //! COCO instances JSON.
 
 mod parse;
+mod pieces;
 
 use super::{
     Candidate, Format, IssueKind, LabelSource, LoadReport, LoadedDataset, OpenOptions, Split, files_with_ext,
@@ -10,6 +11,7 @@ use crate::world::{bail_fmt, guard_io};
 use parse::{IdKey, ParsedBbox, ParsedImage, ParsedScore, Sections, whole_number_value};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// Ordinary words that contain `val` or `test` and name no split.
@@ -60,7 +62,6 @@ pub(crate) fn find_jsons(dir: &Path) -> Vec<(Split, PathBuf)> {
 }
 
 fn looks_like_coco(p: &Path) -> bool {
-    use std::io::Read;
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     if name.contains("coco") || name.starts_with("instances") || name.contains("annotations") {
         return true;
@@ -234,14 +235,14 @@ pub(crate) fn read_annotations(
                 }
             }
         }
-        let (mut anns, mut has_scores) = (Vec::with_capacity(sections.annotations.len()), false);
-        for a in sections.annotations {
+        let (mut anns, mut has_scores) =
+            (Vec::with_capacity(sections.annotations.iter().map(Vec::len).sum()), false);
+        for a in sections.annotations.into_iter().flatten() {
             let score = match a.score {
                 ParsedScore::Missing => None,
-                ParsedScore::Valid(v) => Some(super::soft_scores::validate_score(
-                    v,
-                    &format!("{} annotation score", crate::paths::shown(&path)),
-                )?),
+                ParsedScore::Valid(v) => Some(super::soft_scores::validate_score(v, || {
+                    format!("{} annotation score", crate::paths::shown(&path))
+                })?),
                 ParsedScore::Invalid(desc) => bail_fmt!(
                     "{}: annotation `score` must be a finite number in (0.0, 1.0], got {desc}",
                     crate::paths::shown(&path)
@@ -446,12 +447,37 @@ mod gt {
     }
 }
 
+/// Parses the file from memory, which is much faster, unless it is large next to the `free` memory or does not fit
+/// there. The text is dropped before this returns.
+fn parse_ground_truth(mut file: std::fs::File, free: impl Fn() -> u64) -> serde_json::Result<gt::File> {
+    const SMALL: u64 = 16 << 20;
+    let in_memory = |file: &mut std::fs::File| {
+        let len = file.metadata().ok().filter(std::fs::Metadata::is_file)?.len();
+        // An allocation seldom fails where the system promises more memory than it has, so ask first.
+        if len > SMALL && len > free() / 4 {
+            return None;
+        }
+        crate::read::read_open(file).ok()
+    };
+    if let Some(bytes) = in_memory(&mut file) {
+        let parse = |text| pieces::ground_truth(text).or_else(|| serde_json::from_str(text).ok());
+        // Reading from a stream counts the columns in its messages a little differently.
+        return std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(parse)
+            .map_or_else(|| serde_json::from_reader(&bytes[..]), Ok);
+    }
+    // A pipe cannot go back, but was not read either.
+    let _ = file.rewind();
+    serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file))
+}
+
 /// Reads a COCO instances file strictly, keeping crowd regions and areas.
 pub fn read_coco_ground_truth(path: impl AsRef<Path>) -> Result<CocoGroundTruth> {
     let path = path.as_ref();
     guard_io(path)?;
     let file = std::fs::File::open(path).map_err(|e| DataError::io(path, e))?;
-    let f: gt::File = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file))
+    let f = parse_ground_truth(file, crate::ram_cache::available_memory)
         .map_err(|e| DataError::Format(format!("{}: not a COCO instances file: {e}", path.display())))?;
     let (mut index, mut images) =
         (HashMap::with_capacity(f.images.len()), Vec::with_capacity(f.images.len()));
@@ -524,6 +550,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ground_truth_is_the_same_from_memory_and_from_a_stream() {
+        let dir = folo_test_support::TestDir::new("coco-gt-memory");
+        let path = dir.join("gt.json");
+        let anns = |n: usize| {
+            let ann = |i| format!(r#"{{"image_id":{},"category_id":1,"bbox":[0,1,2,{i}]}}"#, i % 9);
+            (0..n).map(ann).collect::<Vec<_>>().join(",\n")
+        };
+        let large = anns(400_000);
+        for (text, len) in [
+            (format!(r#"{{"images":[],"annotations":[{large}]}}"#), Some(400_000)),
+            (format!(r#"{{"images":[],"annotations":[{}]}}"#, anns(3)), Some(3)),
+            (format!(r#"{{"images":[],"annotations":[{large}],}}"#), None),
+            (format!(r#"{{"images":[],"annotations":[{},{{}}]}}"#, anns(3)), None),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let want = serde_json::from_reader::<_, gt::File>(text.as_bytes());
+            for free in [0, u64::MAX] {
+                let got = parse_ground_truth(std::fs::File::open(&path).unwrap(), || free);
+                match (got, &want) {
+                    (Ok(got), Ok(want)) => {
+                        let boxes = |f: &gt::File| {
+                            f.annotations.iter().map(|a| (a.image_id, a.bbox)).collect::<Vec<_>>()
+                        };
+                        assert!(boxes(&got) == boxes(want) && Some(got.annotations.len()) == len);
+                    }
+                    (Err(got), Err(want)) => assert!(len.is_none() && got.to_string() == want.to_string()),
+                    _ => panic!("{len:?} with {free} bytes free"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn streaming_parse_matches_value_parse_and_id_keys() {
         let cases = [
             r#"{"images":[{"id":1,"file_name":"a.jpg","width":640,"height":480,"coco_url":"http://x"}],"annotations":[{"id":1,"image_id":1,"category_id":2,"bbox":[0,0,10,10],"segmentation":[[0,0,1,1]],"iscrowd":0}],"categories":[{"id":2,"name":"x"}]}"#,
@@ -549,17 +608,17 @@ mod tests {
                 Sections::parse(c.as_bytes()).unwrap(),
                 Sections::parse_value(serde_json::from_str(c).unwrap()).unwrap(),
             );
+            let (a_anns, b_anns) = (
+                a.annotations.iter().flatten().collect::<Vec<_>>(),
+                b.annotations.iter().flatten().collect::<Vec<_>>(),
+            );
             assert_eq!(
                 a.images.as_ref().map(|v| v.iter().map(img_key).collect::<Vec<_>>()),
                 b.images.as_ref().map(|v| v.iter().map(img_key).collect::<Vec<_>>()),
                 "{c}"
             );
-            assert_eq!(
-                (a.categories, a.annotations.len()),
-                (b.categories.clone(), b.annotations.len()),
-                "{c}"
-            );
-            for (x, y) in a.annotations.iter().zip(&b.annotations) {
+            assert_eq!((a.categories, a_anns.len()), (b.categories.clone(), b_anns.len()), "{c}");
+            for (x, y) in a_anns.iter().zip(&b_anns) {
                 assert_eq!(
                     (&x.image_id, x.category_id, &x.bbox, x.iscrowd, &x.score),
                     (&y.image_id, y.category_id, &y.bbox, y.iscrowd, &y.score),
@@ -568,7 +627,7 @@ mod tests {
             }
             let ca = Sections::parse_categories(c.as_bytes()).unwrap();
             assert_eq!(
-                (ca.images.is_some(), ca.categories, ca.annotations.is_empty()),
+                (ca.images.is_some(), ca.categories, ca.annotations.iter().flatten().count() == 0),
                 (b.images.is_some(), b.categories, true)
             );
         }
@@ -588,10 +647,11 @@ mod tests {
     fn tolerant_parse_overflow_utf8_iscrowd_and_markers() {
         let json = br#"{"images":[{"id":1,"file_name":"a.jpg","width":100,"height":100},{"id":2,"file_name":"b.jpg","width":100,"height":100}],"annotations":[{"id":1,"image_id":1,"category_id":0,"bbox":[0,0,1e400,2]},{"id":2,"image_id":2,"category_id":0,"bbox":[1,2,10,10]}],"categories":[{"id":0,"name":"c"}]}"#;
         let parsed = Sections::parse(json).unwrap();
-        assert_eq!((parsed.images.unwrap().len(), parsed.annotations.len()), (2, 2));
-        assert!(parsed.annotations[0].image_id.is_none() && !parsed.annotations[0].text.is_empty());
+        let anns = &parsed.annotations[0];
+        assert_eq!((parsed.images.unwrap().len(), anns.len()), (2, 2));
+        assert!(anns[0].image_id.is_none() && !anns[0].text.is_empty());
         assert_eq!(
-            (&parsed.annotations[1].image_id, &parsed.annotations[1].bbox),
+            (&anns[1].image_id, &anns[1].bbox),
             (&Some(IdKey::Int(2)), &ParsedBbox::Valid([1.0, 2.0, 10.0, 10.0]))
         );
 
@@ -618,7 +678,9 @@ mod tests {
         let (full, cats) =
             (Sections::parse(train_json).unwrap(), Sections::parse_categories(train_json).unwrap());
         assert_eq!((cats.images.is_some(), cats.categories), (full.images.is_some(), full.categories));
-        assert!(cats.images.as_ref().is_some_and(Vec::is_empty) && cats.annotations.is_empty());
+        assert!(
+            cats.images.as_ref().is_some_and(Vec::is_empty) && cats.annotations.iter().all(Vec::is_empty)
+        );
         let (tp, vp) = (dir.join("instances_train.json"), dir.join("instances_val2.json"));
         std::fs::write(&tp, train_json).unwrap();
         std::fs::write(&vp, br#"{"images":[{"id":2,"file_name":"b.png","width":20,"height":20}],"annotations":[{"id":2,"image_id":2,"category_id":7,"bbox":[1,1,5,5]}],"categories":[{"id":7,"name":"dog"}]}"#).unwrap();
@@ -641,7 +703,7 @@ mod tests {
                 r#"{{"images":[{{"id":1,"file_name":"a.png","width":20,"height":20}}],"annotations":[{{"id":1,"image_id":1,"category_id":1,"bbox":[{marker},2,10,10]}}],"categories":[{{"id":1,"name":"cat"}}]}}"#
             );
             assert!(matches!(
-                Sections::parse(j.as_bytes()).unwrap().annotations[0].bbox,
+                Sections::parse(j.as_bytes()).unwrap().annotations[0][0].bbox,
                 ParsedBbox::Invalid(_)
             ));
             let mp = dir.join(format!("marker_{i}.json"));

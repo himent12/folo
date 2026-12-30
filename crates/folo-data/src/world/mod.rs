@@ -4,6 +4,7 @@ pub mod augment;
 pub mod boxes;
 pub mod check;
 pub mod dataset;
+mod digest;
 pub mod env;
 pub mod import;
 pub mod loader;

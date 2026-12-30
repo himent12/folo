@@ -8,6 +8,7 @@ use super::{
 use crate::error::{DataError, Result, read_string_guarded};
 use crate::image::is_image_path;
 use crate::world::bail_fmt;
+use rayon::prelude::*;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -57,6 +58,43 @@ impl LabelPaths {
                 .strip_prefix(&self.root)
                 .is_ok_and(|below| !below.components().any(|c| c.as_os_str() == OsStr::new("images")));
         if beside { image.with_extension("txt") } else { label_path_for(image) }
+    }
+
+    /// [`Self::of`] for a run of images, which are mostly in the same folder as the one before.
+    pub(crate) fn run(&self) -> LabelRun<'_> {
+        LabelRun { paths: self, image_dir: PathBuf::new(), label_dir: None }
+    }
+}
+
+pub(crate) struct LabelRun<'a> {
+    paths: &'a LabelPaths,
+    image_dir: PathBuf,
+    /// The label folder of the images in `image_dir`; `None` before the first image.
+    label_dir: Option<PathBuf>,
+}
+
+impl LabelRun<'_> {
+    /// The label path of `image`, and whether the image's folder differs from the one before.
+    pub(crate) fn next(&mut self, image: &Path) -> (PathBuf, bool) {
+        // Only a file called `images` has a label path that does not follow from its folder's.
+        let parts = image.parent().zip(image.file_name()).filter(|(_, n)| *n != OsStr::new("images"));
+        let Some((dir, name)) = parts.filter(|_| !self.paths.beside) else {
+            self.label_dir = None;
+            return (self.paths.of(image), true);
+        };
+        if let Some(labels) =
+            self.label_dir.as_ref().filter(|_| dir.as_os_str() == self.image_dir.as_os_str())
+        {
+            let mut label = PathBuf::with_capacity(labels.as_os_str().len() + name.len() + 5);
+            label.push(labels);
+            label.push(name);
+            label.set_extension("txt");
+            return (label, false);
+        }
+        let label = label_path_for(image);
+        self.image_dir = dir.to_path_buf();
+        self.label_dir = label.parent().map(Path::to_path_buf);
+        (label, true)
     }
 }
 
@@ -123,6 +161,7 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
     crate::unfinished::check(&root)?;
     let names = parse_names(&v, yaml)?;
     let mut splits: BTreeMap<Split, Vec<PathBuf>> = BTreeMap::new();
+    let mut found: Vec<(Split, std::result::Result<PathBuf, String>)> = Vec::new();
     for (split, keys) in
         [(Split::Train, &["train"][..]), (Split::Val, &["val", "valid"][..]), (Split::Test, &["test"][..])]
     {
@@ -132,20 +171,25 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
             Value::Sequence(seq) => seq.iter().filter_map(scalar_string).collect(),
             other => scalar_string(other).into_iter().collect(),
         };
-        let mut images = Vec::new();
-        for src in sources.into_iter().filter(|s| !s.is_empty()) {
-            match resolve(&root, &yaml_dir, &src) {
-                Some(p) => {
-                    collect_images(&p, &root, &mut images, &mut report);
-                    deps.push(p);
-                }
-                None => {
-                    report.push(IssueKind::Other, yaml, format!("{split} path {src:?} does not exist"));
-                    deps.push(root.join(&src));
-                }
+        splits.insert(split, Vec::new());
+        found.extend(
+            sources
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(|src| (split, resolve(&root, &yaml_dir, &src).ok_or(src))),
+        );
+    }
+    let walked = collect_all(found.iter().map(|(_, src)| src.as_deref().ok()).collect(), &root);
+    for ((split, src), (images, walk)) in found.into_iter().zip(walked) {
+        report.issues.extend(walk.issues);
+        splits.entry(split).or_default().extend(images);
+        match src {
+            Ok(p) => deps.push(p),
+            Err(src) => {
+                report.push(IssueKind::Other, yaml, format!("{split} path {src:?} does not exist"));
+                deps.push(root.join(&src));
             }
         }
-        splits.insert(split, images);
     }
     if splits.is_empty() && looks_like_yolo_dir(&root) {
         let mut scan = scan_dir(&root);
@@ -169,20 +213,21 @@ pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
 }
 
 pub(crate) fn scan_dir(root: &Path) -> YoloScan {
-    let (mut report, mut splits, images, mut found) =
-        (LoadReport::default(), BTreeMap::new(), root.join("images"), false);
-    for (split, name) in
+    let (mut report, mut splits, images) =
+        (LoadReport::default(), BTreeMap::<Split, Vec<PathBuf>>::new(), root.join("images"));
+    let mut dirs: Vec<(Split, PathBuf)> =
         [(Split::Train, "train"), (Split::Val, "val"), (Split::Val, "valid"), (Split::Test, "test")]
-    {
-        for dir in [images.join(name), root.join(name).join("images")] {
-            if dir.is_dir() {
-                collect_images(&dir, root, splits.entry(split).or_default(), &mut report);
-                found = true;
-            }
-        }
+            .into_iter()
+            .flat_map(|(split, name)| [(split, images.join(name)), (split, root.join(name).join("images"))])
+            .filter(|(_, dir)| dir.is_dir())
+            .collect();
+    if dirs.is_empty() && images.is_dir() {
+        dirs.push((Split::Train, images));
     }
-    if !found && images.is_dir() {
-        collect_images(&images, root, splits.entry(Split::Train).or_default(), &mut report);
+    let walked = collect_all(dirs.iter().map(|(_, dir)| Some(dir.as_path())).collect(), root);
+    for ((split, _), (images, walk)) in dirs.into_iter().zip(walked) {
+        report.issues.extend(walk.issues);
+        splits.entry(split).or_default().extend(images);
     }
     let names = ["classes.txt", "labels/classes.txt"]
         .into_iter()
@@ -229,11 +274,14 @@ pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Re
     let mut built: BTreeMap<Split, Vec<super::ImageEntry>> = BTreeMap::new();
     for (split, images) in splits {
         let mut candidates = Vec::with_capacity(images.len());
+        let mut run = labels.run();
         for image in images {
-            let label = labels.of(&image);
-            for dir in [crate::paths::parent_dir(&image), crate::paths::parent_dir(&label)] {
-                if !deps.contains(dir) {
-                    deps.insert(dir.to_path_buf());
+            let (label, new_folder) = run.next(&image);
+            if new_folder {
+                for dir in [crate::paths::parent_dir(&image), crate::paths::parent_dir(&label)] {
+                    if !deps.contains(dir) {
+                        deps.insert(dir.to_path_buf());
+                    }
                 }
             }
             candidates.push(Candidate { image, labels: LabelSource::Yolo(label) });
@@ -311,6 +359,18 @@ fn resolve(root: &Path, yaml_dir: &Path, src: &str) -> Option<PathBuf> {
         .find(|c| c.exists())
 }
 
+/// [`collect_images`] of each source, several at a time, with the problems found (nothing for `None`).
+fn collect_all(sources: Vec<Option<&Path>>, root: &Path) -> Vec<(Vec<PathBuf>, LoadReport)> {
+    let collect = |src: Option<&Path>| {
+        let (mut images, mut report) = (Vec::new(), LoadReport::default());
+        if let Some(src) = src {
+            collect_images(src, root, &mut images, &mut report);
+        }
+        (images, report)
+    };
+    sources.into_par_iter().map(collect).collect()
+}
+
 fn collect_images(src: &Path, root: &Path, out: &mut Vec<PathBuf>, report: &mut LoadReport) {
     if let Err(e) = crate::guard::check(src) {
         report.push(IssueKind::Other, src, format!("cannot read image source: {e}"));
@@ -340,7 +400,7 @@ fn collect_images(src: &Path, root: &Path, out: &mut Vec<PathBuf>, report: &mut 
                 Err(err) => report.push(IssueKind::Other, e.path(), format!("cannot read image: {err}")),
             }
         }
-        found.sort();
+        super::files::sort_below(src, &mut found);
         out.extend(found);
     } else if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
         let text = match std::fs::read_to_string(src) {

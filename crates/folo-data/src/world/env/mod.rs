@@ -6,6 +6,7 @@ pub mod breakout;
 pub mod drive;
 pub mod flight3d;
 pub mod fps3d;
+pub(crate) mod frame;
 pub mod pacman;
 pub mod pong;
 pub mod procedural;
@@ -16,10 +17,11 @@ pub mod snake;
 use crate::error::{DataError, Result};
 use crate::image::Image;
 use crate::rng::Rng;
-use crate::synthetic::raster::Canvas;
+use crate::synthetic::raster::{Canvas, Surface, round_u8};
 use crate::world::boxes::{FrameBox, entities_to_frame_boxes, env_entity_classes, rect_to_frame_box};
 use crate::world::types::{Action, ActionSpace, DoneFlag, EntityState, StepInfo, StepOut, event};
 
+pub(crate) use frame::{Backdrop, FrameCanvas};
 pub use procedural::{
     ContinuousControlMode, ProceduralActionBinding, ProceduralBackdrop, ProceduralContactEffect,
     ProceduralContactRule, ProceduralDomainRandConfig, ProceduralEntitySpec, ProceduralEnv,
@@ -146,31 +148,25 @@ pub fn create_env(name: &str, cfg: EnvConfig) -> Result<Box<dyn Environment>> {
     }
 }
 
-/// Shared helper: fills an axis-aligned rectangle `[x0, x1) x [y0, y1)` on a [`Canvas`] in normalized `[0, 1]` RGB.
+/// Shared helper: fills an axis-aligned rectangle `[x0, x1) x [y0, y1)` on a [`Surface`] in normalized `[0, 1]` RGB.
 pub(crate) fn fill_canvas_rect(
-    canvas: &mut Canvas,
+    canvas: &mut impl Surface,
     x0: usize,
     y0: usize,
     x1: usize,
     y1: usize,
     rgb: [f32; 3],
 ) {
-    let ((x0, x1), (y0, y1)) = ((x0.min(canvas.w), x1.min(canvas.w)), (y0.min(canvas.h), y1.min(canvas.h)));
-    for y in y0..y1 {
-        canvas.px[y * canvas.w + x0..y * canvas.w + x1].fill(rgb);
+    let (w, h) = canvas.size();
+    let (x0, x1) = (x0.min(w), x1.min(w));
+    for y in y0.min(h)..y1.min(h) {
+        canvas.span(y, x0, x1).fill(rgb);
     }
 }
 
 #[inline]
-pub(crate) fn clone_bg(bg: &Canvas) -> Canvas {
-    let mut c = Canvas::new(0, 0);
-    c.copy_from(bg);
-    c
-}
-
-#[inline]
-pub(crate) fn empty_bg() -> std::sync::Arc<Canvas> {
-    std::sync::Arc::new(Canvas::new(0, 0))
+pub(crate) fn empty_bg() -> std::sync::Arc<Backdrop> {
+    std::sync::Arc::new(Backdrop::new(Canvas::new(0, 0)))
 }
 
 #[derive(Clone, Copy)]
@@ -315,7 +311,7 @@ pub(crate) fn circle_aabb_hit_normal(
 }
 
 pub(crate) fn draw_top_hud_bar(
-    canvas: &mut Canvas,
+    canvas: &mut impl Surface,
     w: usize,
     hud_h: usize,
     frac: f32,
@@ -408,20 +404,65 @@ pub(crate) fn flat_paint(color: [f32; 3]) -> crate::synthetic::raster::Paint {
     crate::synthetic::raster::Paint { color, shade: 0.0, shadow: ([0.0, 0.0], 0.0), rim: 0.0 }
 }
 
+/// Fills a row (or part of one) of whole RGB24 pixels.
+#[inline]
+pub(crate) fn fill_rgb(row: &mut [u8], rgb: [u8; 3]) {
+    let block = [rgb; 16];
+    let block = block.as_flattened();
+    if let Some(last) = row.len().checked_sub(block.len()) {
+        row.as_chunks_mut::<48>().0.iter_mut().for_each(|b| b.copy_from_slice(block));
+        // Overlaps the block before, in step with it: rows are whole pixels.
+        row[last..].copy_from_slice(block);
+    } else {
+        row.as_chunks_mut::<3>().0.fill(rgb);
+    }
+}
+
 pub(crate) fn fill_rect_u8(data: &mut [u8], [w, h]: [usize; 2], r: [usize; 4], rgb: [u8; 3]) {
     let (x0, y0, x1, y1) = (r[0].min(w), r[1].min(h), r[2].min(w), r[3].min(h));
     for y in y0..y1 {
         if x0 < x1 {
-            data[(y * w + x0) * 3..(y * w + x1) * 3].as_chunks_mut::<3>().0.fill(rgb);
+            fill_rgb(&mut data[(y * w + x0) * 3..(y * w + x1) * 3], rgb);
         }
     }
+}
+
+/// From this magnitude on, every `f32` is a whole number.
+const WHOLE_F32: f32 = 8_388_608.0;
+
+/// `x as i32`. The compiler does not vectorise the saturating cast, but it does these selects.
+#[inline(always)]
+fn trunc_i32(x: f32) -> i32 {
+    const TOP: f32 = 2_147_483_520.0;
+    let c = if x > -2_147_483_648.0 { x } else { -2_147_483_648.0 };
+    let c = if c < TOP { c } else { TOP };
+    // SAFETY: `c` is a number in `i32`'s range: a NaN fails `x > ..`.
+    let t = unsafe { c.to_int_unchecked::<i32>() };
+    let t = if x > TOP { i32::MAX } else { t };
+    if x.is_nan() { 0 } else { t }
+}
+
+/// `x.floor() as i32`. `f32::floor` is a library call on x86-64 without SSE4.1, too slow for every pixel.
+#[inline(always)]
+pub(crate) fn floor_i32(x: f32) -> i32 {
+    let t = trunc_i32(x);
+    t - i32::from((t as f32 > x) & (x.abs() < WHOLE_F32))
+}
+
+/// `x.rem_euclid(1.0)` for finite `x`, without the library call. A zero may have the other sign.
+#[inline(always)]
+pub(crate) fn fract_euclid(x: f32) -> f32 {
+    let small = if x.abs() < WHOLE_F32 { x } else { 0.0 };
+    // SAFETY: `small` is a number far inside `i32`'s range.
+    let r = small - unsafe { small.to_int_unchecked::<i32>() } as f32;
+    if r < 0.0 { r + 1.0 } else { r }
 }
 
 #[inline]
 pub(crate) fn lerp_rgb_u8(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
-    std::array::from_fn(|i| (a[i] as f32 * inv + b[i] as f32 * t).round().clamp(0.0, 255.0) as u8)
+    std::array::from_fn(|i| round_u8(a[i] as f32 * inv + b[i] as f32 * t))
 }
 
 #[inline]
@@ -595,7 +636,7 @@ pub(crate) fn parse_4dir(action: &Action) -> Option<(i32, i32)> {
 }
 
 pub(crate) fn draw_hud_bar(
-    canvas: &mut Canvas,
+    canvas: &mut impl Surface,
     [x0, y0, w, h]: [usize; 4],
     frac: f32,
     bg: [f32; 3],
@@ -668,7 +709,7 @@ macro_rules! define_env {
         pub struct $name {
             base: $crate::world::env::EnvBase,
             s: $state,
-            bg_cache: std::sync::Arc<$crate::synthetic::raster::Canvas>,
+            bg_cache: std::sync::Arc<$crate::world::env::Backdrop>,
         }
         impl $name {
             #[doc = $ndoc]
@@ -690,7 +731,7 @@ macro_rules! define_env {
             base: $crate::world::env::EnvBase,
             continuous: bool,
             s: $state,
-            bg_cache: std::sync::Arc<$crate::synthetic::raster::Canvas>,
+            bg_cache: std::sync::Arc<$crate::world::env::Backdrop>,
         }
         impl $name {
             #[doc = $ndoc]
@@ -774,3 +815,27 @@ macro_rules! finish_step {
     }};
 }
 pub(crate) use finish_step;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libm_free_floor_and_fract_match_std() {
+        let near = (-3000..3000).flat_map(|i| {
+            let v = i as f32 * 0.125;
+            [v, v.next_up(), v.next_down()]
+        });
+        let far = [8_388_607.5, 8_388_608.0, 2_147_483_648.0, 3e9, 1e30, 1e-40, 0.0];
+        for v in near.chain(far.into_iter().flat_map(|v: f32| [v, -v])) {
+            assert_eq!(floor_i32(v), v.floor() as i32, "floor {v}");
+            assert_eq!(fract_euclid(v), v.rem_euclid(1.0), "fract {v}");
+        }
+        assert_eq!((floor_i32(f32::NAN), floor_i32(f32::INFINITY)), (0, i32::MAX));
+        for w in [0, 1, 15, 16, 17, 40] {
+            let mut row = vec![0u8; w * 3];
+            fill_rgb(&mut row, [1, 2, 3]);
+            assert!(row.as_chunks::<3>().0.iter().all(|&p| p == [1, 2, 3]));
+        }
+    }
+}

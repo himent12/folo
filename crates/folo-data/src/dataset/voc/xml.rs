@@ -1,28 +1,30 @@
 //! Minimal, strict, zero-dependency XML parser for Pascal VOC annotation files.
 
+use std::borrow::Cow;
+
 const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Element {
-    pub name: String,
-    pub text: String,
-    pub children: Vec<Element>,
+pub(crate) struct Element<'a> {
+    pub name: &'a str,
+    pub text: Cow<'a, str>,
+    pub children: Vec<Element<'a>>,
 }
 
-impl Element {
-    pub fn child(&self, name: &str) -> Option<&Element> {
+impl<'a> Element<'a> {
+    pub fn child(&self, name: &str) -> Option<&Element<'a>> {
         self.children.iter().find(|c| c.name == name)
     }
     pub fn child_text(&self, name: &str) -> Option<&str> {
         self.child(name).map(|c| c.text.trim())
     }
-    pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> {
+    pub fn children_named<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b Element<'a>> {
         self.children.iter().filter(move |c| c.name == name)
     }
 }
 
 /// Parses one XML document into its root [`Element`].
-pub(crate) fn parse_document(input: &str) -> Result<Element, String> {
+pub(crate) fn parse_document(input: &str) -> Result<Element<'_>, String> {
     let mut p = Parser::new(super::super::labels::strip_bom(input));
     p.skip_misc(true)?;
     if p.is_eof() {
@@ -55,31 +57,36 @@ pub(crate) fn escape_text(text: &str) -> String {
     out
 }
 
-fn decode_char_ref(num: &str, digits: &str, radix: u32, kind: &str, line: usize) -> Result<char, String> {
+fn decode_char_ref(
+    num: &str,
+    digits: &str,
+    radix: u32,
+    kind: &str,
+    line: impl Fn() -> usize,
+) -> Result<char, String> {
     let valid_digit = |b: u8| if radix == 16 { b.is_ascii_hexdigit() } else { b.is_ascii_digit() };
+    let invalid = || format!("line {}: invalid {kind} character reference '&{num};'", line());
     if digits.is_empty() || !digits.bytes().all(valid_digit) {
-        return Err(format!("line {line}: invalid {kind} character reference '&{num};'"));
+        return Err(invalid());
     }
-    let code = u32::from_str_radix(digits, radix)
-        .map_err(|_| format!("line {line}: invalid {kind} character reference '&{num};'"))?;
-    valid_xml_char(code).ok_or_else(|| format!("line {line}: invalid XML code point '&{num};'"))
+    let code = u32::from_str_radix(digits, radix).map_err(|_| invalid())?;
+    valid_xml_char(code).ok_or_else(|| format!("line {}: invalid XML code point '&{num};'", line()))
 }
 
 /// Decodes XML character entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#...;`, `&#x...;`).
-pub(crate) fn decode_entities(raw: &str, line: usize) -> Result<String, String> {
+/// `line_at` gives the line of a position in `raw`. Only messages need it.
+pub(crate) fn decode_entities(raw: &str, line_at: impl Fn(usize) -> usize) -> Result<Cow<'_, str>, String> {
     if !raw.contains('&') {
-        return Ok(raw.to_string());
+        return Ok(Cow::Borrowed(raw));
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
-    let mut cur_line = line;
     while let Some(amp) = rest.find('&') {
-        let prefix = &rest[..amp];
-        cur_line += prefix.bytes().filter(|&b| b == b'\n').count();
-        out.push_str(prefix);
+        let line = || line_at(raw.len() - rest.len() + amp);
+        out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
         let Some(semi) = after.find(';') else {
-            return Err(format!("line {cur_line}: unterminated XML entity starting with '&'"));
+            return Err(format!("line {}: unterminated XML entity starting with '&'", line()));
         };
         let entity = &after[..semi];
         let ch = match entity {
@@ -89,18 +96,16 @@ pub(crate) fn decode_entities(raw: &str, line: usize) -> Result<String, String> 
             "quot" => '"',
             "apos" => '\'',
             num if let Some(hex) = num.strip_prefix("#x").or_else(|| num.strip_prefix("#X")) => {
-                decode_char_ref(num, hex, 16, "hex", cur_line)?
+                decode_char_ref(num, hex, 16, "hex", line)?
             }
-            num if let Some(dec) = num.strip_prefix('#') => {
-                decode_char_ref(num, dec, 10, "numeric", cur_line)?
-            }
-            other => return Err(format!("line {cur_line}: unknown XML entity '&{other};'")),
+            num if let Some(dec) = num.strip_prefix('#') => decode_char_ref(num, dec, 10, "numeric", line)?,
+            other => return Err(format!("line {}: unknown XML entity '&{other};'", line())),
         };
         out.push(ch);
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 /// Validates a Unicode scalar value against XML 1.0 `Char`.
@@ -114,12 +119,11 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    line: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, bytes: src.as_bytes(), pos: 0, line: 1 }
+        Self { src, bytes: src.as_bytes(), pos: 0 }
     }
     fn is_eof(&self) -> bool {
         self.pos >= self.bytes.len()
@@ -134,25 +138,24 @@ impl<'a> Parser<'a> {
         self.rest().starts_with(s)
     }
     fn err(&self, msg: impl std::fmt::Display) -> String {
-        format!("line {}: {msg}", self.line)
+        format!("line {}: {msg}", self.line_at(self.pos))
+    }
+    /// The 1-based line of a byte position. Only messages need it, so lines are not counted while parsing.
+    fn line_at(&self, pos: usize) -> usize {
+        1 + self.bytes[..pos].iter().filter(|&&b| b == b'\n').count()
     }
 
-    fn advance(&mut self, n: usize) {
-        self.line += self.bytes[self.pos..self.pos + n].iter().filter(|&&b| b == b'\n').count();
-        self.pos += n;
-    }
-
-    fn expect_byte(&mut self, expected: u8, msg: &str) -> Result<(), String> {
-        if self.peek() != Some(expected) {
-            return Err(self.err(msg));
+    fn expect_byte<M: std::fmt::Display>(&mut self, want: u8, msg: impl FnOnce() -> M) -> Result<(), String> {
+        if self.peek() != Some(want) {
+            return Err(self.err(msg()));
         }
-        self.advance(1);
+        self.pos += 1;
         Ok(())
     }
 
     fn skip_ws(&mut self) {
         while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
-            self.advance(1);
+            self.pos += 1;
         }
     }
 
@@ -171,20 +174,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips `prefix_len` bytes and takes the text up to `delim`. Also returns where the prefix started.
     fn take_until(
         &mut self,
         prefix_len: usize,
         delim: &str,
         unclosed: &str,
     ) -> Result<(&'a str, usize), String> {
-        let start_line = self.line;
-        self.advance(prefix_len);
+        let start = self.pos;
+        self.pos += prefix_len;
         let Some(end) = self.rest().find(delim) else {
-            return Err(format!("line {start_line}: {unclosed}"));
+            return Err(format!("line {}: {unclosed}", self.line_at(start)));
         };
         let chunk = &self.rest()[..end];
-        self.advance(end + delim.len());
-        Ok((chunk, start_line))
+        self.pos += end + delim.len();
+        Ok((chunk, start))
     }
 
     fn skip_pi(&mut self) -> Result<(), String> {
@@ -193,19 +197,19 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_comment(&mut self) -> Result<(), String> {
-        let (chunk, start_line) = self.take_until(4, "-->", "unclosed XML comment '<!--'")?;
+        let (chunk, start) = self.take_until(4, "-->", "unclosed XML comment '<!--'")?;
         if chunk.contains("--") {
-            return Err(format!("line {start_line}: '--' is not permitted inside an XML comment"));
+            return Err(format!("line {}: '--' is not permitted inside an XML comment", self.line_at(start)));
         }
         Ok(())
     }
 
     fn skip_doctype(&mut self) -> Result<(), String> {
-        let start_line = self.line;
-        self.advance("<!DOCTYPE".len());
+        let start = self.pos;
+        self.pos += "<!DOCTYPE".len();
         let (mut bracket_depth, mut quote) = (0usize, None::<u8>);
         while let Some(b) = self.peek() {
-            self.advance(1);
+            self.pos += 1;
             if let Some(q) = quote {
                 if b == q {
                     quote = None;
@@ -220,7 +224,7 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        Err(format!("line {start_line}: unclosed <!DOCTYPE declaration"))
+        Err(format!("line {}: unclosed <!DOCTYPE declaration", self.line_at(start)))
     }
 
     fn parse_name(&mut self) -> Result<&'a str, String> {
@@ -231,10 +235,10 @@ impl<'a> Parser<'a> {
         if !is_name_start(first) {
             return Err(self.err(format!("invalid XML name starting with {first:?}")));
         }
-        self.advance(first.len_utf8());
+        self.pos += first.len_utf8();
         while let Some(ch) = self.rest().chars().next() {
             if is_name_char(ch) {
-                self.advance(ch.len_utf8());
+                self.pos += ch.len_utf8();
             } else {
                 break;
             }
@@ -255,50 +259,52 @@ impl<'a> Parser<'a> {
                 Some(_) => {
                     let _ = self.parse_name()?;
                     self.skip_ws();
-                    self.expect_byte(b'=', "expected '=' after attribute name")?;
+                    self.expect_byte(b'=', || "expected '=' after attribute name")?;
                     self.skip_ws();
                     let Some(q @ (b'"' | b'\'')) = self.peek() else {
                         return Err(self.err("expected quoted attribute value"));
                     };
-                    let (raw_val, val_line) =
+                    let (raw_val, val_start) =
                         self.take_until(1, if q == b'"' { "\"" } else { "'" }, "unclosed attribute value")?;
                     if raw_val.contains('<') {
-                        return Err(format!("line {val_line}: unescaped '<' inside attribute value"));
+                        let line = self.line_at(val_start);
+                        return Err(format!("line {line}: unescaped '<' inside attribute value"));
                     }
-                    let _ = decode_entities(raw_val, val_line)?;
+                    let _ = decode_entities(raw_val, |at| self.line_at(val_start + 1 + at))?;
                 }
             }
         }
     }
 
-    fn parse_element(&mut self, depth: usize) -> Result<Element, String> {
+    fn parse_element(&mut self, depth: usize) -> Result<Element<'a>, String> {
         if depth >= MAX_DEPTH {
             return Err(self.err(format!("XML nesting exceeds maximum depth of {MAX_DEPTH}")));
         }
-        let open_line = self.line;
+        let open = self.pos;
         debug_assert_eq!(self.peek(), Some(b'<'));
-        self.advance(1);
-        let name = self.parse_name()?.to_string();
+        self.pos += 1;
+        let name = self.parse_name()?;
         self.skip_attributes()?;
         if self.starts_with("/>") {
-            self.advance(2);
-            return Ok(Element { name, text: String::new(), children: Vec::new() });
+            self.pos += 2;
+            return Ok(Element { name, text: Cow::default(), children: Vec::new() });
         }
-        self.expect_byte(b'>', &format!("expected '>' to close start tag <{name}>"))?;
+        self.expect_byte(b'>', || format!("expected '>' to close start tag <{name}>"))?;
 
-        let (mut text, mut children) = (String::new(), Vec::new());
+        let (mut text, mut children) = (Cow::default(), Vec::new());
         loop {
             if self.is_eof() {
-                return Err(format!("line {open_line}: unclosed tag <{name}>"));
+                return Err(format!("line {}: unclosed tag <{name}>", self.line_at(open)));
             }
             if self.starts_with("</") {
-                self.advance(2);
+                self.pos += 2;
                 let close_name = self.parse_name()?;
                 self.skip_ws();
-                self.expect_byte(b'>', &format!("expected '>' in closing tag </{close_name}>"))?;
+                self.expect_byte(b'>', || format!("expected '>' in closing tag </{close_name}>"))?;
                 if close_name != name {
                     return Err(self.err(format!(
-                        "mismatched closing tag </{close_name}>, expected </{name}> (opened on line {open_line})"
+                        "mismatched closing tag </{close_name}>, expected </{name}> (opened on line {})",
+                        self.line_at(open)
                     )));
                 }
                 return Ok(Element { name, text, children });
@@ -306,23 +312,32 @@ impl<'a> Parser<'a> {
                 self.skip_comment()?;
             } else if self.starts_with("<![CDATA[") {
                 let (chunk, _) = self.take_until("<![CDATA[".len(), "]]>", "unclosed <![CDATA[ section")?;
-                text.push_str(chunk);
+                push_text(&mut text, Cow::Borrowed(chunk));
             } else if self.starts_with("<?") {
                 self.skip_pi()?;
             } else if self.peek() == Some(b'<') {
                 children.push(self.parse_element(depth + 1)?);
             } else {
-                let chunk_line = self.line;
                 let start = self.pos;
                 let end = self.rest().find('<').unwrap_or(self.rest().len());
-                self.advance(end);
+                self.pos += end;
                 let raw = &self.src[start..self.pos];
                 if raw.contains("]]>") {
-                    return Err(format!("line {chunk_line}: ']]>' is not allowed in element text"));
+                    let line = self.line_at(start);
+                    return Err(format!("line {line}: ']]>' is not allowed in element text"));
                 }
-                text.push_str(&decode_entities(raw, chunk_line)?);
+                push_text(&mut text, decode_entities(raw, |at| self.line_at(start + at))?);
             }
         }
+    }
+}
+
+/// `text += more`, borrowing for as long as there is one piece.
+fn push_text<'a>(text: &mut Cow<'a, str>, more: Cow<'a, str>) {
+    if text.is_empty() {
+        *text = more;
+    } else {
+        text.to_mut().push_str(&more);
     }
 }
 
@@ -345,22 +360,21 @@ mod tests {
             <object><name><![CDATA[a < b & c]]></name><difficult>0</difficult>\n\
             <bndbox><xmin>10</xmin><ymin>20</ymin><xmax>110</xmax><ymax>220</ymax></bndbox></object>\n</annotation>\n";
         let root = parse_document(xml).unwrap();
-        assert_eq!(
-            (root.name.as_str(), root.child_text("filename")),
-            ("annotation", Some("cat & dog #1.jpg"))
-        );
+        assert_eq!((root.name, root.child_text("filename")), ("annotation", Some("cat & dog #1.jpg")));
         let obj = root.child("object").unwrap();
         assert_eq!(
             (obj.child_text("name"), obj.child("bndbox").unwrap().child_text("xmax")),
             (Some("a < b & c"), Some("110"))
         );
 
-        assert_eq!(decode_entities("&lt;&gt;&amp;&quot;&apos;&#65;&#x42;", 1).unwrap(), "<>&\"'AB");
+        // Counting lines takes a pass over the document, so only errors may ask for them.
+        let no_line = |_| unreachable!();
+        assert_eq!(decode_entities("&lt;&gt;&amp;&quot;&apos;&#65;&#x42;", no_line).unwrap(), "<>&\"'AB");
         assert_eq!(escape_text("a < b & \"c\" 'd' > e"), "a &lt; b &amp; &quot;c&quot; &apos;d&apos; &gt; e");
-        assert!(decode_entities("&unknown;", 3).unwrap_err().contains("line 3"));
-        assert!(decode_entities("&amp", 2).unwrap_err().contains("line 2"));
+        assert!(decode_entities("&unknown;", |_| 3).unwrap_err().contains("line 3"));
+        assert!(decode_entities("&amp", |_| 2).unwrap_err().contains("line 2"));
         for bad in ["&#0;", "&#+65;", "&#x+41;"] {
-            assert!(decode_entities(bad, 1).is_err(), "{bad}");
+            assert!(decode_entities(bad, |_| 1).is_err(), "{bad}");
         }
         for (doc, needle) in [
             ("", "empty"),
@@ -369,6 +383,12 @@ mod tests {
             ("<annotation><size>", "unclosed"),
             ("<annotation><!-- unclosed", "unclosed XML comment"),
             ("<annotation/> trailing", "trailing"),
+            (
+                "<annotation>\n<name>a &amp;\n\n&bad;</name></annotation>",
+                "line 4: unknown XML entity '&bad;'",
+            ),
+            ("<annotation\n a='1\n&#xZ;'/>", "line 3: invalid hex character reference '&#xZ;'"),
+            ("<annotation a='&amp;\n&'>;</annotation>", "line 2: unterminated XML entity"),
         ] {
             assert!(parse_document(doc).unwrap_err().contains(needle), "{doc}");
         }

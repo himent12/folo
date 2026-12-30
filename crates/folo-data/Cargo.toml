@@ -24,8 +24,9 @@ walkdir.workspace = true
 
 # Available memory for `--cache ram` (src/ram_cache.rs): Windows and Linux ask the system themselves, which keeps
 # sysinfo (with ntapi, winapi and its ~15 `windows` features, a crate wgpu waits for) out of FOLO Desktop's build.
+# Storage: another handle to an open file (src/read.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
 sysinfo.workspace = true
@@ -43,4 +44,8 @@ harness = false
 
 [[bench]]
 name = "loader_throughput"
+harness = false
+
+[[bench]]
+name = "formats_world"
 harness = false

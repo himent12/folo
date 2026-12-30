@@ -1,8 +1,7 @@
 //! Single-pass streaming JSON parser and field deserializers for COCO instances files.
 
-use serde::de::{
-    self, Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
-};
+use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
@@ -123,8 +122,14 @@ pub(super) struct AnnFields {
 pub(super) struct Sections {
     pub(super) images: Option<Vec<ParsedImage>>,
     pub(super) categories: Option<Value>,
-    pub(super) annotations: Vec<AnnFields>,
+    /// In file order, in one or more pieces.
+    pub(super) annotations: Vec<Vec<AnnFields>>,
 }
+
+/// An object's key, borrowed from the text unless it has escapes.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Key<'a>(#[serde(borrow)] pub(super) Cow<'a, str>);
 
 impl Sections {
     pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
@@ -136,6 +141,13 @@ impl Sections {
 
     fn parse_inner(bytes: &[u8], read_full: bool) -> serde_json::Result<Self> {
         let text = std::str::from_utf8(bytes).map_err(de::Error::custom)?;
+        match super::pieces::sections(text, read_full) {
+            Some(sections) => Ok(sections),
+            None => Self::parse_whole(text, read_full),
+        }
+    }
+
+    pub(super) fn parse_whole(text: &str, read_full: bool) -> serde_json::Result<Self> {
         let mut de = serde_json::Deserializer::from_str(text);
         match (TopSeed { read_full }).deserialize(&mut de).and_then(|out| de.end().map(|()| out)) {
             Ok(out) => Ok(out),
@@ -204,7 +216,7 @@ impl Sections {
                 }
             })
             .collect();
-        Ok(Sections { images, categories: v.get("categories").cloned(), annotations })
+        Ok(Sections { images, categories: v.get("categories").cloned(), annotations: vec![annotations] })
     }
 }
 
@@ -239,7 +251,7 @@ fn parse_tolerant(text: &str, read_full: bool) -> serde_json::Result<Sections> {
             })
         })
         .collect();
-    Ok(Sections { images, categories: raw.categories, annotations })
+    Ok(Sections { images, categories: raw.categories, annotations: vec![annotations] })
 }
 
 fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
@@ -344,8 +356,8 @@ struct RawSections<'a> {
 any_deser!(RawSections<'de>, ignore(RawSections::default(); seq, bool, i64, u64, f64, str, unit);
     map(map) => {
         let mut out = RawSections::default();
-        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-            match key.as_ref() {
+        while let Some(key) = map.next_key::<Key<'de>>()? {
+            match key.0.as_ref() {
                 "images" => out.images = map.next_value::<OptSeq<&'de RawValue>>()?.0,
                 "categories" => out.categories = map.next_value::<Option<Value>>()?,
                 "annotations" => out.annotations = map.next_value::<OptSeq<&'de RawValue>>()?.0.unwrap_or_default(),
@@ -370,8 +382,8 @@ impl<'de> Visitor<'de> for TopSeed {
     ignore_visits!(Sections, Sections { images: None, categories: None, annotations: Vec::new() }; seq, bool, i64, u64, f64, str, unit);
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Sections, A::Error> {
         let (mut images, mut categories, mut annotations) = (None, None, Vec::new());
-        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-            match key.as_ref() {
+        while let Some(key) = map.next_key::<Key<'de>>()? {
+            match key.0.as_ref() {
                 "images" => {
                     images = if self.read_full {
                         map.next_value::<OptSeq<ParsedImage>>()?.0
@@ -388,14 +400,14 @@ impl<'de> Visitor<'de> for TopSeed {
                 }
             }
         }
-        Ok(Sections { images, categories, annotations })
+        Ok(Sections { images, categories, annotations: vec![annotations] })
     }
 }
 
 any_deser!(ParsedImage, non_object(ParsedImage::Bad); map(map) => {
     let (mut id, mut file_name, mut width, mut height) = (None, None, None, None);
-    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-        match key.as_ref() {
+    while let Some(key) = map.next_key::<Key<'de>>()? {
+        match key.0.as_ref() {
             "id" => id = map.next_value::<OptIdKey>()?.0,
             "file_name" => file_name = map.next_value::<OptString>()?.0,
             "width" => width = map.next_value::<OptPosU32>()?.0,
@@ -413,8 +425,8 @@ any_deser!(ParsedImage, non_object(ParsedImage::Bad); map(map) => {
 
 any_deser!(AnnFields, non_object(|text| AnnFields { text, ..Default::default() }); map(map) => {
     let mut a = AnnFields::default();
-    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-        match key.as_ref() {
+    while let Some(key) = map.next_key::<Key<'de>>()? {
+        match key.0.as_ref() {
             "image_id" => a.image_id = map.next_value::<OptIdKey>()?.0,
             "category_id" => a.category_id = map.next_value::<OptWholeNumber>()?.0,
             "bbox" => a.bbox = map.next_value::<ParsedBbox>()?,

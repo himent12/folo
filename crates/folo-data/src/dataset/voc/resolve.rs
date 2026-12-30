@@ -1,5 +1,6 @@
 //! Pascal VOC layout detection, `ImageSets/Main` split scanning, and guarded image path resolution.
 
+use super::super::files::{Folder, Folders};
 use super::super::labels::strip_bom;
 use super::super::{
     IssueKind, LoadReport, Split, files_with_ext, guarded_is_dir, guarded_is_file, is_annotations_dir,
@@ -7,6 +8,7 @@ use super::super::{
 use crate::image::IMAGE_EXTENSIONS;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub(crate) enum VocItem {
@@ -32,7 +34,7 @@ fn find_annotations_dir(dir: &Path) -> Option<PathBuf> {
 fn has_xml_files(dir: &Path) -> bool {
     let Ok(rd) = crate::guard::check(dir).and_then(|_| std::fs::read_dir(dir)) else { return false };
     rd.filter_map(|e| e.ok().map(|e| e.path()))
-        .any(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")))
+        .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) && p.is_file())
 }
 
 fn has_voc_xml_files(dir: &Path) -> bool {
@@ -231,53 +233,77 @@ fn strip_known_ext(token: &str) -> &str {
     token
 }
 
-fn push_unique_dirs(dirs: &mut Vec<PathBuf>, iter: impl IntoIterator<Item = PathBuf>) {
-    for p in iter {
-        if guarded_is_dir(&p) && !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
+/// Finds the images of one split's annotations.
+pub(crate) struct ImageFinder<'a> {
+    root: &'a Path,
+    folders: Folders,
+    split_dirs: Vec<Folder>,
+    /// Where to look for the images of the XML files in one folder with one `<folder>` text.
+    xml_dirs: Mutex<HashMap<PathBuf, FoldersByText>>,
 }
 
-pub(crate) fn existing_split_image_dirs(root: &Path, split: Split) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    push_unique_dirs(
-        &mut dirs,
-        [
+#[derive(Default)]
+struct FoldersByText {
+    without: Option<Arc<Vec<Folder>>>,
+    with: HashMap<String, Arc<Vec<Folder>>>,
+}
+
+impl<'a> ImageFinder<'a> {
+    /// A finder for about `images` images.
+    pub fn new(root: &'a Path, split: Split, images: usize) -> Self {
+        let folders = Folders::new(images);
+        let mut dirs = vec![
             root.join("JPEGImages"),
             root.join("jpegimages"),
             root.join("images").join(split.as_str()),
             root.join("images"),
             root.join(split.as_str()),
-        ],
-    );
-    if split == Split::Val {
-        push_unique_dirs(&mut dirs, [root.join("images").join("valid"), root.join("valid")]);
+        ];
+        if split == Split::Val {
+            dirs.extend([root.join("images").join("valid"), root.join("valid")]);
+        }
+        dirs.push(root.to_path_buf());
+        let mut split_dirs = Vec::new();
+        push_unique(&mut split_dirs, dirs.iter().filter_map(|d| folders.get(d)));
+        ImageFinder { root, folders, split_dirs, xml_dirs: Mutex::default() }
     }
-    push_unique_dirs(&mut dirs, [root.to_path_buf()]);
-    dirs
+
+    fn dirs_for_xml(&self, xml_path: &Path, folder: Option<&str>) -> Arc<Vec<Folder>> {
+        let xml_dir = crate::paths::parent_dir(xml_path);
+        let known = |m: &HashMap<PathBuf, FoldersByText>| {
+            let known = m.get(xml_dir)?;
+            folder.map_or(known.without.as_ref(), |text| known.with.get(text)).cloned()
+        };
+        if let Some(dirs) = known(&self.xml_dirs.lock().unwrap_or_else(|p| p.into_inner())) {
+            return dirs;
+        }
+        let mut dirs: Vec<Folder> = self.folders.get(xml_dir).into_iter().collect();
+        if is_annotations_dir(xml_dir, true) {
+            let up = crate::paths::parent_dir(xml_dir);
+            let near = [up.join("JPEGImages"), up.join("jpegimages"), up.join("images"), up.to_path_buf()];
+            push_unique(&mut dirs, near.iter().filter_map(|d| self.folders.get(d)));
+        }
+        push_unique(&mut dirs, self.split_dirs.iter().cloned());
+        if let Some(safe) = folder.and_then(safe_relative_subpath) {
+            push_unique(&mut dirs, self.folders.get(&self.root.join(safe)));
+        }
+        let dirs = Arc::new(dirs);
+        let mut all = self.xml_dirs.lock().unwrap_or_else(|p| p.into_inner());
+        let known = all.entry(xml_dir.to_path_buf()).or_default();
+        match folder {
+            Some(text) => drop(known.with.insert(text.to_string(), dirs.clone())),
+            None => known.without = Some(dirs.clone()),
+        }
+        dirs
+    }
 }
 
-fn dirs_for_xml(root: &Path, split_dirs: &[PathBuf], xml_path: &Path, folder: Option<&str>) -> Vec<PathBuf> {
-    let mut dirs = Vec::with_capacity(split_dirs.len() + 4);
-    let xml_dir = crate::paths::parent_dir(xml_path);
-    push_unique_dirs(&mut dirs, [xml_dir.to_path_buf()]);
-    if is_annotations_dir(xml_dir, true) {
-        let up = crate::paths::parent_dir(xml_dir);
-        push_unique_dirs(
-            &mut dirs,
-            [up.join("JPEGImages"), up.join("jpegimages"), up.join("images"), up.to_path_buf()],
-        );
-    }
-    for d in split_dirs {
-        if !dirs.contains(d) {
-            dirs.push(d.clone());
+fn push_unique(dirs: &mut Vec<Folder>, more: impl IntoIterator<Item = Folder>) {
+    for d in more {
+        if !dirs.iter().any(|have| have.path == d.path) {
+            dirs.push(d);
         }
     }
-    if let Some(safe) = folder.and_then(safe_relative_subpath) {
-        push_unique_dirs(&mut dirs, [root.join(safe)]);
-    }
-    dirs
 }
 
 fn safe_relative_subpath(raw: &str) -> Option<PathBuf> {
@@ -314,94 +340,71 @@ fn filename_basename(raw: &str) -> Option<&str> {
     matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)).then_some(s)
 }
 
-pub(crate) fn resolve_voc_image(
-    root: &Path,
-    split_dirs: &[PathBuf],
-    xml_path: &Path,
-    filename: Option<&str>,
-    folder: Option<&str>,
-) -> PathBuf {
-    let dirs = dirs_for_xml(root, split_dirs, xml_path, folder);
-    let mut names = Vec::new();
-    if let Some(raw) = filename {
-        names.extend(safe_relative_subpath(raw));
-        if let Some(bp) = filename_basename(raw).map(PathBuf::from).filter(|bp| !names.contains(bp)) {
-            names.push(bp);
-        }
-    }
-    if let Some(found) =
-        dirs.iter().flat_map(|d| names.iter().map(|n| d.join(n))).find(|c| guarded_is_file(c))
-    {
-        return found;
-    }
-    let mut stems = Vec::new();
-    let mut push_stem = |raw: &str| {
-        if let Some(safe) = safe_relative_subpath(raw).filter(|s| !stems.contains(s)) {
-            stems.push(safe);
-        }
-    };
-    if let Some(st) =
-        filename.and_then(filename_basename).and_then(|b| Path::new(b).file_stem()).and_then(|s| s.to_str())
-    {
-        push_stem(st);
-    }
-    if let Some(st) = xml_path.file_stem().and_then(|s| s.to_str()) {
-        push_stem(st);
-    }
-    if let Some(found) = dirs
-        .iter()
-        .flat_map(|d| stems.iter().map(move |st| (d, st)))
-        .find_map(|(d, st)| find_image_with_stem(d, st))
-    {
-        return found;
-    }
-    let fallback_name = names
-        .into_iter()
-        .next()
-        .or_else(|| {
-            stems.into_iter().next().map(|s| {
-                let mut p = s.into_os_string();
-                p.push(".jpg");
-                PathBuf::from(p)
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("image.jpg"));
-    let jpeg = root.join("JPEGImages");
-    (if guarded_is_dir(&jpeg) { jpeg } else { crate::paths::parent_dir(xml_path).to_path_buf() })
-        .join(fallback_name)
-}
-
-pub(crate) fn resolve_stem_image(
-    split_dirs: &[PathBuf],
-    exact_stem: &Path,
-    stripped_stem: Option<&Path>,
-) -> Option<PathBuf> {
-    split_dirs
-        .iter()
-        .find_map(|dir| find_image_with_stem(dir, exact_stem))
-        .or_else(|| {
-            split_dirs
-                .iter()
-                .map(|dir| dir.join(exact_stem))
-                .find(|cand| crate::is_image_path(cand) && guarded_is_file(cand))
-        })
-        .or_else(|| {
-            stripped_stem.and_then(|s| split_dirs.iter().find_map(|dir| find_image_with_stem(dir, s)))
-        })
-}
-
-fn find_image_with_stem(dir: &Path, stem: &Path) -> Option<PathBuf> {
-    let base = dir.join(stem);
-    for ext in IMAGE_EXTENSIONS {
-        for suffix in [*ext, ext.to_ascii_uppercase().as_str()] {
-            let mut p = base.as_os_str().to_os_string();
-            p.push(".");
-            p.push(suffix);
-            let cand = PathBuf::from(p);
-            if guarded_is_file(&cand) {
-                return Some(cand);
+impl ImageFinder<'_> {
+    /// The image of the annotation `xml_path`; when none is found, the path where it should be.
+    pub fn for_xml(&self, xml_path: &Path, filename: Option<&str>, folder: Option<&str>) -> PathBuf {
+        let dirs = self.dirs_for_xml(xml_path, folder);
+        let mut names = Vec::new();
+        if let Some(raw) = filename {
+            names.extend(safe_relative_subpath(raw));
+            if let Some(bp) = filename_basename(raw).map(PathBuf::from).filter(|bp| !names.contains(bp)) {
+                names.push(bp);
             }
         }
+        if let Some(found) = dirs.iter().find_map(|d| names.iter().find_map(|n| d.file(n))) {
+            return found;
+        }
+        let mut stems = Vec::new();
+        let mut push_stem = |raw: &str| {
+            if let Some(safe) = safe_relative_subpath(raw).filter(|s| !stems.contains(s)) {
+                stems.push(safe);
+            }
+        };
+        if let Some(st) = filename
+            .and_then(filename_basename)
+            .and_then(|b| Path::new(b).file_stem())
+            .and_then(|s| s.to_str())
+        {
+            push_stem(st);
+        }
+        if let Some(st) = xml_path.file_stem().and_then(|s| s.to_str()) {
+            push_stem(st);
+        }
+        if let Some(found) = dirs.iter().find_map(|d| stems.iter().find_map(|s| find_image_with_stem(d, s))) {
+            return found;
+        }
+        let fallback_name = names
+            .into_iter()
+            .next()
+            .or_else(|| stems.into_iter().next().map(|s| with_suffix(&s, "jpg")))
+            .unwrap_or_else(|| PathBuf::from("image.jpg"));
+        let jpeg = self.root.join("JPEGImages");
+        (if guarded_is_dir(&jpeg) { jpeg } else { crate::paths::parent_dir(xml_path).to_path_buf() })
+            .join(fallback_name)
     }
-    None
+
+    /// The image of an `ImageSets` line that has no annotation.
+    pub fn for_stem(&self, exact_stem: &Path, stripped_stem: Option<&Path>) -> Option<PathBuf> {
+        let with_stem = |s: &Path| self.split_dirs.iter().find_map(|d| find_image_with_stem(d, s));
+        with_stem(exact_stem)
+            .or_else(|| {
+                let whole = Some(exact_stem).filter(|s| crate::is_image_path(s))?;
+                self.split_dirs.iter().find_map(|d| d.file(whole))
+            })
+            .or_else(|| stripped_stem.and_then(with_stem))
+    }
+}
+
+/// `stem.ext`, also for a stem that contains dots.
+fn with_suffix(stem: &Path, ext: &str) -> PathBuf {
+    let mut name = stem.as_os_str().to_os_string();
+    name.push(".");
+    name.push(ext);
+    name.into()
+}
+
+fn find_image_with_stem(dir: &Folder, stem: &Path) -> Option<PathBuf> {
+    IMAGE_EXTENSIONS.iter().find_map(|ext| {
+        dir.file(&with_suffix(stem, ext)).or_else(|| dir.file(&with_suffix(stem, &ext.to_ascii_uppercase())))
+    })
 }
