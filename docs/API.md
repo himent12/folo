@@ -639,7 +639,10 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 ```jsonc
 // TrainConfig (only dataset_id is required; the rest shows the defaults)
 { "name": "", "dataset_id": "ds_8f2c", "arch": "folo-n", "epochs": 100, "batch": 16, "imgsz": 640,
-  "device": "auto",            // auto | cpu | gpu:<n> | hybrid (hybrid: local GPU 0 leader + 1 Colab GPU with swarm_size: 2)
+  "device": "auto",            // auto | cpu | gpu:<n> | hybrid (hybrid: local GPU 0 leader + 1 Colab GPU with swarm_size: 2);
+                               // `folo train` CLI and `folo-vision::TrainConfig` also accept local multi-GPU specs `gpu:0,1,...`
+                               // and `gpu:all` (stored as `gpu:0,1,...` in `config.json` and checkpoints; `folo serve` runs
+                               // accept single-device `auto` | `cpu` | `gpu:<n>` or `hybrid`)
   "optimizer": "auto",         // auto | sgd | adamw | musgd (rule 7: AdamW at 5e-4 + LLRD on ViT backbones, else MuSGD at 0.012 on folo2-* from scratch and 0.01 otherwise; docs/MODEL.md §8.2 & §11.5)
   "lr0": 0.01, "weights": null, // or a model id to fine-tune from (a published name such as "folo-n" too);
                                // the run then trains the weights' architecture, whatever `arch` says

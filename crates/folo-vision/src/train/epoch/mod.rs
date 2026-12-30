@@ -154,6 +154,9 @@ impl Trainer {
         };
         let mut prev_hw: Option<(u32, u32)> = None;
         for item in source.by_ref() {
+            if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
+                return Err(err);
+            }
             let (mut batch, staged) = item?;
             let (received, n) = (Instant::now(), batch.len());
             let (bh, bw) = (batch.shape[2] as u32, batch.shape[3] as u32);
@@ -416,6 +419,9 @@ impl Trainer {
                 );
             }
             k += 1;
+            if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
+                return Err(err);
+            }
             if self.stopping() {
                 return Ok(None);
             }

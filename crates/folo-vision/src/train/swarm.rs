@@ -64,7 +64,7 @@ pub struct Boundary {
     pub nonfinite_streak: usize,
 }
 
-/// The two synchronous operations a transport implements. On cancellation return promptly
+/// The synchronous operations a transport implements. On cancellation return promptly
 /// with the stop flag still set. Errors fail the whole run before a partial model can be published.
 pub trait Exchange: Send + Sync {
     /// Replace this block with its finite, rank-ordered weighted mean on every worker.
@@ -73,6 +73,15 @@ pub trait Exchange: Send + Sync {
     fn peer_scalers(&self, epoch: u32, stop: &AtomicBool) -> Result<Vec<GradScaler>>;
     /// Broadcast the leader's boundary to the other workers.
     fn finish(&self, boundary: &mut Boundary, stop: &AtomicBool) -> Result<()>;
+    /// Whether a peer has already failed/aborted so healthy workers can bail out after their
+    /// current batch instead of waiting until the next collective boundary.
+    fn is_aborted(&self) -> bool {
+        false
+    }
+    /// Human-readable reason for an active peer abort when [`Self::is_aborted`] is `true`.
+    fn abort_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// One member of a fixed group of trainers. Rank zero validates and owns the checkpoint.
@@ -108,11 +117,19 @@ impl Swarm {
         shard_len(n, self.rank, self.size)
     }
 
-    pub(super) fn validate(&self, cfg: &TrainConfig, n: usize) -> Result<()> {
+    pub(super) fn aborted_error(&self) -> Option<Error> {
+        self.exchange.is_aborted().then(|| {
+            Error::Failed(
+                self.exchange.abort_reason().unwrap_or_else(|| "swarm aborted by peer failure".into()),
+            )
+        })
+    }
+
+    pub(super) fn validate(&self, cfg: &TrainConfig, n: usize, is_resume: bool) -> Result<()> {
         if n < self.size {
             return Err(Error::Dataset("a swarm needs at least one training image per worker".into()));
         }
-        if cfg.auto_batch {
+        if cfg.auto_batch && !is_resume {
             return Err(Error::Config("use a fixed batch per GPU for swarm training".into()));
         }
         Ok(())

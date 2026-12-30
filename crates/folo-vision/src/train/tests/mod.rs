@@ -1,6 +1,7 @@
 //! Unit tests of the trainer's internals on micro runs.
 
 mod freeze_and_lr;
+mod local_swarm;
 mod optim_and_loss;
 mod recipe;
 mod swarm;

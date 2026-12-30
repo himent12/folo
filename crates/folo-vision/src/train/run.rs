@@ -152,6 +152,9 @@ impl Trainer {
             early_stopped = true;
         }
         while self.epoch < epochs && !early_stopped {
+            if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
+                return Err(err);
+            }
             if self.stopping() {
                 stopped = true;
                 break;
@@ -211,6 +214,9 @@ impl Trainer {
                     stopped = true;
                     break;
                 }
+            }
+            if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
+                return Err(err);
             }
             let val = self.validate_epoch()?;
             let metrics = val_metrics(&val.report);

@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use folo_api::LogLevel;
 use folo_core::Device;
 use folo_core::rng::Rng;
-use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig, VfmStore};
+use folo_data::{DataLoader, Letterbox, LetterboxOptions, LoaderConfig, RamCache, VfmStore};
 use folo_nn::io::{BestState, ModelConfig, ModelFile};
 use folo_nn::optim::{GradAccumulator, OptimKind};
 use folo_nn::{
@@ -21,7 +22,6 @@ use super::{
     AMP_KEY, AutoBatchPlan, CLOSE_MOSAIC_KEY, LrScheduleKind, NONFINITE_STREAK_KEY, ResolvedOptim,
     ResumeOverrides, SHORT_RUN_STEPS, TRAIN_IMAGES_KEY, TrainConfig, TrainData, TrainOptions, Trainer,
     WIOU_IOU_MEAN_KEY, WIOU_IOU_MEAN_O2O_KEY, amp_support, can_place, f32_decimal, place_detector,
-    resolve_device,
 };
 use crate::error::{Error, Result};
 use crate::loss::LossConfig;
@@ -70,10 +70,10 @@ pub fn schedule_warnings(
     out
 }
 
-fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions) -> Result<()> {
+fn validate_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions, is_resume: bool) -> Result<()> {
     // TrainConfig::validate can already initialize a GPU and test model placement.
     if let Some(swarm) = &opts.swarm {
-        swarm.validate(cfg, data.train.len())?;
+        swarm.validate(cfg, data.train.len(), is_resume)?;
     }
     cfg.validate()
 }
@@ -142,73 +142,22 @@ fn init_tiny_boxes(model: &Detector, area: f64) -> Result<()> {
 
 impl Trainer {
     /// A new run of `cfg` on `data`.
-    pub fn new(cfg: TrainConfig, data: TrainData, mut opts: TrainOptions) -> Result<Self> {
+    pub fn new(cfg: TrainConfig, data: TrainData, opts: TrainOptions) -> Result<Self> {
+        Self::new_with_shared_ram(cfg, data, opts, None)
+    }
+
+    pub(super) fn new_with_shared_ram(
+        cfg: TrainConfig,
+        data: TrainData,
+        mut opts: TrainOptions,
+        shared_ram: Option<Arc<RamCache>>,
+    ) -> Result<Self> {
         let mut cfg = TrainConfig { transfer: opts.weights.is_some(), ..cfg };
-        validate_setup(&cfg, &data, &opts)?;
+        validate_setup(&cfg, &data, &opts, false)?;
         let opened =
             opts.weights.take().map(|path| ModelFile::open(&path).map(|file| (path, file))).transpose()?;
-        if let Some((_, file)) = &opened {
-            let src = &file.metadata().config;
-            cfg.dfl_margin.get_or_insert(src.dfl_margin);
-            if src.compact_box && super::auto_batch::parse_arch(&cfg.arch)? == (false, "n") {
-                cfg.compact_box.get_or_insert(true);
-            }
-            if let Some(w) = src.cls_channels
-                && !cfg.is_v2()
-                && !src.is_v2()
-                && src.scale == cfg.scale()?
-            {
-                let nc = data.classes.len().max(1);
-                let c_p3 = crate::model::Scaling::of(&ModelConfig::new(cfg.scale()?, nc)?).ch(256);
-                if w != crate::model::head::Detect::cls_width(c_p3, nc, None) {
-                    cfg.cls_channels.get_or_insert(w);
-                }
-            }
-            if let Some(vit) = &src.vit_backbone
-                && cfg.is_v2()
-                && src.is_v2()
-                && src.scale == cfg.scale()?
-            {
-                cfg.v2_vit_backbone.get_or_insert_with(|| vit.clone());
-            }
-        }
-        let transfer_mc = opened.as_ref().and_then(|(_, file)| {
-            let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
-            if cfg.is_v2() != src.is_v2() || src.scale != scale {
-                return None;
-            }
-            let nc = data.classes.len();
-            let mut mc = if src.is_v2() {
-                let mut mc = ModelConfig {
-                    iou_head: src.iou_head,
-                    spd_stem: src.spd_stem,
-                    plus: src.plus,
-                    fullpad: src.fullpad,
-                    fdr_loops: src.fdr_loops,
-                    mhc_neck: src.mhc_neck,
-                    wide_p5: src.wide_p5,
-                    spatial_pe: src.spatial_pe,
-                    area_attn: src.area_attn,
-                    aifi_layers: src.aifi_layers,
-                    fdr_cls_ctx: src.fdr_cls_ctx,
-                    fdr_edge_sample: src.fdr_edge_sample,
-                    vit_backbone: src.vit_backbone.clone(),
-                    sparse_refine_k: src.sparse_refine_k,
-                    sparse_refine_layers: src.sparse_refine_layers,
-                    sparse_refine_iter: src.sparse_refine_iter,
-                    ..ModelConfig::new_v2_spec(scale, nc, src.spec).ok()?
-                };
-                apply_v2_overrides(&cfg, &mut mc);
-                mc
-            } else {
-                ModelConfig::new(scale, nc).ok()?
-            };
-            mc.head = cfg.head.as_str().into();
-            // Folding uses running_var + epsilon, so copying the tensors alone can change predictions.
-            mc.bn_eps = src.bn_eps;
-            Some(mc)
-        });
-        let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref())?;
+        let transfer_mc = resolve_transfer_config(&mut cfg, &data, opened.as_ref().map(|(_, f)| f))?;
+        let mut t = Self::build(cfg, data, opts, None, transfer_mc.as_ref(), opened.as_ref(), shared_ram)?;
         t.warnings = schedule_warnings(&t.cfg, &t.sched, t.schedule_images(), opened.is_none());
         Ok(t)
     }
@@ -219,6 +168,16 @@ impl Trainer {
         data: TrainData,
         opts: TrainOptions,
         overrides: ResumeOverrides,
+    ) -> Result<Self> {
+        Self::resume_with_shared_ram(checkpoint, data, opts, overrides, None)
+    }
+
+    pub(super) fn resume_with_shared_ram(
+        checkpoint: impl AsRef<Path>,
+        data: TrainData,
+        opts: TrainOptions,
+        overrides: ResumeOverrides,
+        shared_ram: Option<Arc<RamCache>>,
     ) -> Result<Self> {
         let (path, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
         let file = ModelFile::open(path)?;
@@ -249,8 +208,9 @@ impl Trainer {
                 data.classes
             )));
         }
-        validate_setup(&cfg, &data, &opts)?;
-        let mut t = Self::build(cfg, data, opts, Some(&c.train), Some(&file.metadata().config), None)?;
+        validate_setup(&cfg, &data, &opts, true)?;
+        let mut t =
+            Self::build(cfg, data, opts, Some(&c.train), Some(&file.metadata().config), None, shared_ram)?;
         let ema = t.ema.as_mut().map(|e| e as &mut dyn EmaState);
         let r = file.resume_with_extras(
             &t.model,
@@ -334,6 +294,7 @@ impl Trainer {
         resume_train: Option<&serde_json::Value>,
         initial_config: Option<&ModelConfig>,
         pretrained: Option<&(PathBuf, ModelFile)>,
+        shared_ram: Option<Arc<RamCache>>,
     ) -> Result<Self> {
         let is_resume = resume_train.is_some();
         let (n_train, nc) = (data.train.len(), data.classes.len());
@@ -357,7 +318,13 @@ impl Trainer {
                 format!("close_mosaic {close} is more than half of the {} epochs: mosaic closes for the last {close_eff} instead", cfg.epochs),
             ));
         }
-        let mut device = resolve_device(&cfg.device)?;
+        let devices = super::resolve_devices(&cfg.device)?;
+        config_error_if!(
+            devices.len() > 1,
+            "multi-device specification `{}` requires local swarm training (use `LocalSwarmTrainer` or `train_local_swarm`)",
+            cfg.device
+        );
+        let mut device = devices[0];
         if !device.is_cpu()
             && cfg.device.trim().eq_ignore_ascii_case("auto")
             && let Err(e) = can_place(device)
@@ -365,30 +332,14 @@ impl Trainer {
             pending_logs.push((LogLevel::Warn, format!("{e}; training on the CPU")));
             device = Device::Cpu;
         }
+        if super::is_all_gpus_spec(&cfg.device) {
+            cfg.device = device.to_string();
+        }
         if cfg.amp {
             amp_support(device)?;
         }
 
-        let mut mconf = match initial_config {
-            Some(mc) => mc.clone(),
-            None => {
-                let mut mc = if cfg.is_v2() {
-                    ModelConfig::new_v2(cfg.scale()?, nc)?
-                } else {
-                    ModelConfig::new(cfg.scale()?, nc)?
-                };
-                mc.head = cfg.head.as_str().into();
-                if cfg.is_v2() {
-                    apply_v2_overrides(&cfg, &mut mc);
-                }
-                mc
-            }
-        };
-        if !is_resume {
-            mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
-            mconf.compact_box = cfg.compact_box.unwrap_or_default();
-            mconf.cls_channels = cfg.cls_channels;
-        }
+        let mconf = build_model_config(&cfg, nc, is_resume, initial_config)?;
         config_error_if!(
             (cfg.sparse_aux_gain > 0.0 || cfg.sparse_cdn_gain > 0.0)
                 && mconf.sparse_refine_k.unwrap_or(0) == 0,
@@ -472,29 +423,30 @@ impl Trainer {
         } else {
             2
         };
-        let loader = DataLoader::new_with_rfs_ignore_below(
-            data.train.clone(),
-            LoaderConfig {
-                batch_size: cfg.batch,
-                imgsz: cfg.imgsz,
-                workers: cfg.workers,
-                shuffle: true,
-                drop_last: false,
-                seed: cfg.seed,
-                augment: Some(cfg.augment),
-                epochs: cfg.epochs,
-                prefetch_batches,
-                u8_images,
-                cache: opts.cache,
-                multi_scale: cfg.multi_scale,
-                multi_scale_interval: cfg.multi_scale_interval,
-                repeat_factor_t: cfg.repeat_factor_t,
-                vfm: vfm_store.clone(),
-                vfm_p3,
-                vfm_p4,
-            },
-            if rfs_positives_only { cfg.loss.pseudo_ignore_below } else { 0.0 },
-        )?;
+        let loader_cfg = LoaderConfig {
+            batch_size: cfg.batch,
+            imgsz: cfg.imgsz,
+            workers: cfg.workers,
+            shuffle: true,
+            drop_last: false,
+            seed: cfg.seed,
+            augment: Some(cfg.augment),
+            epochs: cfg.epochs,
+            prefetch_batches,
+            u8_images,
+            cache: opts.cache,
+            multi_scale: cfg.multi_scale,
+            multi_scale_interval: cfg.multi_scale_interval,
+            repeat_factor_t: cfg.repeat_factor_t,
+            vfm: vfm_store.clone(),
+            vfm_p3,
+            vfm_p4,
+        };
+        let ignore_below = if rfs_positives_only { cfg.loss.pseudo_ignore_below } else { 0.0 };
+        let loader = match shared_ram {
+            Some(ram) => DataLoader::new_with_shared_ram(data.train.clone(), loader_cfg, ignore_below, ram)?,
+            None => DataLoader::new_with_rfs_ignore_below(data.train.clone(), loader_cfg, ignore_below)?,
+        };
         let epoch_samples = loader.epoch_len();
         if let Some(saved) = saved_len {
             let expected = saved.as_u64().filter(|_| rfs_positives_only).ok_or_else(|| {
@@ -771,25 +723,110 @@ fn build_schedule(cfg: &TrainConfig, resolved: ResolvedOptim, spe: u64) -> Resul
     })
 }
 
-fn apply_auto_batch(
+pub(super) fn resolve_transfer_config(
     cfg: &mut TrainConfig,
+    data: &TrainData,
+    file: Option<&ModelFile>,
+) -> Result<Option<ModelConfig>> {
+    if let Some(file) = file {
+        let src = &file.metadata().config;
+        cfg.dfl_margin.get_or_insert(src.dfl_margin);
+        if src.compact_box && super::auto_batch::parse_arch(&cfg.arch)? == (false, "n") {
+            cfg.compact_box.get_or_insert(true);
+        }
+        if let Some(w) = src.cls_channels
+            && !cfg.is_v2()
+            && !src.is_v2()
+            && src.scale == cfg.scale()?
+        {
+            let nc = data.classes.len().max(1);
+            let c_p3 = crate::model::Scaling::of(&ModelConfig::new(cfg.scale()?, nc)?).ch(256);
+            if w != crate::model::head::Detect::cls_width(c_p3, nc, None) {
+                cfg.cls_channels.get_or_insert(w);
+            }
+        }
+        if let Some(vit) = &src.vit_backbone
+            && cfg.is_v2()
+            && src.is_v2()
+            && src.scale == cfg.scale()?
+        {
+            cfg.v2_vit_backbone.get_or_insert_with(|| vit.clone());
+        }
+    }
+    Ok(file.and_then(|file| {
+        let (src, scale) = (&file.metadata().config, cfg.scale().ok()?);
+        if cfg.is_v2() != src.is_v2() || src.scale != scale {
+            return None;
+        }
+        let nc = data.classes.len();
+        let mut mc = if src.is_v2() {
+            let mut mc = ModelConfig {
+                iou_head: src.iou_head,
+                spd_stem: src.spd_stem,
+                plus: src.plus,
+                fullpad: src.fullpad,
+                fdr_loops: src.fdr_loops,
+                mhc_neck: src.mhc_neck,
+                wide_p5: src.wide_p5,
+                spatial_pe: src.spatial_pe,
+                area_attn: src.area_attn,
+                aifi_layers: src.aifi_layers,
+                fdr_cls_ctx: src.fdr_cls_ctx,
+                fdr_edge_sample: src.fdr_edge_sample,
+                vit_backbone: src.vit_backbone.clone(),
+                sparse_refine_k: src.sparse_refine_k,
+                sparse_refine_layers: src.sparse_refine_layers,
+                sparse_refine_iter: src.sparse_refine_iter,
+                ..ModelConfig::new_v2_spec(scale, nc, src.spec).ok()?
+            };
+            apply_v2_overrides(cfg, &mut mc);
+            mc
+        } else {
+            ModelConfig::new(scale, nc).ok()?
+        };
+        mc.head = cfg.head.as_str().into();
+        // Folding uses running_var + epsilon, so copying the tensors alone can change predictions.
+        mc.bn_eps = src.bn_eps;
+        Some(mc)
+    }))
+}
+
+pub(super) fn build_model_config(
+    cfg: &TrainConfig,
+    nc: usize,
+    is_resume: bool,
+    initial_config: Option<&ModelConfig>,
+) -> Result<ModelConfig> {
+    let mut mconf = match initial_config {
+        Some(mc) => mc.clone(),
+        None => {
+            let mut mc = if cfg.is_v2() {
+                ModelConfig::new_v2(cfg.scale()?, nc)?
+            } else {
+                ModelConfig::new(cfg.scale()?, nc)?
+            };
+            mc.head = cfg.head.as_str().into();
+            if cfg.is_v2() {
+                apply_v2_overrides(cfg, &mut mc);
+            }
+            mc
+        }
+    };
+    if !is_resume {
+        mconf.dfl_margin = cfg.dfl_margin.unwrap_or_default();
+        mconf.compact_box = cfg.compact_box.unwrap_or_default();
+        mconf.cls_channels = cfg.cls_channels;
+    }
+    Ok(mconf)
+}
+
+pub(super) fn build_auto_batch_request(
+    cfg: &TrainConfig,
     mconf: &ModelConfig,
-    device: Device,
     n_train: usize,
     nc: usize,
     vfm_channels: Option<usize>,
-    pending_logs: &mut Vec<(LogLevel, String)>,
-) -> Result<Option<AutoBatchPlan>> {
-    let Some(ctx) = folo_gpu::context_for(device) else {
-        pending_logs.push((
-            LogLevel::Info,
-            format!(
-                "auto_batch enabled, but training on {device} (no folo-gpu VRAM budget); keeping batch {}",
-                cfg.batch
-            ),
-        ));
-        return Ok(None);
-    };
+) -> Result<super::AutoBatchRequest> {
     let mut cross_kd_teacher_config = None;
     let (t_arch, t_head, t_params, t_cfg) = match &cfg.distill {
         Some(d) if d.has_teacher() => {
@@ -822,7 +859,6 @@ fn apply_auto_batch(
         }
         _ => (None, None, None, None),
     };
-    let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
     let vfm_p5_ch = cfg.distill.as_ref().filter(|d| d.has_vfm_p5()).and(vfm_channels);
     let vfm_p4_ch = cfg.distill.as_ref().filter(|d| d.has_vfm_p4()).and(vfm_channels);
     let mut req = super::AutoBatchRequest::from_train_config(cfg, nc, n_train, t_arch, t_head, t_params)?
@@ -835,6 +871,30 @@ fn apply_auto_batch(
         req = req.with_teacher_config(tc);
     }
     req.cross_kd_teacher_config = cross_kd_teacher_config;
+    Ok(req)
+}
+
+fn apply_auto_batch(
+    cfg: &mut TrainConfig,
+    mconf: &ModelConfig,
+    device: Device,
+    n_train: usize,
+    nc: usize,
+    vfm_channels: Option<usize>,
+    pending_logs: &mut Vec<(LogLevel, String)>,
+) -> Result<Option<AutoBatchPlan>> {
+    let Some(ctx) = folo_gpu::context_for(device) else {
+        pending_logs.push((
+            LogLevel::Info,
+            format!(
+                "auto_batch enabled, but training on {device} (no folo-gpu VRAM budget); keeping batch {}",
+                cfg.batch
+            ),
+        ));
+        return Ok(None);
+    };
+    let orig_wd = cfg.resolved_wd_mode(cfg.resolve_optimizer(n_train, nc).kind, cfg.accumulate()).2;
+    let req = build_auto_batch_request(cfg, mconf, n_train, nc, vfm_channels)?;
     let plan = super::auto_batch_plan(&req, &ctx.memory_budget())?;
     config_error_if!(
         !plan.fits,

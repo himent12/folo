@@ -106,8 +106,9 @@ pub use preset::{
 pub use tile::{TileConfig, TileMergeMetric, TileRect};
 pub use track::{ByteTracker, CoastingTrack, SequenceFrame, TrackConfig, TrackPriorBox, TrackedDetection};
 pub use train::{
-    AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, TrainConfig, TrainData, TrainOptions, TrainRecipe,
-    Trainer, auto_batch_plan, probe_batch_size,
+    AutoBatchPlan, AutoBatchRequest, BatchLimitFactor, LocalExchange, LocalSwarmTrainer, TrainConfig,
+    TrainData, TrainOptions, TrainRecipe, Trainer, auto_batch_plan, parse_device_list, probe_batch_size,
+    resolve_devices, resume_local_swarm, train_local_swarm,
 };
 pub use tta::{PredictOptions, TtaConfig};
 
