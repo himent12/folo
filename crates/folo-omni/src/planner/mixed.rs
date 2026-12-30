@@ -10,7 +10,8 @@ use folo_world::BatchedNoiseMode;
 
 use crate::engine::helpers::perception_weights_sig;
 use crate::engine::{
-    BatchedOmniRolloutEngine, BatchedOmniState, OmniModel, OmniRolloutState, map_future_pyramid,
+    BatchedOmniRolloutEngine, BatchedOmniState, ImaginationPrior, OmniModel, OmniRolloutState,
+    map_future_pyramid,
 };
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::{FoloOmniModel, FuturePyramid};
@@ -20,8 +21,9 @@ use crate::rl::{
     extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
 };
 
+use super::deferred::download_many_to_host;
 use super::scoring::{
-    BatchEvalOutput, OmniTrajectoryAccumulator, PolicyRolloutOutput, download_many_to_host,
+    BatchEvalOutput, OmniTrajectoryAccumulator, PolicyRolloutOutput, RolloutScores,
     evaluate_omni_trajectories, should_emit_future,
 };
 use super::{OmniPlannerConfig, PlanCtx};
@@ -296,6 +298,8 @@ pub(crate) fn extract_states_rl_features(
     extract_rl_features_from_states(omni, states, mode)
 }
 
+/// Actions of the leading `chunk_n_pol` policy branches at step `h`. With `share`, also return the encoding
+/// they came from if the dynamics step that follows can use it.
 #[allow(clippy::too_many_arguments)]
 fn choose_policy_step_actions<M: OmniModel>(
     engine: &BatchedOmniRolloutEngine<M>,
@@ -306,26 +310,35 @@ fn choose_policy_step_actions<M: OmniModel>(
     h: usize,
     chunk_n_pol: usize,
     include_greedy: bool,
+    share: bool,
     rng: &mut Rng,
-) -> Result<Vec<Action>> {
+) -> Result<(Vec<Action>, Option<ImaginationPrior>)> {
     if h == 0
         && let Some(rc) = root_cache
     {
-        return rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng);
+        return Ok((rc.choose_actions(chunk_n_pol, include_greedy, action_space, rng)?, None));
     }
+    let fast_future = config.fast_future_rl_features && h > 0;
     let _ng = no_grad();
-    let dist = with_autocast(false, || {
+    let (dist, prior) = with_autocast(false, || -> Result<_> {
+        if share
+            && !fast_future
+            && let Some((feats, prior)) = engine.prepare_imagination(ac.config().feature_mode)?
+        {
+            let feats = feats.tensor.narrow(0, 0, chunk_n_pol)?.contiguous()?;
+            return Ok((ac.forward_actor(&feats)?, Some(prior)));
+        }
         let feats = extract_batched_rl_features(
             engine.omni_model(),
             engine.state(),
             None,
             chunk_n_pol,
-            config.fast_future_rl_features && h > 0,
+            fast_future,
             ac.config().feature_mode,
         )?;
-        ac.forward_actor(feats.as_tensor())
+        Ok((ac.forward_actor(feats.as_tensor())?, None))
     })?;
-    sample_policy_chunk(&dist, include_greedy, action_space, rng)
+    Ok((sample_policy_chunk(&dist, include_greedy, action_space, rng)?, prior))
 }
 
 fn policy_rollout_from_eval(
@@ -388,9 +401,6 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
     let emit_future = should_emit_future(ctx.engine, config, scorer, value_head, Some(ac), horizon > 1);
 
     let mut sequences = Vec::with_capacity(total);
-    let mut returns = Vec::with_capacity(total);
-    let mut survivals = Vec::with_capacity(total);
-    let mut critic_stds_all: Option<Vec<f64>> = None;
     let mut imagined_steps = 0usize;
     let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
 
@@ -417,7 +427,7 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                 (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
             for h in 0..horizon {
                 step_actions.clear();
-                for (slot, act) in choose_policy_step_actions(
+                let (actions, mut prior) = choose_policy_step_actions(
                     ctx.engine,
                     ac,
                     root_cache,
@@ -426,11 +436,10 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     h,
                     chunk_n_pol,
                     include_greedy,
+                    h + 1 < horizon,
                     rng,
-                )?
-                .into_iter()
-                .enumerate()
-                {
+                )?;
+                for (slot, act) in actions.into_iter().enumerate() {
                     pol_seqs[slot].push(act.clone());
                     step_actions.push(act);
                 }
@@ -438,11 +447,7 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     let pad_action = step_actions[0].clone();
                     step_actions.resize(batch_size, pad_action);
                     for _ in 0..repeat {
-                        let _ = ctx.engine.step_batch_latents_with_options(
-                            &step_actions,
-                            &sample_cfg,
-                            emit_future,
-                        )?;
+                        ctx.engine.step_imagination(&step_actions, &sample_cfg, emit_future, prior.take())?;
                         proposal_imagined = proposal_imagined.saturating_add(chunk_n_pol);
                     }
                 }
@@ -457,6 +462,9 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         return Ok(policy_rollout_from_eval(sequences, agg, proposal_imagined));
     }
 
+    // Only the policy's own actions are needed before the horizon ends. Every score waits for one download.
+    let mut scores = RolloutScores::new(ctx);
+    let mut accs = Vec::with_capacity(total.div_ceil(batch_size));
     let engine = &mut *ctx.engine;
 
     let mut offset = 0usize;
@@ -478,12 +486,14 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         engine.restore_state(&chunk_root)?;
 
         let mut pol_seqs: Vec<Vec<Action>> = (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
-        let mut acc = OmniTrajectoryAccumulator::new(chunk_len, config)?;
+        accs.push(OmniTrajectoryAccumulator::new(chunk_len, config)?);
 
         for h in 0..horizon {
             step_actions.clear();
+            let mut prior = None;
             if chunk_n_pol > 0 {
-                for (slot, act) in choose_policy_step_actions(
+                let actions;
+                (actions, prior) = choose_policy_step_actions(
                     engine,
                     ac,
                     root_cache,
@@ -492,11 +502,10 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     h,
                     chunk_n_pol,
                     include_greedy,
+                    true,
                     rng,
-                )?
-                .into_iter()
-                .enumerate()
-                {
+                )?;
+                for (slot, act) in actions.into_iter().enumerate() {
                     pol_seqs[slot].push(act.clone());
                     step_actions.push(act);
                 }
@@ -508,42 +517,21 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             step_actions.resize(batch_size, pad_action);
 
             for r in 0..repeat {
-                let rollout_step = h * repeat + r;
-                let step = engine.step_batch_latents_with_options(&step_actions, &sample_cfg, emit_future)?;
+                let step = engine.step_imagination(&step_actions, &sample_cfg, emit_future, prior.take())?;
                 imagined_steps = imagined_steps.saturating_add(chunk_len);
-                acc.accumulate_step(
-                    engine,
-                    &step,
-                    chunk_len,
-                    rollout_step,
-                    scorer,
-                    config,
-                    value_head,
-                    Some(ac),
-                )?;
+                scores.push(engine, &step, chunk_idx, chunk_len, h * repeat + r)?;
             }
         }
 
-        let done = acc.finish_f64()?;
         sequences.extend(pol_seqs);
         sequences.extend(exp_slice.iter().cloned());
-        returns.extend(done.returns);
-        survivals.extend(done.survivals);
-        if let Some(cs) = done.critic_stds {
-            critic_stds_all.get_or_insert_with(|| Vec::with_capacity(total)).extend(cs);
-        }
         offset += chunk_len;
         chunk_idx += 1;
     }
 
-    Ok(PolicyRolloutOutput {
-        sequences,
-        returns,
-        survivals,
-        critic_stds: critic_stds_all,
-        flow_return_stds: None,
-        imagined_steps,
-    })
+    scores.accumulate(&mut accs)?;
+    let eval = OmniTrajectoryAccumulator::finish_all(accs, imagined_steps)?;
+    Ok(policy_rollout_from_eval(sequences, eval, 0))
 }
 
 #[cfg(test)]

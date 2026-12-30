@@ -9,6 +9,7 @@ mod batched;
 mod eager_rgb_reuse;
 mod fast_inference_mpc;
 mod fused_and_frontier;
+mod mpc_reference;
 mod neck_algebra_parity;
 mod p2_head;
 #[allow(hidden_glob_reexports)]

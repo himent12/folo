@@ -57,7 +57,7 @@ pub use self::{
         prepare_in_place_step, prune_in_place_beams, sorted_indices_desc,
     },
     cem::{DistState, DistWarmStart, SamplingResult, SamplingSearch, finalize_plan_result},
-    exhaustive::{best_branch, exhaustive_sequences},
+    exhaustive::{best_branch, child_lanes, exhaustive_sequences},
     scoring::{chunk_root_state, decode_done_logits_f64, decode_symlog_rewards, pad_actions_to_batch},
 };
 
@@ -346,7 +346,8 @@ pub struct PlanResult {
     pub survival_prob: f32,
     /// Total candidate branches / trajectories evaluated during this planning call.
     pub branches_evaluated: usize,
-    /// Total single-branch imagined rollout transitions executed during this planning call.
+    /// Imagined single-branch transitions of all evaluated trajectories. Exhaustive search imagines a prefix
+    /// that several of them share once, so it can execute fewer.
     pub imagined_steps: usize,
 }
 

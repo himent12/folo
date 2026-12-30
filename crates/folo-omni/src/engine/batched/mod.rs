@@ -5,6 +5,7 @@
 //! [`FuturePyramid`] detection decoding ([`BatchedOmniRolloutEngine::decode_branch_detections`]).
 
 mod helpers;
+mod policy;
 mod state;
 mod step;
 
@@ -18,6 +19,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_world::{BatchedNoiseMode, SampleConfig};
 
 use crate::error::{OmniError, Result, builder_setters, ensure_omni, pub_accessors};
+use crate::model::fast_infer::PendingDetections;
 use crate::model::{FoloOmniModel, FuturePyramid};
 
 use super::helpers::{
@@ -33,9 +35,10 @@ use super::{
 };
 
 use self::helpers::{
-    broadcast_rollout_state, decode_active_branch_detections_inner, decode_batched_latents,
+    broadcast_rollout_state, decode_batched_latents, defer_active_branch_detections_inner,
     make_broadcast_root_tag, validate_and_clone_batched_state,
 };
+pub(crate) use self::policy::ImaginationPrior;
 pub use self::state::{BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
 use self::state::{FuturePyramidTag, PrevFutureF3Tag};
 
@@ -55,7 +58,7 @@ pub struct BatchedOmniRolloutEngine<M: OmniModel> {
     pub(super) externals: Vec<Tensor>,
     pub(super) future_weight_tensors: Vec<Tensor>,
     pub(super) future_weights_sig_cache: (u64, u64),
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(crate) shared_perception_hits: u64,
     pub(super) device: Device,
     pub(super) dtype: DType,
@@ -120,7 +123,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             externals,
             future_weight_tensors,
             future_weights_sig_cache: (init_epoch, init_sig),
-            #[cfg(all(test, not(target_arch = "wasm32")))]
+            #[cfg(test)]
             shared_perception_hits: 0,
             device,
             dtype,
@@ -480,7 +483,19 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         nms: &NmsConfig,
         iou_alpha: f32,
     ) -> Result<Vec<Vec<Detection>>> {
-        decode_active_branch_detections_inner(
+        self.defer_active_branch_detections(step_future, active_branches, nms, iou_alpha)?.finish(None, nms)
+    }
+
+    /// As [`Self::decode_active_branch_detections`], but GPU candidates stay on the device until the caller
+    /// downloads them together with other tensors.
+    pub(crate) fn defer_active_branch_detections(
+        &self,
+        step_future: &FuturePyramid,
+        active_branches: usize,
+        nms: &NmsConfig,
+        iou_alpha: f32,
+    ) -> Result<PendingDetections> {
+        defer_active_branch_detections_inner(
             self.model.omni_model(),
             self.device,
             &self.future_head_plans,

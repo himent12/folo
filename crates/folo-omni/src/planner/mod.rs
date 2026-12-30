@@ -11,6 +11,7 @@
 //!
 //! Compiles cleanly to `wasm32-unknown-unknown`.
 
+pub(crate) mod deferred;
 mod mixed;
 pub mod objectives;
 mod sampling;

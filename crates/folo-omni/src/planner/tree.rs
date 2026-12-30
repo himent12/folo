@@ -2,12 +2,15 @@
 //! `select_branches`) over [`BatchedOmniRolloutEngine`].
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use folo_core::rng::Rng;
 use folo_core::{no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
-use folo_world::planner::{best_branch, branch_factor, exhaustive_sequences, expand_beam_actions};
+use folo_world::planner::{
+    best_branch, branch_factor, child_lanes, exhaustive_sequences, expand_beam_actions,
+};
 use folo_world::{BatchedNoiseMode, SampleConfig};
 
 use crate::engine::{BatchedOmniState, OmniModel, OmniRolloutState};
@@ -17,12 +20,16 @@ use crate::rl::OmniPolicyDist;
 use super::mixed::{extract_batched_slots_rl_features, extract_states_rl_features};
 use super::sampling::{OmniWarmStart, cmp_desc_f64, finalize_plan_report};
 use super::scoring::{
-    BatchEvalOutput, OmniTrajectoryAccumulator, aggregate_replica_outputs, evaluate_omni_trajectories,
-    evaluate_omni_trajectories_single_replica, replica_seed, should_emit_future,
+    BatchEvalOutput, OmniTrajectoryAccumulator, RolloutScores, aggregate_replica_outputs,
+    evaluate_omni_trajectories, evaluate_omni_trajectories_single_replica, replica_seed, should_emit_future,
 };
 use super::{OmniPlanReport, PlanCtx};
 
 /// Exact exhaustive discrete tree search over all `A^H` action sequences.
+///
+/// Under shared noise a state depends only on the actions that led to it, so sequences with a common prefix
+/// imagine that prefix once. If one batch holds every sequence that saves nothing, so they roll out in full, as
+/// with independent noise. Both report the same `imagined_steps`.
 pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<OmniPlanReport> {
     let ActionSpace::Discrete { names } = ctx.action_space else {
         return Err(OmniError::Invalid("Exhaustive planner requires ActionSpace::Discrete".into()));
@@ -30,7 +37,25 @@ pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<
     let config = &ctx.config.planner;
     let sequences =
         exhaustive_sequences(names.len(), config.horizon, config.max_branches).map_err(OmniError::Invalid)?;
-    let eval = evaluate_omni_trajectories(ctx, &sequences, 0)?;
+    let share =
+        ctx.engine.noise_mode() == BatchedNoiseMode::Shared && sequences.len() > ctx.engine.batch_size();
+    let eval = if share {
+        let replicas = ctx.config.uncertainty_replicas.max(1);
+        let mut outputs = (0..replicas)
+            .map(|rep| {
+                let mut root = ctx.root_state.clone();
+                root.seed = replica_seed(root.seed, rep);
+                evaluate_prefix_tree(ctx, &root, names.len())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if replicas == 1 {
+            outputs.remove(0)
+        } else {
+            aggregate_replica_outputs(&outputs, ctx.config.flow_uncertainty_beta)
+        }
+    } else {
+        evaluate_omni_trajectories(ctx, &sequences, 0)?
+    };
     let best_idx = best_branch(&eval.returns);
     finalize_plan_report(
         "Exhaustive",
@@ -43,6 +68,92 @@ pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<
         eval.imagined_steps,
         ctx.config,
     )
+}
+
+/// Returns of all action sequences in lexicographic order.
+fn evaluate_prefix_tree<M: OmniModel>(
+    ctx: &mut PlanCtx<'_, M>,
+    root: &BatchedOmniState,
+    num_actions: usize,
+) -> Result<BatchEvalOutput> {
+    let emit_future =
+        should_emit_future(ctx.engine, ctx.config, ctx.scorer, ctx.value_head, ctx.actor_critic, false);
+    ctx.engine.restore_state(root)?;
+    let steps = ctx.config.planner.horizon.saturating_mul(ctx.config.planner.action_repeat);
+    let mut tree = PrefixTree { ctx, num_actions, emit_future, leaves: Vec::new() };
+    tree.expand(0, vec![0.0], vec![1.0])?;
+    let mut out = OmniTrajectoryAccumulator::finish_all(tree.leaves, 0)?;
+    out.imagined_steps = out.returns.len().saturating_mul(steps);
+    Ok(out)
+}
+
+/// Depth-first search over action prefixes, visiting leaves in lexicographic order.
+struct PrefixTree<'a, 'b, M: OmniModel> {
+    ctx: &'a mut PlanCtx<'b, M>,
+    num_actions: usize,
+    emit_future: bool,
+    leaves: Vec<OmniTrajectoryAccumulator>,
+}
+
+impl<M: OmniModel> PrefixTree<'_, '_, M> {
+    /// Finish every sequence that starts with one of the `returns.len()` prefixes of length `depth`. Their
+    /// states occupy the leading engine lanes.
+    fn expand(&mut self, mut depth: usize, mut returns: Vec<f64>, mut survivals: Vec<f64>) -> Result<()> {
+        let batch = self.ctx.engine.batch_size();
+        loop {
+            let children = returns.len() * self.num_actions;
+            let last = depth + 1 == self.ctx.config.planner.horizon;
+            if children > batch {
+                let parents = self.ctx.engine.fork_state();
+                for start in (0..children).step_by(batch) {
+                    self.ctx.engine.restore_state(&parents)?;
+                    let acc = self.step(depth, start..(start + batch).min(children), &returns, &survivals)?;
+                    if last {
+                        self.leaves.push(acc);
+                    } else {
+                        self.expand(depth + 1, acc.returns_f64().to_vec(), acc.survivals_f64().to_vec())?;
+                    }
+                }
+                return Ok(());
+            }
+            let acc = self.step(depth, 0..children, &returns, &survivals)?;
+            if last {
+                self.leaves.push(acc);
+                return Ok(());
+            }
+            (returns, survivals) = (acc.returns_f64().to_vec(), acc.survivals_f64().to_vec());
+            depth += 1;
+        }
+    }
+
+    /// Imagine the given children. Child `c` continues prefix `c / num_actions` with action `c % num_actions`.
+    fn step(
+        &mut self,
+        depth: usize,
+        children: Range<usize>,
+        returns: &[f64],
+        survivals: &[f64],
+    ) -> Result<OmniTrajectoryAccumulator> {
+        let ctx = &mut *self.ctx;
+        let active = children.len();
+        let (parents, actions) = child_lanes(children, self.num_actions, ctx.engine.batch_size());
+        // All lanes start from the same root.
+        if depth > 0 {
+            ctx.engine.select_branches(&parents)?;
+        }
+        let inherit = |v: &[f64]| parents[..active].iter().map(|&p| v[p]).collect();
+        let mut acc =
+            OmniTrajectoryAccumulator::from_initial(inherit(returns), inherit(survivals), ctx.config)?;
+        let mut scores = RolloutScores::new(ctx);
+        let sample_cfg = *ctx.engine.sample_config();
+        let repeat = ctx.config.planner.action_repeat;
+        for r in 0..repeat {
+            let step = ctx.engine.step_batch_latents_with_options(&actions, &sample_cfg, self.emit_future)?;
+            scores.push(ctx.engine, &step, 0, active, depth * repeat + r)?;
+        }
+        scores.accumulate(std::slice::from_mut(&mut acc))?;
+        Ok(acc)
+    }
 }
 
 struct BeamSetup {
@@ -108,6 +219,7 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
         step_actions.resize(self.setup.batch_size, pad_action);
         let mut acc =
             OmniTrajectoryAccumulator::from_initial(init_returns, init_survivals, self.plan.config)?;
+        let mut scores = RolloutScores::new(self.plan);
         for r in 0..self.setup.repeat {
             let step = self.plan.engine.step_batch_latents_with_options(
                 step_actions,
@@ -115,17 +227,9 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
                 self.setup.emit_future,
             )?;
             *imagined_steps = imagined_steps.saturating_add(active_lanes);
-            acc.accumulate_step(
-                self.plan.engine,
-                &step,
-                active_lanes,
-                h * self.setup.repeat + r,
-                self.plan.scorer,
-                self.plan.config,
-                self.plan.value_head,
-                self.plan.actor_critic,
-            )?;
+            scores.push(self.plan.engine, &step, 0, active_lanes, h * self.setup.repeat + r)?;
         }
+        scores.accumulate(std::slice::from_mut(&mut acc))?;
         Ok(acc)
     }
 

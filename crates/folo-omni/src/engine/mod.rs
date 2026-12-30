@@ -68,6 +68,7 @@ pub use adaptive_crop::{
     AdaptiveCropStats, CropOrigin, CropTrackHint, MAX_ADAPTIVE_CROPS, MotionDiffMode,
     merge_full_and_crop_detections,
 };
+pub(crate) use batched::ImaginationPrior;
 pub use batched::{BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode};
 pub use cut_guard::{CutEvaluation, SceneCutEvent, SceneCutGuardConfig, StreamCutGuard};
 pub use diverse_rollout::{

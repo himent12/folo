@@ -26,6 +26,9 @@ fn bench_planner_suite<W: WorldModel>(
         ("BeamSearch (H=4, W=4, A=4 -> B=16)", PlannerConfig::beam_search(4, 4).with_seed(42), 16usize),
         ("CEM (H=4, N=16, E=4, it=2)", PlannerConfig::cem(4, 16, 4, 2).with_seed(42), 16usize),
         ("MPPI (H=4, N=16, it=1)", PlannerConfig::mppi(4, 16, 1.0).with_seed(42), 16usize),
+        ("Exhaustive (H=4, A=4 -> 256, B=16)", PlannerConfig::exhaustive(4).with_seed(42), 16usize),
+        // The batch size `WorldPlanner::new` picks for this search.
+        ("Exhaustive (H=4, A=4 -> 256, B=64)", PlannerConfig::exhaustive(4).with_seed(42), 64usize),
     ];
 
     println!("\n--- {suite_label} ---");
@@ -52,10 +55,11 @@ fn bench_planner_suite<W: WorldModel>(
         let waits = (after.spin_waits - before.spin_waits) + (after.blocked_waits - before.blocked_waits);
         let res = last.unwrap();
         println!(
-            "{label:<36} | {ms:7.2} ms/dec ({:6.1} Hz) | br={:<3} steps={:<3} | waits={waits} submits={} replays={}{}",
+            "{label:<36} | {ms:7.2} ms/dec ({:6.1} Hz) | br={:<3} steps={:<4} ret={:.9} | waits={waits} submits={} replays={}{}",
             1000.0 / ms,
             res.branches_evaluated,
             res.imagined_steps,
+            res.expected_return,
             after.submissions - before.submissions,
             planner.engine().plan_replays() - rep0,
             fmt_refusal(planner.engine().plan_refusal())

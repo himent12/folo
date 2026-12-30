@@ -8,15 +8,12 @@ use folo_data::world::Action;
 use folo_nn::Module;
 use folo_world::BatchedNoiseMode;
 
-use crate::engine::helpers::future_pyramid_pixel_hw;
 use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel};
 use crate::error::{OmniError, Result};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
 use crate::planner::OmniPlanner;
-use crate::planner::scoring::{
-    cat_optional_step_tensors, decode_deferred_step_scores, download_optional_4, extract_step_score_tensors,
-};
+use crate::planner::deferred::{ScoreQueue, ScoreSpec};
 
 use super::super::dist::move_to;
 use super::super::episodes::{
@@ -91,22 +88,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         //    - When `use_future_pyramid_features == false` on CPU F32 `FullEncode` `FoloOmniModel`
         //      rollouts, intermediate states `1..H` share one perception pass between policy
         //      features and the following dynamics step via `prepare_imagination`/`step_imagination`.
-        //    - When `!self.scorer.needs_detections()` (pure neural reward), reward & done tensors
-        //      stay device-resident across all H steps and download in ONE batched transfer alongside
-        //      curiosity and target critic values after the horizon loop (eliminating H+ syncs).
+        //    - Rewards, done logits and candidate boxes stay on the device across the horizon and share
+        //      one download with curiosity and target critic values (see `ScoreQueue`).
         let sample_cfg = self.cfg.sample;
         let needs_dets = self.scorer.needs_detections();
-        let uses_neural_rew = self.scorer.uses_neural_reward();
         let emit_future = needs_dets || self.cfg.use_future_pyramid_features;
         let mut step_feats: Vec<Tensor> = Vec::with_capacity(h + 1);
         let mut step_actions_disc: Vec<Vec<u32>> = Vec::with_capacity(h);
         let mut step_raw_u: Vec<Tensor> = Vec::with_capacity(h);
         let mut step_rewards: Vec<Vec<f32>> = Vec::with_capacity(h);
         let mut step_alives: Vec<Vec<f32>> = Vec::with_capacity(h);
-        let mut deferred_rew_steps: Vec<Option<Tensor>> =
-            if needs_dets { Vec::new() } else { Vec::with_capacity(h) };
-        let mut deferred_done_steps: Vec<Option<Tensor>> =
-            if needs_dets { Vec::new() } else { Vec::with_capacity(h) };
+        let mut scores = ScoreQueue::default();
 
         {
             let _ng = no_grad();
@@ -168,30 +160,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     emit_future,
                     next_prior.take(),
                 )?;
-                if needs_dets {
-                    let active_scores = step_out.extract_active_scores(b, uses_neural_rew)?;
-                    let fp = step_out.future_pyramid.as_ref().ok_or_else(|| {
-                        OmniError::Invalid(
-                            "OmniRlTrainer: object-centric objectives require FuturePyramid".into(),
-                        )
-                    })?;
-                    let img_hw = future_pyramid_pixel_hw(fp, self.engine().omni_model())?;
-                    let dets =
-                        self.engine().decode_branch_detections(fp, &self.cfg.nms, self.cfg.iou_alpha)?;
-                    let scored = self.scorer.score_batch(Some(&dets), img_hw, &active_scores.rewards)?;
-                    step_rewards.push(scored.into_iter().map(|v| v as f32).collect());
-                    step_alives.push(
-                        active_scores
-                            .alive_probs_f64
-                            .into_iter()
-                            .map(|v| (v as f32).clamp(0.0, 1.0))
-                            .collect(),
-                    );
-                } else {
-                    let (rew_t, done_t) = extract_step_score_tensors(&step_out, b, uses_neural_rew)?;
-                    deferred_rew_steps.push(rew_t);
-                    deferred_done_steps.push(done_t);
-                }
+                let spec = ScoreSpec::new(&self.scorer, &self.cfg.nms, self.cfg.iou_alpha);
+                scores.push(self.engine(), &step_out, b, spec)?;
 
                 cur_feats = if self.cfg.use_future_pyramid_features {
                     let fp = step_out.future_pyramid.as_ref().ok_or_else(|| {
@@ -236,22 +206,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let imag_feats = all_feats.narrow(0, 0, hb)?;
         let next_feats = all_feats.narrow(0, b, hb)?;
 
-        // 2b + 3. Queue deferred reward/done tensors, optional epistemic curiosity ensemble values,
-        //         and slow-EMA target critic values V_target(s_0..=s_H) on device, then download ALL
-        //         of them in ONE single `folo_gpu::download_many` submission!
+        // 2b + 3. Optional epistemic curiosity ensemble values and slow-EMA target critic values
+        //         V_target(s_0..=s_H) join the queued scores in one download.
         let want_per = self.cfg.prioritized_replay_alpha > 0.0;
         let want_curiosity = self.cfg.curiosity_beta > 0.0 && self.actor_critic.config().num_critics >= 2;
-        let (
-            rew_cat_opt,
-            done_cat_opt,
-            curiosity_dev_opt,
-            v_packed_dev,
-            target_q_all_flat,
-            q_num_actions_opt,
-        ) = {
+        let (curiosity_dev_opt, v_packed_dev, target_q_all_flat, q_num_actions_opt) = {
             let _ng = no_grad();
-            let rew_cat = cat_optional_step_tensors(&deferred_rew_steps)?;
-            let done_cat = cat_optional_step_tensors(&deferred_done_steps)?;
             let curiosity_dev = if want_curiosity {
                 let members = self.actor_critic.predict_critic_values_per_member(&next_feats)?;
                 if members.len() >= 2 { Some((members.len(), Tensor::stack(&members, 0)?)) } else { None }
@@ -281,29 +241,19 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 let v = self.actor_critic.predict_target_value(&all_feats)?;
                 (v, None, None)
             };
-            (rew_cat, done_cat, curiosity_dev, v_packed, q_flat, q_na)
+            (curiosity_dev, v_packed, q_flat, q_na)
         };
 
-        let [rew_host, done_host, cur_host, v_host] = download_optional_4([
-            rew_cat_opt.as_ref(),
-            done_cat_opt.as_ref(),
-            curiosity_dev_opt.as_ref().map(|(_, t)| t),
-            Some(&v_packed_dev),
-        ])?;
-
-        if !needs_dets {
-            for ds in decode_deferred_step_scores(
-                &deferred_rew_steps,
-                &deferred_done_steps,
-                rew_host.as_ref(),
-                done_host.as_ref(),
-                b,
-                "imagination",
-            )? {
-                let scored = self.scorer.score_batch(None, [0, 0], &ds.rewards)?;
-                step_rewards.push(scored.into_iter().map(|v| v as f32).collect());
-                step_alives.push(ds.alive_probs.into_iter().map(|v| (v as f32).clamp(0.0, 1.0)).collect());
-            }
+        let extra: Vec<&Tensor> =
+            [&v_packed_dev].into_iter().chain(curiosity_dev_opt.as_ref().map(|(_, t)| t)).collect();
+        let spec = ScoreSpec::new(&self.scorer, &self.cfg.nms, self.cfg.iou_alpha);
+        let (scores, extra) = scores.finish(&extra, spec)?;
+        for step in scores {
+            let (dets, image_hw) = step.detections.unzip();
+            let scored =
+                self.scorer.score_batch(dets.as_deref(), image_hw.unwrap_or_default(), &step.rewards)?;
+            step_rewards.push(scored.into_iter().map(|v| v as f32).collect());
+            step_alives.push(step.alive_probs.into_iter().map(|v| (v as f32).clamp(0.0, 1.0)).collect());
         }
 
         let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
@@ -311,12 +261,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         // Otherwise a tiny exploration bonus could turn a tie into a strong label.
         let ranked_targets = (group > 1).then(|| ranking::targets(&step_rewards, &surv_weights, group));
 
-        if let (Some((k, _)), Some(ct)) = (&curiosity_dev_opt, cur_host.as_ref()) {
+        if let (Some((k, _)), Some(ct)) = (&curiosity_dev_opt, extra.get(1)) {
             let flat_vals = host_tensor_to_f32_vec(ct)?;
             self.apply_epistemic_curiosity_bonus(*k, &flat_vals, &step_alives, &mut step_rewards, h, b);
         }
 
-        let v_packed_vec = host_tensor_to_f32_vec(v_host.as_ref().expect("v_packed"))?;
+        let v_packed_vec = host_tensor_to_f32_vec(&extra[0])?;
         let (target_v_all, root_q_target) = if let Some(num_actions) = q_num_actions_opt {
             let (v_slice, rq_slice) = v_packed_vec.split_at((h + 1) * b);
             (v_slice.to_vec(), Some((rq_slice.to_vec(), num_actions)))
