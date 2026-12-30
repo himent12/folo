@@ -20,7 +20,7 @@ pub(super) fn can_pack<W: WorldModel>(engine: &BatchedRolloutEngine<W>, has_scor
 }
 
 /// Lanes to run for `used` states. A GPU records a plan per width and keeps its buffers, so use few widths there.
-/// Together these plans take less than three times the memory of the full batch's plan.
+/// The widths of all these plans add up to less than three times the batch size.
 pub(super) fn lane_width(used: usize, batch: usize, gpu: bool) -> usize {
     if gpu { used.next_power_of_two().min(batch) } else { used }
 }

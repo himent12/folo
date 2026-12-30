@@ -366,6 +366,12 @@ impl BatchedRolloutCore {
         Ok(())
     }
 
+    /// Undo everything since `state` was forked from this engine. Unlike [`Self::restore_state`] this cannot
+    /// fail, so an engine never stays at the width of a failed search.
+    pub(crate) fn roll_back(&mut self, state: BatchedRolloutState) {
+        self.state = state;
+    }
+
     pub(crate) fn select_branches(&mut self, branch_indices: &[usize]) -> Result<()> {
         let b = self.batch_size;
         invalid_if!(

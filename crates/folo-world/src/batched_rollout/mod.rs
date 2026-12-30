@@ -182,6 +182,11 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         self.core.restore_lanes(&self.model, state)
     }
 
+    /// See [`BatchedRolloutCore::roll_back`].
+    pub(crate) fn roll_back(&mut self, state: BatchedRolloutState) {
+        self.core.roll_back(state);
+    }
+
     /// Decode a latent tensor `[N, C_z, H_z, W_z]` (e.g. `step.raw_latents` or a single winning
     /// branch slice `step.raw_latents.narrow(0, best, 1)?`) into RGB frames `[N, 3, H, W]` in
     /// `[-1.0, 1.0]` using [`WorldModel::codec`] and the engine's active [`Self::sample_config`]

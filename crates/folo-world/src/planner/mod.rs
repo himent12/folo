@@ -628,7 +628,7 @@ impl<W: WorldModel> WorldPlanner<W> {
             self.plan_from_batched_root(&root_state, scorer)
         })();
         if res.is_err() {
-            let _ = self.engine.restore_state(prev_engine);
+            self.engine.roll_back(prev_engine);
         }
         res
     }

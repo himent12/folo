@@ -1535,9 +1535,19 @@ This needs shared noise, no custom scorer (scorers see whole batches) and a mode
 keep full batches by default, because they may own buffers of a fixed batch size.
 
 A GPU records one plan per batch size and keeps its buffers, so the number of lanes is rounded up to a power of
-two there, up to the engine's batch size. Together the plans take less than three times the memory of the
-full batch's plan. The largest increase below is the CEM search with B=32 on F32 pixels, from 194 to
-380 MiB. Allowing `3 × 2^k` lanes as well made that search about 15% faster but took 681 MiB.
+two there, up to the engine's batch size. The batch sizes of all plans then add up to less than three times
+the engine's. The largest measured increase in plan memory is the CEM search with B=32 on F32 pixels, from
+194 to 380 MiB. Allowing `3 × 2^k` lanes as well made that search about 15% faster but took 681 MiB.
+
+Two limits follow from this:
+
+- A context keeps plans up to a quarter of the VRAM on a discrete GPU, at least 1 GiB and at most 4 GiB, and
+  1 GiB on other GPUs. If the plans of all batch sizes do not fit, it drops the least recently used ones and
+  records them again later. Results stay correct, but the search can lose its speedup.
+- The first two steps at a new batch size do not replay a plan and are slower. With CEM and MPPI the batch
+  sizes depend on the samples, so a new one can first appear after many decisions. In one run of the CEM search
+  with B=16 on pixels, 4 of the 80 steps after the warmup did not replay. The slowest decision took 53 ms (F32)
+  and 56 ms (F16), the median one 21 ms. `max` in the benchmark shows this. The medians below do not.
 
 On the CPU, all actions, returns, survival probabilities and final rollout states in the runs below were
 identical to those of full batches. GPU kernels can round differently at another batch size. Engines with different

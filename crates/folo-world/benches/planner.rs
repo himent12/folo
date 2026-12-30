@@ -2,9 +2,9 @@
 //!
 //! `actions` hashes the action sequences of all timed decisions, and `fp` their returns, survival
 //! probabilities and the final rollout state, to compare two builds. `warmup` is the time of the first two
-//! decisions, which record the GPU plans. `FOLO_BENCH_CPU=1` runs a latent model on the CPU.
-//! `FOLO_BENCH_WIDTHS=1` instead times one latent step per batch width and compares its lanes with the
-//! same lanes of the widest batch.
+//! decisions, which record most GPU plans, and `max` that of the slowest decision after them.
+//! `FOLO_BENCH_CPU=1` runs a latent model on the CPU and needs no GPU. `FOLO_BENCH_WIDTHS=1` instead times
+//! one latent step per batch width and compares its lanes with the same lanes of the widest batch.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -47,8 +47,6 @@ fn bench_planner_suite<W: WorldModel>(
     decisions: usize,
 ) {
     let sample_cfg = SampleConfig::new(OdeSolver::Euler, 1);
-    // Its counters stay at zero for models on the CPU.
-    let gpu = folo_gpu::GpuContext::shared().unwrap();
     let configs = [
         ("BeamSearch (H=4, W=4, A=4 -> B=16)", PlannerConfig::beam_search(4, 4).with_seed(42), 16usize),
         ("CEM (H=4, N=16, E=4, it=2)", PlannerConfig::cem(4, 16, 4, 2).with_seed(42), 16usize),
@@ -74,7 +72,12 @@ fn bench_planner_suite<W: WorldModel>(
         engine.reset_tensor_broadcast(init_ctx.clone(), Some(42)).unwrap();
         let root_state = engine.state().branch_state(0).unwrap();
         let mut planner = WorldPlanner::from_engine(engine, action_space.clone(), cfg).unwrap();
-        gpu.reset_peak_memory();
+        // `None` for models on the CPU, whose counters stay at zero.
+        let gpu = folo_gpu::context_for(root_state.context.device());
+        let work_stats = || gpu.as_ref().map(|gpu| gpu.work_stats()).unwrap_or_default();
+        if let Some(gpu) = &gpu {
+            gpu.reset_peak_memory();
+        }
         let start = Instant::now();
         for _ in 0..2 {
             let _ = planner.plan_from_state(&root_state).unwrap();
@@ -82,8 +85,10 @@ fn bench_planner_suite<W: WorldModel>(
         let warmup = start.elapsed().as_secs_f64() * 1000.0;
         // Both heads are enabled. Each decision waits for its scores, including
         // the final one. Keep the warmup fence out of the work counters.
-        gpu.sync().unwrap();
-        let before = gpu.work_stats();
+        if let Some(gpu) = &gpu {
+            gpu.sync().unwrap();
+        }
+        let before = work_stats();
         let rep0 = planner.engine().plan_replays();
         let (mut last, mut actions, mut hash) = (None, 0xcbf29ce484222325u64, 0xcbf29ce484222325u64);
         let mut times = Vec::with_capacity(decisions);
@@ -96,16 +101,18 @@ fn bench_planner_suite<W: WorldModel>(
             last = Some(plan);
         }
         let ms = median_f64(&mut times);
-        let after = gpu.work_stats();
+        let max = times.iter().copied().fold(0.0, f64::max);
+        let after = work_stats();
         let waits = (after.spin_waits - before.spin_waits) + (after.blocked_waits - before.blocked_waits);
         let res = last.unwrap();
         let state = planner.engine().state();
         assert_eq!(state.batch_size, batch_size);
         hash_bits(&mut hash, to_cpu_f32(&state.context).into_iter().map(f32::to_bits));
-        let (plans, plan_bytes) = gpu.plan_stats();
+        let (plans, plan_bytes) = gpu.as_ref().map_or((0, 0), |gpu| gpu.plan_stats());
+        let peak_bytes = gpu.as_ref().map_or(0, |gpu| gpu.pool_stats().peak_live_bytes);
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         println!(
-            "{label:<36} | {ms:7.2} ms/dec ({:6.1} Hz) | warmup={warmup:.0} ms | br={:<3} steps={:<4} ret={:.9} | waits={waits} submits={} replays={} plans={plans} ({:.0} MiB) peak={:.0} MiB | actions={actions:016x} fp={hash:016x}{}",
+            "{label:<36} | {ms:7.2} ms/dec ({:6.1} Hz) | max={max:.1} ms | warmup={warmup:.0} ms | br={:<3} steps={:<4} ret={:.9} | waits={waits} submits={} replays={} plans={plans} ({:.0} MiB) peak={:.0} MiB | actions={actions:016x} fp={hash:016x}{}",
             1000.0 / ms,
             res.branches_evaluated,
             res.imagined_steps,
@@ -113,7 +120,7 @@ fn bench_planner_suite<W: WorldModel>(
             after.submissions - before.submissions,
             planner.engine().plan_replays() - rep0,
             mib(plan_bytes),
-            mib(gpu.pool_stats().peak_live_bytes),
+            mib(peak_bytes),
             fmt_refusal(planner.engine().plan_refusal())
         );
     }
@@ -169,13 +176,17 @@ fn bench_widths<W: WorldModel>(
 }
 
 fn main() {
+    let latent_ctx = Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7));
+    let action_space = ActionSpace::Discrete { names: (0..4).map(|i| format!("a{i}")).collect() };
+    if env_flag("FOLO_BENCH_CPU") {
+        let make = || build_latent_flow(4, true, VaeUpsample::Nearest, DType::F32, Device::Cpu);
+        bench_planner_suite("F32 Latent 32x32x8 on the CPU", make, &latent_ctx, &action_space, 3);
+        return;
+    }
     let Some(env) = GpuBenchEnv::init() else { return };
+    let pixel_ctx = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
     if env_flag("FOLO_BENCH_WIDTHS") {
         env.print_adapter();
-        let (pixel, latent) = (
-            Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7)),
-            Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7)),
-        );
         let noisy = |m: &dyn folo_nn::Module| {
             perturb_named(m, &["out_conv.", "film.proj.", "adaln.proj.", "final_"], 0.01, &mut Rng::seed(19))
         };
@@ -185,37 +196,28 @@ fn main() {
                 noisy(&m);
                 prep_eval(m, dtype, env.dev)
             };
-            bench_widths(&format!("{name} UNet 64x64"), make, &pixel, env.dev);
+            bench_widths(&format!("{name} UNet 64x64"), make, &pixel_ctx, env.dev);
             let make = || {
                 let m = build_latent_flow(4, true, VaeUpsample::Nearest, DType::F32, Device::Cpu);
                 noisy(&m);
                 prep_eval(m, dtype, env.dev)
             };
-            bench_widths(&format!("{name} UNet latent 32x32x8"), make, &latent, env.dev);
+            bench_widths(&format!("{name} UNet latent 32x32x8"), make, &latent_ctx, env.dev);
             let make = || {
                 let cfg = dit_cfg(DiTScale::Nano, [64, 64], 4, None, true);
                 let m = DiTWorldModel::new(cfg, &mut Rng::seed(42)).unwrap();
                 noisy(&m);
                 prep_eval(m, dtype, env.dev)
             };
-            bench_widths(&format!("{name} DiT 64x64 p4"), make, &pixel, env.dev);
+            bench_widths(&format!("{name} DiT 64x64 p4"), make, &pixel_ctx, env.dev);
         }
         return;
     }
-    let on_cpu = env_flag("FOLO_BENCH_CPU");
-    let decisions = if on_cpu { 3usize } else { 10 };
-    let action_space = ActionSpace::Discrete { names: (0..4).map(|i| format!("a{i}")).collect() };
+    let decisions = 10;
     println!("=== WorldPlanner GPU MPC Benchmark (folo-world-n, 1-step Euler, {decisions} decisions) ===");
     env.print_adapter();
     println!("{:-<108}", "");
 
-    let latent_ctx = Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7));
-    if on_cpu {
-        let make = || build_latent_flow(4, true, VaeUpsample::Nearest, DType::F32, Device::Cpu);
-        bench_planner_suite("F32 Latent 32x32x8 on the CPU", make, &latent_ctx, &action_space, decisions);
-        return;
-    }
-    let pixel_ctx = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
     for (dt_name, dtype) in env.dtypes() {
         bench_planner_suite(
             &format!("{dt_name} Pixel 64x64 (folo-world-n)"),

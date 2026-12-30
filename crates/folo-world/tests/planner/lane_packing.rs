@@ -140,6 +140,26 @@ fn planners_run_each_distinct_state_once_and_return_to_the_full_batch() {
     }
 }
 
+#[test]
+fn failed_plans_return_to_the_full_batch_when_the_previous_state_is_invalid() {
+    let cfg = tiny_cfg(8, 1, 3).with_reward_done(true);
+    let make = |fail_at| Recorder { cfg: cfg.clone(), packs: true, fail_at, calls: Arc::default() };
+    let root = root_of(make(None), Tensor::randn([1, 3, 8, 8], 0.0, 0.5, &mut Rng::seed(4)));
+    let engine = batched_e(make(Some(1)), SampleConfig::new(OdeSolver::Euler, 1), 6, 0);
+    let mut planner =
+        WorldPlanner::from_engine(engine, discrete_space(3), PlannerConfig::beam_search(3, 2)).unwrap();
+    // A fork shares its tensors with the engine, so `restore_state` would now refuse the engine's own state.
+    planner.engine().fork_state().context.to_dtype_(DType::F16).unwrap();
+    let before = engine_state(&planner);
+    assert!(planner.plan_from_state(&root).is_err());
+    assert_eq!(planner.engine().state().batch_size, 6);
+    assert_eq!(engine_state(&planner), before);
+    assert_eq!(planner.engine().state().context.dtype(), DType::F16);
+    // The next plan resets the engine and succeeds.
+    planner.plan_from_state(&root).unwrap();
+    assert_eq!(planner.engine().state().batch_size, 6);
+}
+
 /// `Immediate` scores need every lane, so its plans run the full batch.
 fn assert_packing_keeps_plans<W: WorldModel>(
     label: &str,
@@ -218,7 +238,14 @@ fn check_models(dev: Device, dtype: DType, tolerance: f64) {
         perturb_layers(&model, 8, 0.5, &["reward_out"]);
         prep(model, dev, dtype)
     };
-    assert_packing_keeps_plans("dit", dit, &space, euler, tolerance);
+    // On the GPU a single lane pairs its guided or opposite evaluations, which wider batches do not.
+    for (label, sample) in [
+        ("dit", euler),
+        ("dit cfg", euler.with_cfg_scale(1.5)),
+        ("dit antithetic", euler.with_antithetic_mean(true)),
+    ] {
+        assert_packing_keeps_plans(label, dit, &space, sample, tolerance);
+    }
 }
 
 fn prep<M: folo_nn::Module>(model: M, dev: Device, dtype: DType) -> M {
