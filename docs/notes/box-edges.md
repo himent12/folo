@@ -220,3 +220,36 @@ To time the full predictor with this option, set `FOLO_BENCH_EDGES=1`,
 `FOLO_BENCH_WEIGHTS` to the downloaded file and `FOLO_BENCH_IMAGES` to
 a directory of JPEGs. Run `cargo bench -p folo-vision --bench cpu_e2e`.
 This uses square 640-pixel inputs, SEBF, DFL-Rank and IoU 0.78.
+
+### Sampling the scans together
+
+With AVX2, one register lane holds one of the 16 scans, so an interval is
+sampled on every scan at once. The remaining work follows from that layout.
+
+- A tap reuses the pixels of its neighbor when both fall between the same
+  two rows or columns. Around a small box that is most of the 21 taps.
+- Opposite sides share their scan positions and interval weights.
+- Contrast is transposed once, after which every sum runs in the same order
+  as the portable code. No operation is fused. The features are therefore
+  identical bit for bit, and so are the boxes.
+- A side that reaches the last pixels of the buffer takes the portable path,
+  because the vector loads read eight bytes at a time.
+
+Edge refinement alone on one core of an i7-1360P, in microseconds per
+image. Other jobs were running, so we alternated the two builds six times
+and kept the fastest of 54 samples per build. The output bits matched in every row.
+
+| Input to the sampler | Image | Boxes | Before | After | Speedup |
+|---|---|---:|---:|---:|---:|
+| CPU network input (F32 planes) | 640 × 640 | 1 | 48.0 | 16.0 | 3.0× |
+| CPU network input (F32 planes) | 640 × 640 | 32 | 2,037.6 | 1,034.0 | 2.0× |
+| CPU network input (F32 planes) | 1280 × 720 | 32 | 1,967.4 | 908.4 | 2.2× |
+| Decoded RGB | 640 × 640 | 1 | 18.9 | 10.0 | 1.9× |
+| Decoded RGB | 640 × 640 | 32 | 674.7 | 376.2 | 1.8× |
+| Decoded RGB | 1280 × 720 | 32 | 1,342.0 | 1,028.3 | 1.3× |
+
+The boxes are random, up to 256 pixels a side. The F32 planes take 4.9 MB,
+more than the L2 cache, so with 32 boxes spread over the image, waiting for
+memory limits the gain. For the 1280 × 720 RGB image most of the remaining time is the
+resize. Prefetching the samples did not help. Run
+`cargo bench -p folo-vision --bench readout` to repeat the measurement.

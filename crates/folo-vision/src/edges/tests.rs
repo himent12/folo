@@ -111,6 +111,62 @@ fn interleaved_scan_matches_planar_at_the_end_of_dense_and_sparse_buffers() {
     }
 }
 
+// The kernel behind `features` and the portable path must agree bit for bit on every pixel layout.
+#[test]
+fn strip_kernel_matches_the_scalar_reference_on_every_layout() {
+    let bits = |s: &StripStats| {
+        let totals = [s.raw, s.front, s.den, s.den2].map(f32::to_bits);
+        (s.steps.map(|row| row.map(f32::to_bits)), totals)
+    };
+    let check = |label: &str, canvas: &Canvas<'_>, bbox: [f32; 4]| {
+        let strips = Strips::new(canvas, bbox);
+        for (side, got) in strip_stats(canvas, &strips).iter().enumerate() {
+            let want = strip_stats_scalar(canvas, &strips, side);
+            assert_eq!(bits(got), bits(&want), "{label} {bbox:?} side {side}");
+        }
+    };
+    let mut rng = folo_test_support::FixtureRng::new(0xED6E);
+    for (w, h, out) in [(2u32, 2u32, 9u32), (7, 5, 32), (61, 90, 96), (400, 90, 256)] {
+        let img = pattern_img(w, h, |x, y, k| (x * 131 + y * 89 + k * 57) ^ (x * y + k * 3));
+        let lb = Letterbox::compute(w, h, out, out, &Default::default());
+        let resized = Letterbox { out: lb.resized, pad: [0.; 2], ..lb }.apply(&img, 114);
+        let (mut planar, rgb0) = (make_planar_f32(&img, &lb), make_rgb0(&img, &lb));
+        let (meta, planar_u8) = planar_u8(&img, &lb, 114);
+        let rows: Vec<usize> = (0..lb.resized[1] as usize).collect();
+        let map: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
+        let compact = lb.apply_selected_rows(&img, &rows);
+        let bounds = lb_bounds(&lb);
+        let [bw, bh] = [bounds[2] - bounds[0], bounds[3] - bounds[1]];
+        // The whole image and its last pixels put taps on the end of the buffer.
+        let mut boxes = vec![bounds, [bounds[2] - 2., bounds[3] - 2., bounds[2], bounds[3]]];
+        boxes.extend((0..12).map(|_| {
+            let (x, y) = (bounds[0] + rng.range(0., bw - 2.), bounds[1] + rng.range(0., bh - 2.));
+            [x, y, x + rng.range(2., bounds[2] - x), y + rng.range(2., bounds[3] - y)]
+        }));
+        let n = out as usize;
+        for &b in &boxes {
+            check("rgb", &Canvas::rgb(&resized, lb.pad), b);
+            check("sparse rgb", &Canvas::sparse_rgb(&compact, &map, &lb), b);
+            check("rgb0", &Canvas::rgb0(&rgb0, n, &lb), b);
+            check("planar u8", &Canvas::planar(&planar_u8, n, &meta), b);
+            check("planar f32", &Canvas::planar_f32(&planar, n, n, &lb), b);
+        }
+        // Values outside 0..=1 saturate and NaN reads as zero, as in the scalar cast.
+        for (i, v) in planar.iter_mut().enumerate() {
+            match i % 11 {
+                0 => *v = f32::NAN,
+                3 => *v = f32::INFINITY,
+                5 => *v = -3.5,
+                8 => *v = 1e12,
+                _ => {}
+            }
+        }
+        for &b in &boxes {
+            check("extreme f32", &Canvas::planar_f32(&planar, n, n, &lb), b);
+        }
+    }
+}
+
 #[test]
 fn all_four_sides_keep_the_scalar_projection_order() {
     let x: [[f32; COLS]; 4] =

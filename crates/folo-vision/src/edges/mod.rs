@@ -5,6 +5,8 @@ use rayon::prelude::*;
 
 use crate::{Detection, Error, Prediction, Predictor, Result, Xyxy};
 
+#[cfg(target_arch = "x86_64")]
+mod simd;
 mod table;
 mod weights;
 #[cfg(test)]
@@ -297,8 +299,8 @@ fn collect_required_rows(
         // Top & bottom edges (axis == 1) sample STEPS + 1 normal taps on y.
         let y_scale = normal(y_span);
         for (side, sign) in [(1usize, -1.0f32), (3usize, 1.0f32)] {
-            for j in 0..=STEPS {
-                mark_y(x[side] + y_scale * sign * offset(j as i32 - 10));
+            for offset in OFFSETS {
+                mark_y(x[side] + y_scale * sign * offset);
             }
         }
     }
@@ -541,28 +543,39 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    #[inline(always)]
-    fn tap(&self, at: f32, axis: usize) -> Tap {
+    fn taps<const N: usize>(&self, at: [f32; N], axis: usize) -> [Tap; N] {
         // Clamp to the real image, even in a padded canvas. At the
         // final pixel the second tap has zero weight and can alias it.
-        let v = (at - 0.5).clamp(self.bounds[axis], self.bounds[axis + 2] - 1.);
-        let pos = v as usize;
-        let fraction = v - pos as f32;
-        if let Pixels::SparseRgbU8 { row_map, pad_x, pad_y, .. } = self.pixels {
-            return if axis == 0 {
-                let index = (pos - pad_x) * 3;
-                Tap { index, next: if fraction == 0. { index } else { index + 3 }, fraction }
-            } else {
-                let ry = pos - pad_y;
-                let index = row_map[ry] as usize * self.row;
-                let next = if fraction == 0. { index } else { row_map[ry + 1] as usize * self.row };
+        let (lo, hi) = (self.bounds[axis], self.bounds[axis + 2] - 1.);
+        let at = at.map(|at| (at - 0.5).clamp(lo, hi));
+        let at = at.map(|v| (v as u32, v - v as u32 as f32));
+        let tap = |fraction, index: usize, stride| Tap {
+            index,
+            next: if fraction == 0. { index } else { index + stride },
+            fraction,
+        };
+        match self.pixels {
+            Pixels::SparseRgbU8 { pad_x, .. } if axis == 0 => {
+                at.map(|(pos, fraction)| tap(fraction, (pos as usize - pad_x) * 3, 3))
+            }
+            Pixels::SparseRgbU8 { row_map, pad_y, .. } => at.map(|(pos, fraction)| {
+                let row = pos as usize - pad_y;
+                let index = row_map[row] as usize * self.row;
+                let next = if fraction == 0. { index } else { row_map[row + 1] as usize * self.row };
                 Tap { index, next, fraction }
-            };
+            }),
+            _ => {
+                let elem = usize::from(matches!(self.pixels, Pixels::RgbU8 { .. })) * 2 + 1;
+                let stride = if axis == 0 { elem } else { self.row };
+                at.map(|(pos, fraction)| tap(fraction, pos as usize * stride, stride))
+            }
         }
-        let elem = usize::from(matches!(self.pixels, Pixels::RgbU8 { .. })) * 2 + 1;
-        let stride = if axis == 0 { elem } else { self.row };
-        let index = pos * stride;
-        Tap { index, next: if fraction == 0. { index } else { index + stride }, fraction }
+    }
+
+    #[cfg(test)]
+    fn tap(&self, at: f32, axis: usize) -> Tap {
+        let [tap] = self.taps([at], axis);
+        tap
     }
 
     #[cfg(test)]
@@ -582,20 +595,16 @@ impl<'a> Canvas<'a> {
         ) -> [[f32; 3]; STEPS + 1] {
             taps.map(|t| if axis == 0 { f(t, along) } else { f(along, t) })
         }
-        let rgb_row = |data: &[u8], origin| {
-            #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 was checked above.
-                return unsafe { simd::rgb_row_avx2(taps, along, axis, origin, data) };
-            }
-            map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, origin, data))
-        };
         match self.pixels {
             Pixels::PlanarU8 { data, plane } => {
                 map_row(taps, along, axis, |x, y| bilinear_planar(x, y, plane, |i| f32::from(data[i])))
             }
-            Pixels::RgbU8 { data, origin } => rgb_row(data, origin),
-            Pixels::SparseRgbU8 { data, .. } => rgb_row(data, 0),
+            Pixels::RgbU8 { data, origin } => {
+                map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, origin, data))
+            }
+            Pixels::SparseRgbU8 { data, .. } => {
+                map_row(taps, along, axis, |x, y| bilinear_interleaved(x, y, 0, data))
+            }
             Pixels::PlanarF32 { data, plane } => map_row(taps, along, axis, |x, y| {
                 bilinear_planar(x, y, plane, |i| f32_norm_to_u8_f32(data[i]))
             }),
@@ -623,51 +632,67 @@ impl<'a> Canvas<'a> {
     }
 }
 
-fn offset(t: i32) -> f32 {
-    let x = t as f32;
-    x * (0.008 + 0.00095 * x.abs())
-}
+/// Signed distance of each tap from the edge as a fraction of the normal extent.
+const OFFSETS: [f32; STEPS + 1] = {
+    let mut out = [0.; STEPS + 1];
+    let mut j = 0;
+    while j <= STEPS {
+        let x = j as f32 - 10.;
+        out[j] = x * (0.008 + 0.00095 * x.abs());
+        j += 1;
+    }
+    out
+};
 fn normal(width: f32) -> f32 {
     width.clamp(32., 200.)
 }
 
-// Orient every strip from inside to outside. Each of 16 parallel scans
-// straddles the edge at the midpoint of a different tangential interval.
-fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; COLS] {
-    let bound = img.bounds;
-    let b = d.bbox.to_array();
+/// Sample positions of one box: on each side, 21 taps across the edge on 16 parallel scans along it.
+struct Strips {
+    /// By side, ordered from inside to outside.
+    taps: [[Tap; STEPS + 1]; 4],
+    /// By axis of the edge normal. Opposite sides share their scans, each at the midpoint of a
+    /// different tangential interval.
+    along: [[Tap; ALONG]; 2],
+    /// By axis: contrast weight of each interval between neighboring taps.
+    dx: [[f32; STEPS]; 2],
+}
+
+/// Per interval: contrast, relative contrast, its square, luminance slope, adjacent-scan agreement
+/// and peak-normalized contrast, each summed over the scans. The rest are totals over the strip.
+#[derive(Default)]
+struct StripStats {
+    steps: [[f32; STEPS]; 6],
+    raw: f32,
+    front: f32,
+    den: f32,
+    den2: f32,
+}
+
+impl Strips {
+    fn new(img: &Canvas<'_>, b: [f32; 4]) -> Self {
+        let scale = [normal(b[2] - b[0]), normal(b[3] - b[1])];
+        Self {
+            taps: std::array::from_fn(|side| {
+                let reach = scale[side % 2] * if side < 2 { -1. } else { 1. };
+                img.taps(OFFSETS.map(|offset| b[side] + reach * offset), side % 2)
+            }),
+            along: std::array::from_fn(|axis| {
+                let perp = 1 - axis;
+                let span = b[perp + 2] - b[perp];
+                img.taps(std::array::from_fn(|r| b[perp] + span * (r as f32 + 0.5) / ALONG as f32), perp)
+            }),
+            dx: scale.map(|scale| {
+                let dist: [f32; STEPS] = std::array::from_fn(|j| (OFFSETS[j + 1] - OFFSETS[j]) * scale);
+                dist.map(|dist| (1. / dist.max(0.5)).sqrt())
+            }),
+        }
+    }
+}
+
+// Portable reference for the AVX2 kernel, which keeps this order of every sum.
+fn strip_stats_scalar(img: &Canvas<'_>, strips: &Strips, side: usize) -> StripStats {
     let axis = side % 2;
-    let perp = 1 - axis;
-    let width = b[axis + 2] - b[axis];
-    let span = b[perp + 2] - b[perp];
-    let sign = if side < 2 { -1. } else { 1. };
-    let scale = normal(width);
-    let near = (bound[side] - b[side]) * sign;
-    let other = ((bound[axis] + bound[axis + 2] - b[axis] - b[axis + 2]) * 0.5).abs();
-    let mut out = [0f32; COLS];
-    let s = d.score.clamp(0.0001, 0.9999);
-    out[..12].copy_from_slice(&[
-        s,
-        (s / (1. - s)).ln(),
-        axis as f32,
-        if axis == 1 { sign } else { 0. },
-        width.ln(),
-        span.ln(),
-        (width / span).ln(),
-        (near / scale).clamp(0., 0.25),
-        near.max(0.).ln_1p(),
-        other / 320.,
-        (rank as f32).ln_1p(),
-        scale / width,
-    ]);
-    let taps: [_; STEPS + 1] =
-        std::array::from_fn(|j| img.tap(b[side] + scale * sign * offset(j as i32 - 10), axis));
-    let dx: [f32; STEPS] = std::array::from_fn(|j| {
-        let dist = (offset(j as i32 - 9) - offset(j as i32 - 10)) * scale;
-        (1. / dist.max(0.5)).sqrt()
-    });
-    // Per interval, accumulate contrast, relative contrast, its square,
-    // luminance slope, adjacent-scan agreement and peak-normalized contrast.
     let [mut contrast, mut relative, mut squared, mut slope_sum, mut agreement, mut peak] =
         [[0f32; STEPS]; 6];
     let mut raw = 0.;
@@ -675,11 +700,9 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
     let mut den = 0.;
     let mut den2 = 0.;
     let mut last_along = [0f32; STEPS];
-    for r in 0..ALONG {
-        let at = b[perp] + span * (r as f32 + 0.5) / ALONG as f32;
-        let along = img.tap(at, perp);
+    for (r, &along) in strips.along[axis].iter().enumerate() {
         // Interpolate along x first on both orientations.
-        let row = img.sample_row(&taps, along, axis);
+        let row = img.sample_row(&strips.taps[side], along, axis);
         let mut diff = [0f32; STEPS];
         let mut color = [0f32; STEPS];
         let mut total = 0.;
@@ -687,7 +710,7 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
         for j in 0..STEPS {
             let p = row[j];
             let q = row[j + 1];
-            let factor = dx[j];
+            let factor = strips.dx[axis][j];
             let strength = ((p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] - q[2]).abs()) * (1. / 3.);
             diff[j] = strength * factor;
             color[j] = ((p[0] - q[0]) + (p[1] - q[1]) * 2. + (p[2] - q[2])) * 0.25 * factor;
@@ -722,11 +745,62 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
         den += total;
         den2 += direction.abs();
     }
-    out[12] = (raw / ALONG as f32).ln_1p();
-    out[13] = front / (raw + 128.);
-    out[14] = den2 / (den + 128.);
-    let mass = relative.iter().sum::<f32>();
-    out[15] = mass;
+    StripStats { steps: [contrast, relative, squared, slope_sum, agreement, peak], raw, front, den, den2 }
+}
+
+fn strip_stats(img: &Canvas<'_>, strips: &Strips) -> [StripStats; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was checked above.
+        return unsafe { simd::strip_stats_avx2(img, strips) };
+    }
+    std::array::from_fn(|side| strip_stats_scalar(img, strips, side))
+}
+
+/// The 136 raw features of each side of `d`.
+fn features(img: &Canvas<'_>, d: &Detection, rank: usize) -> [[f32; COLS]; 4] {
+    let b = d.bbox.to_array();
+    let stats = strip_stats(img, &Strips::new(img, b));
+    std::array::from_fn(|side| side_features(img.bounds, d, side, rank, &stats[side]))
+}
+
+fn side_features(
+    bound: [f32; 4],
+    d: &Detection,
+    side: usize,
+    rank: usize,
+    stats: &StripStats,
+) -> [f32; COLS] {
+    let b = d.bbox.to_array();
+    let axis = side % 2;
+    let perp = 1 - axis;
+    let width = b[axis + 2] - b[axis];
+    let span = b[perp + 2] - b[perp];
+    let sign = if side < 2 { -1. } else { 1. };
+    let scale = normal(width);
+    let near = (bound[side] - b[side]) * sign;
+    let other = ((bound[axis] + bound[axis + 2] - b[axis] - b[axis + 2]) * 0.5).abs();
+    let mut out = [0f32; COLS];
+    let s = d.score.clamp(0.0001, 0.9999);
+    let [contrast, relative, squared, slope_sum, agreement, peak] = &stats.steps;
+    out[..16].copy_from_slice(&[
+        s,
+        (s / (1. - s)).ln(),
+        axis as f32,
+        if axis == 1 { sign } else { 0. },
+        width.ln(),
+        span.ln(),
+        (width / span).ln(),
+        (near / scale).clamp(0., 0.25),
+        near.max(0.).ln_1p(),
+        other / 320.,
+        (rank as f32).ln_1p(),
+        scale / width,
+        (stats.raw / ALONG as f32).ln_1p(),
+        stats.front / (stats.raw + 128.),
+        stats.den2 / (stats.den + 128.),
+        relative.iter().sum::<f32>(),
+    ]);
     for j in 0..STEPS {
         out[16 + 6 * j..22 + 6 * j].copy_from_slice(&[
             contrast[j].ln_1p(),
@@ -741,107 +815,6 @@ fn features(img: &Canvas<'_>, d: &Detection, side: usize, rank: usize) -> [f32; 
 }
 fn good(b: Xyxy) -> bool {
     b.width() >= 2. && b.height() >= 2. && b.to_array().iter().all(|x| x.is_finite())
-}
-
-#[cfg(target_arch = "x86_64")]
-mod simd {
-    use std::arch::x86_64::*;
-
-    use super::{STEPS, Tap, bilinear_interleaved};
-    use crate::decode::silu8_fma;
-
-    // Interpolate the top and bottom RGB pairs in the two halves of a YMM
-    // register. Keep the scalar multiply/add order, including x before y.
-    #[target_feature(enable = "avx2")]
-    pub(super) fn rgb_row_avx2(
-        taps: &[Tap; STEPS + 1],
-        along: Tap,
-        axis: usize,
-        origin: usize,
-        data: &[u8],
-    ) -> [[f32; 3]; STEPS + 1] {
-        std::array::from_fn(|j| {
-            let (x, y) = if axis == 0 { (taps[j], along) } else { (along, taps[j]) };
-            let top = y.index + x.index - origin;
-            let bottom = y.next + x.index - origin;
-            // Each load includes a neighboring pixel and two unused bytes.
-            // At the right edge the neighbor has zero weight. At the end
-            // of the buffer fall back to the exact three-byte reads.
-            let (Some(a), Some(b)) = (data[top..].first_chunk::<8>(), data[bottom..].first_chunk::<8>())
-            else {
-                return bilinear_interleaved(x, y, origin, data);
-            };
-            let a = _mm_cvtsi64_si128(i64::from_le_bytes(*a));
-            let b = _mm_cvtsi64_si128(i64::from_le_bytes(*b));
-            // Widen [top RGB_, bottom RGB_]. The fourth lane of each half is ignored.
-            let widen = |a, b| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_unpacklo_epi32(a, b)));
-            let left = widen(a, b);
-            let right = widen(_mm_srli_si128::<3>(a), _mm_srli_si128::<3>(b));
-            let rows = _mm256_add_ps(
-                _mm256_mul_ps(_mm256_set1_ps(1. - x.fraction), left),
-                _mm256_mul_ps(_mm256_set1_ps(x.fraction), right),
-            );
-            let rgb = _mm_add_ps(
-                _mm_mul_ps(_mm_set1_ps(1. - y.fraction), _mm256_castps256_ps128(rows)),
-                _mm_mul_ps(_mm_set1_ps(y.fraction), _mm256_extractf128_ps::<1>(rows)),
-            );
-            // SAFETY: __m128 contains four f32 lanes, all bit patterns valid.
-            let [r, g, b, _]: [f32; 4] = unsafe { std::mem::transmute(rgb) };
-            [r, g, b]
-        })
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn load_i8x8_as_f32(ptr: *const i8) -> __m256 {
-        let v8 = unsafe { _mm_loadl_epi64(ptr.cast::<__m128i>()) };
-        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v8))
-    }
-
-    /// AVX2+FMA `4 × WIDTH × OUTPUT` `i8 -> f32` GEMM + scale/bias + SiLU for `OUTPUT` divisible by 24.
-    /// Tiles 24 output columns across all 4 sides simultaneously (12 YMM accumulators, zero stack spills,
-    /// widening each `i8` weight once across all 4 sides).
-    #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn project_avx2_fma<const WIDTH: usize, const OUTPUT: usize>(
-        x: &[[f32; WIDTH]; 4],
-        matrix: &[[i8; OUTPUT]; WIDTH],
-        scale: &[f32; OUTPUT],
-        bias: &[f32; OUTPUT],
-    ) -> [[f32; OUTPUT]; 4] {
-        debug_assert!(OUTPUT.is_multiple_of(24));
-        let mut y = [[0f32; OUTPUT]; 4];
-        let mut j0 = 0usize;
-        while j0 < OUTPUT {
-            let mut accs = [[_mm256_setzero_ps(); 3]; 4];
-            for (k, row) in matrix.iter().enumerate() {
-                let rp = unsafe { row.as_ptr().add(j0) };
-                let ws = [unsafe { load_i8x8_as_f32(rp) }, unsafe { load_i8x8_as_f32(rp.add(8)) }, unsafe {
-                    load_i8x8_as_f32(rp.add(16))
-                }];
-                for side in 0..4 {
-                    let xv = _mm256_set1_ps(x[side][k]);
-                    for t in 0..3 {
-                        accs[side][t] = _mm256_fmadd_ps(xv, ws[t], accs[side][t]);
-                    }
-                }
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn load3(p: *const f32) -> [__m256; 3] {
-                unsafe { [_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8)), _mm256_loadu_ps(p.add(16))] }
-            }
-            let (sc, bi) = unsafe { (load3(scale.as_ptr().add(j0)), load3(bias.as_ptr().add(j0))) };
-            for (side, cols) in accs.into_iter().enumerate() {
-                let dst = unsafe { y[side].as_mut_ptr().add(j0) };
-                for (t, acc) in cols.into_iter().enumerate() {
-                    let act = unsafe { silu8_fma(_mm256_fmadd_ps(acc, sc[t], bi[t])) };
-                    unsafe { _mm256_storeu_ps(dst.add(t * 8), act) };
-                }
-            }
-            j0 += 24;
-        }
-        y
-    }
 }
 
 // One read and conversion per coefficient for all four sides (scalar fallback & reference).
@@ -888,8 +861,7 @@ fn project<const WIDTH: usize, const OUTPUT: usize>(
 // The second layer sees this side, its opposite and the mean of the two
 // perpendicular sides. All four predictions see the same initial box.
 fn shifts(img: &Canvas<'_>, d: &Detection, i: usize, params: EdgeParams<'_>) -> [f32; 4] {
-    let x = std::array::from_fn(|side| {
-        let mut x = features(img, d, side, i);
+    let x = features(img, d, i).map(|mut x| {
         for j in 0..COLS {
             x[j] = ((x[j] - params.center[j]) * params.gain[j]).clamp(-4., 4.);
         }
