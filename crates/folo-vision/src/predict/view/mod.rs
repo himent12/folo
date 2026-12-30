@@ -22,8 +22,8 @@ use crate::tile::check_image;
 
 /// Borrowed 8-bit RGB or RGBA pixels, rows top to bottom, that a [`Predictor`] reads without copying the frame.
 ///
-/// Detections are bit for bit those of the same pixels in an [`Image`]. Alpha is ignored. A view is two words and a
-/// slice, so pass it by value.
+/// Detections are bit for bit those of the same pixels in an [`Image`]. Alpha is ignored. A view is small and
+/// [`Copy`], so pass it by value.
 ///
 /// ```
 /// use folo_vision::predict::ImageView;
@@ -205,11 +205,12 @@ impl<'a> Raw<'a> {
     }
 
     fn to_image(self) -> Image {
-        const ROWS: usize = 16;
+        // No more rows than there are, or the bytes of a chunk could overflow a 32-bit `usize`.
+        let rows = self.height.min(16);
         let mut data = vec![0; self.width * self.height * 3];
-        data.par_chunks_mut(ROWS * self.width * 3).enumerate().for_each(|(i, out)| {
-            let y = i * ROWS;
-            self.copy_rgb(y..(y + ROWS).min(self.height), 0..self.width, out);
+        data.par_chunks_mut(rows * self.width * 3).enumerate().for_each(|(i, out)| {
+            let y = i * rows;
+            self.copy_rgb(y..(y + rows).min(self.height), 0..self.width, out);
         });
         Image { width: self.width as u32, height: self.height as u32, data }
     }

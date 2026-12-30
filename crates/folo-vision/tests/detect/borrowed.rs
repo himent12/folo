@@ -106,3 +106,32 @@ fn borrowed_pixels_keep_the_error_contract() {
         assert!(matches!(err, Error::Config(_)), "{err}");
     }
 }
+
+/// The fields of an `Image` are public, so its size and its bytes may disagree.
+#[test]
+fn malformed_images_in_a_batch_are_errors() {
+    let pixels = [9u8; 64 * 64 * 3];
+    let raw = ImageView::rgb(64, 64, &pixels).unwrap();
+    for (tag, mut p) in [
+        ("f32", Predictor::new(fused_v1("n", 2, HeadMode::O2m, 3, true), cfg()).unwrap()),
+        ("int8", q8_v1_pred(3, 4, true, cfg())),
+    ] {
+        for tta_hflip in [false, true] {
+            p.set_config(PredictConfig { tta_hflip, ..cfg() }).unwrap();
+            for len in [1, pixels.len() - 1, pixels.len() + 1] {
+                let bad = Image { width: 64, height: 64, data: vec![0; len] };
+                for err in [
+                    p.predict(&bad).unwrap_err(),
+                    p.predict_batch_views(&[raw, (&bad).into()]).unwrap_err(),
+                    p.prepare_views(&[raw, (&bad).into()], false).err().unwrap(),
+                ] {
+                    let message = err.to_string();
+                    assert!(
+                        matches!(err, Error::Config(_)) && message.contains("expected 64x64x3"),
+                        "{tag} hflip {tta_hflip}, {len} bytes: {message}"
+                    );
+                }
+            }
+        }
+    }
+}

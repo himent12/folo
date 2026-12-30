@@ -213,13 +213,17 @@ impl Reduced {
         if !rest.is_empty() {
             write(whole_h * fy..src.height, rest);
         }
+        if cfg!(target_endian = "big") {
+            // `raw` reads the words as bytes.
+            words.iter_mut().for_each(|w| *w = w.to_le());
+        }
         Reduced { words, width, height }
     }
 
     fn raw(&self) -> Raw<'_> {
         let words = &self.words[..self.width * self.height];
-        // SAFETY: a word is four initialized bytes, and bytes need no alignment. They are `R G B 0` in memory, as
-        // FOLO's targets are all little-endian.
+        // SAFETY: a word is four initialized bytes, and bytes need no alignment. `new` left them as `R G B 0` in
+        // memory.
         let data = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) };
         Raw { data, width: self.width, height: self.height, channels: 4, stride: self.width * 4 }
     }

@@ -96,7 +96,7 @@ fn borrowed_letterbox_does_not_depend_on_threads() {
 #[test]
 fn uploads_and_copies_are_packed_rgb_from_any_byte() {
     // Rows longer than the conversion buffer, and shorter than one part.
-    for (w, h) in [(1, 1), (5, 4), (1100, 3)] {
+    for (w, h) in [(1, 1), (5, 4), (1100, 3), (3, 37)] {
         with_views(w, h, |kind, img, view| {
             assert_eq!(&view.to_image(), img, "{kind}");
             assert_eq!(view.rgb_len(), img.data.len());

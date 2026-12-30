@@ -104,11 +104,7 @@ fn compute_letterboxes(imgs: &[ImageView<'_>], rect: bool, size: [u32; 2]) -> Re
     if imgs.is_empty() {
         return Err(Error::Config("cannot predict an empty batch".into()));
     }
-    for img in imgs {
-        if img.width() == 0 || img.height() == 0 {
-            return Err(Error::Config("cannot predict an empty image".into()));
-        }
-    }
+    imgs.iter().try_for_each(ImageView::check)?;
     let opts = rect_opts(rect && one_canvas_iter(imgs.iter().map(ImageView::size), size));
     Ok(imgs.iter().map(|i| Letterbox::compute(i.width(), i.height(), size[0], size[1], &opts)).collect())
 }
@@ -176,19 +172,29 @@ fn refine_on_sources(
     dets: &mut [Vec<Detection>],
     opts: EdgeRefineOptions<'_>,
 ) {
-    let refine = |sources: &[&Image], dets: &mut [Vec<Detection>]| {
+    if dets.iter().all(Vec::is_empty) {
+        return;
+    }
+    let refine = |sources: &[&Image], boxes: &[Letterbox], dets: &mut [Vec<Detection>]| {
         crate::edges::refine_batch(sources, boxes, dets, opts.max_area_frac, opts.table);
     };
     if mirror {
         let flipped: Vec<_> = imgs.iter().map(|i| i.image().oriented(2)).collect();
-        refine(&flipped.iter().collect::<Vec<_>>(), dets);
+        refine(&flipped.iter().collect::<Vec<_>>(), boxes, dets);
     } else if let Some(images) = imgs.iter().map(ImageView::as_image).collect::<Option<Vec<_>>>() {
-        refine(&images, dets);
-    } else if dets.iter().any(|d| !d.is_empty()) {
-        // Borrowed pixels: the canvas is smaller than a copy of the frame, with the same pixels in the window.
-        let (words, h, w) = letterbox_on_host_rgb0(imgs, boxes).expect("the boxes of these images");
-        EdgeInput::Rgb0(&words[..imgs.len() * h * w], h, w).refine(boxes, dets, opts);
-        folo_core::cpu::q8::recycle(words);
+        refine(&images, boxes, dets);
+    } else {
+        for ((img, lb), dets) in imgs.iter().zip(boxes).zip(dets).filter(|(_, dets)| !dets.is_empty()) {
+            let (lb, dets) = (std::slice::from_ref(lb), std::slice::from_mut(dets));
+            if let Some(image) = img.as_image() {
+                refine(&[image], lb, dets);
+                continue;
+            }
+            // Borrowed pixels: the canvas is smaller than a copy of the frame, with the same pixels in the window.
+            let (words, h, w) = letterbox_on_host_rgb0(&[*img], lb).expect("the box of this image");
+            EdgeInput::Rgb0(&words[..h * w], h, w).refine(lb, dets, opts);
+            folo_core::cpu::q8::recycle(words);
+        }
     }
 }
 

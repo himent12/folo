@@ -14,6 +14,7 @@ fn borrowed_frames_upload_and_predict_like_owned_images() {
     model.to_device(dev).unwrap();
     let cfg = PredictConfig { imgsz: 64, conf: 0.0, max_det: 40, ..Default::default() };
     let mut p = Predictor::new(model, cfg.clone()).unwrap();
+    let other = noisy_image(90, 70, 5);
     // Same size, whole blocks, bilinear, and enough bytes for several parts of the upload.
     for (w, h) in [(64, 64), (128, 96), (201, 131), (400, 301)] {
         let img = noisy_image(w, h, w);
@@ -38,6 +39,12 @@ fn borrowed_frames_upload_and_predict_like_owned_images() {
             for view in views {
                 let got = p.predict_view(view).unwrap().detections;
                 assert_eq!(det_bits(&got), det_bits(&want), "{w}x{h} edges {edges} hflip {tta_hflip}");
+            }
+            let want = p.predict_batch(&[img.clone(), other.clone(), img.clone()]).unwrap();
+            let got = p.predict_batch_views(&[views[0], (&other).into(), views[1]]).unwrap();
+            for (got, want) in got.iter().zip(&want) {
+                let (got, want) = (det_bits(&got.detections), det_bits(&want.detections));
+                assert_eq!(got, want, "{w}x{h} in a batch, edges {edges} hflip {tta_hflip}");
             }
         }
         p.set_config(cfg.clone()).unwrap();
