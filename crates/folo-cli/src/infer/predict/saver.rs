@@ -99,6 +99,9 @@ pub(super) struct Saver<'a> {
     pending: VecDeque<(Option<Copy<'a>>, Report)>,
     pending_bytes: usize,
     max_pending_bytes: usize,
+    /// Runs once, when the saver first waits for a copy.
+    #[cfg(test)]
+    before_wait: Option<Box<dyn FnOnce()>>,
 }
 
 impl<'a> Saver<'a> {
@@ -130,6 +133,8 @@ impl<'a> Saver<'a> {
             pending: VecDeque::new(),
             pending_bytes: 0,
             max_pending_bytes: MAX_PENDING_BYTES,
+            #[cfg(test)]
+            before_wait: None,
         }
     }
 
@@ -227,6 +232,10 @@ impl<'a> Saver<'a> {
     /// Waits for the oldest image and publishes it.
     fn publish_next(&mut self) -> Result<(), CliError> {
         let Some((copy, _)) = self.pending.front() else { return Ok(()) };
+        #[cfg(test)]
+        if let Some(before_wait) = self.before_wait.take() {
+            before_wait();
+        }
         let staged = copy.as_ref().map(|copy| copy.staged.recv().unwrap_or_else(|_| copy.lost()));
         self.publish(staged)
     }
@@ -323,15 +332,13 @@ mod tests {
         run_with(threads, destinations, frame)
     }
 
-    /// A saver with one worker whose first copy finishes after `delay`.
-    fn behind_a_slow_copy(destination: &Destination, delay: std::time::Duration) -> Saver<'_> {
+    /// A saver with one worker and a pending copy that is not made until the saver waits for it.
+    fn behind_a_slow_copy(destination: &Destination) -> Saver<'_> {
         let mut saver = Saver::new(Out { json: true }, None, 1);
         let (done, staged) = sync_channel(1);
         let path = destination.path().to_owned();
-        std::thread::spawn(move || {
-            std::thread::sleep(delay);
-            Job { frame: frame(0), path, format: ImageFormat::Png, keep_pixels: false, done }.run();
-        });
+        let job = Job { frame: frame(0), path, format: ImageFormat::Png, keep_pixels: false, done };
+        saver.before_wait = Some(Box::new(|| job.run()));
         saver.pending.push_back((Some(Copy { destination, bytes: 100, staged }), report()));
         saver.pending_bytes = 100;
         saver
@@ -399,16 +406,16 @@ mod tests {
         let out = t.join("out");
         let destinations = plan(&out, &t.join("in"), &names);
         std::fs::create_dir_all(&out).unwrap();
-        let delay = std::time::Duration::from_millis(200);
 
-        let mut saver = behind_a_slow_copy(&destinations[0], delay);
-        for _ in 0..50 {
-            saver.report(report()).unwrap();
-            assert!(saver.pending.len() <= 2, "{} pending", saver.pending.len());
-        }
-        saver.finish().unwrap();
+        let mut saver = behind_a_slow_copy(&destinations[0]);
+        saver.report(report()).unwrap();
+        assert_eq!(saver.pending.len(), 2, "there is room for one report without waiting");
+        // The next one waits for the copy, which lets everything through.
+        saver.report(report()).unwrap();
+        assert_eq!(saver.pending.len(), 0);
+        assert_eq!(dir_names(&out), ["0.png"]);
 
-        let mut saver = behind_a_slow_copy(&destinations[0], delay);
+        let mut saver = behind_a_slow_copy(&destinations[0]);
         saver.max_pending_bytes = 100;
         for (i, destination) in destinations.iter().enumerate().skip(1) {
             saver.save(destination, frame(i), report()).unwrap();
@@ -424,7 +431,7 @@ mod tests {
         let out = t.join("out");
         let destinations = plan(&out, &t.join("in"), &["0.png".into()]);
         std::fs::create_dir_all(&out).unwrap();
-        let mut saver = behind_a_slow_copy(&destinations[0], std::time::Duration::from_millis(200));
+        let mut saver = behind_a_slow_copy(&destinations[0]);
         let regular = t.join("in/0.png");
         saver.before_open([regular.as_path()].into_iter()).unwrap();
         assert_eq!(saver.pending.len(), 1);
