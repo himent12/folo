@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 use std::ops::Deref;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard, TryLockError};
 
 use folo_core::Storage;
 use folo_core::backend::{Backend, Conv2dParams, FlashAttnParams};
@@ -16,8 +16,21 @@ use folo_nn::Module;
 use half::f16;
 
 /// Shared read lock for ordinary tests; `poison_uninit(true)` acquires a write lock via `PoisonGuard`.
+///
+/// Lock order: `TEST_LOCK` (read or write) first, then the device mutex of [`shared_gpu_locked`] or
+/// [`private_coop_ctx`]. The reverse order deadlocks against every test that follows this one.
 pub(crate) static TEST_LOCK: RwLock<()> = RwLock::new(());
 static SHARED_GPU_LOCK: Mutex<()> = Mutex::new(());
+
+/// Panics when no thread holds `TEST_LOCK`, so a device helper called before it fails instead of hanging.
+/// Another test's guard can hide the mistake in a parallel run; running the test alone always shows it.
+#[track_caller]
+fn assert_test_lock_held() {
+    assert!(
+        matches!(TEST_LOCK.try_write(), Err(TryLockError::WouldBlock)),
+        "take TEST_LOCK (or a PoisonGuard) before locking a shared GPU context"
+    );
+}
 
 pub(crate) struct PoisonGuard(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
 impl PoisonGuard {
@@ -41,7 +54,10 @@ pub(crate) fn is_usable_adapter(ctx: &GpuContext) -> bool {
     true
 }
 
+/// The shared context and its mutex. The caller must already hold `TEST_LOCK`.
+#[track_caller]
 pub(crate) fn shared_gpu_locked() -> Option<(MutexGuard<'static, ()>, GpuContext, Device)> {
+    assert_test_lock_held();
     let ctx = GpuContext::shared().map_err(|e| eprintln!("note: skipping GPU test, no adapter: {e}")).ok()?;
     let dev = is_usable_adapter(&ctx).then(|| folo_gpu::init().ok())??;
     Some((SHARED_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner()), ctx, dev))
@@ -236,7 +252,10 @@ impl TcDevs {
     }
 }
 
+/// The private tensor-core context and its mutex. The caller must already hold `TEST_LOCK`.
+#[track_caller]
 pub(crate) fn private_coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)> {
+    assert_test_lock_held();
     static CTX: OnceLock<Option<GpuContext>> = OnceLock::new();
     static LOCK: Mutex<()> = Mutex::new(());
     let ctx = CTX
