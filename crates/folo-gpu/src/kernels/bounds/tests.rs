@@ -209,8 +209,9 @@ fn call_site_constants_fit_and_others_do_not() {
         ["topk_bitonic_local"] => [sp!(MERGE = false), sp!(MERGE = true)],
         ["topk_bitonic_step", "topk_finish"] => [sp!()],
         ["reduce_var_cols"] => [sp!(VEC4 = true, SMALL = true)],
-        ["scatter_add_vec4", "gather_vec4"] => [sp!(IDX64 = true)],
-        ["index_add_vec4"] => [sp!(IDX64 = false)],
+        ["gather_vec4"] => [sp!(IDX64 = true)],
+        ["index_order"] => [sp!(FIRST = true, IDX64 = false), sp!(FIRST = false, IDX64 = true)],
+        ["index_add"] => [sp!(VEC4 = true, IDX64 = false), sp!(VEC4 = false, IDX64 = true)],
         ["gather_last_shared"] => [sp!(VEC4 = false), sp!(VEC4 = true)],
         ["gather_last_shared_bwd_mark"] => [sp!(DIRECT = false), sp!(DIRECT = true)],
         ["gather_last_shared_bwd_accum"] => [

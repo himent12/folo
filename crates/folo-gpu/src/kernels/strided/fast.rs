@@ -3,7 +3,7 @@
 //! batched 2-D transpose.
 
 use super::{
-    Elem, FN_ATOMIC_ADD, FN_F16_DECODE, FN_F16_ENCODE, Indices, Strided, check_rank, coords, index_at_fn,
+    Elem, FN_F16_DECODE, FN_F16_ENCODE, IDX_FNS, Indices, Strided, check_rank, coords, index_at_fn,
     push_dims_all, scale_inner_aligned,
 };
 use crate::context::GpuContext;
@@ -107,37 +107,13 @@ fn load_idx_vec4(idx64: bool) -> &'static str {
     }
 }
 
-fn gen_indexed4_vec4(spec: &Spec, scatter_add: bool) -> String {
-    let (reads, rws, pre, tail) = if scatter_add {
-        (
-            &[("SRC", "vec4<f32>"), ("IDX", "vec4<u32>")][..],
-            &[("Y", "atomic<u32>")][..],
-            FN_ATOMIC_ADD,
-            "  let s4 = SRC[i]; if (i0 != BAD) { add(base + i0 * inner, s4.x); } if (i1 != BAD) { add(base + i1 * inner + 1u, s4.y); } if (i2 != BAD) { add(base + i2 * inner + 2u, s4.z); } if (i3 != BAD) { add(base + i3 * inner + 3u, s4.w); }\n",
-        )
-    } else {
-        (
-            &[("X", "u32"), ("IDX", "vec4<u32>")][..],
-            &[("Y", "vec4<u32>")][..],
-            "",
-            "  var v0 = 0u; if (i0 != BAD) { v0 = X[base + i0 * inner]; } var v1 = 0u; if (i1 != BAD) { v1 = X[base + i1 * inner + 1u]; } var v2 = 0u; if (i2 != BAD) { v2 = X[base + i2 * inner + 2u]; } var v3 = 0u; if (i3 != BAD) { v3 = X[base + i3 * inner + 3u]; } Y[i] = vec4<u32>(v0, v1, v2, v3);\n",
-        )
-    };
+fn gen_gather_vec4(spec: &Spec) -> String {
     let body = format!(
-        "  let size = pu(1u); let inner4 = pu(2u); let di = pu(3u); let inner = inner4 * 4u; let base = ((i / inner4) / di) * size * inner + (i % inner4) * 4u;\n{}{tail}",
+        "  let size = pu(1u); let inner4 = pu(2u); let di = pu(3u); let inner = inner4 * 4u; let base = ((i / inner4) / di) * size * inner + (i % inner4) * 4u;\n{}\
+         \x20 var v0 = 0u; if (i0 != BAD) {{ v0 = X[base + i0 * inner]; }} var v1 = 0u; if (i1 != BAD) {{ v1 = X[base + i1 * inner + 1u]; }} var v2 = 0u; if (i2 != BAD) {{ v2 = X[base + i2 * inner + 2u]; }} var v3 = 0u; if (i3 != BAD) {{ v3 = X[base + i3 * inner + 3u]; }} Y[i] = vec4<u32>(v0, v1, v2, v3);\n",
         load_idx_vec4(spec.get_bool("IDX64")),
     );
-    wgsl_1d(reads, rws, &format!("const BAD: u32 = 0xffffffffu;\n{pre}"), "pu(0u)", &body)
-}
-
-fn gen_index_add_vec4(spec: &Spec) -> String {
-    wgsl_1d(
-        &[("SRC", "vec4<f32>"), ("IDX", "u32")],
-        &[("Y", "atomic<u32>")],
-        &format!("const BAD: u32 = 0xffffffffu;\n{}{FN_ATOMIC_ADD}", index_at_fn(spec.get_bool("IDX64"))),
-        "pu(0u)",
-        "  let size = pu(1u); let inner4 = pu(2u); let l = pu(3u); let j4 = i % inner4; let q = i / inner4; let v = index_at(q % l, size); if (v == BAD) { return; } let s4 = SRC[i]; let dst = (((q / l) * size + v) * inner4 + j4) * 4u; add(dst, s4.x); add(dst + 1u, s4.y); add(dst + 2u, s4.z); add(dst + 3u, s4.w);\n",
-    )
+    wgsl_1d(&[("X", "u32"), ("IDX", "vec4<u32>")], &[("Y", "vec4<u32>")], IDX_FNS, "pu(0u)", &body)
 }
 
 static CAST_F16_VEC4: KernelDef = KernelDef::generated("cast_f16_vec4", RW, gen_cast_f16_vec4);
@@ -146,22 +122,10 @@ static FILL_VEC4: KernelDef = KernelDef::generated("fill_vec4", &[Access::ReadWr
 static MOVE_VEC4: KernelDef = KernelDef::generated("move_vec4", RRW, gen_move_vec4);
 static SCATTER_VEC4: KernelDef = KernelDef::generated("scatter_vec4", RW, gen_scatter_vec4);
 static STRIDED_TRANSPOSE: KernelDef = KernelDef::generated("strided_transpose", RW, gen_strided_transpose);
-static GATHER_VEC4: KernelDef = KernelDef::generated("gather_vec4", RRW, |s| gen_indexed4_vec4(s, false));
-static INDEX_ADD_VEC4: KernelDef = KernelDef::generated("index_add_vec4", RRW, gen_index_add_vec4);
-static SCATTER_ADD_VEC4: KernelDef =
-    KernelDef::generated("scatter_add_vec4", RRW, |s| gen_indexed4_vec4(s, true));
+static GATHER_VEC4: KernelDef = KernelDef::generated("gather_vec4", RRW, gen_gather_vec4);
 
-pub(super) static FAST_DEFS: &[&KernelDef] = &[
-    &CAST_F16_VEC4,
-    &FILL_VEC4,
-    &MOVE_VEC4,
-    &SCATTER_VEC4,
-    &STRIDED_TRANSPOSE,
-    &CAST_U8_VEC4,
-    &GATHER_VEC4,
-    &INDEX_ADD_VEC4,
-    &SCATTER_ADD_VEC4,
-];
+pub(super) static FAST_DEFS: &[&KernelDef] =
+    &[&CAST_F16_VEC4, &FILL_VEC4, &MOVE_VEC4, &SCATTER_VEC4, &STRIDED_TRANSPOSE, &CAST_U8_VEC4, &GATHER_VEC4];
 
 const fn elems_per_vec4(elem: Elem) -> usize {
     16 / elem.bytes()
@@ -278,34 +242,32 @@ pub(super) fn try_index_select_vec4(
     )
 }
 
-/// Attempts the 16-byte `vec4` fast path for `index_add` (0), `scatter_add` (1), or 4-byte `gather` (2).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn try_idx_vec4(
+/// Attempts the 16-byte `vec4` fast path for a 4-byte `gather`; returns `Ok(true)` if dispatched.
+pub(super) fn try_gather_idx_vec4(
     ctx: &GpuContext,
-    kind: u32,
     elem: Elem,
+    x: &wgpu::Buffer,
     (outer, d, inner): (usize, usize, usize),
     idx: Indices<'_>,
-    l: usize,
-    n: usize,
-    bufs: &[&wgpu::Buffer],
+    di: usize,
+    out: &wgpu::Buffer,
 ) -> Result<bool> {
     if elem.bytes() != 4
         || d == 0
         || !inner.is_multiple_of(4)
         || super::prod(&[outer, d, inner])? > u32::MAX as usize
-        || n > u32::MAX as usize
+        || idx.len > u32::MAX as usize
     {
         return Ok(false);
     }
-    let def = [&INDEX_ADD_VEC4, &SCATTER_ADD_VEC4, &GATHER_VEC4][kind as usize];
+    let units = idx.len / 4;
     dispatch_1d(
         ctx,
-        def,
+        &GATHER_VEC4,
         Spec::new().bool("IDX64", idx.i64),
-        bufs,
-        &Params::new().uz(n / 4)?.uz(d)?.uz(inner / 4)?.uz(l)?,
-        n / 4,
+        &[x, idx.buf, out],
+        &Params::new().uz(units)?.uz(d)?.uz(inner / 4)?.uz(di)?,
+        units,
     )
 }
 

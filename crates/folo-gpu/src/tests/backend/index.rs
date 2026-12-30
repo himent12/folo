@@ -3,7 +3,8 @@
 use folo_core::{DType, Tensor};
 
 use super::fixtures::{FreshCtx, assert_same, check, check_one, dev, randn};
-use crate::tests::{on_dev, read_pod, upload_pod};
+use crate::kernels::strided::{self, Indices};
+use crate::tests::{Rng, gpu, on_dev, read_pod, upload_pod};
 
 #[test]
 fn index_ops() {
@@ -60,8 +61,8 @@ fn index_ops() {
 }
 
 #[test]
-fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
-    use crate::kernels::strided::{self, Elem, Indices};
+fn gather_index_add_and_direct_backwards_match_cpu() {
+    use crate::kernels::strided::Elem;
     use folo_core::backend::{Backend, View};
     use folo_core::{Layout, Shape};
 
@@ -106,10 +107,10 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
     f.assert_ops(&["gather_vec4"], || {
         f.backend.gather(View::new(&x_buf, &lx), 1, View::new(&i_3d, &lg)).unwrap()
     });
-    f.assert_ops(&["clear", "index_add_vec4"], || {
+    f.assert_ops(&["clear", "index_order", "index_add"], || {
         f.backend.index_select_backward(View::new(&g_buf, &lg), 1, View::new(&i_1d, &l1), &xs).unwrap()
     });
-    f.assert_ops(&["clear", "scatter_add_vec4"], || {
+    f.assert_ops(&["clear", "index_order", "index_add"], || {
         f.backend.gather_backward(View::new(&g_buf, &lg), 1, View::new(&i_3d, &lg), &xs).unwrap()
     });
 
@@ -199,4 +200,42 @@ fn gather_index_add_vec4_and_direct_backwards_match_cpu() {
         .all(|e| e)
     );
     f.assert_registered();
+}
+
+/// Repeated indices must add up in source order: a sum in arrival order gives other last bits from run to run.
+#[test]
+fn repeated_indices_accumulate_in_source_order() {
+    let (ctx, mut rng) = (gpu!(), Rng::new(47));
+    for (outer, d, inner, l) in
+        [(1, 5, 64, 1), (2, 5, 64, 300), (3, 7, 3, 129), (2, 9, 1, 9000), (1, 1, 4, 2000)]
+    {
+        let (src, base) = (rng.vec(outer * l * inner, -1.0, 1.0), rng.vec(outer * d * inner, -1.0, 1.0));
+        for scatter in [false, true] {
+            // Index `d` is out of range and skipped.
+            let idx: Vec<u32> = (0..if scatter { src.len() } else { l })
+                .map(|_| rng.vec(1, 0.0, d as f32 + 0.5)[0] as u32)
+                .collect();
+            let mut want = base.clone();
+            for (i, s) in src.iter().enumerate() {
+                let (o, t, j) = (i / (l * inner), i / inner % l, i % inner);
+                let v = idx[if scatter { i } else { t }] as usize;
+                if v < d {
+                    want[(o * d + v) * inner + j] += s;
+                }
+            }
+            let (src, wide) = (upload_pod(&ctx, &src), idx.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
+            for (i64, buf) in [(false, upload_pod(&ctx, &idx)), (true, upload_pod(&ctx, &wide))] {
+                let (out, ix) = (upload_pod(&ctx, &base), Indices { buf: buf.raw(), i64, len: idx.len() });
+                if scatter {
+                    strided::scatter_add(&ctx, out.raw(), (outer, d, inner), ix, l, src.raw()).unwrap();
+                } else {
+                    strided::index_add(&ctx, out.raw(), (outer, d, inner), ix, src.raw()).unwrap();
+                }
+                let got = read_pod::<f32>(&ctx, out.raw(), want.len());
+                let changed = got.iter().zip(&want).filter(|(g, w)| g.to_bits() != w.to_bits()).count();
+                let n = want.len();
+                assert_eq!(changed, 0, "of {n}: {outer} {d} {inner} {l}, scatter {scatter}, i64 {i64}");
+            }
+        }
+    }
 }

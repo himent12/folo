@@ -1,6 +1,6 @@
 //! Paired A/B warm timing, dispatch count, and tape/peak live VRAM benchmark for opt-in compact
 //! shared-index gather + deterministic two-pass bucketed bitmap backward (`try_gather_last_shared`)
-//! against the expanded `[B, D, 36K]` `gather` + non-deterministic CAS `scatter_add` baseline on
+//! against the expanded `[B, D, 36K]` `gather` + `scatter_add` baseline on
 //! `SparseQueryRefiner` 640p (`P3=80×80`, `P4=40×40`, `P5=20×20`) training shapes.
 
 mod common;

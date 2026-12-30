@@ -1,5 +1,5 @@
 //! Data movement for every folo-core dtype: strided gathers (make-contiguous, `index_select`, `gather`),
-//! strided scatters (`copy_into`), fills, casts between all element types, and atomic scatter-adds.
+//! strided scatters (`copy_into`), fills, casts between all element types, and ordered scatter-adds.
 //!
 //! Buffers are untyped here: elements are 1, 2, 4 or 8 bytes ([`Elem::bytes`]) packed little-endian into
 //! 32-bit words, so `u8` and `f16` elements share words and `i64` elements span two. Fast paths in
@@ -7,8 +7,10 @@
 //! transposes, and branchless integer `vec4` `f16` <-> `f32` / `u8 -> float` casts.
 
 mod fast;
+mod index_add;
 mod shared_gather;
 
+pub use index_add::{index_add, scatter_add};
 pub use shared_gather::{
     GATHER_SHARED_DEFAULT_BUCKETS, gather_last_shared, gather_last_shared_backward,
     gather_last_shared_backward_with_buckets, gather_last_shared_buckets, gather_last_shared_default_buckets,
@@ -216,9 +218,6 @@ pub(crate) fn coords(rank: u32, dims_at: u32, strides_at: &[u32], vars: &[&str],
 
 const IDX_FNS: &str = "const BAD: u32 = 0xffffffffu;\n";
 
-pub(super) const FN_ATOMIC_ADD: &str = "\
-fn add(i: u32, v: f32) { var old = atomicLoad(&Y[i]); loop { let r = atomicCompareExchangeWeak(&Y[i], old, bitcast<u32>(bitcast<f32>(old) + v)); if (r.exchanged) { break; } old = r.old_value; } }\n";
-
 pub(super) fn index_at_fn(idx64: bool) -> &'static str {
     if idx64 {
         "fn index_at(e: u32, size: u32) -> u32 { let lo = IDX[2u * e]; let hi = IDX[2u * e + 1u]; if (hi != 0u || lo >= size) { return BAD; } return lo; }\n"
@@ -387,21 +386,6 @@ fn gen_cast(spec: &Spec) -> String {
     s
 }
 
-/// Atomic float scatter-add: MODE 0 index_add, 1 scatter_add. Spec: MODE, IDX64.
-fn gen_scatter_add(spec: &Spec) -> String {
-    let idx_expr = if spec.get_u32("MODE", 0) == 0 { "index_at(t % l, size)" } else { "index_at(i, size)" };
-    wgsl_1d(
-        &[("SRC", "f32"), ("IDX", "u32")],
-        &[("Y", "atomic<u32>")],
-        &format!("{IDX_FNS}{}{FN_ATOMIC_ADD}", index_at_fn(spec.get_bool("IDX64"))),
-        "pu(0u)",
-        &format!(
-            "  let size = pu(1u); let inner = pu(2u); let l = pu(3u); let j = i % inner; let t = i / inner;\n\
-             \x20 let v = {idx_expr}; if (v != BAD) {{ add(((t / l) * size + v) * inner + j, SRC[i]); }}\n"
-        ),
-    )
-}
-
 use Access::{Read as R, ReadWrite as RW};
 
 static MOVE: KernelDef = KernelDef::generated("move", &[R, R, RW], gen_move);
@@ -410,7 +394,6 @@ static FILL: KernelDef = KernelDef::generated("fill", &[RW], |_| {
     wgsl_1d(&[], &[("Y", "u32")], "", "pu(0u)", "  Y[i] = select(pu(1u), pu(2u), (i & 1u) == 1u);\n")
 });
 static CAST: KernelDef = KernelDef::generated("cast_any", &[R, RW], gen_cast);
-static SCATTER_ADD: KernelDef = KernelDef::generated("scatter_add", &[R, R, RW], gen_scatter_add);
 
 fn threads(e: Elem, n: usize) -> u64 {
     match e.bytes() {
@@ -647,7 +630,7 @@ fn move_indexed_impl(
     let fast = if mode == 1 {
         fast::try_index_select_vec4(ctx, elem, x, (outer, d, inner), idx, out, n)?
     } else {
-        fast::try_idx_vec4(ctx, 2, elem, (outer, d, inner), idx, l, n, &[x, idx.buf, out])?
+        fast::try_gather_idx_vec4(ctx, elem, x, (outer, d, inner), idx, l, out)?
     };
     if fast {
         return Ok(());
@@ -663,56 +646,6 @@ fn move_indexed_impl(
     )
 }
 
-/// `out[o, idx[i], j] += src[o, i, j]` (`index_add`) for `out` of `[outer, d, inner]` and `src` of
-/// `[outer, idx.len, inner]`, f32, with atomics. Out-of-range indices are skipped.
-pub fn index_add(
-    ctx: &GpuContext,
-    out: &wgpu::Buffer,
-    (outer, d, inner): (usize, usize, usize),
-    idx: Indices<'_>,
-    src: &wgpu::Buffer,
-) -> Result<()> {
-    scatter_add_impl(ctx, 0, out, (outer, d, inner), idx, idx.len, src)
-}
-
-/// `out[o, idx[o, i, j], j] += src[o, i, j]` (`scatter_add`) for `out` of `[outer, d, inner]` and `idx`,
-/// `src` of `[outer, di, inner]`, f32, with atomics. Out-of-range indices are skipped.
-pub fn scatter_add(
-    ctx: &GpuContext,
-    out: &wgpu::Buffer,
-    (outer, d, inner): (usize, usize, usize),
-    idx: Indices<'_>,
-    di: usize,
-    src: &wgpu::Buffer,
-) -> Result<()> {
-    scatter_add_impl(ctx, 1, out, (outer, d, inner), idx, di, src)
-}
-
-fn scatter_add_impl(
-    ctx: &GpuContext,
-    mode: u32,
-    out: &wgpu::Buffer,
-    (outer, d, inner): (usize, usize, usize),
-    idx: Indices<'_>,
-    l: usize,
-    src: &wgpu::Buffer,
-) -> Result<()> {
-    let n = prod(&[outer, l, inner])?;
-    shape_error_if!(mode == 1 && idx.len != n, format!("scatter_add: {} indices for {n} sources", idx.len));
-    check_buf_elems(out, prod(&[outer, d, inner])?, Elem::F32, "scatter_add output")?;
-    check_buf_elems(src, n, Elem::F32, "scatter_add source")?;
-    idx.check("scatter_add indices")?;
-    if n == 0 {
-        return Ok(());
-    }
-    if fast::try_idx_vec4(ctx, mode, Elem::F32, (outer, d, inner), idx, l, n, &[src, idx.buf, out])? {
-        return Ok(());
-    }
-    let k = ctx.kernel(&SCATTER_ADD, Spec::new().u32("MODE", mode).bool("IDX64", idx.i64))?;
-    let p = Params::new().uz(n)?.uz(d)?.uz(inner)?.uz(l)?;
-    ctx.dispatch(&k, &[src, idx.buf, out], &p, ctx.grid_1d(n as u64, 256)?)
-}
-
 /// Validate the storage required by a strided element format.
 pub(crate) fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what: &str) -> Result<()> {
     let need = elem.buffer_bytes(elems)?;
@@ -724,8 +657,12 @@ pub(crate) fn check_buf_elems(buf: &wgpu::Buffer, elems: usize, elem: Elem, what
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(super) static DEFS: &[super::KernelGroup] =
-    &[&[&MOVE, &SCATTER, &FILL, &CAST, &SCATTER_ADD], fast::FAST_DEFS, shared_gather::SHARED_GATHER_DEFS];
+pub(super) static DEFS: &[super::KernelGroup] = &[
+    &[&MOVE, &SCATTER, &FILL, &CAST],
+    fast::FAST_DEFS,
+    index_add::INDEX_ADD_DEFS,
+    shared_gather::SHARED_GATHER_DEFS,
+];
 
 #[cfg(test)]
 mod tests {
