@@ -230,7 +230,20 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && !spec.is_subgroups()
                 && f16_match(&["X_F16", "G_F16"])
         }
+        "norm_bwd_one_pass" => {
+            u32_in("COLS", 1, super::layer_norm::ONE_PASS_MAX_COLS as u32)
+                && req_bools(&["RMS", "PAIRS", "HAS_W", "VEC4"])
+                && !(spec.get_bool("RMS") && spec.get_bool("PAIRS"))
+                && spec.is_subgroups()
+                && f16_match(&["X_F16", "G_F16", "W_F16"])
+        }
         "vit_qkv_split" => req_bools(&["WINDOWED", "VEC4"]) && !spec.is_subgroups(),
+        "vit_qkv_split_bias" => {
+            req_bools(&["WINDOWED", "VEC4"]) && !spec.is_subgroups() && f16_match(&["T_F16", "B_F16"])
+        }
+        "vit_qkv_pack_bias_bwd" => {
+            req_bools(&["WINDOWED", "VEC4"]) && !spec.is_subgroups() && f16_match(&["G_F16", "T_F16"])
+        }
         "vit_qkv_pack_bwd" => {
             req_bools(&["WINDOWED", "HAS_DQ", "HAS_DK", "HAS_DV", "VEC4"])
                 && (spec.get_bool("HAS_DQ") || spec.get_bool("HAS_DK") || spec.get_bool("HAS_DV"))
@@ -261,7 +274,6 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && !spec.is_subgroups()
                 && f16_match(&["G_F16", "X_F16", "B_F16"])
         }
-        "bias_act_bwd_db_finish" => req_bools(&["VEC4"]) && !spec.is_f16() && !spec.is_subgroups(),
         "softmax_bias_mask_fwd" => {
             req_bools(&["HAS_MASK", "VEC4", "CACHE"])
                 && opt_bools(&["WARP_ROW"])

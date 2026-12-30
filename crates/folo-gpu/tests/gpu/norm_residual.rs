@@ -7,7 +7,8 @@
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, no_grad};
 use folo_gpu::{
-    try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln, try_norm_residual_affine,
+    set_storage_slots_cap, try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln,
+    try_norm_residual_affine,
 };
 
 use crate::{
@@ -665,15 +666,16 @@ fn gated_res_and_norm_res_affine_train_parity_fd_and_edges() {
                 .unwrap()
         });
         let (_, bwd_ops) = trace_ops(&ctx, || n2.backward_with(&g2).unwrap());
+        // One pass with 32-wide subgroups, `dx` and then the parameters without.
+        let caps = ctx.caps();
+        let norm_ops: &[&str] = if caps.subgroups && caps.subgroup_size == (32, 32) {
+            &["norm_bwd_one_pass"]
+        } else {
+            &["norm_res_bwd_dx", "norm_res_bwd_dwb"]
+        };
         assert_eq!(
             op_names(&bwd_ops),
-            vec![
-                "norm_res_bwd_dx",
-                "norm_res_bwd_dwb",
-                "split_col_sum_finish",
-                "gated_res_bwd",
-                "split_col_sum_finish"
-            ],
+            [norm_ops, &["split_col_sum_finish", "gated_res_bwd", "split_col_sum_finish"]].concat()
         );
 
         let vram_unfused = measure_vram_delta(&ctx, || {
@@ -760,4 +762,45 @@ fn norm_residual_train_poison_guard_and_zero_dim() {
         assert_all_finite(gs.get(p).unwrap(), &format!("poison norm_res {tag}"));
     }
     assert_registered(&ctx, "norm_residual train poison");
+}
+
+struct SlotsCap(Option<u32>);
+impl Drop for SlotsCap {
+    fn drop(&mut self) {
+        set_storage_slots_cap(self.0);
+    }
+}
+
+/// Below the 8 storage slots of `norm_bwd_one_pass`, LayerNorm and RMSNorm keep the two-pass backward and its
+/// gradients. (The cap is global to the process, so this needs `TEST_LOCK`, which the crate's unit tests do not have.)
+#[test]
+fn norm_backward_honours_the_storage_slot_cap() {
+    let _poison = PoisonGuard::enable();
+    let Some((dev, ctx)) = private_dev() else { return };
+    let caps = ctx.caps();
+    let one_pass = caps.subgroups && caps.subgroup_size == (32, 32) && caps.max_storage_buffers >= 8;
+    let (n, d) = (300usize, 96usize);
+    let (x, w) = (randn(&[n, d], 9981), randn(&[d], 9982));
+    let (b, g) = (randn(&[d], 9983), to_dev(&randn(&[n, d], 9984), dev, DType::F32));
+    let run = |rms: bool, cap: Option<u32>| {
+        let _cap = SlotsCap(set_storage_slots_cap(cap));
+        let [x, w, b] = [&x, &w, &b].map(|t| leaf(t, dev, DType::F32));
+        let y =
+            if rms { x.rms_norm(Some(&w), 1e-5) } else { x.layer_norm(Some(&w), Some(&b), 1e-5) }.unwrap();
+        let (gs, ops) = trace_ops(&ctx, || y.backward_with(&g).unwrap());
+        let grads: Vec<_> = [&x, &w, &b].into_iter().filter_map(|t| gs.get(t).cloned()).collect();
+        (grads, op_names(&ops).contains(&"norm_bwd_one_pass"))
+    };
+    for rms in [false, true] {
+        let (free, free_one) = run(rms, None);
+        let (at_8, one_at_8) = run(rms, Some(8));
+        let (at_7, one_at_7) = run(rms, Some(7));
+        assert_eq!((free_one, one_at_8, one_at_7), (one_pass, one_pass, false), "rms={rms}");
+        assert_eq!(free.len(), if rms { 2 } else { 3 });
+        for (i, ((a, b), c)) in free.iter().zip(&at_8).zip(&at_7).enumerate() {
+            assert_eq!(f32_bits(a), f32_bits(b), "rms={rms} gradient {i} at 8 slots");
+            assert_close(c, a, 1e-3, 1e-3, &format!("rms={rms} gradient {i} at 7 slots"));
+        }
+    }
+    assert_registered(&ctx, "norm_backward_honours_the_storage_slot_cap");
 }

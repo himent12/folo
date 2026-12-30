@@ -80,6 +80,7 @@ pub mod reduce;
 pub mod rng;
 pub mod rope;
 pub mod softmax_bwd;
+pub(crate) mod split_sum;
 pub mod strided;
 pub mod swiglu;
 pub mod vision;
@@ -160,10 +161,11 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         &[rng::DEFS],
         rope::DEFS,
         &[softmax_bwd::DEFS],
+        &[split_sum::DEFS],
         strided::DEFS,
         &[swiglu::DEFS],
         &[vision::DEFS],
-        &[vit::DEFS],
+        &[vit::DEFS, vit::BIAS_DEFS],
     ];
     MODULES.iter().flat_map(|&groups| groups).flat_map(|&defs| defs).copied()
 }
@@ -741,30 +743,6 @@ pub(crate) fn push_f(mut p: Params, vs: &[f32]) -> Params {
         p = p.f(v);
     }
     p
-}
-
-/// Runs a 1- or 2-output reduction into `outs`, routing through `F32` split buffers and
-/// `reduce::reduce_as(Sum)` when `splits > 1`.
-pub(crate) fn run_split_sum_pair(
-    ctx: &GpuContext,
-    splits: usize,
-    cols: usize,
-    outs: (&wgpu::Buffer, Option<&wgpu::Buffer>),
-    dispatch: impl FnOnce(&wgpu::Buffer, Option<&wgpu::Buffer>) -> Result<()>,
-) -> Result<()> {
-    if splits == 1 {
-        return dispatch(outs.0, outs.1);
-    }
-    let bytes = DType::F32.bytes(prod(&[splits, cols])?);
-    let p0 = ctx.alloc(bytes)?;
-    let p1 = outs.1.map(|_| ctx.alloc(bytes)).transpose()?;
-    dispatch(p0.raw(), p1.as_ref().map(|b| b.raw()))?;
-    for (src, dst) in
-        std::iter::once((p0.raw(), outs.0)).chain(p1.as_ref().zip(outs.1).map(|(p, o)| (p.raw(), o)))
-    {
-        reduce::reduce_as(ctx, reduce::ReduceOp::Sum, (src, DType::F32), (dst, DType::F32), 1, splits, cols)?;
-    }
-    Ok(())
 }
 
 /// Reject compile-time non-finite bitcasts in generated portable shaders.

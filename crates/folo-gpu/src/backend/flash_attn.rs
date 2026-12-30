@@ -10,9 +10,12 @@ use super::validate::{
     check_device_eq, check_dtype_eq, check_same_shape, check_shape_eq, ctx_ready, inv_arg, inv_shape,
     storage_bytes_fit,
 };
+use super::vit::{align_grad, qkv_bias_fits, wrap_bias_grad};
 use crate::kernels::flash_attn::{self, FlashAttnConfig, FlashAttnGradOut, KeyMask};
 use crate::kernels::strided;
-use crate::kernels::vit::{VitQkvConfig, vit_qkv_pack_bwd, vit_qkv_split_fwd};
+use crate::kernels::vit::{
+    VitQkvConfig, vit_qkv_pack_bias_bwd, vit_qkv_pack_bwd, vit_qkv_split_bias_fwd, vit_qkv_split_fwd,
+};
 use crate::profile;
 
 /// Fused differentiable online-softmax FlashAttention-2 with a broadcast per-window binary
@@ -307,12 +310,36 @@ pub fn try_flash_attn_key_mask(
 /// - Backward runs 4 dispatches (`flash_attn_bwd_d_ld` + `bwd_dq` + `bwd_dkv` + single-pass
 ///   `vit_qkv_pack_bwd` over `(dQ, dK, dV)` together — avoiding 3× `dQKV` buffers and 2× `add`s).
 ///   When `qkv` is `F16` and upstream `g` is `F32`, runs FlashAttention backward in `F32` before casting
-///   `(dQ, dK, dV)` back to `F16` for `vit_qkv_pack_bwd`, preventing premature `g -> F16` overflow.
+///   `(dQ, dK, dV)` back to `F16` for `vit_qkv_pack_bwd`, preventing premature `g -> F16` overflow (a bias
+///   gradient sums the `F32` values, and the pack rounds `dQKV`).
 /// - Saves only `(Q, K, V, key_mask, O, LSE)` via [`Tensor::custom_op_only_saved`] (never `qkv`).
 /// - Stays within `<= 8` storage buffers on every path, supports `!shader_f16` via on-device `F32`
 ///   promotion, and under `!is_grad_enabled()` skips `LSE` and autograd for `ForwardPlans` replay.
 pub fn try_vit_qkv_flash_attn_key_mask(
     qkv: &Tensor,
+    heads: usize,
+    key_mask: &Tensor,
+    scale: f32,
+) -> Result<Option<Tensor>> {
+    try_vit_qkv_bias_flash_attn_key_mask(qkv, None, heads, key_mask, scale)
+}
+
+/// The `F32` `x` rounded to `F16` and back. Its gradient passes through unrounded, which the casts' would not.
+fn round_to_f16(x: &Tensor) -> Result<Tensor> {
+    let y = {
+        let _ng = no_grad();
+        x.detach().to_dtype(CoreDType::F16)?.to_dtype(CoreDType::F32)?
+    };
+    Tensor::custom_op_no_saved("round_to_f16", &[x], y, |g| Ok(vec![Some(g.detach())]))
+}
+
+/// [`try_vit_qkv_flash_attn_key_mask`] of `qkv + bias`, as [`crate::try_vit_qkv_bias_flash_attn`] is of
+/// [`crate::try_vit_qkv_flash_attn`]. The bias also reaches the padding of `qkv`, which the mask hides: a masked key
+/// has zero gradients, and so has a padded query whose output is dropped. Without `shader-f16`, an `F16` `qkv + bias`
+/// is still rounded to `F16` before the `F32` attention.
+pub fn try_vit_qkv_bias_flash_attn_key_mask(
+    qkv: &Tensor,
+    bias: Option<&Tensor>,
     heads: usize,
     key_mask: &Tensor,
     scale: f32,
@@ -366,9 +393,14 @@ pub fn try_vit_qkv_flash_attn_key_mask(
     if grad_on && key_mask.requires_grad() {
         return Ok(None);
     }
-    let track = grad_on && qkv.requires_grad();
+    let (need_qkv, need_b) =
+        (grad_on && qkv.requires_grad(), grad_on && bias.is_some_and(Tensor::requires_grad));
+    let track = need_qkv || need_b;
     let Some(ctx) = ctx_ready(dev, if track { 8 } else { 5 }, false) else { return Ok(None) };
     let work_dt = if dt == CoreDType::F16 && !ctx.caps().shader_f16 { CoreDType::F32 } else { dt };
+    if bias.is_some_and(|t| b == 0 || seq == 0 || !qkv_bias_fits(&ctx, t, dev, c3)) {
+        return Ok(None);
+    }
 
     let lim = ctx.caps().max_workgroups_per_dim as usize;
     let Some(bh) = b.checked_mul(heads) else { return Ok(None) };
@@ -399,6 +431,10 @@ pub fn try_vit_qkv_flash_attn_key_mask(
 
     if work_dt != dt {
         let qkv32 = qkv.to_dtype(CoreDType::F32)?;
+        let qkv32 = match bias {
+            Some(t) => round_to_f16(&qkv32.add(&t.to_dtype(CoreDType::F32)?)?)?,
+            None => qkv32,
+        };
         let Some(o32) = try_vit_qkv_flash_attn_key_mask(&qkv32, heads, key_mask, scale)? else {
             return Ok(None);
         };
@@ -443,7 +479,13 @@ pub fn try_vit_qkv_flash_attn_key_mask(
     let lse_buf = track.then(|| alloc_poison_min4(&ctx, CoreDType::F32, lse_elems)).transpose()?;
     {
         let qkv_d = owned_dense_tensor(&ctx, qkv, OP)?;
-        vit_qkv_split_fwd(&ctx, qkv_d.raw(), q_buf.raw(), k_buf.raw(), v_buf.raw(), qkv_cfg).core()?;
+        if let Some(t) = bias {
+            let bd = owned_dense_tensor(&ctx, t, OP)?;
+            let outs = [q_buf.raw(), k_buf.raw(), v_buf.raw()];
+            vit_qkv_split_bias_fwd(&ctx, qkv_d.raw(), (bd.raw(), kdt(t.dtype())), outs, qkv_cfg).core()?;
+        } else {
+            vit_qkv_split_fwd(&ctx, qkv_d.raw(), q_buf.raw(), k_buf.raw(), v_buf.raw(), qkv_cfg).core()?;
+        }
     }
     {
         let md = owned_dense_tensor(&ctx, key_mask, OP)?;
@@ -474,8 +516,10 @@ pub fn try_vit_qkv_flash_attn_key_mask(
     let (q_s, k_s, v_s, m_s, o_s, lse_s) =
         (q_t.detach(), k_t.detach(), v_t.detach(), key_mask.detach(), out_save.detach(), lse_t.detach());
     let ctx_bwd = ctx.clone();
+    let bias_dt = bias.map(Tensor::dtype);
+    let inputs: Vec<&Tensor> = [Some(qkv), bias].into_iter().flatten().collect();
 
-    Tensor::custom_op_only_saved(OP, &[qkv], &saved_refs, out, move |g| {
+    Tensor::custom_op_only_saved(OP, &inputs, &saved_refs, out, move |g| {
         check_device_eq(OP_BWD, dev, g.device())?;
         check_shape_eq(OP_BWD, &[b, seq, c], g.shape())?;
         if !matches!(g.dtype(), CoreDType::F32 | CoreDType::F16) {
@@ -488,14 +532,7 @@ pub fn try_vit_qkv_flash_attn_key_mask(
         let dk_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
         let dv_buf = alloc_poison_min4(&ctx_bwd, bwd_dt, out_elems)?;
         {
-            let align = |t: &Tensor| -> Result<Tensor> {
-                if t.dtype() == bwd_dt {
-                    Ok(t.detach())
-                } else {
-                    let _ng = no_grad();
-                    t.detach().to_dtype(bwd_dt)
-                }
-            };
+            let align = |t: &Tensor| align_grad(t, bwd_dt);
             let (q_w, k_w, v_w, o_w, g_w) =
                 (align(&q_s)?, align(&k_s)?, align(&v_s)?, align(&o_s)?, align(g)?);
             let qd = owned_dense_tensor(&ctx_bwd, &q_w, OP_BWD)?;
@@ -520,38 +557,31 @@ pub fn try_vit_qkv_flash_attn_key_mask(
             .core()?;
         }
         let dqkv_buf = alloc_poison_min4(&ctx_bwd, dt, qkv_elems)?;
-        if bwd_dt == dt {
-            vit_qkv_pack_bwd(
-                &ctx_bwd,
-                Some(dq_buf.raw()),
-                Some(dk_buf.raw()),
-                Some(dv_buf.raw()),
-                dqkv_buf.raw(),
-                qkv_cfg,
-            )
-            .core()?;
+        let mut d_bias = None;
+        if need_b {
+            let db_buf = alloc_poison_min4(&ctx_bwd, CoreDType::F32, c3)?;
+            let grads = ([dq_buf.raw(), dk_buf.raw(), dv_buf.raw()], kdt(bwd_dt));
+            vit_qkv_pack_bias_bwd(&ctx_bwd, grads, dqkv_buf.raw(), db_buf.raw(), qkv_cfg).core()?;
+            d_bias = Some(wrap_bias_grad(dev, c3, bias_dt.expect("need_b => bias"), db_buf)?);
         } else {
-            let cast_dt = |buf: crate::GpuBuffer| -> Result<Tensor> {
-                let _ng = no_grad();
-                tensor_from_buffer(dev, bwd_dt, [b, heads, seq, head_dim], buf)?.to_dtype(dt)
+            let narrow = |buf: crate::GpuBuffer| {
+                align_grad(&tensor_from_buffer(dev, bwd_dt, [b, heads, seq, head_dim], buf)?, dt)
             };
-            let (dq_t, dk_t, dv_t) = (cast_dt(dq_buf)?, cast_dt(dk_buf)?, cast_dt(dv_buf)?);
-            let (dqd, dkd, dvd) = (
+            let (dq_t, dk_t, dv_t) = (narrow(dq_buf)?, narrow(dk_buf)?, narrow(dv_buf)?);
+            let (dq, dk, dv) = (
                 owned_dense_tensor(&ctx_bwd, &dq_t, OP_BWD)?,
                 owned_dense_tensor(&ctx_bwd, &dk_t, OP_BWD)?,
                 owned_dense_tensor(&ctx_bwd, &dv_t, OP_BWD)?,
             );
-            vit_qkv_pack_bwd(
-                &ctx_bwd,
-                Some(dqd.raw()),
-                Some(dkd.raw()),
-                Some(dvd.raw()),
-                dqkv_buf.raw(),
-                qkv_cfg,
-            )
-            .core()?;
+            let (dq, dk, dv) = (Some(dq.raw()), Some(dk.raw()), Some(dv.raw()));
+            vit_qkv_pack_bwd(&ctx_bwd, dq, dk, dv, dqkv_buf.raw(), qkv_cfg).core()?;
         }
-        Ok(vec![Some(tensor_from_buffer(dev, dt, [b, seq, c3], dqkv_buf)?)])
+        let dqkv = tensor_from_buffer(dev, dt, [b, seq, c3], dqkv_buf)?;
+        let mut grads = vec![need_qkv.then_some(dqkv)];
+        if bias_dt.is_some() {
+            grads.push(d_bias);
+        }
+        Ok(grads)
     })
     .map(Some)
 }

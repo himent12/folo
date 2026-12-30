@@ -72,6 +72,10 @@ name = "gpu_profile"
 harness = false
 
 [[bench]]
+name = "vit_step"
+harness = false
+
+[[bench]]
 name = "kd_step"
 harness = false
 

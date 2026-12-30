@@ -1,6 +1,7 @@
 //! Paired alternating A/B GPU benchmark for differentiable ViT training fusions:
 //! - `vit_qkv_split` + `flash_attn` + `vit_win_unpart_{fwd,bwd}` + `vit_qkv_pack_bwd`
-//! - `norm_res_train_fwd` + `norm_res_bwd_{dx,dwb}` + `gated_res_add` + `gated_res_bwd` + `split_col_sum_finish`
+//! - `vit_qkv_split_bias` + `vit_qkv_pack_bias_bwd`: the `qkv` bias inside the split and pack, at `C = 384` and `768`
+//! - `norm_res_train_fwd` + `norm_bwd_one_pass` + `gated_res_add` + `gated_res_bwd` + `split_col_sum_finish`
 //!
 //! Compares fused vs unfused:
 //! 1. Standalone kernel-level `DINOv2-S reg4` `B=16` (`[16, 1604, 384]`) AMP fwd+bwd micro-benchmarks.
@@ -19,7 +20,7 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_autocast, with_no_grad};
 use folo_gpu::{
     BiasAct, GpuContext, try_bias_act, try_gated_residual_add, try_norm_residual_affine,
-    try_vit_qkv_flash_attn,
+    try_vit_qkv_bias_flash_attn, try_vit_qkv_flash_attn,
 };
 use folo_nn::{Forward, LayerNorm, Linear, Module, TensorKind, checkpoint_module};
 
@@ -147,12 +148,19 @@ impl BenchVitBlock {
         };
 
         let n1 = ln_f32(&self.norm1, x);
-        let qkv = to_dt(self.qkv.forward(&align(&n1, self.qkv.weight.dtype())).unwrap(), attn_dt);
+        let qkv_in = align(&n1, self.qkv.weight.dtype());
+        let (qkv, qkv_bias) = if fused {
+            let (y, bias) = linear_nb(&self.qkv, &qkv_in);
+            (y, Some(bias))
+        } else {
+            (self.qkv.forward(&qkv_in).unwrap(), None)
+        };
+        let qkv = to_dt(qkv, attn_dt);
 
         let win = (!self.is_global).then_some((GH, GW, WS, WS, NUM_REG));
         let attn = with_autocast(false, || {
             if fused {
-                return try_vit_qkv_flash_attn(&qkv, HEADS, scale, win).unwrap().unwrap();
+                return try_vit_qkv_bias_flash_attn(&qkv, qkv_bias, HEADS, scale, win).unwrap().unwrap();
             }
             let run_fa = |qkv_t: &Tensor, batch: usize, seq: usize| -> Tensor {
                 let hv = |off| {
@@ -290,6 +298,50 @@ fn run_stack(blocks: &[BenchVitBlock], x: &Tensor, attn_dt: DType, fused: bool, 
         };
     }
     cur
+}
+
+/// The kernels of `Linear`'s bias add under AMP: an `F16` add, and an `F32` sum over the rows for the gradient.
+fn amp_bias_add(x: &Tensor, bias: &Tensor) -> Tensor {
+    let d = bias.numel();
+    let rows = x.reshape([x.numel() / d, d]).unwrap();
+    let out = with_no_grad(|| rows.add(&bias.to_f16_cached().unwrap()).unwrap());
+    Tensor::custom_op("linear_bias_autocast", &[&rows, bias], out, |g| {
+        Ok(vec![Some(g.clone()), Some(g.reduce_sum_as([0], false, DType::F32)?)])
+    })
+    .unwrap()
+    .reshape(x.dims().to_vec())
+    .unwrap()
+}
+
+/// The `qkv` bias of a ViT block added before the fused attention, against inside it, at `B = 8`.
+fn bench_qkv_bias(ctx: &GpuContext, dev: Device, rng: &mut Rng) {
+    let b = 8usize;
+    for dim in [384usize, 768] {
+        let qkv = common::dev_randn(dev, &[b, TOTAL_N, 3 * dim], 0.0, 0.3, DType::F16, rng);
+        let bias = common::dev_randn(dev, &[3 * dim], 0.0, 0.05, DType::F32, rng);
+        let go = common::dev_randn(dev, &[b, TOTAL_N, dim], 0.0, 0.3, DType::F16, rng);
+        let (heads, scale) = (dim / HD, (HD as f32).powf(-0.5));
+        for (kind, win) in [("window", Some((GH, GW, WS, WS, NUM_REG))), ("global", None)] {
+            bench_train_pair(
+                ctx,
+                &format!("qkv bias in {kind} attention (B=8, C={dim})"),
+                9,
+                2,
+                8,
+                |fused| {
+                    let (q, bi) = (qkv.detach().requires_grad_(), bias.detach().requires_grad_());
+                    let y = if fused {
+                        try_vit_qkv_bias_flash_attn(&q, Some(&bi), heads, scale, win)
+                    } else {
+                        try_vit_qkv_flash_attn(&amp_bias_add(&q, &bi), heads, scale, win)
+                    };
+                    let y = y.unwrap().unwrap();
+                    let gs = y.backward_with(&go).unwrap();
+                    (y, gs)
+                },
+            );
+        }
+    }
 }
 
 fn bench_train_pair(
@@ -481,6 +533,8 @@ fn main() {
             });
         }
 
+        bench_qkv_bias(&ctx, dev, &mut rng);
+
         let x32 = common::dev_randn(dev, &[b, TOTAL_N, DIM], 0.0, 0.5, DType::F32, &mut rng);
         let dl16 = common::dev_randn(dev, &[b, TOTAL_N, DIM], 0.0, 0.5, DType::F16, &mut rng);
         let db32 = common::dev_randn(dev, &[DIM], 0.0, 0.1, DType::F32, &mut rng);
@@ -548,23 +602,7 @@ fn main() {
             let y = if fused {
                 try_bias_act(&x, Some(&bi), BiasAct::Gelu, DType::F16).unwrap().unwrap()
             } else {
-                // The kernels of `Linear`'s AMP bias addition (`to_f16_cached`, `reduce_sum_as([0], F32)`) and `gelu`.
-                let rows = b * TOTAL_N;
-                let y2 = x.reshape([rows, MLP_DIM]).unwrap();
-                let out = with_no_grad(|| {
-                    let b16 = bi.to_f16_cached().unwrap();
-                    y2.add(&b16).unwrap()
-                });
-                let (y_req, b_req) = (y2.requires_grad(), bi.requires_grad());
-                let pre = Tensor::custom_op("linear_bias_autocast", &[&y2, &bi], out, move |g| {
-                    let gy = y_req.then(|| g.clone());
-                    let gb = b_req.then(|| g.reduce_sum_as([0], false, DType::F32)).transpose()?;
-                    Ok(vec![gy, gb])
-                })
-                .unwrap()
-                .reshape([b, TOTAL_N, MLP_DIM])
-                .unwrap();
-                pre.gelu().unwrap()
+                amp_bias_add(&x, &bi).gelu().unwrap()
             };
             let gs = y.backward_with(&fc1_g16).unwrap();
             (y, gs)

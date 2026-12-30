@@ -14,33 +14,40 @@
 //! with LayerNorm/AdaLN in a single dispatch (zero `stats` buffer writes, optional `WRITE_X`), and
 //! `gated_res_add` fuses standalone `[B, S, D]` token and `[B, C, H, W]` NCHW gated residuals.
 //!
-//! Backward:
+//! Backward with 32-wide subgroups, `d <= 1024` and all gradients wanted from 256 rows on: `norm_bwd_one_pass`
+//! (`one_pass_bwd`) reads the operands once. Otherwise:
 //! 1. `norm_bwd_dx` / `norm_adaln_bwd_dx`: one 256-thread workgroup per row computes `dx` (tracking
 //!    `sum(x_hat)` in LayerNorm to preserve large-offset translation invariance `sum(dx) == 0`),
 //!    register-cached when `units <= 1024`.
 //! 2. `norm_bwd_dwb` / `norm_bwd_param`: coalesced `(32, 8)` column reduction over `outer` for `dweight` and
-//!    `dbias`, with split-K when `outer` is large and column tiles are few, finishing via `reduce::reduce_as`.
+//!    `dbias`, with split-K when `outer` is large and column tiles are few, finishing in `split_col_sum_finish`.
 //! 3. `norm_adaln_bwd_ac` (+ optional `norm_adaln_bwd_mod` / `norm_adaln_bwd_wb`): coalesced `(32, 8)`
 //!    sequence reduction per `(b, col)` writing `dscale`/`dshift` directly in one dispatch for non-affine
 //!    DiT blocks when `splits == 1`, or finishing split-K and optional affine `dw`/`db` in tiny passes.
 
 mod adaln;
+mod one_pass_bwd;
 mod residual;
 mod residual_bwd;
 mod shader;
 
 pub use adaln::{AdalnBuf, layer_norm_adaln_backward, layer_norm_adaln_forward};
+pub(crate) use one_pass_bwd::MAX_COLS as ONE_PASS_MAX_COLS;
 pub use residual::{
     GatedResAddConfig, NormResConfig, gated_residual_add, norm_residual_forward, norm_residual_train_forward,
 };
 pub use residual_bwd::{
     GatedResBwdConfig, NormResLnBwdConfig, gated_residual_add_backward, norm_residual_ln_backward,
 };
-pub(super) use shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, row_norm_common};
+pub(super) use shader::{
+    LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, param_f32_prelude, row_norm_common,
+};
+
+use one_pass_bwd::{OnePassBwd, RowStats, norm_backward_one_pass, one_pass_fits};
 
 use super::{
-    check_storage_buf, check_u32_span, prod, push_uz, run_split_sum_pair, spec_opt_flags, split_k_plan,
-    strided, use_subgroups,
+    check_storage_buf, check_u32_span, prod, push_uz, spec_opt_flags, split_k_plan, split_sum, strided,
+    use_subgroups,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -76,6 +83,7 @@ pub(super) static DEFS: &[super::KernelGroup] = &[
     adaln::ADALN_DEFS,
     residual::RESIDUAL_DEFS,
     residual_bwd::RESIDUAL_BWD_DEFS,
+    one_pass_bwd::ONE_PASS_DEFS,
 ];
 
 pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
@@ -275,6 +283,17 @@ fn norm_backward_impl(
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
     check_u32_span(prod(&[outer, units])?, op)?;
+    if let Some(dweight) = dweight
+        && dbias.is_some() != rms
+        && one_pass_fits(ctx, outer, units)
+    {
+        let stats = RowStats::Split(mean, rstd);
+        let (x, g) = ((x, dtype), (grad, dtype));
+        return norm_backward_one_pass(
+            ctx,
+            &OnePassBwd { x, g, weight, stats, dx, dweight, dbias, outer, d },
+        );
+    }
     let half = dtype == DType::F16;
     let mean_buf = mean.unwrap_or(ctx.dummy());
     let dx_spec = row_norm_spec(
@@ -316,7 +335,7 @@ fn norm_backward_impl(
         (None, None) => unreachable!(),
     };
     let k = ctx.kernel(def, spec)?;
-    run_split_sum_pair(ctx, splits, d, outs, |o0, o1| {
+    split_sum::run_split_sum_pair(ctx, splits, d, outs, |o0, o1| {
         if let Some(o1) = o1 {
             ctx.dispatch(&k, &[x, grad, mean_buf, rstd, o0, o1], &p_dwb, grid)
         } else {

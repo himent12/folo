@@ -88,7 +88,19 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(MODE = 3, VEC4 = true, G_F16 = true, f16),
             sp!(MODE = 2, VEC4 = false),
         ],
-        ["vit_qkv_split"] => [sp!(WINDOWED = false, VEC4 = true, f16), sp!(WINDOWED = true, VEC4 = false)],
+        ["norm_bwd_one_pass"] => [
+            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, G_F16 = true, f16, sg),
+            sp!(RMS = true, PAIRS = false, HAS_W = false, VEC4 = false, COLS = 8, sg),
+        ],
+        ["vit_qkv_split"] =>
+            [sp!(WINDOWED = false, VEC4 = true, f16), sp!(WINDOWED = true, VEC4 = false)],
+        ["vit_qkv_pack_bias_bwd"] => [
+            sp!(WINDOWED = false, VEC4 = true, G_F16 = true, T_F16 = true, f16),
+            sp!(WINDOWED = true, VEC4 = true, T_F16 = true, f16),
+            sp!(WINDOWED = true, VEC4 = false),
+        ],
+        ["vit_qkv_split_bias"] =>
+            [sp!(WINDOWED = true, VEC4 = true, T_F16 = true, f16), sp!(WINDOWED = false, VEC4 = false)],
         ["vit_qkv_pack_bwd"] => [
             sp!(WINDOWED = true, HAS_DQ = true, HAS_DK = true, HAS_DV = true, VEC4 = true, f16),
             sp!(WINDOWED = false, HAS_DQ = false, HAS_DK = true, HAS_DV = false, VEC4 = false),
@@ -112,7 +124,6 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(ACT = 0, NEED_DX = true, VEC4 = true, G_F16 = true, X_F16 = true, f16),
             sp!(ACT = 1, NEED_DX = false, VEC4 = false),
         ],
-        ["bias_act_bwd_db_finish"] => [sp!(VEC4 = true), sp!(VEC4 = false)],
         ["softmax_bias_mask_fwd"] => [
             sp!(HAS_MASK = false, VEC4 = true, CACHE = true, WARP_ROW = true, sg),
             sp!(HAS_MASK = true, VEC4 = false, CACHE = true, nosg),
@@ -585,7 +596,27 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(MODE = 3, VEC4 = true, G_F16 = true),
             sp!(MODE = 3, VEC4 = true, f16),
         ],
-        ["vit_qkv_split"] => [sp!(), sp!(WINDOWED = true), sp!(WINDOWED = false, VEC4 = true, sg)],
+        ["norm_bwd_one_pass"] => [
+            sp!(),
+            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 0, sg),
+            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 9, sg),
+            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3),
+            sp!(RMS = true, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, sg),
+            sp!(RMS = false, PAIRS = true, HAS_W = true, VEC4 = true, COLS = 3, f16, sg),
+        ],
+        ["vit_qkv_split"] =>
+            [sp!(), sp!(WINDOWED = true), sp!(WINDOWED = false, VEC4 = true, sg)],
+        ["vit_qkv_pack_bias_bwd"] => [
+            sp!(WINDOWED = true),
+            sp!(WINDOWED = false, VEC4 = true, sg),
+            sp!(WINDOWED = true, VEC4 = true, T_F16 = true),
+            sp!(WINDOWED = true, VEC4 = true, f16),
+        ],
+        ["vit_qkv_split_bias"] => [
+            sp!(WINDOWED = true),
+            sp!(WINDOWED = true, VEC4 = true, T_F16 = true),
+            sp!(WINDOWED = true, VEC4 = true, f16),
+        ],
         ["vit_qkv_pack_bwd"] => [
             sp!(),
             sp!(WINDOWED = false, HAS_DQ = false, HAS_DK = false, HAS_DV = false, VEC4 = true),
@@ -621,7 +652,6 @@ fn call_site_constants_fit_and_others_do_not() {
             sp!(ACT = 0, NEED_DX = true, VEC4 = true, f16),
             sp!(ACT = 0, NEED_DX = true, VEC4 = true, sg),
         ],
-        ["bias_act_bwd_db_finish"] => [sp!(), sp!(VEC4 = true, f16), sp!(VEC4 = true, sg)],
         ["softmax_bias_mask_fwd"] => [
             sp!(),
             sp!(HAS_MASK = false, VEC4 = true, CACHE = true, WARP_ROW = true, nosg),

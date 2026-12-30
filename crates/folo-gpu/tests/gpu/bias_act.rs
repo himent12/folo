@@ -311,7 +311,7 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
             try_bias_act(&x_tr, Some(&b_tr), BiasAct::Gelu, x_dt).unwrap().unwrap()
         });
         let (_, bwd_ops) = trace_ops(&ctx, || y_tr.backward_with(&go).unwrap());
-        assert_eq!(op_names(&bwd_ops), vec!["bias_act_bwd", "bias_act_bwd_db_finish"]);
+        assert_eq!(op_names(&bwd_ops), vec!["bias_act_bwd", "split_col_sum_finish"]);
 
         let vram_unfused = measure_vram_delta(&ctx, || {
             let (x, b) = (x_b.detach().requires_grad_(), b_b.detach().requires_grad_());

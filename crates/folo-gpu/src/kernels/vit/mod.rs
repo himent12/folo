@@ -9,9 +9,14 @@
 //! - [`vit_win_unpart_fwd`] / [`vit_win_unpart_bwd`]: unpartitions divisible window attention outputs
 //!   `[B * num_win, num_reg + wh*ww, C] <-> [B, num_reg + gh*gw, C]` with deterministic register-token
 //!   mean in forward and exact `1 / num_win` broadcast in backward.
+//! - [`vit_qkv_split_bias_fwd`] / [`vit_qkv_pack_bias_bwd`]: the split and the pack with the `qkv` layer's bias add and
+//!   bias gradient fused in (`qkv_bias.rs`).
 
+mod qkv_bias;
 mod shader;
 
+pub(crate) use qkv_bias::BIAS_DEFS;
+pub use qkv_bias::{vit_qkv_pack_bias_bwd, vit_qkv_split_bias_fwd};
 pub(crate) use shader::DEFS;
 
 use shader::{VIT_QKV_PACK_BWD, VIT_QKV_SPLIT, VIT_WIN_UNPART_BWD, VIT_WIN_UNPART_FWD};

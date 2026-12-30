@@ -70,7 +70,10 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
                     );
                 }
 
-                assert!(fwd_ops.contains(&"vit_qkv_split"), "{tag} {attn_dt}: {fwd_ops:?}");
+                // The `F32` projection takes its bias before the cast to `F16`, so only `F32` attention fuses it here.
+                let fused_bias = attn_dt == DType::F32;
+                let split = if fused_bias { "vit_qkv_split_bias" } else { "vit_qkv_split" };
+                assert!(fwd_ops.contains(&split), "{tag} {attn_dt}: {fwd_ops:?}");
                 if attn_dt == DType::F16 && has_tc {
                     assert!(
                         fwd_ops.contains(&"flash_attn_fwd_coop_mask_lse"),
@@ -88,7 +91,8 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
                     );
                 }
                 assert!(bwd_ops.contains(&"flash_attn_bwd_d_ld"), "{tag} {attn_dt}: {bwd_ops:?}");
-                assert!(bwd_ops.contains(&"vit_qkv_pack_bwd"), "{tag} {attn_dt}: {bwd_ops:?}");
+                let pack = if fused_bias { "vit_qkv_pack_bias_bwd" } else { "vit_qkv_pack_bwd" };
+                assert!(bwd_ops.contains(&pack), "{tag} {attn_dt}: {bwd_ops:?}");
                 assert!(!fwd_ops.contains(&"softmax"), "{tag} {attn_dt}: unfused softmax in {fwd_ops:?}");
                 assert!(
                     !bwd_ops.contains(&"softmax_bwd"),
@@ -173,6 +177,8 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
                     && bwd_ops.contains(&"flash_attn_bwd_d_ld"),
                 "{mlbl} ckpt bwd: missing recompute/bwd masked flash_attn in {bwd_ops:?}"
             );
+            assert!(fwd_ops.contains(&"vit_qkv_split_bias"), "{mlbl} ckpt fwd: {fwd_ops:?}");
+            assert!(bwd_ops.contains(&"vit_qkv_pack_bias_bwd"), "{mlbl} ckpt bwd: {bwd_ops:?}");
             assert!(!fwd_ops.contains(&"softmax") && !bwd_ops.contains(&"softmax"));
             assert!(!bwd_ops.contains(&"softmax_bwd"));
 

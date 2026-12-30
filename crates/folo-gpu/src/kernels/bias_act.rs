@@ -1,5 +1,5 @@
 //! Differentiable WebGPU-portable fused `bias + GELU/SiLU + cast` kernels (`bias_act_fwd`,
-//! `bias_act_bwd_dx`, `bias_act_bwd`, `bias_act_bwd_db_finish`).
+//! `bias_act_bwd_dx`, `bias_act_bwd`).
 //!
 //! Designed for Transformer MLP expansion layers (`VitBlock::fc1` with GELU, `SparseRefineLayer::ffn1`
 //! with SiLU):
@@ -12,8 +12,8 @@
 //!   `z = f32(x) + f32(bias)` in registers (bias loaded once per column before the row loop), writing
 //!   optional `d_x` in `x_dtype` and deterministic `F32` `d_bias` partials with zero floating-point
 //!   atomics and zero subgroups required.
-//! - `bias_act_bwd_db_finish` (2 storage buffers): deterministic ascending-split reduction when
-//!   `splits > 1`.
+//!
+//! With `splits > 1`, `split_col_sum_finish` (`kernels/split_sum.rs`) adds the partial bias gradients up.
 
 use crate::DType;
 use crate::context::GpuContext;
@@ -22,7 +22,7 @@ use crate::kernels::gemm::check_dtype;
 use crate::kernels::layer_norm::{DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER};
 use crate::kernels::{
     WGSL_MAIN_1D, check_storage_buf, check_storage_slots, check_u32_span, emit_binds, prod, push_uz,
-    spec_opt_flags, split_k_plan, strided, typed_io, wgsl_sum8_col,
+    spec_opt_flags, split_k_plan, split_sum, strided, typed_io, wgsl_sum8_col,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
@@ -84,12 +84,9 @@ static BIAS_ACT_FWD: KernelDef = KernelDef::generated("bias_act_fwd", &[R, R, RW
 static BIAS_ACT_BWD_DX: KernelDef =
     KernelDef::generated("bias_act_bwd_dx", &[R, R, R, RW], gen_bias_act_bwd_dx);
 static BIAS_ACT_BWD: KernelDef = KernelDef::generated("bias_act_bwd", &[R, R, R, RW, RW], gen_bias_act_bwd);
-static BIAS_ACT_BWD_DB_FINISH: KernelDef =
-    KernelDef::generated("bias_act_bwd_db_finish", &[R, RW], gen_bias_act_bwd_db_finish);
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&BIAS_ACT_FWD, &BIAS_ACT_BWD_DX, &BIAS_ACT_BWD, &BIAS_ACT_BWD_DB_FINISH];
+pub(crate) static DEFS: &[&KernelDef] = &[&BIAS_ACT_FWD, &BIAS_ACT_BWD_DX, &BIAS_ACT_BWD];
 
 fn check_no_rw_alias(reads: &[&wgpu::Buffer], writes: &[&wgpu::Buffer], op: &'static str) -> Result<()> {
     for (i, w) in writes.iter().enumerate() {
@@ -262,24 +259,6 @@ fn gen_bias_act_bwd(s: &Spec) -> String {
     )
 }
 
-fn gen_bias_act_bwd_db_finish(s: &Spec) -> String {
-    let vec = s.get_bool("VEC4");
-    let pre = vec_types_prelude(vec);
-    let binds = emit_binds(&[("PART", "V")], &[("OUT_DB", "V")]);
-    format!(
-        "{pre}{binds}{WGSL_MAIN_1D}\
-         \x20 let col = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 let units = pu(0u); let splits = pu(1u);\n\
-         \x20 if (col >= units) {{ return; }}\n\
-         \x20 var acc = V(0.0);\n\
-         \x20 for (var sp = 0u; sp < splits; sp += 1u) {{\n\
-         \x20   acc += PART[sp * units + col];\n\
-         \x20 }}\n\
-         \x20 OUT_DB[col] = acc;\n\
-         }}\n"
-    )
-}
-
 /// Fused forward `y = cast(act(f32(x) + f32(bias)))` over dense `[outer, d]` (`F32` or `F16` per
 /// operand independently; `F32` math and IEEE-754-safe `F16` stores; 3 storage buffers).
 pub fn bias_act_forward(
@@ -434,9 +413,7 @@ pub fn bias_act_backward(
     ctx.dispatch(&k, &[g, x, b_buf, dx_buf, db_out], &p, ctx.grid_1d(groups as u64 * 256, 256)?)?;
 
     if let Some(part) = part_db {
-        let kf = ctx.kernel(&BIAS_ACT_BWD_DB_FINISH, Spec::new().bool("VEC4", vec4))?;
-        let pf = push_uz(Params::new(), &[units, splits])?;
-        ctx.dispatch(&kf, &[part.raw(), d_bias.unwrap()], &pf, ctx.grid_1d(units as u64, 256)?)?;
+        split_sum::split_col_sum_finish(ctx, (Some(part.raw()), None), (d_bias, None), splits, cfg.d)?;
     }
     Ok(())
 }
@@ -466,9 +443,6 @@ mod tests {
                     );
                 }
             }
-        }
-        for vec4 in [false, true] {
-            let _ = crate::pipeline::portable_wgsl(&BIAS_ACT_BWD_DB_FINISH, Spec::new().bool("VEC4", vec4));
         }
     }
 

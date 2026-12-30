@@ -50,7 +50,9 @@ pub use self::fdr_edge::try_fdr_edge_sample;
 pub use self::fdr_mhc::{
     try_channel_scale_f32_gate, try_conv1x1_sites_add, try_fdr_film_silu, try_fdr_summary,
 };
-pub use self::flash_attn::{try_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask};
+pub use self::flash_attn::{
+    try_flash_attn_key_mask, try_vit_qkv_bias_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask,
+};
 pub use self::norm_residual::{
     try_gated_residual_add, try_gated_residual_add_nchw, try_norm_residual_adaln, try_norm_residual_affine,
 };
@@ -67,7 +69,8 @@ pub use self::vision::{
 };
 pub(crate) use self::vision::{ctx_storage_limit, ctx_storage_slots};
 pub use self::vit::{
-    try_qkv_split_heads, try_vit_qkv_flash_attn, try_vit_window_qkv_split, try_vit_window_unpartition,
+    try_qkv_split_heads, try_vit_qkv_bias_flash_attn, try_vit_qkv_flash_attn, try_vit_window_qkv_split,
+    try_vit_window_unpartition,
 };
 pub use self::ws_repconv::{try_ws_repconv_fold, ws_repconv_fold};
 use crate::context::{GpuContext, WeakGpuContext};
