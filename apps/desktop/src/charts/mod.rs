@@ -3,6 +3,7 @@
 mod axis;
 mod line;
 pub mod marks;
+mod points;
 mod series;
 
 /// Compatibility re-exports for `crate::charts::domain::*`.
@@ -12,8 +13,9 @@ pub mod domain {
 pub use axis::{axis_pow, in_pow, nice_step, superscript};
 pub use line::line_chart;
 pub use marks::End;
+pub use points::{GrowingPoints, Points, ema, extents, map_x, smoothed};
 pub(crate) use series::ComparisonSlots;
-pub use series::{Points, ease_key, ema, nearest, smoothed, value_at, value_near};
+pub use series::{ease_key, nearest, value_at, value_near};
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -32,10 +34,10 @@ pub type HoverFn = Rc<dyn Fn(Option<f32>, &mut Window, &mut App)>;
 
 crate::struct_defaults! {
 #[derive(Clone)]
-pub struct Series => fn defaults(name: SharedString, color: Hsla, points: Arc<Vec<(f32, f32)>>) {
+pub struct Series => fn defaults(name: SharedString, color: Hsla, points: Points) {
     pub name: SharedString = name,
     pub color: Hsla = color,
-    pub points: Arc<Vec<(f32, f32)>> = points,
+    pub points: Points = points,
     pub smooth: f32,
     pub area: bool,
     pub width: f32 = 1.5,
@@ -48,7 +50,7 @@ pub struct Series => fn defaults(name: SharedString, color: Hsla, points: Arc<Ve
 
 impl Series {
     crate::impl_fns! {
-        pub fn new(name: impl Into<SharedString>, color: Hsla, points: Arc<Vec<(f32, f32)>>) -> Self => Self::defaults(name.into(), color, points);
+        pub fn new(name: impl Into<SharedString>, color: Hsla, points: impl Into<Points>) -> Self => Self::defaults(name.into(), color, points.into());
         pub fn dashed(mut self) -> Self => { self.dashed = true; self };
         pub fn dotted(mut self) -> Self => { self.dotted = true; self };
         pub fn smooth(mut self, w: f32) -> Self => { self.smooth = w; self };

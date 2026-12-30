@@ -34,9 +34,9 @@ pub(super) enum PerClass {
 
 pub(super) fn per_class_state(load: Option<&Load<RunData>>) -> PerClass {
     match load {
-        Some(Load::Ready(d)) => match d.metrics.epochs.last() {
+        Some(Load::Ready(d)) => match d.metrics().epochs.last() {
             None => PerClass::NoEval,
-            Some(last) => match class_rows(&d.metrics.epochs) {
+            Some(last) => match class_rows(&d.metrics().epochs) {
                 rows if rows.is_empty() => PerClass::NoMetrics(last.epoch),
                 rows => PerClass::Rows(last.epoch, rows),
             },
@@ -93,11 +93,11 @@ impl FoloApp {
             PerClass::Rows(_, rows) => self.per_class_list(&rows, &names, beside, w, cx),
             PerClass::Loading => loading_rows(&t, "per-class", 6).any(),
         };
-        let export_footer = self.ready_run_data(&r.id).filter(|d| !d.metrics.epochs.is_empty()).map(|d| {
+        let export_footer = self.ready_run_data(&r.id).filter(|d| !d.metrics().epochs.is_empty()).map(|d| {
             self.run_metrics_export_footer(
                 r,
-                d.metrics.epochs.len(),
-                d.metrics.epochs.last().is_some_and(|e| !e.val.per_class.is_empty()),
+                d.metrics().epochs.len(),
+                d.metrics().epochs.last().is_some_and(|e| !e.val.per_class.is_empty()),
                 w,
                 cx,
             )
@@ -294,10 +294,8 @@ mod tests {
             {
                 snap.classes = classes.clone();
             }
-            if let Some(Load::Ready(d)) = this.store.run_data.get_mut(rid)
-                && let Some(last) = d.metrics.epochs.last_mut()
-            {
-                last.val.per_class = metrics.clone();
+            if let Some(Load::Ready(d)) = this.store.run_data.get_mut(rid) {
+                d.edit_metrics(|m| m.epochs.last_mut().unwrap().val.per_class = metrics.clone());
             }
             cx.notify();
         });

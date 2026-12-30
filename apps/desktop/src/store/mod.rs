@@ -13,6 +13,7 @@ use crate::arch::ModelArch;
 pub(crate) use images::world_frame_image;
 pub use images::{
     ImageCache, ImgKey, ImgKind, ImgSlot, LoadQueue, decode_upright, to_render_image, to_render_image_within,
+    upright_render,
 };
 pub use live::{Derived, LogHistory, RunData};
 

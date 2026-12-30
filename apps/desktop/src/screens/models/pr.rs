@@ -405,9 +405,9 @@ mod tests {
             precision: precision.to_vec(),
             ap50: 0.,
         };
-        let mean = Arc::new(vec![(0., 1.), (0.5, 0.67)]);
+        let mean = crate::charts::Points::from(vec![(0., 1.), (0.5, 0.67)]);
         assert_eq!(
-            pr_readout(Some(0.5), &mean, &[(0, mean.clone()), (3, Arc::new(vec![(0.5, 0.25)]))], &[3]),
+            pr_readout(Some(0.5), &mean, &[(0, mean.clone()), (3, vec![(0.5, 0.25)].into())], &[3]),
             "Recall 0.50. All classes precision 0.670. Class 4 precision 0.250."
         );
         let m = mean_curve(&[curve(0, &[1., 0.8, 0.6, 0.]), curve(1, &[0.6, 0.4, 0., 0.])]);

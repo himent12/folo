@@ -1,22 +1,11 @@
 //! Pure state, curve extraction, and hyperparameter diff logic for Multi-Run Compare (`Route::RunCompare`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use super::fmt_optimizer_name;
 use crate::api::{Optimizer, Run, RunStatus};
+use crate::charts::{Points, extents};
 use crate::store::RunData;
-
-/// Cache key identifying a set of transformed loss curves on `Route::RunCompare` so hover-only
-/// repaints reuse the exact `Arc<Vec<(f32, f32)>>` instances and hit the chart EMA memo cache.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LossSeriesCacheKey {
-    pub runs: Vec<(String, usize, u64, u32, u64)>,
-    pub loss_part: usize,
-    pub x_axis: CompareXAxis,
-}
-
-pub type CachedLossSeries = (LossSeriesCacheKey, Vec<Arc<Vec<(f32, f32)>>>);
 
 /// Maximum number of runs compared side by side.
 pub const RUN_COMPARE_MAX: usize = 4;
@@ -52,7 +41,6 @@ pub struct RunCompareState {
     pub show_identical: bool,
     pub hover: Option<f32>,
     pub hover_on: Option<&'static str>,
-    pub loss_cache: Option<CachedLossSeries>,
 }
 }
 
@@ -112,21 +100,18 @@ crate::impl_fns! {
     /// True when all compared runs trained on the same dataset (or fewer than 2 runs are compared).
     pub fn same_dataset(runs: &[Run]) -> bool => runs.first().is_none_or(|f| runs.iter().all(|r| r.config.dataset_id == f.config.dataset_id));
     pub fn map_x(x: f32, planned_epochs: u32, x_axis: CompareXAxis) -> f32 => match x_axis { CompareXAxis::Epochs => x, CompareXAxis::Progress => (x / planned_epochs.max(1) as f32 * 100.0).clamp(0.0, 100.0) };
-    fn project_points(src: &[(f32, f32)], planned_epochs: u32, x_axis: CompareXAxis) -> Vec<(f32, f32)> => src.iter().filter(|(x, y)| x.is_finite() && y.is_finite()).map(|&(x, y)| (map_x(x, planned_epochs, x_axis), y)).collect();
-    pub fn build_map_points(run: &Run, data: &RunData, metric: CompareMapMetric, x_axis: CompareXAxis) -> Vec<(f32, f32)> => { let d = data.derived(); project_points(match metric { CompareMapMetric::Map50_95 => &d.map50_95, CompareMapMetric::Map50 => &d.map50 }, run.epochs, x_axis) };
-    pub fn build_loss_points(run: &Run, data: &RunData, part: usize, x_axis: CompareXAxis) -> Vec<(f32, f32)> => project_points(&data.derived().loss[part.min(3)], run.epochs, x_axis);
+    fn project_points(src: &Points, planned_epochs: u32, x_axis: CompareXAxis) -> Points => crate::charts::map_x(src, [planned_epochs, x_axis as u32, 0], move |x| map_x(x, planned_epochs, x_axis));
+    /// The finite points of a run's validation curve. Repaints get the same series back, so charts reuse their work.
+    pub fn build_map_points(run: &Run, data: &RunData, metric: CompareMapMetric, x_axis: CompareXAxis) -> Points => { let d = data.derived(); project_points(match metric { CompareMapMetric::Map50_95 => &d.map50_95, CompareMapMetric::Map50 => &d.map50 }, run.epochs, x_axis) };
+    /// The finite points of a run's loss curve, kept like [`build_map_points`].
+    pub fn build_loss_points(run: &Run, data: &RunData, part: usize, x_axis: CompareXAxis) -> Points => project_points(&data.derived().loss[part.min(3)], run.epochs, x_axis);
 }
 
-pub fn shared_x_max<S: AsRef<Vec<(f32, f32)>>>(runs: &[Run], series: &[S], x_axis: CompareXAxis) -> f32 {
+pub fn shared_x_max(runs: &[Run], series: &[Points], x_axis: CompareXAxis) -> f32 {
     match x_axis {
         CompareXAxis::Progress => 100.0,
         CompareXAxis::Epochs => {
-            let from_series = series
-                .iter()
-                .flat_map(|pts| pts.as_ref().iter())
-                .map(|p| p.0)
-                .filter(|v| v.is_finite())
-                .fold(0.0f32, f32::max);
+            let from_series = series.iter().map(|pts| extents(pts).x.1).fold(0.0f32, f32::max);
             let from_runs = runs.iter().map(|r| r.epoch.max(1) as f32).fold(0.0f32, f32::max);
             from_series.max(from_runs).max(1.0)
         }

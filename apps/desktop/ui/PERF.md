@@ -1,7 +1,7 @@
 # folo-ui: what FOLO Desktop costs, against the GPUI app
 
-Part of folo-ui ([README.md](README.md)). A record of two measurements (the GPUI comparison, then the 2026-11-18
-loading and frame work at the end); `apps/desktop/tools/perf.ps1` measures a
+Part of folo-ui ([README.md](README.md)). A record of three measurements (the GPUI comparison, the 2026-11-18
+loading and frame work, and the 2026-12-30 work on long live runs); `apps/desktop/tools/perf.ps1` measures a
 build again.
 
 Measured 2026-11-11 on our test machine for the pull request that replaces GPUI 0.2.2 with folo-ui. "folo-ui" is
@@ -392,6 +392,83 @@ rounds: 2233 / 1881 / 1881 us at 1280 x 800, 2554 / 2227 / 2187 at 2560 x 1440, 
 in 15 of 15 rounds at both sizes and than the second in 5 and 7 of 15. Pixels against main, rendered one at a time:
 180 of 180 identical (rendered four at a time, one of main's own renders of run-live at 1920 x 1200 had one pixel 8
 levels off, which main does not reproduce). The release exe is 31,140,864 bytes.
+
+## Long live runs, chart areas and decoded images (2026-12-30)
+
+A live run logs about ten steps a second, and Desktop keeps all of them. Each step used to rebuild every chart series
+of the run, smooth it again from the first step, and reduce it again to the width of the chart. So a step cost more
+the longer a run had trained. What changed:
+
+- The series grow in place, and smoothing, envelopes, extents and Run Compare's x units continue over the new points
+  only (`src/charts/points.rs`, `src/store/live.rs`). Tests compare the results bit for bit with a full pass.
+- The area under a curve is tessellated on the render threads (`Window::paint_area`). lyon gets the same outline, so
+  the triangles are the same, and so are their bounds, which a gradient spans. In a profile of a live step it had been
+  31 % of the UI thread's frame.
+- Path coverage (`triangle_coverage`) finds the covered span of each sample row and then fills it, where it used to
+  test every pixel of a wider span.
+- A decoded photo goes from RGB to BGRA in one pass, without an RGBA copy.
+
+"Before" is `origin/main` at `a77265049`. Same machine as above. It was busy (half or more of the CPU used by other
+builds and tests), so read the ratios, not the absolute times. Eight rounds, alternating which build ran first. A cell
+is the median of the rounds' p50 with their range. The ratio is the median of the ratios within a round, and "faster"
+counts the rounds that the new build won. Each frame's pixels are hashed: all rounds of both builds gave the same hash
+for each row.
+
+A frame after one event, headless, 1280 x 1800 at scale 1, 60 frames a row, ms:
+
+| page and event | steps in the history | before | after | ratio | faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| run, a step | 1,000 | 12.56 (11.45-13.28) | 11.28 (9.78-13.00) | 1.12x | 7/8 |
+| run, a step | 10,000 | 15.00 (14.31-16.55) | 10.88 (9.97-12.20) | 1.40x | 8/8 |
+| run, a step | 100,000 | 34.16 (31.34-37.65) | 10.59 (9.25-14.02) | 3.19x | 8/8 |
+| run, a step and a log line | 1,000 | 18.55 (16.66-20.34) | 17.71 (12.37-18.74) | 1.06x | 5/8 |
+| run, a step and a log line | 10,000 | 21.26 (15.38-22.47) | 16.92 (11.98-18.52) | 1.17x | 7/8 |
+| run, a step and a log line | 100,000 | 37.80 (36.33-42.55) | 16.93 (12.93-18.44) | 2.29x | 8/8 |
+| Run Compare, a step | 1,000 | 7.53 (7.07-7.73) | 6.80 (5.34-8.80) | 1.09x | 7/8 |
+| Run Compare, a step | 10,000 | 12.45 (10.32-14.09) | 9.34 (8.40-11.47) | 1.29x | 8/8 |
+| Run Compare, a step | 100,000 | 25.58 (21.27-27.37) | 9.84 (8.97-10.31) | 2.56x | 8/8 |
+| Overview, a step | 1,000 | 5.61 (4.64-7.15) | 5.52 (5.08-6.05) | 1.00x | 4/8 |
+| Overview, a step | 10,000 | 6.04 (4.72-7.79) | 5.90 (4.88-7.52) | 1.03x | 4/8 |
+| Overview, a step | 100,000 | 10.37 (7.36-11.93) | 5.56 (5.10-5.92) | 1.85x | 8/8 |
+| run, the chart cursor moves | 1,000 | 6.57 (5.92-9.15) | 6.89 (5.45-7.57) | 1.01x | 4/8 |
+| run, the chart cursor moves | 10,000 | 6.78 (5.98-8.65) | 7.00 (5.95-7.47) | 1.00x | 4/8 |
+| run, the chart cursor moves | 100,000 | 6.85 (5.67-7.79) | 6.83 (5.84-7.61) | 0.99x | 3/8 |
+
+These times include the headless platform's copy of the whole framebuffer, which a window does not make.
+
+Image bytes to a texture, ms:
+
+| image | before | after | ratio | faster |
+| --- | ---: | ---: | ---: | ---: |
+| 320 x 240 JPEG | 0.52 (0.45-0.61) | 0.47 (0.43-0.51) | 1.17x | 6/8 |
+| 1920 x 1280 JPEG | 12.16 (11.05-12.74) | 9.99 (9.43-11.37) | 1.20x | 8/8 |
+| 4000 x 3000 JPEG | 62.17 (53.20-62.80) | 46.48 (45.49-50.76) | 1.34x | 8/8 |
+| 1920 x 1280 PNG | 25.85 (22.28-27.50) | 23.41 (16.42-23.81) | 1.16x | 8/8 |
+| 1920 x 1280 PNG with alpha | 26.05 (22.04-27.16) | 24.00 (19.91-25.72) | 1.09x | 7/8 |
+
+The frame bench of the demo's pages (`--bench-frames 100`, ten rounds, full frames and scrolls of overview, run-live,
+runs, runs-compare, dataset and settings at 1280 x 800 and 2560 x 1440) did not change beyond noise: its histories are
+short and its charts stand still, and the ratios were 0.93x to 1.11x. The 0.93x was settings at 2560 x 1440, slower in
+ten of ten rounds. Forty more rounds of it gave 0.99x, with the new build faster in 18. Start-up was not worked on or
+measured.
+
+Pixels: all 122 scenarios rendered with `--shot` by both builds at 1280 x 800 @ 1 and 1920 x 1200 @ 1.5: 244 of 244
+identical (`tools/parity.py --tol 0`).
+
+To measure again, build the tests of each revision, and run them in turn. `FOLO_BENCH_SCENE="run + step@1000"` runs
+one row for longer, for a profiler.
+
+```sh
+cargo test --release -p folo-desktop bench_live_history -- --ignored --nocapture
+cargo test --release -p folo-desktop bench_decode_images -- --ignored --nocapture
+```
+
+`a77265049` does not have these two tests, so add them to its working tree first (they only use what it already has):
+
+1. Copy `src/app/live_history_tests.rs`, and its `#[cfg(test)] mod live_history_tests;` line in `src/app/mod.rs`.
+2. Copy the test `bench_decode_images` into the tests of `src/store/images.rs`.
+
+Build each revision in its own `CARGO_TARGET_DIR`: cargo gives the test binaries of both the same name.
 
 ## Not measured
 

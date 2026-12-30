@@ -13,7 +13,8 @@ use crate::api::http::HttpBackend;
 use crate::api::mock::MockBackend;
 use crate::api::*;
 use crate::screens::runs::compare_data::{
-    CompareMapMetric, CompareXAxis, RUN_COMPARE_MAX, default_compare_runs, hyperparam_rows, same_dataset,
+    CompareMapMetric, CompareXAxis, RUN_COMPARE_MAX, build_loss_points, default_compare_runs,
+    hyperparam_rows, same_dataset,
 };
 use crate::screens::runs::{compare_best_badge_label, compare_legend_scope};
 use crate::theme::Mode;
@@ -364,15 +365,18 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
     for (w, ht, mode) in [(960., 620., Mode::Dark), (1120., 780., Mode::Light), (1280., 800., Mode::Dark)] {
         let mut h = AppHarness::open_keys(w, ht, mode);
         h.drive_settle(|t, w, cx| t.open_run_compare(None, w, cx));
-        let ptr =
-            |t: &super::FoloApp| t.run_compare.loss_cache.as_ref().map(|(_, v)| Arc::as_ptr(&v[0]) as usize);
-        let p0 = h.act_settle(|t, cx| {
-            let p = ptr(t);
+        let loss = |t: &super::FoloApp| {
+            let r = t.run_of(&t.run_compare.ids[0]);
+            build_loss_points(r, t.run_data_of(&r.id), t.run_compare.loss_part, t.run_compare.x_axis)
+        };
+        let drawn = h.act_settle(|t, cx| {
+            let p = loss(t);
             (t.run_compare.hover, t.run_compare.hover_on) = (Some(0.45), Some("cmp-loss"));
             cx.notify();
             p
         });
-        assert!(p0.is_some() && p0 == h.read(ptr));
+        // Moving the cursor redraws the page, with the same series and so without working anything out again.
+        assert!(!drawn.is_empty() && drawn.ptr_eq(&h.read(loss)));
 
         h.mutate_settle(|t| {
             let runs = t.run_list_mut();
@@ -464,8 +468,8 @@ fn run_compare_routing_pinning_hyperparams_controls_tooltips_and_viewports() {
         h.mutate_frame(|t| {
             assert_eq!(t.run_of(&rid).status, RunStatus::Running);
             let hist = t.run_data_of(&rid);
-            assert!(!hist.metrics.steps.is_empty() && hist.metrics.steps.len() < 512);
-            let mut next = *hist.metrics.steps.last().unwrap();
+            assert!(!hist.metrics().steps.is_empty() && hist.metrics().steps.len() < 512);
+            let mut next = *hist.metrics().steps.last().unwrap();
             next.step += 1;
             let l = &mut next.loss;
             (l.box_, l.cls, l.dfl, l.total) = (l.box_ * 0.25, l.cls * 0.25, l.dfl * 0.25, l.total * 0.25);

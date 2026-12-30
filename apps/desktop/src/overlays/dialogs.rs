@@ -74,7 +74,7 @@ impl FoloApp {
             .run_data
             .get(id)
             .and_then(|d| d.ready())
-            .map(|d| kept_epoch(d.metrics.epochs.last().map(|e| e.epoch), run.as_ref()));
+            .map(|d| kept_epoch(d.metrics().epochs.last().map(|e| e.epoch), run.as_ref()));
         let rid = id.to_string();
         let waiting =
             run.as_ref().is_some_and(|r| r.status == crate::api::RunStatus::Queued && r.cloud.is_none());

@@ -61,6 +61,8 @@ impl Window {
         pub fn paint_quad(&mut self, q: PaintQuad) => { let cx = self.style_paint(); crate::paint_quad(&mut self.next_frame.scene, &cx, q.bounds, q.corner_radii, q.background, q.border_widths, q.border_color, q.border_style); };
         /// Paints a path built by `PathBuilder` (fill or stroke) with a colour or gradient.
         pub fn paint_path(&mut self, path: BuiltPath, color: impl Into<Background>) => { let cx = self.style_paint(); crate::paint_path(&mut self.next_frame.scene, &cx, &path, color); };
+        /// Fills the area between a curve (left to right) and the horizontal line at `bottom` (see [`crate::paint_area`]).
+        pub fn paint_area(&mut self, curve: &[Point<Pixels>], bottom: Pixels, color: impl Into<Background>) => { let cx = self.style_paint(); crate::paint_area(&mut self.next_frame.scene, &cx, curve, bottom, color); };
         /// Paints an SVG asset as a single-colour icon.
         pub fn paint_svg(&mut self, bounds: Bounds<Pixels>, path: SharedString, color: Hsla, cx: &App) -> Result<()> => self.paint_svg_ref(bounds, &path, color, cx);
         /// Paints one monochrome glyph whose baseline origin is `origin`.

@@ -48,7 +48,7 @@ struct Entry {
 impl Entry {
     crate::impl_fns! {
         fn base_bytes(&self) -> usize => entry_bytes(self.key.len(), self.path.triangles.len());
-        fn scaled_bytes(&self) -> usize => self.scaled.as_ref().map_or(0, |(_, data)| scaled_bytes(data.triangles.capacity()));
+        fn scaled_bytes(&self) -> usize => self.scaled.as_ref().map_or(0, |(_, data)| scaled_bytes(data.triangles().len()));
         fn bytes(&self) -> usize => self.base_bytes() + self.scaled_bytes();
     }
 }
@@ -121,7 +121,7 @@ impl PathCache {
             return Arc::clone(data);
         }
         let data = build_scaled(path, scale_factor);
-        let extra = scaled_bytes(data.triangles.capacity());
+        let extra = scaled_bytes(data.triangles().len());
         if entry.base_bytes() + extra + SLOT > MAX_ENTRY {
             return data;
         }
@@ -324,12 +324,12 @@ mod tests {
             Arc::ptr_eq(&d1, &d2) && d1.geometry_hash() == crate::raster::path::compute_geometry_hash(&d1)
         );
         let d3 = scaled_path_data(&again, 2.0);
-        assert!(!Arc::ptr_eq(&d1, &d3) && d3.triangles.len() == first.triangles.len());
+        assert!(!Arc::ptr_eq(&d1, &d3) && d3.triangles().len() == first.triangles.len());
         assert!(Arc::ptr_eq(&d3, &scaled_path_data(&first, 2.0)));
         let mut mutated = again;
         mutated.triangles = Arc::from([point(px(1.), px(2.)), point(px(3.), px(4.)), point(px(5.), px(6.))]);
         let dm = scaled_path_data(&mutated, 2.0);
-        assert!(!Arc::ptr_eq(&d3, &dm) && dm.triangles.len() == 3);
+        assert!(!Arc::ptr_eq(&d3, &dm) && dm.triangles().len() == 3);
 
         // Any input difference (including -0.0) misses cache.
         clear();

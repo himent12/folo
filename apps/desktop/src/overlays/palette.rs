@@ -282,16 +282,16 @@ impl FoloApp {
             && let Some(r) = self.store.run(id)
         {
             if let Some(d) = self.store.run_data.get(id).and_then(|l| l.ready())
-                && !d.metrics.epochs.is_empty()
+                && !d.metrics().epochs.is_empty()
             {
                 let (rid_csv, rid_json) = (id.clone(), id.clone());
                 push_act!(
                     "icons/download.svg",
                     "Export run metrics (CSV)",
-                    format!("{} · {} epochs", r.name, d.metrics.epochs.len()),
+                    format!("{} · {} epochs", r.name, d.metrics().epochs.len()),
                     move |t, _, cx| t.export_run_metrics_csv(&rid_csv, cx)
                 );
-                if d.metrics.epochs.last().is_some_and(|e| !e.val.per_class.is_empty()) {
+                if d.metrics().epochs.last().is_some_and(|e| !e.val.per_class.is_empty()) {
                     let rid_pc = id.clone();
                     push_act!(
                         "icons/download.svg",

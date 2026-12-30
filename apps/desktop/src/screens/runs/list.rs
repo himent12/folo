@@ -424,7 +424,7 @@ impl FoloApp {
         let trend = c.trend.then(|| {
             let vals = self
                 .ready_run_data(&r.id)
-                .map(|d| d.metrics.epochs.iter().map(|e| e.val.map50_95).collect())
+                .map(|d| d.metrics().epochs.iter().map(|e| e.val.map50_95).collect())
                 .unwrap_or_default();
             run_trend(t, vals, r.epochs, !stale && r.status == RunStatus::Running)
         });

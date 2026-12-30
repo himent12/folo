@@ -264,7 +264,7 @@ fn image_key(m: &Image, frame: IRect) -> ((i32, i32), ImageKey, [f32; 4]) {
 
 fn path_prep(p: &Path, mask: Arc<PathMask>, caches: &mut Caches) -> Prep {
     let paint = if p.paint.tag == BackgroundTag::LinearGradient {
-        let cb = p.bounds.intersect(&p.clip);
+        let cb = mask.bounds.as_ref().unwrap_or(&p.bounds).intersect(&p.clip);
         let paint = Paint::new(&p.paint, [cb.origin.x.0, cb.origin.y.0], [cb.size.width.0, cb.size.height.0]);
         PathPaint::Gradient(caches.gradient(&p.paint, &paint))
     } else {

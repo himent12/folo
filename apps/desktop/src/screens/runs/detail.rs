@@ -17,13 +17,13 @@ const DEMO_NO_RESUME: &str = "Demo data can't resume runs";
 
 impl FoloApp {
     fn last_finished_epoch(&self, r: &Run) -> Option<u32> {
-        Some(self.ready_run_data(&r.id)?.metrics.epochs.last().map_or(0, |e| e.epoch))
+        Some(self.ready_run_data(&r.id)?.metrics().epochs.last().map_or(0, |e| e.epoch))
     }
 
     /// The last epoch with completed validation metrics (0 until the first evaluation finishes).
     pub(crate) fn evaluated_epoch(&self, r: &Run) -> u32 {
         if let Some(d) = self.ready_run_data(&r.id) {
-            return d.metrics.epochs.last().map_or(0, |e| e.epoch);
+            return d.metrics().epochs.last().map_or(0, |e| e.epoch);
         }
         if r.epoch == 0 {
             return 0;
@@ -278,7 +278,7 @@ impl FoloApp {
                 d.derived(),
                 d.recent_ips(120),
                 d.last_epoch().cloned(),
-                d.metrics.epochs.len().checked_sub(2).map(|i| d.metrics.epochs[i].val.map50_95),
+                d.metrics().epochs.len().checked_sub(2).map(|i| d.metrics().epochs[i].val.map50_95),
             )),
             Load::Failed(e) => Err(Some(e.clone())),
             _ => Err(None),
@@ -444,7 +444,7 @@ impl FoloApp {
         let ips_now = ips.last().copied();
         let ips_avg = (!ips.is_empty()).then(|| ips.iter().sum::<f32>() / ips.len() as f32);
         let pts: Vec<(f32, f32)> = ips.iter().enumerate().map(|(i, v)| (i as f32, *v)).collect();
-        let smooth: Vec<f32> = crate::charts::ema(&pts, 0.85).into_iter().map(|p| p.1).collect();
+        let smooth: Vec<f32> = crate::charts::ema(&pts, 0.85).iter().map(|p| p.1).collect();
         let (time_label, time_secs, time_detail) = if stale {
             ("Time left", None, "Awaiting update".to_owned())
         } else if live || r.status == RunStatus::Queued {

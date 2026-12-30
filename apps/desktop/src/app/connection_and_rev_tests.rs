@@ -363,7 +363,7 @@ fn outage_recovery_and_run_stream_silent_end_and_lost_stream_recovery() {
         });
         h.act(|t, cx| {
             let Load::Ready(d) = t.store.run_data.get_mut(id).unwrap() else { panic!("loaded") };
-            d.metrics.steps = d.metrics.steps.iter().step_by(5).cloned().collect();
+            d.edit_metrics(|m| m.steps = m.steps.iter().step_by(5).cloned().collect());
             if fail_events {
                 t.run_item_mut(id).status = RunStatus::Running;
                 api.fail_events_once();
@@ -380,7 +380,7 @@ fn outage_recovery_and_run_stream_silent_end_and_lost_stream_recovery() {
             t.refresh_runs(cx);
         });
         h.read(|t| {
-            assert!(t.run_data_of(id).metrics.steps.len() == all && fin(t, id) == 1);
+            assert!(t.run_data_of(id).metrics().steps.len() == all && fin(t, id) == 1);
             assert!(t.stream_lost.is_empty() && t.history_retry.is_empty());
         });
     }

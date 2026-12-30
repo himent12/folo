@@ -44,7 +44,7 @@ Where things live, under `src/`:
 | `lib.rs`, `prelude.rs` | the module list, and the flat re-exports of everything public; the traits app code imports with `use folo_ui::prelude::*` |
 | `geometry/`, `color.rs`, `shared_string.rs`, `input_events.rs`, `keystroke.rs` | value types, events, keystrokes |
 | `opacity.rs` | opacity groups: an opacity that changes after paint without repainting the UI |
-| `style/`, `styled/`, `path_builder.rs`, `path_cache.rs`, `svg.rs`, `image.rs`, `easing.rs`, `assets.rs` | `Style` and its refinement, the `Styled` methods, the mapping to taffy, paths (and the built ones kept by input), SVG icons, images |
+| `style/`, `styled/`, `path_builder.rs`, `path_cache.rs`, `svg.rs`, `image.rs`, `easing.rs`, `assets.rs` | `Style` and its refinement, the `Styled` methods, the mapping to taffy, paths (and the built ones kept by input; `paint_area` leaves a chart's area to the renderer), SVG icons, images |
 | `app/`, `executor.rs`, `action.rs`, `keymap/`, `view.rs` | the runtime: `app/` (`mod.rs` for `Application`, `App`, globals, windows, platform ops, and startup trace; `context.rs` for `Context`, `AsyncApp`, effects, and observers; `entity_map.rs`; `subscription.rs`; `shot.rs` for `--shot`, `--bench-frames`, and `CountingAlloc`), tasks (`executor.rs`), actions (`action.rs`), `keymap/mod.rs` (key bindings and `KeyContext`), and `view.rs` |
 | `window/`, `interactive/`, `element.rs`, `elements/` | the window and its frame pipeline, dispatch, focus, hit testing; `interactive/` (`mod.rs` for interactivity traits and `ScrollHandle`, `phases.rs` for layout/prepaint/paint, `listeners.rs` for hover, click, tooltip, scroll, and key listeners); the elements |
 | `text/` | `TextSystem`, the line layout cache, wrapping and truncation, painting; `dwrite/` and `portable/` backends |
@@ -71,6 +71,10 @@ each refresh the window re-fades that group's primitives in the scene and repain
 render, layout or paint. On top of those, steady frames intern element ids across two generations, reuse resolved
 `Interactivity` styles across layout/prepaint/paint, borrow cache keys for fonts/SVGs/glyphs/paths, cull
 off-screen quads/text/hitboxes early, pool `UniformList` row buffers, and suppress redraws on clamped wheel input.
+`Window::paint_area` (the area under a chart's curve) puts only the outline in the scene. The renderer tessellates it
+with the same lyon call as `PathBuilder::fill`, on its thread pool, and only when it has no coverage mask for that
+outline yet. The triangles' bounds, which a gradient spans, are kept with the mask. Areas with a broken (non-finite)
+point are not painted.
 
 ## Build, test, bench
 

@@ -27,13 +27,6 @@ pub(super) struct OpenRequest {
     pub(super) model: Option<(String, String)>,
 }
 
-/// Decodes an encoded image upright ([`decode_upright`]) into a GPU-ready `RenderImage` with `(w, h)`.
-pub(super) fn upright_render(bytes: &[u8]) -> Option<(Arc<folo_ui::RenderImage>, u32, u32)> {
-    let img = decode_upright(bytes)?;
-    let (w, h) = img.dimensions();
-    Some((to_render_image(ImageData::Rgba { width: w, height: h, pixels: img.into_raw() })?, w, h))
-}
-
 /// Fetches and decodes a dataset image into a [`PlayImage`], keeping encoded bytes for local runs.
 pub(super) fn fetch_dataset_play_image(
     api: &dyn Backend,

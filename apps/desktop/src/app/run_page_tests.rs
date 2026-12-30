@@ -30,10 +30,10 @@ fn run_history_completion_supersedes_held_reads_draws_retry_and_memory_diagnosti
     let all = h.read(|t| t.store.api.metrics(&id).unwrap().steps.len());
     h.act(|t, cx| {
         let Load::Ready(d) = t.store.run_data.get_mut(&id).unwrap() else { panic!("loaded") };
-        d.metrics.steps = d.metrics.steps.iter().step_by(5).cloned().collect();
+        d.edit_metrics(|m| m.steps = m.steps.iter().step_by(5).cloned().collect());
         t.run_ended(&id, RunStatus::Completed, cx);
     });
-    h.check_eq(|t| t.run_data_of(&id).metrics.steps.len(), all);
+    h.check_eq(|t| t.run_data_of(&id).metrics().steps.len(), all);
 
     for fail_final in [false, true] {
         let (api, mut h) = AppHarness::open_mock();
@@ -613,7 +613,7 @@ fn run_charts_keyboard_cursor_loss_toggles_narrow_header_and_per_class_painting(
     let (list, rows) = h.read(|t| {
         (
             t.per_class_scroll.bounds(),
-            t.run_data_of(RUN).metrics.epochs.last().map_or(0, |e| e.val.per_class.len()),
+            t.run_data_of(RUN).metrics().epochs.last().map_or(0, |e| e.val.per_class.len()),
         )
     });
     assert!(rows >= 2);

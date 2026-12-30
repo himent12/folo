@@ -1,8 +1,8 @@
 //! Per-`ModelEval` derived cache for the Model Detail screen.
 //!
-//! Avoids rebuilding PR curves (`Arc<Vec<(f32, f32)>>`), mean curves, sorted per-class row order,
-//! confusion-matrix row sums, rankings, and shared class labels on every frame. Keeping stable
-//! `Arc` pointers for PR curves also lets `charts::series::memo` hit across redraws.
+//! Avoids rebuilding PR curves ([`Points`]), mean curves, sorted per-class row order,
+//! confusion-matrix row sums, rankings, and shared class labels on every frame. Keeping the same
+//! `Points` for PR curves also lets `charts` reuse what it worked out for them.
 
 use std::sync::Arc;
 
@@ -39,11 +39,11 @@ impl PreparedEval {
             .map(|c| {
                 (
                     c.class,
-                    Arc::new(trim_tail(c.recall.iter().copied().zip(c.precision.iter().copied()).collect())),
+                    trim_tail(c.recall.iter().copied().zip(c.precision.iter().copied()).collect()).into(),
                 )
             })
             .collect();
-        let pr_mean = Arc::new(mean_curve(&source.pr));
+        let pr_mean = mean_curve(&source.pr).into();
 
         let n = source.confusion.len();
         let cm_valid = n >= 2 && source.confusion.iter().all(|r| r.len() == n);
@@ -175,8 +175,8 @@ mod tests {
         let p1_again = cache.get_or_build(&ev1);
         assert_eq!(cache.build_count, 1);
         assert!(Arc::ptr_eq(&p1, &p1_again));
-        assert!(Arc::ptr_eq(&p1.pr_mean, &p1_again.pr_mean));
-        assert!(Arc::ptr_eq(&p1.pr_curves[0].1, &p1_again.pr_curves[0].1));
+        assert!(p1.pr_mean.ptr_eq(&p1_again.pr_mean));
+        assert!(p1.pr_curves[0].1.ptr_eq(&p1_again.pr_curves[0].1));
         assert_eq!(p1.cm_missed_overall, missed_overall(&ev1.confusion));
         assert_eq!(p1.cm_row_sums.len(), ev1.confusion.len());
 
