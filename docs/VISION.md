@@ -880,6 +880,19 @@ its mean rose from 440.85 to 443.69 ms. These measurements support trying
 the option on the target device and retaining the ordinary export as the
 default.
 
+### Structured model condensation
+
+`folo_vision::condense` (`CondenseOptions`, `CondenseReport`, `condense_file`, `condense_bytes`,
+`condense_model_file`) provides zero-teacher structural condensation for trained `.folo` detectors
+(exposed via [`folo weights condense`](CLI.md#structured-model-condensation)). It validates target
+configurations upfront, loads retained weights strictly (preferring `ema.*` on checkpoints), verifies
+that every omitted tensor belongs to the requested pruned sub-modules, optionally folds `Conv+BN` and
+`WsQARepConv3x3` branches (`fuse_bn`), converts floating weights to `f16` or `f32`, strips stale
+embedded calibration tables (`folo.rank_table`, `folo.edge_table`) and checkpoint/quantization state
+(`folo.ema`, `folo.optim`, `ema.*`, `folo.quant`), and emits a clean `FileKind::Weights` container
+with `folo.condense` provenance. Unfused `f32` condensed outputs load directly into `Trainer::new`
+(`folo train --weights condensed.folo`) for short recovery fine-tuning.
+
 ## Tests
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`), `train/` (`main.rs`,

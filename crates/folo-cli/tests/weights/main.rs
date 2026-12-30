@@ -4,10 +4,13 @@
 //!   BatchNorm recalibration (v1, `folo2-n`, Frontier v2), checkpoints/EMA, and error/temp hygiene.
 //! - `greedy_soup.rs`: opt-in Greedy Validation-Guided Model Soup (`--greedy-data`), `--greedy-min-delta`,
 //!   `--half`, combined `--recalibrate-data` + `--fuse-bn`, single-winner selection, and error hygiene.
+//! - `condense.rs`: `folo weights condense` zero-teacher structural condensation, `--json`/human output,
+//!   error codes, input-overwrite protection, and `folo describe weights condense`.
 
 #[path = "../common/mod.rs"]
 mod common;
 
+mod condense;
 mod greedy_soup;
 mod pull;
 mod soup;
