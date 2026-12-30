@@ -267,6 +267,9 @@ the result.
   `2 * blocks <= threads` or `blocks < 2 * threads && C · O >= 8192`; when `blocks * ⌈O / MR⌉ < threads` with
   `C · O >= 8192` (e.g., coarse P5 maps on high-thread-count hybrid CPUs), it also parallelizes across the `XI`
   independent GEMM planes before parallel output transforms, preserving bitwise determinism across thread counts.
+- A worker's own scratch for the transformed planes starts on a cache line (`with_aligned_scratch`), here, in F(4x4)
+  and in the stride-2 polyphase kernel, as do the Winograd input planes that workers share. Windows aligns a small
+  `Vec` to only 16 bytes, so AVX2 loads could straddle two lines.
 - Not bit for bit the direct conv: an F(2x2) output is within `(C + 8) · 2^-23 · 9 · Σ_c D_c · G_c` of the exact sum
   (`D_c`, `G_c`: the sums of |inputs| over its tile's 4x4 input patch and of |weights| over its 3x3 kernel in channel
   c; derived in the module doc and tested); COCO val AP of folo-n-coco changed by less than 1e-6.
@@ -1206,10 +1209,12 @@ windows](WORLD.md#cpu-feed-forward-windows) for trained rollouts.
 recorded: any `(N_q, N_kv, D)`, causal masks with `past_len`, and head-major or token-major outputs.
 
 **Forward (`tile.rs`, `avx2.rs`).** Up to eight queries of a head form a tile, one per SIMD lane, and
-the tile is transposed to `D × 8`. Blocks of keys then add one outer product per feature to their
-scores. Each lane subtracts its largest score, applies an `exp` that is within 1 ulp of the true
-value for `x <= 0`, and sums. The weighted values are added into strips of output features held in
-registers, over key tiles that stay in L1. A lone query (KV-cache decode, or the last of `N_q % 8 == 1`)
+the tile is transposed to `D × 8`. Blocks of keys (twelve at a time on AVX2) then add one outer product
+per feature to their scores. Each lane subtracts its largest score, applies an `exp` that is within
+1 ulp of the true value for `x <= 0`, and sums. The weighted values are added into strips of output
+features held in registers, over key tiles that stay in L1. A full AVX2 tile does this for six rows and
+then for two, so that a broadcast weight serves two or four vectors of a value. The last `D % 16`
+features take all eight rows at once. A lone query (KV-cache decode, or the last of `N_q % 8 == 1`)
 transposes keys instead of queries. Training also keeps each query's log sum of exponentials.
 
 **Backward (`backward.rs`).** With `p = exp(scale · q·k − lse)` and `m = o·g`, the gradient needs
