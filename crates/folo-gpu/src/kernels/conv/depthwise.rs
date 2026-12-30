@@ -1,16 +1,14 @@
-//! WGSL generators of the direct depthwise kernels: forward (16×16 tiled or 4-px unrolled) and input / weight
-//! gradients.
+//! The direct depthwise kernels: forward and input / weight gradients. Stride-1 windows of up to 49 taps run the
+//! row kernels of [`super::dw_rows`]; the generators here take the rest (4-px unrolled forward, stride-2 and generic
+//! input gradients, one gradient pixel per thread in the weight gradient).
 
 use std::fmt::Write as _;
 
+use super::dw_rows;
 use crate::kernels::{UNARY_FN, WGSL_MAIN_1D, emit_binds};
 use crate::pipeline::{Access, KernelDef, Spec};
 
 pub(super) const DW_VX: u32 = 4;
-pub(super) const DW_TILE_H: u32 = 16;
-pub(super) const DW_TILE_W: u32 = 16;
-pub(super) const DW_TILED_MIN_K: u32 = 2;
-pub(super) const DW_TILED_MAX_K: u32 = 7;
 
 const MAX_LISTED_TAPS: u64 = 1024;
 const MAX_LISTED_LINES: u64 = 1 << 16;
@@ -24,19 +22,6 @@ fn ld_clamped(name: &str, arr: &str) -> String {
 fn emit_weights(s: &mut String, ind: &str, taps: u32) {
     for t in 0..taps {
         let _ = writeln!(s, "{ind}let w{t} = f32(Wt[wbase + {t}u]);");
-    }
-}
-
-fn emit_vx_fmas(s: &mut String, ind: &str, ky: u32, kw: u32, (val, mask): (&str, &str), rev: bool) {
-    for v in 0..DW_VX {
-        for kx in 0..kw {
-            let j = if rev { v + kw - 1 - kx } else { v + kx };
-            let _ = writeln!(
-                s,
-                "{ind}acc{v} = select(acc{v}, fma({val}{j}, w{}, acc{v}), {mask}{j});",
-                ky * kw + kx
-            );
-        }
     }
 }
 
@@ -65,92 +50,9 @@ fn emit_store4(
     }
 }
 
-/// Shared 16×16 shared-memory tiled depthwise generator for forward (`grad = false`) and input gradient (`grad = true`).
-fn gen_dw_tiled(spec: &Spec, grad: bool) -> String {
-    let (kh, kw, vec4_out) = (spec.get_u32("KH", 1), spec.get_u32("KW", 1), spec.get_bool("VEC4_OUT"));
-    let (sh_h, sh_w) = (DW_TILE_H + kh - 1, DW_TILE_W + kw - 1);
-    let sh_stride = if sh_w.is_multiple_of(4) { sh_w + 1 } else { sh_w };
-    let (sh_elems, sh_total, span, out_ty) =
-        (sh_h * sh_w, sh_h * sh_stride, DW_VX + kw - 1, if vec4_out { "vec4<T>" } else { "T" });
-    let mut s = if grad {
-        emit_binds(&[("G", "T"), ("Wt", "T")], &[("GX", out_ty)])
-    } else {
-        format!("{UNARY_FN}{}", emit_binds(&[("X", "T"), ("Wt", "T"), ("BIAS", "T")], &[("Y", out_ty)]))
-    };
-    let (tx_u, ty_u) = if grad { (6, 7) } else { (7, 8) };
-    let _ = writeln!(
-        s,
-        "var<workgroup> sh: array<f32, {sh_total}>;\n@compute @workgroup_size(4, 16)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) tid: vec3<u32>) {{\n\
-         \x20 let lid = tid.y * 4u + tid.x; let g = wid.y * nwg.x + wid.x; let valid_tile = g < pu(0u);\n\
-         \x20 let tiles_x = pu({tx_u}u); let tiles_y = pu({ty_u}u); let tx_tile = g % tiles_x; let t = g / tiles_x; let ty_tile = t % tiles_y; let nc = t / tiles_y;\n\
-         \x20 let tile_x = tx_tile * {DW_TILE_W}u; let tile_y = ty_tile * {DW_TILE_H}u; let out_y = tile_y + tid.y; let out_x0 = tile_x + tid.x * 4u;\n\
-         \x20 var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;"
-    );
-    let (src_arr, sh_h_lim, sh_w_lim, out_h, out_w, ind, h_ind) = if grad {
-        s.push_str(
-            "  let h = pu(1u); let w = pu(2u); let oh = i32(pu(3u)); let ow = i32(pu(4u)); let cin = pu(5u); let ci = nc % cin; let n = nc / cin;\n\
-             \x20 let hy0 = i32(tile_y) + PH - i32(KH - 1u); let hx0 = i32(tile_x) + PW - i32(KW - 1u); let x_base = i32(out_x0) + PW - i32(KW - 1u);\n\
-             \x20 for (var m = 0u; m < MULT; m++) {\n    let co = ci * MULT + m; let base = (n * cin * MULT + co) * u32(oh) * u32(ow);\n",
-        );
-        ("G", "oh", "ow", "h", "w", "      ", "    ")
-    } else {
-        s.push_str(
-            "  let h = i32(pu(1u)); let w = i32(pu(2u)); let oh = pu(3u); let ow = pu(4u); let cout = pu(5u); let co = nc % cout; let n = nc / cout;\n\
-             \x20 let base = (n * (cout / MULT) + co / MULT) * u32(h) * u32(w); let hy0 = i32(tile_y) - PH; let hx0 = i32(tile_x) - PW; let x_base = i32(out_x0) - PW;\n",
-        );
-        ("X", "h", "w", "oh", "ow", "  ", "  ")
-    };
-    let _ = writeln!(
-        s,
-        "{h_ind}for (var idx = lid; idx < {sh_elems}u; idx += 64u) {{\n\
-         {h_ind}  let sy = idx / {sh_w}u; let sx = idx - sy * {sh_w}u; let hy = hy0 + i32(sy); let hx = hx0 + i32(sx); var v = 0.0;\n\
-         {h_ind}  if (valid_tile && hy >= 0 && hy < {sh_h_lim} && hx >= 0 && hx < {sh_w_lim}) {{ v = f32({src_arr}[base + u32(hy) * u32({sh_w_lim}) + u32(hx)]); }}\n\
-         {h_ind}  sh[sy * {sh_stride}u + sx] = v;\n{h_ind}}}\n{h_ind}workgroupBarrier();"
-    );
-    s.push_str(if grad {
-        "    if (valid_tile && out_y < h && out_x0 < w) {\n"
-    } else {
-        "  if (!valid_tile || out_y >= oh || out_x0 >= ow) { return; }\n"
-    });
-    let _ = writeln!(s, "{ind}let wbase = co * {kh}u * {kw}u; let sx0 = tid.x * 4u;");
-    emit_weights(&mut s, ind, kh * kw);
-    for j in 0..span {
-        let _ = writeln!(s, "{ind}let vx{j} = x_base + {j} >= 0 && x_base + {j} < {sh_w_lim};");
-    }
-    for ky in 0..kh {
-        let (sy_off, y_expr) = if grad {
-            (kh - 1 - ky, format!("i32(out_y) + PH - {ky}"))
-        } else {
-            (ky, format!("i32(out_y) - PH + {ky}"))
-        };
-        let _ = writeln!(
-            s,
-            "{ind}{{ let hy = {y_expr}; if (hy >= 0 && hy < {sh_h_lim}) {{ let row_off = (tid.y + {sy_off}u) * {sh_stride}u + sx0;"
-        );
-        for j in 0..span {
-            let _ = writeln!(s, "{ind}  let x{j} = sh[row_off + {j}u];");
-        }
-        emit_vx_fmas(&mut s, &format!("{ind}  "), ky, kw, ("x", "vx"), grad);
-        let _ = writeln!(s, "{ind}}} }}");
-    }
-    let v_idx = format!("(nc * {out_h} + out_y) * ({out_w} / 4u) + (out_x0 / 4u)");
-    let s_base = format!("(nc * {out_h} + out_y) * {out_w} + out_x0");
-    s.push_str(if grad {
-        "    }\n    if (m + 1u < MULT) { workgroupBarrier(); }\n  }\n  if (!valid_tile || out_y >= h || out_x0 >= w) { return; }\n"
-    } else {
-        "  var b = 0.0; if (HAS_BIAS) { b = f32(BIAS[co]); } let alpha = pf(6u);\n"
-    });
-    emit_store4(&mut s, if grad { "GX" } else { "Y" }, vec4_out, &v_idx, (&s_base, "out_x0", out_w), |k| {
-        if grad { format!("acc{k}") } else { format!("unary1(ACT, acc{k} + b, alpha)") }
-    });
-    s.push_str("}\n");
-    s
-}
-
 fn gen_depthwise(spec: &Spec) -> String {
-    if spec.get_bool("TILED") {
-        return gen_dw_tiled(spec, false);
+    if spec.get_u32("ROWS", 0) > 0 {
+        return dw_rows::gen_conv(spec, false);
     }
     let g = |n: &str| spec.get_u32(n, 1);
     let (kh, kw, sw, dh, dw, vec4_out) =
@@ -279,41 +181,11 @@ fn gen_depthwise_grad_s2(spec: &Spec) -> String {
 fn gen_depthwise_grad(spec: &Spec) -> String {
     let (kh, kw) = (spec.get_u32("KH", 1), spec.get_u32("KW", 1));
     if spec.get_u32("MODE", 0) == 0 {
-        if spec.get_bool("TILED") {
-            return gen_dw_tiled(spec, true);
+        if spec.get_u32("ROWS", 0) > 0 {
+            return dw_rows::gen_conv(spec, true);
         }
         if spec.get_bool("S2") {
             return gen_depthwise_grad_s2(spec);
-        }
-        if spec.get_bool("VX4") {
-            let (vec4_out, span) = (spec.get_bool("VEC4_OUT"), DW_VX + kw.saturating_sub(1));
-            let mut s = dw_grad_head(if vec4_out { "vec4<T>" } else { "T" }, true);
-            s.push_str(
-                "  let qw = pu(6u); let q = i % qw; let t = i / qw; let iy = t % h; let nc = t / h; let ci = nc % cin; let n = nc / cin;\n\
-                 \x20 let ix0 = q * 4u; let ox_base = i32(ix0) + PW - i32(KW - 1u); var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;\n\
-                 \x20 for (var m = 0u; m < MULT; m++) {\n    let co = ci * MULT + m; let gbase = (n * cin * MULT + co) * oh * ow; let wbase = co * KH * KW;\n",
-            );
-            emit_weights(&mut s, "    ", kh * kw);
-            for ky in 0..kh {
-                let _ = writeln!(
-                    s,
-                    "    {{ let oy = i32(iy) + PH - {ky}; if (oy >= 0 && oy < i32(oh)) {{ let row = gbase + u32(oy) * ow;"
-                );
-                for j in 0..span {
-                    let _ = writeln!(
-                        s,
-                        "      let ox{j} = ox_base + {j}; let vg{j} = ox{j} >= 0 && ox{j} < i32(ow); let g{j} = ld_g(row, ox{j}, i32(ow));"
-                    );
-                }
-                emit_vx_fmas(&mut s, "      ", ky, kw, ("g", "vg"), true);
-                s.push_str("    } }\n");
-            }
-            s.push_str("  }\n");
-            emit_store4(&mut s, "GX", vec4_out, "i", ("(nc * h + iy) * w + ix0", "ix0", "w"), |k| {
-                format!("acc{k}")
-            });
-            s.push_str("}\n");
-            return s;
         }
         return format!(
             "{}  let ix = i % w; let t = i / w; let iy = t % h; let nc = t / h; let ci = nc % cin; let n = nc / cin; var acc = 0.0;\n\
@@ -325,7 +197,7 @@ fn gen_depthwise_grad(spec: &Spec) -> String {
         );
     }
 
-    let (vec4, sg, taps) = (spec.get_bool("VEC4"), spec.is_subgroups(), kh * kw);
+    let (rows, sg, taps) = (spec.get_u32("ROWS", 0) > 0, spec.is_subgroups(), kh * kw);
     let red_decl = if sg {
         format!("var<workgroup> red: array<f32, {}>;", taps.max(1) * 8)
     } else {
@@ -336,64 +208,45 @@ fn gen_depthwise_grad(spec: &Spec) -> String {
     } else {
         ""
     };
+    let elem = if rows && spec.get_bool("VEC4") { "vec4<T>" } else { "T" };
     let mut s = format!(
-        "{}{red_decl}\n{}\
+        "{}{red_decl}\n\
          @compute @workgroup_size(256)\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{\n\
          \x20 let g = wid.y * nwg.x + wid.x; let cout = pu(0u); let chunks = pu(1u); let co = g / chunks; let sidx = g % chunks; let valid = co < cout;\n\
-         \x20 let ps = pu(2u); let np = pu(3u); let ohow = pu(4u); let ow = pu(5u); let h = pu(6u); let w = pu(7u);\n",
-        emit_binds(&[("G", if vec4 { "vec4<T>" } else { "T" }), ("X", "T")], &[("OUT", "f32")]),
-        if vec4 { ld_clamped("ld_x", "X") } else { String::new() }
+         \x20 let ps = pu(2u); let np = pu(3u); let per_image = pu(4u); let per_row = pu(5u); let h = pu(6u); let w = pu(7u);\n",
+        emit_binds(&[("G", elem), ("X", elem)], &[("OUT", "f32")]),
     );
     for t in 0..taps {
         let _ = writeln!(s, "  var acc{t} = 0.0;");
     }
-    let (dh, dw) = (i64::from(spec.get_u32("DH", 1)), i64::from(spec.get_u32("DW", 1)));
-    let _ = writeln!(
-        s,
-        "  let p0 = sidx * ps;\n  if (valid && p0 < np) {{\n\
+    s.push_str(
+        "  let p0 = sidx * ps;\n  if (valid && p0 < np) {\n\
          \x20   let rem = min(ps, np - p0); let n_iter = rem / 256u + select(0u, 1u, (rem % 256u) != 0u); let cin = cout / MULT; let ci = co / MULT;\n\
-         \x20   for (var it = 0u; it < n_iter; it += 1u) {{\n      let off = it * 256u + lid;\n      if (off < rem) {{\n\
-         \x20       let p = p0 + off; let n = p / ohow; let r = p % ohow; let base = (n * cin + ci) * h * w;\n\
-         \x20       let gv = {}(G[(n * cout + co) * ohow + r]); let iy0 = i32((r / ow) * SH) - PH; let ix0 = i32((r % ow) * {}) - PW;",
-        if vec4 { "vec4<f32>" } else { "f32" },
-        if vec4 { "4u" } else { "SW" }
+         \x20   for (var it = 0u; it < n_iter; it += 1u) {\n      let off = it * 256u + lid;\n      if (off < rem) {\n\
+         \x20       let p = p0 + off; let n = p / per_image; let r = p % per_image; let py = r / per_row; let px = r % per_row;\n",
     );
-    for ky in 0..kh {
-        let _ = writeln!(
-            s,
-            "        {{ let iy = iy0 + {}; if (iy >= 0 && iy < i32(h)) {{ let row = base + u32(iy) * w;",
-            ky as i64 * dh
+    if rows {
+        dw_rows::push_weight_grad_block(&mut s, spec, "        ");
+    } else {
+        s.push_str(
+            "        let base = (n * cin + ci) * h * w; let gv = f32(G[(n * cout + co) * per_image + r]);\n\
+             \x20       let iy0 = i32(py * SH) - PH; let ix0 = i32(px * SW) - PW;\n",
         );
-        if vec4 {
-            for j in 0..3 + kw {
+        for ky in 0..kh {
+            let _ = writeln!(
+                s,
+                "        {{ let iy = iy0 + i32({ky}u * DH); if (iy >= 0 && iy < i32(h)) {{ let row = base + u32(iy) * w;"
+            );
+            for kx in 0..kw {
+                let t = ky * kw + kx;
                 let _ = writeln!(
                     s,
-                    "          let ix{j} = ix0 + {j}; let vx{j} = ix{j} >= 0 && ix{j} < i32(w); let x{j} = ld_x(row, ix{j}, i32(w));"
+                    "          {{ let ix = ix0 + i32({kx}u * DW); if (ix >= 0 && ix < i32(w)) {{ acc{t} = fma(gv, f32(X[row + u32(ix)]), acc{t}); }} }}"
                 );
             }
-            for kx in 0..kw {
-                for (c, comp) in ["x", "y", "z", "w"].iter().enumerate() {
-                    let _ = writeln!(
-                        s,
-                        "          acc{0} = select(acc{0}, fma(gv.{comp}, x{1}, acc{0}), vx{1});",
-                        ky * kw + kx,
-                        kx + c as u32
-                    );
-                }
-            }
-        } else {
-            for kx in 0..kw {
-                let _ = writeln!(
-                    s,
-                    "          {{ let ix = ix0 + {}; if (ix >= 0 && ix < i32(w)) {{ acc{} = fma(gv, f32(X[row + u32(ix)]), acc{}); }} }}",
-                    kx as i64 * dw,
-                    ky * kw + kx,
-                    ky * kw + kx
-                );
-            }
+            s.push_str("        } }\n");
         }
-        s.push_str("        } }\n");
     }
     s.push_str("      }\n    }\n  }\n");
     if sg {
@@ -438,19 +291,14 @@ fn stride_dil(spec: &Spec, def_s: u32) -> [u32; 4] {
     [spec.get_u32("SH", def_s), spec.get_u32("SW", def_s), spec.get_u32("DH", 1), spec.get_u32("DW", 1)]
 }
 
-fn tiled_k_fits(spec: &Spec) -> bool {
-    let ok = |k| (DW_TILED_MIN_K..=DW_TILED_MAX_K).contains(&k);
-    ok(spec.get_u32("KH", 1)) && ok(spec.get_u32("KW", 1)) && stride_dil(spec, 1) == [1; 4]
-}
-
 pub(super) fn forward_fits(spec: &Spec) -> bool {
     let g = |n: &str| u64::from(spec.get_u32(n, 1));
     let (kh, kw, sh, sw, dh, dw) = (g("KH"), g("KW"), g("SH"), g("SW"), g("DH"), g("DW"));
     if [kh, kw, sh, sw, dh, dw].contains(&0) {
         return false;
     }
-    if spec.get_bool("TILED") {
-        return tiled_k_fits(spec);
+    if spec.get_u32("ROWS", 0) > 0 {
+        return dw_rows::fits(spec);
     }
     let span = (u64::from(DW_VX) - 1) * sw + (kw - 1) * dw + 1;
     kh * kw <= MAX_LISTED_TAPS && kh * (span + u64::from(DW_VX) * kw) <= MAX_LISTED_LINES
@@ -460,9 +308,9 @@ pub(super) fn grad_fits(spec: &Spec, max_taps: usize) -> bool {
     let taps = u64::from(spec.get_u32("KH", 1)) * u64::from(spec.get_u32("KW", 1));
     let in_range = (1..=max_taps as u64).contains(&taps);
     match spec.get_u32("MODE", 0) {
-        0 if spec.get_bool("TILED") => tiled_k_fits(spec),
+        0 | 1 if spec.get_u32("ROWS", 0) > 0 => dw_rows::fits(spec),
         0 if spec.get_bool("S2") => in_range && stride_dil(spec, 2) == [2, 2, 1, 1],
-        0 => !spec.get_bool("VX4") || in_range,
+        0 => true,
         1 => in_range,
         _ => false,
     }
@@ -480,7 +328,8 @@ mod tests {
 
     #[test]
     fn depthwise_dw_portable_emits_no_subgroup_tokens() {
-        let spec = Spec::new().u32("KH", 3).u32("KW", 3).u32("MODE", 1).bool("VEC4", true);
-        crate::pipeline::portable_wgsl(&DEPTHWISE_GRAD, spec);
+        let spec = Spec::new().u32("KH", 3).u32("KW", 3).u32("MODE", 1);
+        crate::pipeline::portable_wgsl(&DEPTHWISE_GRAD, spec.clone());
+        crate::pipeline::portable_wgsl(&DEPTHWISE_GRAD, spec.u32("ROWS", 4).bool("VEC4", true));
     }
 }

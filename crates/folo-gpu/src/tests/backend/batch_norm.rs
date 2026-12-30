@@ -5,6 +5,7 @@ use folo_core::backend::{Backend, UnaryOp, View};
 use folo_core::{DType, Layout, Shape, Tensor, no_grad};
 
 use super::fixtures::{FreshCtx, assert_registered, dev, f16_round, force_no_subgroups, randn};
+use crate::kernels::norm::TEST_BAND_BYTES;
 use crate::tests::amp::{assert_bn_close, cpu_bn_f64, run_bn, tols};
 use crate::tests::on_dev;
 
@@ -201,4 +202,110 @@ fn batch_norm_tiers_strided_and_finite_diff() {
         );
     }
     assert_registered(&crate::GpuContext::shared().unwrap());
+}
+
+/// Bands channels until dropped as if the cache held `bytes`.
+struct SmallCache(Option<usize>);
+impl SmallCache {
+    fn new(bytes: usize) -> Self {
+        Self(TEST_BAND_BYTES.replace(Some(bytes)))
+    }
+}
+impl Drop for SmallCache {
+    fn drop(&mut self) {
+        TEST_BAND_BYTES.set(self.0);
+    }
+}
+
+#[test]
+fn batch_norm_bands_match_the_reference() {
+    let (dev, _ng, eps) = (dev!(), no_grad(), 1e-3f64);
+    // Dispatches are counted on a context of its own: other tests record traces of the shared one.
+    let f = FreshCtx::new(dev);
+    let dtypes: &[DType] =
+        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    // `(shape, channels before and after the slice, activation, channels per forward / backward band in f32)`.
+    // The forward of the 64-channel case stays on the streaming tier; the last band of most cases is short.
+    let cases = [
+        ([4usize, 20, 40, 40], 0usize, Some(UnaryOp::Silu), 3usize),
+        ([8, 64, 40, 40], 8, Some(UnaryOp::Silu), 24),
+        ([4, 16, 25, 29], 4, Some(UnaryOp::Relu), 5),
+        ([2, 5, 16, 200], 0, None, 1),
+        ([3, 7, 37, 41], 2, Some(UnaryOp::Silu), 4),
+    ];
+    for (idx, &(shape @ [n, c, h, w], pad, act, per_band)) in cases.iter().enumerate() {
+        let s0 = 1300 + idx as u64 * 4;
+        let wide = |s| randn(&[n, c + 2 * pad, h, w], s);
+        let (x, g) = (wide(s0).mul_scalar(1.5).unwrap().add_scalar(0.7).unwrap(), wide(s0 + 1));
+        let (wt, bias) = (randn(&[c], s0 + 2).add_scalar(1.0).unwrap(), randn(&[c], s0 + 3));
+        let slice = |t: &Tensor| t.narrow(1, pad, c).unwrap();
+        for (&dt, portable) in dtypes.iter().flat_map(|d| [(d, false), (d, true)]) {
+            let label = format!("bn bands {shape:?} pad {pad} {dt:?} portable={portable}");
+            let round = |t: &Tensor| if dt == DType::F16 { f16_round(t) } else { t.clone() };
+            let init = (0.25f32, 0.75f32, 0.1f64);
+            let host = |t: &Tensor| round(&slice(t).contiguous().unwrap());
+            let want =
+                cpu_bn_f64(shape, &[host(&x), host(&g), wt.clone(), bias.clone()], eps, act, Some(init));
+            let gpu = |t: &Tensor| slice(&on_dev(t.clone(), dev).to_dtype(dt).unwrap());
+            let ins = [gpu(&x), gpu(&g), on_dev(wt.clone(), dev), on_dev(bias.clone(), dev)];
+            let run =
+                (on_dev(Tensor::full([c], init.0), dev), on_dev(Tensor::full([c], init.1), dev), init.2);
+            let _portable = force_no_subgroups(portable);
+            let _bands = SmallCache::new(per_band * n * h * w * 2 * dt.size_in_bytes());
+            let got = run_bn(&ins, dt, eps, act, Some(run));
+            let ((), ops) = f.groups(|| {
+                let (parent, hw) = (f.backend.full(dev, dt, n * (c + 2 * pad) * h * w, 1.0).unwrap(), h * w);
+                let strides = vec![(c + 2 * pad) * hw, hw, w, 1];
+                let slice = Layout::new(Shape::new(&shape), strides.into(), pad * hw);
+                let ((_, lc, one), x) = (f.full(&[c], DType::F32, 1.0), View::new(&parent, &slice));
+                let one = View::new(&one, &lc);
+                let (_, mean, inv) = f.backend.batch_norm_act(x, one, one, eps as f32, act, None).unwrap();
+                let (mean, inv) = (View::new(&mean, &lc), View::new(&inv, &lc));
+                f.backend.batch_norm_act_backward(x, x, one, one, mean, inv, act).unwrap();
+            });
+            let count = |name: &str| ops.iter().filter(|o| o.0 == name).count();
+            let bands = c.div_ceil(per_band);
+            // The backward holds three operands where the forward holds two.
+            let back = c.div_ceil((per_band * 2 / 3).max(1));
+            let fwd = if c >= 64 { (0, 0) } else { (bands + 1, 1) };
+            assert_eq!((count("bn_band_fwd"), count("bn_band_stats")), fwd, "{label}: {ops:?}");
+            assert_eq!((count("bn_band_bwd"), count("bn_band_sums")), (back + 1, 1), "{label}: {ops:?}");
+            let ts = if dt == DType::F16 {
+                tols((5e-4, 5e-4), (4e-3, 4e-3), (5e-3, 2e-3), (5e-4, 5e-4))
+            } else {
+                tols((2e-4, 2e-4), (3e-4, 3e-4), (3e-3, 1e-3), (2e-4, 2e-4))
+            };
+            assert_bn_close(&got, &want, dt, DType::F32, &ts, &label);
+        }
+    }
+
+    // The statistics survive a mean seven orders above the deviation, the largest f16 and a huge constant.
+    let (c, hw) = (3usize, 16_384usize);
+    let _bands = SmallCache::new(1);
+    let stats = |x: Tensor| {
+        let (w, b) = (on_dev(Tensor::ones([c]), dev), on_dev(Tensor::zeros([c]), dev));
+        let o = x.batch_norm_act_train(&w, &b, eps, None, None).unwrap().unwrap();
+        let v = |t: &Tensor| t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        (v(&o.mean), v(&o.invstd), v(&o.y))
+    };
+    for portable in [false, true] {
+        let _portable = force_no_subgroups(portable);
+        let far: Vec<f32> =
+            (0..c * hw).map(|i| if i % hw < hw / 2 { 10_000_000.0 } else { 10_000_002.0 }).collect();
+        let (mean, inv, y) = stats(on_dev(Tensor::from_vec(far, [1, c, 1, hw]).unwrap(), dev));
+        let want = (1.0f32 + 1e-3).sqrt().recip();
+        for ch in 0..c {
+            assert!((mean[ch] - 10_000_001.0).abs() <= 1.0, "mean {}", mean[ch]);
+            assert!((inv[ch] - want).abs() < 1e-4, "invstd {}", inv[ch]);
+            assert!((y[ch * hw + hw - 1] - y[ch * hw] - 2.0 * want).abs() < 1e-3);
+        }
+        for (&dt, big) in dtypes.iter().zip([1e37f32, 65504.0]) {
+            let x = on_dev(Tensor::full([1, c, 1, hw], big), dev).to_dtype(dt).unwrap();
+            let (mean, inv, y) = stats(x);
+            assert!(mean.iter().all(|&m| (m - big).abs() <= 1e-5 * big), "{dt:?} mean {mean:?}");
+            assert!(inv.iter().all(|v| v.is_finite()) && y.iter().all(|v| v.is_finite()), "{dt:?} {inv:?}");
+        }
+    }
+    f.assert_registered();
+    assert_registered(&crate::context_for(dev).unwrap());
 }

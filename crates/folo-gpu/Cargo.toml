@@ -79,6 +79,10 @@ name = "norm_softmax"
 harness = false
 
 [[bench]]
+name = "bn_dw_pool_train"
+harness = false
+
+[[bench]]
 name = "vision"
 harness = false
 

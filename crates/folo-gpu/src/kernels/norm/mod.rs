@@ -8,13 +8,17 @@
 //! - **Single-dispatch streaming two-pass** (`fused.rs`, `REGS = 0`, `WG = 512` when supported else `256`, up to
 //!   6,400 units with `C >= 32` and 25,600 units = 102,400 elements/channel with `C >= 64`; backward requires
 //!   `max_storage_buffers >= 9`).
+//! - **Banded** (`banded.rs`, `bn_band_*`): operands larger than the last-level cache, a few channels at a time so
+//!   the second read of a band still hits the cache. Forward: instead of split-K above 96 MB of `x + y`. Backward:
+//!   instead of the streaming and split-K tiers above 80 MB of `x + g + dx`.
 //! - **Three-dispatch split-K** (larger planes or narrower `C`):
 //!   - Forward: `bn_stats` -> `bn_finalize` -> `bn_apply` (division-free 2-units/thread 3D grid when supported).
 //!   - Backward: `bn_bwd_reduce` -> `bn_bwd_finalize` -> `bn_bwd_dx`.
 //!
-//! All three tiers support zero-copy channel-slice views (`STRIDED` specialization via [`BnView`]). Reductions
+//! All tiers support zero-copy channel-slice views (`STRIDED` specialization via [`BnView`]). Reductions
 //! use 32-wide subgroup operations when supported on native hardware, or a portable shared-memory tree fallback.
 
+mod banded;
 mod fused;
 
 use super::{
@@ -25,6 +29,9 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
+#[cfg(test)]
+pub(crate) use banded::TEST_BAND_BYTES;
+use banded::{BWD_WHOLE_BYTES, Bands, FWD_WHOLE_BYTES};
 pub(crate) use fused::fused_fits;
 use fused::{
     FUSED_BWD, FUSED_BWD_BUFFERS, FUSED_FWD, FUSED_MAX_UNITS, FUSED_STREAM_MAX_UNITS, FUSED_STREAM_MED_UNITS,
@@ -458,6 +465,21 @@ pub fn batch_norm_forward_strided(
         return ctx.dispatch(&k, &[x.buf, w, b, y, mean, invstd, rm, rv], &p, [d.c as u32, 1, 1]);
     }
 
+    if let Some(bands) = Bands::plan(d, m_u, 2, FWD_WHOLE_BYTES) {
+        let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, bands.parts(), 3])?))?;
+        let spec = spec_opt_flags(
+            Spec::new().u32("ACT", d.act.code()).bool("VEC4", vec).f16(half).subgroups(sg),
+            &[("STRIDED", strided)],
+        );
+        let k = ctx.kernel(&banded::FWD, spec)?;
+        let p = push_uz(Params::new(), &[d.c, hw_u, m_u, x_off_u, x_ns_u, 256 / hw_u, 256 % hw_u])?.f(eps);
+        bands.run(d.c, p, &[], |p, grid| ctx.dispatch(&k, &[x.buf, w, b, part.raw(), y], p, grid))?;
+        let k =
+            ctx.kernel(&banded::FWD_STATS, Spec::new().bool("RUNNING", running.is_some()).subgroups(sg))?;
+        let p = push_f(Params::new().uz(bands.parts())?, &[eps, 1.0 - mom, mom, mom * unbias as f32]);
+        return ctx.dispatch(&k, &[part.raw(), mean, invstd, rm, rv], &p, [d.c as u32, 1, 1]);
+    }
+
     let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 3])?))?;
     let coef = ctx.alloc(DType::F32.bytes(4 * d.c))?;
     let k = ctx.kernel(
@@ -547,7 +569,32 @@ pub fn batch_norm_backward_strided(
     let (act, half, sg, inv_m) =
         (d.act.code(), d.dtype == DType::F16, use_subgroups(ctx), (1.0 / m as f64) as f32);
 
-    if let Some((wg, regs)) = pick_fused(ctx, m_u, d.c, chunks, true) {
+    let fused = pick_fused(ctx, m_u, d.c, chunks, true);
+    // The register-cached tier reads its operands once, so only the others gain from bands.
+    if fused.is_none_or(|(_, regs)| regs == 0)
+        && let Some(bands) = Bands::plan(d, m_u, 3, BWD_WHOLE_BYTES)
+    {
+        let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, bands.parts(), 2])?))?;
+        let spec = spec_opt_flags(
+            Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half).subgroups(sg),
+            &[("STRIDED", strided)],
+        );
+        let k = ctx.kernel(&banded::BWD, spec)?;
+        let p =
+            push_uz(Params::new(), &[d.c, hw_u, m_u, views[0], views[1], 256 / hw_u, 256 % hw_u])?.f(inv_m);
+        bands.run(d.c, p, &views[2..], |p, grid| {
+            ctx.dispatch(&k, &[x.buf, g.buf, mean, invstd, w, b, part.raw(), dx], p, grid)
+        })?;
+        let k = ctx.kernel(&banded::BWD_SUMS, Spec::new().subgroups(sg))?;
+        return ctx.dispatch(
+            &k,
+            &[part.raw(), dw, db],
+            &Params::new().uz(bands.parts())?,
+            [d.c as u32, 1, 1],
+        );
+    }
+
+    if let Some((wg, regs)) = fused {
         let k = ctx.kernel(&FUSED_BWD, bn_fused_spec(act, vec, None, regs, wg, half, sg, strided))?;
         let wgz = wg as usize;
         let p = push_strided(
@@ -587,5 +634,17 @@ pub fn batch_norm_backward_strided(
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&STATS, &FINALIZE, &APPLY, &FUSED_FWD, &BWD_REDUCE, &BWD_FINALIZE, &BWD_DX, &FUSED_BWD];
+pub(crate) static DEFS: &[&KernelDef] = &[
+    &STATS,
+    &FINALIZE,
+    &APPLY,
+    &FUSED_FWD,
+    &BWD_REDUCE,
+    &BWD_FINALIZE,
+    &BWD_DX,
+    &FUSED_BWD,
+    &banded::FWD,
+    &banded::BWD,
+    &banded::FWD_STATS,
+    &banded::BWD_SUMS,
+];

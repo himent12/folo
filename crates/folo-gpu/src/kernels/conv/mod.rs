@@ -2,6 +2,7 @@
 //! weight gradients.
 
 mod depthwise;
+mod dw_rows;
 mod forward;
 mod halo;
 mod halo_up2x;

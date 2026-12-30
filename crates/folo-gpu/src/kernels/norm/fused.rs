@@ -316,7 +316,14 @@ fn gen_fused_fwd(spec: &Spec) -> String {
 }
 
 /// Emits streaming Pass 1 (`pass2 == false`) or Pass 2 (`pass2 == true`) for `bn_fused_bwd`.
-fn push_bwd_stream_pass(s: &mut String, wg: u32, vec4: bool, strided: bool, pass2: bool) {
+pub(super) fn push_bwd_stream_pass(
+    s: &mut String,
+    wg: u32,
+    end: &str,
+    vec4: bool,
+    strided: bool,
+    pass2: bool,
+) {
     let (g_ref, dx_ref) = if strided { ("g_idx", "dx_idx") } else { ("x_idx", "x_idx") };
     let (steps, gaps) = match (strided, pass2) {
         (true, true) => (
@@ -347,13 +354,13 @@ fn push_bwd_stream_pass(s: &mut String, wg: u32, vec4: bool, strided: bool, pass
         };
         let _ = write!(
             s,
-            "  loop {{\n    if (e + {wg}u >= m_u) {{ break; }}\n\
+            "  loop {{\n    if (e + {wg}u >= {end}) {{ break; }}\n\
              \x20   let xi0 = x_idx;{} {adv}\n    let xi1 = x_idx;{} {adv}\n\
              \x20   let xv0 = V4(X[xi0]); let gv0 = V4(G[{g0}]); let xv1 = V4(X[xi1]); let gv1 = V4(G[{g1}]);\n\
              \x20   let xh0 = (xv0 - vec4<f32>(m)) * inv; var dz0 = gv0; if (ACT != 0u) {{ dz0 *= bn_act_grad(xh0 * wc + vec4<f32>(bc)); }}\n\
              \x20   let xh1 = (xv1 - vec4<f32>(m)) * inv; var dz1 = gv1; if (ACT != 0u) {{ dz1 *= bn_act_grad(xh1 * wc + vec4<f32>(bc)); }}\n\
              \x20   {pair_op}\n  }}\n\
-             \x20 if (e < m_u) {{\n\
+             \x20 if (e < {end}) {{\n\
              \x20   let xh = (V4(X[x_idx]) - vec4<f32>(m)) * inv; var dz = V4(G[{g_ref}]); if (ACT != 0u) {{ dz *= bn_act_grad(xh * wc + vec4<f32>(bc)); }}\n\
              \x20   {tail_op}\n  }}\n",
             save(0),
@@ -367,7 +374,7 @@ fn push_bwd_stream_pass(s: &mut String, wg: u32, vec4: bool, strided: bool, pass
         };
         let _ = write!(
             s,
-            "  loop {{\n    if (e >= m_u) {{ break; }}\n\
+            "  loop {{\n    if (e >= {end}) {{ break; }}\n\
              \x20   let xh = (V4(X[x_idx]).x - m) * inv; var dz = V4(G[{g_ref}]).x;\n\
              \x20   if (ACT != 0u) {{ dz *= bn_act_grad_f32(xh * wc + bc); }}\n\
              \x20   {step_op}\n    {adv}\n  }}\n"
@@ -413,7 +420,7 @@ fn gen_fused_bwd(spec: &Spec) -> String {
     }
     let g_ref = if strided { "g_idx" } else { "x_idx" };
     if streaming {
-        push_bwd_stream_pass(&mut s, wg, vec4, strided, false);
+        push_bwd_stream_pass(&mut s, wg, "m_u", vec4, strided, false);
     } else {
         for r in 0..regs {
             let _ = writeln!(s, "  var xh{r}: {reg_ty}; var dz{r}: {reg_ty};");
@@ -468,7 +475,7 @@ fn gen_fused_bwd(spec: &Spec) -> String {
         } else {
             s.push_str("  x_idx = n0 * dx_ns + ch_off + wi;\n");
         }
-        push_bwd_stream_pass(&mut s, wg, vec4, strided, true);
+        push_bwd_stream_pass(&mut s, wg, "m_u", vec4, strided, true);
     } else {
         s.push_str("  var dx_idx = n0 * dx_ns + ch_off + wi;\n");
         for r in 0..regs {
