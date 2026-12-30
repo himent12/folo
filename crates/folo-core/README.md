@@ -41,13 +41,13 @@ API.
 | `tests/reference.rs` | Forward results against naive reference implementations, at sizes that take the parallel paths. |
 | `tests/determinism.rs` | Bitwise identical results from run to run and for every rayon thread count. |
 | `tests/autograd.rs` | Autograd semantics (leaves, repeated backward, `no_grad`, version checks) and the backend registry contract. |
-| `tests/autograd_memory/` | `main.rs` (storage-free `GraphEdge` retention, dead-capture stripping, bit-exact `backward_consuming` parity, peak live-byte reduction) and `soundness.rs` (`ModifiedInPlace`, live leaf toggles and dtype/device checks, panic recovery, dead-branch and partial-consumption safety). |
+| `tests/autograd_memory/` | `main.rs` (storage-free `GraphEdge` retention, dead-capture stripping, bit-exact `backward_consuming` parity, peak live-byte reduction) and `soundness.rs` (`ModifiedInPlace`, live leaf toggles and dtype/device checks, panic recovery, dead-branch and partial-consumption safety, checkpoint replays that free their activations and keep captured graphs). |
 | `tests/custom_op.rs` | `Tensor::custom_op` used the way a downstream crate would. |
 | `tests/derived.rs` | `Tensor::derived_f32`: per-key, per-layout cached values invalidated on writes. |
 | `tests/avx512_ops.rs` | 16-wide AVX-512F activations, binary ops, and conditioned GroupNorm+FiLM+GELU: odd lengths, extremes, thread determinism, and bit-exact parity against `FOLO_NO_AVX512=1`. |
 | `tests/q8_fast/` | CPU int8 kernel tests: fast SiLU, direct `u8` stem, per-channel C4 grids, and decoupled multi-part convs. |
 | `tests/in_pool.rs` | `cpu::in_pool`: grad mode and autocast travel with the closure. |
-| `benches/` | `common/mod.rs` (shared timing and parity helpers), `attention.rs`, `avx512_ops.rs`, `conditioned.rs`, `up2x.rs`, `p2_projection.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs`, `rope.rs` (plain `harness = false` binaries). |
+| `benches/` | `common/mod.rs` (shared timing and parity helpers), `common/null_backend.rs` (a device that computes nothing, with allocation and live-byte counters), `autograd_tape.rs` (host cost of recording and walking graphs), `attention.rs`, `avx512_ops.rs`, `conditioned.rs`, `up2x.rs`, `p2_projection.rs`, `gemm.rs`, `conv.rs`, `conv_infer.rs`, `q8_infer.rs` (int8 against `f32` per folo-n conv), `conv_wgrad.rs`, `index.rs`, `elementwise.rs`, `pool.rs`, `norm_softmax_q8.rs`, `rope.rs` (plain `harness = false` binaries). |
 
 The split to keep in mind: an op's public surface, argument checks and autograd recording are in `src/ops/`; the
 computation is a `Backend` method, declared in `src/backend/mod.rs` and implemented for the CPU in `src/cpu/mod.rs`,
@@ -80,9 +80,10 @@ method. `src/autograd.rs` only walks the graph.
 
 ```text
 cargo test -p folo-core                       # unit tests in src/, tests/*.rs and the doctests; no GPU needed
-cargo bench -p folo-core --bench gemm         # also: attention, avx512_ops, conditioned, conv, conv_infer, conv_wgrad, elementwise, index, norm_softmax_q8, pool, q8_infer, rope, up2x
+cargo bench -p folo-core --bench gemm         # also: attention, autograd_tape, avx512_ops, conditioned, conv, conv_infer, conv_wgrad, elementwise, index, norm_softmax_q8, pool, q8_infer, rope, up2x
 cargo bench -p folo-core --bench conv_infer -- small  # six 3×3 stride-two convolutions at 640 px
 cargo bench -p folo-core --bench conv_infer -- pw-n   # 1×1 SiLU layers and output heads, also pw-s and pw-v2
+cargo bench -p folo-core --bench autograd_tape -- vit # only the cases whose name contains `vit`
 ```
 
 Nothing in this crate is `#[ignore]`d. The GPU backend is checked against this crate's CPU backend in folo-gpu's own

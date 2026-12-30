@@ -548,7 +548,7 @@ fn main() {
             let y = if fused {
                 try_bias_act(&x, Some(&bi), BiasAct::Gelu, DType::F16).unwrap().unwrap()
             } else {
-                // Mirror production `Linear::forward` AMP bias-add (`to_f16_cached` + `reduce_sum_as([0], F32)`) + `gelu`.
+                // The kernels of `Linear`'s AMP bias addition (`to_f16_cached`, `reduce_sum_as([0], F32)`) and `gelu`.
                 let rows = b * TOTAL_N;
                 let y2 = x.reshape([rows, MLP_DIM]).unwrap();
                 let out = with_no_grad(|| {

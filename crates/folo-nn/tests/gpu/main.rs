@@ -222,6 +222,7 @@ fn fused_batch_norm_and_conv_bn_act_parity() {
         let y = bn.forward_act(&x, act).unwrap();
         if act != Activation::Hardswish {
             assert_eq!(y.grad_fn_name(), Some("batch_norm2d_act"), "case {i}");
+            assert_eq!(y.storage_ref_count(), 1, "case {i}: the graph must not pin the output");
         }
         let want = act.forward(&composite_bn(&x, &g, &b, eps)).unwrap();
         close(&y, &want, 2e-5, 2e-5, &format!("bn {i}"));
@@ -684,4 +685,173 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
         gpu.clip_grad_norm(10.0).unwrap();
         close(gpu.grad(&dp).unwrap(), cpu.grad(&p).unwrap(), 1e-5, 1e-5, "huge clip");
     }
+}
+
+#[test]
+fn fused_batch_norm_checks_what_its_backward_reads() {
+    let dev = gpu!();
+    let rng = &mut Rng::seed(734);
+    for act in [Activation::Identity, Activation::Silu, Activation::Relu] {
+        let x = to_gpu_leaf(&Tensor::randn([2, 4, 5, 5], 0.3, 1.5, rng), dev);
+        let mut bn = BatchNorm2d::new(4);
+        randomize_bn(&bn, 4, rng);
+        bn.to_device(dev).unwrap();
+        let seed = to_dev(&Tensor::randn([2, 4, 5, 5], 0.0, 1.0, rng), dev);
+        let zero = |t: &Tensor| folo_core::with_no_grad(|| t.fill_assign(0.0)).unwrap();
+
+        let y = bn.forward_act(&x, act).unwrap();
+        assert_eq!(y.grad_fn_name(), Some("batch_norm2d_act"), "{act:?}");
+        let want = y.backward_with(&seed).unwrap();
+        zero(&y);
+        let got = y.backward_with(&seed).unwrap();
+        for t in [&x, &bn.weight, &bn.bias] {
+            assert_bits_eq(got.get(t).unwrap(), want.get(t).unwrap(), &format!("{act:?}: output written"));
+        }
+        // Unlike the CPU kernel, this one reads the scale and shift again.
+        for (name, t) in [("weight", &bn.weight), ("bias", &bn.bias), ("input", &x)] {
+            let y = bn.forward_act(&x, act).unwrap();
+            zero(t);
+            let err = y.backward_with(&seed).unwrap_err();
+            assert!(
+                matches!(err, CoreError::ModifiedInPlace { op: "batch_norm2d_act", .. }),
+                "{act:?} {name}: {err}"
+            );
+        }
+    }
+}
+
+/// `Linear` under autocast as the graph of separate ops its one node replaces.
+fn amp_linear_composite(l: &Linear, x: &Tensor) -> folo_core::Result<Tensor> {
+    let (o, i) = l.weight.dims2()?;
+    let mut dims = x.dims().to_vec();
+    *dims.last_mut().unwrap() = o;
+    let mut y = x.reshape([x.numel() / i, i])?.matmul(&l.weight.t()?)?;
+    match &l.bias {
+        Some(b) if b.dtype() == DType::F16 => y = y.add(b)?,
+        Some(b) => {
+            let out = folo_core::with_no_grad(|| y.add(&b.to_dtype(DType::F16)?))?;
+            let (gy, gb) = (y.requires_grad(), b.requires_grad());
+            y = Tensor::custom_op("bias", &[&y, b], out, move |g| {
+                let sum = gb.then(|| g.reduce_sum_as([0], false, DType::F32)).transpose()?;
+                Ok(vec![gy.then(|| g.clone()), sum])
+            })?;
+        }
+        None => {}
+    }
+    y.reshape(dims)
+}
+
+#[test]
+fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
+    let dev = gpu!();
+    if !folo_core::backend::computes_f16(dev) {
+        return;
+    }
+    let mut rng = Rng::seed(739);
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Params {
+        Leaves,
+        Computed,
+        NativeF16,
+    }
+    for params in [Params::Leaves, Params::Computed, Params::NativeF16] {
+        // Which of input, weight and bias are frozen.
+        for frozen in 0..7 {
+            let dtype = if params == Params::NativeF16 { DType::F16 } else { DType::F32 };
+            let [x, w, b] = [(0, vec![2, 5, 16]), (1, vec![12, 16]), (2, vec![12])].map(|(bit, dims)| {
+                let t = to_dev(&Tensor::randn(dims, 0.0, 1.0, &mut rng), dev);
+                let t = if bit == 0 { t } else { t.to_dtype(dtype).unwrap() };
+                t.set_requires_grad(frozen >> bit & 1 == 0);
+                t
+            });
+            let run = |f: &dyn Fn(&Linear, &Tensor) -> Tensor| {
+                let _amp = folo_core::autocast();
+                let of = |t: &Tensor| match params {
+                    Params::Computed => t.mul_scalar(1.5).unwrap(),
+                    _ => t.clone(),
+                };
+                let l = Linear::from_tensors(of(&w), Some(of(&b))).unwrap();
+                // The layer runs twice, so every gradient of a parameter is a sum.
+                f(&l, &x).add(&f(&l, &x.silu().unwrap())).unwrap()
+            };
+            let what = format!("{params:?}, frozen {frozen:03b}");
+            let y = run(&|l, x| l.forward(x).unwrap());
+            let want_y = run(&|l, x| amp_linear_composite(l, x).unwrap());
+            assert_eq!(y.dtype(), DType::F16, "{what}");
+            assert_bits_eq(&y, &want_y, &what);
+            let seed =
+                to_dev(&Tensor::randn(y.dims(), 0.0, 1.0, &mut rng), dev).to_dtype(DType::F16).unwrap();
+            let (got, want) = (y.backward_with(&seed).unwrap(), want_y.backward_with(&seed).unwrap());
+            assert_eq!(got.len(), want.len(), "{what}");
+            for t in [&x, &w, &b] {
+                assert_eq!(got.get(t).is_some(), t.requires_grad(), "{what}: {:?}", t.dims());
+                if let Some(g) = got.get(t) {
+                    assert_eq!(g.dtype(), t.dtype(), "{what}: {:?}", t.dims());
+                    assert_bits_eq(g, want.get(t).unwrap(), &format!("{what}: {:?}", t.dims()));
+                }
+            }
+
+            // One call on its own takes an F32 seed for its F16 output, whatever dtype its parameters have.
+            let _amp = folo_core::autocast();
+            let y = Linear::from_tensors(w.clone(), Some(b.clone())).unwrap().forward(&x).unwrap();
+            let seed = to_dev(&Tensor::randn(y.dims(), 0.0, 1.0, &mut rng), dev);
+            let narrow = y.backward_with(&seed.to_dtype(DType::F16).unwrap()).unwrap();
+            let wide = y.backward_with(&seed).unwrap();
+            assert_eq!(wide.len(), narrow.len(), "{what}");
+            for t in [&x, &w, &b].into_iter().filter(|t| t.requires_grad()) {
+                let (g, n) = (wide.get(t).unwrap(), narrow.get(t).unwrap());
+                assert_eq!(g.dtype(), t.dtype(), "{what}: F32 seed");
+                close(g, n, 2e-2, 2e-2, &format!("{what}: F32 seed"));
+            }
+        }
+    }
+
+    // Without autocast the product is F32, and an operand that F16 cannot hold survives an F16 seed.
+    let x = to_gpu_leaf(&Tensor::ones([1, 1]), dev);
+    let l = Linear::from_tensors(to_gpu_leaf(&Tensor::full([1, 1], 65536.0), dev), None).unwrap();
+    let seed = to_dev(&Tensor::ones([1, 1]), dev).to_dtype(DType::F16).unwrap();
+    let grads = l.forward(&x).unwrap().backward_with(&seed).unwrap();
+    assert_eq!(
+        (f32s(grads.get(&x).unwrap()), f32s(grads.get(&l.weight).unwrap())),
+        (vec![65536.0], vec![1.0])
+    );
+    assert_all_kernels_registered();
+}
+
+#[test]
+fn autocast_linear_matches_the_composite_bit_for_bit() {
+    let dev = gpu!();
+    if !folo_core::backend::computes_f16(dev) {
+        return;
+    }
+    let mut rng = Rng::seed(735);
+    for (has_bias, dims) in [(true, vec![2, 9, 32]), (false, vec![2, 9, 32]), (true, vec![18, 32])] {
+        let mut l = Linear::new(32, 24, has_bias, &mut rng);
+        l.to_device(dev).unwrap();
+        for x_dtype in [DType::F32, DType::F16] {
+            let leaf = to_gpu_leaf(&Tensor::randn(dims.clone(), 0.0, 1.0, &mut rng), dev);
+            let run = |f: &dyn Fn(&Tensor) -> Tensor, seed_dtype: DType| {
+                let _amp = folo_core::autocast();
+                let y = f(&leaf.to_dtype(x_dtype).unwrap());
+                assert_eq!(y.dtype(), DType::F16);
+                let g = y.backward_with(&y.detach().to_dtype(seed_dtype).unwrap()).unwrap();
+                (y, g)
+            };
+            let what = format!("bias {has_bias} {dims:?} {x_dtype}");
+            let linear = |x: &Tensor| l.forward(x).unwrap();
+            let (y, got) = run(&linear, DType::F16);
+            let (want_y, want) = run(&|x| amp_linear_composite(&l, x).unwrap(), DType::F16);
+            assert_bits_eq(&y, &want_y, &what);
+            // The composite's last `reshape` turns down an F32 seed for its F16 output; the one node takes it.
+            let (_, seeded_f32) = run(&linear, DType::F32);
+            assert_eq!((got.len(), seeded_f32.len()), (want.len(), want.len()), "{what}");
+            for t in [Some(&leaf), Some(&l.weight), l.bias.as_ref()].into_iter().flatten() {
+                let (g, w, s) = (got.get(t).unwrap(), want.get(t).unwrap(), seeded_f32.get(t).unwrap());
+                assert_eq!((g.dtype(), s.dtype()), (w.dtype(), w.dtype()), "{what}");
+                assert_bits_eq(g, w, &what);
+                close(s, w, 2e-2, 2e-2, &what);
+            }
+        }
+    }
+    assert_all_kernels_registered();
 }

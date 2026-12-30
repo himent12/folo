@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
-use crate::autograd::{self, BackwardFn, Grads, GraphEdge, Node};
+use crate::autograd::{self, BackwardFn, Grads, GraphEdge, InputGrads, Node};
 use crate::backend::{self, Backend, View};
 use crate::rng::Rng;
 use crate::storage::StorageCell;
@@ -82,7 +82,7 @@ macro_rules! dims_n {
 
 macro_rules! track_wrappers {
     ($($(#[$m:meta])* $name:ident ($($extra:ident : $ety:ty),*) -> ($ii:expr, $sv:expr, $is:expr, $mk:ty, |$mb:ident, $o:pat_param| $call:expr);)*) => {
-        $($(#[$m])* #[inline] pub(crate) fn $name<F>(self, op: &'static str, inputs: &[&Tensor], $($extra: $ety,)* $mb: $mk) -> Tensor where F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static { self.track_mode(op, inputs, $ii, $sv, $is, |$o| $call) })*
+        $($(#[$m])* #[inline] pub(crate) fn $name<F>(self, op: &'static str, inputs: &[&Tensor], $($extra: $ety,)* $mb: $mk) -> Tensor where F: Fn(&Tensor) -> Result<InputGrads> + Send + Sync + 'static { self.track_mode(op, inputs, $ii, $sv, $is, |$o| $call) })*
     };
 }
 
@@ -368,7 +368,7 @@ impl Tensor {
         make_bw: impl FnOnce(Option<Tensor>) -> F,
     ) -> Tensor
     where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+        F: Fn(&Tensor) -> Result<InputGrads> + Send + Sync + 'static,
     {
         if !Self::needs_track(inputs) {
             return self;
@@ -389,7 +389,37 @@ impl Tensor {
             push_saved_unique(&mut cells, c.saved_cell());
             c
         });
-        self.track_only_saved(op, inputs, cells, make_bw(out_copy))
+        self.record(op, inputs, cells, Box::new(make_bw(out_copy)))
+    }
+
+    /// `self` cut from the graph, reusing the handle when nothing else holds it.
+    fn into_detached(mut self) -> Tensor {
+        let plain =
+            Arc::get_mut(&mut self.0).is_some_and(|t| t.node.is_none() && !*t.requires_grad.get_mut());
+        if plain { self } else { self.detach() }
+    }
+
+    /// Record a downstream op on `output`, version-checking `saved` and, if `with_output`, `output` itself.
+    fn record_custom<F>(
+        name: &'static str,
+        inputs: &[&Tensor],
+        saved: &[&Tensor],
+        with_output: bool,
+        output: Tensor,
+        backward: F,
+    ) -> Tensor
+    where
+        F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
+    {
+        let output = output.into_detached();
+        if !Self::needs_track(inputs) {
+            return output;
+        }
+        let mut cells = SmallVec::with_capacity(saved.len() + usize::from(with_output));
+        for t in saved.iter().copied().chain(with_output.then_some(&output)) {
+            push_saved_unique(&mut cells, t.saved_cell());
+        }
+        output.record(name, inputs, cells, Box::new(move |g| Ok(SmallVec::from_vec(backward(g)?))))
     }
 
     track_wrappers! {
@@ -422,9 +452,7 @@ impl Tensor {
     where
         F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        Ok(output
-            .detach()
-            .maybe_track_out(name, inputs, |_| move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
+        Ok(Self::record_custom(name, inputs, inputs, true, output, backward))
     }
 
     /// Like [`Tensor::custom_op`], for ops whose backward closure reads no saved input or output
@@ -453,9 +481,7 @@ impl Tensor {
     where
         F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        Ok(output
-            .detach()
-            .maybe_track_none(name, inputs, || move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))))
+        Ok(Self::record_custom(name, inputs, &[], false, output, backward))
     }
 
     /// Like [`Tensor::custom_op`], for ops whose backward closure reads ONLY the explicitly listed
@@ -491,9 +517,7 @@ impl Tensor {
     where
         F: Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + Send + Sync + 'static,
     {
-        Ok(output.detach().maybe_track_only_saved(name, inputs, saved, || {
-            move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?))
-        }))
+        Ok(Self::record_custom(name, inputs, saved, false, output, backward))
     }
 
     /// Attach a backward node that version-checks all `inputs` plus any additional `saved` cells.
@@ -505,7 +529,7 @@ impl Tensor {
         backward: F,
     ) -> Tensor
     where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+        F: Fn(&Tensor) -> Result<InputGrads> + Send + Sync + 'static,
     {
         if !Self::needs_track(inputs) {
             return self;
@@ -518,25 +542,36 @@ impl Tensor {
         for s in saved {
             push_saved_unique(&mut all_saved, s);
         }
-        self.track_only_saved(op, inputs, all_saved, backward)
+        self.record(op, inputs, all_saved, Box::new(backward))
     }
 
     /// Attach a backward node using storage-free [`GraphEdge`]s and version-checking ONLY `saved`.
     pub(crate) fn track_only_saved<F>(
-        mut self,
+        self,
         op: &'static str,
         inputs: &[&Tensor],
         saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
         backward: F,
     ) -> Tensor
     where
-        F: Fn(&Tensor) -> Result<SmallVec<[Option<Tensor>; 2]>> + Send + Sync + 'static,
+        F: Fn(&Tensor) -> Result<InputGrads> + Send + Sync + 'static,
     {
         if !Self::needs_track(inputs) {
             return self;
         }
+        self.record(op, inputs, saved, Box::new(backward))
+    }
+
+    /// Attach the node of an op the caller found to need one ([`Tensor::needs_track`]).
+    fn record(
+        mut self,
+        op: &'static str,
+        inputs: &[&Tensor],
+        saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
+        backward: BackwardFn,
+    ) -> Tensor {
         let edges = inputs.iter().map(|&t| GraphEdge::from_tensor(t)).collect();
-        let node = Arc::new(Node::new(op, edges, saved, Box::new(backward) as BackwardFn));
+        let node = Arc::new(Node::new(op, edges, saved, backward));
         if let Some(inner) = Arc::get_mut(&mut self.0)
             && inner.node.is_none()
             && !*inner.requires_grad.get_mut()

@@ -136,7 +136,9 @@ impl BatchNorm2d {
         };
         let (xd, w, b) = (x.detach(), self.weight.detach(), self.bias.detach());
         let (mean, invstd) = (out.mean, out.invstd);
-        let y = Tensor::custom_op("batch_norm2d_act", &[x, &self.weight, &self.bias], out.y, move |g| {
+        // The backward reads the inputs, not `y`: a consumer that does not save `y` either lets it go.
+        let inputs = [x, &self.weight, &self.bias];
+        let y = Tensor::custom_op_only_saved("batch_norm2d_act", &inputs, &inputs, out.y, move |g| {
             let (dx, dw, db) = xd.batch_norm_act_train_backward(g, &w, &b, &mean, &invstd, act)?.ok_or(
                 folo_core::Error::NotSupported { op: "batch_norm_act_train_backward", backend: "?" },
             )?;
