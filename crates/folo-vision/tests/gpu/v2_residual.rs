@@ -12,6 +12,8 @@ use folo_vision::model::v2::{
 
 use crate::common::gpu::{close_tensor, with_locked_gpu};
 
+mod padded_window;
+
 fn fill_non_zero_bias(m: &dyn Module, seed: u64) {
     let mut rng = Rng::seed(seed);
     folo_core::with_no_grad(|| {

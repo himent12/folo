@@ -137,3 +137,7 @@ harness = false
 [[bench]]
 name = "bias_act"
 harness = false
+
+[[bench]]
+name = "flash_attn_key_mask"
+harness = false

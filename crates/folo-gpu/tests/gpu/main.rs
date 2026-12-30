@@ -16,6 +16,7 @@ mod distill_feat;
 mod fdr_train;
 mod flash_attn;
 mod flash_attn_edges;
+mod flash_attn_key_mask;
 mod fused_world_ops;
 mod group_norm_split;
 mod inline_dfl_sppf_upcat;

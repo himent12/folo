@@ -20,7 +20,7 @@ mod bwd_scalar;
 mod fwd_coop;
 mod fwd_scalar;
 
-pub use bwd::flash_attn_backward;
+pub use bwd::{flash_attn_backward, flash_attn_backward_masked};
 
 use super::{
     check_storage_buf, check_storage_bufs, check_storage_slots, check_u32_span, emit_binds, prod, scalar_io,
@@ -42,15 +42,43 @@ pub(super) const COOP_SS_ELEMS_PER_SG: u32 = 16 * COOP_STRIDE_S; // 576 f32s
 /// Pairwise sum of four shared dot-product partials in the required addition order.
 pub(super) const SH_DOT4: &str = "(sh_dot[db] + sh_dot[db + 1u]) + (sh_dot[db + 2u] + sh_dot[db + 3u])";
 
-/// Forward input and output bindings, including optional saved log-sum-exp values.
-pub(super) type FwdBufs<'a> =
-    (&'a wgpu::Buffer, &'a wgpu::Buffer, &'a wgpu::Buffer, &'a wgpu::Buffer, Option<&'a wgpu::Buffer>);
+/// Optional per-window binary key-padding mask (`[num_win, n_kv]` `F32`, broadcast across batch and
+/// heads via `win_idx = (bh / heads) % num_win`).
+///
+/// Entries `>= 0.0` (conventionally `0.0`) mark valid keys; entries `< 0.0` (conventionally `-1e9`
+/// or `-inf`) or `NaN` mask the key out completely (`P[:, k] = 0`, `dK[k] = 0`, `dV[k] = 0`, zero
+/// leakage even from non-finite masked `K`/`V` rows).
+#[derive(Clone, Copy)]
+pub struct KeyMask<'a> {
+    /// Storage buffer holding `num_win * n_kv` `f32` mask values.
+    pub buf: &'a wgpu::Buffer,
+    /// Number of distinct windows (`num_win >= 1` when `cfg.b > 0`, must divide `cfg.b`).
+    pub num_win: usize,
+}
+
+/// Forward input, output, optional LSE, and optional key-padding mask bindings.
+#[derive(Clone, Copy)]
+pub(super) struct FwdArgs<'a> {
+    pub q: &'a wgpu::Buffer,
+    pub k: &'a wgpu::Buffer,
+    pub v: &'a wgpu::Buffer,
+    pub o: &'a wgpu::Buffer,
+    pub lse: Option<&'a wgpu::Buffer>,
+    pub key_mask: Option<KeyMask<'a>>,
+}
+
 /// Backward read bindings in shader order.
+///
+/// Unmasked: `[Q, K, V, DO, LSE, D]`; key-masked: `[Q, K, V, DO, LD, KEY_MASK]` (`<= 8` total slots).
 pub(super) type BwdIn<'a> = [&'a wgpu::Buffer; 6];
 
 /// Describe the read-only bindings used by the backward attention kernels.
-pub(super) fn bwd_reads(ty: &'static str) -> [(&'static str, &'static str); 6] {
-    [("Q", ty), ("K", ty), ("V", ty), ("DO", ty), ("LSE", "f32"), ("D", "f32")]
+pub(super) fn bwd_reads(ty: &'static str, has_key_mask: bool) -> [(&'static str, &'static str); 6] {
+    if has_key_mask {
+        [("Q", ty), ("K", ty), ("V", ty), ("DO", ty), ("LD", "vec2<f32>"), ("KEY_MASK", "f32")]
+    } else {
+        [("Q", ty), ("K", ty), ("V", ty), ("DO", ty), ("LSE", "f32"), ("D", "f32")]
+    }
 }
 
 /// Condition 2 of `coop::support::experimental_opt_in`: prove every cooperative fragment in bounds.
@@ -102,11 +130,16 @@ pub(super) fn emit_coop_matmul_t(
 }
 
 /// Stage saved row statistics for the backward pass.
-pub(super) fn emit_load_ls_ds(count: u32) -> String {
+pub(super) fn emit_load_ls_ds(count: u32, has_key_mask: bool) -> String {
+    let load = if has_key_mask {
+        "let ld_v = LD[bh * n_q + gq]; lv = ld_v.x; dv_s = ld_v.y;"
+    } else {
+        "lv = LSE[bh * n_q + gq]; dv_s = D[bh * n_q + gq];"
+    };
     format!(
         "    if (tid < {count}u) {{\n\
          \x20     let gq = q0 + tid; var lv = -1e38; var dv_s = 0.0;\n\
-         \x20     if (gq < n_q) {{ lv = LSE[bh * n_q + gq]; dv_s = D[bh * n_q + gq]; }}\n\
+         \x20     if (gq < n_q) {{ {load} }}\n\
          \x20     Ls[tid] = lv; Ds[tid] = dv_s;\n    }}\n"
     )
 }
@@ -188,6 +221,7 @@ pub(super) fn emit_coop_stage_a(
 pub(super) fn emit_coop_header(
     s: &mut String,
     with_scalar_io: bool,
+    has_key_mask: bool,
     reads: &[(&str, &str)],
     rws: &[(&str, &str)],
     (buf_len, ss_len, ps_len): (u32, u32, u32),
@@ -205,6 +239,8 @@ pub(super) fn emit_coop_header(
     s.push_str(&vec4_x_prelude(true));
     s.push_str(WGSL_FLASH_HELPERS);
     s.push_str(&emit_binds(reads, rws));
+    let mask_setup =
+        if has_key_mask { "  let num_win = pu(5u); let mask_base = (bi % num_win) * n_kv;\n" } else { "" };
     let _ = writeln!(
         s,
         "var<workgroup> Buf: array<f16, {buf_len}>;\n\
@@ -217,6 +253,7 @@ pub(super) fn emit_coop_header(
          \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let past = pu(3u); let scale = pf(4u);\n\
          \x20 let no_fma = select(0u, 1u, heads == 0u);\n\
          \x20 let {tile0} = wid.x * {outer_blk}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
+         {mask_setup}\
          \x20 let sg = min(sgid, {}u); let r_loc = lane >> 1u; let half = lane & 1u;\n\
          \x20 let shift = ((r_loc >> 3u) << 1u) | half;\n\
          \x20 let {sg0} = {tile0} + sg * 16u; let {row_var} = {sg0} + r_loc;\n\
@@ -253,26 +290,31 @@ pub(super) fn emit_scalar_main_hdr(
     s: &mut String,
     threads: u32,
     br: u32,
+    has_key_mask: bool,
     tile0: &str,
     row_var: &str,
     extra: &str,
 ) {
+    let mask_setup =
+        if has_key_mask { "\n  let num_win = pu(6u); let mask_base = (bi % num_win) * n_kv;" } else { "" };
     let _ = writeln!(
         s,
         "@compute @workgroup_size({threads})\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{\n\
          \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let d4 = pu(3u);\n\
          \x20 let past = pu(4u); let scale = pf(5u);\n\
-         \x20 let {tile0} = wid.x * {br}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
+         \x20 let {tile0} = wid.x * {br}u; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;{mask_setup}\n\
          \x20 let r = tid / {TP}u; let tp = tid - r * {TP}u; let {row_var} = {tile0} + r;\n\
          \x20 let q_base = bh * n_q * d4; let kv_base = bh * n_kv * d4;{extra}"
     );
 }
 
 /// Emit common 64-thread general streaming FlashAttention header (prelude, bindings, workgroup scratch, `main`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_gen_main_hdr(
     s: &mut String,
     x_f16: bool,
+    has_key_mask: bool,
     reads: &[(&str, &str)],
     rws: &[(&str, &str)],
     sh_decl: &str,
@@ -282,6 +324,8 @@ pub(super) fn emit_gen_main_hdr(
     s.push_str(&scalar_x_prelude(x_f16));
     s.push_str(WGSL_FLASH_HELPERS);
     s.push_str(&emit_binds(reads, rws));
+    let mask_setup =
+        if has_key_mask { "  let num_win = pu(6u); let mask_base = (bi % num_win) * n_kv;\n" } else { "" };
     let _ = writeln!(
         s,
         "{sh_decl}\n\
@@ -290,6 +334,7 @@ pub(super) fn emit_gen_main_hdr(
          \x20 let heads = pu(0u); let n_q = pu(1u); let n_kv = pu(2u); let hd = pu(3u);\n\
          \x20 let past = pu(4u); let scale = pf(5u);\n\
          \x20 let {row_var} = wid.x; let bh = wid.y; let bi = bh / heads; let hi = bh - bi * heads;\n\
+         {mask_setup}\
          {extra}"
     );
 }
@@ -298,14 +343,14 @@ pub(super) fn emit_gen_main_hdr(
 pub(super) fn emit_scalar_tile_load(
     s: &mut String,
     (tile_len, threads, sh_d): (u32, u32, u32),
-    (base_tile, lim, g_var): (&str, &str, &str),
+    (base_tile, lim, g_var, extra_cond): (&str, &str, &str, &str),
     (load_stmts, zero_stmts, extra_before_barrier): (&str, &str, &str),
 ) {
     let _ = writeln!(
         s,
         "    for (var idx = tid; idx < {tile_len}u; idx += {threads}u) {{\n\
          \x20     let c = idx / {sh_d}u; let d = idx - c * {sh_d}u; let {g_var} = {base_tile} + c;\n\
-         \x20     if ({g_var} < {lim} && d < d4) {{ {load_stmts} }}\n\
+         \x20     if ({g_var} < {lim} && d < d4{extra_cond}) {{ {load_stmts} }}\n\
          \x20     else {{ {zero_stmts} }}\n\
          \x20   }}\n{extra_before_barrier}    workgroupBarrier();"
     );
@@ -343,6 +388,7 @@ pub(super) fn emit_gen_reduce64(s: &mut String, two_vars: bool) {
 }
 
 /// Build uniform `Params` and dispatch a FlashAttention kernel on a 2-D `(grid_x, B * H)` grid.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_flash(
     ctx: &GpuContext,
     def: &'static KernelDef,
@@ -350,6 +396,7 @@ pub(super) fn dispatch_flash(
     bufs: &[&wgpu::Buffer],
     cfg: FlashAttnConfig,
     d_stride: Option<usize>,
+    num_win: Option<usize>,
     grid_x: usize,
 ) -> Result<()> {
     let kern = ctx.kernel(def, spec)?;
@@ -357,26 +404,61 @@ pub(super) fn dispatch_flash(
     if let Some(ds) = d_stride {
         p = p.uz(ds)?;
     }
-    let p = p.uz(cfg.past_len)?.f(cfg.scale);
+    p = p.uz(cfg.past_len)?.f(cfg.scale);
+    if let Some(nw) = num_win {
+        p = p.uz(nw)?;
+    }
     let grid = check_grid_2d(ctx, grid_x, cfg.b * cfg.heads, def.name)?;
     ctx.dispatch(&kern, bufs, &p, grid)
 }
 
-/// Choose the kernel variant according to whether the caller saves log-sum-exp values.
+/// Choose the kernel variant according to whether the caller saves LSE and/or supplies a key mask.
+///
+/// `defs` order: `[unmasked, unmasked_lse, masked, masked_lse]`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_flash_fwd(
     ctx: &GpuContext,
-    defs: [&'static KernelDef; 2],
+    defs: [&'static KernelDef; 4],
     spec: Spec,
-    (q, k, v, o, lse): FwdBufs<'_>,
+    args: FwdArgs<'_>,
     cfg: FlashAttnConfig,
     d_stride: Option<usize>,
     grid_x: usize,
 ) -> Result<()> {
-    if let Some(l) = lse {
-        dispatch_flash(ctx, defs[1], spec, &[q, k, v, o, l], cfg, d_stride, grid_x)
-    } else {
-        dispatch_flash(ctx, defs[0], spec, &[q, k, v, o], cfg, d_stride, grid_x)
+    match (args.key_mask, args.lse) {
+        (None, None) => {
+            dispatch_flash(ctx, defs[0], spec, &[args.q, args.k, args.v, args.o], cfg, d_stride, None, grid_x)
+        }
+        (None, Some(l)) => dispatch_flash(
+            ctx,
+            defs[1],
+            spec,
+            &[args.q, args.k, args.v, args.o, l],
+            cfg,
+            d_stride,
+            None,
+            grid_x,
+        ),
+        (Some(km), None) => dispatch_flash(
+            ctx,
+            defs[2],
+            spec,
+            &[args.q, args.k, args.v, km.buf, args.o],
+            cfg,
+            d_stride,
+            Some(km.num_win),
+            grid_x,
+        ),
+        (Some(km), Some(l)) => dispatch_flash(
+            ctx,
+            defs[3],
+            spec,
+            &[args.q, args.k, args.v, km.buf, args.o, l],
+            cfg,
+            d_stride,
+            Some(km.num_win),
+            grid_x,
+        ),
     }
 }
 
@@ -386,16 +468,18 @@ pub(super) fn dispatch_flash_bwd(
     ctx: &GpuContext,
     def: &'static KernelDef,
     spec: Spec,
-    [q, k, v, grad_o, lse, d_buf]: BwdIn<'_>,
+    [q, k, v, grad_o, b4, b5]: BwdIn<'_>,
     outs: &[&wgpu::Buffer],
     cfg: FlashAttnConfig,
     d_stride: Option<usize>,
+    num_win: Option<usize>,
     grid_x: usize,
 ) -> Result<()> {
     let d = ctx.dummy();
-    let mut all = [q, k, v, grad_o, lse, d_buf, d, d];
+    let mut all = [q, k, v, grad_o, b4, b5, d, d];
     all[6..6 + outs.len()].copy_from_slice(outs);
-    dispatch_flash(ctx, def, spec, &all[..6 + outs.len()], cfg, d_stride, grid_x)
+    let spec = if num_win.is_some() { spec.bool("HAS_KEY_MASK", true) } else { spec };
+    dispatch_flash(ctx, def, spec, &all[..6 + outs.len()], cfg, d_stride, num_win, grid_x)
 }
 
 /// Emit coalesced `vec4<f16>` load into `Buf[0..]` (and `Buf[b_off..]` when `b_off` is `Some`).
@@ -529,11 +613,104 @@ fn isnan1(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u
 fn neg_inf_f() -> f32 { let bits = 0xff800000u; return bitcast<f32>(bits); }\n\
 fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }\n\
 fn max_nan(a: f32, b: f32) -> f32 { if (isnan1(a) || isnan1(b)) { return qnan_f(); } return max(a, b); }\n\
-fn lse_valid(l: f32) -> bool { return isnan1(l) || !(l <= -1e37); }\n";
+fn lse_valid(l: f32) -> bool { return isnan1(l) || !(l <= -1e37); }\n\
+fn key_valid(m: f32) -> bool { let b = bitcast<u32>(m); return !isnan1(m) && ((b & 0x80000000u) == 0u || (b & 0x7fffffffu) == 0u); }\n";
 
 /// All fixed kernel definitions in this module, registered in `kernels::all_defs`.
 pub(super) static DEFS: &[super::KernelGroup] =
-    &[fwd_coop::FLASH_FWD_COOP_DEFS, fwd_scalar::DEFS, &[bwd::BWD_D_DEF], bwd_coop::DEFS, bwd_scalar::DEFS];
+    &[fwd_coop::FLASH_FWD_COOP_DEFS, fwd_scalar::DEFS, bwd::BWD_D_DEFS, bwd_coop::DEFS, bwd_scalar::DEFS];
+
+/// Precompile spec bounds for all FlashAttention kernels (called by `kernels::bounds::precompilable`).
+pub(crate) fn flash_attn_fits(name: &str, spec: &Spec) -> bool {
+    use crate::pipeline::SpecVal;
+    let req_bools = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), Some(SpecVal::Bool(_))));
+    let opt_bools = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), None | Some(SpecVal::Bool(_))));
+    let hd_ok =
+        || matches!(spec.get("HD"), Some(SpecVal::U32(h)) if (16..=128).contains(&h) && h.is_multiple_of(16));
+    let outer_ok = |k: &str| matches!(spec.get(k), Some(SpecVal::U32(16 | 32 | 64)));
+    let regs_ok = || matches!(spec.get("REGS"), Some(SpecVal::U32(1 | 2 | 3 | 4 | 6 | 8)));
+    let blk_ok = |k: &str| matches!(spec.get(k), Some(SpecVal::U32(16 | 32)));
+    let f16_ok = || req_bools(&["X_F16"]) && spec.is_f16() == spec.get_bool("X_F16");
+    let coop_flags = || spec.is_f16() && spec.is_coop() && spec.is_subgroups();
+    let base_flags = || req_bools(&["CAUSAL", "OUT_BNHD"]);
+    let dkv_flags =
+        || req_bools(&["NEED_DK", "NEED_DV"]) && (spec.get_bool("NEED_DK") || spec.get_bool("NEED_DV"));
+    match name {
+        "flash_attn_fwd_coop"
+        | "flash_attn_fwd_coop_lse"
+        | "flash_attn_fwd_coop_mask"
+        | "flash_attn_fwd_coop_mask_lse" => {
+            hd_ok()
+                && outer_ok("BR")
+                && matches!(spec.get("BC"), Some(SpecVal::U32(32 | 64)))
+                && (spec.get_u32("BC", 32) == 32 || spec.get_u32("HD", 64) <= 32)
+                && coop_flags()
+                && base_flags()
+        }
+        "flash_attn_fwd_scalar"
+        | "flash_attn_fwd_scalar_lse"
+        | "flash_attn_fwd_scalar_mask"
+        | "flash_attn_fwd_scalar_mask_lse" => {
+            regs_ok()
+                && blk_ok("BR")
+                && blk_ok("BC")
+                && (spec.get_u32("BC", 16) == 16 || (spec.is_subgroups() && spec.get_u32("REGS", 4) <= 4))
+                && !spec.is_coop()
+                && f16_ok()
+                && base_flags()
+        }
+        "flash_attn_fwd_gen"
+        | "flash_attn_fwd_gen_lse"
+        | "flash_attn_fwd_gen_mask"
+        | "flash_attn_fwd_gen_mask_lse" => {
+            !spec.is_coop() && !spec.is_subgroups() && f16_ok() && base_flags()
+        }
+        "flash_attn_bwd_d" | "flash_attn_bwd_d_ld" => {
+            matches!(spec.get("GRP"), Some(SpecVal::U32(8 | 16 | 32 | 256)))
+                && req_bools(&["VEC4", "OUT_BNHD"])
+                && f16_ok()
+                && !spec.is_coop()
+                && !(spec.is_subgroups() && spec.get_u32("GRP", 16) > 32)
+        }
+        "flash_attn_bwd_dq_coop" => {
+            hd_ok()
+                && outer_ok("OUTER")
+                && req_bools(&["DOUBLE_BUF"])
+                && opt_bools(&["HAS_KEY_MASK"])
+                && coop_flags()
+                && base_flags()
+        }
+        "flash_attn_bwd_dkv_coop" => {
+            hd_ok()
+                && outer_ok("OUTER")
+                && dkv_flags()
+                && opt_bools(&["HAS_KEY_MASK"])
+                && coop_flags()
+                && base_flags()
+        }
+        "flash_attn_bwd_dq_scalar" | "flash_attn_bwd_dkv_scalar" => {
+            regs_ok()
+                && blk_ok("BR")
+                && blk_ok("BC")
+                && (spec.is_subgroups() || (spec.get_u32("BR", 16) == 16 && spec.get_u32("BC", 16) == 16))
+                && (spec.get_u32("BC", 16) == 16 || spec.get_u32("REGS", 4) <= 4)
+                && (name == "flash_attn_bwd_dq_scalar" || dkv_flags())
+                && opt_bools(&["HAS_KEY_MASK"])
+                && !spec.is_coop()
+                && f16_ok()
+                && base_flags()
+        }
+        "flash_attn_bwd_dq_gen" | "flash_attn_bwd_dkv_gen" => {
+            (name == "flash_attn_bwd_dq_gen" || dkv_flags())
+                && opt_bools(&["HAS_KEY_MASK"])
+                && !spec.is_coop()
+                && !spec.is_subgroups()
+                && f16_ok()
+                && base_flags()
+        }
+        _ => false,
+    }
+}
 
 pub(super) fn scalar_x_prelude(f16: bool) -> String {
     scalar_io("XE", "XL", Some("XOUT"), f16)
@@ -583,6 +760,41 @@ pub(super) fn validate_common(
     Ok((cfg, q_elems, kv_elems))
 }
 
+pub(super) fn validate_key_mask(
+    key_mask: Option<KeyMask<'_>>,
+    cfg: FlashAttnConfig,
+    op: &'static str,
+) -> Result<()> {
+    let Some(km) = key_mask else { return Ok(()) };
+    if km.num_win == 0 {
+        shape_error_if!(cfg.b > 0, format!("{op}: key_mask num_win must be positive when b > 0"));
+        return Ok(());
+    }
+    shape_error_if!(
+        !cfg.b.is_multiple_of(km.num_win),
+        format!("{op}: batch {} is not divisible by key_mask num_win {}", cfg.b, km.num_win)
+    );
+    let mask_elems = prod(&[km.num_win, cfg.n_kv])?;
+    check_u32_span(mask_elems, op)?;
+    check_storage_buf(km.buf, mask_elems, DType::F32, op)
+}
+
+pub(super) fn check_no_rw_alias(
+    reads: &[&wgpu::Buffer],
+    writes: &[&wgpu::Buffer],
+    op: &'static str,
+) -> Result<()> {
+    for (i, w) in writes.iter().enumerate() {
+        if writes[i + 1..].contains(w) {
+            return Err(GpuError::Shape(format!("{op}: writable output buffers must not alias each other")));
+        }
+        if reads.contains(w) {
+            return Err(GpuError::Shape(format!("{op}: output buffer must not alias an input buffer")));
+        }
+    }
+    Ok(())
+}
+
 /// Fused online-softmax FlashAttention forward pass.
 ///
 /// Writes `o` (`[B, N_q, H, hd]` when `cfg.out_bnhd`, else `[B, H, N_q, hd]`) and optionally `lse`
@@ -597,9 +809,26 @@ pub fn flash_attn_forward(
     lse: Option<&wgpu::Buffer>,
     cfg: FlashAttnConfig,
 ) -> Result<()> {
+    flash_attn_forward_masked(ctx, q, k, v, o, lse, None, cfg)
+}
+
+/// [`flash_attn_forward`] with an optional broadcast per-window binary key-padding mask ([`KeyMask`]).
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_forward_masked(
+    ctx: &GpuContext,
+    q: &wgpu::Buffer,
+    k: &wgpu::Buffer,
+    v: &wgpu::Buffer,
+    o: &wgpu::Buffer,
+    lse: Option<&wgpu::Buffer>,
+    key_mask: Option<KeyMask<'_>>,
+    cfg: FlashAttnConfig,
+) -> Result<()> {
     let op = "flash_attn_fwd";
-    check_storage_slots(ctx, if lse.is_some() { 5 } else { 4 }, op)?;
+    let slots = 4 + u32::from(lse.is_some()) + u32::from(key_mask.is_some());
+    check_storage_slots(ctx, slots, op)?;
     let (cfg, q_elems, kv_elems) = validate_common(ctx, cfg, op)?;
+    validate_key_mask(key_mask, cfg, op)?;
     let lse_elems = prod(&[cfg.b, cfg.heads, cfg.n_q])?;
     check_storage_bufs(
         &[
@@ -613,6 +842,23 @@ pub fn flash_attn_forward(
     if let Some(l) = lse {
         check_storage_buf(l, lse_elems, DType::F32, op)?;
     }
+    let reads_arr: [&wgpu::Buffer; 4];
+    let reads: &[&wgpu::Buffer] = if let Some(km) = key_mask {
+        reads_arr = [q, k, v, km.buf];
+        &reads_arr
+    } else {
+        reads_arr = [q, k, v, q];
+        &reads_arr[..3]
+    };
+    let writes_arr: [&wgpu::Buffer; 2];
+    let writes: &[&wgpu::Buffer] = if let Some(l) = lse {
+        writes_arr = [o, l];
+        &writes_arr
+    } else {
+        writes_arr = [o, o];
+        &writes_arr[..1]
+    };
+    check_no_rw_alias(reads, writes, op)?;
     if q_elems == 0 || kv_elems == 0 {
         if q_elems > 0 {
             strided::fill_words(ctx, o, (q_elems * cfg.dtype.size()).div_ceil(4), 0, 0)?;
@@ -623,177 +869,15 @@ pub fn flash_attn_forward(
         }
         return Ok(());
     }
-    let bufs = (q, k, v, o, lse);
-    if fwd_coop::can_use_coop(ctx, cfg) {
-        fwd_coop::dispatch_fwd_coop(ctx, bufs, cfg)
+    let args = FwdArgs { q, k, v, o, lse, key_mask };
+    if fwd_coop::can_use_coop(ctx, cfg, key_mask.is_some()) {
+        fwd_coop::dispatch_fwd_coop(ctx, args, cfg)
     } else if cfg.head_dim <= TILED_MAX_HD && cfg.head_dim.is_multiple_of(4) {
-        fwd_scalar::dispatch_fwd_scalar(ctx, bufs, cfg)
+        fwd_scalar::dispatch_fwd_scalar(ctx, args, cfg)
     } else {
-        fwd_scalar::dispatch_fwd_gen(ctx, bufs, cfg)
+        fwd_scalar::dispatch_fwd_gen(ctx, args, cfg)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::kernels::assert_close_slice;
-    use crate::tests::{read_pod, sg_guard, upload_pod};
-
-    fn test_cfg(
-        b: usize,
-        heads: usize,
-        n_q: usize,
-        n_kv: usize,
-        hd: usize,
-        causal: bool,
-        out_bnhd: bool,
-    ) -> FlashAttnConfig {
-        FlashAttnConfig {
-            b,
-            heads,
-            n_q,
-            n_kv,
-            head_dim: hd,
-            scale: (hd as f32).powf(-0.5),
-            causal,
-            past_len: 0,
-            out_bnhd,
-            dtype: DType::F32,
-        }
-    }
-
-    #[test]
-    fn portable_no_subgroup_scalar_matches_subgroup_path() {
-        let Some(ctx) = crate::tests::ctx() else { return };
-        // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), and BR=32 (n=136 > 128, hd=64).
-        for &(n, hd, causal, out_bnhd) in
-            &[(36usize, 48usize, false, true), (25, 96, true, false), (136, 64, true, true)]
-        {
-            let (b, heads) = (1usize, 2usize);
-            let (q_elems, lse_elems) = (b * heads * n * hd, b * heads * n);
-            // Restart each buffer's original input stream for every shape.
-            let [qb, kb, vb, gob] = [1u32, 2, 3, 4].map(|mut x| {
-                let values: Vec<f32> = (0..q_elems)
-                    .map(|_| {
-                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                        ((x >> 9) as f32 / (1u32 << 23) as f32) * 1.4 - 0.7
-                    })
-                    .collect();
-                upload_pod(&ctx, &values)
-            });
-            let cfg = test_cfg(b, heads, n, n, hd, causal, out_bnhd);
-            let run = |portable| {
-                let _g = sg_guard(portable);
-                let alloc = |m| ctx.alloc(DType::F32.bytes(m)).unwrap();
-                let (o, lse, dq, dk, dv) =
-                    (alloc(q_elems), alloc(lse_elems), alloc(q_elems), alloc(q_elems), alloc(q_elems));
-                flash_attn_forward(&ctx, qb.raw(), kb.raw(), vb.raw(), o.raw(), Some(lse.raw()), cfg)
-                    .unwrap();
-                let grads = FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) };
-                flash_attn_backward(
-                    &ctx,
-                    qb.raw(),
-                    kb.raw(),
-                    vb.raw(),
-                    o.raw(),
-                    gob.raw(),
-                    lse.raw(),
-                    grads,
-                    cfg,
-                )
-                .unwrap();
-                [o, dq, dk, dv].map(|buf| read_pod::<f32>(&ctx, buf.raw(), q_elems))
-            };
-            let (sg_out, p_out) = (run(false), run(true));
-            for (tag, a, bv) in
-                ["O", "dQ", "dK", "dV"].into_iter().zip(sg_out).zip(p_out).map(|((t, a), b)| (t, a, b))
-            {
-                assert_close_slice(&a, &bv, ..1e-5, &format!("{tag} (n={n} hd={hd} causal={causal})"));
-            }
-        }
-    }
-
-    #[test]
-    fn zero_dim_fills_poisoned_buffers_and_past_len_normalizes() {
-        let Some(ctx) = crate::tests::ctx() else { return };
-        let (nan, b, heads, hd) = (0x7fc0_0000u32, 1usize, 2usize, 16usize);
-        let (elems, lse_elems, dummy) = (b * heads * 4 * hd, b * heads * 4, ctx.alloc(16).unwrap());
-        let poison = |m| {
-            let buf = ctx.alloc(DType::F32.bytes(m)).unwrap();
-            strided::fill_words(&ctx, buf.raw(), m, nan, nan).unwrap();
-            buf
-        };
-        let all_eq = |buf: &wgpu::Buffer, m, v| read_pod::<f32>(&ctx, buf, m).iter().all(|&x| x == v);
-
-        // 1. q_elems > 0, n_kv == 0: o -> 0.0, lse -> -inf, dq -> 0.0.
-        let (q, o, lse, dq) =
-            (ctx.alloc(DType::F32.bytes(elems)).unwrap(), poison(elems), poison(lse_elems), poison(elems));
-        let (dr, qr, or, lr) = (dummy.raw(), q.raw(), o.raw(), lse.raw());
-        let cfg_empty_kv = test_cfg(b, heads, 4, 0, hd, true, false);
-        flash_attn_forward(&ctx, qr, dr, dr, or, Some(lr), cfg_empty_kv).unwrap();
-        assert!(all_eq(or, elems, 0.0) && all_eq(lr, lse_elems, f32::NEG_INFINITY));
-        let dq_only = FlashAttnGradOut { dq: Some(dq.raw()), dk: None, dv: None };
-        flash_attn_backward(&ctx, qr, dr, dr, or, or, lr, dq_only, cfg_empty_kv).unwrap();
-        assert!(all_eq(dq.raw(), elems, 0.0));
-
-        // 2. q_elems == 0, kv_elems > 0: dk -> 0.0, dv -> 0.0.
-        let (dk, dv) = (poison(elems), poison(elems));
-        let cfg_empty_q = FlashAttnConfig { n_q: 0, n_kv: 4, ..cfg_empty_kv };
-        let dkv_only = FlashAttnGradOut { dq: None, dk: Some(dk.raw()), dv: Some(dv.raw()) };
-        flash_attn_backward(&ctx, dr, qr, qr, dr, dr, dr, dkv_only, cfg_empty_q).unwrap();
-        assert!(all_eq(dk.raw(), elems, 0.0) && all_eq(dv.raw(), elems, 0.0));
-
-        // 3. !causal or past_len >= n_kv normalizes cleanly (even huge past_len does not fail Params::uz).
-        for causal in [true, false] {
-            let cfg_huge = FlashAttnConfig { n_q: 4, n_kv: 4, causal, past_len: usize::MAX, ..cfg_empty_kv };
-            let (norm_cfg, _, _) = validate_common(&ctx, cfg_huge, "test").unwrap();
-            assert!(!norm_cfg.causal && norm_cfg.past_len == 0);
-        }
-    }
-
-    #[test]
-    fn flash_attn_wgsl_avoids_const_nonfinite_bitcasts() {
-        use crate::pipeline::{Source, Spec};
-
-        for def in DEFS.iter().copied().flatten() {
-            let Source::Generated(gen_fn) = def.source else { continue };
-            for (sg, causal, x_f16) in [(false, false, false), (true, true, false), (true, false, true)] {
-                let spec = Spec::new()
-                    .u32("REGS", 4)
-                    .u32("BR", if x_f16 { 64 } else { 16 })
-                    .u32("BC", if x_f16 { 64 } else { 16 })
-                    .u32("BQ", 16)
-                    .u32("OUTER", 64)
-                    .u32("HD", if x_f16 { 32 } else { 64 })
-                    .flags(&["VEC4", "OUT_BNHD", "NEED_DK", "NEED_DV"], true)
-                    .flags(&["DOUBLE_BUF", "X_F16"], x_f16)
-                    .bool("CAUSAL", causal)
-                    .f16(x_f16)
-                    .subgroups(sg);
-                let wgsl = gen_fn(&spec);
-                crate::kernels::assert_no_const_nonfinite(
-                    &wgsl,
-                    &format!("{} (sg={sg}, causal={causal}, f16={x_f16})", def.name),
-                );
-                if matches!(def.name, "flash_attn_fwd_scalar" | "flash_attn_fwd_gen" | "flash_attn_fwd_coop")
-                {
-                    let main_body = wgsl.split("fn main(").nth(1).expect("main entry");
-                    assert!(
-                        !main_body.contains("neg_inf_f()"),
-                        "{} inference shader should not materialize -Inf",
-                        def.name
-                    );
-                }
-            }
-            // Empty/default `Spec::new()` must stay total (valid WGSL even when `!NEED_DK && !NEED_DV`).
-            let empty_wgsl = gen_fn(&Spec::new());
-            assert!(empty_wgsl.contains("fn main("), "{} default Spec missing main", def.name);
-            if def.name == "flash_attn_bwd_dkv_coop" {
-                assert!(
-                    !empty_wgsl.contains("p_0 ="),
-                    "flash_attn_bwd_dkv_coop(&Spec::new()) must not reference undeclared p_0"
-                );
-            }
-        }
-    }
-}
+mod tests;

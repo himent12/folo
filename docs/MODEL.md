@@ -2669,12 +2669,17 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
     exact zero-padding, zero-mask `Tensor::flash_attn_with` fast path.
   - On all non-divisible square and rectangular grids (e.g. `512..768` multi-scale training sizes, `384×640`, `416×640`),
     non-global blocks run **ViTDet padded windowed attention** with constant `(ws.min(gh), ws.min(gw))` windows: post-`qkv`
-    spatial tokens are right/bottom zero-padded to `(ph, pw)`, partitioned into `(ph/wh) × (pw/ww)` windows, attended via
-    explicit scaled dot-product attention (`matmul_scaled_as(..., F32)` + bounded-LRU-cached additive key-padding mask
-    with `0.0` on valid register/spatial keys and `-1e9` on padded spatial keys — guaranteed `>= 1` valid spatial token
-    per window so `F32` softmax never sees an all-masked row, with cache capacity `64` registered in `extra_plan_tensors`
-    for GPU `ForwardPlans` replay), and unpartitioned/sliced back to `(gh, gw)` before `proj` so padded positions contribute
-    zero output and zero gradient. `auto_batch` (`footprint.rs` / `auto_batch/mod.rs`) accounts for the padded window tokens
+    spatial tokens are right/bottom zero-padded to `(ph, pw)`, partitioned into `(ph/wh) × (pw/ww)` windows, attended on
+    GPU via key-padding masked FlashAttention-2 (`folo_gpu::try_vit_qkv_flash_attn_key_mask` /
+    `folo_gpu::try_flash_attn_key_mask` across Tensor-Core `coop_f16` and portable `F32`/`F16` paths within `<= 8`
+    storage buffers, reusing the bounded-LRU-cached `[1, num_win, 1, seq]` `F32` mask buffer zero-copy via
+    `mask.reshape([num_win, seq])` broadcast as `win_idx = (bh / H) % num_win` with cache capacity `64` registered in
+    `extra_plan_tensors` for GPU `ForwardPlans` replay — zero `[B*num_win, H, seq, seq]` score/probability materialization),
+    with CPU and `< 8`-slot GPU fallback retained on explicit scaled dot-product attention (`matmul_scaled_as(..., F32)` +
+    additive key-padding mask with `0.0` on valid register/spatial keys and `-1e9` on padded spatial keys — guaranteed
+    `>= 1` valid spatial token per window so `F32` softmax never sees an all-masked row), and unpartitioned/sliced back to
+    `(gh, gw)` before `proj` so padded positions contribute zero output and zero gradient. `auto_batch` (`footprint.rs` /
+    `auto_batch/mod.rs`) accounts for the padded window tokens
     and per-window attention buffers on non-divisible resolutions — including checking the largest padded resolution below a
     window-divisible `multi_scale` upper bound. When `register_tokens > 0`, register tokens are prepended to every window
     and their attended outputs averaged across windows before the next block.
