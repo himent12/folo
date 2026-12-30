@@ -3,7 +3,7 @@ use crate::error::GpuError;
 use crate::kernels::assert_no_const_nonfinite;
 use crate::pipeline::portable_wgsl;
 use crate::pool::GpuBuffer;
-use crate::tests::{ctx, read_pod, upload_pod};
+use crate::tests::{ctx, raw_buf, read_pod, upload_pod};
 use folo_core::rng::Rng;
 
 #[test]
@@ -456,8 +456,11 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
     if ctx.caps().max_storage_buffers < 8 {
         return;
     }
-    let bufs: Vec<_> = (0..8).map(|_| ctx.alloc(1024).unwrap()).collect();
-    let s = |i: usize| BufSlice::new(bufs[i].raw(), 0);
+    // Exact sizes: the bounds below are tight, and the pool may serve a 1024 B request with 1280 B.
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    let exact = |elems: usize| raw_buf(ctx.wgpu_device(), DType::F32.bytes(elems), usage);
+    let bufs: Vec<_> = (0..8).map(|_| exact(256)).collect();
+    let s = |i: usize| BufSlice::new(&bufs[i], 0);
     let ok_box = CdnBoxParams {
         n: 2,
         reg_max: 4,
@@ -487,9 +490,9 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
             s(2),
             s(3),
             None,
-            bufs[5].raw(),
-            bufs[6].raw(),
-            bufs[7].raw(),
+            &bufs[5],
+            &bufs[6],
+            &bufs[7],
             &CdnBoxParams { reg_max: 1, ..ok_box }
         ),
         Err(GpuError::Shape(_))
@@ -502,9 +505,9 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
             s(2),
             s(3),
             None,
-            bufs[5].raw(),
-            bufs[6].raw(),
-            bufs[7].raw(),
+            &bufs[5],
+            &bufs[6],
+            &bufs[7],
             &CdnBoxParams { img_w: 0.0, ..ok_box }
         ),
         Err(GpuError::Shape(_))
@@ -518,7 +521,7 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
             s(3),
             s(4),
             s(5),
-            bufs[6].raw(),
+            &bufs[6],
             &CdnClsParams { cls_scale: -1.0, ..ok_cls }
         ),
         Err(GpuError::Shape(_))
@@ -526,38 +529,27 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
 
     // Writable output aliasing rejected.
     assert!(matches!(
-        sparse_cdn_box_fwd(
-            &ctx,
-            s(0),
-            s(1),
-            s(2),
-            s(3),
-            Some(s(4)),
-            bufs[0].raw(),
-            bufs[6].raw(),
-            bufs[7].raw(),
-            &ok_box
-        ),
+        sparse_cdn_box_fwd(&ctx, s(0), s(1), s(2), s(3), Some(s(4)), &bufs[0], &bufs[6], &bufs[7], &ok_box),
         Err(GpuError::Shape(_))
     ));
     assert!(matches!(
-        sparse_cdn_cls_bwd(&ctx, s(0), s(1), s(2), s(3), s(4), s(5), s(6), bufs[1].raw(), &ok_cls),
+        sparse_cdn_cls_bwd(&ctx, s(0), s(1), s(2), s(3), s(4), s(5), s(6), &bufs[1], &ok_cls),
         Err(GpuError::Shape(_))
     ));
 
     // Offsets that overflow `usize` or `u32`, and slices that run past their buffer, are rejected before
     // anything is bound: `bufs` hold 256 elements, box logits need 32, the class tensors 8.
     let fwd = |base: BufSlice<'_>, anc: BufSlice<'_>, di: BufSlice<'_>| {
-        let (pd, iou, loss) = (bufs[5].raw(), bufs[6].raw(), bufs[7].raw());
+        let (pd, iou, loss) = (&bufs[5], &bufs[6], &bufs[7]);
         sparse_cdn_box_fwd(&ctx, base, s(1), anc, s(3), Some(di), pd, iou, loss, &ok_box)
     };
-    let at = |i: usize, offset: usize| BufSlice::new(bufs[i].raw(), offset);
+    let at = |i: usize, offset: usize| BufSlice::new(&bufs[i], offset);
     fwd(at(0, 256 - 32), at(2, 256 - 8), at(4, 256 - 2)).unwrap();
     for off in [usize::MAX, usize::MAX - 1, u32::MAX as usize] {
         assert!(matches!(fwd(at(0, off), s(2), s(4)), Err(GpuError::Limit(_))), "offset {off}");
         assert!(matches!(fwd(s(0), at(2, off), s(4)), Err(GpuError::Limit(_))), "offset {off}");
         assert!(matches!(
-            sparse_cdn_cls_bwd(&ctx, s(0), s(1), s(2), at(3, off), s(4), s(5), s(6), bufs[7].raw(), &ok_cls),
+            sparse_cdn_cls_bwd(&ctx, s(0), s(1), s(2), at(3, off), s(4), s(5), s(6), &bufs[7], &ok_cls),
             Err(GpuError::Limit(_))
         ));
     }
@@ -565,18 +557,15 @@ fn cdn_loss_raw_kernels_validate_aliasing_bounds_and_empty() {
     assert!(matches!(fwd(s(0), at(2, 256 - 7), s(4)), Err(GpuError::Shape(_))));
     assert!(matches!(fwd(s(0), s(2), at(4, 256 - 1)), Err(GpuError::Shape(_))));
     assert!(matches!(
-        sparse_cdn_cls_fwd(&ctx, s(0), at(1, 256 - 7), s(2), s(3), s(4), s(5), bufs[7].raw(), &ok_cls),
+        sparse_cdn_cls_fwd(&ctx, s(0), at(1, 256 - 7), s(2), s(3), s(4), s(5), &bufs[7], &ok_cls),
         Err(GpuError::Shape(_))
     ));
     assert!(matches!(
-        sparse_cdn_decode_bwd(&ctx, s(0), s(1), s(2), at(3, 256 - 7), bufs[7].raw(), 2, 4, 0),
+        sparse_cdn_decode_bwd(&ctx, s(0), s(1), s(2), at(3, 256 - 7), &bufs[7], 2, 4, 0),
         Err(GpuError::Shape(_))
     ));
-    let small = ctx.alloc(DType::F32.bytes(4)).unwrap(); // pd_boxes needs 8 elements
-    assert!(matches!(
-        sparse_cdn_decode_fwd(&ctx, s(0), s(2), small.raw(), 64, 4, 0),
-        Err(GpuError::Shape(_))
-    ));
+    let small = exact(4); // pd_boxes needs 8 elements
+    assert!(matches!(sparse_cdn_decode_fwd(&ctx, s(0), s(2), &small, 2, 4, 0), Err(GpuError::Shape(_))));
 }
 
 #[test]
