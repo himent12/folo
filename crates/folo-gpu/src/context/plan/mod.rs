@@ -26,7 +26,6 @@ pub const MAX_PLAN_BYTES_EACH: u64 = MAX_PLAN_BYTES / 4;
 
 const MAX_PLAN_BYTES_CAP: u64 = 4 << 30;
 const MAX_PLAN_BYTES_EACH_CAP: u64 = 1 << 30;
-const DEFAULT_PLAN_FLUSH_EVERY: u32 = 512;
 const DYNAMIC_BIND_CACHE_WAYS: usize = 8;
 
 /// Computes `(max_total_bytes, max_each_bytes)` for cached forward plans given adapter `dedicated_bytes`
@@ -610,10 +609,9 @@ impl GpuContext {
         last: Option<&std::sync::Mutex<LastBinds>>,
     ) {
         let every = self.inner.flush_every.load(Ordering::Relaxed);
-        let override_on = self.inner.flush_every_override.load(Ordering::Relaxed);
-        let plan_every = if override_on { every } else { DEFAULT_PLAN_FLUSH_EVERY };
-        // Keep the replay flush threshold local so `b.limit` (eager batching head-start) is never mutated.
-        let mut replay_limit = if override_on { b.limit.min(plan_every) } else { plan_every };
+        // Grows like an eager batch, so the GPU starts on the head of the plan while the rest is encoded. Local, so
+        // the head start of the eager work after the replay stays as it was.
+        let mut limit = b.limit.min(every);
         for step in &f.steps {
             match step {
                 Step::Dispatch { pipeline_id, pipeline, bind, offset, groups } => {
@@ -702,11 +700,11 @@ impl GpuContext {
                 }
             }
             b.dispatches += 1;
-            if b.dispatches >= replay_limit {
-                if self.submit(b).is_none() {
+            if b.dispatches >= limit {
+                if !self.submit_behind(b) {
                     break;
                 }
-                replay_limit = plan_every;
+                limit = (limit * 2).min(every);
             }
         }
     }

@@ -232,7 +232,8 @@ The batch is submitted when:
 - for eager dispatches, the batch's dispatch limit is reached: 16 after the device was idle (a wait), doubling with every submission up
   to the flush interval of 64 (`ctx.set_flush_interval(n)`, 1 to 1024, or `FOLO_GPU_FLUSH_EVERY=n` for contexts
   created afterwards), so the GPU starts on the head of a pass while the host still encodes the rest (a
-  synchronised batch-1 forward otherwise spent a third of its latency encoding before the GPU had anything to do); forward-plan replays instead use a 512-dispatch default flush interval without mutating the eager head-start limit (unless `set_flush_interval` is explicitly set);
+  synchronised batch-1 forward otherwise spent a third of its latency encoding before the GPU had anything to do); forward-plan replays
+  grow their batches by the same rule;
 - an upload or readback needs ordering;
 - you call `ctx.flush()` (submit without waiting) or `ctx.sync()` (submit, wait, report errors).
 
@@ -244,6 +245,54 @@ the open compute batch in place.
 A forward pass is a handful of submissions. Each dispatch's parameters take a 256-byte slot in a
 64 KiB uniform arena, which is written once per submission. `ctx.work_stats()` counts dispatches, submissions and
 bind groups created (the backend benchmark prints them per pass).
+
+**Submission threads** (`context/submit.rs`, native only). wgpu records a compute pass as a list and encodes it in
+`CommandEncoder::finish()`, so recording a dispatch costs about 0.25 µs while validating, tracking and encoding it
+costs about 3 µs and submitting it another 1.3 µs (four storage buffers, 64 dispatches per submission). A batch that
+fills up while the caller still has work to encode is therefore handed to two threads per context (one on a
+machine with two logical processors, none with one), and the caller encodes the next batch. They start with the
+first full batch. Their rules:
+
+- `finish()` needs no order, so batches are finished side by side. Writing a batch's parameter blocks and submitting
+  it is strictly first in, first out, one batch at a time, and batches are queued under the batch lock, so the queue
+  sees the stream order it always saw.
+- Every other path to the queue first waits for the batches handed over before it: `flush()`, `sync()`, `write()`,
+  readbacks, `release_memory()`, `ctx.queue()` and dropping the context. After any of them returns, everything
+  encoded before the call is on the queue, as without the threads. The last, partial batch is encoded and submitted
+  by the caller.
+- A caller that waits finishes and submits queued batches itself, and at most 8 batches wait, so threads the system
+  does not schedule cost nothing but their head start.
+- A staging buffer dropped after its upload is mapped again only behind the batch that copies from it.
+- Callbacks of submitted work (`on_submitted_work_done`, `map_async`) can run on a submission thread. They may use
+  `ctx.queue()` and `destroy_device()`, but as in any callback of a submission not encode, flush or sync. A batch
+  that panics is reported as `DeviceLost`.
+- Profiled contexts and the browser submit on the calling thread. `ctx.set_submit_threads(false)`, or
+  `FOLO_GPU_NO_SUBMIT_THREADS=1` for contexts created afterwards, does the same for A/B runs.
+
+Measured against `main` (1abfdd5ba) on an RTX 4080 SUPER and an i7-14700KF that other jobs were using too: separate
+processes, four alternated runs, medians in ms, so differences of a few percent are noise. "Encoded" is when the caller
+has made its last call, "on the queue" when a `flush()` after it returns, "GPU done" when a `sync()` does. The numbers
+include the split of plan replays (see Forward plans).
+
+| Work | Dispatches | Encoded | On the queue | GPU done |
+|---|---|---|---|---|
+| eager, 117 small ops | 116 | 0.598 → 0.264 | 0.641 → 0.522 | 0.700 → 0.596 (−13%) |
+| eager, 1024 small ops | 1024 | 5.05 → 2.15 | 5.13 → 2.41 | 5.19 → 2.48 (−52%) |
+| frozen replay | 117 | 0.009 → 0.021 | 0.266 → 0.226 | 0.418 → 0.309 (−26%) |
+| frozen replay | 1024 | 2.41 → 0.66 | 2.41 → 1.10 | 2.99 → 1.43 (−53%) |
+| folo-n forward b1, f32 / f16 tensor cores | 128 | 0.84 → 0.38 / 1.09 → 0.45 | 0.93 → 0.62 / 1.22 → 0.85 | 1.33 → 1.14 (−11%) / 1.86 → 1.29 (−31%) |
+| folo-n forward b16, f32 / f16 tensor cores | 119 | 1.37 → 0.53 / 1.34 → 0.56 | 1.47 → 0.88 / 1.45 → 0.94 | 7.85 → 7.84 / 6.48 → 6.68 (+2%) |
+| folo-n training step b1 at 320, f32 / AMP | 721 / 754 | 9.9 → 4.4 / 12.1 → 6.5 | 10.3 → 4.9 / 12.3 → 6.8 | 10.4 → 5.5 (−46%) / 12.3 → 6.8 (−47%) |
+| folo-n training step b1 at 640, f32 / AMP | 761 / 794 | 10.4 → 5.2 / 13.3 → 8.1 | 11.0 → 5.9 / 13.5 → 8.4 | 11.7 → 7.3 (−38%) / 13.5 → 8.5 (−39%) |
+| folo-n training step b16 at 640, f32 / AMP | 824 / 857 | 20.2 → 15.9 / 35.6 → 34.9 | 20.9 → 16.5 / 35.9 → 35.2 | 43.0 → 42.8 / 35.9 → 35.3 (ties) |
+
+Work that keeps the GPU busy (batch 16) gets no faster: the threads only free the calling thread, and the eager b16
+tensor-core forward was 1–2% slower with them in each of five in-process pairs. An AMP step reads the
+gradient norm back, so its caller waits for the GPU either way. The second thread is worth it for long passes: with
+one, 1024 eager ops were on the queue 44% earlier than without threads, with two 57%. Passing parameters as
+immediates or through a mapped ring instead of the uniform arena saved 6–9% of the caller's time and nothing on a
+busy GPU, so neither was kept. `cargo bench -p folo-gpu --bench runtime` compares the threads on and off in one
+process, and times pool hits (about 0.1 µs per allocation and drop, so the pool is not a bottleneck).
 
 **Waiting.** A wait for the GPU (`sync()`, a readback) first polls the device without blocking, for up to 2 ms
 (`ctx.set_wait_spin(d)`, or `FOLO_GPU_WAIT_SPIN_US=n` for contexts created afterwards; 0 blocks at once), and
@@ -310,8 +359,13 @@ activations across pyramid stages by 40–60%. Each slot adopts a free compatibl
 from the pool when available or allocates a dedicated plan buffer, and whenever an aliased slot is larger than a
 lifetime's recorded buffer the plan binds that lifetime with an explicit `wgpu::BufferBinding` size matching the
 recorded buffer (`offset: 0, size: Some(iv.size)`) so shader bounds stay identical to un-aliased execution. Bind groups that bind neither input nor results are made once, the others per replay behind a small 8-way MRU cache per dynamic step (so rotating pooled input/output buffers avoid recreating bind groups, and `trim_pool()` clears the dynamic cache without dropping plans), and every parameter block has its own slot in one uniform buffer written once.
-A replay is encoded under one hold of the batch lock with a default 512-dispatch flush interval (skipping eager mode's 16-dispatch head-start split so typical inference plans submit once at flush/readback, while still honoring explicit `set_flush_interval` overrides and restoring eager mode's batch limit afterwards). Replays are
-bit-identical to the normal call.
+A replay is encoded under one hold of the batch lock and submitted in pieces that grow like eager batches (16 dispatches after a
+wait, then 32, then the flush interval of 64), so the GPU starts on the head of the plan while the rest is encoded. The eager
+batch limit is left as it was. Replays are bit-identical to the normal call. Before, replays had their own interval
+of 512, so a typical plan went out as one submission and the GPU waited for all of it to be encoded. Old rule against new in
+one process (folo-n at 640, 40 rounds, synchronised calls, f32 / f16 on tensor cores): `predict` b1 2.54 → 2.03 / 2.07 → 1.63 ms
+(−20 / −21%), planned forward b1 1.80 → 1.25 / 1.58 → 1.13 ms (−31 / −29%), planned forward b16 8.39 → 7.78 / 7.23 → 6.85 ms
+(−7 / −5%).
 
 Plans are keyed by the owner, the caller's key, the input's dims, dtype and logical byte size (checking that each
 replayed input buffer satisfies the recorded minimum extent, so 1-bucket-up pooled buffers hit the same plan), and

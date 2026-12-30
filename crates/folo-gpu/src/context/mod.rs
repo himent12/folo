@@ -7,6 +7,8 @@ mod memory;
 mod plan;
 mod precompile;
 mod readback;
+#[cfg(not(target_arch = "wasm32"))]
+mod submit;
 mod trace;
 mod wait;
 
@@ -54,6 +56,8 @@ pub const TENSOR_CORES_NOT_REQUESTED: &str = "off (not requested: FOLO_GPU_TENSO
 pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
 /// Environment variable disabling forward plans (`FOLO_GPU_NO_PLAN=1`).
 pub const ENV_NO_PLAN: &str = "FOLO_GPU_NO_PLAN";
+/// Environment variable keeping every queue submission on the calling thread (`FOLO_GPU_NO_SUBMIT_THREADS=1`).
+pub const ENV_NO_SUBMIT_THREADS: &str = "FOLO_GPU_NO_SUBMIT_THREADS";
 /// Environment variable overriding [`GpuContext::set_flush_interval`].
 pub const ENV_FLUSH_EVERY: &str = "FOLO_GPU_FLUSH_EVERY";
 /// Default dispatches encoded before auto-submitting the open batch.
@@ -295,7 +299,6 @@ struct Inner {
     trace: Mutex<Vec<TracedOp>>,
     staging: Arc<Mutex<StagingFree>>,
     flush_every: AtomicU32,
-    flush_every_override: AtomicBool,
     wait_spin_ns: AtomicU64,
     profiler: Option<Mutex<Profiler>>,
     pipeline_cache: Option<Arc<crate::pipeline_cache::DiskCache>>,
@@ -307,6 +310,11 @@ struct Inner {
     static_cache: Mutex<StaticCache>,
     plan_epoch: AtomicU64,
     plans_on: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    submit_behind: AtomicBool,
+    /// Started by the first full batch; `None` when no thread could be started.
+    #[cfg(not(target_arch = "wasm32"))]
+    submitter: OnceLock<Option<submit::Submitter>>,
     #[cfg(test)]
     pipeline_sets: AtomicU64,
 }
@@ -371,7 +379,7 @@ impl Drop for Staged {
                 return;
             }
         }
-        ctx.recycle_staging(buf, self.generation);
+        ctx.recycle_after_submits(buf, self.generation);
     }
 }
 
@@ -411,7 +419,7 @@ enum TracedKind {
 pub struct WorkStats {
     /// Compute dispatches encoded.
     pub dispatches: u64,
-    /// Command buffers submitted to the queue.
+    /// Command buffers submitted to the queue, or handed to the submission threads for it.
     pub submissions: u64,
     /// Bind groups created (others reused the cache).
     pub bind_groups: u64,
@@ -447,6 +455,24 @@ static SHARED: OnceLock<std::result::Result<GpuContext, String>> = OnceLock::new
 #[cfg(target_arch = "wasm32")]
 const NO_BLOCKING: &str = "blocking GPU calls are not available in the browser; use the async variants \
      (GpuContext::shared_async, folo_gpu::init_async, folo_gpu::download_async)";
+
+/// The browser has no threads: every batch is submitted by the page's own.
+#[cfg(target_arch = "wasm32")]
+impl GpuContext {
+    /// Always `false` in the browser.
+    pub fn submit_threads(&self) -> bool {
+        false
+    }
+
+    /// Does nothing in the browser.
+    pub fn set_submit_threads(&self, _on: bool) {}
+
+    fn drain_submits(&self) {}
+
+    fn recycle_after_submits(&self, buf: wgpu::Buffer, generation: u64) {
+        self.recycle_staging(buf, generation);
+    }
+}
 
 impl GpuContext {
     pub(crate) fn downgrade(&self) -> WeakGpuContext {
@@ -525,8 +551,9 @@ impl GpuContext {
         self.inner.experimental
     }
 
-    /// The wgpu queue.
+    /// The wgpu queue, holding every batch submitted so far (the open batch needs a [`Self::flush`]).
     pub fn queue(&self) -> &wgpu::Queue {
+        self.drain_submits();
         &self.inner.queue
     }
 
@@ -537,7 +564,6 @@ impl GpuContext {
     /// Auto-submit the open batch after `dispatches` dispatches (clamped to `1..=MAX_DISPATCHES_PER_BATCH`).
     pub fn set_flush_interval(&self, dispatches: u32) {
         self.inner.flush_every.store(dispatches.clamp(1, MAX_DISPATCHES_PER_BATCH), Ordering::Relaxed);
-        self.inner.flush_every_override.store(true, Ordering::Relaxed);
     }
 
     /// Current flush interval ([`GpuContext::set_flush_interval`]).

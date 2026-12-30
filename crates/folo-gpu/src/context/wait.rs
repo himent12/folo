@@ -1,5 +1,6 @@
 //! Device synchronization ([`GpuContext::sync`]), loss-aware polling, and wgpu error draining.
 
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 use super::{FIRST_DISPATCHES_PER_BATCH, GpuContext};
@@ -17,17 +18,53 @@ pub(super) struct DeviceLoss {
     drain_pending: bool,
 }
 
-pub(super) struct DeviceUse<'a>(&'a GpuContext);
+pub(super) struct DeviceUse<'a> {
+    device: &'a wgpu::Device,
+    lost: &'a Mutex<DeviceLoss>,
+}
 
 impl Drop for DeviceUse<'_> {
     fn drop(&mut self) {
-        let mut loss = lock_unpoison(&self.0.inner.lost);
+        let mut loss = lock_unpoison(self.lost);
         loss.active -= 1;
         if loss.active == 0 && loss.destroy_requested {
             drop(loss);
-            self.0.finish_destroy();
+            finish_destroy(self.device, self.lost);
         }
     }
+}
+
+/// [`GpuContext::device_use`] for code that must not hold a context (the submission threads).
+pub(super) fn device_use<'a>(device: &'a wgpu::Device, lost: &'a Mutex<DeviceLoss>) -> Result<DeviceUse<'a>> {
+    let mut loss = lock_unpoison(lost);
+    if let Some(why) = &loss.reason {
+        return Err(GpuError::DeviceLost(why.clone()));
+    }
+    loss.active += 1;
+    Ok(DeviceUse { device, lost })
+}
+
+fn finish_destroy(device: &wgpu::Device, lost: &Mutex<DeviceLoss>) {
+    device.destroy();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        lock_unpoison(lost).drain_pending = true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = lost;
+}
+
+/// The message of a caught panic, or `fallback` when it carries none.
+pub(super) fn panic_message(panic: Box<dyn std::any::Any + Send>, fallback: &str) -> String {
+    match panic.downcast::<String>() {
+        Ok(msg) => *msg,
+        Err(other) => other.downcast_ref::<&str>().map_or_else(|| fallback.to_string(), |s| s.to_string()),
+    }
+}
+
+/// Whether a loss was recorded (or its lock is poisoned).
+pub(super) fn lost(loss: &Mutex<DeviceLoss>) -> bool {
+    loss.lock().map_or(true, |l| l.reason.is_some())
 }
 
 impl GpuContext {
@@ -63,26 +100,13 @@ impl GpuContext {
         loss.reason.get_or_insert_with(|| "Destroyed: explicit device destruction".into());
         if loss.active == 0 {
             drop(loss);
-            self.finish_destroy();
+            finish_destroy(&self.inner.device, &self.inner.lost);
         }
     }
 
     /// Delay teardown while using the queue, running callbacks or borrowing a mapped byte slice.
     pub(super) fn device_use(&self) -> Result<DeviceUse<'_>> {
-        let mut loss = lock_unpoison(&self.inner.lost);
-        if let Some(why) = &loss.reason {
-            return Err(GpuError::DeviceLost(why.clone()));
-        }
-        loss.active += 1;
-        Ok(DeviceUse(self))
-    }
-
-    fn finish_destroy(&self) {
-        self.inner.device.destroy();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            lock_unpoison(&self.inner.lost).drain_pending = true;
-        }
+        device_use(&self.inner.device, &self.inner.lost)
     }
 
     fn record_wait(&self, spun: bool) {
@@ -91,6 +115,7 @@ impl GpuContext {
     }
 
     pub(super) fn wait_idle(&self) -> Result<()> {
+        self.drain_submits();
         let polled = self.spin().and_then(|done| {
             self.record_wait(done);
             if done { Ok(()) } else { self.poll_checked(wgpu::PollType::wait_indefinitely()) }
@@ -173,11 +198,7 @@ impl GpuContext {
         {
             Ok(r) => r.map_err(|e| GpuError::Poll(e.to_string())),
             Err(panic) => {
-                let msg = panic
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_else(|| "Device::poll panicked".into());
+                let msg = panic_message(panic, "Device::poll panicked");
                 let mut lost = lock_unpoison(&self.inner.lost);
                 return Err(GpuError::DeviceLost(lost.reason.get_or_insert(msg).clone()));
             }
@@ -189,7 +210,7 @@ impl GpuContext {
     }
 
     pub(crate) fn is_lost(&self) -> bool {
-        self.inner.lost.lock().map_or(true, |l| l.reason.is_some())
+        lost(&self.inner.lost)
     }
 
     /// Why the device was lost, if it was.

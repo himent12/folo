@@ -24,6 +24,7 @@ mod reduce;
 mod rng;
 mod runtime;
 mod sites;
+mod submit;
 mod vision;
 
 use std::cell::Cell;
