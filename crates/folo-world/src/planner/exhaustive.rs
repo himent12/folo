@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+use folo_core::{Tensor, no_grad};
 use folo_data::world::{Action, ActionSpace};
 
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
@@ -37,7 +38,9 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
     };
     let sequences = exhaustive_sequences(names.len(), config.horizon, config.max_branches)
         .map_err(WorldError::Invalid)?;
-    let share = engine.noise_mode() == BatchedNoiseMode::Shared && sequences.len() > engine.batch_size();
+    let share = config.horizon > 1
+        && engine.noise_mode() == BatchedNoiseMode::Shared
+        && sequences.len() > engine.batch_size();
     let eval = if share && scorer.is_none() {
         engine.restore_state(root_state.clone())?;
         let out = BatchEvalOutput {
@@ -81,7 +84,7 @@ impl<W: WorldModel> PrefixTree<'_, W> {
         while depth < self.config.horizon {
             let children = returns.len() * self.num_actions;
             if children > batch {
-                let parents = self.engine.fork_state();
+                let parents = self.snapshot()?;
                 for start in (0..children).step_by(batch) {
                     self.engine.restore_state(parents.clone())?;
                     let range = start..(start + batch).min(children);
@@ -96,6 +99,19 @@ impl<W: WorldModel> PrefixTree<'_, W> {
         self.out.returns.extend(returns);
         self.out.survivals.extend(survivals);
         Ok(())
+    }
+
+    /// State to return to once other branches have run. Memory is the model's own output tensor, and a model may
+    /// write its next output into the same buffer, so keep a copy. The engine computes the rest itself.
+    fn snapshot(&self) -> Result<BatchedRolloutState> {
+        let mut state = self.engine.fork_state();
+        if let Some(memory) = &mut state.memory {
+            let _ng = no_grad();
+            let copy = Tensor::zeros_like(memory)?;
+            copy.copy_from(memory)?;
+            *memory = copy;
+        }
+        Ok(state)
     }
 
     /// Imagine the given children. Child `c` continues prefix `c / num_actions` with action `c % num_actions`.

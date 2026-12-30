@@ -12,8 +12,8 @@ use crate::engine::{BatchedOmniRolloutEngine, BatchedOmniState, OmniModel};
 use crate::error::{OmniError, Result};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::ops::match_dtype;
-use crate::planner::OmniPlanner;
-use crate::planner::deferred::{ScoreQueue, ScoreSpec};
+use crate::planner::deferred::{ScoreQueue, ScoreSpec, StepScores};
+use crate::planner::{ObjectAwareBranchScorer, OmniPlanner};
 
 use super::super::dist::move_to;
 use super::super::episodes::{
@@ -27,6 +27,23 @@ use super::super::model::validate_action_space_compat;
 use super::super::returns::{compute_imagination_lambda_returns, compute_survival_weights};
 use super::updates::ActorSignal;
 use super::{IterMetrics, OmniRlTrainer, build_rollout_state, ranking, to_dev_1d};
+
+/// Append the objective scores and survival probabilities of consecutive imagined steps.
+fn record_scores(
+    scorer: &ObjectAwareBranchScorer,
+    steps: impl Iterator<Item = Result<StepScores>>,
+    rewards: &mut Vec<Vec<f32>>,
+    alives: &mut Vec<Vec<f32>>,
+) -> Result<()> {
+    for step in steps {
+        let step = step?;
+        let (dets, image_hw) = step.detections.unzip();
+        let scored = scorer.score_batch(dets.as_deref(), image_hw.unwrap_or_default(), &step.rewards)?;
+        rewards.push(scored.into_iter().map(|v| v as f32).collect());
+        alives.push(step.alive_probs.into_iter().map(|v| (v as f32).clamp(0.0, 1.0)).collect());
+    }
+    Ok(())
+}
 
 /// RAII guard restoring [`OmniRlTrainer::rollout_engine`] (noise mode + state) on every exit path,
 /// including errors or panics while lending the engine to [`OmniPlanner`].
@@ -85,11 +102,12 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         //    - Step h == 0 reuses pre-cached episode features (zero perception passes).
         //    - Steps h >= 1 use `FuturePyramid` directly when `use_future_pyramid_features == true`
         //      (zero duplicate encoder + neck passes).
-        //    - When `use_future_pyramid_features == false` on CPU F32 `FullEncode` `FoloOmniModel`
-        //      rollouts, intermediate states `1..H` share one perception pass between policy
-        //      features and the following dynamics step via `prepare_imagination`/`step_imagination`.
-        //    - Rewards, done logits and candidate boxes stay on the device across the horizon and share
-        //      one download with curiosity and target critic values (see `ScoreQueue`).
+        //    - When `use_future_pyramid_features == false`, `FullEncode` rollouts of a pixel-space
+        //      `FoloOmniModel` with an object prior (CPU F32 and GPU) share one perception pass of each
+        //      intermediate state `1..H` between policy features and the following dynamics step via
+        //      `prepare_imagination`/`step_imagination`.
+        //    - Rewards, done logits and candidate boxes stay on the device and share one download with
+        //      curiosity and target critic values, or one per full `ScoreQueue` on longer horizons.
         let sample_cfg = self.cfg.sample;
         let needs_dets = self.scorer.needs_detections();
         let emit_future = needs_dets || self.cfg.use_future_pyramid_features;
@@ -98,7 +116,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let mut step_raw_u: Vec<Tensor> = Vec::with_capacity(h);
         let mut step_rewards: Vec<Vec<f32>> = Vec::with_capacity(h);
         let mut step_alives: Vec<Vec<f32>> = Vec::with_capacity(h);
-        let mut scores = ScoreQueue::default();
+        let nms = self.cfg.nms.clone();
+        let mut scores = ScoreQueue::new(ScoreSpec::new(&self.scorer, &nms, self.cfg.iou_alpha));
 
         {
             let _ng = no_grad();
@@ -154,14 +173,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     step_actions_disc.push(disc);
                 }
 
+                if scores.is_full() {
+                    record_scores(&self.scorer, scores.drain(&[])?.0, &mut step_rewards, &mut step_alives)?;
+                }
                 let step_out = self.engine_mut().step_imagination(
                     &actions,
                     &sample_cfg,
                     emit_future,
                     next_prior.take(),
                 )?;
-                let spec = ScoreSpec::new(&self.scorer, &self.cfg.nms, self.cfg.iou_alpha);
-                scores.push(self.engine(), &step_out, b, spec)?;
+                scores.push(self.engine(), &step_out, b)?;
 
                 cur_feats = if self.cfg.use_future_pyramid_features {
                     let fp = step_out.future_pyramid.as_ref().ok_or_else(|| {
@@ -246,15 +267,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
         let extra: Vec<&Tensor> =
             [&v_packed_dev].into_iter().chain(curiosity_dev_opt.as_ref().map(|(_, t)| t)).collect();
-        let spec = ScoreSpec::new(&self.scorer, &self.cfg.nms, self.cfg.iou_alpha);
-        let (scores, extra) = scores.finish(&extra, spec)?;
-        for step in scores {
-            let (dets, image_hw) = step.detections.unzip();
-            let scored =
-                self.scorer.score_batch(dets.as_deref(), image_hw.unwrap_or_default(), &step.rewards)?;
-            step_rewards.push(scored.into_iter().map(|v| v as f32).collect());
-            step_alives.push(step.alive_probs.into_iter().map(|v| (v as f32).clamp(0.0, 1.0)).collect());
-        }
+        let (scores, extra) = scores.drain(&extra)?;
+        record_scores(&self.scorer, scores, &mut step_rewards, &mut step_alives)?;
 
         let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
         // Rank the configured objectives before adding any critic disagreement.

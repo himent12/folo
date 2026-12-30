@@ -8,10 +8,10 @@ use folo_core::rng::Rng;
 use folo_core::{no_grad, with_autocast};
 use folo_data::mix_seed;
 use folo_data::world::{Action, ActionSpace};
+use folo_world::BatchedNoiseMode;
 use folo_world::planner::{
     best_branch, branch_factor, child_lanes, exhaustive_sequences, expand_beam_actions,
 };
-use folo_world::{BatchedNoiseMode, SampleConfig};
 
 use crate::engine::{BatchedOmniState, OmniModel, OmniRolloutState};
 use crate::error::{OmniError, Result};
@@ -30,6 +30,13 @@ use super::{OmniPlanReport, PlanCtx};
 /// Under shared noise a state depends only on the actions that led to it, so sequences with a common prefix
 /// imagine that prefix once. If one batch holds every sequence that saves nothing, so they roll out in full, as
 /// with independent noise. Both report the same `imagined_steps`.
+///
+/// When every selected lane has the same parent, [`BatchedOmniRolloutEngine::select_branches`] marks the state
+/// as one broadcast root and the next step encodes it once at `B = 1`, as beam search does. GPU kernels can round
+/// differently at another batch size, so returns of such a group can differ from full rollouts (by up to `1.6e-5`
+/// in F16 and `3.6e-7` in F32 so far).
+///
+/// [`BatchedOmniRolloutEngine::select_branches`]: crate::engine::BatchedOmniRolloutEngine::select_branches
 pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<OmniPlanReport> {
     let ActionSpace::Discrete { names } = ctx.action_space else {
         return Err(OmniError::Invalid("Exhaustive planner requires ActionSpace::Discrete".into()));
@@ -37,8 +44,9 @@ pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<
     let config = &ctx.config.planner;
     let sequences =
         exhaustive_sequences(names.len(), config.horizon, config.max_branches).map_err(OmniError::Invalid)?;
-    let share =
-        ctx.engine.noise_mode() == BatchedNoiseMode::Shared && sequences.len() > ctx.engine.batch_size();
+    let share = config.horizon > 1
+        && ctx.engine.noise_mode() == BatchedNoiseMode::Shared
+        && sequences.len() > ctx.engine.batch_size();
     let eval = if share {
         let replicas = ctx.config.uncertainty_replicas.max(1);
         let mut outputs = (0..replicas)
@@ -142,17 +150,14 @@ impl<M: OmniModel> PrefixTree<'_, '_, M> {
             ctx.engine.select_branches(&parents)?;
         }
         let inherit = |v: &[f64]| parents[..active].iter().map(|&p| v[p]).collect();
-        let mut acc =
-            OmniTrajectoryAccumulator::from_initial(inherit(returns), inherit(survivals), ctx.config)?;
+        let acc = OmniTrajectoryAccumulator::from_initial(inherit(returns), inherit(survivals), ctx.config)?;
         let mut scores = RolloutScores::new(ctx);
-        let sample_cfg = *ctx.engine.sample_config();
+        scores.begin_chunk(acc);
         let repeat = ctx.config.planner.action_repeat;
         for r in 0..repeat {
-            let step = ctx.engine.step_batch_latents_with_options(&actions, &sample_cfg, self.emit_future)?;
-            scores.push(ctx.engine, &step, 0, active, depth * repeat + r)?;
+            scores.step(ctx.engine, &actions, self.emit_future, None, depth * repeat + r)?;
         }
-        scores.accumulate(std::slice::from_mut(&mut acc))?;
-        Ok(acc)
+        Ok(scores.finish()?.remove(0))
     }
 }
 
@@ -160,7 +165,6 @@ struct BeamSetup {
     batch_size: usize,
     horizon: usize,
     repeat: usize,
-    sample_cfg: SampleConfig,
     prior_weight: f64,
     discount: f64,
     need_policy_hints: bool,
@@ -187,7 +191,6 @@ impl BeamSetup {
             batch_size: ctx.engine.batch_size(),
             horizon,
             repeat: ctx.config.planner.action_repeat,
-            sample_cfg: *ctx.engine.sample_config(),
             prior_weight,
             discount: f64::from(ctx.config.planner.discount),
             need_policy_hints,
@@ -217,20 +220,18 @@ impl<M: OmniModel> BeamCtx<'_, '_, M> {
     ) -> Result<OmniTrajectoryAccumulator> {
         let pad_action = step_actions[0].clone();
         step_actions.resize(self.setup.batch_size, pad_action);
-        let mut acc =
-            OmniTrajectoryAccumulator::from_initial(init_returns, init_survivals, self.plan.config)?;
         let mut scores = RolloutScores::new(self.plan);
-        for r in 0..self.setup.repeat {
-            let step = self.plan.engine.step_batch_latents_with_options(
-                step_actions,
-                &self.setup.sample_cfg,
-                self.setup.emit_future,
-            )?;
+        scores.begin_chunk(OmniTrajectoryAccumulator::from_initial(
+            init_returns,
+            init_survivals,
+            self.plan.config,
+        )?);
+        let (repeat, emit_future) = (self.setup.repeat, self.setup.emit_future);
+        for r in 0..repeat {
+            scores.step(self.plan.engine, step_actions, emit_future, None, h * repeat + r)?;
             *imagined_steps = imagined_steps.saturating_add(active_lanes);
-            scores.push(self.plan.engine, &step, 0, active_lanes, h * self.setup.repeat + r)?;
         }
-        scores.accumulate(std::slice::from_mut(&mut acc))?;
-        Ok(acc)
+        Ok(scores.finish()?.remove(0))
     }
 
     fn eval_actor_dist(

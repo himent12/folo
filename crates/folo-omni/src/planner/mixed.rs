@@ -360,11 +360,13 @@ fn policy_rollout_from_eval(
 /// branches AND `exp_sequences` exploratory action sequences into the SAME `engine.batch_size()`
 /// GPU rollout chunk(s).
 ///
-/// - When `n_policy + exp_sequences.len() <= engine.batch_size()` (the common `CEM`/`MPPI` case),
-///   eliminates the entire second `B`-batch GPU dynamics rollout, halves `decode_future_head` and
-///   reward/done syncs, evaluates `h = 0` root RL features ONCE at `B = 1` via `root_cache`, and
-///   extracts `h >= 1` policy RL features ONLY for the `chunk_n_pol` policy slots (or directly
-///   from `state.last_future` when `config.fast_future_rl_features` is enabled).
+/// - When `n_policy + exp_sequences.len() <= engine.batch_size()` (the common `CEM`/`MPPI` case), policy
+///   and exploration branches share one dynamics rollout.
+/// - Root RL features are evaluated once at `B = 1` via `root_cache`. Later policy features come from
+///   `state.last_future` with `config.fast_future_rl_features`. Otherwise the whole batch is encoded once
+///   for both the policy and the next dynamics step if [`BatchedOmniRolloutEngine::prepare_imagination`]
+///   allows it, and only the `chunk_n_pol` policy slots are encoded again if not.
+/// - Each policy step waits for its sampled actions. Scores of all chunks wait in [`RolloutScores`].
 /// - Output ordering preserves `[policy_0 (greedy), policy_1..n_policy, exp_0..n_exp]`.
 pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
     ctx: &mut PlanCtx<'_, M>,
@@ -464,7 +466,6 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
 
     // Only the policy's own actions are needed before the horizon ends. Every score waits for one download.
     let mut scores = RolloutScores::new(ctx);
-    let mut accs = Vec::with_capacity(total.div_ceil(batch_size));
     let engine = &mut *ctx.engine;
 
     let mut offset = 0usize;
@@ -486,14 +487,13 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         engine.restore_state(&chunk_root)?;
 
         let mut pol_seqs: Vec<Vec<Action>> = (0..chunk_n_pol).map(|_| Vec::with_capacity(horizon)).collect();
-        accs.push(OmniTrajectoryAccumulator::new(chunk_len, config)?);
+        scores.begin_chunk(OmniTrajectoryAccumulator::new(chunk_len, config)?);
 
         for h in 0..horizon {
             step_actions.clear();
             let mut prior = None;
             if chunk_n_pol > 0 {
-                let actions;
-                (actions, prior) = choose_policy_step_actions(
+                let choice = choose_policy_step_actions(
                     engine,
                     ac,
                     root_cache,
@@ -504,7 +504,9 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
                     include_greedy,
                     true,
                     rng,
-                )?;
+                );
+                let actions;
+                (actions, prior) = scores.settle(choice)?;
                 for (slot, act) in actions.into_iter().enumerate() {
                     pol_seqs[slot].push(act.clone());
                     step_actions.push(act);
@@ -517,9 +519,8 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
             step_actions.resize(batch_size, pad_action);
 
             for r in 0..repeat {
-                let step = engine.step_imagination(&step_actions, &sample_cfg, emit_future, prior.take())?;
+                scores.step(engine, &step_actions, emit_future, prior.take(), h * repeat + r)?;
                 imagined_steps = imagined_steps.saturating_add(chunk_len);
-                scores.push(engine, &step, chunk_idx, chunk_len, h * repeat + r)?;
             }
         }
 
@@ -529,25 +530,27 @@ pub(super) fn evaluate_mixed_omni_trajectories<M: OmniModel>(
         chunk_idx += 1;
     }
 
-    scores.accumulate(&mut accs)?;
-    let eval = OmniTrajectoryAccumulator::finish_all(accs, imagined_steps)?;
+    let eval = OmniTrajectoryAccumulator::finish_all(scores.finish()?, imagined_steps)?;
     Ok(policy_rollout_from_eval(sequences, eval, 0))
 }
 
 #[cfg(test)]
 mod tests {
+    use folo_api::OmniPlanObjective;
     use folo_core::rng::Rng;
     use folo_core::{Tensor, no_grad};
-    use folo_data::world::Action;
+    use folo_data::world::{Action, ActionSpace};
     use folo_nn::Module;
-    use folo_world::{OdeSolver, SampleConfig};
+    use folo_world::{OdeSolver, PlannerConfig, SampleConfig};
 
     use super::{extract_batched_rl_features, extract_batched_slots_rl_features, extract_states_rl_features};
     use crate::engine::{BatchedOmniRolloutEngine, BatchedPriorMode, map_future_pyramid};
     use crate::model::FoloOmniModel;
+    use crate::planner::{OmniPlannerConfig, plan_with_borrowed_engine};
     use crate::rl::features::{extract_rl_features_for_batched_slots, extract_rl_features_from_states};
     use crate::rl::{
-        OmniRlFeatureMode, extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
+        OmniActorCritic, OmniActorCriticConfig, OmniRlFeatureMode,
+        extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
     };
     use crate::test_util::{make_img, max_diff, perturb_zero_inits, tiny_disc_cfg};
 
@@ -559,6 +562,33 @@ mod tests {
         perturb_zero_inits(&m, 0.15, false, &mut rng);
         m.eval();
         m
+    }
+
+    #[test]
+    fn policy_guided_search_shares_perception_with_the_dynamics() {
+        let hits = |object_prior: bool, fast: bool, replicas: usize| {
+            let model = make_model(object_prior, 9040);
+            let ac = OmniActorCriticConfig::for_model(model.config()).with_hidden_dim(16).with_num_layers(1);
+            let ac = OmniActorCritic::new(ac, &mut Rng::seed(3)).unwrap();
+            let sample = SampleConfig::new(OdeSolver::Euler, 1);
+            let mut eng = BatchedOmniRolloutEngine::new(model, sample, 4, 5).unwrap();
+            let space = ActionSpace::Discrete { names: ["a", "b", "c", "d"].map(String::from).to_vec() };
+            let objectives = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+            // Two chunks of three steps. Only the first has policy branches.
+            let cfg = OmniPlannerConfig::new(PlannerConfig::cem(3, 8, 2, 1), objectives)
+                .with_policy_prior_fraction(0.25)
+                .with_fast_future_rl_features(fast)
+                .with_uncertainty_replicas(replicas);
+            plan_with_borrowed_engine(&mut eng, &[make_img(1), make_img(2)], &[], &space, &cfg, Some(&ac), 0)
+                .unwrap();
+            eng.shared_perception_hits
+        };
+        // The root's features are cached, so steps two and three share. Replicas propose actions on one
+        // extra rollout, whose last action needs no step.
+        assert_eq!(hits(true, false, 1), 2);
+        assert_eq!(hits(true, false, 2), 1);
+        assert_eq!(hits(true, true, 1), 0);
+        assert_eq!(hits(false, false, 1), 0);
     }
 
     #[test]

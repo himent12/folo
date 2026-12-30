@@ -1,8 +1,8 @@
 //! Scores of imagined steps that stay on the device until one shared download.
 //!
 //! A blocking readback drains the GPU queue. Rewards, done logits and candidate boxes do not influence an
-//! open-loop rollout, so [`ScoreQueue`] collects them across steps and waits once. Closed-loop search still
-//! waits at each decision, but for all of that decision's outputs together.
+//! open-loop rollout, so [`ScoreQueue`] collects them across steps and waits once per [`MAX_QUEUED_STEPS`].
+//! Closed-loop search still waits at each decision, but for all of that decision's outputs together.
 
 use folo_core::{Device, Tensor};
 use folo_vision::nms::{Detection, NmsConfig};
@@ -135,52 +135,52 @@ impl QueuedStep {
     }
 }
 
-/// Collects the outputs of imagined steps and downloads them in as few waits as its limits allow.
-#[derive(Default)]
-pub(crate) struct ScoreQueue {
+/// Holds the outputs of imagined steps on the device until [`Self::drain`] downloads them together.
+///
+/// Drain a full queue before the next step, not after the last one. Outputs that only exist once the
+/// rollout ends then share the final download.
+pub(crate) struct ScoreQueue<'a> {
+    spec: ScoreSpec<'a>,
     queued: Vec<QueuedStep>,
     queued_bytes: usize,
-    scores: Vec<StepScores>,
 }
 
-impl ScoreQueue {
+impl<'a> ScoreQueue<'a> {
+    pub(crate) fn new(spec: ScoreSpec<'a>) -> Self {
+        Self { spec, queued: Vec::new(), queued_bytes: 0 }
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.queued.len() >= MAX_QUEUED_STEPS || self.queued_bytes >= MAX_QUEUED_BYTES
+    }
+
     /// Queue the first `branches` lanes of `step`.
     pub(crate) fn push<M: OmniModel>(
         &mut self,
         engine: &BatchedOmniRolloutEngine<M>,
         step: &BatchedOmniStep,
         branches: usize,
-        spec: ScoreSpec<'_>,
     ) -> Result<()> {
-        let step = QueuedStep::new(engine, step, branches, spec)?;
+        let step = QueuedStep::new(engine, step, branches, self.spec)?;
         self.queued_bytes = self.queued_bytes.saturating_add(step.bytes());
         self.queued.push(step);
-        if self.queued.len() >= MAX_QUEUED_STEPS || self.queued_bytes >= MAX_QUEUED_BYTES {
-            self.flush(&[], spec)?;
-        }
         Ok(())
     }
 
-    fn flush(&mut self, extra: &[&Tensor], spec: ScoreSpec<'_>) -> Result<Vec<Tensor>> {
+    /// Empty the queue with one wait. Returns the scores of its steps, each decoded when it is read, and
+    /// host copies of `extra`.
+    pub(crate) fn drain(
+        &mut self,
+        extra: &[&Tensor],
+    ) -> Result<(impl Iterator<Item = Result<StepScores>> + use<'a>, Vec<Tensor>)> {
         let queued = std::mem::take(&mut self.queued);
         self.queued_bytes = 0;
         let tensors: Vec<&Tensor> =
             queued.iter().flat_map(QueuedStep::tensors).chain(extra.iter().copied()).collect();
-        let mut host = download_many_to_host(&tensors)?.into_iter();
-        for step in queued {
-            self.scores.push(step.decode(&mut host, spec)?);
-        }
-        Ok(host.collect())
-    }
-
-    /// Scores of every pushed step in order, and host copies of `extra` from the same download.
-    pub(crate) fn finish(
-        mut self,
-        extra: &[&Tensor],
-        spec: ScoreSpec<'_>,
-    ) -> Result<(Vec<StepScores>, Vec<Tensor>)> {
-        let extra = self.flush(extra, spec)?;
-        Ok((self.scores, extra))
+        let mut host = download_many_to_host(&tensors)?;
+        let extra = host.split_off(host.len() - extra.len());
+        let (spec, mut host) = (self.spec, host.into_iter());
+        Ok((queued.into_iter().map(move |step| step.decode(&mut host, spec)), extra))
     }
 }
 

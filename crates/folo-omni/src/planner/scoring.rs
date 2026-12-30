@@ -9,7 +9,8 @@ use folo_world::{BatchedNoiseMode, PlannerConfig, WorldValueHead};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
-    BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode, OmniModel,
+    BatchedOmniRolloutEngine, BatchedOmniState, BatchedOmniStep, BatchedPriorMode, ImaginationPrior,
+    OmniModel,
 };
 use crate::error::{OmniError, Result, check_fields, check_mul_usize, check_nonneg_f32, ensure_omni};
 use crate::model::fast_infer::host_tensor_to_f32_vec;
@@ -311,20 +312,20 @@ impl OmniTrajectoryAccumulator {
     }
 }
 
-/// Rollout steps of one or more candidate chunks. Scores and terminal critics stay on the device until
-/// [`Self::accumulate`], which waits once per queue flush.
+/// Rolls out candidate chunks and adds up their scores. Steps and terminal critics stay on the device until
+/// the queue is full or the search needs the returns.
 pub(super) struct RolloutScores<'a> {
     config: &'a OmniPlannerConfig,
     scorer: &'a ObjectAwareBranchScorer,
     value_head: Option<&'a WorldValueHead>,
     actor_critic: Option<&'a OmniActorCritic>,
-    spec: ScoreSpec<'a>,
-    queue: ScoreQueue,
-    steps: Vec<QueuedStep>,
+    queue: ScoreQueue<'a>,
+    /// One entry per queued step.
+    pending: Vec<PendingStep>,
+    chunks: Vec<OmniTrajectoryAccumulator>,
 }
 
-/// Which accumulator and rollout step a queued entry belongs to.
-struct QueuedStep {
+struct PendingStep {
     chunk: usize,
     rollout_step: usize,
     terminal: Option<TerminalEvalTensors>,
@@ -332,32 +333,61 @@ struct QueuedStep {
 
 impl<'a> RolloutScores<'a> {
     pub(super) fn new<M: OmniModel>(ctx: &super::PlanCtx<'a, M>) -> Self {
+        let spec = ScoreSpec::new(ctx.scorer, &ctx.config.nms, ctx.config.iou_alpha);
         Self {
             config: ctx.config,
             scorer: ctx.scorer,
             value_head: ctx.value_head,
             actor_critic: ctx.actor_critic,
-            spec: ScoreSpec::new(ctx.scorer, &ctx.config.nms, ctx.config.iou_alpha),
-            queue: ScoreQueue::default(),
-            steps: Vec::new(),
+            queue: ScoreQueue::new(spec),
+            pending: Vec::new(),
+            chunks: Vec::new(),
         }
     }
 
-    /// Queue `step`, which `engine` has just taken, for the first `branches` lanes of candidate `chunk`.
-    pub(super) fn push<M: OmniModel>(
+    /// Add the scores of the following steps to `acc`. Its branches occupy the leading engine lanes.
+    pub(super) fn begin_chunk(&mut self, acc: OmniTrajectoryAccumulator) {
+        self.chunks.push(acc);
+    }
+
+    /// Imagine one step of the current chunk and queue its scores.
+    pub(super) fn step<M: OmniModel>(
         &mut self,
-        engine: &BatchedOmniRolloutEngine<M>,
-        step: &BatchedOmniStep,
-        chunk: usize,
-        branches: usize,
+        engine: &mut BatchedOmniRolloutEngine<M>,
+        actions: &[Action],
+        emit_future: bool,
+        prior: Option<ImaginationPrior>,
         rollout_step: usize,
     ) -> Result<()> {
+        // A bad score must surface before a step that would overflow a caller-supplied counter.
+        if self.queue.is_full()
+            || engine.state().step == u64::MAX
+            || engine.state().philox_counter == u64::MAX
+        {
+            self.flush()?;
+        }
+        let queued = self.step_and_queue(engine, actions, emit_future, prior, rollout_step);
+        self.settle(queued)
+    }
+
+    fn step_and_queue<M: OmniModel>(
+        &mut self,
+        engine: &mut BatchedOmniRolloutEngine<M>,
+        actions: &[Action],
+        emit_future: bool,
+        prior: Option<ImaginationPrior>,
+        rollout_step: usize,
+    ) -> Result<()> {
+        let sample_cfg = *engine.sample_config();
+        let step = engine.step_imagination(actions, &sample_cfg, emit_future, prior)?;
+        let chunk = self.chunks.len() - 1;
+        let branches = self.chunks[chunk].returns.len();
         let planner = &self.config.planner;
         let terminal =
             if rollout_step.saturating_add(1) == planner.horizon.saturating_mul(planner.action_repeat) {
                 evaluate_terminal_eval_opt(
                     engine,
-                    step,
+                    &step,
                     branches,
                     self.config,
                     self.value_head,
@@ -366,35 +396,42 @@ impl<'a> RolloutScores<'a> {
             } else {
                 None
             };
-        self.queue.push(engine, step, branches, self.spec)?;
-        self.steps.push(QueuedStep { chunk, rollout_step, terminal });
+        self.queue.push(engine, &step, branches)?;
+        self.pending.push(PendingStep { chunk, rollout_step, terminal });
         Ok(())
     }
 
-    /// Download what is still queued and add every step to the accumulator of its chunk, in push order.
-    pub(super) fn accumulate(self, accs: &mut [OmniTrajectoryAccumulator]) -> Result<()> {
-        let extra: Vec<&Tensor> = self
-            .steps
+    /// Pass `result` on, but report a bad score of an earlier step before a failure that followed it.
+    pub(super) fn settle<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.flush()?;
+        }
+        result
+    }
+
+    /// Wait for the queued steps and add them up in order.
+    fn flush(&mut self) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        let extra: Vec<&Tensor> = pending
             .iter()
             .filter_map(|s| s.terminal.as_ref())
             .flat_map(TerminalEvalTensors::tensors)
             .collect();
-        let (scores, extra) = self.queue.finish(&extra, self.spec)?;
+        let (scores, extra) = self.queue.drain(&extra)?;
         let mut extra = extra.into_iter();
-        for (step, scores) in self.steps.iter().zip(&scores) {
-            let acc = &mut accs[step.chunk];
-            let branches = scores.done_probs.len();
-            ensure_omni!(
-                branches == acc.returns.len(),
-                "RolloutScores: chunk {} has {} branches but step {} scored {branches}",
-                step.chunk,
-                acc.returns.len(),
-                step.rollout_step
-            );
-            let terminal = step.terminal.as_ref().map(|t| t.decode(&mut extra, branches)).transpose()?;
-            acc.accumulate_scores(step.rollout_step, scores, self.scorer, self.config, terminal.as_ref())?;
+        for (step, scores) in pending.iter().zip(scores) {
+            let (scores, acc) = (scores?, &mut self.chunks[step.chunk]);
+            let terminal =
+                step.terminal.as_ref().map(|t| t.decode(&mut extra, acc.returns.len())).transpose()?;
+            acc.accumulate_scores(step.rollout_step, &scores, self.scorer, self.config, terminal.as_ref())?;
         }
         Ok(())
+    }
+
+    /// Accumulators of every chunk in the order they began.
+    pub(super) fn finish(mut self) -> Result<Vec<OmniTrajectoryAccumulator>> {
+        self.flush()?;
+        Ok(self.chunks)
     }
 }
 
@@ -628,9 +665,7 @@ pub(super) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
     let horizon = sequences[0].len();
     let repeat = pcfg.action_repeat;
     let emit_future = should_emit_future(engine, config, scorer, value_head, actor_critic, false);
-    let sample_cfg = *engine.sample_config();
 
-    let mut accs = Vec::with_capacity(sequences.len().div_ceil(batch_size));
     let mut imagined_steps = 0usize;
     let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
 
@@ -640,17 +675,15 @@ pub(super) fn evaluate_omni_trajectories_single_replica<M: OmniModel>(
             chunk_root.seed = mix_seed(&[root_state.seed, iter_tag, chunk_idx as u64, 0x4D50_4349]);
         }
         engine.restore_state(&chunk_root)?;
-        accs.push(OmniTrajectoryAccumulator::new(chunk.len(), config)?);
+        scores.begin_chunk(OmniTrajectoryAccumulator::new(chunk.len(), config)?);
 
         for h in 0..horizon {
             fill_step_actions(&mut step_actions, chunk, h, batch_size);
             for r in 0..repeat {
-                let step = engine.step_batch_latents_with_options(&step_actions, &sample_cfg, emit_future)?;
+                scores.step(engine, &step_actions, emit_future, None, h * repeat + r)?;
                 imagined_steps = imagined_steps.saturating_add(chunk.len());
-                scores.push(engine, &step, chunk_idx, chunk.len(), h * repeat + r)?;
             }
         }
     }
-    scores.accumulate(&mut accs)?;
-    OmniTrajectoryAccumulator::finish_all(accs, imagined_steps)
+    OmniTrajectoryAccumulator::finish_all(scores.finish()?, imagined_steps)
 }

@@ -101,8 +101,12 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             u64::from(memory_idx.is_some()),
             u64::from(grounding),
         ];
-        let geometry =
-            geospatial_static_externals(h / 8, w / 8, omni.config().num_classes, self.device, mode)?;
+        // Plain pooling reads no coordinate grids.
+        let geometry = if mode == OmniRlFeatureMode::LegacyPool {
+            Vec::new()
+        } else {
+            geospatial_static_externals(h / 8, w / 8, omni.config().num_classes, self.device, mode)?
+        };
         let list_ext = |f: &mut dyn FnMut(&Tensor)| self.externals.iter().chain(&geometry).for_each(f);
         let outs = self.perception_plans.run_many::<OmniError>(&key, &inputs, &list_ext, |ins| {
             let ctx = omni.extract_perception_context_with_prev_n3(ins[0], prev_idx.map(|i| ins[i]))?;
@@ -136,7 +140,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use folo_core::rng::Rng;
     use folo_core::{DType, Tensor, no_grad};

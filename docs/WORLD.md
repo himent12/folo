@@ -1426,8 +1426,10 @@ of a single transition. MPPI still verifies an unsampled nominal sequence.
 action prefix once under shared noise, because a state then depends only on the actions that led
 to it. Four actions over four steps take `4 + 16 + 64 + 256 = 340` branch steps, not `4 × 256 = 1024`.
 It drains the scores after each step of the tree. Independent noise, custom scorers and searches
-that fit in one batch still roll every sequence out in full and drain at chunk boundaries. `PlanResult::imagined_steps` counts the
-transitions of all evaluated sequences either way, 1024 here.
+over one step or that fit in one batch still roll every sequence out in full and drain at chunk
+boundaries. The search copies a prefix's recurrent memory before it branches, so a model may reuse its
+memory output buffers. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
+either way, 1024 here.
 
 Each queued pair contains the symlog reward and two termination logits. With batch width
 `B`, the queue holds at most `16 × 3 × B` F32 elements (6 KiB at B=32), excluding allocator
@@ -1498,7 +1500,8 @@ and the change is the median of per-round ratios. Every return was identical.
 
 The search waits more often because it reads the scores of every tree step: 7 times per decision
 instead of 4 at batch 64, and 22 instead of 16 at batch 16. The code of the other planners did not
-change, and their results moved between −10% and +14% in the same runs, so the GPU was busy.
+change, yet their results moved between −10% and +14% in the same runs. The cause is unknown, so treat
+changes of that size as inconclusive.
 
 ### Batched GPU evaluation (`WorldEvaluator`, `eval_batch_size = 1` vs `4` vs `8`)
 

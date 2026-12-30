@@ -1298,16 +1298,23 @@ candidate proposals (`policy_prior_fraction`, default `0.25` when an `OmniActorC
 
 **When the search waits for the GPU.** A blocking readback drains the queue, so the planner reads scores only when
 a decision needs them. Rewards, done logits and candidate boxes of an open-loop rollout stay on the device and share
-one `download_many` with the terminal critic ([`deferred.rs`](../crates/folo-omni/src/planner/deferred.rs)). CEM and MPPI
-wait once per evaluated candidate set, across all its chunks. Beam search waits once per level. A policy-guided rollout
-also waits for the actor at each step, because the next action depends on it. The queue downloads early after 16 steps
-or 64 MiB of candidates. NMS and objective scoring then run on the CPU in the original order. A non-finite score can
-surface after later steps have run, but the search still fails, restores the previous rollout state and keeps its warm
-start.
+one `download_many` with the terminal critic ([`deferred.rs`](../crates/folo-omni/src/planner/deferred.rs)). The queue
+holds 16 batched steps or about 64 MiB of candidates and is emptied before the step that would exceed that. So CEM and
+MPPI wait once for a candidate set of up to 16 batched steps, counted across its chunks and action repeats, and once
+more for every further 16. Beam search waits at least once per level, and a prefix-sharing search at least once per
+batch of tree children. A policy-guided rollout also waits for the actor at each step, because the next action depends on
+it. NMS and objective scoring then run on the CPU in the original order, and only the running returns are kept. A
+non-finite score can surface after later steps have run, but the search still fails, restores the previous rollout state
+and keeps its warm start.
 
 **Exhaustive search shares prefixes.** Under shared noise a state depends only on the actions that led to it, so
 `Exhaustive` rolls out each distinct prefix once. Four actions over three steps take `4 + 16 + 64 = 84` branch steps, not
-`3 × 64 = 192`. Independent noise still rolls out every full sequence, and so does a search that fits in one batch.
+`3 × 64 = 192`. Independent noise still rolls out every full sequence, and so does a search over one step or one that
+fits in one batch.
+
+A group of branches with one parent is encoded once at batch size one, as in beam search. GPU kernels can round
+differently at another batch size, so the returns of such a group can differ slightly from full rollouts. The largest
+differences measured so far are `1.6e-5` in F16 and `3.6e-7` in F32. They are observations, not a guaranteed bound.
 
 ### Unsupervised test-time venue adaptation (`venue_adapt`)
 Because `FoloOmniModel`, `LatentOmniModel`, and `WorldVae` use pure `GroupNorm` (zero `BatchNorm2d` layers), adapting
@@ -1342,8 +1349,9 @@ GroupNorm-native, `wasm32`-clean utilities in `crates/folo-omni/src/engine/venue
 `crates/folo-omni/src/rl/` trains an object- and memory-aware Actor-Critic (`OmniActorCritic`) directly inside
 `FoloOmniModel` / `LatentOmniModel` imagination rollouts (`BatchedOmniRolloutEngine`).
 
-When `use_future_pyramid_features = false`, the trainer and policy-guided `OmniPlanner` rollouts share
-one encoding of each intermediate frame between the policy and the next dynamics step
+The trainer with `use_future_pyramid_features = false` and policy-guided `OmniPlanner` rollouts with
+`fast_future_rl_features = false` (the default) share one encoding of each intermediate frame between the
+policy and the next dynamics step
 ([`policy.rs`](../crates/folo-omni/src/engine/batched/policy.rs)). This applies to frozen pixel-space
 `FoloOmniModel` rollouts with `FullEncode` and an object prior, on CPU F32 and on native GPUs. On a GPU
 the shared pass is one recorded plan. Policy features are pooled with the updated memory, and only the
@@ -1352,7 +1360,8 @@ features come from replay. The final frame supplies bootstrap and optional curio
 preparing another dynamics prior.
 
 Predicted rewards, done logits, candidate boxes, curiosity and target critic values share one download
-after the horizon. Sampled actions are still read at each step.
+after a horizon of up to 16 steps, or about 64 MiB of candidates. A longer horizon adds a download for
+each full queue. Sampled actions are still read at each step.
 
 For batch size `B` and horizon `H`, sharing reduces full perception rows per iteration from
 `2 × B × H` to `B × (H + 1)`, excluding the unchanged reset P3 pass. Horizon one saves no work.
@@ -2315,7 +2324,7 @@ cargo run --release --bin omni-arena -- --device gpu --env both --tensor-cores
 #### 6. Shared readbacks, prefixes and perception in MPC and imagination RL
 
 `benches/imagination.rs` measures whole decisions and training iterations with object-aware rewards or a policy. The
-table compares `9df079155` with the version that [waits once per decision](#omniplanner--objectawarebranchscorer-object-aware--policy-guided-gpu-mpc),
+table compares `9df079155` with the version that [keeps scores on the device](#omniplanner--objectawarebranchscorer-object-aware--policy-guided-gpu-mpc),
 shares action prefixes and shares perception with the policy. Values are medians in ms on an RTX 4080 SUPER (Vulkan,
 Windows). The change is the median of per-round ratios, so it can differ from the ratio of the two medians.
 
@@ -2333,7 +2342,10 @@ Windows). The change is the median of per-round ratios, so it can differ from th
 | RL iteration, future-pyramid features | 85.08 | 87.07 | +2% | 3/7 | 0% | 2/5 | 16 → 16 |
 | CEM, reward (control) | 157.38 | 152.65 | −2% | 5/7 | −10% | 4/5 | 2 → 2 |
 
-The control runs the same GPU work in both versions, so its −10% in F32 is noise from other jobs on the shared GPU. Treat
+For CEM with objects, the median over all rounds fell from 185.16 to 87.28 ms, but the median round was only 23% faster.
+Go by the change, which compares runs made next to each other.
+
+The control dispatches the same GPU work in both versions and still moved by −10% in F32. The cause is unknown. Treat
 changes of that size as inconclusive, along with beam search and the reward-and-policy case. A shorter F16 recheck of
 four rounds again favored exhaustive search (−49%), CEM (−39%) and MPPI (−24%), but the reward-only RL iteration read
 +7% and the control −19%. Plans, returns and trained
