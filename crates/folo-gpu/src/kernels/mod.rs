@@ -30,6 +30,7 @@
 //!   `group_norm/`: fused F32/F16 GroupNorm (+ optional FiLM + GELU/SiLU); `swiglu.rs`: fused F32/F16 SwiGLU;
 //!   `rope/`: fused F32/F16 2-D spatial RoPE (`rope2d`) and fused QKV+QK-RMSNorm+RoPE2d (`qkv.rs`);
 //!   `flash_attn/`: fused online-softmax FlashAttention forward + backward (Tensor-Core `coop_f16` + portable);
+//!   `vit/`: fused differentiable ViT QKV head split/pack and divisible window partition/unpartition;
 //!   `rng.rs`: deterministic Philox-4x32-10 PRNG;
 //!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing, detection-head candidates, WebGPU-portable single-dispatch inference
@@ -80,6 +81,7 @@ pub mod softmax_bwd;
 pub mod strided;
 pub mod swiglu;
 pub mod vision;
+pub mod vit;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -158,6 +160,7 @@ pub(crate) fn all_defs() -> impl Iterator<Item = &'static KernelDef> {
         strided::DEFS,
         &[swiglu::DEFS],
         &[vision::DEFS],
+        &[vit::DEFS],
     ];
     MODULES.iter().flat_map(|&groups| groups).flat_map(|&defs| defs).copied()
 }
@@ -499,10 +502,8 @@ pub(crate) fn wg256_reduce_sums(
 
 /// Fails unless `ctx` supports at least `need` storage buffer bindings per compute stage.
 pub(crate) fn check_storage_slots(ctx: &GpuContext, need: u32, op: &'static str) -> Result<()> {
-    limit_error_if!(
-        ctx.caps().max_storage_buffers < need,
-        format!("{op}: requires {need} storage buffers, adapter supports {}", ctx.caps().max_storage_buffers)
-    );
+    let slots = crate::backend::ctx_storage_slots(ctx);
+    limit_error_if!(slots < need, format!("{op}: requires {need} storage buffers, adapter supports {slots}"));
     Ok(())
 }
 

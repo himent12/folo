@@ -308,10 +308,11 @@ impl VitBlock {
         attn_dt: DType,
     ) -> Result<Tensor> {
         let blk = self.shallow_clone();
-        // Checkpoint forward runs under `with_no_grad` while backward recomputation runs under
-        // `with_grad`; disable inference-only residual fusion so both passes execute identically.
+        // Fused QKV/windowed attention and LayerScale residual/LayerNorm ops support both `no_grad`
+        // forward and `with_grad` recomputation; pass `in_checkpoint = true` so adapters with fewer
+        // than 9 storage buffer slots degrade identically in both passes.
         folo_nn::checkpoint_module(self, &[x], move |xs| {
-            blk.forward_tokens_impl(&xs[0], gh, gw, num_reg, attn_dt, false)
+            blk.forward_tokens_impl(&xs[0], gh, gw, num_reg, attn_dt, true)
         })
     }
 
@@ -370,7 +371,7 @@ impl VitBlock {
         num_reg: usize,
         attn_dt: DType,
     ) -> Result<Tensor> {
-        self.forward_tokens_impl(x, gh, gw, num_reg, attn_dt, true)
+        self.forward_tokens_impl(x, gh, gw, num_reg, attn_dt, false)
     }
 
     fn forward_tokens_impl(
@@ -380,7 +381,7 @@ impl VitBlock {
         gw: usize,
         num_reg: usize,
         attn_dt: DType,
-        allow_fused: bool,
+        in_checkpoint: bool,
     ) -> Result<Tensor> {
         let (b, total_n, c) = x
             .dims3()
@@ -416,7 +417,17 @@ impl VitBlock {
                 cached_window_mask(&self.window_mask_cache, qkv.device(), gh, gw, self.window_size, num_reg)
             })
             .transpose()?;
+        let slots = folo_gpu::effective_storage_slots(x.device()).unwrap_or(0);
+        let (fuse_attn, fuse_nr, fuse_add) =
+            (!in_checkpoint || slots >= 8, !in_checkpoint || slots >= 9, !in_checkpoint || slots >= 7);
         let attn = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+            let win_opt = (!wp.is_global() && !wp.is_padded()).then_some((gh, gw, wp.wh, wp.ww, num_reg));
+            if fuse_attn
+                && (wp.is_global() || !wp.is_padded())
+                && let Some(y) = folo_gpu::try_vit_qkv_flash_attn(&qkv, self.heads, scale, win_opt)?
+            {
+                return Ok(y);
+            }
             if wp.is_global() {
                 return self.run_flash_attn(&qkv, b, total_n, scale);
             }
@@ -478,32 +489,42 @@ impl VitBlock {
             }
         })?;
 
-        let gpu_infer = allow_fused
-            && !folo_core::is_grad_enabled()
-            && folo_core::autocast_dtype().is_none()
-            && x.device().is_gpu()
-            && x.dtype() == DType::F32;
-        let (t1, fc1_in) = if gpu_infer {
-            let proj_in = align_input_dtype(&attn, self.proj.weight.dtype())?;
-            let (proj_d, proj_b) = linear_no_bias_gpu(&self.proj, &proj_in)?;
-            if let Some((Some(t1_f), n2_f)) = folo_gpu::try_norm_residual_affine(
-                x,
-                &proj_d,
-                proj_b,
-                Some(&self.ls1),
-                self.norm2.weight.as_ref(),
-                self.norm2.bias.as_ref(),
-                self.norm2.epsilon() as f32,
-                true,
-                self.fc1.weight.dtype(),
-            )? {
+        let gpu_fused = x.device().is_gpu() && x.dtype() == DType::F32;
+        let finish_res = |base: &Tensor, d: Tensor, b: Option<&Tensor>, ls: &Tensor| -> Result<Tensor> {
+            if fuse_add && let Some(y) = folo_gpu::try_gated_residual_add(base, &d, b, Some(ls), DType::F32)?
+            {
+                return Ok(y);
+            }
+            let d32 = match b {
+                Some(b) => folo_core::with_autocast(false, || to_f32(d)?.add(&to_f32(b.clone())?))?,
+                None => to_f32(d)?,
+            };
+            res_scale(base, &d32, ls)
+        };
+        let (t1, fc1_in) = if gpu_fused && (fuse_nr || fuse_add) {
+            let (proj_d, proj_b) =
+                linear_no_bias_gpu(&self.proj, &align_input_dtype(&attn, self.proj.weight.dtype())?)?;
+            // Keep `n2` in `F32` under active AMP (matching `align_input_dtype`) so `fc1` backward
+            // computes `d_n2` in `F32` and scaled gradients never overflow `F16`.
+            let active_ac =
+                folo_core::autocast_dtype().is_some() && folo_core::backend::computes_f16(x.device());
+            let n2_dt = if active_ac { DType::F32 } else { self.fc1.weight.dtype() };
+            if fuse_nr
+                && let Some((Some(t1_f), n2_f)) = folo_gpu::try_norm_residual_affine(
+                    x,
+                    &proj_d,
+                    proj_b,
+                    Some(&self.ls1),
+                    self.norm2.weight.as_ref(),
+                    self.norm2.bias.as_ref(),
+                    self.norm2.epsilon() as f32,
+                    true,
+                    n2_dt,
+                )?
+            {
                 (t1_f, n2_f)
             } else {
-                let p_out = match proj_b {
-                    Some(b) => proj_d.add(b)?,
-                    None => proj_d,
-                };
-                let t1 = res_scale(x, &to_f32(p_out)?, &self.ls1)?;
+                let t1 = finish_res(x, proj_d, proj_b, &self.ls1)?;
                 let n2 = align_input_dtype(&layer_norm_f32(&self.norm2, &t1)?, self.fc1.weight.dtype())?;
                 (t1, n2)
             }
@@ -513,19 +534,10 @@ impl VitBlock {
             (t1, n2)
         };
         let h = to_dtype_if_needed(self.fc1.forward(&fc1_in)?, attn_dt)?.gelu()?;
-        if gpu_infer {
-            let fc2_in = align_input_dtype(&h, self.fc2.weight.dtype())?;
-            let (fc2_d, fc2_b) = linear_no_bias_gpu(&self.fc2, &fc2_in)?;
-            if let Some(y) =
-                folo_gpu::try_gated_residual_add(&t1, &fc2_d, fc2_b, Some(&self.ls2), DType::F32)?
-            {
-                return Ok(y);
-            }
-            let f2_out = match fc2_b {
-                Some(b) => fc2_d.add(b)?,
-                None => fc2_d,
-            };
-            return res_scale(&t1, &to_f32(f2_out)?, &self.ls2);
+        if gpu_fused && fuse_add {
+            let (fc2_d, fc2_b) =
+                linear_no_bias_gpu(&self.fc2, &align_input_dtype(&h, self.fc2.weight.dtype())?)?;
+            return finish_res(&t1, fc2_d, fc2_b, &self.ls2);
         }
         res_scale(&t1, &to_f32(lin(&self.fc2, &h)?)?, &self.ls2)
     }

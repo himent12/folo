@@ -26,10 +26,16 @@
 
 mod adaln;
 mod residual;
+mod residual_bwd;
 mod shader;
 
 pub use adaln::{AdalnBuf, layer_norm_adaln_backward, layer_norm_adaln_forward};
-pub use residual::{GatedResAddConfig, NormResConfig, gated_residual_add, norm_residual_forward};
+pub use residual::{
+    GatedResAddConfig, NormResConfig, gated_residual_add, norm_residual_forward, norm_residual_train_forward,
+};
+pub use residual_bwd::{
+    GatedResBwdConfig, NormResLnBwdConfig, gated_residual_add_backward, norm_residual_ln_backward,
+};
 pub(super) use shader::{LANE_HELPERS, REDUCE_EXTRA_PORTABLE, REDUCE_EXTRA_SG, row_norm_common};
 
 use super::{
@@ -47,9 +53,9 @@ pub(super) const NORM_ROW_CACHE_MAX: usize = 1024;
 /// Max per-row units handled by one 32-lane subgroup (4 units × 32 lanes = 128 units; `d <= 512` with `VEC4`).
 pub(crate) const NORM_WARP_CACHE_MAX: usize = 128;
 /// Minimum `outer` rows before splitting `dweight` / `dbias` / AdaLN column reduction.
-pub(super) const DWB_SPLIT_MIN_OUTER: usize = 256;
+pub(crate) const DWB_SPLIT_MIN_OUTER: usize = 256;
 /// Minimum rows per split chunk for `dweight` / `dbias` / AdaLN column reduction.
-pub(super) const DWB_MIN_CHUNK: usize = 32;
+pub(crate) const DWB_MIN_CHUNK: usize = 32;
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -65,8 +71,12 @@ static NORM_BWD_PARAM: KernelDef = KernelDef::generated("norm_bwd_param", &[R, R
 });
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(super) static DEFS: &[super::KernelGroup] =
-    &[&[&NORM_FWD, &NORM_BWD_DX, &NORM_BWD_DWB, &NORM_BWD_PARAM], adaln::ADALN_DEFS, residual::RESIDUAL_DEFS];
+pub(super) static DEFS: &[super::KernelGroup] = &[
+    &[&NORM_FWD, &NORM_BWD_DX, &NORM_BWD_DWB, &NORM_BWD_PARAM],
+    adaln::ADALN_DEFS,
+    residual::RESIDUAL_DEFS,
+    residual_bwd::RESIDUAL_BWD_DEFS,
+];
 
 pub(super) fn check_eps(eps: f32, op: &'static str) -> Result<()> {
     if !eps.is_finite() || eps < 0.0 {

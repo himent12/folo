@@ -18,6 +18,7 @@ mod sparse_geo_bias;
 mod storage;
 mod validate;
 mod vision;
+mod vit;
 mod ws_repconv;
 pub use storage::poison_uninit;
 
@@ -48,11 +49,14 @@ pub use self::sites::{
 };
 pub use self::sparse_gather::try_gather_last_shared;
 pub use self::sparse_geo_bias::try_sparse_geo_bias;
-pub(crate) use self::vision::ctx_storage_limit;
 pub use self::vision::{
-    color_feedback, detect_candidates_with_stats, effective_storage_limit, group_norm_film_act,
-    motion_feedback, qk_rmsnorm_rope2d, set_storage_preflight_cap, storage_fits_limit, try_forecast_midpoint,
-    try_project_upcat2x, try_sppf_maxpool3,
+    color_feedback, detect_candidates_with_stats, effective_storage_limit, effective_storage_slots,
+    group_norm_film_act, motion_feedback, qk_rmsnorm_rope2d, set_storage_preflight_cap,
+    set_storage_slots_cap, storage_fits_limit, try_forecast_midpoint, try_project_upcat2x, try_sppf_maxpool3,
+};
+pub(crate) use self::vision::{ctx_storage_limit, ctx_storage_slots};
+pub use self::vit::{
+    try_qkv_split_heads, try_vit_qkv_flash_attn, try_vit_window_qkv_split, try_vit_window_unpartition,
 };
 pub use self::ws_repconv::{try_ws_repconv_fold, ws_repconv_fold};
 use crate::context::{GpuContext, WeakGpuContext};

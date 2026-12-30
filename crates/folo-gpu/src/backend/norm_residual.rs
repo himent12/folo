@@ -1,20 +1,77 @@
-//! High-level inference-only GPU tensor wrappers for fused `Gated-Residual (+ optional delta_bias) +
-//! LayerNorm/AdaLN` (`norm_res_fwd`) and `Gated-Residual Add (+ optional delta_bias)` (`gated_res_add`).
+//! High-level GPU tensor wrappers for fused `Gated-Residual (+ optional delta_bias) +
+//! LayerNorm/AdaLN` (`norm_res_fwd` / `norm_res_train_fwd`) and `Gated-Residual Add (+ optional
+//! delta_bias)` (`gated_res_add` / `gated_res_bwd`).
+//!
+//! - [`try_gated_residual_add`] and [`try_norm_residual_affine`] support BOTH inference (`no_grad`,
+//!   `ForwardPlans`) and differentiable training (`is_grad_enabled()`, saving only compact native-dtype
+//!   operands via [`Tensor::custom_op_only_saved`]).
+//! - [`try_norm_residual_adaln`] and [`try_gated_residual_add_nchw`] remain inference-only.
 
-use folo_core::{DType as CoreDType, Result, Tensor};
+use folo_core::{DType as CoreDType, Device, Error, Result, Shape, Tensor, no_grad};
 
 use super::convert::{Core, kdt};
 use super::storage::{OwnedDense, alloc_poison_min4, owned_dense_tensor, strided_row_layout};
-use super::validate::{check_layout_fits, ctx_ready, storage_bytes_fit};
+use super::validate::{check_device_eq, check_layout_fits, check_shape_eq, ctx_ready, storage_bytes_fit};
 use super::{raw_storage_buf, tensor_from_buffer};
 use crate::context::GpuContext;
 use crate::kernels::layer_norm::{
-    AdalnBuf, GatedResAddConfig, NormResConfig, gated_residual_add, norm_residual_forward,
+    AdalnBuf, DWB_MIN_CHUNK, DWB_SPLIT_MIN_OUTER, GatedResAddConfig, GatedResBwdConfig, NormResConfig,
+    NormResLnBwdConfig, gated_residual_add, gated_residual_add_backward, norm_residual_forward,
+    norm_residual_ln_backward, norm_residual_train_forward,
 };
+use crate::kernels::split_k_plan;
+use crate::pool::GpuBuffer;
 use crate::profile;
 
 fn is_gpu_float(dt: CoreDType) -> bool {
     matches!(dt, CoreDType::F32 | CoreDType::F16)
+}
+
+fn prep_bwd_grad(
+    ctx: &GpuContext,
+    g: &Tensor,
+    dev: Device,
+    expected: &[usize],
+    op: &'static str,
+) -> Result<Tensor> {
+    check_device_eq(op, dev, g.device())?;
+    check_shape_eq(op, expected, g.shape())?;
+    match g.dtype() {
+        CoreDType::F32 => Ok(g.detach()),
+        CoreDType::F16 if ctx.caps().shader_f16 => Ok(g.detach()),
+        CoreDType::F16 => {
+            let _ng = no_grad();
+            g.detach().to_dtype(CoreDType::F32)
+        }
+        dtype => Err(Error::UnsupportedDType { op, dtype }),
+    }
+}
+
+fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) -> Result<Tensor> {
+    let t = tensor_from_buffer(dev, CoreDType::F32, [d], buf)?;
+    if target_dt == CoreDType::F32 {
+        Ok(t)
+    } else {
+        let _ng = no_grad();
+        t.to_dtype(target_dt)
+    }
+}
+
+fn split_part_fits(ctx: &GpuContext, outer: usize, d: usize, vec4: bool) -> bool {
+    if outer == 0 || d == 0 {
+        return true;
+    }
+    let units = if vec4 { d / 4 } else { d };
+    let col_groups = units.div_ceil(32);
+    let (splits, chunk) = split_k_plan(col_groups, outer, DWB_SPLIT_MIN_OUTER, DWB_MIN_CHUNK, usize::MAX);
+    let Some(groups) = splits.checked_mul(col_groups) else { return false };
+    let Some(su) = splits.checked_mul(units) else { return false };
+    let Some(sc) = splits.checked_mul(chunk) else { return false };
+    let Some(part_elems) = splits.checked_mul(d) else { return false };
+    groups <= u32::MAX as usize
+        && su <= u32::MAX as usize
+        && sc <= u32::MAX as usize
+        && storage_bytes_fit(ctx, CoreDType::F32, part_elems).is_some()
 }
 
 fn is_token_param_shape(p_dims: &[usize], x_dims: &[usize]) -> Option<bool> {
@@ -99,6 +156,235 @@ fn as_vec_buf(prepared: &Option<(OwnedDense, crate::DType)>) -> Option<(&wgpu::B
 }
 
 #[allow(clippy::too_many_arguments)]
+fn attach_gated_res_bwd(
+    ctx: &GpuContext,
+    dev: Device,
+    x: &Tensor,
+    delta: &Tensor,
+    delta_bias: Option<&Tensor>,
+    gate: Option<&Tensor>,
+    out: Tensor,
+    outer: usize,
+    d: usize,
+) -> Result<Tensor> {
+    const OP_NODE: &str = "gated_residual_add_gpu";
+    const OP_BWD: &str = "gated_res_bwd";
+    let (need_x, need_delta) = (x.requires_grad(), delta.requires_grad());
+    let need_db = delta_bias.is_some_and(Tensor::requires_grad);
+    let need_gate = gate.is_some_and(Tensor::requires_grad);
+    if !folo_core::is_grad_enabled() || !(need_x || need_delta || need_db || need_gate) {
+        return Ok(out);
+    }
+
+    let mut inputs: Vec<&Tensor> = Vec::with_capacity(4);
+    inputs.push(x);
+    inputs.push(delta);
+    let has_db = delta_bias.is_some();
+    let has_gate = gate.is_some();
+    if let Some(db) = delta_bias {
+        inputs.push(db);
+    }
+    if let Some(gt) = gate {
+        inputs.push(gt);
+    }
+
+    let delta_saved = need_gate.then(|| delta.detach());
+    let db_saved = (need_gate && has_db).then(|| delta_bias.unwrap().detach());
+    let gate_saved = ((need_delta || need_db) && has_gate).then(|| gate.unwrap().detach());
+    let mut saved: Vec<&Tensor> = Vec::with_capacity(3);
+    if need_gate {
+        saved.push(delta);
+        if let Some(db) = delta_bias {
+            saved.push(db);
+        }
+    }
+    if (need_delta || need_db)
+        && let Some(gt) = gate
+    {
+        saved.push(gt);
+    }
+
+    let (x_shape, x_dt, d_dt) = (x.shape().clone(), x.dtype(), delta.dtype());
+    let db_dt = delta_bias.map(Tensor::dtype);
+    let gate_dt = gate.map(Tensor::dtype);
+    let total = outer * d;
+    let ctx_bwd = ctx.clone();
+
+    Tensor::custom_op_only_saved(OP_NODE, &inputs, &saved, out, move |g| {
+        let g_work = prep_bwd_grad(&ctx_bwd, g, dev, x_shape.dims(), OP_BWD)?;
+        let g_dt = g_work.dtype();
+        let dx = if !need_x {
+            None
+        } else if g_dt == x_dt {
+            Some(g_work.clone())
+        } else if g.dtype() == x_dt {
+            Some(g.detach())
+        } else {
+            let _ng = no_grad();
+            Some(g_work.to_dtype(x_dt)?)
+        };
+
+        let dd_alias = need_delta && !has_gate && g_dt == d_dt;
+        let need_dd_k = need_delta && !dd_alias;
+        let (mut d_delta, mut d_db, mut d_gate) = (dd_alias.then(|| g_work.clone()), None, None);
+
+        if need_dd_k || need_db || need_gate {
+            let dd_buf = need_dd_k.then(|| alloc_poison_min4(&ctx_bwd, d_dt, total)).transpose()?;
+            let ddb_buf = need_db.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, d)).transpose()?;
+            let dgt_buf = need_gate.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, d)).transpose()?;
+            let _p = profile::scope(|| format!("gated_res_bwd {outer}x{d} {g_dt:?}->{d_dt:?}"));
+            let gd = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
+            let dd_in = delta_saved
+                .as_ref()
+                .filter(|_| total > 0)
+                .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
+                .transpose()?;
+            let dbi = db_saved
+                .as_ref()
+                .filter(|_| total > 0)
+                .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
+                .transpose()?;
+            let gti = gate_saved
+                .as_ref()
+                .filter(|_| total > 0)
+                .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
+                .transpose()?;
+            gated_residual_add_backward(
+                &ctx_bwd,
+                gd.raw(),
+                dd_in.as_ref().map(OwnedDense::raw),
+                dbi.as_ref().map(|b| (b.raw(), kdt(db_dt.unwrap()))),
+                gti.as_ref().map(|b| (b.raw(), kdt(gate_dt.unwrap()))),
+                dd_buf.as_ref().map(GpuBuffer::raw),
+                ddb_buf.as_ref().map(GpuBuffer::raw),
+                dgt_buf.as_ref().map(GpuBuffer::raw),
+                GatedResBwdConfig { outer, d, g_dtype: kdt(g_dt), delta_dtype: kdt(d_dt) },
+            )
+            .core()?;
+            if let Some(b) = dd_buf {
+                d_delta = Some(tensor_from_buffer(dev, d_dt, x_shape.clone(), b)?);
+            }
+            if let Some(b) = ddb_buf {
+                d_db = Some(wrap_param_grad(dev, d, db_dt.unwrap(), b)?);
+            }
+            if let Some(b) = dgt_buf {
+                d_gate = Some(wrap_param_grad(dev, d, gate_dt.unwrap(), b)?);
+            }
+        }
+
+        let mut grads = Vec::with_capacity(2 + usize::from(has_db) + usize::from(has_gate));
+        grads.push(dx);
+        grads.push(d_delta);
+        if has_db {
+            grads.push(d_db);
+        }
+        if has_gate {
+            grads.push(d_gate);
+        }
+        Ok(grads)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_norm_res_ln_bwd(
+    ctx: &GpuContext,
+    dev: Device,
+    t1: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    stats: Tensor,
+    y: Tensor,
+    x_shape: Shape,
+    outer: usize,
+    d: usize,
+) -> Result<Tensor> {
+    const OP_NODE: &str = "norm_res_ln_gpu";
+    const OP_BWD: &str = "norm_res_bwd";
+    let need_t1 = t1.requires_grad();
+    let need_w = weight.is_some_and(Tensor::requires_grad);
+    let need_b = bias.is_some_and(Tensor::requires_grad);
+    if !folo_core::is_grad_enabled() || !(need_t1 || need_w || need_b) {
+        return Ok(y);
+    }
+
+    let (has_w, has_b) = (weight.is_some(), bias.is_some());
+    let mut inputs: Vec<&Tensor> = Vec::with_capacity(3);
+    inputs.push(t1);
+    if let Some(w) = weight {
+        inputs.push(w);
+    }
+    if let Some(b) = bias {
+        inputs.push(b);
+    }
+
+    let need_x_stats = need_t1 || need_w;
+    let t1_saved = need_x_stats.then(|| t1.detach());
+    let stats_saved = need_x_stats.then(|| stats.detach());
+    let w_saved = (need_t1 && has_w).then(|| weight.unwrap().detach());
+    let mut saved: Vec<&Tensor> = Vec::with_capacity(3);
+    if need_x_stats {
+        saved.push(t1);
+        saved.push(&stats);
+    }
+    if need_t1 && let Some(w) = weight {
+        saved.push(w);
+    }
+
+    let x_dt = t1.dtype();
+    let w_dt = weight.map(Tensor::dtype);
+    let b_dt = bias.map(Tensor::dtype);
+    let total = outer * d;
+    let ctx_bwd = ctx.clone();
+
+    Tensor::custom_op_only_saved(OP_NODE, &inputs, &saved, y, move |g| {
+        let g_work = prep_bwd_grad(&ctx_bwd, g, dev, x_shape.dims(), OP_BWD)?;
+        let g_dt = g_work.dtype();
+        let dx_buf = need_t1.then(|| alloc_poison_min4(&ctx_bwd, x_dt, total)).transpose()?;
+        let dw_buf = need_w.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, d)).transpose()?;
+        let db_buf = need_b.then(|| alloc_poison_min4(&ctx_bwd, CoreDType::F32, d)).transpose()?;
+        let _p = profile::scope(|| format!("norm_res_bwd {outer}x{d} {x_dt:?}<-{g_dt:?}"));
+        let gd = owned_dense_tensor(&ctx_bwd, &g_work, OP_BWD)?;
+        let xd = t1_saved
+            .as_ref()
+            .filter(|_| total > 0)
+            .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
+            .transpose()?;
+        let sd = stats_saved
+            .as_ref()
+            .filter(|_| total > 0)
+            .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
+            .transpose()?;
+        let wd = w_saved
+            .as_ref()
+            .filter(|_| total > 0)
+            .map(|t| owned_dense_tensor(&ctx_bwd, t, OP_BWD))
+            .transpose()?;
+        norm_residual_ln_backward(
+            &ctx_bwd,
+            xd.as_ref().map(OwnedDense::raw),
+            gd.raw(),
+            wd.as_ref().map(|b| (b.raw(), kdt(w_dt.unwrap()))),
+            sd.as_ref().map(OwnedDense::raw),
+            dx_buf.as_ref().map(GpuBuffer::raw),
+            dw_buf.as_ref().map(GpuBuffer::raw),
+            db_buf.as_ref().map(GpuBuffer::raw),
+            NormResLnBwdConfig { outer, d, x_dtype: kdt(x_dt), g_dtype: kdt(g_dt) },
+        )
+        .core()?;
+
+        let mut grads = Vec::with_capacity(1 + usize::from(has_w) + usize::from(has_b));
+        grads.push(dx_buf.map(|b| tensor_from_buffer(dev, x_dt, x_shape.clone(), b)).transpose()?);
+        if has_w {
+            grads.push(dw_buf.map(|b| wrap_param_grad(dev, d, w_dt.unwrap(), b)).transpose()?);
+        }
+        if has_b {
+            grads.push(db_buf.map(|b| wrap_param_grad(dev, d, b_dt.unwrap(), b)).transpose()?);
+        }
+        Ok(grads)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_norm_residual_impl(
     x: &Tensor,
     delta: &Tensor,
@@ -112,7 +398,11 @@ fn try_norm_residual_impl(
     y_dtype: CoreDType,
 ) -> Result<Option<(Option<Tensor>, Tensor)>> {
     const OP: &str = "norm_res_fwd";
-    if folo_core::is_grad_enabled() || !eps.is_finite() || eps < 0.0 {
+    if !eps.is_finite() || eps < 0.0 {
+        return Ok(None);
+    }
+    let grad_on = folo_core::is_grad_enabled();
+    if adaln && grad_on {
         return Ok(None);
     }
     let dev = x.device();
@@ -156,17 +446,36 @@ fn try_norm_residual_impl(
     if delta.device() != dev {
         return Ok(None);
     }
+    let track_res = grad_on
+        && (x.requires_grad()
+            || delta.requires_grad()
+            || delta_bias.is_some_and(Tensor::requires_grad)
+            || gate.is_some_and(Tensor::requires_grad));
+    let track_ln = grad_on
+        && (track_res
+            || scale.is_some_and(Tensor::requires_grad)
+            || shift.is_some_and(Tensor::requires_grad));
+    if track_ln && gate.is_some() && !param_bcast[0] {
+        // Differentiable affine path supports 1-D `[D]` broadcast LayerScale gates.
+        return Ok(None);
+    }
+
     let need_f16 = [Some(x_dt), Some(d_dt), Some(y_dtype)]
         .into_iter()
         .flatten()
         .chain([delta_bias, gate, scale, shift].into_iter().flatten().map(Tensor::dtype))
         .any(|dt| dt == CoreDType::F16);
-    let Some(ctx) = ctx_ready(dev, 8, need_f16) else { return Ok(None) };
+    let min_bufs = if track_ln { 9 } else { 8 };
+    let Some(ctx) = ctx_ready(dev, min_bufs, need_f16) else { return Ok(None) };
     let Some(outer) = batch.checked_mul(s_len) else { return Ok(None) };
     let Some(total) = outer.checked_mul(d) else { return Ok(None) };
+    let Some(stats_len) = outer.checked_mul(2) else { return Ok(None) };
     let vec4 = d.is_multiple_of(4);
     let units = if vec4 { d / 4 } else { d };
     if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize) {
+        return Ok(None);
+    }
+    if track_ln && stats_len > u32::MAX as usize {
         return Ok(None);
     }
     if total > 0
@@ -181,18 +490,25 @@ fn try_norm_residual_impl(
     if storage_bytes_fit(&ctx, x_dt, total).is_none()
         || storage_bytes_fit(&ctx, d_dt, total).is_none()
         || storage_bytes_fit(&ctx, y_dtype, total).is_none()
+        || (track_ln && storage_bytes_fit(&ctx, CoreDType::F32, stats_len).is_none())
     {
+        return Ok(None);
+    }
+    if track_ln && !split_part_fits(&ctx, outer, d, vec4) {
         return Ok(None);
     }
 
     let _p = profile::scope(|| {
         format!(
-            "norm_res_fwd {} {batch}x{s_len}x{d} {x_dt:?}->{y_dtype:?}",
+            "norm_res_{} {} {batch}x{s_len}x{d} {x_dt:?}->{y_dtype:?}",
+            if track_ln { "train_fwd" } else { "fwd" },
             if adaln { "adaln" } else { "affine" }
         )
     });
-    let x_out_buf = write_x.then(|| alloc_poison_min4(&ctx, x_dt, total)).transpose()?;
+    let need_x_buf = write_x || track_ln;
+    let x_out_buf = need_x_buf.then(|| alloc_poison_min4(&ctx, x_dt, total)).transpose()?;
     let y_buf = alloc_poison_min4(&ctx, y_dtype, total)?;
+    let stats_buf = track_ln.then(|| alloc_poison_min4(&ctx, CoreDType::F32, stats_len)).transpose()?;
     if total > 0 {
         let xd = owned_dense_tensor(&ctx, x, OP)?;
         let dd = owned_dense_tensor(&ctx, delta, OP)?;
@@ -206,32 +522,59 @@ fn try_norm_residual_impl(
         let shd = shift
             .map(|t| prepare_strided_param(&ctx, t, param_bcast[2], false, batch, d, vec4, OP))
             .transpose()?;
-        norm_residual_forward(
-            &ctx,
-            xd.raw(),
-            dd.raw(),
-            as_vec_buf(&dbd),
-            as_adaln_buf(&gd),
-            as_adaln_buf(&scd),
-            as_adaln_buf(&shd),
-            x_out_buf.as_ref().map(|b| b.raw()),
-            y_buf.raw(),
-            NormResConfig {
-                batch,
-                s_len,
-                d,
-                eps,
-                adaln,
-                x_dtype: kdt(x_dt),
-                delta_dtype: kdt(d_dt),
-                y_dtype: kdt(y_dtype),
-            },
-        )
-        .core()?;
+        let cfg = NormResConfig {
+            batch,
+            s_len,
+            d,
+            eps,
+            adaln,
+            x_dtype: kdt(x_dt),
+            delta_dtype: kdt(d_dt),
+            y_dtype: kdt(y_dtype),
+        };
+        if let Some(ref st) = stats_buf {
+            norm_residual_train_forward(
+                &ctx,
+                xd.raw(),
+                dd.raw(),
+                as_vec_buf(&dbd),
+                as_adaln_buf(&gd),
+                as_adaln_buf(&scd),
+                as_adaln_buf(&shd),
+                x_out_buf.as_ref().expect("track_ln => x_out_buf").raw(),
+                y_buf.raw(),
+                st.raw(),
+                cfg,
+            )
+            .core()?;
+        } else {
+            norm_residual_forward(
+                &ctx,
+                xd.raw(),
+                dd.raw(),
+                as_vec_buf(&dbd),
+                as_adaln_buf(&gd),
+                as_adaln_buf(&scd),
+                as_adaln_buf(&shd),
+                x_out_buf.as_ref().map(|b| b.raw()),
+                y_buf.raw(),
+                cfg,
+            )
+            .core()?;
+        }
     }
-    let x_out = x_out_buf.map(|b| tensor_from_buffer(dev, x_dt, x.shape().clone(), b)).transpose()?;
-    let y = tensor_from_buffer(dev, y_dtype, x.shape().clone(), y_buf)?;
-    Ok(Some((x_out, y)))
+
+    let x_shape = x.shape().clone();
+    let y_raw = tensor_from_buffer(dev, y_dtype, x_shape.clone(), y_buf)?;
+    if !track_ln {
+        let x_out = x_out_buf.map(|b| tensor_from_buffer(dev, x_dt, x_shape, b)).transpose()?;
+        return Ok(Some((x_out, y_raw)));
+    }
+    let t1_raw = tensor_from_buffer(dev, x_dt, x_shape.clone(), x_out_buf.expect("track_ln"))?;
+    let t1 = attach_gated_res_bwd(&ctx, dev, x, delta, delta_bias, gate, t1_raw, outer, d)?;
+    let stats_t = tensor_from_buffer(dev, CoreDType::F32, [outer, 2], stats_buf.expect("track_ln"))?;
+    let y = attach_norm_res_ln_bwd(&ctx, dev, &t1, scale, shift, stats_t, y_raw, x_shape, outer, d)?;
+    Ok(Some((write_x.then_some(t1), y)))
 }
 
 /// Fused inference `x_out = x + gate * (delta + delta_bias)` + LayerNorm + AdaLN
@@ -254,11 +597,13 @@ pub fn try_norm_residual_adaln(
     try_norm_residual_impl(x, delta, delta_bias, gate, scale, shift, eps, true, write_x, y_dtype)
 }
 
-/// Fused inference `x_out = x + gate * (delta + delta_bias)` + affine LayerNorm
-/// `y = weight * LN(x_out) + bias` over GPU `[B, ..., D]` tensors.
+/// Fused `x_out = x + gate * (delta + delta_bias)` + affine LayerNorm
+/// `y = weight * LN(x_out) + bias` over GPU `[B, ..., D]` tensors (supports both inference and
+/// differentiable training with 1-D `[D]` broadcast gates, weights, and biases).
 ///
-/// Returns `Ok(None)` when gradients are enabled or any operand/adapter constraint falls outside the fused
-/// kernel.
+/// Returns `Ok(None)` when any operand/adapter constraint falls outside the fused kernel (e.g., CPU,
+/// `F16` without `shader-f16`, per-batch `[B, D]` gate during training, or `< 9` storage buffers during
+/// training).
 #[allow(clippy::too_many_arguments)]
 pub fn try_norm_residual_affine(
     x: &Tensor,
@@ -284,7 +629,8 @@ fn try_gated_res_add_impl(
     nchw: bool,
 ) -> Result<Option<Tensor>> {
     const OP: &str = "gated_res_add";
-    if folo_core::is_grad_enabled() {
+    let grad_on = folo_core::is_grad_enabled();
+    if nchw && grad_on {
         return Ok(None);
     }
     let dev = x.device();
@@ -337,12 +683,24 @@ fn try_gated_res_add_impl(
     {
         return Ok(None);
     }
+    let track = grad_on
+        && (x.requires_grad()
+            || delta.requires_grad()
+            || delta_bias.is_some_and(Tensor::requires_grad)
+            || gate.is_some_and(Tensor::requires_grad));
+    if track && gate.is_some() && !gate_bcast {
+        // Differentiable path supports 1-D `[D]` broadcast LayerScale gates.
+        return Ok(None);
+    }
+    let need_param_bwd =
+        track && (delta_bias.is_some_and(Tensor::requires_grad) || gate.is_some_and(Tensor::requires_grad));
     let need_f16 = [Some(x_dt), Some(d_dt), Some(out_dtype)]
         .into_iter()
         .flatten()
         .chain([delta_bias, gate].into_iter().flatten().map(Tensor::dtype))
         .any(|dt| dt == CoreDType::F16);
-    let Some(ctx) = ctx_ready(dev, 5, need_f16) else { return Ok(None) };
+    let min_bufs = if need_param_bwd { 7 } else { 5 };
+    let Some(ctx) = ctx_ready(dev, min_bufs, need_f16) else { return Ok(None) };
     let Some(outer) = batch.checked_mul(mid) else { return Ok(None) };
     let Some(total) = outer.checked_mul(inner) else { return Ok(None) };
     let vec4 = inner.is_multiple_of(4);
@@ -354,6 +712,9 @@ fn try_gated_res_add_impl(
         || storage_bytes_fit(&ctx, d_dt, total).is_none()
         || storage_bytes_fit(&ctx, out_dtype, total).is_none()
     {
+        return Ok(None);
+    }
+    if need_param_bwd && !split_part_fits(&ctx, outer, inner, vec4) {
         return Ok(None);
     }
 
@@ -391,12 +752,17 @@ fn try_gated_res_add_impl(
         )
         .core()?;
     }
-    tensor_from_buffer(dev, out_dtype, x.shape().clone(), y_buf).map(Some)
+    let y = tensor_from_buffer(dev, out_dtype, x.shape().clone(), y_buf)?;
+    if !track {
+        return Ok(Some(y));
+    }
+    attach_gated_res_bwd(&ctx, dev, x, delta, delta_bias, gate, y, outer, inner).map(Some)
 }
 
-/// Fused inference `y = x + gate * (delta + delta_bias)` in `F32` over GPU token tensors `[B, ..., D]`.
+/// Fused `y = x + gate * (delta + delta_bias)` in `F32` over GPU token tensors `[B, ..., D]`.
 ///
-/// Supports per-batch strided `[B, D]` / `[B, 1, D]` AdaLN gates and per-channel `[D]` LayerScale gammas.
+/// Supports per-batch strided `[B, D]` / `[B, 1, D]` AdaLN gates (inference) and 1-D `[D]`
+/// LayerScale gammas (both inference and differentiable training via `custom_op_only_saved`).
 pub fn try_gated_residual_add(
     x: &Tensor,
     delta: &Tensor,

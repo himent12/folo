@@ -297,15 +297,25 @@ fn norm_residual_and_gated_add_match_cpu_all_paths() {
 fn norm_residual_f16_mixed_edges_traces_and_plans() {
     let Some((ctx, dev)) = alloc_private_dev() else { return };
 
-    // 1. Guard checks: grad enabled, invalid eps, CPU tensors, d=0, mismatched shapes -> Ok(None).
+    // 1. Guard checks: inference-only ops under grad enabled, per-batch gate under grad enabled,
+    //    invalid eps, CPU tensors, d=0, mismatched shapes -> Ok(None).
     {
         let (xg, dg) = (g_full([2, 4, 8], 1.0, dev), g_full([2, 4, 8], 0.5, dev));
+        let (xg_r, gb_r) = (xg.detach().requires_grad_(), g_full([2, 8], 0.25, dev).requires_grad_());
+        let nchw_g = g_full([2, 4, 2, 2], 1.0, dev);
         assert!(
             try_norm_residual_adaln(&xg, &dg, None, None, None, None, 1e-5, true, DType::F32)
                 .unwrap()
                 .is_none()
         );
-        assert!(try_gated_residual_add(&xg, &dg, None, None, DType::F32).unwrap().is_none());
+        assert!(try_gated_residual_add_nchw(&nchw_g, &nchw_g, None, None, DType::F32).unwrap().is_none());
+        // Differentiable affine/token ops fall back cleanly on per-batch `[B, D]` gates.
+        assert!(
+            try_norm_residual_affine(&xg_r, &dg, None, Some(&gb_r), None, None, 1e-5, true, DType::F32)
+                .unwrap()
+                .is_none()
+        );
+        assert!(try_gated_residual_add(&xg_r, &dg, None, Some(&gb_r), DType::F32).unwrap().is_none());
         let _ng = no_grad();
         for bad_eps in [-1e-5f32, f32::NAN, f32::INFINITY] {
             assert!(

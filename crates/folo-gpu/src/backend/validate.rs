@@ -107,7 +107,7 @@ pub(super) fn check_norm_param_float(
 }
 
 pub(super) fn check_min_storage_buffers(ctx: &GpuContext, min: u32, op: &'static str) -> Result<()> {
-    (ctx.caps().max_storage_buffers >= min).then_some(()).ok_or_else(|| not_supported(op))
+    (super::ctx_storage_slots(ctx) >= min).then_some(()).ok_or_else(|| not_supported(op))
 }
 
 pub(super) fn require_ctx_with_bufs(dev: Device, min_bufs: u32, op: &'static str) -> Result<GpuContext> {
@@ -118,7 +118,7 @@ pub(super) fn require_ctx_with_bufs(dev: Device, min_bufs: u32, op: &'static str
 
 pub(super) fn ctx_ready(dev: Device, min_bufs: u32, need_f16: bool) -> Option<GpuContext> {
     let ctx = context_for(dev)?;
-    (ctx.caps().max_storage_buffers >= min_bufs && (!need_f16 || ctx.caps().shader_f16)).then_some(ctx)
+    (super::ctx_storage_slots(&ctx) >= min_bufs && (!need_f16 || ctx.caps().shader_f16)).then_some(ctx)
 }
 
 pub(super) fn check_inference_only<'a>(
