@@ -1,8 +1,14 @@
-//! What the C ABI adds around the predictor: image ingest, option parsing and result marshalling.
+//! What the C ABI adds around the predictor: image ingest, option parsing, result marshalling, tracking and file decoding.
 //!
-//! Run with `cargo bench -p folo-ffi --bench bridge` (`FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_DEVICE=cpu`,
-//! `FOLO_BENCH_PRECISION=f32`, `FOLO_BENCH_IMGSZ=640`, `FOLO_BENCH_ITERS=40`, `FOLO_BENCH_BATCHES=1,8,16`,
-//! `FOLO_BENCH_CONF=0.25`). Without weights it writes a small random `folo-n`.
+//! Run with `cargo bench -p folo-ffi --bench bridge` (`FOLO_BENCH_ONLY=frames,results,tracker,files`,
+//! `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_DEVICE=cpu`, `FOLO_BENCH_PRECISION=f32`, `FOLO_BENCH_IMGSZ=640`,
+//! `FOLO_BENCH_ITERS=40`, `FOLO_BENCH_BATCHES=1,8,16`, `FOLO_BENCH_CONF=0.25`). Without weights it writes a small
+//! random `folo-n`.
+//!
+//! - `frames`: whole calls on caller pixels. The settings above apply here.
+//! - `results`: a 160 px model input, so that options and result JSON are a visible share of the call.
+//! - `tracker`: `folo_tracker_update` plus its free, with every object moving and matched each frame.
+//! - `files`: JPEG batches from disk into a 64 px model input, so reading and decoding dominate.
 //!
 //! A single-image row splits each call with the predictor's own [`FoloTiming`](folo_ffi::FoloTiming): `bridge` is the
 //! wall time minus `timing.total_ms` of the same call, so a noisy forward pass cancels out. Batched CPU forwards
@@ -17,9 +23,10 @@ use std::ptr;
 use std::time::Instant;
 
 use folo_ffi::{
-    FoloDetector, FoloImageView, folo_batch_prediction_free, folo_detector_free, folo_detector_info_json,
-    folo_detector_load, folo_detector_predict_batch_rgb, folo_detector_predict_image, folo_last_error,
-    folo_prediction_free, folo_string_free,
+    FoloDetection, FoloDetector, FoloImageView, folo_batch_prediction_free, folo_detector_free,
+    folo_detector_info_json, folo_detector_load, folo_detector_predict_batch_files,
+    folo_detector_predict_batch_rgb, folo_detector_predict_image, folo_last_error, folo_prediction_free,
+    folo_string_free, folo_track_list_free, folo_tracker_free, folo_tracker_new, folo_tracker_update,
 };
 use folo_nn::Module;
 use folo_test_support::TestDir;
@@ -135,8 +142,131 @@ fn resolved(det: *const FoloDetector) -> String {
     format!("{} (adapter {}) at {}", field("device"), field("adapter"), field("precision"))
 }
 
+/// Options and result marshalling around a small forward pass, from no detections to the default 300.
+fn results(det: *const FoloDetector, iters: usize) {
+    let frame = Frame::new("160x160 rgb", [160, 160], 3, 0);
+    let views = vec![frame.view(&frame.data); 16];
+    for max_det in [0, 30, 300] {
+        // No suppression and no threshold, so the random model fills `max_det`.
+        let (conf, max_det) = if max_det == 0 { (1.0, 1) } else { (0.0, max_det) };
+        let opts = format!(
+            r#"{{"preset":"fast","conf":{conf},"iou":1.0,"imgsz":160,"max_det":{max_det},"conf_inclusive":true}}"#
+        );
+        let opts = CString::new(opts).unwrap();
+        let (mut bridge, mut wall, mut dets) = (Vec::new(), Vec::new(), 0);
+        for i in 0..iters * 10 + 10 {
+            let (_, b, d) = single(det, &views[0], &opts);
+            if i >= 10 {
+                bridge.push(b * 1e3);
+                dets = d;
+            }
+        }
+        for i in 0..iters + 4 {
+            let w = batch(det, &views, &opts);
+            if i >= 4 {
+                wall.push(w);
+            }
+        }
+        println!(
+            "results {dets:>3} det   b1 bridge {:>7.2} us (min {:>7.2})   b16 wall {:>7.3} ms (min {:>7.3})",
+            median(&mut bridge),
+            bridge[0],
+            median(&mut wall),
+            wall[0]
+        );
+    }
+}
+
+fn tracker(iters: usize) {
+    const CALLS: usize = 50;
+    for n in [0usize, 1, 8, 32, 128, 300] {
+        let mut trk = ptr::null_mut();
+        // SAFETY: NULL options select the defaults, and the output slot is writable.
+        check(unsafe { folo_tracker_new(ptr::null(), &mut trk) });
+        let mut objects: Vec<_> = (0..n)
+            .map(|i| {
+                let (x, y) = ((i % 20) as f32 * 90.3, (i / 20) as f32 * 70.7);
+                let score = 0.95 - i as f32 * 1e-3;
+                FoloDetection { x1: x, y1: y, x2: x + 61.7, y2: y + 43.1, score, class_id: (i % 7) as u32 }
+            })
+            .collect();
+        let mut times = Vec::new();
+        for i in 0..iters * 4 + 4 {
+            let t = Instant::now();
+            for _ in 0..CALLS {
+                for d in &mut objects {
+                    (d.x1, d.x2) = (d.x1 + 0.37, d.x2 + 0.37);
+                }
+                let mut out = ptr::null_mut();
+                // SAFETY: The tracker, detections and output slot live through the call; the list is freed once.
+                unsafe {
+                    check(folo_tracker_update(trk, objects.as_ptr(), n, &mut out));
+                    assert_eq!((*out).count, n);
+                    folo_track_list_free(out);
+                }
+            }
+            if i >= 4 {
+                times.push(t.elapsed().as_secs_f64() * 1e6 / CALLS as f64);
+            }
+        }
+        // SAFETY: The handle came from a successful call and is freed once.
+        unsafe { folo_tracker_free(trk) };
+        println!("tracker {n:>3} objects   {:>8.3} us/update (min {:>8.3})", median(&mut times), times[0]);
+    }
+}
+
+fn files(det: *const FoloDetector, dir: &TestDir, iters: usize) {
+    let opts = CString::new(r#"{"preset":"fast","imgsz":64,"conf":0.9}"#).unwrap();
+    for (label, [w, h]) in [
+        ("640x480", [640, 480]),
+        ("1280x720", [1280, 720]),
+        ("1920x1080", [1920, 1080]),
+        ("3840x2160", [3840, 2160]),
+    ] {
+        let mut img = folo_vision::preset::synthetic_probe_image(w, h);
+        // Sensor-like noise, for the bits per pixel of a photo.
+        let mut seed = 7u32;
+        for v in &mut img.data {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = v.saturating_add((seed >> 28) as u8);
+        }
+        let jpeg = folo_data::encode(&img, folo_data::ImageFormat::Jpeg(85)).expect("encode");
+        let paths: Vec<_> = (0..32)
+            .map(|i| {
+                let path = dir.join(format!("{label}-{i}.jpg"));
+                std::fs::write(&path, &jpeg).expect("write");
+                CString::new(path.to_str().expect("UTF-8 path")).unwrap()
+            })
+            .collect();
+        let ptrs: Vec<_> = paths.iter().map(|p| p.as_ptr()).collect();
+        for n in if w > 2000 { vec![1, 2, 3, 8] } else { vec![1, 2, 3, 8, 32] } {
+            let mut wall = Vec::new();
+            for i in 0..iters.div_ceil(4) + 2 {
+                let mut out = ptr::null_mut();
+                let t = Instant::now();
+                // SAFETY: The handle, paths, options and output slot live through the call; the batch is freed once.
+                unsafe {
+                    check(folo_detector_predict_batch_files(det, ptrs.as_ptr(), n, opts.as_ptr(), &mut out));
+                    folo_batch_prediction_free(out);
+                }
+                if i >= 2 {
+                    wall.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            println!(
+                "files b{n:<2} {label:<9} ({:>4} KiB)   wall {:>7.2} ms (min {:>7.2})",
+                jpeg.len() >> 10,
+                median(&mut wall),
+                wall[0]
+            );
+        }
+    }
+}
+
 fn main() {
     let dir = TestDir::new("ffi-bridge-bench");
+    let only = env("FOLO_BENCH_ONLY", "frames,results,tracker,files");
+    let section = |name: &str| only.split(',').any(|s| s.trim() == name);
     let (device, precision) = (env("FOLO_BENCH_DEVICE", "cpu"), env("FOLO_BENCH_PRECISION", "f32"));
     let imgsz: u32 = env("FOLO_BENCH_IMGSZ", "640").parse().expect("FOLO_BENCH_IMGSZ");
     let iters: usize = env("FOLO_BENCH_ITERS", "40").parse().expect("FOLO_BENCH_ITERS");
@@ -160,7 +290,7 @@ fn main() {
         Frame::new("1920x1080 rgb", [1920, 1080], 3, 0),
         Frame::new("1920x1080 rgba", [1920, 1080], 4, 0),
     ];
-    let batches = env("FOLO_BENCH_BATCHES", "1,8,16");
+    let batches = if section("frames") { env("FOLO_BENCH_BATCHES", "1,8,16") } else { String::new() };
     for n in batches.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let n: usize = n.parse().expect("FOLO_BENCH_BATCHES");
         for f in &frames {
@@ -191,6 +321,15 @@ fn main() {
                 );
             }
         }
+    }
+    if section("results") {
+        results(det, iters);
+    }
+    if section("tracker") {
+        tracker(iters);
+    }
+    if section("files") {
+        files(det, &dir, iters);
     }
     // SAFETY: The handle came from a successful load and is freed once.
     unsafe { folo_detector_free(det) };

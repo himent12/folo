@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use folo_vision::{Detection, Prediction, TrackedDetection};
 
-use crate::error::{FfiError, FfiResult, make_cstring};
+use crate::error::{FfiError, FfiResult};
 
 macro_rules! c_structs {
     ($($(#[$m:meta])* $([$($d:ident),*])? $name:ident { $($vis:vis $f:ident: $t:ty $(=> $doc:literal)?),* $(,)? })*) => {$(
@@ -187,14 +187,14 @@ pub(crate) struct StagedPrediction {
 }
 
 impl StagedPrediction {
-    pub(crate) fn new(pred: &Prediction, json_str: String) -> FfiResult<Self> {
-        Ok(Self {
+    pub(crate) fn new(pred: &Prediction, json: CString) -> Self {
+        Self {
             width: pred.width,
             height: pred.height,
             timing: FoloTiming::from(pred.timing),
             detections: pred.detections.iter().map(FoloDetection::from).collect(),
-            json: make_cstring(json_str)?,
-        })
+            json,
+        }
     }
 
     fn into_raw_struct(self) -> FoloPrediction {
@@ -229,9 +229,9 @@ unsafe fn free_struct_cstring(ptr: *const c_char) {
     }
 }
 
-/// Box a single [`FoloPrediction`] cleanly (infallible once [`StagedPrediction`] succeeds).
-pub(crate) fn alloc_prediction(pred: &Prediction, json_str: String) -> FfiResult<*mut FoloPrediction> {
-    Ok(Box::into_raw(Box::new(StagedPrediction::new(pred, json_str)?.into_raw_struct())))
+/// Box a single [`FoloPrediction`].
+pub(crate) fn alloc_prediction(pred: &Prediction, json: CString) -> *mut FoloPrediction {
+    Box::into_raw(Box::new(StagedPrediction::new(pred, json).into_raw_struct()))
 }
 
 unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) {
@@ -254,19 +254,14 @@ pub(crate) unsafe fn free_prediction(ptr: *mut FoloPrediction) {
     }
 }
 
-/// Box a [`FoloBatchPrediction`] from already-staged items and batch JSON (zero leak on any error).
+/// Box a [`FoloBatchPrediction`] from already-staged items and batch JSON.
 pub(crate) fn alloc_batch_prediction(
     staged_items: Vec<StagedPrediction>,
-    batch_json: String,
-) -> FfiResult<*mut FoloBatchPrediction> {
-    let batch_cstr = make_cstring(batch_json)?;
+    json: CString,
+) -> *mut FoloBatchPrediction {
     let (items, count) =
         boxed_slice_into_raw(staged_items.into_iter().map(StagedPrediction::into_raw_struct).collect());
-    Ok(Box::into_raw(Box::new(FoloBatchPrediction {
-        items,
-        count,
-        json: batch_cstr.into_raw().cast_const(),
-    })))
+    Box::into_raw(Box::new(FoloBatchPrediction { items, count, json: json.into_raw().cast_const() }))
 }
 
 /// Frees a [`FoloBatchPrediction`] and all owned [`FoloPrediction`] items. Safe on NULL; free at most once.
@@ -292,15 +287,14 @@ pub(crate) unsafe fn free_batch_prediction(ptr: *mut FoloBatchPrediction) {
     unsafe { free_struct_cstring(boxed.json) };
 }
 
-/// Box a [`FoloTrackList`] with RAII staging so no raw pointer leaks on failure.
+/// Box a [`FoloTrackList`].
 pub(crate) fn alloc_track_list(
     tracks_vec: &[TrackedDetection],
     frame_id: u64,
-    json_str: String,
-) -> FfiResult<*mut FoloTrackList> {
-    let cstr = make_cstring(json_str)?;
+    json: CString,
+) -> *mut FoloTrackList {
     let (tracks, count) = boxed_slice_into_raw(tracks_vec.iter().map(FoloTrackedDetection::from).collect());
-    Ok(Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json: cstr.into_raw().cast_const() })))
+    Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json: json.into_raw().cast_const() }))
 }
 
 /// Frees a [`FoloTrackList`] allocated by [`alloc_track_list`]. Safe on NULL; free at most once.

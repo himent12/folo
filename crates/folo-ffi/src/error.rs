@@ -264,7 +264,7 @@ pub(crate) fn json_error(e: serde_json::Error) -> FfiError {
 }
 
 /// Converts `s` into a [`CString`], failing cleanly on unexpected interior NUL bytes.
-pub(crate) fn make_cstring(s: String) -> FfiResult<CString> {
+pub(crate) fn make_cstring(s: impl Into<Vec<u8>>) -> FfiResult<CString> {
     CString::new(s)
         .map_err(|_| FfiError::internal("output string unexpectedly contained an interior NUL byte"))
 }

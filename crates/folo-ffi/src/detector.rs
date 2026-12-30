@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use folo_api::{EffectiveInference, ImageSize, InferenceProfileReport, ScoredBox};
+use folo_api::InferenceProfileReport;
 use folo_core::Device;
 use folo_data::{DataError, Image};
 use folo_vision::model::HeadMode;
@@ -13,12 +13,12 @@ use folo_vision::model::quant::Calibration;
 use folo_vision::preset::{CheckpointProfile, ResolvedInference, profile_predictor, resolve_all_presets};
 use folo_vision::{Detector, PredictConfig, Prediction, Predictor};
 use rayon::prelude::*;
-use serde::Serialize;
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
 use crate::error::{FfiError, FfiResult, check_non_empty_path, lock_unpoisoned, read_model_file, to_json};
 use crate::ingest::FramePool;
 use crate::options::{LoadOptions, MAX_MATRIX_NMS_CANDIDATES, PredictOptions, ProfileOptions};
+use crate::results::{Metadata, MetadataJson, batch_json, prediction_json};
 use crate::types::{
     FoloBatchPrediction, FoloDetector, FoloPrediction, HandleTable, StagedPrediction, alloc_batch_prediction,
     alloc_prediction,
@@ -138,41 +138,13 @@ pub(crate) fn detector_info_json(handle: &DetectorHandle) -> FfiResult<String> {
     to_json(&info)
 }
 
-#[derive(Serialize)]
-struct PredictionMetadata {
-    device: String,
-    precision: &'static str,
-    effective: EffectiveInference,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    iou_rank_blend: Option<f32>,
-}
-
-impl PredictionMetadata {
-    fn new(predictor: &Predictor, resolved: &ResolvedInference) -> Self {
-        Self {
-            device: predictor.device().to_string(),
-            precision: precision_str(predictor),
-            effective: resolved.to_api(),
-            iou_rank_blend: (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct PredictionJson<'a> {
-    image: ImageSize,
-    boxes: Vec<ScoredBox>,
-    timing: folo_api::Timing,
-    #[serde(flatten)]
-    metadata: &'a PredictionMetadata,
-}
-
-#[derive(Serialize)]
-struct BatchPredictionJson<'a> {
-    count: usize,
-    #[serde(flatten)]
-    metadata: &'a PredictionMetadata,
-    results: Vec<Box<serde_json::value::RawValue>>,
+fn metadata_json(predictor: &Predictor, resolved: &ResolvedInference) -> FfiResult<MetadataJson> {
+    MetadataJson::new(&Metadata {
+        device: predictor.device().to_string(),
+        precision: precision_str(predictor),
+        effective: resolved.to_api(),
+        iou_rank_blend: (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend),
+    })
 }
 
 /// Keep the lock and head restoration guard alive until all results have been staged.
@@ -208,19 +180,6 @@ fn add_decode_time(pred: &mut Prediction, decode_ms: f64) {
     }
 }
 
-fn prediction_json_object<'a>(
-    pred: &Prediction,
-    classes: &[String],
-    metadata: &'a PredictionMetadata,
-) -> PredictionJson<'a> {
-    PredictionJson {
-        image: ImageSize { width: pred.width, height: pred.height },
-        boxes: pred.scored_boxes(classes),
-        timing: pred.timing.to_api(),
-        metadata,
-    }
-}
-
 /// Runs single-image prediction on an already-decoded RGB [`Image`], adding `extra_decode_ms` to preprocess timing.
 pub(crate) fn predict_image_owned(
     handle: &DetectorHandle,
@@ -231,9 +190,9 @@ pub(crate) fn predict_image_owned(
     with_predictor(handle, opts, false, |predictor, resolved| {
         let mut pred = predictor.predict(img).map_err(FfiError::from_vision)?;
         add_decode_time(&mut pred, extra_decode_ms);
-        let metadata = PredictionMetadata::new(predictor, resolved);
-        let obj = prediction_json_object(&pred, predictor.classes(), &metadata);
-        alloc_prediction(&pred, to_json(&obj)?)
+        let metadata = metadata_json(predictor, resolved)?;
+        let json = prediction_json(&pred, predictor.classes(), &metadata)?;
+        Ok(alloc_prediction(&pred, json))
     })
 }
 
@@ -270,31 +229,23 @@ pub(crate) fn predict_batch_owned(
         } else {
             predictor.predict_batch(imgs).map_err(FfiError::from_vision)?
         };
-        let metadata = PredictionMetadata::new(predictor, resolved);
-
-        // Each result appears twice on the wire. Encode it once, splice it into the batch,
-        // then transfer its string to the individual prediction before publishing any pointers.
-        let mut results = Vec::with_capacity(preds.len());
         for pred in &mut preds {
             add_decode_time(pred, per_image_decode_ms);
-            let obj = prediction_json_object(pred, predictor.classes(), &metadata);
-            results.push(serde_json::value::to_raw_value(&obj).map_err(crate::error::json_error)?);
         }
-        let batch = BatchPredictionJson { count: results.len(), metadata: &metadata, results };
-        let json = to_json(&batch)?;
-        let staged_items = preds
-            .iter()
-            .zip(batch.results)
-            .map(|(pred, raw)| StagedPrediction::new(pred, Box::<str>::from(raw).into_string()))
-            .collect::<FfiResult<_>>()?;
-        alloc_batch_prediction(staged_items, json)
+        let metadata = metadata_json(predictor, resolved)?;
+        let (json, items) = batch_json(&preds, predictor.classes(), &metadata)?;
+        let staged = preds.iter().zip(items).map(|(pred, json)| StagedPrediction::new(pred, json)).collect();
+        Ok(alloc_batch_prediction(staged, json))
     })
 }
 
-// Bound extra work even on hosts with large Rayon pools. The predictor still needs the full RGB batch.
-const DECODE_GROUP: usize = 8;
-const MAX_ENCODED: u64 = 1 << 20;
-const MAX_PIXELS: u64 = 1 << 20;
+// Bound what decoding several files at once holds beyond the RGB batch the predictor needs anyway: the encoded
+// files of one group, and the decoders' own buffers (at most 8 bytes per pixel, for 16-bit RGBA).
+const GROUP_FILES: usize = 32;
+const GROUP_ENCODED: usize = 32 << 20;
+const GROUP_PIXELS: u64 = 1 << 25;
+const MAX_ENCODED: u64 = 8 << 20;
+const MAX_SIDE: u32 = 4096;
 
 fn decode_file_bytes(path: &Path, bytes: &[u8]) -> folo_data::Result<Image> {
     folo_data::decode(bytes).map_err(|err| match err {
@@ -303,40 +254,65 @@ fn decode_file_bytes(path: &Path, bytes: &[u8]) -> folo_data::Result<Image> {
     })
 }
 
-// Probe the exact bytes we decode. Limit header allocations (including PNG metadata) and long,
-// thin images as well as RGB output. Any probe failure just selects the ordinary serial decoder.
-fn small_image(bytes: &[u8]) -> bool {
+// The pixel count of an image that can decode beside others. Probe the exact bytes we decode. Limit header
+// allocations (including PNG metadata) and long, thin images as well as RGB output. Any probe failure just
+// selects the ordinary serial decoder.
+fn small_image(bytes: &[u8]) -> Option<u64> {
     let Ok(format @ (image::ImageFormat::Jpeg | image::ImageFormat::Png)) = image::guess_format(bytes) else {
-        return false;
+        return None;
     };
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(8 << 20);
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     reader.limits(limits);
-    reader.into_dimensions().is_ok_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PIXELS)
+    reader.into_dimensions().ok().map(|(w, h)| u64::from(w) * u64::from(h))
 }
 
 fn decode_group(group: &mut Vec<(&Path, Vec<u8>)>, images: &mut Vec<Image>) -> folo_data::Result<()> {
-    if group.len() < 2 {
-        if let Some((path, bytes)) = group.pop() {
-            images.push(decode_file_bytes(path, &bytes)?);
-        }
-        return Ok(());
-    }
-    // Indexed collection keeps even a codec panic in input order so it cannot mask an earlier error.
-    let results: Vec<_> = group
-        .par_iter()
-        .map(|(path, bytes)| {
-            std::panic::catch_unwind(|| {
-                small_image(bytes).then(|| folo_data::par::serial(|| decode_file_bytes(path, bytes)))
+    // Results stay beside their files, so even a codec panic surfaces in input order and cannot mask an earlier error.
+    let mut results: Vec<Option<std::thread::Result<_>>> = Vec::new();
+    if group.len() > 1 {
+        let decode = |(path, bytes): &(&Path, Vec<u8>)| {
+            std::panic::catch_unwind(|| folo_data::par::serial(|| decode_file_bytes(path, bytes)))
+        };
+        // A file within an equal share of the pixel limit decodes as soon as its size is known.
+        let first: Vec<_> = group
+            .par_iter()
+            .map(|file| {
+                let size = std::panic::catch_unwind(|| small_image(&file.1)).ok().flatten();
+                (size, size.filter(|&n| n <= GROUP_PIXELS / GROUP_FILES as u64).map(|_| decode(file)))
             })
-        })
-        .collect();
+            .collect();
+        let larger: Vec<_> = first
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (size, result))| size.filter(|_| result.is_none()).map(|size| (i, size)))
+            .collect();
+        results.extend(first.into_iter().map(|(_, result)| result));
+        // The larger ones follow, as many at once as fit the limit. One alone uses the ordinary decoder.
+        let mut larger = &larger[..];
+        while !larger.is_empty() {
+            let mut pixels = 0;
+            let fits = |(_, size): &&(usize, u64)| {
+                pixels += size;
+                pixels <= GROUP_PIXELS
+            };
+            let (now, later) = larger.split_at(larger.iter().take_while(fits).count().max(1));
+            if now.len() > 1 {
+                let decoded: Vec<_> = now.par_iter().map(|&(i, _)| decode(&group[i])).collect();
+                now.iter().zip(decoded).for_each(|(&(i, _), result)| results[i] = Some(result));
+            }
+            larger = later;
+        }
+    }
+    results.resize_with(group.len(), || None);
     for ((path, bytes), result) in group.drain(..).zip(results) {
-        let decoded = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        images.push(decoded.unwrap_or_else(|| decode_file_bytes(path, &bytes))?);
+        images.push(match result {
+            Some(result) => result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+            None => decode_file_bytes(path, &bytes)?,
+        });
     }
     Ok(())
 }
@@ -451,25 +427,31 @@ fn read_regular(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
 
 fn decode_files(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
     if !cfg!(any(target_os = "linux", windows))
-        || paths.len() < 3
+        || paths.len() < 2
         || folo_data::guard::installed()
         || rayon::current_num_threads() == 1
     {
         return paths.iter().copied().map(folo_data::read_image).collect();
     }
     let mut images = Vec::new();
-    let mut group = Vec::with_capacity(DECODE_GROUP);
+    let (mut group, mut encoded) = (Vec::with_capacity(GROUP_FILES.min(paths.len())), 0);
     for &path in paths {
         match read_candidate(path) {
-            Ok(Some(bytes)) => group.push((path, bytes)),
+            Ok(Some(bytes)) => {
+                encoded += bytes.len();
+                group.push((path, bytes));
+            }
             other => {
                 decode_group(&mut group, &mut images)?;
                 other.map_err(|source| DataError::Io { path: path.into(), source })?;
                 images.push(folo_data::read_image(path)?);
             }
         }
-        if group.len() == DECODE_GROUP {
+        if group.len() == GROUP_FILES || encoded >= GROUP_ENCODED {
             decode_group(&mut group, &mut images)?;
+        }
+        if group.is_empty() {
+            encoded = 0;
         }
     }
     decode_group(&mut group, &mut images)?;
@@ -532,13 +514,13 @@ fn decode_on_two_workers(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
 fn decode_limits_select_serial_fallback_without_rejecting_images() {
     let dir = folo_test_support::TestDir::new("ffi-batch-limits");
     let small = dir.join("small.png");
-    let large = dir.join("large.png");
+    let wide = dir.join("wide.png");
     let padded = dir.join("padded.png");
     let png = folo_data::ImageFormat::Png;
     let tiny = Image::new(4, 4, [1; 3]);
-    let big = Image::new(1025, 1024, [2; 3]);
+    let long = Image::new(MAX_SIDE + 1, 2, [2; 3]);
     folo_data::write_image(&tiny, &small, png).unwrap();
-    folo_data::write_image(&big, &large, png).unwrap();
+    folo_data::write_image(&long, &wide, png).unwrap();
     std::fs::copy(&small, &padded).unwrap();
     std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
     assert!(read_candidate(dir.path()).unwrap().is_none());
@@ -555,10 +537,50 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     let len = small.metadata().unwrap().len();
     assert!(read_regular(&small, len - 1).unwrap().is_none());
     assert!(read_regular(&small, len + 1).unwrap().is_none());
-    assert!(small_image(&std::fs::read(&small).unwrap()));
-    assert!(!small_image(&std::fs::read(&large).unwrap()));
-    let decoded = decode_on_two_workers(&[&small, &large, &padded]).unwrap();
-    assert_eq!(decoded, [tiny.clone(), big, tiny]);
+    assert_eq!(small_image(&std::fs::read(&small).unwrap()), Some(16));
+    assert_eq!(small_image(&std::fs::read(&wide).unwrap()), None);
+    let decoded = decode_on_two_workers(&[&small, &wide, &small, &small, &padded]).unwrap();
+    assert_eq!(decoded, [tiny.clone(), long, tiny.clone(), tiny.clone(), tiny]);
+}
+
+#[test]
+fn large_groups_keep_input_order_and_the_first_error() {
+    let dir = folo_test_support::TestDir::new("ffi-batch-groups");
+    let png = folo_data::ImageFormat::Png;
+    // Three of these fill a group's pixel limit, so a batch of them decodes in several runs.
+    let side = 3300;
+    assert!(3 * side * side <= GROUP_PIXELS && 4 * side * side > GROUP_PIXELS);
+    let (big, bad, gone) = (dir.join("big.png"), dir.join("bad.png"), dir.join("gone.png"));
+    let large = Image::new(side as u32, side as u32, [9; 3]);
+    folo_data::write_image(&large, &big, png).unwrap();
+    std::fs::write(&bad, b"\x89PNG\r\n\x1a\nnot a png").unwrap();
+    let small: Vec<_> = (0..GROUP_FILES as u8 + 3)
+        .map(|i| {
+            let (path, img) = (dir.join(format!("{i}.png")), Image::new(5 + u32::from(i), 4, [i; 3]));
+            folo_data::write_image(&img, &path, png).unwrap();
+            (path, img)
+        })
+        .collect();
+
+    // More files than one group holds, with the large ones in the middle.
+    let paths: Vec<&Path> = small.iter().map(|(path, _)| path.as_path()).collect();
+    let mut mixed = paths.clone();
+    mixed.splice(2..2, [big.as_path(); 4]);
+    let mut want: Vec<&Image> = small.iter().map(|(_, img)| img).collect();
+    want.splice(2..2, [&large; 4]);
+    let decoded = decode_on_two_workers(&mixed).unwrap();
+    assert!(decoded.iter().eq(want), "images are not in input order");
+
+    // The first failing path wins, whether reading or decoding it fails and whichever group it is in.
+    for (first, second) in [(&bad, &gone), (&gone, &bad)] {
+        for at in [0, 7, GROUP_FILES] {
+            let mut paths = paths.clone();
+            paths.insert(at, first);
+            paths.insert(at + 2, second);
+            let err = decode_on_two_workers(&paths).unwrap_err();
+            assert_eq!(err.to_string(), folo_data::read_image(first).unwrap_err().to_string());
+        }
+    }
 }
 
 #[test]
@@ -723,6 +745,7 @@ fn guarded_batch_stops_at_the_first_denial() {
 
 #[test]
 fn embedded_tables_predict_and_profile_agree_and_validate_conflicts_up_front() {
+    use folo_api::EffectiveInference;
     use folo_nn::io::{Metadata, save_weights};
     use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
     use folo_vision::{LoadedEdgeTable, LoadedRankTable, RankTable};
