@@ -1,6 +1,6 @@
 //! Feeding batches to a GPU: a thread takes the loader's `u8` batches and stages each one's pixels in a mapped
 //! staging buffer ([`folo_gpu::GpuContext::stage`]) while the current step runs, so the training thread only
-//! encodes a buffer copy and a `u8 → f32 / 255` conversion per batch.
+//! encodes a buffer copy and a `u8 → f32 / 255` conversion per batch. Training stages VFM targets the same way.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,11 @@ use folo_core::{DType, Device, Tensor};
 use folo_data::{Batch, EpochIter};
 use folo_gpu::{GpuContext, Staged};
 
+use super::distill_step::{StagedVfm, stage_vfm};
 use crate::error::{Error, Result};
+
+/// A training epoch's batches, each with its staged pixels and VFM targets when the device is a GPU.
+pub(super) type TrainSource = Box<dyn Iterator<Item = Result<(Batch, Option<Staged>, StagedVfm)>> + Send>;
 
 /// Maximum total host staging bytes across queued, blocked-producer, and in-flight consumer buffers in [`Feeder`].
 const FEED_STAGE_MAX_BYTES: usize = 256 << 20;
@@ -33,23 +37,24 @@ pub(crate) fn stage_depth_for_bytes(batch_bytes: usize) -> usize {
     total_slots.saturating_sub(2).min(FEED_STAGE_MAX_DEPTH)
 }
 
-/// One epoch's batches, staged ahead on a thread. Dropping it stops the thread (and the loader).
-pub(crate) struct Feeder {
-    rx: Option<Receiver<Result<(Batch, Staged)>>>,
+/// One epoch's batches, staged ahead on a thread, each with what `prepare` returned for it. Dropping it stops the
+/// thread (and the loader).
+pub(crate) struct Feeder<X> {
+    rx: Option<Receiver<Result<(Batch, Staged, X)>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl Feeder {
-    /// Stage `iter`'s batches for `ctx`, keeping up to `stage_depth_for_bytes` batches staged ahead of
-    /// the consumer (bounded by [`FEED_STAGE_MAX_BYTES`]) with immediate buffer recycling and clean cancellation.
+impl<X: Send + 'static> Feeder<X> {
+    /// Stage `iter`'s batches for `ctx`, keeping up to `depth` batches (see [`stage_depth_for_bytes`]) queued
+    /// ahead of the consumer, with immediate buffer recycling and clean cancellation.
     fn new(
         iter: EpochIter,
         ctx: GpuContext,
+        depth: usize,
         keep_pixels: bool,
-        prepare: impl Fn(&mut Batch) + Send + 'static,
+        prepare: impl Fn(&mut Batch) -> Result<X> + Send + 'static,
     ) -> Result<Self> {
-        let depth = stage_depth_for_bytes(iter.estimated_batch_bytes());
         let (tx, rx) = sync_channel(depth);
         let recycler = iter.recycler();
         let stop = Arc::new(AtomicBool::new(false));
@@ -65,7 +70,7 @@ impl Feeder {
                         return;
                     }
                     let item = b.map_err(Error::from).and_then(|mut b| {
-                        prepare(&mut b);
+                        let extra = prepare(&mut b)?;
                         if stop_bg.load(Ordering::Acquire) {
                             recycler.recycle_batch(&mut b);
                             return Err(Error::Failed("batch feeder stopped".into()));
@@ -74,7 +79,7 @@ impl Feeder {
                         if !keep_pixels {
                             recycler.recycle_batch(&mut b);
                         }
-                        Ok((b, staged))
+                        Ok((b, staged, extra))
                     });
                     if stop_bg.load(Ordering::Acquire) {
                         return;
@@ -90,8 +95,8 @@ impl Feeder {
     }
 }
 
-impl Iterator for Feeder {
-    type Item = Result<(Batch, Staged)>;
+impl<X> Iterator for Feeder<X> {
+    type Item = Result<(Batch, Staged, X)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.rx.as_ref()?.recv() {
@@ -107,7 +112,7 @@ impl Iterator for Feeder {
     }
 }
 
-impl Drop for Feeder {
+impl<X> Drop for Feeder<X> {
     fn drop(&mut self) {
         // Mark stopped before dropping the receiver so the feeder thread skips any pending staging work,
         // recycles its current batch buffer, drops `EpochIter` (parking loader workers), and exits cleanly.
@@ -142,6 +147,19 @@ pub(crate) fn batch_source(iter: EpochIter, device: Device) -> Result<super::Bat
     prepared_batches(iter, device, false, |_| {})
 }
 
+/// [`batch_source`] for a training epoch, also staging the VFM targets of the `scales` (P5, P4, P3) its losses
+/// use. They are several times the size of the pixels, so at most one such batch waits ahead of the consumer.
+pub(super) fn train_source(iter: EpochIter, device: Device, scales: [bool; 3]) -> Result<TrainSource> {
+    Ok(match folo_gpu::context_for(device) {
+        Some(c) if scales.contains(&true) => {
+            let ctx = c.clone();
+            let feeder = Feeder::new(iter, c, 0, false, move |b| stage_vfm(&ctx, b, scales))?;
+            Box::new(feeder.map(|r| r.map(|(b, s, v)| (b, Some(s), v))))
+        }
+        _ => Box::new(batch_source(iter, device)?.map(|r| r.map(|(b, s)| (b, s, StagedVfm::default())))),
+    })
+}
+
 /// Apply any canvas change before staging. The optional RGB edge adjustment also needs
 /// the same pixels again after NMS.
 pub(crate) fn prepared_batches(
@@ -152,7 +170,12 @@ pub(crate) fn prepared_batches(
 ) -> Result<super::BatchSource> {
     Ok(match folo_gpu::context_for(device) {
         Some(c) => {
-            Box::new(Feeder::new(iter, c, keep_pixels, prepare)?.map(|r| r.map(|(b, s)| (b, Some(s)))))
+            let depth = stage_depth_for_bytes(iter.estimated_batch_bytes());
+            let feeder = Feeder::new(iter, c, depth, keep_pixels, move |b| {
+                prepare(b);
+                Ok(())
+            })?;
+            Box::new(feeder.map(|r| r.map(|(b, s, ())| (b, Some(s)))))
         }
         None => Box::new(iter.map(move |r| {
             let mut batch = r?;
@@ -200,7 +223,7 @@ mod tests {
             LoaderConfig { batch_size: 2, imgsz: 64, workers: 1, u8_images: true, ..LoaderConfig::default() };
         let loader = DataLoader::new(ds, lc).unwrap();
         ctx.destroy_device();
-        let mut feed = Feeder::new(loader.epoch(0), ctx, false, |_| {}).unwrap();
+        let mut feed = Feeder::new(loader.epoch(0), ctx, 2, false, |_| Ok(())).unwrap();
         match feed.next() {
             Some(Err(Error::Core(e))) => assert!(folo_gpu::is_device_lost(&e), "{e}"),
             other => panic!("expected a device-lost error, got {:?}", other.map(|r| r.map(|_| ()))),
@@ -250,10 +273,10 @@ mod tests {
             ..LoaderConfig::default()
         };
         let loader = DataLoader::new(ds, lc).unwrap();
-        let feed = Feeder::new(loader.epoch(0), ctx.clone(), false, |_| {}).unwrap();
+        let feed = Feeder::new(loader.epoch(0), ctx.clone(), 2, false, |_| Ok(())).unwrap();
         let mut seen = Vec::new();
         for item in feed {
-            let (batch, staged) = item.unwrap();
+            let (batch, staged, ()) = item.unwrap();
             assert!(batch.images_u8.is_empty(), "keep_pixels=false recycles batch pixels");
             assert_eq!(staged.len(), (2 * 3 * 64 * 64) as u64);
             seen.extend(batch.meta.iter().map(|m| m.index));
@@ -261,10 +284,10 @@ mod tests {
         assert_eq!(seen, (0..12).collect::<Vec<_>>());
 
         // Early drop after 1 batch must exit cleanly and allow subsequent epochs on the same loader.
-        let mut early = Feeder::new(loader.epoch(1), ctx.clone(), false, |_| {}).unwrap();
+        let mut early = Feeder::new(loader.epoch(1), ctx.clone(), 2, false, |_| Ok(())).unwrap();
         assert!(early.next().unwrap().is_ok());
         drop(early);
-        let after: Vec<_> = Feeder::new(loader.epoch(2), ctx, false, |_| {})
+        let after: Vec<_> = Feeder::new(loader.epoch(2), ctx, 2, false, |_| Ok(()))
             .unwrap()
             .map(|r| r.unwrap().0.meta.len())
             .collect();

@@ -1207,7 +1207,9 @@ for e in 0 .. epochs:
 the accumulator; on a GPU the standard path may speculatively encode backward while deferred loss and BatchNorm
 finiteness probes are in flight, discarding those gradients and restoring BatchNorm statistics if the batch is
 rejected. A window made only of non-finite batches is skipped without a step, so the run can end with `t < T`
-(the remaining iterations are not made up).
+(the remaining iterations are not made up). Backward consumes the batch's graph (`Tensor::backward_consuming`,
+docs/CORE.md): the head outputs are dropped first and each activation is freed as soon as its gradient exists, so later
+gradients reuse its memory. The gradients are the same bits as with a graph kept to the end.
 
 **Non-finite batches.** The train-mode forward updates BN running statistics before the loss is known, so at epoch
 entry the trainer validates any frozen eval-mode BN buffers (`RunningStats::all_finite_eval`) and allocates one
@@ -1234,7 +1236,8 @@ flight (a panic) waits for it without delivering any event.
 **On a GPU** (`--device gpu:0`, or `auto` with an adapter) the same loop runs with everything on the device: the model,
 the EMA, the optimizer state and the accumulation buffers live there; the loader delivers `u8` pixels and a feeder
 thread stages the next batch in a mapped buffer while the current step runs, so a step starts with one buffer copy
-and a `u8 → f32 / 255` conversion on the device; the loss is folo-gpu's (§7.4); global-norm clipping computes the norm
+and a `u8 → f32 / 255` conversion on the device (the same thread stages the VFM feature targets of the scales the epoch
+distills, §8.9, one batch ahead); the loss is folo-gpu's (§7.4); global-norm clipping computes the norm
 and the factor on the device. A step waits for the GPU twice, both after the loss: the reported items and the
 finiteness check of the running statistics (one readback for all of them). Validation uploads `u8` batches too and
 runs the predictor's forward + decode on the device (NMS on the host); with the one-to-many head, multi-label NMS (the default) and a positive normal `conf` (zero or a subnormal threshold uses the full decode, since a GPU may flush subnormal scores to zero) a device kernel (`folo_gpu::detect::multi_label_candidates`) also picks out the `(anchor, class, score)` pairs above `conf`, so a batch downloads those pairs and the boxes instead of every anchor's scores (an image with more pairs than the buffer holds downloads its whole decode; the buffer makes room for a quarter more than the most pairs an image had so far, and is never larger than half the decode: a batch whose pairs would not fit in that, e.g. many classes at a low `conf`, downloads its whole decode instead), with exactly the detections of the full decode; the download, NMS and scoring of a batch run on a second thread while the next batches' forward passes run, with the same result as one after the other. The numbers are the same as on the CPU up to

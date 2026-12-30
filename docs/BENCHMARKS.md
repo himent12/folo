@@ -2057,6 +2057,58 @@ so treat them as typical, not best.
   image in f32; amp × 0.58 / 0.56) and Studio's per-image ratios for folo-m / l / x. It reproduces the 3474 MiB step
   peak of folo-n, and gave 898 MiB for a folo-n 320 px batch-16 probe that measured 891 MiB.
 
+### Trainer memory and VFM uploads (2026-12-30)
+
+The trainer frees each activation as soon as backward has used it, and stages VFM distillation targets on the feeder
+thread. Both leave the trained weights bit-identical: every row below ended with the same hash of live and EMA weights
+before and after. RTX 4080 SUPER, Vulkan with tensor cores, 640 px, `gpu_trainer` on f9527fd3b and on this change.
+"Live" is what the training steps need at their peak; "held" adds the buffers the pool keeps for reuse.
+
+| arch, mode, batch | live MiB | held MiB | `--batch auto` estimate |
+|---|---|---|---|
+| folo2-n, amp, 16 | 1332 → **1231** (−7.6%) | 1891 → 1751 | 2285 |
+| folo2-n, amp, 8 | 704 → **639** (−9.3%) | 1401 → 1329 | 1175 |
+| folo2-s, amp, 8 | 1436 → **1264** (−12.0%) | 2130 → 1956 | 2212 |
+| folo2-s, f32, 4 | 1383 → **1226** (−11.4%) | 1713 → 1547 | 1719 |
+| folo2-s, o2o amp, 4 | 863 → **760** (−12.0%) | 1150 → 1056 | 1313 |
+| folo2-s, detector teacher amp, 4 | 855 → **749** (−12.4%) | 1156 → 1080 | 1388 |
+| folo2-l, amp, 4 | 2013 → **1760** (−12.6%) | 2402 → 2269 | 2796 |
+| folo2-l + dinov2_s_reg4, amp, 4 | 2608 → **2454** (−5.9%) | 3275 → 3131 | 5448 |
+| folo2-n, VFM P5 + P4 amp, 16 | 1410 → **1290** (−8.5%) | 1697 → 1559 | 2290 |
+| folo2-s, VFM P5 + P4 amp, 8 | 1461 → **1295** (−11.4%) | 1877 → 1729 | 2214 |
+
+- **Step time, no VFM**: unchanged within noise. Alternating the old and the new backward every other epoch in one
+  process gave a median of −0.3% to +0.3% for folo2-n (three runs of 46 pairs), −0.3% and +0.7% for folo2-s (36 and 46),
+  +0.3% for folo2-l (36) and −0.3% with DINOv2 (36); every interquartile range includes zero. Separate processes (24
+  alternated pairs each, median step before → after): folo2-n 15.2 → 15.0 ms, folo2-s 17.6 → 17.2 ms, folo2-l 23.7 →
+  23.8 ms. folo2-n is the noisiest: its median pair was 3.7% slower, with an interquartile range of −8% to +21%.
+- **Step time, VFM P5 + P4** (384 channels, 8 loader workers), alternated processes, median of the pairs:
+
+  | arch, batch | pairs | ms per step | paired change (interquartile range) |
+  |---|---|---|---|
+  | folo2-n, 16 | 12 | 21.8 → **18.2** | **−21%** (−27% to −8%) |
+  | folo2-s, 8 | 8 | 21.3 → **16.3** | **−24%** (−29% to −16%); −7% in a noisier run of 6 pairs |
+  | folo2-l, 4 | 8 | 24.9 → 24.7 | −3% (−8% to +1%), within noise |
+
+  The training thread used to spend 16 ms of a folo2-n batch-16 step uploading 49 MB of targets and now spends 1 ms
+  (traced on 2dd06e30). A loader too slow for the GPU (2 workers) stays the limit: +3% there, within noise.
+- **CPU** (`train_step`): peak process memory 1240 → 1173 MiB; the step time (270–290 ms) did not change measurably.
+- **`--batch auto`** keeps its estimates. They cover the live peak in every row, but folo2-n at batch 8 holds more than its
+  estimate, so the saving is safety margin.
+- **Pixels** needed no change: the training thread waits 0.02 ms for a batch and spends 0.02 ms on its upload (0.4 ms
+  with DINOv2).
+- **`grad_checkpoint`** was not measured.
+
+```bash
+FOLO_GPU_BACKEND=vulkan FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_WORKERS=8 FOLO_BENCH_ARCHS=folo2-n \
+  FOLO_BENCH_MODES=amp,vfm-amp FOLO_BENCH_BATCH=16 FOLO_BENCH_IMAGES=128 cargo bench -p folo-vision --bench gpu_trainer
+FOLO_BENCH_GRAPH=ab FOLO_BENCH_STEPS=20 cargo bench -p folo-vision --bench train_step
+```
+
+The other rows change `FOLO_BENCH_ARCHS`, `FOLO_BENCH_MODES` and `FOLO_BENCH_BATCH` (batch 8: 64 images, batch 4: 32; the
+step times use twice the images). For the "before" column, put f9527fd3b's `src/train` under this `benches/gpu_trainer.rs`.
+Other builds kept the CPU 70–90% busy for most of the measurements.
+
 ## NMS-free head (o2o)
 
 `folo train --head o2o` (docs/MODEL.md §6.6, as in YOLOv10 / YOLO26's end-to-end mode): a one-to-one copy of the

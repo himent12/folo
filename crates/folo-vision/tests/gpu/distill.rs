@@ -4,7 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::common::gpu::{
-    close_scale, f32s, gpu_train_cfg, gpu_with_tc, log_messages, on_dev, stopping_opts, synth_data,
+    assert_gpu_resume_bit_exact, close_scale, f32s, gpu_train_cfg, gpu_with_tc, log_messages, on_dev,
+    stopping_opts, synth_data,
 };
 use folo_api::RunEvent;
 use folo_core::rng::Rng;
@@ -514,4 +515,35 @@ fn gpu_vfm_p3_projection_and_raw_p5_relation_f32_and_amp() {
             close_scale(&gpu[1..], &cpu[1..], tol * 0.1, tol, true, tag);
         }
     }
+}
+
+/// The feeder stages VFM targets ahead of the step, also for the epoch it prefetches: a resumed AMP run, which
+/// starts without a prefetched epoch, must still end with the same bits. `f32` staging is compared bit for bit in
+/// `train::epoch::tests`.
+#[test]
+fn gpu_amp_training_with_staged_vfm_targets_resumes_bit_exact() {
+    let Some((dev, ctx, _guard)) = gpu_with_tc(false) else { return };
+    if !ctx.caps().coop_f16 {
+        return;
+    }
+    let dir = TestDir::new("gpu-vfm-resume");
+    let (data, files) =
+        crate::common::yolo_data(&dir, crate::common::shapes_cfg(6, 2, 64, 83, &["circle", "square"]));
+    let bank = crate::common::write_vfm_bank(&dir.join("bank"), "dinov2-test", 12, &files, |slot, i| {
+        ((slot * 13 + i * 19) % 97) as f32 / 97.0 - 0.5
+    });
+    let distill = DistillConfig {
+        vfm_p3_gain: 0.25,
+        vfm_rel_gain: 0.75,
+        ..DistillConfig::new_vfm_dual(bank, 1.0, 0.5)
+    };
+    let cfg = TrainConfig {
+        arch: "folo2-n".into(),
+        imgsz: 64,
+        workers: 2,
+        distill: Some(distill),
+        ..gpu_train_cfg(2, 2, 4, true)
+    };
+    let (.., log) = assert_gpu_resume_bit_exact(dev, cfg, data, &dir.join("runs"), "amp");
+    assert!(log.iter().any(|l| l.contains(" vfm_p3 ") && l.contains(" vfm_rel ")), "{log:?}");
 }

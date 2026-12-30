@@ -13,9 +13,10 @@ use folo_nn::{BatchNorm2d, GradScaler, Module, RunningStats, ScaleUpdate};
 use self::step::StepInputs;
 use super::distill_step::{
     KdReport, VfmStepInputs, VfmStepPreds, distill_line, load_vfm_batch_targets, project_vfm_scales,
+    vfm_scales,
 };
 use super::feed;
-use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
+use super::{MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
 use crate::loss::{
     BoxLossKind, DistillAnneal, DistillConfig, LossConfig, loss_head_inputs,
@@ -106,11 +107,7 @@ impl Trainer {
         }
         let loss_cfg = self.epoch_loss_cfg(e);
         let o2o_cfg = loss_cfg.o2o_branch(self.cfg.o2o_keeps_tal);
-        let epoch_distill = self
-            .cfg
-            .distill
-            .as_ref()
-            .and_then(|d| epoch_distill_cfg(d, e, self.cfg.epochs, self.mosaic_closing_epochs()));
+        let epoch_distill = self.epoch_distill(e);
         let distill = epoch_distill.as_ref();
         let with_teacher = self.teacher.is_some() && distill.is_some();
         let need_kd_asg = with_teacher && distill.is_some_and(DistillConfig::needs_assignment);
@@ -158,7 +155,7 @@ impl Trainer {
             if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
                 return Err(err);
             }
-            let (mut batch, staged) = item?;
+            let (mut batch, staged, staged_vfm) = item?;
             let (received, n) = (Instant::now(), batch.len());
             let (bh, bw) = (batch.shape[2] as u32, batch.shape[3] as u32);
             if self.cfg.multi_scale > 0.0
@@ -187,7 +184,7 @@ impl Trainer {
                 }
             }
             let x = feed::load_batch_tensor(ctx.as_ref(), self.device, &mut batch, staged, in_dt)?;
-            let vfm_batch = load_vfm_batch_targets(&mut batch, distill, self.device)?;
+            let vfm_batch = load_vfm_batch_targets(&mut batch, staged_vfm, distill, self.device)?;
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
             if snapshot_dirty {
                 snapshot.recapture()?;
@@ -467,12 +464,17 @@ impl Trainer {
         Ok(Some(folo_api::Loss { box_: b, cls: c, dfl: d, total: b + c + d }))
     }
 
-    fn start_epoch(&self, e: u32) -> Result<BatchSource> {
+    fn start_epoch(&self, e: u32) -> Result<feed::TrainSource> {
         let iter = match &self.swarm {
             Some(s) => self.loader.epoch_shard(e, s.rank(), s.size())?,
             None => self.loader.epoch(e),
         };
-        feed::batch_source(iter, self.device)
+        feed::train_source(iter, self.device, vfm_scales(self.epoch_distill(e).as_ref()))
+    }
+    /// The distillation settings of epoch `e`, or `None` when it trains without any.
+    fn epoch_distill(&self, e: u32) -> Option<DistillConfig> {
+        let d = self.cfg.distill.as_ref()?;
+        epoch_distill_cfg(d, e, self.cfg.epochs, self.mosaic_closing_epochs())
     }
     fn mosaic_closing_epochs(&self) -> u32 {
         let a = &self.cfg.augment;
