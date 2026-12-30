@@ -22,9 +22,11 @@
 //! ([`crate::loss::go_lsd_loss`]).
 
 mod edge_sample;
+mod fused;
+pub(super) mod multi_out;
 mod summary;
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use folo_core::{DType, Device, Tensor, TensorId, UnaryOp, is_grad_enabled, no_grad};
 use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, Module, ModuleList, Result, TensorKind, init};
@@ -32,6 +34,7 @@ use folo_nn::{Conv2d, Conv2dConfig, Error, Forward, Module, ModuleList, Result, 
 use crate::model::blocks::Init;
 use crate::model::init::LayerInit;
 use edge_sample::fdr_edge_sample_scaled;
+use fused::{FusedWeights, StepFeats, StepLogits};
 use summary::{fdr_summary_canonical, fdr_summary_ref};
 
 pub use edge_sample::fdr_edge_sample;
@@ -158,6 +161,8 @@ pub struct LoopedFdrHead {
     /// Inference-only cache of `Option<(w_eff, b_eff)>` folding `steps[k]` FiLM into `dw_conv` (`None` when
     /// folding into `F16` would overflow `f16::MAX` on finite source weights; not saved).
     dw_folded_cache: RwLock<Vec<Option<FoldedDwEntry>>>,
+    /// Weights of the fused GPU step in the layouts its convolutions read (not saved).
+    fused_cache: RwLock<Option<Arc<FusedWeights>>>,
 }
 
 impl LoopedFdrHead {
@@ -289,6 +294,7 @@ impl LoopedFdrHead {
             loops,
             bins_cache,
             dw_folded_cache,
+            fused_cache: RwLock::new(None),
         })
     }
 
@@ -424,6 +430,23 @@ impl LoopedFdrHead {
         cls_ctx: Option<&Tensor>,
         edge_feat: Option<&Tensor>,
     ) -> Result<Tensor> {
+        if let (Some(edge), false) = (edge_feat, is_grad_enabled())
+            && let Some(h) = self.fused_hidden(k, StepFeats { feat_box, edge, cls_ctx }, box_logits)?
+        {
+            return Ok(h);
+        }
+        self.step_hidden_separate(k, feat_box, box_logits, cls_ctx, edge_feat)
+    }
+
+    /// [`Self::step_hidden_with_ctx`] op by op: the CPU path, and the reference for the fused GPU step.
+    fn step_hidden_separate(
+        &self,
+        k: usize,
+        feat_box: &Tensor,
+        box_logits: &Tensor,
+        cls_ctx: Option<&Tensor>,
+        edge_feat: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let feat_dt = feat_box.dtype();
         // Keep sampling distances in F32 so F16 native inference/AMP matches ONNX F16 coordinates exactly
         // without pre-rounding normalized offsets before scaling by `(reg_max - 1)`.
@@ -523,20 +546,44 @@ impl LoopedFdrHead {
         &self,
         feat_box: &Tensor,
         feat_cls: Option<&Tensor>,
-        mut box_logits: Tensor,
-        mut cls_logits: Option<Tensor>,
-        mut iou_logits: Option<Tensor>,
+        box_logits: Tensor,
+        cls_logits: Option<Tensor>,
+        iou_logits: Option<Tensor>,
+        record_aux: bool,
+    ) -> Result<RefinedLogits> {
+        let edge_feat = self.project_edge_feat(feat_box)?;
+        let logits = (box_logits, cls_logits, iou_logits);
+        self.refine_from_edges(feat_box, edge_feat.as_ref(), feat_cls, logits, record_aux)
+    }
+
+    /// The refinement loop on `(box, class, IoU)` logits with `edge_feat = edge_in(feat_box)` already computed.
+    pub(super) fn refine_from_edges(
+        &self,
+        feat_box: &Tensor,
+        edge_feat: Option<&Tensor>,
+        feat_cls: Option<&Tensor>,
+        (mut box_logits, mut cls_logits, mut iou_logits): (Tensor, Option<Tensor>, Option<Tensor>),
         record_aux: bool,
     ) -> Result<RefinedLogits> {
         let cls_ctx = self.project_cls_ctx(feat_cls)?;
-        let edge_feat = self.project_edge_feat(feat_box)?;
         let mut aux = Vec::with_capacity(if record_aux { self.loops } else { 0 });
         for k in 0..self.loops {
             if record_aux {
                 aux.push(box_logits.clone());
             }
-            let h =
-                self.step_hidden_with_ctx(k, feat_box, &box_logits, cls_ctx.as_ref(), edge_feat.as_ref())?;
+            if let Some(edge) = edge_feat {
+                let feats = StepFeats { feat_box, edge, cls_ctx: cls_ctx.as_ref() };
+                let logits = StepLogits { boxes: box_logits, cls: cls_logits, iou: iou_logits };
+                let (fused, StepLogits { boxes, cls, iou }) = match self.fused_step(k, feats, logits)? {
+                    Ok(refined) => (true, refined),
+                    Err(unchanged) => (false, unchanged),
+                };
+                (box_logits, cls_logits, iou_logits) = (boxes, cls, iou);
+                if fused {
+                    continue;
+                }
+            }
+            let h = self.step_hidden_separate(k, feat_box, &box_logits, cls_ctx.as_ref(), edge_feat)?;
             box_logits = Self::apply_delta(&self.box_delta, &h, &box_logits)?;
             if let Some(cls_cur) = cls_logits.take() {
                 cls_logits = Some(Self::apply_delta(&self.cls_delta, &h, &cls_cur)?);

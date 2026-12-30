@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Grads, Tensor, no_grad};
@@ -100,6 +100,42 @@ pub(crate) fn test_gpu_context() -> Option<(Device, folo_gpu::GpuContext)> {
         return None;
     }
     Some((folo_gpu::init().ok()?, ctx))
+}
+
+/// The context behind [`private_gpu_context`], lent to one test until this drops, which also frees its cached
+/// buffers.
+pub(crate) struct PrivateGpu {
+    ctx: folo_gpu::GpuContext,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for PrivateGpu {
+    type Target = folo_gpu::GpuContext;
+    fn deref(&self) -> &Self::Target {
+        &self.ctx
+    }
+}
+
+impl Drop for PrivateGpu {
+    fn drop(&mut self) {
+        let _ = self.ctx.release_memory();
+    }
+}
+
+/// Like [`test_gpu_context`], but on a second context that tests use one at a time: a dispatch trace sees
+/// everything a context runs, so tests that count dispatches cannot share one with tests in other threads.
+pub(crate) fn private_gpu_context() -> Option<(Device, PrivateGpu)> {
+    static TURN: Mutex<()> = Mutex::new(());
+    static CTX: OnceLock<Option<folo_gpu::GpuContext>> = OnceLock::new();
+    test_gpu_context()?;
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::Gpu(60);
+    let ctx = CTX.get_or_init(|| {
+        let ctx = folo_gpu::GpuContext::with_options(&folo_gpu::GpuOptions::from_env()).ok()?;
+        folo_gpu::register(ctx.clone(), dev).ok()?;
+        Some(ctx)
+    });
+    Some((dev, PrivateGpu { ctx: ctx.clone()?, _turn: turn }))
 }
 
 /// Select a test device using the same adapter rules as [`test_gpu_context`].

@@ -2455,10 +2455,14 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   `alpha_raw` (`[nc]`) starts at `ln(e − 1) ≈ 0.54132485` so `softplus(alpha_raw) = 1.0`. Local `3×3` maxima satisfy
   `MaxPool3×3(Z) − Z = 0`, preserving true peaks identically while suppressing non-peak duplicates (`Z_o2o ≤ Z`). In
   training mode when both `o2o_detach = true` (default) and autograd is enabled (`is_grad_enabled()`), feature inputs
-  are detached before `o2o` and the shared `box_branch` replays `forward_box_only` (skipping `iou_out`) while
-  snapshotting and restoring training-mode BN running stats so BN updates only once per batch; when `o2o_detach = false`,
-  under `no_grad()`, or in eval mode, `box_branch` is not run twice (except when `fdr_cls_ctx = true`, where `o2o`
-  runs `box_branch` + FDR with its own `o2o` class features while still updating BN running stats only once).
+  are detached before `o2o`, whose box logits still come from the shared `box_branch`. On the GPU
+  `LazyAlignHead::forward_train` runs `box_branch` forward once for both branches (`v2/head/shared_box.rs`): each
+  branch keeps its own output and input gradient, and the weight gradients are computed once from the sum of the two,
+  halved while it is `F16` so that it cannot overflow. On the CPU, and for layers the single pass does not take (such
+  as fused convolutions), `box_branch` replays `forward_box_only` (skipping `iou_out`). BN running stats update only
+  once per batch either way. When `o2o_detach = false`, under `no_grad()`, or in eval mode, both branches read the same
+  box logits (except when `fdr_cls_ctx = true`, where `o2o` runs FDR with its own `o2o` class features on a second set
+  of `box_branch` outputs, again from one forward when training on the GPU).
 - **Opt-in `LoopedFdrHead` (`head.fdr.*`, when `fdr_loops >= 1`, `model/v2/fdr/`):** inspired by D-FINE FDR and
   weight-shared looped depth, iteratively refines the step-0 coarse box logits `L^(0)`, class logits `C^(0)`, and
   optional IoU logits across `fdr_loops` residual loops in one single backbone pass. At each step `k = 1..=fdr_loops`,

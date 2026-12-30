@@ -4,8 +4,10 @@
 pub mod adagn;
 pub mod bilinear_pts;
 pub mod cdn_loss;
+pub mod fdr_dwfilm;
 pub mod fdr_edge;
 pub mod fdr_mhc;
+pub mod fdr_refine;
 pub mod fdr_train;
 mod project;
 mod readout;
@@ -24,8 +26,17 @@ pub use cdn_loss::{
     BufSlice, CdnBoxParams, CdnClsParams, sparse_cdn_box_bwd, sparse_cdn_box_fwd, sparse_cdn_cls_bwd,
     sparse_cdn_cls_fwd, sparse_cdn_decode_bwd, sparse_cdn_decode_fwd,
 };
-pub use fdr_edge::{fdr_edge_sample_bwd, fdr_edge_sample_fwd};
-pub use fdr_mhc::{SitesBaseMode, channel_scale_f32_gate, conv1x1_sites_add, fdr_summary};
+pub use fdr_dwfilm::{
+    DWFILM_PACK_STRIDE, fdr_dwfilm_bwd, fdr_dwfilm_fwd, fdr_dwfilm_pack, fdr_dwfilm_part_elems,
+};
+pub use fdr_edge::{fdr_edge_sample_bwd, fdr_edge_sample_bwd_as, fdr_edge_sample_fwd};
+pub use fdr_mhc::{
+    SitesBaseMode, channel_scale_f32_gate, channel_scale_f32_gate_bwd, conv1x1_sites_add, fdr_summary,
+};
+pub use fdr_refine::{
+    EdgeReach, FDR_MAX_EDGE_CHANNELS, fdr_edge_feat_bwd, fdr_edge_summary_bwd, fdr_edge_summary_fwd,
+    fdr_half_sum,
+};
 pub(crate) use fdr_train::film_bwd_tiles;
 pub use fdr_train::{fdr_film_silu_bwd, fdr_film_silu_fwd, fdr_summary_bwd};
 pub(crate) use project::Projection;
@@ -51,6 +62,22 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 use crate::pool::GpuBuffer;
 
 use Access::{Read as R, ReadWrite as RW};
+
+/// Fails when a written buffer is also read, or written twice, by the same dispatch.
+fn check_no_rw_alias(
+    reads: &[Option<&wgpu::Buffer>],
+    writes: &[Option<&wgpu::Buffer>],
+    op: &'static str,
+) -> Result<()> {
+    for (i, w) in writes.iter().enumerate().filter(|(_, w)| w.is_some()) {
+        shape_error_if!(
+            reads.contains(w) || writes[i + 1..].contains(w),
+            format!("{op}: an output buffer must not alias another operand")
+        );
+    }
+    Ok(())
+}
+
 static LETTERBOX_PREFILTER: KernelDef =
     KernelDef::fixed("letterbox_prefilter", &[R, RW], include_str!("../shaders/letterbox_prefilter.wgsl"));
 static COLOR_FEEDBACK: KernelDef =
@@ -754,10 +781,19 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &adagn::ADAGN_ACT,
     &rope_norm::QK_RMSNORM_ROPE2D,
     &fdr_mhc::CHANNEL_SCALE_F32_GATE,
+    &fdr_mhc::CHANNEL_SCALE_F32_GATE_BWD,
     &fdr_mhc::FDR_SUMMARY,
     &fdr_mhc::CONV1X1_SITES_ADD,
     &fdr_edge::FDR_EDGE_SAMPLE_FWD,
     &fdr_edge::FDR_EDGE_SAMPLE_BWD,
+    &fdr_refine::FDR_EDGE_SUMMARY_FWD,
+    &fdr_refine::FDR_EDGE_SUMMARY_BWD,
+    &fdr_refine::FDR_EDGE_FEAT_BWD,
+    &fdr_refine::FDR_HALF_SUM,
+    &fdr_dwfilm::FDR_DWFILM_PACK,
+    &fdr_dwfilm::FDR_DWFILM_FWD,
+    &fdr_dwfilm::FDR_DWFILM_BWD,
+    &fdr_dwfilm::FDR_DWFILM_REDUCE,
     &bilinear_pts::BILINEAR_PTS_FWD,
     &bilinear_pts::BILINEAR_PTS_BWD_COORDS,
     &bilinear_pts::BILINEAR_PTS_BWD_MARK,

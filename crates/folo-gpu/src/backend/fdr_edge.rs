@@ -1,7 +1,7 @@
 //! Differentiable GPU 4-edge 1-D linear feature sampling wrapper ([`try_fdr_edge_sample`]) for FOLO v2
 //! `LoopedFdrHead`.
 
-use folo_core::{DType as CoreDType, Result, Tensor, no_grad};
+use folo_core::{DType as CoreDType, Result, Tensor};
 
 use super::convert::{Core, kdt};
 use super::fdr_mhc::prep_grad_tensor;
@@ -20,8 +20,8 @@ use crate::profile;
 ///
 /// Under `!is_grad_enabled()` (or detached inputs), runs with zero autograd tape overhead
 /// (`ForwardPlans`-compatible). Under `is_grad_enabled()`, saves only native-dtype dense `feat` and
-/// `offsets` on the tape and computes both `d_feat` (accumulated in `F32` via CAS scatter-add) and
-/// `d_offsets` (atomic-free) in a single fused `fdr_edge_sample_bwd` dispatch. When `!shader_f16` and
+/// `offsets` on the tape and computes `d_offsets` (`fdr_edge_sample_bwd`) and `d_feat` (`fdr_edge_feat_bwd`,
+/// a gather that needs no atomics and writes `feat`'s dtype directly) in one dispatch each. When `!shader_f16` and
 /// either input is `F16`, casts to `F32` on-device with zero host-device syncs.
 ///
 /// Returns `Ok(None)` on CPU or when shapes/dtypes/limits fall outside the kernel contract; returns
@@ -51,7 +51,7 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
         return Ok(None);
     }
     let track = folo_core::is_grad_enabled() && (feat.requires_grad() || offsets.requires_grad());
-    let Some(ctx) = ctx_ready(dev, if track { 5 } else { 3 }, false) else { return Ok(None) };
+    let Some(ctx) = ctx_ready(dev, if track { 4 } else { 3 }, false) else { return Ok(None) };
 
     let has_f16 = ctx.caps().shader_f16;
     let work_feat_dt = if feat_dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { feat_dt };
@@ -76,9 +76,6 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
     ) else {
         return Ok(None);
     };
-    if track && feat.requires_grad() && storage_bytes_fit(&ctx, CoreDType::F32, feat_elems).is_none() {
-        return Ok(None);
-    }
 
     let feat_cast = (work_feat_dt != feat_dt).then(|| feat.to_dtype(work_feat_dt)).transpose()?;
     let off_cast = (work_off_dt != off_dt).then(|| offsets.to_dtype(work_off_dt)).transpose()?;
@@ -115,19 +112,19 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
             let (_g_dense, g_buf) = detached_dense_tensor(&ctx_bwd, dev, &g_work, OP_BWD)?;
             let fb = require_dense_buf(&feat_saved, OP_BWD)?;
             let ob = require_dense_buf(&off_saved, OP_BWD)?;
-            let df_f32 = alloc_opt_min4(&ctx_bwd, need_feat, CoreDType::F32, feat_elems)?;
+            let df_buf = alloc_opt_min4(&ctx_bwd, need_feat, work_feat_dt, feat_elems)?;
             let do_buf = alloc_opt_min4(&ctx_bwd, need_off, work_off_dt, off_elems)?;
             let _p = profile::scope(|| {
                 format!(
                     "fdr_edge_sample_bwd {b}x{c_e}x{h}x{w} c_off={c_off} {work_feat_dt:?}/{work_off_dt:?}<-{g_dt:?}"
                 )
             });
-            vision::fdr_edge_sample_bwd(
+            vision::fdr_edge_sample_bwd_as(
                 &ctx_bwd,
                 &fb,
                 &ob,
                 &g_buf,
-                df_f32.as_ref().map(GpuBuffer::raw),
+                df_buf.as_ref().map(|buf| (buf.raw(), kdt(work_feat_dt))),
                 do_buf.as_ref().map(GpuBuffer::raw),
                 [b, c_e, h, w],
                 c_off,
@@ -135,17 +132,8 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
                 [kdt(work_feat_dt), kdt(work_off_dt), kdt(g_dt)],
             )
             .core()?;
-            let d_feat = df_f32
-                .map(|buf| -> Result<Tensor> {
-                    let t = tensor_from_buffer(dev, CoreDType::F32, [b, c_e, h, w], buf)?;
-                    if work_feat_dt == CoreDType::F32 {
-                        Ok(t)
-                    } else {
-                        let _ng = no_grad();
-                        t.to_dtype(work_feat_dt)
-                    }
-                })
-                .transpose()?;
+            let d_feat =
+                df_buf.map(|buf| tensor_from_buffer(dev, work_feat_dt, [b, c_e, h, w], buf)).transpose()?;
             let d_off =
                 do_buf.map(|buf| tensor_from_buffer(dev, work_off_dt, [b, c_off, h, w], buf)).transpose()?;
             Ok(vec![d_feat, d_off])
