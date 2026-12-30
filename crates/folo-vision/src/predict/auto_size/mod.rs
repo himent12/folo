@@ -106,7 +106,7 @@ impl Predictor {
         let canvas = Letterbox::compute(img.width, img.height, w, h, &rect_opts(true)).out;
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let mut p = if self.cfg.tta_hflip {
-            self.run_chunks_hflip(&[img], true, [w, h], refine_edges)?
+            self.run_chunks_hflip(&[img.into()], true, [w, h], refine_edges)?
         } else {
             self.run_chunks(&[img], true, [w, h], None, false, refine_edges)?
         }

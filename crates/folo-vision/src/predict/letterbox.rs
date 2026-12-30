@@ -4,12 +4,13 @@ use folo_core::{DType, Device, LetterboxImage, Tensor, no_grad};
 use folo_data::{Image, Letterbox};
 use rayon::prelude::*;
 
+use super::ImageView;
 use crate::error::{Error, Result};
 
 const TAPS_NS: u8 = 2;
 const TAPS_CACHE_CAP: usize = 32;
 /// `u8` pixel → network input (product, not `/ 255`, matching the device letterbox bit for bit).
-const INV_255: f32 = 1.0 / 255.0;
+pub(super) const INV_255: f32 = 1.0 / 255.0;
 
 struct CachedTaps {
     prefilters: Vec<[usize; 2]>,
@@ -67,31 +68,34 @@ fn cached_device_taps(
 
 /// `[B, 3, H, W]` network input (`0..1`) of `imgs` letterboxed with `boxes`, built on the host.
 pub fn letterbox_on_host(imgs: &[Image], boxes: &[Letterbox]) -> Result<Tensor> {
-    let refs: Vec<&Image> = imgs.iter().collect();
-    letterbox_on_host_refs(&refs, boxes)
+    letterbox_on_host_views(&image_views(imgs), boxes)
 }
 
-pub(super) fn letterbox_on_host_refs(imgs: &[&Image], boxes: &[Letterbox]) -> Result<Tensor> {
+fn image_views(imgs: &[Image]) -> Vec<ImageView<'_>> {
+    imgs.iter().map(ImageView::from).collect()
+}
+
+pub(super) fn letterbox_on_host_views(imgs: &[ImageView<'_>], boxes: &[Letterbox]) -> Result<Tensor> {
     let [w, h] = check_letterbox(imgs, boxes)?;
     let plane = (w * h) as usize;
     let mut input = folo_core::cpu::take_buffer(imgs.len() * 3 * plane);
-    input.par_chunks_mut(3 * plane).zip(imgs.par_iter().zip(boxes)).for_each(|(dst, (&img, lb))| {
-        lb.apply_planar_f32(img, folo_data::PAD_VALUE, INV_255, dst);
+    input.par_chunks_mut(3 * plane).zip(imgs.par_iter().zip(boxes)).for_each(|(dst, (img, lb))| {
+        img.letterbox_planar(lb, dst);
     });
     Ok(Tensor::from_vec(input, [imgs.len(), 3, h as usize, w as usize])?)
 }
 
 /// Packed `[B, H, W]` `u32` `[R, G, B, 0]` letterbox canvases for the direct `u8` CPU int8 stem.
 pub(super) fn letterbox_on_host_rgb0(
-    imgs: &[&Image],
+    imgs: &[ImageView<'_>],
     boxes: &[Letterbox],
 ) -> Result<(Vec<u32>, usize, usize)> {
     let [w, h] = check_letterbox(imgs, boxes)?;
     let plane = (w * h) as usize;
     let mut out = folo_core::cpu::q8::alloc(imgs.len(), 4, plane);
     out[..imgs.len() * plane].par_chunks_mut(plane).zip(imgs.par_iter().zip(boxes)).for_each(
-        |(dst, (&img, lb))| {
-            lb.apply_rgb0_u8(img, folo_data::PAD_VALUE, dst);
+        |(dst, (img, lb))| {
+            img.letterbox_rgb0(lb, dst);
         },
     );
     Ok((out, h as usize, w as usize))
@@ -109,12 +113,11 @@ pub fn letterbox_on_device_as(
     device: Device,
     dtype: DType,
 ) -> Result<Option<Tensor>> {
-    let refs: Vec<&Image> = imgs.iter().collect();
-    letterbox_on_device_as_refs(&refs, boxes, device, dtype)
+    letterbox_on_device_views(&image_views(imgs), boxes, device, dtype)
 }
 
-pub(super) fn letterbox_on_device_as_refs(
-    imgs: &[&Image],
+pub(super) fn letterbox_on_device_views(
+    imgs: &[ImageView<'_>],
     boxes: &[Letterbox],
     device: Device,
     dtype: DType,
@@ -125,12 +128,13 @@ pub(super) fn letterbox_on_device_as_refs(
 }
 
 pub(crate) fn upload_images_on_device(imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> {
-    upload_images(imgs, device)
+    let views: Vec<_> = imgs.iter().map(|&img| img.into()).collect();
+    upload_images(&views, device)
 }
 
 pub(super) fn sample_uploaded(
     dev_imgs: &[Tensor],
-    imgs: &[&Image],
+    imgs: &[ImageView<'_>],
     boxes: &[Letterbox],
     device: Device,
     dtype: DType,
@@ -145,8 +149,8 @@ pub(super) fn sample_uploaded(
     );
     let refs: Vec<&Tensor> = dev_imgs.iter().collect();
     if !mirror
-        && imgs.iter().zip(boxes).all(|(&img, lb)| {
-            img.width == w && img.height == h && lb.resized == [w, h] && lb.pad == [0.0, 0.0]
+        && imgs.iter().zip(boxes).all(|(img, lb)| {
+            img.width() == w && img.height() == h && lb.resized == [w, h] && lb.pad == [0.0, 0.0]
         })
         && let Some(ctx) = folo_gpu::context_for(device)
         && let Some(out) =
@@ -158,8 +162,8 @@ pub(super) fn sample_uploaded(
     let key_indices: Vec<usize> = imgs
         .iter()
         .zip(boxes)
-        .map(|(&img, lb)| {
-            let key = [img.width, img.height, lb.resized[0], lb.resized[1]];
+        .map(|(img, lb)| {
+            let key = [img.width(), img.height(), lb.resized[0], lb.resized[1]];
             unique_keys.iter().position(|&k| k == key).unwrap_or_else(|| {
                 unique_keys.push(key);
                 unique_keys.len() - 1
@@ -171,8 +175,8 @@ pub(super) fn sample_uploaded(
         .iter()
         .zip(boxes)
         .zip(key_indices)
-        .map(|((&img, lb), idx)| LetterboxImage {
-            src: [img.width as usize, img.height as usize],
+        .map(|((img, lb), idx)| LetterboxImage {
+            src: [img.width() as usize, img.height() as usize],
             resized: [lb.resized[0] as usize, lb.resized[1] as usize],
             pad: [lb.pad[0] as usize, lb.pad[1] as usize],
             prefilter: prefilters[idx],
@@ -200,11 +204,11 @@ pub(super) fn sample_uploaded(
     )?)
 }
 
-fn upload_images(imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> {
+fn upload_images(imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> {
     let Some(ctx) = folo_gpu::context_for(device) else {
         let host: Vec<Tensor> = imgs
             .par_iter()
-            .map(|&im| Tensor::from_vec(im.data.clone(), [im.height as usize, im.width as usize, 3]))
+            .map(|im| Tensor::from_vec(im.to_image().data, [im.height() as usize, im.width() as usize, 3]))
             .collect::<folo_core::Result<_>>()?;
         return Ok(host.iter().map(|t| t.to_device(device)).collect::<folo_core::Result<_>>()?);
     };
@@ -212,9 +216,9 @@ fn upload_images(imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> {
     let limit = caps.max_buffer_size.min(caps.max_storage_buffer_binding_size) as usize;
     let (mut out, mut rest) = (Vec::with_capacity(imgs.len()), imgs);
     while !rest.is_empty() {
-        let (mut total, mut n) = (rest[0].data.len().next_multiple_of(4), 1);
-        while n < rest.len() && total + rest[n].data.len().next_multiple_of(4) <= limit {
-            total += rest[n].data.len().next_multiple_of(4);
+        let (mut total, mut n) = (rest[0].rgb_len().next_multiple_of(4), 1);
+        while n < rest.len() && total + rest[n].rgb_len().next_multiple_of(4) <= limit {
+            total += rest[n].rgb_len().next_multiple_of(4);
             n += 1;
         }
         out.extend(upload_run(&ctx, &rest[..n], device)?);
@@ -223,19 +227,19 @@ fn upload_images(imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> {
     Ok(out)
 }
 
-fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> {
+fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> {
     let (mut offsets, mut total) = (Vec::with_capacity(imgs.len()), 0usize);
-    for &im in imgs {
+    for im in imgs {
         offsets.push(total);
-        total += im.data.len().next_multiple_of(4);
+        total += im.rgb_len().next_multiple_of(4);
     }
     const CHUNK: usize = 64 * 1024;
     let fill = |start: usize, mut dst: folo_gpu::WriteOnly<'_, [u8]>| {
         let end = start + dst.len();
-        for (&im, &off) in imgs.iter().zip(&offsets) {
-            let (a, b) = (start.max(off), end.min(off + im.data.len()));
+        for (im, &off) in imgs.iter().zip(&offsets) {
+            let (a, b) = (start.max(off), end.min(off + im.rgb_len()));
             if a < b {
-                dst.slice(a - start..b - start).copy_from_slice(&im.data[a - off..b - off]);
+                im.upload(a - off, dst.slice(a - start..b - start));
             }
         }
     };
@@ -253,13 +257,13 @@ fn upload_run(ctx: &folo_gpu::GpuContext, imgs: &[&Image], device: Device) -> Re
     Ok(imgs
         .iter()
         .zip(offsets)
-        .map(|(&im, off)| {
-            all.narrow(0, off, im.data.len())?.reshape([im.height as usize, im.width as usize, 3])
+        .map(|(im, off)| {
+            all.narrow(0, off, im.rgb_len())?.reshape([im.height() as usize, im.width() as usize, 3])
         })
         .collect::<folo_core::Result<_>>()?)
 }
 
-fn check_letterbox(imgs: &[&Image], boxes: &[Letterbox]) -> Result<[u32; 2]> {
+fn check_letterbox(imgs: &[ImageView<'_>], boxes: &[Letterbox]) -> Result<[u32; 2]> {
     let first = boxes.first().ok_or_else(|| Error::Config("letterbox: no images".into()))?;
     config_error_if!(
         imgs.len() != boxes.len(),
@@ -267,12 +271,12 @@ fn check_letterbox(imgs: &[&Image], boxes: &[Letterbox]) -> Result<[u32; 2]> {
         imgs.len(),
         boxes.len()
     );
-    for (&img, lb) in imgs.iter().zip(boxes) {
+    for (img, lb) in imgs.iter().zip(boxes) {
         config_error_if!(
-            lb.orig != [img.width, img.height] || lb.out != first.out,
+            lb.orig != [img.width(), img.height()] || lb.out != first.out,
             "letterbox: geometry {lb:?} does not fit a {}x{} image on a {:?} canvas",
-            img.width,
-            img.height,
+            img.width(),
+            img.height(),
             first.out
         );
     }
@@ -300,7 +304,7 @@ mod tests {
         // Odd horizontal padding, a wide downsample with prefilter, and
         // exact-size input (the ordinary pass can skip interpolation).
         let images = [make(17, 32), make(333, 201), make(32, 32)];
-        let refs: Vec<_> = images.iter().collect();
+        let refs: Vec<ImageView<'_>> = images.iter().map(Into::into).collect();
         let dev_imgs = upload_images(&refs, dev).unwrap();
         let boxes = super::super::compute_letterboxes(&refs, false, [32; 2]).unwrap();
         assert_eq!((boxes[0].resized[0], boxes[0].pad[0]), (17, 7.));
@@ -322,7 +326,7 @@ mod tests {
                     .expect("device letterbox");
                     x.to_device(Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap()
                 };
-                let ordinary = letterbox_on_host_refs(&refs[r.clone()], &boxes[r.clone()])
+                let ordinary = letterbox_on_host_views(&refs[r.clone()], &boxes[r.clone()])
                     .unwrap()
                     .to_dtype(dt)
                     .unwrap()

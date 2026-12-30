@@ -1,6 +1,7 @@
 //! Inference, int8 quantization, candidate-first head, NMS/fusion/ELC post-processing, COCO metrics,
 //! SAHI tiling, TTA, ByteTrack tracking, and per-class threshold calibration integration tests.
 
+mod borrowed;
 #[path = "../common/mod.rs"]
 mod common;
 mod elc;
