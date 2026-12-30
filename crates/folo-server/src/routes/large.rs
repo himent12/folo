@@ -31,7 +31,8 @@ pub(super) fn json_answer<T: Serialize>(value: T) -> Response {
     mark(Json(value).into_response())
 }
 
-/// Has the body of `res` compressed on the blocking pool if it is large and in memory.
+/// Has the body of `res` compressed on the blocking pool if it is large. Only for bodies that are already in memory: one
+/// that is still being read would hold a blocking thread until it ends.
 pub(super) fn mark(mut res: Response) -> Response {
     if res.body().size_hint().exact().is_some_and(|n| n >= LARGE_BYTES) {
         res.extensions_mut().insert(Large);

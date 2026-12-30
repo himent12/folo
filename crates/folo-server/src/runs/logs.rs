@@ -251,6 +251,18 @@ mod tests {
             );
         }
         assert_eq!(lock_m(&index).full_reads, 3);
+        // A longer file with the same first and last bytes, renamed over the log: line 30 takes the room of two.
+        let mut lines: Vec<_> = (100..300).map(|i| line(i) + "\n").collect();
+        std::fs::write(&path, lines.concat()).unwrap();
+        let page = || read_logs(&index, &path, &LogsQuery { limit: 1, after: Some(64) });
+        assert_eq!((page().total, &*page().lines[0].message), (200, "line \"164\""));
+        let room = lines.remove(31).len();
+        lines[30].insert_str(line(130).len(), &" ".repeat(room));
+        lines.push(line(300) + "\n");
+        let new = dir.join("new.jsonl");
+        std::fs::write(&new, lines.concat()).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert_eq!((page().total, &*page().lines[0].message), (200, "line \"165\""));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(last(5).total, 0);
         append(&path, &(line(1) + "\n"));

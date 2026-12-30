@@ -179,9 +179,11 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
 - The trainer's event sink is `RunEntry::on_event` (`runs/entry.rs`): it updates the run, persists what matters and
   forwards each event to SSE subscribers through a per-run broadcast channel (`Runs::subscribe`, `runs/history.rs`).
 - `GET /runs/{id}/metrics` and `/logs` answer from the files. Both remember per run how far they read and go on from
-  there (`runs/follow.rs`); a file that was cut short or rewritten is read again from its start. Metrics stay parsed in
-  memory. Of a log only every 64th line's position is kept (`runs/logs.rs`; at most 4,096 positions, 32 KiB per run:
-  longer logs keep every 128th, 256th, ...), and the lines of the asked page are read from disk.
+  there (`runs/follow.rs`); a file that was replaced or cut short is read again from its start. FOLO only appends to
+  them: an edit in place by another program is only noticed in the first or last 512 bytes read, or while the file keeps
+  its length. Metrics stay parsed in memory. Of a log only every 64th line's position is kept (`runs/logs.rs`; at most
+  4,096 positions, 32 KiB per run: longer logs keep every 128th, 256th, ...), and the lines of the asked page are read
+  from disk.
 - `RunEntry::execute` is the one claim-execute-publish path, shared by local and cloud runs.
 - A stop (`Runs::stop`) sets the run's flag, which the trainer checks after each batch and before each epoch, and logs
   `runs::STOP_REQUESTED`. One that comes after the last batch changes nothing (the run ends `completed` with all its

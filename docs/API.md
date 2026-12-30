@@ -2012,7 +2012,7 @@ mostly shown) for the others.
   index of line positions, validated like the `/metrics` cache below, and reads only the returned lines from disk after
   the first request),
   `config.json` (the trainer's resolved config), `metrics.jsonl` (every trainer event, every step; `/metrics` reads
-  it through a typed per-run incremental cache validated by file length, mtime and 512-byte prefix/tail hashes,
+  it through a typed per-run incremental cache validated by file identity, length, mtime and 512-byte prefix/tail hashes,
   applying any unterminated trailing line only to the current snapshot, and a resumed run's repeated steps replace the
   earlier ones), `weights/last.folo` and `weights/best.folo`
   (full checkpoints, docs/FORMAT.md) and `samples/epoch_NNN.json`. On start every run is listed again; runs a

@@ -11,6 +11,7 @@ const HASH_WINDOW: u64 = 512;
 /// How much of a file has been read, and what tells that those bytes are still the same.
 #[derive(Default)]
 pub(super) struct Follow {
+    id: Option<(u64, u64)>,
     offset: u64,
     file_len: u64,
     modified: Option<SystemTime>,
@@ -24,11 +25,13 @@ impl Follow {
         self.offset
     }
 
-    /// True while `file` still starts with the bytes read so far: a file that was replaced, cut short or rewritten has
-    /// to be read again from its start.
+    /// True while `file` still starts with the bytes read so far: a file that was replaced or cut short has to be read
+    /// again from its start. FOLO only appends to these files, so of bytes changed in place only the first and last 512
+    /// read are checked, and the time of the last change while the length is the same.
     pub(super) fn holds(&self, file: &mut File, meta: &Metadata) -> bool {
         self.offset > 0
             && meta.len() >= self.offset
+            && file_id(file, meta) == self.id
             && !(meta.len() == self.file_len && meta.modified().ok() != self.modified)
             && verify_windows(file, self.offset, self.prefix_hash, self.tail_hash)
     }
@@ -59,7 +62,7 @@ impl Follow {
                 }
             }
         }
-        (self.file_len, self.modified) = (meta.len(), meta.modified().ok());
+        (self.id, self.file_len, self.modified) = (file_id(file, meta), meta.len(), meta.modified().ok());
         if self.offset != old_offset {
             self.prefix_hash = hash_slice(file, 0, self.offset.min(HASH_WINDOW)).unwrap_or(0);
             let tail_start = self.offset.saturating_sub(HASH_WINDOW);
@@ -76,6 +79,29 @@ pub(super) const READ_BYTES: usize = 64 * 1024;
 pub(super) fn trim_line(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// The volume and the number of `file` on it. They stay the same while it grows, and a file renamed over it has others.
+#[cfg(unix)]
+fn file_id(_: &File, meta: &Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(file: &File, _: &Metadata) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` keeps its handle open during the call, which only writes to `info`.
+    let known = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+    let number = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    known.then_some((u64::from(info.dwVolumeSerialNumber), number))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id(_: &File, _: &Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 fn hash_slice(file: &mut File, start: u64, len: u64) -> Option<u64> {
