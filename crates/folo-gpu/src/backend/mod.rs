@@ -53,7 +53,7 @@ pub use self::fdr_mhc::{
 };
 pub use self::fdr_refine::{
     fdr_dwfilm, fdr_dwfilm_backward, fdr_dwfilm_table, fdr_edge_feat_backward, fdr_edge_summary,
-    fdr_edge_summary_backward, fdr_refine_supported,
+    fdr_edge_summary_backward, fdr_refine_supported, try_fdr_half_sum,
 };
 pub use self::flash_attn::{
     try_flash_attn_key_mask, try_vit_qkv_bias_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask,

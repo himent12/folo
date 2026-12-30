@@ -339,6 +339,23 @@ pub(super) fn check_storage_buf_fit(
     Ok(())
 }
 
+/// [`check_storage_buf_fit`] for a buffer the shader binds, whose size must also be a multiple of 4 bytes. That
+/// covers packed `u32` access to `F16` data too.
+pub(super) fn check_aligned_storage_fit(
+    ctx: &GpuContext,
+    buf: &wgpu::Buffer,
+    elems: usize,
+    dtype: DType,
+    label: &str,
+) -> Result<()> {
+    check_storage_buf_fit(ctx, buf, elems, dtype, false, label)?;
+    shape_error_if!(
+        !buf.size().is_multiple_of(4),
+        format!("{label}: storage buffer size {} must be a multiple of 4 bytes", buf.size())
+    );
+    Ok(())
+}
+
 /// Single-dispatch `Y[b, c, p] = cast(f32(X[b, c, p]) * GATE[b, c])` for dense NCHW `[B, C, H, W]`.
 pub fn channel_scale_f32_gate(
     ctx: &GpuContext,
@@ -354,9 +371,10 @@ pub fn channel_scale_f32_gate(
     let bc = prod(&[b, c])?;
     let total = prod(&[bc, hw])?;
     let packed = dtype == DType::F16 && !ctx.caps().shader_f16;
-    check_storage_buf_fit(ctx, x, total, dtype, packed, "channel_scale x")?;
-    check_storage_buf_fit(ctx, gate, bc, DType::F32, false, "channel_scale gate")?;
-    check_storage_buf_fit(ctx, y, total, dtype, packed, "channel_scale y")?;
+    check_aligned_storage_fit(ctx, x, total, dtype, "channel_scale x")?;
+    check_aligned_storage_fit(ctx, gate, bc, DType::F32, "channel_scale gate")?;
+    check_aligned_storage_fit(ctx, y, total, dtype, "channel_scale y")?;
+    super::check_no_rw_alias(&[Some(x), Some(gate)], &[Some(y)], OP)?;
     if total == 0 {
         return Ok(());
     }
@@ -390,10 +408,10 @@ pub fn channel_scale_f32_gate_bwd(
     let (hw, bc) = (prod(&[h, w])?, prod(&[b, c])?);
     let total = prod(&[bc, hw])?;
     for buf in [Some(x), Some(dy), dx].into_iter().flatten() {
-        check_storage_buf_fit(ctx, buf, total, dtype, false, OP)?;
+        check_aligned_storage_fit(ctx, buf, total, dtype, OP)?;
     }
     for buf in [gate, dg] {
-        check_storage_buf_fit(ctx, buf, bc, DType::F32, false, OP)?;
+        check_aligned_storage_fit(ctx, buf, bc, DType::F32, OP)?;
     }
     super::check_no_rw_alias(&[Some(x), Some(gate), Some(dy)], &[dx, Some(dg)], OP)?;
     if bc == 0 {
@@ -515,7 +533,7 @@ pub fn conv1x1_sites_add(
 mod tests {
     use super::*;
     use crate::pipeline::portable_wgsl;
-    use crate::tests::{ctx, f16_round, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod};
+    use crate::tests::{ctx, f16_round, raw_buf, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod};
     use folo_core::rng::Rng;
 
     #[test]
@@ -651,6 +669,29 @@ mod tests {
                 assert!(bwd(Some(dxb.raw()), gb.raw(), dims).is_err(), "aliased gate");
                 assert!(bwd(Some(dxb.raw()), dgb.raw(), [b, c, h + 64, w + 64]).is_err(), "short input");
                 assert!(bwd(Some(dxb.raw()), dgb.raw(), [0, c, h, w]).is_ok());
+            }
+        }
+    }
+
+    /// WebGPU binds storage in multiples of 4 bytes, which three `F16` elements are not.
+    #[test]
+    fn channel_scale_rejects_unaligned_and_aliased_buffers() {
+        let Some(ctx) = ctx() else { return };
+        let odd = raw_buf(ctx.wgpu_device(), 6, wgpu::BufferUsages::STORAGE);
+        let [a, b, c, d] = [(); 4].map(|()| ctx.alloc(16).unwrap());
+        let (a, b, c, d) = (a.raw(), b.raw(), c.raw(), d.raw());
+        let dims = [1, 1, 1, 3];
+        let fwd = |x, y| channel_scale_f32_gate(&ctx, x, b, y, dims, DType::F16);
+        assert!(fwd(a, c).is_ok());
+        for r in [fwd(&odd, c), fwd(a, &odd)] {
+            assert!(r.unwrap_err().to_string().contains("multiple of 4"));
+        }
+        assert!(fwd(a, a).is_err() && fwd(a, b).is_err(), "aliased output");
+        if ctx.caps().shader_f16 {
+            let bwd = |x, dy, dx| channel_scale_f32_gate_bwd(&ctx, [x, b, dy], dx, d, dims, DType::F16);
+            assert!(bwd(a, a, Some(c)).is_ok());
+            for r in [bwd(&odd, a, None), bwd(a, &odd, None), bwd(a, a, Some(&odd))] {
+                assert!(r.unwrap_err().to_string().contains("multiple of 4"));
             }
         }
     }

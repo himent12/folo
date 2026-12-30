@@ -10,8 +10,8 @@ use folo_gpu::{
 
 use super::{
     PoisonGuard, TEST_LOCK, assert_close_scaled, assert_ops, assert_registered, check_replay, close,
-    dev_unif, f32s, float_dtypes, gpu_vec, leaf, private_dev_with_buffers, private_no_f16_dev, to_dev,
-    zeros_on,
+    dev_unif, f32s, float_dtypes, gpu_finite_diff_check, gpu_vec, leaf, leaf_vec, private_dev_with_buffers,
+    private_no_f16_dev, to_dev, zeros_on,
 };
 
 /// Fused forward and backward of one step's inputs against summary + sampling run separately.
@@ -143,6 +143,29 @@ fn fused_step_dispatches_once_per_op_and_replays() {
     });
 }
 
+/// The gathered feature gradient uses the taps' own weights: `1 - |u - x|` would round the right one away here.
+#[test]
+fn edge_gather_keeps_tiny_interpolation_weights() {
+    let _lk = TEST_LOCK.read().unwrap();
+    let Some((dev, _ctx)) = private_dev_with_buffers(7) else { return };
+    let (tiny, huge) = (2f32.powi(-26), 2f32.powi(26));
+    // Pixel 0 samples `tiny` to its right (side 2) on a 1×2 map; every other sample sits on its own pixel.
+    let mut d = vec![0.0f32; 4 * 2];
+    d[2 * 2] = tiny;
+    let off = gpu_vec(d, [1, 4, 1, 2], dev, DType::F32);
+    let feat = leaf_vec(vec![0.25, 0.5], [1, 1, 1, 2], dev, DType::F32);
+    let seed = |lead: usize| {
+        let mut g = vec![0.0f32; (lead + 4) * 2];
+        g[(lead + 2) * 2] = huge;
+        gpu_vec(g, [1, lead + 4, 1, 2], dev, DType::F32)
+    };
+    let y = try_fdr_edge_sample(&feat, &off, 1.0).unwrap().unwrap();
+    let grads = y.backward_with(&seed(0)).unwrap();
+    assert_eq!(f32s(grads.get(&feat).unwrap()), [huge, 1.0]);
+    // The fused step reads the same distances with `reg_max - 1 = 1` as their scale.
+    assert_eq!(f32s(&fdr_edge_feat_backward(&off, &seed(8), 2).unwrap()), [huge, 1.0]);
+}
+
 /// `cast(f32(x) · gate)` from separate ops.
 fn gate_ref(x: &Tensor, gate: &Tensor) -> Tensor {
     let [b, c] = [0, 1].map(|i| x.dims()[i]);
@@ -205,4 +228,67 @@ fn channel_gate_trains_like_separate_ops_in_one_backward_pass() {
         assert!(try_channel_scale_f32_gate(&leaf(&x, nf, DType::F32), &gate).unwrap().is_some());
     }
     assert_registered(&ctx, "channel gate");
+}
+
+#[test]
+fn channel_gate_passes_finite_differences() {
+    let _lk = TEST_LOCK.read().unwrap();
+    let Some((dev, ctx)) = private_dev_with_buffers(5) else { return };
+    let mut rng = Rng::seed(2915);
+    // A vector plane and a scalar one.
+    for dims @ [b, c, _, _] in [[1, 2, 2, 4], [2, 2, 1, 3]] {
+        let x = dev_unif(dims, -1.5, 1.5, dev, DType::F32, &mut rng);
+        let gate = dev_unif([b, c], 0.2, 1.8, dev, DType::F32, &mut rng);
+        let wt = dev_unif(dims, -1.0, 1.0, dev, DType::F32, &mut rng);
+        gpu_finite_diff_check(
+            &[x, gate],
+            |v| try_channel_scale_f32_gate(&v[0], &v[1]).unwrap().unwrap().mul(&wt).unwrap(),
+            2e-3,
+            &format!("channel gate fd {dims:?}"),
+        );
+    }
+    assert_registered(&ctx, "channel gate fd");
+}
+
+/// The upstream gradient may start inside a larger buffer, and a root gradient may be wider than the output.
+#[test]
+fn channel_gate_takes_offset_and_wide_upstream_gradients() {
+    let _poison = PoisonGuard::enable();
+    let Some((dev, ctx)) = private_dev_with_buffers(5) else { return };
+    let mut rng = Rng::seed(2916);
+    for &dt in float_dtypes(ctx.caps().shader_f16) {
+        let batch = dev_unif([2, 2, 2, 3], -1.0, 1.0, dev, dt, &mut rng);
+        let g = batch.narrow(0, 1, 1).unwrap();
+        let dense = gpu_vec(f32s(&g), [1, 2, 2, 3], dev, dt);
+        let x = leaf(&Tensor::rand_uniform([1, 2, 2, 3], -2.0, 2.0, &mut rng), dev, dt);
+        let gate = leaf(&Tensor::rand_uniform([1, 2], 0.1, 1.9, &mut rng), dev, DType::F32);
+        for gate in [gate.clone(), gate.detach()] {
+            let y = try_channel_scale_f32_gate(&x, &gate).unwrap().unwrap();
+            let (got, want) = (y.backward_with(&g).unwrap(), y.backward_with(&dense).unwrap());
+            for t in [&x, &gate] {
+                assert_eq!(got.get(t).map(f32s), want.get(t).map(f32s), "{dt:?} offset gradient");
+            }
+        }
+    }
+    if ctx.caps().shader_f16 {
+        // 65536 overflows `F16`; both products are 32768.
+        let x = leaf_vec(vec![0.5], [1, 1, 1, 1], dev, DType::F16);
+        let gate = leaf_vec(vec![0.5], [1, 1], dev, DType::F32);
+        let seed = gpu_vec(vec![65536.0], [1, 1, 1, 1], dev, DType::F32);
+        for (x, gate) in [(x.clone(), gate.clone()), (x.clone(), gate.detach()), (x.detach(), gate.clone())] {
+            let grads = try_channel_scale_f32_gate(&x, &gate).unwrap().unwrap().backward_with(&seed).unwrap();
+            for t in [&x, &gate].into_iter().filter(|t| t.requires_grad()) {
+                assert_eq!(f32s(grads.get(t).unwrap()), [32768.0]);
+            }
+        }
+    }
+    // A narrower root gradient widens to the output's dtype.
+    let (x, gate) =
+        (leaf(&Tensor::ones([1, 1, 1, 2]), dev, DType::F32), leaf(&Tensor::ones([1, 1]), dev, DType::F32));
+    let y = try_channel_scale_f32_gate(&x, &gate).unwrap().unwrap();
+    let grads = y.backward_with(&gpu_vec(vec![0.5, 0.25], [1, 1, 1, 2], dev, DType::F16)).unwrap();
+    assert_eq!(
+        (f32s(grads.get(&x).unwrap()), f32s(grads.get(&gate).unwrap())),
+        (vec![0.5, 0.25], vec![0.75])
+    );
 }

@@ -318,10 +318,12 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "fdr_edge_summary_fwd" | "fdr_edge_summary_bwd" => {
             fdr_r_ok()
                 && u32_in("CE", 1, super::vision::FDR_MAX_EDGE_CHANNELS as u32)
-                && opt_bools(&["SAVE_OFF"])
+                // Only the forward can store the distances.
+                && (spec.get("SAVE_OFF").is_none() || (name == "fdr_edge_summary_fwd" && opt_bools(&["SAVE_OFF"])))
                 && !spec.is_subgroups()
                 && f16_match(&["ACT_F16"])
         }
+        "fdr_half_sum" => req_bools(&["VEC4"]) && spec.is_f16() && !spec.is_subgroups(),
         "fdr_edge_feat_bwd" => {
             matches!(spec.get("CC"), Some(SpecVal::U32(1 | 4 | 8 | 16)))
                 && !spec.is_subgroups()

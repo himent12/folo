@@ -50,6 +50,28 @@ fn step_dims(op: &'static str, box_logits: &Tensor, edge_feat: &Tensor) -> Resul
     Ok(([b, c / 4, h, w], c_e))
 }
 
+/// `(a + b) / 2` of two `F16` tensors, added in `F32` and rounded once, so it is finite whenever both inputs are;
+/// an `F16` sum of two large gradients is not. Returns `Ok(None)` on CPU, without `shader-f16`, and unless both are
+/// `F16` tensors of one shape that fit the kernel.
+pub fn try_fdr_half_sum(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
+    const OP: &str = "fdr_half_sum";
+    let (dev, dt, n) = (a.device(), CoreDType::F16, a.numel());
+    let ok = |t: &Tensor| t.device() == dev && t.dtype() == dt && t.shape() == a.shape();
+    if dev.is_cpu() || !ok(a) || !ok(b) {
+        return Ok(None);
+    }
+    let Some(ctx) = ctx_ready(dev, 3, true) else { return Ok(None) };
+    if n > u32::MAX as usize || storage_bytes_fit(&ctx, dt, n).is_none() {
+        return Ok(None);
+    }
+    let ((_a, a_buf), (_b, b_buf)) =
+        (detached_dense_tensor(&ctx, dev, a, OP)?, detached_dense_tensor(&ctx, dev, b, OP)?);
+    let y = alloc_poison_min4(&ctx, dt, n)?;
+    let _p = profile::scope(|| format!("fdr_half_sum {:?}", a.dims()));
+    vision::fdr_half_sum(&ctx, &a_buf, &b_buf, y.raw(), n).core()?;
+    tensor_from_buffer(dev, dt, a.shape().clone(), y).map(Some)
+}
+
 /// Whether the fused refinement step can run on `dev` for activations `[b, c, h, w]` of `dtype`, with
 /// `4·reg_max` box channels and `c_e` compressed edge channels. When `false`, callers use the separate ops.
 pub fn fdr_refine_supported(

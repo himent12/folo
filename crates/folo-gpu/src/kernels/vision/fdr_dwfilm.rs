@@ -13,7 +13,7 @@
 
 use std::fmt::Write as _;
 
-use super::fdr_mhc::{check_storage_buf_fit, check_u32_len};
+use super::fdr_mhc::{check_aligned_storage_fit, check_u32_len};
 use super::fdr_train::TANH_SAFE_HELPER;
 use crate::DType;
 use crate::context::GpuContext;
@@ -355,20 +355,20 @@ pub fn fdr_dwfilm_pack(
     const OP: &str = "fdr_dwfilm_pack";
     check_storage_slots(ctx, 5, OP)?;
     check_dtypes(ctx, &[p_dtype], OP)?;
-    check_storage_buf_fit(ctx, weight, prod(&[c, 9])?, p_dtype, false, "fdr_dwfilm_pack weight")?;
+    check_aligned_storage_fit(ctx, weight, prod(&[c, 9])?, p_dtype, "fdr_dwfilm_pack weight")?;
     for (buf, label) in
         [(bias, "fdr_dwfilm_pack bias"), (gamma, "fdr_dwfilm_pack gamma"), (shift, "fdr_dwfilm_pack shift")]
     {
-        check_storage_buf_fit(ctx, buf, c, p_dtype, false, label)?;
+        check_aligned_storage_fit(ctx, buf, c, p_dtype, label)?;
     }
-    check_storage_buf_fit(
+    check_aligned_storage_fit(
         ctx,
         pack,
         prod(&[c, DWFILM_PACK_STRIDE])?,
         DType::F32,
-        false,
         "fdr_dwfilm_pack table",
     )?;
+    super::check_no_rw_alias(&[Some(weight), Some(bias), Some(gamma), Some(shift)], &[Some(pack)], OP)?;
     if c == 0 {
         return Ok(());
     }
@@ -416,12 +416,12 @@ pub fn fdr_dwfilm_fwd(
     check_storage_slots(ctx, 4, OP)?;
     check_dtypes(ctx, &[dtype], OP)?;
     let t = tiles(dims, OP)?;
-    check_storage_buf_fit(ctx, pre, t.elems, dtype, false, "fdr_dwfilm_fwd pre")?;
+    check_aligned_storage_fit(ctx, pre, t.elems, dtype, "fdr_dwfilm_fwd pre")?;
     if let Some(cls) = cls {
-        check_storage_buf_fit(ctx, cls, t.elems, dtype, false, "fdr_dwfilm_fwd cls")?;
+        check_aligned_storage_fit(ctx, cls, t.elems, dtype, "fdr_dwfilm_fwd cls")?;
     }
-    check_storage_buf_fit(ctx, pack, c * DWFILM_PACK_STRIDE, DType::F32, false, "fdr_dwfilm_fwd table")?;
-    check_storage_buf_fit(ctx, out, t.elems, dtype, false, "fdr_dwfilm_fwd out")?;
+    check_aligned_storage_fit(ctx, pack, c * DWFILM_PACK_STRIDE, DType::F32, "fdr_dwfilm_fwd table")?;
+    check_aligned_storage_fit(ctx, out, t.elems, dtype, "fdr_dwfilm_fwd out")?;
     super::check_no_rw_alias(&[Some(pre), cls, Some(pack)], &[Some(out)], OP)?;
     if t.elems == 0 {
         return Ok(());
@@ -458,16 +458,16 @@ pub fn fdr_dwfilm_bwd(
     check_storage_slots(ctx, 6, OP)?;
     check_dtypes(ctx, &[dtype], OP)?;
     let t = tiles(dims, OP)?;
-    check_storage_buf_fit(ctx, pre, t.elems, dtype, false, "fdr_dwfilm_bwd pre")?;
+    check_aligned_storage_fit(ctx, pre, t.elems, dtype, "fdr_dwfilm_bwd pre")?;
     if let Some(cls) = cls {
-        check_storage_buf_fit(ctx, cls, t.elems, dtype, false, "fdr_dwfilm_bwd cls")?;
+        check_aligned_storage_fit(ctx, cls, t.elems, dtype, "fdr_dwfilm_bwd cls")?;
     }
-    check_storage_buf_fit(ctx, dy, t.elems, dtype, false, "fdr_dwfilm_bwd dy")?;
-    check_storage_buf_fit(ctx, pack, c * DWFILM_PACK_STRIDE, DType::F32, false, "fdr_dwfilm_bwd table")?;
-    check_storage_buf_fit(ctx, dz, t.elems, dtype, false, "fdr_dwfilm_bwd dz")?;
+    check_aligned_storage_fit(ctx, dy, t.elems, dtype, "fdr_dwfilm_bwd dy")?;
+    check_aligned_storage_fit(ctx, pack, c * DWFILM_PACK_STRIDE, DType::F32, "fdr_dwfilm_bwd table")?;
+    check_aligned_storage_fit(ctx, dz, t.elems, dtype, "fdr_dwfilm_bwd dz")?;
     for (i, buf) in grads.into_iter().enumerate() {
         let n = if i == 0 { c * 9 } else { c };
-        check_storage_buf_fit(ctx, buf, n, DType::F32, false, "fdr_dwfilm_bwd grads")?;
+        check_aligned_storage_fit(ctx, buf, n, DType::F32, "fdr_dwfilm_bwd grads")?;
     }
     super::check_no_rw_alias(
         &[Some(pre), cls, Some(dy), Some(pack)],
@@ -483,7 +483,9 @@ pub fn fdr_dwfilm_bwd(
         }
         return Ok(());
     }
-    let part = ctx.alloc(DType::F32.bytes(prod(&[t.groups, DWFILM_GRADS])?))?;
+    let part_elems = prod(&[t.groups, DWFILM_GRADS])?;
+    let part = ctx.alloc(DType::F32.bytes(part_elems))?;
+    check_aligned_storage_fit(ctx, part.raw(), part_elems, DType::F32, "fdr_dwfilm_bwd part")?;
     let sg = use_subgroups(ctx);
     let spec = spec_f16_flags(
         Spec::new().bool("VEC4", w.is_multiple_of(4)).bool("HAS_CTX", cls.is_some()),
@@ -508,7 +510,7 @@ mod tests {
     use super::*;
     use crate::kernels::{assert_close_slice, assert_no_const_nonfinite};
     use crate::pipeline::portable_wgsl;
-    use crate::tests::{ctx, f16_round, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod};
+    use crate::tests::{ctx, f16_round, raw_buf, read_dtype, read_pod, sg_guard, upload_dtype, upload_pod};
     use folo_core::rng::Rng;
 
     #[test]
@@ -703,5 +705,22 @@ mod tests {
         fdr_dwfilm_bwd(&ctx, pre.raw(), None, pre.raw(), pack.raw(), out.raw(), g, [0, 2, 8, 8], DType::F32)
             .unwrap();
         assert_eq!(read_pod::<f32>(&ctx, g[0], 18), vec![0.0; 18], "an empty batch has zero gradients");
+        assert!(fdr_dwfilm_pack(&ctx, g, pack.raw(), 2, DType::F32).is_ok());
+        for shared in [0, 1, 2, 3] {
+            // Large enough for either role, so only the aliasing is wrong.
+            let table = buf(2 * DWFILM_PACK_STRIDE);
+            let mut p = g;
+            p[shared] = table.raw();
+            assert!(fdr_dwfilm_pack(&ctx, p, table.raw(), 2, DType::F32).is_err(), "table aliases {shared}");
+        }
+        if ctx.caps().shader_f16 {
+            // WebGPU binds storage in multiples of 4 bytes, which nine `F16` elements are not.
+            let odd = raw_buf(ctx.wgpu_device(), 18, wgpu::BufferUsages::STORAGE);
+            let err = |r: Result<()>| assert!(r.unwrap_err().to_string().contains("multiple of 4"));
+            err(fdr_dwfilm_pack(&ctx, [&odd, g[1], g[2], g[3]], pack.raw(), 1, DType::F16));
+            let (dims, f16) = ([1, 1, 3, 3], DType::F16);
+            err(fdr_dwfilm_fwd(&ctx, pre.raw(), Some(&odd), pack.raw(), out.raw(), dims, f16));
+            err(fdr_dwfilm_bwd(&ctx, pre.raw(), None, &odd, pack.raw(), out.raw(), g, dims, f16));
+        }
     }
 }

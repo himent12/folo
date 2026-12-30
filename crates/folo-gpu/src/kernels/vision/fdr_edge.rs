@@ -7,11 +7,11 @@
 //!   `OUT [B, 4·C_e, H, W]` in `FEAT`'s dtype with `F32` interpolation arithmetic
 //!   (3 storage buffers, zero subgroups, zero barriers, WebGPU-portable).
 //! - `fdr_edge_sample_bwd`: `D_OFF` (`[B, C_off, H, W]` in `OFF`'s dtype, zeroing channels `4..8` when
-//!   `C_off == 8`) from each sample's own two taps (4 storage buffers), then `D_FEAT` in `FEAT`'s dtype by
+//!   `C_off == 8`) from each sample's own two taps (4 storage buffers), then `D_FEAT` in `F32` or `F16` by
 //!   gathering (`fdr_edge_feat_bwd` in [`super::fdr_refine`], 3 storage buffers). Both passes are free of
 //!   atomics, barriers and subgroups.
 
-use super::fdr_mhc::{check_storage_buf_fit, check_u32_len};
+use super::fdr_mhc::{check_aligned_storage_fit, check_u32_len};
 use super::fdr_refine::{EdgeReach, fdr_edge_feat_bwd};
 use crate::DType;
 use crate::context::GpuContext;
@@ -137,21 +137,6 @@ pub(super) fn check_edge_dims(
     Ok((hw, pixels4, feat_elems, off_elems, out_elems))
 }
 
-fn check_aligned_storage_fit(
-    ctx: &GpuContext,
-    buf: &wgpu::Buffer,
-    elems: usize,
-    dtype: DType,
-    label: &str,
-) -> Result<()> {
-    check_storage_buf_fit(ctx, buf, elems, dtype, false, label)?;
-    shape_error_if!(
-        !buf.size().is_multiple_of(4),
-        format!("{label}: storage buffer size {} must be a multiple of 4 bytes", buf.size())
-    );
-    Ok(())
-}
-
 /// Single-dispatch 4-edge 1-D linear feature sampling forward:
 /// `FEAT [B, C_e, H, W]` + `OFF [B, C_off, H, W]` (`C_off ∈ {4, 8}`) -> `OUT [B, 4·C_e, H, W]`
 /// in `feat_dtype` with `F32` interpolation arithmetic.
@@ -190,14 +175,33 @@ pub fn fdr_edge_sample_fwd(
 }
 
 /// Backward for `fdr_edge_sample`: `d_off` (`[B, C_off, H, W]` in `off_dtype`, zeroing channels `4..8` when
-/// `C_off == 8`) and `d_feat` (`[B, C_e, H, W]` in `feat_dtype`), one dispatch each.
+/// `C_off == 8`) and `d_feat_f32` (`[B, C_e, H, W]` in `F32`), one dispatch each. [`fdr_edge_sample_bwd_as`]
+/// writes the feature gradient in another dtype.
 #[allow(clippy::too_many_arguments)]
 pub fn fdr_edge_sample_bwd(
     ctx: &GpuContext,
     feat: &wgpu::Buffer,
     offsets: &wgpu::Buffer,
     grad_out: &wgpu::Buffer,
-    d_feat: Option<&wgpu::Buffer>,
+    d_feat_f32: Option<&wgpu::Buffer>,
+    d_off: Option<&wgpu::Buffer>,
+    dims: [usize; 4],
+    c_off: usize,
+    offset_scale: f32,
+    dtypes: [DType; 3],
+) -> Result<()> {
+    let d_feat = d_feat_f32.map(|buf| (buf, DType::F32));
+    fdr_edge_sample_bwd_as(ctx, feat, offsets, grad_out, d_feat, d_off, dims, c_off, offset_scale, dtypes)
+}
+
+/// [`fdr_edge_sample_bwd`] writing the feature gradient straight in the dtype paired with its buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn fdr_edge_sample_bwd_as(
+    ctx: &GpuContext,
+    feat: &wgpu::Buffer,
+    offsets: &wgpu::Buffer,
+    grad_out: &wgpu::Buffer,
+    d_feat: Option<(&wgpu::Buffer, DType)>,
     d_off: Option<&wgpu::Buffer>,
     [b, c_e, h, w]: [usize; 4],
     c_off: usize,
@@ -212,13 +216,18 @@ pub fn fdr_edge_sample_bwd(
     check_aligned_storage_fit(ctx, feat, feat_elems, feat_dtype, "fdr_edge_sample_bwd feat")?;
     check_aligned_storage_fit(ctx, offsets, off_elems, off_dtype, "fdr_edge_sample_bwd offsets")?;
     check_aligned_storage_fit(ctx, grad_out, out_elems, grad_dtype, "fdr_edge_sample_bwd grad_out")?;
-    if let Some(df) = d_feat {
-        check_aligned_storage_fit(ctx, df, feat_elems, feat_dtype, "fdr_edge_sample_bwd d_feat")?;
+    if let Some((df, dt)) = d_feat {
+        check_dtypes(ctx, &[dt], OP)?;
+        check_aligned_storage_fit(ctx, df, feat_elems, dt, "fdr_edge_sample_bwd d_feat")?;
     }
     if let Some(do_buf) = d_off {
         check_aligned_storage_fit(ctx, do_buf, off_elems, off_dtype, "fdr_edge_sample_bwd d_off")?;
     }
-    super::check_no_rw_alias(&[Some(feat), Some(offsets), Some(grad_out)], &[d_feat, d_off], OP)?;
+    super::check_no_rw_alias(
+        &[Some(feat), Some(offsets), Some(grad_out)],
+        &[d_feat.map(|d| d.0), d_off],
+        OP,
+    )?;
     if pixels4 == 0 {
         return Ok(());
     }
@@ -245,7 +254,7 @@ pub fn fdr_edge_sample_bwd(
         let p = push_uz(Params::new(), &[pixels4, c_e, h, w, c_off])?.f(offset_scale);
         ctx.dispatch(&k, &[feat, offsets, grad_out, do_buf], &p, ctx.grid_1d(pixels4 as u64, 256)?)?;
     }
-    if let Some(df) = d_feat {
+    if let Some((df, dt)) = d_feat {
         fdr_edge_feat_bwd(
             ctx,
             offsets,
@@ -256,7 +265,7 @@ pub fn fdr_edge_sample_bwd(
             c_off,
             offset_scale,
             EdgeReach::Any,
-            [feat_dtype, off_dtype, grad_dtype],
+            [dt, off_dtype, grad_dtype],
         )?;
     }
     Ok(())
@@ -422,19 +431,22 @@ mod tests {
                     DType::F16,
                 )
                 .unwrap();
-                fdr_edge_sample_bwd(
-                    &ctx,
-                    fb16.raw(),
-                    ob16.raw(),
-                    gb16.raw(),
-                    Some(df16.raw()),
-                    Some(do16.raw()),
-                    [b, c_e, h, w],
-                    c_off,
-                    scale,
-                    [DType::F16; 3],
-                )
-                .unwrap();
+                let (reads, dims) = ([fb16.raw(), ob16.raw(), gb16.raw()], [b, c_e, h, w]);
+                let ([f, o, g], dts) = (reads, [DType::F16; 3]);
+                let native = Some((df16.raw(), DType::F16));
+                fdr_edge_sample_bwd_as(&ctx, f, o, g, native, Some(do16.raw()), dims, c_off, scale, dts)
+                    .unwrap();
+                // `F16` operands with the `F32` feature gradient `fdr_edge_sample_bwd` promises.
+                fdr_edge_sample_bwd(&ctx, f, o, g, Some(df_b.raw()), None, dims, c_off, scale, dts).unwrap();
+                assert_close_slice(
+                    &read_pod(&ctx, df_b.raw(), feat.len()),
+                    &w16_df,
+                    ..=2e-5,
+                    "edge f16 operands, F32 d_feat",
+                );
+                let short =
+                    fdr_edge_sample_bwd(&ctx, f, o, g, native.map(|d| d.0), None, dims, c_off, scale, dts);
+                assert!(short.is_err(), "an F16-sized buffer cannot hold the F32 gradient");
                 assert_close_slice(
                     &read_dtype(&ctx, out16.raw(), want_out.len(), DType::F16),
                     &w16_out,

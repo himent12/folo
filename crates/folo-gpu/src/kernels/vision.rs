@@ -29,12 +29,13 @@ pub use cdn_loss::{
 pub use fdr_dwfilm::{
     DWFILM_PACK_STRIDE, fdr_dwfilm_bwd, fdr_dwfilm_fwd, fdr_dwfilm_pack, fdr_dwfilm_part_elems,
 };
-pub use fdr_edge::{fdr_edge_sample_bwd, fdr_edge_sample_fwd};
+pub use fdr_edge::{fdr_edge_sample_bwd, fdr_edge_sample_bwd_as, fdr_edge_sample_fwd};
 pub use fdr_mhc::{
     SitesBaseMode, channel_scale_f32_gate, channel_scale_f32_gate_bwd, conv1x1_sites_add, fdr_summary,
 };
 pub use fdr_refine::{
     EdgeReach, FDR_MAX_EDGE_CHANNELS, fdr_edge_feat_bwd, fdr_edge_summary_bwd, fdr_edge_summary_fwd,
+    fdr_half_sum,
 };
 pub(crate) use fdr_train::film_bwd_tiles;
 pub use fdr_train::{fdr_film_silu_bwd, fdr_film_silu_fwd, fdr_summary_bwd};
@@ -788,6 +789,7 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &fdr_refine::FDR_EDGE_SUMMARY_FWD,
     &fdr_refine::FDR_EDGE_SUMMARY_BWD,
     &fdr_refine::FDR_EDGE_FEAT_BWD,
+    &fdr_refine::FDR_HALF_SUM,
     &fdr_dwfilm::FDR_DWFILM_PACK,
     &fdr_dwfilm::FDR_DWFILM_FWD,
     &fdr_dwfilm::FDR_DWFILM_BWD,

@@ -110,16 +110,20 @@ fn record_channel_scale(ctx: &GpuContext, x: &Tensor, gate: &Tensor, y: Tensor) 
     let saved = if need_gate { vec![x, gate] } else { vec![gate] };
     Tensor::custom_op_only_saved("channel_scale_gpu", &[x, gate], &saved, y, move |g| {
         let _ng = no_grad();
-        let g = prep_grad_tensor(&ctx, g, dev, &[b, c, h, w], OP)?.to_dtype(dt)?;
+        let g = prep_grad_tensor(&ctx, g, dev, &[b, c, h, w], OP)?;
+        // A root gradient may be wider than `x`: narrowing it before the products could overflow.
+        let work = if g.dtype() == dt { dt } else { CoreDType::F32 };
+        let (g, dy) = detached_dense_tensor(&ctx, dev, &g.to_dtype(work)?, OP)?;
         let Some(x_saved) = &x_saved else {
-            let dx = try_channel_scale_f32_gate(&g.contiguous()?, &gate_saved)?;
-            return Ok(vec![Some(dx.ok_or(Error::NotSupported { op: OP, backend: "wgpu" })?), None]);
+            let dx = try_channel_scale_f32_gate(&g, &gate_saved)?;
+            let dx = dx.ok_or(Error::NotSupported { op: OP, backend: "wgpu" })?;
+            return Ok(vec![Some(dx.to_dtype(dt)?), None]);
         };
-        let (_dy, dy) = detached_dense_tensor(&ctx, dev, &g, OP)?;
-        let (xb, gb) = (require_dense_buf(x_saved, OP)?, require_dense_buf(&gate_saved, OP)?);
-        let dx = alloc_opt_min4(&ctx, need_x, dt, b * c * h * w)?;
+        let (_x, xb) = detached_dense_tensor(&ctx, dev, &x_saved.to_dtype(work)?, OP)?;
+        let gb = require_dense_buf(&gate_saved, OP)?;
+        let dx = alloc_opt_min4(&ctx, need_x, work, b * c * h * w)?;
         let dg = alloc_opt_min4(&ctx, true, CoreDType::F32, b * c)?.expect("requested");
-        let _p = profile::scope(|| format!("{OP} {b}x{c}x{h}x{w} {dt:?}"));
+        let _p = profile::scope(|| format!("{OP} {b}x{c}x{h}x{w} {work:?}"));
         let (reads, dims) = ([&xb, &gb, &dy], [b, c, h, w]);
         vision::channel_scale_f32_gate_bwd(
             &ctx,
@@ -127,11 +131,11 @@ fn record_channel_scale(ctx: &GpuContext, x: &Tensor, gate: &Tensor, y: Tensor) 
             dx.as_ref().map(GpuBuffer::raw),
             dg.raw(),
             dims,
-            kdt(dt),
+            kdt(work),
         )
         .core()?;
         Ok(vec![
-            dx.map(|buf| tensor_from_buffer(dev, dt, dims, buf)).transpose()?,
+            dx.map(|buf| tensor_from_buffer(dev, work, dims, buf)?.to_dtype(dt)).transpose()?,
             Some(tensor_from_buffer(dev, CoreDType::F32, gate_shape.clone(), dg)?),
         ])
     })

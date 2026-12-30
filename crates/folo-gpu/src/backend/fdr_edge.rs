@@ -119,12 +119,12 @@ pub fn try_fdr_edge_sample(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -
                     "fdr_edge_sample_bwd {b}x{c_e}x{h}x{w} c_off={c_off} {work_feat_dt:?}/{work_off_dt:?}<-{g_dt:?}"
                 )
             });
-            vision::fdr_edge_sample_bwd(
+            vision::fdr_edge_sample_bwd_as(
                 &ctx_bwd,
                 &fb,
                 &ob,
                 &g_buf,
-                df_buf.as_ref().map(GpuBuffer::raw),
+                df_buf.as_ref().map(|buf| (buf.raw(), kdt(work_feat_dt))),
                 do_buf.as_ref().map(GpuBuffer::raw),
                 [b, c_e, h, w],
                 c_off,
