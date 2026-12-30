@@ -576,3 +576,50 @@ fn shared_b_pack_packed_a_direct_rows_and_mr1_are_bitwise_deterministic() {
         assert_bits_eq(&got, &want, &format!("gemm_rows direct multi-superblock {act:?}"));
     }
 }
+
+#[test]
+fn rows_of_a_tall_tile_do_not_depend_on_the_rows_beside_them() {
+    // 6 rows alone are one block; together they are many, of A in place, packed here or packed before. The last depth
+    // block of the first two is too shallow to cut, and so is all of the third.
+    for (m, n, k, ldc) in [(611, 37, 300, 40), (1030, 17, 257, 17), (97, 64, 40, 64)] {
+        let (a, b, bias) = (hash_data(m * k, 51), hash_data(k * n, 52), hash_data(m, 53));
+        let (at, init) = (transpose(&a, m, k), hash_data(m * ldc, 54));
+        let rhs = Strided::rhs(&b, 0, n, 1);
+        let mut packed = vec![0f32; m.div_ceil(MR) * MR * k];
+        for (p, dst) in packed.chunks_exact_mut(MR * k).enumerate() {
+            Strided::lhs(&a, 0, k, 1).pack(p * MR, MR.min(m - p * MR), 0, k, MR, dst);
+        }
+        for (acc, act) in [
+            (false, None),
+            (true, Some(UnaryOp::Silu)),
+            (false, Some(UnaryOp::Relu)),
+            (true, Some(UnaryOp::Tanh)),
+        ] {
+            let epi = BiasAct { bias: Some(&bias), act };
+            let mut want = init.clone();
+            for i in (0..m).step_by(MR) {
+                let (rows, bias) = (MR.min(m - i), &bias[i..]);
+                let lhs = Strided::lhs(&a, i * k, k, 1);
+                let epi = Some(BiasAct { bias: Some(bias), act });
+                gemm_ex(rows, n, k, &lhs, &rhs, &mut want[i * ldc..], ldc, acc, 1, epi);
+            }
+            for threads in [1, 4] {
+                let what = format!("{m}x{n}x{k}, add {acc}, {act:?}, {threads} threads");
+                for (lhs, how) in
+                    [(Strided::lhs(&a, 0, k, 1), "in place"), (Strided::lhs(&at, 0, 1, m), "packed")]
+                {
+                    let mut got = init.clone();
+                    with_threads(threads, || {
+                        gemm_ex(m, n, k, &lhs, &rhs, &mut got, ldc, acc, threads, Some(epi))
+                    });
+                    assert_bits_eq(&got, &want, &format!("{what}, A {how}"));
+                }
+                let mut got = init.clone();
+                with_threads(threads, || {
+                    gemm_ex_packed_a(m, n, k, &packed, &rhs, &mut got, ldc, acc, threads, Some(epi))
+                });
+                assert_bits_eq(&got, &want, &format!("{what}, A packed before"));
+            }
+        }
+    }
+}

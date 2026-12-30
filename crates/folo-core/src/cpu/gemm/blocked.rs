@@ -388,10 +388,50 @@ enum Destination {
     Continue,
 }
 
-/// Run one `kb` depth block (`kc` deep) on tile `(i0..i1, j0..j1)` from packed B panels `pb` (stride `pstride`).
+/// Rows of a tall tile that share one sweep over its packed B. Their `KC` columns of A (48 KiB) stay in L2 from panel to
+/// panel, and rows read in place, each on a page of its own, stay in the first-level TLB.
+const MC: usize = 8 * MR;
+/// Most floats of A under a depth block that stay in L2 as they are (512 KiB). Smaller blocks would only read B again.
+const MC_MIN_FLOATS: usize = 1 << 17;
+
+/// Run one `kb` depth block (`kc` deep) on tile `(i0..i1, j0..j1)` from packed B panels `pb` (stride `pstride`), about
+/// [`MC`] rows at a time if it is tall. The blocks only change which rows come first, so no bit of the result depends on
+/// them.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn run_tile_kb(
+    sb: SuperBlock<'_>,
+    i0: usize,
+    i1: usize,
+    j0: usize,
+    j1: usize,
+    kb: usize,
+    kc: usize,
+    pstride: usize,
+    pb: &[f32],
+    cp: *mut f32,
+    ldc: usize,
+    dst: Destination,
+    kern: Kernel,
+    akern: ARowsKernel,
+    reg: Option<BiasAct<'_>>,
+) {
+    let rows = i1 - i0;
+    if rows * kc <= MC_MIN_FLOATS || j1 - j0 <= NR {
+        return run_rows_kb(sb, i0, i1, j0, j1, kb, kc, pstride, pb, cp, ldc, dst, kern, akern, reg);
+    }
+    // Equal blocks of whole panels, not full ones and a short rest.
+    let step = rows.div_ceil(rows.div_ceil(MC)).next_multiple_of(MR);
+    for i in (i0..i1).step_by(step) {
+        let end = (i + step).min(i1);
+        run_rows_kb(sb, i, end, j0, j1, kb, kc, pstride, pb, cp, ldc, dst, kern, akern, reg);
+    }
+}
+
+/// [`run_tile_kb`] for one block of rows.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn run_rows_kb(
     sb: SuperBlock<'_>,
     i0: usize,
     i1: usize,

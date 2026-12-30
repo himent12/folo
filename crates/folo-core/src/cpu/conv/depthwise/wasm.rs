@@ -6,10 +6,252 @@
 
 use std::arch::wasm32::*;
 
-use super::{DwPlan, dw_simd_plan_body};
+use super::{DW_SIMD_MAX_PAD, dw_iy};
 use crate::backend::UnaryOp;
 use crate::cpu::conv::ConvGeom;
+use crate::cpu::conv::shifted::deinterleave_f32_even_odd;
 use crate::cpu::gemm::BiasAct;
+
+/// Overflow-checked SIMD128 depthwise plan.
+#[derive(Clone, Copy)]
+pub(super) enum DwPlan {
+    K3S1 { owp: usize, wpd: usize },
+    S1 { owp: usize, wpd: usize, pad_len: usize },
+    S2 { owp: usize, pairs: usize },
+    Fallback,
+}
+
+pub(super) fn plan_dw(g: &ConvGeom) -> DwPlan {
+    const LANES: usize = 4;
+    let (pw, dw) = (g.p.padding[1], g.p.dilation[1]);
+    let Some(owp) = g.ow.checked_add(LANES - 1).map(|v| v / LANES * LANES) else {
+        return DwPlan::Fallback;
+    };
+    if g.p.stride == [1, 1] {
+        let wpd = dw
+            .checked_mul(g.kw.saturating_sub(1))
+            .and_then(|v| v.checked_add(owp))
+            .and_then(|t| pw.checked_add(g.w).map(|r| t.max(r)));
+        if let Some(wpd) = wpd {
+            if g.kh == 3 && g.kw == 3 && g.p.dilation == [1, 1] {
+                if wpd.checked_mul(3).is_some_and(|n| n <= DW_SIMD_MAX_PAD) {
+                    return DwPlan::K3S1 { owp, wpd };
+                }
+            } else if let Some(pad_len) = g.h.checked_mul(wpd)
+                && pad_len <= DW_SIMD_MAX_PAD
+            {
+                return DwPlan::S1 { owp, wpd, pad_len };
+            }
+        }
+        return DwPlan::Fallback;
+    }
+    if g.p.stride[1] == 2 {
+        let tp = dw.checked_mul(g.kw.saturating_sub(1)).map(|v| v / 2).and_then(|v| v.checked_add(owp));
+        let rp = pw.checked_add(g.w).map(|v| v.div_ceil(2));
+        if let (Some(tp), Some(rp)) = (tp, rp) {
+            let pairs = tp.max(rp);
+            if g.h
+                .checked_add(1)
+                .and_then(|r| r.checked_mul(2))
+                .and_then(|r| r.checked_mul(pairs))
+                .is_some_and(|n| n <= DW_SIMD_MAX_PAD)
+            {
+                return DwPlan::S2 { owp, pairs };
+            }
+        }
+    }
+    DwPlan::Fallback
+}
+
+/// Decode register-fused depthwise epilogue (`None | Silu | Relu`): `(in_reg, act, bias_val)`.
+#[inline(always)]
+fn dw_epi_params(epi: Option<BiasAct<'_>>) -> (bool, Option<UnaryOp>, f32) {
+    let (reg, bias) = match epi {
+        Some(e) if matches!(e.act, None | Some(UnaryOp::Silu | UnaryOp::Relu)) => {
+            (true, e.bias.map_or(0.0, |b| b[0]))
+        }
+        _ => (false, 0.0),
+    };
+    let act = epi.and_then(|e| e.act);
+    (reg, act, if act.is_none() && bias == 0.0 { -0.0 } else { bias })
+}
+
+/// Prepare the padded/deinterleaved scratch buffer for `plan`.
+#[inline(always)]
+fn prepare_dw_pad(plan: DwPlan, xp: &[f32], op_len: usize, g: &ConvGeom, pad: &mut Vec<f32>) {
+    let (h, w, pw) = (g.h, g.w, g.p.padding[1]);
+    pad.clear();
+    match plan {
+        DwPlan::K3S1 { owp, wpd } => {
+            pad.resize(3 * wpd, 0.0);
+            assert!(owp + 2 <= wpd && pw + w <= wpd && xp.len() >= h * w && op_len >= g.oh * g.ow);
+        }
+        DwPlan::S1 { wpd, pad_len, .. } => {
+            pad.resize(pad_len, 0.0);
+            if w > 0 {
+                pad.chunks_exact_mut(wpd)
+                    .zip(xp.chunks_exact(w))
+                    .for_each(|(p, x)| p[pw..pw + w].copy_from_slice(x));
+            }
+        }
+        DwPlan::S2 { pairs, .. } => {
+            let rs = 2 * pairs;
+            pad.resize((h + 1) * rs, 0.0);
+            let (phases, tmp) = pad.split_at_mut(h * rs);
+            if w > 0 {
+                for (y, prow) in phases.chunks_exact_mut(rs).enumerate() {
+                    tmp[pw..pw + w].copy_from_slice(&xp[y * w..(y + 1) * w]);
+                    let (ev, od) = prow.split_at_mut(pairs);
+                    deinterleave_f32_even_odd(tmp, ev, od);
+                }
+            }
+        }
+        DwPlan::Fallback => unreachable!(),
+    }
+}
+
+/// Update the 3-row ring buffer for `DwPlan::K3S1` at output row `oy` and return the 3 optional input rows.
+#[inline(always)]
+fn fill_k3s1_ring(
+    oy: usize,
+    wpd: usize,
+    g: &ConvGeom,
+    xp: &[f32],
+    pad: &mut [f32],
+    loaded: &mut [usize; 3],
+) -> [Option<usize>; 3] {
+    let (h, w, [ph, pw]) = (g.h, g.w, g.p.padding);
+    let iys = [0, 1, 2].map(|ky| dw_iy(oy, 1, ky, 1, ph, h));
+    if w > 0 {
+        for iy in iys.into_iter().flatten() {
+            let slot = iy % 3;
+            if loaded[slot] != iy {
+                pad[slot * wpd + pw..slot * wpd + pw + w].copy_from_slice(&xp[iy * w..(iy + 1) * w]);
+                loaded[slot] = iy;
+            }
+        }
+    }
+    iys
+}
+
+/// Shared body for SIMD depthwise forward plans (`K3S1`, `S1`, `S2`) parameterized by SIMD lane width and ops.
+macro_rules! dw_simd_plan_body {
+    (@store $lanes:expr, $orow:expr, $x0:expr, $nv:expr, $acc:expr, $reg:expr, $act:expr, $bv:expr, $store:expr, $apply_epi:expr) => {{
+        let ow = $orow.len();
+        for (v, &a) in $acc.iter().enumerate().take($nv) {
+            let c = $x0 + $lanes * v;
+            let r = if $reg { ($apply_epi)(a, $act, $bv) } else { a };
+            if c + $lanes <= ow {
+                // SAFETY: columns `c..c + $lanes` lie inside `orow`.
+                unsafe { ($store)($orow.as_mut_ptr().add(c), r) };
+            } else if c < ow {
+                let mut tmp = [0f32; $lanes];
+                // SAFETY: `tmp` holds `$lanes` floats.
+                unsafe { ($store)(tmp.as_mut_ptr(), r) };
+                $orow[c..].copy_from_slice(&tmp[..ow - c]);
+            }
+        }
+    }};
+    (
+        lanes: $lanes:expr, vec_ty: $vty:ty,
+        plan: $plan:expr, xp: $xp:expr, wk: $wk:expr, op: $op:expr, g: $g:expr,
+        accumulate: $acc_flag:expr, epi: $epi:expr, pad: $pad:expr,
+        splat: $splat:expr, load: $load:expr, store: $store:expr, fmadd: $fmadd:expr,
+        init_acc: $init_acc:expr, apply_epi: $apply_epi:expr
+    ) => {{
+        let ([sh, _], [ph, _], [dh, dw]) = ($g.p.stride, $g.p.padding, $g.p.dilation);
+        let (reg, act, bias) = dw_epi_params($epi);
+        let bv: $vty = ($splat)(bias);
+        prepare_dw_pad($plan, $xp, $op.len(), $g, $pad);
+        macro_rules! for_row_blocks {
+            ($orow:expr, $owp:expr, |$x0:ident, $nv:ident, $acc:ident| $body:block) => {{
+                let mut $x0 = 0;
+                while $x0 < $owp {
+                    let $nv = (($owp - $x0) / $lanes).min(4);
+                    let mut $acc: [$vty; 4] = ($init_acc)($orow, $x0, $nv, $acc_flag);
+                    $body
+                    dw_simd_plan_body!(@store $lanes, $orow, $x0, $nv, $acc, reg, act, bv, $store, $apply_epi);
+                    $x0 += $lanes * $nv;
+                }
+            }};
+        }
+        match $plan {
+            DwPlan::K3S1 { owp, wpd } => {
+                let mut loaded = [usize::MAX; 3];
+                let wv: [$vty; 9] = std::array::from_fn(|i| ($splat)($wk[i]));
+                for oy in 0..$g.oh {
+                    let iys = fill_k3s1_ring(oy, wpd, $g, $xp, $pad, &mut loaded);
+                    let orow = &mut $op[oy * $g.ow..(oy + 1) * $g.ow];
+                    macro_rules! k3_row {
+                        ($p:expr, $k:expr, $acc:ident, $x0:expr, $nv:expr) => {
+                            let (w0, w1, w2) = (wv[$k * 3], wv[$k * 3 + 1], wv[$k * 3 + 2]);
+                            // SAFETY: `x0 + $lanes * nv + 2 <= owp + 2 <= wpd` asserted in `prepare_dw_pad`.
+                            unsafe {
+                                for (v, a) in $acc.iter_mut().enumerate().take($nv) {
+                                    let r = $p.add($x0 + $lanes * v);
+                                    *a = ($fmadd)(w0, ($load)(r), *a);
+                                    *a = ($fmadd)(w1, ($load)(r.add(1)), *a);
+                                    *a = ($fmadd)(w2, ($load)(r.add(2)), *a);
+                                }
+                            }
+                        };
+                    }
+                    if let [Some(y0), Some(y1), Some(y2)] = iys {
+                        let [p0, p1, p2] = [y0, y1, y2].map(|y| $pad[(y % 3) * wpd..].as_ptr());
+                        for_row_blocks!(orow, owp, |x0, nv, acc| {
+                            k3_row!(p0, 0, acc, x0, nv);
+                            k3_row!(p1, 1, acc, x0, nv);
+                            k3_row!(p2, 2, acc, x0, nv);
+                        });
+                    } else {
+                        for_row_blocks!(orow, owp, |x0, nv, acc| {
+                            for (ky, iy) in iys.into_iter().enumerate() {
+                                if let Some(iy) = iy {
+                                    k3_row!($pad[(iy % 3) * wpd..].as_ptr(), ky, acc, x0, nv);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            DwPlan::S1 { owp, wpd, .. } | DwPlan::S2 { owp, pairs: wpd } => {
+                let is_s2 = matches!($plan, DwPlan::S2 { .. });
+                let (stride_h, row_stride) = if is_s2 { (sh, 2 * wpd) } else { (1, wpd) };
+                for oy in 0..$g.oh {
+                    let orow = &mut $op[oy * $g.ow..(oy + 1) * $g.ow];
+                    for_row_blocks!(orow, owp, |x0, nv, acc| {
+                        for ky in 0..$g.kh {
+                            let Some(iy) = dw_iy(oy, stride_h, ky, dh, ph, $g.h) else { continue };
+                            let row = &$pad[iy * row_stride..(iy + 1) * row_stride];
+                            for kx in 0..$g.kw {
+                                let (wv, kxd) = (($splat)($wk[ky * $g.kw + kx]), kx * dw);
+                                let (prow, base) = if is_s2 {
+                                    let (ev, od) = row.split_at(wpd);
+                                    (if kxd & 1 == 0 { ev } else { od }, x0 + (kxd >> 1))
+                                } else {
+                                    (row, x0 + kxd)
+                                };
+                                assert!(base + $lanes * nv <= wpd);
+                                for (v, a) in acc.iter_mut().enumerate().take(nv) {
+                                    // SAFETY: `base + $lanes * nv <= wpd` (asserted), inside `prow`.
+                                    *a = ($fmadd)(
+                                        wv,
+                                        unsafe { ($load)(prow.as_ptr().add(base + $lanes * v)) },
+                                        *a,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            DwPlan::Fallback => unreachable!(),
+        }
+        if let (false, Some(e)) = (reg, $epi) {
+            e.apply(0, $op);
+        }
+    }};
+}
 
 /// Dispatch the chosen overwriting Wasm SIMD128 depthwise plan.
 #[allow(clippy::too_many_arguments)]

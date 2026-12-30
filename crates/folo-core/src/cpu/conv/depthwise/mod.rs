@@ -1,9 +1,12 @@
-//! Depthwise convs (groups = channels): direct kernels per output plane, with AVX2+FMA and Wasm SIMD128 fast
-//! paths for stride-1 (ring-buffered 3×3 and general stride-1), stride-2 (even/odd deinterleave), and
-//! stride-1/stride-2 backward kernels, plus TLS scratch reuse.
+//! Depthwise convs (groups = channels), one pair of planes at a time. `taps.rs` has the AVX2+FMA kernels of the forward
+//! and both gradients, over a zero-padded copy of each plane. `wasm.rs` has the Wasm SIMD128 forward. The loops here and
+//! in `avx2.rs` visit only taps inside the input: they take the other machines, strides and paddings, and the values
+//! that padding would turn into NaN.
 
 #[cfg(target_arch = "x86_64")]
 pub(super) mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod taps;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 
@@ -13,10 +16,6 @@ use std::cell::RefCell;
 use smallvec::SmallVec;
 
 use super::{ChannelEpilogue, ConvGeom, ConvInput};
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-use crate::backend::UnaryOp;
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-use crate::cpu::gemm::BiasAct;
 use crate::cpu::par_chunks;
 
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -28,58 +27,6 @@ const DW_TASK_OUTPUTS: usize = 1 << 14;
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 thread_local! {
     static DW_PAD_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Overflow-checked SIMD depthwise plan shared by AVX2 (`LANES = 8`) and Wasm SIMD128 (`LANES = 4`).
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-#[derive(Clone, Copy)]
-pub(super) enum DwPlan {
-    K3S1 { owp: usize, wpd: usize },
-    S1 { owp: usize, wpd: usize, pad_len: usize },
-    S2 { owp: usize, pairs: usize },
-    Fallback,
-}
-
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-fn plan_dw<const LANES: usize>(g: &ConvGeom) -> DwPlan {
-    let (pw, dw) = (g.p.padding[1], g.p.dilation[1]);
-    let Some(owp) = g.ow.checked_add(LANES - 1).map(|v| v / LANES * LANES) else {
-        return DwPlan::Fallback;
-    };
-    if g.p.stride == [1, 1] {
-        let wpd = dw
-            .checked_mul(g.kw.saturating_sub(1))
-            .and_then(|v| v.checked_add(owp))
-            .and_then(|t| pw.checked_add(g.w).map(|r| t.max(r)));
-        if let Some(wpd) = wpd {
-            if g.kh == 3 && g.kw == 3 && g.p.dilation == [1, 1] {
-                if wpd.checked_mul(3).is_some_and(|n| n <= DW_SIMD_MAX_PAD) {
-                    return DwPlan::K3S1 { owp, wpd };
-                }
-            } else if let Some(pad_len) = g.h.checked_mul(wpd)
-                && pad_len <= DW_SIMD_MAX_PAD
-            {
-                return DwPlan::S1 { owp, wpd, pad_len };
-            }
-        }
-        return DwPlan::Fallback;
-    }
-    if g.p.stride[1] == 2 {
-        let tp = dw.checked_mul(g.kw.saturating_sub(1)).map(|v| v / 2).and_then(|v| v.checked_add(owp));
-        let rp = pw.checked_add(g.w).map(|v| v.div_ceil(2));
-        if let (Some(tp), Some(rp)) = (tp, rp) {
-            let pairs = tp.max(rp);
-            if g.h
-                .checked_add(1)
-                .and_then(|r| r.checked_mul(2))
-                .and_then(|r| r.checked_mul(pairs))
-                .is_some_and(|n| n <= DW_SIMD_MAX_PAD)
-            {
-                return DwPlan::S2 { owp, pairs };
-            }
-        }
-    }
-    DwPlan::Fallback
 }
 
 /// Overflow-safe vertical input row `oy * sh + ky * dh - ph`, or `None` if outside `0..h`.
@@ -97,203 +44,6 @@ pub(in super::super) fn dw_iy(
         .and_then(|v| v.checked_sub(ph))
         .filter(|&iy| iy < h)
 }
-
-/// Decode register-fused depthwise epilogue (`None | Silu | Relu`): `(in_reg, act, bias_val)`.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-pub(super) fn dw_epi_params(epi: Option<BiasAct<'_>>) -> (bool, Option<UnaryOp>, f32) {
-    let (reg, bias) = match epi {
-        Some(e) if matches!(e.act, None | Some(UnaryOp::Silu | UnaryOp::Relu)) => {
-            (true, e.bias.map_or(0.0, |b| b[0]))
-        }
-        _ => (false, 0.0),
-    };
-    let act = epi.and_then(|e| e.act);
-    (reg, act, if act.is_none() && bias == 0.0 { -0.0 } else { bias })
-}
-
-/// Prepare the padded/deinterleaved scratch buffer for `plan`.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-pub(super) fn prepare_dw_pad(plan: DwPlan, xp: &[f32], op_len: usize, g: &ConvGeom, pad: &mut Vec<f32>) {
-    let (h, w, pw) = (g.h, g.w, g.p.padding[1]);
-    pad.clear();
-    match plan {
-        DwPlan::K3S1 { owp, wpd } => {
-            pad.resize(3 * wpd, 0.0);
-            assert!(owp + 2 <= wpd && pw + w <= wpd && xp.len() >= h * w && op_len >= g.oh * g.ow);
-        }
-        DwPlan::S1 { wpd, pad_len, .. } => {
-            pad.resize(pad_len, 0.0);
-            if w > 0 {
-                pad.chunks_exact_mut(wpd)
-                    .zip(xp.chunks_exact(w))
-                    .for_each(|(p, x)| p[pw..pw + w].copy_from_slice(x));
-            }
-        }
-        DwPlan::S2 { pairs, .. } => {
-            let rs = 2 * pairs;
-            pad.resize((h + 1) * rs, 0.0);
-            let (phases, tmp) = pad.split_at_mut(h * rs);
-            if w > 0 {
-                for (y, prow) in phases.chunks_exact_mut(rs).enumerate() {
-                    tmp[pw..pw + w].copy_from_slice(&xp[y * w..(y + 1) * w]);
-                    let (ev, od) = prow.split_at_mut(pairs);
-                    super::shifted::deinterleave_f32_even_odd(tmp, ev, od);
-                }
-            }
-        }
-        DwPlan::Fallback => unreachable!(),
-    }
-}
-
-/// Update the 3-row ring buffer for `DwPlan::K3S1` at output row `oy` and return the 3 optional input rows.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-pub(super) fn fill_k3s1_ring(
-    oy: usize,
-    wpd: usize,
-    g: &ConvGeom,
-    xp: &[f32],
-    pad: &mut [f32],
-    loaded: &mut [usize; 3],
-) -> [Option<usize>; 3] {
-    let (h, w, [ph, pw]) = (g.h, g.w, g.p.padding);
-    let iys = [0, 1, 2].map(|ky| dw_iy(oy, 1, ky, 1, ph, h));
-    if w > 0 {
-        for iy in iys.into_iter().flatten() {
-            let slot = iy % 3;
-            if loaded[slot] != iy {
-                pad[slot * wpd + pw..slot * wpd + pw + w].copy_from_slice(&xp[iy * w..(iy + 1) * w]);
-                loaded[slot] = iy;
-            }
-        }
-    }
-    iys
-}
-
-/// Shared body for SIMD depthwise forward plans (`K3S1`, `S1`, `S2`) parameterized by SIMD lane width and ops.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-macro_rules! dw_simd_plan_body {
-    (@store $lanes:expr, $orow:expr, $x0:expr, $nv:expr, $acc:expr, $reg:expr, $act:expr, $bv:expr, $store:expr, $apply_epi:expr) => {{
-        let ow = $orow.len();
-        for (v, &a) in $acc.iter().enumerate().take($nv) {
-            let c = $x0 + $lanes * v;
-            let r = if $reg { ($apply_epi)(a, $act, $bv) } else { a };
-            if c + $lanes <= ow {
-                // SAFETY: columns `c..c + $lanes` lie inside `orow`.
-                unsafe { ($store)($orow.as_mut_ptr().add(c), r) };
-            } else if c < ow {
-                let mut tmp = [0f32; $lanes];
-                // SAFETY: `tmp` holds `$lanes` floats.
-                unsafe { ($store)(tmp.as_mut_ptr(), r) };
-                $orow[c..].copy_from_slice(&tmp[..ow - c]);
-            }
-        }
-    }};
-    (
-        lanes: $lanes:expr, vec_ty: $vty:ty,
-        plan: $plan:expr, xp: $xp:expr, wk: $wk:expr, op: $op:expr, g: $g:expr,
-        accumulate: $acc_flag:expr, epi: $epi:expr, pad: $pad:expr,
-        splat: $splat:expr, load: $load:expr, store: $store:expr, fmadd: $fmadd:expr,
-        init_acc: $init_acc:expr, apply_epi: $apply_epi:expr
-    ) => {{
-        use $crate::cpu::conv::depthwise::{DwPlan, dw_epi_params, dw_iy, fill_k3s1_ring, prepare_dw_pad};
-        let ([sh, _], [ph, _], [dh, dw]) = ($g.p.stride, $g.p.padding, $g.p.dilation);
-        let (reg, act, bias) = dw_epi_params($epi);
-        let bv: $vty = ($splat)(bias);
-        prepare_dw_pad($plan, $xp, $op.len(), $g, $pad);
-        macro_rules! for_row_blocks {
-            ($orow:expr, $owp:expr, |$x0:ident, $nv:ident, $acc:ident| $body:block) => {{
-                let mut $x0 = 0;
-                while $x0 < $owp {
-                    let $nv = (($owp - $x0) / $lanes).min(4);
-                    let mut $acc: [$vty; 4] = ($init_acc)($orow, $x0, $nv, $acc_flag);
-                    $body
-                    dw_simd_plan_body!(@store $lanes, $orow, $x0, $nv, $acc, reg, act, bv, $store, $apply_epi);
-                    $x0 += $lanes * $nv;
-                }
-            }};
-        }
-        match $plan {
-            DwPlan::K3S1 { owp, wpd } => {
-                let mut loaded = [usize::MAX; 3];
-                let wv: [$vty; 9] = std::array::from_fn(|i| ($splat)($wk[i]));
-                for oy in 0..$g.oh {
-                    let iys = fill_k3s1_ring(oy, wpd, $g, $xp, $pad, &mut loaded);
-                    let orow = &mut $op[oy * $g.ow..(oy + 1) * $g.ow];
-                    macro_rules! k3_row {
-                        ($p:expr, $k:expr, $acc:ident, $x0:expr, $nv:expr) => {
-                            let (w0, w1, w2) = (wv[$k * 3], wv[$k * 3 + 1], wv[$k * 3 + 2]);
-                            // SAFETY: `x0 + $lanes * nv + 2 <= owp + 2 <= wpd` asserted in `prepare_dw_pad`.
-                            unsafe {
-                                for (v, a) in $acc.iter_mut().enumerate().take($nv) {
-                                    let r = $p.add($x0 + $lanes * v);
-                                    *a = ($fmadd)(w0, ($load)(r), *a);
-                                    *a = ($fmadd)(w1, ($load)(r.add(1)), *a);
-                                    *a = ($fmadd)(w2, ($load)(r.add(2)), *a);
-                                }
-                            }
-                        };
-                    }
-                    if let [Some(y0), Some(y1), Some(y2)] = iys {
-                        let [p0, p1, p2] = [y0, y1, y2].map(|y| $pad[(y % 3) * wpd..].as_ptr());
-                        for_row_blocks!(orow, owp, |x0, nv, acc| {
-                            k3_row!(p0, 0, acc, x0, nv);
-                            k3_row!(p1, 1, acc, x0, nv);
-                            k3_row!(p2, 2, acc, x0, nv);
-                        });
-                    } else {
-                        for_row_blocks!(orow, owp, |x0, nv, acc| {
-                            for (ky, iy) in iys.into_iter().enumerate() {
-                                if let Some(iy) = iy {
-                                    k3_row!($pad[(iy % 3) * wpd..].as_ptr(), ky, acc, x0, nv);
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-            DwPlan::S1 { owp, wpd, .. } | DwPlan::S2 { owp, pairs: wpd } => {
-                let is_s2 = matches!($plan, DwPlan::S2 { .. });
-                let (stride_h, row_stride) = if is_s2 { (sh, 2 * wpd) } else { (1, wpd) };
-                for oy in 0..$g.oh {
-                    let orow = &mut $op[oy * $g.ow..(oy + 1) * $g.ow];
-                    for_row_blocks!(orow, owp, |x0, nv, acc| {
-                        for ky in 0..$g.kh {
-                            let Some(iy) = dw_iy(oy, stride_h, ky, dh, ph, $g.h) else { continue };
-                            let row = &$pad[iy * row_stride..(iy + 1) * row_stride];
-                            for kx in 0..$g.kw {
-                                let (wv, kxd) = (($splat)($wk[ky * $g.kw + kx]), kx * dw);
-                                let (prow, base) = if is_s2 {
-                                    let (ev, od) = row.split_at(wpd);
-                                    (if kxd & 1 == 0 { ev } else { od }, x0 + (kxd >> 1))
-                                } else {
-                                    (row, x0 + kxd)
-                                };
-                                assert!(base + $lanes * nv <= wpd);
-                                for (v, a) in acc.iter_mut().enumerate().take(nv) {
-                                    // SAFETY: `base + $lanes * nv <= wpd` (asserted), inside `prow`.
-                                    *a = ($fmadd)(
-                                        wv,
-                                        unsafe { ($load)(prow.as_ptr().add(base + $lanes * v)) },
-                                        *a,
-                                    );
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-            DwPlan::Fallback => unreachable!(),
-        }
-        if let (false, Some(e)) = (reg, $epi) {
-            e.apply(0, $op);
-        }
-    }};
-}
-#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) use dw_simd_plan_body;
 
 /// 8-lane dot product (stride 1 or stride 2 on `b`) matching AVX2/Wasm SIMD reduction order.
 #[inline]
@@ -377,6 +127,11 @@ pub(super) fn depthwise_plane(xp: &[f32], wk: &[f32], op: &mut [f32], g: &ConvGe
     }
 }
 
+/// How many of `total` planes, `outputs` floats of work each, one task takes.
+fn planes_per_task(total: usize, outputs: usize) -> usize {
+    DW_TASK_OUTPUTS.div_ceil(outputs).min(total.div_ceil(4 * rayon::current_num_threads())).max(1)
+}
+
 fn run_dw_tasks(
     out: &mut [f32],
     chunk_len: usize,
@@ -417,39 +172,35 @@ pub(in super::super) fn depthwise_forward(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    let avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    let avx2 = crate::cpu::has_avx2_fma();
     #[cfg(target_arch = "x86_64")]
-    let avx2_plan = if avx2 { plan_dw::<8>(g) } else { DwPlan::Fallback };
+    let bands = if avx2 { taps::Bands::new(g) } else { None };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let wasm_plan = if !accumulate { plan_dw::<4>(g) } else { DwPlan::Fallback };
+    let wasm_plan = if !accumulate { wasm::plan_dw(g) } else { wasm::DwPlan::Fallback };
     let total = g.n * g.o;
     let work = total.saturating_mul(ohw).saturating_mul(khw);
-    let per_task = DW_TASK_OUTPUTS.div_ceil(ohw).min(total.div_ceil(4 * rayon::current_num_threads())).max(1);
+    let per_task = planes_per_task(total, ohw);
     run_dw_tasks(out, ohw, total, work, per_task, &|t, ops| {
         let run_planes = |ops: &mut [f32], pad: &mut Vec<f32>| {
-            let _ = pad;
+            let _ = &pad;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(bands) = &bands {
+                pad.clear();
+                pad.resize(bands.len, 0.0);
+            }
             for (p, op) in ops.chunks_mut(ohw).enumerate() {
                 let (img, oc) = ((t * per_task + p) / g.o, (t * per_task + p) % g.o);
                 let (xp, wk) = (input_plane(x, img, oc / mult, hw), &wt[oc * khw..(oc + 1) * khw]);
                 #[cfg(target_arch = "x86_64")]
-                if !matches!(avx2_plan, DwPlan::Fallback) && wk.iter().all(|v| v.is_finite()) {
-                    // SAFETY: AVX2+FMA detected and `avx2_plan` checked padded dimensions.
-                    unsafe {
-                        avx2::run_avx2_plan(
-                            avx2_plan,
-                            xp,
-                            wk,
-                            op,
-                            g,
-                            accumulate,
-                            epi.map(|e| e.rows_from(oc)),
-                            pad,
-                        )
-                    };
+                if let Some(bands) = &bands
+                    && wk.iter().all(|v| v.is_finite())
+                {
+                    // SAFETY: AVX2+FMA detected.
+                    unsafe { bands.forward(xp, wk, op, g, accumulate, epi.map(|e| e.rows_from(oc)), pad) };
                     continue;
                 }
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                if !matches!(wasm_plan, DwPlan::Fallback) && wk.iter().all(|v| v.is_finite()) {
+                if !matches!(wasm_plan, wasm::DwPlan::Fallback) && wk.iter().all(|v| v.is_finite()) {
                     wasm::run_wasm_plan(wasm_plan, xp, wk, op, g, epi.map(|e| e.rows_from(oc)), pad);
                     continue;
                 }
@@ -574,15 +325,50 @@ fn dot_dispatch(gs: &[f32], xrow: &[f32], sw: usize, base: usize, avx2: bool) ->
     }
 }
 
+/// True if [`depthwise_backward_input`] writes every element of `gx`, so it need not be zeroed first.
+pub(in super::super) fn depthwise_input_overwrites(g: &ConvGeom) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::cpu::has_avx2_fma() && taps::InputGrad::new(g).is_some()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = g;
+        false
+    }
+}
+
+/// The input gradient, written into `gx`, which holds zeros unless [`depthwise_input_overwrites`].
 pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mut [f32], g: &ConvGeom) {
     let (mult, hw, ohw, khw) = (g.o / g.c, g.h * g.w, g.ohw(), g.kh * g.kw);
     if g.n == 0 || g.c == 0 || hw == 0 || ohw == 0 {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(grad) = crate::cpu::has_avx2_fma().then(|| taps::InputGrad::new(g)).flatten() {
+        if wt.iter().all(|v| v.is_finite()) {
+            let total = g.n * g.c;
+            let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
+            let per_task = planes_per_task(total, hw);
+            return run_dw_tasks(gx, hw, total, work, per_task, &|t, gxps| {
+                super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, |pad| {
+                    pad.clear();
+                    pad.resize(grad.len, 0.0);
+                    for (p, gxp) in gxps.chunks_mut(hw).enumerate() {
+                        let (img, ic) = ((t * per_task + p) / g.c, (t * per_task + p) % g.c);
+                        let gy = &gy[(img * g.o + ic * mult) * ohw..][..mult * ohw];
+                        // SAFETY: AVX2+FMA detected.
+                        unsafe { grad.plane(gy, &wt[ic * mult * khw..][..mult * khw], gxp, g, pad) };
+                    }
+                });
+            });
+        }
+        gx.fill(0.0);
+    }
     let ([sh, sw], [ph, _], [dh, _]) = (g.p.stride, g.p.padding, g.p.dilation);
     let (kx_cols, avx2, total) = (precompute_kx_cols(g), has_avx2(), g.n * g.c);
     let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
-    let per_task = DW_TASK_OUTPUTS.div_ceil(hw).min(total.div_ceil(4 * rayon::current_num_threads())).max(1);
+    let per_task = planes_per_task(total, hw);
     run_dw_tasks(gx, hw, total, work, per_task, &|t, gxps| {
         for (p, gxp) in gxps.chunks_mut(hw).enumerate() {
             let (img, ic) = ((t * per_task + p) / g.c, (t * per_task + p) % g.c);
@@ -666,99 +452,41 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
     }
     let plane = PlaneWgrad::new(g);
     let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
-    let per_task =
-        DW_TASK_OUTPUTS.div_ceil(g.n * ohw).min(g.o.div_ceil(4 * rayon::current_num_threads())).max(1);
+    let per_task = planes_per_task(g.o, g.n * ohw);
+    #[cfg(target_arch = "x86_64")]
+    let bands = crate::cpu::has_avx2_fma().then(|| taps::Bands::new(g)).flatten();
     run_dw_tasks(gw, khw, g.o, work, per_task, &|t, gks| {
-        for (p, gk) in gks.chunks_mut(khw).enumerate() {
-            gk.fill(0.0);
-            let oc = t * per_task + p;
-            for img in 0..g.n {
-                let xp = &x[(img * g.c + oc / mult) * hw..][..hw];
-                plane.add(xp, &gy[(img * g.o + oc) * ohw..][..ohw], gk);
+        let run = |gks: &mut [f32], pad: &mut Vec<f32>| {
+            let _ = &pad;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(bands) = &bands {
+                pad.clear();
+                pad.resize(bands.len, 0.0);
             }
-        }
+            for (p, gk) in gks.chunks_mut(khw).enumerate() {
+                let oc = t * per_task + p;
+                let images = (0..g.n).map(|img| {
+                    (&x[(img * g.c + oc / mult) * hw..][..hw], &gy[(img * g.o + oc) * ohw..][..ohw])
+                });
+                #[cfg(target_arch = "x86_64")]
+                if let Some(bands) = &bands {
+                    // SAFETY: AVX2+FMA detected.
+                    unsafe { bands.weight_grad(images.clone(), gk, g, pad) };
+                    // Padding times an infinity is NaN, and no sum with an infinity or a NaN in it is finite.
+                    if gk.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                }
+                gk.fill(0.0);
+                images.for_each(|(xp, gp)| plane.add(xp, gp, gk));
+            }
+        };
+        #[cfg(target_arch = "x86_64")]
+        super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, |pad| run(gks, pad));
+        #[cfg(not(target_arch = "x86_64"))]
+        run(gks, &mut Vec::new());
     });
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Tensor;
-    use crate::backend::{Conv2dParams, UnaryOp};
-    use crate::cpu::conv::ConvPart;
-    use crate::cpu::conv::kernel_tests::{check_dw_vs_scalar, epi, geom, iso};
-    use crate::rng::Rng;
-
-    #[test]
-    fn depthwise_k3s1_s2_and_relu_silu_match_scalar() {
-        let mut rng = Rng::seed(77);
-        #[rustfmt::skip]
-        let cases = [
-            (1, 8, [17, 19], [3, 3], 1, 1, 1), (2, 16, [40, 40], [3, 3], 1, 1, 1), (1, 8, [3, 5], [3, 3], 1, 0, 1),
-            (1, 8, [33, 35], [3, 3], 2, 1, 1), (2, 12, [41, 39], [5, 5], 2, 2, 1), (1, 6, [17, 21], [3, 3], 2, 2, 2),
-            (1, 8, [25, 27], [5, 5], 1, 2, 1),
-        ];
-        for (n, c, hw, k, s, pad, dil) in cases {
-            let g = geom(n, c, hw, c, k, iso(s, pad, dil, c));
-            let (x, wt, bias): (Vec<f32>, Vec<f32>, Vec<f32>) = (
-                (0..n * c * hw[0] * hw[1]).map(|_| rng.normal()).collect(),
-                (0..c * k[0] * k[1]).map(|_| rng.normal() * 0.3).collect(),
-                (0..c).map(|_| rng.normal() * 0.2).collect(),
-            );
-            for act in [None, Some(UnaryOp::Relu), Some(UnaryOp::Silu)] {
-                for acc in [false, true] {
-                    let init: Vec<f32> = (0..n * c * g.ohw()).map(|_| rng.normal() * 0.5).collect();
-                    check_dw_vs_scalar(&x, &wt, &g, init, acc, epi(Some(&bias), act), Some(1e-4));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn depthwise_s2_backward_grad_check_and_nonfinite_weight() {
-        let mut rng = Rng::seed(88);
-        let (x, w, b, w5) = (
-            Tensor::randn([2, 8, 19, 21], 0.0, 1.0, &mut rng).requires_grad_(),
-            Tensor::randn([8, 1, 3, 3], 0.0, 0.4, &mut rng).requires_grad_(),
-            Tensor::randn([8], 0.0, 0.2, &mut rng).requires_grad_(),
-            Tensor::randn([8, 1, 5, 5], 0.0, 0.3, &mut rng).requires_grad_(),
-        );
-        crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], Some(&xs[2]), 2, 1, 1, 8), &[x.clone(), w, b])
-            .unwrap();
-        crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], None, 2, 2, 1, 8), &[x, w5]).unwrap();
-
-        let g = geom(1, 2, [6, 6], 2, [3, 3], iso(2, 1, 1, 2));
-        let mut wt = vec![0.5f32; 18];
-        wt[0] = f32::INFINITY;
-        check_dw_vs_scalar(&[1.0f32; 72], &wt, &g, vec![0.0; 2 * g.ohw()], false, None, None);
-
-        let p_big = Conv2dParams {
-            stride: [1, 1],
-            padding: [1usize << (usize::BITS - 2), 0],
-            dilation: [1usize << (usize::BITS - 1), 1],
-            groups: 2,
-        };
-        let [oh_b, ow_b] = p_big.output_hw(3, 1, 2, 1).unwrap();
-        let g_big = ConvGeom { n: 1, c: 2, h: 3, w: 1, o: 2, kh: 2, kw: 1, oh: oh_b, ow: ow_b, p: p_big };
-        let mut out_big = vec![0.0; 2 * oh_b * ow_b];
-        depthwise_forward(
-            ConvInput { parts: &[ConvPart::contiguous(&[1.0f32; 6], 2, 3)] },
-            &[f32::INFINITY, 1.0, 1.0, 1.0],
-            &mut out_big,
-            &g_big,
-            false,
-            None,
-        );
-        assert_eq!(out_big, vec![0.0; 2 * oh_b * ow_b]);
-
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            let (mut g_s2, mut x_s2) = (vec![0.0f32; 16], vec![0.0f32; 31]);
-            (g_s2[0], x_s2[0], g_s2[8], x_s2[16], g_s2[9], x_s2[18]) =
-                (1.0, (1u32 << 24) as f32, 1.0, -((1u32 << 24) as f32), 1.0, 0.5);
-            // SAFETY: AVX2 detected above.
-            let got = unsafe { avx2::dot_stride2_avx2(&g_s2, &x_s2) };
-            assert_eq!(got.to_bits(), dot_scalar_strided::<2>(&g_s2, &x_s2).to_bits());
-        }
-    }
-}
+mod tests;

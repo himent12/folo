@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 
 #[cfg(target_arch = "x86_64")]
 use super::depthwise::avx2::{add_row_avx2, add_stride2_avx2};
-use super::depthwise::{depthwise_backward_input, dw_iy, precompute_kx_cols};
+use super::depthwise::{depthwise_backward_input, depthwise_input_overwrites, dw_iy, precompute_kx_cols};
 use super::{ConvGeom, conv2d_forward, for_each_image, scratch_limit};
 use crate::backend::Conv2dParams;
 use crate::cpu::elementwise::SendPtr;
@@ -25,15 +25,15 @@ pub(super) fn transposed_dx(g: &ConvGeom) -> bool {
 
 /// The input positions of one axis with residue `at` modulo the stride `s`. Position `s * r + at`, `r < len`, gets
 /// its gradient from output position `r + shift` through kernel tap `tap`, for every `(tap, shift)` in `taps`.
-struct Phase {
-    at: usize,
-    len: usize,
-    taps: SmallVec<[(usize, isize); 4]>,
+pub(super) struct Phase {
+    pub(super) at: usize,
+    pub(super) len: usize,
+    pub(super) taps: SmallVec<[(usize, isize); 4]>,
 }
 
 /// The phases of an axis of `n` inputs and `n_out` outputs, and the zeros its shifts read before and after the
 /// output gradient. `None` if a shift does not fit an `isize`.
-fn axis_phases(g: &ConvGeom, axis: usize) -> Option<(SmallVec<[Phase; 2]>, [usize; 2])> {
+pub(super) fn axis_phases(g: &ConvGeom, axis: usize) -> Option<(SmallVec<[Phase; 2]>, [usize; 2])> {
     let (n, k, s) = ([g.h, g.w][axis], [g.kh, g.kw][axis], g.p.stride[axis]);
     let n_out = isize::try_from([g.oh, g.ow][axis]).ok()?;
     let (step, p) = (isize::try_from(s).ok()?, isize::try_from(g.p.padding[axis]).ok()?);
@@ -75,7 +75,7 @@ pub(super) fn uses_phases(g: &ConvGeom) -> bool {
 
 /// True if [`conv2d_backward_input`] writes every element of `gx`, so it need not be zeroed first.
 pub(crate) fn backward_input_overwrites(g: &ConvGeom) -> bool {
-    transposed_dx(g) || uses_phases(g)
+    transposed_dx(g) || uses_phases(g) || (g.is_depthwise() && depthwise_input_overwrites(g))
 }
 
 /// Gradient with respect to the input, written into `gx` (`[N, C, H, W]`, zeroed unless
@@ -305,14 +305,47 @@ fn backward_input_phases(gy: &[f32], wt: &[f32], gx: &mut [f32], g: &ConvGeom) {
 }
 
 /// `dst = [even[0], odd[0], even[1], odd[1], ...]`, where `even` may have one element more.
-fn interleave(even: &[f32], odd: &[f32], dst: &mut [f32]) {
+pub(super) fn interleave(even: &[f32], odd: &[f32], dst: &mut [f32]) {
+    let n = odd.len();
+    assert!(even.len() == dst.len().div_ceil(2) && n == dst.len() / 2, "interleave: bad lengths");
+    #[cfg(target_arch = "x86_64")]
+    let done = if n >= 8 && has_avx2() {
+        // SAFETY: AVX2 detected, lengths checked above.
+        unsafe { interleave_avx2(even, odd, dst) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     let (pairs, last) = dst.as_chunks_mut::<2>();
-    for (d, (&e, &o)) in pairs.iter_mut().zip(even.iter().zip(odd)) {
+    for (d, (&e, &o)) in pairs[done..].iter_mut().zip(even[done..].iter().zip(&odd[done..])) {
         *d = [e, o];
     }
     if let (Some(d), Some(&e)) = (last.first_mut(), even.last()) {
         *d = e;
     }
+}
+
+/// [`interleave`] for the leading whole vectors of `odd`: returns how many pairs it wrote.
+///
+/// # Safety
+/// The CPU supports AVX2, `even` is as long as `odd` or longer, and `dst` holds both.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn interleave_avx2(even: &[f32], odd: &[f32], dst: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    let whole = odd.len() / 8 * 8;
+    for i in (0..whole).step_by(8) {
+        // SAFETY: `i + 8 <= odd.len() <= even.len()` and `2 * (i + 8) <= dst.len()`.
+        unsafe {
+            let (e, o) = (_mm256_loadu_ps(even.as_ptr().add(i)), _mm256_loadu_ps(odd.as_ptr().add(i)));
+            let (lo, hi) = (_mm256_unpacklo_ps(e, o), _mm256_unpackhi_ps(e, o));
+            let d = dst.as_mut_ptr().add(2 * i);
+            _mm256_storeu_ps(d, _mm256_permute2f128_ps::<0x20>(lo, hi));
+            _mm256_storeu_ps(d.add(8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+        }
+    }
+    whole
 }
 
 fn backward_input_col2im(gy: &[f32], wt: &[f32], gx: &mut [f32], g: &ConvGeom) {
