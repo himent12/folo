@@ -110,13 +110,19 @@ impl PlanarRow<'_> {
     }
 }
 
+/// Bytes of a `width x height` RGB image.
+///
+/// # Panics
+/// If they overflow the address space.
+#[inline]
+pub(crate) fn rgb_len(width: usize, height: usize) -> usize {
+    width.checked_mul(height).and_then(|n| n.checked_mul(3)).expect("image dimensions overflow")
+}
+
 /// Verifies `img.data` holds at least `img.width * img.height * 3` bytes.
 #[inline]
 pub(crate) fn assert_image_data(img: &crate::image::Image) {
-    let need = (img.width as usize)
-        .checked_mul(img.height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .expect("image dimensions overflow");
+    let need = rgb_len(img.width as usize, img.height as usize);
     assert!(
         img.data.len() >= need,
         "image buffer has {} bytes, expected at least {}x{}x3 ({need})",

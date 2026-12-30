@@ -318,8 +318,8 @@ keeps one, as the YOLO reader drops duplicate label lines.
   source row along x once, straight from the image, and blends two of those rows per output row. The sums stay exact
   until the one rounding at the end, so the bytes are those of the general path. Resizing, letterboxing and
   copy-paste share that code (`src/simd/bilinear/separable.rs`). With rotation or shear the warp samples each tile
-  along a slanted line, eight pixels at a time. On x86-64 CPUs with AVX2 all of this and horizontal flips run bit-exact
-  256-bit SIMD kernels (`src/simd/`, scalar elsewhere).
+  along a slanted line, eight pixels at a time. On x86-64 CPUs with AVX2 all of this and horizontal flips run
+  bit-exact 256-bit SIMD kernels (`src/simd/`, scalar elsewhere). Blending straight into planar `f32` also needs FMA.
 
 ## Augmentation
 `AugmentConfig` deserialises from `TrainConfig.augment` (missing fields take the defaults):
@@ -357,22 +357,22 @@ at 1. Translation, rotation, shear, colour and flips keep their configured setti
 See [the training recipe](MODEL.md#86-data-and-augmentation-folo-data-implements-the-trainer-configures)
 for the schedule on short runs.
 
-`TrainTransform` runs, per sample: mosaic (4 images resized to long side `s`, with each image's boxes clipped to its
-visible tile on the `2s x 2s` canvas) or letterbox to `s x s` → random affine (centre, rotate + scale, shear,
-translate) to `s x s` → copy-paste → mixup → HSV (integer hexcone HSV) → flips → photometric jitter (box blur,
-luminance grayscale, random erasing). The mosaic and its affine run as one step
-(`mosaic_affine`, matching `random_affine` of `mosaic4` pixel for pixel while carrying pre-clip box areas into
-`min_area_ratio` filtering): the warp reads the four tiles where they lie on the
-`2s x 2s` canvas instead of painting the canvas first, also with rotation or shear. Inside
-`TrainTransform`, tile resizing is deferred until after the affine matrix is sampled and cropped to the exact warp
-viewport (`resize_region`), skipping off-viewport rows and columns (and unvisited tiles) bit-exact on multi-scale
-and non-cached runs. On CPUs with AVX2 and FMA, HSV handles 32 pixels at a time in 16-bit lanes. It gives the bytes of
-the scalar per-pixel kernel, which other CPUs run, for all 2^24 colours. Inside `DataLoader`, workers write straight into their disjoint planar batch slots, fusing
-warp or letterbox, HSV, flips and planar `u8`/`f32` conversion in a
-single L1-resident row pass without allocating an intermediate warp output HWC buffer or a separate collator copy pass (when mixup triggers, it blends two
-materialised interleaved images at the requested dimensions before running the fused HSV, flips and planar pass; every path stays
-bit for bit identical, pinned by `tests/golden.rs`). With `augment: None` (validation) it only letterboxes straight into the planar slot and records
-the geometry.
+`TrainTransform` runs, per sample: mosaic (4 images resized to long side `s`, with each image's boxes clipped to
+its visible tile on the `2s x 2s` canvas) or letterbox to `s x s` → random affine (centre, rotate + scale,
+shear, translate) to `s x s` → copy-paste → mixup → HSV (integer hexcone HSV) → flips → photometric jitter (box
+blur, luminance grayscale, random erasing). The mosaic and its affine run as one step (`mosaic_affine`, matching
+`random_affine` of `mosaic4` pixel for pixel while carrying pre-clip box areas into `min_area_ratio` filtering):
+the warp reads the four tiles where they lie on the `2s x 2s` canvas instead of painting the canvas first, also
+with rotation or shear. Inside `TrainTransform`, tile resizing is deferred until after the affine matrix is
+sampled and cropped to the exact warp viewport (`resize_region`), skipping off-viewport rows and columns (and
+unvisited tiles) bit-exact on multi-scale and non-cached runs. On CPUs with AVX2 and FMA, HSV handles 32 pixels
+at a time in 16-bit lanes. It gives the bytes of the scalar per-pixel kernel, which other CPUs run, for all 2^24
+colours. Inside `DataLoader`, workers write straight into their disjoint planar batch slots, fusing warp or
+letterbox, HSV, flips and planar `u8`/`f32` conversion in a single L1-resident row pass without allocating an
+intermediate warp output HWC buffer or a separate collator copy pass (when mixup triggers, it blends two
+materialised interleaved images at the requested dimensions before running the fused HSV, flips and planar pass;
+every path stays bit for bit identical, pinned by `tests/golden.rs`). With `augment: None` (validation) it only
+letterboxes straight into the planar slot and records the geometry.
 
 ## DataLoader and determinism
 

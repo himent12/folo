@@ -119,6 +119,27 @@ fn warps_of_random_planes_match_the_definition() {
     }
 }
 
+/// A step of -2^63, the least there is, stays the same when a mirrored row negates it.
+#[test]
+fn mirrored_rows_with_the_least_step_keep_their_pixels() {
+    let far = 2f64.powi(47);
+    for (w, h) in [(2, 1), (1, 2), (2, 2)] {
+        let img = crate::test_util::noisy_image(7, w, h);
+        let plane = Plane::image(&img, [114; 3]);
+        // Destination to source: down, or to the left, by 2^47 pixels per column.
+        for inv in [
+            Affine([1.0, 0.0, 0.0, -far, 1.0, far / 2.0]),
+            Affine([-far, 0.0, far / 2.0 + 0.5, 0.0, 1.0 / far, 0.5]),
+        ] {
+            let m = inv.inverse().unwrap();
+            assert_eq!(m.inverse(), Some(inv));
+            for (dw, dh) in [(1, 1), (2, 1), (2, 2), (9, 2)] {
+                check_warp(&plane, &m, dw, dh, None, "least step");
+            }
+        }
+    }
+}
+
 #[test]
 fn overlapping_tiles_shear_and_extreme_transforms_match_the_definition() {
     let images = [(40, 30), (33, 41), (28, 28)].map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h));

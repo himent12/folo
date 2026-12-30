@@ -114,7 +114,7 @@ pub fn resize(src: &Image, width: u32, height: u32) -> Image {
     if (fx >= 2 || fy >= 2) && src.width == fx * width && src.height == fy * height {
         return box_downsample(src, fx, fy);
     }
-    let mut dst = crate::buffers::scratch(width as usize * height as usize * 3);
+    let mut dst = crate::buffers::scratch(crate::simd::rgb_len(width as usize, height as usize));
     resize_into(src, &mut dst, width as usize * 3, 0, width, height);
     Image { width, height, data: dst }
 }

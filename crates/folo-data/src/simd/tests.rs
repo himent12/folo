@@ -1,7 +1,8 @@
 //! Exhaustive bit-for-bit AVX2 vs scalar parity tests across odd/ragged/large/edge sizes and transforms.
 
 use super::bilinear::{
-    Columns, Scale, WONE, blend_to_planar_f32, blend_to_planar_u8, blend_to_rgb, blend_to_rgb0_u32,
+    Columns, Scale, WONE, blend_scalar, blend_to_planar_f32, blend_to_planar_u8, blend_to_rgb,
+    blend_to_rgb0_u32,
 };
 use super::box_filter::{box_hreduce_u32_to_u8, box_hreduce_u32_to_u8_scalar, sum_rows_u8_to_u32};
 use super::hsv::{HsvTables, hsv_row_inplace, hsv_row_inplace_scalar, rgb_row_to_planar_fused};
@@ -10,7 +11,7 @@ use super::planar::{
     luma_to_rgb_scalar, mixup_blend_u8, mixup_blend_u8_scalar, planar_to_rgb, rgb_to_planar_f32_div255,
     rgb_to_planar_f32_div255_scalar, rgb_to_planar_f32_scale, rgb_to_planar_f32_scale_scalar,
     rgb_to_planar_u8, rgb_to_planar_u8_scalar, rgb_to_rgb0_u32, rgb_to_rgb0_u32_scalar, rgba_to_rgb,
-    rgba_to_rgb_scalar, u8_to_f32_div255,
+    rgba_to_rgb_scalar, u8_to_f32_div255, u8_to_f32_div255_scalar,
 };
 use super::{PlanarDst, PlanarRow};
 use crate::augment::{flip_lr, flip_ud, random_hsv};
@@ -103,6 +104,18 @@ fn separable_rows_match_the_formula_bit_exact() {
         let mut rgb = vec![0u8; w * 3];
         blend_to_rgb(top, bot, wy, &mut rgb);
         assert_eq!(rgb, want, "{ctx}");
+        // What CPUs without AVX2 run.
+        for (row, src) in rows.iter().zip(&src) {
+            let mut scalar = vec![7u32; columns.row_len()];
+            columns.resample_with(0..columns.blocks(), &mut scalar, |col| {
+                let at = (col - first) as usize * 3;
+                [src[at], src[at + 1], src[at + 2]]
+            });
+            assert!(*row == scalar, "scalar row, {ctx}");
+        }
+        rgb.fill(0xEE);
+        blend_scalar(top, bot, wy, w, |x, px| rgb[x * 3..x * 3 + 3].copy_from_slice(&px));
+        assert_eq!(rgb, want, "scalar blend, {ctx}");
         let mut packed = vec![u32::MAX; w];
         blend_to_rgb0_u32(top, bot, wy, &mut packed);
         let want_packed: Vec<u32> =
@@ -358,6 +371,9 @@ fn fma_div255_is_bit_exact_for_all_u8_values() {
     u8_to_f32_div255(&bytes, &mut floats);
     let want: Vec<f32> = bytes.iter().map(|&v| v as f32 / 255.0).collect();
     assert_f32_bits_eq(&floats, &want, "u8_to_f32_div255");
+    floats.fill(f32::NAN);
+    u8_to_f32_div255_scalar(&bytes, &mut floats);
+    assert_f32_bits_eq(&floats, &want, "u8_to_f32_div255_scalar");
 }
 
 #[test]

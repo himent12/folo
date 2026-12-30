@@ -45,7 +45,9 @@ impl<'p, 'a> LineWarp<'p, 'a> {
             dv: (d * FONE).round() as i64,
         };
         let last = |f0: i64, df: i64| f0 as i128 + (self.width - 1) as i128 * df as i128;
-        let fits = [last(line.u, line.du), last(line.v, line.dv)].iter().all(|&f| i64::try_from(f).is_ok());
+        // Mirroring negates the steps, and the least one has no negative.
+        let fits = [last(line.u, line.du), last(line.v, line.dv)].iter().all(|&f| i64::try_from(f).is_ok())
+            && (!flip_lr || (line.du != i64::MIN && line.dv != i64::MIN));
         if flip_lr {
             line = Line {
                 u: step_fp(line.u, self.width - 1, line.du),

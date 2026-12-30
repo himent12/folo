@@ -1,8 +1,9 @@
 //! HSV colour jitter with integer hexcone HSV and lookup tables.
 //!
-//! The arithmetic is integer only, so it has one exact result per pixel. On CPUs with AVX2 and FMA a SIMD kernel
+//! The transform is defined in integers, so it has one exact result per pixel. On CPUs with AVX2 and FMA a SIMD kernel
 //! (`crate::simd::hsv`) computes 32 pixels at a time, both on its own ([`apply_hsv`]) and as the last step of the planar
-//! pipeline. Tests check it against the scalar per-pixel reference on all 2^24 colours.
+//! pipeline. It works in integers too, except for its reciprocals: those are floats refined with FMA and rounded to the
+//! same integers. Tests check it against the scalar per-pixel reference on all 2^24 colours.
 
 use crate::image::Image;
 use crate::par::for_bands;
@@ -124,6 +125,8 @@ mod tests {
     #[test]
     fn kernels_agree_on_all_colours() {
         let (fitted, looked_up) = (tables(&mut Rng::new(12)), HsvTables::new(-0.3, 2.3, 0.9).unwrap());
+        #[cfg(target_arch = "x86_64")]
+        assert!(fitted.is_fitted() && !looked_up.is_fitted(), "one table per kernel path");
         for red in 0..256u32 {
             let mut row = vec![0u8; 3 << 16];
             for (i, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {

@@ -42,9 +42,9 @@ impl Columns {
     /// `tap(i)` is the left source column of output pixel `i` and the weight (`0..=2048`) of the column right of it.
     ///
     /// # Panics
-    /// If the columns do not run in one direction.
+    /// If the columns do not run in one direction, or their taps overflow the address space.
     pub(crate) fn new(len: usize, tap: impl Fn(usize) -> (u32, u32)) -> Self {
-        let mut taps = scratch_u32(len.div_ceil(LANES) * TAPS);
+        let mut taps = scratch_u32(len.div_ceil(LANES).checked_mul(TAPS).expect("resample row overflow"));
         let (mut rises, mut falls, mut span2, mut span4) = (false, false, 0, 0);
         let mut last = None;
         for (b, block) in taps.as_chunks_mut::<TAPS>().0.iter_mut().enumerate() {
@@ -169,8 +169,8 @@ impl Columns {
         let (Range { start, end }, _) = (blocks.start..blocks.start, ahead);
         for rest in [blocks.start..start, end..blocks.end] {
             self.resample_with(rest, out, |col| {
-                let at = ((col - first) * 3) as usize;
-                src.get(at..at.wrapping_add(3)).map_or([0; 3], |px| [px[0], px[1], px[2]])
+                let at = usize::try_from(col.saturating_sub(first).saturating_mul(3)).ok();
+                at.and_then(|at| src.get(at..)?.first_chunk().copied()).unwrap_or([0; 3])
             });
         }
     }
@@ -191,9 +191,13 @@ impl Columns {
         if !has_avx2() {
             return start..start;
         }
-        let shift = isize::try_from(first * -3).expect("source column overflow");
+        let shift = first.checked_mul(-3).and_then(|shift| isize::try_from(shift).ok());
+        let shift = shift.expect("source column overflow");
         // Only the blocks nearest the end of `src` can load past it.
-        let fits = |b: usize| (self.offsets(b).1 as isize + shift) as usize + LOAD <= src.len();
+        let fits = |b: usize| {
+            let end = self.offsets(b).1.checked_add_signed(shift).and_then(|at| at.checked_add(LOAD));
+            end.is_some_and(|end| end <= src.len())
+        };
         while start < end && !fits(end - 1) {
             end -= 1;
         }
@@ -202,7 +206,7 @@ impl Columns {
         }
         if start < end {
             let lo = self.offsets(start).0.min(self.offsets(end - 1).0);
-            assert!(lo as isize + shift >= 0);
+            assert!(lo.checked_add_signed(shift).is_some());
             let (taps, out) = (self.block_taps(start..end), &mut block_rows(out)[start..end]);
             // SAFETY: AVX2 is there. Columns run in one direction, so checking both ends covers every left tap of
             // `start..end`: it lies in `src` with `LOAD` bytes from there.
@@ -302,13 +306,19 @@ pub(crate) enum Scale {
 
 #[inline]
 fn assert_rows(top: &[u32], bot: &[u32], wy: u32, w: usize) {
-    let need = w.div_ceil(LANES) * ROW;
-    assert!(top.len() >= need && bot.len() >= need && wy <= WONE, "blend row bounds");
+    let blocks = w.div_ceil(LANES);
+    assert!(top.len() / ROW >= blocks && bot.len() / ROW >= blocks && wy <= WONE, "blend row bounds");
 }
 
 /// Calls `write` with every pixel of the blend of `top` and `bot`.
 #[inline]
-fn blend_scalar(top: &[u32], bot: &[u32], wy: u32, w: usize, mut write: impl FnMut(usize, [u8; 3])) {
+pub(crate) fn blend_scalar(
+    top: &[u32],
+    bot: &[u32],
+    wy: u32,
+    w: usize,
+    mut write: impl FnMut(usize, [u8; 3]),
+) {
     let rows = top.as_chunks::<ROW>().0.iter().zip(bot.as_chunks::<ROW>().0);
     for (b, (t, u)) in rows.take(w.div_ceil(LANES)).enumerate() {
         let mut v = [0u8; ROW];
@@ -411,6 +421,7 @@ pub(crate) fn blend_to_rgb0_u32(top: &[u32], bot: &[u32], wy: u32, out: &mut [u3
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
+    use crate::simd::bilinear::load_two;
     use crate::simd::{INV255_HI, INV255_LO, div255_8_avx2_fma, mask_rgb0_to_rgb};
     use std::arch::x86_64::*;
 
@@ -441,8 +452,7 @@ mod avx2 {
                 let load = |i: usize| {
                     let lane = |i: usize| {
                         if PER_LOAD == 1 {
-                            let lo = _mm_loadl_epi64(at(i) as *const __m128i);
-                            _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(lo), at(i + 1) as *const f64))
+                            load_two(at(i), at(i + 1))
                         } else {
                             _mm_loadu_si128(at(i) as *const __m128i)
                         }
@@ -542,7 +552,7 @@ mod avx2 {
         g: &mut [f32],
         b: &mut [f32],
     ) {
-        let (w, tp, bp, wy) = (r.len(), top.as_ptr(), bot.as_ptr(), _mm256_set1_epi32(wy as i32));
+        let (tp, bp, wy) = (top.as_ptr(), bot.as_ptr(), _mm256_set1_epi32(wy as i32));
         let (hi, lo, mul) = (_mm256_set1_ps(INV255_HI), _mm256_set1_ps(INV255_LO), _mm256_set1_ps(scale));
         for (c, out) in [r, g, b].into_iter().enumerate() {
             for (block, out) in out.chunks_mut(LANES).enumerate() {
@@ -560,7 +570,6 @@ mod avx2 {
                 }
             }
         }
-        debug_assert!(w.div_ceil(LANES) * ROW <= top.len());
     }
 
     /// Blends block `b` into eight `[R, G, B, 0]` words.

@@ -7,7 +7,7 @@
 mod avx2;
 
 use super::PlanarRow;
-use super::planar::{planar_to_rgb, rgb_to_planar_f32_div255, rgb_to_planar_u8, u8_to_f32_div255};
+use super::planar::{rgb_to_planar_f32_div255, rgb_to_planar_u8, u8_to_f32_div255};
 
 /// Hue units per full circle (6 sectors of 256).
 pub(crate) const HUE_CIRCLE: i32 = 6 * 256;
@@ -55,6 +55,12 @@ impl HsvTables {
             #[cfg(target_arch = "x86_64")]
             gains,
         })
+    }
+
+    /// Whether both gains are single multiplies, so that the kernel looks nothing up.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) fn is_fitted(&self) -> bool {
+        self.gains.is_some()
     }
 
     /// Applies this HSV transform to one pixel (division-free scalar kernel, bit-exact over all 2^24 RGB triples).
@@ -142,16 +148,21 @@ fn hsv_chunk<'b>(
 /// Applies HSV in place on one contiguous slice of interleaved RGB pixels (`pixels * 3` bytes).
 #[inline]
 pub(crate) fn hsv_row_inplace(row: &mut [u8], t: &HsvTables) {
-    let whole = row.len() / 3 * 3;
-    let mut buf = [[0u8; CHUNK]; 3];
-    for px in row[..whole].chunks_mut(CHUNK * 3) {
-        let [r, g, b] = hsv_chunk(px, t, false, &mut buf);
-        planar_to_rgb(r, g, b, px);
+    #[cfg(target_arch = "x86_64")]
+    if super::has_avx2_fma() {
+        let whole = row.len() / 3 * 3;
+        let mut buf = [[0u8; CHUNK]; 3];
+        for px in row[..whole].chunks_mut(CHUNK * 3) {
+            let [r, g, b] = hsv_chunk(px, t, false, &mut buf);
+            super::planar::planar_to_rgb(r, g, b, px);
+        }
+        return;
     }
+    hsv_row_inplace_scalar(row, t);
 }
 
-/// The scalar reference of [`hsv_row_inplace`].
-#[cfg(test)]
+/// [`hsv_row_inplace`] pixel by pixel: its reference, and what CPUs without AVX2 and FMA run.
+#[inline]
 pub(crate) fn hsv_row_inplace_scalar(row: &mut [u8], t: &HsvTables) {
     for px in row.as_chunks_mut::<3>().0.iter_mut() {
         *px = t.apply_pixel(*px);

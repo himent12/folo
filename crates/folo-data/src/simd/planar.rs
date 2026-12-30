@@ -129,6 +129,11 @@ pub(crate) fn u8_to_f32_div255(src: &[u8], dst: &mut [f32]) {
         unsafe { avx2::u8_to_f32_div255(src, dst) };
         return;
     }
+    u8_to_f32_div255_scalar(src, dst);
+}
+
+#[inline]
+pub(crate) fn u8_to_f32_div255_scalar(src: &[u8], dst: &mut [f32]) {
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = DIV255_LUT[s as usize];
     }

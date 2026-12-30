@@ -2,10 +2,11 @@
 //!
 //! `cargo bench -p folo-data --bench loader_throughput [-- --workers 1,4,8,16 --images 192 --epochs 5]`
 //!
-//! `--data PATH` measures the loaders on a dataset on disk (its training split, or `--split val`; at most `--images`
-//! of it) instead of synthetic images, and `--only TEXT` runs only the tables whose title contains `TEXT` (`--only JPEG` for the
-//! uncached loaders, `--only RAM` for the cached ones). To compare two commits, build this bench at each, copy both
-//! executables aside and alternate them.
+//! `--data PATH` measures the loaders on a dataset on disk (its training split, or `--split val`; at most `--images` of
+//! it) instead of synthetic images. The RAM cache tables are skipped when those images do not fit in memory.
+//! `--only TEXT` runs only the tables whose title contains `TEXT` (`--only JPEG` for the uncached loaders, `--only RAM`
+//! for the cached ones). To compare two commits, build this bench at each, copy both executables aside and alternate
+//! them.
 //!
 //! Measures:
 //! 1. Individual hot-stage timings (HSV, Mosaic+LSJ affine, LSJ small-scale `<0.25`, Copy-Paste, full fused
@@ -18,8 +19,8 @@
 use folo_data::augment::{copy_paste, mosaic_affine, random_hsv, resize_long_side};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::{
-    AugmentConfig, CacheMode, DataLoader, Dataset, FileDataset, ImageFormat, LoaderConfig, OpenOptions, Rng,
-    Split, open, open_splits,
+    AugmentConfig, CacheMode, DataLoader, Dataset, FileDataset, ImageFormat, LoaderConfig, OpenOptions,
+    RamCache, Rng, Split, open, open_splits,
 };
 use folo_test_support::TestDir;
 use std::hint::black_box;
@@ -129,6 +130,13 @@ fn bench_table(
         return Ok(());
     }
     println!("\n### {title}\n");
+    let cfg = make_cfg(1);
+    if matches!(cfg.cache, CacheMode::Ram)
+        && let Err(e) = RamCache::for_square_loader(&**ds, cfg.imgsz, cfg.multi_scale)
+    {
+        println!("Skipped, limit `--images` to run it: {e}");
+        return Ok(());
+    }
     println!("| workers | agg img/s | med img/s |");
     println!("|---------|-----------|-----------|");
     for &w in &args.workers {

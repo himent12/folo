@@ -49,7 +49,7 @@ pub(crate) fn sample_line(img: &Image, line: Line, [r, g, b]: [&mut [u8]; 3]) {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
-    use crate::simd::bilinear::{ROUND, SHIFT};
+    use crate::simd::bilinear::{ROUND, SHIFT, load_two};
     use std::arch::x86_64::*;
 
     /// Whether positions fit 32-bit lanes, and every pixel can be loaded with 8 bytes from each of its two rows.
@@ -112,13 +112,7 @@ mod avx2 {
             // SAFETY: `fits` vouches for 8 bytes at every offset and one row below, and `x + 8 <= n`.
             unsafe {
                 _mm256_storeu_si256(at.as_mut_ptr() as *mut __m256i, offsets);
-                let two = |p: *const u8, i: usize| {
-                    let lo = _mm_loadl_epi64(p.add(at[i] as usize) as *const __m128i);
-                    _mm_castpd_si128(_mm_loadh_pd(
-                        _mm_castsi128_pd(lo),
-                        p.add(at[i + 1] as usize) as *const f64,
-                    ))
-                };
+                let two = |p: *const u8, i: usize| load_two(p.add(at[i] as usize), p.add(at[i + 1] as usize));
                 let sums = |p: *const u8| {
                     let four = |i: usize| {
                         let px =

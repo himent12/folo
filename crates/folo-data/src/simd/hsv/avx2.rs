@@ -26,7 +26,7 @@ impl Gain {
                     hi = hi.min((((v as i64 + 1) * 128 - add) * 256 - 1).div_euclid(i));
                 }
             }
-            (lo <= hi).then(|| Gain { mul: ((lo + hi) / 2) as u16 as i16, add: add as i16 })
+            (lo <= hi).then_some(Gain { mul: ((lo + hi) / 2) as u16 as i16, add: add as i16 })
         })
     }
 

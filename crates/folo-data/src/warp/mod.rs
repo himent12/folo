@@ -15,7 +15,7 @@ use crate::image::Image;
 use crate::par::for_bands;
 use crate::simd::bilinear::{WBITS, WONE};
 use crate::simd::hsv::{HsvTables, rgb_row_to_planar_fused};
-use crate::simd::{PlanarDst, assert_image_data, for_planar_bands};
+use crate::simd::{PlanarDst, assert_image_data, for_planar_bands, rgb_len};
 use general::{warp_general, warp_general_fused};
 use rows::{rows_fit, warp_rows, warp_rows_fused};
 
@@ -302,14 +302,14 @@ pub fn warp_affine(src: &Image, m: &Affine, width: u32, height: u32, border: [u8
     warp_plane(&Plane::image(src, border), m, width, height)
 }
 
-/// Warps `plane` by `m` into a `width x height` image without rendering the plane when the row path applies.
+/// Warps `plane` by `m` into a `width x height` image without rendering the plane.
 pub(crate) fn warp_plane(plane: &Plane, m: &Affine, width: u32, height: u32) -> Image {
     plane.tiles.iter().for_each(|t| assert_image_data(t.img));
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
         return Image { width, height, data: Vec::new() };
     }
-    let mut out = crate::buffers::scratch(w * h * 3);
+    let mut out = crate::buffers::scratch(rgb_len(w, h));
     let Some(inv) = m.inverse() else {
         fill_rgb(&mut out, plane.fill);
         return Image { width, height, data: out };
