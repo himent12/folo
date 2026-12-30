@@ -406,4 +406,5 @@ weights export drops the checkpoint-only metadata keys listed above (`folo.train
 
 ## Implementation notes
 Readers memory-map the file where possible. Writers compute all offsets up front from the shapes and dtypes, write
-the header, then stream the tensors in layout order.
+the header, then stream the tensors in layout order. How the bytes are produced (device transfers in batches, several
+threads) never changes the file: a GPU run and a CPU run with the same values write the same bytes.

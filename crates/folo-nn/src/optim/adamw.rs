@@ -9,7 +9,7 @@ use super::cautious::{adamw_cautious_slice, cautious_mask_and_scale_tensor};
 use super::simd::{AdamWParams, adamw_slice};
 use super::{
     GradSource, OptimContract, OptimKind, Optimizer, ParamGroup, ParamPlan, apply_group_contract,
-    check_grad_shape, collect_state, cpu_fast_disjoint, group_contract, impl_optim_basics,
+    check_grad_shape, collect_state, cpu_fast_disjoint, group_contract, impl_optim_basics, load_buffers,
     refresh_f16_shadows, run_remaining_planned, step_many_resolved, validate_groups,
 };
 use crate::{Error, Result};
@@ -259,11 +259,7 @@ impl Optimizer for AdamW {
             |_| step > 0,
         )?;
         let fresh = zero_state(&self.groups)?;
-        let _g = folo_core::no_grad();
-        for (gi, pi, k, t) in loaded {
-            let dst = if k == 0 { &fresh[gi][pi].0 } else { &fresh[gi][pi].1 };
-            dst.copy_from(&t.to_device(dst.device())?)?;
-        }
+        load_buffers(&loaded, |gi, pi, k| if k == 0 { &fresh[gi][pi].0 } else { &fresh[gi][pi].1 })?;
         let ov = overrides.as_ref().map(|(_, m)| m);
         self.param_steps = self
             .groups

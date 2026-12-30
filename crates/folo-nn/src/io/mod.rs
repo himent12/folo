@@ -6,6 +6,7 @@ mod export;
 mod file;
 mod lut;
 mod meta;
+mod payload;
 mod publish;
 mod replace;
 pub mod safetensors;

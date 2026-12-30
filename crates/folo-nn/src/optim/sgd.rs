@@ -11,8 +11,8 @@ use super::cautious::{
 use super::simd::{SgdParams, sgd_coupled_slice, sgd_decoupled_slice};
 use super::{
     GradSource, OptimKind, Optimizer, ParamGroup, ParamPlan, check_grad_shape, collect_f16_shadow_indices,
-    collect_state, cpu_fast_disjoint, impl_optim_basics, refresh_f16_shadows, run_remaining_planned,
-    step_many, validate_groups,
+    collect_state, cpu_fast_disjoint, impl_optim_basics, load_buffers, refresh_f16_shadows,
+    run_remaining_planned, step_many, validate_groups,
 };
 use crate::Result;
 
@@ -236,18 +236,13 @@ impl Optimizer for Sgd {
         )?;
         self.bufs = self.groups.iter().map(|g| vec![None; g.params.len()]).collect();
         self.ensure_buffers(|g| g.base_momentum > 0.0)?;
-        let _g = folo_core::no_grad();
-        for (gi, pi, _, t) in loaded {
-            let p = &self.groups[gi].params[pi].1;
-            let src = t.to_device(p.device())?;
-            if let Some(b) = &self.bufs[gi][pi] {
-                b.copy_from(&src)?;
-            } else {
-                let b = Tensor::zeros_with(p.shape(), DType::F32, p.device())?;
-                b.copy_from(&src)?;
-                self.bufs[gi][pi] = Some(b);
+        for &(gi, pi, ..) in &loaded {
+            if self.bufs[gi][pi].is_none() {
+                let p = &self.groups[gi].params[pi].1;
+                self.bufs[gi][pi] = Some(Tensor::zeros_with(p.shape(), DType::F32, p.device())?);
             }
         }
+        load_buffers(&loaded, |gi, pi, _| self.bufs[gi][pi].as_ref().expect("allocated above"))?;
         self.step = step;
         Ok(())
     }

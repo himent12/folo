@@ -8,6 +8,7 @@ use folo_core::{DType, Device, Tensor, no_grad};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::copy::copy_each;
 use crate::module::{Module, TensorKind};
 use crate::optim::simd::axpby_slice;
 use crate::optim::storage_key;
@@ -639,10 +640,12 @@ impl<M: Module> EmaState for ModelEma<M> {
         if let Some(p) = contract.power {
             p.validate().map_err(|e| Error::Load(format!("folo.ema: {e}")))?;
         }
-        let _g = no_grad();
-        for &(n, t) in &mine {
-            t.copy_from(&tensors[n].to_dtype(DType::F32)?.to_device(t.device())?)?;
-        }
+        copy_each(
+            &mine,
+            |&(n, t)| (t, Some(&tensors[n])),
+            |_, _| Ok(false),
+            |&(n, _)| Ok(tensors[n].to_dtype(DType::F32)?),
+        )?;
         (self.decay, self.tau, self.power, self.updates) =
             (contract.decay, contract.tau, contract.power, updates);
         Ok(())

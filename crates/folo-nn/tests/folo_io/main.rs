@@ -5,6 +5,7 @@ mod checkpoint;
 mod common;
 mod format;
 mod musgd_resume;
+mod parallel;
 mod world_format;
 
 use std::collections::BTreeMap;
