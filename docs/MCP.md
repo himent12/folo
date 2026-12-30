@@ -517,7 +517,9 @@ In read-only mode, `train_on_folder` and `label_folder` are not listed.
   are read page by page (1000 a request) and filtered here, stopping once the ids asked for are found: a lookup
   or a count then costs one request per 1000 images of the job; a server without `label_revisions` gets
   revisions checked here and one `PUT` per reviewed image; label paths name files on the server's machine), dataset
-  images and sample grids → `GET /api/datasets/{id}/images/{image_id}`. Run resources are polled the same way as in
+  images and sample grids → `GET /api/datasets/{id}/images/{image_id}`. Requests of one call that do not depend on each
+  other are sent at the same time, at most 8: the runs of `compare_runs`, the metrics and log of `run_status` (after the
+  run itself), and the images of a sample grid. Run resources are polled the same way as in
   embedded mode, so subscriptions work through the proxy too. Every tool works in proxy mode; errors from the
   server keep their codes and statuses (an answer that is not FOLO's, such as a proxy's error page, is
   `bad_gateway`). A server that does not answer is the `server_unreachable` tool error. The URL may be `http://` or

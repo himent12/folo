@@ -256,6 +256,62 @@ fn get_range_to_streams_validates_headers_and_checks_stop() {
 }
 
 #[test]
+fn bodies_are_read_whole_whatever_length_they_declare() {
+    let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let undeclared = [b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".as_slice(), &body].concat();
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    // A length no machine could set aside, and one the server does not keep.
+    let too_long =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 9000000000000000000\r\nConnection: close\r\n\r\nabc".to_vec();
+    let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabc".to_vec();
+    let (whole, empty) = (http_resp("200 OK", "", &body), http_resp("200 OK", "", b""));
+    let answers = [whole, empty, undeclared, chunked.to_vec(), too_long, cut];
+    let (base, handle) = serve_raw(answers.iter().chain(&answers).cloned().collect());
+    let client = Client::new(&base);
+    for limited in [false, true] {
+        let get = || {
+            if limited { client.get_bytes_limited("/b", u64::MAX) } else { client.get_bytes("/b") }
+                .map(|(_, b)| b)
+        };
+        assert!(get().unwrap() == body && get().unwrap().is_empty() && get().unwrap() == body);
+        assert_eq!(get().unwrap(), b"abcde");
+        assert!(get().unwrap_err().is_transient());
+        assert!(get().unwrap_err().is_transient());
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn connections_of_parallel_requests_are_reused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, together) = (accepted.clone(), Arc::new(std::sync::Barrier::new(IDLE_CONNECTIONS)));
+    // The server lives until the test process ends: its connections stay open in the client's pool.
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            let together = together.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                while let Ok(1..) = stream.read(&mut buf) {
+                    together.wait();
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]");
+                }
+            });
+        }
+    });
+    for _ in 0..3 {
+        std::thread::scope(|s| {
+            for _ in 0..IDLE_CONNECTIONS {
+                s.spawn(|| client.get::<serde_json::Value>("/runs").unwrap());
+            }
+        });
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), IDLE_CONNECTIONS);
+}
+
+#[test]
 fn tls_ca_rejects_missing_empty_and_malformed_pem() {
     let dir = folo_test_support::TestDir::new("client-tls-ca");
     let t = Duration::from_secs(2);

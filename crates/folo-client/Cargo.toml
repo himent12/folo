@@ -22,3 +22,7 @@ ureq = { workspace = true, features = ["rustls-no-provider", "rustls-webpki-root
 
 [dev-dependencies]
 folo-test-support.workspace = true
+
+[[bench]]
+name = "client"
+harness = false

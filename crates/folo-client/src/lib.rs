@@ -27,6 +27,10 @@ pub const MAX_BODY: u64 = 256 * 1024 * 1024;
 const MAX_ERROR_BODY: u64 = 1024 * 1024;
 const MIN_SECRET_CHARS: usize = 8;
 const STREAM_CHUNK: usize = 64 * 1024;
+/// Most memory set aside for a body before its bytes arrive.
+const MAX_RESERVE: u64 = 64 * 1024 * 1024;
+/// Idle connections kept open to a server: as many as `folo mcp --server` has requests in flight for one tool call.
+const IDLE_CONNECTIONS: usize = 8;
 
 /// The code of an [`Error`] that never reached the server (refused, timed out, TLS failure, a cut connection).
 pub const UNREACHABLE: &str = "server_unreachable";
@@ -311,6 +315,7 @@ impl Client {
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
+            .max_idle_connections_per_host(IDLE_CONNECTIONS)
             .timeout_connect(Some(connect))
             .timeout_global(Some(request))
             .tls_config(tls.build());
@@ -455,8 +460,9 @@ impl Client {
         &self,
         res: std::result::Result<http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<(HeaderMap, Vec<u8>)> {
-        let (headers, mut body) = self.check_response(res)?;
-        let bytes = body.with_config().limit(MAX_BODY).read_to_vec().map_err(|e| self.unreachable(e))?;
+        let (headers, body) = self.check_response(res)?;
+        let bytes = read_body(&headers, body.into_with_config().limit(MAX_BODY).reader())
+            .map_err(|e| self.unreachable(ureq::Error::from(e)))?;
         Ok((headers, bytes))
     }
 
@@ -534,10 +540,7 @@ impl Client {
             return Err(too_large());
         }
         let limit = max_bytes.min(MAX_BODY);
-        let mut bytes = Vec::new();
-        body.into_reader()
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
+        let bytes = read_body(&headers, body.into_reader().take(limit.saturating_add(1)))
             .map_err(|e| self.unreachable(e))?;
         if (bytes.len() as u64) > limit {
             return Err(too_large());
@@ -728,6 +731,15 @@ fn header_str(headers: &HeaderMap, name: http::header::HeaderName) -> Option<&st
 fn is_content_encoded(headers: &HeaderMap) -> bool {
     header_str(headers, CONTENT_ENCODING)
         .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity"))
+}
+
+/// Reads a whole body into a buffer of its declared length, so that a large one is not copied each time it outgrows
+/// its buffer. The length is only the server's word, so it reserves [`MAX_RESERVE`] at most.
+fn read_body(headers: &HeaderMap, mut body: impl Read) -> std::io::Result<Vec<u8>> {
+    let declared = header_str(headers, CONTENT_LENGTH).and_then(parse_ascii_u64).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(declared.min(MAX_RESERVE) as usize);
+    body.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn read_error_body(body: ureq::Body) -> Vec<u8> {

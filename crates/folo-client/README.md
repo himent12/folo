@@ -45,11 +45,16 @@ as `412` / `416` on `/weights`), and a token is sent as
 
 ```sh
 cargo test -p folo-client                       # unit tests: segment encoding, transient statuses, token redaction
+cargo bench -p folo-client --bench client       # requests and transfers against an in-process server
 cargo test -p folo-server --test real           # includes upload and download against a real server and a lossy proxy
 ```
 
 The transfer tests live in folo-server because they need a running server. Nothing needs a GPU or the network;
-nothing is `#[ignore]`d. No benchmarks.
+nothing is `#[ignore]`d.
+
+`cargo bench -p folo-client --bench client -- [rounds] [filter]` times requests, bodies, ranges, uploads and downloads
+against an HTTP server in the same process, and prints one `name<TAB>median_us` line per case. To compare two versions,
+keep the first binary (`--no-run` prints its path) and run the two in turns.
 
 ## Further reading
 

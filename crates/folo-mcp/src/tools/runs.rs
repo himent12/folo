@@ -14,9 +14,9 @@ use serde_json::Value;
 use super::arguments::{check_name_at, check_range, ensure_with, parse_args};
 use super::results::{
     MAX_NAME_CHARS, MAX_RESULT_BYTES, Output, enum_word, json_len, out, page_of_window, page_window, short,
-    trim_to_budget,
 };
 use crate::errors::{Error, invalid_arguments};
+use crate::fan_out;
 use crate::server::Inner;
 use crate::types::*;
 
@@ -167,12 +167,17 @@ impl Inner {
     pub(super) async fn run_status(&self, a: RunStatusArgs) -> Result<Output, Error> {
         check_range("log_lines", a.log_lines, 0, 200)?;
         let (id, n) = (a.run_id, a.log_lines as usize);
+        let remote = self.is_remote();
         let (run, preemption, metrics, mut log) = self
             .blocking(move |s| {
+                // The run first: metrics read before it could lack the last epoch of a run it calls finished.
                 let (run, preemption) = s.get_run_with_preemption(&id)?;
-                let metrics = s.run_metrics(&id, &MetricsQuery::every(u64::MAX))?;
-                let log = s.run_logs(&id, &LogsQuery::last(WARNING_SCAN_LINES))?.lines;
-                Ok((run, preemption, metrics, log))
+                let (metrics, log) = fan_out::both(
+                    remote,
+                    || s.run_metrics(&id, &MetricsQuery::every(u64::MAX)),
+                    || s.run_logs(&id, &LogsQuery::last(WARNING_SCAN_LINES)),
+                );
+                Ok((run, preemption, metrics?, log?.lines))
             })
             .await?;
         let cloud_preemption = preemption.map(|p| {
@@ -190,12 +195,8 @@ impl Inner {
             warnings,
             log,
         };
-        trim_to_budget(&mut r, MAX_RESULT_BYTES, |r| {
-            !r.log.is_empty() && {
-                r.log.remove(0);
-                true
-            }
-        });
+        let over = json_len(&r).saturating_sub(MAX_RESULT_BYTES);
+        drop_oldest(&mut r.log, over);
         if json_len(&r) > MAX_RESULT_BYTES
             && let Some(e) = r.last_epoch.as_mut()
         {
@@ -240,11 +241,14 @@ impl Inner {
             format!("run_ids must hold 2 to 8 ids, got {}", a.run_ids.len())
         })?;
         let ids = a.run_ids;
+        let workers = if self.is_remote() { ids.len() } else { 1 };
         let runs: Vec<(Run, RunMetrics)> = self
             .blocking(move |s| {
-                ids.iter()
-                    .map(|id| Ok((s.get_run(id)?, s.run_metrics(id, &MetricsQuery::every(u64::MAX))?)))
-                    .collect()
+                fan_out::map(workers, &ids, |id| {
+                    Ok((s.get_run(id)?, s.run_metrics(id, &MetricsQuery::every(u64::MAX))?))
+                })
+                .into_iter()
+                .collect()
             })
             .await?;
         let entries: Vec<_> = runs
@@ -308,6 +312,17 @@ pub(super) fn log_warnings(log: &[LogLine]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Removes the oldest lines until the JSON of `log` is at least `over` bytes shorter, or nothing is left.
+pub(super) fn drop_oldest(log: &mut Vec<LogLine>, over: usize) {
+    let (mut freed, mut dropped) = (0, 0);
+    while freed < over && dropped < log.len() {
+        // The last line has no comma after it.
+        freed += json_len(&log[dropped]) + usize::from(dropped + 1 < log.len());
+        dropped += 1;
+    }
+    log.drain(..dropped);
 }
 
 fn run_line(r: &Run, preemption: Option<&CloudPreemptionSummary>) -> String {

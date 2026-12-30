@@ -17,8 +17,8 @@ pip install -e python
 ```
 
 NumPy (`pip install -e "python[numpy]"`) and Pillow (`pip install -e "python[pillow]"`) are optional runtime extras:
-C-contiguous and row-strided HWC `uint8` RGB/RGBA NumPy arrays are passed to Rust with zero extra buffer copy.
-For OpenCV frames, `det.predict(frame, bgr=True)` swaps red and blue in a separate buffer.
+C-contiguous and row-strided HWC `uint8` RGB/RGBA NumPy arrays and most Pillow images are passed to Rust with zero extra
+buffer copy. For OpenCV frames, `det.predict(frame, bgr=True)` swaps red and blue in a separate buffer.
 
 ## Quick example
 
@@ -53,3 +53,15 @@ PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
 ```
 
 Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug/` or `release/` build directory.
+
+## Layout and benchmark
+
+- `folo/detector.py`, `folo/tracker.py`: the public handles. `folo/_ffi.py`: the C ABI over `ctypes`.
+- `folo/_images.py`, `folo/_pillow.py`: image sources to borrowed or packed pixels.
+- `folo/_decode.py`: native results to the dataclasses of `folo/types.py`, reading JSON only where a field needs it.
+- `benchmarks/bench_sdk.py`: the SDK's own time per frame, taking turns with another checkout (`--baseline`). Start here
+  before you change a hot path:
+
+```sh
+python python/benchmarks/bench_sdk.py --baseline ../folo-main/python
+```

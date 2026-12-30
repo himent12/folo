@@ -7,7 +7,8 @@ object detection, hardware preset profiling, ByteTrack multi-object tracking, an
 - **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
   CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
 - **Optional NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` RGB or RGBA `numpy.ndarray`
-  buffers directly to Rust with zero extra buffer copy, or pass `PIL.Image.Image`, file paths, or raw byte buffers.
+  buffers and most `PIL.Image.Image` objects directly to Rust with zero extra buffer copy, or pass file paths or raw
+  byte buffers.
 - **Exact parity with `folo predict`**: shares the same `folo-vision` engine, `fast` / `balanced` / `accurate`
   presets, `folo.coco_fit` metadata rules, and `folo profile` hardware benchmarking.
 
@@ -76,14 +77,19 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
 | `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided RGB/RGBA slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames. |
-| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. |
+| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. Pillow 11.2 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
 For OpenCV, pass the frame directly to `det.predict(frame, bgr=True)`. The SDK swaps red and blue in a
-separate buffer and leaves the frame unchanged. For plain NumPy BGR arrays and strided BGRA views, it copies
-the channels directly into one packed RGB or RGBA buffer, preserving alpha. You can pass cropped or stepped
-views without making a contiguous copy first.
+separate packed RGB or RGBA buffer, preserving alpha, and leaves the frame unchanged. It uses OpenCV for the swap when
+your program has imported `cv2`, then NumPy, then the standard library; the pixels are the same. You can pass cropped
+or stepped views without making a contiguous copy first.
+
+NumPy arrays, `bytearray`s and writable `memoryview`s are always borrowed, so do not change them until the call returns.
+`predict_batch` also borrows Pillow images and, with NumPy imported, read-only `memoryview`s when you pass a list or
+tuple. From any other iterable it copies those two as it reads them, because iterators such as `PIL.ImageSequence`
+decode every frame into the same image. Copy a NumPy array or writable buffer yourself if your iterator reuses it.
 
 ## Hardware latency-budget profiling
 
@@ -141,7 +147,8 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
-  `ExportResult`.
+  `ExportResult`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
+  only uses the typed fields does not pay for it.
 - **Exception hierarchy**: every native error raises a typed subclass of `folo.FoloError` carrying `.status`
   (`FoloStatus`) and `.code` (snake_case): `FoloLibraryNotFoundError`, `FoloAbiMismatchError`,
   `FoloNullPointerError`, `FoloInvalidUtf8Error`, `FoloInvalidConfigError`, `FoloInvalidHandleError`,
@@ -159,3 +166,7 @@ If you also have a `target/release/` build alongside a newer `target/debug/` bui
 `FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing
 `folo-n.folo`, `folo-s.folo`, and `coco_139_rgb.png` to run the published `models-v2` CPU + GPU exact parity,
 tracking, `folo.coco_fit` export, and 200-call soak tests too.
+
+`python python/benchmarks/bench_sdk.py --baseline <other checkout>/python` compares the SDK's own time per frame (image
+conversion, options, results, tracking) with another checkout, taking turns in one process. It needs only the standard
+library, times NumPy, Pillow and OpenCV input when they are installed, and with `--weights` times real predictions.

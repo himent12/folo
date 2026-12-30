@@ -78,6 +78,12 @@ impl Inner {
         tokio::task::spawn_blocking(move || f(&*store)).await.map_err(tools::join)?
     }
 
+    /// Whether store calls are requests to a server, which can overlap, and not calls in this process, which are
+    /// shorter than starting a thread for them.
+    pub fn is_remote(&self) -> bool {
+        self.proxy.is_some()
+    }
+
     /// Records the fingerprint of a resource snapshot and returns its revision (bumped on every change).
     pub(crate) fn revision(&self, uri: &str, fingerprint: u64) -> u64 {
         let mut map = self.revisions.lock().unwrap();

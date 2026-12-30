@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import ctypes, math, os, unittest
+import ctypes, gc, io, math, os, sys, types, unittest
+from unittest import mock
 
 import _helpers  # noqa: F401 - ensures python/ is on sys.path
 import folo
 from folo._ffi import (
     CFoloBatchPrediction, CFoloDetection, CFoloImageView, CFoloPrediction,
-    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, _candidate_paths, encode_cstr,
+    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, _NativeHandle, _candidate_paths, encode_cstr,
 )
 from folo._images import FileImageSource, MemoryImageSource, normalize_source
+from folo._pillow import _ArrowArray, _ArrowSchema, borrow_pixels
 from folo.errors import (
     FoloDeviceNotFoundError, FoloInvalidConfigError, FoloInvalidHandleError,
     FoloInvalidImageError, FoloIoError, FoloLibraryNotFoundError, FoloStatus,
@@ -117,13 +119,10 @@ class TestImageNormalization(unittest.TestCase):
                     norm = _memory(source, bgr=True)
                     self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes), (width, height, channels, 0))
                     # The serialization fallback produces identical pixels but loses the fast path.
-                    if channels == 4 and source.flags.c_contiguous:
-                        self.assertIsInstance(norm.keepalive[0], bytearray)
-                    else:
-                        self.assertIs(type(norm.keepalive), np.ndarray)
-                        self.assertIsNot(norm.keepalive, source)
-                        self.assertTrue(norm.keepalive.flags.owndata)
-                        self.assertEqual(norm.ptr, norm.keepalive.ctypes.data)
+                    self.assertIs(type(norm.keepalive), np.ndarray)
+                    self.assertIsNot(norm.keepalive, source)
+                    self.assertTrue(norm.keepalive.flags.owndata)
+                    self.assertEqual(norm.ptr, norm.keepalive.ctypes.data)
                     self.assertEqual(_pixels(norm), expected)
                     self.assertEqual(source.tobytes(), before)
                     batch.append((norm, expected))
@@ -132,6 +131,124 @@ class TestImageNormalization(unittest.TestCase):
             frame.fill(0)
             for norm, expected in batch:
                 self.assertEqual(_pixels(norm), expected)
+
+    def test_bgr_swap_backends_agree(self) -> None:
+        """OpenCV, NumPy and the standard library swap the same bytes; a refusing or odd OpenCV is never trusted."""
+        if (np := _helpers.optional_import("numpy")) is None:
+            self.skipTest("NumPy not installed")
+        def refuse(source: object, code: int) -> object: raise RuntimeError("unsupported layout")
+        def wrong_shape(source: object, code: int) -> object: return np.zeros((1, 1, 3), np.uint8)
+        def swap(source: object, code: int) -> object:
+            used.append(code)
+            return np.ascontiguousarray(source[..., [2, 1, 0, 3][: source.shape[2]]])  # type: ignore[index]
+        used: list[int] = []
+        for channels, height in ((3, 5), (4, 5), (3, 900), (4, 700)):  # The tall frames need several copy blocks.
+            width = 131
+            frame = np.random.default_rng(channels).integers(0, 256, (height, width + 2, channels), np.uint8)
+            padded = frame.tobytes()
+            for source in (frame, frame[:, 1:-1], frame[::-1], (padded, width + 2, height, channels),
+                           (padded, width, height, channels, (width + 2) * channels)):
+                results = []
+                for backend in (None, refuse, wrong_shape, swap):
+                    cv2 = None if backend is None else types.SimpleNamespace(cvtColor=backend, COLOR_BGR2RGB=4, COLOR_BGRA2RGBA=5)
+                    with mock.patch.dict(sys.modules, {"cv2": cv2}): results.append(_pixels(_memory(source, bgr=True)))
+                with mock.patch.dict(sys.modules, {"numpy": None, "cv2": None}):
+                    if isinstance(source, tuple): results.append(_pixels(_memory(source, bgr=True)))
+                self.assertEqual(len(set(results)), 1, (channels, height))
+        self.assertEqual(set(used), {4, 5})
+
+    def test_readonly_memoryview_is_borrowed_with_numpy(self) -> None:
+        pixels = bytes(range(24))
+        for offset, stride in ((0, 0), (0, 12), (6, 0)):
+            view = memoryview(pixels)[offset : offset + (18 if stride else 12)]
+            norm = _memory((view, 2, 2, 3, stride) if stride else (view, 2, 2))
+            self.assertEqual((_pixels(norm), norm.stride_bytes), (bytes(view), stride))
+            if _helpers.optional_import("numpy") is not None:
+                self.assertEqual(norm.ptr, ctypes.cast(pixels, ctypes.c_void_p).value + offset)
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            self.assertEqual(_pixels(_memory((memoryview(pixels), 4, 2))), pixels)
+
+    def test_pillow_pixels_are_borrowed_or_copied_exactly(self) -> None:
+        if (Image := _helpers.optional_import("PIL.Image")) is None:
+            self.skipTest("Pillow not installed")
+        def rgb(norm: MemoryImageSource) -> bytes: return norm.to_tight_rgb_bytes()[0]
+        raw = bytes((i * 37 + 11) % 256 for i in range(31 * 7 * 4))
+        rgba, image = Image.frombytes("RGBA", (31, 7), raw), Image.frombytes("RGB", (31, 7), raw[: 31 * 7 * 3])
+        borrowed = _memory(rgba)
+        self.assertEqual((borrowed.channels, _pixels(borrowed)), (4, raw))
+        # Every kind of storage: loaded, cropped, transposed, converted, resized, and one Pillow cannot export.
+        sources = [image, rgba, image.crop((3, 1, 20, 6)), image.transpose(Image.Transpose.ROTATE_90), image.convert("L"),
+                   image.resize((9, 5)), Image.frombuffer("RGB", (31, 7), raw, "raw", "RGB", 0, -1), Image.new("RGB", (1, 1), (1, 2, 3))]
+        for source in sources:
+            for refuse in (False, True):
+                with self.subTest(mode=source.mode, size=source.size, refuse=refuse), \
+                        mock.patch("folo._images.borrow_pixels", side_effect=(lambda *a: None) if refuse else borrow_pixels):
+                    self.assertEqual(rgb(_memory(source)), source.convert("RGB").tobytes())
+                    self.assertEqual(rgb(_memory(source, bgr=True)), source.convert("RGB").tobytes("raw", "BGR"))
+        # The pixels outlive the image, and an image Pillow has yet to decode reports its own error.
+        norm = _memory(image.copy()); gc.collect()
+        self.assertEqual(rgb(norm), image.tobytes())
+        if hasattr(image, "__arrow_c_array__"):
+            self.assertEqual([type(owner).__name__ for owner in norm.keepalive[1]], ["PyCapsule"] * 2)
+        png = io.BytesIO(); image.save(png, "PNG")
+        self.assertEqual(rgb(_memory(Image.open(png))), image.tobytes())
+        with self.assertRaises(OSError): normalize_source(Image.open(io.BytesIO(png.getvalue()[:60])))
+
+    def test_batches_from_generators_keep_each_frame(self) -> None:
+        _helpers.optional_import("numpy")  # Read-only buffers are only ever borrowed once NumPy is loaded.
+        detector = object.__new__(folo.Detector)
+        _NativeHandle.__init__(detector, None, "Detector", lambda handle: None)  # type: ignore[arg-type]
+        detector._handle = ctypes.c_void_p(1)
+        def seen(sources: object) -> list[bytes]:
+            run = lambda handle, items, opts: [i.to_tight_rgb_bytes()[0] for i in items]
+            with mock.patch.object(detector, "_run_batch_unlocked", run): return detector.predict_batch(sources)  # type: ignore[arg-type,return-value]
+
+        buffer, wanted = bytearray(12), [bytes([value] * 12) for value in (1, 2, 3)]
+        def reused() -> object:
+            for value in (1, 2, 3):
+                buffer[:] = bytes([value] * 12)
+                yield memoryview(buffer).toreadonly(), 2, 2
+        self.assertEqual(seen(reused()), wanted)
+        self.assertEqual(seen([(memoryview(frame), 2, 2) for frame in wanted]), wanted)
+        if (Image := _helpers.optional_import("PIL.Image")) is None: return
+        sequence = _helpers.optional_import("PIL.ImageSequence")
+        frames = [Image.frombytes("RGB", (8, 8), bytes((i * step) % 256 for i in range(192))) for step in (3, 5, 7)]
+        self.assertEqual(seen(frames), [frame.tobytes() for frame in frames])
+        for kind in ("TIFF", "PNG", "GIF"):
+            file = io.BytesIO(); frames[0].save(file, kind, save_all=True, append_images=frames[1:])
+            want = [frame.convert("RGB").tobytes() for frame in sequence.Iterator(Image.open(file))]
+            self.assertEqual(len(set(want)), 3)
+            self.assertEqual(seen(sequence.Iterator(Image.open(file))), want, kind)
+
+    def test_pillow_export_with_an_unexpected_layout_is_refused(self) -> None:
+        class Capsules:
+            def __init__(self, result: object) -> None: self.result = result
+            def __arrow_c_array__(self) -> object:
+                if isinstance(self.result, Exception): raise self.result
+                return self.result
+        for source in (object(), Capsules(ValueError("too big")), Capsules(None), Capsules((1, 2)), Capsules((None,))):
+            self.assertIsNone(borrow_pixels(source, 2, 2))
+
+        # Capsules as Pillow makes them for a 2x2 image, then with one field wrong at a time.
+        new_capsule = ctypes.pythonapi.PyCapsule_New
+        new_capsule.argtypes, new_capsule.restype = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p], ctypes.py_object
+        def export(form: bytes = b"+w:4", child: bytes = b"C", offset: int = 0, count: int = 4, size: int = 16, null: bool = False) -> bool:
+            leaf_schema, pixels = _ArrowSchema(format=child), (ctypes.c_uint8 * 16)()
+            buffers = (ctypes.c_void_p * 2)(None, None if null else ctypes.addressof(pixels))
+            leaf = _ArrowArray(length=size, n_buffers=2, buffers=buffers)
+            schema = _ArrowSchema(format=form, n_children=1, children=(ctypes.POINTER(_ArrowSchema) * 1)(ctypes.pointer(leaf_schema)))
+            array = _ArrowArray(length=count, offset=offset, n_children=1, children=(ctypes.POINTER(_ArrowArray) * 1)(ctypes.pointer(leaf)))
+            capsules = tuple(new_capsule(ctypes.addressof(s), n, None) for s, n in ((schema, b"arrow_schema"), (array, b"arrow_array")))
+            borrowed = borrow_pixels(Capsules(capsules), 2, 2)
+            self.assertIn(borrowed and borrowed.ptr, (None, ctypes.addressof(pixels)))
+            return borrowed is not None
+        self.assertTrue(export())
+        for wrong in ({"form": b"+w:3"}, {"form": b"+l"}, {"child": b"c"}, {"child": b"I"}, {"offset": 1}, {"count": 3}, {"size": 12}, {"null": True}):
+            self.assertFalse(export(**wrong), wrong)  # type: ignore[arg-type]
+        if (Image := _helpers.optional_import("PIL.Image")) is not None and hasattr(Image.Image, "__arrow_c_array__"):
+            self.assertIsNotNone(borrow_pixels(Image.new("RGB", (4, 3)), 4, 3))
+            self.assertIsNone(borrow_pixels(Image.new("RGB", (4, 3)), 4, 4))
+            self.assertIsNone(borrow_pixels(Image.new("L", (4, 3)), 4, 3))
 
     def test_numpy_bgr_mask_fill_and_validation(self) -> None:
         if (np := _helpers.optional_import("numpy")) is None:

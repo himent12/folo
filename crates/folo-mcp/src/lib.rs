@@ -16,6 +16,7 @@ mod batch_cache;
 pub mod bench;
 mod confine;
 mod errors;
+mod fan_out;
 pub mod label;
 mod paths;
 mod prompts;
