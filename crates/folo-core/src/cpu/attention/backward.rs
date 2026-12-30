@@ -5,12 +5,17 @@
 //! operands stay in L2, and all five products run on the packed GEMM micro-kernels. Queries of one head may be
 //! split into parts that sum `dK` and `dV` privately. The split depends on the shapes alone and the parts are
 //! added in order, so the thread count does not change the result.
+//!
+//! `P` and `dS` are differences of sums over the features that can be huge and still cancel. `Q K^T` therefore
+//! adds its products in the order of the forward pass, and `O G^T` in that of `G V^T`: a key that takes all the
+//! weight gets exactly `P = 1` and `dS = 0`.
 
-use super::{Geometry, SendPtr, has_simd, run_tasks};
+use super::{Geometry, OP, SendPtr, has_simd, scratch_len};
 use crate::backend::FlashAttnParams;
 use crate::cpu::elementwise::{fast_exp, transpose_f32_2d_serial};
-use crate::cpu::gemm::{NR, Operand, Strided, gemm_arows};
+use crate::cpu::gemm::{NR, Operand, Strided, Sum, gemm_arows_as};
 use crate::cpu::reduce::col_sum_slice;
+use crate::cpu::snapshot::run_reading;
 use crate::cpu::{alloc_uninit, recycle, run_par};
 use crate::{Result, Tensor};
 
@@ -54,13 +59,13 @@ pub(super) fn backward_impl(
     need: [bool; 3],
     simd: bool,
 ) -> Result<[Option<Tensor>; 3]> {
-    let g = Geometry::new(q, k, &p)?;
+    let (g, scratch) = (Geometry::new(q, k, &p)?, scratch_len(Scratch::len(q.dims4()?.3))?);
     let shapes = [q, k, v].map(|x| x.shape().clone());
     let mut grads = std::array::from_fn(|i| alloc_uninit(if need[i] { shapes[i].numel() } else { 0 }));
     if q.numel() == 0 || k.numel() == 0 {
         grads.iter_mut().for_each(|x: &mut Vec<f32>| x.fill(0.0));
     } else {
-        accumulate([q, k, v, o, grad, lse], &g, need, simd, &mut grads)?;
+        accumulate([q, k, v, o, grad, lse], &g, need, scratch, simd, &mut grads)?;
     }
     let mut out = [const { None }; 3];
     for (((out, data), shape), _) in out.iter_mut().zip(grads).zip(shapes).zip(need).filter(|(_, need)| *need)
@@ -74,6 +79,7 @@ fn accumulate(
     inputs: [&Tensor; 6],
     g: &Geometry,
     need: [bool; 3],
+    scratch: usize,
     simd: bool,
     grads: &mut [Vec<f32>; 3],
 ) -> Result<()> {
@@ -88,7 +94,7 @@ fn accumulate(
         grads.each_mut().map(|x| SendPtr(x.as_mut_ptr())),
         partial.each_mut().map(|x| SendPtr(x.as_mut_ptr())),
     );
-    run_tasks(inputs, (heads * parts, 1, parallel), Scratch::len(d), |[q, k, v, o, grad, lse], buf, t| {
+    run_reading(inputs, OP, (heads * parts, 1, parallel), scratch, |[q, k, v, o, grad, lse], buf, t| {
         let (head, part) = (t / parts, t % parts);
         let queries = part * step..n_q.min((part + 1) * step);
         let row = head * n_q;
@@ -173,19 +179,21 @@ struct Scratch<'a> {
 }
 
 impl<'a> Scratch<'a> {
-    fn lens(d: usize) -> [usize; 8] {
-        let (panels, block) = (d.next_multiple_of(NR), KEYS * QUERIES);
-        let queries = QUERIES * panels;
-        [queries, queries, queries, queries, KEYS * panels, block, block, block]
+    fn lens(d: usize) -> Option<[usize; 8]> {
+        let (panels, block) = (d.checked_next_multiple_of(NR)?, KEYS * QUERIES);
+        let (queries, keys) = (panels.checked_mul(QUERIES)?, panels.checked_mul(KEYS)?);
+        Some([queries, queries, queries, queries, keys, block, block, block])
     }
 
-    fn len(d: usize) -> usize {
-        Self::lens(d).iter().sum()
+    /// Floats a task needs for width `d`, unless that overflows.
+    fn len(d: usize) -> Option<usize> {
+        Self::lens(d)?.into_iter().try_fold(0, usize::checked_add)
     }
 
     fn new(mut buf: &'a mut [f32], d: usize) -> Self {
-        let [q_features, g_features, q_panels, g_panels, k_panels, p, ds, ds_rows] =
-            Self::lens(d).map(|len| buf.split_off_mut(..len).expect("scratch holds every buffer"));
+        let [q_features, g_features, q_panels, g_panels, k_panels, p, ds, ds_rows] = Self::lens(d)
+            .expect("checked by `len`")
+            .map(|len| buf.split_off_mut(..len).expect("scratch holds every buffer"));
         Self { q_features, g_features, q_panels, g_panels, k_panels, p, ds, ds_rows }
     }
 }
@@ -228,18 +236,31 @@ impl Tile<'_> {
         let empty = |j: usize| lse[j] <= EMPTY_LSE;
         let any_empty = (0..m).any(empty);
 
-        Strided::rhs(q, 0, 1, d).pack_panels(0, m, 0, d, s.q_features);
-        Strided::rhs(q, 0, d, 1).pack_panels(0, d, 0, m, s.q_panels);
-        Strided::rhs(grad, self.out_at, 1, self.out_stride).pack_panels(0, m, 0, d, s.g_features);
-        Strided::rhs(grad, self.out_at, self.out_stride, 1).pack_panels(0, d, 0, m, s.g_panels);
         let (mut log_sum, mut mean) = ([0.0f32; QUERIES], [0.0f32; QUERIES]);
         log_sum[..m].copy_from_slice(lse);
-        for (j, mean) in mean[..m].iter_mut().enumerate() {
-            *mean = dot(self.out_row(o, j), self.out_row(grad, j));
+        Strided::rhs(q, 0, 1, d).pack_panels(0, m, 0, d, s.q_features);
+        if need_s {
+            // The key panels are free until the first block of keys.
+            Strided::rhs(o, self.out_at, 1, self.out_stride).pack_panels(0, m, 0, d, s.k_panels);
+            Strided::rhs(grad, self.out_at, 1, self.out_stride).pack_panels(0, m, 0, d, s.g_features);
+            let lanes = m.next_multiple_of(NR);
+            column_dots(
+                &s.k_panels[..lanes * d],
+                &s.g_features[..lanes * d],
+                d,
+                &mut mean[..lanes],
+                self.simd,
+            );
         }
-        for j in (0..m).filter(|&j| any_empty && empty(j)) {
-            for panels in [&mut *s.q_panels, &mut *s.g_panels] {
-                panels.chunks_exact_mut(m * NR).for_each(|panel| panel[j * NR..][..NR].fill(0.0));
+        for (need, x, at, stride, panels) in [
+            (need_k, q, 0, d, &mut *s.q_panels),
+            (need_v, grad, self.out_at, self.out_stride, &mut *s.g_panels),
+        ] {
+            if need {
+                Strided::rhs(x, at, stride, 1).pack_panels(0, d, 0, m, panels);
+                for j in (0..m).filter(|&j| any_empty && empty(j)) {
+                    panels.chunks_exact_mut(m * NR).for_each(|panel| panel[j * NR..][..NR].fill(0.0));
+                }
             }
         }
 
@@ -247,21 +268,25 @@ impl Tile<'_> {
             let keys = KEYS.min(limit - k0);
             // Every query sees the first `shared` keys of the block.
             let shared = common.saturating_sub(k0).min(keys);
-            gemm_arows(
-                keys,
-                m,
-                d,
-                &rows(&k[k0 * d..], d, d, keys),
-                0,
-                s.q_features,
-                d * NR,
-                s.p,
-                QUERIES,
-                false,
-            );
+            let products = |keys_of: &[f32], features: &[f32], out: &mut [f32]| {
+                let (rows, lanes) = (rows(&keys_of[k0 * d..], d, d, keys), m.next_multiple_of(NR));
+                gemm_arows_as(
+                    keys,
+                    lanes,
+                    d,
+                    &rows,
+                    0,
+                    features,
+                    d * NR,
+                    out,
+                    QUERIES,
+                    Sum::InOrder,
+                    self.simd,
+                );
+            };
+            products(k, s.q_features, s.p);
             if need_s {
-                let v = rows(&v[k0 * d..], d, d, keys);
-                gemm_arows(keys, m, d, &v, 0, s.g_features, d * NR, s.ds, QUERIES, false);
+                products(v, s.g_features, s.ds);
             }
             let lanes = m.next_multiple_of(8);
             let (p, ds) = (s.p.as_chunks_mut::<QUERIES>().0, s.ds.as_chunks_mut::<QUERIES>().0);
@@ -281,11 +306,13 @@ impl Tile<'_> {
                     Strided::rhs(k, k0 * d, d, 1).pack_panels(0, d, 0, shared, s.k_panels);
                     let ds = rows(s.ds_rows, KEYS, shared, m);
                     let dq = &mut out.dq[dq..dq + m * d];
-                    gemm_arows(m, d, shared, &ds, 0, s.k_panels, shared * NR, dq, d, k0 > 0);
+                    let sum = if k0 > 0 { Sum::Add } else { Sum::Set };
+                    gemm_arows_as(m, d, shared, &ds, 0, s.k_panels, shared * NR, dq, d, sum, self.simd);
                 }
                 let add = |weights: &[f32], panels: &[f32], sum: &mut [f32]| {
                     let weights = rows(weights, QUERIES, m, shared);
-                    gemm_arows(shared, d, m, &weights, 0, panels, m * NR, &mut sum[k0 * d..], d, true);
+                    let sum = &mut sum[k0 * d..];
+                    gemm_arows_as(shared, d, m, &weights, 0, panels, m * NR, sum, d, Sum::Add, self.simd);
                 };
                 if need_k {
                     add(s.ds, s.q_panels, out.dk);
@@ -317,18 +344,36 @@ impl Tile<'_> {
     }
 }
 
-/// Dot product in sixteen interleaved partial sums.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let (mut acc, (a, a_rest), (b, b_rest)) = ([0.0f32; 16], a.as_chunks::<16>(), b.as_chunks::<16>());
-    for (a, b) in a.iter().zip(b) {
-        for (acc, (&a, &b)) in acc.iter_mut().zip(a.iter().zip(b)) {
-            *acc += a * b;
+/// Dot products of the columns of `x` and `y`, both in panels of `d` rows by [`NR`] columns. Products are added in
+/// order of the row, fused if `simd`, which is what [`Sum::InOrder`] does.
+fn column_dots(x: &[f32], y: &[f32], d: usize, out: &mut [f32], simd: bool) {
+    #[inline(always)]
+    fn go(x: &[f32], y: &[f32], d: usize, out: &mut [f32], add: impl Fn(f32, f32, f32) -> f32) {
+        let panels = x.chunks_exact(d * NR).zip(y.chunks_exact(d * NR));
+        for (out, (x, y)) in out.as_chunks_mut::<NR>().0.iter_mut().zip(panels) {
+            let mut acc = [0.0f32; NR];
+            for (x, y) in x.as_chunks::<NR>().0.iter().zip(y.as_chunks::<NR>().0) {
+                for (acc, (&x, &y)) in acc.iter_mut().zip(x.iter().zip(y)) {
+                    *acc = add(*acc, x, y);
+                }
+            }
+            *out = acc;
         }
     }
-    for (acc, (&a, &b)) in acc.iter_mut().zip(a_rest.iter().zip(b_rest)) {
-        *acc += a * b;
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn fused(x: &[f32], y: &[f32], d: usize, out: &mut [f32]) {
+        go(x, y, d, out, |acc, x, y| x.mul_add(y, acc));
     }
-    acc.iter().sum()
+    assert!(out.len().is_multiple_of(NR) && x.len() == out.len() * d && y.len() == x.len());
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` implies AVX2+FMA.
+        unsafe { fused(x, y, d, out) };
+        return;
+    }
+    debug_assert!(!simd);
+    go(x, y, d, out, |acc, x, y| acc + x * y);
 }
 
 /// `p = exp(p * scale - log_sum)`, then `ds = p * (ds - mean) * scale` unless `ds` is empty. Lengths are multiples

@@ -22,7 +22,7 @@ API.
 | `src/cpu/conv/stem_spd.rs` | Fused single-pass CPU FP32 `StemV2` (`space_to_depth_2x2` + `Conv1×1(12 → O)` + bias + SiLU, AVX2+FMA + scalar/Wasm fallback) avoiding intermediate SPD tensor materialization. |
 | `src/cpu/conv/project_spd.rs` | [FOLO v2 P2 projection](../../docs/CORE.md#folo-v2-p2-projection) with AVX2 packing directly from NCHW into the 1×1 GEMM. |
 | `src/cpu/conv/up2x.rs` | [Native nearest-neighbor decoder](../../docs/CORE.md#nearest-neighbor-decoder-products) with filter reuse and output panels. |
-| `src/cpu/snapshot.rs` | Serial gathers for CPU kernels that release their input locks before parallel work. |
+| `src/cpu/snapshot.rs` | Lock-safe inputs for parallel CPU kernels: serial gathers that release their locks first, and `run_reading`, which reads contiguous inputs in place and copies them all together if one is strided or a writer interferes. |
 | `src/cpu/norm/conditioned.rs` | [Conditioned normalization](../../docs/CORE.md#conditioned-normalization-on-cpu) for native F32 inference with AdaGN and AdaLN. |
 | `src/cpu/linear.rs` | [One- and two-row conditioning projections](../../docs/CORE.md#cpu-conditioning-projections) and the weight panels shared with SwiGLU. |
 | `src/cpu/swiglu.rs` | [Native SwiGLU inference](../../docs/CORE.md#token-windows-for-cpu-swiglu) over windows of tokens with cached panels. |

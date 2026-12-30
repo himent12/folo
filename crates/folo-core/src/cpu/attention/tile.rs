@@ -33,9 +33,9 @@ pub(super) struct Tile<'a> {
     pub(super) scale: f32,
 }
 
-/// Scratch floats [`run_tile`] needs for up to `keys` visible keys.
-pub(super) fn tile_scratch(keys: usize, d: usize) -> usize {
-    (keys + d) * QUERIES
+/// Scratch floats [`run_tile`] needs for up to `keys` visible keys, unless that overflows.
+pub(super) fn tile_scratch(keys: usize, d: usize) -> Option<usize> {
+    keys.checked_add(d)?.checked_mul(QUERIES)
 }
 
 /// Keys per `P @ V` pass: keeps the value tile within 16 KiB for `d <= 256` and the scores within 4 KiB.
@@ -57,7 +57,7 @@ pub(super) unsafe fn run_tile(
     scratch: &mut [f32],
     simd: bool,
 ) {
-    assert!(scratch.len() >= tile_scratch(t.limit, t.d) && t.q.len() == t.m * t.d);
+    assert!(tile_scratch(t.limit, t.d).is_some_and(|n| n <= scratch.len()) && t.q.len() == t.m * t.d);
     assert!(t.k.len() == t.limit * t.d && t.v.len() == t.limit * t.d && (1..=QUERIES).contains(&t.m));
     #[cfg(target_arch = "x86_64")]
     if simd {

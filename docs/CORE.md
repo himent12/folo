@@ -1082,9 +1082,10 @@ through other views. A single use between writes never allocates the panels.
 ### Token windows for CPU SwiGLU
 
 This section is about inference. A recorded graph calls `Tensor::swiglu_split` between two linear layers. On CPU its
-kernels ([`swiglu_split.rs`](../crates/folo-core/src/cpu/swiglu_split.rs)) read each packed row once per direction
-with the bits of the separate `SiLU` and `mul`, and the backward pass shares one exponential between the value and
-the slope of the gate.
+kernels ([`swiglu_split.rs`](../crates/folo-core/src/cpu/swiglu_split.rs)) work row by row with the bits of the
+separate `SiLU` and `mul`, forward and backward. With AVX2 the backward pass goes over a row once and shares one
+exponential between the value and the slope of the gate. The portable version calls the elementwise kernels for the
+slope and then the value.
 
 The DiT feed-forward layer applies two linear maps, with a gate between them.
 The gate acts independently on each token. A group of tokens therefore needs
@@ -1179,6 +1180,11 @@ queries (32 under a causal mask) and 96 keys these are five small matrix product
 many queries is therefore cut into at most eight parts with private sums, added in order afterwards.
 The number of parts depends only on the shape, and the private sums hold at most 64 MiB.
 
+The exponent `scale · q·k − lse` and the factor `g·v − m` are differences of sums over the features,
+which can be large and still cancel. The backward pass adds `q·k` in the feature order of the forward
+pass, also across the 256-wide depth blocks of the GEMM, and `o·g` in the order of `g·v`. A key that
+takes all the weight, such as the only visible one, therefore gets exactly `p = 1` and `ds = 0`.
+
 What holds for the results:
 
 - The bits depend on neither the thread count, the platform's `exp`, nor whether a graph is recorded.
@@ -1188,10 +1194,15 @@ What holds for the results:
   infinity in the future cannot leak.
 - The AVX2+FMA and the portable kernels (other CPUs and WebAssembly) round differently. They agree
   within a tolerance, checked against an `f64` reference, and not bit for bit.
+- Without features (`D = 0`) every visible key scores zero, so a saved log sum is the log of their number.
+- Shapes whose offsets or scratch would overflow `usize` return an error.
 
-Large contiguous inputs are read in place. Every task takes its own short, non-blocking read lock and
-checks the storage's write generation. If a writer interferes, the call starts again from snapshots
-taken under one deduplicated guard. No lock is held while Rayon can steal work.
+If all inputs are contiguous they are read in place. Every task takes its own short, non-blocking read
+lock and checks the storage's write generation. If any input is strided, or a writer interferes, all
+of them are copied together under one deduplicated guard and the tasks run on the copies. Either way
+every task sees the inputs as they were at one moment, and no lock is held while Rayon can steal
+work. `run_reading` in [`snapshot.rs`](../crates/folo-core/src/cpu/snapshot.rs) does this for
+attention and for the SwiGLU gate of a recorded graph.
 
 Run `RAYON_NUM_THREADS=8 cargo bench -p folo-core --bench attention` and repeat with `1` to compare
 against plain scalar loops. The table compares whole calls with the version before these kernels

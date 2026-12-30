@@ -101,6 +101,104 @@ fn finite_differences_across_a_block_boundary() -> Result<()> {
     Ok(())
 }
 
+/// The gradient for `q`, `k`, `v` and `g` given by element, on both kernel sets.
+fn each_kernel_set(
+    [nq, nkv, d]: [usize; 3],
+    causal: Option<usize>,
+    data: [&dyn Fn(usize, usize) -> f32; 4],
+    check: impl Fn([Vec<f32>; 3], &str),
+) -> Result<()> {
+    let fill = |n: usize, f: &dyn Fn(usize, usize) -> f32| {
+        Tensor::from_vec((0..n * d).map(|i| f(i / d, i % d)).collect(), [1, 1, n, d]).unwrap()
+    };
+    let [q, k, v, g] =
+        [(nq, data[0]), (nkv, data[1]), (nkv, data[2]), (nq, data[3])].map(|(n, f)| fill(n, f));
+    for simd in [false, has_simd()] {
+        let grads = gradients([&q, &k, &v], &g, params(1.0, causal, false), ALL, simd)?;
+        check(grads.map(|x| to_f32(&x.unwrap())), &format!("{nq}x{nkv}x{d} simd={simd}"));
+    }
+    Ok(())
+}
+
+/// One visible key has weight 1 whatever the scores are, so the output is its value: nothing flows to `q` and `k`,
+/// and `dV` is the output gradient.
+#[test]
+fn a_lone_key_takes_the_whole_gradient_exactly() -> Result<()> {
+    let one = |_: usize, _: usize| 1.0;
+    // Sums over the features that cancel only if they are added in the same order everywhere.
+    let cancel = |at: [usize; 3]| {
+        move |_: usize, i: usize| match at.map(|x| x == i) {
+            [true, ..] => 1e8,
+            [_, true, _] => -1e8,
+            [.., true] => 1.0,
+            _ => 0.0,
+        }
+    };
+    for nq in [1, 8, 17] {
+        let exact = |[dq, dk, dv]: [Vec<f32>; 3], ctx: &str| {
+            assert!(dq.iter().chain(&dk).all(|&x| x == 0.0), "{ctx}: {:?}", &dq[..4]);
+            assert!(dv.iter().all(|&x| x == nq as f32), "{ctx}: {:?}", &dv[..4]);
+        };
+        // Scores and values that span two depth blocks of the GEMM, and values that span two vectors.
+        each_kernel_set([nq, 1, 258], None, [&one, &cancel([0, 256, 257]), &one, &one], exact)?;
+        each_kernel_set([nq, 1, 258], None, [&one, &one, &cancel([0, 256, 257]), &one], exact)?;
+        each_kernel_set([nq, 1, 17], None, [&one, &one, &cancel([0, 1, 16]), &one], exact)?;
+    }
+    // The first row of a causal mask, with an output gradient for that row alone.
+    let noise = |seed: usize| move |n: usize, i: usize| (((n * 977 + i) * 7919 + seed) % 1013) as f32 - 506.0;
+    for d in [17, 300] {
+        let g = |n: usize, i: usize| if n == 0 { noise(3)(n, i) } else { 0.0 };
+        each_kernel_set([40, 40, d], Some(0), [&noise(0), &noise(1), &noise(2), &g], |[dq, dk, dv], ctx| {
+            assert!(dq.iter().chain(&dk).all(|&x| x == 0.0), "{ctx}");
+            assert!(dv.iter().enumerate().all(|(i, &x)| x == g(i / d, i % d)), "{ctx}");
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dominant_key_takes_the_whole_gradient_exactly() -> Result<()> {
+    let noise =
+        |seed: usize| move |n: usize, i: usize| (((n * 977 + i) * 7919 + seed) % 1013) as f32 / 506.5 - 1.0;
+    let (nq, nkv, chosen) = (9, 20, 13);
+    for d in [255, 300, 512, 1024] {
+        // Every query is a noisy copy of one direction, and one key is that direction, much larger.
+        let q = |n: usize, i: usize| noise(5)(0, i) + 0.01 * noise(6)(n, i);
+        let k = |n: usize, i: usize| if n == chosen { 1e4 * noise(5)(0, i) } else { noise(7)(n, i) };
+        let g = noise(8);
+        each_kernel_set([nq, nkv, d], None, [&q, &k, &noise(9), &g], |[dq, dk, dv], ctx| {
+            assert!(dq.iter().chain(&dk).all(|&x| x == 0.0), "{ctx}");
+            for (i, &x) in dv.iter().enumerate() {
+                let want = if i / d == chosen { (0..nq).map(|n| f64::from(g(n, i % d))).sum() } else { 0.0 };
+                assert!((f64::from(x) - want).abs() <= 1e-6 * nq as f64, "{ctx} dv[{i}]: {x} vs {want}");
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn half_precision_gradients_match_the_f64_reference() -> Result<()> {
+    use crate::DType::{F16, F32};
+    let mut rng = Rng::seed(47);
+    for case in [(1, 2, 70, 101, 20, None), (2, 1, 33, 40, 64, Some(7))] {
+        let half = |x: Tensor| x.to_dtype(F16).unwrap();
+        let x = inputs(case, &mut rng).map(|x| half(x).requires_grad_());
+        let (p, g) = (params(0.2, case.5, false), half(output_gradient(case, false, &mut rng)));
+        let y = Tensor::flash_attn_with(&x[0], &x[1], &x[2], p.scale, p.causal, p.past_len, false)?;
+        let grads = y.backward_with(&g)?;
+        let [q, k, v] = x.each_ref().map(|x| x.detach().to_dtype(F32).unwrap());
+        let want = reference([&q, &k, &v], Some(&g.to_dtype(F32)?), p);
+        for ((x, want), name) in x.iter().zip(&want.grads).zip(["dq", "dk", "dv"]) {
+            let got = grads.get(x).unwrap();
+            assert_eq!(got.dtype(), F16);
+            // The saved output is rounded to eleven bits.
+            assert_near(&to_f32(&got.to_dtype(F32)?), want, 2e-3, &format!("{case:?} {name}"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn strided_inputs_and_gradients_match_contiguous_copies() -> Result<()> {
     let mut rng = Rng::seed(44);

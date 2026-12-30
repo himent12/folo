@@ -4,7 +4,7 @@
 use super::*;
 use crate::cpu::test_support::{
     assert_same_slice, assert_tensor_bits_eq, assert_tensor_same, hash_data, sparse_tensor, tensor_bits,
-    to_f32, with_poison_uninit, with_threads,
+    to_f32, while_writing, with_poison_uninit, with_threads,
 };
 use crate::{no_grad, rng::Rng};
 
@@ -288,31 +288,77 @@ fn uninitialised_buffers_never_leak() -> Result<()> {
     Ok(())
 }
 
-/// A write between two tasks must not show up in half of the output.
+/// A write between two tasks, or between two views of one storage, must not show up in part of the output.
 #[test]
 fn concurrent_writers_never_mix_two_versions_of_an_input() -> Result<()> {
-    let dims = [1, 4, 64, 32];
-    let [a, b] = [1, 2].map(|seed| Tensor::from_vec(hash_data(4 * 64 * 32, seed), dims).unwrap());
-    let [q, k] = [3, 1].map(|seed| Tensor::from_vec(hash_data(4 * 64 * 32, seed), dims).unwrap());
-    let run = |k: &Tensor| forward([&q, k, &q], params(0.4, None, true)).map(|(y, _)| tensor_bits(&y));
-    let want = [run(&a)?, run(&b)?];
-    let done = AtomicBool::new(false);
-    std::thread::scope(|s| -> Result<()> {
-        s.spawn(|| {
-            for source in [&b, &a].into_iter().cycle() {
-                if done.load(Ordering::Relaxed) {
-                    break;
-                }
-                k.update_f32(|k| source.with_f32_slice(|x| k.copy_from_slice(x)).unwrap()).unwrap();
-                std::thread::yield_now();
-            }
-        });
-        let result = with_threads(4, || {
-            (0..60).try_for_each(|_| run(&k).map(|got| assert!(want.contains(&got), "torn read")))
-        });
-        done.store(true, Ordering::Relaxed);
-        result
-    })
+    let dims = [1, 2, 256, 96];
+    let [a, b, base, q] =
+        [1, 2, 1, 3].map(|seed| Tensor::from_vec(hash_data(2 * 256 * 96, seed), dims).unwrap());
+    // Operands as views of the storage that is written: one contiguous, all of it, and strided thirds of it.
+    type Views = fn(&Tensor, &Tensor) -> [Tensor; 3];
+    let third = |x: &Tensor, i: usize| x.narrow(3, 32 * i, 32).unwrap();
+    let cases: [(&str, Views); 4] = [
+        ("one contiguous operand", |x, q| [q.clone(), x.clone(), q.clone()]),
+        ("one contiguous view three times", |x, _| [x.clone(), x.clone(), x.clone()]),
+        ("one strided view three times", |x, _| [0; 3].map(|_| x.narrow(3, 0, 32).unwrap())),
+        ("three strided views", |x, _| [0, 1, 2].map(|i| x.narrow(3, 32 * i, 32).unwrap())),
+    ];
+    for (name, views) in cases {
+        let grad = if views(&q, &q)[0].dims()[3] == 96 { q.clone() } else { third(&q, 1) };
+        let p = params(0.4, None, false);
+        let (o, lse) = forward(views(&q, &q).each_ref(), p)?;
+        let lse = lse.unwrap();
+        let run = |x: &Tensor| -> Result<[Vec<u32>; 2]> {
+            let [q, k, v] = views(x, &q);
+            let grads = backward([&q, &k, &v, &o, &grad, &lse], p, [true, false, true])?;
+            let grads = grads.iter().flatten().flat_map(tensor_bits).collect();
+            Ok([tensor_bits(&forward([&q, &k, &v], p)?.0), grads])
+        };
+        let want = [run(&a)?, run(&b)?];
+        while_writing(&base, [&b, &a], || {
+            with_threads(4, || {
+                (0..40).try_for_each(|_| {
+                    let got = run(&base)?;
+                    for (i, pass) in ["forward", "backward"].into_iter().enumerate() {
+                        assert!(want.iter().any(|want| want[i] == got[i]), "{name}: torn {pass} read");
+                    }
+                    Ok(())
+                })
+            })
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn queries_without_features_still_count_their_keys() -> Result<()> {
+    let [q, kv] = [2, 3].map(|n| Tensor::zeros([1, 1, n, 0]));
+    for (causal, visible) in [(None, [3.0, 3.0]), (Some(0), [1.0, 2.0]), (Some(1), [2.0, 3.0])] {
+        let (y, lse) = forward([&q, &kv, &kv], params(1.0, causal, false))?;
+        assert_eq!(y.dims(), [1, 1, 2, 0]);
+        assert_near(&to_f32(&lse.unwrap()), &visible.map(f64::ln), 1e-7, "log sums");
+    }
+    let (_, lse) = forward([&q, &q.narrow(2, 0, 0)?, &q.narrow(2, 0, 0)?], params(1.0, None, false))?;
+    assert_eq!(to_f32(&lse.unwrap()), [f32::NEG_INFINITY; 2]);
+    Ok(())
+}
+
+#[test]
+fn shapes_beyond_the_address_space_are_errors() -> Result<()> {
+    // Views of one element, so that the shapes exist without the memory.
+    let x = |dims: [usize; 4]| Tensor::zeros([1, 1, 1, 1]).expand(dims);
+    let wide = x([1, 1, 1, usize::MAX / 8])?;
+    let many = x([1, 1, usize::MAX / 2 + 1, 1])?;
+    let p = params(1.0, None, false);
+    for [q, kv] in [[&wide, &wide], [&x([1, 1, 1, 1])?, &many]] {
+        assert!(matches!(forward([q, kv, kv], p), Err(Error::InvalidArgument { .. })));
+        let lse = Tensor::zeros([1, 1, 1]);
+        assert!(matches!(
+            backward([q, kv, kv, q, q, &lse], p, [true; 3]),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]

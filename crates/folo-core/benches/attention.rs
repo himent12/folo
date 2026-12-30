@@ -83,9 +83,12 @@ fn scalar_backward(
     ])
 }
 
-/// Largest difference relative to the largest element.
+/// Largest difference relative to the largest element. Inputs are finite, so anything else is a failure.
 fn error(got: &Tensor, want: &Tensor) -> f32 {
     let (got, want) = (rows(got), rows(want));
+    if got.len() != want.len() || got.iter().chain(&want).any(|x| !x.is_finite()) {
+        return f32::INFINITY;
+    }
     let size = want.iter().fold(0f32, |m, x| m.max(x.abs()));
     got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / size
 }
