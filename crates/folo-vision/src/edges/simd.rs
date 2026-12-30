@@ -26,8 +26,11 @@ const PLANAR_U8: u8 = 2;
 const PLANAR_F32: u8 = 3;
 
 /// Raw view of any [`Pixels`] layout. Tap indices count elements of `unit` bytes.
+///
+/// `ptr` stays at the start of the buffer. `origin` can exceed the index of a single tap, so it is
+/// subtracted from byte offsets with wrapping arithmetic, never from the pointer.
 #[derive(Clone, Copy)]
-struct Source {
+pub(super) struct Source {
     ptr: *const u8,
     len: usize,
     unit: usize,
@@ -43,33 +46,67 @@ impl Source {
         Self { ptr: data.as_ptr().cast(), len: size_of_val(data), unit, plane: plane * unit, origin }
     }
 
+    pub(super) fn of(pixels: &Pixels<'_>) -> Self {
+        match *pixels {
+            Pixels::RgbU8 { data, origin } => Self::new(data, 0, origin),
+            Pixels::SparseRgbU8 { data, .. } => Self::new(data, 0, 0),
+            Pixels::Rgb0U32 { data } => Self::new(data, 0, 0),
+            Pixels::PlanarU8 { data, plane } => Self::new(data, plane, 0),
+            Pixels::PlanarF32 { data, plane } => Self::new(data, plane, 0),
+        }
+    }
+
     /// Whether 8 bytes can be read at every sample of a side, in every color plane. Only a side that
     /// reaches the last pixels of the buffer fails this, because reads cover a neighbor of zero weight.
-    fn covers(&self, taps: &[Tap], along: &[Tap]) -> bool {
+    ///
+    /// If it holds, then for every tap `t` (its `index` or `next`), scan `a` (likewise) and color `c`,
+    /// `(t + a - origin) * unit + c * plane` is in `0..=len - 8`.
+    pub(super) fn covers(&self, taps: &[Tap; STEPS + 1], along: &[Tap; ALONG]) -> bool {
         let span = |taps: &[Tap]| {
             taps.iter().fold((usize::MAX, 0), |(lo, hi), t| {
                 (lo.min(t.index).min(t.next), hi.max(t.index).max(t.next))
             })
         };
         let ((lo, hi), (along_lo, along_hi)) = (span(taps), span(along));
-        lo.saturating_add(along_lo) >= self.origin
-            && hi
-                .checked_add(along_hi)
-                .and_then(|last| (last - self.origin).checked_mul(self.unit)?.checked_add(2 * self.plane + 8))
-                .is_some_and(|end| end <= self.len)
+        // Bytes from the start of the buffer to the end of the last read.
+        let end = || {
+            let last = hi.checked_add(along_hi)?.checked_sub(self.origin)?;
+            last.checked_mul(self.unit)?.checked_add(self.plane.checked_mul(2)?)?.checked_add(8)
+        };
+        lo.saturating_add(along_lo) >= self.origin && end().is_some_and(|end| end <= self.len)
+    }
+
+    /// Byte offset of a tap less the origin. It wraps below zero when the other axis holds part of the
+    /// origin, and the sum with that axis' offset is back in bounds.
+    #[inline(always)]
+    fn offset(&self, index: usize) -> usize {
+        index.wrapping_sub(self.origin).wrapping_mul(self.unit)
+    }
+
+    /// Pointer to 8 readable bytes.
+    ///
+    /// # Safety
+    /// `offset <= self.len - 8`.
+    #[inline(always)]
+    unsafe fn at(&self, offset: usize) -> *const u8 {
+        debug_assert!(offset.checked_add(8).is_some_and(|end| end <= self.len), "{offset} of {}", self.len);
+        // SAFETY: `ptr` is the start of a buffer of `len` bytes and the caller keeps `offset` inside it.
+        unsafe { self.ptr.add(offset) }
     }
 }
 
 /// Load eight 8-byte pairs and split them into their first and second 32-bit words.
 ///
 /// # Safety
-/// `ptr + at[i]` must be readable for 8 bytes for every `i`.
+/// `base.wrapping_add(at[i])` must be in `0..=src.len - 8` for every `i`. `base` alone may be outside.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn words8(ptr: *const u8, at: &[usize; 8]) -> [__m256; 2] {
+unsafe fn words8(src: &Source, base: usize, at: &[usize; 8]) -> [__m256; 2] {
+    // Pixels are unaligned. `_mm_loadl_epi64` accepts that, while `_mm_loadh_pd` reads an aligned `f64`.
     let two = |a: usize, b: usize| unsafe {
-        let low = _mm_castsi128_pd(_mm_loadl_epi64(ptr.add(at[a]).cast()));
-        _mm_castpd_ps(_mm_loadh_pd(low, ptr.add(at[b]).cast()))
+        let low = _mm_loadl_epi64(src.at(base.wrapping_add(at[a])).cast());
+        let high = _mm_loadl_epi64(src.at(base.wrapping_add(at[b])).cast());
+        _mm_castsi128_ps(_mm_unpacklo_epi64(low, high))
     };
     let a = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(two(0, 1)), two(4, 5));
     let b = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(two(2, 3)), two(6, 7));
@@ -79,15 +116,16 @@ unsafe fn words8(ptr: *const u8, at: &[usize; 8]) -> [__m256; 2] {
 /// A pixel and its right-hand neighbor at eight byte offsets, as `[pixel][color]` in `0..=255`.
 ///
 /// # Safety
-/// `ptr + c * plane + at[i]` must be readable for 8 bytes for every `i` and color `c`.
+/// `base.wrapping_add(at[i]) + c * src.plane` must be in `0..=src.len - 8` for every `i` and color `c`.
+/// `base` alone may be outside.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn pairs8<const LAYOUT: u8>(ptr: *const u8, plane: usize, at: &[usize; 8]) -> [[__m256; 3]; 2] {
+unsafe fn pairs8<const LAYOUT: u8>(src: &Source, base: usize, at: &[usize; 8]) -> [[__m256; 3]; 2] {
     let byte = |v: __m256i| _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(255)));
     let mut out = [[_mm256_setzero_ps(); 3]; 2];
     match LAYOUT {
         RGB | RGB0 => {
-            let [lo, hi] = unsafe { words8(ptr, at) }.map(|v| _mm256_castps_si256(v));
+            let [lo, hi] = unsafe { words8(src, base, at) }.map(|v| _mm256_castps_si256(v));
             let next = if LAYOUT == RGB {
                 // The second pixel starts at the fourth byte.
                 _mm256_or_si256(_mm256_srli_epi32::<24>(lo), _mm256_slli_epi32::<8>(hi))
@@ -100,8 +138,9 @@ unsafe fn pairs8<const LAYOUT: u8>(ptr: *const u8, plane: usize, at: &[usize; 8]
         }
         PLANAR_U8 => {
             for c in 0..3 {
-                let at = at.map(|v| v + c * plane);
-                let pair = |i: usize| unsafe { ptr.add(at[i]).cast::<i16>().read_unaligned() };
+                let base = base.wrapping_add(c * src.plane);
+                let pair =
+                    |i: usize| unsafe { src.at(base.wrapping_add(at[i])).cast::<i16>().read_unaligned() };
                 let v = _mm_set_epi16(pair(7), pair(6), pair(5), pair(4), pair(3), pair(2), pair(1), pair(0));
                 let v = _mm256_cvtepu16_epi32(v);
                 (out[0][c], out[1][c]) = (byte(v), _mm256_cvtepi32_ps(_mm256_srli_epi32::<8>(v)));
@@ -115,7 +154,7 @@ unsafe fn pairs8<const LAYOUT: u8>(ptr: *const u8, plane: usize, at: &[usize; 8]
                 _mm256_cvtepi32_ps(_mm256_cvttps_epi32(v))
             };
             for c in 0..3 {
-                let [a, b] = unsafe { words8(ptr.add(c * plane), at) };
+                let [a, b] = unsafe { words8(src, base.wrapping_add(c * src.plane), at) };
                 (out[0][c], out[1][c]) = (denorm(a), denorm(b));
             }
         }
@@ -192,7 +231,6 @@ unsafe fn strip<const LAYOUT: u8, const AXIS: usize>(
             })
         })
     });
-    let base = src.ptr.wrapping_sub(src.origin * src.unit);
 
     // The last pixels read. Fine taps mostly stay on the same row or column.
     let mut rows = [(usize::MAX, blank); 2];
@@ -204,10 +242,10 @@ unsafe fn strip<const LAYOUT: u8, const AXIS: usize>(
             // Scans are rows. Both rows of a scan share this tap's pair of columns.
             if column.0 != tap.index {
                 column.0 = tap.index;
-                let ptr = base.wrapping_add(tap.index * src.unit);
+                let base = src.offset(tap.index);
                 for (row, offsets) in column.1.iter_mut().zip(&offsets) {
                     for (half, at) in row.iter_mut().zip(offsets) {
-                        *half = unsafe { pairs8::<LAYOUT>(ptr, src.plane, at) };
+                        *half = unsafe { pairs8::<LAYOUT>(src, base, at) };
                     }
                 }
             }
@@ -228,9 +266,9 @@ unsafe fn strip<const LAYOUT: u8, const AXIS: usize>(
                     continue;
                 }
                 row.0 = at;
-                let ptr = base.wrapping_add(at * src.unit);
+                let base = src.offset(at);
                 for h in 0..HALVES {
-                    let [a, b] = unsafe { pairs8::<LAYOUT>(ptr, src.plane, &offsets[0][h]) };
+                    let [a, b] = unsafe { pairs8::<LAYOUT>(src, base, &offsets[0][h]) };
                     for c in 0..3 {
                         row.1[c][h] = lerp(a[c], b[c], inv_along[h], t_along[h]);
                     }
@@ -347,14 +385,16 @@ fn strip_totals(grids: &[Grid; 4]) -> [[f32; 4]; 2] {
 #[target_feature(enable = "avx2")]
 pub(super) fn strip_stats_avx2(img: &Canvas<'_>, strips: &Strips) -> [StripStats; 4] {
     #[target_feature(enable = "avx2")]
-    fn sides<const LAYOUT: u8>(src: Source, img: &Canvas<'_>, strips: &Strips) -> [StripStats; 4] {
+    fn sides<const LAYOUT: u8>(img: &Canvas<'_>, strips: &Strips) -> [StripStats; 4] {
+        let src = Source::of(&img.pixels);
         let mut grids = [[[0f32; PADDED]; ALONG]; 4];
         let mut stats: [StripStats; 4] = Default::default();
         let mut covered = [false; 4];
         for (side, (grid, out)) in grids.iter_mut().zip(&mut stats).enumerate() {
             let (taps, along, dx) = (&strips.taps[side], &strips.along[side % 2], &strips.dx[side % 2]);
             covered[side] = src.covers(taps, along);
-            // SAFETY: `covers` was checked for this side.
+            // SAFETY: `strip` runs only if `covers` holds for the same source, taps and scans. Each of
+            // its reads is then 8 bytes at an offset in `0..=src.len - 8` from the start of the buffer.
             *out = match (covered[side], side % 2) {
                 (false, _) => strip_stats_scalar(img, strips, side),
                 (true, 0) => unsafe { strip::<LAYOUT, 0>(&src, taps, along, dx, grid) },
@@ -368,11 +408,10 @@ pub(super) fn strip_stats_avx2(img: &Canvas<'_>, strips: &Strips) -> [StripStats
         stats
     }
     match img.pixels {
-        Pixels::RgbU8 { data, origin } => sides::<RGB>(Source::new(data, 0, origin), img, strips),
-        Pixels::SparseRgbU8 { data, .. } => sides::<RGB>(Source::new(data, 0, 0), img, strips),
-        Pixels::Rgb0U32 { data } => sides::<RGB0>(Source::new(data, 0, 0), img, strips),
-        Pixels::PlanarU8 { data, plane } => sides::<PLANAR_U8>(Source::new(data, plane, 0), img, strips),
-        Pixels::PlanarF32 { data, plane } => sides::<PLANAR_F32>(Source::new(data, plane, 0), img, strips),
+        Pixels::RgbU8 { .. } | Pixels::SparseRgbU8 { .. } => sides::<RGB>(img, strips),
+        Pixels::Rgb0U32 { .. } => sides::<RGB0>(img, strips),
+        Pixels::PlanarU8 { .. } => sides::<PLANAR_U8>(img, strips),
+        Pixels::PlanarF32 { .. } => sides::<PLANAR_F32>(img, strips),
     }
 }
 

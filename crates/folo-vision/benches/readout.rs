@@ -3,8 +3,11 @@
 //! so two builds can be compared for parity as well as time.
 //!
 //! `FOLO_BENCH_ROUNDS` sets the samples per row (default 41) and `FOLO_BENCH_ONLY=edges` keeps the rows whose
-//! name contains that text. Set `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` to add `Predictor` rows at batch 1,
-//! 8 and 24 with the Balanced post-processing, and `FOLO_BENCH_GPU=1` to run those on the GPU instead.
+//! printed name contains that text. `RAYON_NUM_THREADS=1` times one core.
+//!
+//! Set `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES` to add `Predictor` rows at batch 1, 8 and 24 with the Balanced
+//! post-processing, and `FOLO_BENCH_GPU=1` to run those on the GPU instead. Every batch size goes through the same
+//! first 24 images of the folder. The rounds are rounded up so that each image is timed equally often.
 
 mod common;
 
@@ -198,7 +201,14 @@ fn fused(rounds: usize) {
 
 /// The complete predictor with SEBF, DFL-Rank and Box-Edges.
 fn predictor(rounds: usize) {
-    if !selected("predict") {
+    // The low threshold of validation fills the 32 refined boxes of every image.
+    const CONFS: [f32; 2] = [0.25, 0.001];
+    const BATCHES: [usize; 3] = [1, 8, 24];
+    let gpu = env_flag("FOLO_BENCH_GPU");
+    let name =
+        |conf: f32, b: usize| format!("predict {}, conf {conf}, batch {b}", if gpu { "GPU" } else { "CPU" });
+    let wanted = |conf: f32| BATCHES.into_iter().filter(move |&b| selected(&name(conf, b)));
+    if CONFS.into_iter().all(|conf| wanted(conf).next().is_none()) {
         return;
     }
     let Some((weights, dir)) = env_weights_images(
@@ -208,9 +218,8 @@ fn predictor(rounds: usize) {
     };
     let images: Vec<Image> = load_images(&dir, 24);
     assert!(!images.is_empty(), "no images in {dir}");
-    let device = if env_flag("FOLO_BENCH_GPU") { folo_gpu::init().expect("GPU") } else { Device::Cpu };
-    // The low threshold of validation fills the 32 refined boxes of every image.
-    for conf in [0.25, 0.001] {
+    let device = if gpu { folo_gpu::init().expect("GPU") } else { Device::Cpu };
+    for conf in CONFS.into_iter().filter(|&conf| wanted(conf).next().is_some()) {
         let cfg = PredictConfig {
             rect: false,
             conf,
@@ -221,26 +230,28 @@ fn predictor(rounds: usize) {
         };
         let mut pred = Predictor::open_on(&weights, cfg, device, Precision::F32).expect("weights");
         pred.set_refine_edges(true).expect("RGB model");
-        for b in [1, 8, 24].into_iter().filter(|&b| b <= images.len()) {
-            // Cycle through the images at batch 1 so the row covers more than one scene.
-            let sets: Vec<&[Image]> = images.chunks_exact(b).take(8).collect();
+        for b in wanted(conf).filter(|&b| b <= images.len()) {
+            let sets: Vec<&[Image]> = images.chunks_exact(b).collect();
             let mut digest = DefaultHasher::new();
             for set in &sets {
                 for p in pred.predict_batch(set).expect("predict") {
                     det_bits(&p.detections).hash(&mut digest);
                 }
             }
+            let calls = rounds.next_multiple_of(sets.len());
             let mut times = [const { Vec::new() }; 3];
-            for i in 0..rounds {
+            for set in sets.iter().cycle().take(calls) {
                 let start = Instant::now();
-                let out = black_box(pred.predict_batch(sets[i % sets.len()]).expect("predict"));
+                let out = black_box(pred.predict_batch(set).expect("predict"));
                 times[0].push(start.elapsed().as_secs_f64() * 1e3 / b as f64);
                 times[1].push(out.iter().map(|p| p.timing.preprocess_ms).sum::<f64>() / b as f64);
                 times[2].push(out.iter().map(|p| p.timing.postprocess_ms).sum::<f64>() / b as f64);
             }
             let [wall, pre, post] = times.map(|mut t| stats_f64(&mut t).median);
             println!(
-                "predict {device:?} conf {conf}, batch {b:<2}   wall {wall:>7.3}   pre {pre:>6.3}   post {post:>6.3} ms/img   bits {:016x}",
+                "{:<34} {:>2} images, {calls:>3} calls   median wall {wall:>7.3}   pre {pre:>6.3}   post {post:>6.3} ms/img   bits {:016x}",
+                name(conf, b),
+                sets.len() * b,
                 digest.finish()
             );
         }
