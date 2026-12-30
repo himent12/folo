@@ -676,6 +676,8 @@ pub(crate) fn flash_attn_fits(name: &str, spec: &Spec) -> bool {
             hd_ok()
                 && outer_ok("OUTER")
                 && req_bools(&["DOUBLE_BUF"])
+                && (!spec.get_bool("DOUBLE_BUF")
+                    || bwd_coop::dq_double_buf_supported(spec.get_u32("HD", 64), spec.get_u32("OUTER", 16)))
                 && opt_bools(&["HAS_KEY_MASK"])
                 && coop_flags()
                 && base_flags()

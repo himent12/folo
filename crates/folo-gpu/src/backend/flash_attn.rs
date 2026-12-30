@@ -39,7 +39,7 @@ use crate::profile;
 /// - Under `!is_grad_enabled()` (or detached inputs), skips `LSE` and autograd nodes for direct
 ///   `ForwardPlans` capture & bit-exact replay.
 /// - Returns `Ok(None)` on CPU, when `key_mask.requires_grad()` under active grad tracking, or when
-///   shapes/storage exceed adapter limits.
+///   shapes/storage exceed adapter limits (a tracked `F16` call must also fit its `F32` backward).
 #[allow(clippy::too_many_arguments)]
 pub fn try_flash_attn_key_mask(
     q: &Tensor,
@@ -142,8 +142,11 @@ pub fn try_flash_attn_key_mask(
             return Ok(None);
         }
     }
-    if storage_bytes_fit(&ctx, work_dt, q_elems).is_none()
-        || storage_bytes_fit(&ctx, work_dt, kv_elems).is_none()
+    // An `F32` upstream gradient runs the backward of an `F16` op in `F32` (below), so a tracked call must
+    // fit its operands and gradients at that size too: decline here rather than fail in `.backward()`.
+    let widest_dt = if track { CoreDType::F32 } else { work_dt };
+    if storage_bytes_fit(&ctx, widest_dt, q_elems).is_none()
+        || storage_bytes_fit(&ctx, widest_dt, kv_elems).is_none()
         || storage_bytes_fit(&ctx, CoreDType::F32, mask_elems).is_none()
         || (track
             && (storage_bytes_fit(&ctx, CoreDType::F32, lse_elems).is_none()
@@ -383,6 +386,7 @@ pub fn try_vit_qkv_flash_attn_key_mask(
     {
         return Ok(None);
     }
+    // `qkv_elems = 3 * out_elems`, so fitting `qkv` in `F16` also covers the `F32` backward operands.
     if storage_bytes_fit(&ctx, work_dt, qkv_elems).is_none()
         || storage_bytes_fit(&ctx, work_dt, out_elems).is_none()
         || storage_bytes_fit(&ctx, CoreDType::F32, mask_elems).is_none()

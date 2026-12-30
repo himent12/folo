@@ -6,7 +6,10 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Error as CoreError, Tensor, with_no_grad};
-use folo_gpu::{set_storage_slots_cap, try_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask};
+use folo_gpu::{
+    set_storage_preflight_cap, set_storage_slots_cap, try_flash_attn_key_mask,
+    try_vit_qkv_flash_attn_key_mask,
+};
 
 use super::{
     PoisonGuard, TEST_LOCK, TcDevs, assert_all_zero, assert_bwd_coop_ops, assert_modified_in_place,
@@ -15,10 +18,19 @@ use super::{
     private_no_f16_dev, to_dev, trace_ops, zeros_on,
 };
 
+mod empty_rows;
+
 struct StorageCapGuard(Option<u32>);
 impl Drop for StorageCapGuard {
     fn drop(&mut self) {
         set_storage_slots_cap(self.0);
+    }
+}
+
+struct PreflightCapGuard(Option<u64>);
+impl Drop for PreflightCapGuard {
+    fn drop(&mut self) {
+        set_storage_preflight_cap(self.0);
     }
 }
 
@@ -717,6 +729,23 @@ fn flash_attn_key_mask_zero_dim_and_poison_guard() {
             assert!(try_vit_qkv_flash_attn_key_mask(&qkv, 2, &m, 0.125).unwrap().is_none());
         });
     }
+
+    // 6. Storage-size preflight: an `F32` upstream gradient runs an `F16` op's backward in `F32`, so when
+    //    only the `F16` operands fit the binding limit a tracked call declines up front (it must never
+    //    return an output whose `backward` fails), while `no_grad` still runs.
+    if cap_dt == DType::F16 {
+        let f16_bytes = (4 * 2 * 32 * 64 * 2) as u64;
+        let g32 = to_dev(&Tensor::randn([4, 2, 32, 64], 0.0, 0.5, &mut rng), dev, DType::F32);
+        let run = || try_flash_attn_key_mask(&q, &k, &v, &m, 0.125, false, 0, false).unwrap();
+        {
+            let _cap = PreflightCapGuard(set_storage_preflight_cap(Some(f16_bytes)));
+            assert!(run().is_none(), "tracked F16 op must preflight its F32 backward");
+            assert!(with_no_grad(run).is_some(), "no_grad needs only the F16 operands to fit");
+        }
+        let _cap = PreflightCapGuard(set_storage_preflight_cap(Some(2 * f16_bytes)));
+        let g = run().expect("F32 backward operands fit").backward_with(&g32).unwrap();
+        assert!([&q, &k, &v].iter().all(|t| g.get(t).unwrap().dtype() == DType::F16));
+    }
 }
 
 #[test]
@@ -806,7 +835,7 @@ fn vit_qkv_flash_attn_key_mask_parity_dispatches_plans_inplace_and_edges() {
 }
 
 #[test]
-fn flash_attn_key_mask_review_regressions_mixed_f32_grad_causal_empty_and_edges() {
+fn flash_attn_key_mask_mixed_f32_grad_and_mask_edges() {
     let _lk = TEST_LOCK.read().unwrap();
     let Some(tc) = TcDevs::new() else { return };
     let mut rng = Rng::seed(4606);
@@ -866,49 +895,7 @@ fn flash_attn_key_mask_review_regressions_mixed_f32_grad_causal_empty_and_edges(
         }
     }
 
-    // 2. Combined `causal = true` + `key_mask` empty-row NaN guard with `V[future] = Inf`:
-    //    `past_len = 0`, `mask = [-1e9, 0.0, ...]`, `V[1] = Inf` -> query 0 has zero valid non-future
-    //    keys (`l == 0.0`) so `O[0]` and `dQ[0]` must be exact `0.0` (never `NaN` from `0.0 * Inf`).
-    for &(n, hd) in &[(2usize, 16usize), (16, 64)] {
-        let scale = (hd as f32).powf(-0.5);
-        let q_c = Tensor::randn([1, 2, n, hd], 0.0, 0.5, &mut rng);
-        let k_c = Tensor::randn([1, 2, n, hd], 0.0, 0.5, &mut rng);
-        let mut v_v = Tensor::randn([1, 2, n, hd], 0.0, 0.5, &mut rng).to_vec::<f32>().unwrap();
-        for hi in 0..2 {
-            let base = (hi * n + 1) * hd;
-            v_v[base..base + hd].fill(f32::INFINITY);
-        }
-        let v_c = Tensor::from_vec(v_v, [1, 2, n, hd]).unwrap();
-        let mut mask_v = vec![0.0f32; n];
-        mask_v[0] = -1e9;
-        let go_c = Tensor::randn([1, 2, n, hd], 0.0, 0.5, &mut rng);
-
-        for (mname, dev, dt, _, _) in tc.parity_targets(1e-4, 2e-2) {
-            let (qg, kg, vg, gog) =
-                (leaf(&q_c, dev, dt), leaf(&k_c, dev, dt), leaf(&v_c, dev, dt), to_dev(&go_c, dev, dt));
-            let mg = gpu_vec(mask_v.clone(), [1, n], dev, DType::F32);
-            let og = try_flash_attn_key_mask(&qg, &kg, &vg, &mg, scale, true, 0, false).unwrap().unwrap();
-            let o_v = f32s(&og);
-            for hi in 0..2 {
-                let row0 = &o_v[hi * n * hd..hi * n * hd + hd];
-                assert!(
-                    row0.iter().all(|&x| x == 0.0),
-                    "causal+mask empty row O ({mname} n={n} hd={hd} h={hi}): {row0:?}"
-                );
-            }
-            let gg = bwd_weighted(&og, &gog);
-            let dq_v = f32s(gg.get(&qg).unwrap());
-            for hi in 0..2 {
-                let row0 = &dq_v[hi * n * hd..hi * n * hd + hd];
-                assert!(
-                    row0.iter().all(|&x| x == 0.0),
-                    "causal+mask empty row dQ ({mname} n={n} hd={hd} h={hi}): {row0:?}"
-                );
-            }
-        }
-    }
-
-    // 3. Non-contiguous/offset `key_mask` + small negative/positive/`-0.0` mask boundary values.
+    // 2. Non-contiguous/offset `key_mask` + small negative/positive/`-0.0` mask boundary values.
     {
         let (num_win, n, h, hd) = (2usize, 8usize, 2usize, 32usize);
         let scale = (hd as f32).powf(-0.5);

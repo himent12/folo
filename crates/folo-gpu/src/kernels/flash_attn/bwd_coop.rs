@@ -23,6 +23,9 @@
 //!   intra-tile normal dynamic range and all-small subgroup support down to `1e-35`) for both `P^T` (in `dV`
 //!   and `Ps` reload) and `dS`/`dS^T` (in `dQ`/`dK`), with per-element non-finite isolation (`NaN`/`Inf`
 //!   never pollutes the scale or neighboring rows).
+//! - With `HAS_KEY_MASK`, a zero weight is not enough to drop a row, because the MMAs still compute
+//!   `0 * Inf = NaN`: masked `K`/`V` rows and the `Q`/`dO` rows of queries with no visible key are staged as
+//!   zeros, and the `dK`/`dV` rows of masked keys and `dQ` rows of such queries are stored as exact zeros.
 
 use std::fmt::Write as _;
 
@@ -79,14 +82,16 @@ fn pick_outer(
     pick_coop_outer(ctx, cfg, n_outer, |b| bwd_shared_bytes(b, hd, with_ld, false, has_key_mask))
 }
 
+/// Whether `bwd_dq` can prefetch a tile into registers: `hd <= 64`, with the lanes covering whole rows.
+pub(super) fn dq_double_buf_supported(hd: u32, outer: u32) -> bool {
+    let (d4, threads) = (hd / 4, 32 * (outer / 16));
+    hd <= 64 && threads.is_multiple_of(d4) && (INNER * d4).is_multiple_of(threads)
+}
+
 fn pick_dq_double_buf(ctx: &GpuContext, cfg: FlashAttnConfig, outer: u32, has_key_mask: bool) -> bool {
     let hd = cfg.head_dim as u32;
-    let d4 = hd / 4;
-    let threads = 32 * (outer / 16);
-    hd <= 64
-        && cfg.n_kv > INNER as usize
-        && threads.is_multiple_of(d4)
-        && (INNER * d4).is_multiple_of(threads)
+    cfg.n_kv > INNER as usize
+        && dq_double_buf_supported(hd, outer)
         && bwd_shared_bytes(outer, hd, false, true, has_key_mask) <= ctx.caps().max_workgroup_storage
 }
 
@@ -243,6 +248,8 @@ fn emit_scale_to_ps(s: &mut String, out_scale: &str, val_expr: impl Fn(u32) -> S
 }
 
 /// Emit coalesced `vec4<f16>` epilogue storing `acc_0..acc_{k_tiles-1}` (with optional `* scale_expr`) via `Ss`.
+///
+/// `row_valid` maps an output row to its WGSL validity test; rows that fail it are stored as exact zeros.
 #[allow(clippy::too_many_arguments)]
 fn emit_epilogue_vec4(
     s: &mut String,
@@ -253,25 +260,25 @@ fn emit_epilogue_vec4(
     limit: &str,
     k_tiles: u32,
     scale_expr: Option<&str>,
-    mask_key_rows: bool,
+    row_valid: Option<fn(&str) -> String>,
 ) {
     let d4 = k_tiles * 4;
     let mul_s = scale_expr.map(|e| format!(" * {e}")).unwrap_or_default();
-    let km_setup = if mask_key_rows {
+    let ok_setup = row_valid.map_or(String::new(), |valid| {
         format!(
-            "    let row0_ok = row0 < {limit} && key_valid(KEY_MASK[mask_base + row0]);\n\
-             \x20   let row1_ok = row1 < {limit} && key_valid(KEY_MASK[mask_base + row1]);\n"
+            "    let row0_ok = row0 < {limit} && {};\n\
+             \x20   let row1_ok = row1 < {limit} && {};\n",
+            valid("row0"),
+            valid("row1")
         )
-    } else {
-        String::new()
-    };
+    });
     let _ = writeln!(
         s,
         "  {{\n\
          \x20   let er = lane >> 2u; let ec4 = lane & 3u; let ec = ec4 * 4u;\n\
          \x20   let row0 = {outer0} + sg * 16u + er; let row1 = row0 + 8u;\n\
          \x20   let e0 = s_base + er * {STRIDE_S}u + ec; let e1 = e0 + {}u;\n\
-         {km_setup}",
+         {ok_setup}",
         8 * STRIDE_S
     );
     let mut dt = 0u32;
@@ -286,10 +293,10 @@ fn emit_epilogue_vec4(
         for (row, row_ok, e) in [("row0", "row0_ok", "e0"), ("row1", "row1_ok", "e1")] {
             let _ =
                 writeln!(s, "    if ({row} < {limit}) {{\n      let o = {base_v4} + {row} * {d4}u + ec4;");
-            if mask_key_rows {
+            if row_valid.is_some() {
                 let _ = writeln!(s, "      if ({row_ok}) {{");
             }
-            let ind = if mask_key_rows { "        " } else { "      " };
+            let ind = if row_valid.is_some() { "        " } else { "      " };
             for p in 0..=u32::from(pair) {
                 let s0 = p * 16;
                 let _ = writeln!(
@@ -301,7 +308,7 @@ fn emit_epilogue_vec4(
                     s0 + 3
                 );
             }
-            if mask_key_rows {
+            if row_valid.is_some() {
                 let _ = writeln!(s, "      }} else {{");
                 for p in 0..=u32::from(pair) {
                     let _ = writeln!(s, "        {out_buf}[o + {}u] = vec4<f16>(f16(0.0));", (dt + p) * 4);
@@ -316,6 +323,16 @@ fn emit_epilogue_vec4(
         dt += if pair { 2 } else { 1 };
     }
     let _ = writeln!(s, "  }}");
+}
+
+/// WGSL test that query `row` sees at least one key (key-masked kernels, which bind `LD`).
+fn q_row_valid(row: &str) -> String {
+    format!("lse_valid(LD[bh * n_q + {row}].x)")
+}
+
+/// WGSL test that key `row` is not masked out (key-masked kernels, which bind `KEY_MASK`).
+fn k_row_valid(row: &str) -> String {
+    format!("key_valid(KEY_MASK[mask_base + {row}])")
 }
 
 fn emit_ds_scale_accum(
@@ -345,10 +362,7 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
     let threads = 32 * n_sg;
     let (causal, out_bnhd, has_key_mask) =
         (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"), spec.get_bool("HAS_KEY_MASK"));
-    let double_buf = spec.get_bool("DOUBLE_BUF")
-        && hd <= 64
-        && threads.is_multiple_of(d4)
-        && (INNER * d4).is_multiple_of(threads);
+    let double_buf = spec.get_bool("DOUBLE_BUF") && dq_double_buf_supported(hd, br);
 
     let (half_buf, ss_len, ps_len) = (INNER * stride_d, n_sg * SS_ELEMS_PER_SG, n_sg * PS_ELEMS_PER_SG);
     let slot_stride = 2 * half_buf;
@@ -559,7 +573,8 @@ fn gen_bwd_dq_coop(spec: &Spec) -> String {
         let _ = writeln!(s, "    workgroupBarrier();\n  }}");
     }
 
-    emit_epilogue_vec4(&mut s, "dq", "DQ", "q_base4", "q0", "n_q", k_tiles, Some("scale"), false);
+    let q_valid = has_key_mask.then_some(q_row_valid as fn(&str) -> String);
+    emit_epilogue_vec4(&mut s, "dq", "DQ", "q_base4", "q0", "n_q", k_tiles, Some("scale"), q_valid);
     let _ = writeln!(s, "}}");
     s
 }
@@ -650,13 +665,14 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
 
     let _ = writeln!(s, "  for (var q0 = q0_start; q0 < n_q; q0 += {INNER}u) {{");
     emit_load_vec4(&mut s, "    ", INNER, hd, threads, stride_d, Some(half_buf), "q0", "n_q", |gq, c4| {
-        if out_bnhd {
+        let load = if out_bnhd {
             format!(
                 "va = Q[q_base4 + {gq} * {d4}u + {c4}]; vb = DO[((bi * n_q + {gq}) * heads + hi) * {d4}u + {c4}];"
             )
         } else {
             format!("let o = q_base4 + {gq} * {d4}u + {c4}; va = Q[o]; vb = DO[o];")
-        }
+        };
+        if has_key_mask { format!("if ({}) {{ {load} }}", q_row_valid(gq)) } else { load }
     });
     s.push_str(&emit_load_ls_ds(INNER, has_key_mask));
     let _ = writeln!(
@@ -728,24 +744,15 @@ fn gen_bwd_dkv_coop(spec: &Spec) -> String {
     }
     let _ = writeln!(s, "    workgroupBarrier();\n  }}");
 
+    let k_valid = has_key_mask.then_some(k_row_valid as fn(&str) -> String);
     if need_dk {
-        emit_epilogue_vec4(
-            &mut s,
-            "dk",
-            "DK",
-            "kv_base4",
-            "k0",
-            "n_kv",
-            k_tiles,
-            Some("scale"),
-            has_key_mask,
-        );
+        emit_epilogue_vec4(&mut s, "dk", "DK", "kv_base4", "k0", "n_kv", k_tiles, Some("scale"), k_valid);
         if need_dv {
             let _ = writeln!(s, "  subgroupBarrier();");
         }
     }
     if need_dv {
-        emit_epilogue_vec4(&mut s, "dv", "DV", "kv_base4", "k0", "n_kv", k_tiles, None, has_key_mask);
+        emit_epilogue_vec4(&mut s, "dv", "DV", "kv_base4", "k0", "n_kv", k_tiles, None, k_valid);
     }
     let _ = writeln!(s, "}}");
     s
