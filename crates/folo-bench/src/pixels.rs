@@ -116,6 +116,23 @@ impl Srgb {
         let s = l.clamp(0.0, 1.0).sqrt();
         self.enc[(s * (ENC_N - 1) as f32 + 0.5) as usize]
     }
+
+    /// `row[i] = enc(lin(src[i]))`, calling `lin` in order. Working in blocks keeps the square roots apart from the
+    /// table lookups around them, so that they vectorize.
+    #[inline]
+    pub(crate) fn enc_row(&self, src: &[u8], row: &mut [u8], mut lin: impl FnMut(u8) -> f32) {
+        const N: usize = 64;
+        let mut block = [0.0f32; N];
+        for (out, src) in row.chunks_mut(N).zip(src.chunks(N)) {
+            for (l, &v) in block.iter_mut().zip(src) {
+                *l = lin(v);
+            }
+            let at: [i32; N] = block.map(|l| (l.clamp(0.0, 1.0).sqrt() * (ENC_N - 1) as f32 + 0.5) as i32);
+            for (o, &i) in out.iter_mut().zip(&at) {
+                *o = self.enc[i as usize];
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

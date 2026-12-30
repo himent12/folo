@@ -97,8 +97,8 @@ it depends on the machine, and an external model's cannot be measured here.
 All of this is computed in `crates/folo-bench` (`src/score.rs` computes headline AP with chunked parallel
 `folo_vision::Evaluator`, `map75` and size buckets with chunked parallel `CocoEval`, and calibration, localization,
 self-labeling and per-image outcomes with class-indexed per-image matching; `src/score/bootstrap.rs` precomputes
-per-image greedy matching once in parallel so the 200-resample bootstrap reproduces `Evaluator`'s `mAP@0.5:0.95`
-bit-identically); every number is tested against a hand-worked case.
+per-image greedy matching once in parallel and evaluates the 200 resamples eight at a time, reproducing `Evaluator`'s
+`mAP@0.5:0.95` of each bit-identically); every number is tested against a hand-worked case.
 
 **Matching.** Wherever "right" is used below: on the unchanged images, per image and class, detections in
 descending confidence are matched one by one to the still unmatched true box of that class with the highest IoU,

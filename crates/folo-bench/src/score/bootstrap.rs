@@ -6,10 +6,13 @@
 //! confidence sweeps.
 //!
 //! For every class with no score ties between detections of differing `tp` bitmasks (the standard case for scored
-//! detectors), detections are also pre-sorted once globally by descending score: each resample merely accumulates
-//! per-image multiplicities `mult[img]` and scans the pre-sorted slice with zero per-resample sorting. Classes with
-//! differing-`tp` score ties group records by score rank in exact draw order so stable tie-breaking matches
+//! detectors), detections are also pre-sorted once globally by descending score: a resample is then only the number of
+//! times it drew each image, and [`LANES`] resamples accumulate their weights together in one pass over the slice.
+//! Classes with differing-`tp` score ties group records by score rank in exact draw order so stable tie-breaking matches
 //! [`folo_vision::Evaluator`] bit for bit, without sorting the scores again on every resample.
+//!
+//! Weights are 32-bit: a resample holds at most `maxDets` detections of a class per drawn image, so they are exact up to
+//! 21 million images (`folo-server` stops at 5,000).
 
 use folo_core::rng::Rng;
 use folo_vision::metrics::{NUM_IOU_THRESHOLDS, NUM_RECALL_POINTS, iou_thresholds, recall_points};
@@ -32,25 +35,39 @@ struct PreDet {
     img: u32,
 }
 
-/// Bitmask covering the `NUM_IOU_THRESHOLDS` (10) TP bits packed into a compact `TieFreeDets::Compact` word.
-const TP_MASK: u32 = (1u32 << NUM_IOU_THRESHOLDS) - 1;
-/// Maximum image count representable in the upper `32 - NUM_IOU_THRESHOLDS` bits of a compact `u32`.
-const COMPACT_MAX_IMAGES: usize = 1usize << (32 - NUM_IOU_THRESHOLDS);
+/// Resamples evaluated together.
+const LANES: usize = 8;
+/// One weight per resample of a batch.
+type Lanes = [u32; LANES];
 
-/// Compact pre-sorted detection for tie-free classes when `images.len() > COMPACT_MAX_IMAGES`.
-#[derive(Clone, Copy)]
-struct TieFreeDet {
+/// Pre-sorted tie-free detections: the hits, and between them only the images of the misses, which count towards the
+/// weight above a hit and nothing else. Misses after the last hit are left out.
+#[derive(Default)]
+struct TieFreeDets {
+    hits: Vec<Hit>,
+    misses: Vec<u32>,
+}
+
+/// A detection that is right at one or more IoU thresholds.
+struct Hit {
     img: u32,
+    /// How many of the misses rank above it.
+    misses: u32,
     tp: u16,
 }
 
-/// Pre-sorted tie-free detections (`score` is no longer needed once sorted, and trailing `tp == 0` entries are
-/// trimmed because they can never affect any TP's cumulative weight).
-enum TieFreeDets {
-    /// `(img << NUM_IOU_THRESHOLDS) | tp` packed into 4 bytes per detection.
-    Compact(Vec<u32>),
-    /// Fallback when `images.len() > COMPACT_MAX_IMAGES`.
-    Wide(Vec<TieFreeDet>),
+impl TieFreeDets {
+    fn new(sorted: &[PreDet]) -> Self {
+        let mut out = Self::default();
+        for d in sorted {
+            if d.tp == 0 {
+                out.misses.push(d.img);
+            } else {
+                out.hits.push(Hit { img: d.img, misses: out.misses.len() as u32, tp: d.tp });
+            }
+        }
+        out
+    }
 }
 
 /// Per-class detection layout for bootstrap resampling.
@@ -92,16 +109,9 @@ fn single_score(sorted: &[PreDet], n: usize) -> ClassDets {
     ClassDets::SingleScore { images, hits }
 }
 
-/// A score's position in the descending list of distinct scores is fixed across all resamples.
-struct TiedDets {
-    img_offsets: Vec<u32>,
-    img_dets: Vec<(u32, u16)>, // (score rank, TP bits)
-    ranks: usize,
-}
-
 /// Turn bucket lengths into their starting offsets and return the total number of entries.
-fn bucket_starts<T: Copy + Default + std::ops::AddAssign>(counts: &mut [T]) -> T {
-    let mut total = T::default();
+fn bucket_starts(counts: &mut [u32]) -> u32 {
+    let mut total = 0;
     for count in counts {
         let len = *count;
         *count = total;
@@ -110,51 +120,74 @@ fn bucket_starts<T: Copy + Default + std::ops::AddAssign>(counts: &mut [T]) -> T
     total
 }
 
+/// A score's position in the descending list of distinct scores is fixed across all resamples.
+struct TiedDets {
+    img_offsets: Vec<u32>,
+    /// `(score rank, TP bits)` per image, only of the ranks that hold a hit.
+    img_dets: Vec<(u32, u16)>,
+    dets: Ranks,
+    hits: Ranks,
+}
+
+/// The images of some detections in rank order, and where each rank ends.
+#[derive(Default)]
+struct Ranks {
+    images: Vec<u32>,
+    ends: Vec<u32>,
+}
+
+impl Ranks {
+    /// The weight above each rank in every resample; returns the weight of all ranks.
+    fn starts(&self, mult: &[Lanes], out: &mut Vec<Lanes>) -> Lanes {
+        let (mut total, mut from) = ([0; LANES], 0);
+        out.clear();
+        for &end in &self.ends {
+            out.push(total);
+            for &img in &self.images[from..end as usize] {
+                add(&mut total, &mult[img as usize]);
+            }
+            from = end as usize;
+        }
+        total
+    }
+}
+
 impl TiedDets {
     fn new(sorted: &[PreDet], images: usize) -> Self {
+        let groups = || {
+            let ranks = sorted.chunk_by(|a, b| a.score.to_bits() == b.score.to_bits());
+            ranks.map(|group| (group, group.iter().any(|d| d.tp != 0)))
+        };
         // Store each image's start in slot img + 1. Filling that image advances the slot to its end,
         // leaving the usual [offsets[img], offsets[img + 1]) layout, including for empty images.
         let mut img_offsets = vec![0u32; images + 1];
-        for d in sorted {
+        for d in groups().filter(|&(_, has_hit)| has_hit).flat_map(|(group, _)| group) {
             img_offsets[d.img as usize + 1] += 1;
         }
-        bucket_starts(&mut img_offsets[1..]);
-        let mut img_dets = vec![(0, 0); sorted.len()];
-        let mut ranks = 0;
-        for group in sorted.chunk_by(|a, b| a.score.to_bits() == b.score.to_bits()) {
+        let kept = bucket_starts(&mut img_offsets[1..]);
+        let mut img_dets = vec![(0, 0); kept as usize];
+        let (mut dets, mut hits) = (Ranks::default(), Ranks::default());
+        for (rank, (group, has_hit)) in groups().enumerate() {
             for d in group {
-                let next = &mut img_offsets[d.img as usize + 1];
-                img_dets[*next as usize] = (ranks as u32, d.tp);
-                *next += 1;
+                dets.images.push(d.img);
+                if d.tp != 0 {
+                    hits.images.push(d.img);
+                }
+                if has_hit {
+                    let next = &mut img_offsets[d.img as usize + 1];
+                    img_dets[*next as usize] = (rank as u32, d.tp);
+                    *next += 1;
+                }
             }
-            ranks += 1;
+            dets.ends.push(dets.images.len() as u32);
+            hits.ends.push(hits.images.len() as u32);
         }
-        Self { img_offsets, img_dets, ranks }
+        Self { img_offsets, img_dets, dets, hits }
     }
 
     fn image(&self, img: u32) -> &[(u32, u16)] {
         let i = img as usize;
         &self.img_dets[self.img_offsets[i] as usize..self.img_offsets[i + 1] as usize]
-    }
-
-    /// Stable counting sort. Each score gets a contiguous range. Visiting draws in order preserves
-    /// both repeated images and the original order of equal scores inside an image.
-    fn resample(&self, draws: &[u32], next: &mut Vec<usize>, out: &mut Vec<u16>) {
-        next.clear();
-        next.resize(self.ranks, 0);
-        for &img in draws {
-            for &(rank, _) in self.image(img) {
-                next[rank as usize] += 1;
-            }
-        }
-        out.resize(bucket_starts(next), 0);
-        for &img in draws {
-            for &(rank, tp) in self.image(img) {
-                let pos = &mut next[rank as usize];
-                out[*pos] = tp;
-                *pos += 1;
-            }
-        }
     }
 }
 
@@ -277,89 +310,214 @@ fn precompute_image(p: &Prepared, thresholds: &[f64; NUM_IOU_THRESHOLDS], sc: &m
     ImagePre { gts, dets }
 }
 
-/// Reusable per-thread scratch for evaluating one bootstrap resample.
-struct ResampleScratch {
-    draws: Vec<u32>,
-    mult: Vec<u32>,
-    /// Sparse true-positive entries `(tp_bits, weight, cum_weight)` in descending score order.
-    /// Detections with `tp_bits == 0` never raise recall or the precision envelope and only contribute to
-    /// `cum_weight`.
-    active: Vec<(u16, u64, u64)>,
-    next: Vec<usize>,
-    tied: Vec<u16>,
-    rc: Vec<f64>,
-    pr: Vec<f64>,
+/// A hit of one resample, in descending score order.
+#[derive(Clone, Copy, Default)]
+struct Drawn {
+    tp: u16,
+    /// How often the resample drew it.
+    weight: u32,
+    /// The weight of every detection down to it, itself included.
+    seen: u32,
 }
 
-impl ResampleScratch {
-    fn new(n_images: usize) -> Self {
-        ResampleScratch {
-            draws: Vec::with_capacity(n_images),
-            mult: vec![0u32; n_images],
-            active: Vec::new(),
-            next: Vec::new(),
-            tied: Vec::new(),
-            rc: Vec::new(),
-            pr: Vec::new(),
-        }
+/// Reusable per-worker scratch for [`class_aps`].
+#[derive(Default)]
+struct ResampleScratch {
+    /// Per hit of a tie-free class, its weight and the weight down to it in every resample.
+    rows: Vec<(Lanes, Lanes)>,
+    drawn: Vec<Drawn>,
+    /// The next free position of every rank, among all detections and among the hits.
+    next: Vec<Lanes>,
+    next_hit: Vec<Lanes>,
+    reach: Vec<u8>,
+}
+
+#[inline]
+fn add(a: &mut Lanes, b: &Lanes) {
+    for (a, b) in a.iter_mut().zip(b) {
+        *a += b;
     }
 }
 
-/// Computes `AP@0.5:0.95` over sparse true-positive entries `(tp_bits, weight, cum_weight)` already in descending
-/// score order, where `any_tp` is the bitwise OR of all `tp_bits`.
+/// `weight` at every IoU threshold `tp` is right at, 0 at the others.
+#[inline]
+fn weights(tp: u16, weight: u32) -> [i32; NUM_IOU_THRESHOLDS] {
+    const BIT: [u32; NUM_IOU_THRESHOLDS] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+    std::array::from_fn(|t| if tp as u32 & BIT[t] != 0 { weight as i32 } else { 0 })
+}
+
+/// The larger of two precisions (never NaN), in the form that compiles to one vector instruction.
+#[inline]
+fn larger(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// `AP@0.5:0.95` of one resample's hits, every IoU threshold at once.
 ///
-/// Skipping false positives (`(tp_bits >> t) & 1 == 0`) is bit-identical to evaluating the full PR curve:
-/// at any FP, `tp` and `rc` are unchanged and `pr = tp / (tp + fp + eps)` can only decrease, so an FP neither
-/// raises the monotone precision envelope nor satisfies `rc[j] >= r` before the preceding TP (and leading FPs have
-/// `pr = 0 <= pr[first_tp]`, so `env[0] == env[first_tp]`).
-fn ap_sparse(
-    active: &[(u16, u64, u64)],
-    any_tp: u16,
-    n_gt: u64,
-    recall_pts: &[f64; NUM_RECALL_POINTS],
-    rc: &mut Vec<f64>,
-    pr: &mut Vec<f64>,
-) -> f64 {
-    if any_tp == 0 || active.is_empty() {
+/// Skipping false positives is bit-identical to evaluating the full PR curve: at any FP, `tp` and recall are unchanged
+/// and `pr = tp / (tp + fp + eps)` can only decrease, so an FP neither raises the monotone precision envelope nor reaches
+/// a recall point before the preceding TP (and leading FPs have `pr = 0`). For the same reason a hit can stay in the
+/// scan of a threshold it misses.
+///
+/// The scan runs from the last hit to the first, so the envelope is a running maximum. Each hit writes it to the last
+/// recall point it reaches, without asking whether the hit is the first to do so: an earlier hit that reaches the same
+/// point overwrites it. A hit that reaches several points at once leaves the lower ones at 0, and they take the value
+/// of the next higher point afterwards.
+fn ap_sparse(hits: &[Drawn], n_gt: u64, recall_pts: &[f64; NUM_RECALL_POINTS], reach: &mut Vec<u8>) -> f64 {
+    const T: usize = NUM_IOU_THRESHOLDS;
+    /// Hits per block, small enough for the first-level cache. Separate loops over a block vectorize.
+    const BLOCK: usize = 32;
+
+    let mut tp = [0i32; T];
+    for h in hits {
+        let w = weights(h.tp, h.weight);
+        for t in 0..T {
+            tp[t] += w[t];
+        }
+    }
+    let most = tp.iter().fold(0, |a, &b| a.max(b));
+    if most == 0 {
         return 0.0;
     }
-    let n_gt_f = n_gt as f64;
-    let mut ap_sum = 0.0f64;
-    for t in 0..NUM_IOU_THRESHOLDS {
-        if (any_tp >> t) & 1 == 0 {
-            continue;
+    // The last recall point each count of true positives reaches.
+    reach.clear();
+    let mut k = 0;
+    for tp in 0..=most {
+        let recall = tp as f64 / n_gt as f64;
+        while k + 1 < NUM_RECALL_POINTS && recall_pts[k + 1] <= recall {
+            k += 1;
         }
-        rc.clear();
-        pr.clear();
-        let mut tp = 0u64;
-        for &(bits, w, cum_w) in active {
-            if (bits >> t) & 1 != 0 {
-                tp += w;
-                let (tp_f, fp_f) = (tp as f64, (cum_w - tp) as f64);
-                rc.push(tp_f / n_gt_f);
-                pr.push(tp_f / (tp_f + fp_f + f64::EPSILON));
-            }
-        }
-        let m = rc.len();
-        if m == 0 {
-            continue;
-        }
-        for i in (1..m).rev() {
-            pr[i - 1] = pr[i - 1].max(pr[i]);
-        }
-        let (mut q_sum, mut j) = (0.0f64, 0);
-        for &r in recall_pts {
-            while j < m && rc[j] < r {
-                j += 1;
-            }
-            if j == m {
-                break;
-            }
-            q_sum += pr[j];
-        }
-        ap_sum += q_sum / NUM_RECALL_POINTS as f64;
+        reach.push(k as u8);
     }
-    ap_sum / NUM_IOU_THRESHOLDS as f64
+
+    // Row i holds hit i of the block, and the row after its last hit what the block below ended with.
+    let mut tps = [[0i32; T]; BLOCK + 1];
+    let mut env = [[0.0f64; T]; BLOCK + 1];
+    let mut at_recall = [[0.0f64; T]; NUM_RECALL_POINTS];
+    let mut below = (tp, [0.0f64; T]);
+    for block in hits.rchunks(BLOCK) {
+        let n = block.len();
+        (tps[n], env[n]) = below;
+        // tps[i + 1] counts the true positives down to hit i.
+        for (i, h) in block.iter().enumerate().rev() {
+            let w = weights(h.tp, h.weight);
+            let after = tps[i + 1];
+            for t in 0..T {
+                tps[i][t] = after[t] - w[t];
+            }
+        }
+        for (i, h) in block.iter().enumerate().rev() {
+            let seen = h.seen as f64 + f64::EPSILON;
+            let after = env[i + 1];
+            for t in 0..T {
+                env[i][t] = larger(tps[i + 1][t] as f64 / seen, after[t]);
+            }
+        }
+        for i in (0..n).rev() {
+            for t in 0..T {
+                at_recall[reach[tps[i + 1][t] as usize] as usize][t] = env[i][t];
+            }
+        }
+        below = (tps[0], env[0]);
+    }
+
+    for k in (0..NUM_RECALL_POINTS - 1).rev() {
+        let above = at_recall[k + 1];
+        for t in 0..T {
+            at_recall[k][t] = larger(at_recall[k][t], above[t]);
+        }
+    }
+    let mut sums = [0.0f64; T];
+    for row in &at_recall {
+        for t in 0..T {
+            sums[t] += row[t];
+        }
+    }
+    sums.iter().fold(0.0, |ap, sum| ap + sum / NUM_RECALL_POINTS as f64) / T as f64
+}
+
+/// The class's AP in every resample of a batch: `mult` is how often each drew an image, `draws` its images in draw
+/// order (empty when no class needs them). `None` for a resample without true boxes of the class.
+fn class_aps(
+    cls: &ClassData,
+    mult: &[Lanes],
+    draws: &[Vec<u32>],
+    recall_pts: &[f64; NUM_RECALL_POINTS],
+    s: &mut ResampleScratch,
+) -> [Option<f64>; LANES] {
+    let mut n_gt = [0u64; LANES];
+    for &(img, count) in &cls.gt_entries {
+        for (n, &m) in n_gt.iter_mut().zip(&mult[img as usize]) {
+            *n += count * m as u64;
+        }
+    }
+    let mut tied_hits = [0; LANES];
+    match &cls.dets {
+        ClassDets::TieFree(d) => {
+            let (mut seen, mut from) = ([0; LANES], 0);
+            s.rows.clear();
+            for h in &d.hits {
+                for &img in &d.misses[from..h.misses as usize] {
+                    add(&mut seen, &mult[img as usize]);
+                }
+                from = h.misses as usize;
+                let weight = mult[h.img as usize];
+                add(&mut seen, &weight);
+                s.rows.push((weight, seen));
+            }
+        }
+        ClassDets::WithTies(d) => {
+            d.dets.starts(mult, &mut s.next);
+            tied_hits = d.hits.starts(mult, &mut s.next_hit);
+        }
+        ClassDets::SingleScore { .. } => {}
+    }
+    std::array::from_fn(|l| {
+        if n_gt[l] == 0 {
+            return None;
+        }
+        s.drawn.clear();
+        match &cls.dets {
+            ClassDets::TieFree(d) => {
+                // Keep the hits this resample drew. Whether it did is a coin toss, so no branch on it.
+                s.drawn.resize(d.hits.len(), Drawn::default());
+                let mut len = 0;
+                for (h, (weight, seen)) in d.hits.iter().zip(&s.rows) {
+                    s.drawn[len] = Drawn { tp: h.tp, weight: weight[l], seen: seen[l] };
+                    len += (weight[l] != 0) as usize;
+                }
+                s.drawn.truncate(len);
+            }
+            ClassDets::SingleScore { images, hits } => {
+                let mut seen = 0;
+                for &img in &draws[l] {
+                    let span = images[img as usize];
+                    let start = span.start as usize;
+                    for &(pos, tp) in &hits[start..start + span.matches as usize] {
+                        s.drawn.push(Drawn { tp, weight: 1, seen: seen + u32::from(pos) });
+                    }
+                    seen += u32::from(span.detections);
+                }
+            }
+            // Each score has a contiguous range of positions. Visiting draws in order preserves both repeated
+            // images and the original order of equal scores inside an image.
+            ClassDets::WithTies(d) => {
+                s.drawn.resize(tied_hits[l] as usize, Drawn::default());
+                for &img in &draws[l] {
+                    for &(rank, tp) in d.image(img) {
+                        let seen = &mut s.next[rank as usize][l];
+                        *seen += 1;
+                        if tp != 0 {
+                            let slot = &mut s.next_hit[rank as usize][l];
+                            s.drawn[*slot as usize] = Drawn { tp, weight: 1, seen: *seen };
+                            *slot += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Some(ap_sparse(&s.drawn, n_gt[l], recall_pts, &mut s.reach))
+    })
 }
 
 /// Builds per-class precomputed structures for all classes that have at least one ground truth in `images`.
@@ -412,18 +570,7 @@ fn build_class_data(images: &[Prepared], num_classes: usize) -> Vec<ClassData> {
                 .windows(2)
                 .all(|w| w[0].score.to_bits() != w[1].score.to_bits() || w[0].tp == w[1].tp);
             let dets = if tie_free {
-                ClassDets::TieFree(if n <= COMPACT_MAX_IMAGES {
-                    TieFreeDets::Compact(
-                        raw_dets
-                            .into_iter()
-                            .map(|d| (d.img << NUM_IOU_THRESHOLDS) | (d.tp as u32 & TP_MASK))
-                            .collect(),
-                    )
-                } else {
-                    TieFreeDets::Wide(
-                        raw_dets.into_iter().map(|d| TieFreeDet { img: d.img, tp: d.tp }).collect(),
-                    )
-                })
+                ClassDets::TieFree(TieFreeDets::new(&raw_dets))
             } else if raw_dets[0].score.to_bits() == raw_dets[raw_dets.len() - 1].score.to_bits() {
                 single_score(&raw_dets, n)
             } else {
@@ -432,15 +579,6 @@ fn build_class_data(images: &[Prepared], num_classes: usize) -> Vec<ClassData> {
             ClassData { gt_entries, dets }
         })
         .collect()
-}
-
-#[inline(always)]
-fn push_active(active: &mut Vec<(u16, u64, u64)>, cum_w: &mut u64, any_tp: &mut u16, tp: u16, w: u64) {
-    *cum_w += w;
-    if tp != 0 && w != 0 {
-        *any_tp |= tp;
-        active.push((tp, w, *cum_w));
-    }
 }
 
 /// mAP@0.5:0.95's 95% interval around `measured`: [`BOOTSTRAP_RESAMPLES`] resamples of the images with
@@ -458,77 +596,37 @@ pub(super) fn bootstrap(images: &[Prepared], num_classes: usize, seed: u64, meas
     let needs_draws = classes.iter().any(|c| !matches!(c.dets, ClassDets::TieFree(_)));
     let recall_pts = recall_points();
 
-    let mut maps: Vec<f32> = (0..BOOTSTRAP_RESAMPLES)
+    let mut maps: Vec<f32> = (0..BOOTSTRAP_RESAMPLES.div_ceil(LANES))
         .into_par_iter()
-        .map_init(
-            || ResampleScratch::new(n),
-            |s, r| {
+        .flat_map_iter(|batch| {
+            let resamples = batch * LANES..((batch + 1) * LANES).min(BOOTSTRAP_RESAMPLES);
+            let lanes = resamples.len();
+            let mut mult = vec![[0; LANES]; n];
+            let mut draws = vec![Vec::new(); lanes];
+            for (l, r) in resamples.enumerate() {
                 let mut rng = Rng::seed(mix(seed ^ BOOTSTRAP_STREAM, r as u64));
-                s.mult.fill(0);
                 if needs_draws {
-                    s.draws.clear();
+                    draws[l].reserve_exact(n);
                 }
                 for _ in 0..n {
-                    let idx = rng.below(n as u64) as usize;
+                    let img = rng.below(n as u64) as usize;
                     if needs_draws {
-                        s.draws.push(idx as u32);
+                        draws[l].push(img as u32);
                     }
-                    s.mult[idx] += 1;
+                    mult[img][l] += 1;
                 }
-
-                let mut ap_sum = 0.0f64;
-                let mut n_eval = 0usize;
-                for cls in &classes {
-                    let n_gt: u64 =
-                        cls.gt_entries.iter().map(|&(img, cnt)| cnt * s.mult[img as usize] as u64).sum();
-                    if n_gt == 0 {
-                        continue;
-                    }
-                    n_eval += 1;
-                    s.active.clear();
-                    let (mut cum_w, mut any_tp) = (0u64, 0u16);
-                    match &cls.dets {
-                        ClassDets::TieFree(TieFreeDets::Compact(packed)) => {
-                            for &entry in packed {
-                                let w = s.mult[(entry >> NUM_IOU_THRESHOLDS) as usize] as u64;
-                                push_active(
-                                    &mut s.active,
-                                    &mut cum_w,
-                                    &mut any_tp,
-                                    (entry & TP_MASK) as u16,
-                                    w,
-                                );
-                            }
-                        }
-                        ClassDets::TieFree(TieFreeDets::Wide(wide)) => {
-                            for d in wide {
-                                let w = s.mult[d.img as usize] as u64;
-                                push_active(&mut s.active, &mut cum_w, &mut any_tp, d.tp, w);
-                            }
-                        }
-                        ClassDets::SingleScore { images, hits } => {
-                            for &img in &s.draws {
-                                let span = images[img as usize];
-                                let start = span.start as usize;
-                                for &(pos, tp) in &hits[start..start + span.matches as usize] {
-                                    any_tp |= tp;
-                                    s.active.push((tp, 1, cum_w + u64::from(pos)));
-                                }
-                                cum_w += u64::from(span.detections);
-                            }
-                        }
-                        ClassDets::WithTies(tied) => {
-                            tied.resample(&s.draws, &mut s.next, &mut s.tied);
-                            for &tp in &s.tied {
-                                push_active(&mut s.active, &mut cum_w, &mut any_tp, tp, 1);
-                            }
-                        }
-                    }
-                    ap_sum += ap_sparse(&s.active, any_tp, n_gt, &recall_pts, &mut s.rc, &mut s.pr);
-                }
-                if n_eval == 0 { 0.0 } else { (ap_sum / n_eval as f64) as f32 }
-            },
-        )
+            }
+            let aps: Vec<[Option<f64>; LANES]> = classes
+                .par_iter()
+                .map_init(ResampleScratch::default, |s, cls| class_aps(cls, &mult, &draws, &recall_pts, s))
+                .collect();
+            // Summed in class order: the same for every thread count.
+            (0..lanes).map(move |l| {
+                let of_lane = aps.iter().filter_map(|ap| ap[l]);
+                let (sum, n) = of_lane.fold((0.0f64, 0usize), |(sum, n), ap| (sum + ap, n + 1));
+                if n == 0 { 0.0 } else { (sum / n as f64) as f32 }
+            })
+        })
         .collect();
 
     maps.sort_by(f32::total_cmp);

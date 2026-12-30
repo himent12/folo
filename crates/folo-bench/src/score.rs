@@ -383,9 +383,15 @@ fn coco_report(images: &[Prepared], num_classes: usize) -> CocoStats {
 /// where docs/BENCH.md says a number is not measured).
 pub fn evaluate(samples: &[Sample], num_classes: usize, scored: bool, seed: u64) -> Evaluation {
     let images = prepare_all(samples, num_classes, scored);
-    let rep = report(images.par_iter(), num_classes);
-    let ci95 = bootstrap(&images, num_classes, seed, rep.map50_95);
-    let coco = coco_report(&images, num_classes);
+    // The two reports share nothing but their input. Each ends in work on one thread, which overlaps here.
+    let ((rep, ci95), coco) = rayon::join(
+        || {
+            let rep = report(images.par_iter(), num_classes);
+            let ci95 = bootstrap(&images, num_classes, seed, rep.map50_95);
+            (rep, ci95)
+        },
+        || coco_report(&images, num_classes),
+    );
     // pycocotools' -1 (nothing qualifies) is `None`.
     let measured = |v: f64| (v >= 0.0).then_some(v as f32);
 

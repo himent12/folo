@@ -432,8 +432,8 @@ builds on.
   AP uses chunked parallel `folo-vision` `Evaluator` (with chunked parallel `CocoEval` for `map75` and the size
   buckets), while calibration, localization, self-labeling and per-image outcomes use class-indexed per-image matching
   in `score.rs`; the 200-resample bootstrap interval (`score/bootstrap.rs`) precomputes per-image greedy matching once
-  in parallel and accumulates weighted/unweighted AP per seeded resample to reproduce `Evaluator`'s `mAP@0.5:0.95`
-  bit-identically.
+  in parallel, then weighs the detections for eight seeded resamples per pass and computes all ten IoU thresholds' AP
+  together, reproducing `Evaluator`'s `mAP@0.5:0.95` bit-identically. It overlaps with the `CocoEval` report.
 - `world`: pure in-memory, zero-`libm` 4-axis world-model benchmark suite (`WORLD_BENCH_ENGINE_VERSION`,
   `WorldEntry`, `WorldBenchConfig`, `evaluate_world_entry`, `evaluate_world_suite`, `WorldBenchReport` with
   deterministic 128-bit `fingerprint()`) over `folo-data::world`'s deterministic synthetic environments (`arena`,

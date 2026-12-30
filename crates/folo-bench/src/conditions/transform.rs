@@ -219,10 +219,7 @@ pub(crate) fn low_light(raw: &[u8], w: usize, gain: f32, n: f32, seed: u64) -> V
     let sigma_lut: [f32; 256] = std::array::from_fn(|v| n * (s_lut[v] + 0.004).sqrt());
     map_rows(raw, w, |y, src, dst| {
         let mut rng = row_rng(seed, y);
-        for (o, &v) in dst.iter_mut().zip(src) {
-            let idx = v as usize;
-            *o = t.enc(s_lut[idx] + sigma_lut[idx] * gauss(&mut rng));
-        }
+        t.enc_row(src, dst, |v| s_lut[v as usize] + sigma_lut[v as usize] * gauss(&mut rng));
     })
 }
 

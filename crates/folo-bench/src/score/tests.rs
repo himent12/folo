@@ -481,6 +481,19 @@ fn bootstrap_uses_the_sort_order_for_signed_zero_groups() {
 }
 
 #[test]
+fn bootstrap_matches_the_evaluator_with_many_hits_per_class() {
+    // About 150 matches of one class: several blocks of hits and a shorter last one in every resample.
+    let samples = random_samples(60, 1, 7);
+    let mut tied = samples.clone();
+    for det in tied.iter_mut().flat_map(|s| &mut s.detections) {
+        det.score = (det.score * 20.0).round() / 20.0;
+    }
+    assert_bootstrap_exact("scored", &samples, 1, true, 5);
+    assert_bootstrap_exact("tied", &tied, 1, true, 5);
+    assert_bootstrap_exact("unscored", &samples, 1, false, 5);
+}
+
+#[test]
 fn bootstrap_bracketing_and_bit_exact_parity() {
     // Seeded interval brackets estimate + rare hard class + percentile check.
     let s: Vec<Sample> = (0..20)

@@ -59,28 +59,45 @@ fn visible_arg<'a>(cmd: &'a Command, id: &clap::Id) -> Option<&'a Arg> {
     cmd.get_arguments().find(|a| a.get_id() == id && !a.is_hide_set())
 }
 
-fn arg_conflicts(cmd: &Command, arg: &Arg) -> Vec<String> {
-    let mut out = BTreeSet::new();
-    let self_id = arg.get_id();
-    let mut add = |other: &Arg| {
-        if !other.is_hide_set() && other.get_id() != self_id {
-            out.insert(arg_label(other));
-        }
-    };
-    cmd.get_arg_conflicts_with(arg).into_iter().for_each(&mut add);
-    for other in cmd.get_arguments() {
-        if cmd.get_arg_conflicts_with(other).iter().any(|c| c.get_id() == self_id) {
-            add(other);
-        }
-    }
-    for group in
-        cmd.get_groups().filter(|g| !(*g).clone().is_multiple() && g.get_args().any(|id| id == self_id))
-    {
-        for other in group.get_args().filter_map(|id| visible_arg(cmd, id)) {
-            add(other);
+/// What each argument of a command conflicts with, looked up once per command: clap answers one argument at a time.
+struct Conflicts<'a> {
+    cmd: &'a Command,
+    declared: Vec<(&'a Arg, Vec<&'a Arg>)>,
+    exclusive: Vec<&'a ArgGroup>,
+}
+
+impl<'a> Conflicts<'a> {
+    fn new(cmd: &'a Command) -> Self {
+        Self {
+            cmd,
+            declared: cmd.get_arguments().map(|a| (a, cmd.get_arg_conflicts_with(a))).collect(),
+            exclusive: cmd.get_groups().filter(|g| !(*g).clone().is_multiple()).collect(),
         }
     }
-    out.into_iter().collect()
+
+    /// Labels of the visible arguments `arg` conflicts with, whichever side declares it, sorted.
+    fn of(&self, arg: &Arg) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        let self_id = arg.get_id();
+        let mut add = |other: &Arg| {
+            if !other.is_hide_set() && other.get_id() != self_id {
+                out.insert(arg_label(other));
+            }
+        };
+        for (other, conflicts) in &self.declared {
+            if other.get_id() == self_id {
+                conflicts.iter().for_each(|c| add(c));
+            } else if conflicts.iter().any(|c| c.get_id() == self_id) {
+                add(other);
+            }
+        }
+        for group in self.exclusive.iter().filter(|g| g.get_args().any(|id| id == self_id)) {
+            for other in group.get_args().filter_map(|id| visible_arg(self.cmd, id)) {
+                add(other);
+            }
+        }
+        out.into_iter().collect()
+    }
 }
 
 fn resolve_arg_ids(cmd: &Command, arg: &Arg, ids: &[&str]) -> Vec<String> {
@@ -101,7 +118,8 @@ fn describe_group(cmd: &Command, group: &ArgGroup) -> Value {
     json!({ "name": group.get_id().as_str(), "required": group.is_required_set(), "exclusive": !group.clone().is_multiple(), "args": args })
 }
 
-fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
+fn describe_arg(conflicts: &Conflicts, cmd_path: &str, arg: &Arg) -> Value {
+    let cmd = conflicts.cmd;
     let takes_values = arg.get_action().takes_values();
     let multiple = matches!(arg.get_action(), ArgAction::Append)
         || arg.get_num_args().is_some_and(|r| r.max_values() > 1);
@@ -141,7 +159,7 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
         "value_name": arg.get_value_names().filter(|_| takes_values).and_then(|v| v.first()).map(|v| v.as_str().to_string()),
         "required": arg.is_required_set(), "multiple": multiple, "default": default,
         "possible_values": possible, "bounds": bounds, "env": arg.get_env().map(|e| e.to_string_lossy().into_owned()),
-        "conflicts_with": arg_conflicts(cmd, arg),
+        "conflicts_with": conflicts.of(arg),
         "requires": resolve_arg_ids(cmd, arg, crate::cli::bounds::required_args(cmd_path, arg.get_id().as_str())),
         "help": styled(arg.get_help()),
     });
@@ -180,10 +198,11 @@ fn describe_command(cmd: &Command, path: &[&str], root_globals: &BTreeSet<&str>)
         .filter(|g| g.is_required_set() || !(*g).clone().is_multiple())
         .map(|g| describe_group(cmd, g))
         .collect();
+    let conflicts = Conflicts::new(cmd);
     let args: Vec<Value> = cmd
         .get_arguments()
         .filter(|a| !a.is_hide_set() && !root_globals.contains(a.get_id().as_str()))
-        .map(|a| describe_arg(cmd, &cmd_path, a))
+        .map(|a| describe_arg(&conflicts, &cmd_path, a))
         .collect();
     let subs: Vec<Value> = cmd
         .get_subcommands()
@@ -250,10 +269,11 @@ fn architectures() -> Vec<Value> {
 
 fn describe_all(root: &Command) -> Value {
     let rg = root_globals(root);
+    let conflicts = Conflicts::new(root);
     let globals: Vec<Value> = root
         .get_arguments()
         .filter(|a| a.is_global_set())
-        .map(|a| describe_arg(root, root.get_name(), a))
+        .map(|a| describe_arg(&conflicts, root.get_name(), a))
         .collect();
     let commands: Vec<Value> = root
         .get_subcommands()
@@ -273,4 +293,32 @@ fn describe_all(root: &Command) -> Value {
     });
     folo_api::json::clean_floats(&mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicts_come_from_both_sides_and_exclusive_groups() {
+        let flag = |name: &'static str| Arg::new(name).long(name).action(ArgAction::SetTrue);
+        let cmd = Command::new("t")
+            .args([
+                flag("a").conflicts_with_all(["c", "hidden"]),
+                flag("b"),
+                flag("c"),
+                flag("d"),
+                flag("free"),
+                flag("hidden").hide(true),
+            ])
+            .group(ArgGroup::new("one_of").args(["b", "c"]))
+            .group(ArgGroup::new("any_of").args(["c", "d"]).multiple(true));
+        let conflicts = Conflicts::new(&cmd);
+        let of = |id: &str| conflicts.of(cmd.get_arguments().find(|a| a.get_id() == id).unwrap());
+        assert_eq!(of("a"), ["--c"]);
+        assert_eq!(of("b"), ["--c"]);
+        assert_eq!(of("c"), ["--a", "--b"]);
+        assert_eq!(of("d"), [""; 0]);
+        assert_eq!(of("free"), [""; 0]);
+    }
 }
