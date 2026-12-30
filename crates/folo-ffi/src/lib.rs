@@ -11,6 +11,7 @@ mod error;
 mod export;
 mod ingest;
 mod options;
+mod results;
 mod tracker;
 mod types;
 

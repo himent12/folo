@@ -4,14 +4,13 @@ use std::ops::Deref;
 use std::sync::Mutex;
 
 use folo_data::Image;
-use rayon::prelude::*;
 
 use crate::error::{FfiError, FfiResult, ensure_ffi, lock_unpoisoned};
 use crate::types::FoloImageView;
 
 /// Maximum single raw image buffer accepted across FFI (256 MiB, preventing pathological allocations).
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-/// RGB bytes one Rayon task copies. Work of at most one task stays on the calling thread.
+/// Fewest RGB bytes copied at a time. A call that copies no more than this stays on its own thread.
 const TASK_BYTES: usize = 256 << 10;
 /// Smallest buffer worth keeping: the allocator already reuses smaller ones without returning their pages.
 const MIN_SPARE_BYTES: usize = 256 << 10;
@@ -77,18 +76,23 @@ impl<'a> Pixels<'a> {
         self.width as usize * self.height as usize * 3
     }
 
-    /// The pixels as an owned image, in `spare` when there is one.
-    fn copy_into(&self, spare: Option<Vec<u8>>) -> Image {
+    /// An image of this size with unspecified pixels, in `spare` when there is one.
+    fn blank(&self, spare: Option<Vec<u8>>) -> Image {
         let mut data = spare.unwrap_or_else(|| vec![0; self.rgb_len()]);
         data.resize(self.rgb_len(), 0);
-        let row = self.width as usize * 3;
-        let rows = (TASK_BYTES / row).max(1);
-        if data.len() <= TASK_BYTES {
-            self.copy_rows(0, &mut data);
-        } else {
-            data.par_chunks_mut(rows * row).enumerate().for_each(|(i, out)| self.copy_rows(i * rows, out));
-        }
         Image { width: self.width, height: self.height, data }
+    }
+
+    /// Splits `out` (this image's RGB bytes) into parts of up to `task` bytes but at least one row, each with the
+    /// source row it starts at.
+    fn parts<'o>(
+        &self,
+        out: &'o mut [u8],
+        task: usize,
+    ) -> impl Iterator<Item = (usize, &'o mut [u8])> + use<'o> {
+        let row = self.width as usize * 3;
+        let rows = (task / row).max(1);
+        out.chunks_mut(rows * row).enumerate().map(move |(i, out)| (i * rows, out))
     }
 
     /// Fill `out` (whole RGB rows) from source row `first` on.
@@ -109,8 +113,47 @@ impl<'a> Pixels<'a> {
     }
 
     pub(crate) fn to_image(&self) -> Image {
-        self.copy_into(None)
+        let mut image = self.blank(None);
+        copy_all(std::slice::from_ref(self), std::slice::from_mut(&mut image));
+        image
     }
+}
+
+/// Fills each image of `images` with the pixels at the same index.
+///
+/// The calling thread copies too, and Rayon's workers join it as they wake up. Between two frames they are asleep,
+/// and only waiting for them takes longer than copying a small frame.
+fn copy_all(pixels: &[Pixels<'_>], images: &mut [Image]) {
+    let bytes: usize = images.iter().map(|img| img.data.len()).sum();
+    let workers = rayon::current_num_threads();
+    // Larger parts for a large batch. With small ones eight 4K frames took 45% longer, probably because buffers
+    // beyond what the pool keeps are new memory, and all workers then touch neighbouring pages first.
+    let task = TASK_BYTES.max(bytes / (4 * workers));
+    let parts = Mutex::new(
+        pixels
+            .iter()
+            .zip(images)
+            .flat_map(|(p, img)| p.parts(&mut img.data, task).map(move |part| (p, part))),
+    );
+    let copy = || {
+        loop {
+            // The lock covers only taking a part, not copying it.
+            let part = lock_unpoisoned(&parts).next();
+            let Some((p, (first, out))) = part else { break };
+            p.copy_rows(first, out);
+        }
+    };
+    // This thread is one of the `workers` that copy, so a pool of one leaves everything to it.
+    let helpers = (bytes.div_ceil(TASK_BYTES).max(1) - 1).min(workers.saturating_sub(1));
+    if helpers == 0 {
+        return copy();
+    }
+    rayon::in_place_scope(|scope| {
+        for _ in 0..helpers {
+            scope.spawn(|_| copy());
+        }
+        copy();
+    });
 }
 
 /// RGB buffers a detector keeps between calls, so a video loop does not pay for a fresh multi-megabyte allocation
@@ -131,12 +174,8 @@ impl FramePool {
             let mut spare = lock_unpoisoned(&self.spare);
             pixels.iter().map(|p| take(&mut spare, p.rgb_len())).collect()
         };
-        let total = pixels.iter().fold(0usize, |sum, p| sum.saturating_add(p.rgb_len()));
-        let images = if pixels.len() < 2 || total <= TASK_BYTES {
-            pixels.iter().zip(spares).map(|(p, spare)| p.copy_into(spare)).collect()
-        } else {
-            pixels.par_iter().zip(spares).map(|(p, spare)| p.copy_into(spare)).collect()
-        };
+        let mut images: Vec<_> = pixels.iter().zip(spares).map(|(p, spare)| p.blank(spare)).collect();
+        copy_all(pixels, &mut images);
         Frames { pool: self, images }
     }
 }
@@ -324,15 +363,24 @@ mod tests {
         let pixels: Vec<_> =
             frames.iter().map(|(_, view, _)| unsafe { Pixels::new(view) }.unwrap()).collect();
         let expected: Vec<_> = frames.iter().map(|(_, view, rgb)| (view.width, view.height, rgb)).collect();
+        assert!(expected.iter().map(|(_, _, rgb)| rgb.len()).sum::<usize>() > 4 * 3 * TASK_BYTES);
         for threads in [1, 3] {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
                 let pool = FramePool::default();
-                // The second round copies into buffers the first one left behind.
-                for _ in 0..2 {
-                    let images = pool.ingest(&pixels);
-                    for (i, (img, &(w, h, rgb))) in images.iter().zip(&expected).enumerate() {
+                let check = |pixels: &[Pixels<'_>], expected: &[(u32, u32, &Vec<u8>)]| {
+                    let images = pool.ingest(pixels);
+                    assert_eq!(images.len(), expected.len());
+                    for (i, (img, &(w, h, rgb))) in images.iter().zip(expected).enumerate() {
                         assert_eq!((img.width, img.height), (w, h));
                         assert!(img.data == *rgb, "frame {i}: {w}x{h} on {threads} threads");
+                    }
+                };
+                // The second round copies into buffers the first one left behind.
+                for _ in 0..2 {
+                    // The whole batch is large enough for larger parts than its frames alone.
+                    check(&pixels, &expected);
+                    for (pixels, expected) in pixels.iter().zip(&expected) {
+                        check(std::slice::from_ref(pixels), std::slice::from_ref(expected));
                     }
                 }
             });

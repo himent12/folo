@@ -117,10 +117,19 @@ Every single-image prediction returns both compact C structs (`FoloPrediction.de
 `FoloBatchPrediction.json` (`count`, `device`, `precision`, `effective`, optional `iou_rank_blend`, and `results`).
 
 Filename batches, including Python's `Detector.predict_batch`, preserve input order and report the first
-failing path. After validation, FOLO can decode up to eight small regular JPEG or PNG files at once on the
-existing Rayon pool. This applies to Windows disk paths and to Linux when `/proc/thread-self/fd` is available.
-Other platforms, UNC paths, guarded reads and special files use the serial reader. Each result's
-`preprocess_ms` includes the elapsed time to read and decode the batch divided by the number of images.
+failing path. After validation, FOLO decodes regular JPEG and PNG files of up to 8 MiB and 4096 pixels per side in
+parallel on the existing Rayon pool. This applies to Windows disk paths and to Linux when `/proc/thread-self/fd` is
+available. Larger files, other platforms, UNC paths, guarded reads and special files use the serial reader. Each
+result's `preprocess_ms` includes the elapsed time to read and decode the batch divided by the number of images.
+
+Parallel decoding needs memory beyond the batch's RGB images. Each call holds at most:
+
+- 32 files read ahead, with 32 MiB of encoded data together;
+- 33.5 megapixels decoding at once (sixteen 1080p or four 4K images), which takes up to 268 MB of decoder buffers in
+  the worst case, 16-bit RGBA PNG;
+- 8 MiB for the header of each file decoding at the time: a PNG's expanded metadata or a copy of the JPEG file.
+
+These limits are per call, so calls that run at the same time add up.
 
 Supported `options_json` fields for prediction (omitting `preset` defaults to `"balanced"`, matching `folo predict`;
 optional booleans accept JSON `null` as `false`):
