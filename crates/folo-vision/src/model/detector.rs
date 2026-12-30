@@ -203,6 +203,21 @@ impl Detector {
         Ok(Self::from_file(&ModelFile::open(path)?, Purpose::Inference)?.0)
     }
 
+    /// Construct the exact target topology from `meta` for strict or controlled subset loading.
+    pub(crate) fn for_strict_load(meta: &Metadata, purpose: Purpose) -> Result<Self> {
+        use crate::model::io::ModelIo;
+        if meta.config.is_v2() {
+            Ok(FoloV2Model::for_strict_load(meta, purpose)?.into())
+        } else {
+            Ok(FoloModel::for_strict_load(meta, purpose)?.into())
+        }
+    }
+
+    /// Load `file` into this detector with `opts` (docs/FORMAT.md loading rules).
+    pub fn load(&self, file: &ModelFile, opts: folo_nn::io::LoadOptions) -> Result<LoadReport> {
+        match_det!(self, |m| m.load(file, opts))
+    }
+
     /// Load a fused, eval-mode detector onto `device` at `dtype` (`F32` or `F16`).
     pub fn from_file_for_inference(file: &ModelFile, device: Device, dtype: DType) -> Result<Self> {
         load_det!(file, |M| Ok(M::from_file_for_inference(file, device, dtype)?.into()))

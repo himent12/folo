@@ -33,6 +33,8 @@
 //!   multi-scale + horizontal-flip ensembling and cross-view box fusion.
 //! - [`track`]: ByteTrack multi-object tracking ([`ByteTracker`], [`TrackConfig`], [`TrackedDetection`],
 //!   [`Predictor::predict_sequence`]).
+//! - [`condense`]: zero-teacher structural model condensation ([`CondenseOptions`], [`CondenseReport`],
+//!   [`condense_file`], [`condense_bytes`]) for slimming trained `.folo` detectors.
 //! - [`export`]: ONNX export of a fused model ([`export::onnx`]).
 //! - [`precompile`]: precompiles, on worker threads, the GPU kernels an earlier run of the same kind and shape
 //!   used (docs/GPU.md, Pipeline cache).
@@ -50,6 +52,7 @@ macro_rules! config_error_if {
 pub mod assign;
 pub mod boxes;
 pub mod cocoeval;
+pub mod condense;
 pub mod decode;
 pub mod edges;
 mod error;
@@ -74,6 +77,9 @@ pub mod val;
 
 pub use assign::{Assignment, TalConfig};
 pub use boxes::{Cxcywh, IouKind, Letterbox, Xyxy};
+pub use condense::{
+    CondenseOptions, CondenseReport, condense_bytes, condense_file, condense_model_file, validate_model_file,
+};
 pub use decode::Anchors;
 pub use edges::{EdgeRefineOptions, LoadedEdgeTable};
 pub use error::{Error, Result};

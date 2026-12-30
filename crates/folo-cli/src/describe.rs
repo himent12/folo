@@ -158,6 +158,14 @@ fn describe_arg(cmd: &Command, cmd_path: &str, arg: &Arg) -> Value {
     } else if cmd_path == "folo weights soup" && arg.get_id() == "imgsz" {
         result["when_present"] =
             json!({ "--recalibrate-data": { "bounds": crate::cli::bounds::RECAL_IMGSZ.to_json() } });
+    } else if cmd_path == "folo weights condense" && arg.get_id() == "sparse_k" {
+        result["when_present"] = json!({
+            "--sparse-layers>=1": { "bounds": crate::cli::bounds::CONDENSE_SPARSE_K_ACTIVE.to_json() },
+        });
+    } else if cmd_path == "folo weights condense" && arg.get_id() == "sparse_layers" {
+        result["when_present"] = json!({
+            "--sparse-k=0": { "bounds": crate::cli::bounds::NumericBounds::int_range(0, 0).to_json() },
+        });
     }
     result
 }

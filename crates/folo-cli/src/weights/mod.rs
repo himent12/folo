@@ -1,6 +1,7 @@
 //! `folo weights`: published pretrained weights downloaded from a GitHub release into a local cache, and
 //! name → path resolution behind `folo train --weights <name>` and `--model <name>` (docs/CLI.md, Weights).
 
+mod condense;
 pub(crate) mod download;
 mod soup;
 mod tables;
@@ -58,6 +59,7 @@ pub fn run(cmd: WeightsCommand, out: Out) -> Result<(), CliError> {
         WeightsCommand::Pull(args) => pull(args, out),
         WeightsCommand::Tables(args) => tables::run(args, out),
         WeightsCommand::Soup(args) => soup::soup(*args, out),
+        WeightsCommand::Condense(args) => condense::run(args, out),
     }
 }
 

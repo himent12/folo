@@ -299,6 +299,8 @@ pub struct NumericBounds {
     pub max_inclusive: bool,
     /// Required integer divisor, if any (e.g. `32` for network stride).
     pub multiple_of: Option<u64>,
+    /// Extra discrete sentinel integer values allowed outside `[min..=max]` (e.g. `&[0]` to disable).
+    pub allowed_values: &'static [u64],
 }
 
 impl NumericBounds {
@@ -309,12 +311,24 @@ impl NumericBounds {
         max_inclusive: bool,
         multiple_of: Option<u64>,
     ) -> Self {
-        Self { min, max, min_inclusive, max_inclusive, multiple_of }
+        Self { min, max, min_inclusive, max_inclusive, multiple_of, allowed_values: &[] }
     }
 
     /// Inclusive integer range `[min..=max]`.
     pub const fn int_range(min: u64, max: u64) -> Self {
         Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, None)
+    }
+
+    /// Inclusive integer range `[min..=max]` plus explicit extra allowed sentinel values (e.g. `&[0]`).
+    pub const fn int_range_or(min: u64, max: u64, allowed_values: &'static [u64]) -> Self {
+        Self {
+            min: Some(BoundValue::Int(min)),
+            max: Some(BoundValue::Int(max)),
+            min_inclusive: true,
+            max_inclusive: true,
+            multiple_of: None,
+            allowed_values,
+        }
     }
 
     /// Lower-bounded integer `[>= min]`.
@@ -350,6 +364,9 @@ impl NumericBounds {
 
     /// Whether an unsigned integer value satisfies these bounds.
     pub fn contains_u64(self, v: u64) -> bool {
+        if self.allowed_values.contains(&v) {
+            return true;
+        }
         let min_ok = self.min.is_none_or(|b| match b {
             BoundValue::Int(lo) => v > lo || (self.min_inclusive && v == lo),
             BoundValue::Float(lo) if !lo.is_finite() => false,
@@ -376,6 +393,14 @@ impl NumericBounds {
 
     /// Whether a finite floating-point value satisfies these bounds (`NaN` and infinities always fail).
     pub fn contains_f64(self, v: f64) -> bool {
+        if v.is_finite()
+            && v >= 0.0
+            && v.fract() == 0.0
+            && v <= u64::MAX as f64
+            && self.allowed_values.contains(&(v as u64))
+        {
+            return true;
+        }
         v.is_finite()
             && self.min.is_none_or(|b| {
                 let lo = b.as_f64();
@@ -405,6 +430,9 @@ impl NumericBounds {
         }
         if let Some(step) = self.multiple_of {
             map.insert("multiple_of".into(), json!(step));
+        }
+        if !self.allowed_values.is_empty() {
+            map.insert("allowed_values".into(), json!(self.allowed_values));
         }
         Value::Object(map)
     }
@@ -481,6 +509,10 @@ define_bounds! {
     RL_ADAPT_EPOCHS = NumericBounds::int_range(0, 100) => "`folo rl train --adapt-epochs` (`0..=100`).";
     PROFILE_WARMUP = NumericBounds::int_range(0, folo_vision::preset::MAX_PROFILE_WARMUP as u64) => "`folo profile --warmup` (`0..=100`).";
     PROFILE_REPEATS = NumericBounds::int_range(1, folo_vision::preset::MAX_PROFILE_REPEATS as u64) => "`folo profile --repeats` (`1..=500`).";
+    CONDENSE_SPARSE_K = NumericBounds::int_range_or(folo_vision::model::v2::SPARSE_REFINE_MIN_K as u64, folo_vision::model::v2::SPARSE_REFINE_MAX_K as u64, &[0]) => "`folo weights condense --sparse-k` (`0` disables, or `16..=512`).";
+    CONDENSE_SPARSE_K_ACTIVE = NumericBounds::int_range(folo_vision::model::v2::SPARSE_REFINE_MIN_K as u64, folo_vision::model::v2::SPARSE_REFINE_MAX_K as u64) => "`folo weights condense --sparse-k` when keeping `SparseQueryRefiner` (`16..=512`).";
+    CONDENSE_SPARSE_LAYERS = NumericBounds::int_range(0, folo_vision::model::v2::SPARSE_REFINE_MAX_LAYERS as u64) => "`folo weights condense --sparse-layers` (`0..=4`).";
+    CONDENSE_FDR_LOOPS = NumericBounds::int_range(0, folo_vision::condense::MAX_FDR_LOOPS as u64) => "`folo weights condense --fdr-loops` (`0..=8`).";
 }
 
 /// Parses a `WxH` frame dimension spec for `--stdin-rgb24`, bounding each side to `1..=8192` before allocation.
@@ -529,6 +561,11 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
         ["recalibrate_batches", "batch", "top_k"]: POSITIVE_INT,
         ["imgsz"]: INFER_IMGSZ,
         ["greedy_min_delta"]: UNIT_INTERVAL,
+    },
+    "folo weights condense" => {
+        ["sparse_k"]: CONDENSE_SPARSE_K,
+        ["sparse_layers"]: CONDENSE_SPARSE_LAYERS,
+        ["fdr_loops"]: CONDENSE_FDR_LOOPS,
     },
     "folo dataset check" => { ["dhash_threshold"]: DHASH_THRESHOLD },
     "folo dataset synth" => { ["images"]: SYNTH_IMAGES, ["imgsz"]: SYNTH_IMGSZ, ["val_frac"]: UNIT_INTERVAL },
@@ -773,6 +810,7 @@ mod tests {
             (QUANTIZE_TAIL, &[], &[0, 1]),
             (TRAIN_SCALE, &[0], &[1]),
             (TRAIN_LR0, &[1, 9], &[0, 10]),
+            (CONDENSE_SPARSE_K, &[0, 16, 512], &[1, 15, 513]),
             (NumericBounds::float_range(f64::NAN, true, 1.0, true), &[], &[0]),
         ] {
             assert!(
@@ -792,6 +830,7 @@ mod tests {
             (TRAIN_LR0, json!({ "exclusive_minimum": 0.0, "exclusive_maximum": 10.0 })),
             (TRAIN_LRF, json!({ "exclusive_minimum": 0.0, "maximum": 1.0 })),
             (TRAIN_SCALE, json!({ "minimum": 0.0, "exclusive_maximum": 1.0 })),
+            (CONDENSE_SPARSE_K, json!({ "minimum": 16, "maximum": 512, "allowed_values": [0] })),
         ] {
             assert_eq!(b.to_json(), want);
         }

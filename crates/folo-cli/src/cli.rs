@@ -65,7 +65,7 @@ define_subcommands! {
         Quantize(QuantizeArgs) => "Calibrate int8 inference on sample images and write the weights with the calibration (docs/MODEL.md §9.6).",
         #[command(subcommand)] Bench(BenchCommand) => "Vision benchmarks (docs/BENCH.md): frozen sets of labeled images with a plan of stress conditions, and the\nentries (FOLO models, predictions made elsewhere) that ran them with their scores.",
         #[command(subcommand)] Dataset(DatasetCommand) => "Inspect and generate datasets.",
-        #[command(subcommand)] Weights(WeightsCommand) => "List or download pretrained weights, edit calibration tables, or average compatible checkpoints.",
+        #[command(subcommand)] Weights(WeightsCommand) => "List or download pretrained weights, edit calibration tables, condense models, or average compatible checkpoints.",
         #[command(subcommand)] Cloud(CloudCommand) => "Cloud compute (docs/CLOUD.md): providers, connections, offers and instances of the data dir, with or without\na server running.",
         #[command(subcommand)] Label(LabelCommand) => "Agent labeling (docs/LABELING.md): jobs of unlabeled images, boxes drawn by Claude Code, Codex or\nAntigravity, review, and the dataset made from them.",
         World(WorldArgs) => "World models (docs/WORLD.md): environments, episode datasets, training, evaluation, benchmarks, rollouts and weights.",
@@ -138,12 +138,18 @@ define_value_enums! {
         #[value(name = "one_cycle", alias = "one-cycle")] OneCycle => "OneCycleLR: cosine rise then cosine anneal with inverse momentum cycling.",
         #[value(name = "cosine_restarts", alias = "cosine-restarts")] CosineRestarts => "Cosine annealing with warm restarts (SGDR).",
     }
+    /// Target floating-point weight dtype (`folo weights condense --dtype`).
+    pub enum WeightsCondenseDtypeArg {
+        F32 => "Single-precision (`f32`) floating weights (ready for recovery fine-tuning via `folo train --weights`).",
+        F16 => "Half-precision (`f16`) floating weights (~50% smaller storage footprint).",
+    }
 }
 impl_enum_from!(CacheArg => folo_data::CacheMode { None, Ram });
 impl_enum_from!(OptimizerArg => folo_vision::train::OptimizerChoice { Auto, Sgd, Adamw, Musgd });
 impl_enum_from!(RecipeArg => folo_vision::train::TrainRecipe { Standard, Frontier, Vit });
 impl_enum_from!(OptimizerArg => folo_api::Optimizer { Auto, Sgd, Adamw, Musgd });
 impl_enum_from!(LrScheduleArg => folo_vision::train::LrScheduleKind { Linear, Cosine, Wsd, OneCycle, CosineRestarts });
+impl_enum_from!(WeightsCondenseDtypeArg => folo_core::DType { F32, F16 });
 impl_enum_from!(HeadArg => folo_api::Head { O2m, O2o });
 impl_enum_from!(SplitArg => folo_api::Split { Train, Val, Test });
 impl_enum_from!(AgentArg => folo_api::LabelAgentId { Claude, Codex, Antigravity });
@@ -263,6 +269,7 @@ define_subcommands! {
         List => "Published weights, whether each is downloaded, and its cache path ($FOLO_WEIGHTS_DIR or\n<FOLO_HOME or ~/.folo>/weights).",
         Pull(WeightsPullArgs) => "Download published weights from the repository's GitHub release (over HTTPS; the GitHub CLI `gh`\nonly as a fallback when that is refused) and verify their SHA-256 against the release's SHA256SUMS.",
         #[command(allow_negative_numbers = true)] Soup(Box<WeightsSoupArgs>) => "Average two or more compatible `.folo` checkpoints or weights files into one model soup.",
+        Condense(WeightsCondenseArgs) => "Structurally condense a trained `.folo` detector into a lighter, faster weights file without a teacher.",
     }
     /// `folo cloud`.
     pub enum CloudCommand {
@@ -315,6 +322,19 @@ define_args! {
         @arg(device: Option<String>, [long, requires = "soup_data"], "With `--recalibrate-data` or `--greedy-data`: device (`auto`, `cpu`, or `gpu:<n>`) [default: auto]."),
         @arg(workers: Option<usize>, [long, value_name = "N", requires = "soup_data"], "With `--recalibrate-data` or `--greedy-data`: data loader worker threads [default: min(cores, 16)]."),
         @arg(seed: Option<u64>, [long, value_name = "U64", requires = "recalibrate_data"], "With `--recalibrate-data`: deterministic RNG seed for shuffling recalibration batches [default: 0]."),
+    }
+    /// `folo weights condense`.
+    #[command(group(clap::ArgGroup::new("ops").args(["sparse_k", "sparse_layers", "fdr_loops", "drop_o2o", "fuse_bn", "dtype"]).required(true).multiple(true)))]
+    pub struct WeightsCondenseArgs {
+        @pos(model: PathBuf, "Detection `.folo` weights or checkpoint (or cached published name) to condense."),
+        @arg(output: PathBuf, [short = 'o', long, value_name = "PATH"], "Output `.folo` weights file path (written atomically)."),
+        @arg(sparse_k: Option<usize>, [long = "sparse-k", value_name = "N"], "Override `SparseQueryRefiner` top-K proposals (`0` strips `SparseQueryRefiner` completely; `16..=512` reduces runtime top-K proposals without changing weights; FOLO v2 only) [0 or 16..=512]."),
+        @arg(sparse_layers: Option<usize>, [long = "sparse-layers", value_name = "N"], "Keep only the first `N` `SparseQueryRefiner` decoder layers (`0..=4`, <= source; FOLO v2 only) [0..=4]."),
+        @arg(fdr_loops: Option<usize>, [long = "fdr-loops", value_name = "N"], "Reduce `LoopedFdrHead` refinement iterations (`0..=8`, <= source; `0` strips `LoopedFdrHead` cleanly; FOLO v2 only) [0..=8]."),
+        @flag(drop_o2o, "Drop the auxiliary `o2o` (`PeakSuppress`) head branch from a dual-head checkpoint and switch `folo.config.head` to `o2m`."),
+        @flag(fuse_bn, "Fold `Conv+BN` (and FOLO v2 `WsQARepConv3x3`) training branches into compact fused inference weights."),
+        @enum_opt(dtype: WeightsCondenseDtypeArg, "Target floating-point weight dtype (`f32` for recovery fine-tuning or `f16` for 50% smaller storage) [default: preserve source dtype]."),
+        @flag(overwrite, "Replace an existing output file. The input model file is always protected."),
     }
     /// The data dir of a `folo cloud` command.
     pub struct CloudDirArgs {

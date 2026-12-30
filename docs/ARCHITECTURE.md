@@ -97,7 +97,7 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | folo-gpu | wgpu device, buffer pool, WGSL kernels; implements `Backend` | core | `GpuContext`, `GpuBackend`, `init`, `GpuTensor`, `ForwardPlans`, `kernels` | [GPU.md](GPU.md), [README](../crates/folo-gpu/README.md) |
 | folo-nn | modules, layers, init, optimizers, schedules, EMA, loss scaling, `.folo` files | core | `Module`, `Forward`, `ConvBnAct`, `optim`, `LrSchedule`, `ModelEma`, `GradScaler`, `io::ModelFile` | [NN.md](NN.md), [FORMAT.md](FORMAT.md), [README](../crates/folo-nn/README.md) |
 | folo-data | image IO, YOLO / COCO datasets, augmentation, the data loader, synthetic data | none | `open`, `open_with`, `Dataset`, `DataLoader`, `AugmentConfig`, `synthetic`, `pack` | [DATA.md](DATA.md), [README](../crates/folo-data/README.md) |
-| folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
+| folo-vision | the detector, loss, assigner, box ops, NMS, metrics, trainer, predictor, structural condensation, ONNX export | api, core, data, gpu, nn | `FoloModel`, `FoloV2Model`, `Detector`, `detection_loss`, `Evaluator`, `Trainer`, `Predictor`, `condense`, `export::onnx` | [VISION.md](VISION.md), [MODEL.md](MODEL.md), [README](../crates/folo-vision/README.md) |
 | folo-world | flow-matching world models (`folo-world-n/s/m`, `DiTWorldModel`), ODE sampler, single & batched rollout engines, GPU MPC planner suite, trainer, evaluator | api, core, data, gpu, nn | `FlowWorldModel`, `DiTWorldModel`, `WorldModel`, `SpatialCodec`, `FlowObjective`, `RolloutEngine`, `BatchedRolloutEngine`, `WorldPlanner`, `WorldTrainer`, `WorldEvaluator` | [WORLD.md](WORLD.md), [README](../crates/folo-world/README.md) |
 | folo-omni | unified Vision + World models (`folo-omni-n/s/m`), bidirectional perception–dynamics bridges, single/batched rollout, tiled high-res, adaptive motion-crop & temporal detection engines (`engine/`), Object-Aware & Policy-Guided GPU MPC planner (`planner/`), native DreamerV3 / TD-MPC2 imagination Actor-Critic RL (`rl/`), `.folo` (`omni` / `omni-rl`) IO | api, core, data, gpu, nn, vision, world | `FoloOmniModel`, `LatentOmniModel`, `OmniModelConfig`, `OmniPerceptionContext`, `FuturePyramid`, `OmniRolloutEngine`, `TemporalDetectEngine`, `TemporalConfidenceFilter`, `BatchedOmniRolloutEngine`, `detect_image_tiled`, `AdaptiveCropProposer`, `AdaptiveCropRunner`, `OmniPlanner`, `ObjectAwareBranchScorer`, `OmniActorCritic`, `OmniRlTrainer`, `OmniWeightsMeta` | [OMNI.md](OMNI.md), [README](../crates/folo-omni/README.md) |
 | folo-bench | stress conditions, plans and scores of vision benchmarks, plus the 4-axis world-model and 6-axis unified Vision-World (`omni`) benchmark suites | api, core, data, vision | `Condition`, `plan`, `score`, `ENGINE_VERSION`, `world`, `WORLD_BENCH_ENGINE_VERSION`, `omni`, `OMNI_BENCH_ENGINE_VERSION` | [BENCH.md](BENCH.md), [README](../crates/folo-bench/README.md) |
@@ -356,8 +356,9 @@ and as folo-gpu kernels on a GPU. Box ops, NMS, box fusion (`vote`, `dfl`, `sebf
 optional [DFL-Rank scorer](notes/rank-decoder.md)
 (`nms/`, `fusion/`, `fusion/rank/`) and metrics work on plain slices
 ([METRICS.md](METRICS.md) defines mAP). The `Trainer` runs MODEL.md §8 end to end and reports through docs/API.md's
-event types; the `Predictor` evaluates the head candidate-first on both devices; `export::onnx` writes an opset-17
-graph that mirrors `forward`.
+event types; the `Predictor` evaluates the head candidate-first on both devices; `condense/` (`condense_file`,
+`condense_bytes`, `condense_model_file`) slims trained `.folo` checkpoints structurally without a teacher;
+`export::onnx` writes an opset-17 graph that mirrors `forward`.
 
 ### folo-world
 Action-conditioned flow-matching world models ([WORLD.md](WORLD.md)), built as a sibling to `folo-vision` (no dependency
@@ -506,7 +507,7 @@ trait as the HTTP handlers: the embedded `RealStore` / `MockStore`, or `proxy::H
 
 ### folo-cli
 The `folo` binary ([CLI.md](CLI.md)): `serve`, `describe`, `doctor`, `train`, `stop`, `val`, `predict`, `profile`, `export`,
-`quantize`, `bench`, `dataset check|stats|synth|convert|split|merge|filter|export`, `weights list|pull|tables|soup`, `cloud`,
+`quantize`, `bench`, `dataset check|stats|synth|convert|split|merge|filter|export`, `weights list|pull|tables|soup|condense`, `cloud`,
 `label`, `world` (`envs|synth|stats|check|pack|split|import|vae|train|eval|bench|rollout|plan|export|inspect`), `omni`
 (`synth|train|rl-train|rl-fit|detect|diagnose|rollout|plan|bench|readiness|export`), `rl`
 (`agents|base-models|register|envs|generate|train|runs|stop|policies`), and `mcp` (Model Context Protocol server over
