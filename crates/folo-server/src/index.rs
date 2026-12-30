@@ -2,12 +2,15 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use axum::http::StatusCode;
 use folo_api::{
     BBox, DatasetFormat, DatasetIssue, DatasetStats, Histogram, ImageInfo, ImagePage, IssueSeverity, Split,
     Splits,
 };
+use rayon::ThreadPool;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -42,68 +45,153 @@ pub struct Fingerprint {
 impl Fingerprint {
     /// Walks `dirs` recursively (skipping `exclude` and atomic temp files) to compute a [`Fingerprint`].
     pub fn of(dirs: &[PathBuf], exclude: &[PathBuf]) -> Fingerprint {
-        let (mut files, mut bytes, mut h) = (0, 0, 0xcbf2_9ce4_8422_2325u64);
-        let mut feed = |data: &[u8]| {
-            for &b in data {
-                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
+        Fingerprint::on(dirs, exclude, None, PROBE_BATCH)
+    }
+
+    /// [`Fingerprint::of`] on the threads of `pool` (`None` for [`probe_pool`]'s), `batch` entries at a time. Neither
+    /// changes the result.
+    fn on(dirs: &[PathBuf], exclude: &[PathBuf], pool: Option<&ThreadPool>, batch: usize) -> Fingerprint {
+        let visited = HashSet::new();
+        let mut w = Walk { exclude, pool, batch, visited, hash: FNV_OFFSET, files: 0, bytes: 0 };
         for dir in dirs {
             if !links::guard_allows_probe(dir) {
                 continue;
             }
-            feed(dir.to_string_lossy().as_bytes());
-            feed(&[u8::from(dir.exists())]);
-            let mut visited = HashSet::new();
-            fingerprint_walk(dir, dir, exclude, &mut visited, &mut feed, &mut files, &mut bytes);
+            w.feed(dir.to_string_lossy().as_bytes());
+            w.feed(&[u8::from(dir.exists())]);
+            w.visited.clear();
+            w.visit(dir, dir, Probe::of(dir, exclude));
         }
-        Fingerprint { files, bytes, hash: format!("{h:016x}") }
+        Fingerprint { files: w.files, bytes: w.bytes, hash: format!("{:016x}", w.hash) }
     }
 }
 
-fn fingerprint_walk(
-    root: &Path,
-    cur: &Path,
-    exclude: &[PathBuf],
-    visited: &mut HashSet<PathBuf>,
-    feed: &mut impl FnMut(&[u8]),
-    files: &mut u64,
-    bytes: &mut u64,
-) {
-    if excluded(cur, exclude) || !links::guard_allows_probe(cur) {
-        return;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Folders with fewer entries than this are read on the calling thread.
+const PROBE_PAR_MIN: usize = 64;
+
+/// Entries of one folder probed at a time, so that a huge folder's metadata is never in memory all at once.
+const PROBE_BATCH: usize = 4096;
+
+/// Most threads that read file metadata. More were hardly faster on a 28-thread PC, and 8 took 1.6 times as long.
+const PROBE_THREADS: usize = 16;
+
+/// The threads that read file metadata, started by the first large folder. They are not the global rayon pool's: a
+/// page of images must not wait behind CPU inference or the indexing of other datasets. `None` (read on the calling
+/// thread) when the system gives no threads.
+fn probe_pool() -> Option<&'static ThreadPool> {
+    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(PROBE_THREADS));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("folo-probe-{i}"))
+            .build()
+            .inspect_err(|e| tracing::warn!("no threads to check datasets with, so checks are slower: {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// What a [`Walk`] needs from the file system about one path.
+enum Probe {
+    /// Excluded, or refused by the read guard: leaves no trace in the hash.
+    Skipped,
+    Dir,
+    File {
+        len: u64,
+        mtime: u128,
+    },
+    /// Neither a file nor a folder (a socket, a device).
+    Other,
+    /// Its metadata cannot be read (a dangling link).
+    Unreadable,
+}
+
+impl Probe {
+    fn of(p: &Path, exclude: &[PathBuf]) -> Probe {
+        if excluded(p, exclude) || !links::guard_allows_probe(p) {
+            return Probe::Skipped;
+        }
+        match std::fs::metadata(p) {
+            Ok(md) if md.is_dir() => Probe::Dir,
+            Ok(md) if md.is_file() => Probe::File { len: md.len(), mtime: mtime_nanos(&md) },
+            Ok(_) => Probe::Other,
+            Err(_) => Probe::Unreadable,
+        }
     }
-    let rel = cur.strip_prefix(root).unwrap_or(cur);
-    match std::fs::metadata(cur) {
-        Ok(md) if md.is_dir() => {
-            feed(rel.to_string_lossy().as_bytes());
-            feed(b"/");
-            if std::fs::canonicalize(cur).is_ok_and(|c| !visited.insert(c)) {
-                return;
-            }
-            let Ok(rd) = std::fs::read_dir(cur) else { return };
-            let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-            for child in children {
-                fingerprint_walk(root, &child, exclude, visited, feed, files, bytes);
-            }
+}
+
+/// A [`Fingerprint`] being taken. Paths are hashed in sorted order, whatever order their probes finish in.
+struct Walk<'a> {
+    exclude: &'a [PathBuf],
+    pool: Option<&'a ThreadPool>,
+    batch: usize,
+    /// Folders seen below the current root, so that a link back up ends the walk.
+    visited: HashSet<PathBuf>,
+    hash: u64,
+    files: u64,
+    bytes: u64,
+}
+
+impl Walk<'_> {
+    fn feed(&mut self, data: &[u8]) {
+        for &b in data {
+            self.hash = (self.hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        Ok(md) if md.is_file() => {
-            feed(rel.to_string_lossy().as_bytes());
-            feed(&md.len().to_le_bytes());
-            feed(&mtime_nanos(&md).to_le_bytes());
-            *files += 1;
-            *bytes += md.len();
+    }
+
+    /// Probes `paths` (entries of one folder), in their order. This is nearly all of a fingerprint's time: one or two
+    /// system calls per file.
+    fn probe_all(&self, paths: &[PathBuf]) -> Vec<Probe> {
+        let exclude = self.exclude;
+        if paths.len() >= PROBE_PAR_MIN
+            && let Some(pool) = self.pool.or(probe_pool())
+        {
+            return pool.install(|| {
+                paths.par_iter().with_min_len(PROBE_PAR_MIN / 4).map(|p| Probe::of(p, exclude)).collect()
+            });
         }
-        Ok(_) => {}
-        Err(_) => {
-            feed(rel.to_string_lossy().as_bytes());
-            feed(b"!");
-            feed(&[u8::from(std::fs::symlink_metadata(cur).is_ok())]);
-            if let Ok(target) = std::fs::read_link(cur) {
-                feed(target.to_string_lossy().as_bytes());
+        paths.iter().map(|p| Probe::of(p, exclude)).collect()
+    }
+
+    /// Feeds `cur` and everything below it to the hash.
+    fn visit(&mut self, root: &Path, cur: &Path, probe: Probe) {
+        let rel = cur.strip_prefix(root).unwrap_or(cur).to_string_lossy();
+        match probe {
+            Probe::Skipped | Probe::Other => {}
+            Probe::Dir => {
+                self.feed(rel.as_bytes());
+                self.feed(b"/");
+                if std::fs::canonicalize(cur).is_ok_and(|c| !self.visited.insert(c)) {
+                    return;
+                }
+                let Ok(rd) = std::fs::read_dir(cur) else { return };
+                let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+                for batch in children.chunks(self.batch) {
+                    for (child, probe) in batch.iter().zip(self.probe_all(batch)) {
+                        self.visit(root, child, probe);
+                    }
+                }
             }
-            feed(b"\0");
+            Probe::File { len, mtime } => {
+                self.feed(rel.as_bytes());
+                self.feed(&len.to_le_bytes());
+                self.feed(&mtime.to_le_bytes());
+                self.files += 1;
+                self.bytes += len;
+            }
+            Probe::Unreadable => {
+                self.feed(rel.as_bytes());
+                self.feed(b"!");
+                self.feed(&[u8::from(std::fs::symlink_metadata(cur).is_ok())]);
+                if let Ok(target) = std::fs::read_link(cur) {
+                    self.feed(target.to_string_lossy().as_bytes());
+                }
+                self.feed(b"\0");
+            }
         }
     }
 }

@@ -167,6 +167,8 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, InferenceSp
     while let Some(field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
         let name = field.name().unwrap_or("").to_string();
         if name == "image" {
+            // The last one counts. Free an earlier one first, so that a request never holds two.
+            drop(image.take());
             image = Some(field.bytes().await.map_err(|e| Error::multipart("image", e))?.into());
             continue;
         }
@@ -315,10 +317,77 @@ async fn predict_stream() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::{Body, Bytes};
     use axum::http::StatusCode;
 
     use super::*;
     use crate::store::{NmsKind, PredictPostproc, check_predict_postproc};
+
+    /// A multipart request of `fields` whose body arrives in pieces of `piece` bytes, with a pause after each: without
+    /// one, multer drains the whole body into a single chunk.
+    async fn upload(fields: &[(&str, &[u8])], piece: usize) -> Multipart {
+        let mut body = Vec::new();
+        for (name, data) in fields {
+            body.extend_from_slice(
+                format!("--B\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"f\"\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--B--\r\n");
+        let mut pieces = body.chunks(piece).map(Bytes::copy_from_slice).collect::<Vec<_>>().into_iter();
+        let mut pause = false;
+        let stream = futures_util::stream::poll_fn(move |cx| {
+            pause = !pause;
+            if pause {
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(pieces.next().map(Ok::<_, std::io::Error>))
+        });
+        let req = Request::builder()
+            .header("content-type", "multipart/form-data; boundary=B")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        Multipart::from_request(req, &()).await.unwrap()
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len as u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn uploads_arrive_whole_however_they_are_cut() {
+        for len in [1, 4095, 4096, 300_001] {
+            let file = pattern(len);
+            for piece in [97, 4097, 64 * 1024, usize::MAX] {
+                let mp = upload(&[("model_id", b"m"), ("image", &file)], piece).await;
+                let (input, _) = parse_multipart(mp).await.unwrap();
+                let PredictSource::Upload(got) = input.source else { panic!("an upload") };
+                assert!(got == file, "{len} bytes in pieces of {piece}");
+            }
+        }
+        // The pauses do cut the file: otherwise this would test one chunk again and again.
+        let file = pattern(100_000);
+        let mut mp = upload(&[("image", &file)], 8192).await;
+        let mut field = mp.next_field().await.unwrap().unwrap();
+        let mut chunks = 0;
+        while let Some(chunk) = field.chunk().await.unwrap() {
+            chunks += usize::from(!chunk.is_empty());
+        }
+        assert!(chunks > 5, "{chunks}");
+    }
+
+    #[tokio::test]
+    async fn the_last_of_several_images_counts() {
+        let (first, last) = (pattern(50_000), pattern(20_000));
+        let mp = upload(&[("image", &first), ("model_id", b"m"), ("image", &last)], 8192).await;
+        let PredictSource::Upload(got) = parse_multipart(mp).await.unwrap().0.source else {
+            panic!("an upload")
+        };
+        assert!(got == last);
+    }
 
     #[test]
     fn json_inference_keeps_field_error_precedence() {

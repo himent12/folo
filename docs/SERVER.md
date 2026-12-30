@@ -130,9 +130,12 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
 ## Datasets, models and inference
 - The real store's datasets are read with folo-data (YOLO, COCO, and Pascal VOC auto-detected under `format: "auto"`)
   and indexed into a JSON cache under the data dir, invalidated by
-  file mtimes (`index.rs`, `Fingerprint`: file sizes and modification times under the dataset folder). On startup
-  `folo-index` checks and rebuilds registered datasets in parallel via rayon; image listings slice directly by split
-  range and page in a single pass, and issue listings filter and count in a single pass.
+  file mtimes (`index.rs`, `Fingerprint`: file sizes and modification times under the dataset folder). The first
+  request for a dataset last checked over 5 s ago takes its fingerprint again before it answers; requests that arrive
+  meanwhile get the index as it is. Folders of 64 entries or more are read on up to 16 threads of their own
+  (`folo-probe-*`), 4,096 entries at a time, and hashed in path order, so the hash does not depend on the threads. On
+  startup `folo-index` checks and rebuilds registered datasets in parallel via rayon; image listings slice directly by
+  split range and page in a single pass, and issue listings filter and count in a single pass.
 - Finished runs' checkpoints, `.folo` files under `<data dir>/models` and pulled published weights are its models
   (`models/`); in-memory metadata, file-ID, skipped-file and `/eval` caches use exact bounded LRU eviction
   (`MAX_META_CACHE = 4096`, `MAX_FILE_ID_CACHE = 4096`, `MAX_SKIPPED_CACHE = 512`, `MAX_EVAL_CACHE = 128`).
@@ -142,7 +145,9 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   `GET /api/models/{id}` and `GET /api/models/{id}/eval` support conditional weak-`ETag` (`304` / `412`) caching.
 - `POST /api/predict` and `POST /api/label/jobs/{id}/images` accept multipart requests up to 64 MiB.
   Both handlers consume each buffered `image` field as a `Vec<u8>`. This lets `Bytes` reuse the field's
-  allocation when uniquely owned and copy when necessary. Label metadata has a separate 4 MiB limit.
+  allocation when uniquely owned and copy when necessary. The buffer grows with the bytes that arrive: nothing is
+  reserved from `Content-Length`, so a stalled upload holds about what it has sent. Label metadata has a separate 4 MiB
+  limit.
 - `/predict`, `/val`, and `/models/{id}/profile` (`routes/infer.rs`) share centralized checkpoint-aware preset
   resolution (`folo_vision::preset::resolve_inference` via `InferenceSpec`), keeping a single-flight LRU of loaded,
   fused `Predictor`s (`engine.rs`, `PREDICTOR_CACHE` models). `/api/health` and `/api/system` advertise
@@ -284,6 +289,7 @@ labeling job read through the `Store` and graded by folo-bench. `Benches` is the
 |---|---|---|
 | `folo-system-probe` | `SystemProbe::default()` (`system.rs`) | One-shot setup of `sysinfo` CPU counters so `folo serve` binds without waiting ~150 ms. |
 | `folo-index` | `RealStore::open_with_cloud` (`real/mod.rs`) | Checks fingerprints and loads or rebuilds index caches for registered datasets in parallel (via rayon) on startup; exits once done. |
+| `folo-probe-<n>` | the first check of a folder with 64 entries or more (`index.rs`, `probe_pool`) | Up to 16 threads (one per CPU at most) that read file metadata for dataset fingerprints, apart from the global rayon pool so that a check never waits for CPU inference or indexing. They sleep between checks and live as long as the process. |
 | `folo-runs` | `Runs::ensure_worker` (`runs/queue.rs`) | Spawned lazily on the first local run; trains queued local runs one at a time in FIFO order. |
 | `folo-world-runs` | `WorldRuns::ensure_worker` (`world/runs/queue.rs`) | Spawned lazily on the first world training run; trains queued world runs one at a time in FIFO order. |
 | `folo-rl-runs` | `RlRuns::ensure_worker` (`rl/runs.rs`) | Spawned lazily on the first RL training run; trains queued multi-environment Dyna RL runs one at a time in FIFO order. |
@@ -329,12 +335,36 @@ instead. Tool calls go through the same `Store` methods as the HTTP handlers, an
 `folo-api` types through schemars, so they match the HTTP API. `HttpStore` does not follow event streams: the MCP
 layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.md).
 
+## Serving latency
+`cargo bench -p folo-server --bench serving` starts servers on loopback ports and times whole requests from a plain
+socket client. Name sections to run only those: `-- sse predict json images recheck`. Medians of five runs, each
+alternated with the revision before the change (Windows 11, 28 hardware threads, built with `--profile fast`, on a PC
+that other builds were using too, so read the ratios rather than the milliseconds):
+
+| Request | Before | After |
+|---|---:|---:|
+| page of images, dataset due for a check, 10,000 images and label files | 745 ms | 100 ms |
+| the same with 1,000 images and label files | 76 ms | 15 ms |
+| run metrics, gzip (888 KB of JSON) | 26.8 ms, 112 KB | 12.0 ms, 116 KB |
+| page of 1,000 images, gzip (340 KB of JSON) | 14.3 ms, 50.7 KB | 6.9 ms, 53.4 KB |
+
+- **Checks** gain from parallel file system calls. The files were in the system's cache; a cold disk or a network share
+  was not measured.
+- **gzip** runs at level 4 (`GZIP_LEVEL` in `lib.rs`). The table times whole requests, including the query, the JSON and
+  the socket. Compressing alone took 8.7 ms instead of 31.3 ms for the metrics and 4.4 ms instead of 12.4 ms for the
+  page of images, measured separately. Level 1 was faster still, but 48-64% larger than level 6.
+- **Uploads** (`-- predict`) include the client's own work: it copies the file into one request and sends it with
+  `TCP_NODELAY` on. Reserving the server's buffer from `Content-Length` made a 25 MB BMP 8-20% faster, but let a
+  stalled client hold memory it had not paid for. Collecting the chunks instead was safe and no faster than before.
+- **Live events** reached a loopback client in 0.1-0.2 ms (median) without `TCP_NODELAY`, so the plain HTTP listener does
+  not set it. Links with a real round trip were not measured.
+
 ## Tests
-`crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus three focused single-file binaries:
+`crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus four focused single-file binaries:
 - `api/` (`http.rs`, `runs.rs`, `datasets_models.rs`, `presets.rs`): HTTP/API endpoints across mock and real stores through `tower::ServiceExt::oneshot` (including real-store dataset, validation, preset/profile and prediction checks in `datasets_models.rs` and `presets.rs`, and real-store `folo2` training, validation, prediction and export in `runs.rs`), plus SSE, cloud mock offers, auth tokens, TLS, static files, CORS and compression (labeling and benchmark endpoint suites live in `label/` and `bench/`);
 - `real/` (`runs.rs`, `datasets.rs`, `queue_hw.rs`, `uploads.rs`, `weights_worker.rs`): the real store's runs, datasets, models, uploads, weights, worker transfers and inference end to end on tiny synthetic datasets;
 - `cloud/` (`lifecycle.rs`, `recovery.rs`, `swarm.rs`, `harness.rs`): the cloud control plane against in-process workers, including preemption recovery and Colab swarm lifecycles;
 - `label/` (`jobs.rs`, `runs.rs`, `video_splits.rs`, `video_holdout_guards.rs`) and `bench/` (`benchmarks.rs`, `external_loops.rs`, `agents_restarts.rs`): agent labeling (including video provenance and leakage-safe temporal splits) and vision benchmarks over HTTP, with scripted agents;
 - `world/` (`main.rs`, `regressions.rs`, `cloud_and_knobs.rs`, `cloud_sse_fallback.rs`, `latent_and_augment.rs`): world models end to end (`/api/world/*`) across mock and real stores, including cloud world training, SSE-to-REST fallback, latent VAE/augmentation knobs, and concurrency, budget, cache, PNG/JSON validation, and deletion regressions;
 - `rl/` (`main.rs`, `training.rs`): reinforcement learning and agent-generated procedural RL environments (`/api/rl/*`) across mock and real stores;
-- single files: `confined_diagnostics.rs`, `real_system.rs` and the ignored `label_live.rs`.
+- single files: `confined_diagnostics.rs`, `real_system.rs`, `serving_limits.rs` (the memory of stalled uploads, and dataset checks while the global rayon pool is busy) and the ignored `label_live.rs`.
