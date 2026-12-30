@@ -56,3 +56,7 @@ harness = false
 [[bench]]
 name = "checkpoint_io"
 harness = false
+
+[[bench]]
+name = "optim_quant"
+harness = false

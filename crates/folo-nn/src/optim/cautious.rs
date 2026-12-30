@@ -5,22 +5,7 @@
 
 use folo_core::{DType, Result, Tensor};
 
-use super::simd::{AdamWParams, SgdParams};
-
-#[inline]
-fn same_sign(u: f32, g: f32) -> bool {
-    (u > 0.0 && g > 0.0) || (u < 0.0 && g < 0.0)
-}
-
-#[inline]
-fn mask_f32(u: f32, g: f32) -> f32 {
-    if same_sign(u, g) { 1.0 } else { 0.0 }
-}
-
-#[inline]
-fn cautious_neg_step(n: usize, active: usize, step: f32) -> f32 {
-    ((n as f32) / (active.max(1) as f32)) * (-step)
-}
+use super::simd::muon_cautious_apply_slice;
 
 /// Generic (any-device / non-contiguous) cautious sign-agreement mask and on-device rescaling factor
 /// `n / max(active, 1)` with zero host readbacks.
@@ -32,118 +17,6 @@ pub(super) fn cautious_mask_and_scale_tensor(u: &Tensor, g: &Tensor) -> Result<(
     let mask = u.gt_scalar(0.0)?.mul(&g.gt_scalar(0.0)?)?.add(&u.lt_scalar(0.0)?.mul(&g.lt_scalar(0.0)?)?)?;
     let active = mask.sum_all()?.maximum(&Tensor::full_with([], 1.0, DType::F32, dev)?)?;
     Ok((mask, Tensor::full_with([], n as f64, DType::F32, dev)?.div(&active)?))
-}
-
-/// Zero-allocation CPU cautious AdamW step on contiguous `f32` slices, matching the generic tensor path bitwise.
-pub(super) fn adamw_cautious_slice(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], c: AdamWParams) {
-    let n = p.len();
-    assert_eq!((n, n, n), (g.len(), m.len(), v.len()));
-    if n == 0 {
-        return;
-    }
-    let mut active = 0usize;
-    for ((&gi, mi), vi) in g.iter().zip(m.iter_mut()).zip(v.iter_mut()) {
-        *mi = c.b1 * *mi + c.one_minus_b1 * gi;
-        *vi = c.b2 * *vi + c.one_minus_b2 * (gi * gi);
-        if same_sign(*mi / (vi.sqrt() / c.bc2_sqrt + c.eps), gi) {
-            active += 1;
-        }
-    }
-    let neg_step = cautious_neg_step(n, active, c.step_size);
-    for (((pi, &gi), &mi), &vi) in p.iter_mut().zip(g).zip(m.iter()).zip(v.iter()) {
-        if let Some(d) = c.decay {
-            *pi *= d;
-        }
-        let u = mi / (vi.sqrt() / c.bc2_sqrt + c.eps);
-        *pi += (u * mask_f32(u, gi)) * neg_step;
-    }
-}
-
-#[inline]
-fn sgd_cautious_slice<const DECOUPLED: bool>(
-    p: &mut [f32],
-    g: &[f32],
-    buf: Option<&mut [f32]>,
-    c: SgdParams,
-) {
-    let n = p.len();
-    assert_eq!(n, g.len());
-    if n == 0 {
-        return;
-    }
-    let has_wd = c.wd != 0.0;
-    let apply_p = |pi: &mut f32, u: f32, ref_g: f32, neg_lr: f32| {
-        let u_m = u * mask_f32(u, ref_g);
-        if DECOUPLED {
-            let decay = if has_wd && (!c.cautious_wd || u_m * *pi > 0.0) { c.wd * *pi } else { 0.0 };
-            *pi += u_m * neg_lr;
-            if has_wd {
-                *pi += -decay;
-            }
-        } else {
-            *pi += u_m * neg_lr;
-        }
-    };
-    let grad_of = |pi: f32, gi: f32| if !DECOUPLED && has_wd { gi + c.wd * pi } else { gi };
-    match buf {
-        Some(b) if c.mu != 0.0 => {
-            assert_eq!(n, b.len());
-            let mut active = 0usize;
-            for ((&pi, &gi), bi) in p.iter().zip(g).zip(b.iter_mut()) {
-                let d = grad_of(pi, gi);
-                *bi = c.mu * *bi + d;
-                let u = if c.nesterov { d + c.mu * *bi } else { *bi };
-                active += usize::from(same_sign(u, d));
-            }
-            let neg_lr = cautious_neg_step(n, active, c.lr);
-            for ((pi, &gi), &bi) in p.iter_mut().zip(g).zip(b.iter()) {
-                let d = grad_of(*pi, gi);
-                let u = if c.nesterov { d + c.mu * bi } else { bi };
-                apply_p(pi, u, d, neg_lr);
-            }
-        }
-        _ => {
-            let active = p
-                .iter()
-                .zip(g)
-                .filter(|&(&pi, &gi)| {
-                    let d = grad_of(pi, gi);
-                    same_sign(d, d)
-                })
-                .count();
-            let neg_lr = cautious_neg_step(n, active, c.lr);
-            for (pi, &gi) in p.iter_mut().zip(g) {
-                let d = grad_of(*pi, gi);
-                apply_p(pi, d, d, neg_lr);
-            }
-        }
-    }
-}
-
-/// Zero-allocation CPU cautious coupled-SGD step on contiguous `f32` slices, matching the generic path bitwise.
-pub(super) fn sgd_coupled_cautious_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
-    sgd_cautious_slice::<false>(p, g, buf, c);
-}
-
-/// Zero-allocation CPU cautious decoupled-SGD step on contiguous `f32` slices, matching the generic path bitwise.
-pub(super) fn sgd_decoupled_cautious_slice(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
-    sgd_cautious_slice::<true>(p, g, buf, c);
-}
-
-/// Zero-allocation CPU cautious Muon parameter update on contiguous `f32` slices:
-/// zeroes coordinates where `o` disagrees in sign with `g` and rescales active entries by
-/// `n / max(active, 1)`, matching the generic tensor path bitwise.
-pub(super) fn muon_cautious_apply_slice(p: &mut [f32], o: &[f32], g: &[f32], lr: f32) {
-    let n = p.len();
-    assert_eq!((n, n), (o.len(), g.len()));
-    if n == 0 {
-        return;
-    }
-    let active = o.iter().zip(g).filter(|&(&oi, &gi)| same_sign(oi, gi)).count();
-    let neg_step = cautious_neg_step(n, active, lr);
-    for ((pi, &oi), &gi) in p.iter_mut().zip(o).zip(g) {
-        *pi += (oi * mask_f32(oi, gi)) * neg_step;
-    }
 }
 
 /// Apply cautious Muon update `p -= lr * (n / max(active, 1)) * (o * I[same_sign(o, g)])` on any device,

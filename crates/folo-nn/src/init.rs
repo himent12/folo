@@ -119,24 +119,46 @@ pub fn orthogonal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<T
     Ok(Tensor::from_vec(out, shape)?)
 }
 
+/// Reflect the columns from `first` on of the row-major `mat` (`n` columns) by `I - beta * w * wᵀ`, where `w` is one
+/// in row `k`, `v[i]` in the rows `i` below it, and zero above.
+///
+/// Every column adds its terms from row `k` down, but all columns advance together, along the contiguous rows.
+fn apply_reflector(mat: &mut [f64], n: usize, k: usize, first: usize, beta: f64, v: &[f64], tau: &mut [f64]) {
+    #[inline(always)]
+    fn run(mat: &mut [f64], n: usize, k: usize, first: usize, beta: f64, v: &[f64], tau: &mut [f64]) {
+        let (_, rows) = mat.split_at_mut(k * n);
+        let (head, below) = rows.split_at_mut(n);
+        let (head, tau, v) = (&mut head[first..], &mut tau[first..n], &v[k + 1..]);
+        tau.copy_from_slice(head);
+        for (row, &v) in below.chunks_exact(n).zip(v) {
+            tau.iter_mut().zip(&row[first..]).for_each(|(t, &x)| *t += v * x);
+        }
+        for (t, x) in tau.iter_mut().zip(head) {
+            *t *= beta;
+            *x -= *t;
+        }
+        for (row, &v) in below.chunks_exact_mut(n).zip(v) {
+            row[first..].iter_mut().zip(&*tau).for_each(|(x, &t)| *x -= t * v);
+        }
+    }
+    /// The same operations, compiled for four lanes instead of two (and without FMA, which would round differently).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn run_avx2(mat: &mut [f64], n: usize, k: usize, first: usize, beta: f64, v: &[f64], tau: &mut [f64]) {
+        run(mat, n, k, first, beta, v, tau);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available, the only requirement of this function.
+        return unsafe { run_avx2(mat, n, k, first, beta, v, tau) };
+    }
+    run(mat, n, k, first, beta, v, tau);
+}
+
 fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f64> {
     debug_assert!(m >= n && a.len() == m * n);
-    macro_rules! apply_reflector {
-        ($mat:expr, $k:expr, $j_start:expr, $beta:expr) => {
-            for j in ($j_start)..n {
-                let mut dot = $mat[$k * n + j];
-                for i in ($k + 1)..m {
-                    dot += a[i * n + $k] * $mat[i * n + j];
-                }
-                let tau = $beta * dot;
-                $mat[$k * n + j] -= tau;
-                for i in ($k + 1)..m {
-                    $mat[i * n + j] -= tau * a[i * n + $k];
-                }
-            }
-        };
-    }
-
+    // Reflector `k` below the diagonal, and one dot product per column.
+    let (mut v, mut tau) = (vec![0.0f64; m], vec![0.0f64; n]);
     let (mut betas, mut r_diag) = (vec![0.0f64; n], vec![0.0f64; n]);
     for k in 0..n {
         let scale = (k..m).fold(0.0f64, |acc, i| acc.max(a[i * n + k].abs()));
@@ -157,7 +179,8 @@ fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f6
         }
         let beta = 2.0 / v_norm_sq;
         betas[k] = beta;
-        apply_reflector!(a, k, k + 1, beta);
+        (k + 1..m).for_each(|i| v[i] = a[i * n + k]);
+        apply_reflector(a, n, k, k + 1, beta, &v, &mut tau);
     }
 
     let mut q = vec![0.0f64; m * n];
@@ -166,7 +189,8 @@ fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f6
     }
     for k in (0..n).rev() {
         if betas[k] != 0.0 {
-            apply_reflector!(q, k, k, betas[k]);
+            (k + 1..m).for_each(|i| v[i] = a[i * n + k]);
+            apply_reflector(&mut q, n, k, k, betas[k], &v, &mut tau);
         }
     }
     for k in 0..n {
@@ -286,6 +310,75 @@ mod tests {
             a2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
         assert_ne!(a1, b1);
+    }
+
+    /// The thin QR with each reflector applied to one column after the other.
+    fn columnwise_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f64> {
+        let reflect = |mat: &mut [f64], v: &[f64], k: usize, first: usize, beta: f64| {
+            for j in first..n {
+                let mut dot = mat[k * n + j];
+                for i in k + 1..m {
+                    dot += v[i] * mat[i * n + j];
+                }
+                let tau = beta * dot;
+                mat[k * n + j] -= tau;
+                for i in k + 1..m {
+                    mat[i * n + j] -= tau * v[i];
+                }
+            }
+        };
+        let (mut betas, mut diag) = (vec![0.0f64; n], vec![0.0f64; n]);
+        for k in 0..n {
+            let scale = (k..m).fold(0.0f64, |acc, i| acc.max(a[i * n + k].abs()));
+            if scale == 0.0 {
+                continue;
+            }
+            let norm = scale * (k..m).map(|i| (a[i * n + k] / scale).powi(2)).sum::<f64>().sqrt();
+            let x0 = a[k * n + k];
+            diag[k] = if x0 >= 0.0 { -norm } else { norm };
+            let mut v_norm_sq = 1.0f64;
+            for i in k + 1..m {
+                a[i * n + k] /= x0 - diag[k];
+                v_norm_sq += a[i * n + k] * a[i * n + k];
+            }
+            betas[k] = 2.0 / v_norm_sq;
+            let v: Vec<f64> = (0..m).map(|i| a[i * n + k]).collect();
+            reflect(a, &v, k, k + 1, betas[k]);
+        }
+        let mut q: Vec<f64> = (0..m * n).map(|at| if at / n == at % n { 1.0 } else { 0.0 }).collect();
+        for k in (0..n).rev().filter(|&k| betas[k] != 0.0) {
+            let v: Vec<f64> = (0..m).map(|i| a[i * n + k]).collect();
+            reflect(&mut q, &v, k, k, betas[k]);
+        }
+        q.iter_mut().enumerate().for_each(|(at, x)| *x *= if diag[at % n] < 0.0 { -gain } else { gain });
+        q
+    }
+
+    #[test]
+    fn householder_qr_matches_columnwise_reflections_bit_for_bit() {
+        let mut rng = Rng::seed(124);
+        for (m, n) in [(1, 1), (2, 1), (5, 5), (9, 4), (17, 13), (40, 33), (64, 64), (130, 37)] {
+            for sparse in [false, true] {
+                let mut a: Vec<f64> = Tensor::randn([m, n], 0.0, 1.0, &mut rng)
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .into_iter()
+                    .map(f64::from)
+                    .collect();
+                if sparse {
+                    // A zero column and dependent ones.
+                    a.iter_mut().enumerate().filter(|(at, _)| at % n % 3 == 1).for_each(|(_, x)| *x = 0.0);
+                }
+                let (got, want) = (
+                    householder_qr_thin_q(&mut a.clone(), m, n, 1.7),
+                    columnwise_qr_thin_q(&mut a, m, n, 1.7),
+                );
+                assert!(
+                    got.iter().zip(&want).all(|(g, w)| g.to_bits() == w.to_bits()),
+                    "[{m}, {n}] {sparse}"
+                );
+            }
+        }
     }
 
     #[test]

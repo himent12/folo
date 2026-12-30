@@ -144,14 +144,19 @@ pub fn fuse_conv_bn(
         vec(running_var, "running_var")?,
     );
     let cb = conv_bias.map(|b| vec(b, "conv bias")).transpose()?;
-    let mut w = weight.to_dtype(DType::F32)?.to_vec::<f32>()?;
+    let src = weight.to_device(Device::Cpu)?.to_dtype(DType::F32)?;
+    let mut w = folo_core::cpu::take_buffer(src.numel());
     let (per, eps) = (w.len() / o.max(1), eps as f32);
+    let k: Vec<f32> = g.iter().zip(&rv).map(|(&g, &v)| g / (v + eps).sqrt()).collect();
+    src.with_f32_slice(|src| {
+        for (c, &k) in k.iter().enumerate() {
+            let at = c * per..(c + 1) * per;
+            w[at.clone()].iter_mut().zip(&src[at]).for_each(|(d, &v)| *d = v * k);
+        }
+    })?;
     let mut b = vec![0f32; o];
     for c in 0..o {
-        let k = g[c] / (rv[c] + eps).sqrt();
-        for v in &mut w[c * per..(c + 1) * per] {
-            *v *= k;
-        }
+        let k = k[c];
         b[c] = match &cb {
             Some(cb) => (cb[c] - rm[c]) * k + be[c],
             None => be[c] - rm[c] * k,

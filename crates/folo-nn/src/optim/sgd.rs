@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use folo_core::backend::OptimStep;
 use folo_core::{DType, Device, Tensor};
 
-use super::cautious::{
-    cautious_mask_and_scale_tensor, sgd_coupled_cautious_slice, sgd_decoupled_cautious_slice,
+use super::cautious::cautious_mask_and_scale_tensor;
+use super::simd::{
+    SgdParams, sgd_coupled_cautious_slice, sgd_coupled_slice, sgd_decoupled_cautious_slice,
+    sgd_decoupled_slice,
 };
-use super::simd::{SgdParams, sgd_coupled_slice, sgd_decoupled_slice};
 use super::{
     GradSource, OptimKind, Optimizer, ParamGroup, ParamPlan, check_grad_shape, collect_f16_shadow_indices,
     collect_state, cpu_fast_disjoint, impl_optim_basics, load_buffers, refresh_f16_shadows,

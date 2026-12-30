@@ -9,14 +9,13 @@ use rayon::prelude::*;
 use super::super::file::ModelFile;
 use super::super::meta::{FileKind, FloatDType, Metadata};
 use super::super::{Namespace, ensure_err, safetensors};
-use super::{HEADER, MARKER, Table, invalid};
+use super::fit::{Fit, fit};
+use super::{HEADER, MARKER, Packed, Table, invalid};
+use crate::optim::simd::check_finite_slice;
 use crate::{Error, Result};
 
 const MIN_PACK_ELEMENTS: usize = 4096;
 const MAX_GROUP_SIZE: usize = 128;
-const SPILL_FRAC: f64 = 0.008;
-const INIT_ITERS: usize = 10;
-const MIN_SCALE: f32 = 1e-7;
 
 /// Summary returned by [`pack_lut1_bytes`], [`pack_lut1_file`], and [`pack_lut1_path`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,18 +119,19 @@ fn ndtri(p: f64) -> f64 {
     }
 }
 
-fn nearest_code(book: &[f32], z: f32) -> usize {
-    let mut lo = 0usize;
-    let mut hi = book.len() - 1;
-    while lo < hi {
-        let mid = (lo + hi) >> 1;
-        if 2.0 * z > book[mid] + book[mid + 1] {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+/// Append `codes` as `bits`-wide little-endian fields, the first one in the lowest bits.
+pub(super) fn push_codes(out: &mut Vec<u8>, codes: &[u8], bits: u8) {
+    if bits == 8 {
+        return out.extend_from_slice(codes);
     }
-    lo
+    let bits = u32::from(bits);
+    // Eight codes fill `bits` whole bytes.
+    let (eights, rest) = codes.as_chunks::<8>();
+    let word = |codes: &[u8]| codes.iter().rev().fold(0u64, |w, &c| w << bits | u64::from(c));
+    for codes in eights {
+        out.extend_from_slice(&word(codes).to_le_bytes()[..bits as usize]);
+    }
+    out.extend_from_slice(&word(rest).to_le_bytes()[..(rest.len() * bits as usize).div_ceil(8)]);
 }
 
 /// Encode a 2-D `[O, I]` or 4-D `[O, I, H, W]` weight tensor into a validated weight-only LUT1
@@ -144,7 +144,7 @@ pub fn pack_lut1_block(weights: &[f32], shape: &[usize], bits: u8) -> Result<Vec
     );
     let len = shape.iter().copied().try_fold(1usize, usize::checked_mul).ok_or_else(invalid)?;
     ensure_err!(
-        weights.len() == len && weights.iter().all(|v| v.is_finite()),
+        weights.len() == len && check_finite_slice(weights),
         Invalid,
         "pack_lut1_block: expected {len} finite weights, got {}",
         weights.len()
@@ -156,116 +156,14 @@ pub fn pack_lut1_block(weights: &[f32], shape: &[usize], bits: u8) -> Result<Vec
     let escape = bits <= 5;
     let levels = (1usize << bits) - usize::from(escape);
 
-    // Initial RMS scale per group.
-    let mut sig = vec![MIN_SCALE; ngroups];
-    for (g, chunk) in weights.chunks_exact(group).enumerate() {
-        let mean_sq = chunk.iter().map(|&v| v * v).sum::<f32>() / group as f32;
-        sig[g] = mean_sq.sqrt().max(MIN_SCALE);
-    }
-
-    // Reserve exact F16 literals for the top SPILL_FRAC standardized magnitudes in low-bit layers.
-    let mut rare = vec![false; len];
-    if escape {
-        let mut abs_z = Vec::with_capacity(len);
-        for (g, chunk) in weights.chunks_exact(group).enumerate() {
-            let s = sig[g];
-            abs_z.extend(chunk.iter().map(|&v| (v / s).abs()));
-        }
-        let pos = ((len - 1) as f64 * (1.0 - SPILL_FRAC)).clamp(0.0, (len - 1) as f64);
-        let lo = pos.floor() as usize;
-        let hi = pos.ceil() as usize;
-        let (_, &mut lo_v, right) = abs_z.select_nth_unstable_by(lo, f32::total_cmp);
-        let cut = if hi == lo {
-            lo_v
-        } else {
-            let hi_v = right.iter().copied().fold(f32::INFINITY, f32::min);
-            lo_v + (hi_v - lo_v) * (pos - lo as f64) as f32
-        };
-        for (g, chunk) in weights.chunks_exact(group).enumerate() {
-            let s = sig[g];
-            let mut sum_sq = 0.0f32;
-            for (j, &v) in chunk.iter().enumerate() {
-                if (v / s).abs() > cut {
-                    rare[g * group + j] = true;
-                } else {
-                    sum_sq += v * v;
-                }
-            }
-            sig[g] = (sum_sq / group as f32).sqrt().max(MIN_SCALE);
-        }
-    }
-
-    // Alternating 1-D k-means codebook + per-group least-squares scale fit with F16 rounding.
+    // The codebook starts from the quantiles of a widened normal distribution.
     let spread = if levels <= 32 { 1.50 } else { 1.90 };
-    let mut book: Vec<f32> =
-        (0..levels).map(|i| (ndtri((i as f64 + 0.5) / levels as f64) * spread) as f32).collect();
-    let mut counts = vec![0usize; levels];
-    let mut sums = vec![0.0f64; levels];
-    let mut idx = vec![0usize; len];
-
-    for _ in 0..INIT_ITERS {
-        counts.fill(0);
-        sums.fill(0.0);
-        for (g, chunk) in weights.chunks_exact(group).enumerate() {
-            let s = sig[g];
-            let base = g * group;
-            for (j, &v) in chunk.iter().enumerate() {
-                if rare[base + j] {
-                    idx[base + j] = levels;
-                } else {
-                    let z = v / s;
-                    let c = nearest_code(&book, z);
-                    idx[base + j] = c;
-                    counts[c] += 1;
-                    sums[c] += f64::from(z);
-                }
-            }
-        }
-        for j in 0..levels {
-            let b = if counts[j] > 0 { (sums[j] / counts[j] as f64) as f32 } else { book[j] };
-            book[j] = f16::from_f32(b).to_f32();
-        }
-        if !book.windows(2).all(|w| w[0] <= w[1]) {
-            book.sort_by(f32::total_cmp);
-            for (g, chunk) in weights.chunks_exact(group).enumerate() {
-                let s = sig[g];
-                let base = g * group;
-                for (j, &v) in chunk.iter().enumerate() {
-                    if !rare[base + j] {
-                        idx[base + j] = nearest_code(&book, v / s);
-                    }
-                }
-            }
-        }
-        for (g, chunk) in weights.chunks_exact(group).enumerate() {
-            let base = g * group;
-            let (mut xy, mut yy) = (0.0f64, 0.0f64);
-            for (j, &v) in chunk.iter().enumerate() {
-                let c = idx[base + j];
-                if c < levels {
-                    let y = f64::from(book[c]);
-                    xy += f64::from(v) * y;
-                    yy += y * y;
-                }
-            }
-            let s = (xy / yy.max(1e-12)) as f32;
-            sig[g] = f16::from_f32(s.max(MIN_SCALE)).to_f32();
-        }
-    }
-
-    // Final index assignment & literal capture.
+    let start = (0..levels).map(|i| (ndtri((i as f64 + 0.5) / levels as f64) * spread) as f32).collect();
+    let Fit { book, scales, codes } = fit(weights, group, start, escape);
     let mut literals = Vec::new();
-    for (g, chunk) in weights.chunks_exact(group).enumerate() {
-        let s = sig[g];
-        let base = g * group;
-        for (j, &v) in chunk.iter().enumerate() {
-            if rare[base + j] {
-                idx[base + j] = levels;
-                literals.push(f16::from_f32(v));
-            } else {
-                idx[base + j] = nearest_code(&book, v / s);
-            }
-        }
+    if escape {
+        let marked = weights.iter().zip(&codes).filter(|&(_, &c)| usize::from(c) == levels);
+        literals.extend(marked.map(|(&v, _)| f16::from_f32(v)));
     }
 
     // Serialize header, F16 codebook, F16 scales, LSB-first packed indices, and F16 literals.
@@ -283,29 +181,16 @@ pub fn pack_lut1_block(weights: &[f32], shape: &[usize], bits: u8) -> Result<Vec
     for &b in &book {
         out.extend_from_slice(&f16::from_f32(b).to_le_bytes());
     }
-    for &s in &sig {
+    for &s in &scales {
         out.extend_from_slice(&f16::from_f32(s).to_le_bytes());
     }
-    let start_codes = out.len();
-    out.resize(start_codes + code_bytes, 0);
-    let mut bit_pos = 0usize;
-    let b_usize = usize::from(bits);
-    for &code in &idx {
-        let byte_i = start_codes + (bit_pos >> 3);
-        let shift = bit_pos & 7;
-        let v = (code as u16) << shift;
-        out[byte_i] |= (v & 0xff) as u8;
-        if shift + b_usize > 8 {
-            out[byte_i + 1] |= (v >> 8) as u8;
-        }
-        bit_pos += b_usize;
-    }
+    push_codes(&mut out, &codes, bits);
     for lit in literals {
         out.extend_from_slice(&lit.to_le_bytes());
     }
     let (parsed, parsed_shape) = Table::parse(&out)?;
     ensure_err!(parsed_shape == shape, Load, "LUT1 encoded shape mismatch");
-    parsed.validate_bytes(&out)?;
+    Packed::Lookup(parsed).validate(&out)?;
     Ok(out)
 }
 
@@ -323,39 +208,41 @@ fn pack_lut1_entries(meta: &Metadata, tensors: &[(String, Tensor)]) -> Result<Pa
         "pack_lut1 requires native fused F16 detection weights without folo.quant or folo.packing"
     );
     let nano_v1 = meta.arch == "folo-n";
-    let built: Vec<(String, Tensor, bool, usize)> = tensors
-        .par_iter()
-        .map(|(name, tensor)| -> Result<(String, Tensor, bool, usize)> {
-            ensure_err!(Namespace::of(name) == Namespace::Model, Metadata, "LUT1 expects model tensors");
-            ensure_err!(
-                tensor.dtype().is_float(),
-                Metadata,
-                "LUT1 expects floating-point tensors, got {} for `{name}`",
-                tensor.dtype()
-            );
-            let numel = tensor.numel();
-            let cpu_f32 = tensor.to_device(Device::Cpu)?.to_dtype(DType::F32)?;
-            let data = cpu_f32.to_vec::<f32>()?;
-            if let Some(bits) = lut1_bits(name, tensor.dims(), nano_v1) {
-                let block = pack_lut1_block(&data, tensor.dims(), bits)?;
-                let n = block.len();
-                Ok((name.clone(), Tensor::from_vec(block, [n])?, true, numel))
-            } else {
-                let mut f16_vals = Vec::with_capacity(data.len());
-                for &v in &data {
-                    ensure_err!(v.is_finite(), Invalid, "non-finite input tensor `{name}`");
-                    let h = f16::from_f32(v);
-                    ensure_err!(h.is_finite(), Invalid, "tensor `{name}` overflows F16 range (value {v})");
-                    f16_vals.push(h);
-                }
-                let f16_t = Tensor::from_vec(f16_vals, tensor.dims())?;
-                Ok((name.clone(), f16_t, false, numel))
+    let build = |(name, tensor): &(String, Tensor)| -> Result<(String, Tensor, bool, usize)> {
+        ensure_err!(Namespace::of(name) == Namespace::Model, Metadata, "LUT1 expects model tensors");
+        ensure_err!(
+            tensor.dtype().is_float(),
+            Metadata,
+            "LUT1 expects floating-point tensors, got {} for `{name}`",
+            tensor.dtype()
+        );
+        let numel = tensor.numel();
+        let data = tensor.to_device(Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?;
+        if let Some(bits) = lut1_bits(name, tensor.dims(), nano_v1) {
+            let block = pack_lut1_block(&data, tensor.dims(), bits)?;
+            let n = block.len();
+            Ok((name.clone(), Tensor::from_vec(block, [n])?, true, numel))
+        } else {
+            let mut f16_vals = Vec::with_capacity(data.len());
+            for &v in &data {
+                ensure_err!(v.is_finite(), Invalid, "non-finite input tensor `{name}`");
+                let h = f16::from_f32(v);
+                ensure_err!(h.is_finite(), Invalid, "tensor `{name}` overflows F16 range (value {v})");
+                f16_vals.push(h);
             }
-        })
-        .collect::<Result<Vec<_>>>()?;
+            let f16_t = Tensor::from_vec(f16_vals, tensor.dims())?;
+            Ok((name.clone(), f16_t, false, numel))
+        }
+    };
+    // By size, so large tensors tend to start early and few threads wait for one at the end.
+    let mut order: Vec<usize> = (0..tensors.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(tensors[i].1.numel()));
+    let mut built: Vec<_> = order.into_par_iter().with_max_len(1).map(|i| (i, build(&tensors[i]))).collect();
+    built.sort_by_key(|&(i, _)| i);
     let mut entries = Vec::with_capacity(built.len());
     let (mut packed_tensors, mut f16_tensors, mut total_params, mut packed_params) = (0, 0, 0, 0);
-    for (name, tensor, is_packed, numel) in built {
+    for (_, entry) in built {
+        let (name, tensor, is_packed, numel) = entry?;
         total_params += numel;
         if is_packed {
             packed_tensors += 1;

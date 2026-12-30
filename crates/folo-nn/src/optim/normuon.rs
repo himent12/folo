@@ -20,7 +20,7 @@ use folo_core::backend::OptimStep;
 use serde::{Deserialize, Serialize};
 
 use super::cpu_fast;
-use super::simd::sum_sq_f32_slice;
+use super::simd::{scale_div_slice, scale_slice, sum_sq_f32_slice};
 use crate::{Error, Result};
 
 /// Default second-moment EMA decay `beta2` for NorMuon (Li et al. 2025, arXiv:2510.05491).
@@ -148,16 +148,12 @@ pub(super) fn normuon_apply_slice(
         let nv = beta2 * *vi + one_minus_b2 * row_mean_sq;
         *vi = nv;
         let denom = (nv + eps).sqrt();
-        for x in row.iter_mut() {
-            *x /= denom;
-        }
+        scale_div_slice(row, 1.0, denom);
         hat_sq_sum += sum_sq_f32_slice(row, 1.0);
     }
 
     let scale = orig_sq_sum.sqrt() / (hat_sq_sum.sqrt() + eps);
-    for x in o.iter_mut() {
-        *x *= scale;
-    }
+    scale_slice(o, scale);
 }
 
 fn update_v_tensor(v: &Tensor, row_mean_sq: &Tensor, beta2: f32, one_minus_b2: f32) -> Result<()> {

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use folo_core::backend::OptimStep;
 use folo_core::{DType, Tensor};
 
-use super::cautious::{adamw_cautious_slice, cautious_mask_and_scale_tensor};
-use super::simd::{AdamWParams, adamw_slice};
+use super::cautious::cautious_mask_and_scale_tensor;
+use super::simd::{AdamWParams, adamw_cautious_slice, adamw_slice};
 use super::{
     GradSource, OptimContract, OptimKind, Optimizer, ParamGroup, ParamPlan, apply_group_contract,
     check_grad_shape, collect_state, cpu_fast_disjoint, group_contract, impl_optim_basics, load_buffers,
