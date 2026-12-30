@@ -194,8 +194,42 @@ fn finish_split(
     }
 }
 
+/// How a conv launch divides its work ([`plan_conv`]).
+pub(crate) struct ConvLaunch {
+    pub(crate) splits: usize,
+    chunk: usize,
+    pub(crate) batch: usize,
+}
+
+/// `(conv_mode, want_splits, allow_split)` of a conv launch.
+pub(crate) type SplitMode = (u32, Option<usize>, bool);
+
+/// Plans a conv launch on `bm × bn × bk` tiles; the tiles come from `plan_g`, the depth from `g`.
+pub(crate) fn plan_conv(
+    d: &super::Conv2dDesc,
+    (plan_g, g): (&crate::kernels::gemm::GemmDesc, &crate::kernels::gemm::GemmDesc),
+    (bm, bn, bk): (u32, u32, u32),
+    (conv_mode, want_splits, allow_split): SplitMode,
+    is_up2x: bool,
+) -> Result<ConvLaunch> {
+    let batch = if is_up2x {
+        d.n.checked_mul(4).ok_or_else(|| GpuError::Limit("conv_up2x batch overflows".into()))?
+    } else {
+        d.n * d.groups
+    };
+    let channels = if conv_mode == 1 { d.c_out } else { d.c_in };
+    let out_elems =
+        if is_up2x { prod(&[d.n, 4, channels, plan_g.n])? } else { prod(&[d.n, channels, plan_g.n])? };
+    let tiles = plan_g.n.div_ceil(bn as usize) * plan_g.m.div_ceil(bm as usize);
+    let (splits, chunk) =
+        if allow_split { plan(bk as usize, g.k, tiles, batch, out_elems, want_splits) } else { (1, g.k) };
+    Ok(ConvLaunch { splits, chunk, batch })
+}
+
 /// Shared split-K implicit-GEMM conv driver (`CONV_MODE` 1 forward/sites/residual/cat/up2x or 2 input-grad)
 /// for both regular GEMM and tensor-core dispatchers. Returns `Ok(false)` only if `build` declines.
+/// `y` may be one of the inputs: wgpu cannot bind a buffer for reading and writing in one dispatch, so the
+/// result then goes through a temporary.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_conv_split(
     ctx: &GpuContext,
@@ -210,7 +244,7 @@ pub(crate) fn run_conv_split(
         ConvExtra<'_>,
     ),
     (bm, bn, bk): (u32, u32, u32),
-    (conv_mode, want_splits, allow_split, max_z, out): (u32, Option<usize>, bool, usize, DType),
+    (mode, max_z, out): (SplitMode, usize, DType),
     build: impl FnOnce(
         &crate::kernels::gemm::GemmDesc,
         bool,
@@ -219,17 +253,8 @@ pub(crate) fn run_conv_split(
 ) -> Result<bool> {
     use crate::kernels::gemm::{BatchStrides, GemmBias, gemm_params, grid_mn};
     let is_up2x = matches!(extra, ConvExtra::Up2x { .. });
-    let batch = if is_up2x {
-        d.n.checked_mul(4).ok_or_else(|| GpuError::Limit("conv_up2x batch overflows".into()))?
-    } else {
-        d.n * d.groups
-    };
-    let channels = if conv_mode == 1 { d.c_out } else { d.c_in };
-    let out_elems =
-        if is_up2x { prod(&[d.n, 4, channels, plan_g.n])? } else { prod(&[d.n, channels, plan_g.n])? };
-    let tiles = plan_g.n.div_ceil(bn as usize) * plan_g.m.div_ceil(bm as usize);
-    let (splits, chunk) =
-        if allow_split { plan(bk as usize, g.k, tiles, batch, out_elems, want_splits) } else { (1, g.k) };
+    let (conv_mode, channels) = (mode.0, if mode.0 == 1 { d.c_out } else { d.c_in });
+    let ConvLaunch { splits, chunk, batch } = plan_conv(d, (plan_g, g), (bm, bn, bk), mode, is_up2x)?;
     if splits == 1 && matches!(extra, ConvExtra::Residual(_)) && ctx.caps().max_storage_buffers < 5 {
         return Err(GpuError::Unsupported("conv2d_add: 5 storage buffers per shader stage"));
     }
@@ -252,6 +277,17 @@ pub(crate) fn run_conv_split(
     } else {
         None
     };
+    let read = |b: &wgpu::Buffer| b == y;
+    let aliased = bias.is_some_and(read)
+        || (part.is_none() && (read(a) || read(b)))
+        || match extra {
+            ConvExtra::Sites(b) => part.is_none() && read(b),
+            ConvExtra::Residual(b) => read(b),
+            ConvExtra::Cat { rest, .. } => part.is_none() && rest.into_iter().any(read),
+            ConvExtra::None | ConvExtra::Up2x { .. } => false,
+        };
+    let tmp = if aliased { Some(ctx.alloc(out.bytes(final_elems))?) } else { None };
+    let (dst, y) = (y, tmp.as_ref().map_or(y, |t| t.raw()));
     if let ConvExtra::Cat { table, .. } = extra {
         p = p.at(CAT_WORD);
         for v in table {
@@ -275,6 +311,9 @@ pub(crate) fn run_conv_split(
     if let Some(buf) = &part {
         let act = if conv_mode == 1 { d.act } else { UnaryOp::Identity };
         finish_split(ctx, splits, final_elems, g.n, channels, act, out, buf.raw(), bias, extra, y)?;
+    }
+    if tmp.is_some() {
+        ctx.copy(y, 0, dst, 0, out.bytes(final_elems) as u64);
     }
     Ok(true)
 }
@@ -306,7 +345,7 @@ pub(crate) fn dispatch_gemm_conv(
         ohow,
         bufs,
         tile,
-        (conv_mode, want_splits, allow_split, u32::MAX as usize, d.dtype),
+        ((conv_mode, want_splits, allow_split), u32::MAX as usize, d.dtype),
         |g, split, extra| {
             let vc = !(matches!(extra, ConvExtra::Up2x { .. }) && !split) && g.n.is_multiple_of(4);
             let spec = matmul_spec(base_spec(g, cfg), g, tile, (g.k.is_multiple_of(4), false, vc), conv_mode)

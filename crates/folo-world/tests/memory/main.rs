@@ -9,7 +9,7 @@ pub(crate) mod common;
 mod memory_fixture;
 mod rollout_and_contracts;
 
-use memory_fixture::{assert_memory_swap, delayed_cue_dataset, eval_delayed_cue, train_delayed_cue};
+use memory_fixture::{assert_learns_recall, delayed_cue_dataset, eval_delayed_cue, train_delayed_cue};
 use std::sync::Mutex;
 
 use common::{
@@ -183,16 +183,10 @@ fn config_memory_channels_cell_finite_diff_and_ode_substep_contract() {
 
 #[test]
 fn delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control() {
-    let (ds, red, blue, gray) = delayed_cue_dataset(8, "noop");
-    let (smse, spsnr, _, _) =
-        eval_delayed_cue(&train_delayed_cue(&ds, tiny_cfg(8, 2, 2).with_memory_channels(0), 85), &red, &blue);
-    let mem_model = train_delayed_cue(&ds, tiny_cfg(8, 2, 2).with_memory_channels(16), 85);
-    let (mmse, mpsnr, mred, mblue) = eval_delayed_cue(&mem_model, &red, &blue);
-    assert!(
-        mmse < smse * 0.5 && mpsnr > spsnr + 3.0 && mred > 60.0 && mblue < -60.0,
-        "mmse={mmse} smse={smse}"
-    );
-    assert_memory_swap(&mem_model, &red, &blue, &gray, [1, 16, 1, 1]);
+    let task = delayed_cue_dataset(8, "noop");
+    let stateless = train_delayed_cue(&task.0, tiny_cfg(8, 2, 2).with_memory_channels(0), 85);
+    let memory = tiny_cfg(8, 2, 2).with_memory_channels(16);
+    assert_learns_recall(&task, memory, eval_delayed_cue(&stateless, &task.1, &task.2), [1, 16, 1, 1]);
 }
 
 #[test]

@@ -60,8 +60,8 @@ fn unfused_norm_res_affine(
 
 #[test]
 fn norm_residual_and_gated_add_poison_guard_and_no_f16_fallback() {
-    let Some((_lock, ctx, dev)) = shared_gpu_locked() else { return };
     let _poison = PoisonGuard::enable();
+    let Some((_lock, ctx, dev)) = shared_gpu_locked() else { return };
     let _ng = no_grad();
     let mut rng = Rng::seed(9901);
 

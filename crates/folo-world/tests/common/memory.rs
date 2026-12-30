@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{Action, ActionSpace, EpisodeTransitions, InMemoryEpisode, InMemoryWorldDataset};
+use folo_data::world::{
+    Action, ActionSpace, EpisodeTransitions, FrameNormalize, InMemoryEpisode, InMemoryWorldDataset,
+    SequenceLoader, SequenceLoaderConfig,
+};
 use folo_data::{Image, Split};
 use folo_nn::Module;
 use folo_world::{
@@ -69,13 +72,17 @@ fn rb_diff(img: &Image) -> f32 {
     (r - b) / (img.width * img.height) as f32
 }
 
+/// Noise draws each recall is averaged over: every step starts from pure noise.
+const NOISE_DRAWS: u64 = 4;
+
+/// Mean MSE of the revealed frame, its PSNR, and the mean red - blue gaps after a red and after a blue cue.
 pub fn eval_delayed_cue(model: &FlowWorldModel, red: &Image, blue: &Image) -> (f64, f64, f32, f32) {
     let clone_m = model.clone_structure(1).unwrap();
     copy_module_tensors(&clone_m, model);
     let mut eng = RolloutEngine::new(clone_m, SampleConfig::new(OdeSolver::Euler, 1), 9001).unwrap();
     let (mut mse_sum, mut rb) = (0.0, [0.0f32; 2]);
-    for (i, cue) in [red, blue].iter().enumerate() {
-        eng.reset_frames(std::slice::from_ref(*cue), Some(9001)).unwrap();
+    for (draw, (i, cue)) in (0..NOISE_DRAWS).flat_map(|d| [(d, (0, red)), (d, (1, blue))]) {
+        eng.reset_frames(std::slice::from_ref(cue), Some(9001 + draw)).unwrap();
         let mut pred7 = None;
         for step in 0..7 {
             let out = eng.step(&Action::Discrete(if step == 6 { 1 } else { 0 })).unwrap();
@@ -85,9 +92,9 @@ pub fn eval_delayed_cue(model: &FlowWorldModel, red: &Image, blue: &Image) -> (f
         }
         let p = pred7.unwrap();
         mse_sum += frame_mse(&p, cue);
-        rb[i] = rb_diff(&p);
+        rb[i] += rb_diff(&p) / NOISE_DRAWS as f32;
     }
-    let mse = mse_sum * 0.5;
+    let mse = mse_sum / (2 * NOISE_DRAWS) as f64;
     (mse, if mse <= 1e-12 { 100.0 } else { -10.0 * mse.log10() }, rb[0], rb[1])
 }
 
@@ -96,6 +103,63 @@ pub fn train_delayed_cue(
     model: WorldModelConfig,
     epochs: u32,
 ) -> FlowWorldModel {
+    let mut tr = delayed_cue_trainer(ds, model, epochs);
+    tr.train().unwrap();
+    tr.into_model()
+}
+
+/// Train a model with memory until it recalls the cue, both in a rollout and from its memory alone
+/// ([`memory_swap`]), and fail if it does not within 250 epochs. `stateless` is [`eval_delayed_cue`] of a model
+/// without memory, `shape` the memory's.
+///
+/// No fixed number of epochs would do. Without memory the best guess is the mean of both cues, and how long training
+/// stays there depends on the last bit of the gradients: noise of 1 ULP moves the way out by dozens of epochs, and
+/// for a while after it a step can still undo what was learned. The cue is not in the model's input when it is
+/// revealed, so a model whose memory does not work cannot pass at any epoch.
+#[track_caller]
+pub fn assert_learns_recall(
+    (ds, red, blue, gray): &(Arc<InMemoryWorldDataset>, Image, Image, Image),
+    model: WorldModelConfig,
+    stateless: (f64, f64, f32, f32),
+    shape: [usize; 4],
+) {
+    const EPOCHS: u32 = 250;
+    let mut tr = delayed_cue_trainer(ds, model, EPOCHS);
+    let loader = SequenceLoader::new(
+        ds.clone(),
+        SequenceLoaderConfig {
+            batch_size: 2,
+            context_len: 2,
+            rollout_len: 9,
+            size: [8, 8],
+            u8_frames: false,
+            normalize: FrameNormalize::NegOneToOne,
+            workers: 0,
+            seed: 42,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut last = String::from("the loss never fell below 0.01");
+    for batch in (0..EPOCHS).flat_map(|epoch| loader.epoch(epoch)) {
+        tr.model().train();
+        // A model that ignores its memory stays at 0.046.
+        if tr.step_batch(&batch.unwrap()).unwrap().flow >= 0.01 {
+            continue;
+        }
+        let (mse, psnr, r, b) = eval_delayed_cue(tr.model(), red, blue);
+        last = format!("mse {mse} (stateless {}), red {r}, blue {b}", stateless.0);
+        if mse < stateless.0 * 0.5 && psnr > stateless.1 + 3.0 && r > 60.0 && b < -60.0 {
+            match memory_swap(tr.model(), red, blue, gray, shape) {
+                Ok(()) => return,
+                Err(swap) => last = format!("{last}; {swap}"),
+            }
+        }
+    }
+    panic!("no recall after {EPOCHS} epochs: {last}");
+}
+
+fn delayed_cue_trainer(ds: &Arc<InMemoryWorldDataset>, model: WorldModelConfig, epochs: u32) -> WorldTrainer {
     let cfg = WorldTrainConfig {
         model,
         flow: FlowObjectiveConfig {
@@ -119,46 +183,46 @@ pub fn train_delayed_cue(
         seed: 42,
         ..tiny_train_cfg(8, 2, 2, epochs)
     };
-    let mut tr = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
-    tr.train().unwrap();
-    tr.into_model()
+    WorldTrainer::new(cfg, ds.clone(), None).unwrap()
 }
 
-#[track_caller]
-pub fn assert_memory_swap(
+/// Whether the memory alone decides what is recalled: the same gray context, action and noise must give red with the
+/// memory of a red cue, blue with that of a blue one, and neither without memory.
+fn memory_swap(
     model: &FlowWorldModel,
     red: &Image,
     blue: &Image,
     gray: &Image,
     shape: [usize; 4],
-) {
+) -> Result<(), String> {
     model.eval();
     let _ng = no_grad();
-    let (scfg, z0) =
-        (SampleConfig::new(OdeSolver::Euler, 1), Tensor::randn([1, 3, 8, 8], 0.0, 1.0, &mut Rng::seed(707)));
-    let (a_cor, a_rev) = (t_u32(&[0, 0], [1, 2]), t_u32(&[0, 1], [1, 2]));
+    let scfg = SampleConfig::new(OdeSolver::Euler, 1);
+    let noise = |rng: &mut Rng| Tensor::randn([1, 3, 8, 8], 0.0, 1.0, rng);
+    // No action precedes the first step: 2 is the null token, as in training and rollouts.
+    let (a_first, a_cor, a_rev) = (t_u32(&[2, 0], [1, 2]), t_u32(&[0, 0], [1, 2]), t_u32(&[0, 1], [1, 2]));
     let to_ctx = |imgs: &[Image]| {
         folo_world::images_to_context_tensor(imgs, 2, [8, 8], Device::Cpu, DType::F32).unwrap()
     };
     let ctx_gg = to_ctx(&[gray.clone(), gray.clone()]);
-    let harvest = |cue: &Image| {
+    let harvest = |cue: &Image, rng: &mut Rng| {
         let (c0, c1) = (to_ctx(std::slice::from_ref(cue)), to_ctx(&[cue.clone(), gray.clone()]));
         let mut h = None;
         for step in 0..6 {
-            let ctx = match step {
-                0 => &c0,
-                1 => &c1,
-                _ => &ctx_gg,
+            let (ctx, act) = match step {
+                0 => (&c0, &a_first),
+                1 => (&c1, &a_cor),
+                _ => (&ctx_gg, &a_cor),
             };
-            h = sample_next_frame_from_noise_with_memory(model, ctx, &a_cor, &z0, h.as_ref(), &scfg)
+            h = sample_next_frame_from_noise_with_memory(model, ctx, act, &noise(rng), h.as_ref(), &scfg)
                 .unwrap()
                 .memory;
         }
         h.unwrap()
     };
-    let eval_h = |h: &Tensor| {
+    let eval_h = |h: &Tensor, z0: &Tensor| {
         let img = folo_world::neg_one_tensor_to_image(
-            &sample_next_frame_from_noise_with_memory(model, &ctx_gg, &a_rev, &z0, Some(h), &scfg)
+            &sample_next_frame_from_noise_with_memory(model, &ctx_gg, &a_rev, z0, Some(h), &scfg)
                 .unwrap()
                 .frame,
         )
@@ -166,13 +230,22 @@ pub fn assert_memory_swap(
         let rb = rb_diff(&img);
         (img, rb)
     };
-    let ((ir, cr), (ib, cb), (iz, _)) =
-        (eval_h(&harvest(red)), eval_h(&harvest(blue)), eval_h(&Tensor::zeros(shape)));
-    assert!(cr > 60.0 && cb < -60.0 && (cr - cb) > 140.0, "counterfactual swap: cr={cr}, cb={cb}");
-    assert!(
-        0.5 * (frame_mse(&ir, red) + frame_mse(&ib, blue))
-            < 0.25 * 0.5 * (frame_mse(&iz, red) + frame_mse(&iz, blue))
-    );
+    // Red - blue gaps with the red and the blue memory, and the errors with them and without any.
+    let (mut cr, mut cb, mut mse, mut mse_zero) = (0.0, 0.0, 0.0, 0.0);
+    for draw in 0..NOISE_DRAWS {
+        let rng = &mut Rng::seed(707 + draw);
+        let (hr, hb, z0) = (harvest(red, rng), harvest(blue, rng), noise(rng));
+        let ((ir, r), (ib, b), (iz, _)) =
+            (eval_h(&hr, &z0), eval_h(&hb, &z0), eval_h(&Tensor::zeros(shape), &z0));
+        cr += r / NOISE_DRAWS as f32;
+        cb += b / NOISE_DRAWS as f32;
+        mse += frame_mse(&ir, red) + frame_mse(&ib, blue);
+        mse_zero += frame_mse(&iz, red) + frame_mse(&iz, blue);
+    }
+    if cr > 60.0 && cb < -60.0 && (cr - cb) > 140.0 && mse < 0.25 * mse_zero {
+        return Ok(());
+    }
+    Err(format!("counterfactual swap: cr={cr}, cb={cb}, mse {mse} vs {mse_zero} without memory"))
 }
 
 pub struct BpttBatch {

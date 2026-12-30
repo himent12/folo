@@ -12,7 +12,7 @@ use std::cell::RefCell;
 
 use smallvec::SmallVec;
 
-use super::{ChannelEpilogue, ConvGeom, ConvInput, valid_cols};
+use super::{ChannelEpilogue, ConvGeom, ConvInput};
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 use crate::backend::UnaryOp;
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -310,12 +310,14 @@ fn dot_scalar_strided<const S: usize>(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-pub(in super::super) fn precompute_kx_cols(g: &ConvGeom) -> SmallVec<[(isize, std::ops::Range<usize>); 8]> {
-    let (sw, pw, dw) = (g.p.stride[1] as isize, g.p.padding[1] as isize, g.p.dilation[1] as isize);
+/// For each kernel column, the output columns whose tap is inside the input, and the input column the first of them
+/// reads (0 if there are none). Safe for every geometry [`crate::backend::Conv2dParams::output_hw`] accepts.
+pub(in super::super) fn precompute_kx_cols(g: &ConvGeom) -> SmallVec<[(usize, std::ops::Range<usize>); 8]> {
+    let (sw, pw, dw) = (g.p.stride[1], g.p.padding[1], g.p.dilation[1]);
     (0..g.kw)
         .map(|kx| {
-            let d = kx as isize * dw - pw;
-            (d, valid_cols(g.ow, sw, d, g.w as isize))
+            let cols = valid_cols_u(g.ow, sw, kx * dw, pw, g.w);
+            (if cols.is_empty() { 0 } else { cols.start * sw + kx * dw - pw }, cols)
         })
         .collect()
 }
@@ -591,9 +593,9 @@ pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mu
                     for ky in 0..g.kh {
                         let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
                         let xrow = &mut gxp[iy * g.w..(iy + 1) * g.w];
-                        for (kx, (d, r)) in kx_cols.iter().enumerate().filter(|(_, (_, r))| !r.is_empty()) {
-                            let base = (r.start as isize * sw as isize + *d) as usize;
-                            mul_add_dispatch(xrow, &grow[r.clone()], sw, base, wk[ky * g.kw + kx], avx2);
+                        for (kx, (base, r)) in kx_cols.iter().enumerate().filter(|(_, (_, r))| !r.is_empty())
+                        {
+                            mul_add_dispatch(xrow, &grow[r.clone()], sw, *base, wk[ky * g.kw + kx], avx2);
                         }
                     }
                 }
@@ -602,14 +604,67 @@ pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mu
     });
 }
 
+/// The weight gradient of one pair of channels. Taps outside the input are skipped, not multiplied by zero, so
+/// infinities and NaNs reach only the weights that see them, and no geometry needs scratch.
+pub(in super::super) struct PlaneWgrad<'a> {
+    g: &'a ConvGeom,
+    kx_cols: SmallVec<[(usize, std::ops::Range<usize>); 8]>,
+    avx2: bool,
+    #[cfg(target_arch = "x86_64")]
+    k3_avx2: bool,
+}
+
+impl<'a> PlaneWgrad<'a> {
+    pub(in super::super) fn new(g: &'a ConvGeom) -> Self {
+        PlaneWgrad {
+            g,
+            kx_cols: precompute_kx_cols(g),
+            avx2: has_avx2(),
+            #[cfg(target_arch = "x86_64")]
+            k3_avx2: crate::cpu::has_avx2_fma()
+                && (g.kh, g.kw) == (3, 3)
+                && g.p.stride[1] == 1
+                && g.p.dilation[1] == 1,
+        }
+    }
+
+    /// Add `Σ gp[oy, ox] · xp[iy, ix]` of every tap to the `[KH, KW]` kernel `gk`.
+    pub(in super::super) fn add(&self, xp: &[f32], gp: &[f32], gk: &mut [f32]) {
+        let g = self.g;
+        #[cfg(target_arch = "x86_64")]
+        if self.k3_avx2 {
+            // SAFETY: AVX2+FMA detected by `new`.
+            let sums = unsafe { avx2::wgrad_k3_avx2(xp, gp, g) };
+            return gk.iter_mut().zip(sums).for_each(|(v, s)| *v += s);
+        }
+        let ([sh, sw], ph, dh) = (g.p.stride, g.p.padding[0], g.p.dilation[0]);
+        for ky in 0..g.kh {
+            for (kx, (base, cols)) in self.kx_cols.iter().enumerate().filter(|(_, (_, c))| !c.is_empty()) {
+                let mut acc = 0f32;
+                for oy in 0..g.oh {
+                    let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
+                    let xrow = &xp[iy * g.w..(iy + 1) * g.w];
+                    acc += dot_dispatch(
+                        &gp[oy * g.ow..(oy + 1) * g.ow][cols.clone()],
+                        xrow,
+                        sw,
+                        *base,
+                        self.avx2,
+                    );
+                }
+                gk[ky * g.kw + kx] += acc;
+            }
+        }
+    }
+}
+
 pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mut [f32], g: &ConvGeom) {
     let (mult, hw, ohw, khw) = (g.o / g.c, g.h * g.w, g.ohw(), g.kh * g.kw);
     if g.n == 0 || g.o == 0 || khw == 0 || ohw == 0 || hw == 0 {
         gw.fill(0.0);
         return;
     }
-    let ([sh, sw], [ph, _], [dh, _]) = (g.p.stride, g.p.padding, g.p.dilation);
-    let (kx_cols, avx2) = (precompute_kx_cols(g), has_avx2());
+    let plane = PlaneWgrad::new(g);
     let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
     let per_task =
         DW_TASK_OUTPUTS.div_ceil(g.n * ohw).min(g.o.div_ceil(4 * rayon::current_num_threads())).max(1);
@@ -617,27 +672,9 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
         for (p, gk) in gks.chunks_mut(khw).enumerate() {
             gk.fill(0.0);
             let oc = t * per_task + p;
-            let ic = oc / mult;
             for img in 0..g.n {
-                let (xp, gp) = (&x[(img * g.c + ic) * hw..][..hw], &gy[(img * g.o + oc) * ohw..][..ohw]);
-                for ky in 0..g.kh {
-                    for (kx, (d, cols)) in kx_cols.iter().enumerate().filter(|(_, (_, c))| !c.is_empty()) {
-                        let base = (cols.start as isize * sw as isize + *d) as usize;
-                        let mut acc = 0f32;
-                        for oy in 0..g.oh {
-                            let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
-                            let xrow = &xp[iy * g.w..(iy + 1) * g.w];
-                            acc += dot_dispatch(
-                                &gp[oy * g.ow..(oy + 1) * g.ow][cols.clone()],
-                                xrow,
-                                sw,
-                                base,
-                                avx2,
-                            );
-                        }
-                        gk[ky * g.kw + kx] += acc;
-                    }
-                }
+                let xp = &x[(img * g.c + oc / mult) * hw..][..hw];
+                plane.add(xp, &gy[(img * g.o + oc) * ohw..][..ohw], gk);
             }
         }
     });

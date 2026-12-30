@@ -4,42 +4,28 @@
 use super::ConvGeom;
 use crate::cpu::gemm::{Operand, pack_rows_into_panels};
 
-/// Copy one output row segment of the unfolded input: input row `iy` of `plane`, output columns `ox0..ox0 + len`,
-/// kernel column offset `dx` (already includes `-pad`). Writes `dst[t * stride]`.
+/// Copy one output row segment of the unfolded input into `dst`: input row `iy` of `plane`, output columns
+/// `ox0..ox0 + dst.len()`, kernel column offset `dx` (already includes `-pad`). Zero outside the input.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn im2col_segment(
-    plane: &[f32],
-    g: &ConvGeom,
-    iy: isize,
-    dx: isize,
-    ox0: usize,
-    len: usize,
-    dst: &mut [f32],
-    stride: usize,
-) {
+fn im2col_segment(plane: &[f32], g: &ConvGeom, iy: isize, dx: isize, ox0: usize, dst: &mut [f32]) {
     let sw = g.p.stride[1] as isize;
     if iy < 0 || iy >= g.h as isize {
-        (0..len).for_each(|t| dst[t * stride] = 0.0);
-        return;
+        return dst.fill(0.0);
     }
     let row = &plane[iy as usize * g.w..(iy as usize + 1) * g.w];
     let ix0 = ox0 as isize * sw + dx;
-    let r = super::valid_cols(len, sw, ix0, g.w as isize);
-    let (lo, hi) = (r.start, r.end);
-    (0..lo).for_each(|t| dst[t * stride] = 0.0);
-    if stride == 1 && sw == 1 && hi > lo {
-        let s = (ix0 + lo as isize) as usize;
-        dst[lo..hi].copy_from_slice(&row[s..s + (hi - lo)]);
-    } else if stride == 1 && sw == 2 && hi > lo {
-        let s = (ix0 + lo as isize * 2) as usize;
-        copy_stride2(&row[s..], &mut dst[lo..hi]);
-    } else {
-        for t in lo..hi {
-            dst[t * stride] = row[(ix0 + t as isize * sw) as usize];
-        }
+    let r = super::valid_cols(dst.len(), sw, ix0, g.w as isize);
+    dst[..r.start].fill(0.0);
+    dst[r.end..].fill(0.0);
+    if r.is_empty() {
+        return;
     }
-    (hi..len).for_each(|t| dst[t * stride] = 0.0);
+    let (row, dst) = (&row[(ix0 + r.start as isize * sw) as usize..], &mut dst[r]);
+    match sw {
+        1 => dst.copy_from_slice(&row[..dst.len()]),
+        2 => copy_stride2(row, dst),
+        _ => dst.iter_mut().zip(row.iter().step_by(sw as usize)).for_each(|(d, &v)| *d = v),
+    }
 }
 
 /// Copy `dst[t] = src[2 * t]` for `t < dst.len()` using AVX2 or Wasm SIMD128 when available.
@@ -112,16 +98,8 @@ impl Operand for Im2Col<'_> {
             let (mut oy, mut ox, mut t) = (o0 / g.ow, o0 % g.ow, 0);
             while t < w {
                 let len = (g.ow - ox).min(w - t);
-                im2col_segment(
-                    plane,
-                    g,
-                    oy as isize * sh - ph + ky * dh,
-                    kx * dw - pw,
-                    ox,
-                    len,
-                    &mut d[t..],
-                    1,
-                );
+                let iy = oy as isize * sh - ph + ky * dh;
+                im2col_segment(plane, g, iy, kx * dw - pw, ox, &mut d[t..t + len]);
                 t += len;
                 ox = 0;
                 oy += 1;

@@ -60,7 +60,7 @@ fn direct_bound(_: &[f32], _: &[f32], g: &ConvGeom, want: &[(f64, f64)]) -> (Vec
 }
 
 /// Walk every valid `(yi, xi, wi)` tap for `g` (shared by forward and backward `f64` references).
-fn visit_taps(g: &ConvGeom, mut f: impl FnMut(usize, usize, usize)) {
+pub(super) fn visit_taps(g: &ConvGeom, mut f: impl FnMut(usize, usize, usize)) {
     let (cg, og) = (g.cg(), g.og());
     for img in 0..g.n {
         for oc in 0..g.o {

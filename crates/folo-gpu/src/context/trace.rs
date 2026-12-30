@@ -4,6 +4,8 @@ use std::sync::atomic::Ordering;
 
 use super::{GpuContext, TracedKind, TracedOp};
 use crate::error::Result;
+#[cfg(test)]
+use crate::pipeline::Access;
 use crate::profile::{ProfileRow, Profiler};
 
 #[cfg(test)]
@@ -14,6 +16,15 @@ impl TracedOp {
             TracedKind::Copy { src, dst, .. } => src == buf || dst == buf,
             TracedKind::Clear { buf: b, .. } => b == buf,
         }
+    }
+
+    /// Whether a dispatch binds one buffer twice with a writable binding among them, which WebGPU rejects.
+    pub(crate) fn aliases_a_write(&self) -> bool {
+        let TracedKind::Dispatch { kernel, buffers, .. } = &self.kind else { return false };
+        let bound: Vec<_> = buffers.iter().zip(kernel.storage).collect();
+        bound.iter().enumerate().any(|(i, (a, wa))| {
+            bound[..i].iter().any(|(b, wb)| a == b && [wa, wb].contains(&&&Access::ReadWrite))
+        })
     }
 }
 

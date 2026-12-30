@@ -192,7 +192,7 @@ fn coop_conv_backward_tap_mask_and_c32x32() {
     ];
     run_cases(&ctx, &cases, 300);
     let rs = conv_grads(&ctx, &cd((2, 16, 16, 16, 128, 1, sq(3, 1, 1))), 310, false);
-    assert!(rs[..2].iter().all(|r| matches!(r, Some((true, (64, 128), _)))));
+    assert!(rs[..2].iter().all(|r| matches!(r, Some((true, (128, 64), _)))));
     ctx.set_tensor_cores(true);
     assert_eq!(coop::pick_config_conv_batched(128, 400, 1), CoopConfig::C32X32);
     assert_eq!(coop::pick_config_conv_batched(128, 400, 16), CoopConfig::C64X64);
@@ -276,7 +276,7 @@ fn coop_conv_pointwise_split_k_weight_grad() {
     let r0 = conv_grads(&ctx, &cd((2, 96, 16, 16, 128, 1, p1)), 540, false)[0];
     let r1 = conv_grads(&ctx, &cd((2, 128, 16, 16, 128, 1, p1)), 541, false)[0];
     let r2 = conv_grads(&ctx, &cd((4, 3, 64, 64, 32, 1, sq(3, 2, 1))), 542, true)[0];
-    assert!(matches!(r0, Some((true, (64, 64), _))) && matches!(r1, Some((true, (64, 128), _))));
+    assert!(matches!(r0, Some((true, (64, 64), _))) && matches!(r1, Some((true, (64, 64), _))));
     assert!(matches!(r2, Some((true, (32, 32), s)) if s >= 4));
     let d = cd((4, 48, 40, 40, 64, 1, p1));
     let rs = conv_grads(&ctx, &d, 550, true);
@@ -337,7 +337,7 @@ fn coop_conv_backward_large_scale_stays_finite() {
     let dx = zeros(&ctx, 32 * 6400, DType::F16);
     let tile =
         traced_tile(&ctx, || conv::conv2d_backward_input(&ctx, &d_sp, gg.raw(), gw.raw(), dx.raw()).unwrap());
-    assert!(tile == (64, 128) && dx.to_vec().unwrap().iter().all(|v| v.is_finite()));
+    assert!(tile == (64, 64) && dx.to_vec().unwrap().iter().all(|v| v.is_finite()));
     for (c, expect) in [
         ((16, 64, 40, 40, 128, 1, sq(1, 1, 0)), 16.0 * 1600.0 * 3.6e9),
         ((16, 3, 64, 64, 32, 1, sq(3, 2, 1)), 16.0 * 1024.0 * 3.6e9),

@@ -35,6 +35,10 @@ name = "gemm"
 harness = false
 
 [[bench]]
+name = "tensor_core"
+harness = false
+
+[[bench]]
 name = "conv"
 harness = false
 
@@ -76,6 +80,10 @@ harness = false
 
 [[bench]]
 name = "norm_softmax"
+harness = false
+
+[[bench]]
+name = "bn_dw_pool_train"
 harness = false
 
 [[bench]]

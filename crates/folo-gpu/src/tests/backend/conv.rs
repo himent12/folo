@@ -182,7 +182,7 @@ fn conv2d_many_groups_run_one_image_at_a_time() {
 }
 
 #[test]
-fn depthwise_grad_vx4_and_subgroup_vec4_parity() {
+fn depthwise_weight_gradient_matches_the_cpu() {
     let (dev, has_f16) = (dev!(), folo_core::backend::computes_f16(dev!()));
     let cases = [
         ([2, 8, 9, 16], [8, 1, 3, 3], 1, 1, 1, 8),
@@ -254,21 +254,21 @@ fn depthwise_grad_vx4_and_subgroup_vec4_parity() {
 }
 
 #[test]
-fn depthwise_backward_input_tiled_s2_and_vx4_parity() {
+fn depthwise_input_gradient_matches_the_cpu() {
     let dev = dev!();
     let ctx = crate::context_for(dev).unwrap();
     let cases = [
-        ([1, 4, 64, 64], [4, 1, 3, 3], 1, 1, 4, "tiled 3x3"),
-        ([1, 3, 65, 67], [3, 1, 5, 5], 1, 2, 3, "tiled 5x5"),
-        ([1, 2, 64, 68], [4, 1, 7, 7], 1, 3, 2, "tiled 7x7"),
+        ([1, 4, 64, 64], [4, 1, 3, 3], 1, 1, 4, "rows 3x3"),
+        ([1, 3, 65, 67], [3, 1, 5, 5], 1, 2, 3, "rows 5x5"),
+        ([1, 2, 64, 68], [4, 1, 7, 7], 1, 3, 2, "rows 7x7"),
         ([2, 4, 16, 16], [4, 1, 3, 3], 2, 1, 4, "s2 3x3 even"),
         ([2, 3, 15, 17], [3, 1, 3, 3], 2, 1, 3, "s2 3x3 odd"),
         ([1, 4, 14, 15], [4, 1, 3, 3], 2, 0, 4, "s2 3x3 p0"),
         ([2, 3, 18, 19], [6, 1, 5, 5], 2, 2, 3, "s2 5x5"),
         ([1, 4, 12, 14], [4, 1, 2, 2], 2, 0, 4, "s2 2x2"),
-        ([2, 4, 12, 16], [4, 1, 3, 3], 1, 1, 4, "vx4 3x3"),
-        ([2, 4, 10, 12], [4, 1, 1, 1], 1, 0, 4, "vx4 1x1"),
-        ([2, 3, 9, 11], [6, 1, 5, 5], 1, 2, 3, "vx4 5x5"),
+        ([2, 4, 12, 16], [4, 1, 3, 3], 1, 1, 4, "rows 3x3"),
+        ([2, 4, 10, 12], [4, 1, 1, 1], 1, 0, 4, "rows 1x1"),
+        ([2, 3, 9, 11], [6, 1, 5, 5], 1, 2, 3, "rows 5x5"),
     ];
     for (idx, &(xs, ws, s, p, g, label)) in cases.iter().enumerate() {
         let (x, w) = (randn(&xs, 600 + idx as u64), randn(&ws, 700 + idx as u64).mul_scalar(0.3).unwrap());
