@@ -15,12 +15,12 @@ use folo_world::RolloutState;
 
 use self::engine::WorldEngine;
 use self::planner::CachedPlanner;
-pub(crate) use self::step::neg_one_planar_to_rgba;
-use crate::detector::{err, rgba_to_image};
+use crate::detector::{FrameFitMode, err};
 use crate::runtime::{
-    HasInFlightGen, RuntimeMeta, RuntimeState, available_threads, create_validated_shadow_env, fit_frame,
-    impl_runtime_accessors, rgb_image_to_rgba,
+    HasInFlightGen, RgbaFrame, RuntimeMeta, RuntimeState, available_threads, create_validated_shadow_env,
+    impl_runtime_accessors,
 };
+use crate::simd::{RgbaScratch, rgb_to_rgba};
 
 pub use options::{
     MAX_WORLD_PLAN_ACTION_REPEAT, MAX_WORLD_PLAN_BRANCHES, MAX_WORLD_PLAN_DENOISE_STEPS,
@@ -111,9 +111,13 @@ impl WorldRuntime {
             return Err("reset_rgba: frames cannot be empty".into());
         }
         let target_size = self.inner.borrow().engine.config().image_size;
+        let mut scratch = RgbaScratch::default();
         let images = frames_rgba
             .iter()
-            .map(|frame| Ok(fit_frame(rgba_to_image(frame, width, height)?, target_size)))
+            .map(|frame| {
+                let frame = RgbaFrame::new(frame, width, height)?;
+                Ok(frame.fit(target_size, FrameFitMode::Stretch, &mut scratch).0)
+            })
             .collect::<Result<Vec<_>, String>>()?;
         let mut inner = self.inner.borrow_mut();
         let inner_ref = &mut *inner;
@@ -140,7 +144,7 @@ impl WorldRuntime {
             None,
             seed,
         )?;
-        let rgba = rgb_image_to_rgba(&fitted);
+        let rgba = rgb_to_rgba(&fitted.data);
         let mut inner = self.inner.borrow_mut();
         let inner_ref = &mut *inner;
         inner_ref.engine.reset_frames(std::slice::from_ref(&fitted), Some(seed)).map_err(err)?;

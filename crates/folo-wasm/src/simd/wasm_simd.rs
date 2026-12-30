@@ -2,7 +2,8 @@
 
 use core::arch::wasm32::*;
 
-use super::{BITS, HALF, ONE, SHIFT};
+use super::box_filter::{DIV_BITS, RoundDiv, hreduce_scalar};
+use super::fit::{BITS, HALF, ONE, SHIFT, interp_px};
 
 /// Strips alpha from 16 RGBA pixels (64 bytes) into 48 RGB bytes per iteration via three `u8x16_shuffle`s.
 ///
@@ -112,67 +113,51 @@ pub(super) unsafe fn rgba_row_to_planar_f32_scale_simd128(
     }
 }
 
-#[inline(always)]
-unsafe fn for_each_u8x16_to_u32(
-    src: &[u8],
-    dst: &mut [u32],
-    mut simd_op: impl FnMut(*mut v128, v128),
-    mut scalar_op: impl FnMut(&mut u32, u8),
-) {
+/// Shifts `u8` row elements into `u32` fixed point (`(s as u32) << BITS`), 16 bytes per iteration.
+///
+/// # Safety
+/// `src.len() == dst.len()`.
+pub(super) unsafe fn vshift_u8_to_u32_simd128(src: &[u8], dst: &mut [u32]) {
     let (n, chunks) = (src.len(), src.len() / 16);
     let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
     for i in 0..chunks {
         // SAFETY: `i * 16 + 16 <= n == src.len() == dst.len()`.
         unsafe {
             let outp = dp.add(i * 16) as *mut v128;
-            for (k, w) in
-                widen_u8x16_to_u32x4x4(v128_load(sp.add(i * 16) as *const v128)).into_iter().enumerate()
-            {
-                simd_op(outp.add(k), w);
+            let widened = widen_u8x16_to_u32x4x4(v128_load(sp.add(i * 16) as *const v128));
+            for (k, w) in widened.into_iter().enumerate() {
+                v128_store(outp.add(k), u32x4_shl(w, BITS));
             }
         }
     }
     for i in chunks * 16..n {
-        scalar_op(&mut dst[i], src[i]);
+        dst[i] = (src[i] as u32) << BITS;
     }
 }
 
-/// Shifts `u8` row elements into `u32` fixed point (`(s as u32) << BITS`), 16 bytes per iteration.
+/// Blends two `u8` rows in `u32` fixed point (`t * (ONE - wy) + b * wy`), 16 bytes per iteration: each byte pair
+/// is one lane of a 16-bit dot product (both weights are at most `ONE = 2048`).
 ///
 /// # Safety
-/// `src.len() == dst.len()`.
-pub(super) unsafe fn vshift_u8_to_u32_simd128(src: &[u8], dst: &mut [u32]) {
-    let simd_op = |outp: *mut v128, w: v128| {
-        // SAFETY: `for_each_u8x16_to_u32` guarantees `outp` points to an in-bounds 16-byte slot in `dst`.
-        unsafe {
-            v128_store(outp, u32x4_shl(w, BITS));
-        }
-    };
-    // SAFETY: `src.len() == dst.len()`.
-    unsafe {
-        for_each_u8x16_to_u32(src, dst, simd_op, |d, s| *d = (s as u32) << BITS);
-    }
-}
-
-/// Blends two `u8` rows in `u32` fixed point (`t * (ONE - wy) + b * wy`), 16 bytes per iteration.
-///
-/// # Safety
-/// `top.len() == bot.len() == dst.len()`.
+/// `top.len() == bot.len() == dst.len()`, and `wy <= ONE`.
 pub(super) unsafe fn vblend_u8_to_u32_simd128(top: &[u8], bot: &[u8], wy: u32, dst: &mut [u32]) {
     let n = top.len();
     let chunks = n / 16;
     let w0 = ONE - wy;
-    let (vw0, vwy) = (u32x4_splat(w0), u32x4_splat(wy));
+    let weights = u32x4_splat(w0 | (wy << 16));
     let (tp, bp, dp) = (top.as_ptr(), bot.as_ptr(), dst.as_mut_ptr());
     for i in 0..chunks {
         // SAFETY: `i * 16 + 16 <= n`.
         unsafe {
-            let tw = widen_u8x16_to_u32x4x4(v128_load(tp.add(i * 16) as *const v128));
-            let bw = widen_u8x16_to_u32x4x4(v128_load(bp.add(i * 16) as *const v128));
+            let t = v128_load(tp.add(i * 16) as *const v128);
+            let b = v128_load(bp.add(i * 16) as *const v128);
+            let lo = u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t, b);
+            let hi = u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(t, b);
             let outp = dp.add(i * 16) as *mut v128;
-            for k in 0..4 {
-                v128_store(outp.add(k), u32x4_add(u32x4_mul(tw[k], vw0), u32x4_mul(bw[k], vwy)));
-            }
+            v128_store(outp, i32x4_dot_i16x8(u16x8_extend_low_u8x16(lo), weights));
+            v128_store(outp.add(1), i32x4_dot_i16x8(u16x8_extend_high_u8x16(lo), weights));
+            v128_store(outp.add(2), i32x4_dot_i16x8(u16x8_extend_low_u8x16(hi), weights));
+            v128_store(outp.add(3), i32x4_dot_i16x8(u16x8_extend_high_u8x16(hi), weights));
         }
     }
     for i in chunks * 16..n {
@@ -180,12 +165,32 @@ pub(super) unsafe fn vblend_u8_to_u32_simd128(top: &[u8], bot: &[u8], wy: u32, d
     }
 }
 
-/// Horizontally interpolates a vertically blended `[R, G, B, _]` `u32` row into planar `f32 * scale`,
-/// 4 destination pixels per iteration with an in-register 4×3 transpose.
+/// Horizontally interpolates 4 output pixels of a vertically blended `[R, G, B, _]` `u32` row into one rounded
+/// `u32x4` per pixel. `a * (ONE - w) + b * w` is `(a << BITS) + (b - a) * w`, which needs one multiply.
+///
+/// # Safety
+/// `k + 4 <= x0.len() == wx.len()`, and every `x0[i] as usize * 4 + 8` is at most the length of the row at `vp`.
+#[inline(always)]
+unsafe fn interp4(vp: *const u32, x0: &[u32], wx: &[u32], k: usize) -> [v128; 4] {
+    let half = u32x4_splat(HALF);
+    let one = |i: usize| {
+        // SAFETY: the caller guarantees `i < x0.len()` and that both pixels lie inside the row.
+        unsafe {
+            let p = vp.add(*x0.get_unchecked(i) as usize * 4) as *const v128;
+            let (a, b) = (v128_load(p), v128_load(p.add(1)));
+            let step = i32x4_mul(i32x4_sub(b, a), u32x4_splat(*wx.get_unchecked(i)));
+            u32x4_shr(i32x4_add(i32x4_add(u32x4_shl(a, BITS), step), half), SHIFT)
+        }
+    };
+    [one(k), one(k + 1), one(k + 2), one(k + 3)]
+}
+
+/// Horizontally interpolates a vertically blended row into planar `f32 * scale`, 4 destination pixels per iteration
+/// with an in-register 4x3 transpose.
 ///
 /// # Safety
 /// Every `x0[i] as usize * 4 + 8 <= v.len()`, and `r.len() == g.len() == b.len() == x0.len() == wx.len()`.
-pub(super) unsafe fn hinterp_rgba32_to_planar_f32_scale_simd128(
+pub(super) unsafe fn hinterp_to_planar_f32_scale(
     v: &[u32],
     x0: &[u32],
     wx: &[u32],
@@ -194,36 +199,13 @@ pub(super) unsafe fn hinterp_rgba32_to_planar_f32_scale_simd128(
     g: &mut [f32],
     b: &mut [f32],
 ) {
-    let n = r.len();
+    let (n, vscale) = (r.len(), f32x4_splat(scale));
     let chunks = n / 4;
-    let vhalf = u32x4_splat(HALF);
-    let vscale = f32x4_splat(scale);
-    let vp = v.as_ptr();
-    let rp = r.as_mut_ptr();
-    let gp = g.as_mut_ptr();
-    let bp = b.as_mut_ptr();
-
-    #[inline(always)]
-    unsafe fn interp_one(vp: *const u32, idx: u32, w1: u32, vhalf: v128) -> v128 {
-        // SAFETY: caller guarantees `idx as usize * 4 + 8 <= v.len()`.
+    let (rp, gp, bp) = (r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
+    for k in (0..chunks * 4).step_by(4) {
+        // SAFETY: `k + 4 <= n`, and the caller validated the taps.
         unsafe {
-            let p = vp.add(idx as usize * 4) as *const v128;
-            let a = v128_load(p);
-            let b = v128_load(p.add(1));
-            let vw0 = u32x4_splat(ONE - w1);
-            let vw1 = u32x4_splat(w1);
-            u32x4_shr(u32x4_add(u32x4_add(u32x4_mul(a, vw0), u32x4_mul(b, vw1)), vhalf), SHIFT)
-        }
-    }
-
-    for i in 0..chunks {
-        let k = i * 4;
-        // SAFETY: `k + 4 <= n` and `x0[k..k+4]` are validated in bounds.
-        unsafe {
-            let q0 = interp_one(vp, x0[k], wx[k], vhalf);
-            let q1 = interp_one(vp, x0[k + 1], wx[k + 1], vhalf);
-            let q2 = interp_one(vp, x0[k + 2], wx[k + 2], vhalf);
-            let q3 = interp_one(vp, x0[k + 3], wx[k + 3], vhalf);
+            let [q0, q1, q2, q3] = interp4(v.as_ptr(), x0, wx, k);
             let t0 = u32x4_shuffle::<0, 4, 1, 5>(q0, q1);
             let t1 = u32x4_shuffle::<0, 4, 1, 5>(q2, q3);
             let t2 = u32x4_shuffle::<2, 6, 3, 7>(q0, q1);
@@ -237,105 +219,182 @@ pub(super) unsafe fn hinterp_rgba32_to_planar_f32_scale_simd128(
         }
     }
     for i in chunks * 4..n {
-        let base = x0[i] as usize * 4;
-        let w1 = wx[i];
-        let w0 = ONE - w1;
-        let rv = (v[base] * w0 + v[base + 4] * w1 + HALF) >> SHIFT;
-        let gv = (v[base + 1] * w0 + v[base + 5] * w1 + HALF) >> SHIFT;
-        let bv = (v[base + 2] * w0 + v[base + 6] * w1 + HALF) >> SHIFT;
-        r[i] = rv as f32 * scale;
-        g[i] = gv as f32 * scale;
-        b[i] = bv as f32 * scale;
+        [r[i], g[i], b[i]] = interp_px(v, x0[i], wx[i]).map(|p| p as f32 * scale);
     }
 }
 
-/// Accumulates `col_sum[i] += row[i] as u32`, 16 bytes per iteration.
+/// Horizontally interpolates a vertically blended row into interleaved RGB bytes, 4 destination pixels per iteration.
 ///
 /// # Safety
-/// `row.len() == col_sum.len()`.
-pub(super) unsafe fn vaccum_u8_into_u32_simd128(row: &[u8], col_sum: &mut [u32]) {
-    let simd_op = |outp: *mut v128, w: v128| {
-        // SAFETY: `for_each_u8x16_to_u32` guarantees `outp` points to an in-bounds 16-byte slot in `col_sum`.
+/// Every `x0[i] as usize * 4 + 8 <= v.len()`, and `out.len() == 3 * x0.len() == 3 * wx.len()`.
+pub(super) unsafe fn hinterp_to_rgb(v: &[u32], x0: &[u32], wx: &[u32], out: &mut [u8]) {
+    let n = x0.len();
+    let chunks = n / 4;
+    let op = out.as_mut_ptr();
+    for k in (0..chunks * 4).step_by(4) {
+        // SAFETY: `k + 4 <= n`, the caller validated the taps, and the 8 + 4 bytes written end at `3 * k + 12 <= 3 * n`.
         unsafe {
-            v128_store(outp, u32x4_add(v128_load(outp), w));
+            let [q0, q1, q2, q3] = interp4(v.as_ptr(), x0, wx, k);
+            let rgba = u8x16_narrow_i16x8(u16x8_narrow_i32x4(q0, q1), u16x8_narrow_i32x4(q2, q3));
+            let rgb = u8x16_shuffle::<0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 3, 3, 3, 3>(rgba, rgba);
+            v128_store64_lane::<0>(rgb, op.add(k * 3) as *mut u64);
+            v128_store32_lane::<2>(rgb, op.add(k * 3 + 8) as *mut u32);
         }
+    }
+    for i in chunks * 4..n {
+        out[i * 3..i * 3 + 3].copy_from_slice(&interp_px(v, x0[i], wx[i]).map(|p| p as u8));
+    }
+}
+
+/// Column sums of `rows.len() / stride` consecutive `u8` rows into `u16`, 16 columns at a time so each running sum
+/// stays in registers.
+///
+/// # Safety
+/// `sums.len() == stride`, `rows.len()` is a multiple of `stride`, and there are at most 257 rows (`u16` sums).
+pub(super) unsafe fn sum_rows_u8_to_u16(rows: &[u8], stride: usize, sums: &mut [u16]) {
+    let ny = rows.len() / stride;
+    let chunks = stride / 16;
+    let (rp, sp) = (rows.as_ptr(), sums.as_mut_ptr());
+    for i in 0..chunks {
+        let (mut lo, mut hi) = (u16x8_splat(0), u16x8_splat(0));
+        // SAFETY: `y * stride + i * 16 + 16 <= rows.len()` and `i * 16 + 16 <= stride == sums.len()`.
+        unsafe {
+            for y in 0..ny {
+                let px = v128_load(rp.add(y * stride + i * 16) as *const v128);
+                lo = u16x8_add(lo, u16x8_extend_low_u8x16(px));
+                hi = u16x8_add(hi, u16x8_extend_high_u8x16(px));
+            }
+            v128_store(sp.add(i * 16) as *mut v128, lo);
+            v128_store(sp.add(i * 16 + 8) as *mut v128, hi);
+        }
+    }
+    for i in chunks * 16..stride {
+        sums[i] = (0..ny).map(|y| rows[y * stride + i] as u16).sum();
+    }
+}
+
+/// Sums `fx` columns of `[R, G, B, _]` `u16` sums per output pixel and divides by the block size, 4 output pixels per
+/// iteration (blocks too large for the reciprocal divide in scalar code). The fourth output byte is unspecified.
+///
+/// # Safety
+/// `fx >= 1` and `sums.len() >= out.len() * fx` with `out.len()` a multiple of 4.
+pub(super) unsafe fn box_hreduce_u16(sums: &[u16], fx: usize, div: RoundDiv, out: &mut [u8]) {
+    let Some(mul) = div.mul else { return hreduce_scalar(sums, fx, div, out) };
+    let (half, vmul) = (u32x4_splat(div.half), u32x4_splat(mul));
+    let (sp, op) = (sums.as_ptr(), out.as_mut_ptr());
+    let pw = out.len() / 4;
+    // SAFETY (all closures): block `ox < pw` covers `u16`s `ox * fx * 4 .. (ox + 1) * fx * 4 <= sums.len()`.
+    let block = |ox: usize| unsafe {
+        let p = sp.add(ox * fx * 4);
+        let mut acc = u32x4_splat(0);
+        for x in 0..fx / 2 {
+            let two = v128_load(p.add(x * 8) as *const v128);
+            acc = u32x4_add(acc, u32x4_add(u32x4_extend_low_u16x8(two), u32x4_extend_high_u16x8(two)));
+        }
+        if fx % 2 == 1 {
+            acc = u32x4_add(acc, u32x4_load_extend_u16x4(p.add((fx - 1) * 4)));
+        }
+        acc
     };
-    // SAFETY: `row.len() == col_sum.len()`.
-    unsafe {
-        for_each_u8x16_to_u32(row, col_sum, simd_op, |acc, v| *acc += v as u32);
+    let quot = |sum: v128| u32x4_shr(u32x4_mul(u32x4_add(sum, half), vmul), DIV_BITS);
+    let pack =
+        |q: [v128; 4]| u8x16_narrow_i16x8(u16x8_narrow_i32x4(q[0], q[1]), u16x8_narrow_i32x4(q[2], q[3]));
+    // Pairs of blocks of 2 and 3 pixels, the ratios of 720p and 1080p into a 640 canvas, straight from shuffles.
+    let pair = |ox: usize| unsafe {
+        let p = sp.add(ox * fx * 4) as *const v128;
+        let s = if fx == 2 {
+            let (v0, v1) = (v128_load(p), v128_load(p.add(1)));
+            u16x8_add(u64x2_shuffle::<0, 2>(v0, v1), u64x2_shuffle::<1, 3>(v0, v1))
+        } else {
+            let (v0, v1, v2) = (v128_load(p), v128_load(p.add(1)), v128_load(p.add(2)));
+            let ends = u16x8_add(u64x2_shuffle::<0, 3>(v0, v1), u64x2_shuffle::<0, 3>(v1, v2));
+            u16x8_add(ends, u64x2_shuffle::<1, 2>(v0, v2))
+        };
+        [u32x4_extend_low_u16x8(s), u32x4_extend_high_u16x8(s)]
+    };
+    // A block of at most 257 pixels sums inside `u16` (`257 * 255 == u16::MAX`).
+    let in_u16 = matches!(fx, 2 | 3) && div.n <= 257;
+    let quads = pw / 4;
+    for i in 0..quads {
+        let ox = i * 4;
+        let sums4 = if in_u16 {
+            let ([a, b], [c, d]) = (pair(ox), pair(ox + 2));
+            [a, b, c, d]
+        } else {
+            [block(ox), block(ox + 1), block(ox + 2), block(ox + 3)]
+        };
+        // SAFETY: `ox * 4 + 16 <= out.len()`.
+        unsafe { v128_store(op.add(ox * 4) as *mut v128, pack(sums4.map(quot))) };
     }
+    hreduce_scalar(&sums[quads * 4 * fx * 4..], fx, div, &mut out[quads * 16..]);
 }
 
-/// Horizontally reduces vertically summed RGBA `u32` columns into `[R, G, B, 0]` `u8` pixels using
-/// 4-lane `u32x4_add`, matching `(sum + n / 2) / n` bit for bit.
+/// Widens 16 RGB pixels (48 bytes) to opaque RGBA (64 bytes) per iteration.
 ///
 /// # Safety
-/// `fx >= 1`, `ny >= 1`, `pw == w.div_ceil(fx)`, `col_sum.len() == w * 4`, and `dst.len() == pw * 4`.
-pub(super) unsafe fn box_hreduce_rgba32_simd128(
-    col_sum: &[u32],
-    dst: &mut [u8],
-    w: usize,
-    pw: usize,
-    fx: usize,
-    ny: u32,
-) {
-    let cp = col_sum.as_ptr() as *const v128;
-    let full = w / fx;
-    let full_n = fx as u32 * ny;
-    let full_half = full_n / 2;
-    #[inline(always)]
-    fn write_px(dst: &mut [u8], ox: usize, sum: v128, n: u32, half: u32) {
-        let d = ox * 4;
-        dst[d] = ((u32x4_extract_lane::<0>(sum) + half) / n) as u8;
-        dst[d + 1] = ((u32x4_extract_lane::<1>(sum) + half) / n) as u8;
-        dst[d + 2] = ((u32x4_extract_lane::<2>(sum) + half) / n) as u8;
-    }
-    #[inline(always)]
-    unsafe fn sum_v128_range(cp: *const v128, start: usize, end: usize) -> v128 {
-        let mut sum = u32x4_splat(0);
-        // SAFETY: caller guarantees `end <= w` where `cp` points to `w` `v128` elements.
+/// `rgb.len() >= n * 3` and `out.len() >= n * 4`.
+pub(super) unsafe fn rgb_to_rgba_simd128(rgb: &[u8], out: &mut [u8], n: usize) {
+    let (sp, dp, alpha) = (rgb.as_ptr(), out.as_mut_ptr(), u32x4_splat(0xFF00_0000));
+    let widen = |v: v128| {
+        let px = u8x16_shuffle::<0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11>(v, v);
+        v128_or(px, alpha)
+    };
+    let chunks = n / 16;
+    for i in 0..chunks {
+        // SAFETY: `i * 48 + 48 <= n * 3` and `i * 64 + 64 <= n * 4`.
         unsafe {
-            for x in start..end {
-                sum = u32x4_add(sum, v128_load(cp.add(x)));
-            }
-        }
-        sum
-    }
-    #[inline(always)]
-    unsafe fn reduce_const<const FX: usize>(cp: *const v128, dst: &mut [u8], full: usize, n: u32) {
-        let half = n / 2;
-        for ox in 0..full {
-            // SAFETY: `ox * FX + FX <= w`.
-            let sum = unsafe {
-                let p = cp.add(ox * FX);
-                let mut acc = v128_load(p);
-                for k in 1..FX {
-                    acc = u32x4_add(acc, v128_load(p.add(k)));
-                }
-                acc
-            };
-            write_px(dst, ox, sum, n, half);
+            let (p, q) = (sp.add(i * 48) as *const v128, dp.add(i * 64) as *mut v128);
+            let (v0, v1, v2) = (v128_load(p), v128_load(p.add(1)), v128_load(p.add(2)));
+            v128_store(q, widen(v0));
+            v128_store(
+                q.add(1),
+                widen(u8x16_shuffle::<12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27>(
+                    v0, v1,
+                )),
+            );
+            v128_store(
+                q.add(2),
+                widen(u8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23>(v1, v2)),
+            );
+            v128_store(
+                q.add(3),
+                widen(u8x16_shuffle::<4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 15, 15, 15>(v2, v2)),
+            );
         }
     }
-    match fx {
-        // SAFETY: `full * fx <= w`.
-        2 => unsafe { reduce_const::<2>(cp, dst, full, full_n) },
-        3 => unsafe { reduce_const::<3>(cp, dst, full, full_n) },
-        4 => unsafe { reduce_const::<4>(cp, dst, full, full_n) },
-        _ => {
-            for ox in 0..full {
-                let x0 = ox * fx;
-                // SAFETY: `x0 + fx <= w`.
-                write_px(dst, ox, unsafe { sum_v128_range(cp, x0, x0 + fx) }, full_n, full_half);
-            }
+    super::rgb_to_rgba_scalar(&rgb[chunks * 48..n * 3], &mut out[chunks * 64..n * 4]);
+}
+
+/// Packs planar `[-1, 1]` `f32` pixels into opaque RGBA, 4 pixels per iteration: non-finite values become 0, like
+/// `folo_world`'s scalar `neg_one_to_u8`.
+///
+/// # Safety
+/// `r.len() == g.len() == b.len()` and `out.len() == r.len() * 4`.
+pub(super) unsafe fn neg_one_planar_to_rgba_simd128(
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    out: &mut [u8],
+) -> usize {
+    let (rp, gp, bp, op) = (r.as_ptr(), g.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+    let (one, half) = (f32x4_splat(1.0), f32x4_splat(0.5));
+    let to_u8 = |v: v128| {
+        let finite = f32x4_lt(f32x4_abs(v), f32x4_splat(f32::INFINITY));
+        let c = f32x4_pmin(f32x4_pmax(v, f32x4_splat(-1.0)), one);
+        // The scalar expression, operation by operation; the sum is in `0.5..=255.5`, so truncation is `floor`.
+        let x = f32x4_add(f32x4_mul(f32x4_mul(f32x4_add(c, one), half), f32x4_splat(255.0)), half);
+        v128_and(i32x4_trunc_sat_f32x4(x), finite)
+    };
+    let done = r.len() / 4 * 4;
+    for i in (0..done).step_by(4) {
+        // SAFETY: `i + 4 <= r.len()` and `i * 4 + 16 <= out.len()`.
+        unsafe {
+            let [rv, gv, bv] = [rp, gp, bp].map(|p| to_u8(v128_load(p.add(i) as *const v128)));
+            let rgb = v128_or(rv, v128_or(u32x4_shl(gv, 8), u32x4_shl(bv, 16)));
+            v128_store(op.add(i * 4) as *mut v128, v128_or(rgb, u32x4_splat(0xFF00_0000)));
         }
     }
-    if full < pw {
-        let x0 = full * fx;
-        let n = (w - x0) as u32 * ny;
-        // SAFETY: `x0..w` are within `col_sum` (`w` `v128`s).
-        write_px(dst, full, unsafe { sum_v128_range(cp, x0, w) }, n, n / 2);
-    }
+    done
 }
 
 /// Reverses one RGBA row (`w` 4-byte pixels) using SIMD128 `u32x4_shuffle::<3, 2, 1, 0>` (4 pixels per step).

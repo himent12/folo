@@ -1,29 +1,46 @@
-//! RGBA preprocessing kernels for the browser: SIMD128-accelerated RGBA→RGB stripping and direct
-//! RGBA→planar-`f32` letterboxing (bit-exact with `folo_data::Letterbox::apply_planar_f32`).
+//! RGBA preprocessing kernels for the browser: SIMD128-accelerated RGBA→RGB stripping, direct RGBA→planar-`f32`
+//! letterboxing and RGBA→RGB fitting ([`fit`], bit-exact with `folo_data::Letterbox`) over an integer box prefilter
+//! ([`box_filter`]), and opaque RGBA packing of RGB and planar `[-1, 1]` frames.
 //!
 //! When compiled for `wasm32` with `-C target-feature=+simd128` (as `scripts/build-wasm.sh` does), the hot
 //! loops run on 128-bit WASM SIMD instructions (`core::arch::wasm32`). Elsewhere a portable scalar fallback
 //! computes the exact same bytes and floats.
 
-use folo_data::Letterbox;
-use folo_data::resize::{RESIZE_WEIGHT_BITS, resize_plan};
+mod box_filter;
+mod fit;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd;
+
 use folo_vision::TileRect;
 
-const BITS: u32 = RESIZE_WEIGHT_BITS;
-const ONE: u32 = 1 << BITS;
-const SHIFT: u32 = 2 * BITS;
-const HALF: u32 = 1 << (SHIFT - 1);
+pub(crate) use fit::{fit_rgba_to_rgb, letterbox_rgba_planar_f32_with_scratch};
 
 /// Reusable scratch buffers for zero-allocation repeated RGBA frame preprocessing, tile cropping, and
-/// horizontal flipping on [`crate::Detector`].
+/// horizontal flipping on [`crate::Detector`] and [`crate::OmniRuntime`].
 #[derive(Default)]
 pub(crate) struct RgbaScratch {
     v_row: Vec<u32>,
-    box_col_sum: Vec<u32>,
+    box_sums: Vec<u16>,
     box_out: Vec<u8>,
     pub(crate) rgb: Vec<u8>,
     pub(crate) rgba_work: Vec<u8>,
 }
+
+/// Dispatch to `wasm_simd` on `wasm32 + simd128`, or run the portable scalar fallback elsewhere.
+macro_rules! simd128_or_scalar {
+    ($simd:expr, $scalar:expr) => {{
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: caller validated all slice lengths and index bounds above.
+        unsafe {
+            $simd;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            $scalar
+        }
+    }};
+}
+use simd128_or_scalar;
 
 fn check_rgba_len(rgba: &[u8], width: u32, height: u32, ctx: &str) -> (usize, usize, usize) {
     let (w, h) = (width as usize, height as usize);
@@ -53,21 +70,6 @@ pub(crate) fn crop_rgba_tile(rgba: &[u8], width: u32, height: u32, rect: TileRec
         let dst_start = row * dst_row;
         dst[dst_start..dst_start + dst_row].copy_from_slice(&rgba[src_start..src_start + dst_row]);
     }
-}
-
-/// Dispatch to `wasm_simd` on `wasm32 + simd128`, or run the portable scalar fallback elsewhere.
-macro_rules! simd128_or_scalar {
-    ($simd:expr, $scalar:expr) => {{
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        // SAFETY: caller validated all slice lengths and index bounds above.
-        unsafe {
-            $simd;
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        {
-            $scalar
-        }
-    }};
 }
 
 /// Horizontally mirror an RGBA image (`width * height * 4` bytes) into reusable `dst`, matching
@@ -110,283 +112,53 @@ pub(crate) fn rgba_to_rgb(rgba: &[u8], out: &mut [u8]) {
     });
 }
 
-/// Direct RGBA→planar-`f32` letterbox (bit-exact with `folo_data::Letterbox::apply_planar_f32`), reusing
-/// `scratch` across repeated frames (zero per-frame heap allocations for vertical blend and box-prefilter work
-/// buffers once warmed up).
+/// Pack interleaved RGB (`3 * n` bytes) into opaque RGBA (`[R, G, B, 255]`).
 ///
 /// # Panics
-/// If `lb.orig != [width, height]`, `rgba.len() != width * height * 4`, `dst.len() != 3 * out_w * out_h`, or the
-/// letterbox window lies outside `lb.out`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn letterbox_rgba_planar_f32_with_scratch(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    lb: &Letterbox,
-    pad_value: u8,
-    scale: f32,
-    dst: &mut [f32],
-    scratch: &mut RgbaScratch,
-) {
-    assert_eq!(lb.orig, [width, height], "letterbox geometry computed for another size");
-    let (w, h, _) = check_rgba_len(rgba, width, height, "letterbox_rgba_planar_f32");
-    let [ow, oh] = lb.out.map(|v| v as usize);
-    let [rw, rh] = lb.resized.map(|v| v as usize);
-    let plane = ow.checked_mul(oh).expect("letterbox output size overflow");
-    assert_eq!(dst.len(), plane.checked_mul(3).expect("letterbox planar size overflow"));
-    if plane == 0 {
-        return;
-    }
-    assert!(
-        lb.pad[0].is_finite() && lb.pad[1].is_finite() && lb.pad[0] >= 0.0 && lb.pad[1] >= 0.0,
-        "invalid letterbox pad {:?}",
-        lb.pad
-    );
-    let [left, top] = lb.pad.map(|v| v as usize);
-    assert!(
-        left.checked_add(rw).is_some_and(|e| e <= ow) && top.checked_add(rh).is_some_and(|e| e <= oh),
-        "letterbox window exceeds output"
-    );
+/// If `rgb.len()` is not a multiple of 3.
+pub(crate) fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
+    let n = rgb.len() / 3;
+    assert_eq!(rgb.len(), n * 3, "rgb_to_rgba: input length must be a multiple of 3");
+    let mut out = vec![0u8; n.checked_mul(4).expect("RGBA image size overflow")];
+    simd128_or_scalar!(wasm_simd::rgb_to_rgba_simd128(rgb, &mut out, n), rgb_to_rgba_scalar(rgb, &mut out));
+    out
+}
 
-    let pad = pad_value as f32 * scale;
-    let (r_plane, rest) = dst.split_at_mut(plane);
-    let (g_plane, b_plane) = rest.split_at_mut(plane);
-
-    // Fill top and bottom padding bands.
-    let fill_rows = |y0: usize, y1: usize, r: &mut [f32], g: &mut [f32], b: &mut [f32]| {
-        let range = y0 * ow..y1 * ow;
-        r[range.clone()].fill(pad);
-        g[range.clone()].fill(pad);
-        b[range].fill(pad);
-    };
-    fill_rows(0, top, r_plane, g_plane, b_plane);
-    fill_rows(top + rh, oh, r_plane, g_plane, b_plane);
-
-    let pad_lr = |r: &mut [f32], g: &mut [f32], b: &mut [f32]| {
-        for row in [r, g, b] {
-            row[..left].fill(pad);
-            row[left + rw..].fill(pad);
-        }
-    };
-
-    // Identity resize: convert RGBA rows straight to planar f32.
-    if width == lb.resized[0] && height == lb.resized[1] {
-        let sstride = w * 4;
-        for y in 0..rh {
-            let oy = (top + y) * ow;
-            let (r_row, g_row, b_row) =
-                (&mut r_plane[oy..oy + ow], &mut g_plane[oy..oy + ow], &mut b_plane[oy..oy + ow]);
-            pad_lr(r_row, g_row, b_row);
-            rgba_row_to_planar_f32_scale(
-                &rgba[y * sstride..(y + 1) * sstride],
-                scale,
-                &mut r_row[left..left + rw],
-                &mut g_row[left..left + rw],
-                &mut b_row[left..left + rw],
-            );
-        }
-        return;
-    }
-
-    let plan = resize_plan(width, height, lb.resized[0], lb.resized[1]);
-    let [fx, fy] = plan.prefilter;
-    let (src_bytes, sw): (&[u8], usize) = if fx >= 2 || fy >= 2 {
-        let pw = box_downsample_rgba_into(
-            rgba,
-            w,
-            h,
-            fx as usize,
-            fy as usize,
-            &mut scratch.box_col_sum,
-            &mut scratch.box_out,
-        );
-        (scratch.box_out.as_slice(), pw)
-    } else {
-        (rgba, w)
-    };
-    assert!(plan.x0.iter().all(|&k| (k as usize) < sw), "resize tap out of source bounds");
-
-    let sstride = sw * 4;
-    scratch.v_row.resize((sw + 1) * 4, 0);
-    let v_row = scratch.v_row.as_mut_slice();
-    let mut cached: Option<(u32, u32, u32)> = None;
-
-    for y in 0..rh {
-        let key = (plan.y0[y], plan.y1[y], plan.wy[y]);
-        if cached != Some(key) {
-            let (y0, y1, wy) = key;
-            let top_src = &src_bytes[y0 as usize * sstride..][..sstride];
-            if y0 == y1 || wy == 0 {
-                vshift_rgba_to_u32(top_src, &mut v_row[..sw * 4]);
-            } else {
-                let bot_src = &src_bytes[y1 as usize * sstride..][..sstride];
-                vblend_rgba_to_u32(top_src, bot_src, wy, &mut v_row[..sw * 4]);
-            }
-            // Duplicate trailing pixel so `x0 + 1` matches clamped `x1 == sw - 1`.
-            let last = (sw - 1) * 4;
-            v_row.copy_within(last..last + 4, sw * 4);
-            cached = Some(key);
-        }
-        let oy = (top + y) * ow;
-        let (r_row, g_row, b_row) =
-            (&mut r_plane[oy..oy + ow], &mut g_plane[oy..oy + ow], &mut b_plane[oy..oy + ow]);
-        pad_lr(r_row, g_row, b_row);
-        hinterp_rgba32_to_planar_f32_scale(
-            v_row,
-            &plan.x0,
-            &plan.wx,
-            scale,
-            &mut r_row[left..left + rw],
-            &mut g_row[left..left + rw],
-            &mut b_row[left..left + rw],
-        );
+fn rgb_to_rgba_scalar(rgb: &[u8], out: &mut [u8]) {
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0) {
+        *dst = [src[0], src[1], src[2], 255];
     }
 }
 
-/// Integer box prefilter directly on RGBA (`4 * w * h` bytes), writing `[R, G, B, 0]` (`4 * pw * ph` bytes)
-/// into reusable `out` (and reusing `col_sum`). Matches `folo_data`'s `box_downsample` rounded mean
-/// `(sum + n / 2) / n` bit for bit.
-fn box_downsample_rgba_into(
-    rgba: &[u8],
-    w: usize,
-    h: usize,
-    fx: usize,
-    fy: usize,
-    col_sum: &mut Vec<u32>,
-    out: &mut Vec<u8>,
-) -> usize {
-    let (pw, ph, sstride, dstride) = (w.div_ceil(fx), h.div_ceil(fy), w * 4, w.div_ceil(fx) * 4);
-    out.resize(ph * dstride, 0);
-    let use_u64 = (fx as u64)
-        .checked_mul(fy as u64)
-        .and_then(|n| n.checked_mul(255)?.checked_add(n / 2))
-        .is_none_or(|v| v > u32::MAX as u64);
-    if !use_u64 {
-        col_sum.resize(sstride, 0);
-        for oy in 0..ph {
-            let (y0, y1) = (oy * fy, (oy * fy + fy).min(h));
-            col_sum.fill(0);
-            for y in y0..y1 {
-                vaccum_u8_into_u32(&rgba[y * sstride..(y + 1) * sstride], col_sum);
-            }
-            box_hreduce_rgba32(
-                col_sum,
-                &mut out[oy * dstride..(oy + 1) * dstride],
-                w,
-                pw,
-                fx,
-                (y1 - y0) as u32,
-            );
-        }
-    } else {
-        for oy in 0..ph {
-            let (y0, y1) = (oy * fy, (oy * fy + fy).min(h));
-            let (ny, dst) = ((y1 - y0) as u64, &mut out[oy * dstride..(oy + 1) * dstride]);
-            for ox in 0..pw {
-                let (x0, x1) = (ox * fx, (ox * fx + fx).min(w));
-                let (n, mut s) = ((x1 - x0) as u64 * ny, [0u64; 3]);
-                for y in y0..y1 {
-                    for px in rgba[y * sstride + x0 * 4..y * sstride + x1 * 4].as_chunks::<4>().0 {
-                        for c in 0..3 {
-                            s[c] += px[c] as u64;
-                        }
-                    }
-                }
-                for c in 0..3 {
-                    dst[ox * 4 + c] = ((s[c] + n / 2) / n) as u8;
-                }
-            }
-        }
+/// Convert planar `[3, H, W]` `f32` pixels in `[-1.0, 1.0]` to tight RGBA `[R, G, B, 255]` bytes, matching
+/// `folo_world::codec::neg_one_planar_to_rgba` (and so `neg_one_tensor_to_image`) bit for bit: values are clamped
+/// and non-finite ones become 0.
+pub(crate) fn neg_one_planar_to_rgba(planar: &[f32], width: u32, height: u32) -> folo_world::Result<Vec<u8>> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(plane) = (width as usize).checked_mul(height as usize)
+        && plane.checked_mul(3) == Some(planar.len())
+        && let Some(bytes) = plane.checked_mul(4)
+    {
+        let (r, rest) = planar.split_at(plane);
+        let (g, b) = rest.split_at(plane);
+        let mut rgba = vec![0u8; bytes];
+        // SAFETY: the planes hold `plane` values each and `rgba` holds `4 * plane` bytes.
+        let done = unsafe { wasm_simd::neg_one_planar_to_rgba_simd128(r, g, b, &mut rgba) };
+        // The last `plane % 4` pixels go through the scalar converter as a frame of their own.
+        let n = plane - done;
+        let tail: Vec<f32> = [r, g, b].iter().flat_map(|p| p[done..].iter().copied()).collect();
+        rgba[done * 4..].copy_from_slice(&folo_world::codec::neg_one_planar_to_rgba(&tail, n as u32, 1)?);
+        return Ok(rgba);
     }
-    pw
+    folo_world::codec::neg_one_planar_to_rgba(planar, width, height)
 }
-
-fn vaccum_u8_into_u32(row: &[u8], col_sum: &mut [u32]) {
-    debug_assert_eq!(row.len(), col_sum.len());
-    simd128_or_scalar!(wasm_simd::vaccum_u8_into_u32_simd128(row, col_sum), {
-        for (acc, &v) in col_sum.iter_mut().zip(row) {
-            *acc += v as u32;
-        }
-    });
-}
-
-fn box_hreduce_rgba32(col_sum: &[u32], dst: &mut [u8], w: usize, pw: usize, fx: usize, ny: u32) {
-    debug_assert!(fx >= 1 && ny >= 1 && pw == w.div_ceil(fx));
-    debug_assert_eq!(col_sum.len(), w * 4);
-    debug_assert_eq!(dst.len(), pw * 4);
-    simd128_or_scalar!(wasm_simd::box_hreduce_rgba32_simd128(col_sum, dst, w, pw, fx, ny), {
-        for ox in 0..pw {
-            let (x0, x1) = (ox * fx, (ox * fx + fx).min(w));
-            let (n, mut s) = ((x1 - x0) as u32 * ny, [0u32; 3]);
-            for px in col_sum[x0 * 4..x1 * 4].as_chunks::<4>().0 {
-                for c in 0..3 {
-                    s[c] += px[c];
-                }
-            }
-            for c in 0..3 {
-                dst[ox * 4 + c] = ((s[c] + n / 2) / n) as u8;
-            }
-        }
-    });
-}
-
-fn rgba_row_to_planar_f32_scale(src: &[u8], scale: f32, r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
-    let n = r.len();
-    debug_assert!(g.len() == n && b.len() == n && src.len() == n * 4);
-    simd128_or_scalar!(wasm_simd::rgba_row_to_planar_f32_scale_simd128(src, scale, r, g, b), {
-        for (i, px) in src.as_chunks::<4>().0.iter().enumerate() {
-            (r[i], g[i], b[i]) = (px[0] as f32 * scale, px[1] as f32 * scale, px[2] as f32 * scale);
-        }
-    });
-}
-
-fn vshift_rgba_to_u32(src: &[u8], dst: &mut [u32]) {
-    debug_assert_eq!(src.len(), dst.len());
-    simd128_or_scalar!(wasm_simd::vshift_u8_to_u32_simd128(src, dst), {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d = (s as u32) << BITS;
-        }
-    });
-}
-
-fn vblend_rgba_to_u32(top: &[u8], bot: &[u8], wy: u32, dst: &mut [u32]) {
-    debug_assert!(top.len() == dst.len() && bot.len() == dst.len());
-    simd128_or_scalar!(wasm_simd::vblend_u8_to_u32_simd128(top, bot, wy, dst), {
-        let w0 = ONE - wy;
-        for ((d, &t), &b) in dst.iter_mut().zip(top).zip(bot) {
-            *d = t as u32 * w0 + b as u32 * wy;
-        }
-    });
-}
-
-fn hinterp_rgba32_to_planar_f32_scale(
-    v: &[u32],
-    x0: &[u32],
-    wx: &[u32],
-    scale: f32,
-    r: &mut [f32],
-    g: &mut [f32],
-    b: &mut [f32],
-) {
-    let n = r.len();
-    debug_assert!(g.len() == n && b.len() == n && x0.len() == n && wx.len() == n);
-    simd128_or_scalar!(wasm_simd::hinterp_rgba32_to_planar_f32_scale_simd128(v, x0, wx, scale, r, g, b), {
-        for i in 0..n {
-            let (base, w1) = (x0[i] as usize * 4, wx[i]);
-            let w0 = ONE - w1;
-            let ch = |c: usize| (((v[base + c] * w0 + v[base + 4 + c] * w1 + HALF) >> SHIFT) as f32) * scale;
-            (r[i], g[i], b[i]) = (ch(0), ch(1), ch(2));
-        }
-    });
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-mod wasm_simd;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use folo_data::{Image, LetterboxOptions, PAD_VALUE};
+    use folo_data::resize::resize_plan;
+    use folo_data::world::{ResizeMode, resize_frame};
+    use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 
     fn pattern_rgba(w: u32, h: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -435,7 +207,8 @@ mod tests {
             )
         };
         let cases = [
-            // Identity, upscaling, mild downscaling, heavy downscaling (box prefilter), extreme aspect, tiny 1x1
+            // Identity, upscaling, mild downscaling, heavy downscaling (box prefilter), extreme aspect, tiny 1x1,
+            // exact 2x, 3x and 5x reductions (box filter alone), 4x with a partial last block
             (64u32, 64u32, 64u32, true),
             (37, 29, 128, true),
             (199, 131, 128, true),
@@ -446,6 +219,10 @@ mod tests {
             (192, 9, 96, true),
             (9, 192, 96, true),
             (1, 1, 32, true),
+            (192, 108, 96, true),
+            (288, 165, 96, false),
+            (480, 270, 96, true),
+            (387, 257, 96, true),
         ];
         // Verify the two single-axis cases truly exercise `[2, 1]` and `[1, 2]` box prefiltering.
         let lb_x = lb_for(192, 9, 96, true);
@@ -464,6 +241,71 @@ mod tests {
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "mismatch for {w}x{h} -> imgsz={imgsz} rect={rect}"
             );
+            let rgb = fit_rgba_to_rgb(&rgba, w, h, &lb, PAD_VALUE, &mut RgbaScratch::default());
+            assert_eq!(rgb, lb.apply(&img, PAD_VALUE), "RGB fit of {w}x{h} -> imgsz={imgsz} rect={rect}");
+        }
+    }
+
+    #[test]
+    fn rgba_stretch_matches_folo_data_resize_across_reused_scratch() {
+        // One scratch across growing and shrinking frames: stale bytes from a larger frame must never show.
+        let mut scratch = RgbaScratch::default();
+        for (w, h, tw, th) in [
+            (320u32, 180u32, 64u32, 64u32),
+            (33, 17, 64, 64),
+            (128, 192, 64, 64),
+            (64, 640, 64, 64),
+            (640, 9, 64, 3),
+            (65, 63, 64, 64),
+            (64, 64, 64, 64),
+            (301, 203, 31, 17),
+            (1, 1, 5, 3),
+        ] {
+            let rgba = pattern_rgba(w, h);
+            let img = Image { width: w, height: h, data: rgb_vec(&rgba) };
+            let lb =
+                Letterbox { orig: [w, h], resized: [tw, th], out: [tw, th], ..Letterbox::identity(w, h) };
+            let got = fit_rgba_to_rgb(&rgba, w, h, &lb, PAD_VALUE, &mut scratch);
+            assert_eq!(got, resize_frame(&img, [tw, th], ResizeMode::Stretch), "{w}x{h} -> {tw}x{th}");
+        }
+    }
+
+    #[test]
+    fn frame_packing_is_opaque_clamped_and_zeroes_non_finite_values() {
+        for n in [0usize, 1, 5, 15, 16, 17, 33] {
+            let rgb: Vec<u8> = (0..n * 3).map(|i| (i * 31 + 5) as u8).collect();
+            let want: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+            assert_eq!(rgb_to_rgba(&rgb), want, "n={n}");
+        }
+        // Every quantisation boundary, one ULP either side, out-of-range values and both zeroes.
+        let mut vals: Vec<f32> = (0..=256)
+            .map(|k| ((k as f32 - 0.5) / 255.0) * 2.0 - 1.0)
+            .flat_map(|v| [v, v.next_up(), v.next_down()])
+            .collect();
+        vals.extend([
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1e30,
+            -1e30,
+            1.0,
+            -1.0,
+            f32::MIN_POSITIVE,
+        ]);
+        for (w, h) in [(vals.len() as u32, 1u32), (5, 3), (1, 1), (4, 2), (0, 0)] {
+            let plane = (w * h) as usize;
+            let planar: Vec<f32> =
+                (0..plane * 3).map(|i| vals[(i * 7 + i / plane.max(1)) % vals.len()]).collect();
+            let got = neg_one_planar_to_rgba(&planar, w, h).unwrap();
+            assert_eq!(got, folo_world::codec::neg_one_planar_to_rgba(&planar, w, h).unwrap(), "{w}x{h}");
+            assert!(got.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        }
+        assert_eq!(neg_one_planar_to_rgba(&[f32::NAN, 1.0, -9.0], 1, 1).unwrap(), [0, 255, 0, 255]);
+        // Wrong lengths, including a size that wraps a 32-bit `usize`, stay errors.
+        for (w, h) in [(2u32, 1u32), (65_536, 65_536), (u32::MAX, u32::MAX)] {
+            assert!(neg_one_planar_to_rgba(&[0.0; 3], w, h).is_err());
         }
     }
 
@@ -475,12 +317,12 @@ mod tests {
             Letterbox::compute(w, h, 96, 96, &LetterboxOptions { stride: Some(32), ..Default::default() });
         let mut scratch = RgbaScratch::default();
         let first = run_letterbox(&rgba, w, h, &lb, &mut scratch);
-        let ptrs_before = (scratch.v_row.as_ptr(), scratch.box_col_sum.as_ptr(), scratch.box_out.as_ptr());
-        assert!(!scratch.v_row.is_empty() && !scratch.box_col_sum.is_empty() && !scratch.box_out.is_empty());
+        let ptrs_before = (scratch.v_row.as_ptr(), scratch.box_sums.as_ptr(), scratch.box_out.as_ptr());
+        assert!(!scratch.v_row.is_empty() && !scratch.box_sums.is_empty() && !scratch.box_out.is_empty());
         let second = run_letterbox(&rgba, w, h, &lb, &mut scratch);
         assert_eq!(
             ptrs_before,
-            (scratch.v_row.as_ptr(), scratch.box_col_sum.as_ptr(), scratch.box_out.as_ptr()),
+            (scratch.v_row.as_ptr(), scratch.box_sums.as_ptr(), scratch.box_out.as_ptr()),
             "repeated frames must reuse scratch buffers without reallocating"
         );
         assert_eq!(first, second);

@@ -6,8 +6,8 @@ use super::WorldRuntime;
 use super::options::{WorldStepOptions, WorldStepOutput};
 use crate::detector::{Instant, err, ms};
 use crate::runtime::{
-    TxnGuard, decode_done_flag_host, decode_reward_host, download_step_triplet_gpu, prepare_step_triplet,
-    validate_step_action,
+    TxnGuard, decode_done_flag_host, decode_reward_host, download_step_triplet_gpu, frame_tensor_to_rgba,
+    prepare_step_triplet, validate_step_action,
 };
 
 impl WorldRuntime {
@@ -68,7 +68,7 @@ impl WorldRuntime {
             (frame_t, reward_t, done_t)
         };
 
-        let rgba = neg_one_planar_to_rgba(&frame_h.to_vec::<f32>().map_err(err)?, width, height)?;
+        let rgba = frame_tensor_to_rgba(&frame_h, width, height)?;
         let reward = decode_reward_host(reward_h.as_ref())?;
         let done = decode_done_flag_host(done_h.as_ref())?;
 
@@ -93,10 +93,4 @@ impl WorldRuntime {
             real_done,
         })
     }
-}
-
-/// Convert planar `[3, H, W]` `f32` pixels in `[-1.0, 1.0]` to tight RGBA `[R, G, B, 255]` bytes,
-/// matching `folo_world::codec::neg_one_tensor_to_image` bit for bit on the RGB channels.
-pub(crate) fn neg_one_planar_to_rgba(planar: &[f32], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    folo_world::codec::neg_one_planar_to_rgba(planar, width, height).map_err(err)
 }

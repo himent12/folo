@@ -23,10 +23,10 @@ use super::OmniRuntime;
 use super::engine::OmniEngine;
 use super::options::{OmniTemporalOptions, OmniTemporalOutput};
 use super::step::{PreparedHead, detections_to_scored_boxes};
-use crate::detector::{Instant, err, ms, rgba_to_image};
+use crate::detector::{Instant, err, ms};
 use crate::runtime::{
-    TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_f32,
-    fit_frame_with_mode, validate_finite_opt_f32, validate_finite_opt_prob,
+    RgbaFrame, TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_f32,
+    validate_finite_opt_f32, validate_finite_opt_prob,
 };
 use crate::world::WorldActionValue;
 
@@ -70,7 +70,7 @@ impl OmniRuntime {
         let t0 = Instant::now();
         let nms = opts.resolve_nms()?;
         let use_fusion = opts.use_predictive_fusion();
-        let rgb = rgba_to_image(rgba, width, height)?;
+        let observed = RgbaFrame::new(rgba, width, height)?;
 
         enum TemporalBranch {
             Gpu(
@@ -102,8 +102,11 @@ impl OmniRuntime {
                     )
                 })
                 .transpose()?;
-            let (fitted, frame_fit) =
-                fit_frame_with_mode(rgb, inner.engine.world_config().image_size, opts.fit_mode);
+            let (fitted, frame_fit) = observed.fit(
+                inner.engine.world_config().image_size,
+                opts.fit_mode,
+                &mut self.scratch.borrow_mut(),
+            );
             let sc = opts.resolve_sample_config(&inner.engine.temporal_sample_config())?;
             let class_names = inner.engine.omni_config().class_names.clone();
             let branch = if let Some(prev_state) = gpu_state {

@@ -5,13 +5,14 @@ use std::future::Future;
 use folo_api::ScoredBox;
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::world::{Action, ActionSpace, EnvConfig, Environment, ResizeMode, create_env, resize_frame};
-use folo_data::{Image, Letterbox, LetterboxOptions, letterbox};
+use folo_data::{Image, Letterbox};
 use folo_gpu::GpuContext;
 use folo_vision::boxes::Xyxy;
 use folo_world::{OdeSolver, SampleConfig, WorldActionConfig, WorldModel, symexp_f32};
 
 use super::TensorDownloadBatch;
-use crate::detector::{BackendChoice, FrameFitMode, err};
+use crate::detector::{BackendChoice, err};
+use crate::simd::{neg_one_planar_to_rgba, rgb_to_rgba};
 use crate::world::{WorldPrecision, WorldPrecisionChoice};
 
 /// Number of model velocity evaluations per ODE integration step for `solver`.
@@ -23,15 +24,10 @@ pub(crate) fn solver_evals_per_step(solver: OdeSolver) -> usize {
     }
 }
 
-/// Pack an interleaved RGB [`Image`] into tight RGBA (`[R, G, B, 255]`) bytes.
-pub(crate) fn rgb_image_to_rgba(img: &Image) -> Vec<u8> {
-    let mut rgba = vec![255u8; img.width as usize * img.height as usize * 4];
-    for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(img.data.as_chunks::<3>().0) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-    }
-    rgba
+/// Decode a host `f32` frame tensor (planar `[3, H, W]` in `[-1, 1]`) to opaque RGBA bytes, reading its storage in
+/// place.
+pub(crate) fn frame_tensor_to_rgba(frame: &Tensor, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    frame.with_f32_slice(|planar| neg_one_planar_to_rgba(planar, width, height)).map_err(err)?.map_err(err)
 }
 
 /// Ensure `(frame, reward, done)` tensors are `f32` prior to host readback.
@@ -224,7 +220,7 @@ pub(crate) fn ensure_f32(t: &Tensor) -> Result<Tensor, String> {
     }
 }
 
-pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
+fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
     if [img.width, img.height] == target_size {
         img
     } else {
@@ -280,31 +276,6 @@ impl FrameFit {
     }
 }
 
-/// Fit an RGB [`Image`] into `target_size` using [`FrameFitMode::Stretch`] or aspect-preserving
-/// [`FrameFitMode::Letterbox`], returning the fitted image and the inverse [`FrameFit`] mapping.
-pub(crate) fn fit_frame_with_mode(
-    img: Image,
-    target_size: [u32; 2],
-    mode: FrameFitMode,
-) -> (Image, FrameFit) {
-    let orig = [img.width, img.height];
-    match mode {
-        FrameFitMode::Stretch => {
-            let fitted = fit_frame(img, target_size);
-            (fitted, FrameFit::Stretch { from: target_size, to: orig })
-        }
-        FrameFitMode::Letterbox => {
-            if orig == target_size {
-                (img, FrameFit::Letterbox(Letterbox::identity(orig[0], orig[1])))
-            } else {
-                let (fitted, lb) =
-                    letterbox(&img, target_size[0], target_size[1], &LetterboxOptions::default());
-                (fitted, FrameFit::Letterbox(lb))
-            }
-        }
-    }
-}
-
 /// Returns `true` iff every floating-point field of `b` is finite (`!NaN` and `!Infinity`).
 #[inline]
 pub(crate) fn is_finite_scored_box(b: &ScoredBox) -> bool {
@@ -320,6 +291,25 @@ pub(crate) fn cpu_precision_fallback(precision: WorldPrecisionChoice) -> Option<
 /// `parse` receives `keep_source`: `true` only when a second CPU fallback parse may still be needed.
 pub(crate) async fn load_with_backend_fallback<M, T, Parse, LoadGpu, Fut, BuildCpu>(
     backend: BackendChoice,
+    parse: Parse,
+    load_gpu: LoadGpu,
+    build_cpu: BuildCpu,
+) -> Result<T, String>
+where
+    Parse: FnMut(bool) -> Result<M, String>,
+    LoadGpu: FnOnce(M) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+    BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
+{
+    let probe = async || folo_gpu::init_async().await.map(drop).map_err(err);
+    load_with_probe(backend, probe, parse, load_gpu, build_cpu).await
+}
+
+/// [`load_with_backend_fallback`] with the WebGPU device check as a parameter. `Auto` runs `probe` before the first
+/// parse, so a browser without WebGPU builds the model once, for the CPU, from bytes nobody had to copy.
+async fn load_with_probe<M, T, Parse, LoadGpu, Fut, BuildCpu>(
+    backend: BackendChoice,
+    probe: impl AsyncFnOnce() -> Result<(), String>,
     mut parse: Parse,
     load_gpu: LoadGpu,
     build_cpu: BuildCpu,
@@ -330,6 +320,11 @@ where
     Fut: Future<Output = Result<T, String>>,
     BuildCpu: FnOnce(M, Option<String>) -> Result<T, String>,
 {
+    if backend == BackendChoice::Auto
+        && let Err(e) = probe().await
+    {
+        return build_cpu(parse(false)?, Some(e));
+    }
     let model = parse(backend == BackendChoice::Auto)?;
     if backend == BackendChoice::Cpu {
         return build_cpu(model, None);
@@ -424,7 +419,7 @@ pub(crate) fn step_shadow_env(
 ) -> (Vec<u8>, f32, bool) {
     let out = env.step(action);
     let fitted = fit_frame(out.frame, target_size);
-    (rgb_image_to_rgba(&fitted), out.reward, out.done.is_done())
+    (rgb_to_rgba(&fitted.data), out.reward, out.done.is_done())
 }
 
 fn read_first_f32(t: Option<&Tensor>) -> Result<Option<f32>, String> {
@@ -487,4 +482,82 @@ pub(crate) fn decode_done_host(t: Option<&Tensor>) -> Result<(Option<f32>, Optio
     let prob = folo_omni::OmniRolloutStep::done_prob_from_logits(running, done_logit).map_err(err)?;
     validate_finite_opt_prob(Some(prob), "done_prob")?;
     Ok((Some(prob), Some(done_logit > running)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Loads a "model" that parses unless `parse` fails, on a machine whose WebGPU check returns `probe` and whose
+    /// GPU build returns `gpu`; returns the result and the calls made, in order.
+    fn load(
+        backend: BackendChoice,
+        probe: Result<(), String>,
+        parse: Result<(), String>,
+        gpu: Result<&'static str, String>,
+    ) -> (Result<String, String>, Vec<String>) {
+        let calls = RefCell::new(Vec::new());
+        let log = |s: &str| calls.borrow_mut().push(s.to_string());
+        let res = pollster::block_on(load_with_probe(
+            backend,
+            async || {
+                log("probe");
+                probe
+            },
+            |keep| {
+                log(if keep { "parse+keep" } else { "parse" });
+                parse.clone()
+            },
+            |()| {
+                log("gpu");
+                async { gpu.map(String::from) }
+            },
+            |(), reason| {
+                log("cpu");
+                Ok(format!("cpu {reason:?}"))
+            },
+        ));
+        (res, calls.into_inner())
+    }
+
+    #[test]
+    fn auto_parses_once_without_webgpu_and_twice_only_when_the_gpu_build_fails() {
+        let bad = |s: &str| Err(s.to_string());
+        for (backend, probe, parse, gpu, want, calls) in [
+            (BackendChoice::Auto, Ok(()), Ok(()), Ok("gpu"), Ok("gpu"), "probe parse+keep gpu"),
+            (
+                BackendChoice::Auto,
+                bad("none"),
+                Ok(()),
+                Ok("gpu"),
+                Ok("cpu Some(\"none\")"),
+                "probe parse cpu",
+            ),
+            (
+                BackendChoice::Auto,
+                Ok(()),
+                Ok(()),
+                Err("lost".to_string()),
+                Ok("cpu Some(\"lost\")"),
+                "probe parse+keep gpu parse cpu",
+            ),
+            (BackendChoice::Auto, bad("none"), bad("corrupt"), Ok("gpu"), Err("corrupt"), "probe parse"),
+            (BackendChoice::Auto, Ok(()), bad("corrupt"), Ok("gpu"), Err("corrupt"), "probe parse+keep"),
+            (BackendChoice::Cpu, Ok(()), Ok(()), Ok("gpu"), Ok("cpu None"), "parse cpu"),
+            (BackendChoice::Webgpu, Ok(()), Ok(()), Ok("gpu"), Ok("gpu"), "parse gpu"),
+            (
+                BackendChoice::Webgpu,
+                Ok(()),
+                Ok(()),
+                Err("lost".to_string()),
+                Err("WebGPU backend unavailable: lost"),
+                "parse gpu",
+            ),
+        ] {
+            let (res, got) = load(backend, probe, parse, gpu);
+            assert_eq!(res, want.map(String::from).map_err(String::from), "{backend:?}");
+            assert_eq!(got.join(" "), calls, "{backend:?}");
+        }
+    }
 }

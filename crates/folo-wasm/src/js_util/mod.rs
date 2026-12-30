@@ -1,6 +1,9 @@
 //! Safe JS reflection, typed-array copies, action/box parsing, and JS object packing helpers.
 
+mod track;
 mod validate;
+
+use std::rc::Rc;
 
 use folo_data::world::Action;
 use js_sys::{Float32Array, Object, Reflect, Uint8Array};
@@ -9,9 +12,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
-use crate::tracker::{TrackInputBox, TrackerOptions};
+use crate::runtime::{PooledBytes, RgbaPool};
+use crate::tracker::TrackerOptions;
 use crate::world::{WorldLoadOptions, WorldPlanOptions, WorldStepOptions};
 
+pub(crate) use track::parse_track_boxes;
 pub(crate) use validate::*;
 
 pub(crate) fn js_err(msg: impl std::fmt::Display) -> JsValue {
@@ -22,28 +27,23 @@ pub(crate) fn js_present(v: Option<&JsValue>) -> Option<&JsValue> {
     v.filter(|val| !val.is_undefined() && !val.is_null())
 }
 
-fn call_static1(ctor_name: &str, method_name: &str, arg: &JsValue) -> Result<JsValue, JsValue> {
-    let ctor = Reflect::get(&js_sys::global(), &ctor_name.into())
-        .map_err(|_| js_err(format!("missing global `{ctor_name}`")))?;
-    let method = Reflect::get(&ctor, &method_name.into())
-        .map_err(|_| js_err(format!("missing `{ctor_name}.{method_name}`")))?;
-    let func = method
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| js_err(format!("`{ctor_name}.{method_name}` is not a function")))?;
-    Reflect::apply(&func, &ctor, &js_sys::Array::of1(arg)).map_err(|_| js_err("options are not readable"))
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = Array, js_name = isArray, catch)]
+    fn is_array(v: &JsValue) -> Result<bool, JsValue>;
+    #[wasm_bindgen(js_namespace = Object, js_name = keys, catch)]
+    fn object_keys(v: &JsValue) -> Result<js_sys::Array, JsValue>;
 }
 
 pub(crate) fn is_js_array(v: &JsValue) -> Result<bool, JsValue> {
-    Ok(call_static1("Array", "isArray", v)?.is_truthy())
+    is_array(v).map_err(|_| js_err("options are not readable"))
 }
 
 fn for_each_own_prop(
     cur: &JsValue,
     mut f: impl FnMut(String, JsValue) -> Result<(), JsValue>,
 ) -> Result<(), JsValue> {
-    let keys = call_static1("Object", "keys", cur)?
-        .dyn_into::<js_sys::Array>()
-        .map_err(|_| js_err("options must be an object"))?;
+    let keys = object_keys(cur).map_err(|_| js_err("options are not readable"))?;
     for i in 0..keys.length() {
         let key = keys.get(i);
         let Some(name) = key.as_string() else { continue };
@@ -329,16 +329,6 @@ pub(crate) fn parse_bounded_usize(v: &JsValue, op: &str, name: &str, max: usize)
         .map(|f| f as usize)
 }
 
-pub(crate) fn parse_track_boxes(v: &JsValue) -> Result<Vec<TrackInputBox>, JsValue> {
-    if !v.is_object() || !is_js_array(v)? {
-        return Err(js_err("update: expected an array of detection boxes"));
-    }
-    let Some(Value::Array(items)) = js_to_json_value(v, "boxes", 0)? else {
-        return Err(js_err("update: expected an array of detection boxes"));
-    };
-    parse_track_boxes_json(items).map_err(js_err)
-}
-
 pub(crate) fn to_js(v: &impl Serialize) -> Result<JsValue, JsValue> {
     let s = serde_json::to_string(v).map_err(js_err)?;
     js_sys::JSON::parse(&s)
@@ -425,9 +415,10 @@ pub(crate) fn prepare_rgba_input(
     width: Option<&JsValue>,
     height: Option<&JsValue>,
     op: &str,
-) -> Result<(Vec<u8>, u32, u32), JsValue> {
+    pool: &Rc<RgbaPool>,
+) -> Result<(PooledBytes, u32, u32), JsValue> {
     let (data, w, h, expected) = extract_rgba_source(image, width, height, op)?;
-    Ok((copy_exact_rgba(&data, expected, w, h, op)?, w, h))
+    Ok((copy_exact_rgba(&data, expected, w, h, op, |len| pool.take(len))?, w, h))
 }
 
 pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, usize), JsValue> {
@@ -461,16 +452,22 @@ pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
     Ok(view.map_or_else(Vec::new, |v| v.to_vec()))
 }
 
-/// Allocate `expected` bytes before re-acquiring the view so any wasm memory growth detaching `v` yields
-/// a clean JS Error.
-fn copy_detached_safe_bytes(
+/// A plain owned buffer for [`copy_exact_rgba`].
+pub(crate) fn zeroed(len: usize) -> Vec<u8> {
+    vec![0; len]
+}
+
+/// Take an `expected`-byte buffer from `alloc` before re-acquiring the view so any wasm memory growth detaching `v`
+/// yields a clean JS Error.
+fn copy_detached_safe_bytes<B: AsMut<[u8]>>(
     v: &JsValue,
     expected: usize,
     op: &str,
+    alloc: impl FnOnce(usize) -> B,
     empty_err: impl FnOnce() -> String,
     detach_err: impl FnOnce(usize) -> String,
-) -> Result<Vec<u8>, JsValue> {
-    let mut out = vec![0u8; expected];
+) -> Result<B, JsValue> {
+    let mut out = alloc(expected);
     let (view, post_len) = byte_view(v, op)?;
     let Some(view) = view else {
         return Err(js_err(empty_err()));
@@ -478,17 +475,18 @@ fn copy_detached_safe_bytes(
     if post_len != expected || view.length() as usize != expected {
         return Err(js_err(detach_err(view.length() as usize)));
     }
-    view.copy_to(&mut out);
+    view.copy_to(out.as_mut());
     Ok(out)
 }
 
-pub(crate) fn copy_exact_rgba(
+pub(crate) fn copy_exact_rgba<B: AsMut<[u8]>>(
     v: &JsValue,
     expected: usize,
     w: u32,
     h: u32,
     op: &str,
-) -> Result<Vec<u8>, JsValue> {
+    alloc: impl FnOnce(usize) -> B,
+) -> Result<B, JsValue> {
     let (_, byte_len) = byte_view(v, op)?;
     if byte_len != expected {
         return Err(js_err(format!(
@@ -499,6 +497,7 @@ pub(crate) fn copy_exact_rgba(
         v,
         expected,
         op,
+        alloc,
         || format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got 0"),
         |got| format!("{op}: buffer detached or resized during copy (expected {expected} bytes, got {got})"),
     )
@@ -522,7 +521,7 @@ pub(crate) fn parse_world_action(v: &JsValue, op: &str) -> Result<Action, JsValu
             )));
         }
         let detach = || format!("{op}: Float32Array buffer detached or resized during copy");
-        let raw = copy_detached_safe_bytes(v, byte_len, op, detach, |_| detach())?;
+        let raw = copy_detached_safe_bytes(v, byte_len, op, zeroed, detach, |_| detach())?;
         let vals = raw
             .as_chunks::<4>()
             .0
