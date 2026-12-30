@@ -60,6 +60,18 @@ impl Module for Linear {
     }
 }
 
+/// Whether the CPU computes the weight gradient of `rows` inputs as `gᵀ · x` instead of `(xᵀ · g)ᵀ`.
+///
+/// That leaves it contiguous, so clipping and the optimizer read it in place and not through a transposing copy. The
+/// GEMM is also faster with fewer rows than columns, so with a wide output the copy is the smaller cost once there
+/// are many inputs.
+///
+/// Both have the same bits, except that the GEMM adds up long products with a small result in parts, and how many
+/// depends on which side leads. No product with both sides above 256 is that small.
+fn grad_product_leads_with_output([rows, i, o]: [usize; 3]) -> bool {
+    (o <= i || rows <= i) && (rows < 2048 || o > 256)
+}
+
 impl Forward for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (o, i) = self.weight.dims2()?;
@@ -181,7 +193,12 @@ impl Linear {
                 a.to_dtype(g.dtype())?.matmul_as(&b.to_dtype(g.dtype())?, to)
             };
             let gx = w_run.as_ref().map(|w| product(&g, &w.t()?, x_dtype)?.reshape(&x_shape)).transpose()?;
-            let gw = x_run.as_ref().map(|x| product(&x.t()?, &g, w_dtype)?.t()).transpose()?;
+            let output_leads = g.device().is_cpu() && grad_product_leads_with_output([rows, i, o]);
+            let weight_grad = |x: &Tensor| match output_leads {
+                true => product(&g.t()?, x, w_dtype),
+                false => product(&x.t()?, &g, w_dtype)?.t(),
+            };
+            let gw = x_run.as_ref().map(weight_grad).transpose()?;
             let mut grads = vec![gx, gw];
             if let Some(wanted) = &bias_grad {
                 let sum = |(shape, dtype): &(Shape, DType)| match g.dtype() == *dtype {

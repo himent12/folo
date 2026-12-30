@@ -10,7 +10,7 @@ use super::simd::{
     ScaledSumSq, axpby_slice, check_finite_slice, check_sum_sq_f64_slice, scale_slice_f64, sum_sq_f64_slice,
     unscale_check_slice, unscale_check_sum_sq_slice,
 };
-use super::{GradSource, PAR_THRESHOLD, cpu_fast, storage_key};
+use super::{GradSource, PAR_THRESHOLD, check_aliasing, cpu_fast, storage_key};
 use crate::Result;
 
 /// Prepared device-side norm reduction for two-phase mixed-precision unscale+clip
@@ -365,16 +365,24 @@ impl GradAccumulator {
     /// Adaptive Gradient Clipping (Brock et al. 2021) across every accumulated gradient in place.
     pub fn clip_grad_agc(&mut self, clip_factor: f64, eps: f64, skip_1d: bool) -> Result<super::AgcStats> {
         super::agc::validate_agc_params(clip_factor, eps)?;
-        let mut stats = super::AgcStats::default();
-        for s in self.slots.iter().filter(|s| s.valid && !(skip_1d && s.param.dims().len() < 2)) {
-            stats = stats.merge(super::agc::clip_grad_agc_tensor(
-                &s.param,
-                s.buf.as_ref().expect("valid"),
-                clip_factor,
-                eps,
-            )?);
-        }
-        Ok(stats)
+        let pairs: Vec<(&Tensor, &Tensor)> = self
+            .slots
+            .iter()
+            .filter(|s| s.valid && !(skip_1d && s.param.dims().len() < 2))
+            .map(|s| (&s.param, s.buf.as_ref().expect("valid")))
+            .collect();
+        let clip = |&(p, g): &(&Tensor, &Tensor)| super::agc::clip_grad_agc_tensor(p, g, clip_factor, eps);
+        // Tied buffers, or one that is also a parameter, are clipped in order.
+        let par = pairs.len() > 1
+            && pairs.iter().map(|(p, _)| p.numel()).sum::<usize>() >= PAR_THRESHOLD
+            && pairs.iter().all(|&(p, g)| cpu_fast(&[p, g]))
+            && check_aliasing(pairs.iter().map(|p| p.1), pairs.iter().map(|p| p.0)) == (true, true);
+        let stats: Vec<super::AgcStats> = if par {
+            folo_core::cpu::in_pool(|| pairs.par_iter().map(clip).collect::<Result<_>>())?
+        } else {
+            pairs.iter().map(clip).collect::<Result<_>>()?
+        };
+        Ok(stats.into_iter().fold(super::AgcStats::default(), super::AgcStats::merge))
     }
 
     fn scale_cpu_valid_f64(&self, c64: f64) -> Result<()> {

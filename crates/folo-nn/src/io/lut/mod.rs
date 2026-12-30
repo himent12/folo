@@ -2,6 +2,9 @@
 //! Model loading exposes its logical F16 shape and keeps the physical offsets.
 
 mod fast;
+mod fit;
+#[cfg(test)]
+mod fit_tests;
 mod pack;
 #[cfg(test)]
 mod tests;

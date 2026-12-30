@@ -195,7 +195,7 @@ unsafe fn max_abs_f32_avx2(src: &[f32]) -> f32 {
 }
 
 /// In-place `buf[i] = (buf[i] * scale) / denom` (or `buf[i] / denom` when `scale == 1.0`).
-fn scale_div_slice(buf: &mut [f32], scale: f32, denom: f32) {
+pub(crate) fn scale_div_slice(buf: &mut [f32], scale: f32, denom: f32) {
     avx2_dispatch!(if scale == 1.0 {
         scale_div_avx2::<false>(buf, scale, denom)
     } else {

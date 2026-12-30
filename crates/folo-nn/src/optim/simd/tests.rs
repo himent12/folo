@@ -1,3 +1,4 @@
+use super::cautious::*;
 #[cfg(target_arch = "x86_64")]
 use super::norm::{scale_scalar, scale2_slice, scan_finite_scalar, scan_sum_sq_f64_scalar};
 #[cfg(target_arch = "x86_64")]
@@ -161,4 +162,122 @@ fn scaled_sum_sq_extreme_and_nonfinite() {
     let (inf, nan) = (ScaledSumSq::from_sq_f64(f64::INFINITY), ScaledSumSq::from_sq_f64(f64::NAN));
     assert_eq!((inf.merge(big).norm(), big.merge(inf).norm()), (f64::INFINITY, f64::INFINITY));
     assert!(nan.merge(inf).norm().is_nan() && inf.merge(nan).norm().is_nan());
+}
+
+/// Bits, with one value for every NaN: which operand's payload survives is up to the compiler.
+fn canonical(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }).collect()
+}
+
+/// Three slices with every triple of `values`, each in `run` consecutive elements so that whole vectors hold it.
+fn triples(values: &[f32], run: usize) -> [Vec<f32>; 3] {
+    let k = values.len();
+    [1, k, k * k].map(|stride| (0..k * k * k * run).map(|i| values[i / run / stride % k]).collect())
+}
+
+const EDGES: [f32; 18] = [
+    0.0,
+    -0.0,
+    1e-45,
+    -1e-45,
+    f32::MIN_POSITIVE,
+    -3e-30,
+    5.4e-20,
+    -5.5e-20,
+    1e-3,
+    -0.7,
+    2.0,
+    1.8e19,
+    -1.9e19,
+    f32::MAX,
+    f32::MIN,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::NAN,
+];
+
+#[test]
+fn cautious_kernels_match_the_scalar_loops() {
+    // Tails, ordinary values, and every combination of edge values: alone, and filling a vector.
+    let mut cases: Vec<[Vec<f32>; 3]> = [0, 1, 7, 8, 9, 31, 1003]
+        .map(|n| {
+            let wave = |a: f32, b: f32| (0..n).map(|i| (i as f32 * a + b).sin() * b).collect::<Vec<f32>>();
+            [wave(0.7, 1.5), wave(1.3, 0.02), wave(2.1, 0.4)]
+        })
+        .into();
+    cases.extend([triples(&EDGES, 1), triples(&EDGES, 8)]);
+    for [a, b, c] in &cases {
+        let n = a.len();
+        for (eps, bc2_sqrt, b1, b2, decay) in [
+            (1e-8, 0.0316, 0.9, 0.999, None),
+            (1e-8, 1.0, 0.9, 0.999, Some(0.9995)),
+            (0.0, 0.5, 0.0, 1.0, None),
+            (1e-45, 0.5, 0.0, 1.0, Some(0.5)),
+            (1e30, 1e-12, 0.5, 0.5, None),
+            (1e-8, 0.0, 0.0, 1.0, None),
+        ] {
+            let k = AdamWParams {
+                decay,
+                b1,
+                one_minus_b1: 1.0 - b1,
+                b2,
+                one_minus_b2: 1.0 - b2,
+                step_size: 0.005,
+                bc2_sqrt,
+                eps,
+            };
+            let (p0, m0) = (c.clone(), if b1 == 0.0 { b.clone() } else { c.clone() });
+            let ((mut p, mut m, mut v), (mut p2, mut m2, mut v2)) =
+                ((p0.clone(), m0.clone(), b.clone()), (p0, m0, b.clone()));
+            adamw_cautious_slice(&mut p, a, &mut m, &mut v, k);
+            let active = adamw_advance_scalar(a, &mut m2, &mut v2, k);
+            adamw_apply_scalar(&mut p2, a, &m2, &v2, k, neg_step(n, active, k.step_size));
+            let tag = format!("adamw n={n} eps={eps} bc2={bc2_sqrt} b1={b1}");
+            assert_eq!(canonical(&m), canonical(&m2), "{tag}: m");
+            assert_eq!(canonical(&v), canonical(&v2), "{tag}: v");
+            assert_eq!(canonical(&p), canonical(&p2), "{tag}: p");
+        }
+
+        for case in 0..32 {
+            let [decoupled, nesterov, cautious_wd, wd, momentum] =
+                [0, 1, 2, 3, 4].map(|bit| case >> bit & 1 == 1);
+            let k = SgdParams { lr: 0.01, mu: 0.9, wd: if wd { 0.05 } else { 0.0 }, nesterov, cautious_wd };
+            let ((mut p, mut m), (mut p2, mut m2)) = ((a.clone(), c.clone()), (a.clone(), c.clone()));
+            let step = if decoupled { sgd_decoupled_cautious_slice } else { sgd_coupled_cautious_slice };
+            step(&mut p, b, momentum.then_some(&mut m[..]), k);
+            macro_rules! scalar {
+                ($decoupled:literal, $momentum:literal) => {{
+                    let active = sgd_advance_scalar::<$decoupled, $momentum>(&p2, b, &mut m2, k);
+                    sgd_apply_scalar::<$decoupled, $momentum>(&mut p2, b, &m2, k, neg_step(n, active, k.lr));
+                }};
+            }
+            match (decoupled, momentum) {
+                (false, false) => scalar!(false, false),
+                (false, true) => scalar!(false, true),
+                (true, false) => scalar!(true, false),
+                (true, true) => scalar!(true, true),
+            }
+            assert_eq!(canonical(&m), canonical(&m2), "sgd n={n} case {case:05b}: momentum");
+            assert_eq!(canonical(&p), canonical(&p2), "sgd n={n} case {case:05b}: p");
+        }
+
+        let (mut p, mut p2) = (a.clone(), a.clone());
+        muon_cautious_apply_slice(&mut p, b, c, 0.02);
+        apply_masked_scalar(&mut p2, b, c, neg_step(n, count_agreeing_scalar(b, c), 0.02));
+        assert_eq!(canonical(&p), canonical(&p2), "muon n={n}");
+    }
+}
+
+#[test]
+fn row_scaling_matches_plain_loops() {
+    for n in [0, 1, 7, 8, 9, 33, 100] {
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.9 + 0.1).sin() * 1.7).chain(EDGES).collect();
+        for by in [3.1e-3, 0.7, 1e-30, 0.0, f32::INFINITY, f32::NAN] {
+            let (mut div, mut mul) = (x.clone(), x.clone());
+            scale_div_slice(&mut div, 1.0, by);
+            scale_slice(&mut mul, by);
+            assert_eq!(canonical(&div), canonical(&x.iter().map(|v| v / by).collect::<Vec<_>>()), "x / {by}");
+            assert_eq!(canonical(&mul), canonical(&x.iter().map(|v| v * by).collect::<Vec<_>>()), "x * {by}");
+        }
+    }
 }

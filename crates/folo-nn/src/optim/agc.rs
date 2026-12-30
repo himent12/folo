@@ -159,6 +159,40 @@ mod tests {
     use folo_core::{Grads, rng::Rng};
 
     #[test]
+    fn agc_across_tensors_matches_one_tensor_at_a_time_for_any_thread_count() {
+        let mut rng = Rng::seed(44);
+        let shapes: [&[usize]; 7] =
+            [&[64, 32, 3, 3], &[128, 300], &[7, 5], &[300], &[256, 128], &[0, 4], &[96, 1, 5, 5]];
+        let params: Vec<_> =
+            shapes.iter().map(|s| Tensor::randn(*s, 0.0, 0.1, &mut rng).requires_grad_()).collect();
+        let grads: Vec<_> = shapes.iter().map(|s| Tensor::randn(*s, 0.0, 2e-3, &mut rng)).collect();
+        assert!(params.iter().map(Tensor::numel).sum::<usize>() > crate::optim::PAR_THRESHOLD);
+        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for skip_1d in [false, true] {
+            let (mut want, mut want_stats) = (Vec::new(), AgcStats::default());
+            for (p, g) in params.iter().zip(&grads) {
+                let g = g.mul_scalar(1.0).unwrap();
+                if !(skip_1d && p.dims().len() < 2) {
+                    want_stats = want_stats.merge(clip_grad_agc_tensor(p, &g, 0.02, 1e-3).unwrap());
+                }
+                want.push(bits(&g));
+            }
+            assert!(want_stats.clipped_units > 0 && want_stats.clipped_units < want_stats.total_units);
+            for threads in [1, 4] {
+                let mut acc = GradAccumulator::new(&params);
+                let mut all = Grads::default();
+                params.iter().zip(&grads).for_each(|(p, g)| all.insert(p, g.clone()));
+                acc.add(&all).unwrap();
+                let stats =
+                    crate::test_device::in_threads(threads, || acc.clip_grad_agc(0.02, 1e-3, skip_1d));
+                assert_eq!(stats.unwrap(), want_stats, "{threads} threads");
+                let got: Vec<_> = params.iter().map(|p| bits(acc.grad(p).unwrap())).collect();
+                assert_eq!(got, want, "{threads} threads");
+            }
+        }
+    }
+
+    #[test]
     fn agc_per_unit_math_conv_skip1d_and_edge_cases() {
         let w = Tensor::from_slice(&[3.0f32, 4.0, 0.0, 0.0, 0.0, 0.0], [2, 3]).unwrap();
         let g = Tensor::from_slice(&[6.0f32, 8.0, 0.0, 0.0, 3e-4, 4e-4], [2, 3]).unwrap();

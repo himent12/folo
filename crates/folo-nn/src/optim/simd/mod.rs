@@ -5,19 +5,23 @@
 //! add/subtract instructions, matching the scalar reference bit-for-bit on all non-NaN IEEE-754 inputs
 //! (same contract as `crate::ema`).
 
+mod cautious;
 mod norm;
 mod vec_ops;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cautious::{
+    adamw_cautious_slice, muon_cautious_apply_slice, sgd_coupled_cautious_slice, sgd_decoupled_cautious_slice,
+};
 pub(crate) use norm::{
-    ScaledSumSq, check_finite_slice, check_sum_sq_f64_slice, scale_slice_f64, sum_sq_f64_slice,
+    ScaledSumSq, check_finite_slice, check_sum_sq_f64_slice, scale_slice, scale_slice_f64, sum_sq_f64_slice,
     unscale_check_slice, unscale_check_sum_sq_slice,
 };
 pub(crate) use vec_ops::{
     BIG_THRESH, DOWN_SCALE, axpby_slice, muon_dw_polar_fused_slice, muon_dw_polar_step_slice,
-    muon_momentum_nesterov_slice, ortho_normalize, sum_sq_f32_slice,
+    muon_momentum_nesterov_slice, ortho_normalize, scale_div_slice, sum_sq_f32_slice,
 };
 
 /// Packed `f32` coefficients for a single AdamW parameter update (shared by SIMD and cautious CPU paths).

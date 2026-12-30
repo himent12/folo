@@ -8,7 +8,7 @@ use folo_nn::*;
 mod common;
 #[path = "../../folo-core/benches/common/null_backend.rs"]
 mod null_backend;
-use common::{assert_bits_eq, assert_max_diff, bits, close_f64 as close, f32s, gc, randomize_bn};
+use common::{assert_bits_eq, assert_max_diff, bits, close_f64 as close, f32s, gc, in_threads, randomize_bn};
 
 fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
     let _g = no_grad();
@@ -362,6 +362,45 @@ fn recorded_linear_matches_the_composite_bit_for_bit() -> Result<()> {
                 assert_eq!(got.get(t).map(bits), want.get(t).map(bits), "{tag}: gradient of {:?}", t.dims());
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn linear_weight_gradient_is_contiguous_where_that_is_faster() -> Result<()> {
+    let mut rng = Rng::seed(734);
+    // Few and many rows of narrow, square and wide layers, on both sides of the rule and of the GEMM's own splits.
+    for (rows, i, o, contiguous) in [
+        (12, 16, 48, true),
+        (16, 16, 48, true),
+        (17, 16, 48, false),
+        (300, 96, 64, true),
+        (300, 64, 64, true),
+        (300, 64, 96, false),
+        (2047, 96, 24, true),
+        (2048, 96, 24, false),
+        (2048, 260, 256, false),
+        (2048, 260, 257, true),
+        (2100, 24, 8, false),
+        (2100, 8, 24, false),
+    ] {
+        let l = Linear::new(i, o, true, &mut rng);
+        let x = Tensor::randn([rows, i], 0., 1., &mut rng).requires_grad_();
+        let seed = Tensor::randn([rows, o], 0., 1., &mut rng);
+        let want = in_threads(1, || linear_composite(&l, &x).unwrap().backward_with(&seed))?;
+        for threads in [1, 4] {
+            let got = in_threads(threads, || l.forward(&x).unwrap().backward_with(&seed))?;
+            let tag = format!("[{rows},{i}->{o}] on {threads} threads");
+            for t in [&x, &l.weight, l.bias.as_ref().unwrap()] {
+                assert_bits_eq(got.get(t).unwrap(), want.get(t).unwrap(), &format!("{tag}: {:?}", t.dims()));
+            }
+            assert_eq!(got.get(&l.weight).unwrap().is_contiguous(), contiguous, "{tag}");
+        }
+    }
+    let opts = GradCheck { max_checks: 40, ..Default::default() };
+    for (rows, i, o) in [(4, 5, 7), (9, 5, 7), (9, 7, 5)] {
+        let inputs = [[rows, i], [o, i], [1, o]].map(|s| Tensor::randn(s, 0., 1., &mut rng));
+        gc(&inputs, &opts, |v| Linear::from_tensors(v[1].clone(), Some(v[2].reshape([o])?))?.forward(&v[0]));
     }
     Ok(())
 }

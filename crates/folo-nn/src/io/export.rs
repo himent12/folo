@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use folo_core::{DType, Tensor};
+use rayon::prelude::*;
 
 use super::checkpoint::FileContents;
 use super::ensure_err;
@@ -13,7 +14,23 @@ use super::meta::{FloatDType, Metadata};
 use super::safetensors;
 use super::task::FileMetadata;
 use crate::module::Module;
+use crate::optim::{PAR_THRESHOLD, cpu_fast};
 use crate::{Error, Result, fuse_conv_bn};
+
+/// One convolution's `(weight, bias)` and its BatchNorm's `[weight, bias, running_mean, running_var]`.
+type ConvBn<'a> = (&'a Tensor, Option<&'a Tensor>, [&'a Tensor; 4]);
+
+/// [`fuse_conv_bn`] of every pair, in order, or the first error in that order.
+fn fuse_all(pairs: &[ConvBn], eps: f64) -> Result<Vec<(Tensor, Tensor)>> {
+    let fuse = |&(w, b, [gamma, beta, mean, var]): &ConvBn| fuse_conv_bn(w, b, gamma, beta, mean, var, eps);
+    // Other tensors are cast or copied by loops that use the pool themselves, with the tensor locked.
+    let plain = |&(w, b, bn): &ConvBn| cpu_fast(&[w]) && b.is_none_or(|b| cpu_fast(&[b])) && cpu_fast(&bn);
+    if pairs.iter().map(|(w, ..)| w.numel()).sum::<usize>() < PAR_THRESHOLD || !pairs.iter().all(plain) {
+        return pairs.iter().map(fuse).collect();
+    }
+    let fused: Vec<_> = folo_core::cpu::in_pool(|| pairs.par_iter().map(fuse).collect());
+    fused.into_iter().collect()
+}
 
 /// Fold every BatchNorm of a named tensor set into its conv: each `<p>.bn.{weight, bias, running_mean,
 /// running_var}` with `<p>.conv.weight` (and optional `<p>.conv.bias`) becomes `<p>.conv.weight` and
@@ -21,7 +38,7 @@ use crate::{Error, Result, fuse_conv_bn};
 pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(String, Tensor)>> {
     let index: HashMap<&str, usize> = tensors.iter().enumerate().map(|(i, (n, _))| (n.as_str(), i)).collect();
     let get = |name: &str| index.get(name).map(|&i| &tensors[i].1);
-    let (mut fused, mut consumed) = (HashMap::new(), HashSet::new());
+    let (mut names, mut pairs, mut consumed) = (Vec::new(), Vec::new(), HashSet::new());
     for (name, _) in &tensors {
         let Some(p) = name.strip_suffix("bn.weight").filter(|p| p.is_empty() || p.ends_with('.')) else {
             continue;
@@ -30,20 +47,17 @@ pub fn fuse_bn_tensors(tensors: Vec<(String, Tensor)>, eps: f64) -> Result<Vec<(
             get(&format!("{p}{s}"))
                 .ok_or_else(|| Error::Invalid(format!("fuse: `{name}` has a BatchNorm but no `{p}{s}`")))
         };
-        let pair = fuse_conv_bn(
+        pairs.push((
             need("conv.weight")?,
             get(&format!("{p}conv.bias")),
-            need("bn.weight")?,
-            need("bn.bias")?,
-            need("bn.running_mean")?,
-            need("bn.running_var")?,
-            eps,
-        )?;
+            [need("bn.weight")?, need("bn.bias")?, need("bn.running_mean")?, need("bn.running_var")?],
+        ));
+        names.push(format!("{p}conv.weight"));
         for s in ["bn.weight", "bn.bias", "bn.running_mean", "bn.running_var", "conv.bias"] {
             consumed.insert(format!("{p}{s}"));
         }
-        fused.insert(format!("{p}conv.weight"), pair);
     }
+    let mut fused: HashMap<String, _> = names.into_iter().zip(fuse_all(&pairs, eps)?).collect();
     if let Some((name, _)) =
         tensors.iter().find(|(n, _)| (n.starts_with("bn.") || n.contains(".bn.")) && !consumed.contains(n))
     {
@@ -270,5 +284,70 @@ impl ModelFile {
     /// [`ModelFile::load`] with strict inference options.
     pub fn load_for_inference(&self, model: &dyn Module) -> Result<super::file::LoadReport> {
         self.0.load_for_inference(model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+
+    use super::*;
+    use crate::test_device::in_threads;
+
+    #[test]
+    fn fusion_gives_the_same_bits_and_the_first_error_for_any_thread_count() {
+        let mut rng = Rng::seed(45);
+        let mut tensors = Vec::new();
+        for (i, (o, c, k)) in
+            [(64, 32, 3), (128, 64, 3), (96, 256, 1), (32, 1, 5), (80, 80, 1)].iter().enumerate()
+        {
+            let mut add = |name: &str, shape: &[usize], lo: f32, hi: f32| {
+                let t = Tensor::rand_uniform(shape, lo, hi, &mut rng);
+                tensors.push((format!("m.{i}.{name}"), t));
+            };
+            add("conv.weight", &[*o, *c, *k, *k], -0.1, 0.1);
+            if i % 2 == 0 {
+                add("conv.bias", &[*o], -1.0, 1.0);
+            }
+            add("bn.weight", &[*o], 0.5, 1.5);
+            add("bn.bias", &[*o], -1.0, 1.0);
+            add("bn.running_mean", &[*o], -1.0, 1.0);
+            add("bn.running_var", &[*o], 0.1, 2.0);
+        }
+        let host = |t: &Tensor| t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let fuse = |n, set: &[(String, Tensor)]| in_threads(n, || fuse_bn_tensors(set.to_vec(), 1e-3));
+        let halves: Vec<_> =
+            tensors.iter().map(|(n, t)| (n.clone(), t.to_dtype(DType::F16).unwrap())).collect();
+        for set in [&tensors, &halves] {
+            let get = |name: String| set.iter().find(|(n, _)| *n == name).map(|(_, t)| host(t));
+            let mut want = Vec::new();
+            for i in 0..5 {
+                let get = |s: &str| get(format!("m.{i}.{s}"));
+                let [mut w, gamma, beta, mean, var] =
+                    ["conv.weight", "bn.weight", "bn.bias", "bn.running_mean", "bn.running_var"]
+                        .map(|s| get(s).unwrap());
+                let scale: Vec<f32> = gamma.iter().zip(&var).map(|(g, v)| g / (v + 1e-3f32).sqrt()).collect();
+                let per = w.len() / scale.len();
+                w.iter_mut().enumerate().for_each(|(at, v)| *v *= scale[at / per]);
+                let b = (0..scale.len()).map(|c| match get("conv.bias") {
+                    Some(b) => (b[c] - mean[c]) * scale[c] + beta[c],
+                    None => beta[c] - mean[c] * scale[c],
+                });
+                let b = b.collect::<Vec<_>>();
+                want.extend([(format!("m.{i}.conv.weight"), bits(w)), (format!("m.{i}.conv.bias"), bits(b))]);
+            }
+            for threads in [1, 4] {
+                let got = fuse(threads, set).unwrap().into_iter().map(|(n, t)| (n, bits(host(&t))));
+                assert_eq!(got.collect::<Vec<_>>(), want, "{threads} threads");
+            }
+        }
+        for (name, len) in [("m.3.bn.bias", 9), ("m.1.bn.weight", 7)] {
+            tensors.iter_mut().find(|(n, _)| n == name).unwrap().1 = Tensor::zeros([len]);
+        }
+        for threads in [1, 4] {
+            let e = fuse(threads, &tensors).unwrap_err().to_string();
+            assert!(e.contains("weight is [7], expected [128]"), "{threads} threads: {e}");
+        }
     }
 }

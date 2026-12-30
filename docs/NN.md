@@ -111,7 +111,7 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   Adaptive Gradient Clipping (`optim/agc.rs`, Brock et al. 2021: `clip_grad_agc_tensor(param, grad, clip_factor, eps)`
   and `GradAccumulator::clip_grad_agc(clip_factor, eps, skip_1d)` returning `AgcStats { clipped_units, total_units, max_ratio }`,
   clipping each output unit's gradient norm against `clip_factor * max(‖W_i‖_F, eps)` with exact `f64` unit norms and
-  leaving non-finite units untouched). On the GPU a pass
+  leaving non-finite units untouched; CPU tensors in parallel for large models). On the GPU a pass
   adds with one multi-tensor `buf = buf + g` call (up to 30 buffers per dispatch via `ema_update_many`), and global-norm clipping stays on the device: the norm (in `f32`) and
   the balanced two-factor clip multipliers `(f1, f2)` (with product `max_norm / (n + 1e-6)`, or `(1, 1)` when unclipped) are device scalars that scale every buffer, so no value is read back
   (`clip_grad_norm` then returns NaN instead of the norm). On the GPU the fused single-pass unscale+norm reduction
@@ -123,7 +123,7 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   ops bit for bit, and the sum of squares adds the same f32 terms in another (fixed) order. The fused path unscales in
   place and splits the clip factor differently (`f1` is a power of two, `f2` carries the rest), so it matches the CPU
   reference within a tolerance (relative error `<= 1e-4`), not bit for bit.
-- **Cautious update masking (`optim/cautious.rs`):** opt-in per-group sign-aligned update masking (Liang et al. 2024)
+- **Cautious update masking (`optim/cautious.rs`, CPU kernels in `optim/simd/cautious.rs`):** opt-in per-group sign-aligned update masking (Liang et al. 2024)
   for `AdamW`, `Sgd`, and `MuSgd`: zeroes coordinates where the proposed update `u` disagrees in sign with the
   reference gradient `g` (`d = g + wd·p` for coupled SGD) and rescales active entries by `n / max(active, 1)` while
   preserving `NaN` propagation (serialized as `"cautious": true` in `folo.optim` groups; omitted when `false`).
