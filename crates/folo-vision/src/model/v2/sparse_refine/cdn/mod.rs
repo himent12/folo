@@ -1,13 +1,16 @@
 //! Training-only Contrastive Denoising Training (CDN) and Intermediate-Layer Auxiliary Supervision
-//! types, query construction, block-diagonal attention masking, and differentiable device-native
-//! denoising losses for [`super::SparseQueryRefiner`].
+//! types, single-upload packed query construction, block-diagonal attention masking, and
+//! differentiable device-native denoising losses for [`super::SparseQueryRefiner`].
 //!
 //! Zero inference parameters, zero `.folo` format changes, and zero inference overhead: every tensor
 //! here is constructed strictly during training (`is_training() && is_grad_enabled()`) and discarded
 //! immediately after backward.
 
+mod loss;
+mod staging;
+
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{Device, Tensor, no_grad};
 use folo_nn::{Error, Result};
 
 use super::super::to_f32;
@@ -16,7 +19,13 @@ use super::layer::{layer_norm_f32, lin_f32};
 use super::sample::{TopkBoxes, box_geometry_embedding, canonical_9pt_coords, sample_9pt_level};
 use crate::assign::{is_pseudo_ignore, pseudo_gt_weight};
 use crate::boxes::Xyxy;
-use crate::loss::{ClsLossKind, ImageTargets, LossConfig, zero_connected};
+use crate::loss::{ImageTargets, LossConfig, zero_connected};
+
+#[cfg(test)]
+pub(super) use loss::cdn_layer_loss_ref;
+pub(super) use loss::{DecodedDnBoxes, cdn_layer_loss, decode_dn_boxes_raw};
+pub(super) use staging::DnLayout;
+use staging::DnStaging;
 
 /// Default number of paired (positive + hard-negative) CDN groups per image.
 pub const DEFAULT_SPARSE_CDN_GROUPS: usize = 5;
@@ -35,7 +44,6 @@ const DN_DFL_SIGMA: f32 = 0.75;
 const DN_DFL_LOGIT_FLOOR: f32 = -12.0;
 const DN_CLS_POS_PRIOR: f32 = 1.0;
 const DN_CLS_BG_PRIOR: f32 = -2.0;
-const EPS: f32 = 1e-7;
 
 /// Hyperparameters for Contrastive Denoising Training (CDN) inside [`SparseQueryRefiner`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,8 +140,9 @@ struct ActiveGt {
     weight: f32,
 }
 
-/// Prepared batch of denoising queries on `dev`, organized in zero-copy compatible `[B * G, S, ...]`
-/// and `[B, N_dn, ...]` (`N_dn = G * S`) layouts.
+/// Prepared batch of denoising queries on `dev` in `[B * G, S, ...]` and `[B, N_dn, ...]`
+/// (`N_dn = G * S`) layouts: zero-copy views of a single packed host→device upload, or one buffer per
+/// staging segment when the packed buffer would exceed the device's storage-binding limit.
 pub(super) struct DnBatch {
     pub b: usize,
     pub g_eff: usize,
@@ -148,6 +157,8 @@ pub(super) struct DnBatch {
     pub dn_cls_base: Tensor,
     pub dn_max_cls: Tensor,
     pub dn_iou_base: Tensor,
+    /// Contiguous `[4, N]` view packing `[dn_ax, dn_ay, dn_st, pos_weight]` for fused GPU kernels.
+    pub dn_anchors_and_weight: Tensor,
     pub dn_ax: Tensor,
     pub dn_ay: Tensor,
     pub dn_st: Tensor,
@@ -326,41 +337,6 @@ fn encode_dfl_prior(
     }
 }
 
-/// Differentiably decode `[N, 4 * reg_max]` DFL logits anchored at `(ax, ay, st)` (each `[N]`)
-/// into input-pixel coordinates `(x1, y1, x2, y2)` (each `[N]`), applying `remove_dfl_margin`
-/// when `dfl_margin > 0`.
-#[allow(clippy::too_many_arguments)]
-fn decode_dn_boxes_raw(
-    box_logits: &Tensor,
-    ax: &Tensor,
-    ay: &Tensor,
-    st: &Tensor,
-    bins_1d: &Tensor,
-    reg_max: usize,
-    dfl_margin: u32,
-) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-    let n = ax.numel();
-    let dist = box_logits.reshape([n, 4, reg_max])?.softmax(2)?.mul(bins_1d)?.sum(2, false)?;
-    let dl = dist.narrow(1, 0, 1)?.squeeze(1)?.mul(st)?;
-    let dt = dist.narrow(1, 1, 1)?.squeeze(1)?.mul(st)?;
-    let dr = dist.narrow(1, 2, 1)?.squeeze(1)?.mul(st)?;
-    let db = dist.narrow(1, 3, 1)?.squeeze(1)?.mul(st)?;
-    let mut x1 = ax.sub(&dl)?;
-    let mut y1 = ay.sub(&dt)?;
-    let mut x2 = ax.add(&dr)?;
-    let mut y2 = ay.add(&db)?;
-    if dfl_margin > 0 {
-        let mf = dfl_margin as f32;
-        let dx = x2.sub(&x1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
-        let dy = y2.sub(&y1)?.relu()?.sub_scalar(0.5)?.mul_scalar(0.5)?.clamp(0.0, mf)?;
-        x1 = x1.add(&dx)?;
-        y1 = y1.add(&dy)?;
-        x2 = x2.sub(&dx)?;
-        y2 = y2.sub(&dy)?;
-    }
-    Ok((x1, y1, x2, y2))
-}
-
 fn topk_boxes_from_xyxy(
     x1_raw: Tensor,
     y1_raw: Tensor,
@@ -414,14 +390,12 @@ pub(super) fn build_cdn_block_mask(
     let mut data = vec![CDN_ATTN_MASK_VALUE; b * t * t];
     for (bi, &n_gt) in gt_counts.iter().enumerate() {
         let base = bi * t * t;
-        // Matching block [0..k_match, 0..k_match].
         for i in 0..k_match {
             let row = base + i * t;
             for j in 0..k_match {
                 data[row + j] = 0.0;
             }
         }
-        // Per-group DN blocks [k_match + g*s .. k_match + (g+1)*s].
         let is_active = |slot: usize| (slot % max_gt) < n_gt;
         for g in 0..g_eff {
             let off = k_match + g * s;
@@ -442,19 +416,10 @@ pub(super) fn build_cdn_block_mask(
     Ok(Tensor::from_vec(data, [b, 1, t, t])?.to_device(dev)?)
 }
 
-/// Build the factored `[B * G, 1, S, S]` within-group padding mask (`None` when no image has padding).
-fn build_dn_group_mask(
-    g_eff: usize,
-    max_gt: usize,
-    gt_counts: &[usize],
-    dev: Device,
-) -> Result<Option<Tensor>> {
-    if gt_counts.iter().all(|&c| c == max_gt) {
-        return Ok(None);
-    }
-    let b = gt_counts.len();
+/// Fill the factored `[B * G, 1, S, S]` within-group padding mask directly into `dst`.
+fn fill_dn_group_mask(dst: &mut [f32], g_eff: usize, max_gt: usize, gt_counts: &[usize]) {
     let s = 2 * max_gt;
-    let mut data = vec![CDN_ATTN_MASK_VALUE; b * g_eff * s * s];
+    dst.fill(CDN_ATTN_MASK_VALUE);
     for (bi, &n_gt) in gt_counts.iter().enumerate() {
         let is_active = |slot: usize| (slot % max_gt) < n_gt;
         for g in 0..g_eff {
@@ -464,21 +429,21 @@ fn build_dn_group_mask(
                 if is_active(si) {
                     for sj in 0..s {
                         if is_active(sj) {
-                            data[row + sj] = 0.0;
+                            dst[row + sj] = 0.0;
                         }
                     }
                 } else {
-                    data[row + si] = 0.0;
+                    dst[row + si] = 0.0;
                 }
             }
         }
     }
-    Ok(Some(Tensor::from_vec(data, [b * g_eff, 1, s, s])?.to_device(dev)?))
 }
 
-/// Prepare a deterministic batch of paired positive + hard-negative denoising queries on `dev`.
-/// Returns `Ok(None)` when every image in the batch has 0 active GT boxes.
-#[allow(clippy::too_many_arguments)]
+/// Prepare a deterministic batch of paired positive + hard-negative denoising queries on `dev`
+/// using **one single packed host→device upload** and zero-copy contiguous `narrow` + `reshape`
+/// views, or one upload per segment when the packed buffer would exceed the device's storage-binding
+/// limit. Returns `Ok(None)` when every image in the batch has 0 active GT boxes.
 pub(super) fn prepare_dn_batch(
     sp: &SparseQueryRefiner,
     cdn_in: &SparseCdnInput<'_>,
@@ -487,6 +452,22 @@ pub(super) fn prepare_dn_batch(
     img_w: f32,
     bins: &Tensor,
     dev: Device,
+) -> Result<Option<DnBatch>> {
+    let limit = folo_gpu::effective_storage_limit(dev);
+    prepare_dn_batch_within(sp, cdn_in, level_hw, img_h, img_w, bins, dev, limit)
+}
+
+/// [`prepare_dn_batch`] with an explicit packed-buffer byte `limit` (`None` = unlimited).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_dn_batch_within(
+    sp: &SparseQueryRefiner,
+    cdn_in: &SparseCdnInput<'_>,
+    level_hw: [(usize, usize); 3],
+    img_h: f32,
+    img_w: f32,
+    bins: &Tensor,
+    dev: Device,
+    limit: Option<u64>,
 ) -> Result<Option<DnBatch>> {
     let b = cdn_in.targets.len();
     let active = collect_active_gts(cdn_in.targets, sp.num_classes, img_w, img_h, cdn_in.loss_cfg)?;
@@ -504,16 +485,20 @@ pub(super) fn prepare_dn_batch(
     let ch_box = 4 * sp.reg_max;
     let nc = sp.num_classes;
 
-    let mut box_base = vec![0.0f32; n_tot * ch_box];
-    let mut cls_base = vec![0.0f32; n_tot * nc];
-    let mut max_cls = vec![0.0f32; n_tot];
-    let mut ax_vec = vec![0.5 * sp.strides[0] as f32; n_tot];
-    let mut ay_vec = vec![0.5 * sp.strides[0] as f32; n_tot];
-    let mut st_vec = vec![sp.strides[0] as f32; n_tot];
-    let mut gt_boxes = vec![0.0f32; n_tot * 4];
-    let mut pos_onehot = vec![0.0f32; n_tot * nc];
-    let mut pos_weight = vec![0.0f32; n_tot];
-    let mut active_mask = vec![0.0f32; n_tot];
+    let need_group_mask = !gt_counts.iter().all(|&c| c == max_gt);
+    let lay = DnLayout::new(n_tot, sp.reg_max, nc, need_group_mask.then_some([b * g_eff, group_size]))?;
+    let (off_box, off_cls, off_max_cls) = (lay.boxes.off, lay.cls.off, lay.max_cls.off);
+    let (off_gt, off_onehot, off_active) = (lay.gt.off, lay.onehot.off, lay.active.off);
+    let [off_ax, off_ay, off_st, off_pos_w] = [0, 1, 2, 3].map(|row| lay.anchors.off + row * n_tot);
+
+    let mut packed = vec![0.0f32; lay.total];
+    packed[off_ax..off_ax + n_tot].fill(0.5 * sp.strides[0] as f32);
+    packed[off_ay..off_ay + n_tot].fill(0.5 * sp.strides[0] as f32);
+    packed[off_st..off_st + n_tot].fill(sp.strides[0] as f32);
+    if need_group_mask {
+        fill_dn_group_mask(&mut packed[lay.mask.off..lay.mask.off + lay.mask.len], g_eff, max_gt, &gt_counts);
+    }
+
     let mut rng = Rng::seed(cdn_in.seed);
     let mut sum_pos_w = 0.0f64;
     let dummy_box = Xyxy::new(0.0, 0.0, 1.0, 1.0);
@@ -526,17 +511,18 @@ pub(super) fn prepare_dn_batch(
                 let m = slot % max_gt;
                 if m >= gts.len() {
                     // Padded slot: valid finite dummy box/anchor, zero cls/loss masks.
+                    let (ax, ay, st) = (packed[off_ax + idx], packed[off_ay + idx], packed[off_st + idx]);
                     encode_dfl_prior(
-                        &mut box_base[idx * ch_box..(idx + 1) * ch_box],
+                        &mut packed[off_box + idx * ch_box..off_box + (idx + 1) * ch_box],
                         dummy_box,
-                        ax_vec[idx],
-                        ay_vec[idx],
-                        st_vec[idx],
+                        ax,
+                        ay,
+                        st,
                         sp.reg_max,
                         sp.dfl_margin,
                     );
-                    gt_boxes[idx * 4 + 2] = 1.0;
-                    gt_boxes[idx * 4 + 3] = 1.0;
+                    packed[off_gt + idx * 4 + 2] = 1.0;
+                    packed[off_gt + idx * 4 + 3] = 1.0;
                     continue;
                 }
                 let gt = gts[m];
@@ -550,9 +536,9 @@ pub(super) fn prepare_dn_batch(
                     sp.dfl_margin,
                     cdn_in.cdn_cfg.box_noise_scale,
                 );
-                (ax_vec[idx], ay_vec[idx], st_vec[idx]) = (ax, ay, st);
+                (packed[off_ax + idx], packed[off_ay + idx], packed[off_st + idx]) = (ax, ay, st);
                 encode_dfl_prior(
-                    &mut box_base[idx * ch_box..(idx + 1) * ch_box],
+                    &mut packed[off_box + idx * ch_box..off_box + (idx + 1) * ch_box],
                     noisy_box,
                     ax,
                     ay,
@@ -569,23 +555,23 @@ pub(super) fn prepare_dn_batch(
                 } else {
                     gt.label
                 };
-                let c_row = &mut cls_base[idx * nc..(idx + 1) * nc];
+                let c_row = &mut packed[off_cls + idx * nc..off_cls + (idx + 1) * nc];
                 c_row.fill(DN_CLS_BG_PRIOR);
                 c_row[noisy_cls] = DN_CLS_POS_PRIOR;
-                max_cls[idx] = DN_CLS_POS_PRIOR;
-                active_mask[idx] = 1.0;
+                packed[off_max_cls + idx] = DN_CLS_POS_PRIOR;
+                packed[off_active + idx] = 1.0;
 
                 if !is_neg {
-                    gt_boxes[idx * 4] = gt.box_px.x1;
-                    gt_boxes[idx * 4 + 1] = gt.box_px.y1;
-                    gt_boxes[idx * 4 + 2] = gt.box_px.x2;
-                    gt_boxes[idx * 4 + 3] = gt.box_px.y2;
-                    pos_onehot[idx * nc + gt.label] = 1.0;
-                    pos_weight[idx] = gt.weight;
+                    packed[off_gt + idx * 4] = gt.box_px.x1;
+                    packed[off_gt + idx * 4 + 1] = gt.box_px.y1;
+                    packed[off_gt + idx * 4 + 2] = gt.box_px.x2;
+                    packed[off_gt + idx * 4 + 3] = gt.box_px.y2;
+                    packed[off_onehot + idx * nc + gt.label] = 1.0;
+                    packed[off_pos_w + idx] = gt.weight;
                     sum_pos_w += f64::from(gt.weight);
                 } else {
-                    gt_boxes[idx * 4 + 2] = 1.0;
-                    gt_boxes[idx * 4 + 3] = 1.0;
+                    packed[off_gt + idx * 4 + 2] = 1.0;
+                    packed[off_gt + idx * 4 + 3] = 1.0;
                 }
             }
         }
@@ -597,6 +583,7 @@ pub(super) fn prepare_dn_batch(
         dn_cls_base,
         dn_max_cls,
         dn_iou_base,
+        dn_anchors_and_weight,
         dn_ax,
         dn_ay,
         dn_st,
@@ -608,35 +595,57 @@ pub(super) fn prepare_dn_batch(
         pos_weight,
         active_mask,
     ) = folo_core::with_autocast(false, || -> Result<_> {
-        let dn_box_base = Tensor::from_vec(box_base, [b * g_eff, group_size, ch_box])?.to_device(dev)?;
-        let dn_cls_base = Tensor::from_vec(cls_base, [b * g_eff, group_size, nc])?.to_device(dev)?;
-        let dn_max_cls = Tensor::from_vec(max_cls, [b, n_dn])?.to_device(dev)?;
-        let dn_iou_base = Tensor::zeros_with([b, n_dn], DType::F32, dev)?;
-        let dn_ax = Tensor::from_vec(ax_vec, [n_tot])?.to_device(dev)?;
-        let dn_ay = Tensor::from_vec(ay_vec, [n_tot])?.to_device(dev)?;
-        let dn_st = Tensor::from_vec(st_vec, [n_tot])?.to_device(dev)?;
-        let bins_1d = bins.reshape([1, 1, sp.reg_max])?;
-        let (sx1, sy1, sx2, sy2) = decode_dn_boxes_raw(
-            &dn_box_base.reshape([n_tot, ch_box])?,
-            &dn_ax,
-            &dn_ay,
-            &dn_st,
-            &bins_1d,
-            sp.reg_max,
-            sp.dfl_margin,
-        )?;
+        // One host→device upload for all CDN staging tensors when the device can bind it.
+        let staged = DnStaging::upload(packed, dev, limit)?;
+
+        let dn_box_base = staged.take(lay.boxes, &[b * g_eff, group_size, ch_box])?;
+        let dn_cls_base = staged.take(lay.cls, &[b * g_eff, group_size, nc])?;
+        let dn_max_cls = staged.take(lay.max_cls, &[b, n_dn])?;
+        let dn_iou_base = staged.take(lay.iou_base, &[b, n_dn])?;
+        let dn_anchors_and_weight = staged.take(lay.anchors, &[4, n_tot])?;
+        let row = |i: usize| dn_anchors_and_weight.narrow(0, i, 1)?.squeeze(0);
+        let (dn_ax, dn_ay, dn_st, pos_weight) = (row(0)?, row(1)?, row(2)?, row(3)?);
+        let gt_boxes = staged.take(lay.gt, &[n_tot, 4])?;
+        let pos_onehot = staged.take(lay.onehot, &[n_tot, nc])?;
+        let active_mask = staged.take(lay.active, &[n_tot, 1])?;
+        let group_mask = need_group_mask
+            .then(|| staged.take(lay.mask, &[b * g_eff, 1, group_size, group_size]))
+            .transpose()?;
+
+        let (sx1, sy1, sx2, sy2) = if !dev.is_cpu()
+            && let Some(pd_boxes) = folo_gpu::try_sparse_cdn_decode(
+                &dn_box_base,
+                &dn_anchors_and_weight,
+                sp.reg_max,
+                sp.dfl_margin,
+            )? {
+            (
+                pd_boxes.narrow(1, 0, 1)?.squeeze(1)?,
+                pd_boxes.narrow(1, 1, 1)?.squeeze(1)?,
+                pd_boxes.narrow(1, 2, 1)?.squeeze(1)?,
+                pd_boxes.narrow(1, 3, 1)?.squeeze(1)?,
+            )
+        } else {
+            let bins_1d = bins.reshape([1, 1, sp.reg_max])?;
+            decode_dn_boxes_raw(
+                &dn_box_base.reshape([n_tot, ch_box])?,
+                &dn_ax,
+                &dn_ay,
+                &dn_st,
+                &bins_1d,
+                sp.reg_max,
+                sp.dfl_margin,
+            )?
+        };
         let sampling_boxes = topk_boxes_from_xyxy(sx1, sy1, sx2, sy2, [b, n_dn], img_h, img_w)?;
         let grouped_boxes = reshape_topk_boxes(&sampling_boxes, [b * g_eff, group_size])?;
-        let group_mask = build_dn_group_mask(g_eff, max_gt, &gt_counts, dev)?;
-        let gt_boxes = Tensor::from_vec(gt_boxes, [n_tot, 4])?.to_device(dev)?;
-        let pos_onehot = Tensor::from_vec(pos_onehot, [n_tot, nc])?.to_device(dev)?;
-        let pos_weight = Tensor::from_vec(pos_weight, [n_tot])?.to_device(dev)?;
-        let active_mask = Tensor::from_vec(active_mask, [n_tot, 1])?.to_device(dev)?;
+
         Ok((
             dn_box_base,
             dn_cls_base,
             dn_max_cls,
             dn_iou_base,
+            dn_anchors_and_weight,
             dn_ax,
             dn_ay,
             dn_st,
@@ -664,6 +673,7 @@ pub(super) fn prepare_dn_batch(
         dn_cls_base,
         dn_max_cls,
         dn_iou_base,
+        dn_anchors_and_weight,
         dn_ax,
         dn_ay,
         dn_st,
@@ -675,169 +685,6 @@ pub(super) fn prepare_dn_batch(
         pos_weight,
         active_mask,
     }))
-}
-
-/// Device-native smooth CIoU + Charbonnier normalized L1 box loss and plain IoU (zero host syncs).
-fn dn_box_ciou_l1(
-    pd_x1: &Tensor,
-    pd_y1: &Tensor,
-    pd_x2: &Tensor,
-    pd_y2: &Tensor,
-    gt_boxes: &Tensor,
-    img_h: f32,
-    img_w: f32,
-) -> folo_core::Result<(Tensor, Tensor)> {
-    let gt_x1 = gt_boxes.narrow(1, 0, 1)?.squeeze(1)?;
-    let gt_y1 = gt_boxes.narrow(1, 1, 1)?.squeeze(1)?;
-    let gt_x2 = gt_boxes.narrow(1, 2, 1)?.squeeze(1)?;
-    let gt_y2 = gt_boxes.narrow(1, 3, 1)?.squeeze(1)?;
-
-    let w1 = pd_x2.sub(pd_x1)?.relu()?.add_scalar(EPS)?;
-    let h1 = pd_y2.sub(pd_y1)?.relu()?.add_scalar(EPS)?;
-    let w2 = gt_x2.sub(&gt_x1)?.relu()?.add_scalar(EPS)?;
-    let h2 = gt_y2.sub(&gt_y1)?.relu()?.add_scalar(EPS)?;
-
-    let iw = pd_x2.minimum(&gt_x2)?.sub(&pd_x1.maximum(&gt_x1)?)?.relu()?;
-    let ih = pd_y2.minimum(&gt_y2)?.sub(&pd_y1.maximum(&gt_y1)?)?.relu()?;
-    let inter = iw.mul(&ih)?;
-    let union = w1.mul(&h1)?.add(&w2.mul(&h2)?)?.sub(&inter)?.relu()?.add_scalar(EPS)?;
-    let iou = inter.div(&union)?;
-
-    let cw = pd_x2.maximum(&gt_x2)?.sub(&pd_x1.minimum(&gt_x1)?)?.relu()?;
-    let ch = pd_y2.maximum(&gt_y2)?.sub(&pd_y1.minimum(&gt_y1)?)?.relu()?;
-    let dx = gt_x1.add(&gt_x2)?.sub(pd_x1)?.sub(pd_x2)?;
-    let dy = gt_y1.add(&gt_y2)?.sub(pd_y1)?.sub(pd_y2)?;
-    let rho2 = dx.square()?.add(&dy.square()?)?.mul_scalar(0.25)?;
-    let c2 = cw.square()?.add(&ch.square()?)?.add_scalar(EPS)?;
-    let rho2_over_c2 = rho2.div(&c2)?;
-
-    // Smooth device-native aspect term matching CIoU without host sync:
-    // atan(w/h) - pi/4 = atan((w - h)/(w + h)) ≈ u / (1 + 0.28125 * u^2).
-    let aspect = |w: &Tensor, h: &Tensor| -> folo_core::Result<Tensor> {
-        let u = w.sub(h)?.div(&w.add(h)?.add_scalar(EPS)?)?;
-        u.div(&u.square()?.mul_scalar(0.28125)?.add_scalar(1.0)?)
-    };
-    let v = aspect(&w2, &h2)?
-        .sub(&aspect(&w1, &h1)?)?
-        .square()?
-        .mul_scalar(4.0 / (std::f32::consts::PI * std::f32::consts::PI))?;
-    let alpha = folo_core::with_no_grad(|| {
-        let raw = v.sub(&iou)?.add_scalar(1.0 + EPS)?;
-        v.div(&raw.maximum_scalar(EPS)?)
-    })?;
-    let ciou_loss = iou.rsub_scalar(1.0)?.add(&rho2_over_c2)?.add(&v.mul(&alpha)?)?;
-
-    // Smooth Charbonnier L1 on normalized xyxy coordinates in [0, 1].
-    let smooth_abs = |d: Tensor| d.square()?.add_scalar(1e-6)?.sqrt()?.sub_scalar(1e-3);
-    let l1 = smooth_abs(pd_x1.sub(&gt_x1)?.div_scalar(img_w)?)?
-        .add(&smooth_abs(pd_y1.sub(&gt_y1)?.div_scalar(img_h)?)?)?
-        .add(&smooth_abs(pd_x2.sub(&gt_x2)?.div_scalar(img_w)?)?)?
-        .add(&smooth_abs(pd_y2.sub(&gt_y2)?.div_scalar(img_h)?)?)?;
-    Ok((ciou_loss.add(&l1)?, iou))
-}
-
-/// Device-native CDN classification loss supporting Plain BCE, MAL, VFL, and QFL (zero host syncs).
-fn dn_cls_loss(
-    logits: &Tensor,
-    pos_onehot: &Tensor,
-    pos_weight: &Tensor,
-    active_mask: &Tensor,
-    iou_det: &Tensor,
-    loss_cfg: &LossConfig,
-) -> folo_core::Result<Tensor> {
-    let (neg_sc, neg_gm, uses_quality) = match loss_cfg.cls_loss {
-        ClsLossKind::Bce => (1.0f32, loss_cfg.mal_gamma, loss_cfg.mal_gamma > 0.0),
-        ClsLossKind::Vfl => (loss_cfg.vfl_alpha, loss_cfg.vfl_gamma, true),
-        ClsLossKind::Qfl => (1.0f32, loss_cfg.qfl_beta, true),
-    };
-    let (t_mat, bg_mask) = folo_core::with_no_grad(|| -> folo_core::Result<(Tensor, Tensor)> {
-        let q = if uses_quality { iou_det.clamp(0.05, 1.0)?.mul(pos_weight)? } else { pos_weight.clone() };
-        let t_mat = pos_onehot.mul(&q.unsqueeze(1)?)?;
-        let bg_mask = active_mask.sub(pos_onehot)?;
-        Ok((t_mat, bg_mask))
-    })?;
-
-    let sp = logits.softplus()?;
-    let neg_base = if neg_gm == 2.0 {
-        logits.sigmoid()?.square()?.mul(&sp)?
-    } else if neg_gm == 1.0 {
-        logits.sigmoid()?.mul(&sp)?
-    } else if neg_gm > 0.0 {
-        logits.neg()?.softplus()?.mul_scalar(-neg_gm)?.exp()?.mul(&sp)?
-    } else {
-        sp.clone()
-    };
-    let neg_scaled = if neg_sc == 1.0 { neg_base } else { neg_base.mul_scalar(neg_sc)? };
-    let neg_loss = neg_scaled.mul(&bg_mask)?;
-
-    let bce_pos = sp.sub(&logits.mul(&t_mat)?)?;
-    let pos_loss = match loss_cfg.cls_loss {
-        ClsLossKind::Bce => bce_pos.mul(pos_onehot)?,
-        ClsLossKind::Vfl => bce_pos.mul(&t_mat)?,
-        ClsLossKind::Qfl if loss_cfg.qfl_beta == 0.0 => bce_pos.mul(pos_onehot)?,
-        ClsLossKind::Qfl => {
-            let d = logits.sigmoid()?.sub(&t_mat)?;
-            let w = if loss_cfg.qfl_beta == 2.0 {
-                d.square()?
-            } else if loss_cfg.qfl_beta == 1.0 {
-                d.square()?.add_scalar(1e-12)?.sqrt()?
-            } else {
-                d.square()?.add_scalar(1e-12)?.sqrt()?.powf(loss_cfg.qfl_beta)?
-            };
-            w.mul(&bce_pos)?.mul(pos_onehot)?
-        }
-    };
-    neg_loss.add(&pos_loss)?.sum_all()
-}
-
-type DecodedDnBoxes = (Tensor, Tensor, Tensor, Tensor);
-
-/// Evaluate one decoder layer's CDN loss (`box + cls + optional iou`) strictly in `F32`, also
-/// returning the decoded pixel-space boxes `(x1, y1, x2, y2)` so iterative CDN layers reuse them
-/// directly without repeating `decode_dn_boxes_raw`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn cdn_layer_loss(
-    dn: &DnBatch,
-    d_box: &Tensor,
-    d_cls: &Tensor,
-    d_iou: Option<&Tensor>,
-    bins_1d: &Tensor,
-    reg_max: usize,
-    dfl_margin: u32,
-    img_h: f32,
-    img_w: f32,
-    loss_cfg: &LossConfig,
-    iou_loss_gain: f32,
-) -> Result<(Tensor, DecodedDnBoxes)> {
-    let n_tot = dn.b * dn.n_dn;
-    let ch_box = 4 * reg_max;
-    let nc = dn.dn_cls_base.dims()[2];
-    let inv_norm = 1.0 / dn.norm_pos;
-
-    folo_core::with_autocast(false, || -> Result<(Tensor, DecodedDnBoxes)> {
-        let box_logits = dn.dn_box_base.add(d_box)?.reshape([n_tot, ch_box])?;
-        let (pd_x1, pd_y1, pd_x2, pd_y2) =
-            decode_dn_boxes_raw(&box_logits, &dn.dn_ax, &dn.dn_ay, &dn.dn_st, bins_1d, reg_max, dfl_margin)?;
-        let (box_per_q, iou) = dn_box_ciou_l1(&pd_x1, &pd_y1, &pd_x2, &pd_y2, &dn.gt_boxes, img_h, img_w)?;
-        let l_box = box_per_q.mul(&dn.pos_weight)?.sum_all()?.mul_scalar(loss_cfg.box_gain * inv_norm)?;
-
-        let iou_det = folo_core::with_no_grad(|| iou.clamp(0.0, 1.0))?;
-        let cls_logits = dn.dn_cls_base.add(d_cls)?.reshape([n_tot, nc])?;
-        let l_cls =
-            dn_cls_loss(&cls_logits, &dn.pos_onehot, &dn.pos_weight, &dn.active_mask, &iou_det, loss_cfg)?
-                .mul_scalar(loss_cfg.cls_gain * inv_norm)?;
-
-        let mut total = l_box.add(&l_cls)?;
-        if let Some(di) = d_iou
-            && iou_loss_gain > 0.0
-        {
-            let iou_logits = di.reshape([n_tot])?;
-            let bce_iou = iou_logits.softplus()?.sub(&iou_logits.mul(&iou_det)?)?;
-            let l_iou = bce_iou.mul(&dn.pos_weight)?.sum_all()?.mul_scalar(iou_loss_gain * inv_norm)?;
-            total = total.add(&l_iou)?;
-        }
-        Ok((total, (pd_x1, pd_y1, pd_x2, pd_y2)))
-    })
 }
 
 /// Run the full Contrastive Denoising Training branch sharing `p3/p4/p5`, `query_proj`, `layers`,
@@ -884,7 +731,7 @@ pub(super) fn run_cdn_branch(
     //    supervising every layer through the shared out_norm + delta_* heads and—when `sp.is_iterative()`
     //    is enabled—re-sampling 9-point [P3, P4, P5] features + refreshing geometry at intermediate box updates.
     let bins_1d = bins.reshape([1, 1, sp.reg_max])?;
-    let eval_layer = |q_l: &Tensor| -> Result<(Tensor, DecodedDnBoxes)> {
+    let eval_layer = |q_l: &Tensor, need_boxes_grad: bool| -> Result<(Tensor, DecodedDnBoxes)> {
         let q_out = layer_norm_f32(&sp.out_norm, q_l)?;
         let d_box = lin_f32(&sp.delta_box, &q_out)?;
         let d_cls = lin_f32(&sp.delta_cls, &q_out)?;
@@ -901,12 +748,13 @@ pub(super) fn run_cdn_branch(
             img_w,
             cdn_in.loss_cfg,
             cdn_in.iou_loss_gain,
+            need_boxes_grad,
         )
     };
 
     let num_layers = sp.layers.len().max(1) as f32;
     let loss_sum = if sp.layers.is_empty() {
-        eval_layer(&q)?.0
+        eval_layer(&q, false)?.0
     } else {
         let mut cur_grouped: Option<TopkBoxes> = None;
         let mut boxes_xyxy = None;
@@ -922,12 +770,13 @@ pub(super) fn run_cdn_branch(
                 &mut geo_rel,
                 dn.group_mask.as_ref(),
             )?;
-            let (term, (rx1, ry1, rx2, ry2)) = eval_layer(&q)?;
+            let want_iter = sp.is_iterative() && li < last_idx;
+            let (term, (rx1, ry1, rx2, ry2)) = eval_layer(&q, want_iter)?;
             acc = Some(match acc {
                 Some(prev) => prev.add(&term)?,
                 None => term,
             });
-            if sp.is_iterative() && li < last_idx {
+            if want_iter {
                 let (r_q_in, r_grouped) = folo_core::with_autocast(false, || -> Result<_> {
                     let r_sampling = topk_boxes_from_xyxy(rx1, ry1, rx2, ry2, [dn.b, dn.n_dn], img_h, img_w)?;
                     let r_grouped = reshape_topk_boxes(&r_sampling, [dn.b * dn.g_eff, dn.group_size])?;

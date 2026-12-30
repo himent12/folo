@@ -100,6 +100,10 @@ name = "int8_e2e"
 harness = false
 
 [[bench]]
+name = "calibrate"
+harness = false
+
+[[bench]]
 name = "candidates"
 harness = false
 
@@ -121,4 +125,8 @@ harness = false
 
 [[bench]]
 name = "eval_bench"
+harness = false
+
+[[bench]]
+name = "readout"
 harness = false

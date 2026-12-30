@@ -15,6 +15,9 @@ use crate::Result;
 
 /// Prepared device-side norm reduction for two-phase mixed-precision unscale+clip
 /// ([`GradAccumulator::unscale_clip_device_prepare`] / [`DeviceUnscaleClip::apply`]).
+///
+/// On the fused GPU path the gradients are already unscaled in place when this is returned, so dropping it
+/// without calling `apply` skips only the clipping; on the legacy path it leaves them still scaled.
 pub struct DeviceUnscaleClip<'a> {
     acc: &'a mut GradAccumulator,
     plan: ClipPlan,
@@ -23,9 +26,9 @@ pub struct DeviceUnscaleClip<'a> {
 impl std::fmt::Debug for DeviceUnscaleClip<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeviceUnscaleClip")
-            .field("max_norm", &self.plan.max_norm)
-            .field("pre", &self.plan.pre)
-            .field("r_shape", self.plan.r.shape())
+            .field("max_norm", &self.plan.max_norm())
+            .field("pre", &self.plan.pre())
+            .field("r_shape", self.plan.finite_scalar().shape())
             .finish()
     }
 }
@@ -33,7 +36,7 @@ impl std::fmt::Debug for DeviceUnscaleClip<'_> {
 impl DeviceUnscaleClip<'_> {
     /// Device `F32` scalar whose single value is finite iff every accumulated gradient was finite.
     pub fn finite_scalar(&self) -> &Tensor {
-        &self.plan.r
+        self.plan.finite_scalar()
     }
 
     /// Phase 2 of device unscale+clip: applies the two-factor clip multipliers in place.
@@ -42,13 +45,32 @@ impl DeviceUnscaleClip<'_> {
     }
 }
 
-struct ClipPlan {
-    r: Tensor,
-    root: Tensor,
-    h: Tensor,
-    one: Tensor,
-    max_norm: f64,
-    pre: f32,
+enum ClipPlan {
+    /// `prepare` already unscaled the gradients in place; `(f1, f2)` only clip.
+    Fused { finite: Tensor, f1: Tensor, f2: Tensor, max_norm: f64, pre: f32 },
+    /// Gradients are still scaled; `apply` folds the unscale factor `pre` into the clip factors.
+    Legacy { r: Tensor, root: Tensor, h: Tensor, one: Tensor, max_norm: f64, pre: f32 },
+}
+
+impl ClipPlan {
+    fn finite_scalar(&self) -> &Tensor {
+        match self {
+            Self::Fused { finite, .. } => finite,
+            Self::Legacy { r, .. } => r,
+        }
+    }
+
+    fn max_norm(&self) -> f64 {
+        match self {
+            Self::Fused { max_norm, .. } | Self::Legacy { max_norm, .. } => *max_norm,
+        }
+    }
+
+    fn pre(&self) -> f32 {
+        match self {
+            Self::Fused { pre, .. } | Self::Legacy { pre, .. } => *pre,
+        }
+    }
 }
 
 struct Slot {
@@ -430,7 +452,12 @@ impl GradAccumulator {
         Ok(true)
     }
 
-    /// Two-phase GPU mixed-precision unscale+clip, phase 1: encodes the norm reduction without a host sync.
+    /// Two-phase GPU mixed-precision unscale+clip, phase 1: encodes the fused single-pass in-place unscale
+    /// (`x *= inv_scale`), scaled L2-norm reduction, and clip-factor preparation without a host sync
+    /// (falling back to the legacy two-pass `norm_partials_many` + folded-unscale path on backends without
+    /// `unscale_norm_clip_prepare`). The fused path has already unscaled the gradients in place when this returns;
+    /// the legacy path defers the unscale to `apply`. Call [`DeviceUnscaleClip::apply`] to encode the conditional
+    /// clip scaling.
     pub fn unscale_clip_device_prepare(
         &mut self,
         inv_scale: f32,
@@ -470,24 +497,33 @@ impl GradAccumulator {
     fn clip_grad_norm_device(&mut self, max_norm: f64, pre: f32) -> Result<Tensor> {
         let plan = self.prepare_clip_device(max_norm, pre)?;
         self.apply_clip_device(&plan)?;
-        Ok(plan.r)
+        Ok(plan.finite_scalar().clone())
     }
 
-    fn prepare_clip_device(&self, max_norm: f64, pre: f32) -> Result<ClipPlan> {
+    fn prepare_clip_device(&mut self, max_norm: f64, pre: f32) -> Result<ClipPlan> {
         let _g = no_grad();
-        let ps = device_peak_and_sum(&self.valid_bufs_vec(), true)?.expect("fallback enabled");
-        Ok(ClipPlan { r: ps.sum.sqrt()?, root: ps.root, h: ps.h, one: ps.one, max_norm, pre })
+        let bufs = self.valid_bufs_vec();
+        let max_f32 = if max_norm > f32::MAX as f64 { f32::INFINITY } else { max_norm as f32 };
+        if let Some((finite, f1, f2)) = Tensor::unscale_norm_clip_prepare_(&bufs, pre, max_f32)? {
+            return Ok(ClipPlan::Fused { finite, f1, f2, max_norm, pre });
+        }
+        let ps = device_peak_and_sum(&bufs, true)?.expect("fallback enabled");
+        Ok(ClipPlan::Legacy { r: ps.sum.sqrt()?, root: ps.root, h: ps.h, one: ps.one, max_norm, pre })
     }
 
     fn apply_clip_device(&mut self, plan: &ClipPlan) -> Result<()> {
         let _g = no_grad();
         let bufs = self.valid_bufs_vec();
-        let (r, root, h, one) = (&plan.r, &plan.root, &plan.h, &plan.one);
-        let (max, pre_f) = (plan.max_norm as f32, plan.pre as f64);
-        let clip = r.mul(root)?.gt(&h.mul_scalar((plan.max_norm / pre_f) as f32)?)?;
-        let k = h.mul_scalar(max)?.div(&r.add(&h.mul(h)?.mul_scalar((1e-6 / pre_f) as f32)?)?)?;
-        let keep = if plan.pre == 1.0 { one.clone() } else { one.mul_scalar(plan.pre)? };
-        let (f1, f2) = (clip.where_cond(h, &keep)?, clip.where_cond(&k, one)?);
+        let (f1, f2) = match plan {
+            ClipPlan::Fused { f1, f2, .. } => (f1.clone(), f2.clone()),
+            ClipPlan::Legacy { r, root, h, one, max_norm, pre } => {
+                let (max, pre_f) = (*max_norm as f32, *pre as f64);
+                let clip = r.mul(root)?.gt(&h.mul_scalar((*max_norm / pre_f) as f32)?)?;
+                let k = h.mul_scalar(max)?.div(&r.add(&h.mul(h)?.mul_scalar((1e-6 / pre_f) as f32)?)?)?;
+                let keep = if *pre == 1.0 { one.clone() } else { one.mul_scalar(*pre)? };
+                (clip.where_cond(h, &keep)?, clip.where_cond(&k, one)?)
+            }
+        };
         if !Tensor::scale_many_(&bufs, &f1, &f2)? {
             for b in &bufs {
                 b.mul_assign(&f1)?;
@@ -614,6 +650,22 @@ fn device_global_norm(bufs: &[&Tensor]) -> Result<Option<f64>> {
         return Ok(None);
     }
     let _g = no_grad();
+    if let Some(pair_t) = Tensor::scaled_norm_many(&non_empty)? {
+        let pair = pair_t.to_vec::<f32>()?;
+        let (scale, sum_sq) = (pair[0], pair[1]);
+        if scale.is_nan() || sum_sq.is_nan() {
+            return Ok(Some(f64::NAN));
+        }
+        if scale.is_infinite() || sum_sq.is_infinite() {
+            return Ok(Some(f64::INFINITY));
+        }
+        // `unscale_check_and_norm_many` clamps subnormal workgroup maxima to `f32::MIN_POSITIVE`;
+        // fall back to exact host f64 whenever `scale <= f32::MIN_POSITIVE` (including FTZ zeroed sums).
+        if scale <= f32::MIN_POSITIVE {
+            return Ok(None);
+        }
+        return Ok(Some((scale as f64) * (sum_sq as f64).sqrt()));
+    }
     let Some(ps) = device_peak_and_sum(&non_empty, false)? else {
         return Ok(None);
     };
@@ -666,5 +718,17 @@ mod tests {
         assert_eq!(acc.grad(&p_fin).unwrap().to_vec::<f32>().unwrap(), vec![3.0, -4.0]);
         let inf_vals = acc.grad(&p_inf).unwrap().to_vec::<f32>().unwrap();
         assert!(inf_vals[0].is_infinite() && inf_vals[0].is_sign_positive() && inf_vals[1] == 1.0);
+    }
+
+    #[test]
+    fn global_grad_norm_handles_subnormal_and_min_positive_gradients() {
+        let p = Tensor::from_slice(&[1.0f32; 16], [16]).unwrap().requires_grad_();
+        for x in [f32::from_bits(1), f32::from_bits(0x0040_0000), f32::MIN_POSITIVE] {
+            let mut g = Grads::default();
+            g.insert(&p, Tensor::from_slice(&[x; 16], [16]).unwrap());
+            let got = global_grad_norm(std::slice::from_ref(&p), &g).unwrap();
+            let want = (x as f64) * 4.0;
+            assert!((got - want).abs() / want < 1e-6, "x={x:e}: got {got:e} want {want:e}");
+        }
     }
 }

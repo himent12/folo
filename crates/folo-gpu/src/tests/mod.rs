@@ -24,6 +24,8 @@ mod reduce;
 mod rng;
 mod runtime;
 mod sites;
+#[cfg(not(target_arch = "wasm32"))]
+mod submit;
 mod vision;
 
 use std::cell::Cell;
@@ -295,7 +297,7 @@ pub(crate) fn traced_splits<R>(ctx: &GpuContext, f: impl FnOnce() -> R) -> usize
     let ops = ctx.trace_end();
     let splits: Vec<usize> = ops
         .iter()
-        .filter(|o| o.name == "conv_split_finish")
+        .filter(|o| o.name.starts_with("conv_split_finish"))
         .map(|o| o.spec.split(' ').find_map(|p| p.strip_prefix("S=")).unwrap().parse().unwrap())
         .collect();
     assert!(splits.len() <= 1, "one conv, several split-K finish passes: {splits:?}");

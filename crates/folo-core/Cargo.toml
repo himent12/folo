@@ -22,6 +22,10 @@ thiserror.workspace = true
 rayon.workspace = true
 
 [[bench]]
+name = "autograd_tape"
+harness = false
+
+[[bench]]
 name = "gemm"
 harness = false
 
@@ -43,6 +47,10 @@ harness = false
 
 [[bench]]
 name = "conv_wgrad"
+harness = false
+
+[[bench]]
+name = "conv_train"
 harness = false
 
 [[bench]]

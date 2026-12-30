@@ -102,6 +102,7 @@ typedef struct FoloBatchPrediction {
 /** Borrowed HWC u8 image buffer view (RGB or RGBA, optional row stride). */
 typedef struct FoloImageView {
     const uint8_t* data;
+    /** Bytes at `data`: all initialized, row padding included, and not modified during a call. */
     size_t data_len;
     uint32_t width;
     uint32_t height;

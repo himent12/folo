@@ -2,7 +2,9 @@ use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{Tensor, no_grad};
 
-use super::cdn::{build_cdn_block_mask, prepare_dn_batch, select_anchor_for_box};
+use super::cdn::{
+    build_cdn_block_mask, cdn_layer_loss, cdn_layer_loss_ref, prepare_dn_batch, select_anchor_for_box,
+};
 use super::layer::lin_f32;
 use super::sample::{
     box_geometry_embedding, canonical_9pt_coords, decode_topk_boxes, pairwise_box_relations, sample_9pt_level,
@@ -29,7 +31,13 @@ fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
     }
 }
 
-fn small_refiner(layers: usize, reg_max: usize, nc: usize, iou: bool, rng: &mut Rng) -> SparseQueryRefiner {
+pub(super) fn small_refiner(
+    layers: usize,
+    reg_max: usize,
+    nc: usize,
+    iou: bool,
+    rng: &mut Rng,
+) -> SparseQueryRefiner {
     let sp = SparseQueryRefiner::new(
         [8, 12, 16],
         [8, 16, 32],
@@ -68,7 +76,7 @@ fn small_inputs(b: usize, reg_max: usize, nc: usize, rng: &mut Rng) -> ([Tensor;
     ([p3, p4, p5], box_raw, cls_raw, iou_raw)
 }
 
-fn sample_targets_32() -> Vec<ImageTargets> {
+pub(super) fn sample_targets_32() -> Vec<ImageTargets> {
     vec![
         ImageTargets {
             boxes: vec![Xyxy::new(4.0, 4.0, 18.0, 20.0), Xyxy::new(12.0, 10.0, 29.0, 28.0)],
@@ -794,4 +802,153 @@ fn cdn_and_aux_cpu_vs_gpu_f32_and_amp_parity() {
         let g_amp = cdn_amp.backward().unwrap();
         assert_all_params_finite_nonzero(sp_g, &g_amp, 1e-10);
     }
+}
+
+#[test]
+fn cdn_layer_loss_fused_gpu_matches_unfused_ref_and_collapses_dispatches() {
+    let Ok(ctx) = folo_gpu::GpuContext::new() else { return };
+    if ctx.summary().device_type == "Cpu" || ctx.caps().max_storage_buffers < 8 {
+        return;
+    }
+    let dev = Device::Gpu(23);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+    let mut rng = Rng::seed(2142);
+    let sp_cpu = small_refiner(2, 8, 5, true, &mut rng).with_dfl_margin(1);
+    let mut sp_gpu = small_refiner(2, 8, 5, true, &mut Rng::seed(2142)).with_dfl_margin(1);
+    copy_matching_state(&sp_cpu, &sp_gpu);
+    sp_gpu.to_device(dev).unwrap();
+
+    let targets = vec![
+        ImageTargets {
+            boxes: vec![Xyxy::new(4.0, 6.0, 26.0, 28.0), Xyxy::new(14.0, 10.0, 30.0, 29.0)],
+            labels: vec![0, 4],
+            weights: Some(vec![0.9, 0.6]),
+        },
+        ImageTargets { boxes: vec![Xyxy::new(5.0, 5.0, 22.0, 24.0)], labels: vec![2], weights: None },
+    ];
+    let bins_g = sp_gpu.bins_on(dev).unwrap();
+    let bins_1d = bins_g.reshape([1, 1, sp_gpu.reg_max]).unwrap();
+
+    for (tag, loss_cfg, need_boxes_grad) in [
+        ("bce", LossConfig { reg_max: 8, pseudo_weight_gamma: 1.5, ..LossConfig::default() }, false),
+        ("mal_iter", LossConfig { reg_max: 8, mal_gamma: 1.5, ..LossConfig::default() }, true),
+        ("vfl", LossConfig { reg_max: 8, cls_loss: ClsLossKind::Vfl, ..LossConfig::default() }, false),
+        (
+            "qfl_iter",
+            LossConfig { reg_max: 8, cls_loss: ClsLossKind::Qfl, qfl_beta: 1.5, ..LossConfig::default() },
+            true,
+        ),
+    ] {
+        let cdn_in = SparseCdnInput {
+            targets: &targets,
+            cdn_cfg: CdnConfig::with_groups(3),
+            loss_cfg: &loss_cfg,
+            iou_loss_gain: 0.75,
+            cdn_gain: 1.0,
+            seed: sparse_cdn_seed(42, 0, 3, 0),
+        };
+        let dn = prepare_dn_batch(&sp_gpu, &cdn_in, [(4, 4), (2, 2), (1, 1)], 32.0, 32.0, &bins_g, dev)
+            .unwrap()
+            .unwrap();
+        let db_base =
+            Tensor::rand_uniform(dn.dn_box_base.dims(), -0.5, 0.5, &mut rng).to_device(dev).unwrap();
+        let dc_base =
+            Tensor::rand_uniform(dn.dn_cls_base.dims(), -0.8, 0.8, &mut rng).to_device(dev).unwrap();
+        let di_base = Tensor::rand_uniform([dn.b * dn.g_eff, dn.group_size, 1], -0.8, 0.8, &mut rng)
+            .to_device(dev)
+            .unwrap();
+        let bw = Tensor::rand_uniform([dn.b * dn.n_dn], -0.2, 0.2, &mut rng).to_device(dev).unwrap();
+
+        let (db_f, dc_f, di_f) = (
+            db_base.detach().requires_grad_(),
+            dc_base.detach().requires_grad_(),
+            di_base.detach().requires_grad_(),
+        );
+        ctx.trace_begin();
+        let (lf, (fx1, fy1, fx2, fy2)) = cdn_layer_loss(
+            &dn,
+            &db_f,
+            &dc_f,
+            Some(&di_f),
+            &bins_1d,
+            sp_gpu.reg_max,
+            sp_gpu.dfl_margin,
+            32.0,
+            32.0,
+            &loss_cfg,
+            0.75,
+            need_boxes_grad,
+        )
+        .unwrap();
+        let fused_ops = ctx.trace_end();
+        assert!(fused_ops.len() <= 5, "{tag}: expected <= 5 fused fwd dispatches, got {}", fused_ops.len());
+
+        let (db_r, dc_r, di_r) = (
+            db_base.detach().requires_grad_(),
+            dc_base.detach().requires_grad_(),
+            di_base.detach().requires_grad_(),
+        );
+        ctx.trace_begin();
+        let (lr, (rx1, ry1, rx2, ry2)) = cdn_layer_loss_ref(
+            &dn,
+            &db_r,
+            &dc_r,
+            Some(&di_r),
+            &bins_1d,
+            sp_gpu.reg_max,
+            sp_gpu.dfl_margin,
+            32.0,
+            32.0,
+            &loss_cfg,
+            0.75,
+        )
+        .unwrap();
+        let ref_ops = ctx.trace_end();
+        assert!(ref_ops.len() >= 100, "{tag}: expected >= 100 ref fwd dispatches, got {}", ref_ops.len());
+
+        assert_tensors_close(&lf, &lr, 2e-3, &format!("{tag} loss"));
+        for (k, (a, b)) in [(&fx1, &rx1), (&fy1, &ry1), (&fx2, &rx2), (&fy2, &ry2)].into_iter().enumerate() {
+            assert_tensors_close(a, b, 1e-4, &format!("{tag} box[{k}]"));
+        }
+
+        let obj_f = if need_boxes_grad {
+            lf.add(
+                &fx1.add(&fy1)
+                    .unwrap()
+                    .add(&fx2)
+                    .unwrap()
+                    .add(&fy2)
+                    .unwrap()
+                    .mul(&bw)
+                    .unwrap()
+                    .sum_all()
+                    .unwrap(),
+            )
+            .unwrap()
+        } else {
+            lf
+        };
+        let obj_r = if need_boxes_grad {
+            lr.add(
+                &rx1.add(&ry1)
+                    .unwrap()
+                    .add(&rx2)
+                    .unwrap()
+                    .add(&ry2)
+                    .unwrap()
+                    .mul(&bw)
+                    .unwrap()
+                    .sum_all()
+                    .unwrap(),
+            )
+            .unwrap()
+        } else {
+            lr
+        };
+        let (gf, gr) = (obj_f.backward().unwrap(), obj_r.backward().unwrap());
+        assert_tensors_close(gf.get(&db_f).unwrap(), gr.get(&db_r).unwrap(), 5e-4, &format!("{tag} d_box"));
+        assert_tensors_close(gf.get(&dc_f).unwrap(), gr.get(&dc_r).unwrap(), 5e-4, &format!("{tag} d_cls"));
+        assert_tensors_close(gf.get(&di_f).unwrap(), gr.get(&di_r).unwrap(), 5e-4, &format!("{tag} d_iou"));
+    }
+    assert!(ctx.kernels_without_registry().is_empty());
 }

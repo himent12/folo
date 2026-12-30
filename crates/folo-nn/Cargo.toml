@@ -34,6 +34,10 @@ name = "nn"
 harness = false
 
 [[bench]]
+name = "host_overhead"
+harness = false
+
+[[bench]]
 name = "train_step"
 harness = false
 

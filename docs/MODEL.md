@@ -2524,7 +2524,7 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
     every intermediate decoder state `x_1 .. x_{L-1}` through the shared `out_norm` + `delta_box`/`delta_cls`(/`delta_iou`)
     heads, scatters residuals into dense logits, and supervises each layer with `detection_loss` (and `iou_quality_loss`
     when `iou_head` is enabled) weighted by `sparse_aux_gain / (L - 1)` on both CPU and zero-sync pipelined GPU steps.
-  - **Contrastive Denoising Training (`sparse_cdn_gain > 0`, `sparse_cdn_groups ∈ 1..=10`, `sparse_refine/cdn.rs`):**
+  - **Contrastive Denoising Training (`sparse_cdn_gain > 0`, `sparse_cdn_groups ∈ 1..=10`, `sparse_refine/cdn/{mod,loss,staging}.rs`):**
     deterministically seeds (from `(seed, epoch, batch, rank)` for bit-exact `--resume`) `G_eff` groups of paired
     positive (jittered within `[0, λ_box/2]`, residual class prior `dn_cls_base` flipped with `p = 0.25` when
     `num_classes > 1` before `delta_cls` is added) and hard-negative (jittered in `[λ_box/2, λ_box]`, background

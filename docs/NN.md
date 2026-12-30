@@ -36,7 +36,7 @@ are normative, this one is the map.
 | layer | notes |
 |---|---|
 | `Conv2d` | groups, stride, padding, dilation, optional bias. Init per MODEL.md §2.9: weight then bias, `U(±1/sqrt(fan_in))` |
-| `BatchNorm2d` | `eps = 1e-3`, `momentum = 0.03`. Train: batch mean and biased variance, running update with the unbiased variance under `no_grad`; `N·H·W < 2` is an error. Eval: running statistics. On the CPU, train mode is one fused kernel (`f64` statistics in `256`-float L1 blocks, hand-written L1-blocked backward in `256`-float tiles — `bwd_act_and_sum` + `bwd_write_dx` — fused per channel when a channel's planes fit in `32_768` floats, via `Tensor::custom_op`), about 5× faster than composite ops. On the GPU, train mode is folo-gpu's fused BatchNorm kernels (Welford statistics, the running update inside the kernel, subgroup-reduced finalization, analytic backward) recorded as one `batch_norm2d_act` custom op; `forward_act(x, act)` fuses the following SiLU / ReLU in as well. Other devices compose tensor ops |
+| `BatchNorm2d` | `eps = 1e-3`, `momentum = 0.03`. Train: batch mean and biased variance, running update with the unbiased variance under `no_grad`; `N·H·W < 2` is an error. Eval: running statistics. On the CPU, train mode is one fused kernel (`f64` statistics in `256`-float L1 blocks, hand-written L1-blocked backward in `256`-float tiles — `bwd_act_and_sum` + `bwd_write_dx` — fused per channel when a channel's planes fit in `32_768` floats, recorded as one node that keeps the input but not the output), about 5× faster than composite ops. On the GPU, train mode is folo-gpu's fused BatchNorm kernels (Welford statistics, the running update inside the kernel, subgroup-reduced finalization, analytic backward) recorded as one `batch_norm2d_act` custom op; `forward_act(x, act)` fuses the following SiLU / ReLU in as well. That node does not keep the output either. Other devices compose tensor ops |
 | `ConvBnAct` | MODEL.md's `Conv` (§2.1): bias-free conv, BN, activation. `fuse_()` folds the BN into the conv; `new_fused` builds the fused structure for loading `folo.fused` files. Forward: fused → `Tensor::conv2d_act` (on the GPU one kernel with bias and activation in the epilogue when nothing is recorded); train → conv then `BatchNorm2d::forward_act`; eval on a non-CPU device (or on the CPU under `no_grad`) → the BN folded into the conv weights on the fly (small per-channel ops, still differentiable) then `conv2d_act`; eval on the CPU with recording → conv, BN, activation. `forward_cat(&[..])` is `forward(cat(.., 1))` that reads the parts in place when the conv runs fused (`Tensor::conv2d_act_cat`) |
 | `Linear`, `Activation` (Identity, SiLU, ReLU, LeakyReLU, Sigmoid, Tanh, Hardswish, GELU), `MaxPool2d`, `Upsample` (nearest), `PixelShuffle`, `PixelUnshuffle`, `Concat` (several inputs, so not a `Forward`), `Identity`, `Sequential`, `ModuleList` | |
 | `GroupNorm`, `LayerNorm`, `RmsNorm` | Normalisation over NCHW channel groups (`GroupNorm`, default `eps = 1e-5`) or the last dimension (`LayerNorm` `1e-5`, `RmsNorm` `1e-6`), with `.eps(f64)` and `.affine(bool)` builders; 1-D `weight` parameters land in `StandardGroups::bn` (no weight decay) |
@@ -48,6 +48,16 @@ are normative, this one is the map.
 | `ManifoldHyperConnect`, `sinkhorn_birkhoff` | `N`-stream manifold-constrained hyper-connections (`ManifoldHyperConnectConfig`: static or input-conditioned `DynamicRouter`) over `[B, N, ...]`, `[B, N, T, D]`, and `[B, N, C, H, W]`: projects `H_res` onto the Birkhoff polytope via differentiable `F32` fused `log_softmax` Sinkhorn–Knopp with exact deficit outer-product completion (`sinkhorn_birkhoff`, exact unit row/column sums, exact mean conservation, `‖H_res‖₂ ≤ 1`, non-increasing L2 energy), convex `softmax` read weights `H_pre`, zero-initialised bounded write weights `H_post`, and step-0 residual identity (`H_res ≈ I_N`, `H_post = 0`) |
 | `LoopedStepModulator` | Weight-shared recurrent-depth step conditioning (`step_embed[k] → SiLU → Linear → (gamma_k, beta_k)` zero-initialised): modulates `[B, C, H, W]` (`modulate_4d`) or `[B, T, D]` (`modulate_3d`) as `x * (1 + gamma_k) + beta_k` with exact step-0 identity and upload-free on-device step slicing |
 | `GRUCell`, `NormGRUCell` | Standard PyTorch-equation `GRUCell` (`ih`, `hh`) and DreamerV3-style `LayerNorm`-stabilised `NormGRUCell` (`proj`, `norm`, default `update_bias = -1.0`) for RSSM / recurrent world models |
+
+A recorded `Linear` is one node, `linear`, with the kernels of `reshape`, `t`, `matmul`, `add` and `reshape`. It keeps
+the input only if the weight needs a gradient and the weight only if the input does, in the dtype they were multiplied
+in. It keeps neither the output nor the product before the bias. Under autocast that dtype is F16 if the device's backend
+computes in F16 (`computes_f16`; the CPU does not). The F16 copies of the weight and bias are cached on them when they
+are leaves or frozen, or under `no_grad`. A weight or bias that another op computed is cast on every call.
+
+The gradient that seeds the backward may be F16 or F32 whatever the output is. The products then run in the wider of
+the two dtypes, and each gradient has the dtype of its operand. A tensor that fills more than one operand (a tied
+weight, say) sums its gradients in the order input, weight, bias.
 
 Under `no_grad`, native CPU F32 `Linear` layers can reuse packed weights for
 [one or two rows of conditioning features](CORE.md#cpu-conditioning-projections).
@@ -91,9 +101,10 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   Both skip parameters without a gradient, update CPU tensors with non-FMA AVX2-vectorized fused loops (`optim/simd/`,
   bitwise identical to scalar and also used by Muon updates, gradient accumulation/clipping, and CPU AMP
   unscaling/norm checks; parallel over parameters for large steps), update non-CPU parameters on the GPU with batched
-  multi-tensor calls (`Tensor::optimizer_step_many_`: 16 parameters per dispatch, coalescing across identical
-  `(OptimStep, Device)` buckets including mixed-step `AdamW` groups, with the per-element op order of the
-  single-parameter kernel `Tensor::optimizer_step_` as fallback), and fall back to tensor ops with the same
+  multi-tensor calls (`Tensor::optimizer_step_many_hetero_` packing heterogeneous LLRD groups — up to 14 `AdamW`
+  tensors / 11 with mixed `param_steps`, or 15 `SGD` tensors per dispatch — and `Tensor::optimizer_step_many_` when
+  a bucket is uniform, with the per-element op order of the single-parameter kernel `Tensor::optimizer_step_` as
+  fallback), and fall back to tensor ops with the same
   arithmetic elsewhere.
 - `GradAccumulator` sums gradients over a window of backward passes into private buffers (reused across windows),
   implements `GradSource` for the step, and provides both MODEL.md's global-norm clipping (`clip_grad_norm`) and
@@ -101,25 +112,31 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   and `GradAccumulator::clip_grad_agc(clip_factor, eps, skip_1d)` returning `AgcStats { clipped_units, total_units, max_ratio }`,
   clipping each output unit's gradient norm against `clip_factor * max(‖W_i‖_F, eps)` with exact `f64` unit norms and
   leaving non-finite units untouched). On the GPU a pass
-  adds with one multi-tensor `buf = buf + g` call (16 buffers per dispatch), and global-norm clipping stays on the device: the norm (in `f32`) and
-  the factor `max_norm / (n + 1e-6)` (or 1) are device scalars that scale every buffer, so no value is read back
-  (`clip_grad_norm` then returns NaN instead of the norm). On the GPU the largest magnitude, the sum of squares and
-  the scaling are multi-tensor calls (`Tensor::norm_partials_many`, `Tensor::scale_many_`: 16 buffers per
-  dispatch, one partial per 256 elements, then one reduction), about 60 dispatches per window instead of ten tensor
-  ops per buffer. The maximum and the scaling equal the tensor ops bit for bit; the sum of squares adds the same
-  f32 terms in another (fixed) order.
+  adds with one multi-tensor `buf = buf + g` call (up to 30 buffers per dispatch via `ema_update_many`), and global-norm clipping stays on the device: the norm (in `f32`) and
+  the balanced two-factor clip multipliers `(f1, f2)` (with product `max_norm / (n + 1e-6)`, or `(1, 1)` when unclipped) are device scalars that scale every buffer, so no value is read back
+  (`clip_grad_norm` then returns NaN instead of the norm). On the GPU the fused single-pass unscale+norm reduction
+  (`Tensor::unscale_norm_clip_prepare_`, up to 30 buffers per dispatch, one power-of-two scaled partial per 256
+  elements, then 1–2 reduction dispatches) pairs with early-exit `Tensor::scale_many_` (up to 30 buffers per
+  dispatch, skipping gradient memory traffic on unclipped steps), with `Tensor::norm_partials_many` as fallback,
+  and `global_grad_norm` uses `Tensor::scaled_norm_many` (falling back to host `f64` when `scale <= f32::MIN_POSITIVE`
+  for exact subnormals). On the legacy `norm_partials_many` path the maximum and the scaling equal the tensor
+  ops bit for bit, and the sum of squares adds the same f32 terms in another (fixed) order. The fused path unscales in
+  place and splits the clip factor differently (`f1` is a power of two, `f2` carries the rest), so it matches the CPU
+  reference within a tolerance (relative error `<= 1e-4`), not bit for bit.
 - **Cautious update masking (`optim/cautious.rs`):** opt-in per-group sign-aligned update masking (Liang et al. 2024)
   for `AdamW`, `Sgd`, and `MuSgd`: zeroes coordinates where the proposed update `u` disagrees in sign with the
   reference gradient `g` (`d = g + wd·p` for coupled SGD) and rescales active entries by `n / max(active, 1)` while
   preserving `NaN` propagation (serialized as `"cautious": true` in `folo.optim` groups; omitted when `false`).
 - Mixed precision: `GradAccumulator::unscale_clip(inv_scale, max_norm)` unscales the accumulated gradients, clips
-  them and returns whether all are finite, with one readback on the GPU: with clipping the unscale is folded into the
-  clip factors and the finiteness check is the clipping norm itself (the overflow-safe sum makes it non-finite
-  exactly when a gradient is); without, it is `amp::unscale_` (below). For non-blocking GPU readbacks,
+  them and returns whether all are finite, with one readback on the GPU: with clipping the fused single-pass
+  `unscale_norm_clip_prepare_` unscales in place, produces scaled L2-norm partials, and computes `(finite_scalar, f1, f2)`
+  in one read pass over all gradients (falling back to two-pass `norm_partials_many` with folded unscale on backends
+  without it), and the finiteness check is the reduced norm itself (non-finite exactly when any unscaled gradient is);
+  without clipping, it is `amp::unscale_` (below). For non-blocking GPU readbacks,
   `GradAccumulator::unscale_clip_device_prepare` / `DeviceUnscaleClip::apply` (returning a `DeviceUnscaleClip` with
   `finite_scalar()`) and `GradAccumulator::unscale_prepare_device` (wrapping `amp::unscale_prepare_device_`) split
-  the finiteness scalar from the in-place scaling pass so callers can overlap the host readback wait with scaling and
-  schedule preparation.
+  the finiteness scalar from the conditional early-exit scaling pass so callers can overlap the host readback wait with
+  scaling and schedule preparation.
 - Recipe helpers: `accumulate_steps(nbs, batch)`, `effective_weight_decay`, `auto_optimizer` (§8.2 `auto`).
 - `Optimizer::contract()` / `apply_contract()` / `state_tensors()` / `load_state()` are the `folo.optim` contract
   and `optim.*` tensors of FORMAT.md. `MuSgd::with_weights(groups, MuSgdWeights { muon, sgd })` sets MuSGD's step

@@ -5,10 +5,13 @@ use super::mosaic::MosaicPlan;
 use super::pipeline::Transformed;
 use crate::bbox::BBox;
 use crate::buffers;
+use crate::dataset::Dataset;
 use crate::error::Result;
-use crate::image::{Image, Sample};
+use crate::image::{Image, Sample, decode_with_path};
+use crate::jpeg::Deferred;
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
 use crate::ram_cache::Entry as RamEntry;
+use crate::resize::{region_source, resize_region};
 use crate::rng::Rng;
 use crate::simd::PlanarDst;
 use crate::vfm::{VfmContext, VfmSamples, VfmTile, warp_vfm_from_tiles};
@@ -31,10 +34,43 @@ impl Fetched {
     }
 }
 
-/// Internal fetched sample: owned (pixel buffer recycled after use) or a shared read-only RAM-cache entry.
+/// Internal fetched sample: owned (pixel buffer recycled after use), a shared read-only RAM-cache entry, or a JPEG
+/// whose pixels are still encoded.
 pub(crate) enum FetchedSample {
     Owned(Fetched),
-    Shared { index: usize, entry: RamEntry },
+    Shared {
+        index: usize,
+        entry: RamEntry,
+    },
+    /// `sample.image` has the upright size and no pixels: read them through [`FetchedSample::pixels`].
+    Encoded {
+        sample: Fetched,
+        jpeg: Box<Deferred>,
+    },
+}
+
+/// Pixels of a [`FetchedSample`]: its own, or decoded for the occasion and recycled on drop.
+pub(super) enum Pixels<'a> {
+    Held(&'a Image),
+    Decoded(Image),
+}
+
+impl std::ops::Deref for Pixels<'_> {
+    type Target = Image;
+    fn deref(&self) -> &Image {
+        match self {
+            Pixels::Held(img) => img,
+            Pixels::Decoded(img) => img,
+        }
+    }
+}
+
+impl Drop for Pixels<'_> {
+    fn drop(&mut self) {
+        if let Pixels::Decoded(img) = self {
+            buffers::recycle(std::mem::take(&mut img.data));
+        }
+    }
 }
 
 impl FetchedSample {
@@ -42,16 +78,58 @@ impl FetchedSample {
         FetchedSample::Owned(Fetched::decoded(index, sample))
     }
 
+    /// Sample `index` of `ds`, equal to [`Dataset::get`] (also in failing), but with a JPEG's pixels left encoded
+    /// when the dataset names its file.
+    pub(crate) fn load(ds: &dyn Dataset, index: usize) -> Result<Self> {
+        let Some(path) = ds.encoded_image(index) else {
+            return ds.get(index).map(|s| FetchedSample::decoded(index, s));
+        };
+        let sample = |image| Sample {
+            image,
+            boxes: ds.boxes(index).to_vec(),
+            weights: ds.weights(index).map(<[f32]>::to_vec),
+        };
+        match Deferred::new(buffers::read_file(path)?, path) {
+            Ok(jpeg) => {
+                let [width, height] = jpeg.size();
+                let sample = Fetched::decoded(index, sample(Image { width, height, data: Vec::new() }));
+                Ok(FetchedSample::Encoded { sample, jpeg: Box::new(jpeg) })
+            }
+            Err(bytes) => {
+                let image = decode_with_path(&bytes, path);
+                buffers::recycle_file(bytes);
+                Ok(FetchedSample::decoded(index, sample(image?)))
+            }
+        }
+    }
+
+    /// The image, of which the caller reads only the pixels `[x0, y0, x1, y1)`.
+    pub(super) fn pixels(&self, region: [u32; 4]) -> Result<Pixels<'_>> {
+        match self {
+            FetchedSample::Encoded { jpeg, .. } => jpeg.pixels(region).map(Pixels::Decoded),
+            _ => Ok(Pixels::Held(&self.sample().image)),
+        }
+    }
+
+    /// The sample with every pixel in memory.
+    pub(crate) fn into_decoded(self) -> Result<Self> {
+        let FetchedSample::Encoded { mut sample, jpeg } = self else { return Ok(self) };
+        let image = jpeg.pixels([0, 0, sample.sample.image.width, sample.sample.image.height]);
+        jpeg.recycle();
+        sample.sample.image = image?;
+        Ok(FetchedSample::Owned(sample))
+    }
+
     pub(super) fn index(&self) -> usize {
         match self {
-            FetchedSample::Owned(f) => f.index,
+            FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => f.index,
             FetchedSample::Shared { index, .. } => *index,
         }
     }
 
     pub(super) fn sample(&self) -> &Sample {
         match self {
-            FetchedSample::Owned(f) => &f.sample,
+            FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => &f.sample,
             FetchedSample::Shared { entry, .. } => &entry.0,
         }
     }
@@ -68,7 +146,7 @@ impl FetchedSample {
     ) -> Result<ProducedMeta> {
         let (opts, src) = (LetterboxOptions::default(), self.sample());
         let lb = Letterbox::compute(src.image.width, src.image.height, size[0], size[1], &opts);
-        lb.apply_planar_dst(&src.image, PAD_VALUE, dst);
+        lb.apply_planar_dst(&*self.pixels([0, 0, src.image.width, src.image.height])?, PAD_VALUE, dst);
         let (orig_size, index) = (self.orig_size(), self.index());
         let (boxes, letterbox) = map_letterbox_boxes(src, orig_size, lb, size, &opts);
         let weights = src.weights.clone();
@@ -80,32 +158,38 @@ impl FetchedSample {
 
     pub(super) fn orig_size(&self) -> [u32; 2] {
         match self {
-            FetchedSample::Owned(f) => f.orig_size,
+            FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => f.orig_size,
             FetchedSample::Shared { entry, .. } => entry.1,
         }
     }
 
-    pub(super) fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Self {
+    pub(super) fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Result<Self> {
         let (w, h) = (self.sample().image.width, self.sample().image.height);
         let (nw, nh) = fit_rect_dims(w, h, out_w, out_h);
         if (nw, nh) == (w, h) {
-            return self;
+            return self.into_decoded();
         }
         let (index, orig_size) = (self.index(), self.orig_size());
-        let image = crate::resize::resize(&self.sample().image, nw, nh);
+        let image = crate::resize::resize(&*self.pixels([0, 0, w, h])?, nw, nh);
         let (boxes, weights) = match self {
             FetchedSample::Owned(f) => {
                 buffers::recycle(f.sample.image.data);
                 (f.sample.boxes, f.sample.weights)
             }
+            FetchedSample::Encoded { sample, jpeg } => {
+                jpeg.recycle();
+                (sample.sample.boxes, sample.sample.weights)
+            }
             FetchedSample::Shared { entry, .. } => (entry.0.boxes.clone(), entry.0.weights.clone()),
         };
-        FetchedSample::Owned(Fetched { index, sample: Sample { image, boxes, weights }, orig_size })
+        Ok(FetchedSample::Owned(Fetched { index, sample: Sample { image, boxes, weights }, orig_size }))
     }
 
     pub(super) fn recycle(self) {
-        if let FetchedSample::Owned(f) = self {
-            buffers::recycle(f.sample.image.data);
+        match self {
+            FetchedSample::Owned(f) => buffers::recycle(f.sample.image.data),
+            FetchedSample::Encoded { jpeg, .. } => jpeg.recycle(),
+            FetchedSample::Shared { .. } => {}
         }
     }
 }
@@ -221,10 +305,40 @@ pub(super) fn intersect_dst(dst: [i64; 4], vp: Option<[i64; 4]>) -> Option<[i64;
     (cx0 < cx1 && cy0 < cy1).then_some([cx0, cy0, cx1, cy1])
 }
 
+/// Part of an image on a plane: `(pixels, dst, src)` of a [`Tile`], where `None` stands for the image's own pixels.
+pub(super) type TilePart = (Option<Image>, [i64; 4], [i64; 2]);
+
+/// Makes the pixels of `f`, resized to `fitted` and placed at `dst` from its pixel `src` on, that `visible` (inside
+/// `dst`) covers. Resizes, and decodes, no more than that.
+pub(super) fn visible_tile(
+    f: &FetchedSample,
+    fitted: [u32; 2],
+    dst: [i64; 4],
+    src: [i64; 2],
+    visible: [i64; 4],
+) -> Result<TilePart> {
+    let size = [f.image().width, f.image().height];
+    let (x, y) = ((src[0] + visible[0] - dst[0]) as u32, (src[1] + visible[1] - dst[1]) as u32);
+    let (w, h) = ((visible[2] - visible[0]) as u32, (visible[3] - visible[1]) as u32);
+    if size != fitted {
+        let pixels = f.pixels(region_source(size, fitted, [x, y, w, h]))?;
+        let part = resize_region(&pixels, fitted[0], fitted[1], x, y, w, h);
+        return Ok((Some(part), visible, [0, 0]));
+    }
+    let mut pixels = f.pixels([x, y, x + w, y + h])?;
+    Ok(match &mut pixels {
+        Pixels::Held(_) => (None, dst, src),
+        Pixels::Decoded(img) => {
+            let img = Image { width: img.width, height: img.height, data: std::mem::take(&mut img.data) };
+            (Some(img), visible, [i64::from(x), i64::from(y)])
+        }
+    })
+}
+
 pub(super) struct LetterboxTile {
     f: FetchedSample,
-    resized: Option<Image>,
-    resized_dst: [i64; 4],
+    /// Pixels made for the plane, when `f`'s own do not serve.
+    part: Option<Image>,
     dst_rect: [i64; 4],
     pub boxes: Vec<BBox>,
     pub weights: Option<Vec<f32>>,
@@ -240,37 +354,22 @@ impl LetterboxTile {
         let ([rw, rh], [left, top]) = (lb_img.resized, lb_img.pad.map(|v| v as i64));
         let dst_rect = [left, top, left + rw as i64, top + rh as i64];
         let meta = PrimaryMeta { index: f.index(), orig_size: f.orig_size(), letterbox };
-        LetterboxTile { f, resized: None, resized_dst: dst_rect, dst_rect, boxes, weights, meta }
+        LetterboxTile { f, part: None, dst_rect, boxes, weights, meta }
     }
 
-    pub(super) fn plane_for_viewport(&mut self, [ow, oh]: [u32; 2], vp: Option<[i64; 4]>) -> Plane<'_> {
+    pub(super) fn plane_for_viewport(
+        &mut self,
+        [ow, oh]: [u32; 2],
+        vp: Option<[i64; 4]>,
+    ) -> Result<Plane<'_>> {
         let mut tiles = PlaneTiles::new();
-        if let Some(cd) = intersect_dst(self.dst_rect, vp) {
-            let [rw, rh] =
-                [(self.dst_rect[2] - self.dst_rect[0]) as u32, (self.dst_rect[3] - self.dst_rect[1]) as u32];
-            let src = &self.f.sample().image;
-            if (src.width, src.height) == (rw, rh) {
-                tiles.push(Tile { img: src, dst: self.dst_rect, src: [0, 0] });
-            } else {
-                let cropped = crate::resize::resize_region(
-                    src,
-                    rw,
-                    rh,
-                    (cd[0] - self.dst_rect[0]) as u32,
-                    (cd[1] - self.dst_rect[1]) as u32,
-                    (cd[2] - cd[0]) as u32,
-                    (cd[3] - cd[1]) as u32,
-                );
-                self.resized = Some(cropped);
-                self.resized_dst = cd;
-                tiles.push(Tile {
-                    img: self.resized.as_ref().expect("just set"),
-                    dst: self.resized_dst,
-                    src: [0, 0],
-                });
-            }
+        if let Some(visible) = intersect_dst(self.dst_rect, vp) {
+            let fitted = self.vfm_tile().img_size;
+            let (part, dst, src) = visible_tile(&self.f, fitted, self.dst_rect, [0, 0], visible)?;
+            self.part = part;
+            tiles.push(Tile { img: self.part.as_ref().unwrap_or(self.f.image()), dst, src });
         }
-        Plane { width: ow, height: oh, fill: [PAD_VALUE; 3], tiles }
+        Ok(Plane { width: ow, height: oh, fill: [PAD_VALUE; 3], tiles })
     }
 
     pub(super) fn vfm_tile(&self) -> VfmTile {
@@ -286,8 +385,8 @@ impl LetterboxTile {
     }
 
     pub(super) fn recycle(self) {
-        if let Some(r) = self.resized {
-            buffers::recycle(r.data);
+        if let Some(part) = self.part {
+            buffers::recycle(part.data);
         }
         self.f.recycle();
     }

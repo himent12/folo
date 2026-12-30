@@ -169,6 +169,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "optim_cautious_apply" => {
             u32_in("NS", 0, 1) && opt_bools(&["DECOUPLED", "FLAG", "CAUTIOUS_WD", "NESTEROV"])
         }
+        "optim_many_hetero"
+        | "ema_update_many"
+        | "unscale_check_and_norm_many"
+        | "norm_scaled_part"
+        | "norm_scaled_clip" => super::optim::precompilable(name, spec),
         "norm_fwd" | "norm_adaln_fwd" => {
             opt_bools(&["WARP_ROW"])
                 && !(spec.get_bool("WARP_ROW") && (!spec.is_subgroups() || !spec.get_bool("CACHE")))
@@ -325,6 +330,13 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && (!spec.get_bool("W2_F16") || spec.get_bool("NEED_W2"))
                 && f16_match(&["W1_F16", "B1_F16", "W2_F16"])
         }
+        "sparse_cdn_decode_fwd"
+        | "sparse_cdn_decode_bwd"
+        | "sparse_cdn_box_fwd"
+        | "sparse_cdn_box_bwd"
+        | "sparse_cdn_cls_fwd"
+        | "sparse_cdn_cls_bwd"
+        | "sparse_cdn_reduce_sum" => super::vision::cdn_loss::precompilable(name, spec),
         "fdr_film_silu_fwd" => {
             opt_bools(&["VEC4"]) && !spec.is_subgroups() && f16_match(&["H_F16", "G_F16", "B_F16"])
         }

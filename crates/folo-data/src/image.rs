@@ -263,6 +263,9 @@ fn decode_jpeg(bytes: &[u8]) -> Option<image::ImageResult<Image>> {
     if image::guess_format(bytes).ok()? != image::ImageFormat::Jpeg {
         return None;
     }
+    if let Some(img) = crate::jpeg::Frame::parse(bytes).and_then(|frame| frame.decode(bytes)) {
+        return Some(Ok(img));
+    }
     let dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).and_then(|mut d| {
         reserve_limits(&mut d, image::Limits::default())?;
         Ok(d)
@@ -343,7 +346,7 @@ fn is_standalone_marker(m: u8) -> bool {
 }
 
 #[inline]
-fn exif_from_app1(seg: &[u8]) -> Option<u8> {
+pub(crate) fn exif_from_app1(seg: &[u8]) -> Option<u8> {
     (seg.len() > 6 && &seg[..6] == b"Exif\0\0").then(|| tiff_orientation(&seg[6..]))?
 }
 
@@ -389,7 +392,8 @@ fn read_jpeg_exif_orientation<R: Read + std::io::Seek>(r: &mut R) -> Option<u8> 
     }
 }
 
-enum JpegStep<'a> {
+/// One step of [`next_jpeg_marker`].
+pub(crate) enum JpegStep<'a> {
     Segment(u8, &'a [u8]),
     Sos(usize), // Declared scan start, possibly beyond the available bytes.
     Eoi,
@@ -397,7 +401,8 @@ enum JpegStep<'a> {
     Invalid,
 }
 
-fn next_jpeg_marker<'a>(bytes: &'a [u8], i: &mut usize) -> JpegStep<'a> {
+/// Reads the marker segment at `*i` and moves `*i` past it (a scan or the end of the image leaves `*i` in place).
+pub(crate) fn next_jpeg_marker<'a>(bytes: &'a [u8], i: &mut usize) -> JpegStep<'a> {
     loop {
         if *i + 2 > bytes.len() {
             return JpegStep::Truncated;

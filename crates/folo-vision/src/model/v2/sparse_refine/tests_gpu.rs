@@ -848,7 +848,13 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
 
 #[test]
 fn sparse_refine_layer_fused_geo_bias_gpu_parity_and_dispatch_collapse() {
-    let Some((dev, ctx)) = hardware_gpu() else { return };
+    // A private context, so the dispatch traces below do not record tests running on the shared one.
+    let Ok(ctx) = folo_gpu::GpuContext::new() else { return };
+    if ctx.summary().device_type == "Cpu" {
+        return;
+    }
+    let dev = Device::Gpu(25);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
     let mut rng = Rng::seed(8401);
 
     // 1. Direct `SparseRefineLayer::forward_with_boxes_and_mask` GPU vs unfused CPU parity

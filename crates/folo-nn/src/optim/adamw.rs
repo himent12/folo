@@ -9,8 +9,8 @@ use super::cautious::{adamw_cautious_slice, cautious_mask_and_scale_tensor};
 use super::simd::{AdamWParams, adamw_slice};
 use super::{
     GradSource, OptimContract, OptimKind, Optimizer, ParamGroup, ParamPlan, apply_group_contract,
-    check_grad_shape, collect_f16_shadow_indices, collect_state, cpu_fast_disjoint, group_contract,
-    impl_optim_basics, refresh_f16_shadows, run_remaining_planned, step_many_per_param, validate_groups,
+    check_grad_shape, collect_state, cpu_fast_disjoint, group_contract, impl_optim_basics,
+    refresh_f16_shadows, run_remaining_planned, step_many_resolved, validate_groups,
 };
 use crate::{Error, Result};
 
@@ -126,35 +126,61 @@ impl Optimizer for AdamW {
 
     fn step(&mut self, grads: &dyn GradSource) -> Result<()> {
         self.plan.sync(&self.groups);
-        for g in &self.groups {
-            for (name, p) in &g.params {
-                if let Some(grad) = grads.grad(p) {
+        let total_params: usize = self.groups.iter().map(|g| g.params.len()).sum();
+        let mut group_offsets = Vec::with_capacity(self.groups.len());
+        let mut resolved: Vec<Option<&Tensor>> = Vec::with_capacity(total_params);
+        let mut f16_shadows = Vec::new();
+        let mut cached_f16: Option<(folo_core::Device, bool)> = None;
+        for (gi, g) in self.groups.iter().enumerate() {
+            group_offsets.push(resolved.len());
+            for (pi, (name, p)) in g.params.iter().enumerate() {
+                let grad = grads.grad(p);
+                if let Some(grad) = grad {
                     check_grad_shape("adamw", name, grad, p)?;
+                    let dev = p.device();
+                    if !dev.is_cpu() && p.has_f16_cache() {
+                        let f16 = match cached_f16 {
+                            Some((d, ok)) if d == dev => ok,
+                            _ => {
+                                let ok = folo_core::backend::computes_f16(dev);
+                                cached_f16 = Some((dev, ok));
+                                ok
+                            }
+                        };
+                        if f16 {
+                            f16_shadows.push((gi, pi));
+                        }
+                    }
                 }
+                resolved.push(grad);
             }
         }
         let (groups, state, param_steps, plan) = (&self.groups, &self.state, &self.param_steps, &self.plan);
-        let f16_shadows = collect_f16_shadow_indices(groups, grads);
         let done = if groups.iter().any(|g| g.cautious) {
             None
         } else {
-            step_many_per_param(
+            step_many_resolved(
                 "adamw",
                 groups,
-                grads,
+                |gi, pi| resolved[group_offsets[gi] + pi],
+                false,
                 |gi, pi| to_optim_step(params_for(&groups[gi], param_steps[gi][pi])),
-                |gi, pi| vec![&state[gi][pi].0, &state[gi][pi].1],
+                |gi, pi, out| {
+                    out.push(&state[gi][pi].0);
+                    out.push(&state[gi][pi].1);
+                },
             )?
         };
         run_remaining_planned(done.as_ref(), plan, groups, grads, |gi, pi| {
             let grp = &groups[gi];
-            let Some(g) = grads.grad(&grp.params[pi].1) else { return Ok(()) };
+            let Some(g) = resolved[group_offsets[gi] + pi] else { return Ok(()) };
             let (m, v) = &state[gi][pi];
             update(&grp.params[pi].1, g, m, v, params_for(grp, param_steps[gi][pi]), grp.cautious)
         })?;
         for (gi, g) in self.groups.iter().enumerate() {
-            for (pi, (_, p)) in g.params.iter().enumerate() {
-                if grads.grad(p).is_some() {
+            let base = group_offsets[gi];
+            for pi in 0..g.params.len() {
+                if resolved[base + pi].is_some() {
                     self.param_steps[gi][pi] += 1;
                 }
             }

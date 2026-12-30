@@ -9,7 +9,9 @@ use crate::{
     save_tiny_v2_o2o_iou, synthetic_rgb_image,
 };
 use folo_data::{Image, ImageFormat, write_image};
-use folo_ffi::{FoloDetector, FoloImageView, FoloStatus, folo_detector_load};
+use folo_ffi::{
+    FoloDetector, FoloImageView, FoloStatus, folo_detector_load, folo_detector_predict_batch_rgb,
+};
 use folo_test_support::TestDir;
 use folo_vision::preset::{InferencePreset, PresetOverrides};
 
@@ -127,6 +129,41 @@ fn check_filename_batch_order() {
         assert_eq!(t.total_ms, t.preprocess_ms + t.inference_ms + t.postprocess_ms);
     }
     assert_eq!(predict_batch_files(det.as_ptr(), &[], opts).get().count, 0);
+}
+
+#[test]
+fn reused_frame_buffers_match_rust_across_sizes_threads_and_rejected_batches() {
+    let dir = TestDir::new("ffi-frame-reuse");
+    let weights = dir.join("tiny.folo");
+    save_tiny_v1(&weights, vec!["object".into()], 64, false);
+    let det = load(&weights, cr#"{"device":"cpu"}"#);
+    let opts = cr#"{"preset":"fast","conf":0.01,"max_det":8}"#;
+    let ov = PresetOverrides { conf: Some(0.01), max_det: Some(8), ..Default::default() };
+    let rust = rust_predictor(&weights, InferencePreset::Fast, &ov, false);
+    // All but the last are large enough for the detector to keep their buffers.
+    let imgs = [(640, 360), (401, 303), (360, 640), (50, 40)].map(|(w, h)| synthetic_rgb_image(w, h));
+    let expected: Vec<_> = imgs.iter().map(|img| rust.predict(img).unwrap()).collect();
+
+    let token = det.as_ptr().addr();
+    std::thread::scope(|scope| {
+        for thread in 0..3 {
+            let (imgs, expected) = (&imgs, &expected);
+            scope.spawn(move || {
+                let det: *const FoloDetector = ptr::without_provenance(token);
+                for i in (thread..).take(2 * imgs.len()).map(|i| i % imgs.len()) {
+                    assert_pred_matches_rust(predict_rgb(det, &imgs[i], Some(opts)).get(), &expected[i]);
+                    // A bad view after a good one rejects the batch and leaves the detector usable.
+                    let views = [rgb_view(&imgs[i]), FoloImageView { stride_bytes: 1, ..rgb_view(&imgs[i]) }];
+                    let mut out = ptr::null_mut();
+                    // SAFETY: The handle, views, options and output slot live through the call.
+                    let status = unsafe {
+                        folo_detector_predict_batch_rgb(det, views.as_ptr(), 2, opts.as_ptr(), &mut out)
+                    };
+                    assert_eq!((status, out.is_null()), (FoloStatus::InvalidImage.code(), true));
+                }
+            });
+        }
+    });
 }
 
 #[test]

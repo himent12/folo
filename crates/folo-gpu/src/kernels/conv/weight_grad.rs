@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use super::depthwise::DEPTHWISE_GRAD;
-use super::{Conv2dDesc, check_grad_desc, conv_spec, coop_grad};
+use super::{Conv2dDesc, check_grad_desc, conv_spec, coop_grad, dw_rows};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
@@ -491,8 +491,21 @@ pub fn conv2d_backward_weight_as(
         return Ok(());
     }
     if d.is_depthwise() && khkw <= MAX_DEPTHWISE_TAPS {
-        let vec4 = d.win.stride.1 == 1 && d.win.dilation.1 == 1 && ow.is_multiple_of(4) && d.h > 0 && d.w > 0;
-        let (ow_u, ohow_u, np_u) = if vec4 { (ow / 4, oh * (ow / 4), np / 4) } else { (ow, ohow, np) };
+        // The row kernels walk blocks of `rows × 4` gradient pixels, the generic one single pixels.
+        let rows = if dw_rows::eligible(&d.win) && d.h * d.w > 0 { dw_rows::weight_rows(oh) } else { 0 };
+        let per_row = if rows > 0 { ow.div_ceil(4) } else { ow };
+        let per_image = oh / rows.max(1) * per_row;
+        let np_u = prod(&[d.n, per_image])?;
+        let mut spec = d
+            .win
+            .spec()
+            .u32("MULT", (d.c_out / d.c_in) as u32)
+            .u32("MODE", 1)
+            .f16(dt == DType::F16)
+            .subgroups(crate::kernels::use_subgroups(ctx));
+        if rows > 0 {
+            spec = spec.u32("ROWS", rows as u32).bool("VEC4", d.w.is_multiple_of(4) && ow.is_multiple_of(4));
+        }
         let chunks = 1024usize
             .div_ceil(d.c_out)
             .clamp(1, np.div_ceil(4096))
@@ -504,16 +517,9 @@ pub fn conv2d_backward_weight_as(
         let tmp = (chunks > 1 || out != DType::F32)
             .then(|| ctx.alloc(DType::F32.bytes(prod(&[chunks, wn])?)))
             .transpose()?;
-        let spec = d
-            .win
-            .spec()
-            .u32("MULT", (d.c_out / d.c_in) as u32)
-            .u32("MODE", 1)
-            .bool("VEC4", vec4)
-            .f16(dt == DType::F16)
-            .subgroups(crate::kernels::use_subgroups(ctx));
         let k = ctx.kernel(&DEPTHWISE_GRAD, spec)?;
-        let p = crate::kernels::push_uz(Params::new(), &[d.c_out, chunks, ps, np_u, ohow_u, ow_u, d.h, d.w])?;
+        let p = [d.c_out, chunks, ps, np_u, per_image, per_row, d.h, d.w, ow];
+        let p = crate::kernels::push_uz(Params::new(), &p)?;
         ctx.dispatch(
             &k,
             &[grad, x, tmp.as_ref().map_or(gw, |t| t.raw())],

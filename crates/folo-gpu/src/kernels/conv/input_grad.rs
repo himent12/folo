@@ -4,15 +4,15 @@
 
 use std::fmt::Write as _;
 
-use super::depthwise::{DEPTHWISE_GRAD, DW_TILE_H, DW_TILE_W, DW_TILED_MAX_K, DW_TILED_MIN_K, DW_VX};
-use super::{Conv2dDesc, check_grad_desc, conv_spec, conv_win_spec, coop_grad, split};
+use super::depthwise::DEPTHWISE_GRAD;
+use super::{Conv2dDesc, check_grad_desc, conv_spec, conv_win_spec, coop_grad, dw_rows, split};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::kernels::gemm::{
     self, BatchStrides, GEMM, GemmDesc, TileConfig, base_spec, gemm_params, grid_mn, matmul_spec,
 };
-use crate::kernels::{WGSL_MAIN_1D, check_buf, coop, emit_binds, prod};
+use crate::kernels::{WGSL_MAIN_1D, check_buf, coop, emit_binds, prod, push_uz};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 fn gen_pack(body: &str) -> String {
@@ -322,7 +322,7 @@ fn subpixel_fits(
 fn subpixel_eligible(ctx: &GpuContext, d: &Conv2dDesc, coop: bool) -> bool {
     let Some((m, k, n_cells, _)) = subpixel_dims(d) else { return false };
     let tile_mn = if coop {
-        coop::stride2_dx_tile(m, n_cells)
+        coop::stride2_dx_tile(m, n_cells, d.n * d.groups)
     } else {
         let mut g = GemmDesc::new(m, n_cells, k, false, false, d.n);
         g.batch = (d.n, d.groups);
@@ -459,53 +459,23 @@ pub fn conv2d_backward_input(
     }
     let (hw_in, khkw) = (d.h * d.w, kh * kw);
     if d.is_depthwise() {
-        let base_sp =
-            d.win.spec().u32("MULT", (d.c_out / d.c_in) as u32).u32("MODE", 0).f16(dt == DType::F16);
-        let mk_p = |inv| crate::kernels::push_uz(Params::new(), &[inv, d.h, d.w, oh, ow, d.c_in]);
-        let k_ok = |k| (DW_TILED_MIN_K as usize..=DW_TILED_MAX_K as usize).contains(&k);
-        let (s1, max_t, fits_u32) = (
-            d.win.stride == (1, 1) && d.win.dilation == (1, 1),
-            super::weight_grad::MAX_DEPTHWISE_TAPS,
-            total <= u32::MAX as usize,
-        );
-        let tiled = (s1 && k_ok(kh) && k_ok(kw) && d.h >= 64 && d.w >= 64 && fits_u32)
-            .then(|| {
-                let (tx, ty) = (d.w.div_ceil(DW_TILE_W as usize), d.h.div_ceil(DW_TILE_H as usize));
-                let tt = prod(&[d.n, d.c_in, ty, tx]).ok().filter(|&v| v <= u32::MAX as usize)?;
-                let grid = ctx.grid_1d(tt as u64 * 64, 64).ok()?;
-                Some((
-                    base_sp.clone().bool("TILED", true).bool("VEC4_OUT", d.w.is_multiple_of(4)),
-                    mk_p(tt).and_then(|p| p.uz(tx)?.uz(ty)),
-                    grid,
-                ))
-            })
-            .flatten();
-        let (spec, p, grid) = if let Some((sp, p, grid)) = tiled {
-            (sp, p?, grid)
-        } else if d.win.stride == (2, 2) && d.win.dilation == (1, 1) && khkw <= max_t && fits_u32 {
-            let (bh, bw) = (d.h.div_ceil(2), d.w.div_ceil(2));
-            let inv = prod(&[d.n, d.c_in, bh, bw])?;
-            (
-                base_sp.bool("S2", true).bool("VEC2_OUT", d.w.is_multiple_of(2)),
-                mk_p(inv)?.uz(bh)?.uz(bw)?,
-                ctx.grid_1d(inv as u64, 256)?,
-            )
-        } else if s1 && khkw <= max_t && fits_u32 {
-            let qw = d.w.div_ceil(DW_VX as usize);
-            let inv = prod(&[d.n, d.c_in, d.h, qw])?;
-            (
-                base_sp.bool("VX4", true).bool("VEC4_OUT", d.w.is_multiple_of(4)),
-                mk_p(inv)?.uz(qw)?,
-                ctx.grid_1d(inv as u64, 256)?,
-            )
+        let fits_u32 = total <= u32::MAX as usize;
+        let base = || d.win.spec().u32("MULT", (d.c_out / d.c_in) as u32);
+        let (spec, (p, grid)) = if dw_rows::eligible(&d.win) {
+            (dw_rows::conv_spec(d, ow, d.w), dw_rows::conv_params(ctx, d, d.c_in, (oh, ow), (d.h, d.w), 0.0)?)
         } else {
-            (
-                base_sp.bool("VX4", false).bool("VEC4_OUT", false),
-                mk_p(total)?,
-                ctx.grid_1d(total as u64, 256)?,
-            )
+            let mk_p = |inv| push_uz(Params::new(), &[inv, d.h, d.w, oh, ow, d.c_in]);
+            let max_t = super::weight_grad::MAX_DEPTHWISE_TAPS;
+            if d.win.stride == (2, 2) && d.win.dilation == (1, 1) && khkw <= max_t && fits_u32 {
+                let (bh, bw) = (d.h.div_ceil(2), d.w.div_ceil(2));
+                let inv = prod(&[d.n, d.c_in, bh, bw])?;
+                let spec = base().bool("S2", true).bool("VEC2_OUT", d.w.is_multiple_of(2));
+                (spec, (mk_p(inv)?.uz(bh)?.uz(bw)?, ctx.grid_1d(inv as u64, 256)?))
+            } else {
+                (base(), (mk_p(total)?, ctx.grid_1d(total as u64, 256)?))
+            }
         };
-        let k = ctx.kernel(&DEPTHWISE_GRAD, spec)?;
+        let k = ctx.kernel(&DEPTHWISE_GRAD, spec.u32("MODE", 0).f16(dt == DType::F16))?;
         return ctx.dispatch(&k, &[grad, weight, gx], &p, grid);
     }
     let coop = coop_grad(ctx, d);
@@ -580,14 +550,20 @@ mod tests {
     #[test]
     fn subpixel_respects_grid_and_binding_limits() {
         let normal = s2_desc(128, 80, 80, 128);
-        assert!(subpixel_fits(&normal, true, coop::stride2_dx_tile(4 * 128, 1600), 65_535, 128 << 20));
+        assert!(subpixel_fits(&normal, true, coop::stride2_dx_tile(4 * 128, 1600, 1), 65_535, 128 << 20));
         let huge_cin = s2_desc(1_100_000, 3, 3, 1);
-        assert!(!subpixel_fits(&huge_cin, true, coop::stride2_dx_tile(4 * 1_100_000, 4), 65_535, u64::MAX));
+        assert!(!subpixel_fits(
+            &huge_cin,
+            true,
+            coop::stride2_dx_tile(4 * 1_100_000, 4, 1),
+            65_535,
+            u64::MAX
+        ));
         let huge_hw = s2_desc(16, 8192, 4096, 16);
-        assert!(!subpixel_fits(&huge_hw, true, coop::stride2_dx_tile(64, 4096 * 2048), 65_535, u64::MAX));
+        assert!(!subpixel_fits(&huge_hw, true, coop::stride2_dx_tile(64, 4096 * 2048, 1), 65_535, u64::MAX));
         let big_w = s2_desc(2048, 8, 8, 2048);
-        assert!(!subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16), 65_535, 64 << 20));
-        assert!(subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16), 65_535, 128 << 20));
+        assert!(!subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16, 1), 65_535, 64 << 20));
+        assert!(subpixel_fits(&big_w, true, coop::stride2_dx_tile(4 * 2048, 16, 1), 65_535, 128 << 20));
         assert!(!subpixel_fits(&normal, false, (64, 64), 65_535, 128 << 20));
     }
 }

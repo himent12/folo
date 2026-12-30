@@ -1,14 +1,21 @@
 //! Strided views over storage, and the row iterator CPU kernels use to walk them.
 
-use crate::shape::DimVec;
+use crate::shape::{DimVec, copy_dims, dims_from_fn};
 use crate::{Error, Result, Shape};
 
 /// Maps logical indices to storage indices: `storage[offset + sum(i_k * strides[k])]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Layout {
     shape: Shape,
     strides: DimVec,
     offset: usize,
+}
+
+impl Clone for Layout {
+    #[inline]
+    fn clone(&self) -> Self {
+        Layout { shape: self.shape.clone(), strides: copy_dims(&self.strides), offset: self.offset }
+    }
 }
 
 macro_rules! layout_getters {
@@ -107,8 +114,8 @@ impl Layout {
 
     pub(crate) fn permute(&self, perm: &[usize]) -> Layout {
         Layout {
-            shape: perm.iter().map(|&p| self.shape[p]).collect::<DimVec>().into(),
-            strides: perm.iter().map(|&p| self.strides[p]).collect(),
+            shape: dims_from_fn(perm.len(), |i| self.shape[perm[i]]).into(),
+            strides: dims_from_fn(perm.len(), |i| self.strides[perm[i]]),
             offset: self.offset,
         }
     }
@@ -128,10 +135,10 @@ impl Layout {
             return Err(Error::ShapeMismatch { op, lhs: self.shape.clone(), rhs: target.clone() });
         }
         let off = target.rank() - self.rank();
-        let mut strides = DimVec::from_elem(0, target.rank());
-        for i in 0..self.rank() {
-            strides[off + i] = if self.shape[i] == 1 { 0 } else { self.strides[i] };
-        }
+        let strides = dims_from_fn(target.rank(), |i| match i.checked_sub(off) {
+            Some(i) if self.shape[i] != 1 => self.strides[i],
+            _ => 0,
+        });
         Ok(Layout { shape: target.clone(), strides, offset: self.offset })
     }
 
@@ -328,6 +335,11 @@ mod tests {
         assert!(!Layout::new(Shape::new(&[half, half]), smallvec::smallvec![1, half], 0).fits(1));
         let b = Layout::contiguous([3, 1]).broadcast_to(&Shape::new(&[2, 3, 5]), "b").unwrap();
         assert!(b.strides() == [0, 1, 0] && b.has_broadcast() && !b.is_non_overlapping());
+        let deep = Layout::contiguous([2, 1, 3, 1, 4]).slice(2, 1, 2, 1).permute(&[4, 0, 1, 2, 3]);
+        assert_eq!((deep.clone(), deep.dims()), (deep.clone(), &[4, 2, 1, 2, 1][..]));
+        assert_eq!((deep.strides(), deep.offset()), (&[1, 12, 12, 4, 4][..], 4));
+        let wide = deep.broadcast_to(&Shape::new(&[3, 4, 2, 5, 2, 1]), "b").unwrap();
+        assert_eq!((wide.strides(), wide.offset()), (&[0, 1, 12, 0, 4, 0][..], 4));
         assert!(
             l.permute(&[2, 0, 1]).is_non_overlapping()
                 && n.is_non_overlapping()

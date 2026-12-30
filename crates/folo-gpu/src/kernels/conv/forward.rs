@@ -1,13 +1,13 @@
 //! The forward conv ([`conv2d`]): direct depthwise, tensor cores for f16, GEMM for 1×1 convs, and implicit GEMM
 //! (`CONV_MODE` 1) with optional split-K ([`super::split`]).
 
-use super::depthwise::{DEPTHWISE, DW_TILE_H, DW_TILE_W, DW_TILED_MAX_K, DW_TILED_MIN_K, DW_VX};
-use super::{Conv2dDesc, split};
+use super::depthwise::{DEPTHWISE, DW_VX};
+use super::{Conv2dDesc, dw_rows, split};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::gemm::{self, TileConfig, check_dtype};
 use crate::kernels::gemm_cat::{CAT_STORAGE_BUFFERS, CatPart, MAX_CAT_PARTS, conv_part_table, gemm_cat};
-use crate::kernels::{check_buf, coop, prod};
+use crate::kernels::{check_buf, coop, prod, push_uz};
 use crate::pipeline::Params;
 use crate::{DType, UnaryOp};
 
@@ -164,32 +164,22 @@ fn conv2d_at(
             return Err(GpuError::Unsupported("conv2d_add: depthwise conv"));
         }
         shape_error_if!(!dense, "conv2d: a depthwise conv reads only dense inputs");
-        let (kh, kw) = d.win.kernel;
-        let k_ok = |k| (DW_TILED_MIN_K as usize..=DW_TILED_MAX_K as usize).contains(&k);
-        let tiled =
-            d.win.stride == (1, 1) && d.win.dilation == (1, 1) && k_ok(kh) && k_ok(kw) && oh >= 4 && ow >= 4;
-        let spec = d
-            .win
-            .spec()
-            .u32("MULT", (d.c_out / d.c_in) as u32)
-            .bool("HAS_BIAS", bias.is_some())
-            .u32("ACT", d.act.code())
-            .bool("TILED", tiled)
-            .bool("VEC4_OUT", ow.is_multiple_of(4))
-            .f16(d.dtype == DType::F16);
-        let k = ctx.kernel(&DEPTHWISE, spec)?;
-        let mk_p = |total| -> Result<Params> {
-            Ok(Params::new().uz(total)?.uz(d.h)?.uz(d.w)?.uz(oh)?.uz(ow)?.uz(d.c_out)?.f(d.act.alpha()))
-        };
-        let (p, grid) = if tiled {
-            let (tx, ty) = (ow.div_ceil(DW_TILE_W as usize), oh.div_ceil(DW_TILE_H as usize));
-            let total = prod(&[d.n, d.c_out, ty, tx])?;
-            (mk_p(total)?.uz(tx)?.uz(ty)?, ctx.grid_1d(total as u64 * 64, 64)?)
+        let (spec, (p, grid)) = if dw_rows::eligible(&d.win) && d.h * d.w > 0 {
+            (
+                dw_rows::conv_spec(d, d.w, ow),
+                dw_rows::conv_params(ctx, d, d.c_out, (d.h, d.w), (oh, ow), d.act.alpha())?,
+            )
         } else {
             let qw = ow.div_ceil(DW_VX as usize);
             let total = prod(&[d.n, d.c_out, oh, qw])?;
-            (mk_p(total)?.uz(qw)?, ctx.grid_1d(total as u64, 256)?)
+            let p = push_uz(Params::new(), &[total, d.h, d.w, oh, ow, d.c_out])?.f(d.act.alpha()).uz(qw)?;
+            let spec =
+                d.win.spec().u32("MULT", (d.c_out / d.c_in) as u32).bool("VEC4_OUT", ow.is_multiple_of(4));
+            let spec = if d.h * d.w == 0 { spec.bool("EMPTY", true) } else { spec };
+            (spec, (p, ctx.grid_1d(total as u64, 256)?))
         };
+        let spec = spec.bool("HAS_BIAS", bias.is_some()).u32("ACT", d.act.code()).f16(d.dtype == DType::F16);
+        let k = ctx.kernel(&DEPTHWISE, spec)?;
         ctx.dispatch(&k, &[x, weight, bias.unwrap_or(ctx.dummy()), y], &p, grid)?;
         return Ok((oh, ow));
     }

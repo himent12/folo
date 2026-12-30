@@ -153,6 +153,24 @@ struct Sources {
 }
 
 impl Sources {
+    /// Bit `s` is set when sender `s` can affect box `b` of class `class`: the same class at any distance,
+    /// another class only where the boxes intersect. A few dozen branch-free comparisons replace a
+    /// mispredicted branch or two per sender, as most pairs are disjoint boxes of different classes.
+    #[inline]
+    fn relevant(&self, b: &Xyxy, class: u32) -> u32 {
+        const { assert!(SENDERS <= 32) };
+        let mut hit = [0u32; SENDERS];
+        for (s, hit) in hit.iter_mut().enumerate() {
+            let apart = u32::from(b.x2 <= self.x1[s])
+                | u32::from(self.x2[s] <= b.x1)
+                | u32::from(b.y2 <= self.y1[s])
+                | u32::from(self.y2[s] <= b.y1);
+            *hit = (u32::from(self.class[s] == class) | (apart ^ 1)) << s;
+        }
+        let mask = hit.iter().fold(0, |m, h| m | h);
+        mask & ((1u64 << self.count) - 1) as u32
+    }
+
     fn select(boxes: &[Xyxy], scores: &[f32], kept: &[usize], classes: &[u32]) -> Self {
         let mut slots = [(0usize, 0.0f32); SENDERS];
         let mut count = 0usize;
@@ -335,7 +353,10 @@ fn neighbors_soa(
     let wh = w * h;
     let mut same = SameClass::default();
     let mut other = OtherClasses::default();
-    for s in 0..senders.count {
+    let mut relevant = senders.relevant(b, cls_i);
+    while relevant != 0 {
+        let s = relevant.trailing_zeros() as usize;
+        relevant &= relevant - 1;
         if senders.slot[s] == i {
             continue;
         }

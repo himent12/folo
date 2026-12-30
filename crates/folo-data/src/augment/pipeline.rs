@@ -12,8 +12,8 @@ use super::photometric::{
     apply_erasing_image, apply_erasing_planar, box_blur_3x3, filter_erased_boxes, plan_erasing, to_grayscale,
 };
 use super::source::{
-    Fetched, FetchedSample, LetterboxTile, PrimaryMeta, ProducedMeta, fetch_mosaic_raw, intersect_dst,
-    letterbox_vfm_tile, map_letterbox_boxes, mosaic_vfm_tiles, warp_vfm_opt,
+    Fetched, FetchedSample, LetterboxTile, PrimaryMeta, ProducedMeta, TilePart, fetch_mosaic_raw,
+    intersect_dst, letterbox_vfm_tile, map_letterbox_boxes, mosaic_vfm_tiles, visible_tile, warp_vfm_opt,
 };
 use crate::bbox::BBox;
 use crate::buffers::{self, scratch_u8};
@@ -418,35 +418,17 @@ impl TrainTransform {
             let [pw, ph] = plan.plane_size;
             let m = random_affine_matrix(pw, ph, out[0], out[1], cfg, rng);
             let vp = warp_viewport(&m, pw, ph, out[0], out[1]);
-            let mut cropped: [Option<Image>; 4] = [None, None, None, None];
-            type TileRef = (usize, [i64; 4], [i64; 2], bool);
-            let mut tile_meta: [Option<TileRef>; 4] = [None; 4];
-            for (ti, spec) in plan.tiles[..plan.tile_count].iter().flatten().enumerate() {
-                let Some(cd) = intersect_dst(spec.dst, vp) else { continue };
-                let idx = spec.part_idx as usize;
-                let img = parts[idx].image();
-                if [img.width, img.height] == spec.fitted_size {
-                    tile_meta[ti] = Some((idx, spec.dst, spec.src, false));
-                } else {
-                    let sx0 = (spec.src[0] + (cd[0] - spec.dst[0])) as u32;
-                    let sy0 = (spec.src[1] + (cd[1] - spec.dst[1])) as u32;
-                    cropped[ti] = Some(crate::resize::resize_region(
-                        img,
-                        spec.fitted_size[0],
-                        spec.fitted_size[1],
-                        sx0,
-                        sy0,
-                        (cd[2] - cd[0]) as u32,
-                        (cd[3] - cd[1]) as u32,
-                    ));
-                    tile_meta[ti] = Some((ti, cd, [0, 0], true));
-                }
+            let mut made: [Option<TilePart>; 4] = [const { None }; 4];
+            for (made, spec) in made.iter_mut().zip(plan.tiles[..plan.tile_count].iter().flatten()) {
+                let Some(visible) = intersect_dst(spec.dst, vp) else { continue };
+                let part = &parts[spec.part_idx as usize];
+                *made = Some(visible_tile(part, spec.fitted_size, spec.dst, spec.src, visible)?);
             }
             let mut tiles = PlaneTiles::new();
-            for (idx, dst, src, is_cropped) in tile_meta.into_iter().flatten() {
-                let img =
-                    if is_cropped { cropped[idx].as_ref().expect("cropped") } else { parts[idx].image() };
-                tiles.push(Tile { img, dst, src });
+            for (made, spec) in made.iter().zip(plan.tiles.iter().flatten()) {
+                let Some((pixels, dst, src)) = made else { continue };
+                let img = pixels.as_ref().unwrap_or(parts[spec.part_idx as usize].image());
+                tiles.push(Tile { img, dst: *dst, src: *src });
             }
             let plane = Plane { width: pw, height: ph, fill: [PAD_VALUE; 3], tiles };
             let (v_tiles, vn) = if need_vfm_tiles {
@@ -463,7 +445,7 @@ impl TrainTransform {
                 Some(&plan.orig_areas),
                 rng,
             );
-            cropped.into_iter().flatten().for_each(|img| buffers::recycle(img.data));
+            made.into_iter().flatten().filter_map(|t| t.0).for_each(|img| buffers::recycle(img.data));
             parts.into_iter().for_each(FetchedSample::recycle);
             Ok(PrimaryPlaneResult { meta, boxes: plan.boxes, weights: plan.weights, value: res? })
         } else {
@@ -473,7 +455,7 @@ impl TrainTransform {
             let v_tile = [tile.vfm_tile()];
             let m = random_affine_matrix(out[0], out[1], out[0], out[1], cfg, rng);
             let vp = warp_viewport(&m, out[0], out[1], out[0], out[1]);
-            let plane = tile.plane_for_viewport(out, vp);
+            let plane = tile.plane_for_viewport(out, vp)?;
             let res = run(&plane, &m, &v_tile, &mut boxes, &mut weights, None, rng);
             tile.recycle();
             Ok(PrimaryPlaneResult { meta, boxes, weights, value: res? })
@@ -719,7 +701,7 @@ fn apply_copy_paste_step<F: Fn(usize) -> Result<FetchedSample>>(
         donor.recycle();
         return Ok(());
     }
-    let donor = donor.into_fit_rect(size);
+    let donor = donor.into_fit_rect(size)?;
     let (donor_idx, donor_sz) = (donor.index(), [donor.image().width, donor.image().height]);
     let mut paste_ops: Option<Vec<PasteOp>> = vfm.is_some().then(Vec::new);
     copy_paste_recording(

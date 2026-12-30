@@ -70,7 +70,7 @@ fn export(
             continue;
         }
         let xy = d.bbox.to_array();
-        for side in 0..4 {
+        for (side, row) in features(&canvas, d, i).into_iter().enumerate() {
             let a = side % 2;
             let sign = if side < 2 { -1. } else { 1. };
             let delta = sign * (target.to_array()[side] * meta.ratio[a] + meta.pad[a] - xy[side]);
@@ -84,7 +84,7 @@ fn export(
                 delta / normal(xy[a + 2] - xy[a]),
                 hits.count_ones() as f32 / 10.,
             ];
-            for v in header.into_iter().chain(features(&canvas, d, side, i)) {
+            for v in header.into_iter().chain(row) {
                 f.write_all(&v.to_le_bytes())?;
             }
         }

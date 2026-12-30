@@ -320,11 +320,6 @@ pub(super) fn finish_conv2d(
     })
 }
 
-#[inline]
-pub(crate) fn bool_unsupported(r: Result<()>) -> Result<bool> {
-    Ok(opt_unsupported(r)?.is_some())
-}
-
 pub(crate) fn check_shape_eq(op: &'static str, lhs: &Shape, rhs: &Shape) -> Result<()> {
     if lhs != rhs { Err(Error::ShapeMismatch { op, lhs: lhs.clone(), rhs: rhs.clone() }) } else { Ok(()) }
 }
@@ -372,11 +367,11 @@ pub(crate) fn all_unique_cells<'a>(ts: impl IntoIterator<Item = &'a Tensor>) -> 
     true
 }
 
-/// Lock `targets` unversioned, run `f`, mark all targets modified unless `NotSupported`, and return `bool`.
-pub(crate) fn with_write_unversioned(
+/// Lock `targets` unversioned, run `f`, mark all targets modified unless `NotSupported`, and return `Option<T>`.
+pub(crate) fn with_write_unversioned_opt<T>(
     targets: &[&Tensor],
-    f: impl FnOnce(&mut [&mut Storage]) -> Result<()>,
-) -> Result<bool> {
+    f: impl FnOnce(&mut [&mut Storage]) -> Result<T>,
+) -> Result<Option<T>> {
     let mut guards: SmallVec<[_; 4]> = targets.iter().map(|t| t.cell().write_unversioned()).collect();
     let r = {
         let mut muts: SmallVec<[&mut Storage; 4]> = guards.iter_mut().map(|g| &mut **g).collect();
@@ -388,7 +383,15 @@ pub(crate) fn with_write_unversioned(
         }
     }
     drop(guards);
-    bool_unsupported(r)
+    opt_unsupported(r)
+}
+
+/// Lock `targets` unversioned, run `f`, mark all targets modified unless `NotSupported`, and return `bool`.
+pub(crate) fn with_write_unversioned(
+    targets: &[&Tensor],
+    f: impl FnOnce(&mut [&mut Storage]) -> Result<()>,
+) -> Result<bool> {
+    with_write_unversioned_opt(targets, f).map(|o| o.is_some())
 }
 
 macro_rules! check_fns {

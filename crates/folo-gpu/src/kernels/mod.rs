@@ -33,7 +33,7 @@
 //!   `vit/`: fused differentiable ViT QKV head split/pack and divisible window partition/unpartition;
 //!   `bias_act.rs`: fused differentiable `bias + GELU/SiLU + output cast` forward & split-K backward;
 //!   `rng.rs`: deterministic Philox-4x32-10 PRNG;
-//!   `optim.rs`: fused optimizer updates, clipping and unscaling; `muon.rs`: MuSGD's Muon step.
+//!   `optim/`: fused uniform & heterogeneous-LLRD multi-tensor optimizer updates (`step.rs`), high-packing EMA (`ema_update_many`), single-pass fused unscale+norm and scaled-norm clipping (`norm.rs`), and shared dispatch/bounds helpers (`mod.rs`); `muon.rs`: MuSGD's Muon step.
 //! - `vision.rs`: letterboxing, detection-head candidates, WebGPU-portable single-dispatch inference
 //!   kernels (`vision/adagn.rs`: fused `GroupNorm + AdaGN/FiLM + GELU/SiLU`; `vision/rope_norm.rs`: fused
 //!   `QK-RMSNorm + 2-D spatial RoPE`; `vision/fdr_mhc.rs`: FOLO v2 FDR/mHC fusions; `vision/fdr_train.rs`:

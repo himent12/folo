@@ -232,12 +232,19 @@ pub(crate) fn step_many<'a>(
     groups: &'a [ParamGroup],
     grads: &'a dyn GradSource,
     step: impl Fn(usize) -> OptimStep,
-    state: impl Fn(usize, usize) -> Vec<&'a Tensor>,
+    push_state: impl Fn(usize, usize, &mut Vec<&'a Tensor>),
 ) -> Result<Option<StepDone>> {
-    step_many_per_param(what, groups, grads, |gi, _| step(gi), state)
+    step_many_resolved(
+        what,
+        groups,
+        |gi, pi| grads.grad(&groups[gi].params[pi].1),
+        true,
+        |gi, _| step(gi),
+        push_state,
+    )
 }
 
-/// Per-parameter completion flags returned by [`step_many`] and [`step_many_per_param`].
+/// Per-parameter completion flags returned by [`step_many`] and [`step_many_resolved`].
 pub(crate) struct StepDone {
     params: Vec<Vec<bool>>,
 }
@@ -254,20 +261,59 @@ impl StepDone {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeteroBucketKey {
+    AdamW { dev: Device, b1: u32, ob1: u32, b2: u32, ob2: u32, eps: u32 },
+    Sgd { dev: Device, arity: usize, mu: u32, nesterov: bool },
+    SgdDecoupled { dev: Device, arity: usize, mu: u32, nesterov: bool, cautious: bool },
+    Exact(Device, usize),
+}
+
+fn hetero_bucket_key(dev: Device, arity: usize, op: &OptimStep) -> HeteroBucketKey {
+    match *op {
+        OptimStep::AdamW { beta1, one_minus_beta1, beta2, one_minus_beta2, eps, .. } if arity == 2 => {
+            HeteroBucketKey::AdamW {
+                dev,
+                b1: beta1.to_bits(),
+                ob1: one_minus_beta1.to_bits(),
+                b2: beta2.to_bits(),
+                ob2: one_minus_beta2.to_bits(),
+                eps: eps.to_bits(),
+            }
+        }
+        OptimStep::Sgd { momentum, nesterov, .. } if arity <= 1 => {
+            HeteroBucketKey::Sgd { dev, arity, mu: momentum.to_bits(), nesterov: arity > 0 && nesterov }
+        }
+        OptimStep::SgdDecoupled { momentum, nesterov, cautious, .. } if arity <= 1 => {
+            HeteroBucketKey::SgdDecoupled {
+                dev,
+                arity,
+                mu: momentum.to_bits(),
+                nesterov: arity > 0 && nesterov,
+                cautious,
+            }
+        }
+        _ => HeteroBucketKey::Exact(dev, arity),
+    }
+}
+
 /// Multi-tensor device path when parameters within the same group can have different [`OptimStep`] coefficients
-/// (for example [`super::AdamW`] after `freeze_backbone_epochs` unfreezes the backbone).
+/// (for example [`super::AdamW`] after `freeze_backbone_epochs` unfreezes the backbone, or multi-depth LLRD
+/// parameter groups).
 ///
 /// When all active non-CPU parameters have pairwise-disjoint mutated storages, no gradient aliases any mutated
-/// storage, and every gradient is contiguous, active items are coalesced across groups by bitwise-identical
-/// `(OptimStep, Device, state arity)` into batched [`Tensor::optimizer_step_many_`] calls. Otherwise, strict
-/// canonical group order is preserved by dispatching only uniform non-CPU prefix groups via `optimizer_step_many_`
-/// and leaving the rest for the per-parameter fallback.
-pub(crate) fn step_many_per_param<'a>(
+/// storage, and every gradient is contiguous, compatible active items across ALL LLRD groups (varying `lr`,
+/// `decay`/`wd`, `step_size`, and `bc2_sqrt`) are coalesced into shared [`Tensor::optimizer_step_many_hetero_`]
+/// calls (or [`Tensor::optimizer_step_many_`] when a bucket is uniform). Otherwise, strict canonical group order
+/// is preserved by dispatching only uniform non-CPU prefix groups via `optimizer_step_many_` and leaving the rest
+/// for the per-parameter fallback.
+pub(crate) fn step_many_resolved<'a>(
     what: &str,
     groups: &'a [ParamGroup],
-    grads: &'a dyn GradSource,
+    grad_at: impl Fn(usize, usize) -> Option<&'a Tensor>,
+    validate_shapes: bool,
     step: impl Fn(usize, usize) -> OptimStep,
-    state: impl Fn(usize, usize) -> Vec<&'a Tensor>,
+    push_state: impl Fn(usize, usize, &mut Vec<&'a Tensor>),
 ) -> Result<Option<StepDone>> {
     if groups.iter().all(|grp| grp.params.iter().all(|(_, p)| p.device().is_cpu())) {
         return Ok(None);
@@ -281,25 +327,33 @@ pub(crate) fn step_many_per_param<'a>(
         op: OptimStep,
         p: &'a Tensor,
         g: GradRef<'a>,
-        st: Vec<&'a Tensor>,
+        st_start: usize,
+        st_len: usize,
     }
 
+    let total_params: usize = groups.iter().map(|g| g.params.len()).sum();
+    let mut state_arena: Vec<&'a Tensor> = Vec::with_capacity(total_params * 2);
     let mut done_params: Vec<Vec<bool>> = groups.iter().map(|g| vec![false; g.params.len()]).collect();
-    let mut group_items: Vec<Vec<Item<'a>>> = Vec::new();
+    let mut group_items: Vec<Vec<Item<'a>>> = Vec::with_capacity(groups.len());
     let mut has_mixed_dev_group = false;
 
     for (gi, grp) in groups.iter().enumerate() {
         if grp.params.iter().all(|(_, p)| p.device().is_cpu()) {
             continue;
         }
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(grp.params.len());
         for (pi, (name, p)) in grp.params.iter().enumerate() {
-            let Some(g) = grads.grad(p) else {
+            let Some(g) = grad_at(gi, pi) else {
                 done_params[gi][pi] = true;
                 continue;
             };
-            check_grad_shape(what, name, g, p)?;
+            if validate_shapes {
+                check_grad_shape(what, name, g, p)?;
+            }
             has_mixed_dev_group |= p.device().is_cpu();
+            let st_start = state_arena.len();
+            push_state(gi, pi, &mut state_arena);
+            let st_len = state_arena.len() - st_start;
             items.push(Item {
                 gi,
                 pi,
@@ -307,7 +361,8 @@ pub(crate) fn step_many_per_param<'a>(
                 op: step(gi, pi),
                 p,
                 g: GradRef::as_f32(g)?,
-                st: state(gi, pi),
+                st_start,
+                st_len,
             });
         }
         if !items.is_empty() {
@@ -319,12 +374,13 @@ pub(crate) fn step_many_per_param<'a>(
         return Ok(Some(StepDone { params: done_params }));
     }
 
+    let st_of = |it: &Item<'a>| -> &[&'a Tensor] { &state_arena[it.st_start..it.st_start + it.st_len] };
     let all_items = || group_items.iter().flatten();
     let globally_disjoint = !has_mixed_dev_group
         && all_items().all(|it| !it.dev.is_cpu() && it.g.as_tensor().is_contiguous())
         && {
             let (unique, clean) = check_aliasing(
-                all_items().flat_map(|it| std::iter::once(it.p).chain(it.st.iter().copied())),
+                all_items().flat_map(|it| std::iter::once(it.p).chain(st_of(it).iter().copied())),
                 all_items().map(|it| it.g.as_tensor()),
             );
             unique && clean
@@ -333,8 +389,20 @@ pub(crate) fn step_many_per_param<'a>(
     let dispatch_items = |items: &[&Item<'a>], op: &OptimStep, done: &mut [Vec<bool>]| -> Result<bool> {
         let ps: Vec<&Tensor> = items.iter().map(|it| it.p).collect();
         let gr: Vec<&Tensor> = items.iter().map(|it| it.g.as_tensor()).collect();
-        let ss: Vec<Vec<&Tensor>> = items.iter().map(|it| it.st.clone()).collect();
+        let ss: Vec<Vec<&Tensor>> = items.iter().map(|it| st_of(it).to_vec()).collect();
         let ok = Tensor::optimizer_step_many_(&ps, &gr, &ss, op)?;
+        if ok {
+            items.iter().for_each(|it| done[it.gi][it.pi] = true);
+        }
+        Ok(ok)
+    };
+
+    let dispatch_hetero = |items: &[&Item<'a>], done: &mut [Vec<bool>]| -> Result<bool> {
+        let ps: Vec<&Tensor> = items.iter().map(|it| it.p).collect();
+        let gr: Vec<&Tensor> = items.iter().map(|it| it.g.as_tensor()).collect();
+        let ss: Vec<&[&Tensor]> = items.iter().map(|it| st_of(it)).collect();
+        let ops: Vec<OptimStep> = items.iter().map(|it| it.op).collect();
+        let ok = Tensor::optimizer_step_many_hetero_(&ps, &gr, &ss, &ops)?;
         if ok {
             items.iter().for_each(|it| done[it.gi][it.pi] = true);
         }
@@ -346,9 +414,7 @@ pub(crate) fn step_many_per_param<'a>(
             let first = &items[0];
             let uniform = !first.dev.is_cpu()
                 && items.iter().all(|it| {
-                    it.dev == first.dev
-                        && it.st.len() == first.st.len()
-                        && optim_step_bits_eq(&it.op, &first.op)
+                    it.dev == first.dev && it.st_len == first.st_len && optim_step_bits_eq(&it.op, &first.op)
                 });
             if !uniform {
                 break;
@@ -361,19 +427,37 @@ pub(crate) fn step_many_per_param<'a>(
         return Ok(Some(StepDone { params: done_params }));
     }
 
-    let mut buckets: Vec<(Device, usize, OptimStep, Vec<&Item<'a>>)> = Vec::new();
+    let mut buckets: Vec<(HeteroBucketKey, OptimStep, Vec<&Item<'a>>)> = Vec::new();
     for it in all_items() {
-        let arity = it.st.len();
-        if let Some(b) =
-            buckets.iter_mut().find(|b| b.0 == it.dev && b.1 == arity && optim_step_bits_eq(&b.2, &it.op))
-        {
-            b.3.push(it);
+        let key = hetero_bucket_key(it.dev, it.st_len, &it.op);
+        let found = buckets.iter_mut().find(|b| {
+            b.0 == key && (!matches!(key, HeteroBucketKey::Exact(_, _)) || optim_step_bits_eq(&b.1, &it.op))
+        });
+        if let Some(b) = found {
+            b.2.push(it);
         } else {
-            buckets.push((it.dev, arity, it.op, vec![it]));
+            buckets.push((key, it.op, vec![it]));
         }
     }
-    for (_, _, op, items) in &buckets {
-        dispatch_items(items, op, &mut done_params)?;
+    for (key, first_op, items) in &buckets {
+        let uniform = matches!(key, HeteroBucketKey::Exact(_, _))
+            || items.iter().all(|it| optim_step_bits_eq(&it.op, first_op));
+        if uniform {
+            dispatch_items(items, first_op, &mut done_params)?;
+        } else if !dispatch_hetero(items, &mut done_params)? {
+            // Backend does not implement heterogeneous packing: fall back to exact-match sub-buckets.
+            let mut sub: Vec<(OptimStep, Vec<&Item<'a>>)> = Vec::new();
+            for &it in items {
+                if let Some(b) = sub.iter_mut().find(|b| optim_step_bits_eq(&b.0, &it.op)) {
+                    b.1.push(it);
+                } else {
+                    sub.push((it.op, vec![it]));
+                }
+            }
+            for (op, sub_items) in &sub {
+                dispatch_items(sub_items, op, &mut done_params)?;
+            }
+        }
     }
     Ok(Some(StepDone { params: done_params }))
 }
@@ -387,13 +471,22 @@ pub(crate) fn collect_f16_shadow_indices(
     grads: &dyn GradSource,
 ) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    let mut cached_dev: Option<(Device, bool)> = None;
     for (gi, grp) in groups.iter().enumerate() {
         for (pi, (_, p)) in grp.params.iter().enumerate() {
-            if !p.device().is_cpu()
-                && p.has_f16_cache()
-                && grads.grad(p).is_some()
-                && folo_core::backend::computes_f16(p.device())
-            {
+            let dev = p.device();
+            if dev.is_cpu() || !p.has_f16_cache() || grads.grad(p).is_none() {
+                continue;
+            }
+            let f16 = match cached_dev {
+                Some((d, ok)) if d == dev => ok,
+                _ => {
+                    let ok = folo_core::backend::computes_f16(dev);
+                    cached_dev = Some((dev, ok));
+                    ok
+                }
+            };
+            if f16 {
                 out.push((gi, pi));
             }
         }

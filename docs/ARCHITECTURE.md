@@ -268,7 +268,7 @@ Paths are under `crates/` unless they start with `apps/` or `site/`. Each row fo
 | add a Desktop screen | `app_routes!` and `Route::parse` in `apps/desktop/src/app/navigation.rs`, the exhaustive `breadcrumbs` match in `app/chrome.rs`, a module in `apps/desktop/src/screens/` | a `--scenario` state in `apps/desktop/src/scenario.rs` and its screenshot (`apps/desktop/tools/shoot.ps1`) | [apps/desktop/README.md](../apps/desktop/README.md), `design/UNIFIED.md` |
 | add a theme | an entry in `themes` of `design/tokens.json` (id, name, mode, description, the colours it overrides); `node design/contrast.mjs` until every check passes; `npm run tokens` in `apps/studio/` (Studio's `tokens.css` / `tokens.ts`, and the data line of `apps/studio/index.html`'s first-paint script); Desktop picks it up through `apps/desktop/build.rs` at the next build | `design/contrast.mjs` checks it; the built-in id lists in `design/contrast.test.mjs`, `apps/studio/src/lib/libDom.test.ts`, `apps/studio/src/routes/settings/settings.test.tsx`, `apps/studio/src/routes/settings/unit.test.ts` and `apps/desktop/src/theme/mod.rs`; `npm run check` fails while the first-paint data is stale and `apps/studio/src/lib/design/design.test.ts` holds it to `tokens.ts`; the rest of Studio's (`apps/studio/src/lib/design/design.test.ts`, `apps/studio/scripts/scripts.test.mjs`) and Desktop's (`apps/desktop/src/theme/`, `app/theme_tests.rs`) theme tests run unchanged | `design/THEMES.md` (the table of built-in themes) |
 | add a docs page | `docs/<NAME>.md`, its entry in `NAV` (`site/scripts/config.ts`), the docs table of `docs/HOME.md`, `docs/README.md`, `llms.txt` | `npm run check` in `site/` (links, anchors, images) | [site/README.md](../site/README.md) |
-| change the C ABI (`folo-ffi`) | `folo-ffi/include/folo.h` and `folo-ffi/src/` (`lib.rs`, `types.rs`, `error.rs`, `options.rs`, `detector.rs`, `tracker.rs`, `device.rs`, `export.rs`) | `folo-ffi/tests/ffi/` (`soundness.rs`, `predict.rs`, `tracker_export.rs`, `real_models.rs`) | [FFI.md](FFI.md), [folo-ffi README](../crates/folo-ffi/README.md) |
+| change the C ABI (`folo-ffi`) | `folo-ffi/include/folo.h` and `folo-ffi/src/` (`lib.rs`, `types.rs`, `ingest.rs`, `error.rs`, `options.rs`, `detector.rs`, `tracker.rs`, `device.rs`, `export.rs`) | `folo-ffi/tests/ffi/` (`soundness.rs`, `predict.rs`, `tracker_export.rs`, `real_models.rs`) | [FFI.md](FFI.md), [folo-ffi README](../crates/folo-ffi/README.md) |
 | change the Python SDK (`python/folo`) | `python/folo/` (`__init__.py`, `_ffi.py`, `_images.py`, `detector.py`, `tracker.py`, `types.py`, `errors.py`) and `python/pyproject.toml` | `PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py"` (`python/tests/`) | [PYTHON.md](PYTHON.md), [python/README.md](../python/README.md) |
 
 ## The engine crates
@@ -292,7 +292,8 @@ is built in. Autograd is define-by-run with dense slot-indexed reverse traversal
 The wgpu backend ([GPU.md](GPU.md)).
 - One `GpuContext` per adapter (Vulkan / DX12 / Metal natively; WebGPU in the browser through wasm), with an
   `FxHash`-indexed size-class buffer pool to avoid allocation churn and command batching with compute-pass pipeline
-  deduplication, so a forward pass is a few submissions, not hundreds. Forward plans (`folo_gpu::ForwardPlans`) record
+  deduplication, so a forward pass is a few submissions, not hundreds. Natively, full batches are encoded and submitted
+  in stream order by two submission threads while the caller goes on. Forward plans (`folo_gpu::ForwardPlans`) record
   an inference call once (a forward, or the whole device side of candidate-first prediction) and replay it as a flat list
   of dispatches over buffers the plan owns, bit-identically, retired when a listed tensor changes; `Predictor` turns
   them on for its model.
@@ -339,7 +340,8 @@ The data pipeline ([DATA.md](DATA.md): formats, augmentation parameters, determi
 - Formats: YOLO txt (`images/` + `labels/`, `data.yaml`), COCO JSON, and Pascal VOC XML; auto-detected. Dataset statistics (class counts,
   box-size distribution, empty images, broken labels) for Studio and `folo dataset stats`; a line-level checker
   (`check`) for `folo dataset check` and YOLO / COCO conversion (`convert`).
-- Image IO through `image` / `zune-jpeg`, decoded straight to `u8` RGB, with bit-exact AVX2/FMA SIMD resize, warp,
+- Image IO through `image` / `zune-jpeg`, and for baseline JPEGs a bit-exact AVX2 decoder of only the visible pixels
+  (`src/jpeg/`), decoded straight to `u8` RGB, with bit-exact AVX2/FMA SIMD resize, warp,
   HSV and planar conversion kernels (`src/simd/`). Letterbox resize with exact box remapping, `.folo-unfinished`
   write markers, and an optional process-wide read guard (`guard.rs`, used by `folo mcp --confine`).
 - Augmentation (all box-aware, seeded): mosaic (4-image), random affine (scale / translate / shear / rotate), HSV

@@ -1598,13 +1598,17 @@ through 7-buffer `folo_gpu::qk_rmsnorm_rope2d` on 7–9 buffer WebGPU adapters.
   - `x1`-space + Charbonnier L1 + spatial-gradient flow loss drops by ~35% (`0.0415 -> 0.0270`),
   - 2-step rollout PSNR reaches `19.42 dB` vs copy-last `18.64 dB` (`copy_last_delta_psnr = +0.78 dB > 0`),
   - Counterfactual action sensitivity reaches `acs_accuracy = 0.75` (`>= 0.5`) with `acs_divergence = 0.0046 > 0`.
-- `crates/folo-world/tests/memory/` (`delayed_cue_memory_recall_beats_stateless_baseline`) trains
+- `crates/folo-world/tests/memory/` (`delayed_cue_memory_recall_beats_stateless_and_passes_pure_memory_control`) trains
   `folo-world-tiny` on a 10-frame delayed-cue task (`f0` = RED/BLUE cue, `f1..f6` = 6 identical neutral gray
   frames exceeding `context_len = 2`, `f7` = cue reveal) with truncated BPTT (`bptt_steps = 9`) on CPU:
   - Stateless (`memory_channels = 0`) hits the information-theoretic floor (`loss = 0.0457`, frame-7 MSE `0.1029`,
     PSNR `9.88 dB`, `R-B` channel gap `+1.0 / +1.5`),
   - Recurrent (`memory_channels = 16`) recalls the cue across all 6 neutral frames (`loss = 0.0046`, frame-7
     MSE `0.0080`, PSNR `20.96 dB` = **+11.08 dB**, `R-B` channel gap `+191.4 / -168.7`).
+  - Training stops at the first step whose model passes both the rollout and the pure-memory check, and the test fails
+    if none does within 250 epochs. A fixed length does not work: until the memory is used, the model predicts the
+    mean of both cues, and 1 ULP of noise in the gradients moves the way out by dozens of epochs (58 to 116 were
+    measured). `tests/deltanet_meanflow_unipc/` holds `DeltaMemoryCell` to the same gate.
 
 ## Further reading
 

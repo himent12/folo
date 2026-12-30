@@ -39,12 +39,14 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   WebGPU), row reductions (`reduce_rows`, `arg_reduce_rows`), softmax (`softmax`, `softmax_backward`), normalization
   (`layer_norm`, `norm_res_fwd`, `norm_res_train_fwd`, `norm_res_bwd_dx`, `group_norm`, `adagn_act`, BatchNorm), depthwise weight gradients (`conv2d_depthwise_grad`), partial
   weight-gradient slab reductions (`conv2d_wgrad_reduce`), detection loss and suppression reductions (`det_bce_fwd`,
-  `det_combine`, `det_aux_reduce`, `peak_suppress`), and gradient-norm partials (`norm_partials_many`) use 1-barrier
-  32-wide subgroup reductions (`gemm_thin` uses a barrier-free 32-wide `subgroupAdd` reduction along `K` with a
+  `det_combine`, `det_aux_reduce`, `peak_suppress`), and gradient-norm reductions (`norm_partials_many`,
+  `norm_scaled_{part,clip}`) use 1-barrier 32-wide subgroup reductions (`unscale_check_and_norm_many` uses 2-barrier
+  32-wide subgroup reductions — peak magnitude then scaled squared sum — emitting at most one `lid == 0` `atomicOr` per
+  non-finite workgroup; `gemm_thin` uses a barrier-free 32-wide `subgroupAdd` reduction along `K` with a
   256-byte shared-memory tree fallback; `topk` uses 2-barrier 32-wide subgroup reductions for tiny `k ≤ 2` selection
   passes and 1-barrier `subgroupInclusiveAdd` scans + `workgroupUniformLoad` broadcast in `topk_radix` / `topk_split`
-  / `topk_merge`; 2-barrier portable shared-memory trees + `workgroupUniformLoad` otherwise), and `unscale_check*`
-  coalesces overflow flags with `subgroupAny` and no workgroup barrier (direct per-element `atomicOr` otherwise). The
+  / `topk_merge`; 2-barrier portable shared-memory trees + `workgroupUniformLoad` otherwise), and `unscale_check` /
+  `unscale_check_many` coalesce overflow flags with `subgroupAny` and no workgroup barrier (direct per-element `atomicOr` otherwise). The
   device asks for the adapter's
   full limits: the largest storage buffers and bindings, and all the workgroup memory (48 KiB on NVIDIA Vulkan).
   Adapters with fewer than 4 storage buffers per stage, less than 16 KiB of workgroup memory or fewer than 256
@@ -230,7 +232,8 @@ The batch is submitted when:
 - for eager dispatches, the batch's dispatch limit is reached: 16 after the device was idle (a wait), doubling with every submission up
   to the flush interval of 64 (`ctx.set_flush_interval(n)`, 1 to 1024, or `FOLO_GPU_FLUSH_EVERY=n` for contexts
   created afterwards), so the GPU starts on the head of a pass while the host still encodes the rest (a
-  synchronised batch-1 forward otherwise spent a third of its latency encoding before the GPU had anything to do); forward-plan replays instead use a 512-dispatch default flush interval without mutating the eager head-start limit (unless `set_flush_interval` is explicitly set);
+  synchronised batch-1 forward otherwise spent a third of its latency encoding before the GPU had anything to do); forward-plan replays
+  grow their batches by the same rule;
 - an upload or readback needs ordering;
 - you call `ctx.flush()` (submit without waiting) or `ctx.sync()` (submit, wait, report errors).
 
@@ -242,6 +245,72 @@ the open compute batch in place.
 A forward pass is a handful of submissions. Each dispatch's parameters take a 256-byte slot in a
 64 KiB uniform arena, which is written once per submission. `ctx.work_stats()` counts dispatches, submissions and
 bind groups created (the backend benchmark prints them per pass).
+
+**Submission threads** (`context/submit.rs`, native only). wgpu records a compute pass as a list and encodes it in
+`CommandEncoder::finish()`, so recording a dispatch costs about 0.25 µs while validating, tracking and encoding it
+costs about 3 µs and submitting it another 1.3 µs (four storage buffers, 64 dispatches per submission). A batch that
+fills up while the caller still has work to encode is therefore handed to two threads per context (one on a
+machine with two logical processors, none with one), and the caller encodes the next batch. They start with the
+first full batch. Their rules:
+
+- `finish()` needs no order, so batches are finished side by side. Writing a batch's parameter blocks and submitting
+  it is strictly first in, first out, one batch at a time, and batches are queued under the batch lock, so the queue
+  sees the stream order it always saw.
+- Every other path to the queue first waits for the batches handed over before it: `flush()`, `sync()`, `write()`,
+  readbacks, `submit_uploads()`, `release_memory()`, `ctx.queue()` and dropping the last context, also from a
+  callback. A batch counts as submitted once the callbacks that its submission runs are through. `flush()`, `sync()`, `write()` and readbacks also
+  encode and submit the open, partly filled batch, on the calling thread. `ctx.queue()` and `submit_uploads()` leave
+  it open.
+- Code that keeps a clone of `ctx.queue()` must call `ctx.queue()` or `ctx.flush()` again after encoding more GPU work
+  and before it uses the clone's `write_buffer` or `submit`, or its own work can overtake a queued batch.
+- Two writes skip the wait, because they fill a buffer made just before that no queued batch can use: the anchor table
+  of `cached_anchors` and the parameter buffer of `freeze` (forward plans too).
+- A caller that waits finishes and submits queued batches itself, and at most 8 batches wait, so threads the system
+  does not schedule cost nothing but their head start.
+- A staging buffer dropped after its upload is mapped again only behind the batch that copies from it.
+- Callbacks of submitted work (`on_submitted_work_done`, `map_async`) can run on a submission thread. They may use
+  `ctx.queue()` and `destroy_device()`, but as in any callback of a submission not encode, flush or sync on the same
+  context. If encoding or submitting a queued batch panics (a callback included), later calls report `DeviceLost`.
+  Without the threads, such a panic reaches the caller.
+- Profiled contexts and the browser submit on the calling thread. `ctx.set_submit_threads(false)`, or
+  `FOLO_GPU_NO_SUBMIT_THREADS=1` for contexts created afterwards, does the same for A/B runs.
+
+Measured against `main` (1abfdd5ba) on an RTX 4080 SUPER and an i7-14700KF: separate processes, four alternated runs,
+medians in ms. Other jobs loaded the GPU and the CPU at times, so the last column gives the spread of the change of
+"GPU done" over the four runs. "Encoded" is when the caller has made its last call, "on the queue" when a `flush()`
+after it returns, "GPU done" when a `sync()` does. Replays and `predict` include the new submission rule of forward
+plans (see there).
+
+| Work | Dispatches | Encoded | On the queue | GPU done | Change, four runs |
+|---|---|---|---|---|---|
+| eager, 116 small ops | 116 | 0.598 → 0.264 | 0.641 → 0.522 | 0.700 → 0.596 (−13%) | −22 to +29% |
+| eager, 1024 small ops | 1024 | 5.05 → 2.15 | 5.13 → 2.41 | 5.19 → 2.48 (−52%) | −54 to −6% |
+| frozen replay | 117 | 0.009 → 0.021 | 0.266 → 0.226 | 0.418 → 0.309 (−26%) | −29 to −25% |
+| frozen replay | 1024 | 2.41 → 0.66 | 2.41 → 1.10 | 2.99 → 1.43 (−53%) | −53 to −46% |
+| folo-n `predict` b1, f32 | 138 | – | – | 1.83 → 1.57 (−15%) | −24 to +8% |
+| folo-n `predict` b1, f16 tensor cores | 138 | – | – | 1.78 → 1.50 (−17%) | −21 to +4% |
+| folo-n eager forward b1, f32 | 128 | 0.84 → 0.38 | 0.93 → 0.62 | 1.33 → 1.14 (−11%) | −36 to −10% |
+| folo-n eager forward b1, f16 tensor cores | 128 | 1.09 → 0.45 | 1.22 → 0.85 | 1.86 → 1.29 (−31%) | −54 to +21% |
+| folo-n eager forward b16, f32 | 119 | 1.37 → 0.53 | 1.47 → 0.88 | 7.85 → 7.84 (0%) | −10 to +2% |
+| folo-n eager forward b16, f16 tensor cores | 119 | 1.34 → 0.56 | 1.45 → 0.94 | 6.48 → 6.68 (+2%) | +2 to +16% |
+| folo-n training step b1 at 320, f32 | 721 | 9.9 → 4.4 | 10.3 → 4.9 | 10.4 → 5.5 (−46%) | −50 to −45% |
+| folo-n training step b1 at 320, AMP | 754 | 12.1 → 6.5 | 12.3 → 6.8 | 12.3 → 6.8 (−47%) | −53 to −28% |
+| folo-n training step b1 at 640, f32 | 761 | 10.4 → 5.2 | 11.0 → 5.9 | 11.7 → 7.3 (−38%) | −43 to −24% |
+| folo-n training step b1 at 640, AMP | 794 | 13.3 → 8.1 | 13.5 → 8.4 | 13.5 → 8.5 (−39%) | −42 to −29% |
+| folo-n training step b16 at 640, f32 | 824 | 20.2 → 15.9 | 20.9 → 16.5 | 43.0 → 42.8 (−1%) | −8 to 0% |
+| folo-n training step b16 at 640, AMP | 857 | 35.6 → 34.9 | 35.9 → 35.2 | 35.9 → 35.3 (−2%) | −2 to +23% |
+
+The folo-n rows come from scratch programs outside the repository. The other rows are `cargo bench -p folo-gpu --bench
+runtime`, built once per commit; on one commit it compares the threads on and off in one process.
+
+Work that keeps the GPU busy (batch 16) gets no faster: the threads only free the calling thread, and the eager b16
+tensor-core forward was 1–2% slower with them in each of five in-process pairs. `predict` b1 gains from the submission
+rule of forward plans, not from the threads: in four in-process pairs each, turning them on changed it by −2 to +5% in
+f32 and made it 2–3% slower on tensor cores. An AMP step reads the gradient norm back, so its caller waits for the GPU either way. The second
+thread is worth it for long passes: with one, 1024 eager ops were on the queue 44% earlier than without threads, with
+two 57%. Passing parameters as immediates or through a mapped ring instead of the uniform arena saved 6–9% of the
+caller's time and nothing on a busy GPU, so neither was kept. A pool hit costs about 0.1 µs per allocation and drop
+(also in the bench), so the pool is not a bottleneck.
 
 **Waiting.** A wait for the GPU (`sync()`, a readback) first polls the device without blocking, for up to 2 ms
 (`ctx.set_wait_spin(d)`, or `FOLO_GPU_WAIT_SPIN_US=n` for contexts created afterwards; 0 blocks at once), and
@@ -308,8 +377,13 @@ activations across pyramid stages by 40–60%. Each slot adopts a free compatibl
 from the pool when available or allocates a dedicated plan buffer, and whenever an aliased slot is larger than a
 lifetime's recorded buffer the plan binds that lifetime with an explicit `wgpu::BufferBinding` size matching the
 recorded buffer (`offset: 0, size: Some(iv.size)`) so shader bounds stay identical to un-aliased execution. Bind groups that bind neither input nor results are made once, the others per replay behind a small 8-way MRU cache per dynamic step (so rotating pooled input/output buffers avoid recreating bind groups, and `trim_pool()` clears the dynamic cache without dropping plans), and every parameter block has its own slot in one uniform buffer written once.
-A replay is encoded under one hold of the batch lock with a default 512-dispatch flush interval (skipping eager mode's 16-dispatch head-start split so typical inference plans submit once at flush/readback, while still honoring explicit `set_flush_interval` overrides and restoring eager mode's batch limit afterwards). Replays are
-bit-identical to the normal call.
+A replay is encoded under one hold of the batch lock and submitted in pieces that grow like eager batches (16 dispatches after a
+wait, then 32, then the flush interval of 64), so the GPU starts on the head of the plan while the rest is encoded. The eager
+batch limit is left as it was. Replays are bit-identical to the normal call. Before, replays had their own interval
+of 512, so a typical plan went out as one submission and the GPU waited for all of it to be encoded. The rule alone, old
+against new in one process with the submission threads off (folo-n at 640, 40 rounds, synchronised calls, medians, f32 /
+f16 on tensor cores): `predict` b1 2.54 → 1.89 / 2.07 → 1.64 ms (−26 / −21%), planned forward b1 1.80 → 1.37 / 1.58 → 1.24 ms
+(−24 / −22%), planned forward b16 8.39 → 7.68 / 7.23 → 6.89 ms (−9 / −5%).
 
 Plans are keyed by the owner, the caller's key, the input's dims, dtype and logical byte size (checking that each
 replayed input buffer satisfies the recorded minimum extent, so 1-bucket-up pooled buffers hit the same plan), and
@@ -440,8 +514,8 @@ unrolled loops grow with a constant: the split-K finish's `S` (at most 8, coveri
 `conv_up2x_split_finish`, and `gemm_split_finish[_res]` with `BIAS_KIND ∈ 0..=2` and `ACT`), `gemm_thin`'s `ROWS`
 (`1 | 2 | 4 | 8`), `WARPS` (`2`), `BIAS_KIND`, and `ACT`, the GEMMs' tile configuration (a valid
 `TileConfig` / `CoopConfig`) and `CAT` (at most 4), the elementwise and strided kernels' `RANK` (at most 8) and
-`EB`, the multi-tensor kernels' `J` (at most 16, covering `optim_many`, `optim_cautious_{count,apply}`, `unscale_check_many`, `norm_partials_many`, `scale_many`, `cast_many_f32_to_f16`, and the multi-tensor Muon kernels `muon_{gather,apply,apply_norm,apply_cautious,normuon_update,cautious_count,cautious_count_norm,dw_lmo,dw_lmo_caut,dw_lmo_norm}`), the direct depthwise kernels' taps (forward at most 32x32, weight
-gradient at most 49), the tiled and whole-plane `vec4` stride-1 max-pool kernels' `KH`/`KW` (`2..=7` or `{3, 5, 7}` for `PLANE_VEC4`/`TILED_VEC4`), `PLANE_CAP` (`256 | 512`), and `MODE` (`max_pool2d`, `pool`, `pool_idx`, `pool_bw_idx`), plus `sppf_maxpool3`'s `MODE` (`0..=2`) and `PLANE_CAP` (`100 | 256 | 512` for `vec4`, `256 | 512 | 1024 | 2048` for scalar), the assigner's `K`, `K2`, `WG`, `HAS_STAL`, `HAS_WEIGHTS`, and `R` (plus `det_dfl_stats`, `detect`, `sites_decode`, and `sites_decode_iou` `R` and `STATS_MASK` `0..=3`), and the Muon grouped GEMM's tile configuration (`MuonTile` and `S4`/`S8`/`DIAG_BIAS`/`INPLACE_SR` mode flags), plus `adagn_act`'s `ACT` (`0..=2`), `qk_rmsnorm_rope2d`'s `GRP` (`8 | 16 | 32 | 64 | 256`), `norm_fwd`/`norm_adaln_fwd`/`norm_res_fwd`/`norm_res_train_fwd`/`norm_res_bwd_{dx,dwb}`/`gated_res_add`/`gated_res_bwd[_dd]`/`split_col_sum_finish`'s `WARP_ROW`, `MODE`, and mixed-`f16` operand flags, `vit_qkv_{split,pack_bwd}`/`vit_win_unpart_{fwd,bwd}`'s `WINDOWED`/`HAS_D*`/`VEC4` flags, `bias_act_{fwd,bwd_dx,bwd,bwd_db_finish}`'s `ACT`/`HAS_BIAS`/`NEED_DX`/`VEC4` and mixed-`f16` operand flags, `softmax_bias_mask_fwd`'s `HAS_MASK`/`VEC4`/`CACHE`/`WARP_ROW` flags, and `flash_attn_*`'s `HD`/`BR`/`BC`/`OUTER`/`DOUBLE_BUF`/`HAS_KEY_MASK`/`VEC4` bounds. A kernel outside a bound still compiles when a run asks for
+`EB`, the multi-tensor kernels' `J` (`≤ 16` for `optim_many`, `optim_cautious_{count,apply}`, `norm_partials_many`, `cast_many_f32_to_f16`, and the multi-tensor Muon kernels `muon_{gather,apply,apply_norm,apply_cautious,normuon_update,cautious_count,cautious_count_norm,dw_lmo,dw_lmo_caut,dw_lmo_norm}`; `≤ 11`/`14`/`15` for `optim_many_hetero` depending on `MODE`/`PER_BC2`; `≤ 30` for `ema_update_many`, `unscale_check_many`, `unscale_check_and_norm_many`, and `scale_many`, plus `norm_scaled_{part,clip}`), the direct depthwise kernels' taps (forward at most 32x32, weight
+gradient and the stride-1 `ROWS` kernels at most 49), the tiled and whole-plane `vec4` stride-1 max-pool kernels' `KH`/`KW` (`2..=7` or `{3, 5, 7}` for `PLANE_VEC4`/`TILED_VEC4`), `PLANE_CAP` (`256 | 512`), and `MODE` (`max_pool2d`, `pool`, `pool_idx`, `pool_bw_idx`), plus `sppf_maxpool3`'s `MODE` (`0..=2`) and `PLANE_CAP` (`100 | 256 | 512` for `vec4`, `256 | 512 | 1024 | 2048` for scalar), the assigner's `K`, `K2`, `WG`, `HAS_STAL`, `HAS_WEIGHTS`, and `R` (plus `det_dfl_stats`, `detect`, `sites_decode`, and `sites_decode_iou` `R` and `STATS_MASK` `0..=3`), and the Muon grouped GEMM's tile configuration (`MuonTile` and `S4`/`S8`/`DIAG_BIAS`/`INPLACE_SR` mode flags), plus `adagn_act`'s `ACT` (`0..=2`), `qk_rmsnorm_rope2d`'s `GRP` (`8 | 16 | 32 | 64 | 256`), `norm_fwd`/`norm_adaln_fwd`/`norm_res_fwd`/`norm_res_train_fwd`/`norm_res_bwd_{dx,dwb}`/`gated_res_add`/`gated_res_bwd[_dd]`/`split_col_sum_finish`'s `WARP_ROW`, `MODE`, and mixed-`f16` operand flags, `vit_qkv_{split,pack_bwd}`/`vit_win_unpart_{fwd,bwd}`'s `WINDOWED`/`HAS_D*`/`VEC4` flags, `bias_act_{fwd,bwd_dx,bwd,bwd_db_finish}`'s `ACT`/`HAS_BIAS`/`NEED_DX`/`VEC4` and mixed-`f16` operand flags, `softmax_bias_mask_fwd`'s `HAS_MASK`/`VEC4`/`CACHE`/`WARP_ROW` flags, `flash_attn_*`'s `HD`/`BR`/`BC`/`OUTER`/`DOUBLE_BUF`/`HAS_KEY_MASK`/`VEC4` bounds, and `sparse_cdn_{decode,box,cls}_{fwd,bwd}`/`sparse_cdn_reduce_sum`'s `R` (`0` or `2..=32`), `HAS_MARGIN`/`HAS_IOU`/`NEED_BOX`/`NEED_IOU`/`USES_QUALITY`, and `CLS_KIND`/`NEG_MODE`/`QFL_MODE` flags. A kernel outside a bound still compiles when a run asks for
 it. A kernel that fails or panics on a worker is compiled again by the thread that needs it, which reports the
 error. `GpuContext::release_memory` drops the pipelines workers finished that no thread took (a list of another
 shape names kernels this run never uses); ones still queued or compiling stay. Native only.
@@ -515,7 +589,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | FlashAttention (+ key-padding mask) | `kernels::flash_attn::{flash_attn_forward, flash_attn_forward_masked, flash_attn_backward, flash_attn_backward_masked}` (`flash_attn/{mod,fwd_coop,fwd_scalar,bwd,bwd_coop,bwd_scalar,tests}.rs`; `folo_gpu::{try_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask}` in `backend/flash_attn.rs`) | f32, f16 (online f32 softmax & `[B, H, N_q]` f32 `LSE`; optional `[num_win, N_kv]` f32 key mask) | fused online-softmax FlashAttention-2 forward & atomic-free backward without materialising `[B, H, N_q, N_kv]`: `coop_mat16x16<f16> -> f32` Tensor-Core path (`hd ∈ {16, 32, …, 128}`) across all sequence lengths `N` with zero shared-memory transposes, register-resident `A` fragments, swizzled bank-conflict-free `Ss`, non-contracted `no_fma` logit scaling, coalesced `vec4<f16>` I/O, forward adaptive `BR ∈ {16, 32, 64}` / `BC ∈ {32, 64}` (`≤ 32 KiB` SMEM) with unrolled scalar `f32` accumulators and `32768.0` (`2^15`) `P` prescaling (peaked-softmax-safe), persistent `coop_mat16x16<f32, C>` backward accumulators (`OUTER ∈ {16, 32, 64}`, double-buffered register prefetch on `bwd_dq` for `hd ≤ 64`, scaled `Ps` reload for `dK`), `vec4` `bwd_d` (plus `flash_attn_bwd_d_ld` packing interleaved `vec2<f32>` `(LSE, D)` so masked `bwd_dkv` stays within `≤ 8` storage buffers), and subgroup-uniform finite-max `P^T`/`dS` dynamic scaling (targeting `16384.0` in `f16`, `GradScaler(65536)`- and peaked-softmax-safe with per-element `NaN`/`Inf` isolation), plus optional zero-copy broadcast per-window key-padding masking (`win_idx = (bh / H) % num_win`, zeroing masked `K`/`V` rows before MMA/dot and masked `dK`/`dV` epilogues so non-finite padded keys never leak, and likewise the `Q`/`dO` rows and `dQ` epilogue of queries left with no visible key by `causal` + mask) across Tensor-Core `coop_f16`, portable `vec4` tiled (32-wide subgroup shuffle / shared-memory tree fallback, `≤ 16 KiB` shared memory on `hd ≤ 64` with zero extra SMEM), and general streaming (`hd ≤ 1024`) `f32`/`f16` paths with `Br = 16` small-`N` occupancy |
 | GroupNorm (+ FiLM + GELU/SiLU) | `kernels::group_norm::*` (`group_norm/{mod,shader,split,split_shader}.rs`) | f32, f16 activations; f32 or f16 per-channel & per-`(n, c)` FiLM params; f32 stats & param/FiLM grads | NCHW `[N, C, H, W]`, `HW_VEC4` (`hw % 4 == 0`) and cross-channel `VEC4` (`(c/g · hw) % 4 == 0`) loads/stores, 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` guard, optional zero-copy strided `(offset, row_stride)` FiLM `(1 + scale) * y + shift` and `GELU`/`SiLU` epilogue in one dispatch, recomputing pre-activation `z` in backward registers, coalesced split-K per-channel `(N, H, W)` reduction (`gn_bwd_*` / `gn_act_bwd_*`), and single-read per-`(n, c)` FiLM+param reduction (`gn_film_bwd_nc` + `gn_film_bwd_reduce_{c,nc}`). Small/medium groups (`units ≤ GN_CACHE_MAX`) or wide batches (`N·G ≥ 256`) run 1 workgroup per `(n, g)` with register caching up to 4 units; low-`N·G` large-plane shapes (`N·G < 256`, `units > GN_CACHE_MAX`) automatically dispatch the spatial-split two-pass path (`group_norm_{stats_part,apply_split}.wgsl` and generated `group_norm/split_shader.rs`, `S ≤ 32` spatial chunks per group, zero-barrier warp merge in backward `dx`, packing `(mean, rstd_s, scale)` into `PART` so FiLM stays within 8 storage buffers; tested in `tests/group_norm_split.rs`) |
 | GEMM | `kernels::gemm::gemm` (`gemm/{mod,config,shader,thin,split}.rs`) | f32, f16 (`OUT_F32` for `f16 → f32`) | `alpha·op(A)·op(B) (+ row/col bias) → act`; A, Aᵀ, B, Bᵀ; two-level batch with arbitrary offsets and strides (stride 0 broadcasts); f16 storage with f32 accumulation; thin-`M` warp-per-column `gemm_thin` (`M ≤ 8` F32/F16-noTC or `M ≤ 4` F16-TC, `!trans_a && trans_b`, `K ≥ 64`, 32-wide `subgroupAdd` / portable shared-memory tree fallback), compact low-occupancy tiles (`16×32`, `32×16`, `32×32`, `32×64`), and plain-GEMM Split-K (`gemm_split_finish[_res]`, shared with `coop_gemm`); backs `matmul` and `matmul_as` |
-| conv2d | `kernels::conv::conv2d` | f32, f16 | NCHW; stride, padding, dilation, groups; fused bias + activation. Implicit GEMM, a pointwise GEMM fast path for 1×1, [shared 3×3 rows](#sharing-image-rows-in-flow-models), and a direct depthwise kernel (4 adjacent outputs of a row per invocation, the window unrolled by the generator, so the input columns they share load once) |
+| conv2d | `kernels::conv::conv2d` | f32, f16 | NCHW; stride, padding, dilation, groups; fused bias + activation. Implicit GEMM, a pointwise GEMM fast path for 1×1, [shared 3×3 rows](#sharing-image-rows-in-flow-models), and direct depthwise kernels: at stride and dilation 1 with at most 49 taps, [row blocks](#batchnorm-bands-and-depthwise-row-blocks) of up to 4×4 outputs per invocation; otherwise 4 adjacent outputs of a row per invocation, the window unrolled by the generator |
 | tensor-core GEMM / conv2d | `kernels::coop::{gemm, conv2d}` | f16 in; f16 or f32 out | cooperative matrices (16×16×16, f32 accumulation), the same GEMM / implicit-GEMM conv contract and fused `alpha` + bias + activation; `gemm::gemm` and `conv::conv2d` route eligible f16 problems here when the context has [tensor cores](#tensor-cores-cooperative-matrices) on (except `M ≤ 4` thin-`M` projections on `gemm_thin` and thin 3×3 SiLU/RGB inference heads on `conv_halo_*`), and so do the f16 conv gradients (`CONV_MODE` 2 / 3, split-K, below) |
 | max_pool2d (values only) | `kernels::pooling::max_pool2d` | f32, f16 | kernel / stride / padding / dilation; padding never wins (−∞); floor mode; whole-plane `PLANE_VEC4` (`PLANE_CAP=256/512`) and 32×16 `TILED_VEC4` separable paths for same-padded stride-1 `{3,5,7}` kernels with `w % 4 == 0` (e.g. SPPF 5×5, 3×3), 16×16 scalar tiled fallback for other stride-1 dilation-1 kernels `2..=7`, and `S2_VEC4` for 2×2 stride-2 unpadded even-width planes. Also backs `GpuBackend::max_pool2d_values` during inference (`no_grad`), skipping `i64` index buffer allocation and writes when the window passes the kernel's limits (falling back to indexed `max_pool2d` and discarding indices otherwise) |
 | SPPF 3-stage max-pool-and-concat | `kernels::pooling::sppf_maxpool3` (`folo_gpu::try_sppf_maxpool3`) | f32, f16 | single-dispatch `[B, C, H, W] → [B, 4·C, H, W]` fusing `cat([x, maxpool5(x), maxpool5²(x), maxpool5³(x)], dim=1)` bit-identically (including `NaN` propagation, 2 storage buffers, `≤ 16 KiB` workgroup storage, `grid_1d` so `dispatch_z == 1`): `MODE = 0` whole-plane `vec4` (`PLANE_CAP = 100` using 3.2 KiB with hoisted geometry/unrolled stages for `20×20` / `12×20`, plus `256` / `512` up to `40×40`), `MODE = 1` whole-plane scalar (`PLANE_CAP ∈ {256, 512, 1024, 2048}`) for odd/non-4-multiple widths, and `MODE = 2` `16×16` tiled (`28×28` + `28×24` = 5,824 B SMEM) for arbitrary larger planes |
@@ -536,12 +610,12 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | softmax (any dim) | `kernels::reduce::softmax_dim` | f32, f16 | online `softmax` row kernel whenever `inner == 1` (the last dim, or a non-last dim followed only by size-1 dims); `softmax_cols` otherwise (caches `D ≤ 32` columns such as DFL `reg_max = 16` in a per-thread local array for 1 global read and 1 `exp` per element, and uses 2-pass online softmax for larger `D`) |
 | top-k | `kernels::reduce::topk` | f32 → (f32, i64) | sorted, ties by index, `total_cmp` order (`-0.0 == +0.0`, preserving raw `f32` bits); zero host-device syncs, `ForwardPlans`-compatible, and WebGPU-portable (`≤ 4` storage bindings, `≤ 12.1 KiB` workgroup storage, 256-thread workgroups): single-read shared-memory bitonic sort for `d ≤ 512`, `k`-pass selection for tiny `k ≤ 2` above, radix-select (`11+11+10`-bit `2048`-bin for `k ≤ 512` and `10+10+10+2`-bit `1024`-bin for `512 < k ≤ 1024`, with `cand_total ≤ n_pad_k` early exit, exact radix index tie-breaking, and 2-stage chunk split `topk_split` → `topk_merge` when `rows < 64` and `d ≥ 4096`) + shared-memory bitonic sort for `3 ≤ k ≤ 1024`, and radix-select gather (`topk_radix` `SORT_CAP=0`, or `topk_bitonic_init` when `k == d`) + blocked 1024-element local/global bitonic sort (`topk_bitonic_local`, `topk_bitonic_step`, `topk_finish`) for `k > 1024` |
 | pooling + gradients | `kernels::pool_grad::*` | f32; max pooling with indices, `avg_pool2d`, their backwards, and upsample backward also native f16 (summed in f32) | max pooling with indices and its gather backward (whole-plane `PLANE_VEC4` for same-padded stride-1 `{3,5,7}` kernels with `w % 4 == 0` and `h·(w/4) ≤ 512` — 128-thread `PLANE_CAP=256` covering `20×20` SPPF and 256-thread `PLANE_CAP=512` covering `40×40` SPPF when workgroup storage permits — 32×16 `TILED_VEC4` for larger `w % 4 == 0` planes, 16×16 scalar tiled fallback for other stride-1 `2..=7` windows; value-only inference max pooling routes to `kernels::pooling::max_pool2d` with the same `PLANE_VEC4` / `TILED_VEC4` / 16×16 / `S2_VEC4` tiers when within its window limits), native f32/f16 `avg_pool2d` and backward (`pool_2x2_s2_vec4` and `avg_2x2_s2_bwd_vec4` fast paths for exact 2×2 stride-2 unpadded planes with even output width `ow % 2 == 0`, i.e. input `w % 4 == 0`; direct `GpuBackend::avg_pool2d` falls back to an f32 copy when `shader-f16` is absent, while `Tensor::avg_pool2d` rejects f16 before reaching the backend), adaptive avg pooling and backward (f32; 1×1 GAP forward routes through `reduce::reduce_split` and backward through `vec4` `adaptive_gap_bwd`), upsample backward (`pool_2x2_s2_vec4` fast path for 2×2 even widths, with zero-copy `STRIDED` channel-slice support for `cat` backward gradients) |
-| conv2d gradients | `kernels::conv::{conv2d_backward_input, conv2d_backward_weight, conv2d_backward_weight_as}` | f32, f16 (f32 accumulation; the weight gradient also f16 → f32) | implicit GEMM (`CONV_MODE` 2 / 3) with tap masks, fused 2×2 sub-pixel stride-2 input gradients (`conv2d_subpixel_pack` + `SUBPIXEL` epilogue), division-free `vec4` per-image split-K `A·Bᵀ` GEMM for 1×1 weight gradients, `conv2d_wgrad_reduce` (`vec4` partial-slab reduction), a transposed-A GEMM (`TRANS_A = true`, tensor-core when enabled and accepted, else regular generator) for non-depthwise unpadded 1×1 stride-1 dilation-1 input gradients, and direct depthwise backward kernels (`kernels/conv/depthwise.rs`, dispatched first: 4-pixel-wide unrolled `dX` when stride and dilation are 1 on both axes, `kh·kw ≤ 49`, and `dX` element count fits `u32`; direct `dW` for `kh·kw ≤ 49`, enabling `vec4` loads when horizontal stride/dilation are 1, input `H, W > 0`, and `OW % 4 == 0`, and independently selecting 1-barrier 32-wide subgroup reductions when subgroups are active with a portable shared-memory fallback). Non-depthwise f16 gradients run on tensor cores when enabled and accepted, else on the regular generator with f16 storage; split-K partials are f32 either way |
-| train-mode BatchNorm + activation | `kernels::norm::{batch_norm_forward_strided, batch_norm_backward_strided}` | f32 or f16 data (`BnDesc::dtype`); parameters, statistics and sums f32 | NCHW, statistics over `N·H·W`, with zero-copy `STRIDED` channel-slice views across all tiers so `narrow`/`chunk` gradients from `cat` backward avoid pre-copies. Single-dispatch register-cached `bn_fused_fwd`/`bn_fused_bwd` (`REGS=4/8`, up to 2,048 `vec4` units = 8,192 elems/ch; `WG=512, REGS=4` in backward when `1024 < m_u ≤ 2048` and `C ≤ 256` to halve register pressure) reads `X` (and `G`) once; streaming 2-pass `WG=512` single-dispatch (`REGS=0`, up to 6,400 units = 25,600 elems/ch when `C ≥ 32` and 25,600 units = 102,400 elems/ch when `C ≥ 64`) runs anchor-centered Welford/Chan or 2×-unrolled `dw`/`db` in Pass 1 and normalizes/`dx` from L2-warm tensors in Pass 2 with zero intermediate buffers; larger planes or fewer channels use the 3-dispatch split-K path (`bn_stats` + `bn_finalize` + `bn_apply`, `bn_bwd_reduce` + `bn_bwd_finalize` + `bn_bwd_dx`) with NCHW-ordered `(C, chunks)` reduction grids and division-free 2-units/thread 3D-grid apply/dx. Subgroup variants use 32-wide subgroup reductions (1-barrier in `bn_fused_bwd` and the 3-dispatch reduction kernels; 2 barriers in streaming `bn_fused_fwd` and 3 in register-cached `bn_fused_fwd`), with a portable shared-memory tree fallback. Identity, SiLU or ReLU |
+| conv2d gradients | `kernels::conv::{conv2d_backward_input, conv2d_backward_weight, conv2d_backward_weight_as}` | f32, f16 (f32 accumulation; the weight gradient also f16 → f32) | implicit GEMM (`CONV_MODE` 2 / 3) with tap masks, fused 2×2 sub-pixel stride-2 input gradients (`conv2d_subpixel_pack` + `SUBPIXEL` epilogue), division-free `vec4` per-image split-K `A·Bᵀ` GEMM for 1×1 weight gradients, `conv2d_wgrad_reduce` (`vec4` partial-slab reduction), a transposed-A GEMM (`TRANS_A = true`, tensor-core when enabled and accepted, else regular generator) for non-depthwise unpadded 1×1 stride-1 dilation-1 input gradients, and direct depthwise backward kernels (`kernels/conv/depthwise.rs`, dispatched first: for `kh·kw ≤ 49` at stride and dilation 1, `dX` and `dW` use the [row blocks](#batchnorm-bands-and-depthwise-row-blocks) of `kernels/conv/dw_rows.rs`; `dX` at stride 2 is unrolled per phase; other strides and dilations take one output or tap at a time. `dW` uses 1-barrier 32-wide subgroup reductions when subgroups are active, with a portable shared-memory fallback). Non-depthwise f16 gradients run on tensor cores when enabled and accepted, else on the regular generator with f16 storage; split-K partials are f32 either way |
+| train-mode BatchNorm + activation | `kernels::norm::{batch_norm_forward_strided, batch_norm_backward_strided}` | f32 or f16 data (`BnDesc::dtype`); parameters, statistics and sums f32 | NCHW, statistics over `N·H·W`, with zero-copy `STRIDED` channel-slice views across all tiers so `narrow`/`chunk` gradients from `cat` backward avoid pre-copies. Single-dispatch register-cached `bn_fused_fwd`/`bn_fused_bwd` (`REGS=4/8`, up to 2,048 `vec4` units = 8,192 elems/ch; `WG=512, REGS=4` in backward when `1024 < m_u ≤ 2048` and `C ≤ 256` to halve register pressure) reads `X` (and `G`) once; streaming 2-pass `WG=512` single-dispatch (`REGS=0`, up to 6,400 units = 25,600 elems/ch when `C ≥ 32` and 25,600 units = 102,400 elems/ch when `C ≥ 64`) runs anchor-centered Welford/Chan or 2×-unrolled `dw`/`db` in Pass 1 and normalizes/`dx` from L2-warm tensors in Pass 2 with zero intermediate buffers; what these tiers leave and, in the backward, everything the register-cached tier leaves runs in [channel bands](#batchnorm-bands-and-depthwise-row-blocks) (`bn_band_fwd` + `bn_band_stats` when `X + Y` exceeds 96 MiB, `bn_band_bwd` + `bn_band_sums` when `X + G + dX` exceeds 80 MiB); the rest uses the 3-dispatch split-K path (`bn_stats` + `bn_finalize` + `bn_apply`, `bn_bwd_reduce` + `bn_bwd_finalize` + `bn_bwd_dx`) with NCHW-ordered `(C, chunks)` reduction grids and division-free 2-units/thread 3D-grid apply/dx. Subgroup variants use 32-wide subgroup reductions (1-barrier in `bn_fused_bwd`, the band sums and results and the 3-dispatch reduction kernels; 2 barriers where a band is written; 2 barriers in streaming `bn_fused_fwd` and 3 in register-cached `bn_fused_fwd`), with a portable shared-memory tree fallback. Identity, SiLU or ReLU |
 | Muon (MuSGD) | `kernels::muon::muon_step_many` | f32 | MuSGD's Muon update of every matrix-shaped weight in `2 · ⌈n / 16⌉ + 3 · steps + 2` (+ 1 when step-0 Schatten-4 spectral rescaling is enabled, or `2 · ⌈n / 16⌉ + 4 · steps + 3` for `Polar3-CS9` with step-0 Schatten-8) dispatches per group of `n` (under Polar-FOLO / Polar3-CS9, `decay` and `decay.cls` fuse into a single call when they share `(μ, nesterov, cautious)` — folding `lr` into `scale` in the plain path, or passing per-matrix `neg_lr` via `TBL` when NorMuon or Cautious is active so `v` is never scaled by `lr`; legacy `ns5` keeps per-group calls for exact pre-Polar semantics): a multi-tensor gather (the Nesterov mix of momentum and gradient, each matrix oriented rows ≤ cols with 4-aligned zero-padded row strides into one workspace sorted longest-column first, plus an overflow-safe power-of-two-scaled (`2^-80`) partial sum of squares per 256 padded elements under Polar-FOLO / Polar3-CS9 (`schatten4 || cs9`; legacy `ns5` keeps the unscaled norm)), the Frobenius norms (`muon_norm`) and division (`muon_divide`), optional step-0 Schatten-4 spectral norm (`muon_s4`, one workgroup per matrix into the table's scratch tail) or step-0 Schatten-8 spectral preconditioning + `S₀` formation (`muon_s8` / `S8_FORM_S0` for `Polar3-CS9`), then per polynomial step grouped `vec4<f32>` GEMMs (`muon_gemm`, generated in `kernels/muon/shader.rs`) with XOR-swizzled bank-conflict-free shared memory and double buffering (falling back to single-buffered on 16 KiB WebGPU adapters): `A = X·Xᵀ` and `Bm = b_k·A + c_k·A·A` (or for `cs9`: `S = δ·I + γ·A + A²` with `DIAG_BIAS`, and in-place `Bm = η·A + c₄·S²` with `INPLACE_SR` / step-0 `S8`) on upper-triangle 32×32 (K-depth 32) tiles with single-operand diagonal reuse and register-transposed mirrored lower-triangle stores (bit-exact symmetry), and `X' = a_k·X + Bm·X` on 64×64 (`max_r ≤ 256`) or 64×128 (`max_r > 256`) tiles; finally a multi-tensor `p = p · 1 + (X · scale) · (−lr)` back in each weight's layout — or, when NorMuon (`normuon_beta2`) and/or Cautious (`cautious`) are active, fused post-processing in `kernels/muon/post.rs`: `muon_normuon_rowsq` (per-row sum-of-squares, coalesced for both `trans` and `!trans`), `muon_normuon_update` (in-place per-row EMA `v` update and Frobenius-preserving row scales `frob_scale / sqrt(v + eps)`), `muon_cautious_count[_norm]` (exact `same_sign(O, g)` active count via workgroup reduction + `atomicAdd` and NaN-safe in-place masking into `X`), and `muon_apply_{norm,cautious}` — plus single-dispatch fused depthwise Polar LMO kernels (`muon_dw_lmo`, `muon_dw_lmo_caut`, `muon_dw_lmo_norm`) for `[C, 1, kH, kW]` weights. Workspaces of all matrices in a run must fit one storage binding (`min(max_buffer_size, max_storage_buffer_binding_size)` and `u32` indexing), so `partition` runs them in consecutive groups; a device with fewer than 5 storage bindings per kernel, or a matrix whose workspace alone is past the limit, declines the whole call before anything is written (`Error::NotSupported`), and MuSGD runs the tensor ops instead. Reached through `Backend::muon_step_many` |
-| optimizer updates | `kernels::optim::optimizer_step`, `optimizer_step_many` | f32 | in place, one thread per element: SGD (momentum, Nesterov, coupled decay, plus fused two-pass `optim_cautious_count` + `optim_cautious_apply` for `SgdCautious` and `SgdDecoupledCautious`), AdamW (decoupled decay, bias corrections), and `p = a·p + b·g` for EMAs and gradient accumulation, in the op order of folo-nn's CPU loops. `_many` updates up to 16 tensors with one update per dispatch: each workgroup finds its tensor in a table of first workgroups (uniforms 16..31, element counts at 32..47) and runs that tensor's copy of the update (a generated `switch` over per-tensor bindings, so the per-element arithmetic is the single kernel's, bit for bit); devices that bind fewer than `16 · (2 + states)` storage buffers fall back to one dispatch per tensor |
-| clipping reductions + scale | `kernels::optim::{norm_partials_many, scale_many}` | f32 | global-norm clipping over many gradient buffers, up to 16 per dispatch (bounded by the adapter's storage-binding limit): one partial per 256 elements (1-barrier 32-wide subgroup reduction — `subgroupAdd` or `subgroupMax` with `subgroupBallot` NaN propagation — with a portable shared-memory tree fallback) of the largest `|x|` (NaN propagating) or of `((x · h) · h)²`, reduced by the caller; and `x = (x · f1) · f2` with device factors |
-| unscale + overflow check | `kernels::optim::unscale_check`, `unscale_check_many` | f32 | mixed precision's loss-scaler step: `x *= 1 / S` in place and an `atomicOr` into a shared `u32` flag when a result is inf or NaN (exponent bits all set; coalesced with `subgroupAny` to at most one atomic per 32-wide subgroup when subgroups are active); `_many` takes up to 16 gradient buffers per dispatch as above; one flag readback per optimizer step |
+| optimizer & EMA updates | `kernels::optim::{optimizer_step, optimizer_step_many, optimizer_step_many_hetero, ema_update_many}` (`optim/{mod,step}.rs`) | f32 | in place, one thread per element (`vec4` fast paths partitioning 4-aligned and unaligned tensors): SGD (momentum, Nesterov, coupled/decoupled decay, plus fused two-pass `optim_cautious_count` + `optim_cautious_apply` for `SgdCautious` and `SgdDecoupledCautious`), AdamW (decoupled decay, bias corrections), and `p = a·p + b·g` for EMAs and gradient accumulation, in the op order of folo-nn's CPU loops. `optim_many` updates up to `min(16, storage_slots / (2 + states))` homogeneous tensors per dispatch (falling back to single-tensor when `j_max < 2`); `optim_many_hetero` packs heterogeneous LLRD parameter groups (different per-tensor `lr`, `wd`/`decay`, `step_size`, and optional per-tensor `bc2_sqrt`) into one dispatch up to `J ≤ 14` (`11` with `PER_BC2 = true`) for `AdamW` and `J ≤ 15` for `Sgd`/`SgdDecoupled` using balanced compile-time binary search over uniform tables and a single hoisted compute body, cleanly capped for 8-buffer WebGPU adapters (`J ≤ 2..4`) and falling back to single-tensor below; `ema_update_many` packs up to `min(30, storage_slots / 2)` `(ema, src)` pairs per dispatch (`≤ 4` pairs on 8-buffer WebGPU) |
+| clipping reductions + scale | `kernels::optim::{norm_partials_many, reduce_scaled_norm, reduce_scaled_norm_clip, scale_many}` (`optim/norm.rs`) | f32 | global-norm clipping over many gradient buffers: `norm_partials_many` (up to 16/dispatch) produces legacy two-pass `max(|x|)` / `((x · h) · h)²` partials; `reduce_scaled_norm` and `reduce_scaled_norm_clip` (`norm_scaled_{part,clip}`) reduce power-of-two scaled `(scale_w, sum_sq_w)` partials from `unscale_check_and_norm_many` into `(scale, sum_sq)` or `(finite_scalar, f1, f2)` (with overflow/underflow-free balanced power-of-two clip factors `(f1, f2)`) in 1–2 dispatches (1-barrier 32-wide subgroup reductions with portable shared-memory tree fallback); `scale_many` packs up to `min(30, storage_slots - 2)` buffers per dispatch and exits immediately per workgroup when `f1 == 1.0 && f2 == 1.0` (saving full-VRAM read+write on unclipped AMP steps) |
+| unscale + overflow check / fused unscale+norm | `kernels::optim::{unscale_check, unscale_check_many, unscale_check_and_norm_many}` (`optim/norm.rs`) | f32 | mixed precision's loss-scaler step: `unscale_check(_many)` computes `x *= 1 / S` in place and `atomicOr`s a shared `u32` flag on non-finite results (coalesced via `subgroupAny` to at most one atomic per 32-wide subgroup; up to `min(30, storage_slots - 1)` buffers per dispatch); `unscale_check_and_norm_many` fuses unscaling, optional per-workgroup `lid == 0` `FLAG` overflow detection, and overflow/underflow-safe power-of-two-scaled `vec2<f32>(scale_w, sum_sq_w)` L2-norm partial reduction (2-barrier 32-wide subgroup or portable tree reductions in workgroup-uniform control flow) into a **single VRAM pass** over all gradients (up to `min(30, storage_slots - 1 - has_flag)` buffers per dispatch, `≤ 6..7` on 8-buffer WebGPU), eliminating the second full-VRAM gradient read whenever `GradScaler` and `clip_grad_norm > 0` are active together |
 | task-aligned assigner | `kernels::detect::{init_ignore, assign}` | f32 / u32 | With active targets, assignment takes five dispatches, six with either ignore regions or STAL, and seven with both. When any image has uncertain boxes, `tal_ignore.wgsl` runs first. Each thread initializes one anchor in `DENSE` from packed regions. A negative score masks the specified class, or all classes where distinct ignore classes overlap. Active positives overwrite both words. With no active targets, only the optional ignore pass and decode run. The regular passes (docs/MODEL.md §7.3) are DFL decode of every anchor (`tal_decode.wgsl`), one workgroup per gt (`tal_topk.wgsl`) that scans its candidates, scores `u = max(CIoU, 0)` (or scale-adaptive Plain-IoU + NWD) and `m = score^α · u^β` and keeps its top k by `(m desc, anchor asc)` (per-thread sorted lists merged by a k-round tournament; when `stal_min_px > 0`, specializes with `HAS_STAL = true` to apply STAL `max(u, NWD_C)` similarity and nearest-center candidate backfill on small targets with `sqrt(w · h) < stal_min_px`); two atomic passes (`tal_owner.wgsl`) for the conflicts (largest `u`, then the smallest gt index); the soft targets `t = m · u_max / (m_max + eps)` per gt and a dense per-anchor `(label, t)` map (`tal_targets.wgsl`); and when `stal_min_px > 0`, a per-image `tal_stal_rescue.wgsl` pass (one 256-thread workgroup per image) that lifts zero-scored small-target positives, rescues starved small targets up to `min_k` matches via `probe_k` then wide nearest-center fallback, and updates `PICK`, `SLOT`, and `DENSE` in place. When any image passes `ImageGt::weights = Some(...)`, `meta` appends a `[B, G]` f32 weight table (padding/unweighted images filled with `1.0`) and `tal_targets.wgsl` (or `tal_stal_rescue.wgsl` when STAL is active, after rescue) specializes with `HAS_WEIGHTS = true` to multiply `t` by the matched GT's weight (unweighted and `stal_min_px == 0` runs omit `HAS_WEIGHTS`/`HAS_STAL` with zero extra words or dispatches). Same decisions as `folo_vision::assign` |
 | detection loss | `kernels::detect::{bce_forward, bce_backward, box_terms, combine}` | f32 | §7.4: fused classification forward/backward (`det_bce_fwd.wgsl`, `det_bce_bwd.wgsl`) supporting BCE/MAL (`cls_loss_kind = 0`), Varifocal Loss (`1`), and Quality Focal Loss (`2`) against the dense targets, each element formed whole; CIoU (`box_loss_kind = 0`), R-PIoU (`1`), or S-AEIoU (`2`, `saeiou_loss_f` + `inv_sqrt_1p_sq`) plus DFL / OT-DFL / CRPS-DFL (`dfl_crps_weight`) per positive in `det_box.wgsl` (one thread per pick slot, separate forward and hand-written backward `MODE` dispatches — forward caches raw logits `x_raw` once per anchor, reuses `1 / z` for softmax normalization, and writes loss terms, while backward consumes the combine kernel's statistics); a one-workgroup fixed-order reduction to the reported items, the total and the backward scales. Shared WGSL minimax math in `detect_common.wgsl`: `fexp` (`fma` + `1.5·2^23` bit-trick rounding + degree-5 minimax), 4-term Remez `log1p_unit` (`max rel err 1.03e-8`, avoiding WGSL `log`'s `2^-21` error near 1), and branch-free single-division 3-region Remez `atan_wh` |
 | auxiliary detection losses (IoU quality & GO-LSD) | `kernels::detect_aux::{iou_forward, iou_backward, golsd_forward, golsd_backward, aux_reduce}` (`folo_gpu::detect::{iou_quality_loss, go_lsd_loss}`) | independent f32/f16 per operand (`F32` compute & scalar output; casts `F16` to `F32` when `!shader-f16`) | Zero-sync auxiliary training losses operating directly on device `Assignment` (`META`/`PICK`/`SLOT`) and `DeviceLoss::stats` (`stats[7] = max(Σt, 1)`, propagating `NaN` when `stats[6] != 0`): `det_iou_{fwd,bwd}` decodes detached `BOX` DFL expectations in registers (`R ∈ 2..=32` register-cached), computes detached plain IoU against matched GT boxes, evaluates weighted BCE `w · (softplus(z) − z · target_iou)` on active positive slots, and writes race-free TAL-unique gradients directly into `D_IOU` (`box_raw` receives `None`); `det_golsd_{fwd,bwd}` computes temperature-scaled KL divergence `w · Σ_{side,r} p_t · (log p_t − log p_s)` from detached final DFL logits into earlier `LoopedFdrHead` `early_box_raw` logits (`R ∈ 2..=32` register-cached; 1 thread per `(slot, side)` in backward writing race-free `D_EARLY`, `final_box_raw` receives `None`); shared 1-WG 256-thread `det_aux_reduce` (`subgroupAdd` + portable shared-memory tree fallback, zero atomics) scales and outputs the `F32` scalar loss |
@@ -559,6 +633,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | FOLO v2 FDR & mHC inference + training fusions | `kernels::vision::fdr_mhc::{channel_scale_f32_gate, fdr_summary, conv1x1_sites_add}`, `kernels::vision::fdr_train::{fdr_summary_bwd, fdr_film_silu_fwd, fdr_film_silu_bwd}`, `kernels::vision::fdr_edge::{fdr_edge_sample_fwd, fdr_edge_sample_bwd}` (`folo_gpu::{try_channel_scale_f32_gate, try_fdr_summary, try_fdr_film_silu, try_fdr_edge_sample, try_conv1x1_sites_add}`) | f32, f16 (independent per-operand `F32`/`F16` in `fdr_summary_bwd`, `fdr_film_silu`, and `fdr_edge_sample`; native `shader-f16` + packed-`u32` inference fallback; `!shader-f16` casts `fdr_summary` / `fdr_edge_sample` to `F32` on device preserving autograd and returns `Ok(None)` for `F16` `fdr_film_silu`) | WebGPU-portable single-dispatch inference + differentiable training kernels saving only native-dtype inputs on the autograd tape (`Tensor::custom_op`, zero `[B, C, H, W]` intermediates, `ForwardPlans`-compatible under `no_grad`): `channel_scale_f32_gate` scales NCHW `[B, C, H, W]` by `F32` `[B, C]` gates in one pass (`vec4` when `H·W % 4 == 0`, 3 storage buffers); `fdr_summary` / `fdr_summary_bwd` compute `[B, 4·R, H, W] ↔ [B, 8, H, W]` normalized edge distances, Shannon entropies, and exact analytical Jacobians (register-cached for `R ≤ 32` + dynamic `R = 0` fallback, exact `NaN`/`Inf` propagation); `fdr_edge_sample_{fwd,bwd}` sample `[B, C_e, H, W]` at the 4 clamped boundary midpoints `(x − d_l, y), (x, y − d_t), (x + d_r, y), (x, y + d_b)` in `F32` interpolation arithmetic directly from `[B, 4, H, W]` or `[B, 8, H, W]` scaled summaries with CAS `f32` `D_FEAT` accumulation and atomic-free `D_OFF` gradients; `fdr_film_silu_{fwd,bwd_dx_part,bwd_reduce}` compute `silu(f32(H) · (1 + tanh(G)) + BIAS)` (`vec4` when `H·W % 4 == 0`) with a single-read backward writing `DH` and deterministic atomic-free per-channel partial sums (`subgroupAdd` or portable tree) reduced into `DG`/`DB`; `conv1x1_sites_add` evaluates `1×1` pointwise conv + optional residual add strictly at active candidate sites |
 | FOLO v2 fused 2-D bilinear point sampling (`SparseQueryRefiner`) | `kernels::vision::bilinear_pts::{bilinear_pts_fwd, bilinear_pts_bwd_coords, bilinear_pts_bwd_feat, bilinear_pts_bwd_feat_with_buckets}` (`folo_gpu::try_bilinear_pts_sample`) | f32, f16 `feat` & `grad_out`; f32 `px`, `py`, `out` (`!shader-f16` casts `F16` inputs to `F32` on device preserving autograd) | WebGPU-portable single-dispatch contiguous-input forward & bit-exact deterministic backward (zero subgroups, zero barriers, zero floating-point atomics, deadlock-free `try_with_views` lock acquisition, `ForwardPlans`-compatible under `no_grad`, wired into `SparseQueryRefiner::sample_9pt_level`): `bilinear_pts_fwd` (4 storage buffers) samples `FEAT [B, C, H, W]` with `folo-core`-exact `min_num(max_num(raw, 0), lim)` clamping (`NaN -> 0.0`) directly into `[B, K, C·pts]` (`[B, K, C, pts]` layout: `[B, M, C]` for `pts = 1` and zero-transpose `[B, K, 9·d_s]` for `pts = 9`, matching the unfused reference within FMA tolerance `<= 1e-5` F32 / `<= 1e-2` F16) eliminating the 4× intermediate gather allocation; backward via `Tensor::custom_op_only_saved` pins only `(px, py)` when coordinates are frozen (CDN queries, zero `feat` tape retention) and dispatches atomic-free `bilinear_pts_bwd_coords` (6 storage buffers, exact `!is_nan(raw) && 0 <= raw <= lim` subgradient) plus two-pass packed `vec4<u32>` occupancy-bitmap `bilinear_pts_bwd_mark` (integer `atomicOr`) + `bilinear_pts_bwd_accum` (`DIRECT` register-accumulated + `C4` 4-channel tiling for `HW ≤ 2048` up to 16 MiB covering 640p `P4`/`P5`, else power-of-two bucketed `R ≤ 128`; finite and `NaN` upstream gradients match unfused per-tap reference, while `DIRECT` folds colliding duplicate tap weights `w_hit = Σ w_tap` so `±Inf` upstream on singleton/border maps yields `±Inf` instead of per-tap `0 * Inf = NaN`) |
 | FOLO v2 fused pairwise geometric relation bias (`SparseQueryRefiner`) | `kernels::vision::sparse_geo_bias::{sparse_geo_bias_fwd, sparse_geo_bias_bwd_boxes, sparse_geo_bias_bwd_params, sparse_geo_bias_bwd_param_splits}` (`folo_gpu::try_sparse_geo_bias`) | f32 `boxes` & `out`; independent f32, f16 `w1`, `b1`, `w2` & `grad_out` (`!shader-f16` casts `F16` weights/grad to `F32` on device preserving autograd) | WebGPU-portable single-dispatch forward & bit-exact deterministic backward for `1 ≤ H_geo ≤ 32`, `1 ≤ heads ≤ 32` (zero subgroups, zero floating-point atomics, deadlock-free `try_with_views` lock acquisition, `ForwardPlans`-compatible under `no_grad`, wired into `SparseRefineLayer` / `SparseQueryRefiner` / CDN): `sparse_geo_bias_fwd` (5 storage buffers, `8×32` shared-memory box-tiled `P_MODE ∈ {0,1,2}` register MLP) computes the exact 5-D geometric relation features + `w2 @ SiLU(w1 @ r + b1)` directly into `[B, heads, N, N]` with zero `[B, N, N, 5]` or `[B, N, N, H_geo]` intermediate buffers; backward via `Tensor::custom_op_only_saved` pins only the compact `(boxes, w1, b1, w2)` inputs and dispatches atomic-free per-`(b, k)` 64-thread `sparse_geo_bias_bwd_boxes` (6 storage buffers, sharing `(k, o)` and `(o, k)` geometry with exact `0.5/0.5` max/min tie-splitting, skipped when `boxes` is frozen in CDN) plus deterministic two-pass split-K `sparse_geo_bias_bwd_params_part` (`TILE_I×32` cooperative tiles evaluating `r` once per pair with register-resident per-`h` weights/accumulators, `S ≤ 512`, 6 storage buffers) and `sparse_geo_bias_bwd_params_reduce` (64-thread tree reduction storing `d_w1`/`d_b1`/`d_w2` in native dtypes with IEEE-754 RNE saturation, 4 storage buffers) |
+| FOLO v2 fused CDN box/IoU & cls losses (`SparseQueryRefiner`) | `kernels::vision::cdn_loss::{sparse_cdn_decode_fwd, sparse_cdn_decode_bwd, sparse_cdn_box_fwd, sparse_cdn_box_bwd, sparse_cdn_cls_fwd, sparse_cdn_cls_bwd}` (`folo_gpu::{try_sparse_cdn_decode, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss}`) | f32 (`F16` scalar upstream grad promoted to `F32` on device in backward) | 100% WebGPU-portable (`≤ 8` storage buffers per kernel, zero subgroups, zero floating-point atomics, uniform barriers, explicit `u32` element offsets reading zero-copy `narrow` views into `prepare_dn_batch`'s single-upload packed `DnBatch` staging buffer (one tensor per field when the packed buffer would exceed the device's storage-binding limit), `ForwardPlans`-compatible under `no_grad`): `sparse_cdn_decode_fwd` (3 buffers, register-cached `R ∈ 2..=32` + dynamic `R = 0` fallback) decodes initial CDN sampling boxes in 1 dispatch; `sparse_cdn_box_fwd` (8 buffers, packing `[ax, ay, st, pos_weight]` into `[4, N]` `ANCHORS`) fuses DFL decode (with `dfl_margin`), CIoU, Charbonnier normalized L1, and optional `d_iou` BCE, emitting `pd_boxes [N, 4]` and detached `iou_det [N]` plus deterministic workgroup-reduced scalar loss (1 dispatch for `N ≤ 128`, + 1-WG `sparse_cdn_reduce_sum` above); `sparse_cdn_box_bwd` (8 buffers) computes exact analytical `(d_box, d_iou)` gradients in 1 dispatch, while `need_boxes_grad` attaches a lightweight `sparse_cdn_decode_bwd` node (5 buffers) to `pd_boxes` on intermediate iterative CDN layers (`li < L - 1`) with zero redundant forward decode; `sparse_cdn_cls_fwd` (7 buffers, + 1-WG `sparse_cdn_reduce_sum` for `N·nc > 256`) and `sparse_cdn_cls_bwd` (8 buffers) fuse Plain BCE, MAL (`mal_gamma > 0`), VFL, and QFL (`qfl_beta ≥ 0`) with `sigm(-z)` cancellation-free backward and `Tensor::custom_op_only_saved` |
 | FOLO v2 `WsQARepConv3x3` weight-space folding | `kernels::vision::ws_repconv::{ws_repconv_fold_fwd, ws_repconv_fold_bwd}` (`folo_gpu::{try_ws_repconv_fold, ws_repconv_fold}`) | f32, f16 (f32 accumulation with single IEEE-754 RNE overflow/NaN-safe store; `!shader-f16` returns `Ok(None)` for f16) | WebGPU-portable single-dispatch forward & backward kernels (zero subgroups, zero barriers, 64-thread WGs with 2D `grid_1d` folding): `ws_repconv_fold_fwd` (6 storage buffers, `HAS_GAMMA_ID`-specialized) folds `w3x3 + pad(w1x3) + pad(w3x1) + pad(w1x1) + diag_3x3(gamma_id)` per `(co, ci)` pair with zero intermediate buffers and zero `[C, C]` `eye` cache; `ws_repconv_fold_bwd` (5 storage buffers) extracts `dw1x3`, `dw3x1`, `dw1x1`, and race-free diagonal `dgamma_id` directly from `grad_w_eff` while returning zero-copy `dw3x3` via stateless `Tensor::custom_op_no_saved` (zero saved tensors pinned on the autograd tape; replays cleanly in `ForwardPlans`; wired into `WsQARepConv3x3::effective_weight`) |
 | candidate-first detection | `kernels::detect_sites::{class_sites, scatter_sites, decode_sites, decode_sites_with_stats, decode_sites_with_iou_stats}`, `kernels::conv::conv2d_sites` | f32, f16 → u32 | On NVIDIA Vulkan for one image, `sites_reset` zeros the site list, field list and pixel marks in one dispatch when each has at most 6,401 words (the 80×80 P3 field plus its count). This keeps the compute pass open during plan replay. Other cases use three encoder clears. `sites_class` collects above-`conf` pixels and their 3×3 receptive-field sites into fixed-capacity per-level lists (docs/MODEL.md §9.5). `conv2d_sites` and `sites_scatter` run the box branch only at those sites. `sites_decode` / `sites_decode_iou` (prepending `detect_common.wgsl` for `fexp`/`log_ge1` and register-caching `R` DFL logits per side when `R ∈ 1..=32`) optionally pack inline DFL side moments and/or 4-side mean entropy (`STATS_MASK` `0..=3`, via `folo_gpu::detect_decode_sites_with_stats` and `detect_decode_sites_with_iou_stats`) alongside the 7-word candidate record plus a per-image overflow bitmask word (one bit per level, `1 << level`) |
 | multi-label candidates | `kernels::detect::{multi_label_candidates, multi_label_candidates_iou}` (`detect::{multi_label_candidates, multi_label_candidates_iou}` on tensors) | f32 (plus f32 or packed f16 `iou_raw`) → u32 | validation's NMS input (`det_candidates.wgsl`, shared by `det_candidates` and `det_candidates_iou`, both reading contiguous channel-major `[B, 4 + nc, A]` with no transpose): one thread per (image, anchor); `det_candidates_iou` reads raw `u32` bits for both `DEC` and `IOU` (packed 16-bit halfwords for `F16`, working without `shader-f16`), classifies `NaN`/`±Inf` in integer bits before float ops, and runs a single-evaluation 128-class chunk loop with a 4-word bitmask (`array<u32, 4>`) per chunk to reserve slots once per hitting chunk and emit `(anchor, class, raw_cls bits)` up to `cap` (the count keeps going so the host sees an overflow). Raw class probabilities are copied bit for bit (`det_candidates_iou` screens with a conservative `conf_guard` whose square is `>= 4 · f32::MIN_POSITIVE` so the host computes authoritative CPU `fuse_one_cls_iou` scores and exact thresholding); `folo_vision::nms::non_max_suppression_pairs` sorts them back to `(anchor, class)` order |
@@ -899,8 +974,11 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   `cargo bench -p folo-gpu --bench conv_model` times folo-n / folo-s's weakest forward convs, and with
   `FOLO_CONV_TUNE=1` every regular tile config at 1–8 chunks (on tensor cores: every tensor-core config, then the
   picked one at 1–8 chunks). 1×1 stride-1 convs (the pointwise GEMM) and depthwise
-  convs are not split; a strided 1×1 conv is implicit GEMM and is. For some single-image 3×3 layers
-  the dispatch also [halves the tile height](#fewer-rows-per-spatial-tile) while keeping the original K chunks.
+  convs are not split; a strided 1×1 conv is implicit GEMM and is. An unsplit conv whose output buffer is also one
+  of its inputs, and any conv whose output is also its bias or residual, writes to a pool buffer that is then
+  copied over the output, since one buffer cannot be bound read-only and writable at once. For some single-image
+  3×3 layers the dispatch also [halves the tile height](#fewer-rows-per-spatial-tile) while keeping the original
+  K chunks.
 - `CONV_MODE = 2` is the input gradient as a transposed conv: each thread owns one input pixel and, for
   `k = (c_out, kh, kw)`, reads the output-gradient pixel `((ih + PH - kh·DH) / SH, (iw + PW - kw·DW) / SW)` when
   the divisions are exact and in range (a strided conv leaves the rest zero); stride-1 windows of at most 32 taps
@@ -913,11 +991,11 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   and group count). `conv2d_subpixel_pack` packs the weight once into `[groups, 4·C_in/g, 4·C_out/g]` with row
   order `ci·4 + qy·2 + qx`, and the GEMM epilogue performs the 2×2 pixel shuffle directly into `dX` (aligned
   `vec4` stores when `W % 4 == 0`, scalar bounds-checked stores otherwise) with zero intermediate shuffle buffer —
-  2 dispatches instead of 5. Tensor cores always take this path (with `C64X128` for `M ≥ 128, N ≥ 1600`), while
-  the regular generator uses it for `C_in/g ≤ 32` and switches to tap-masked stride phases above that where
-  compute FLOPs (`1×` vs `16/9×`) dominate. Like WGSL shaders generally, this path assumes finite `dY` inputs:
-  out-of-phase taps in the packed 2×2 weight are `0.0`, so an `±inf` in an adjacent `dY` pixel can yield `NaN`
-  (`0 · inf`), whereas the CPU reference and stride-phase path skip out-of-phase taps.
+  2 dispatches instead of 5. Tensor cores always take this path (on `C64X128_S4` from 512 groups when 128 columns
+  do not pad, else on `C64X64`), while the regular generator uses it for `C_in/g ≤ 32` and switches to tap-masked
+  stride phases above that where compute FLOPs (`1×` vs `16/9×`) dominate. Like WGSL shaders generally, this path
+  assumes finite `dY` inputs: out-of-phase taps in the packed 2×2 weight are `0.0`, so an `±inf` in an adjacent
+  `dY` pixel can yield `NaN` (`0 · inf`), whereas the CPU reference and stride-phase path skip out-of-phase taps.
 - **Stride phases** (`CONV_MODE = 2` with `PHASE`): for other strided convs with dilation 1 (not depthwise), only
   the taps `kh ≡ (ih + PH) mod SH` (and likewise for `kw`) reach input row `ih`, so the plain transposed conv
   multiplies by zero for 3/4 of its `K` at 3×3 stride 2. The input pixels split into `SH·SW` phases by
@@ -934,7 +1012,7 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   each image's spatial plane is contiguous, so `dW = ∑_n dY_n · X_nᵀ`
   runs as a division-free batched per-image split-K `A·Bᵀ` GEMM over `K = H·W` with `vec4` loads on both `dY` and
   `X` when `H·W % 4 == 0` (using narrow `PW32`/`PW32X64`/`PW64X32` tiles on the regular generator and
-  `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C64X128` on tensor cores). When `splits > 1`,
+  `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C128X64_S4` on tensor cores). When `splits > 1`,
   `conv2d_wgrad_reduce` sums the f32 partial slabs into `gw` using a zero-barrier 4×-unrolled flat 1-D
   `@workgroup_size(64)` `vec4` path for wide weights (`(wn/4 ≥ 4096 && splits ≤ 256) || (wn/4 ≥ 2048 && splits ≤ 64)`)
   and an 8-column coalesced 256-thread reducer for smaller weights (1-barrier 32-wide `subgroupShuffleDown` in
@@ -942,7 +1020,7 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   falling back to `reduce_cols` when `wn % 4 != 0`).
 - **Wide pointwise weight gradients** keep the batch folded into K when per-image slabs exceed the cap.
   For ungrouped FOLO2-X projections at batch 32 (20×20 with 960, 1600 or 1920 inputs and 960 outputs,
-  or 40×40 with 1280 inputs and 640 outputs), the cooperative `C64X128` kernel uses `CONV_MODE = 3` with
+  or 40×40 with 1280 inputs and 640 outputs), the cooperative `C128X64_S4` kernel uses `CONV_MODE = 3` with
   `VEC_B`. Each lane reads four contiguous pixels per input channel and stages them in the same shared tile
   as the scalar window loader. The image index is computed per vector because a 32-pixel tile can span two
   400-pixel planes. The split boundaries, f32 partials and reduction order stay the same.
@@ -1646,17 +1724,18 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   `conv2d_backward_weight_as` send f16 gradients to its `CONV_MODE` 2 / 3 kernels (mixed-precision training,
   below). Depthwise convs and f32 keep the regular kernels; so do calls with an explicit `TileConfig`.
 - **Gradients (mixed-precision training).** 3×3 stride-2 dilation-1 input gradients run as the fused 2×2 sub-pixel
-  conv (`CONV_MODE = 1` with `SUBPIXEL` over `conv2d_subpixel_pack`, picking `C64X128` for `M ≥ 128, N ≥ 1600` or
-  `M ≥ 64, N ≥ 6400`);
+  conv (`CONV_MODE = 1` with `SUBPIXEL` over `conv2d_subpixel_pack`, tiles as in the occupancy rules below);
   non-depthwise unpadded 1×1 stride-1 dilation-1 input gradients run directly as a `TRANS_A` GEMM without a separate
   weight-transpose dispatch (on tensor cores when enabled and accepted, falling back to the regular `TRANS_A` GEMM if
   cooperative encoding declines); other input gradients use
   `CONV_MODE = 2` (tap-masked for stride-1 and stride-phase windows up to 32 taps). For weight gradients, 1×1
-  stride-1 unpadded convs that fit the per-image plan run as the division-free `vec4` per-image split-K `A·Bᵀ` GEMM (`CONV_MODE = 0`, `TRANS_B`
-  with `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C64X128` tiles, falling back to `C128X128` only when
+  stride-1 unpadded convs that fit the per-image plan run as the division-free `vec4` per-image split-K `A·Bᵀ` GEMM
+  (`CONV_MODE = 0`, `TRANS_B` with `C16X32` / `C16X64` / `C32X32` / `C32X64` / `C64X64` / `C128X64_S4` tiles, falling
+  back to `C128X128` only when
   64-row tiles exceed the 65,535 grid limit), and other convs run `CONV_MODE = 3` (with `PER_IMG` per-image
   split-K + hoisted column decoding up to 8 columns when `want ≥ N`, `C16X32` for `M ≤ 16, N ≤ 32` stems, `C16X64` /
-  `C32X32` / `C32X64` for other narrow weights, and `B_COL` column-major tiles), reducing f32 partial slabs through
+  `C32X32` / `C32X64` for other narrow weights, `C128X64_S4` for wide ones, and `B_COL` column-major
+  tiles), reducing f32 partial slabs through
   `conv2d_wgrad_reduce`. The loop bounds derive from `workgroup_id` and uniforms, so they stay uniform. The weight
   gradient is written as f32 (straight to the f32 master weight, no f16 rounding or overflow) or f16.
   `src/tests/coop_conv/` checks both against an f64 CPU reference with the bound below, on every conv shape
@@ -1685,38 +1764,62 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
   they are uniform per subgroup). `K` is walked 32 at a time (or 16 with `BK = 16` when `K <= 16`, e.g. the 12-channel
   SPD stem) with the f32 generator's scheme: the next `A` / `B` tiles are loaded into registers (vec4 when aligned;
   3×3 forward conv `B` gathered division-free via `(k * 7282) >> 16`, incremental tap stepping, and `(r * 11) >> 5`
-  when `K + BK <= 32768`) while the current ones, double-buffered f16 in workgroup memory (`DOUBLE_BUF = true` when
-  `K > BK`; single-buffered `As0`/`Bs0` only when `K <= BK` to halve shared memory and skip a dead second MMA) with 8
-  halves of padding per row, feed
+  when `K + BK <= 32768`) while the current ones, staged in workgroup memory (`DOUBLE_BUF`,
+  below) with 8 halves of padding per row, feed
   `coopLoadT` (row-major plain operands) or `coopLoad` (column-major `A_COL` / `B_COL` tiles for `TRANS_A`, `TRANS_B`,
   and `CONV_MODE = 3` weight gradients whenever they fit workgroup storage, eliminating scalar shared-memory scatters)
-  + `coopMultiplyAdd`; one barrier per step, skipped after the final `K` tile. Per-axis `CHECK_M` / `CHECK_N` /
+  + `coopMultiplyAdd`. For `T` steps along `K`, a double-buffered loop runs `T` workgroup barriers (one before the
+  first multiply, then one per step while the next tiles load) and a single-buffered one `2T − 1` (one after each
+  load and one after each multiply but the last). A side whose vec4 loads
+  are contiguous in its tile is staged as `array<vec4<f16>>`, one store per load instead of four; the others
+  stay `array<f16>`. (Do not stage as `u32` or f32 vectors: driver 621.01 then reads elements 0, 1, 4, 5, 8, 9, … of
+  each row.) Per-axis `CHECK_M` / `CHECK_N` /
   `CHECK_K` flags omit bounds checks on aligned dimensions. The K loop starts each half with a `break` check instead
   of wrapping it in an `if`, because naga treats values derived from the loop counter as non-uniform. Epilogue:
   cooperative matrices have no per-element access, so each subgroup stores one fragment at a time into its own
   1 KiB f32 scratch slice (synchronised per subgroup with `subgroupBarrier()` instead of workgroup-wide barriers in
   both GEMM and sub-pixel epilogues, since each subgroup owns a disjoint slice), and its 32 lanes apply `alpha`, bias
   and activation to 8 elements each and store them with bounds checks. Configs: 128×128 (4×2 fragments per subgroup,
-  256 threads), 64×128 (2×2, 256 threads), 64×64 (2×2, 128 threads / 4 subgroups, 23–24 KiB workgroup memory),
+  256 threads), 64×128 (2×2, 256 threads), `C64X128_S4` and `C128X64_S4` (2×4 and 4×2, 128 threads / 4 subgroups,
+  single-buffered, under 24 KiB), 64×64 (2×2, 128 threads / 4 subgroups, 23–24 KiB workgroup memory),
   32×128 (2×2, 128 threads / 4 subgroups), 32×64 (1×2, 128 threads), 32×32 (1×1, 128 threads, 14 KiB), 16×256
   (1×2, 256 threads) for wide `M ≤ 16` spatial planes, 16×64 (1×1, 128 threads) and 16×32 (1×1, 64 threads / 2
   subgroups, 10 KiB) for shallow and stem weight gradients; `coop::pick_config` picks by `M`, `N`, and occupancy for
   plain GEMMs (keeping narrow `N ≤ 32` / `N ≤ 64` and low-occupancy `M ≤ 16` on `C16X32` / `C16X64` and `M ≤ 32` on
   `C32X32` / `C32X64` even at high batch, using `C16X32` / `C32X32` whenever `64×64` tiling would yield fewer than 80
   workgroups, plus shared plain-GEMM Split-K via `kernels::gemm::split` for long-`K` low-occupancy shapes),
-  `pick_config_conv` / `pick_config_stride2_dx` pick for conv input gradients (with `C64X128` for stride-2
-  `M ≥ 128, N ≥ 1600` or `M ≥ 64, N ≥ 6400`), and weight gradients have `pick_config_weight_grad` /
-  `pick_config_pointwise_wgrad`. The forward convs (implicit GEMM, the 1×1 GEMM and the concatenation GEMM, routed or
-  through `coop::conv2d` without a config) pick through `coop::pick_config_conv` (`pick_config_conv_batched` for
-  batch-1 `C32X32` at `n <= 400, 17 <= m <= 512` and `C32X64` at `401 <= n <= 1600, 33 <= m <= 256`, keeping long-`K > 1152`
-  3×3 split-K layers on `pick_config_conv`) instead: the flat tiles for `M ≤ 32` as above (with `BK = 16` when
-  `K <= 16`), 64×128 for outputs of at least 128 channels per
-  group and 6400 pixels (80 px and up), 64×64 otherwise. Thin stride-1 3×3 F16 SiLU inference layers
+  `pick_config_conv` / `pick_config_stride2_dx` pick for conv input gradients (see the occupancy rules
+  below), and weight gradients have `pick_config_weight_grad` / `pick_config_pointwise_wgrad`. The forward convs
+  (implicit GEMM, the 1×1 GEMM and the concatenation GEMM, routed or through `coop::conv2d` without a config) pick
+  through `coop::pick_config_conv` (`pick_config_conv_batched` for batch-1 `C32X32` at `n <= 400, 17 <= m <= 512` and
+  `C32X64` at `401 <= n <= 1600, 33 <= m <= 256`, keeping long-`K > 1152` 3×3 split-K layers on `pick_config_conv`)
+  instead: the flat tiles for `M ≤ 32` as above (with `BK = 16` when
+  `K <= 16`), and otherwise 64×64 or a 128-thread 128-long tile as below. Thin stride-1 3×3 F16 SiLU inference layers
   (`C_out <= 8` or `C_in <= 8, C_out <= 16`, such as `16→8` and `8→16`) bypass tensor cores and run on
   `conv_halo_silu`; stride-2 RGB stems stay on `coop_gemm`. On folo-n / folo-s's convs at batch 16, 128×128 was never
   the fastest and 64×64 took 14–63% less time than it at 40 and 20 px and on the stride-2 convs; the switch raised
   folo-s's batch-16 f16 tensor-core forward throughput by 25% (pipelined; batch-1 GPU time unchanged;
   docs/notes/hill/r2-gpu-gemm.md, PR 3). 45–48 KiB of workgroup memory at 128×128.
+- **Occupancy.** With enough workgroups, single-buffered 128-thread groups under 24 KiB beat double-buffered
+  256-thread ones of up to 48 KiB by 1.4–1.7× on ViT forward and input-gradient GEMMs. The likely reason is that
+  several small groups share a shader core, so one multiplies while another stages its tiles. The thresholds
+  below were measured on an RTX 4080 SUPER (80 cores). Tiles, where 128 columns (or rows) must pad at most 10%
+  more than 64 (`fits_128`):
+  - Plain GEMMs, 1×1 convs and stride-2 sub-pixel input gradients take `C64X128_S4` from 512 of its groups
+    (`CROWDED`); 1×1 weight gradients take `C128X64_S4` under the same rule on their rows.
+  - Windowed forward convs and weight gradients gather `B` one tap at a time, so a tall `C128X64_S4` tile shares
+    each gather between more rows. Input gradients read the weight that way and take the wide `C64X128_S4`, which
+    may pad up to 15% at stride 1. Forward convs and stride-1 input gradients switch from 240 groups of the
+    larger tile (`BUSY`), windowed weight gradients at any count.
+  - Below those counts (batch 1, small planes) and where 128 would pad more, tiles stay 64×64 or smaller.
+  - A small output with `K ≥ 1536` keeps 64×64 tiles with split-K instead of 32×32 (`pick_gemm`), which more than
+    halves a ViT-S `proj` weight gradient. Below that depth the reduction costs more than the tiles save.
+
+  Buffering: every tile uses one buffer when `K ≤ BK`, and 128-thread tiles above 64×64 always do. For 64×64:
+  - GEMMs, 1×1 convs and weight gradients use two buffers below 512 groups and one from there (`double_buffered`).
+  - Windowed forward convs and input gradients use one buffer at any group count, except unsplit launches of
+    481–640 groups (401–640 for input gradients), which use two (`conv_double_buffered`). One buffer was up to 20%
+    slower in that range and up to 38% faster outside it.
 - **Accuracy.** Products of f16 values are exact in f32, so the only difference from the regular f16 kernels is
   the f32 summation order. `src/tests/coop.rs` checks the kernels against the f64 CPU on the same f16 inputs with a
   per-element bound of `K · 2^-23 · Σ|a·b|` (one ulp per addition, which also covers tensor cores that truncate
@@ -1731,9 +1834,9 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
 
 ## Benchmarks
 
-`cargo bench -p folo-gpu --bench gemm | conv | elementwise`. Times are wall-clock, best of three runs. Submissions
-go out in groups of 8 so the GPU runs while the CPU encodes. RTX 4080 SUPER, Vulkan, driver 621.01, release
-build:
+`cargo bench -p folo-gpu --bench gemm | tensor_core | conv | elementwise`. Times are wall-clock, best of three runs.
+Submissions go out in groups of 8 so the GPU runs while the CPU encodes. RTX 4080 SUPER, Vulkan, driver 621.01,
+release build:
 
 | GEMM | GFLOPS |
 |---|---|
@@ -1756,6 +1859,39 @@ build:
 | `f16` (no TC) Split-K DiT `w_down` `256×256×680` / `256×384×1024` (`Bᵀ`) | 41.32 / 58.78 | **16.38 / 26.99** | **2.52× / 2.18×** |
 | `f16` (TC) thin-`M` AdaLN `1×1536×256` / `1×2304×384` / `4×1536×256` (`Bᵀ`) | 9.77 / 13.16 / 9.59 | **5.70 / 7.09 / 4.49** | **1.71× / 1.86× / 2.14×** |
 | `f16` (TC) Split-K DiT `w_down` `256×256×680` / `256×384×1024` (`Bᵀ`) | 17.30 / 16.82 | **8.38 / 11.26** | **2.06× / 1.49×** |
+
+Tensor-core throughput at the shapes of a 640 px ViT + folo2-l AMP training step (`--bench tensor_core`), in TFLOP/s
+before → after single-buffered 128-thread tiles and `vec4<f16>` staging. The peak is about 104 TFLOP/s at 2.55 GHz.
+Best of 6–9 alternated runs per build, on a GPU shared with other jobs (runs started only when it was idle):
+
+| Shape (F16 in, B = 24, 640 px) | Forward | Input gradient | Weight gradient |
+|---|---|---|---|
+| ViT-S qkv 38496×384→1152 | 51.0 → **82.3** (1.61×) | 51.3 → **78.0** (1.52×) | 51.4 → **55.8** (1.08×) |
+| ViT-S proj 38496×384→384 | 53.9 → **81.9** (1.52×) | 53.8 → **79.4** (1.48×) | 26.6 → **68.8** (2.59×) |
+| ViT-S fc1 38496×384→1536 | 53.5 → **85.2** (1.59×) | 52.2 → **78.4** (1.50×) | 65.2 → **73.6** (1.13×) |
+| ViT-S fc2 38496×1536→384 | 52.8 → **84.6** (1.60×) | 54.0 → **83.1** (1.54×) | 65.6 → **71.9** (1.10×) |
+| ViT-B qkv 38496×768→2304 | 58.5 → **88.6** (1.51×) | 57.3 → **81.8** (1.43×) | 56.8 → **76.1** (1.34×) |
+| ViT-B proj 38496×768→768 | 55.0 → **85.0** (1.55×) | 55.3 → **81.9** (1.48×) | 66.6 → **73.8** (1.11×) |
+| ViT-B fc1 38496×768→3072 | 58.7 → **90.2** (1.54×) | 57.2 → **83.9** (1.47×) | 53.4 → **68.6** (1.28×) |
+| ViT-B fc2 38496×3072→768 | 57.8 → **88.5** (1.53×) | 58.0 → **84.7** (1.46×) | 52.7 → **68.8** (1.31×) |
+| 1×1 s1 896→256@80 | 68.1 → **78.8** (1.16×) | 65.8 → **83.3** (1.27×) | 41.8 → **48.9** (1.17×) |
+| 1×1 s1 480→384@80 | 69.0 → **86.5** (1.25×) | 64.0 → **75.6** (1.18×) | 47.2 → **51.9** (1.10×) |
+| 1×1 s1 576→384@40 | 67.2 → **72.8** (1.08×) | 75.5 → **77.5** (1.03×) | 47.0 → **57.7** (1.23×) |
+| 1×1 s1 768→384@20 | 55.9 → **67.8** (1.21×) | 64.2 → **74.3** (1.16×) | 49.9 → **61.5** (1.23×) |
+| 1×1 s1 48→128@160 | 20.5 → **19.9** (0.97×) | 21.0 → **20.6** (0.98×) | 10.6 → **10.4** (0.98×) |
+| 3×3 s1 128→128@80 | 61.2 → **78.7** (1.29×) | 55.0 → **57.9** (1.05×) | 60.4 → **73.5** (1.22×) |
+| 3×3 s1 192→192@40 | 56.7 → **72.1** (1.27×) | 49.3 → **55.2** (1.12×) | 52.5 → **63.3** (1.21×) |
+| 3×3 s1 192→192@20 | 40.4 → **46.4** (1.15×) | 36.4 → **39.9** (1.10×) | 46.0 → **57.4** (1.25×) |
+| 3×3 s1 256→64@80 | 52.5 → **67.4** (1.28×) | 53.7 → **57.3** (1.07×) | 58.2 → **64.7** (1.11×) |
+| 3×3 s2 48→48@320 | 32.5 → **42.5** (1.31×) | 28.3 → **34.9** (1.23×) | 25.2 → **30.7** (1.22×) |
+| 3×3 s2 48→96@160 | 35.9 → **51.2** (1.43×) | 33.1 → **39.8** (1.20×) | 27.7 → **37.3** (1.35×) |
+| 3×3 s2 256→256@80 | 52.9 → **77.4** (1.46×) | 35.6 → **42.7** (1.20×) | 52.5 → **68.7** (1.31×) |
+| 3×3 s2 384→384@40 | 45.4 → **61.7** (1.36×) | 29.1 → **40.1** (1.38×) | 52.6 → **68.2** (1.30×) |
+
+One-off measurement, with no benchmark in the repo: in a whole folo2-l + `dinov2_s_reg4` step (forward and backward
+at 640 px, F16 AMP, a mean loss instead of the real one, no optimizer), GPU time went from 86.9 to 71.5 ms at batch 8
+(1.22×, best of 3 runs) and from 177.8 to 161.7 ms at batch 16 (1.10×, best of 2). At batch 8 the GEMMs took 30.5 →
+21.2 ms and the convs 15.4 → 12.0 ms of it.
 
 | conv2d, N = 8, 80×80, 64 → 128 | ms | GFLOPS |
 |---|---|---|
@@ -1785,6 +1921,67 @@ build:
 | softmax rows of 1024 | 446 |
 | permute NCHW → NHWC / generic | 593 / 550 |
 | concat, upsample 2× | 590, 576 |
+
+### BatchNorm bands and depthwise row blocks
+
+**BatchNorm** reads its operands twice: once for the per-channel sums and once to write the output. At
+`[24, 64, 160, 160]` f16 the backward's `X`, `G` and `dX` take 225 MiB, far more than the 64 MB L2 of an RTX 4080 SUPER,
+so the second read goes to VRAM again. `kernels/norm/banded.rs` walks the channels in bands of about 40 MiB (a single
+channel larger than that is a band of its own). One dispatch writes band `k`'s output while it sums band `k + 1`, so
+`B` bands take `B + 1` dispatches, plus a small one for the per-channel results. Dispatch count is not what limits these
+layers: the same work in more dispatches is faster.
+
+The forward switches later (96 MiB) than the backward (80 MiB) because the conv that just ran left `X` in the cache.
+Both limits come from per-shape GPU timestamps of whole training steps on that one card; WebGPU does not report a cache
+size. The forward tries the single-dispatch tiers first and bands only what they leave: more than 25,600 `vec4` units
+per channel, or more than 6,400 with fewer than 64 channels. The backward bands everything above its limit that the
+register-cached tier does not take. At 100 MiB of `X + Y`, just above the forward's limit, results are mixed:
+`[8, 128, 160, 160]` went from 0.144 to 0.159 ms and `[16, 64, 160, 160]` from 0.524 to 0.488 ms.
+
+The sums keep the same `f32` accuracy as the streaming tier: Welford/Chan statistics of `x` minus the channel's first
+value. Every part of a channel uses that one anchor, so parts with different means still merge correctly far from zero.
+With subgroups, writing a band takes 2 barriers (merge the parts, publish the result) and the other roles take 1.
+
+**Depthwise row blocks** (`kernels/conv/dw_rows.rs`): one invocation computes 4 columns × 1, 2 or 4 rows of output and
+reads each source row it touches once, instead of once per tap row. Widths that are multiples of 4 use `vec4` loads.
+There is no workgroup memory in the forward and input gradient, and taps in the padding are skipped, not multiplied by
+zero. Stores of pixels (other widths) use blocks of 1 row (`kh ≤ 5`) or 2, because taller ones were slower. Weight
+gradients with any other stride or dilation read one pixel at a time. That costs windows with a vertical stride of 2 and
+a horizontal stride of 1 the `vec4` loads they had before; no model here has such a layer.
+
+`cargo bench -p folo-gpu --bench bn_dw_pool_train`, batch 24, 640 px, f16, RTX 4080 SUPER (Vulkan), ms before → after.
+The two builds ran alternately; each value is the best of three or four rounds on a shared GPU, so differences under 5%
+are noise:
+
+| BatchNorm + SiLU | forward | backward |
+|---|---|---|
+| `[24, 32, 320, 320]` | 0.749 → **0.575** (1.30×) | 1.223 → **0.784** (1.56×) |
+| `[24, 64, 320, 320]` | 1.482 → **1.160** (1.28×) | 2.420 → **1.583** (1.53×) |
+| `[24, 32, 160, 160]` | same kernel | 0.299 → **0.202** (1.48×) |
+| `[24, 64, 160, 160]` | 0.381 → **0.282** (1.35×) | 0.600 → **0.392** (1.53×) |
+| `[24, 128, 80, 80]` | same kernel | 0.302 → **0.192** (1.57×) |
+| `[24, 256, 80, 80]` | 0.375 → **0.276** (1.36×) | 0.612 → **0.386** (1.58×) |
+
+| Depthwise, stride 1 | forward | `dX` | `dW` |
+|---|---|---|---|
+| 3×3 `[24, 64, 160, 160]` | 0.346 → **0.272** | 0.364 → **0.268** | 0.276 → **0.249** |
+| 3×3 `[24, 128, 80, 80]` | 0.198 → **0.132** | 0.209 → **0.131** | 0.139 → **0.126** |
+| 5×5 `[24, 128, 80, 80]` | 0.247 → **0.131** | 0.264 → **0.132** | 0.185 → **0.148** |
+| 7×7 `[24, 128, 80, 80]` | 0.331 → **0.146** | 0.367 → **0.150** | 0.323 → **0.185** |
+| 5×5 `[24, 256, 40, 40]` | 0.128 → **0.033** | 0.098 → **0.035** | 0.094 → **0.044** |
+| 7×7 `[24, 512, 20, 20]` | 0.166 → **0.033** | 0.082 → **0.033** | 0.092 → **0.069** |
+
+GPU time of all BatchNorm layers in one real training step (f16 AMP, 640 px, tensor cores, best of 3 to 6 runs per side):
+
+| Model | BatchNorm forward, ms | BatchNorm backward, ms |
+|---|---|---|
+| `folo2-n`, batch 24 | 1.59 → 1.52 | 3.10 → **2.61** |
+| `folo2-s`, batch 16 | 2.08 → 1.96 | 4.09 → **3.37** |
+| `folo2-m`, batch 12 | 2.59 → 2.30 | 5.23 → **4.28** |
+| `folo2-l` + DINOv2-S, batch 8 | 1.13 → 1.08 | 2.14 → **1.81** |
+
+BatchNorm is a small part of those steps: the whole forward and backward gains about 3% on the CNNs and nothing
+measurable with the DINOv2-S backbone, which also uses the depthwise kernels for only 0.05 ms.
 
 ## Adding a kernel
 
@@ -1913,10 +2110,14 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   `folo_gpu::try_vit_qkv_flash_attn_key_mask`, `Tensor::peak_suppress`, accepting F16 activations
   with either F32 AMP master parameters/tables — zero host or cast round trips — or F16 parameters/tables, accumulating
   statistics and parameter gradients in F32 and casting trainable F16 parameter gradients back to F16); `optimizer_step` is the update kernel
-  (`Tensor::optimizer_step_`) and `optimizer_step_many` / `unscale_check_many` its multi-tensor form
-  (`Tensor::optimizer_step_many_`, `Tensor::unscale_check_many_`), which folo-nn's SGD, AdamW, EMA, gradient
-  accumulation and loss scaler use on the GPU: a folo-n step's 255 parameters take 16 dispatches per pass instead
-  of 255 (the AMP step's copy + unscale + SGD phase was 766 dispatches). After each `AdamW`, `Sgd`, or `MuSgd` step on
+  (`Tensor::optimizer_step_`), `optimizer_step_many` / `optimizer_step_many_hetero` / `unscale_check_many` /
+  `unscale_norm_clip_prepare` / `scaled_norm_many` its multi-tensor and fused AMP clipping forms
+  (`Tensor::optimizer_step_many_`, `Tensor::optimizer_step_many_hetero_`, `Tensor::unscale_check_many_`,
+  `Tensor::unscale_norm_clip_prepare_`, `Tensor::scaled_norm_many`), which folo-nn's SGD, AdamW (including
+  heterogeneous LLRD parameter groups), high-packing EMA (`ema_update_many` up to 30 pairs/dispatch), gradient
+  accumulation, clipping, and loss scaler use on the GPU: on a 505-tensor 14-LLRD ViT detector (`folo2-l + dinov2`),
+  fusing unscale + L2-norm + early-exit clipping, packing heterogeneous LLRD `AdamW` groups, and raising `EMA` packing
+  cuts the full AMP step from 210 to 101 dispatches and eliminates the second full-VRAM gradient pass. After each `AdamW`, `Sgd`, or `MuSgd` step on
   an `F16`-capable device, parameters that already held cached `F16` shadows are batch-repopulated via
   `Backend::cast_many_f32_to_f16` (`Tensor::prewarm_f16_caches`), replacing per-parameter lazy forward weight casts
   (e.g. refreshing all ~93 `folo-n` AMP conv weights/biases in 6 dispatches / `0.03 ms` with zero forward weight casts).
@@ -1965,8 +2166,8 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   multi-tensor readbacks and pipelined deferred vs synchronous readbacks.
 - **No round trips.** Kernels only encode; nothing waits until a download (`to_vec`, `item`, `to_device(Cpu)`)
   or `folo_core::backend::synchronize(dev)`. Uploads flush the open batch; they do not wait. A YOLOv8n-shaped
-  forward at batch 1 is 131 dispatches in one submission; forward + backward is about 2 200 dispatches in 3
-  submissions.
+  forward is 166 dispatches in 5 submissions; forward + backward is about 2 200 dispatches in 37 (`cargo bench -p
+  folo-gpu --bench backend`).
 - **Semantics.** The CPU backend is the reference and every op is tested against it (`src/tests/backend/`, with
   the tolerances stated there): stable sigmoid / softplus, Rust's NaN-ignoring `max` / `min`, C `powf`, rounding
   half away from zero, NaN-aware comparisons, first-index ties for max pooling, arg-reductions and top-k. Two
@@ -1996,7 +2197,7 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   `crates/folo-vision/tests/gpu/distill.rs`), and `folo_gpu::distill::{cwd_loss, vfm_cosine_loss}` run fused
   Channel-Wise neck feature KD and masked VFM cosine feature KD directly on native `F16`/`F32` tensors with zero
   `[B, C, H, W]` tape intermediates and zero host readbacks (wired transparently into `folo-vision`'s `cwd_loss` and
-  `vfm_cosine_loss`, tested in `crates/folo-gpu/tests/gpu/distill_feat.rs` and `crates/folo-vision/tests/gpu/distill.rs`), `folo_gpu::{try_ws_repconv_fold, ws_repconv_fold}` run single-dispatch forward & backward `WsQARepConv3x3` weight-space folding via stateless `Tensor::custom_op_no_saved` (zero intermediate allocations, zero `[C, C]` `eye` cache, zero saved tensors on the tape, zero-copy `dw3x3`, wired into `WsQARepConv3x3::effective_weight` and tested in `crates/folo-gpu/tests/gpu/ws_repconv.rs`), and differentiable `folo_gpu::{try_fdr_summary, try_fdr_film_silu, try_fdr_edge_sample}` fuse `LoopedFdrHead` DFL localization summaries, per-step FiLM+SiLU modulations, and 4-edge bilinear feature sampling forward and backward with native-dtype saved inputs and zero `[B, C, H, W]` intermediates (tested in `crates/folo-gpu/tests/gpu/fdr_train.rs` and `folo-vision`'s `model/v2/fdr/{summary,edge_sample}.rs`), while `folo_gpu::try_bilinear_pts_sample` fuses `SparseQueryRefiner`'s 9-point multi-scale bilinear sampling forward (single dispatch for contiguous F32/F16-capable inputs, zero transpose, zero 4× intermediate) and bit-exact deterministic backward with zero floating-point atomics (`Tensor::custom_op_only_saved`, tested in `crates/folo-gpu/tests/gpu/bilinear_pts.rs` and `folo-vision`'s `model/v2/sparse_refine/tests_gpu.rs`), and `folo_gpu::try_sparse_geo_bias` fuses `SparseQueryRefiner`'s pairwise 5-D geometric relation features and 2-layer SiLU bias MLP forward (single dispatch writing `[B, heads, N, N]` directly from `[B, N, 4]` boxes with zero `[B, N, N, 5]` / chunked intermediates) and atomic-free bitwise-deterministic backward (`Tensor::custom_op_only_saved` saving only compact `(boxes, w1, b1, w2)`, tested in `crates/folo-gpu/tests/gpu/sparse_geo_bias.rs` and `folo-vision`'s `model/v2/sparse_refine/tests_gpu.rs`).
+  `vfm_cosine_loss`, tested in `crates/folo-gpu/tests/gpu/distill_feat.rs` and `crates/folo-vision/tests/gpu/distill.rs`), `folo_gpu::{try_ws_repconv_fold, ws_repconv_fold}` run single-dispatch forward & backward `WsQARepConv3x3` weight-space folding via stateless `Tensor::custom_op_no_saved` (zero intermediate allocations, zero `[C, C]` `eye` cache, zero saved tensors on the tape, zero-copy `dw3x3`, wired into `WsQARepConv3x3::effective_weight` and tested in `crates/folo-gpu/tests/gpu/ws_repconv.rs`), and differentiable `folo_gpu::{try_fdr_summary, try_fdr_film_silu, try_fdr_edge_sample}` fuse `LoopedFdrHead` DFL localization summaries, per-step FiLM+SiLU modulations, and 4-edge bilinear feature sampling forward and backward with native-dtype saved inputs and zero `[B, C, H, W]` intermediates (tested in `crates/folo-gpu/tests/gpu/fdr_train.rs` and `folo-vision`'s `model/v2/fdr/{summary,edge_sample}.rs`), while `folo_gpu::try_bilinear_pts_sample` fuses `SparseQueryRefiner`'s 9-point multi-scale bilinear sampling forward (single dispatch for contiguous F32/F16-capable inputs, zero transpose, zero 4× intermediate) and bit-exact deterministic backward with zero floating-point atomics (`Tensor::custom_op_only_saved`, tested in `crates/folo-gpu/tests/gpu/bilinear_pts.rs` and `folo-vision`'s `model/v2/sparse_refine/tests_gpu.rs`), and `folo_gpu::try_sparse_geo_bias` fuses `SparseQueryRefiner`'s pairwise 5-D geometric relation features and 2-layer SiLU bias MLP forward (single dispatch writing `[B, heads, N, N]` directly from `[B, N, 4]` boxes with zero `[B, N, N, 5]` / chunked intermediates) and atomic-free bitwise-deterministic backward (`Tensor::custom_op_only_saved` saving only compact `(boxes, w1, b1, w2)`, tested in `crates/folo-gpu/tests/gpu/sparse_geo_bias.rs` and `folo-vision`'s `model/v2/sparse_refine/tests_gpu.rs`), and `folo_gpu::{try_sparse_cdn_decode, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss}` pair single-upload packed `DnBatch` staging (`10` host uploads `+ 1` GPU clear `→ 1` host upload, zero-copy offset views, `25 → 1` dispatches, `1.92–2.05 → 1.49 ms` (`1.28–1.38×`) at `B=24, N=100, nc=80`) with fused WebGPU-portable (`≤ 8` buffers, zero subgroups/atomics) CDN box+IoU and BCE/MAL/VFL/QFL classification loss forward/backward (cutting `B=24, N=100, nc=80, R=16, L=2` MAL/VFL/QFL from `4.16–5.66 ms` / `690–704` dispatches / `11.1–15.6 MB` tape VRAM down to `0.17–0.22 ms` (`19.5–32.4×`) / `16` dispatches / `0.02 MB` tape VRAM, and `L=3` MAL from `7.87–8.40 ms` / `1041` dispatches down to `0.24–0.26 ms` (`30.2–34.7×`) / `24` dispatches; ranges over two runs on an RTX 4080 SUPER while other builds used the CPU, so the times are upper estimates and the dispatch and VRAM counts are the stable figures; `cargo bench -p folo-gpu --bench cdn_loss`, tested in `crates/folo-gpu/tests/gpu/cdn_loss/{mod,edges}.rs` and `folo-vision`'s `model/v2/sparse_refine/{tests_cdn,tests_cdn_staging,tests_iter}.rs`).
 - **Staged uploads.** `GpuContext::stage(&[u8])` copies host data into a new mapped-at-creation staging buffer and
   touches neither the command batch nor the queue, so another thread can prepare the next batch while the GPU runs;
   `upload_staged` then encodes one buffer copy into a pooled buffer in stream order (no flush, no wait). The
@@ -2066,8 +2267,8 @@ and folo-s from 105 to 140 / 167 to 246, on a host shared with other jobs (alter
   residual convs (`conv2d_add`, `conv_halo_res`), 2× upsample convs (`conv2d_up2x`), `FlashAttention` (unmasked and key-padding masked),
   `qkv_qk_norm_rope2d`, `qk_rmsnorm_rope2d`, `vit_qkv_{split,pack_bwd}`, `vit_win_unpart_{fwd,bwd}`, `bias_act_{fwd,bwd_dx,bwd,bwd_db_finish}`, `softmax_bias_mask_fwd`, `layer_norm_adaln`, `norm_res_fwd`, `norm_res_train_fwd`, `norm_res_bwd_{dx,dwb}`, `gated_res_add`, `gated_res_bwd[_dd]`, `adagn_act` (GroupNorm + FiLM + activation), `swiglu`,
   BatchNorm + activation, `sppf_maxpool3`, `project_upcat2x`, `peak_suppress`, `fdr_summary`, `fdr_film_silu`, `conv1x1_sites_add`,
-  `ws_repconv_fold`, detection loss (`folo_gpu::detect`), multi-tensor gradient clipping (`norm_partials_many`, `scale_many`), and
-  multi-tensor optimizer updates (`optimizer_step_many`, `muon_step_many`); arbitrary un-specialised elementwise
+  `ws_repconv_fold`, `sparse_cdn_{decode,box,cls}`, detection loss (`folo_gpu::detect`), single-pass AMP unscale+clip (`unscale_check_and_norm_many`, `norm_scaled_{part,clip}`, `scale_many`), and
+  multi-tensor optimizer & EMA updates (`optimizer_step_many`, `optimizer_step_many_hetero`, `ema_update_many`, `muon_step_many`); arbitrary un-specialised elementwise
   compositions and cross-microbatch gradient accumulation remain separate memory passes.
 - Backend: strided convolution input gradients with dilation > 1 still run the transposed-conv GEMM over every
   tap (dilated strided convs keep the old path; the detector has none).

@@ -460,7 +460,6 @@ impl GpuContext {
                 flush_every: AtomicU32::new(
                     env_flush.unwrap_or(DEFAULT_FLUSH_INTERVAL).clamp(1, MAX_DISPATCHES_PER_BATCH),
                 ),
-                flush_every_override: AtomicBool::new(env_flush.is_some()),
                 wait_spin_ns: AtomicU64::new(wait_spin_ns),
                 profiler,
                 pipeline_cache,
@@ -471,6 +470,10 @@ impl GpuContext {
                 static_cache: Mutex::default(),
                 plan_epoch: AtomicU64::new(0),
                 plans_on: AtomicBool::new(!env_flag(super::ENV_NO_PLAN)),
+                #[cfg(not(target_arch = "wasm32"))]
+                submit_behind: AtomicBool::new(!env_flag(super::ENV_NO_SUBMIT_THREADS)),
+                #[cfg(not(target_arch = "wasm32"))]
+                submitter: Default::default(),
                 #[cfg(test)]
                 pipeline_sets: AtomicU64::new(0),
             }),

@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use smallvec::SmallVec;
 
-use super::{ConvGeom, with_tls_scratch};
+use super::{ConvGeom, scratch_limit, with_tls_scratch};
 use crate::cpu::gemm::{ColumnMap, NR};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::has_avx2;
@@ -141,9 +141,9 @@ impl ShiftedRows {
         let ([sy, sx], [ph, pw], [dy, dx]) = (g.p.stride, g.p.padding, g.p.dilation);
         let (h, w) = (g.h, g.w);
         let (hq, wq) = ((h + 2 * ph).div_ceil(sy), (w + 2 * pw).div_ceil(sx));
-        let plane = hq * wq;
+        let plane = checked_len(&[hq, wq]);
         // Odd number of 64-byte cache lines between planes to avoid L1 set aliasing.
-        let pstride = (plane.div_ceil(16) | 1) * 16;
+        let pstride = checked_len(&[plane.div_ceil(16) | 1, 16]);
 
         // Collect unique `(a, b)` stride phases sorted by `(a, b)` so column phases of the same `a` are adjacent.
         let mut phases: SmallVec<[(usize, usize); 16]> = SmallVec::new();
@@ -165,9 +165,11 @@ impl ShiftedRows {
                 taps.push(s * pstride + rs * wq + cs);
             }
         }
-        let per_ci = phases.len() * pstride;
+        let per_ci = checked_len(&[phases.len(), pstride]);
+        let len =
+            checked_len(&[planes.len(), per_ci]).checked_add(wq + NR).expect("conv scratch size overflows");
 
-        let mut buf = crate::cpu::alloc_uninit(planes.len() * per_ci + wq + NR);
+        let mut buf = crate::cpu::alloc_uninit(len);
         if narrow {
             assert!(matches!(w, 8 | 16) && h == w && hq == h + 2 && wq == w + 2 && phases.len() == 1);
         }
@@ -264,6 +266,23 @@ const SHIFTED_TASK: usize = 1 << 14;
 
 /// About the floats of one image's (one group's) [`ShiftedRows`] copy: its padded input planes.
 pub(super) fn shifted_scratch(g: &ConvGeom) -> usize {
-    let [sy, sx] = g.p.stride;
-    g.cg() * (g.h + 2 * g.p.padding[0] + sy) * (g.w + 2 * g.p.padding[1] + sx)
+    shifted_plane(g).unwrap_or(usize::MAX).saturating_mul(g.cg())
+}
+
+/// About the floats of one channel's padded plane, or `None` if that overflows.
+fn shifted_plane(g: &ConvGeom) -> Option<usize> {
+    let [h, w] = [(g.h, 0), (g.w, 1)]
+        .map(|(n, i)| g.p.padding[i].checked_mul(2)?.checked_add(n)?.checked_add(g.p.stride[i]));
+    h?.checked_mul(w?)
+}
+
+/// True if a [`ShiftedRows`] copy stays within [`scratch_limit`].
+pub(super) fn shifted_fits(g: &ConvGeom) -> bool {
+    shifted_plane(g).is_some_and(|plane| plane <= scratch_limit(g))
+}
+
+/// The product of `dims`. Panics if it overflows, which would undersize an allocation that raw pointers index.
+pub(super) fn checked_len(dims: &[usize]) -> usize {
+    let len = dims.iter().try_fold(1usize, |len, &d| len.checked_mul(d));
+    len.expect("conv scratch size overflows")
 }

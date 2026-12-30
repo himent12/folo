@@ -9,6 +9,7 @@ mod adaln_swiglu;
 mod batch_norm;
 mod conv;
 mod conv_cat;
+mod depthwise;
 mod elementwise;
 mod fixtures;
 mod group_norm;

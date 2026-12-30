@@ -1,5 +1,5 @@
 //! Bit-exact AVX2 fixed-point bilinear vertical row blend and horizontal interpolation kernels, shared by
-//! `warp.rs` and `resize.rs` / `letterbox.rs`.
+//! `warp.rs` and `resize/` / `letterbox.rs`.
 //!
 //! All intermediate sums match the scalar 11-bit fixed-point arithmetic bit for bit:
 //! - Vertical blend into padded `[R, G, B, 0]` `u32`s: `v[c*4 + ch] = top * (2048 - wy) + bot * wy`.

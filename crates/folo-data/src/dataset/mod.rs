@@ -90,6 +90,12 @@ pub trait Dataset: Send + Sync {
     fn image_path(&self, _index: usize) -> Option<&Path> {
         None
     }
+    /// The image file of sample `index`, when [`Dataset::get`] does no more than decode it with
+    /// [`crate::read_image`] and attach [`Dataset::boxes`] and [`Dataset::weights`]. The loader then reads the file
+    /// itself and decodes only the pixels that a sample shows. `None` (the default) makes it call `get`.
+    fn encoded_image(&self, _index: usize) -> Option<&Path> {
+        None
+    }
     /// Statistics over all samples (labels only; no image decoding).
     fn stats(&self) -> DatasetStats {
         DatasetStats::compute(self.class_names().len(), (0..self.len()).map(|i| self.boxes(i)), 0)
@@ -157,6 +163,9 @@ impl Dataset for FileDataset {
     }
     fn image_path(&self, index: usize) -> Option<&Path> {
         self.entries.get(index).map(|e| e.image.as_path())
+    }
+    fn encoded_image(&self, index: usize) -> Option<&Path> {
+        self.image_path(index)
     }
 }
 

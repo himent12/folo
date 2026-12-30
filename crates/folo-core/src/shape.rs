@@ -5,11 +5,42 @@ use smallvec::SmallVec;
 use crate::{Error, Result};
 
 /// Inline storage for dimension lists (up to rank 4 without heap allocation).
-pub type DimVec = SmallVec<[usize; 4]>;
+pub type DimVec = SmallVec<[usize; INLINE_RANK]>;
+
+const INLINE_RANK: usize = 4;
+
+/// `rank` entries computed by index, written straight into the inline buffer for the usual ranks.
+///
+/// Shapes and strides are copied for every view, result and graph edge. `SmallVec`'s own `clone` and `collect`
+/// push one element at a time through the growth check.
+#[inline]
+pub(crate) fn dims_from_fn(rank: usize, mut f: impl FnMut(usize) -> usize) -> DimVec {
+    if rank > INLINE_RANK {
+        return (0..rank).map(f).collect();
+    }
+    let mut buf = [0; INLINE_RANK];
+    for (i, d) in buf.iter_mut().enumerate().take(rank) {
+        *d = f(i);
+    }
+    DimVec::from_buf_and_len(buf, rank)
+}
+
+/// Copy a dimension list ([`dims_from_fn`]).
+#[inline]
+pub(crate) fn copy_dims(d: &[usize]) -> DimVec {
+    dims_from_fn(d.len(), |i| d[i])
+}
 
 /// Extent of each dimension of a tensor, outermost first (`[]` is a scalar).
-#[derive(Clone, PartialEq, Eq, Hash, Default)]
+#[derive(PartialEq, Eq, Hash, Default)]
 pub struct Shape(DimVec);
+
+impl Clone for Shape {
+    #[inline]
+    fn clone(&self) -> Self {
+        Shape(copy_dims(&self.0))
+    }
+}
 
 macro_rules! shape_fns {
     ($($($doc:literal)? $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
@@ -19,7 +50,7 @@ macro_rules! shape_fns {
 
 impl Shape {
     shape_fns! {
-        "Shape from a dimension slice." pub fn new(dims: &[usize]) -> Self { Shape(DimVec::from_slice(dims)) }
+        "Shape from a dimension slice." pub fn new(dims: &[usize]) -> Self { Shape(copy_dims(dims)) }
         "Rank-0 (scalar) shape." pub fn scalar() -> Self { Shape(DimVec::new()) }
         "Dimensions, outermost first." #[inline] pub fn dims(&self) -> &[usize] { &self.0 }
         "Number of dimensions." #[inline] pub fn rank(&self) -> usize { self.0.len() }
@@ -27,15 +58,15 @@ impl Shape {
         "Size of dimension `d` (negative counts from the end)." pub fn dim(&self, d: impl Dim) -> Result<usize> { Ok(self.0[d.to_index(self.rank(), "dim")?]) }
         "True if `self` can broadcast to `target`." pub fn broadcasts_to(&self, target: &Shape) -> bool { self.rank() <= target.rank() && self.0.iter().zip(&target.0[target.rank() - self.rank()..]).all(|(&a, &b)| a == b || a == 1) }
         pub(crate) fn dims_mut(&mut self) -> &mut DimVec { &mut self.0 }
-        pub(crate) fn with_dim(&self, d: usize, size: usize) -> Shape { let mut v = self.0.clone(); v[d] = size; Shape(v) }
+        pub(crate) fn with_dim(&self, d: usize, size: usize) -> Shape { let mut v = self.clone(); v.0[d] = size; v }
     }
 
     /// Row-major (C-contiguous) strides in elements.
     pub fn contiguous_strides(&self) -> DimVec {
-        let (mut strides, mut acc) = (DimVec::from_elem(0, self.rank()), 1);
-        for i in (0..self.rank()).rev() {
-            strides[i] = acc;
-            acc *= self.0[i];
+        let mut acc = 1;
+        let mut strides = copy_dims(&self.0);
+        for s in strides.iter_mut().rev() {
+            acc *= std::mem::replace(s, acc);
         }
         strides
     }
@@ -240,6 +271,11 @@ mod tests {
             (s.numel(), s.contiguous_strides().as_slice(), Shape::scalar().numel()),
             (24, &[12, 4, 1][..], 1)
         );
+        // Rank 6 is past the inline buffer.
+        let deep = Shape::new(&[2, 3, 1, 4, 5, 6]);
+        assert_eq!((deep.clone(), deep.rank()), (deep.clone(), 6));
+        assert_eq!(deep.contiguous_strides().as_slice(), [360, 120, 120, 30, 6, 1]);
+        assert_eq!(deep.with_dim(1, 7).dims(), [2, 7, 1, 4, 5, 6]);
         assert!(s.dim(-1).unwrap() == 4 && s.dim(3).is_err());
         assert_eq!([2, -1].resolve(12, "r").unwrap().dims(), &[2, 6]);
         assert!([5, -1].resolve(12, "r").is_err() && [-1, -1].resolve(12, "r").is_err());

@@ -3,6 +3,7 @@
 
 pub mod adagn;
 pub mod bilinear_pts;
+pub mod cdn_loss;
 pub mod fdr_edge;
 pub mod fdr_mhc;
 pub mod fdr_train;
@@ -18,6 +19,10 @@ pub use bilinear_pts::{
     BILINEAR_PTS_DEFAULT_BUCKETS, bilinear_pts_bwd_buckets, bilinear_pts_bwd_coords,
     bilinear_pts_bwd_default_buckets, bilinear_pts_bwd_feat, bilinear_pts_bwd_feat_with_buckets,
     bilinear_pts_fwd,
+};
+pub use cdn_loss::{
+    BufSlice, CdnBoxParams, CdnClsParams, sparse_cdn_box_bwd, sparse_cdn_box_fwd, sparse_cdn_cls_bwd,
+    sparse_cdn_cls_fwd, sparse_cdn_decode_bwd, sparse_cdn_decode_fwd,
 };
 pub use fdr_edge::{fdr_edge_sample_bwd, fdr_edge_sample_fwd};
 pub use fdr_mhc::{SitesBaseMode, channel_scale_f32_gate, conv1x1_sites_add, fdr_summary};
@@ -761,6 +766,13 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &sparse_geo_bias::SPARSE_GEO_BIAS_BWD_BOXES,
     &sparse_geo_bias::SPARSE_GEO_BIAS_BWD_PARAMS_PART,
     &sparse_geo_bias::SPARSE_GEO_BIAS_BWD_PARAMS_REDUCE,
+    &cdn_loss::SPARSE_CDN_DECODE_FWD,
+    &cdn_loss::SPARSE_CDN_DECODE_BWD,
+    &cdn_loss::SPARSE_CDN_BOX_FWD,
+    &cdn_loss::SPARSE_CDN_BOX_BWD,
+    &cdn_loss::SPARSE_CDN_CLS_FWD,
+    &cdn_loss::SPARSE_CDN_CLS_BWD,
+    &cdn_loss::SPARSE_CDN_REDUCE_SUM,
     &fdr_train::FDR_SUMMARY_BWD,
     &fdr_train::FDR_FILM_SILU_FWD,
     &fdr_train::FDR_FILM_SILU_BWD_DX_PART,

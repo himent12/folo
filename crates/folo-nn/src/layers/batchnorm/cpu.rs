@@ -133,7 +133,8 @@ pub(super) fn train_cpu_raw<const ACT: u8>(
         ACT_RELU => "batch_norm2d_relu",
         _ => "batch_norm2d",
     };
-    let y = Tensor::custom_op(name, &[x, gamma, beta], y, move |gy| {
+    // γ and β are already copied into `params`, and the output is not read.
+    let y = Tensor::custom_op_only_saved(name, &[x, gamma, beta], &[x], y, move |gy| {
         let gy = gy.contiguous()?;
         let (dx, dg, db) = gy.with_f32_slice(|gs| {
             xd.with_f32_slice(|xs| {

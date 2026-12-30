@@ -113,3 +113,32 @@ fn to_device_in_place_and_unsupported_fused_calls() {
     );
     assert!(z.backward().is_ok());
 }
+
+#[test]
+fn custom_op_never_records_on_the_callers_output_handle() -> Result<()> {
+    let x = Tensor::ones([2]).requires_grad_();
+    let double = |g: &Tensor| Ok(vec![Some(g.mul_scalar(2.0)?)]);
+    let record = [
+        |x: &Tensor, out: Tensor, f| Tensor::custom_op("op", &[x], out, f),
+        |x: &Tensor, out: Tensor, f| Tensor::custom_op_only_saved("op", &[x], &[], out, f),
+        |x: &Tensor, out: Tensor, f| Tensor::custom_op_no_saved("op", &[x], out, f),
+    ];
+    let constant = Tensor::ones([2]);
+    for op in record {
+        // A handle someone else holds stays a plain tensor; a leaf or a recorded output is cut from its graph.
+        let (shared, leaf) = (Tensor::ones([2]), Tensor::ones([2]).requires_grad_());
+        for out in [shared.clone(), leaf.clone(), leaf.mul_scalar(3.0)?] {
+            let y = op(&x, out.clone(), double)?;
+            assert!(y.id() != out.id() && y.same_storage(&out));
+            let grads = y.sum_all()?.backward()?;
+            assert_eq!((grads.len(), grads.get(&x).unwrap().to_vec::<f32>()?), (1, vec![2.0, 2.0]));
+            assert!(!op(&constant, out, double)?.requires_grad());
+        }
+        assert!(!shared.requires_grad() && shared.is_leaf() && leaf.requires_grad() && leaf.is_leaf());
+        // The only handle: the same storage comes back recorded.
+        let y = op(&x, Tensor::ones([2]), double)?;
+        assert!(y.requires_grad() && !y.is_leaf());
+        assert_eq!(y.sum_all()?.backward()?.get(&x).unwrap().to_vec::<f32>()?, [2.0, 2.0]);
+    }
+    Ok(())
+}

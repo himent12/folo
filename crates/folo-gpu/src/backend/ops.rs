@@ -465,6 +465,38 @@ impl Backend for GpuBackend {
         optim::optimizer_step_many(&self.ctx, &u, &many).core()
     }
 
+    fn optimizer_step_many_hetero(&self, items: &mut [OptimItem<'_>], steps: &[OptimStep]) -> Result<()> {
+        let _p = profile::scope(|| "optim_many_hetero".to_string());
+        if items.len() != steps.len() {
+            return Err(Error::InvalidArgument {
+                op: "optimizer_step_many_hetero",
+                msg: "items/steps length mismatch".into(),
+            });
+        }
+        let updates = steps
+            .iter()
+            .map(|s| optim_update(s).ok_or_else(|| not_supported("optimizer_step_many_hetero")))
+            .collect::<Result<Vec<_>>>()?;
+        let grads = items.iter().map(|it| self.dense(&it.grad)).collect::<Result<Vec<_>>>()?;
+        let many = items
+            .iter()
+            .zip(&grads)
+            .zip(updates)
+            .map(|((it, g), update)| -> Result<_> {
+                let (s0, s1) = self.state_pair(&it.state)?;
+                Ok(optim::ManyHeteroItem {
+                    p: self.storage_buf(it.param)?,
+                    g: g.raw(),
+                    s0,
+                    s1,
+                    n: it.grad.layout.numel(),
+                    update,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        optim::optimizer_step_many_hetero(&self.ctx, &many).core()
+    }
+
     fn unscale_check_many(
         &self,
         xs: &mut [&mut Storage],
@@ -475,6 +507,53 @@ impl Backend for GpuBackend {
         let _p = profile::scope(|| "unscale_many".to_string());
         optim::unscale_check_many(&self.ctx, &self.storage_bufs(xs, ns)?, factor, self.storage_buf(flag)?)
             .core()
+    }
+
+    fn unscale_norm_clip_prepare(
+        &self,
+        xs: &mut [&mut Storage],
+        ns: &[usize],
+        factor: f32,
+        max_norm: f32,
+    ) -> Result<(Storage, Storage, Storage)> {
+        let _p = profile::scope(|| "unscale_norm_clip_prepare".to_string());
+        let bufs = self.storage_bufs(xs, ns)?;
+        let n_part = optim::norm_partials_len(ns);
+        let part = self.alloc(CoreDType::F32, n_part.max(1) * 2)?;
+        // Allocate the outputs before encoding: a failure here must not leave the gradients already unscaled.
+        let (fin, f1, f2) =
+            (self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?);
+        let write_unscaled = factor != 1.0;
+        optim::unscale_check_and_norm_many(&self.ctx, &bufs, factor, write_unscaled, None, part.raw())
+            .core()?;
+        optim::reduce_scaled_norm_clip(
+            &self.ctx,
+            part.raw(),
+            n_part,
+            max_norm,
+            fin.raw(),
+            f1.raw(),
+            f2.raw(),
+        )
+        .core()?;
+        Ok((
+            self.wrap(CoreDType::F32, 1, fin),
+            self.wrap(CoreDType::F32, 1, f1),
+            self.wrap(CoreDType::F32, 1, f2),
+        ))
+    }
+
+    fn scaled_norm_many(&self, xs: &[View<'_>]) -> Result<Storage> {
+        let _p = profile::scope(|| "scaled_norm_many".to_string());
+        let dense = xs.iter().map(|v| self.dense(v)).collect::<Result<Vec<_>>>()?;
+        let bufs: Vec<_> = dense.iter().zip(xs).map(|(d, v)| (d.raw(), v.layout.numel())).collect();
+        let ns: Vec<usize> = bufs.iter().map(|b| b.1).collect();
+        let n_part = optim::norm_partials_len(&ns);
+        let part = self.alloc(CoreDType::F32, n_part.max(1) * 2)?;
+        optim::unscale_check_and_norm_many(&self.ctx, &bufs, 1.0, false, None, part.raw()).core()?;
+        let out = self.alloc(CoreDType::F32, 2)?;
+        optim::reduce_scaled_norm(&self.ctx, part.raw(), n_part, out.raw()).core()?;
+        Ok(self.wrap(CoreDType::F32, 2, out))
     }
 
     fn norm_partials_many(&self, xs: &[View<'_>], op: NormReduce, h: Option<View<'_>>) -> Result<Storage> {

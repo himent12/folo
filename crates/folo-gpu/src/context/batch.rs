@@ -44,6 +44,29 @@ impl std::ops::DerefMut for LockedBatch<'_> {
     }
 }
 
+/// A batch that takes no more work, and how much of the parameter arena it filled.
+pub(super) struct ClosedBatch {
+    pub encoder: wgpu::CommandEncoder,
+    pub chunk: usize,
+    pub cursor: u64,
+}
+
+impl Batch {
+    /// The parameter bytes of a closed batch per arena chunk: `chunk` full ones, then `cursor` bytes.
+    pub(super) fn written_params(
+        &self,
+        chunk: usize,
+        cursor: u64,
+    ) -> impl Iterator<Item = (&wgpu::Buffer, &[u8])> {
+        self.chunks
+            .iter()
+            .take(chunk + 1)
+            .enumerate()
+            .map(move |(i, c)| (&c.buf, &c.cpu[..if i == chunk { cursor } else { UNIFORM_CHUNK } as usize]))
+            .filter(|(_, bytes)| !bytes.is_empty())
+    }
+}
+
 macro_rules! timed {
     ($self:expr, $label:expr, $target:expr, $body:expr) => {{
         let mut prof = $self.profiler();
@@ -171,19 +194,40 @@ impl GpuContext {
         b.dispatches += 1;
         let every = self.inner.flush_every.load(Ordering::Relaxed);
         if b.dispatches >= b.limit.min(every) {
-            self.submit(b);
+            self.submit_behind(b);
             b.limit = (b.limit * 2).min(every);
         }
     }
 
-    pub(super) fn submit<'a>(&'a self, guard: &mut LockedBatch<'a>) -> Option<wgpu::SubmissionIndex> {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn submit_behind<'a>(&'a self, guard: &mut LockedBatch<'a>) -> bool {
+        self.submit(guard).is_some()
+    }
+
+    /// Ends the open batch: sweeps retired bind groups, closes the pass and frees the parameter arena for the next
+    /// batch. `None` when nothing is encoded.
+    pub(super) fn close_batch<'a>(&'a self, guard: &mut LockedBatch<'a>) -> Option<ClosedBatch> {
         if self.inner.retired.load(Ordering::Relaxed) {
             self.sweep_binds_locked(guard);
         }
         let b = &mut *guard.batch;
         b.pass = None;
         b.last_pipeline = None;
-        let mut enc = b.encoder.take()?;
+        let encoder = b.encoder.take()?;
+        b.dispatches = 0;
+        Some(ClosedBatch {
+            encoder,
+            chunk: std::mem::take(&mut b.chunk),
+            cursor: std::mem::take(&mut b.cursor),
+        })
+    }
+
+    /// Submits the open batch on this thread, after every batch handed to the submission threads.
+    pub(super) fn submit<'a>(&'a self, guard: &mut LockedBatch<'a>) -> Option<wgpu::SubmissionIndex> {
+        let Some(mut closed) = self.close_batch(guard) else {
+            self.drain_submits();
+            return None;
+        };
         // Both queue submission and the profiling wait can run user callbacks.
         // A plan can submit repeatedly while it holds one batch lock. Its first
         // guard keeps mapped bytes alive but cannot authorize work after loss.
@@ -194,27 +238,24 @@ impl GpuContext {
             guard.device_use.is_some()
         };
         let mut prof = self.profiler();
-        b.dispatches = 0;
-        let chunk = std::mem::take(&mut b.chunk);
-        let cursor = std::mem::take(&mut b.cursor);
-        if !available {
-            b.pending_staging_remap.clear();
+        let timed = prof.as_ref().filter(|_| available).and_then(|p| p.resolve(&mut closed.encoder));
+        // Encoding needs no order, so do it while the submission threads finish the batches before this one.
+        let commands = available.then(|| closed.encoder.finish());
+        self.drain_submits();
+        // A callback of one of those batches can have asked for destruction.
+        let Some(commands) = commands.filter(|_| !self.is_lost()) else {
+            guard.pending_staging_remap.clear();
             if let Some(p) = prof.as_mut() {
                 p.discard_pending();
             }
             return None;
+        };
+        for (buf, bytes) in guard.written_params(closed.chunk, closed.cursor) {
+            self.inner.queue.write_buffer(buf, 0, bytes);
         }
-        let timed = prof.as_ref().and_then(|p| p.resolve(&mut enc));
-        let used = if cursor == 0 { chunk } else { chunk + 1 };
-        for (i, c) in b.chunks.iter().enumerate().take(used) {
-            let len = if i == chunk { cursor } else { UNIFORM_CHUNK } as usize;
-            if len > 0 {
-                self.inner.queue.write_buffer(&c.buf, 0, &c.cpu[..len]);
-            }
-        }
-        let idx = self.inner.queue.submit([enc.finish()]);
+        let idx = self.inner.queue.submit([commands]);
         self.inner.stats.submissions.fetch_add(1, Ordering::Relaxed);
-        for (buf, generation) in b.pending_staging_remap.drain(..) {
+        for (buf, generation) in std::mem::take(&mut guard.pending_staging_remap) {
             self.recycle_staging(buf, generation);
         }
         if let (Some(p), Some(bytes)) = (prof.as_mut(), timed) {
