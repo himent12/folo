@@ -95,7 +95,7 @@ async fn start_experiment(
 /// Router mounted under `/api/world`.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/envs", get(handler!(sync | s | Ok(WorldEnvList { envs: s.worlds()?.list_envs()? }))))
+        .route("/envs", get(handler!(json | s | Ok(WorldEnvList { envs: s.worlds()?.list_envs()? }))))
         .route("/rl/experiments", post(start_experiment).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/rl/experiments/{id}",
@@ -254,7 +254,7 @@ async fn run_events(
     State(st): St,
     ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let sub = st.store.worlds()?.subscribe_run_sse(&id)?;
+    let sub = blocking(&st, move |s| s.worlds()?.subscribe_run_sse(&id)).await?;
     Ok(sse_response(&st, world_sse_frames(sub)))
 }
 

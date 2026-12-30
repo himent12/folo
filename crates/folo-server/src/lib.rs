@@ -382,6 +382,7 @@ impl Server {
             .layer(CompressionLayer::new().quality(GZIP_LEVEL).compress_when(
                 DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream")),
             ))
+            .layer(axum::middleware::from_fn_with_state(routes::compress_slots(), routes::compress_large))
             .layer(cors);
         if check_host {
             router = router.layer(axum::middleware::from_fn_with_state(allow_hosts, guard_host));

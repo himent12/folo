@@ -1,33 +1,25 @@
-//! A run's history: event subscriptions, cached metrics, streaming logs, and crash reconciliation.
+//! A run's history: event subscriptions, cached metrics, log pages, and crash reconciliation.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::SystemTime;
 
-use folo_api::{Epoch, LogLevel, LogLine, RunEvent, RunLogs, RunMetrics, Step};
+use folo_api::{Epoch, RunEvent, RunLogs, RunMetrics, Step};
 use serde::Deserialize;
 
 use crate::error::Result;
 use crate::store::{
     LogsQuery, MetricsQuery, RunSseStream, RunSseSubscription, SseFrame, Subscription, weak_status_resync,
 };
-use crate::util::{fnv1a, lock_m, parse_rfc3339, rfc3339, unix_now};
+use crate::util::{lock_m, parse_rfc3339, rfc3339, unix_now};
 
 use super::entry::{model_metrics, status_event};
-use super::{RunFile, Runs, best_from_ckpt, merge_best};
-
-const HASH_WINDOW: u64 = 512;
+use super::follow::{Follow, trim_line};
+use super::{RunFile, Runs, best_from_ckpt, logs, merge_best};
 
 #[derive(Default)]
 pub(super) struct MetricsCache {
-    offset: u64,
-    file_len: u64,
-    modified: Option<SystemTime>,
-    prefix_hash: u64,
-    tail_hash: u64,
+    follow: Follow,
     parsed: ParsedMetrics,
     #[cfg(test)]
     pub(super) full_parses: u64,
@@ -57,16 +49,6 @@ struct StatusTag<'a> {
 struct ResumeTag {
     #[serde(default)]
     epoch: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct LogLineCheck<'a> {
-    #[serde(borrow, rename = "t")]
-    _t: Cow<'a, str>,
-    #[serde(rename = "level")]
-    _level: LogLevel,
-    #[serde(borrow, rename = "message")]
-    _message: Cow<'a, str>,
 }
 
 impl ParsedMetrics {
@@ -136,12 +118,19 @@ impl ParsedMetrics {
             self.steps.last().map_or(0, |s| s.step)
         };
         let start = q.after_step.map_or(0, |after| self.steps.partition_point(|s| s.step <= after));
-        let mut steps: Vec<Step> = if legacy_hide {
-            self.steps[start..].iter().copied().filter(|s| s.epoch <= completed).collect()
+        let every = q.every.max(1);
+        let (mut steps, mut latest) = (Vec::new(), None);
+        if every == 1 && !legacy_hide {
+            steps.extend_from_slice(&self.steps[start..]);
         } else {
-            self.steps[start..].to_vec()
-        };
-        for &s in tail {
+            for s in self.steps[start..].iter().filter(|s| !legacy_hide || s.epoch <= completed) {
+                latest = Some(s);
+                if s.step.is_multiple_of(every) {
+                    steps.push(*s);
+                }
+            }
+        }
+        for s in tail {
             if s.step <= last {
                 continue;
             }
@@ -150,24 +139,20 @@ impl ParsedMetrics {
             }
             last = s.step;
             if q.after_step.is_none_or(|a| s.step > a) {
-                steps.push(s);
+                latest = Some(s);
+                if s.step.is_multiple_of(every) {
+                    steps.push(*s);
+                }
             }
         }
-        if q.every > 1 {
-            let latest = steps.last().map(|s| s.step);
-            steps.retain(|s| s.step % q.every == 0 || Some(s.step) == latest);
-        }
+        // The newest step is always part of the answer.
+        steps.extend(latest.filter(|s| !s.step.is_multiple_of(every)));
         let ep_start = q.after_epoch.map_or(0, |after| self.epochs.partition_point(|e| e.epoch <= after));
         RunMetrics { steps, epochs: self.epochs[ep_start..].to_vec() }
     }
 }
 
 impl MetricsCache {
-    fn reset(&mut self) {
-        (self.offset, self.file_len, self.modified, self.prefix_hash, self.tail_hash) = (0, 0, None, 0, 0);
-        self.parsed = ParsedMetrics::default();
-    }
-
     fn read_select(
         &mut self,
         path: &Path,
@@ -177,74 +162,27 @@ impl MetricsCache {
         q: &MetricsQuery,
     ) -> RunMetrics {
         let Ok((mut file, meta)) = File::open(path).and_then(|f| f.metadata().map(|m| (f, m))) else {
-            self.reset();
+            (self.follow, self.parsed) = Default::default();
             return self.parsed.select_with_tail(epochs_done, waiting_resume, tail, q);
         };
-        let (file_len, modified) = (meta.len(), meta.modified().ok());
-        let can_reuse = self.offset > 0
-            && file_len >= self.offset
-            && !(file_len == self.file_len && modified != self.modified)
-            && verify_windows(&mut file, self.offset, self.prefix_hash, self.tail_hash);
-        if !can_reuse {
-            self.reset();
+        if !self.follow.holds(&mut file, &meta) {
+            (self.follow, self.parsed) = Default::default();
             #[cfg(test)]
             {
                 self.full_parses += 1;
             }
         }
-
-        let (mut trailing, old_offset) = (None, self.offset);
-        if file_len > self.offset && file.seek(SeekFrom::Start(self.offset)).is_ok() {
-            let (mut reader, mut buf) = (BufReader::new(&mut file), Vec::new());
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) if buf.ends_with(b"\n") => {
-                        self.offset += n as u64;
-                        self.parsed.apply_line(trim_line(&buf));
-                    }
-                    Ok(_) => {
-                        trailing = Some(std::mem::take(&mut buf));
-                        break;
-                    }
-                }
+        let unfinished = self.follow.read_new(&mut file, &meta, |_, line| self.parsed.apply_line(line));
+        // Most unfinished lines are half written and say nothing yet: only a complete one is worth the copy.
+        match unfinished.as_deref().map(trim_line) {
+            Some(line) if serde_json::from_slice::<EventTag<'_>>(line).is_ok() => {
+                let mut snapshot = self.parsed.clone();
+                snapshot.apply_line(line);
+                snapshot.select_with_tail(epochs_done, waiting_resume, tail, q)
             }
-        }
-        (self.file_len, self.modified) = (file_len, modified);
-        if self.offset != old_offset && self.offset > 0 {
-            self.prefix_hash = hash_slice(&mut file, 0, self.offset.min(HASH_WINDOW)).unwrap_or(0);
-            let tail_start = self.offset.saturating_sub(HASH_WINDOW);
-            self.tail_hash = hash_slice(&mut file, tail_start, self.offset - tail_start).unwrap_or(0);
-        }
-
-        if let Some(last_line) = trailing {
-            let mut snapshot = self.parsed.clone();
-            snapshot.apply_line(trim_line(&last_line));
-            snapshot.select_with_tail(epochs_done, waiting_resume, tail, q)
-        } else {
-            self.parsed.select_with_tail(epochs_done, waiting_resume, tail, q)
+            _ => self.parsed.select_with_tail(epochs_done, waiting_resume, tail, q),
         }
     }
-}
-
-fn trim_line(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-fn hash_slice(file: &mut File, start: u64, len: u64) -> Option<u64> {
-    let mut buf = [0u8; HASH_WINDOW as usize];
-    let n = usize::try_from(len).ok()?.min(buf.len());
-    file.seek(SeekFrom::Start(start)).ok()?;
-    file.read_exact(&mut buf[..n]).ok()?;
-    Some(fnv1a(&buf[..n]))
-}
-
-fn verify_windows(file: &mut File, offset: u64, prefix_hash: u64, tail_hash: u64) -> bool {
-    let tail_start = offset.saturating_sub(HASH_WINDOW);
-    hash_slice(file, 0, offset.min(HASH_WINDOW)) == Some(prefix_hash)
-        && hash_slice(file, tail_start, offset - tail_start) == Some(tail_hash)
 }
 
 impl Runs {
@@ -289,63 +227,16 @@ impl Runs {
         }
     }
 
-    /// Streams log lines selected by `q` for run `id`.
+    /// Reads the log lines selected by `q` for run `id`.
     pub fn logs(&self, id: &str, q: &LogsQuery) -> Result<RunLogs> {
         let e = self.get(id)?;
         drop(e.lock_live()?);
-        let logs = read_logs(&e.dir.join("log.jsonl"), q);
+        let logs = logs::read_logs(&e.log_index, &e.dir.join("log.jsonl"), q);
         if logs.total == 0 {
             drop(e.lock_live()?);
         }
         Ok(logs)
     }
-}
-
-pub(super) fn read_logs(path: &Path, q: &LogsQuery) -> RunLogs {
-    let Ok(file) = File::open(path) else { return RunLogs { lines: Vec::new(), total: 0 } };
-    let (mut reader, mut buf, mut total) = (BufReader::new(file), Vec::new(), 0u64);
-    let mut after_lines = Vec::with_capacity(if q.after.is_some() { q.limit.min(1024) } else { 0 });
-    let mut ring: VecDeque<Vec<u8>> =
-        VecDeque::with_capacity(if q.after.is_none() { q.limit.min(1024) } else { 0 });
-
-    loop {
-        buf.clear();
-        if !matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
-            break;
-        }
-        let line = trim_line(&buf);
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(after) = q.after {
-            if total < after || after_lines.len() >= q.limit {
-                if serde_json::from_slice::<LogLineCheck>(line).is_ok() {
-                    total += 1;
-                }
-            } else if let Ok(parsed) = serde_json::from_slice::<LogLine>(line) {
-                after_lines.push(parsed);
-                total += 1;
-            }
-        } else if serde_json::from_slice::<LogLineCheck>(line).is_ok() {
-            total += 1;
-            if q.limit > 0 {
-                if ring.len() == q.limit {
-                    let mut slot = ring.pop_front().expect("ring non-empty");
-                    slot.clear();
-                    slot.extend_from_slice(line);
-                    ring.push_back(slot);
-                } else {
-                    ring.push_back(line.to_vec());
-                }
-            }
-        }
-    }
-    let lines = if q.after.is_some() {
-        after_lines
-    } else {
-        ring.iter().filter_map(|raw| serde_json::from_slice::<LogLine>(raw).ok()).collect()
-    };
-    RunLogs { lines, total }
 }
 
 pub(super) fn reconcile(file: &mut RunFile, dir: &Path) {
@@ -393,7 +284,8 @@ pub(super) fn read_metrics(path: &Path) -> RunMetrics {
 mod tests {
     use super::*;
     use crate::runs::tests::{
-        epoch_ev, make_epoch_map, sample_run, status_ev, step_ev, test_runs, write_valid_checkpoint,
+        epoch_ev, make_epoch_map, make_step, sample_run, status_ev, step_ev, test_runs,
+        write_valid_checkpoint,
     };
     use crate::runs::{RunEntry, Runs, append_line, mark_resume, now};
     use crate::throughput::Throughput;
@@ -427,6 +319,30 @@ mod tests {
         assert_eq!(after.steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2, 4]);
         assert_eq!(after.steps[2].loss.total, 1.2);
         assert_eq!(after.epochs.iter().map(|e| e.epoch).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn thinned_steps_are_every_nth_of_all_steps_and_the_newest() {
+        let steps =
+            |r: std::ops::Range<u64>| r.map(|s| make_step(s as u32 / 10 + 1, s, 1.0)).collect::<Vec<_>>();
+        let parsed = ParsedMetrics { steps: steps(1..48), ..Default::default() };
+        // `waiting` hides the steps after the last completed epoch, and `tail` continues, overlaps or leaves a gap.
+        for (waiting, tail) in
+            [(false, 48..48), (false, 40..53), (false, 50..53), (true, 48..48), (true, 28..53)]
+        {
+            for after_step in [None, Some(0), Some(29), Some(47), Some(50), Some(99)] {
+                let select = |every| {
+                    let q = MetricsQuery { every, after_step, after_epoch: None };
+                    parsed.select_with_tail(3, waiting, &steps(tail.clone()), &q).steps
+                };
+                for every in [2, 7, 100] {
+                    let mut want = select(1);
+                    let newest = want.last().map(|s| s.step);
+                    want.retain(|s| s.step % every == 0 || Some(s.step) == newest);
+                    assert_eq!(select(every), want, "{waiting} {tail:?} {after_step:?} {every}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -547,7 +463,7 @@ mod tests {
         append_line(&cloud_log, r#"{"t":"2026-01-01T00:00:01Z","level":"info","message":"recovered"}"#);
         assert_eq!(read_metrics(&cloud_metrics).steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(
-            read_logs(&cloud_log, &LogsQuery::last(10))
+            logs::read_logs(&Default::default(), &cloud_log, &LogsQuery::last(10))
                 .lines
                 .iter()
                 .map(|l| l.message.as_str())

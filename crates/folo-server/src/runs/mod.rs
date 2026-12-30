@@ -1,9 +1,11 @@
 //! Training runs of the real store: persisted `<data dir>/runs/<id>/`, FIFO queue, and single worker thread.
 //!
-//! Files: `queue`, `train`, `entry`, `history`, `registry`, `resume`, `tests`.
+//! Files: `queue`, `train`, `entry`, `history`, `logs`, `follow`, `registry`, `resume`, `tests`.
 
 mod entry;
+mod follow;
 mod history;
+mod logs;
 mod queue;
 pub use queue::CheckpointSnapshot;
 pub(crate) use queue::{not_queued_err, queue_move_log};
@@ -189,6 +191,7 @@ pub struct RunEntry {
     dir: PathBuf,
     state: Mutex<RunState>,
     metrics_cache: Mutex<history::MetricsCache>,
+    log_index: Mutex<logs::LogIndex>,
     tx: broadcast::Sender<RunEvent>,
     sse_tx: broadcast::Sender<crate::store::SseFrame>,
     stop: Arc<AtomicBool>,

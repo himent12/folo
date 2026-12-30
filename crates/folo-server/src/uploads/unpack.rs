@@ -1,6 +1,6 @@
 //! Streaming tar archive extraction, path validation, case-folding collision detection, and partial-file cleanup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -18,10 +18,38 @@ fn bad_rel(p: &Path) -> Error {
     invalid(format!("{}: only relative paths inside the dataset folder are accepted", p.display()))
 }
 
+/// Most folders remembered at a time by [`Folders`].
+const MAX_FOLDERS: usize = 1024;
+
+/// Folders this archive already has files in. Nothing else writes below the root and nothing in it is removed, so they
+/// need no second look for the next file: datasets have thousands of files in a handful of folders.
+#[derive(Default)]
+struct Folders(HashSet<PathBuf>);
+
+impl Folders {
+    fn has(&self, rel: &Path) -> bool {
+        rel.parent().is_some_and(|dir| self.0.contains(dir))
+    }
+
+    fn add(&mut self, rel: &Path) {
+        if self.0.len() == MAX_FOLDERS {
+            self.0.clear();
+        }
+        self.0.extend(rel.parent().map(Path::to_path_buf));
+    }
+}
+
+fn check_clash(root: &Path, rel: &Path, dir: bool) -> Result<()> {
+    file_folder_clash(root, rel, dir).map_or(Ok(()), |clash| {
+        Err(invalid(format!("{clash} is both a file and a folder in the archive; rename one and pack again")))
+    })
+}
+
 pub(super) fn unpack(pipe: &Arc<Pipe>, root: &Path) -> Result<()> {
     let mut archive = tar::Archive::new(PipeReader(pipe.clone()));
     let mut buf = vec![0u8; 64 * 1024];
     let mut files: HashMap<String, String> = HashMap::new();
+    let mut folders = Folders::default();
     for entry in archive.entries().map_err(unreadable)? {
         let mut entry = entry.map_err(unreadable)?;
         let kind = entry.header().entry_type();
@@ -33,10 +61,9 @@ pub(super) fn unpack(pipe: &Arc<Pipe>, root: &Path) -> Result<()> {
         if !path.starts_with(root) {
             return Err(bad_rel(&rel));
         }
-        if let Some(clash) = file_folder_clash(root, &rel, kind.is_dir()) {
-            return Err(invalid(format!(
-                "{clash} is both a file and a folder in the archive; rename one and pack again"
-            )));
+        let known_folder = (kind.is_file() || kind.is_contiguous()) && folders.has(&rel);
+        if !known_folder {
+            check_clash(root, &rel, kind.is_dir())?;
         }
         if kind.is_dir() {
             std::fs::create_dir_all(&path).map_err(|e| io_error("creating", &path, e))?;
@@ -54,7 +81,17 @@ pub(super) fn unpack(pipe: &Arc<Pipe>, root: &Path) -> Result<()> {
                 )));
             }
             pipe.reading(&name);
-            write_entry(&mut entry, &path, &name, &mut buf)?;
+            if known_folder {
+                // A folder in the file's place is only noticed when the file cannot be made.
+                write_entry(&mut entry, &path, &name, &mut buf)
+                    .or_else(|e| check_clash(root, &rel, false).and(Err(e)))?;
+            } else {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| io_error("creating", dir, e))?;
+                }
+                write_entry(&mut entry, &path, &name, &mut buf)?;
+                folders.add(&rel);
+            }
             pipe.read();
         } else {
             let what = if kind.is_symlink() {
@@ -72,7 +109,7 @@ pub(super) fn unpack(pipe: &Arc<Pipe>, root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn entry_path(entry: &tar::Entry<impl Read>) -> Result<PathBuf> {
+fn entry_path(entry: &tar::Entry<impl Read>) -> Result<PathBuf> {
     let raw = entry.path().map_err(|e| invalid(format!("an entry's name is not a path: {e}")))?;
     let mut parts = Vec::new();
     for c in raw.components() {
@@ -137,15 +174,7 @@ fn folded(rel: &Path) -> String {
         .join("/")
 }
 
-pub(super) fn write_entry(
-    entry: &mut tar::Entry<impl Read>,
-    path: &Path,
-    name: &str,
-    buf: &mut [u8],
-) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| io_error("creating", dir, e))?;
-    }
+fn write_entry(entry: &mut tar::Entry<impl Read>, path: &Path, name: &str, buf: &mut [u8]) -> Result<()> {
     let res = (|| -> Result<()> {
         let mut file = std::fs::File::create(path).map_err(|e| io_error("creating", path, e))?;
         let mut left = entry.size();

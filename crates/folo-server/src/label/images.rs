@@ -321,6 +321,13 @@ impl Labeler {
         let job = self.job(id)?;
         let at = q.path.as_deref().map(|p| images_at(&job, p)).transpose()?;
         let state = job.live()?;
+        if q.status.is_none() && q.reviewed.is_none() && q.ids.is_none() && at.is_none() {
+            // Every image passes: a page needs no look at the others.
+            let (records, start) = (&state.file.images, usize::try_from(q.offset).unwrap_or(usize::MAX));
+            let limit = usize::try_from(q.limit).unwrap_or(usize::MAX);
+            let images = records.iter().skip(start).take(limit).map(|r| state.image(r)).collect();
+            return Ok(LabelImagePage { total: records.len() as u64, images });
+        }
         let (mut total, mut images) = (0u64, Vec::new());
         for r in state.file.images.iter().filter(|r| {
             q.status.is_none_or(|s| s == state.status(r))

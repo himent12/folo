@@ -1,7 +1,8 @@
 //! HTTP handlers for every endpoint of `docs/API.md`.
 //!
-//! [`api`] is the `/api` router. Handlers parse the request, call [`Store`] (via [`blocking`] when touching disk or
-//! CPU), and turn the answer into JSON, SSE, or bytes; errors leave as [`Error`]. Files by area:
+//! [`api`] is the `/api` router. Handlers parse the request, call [`Store`] via [`blocking`] (it touches the disk, uses
+//! the CPU or waits for a lock that is held while something is written), and turn the answer into JSON, SSE, or bytes;
+//! errors leave as [`Error`]. Files by area:
 //! - `system`: `/health`, `/system`, `/system/throughput`, `/system/benchmark` (plus [`system::Preparation`]);
 //! - `assets`: `/datasets*`, `/models*`, plus shared `serve_image` and `serve_weights`;
 //! - `infer`: `/models/{id}/profile`, `/val`, `/predict*`;
@@ -9,14 +10,10 @@
 //! - `bench_label`: `/label/*` and `/bench/*` with live SSE;
 //! - `world`: `/world/*` (envs, datasets, runs + SSE, models, sessions);
 //! - `rl`: `/rl/*` (agents, base models, procedural envs + agent generation + preview, RL runs + SSE, policies);
+//! - `large`: serializing and compressing large JSON answers off the async workers;
 //! - `mod.rs`: `/uploads*`, `/cloud/*`, shared response/ETag/SSE helpers, and `404`/`405` fallbacks.
 
 macro_rules! handler {
-    (@call sync $st:ident, |$s:ident| $b:expr) => {{
-        let $s: &dyn crate::store::Store = &*$st.store;
-        let v: crate::error::Result<_> = $b;
-        Ok::<_, crate::error::Error>(axum::Json(v?))
-    }};
     (@call $k:ident $st:ident, |$s:ident| $b:expr) => {
         crate::routes::$k(&$st, move |$s| $b).await
     };
@@ -93,6 +90,7 @@ macro_rules! handler {
 mod assets;
 mod bench_label;
 mod infer;
+mod large;
 mod rl;
 mod runs;
 pub(crate) mod system;
@@ -108,9 +106,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use folo_api::{
-    CloudConnectionList, CloudInstanceList, CloudProviderList, ConnectCloud, CreateUpload, Upload,
-};
+use folo_api::{CloudConnectionList, CloudInstanceList, CloudProviderList, ConnectCloud, CreateUpload};
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -121,6 +117,7 @@ use crate::store::{SseFrame, Store};
 use crate::uploads::MAX_PART_BYTES;
 
 pub(crate) use assets::{serve_image, serve_weights};
+pub(crate) use large::{compress_large, compress_slots};
 
 pub(super) type St = State<AppState>;
 pub(super) type Path1 = ApiPath<String>;
@@ -158,7 +155,7 @@ pub fn api() -> Router<AppState> {
         .route("/uploads/{id}/complete", post(handler!(created | s, id | s.complete_upload(id))))
         .route(
             "/cloud/providers",
-            get(handler!(sync | s | Ok(CloudProviderList { providers: s.cloud_providers()? }))),
+            get(handler!(json | s | Ok(CloudProviderList { providers: s.cloud_providers()? }))),
         )
         .route(
             "/cloud/connections",
@@ -202,7 +199,7 @@ async fn upload_part(
     State(st): St,
     ApiPath((id, n)): ApiPath<(String, u32)>,
     ApiBytes(bytes): ApiBytes,
-) -> Result<Json<Upload>> {
+) -> Result<Response> {
     json(&st, move |s| s.upload_part(&id, n, bytes)).await
 }
 
@@ -217,18 +214,20 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| Error::internal(format!("task failed: {e}")))?
 }
 
-pub(super) async fn json<T: Send + 'static>(
-    st: &AppState,
-    f: impl FnOnce(&dyn Store) -> Result<T> + Send + 'static,
-) -> Result<Json<T>> {
-    Ok(Json(blocking(st, f).await?))
-}
-
-pub(super) async fn created<T: Serialize + Send + 'static>(
+pub(super) async fn json<T: Serialize>(
     st: &AppState,
     f: impl FnOnce(&dyn Store) -> Result<T> + Send + 'static,
 ) -> Result<Response> {
-    Ok((StatusCode::CREATED, Json(blocking(st, f).await?)).into_response())
+    blocking(st, move |s| f(s).map(large::json_answer)).await
+}
+
+pub(super) async fn created<T: Serialize>(
+    st: &AppState,
+    f: impl FnOnce(&dyn Store) -> Result<T> + Send + 'static,
+) -> Result<Response> {
+    let mut res = json(st, f).await?;
+    *res.status_mut() = StatusCode::CREATED;
+    Ok(res)
 }
 
 pub(super) async fn no_content(

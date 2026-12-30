@@ -85,7 +85,8 @@ labeling jobs send `reload` followed by a fresh `job` snapshot; benchmarks send 
   ┌──────────────────────────────────────────────────────────────────────┐
   │ Middleware (outer → inner, Server::with_embedded in lib.rs)          │
   │  TraceLayer (no headers/query) → log_request → guard_host (loopback) │
-  │  → CorsLayer → CompressionLayer (skip octet-stream) → guard_origin   │
+  │  → CorsLayer → compress_large → CompressionLayer (skip octet-stream) │
+  │  → guard_origin                                                      │
   └───────────────────┬──────────────────────────────┬───────────────────┘
                       │ /api/*                       │ /* (fallback)
                       ▼                              ▼
@@ -94,7 +95,7 @@ labeling jobs send `reload` followed by a fresh `job` snapshot; benchmarks send 
                       │
                       ▼
            routes::api() handlers
-             ├── request/response ──► direct Store call or routes::blocking (spawn_blocking)
+             ├── request/response ──► routes::blocking (spawn_blocking): the Store call and its JSON
              ├── SSE streams (/runs/{id}/events, /label/jobs/{id}/events, /bench/benchmarks/{id}/events,
              │      /world/runs/{id}/events, /rl/runs/{id}/events)
              │      └── subscribe via Store / service ──► initial snapshot + tokio::sync::broadcast
@@ -177,6 +178,13 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   refuses to start instead, naming it (`RealStore::check_layout`).
 - The trainer's event sink is `RunEntry::on_event` (`runs/entry.rs`): it updates the run, persists what matters and
   forwards each event to SSE subscribers through a per-run broadcast channel (`Runs::subscribe`, `runs/history.rs`).
+- `GET /runs/{id}/metrics` and `/logs` answer from the files. Both remember per run how far they read and go on from
+  there (`runs/follow.rs`); a file that was replaced or cut short is read again from its start. FOLO only appends to
+  them: an edit in place by another program is only noticed in the first or last 512 bytes read, or while the file keeps
+  its length. The same goes for a longer replacement where the system has no reliable file ID (such as Windows on ReFS).
+  Metrics stay parsed in memory. Of a log only every 64th line's position is kept (`runs/logs.rs`; at most 4,096
+  positions, 32 KiB per run: longer logs keep every 128th, 256th, ...), and the lines of the asked page are read from
+  disk.
 - `RunEntry::execute` is the one claim-execute-publish path, shared by local and cloud runs.
 - A stop (`Runs::stop`) sets the run's flag, which the trainer checks after each batch and before each epoch, and logs
   `runs::STOP_REQUESTED`. One that comes after the last batch changes nothing (the run ends `completed` with all its
@@ -337,7 +345,8 @@ layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.m
 
 ## Serving latency
 `cargo bench -p folo-server --bench serving` starts servers on loopback ports and times whole requests from a plain
-socket client. Name sections to run only those: `-- sse predict json images recheck`. Medians of five runs, each
+socket client. Name sections to run only those: `-- sse predict json images recheck
+logs metrics thumbs label upload`. Medians of five runs, each
 alternated with the revision before the change (Windows 11, 28 hardware threads, built with `--profile fast`, on a PC
 that other builds were using too, so read the ratios rather than the milliseconds):
 
@@ -348,6 +357,27 @@ that other builds were using too, so read the ratios rather than the millisecond
 | run metrics, gzip (888 KB of JSON) | 26.8 ms, 112 KB | 12.0 ms, 116 KB |
 | page of 1,000 images, gzip (340 KB of JSON) | 14.3 ms, 50.7 KB | 6.9 ms, 53.4 KB |
 
+Long histories and busy servers, medians of four alternated pairs (same PC, again shared with other builds):
+
+| Request | Before | After |
+|---|---:|---:|
+| run log of 100,000 lines: newest 500 | 23.9 ms | 1.2 ms |
+| the same: 500 lines from the middle | 21.1 ms | 1.1 ms |
+| the same: poll that finds nothing new | 20.9 ms | 0.2 ms |
+| the same: append one line and poll for it | 24.3 ms | 4.5 ms |
+| metrics of 100,000 steps, `every=100` | 3.3 ms | 1.5 ms |
+| the same: poll while the last line is half written | 1.4 ms | 0.2 ms |
+| `/health` while 4 clients load all 100,000 steps with gzip | 51.5 ms | 0.3 ms |
+| `/health` while 4 clients read a 10,000-image labeling job and one edits it | 4.2 ms | 0.3 ms |
+| dataset upload, 8,001 files in 411.7 MB, all parts (one of the four pairs was slower) | 3.8 s | 3.1 s |
+
+- **Logs** are read through an index of line positions (`runs/logs.rs`). The first request for a run still reads the
+  whole file.
+- **Busy servers**: handlers make their JSON on the blocking pool, and answers of 64 KiB or more are compressed there too
+  (`routes/large.rs`), one per CPU thread at a time. Before, both ran on the async workers, which then answered nobody
+  else. The large answers themselves take as long as before with gzip and about 6% longer without it. The thread switch
+  adds at most about 0.05 ms to small ones that used to skip it, such as `GET /label/jobs/{id}`.
+- **Dataset uploads** no longer check a file's folders again when the archive already has a file there.
 - **Checks** gain from parallel file system calls. The files were in the system's cache; a cold disk or a network share
   was not measured.
 - **gzip** runs at level 4 (`GZIP_LEVEL` in `lib.rs`). The table times whole requests, including the query, the JSON and

@@ -40,6 +40,7 @@ impl RunEntry {
                 alive_written: None,
             }),
             metrics_cache: Mutex::default(),
+            log_index: Mutex::default(),
             tx,
             sse_tx,
             stop: Arc::new(AtomicBool::new(false)),

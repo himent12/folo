@@ -3,12 +3,12 @@
 
 use std::convert::Infallible;
 
+use axum::Router;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
-use axum::{Json, Router};
 use folo_api::{
     CreateRlEnvRequest, GenerateRlEnvsRequest, LabelAgentList, RegisterRlBaseModel, RlBaseModelList,
     RlEnvDifficulty, RlEnvList, RlEnvSource, RlEvent, RlPolicyList, RlRunConfig, RlRunList,
@@ -90,7 +90,7 @@ fn parse_opt_enum<T>(
         .transpose()
 }
 
-async fn list_envs(State(st): St, ApiQuery(q): ApiQuery<RlEnvsQuery>) -> Result<Json<RlEnvList>> {
+async fn list_envs(State(st): St, ApiQuery(q): ApiQuery<RlEnvsQuery>) -> Result<Response> {
     let filter = RlEnvFilter {
         source: parse_opt_enum(
             q.source.as_deref(),
@@ -140,7 +140,7 @@ async fn run_events(
     State(st): St,
     crate::error::ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let sub = st.store.rl()?.subscribe_run_sse(&id)?;
+    let sub = blocking(&st, move |s| s.rl()?.subscribe_run_sse(&id)).await?;
     Ok(sse_response(&st, rl_sse_frames(sub)))
 }
 

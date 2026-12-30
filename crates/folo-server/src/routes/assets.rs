@@ -14,7 +14,7 @@ use crate::error::{ApiJson, ApiPath, ApiQuery, Error, Result};
 use crate::store::{DynamicAxes, ImageData, ImageQuery, IssueQuery, Store, WeightsBody, WeightsFormat};
 
 use super::{
-    Path1, St, WEIGHTS_CHUNK, bad_query, blocking, clamp_limit, conditional_response, invalid_body,
+    Path1, St, WEIGHTS_CHUNK, bad_query, blocking, clamp_limit, conditional_response, invalid_body, large,
     sha256_etag,
 };
 
@@ -136,17 +136,12 @@ where
     Ok(conditional_response(headers, &etag, cache, false, img.content_type, img.bytes))
 }
 
+/// `value` as a JSON answer with an `ETag`: hashes what it serializes, so call it on the blocking pool.
 fn cached_json(value: &impl Serialize, headers: &HeaderMap) -> Result<Response> {
     let bytes =
         serde_json::to_vec(value).map_err(|e| Error::internal(format!("serializing JSON response: {e}")))?;
-    Ok(conditional_response(
-        headers,
-        &sha256_etag(true, &[&bytes]),
-        "no-cache",
-        true,
-        "application/json",
-        bytes,
-    ))
+    let etag = sha256_etag(true, &[&bytes]);
+    Ok(large::mark(conditional_response(headers, &etag, "no-cache", true, "application/json", bytes)))
 }
 
 #[derive(Serialize)]
@@ -162,22 +157,28 @@ struct ModelListWithArch<'a> {
 }
 
 async fn list_models(State(st): St, headers: HeaderMap) -> Result<Response> {
-    let entries = blocking(&st, |s| s.list_models_with_arch()).await?;
-    let models = entries.iter().map(|(model, arch_name)| ModelWithArch { model, arch_name }).collect();
-    cached_json(&ModelListWithArch { models }, &headers)
+    blocking(&st, move |s| {
+        let entries = s.list_models_with_arch()?;
+        let models = entries.iter().map(|(model, arch_name)| ModelWithArch { model, arch_name }).collect();
+        cached_json(&ModelListWithArch { models }, &headers)
+    })
+    .await
 }
 
 async fn get_model(State(st): St, ApiPath(id): Path1, headers: HeaderMap) -> Result<Response> {
-    let (model, arch) = blocking(&st, move |s| s.get_model_with_arch(&id)).await?;
-    let mut res = cached_json(&ModelWithArch { model: &model, arch_name: &arch }, &headers)?;
-    if let Ok(val) = HeaderValue::from_str(&arch) {
-        res.headers_mut().insert(HeaderName::from_static("x-folo-arch"), val);
-    }
-    Ok(res)
+    blocking(&st, move |s| {
+        let (model, arch) = s.get_model_with_arch(&id)?;
+        let mut res = cached_json(&ModelWithArch { model: &model, arch_name: &arch }, &headers)?;
+        if let Ok(val) = HeaderValue::from_str(&arch) {
+            res.headers_mut().insert(HeaderName::from_static("x-folo-arch"), val);
+        }
+        Ok(res)
+    })
+    .await
 }
 
 async fn model_eval(State(st): St, ApiPath(id): Path1, headers: HeaderMap) -> Result<Response> {
-    cached_json(&blocking(&st, move |s| s.model_eval(&id)).await?, &headers)
+    blocking(&st, move |s| cached_json(&s.model_eval(&id)?, &headers)).await
 }
 
 #[derive(Deserialize)]
