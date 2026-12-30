@@ -26,7 +26,7 @@ import { archFromCli, isFolo2Arch } from '$lib/arch';
 import { beforeTraining, cloudGpu, phaseTitle, phaseWhat, providerName } from '$lib/cloud';
 import { media } from '$lib/design/tokens';
 import { fallbackNotice, runEvalSource, scoresTitle } from '$lib/evaluated';
-import { ago, deviceName, eta } from '$lib/format';
+import { ago, deviceName, eta, exactTime } from '$lib/format';
 import { FROM_SCRATCH_META, origin } from '$lib/lineage';
 import { isOom } from '$lib/oom';
 import { href, router } from '$lib/router';
@@ -64,7 +64,7 @@ import { ACTIVE, RunModel } from './run/runModel';
 import Samples from './run/Samples';
 import { DeleteRun, stopDescription, stoppedToast } from './run/StopRun';
 import { WarningsLog } from './run/warnings';
-import { exactTime, usePhone, useSystem, useRouteParam } from './routeUi';
+import { usePhone, useSystem, useRouteParam } from './routeUi';
 
 type Section = 'pr' | 'lr' | 'samples' | 'classes' | 'logs' | 'cloud' | 'config';
 const NO_CLASSES: string[] = [];

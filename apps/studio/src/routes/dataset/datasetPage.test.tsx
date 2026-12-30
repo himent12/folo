@@ -11,7 +11,7 @@ import { toast } from '$lib/ui/toast';
 import Dataset from '../Dataset';
 import { btn, onTeardown, openRoute, readSource, resetSubcase, settle, setupHub, stubDialogEnv, teardownRoute, textOf } from '../routeTestHarness.testing';
 import { RemoveDialog } from './DatasetCurateCli';
-import ImageGrid, { ImagePager } from './ImageGrid';
+import ImageGrid, { frameBatch, ImagePager } from './ImageGrid';
 import Inspector from './Inspector';
 import StatsTab, { DatasetInsights, IssueList } from './StatsTab';
 import {
@@ -473,6 +473,23 @@ describe('Dataset toolbar controls, Insights/CLI, IssueList, StatsTab, RemoveDia
 });
 
 describe('ImageGrid visible-over-overscan thumbnail priority & async open cancellation', () => {
+  it('runs one frame request per scroll step, drops cancelled callbacks, and keeps later work out of a running frame', () => {
+    let id = 0; const frames = new Map<number, FrameRequestCallback>(), ran: string[] = [], cancelled: number[] = [];
+    const frame = () => { const now = [...frames.values()]; frames.clear(); for (const f of now) f(0); };
+    vi.stubGlobal('requestAnimationFrame', (f: FrameRequestCallback) => (frames.set(++id, f), id)); vi.stubGlobal('cancelAnimationFrame', (n: number) => { cancelled.push(n); frames.delete(n); });
+    try {
+      const next = frameBatch(), add = (seq: number, name: string) => next(seq, () => void ran.push(name));
+      const offA = add(1, 'a'); add(1, 'b'); const offC = add(1, 'c'); offA(); expect(frames.size).toBe(1);
+      frame(); expect([ran, frames.size]).toEqual([['b', 'c'], 0]); offC(); expect(cancelled).toEqual([]);
+      const offD = add(1, 'd'); offD(); offD(); expect(frames.size).toBe(0);
+      add(1, 'e'); expect(frames.size).toBe(1); const offF = add(2, 'f'); add(2, 'g'); expect([...frames.keys()]).toEqual([id - 1, id]); offF();
+      ran.length = 0; frame(); expect(ran).toEqual(['e', 'g']);
+      ran.length = 0; next(2, () => { ran.push('h'); add(2, 'i'); }); frame(); expect([ran, frames.size]).toEqual([['h'], 1]); frame(); expect(ran).toEqual(['h', 'i']);
+      ran.length = cancelled.length = 0; const offJ = next(2, () => { ran.push('j'); offJ(); }); frame(); expect([ran, cancelled]).toEqual([['j'], []]);
+      next(2, () => { throw new Error('tile'); }); expect(frame).toThrow('tile'); add(2, 'k'); frame(); expect(ran).toEqual(['j', 'k']);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   const saved = hub.api; let gridTop = 0;
   beforeEach(() => {
     vi.useFakeTimers(); gridTop = 0;
@@ -491,7 +508,9 @@ describe('ImageGrid visible-over-overscan thumbnail priority & async open cancel
     const { container, unmount } = render(() => <ImageGrid pager={pager} classes={['car']} density="m" boxes={false} only={null} onopen={() => {}} />);
     try {
       flushSync(); await vi.advanceTimersByTimeAsync(40); flushSync(); requested.length = 0;
-      await scrollToRow(10); const immediate = [...requested];
+      const frames = vi.spyOn(globalThis, 'requestAnimationFrame');
+      try { await scrollToRow(10); expect(frames.mock.calls.length).toBeLessThan(6); } finally { frames.mockRestore(); } // One per tile makes 17.
+      const immediate = [...requested];
       expect([immediate.length > 0, immediate.every((id) => idxOf(id) >= 40 && idxOf(id) < 52)]).toEqual([true, true]);
       await vi.advanceTimersByTimeAsync(20); flushSync();
       expect([requested.length > immediate.length, requested.some((id) => idxOf(id) < 40), requested.some((id) => idxOf(id) >= 52)]).toEqual([true, true, true]);

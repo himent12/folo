@@ -181,7 +181,9 @@ Opening a page still loads it on demand. A screen sets its breadcrumbs with `set
   or passed no byte for `STREAM_SILENCE_MS` (45 s: three keep-alives missed); each reopening asks its view to read the
   history again (`reconnect`). `LiveRun` (`live.ts`, a run's
   `GET /api/runs/{id}/events`), `LiveLabelJob` (`liveLabel.ts`) and `LiveBench` (`liveBench.ts`) subscribe before they
-  fetch history and merge the two; `LiveRun` publishes new steps once per animation frame (`version`).
+  fetch history and merge the two; `LiveRun` publishes new steps once per animation frame (`version`). A resumed run
+  replays steps it already held: each one cuts the held history back to its position (`applyReplay`), and a step past the
+  end only appends.
 - **Run list:** the shell polls it every 2 s (`src/lib/shell/RunWatch.tsx`, `runList.ts`) for the sidebar's live row
   and the toast when a run ends.
 - **Offline:** `src/lib/api/reach.ts` hears every request and stream and sets `hub.offline`; screens then show what
@@ -252,6 +254,8 @@ docs site generate their theme from the same file on their next build (`design/R
 - Icons: `import X from '$icons/x'` (lucide). Their data is vendored in `framework/icons/lucide.json`;
   `node framework/tools/icons.mjs --add` vendors a newly imported one (`npm run check` fails until it is).
 - A source file starts with a comment saying what it holds.
+- Dates and numbers go through `src/lib/format.ts`, which keeps its `Intl` formatters: `toLocaleString` with options builds
+  a new one on every call (about 60 µs), which a table or a log of hundreds of rows feels.
 
 ## Screenshot parity and performance
 

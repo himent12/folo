@@ -195,6 +195,34 @@ export class ImagePager {
 
 const NO_BOXES: never[] = [];
 
+/**
+ * Collects callbacks for the next animation frame and runs them in one frame callback, so the tiles they mount share one
+ * flush and, as nothing else writes between, one layout. A frame request per tile forces a layout per tile. A new `seq`
+ * (a scroll step) starts a new batch behind the frame requests made before it, as the grid's own measurement must run
+ * first.
+ */
+export function frameBatch() {
+  let open: { seq: number; fns: Set<() => void>; id: number; fired: boolean } | null = null;
+  return (seq: number, fn: () => void): (() => void) => {
+    if (open?.seq !== seq) {
+      const next = { seq, fns: new Set<() => void>(), id: 0, fired: false };
+      next.id = requestAnimationFrame(() => {
+        next.fired = true;
+        if (open === next) open = null;
+        try { for (const f of next.fns) f(); } finally { next.fns.clear(); }
+      });
+      open = next;
+    }
+    const batch = open;
+    batch.fns.add(fn);
+    return () => {
+      if (!batch.fns.delete(fn) || batch.fns.size || batch.fired) return;
+      cancelAnimationFrame(batch.id);
+      if (open === batch) open = null;
+    };
+  };
+}
+
 export default function ImageGrid(props: {
   pager: ImagePager; classes: readonly string[]; density: Density; boxes: boolean;
   only: ReadonlySet<number> | null; onopen: (index: number, id: string) => void; reveal?: { i: number } | null;
@@ -209,6 +237,7 @@ export default function ImageGrid(props: {
     else void props.pager.at(i).then((loaded) => loaded && seq === openSeq && props.onopen(i, loaded.id));
   };
 
+  const nextFrame = frameBatch();
   const tile = (i: () => number, inView: () => boolean, scrollSeq: () => number) => {
     const img = computed(() => props.pager.get(i())), initImg = untrack(() => img.get()), initOn = untrack(inView) && !!initImg;
     let readyKey = initOn ? `${initImg.id}:${untrack(() => props.pager.revisionOf(i()))}` : '', last: ImageInfo | undefined;
@@ -220,8 +249,7 @@ export default function ImageGrid(props: {
       if (inView() || typeof requestAnimationFrame === 'undefined') { readyKey = key; ready.set(true); return; }
       if (readyKey === key && ready.peek()) return;
       const seq = scrollSeq(); ready.set(false);
-      const id = requestAnimationFrame(() => { if (untrack(scrollSeq) === seq) { readyKey = key; ready.set(true); } });
-      return () => cancelAnimationFrame(id);
+      return nextFrame(seq, () => { if (untrack(scrollSeq) === seq) { readyKey = key; ready.set(true); } });
     });
     const im = () => (last = img.get() ?? last)!;
     return (

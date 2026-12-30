@@ -3,8 +3,26 @@ import { unitTop } from './charts/domain';
 
 const cache = new Map<number, Intl.NumberFormat>();
 const nf = (digits: number) => cache.get(digits) ?? (cache.set(digits, new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })), cache.get(digits)!);
+const hoursFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 const ok = (x: number | null | undefined): x is number => x !== null && x !== undefined && Number.isFinite(x);
 const parseDate = (iso: string | null | undefined): Date | null => { if (!iso) return null; const d = new Date(iso); return Number.isNaN(d.getTime()) ? null : d; };
+const DATE_STYLES = {
+  date: { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false },
+  exact: { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false },
+  clock: { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false },
+  minute: { hour: '2-digit', minute: '2-digit', hour12: false },
+} as const satisfies Record<string, Intl.DateTimeFormatOptions>;
+const dateFormats = new Map<keyof typeof DATE_STYLES, Intl.DateTimeFormat>();
+/**
+ * Local en-US date text. `toLocaleString` builds a formatter per call (about 60 µs), so one is kept per style. A kept
+ * formatter would also keep the time zone it was built in, so it writes UTC and the date is moved by its own local offset,
+ * which `Date` always reads from the current zone.
+ */
+function dateText(d: Date, style: keyof typeof DATE_STYLES): string {
+  let f = dateFormats.get(style);
+  if (!f) dateFormats.set(style, (f = new Intl.DateTimeFormat('en-US', { ...DATE_STYLES[style], timeZone: 'UTC' })));
+  return f.format(d.getTime() - d.getTimezoneOffset() * 60_000);
+}
 const trimSig = (x: number) => { const a = Math.abs(x); return String(Number(nf(a >= 100 ? 0 : a >= 10 ? 1 : 2).format(x).replace(/,/g, ''))); };
 const SUP: Record<string, string> = { '-': '⁻', '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹' };
 const SIZE_UNITS = { binary: [1024, ['B', 'KiB', 'MiB', 'GiB', 'TiB']], metric: [1000, ['B', 'kB', 'MB', 'GB', 'TB']] } as const;
@@ -15,14 +33,16 @@ export const scoreDecimals = (top?: number): number => (top !== undefined && top
 export const axisMetric = (x: number | null | undefined, top?: number): string => num(x, scoreDecimals(top));
 export const pct = (x: number | null | undefined, digits = 1): string => (ok(x) ? `${nf(digits).format(x * 100)}%` : '—');
 export const ms = (x: number | null | undefined): string => (ok(x) ? `${nf(x < 10 ? 2 : x < 100 ? 1 : 0).format(x)} ms` : '—');
-export const date = (iso: string | null | undefined): string => parseDate(iso)?.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) ?? '—';
-export const clock = (iso: string | null | undefined): string => parseDate(iso)?.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) ?? '—';
+export const date = (iso: string | null | undefined): string => { const d = parseDate(iso); return d ? dateText(d, 'date') : '—'; };
+export const clock = (iso: string | null | undefined): string => { const d = parseDate(iso); return d ? dateText(d, 'clock') : '—'; };
+/** Exact local time for tooltips (`Nov 11, 2026, 10:00:00`). */
+export const exactTime = (iso: string | null | undefined): string | undefined => { const d = parseDate(iso); return d ? dateText(d, 'exact') : undefined; };
 export const pow10 = (e: number): string => `10${[...String(e)].map((c) => SUP[c] ?? c).join('')}`;
 export const count = (n: number, one: string, many = `${one}${/(s|x|sh|ch)$/.test(one) ? 'es' : 's'}`): string => `${num(n)} ${n === 1 ? one : many}`;
 export const conf = (x: number | null | undefined): string => (ok(x) ? num(x, x < 0.1 ? 3 : 2) : '—');
 export const atBestF1 = (c: number | null | undefined): string => (ok(c) ? `at conf ${conf(c)} (best F1)` : 'at the best-F1 confidence');
 export const pricePerHour = (x: number | null | undefined): string => (ok(x) ? `$${nf(2).format(x)}/h` : '—');
-export const hoursText = (h: number | null | undefined): string => (ok(h) ? `${new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(h)} h` : '—');
+export const hoursText = (h: number | null | undefined): string => (ok(h) ? `${hoursFormat.format(h)} h` : '—');
 
 export function score(x: number | null | undefined): string {
   if (!ok(x) || x === 0 || Math.abs(x) >= 0.0005) return num(x, 3);
@@ -103,5 +123,5 @@ export const usd = (x: number | null | undefined): string => (!ok(x) ? '—' : x
 export const usdRange = (lo: number, hi: number): string => { const a = usd(Math.min(lo, hi)), b = usd(Math.max(lo, hi)); return a === b ? a : `${a}–${b}`; };
 export function timeOfDay(iso: string | null | undefined, now = Date.now()): string {
   const d = parseDate(iso);
-  return !d ? '—' : d.toDateString() === new Date(now).toDateString() ? d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }) : date(iso);
+  return !d ? '—' : d.toDateString() === new Date(now).toDateString() ? dateText(d, 'minute') : dateText(d, 'date');
 }

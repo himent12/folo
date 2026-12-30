@@ -7,14 +7,14 @@ import { stopDescription, stoppedToast } from '../../routes/run/StopRun';
 import { toast } from '$lib/ui/toast';
 import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RunEventHandlers } from './client';
 import { hub } from './index';
-import { keepStepsPerEpoch, LiveRun, LOG_TRIM_BATCH, MAX_LOGS, mergeBy, STREAM_GRACE_MS, streamedRun, streamedStatus } from './live';
+import { applyReplay, keepStepsPerEpoch, LiveRun, LOG_TRIM_BATCH, MAX_LOGS, mergeBy, STREAM_GRACE_MS, streamedRun, streamedStatus } from './live';
 import { applyById, LiveBench, RESYNC_MS } from './liveBench';
 import { applyChanges, LiveLabelJob, upsertImage } from './liveLabel';
 import { MockApi } from './mock';
 import { BATCH_MS } from './mock/label';
 import { epochsValidated } from './progress';
 import { deferred, logTime, makeEpoch, makeStep, root, saveHub, setupLiveRun, teardownApi, tick } from './testHelpers.testing';
-import type { Bench, BenchEntry, BenchLoop, LabelImage, LabelImagePage, LabelJob, Run, RunLogs, RunMetrics, Step } from './types';
+import type { Bench, BenchEntry, BenchLoop, Epoch, LabelImage, LabelImagePage, LabelJob, Run, RunLogs, RunMetrics, Step } from './types';
 
 afterEach(teardownApi);
 
@@ -151,6 +151,35 @@ describe('mergeBy, keepStepsPerEpoch & LiveRun streaming', () => {
 });
 
 describe('LiveRun resume, queue, cloud, long-log & stop lifecycles', () => {
+  it('folds a replay into a history as one replacement per event would, and only appends when nothing held is replaced', async () => {
+    const naive = (steps: Step[], epochs: Epoch[], r: { steps: Step[]; epochs: Epoch[] }): [Step[], Epoch[]] => {
+      for (const s of r.steps) [steps, epochs] = [[...steps.filter((x) => x.step < s.step), s], epochs.filter((e) => e.epoch < s.epoch)];
+      for (const e of r.epochs) epochs = [...epochs.filter((x) => x.epoch < e.epoch), e];
+      return [steps, epochs];
+    };
+    let seed = 7; const rnd = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let round = 0; round < 300; round++) {
+      const spe = 1 + rnd(5), history = (from: number, n: number) => Array.from({ length: n }, (_, i) => makeStep(from + i, Math.ceil((from + i) / spe), round));
+      const steps = history(1, rnd(30)), epochs = Array.from({ length: rnd(8) }, (_, i) => makeEpoch(i + 1));
+      // A second reconnect can send steps the first one already replayed.
+      const replay = { steps: [...history(1 + rnd(30), rnd(12)), ...history(1 + rnd(30), rnd(12))], epochs: Array.from({ length: rnd(4) }, () => makeEpoch(1 + rnd(9))) };
+      const [heldSteps, heldEpochs] = [[...steps], [...epochs]], got = applyReplay(steps, epochs, replay), want = naive(steps, epochs, replay);
+      expect(got[0].length === want[0].length && got[0].every((s, i) => s === want[0][i]) && got[1].length === want[1].length && got[1].every((e, i) => e === want[1][i])).toBe(true);
+      expect([steps, epochs]).toEqual([heldSteps, heldEpochs]);
+    }
+
+    const ctx = await setupLiveRun(), at = (n: number, epoch: number, total = 3) => makeStep(n, epoch, total);
+    let hold = false; const answer = <T>(x: T) => (hold ? new Promise<T>(() => {}) : Promise.resolve(x));
+    ctx.setFake({ run: () => answer<Run>({ ...ctx.snapshot, status: 'stopped', step: 6, epoch: 3 }), runMetrics: () => answer<RunMetrics>({ steps: [at(1, 1), at(2, 1), at(3, 2), at(4, 2), at(5, 3), at(6, 3)], epochs: [makeEpoch(1), makeEpoch(2)] }) });
+    const { live, stop } = ctx.mount(); await tick(); hold = true;
+    await live.resume(() => Promise.resolve({ ...ctx.snapshot, status: 'queued', step: 6, epoch: 3 }));
+    const held = () => [live.steps.map((s) => [s.step, s.loss.total]), live.epochs.map((e) => e.epoch)], gen = live.stepsLog.gen, epochGen = live.epochsLog.gen;
+    expect(held()).toEqual([[[1, 3], [2, 3], [3, 3], [4, 3]], [1, 2]]);
+    ctx.handlers.step?.(at(5, 3, 50)); expect([held(), live.stepsLog.gen, live.epochsLog.gen]).toEqual([[[[1, 3], [2, 3], [3, 3], [4, 3], [5, 50]], [1, 2]], gen, epochGen]);
+    ctx.handlers.step?.(at(3, 2, 30)); expect([held(), live.stepsLog.gen, live.epochsLog.gen]).toEqual([[[[1, 3], [2, 3], [3, 30]], [1]], gen + 1, epochGen + 1]);
+    ctx.handlers.epoch?.(makeEpoch(2)); ctx.handlers.epoch?.(makeEpoch(2)); expect([held()[1], live.epochsLog.gen]).toEqual([[1, 2], epochGen + 2]); stop();
+  });
+
   it('rewinds on resume, respects earlier SSE status, drops pre-resume history, and handles concurrent terminal syncs', async () => {
     const ctx = await setupLiveRun();
     let serverStatus: Run['status'] = 'stopped', hold = false, history: RunMetrics, gate: Promise<RunMetrics> | null = null, snapGate: Promise<Run> | null = null;
