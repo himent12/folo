@@ -839,7 +839,9 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
         read_json::<Value>(&t.join("embedded.json"))["calibration_settings"]["rank_table"],
         json!(table27.fingerprint())
     );
-    let flags = "--score dfl-rank --iou-alpha 0 --conf 0 --max-det 10";
+    let explicit_score = t.ok("predict --model @embedded.folo {2} --score dfl-rank --iou-alpha 0");
+    assert_eq!(explicit_score["effective"]["iou"], json!(0.78));
+    let flags = "--score dfl-rank --iou 0.78 --iou-alpha 0 --conf 0 --max-det 10";
     let auto = t.lines(&format!("predict --model @embedded.folo {{2}} {flags}"));
     let sidecar =
         t.lines(&format!("predict --model @folo2-iou.folo {{2}} {flags} --rank-table @rank27.json"));

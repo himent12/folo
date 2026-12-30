@@ -353,13 +353,14 @@ impl ResolvedInference {
         let auto_unlock = matches!(self.preset, Some(InferencePreset::Balanced | InferencePreset::Accurate));
 
         let mut auto_enabled_rank = false;
+        let allow_rank_auto = !self.has_override("score") || self.score == ScoreRule::DflRank;
         if auto_unlock
             && tables.has_rank()
             && self.rank_table.is_none()
             && self.head == HeadMode::O2m
             && profile.reg_max >= 2
             && !self.nms_kind.is_soft()
-            && !self.has_override("score")
+            && allow_rank_auto
         {
             if self.score != ScoreRule::DflRank {
                 self.score = ScoreRule::DflRank;

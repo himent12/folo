@@ -224,14 +224,17 @@ fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
 /// `cmd` with `--set auto_rule=N` when `config` asks for `auto` and the run trained under an older rule.
 pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u32>) -> CliCommand {
     let current = folo_vision::TrainConfig::default().auto_rule;
+    // Never elide rule 5/6 when `--weights` is present: a checkpoint can supply a ViT backbone
+    // whose rule-7 optimizer resolution differs from rules 5/6.
+    let elide_rule = !starts_from_weights(&cmd)
+        && (matches!(
+            (rule, current),
+            (Some(5), 6 | 7) if !targets_v2_model(&cmd) && !targets_vit_backbone(&cmd)
+        ) || matches!((rule, current), (Some(6), 7) if !targets_vit_backbone(&cmd)));
     if let Some(r) = rule
         && config.optimizer == Optimizer::Auto
         && r != current
-        && !matches!(
-            (r, current),
-            (5, 6 | 7) if !targets_v2_model(&cmd) && !targets_vit_backbone(&cmd)
-        )
-        && !matches!((r, current), (6, 7) if !targets_vit_backbone(&cmd))
+        && !elide_rule
     {
         push_set(&mut cmd, "auto_rule", r);
         return refresh_cli(cmd);
@@ -286,6 +289,7 @@ pub fn with_transfer(
         && transfer == Some(true)
         && rule.unwrap_or(current) >= 5
         && !starts_from_weights(&cmd)
+        && !(rule.unwrap_or(current) >= 7 && targets_vit_backbone(&cmd))
     {
         if let Some(pos) = cmd.argv.windows(2).position(|w| w[0] == "--set" && w[1].starts_with("auto_rule="))
         {
@@ -408,19 +412,42 @@ pub fn with_recorded_v2_recipe(
     }
     pin!(
         str "musgd.geo" => r.musgd.geo, d.musgd.geo; eq "loss.tal.eps_free" => r.loss.tal.eps_free, d.loss.tal.eps_free;
+        eps "loss.tal.stal_min_px" => r.loss.tal.stal_min_px, d.loss.tal.stal_min_px, 1e-6;
         serde "loss.box_loss" => r.loss.box_loss, d.loss.box_loss; eq "loss.box_gain" => r.loss.box_gain, d.loss.box_gain;
-        eps "loss.dfl_ot_weight" => r.loss.dfl_ot_weight, d.loss.dfl_ot_weight, 1e-6; eq "decoupled_wd" => r.decoupled_wd, d.decoupled_wd;
-        eq "cautious_wd" => r.cautious_wd, d.cautious_wd; eps "weight_decay" => r.weight_decay, d.weight_decay, 1e-12;
+        eps "loss.mal_gamma" => r.loss.mal_gamma, d.loss.mal_gamma, 1e-6;
+        eps "loss.dfl_ot_weight" => r.loss.dfl_ot_weight, d.loss.dfl_ot_weight, 1e-6;
+        eps "loss.golsd_weight" => r.loss.golsd_weight, d.loss.golsd_weight, 1e-6;
+        eq "decoupled_wd" => r.decoupled_wd, d.decoupled_wd; eq "cautious_wd" => r.cautious_wd, d.cautious_wd;
+    );
+    if (r.weight_decay - d.weight_decay).abs() > 1e-12
+        || (r.uses_auto_vit() && r.weight_decay_explicit && r.wd_eff.is_none())
+    {
+        set("weight_decay", r.weight_decay.to_string());
+    }
+    pin!(
         opt "wd_eff" => r.wd_eff, d.wd_eff; str "lr_schedule" => r.lr_schedule, d.lr_schedule;
         eq "cos_lr" => r.cos_lr, d.cos_lr; eq "patience" => r.patience, d.patience;
         eps "lrf" => r.lrf, d.lrf, 1e-12; eps "warmup_epochs" => r.warmup_epochs, d.warmup_epochs, 1e-12;
         eps "wsd_decay_fraction" => r.wsd_decay_fraction, d.wsd_decay_fraction, 1e-12; serde "wsd_tail" => r.wsd_tail, d.wsd_tail;
         eq "restarts_cycles" => r.restarts_cycles, d.restarts_cycles; eps "multi_scale" => r.multi_scale, d.multi_scale, 1e-6;
+        eq "multi_scale_interval" => r.multi_scale_interval, d.multi_scale_interval;
+        eq "keep_last_epochs" => r.keep_last_epochs, d.keep_last_epochs;
+        serde "ema_mode" => r.ema_mode, d.ema_mode;
         eq "ema_bn_recalibrate_batches" => r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches;
         opt "augment.scale_min" => r.augment.scale_min, d.augment.scale_min;
         opt "augment.scale_max" => r.augment.scale_max, d.augment.scale_max;
         eq "augment.decay_epochs" => r.augment.decay_epochs, d.augment.decay_epochs;
     );
+    if (r.backbone_lr_scale - d.backbone_lr_scale).abs() > 1e-12
+        || (r.uses_auto_vit() && r.backbone_lr_explicit)
+    {
+        set("backbone_lr_scale", r.backbone_lr_scale.to_string());
+    }
+    if (r.backbone_layer_decay - d.backbone_layer_decay).abs() > 1e-12
+        || (r.uses_auto_vit() && r.backbone_lr_explicit)
+    {
+        set("backbone_layer_decay", r.backbone_layer_decay.to_string());
+    }
     // The swarm API can only obtain compact_box or cls_channels from the registered weights.
     // Reusing those weights reproduces the choice without an unsupported --set.
     let swarm_weights = config.weights.is_some() && config.compute.as_ref().is_some_and(|c| c.swarm_size > 1);
@@ -813,7 +840,62 @@ mod tests {
         let mut vit_base = base();
         push_set(&mut vit_base, "v2_vit_backbone", "dinov2_s_reg4");
         let vit_base = refresh_cli(vit_base);
-        assert!(with_auto_rule(vit_base, &c, Some(6)).cli.ends_with("--set auto_rule=6"));
+        assert!(with_auto_rule(vit_base.clone(), &c, Some(6)).cli.ends_with("--set auto_rule=6"));
+        // Transfer from `--weights` never elides rule 5/6 (weights can carry a ViT backbone).
+        let xfer_cmd = train_command(&c, "D:/coco", DatasetFormat::Coco, Some("vit.folo"));
+        assert!(with_auto_rule(xfer_cmd.clone(), &c, Some(5)).cli.ends_with("--set auto_rule=5"));
+        assert!(with_auto_rule(xfer_cmd, &c, Some(6)).cli.ends_with("--set auto_rule=6"));
+        // Rule-7 ViT transfer without `--weights` skips rewriting to `auto_rule=4` (would undo AdamW).
+        let r7_vit_t = with_transfer(vit_base.clone(), &c, Some(7), Some(true), None);
+        assert!(!r7_vit_t.cli.contains("auto_rule=4"), "{}", r7_vit_t.cli);
+        let r6_vit_t = with_transfer(with_auto_rule(vit_base, &c, Some(6)), &c, Some(6), Some(true), None);
+        assert!(r6_vit_t.cli.ends_with("--set auto_rule=4"), "{}", r6_vit_t.cli);
+
+        // Frontier & Vit recipes emit every non-default recipe pin (including explicit ViT overrides).
+        for (recipe, extra) in [
+            (folo_vision::TrainRecipe::Frontier, &[][..]),
+            (
+                folo_vision::TrainRecipe::Vit,
+                &[
+                    "v2_vit_backbone=dinov2_s_reg4",
+                    "grad_checkpoint=true",
+                    "weight_decay=0.05",
+                    "backbone_lr_scale=0.5",
+                    "backbone_layer_decay=0.85",
+                ][..],
+            ),
+        ] {
+            let rec = folo_vision::TrainConfig::for_recipe("folo2-l", recipe).unwrap();
+            write_cfg(&dir, serde_json::to_value(&rec).unwrap());
+            let l_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-l"));
+            let rcmd = with_recorded_v2_recipe(l_base, &c, Some("folo2-l"), &dir);
+            for needle in [
+                "loss.mal_gamma=1.5",
+                "loss.golsd_weight=0.5",
+                "loss.tal.stal_min_px=16",
+                "multi_scale_interval=16",
+                "keep_last_epochs=5",
+                "ema_mode=power",
+                "lr_schedule=cosine",
+                "cos_lr=true",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            {
+                assert!(rcmd.cli.contains(needle), "missing {needle} in: {}", rcmd.cli);
+            }
+        }
+        // Explicit ViT override matching CNN/flat defaults (`weight_decay=0.004`, `(1.0, 1.0)`) is pinned too.
+        let mut vit_flat =
+            folo_vision::TrainConfig::for_recipe("folo2-l", folo_vision::TrainRecipe::Vit).unwrap();
+        (vit_flat.weight_decay, vit_flat.backbone_lr_scale, vit_flat.backbone_layer_decay) =
+            (0.004, 1.0, 1.0);
+        write_cfg(&dir, serde_json::to_value(&vit_flat).unwrap());
+        let l_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-l"));
+        let flat_cmd = with_recorded_v2_recipe(l_base, &c, Some("folo2-l"), &dir);
+        for needle in ["weight_decay=0.004", "backbone_lr_scale=1", "backbone_layer_decay=1"] {
+            assert!(flat_cmd.cli.contains(needle), "missing {needle} in: {}", flat_cmd.cli);
+        }
 
         let mut frontier = folo_vision::TrainConfig::for_arch("folo2-s");
         frontier.v2_plus = Some(true);

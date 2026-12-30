@@ -665,7 +665,7 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
     let c2 = cli(&app, "run_v2_legacy_ft").await;
     let s2 = sets(&c2);
     assert!(c2.argv.iter().any(|a| a == "--weights") && !c2.argv.iter().any(|a| a == "--model"));
-    assert!(!s2.iter().any(|x| x.starts_with("auto_rule=")) && s2.iter().any(|x| x == "loss.box_loss=ciou"));
+    assert!(s2.iter().any(|x| x == "auto_rule=5") && s2.iter().any(|x| x == "loss.box_loss=ciou"));
     let s3 = sets(&cli(&app, "run_v2_legacy_transfer").await);
     assert!(
         s3.iter().filter(|x| x.starts_with("auto_rule=")).count() == 1

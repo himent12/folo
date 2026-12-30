@@ -18,7 +18,7 @@ api_enums! {
     }
     /// Optimizer choice.
     #[serde(rename_all = "lowercase")] [Default] Optimizer {
-        #[default] Auto => "MuSGD at lr0 0.012 on `folo2-*` from scratch and 0.01 otherwise (`auto` rule 6, docs/MODEL.md §8.2 & §11.5).",
+        #[default] Auto => "AdamW (`lr0 = 5e-4`, `wd = 0.05`, `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`) on ViT backbones, else MuSGD at `lr0 = 0.012` on `folo2-*` from scratch and `0.01` otherwise (`auto` rule 7, docs/MODEL.md §8.2 & §11.5).",
         Sgd => "SGD with Nesterov momentum.", Adamw => "AdamW.",
         Musgd => "SGD plus a Muon (orthogonalised momentum) update on conv weights (docs/MODEL.md §8.2).",
         #[serde(other)] #[cfg_attr(feature = "schema", schemars(skip))] Unknown =>

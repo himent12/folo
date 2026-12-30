@@ -154,8 +154,15 @@ pub(crate) fn profile_predictor_for_api_with_deadline(
     };
     cfg.validate().map_err(engine_error)?;
 
-    let profile = CheckpointProfile::from_detector(predictor.detector());
-    let resolved = resolve_all_presets(&profile, cfg.task, &cfg.overrides).map_err(engine_error)?;
+    let detector = predictor.detector();
+    let profile = CheckpointProfile::from_detector(detector);
+    let [fast, balanced, accurate] =
+        resolve_all_presets(&profile, cfg.task, &cfg.overrides).map_err(engine_error)?;
+    let resolved = [
+        fast.with_model_tables(detector).map_err(engine_error)?,
+        balanced.with_model_tables(detector).map_err(engine_error)?,
+        accurate.with_model_tables(detector).map_err(engine_error)?,
+    ];
     let (warmup, repeats) = cfg.counts(is_gpu);
 
     let synthetic;
@@ -299,5 +306,60 @@ mod tests {
             (pred.conf_inclusive(), pred.multi_label(), pred.max_nms(), pred.detailed_timing())
                 == (true, true, Some(512), true)
         );
+    }
+
+    #[test]
+    fn profile_unlocks_embedded_rank_and_edge_tables_on_balanced_and_accurate_only() {
+        use folo_nn::io::{Metadata, save_weights};
+        use folo_vision::fusion::{BoxFusion, ScoreRule};
+        use folo_vision::preset::{FAST_IOU, RANK_IOU};
+        use folo_vision::{LoadedEdgeTable, LoadedRankTable, RankTable};
+
+        let dir = folo_test_support::TestDir::new("server-profile-embedded-tables");
+        let with_tables = dir.join("embedded.folo");
+        let mut rng = folo_core::rng::Rng::seed(7);
+        let mut m = FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut rng).unwrap();
+        m.set_classes(["circle", "square"].map(String::from).to_vec()).unwrap();
+        m.set_imgsz(64);
+        m.eval();
+
+        let rank = LoadedRankTable::Base(Box::new(RankTable {
+            center: [0.0; 25],
+            gain: [1.0; 25],
+            bias: [0.0; 12],
+            output: [0.0; 12],
+            linear: [0.0; 25],
+            shift: 0.0,
+            input: [[0.0; 12]; 25],
+        }));
+        let edge = LoadedEdgeTable::builtin();
+        let mut meta = m.metadata().unwrap();
+        meta.extra.insert(Metadata::RANK_TABLE.into(), rank.to_json_string().unwrap());
+        meta.extra.insert(Metadata::EDGE_TABLE.into(), edge.to_json_string().unwrap());
+        save_weights(&with_tables, &meta, &m).unwrap();
+
+        let det = Detector::open(&with_tables).unwrap();
+        let mut pred =
+            Predictor::from_detector(det, PredictConfig { imgsz: 64, ..Default::default() }).unwrap();
+        let req = InferenceProfileRequest { warmup: Some(0), repeats: Some(1), ..Default::default() };
+        let report =
+            profile_predictor_for_api_with_deadline(&mut pred, "m_emb", None, &req, Duration::from_secs(30))
+                .unwrap();
+
+        let fast = &report.presets[0].effective;
+        let balanced = &report.presets[1].effective;
+        let accurate = &report.presets[2].effective;
+        assert_eq!(
+            (fast.score.as_str(), fast.fusion.as_str(), fast.refine_edges),
+            (ScoreRule::None.as_str(), BoxFusion::None.as_str(), false)
+        );
+        assert!((fast.iou - FAST_IOU).abs() < 1e-6);
+        for eff in [balanced, accurate] {
+            assert_eq!(
+                (eff.score.as_str(), eff.fusion.as_str(), eff.refine_edges),
+                (ScoreRule::DflRank.as_str(), BoxFusion::Sebf.as_str(), true)
+            );
+            assert!((eff.iou - RANK_IOU).abs() < 1e-6);
+        }
     }
 }

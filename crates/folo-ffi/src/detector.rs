@@ -180,6 +180,7 @@ fn with_predictor<T>(
 ) -> FfiResult<T> {
     let mut guard = lock_unpoisoned(&handle.inner);
     let (resolved, per_class_conf) = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
+    let resolved = resolved.with_model_tables(guard.predictor.detector()).map_err(FfiError::from_vision)?;
     let restore = HeadRestoreGuard { inner: &mut guard };
     let predictor = &mut restore.inner.predictor;
     // Empty batches still validate options, but must not reconfigure the predictor.
@@ -234,7 +235,8 @@ pub(crate) fn predict_image_owned(
 
 fn validate_predict_opts(handle: &DetectorHandle, opts: &PredictOptions) -> FfiResult<()> {
     let guard = lock_unpoisoned(&handle.inner);
-    let _ = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
+    let (resolved, _) = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
+    let _ = resolved.with_model_tables(guard.predictor.detector()).map_err(FfiError::from_vision)?;
     Ok(())
 }
 
@@ -491,8 +493,13 @@ pub(crate) fn predict_batch_files(
 pub(crate) fn validate_profile_options(handle: &DetectorHandle, opts: &ProfileOptions) -> FfiResult<()> {
     let guard = lock_unpoisoned(&handle.inner);
     let cfg = opts.to_profile_config(guard.default_imgsz, guard.model_imgsz)?;
-    let _ = resolve_all_presets(&guard.checkpoint_profile(), cfg.task, &cfg.overrides)
-        .map_err(FfiError::from_vision)?;
+    let [fast, balanced, accurate] =
+        resolve_all_presets(&guard.checkpoint_profile(), cfg.task, &cfg.overrides)
+            .map_err(FfiError::from_vision)?;
+    let detector = guard.predictor.detector();
+    for resolved in [fast, balanced, accurate] {
+        let _ = resolved.with_model_tables(detector).map_err(FfiError::from_vision)?;
+    }
     Ok(())
 }
 
@@ -708,4 +715,82 @@ fn guarded_batch_stops_at_the_first_denial() {
     assert!(err.to_string().contains(folo_data::guard::DENIED));
     assert_eq!(*seen.lock().unwrap(), paths[..2]);
     std::fs::write(dir.join("passed"), []).unwrap();
+}
+
+#[test]
+fn embedded_tables_predict_and_profile_agree_and_validate_conflicts_up_front() {
+    use folo_nn::io::{Metadata, save_weights};
+    use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+    use folo_vision::{LoadedEdgeTable, LoadedRankTable, RankTable};
+
+    let dir = folo_test_support::TestDir::new("ffi-embedded-tables-parity");
+    let emb_path = dir.join("embedded.folo");
+    let mut mc = FoloV2Config::new("n", 2).unwrap();
+    mc.iou_head = true;
+    let mut model = FoloV2Model::new(mc).unwrap();
+    model.set_imgsz(64);
+
+    let table27 = LoadedRankTable::Iou(Box::new(RankTable {
+        center: [0.0; 27],
+        gain: [1.0; 27],
+        bias: [0.0; 12],
+        output: [0.0; 12],
+        linear: [0.0; 27],
+        shift: 0.0,
+        input: [[0.0; 12]; 27],
+    }));
+    let edge = LoadedEdgeTable::builtin();
+    let mut meta = model.metadata().unwrap();
+    meta.extra.insert(Metadata::RANK_TABLE.into(), table27.to_json_string().unwrap());
+    meta.extra.insert(Metadata::EDGE_TABLE.into(), edge.to_json_string().unwrap());
+    save_weights(&emb_path, &meta, &model).unwrap();
+
+    let load = LoadOptions::parse(Some(r#"{"device":"cpu"}"#)).unwrap();
+    let handle = load_detector(&emb_path, &load).unwrap();
+    let img = Image::new(64, 64, [120, 80, 40]);
+
+    let pred_opts = PredictOptions::default();
+    let pred_ptr = predict_image_owned(&handle, &img, &pred_opts, 0.0).unwrap();
+    let pred_json: serde_json::Value = {
+        // SAFETY: `pred_ptr` was allocated by `predict_image_owned` with a valid NUL-terminated JSON string.
+        let parsed = unsafe {
+            let pred_ref = &*pred_ptr;
+            serde_json::from_str(std::ffi::CStr::from_ptr(pred_ref.json).to_str().unwrap()).unwrap()
+        };
+        // SAFETY: `pred_ptr` is owned uniquely here and freed exactly once.
+        unsafe { crate::folo_prediction_free(pred_ptr) };
+        parsed
+    };
+    let prof_opts = ProfileOptions::parse(Some(r#"{"warmup":0,"repeats":1}"#)).unwrap();
+    let prof_json: InferenceProfileReport =
+        serde_json::from_str(&profile_detector_handle(&handle, Some(&img), &prof_opts).unwrap()).unwrap();
+    let pred_eff: EffectiveInference = serde_json::from_value(pred_json["effective"].clone()).unwrap();
+    let prof_bal = &prof_json.presets[1].effective;
+    assert_eq!(
+        (
+            pred_eff.score.as_str(),
+            pred_eff.fusion.as_str(),
+            pred_eff.iou,
+            pred_eff.iou_alpha,
+            pred_eff.refine_edges,
+        ),
+        (
+            prof_bal.score.as_str(),
+            prof_bal.fusion.as_str(),
+            prof_bal.iou,
+            prof_bal.iou_alpha,
+            prof_bal.refine_edges,
+        )
+    );
+    assert_eq!(
+        (pred_eff.score.as_str(), pred_eff.fusion.as_str(), pred_eff.iou_alpha, pred_eff.refine_edges),
+        ("dfl-rank", "sebf", 0.0, true)
+    );
+
+    // Explicit conflicting `iou_alpha > 0` fails up front during `validate_predict_opts`.
+    let bad_opts = PredictOptions::parse(Some(r#"{"iou_alpha":0.5}"#)).unwrap();
+    let err = validate_predict_opts(&handle, &bad_opts).unwrap_err();
+    assert!(err.message.contains("iou_alpha == 0.0"), "{err:?}");
+    // Valid profile options pass `validate_profile_options`, including embedded-table resolution.
+    validate_profile_options(&handle, &prof_opts).unwrap();
 }

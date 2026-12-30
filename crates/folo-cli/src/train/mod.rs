@@ -25,7 +25,7 @@ use crate::bench::{io_err, rt_err};
 use crate::cli::TrainArgs;
 use crate::engine::{engine_error, open_dataset};
 use crate::output::{CliError, Out, invalid_config};
-use config::{apply_sets, config_of};
+use config::{apply_sets, apply_weights_vit_backbone, config_of};
 use progress::{finish, progress_sink};
 use resume::resume;
 
@@ -166,7 +166,8 @@ fn start(
     let explicit_name = args.name.as_deref().map(check_run_name).transpose()?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let (ds, ds_name) = open_dataset(data_arg, crate::dataset::format_of(args.format))?;
-    let (mut weights, mut weights_head) = (None, folo_vision::model::HeadMode::O2m);
+    let (mut weights, mut weights_head, mut weights_vit_backbone) =
+        (None, folo_vision::model::HeadMode::O2m, None);
     // The scratch architecture and the published weights can have the same name.
     // Only --weights or an explicit .folo file opts in to transfer.
     let init =
@@ -178,6 +179,7 @@ fn start(
         if file.metadata().config.has_o2o() {
             weights_head = folo_vision::model::HeadMode::O2o;
         }
+        weights_vit_backbone = file.metadata().config.vit_backbone.clone();
         file.metadata().arch.clone()
     } else {
         args.model.clone()
@@ -185,6 +187,7 @@ fn start(
     let suffix = arch.strip_prefix("folo-").unwrap_or(&arch);
     let name = explicit_name.unwrap_or_else(|| format!("{ds_name}-{suffix}"));
     let mut base = config_of(args, name.clone(), absolute(data_arg), arch, weights_head)?;
+    apply_weights_vit_backbone(&mut base, args.recipe, weights_vit_backbone.as_deref());
     let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
     let prev_teacher = base.distill.as_ref().map(|d| d.teacher.clone());
     let mut cfg = apply_sets(base, &args.set)?;

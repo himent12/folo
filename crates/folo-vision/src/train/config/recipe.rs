@@ -124,6 +124,15 @@ impl TrainConfig {
         if recipe == TrainRecipe::Vit {
             cfg.v2_vit_backbone = Some(TrainRecipe::vit_backbone_for_scale(scale)?.into());
             cfg.grad_checkpoint = true;
+            if optimizer == OptimizerChoice::Auto {
+                cfg.decoupled_wd = false;
+                cfg.cautious_wd = false;
+                cfg.weight_decay = folo_nn::optim::AUTO_VIT_WEIGHT_DECAY;
+                cfg.weight_decay_explicit = true;
+                cfg.backbone_lr_scale = folo_nn::optim::AUTO_VIT_BACKBONE_LR_SCALE;
+                cfg.backbone_layer_decay = folo_nn::optim::AUTO_VIT_BACKBONE_LAYER_DECAY;
+                cfg.backbone_lr_explicit = true;
+            }
         }
         Ok(cfg)
     }

@@ -178,9 +178,9 @@ mod tests {
 
         // Explicit `backbone_lr_scale` override on transfer is respected (no default 0.85 decay injected).
         let t_ov = Trainer::new(
-            TrainConfig { backbone_lr_scale: 0.2, ..transfer_cfg },
+            TrainConfig { backbone_lr_scale: 0.2, ..transfer_cfg.clone() },
             synthetic_data(4, &["circle"], 1, 0.5),
-            TrainOptions { weights: Some(ckpt), ..Default::default() },
+            TrainOptions { weights: Some(ckpt.clone()), ..Default::default() },
         )
         .unwrap();
         assert_eq!(t_ov.optimizer().kind, OptimKind::AdamW);
@@ -190,5 +190,28 @@ mod tests {
             .find(|g| g.params.iter().any(|(n, _)| n.starts_with("backbone.patch_embed.")))
             .unwrap();
         assert!((ov_patch.base_lr - AUTO_VIT_LR0 * 0.2).abs() < 1e-12);
+
+        // Explicit `weight_decay = 0.0005` and explicit `(1.0, 1.0)` LLRD disable auto substitution on transfer too.
+        let t_explicit = Trainer::new(
+            TrainConfig {
+                weight_decay: 0.0005,
+                weight_decay_explicit: true,
+                backbone_lr_scale: 1.0,
+                backbone_layer_decay: 1.0,
+                backbone_lr_explicit: true,
+                ..transfer_cfg
+            },
+            synthetic_data(4, &["circle"], 1, 0.5),
+            TrainOptions { weights: Some(ckpt), ..Default::default() },
+        )
+        .unwrap();
+        let exp_decay = t_explicit.param_groups().iter().find(|g| g.name == "decay").unwrap();
+        assert!((exp_decay.weight_decay - 0.0005).abs() < 1e-12);
+        let exp_patch = t_explicit
+            .param_groups()
+            .iter()
+            .find(|g| g.params.iter().any(|(n, _)| n.starts_with("backbone.patch_embed.")))
+            .unwrap();
+        assert!((exp_patch.base_lr - AUTO_VIT_LR0).abs() < 1e-12);
     }
 }

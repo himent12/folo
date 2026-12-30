@@ -384,4 +384,31 @@ fn balanced_and_accurate_auto_unlock_embedded_rank_and_edge_tables_while_fast_st
     .unwrap();
     assert_eq!(explicit_zero.iou_alpha, 0.0);
     assert!(explicit_zero.notes.iter().all(|n| !n.contains("auto-set iou_alpha=0.0")));
+
+    // Explicit `--score dfl-rank` still gets paired `Sebf` + `RANK_IOU` (0.78) unless `--fusion` / `--iou` are overridden.
+    let explicit_score = resolve(
+        &d27_both,
+        Some(InferencePreset::Balanced),
+        &PresetOverrides { score: Some(ScoreRule::DflRank), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(
+        (explicit_score.score, explicit_score.fusion, explicit_score.iou, explicit_score.iou_alpha),
+        (ScoreRule::DflRank, BoxFusion::Sebf, RANK_IOU, 0.0)
+    );
+    let custom_fusion_iou = resolve(
+        &d27_both,
+        Some(InferencePreset::Balanced),
+        &PresetOverrides {
+            score: Some(ScoreRule::DflRank),
+            fusion: Some(BoxFusion::Vote),
+            iou: Some(0.65),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (custom_fusion_iou.score, custom_fusion_iou.fusion, custom_fusion_iou.iou),
+        (ScoreRule::DflRank, BoxFusion::Vote, 0.65)
+    );
 }

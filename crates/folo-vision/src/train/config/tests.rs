@@ -499,6 +499,23 @@ fn auto_rule_7_vit_optimizer_and_legacy_compat() {
     assert!((custom_wd.resolved_wd_mode(OptimKind::AdamW, custom_wd.accumulate()).2 - 0.02).abs() < 1e-12);
     let custom_eff = TrainConfig { wd_eff: Some(0.01), ..vit.clone() };
     assert!((custom_eff.resolved_wd_mode(OptimKind::AdamW, custom_eff.accumulate()).2 - 0.01).abs() < 1e-12);
+    // Explicit `weight_decay` matching CNN defaults (`0.0005` / `0.004`) and explicit `(1.0, 1.0)` LLRD
+    // are preserved across resolution and JSON round-trips (such as checkpoint `--resume`).
+    for explicit_wd in [0.0005, FOLO2_CAUTIOUS_WEIGHT_DECAY] {
+        let cfg = round_trip(TrainConfig {
+            weight_decay: explicit_wd,
+            weight_decay_explicit: true,
+            backbone_lr_scale: 1.0,
+            backbone_layer_decay: 1.0,
+            backbone_lr_explicit: true,
+            ..vit.clone()
+        });
+        assert!(cfg.weight_decay_explicit && cfg.backbone_lr_explicit);
+        let acc = cfg.accumulate();
+        let want = effective_weight_decay(explicit_wd, cfg.batch, acc, cfg.nbs);
+        assert!((cfg.resolved_wd_mode(OptimKind::AdamW, acc).2 - want).abs() < 1e-12);
+        assert_eq!(cfg.resolved_backbone_lr(), (1.0, 1.0));
+    }
     assert_eq!(TrainConfig { backbone_lr_scale: 0.2, ..vit.clone() }.resolved_backbone_lr(), (0.2, 1.0));
     assert_eq!(TrainConfig { backbone_layer_decay: 0.75, ..vit.clone() }.resolved_backbone_lr(), (1.0, 0.75));
     let explicit_musgd = TrainConfig { optimizer: OptimizerChoice::Musgd, ..vit.clone() };

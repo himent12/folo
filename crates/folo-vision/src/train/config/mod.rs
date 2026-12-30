@@ -141,6 +141,10 @@ pub struct TrainConfig {
     pub momentum: f64,
     /// Weight decay before the batch scaling of §8.2.
     pub weight_decay: f64,
+    /// Whether `weight_decay` (or `wd_eff`) was explicitly set (e.g. by [`TrainRecipe::Vit`] or `--set`),
+    /// preventing `auto_rule >= 7` ViT auto-substitution from overriding explicit values like `0.0005` / `0.004`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weight_decay_explicit: bool,
     /// Warmup length in epochs (§8.4).
     pub warmup_epochs: f64,
     /// Warmup floor in iterations (0 by default; missing in older configs defaults to 100).
@@ -230,6 +234,11 @@ pub struct TrainConfig {
     /// Per-stage LR decay toward the input, in (0, 1]. One preserves flat backbone groups.
     #[serde(skip_serializing_if = "is_one")]
     pub backbone_layer_decay: f64,
+    /// Whether `backbone_lr_scale` or `backbone_layer_decay` was explicitly set (e.g. by
+    /// [`TrainRecipe::Vit`] or `--set`), preventing `auto_rule >= 7` ViT auto-substitution from
+    /// overriding explicit `(1.0, 1.0)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backbone_lr_explicit: bool,
     /// Number of initial epochs during which `backbone.*` weights and BN running stats stay frozen
     /// ([`TrainConfig::ema_bn_recalibrate_batches`] also keeps `backbone.*` BN layers frozen in eval
     /// mode during these epochs).
@@ -395,6 +404,7 @@ impl Default for TrainConfig {
             lrf: 0.01,
             momentum: 0.937,
             weight_decay: 0.0005,
+            weight_decay_explicit: false,
             warmup_epochs: 3.0,
             warmup_floor: 0,
             warmup_momentum: 0.8,
@@ -434,6 +444,7 @@ impl Default for TrainConfig {
             cls_lr_close_scale: 1.0,
             backbone_lr_scale: 1.0,
             backbone_layer_decay: 1.0,
+            backbone_lr_explicit: false,
             freeze_backbone_epochs: 0,
             auto_batch: false,
             auto_batch_target: super::DEFAULT_AUTO_BATCH_UTILIZATION,
@@ -638,9 +649,13 @@ impl TrainConfig {
 
     /// Effective `(backbone_lr_scale, backbone_layer_decay)` after applying `auto` rule 7 ViT defaults.
     ///
-    /// Explicit user overrides (either value != `1.0`) are preserved verbatim.
+    /// Explicit user overrides (including explicit `1.0` when `backbone_lr_explicit` is set) are preserved verbatim.
     pub fn resolved_backbone_lr(&self) -> (f64, f64) {
-        if self.uses_auto_vit() && self.backbone_lr_scale == 1.0 && self.backbone_layer_decay == 1.0 {
+        if self.uses_auto_vit()
+            && !self.backbone_lr_explicit
+            && self.backbone_lr_scale == 1.0
+            && self.backbone_layer_decay == 1.0
+        {
             (AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_BACKBONE_LAYER_DECAY)
         } else {
             (self.backbone_lr_scale, self.backbone_layer_decay)
@@ -728,7 +743,7 @@ impl TrainConfig {
         if self.uses_auto_vit() && kind == OptimKind::AdamW {
             let untouched_default = (self.weight_decay - FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12
                 || (self.weight_decay - 0.0005).abs() < 1e-12;
-            let wd = if self.wd_eff.is_none() && untouched_default {
+            let wd = if self.wd_eff.is_none() && !self.weight_decay_explicit && untouched_default {
                 effective_weight_decay(AUTO_VIT_WEIGHT_DECAY, self.batch, acc, self.nbs)
             } else {
                 self.effective_wd(acc)
