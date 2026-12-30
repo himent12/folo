@@ -173,8 +173,9 @@ impl Linear {
         let (x_dtype, w_dtype, x_shape) = (x.dtype(), w.dtype(), x.shape().clone());
         let bias_grad = bias.map(|b| b.requires_grad().then(|| (b.shape().clone(), b.dtype())));
         let run_dtype = x_run.dtype();
-        // A 2-D input that needed no cast is still `x` itself, and capturing its node would pin the graph behind it.
-        let x_run = if x_run.requires_grad() { x_run.detach() } else { x_run };
+        // A 2-D input that needed no cast is still `x` itself. Its handle would pin the graph behind it, or hide from
+        // other graphs that the caller dropped it.
+        let x_run = if x_run.id() == x.id() { x_run.detach() } else { x_run };
         // Each operand is read only for the other one's gradient.
         let read = [w.requires_grad().then_some(x_run), x.requires_grad().then_some(w_run)];
         let (mut saved, mut n) = ([x; 2], 0);

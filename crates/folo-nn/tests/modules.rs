@@ -310,6 +310,29 @@ fn linear_shared_storage_and_replaced_parameters_match_the_graph() -> Result<()>
     Ok(())
 }
 
+/// The graph of a linear layer must not keep the handle of its input, whether or not the input required grad then: a
+/// leaf that is switched off and dropped gets its gradient from another graph (as core's `EdgeTarget::Leaf` says).
+#[test]
+fn linear_does_not_keep_its_input_alive() -> Result<()> {
+    let mut rng = Rng::seed(5);
+    let l = Linear::new(4, 3, true, &mut rng);
+    for (shape, frozen) in [(vec![2, 4], true), (vec![2, 4], false), (vec![1, 2, 4], true)] {
+        let x = Tensor::randn(shape, 0., 1., &mut rng);
+        x.set_requires_grad(!frozen);
+        let early = l.forward(&x)?;
+        x.set_requires_grad(true);
+        let (id, want, loss) = (x.id(), bits(&x.mul_scalar(2.)?), x.square()?.sum_all()?);
+        x.set_requires_grad(false);
+        assert!(loss.backward()?.is_empty(), "switched off, frozen={frozen}");
+        drop(x);
+        let grads = loss.backward()?;
+        let got = grads.iter().find(|(k, _)| *k == id).map(|(_, g)| bits(g));
+        assert_eq!(got, Some(want), "dropped, frozen={frozen}");
+        assert!(early.sum_all()?.backward()?.get(&l.weight).is_some());
+    }
+    Ok(())
+}
+
 /// `Linear` as the graph of separate ops its one node replaces.
 fn linear_composite(l: &Linear, x: &Tensor) -> Result<Tensor> {
     let (o, i) = l.weight.dims2()?;
