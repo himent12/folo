@@ -388,10 +388,57 @@ enum Destination {
     Continue,
 }
 
-/// Run one `kb` depth block (`kc` deep) on tile `(i0..i1, j0..j1)` from packed B panels `pb` (stride `pstride`).
+/// Rows of a tall tile that share one sweep over its packed B. Their `KC` columns of A (48 KiB) stay in L2 from panel to
+/// panel, and rows read in place, each on a page of its own, stay in the first-level TLB.
+const MC: usize = 8 * MR;
+/// Most floats of A under a depth block that stay in L2 as they are (512 KiB). Smaller blocks would only read B again.
+const MC_MIN_FLOATS: usize = 1 << 17;
+
+/// Run one `kb` depth block (`kc` deep) on tile `(i0..i1, j0..j1)` from packed B panels `pb` (stride `pstride`), about
+/// [`MC`] rows at a time if it is tall. The blocks only change which rows come first, so no bit of the result depends on
+/// them.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn run_tile_kb(
+    sb: SuperBlock<'_>,
+    i0: usize,
+    i1: usize,
+    j0: usize,
+    j1: usize,
+    kb: usize,
+    kc: usize,
+    pstride: usize,
+    pb: &[f32],
+    cp: *mut f32,
+    ldc: usize,
+    dst: Destination,
+    kern: Kernel,
+    akern: ARowsKernel,
+    reg: Option<BiasAct<'_>>,
+) {
+    let rows = i1 - i0;
+    if rows.saturating_mul(kc) <= MC_MIN_FLOATS || j1 - j0 <= NR {
+        return run_rows_kb(sb, i0, i1, j0, j1, kb, kc, pstride, pb, cp, ldc, dst, kern, akern, reg);
+    }
+    for block in row_blocks(rows) {
+        let (i0, i1) = (i0 + block.start, i0 + block.end);
+        run_rows_kb(sb, i0, i1, j0, j1, kb, kc, pstride, pb, cp, ldc, dst, kern, akern, reg);
+    }
+}
+
+/// Cut `rows > 0` rows into blocks of at most [`MC`]. Each starts on a panel of [`MR`] rows, and their sizes differ by one
+/// panel at most (the tile's last panel may be short), so none is a short rest that no paired kernel takes.
+pub(super) fn row_blocks(rows: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let (panels, blocks) = (rows.div_ceil(MR), rows.div_ceil(MC));
+    let (each, longer) = (panels / blocks, panels % blocks);
+    let start = move |block: usize| (block * each + block.min(longer)) * MR;
+    (0..blocks).map(move |block| start(block)..start(block + 1).min(rows))
+}
+
+/// [`run_tile_kb`] for one block of rows.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn run_rows_kb(
     sb: SuperBlock<'_>,
     i0: usize,
     i1: usize,

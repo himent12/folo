@@ -1,39 +1,8 @@
-//! AVX2+FMA depthwise convolution kernels and shared AVX2 row/stride-2 accumulation helpers.
+//! AVX2 row and stride-2 accumulation helpers, and the kernels that visit only taps inside the input, for geometries
+//! and values [`super::taps`] does not take.
 
-use super::{DwPlan, depthwise_plane, dw_iy, dw_simd_plan_body};
-use crate::backend::UnaryOp;
+use super::{depthwise_plane, dw_iy};
 use crate::cpu::conv::ConvGeom;
-use crate::cpu::gemm::{BiasAct, apply_bias_act_avx2};
-
-/// Dispatch the chosen AVX2 depthwise plan.
-///
-/// # Safety
-/// The CPU supports AVX2 and FMA.
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn run_avx2_plan(
-    plan: DwPlan,
-    xp: &[f32],
-    wk: &[f32],
-    op: &mut [f32],
-    g: &ConvGeom,
-    accumulate: bool,
-    epi: Option<BiasAct<'_>>,
-    pad: &mut Vec<f32>,
-) {
-    use std::arch::x86_64::*;
-    dw_simd_plan_body!(
-        lanes: 8, vec_ty: __m256,
-        plan: plan, xp: xp, wk: wk, op: op, g: g,
-        accumulate: accumulate, epi: epi, pad: pad,
-        splat: |v: f32| _mm256_set1_ps(v),
-        load: |p: *const f32| _mm256_loadu_ps(p),
-        store: |p: *mut f32, v: __m256| _mm256_storeu_ps(p, v),
-        fmadd: |w, x, a| _mm256_fmadd_ps(w, x, a),
-        init_acc: |orow: &[f32], x0: usize, nv: usize, acc_flag: bool| init_acc_avx2(orow, x0, nv, acc_flag),
-        apply_epi: |a: __m256, act: Option<UnaryOp>, bv: __m256| apply_bias_act_avx2(a, act, bv)
-    );
-}
 
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn depthwise_plane_avx2(xp: &[f32], wk: &[f32], op: &mut [f32], g: &ConvGeom) {
@@ -238,28 +207,4 @@ pub(super) fn wgrad_k3_avx2(xp: &[f32], gp: &[f32], g: &ConvGeom) -> [f32; 9] {
         unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), sum) };
         lanes.iter().fold(border[t / 3][t % 3], |s, v| s + v)
     })
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-fn init_acc_avx2(orow: &[f32], x0: usize, nv: usize, accumulate: bool) -> [std::arch::x86_64::__m256; 4] {
-    use std::arch::x86_64::*;
-    let mut acc = [_mm256_setzero_ps(); 4];
-    if accumulate {
-        let ow = orow.len();
-        for (v, a) in acc.iter_mut().enumerate().take(nv) {
-            let c = x0 + 8 * v;
-            if c + 8 <= ow {
-                // SAFETY: `c + 8 <= ow == orow.len()`.
-                *a = unsafe { _mm256_loadu_ps(orow.as_ptr().add(c)) };
-            } else {
-                let mut tmp = [0f32; 8];
-                let len = ow.saturating_sub(c).min(8);
-                tmp[..len].copy_from_slice(&orow[c..c + len]);
-                // SAFETY: `tmp` holds 8 floats.
-                *a = unsafe { _mm256_loadu_ps(tmp.as_ptr()) };
-            }
-        }
-    }
-    acc
 }
