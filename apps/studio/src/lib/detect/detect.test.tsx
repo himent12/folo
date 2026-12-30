@@ -85,6 +85,23 @@ describe('ClassStrip, DetectionView, DatasetImage, placeChips & nms', () => {
     expect([onclick.mock.calls.length, mBtn.host.getAttribute('aria-label')]).toEqual([0, 'Use img.jpg']);
   });
 
+  it('leaves the boxes a drag cannot reach untouched, and ends up as a view opened on the dragged boxes would', () => {
+    stubClientSize(640, 480, true);
+    const grid = (dx: number): ViewBox[] => far.map((b, i) => (i === 7 ? { ...b, x1: b.x1 + dx, x2: b.x2 + dx } : b));
+    const far: ViewBox[] = Array.from({ length: 24 }, (_, i) => ({ class: i % 2, x1: 10 + (i % 6) * 104, y1: 40 + Math.floor(i / 6) * 110, x2: 70 + (i % 6) * 104, y2: 100 + Math.floor(i / 6) * 110 }));
+    const boxes = signal(far), view = (list: () => ViewBox[]) => mount(() => <DetectionView src={null} width={640} height={480} boxes={list()} classes={['cat', 'dog']} selected={7} />).container;
+    const live = view(() => boxes.get()), touched = new Set<string>(), watch = new MutationObserver(() => {});
+    watch.observe(live, { subtree: true, childList: true, attributes: true, characterData: true });
+    for (const dx of [3, 30, 55, 90, -20]) {
+      boxes.set(grid(dx)); flushSync();
+      for (const m of watch.takeRecords()) touched.add((m.target as Element).closest<HTMLElement>('[data-box]')?.dataset.box ?? 'none');
+      expect(live.innerHTML).toBe(view(() => grid(dx)).innerHTML);
+    }
+    watch.disconnect();
+    expect([touched.has('7'), [...touched].filter((i) => Math.abs(Number(i) % 6 - 1) > 2 || i === 'none')]).toEqual([true, []]);
+    boxes.set(far.slice(0, 5)); flushSync(); expect(live.innerHTML).toBe(view(() => far.slice(0, 5)).innerHTML);
+  });
+
   it('places chips within bounds without overlap and runs class-aware greedy NMS + per-class confidence filters', () => {
     type Rect = { x: number; y: number; w: number };
     const bounds = { minX: 4, maxX: 196, minY: 2, maxY: 98 }, rect = (box: ChipBox, p: { dx: number; dy: number }): Rect => ({ x: box.x + p.dx, y: box.y + p.dy, w: box.w });

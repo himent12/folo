@@ -160,17 +160,21 @@ export function joinExtents(list: readonly Extent[], positive: boolean): [number
 /** Incremental bias-corrected EMA smoother matching `smooth(pts, alpha)` bit for bit. */
 export class Smoother implements Track {
   pts: Pt[] = []; ext = noExtent(); #avg = 0; #n = 0; #done = 0;
+  /** `1 - alpha ** n`. It rounds to 1 after a few hundred points, and stays there: no more powers to take. */
+  #bias = 0;
   constructor(readonly alpha: number) {}
   sync(src: readonly Pt[]): void {
-    const alpha = this.alpha;
+    const { alpha, pts, ext } = this;
+    let avg = this.#avg, n = this.#n, bias = this.#bias;
     for (let i = this.#done; i < src.length; i++) {
       const p = src[i]!;
-      if (!Number.isFinite(p.y)) { this.pts.push(p); continue; }
-      this.#n++; this.#avg = alpha * this.#avg + (1 - alpha) * p.y;
-      const q = { x: p.x, y: this.#avg / (1 - alpha ** this.#n) };
-      this.pts.push(q); widen(this.ext, q.y);
+      if (!Number.isFinite(p.y)) { pts.push(p); continue; }
+      n++; avg = alpha * avg + (1 - alpha) * p.y;
+      if (bias !== 1) bias = 1 - alpha ** n;
+      const q = { x: p.x, y: avg / bias };
+      pts.push(q); widen(ext, q.y);
     }
-    this.#done = src.length;
+    this.#avg = avg; this.#n = n; this.#bias = bias; this.#done = src.length;
   }
 }
 
@@ -363,11 +367,11 @@ export class RunModel {
   readonly lossSeries = computed((): Series[] => {
     const rev = this.stepsRev(), a = this.alpha(), d = this.stepData, [total, box, cls, dfl] = LOSS_FIELDS.map((f) => d.smoothed(f, a)) as [Track, Track, Track, Track];
     return [
-      { id: 'raw', label: 'total (raw)', color: 'var(--text-primary)', ghost: true, points: a > 0 ? d.raw('total').pts : [], rev },
-      { id: 'total', label: 'total', color: 'var(--text-primary)', emphasis: true, end: this.endMark.get(), points: total.pts, bounds: total.ext, rev },
-      { id: 'box', label: 'box', color: 'var(--chart-2)', front: true, end: this.trailMark.get(), points: box.pts, bounds: box.ext, rev },
-      { id: 'cls', label: 'cls', color: 'var(--chart-5)', pattern: 'dash', end: this.trailMark.get(), points: cls.pts, bounds: cls.ext, rev },
-      { id: 'dfl', label: 'dfl', color: 'var(--chart-4)', pattern: 'dot', end: this.trailMark.get(), points: dfl.pts, bounds: dfl.ext, rev },
+      { id: 'raw', label: 'total (raw)', color: 'var(--text-primary)', ghost: true, points: a > 0 ? d.raw('total').pts : [], grows: true, rev },
+      { id: 'total', label: 'total', color: 'var(--text-primary)', emphasis: true, end: this.endMark.get(), points: total.pts, bounds: total.ext, grows: true, rev },
+      { id: 'box', label: 'box', color: 'var(--chart-2)', front: true, end: this.trailMark.get(), points: box.pts, bounds: box.ext, grows: true, rev },
+      { id: 'cls', label: 'cls', color: 'var(--chart-5)', pattern: 'dash', end: this.trailMark.get(), points: cls.pts, bounds: cls.ext, grows: true, rev },
+      { id: 'dfl', label: 'dfl', color: 'var(--chart-4)', pattern: 'dot', end: this.trailMark.get(), points: dfl.pts, bounds: dfl.ext, grows: true, rev },
     ];
   });
   readonly lrSeries = computed((): Series[] => {
@@ -377,7 +381,7 @@ export class RunModel {
     if (all.length && points.at(-1) !== all.at(-1)) points.push(all.at(-1)!);
     return [{ id: 'lr', label: 'lr', color: 'var(--text-secondary)', end: this.endMark.get(), points }];
   });
-  readonly ipsSeries = computed((): Series[] => { const rev = this.stepsRev(), ips = this.stepData.smoothed('ips', 0.9); return [{ id: 'ips', label: 'img/s', color: 'var(--text-secondary)', end: this.endMark.get(), points: ips.pts, bounds: ips.ext, rev }]; });
+  readonly ipsSeries = computed((): Series[] => { const rev = this.stepsRev(), ips = this.stepData.smoothed('ips', 0.9); return [{ id: 'ips', label: 'img/s', color: 'var(--text-secondary)', end: this.endMark.get(), points: ips.pts, bounds: ips.ext, grows: true, rev }]; });
   readonly ips = computed(() => {
     this.stepsRev();
     const pts = this.stepData.smoothed('ips', 0.9).pts, raw = this.stepData.raw('ips').pts, rawStart = Math.max(0, raw.length - IPS_WINDOW), n = raw.length - rawStart;
