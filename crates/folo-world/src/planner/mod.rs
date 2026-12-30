@@ -24,6 +24,7 @@
 mod beam;
 mod cem;
 mod exhaustive;
+mod lanes;
 mod mppi;
 mod scoring;
 mod value_bootstrap;
@@ -347,8 +348,8 @@ pub struct PlanResult {
     pub survival_prob: f32,
     /// Total candidate branches / trajectories evaluated during this planning call.
     pub branches_evaluated: usize,
-    /// Imagined single-branch transitions of all evaluated trajectories. Exhaustive search imagines a prefix
-    /// that several of them share once, so it can execute fewer.
+    /// Imagined single-branch transitions of all evaluated trajectories. Trajectories with a common prefix can
+    /// share its transitions, so a planner may execute fewer.
     pub imagined_steps: usize,
 }
 
@@ -627,7 +628,7 @@ impl<W: WorldModel> WorldPlanner<W> {
             self.plan_from_batched_root(&root_state, scorer)
         })();
         if res.is_err() {
-            let _ = self.engine.restore_state(prev_engine);
+            self.engine.roll_back(prev_engine);
         }
         res
     }

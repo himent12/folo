@@ -20,6 +20,8 @@ use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
 
 pub(crate) struct BatchedRolloutCore {
+    /// Lanes of every state outside a planning call. Within one, `state.batch_size` can be smaller.
+    batch_size: usize,
     sample_cfg: SampleConfig,
     noise_mode: BatchedNoiseMode,
     state: BatchedRolloutState,
@@ -58,6 +60,7 @@ impl BatchedRolloutCore {
         let memory = init_batched_memory(model, batch_size, [latent_h, latent_w], dtype, device)?;
 
         Ok(Self {
+            batch_size,
             sample_cfg,
             noise_mode: BatchedNoiseMode::Shared,
             state: BatchedRolloutState {
@@ -74,7 +77,7 @@ impl BatchedRolloutCore {
     }
 
     pub(crate) fn batch_size(&self) -> usize {
-        self.state.batch_size
+        self.batch_size
     }
 
     pub(crate) fn device(&self) -> Device {
@@ -147,7 +150,7 @@ impl BatchedRolloutCore {
             self.dtype(),
             self.device(),
         )?;
-        let b = self.state.batch_size;
+        let b = self.batch_size;
         let context = tile_batch(&single_ctx, b)?;
         let action_history = tile_batch(&single_ah, b)?;
         self.set_fresh_state(model, context, action_history, seed)
@@ -162,7 +165,7 @@ impl BatchedRolloutCore {
         episodes: &[(&[Image], &[Action])],
         seed: Option<u64>,
     ) -> Result<()> {
-        let b = self.state.batch_size;
+        let b = self.batch_size;
         invalid_if!(
             episodes.len() != b,
             "BatchedRolloutCore::reset_batch_frames_with_actions: got {} episodes for batch_size {b}",
@@ -206,7 +209,7 @@ impl BatchedRolloutCore {
         action_history: Tensor,
         seed: Option<u64>,
     ) -> Result<()> {
-        let b = self.state.batch_size;
+        let b = self.batch_size;
         let (_, _, h, w) = context.dims4()?;
         let memory = init_batched_memory(model, b, [h, w], self.dtype(), self.device())?;
         self.state = BatchedRolloutState {
@@ -237,7 +240,7 @@ impl BatchedRolloutCore {
             "BatchedRolloutEngine::reset_from_rollout_state",
         )?;
 
-        let b = self.state.batch_size;
+        let b = self.batch_size;
         let _ng = no_grad();
         let context = tile_batch(&state.context, b)?;
         let action_history = tile_batch(&state.action_history, b)?;
@@ -277,7 +280,7 @@ impl BatchedRolloutCore {
         caller: &str,
     ) -> Result<()> {
         let cfg = model.config();
-        let b = self.state.batch_size;
+        let b = self.batch_size;
         let expected_c = model.codec().latent_channels() * cfg.context_len;
         let (cb, c, h, w) =
             expect_dims!(context, dims4, "{caller}: expected [{expect_b}, {expected_c}, H, W]")?;
@@ -306,13 +309,7 @@ impl BatchedRolloutCore {
         context: Tensor,
         seed: Option<u64>,
     ) -> Result<()> {
-        self.reset_tensor_impl(
-            model,
-            context,
-            self.state.batch_size,
-            seed,
-            "BatchedRolloutEngine::reset_tensor",
-        )
+        self.reset_tensor_impl(model, context, self.batch_size, seed, "BatchedRolloutEngine::reset_tensor")
     }
 
     pub(crate) fn reset_tensor_broadcast<W: WorldModel>(
@@ -331,14 +328,24 @@ impl BatchedRolloutCore {
     pub(crate) fn restore_state<W: WorldModel>(
         &mut self,
         model: &W,
-        mut state: BatchedRolloutState,
+        state: BatchedRolloutState,
     ) -> Result<()> {
-        let b = self.state.batch_size;
+        let b = self.batch_size;
         invalid_if!(
             state.batch_size != b,
             "BatchedRolloutEngine::restore_state: state batch_size {} != engine batch_size {b}",
             state.batch_size
         );
+        self.restore_lanes(model, state)
+    }
+
+    /// Restore a state of any width. Planners return to the full width before they finish.
+    pub(crate) fn restore_lanes<W: WorldModel>(
+        &mut self,
+        model: &W,
+        mut state: BatchedRolloutState,
+    ) -> Result<()> {
+        let b = state.batch_size;
         validate_full_state(
             model,
             &state.context,
@@ -359,14 +366,26 @@ impl BatchedRolloutCore {
         Ok(())
     }
 
+    /// Undo everything since `state` was forked from this engine. Unlike [`Self::restore_state`] this cannot
+    /// fail, so an engine never stays at the width of a failed search.
+    pub(crate) fn roll_back(&mut self, state: BatchedRolloutState) {
+        self.state = state;
+    }
+
     pub(crate) fn select_branches(&mut self, branch_indices: &[usize]) -> Result<()> {
-        let b = self.state.batch_size;
+        let b = self.batch_size;
         invalid_if!(
             branch_indices.len() != b,
             "BatchedRolloutEngine::select_branches: expected {b} indices, got {}",
             branch_indices.len()
         );
-        for (slot, &idx) in branch_indices.iter().enumerate() {
+        self.gather_lanes(branch_indices)
+    }
+
+    /// Move the state in lane `lanes[i]` to lane `i`, leaving `lanes.len()` lanes.
+    pub(crate) fn gather_lanes(&mut self, lanes: &[usize]) -> Result<()> {
+        let b = self.state.batch_size;
+        for (slot, &idx) in lanes.iter().enumerate() {
             invalid_if!(
                 idx >= b,
                 "BatchedRolloutEngine::select_branches: branch_indices[{slot}] = {idx} out of range 0..{b}"
@@ -376,13 +395,14 @@ impl BatchedRolloutCore {
             &self.state.context,
             &self.state.action_history,
             self.state.memory.as_ref(),
-            branch_indices,
+            lanes,
             self.device(),
             true,
         )?;
         self.state.context = next_context;
         self.state.action_history = next_action_history;
         self.state.memory = next_memory;
+        self.state.batch_size = lanes.len();
         Ok(())
     }
 

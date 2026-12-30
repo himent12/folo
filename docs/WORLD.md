@@ -493,6 +493,8 @@ with `FrameNormalize::NegOneToOne` for pixel-space runs, or `LatentEpisodeCache`
   if they delegate `native_sampler`. Opt in only if subsequent forwards leave both score tensors
   intact and can safely run ahead of validation. Custom scorers still receive each transition
   immediately, with its post-step context and raw latents.
+  The planners also [run only distinct states](#one-lane-per-distinct-state) if the model accepts any batch
+  size. `WorldModel::supports_variable_batch` defaults to false for custom models too.
   `WorldPlanner` compiles cleanly to `wasm32-unknown-unknown` and executes synchronously on native
   CPU/GPU and `wasm32` CPU tensors; on browser WebGPU (`wasm32` + GPU tensors), blocking GPU→CPU readbacks
   of `reward_tensor`/`done_logits` are unsupported, so browser WebGPU callers should drive
@@ -1429,9 +1431,9 @@ of a single transition. MPPI still verifies an unsampled nominal sequence.
 [Exhaustive search](../crates/folo-world/src/planner/exhaustive.rs) imagines each distinct
 action prefix once under shared noise, because a state then depends only on the actions that led
 to it. Four actions over four steps take `4 + 16 + 64 + 256 = 340` branch steps, not `4 × 256 = 1024`.
-It drains the scores after each step of the tree. Independent noise, custom scorers and searches
-over one step or that fit in one batch still roll every sequence out in full and drain at chunk
-boundaries. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
+It drains the scores after each step of the tree. Searches over one step or that fit in one batch drain at
+chunk boundaries and share their prefixes [as CEM and MPPI do](#one-lane-per-distinct-state). Independent
+noise and custom scorers still roll every sequence out in full. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
 either way, 1024 here.
 
 Each queued pair contains the symlog reward and two termination logits. With batch width
@@ -1512,6 +1514,75 @@ The search waits more often because it reads the scores of every tree step: 7 ti
 instead of 4 at batch 64, and 22 instead of 16 at batch 16. The code of the other planners did not
 change, yet their results moved between −10% and +14% in the same runs. The cause is unknown, so treat
 changes of that size as inconclusive.
+
+### One lane per distinct state
+
+A planner used to step its full batch every time, even when lanes held equal states or no trajectory used
+them. Under shared noise a state depends only on the actions that led to it, so
+[`lanes.rs`](../crates/folo-world/src/planner/lanes.rs) runs each distinct state once:
+
+- All searches start from one state, so with discrete actions the first step needs one lane per action.
+- CEM and MPPI samples share a lane until their discrete actions differ. The more the samples agree, the
+  fewer lanes run. Continuous samples share none.
+- Partial batches run only the lanes they use. MPPI checks its final sequence in one, and beam search
+  expands each beam in one when its candidates do not fit in a single batch.
+
+Each trajectory still accumulates its own scores. After the search the engine holds the full batch again, with
+trajectory `i` in lane `i`.
+
+This needs shared noise, no custom scorer (scorers see whole batches) and a model that returns true from
+`WorldModel::supports_variable_batch`. The UNet, the DiT and their latent and shared wrappers do. Other models
+keep full batches by default, because they may own buffers of a fixed batch size.
+
+A GPU records one plan per batch size and keeps its buffers, so the number of lanes is rounded up to a power of
+two there, up to the engine's batch size. The batch sizes of all plans then add up to less than three times
+the engine's. The largest measured increase in plan memory is the CEM search with B=32 on F32 pixels, from
+194 to 380 MiB. Allowing `3 × 2^k` lanes as well made that search about 15% faster but took 681 MiB.
+
+Two limits follow from this:
+
+- A context keeps plans up to a quarter of the VRAM on a discrete GPU, at least 1 GiB and at most 4 GiB, and
+  1 GiB on other GPUs. If the plans of all batch sizes do not fit, it drops the least recently used ones and
+  records them again later. Results stay correct, but the search can lose its speedup.
+- The first two steps at a new batch size do not replay a plan and are slower. With CEM and MPPI the batch
+  sizes depend on the samples, so a new one can first appear after many decisions. In one run of the CEM search
+  with B=16 on pixels, 4 of the 80 steps after the warmup did not replay. The slowest decision took 53 ms (F32)
+  and 56 ms (F16), the median one 21 ms. `max` in the benchmark shows this. The medians below do not.
+
+On the CPU, all actions, returns, survival probabilities and final rollout states in the runs below were
+identical to those of full batches. GPU kernels can round differently at another batch size. Engines with different
+batch sizes already differed that way. The return of the last decision moved by at most 7.2e-7 (F32) and
+6.1e-4 (F16). Every F32 action sequence stayed the same. In 5 of the 22 F16 cases a sequence with
+nearly the same return won at least once, or a continuous action moved by rounding.
+
+`benches/planner.rs` ran on an RTX 4080 SUPER (Vulkan, Windows) and an i7-14700KF, on this version and
+`12a827df8` in alternating order, five rounds each. The models have four discrete actions and one Euler step.
+Each round takes the median of ten decisions (three on the CPU) from the same root after two warmup decisions.
+Cells show the median time per decision in ms before and after, then the median change per round and the
+number of faster rounds. Other work shared the machine, so treat changes below about 10% as inconclusive.
+
+| Planner | Pixel F32 | Pixel F16 | Latent F32 | Latent F16 | Latent F32, CPU |
+|---|---:|---:|---:|---:|---:|
+| Beam, H=4, width 4, B=16 | 22.8 → 19.9 (−13%, 5/5) | 23.4 → 19.6 (−16%, 5/5) | 10.9 → 9.9 (−13%, 3/5) | 10.7 → 9.6 (−5%, 3/5) | 107 → 101 (−11%, 4/5) |
+| CEM, H=4, 2 rounds of 16, B=16 | 44.3 → 23.1 (−48%, 5/5) | 44.9 → 23.0 (−49%, 5/5) | 19.6 → 14.2 (−28%, 4/5) | 19.6 → 14.5 (−26%, 5/5) | 218 → 115 (−47%, 5/5) |
+| MPPI, H=4, 16 samples, B=16 | 43.9 → 23.1 (−48%, 5/5) | 43.2 → 22.8 (−47%, 5/5) | 18.9 → 12.1 (−36%, 4/5) | 19.1 → 12.2 (−33%, 5/5) | 113 → 89.2 (−24%, 5/5) |
+| CEM, H=4, no warm start, B=16 | 44.6 → 38.1 (−15%, 5/5) | 47.3 → 37.3 (−21%, 5/5) | 19.9 → 17.1 (−14%, 4/5) | 19.6 → 16.8 (−16%, 5/5) | 221 → 165 (−24%, 5/5) |
+| Beam, H=6, width 8, B=32 | 66.0 → 52.5 (−21%, 5/5) | 64.5 → 55.9 (−13%, 5/5) | 26.3 → 22.2 (−18%, 5/5) | 27.1 → 23.6 (−13%, 5/5) | 329 → 267 (−26%, 5/5) |
+| CEM, H=6, 3 rounds of 32, B=32 | 202 → 90.4 (−54%, 5/5) | 194 → 87.9 (−54%, 5/5) | 77.0 → 42.4 (−44%, 5/5) | 76.1 → 42.2 (−45%, 5/5) | 906 → 451 (−50%, 5/5) |
+| Exhaustive, H=4, B=16 | 141 → 135 (−4%, 4/5) | 132 → 128 (−3%, 5/5) | 62.5 → 58.3 (−8%, 4/5) | 59.2 → 59.5 (−2%, 3/5) | 632 → 636 (−1%, 3/5) |
+| Exhaustive, H=4, B=64 | 158 → 125 (−24%, 5/5) | 139 → 108 (−23%, 5/5) | 53.6 → 42.4 (−20%, 5/5) | 54.0 → 43.2 (−20%, 5/5) | 611 → 520 (−16%, 5/5) |
+
+Planning from one root with a warm start makes CEM samples agree more from decision to decision. The
+row without a warm start shows less of that effect. With two continuous actions, CEM has nothing to share:
+
+| Planner, 2 continuous actions | Pixel F32 | Pixel F16 |
+|---|---:|---:|
+| Beam, H=4, width 4, B=16 | 83.2 → 53.6 (−35%, 5/5) | 77.4 → 50.5 (−34%, 5/5) |
+| CEM, H=4, 2 rounds of 16, B=16 | 46.3 → 45.6 (−1%, 3/5) | 44.8 → 44.4 (−1%, 4/5) |
+| MPPI, H=4, 16 samples, B=16 | 46.9 → 28.3 (−41%, 5/5) | 46.2 → 27.0 (−43%, 5/5) |
+| CEM, H=4, no warm start, B=16 | 46.4 → 47.1 (−1%, 3/5) | 44.2 → 44.2 (+1%, 2/5) |
+| Beam, H=6, width 8, B=32 | 475 → 162 (−66%, 5/5) | 441 → 163 (−64%, 5/5) |
+| CEM, H=6, 3 rounds of 32, B=32 | 198 → 197 (0%, 2/5) | 182 → 180 (−1%, 3/5) |
 
 ### One readback per optimizer step
 

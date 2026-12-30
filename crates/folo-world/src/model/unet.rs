@@ -292,6 +292,10 @@ impl WorldModel for FlowWorldModel {
     fn supports_deferred_scoring(&self) -> bool {
         true
     }
+
+    fn supports_variable_batch(&self) -> bool {
+        true
+    }
 }
 
 impl FlowWorldModel {

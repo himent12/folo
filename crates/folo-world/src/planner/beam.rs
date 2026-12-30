@@ -16,6 +16,7 @@ use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 
 use super::cem::finalize_plan_result;
+use super::lanes::{can_pack, pack_lanes, unpack_lanes};
 use super::scoring::{BranchScorer, RolloutScores, TrajectoryAccumulator, pad_actions_to_batch};
 use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32};
 
@@ -98,7 +99,8 @@ fn score_beam_batch<'a, W: WorldModel>(
     scorer: &mut Option<&mut (dyn BranchScorer + 'a)>,
     imagined_steps: &mut usize,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
-    pad_actions_to_batch(step_actions, engine.batch_size());
+    pad_actions_to_batch(step_actions, engine.state().batch_size);
+    let lanes: Vec<usize> = (0..init_returns.len()).collect();
     let acc = TrajectoryAccumulator::from_initial(
         init_returns,
         init_survivals,
@@ -107,7 +109,7 @@ fn score_beam_batch<'a, W: WorldModel>(
         config.survival_weighting,
     )?;
     let mut scores = RolloutScores::new(engine, acc, scorer.as_deref_mut());
-    scores.rollout_repeat_steps(engine, step_actions, h, config.action_repeat, imagined_steps)?;
+    scores.rollout_repeat_steps(engine, step_actions, &lanes, h, config.action_repeat, imagined_steps)?;
     scores.finish()
 }
 
@@ -249,14 +251,16 @@ fn plan_beam_in_place<'a, W: WorldModel>(
     let (mut branches_evaluated, mut imagined_steps) = (0usize, 0usize);
     let (mut gather_indices, mut step_actions) =
         (Vec::with_capacity(batch_size), Vec::with_capacity(batch_size));
+    let pack = can_pack(engine, scorer.is_some());
+    let mut num_candidates = 0;
 
     for h in 0..horizon {
-        let num_candidates = beams.len() * k;
+        num_candidates = beams.len() * k;
         branches_evaluated = branches_evaluated.saturating_add(num_candidates);
         let (cand_returns, cand_survivals, cand_actions) = prepare_in_place_step(
             &beams,
             h,
-            batch_size,
+            if pack { num_candidates } else { batch_size },
             action_space,
             k,
             config.init_std,
@@ -265,7 +269,11 @@ fn plan_beam_in_place<'a, W: WorldModel>(
             &mut gather_indices,
             &mut step_actions,
         );
-        if h > 0 {
+        if pack {
+            // The first expansion can take any of the equal root lanes.
+            let parents = if h > 0 { gather_indices.clone() } else { (0..num_candidates).collect() };
+            pack_lanes(engine, parents)?;
+        } else if h > 0 {
             engine.select_branches(&gather_indices)?;
         }
         let (rets, survs) = score_beam_batch(
@@ -280,6 +288,7 @@ fn plan_beam_in_place<'a, W: WorldModel>(
         )?;
         beams = prune_in_place_beams(&beams, &cand_actions, &rets, &survs, k, config.beam_width);
     }
+    unpack_lanes(engine, (0..num_candidates).collect())?;
     finalize_beam_result(&beams[0].actions, beams[0].ret, beams[0].surv, branches_evaluated, imagined_steps)
 }
 
@@ -304,6 +313,8 @@ fn plan_beam_chunked<'a, W: WorldModel>(
     }];
     let (mut branches_evaluated, mut imagined_steps) = (0usize, 0usize);
     let mut step_actions = Vec::with_capacity(batch_size);
+    let pack = can_pack(engine, scorer.is_some());
+    let mut used = 0;
 
     for h in 0..horizon {
         let mut top_beams: Vec<(usize, Beam<RolloutState>)> = Vec::with_capacity(config.beam_width + 1);
@@ -325,6 +336,10 @@ fn plan_beam_chunked<'a, W: WorldModel>(
                         mix_seed(&[beam.extra.seed, h as u64, p_idx as u64, chunk_idx as u64, 0x4245_414D]);
                 }
                 engine.reset_from_rollout_state(&parent_state)?;
+                used = chunk_len;
+                if pack {
+                    pack_lanes(engine, (0..used).collect())?;
+                }
 
                 step_actions.clear();
                 step_actions.extend(act_chunk.iter().cloned());
@@ -365,6 +380,7 @@ fn plan_beam_chunked<'a, W: WorldModel>(
         }
         beams = top_beams.into_iter().map(|(_, b)| b).collect();
     }
+    unpack_lanes(engine, (0..used).collect())?;
 
     let best = &beams[0];
     finalize_beam_result(&best.actions, best.ret, best.surv, branches_evaluated, imagined_steps)

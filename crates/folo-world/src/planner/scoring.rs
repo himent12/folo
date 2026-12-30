@@ -22,6 +22,7 @@ use crate::rollout::softmax_done_pair_f64;
 use crate::symexp_f32;
 
 use super::PlannerConfig;
+use super::lanes::{can_pack, pack_step, unpack_lanes};
 
 /// Per-step evaluation context passed to a custom [`BranchScorer`].
 pub struct BranchScoreContext<'a> {
@@ -368,7 +369,8 @@ impl TrajectoryAccumulator {
             "TrajectoryAccumulator::accumulate_step: actions len ({}) < active_branches ({active_branches})",
             actions.len()
         );
-        let scores = extract_step_scores(step, active_branches)?;
+        let lanes: Vec<usize> = (0..active_branches).collect();
+        let scores = extract_step_scores(step, &lanes)?;
         if let Some(scorer) = scorer {
             let model_dones_f32: Vec<f32> =
                 scores.done_probs_f64.iter().map(|&p| (p as f32).clamp(0.0, 1.0)).collect();
@@ -493,15 +495,23 @@ pub fn chunk_root_state(
     chunk_root
 }
 
+/// Number of leading lanes that hold a trajectory.
+fn used_lanes(lanes: &[usize]) -> usize {
+    lanes.iter().max().map_or(0, |last| last + 1)
+}
+
+/// Repeat the `N` values of each lane for every trajectory in it.
+fn per_trajectory<const N: usize>(vals: &[f32], lanes: &[usize]) -> Vec<f32> {
+    let vals = vals.as_chunks::<N>().0;
+    lanes.iter().flat_map(|&lane| vals[lane]).collect()
+}
+
 /// Extract per-branch model rewards and full-precision `f64` `(P(done), P(running))` probabilities
-/// for slots `0..active_branches`, slicing head tensors to active lanes **before** decoding and
+/// for trajectories in `lanes`, slicing head tensors to the used lanes **before** decoding and
 /// validating so inactive padding lanes cannot abort a valid search and small survival probabilities
 /// (e.g. logits `[0, 20]`) are never cancelled to zero by `1.0 - (p_done as f32)`.
-pub(crate) fn extract_step_scores(
-    step: &BatchedRolloutStep,
-    active_branches: usize,
-) -> Result<ExtractedStepScores> {
-    let b = step.batch_size();
+pub(crate) fn extract_step_scores(step: &BatchedRolloutStep, lanes: &[usize]) -> Result<ExtractedStepScores> {
+    let (b, active_branches) = (step.batch_size(), used_lanes(lanes));
     invalid_if!(
         active_branches > b,
         "extract_step_scores: active_branches ({active_branches}) exceeds step batch_size ({b})"
@@ -515,15 +525,17 @@ pub(crate) fn extract_step_scores(
     }
     let rewards = match step.checked_reward_tensor("rewards")? {
         Some(t) => {
-            decode_symlog_rewards(&tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?, "rewards")?
+            let vals = tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?;
+            decode_symlog_rewards(&per_trajectory::<1>(&vals, lanes), "rewards")?
         }
-        None => vec![0.0; active_branches],
+        None => vec![0.0; lanes.len()],
     };
     let (done_probs_f64, alive_probs_f64) = match step.checked_done_logits("done_probs")? {
         Some(t) => {
-            decode_done_logits_f64(&tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?, "done_probs")?
+            let vals = tensor_to_cpu_f32(&narrow_batch(t, b, active_branches)?)?;
+            decode_done_logits_f64(&per_trajectory::<2>(&vals, lanes), "done_probs")?
         }
-        None => (vec![0.0; active_branches], vec![1.0; active_branches]),
+        None => (vec![0.0; lanes.len()], vec![1.0; lanes.len()]),
     };
     Ok(ExtractedStepScores { rewards, done_probs_f64, alive_probs_f64 })
 }
@@ -545,6 +557,8 @@ pub(super) struct RolloutScores<'a, 's> {
     scorer: Option<&'a mut (dyn BranchScorer + 's)>,
     gpu: Option<folo_gpu::GpuContext>,
     pending: Vec<[Tensor; 2]>,
+    /// Lanes of the trajectories in each pending step.
+    lanes: Vec<Vec<usize>>,
     first_step: usize,
 }
 
@@ -565,7 +579,7 @@ impl<'a, 's> RolloutScores<'a, 's> {
         } else {
             None
         };
-        Self { acc, scorer, gpu, pending: Vec::new(), first_step: 0 }
+        Self { acc, scorer, gpu, pending: Vec::new(), lanes: Vec::new(), first_step: 0 }
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -576,13 +590,16 @@ impl<'a, 's> RolloutScores<'a, 's> {
         let refs: Vec<_> = self.pending.as_flattened().iter().collect();
         let host = folo_gpu::download_many(gpu, &refs)?;
         self.pending.clear();
-        self.accumulate_pairs(host.as_chunks::<2>().0)
+        let lanes = std::mem::take(&mut self.lanes);
+        self.accumulate_pairs(host.as_chunks::<2>().0, &lanes)
     }
 
-    fn accumulate_pairs(&mut self, host: &[[Tensor; 2]]) -> Result<()> {
-        for (i, [reward, done]) in host.iter().enumerate() {
-            let rewards = reward.with_f32_slice(|v| decode_symlog_rewards(v, "rewards"))??;
-            let (dones, alive) = done.with_f32_slice(|v| decode_done_logits_f64(v, "done_probs"))??;
+    fn accumulate_pairs(&mut self, host: &[[Tensor; 2]], lanes: &[Vec<usize>]) -> Result<()> {
+        for (i, ([reward, done], lanes)) in host.iter().zip(lanes).enumerate() {
+            let rewards = reward
+                .with_f32_slice(|v| decode_symlog_rewards(&per_trajectory::<1>(v, lanes), "rewards"))??;
+            let (dones, alive) = done
+                .with_f32_slice(|v| decode_done_logits_f64(&per_trajectory::<2>(v, lanes), "done_probs"))??;
             self.acc.accumulate_f64_probs(self.first_step + i, &rewards, &dones, &alive)?;
         }
         Ok(())
@@ -590,7 +607,7 @@ impl<'a, 's> RolloutScores<'a, 's> {
 
     /// Stage only standard head pairs. An unexpected schema takes the ordinary
     /// validation path, including its reward-before-logits error order.
-    fn queue(&mut self, step: &BatchedRolloutStep, rollout_step: usize) -> Result<bool> {
+    fn queue(&mut self, step: &BatchedRolloutStep, lanes: &[usize], rollout_step: usize) -> Result<bool> {
         let (Ok(Some(reward)), Ok(Some(done))) =
             (step.checked_reward_tensor("rewards"), step.checked_done_logits("done_probs"))
         else {
@@ -598,19 +615,22 @@ impl<'a, 's> RolloutScores<'a, 's> {
         };
         let _ng = no_grad();
         let cast = |t: &Tensor| -> Result<Tensor> {
-            Ok(narrow_batch(t, step.batch_size(), self.acc.returns.len())?.to_dtype(DType::F32)?)
+            Ok(narrow_batch(t, step.batch_size(), used_lanes(lanes))?.to_dtype(DType::F32)?)
         };
         if self.pending.is_empty() {
             self.first_step = rollout_step;
         }
         self.pending.push([cast(reward)?, cast(done)?]);
+        self.lanes.push(lanes.to_vec());
         Ok(true)
     }
 
+    /// Repeat one action per engine lane. `lanes[i]` is the lane of trajectory `i`.
     pub(super) fn rollout_repeat_steps<W: WorldModel>(
         &mut self,
         engine: &mut BatchedRolloutEngine<W>,
         step_actions: &[Action],
+        lanes: &[usize],
         horizon_step: usize,
         repeat: usize,
         imagined_steps: &mut usize,
@@ -621,7 +641,7 @@ impl<'a, 's> RolloutScores<'a, 's> {
             let step = engine.step_batch_latents(step_actions);
             // Drain earlier predictions before propagating a later rollout or cast error.
             let queued = match &step {
-                Ok(s) if self.gpu.is_some() => self.queue(s, rollout_step),
+                Ok(s) if self.gpu.is_some() => self.queue(s, lanes, rollout_step),
                 _ => Ok(false),
             };
             if !matches!(queued, Ok(true))
@@ -634,7 +654,18 @@ impl<'a, 's> RolloutScores<'a, 's> {
             }
             let step = step?;
             *imagined_steps = imagined_steps.saturating_add(active);
-            if !queued? {
+            if queued? {
+                continue;
+            }
+            if self.scorer.is_none() {
+                let s = extract_step_scores(&step, lanes)?;
+                self.acc.accumulate_f64_probs(
+                    rollout_step,
+                    &s.rewards,
+                    &s.done_probs_f64,
+                    &s.alive_probs_f64,
+                )?;
+            } else {
                 self.acc.accumulate_step_with_context(
                     &step,
                     Some(&engine.state().context),
@@ -672,6 +703,8 @@ pub fn pad_actions_to_batch(step_actions: &mut Vec<Action>, batch_size: usize) {
 /// `(seed, rng_counter)` so evaluation is mathematically invariant to `engine.batch_size()`.
 /// Under [`BatchedNoiseMode::Independent`], each chunk receives a distinct deterministically mixed
 /// seed so chunks do not duplicate independent noise realizations.
+///
+/// Trajectories that agree so far run in [one lane](super::lanes) if the model allows it.
 pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
     engine: &mut BatchedRolloutEngine<W>,
     root_state: &BatchedRolloutState,
@@ -688,6 +721,8 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
     let mut survivals = Vec::with_capacity(total);
     let mut imagined_steps = 0usize;
     let mut step_actions: Vec<Action> = Vec::with_capacity(batch_size);
+    let pack = can_pack(engine, scorer.is_some());
+    let mut lanes = Vec::new();
 
     for (chunk_idx, chunk) in sequences.chunks(batch_size).enumerate() {
         let chunk_len = chunk.len();
@@ -701,18 +736,24 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
         );
 
         let mut scores = RolloutScores::new(engine, acc, scorer.as_deref_mut());
+        lanes = (0..chunk_len).collect();
         for h in 0..horizon {
             step_actions.clear();
-            for seq in chunk {
-                step_actions.push(seq[h].clone());
+            if pack {
+                pack_step(engine, chunk, h, &mut lanes, &mut step_actions)?;
+            } else {
+                step_actions.extend(chunk.iter().map(|seq| seq[h].clone()));
             }
-            pad_actions_to_batch(&mut step_actions, batch_size);
-            scores.rollout_repeat_steps(engine, &step_actions, h, repeat, &mut imagined_steps)?;
+            pad_actions_to_batch(&mut step_actions, engine.state().batch_size);
+            scores.rollout_repeat_steps(engine, &step_actions, &lanes, h, repeat, &mut imagined_steps)?;
         }
 
         let (chunk_r, chunk_s) = scores.finish()?;
         returns.extend(chunk_r);
         survivals.extend(chunk_s);
+    }
+    if pack && !lanes.is_empty() {
+        unpack_lanes(engine, lanes)?;
     }
 
     Ok(BatchEvalOutput { returns, survivals, imagined_steps })
@@ -771,6 +812,7 @@ mod tests {
         fn run(model: impl WorldModel, deferred: bool) -> Result<(Vec<f64>, Vec<f64>)> {
             assert!(model.native_sampler().is_some());
             assert_eq!(model.supports_deferred_scoring(), deferred);
+            assert_eq!(model.supports_variable_batch(), deferred);
             let gpu = model.device().is_gpu();
             let mut engine = BatchedRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), 2, 42)?;
             // Exercise the actual wrapper on every forward, even after plan warmup.
@@ -780,7 +822,7 @@ mod tests {
             let mut imagined = 0;
             for h in 0..=SCORE_BATCH {
                 let actions = [Action::Discrete((h % 2) as u32), Action::Discrete(1)];
-                scores.rollout_repeat_steps(&mut engine, &actions, h, 1, &mut imagined)?;
+                scores.rollout_repeat_steps(&mut engine, &actions, &[0, 1], h, 1, &mut imagined)?;
                 let expected = if deferred && gpu { (h + 1) % SCORE_BATCH } else { 0 };
                 assert_eq!(scores.pending.len(), expected);
             }
@@ -829,10 +871,11 @@ mod tests {
             scorer: None,
             gpu: None,
             pending: Vec::new(),
+            lanes: Vec::new(),
             first_step: 0,
         };
         for (i, s) in [step(0.25, 40.)?, step(-1., -20.)?].iter().enumerate() {
-            assert!(scores.queue(s, 7 + i)?);
+            assert!(scores.queue(s, &[0, 1], 7 + i)?);
             direct.accumulate_step(
                 s,
                 2,
@@ -843,15 +886,16 @@ mod tests {
                 None,
             )?;
         }
-        assert!(scores.queue(&step(100., 0.)?, 9)?);
-        assert!(scores.queue(&step(0., f32::NAN)?, 10)?);
+        assert!(scores.queue(&step(100., 0.)?, &[0, 1], 9)?);
+        assert!(scores.queue(&step(0., f32::NAN)?, &[0, 1], 10)?);
         let pairs = std::mem::take(&mut scores.pending);
-        let err = scores.accumulate_pairs(&pairs).unwrap_err();
+        let lanes = std::mem::take(&mut scores.lanes);
+        let err = scores.accumulate_pairs(&pairs, &lanes).unwrap_err();
         assert!(err.to_string().contains("symexp(100)"), "{err}");
         assert_eq!(scores.acc.returns, direct.returns);
         assert_eq!(scores.acc.survivals, direct.survivals);
         assert!(scores.acc.survivals[0] > 0. && scores.acc.survivals[0] < f64::EPSILON);
-        let err = scores.accumulate_pairs(&pairs[3..]).unwrap_err();
+        let err = scores.accumulate_pairs(&pairs[3..], &lanes[3..]).unwrap_err();
         assert!(err.to_string().contains("non-finite logits"), "{err}");
         Ok(())
     }
