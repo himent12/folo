@@ -551,7 +551,15 @@ impl GpuContext {
         self.inner.experimental
     }
 
-    /// The wgpu queue, holding every batch submitted so far (the open batch needs a [`Self::flush`]).
+    /// The wgpu queue, for work of your own.
+    ///
+    /// The call first submits every full batch that waits for a submission thread. It leaves the open, partly filled
+    /// batch alone: [`Self::flush`] submits that too. Both only cover work encoded before them, so if you keep a
+    /// clone of the queue, call `queue()` or `flush()` again after encoding more GPU work and before you use the
+    /// clone's `write_buffer` or `submit`. Otherwise yours can overtake it.
+    ///
+    /// Callbacks of submitted work (`on_submitted_work_done`, `map_async`) can run on a submission thread. They may
+    /// call `queue()` and [`Self::destroy_device`], but must not encode, flush or sync on this context.
     pub fn queue(&self) -> &wgpu::Queue {
         self.drain_submits();
         &self.inner.queue

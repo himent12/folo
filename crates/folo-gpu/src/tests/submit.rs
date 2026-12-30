@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use super::try_private_gpu;
 use crate::pipeline::{Access, Kernel, KernelDef, Params, Source, Spec};
@@ -19,6 +21,22 @@ static STEP: KernelDef = KernelDef {
 
 fn step(x: u32, p: u32) -> u32 {
     x.wrapping_mul(3).wrapping_add(p)
+}
+
+/// Longest wait for another thread. Only a broken build waits this long.
+const WAIT: Duration = Duration::from_secs(20);
+
+/// A [`Rig`] with running submission threads. Skips when the context has none (`FOLO_GPU_NO_SUBMIT_THREADS=1`,
+/// `FOLO_GPU_PROFILE=1`, one logical processor).
+macro_rules! threaded_rig {
+    ($every:expr) => {{
+        let r = Rig::new(try_private_gpu!(), $every);
+        if !r.ctx.start_submit_threads() {
+            eprintln!("note: skipping, this context has no submission threads");
+            return;
+        }
+        r
+    }};
 }
 
 struct Rig {
@@ -48,11 +66,56 @@ impl Rig {
     fn read(&self, buf: &GpuBuffer) -> u32 {
         u32::from_le_bytes(self.ctx.read(buf.raw(), 0, 4).unwrap().try_into().unwrap())
     }
+
+    /// Queues `step(0)` and runs `f` as a callback of its submission, on the submission thread that makes it.
+    fn on_first_batch(&self, f: impl FnOnce() + Send + 'static) {
+        // With nothing under way, not even an upload, wgpu runs the callback in the next submission.
+        self.ctx.submit_uploads().unwrap();
+        self.ctx.sync().unwrap();
+        let queue = self.ctx.queue().clone();
+        // Held, that submission cannot come before the registration.
+        let held = self.ctx.hold_submits();
+        self.step(0);
+        queue.on_submitted_work_done(f);
+        drop(held);
+    }
+}
+
+/// Plain wgpu access to a counter that outlives its context.
+struct Raw {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    x: wgpu::Buffer,
+}
+
+impl Raw {
+    fn new(r: &Rig) -> Self {
+        let raw =
+            Self { device: r.ctx.wgpu_device().clone(), queue: r.ctx.queue().clone(), x: r.x.raw().clone() };
+        // The context that would report errors is gone when they matter.
+        raw.device.on_uncaptured_error(Arc::new(|e| eprintln!("uncaptured: {e}")));
+        raw.device.set_device_lost_callback(|why, msg| eprintln!("device lost: {why:?} {msg}"));
+        raw
+    }
+
+    fn value(&self) -> u32 {
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        let out = super::raw_buf(&self.device, 256, usage);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.x, 0, &out, 0, 4);
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = channel();
+        out.slice(..4).map_async(wgpu::MapMode::Read, move |mapped| _ = tx.send(mapped));
+        let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = rx.recv_timeout(WAIT);
+        assert!(polled.is_ok() && matches!(mapped, Ok(Ok(()))), "poll {polled:?}, map {mapped:?}");
+        u32::from_le_bytes(out.slice(..4).get_mapped_range().unwrap().to_vec().try_into().unwrap())
+    }
 }
 
 #[test]
 fn queued_batches_keep_stream_order() {
-    // 1: a batch per command. 1024: 600 dispatches span three chunks of the parameter arena.
+    // 1: a batch per command. 1024: only the writes end a batch.
     for (every, n) in [(1, 200), (7, 200), (1024, 600)] {
         for threaded in [false, true] {
             let r = Rig::new(try_private_gpu!(), every);
@@ -86,6 +149,19 @@ fn queued_batches_keep_stream_order() {
 }
 
 #[test]
+fn a_batch_can_fill_two_chunks_of_parameters() {
+    for threaded in [false, true] {
+        let r = Rig::new(try_private_gpu!(), 1024);
+        r.ctx.set_submit_threads(threaded);
+        let before = r.ctx.work_stats().submissions;
+        (0..1040).for_each(|i| r.step(i));
+        // 16, 32, 64, 128, 256 and 512 dispatches. A chunk of the parameter arena has room for 256.
+        assert_eq!(r.ctx.work_stats().submissions - before, 6);
+        assert_eq!(r.value(), (0..1040).fold(0, step), "submission threads {threaded}");
+    }
+}
+
+#[test]
 fn replays_keep_step_order_across_submissions() {
     for threaded in [false, true] {
         let r = Rig::new(try_private_gpu!(), 64);
@@ -106,9 +182,11 @@ fn replays_keep_step_order_across_submissions() {
 
 #[test]
 fn explicit_submissions_wait_for_queued_batches() {
-    let r = Rig::new(try_private_gpu!(), 1);
+    let r = threaded_rig!(1);
     let before = r.ctx.work_stats().submissions;
-    for drain in [GpuContext::flush, |c: &GpuContext| c.sync().unwrap(), |c: &GpuContext| _ = c.queue()] {
+    let paths: [fn(&GpuContext); 4] =
+        [GpuContext::flush, |c| c.sync().unwrap(), |c| _ = c.queue(), |c| c.submit_uploads().unwrap()];
+    for drain in paths {
         let held = r.ctx.hold_submits();
         (0..4).for_each(|i| r.step(i));
         assert_eq!(r.ctx.queued_submits(), 4);
@@ -125,9 +203,9 @@ fn explicit_submissions_wait_for_queued_batches() {
             drop(held);
         });
     }
-    assert_eq!(r.ctx.work_stats().submissions - before, 12);
-    let once = (0..4).fold(0, step);
-    assert_eq!(r.value(), (0..4).fold((0..4).fold(once, step), step));
+    // 16 batches, and the empty submission of `submit_uploads`.
+    assert_eq!(r.ctx.work_stats().submissions - before, 17);
+    assert_eq!(r.value(), paths.iter().fold(0, |x, _| (0..4).fold(x, step)));
 }
 
 #[test]
@@ -156,7 +234,7 @@ fn batches_a_drain_leaves_behind_are_still_submitted() {
             std::thread::yield_now();
         }
     };
-    let r = Rig::new(try_private_gpu!(), 1);
+    let r = threaded_rig!(1);
     r.ctx.pause_submit_threads(true);
     let held = r.ctx.hold_submits();
     r.step(0);
@@ -176,7 +254,7 @@ fn batches_a_drain_leaves_behind_are_still_submitted() {
 
 #[test]
 fn a_full_queue_makes_the_caller_submit() {
-    let r = Rig::new(try_private_gpu!(), 1);
+    let r = threaded_rig!(1);
     r.ctx.pause_submit_threads(true);
     (0..100).for_each(|i| r.step(i));
     assert_eq!(r.ctx.queued_submits(), 8, "the caller must bound the queue without the thread's help");
@@ -186,7 +264,7 @@ fn a_full_queue_makes_the_caller_submit() {
 
 #[test]
 fn staging_dropped_behind_a_queued_copy_is_reused_after_it() {
-    let r = Rig::new(try_private_gpu!(), 1);
+    let r = threaded_rig!(1);
     for round in 0..20u32 {
         let held = r.ctx.hold_submits();
         let staged = r.ctx.stage(&round.to_le_bytes()).unwrap();
@@ -226,7 +304,7 @@ fn threads_share_one_submission_order() {
 
 #[test]
 fn destroying_the_device_drops_queued_batches() {
-    let r = Rig::new(try_private_gpu!(), 1);
+    let r = threaded_rig!(1);
     let held = r.ctx.hold_submits();
     (0..5).for_each(|i| r.step(i));
     r.ctx.destroy_device();
@@ -239,21 +317,20 @@ fn destroying_the_device_drops_queued_batches() {
     assert_eq!(r.ctx.work_stats().submissions, before, "a lost device accepts no batch");
 }
 
-/// Encodes batches until a callback registered on the queue has run, on whichever thread submits.
+/// Runs `callback` in a submission and encodes batches until the device is lost.
 fn run_until_lost(r: &Rig, callback: impl FnOnce() + Send + 'static) {
-    r.step(0);
-    r.ctx.queue().on_submitted_work_done(callback);
+    r.on_first_batch(callback);
     let start = std::time::Instant::now();
     while r.ctx.lost_reason().is_none() {
         r.step(1);
-        assert!(start.elapsed().as_secs() < 20, "the callback never ran");
+        assert!(start.elapsed() < WAIT, "the callback never ran");
     }
     assert!(matches!(r.ctx.sync(), Err(GpuError::DeviceLost(_))));
 }
 
 #[test]
 fn callbacks_of_a_queued_batch_can_use_the_context() {
-    let r = Rig::new(try_private_gpu!(), 1);
+    let r = threaded_rig!(1);
     let other = r.ctx.clone();
     run_until_lost(&r, move || {
         // On a submission thread `queue` drains from inside a running job.
@@ -264,29 +341,63 @@ fn callbacks_of_a_queued_batch_can_use_the_context() {
 
 #[test]
 fn a_panicking_batch_is_a_lost_device_not_a_hang() {
-    let r = Rig::new(try_private_gpu!(), 1);
+    let r = threaded_rig!(1);
     run_until_lost(&r, || panic!("callback panic (expected by this test)"));
     assert!(r.ctx.lost_reason().unwrap().contains("callback panic"));
 }
 
 #[test]
+fn a_batch_counts_as_submitted_only_after_its_callback() {
+    let r = threaded_rig!(1);
+    let other = r.ctx.clone();
+    let ((go, gone), (nested, was_nested), (resume, resumed)) = (channel(), channel(), channel::<()>());
+    r.on_first_batch(move || {
+        gone.recv_timeout(WAIT).unwrap();
+        // Submits the later batches from inside the first one.
+        other.queue();
+        nested.send(()).unwrap();
+        _ = resumed.recv_timeout(WAIT);
+    });
+    (1..6).for_each(|i| r.step(i));
+    go.send(()).unwrap();
+    was_nested.recv_timeout(WAIT).unwrap();
+    assert_eq!(r.ctx.queued_submits(), 6, "a drain would return while the callback still runs");
+    resume.send(()).unwrap();
+    r.ctx.sync().unwrap();
+    assert_eq!((r.ctx.queued_submits(), r.value()), (0, (0..6).fold(0, step)));
+}
+
+#[test]
 fn dropping_a_context_submits_its_queued_batches() {
-    let r = Rig::new(try_private_gpu!(), 1);
-    let (device, queue) = (r.ctx.wgpu_device().clone(), r.ctx.queue().clone());
-    // The context that would report errors is gone by the time this test maps its buffer.
-    device.on_uncaptured_error(Arc::new(|e| eprintln!("uncaptured: {e}")));
-    device.set_device_lost_callback(|why, msg| eprintln!("device lost: {why:?} {msg}"));
-    let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
-    let (x, out) = (r.x.raw().clone(), super::raw_buf(&device, 256, usage));
+    let r = threaded_rig!(1);
+    let raw = Raw::new(&r);
+    r.ctx.pause_submit_threads(true);
     (0..6).for_each(|i| r.step(i));
+    assert_eq!(r.ctx.queued_submits(), 6);
     drop(r);
-    let mut enc = device.create_command_encoder(&Default::default());
-    enc.copy_buffer_to_buffer(&x, 0, &out, 0, 4);
-    queue.submit([enc.finish()]);
-    out.slice(..4).map_async(wgpu::MapMode::Read, |m| m.unwrap());
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let bytes = out.slice(..4).get_mapped_range().unwrap().to_vec();
-    assert_eq!(bytes, (0..6).fold(0, step).to_le_bytes());
+    assert_eq!(raw.value(), (0..6).fold(0, step));
+}
+
+#[test]
+fn a_callback_dropping_the_last_context_submits_its_queued_batches() {
+    let r = threaded_rig!(1);
+    let raw = Raw::new(&r);
+    let ((give, take), (dropped, was_dropped), (resume, resumed)) =
+        (channel::<GpuContext>(), channel(), channel::<()>());
+    r.on_first_batch(move || {
+        drop(take.recv_timeout(WAIT).unwrap());
+        dropped.send(()).unwrap();
+        // Stays on the submission thread, so what the drop left in the queue is missing below.
+        _ = resumed.recv_timeout(WAIT);
+    });
+    (1..6).for_each(|i| r.step(i));
+    assert_eq!(r.ctx.queued_submits(), 6);
+    let Rig { ctx, kernel, x } = r;
+    drop((kernel, x));
+    give.send(ctx).unwrap();
+    was_dropped.recv_timeout(WAIT).unwrap();
+    assert_eq!(raw.value(), (0..6).fold(0, step));
+    resume.send(()).unwrap();
 }
 
 #[test]

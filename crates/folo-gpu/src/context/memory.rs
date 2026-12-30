@@ -360,6 +360,7 @@ impl GpuContext {
         )?;
         if !words.is_empty() {
             let _write = self.device_use()?;
+            // No drain: no queued batch can use a buffer made just above.
             self.inner.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&words));
         }
         let mut cache = lock_unpoison(&self.inner.anchors);
@@ -542,8 +543,10 @@ impl GpuContext {
 
     /// Start pending native queue writes without waiting or submitting the open
     /// compute batch. Use once after a group of uploads that may have no later dispatch.
+    /// Batches already handed to the submission threads go first.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit_uploads(&self) -> Result<()> {
+        self.drain_submits();
         let _access = self.device_use()?;
         self.inner.queue.submit([]);
         self.inner.stats.submissions.fetch_add(1, Ordering::Relaxed);

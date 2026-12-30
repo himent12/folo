@@ -101,7 +101,7 @@ fn eager(ctx: &GpuContext, dev: Device, rounds: usize) {
     let rng = &mut Rng::seed(3);
     let a = Tensor::randn([256], 0.0, 1.0, rng).to_device(dev).unwrap();
     let b = Tensor::randn([256], 0.0, 1.0, rng).to_device(dev).unwrap();
-    for n in [117usize, 1024] {
+    for n in [116usize, 1024] {
         let name = format!("eager, {n} small ops");
         paired(ctx, &name, rounds, || {
             drop((0..n / 2).fold(a.clone(), |x, _| x.mul(&b).unwrap().add(&a).unwrap()));
@@ -157,8 +157,14 @@ fn pool(ctx: &GpuContext) {
 
 fn main() {
     let Some((dev, ctx)) = common::init_dev("runtime") else { return };
-    let rounds = common::env_usize("FOLO_BENCH_ROUNDS", 40);
+    let rounds = common::env_usize("FOLO_BENCH_ROUNDS", 40).max(1);
     let sections = std::env::var("FOLO_BENCH_SECTIONS").unwrap_or_else(|_| "eager,frozen,train,pool".into());
+    ctx.set_submit_threads(true);
+    if !ctx.submit_threads() {
+        println!(
+            "note: no submission threads (profiling, or one logical processor): both sides submit inline"
+        );
+    }
     println!(
         "\n| work | dispatches | submitted by | encoded ms (us each) | on the queue ms (us each) | GPU done ms |\n\
          |---|---|---|---|---|---|"

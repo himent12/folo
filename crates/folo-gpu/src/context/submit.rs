@@ -92,7 +92,7 @@ struct State {
 struct Shared {
     target: Target,
     state: Mutex<State>,
-    /// Jobs ever queued, and jobs finished. Both change under `state` and are read without it.
+    /// Jobs ever queued, and jobs submitted, callbacks included. Both change under `state` and are read without it.
     pushed: AtomicU64,
     finished: AtomicU64,
     /// Wakes the submission threads: a job to advance, or a stop.
@@ -119,7 +119,6 @@ impl Shared {
                 unreachable!("checked");
             };
             s.front += 1;
-            let number = s.front;
             let outer = s.submitting.replace(me);
             drop(s);
             #[cfg(test)]
@@ -129,7 +128,11 @@ impl Shared {
             drop(held);
             s = lock_unpoison(&self.state);
             s.submitting = outer;
-            self.finished.fetch_max(number, Ordering::Release);
+            // A callback of this job may have submitted later ones. None of them counts before this one is through,
+            // or a drain on another thread would return while the callback still runs.
+            if outer.is_none() {
+                self.finished.store(s.front, Ordering::Release);
+            }
         } else {
             let Some(at) = s.jobs.iter().position(|j| matches!(j.commands, Commands::Open(_))) else {
                 return (s, false);
@@ -192,7 +195,7 @@ impl Shared {
         self.work.notify_one();
     }
 
-    /// Returns once the jobs queued before this call are finished (jobs other threads add meanwhile may not be).
+    /// Returns once the jobs queued before this call are submitted (jobs other threads add meanwhile may not be).
     fn drain(&self) {
         let last = self.pushed.load(Ordering::Acquire);
         let settled = || self.finished.load(Ordering::Acquire) >= last;
@@ -230,6 +233,11 @@ impl Shared {
     }
 }
 
+/// Submission threads to start: up to [`THREADS`], leaving the caller a logical processor.
+fn thread_count() -> usize {
+    std::thread::available_parallelism().map_or(0, |n| n.get() - 1).min(THREADS)
+}
+
 /// The submission threads of one context. Dropping it submits what is queued and joins them.
 pub(super) struct Submitter {
     shared: Arc<Shared>,
@@ -251,8 +259,7 @@ impl Submitter {
             #[cfg(test)]
             paused: Default::default(),
         });
-        let spare = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1);
-        let threads: Vec<_> = (0..spare.min(THREADS))
+        let threads: Vec<_> = (0..thread_count())
             .map_while(|_| {
                 let served = shared.clone();
                 std::thread::Builder::new().name("folo-gpu submit".into()).spawn(move || served.serve()).ok()
@@ -264,10 +271,12 @@ impl Submitter {
 
 impl Drop for Submitter {
     fn drop(&mut self) {
+        // Not left to the threads: in a callback on one of them, the others cannot submit and it is not joined.
+        self.shared.drain();
         lock_unpoison(&self.shared.state).stop = true;
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
-            // A callback on a submission thread can drop the last context. That thread then exits on its own.
+            // A callback on a submission thread can drop the last context. That thread exits after it.
             if t.thread().id() != std::thread::current().id() {
                 let _ = t.join();
             }
@@ -276,15 +285,26 @@ impl Drop for Submitter {
 }
 
 impl GpuContext {
-    /// Whether full batches go to submission threads. Profiling reads its queries back on every submission, so
-    /// a profiled context always submits on the calling thread.
+    /// Whether full batches go to submission threads. Not on a machine with one logical processor, nor with
+    /// profiling, which reads its queries back on every submission.
     pub fn submit_threads(&self) -> bool {
+        self.wants_submit_threads()
+            && self.inner.submitter.get().map_or_else(|| thread_count() > 0, Option::is_some)
+    }
+
+    fn wants_submit_threads(&self) -> bool {
         self.inner.submit_behind.load(Ordering::Relaxed) && !self.profiling()
     }
 
     /// Turns the submission threads on or off (for A/B runs). Results and submission order are the same either way.
     pub fn set_submit_threads(&self, on: bool) {
         self.inner.submit_behind.store(on, Ordering::Relaxed);
+    }
+
+    /// Starts the submission threads. `false` when this context has none, so tests of them have nothing to check.
+    #[cfg(test)]
+    pub(crate) fn start_submit_threads(&self) -> bool {
+        self.submitter().is_some()
     }
 
     /// Keeps queued batches from being submitted while the guard lives.
@@ -317,7 +337,7 @@ impl GpuContext {
     }
 
     fn submitter(&self) -> Option<&Submitter> {
-        if !self.submit_threads() {
+        if !self.wants_submit_threads() {
             return None;
         }
         self.inner
