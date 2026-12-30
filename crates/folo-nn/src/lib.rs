@@ -46,6 +46,7 @@ macro_rules! invalid_if {
 }
 
 pub mod amp;
+mod copy;
 mod ema;
 mod error;
 pub mod init;
@@ -54,6 +55,8 @@ mod layers;
 mod module;
 pub mod optim;
 mod sched;
+#[cfg(test)]
+mod test_device;
 
 pub use amp::{AmpContract, GradScaler, ScaleUpdate, unscale_, unscale_prepare_device_, usable_scale};
 pub use ema::{

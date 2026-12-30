@@ -14,6 +14,7 @@ mod det_box_spec;
 mod detect_aux;
 mod detect_iou;
 mod distill_feat;
+mod fdr_refine;
 mod fdr_train;
 mod flash_attn;
 mod flash_attn_edges;

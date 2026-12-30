@@ -92,7 +92,7 @@ fn predict_protects_unselected_inputs_through_a_save_link() {
     assert_eq!(std::fs::read(t.join("input/sub/a.jpg")).unwrap(), b"skipped");
 }
 
-fn save_fixture(tag: &str) -> Cli {
+pub(super) fn save_fixture(tag: &str) -> Cli {
     let t = Cli::new(tag).cpu();
     super::common::save_tiny_model(&t.join("model.folo"), &["box"], Some(32), 3);
     for (dir, color) in [("a", [255u8, 0, 0]), ("b", [0u8, 0, 255])] {

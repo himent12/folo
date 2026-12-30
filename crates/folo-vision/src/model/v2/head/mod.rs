@@ -8,6 +8,7 @@
 //!   adaptive lateral inhibition (`Z_o2o <= Z`), sharing `BoxBranchV2` between `o2m` and `o2o`.
 
 mod branches;
+mod shared_box;
 
 use folo_core::autograd::ForwardModes;
 use folo_core::{Tensor, is_grad_enabled};
@@ -22,6 +23,7 @@ use super::fdr::LoopedFdrHead;
 use super::sparse_refine::{SparseQueryRefiner, default_sparse_heads};
 
 pub use branches::{BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, O2oClsLevel, PeakSuppress};
+pub use shared_box::O2oRawOutputs;
 
 type RefinedLevel = ((Tensor, Option<Tensor>), Tensor, Vec<Tensor>);
 

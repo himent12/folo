@@ -159,6 +159,10 @@ name = "flash_attn_key_mask"
 harness = false
 
 [[bench]]
+name = "flash_attn_vit"
+harness = false
+
+[[bench]]
 name = "optim_step"
 harness = false
 

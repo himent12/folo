@@ -17,7 +17,7 @@ pub use shortcut::apply_context_noise;
 use meanflow::compute_meanflow_predictions;
 use shortcut::compute_shortcut_predictions;
 
-use crate::codec::to_device_if_needed;
+use crate::codec::{PackedScalars, to_device_if_needed};
 use crate::config::WorldActionConfig;
 use crate::error::{Result, WorldError};
 use crate::model::{WorldModel, match_dtype, symlog};
@@ -57,16 +57,15 @@ pub(crate) struct FlowLossTensors {
 }
 
 impl FlowLossTensors {
-    /// Download `[velocity, reward, done, shortcut, meanflow, total]` in a single packed GPU->CPU
-    /// transfer, avoiding extra GPU allocations when optional terms are absent.
-    pub(crate) fn download_scalars(&self, _device: Device) -> Result<[f32; 6]> {
-        crate::codec::download_packed_scalars([
+    /// Pack `[total, velocity, reward, done, shortcut, meanflow]` for one readback.
+    pub(crate) fn pack_scalars(&self) -> Result<PackedScalars<6>> {
+        PackedScalars::new([
+            Some(&self.total),
             Some(&self.velocity),
             self.reward.as_ref(),
             self.done.as_ref(),
             self.shortcut.as_ref(),
             self.meanflow.as_ref(),
-            Some(&self.total),
         ])
     }
 }
@@ -352,8 +351,7 @@ impl FlowObjective {
             memory,
             rng,
         )?;
-        let [velocity, reward, done, shortcut, meanflow, total_value] =
-            tensors.download_scalars(x1.device())?;
+        let [total_value, velocity, reward, done, shortcut, meanflow] = tensors.pack_scalars()?.finish()?;
         Ok((
             FlowLoss { total: tensors.total, velocity, reward, done, shortcut, meanflow, total_value },
             memory_out,

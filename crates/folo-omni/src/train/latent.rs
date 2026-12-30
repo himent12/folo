@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use folo_api::OmniTrainMode;
+use folo_core::DType;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device};
 use folo_data::world::{WorldBoxSidecar, WorldDataset};
 pub(super) use folo_world::train::auto_latent_encode_batch;
 use folo_world::train::{
@@ -43,11 +43,7 @@ pub(super) fn loader_error(error: WorldError) -> OmniError {
 /// (including `latent_scale`, `downsample`, `latent_channels`, `base_channels`, `groups`) and all
 /// parameter values — byte-identical to [`folo_world::LatentEpisodeCache::vae_fingerprint`].
 pub fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
-    folo_world::train::vae_fingerprint_with(vae, |t| {
-        let t = t.to_dtype(DType::F32)?;
-        let cpu = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu)? };
-        Ok(cpu.to_vec::<f32>()?)
-    })
+    Ok(folo_world::train::vae_fingerprint(vae)?)
 }
 
 fn validate_latent_cache_compat(

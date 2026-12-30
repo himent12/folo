@@ -14,8 +14,8 @@ Model stepping against built-in environments.
 sh scripts/build-wasm.sh            # or: powershell -File scripts\build-wasm.ps1
 ```
 
-writes `apps/studio/public/folo-wasm/` (git-ignored): `folo_wasm.js` (an ES module), `folo_wasm_bg.wasm` (about 5.8 MB,
-0.75 MB gzipped) and TypeScript declarations (`folo_wasm.d.ts`). Requirements: the `wasm32-unknown-unknown` target
+writes `apps/studio/public/folo-wasm/` (git-ignored): `folo_wasm.js` (an ES module), `folo_wasm_bg.wasm` (about 11.6 MB,
+3.8 MB gzipped, after `wasm-opt`) and TypeScript declarations (`folo_wasm.d.ts`). Requirements: the `wasm32-unknown-unknown` target
 (the script adds it with rustup) and `wasm-bindgen-cli` at exactly the version of `wasm-bindgen` in `Cargo.lock`
 (`cargo install wasm-bindgen-cli --version <v> --locked`; the script looks on `PATH` and in `$FOLO_TOOLS/bin`).
 `--dev` builds unoptimised, `--out DIR` writes elsewhere, `--locked` (`-Locked`) refuses to update `Cargo.lock`; `wasm-opt` is applied when it is on `PATH`. CI's `wasm` job
@@ -582,6 +582,10 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
     uploads), 4-pixel-per-op RGBA horizontal mirroring (`flip_rgba_h`), and direct RGBA→planar-`f32` letterboxing
     (`letterbox_rgba_planar_f32_with_scratch`, zero intermediate RGB allocation, reusable `RgbaScratch` buffers,
     bit-exact with `folo_data::Letterbox::apply_planar_f32`), paired with candidate-first / sparse CPU decode.
+    `FoloOmni` and `FoloWorld` frames take the same resize straight from RGBA to the model's RGB size
+    (`fit_rgba_to_rgb`), so a camera frame is never copied at full resolution as RGB. A frame that is an exact
+    multiple of the resized size (1280 × 720 or 1920 × 1080 at 640) needs only the box filter, because every
+    bilinear tap then has weight 0.
   - `folo-core` adds explicit Wasm SIMD128 kernels for 4-lane non-FMA elementwise transcendentals and binary ops
     (`cpu/elementwise/wasm_simd.rs`), int8 `i32x4_dot_i16x8` micro-kernels with hoisted weight splats plus
     vectorized non-FMA `silu_q8_wasm4` / `apply_epi_wasm` / `accumulate_part_f32_wasm` epilogues (`cpu/q8/wasm_simd.rs`),
@@ -595,7 +599,10 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
 - **Timing.** `std::time::Instant` panics on `wasm32-unknown-unknown`; folo-vision and folo-wasm use `web-time`
   there.
 - **Memory.** `ModelFile::from_bytes` parses in place (no mmap in the browser); the wasm heap holds the file once
-  while loading and the fused F32 model after.
+  while loading and the fused F32 model after. `FoloWorld` and `FoloOmni` with `backend: "auto"` check for a WebGPU
+  device before parsing, so a browser without one builds the model once, for the CPU. For a pixel-space model that
+  also saves the second copy of the file kept for the fallback; a latent model loaded with its VAE still copies both
+  files while parsing. `FoloDetector` and `FoloOmni` each keep one idle input buffer between frames.
 
 ## Performance
 folo-n at 640 (a 640 × 640 image, `rect` letterbox, conf 0.25, a small shapes model), median of 20 calls after 3

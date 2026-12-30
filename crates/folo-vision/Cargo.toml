@@ -60,6 +60,10 @@ name = "model"
 harness = false
 
 [[bench]]
+name = "onnx_export"
+harness = false
+
+[[bench]]
 name = "train_step"
 harness = false
 
@@ -89,6 +93,10 @@ harness = false
 
 [[bench]]
 name = "head"
+harness = false
+
+[[bench]]
+name = "fdr_head"
 harness = false
 
 [[bench]]

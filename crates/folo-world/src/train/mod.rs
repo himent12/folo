@@ -10,6 +10,7 @@ mod memory;
 mod source;
 mod trainer;
 pub mod value;
+mod window;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,7 @@ use folo_nn::amp::GradScaler;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_nn::{LrSchedule, Module};
 
+use crate::codec::PackedScalars;
 use crate::error::{
     Result, check_finite_nonneg_f32, check_finite_nonneg_f64, check_finite_pos_f64, check_half_open_01_f64,
 };
@@ -32,8 +34,8 @@ pub use latent::{CachedLatentEpisode, DEFAULT_LATENT_ENCODE_BATCH, LatentEpisode
 // Shared with folo-omni's native trainer.
 #[doc(hidden)]
 pub use latent::{
-    LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader, auto_latent_encode_batch,
-    vae_fingerprint_with, validate_sidecar_episodes,
+    LatentEpochIter, LatentLoaderConfig, LatentSequenceLoader, auto_latent_encode_batch, vae_fingerprint,
+    validate_sidecar_episodes,
 };
 #[doc(hidden)]
 pub use source::prepare_frozen_vae;
@@ -42,6 +44,7 @@ pub use value::{
     DEFAULT_VALUE_TARGET_EMA_DECAY, ValueEpisode, ValueHeadLrSchedule, ValueHeadTrainConfig,
     ValueHeadTrainReport, ValueHeadTrainer, compute_lambda_returns,
 };
+pub(crate) use window::{accumulate_loss, finish_window};
 
 /// Validate shared optimizer, learning rate schedule and clipping parameters.
 pub(crate) fn validate_wsd_optim_params(
@@ -153,25 +156,26 @@ pub(crate) fn is_better_fitness(
         }
 }
 
+/// Read the losses of a finished gradient window and take one optimizer step, or back off the loss
+/// scale when a loss or gradient is not finite. Clears the gradients either way. Returns the losses in
+/// order and whether the step was taken.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn unscale_and_step(
+pub(crate) fn unscale_and_step<const N: usize>(
     acc: &mut GradAccumulator,
     scaler: Option<&mut GradScaler>,
     optimizer: &mut dyn Optimizer,
     schedule: &mut LrSchedule,
-    finite_loss: bool,
+    losses: Vec<PackedScalars<N>>,
     inv_samples: f32,
     grad_clip: f64,
     on_step: impl FnOnce(f64) -> Result<()>,
-) -> Result<bool> {
-    let res = (|| -> Result<bool> {
-        let finite = if let Some(sc) = scaler {
-            let ok = finite_loss && acc.unscale_clip(sc.inv_scale() * inv_samples, grad_clip)?;
-            sc.update(!ok);
-            ok
-        } else {
-            finite_loss && acc.unscale_clip(inv_samples, grad_clip)?
-        };
+) -> Result<(Vec<[f32; N]>, bool)> {
+    let res = (|| {
+        let inv_scale = scaler.as_ref().map_or(inv_samples, |sc| sc.inv_scale() * inv_samples);
+        let (losses, finite) = finish_window(acc, losses, inv_scale, grad_clip)?;
+        if let Some(sc) = scaler {
+            sc.update(!finite);
+        }
         if finite {
             schedule.apply(optimizer);
             optimizer.step(acc)?;
@@ -179,38 +183,32 @@ pub(crate) fn unscale_and_step(
             on_step(lf)?;
             schedule.advance();
         }
-        Ok(finite)
+        Ok((losses, finite))
     })();
     acc.zero();
     res
 }
 
+/// Train on one microbatch: backward pass and [`unscale_and_step`]. Returns the reported losses.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn backward_and_step(
-    loss: &Tensor,
-    finite_loss: bool,
+pub(crate) fn backward_and_step<const N: usize>(
+    loss: Tensor,
+    scalars: PackedScalars<N>,
     acc: &mut GradAccumulator,
     scaler: Option<&mut GradScaler>,
     optimizer: &mut dyn Optimizer,
     schedule: &mut LrSchedule,
     grad_clip: f64,
     on_step: impl FnOnce(f64) -> Result<()>,
-) -> Result<bool> {
-    if finite_loss {
-        let bwd = (|| -> Result<()> {
-            let scaled = match scaler.as_deref() {
-                Some(sc) => loss.mul_scalar(sc.scale() as f32)?,
-                None => loss.clone(),
-            };
-            acc.add(&scaled.backward()?)?;
-            Ok(())
-        })();
-        if let Err(e) = bwd {
-            acc.zero();
-            return Err(e);
-        }
+) -> Result<[f32; N]> {
+    let scale = scaler.as_ref().map_or(1.0, |sc| sc.scale() as f32);
+    if let Err(e) = accumulate_loss(acc, loss, &scalars, &[scale]) {
+        acc.zero();
+        return Err(e);
     }
-    unscale_and_step(acc, scaler, optimizer, schedule, finite_loss, 1.0, grad_clip, on_step)
+    let losses = vec![scalars];
+    let (losses, _) = unscale_and_step(acc, scaler, optimizer, schedule, losses, 1.0, grad_clip, on_step)?;
+    Ok(losses[0])
 }
 
 #[cfg(test)]

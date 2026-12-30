@@ -19,17 +19,20 @@ normative specs it implements are [MODEL.md](../../docs/MODEL.md) (blocks and tr
 | `src/sched.rs` | `LrSchedule`: warmup, then linear, cosine, WSD, cosine-with-restarts, polynomial, or OneCycle decay (MODEL.md §8.4, `folo.sched` in FORMAT.md) |
 | `src/ema.rs` | `ModelEma` (with `update_with_decay`), `ema_for_run` (a fine-tune's EMA window), `EmaMode` (`Legacy`, `Power`) and `EmaPowerConfig` (`PC-PEMA`; MODEL.md §8.5) |
 | `src/amp.rs` | `GradScaler`, dynamic loss scaling for mixed-precision training (`folo.amp` in FORMAT.md) |
-| `src/io/` | `.folo` files: `safetensors.rs` (the container), `lut/` (`mod.rs`, `fast.rs`, `pack.rs`, `tests.rs`: validate, decode, and pack [packed detector weights](../../docs/FORMAT.md#packed-detector-weights)), `meta.rs` (detection `__metadata__`, `ModelConfig`, `scale_row`), `task.rs` (`TaskKind`, `CustomMetadata`, `FileMetadata` for `folo.task`), `file.rs` (`FoloFile`, `ModelFile`, loading rules, tensor-preserving header edits for [calibration tables](../../docs/FORMAT.md#detector-calibration-tables)), `checkpoint.rs` (training state), `export.rs` (Conv+BN fusion, `F16` export), `soup/` (`mod.rs`, `tests.rs`: model soup weighted linear averaging of `.folo` checkpoints/weights), `replace.rs` (`rename_over`), `publish.rs` (`publish_new`: a finished file moved to a name only while it is free) |
+| `src/copy.rs` | `copy_each`: many tensor copies at once (loading weights, optimizer state and EMAs), in parallel for 1 MiB or more of disjoint host tensors and through shared uploads for device tensors |
+| `src/test_device.rs` | A device whose buffers are host storages, for unit tests of device transfers |
+| `src/io/` | `.folo` files: `safetensors.rs` (the container), `payload.rs` (tensor bytes on their way into a file: device tensors read back in batches, host tensors without a copy into the crate's own files and buffers), `lut/` (`mod.rs`, `fast.rs`, `pack.rs`, `tests.rs`: validate, decode, and pack [packed detector weights](../../docs/FORMAT.md#packed-detector-weights)), `meta.rs` (detection `__metadata__`, `ModelConfig`, `scale_row`), `task.rs` (`TaskKind`, `CustomMetadata`, `FileMetadata` for `folo.task`), `file.rs` (`FoloFile`, `ModelFile`, loading rules, tensor-preserving header edits for [calibration tables](../../docs/FORMAT.md#detector-calibration-tables)), `checkpoint.rs` (training state), `export.rs` (Conv+BN fusion, `F16` export), `soup/` (`mod.rs`, `tests.rs`: model soup weighted linear averaging of `.folo` checkpoints/weights, tensors in parallel), `replace.rs` (`rename_over`), `publish.rs` (`publish_new`: a finished file moved to a name only while it is free) |
 | `src/error.rs` | `Error` and `Result` |
 | `tests/modules.rs` | Layers and `Module`: names, modes, gradient checks, hand-computed BatchNorm values, fusion |
 | `tests/common/mod.rs` | Shared test fixtures, tensor assertions, gradient checks, world `.folo` round-trip and GPU helpers used across all `tests/` suites |
 | `tests/world_layers.rs` | World-model layers (finite-difference grad checks, zero-init identities, `KvCache` causal/branching & transactional error paths, `StandardGroups` norm grouping, `checkpoint_module` incl. BatchNorm replay, GPU parity + AMP + `ForwardPlans::run_many` causal/2-D replay, and `FoloFile` `TaskKind::World` round-trip) |
 | `tests/frontier_layers.rs` | `sinkhorn_birkhoff`, `ManifoldHyperConnect`, `DiffMultiHeadAttention`, and `LoopedStepModulator`: Birkhoff doubly stochastic & spectral-norm invariants, multi-layer norm preservation, finite-difference grad checks, step-0 identities, determinism, `StandardGroups` grouping, and GPU parity / AMP |
 | `tests/optim/` | `main.rs` + topic files (`step.rs`, `grads.rs`, `muon.rs`, `normuon.rs`, `ema.rs`, `sched_math.rs`): optimizers, groups, accumulation, clipping (including AGC), schedule application & math, MuSGD/orthogonalisation, NorMuon & Cautious MuSGD, and EMA against hand-computed values |
-| `tests/folo_io/` | `main.rs` + topic files (`format.rs`, `checkpoint.rs`, `musgd_resume.rs`, `world_format.rs`): `.folo` files, safetensors compatibility both ways, loading rules, export, checkpoint resume, and non-detection `folo.task` files |
-| `tests/gpu/` | `main.rs`: modules, optimizer state and EMAs moved between devices, the fused BatchNorm and Conv paths on the GPU; `muon.rs`: MuSGD's fused Muon step; `optim.rs`: multi-group and heterogeneous-LLRD coalesced GPU optimizer steps, single-pass AMP unscale+clip, EMA parity, and cross-group alias fallback |
+| `tests/folo_io/` | `main.rs` + topic files (`format.rs`, `checkpoint.rs`, `musgd_resume.rs`, `parallel.rs`, `world_format.rs`): `.folo` files, safetensors compatibility both ways, loading rules, export, checkpoint resume, the same loads on one and several threads, and non-detection `folo.task` files |
+| `tests/gpu/` | `main.rs`: modules, optimizer state and EMAs moved between devices, the fused BatchNorm and Conv paths on the GPU; `muon.rs`: MuSGD's fused Muon step; `optim.rs`: multi-group and heterogeneous-LLRD coalesced GPU optimizer steps, single-pass AMP unscale+clip, EMA parity, and cross-group alias fallback; `checkpoint.rs`: a GPU run's checkpoint has the CPU file's bytes and resumes exactly |
 | `benches/nn.rs` | Nano DiT conditioning projections, BatchNorm train forward + backward, optimizer and EMA steps, `.folo` save / load |
 | `benches/norm_optim.rs` | CPU BatchNorm, LayerNorm, RmsNorm and GroupNorm forward / backward and SGD, AdamW and MuSGD steps at folo-n's shapes; public API only, so it also builds on older commits |
+| `benches/checkpoint_io.rs` | Checkpoint save, load, resume, soup and `F16` export at a folo2-l-like size, on the CPU and the GPU; public API only |
 | `benches/packed_load.rs` | Open packed detector files and load them strictly into preallocated CPU F32 tensors |
 | `benches/dense_load.rs` | Strictly load already opened dense detector files into preallocated CPU F32 and F16 tensors |
 | `benches/train_step.rs` | One CPU training step of a folo-n-sized network |
@@ -66,11 +69,16 @@ cargo test -p folo-nn --test gpu            # the GPU tests only
 cargo bench -p folo-nn --bench nn
 cargo bench -p folo-nn --bench nn -- conditioning  # first three calls after a weight update
 cargo bench -p folo-nn --bench norm_optim   # -- bn, -- musgd, ... for the cases whose name contains it
+cargo bench -p folo-nn --bench checkpoint_io  # -- "gpu resume", -- soup, ... for the cases whose name contains it
 cargo bench -p folo-nn --bench packed_load -- folo-n.folo folo-s.folo
 cargo bench -p folo-nn --bench dense_load -- model-f32.folo model-f16.folo
 cargo bench -p folo-nn --bench train_step   # -- --steps N, or -- --loop for a profiler
 cargo bench -p folo-nn --bench host_overhead  # -- linear for the cases whose name contains `linear`
 ```
+
+`checkpoint_io` holds a 28.2M-parameter model, its EMA and AdamW state, and a 452 MB file in `FOLO_TEST_TMP`
+(`FOLO_BENCH_FILE` names one to keep between runs). `write memory` is a save into a caller's writer, without the disk.
+The disk cases, `write file` and `durable` (with `fsync`), run only when named.
 
 `packed_load` reopens each file for three warm-ups and 31 measured loads. It reports median and p90 latency
 and hashes the F32 output bits after timing. The target tensors are allocated once from the logical file shapes,

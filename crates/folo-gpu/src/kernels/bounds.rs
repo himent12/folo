@@ -305,6 +305,7 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         "channel_scale_f32_gate" => {
             !(spec.get_bool("PACKED_HALF") && (spec.get_bool("VEC4") || spec.is_f16()))
         }
+        "channel_scale_f32_gate_bwd" => req_bools(&["VEC4", "NEED_DX"]),
         "fdr_summary" => {
             let (in_f16, out_f16) = (spec.get_bool("IN_F16"), spec.get_bool("OUT_F16"));
             fdr_r_ok()
@@ -313,12 +314,27 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
         }
         "fdr_summary_bwd" => fdr_r_ok() && !spec.is_subgroups() && f16_match(&["IN_F16", "GRAD_F16"]),
         "fdr_edge_sample_fwd" => !spec.is_subgroups() && f16_match(&["FEAT_F16", "OFF_F16"]),
-        "fdr_edge_sample_bwd" => {
-            !spec.is_subgroups()
-                && opt_bools(&["NEED_FEAT", "NEED_OFF"])
-                && (spec.get_bool("NEED_FEAT") || spec.get_bool("NEED_OFF"))
+        "fdr_edge_sample_bwd" => !spec.is_subgroups() && f16_match(&["FEAT_F16", "OFF_F16", "GRAD_F16"]),
+        "fdr_edge_summary_fwd" | "fdr_edge_summary_bwd" => {
+            fdr_r_ok()
+                && u32_in("CE", 1, super::vision::FDR_MAX_EDGE_CHANNELS as u32)
+                // Only the forward can store the distances.
+                && (spec.get("SAVE_OFF").is_none() || (name == "fdr_edge_summary_fwd" && opt_bools(&["SAVE_OFF"])))
+                && !spec.is_subgroups()
+                && f16_match(&["ACT_F16"])
+        }
+        "fdr_half_sum" => req_bools(&["VEC4"]) && spec.is_f16() && !spec.is_subgroups(),
+        "fdr_edge_feat_bwd" => {
+            matches!(spec.get("CC"), Some(SpecVal::U32(1 | 4 | 8 | 16)))
+                && !spec.is_subgroups()
                 && f16_match(&["FEAT_F16", "OFF_F16", "GRAD_F16"])
         }
+        "fdr_dwfilm_pack" => !spec.is_subgroups() && f16_match(&["P_F16"]),
+        "fdr_dwfilm_fwd" => {
+            opt_bools(&["VEC4", "HAS_CTX"]) && !spec.is_subgroups() && f16_match(&["ACT_F16"])
+        }
+        "fdr_dwfilm_bwd" => opt_bools(&["VEC4", "HAS_CTX"]) && f16_match(&["ACT_F16"]),
+        "fdr_dwfilm_reduce" => !spec.is_f16(),
         "bilinear_pts_fwd" => !spec.is_subgroups() && f16_match(&["FEAT_F16"]),
         "bilinear_pts_bwd_coords" => {
             !spec.is_subgroups()

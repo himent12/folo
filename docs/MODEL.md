@@ -1207,7 +1207,9 @@ for e in 0 .. epochs:
 the accumulator; on a GPU the standard path may speculatively encode backward while deferred loss and BatchNorm
 finiteness probes are in flight, discarding those gradients and restoring BatchNorm statistics if the batch is
 rejected. A window made only of non-finite batches is skipped without a step, so the run can end with `t < T`
-(the remaining iterations are not made up).
+(the remaining iterations are not made up). Backward consumes the batch's graph (`Tensor::backward_consuming`,
+docs/CORE.md): the head outputs are dropped first and each activation is freed as soon as its gradient exists, so later
+gradients reuse its memory. The gradients are the same bits as with a graph kept to the end.
 
 **Non-finite batches.** The train-mode forward updates BN running statistics before the loss is known, so at epoch
 entry the trainer validates any frozen eval-mode BN buffers (`RunningStats::all_finite_eval`) and allocates one
@@ -1234,7 +1236,9 @@ flight (a panic) waits for it without delivering any event.
 **On a GPU** (`--device gpu:0`, or `auto` with an adapter) the same loop runs with everything on the device: the model,
 the EMA, the optimizer state and the accumulation buffers live there; the loader delivers `u8` pixels and a feeder
 thread stages the next batch in a mapped buffer while the current step runs, so a step starts with one buffer copy
-and a `u8 → f32 / 255` conversion on the device; the loss is folo-gpu's (§7.4); global-norm clipping computes the norm
+and a `u8 → f32 / 255` conversion on the device (the same thread stages the VFM feature targets of the scales the epoch
+distills, §8.9, one batch ahead; one that would take a batch above 128 MiB of staging uploads with the step instead);
+the loss is folo-gpu's (§7.4); global-norm clipping computes the norm
 and the factor on the device. A step waits for the GPU twice, both after the loss: the reported items and the
 finiteness check of the running statistics (one readback for all of them). Validation uploads `u8` batches too and
 runs the predictor's forward + decode on the device (NMS on the host); with the one-to-many head, multi-label NMS (the default) and a positive normal `conf` (zero or a subnormal threshold uses the full decode, since a GPU may flush subnormal scores to zero) a device kernel (`folo_gpu::detect::multi_label_candidates`) also picks out the `(anchor, class, score)` pairs above `conf`, so a batch downloads those pairs and the boxes instead of every anchor's scores (an image with more pairs than the buffer holds downloads its whole decode; the buffer makes room for a quarter more than the most pairs an image had so far, and is never larger than half the decode: a batch whose pairs would not fit in that, e.g. many classes at a low `conf`, downloads its whole decode instead), with exactly the detections of the full decode; the download, NMS and scoring of a batch run on a second thread while the next batches' forward passes run, with the same result as one after the other. The numbers are the same as on the CPU up to
@@ -2451,10 +2455,14 @@ Decoupled three-level head on `[P3_head, P4_head, out5]` (`[c16, c19, c22]`, str
   `alpha_raw` (`[nc]`) starts at `ln(e − 1) ≈ 0.54132485` so `softplus(alpha_raw) = 1.0`. Local `3×3` maxima satisfy
   `MaxPool3×3(Z) − Z = 0`, preserving true peaks identically while suppressing non-peak duplicates (`Z_o2o ≤ Z`). In
   training mode when both `o2o_detach = true` (default) and autograd is enabled (`is_grad_enabled()`), feature inputs
-  are detached before `o2o` and the shared `box_branch` replays `forward_box_only` (skipping `iou_out`) while
-  snapshotting and restoring training-mode BN running stats so BN updates only once per batch; when `o2o_detach = false`,
-  under `no_grad()`, or in eval mode, `box_branch` is not run twice (except when `fdr_cls_ctx = true`, where `o2o`
-  runs `box_branch` + FDR with its own `o2o` class features while still updating BN running stats only once).
+  are detached before `o2o`, whose box logits still come from the shared `box_branch`. On the GPU
+  `LazyAlignHead::forward_train` runs `box_branch` forward once for both branches (`v2/head/shared_box.rs`): each
+  branch keeps its own output and input gradient, and the weight gradients are computed once from the sum of the two,
+  halved while it is `F16` so that it cannot overflow. On the CPU, and for layers the single pass does not take (such
+  as fused convolutions), `box_branch` replays `forward_box_only` (skipping `iou_out`). BN running stats update only
+  once per batch either way. When `o2o_detach = false`, under `no_grad()`, or in eval mode, both branches read the same
+  box logits (except when `fdr_cls_ctx = true`, where `o2o` runs FDR with its own `o2o` class features on a second set
+  of `box_branch` outputs, again from one forward when training on the GPU).
 - **Opt-in `LoopedFdrHead` (`head.fdr.*`, when `fdr_loops >= 1`, `model/v2/fdr/`):** inspired by D-FINE FDR and
   weight-shared looped depth, iteratively refines the step-0 coarse box logits `L^(0)`, class logits `C^(0)`, and
   optional IoU logits across `fdr_loops` residual loops in one single backbone pass. At each step `k = 1..=fdr_loops`,

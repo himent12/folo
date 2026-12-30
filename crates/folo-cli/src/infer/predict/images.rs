@@ -12,8 +12,9 @@ use crate::cli::PredictArgs;
 use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
+use super::saver::{Frame, Report, Saver};
 use super::video_writer::VideoWriter;
-use super::{PredictSession, box_summary, boxes_json, image_line, save, save_frame};
+use super::{PredictSession, box_summary, boxes_json, image_line, save};
 
 /// Retain the directory walk's file-type information for save planning.
 #[derive(Default)]
@@ -81,6 +82,14 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
 
 type DecodedChunk = (Vec<Result<folo_data::Image, String>>, f64);
 
+/// What [`for_each_chunk`] tells its caller, in order.
+enum Step<'a> {
+    /// The calling thread opens these inputs next, which can block on e.g. a FIFO.
+    Open(&'a [(PathBuf, PathBuf)]),
+    /// The chunk that starts at this index was decoded.
+    Decoded(usize, DecodedChunk),
+}
+
 /// Decodes a chunk of image paths in parallel (capped at 8 threads) while preserving input order.
 fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> DecodedChunk {
     let t = Instant::now();
@@ -107,7 +116,7 @@ fn for_each_chunk(
     batch_size: usize,
     gpu: bool,
     decode: impl Fn(&[(PathBuf, PathBuf)]) -> DecodedChunk + Sync,
-    mut visit: impl FnMut(usize, DecodedChunk) -> Result<(), CliError>,
+    mut visit: impl FnMut(Step<'_>) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let mut next = 0;
     if gpu && batch_size == 1 && images.len() > 1 && !folo_data::guard::installed() {
@@ -130,7 +139,7 @@ fn for_each_chunk(
             // Drop the receiver before the scope joins the worker, including on an early error.
             if worker.is_ok() {
                 for decoded in rx {
-                    visit(next, decoded)?;
+                    visit(Step::Decoded(next, decoded))?;
                     next += 1;
                 }
             }
@@ -139,7 +148,8 @@ fn for_each_chunk(
     }
     // Also handles a failed spawn or the suffix starting at a nonregular or unrecognized path.
     for chunk in images[next..].chunks(batch_size) {
-        visit(next, decode(chunk))?;
+        visit(Step::Open(chunk))?;
+        visit(Step::Decoded(next, decode(chunk)))?;
         next += chunk.len();
     }
     Ok(())
@@ -173,15 +183,26 @@ pub(super) fn run_images(
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let t_all = Instant::now();
     let batch_size = args.batch as usize;
-    let mut video_writer = VideoWriter::from_args(args);
+    let threads = if dests.is_some() { Saver::threads(images.len()) } else { 0 };
+    let mut saver = Saver::new(out, VideoWriter::from_args(args), threads);
 
     let gpu = session.predictor.device().is_gpu();
-    for_each_chunk(&images, batch_size, gpu, decode_chunk, |base_i, (decoded, chunk_decode_ms)| {
+    for_each_chunk(&images, batch_size, gpu, decode_chunk, |step| {
+        let (base_i, (decoded, chunk_decode_ms)) = match step {
+            Step::Open(chunk) => return saver.before_open(chunk.iter().map(|(path, _)| path.as_path())),
+            Step::Decoded(base_i, chunk) => (base_i, chunk),
+        };
         let mut ok_imgs = Vec::with_capacity(decoded.len());
         // Keep decode errors in input order even though only successful images enter the batch.
         let slots = decoded.into_iter().map(|result| result.map(|img| ok_imgs.push(img))).collect::<Vec<_>>();
         let decode_ms = if ok_imgs.is_empty() { 0.0 } else { chunk_decode_ms / ok_imgs.len() as f64 };
-        let predictions = session.run_batch(&ok_imgs).map_err(eng)?;
+        let predictions = match session.run_batch(&ok_imgs) {
+            Ok(predictions) => predictions,
+            Err(e) => {
+                saver.finish()?;
+                return Err(eng(e));
+            }
+        };
         let mut ok_iter = ok_imgs.into_iter().zip(predictions);
 
         for (offset, slot) in slots.into_iter().enumerate() {
@@ -189,26 +210,25 @@ pub(super) fn run_images(
             let (path, _) = &images[i];
             if let Err(msg) = slot {
                 failed += 1;
-                out.record(&json!({ "event": "error", "file": json::path(path), "error": { "code": "image_decode_failed", "message": msg } }));
-                out.human(format!("{}: {msg}", json::path(path)));
+                let record = json!({ "event": "error", "file": json::path(path), "error": { "code": "image_decode_failed", "message": msg } });
+                let line = format!("{}: {msg}", json::path(path));
+                saver.report(Report { record: Some(record), line })?;
                 continue;
             }
-            let (mut img, (mut p, view)) = ok_iter.next().expect("decoded image matches prediction");
+            let (canvas, (mut p, view)) = ok_iter.next().expect("decoded image matches prediction");
             let tracks = session.track_frame(&mut p, decode_ms, |_, active| {
                 unique_tracks.extend(active.iter().map(|tr| tr.track_id));
             });
             let ti = p.timing;
             let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
             boxes += count;
-            let destination = dests.as_ref().map(|d| d[i].output()).transpose()?;
-            let saved =
-                save_frame(&mut img, tracks.as_deref(), &p.detections, destination, video_writer.as_mut())?;
+            let destination = dests.as_ref().map(|d| &d[i]);
             let classes = session.predictor.classes();
-            if out.json {
+            let record = out.json.then(|| {
                 let mut rec = json!({
                     "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
                     "boxes": null, "timing": ti.to_api(), "device": session.device, "dtype": session.precision,
-                    "saved": saved.map(record_path),
+                    "saved": destination.map(|d| record_path(d.path())),
                 });
                 // Move the array into its original field position. json! would serialize it again.
                 rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
@@ -217,15 +237,20 @@ pub(super) fn run_images(
                     rec["frame_index"] = json!(frame_index);
                     frame_index += 1;
                 }
-                let _ = out.try_record_value(rec);
-            }
+                rec
+            });
             let summary = box_summary(&p, tracks.as_deref(), classes);
-            out.human(image_line(&json::path(path), count, &summary, ti.total_ms));
+            let report = Report { record, line: image_line(&json::path(path), count, &summary, ti.total_ms) };
+            let frame = Frame { canvas, detections: p.detections, tracks };
+            match destination {
+                Some(destination) => saver.save(destination, frame, report)?,
+                None => saver.draw(frame, report)?,
+            }
         }
         Ok(())
     })?;
 
-    let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
+    let saved_video = saver.finish_video()?;
     let done = images.len() - failed;
     let mean = session.timing.mean(done);
     let done_rec = session.build_done_record(
@@ -331,8 +356,8 @@ mod tests {
                 started.send(()).unwrap();
                 decode_chunk(chunk)
             },
-            |i, (decoded, _)| {
-                assert_eq!(i, 0);
+            |step| {
+                let Step::Decoded(0, (decoded, _)) = step else { panic!("the worker opens regular files") };
                 assert!(decoded[0].is_err());
                 // The next decode can start before this callback returns, even after a corrupt image.
                 for _ in 0..2 {
@@ -367,7 +392,10 @@ mod tests {
                 assert_ne!(std::thread::current().id(), caller);
                 decode_chunk(chunk)
             },
-            |base, (decoded, _)| {
+            |step| {
+                let Step::Decoded(base, (decoded, _)) = step else {
+                    panic!("the worker opens regular files")
+                };
                 assert_eq!(decoded.len(), 1);
                 visits.push((base, decoded[0].as_ref().ok().map(|img| img.width)));
                 Ok(())
@@ -398,6 +426,7 @@ mod tests {
             (true, 2, &images[..], vec![(true, 2), (true, 1)]),
         ] {
             let calls = std::sync::Mutex::new(Vec::new());
+            let mut opened = Vec::new();
             let mut results = Vec::new();
             for_each_chunk(
                 selected,
@@ -407,14 +436,27 @@ mod tests {
                     calls.lock().unwrap().push((std::thread::current().id() == caller, chunk.len()));
                     decode_chunk(chunk)
                 },
-                |base, (decoded, _)| {
+                |step| {
+                    let (base, (decoded, _)) = match step {
+                        Step::Open(chunk) => {
+                            // Every earlier chunk was visited, and this one was not read yet.
+                            let read: usize = calls.lock().unwrap().iter().map(|(_, len)| len).sum();
+                            assert_eq!(read, results.len());
+                            opened.push((true, chunk.len()));
+                            return Ok(());
+                        }
+                        Step::Decoded(base, chunk) => (base, chunk),
+                    };
                     assert_eq!(base, results.len());
                     results.extend(decoded.iter().map(Result::is_ok));
                     Ok(())
                 },
             )
             .unwrap();
-            assert_eq!(calls.into_inner().unwrap(), expected);
+            let calls = calls.into_inner().unwrap();
+            assert_eq!(calls, expected);
+            // Each read on this thread was announced.
+            assert_eq!(opened, calls.into_iter().filter(|(on_caller, _)| *on_caller).collect::<Vec<_>>());
             assert_eq!(results, [true, false, true][..selected.len()]);
         }
     }

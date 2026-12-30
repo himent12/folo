@@ -1,13 +1,18 @@
 //! Paired A/B timing, dispatch count, and peak/tape VRAM benchmark for fused differentiable GPU
 //! `fdr_summary` and `FdrStepFilm` (`fdr_film_silu`) against the unfused tensor references on
 //! `folo2-l`/`folo2-x` `B=64, 640p` (`P3=80×80`, `P4=40×40`, `P5=20×20`, `c_box=64`, `reg_max=16`,
-//! `fdr_loops=2`, 6 calls/step) in `F16` AMP and `F32`.
+//! `fdr_loops=2`, 6 calls/step) in `F16` AMP and `F32`, plus the edge-sampling kernels alone and the fused
+//! refinement-step kernels against the separate ops they replace. `FOLO_BENCH_ONLY=edge|refine` runs one part.
 
 mod common;
 
+use folo_core::backend::Conv2dParams;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, with_no_grad};
-use folo_gpu::{GpuContext, try_fdr_edge_sample, try_fdr_film_silu, try_fdr_summary};
+use folo_gpu::{
+    GpuContext, fdr_dwfilm, fdr_dwfilm_backward, fdr_dwfilm_table, fdr_edge_feat_backward, fdr_edge_summary,
+    fdr_edge_summary_backward, fdr_refine_supported, try_fdr_edge_sample, try_fdr_film_silu, try_fdr_summary,
+};
 
 fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins: &Tensor, out_dt: DType) -> Tensor {
     let (b, _, h, w) = box_logits.dims4().unwrap();
@@ -148,7 +153,9 @@ fn main() {
     let mut rng = Rng::seed(3390);
     let only = std::env::var("FOLO_BENCH_ONLY").ok();
 
-    if only.as_deref() != Some("edge") {
+    let on = |part: &str| only.as_deref().is_none_or(|o| o == part);
+
+    if on("ops") {
         println!(
             "\n=== LoopedFdrHead Training Step (folo2-l/x B=64 640p, P3/P4/P5 x 2 loops = 6 calls/step, c_box=64, reg_max=16) ==="
         );
@@ -219,7 +226,81 @@ fn main() {
         }
     }
 
-    bench_fdr_edge_sample(dev, &ctx, has_f16, &mut rng);
+    if on("edge") {
+        bench_fdr_edge_sample(dev, &ctx, has_f16, &mut rng);
+    }
+    if on("refine") {
+        bench_fdr_refine(dev, &ctx, has_f16, &mut rng);
+    }
+}
+
+/// Forward and backward of the fused refinement-step kernels, paired with the separate ops.
+fn bench_fdr_refine(dev: Device, ctx: &GpuContext, has_f16: bool, rng: &mut Rng) {
+    println!(
+        "\n=== Fused refinement-step kernels (forward + backward, one level, c_box=64, C_e=16, reg_max=16) ==="
+    );
+    println!(
+        "{:<28} {:<5} {:>9} {:>9} {:>8} {:>7} {:>7}",
+        "part", "dtype", "sep_us", "fused_us", "speedup", "s_disp", "f_disp"
+    );
+    let dts: &[DType] = if has_f16 { &[DType::F16, DType::F32] } else { &[DType::F32] };
+    let dw = Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 64 };
+    for (&dt, (b, s)) in dts.iter().flat_map(|dt| [(24usize, 80usize), (24, 40)].map(|c| (dt, c))) {
+        if !fdr_refine_supported(dev, dt, [b, 64, s, s], 16, 16) {
+            println!("(fused refinement step unsupported on this adapter)");
+            return;
+        }
+        let map = |c: usize, rng: &mut Rng| common::dev_leaf(dev, &[b, c, s, s], 0.0, 0.5, dt, rng);
+        let (bx, ef, pre, cls) = (map(64, rng), map(16, rng), map(64, rng), map(64, rng));
+        let (g_edges, g_h, res) = (map(72, rng).detach(), map(64, rng).detach(), map(64, rng).detach());
+        let edges_separate = || {
+            let summary = try_fdr_summary(&bx, 16, DType::F32).unwrap().unwrap();
+            let edges = try_fdr_edge_sample(&ef, &summary, 15.0).unwrap().unwrap();
+            let out = Tensor::cat(&[&summary.to_dtype(dt).unwrap(), &edges], 1).unwrap();
+            let g = out.backward_with(&g_edges).unwrap();
+            let d_box = with_no_grad(|| g.get(&bx).unwrap().add(&res).unwrap());
+            drop((out, g, d_box));
+        };
+        let edges_fused = || {
+            let (out, dist) = fdr_edge_summary(&bx, &ef, true).unwrap();
+            let d_box = fdr_edge_summary_backward(&bx, &ef, &g_edges, &res).unwrap();
+            let d_feat = fdr_edge_feat_backward(&dist.unwrap(), &g_edges, 16).unwrap();
+            drop((out, d_box, d_feat));
+        };
+        let mut param = |shape: &[usize]| common::dev_leaf(dev, shape, 0.0, 0.3, DType::F32, rng);
+        let (w, bias, gamma, shift) = (param(&[64, 1, 3, 3]), param(&[64]), param(&[64]), param(&[64]));
+        let table = fdr_dwfilm_table(&w, &bias, &gamma, &shift).unwrap();
+        let hidden_separate = || {
+            let h = folo_core::with_autocast(dt == DType::F16, || {
+                let z = pre.add(&cls).unwrap().silu().unwrap().conv2d_with(&w, Some(&bias), &dw).unwrap();
+                try_fdr_film_silu(&z, &gamma, &shift).unwrap().unwrap()
+            });
+            let g = h.backward_with(&g_h).unwrap();
+            drop((h, g));
+        };
+        let hidden_fused = || {
+            let h = fdr_dwfilm(&pre, Some(&cls), &table).unwrap();
+            let g = fdr_dwfilm_backward(&pre, Some(&cls), &g_h, &table).unwrap();
+            drop((h, g));
+        };
+        type Step<'a> = &'a dyn Fn();
+        let parts: [(&str, Step, Step); 2] = [
+            ("summary + edge samples", &edges_separate, &edges_fused),
+            ("add + SiLU + dw3x3 + FiLM", &hidden_separate, &hidden_fused),
+        ];
+        for (name, separate, fused) in parts {
+            let ((), s_disp) = common::trace_count(ctx, separate);
+            let ((), f_disp) = common::trace_count(ctx, fused);
+            let (s_us, f_us) = common::time_pair::<5, 2>(ctx, 10, 1e6, separate, fused);
+            println!(
+                "{:<28} {:<5} {s_us:>9.1} {f_us:>9.1} {:>7.2}x {s_disp:>7} {f_disp:>7}",
+                format!("{name} {s}x{s}"),
+                common::dt_label(dt),
+                s_us / f_us
+            );
+        }
+        ctx.release_memory().unwrap();
+    }
 }
 
 fn bench_fdr_edge_sample(dev: Device, ctx: &GpuContext, has_f16: bool, rng: &mut Rng) {

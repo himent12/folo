@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{DType, Tensor};
 
 use super::checkpoint::{self, CheckpointMeta};
 use super::ensure_err;
 use super::meta::{FileKind, Metadata};
 use super::safetensors::{Container, FileDType, TensorInfo, decode};
 use super::task::{CustomMetadata, FileMetadata, TaskKind};
+use crate::copy::copy_each;
 use crate::module::Module;
 use crate::{Error, Result};
 
@@ -566,20 +567,22 @@ impl FoloFile {
                 }
             }
         }
-        let _g = no_grad();
-        let mut loaded = Vec::with_capacity(plan.len());
-        for (dst, name, i, checked) in plan {
-            if let Some(block) = checked
-                && dst.device().is_cpu()
-                && dst.dtype() == DType::F32
-                && dst.is_contiguous()
-            {
-                dst.update_f32(|values| block.expand(values))?;
-            } else if !self.try_load_dense(i, dst)? {
-                dst.copy_from(&self.tensor_at(i)?.to_dtype(dst.dtype())?.to_device(dst.device())?)?;
-            }
-            loaded.push(name.to_string());
-        }
+        copy_each(
+            &plan,
+            |&(dst, ..)| (dst, None),
+            |&(_, _, i, ref checked), host| {
+                if let Some(block) = checked
+                    && host.dtype() == DType::F32
+                    && host.is_contiguous()
+                {
+                    host.update_f32(|values| block.expand(values))?;
+                    return Ok(true);
+                }
+                self.try_load_dense(i, host)
+            },
+            |&(dst, _, i, _)| Ok(self.tensor_at(i)?.to_dtype(dst.dtype())?),
+        )?;
+        let loaded: Vec<String> = plan.iter().map(|&(_, name, ..)| name.to_string()).collect();
         skipped.sort_by(|a, b| a.name.cmp(&b.name));
         let done: HashSet<&str> = loaded.iter().map(String::as_str).collect();
         let missing =

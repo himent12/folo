@@ -1,11 +1,11 @@
 //! Resizing only a rectangle of the output, from only the source pixels it needs.
 
-use super::{BoxFilter, fill_taps_range, prefilter_grid, reduce_boxes, resize};
+use super::{Axis, BoxFilter, prefilter_grid, reduce_boxes, resize};
 use crate::buffers::scratch_u32;
 use crate::image::Image;
 use crate::par::for_bands;
 use crate::simd::assert_image_data;
-use crate::simd::bilinear::{hinterp_taps_to_rgb, vblend_rgb_to_rgba32, vshift_rgb_to_rgba32};
+use crate::simd::bilinear::{Columns, RowPair, blend_to_rgb};
 use crate::simd::box_filter::sum_rows_u8_to_u32_sub;
 
 /// Computes only the `[rx .. rx + rw) x [ry .. ry + rh)` sub-rectangle of `resize(src, width, height)`,
@@ -53,21 +53,10 @@ pub(crate) fn resize_region(
         crate::buffers::recycle(full.data);
         return cropped;
     }
-    let total_taps = 2 * rwu + 3 * rhu;
-    let mut taps = scratch_u32(total_taps);
-    {
-        let (xs, ys) = taps.split_at_mut(2 * rwu);
-        let (x0, wx) = xs.split_at_mut(rwu);
-        fill_taps_range(width, pw, ext_w, rxu, x0, None, wx);
-        let (y0, yrest) = ys.split_at_mut(rhu);
-        let (y1, wy) = yrest.split_at_mut(rhu);
-        fill_taps_range(height, ph, ext_h, ryu, y0, Some(y1), wy);
-    }
-    let px_lo = taps[0] as usize;
-    let px_hi = (taps[rwu - 1] as usize + 1).min(pw as usize - 1) + 1;
-    let sub_cols = px_hi - px_lo;
-    let py_lo = taps[2 * rwu] as usize;
-    let py_hi = taps[2 * rwu + rhu + rhu - 1] as usize + 1;
+    let (xs, ys) = (Axis::new(width, pw, ext_w), Axis::new(height, ph, ext_h));
+    let (px_lo, py_lo) = (xs.tap(rxu).0, ys.tap(ryu).0);
+    let sub_cols = (xs.next(xs.tap(rxu + rwu - 1).0) + 1 - px_lo) as usize;
+    let sub_rows = (ys.next(ys.tap(ryu + rhu - 1).0) + 1 - py_lo) as usize;
     let filtered = if fx >= 2 || fy >= 2 {
         let Some(filter) = BoxFilter::new(fx, fy) else {
             let full = resize(src, width, height);
@@ -75,52 +64,29 @@ pub(crate) fn resize_region(
             crate::buffers::recycle(full.data);
             return cropped;
         };
-        Some(box_downsample_sub_pooled(src, filter, px_lo, py_lo, sub_cols, py_hi - py_lo))
+        Some(box_downsample_sub_pooled(src, filter, px_lo as usize, py_lo as usize, sub_cols, sub_rows))
     } else {
         None
     };
-    let (src_img, col_off_px, row_off_px) = match filtered.as_ref() {
-        Some(f) => (f, 0usize, 0usize),
-        None => (src, px_lo, py_lo),
+    // The needed source rows, from their first needed pixel on.
+    let (from, stride) = match filtered.as_ref() {
+        Some(f) => (&f.data[..], f.stride()),
+        None => (&src.data[py_lo as usize * src.stride() + px_lo as usize * 3..], src.stride()),
     };
-    for v in &mut taps[..rwu] {
-        *v -= px_lo as u32;
-    }
-    for v in &mut taps[2 * rwu..2 * rwu + 2 * rhu] {
-        *v -= py_lo as u32;
-    }
-    let x0 = &taps[..rwu];
-    let wx = &taps[rwu..2 * rwu];
-    let y0 = &taps[2 * rwu..2 * rwu + rhu];
-    let y1 = &taps[2 * rwu + rhu..2 * rwu + 2 * rhu];
-    let wy = &taps[2 * rwu + 2 * rhu..2 * rwu + 3 * rhu];
-
+    let columns = Columns::new(rwu, |d| {
+        let (x0, wx) = xs.tap(rxu + d);
+        (x0 - px_lo, wx)
+    });
     let mut out = crate::buffers::scratch(out_stride * rhu);
-    let sstride = src_img.stride();
-    let sub_bytes = sub_cols * 3;
-    let col_off_b = col_off_px * 3;
     for_bands(&mut out, out_stride, |dy0, band| {
-        let mut v = scratch_u32((sub_cols + 1) * 4);
-        let mut cached: Option<(u32, u32, u32)> = None;
+        let mut pair = RowPair::new();
         for (bi, drow) in band.chunks_exact_mut(out_stride).enumerate() {
-            let dy = dy0 + bi;
-            let key = (y0[dy], y1[dy], wy[dy]);
-            if cached != Some(key) {
-                let top_off = (key.0 as usize + row_off_px) * sstride + col_off_b;
-                let top = &src_img.data[top_off..top_off + sub_bytes];
-                if key.0 == key.1 || key.2 == 0 {
-                    vshift_rgb_to_rgba32(top, &mut v[..sub_cols * 4]);
-                } else {
-                    let bot_off = (key.1 as usize + row_off_px) * sstride + col_off_b;
-                    let bot = &src_img.data[bot_off..bot_off + sub_bytes];
-                    vblend_rgb_to_rgba32(top, bot, key.2, &mut v[..sub_cols * 4]);
-                }
-                let last = (sub_cols - 1) * 4;
-                v.copy_within(last..last + 4, sub_cols * 4);
-                cached = Some(key);
-            }
-            // SAFETY: `x0[x] < sub_cols` and `v` has `(sub_cols + 1) * 4` elements with duplicated tail column.
-            unsafe { hinterp_taps_to_rgb(&v, x0, wx, drow) };
+            let (y0, wy) = ys.tap(ryu + dy0 + bi);
+            let y1 = if wy == 0 { y0 } else { ys.next(y0) };
+            let (top, bot) = pair.get(&columns, (y0 - py_lo) as i64, (y1 - py_lo) as i64, |y, row| {
+                columns.resample(0..columns.blocks(), &from[y as usize * stride..], 0, stride as isize, row);
+            });
+            blend_to_rgb(top, bot, wy, drow);
         }
     });
     if let Some(f) = filtered {
@@ -147,13 +113,9 @@ pub(crate) fn region_source(
         return [rx * fx, ry * fy, (rx + rw) * fx, (ry + rh) * fy];
     }
     let axis = |dst: u32, grid: u32, extent: f64, factor: u32, start: u32, len: u32, src: u32| {
-        let tap = |d: u32| {
-            let (mut i0, mut w) = ([0], [0]);
-            fill_taps_range(dst, grid, extent, d as usize, &mut i0, None, &mut w);
-            i0[0]
-        };
-        let last = (tap(start + len - 1) + 1).min(grid - 1);
-        (tap(start) * factor, ((last + 1) * factor).min(src))
+        let axis = Axis::new(dst, grid, extent);
+        let last = axis.next(axis.tap((start + len - 1) as usize).0);
+        (axis.tap(start as usize).0 * factor, ((last + 1) * factor).min(src))
     };
     let (x0, x1) = axis(width, pw, ext_w, fx, rx, rw, src_w);
     let (y0, y1) = axis(height, ph, ext_h, fy, ry, rh, src_h);

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::file::{FoloFile, LoadOptions, LoadReport, ModelFile, Namespace, Purpose};
@@ -508,6 +509,13 @@ impl FoloFile {
         Ok((c, report))
     }
 
+    /// Decode the tensors `names` on every core, keyed by their names without `prefix`.
+    fn decode_all(&self, names: &[&str], prefix: &str) -> Result<HashMap<String, Tensor>> {
+        let decode = |n: &&str| Ok((n[prefix.len()..].to_string(), self.tensor(n)?));
+        let decoded: Vec<Result<_>> = folo_core::cpu::in_pool(|| names.par_iter().map(decode).collect());
+        decoded.into_iter().collect()
+    }
+
     fn copy_named_tensor(&self, t: &crate::NamedTensor) -> Result<()> {
         let src = self.tensor(&t.name)?.to_dtype(t.tensor.dtype())?.to_device(t.tensor.device())?;
         t.tensor.copy_from(&src)?;
@@ -550,12 +558,9 @@ impl FoloFile {
         report: LoadReport,
     ) -> Result<Resumed> {
         if let (Some(ema), Some(contract)) = (ema, c.ema) {
-            let t = self
-                .names(Namespace::Ema)
-                .into_iter()
-                .filter(|n| !n.starts_with("ema.__"))
-                .map(|f| Ok((f["ema.".len()..].to_string(), self.tensor(f)?)))
-                .collect::<Result<HashMap<_, _>>>()?;
+            let mut names = self.names(Namespace::Ema);
+            names.retain(|n| !n.starts_with("ema.__"));
+            let t = self.decode_all(&names, "ema.")?;
             ema.restore(&t, c.ema_updates.expect("validated with folo.ema"), contract)?;
         }
         Ok(Resumed {
@@ -594,19 +599,20 @@ impl FoloFile {
                 }
             }
         }
-        let (mut state, mut unexpected) = (HashMap::new(), Vec::new());
+        let (mut wanted, mut unexpected) = (Vec::new(), Vec::new());
         for n in self.names(Namespace::Optim) {
             let key = &n["optim.".len()..];
             if key.starts_with("__") {
                 continue;
             }
             if state_names.contains(key) {
-                state.insert(key.to_string(), self.tensor(n)?);
+                wanted.push(n);
             } else {
                 unexpected.push(n);
             }
         }
         ensure_err!(unexpected.is_empty(), Load, "unexpected optimizer state: {}", unexpected.join(", "));
+        let state = self.decode_all(&wanted, "optim.")?;
         optimizer.load_state(c.optim.step, &state)?;
         self.finish_resume(c, ema, report)
     }

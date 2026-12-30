@@ -30,7 +30,7 @@ fn flash_attn_key_mask_causal_empty_rows_isolate_nonfinite() {
 
     // `past_len = 0` and the first `empty` keys masked: queries `0..empty` see no key at all, and key
     // `empty` is in their future. Covers 1, 2 and 4 subgroups per workgroup (`OUTER = 16/32/64`), empty
-    // rows in both epilogue halves, and the single- and double-buffered `dQ` kernels.
+    // rows in both epilogue halves.
     for &(b, n, empty, hd) in &[
         (1usize, 2usize, 1usize, 16usize),
         (1, 16, 1, 64),

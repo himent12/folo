@@ -38,7 +38,8 @@
 //!   kernels (`vision/adagn.rs`: fused `GroupNorm + AdaGN/FiLM + GELU/SiLU`; `vision/rope_norm.rs`: fused
 //!   `QK-RMSNorm + 2-D spatial RoPE`; `vision/fdr_mhc.rs`: FOLO v2 FDR/mHC fusions; `vision/fdr_train.rs`:
 //!   differentiable `fdr_summary_bwd` and `fdr_film_silu` training kernels; `vision/fdr_edge.rs`:
-//!   differentiable 4-edge bilinear sampling; `vision/bilinear_pts/`: fused differentiable 2-D bilinear
+//!   differentiable 4-edge bilinear sampling; `vision/fdr_refine.rs` and `vision/fdr_dwfilm.rs`: fused
+//!   summary + edge sampling and depthwise + FiLM kernels of one FDR refinement step; `vision/bilinear_pts/`: fused differentiable 2-D bilinear
 //!   point sampling for `SparseQueryRefiner`; `vision/sparse_geo_bias/`: fused differentiable pairwise
 //!   geometric relation bias for `SparseQueryRefiner`), and `vision/ws_repconv.rs`:
 //!   fused `WsQARepConv3x3` weight-space folding forward & backward; `peak_suppress.rs`: fused `3×3`

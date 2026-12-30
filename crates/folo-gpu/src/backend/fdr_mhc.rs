@@ -1,5 +1,5 @@
-//! FOLO v2 Looped-FDR and Birkhoff mHC GPU op wrappers (`try_channel_scale_f32_gate`,
-//! differentiable `try_fdr_summary`, differentiable `try_fdr_film_silu`, and `try_conv1x1_sites_add`).
+//! FOLO v2 Looped-FDR and Birkhoff mHC GPU op wrappers (differentiable `try_channel_scale_f32_gate`,
+//! `try_fdr_summary` and `try_fdr_film_silu`, and `try_conv1x1_sites_add`).
 
 use folo_core::{DType as CoreDType, Device, Error, Result, Tensor, no_grad};
 
@@ -67,12 +67,12 @@ pub(super) fn prep_grad_tensor(
 }
 
 /// Single-dispatch per-`(batch, channel)` `F32` gate scaling over a contiguous NCHW GPU tensor (`F32` or
-/// `F16`, computing `cast(f32(x[b, c, p]) * gate[b, c])`). Returns `Ok(None)` when recording gradients, on
-/// CPU, or for unsupported dtypes/layouts.
+/// `F16`, computing `cast(f32(x[b, c, p]) * gate[b, c])`). Differentiable: the tape holds `x` in its own dtype
+/// and the gate, and one backward pass returns both gradients. Returns `Ok(None)` on CPU and for unsupported
+/// dtypes and layouts, including `F16` with gradients on a device without `shader-f16`.
 pub fn try_channel_scale_f32_gate(x: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
     let (dt, dev) = (x.dtype(), x.device());
-    if folo_core::is_grad_enabled()
-        || dev.is_cpu()
+    if dev.is_cpu()
         || gate.device() != dev
         || !matches!(dt, CoreDType::F32 | CoreDType::F16)
         || gate.dtype() != CoreDType::F32
@@ -83,13 +83,61 @@ pub fn try_channel_scale_f32_gate(x: &Tensor, gate: &Tensor) -> Result<Option<Te
     if (gate.dims() != [b, c] && gate.dims() != [b, c, 1, 1]) || x.numel() == 0 {
         return Ok(None);
     }
-    let Some(ctx) = ctx_ready(dev, 3, false) else { return Ok(None) };
+    let track = folo_core::is_grad_enabled() && (x.requires_grad() || gate.requires_grad());
+    let slots = if track { 5 } else { 3 };
+    let Some(ctx) = ctx_ready(dev, slots, track && dt == CoreDType::F16) else { return Ok(None) };
     let out_bytes = elem(dt).buffer_bytes(x.numel()).core()?;
     let _p = profile::scope(|| format!("channel_scale_f32_gate {b}x{c}x{h}x{w} {dt:?}"));
-    with_dense_bufs(&[(x, dt), (gate, CoreDType::F32)], |bufs| {
+    let out = with_dense_bufs(&[(x, dt), (gate, CoreDType::F32)], |bufs| {
         let out = ctx.alloc(out_bytes).core()?;
         vision::channel_scale_f32_gate(&ctx, bufs[0], bufs[1], out.raw(), [b, c, h, w], kdt(dt)).core()?;
         tensor_from_buffer(dev, dt, [b, c, h, w], out).map(Some)
+    })?;
+    match out {
+        Some(y) if track => record_channel_scale(&ctx, x, gate, y).map(Some),
+        out => Ok(out),
+    }
+}
+
+/// Attach the backward of [`try_channel_scale_f32_gate`] to its result `y`. `x` and `gate` are dense.
+fn record_channel_scale(ctx: &GpuContext, x: &Tensor, gate: &Tensor, y: Tensor) -> Result<Tensor> {
+    const OP: &str = "channel_scale_f32_gate_bwd";
+    let (dev, dt, (b, c, h, w)) = (x.device(), x.dtype(), x.dims4()?);
+    let (need_x, need_gate) = (x.requires_grad(), gate.requires_grad());
+    let (ctx, gate_shape, gate_saved) = (ctx.clone(), gate.shape().clone(), gate.detach());
+    // Only the gate's gradient reads `x`.
+    let x_saved = need_gate.then(|| x.detach());
+    let saved = if need_gate { vec![x, gate] } else { vec![gate] };
+    Tensor::custom_op_only_saved("channel_scale_gpu", &[x, gate], &saved, y, move |g| {
+        let _ng = no_grad();
+        let g = prep_grad_tensor(&ctx, g, dev, &[b, c, h, w], OP)?;
+        // A root gradient may be wider than `x`: narrowing it before the products could overflow.
+        let work = if g.dtype() == dt { dt } else { CoreDType::F32 };
+        let (g, dy) = detached_dense_tensor(&ctx, dev, &g.to_dtype(work)?, OP)?;
+        let Some(x_saved) = &x_saved else {
+            let dx = try_channel_scale_f32_gate(&g, &gate_saved)?;
+            let dx = dx.ok_or(Error::NotSupported { op: OP, backend: "wgpu" })?;
+            return Ok(vec![Some(dx.to_dtype(dt)?), None]);
+        };
+        let (_x, xb) = detached_dense_tensor(&ctx, dev, &x_saved.to_dtype(work)?, OP)?;
+        let gb = require_dense_buf(&gate_saved, OP)?;
+        let dx = alloc_opt_min4(&ctx, need_x, work, b * c * h * w)?;
+        let dg = alloc_opt_min4(&ctx, true, CoreDType::F32, b * c)?.expect("requested");
+        let _p = profile::scope(|| format!("{OP} {b}x{c}x{h}x{w} {work:?}"));
+        let (reads, dims) = ([&xb, &gb, &dy], [b, c, h, w]);
+        vision::channel_scale_f32_gate_bwd(
+            &ctx,
+            reads,
+            dx.as_ref().map(GpuBuffer::raw),
+            dg.raw(),
+            dims,
+            kdt(work),
+        )
+        .core()?;
+        Ok(vec![
+            dx.map(|buf| tensor_from_buffer(dev, work, dims, buf)?.to_dtype(dt)).transpose()?,
+            Some(tensor_from_buffer(dev, CoreDType::F32, gate_shape.clone(), dg)?),
+        ])
     })
 }
 

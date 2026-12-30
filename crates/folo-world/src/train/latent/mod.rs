@@ -8,10 +8,10 @@
 mod cache;
 mod loader;
 
-use folo_core::{Tensor, no_grad};
+use folo_core::no_grad;
 use folo_nn::Module;
 
-use crate::codec::{SpatialCodec, tensor_to_cpu_f32};
+use crate::codec::{SpatialCodec, tensors_to_cpu_f32};
 use crate::config::WorldModelConfig;
 use crate::error::Result;
 use crate::vae::WorldVae;
@@ -29,15 +29,7 @@ const GPU_ENCODE_BINDING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Compute a deterministic 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration
 /// (including `latent_scale`, `downsample`, `latent_channels`, and `base_channels`) and all
 /// parameter values so mismatched VAEs or recalibrated scales are rejected on cache reuse and resume.
-pub(super) fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
-    vae_fingerprint_with(vae, tensor_to_cpu_f32)
-}
-
-/// Both trainers fingerprint the same byte stream but read tensor values through their own backends.
-pub fn vae_fingerprint_with<E>(
-    vae: &WorldVae,
-    read: impl Fn(&Tensor) -> std::result::Result<Vec<f32>, E>,
-) -> std::result::Result<u64, E> {
+pub fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
@@ -56,10 +48,11 @@ pub fn vae_fingerprint_with<E>(
     feed(&cfg.latent_scale.to_bits().to_le_bytes());
 
     let _ng = no_grad();
-    for nt in vae.named_tensors() {
+    let named = vae.named_tensors();
+    let values = tensors_to_cpu_f32(&named.iter().map(|nt| &nt.tensor).collect::<Vec<_>>())?;
+    for (nt, vals) in named.iter().zip(values) {
         feed(nt.name.as_bytes());
         feed(&[0xff]);
-        let vals = read(&nt.tensor)?;
         feed(&(vals.len() as u64).to_le_bytes());
         for v in vals {
             feed(&v.to_bits().to_le_bytes());
@@ -159,6 +152,43 @@ pub(super) fn validate_latent_cache_compat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::tensor_to_cpu_f32;
+    use crate::vae::WorldVaeConfig;
+    use folo_core::{DType, Device, rng::Rng};
+
+    #[test]
+    fn fingerprint_covers_every_value_in_order_on_every_device() {
+        let gpu = folo_gpu::GpuContext::shared()
+            .ok()
+            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
+            .and_then(|_| folo_gpu::init().ok());
+        let cfg = WorldVaeConfig::new(4, 4).with_base_channels(8);
+        for dtype in [DType::F32, DType::F16] {
+            let mut vae = WorldVae::new(cfg.clone(), &mut Rng::seed(3)).unwrap();
+            vae.to_dtype(dtype).unwrap();
+            // The stream of saved checkpoints: header, then per tensor its name, 0xff, length and values.
+            let c = vae.config();
+            let mut stream = Vec::new();
+            for v in [c.downsample, c.latent_channels, c.base_channels, c.groups] {
+                stream.extend((v as u64).to_le_bytes());
+            }
+            stream.extend(c.latent_scale.to_bits().to_le_bytes());
+            for nt in vae.named_tensors() {
+                let values = tensor_to_cpu_f32(&nt.tensor).unwrap();
+                stream.extend(nt.name.as_bytes());
+                stream.push(0xff);
+                stream.extend((values.len() as u64).to_le_bytes());
+                stream.extend(values.iter().flat_map(|v| v.to_bits().to_le_bytes()));
+            }
+            let want = stream.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            for dev in std::iter::once(Device::Cpu).chain(gpu) {
+                vae.to_device(dev).unwrap();
+                assert_eq!(vae_fingerprint(&vae).unwrap(), want, "{dtype} {dev:?}");
+            }
+        }
+    }
 
     #[test]
     fn auto_encode_batch_fits_128_mib_binding_limit_at_256px() {

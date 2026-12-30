@@ -173,3 +173,90 @@ fn gpu_forecast_midpoint_handles_shared_offsets_tails_and_extremes() {
         );
     }
 }
+
+/// Recurrent model that returns its memory in fresh storage or in one buffer it writes on every call.
+struct OneBuffer {
+    cfg: WorldModelConfig,
+    buffer: Option<Tensor>,
+}
+
+impl Module for OneBuffer {}
+
+impl WorldModel for OneBuffer {
+    fn config(&self) -> &WorldModelConfig {
+        &self.cfg
+    }
+    fn memory_shape(&self, batch: usize, [h, w]: [usize; 2]) -> Option<[usize; 4]> {
+        Some([batch, 1, h, w])
+    }
+    fn predict_velocity(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> folo_world::Result<VelocityOutput> {
+        unreachable!("the sampler passes memory")
+    }
+    fn predict_velocity_with_memory(
+        &self,
+        x: &Tensor,
+        _: &Tensor,
+        t: &Tensor,
+        _: &Tensor,
+        action: &Tensor,
+        memory: Option<&Tensor>,
+    ) -> folo_world::Result<VelocityOutput> {
+        let scalar = |v: &Tensor| v.to_dtype(DType::F32)?.reshape([x.dims()[0], 1, 1, 1]);
+        let next = memory
+            .expect("stateful model")
+            .mul_scalar(0.5)?
+            .add(&x.narrow(1, 0, 1)?.mul_scalar(0.25)?)?
+            .add(&scalar(action)?.add(&scalar(t)?)?)?;
+        let velocity = next.broadcast_to(x.dims())?.mul_scalar(0.75)?;
+        let memory_out = match &self.buffer {
+            Some(buffer) => {
+                buffer.copy_from(&next)?;
+                buffer.clone()
+            }
+            None => next,
+        };
+        Ok(VelocityOutput { velocity, reward: None, done_logits: None, memory_out: Some(memory_out) })
+    }
+}
+
+#[test]
+fn every_solver_keeps_the_memory_it_still_reads_when_the_model_reuses_its_buffer() {
+    let (_guard, mut rng) = (no_grad(), Rng::seed(2603));
+    let ctx = Tensor::zeros([2, 3, 8, 8]);
+    let noise: [Tensor; 3] = std::array::from_fn(|_| Tensor::randn([2, 3, 8, 8], 0., 1., &mut rng));
+    let action = t_u32(&[1, 2], [2]);
+    let run = |reuse: bool, cfg: &SampleConfig| {
+        let buffer = reuse.then(|| Tensor::zeros([2, 1, 8, 8]));
+        let model = OneBuffer { cfg: tiny_cfg(8, 1, 3), buffer };
+        let mut memory = Tensor::full([2, 1, 8, 8], 0.3);
+        noise.each_ref().map(|z| {
+            let out = folo_world::sample_next_frame_from_noise_with_memory(
+                &model,
+                &ctx,
+                &action,
+                z,
+                Some(&memory),
+                cfg,
+            )
+            .unwrap();
+            memory = out.memory.unwrap();
+            (bits(&out.raw_frame), bits(&memory))
+        })
+    };
+    for solver in [OdeSolver::Euler, OdeSolver::Midpoint, OdeSolver::Heun, OdeSolver::UniPc2] {
+        for steps in [1, 3] {
+            let base = SampleConfig::new(solver, steps);
+            let guided = base.with_cfg_scale(1.5);
+            for cfg in [base, guided, base.with_antithetic_mean(true), guided.with_antithetic_mean(true)] {
+                assert!(run(true, &cfg) == run(false, &cfg), "{cfg:?}");
+            }
+        }
+    }
+}

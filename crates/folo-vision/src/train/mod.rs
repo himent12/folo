@@ -221,7 +221,7 @@ pub struct Trainer {
     extra_meta: BTreeMap<String, String>,
     last_saved: Option<(PathBuf, u32)>,
     scaler: Option<GradScaler>,
-    prefetched: Option<(u32, BatchSource)>,
+    prefetched: Option<(u32, feed::TrainSource)>,
     pending_write: Option<writer::PendingWrite>,
     after_epoch: Option<Box<dyn EpochHook>>,
     auto_batch_plan: Option<AutoBatchPlan>,

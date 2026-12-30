@@ -74,7 +74,6 @@ pub struct Detector {
     default_head: HeadMode,
     anchors: RefCell<Option<CachedAnchors>>,
     pub(crate) scratch: RefCell<RgbaScratch>,
-    rgba_pool: RefCell<Vec<u8>>,
     backend: Backend,
     gpu: Option<GpuContext>,
     model_id: String,
@@ -281,7 +280,6 @@ impl Detector {
             default_head,
             anchors: RefCell::new(None),
             scratch: RefCell::new(RgbaScratch::default()),
-            rgba_pool: RefCell::new(Vec::new()),
             backend,
             gpu,
             model_id,
@@ -326,18 +324,6 @@ impl Detector {
         let mut profile = p.detector().checkpoint_profile();
         profile.default_head = self.default_head;
         profile
-    }
-
-    /// Take a reusable RGBA byte buffer of length `len` (zero heap allocation once warmed up).
-    pub(crate) fn take_rgba_buffer(&self, len: usize) -> Vec<u8> {
-        let mut buf = std::mem::take(&mut *self.rgba_pool.borrow_mut());
-        buf.resize(len, 0);
-        buf
-    }
-
-    /// Return a previously taken RGBA byte buffer to the pool, retaining the larger backing capacity.
-    pub(crate) fn return_rgba_buffer(&self, buf: Vec<u8>) {
-        keep_larger(&mut self.rgba_pool.borrow_mut(), buf);
     }
 
     /// The backend in use.

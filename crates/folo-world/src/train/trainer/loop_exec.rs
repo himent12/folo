@@ -9,7 +9,7 @@ use folo_nn::io::BestState;
 use folo_nn::{ModelEma, Module};
 
 use super::{WorldTrainSummary, WorldTrainer};
-use crate::codec::SpatialCodec;
+use crate::codec::{PackedScalars, SpatialCodec};
 use crate::error::{Result, WorldError};
 use crate::eval::{WorldEvalConfig, WorldEvaluator};
 use crate::flow::apply_context_noise;
@@ -17,7 +17,16 @@ use crate::model::LatentFlowWorldModel;
 use crate::rollout::RolloutEngine;
 use crate::train::batch::{apply_self_forcing, unpack_batch};
 use crate::train::memory::{BpttOptions, compute_bptt_microbatch};
-use crate::train::{effective_self_forcing_prob, is_better_fitness, should_run_eval, unscale_and_step};
+use crate::train::{
+    accumulate_loss, effective_self_forcing_prob, is_better_fitness, should_run_eval, unscale_and_step,
+};
+
+/// Losses of one microbatch: `[total, velocity, reward, done, shortcut, meanflow]`.
+type StepScalars = PackedScalars<6>;
+
+fn world_loss([total, flow, reward, done, ..]: [f32; 6]) -> WorldLoss {
+    WorldLoss { flow, reward, done, total }
+}
 
 #[derive(Default)]
 struct LossAccum {
@@ -47,10 +56,6 @@ impl LossAccum {
             total: (self.total / d) as f32,
         }
     }
-
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
 }
 
 impl WorldTrainer {
@@ -74,9 +79,9 @@ impl WorldTrainer {
         }
         let n = batch.len().max(1);
         let steps_per_epoch = self.source.batches_per_epoch().div_ceil(self.cfg.grad_accum_steps) as u64;
-        let (loss, finite) = self.forward_backward_microbatch(batch, n as f32, 0, steps_per_epoch)?;
-        self.apply_optimizer_step(n, finite)?;
-        Ok(loss)
+        let scalars = self.forward_backward_microbatch(batch, n as f32, 0, steps_per_epoch)?;
+        let (losses, _) = self.apply_optimizer_step(vec![scalars], n)?;
+        Ok(world_loss(losses[0]))
     }
 
     /// Run all remaining epochs (`start_epoch..cfg.epochs`).
@@ -103,9 +108,9 @@ impl WorldTrainer {
             self.model.train();
 
             let mut epoch_acc = LossAccum::default();
-            let mut win_acc = LossAccum::default();
-            let mut accum_in_window = 0usize;
-            let mut window_finite = true;
+            // Losses and sample counts of the open gradient window.
+            let mut window: Vec<StepScalars> = Vec::new();
+            let mut window_n: Vec<usize> = Vec::new();
             let mut window_t0 = Instant::now();
 
             let iter = self.source.epoch(epoch);
@@ -119,32 +124,31 @@ impl WorldTrainer {
                 if b_n == 0 {
                     continue;
                 }
-                if accum_in_window == 0 {
+                if window.is_empty() {
                     window_t0 = Instant::now();
                 }
                 // Weight each microbatch by its sample count so short tail batches never overweight the window.
-                let (bl, mb_finite) = self.forward_backward_microbatch(
+                window.push(self.forward_backward_microbatch(
                     &batch,
                     b_n as f32,
                     self.loader_prefix_offset,
                     steps_per_epoch,
-                )?;
-                epoch_acc.add(bl, b_n);
-                win_acc.add(bl, b_n);
-                window_finite &= mb_finite;
-                accum_in_window += 1;
+                )?);
+                window_n.push(b_n);
 
                 let is_last_batch = batch_idx + 1 == batches_per_epoch;
-                if accum_in_window >= self.cfg.grad_accum_steps || is_last_batch {
-                    let win_samples = win_acc.samples as usize;
-                    let stepped = self.apply_optimizer_step(win_samples, window_finite)?;
+                if window.len() >= self.cfg.grad_accum_steps || is_last_batch {
+                    let win_samples: usize = window_n.iter().sum();
+                    let (losses, stepped) =
+                        self.apply_optimizer_step(std::mem::take(&mut window), win_samples)?;
+                    let mut win_acc = LossAccum::default();
+                    for (loss, n) in losses.into_iter().map(world_loss).zip(window_n.drain(..)) {
+                        epoch_acc.add(loss, n);
+                        win_acc.add(loss, n);
+                    }
                     let win_loss = win_acc.mean();
                     let win_n = win_samples.max(1) as f64;
                     let elapsed_s = window_t0.elapsed().as_secs_f64().max(1e-6);
-
-                    accum_in_window = 0;
-                    win_acc.reset();
-                    window_finite = true;
 
                     if stepped {
                         let step = self.optimizer.step_count();
@@ -235,13 +239,14 @@ impl WorldTrainer {
         })
     }
 
+    /// Add the gradients of one microbatch and return its losses, which the GPU may still be computing.
     fn forward_backward_microbatch(
         &mut self,
         batch: &SequenceBatch,
         loss_scale_factor: f32,
         prefix_offset: usize,
         steps_per_epoch: u64,
-    ) -> Result<(WorldLoss, bool)> {
+    ) -> Result<StepScalars> {
         let step_count = self.optimizer.step_count();
         let eff_sf_prob = effective_self_forcing_prob(
             step_count,
@@ -263,7 +268,7 @@ impl WorldTrainer {
             .ok_or_else(|| WorldError::Invalid("missing `flow` RNG stream".into()))?;
         let teacher = self.ema.as_ref().map(ModelEma::module);
 
-        let (total_opt, loss, finite) = if self.cfg.bptt_steps > 1 {
+        let (total, scalars) = if self.cfg.bptt_steps > 1 {
             let _amp = self.cfg.amp.then(folo_core::autocast);
             compute_bptt_microbatch(
                 &self.objective,
@@ -305,9 +310,9 @@ impl WorldTrainer {
                     flow_rng,
                 )?;
             }
-            let fl = {
+            let (losses, _memory) = {
                 let _amp = self.cfg.amp.then(folo_core::autocast);
-                self.objective.compute_loss_with_teacher(
+                self.objective.compute_loss_tensors_with_memory_and_teacher(
                     &self.model,
                     teacher,
                     &x1,
@@ -315,31 +320,24 @@ impl WorldTrainer {
                     &act,
                     rew.as_ref(),
                     done.as_ref(),
+                    None,
                     flow_rng,
                 )?
             };
-            let loss =
-                WorldLoss { flow: fl.velocity, reward: fl.reward, done: fl.done, total: fl.total_value };
-            let ok = fl.total_value.is_finite();
-            (ok.then_some(fl.total), loss, ok)
+            let scalars = losses.pack_scalars()?;
+            (losses.total, scalars)
         };
 
-        let Some(total) = total_opt.filter(|_| finite) else {
-            return Ok((loss, false));
-        };
-
-        let mut scaled =
-            if (loss_scale_factor - 1.0).abs() > 1e-7 { total.mul_scalar(loss_scale_factor)? } else { total };
-        if let Some(ref sc) = self.scaler {
-            scaled = scaled.mul_scalar(sc.scale() as f32)?;
-        }
-        let grads = scaled.backward()?;
-        self.acc.add(&grads)?;
-
-        Ok((loss, true))
+        let amp_scale = self.scaler.as_ref().map_or(1.0, |sc| sc.scale() as f32);
+        accumulate_loss(&mut self.acc, total, &scalars, &[loss_scale_factor, amp_scale])?;
+        Ok(scalars)
     }
 
-    fn apply_optimizer_step(&mut self, window_samples: usize, window_finite: bool) -> Result<bool> {
+    fn apply_optimizer_step(
+        &mut self,
+        window: Vec<StepScalars>,
+        window_samples: usize,
+    ) -> Result<(Vec<[f32; 6]>, bool)> {
         let inv_samples = 1.0f32 / (window_samples.max(1) as f32);
         let model = &self.model;
         let ema = &mut self.ema;
@@ -348,7 +346,7 @@ impl WorldTrainer {
             self.scaler.as_mut(),
             self.optimizer.as_mut(),
             &mut self.schedule,
-            window_finite,
+            window,
             inv_samples,
             self.cfg.grad_clip as f64,
             |lf| {

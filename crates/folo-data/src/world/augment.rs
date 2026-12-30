@@ -8,7 +8,7 @@ use crate::image::Image;
 use crate::letterbox::{LetterboxOptions, letterbox};
 use crate::resize::resize;
 use crate::rng::Rng;
-use crate::simd::hsv::HsvTables;
+use crate::simd::hsv::{HsvTables, hsv_row_inplace};
 use crate::world::boxes::FrameBox;
 use crate::world::types::ActionSpace;
 
@@ -386,7 +386,7 @@ impl WindowAugmentPlan {
         if let Some(ref hsv) = self.hsv {
             let stride = w * 3;
             for y in 0..h {
-                apply_hsv_row(&mut buf[y * stride..(y + 1) * stride], hsv);
+                hsv_row_inplace(&mut buf[y * stride..(y + 1) * stride], hsv);
             }
         }
         if let Some(ref lut) = self.rgb_lut {
@@ -519,14 +519,4 @@ fn clip_and_remap_box(
         ((ix1 - nx0) / span_x).clamp(0.0, 1.0),
         ((iy1 - ny0) / span_y).clamp(0.0, 1.0),
     )
-}
-
-#[inline]
-pub(crate) fn apply_hsv_row(row: &mut [u8], t: &HsvTables) {
-    #[cfg(target_arch = "x86_64")]
-    if crate::simd::has_avx2() {
-        crate::simd::hsv::hsv_row_inplace(row, t);
-        return;
-    }
-    crate::simd::hsv::hsv_row_inplace_scalar(row, t);
 }

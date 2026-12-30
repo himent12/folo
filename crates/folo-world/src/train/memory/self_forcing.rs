@@ -219,7 +219,10 @@ mod tests {
                 context_noise_std: 0.0,
                 device: Device::Cpu,
             };
-            compute_bptt_microbatch(&obj, spy, None, batch, cfg, opts, &mut Rng::seed(seed)).unwrap()
+            let (total, losses) =
+                compute_bptt_microbatch(&obj, spy, None, batch, cfg, opts, &mut Rng::seed(seed)).unwrap();
+            assert!(losses.finish().unwrap()[0].is_finite());
+            total
         };
 
         let batch = make_batch(
@@ -231,36 +234,29 @@ mod tests {
         );
         // 1. sf=0 -> 3 train calls; sf=1 -> 3 train + 2 compacted no_grad SF calls + live BPTT grad only on lane 0.
         let spy_off = mk_spy(pixel_cfg.clone(), 4);
-        assert!(run(&spy_off, &batch, &pixel_cfg, 3, 0.0, 10).2 && spy_off.calls.lock().unwrap().len() == 3);
+        run(&spy_off, &batch, &pixel_cfg, 3, 0.0, 10);
+        assert_eq!(spy_off.calls.lock().unwrap().len(), 3);
 
         let spy_px = mk_spy(pixel_cfg.clone(), 4);
-        let (tot_px, _, fin_px) = run(&spy_px, &batch, &pixel_cfg, 3, 1.0, 10);
-        assert!(fin_px);
+        let total = run(&spy_px, &batch, &pixel_cfg, 3, 1.0, 10);
         let calls = spy_px.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 5);
         assert!(calls.iter().all(|c| !c.2));
         assert!(!calls[1].1 && calls[1].0 == 1 && !calls[3].1 && calls[3].0 == 4);
         assert_eq!(calls[3].5, [1.0, 0.0, 0.0, 0.0]);
         assert!((calls[2].3[0][1] - 1.0).abs() < 1e-4 && calls[2].4 == [[1, 1], [4, 1], [4, 1], [4, 1]]);
-        let d_h0 =
-            tot_px.unwrap().backward().unwrap().get(&spy_px.step0_mem).unwrap().to_vec::<f32>().unwrap();
+        let d_h0 = total.backward().unwrap().get(&spy_px.step0_mem).unwrap().to_vec::<f32>().unwrap();
         assert!(d_h0[0].is_finite() && d_h0[0].abs() > 0.0 && d_h0[1..4] == [0.0, 0.0, 0.0]);
 
         // 2. Latent space stays unclamped (2.75) for L=1 and L=2; all-done batch skips SF forward.
         for l in [1usize, 2] {
             let lat_cfg = mem_cfg(32, l).with_latent_channels(4);
             let spy_lat = mk_spy(lat_cfg.clone(), 1);
-            assert!(
-                run(&spy_lat, &make_batch(1, l + 2, 4, vec![0; l + 1], vec![1; l + 1]), &lat_cfg, 2, 1.0, 12)
-                    .2
-            );
+            run(&spy_lat, &make_batch(1, l + 2, 4, vec![0; l + 1], vec![1; l + 1]), &lat_cfg, 2, 1.0, 12);
             assert!((spy_lat.calls.lock().unwrap()[2].3[0][l - 1] - 2.75).abs() < 1e-3);
         }
         let spy_skip = mk_spy(pixel_cfg.clone(), 2);
-        assert!(
-            run(&spy_skip, &make_batch(2, 4, 3, vec![0, 1, 0, 0, 2, 0], vec![1; 6]), &pixel_cfg, 2, 1.0, 15)
-                .2
-        );
+        run(&spy_skip, &make_batch(2, 4, 3, vec![0, 1, 0, 0, 2, 0], vec![1; 6]), &pixel_cfg, 2, 1.0, 15);
         assert_eq!(spy_skip.calls.lock().unwrap().len(), 2);
 
         // 3. Pre-reset isolation (L=3, bptt=3).

@@ -1,5 +1,7 @@
 //! Training-step benchmark: folo-n (4 classes) at 320x320, batch 16, on the CPU.
-//! Run with `cargo bench -p folo-vision --bench train_step` (`FOLO_BENCH_SIZE`, `FOLO_BENCH_BATCH`).
+//! Run with `cargo bench -p folo-vision --bench train_step` (`FOLO_BENCH_SIZE`, `FOLO_BENCH_BATCH`,
+//! `FOLO_BENCH_STEPS`). Backward consumes the graph as the trainer does; `FOLO_BENCH_GRAPH=keep` keeps it until the
+//! step ends, and `ab` alternates the two and reports each.
 
 mod common;
 
@@ -7,7 +9,7 @@ use std::time::Instant;
 
 use common::{
     detections::{Rng, targets},
-    env, median, ms,
+    env, env_str, median, ms,
 };
 use folo_core::Tensor;
 use folo_nn::Module;
@@ -27,27 +29,47 @@ fn main() {
     let x = Tensor::from_vec((0..b * 3 * s * s).map(|_| rng.f32()).collect(), [b, 3, s, s]).expect("input");
     let targets = targets(&mut rng, std::iter::repeat_n(4, b), nc, s as f32, 20.0, 110.0);
     let cfg = LossConfig::default();
-    let (mut fwd, mut bwd, mut stp) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..8 {
+    let graph = env_str("FOLO_BENCH_GRAPH", "consume");
+    let modes: &[&str] = match graph.as_str() {
+        "consume" => &["consume"],
+        "keep" => &["keep"],
+        "ab" => &["keep", "consume"],
+        other => panic!("unknown FOLO_BENCH_GRAPH `{other}`"),
+    };
+    let mut times = vec![[Vec::new(), Vec::new(), Vec::new()]; modes.len()];
+    let (warmup, steps) = (2 * modes.len(), env("FOLO_BENCH_STEPS", 6usize) * modes.len());
+    for i in 0..warmup + steps {
+        let m = i % modes.len();
         let t0 = Instant::now();
         let out = model.forward(&x).expect("forward");
         let loss = detection_loss(&out.box_raw, &out.cls_raw, &out.anchors, &targets, &cfg).expect("loss");
         let t1 = Instant::now();
-        let grads = loss.total.backward().expect("backward");
+        let grads = if modes[m] == "keep" {
+            let grads = loss.total.backward().expect("backward");
+            drop((loss, out));
+            grads
+        } else {
+            drop(out);
+            loss.total.backward_consuming().expect("backward")
+        };
         acc.add(&grads).expect("acc");
-        drop((grads, loss, out));
+        drop(grads);
         let t2 = Instant::now();
         opt.step(&acc).expect("step");
         acc.zero();
         let t3 = Instant::now();
-        if i >= 2 {
-            fwd.push(ms(t1 - t0));
-            bwd.push(ms(t2 - t1));
-            stp.push(ms(t3 - t2));
+        if i >= warmup {
+            for (v, d) in times[m].iter_mut().zip([t1 - t0, t2 - t1, t3 - t2]) {
+                v.push(ms(d));
+            }
         }
     }
-    let (f, bw, st) = (median(&mut fwd), median(&mut bwd), median(&mut stp));
-    let total = f + bw + st;
-    println!("forward + loss {f:>8.1} ms\nbackward       {bw:>8.1} ms\nAdamW step     {st:>8.1} ms");
-    println!("total          {total:>8.1} ms   = {:.1} imgs/s", b as f64 * 1e3 / total);
+    for (mode, t) in modes.iter().zip(&mut times) {
+        let [f, bw, st] = [0, 1, 2].map(|k| median(&mut t[k]));
+        let total = f + bw + st;
+        println!(
+            "graph: {mode}\nforward + loss {f:>8.1} ms\nbackward       {bw:>8.1} ms\nAdamW step     {st:>8.1} ms"
+        );
+        println!("total          {total:>8.1} ms   = {:.1} imgs/s", b as f64 * 1e3 / total);
+    }
 }

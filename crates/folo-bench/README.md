@@ -13,7 +13,7 @@ second implementation). folo-server depends on it: `src/bench/` stores and sched
 | Path | What it holds |
 |---|---|
 | `src/lib.rs` | `ENGINE_VERSION`, the `Error` type, the re-exports |
-| `src/conditions/` | `mod.rs` (`Condition` and the parameter tables, per severity), `catalog.rs` (id, name, group, description, parameters, and the docs table), `transform.rs` (`apply`: a condition on pixels and boxes), `encoding.rs` (variant seeds, decoding, the canonical JPEG), `render.rs` (image file to canonical JPEG), `tests.rs` |
+| `src/conditions/` | `mod.rs` (`Condition` and the parameter tables, per severity), `catalog.rs` (id, name, group, description, parameters, and the docs table), `transform.rs` (`apply`: a condition on pixels and boxes), `encoding.rs` (variant seeds, decoding, the canonical JPEG), `jpeg.rs` (its encoder: the bytes of the `image` crate's, in parallel bands; see [NOTICE.md](NOTICE.md)), `render.rs` (image file to canonical JPEG), `tests.rs` |
 | `src/pixels.rs`, `src/pixels/tests.rs` | Pixel kernels: sRGB tables, seeded noise, band-streamed separable & sparse convolution, band-streamed resampling, and bit-exact parity tests |
 | `src/plan.rs` | `catalog` (`GET /api/bench/catalog`), `default_plan`, `check_plan`, `variants`, and their unit tests |
 | `src/source.rs` | Deterministic generated-image benchmark source (`GeneratedSourceSpec`, `GeneratedSource`, `generate_images`) wrapping `folo-data::synthetic` |

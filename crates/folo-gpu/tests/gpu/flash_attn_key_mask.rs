@@ -18,6 +18,7 @@ use super::{
     private_no_f16_dev, to_dev, trace_ops, zeros_on,
 };
 
+mod dead_tiles;
 mod empty_rows;
 
 struct StorageCapGuard(Option<u32>);
@@ -208,11 +209,9 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
             close(&og, &o_ref, ft, &format!("{tag} fwd"));
             let (gg, bops) = trace_ops(ctx, || bwd_weighted(&og, &gog));
             if is_tc {
-                assert!(
-                    bops.iter().any(|o| o.name == "flash_attn_bwd_d_ld"),
-                    "{tag}: missing flash_attn_bwd_d_ld in {:?}",
-                    op_names(&bops)
-                );
+                // Only `[B, N, H, hd]` outputs with several heads need the head-contiguous copy of `dO`.
+                let d_kern = if bnhd && h > 1 { "flash_attn_bwd_d_ld_copy" } else { "flash_attn_bwd_d_ld" };
+                assert_eq!(bops[0].name, d_kern, "{tag}: {:?}", op_names(&bops));
                 assert_bwd_coop_ops(&bops, &tag);
             }
             check_grads(&gg, &gr, &[(&qg, &q_c), (&kg, &k_c), (&vg, &v_c)], bt, &tag);
@@ -220,7 +219,7 @@ fn flash_attn_key_mask_parity_f32_f16_tc_nontc_and_nof16() {
     }
 
     // 2. Real multi-scale non-divisible ViT grids (`38×38` & `46×46`, ws=10, num_reg=0 & 4, hd=64)
-    //    + high-occupancy `bwd_dq_coop` (`DOUBLE_BUF=true`, `OUTER=64`) & partial gradients.
+    //    + high-occupancy `bwd_dq_coop` (`OUTER=64`) & partial gradients.
     let vit_cases = [
         (2usize, 38usize, 38usize, 10usize, 0usize, 6usize, 64usize),
         (2, 38, 38, 10, 4, 6, 64),
@@ -796,7 +795,7 @@ fn vit_qkv_flash_attn_key_mask_parity_dispatches_plans_inplace_and_edges() {
             assert_eq!(fops.len(), 2, "{lbl}: expected 2 fwd dispatches, got {:?}", op_names(&fops));
             assert_eq!(bops.len(), 4, "{lbl}: expected 4 bwd dispatches, got {:?}", op_names(&bops));
             assert_eq!(fops[0].name, "vit_qkv_split");
-            assert_eq!(bops[0].name, "flash_attn_bwd_d_ld");
+            assert_eq!(bops[0].name, if is_tc { "flash_attn_bwd_d_ld_copy" } else { "flash_attn_bwd_d_ld" });
             assert_eq!(bops[3].name, "vit_qkv_pack_bwd");
             if is_tc {
                 assert_eq!(fops[1].name, "flash_attn_fwd_coop_mask_lse");

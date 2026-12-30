@@ -90,7 +90,10 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
                         "{tag} {attn_dt}: missing masked flash_attn fwd in {fwd_ops:?}"
                     );
                 }
-                assert!(bwd_ops.contains(&"flash_attn_bwd_d_ld"), "{tag} {attn_dt}: {bwd_ops:?}");
+                assert!(
+                    bwd_ops.iter().any(|o| o.starts_with("flash_attn_bwd_d_ld")),
+                    "{tag} {attn_dt}: {bwd_ops:?}"
+                );
                 let pack = if fused_bias { "vit_qkv_pack_bias_bwd" } else { "vit_qkv_pack_bwd" };
                 assert!(bwd_ops.contains(&pack), "{tag} {attn_dt}: {bwd_ops:?}");
                 assert!(!fwd_ops.contains(&"softmax"), "{tag} {attn_dt}: unfused softmax in {fwd_ops:?}");
@@ -174,7 +177,7 @@ fn v2_vit_padded_window_key_mask_flash_attn_parity_amp_ckpt_and_plans() {
             );
             assert!(
                 bwd_ops.iter().any(|o| o.starts_with("flash_attn_fwd_") && o.ends_with("_mask_lse"))
-                    && bwd_ops.contains(&"flash_attn_bwd_d_ld"),
+                    && bwd_ops.iter().any(|o| o.starts_with("flash_attn_bwd_d_ld")),
                 "{mlbl} ckpt bwd: missing recompute/bwd masked flash_attn in {bwd_ops:?}"
             );
             assert!(fwd_ops.contains(&"vit_qkv_split_bias"), "{mlbl} ckpt fwd: {fwd_ops:?}");

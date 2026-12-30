@@ -23,12 +23,12 @@ use folo_world::WorldActionConfig;
 use self::engine::{CachedOmniPlanner, OmniEngine};
 use self::step::detections_to_scored_boxes;
 use self::temporal::{GpuTemporalState, init_gpu_temporal_state};
-use crate::detector::{Instant, err, ms, rgba_to_image};
+use crate::detector::{FrameFitMode, Instant, err, ms};
 use crate::runtime::{
-    FrameFit, HasInFlightGen, RuntimeMeta, RuntimeState, ShadowEnv, available_threads,
-    create_validated_shadow_env, fit_frame, impl_runtime_accessors, rgb_image_to_rgba,
-    validate_finite_opt_f32, validate_finite_opt_prob,
+    FrameFit, HasInFlightGen, RgbaFrame, RuntimeMeta, RuntimeState, ShadowEnv, available_threads,
+    create_validated_shadow_env, impl_runtime_accessors, validate_finite_opt_f32, validate_finite_opt_prob,
 };
+use crate::simd::{RgbaScratch, rgb_to_rgba};
 
 pub use options::{
     MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS_CAP, OmniAnticipateOptions,
@@ -61,6 +61,7 @@ impl HasInFlightGen for OmniInner {
 /// (`LatentOmniModel`) models.
 pub struct OmniRuntime {
     inner: RefCell<OmniInner>,
+    scratch: RefCell<RgbaScratch>,
     meta: RuntimeMeta,
 }
 
@@ -79,6 +80,7 @@ impl OmniRuntime {
                 last_temporal_fit: None,
                 rt: RuntimeState::new(max_snapshots),
             }),
+            scratch: RefCell::default(),
             meta,
         }
     }
@@ -244,7 +246,7 @@ impl OmniRuntime {
             policy_space.as_ref(),
             seed,
         )?;
-        let rgba = rgb_image_to_rgba(&fitted);
+        let rgba = rgb_to_rgba(&fitted.data);
         let shadow_id = env_name.to_ascii_lowercase();
         self.commit_reset(
             &fitted,
@@ -267,8 +269,12 @@ impl OmniRuntime {
     ) -> Result<OmniResetOutput, String> {
         let t0 = Instant::now();
         let target_size = self.inner.borrow().engine.world_config().image_size;
-        let fitted = fit_frame(rgba_to_image(rgba, width, height)?, target_size);
-        let out_rgba = rgb_image_to_rgba(&fitted);
+        let (fitted, _) = RgbaFrame::new(rgba, width, height)?.fit(
+            target_size,
+            FrameFitMode::Stretch,
+            &mut self.scratch.borrow_mut(),
+        );
+        let out_rgba = rgb_to_rgba(&fitted.data);
         self.commit_reset(&fitted, seed, None, target_size, out_rgba, None, t0)
     }
 

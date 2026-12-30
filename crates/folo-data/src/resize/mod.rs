@@ -13,8 +13,7 @@ use crate::image::Image;
 use crate::par::{for_bands, for_rows};
 use crate::simd::assert_image_data;
 use crate::simd::bilinear::{
-    hinterp_taps_to_planar_f32_div255, hinterp_taps_to_planar_f32_scale, hinterp_taps_to_planar_u8,
-    hinterp_taps_to_rgb, hinterp_taps_to_rgb0_u32, vblend_rgb_to_rgba32, vshift_rgb_to_rgba32,
+    Columns, RowPair, Scale, blend_to_planar_f32, blend_to_planar_u8, blend_to_rgb, blend_to_rgb0_u32,
 };
 use crate::simd::box_filter::{box_hreduce_u32_to_u8, sum_rows_u8_to_u32};
 #[cfg(target_arch = "x86_64")]
@@ -28,59 +27,33 @@ pub const RESIZE_WEIGHT_BITS: u32 = 11;
 const BITS: u32 = RESIZE_WEIGHT_BITS;
 const ONE: u32 = 1 << BITS;
 
-/// Per destination coordinate: the two source indices and the weight of the second one.
-struct Taps {
-    i0: Vec<u32>,
-    i1: Vec<u32>,
-    w: Vec<u32>,
+/// How one axis of a resize samples its (prefiltered) source.
+#[derive(Clone, Copy)]
+struct Axis {
+    scale: f64,
+    last: u32,
 }
 
-/// Writes taps for destination coordinates `d_start .. d_start + i0_out.len()` over `src` inputs (`src_extent`
-/// real pixels) into `i0_out`, `w_out`, and optional `i1_out`.
-#[inline]
-fn fill_taps_range(
-    dst: u32,
-    src: u32,
-    src_extent: f64,
-    d_start: usize,
-    i0_out: &mut [u32],
-    mut i1_out: Option<&mut [u32]>,
-    w_out: &mut [u32],
-) {
-    let scale = src_extent / dst as f64;
-    let max = (src - 1) as f64;
-    for (idx, d) in (d_start..d_start + i0_out.len()).enumerate() {
-        let s = ((d as f64 + 0.5) * scale - 0.5).clamp(0.0, max);
-        let i0 = s.floor() as u32;
-        let w = (((s - i0 as f64) * ONE as f64).round() as u32).min(ONE);
-        i0_out[idx] = i0;
-        if let Some(ref mut i1) = i1_out {
-            i1[idx] = (i0 + 1).min(src - 1);
-        }
-        w_out[idx] = w;
+impl Axis {
+    /// `dst` outputs over `src` inputs that cover `extent` real pixels: fewer than `src` after a box prefilter whose
+    /// last cell is partial.
+    #[inline]
+    fn new(dst: u32, src: u32, extent: f64) -> Self {
+        Axis { scale: extent / dst as f64, last: src - 1 }
     }
-}
 
-/// Writes taps for `dst` outputs over `src` inputs (`src_extent` real pixels) into `i0`, `w`, and optional `i1`.
-#[inline]
-fn fill_taps(
-    dst: u32,
-    src: u32,
-    src_extent: f64,
-    i0_out: &mut [u32],
-    i1_out: Option<&mut [u32]>,
-    w_out: &mut [u32],
-) {
-    fill_taps_range(dst, src, src_extent, 0, i0_out, i1_out, w_out);
-}
+    /// The first source index of output `d` and the weight of the next one, which is 0 at the last index.
+    #[inline]
+    fn tap(self, d: usize) -> (u32, u32) {
+        let s = ((d as f64 + 0.5) * self.scale - 0.5).clamp(0.0, self.last as f64);
+        let i0 = s.floor() as u32;
+        (i0, (((s - i0 as f64) * ONE as f64).round() as u32).min(ONE))
+    }
 
-/// Builds taps for `dst` outputs over `src` inputs, where the source has `src_extent` real pixels of size `cell`
-/// (`cell > 1` after a box prefilter whose last cell may be partial).
-fn taps(dst: u32, src: u32, src_extent: f64) -> Taps {
-    let n = dst as usize;
-    let mut t = Taps { i0: vec![0; n], i1: vec![0; n], w: vec![0; n] };
-    fill_taps(dst, src, src_extent, &mut t.i0, Some(&mut t.i1), &mut t.w);
-    t
+    #[inline]
+    fn next(self, i0: u32) -> u32 {
+        (i0 + 1).min(self.last)
+    }
 }
 
 crate::data_structs! {
@@ -123,9 +96,14 @@ fn prefilter_grid(src_w: u32, src_h: u32, width: u32, height: u32) -> (u32, u32,
 pub fn resize_plan(src_w: u32, src_h: u32, width: u32, height: u32) -> ResizePlan {
     assert!(width > 0 && height > 0 && src_w > 0 && src_h > 0, "resize to or from an empty image");
     let (fx, fy, pw, ph, ext_w, ext_h) = prefilter_grid(src_w, src_h, width, height);
-    let xt = taps(width, pw, ext_w);
-    let yt = taps(height, ph, ext_h);
-    ResizePlan { prefilter: [fx, fy], x0: xt.i0, x1: xt.i1, wx: xt.w, y0: yt.i0, y1: yt.i1, wy: yt.w }
+    let taps = |dst: u32, axis: Axis| {
+        let (i0, w): (Vec<u32>, Vec<u32>) = (0..dst as usize).map(|d| axis.tap(d)).unzip();
+        let i1: Vec<u32> = i0.iter().map(|&i| axis.next(i)).collect();
+        (i0, i1, w)
+    };
+    let (x0, x1, wx) = taps(width, Axis::new(width, pw, ext_w));
+    let (y0, y1, wy) = taps(height, Axis::new(height, ph, ext_h));
+    ResizePlan { prefilter: [fx, fy], x0, x1, wx, y0, y1, wy }
 }
 
 /// Resizes `src` to `width x height` with bilinear filtering.
@@ -136,7 +114,7 @@ pub fn resize(src: &Image, width: u32, height: u32) -> Image {
     if (fx >= 2 || fy >= 2) && src.width == fx * width && src.height == fy * height {
         return box_downsample(src, fx, fy);
     }
-    let mut dst = crate::buffers::scratch(width as usize * height as usize * 3);
+    let mut dst = crate::buffers::scratch(crate::simd::rgb_len(width as usize, height as usize));
     resize_into(src, &mut dst, width as usize * 3, 0, width, height);
     Image { width, height, data: dst }
 }
@@ -162,38 +140,10 @@ pub fn resize_into(src: &Image, dst: &mut [u8], dst_stride: usize, x_offset: usi
     });
 }
 
-/// Packed horizontal (`x0`, `wx`) and vertical (`y0`, `y1`, `wy`) taps in one reusable [`ScratchU32`] buffer,
-/// eliminating 6 per-call `Vec<u32>` allocations inside [`RowResizer`].
+/// The columns that every row of a bilinear resize shares, and where its rows lie.
 struct RowPlan {
-    taps: ScratchU32,
-    width: usize,
-    height: usize,
-}
-
-impl RowPlan {
-    #[inline]
-    fn x0(&self) -> &[u32] {
-        &self.taps[..self.width]
-    }
-    #[inline]
-    fn wx(&self) -> &[u32] {
-        &self.taps[self.width..2 * self.width]
-    }
-    #[inline]
-    fn y0(&self) -> &[u32] {
-        let o = 2 * self.width;
-        &self.taps[o..o + self.height]
-    }
-    #[inline]
-    fn y1(&self) -> &[u32] {
-        let o = 2 * self.width + self.height;
-        &self.taps[o..o + self.height]
-    }
-    #[inline]
-    fn wy(&self) -> &[u32] {
-        let o = 2 * self.width + 2 * self.height;
-        &self.taps[o..o + self.height]
-    }
+    columns: Columns,
+    rows: Axis,
 }
 
 enum RowOp {
@@ -214,9 +164,10 @@ pub(crate) struct RowResizer<'a> {
 
 /// Reused across a band of rows.
 pub(crate) struct RowScratch {
-    /// Vertical box sums or a blended RGBA row with a duplicated trailing column for clamped bilinear taps.
-    v: ScratchU32,
-    cached: Option<(u32, u32, u32)>,
+    /// Vertical box sums.
+    sums: ScratchU32,
+    /// Source rows resampled along x.
+    pair: RowPair,
     /// Checked out only when converting a box-filtered row to planar or packed pixels.
     rgb: ScratchU8,
 }
@@ -241,24 +192,12 @@ impl<'a> RowResizer<'a> {
         }
         // Integer box prefilter for large reductions (reuses bounded TLS scratch outside `pooled()`).
         let filtered = (fx >= 2 || fy >= 2).then(|| box_downsample_pooled(src, fx, fy));
-        let (w, h) = (width as usize, height as usize);
-        let total = 2usize
-            .checked_mul(w)
-            .and_then(|a| 3usize.checked_mul(h).and_then(|b| a.checked_add(b)))
-            .expect("resize tap table size overflow");
-        let mut taps = scratch_u32(total);
-        {
-            let (xs, ys) = taps.split_at_mut(2 * w);
-            let (x0, wx) = xs.split_at_mut(w);
-            fill_taps(width, pw, ext_w, x0, None, wx);
-            let (y0, yrest) = ys.split_at_mut(h);
-            let (y1, wy) = yrest.split_at_mut(h);
-            fill_taps(height, ph, ext_h, y0, Some(y1), wy);
-        }
-        let plan = RowPlan { taps, width: w, height: h };
-        let sw = filtered.as_ref().unwrap_or(src).width as usize;
-        assert!(plan.x0().iter().all(|&k| (k as usize) < sw), "resize tap out of source bounds");
-        RowResizer { src, filtered, op: RowOp::Bilinear(plan), width: w }
+        let columns = Axis::new(width, pw, ext_w);
+        let plan = RowPlan {
+            columns: Columns::new(width as usize, |d| columns.tap(d)),
+            rows: Axis::new(height, ph, ext_h),
+        };
+        RowResizer { src, filtered, op: RowOp::Bilinear(plan), width: width as usize }
     }
 
     #[inline]
@@ -277,7 +216,7 @@ impl<'a> RowResizer<'a> {
     fn rgb_row<'b>(&'b self, y: usize, scratch: &'b mut RowScratch) -> &'b [u8] {
         if let RowOp::Box(filter) = self.op {
             let row = scratch.rgb.ensure(self.width * 3);
-            filter.row(self.src, y, row, &mut scratch.v);
+            filter.row(self.src, y, row, &mut scratch.sums);
             row
         } else {
             self.src_row(y)
@@ -286,41 +225,29 @@ impl<'a> RowResizer<'a> {
 
     /// Checks out reusable vertical scratch for a band of rows.
     pub(crate) fn band_scratch(&self) -> RowScratch {
-        let v = match self.op {
-            RowOp::Copy => ScratchU32::empty(),
+        let sums = match self.op {
             RowOp::Box(_) => scratch_u32(self.src.stride()),
-            RowOp::Bilinear(_) => scratch_u32((self.src_img().width as usize + 1) * 4),
+            RowOp::Copy | RowOp::Bilinear(_) => ScratchU32::empty(),
         };
-        RowScratch { v, cached: None, rgb: ScratchU8::empty() }
+        RowScratch { sums, pair: RowPair::new(), rgb: ScratchU8::empty() }
     }
 
-    /// Populates `scratch.v` with the vertically blended source row for destination row `y`.
+    /// The two source rows of destination row `y`, resampled along x, and the weight of the second.
     #[inline]
-    fn fill_v<'b>(&self, y: usize, plan: &RowPlan, scratch: &'b mut RowScratch) -> &'b [u32] {
-        let (y0, y1, wy) = (plan.y0()[y], plan.y1()[y], plan.wy()[y]);
-        let key = (y0, y1, wy);
-        let s = self.src_img();
-        let sw = s.width as usize;
-        let need = (sw + 1) * 4;
-        if scratch.v.len() < need {
-            scratch.v.ensure(need);
-            scratch.cached = None;
-        }
-        if scratch.cached != Some(key) {
-            let sstride = s.stride();
-            let top = &s.data[y0 as usize * sstride..][..sstride];
-            if y0 == y1 || wy == 0 {
-                vshift_rgb_to_rgba32(top, &mut scratch.v[..sw * 4]);
-            } else {
-                let bot = &s.data[y1 as usize * sstride..][..sstride];
-                vblend_rgb_to_rgba32(top, bot, wy, &mut scratch.v[..sw * 4]);
-            }
-            // Duplicate the last column so `v[x0 + 1]` equals `v[x1]` even when `x0 == sw - 1`.
-            let last = (sw - 1) * 4;
-            scratch.v.copy_within(last..last + 4, sw * 4);
-            scratch.cached = Some(key);
-        }
-        &scratch.v[..need]
+    fn rows<'b>(&self, y: usize, plan: &RowPlan, scratch: &'b mut RowScratch) -> (&'b [u32], &'b [u32], u32) {
+        let (y0, wy) = plan.rows.tap(y);
+        let y1 = if wy == 0 { y0 } else { plan.rows.next(y0) };
+        let (src, columns) = (self.src_img(), &plan.columns);
+        let (top, bot) = scratch.pair.get(columns, y0 as i64, y1 as i64, |y, out| {
+            columns.resample(
+                0..columns.blocks(),
+                &src.data[y as usize * src.stride()..],
+                0,
+                src.stride() as isize,
+                out,
+            );
+        });
+        (top, bot, wy)
     }
 
     /// Writes destination row `y` (`width` interleaved RGB pixels) into `out[..width * 3]`.
@@ -329,12 +256,11 @@ impl<'a> RowResizer<'a> {
         let out = &mut out[..self.width * 3];
         let plan = match &self.op {
             RowOp::Copy => return out.copy_from_slice(self.src_row(y)),
-            RowOp::Box(filter) => return filter.row(self.src, y, out, &mut scratch.v),
+            RowOp::Box(filter) => return filter.row(self.src, y, out, &mut scratch.sums),
             RowOp::Bilinear(plan) => plan,
         };
-        let v = self.fill_v(y, plan, scratch);
-        // SAFETY: `RowResizer::new` asserted `plan.x0()[x] < sw` and `fill_v` returns `(sw + 1) * 4` elements.
-        unsafe { hinterp_taps_to_rgb(v, plan.x0(), plan.wx(), out) };
+        let (top, bot, wy) = self.rows(y, plan, scratch);
+        blend_to_rgb(top, bot, wy, out);
     }
 
     /// Writes destination row `y` straight into planar `u8` (`r`, `g`, `b` of length `width`).
@@ -351,9 +277,8 @@ impl<'a> RowResizer<'a> {
             rgb_to_planar_u8(self.rgb_row(y, scratch), r, g, b, false);
             return;
         };
-        let v = self.fill_v(y, plan, scratch);
-        // SAFETY: `RowResizer::new` asserted `plan.x0()[x] < sw` and `fill_v` returns `(sw + 1) * 4` elements.
-        unsafe { hinterp_taps_to_planar_u8(v, plan.x0(), plan.wx(), r, g, b) };
+        let (top, bot, wy) = self.rows(y, plan, scratch);
+        blend_to_planar_u8(top, bot, wy, r, g, b);
     }
 
     /// Exact integer reductions need no intermediate row for either inference layout.
@@ -387,9 +312,8 @@ impl<'a> RowResizer<'a> {
             rgb_to_planar_f32_scale(self.rgb_row(y, scratch), r, g, b, scale);
             return;
         };
-        let v = self.fill_v(y, plan, scratch);
-        // SAFETY: `RowResizer::new` asserted `plan.x0()[x] < sw` and `fill_v` returns `(sw + 1) * 4` elements.
-        unsafe { hinterp_taps_to_planar_f32_scale(v, plan.x0(), plan.wx(), scale, r, g, b) };
+        let (top, bot, wy) = self.rows(y, plan, scratch);
+        blend_to_planar_f32(top, bot, wy, Scale::Mul(scale), r, g, b);
     }
 
     /// Writes destination row `y` straight into planar `f32` (`v as f32 / 255.0`).
@@ -406,9 +330,8 @@ impl<'a> RowResizer<'a> {
             rgb_to_planar_f32_div255(self.rgb_row(y, scratch), r, g, b, false);
             return;
         };
-        let v = self.fill_v(y, plan, scratch);
-        // SAFETY: `RowResizer::new` asserted `plan.x0()[x] < sw` and `fill_v` returns `(sw + 1) * 4` elements.
-        unsafe { hinterp_taps_to_planar_f32_div255(v, plan.x0(), plan.wx(), r, g, b) };
+        let (top, bot, wy) = self.rows(y, plan, scratch);
+        blend_to_planar_f32(top, bot, wy, Scale::Div255, r, g, b);
     }
 
     /// Writes destination row `y` straight into packed `[R, G, B, 0]` `u32` words.
@@ -422,9 +345,8 @@ impl<'a> RowResizer<'a> {
             rgb_to_rgb0_u32(self.rgb_row(y, scratch), dst);
             return;
         };
-        let v = self.fill_v(y, plan, scratch);
-        // SAFETY: `RowResizer::new` asserted `plan.x0()[x] < sw` and `fill_v` returns `(sw + 1) * 4` elements.
-        unsafe { hinterp_taps_to_rgb0_u32(v, plan.x0(), plan.wx(), dst) };
+        let (top, bot, wy) = self.rows(y, plan, scratch);
+        blend_to_rgb0_u32(top, bot, wy, dst);
     }
 }
 

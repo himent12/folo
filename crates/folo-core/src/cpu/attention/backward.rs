@@ -28,8 +28,8 @@ const TASKS: usize = 64;
 const MAX_PARTS: usize = 8;
 /// Bound on the private partial sums of one call (64 MiB of floats).
 const MAX_PARTIAL: usize = 1 << 24;
-/// Queries whose saved log sum is at or below this saw no key and have no gradient.
-const EMPTY_LSE: f32 = -1e37;
+/// The saved log sum of queries that saw no key, which have no gradient. A finite one is valid however low it is.
+const EMPTY_LSE: f32 = f32::NEG_INFINITY;
 
 /// Queries per block. Causal blocks are smaller because their triangle goes pair by pair.
 fn block_len(g: &Geometry) -> usize {
@@ -233,7 +233,7 @@ impl Tile<'_> {
     fn run(&self, [need_q, need_k, need_v]: [bool; 3], dq: usize, out: &mut Part<'_>, s: &mut Scratch<'_>) {
         let (&Self { q, k, v, o, grad, lse, common, limit, d, .. }, m) = (self, self.lse.len());
         let need_s = need_q || need_k;
-        let empty = |j: usize| lse[j] <= EMPTY_LSE;
+        let empty = |j: usize| lse[j] == EMPTY_LSE;
         let any_empty = (0..m).any(empty);
 
         let (mut log_sum, mut mean) = ([0.0f32; QUERIES], [0.0f32; QUERIES]);

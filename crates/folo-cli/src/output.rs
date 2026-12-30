@@ -178,9 +178,11 @@ impl Out {
     pub(crate) fn try_record_value(&self, mut value: Value) -> std::io::Result<()> {
         if self.json {
             folo_api::json::clean_floats(&mut value);
+            // Stdout buffers only 1 KiB, so serializing into it would split a long record into many writes.
+            let mut line = serde_json::to_vec(&value)?;
+            line.push(b'\n');
             let mut stdout = std::io::stdout().lock();
-            serde_json::to_writer(&mut stdout, &value)?;
-            writeln!(stdout)?;
+            stdout.write_all(&line)?;
             stdout.flush()?;
         }
         Ok(())

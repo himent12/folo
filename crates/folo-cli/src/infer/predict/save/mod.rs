@@ -16,11 +16,12 @@ use folo_data::ImageFormat;
 #[cfg(not(unix))]
 use self::resolve::link_key;
 use self::resolve::{
-    MissingSet, missing_ancestors, missing_path_matches, parent_dir, redirected, resolve_dir_with_barriers,
+    MissingSet, missing_ancestors, missing_path_matches, redirected, resolve_dir_with_barriers,
     walk_components,
 };
 use crate::bench::{io_err, usage_err};
 use crate::output::CliError;
+use crate::output_file::parent_dir;
 
 #[derive(Debug)]
 pub(super) struct Destination {
@@ -38,6 +39,15 @@ enum Check {
 }
 
 impl Destination {
+    /// The planned path and format, unless planning already found that the write must fail.
+    pub(super) fn planned(&self) -> Option<(&Path, ImageFormat)> {
+        self.check.is_ok().then_some((&self.path, self.format))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Report write errors only for frames that decoded successfully, in processing order.
     pub(super) fn output(&self) -> Result<(&Path, ImageFormat), CliError> {
         let fail = |e: &io::Error| io_err(format!("cannot write {}: {e}", json::path(&self.path)));

@@ -7,10 +7,11 @@ use common::*;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::Action;
-use folo_nn::{AdaLNZero, Forward, RoPE2d};
+use folo_nn::{AdaLNZero, Forward, Module, RoPE2d};
 use folo_world::{
-    AdaGnResBlock, DiTBlock, OdeSolver, SampleConfig, SpatialCodec, WorldModel, WorldTrainConfig,
-    WorldTrainer, WorldVae, WorldVaeConfig,
+    AdaGnResBlock, DiTBlock, FlowWorldModel, LatentEpisodeCache, OdeSolver, Result, SampleConfig,
+    SpatialCodec, VelocityOutput, WorldModel, WorldModelConfig, WorldTrainConfig, WorldTrainer, WorldVae,
+    WorldVaeConfig,
 };
 
 #[test]
@@ -175,6 +176,138 @@ fn gpu_flow_world_model_parity_amp_train_and_forward_plans() {
     .train()
     .unwrap();
     assert!(sum.epochs_completed == 1 && sum.final_train_loss.total.is_finite() && sum.steps_completed >= 1);
+}
+
+/// A recurrent model that hides its native backbone, like a custom one.
+struct Custom(FlowWorldModel);
+
+impl Module for Custom {
+    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
+        f("inner", &self.0);
+    }
+}
+
+impl WorldModel for Custom {
+    fn config(&self) -> &WorldModelConfig {
+        self.0.config()
+    }
+    fn supports_action_history(&self) -> bool {
+        self.0.supports_action_history()
+    }
+    fn memory_shape(&self, batch: usize, hw: [usize; 2]) -> Option<[usize; 4]> {
+        self.0.memory_shape(batch, hw)
+    }
+    fn predict_velocity(
+        &self,
+        x: &Tensor,
+        ctx: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        a: &Tensor,
+    ) -> Result<VelocityOutput> {
+        self.0.predict_velocity(x, ctx, t, tau, a)
+    }
+    fn predict_velocity_with_memory(
+        &self,
+        x: &Tensor,
+        ctx: &Tensor,
+        t: &Tensor,
+        tau: &Tensor,
+        a: &Tensor,
+        memory: Option<&Tensor>,
+    ) -> Result<VelocityOutput> {
+        self.0.predict_velocity_with_memory(x, ctx, t, tau, a, memory)
+    }
+}
+
+#[test]
+fn gpu_plans_replay_guided_solves_of_a_custom_recurrent_model() {
+    let Some(dev) = gpu() else { return };
+    let cfg = tiny_cfg(32, 2, 5).with_memory_channels(8).with_reward_done(true);
+    let sample = SampleConfig::new(OdeSolver::Euler, 2).with_cfg_scale(1.5);
+    let run = |planned: bool| {
+        let mut engine = rollout_e(Custom(make_flow(cfg.clone(), 61, dev)), sample, 7);
+        engine.set_plans_enabled(planned);
+        engine.reset_frames(&[synth_image(32, 32, 3), synth_image(32, 32, 4)], None).unwrap();
+        let steps: Vec<_> = (0..6)
+            .map(|i| {
+                let step = engine.step(&Action::Discrete(i % 5)).unwrap();
+                (bits(&step.raw_latent), bits(engine.state().memory.as_ref().unwrap()))
+            })
+            .collect();
+        if planned {
+            assert!(
+                engine.plan_replays() >= 3 && engine.plan_refusal().is_none(),
+                "{:?}",
+                engine.plan_refusal()
+            );
+        }
+        steps
+    };
+    assert!(run(true) == run(false));
+}
+
+#[test]
+fn gpu_trainer_skips_a_non_finite_batch_and_trains_on_the_next() {
+    let Some(dev) = gpu() else { return };
+    let ds = arena_ds(1, 8, 32, 19);
+    let batch = seq_loader(ds.clone(), 2, 2, [32, 32]).epoch(0).next().unwrap().unwrap();
+    let mut poisoned = batch.clone();
+    poisoned.frames[0] = f32::NAN;
+    for (amp, grad_clip) in [(false, 1.0), (true, 1.0), (false, 0.0), (true, 0.0)] {
+        let cfg = WorldTrainConfig { lr0: 1e-3, amp, grad_clip, device: dev, ..tiny_train_cfg(32, 2, 9, 1) };
+        let mut trainer = WorldTrainer::new(cfg, ds.clone(), None).unwrap();
+        let state = |t: &WorldTrainer| (state_bits(t.model()), state_bits(t.ema_model().unwrap()));
+        let before = state(&trainer);
+        assert!(!trainer.step_batch(&poisoned).unwrap().total.is_finite());
+        assert!(state(&trainer) == before && trainer.step_count() == 0, "amp {amp} clip {grad_clip}");
+        // Warmup starts from a learning rate of zero, so the second step is the first to move the weights.
+        for step in 1..=2 {
+            assert!(trainer.step_batch(&batch).unwrap().total.is_finite());
+            assert_eq!(trainer.step_count(), step);
+            assert_eq!(state(&trainer).0 == before.0, step == 1, "amp {amp} clip {grad_clip} step {step}");
+        }
+    }
+}
+
+#[test]
+fn gpu_latent_cache_matches_encoding_one_batch_at_a_time() {
+    let Some(dev) = gpu() else { return };
+    let _guard = no_grad();
+    let vae = prep_gpu(tiny_vae_eval(4, 4, 0.5, 10), dev, DType::F32, true);
+    // More chunks than the readback queue holds, with a short last one in every episode.
+    let ds = arena_ds(3, 10, 32, 7);
+    let cache = LatentEpisodeCache::build_with_flip(&*ds, &vae, [32, 32], 4, true).unwrap();
+    for (ep, episode) in ds.episodes.iter().enumerate() {
+        let cached = cache.episode(ep).unwrap();
+        let frames = episode.frames.len();
+        let elems = cache.frame_elems();
+        assert_eq!(cached.latents.len(), frames * elems);
+        for start in (0..frames).step_by(4) {
+            let end = (start + 4).min(frames);
+            let encode = |flip: bool| {
+                let mut rgb = Vec::new();
+                for frame in &episode.frames[start..end] {
+                    for (c, y, x) in
+                        (0..3).flat_map(|c| (0..32).flat_map(move |y| (0..32).map(move |x| (c, y, x))))
+                    {
+                        let x = if flip { 31 - x } else { x };
+                        rgb.push(f32::from(frame.data[(y * 32 + x) * 3 + c]) * (1.0 / 255.0));
+                    }
+                }
+                let rgb = Tensor::from_vec(rgb, [end - start, 3, 32, 32]).unwrap();
+                f32s(&vae.encode(&rgb.to_device(dev).unwrap()).unwrap())
+            };
+            for (flip, cached) in [(false, &cached.latents), (true, cached.latents_flipped.as_ref().unwrap())]
+            {
+                assert_eq!(
+                    cached[start * elems..end * elems],
+                    encode(flip),
+                    "episode {ep} from {start}, flip {flip}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

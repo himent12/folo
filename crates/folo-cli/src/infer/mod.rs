@@ -18,10 +18,8 @@ pub use predict::predict;
 pub(crate) use predict::read_rgb24_record;
 pub use profile::profile;
 
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use folo_api::json;
 use folo_data::{Dataset, Split};
@@ -147,29 +145,7 @@ fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
     check_auto_batch("val", args.auto_size, args.batch)
 }
 
-pub(super) use crate::output_file::ensure_parent;
-
-/// Atomically writes `bytes` to `dst` through a unique short-named sibling temp file (`sync_all` + `rename_over`).
-pub(super) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    write_atomic_with(dst, bytes, &NEXT)
-}
-
-pub(super) fn write_atomic_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> std::io::Result<()> {
-    let dir = dst.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let dst_name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    let (tmp, mut f) = crate::output_file::create_temp_file_with(dir, dst_name.as_deref(), next)?;
-    let res = (|| -> std::io::Result<()> {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        folo_nn::io::rename_over(&tmp, dst)
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
+pub(super) use crate::output_file::{ensure_parent, write_atomic};
 
 /// Opens weights for inference (EMA when present, fused) on `rt.device` in the requested precision.
 pub(super) fn open_model(

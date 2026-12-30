@@ -12,12 +12,12 @@ use folo_vision::nms::{Detection, NmsConfig, postprocess};
 
 use super::OmniRuntime;
 use super::options::{OmniDetectOutput, OmniStepOptions, OmniStepOutput};
-use crate::detector::{DetectOptions, Instant, err, ms, rgba_to_image, validate_detect_params};
+use crate::detector::{DetectOptions, Instant, err, ms, validate_detect_params};
 use crate::runtime::{
-    TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_iou_f32,
-    fit_frame_with_mode, is_finite_scored_box, prepare_step_triplet, validate_step_action,
+    RgbaFrame, TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_iou_f32,
+    frame_tensor_to_rgba, is_finite_scored_box, prepare_step_triplet, validate_step_action,
 };
-use crate::world::{WorldActionValue, neg_one_planar_to_rgba};
+use crate::world::WorldActionValue;
 
 /// Pre-decoded device-resident detection head tensors ready for a single `download_many_async`.
 pub(super) struct PreparedHead {
@@ -119,12 +119,12 @@ impl OmniRuntime {
     ) -> Result<OmniDetectOutput, String> {
         let t0 = Instant::now();
         let nms = nms_from_detect_options(&opts)?;
-        let rgb = rgba_to_image(rgba, width, height)?;
+        let frame = RgbaFrame::new(rgba, width, height)?;
 
         let (frame_fit, class_names, device_str, cpu_dets, gpu_head) = {
             let inner = self.inner.borrow();
             let model_size = inner.engine.world_config().image_size;
-            let (fitted, frame_fit) = fit_frame_with_mode(rgb, model_size, opts.fit_mode);
+            let (fitted, frame_fit) = frame.fit(model_size, opts.fit_mode, &mut self.scratch.borrow_mut());
             let class_names = inner.engine.omni_config().class_names.clone();
             let device_str = inner.engine.device().to_string();
             let _ng = no_grad();
@@ -236,7 +236,7 @@ impl OmniRuntime {
             (frame_t, reward_t, done_t, cpu_dets)
         };
 
-        let rgba = neg_one_planar_to_rgba(&frame_host.to_vec::<f32>().map_err(err)?, width, height)?;
+        let rgba = frame_tensor_to_rgba(&frame_host, width, height)?;
         let reward = decode_omni_reward_host(reward_host.as_ref())?;
         let (done_prob, done) = decode_done_host(done_host.as_ref())?;
         let anticipated_detections = detections_to_scored_boxes(&anticipated_dets, &class_names);

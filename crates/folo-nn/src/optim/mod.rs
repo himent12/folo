@@ -608,6 +608,19 @@ fn collect_state(
     }
 }
 
+/// Copy what [`collect_state`] found into the state tensors `buffer(group, param, key)`.
+fn load_buffers<'a>(
+    loaded: &[(usize, usize, usize, Tensor)],
+    buffer: impl Fn(usize, usize, usize) -> &'a Tensor,
+) -> Result<()> {
+    crate::copy::copy_each(
+        loaded,
+        |&(gi, pi, k, ref t)| (buffer(gi, pi, k), Some(t)),
+        |_, _| Ok(false),
+        |(.., t)| Ok(t.clone()),
+    )
+}
+
 fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
     let leaf = name.rsplit('.').next();
     let is_1d_scale = t.dims().len() == 1

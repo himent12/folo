@@ -4,6 +4,8 @@
 mod common;
 #[path = "engine/infer.rs"]
 mod infer;
+#[path = "engine/predict_save.rs"]
+mod predict_save;
 #[path = "engine/presets.rs"]
 mod presets;
 #[path = "engine/s12_features.rs"]
