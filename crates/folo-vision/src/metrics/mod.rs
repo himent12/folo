@@ -1,13 +1,22 @@
 //! COCO-style detection metrics: mAP@0.5, mAP@0.5:0.95, precision / recall / F1, PR curves and a confusion matrix.
 
-use crate::boxes::{Xyxy, iou_f64};
+use std::cell::RefCell;
+
+use crate::boxes::Xyxy;
+#[cfg(test)]
+use crate::boxes::iou_f64;
 use crate::eval::{
-    ClassThreshold, ImageDiagnostics, OperatingPoint, ThresholdCalibration, diagnose_image,
-    normalize_diag_thresholds, worst_images as rank_worst_images,
+    ClassThreshold, ImageDiagnostics, OperatingPoint, ThresholdCalibration, normalize_diag_thresholds,
+    worst_images as rank_worst_images,
 };
 use crate::nms::Detection;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+mod matching;
+#[cfg(test)]
+use matching::match_multiple;
+use matching::{ChunkAccum, DirectSink, EvalScratch, eval_one_image};
 
 /// Number of IoU thresholds (`0.50, 0.55, ..., 0.95`).
 pub const NUM_IOU_THRESHOLDS: usize = 10;
@@ -16,6 +25,13 @@ pub const NUM_RECALL_POINTS: usize = 101;
 const NUM_CONF_POINTS: usize = 1001;
 const CONF_EXPORT_STEP: usize = 10;
 const COCO_MAX_AREA: f64 = 1e10;
+const PAR_EVAL_MIN_IMAGES: usize = 4;
+const PAR_EVAL_MIN_WORK: usize = 128;
+const PAR_EVAL_DIAG_MIN_WORK: usize = 32;
+
+thread_local! {
+    static EVAL_SCRATCH: RefCell<EvalScratch> = RefCell::new(EvalScratch::default());
+}
 
 /// IoU thresholds matching `numpy.linspace(0.5, 0.95, 10)` bit for bit.
 pub fn iou_thresholds() -> [f64; NUM_IOU_THRESHOLDS] {
@@ -107,17 +123,6 @@ struct DetRecord {
     ig: u16,
 }
 
-#[derive(Clone, Debug, Default)]
-struct EvalScratch {
-    pred_order: Vec<(u64, u32)>,
-    gt_order: Vec<(u64, u32)>,
-    overlaps: Vec<(usize, f64)>,
-    matched_at: Vec<u16>,
-    gt_matched: Vec<bool>,
-    pairs: Vec<(f32, u32, u32)>,
-    pred_used: Vec<bool>,
-}
-
 /// Accumulates per-image matches for COCO-style mAP, P/R/F1, curves, confusion matrix, and diagnostics.
 #[derive(Clone, Debug)]
 pub struct Evaluator {
@@ -190,151 +195,115 @@ impl Evaluator {
         self.add_image_inner(Some(image_id.into()), preds, truths);
     }
 
-    fn add_image_inner(&mut self, image_id: Option<String>, preds: &[Detection], truths: &[Truth]) {
-        let nc = self.num_classes;
-        assert!(
-            preds.iter().all(|p| (p.class as usize) < nc),
-            "Evaluator: prediction class >= num_classes {nc}"
-        );
-        assert!(truths.iter().all(|t| (t.class as usize) < nc), "Evaluator: truth class >= num_classes {nc}");
-        let image_index = self.num_images;
-        self.num_images += 1;
+    /// Add a batch of `(image_id, preds, truths)` images, evaluating images in parallel when the
+    /// batch exceeds the parallel work threshold.
+    ///
+    /// Per-image results are folded in exact input order so every field (`num_images`, `num_preds`,
+    /// per-class records, `gt_counts`, confusion matrix, `image_diagnostics`, and [`Evaluator::compute`])
+    /// is bit-identical to calling [`Evaluator::add_image`] / [`Evaluator::add_image_with_id`] sequentially.
+    ///
+    /// # Panics
+    /// If any prediction or ground-truth class index is `>= num_classes`.
+    pub fn add_batch_par(&mut self, images: &[(Option<&str>, &[Detection], &[Truth])]) {
+        if images.is_empty() {
+            return;
+        }
+        let total_work: usize = images.iter().map(|(_, p, t)| p.len() + t.len()).sum();
+        let min_work = if self.cfg.record_diagnostics { PAR_EVAL_DIAG_MIN_WORK } else { PAR_EVAL_MIN_WORK };
+        if images.len() < PAR_EVAL_MIN_IMAGES || total_work < min_work {
+            for &(id, preds, truths) in images {
+                let image_id = if self.cfg.record_diagnostics { id.map(str::to_string) } else { None };
+                self.add_image_inner(image_id, preds, truths);
+            }
+            return;
+        }
+        let (nc, cfg, thresholds, base_index) =
+            (self.num_classes, &self.cfg, &self.thresholds, self.num_images);
+        let threads = rayon::current_num_threads().max(1);
+        let min_chunk_work = if cfg.record_diagnostics { 512 } else { 2048 };
+        let max_useful_chunks = (total_work / min_chunk_work).max(2);
+        let target_chunks =
+            if images.len() <= threads * 4 { threads } else { threads * 2 }.min(max_useful_chunks);
+        let chunk_size = images.len().div_ceil(target_chunks).max(1);
+        let chunks: Vec<ChunkAccum> = images
+            .par_chunks(chunk_size)
+            .enumerate()
+            .map(|(ci, chunk)| {
+                let est_dets: usize = chunk.iter().map(|(_, p, _)| p.len()).sum();
+                let est_gts: usize = chunk.iter().map(|(_, _, t)| t.len()).sum();
+                let mut acc = ChunkAccum {
+                    num_preds: 0,
+                    dets: Vec::with_capacity(est_dets),
+                    gt_classes: Vec::with_capacity(est_gts),
+                    confusion_hits: Vec::with_capacity(est_gts + chunk.len() * 8),
+                    diagnostics: if cfg.record_diagnostics {
+                        Vec::with_capacity(chunk.len())
+                    } else {
+                        Vec::new()
+                    },
+                };
+                let chunk_base = base_index + (ci * chunk_size) as u64;
+                EVAL_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    for (local_i, &(id, preds, truths)) in chunk.iter().enumerate() {
+                        let image_id = if cfg.record_diagnostics { id.map(str::to_string) } else { None };
+                        eval_one_image(
+                            nc,
+                            cfg,
+                            thresholds,
+                            chunk_base + local_i as u64,
+                            image_id,
+                            preds,
+                            truths,
+                            &mut scratch,
+                            &mut acc,
+                        );
+                    }
+                });
+                acc
+            })
+            .collect();
+
+        self.num_images += images.len() as u64;
         if self.cfg.record_diagnostics {
-            self.diagnostics.push(diagnose_image(
-                image_index,
-                image_id,
-                preds,
-                truths,
-                self.cfg.diag_conf,
-                self.cfg.diag_tp_iou,
-                self.cfg.diag_bg_iou,
-                self.cfg.coco_compatible,
-            ));
+            self.diagnostics.reserve(images.len());
         }
-        self.update_confusion(preds, truths);
-
-        let coco = self.cfg.coco_compatible;
-        sort_dets_by_class_score(preds, &mut self.s.pred_order);
-        self.s.gt_order.clear();
-        for (i, t) in truths.iter().enumerate() {
-            let ign = coco && outside_coco_area(&t.bbox);
-            self.gt_counts[t.class as usize] += u64::from(!ign);
-            self.s.gt_order.push((((t.class as u64) << 1) | u64::from(ign), i as u32));
-        }
-        self.s.gt_order.sort_unstable();
-
-        let (mut pi, mut gi) = (0, 0);
-        while pi < self.s.pred_order.len() {
-            let class = (self.s.pred_order[pi].0 >> 32) as u32;
-            let p_end = pi + self.s.pred_order[pi..].partition_point(|&(k, _)| (k >> 32) as u32 == class);
-            while gi < self.s.gt_order.len() && ((self.s.gt_order[gi].0 >> 1) as u32) < class {
-                gi += 1;
+        for acc in chunks {
+            self.num_preds += acc.num_preds;
+            for (cls, rec) in acc.dets {
+                self.dets[cls as usize].push(rec);
             }
-            let g_end = gi + self.s.gt_order[gi..].partition_point(|&(k, _)| (k >> 1) as u32 == class);
-            let g_reg = if coco {
-                gi + self.s.gt_order[gi..g_end].partition_point(|&(k, _)| (k & 1) == 0)
-            } else {
-                g_end
-            };
-            let n_p = self.cfg.max_dets_per_class.map_or(p_end - pi, |m| (p_end - pi).min(m));
-            self.match_class(preds, truths, pi, pi + n_p, gi, g_reg, g_end, class as usize);
-            self.num_preds += n_p as u64;
-            (pi, gi) = (p_end, g_end);
+            for cls in acc.gt_classes {
+                self.gt_counts[cls as usize] += 1;
+            }
+            for idx in acc.confusion_hits {
+                self.confusion[idx] += 1;
+            }
+            self.diagnostics.extend(acc.diagnostics);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn match_class(
-        &mut self,
-        preds: &[Detection],
-        truths: &[Truth],
-        p0: usize,
-        p1: usize,
-        g0: usize,
-        g_reg: usize,
-        g1: usize,
-        class: usize,
-    ) {
-        let (np, ng, n_reg, coco) = (p1 - p0, g1 - g0, g_reg - g0, self.cfg.coco_compatible);
-        let all_bits = (1u16 << NUM_IOU_THRESHOLDS) - 1;
-        let s = &mut self.s;
-        if np == 0 {
-            return;
-        }
-        let out = &mut self.dets[class];
-        out.reserve(np);
-        if ng == 0 {
-            for &(_, pi) in &s.pred_order[p0..p1] {
-                let p = &preds[pi as usize];
-                let ig = if coco && outside_coco_area(&p.bbox) { all_bits } else { 0 };
-                out.push(DetRecord { score: p.score, tp: 0, ig });
-            }
-            return;
-        }
-        // Walk detections in score order, with an independent claim bit per IoU threshold.
-        // Most rows have zero or one possible match, even in densely labelled images.
-        reset_vec(&mut s.matched_at, ng, 0);
-        for &(_, pi) in &s.pred_order[p0..p1] {
-            let p = &preds[pi as usize];
-            s.overlaps.clear();
-            for (g, &(_, gi)) in s.gt_order[g0..g1].iter().enumerate() {
-                let v = iou_f64(&p.bbox, &truths[gi as usize].bbox);
-                if v >= self.thresholds[0] {
-                    s.overlaps.push((g, v));
-                }
-            }
-            let (tp, mut ig) = match s.overlaps.as_slice() {
-                [] => (0, 0),
-                &[(g, v)] => {
-                    let eligible = (1u16 << self.thresholds.partition_point(|&t| t <= v)) - 1;
-                    let claims = eligible & !s.matched_at[g];
-                    s.matched_at[g] |= claims;
-                    if g < n_reg { (claims, 0) } else { (0, claims) }
-                }
-                overlaps => match_multiple(overlaps, &mut s.matched_at, n_reg, &self.thresholds),
-            };
-            if coco && outside_coco_area(&p.bbox) {
-                ig |= !tp & all_bits;
-            }
-            out.push(DetRecord { score: p.score, tp, ig });
-        }
-    }
-
-    fn update_confusion(&mut self, preds: &[Detection], truths: &[Truth]) {
-        let (nc, stride, conf) = (self.num_classes, self.num_classes + 1, self.cfg.confusion_conf);
-        let kept = |p: &Detection| p.score > conf;
-        if truths.is_empty() {
-            for p in preds.iter().filter(|p| kept(p)) {
-                self.confusion[p.class as usize * stride + nc] += 1;
-            }
-            return;
-        }
-        let (iou_thr, s) = (self.cfg.confusion_iou, &mut self.s);
-        s.pairs.clear();
-        for (pi, p) in preds.iter().enumerate().filter(|(_, p)| kept(p)) {
-            for (gi, g) in truths.iter().enumerate() {
-                let v = crate::boxes::box_iou(&p.bbox, &g.bbox);
-                if v > iou_thr {
-                    s.pairs.push((v, gi as u32, pi as u32));
-                }
-            }
-        }
-        s.pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        reset_vec(&mut s.gt_matched, truths.len(), false);
-        reset_vec(&mut s.pred_used, preds.len(), false);
-        for &(_, gi, pi) in &s.pairs {
-            let (gi, pi) = (gi as usize, pi as usize);
-            if !s.gt_matched[gi] && !s.pred_used[pi] {
-                (s.gt_matched[gi], s.pred_used[pi]) = (true, true);
-                self.confusion[preds[pi].class as usize * stride + truths[gi].class as usize] += 1;
-            }
-        }
-        for (gi, g) in truths.iter().enumerate() {
-            self.confusion[nc * stride + g.class as usize] += u64::from(!s.gt_matched[gi]);
-        }
-        for (pi, p) in preds.iter().enumerate() {
-            self.confusion[p.class as usize * stride + nc] += u64::from(kept(p) && !s.pred_used[pi]);
-        }
+    fn add_image_inner(&mut self, image_id: Option<String>, preds: &[Detection], truths: &[Truth]) {
+        let image_index = self.num_images;
+        let mut sink = DirectSink {
+            num_preds: &mut self.num_preds,
+            dets: &mut self.dets,
+            gt_counts: &mut self.gt_counts,
+            confusion: &mut self.confusion,
+            diagnostics: &mut self.diagnostics,
+        };
+        eval_one_image(
+            self.num_classes,
+            &self.cfg,
+            &self.thresholds,
+            image_index,
+            image_id,
+            preds,
+            truths,
+            &mut self.s,
+            &mut sink,
+        );
+        self.num_images += 1;
     }
 
     /// Fold another evaluator's images into this one.
@@ -489,42 +458,6 @@ impl Evaluator {
     }
 }
 
-/// A prediction can claim a different truth at each threshold. Scan in the original
-/// order within each group so equal IoUs favour the later truth. Regular truths come first.
-fn match_multiple(
-    overlaps: &[(usize, f64)],
-    matched_at: &mut [u16],
-    n_reg: usize,
-    thresholds: &[f64; NUM_IOU_THRESHOLDS],
-) -> (u16, u16) {
-    let max_iou = overlaps.iter().map(|&(_, v)| v).fold(0.0, f64::max);
-    let (mut tp, mut ig) = (0, 0);
-    for (t, &thr) in thresholds.iter().enumerate() {
-        if max_iou < thr {
-            break;
-        }
-        let bit = 1 << t;
-        let (mut best, mut m) = (thr, usize::MAX);
-        for &(g, v) in overlaps {
-            if m < n_reg && g >= n_reg {
-                break;
-            }
-            if v >= best && matched_at[g] & bit == 0 {
-                (best, m) = (v, g);
-            }
-        }
-        if m != usize::MAX {
-            matched_at[m] |= bit;
-            if m < n_reg {
-                tp |= bit;
-            } else {
-                ig |= bit;
-            }
-        }
-    }
-    (tp, ig)
-}
-
 /// Order-reversing `u32` bijection for every non-NaN `f32`.
 #[inline]
 pub(crate) fn desc_f32_key(s: f32) -> u32 {
@@ -612,7 +545,7 @@ pub(crate) fn accumulate_ap(
 
 struct ClassEval {
     ap: [f64; NUM_IOU_THRESHOLDS],
-    pr: Vec<f64>,
+    pr: [f64; NUM_RECALL_POINTS],
     p: Vec<f64>,
     r: Vec<f64>,
     f1: Vec<f64>,
@@ -625,26 +558,36 @@ impl ClassEval {
 }
 
 fn class_eval(recs: &[DetRecord], n_gt: u64, recall_pts: &[f64; NUM_RECALL_POINTS]) -> ClassEval {
-    let mut sorted = recs.to_vec();
-    sorted.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let (ap, _, pr50) = accumulate_ap(sorted.iter().map(|d| (d.tp, d.ig)), n_gt, recall_pts);
-
-    let (nd, n_gt_f) = (sorted.len(), n_gt as f64);
     let (mut p, mut r, mut f1) =
         (vec![0.0; NUM_CONF_POINTS], vec![0.0; NUM_CONF_POINTS], vec![0.0; NUM_CONF_POINTS]);
+    if recs.is_empty() {
+        return ClassEval { ap: [0.0; NUM_IOU_THRESHOLDS], pr: [0.0; NUM_RECALL_POINTS], p, r, f1 };
+    }
+    let mut sorted = recs.to_vec();
+    if sorted.len() > 1 {
+        sorted.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
+    let (ap, _, pr) = accumulate_ap(sorted.iter().map(|d| (d.tp, d.ig)), n_gt, recall_pts);
+
+    let (nd, n_gt_f) = (sorted.len(), n_gt as f64);
     let (mut j, mut tp, mut n) = (0usize, 0u64, 0u64);
+    let (mut prec, mut rec, mut f1_v) = (0.0f64, 0.0f64, 0.0f64);
     for i in (0..NUM_CONF_POINTS).rev() {
         let c = conf_grid(i);
+        let j0 = j;
         while j < nd && sorted[j].score >= c {
             tp += (sorted[j].tp & 1) as u64;
             n += u64::from(sorted[j].ig & 1 == 0);
             j += 1;
         }
-        let (prec, rec) = (if n > 0 { tp as f64 / n as f64 } else { 0.0 }, tp as f64 / n_gt_f);
-        (p[i], r[i], f1[i]) =
-            (prec, rec, if prec + rec > 0.0 { 2.0 * prec * rec / (prec + rec) } else { 0.0 });
+        if j != j0 {
+            prec = if n > 0 { tp as f64 / n as f64 } else { 0.0 };
+            rec = tp as f64 / n_gt_f;
+            f1_v = if prec + rec > 0.0 { 2.0 * prec * rec / (prec + rec) } else { 0.0 };
+        }
+        (p[i], r[i], f1[i]) = (prec, rec, f1_v);
     }
-    ClassEval { ap, pr: pr50.to_vec(), p, r, f1 }
+    ClassEval { ap, pr, p, r, f1 }
 }
 
 /// Metrics for one class that has at least one ground truth.

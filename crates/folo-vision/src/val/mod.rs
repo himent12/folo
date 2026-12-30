@@ -184,20 +184,24 @@ pub(crate) fn batch_truths(batch: &Batch) -> Vec<Vec<Truth>> {
     out
 }
 
-pub(crate) fn clipped_to_image(dets: &[Detection], meta: &folo_data::ImageMeta) -> Vec<Detection> {
+pub(crate) fn clip_to_image_in_place(dets: &mut [Detection], meta: &folo_data::ImageMeta) {
     let ([rx, ry], [px, py]) = (meta.ratio, meta.pad);
     let (x2, y2) = (px + meta.orig_size[0] as f32 * rx, py + meta.orig_size[1] as f32 * ry);
-    dets.iter()
-        .map(|d| Detection {
-            bbox: Xyxy::new(
-                d.bbox.x1.clamp(px, x2),
-                d.bbox.y1.clamp(py, y2),
-                d.bbox.x2.clamp(px, x2),
-                d.bbox.y2.clamp(py, y2),
-            ),
-            ..*d
-        })
-        .collect()
+    for d in dets {
+        d.bbox = Xyxy::new(
+            d.bbox.x1.clamp(px, x2),
+            d.bbox.y1.clamp(py, y2),
+            d.bbox.x2.clamp(px, x2),
+            d.bbox.y2.clamp(py, y2),
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clipped_to_image(dets: &[Detection], meta: &folo_data::ImageMeta) -> Vec<Detection> {
+    let mut out = dets.to_vec();
+    clip_to_image_in_place(&mut out, meta);
+    out
 }
 
 enum ValModel<'a> {
@@ -433,7 +437,11 @@ fn validate_views(
         .enumerate()
         .map(|(i, (size, mirror))| make_loader(size, i + 1).map(|loader| (loader, mirror)))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
+    // Depth 3 lets GPU forward, GPU->CPU download, and CPU NMS+Evaluator overlap without
+    // stalling the GPU while keeping in-flight batch memory bounded. Adaptive multi-view
+    // replies stay deadlock-free because `choices` is unbounded and `post` drains `rx`
+    // continuously without blocking on the forward thread.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(3);
     let (most, gpu_ctx) = (AtomicUsize::new(0), folo_gpu::context_for(device));
     let fixed = views.map_or(1, ViewSet::fixed_count);
     let (ev, samples, kept, from_pairs, used) = std::thread::scope(|scope| -> Result<_> {
