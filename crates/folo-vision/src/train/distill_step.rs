@@ -1,8 +1,10 @@
 //! Per-step VFM target uploads, pyramid projections, patch affinity and epoch reporting.
 
-use folo_core::{Device, Tensor};
+use folo_core::{CpuStorage, DType, Device, Tensor};
 use folo_data::Batch;
+use folo_gpu::{GpuContext, Staged};
 
+use super::feed::targets_within;
 use crate::error::{Error, Result};
 use crate::loss::distill::{DistillAdapters, DistillConfig, vfm_cosine_loss, vfm_relation_loss};
 
@@ -93,65 +95,88 @@ impl VfmStepInputs {
     }
 }
 
-fn upload_vfm_pair(
-    want: bool,
-    target: Option<Vec<f32>>,
-    mask: Option<Vec<f32>>,
-    shape: Option<[usize; 4]>,
-    device: Device,
-    tag: &str,
-) -> Result<Option<(Tensor, Tensor)>> {
-    if !want {
-        return Ok(None);
-    }
-    let vt = target.ok_or_else(|| Error::Failed(format!("missing {tag}_target in batch")))?;
-    let vm = mask.ok_or_else(|| Error::Failed(format!("missing {tag}_mask in batch")))?;
-    let [vb, vc, vh, vw] = shape.ok_or_else(|| Error::Failed(format!("missing {tag}_shape in batch")))?;
-    Ok(Some((
-        Tensor::from_vec(vt, [vb, vc, vh, vw])?.to_device(device)?,
-        Tensor::from_vec(vm, [vb, 1, vh, vw])?.to_device(device)?,
-    )))
+/// The P5, P4 and P3 targets of a batch in mapped staging buffers; `None` where nothing was staged.
+pub(super) type StagedVfm = [Option<Staged>; 3];
+
+/// Which VFM targets (P5, P4, P3) the losses of `distill` read.
+pub(super) fn vfm_scales(distill: Option<&DistillConfig>) -> [bool; 3] {
+    distill.map_or([false; 3], |d| [d.has_vfm_p5() || d.has_vfm_rel(), d.has_vfm_p4(), d.has_vfm_p3()])
 }
 
-/// Upload active VFM target/mask buffers from `batch` to `device` under `no_grad`.
+fn take_vfm_targets(batch: &mut Batch) -> [Option<Vec<f32>>; 3] {
+    [batch.vfm_target.take(), batch.vfm_p4_target.take(), batch.vfm_p3_target.take()]
+}
+
+/// Move the wanted `scales` of `batch`'s targets to staging buffers, off the training thread, and drop the others.
+/// A target that does not fit in `budget` bytes beside the pixels stays in `batch`. So do the masks: they are hundreds
+/// of times smaller, and the staging pool keeps only a few free buffers.
+pub(super) fn stage_vfm(
+    ctx: &GpuContext,
+    batch: &mut Batch,
+    scales: [bool; 3],
+    budget: u64,
+) -> Result<StagedVfm> {
+    let targets = [&mut batch.vfm_target, &mut batch.vfm_p4_target, &mut batch.vfm_p3_target];
+    for (t, want) in targets.into_iter().zip(scales) {
+        t.take_if(|_| !want);
+    }
+    let targets = [&mut batch.vfm_target, &mut batch.vfm_p4_target, &mut batch.vfm_p3_target];
+    let bytes = targets.each_ref().map(|t| t.as_ref().map(|t| size_of_val(t.as_slice())));
+    let fits = targets_within(batch.images_u8.len(), bytes, budget);
+    let mut out = StagedVfm::default();
+    for ((slot, fits), target) in out.iter_mut().zip(fits).zip(targets) {
+        if let Some(t) = target.take_if(|_| fits) {
+            *slot = Some(ctx.stage(CpuStorage::F32(t).as_bytes()).map_err(|e| Error::Core(e.into()))?);
+        }
+    }
+    Ok(out)
+}
+
+/// The VFM targets and masks of `batch` on `device`. A `staged` target costs one buffer copy, else an upload.
 pub(super) fn load_vfm_batch_targets(
     batch: &mut Batch,
+    staged: StagedVfm,
     distill: Option<&DistillConfig>,
     device: Device,
 ) -> Result<VfmBatchTargets> {
-    let want_p5 = distill.is_some_and(|d| d.has_vfm_p5() || d.has_vfm_rel());
-    let want_p4 = distill.is_some_and(DistillConfig::has_vfm_p4);
-    let want_p3 = distill.is_some_and(DistillConfig::has_vfm_p3);
-    if !want_p5 && !want_p4 && !want_p3 {
-        return Ok(VfmBatchTargets { p5: None, p4: None, p3: None });
-    }
+    let scales = vfm_scales(distill);
+    let masks = [batch.vfm_mask.take(), batch.vfm_p4_mask.take(), batch.vfm_p3_mask.take()];
+    let shapes = [batch.vfm_shape, batch.vfm_p4_shape, batch.vfm_p3_shape];
     let _g = folo_core::no_grad();
-    Ok(VfmBatchTargets {
-        p5: upload_vfm_pair(
-            want_p5,
-            batch.vfm_target.take(),
-            batch.vfm_mask.take(),
-            batch.vfm_shape,
-            device,
-            "vfm",
-        )?,
-        p4: upload_vfm_pair(
-            want_p4,
-            batch.vfm_p4_target.take(),
-            batch.vfm_p4_mask.take(),
-            batch.vfm_p4_shape,
-            device,
-            "vfm_p4",
-        )?,
-        p3: upload_vfm_pair(
-            want_p3,
-            batch.vfm_p3_target.take(),
-            batch.vfm_p3_mask.take(),
-            batch.vfm_p3_shape,
-            device,
-            "vfm_p3",
-        )?,
-    })
+    let mut out: [Option<(Tensor, Tensor)>; 3] = Default::default();
+    let host = take_vfm_targets(batch).into_iter().zip(masks);
+    let parts = staged.into_iter().zip(host).zip(shapes).zip(["vfm", "vfm_p4", "vfm_p3"]);
+    for ((slot, want), (((staged, (target, mask)), shape), tag)) in out.iter_mut().zip(scales).zip(parts) {
+        if !want {
+            continue;
+        }
+        let missing = |what: &str| Error::Failed(format!("missing {tag}_{what} in batch"));
+        let [b, c, h, w] = shape.ok_or_else(|| missing("shape"))?;
+        let target = match staged {
+            Some(t) => staged_f32(device, &t, [b, c, h, w])?,
+            None => {
+                Tensor::from_vec(target.ok_or_else(|| missing("target"))?, [b, c, h, w])?.to_device(device)?
+            }
+        };
+        let mask = Tensor::from_vec(mask.ok_or_else(|| missing("mask"))?, [b, 1, h, w])?.to_device(device)?;
+        *slot = Some((target, mask));
+    }
+    let [p5, p4, p3] = out;
+    Ok(VfmBatchTargets { p5, p4, p3 })
+}
+
+fn staged_f32(device: Device, staged: &Staged, shape: [usize; 4]) -> Result<Tensor> {
+    let bytes = 4 * shape.iter().product::<usize>() as u64;
+    if staged.len() != bytes {
+        return Err(Error::Failed(format!(
+            "staged VFM buffer holds {} bytes, expected {bytes}",
+            staged.len()
+        )));
+    }
+    let ctx = folo_gpu::context_for(device)
+        .ok_or_else(|| Error::Failed(format!("no GPU context for {device} to read staged VFM targets")))?;
+    let buf = ctx.upload_staged(staged).map_err(|e| Error::Core(e.into()))?;
+    Ok(folo_gpu::tensor_from_buffer(device, DType::F32, shape, buf)?)
 }
 
 /// Only cosine losses need projections. A relation-only run has no adapters.

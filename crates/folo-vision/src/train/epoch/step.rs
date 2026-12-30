@@ -66,11 +66,15 @@ pub(super) struct StepOutcome {
     pub(super) grads: Option<Grads>,
 }
 
-fn backward_with_scaler(total: &Tensor, scaler: Option<&GradScaler>) -> folo_core::Result<Grads> {
-    match scaler {
-        Some(sc) => total.mul_scalar(sc.scale() as f32).and_then(|t| t.backward()),
-        None => total.backward(),
-    }
+/// Gradients of the (loss-scaled) `total`. Every step builds its own graph and walks it once, so the walk
+/// consumes it: each activation returns to the buffer pool as soon as its gradient is computed, and the gradients
+/// that follow reuse it. Callers drop the head outputs first, since a live tensor would keep its storage.
+pub(super) fn backward_with_scaler(total: Tensor, scaler: Option<&GradScaler>) -> folo_core::Result<Grads> {
+    let root = match scaler {
+        Some(sc) => total.mul_scalar(sc.scale() as f32)?,
+        None => total,
+    };
+    root.backward_consuming()
 }
 
 struct PipelinedFlags {
@@ -299,15 +303,15 @@ impl StepInputs<'_> {
     }
 }
 
-/// handles via `cleanup`, flush the GPU queue, and return `(pending_probes, bn_finite, grads_res)`.
+/// Encode the deferred `probes` and BatchNorm finiteness readbacks, then the backward pass of `total` (consuming
+/// its graph), flush the GPU queue, and return `(pending_probes, bn_finite, grads_res)`.
 fn submit_pipelined_backward(
     c: &folo_gpu::GpuContext,
     device: folo_core::Device,
-    total: &Tensor,
+    total: Tensor,
     scaler: Option<&GradScaler>,
     snapshot: &RunningStats,
     probes: &[&Tensor],
-    cleanup: impl FnOnce(),
 ) -> Result<(Vec<folo_gpu::DeferredDownload>, bool, folo_core::Result<Grads>)> {
     let bn_probe = snapshot.prepare_live_finite_check()?;
     let bn_batched = matches!(&bn_probe, LiveFiniteCheck::DeviceScalar(s) if s.device() == device);
@@ -317,7 +321,6 @@ fn submit_pipelined_backward(
     }
     let mut pending = folo_gpu::download_many_deferred(c, &dl_tensors)?;
     let grads_res = backward_with_scaler(total, scaler);
-    cleanup();
     c.flush();
     let bn_finite = match bn_probe {
         LiveFiniteCheck::Ready(ok) => ok,
@@ -468,17 +471,10 @@ impl Trainer {
             has_xkd: cross_kd_pair.is_some(),
             extras: extras.map(Option::is_some),
         };
-        let mut cleanup = Some(inp.out);
-        let (pending, bn_ok, grads_res) = submit_pipelined_backward(
-            c,
-            self.device,
-            &total,
-            self.scaler.as_ref(),
-            inp.snapshot,
-            &probes,
-            || drop(cleanup.take()),
-        )?;
-        drop((total, o2m_dev, o2o_dev, aux_dev, sparse_aux_devs, kd_pair, cross_kd_pair));
+        drop(inp.out);
+        let (pending, bn_ok, grads_res) =
+            submit_pipelined_backward(c, self.device, total, self.scaler.as_ref(), inp.snapshot, &probes)?;
+        drop((o2m_dev, o2o_dev, aux_dev, sparse_aux_devs, kd_pair, cross_kd_pair));
         drop((
             iou_loss,
             golsd_loss,
@@ -736,9 +732,9 @@ impl Trainer {
             && aux_ok
             && sparse_aux_ok
             && bn_finite;
-        let grads = finite.then(|| backward_with_scaler(&loss.total, self.scaler.as_ref())).transpose()?;
         let (items, wiou_means) = (loss.items, (loss.mean_iou_loss, loss.mean_iou_loss_o2o));
-        drop((loss, inp.out));
+        drop((o2o, inp.out));
+        let grads = finite.then(|| backward_with_scaler(loss.total, self.scaler.as_ref())).transpose()?;
         Ok(StepOutcome { finite, items, kd, wiou_means, grads })
     }
 }

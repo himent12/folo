@@ -11,7 +11,10 @@ use folo_data::{AugmentConfig, Dataset, ImageFormat, Split};
 use folo_nn::{Module, RunningStats};
 use folo_test_support::TestDir;
 
-use super::super::distill_step::{VfmBatchTargets, VfmStepInputs, project_vfm_scales};
+use super::super::distill_step::{
+    StagedVfm, VfmBatchTargets, VfmStepInputs, load_vfm_batch_targets, project_vfm_scales, stage_vfm,
+    vfm_scales,
+};
 use super::step::StepInputs;
 use crate::boxes::Xyxy;
 use crate::loss::{ClsLossKind, DistillConfig, ImageTargets, LossConfig};
@@ -239,6 +242,42 @@ fn all_trainable_params(t: &Trainer) -> Vec<(String, Tensor)> {
     ps
 }
 
+/// Consuming the graph frees it node by node, so a second walk must fail while the gradients of the first stay
+/// exactly those of a backward that keeps it, with and without a loss scale.
+#[test]
+fn step_backward_consumes_its_graph_and_keeps_every_gradient_bit() {
+    let mut rng = Rng::seed(5);
+    let model = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut rng).unwrap();
+    model.train();
+    let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
+    let targets = sample_targets();
+    let total = || {
+        let out = DetectorOutput::from_v2(model.forward(&x).unwrap()).head;
+        let cfg = LossConfig::default();
+        crate::loss::detection_loss(&out.box_raw, &out.cls_raw, &out.anchors, &targets, &cfg).unwrap().total
+    };
+    let bits = |g: &Tensor| g.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    for scaler in [None, Some(folo_nn::GradScaler::with_options(1024.0, 2.0, 0.5, 2000).unwrap())] {
+        let scale = scaler.as_ref().map_or(1.0, |s| s.scale() as f32);
+        let kept = total().mul_scalar(scale).unwrap().backward().unwrap();
+        let root = total();
+        let consumed = super::step::backward_with_scaler(root.clone(), scaler.as_ref()).unwrap();
+        for (name, p) in model.named_parameters() {
+            assert_eq!(kept.get(&p).map(bits), consumed.get(&p).map(bits), "scale {scale}: {name}");
+        }
+        assert!(!consumed.is_empty() && consumed.len() == kept.len());
+        assert!(matches!(root.backward(), Err(folo_core::Error::Autograd(_))), "the graph is still alive");
+    }
+}
+
+/// Frees a test context's buffer pool when the test ends.
+struct ReleaseGuard(folo_gpu::GpuContext);
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.release_memory();
+    }
+}
+
 struct StepBatch<'a> {
     x: &'a Tensor,
     targets: &'a [ImageTargets],
@@ -356,6 +395,68 @@ impl<'a> StepFixture<'a> {
     }
 }
 
+/// The feeder stages the targets of exactly the scales the losses read, those above the staging budget stay on the
+/// host, and either way the device gets the loader's bits.
+#[test]
+fn gpu_epoch_source_stages_the_vfm_targets_its_losses_read() {
+    let Ok(ctx) = folo_gpu::GpuContext::new() else { return };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return;
+    }
+    let dev = folo_core::Device::Gpu(26);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+    let _release_guard = ReleaseGuard(ctx.clone());
+    assert_eq!(vfm_scales(None), [false; 3]);
+    let dir = TestDir::new("epoch-source-vfm");
+    let (data, bank) = write_yolo_and_vfm_fixture(dir.path(), 64);
+    let p3_rel =
+        DistillConfig { vfm_p3_gain: 0.25, vfm_rel_gain: 0.75, ..DistillConfig::new_vfm(&bank, 0.0) };
+    for (d, scales) in
+        [(DistillConfig::new_vfm_dual(&bank, 1.0, 0.5), [true, true, false]), (p3_rel, [true, false, true])]
+    {
+        let cfg = TrainConfig {
+            device: dev.to_string(),
+            ..base_v2_train_cfg("folo2-n", 2, 64, HeadMode::O2m, false, 17, d.clone())
+        };
+        let trainer = Trainer::new(cfg, data.clone(), TrainOptions::default()).unwrap();
+        let mut fed = trainer.start_epoch(0).unwrap();
+        for host in trainer.loader.epoch(0) {
+            let (mut batch, pixels, staged) = fed.next().unwrap().unwrap();
+            assert!(pixels.is_some());
+            assert_eq!(staged.each_ref().map(Option::is_some), scales);
+            let load = |b: &mut folo_data::Batch, s, dev| {
+                load_vfm_batch_targets(b, s, Some(&d), dev).map(|t| {
+                    [t.p5, t.p4, t.p3].map(|pair| {
+                        pair.map(|(t, m)| [t, m].map(|x| (x.dims().to_vec(), x.to_vec::<f32>().unwrap())))
+                    })
+                })
+            };
+            let got = load(&mut batch, staged, dev).unwrap();
+            assert_eq!(got.each_ref().map(Option::is_some), scales);
+            let host = host.unwrap();
+            assert_eq!(got, load(&mut host.clone(), StagedVfm::default(), folo_core::Device::Cpu).unwrap());
+            let err = load(&mut batch, StagedVfm::default(), dev).unwrap_err();
+            assert!(err.to_string().contains("missing vfm_target"), "{err}");
+
+            // 25 KiB hold the 24 KiB of pixels and the P5 target (a 512 B buffer), but not P4 (1.5 KiB) or P3 (6 KiB).
+            let mut tight = host.clone();
+            let part = stage_vfm(&ctx, &mut tight, scales, 25 << 10).unwrap();
+            assert_eq!(part.each_ref().map(Option::is_some), [true, false, false]);
+            assert_eq!(got, load(&mut tight, part, dev).unwrap());
+
+            let staged = stage_vfm(&ctx, &mut host.clone(), scales, u64::MAX).unwrap();
+            let err = load(&mut host.clone(), staged, folo_core::Device::Gpu(27)).unwrap_err();
+            assert!(err.to_string().contains("no GPU context for gpu:27"), "{err}");
+            let mut wrong = host;
+            let staged = stage_vfm(&ctx, &mut wrong, scales, u64::MAX).unwrap();
+            wrong.vfm_shape = wrong.vfm_shape.map(|[b, c, h, w]| [b, c + 1, h, w]);
+            let err = load(&mut wrong, staged, dev).unwrap_err();
+            assert!(err.to_string().contains("staged VFM buffer holds"), "{err}");
+        }
+        assert!(fed.next().is_none());
+    }
+}
+
 #[test]
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
     // Wait counts cover a whole context. Keep unrelated tests' downloads out of this measurement
@@ -364,12 +465,6 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;
-    }
-    struct ReleaseGuard(folo_gpu::GpuContext);
-    impl Drop for ReleaseGuard {
-        fn drop(&mut self) {
-            let _ = self.0.release_memory();
-        }
     }
     let dev = folo_core::Device::Gpu(21);
     folo_gpu::register(ctx.clone(), dev).unwrap();
@@ -434,11 +529,25 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         let run_step = |pipelined: bool, poison: Option<&str>| {
             let mut fixture = StepFixture::new(&trainer, &ctx, trainer.cfg.o2o_keeps_tal);
             fixture.distill = Some(if pipelined { &scheduled } else { &explicit });
-            let (out, w0) = fixture.run(&batch, pipelined, poison, || {
+            let (out, (w0, held)) = fixture.run(&batch, pipelined, poison, || {
                 ctx.sync().unwrap();
-                wait_count(&ctx)
+                ctx.reset_peak_memory();
+                (wait_count(&ctx), ctx.peak_memory().live_bytes)
             });
             let waits = wait_count(&ctx) - w0;
+            // `held` is the whole forward graph. A step that kept it until backward ends would peak above
+            // it by at least every parameter gradient, so staying below proves activations are handed back.
+            let peak = ctx.peak_memory().peak_live_bytes;
+            let grads = out.grads.as_ref().expect("finite step");
+            let grad_bytes: u64 = all_trainable_params(&trainer)
+                .iter()
+                .filter_map(|(_, p)| grads.get(p))
+                .map(|g| folo_gpu::pool::size_class(4 * g.numel() as u64))
+                .sum();
+            assert!(
+                peak < held + grad_bytes,
+                "pipelined={pipelined}: peak {peak} B with {held} B of graph and {grad_bytes} B of gradients"
+            );
             fixture.snapshot.restore().unwrap();
             (out, waits)
         };
@@ -535,12 +644,6 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
     let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;
-    }
-    struct ReleaseGuard(folo_gpu::GpuContext);
-    impl Drop for ReleaseGuard {
-        fn drop(&mut self) {
-            let _ = self.0.release_memory();
-        }
     }
     let dev = folo_core::Device::Gpu(22);
     folo_gpu::register(ctx.clone(), dev).unwrap();
