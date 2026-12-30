@@ -1,6 +1,6 @@
 //! Single-pass inference with a fixed upper bound on the number of input pixels.
 
-use super::{Image, Letterbox, Prediction, Predictor, Result, one_canvas_iter};
+use super::{Image, ImageView, Letterbox, Prediction, Predictor, Result, one_canvas_iter};
 
 /// Pick the pre-trim target. All candidates have sides divisible by 32. At a fixed
 /// long side the largest admissible short side dominates smaller choices. Stop at
@@ -36,7 +36,7 @@ impl Predictor {
     pub fn predict_fit_area(&self, img: &Image, refine_edges: bool) -> Result<Prediction> {
         let target = area_canvas(img.width, img.height, self.cfg.imgsz);
         let mut out = if self.cfg.tta_hflip {
-            self.run_chunks_hflip(&[img], true, target, refine_edges)?
+            self.run_chunks_hflip(&[img.into()], true, target, refine_edges)?
         } else {
             self.run_chunks(&[img], true, target, None, false, refine_edges)?
         };
@@ -50,8 +50,8 @@ impl Predictor {
         let canvas = |img: &Image| area_canvas(img.width, img.height, self.cfg.imgsz);
         let target = canvas(first);
         let target = if rest.iter().all(|img| canvas(img) == target) { target } else { [self.cfg.imgsz; 2] };
-        let rect = one_canvas_iter(imgs.iter(), target);
-        let refs: Vec<_> = imgs.iter().collect();
+        let refs: Vec<_> = imgs.iter().map(ImageView::from).collect();
+        let rect = one_canvas_iter(refs.iter().map(ImageView::size), target);
         if self.cfg.tta_hflip {
             self.run_chunks_hflip(&refs, rect, target, refine_edges)
         } else {

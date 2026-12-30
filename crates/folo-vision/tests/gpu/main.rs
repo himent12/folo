@@ -1,6 +1,7 @@
 //! GPU integration tests: forward/backward/f16/tensor-cores/in-place parity, recorded `ForwardPlans`,
 //! candidate-first GPU head (v1 & v2), GPU assigner & detection loss, GPU training & AMP, and GPU distillation.
 
+mod borrowed;
 #[path = "../common/mod.rs"]
 mod common;
 mod distill;

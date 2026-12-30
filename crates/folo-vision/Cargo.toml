@@ -142,3 +142,7 @@ harness = false
 [[bench]]
 name = "readout"
 harness = false
+
+[[bench]]
+name = "ingest"
+harness = false

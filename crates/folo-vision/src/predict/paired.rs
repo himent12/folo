@@ -129,7 +129,7 @@ impl Predictor {
 
     pub(super) fn run_chunks_hflip(
         &self,
-        imgs: &[&Image],
+        imgs: &[ImageView<'_>],
         rect: bool,
         target: [u32; 2],
         edges: bool,
@@ -138,12 +138,17 @@ impl Predictor {
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
-        imgs.iter().try_for_each(|im| check_image(im))?;
+        imgs.iter().try_for_each(ImageView::check)?;
         let (final_nms, _, ov) = self.view_nms_override()?;
         let (inv_n, mut timing) = (1. / imgs.len() as f64, [0.0f64; 3]);
         let (mut orig, flipped) = if !edges && !self.device().is_cpu() {
-            let (mut batch, up_ms) = ScaledViews::new(self, imgs, 2)?;
-            timing[0] += up_ms * inv_n;
+            // Both views sample one upload, which `ScaledViews` makes from images.
+            let start = Instant::now();
+            let images: Vec<_> = imgs.iter().map(ImageView::image).collect();
+            let refs: Vec<&Image> = images.iter().map(AsRef::as_ref).collect();
+            let copy_ms = ms(start);
+            let (mut batch, up_ms) = ScaledViews::new(self, &refs, 2)?;
+            timing[0] += (copy_ms + up_ms) * inv_n;
             Self::timed_pair(&mut timing, inv_n, |m| batch.run_canvas(rect, target, &ov, m))?
         } else {
             Self::timed_pair(&mut timing, inv_n, |m| {

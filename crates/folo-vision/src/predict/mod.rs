@@ -5,6 +5,7 @@ mod auto_size;
 mod config;
 mod letterbox;
 mod paired;
+mod view;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,7 +24,8 @@ pub use config::{Precision, PredictConfig, Prediction, Timing, f16_unavailable};
 pub(crate) use config::{validate_nms_rules, validate_ranking};
 pub(crate) use letterbox::upload_images_on_device;
 pub use letterbox::{letterbox_on_device, letterbox_on_device_as, letterbox_on_host};
-use letterbox::{letterbox_on_device_as_refs, letterbox_on_host_refs, letterbox_on_host_rgb0};
+use letterbox::{letterbox_on_device_views, letterbox_on_host_rgb0, letterbox_on_host_views};
+pub use view::ImageView;
 
 use crate::boxes::Xyxy;
 use crate::edges::EdgeRefineOptions;
@@ -98,24 +100,20 @@ fn rect_opts(rect: bool) -> LetterboxOptions {
     LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() }
 }
 
-fn compute_letterboxes(imgs: &[&Image], rect: bool, size: [u32; 2]) -> Result<Vec<Letterbox>> {
+fn compute_letterboxes(imgs: &[ImageView<'_>], rect: bool, size: [u32; 2]) -> Result<Vec<Letterbox>> {
     if imgs.is_empty() {
         return Err(Error::Config("cannot predict an empty batch".into()));
     }
-    for img in imgs {
-        if img.width == 0 || img.height == 0 {
-            return Err(Error::Config("cannot predict an empty image".into()));
-        }
-    }
-    let opts = rect_opts(rect && one_canvas_iter(imgs.iter().copied(), size));
-    Ok(imgs.iter().map(|i| Letterbox::compute(i.width, i.height, size[0], size[1], &opts)).collect())
+    imgs.iter().try_for_each(ImageView::check)?;
+    let opts = rect_opts(rect && one_canvas_iter(imgs.iter().map(ImageView::size), size));
+    Ok(imgs.iter().map(|i| Letterbox::compute(i.width(), i.height(), size[0], size[1], &opts)).collect())
 }
 
 /// Both corrections operate in the exact canvas coordinates returned by NMS.
 #[derive(Clone, Copy)]
 struct ViewOutput<'a> {
     mirror: bool,
-    edges: Option<(&'a [&'a Image], EdgeRefineOptions<'a>)>,
+    edges: Option<(&'a [ImageView<'a>], EdgeRefineOptions<'a>)>,
 }
 
 enum EdgeInput<'a> {
@@ -157,20 +155,45 @@ impl ViewOutput<'_> {
             let mirrored = self.mirror.then(|| mirrored_letterboxes(letterboxes));
             let boxes = mirrored.as_deref().unwrap_or(letterboxes);
             if !input.refine(boxes, dets, opts) {
-                let flipped;
-                let refs;
-                let sources = if self.mirror {
-                    flipped = imgs.iter().map(|i| i.oriented(2)).collect::<Vec<_>>();
-                    refs = flipped.iter().collect::<Vec<_>>();
-                    refs.as_slice()
-                } else {
-                    imgs
-                };
-                crate::edges::refine_batch(sources, boxes, dets, opts.max_area_frac, opts.table);
+                refine_on_sources(imgs, self.mirror, boxes, dets, opts);
             }
         }
         if self.mirror {
             reflect_detections_h(dets, letterboxes);
+        }
+    }
+}
+
+/// Edge refinement for an input that stays on the device.
+fn refine_on_sources(
+    imgs: &[ImageView<'_>],
+    mirror: bool,
+    boxes: &[Letterbox],
+    dets: &mut [Vec<Detection>],
+    opts: EdgeRefineOptions<'_>,
+) {
+    if dets.iter().all(Vec::is_empty) {
+        return;
+    }
+    let refine = |sources: &[&Image], boxes: &[Letterbox], dets: &mut [Vec<Detection>]| {
+        crate::edges::refine_batch(sources, boxes, dets, opts.max_area_frac, opts.table);
+    };
+    if mirror {
+        let flipped: Vec<_> = imgs.iter().map(|i| i.image().oriented(2)).collect();
+        refine(&flipped.iter().collect::<Vec<_>>(), boxes, dets);
+    } else if let Some(images) = imgs.iter().map(ImageView::as_image).collect::<Option<Vec<_>>>() {
+        refine(&images, boxes, dets);
+    } else {
+        for ((img, lb), dets) in imgs.iter().zip(boxes).zip(dets).filter(|(_, dets)| !dets.is_empty()) {
+            let (lb, dets) = (std::slice::from_ref(lb), std::slice::from_mut(dets));
+            if let Some(image) = img.as_image() {
+                refine(&[image], lb, dets);
+                continue;
+            }
+            // Borrowed pixels: the canvas is smaller than a copy of the frame, with the same pixels in the window.
+            let (words, h, w) = letterbox_on_host_rgb0(&[*img], lb).expect("the box of this image");
+            EdgeInput::Rgb0(&words[..h * w], h, w).refine(lb, dets, opts);
+            folo_core::cpu::q8::recycle(words);
         }
     }
 }
@@ -190,12 +213,12 @@ fn unmap_detections(dets: Vec<Vec<Detection>>, letterboxes: &[Letterbox]) -> Vec
 }
 
 fn host_fallback_tensor(
-    imgs: &[&Image],
+    imgs: &[ImageView<'_>],
     letterboxes: &[Letterbox],
     device: Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    let x = letterbox_on_host_refs(imgs, letterboxes)?;
+    let x = letterbox_on_host_views(imgs, letterboxes)?;
     let x = if device.is_cpu() { x } else { x.to_device(device)? };
     Ok(x.to_dtype(dtype)?)
 }
@@ -554,10 +577,6 @@ impl Predictor {
         self.predict_images(imgs, refine_edges)
     }
 
-    pub(crate) fn run_with_imgsz(&self, imgs: &[&Image], rect: bool, imgsz: u32) -> Result<Vec<Prediction>> {
-        self.run_with_imgsz_override(imgs, rect, imgsz, None)
-    }
-
     pub(crate) fn run_with_imgsz_override(
         &self,
         imgs: &[&Image],
@@ -588,7 +607,7 @@ impl Predictor {
             self.predict_refined_edges(img)
         } else {
             Ok(self
-                .run_with_imgsz(&[img], self.cfg.rect, self.cfg.imgsz)?
+                .run_with_imgsz_override(&[img], self.cfg.rect, self.cfg.imgsz, None)?
                 .pop()
                 .expect("one image in, one out"))
         }
@@ -600,22 +619,26 @@ impl Predictor {
     }
 
     pub(super) fn predict_images(&self, imgs: &[Image], edges: bool) -> Result<Vec<Prediction>> {
+        self.predict_image_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), edges)
+    }
+
+    fn predict_image_views(&self, views: &[ImageView<'_>], edges: bool) -> Result<Vec<Prediction>> {
         self.check_edge_table(edges)?;
-        if imgs.is_empty() {
+        if views.is_empty() {
             return Ok(Vec::new());
         }
-        let refs: Vec<&Image> = imgs.iter().collect();
-        let rect = self.cfg.rect && one_canvas(imgs, self.cfg.imgsz);
+        let target = [self.cfg.imgsz; 2];
+        let rect = self.cfg.rect && one_canvas_iter(views.iter().map(ImageView::size), target);
         if self.cfg.tta_hflip {
-            self.run_chunks_hflip(&refs, rect, [self.cfg.imgsz; 2], edges)
+            self.run_chunks_hflip(views, rect, target, edges)
         } else {
-            self.run_chunks(&refs, rect, [self.cfg.imgsz; 2], None, false, edges)
+            self.run_chunks(views, rect, target, None, false, edges)
         }
     }
 
-    pub(crate) fn run_chunks(
+    pub(crate) fn run_chunks<'a, I: Copy + Into<ImageView<'a>>>(
         &self,
-        imgs: &[&Image],
+        imgs: &[I],
         rect: bool,
         target: [u32; 2],
         nms_override: Option<&NmsOverride>,
@@ -623,6 +646,7 @@ impl Predictor {
         edges: bool,
     ) -> Result<Vec<Prediction>> {
         self.check_edge_table(edges)?;
+        let imgs: &[ImageView<'_>] = &imgs.iter().map(|&i| i.into()).collect::<Vec<_>>();
         // Edge refinement can be requested per call, independently of the predictor defaults.
         let mut options = self.cfg.edge_options();
         let embedded;
@@ -631,7 +655,7 @@ impl Predictor {
             options.table = embedded.as_deref();
         }
         const CPU_BATCH_CHUNK: usize = 2;
-        let run = |chunk: &[&Image]| {
+        let run = |chunk: &[ImageView<'_>]| {
             let output = ViewOutput { mirror: mirrored, edges: edges.then_some((chunk, options)) };
             if self.model.has_int8_u8_stem() {
                 return self.run_here_rgb0_u8(chunk, rect, target, nms_override, output);
@@ -671,10 +695,11 @@ impl Predictor {
             imgs.len()
         );
         let t0 = Instant::now();
+        let imgs: &[ImageView<'_>] = &imgs.iter().map(|&i| i.into()).collect::<Vec<_>>();
         let letterboxes = compute_letterboxes(imgs, rect, target)?;
         let (device, dtype) = (self.model.device(), self.model.dtype());
         let input = letterbox::sample_uploaded(dev_imgs, imgs, &letterboxes, device, dtype, mirrored)?;
-        let sizes = imgs.iter().map(|i| [i.width, i.height]).collect();
+        let sizes = imgs.iter().map(ImageView::size).collect();
         let output = ViewOutput { mirror: mirrored, edges: None };
         if let Some(input) = input {
             self.run_oriented(PreparedBatch { input, letterboxes, sizes }, t0, nms_override, output)
@@ -750,7 +775,7 @@ impl Predictor {
 
     fn run_here_rgb0_u8(
         &self,
-        imgs: &[&Image],
+        imgs: &[ImageView<'_>],
         rect: bool,
         target: [u32; 2],
         nms_override: Option<&NmsOverride>,
@@ -807,7 +832,12 @@ impl Predictor {
         Ok(imgs
             .iter()
             .zip(mapped)
-            .map(|(img, detections)| Prediction { width: img.width, height: img.height, detections, timing })
+            .map(|(img, detections)| Prediction {
+                width: img.width(),
+                height: img.height(),
+                detections,
+                timing,
+            })
             .collect())
     }
 
@@ -820,23 +850,27 @@ impl Predictor {
 
     /// Letterbox `imgs` into a [`PreparedBatch`] on the model's device and dtype.
     pub fn prepare(&self, imgs: &[Image], rect: bool) -> Result<PreparedBatch> {
-        let refs: Vec<&Image> = imgs.iter().collect();
-        self.prepare_for_canvas(&refs, rect, [self.cfg.imgsz; 2])
+        self.prepare_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), rect)
     }
 
-    fn prepare_for_canvas(&self, imgs: &[&Image], rect: bool, target: [u32; 2]) -> Result<PreparedBatch> {
+    fn prepare_for_canvas(
+        &self,
+        imgs: &[ImageView<'_>],
+        rect: bool,
+        target: [u32; 2],
+    ) -> Result<PreparedBatch> {
         let letterboxes = compute_letterboxes(imgs, rect, target)?;
         let (device, dtype) = (self.model.device(), self.model.dtype());
         let on_device = if device.is_cpu() {
             None
         } else {
-            letterbox_on_device_as_refs(imgs, &letterboxes, device, dtype)?
+            letterbox_on_device_views(imgs, &letterboxes, device, dtype)?
         };
         let input = match on_device {
             Some(x) => x,
             None => host_fallback_tensor(imgs, &letterboxes, device, dtype)?,
         };
-        Ok(PreparedBatch { input, letterboxes, sizes: imgs.iter().map(|i| [i.width, i.height]).collect() })
+        Ok(PreparedBatch { input, letterboxes, sizes: imgs.iter().map(ImageView::size).collect() })
     }
 
     /// Forward pass of a [`PreparedBatch`] under `no_grad`.
@@ -906,17 +940,15 @@ pub(crate) fn rect_canvas(w: u32, h: u32, s: u32, rect: bool) -> [u32; 2] {
     if rect { Letterbox::compute(w, h, s, s, &rect_opts(true)).out } else { [s, s] }
 }
 
-fn one_canvas_iter<'a>(mut imgs: impl Iterator<Item = &'a Image>, [w, h]: [u32; 2]) -> bool {
+fn one_canvas_iter(mut sizes: impl Iterator<Item = [u32; 2]>, [w, h]: [u32; 2]) -> bool {
     let opts = rect_opts(true);
-    let canvas = |i: &Image| {
-        (i.width > 0 && i.height > 0).then(|| Letterbox::compute(i.width, i.height, w, h, &opts).out)
-    };
-    let Some(first) = imgs.next().and_then(canvas) else { return false };
-    imgs.all(|i| canvas(i) == Some(first))
+    let canvas = |[iw, ih]: [u32; 2]| (iw > 0 && ih > 0).then(|| Letterbox::compute(iw, ih, w, h, &opts).out);
+    let Some(first) = sizes.next().and_then(canvas) else { return false };
+    sizes.all(|size| canvas(size) == Some(first))
 }
 
 pub(crate) fn one_canvas(imgs: &[Image], s: u32) -> bool {
-    one_canvas_iter(imgs.iter(), [s; 2])
+    one_canvas_iter(imgs.iter().map(|i| [i.width, i.height]), [s; 2])
 }
 
 #[inline]
