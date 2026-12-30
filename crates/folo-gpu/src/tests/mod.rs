@@ -15,6 +15,7 @@ mod f16;
 mod gemm;
 mod layout;
 mod muon;
+mod optim_repeat;
 mod pipeline_cache;
 mod plan;
 mod pool;

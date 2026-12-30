@@ -616,4 +616,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn adamw_kernels_fix_the_direction_before_scaling_it() {
+        for vec4 in [false, true] {
+            let spec = Spec::new().u32("MODE", 2).u32("NS", 2).u32("J", 3).bool("VEC4", vec4);
+            let word = if vec4 { "vec4<u32>" } else { "u32" };
+            for (def, per_bc2, directions) in [
+                (&step::OPTIM, None, 1),
+                (step::many_def(2, 3), None, 3),
+                (step::many_hetero_def(2, 3), Some(false), 1),
+                (step::many_hetero_def(2, 3), Some(true), 1),
+            ] {
+                let spec = per_bc2.map_or(spec.clone(), |on| spec.clone().bool("PER_BC2", on));
+                let wgsl = crate::pipeline::render(def, &spec);
+                let fixed: usize = ["m", "s0"]
+                    .iter()
+                    .map(|m| wgsl.matches(&format!("bitcast<{word}>({m} / (sqrt(")).count())
+                    .sum();
+                assert_eq!(
+                    [fixed, wgsl.matches(" / (sqrt(").count()],
+                    [directions; 2],
+                    "{} {spec:?}",
+                    def.name
+                );
+            }
+        }
+    }
 }

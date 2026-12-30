@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use super::{
     MANY, MAX_PACK, ManyHeteroItem, ManyItem, OptimUpdate, check_no_rw_alias, check_optim_bufs,
     dispatch_packed_partitioned, dispatch_partitioned, emit_bsearch_j, emit_many_hdr, emit_optim_pgs,
-    many_params_wg, many_switch, max_total_wgs, storage_slots, vty,
+    many_params_wg, many_switch, max_total_wgs, storage_slots, vty, xor_bitcast,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -20,7 +20,7 @@ pub const EMA_MAX_PAIRS: usize = MAX_PACK;
 /// Maximum tensors per dispatch in heterogeneous LLRD `AdamW` with shared `bc2_sqrt` (`8 + 4*14 = 64` words).
 pub const HETERO_ADAMW_MAX_J: usize = 14;
 
-/// Maximum tensors per dispatch in heterogeneous `AdamW` with per-tensor `bc2_sqrt` (`6 + 5*11 = 61` words).
+/// Maximum tensors per dispatch in heterogeneous `AdamW` with per-tensor `bc2_sqrt` (`8 + 5*11 = 63` words).
 pub const HETERO_ADAMW_PER_BC2_MAX_J: usize = 11;
 
 /// Maximum tensors per dispatch in heterogeneous LLRD `SGD` / `SgdDecoupled` (`4 + 4*15 = 64` words).
@@ -77,14 +77,25 @@ pub(super) fn ema_def(j: usize) -> &'static KernelDef {
     })
 }
 
-fn optim_update_body(mode: u32, s0: &str, s1: &str) -> String {
+/// The `AdamW` direction `m / (sqrt(v) / bc2 + eps)`, fixed as one value before the step size scales it.
+///
+/// WGSL lets a driver compute `-step * (m / d)` as `(-step * m) / d`, which rounds differently. NVIDIA's Vulkan
+/// driver uses both for one pipeline and can switch between submissions while any process creates or drops a GPU
+/// device, so equal training steps gave different last bits. Word `zero` is a parameter that is always 0, which the
+/// compiler cannot know, so it cannot move a multiplication across the XOR.
+fn adamw_direction(vec4: bool, zero: u32, m: &str, v: &str, bc2: &str, eps: &str) -> String {
+    xor_bitcast(vec4, zero, &format!("{m} / (sqrt({v}) / {bc2} + V({eps}))"))
+}
+
+fn optim_update_body(mode: u32, s0: &str, s1: &str, vec4: bool) -> String {
     match mode {
         0 => "var d = g; if (FLAG) { d = g + pf(3u) * p; } p = p + (-pf(1u)) * d;".into(),
         1 => format!(
             "var d = g; if (FLAG) {{ d = g + pf(3u) * p; }} let mu = pf(2u); let b = mu * {s0}[i] + d; {s0}[i] = b; if (NESTEROV) {{ d = d + mu * b; }} else {{ d = b; }} p = p + (-pf(1u)) * d;"
         ),
         2 => format!(
-            "if (FLAG) {{ p = p * pf(1u); }} let m = pf(2u) * {s0}[i] + pf(3u) * g; let v = pf(4u) * {s1}[i] + pf(5u) * (g * g); {s0}[i] = m; {s1}[i] = v; p = p + (-pf(6u)) * (m / (sqrt(v) / pf(7u) + V(pf(8u))));"
+            "if (FLAG) {{ p = p * pf(1u); }} let m = pf(2u) * {s0}[i] + pf(3u) * g; let v = pf(4u) * {s1}[i] + pf(5u) * (g * g); {s0}[i] = m; {s1}[i] = v; p = p + (-pf(6u)) * {};",
+            adamw_direction(vec4, 9, "m", "v", "pf(7u)", "pf(8u)")
         ),
         4..=7 => {
             let (mom, dir) = (mode % 2 == 1, if mode % 2 == 1 { "u" } else { "g" });
@@ -118,7 +129,7 @@ fn gen_optim_single(spec: &Spec) -> String {
          \x20 let i = linear_id(wid, nwg, lid, 256u); if (i >= pu(0u)) {{ return; }}\n\
          \x20 let g = G[i]; var p = PARAM[i]; {} PARAM[i] = p;\n}}\n",
         vty(spec.get_bool("VEC4")),
-        optim_update_body(spec.get_u32("MODE", 0), "S0", "S1"),
+        optim_update_body(spec.get_u32("MODE", 0), "S0", "S1", spec.get_bool("VEC4")),
     )
 }
 
@@ -129,7 +140,7 @@ fn gen_optim_many(spec: &Spec) -> String {
     many_switch(&mut s, j, 256, "", false, "", |t| {
         format!(
             "let g = G{t}[i]; var p = P{t}[i]; {} P{t}[i] = p;",
-            optim_update_body(mode, &format!("S0_{t}"), &format!("S1_{t}"))
+            optim_update_body(mode, &format!("S0_{t}"), &format!("S1_{t}"), spec.get_bool("VEC4"))
         )
     });
     s.push_str("}\n");
@@ -145,8 +156,8 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
     );
     let (base_off, stride) = match (mode, per_bc2) {
         (2, false) => (8usize, 4usize),
-        (2, true) => (6usize, 5usize),
-        _ => (4usize, 4usize),
+        (2, true) => (8, 5),
+        _ => (4, 4),
     };
     let mut s = format!("alias V = {};\n", vty(spec.get_bool("VEC4")));
     emit_optim_pgs(&mut s, j, ns, "read_write", "read_write", "V");
@@ -207,7 +218,8 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
                 "  if (dec != 1.0) {{ p = p * dec; }}\n\
                  \x20 s0 = pf(1u) * s0 + pf(2u) * g;\n\
                  \x20 s1 = pf(3u) * s1 + pf(4u) * (g * g);\n\
-                 \x20 p = p + (-step_sz) * (s0 / (sqrt(s1) / {bc2} + V(pf(5u))));"
+                 \x20 p = p + (-step_sz) * {};",
+                adamw_direction(spec.get_bool("VEC4"), 7, "s0", "s1", bc2, "pf(5u)"),
             );
         }
         0 => {
@@ -651,10 +663,8 @@ fn dispatch_hetero_adamw(
             let chunk = &group[start..end];
             let total_wgs =
                 u32::try_from(acc_wgs).map_err(|_| GpuError::Limit("too many elements".into()))?;
-            let mut p = Params::new().u(total_wgs).u(b1).u(ob1).u(b2).u(ob2).u(eps);
-            if !per_bc2 {
-                p = p.f(first_bc2).u(0);
-            }
+            let shared_bc2 = if per_bc2 { 0.0 } else { first_bc2 };
+            let mut p = Params::new().u(total_wgs).u(b1).u(ob1).u(b2).u(ob2).u(eps).f(shared_bc2).u(0);
             let mut wg_off = 0u64;
             bufs.clear();
             for it in chunk {
