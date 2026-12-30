@@ -610,6 +610,8 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
     }
     let ([sh, sw], [ph, _], [dh, _]) = (g.p.stride, g.p.padding, g.p.dilation);
     let (kx_cols, avx2) = (precompute_kx_cols(g), has_avx2());
+    #[cfg(target_arch = "x86_64")]
+    let k3_avx2 = crate::cpu::has_avx2_fma() && (g.kh, g.kw) == (3, 3) && sw == 1 && g.p.dilation[1] == 1;
     let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
     let per_task =
         DW_TASK_OUTPUTS.div_ceil(g.n * ohw).min(g.o.div_ceil(4 * rayon::current_num_threads())).max(1);
@@ -620,6 +622,13 @@ pub(in super::super) fn depthwise_backward_weight(x: &[f32], gy: &[f32], gw: &mu
             let ic = oc / mult;
             for img in 0..g.n {
                 let (xp, gp) = (&x[(img * g.c + ic) * hw..][..hw], &gy[(img * g.o + oc) * ohw..][..ohw]);
+                #[cfg(target_arch = "x86_64")]
+                if k3_avx2 {
+                    // SAFETY: AVX2+FMA detected above.
+                    let sums = unsafe { avx2::wgrad_k3_avx2(xp, gp, g) };
+                    gk.iter_mut().zip(sums).for_each(|(v, s)| *v += s);
+                    continue;
+                }
                 for ky in 0..g.kh {
                     for (kx, (d, cols)) in kx_cols.iter().enumerate().filter(|(_, (_, c))| !c.is_empty()) {
                         let base = (cols.start as isize * sw as isize + *d) as usize;

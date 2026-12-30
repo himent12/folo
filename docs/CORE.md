@@ -560,19 +560,39 @@ in the short blocks, so the gain is sensitive to scheduling and workload.
   reusing standard conv backward for `x`, `w`, and `bias`.
 
 ### conv2d gradients
-- The input gradient (`cpu/conv/backward_input.rs`): pointwise convs multiply by `Wᵀ` directly (`Wᵀ · gy`). Other
-  non-depthwise convs with stride 1 and `p <= d (k - 1)` on both axes run the forward kernel on the output gradient
-  with the flipped, channel-swapped kernel (no col2im); the rest use an unfolded gradient and `col2im` with hoisted
-  valid-column bounds and 16-wide AVX2 row accumulation (`add_row_avx2`, bit-exact with scalar `+`). Depthwise convs
-  have their own backward kernels (`cpu/conv/depthwise/`) with non-FMA bit-exact AVX2 row updates
-  (`mul_add_row_avx2`) and 8-lane dot products (`dot_avx2`, plus 8-lane Wasm SIMD128 `dot_wasm`).
-- The weight gradient of a non-pointwise stride-1 conv, or of a pointwise one with `C/groups >= 64`, is
-  `dWᵀ = X_unfolded · gyᵀ` with the input's shifted rows as A, read in place by a 6x16 micro-kernel through six row
-  pointers (`gemm_arows`), and the output gradient transposed once per image into packed B panels (zeros in the
-  dropped columns); K is cut into parts and the rows into tiles by shape alone, partials added in order. Other convs
-  pack the unfolded input as they go (`cpu/conv/backward_weight.rs`).
-- In a batch, the weight gradient makes its images' operands in waves of `lanes` images (above), each wave tiling its
-  rows over the K parts it touches.
+- **Input gradient** (`cpu/conv/backward_input.rs`). Pointwise convs multiply by `Wᵀ` directly (`Wᵀ · gy`). At stride 1
+  with `p <= d (k - 1)` on both axes, the forward kernel runs on the output gradient with the flipped,
+  channel-swapped kernel; depthwise convs with one output per input take the same route to their forward kernel.
+- **Stride 2** needs no col2im either. Input pixels whose row and column have the same residues modulo the stride see
+  the same kernel taps, so `gx` splits into up to four phases that are each a dense GEMM over rows of the zero-padded
+  output gradient, read in place. The phases run in bands of rows that stay in L2 and are interleaved into `gx` right
+  away. Strides mixing 1 and 2, and stride 1 with more padding than the kernel covers, take this path too. Larger
+  strides and weights that are not finite (padding would turn an infinity into NaN) use an unfolded gradient and
+  `col2im`.
+- **Weight gradient** (`cpu/conv/backward_weight.rs`). `dWᵀ = X_unfolded · gyᵀ` for every stride and for pointwise
+  convs of any width. A is the input's shifted rows, read in place through six row pointers (`gemm_arows`). B is the
+  output gradient: each task packs one panel of one `KC` block (16 KiB, two panels for the AVX-512 kernel), multiplies
+  every row of A by it while it is in L1, and moves on, so no packed copy of the gradient is ever written to memory.
+  K is cut into parts by shape alone and the partial sums are added in order. Rows and columns of C are cut to fit the
+  threads, which cannot change a bit. A batch prepares its shifted rows in waves of `lanes` images (above).
+- **Depthwise** (`cpu/conv/depthwise/`). For 3×3 kernels with horizontal stride and dilation 1, the AVX2+FMA weight
+  gradient sums all nine taps in registers in one pass over the plane and skips the taps outside the input. The other
+  shapes use non-FMA AVX2 row updates (`mul_add_row_avx2`) and 8-lane dot products (`dot_avx2`, plus 8-lane Wasm
+  SIMD128 `dot_wasm`).
+
+`cargo bench -p folo-core --bench conv_train` times every conv of one folo-n training step (320 px, batch 8), weighted
+by its call count. Against the col2im, pack-everything and row-at-a-time kernels these replaced, on an i7-1360P (AVX2,
+no AVX-512; both versions in one process, alternated call by call):
+
+| Convs | 1 thread | 12 threads |
+|---|---|---|
+| 3×3 stride 2, input gradient | 1.17–1.25x | 1.15–1.22x |
+| 3×3 stride 2, weight gradient | 1.22–1.40x | 1.31–1.34x |
+| 3×3 stride 1, weight gradient (same bits) | 1.13–1.19x | 1.06–1.10x |
+| 1×1, weight gradient | 1.35–1.58x | 1.39–1.50x |
+| depthwise 3×3, input gradient | 2.18–2.31x | 1.81–2.17x |
+| depthwise 3×3, weight gradient | 3.06–3.31x | 2.39–2.48x |
+| all convs of the step, forward included | 1.14–1.16x | 1.12–1.15x |
 
 ### Reusing the Small detector's coarse maps on CPU
 
@@ -815,7 +835,9 @@ for timings and numerical drift on trained models.
 - **Max pooling** (`cpu/pool/mod.rs`) is separable (row pass, then column pass; same first-maximum argmax as a direct
   scan). When nothing is recorded (`no_grad`, or an input that does not require grad) it makes no index tensor
   (`Backend::max_pool2d_values`, on the CPU a select over `-inf`-padded rows, the same bits; a window far wider than
-  the plane takes the clipped indexed scan instead).
+  the plane takes the clipped indexed scan instead). A row that is not a whole number of vectors ends with one that
+  overlaps the last, not with a scalar tail, whose unpredictable branches made SPPF's 5×5 pools on 20-pixel rows up to
+  twice as slow.
 - **Average pooling** (`cpu/pool/mod.rs`) uses separable AVX2 row/column accumulation for contiguous `NCHW` planes.
 - **Nearest upsampling** (`cpu/pool/upsample.rs`) includes specialized AVX2 `2×2` forward and backward fast paths
   (forward writes both output rows per input row in one pass via `unpacklo/hi` + `permute2f128`, 8 → 16 floats per

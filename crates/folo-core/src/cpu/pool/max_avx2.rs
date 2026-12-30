@@ -88,31 +88,33 @@ macro_rules! define_pool_simd {
         pub(super) unsafe fn $max_strided<const UNIT_STRIDE: bool>(
             src: &[f32], k: usize, stride: usize, dst: &mut [f32],
         ) -> usize {
-            let (ow, stride, mut ox) = (dst.len(), if UNIT_STRIDE { 1 } else { stride }, 0);
-            // SAFETY: caller asserted `src.len() >= (k - 1) * stride + ow` and `ox + $lanes <= ow`.
+            let (ow, stride) = (dst.len(), if UNIT_STRIDE { 1 } else { stride });
+            // SAFETY: caller asserted `src.len() >= (k - 1) * stride + ow` and `ow >= $lanes`, so `ox + $lanes <= ow`.
             unsafe {
-                while ox + $lanes <= ow {
+                for ox in (0..ow).step_by($lanes) {
+                    // The last vector overlaps the one before it instead of leaving a branchy scalar tail.
+                    let ox = ox.min(ow - $lanes);
                     let base = src.as_ptr().add(ox);
                     let mut m = $v!(ld base);
                     for t in 1..k {
                         m = $v!(max_step m, $v!(ld base.add(if UNIT_STRIDE { t } else { t * stride })));
                     }
                     $v!(st dst.as_mut_ptr().add(ox), m);
-                    ox += $lanes;
                 }
             }
-            ox
+            ow
         }
 
         $(#[$meta])*
         pub(super) unsafe fn $max_strided_idx<const UNIT_STRIDE: bool>(
             vals: &[f32], idxs: &[i32], k: usize, stride: usize, row_base: i32, dst: &mut crate::cpu::pool::max_avx2::IdxDst<'_>,
         ) -> usize {
-            let (ow, stride, mut ox) = (dst.v.len(), if UNIT_STRIDE { 1 } else { stride }, 0);
+            let (ow, stride) = (dst.v.len(), if UNIT_STRIDE { 1 } else { stride });
             let (neg1, zero, vbase) = ($v!(isplat -1), $v!(izero), $v!(isplat row_base));
-            // SAFETY: caller asserted all slice bounds and `ox + $lanes <= ow`.
+            // SAFETY: caller asserted all slice bounds and `ow >= $lanes`, so `ox + $lanes <= ow`.
             unsafe {
-                while ox + $lanes <= ow {
+                for ox in (0..ow).step_by($lanes) {
+                    let ox = ox.min(ow - $lanes);
                     let (vp, ip) = (vals.as_ptr().add(ox), idxs.as_ptr().add(ox));
                     let (mut m, mut mi) = ($v!(ld vp), $v!(ld_i ip));
                     for t in 1..k {
@@ -125,10 +127,9 @@ macro_rules! define_pool_simd {
                     } else {
                         $v!(st_i64_clamped dst.i64.as_mut_ptr().add(ox), mi, zero);
                     }
-                    ox += $lanes;
                 }
             }
-            ox
+            ow
         }
 
         $(#[$meta])*

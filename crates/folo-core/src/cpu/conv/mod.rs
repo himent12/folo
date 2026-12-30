@@ -4,6 +4,8 @@
 mod backward_input;
 mod backward_weight;
 mod depthwise;
+#[cfg(test)]
+mod gradient_tests;
 mod im2col;
 #[cfg(test)]
 mod kernel_tests;
