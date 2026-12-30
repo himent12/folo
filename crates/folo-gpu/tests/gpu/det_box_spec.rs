@@ -362,6 +362,8 @@ fn single_slot_desc(
         box_gain,
         dfl_gain,
         has_gt_weights: false,
+        box_dtype: DType::F32,
+        cls_dtype: DType::F32,
     }
 }
 

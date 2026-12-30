@@ -8,7 +8,7 @@ use crate::error::Result;
 use crate::loss::{
     DistillAssignment, DistillConfig, ImageTargets, LossConfig, LossItems, TrainingAssignment,
     decode_device_loss_values, detection_loss_for_distill_with_wiou_mean, detection_loss_with_wiou_mean,
-    encode_detection_loss_device, go_lsd_loss_for_assignment, o2m_weight, step_loss,
+    encode_detection_loss_device, go_lsd_loss_for_assignment, loss_head_inputs, o2m_weight, step_loss,
 };
 use crate::model::HeadOutput;
 use crate::train::Trainer;
@@ -352,17 +352,9 @@ impl Trainer {
             .out
             .o2o
             .as_ref()
-            .map(|(b, cl)| -> Result<_> {
-                Ok(encode_detection_loss_device(
-                    &b.to_dtype(DType::F32)?,
-                    &cl.to_dtype(DType::F32)?,
-                    &inp.out.anchors,
-                    inp.targets,
-                    inp.o2o_cfg,
-                )?
-                .0)
-            })
-            .transpose()?;
+            .map(|(b, c)| encode_detection_loss_device(b, c, &inp.out.anchors, inp.targets, inp.o2o_cfg))
+            .transpose()?
+            .map(|(loss, _)| loss);
         let aux_dev = super::super::aux_head::encode_aux_device_loss(
             inp.aux_head_out.take(),
             &inp.out.anchors,
@@ -649,9 +641,10 @@ impl Trainer {
             .o2o
             .as_ref()
             .map(|(b, c)| {
+                let (b, c) = loss_head_inputs(b, c, inp.o2o_cfg, false)?;
                 detection_loss_with_wiou_mean(
-                    &b.to_dtype(DType::F32)?,
-                    &c.to_dtype(DType::F32)?,
+                    &b,
+                    &c,
                     &inp.out.anchors,
                     inp.targets,
                     inp.o2o_cfg,

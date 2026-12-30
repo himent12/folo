@@ -25,7 +25,7 @@ pub use device::assign_batch_device;
 // Omni encodes several heads before a single readback.
 #[doc(hidden)]
 pub use device::{assignment_from_device_slices, device_loss_settings, with_device_targets};
-pub(crate) use device::{decode_device_loss_values, encode_detection_loss_device};
+pub(crate) use device::{decode_device_loss_values, encode_detection_loss_device, loss_head_inputs};
 pub use distill::{
     DEFAULT_VFM_GAIN, DistillAdapters, DistillAnneal, DistillConfig, DistillLoss, DistillTargets,
     TeacherView, cwd_loss, distill_loss, distill_loss_with_context, gt_verify_weights_cpu, iou_distill_loss,
@@ -481,6 +481,7 @@ impl LossOutput {
     }
 }
 
+/// [`check_head`] for the host terms, which compute on `F32` tensors only.
 fn check_inputs(
     box_raw: &Tensor,
     cls_raw: &Tensor,
@@ -492,6 +493,16 @@ fn check_inputs(
             return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: t.dtype() });
         }
     }
+    check_head(box_raw, cls_raw, anchors, cfg)
+}
+
+/// Checks devices, settings, and shapes of head outputs and returns `(B, nc, A)`.
+fn check_head(
+    box_raw: &Tensor,
+    cls_raw: &Tensor,
+    anchors: &Anchors,
+    cfg: &LossConfig,
+) -> Result<(usize, usize, usize)> {
     if box_raw.device() != cls_raw.device() {
         return Err(Error::DeviceMismatch { op: OP, lhs: box_raw.device(), rhs: cls_raw.device() });
     }

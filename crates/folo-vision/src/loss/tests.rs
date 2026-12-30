@@ -621,3 +621,40 @@ fn ignore_cls_fused_matches_composite_across_cls_losses() {
     bad.ignore_cls.push(b * nc * a);
     assert!(loss_impl(&bx, &cx, &anchors, &bad, &lc(|c| c.reg_max = r), true).is_err());
 }
+
+#[test]
+fn head_inputs_stay_f16_only_for_a_sole_device_consumer() {
+    let anchors = make_anchors(64, 64, &[8, 16, 32], 0.5);
+    let mut rng = folo_core::rng::Rng::seed(31);
+    let head = |ch: usize, lo, hi, rng: &mut _| {
+        Tensor::rand_uniform([1, ch, anchors.len()], lo, hi, rng).to_dtype(DType::F16).unwrap()
+    };
+    let (bx, cx) = (head(64, 0.0, 3.0, &mut rng), head(3, -3.0, 2.0, &mut rng));
+    let dtypes = |b: &Tensor, c: &Tensor, cfg: &LossConfig, shared| {
+        let (b, c) = loss_head_inputs(b, c, cfg, shared).unwrap();
+        (b.dtype(), c.dtype())
+    };
+    let (cfg, f32s) = (LossConfig::default(), (DType::F32, DType::F32));
+    assert_eq!(dtypes(&bx, &cx, &cfg, false), f32s, "the host loss takes f32");
+    assert!(detection_loss(&bx, &cx, &anchors, &[img_t(&[], &[])], &cfg).is_err());
+
+    let Some(dev) = crate::test_util::test_gpu() else { return };
+    let leaf = |t: &Tensor| t.to_device(dev).unwrap().detach().requires_grad_();
+    let (b_leaf, c_leaf) = (leaf(&bx), leaf(&cx));
+    assert_eq!(dtypes(&b_leaf, &c_leaf, &cfg, false), (DType::F16, DType::F16));
+    assert_eq!(dtypes(&b_leaf, &c_leaf, &cfg, true), f32s, "gradients that are summed stay f32");
+    let host_only = lc(|c| c.box_loss = BoxLossKind::InnerCiou);
+    assert_eq!(dtypes(&b_leaf, &c_leaf, &host_only, false), f32s);
+
+    let targets = [img_t(&[[10.0, 10.0, 42.0, 46.0]], &[0])];
+    let run = |shared| {
+        let (b, c) = loss_head_inputs(&b_leaf, &c_leaf, &cfg, shared).unwrap();
+        let out = detection_loss(&b, &c, &anchors, &targets, &cfg).unwrap();
+        let grads = out.total.backward().unwrap();
+        let grad = |t| f32v(&grads.get(t).unwrap().to_dtype(DType::F32).unwrap());
+        (out.total_value, out.num_fg, grad(&b_leaf), grad(&c_leaf))
+    };
+    let native = run(false);
+    assert!(native.1 > 0 && native.2.iter().any(|&g| g != 0.0));
+    assert_eq!(native, run(true), "f16 heads give the f32 copies' loss and rounded gradients");
+}

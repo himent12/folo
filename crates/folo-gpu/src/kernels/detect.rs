@@ -1,13 +1,21 @@
 //! Detection kernels: the task-aligned assigner (docs/MODEL.md §7.3) and fused detection loss (§7.4) on raw
 //! buffers. [`crate::detect`] wraps them for folo-core tensors.
 
-use super::strided::FN_F16_DECODE;
-use super::{check_buf, prod, push_f, push_uz, use_subgroups, wgsl_sum8};
+mod candidates;
+
+use super::{
+    check_buf, check_dtypes, prod, push_f, push_uz, scalar_io, spec_f16_flags, typed_io, use_subgroups,
+    wgsl_sum8,
+};
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
-use crate::kernels::gemm::check_dtype;
+use crate::error::{Result, shape_err};
 use crate::pipeline::{Access, KernelDef, Params, Spec};
+
+pub use candidates::{
+    CANDIDATE_RECORD_WORDS, candidate_region_words, dfl_stats, multi_label_candidates,
+    multi_label_candidates_iou,
+};
 
 use Access::{Read as R, ReadWrite as RW};
 
@@ -20,6 +28,30 @@ pub(crate) fn v_k() -> f32 {
     4.0 / (std::f32::consts::PI * std::f32::consts::PI)
 }
 
+/// Prelude of a dense pass over `LANES` anchors per thread (4 with `VEC4`): lane aliases, their math, and the
+/// logit type `alias` with its load `load` and optional gradient store. `SET_LANE` replaces the whole vector: DX12's
+/// FXC unrolls a loop that writes one dynamically indexed component, and fails when it cannot.
+fn lanes_prelude(spec: &Spec, alias: &str, load: &str, store: Option<&str>, f16: bool) -> String {
+    let vec4 = spec.get_bool("VEC4");
+    let lanes = if vec4 {
+        "const LANES: u32 = 4u;\nalias VF = vec4<f32>;\nalias VU = vec4<u32>;\nalias VI = vec4<i32>;\nalias VB = vec4<bool>;\n\
+         fn ANY(b: VB) -> bool { return any(b); }\nfn LANE(v: VF, i: u32) -> f32 { return v[i]; }\n\
+         fn SET_LANE(v: ptr<function, VF>, i: u32, x: f32) { *v = select(*v, VF(x), VU(0u, 1u, 2u, 3u) == VU(i)); }\n\
+         fn HSUM(v: VF) -> f32 { return (v.x + v.y) + (v.z + v.w); }\n"
+    } else {
+        "const LANES: u32 = 1u;\nalias VF = f32;\nalias VU = u32;\nalias VI = i32;\nalias VB = bool;\n\
+         fn ANY(b: VB) -> bool { return b; }\nfn LANE(v: VF, i: u32) -> f32 { return v; }\n\
+         fn SET_LANE(v: ptr<function, VF>, i: u32, x: f32) { *v = x; }\n\
+         fn HSUM(v: VF) -> f32 { return v; }\n"
+    };
+    format!(
+        "{}{lanes}{}{}",
+        common_prelude(""),
+        typed_io(alias, load, store, f16, vec4),
+        include_str!("../shaders/detect_lanes.wgsl")
+    )
+}
+
 /// Shared WGSL prelude (`V_K`, optional extra declarations, and `detect_common.wgsl`).
 pub(crate) fn common_prelude(extra: &str) -> String {
     let vk = v_k();
@@ -27,6 +59,7 @@ pub(crate) fn common_prelude(extra: &str) -> String {
 }
 
 fn wg256_reduce(
+    prelude: &str,
     shader: &str,
     sg: bool,
     decls: &[(&str, &str)],
@@ -41,9 +74,21 @@ fn wg256_reduce(
         if sg { ", @builtin(subgroup_id) sgid: u32, @builtin(subgroup_invocation_id) lane: u32" } else { "" };
     let body = if sg { sg_body } else { port_body };
     format!(
-        "{}{shader}\n{wg_decls}\n@compute @workgroup_size(256)\nfn main({head_args}@builtin(local_invocation_index) lid: u32{sg_args}) {{\n{init}{body}}}\n",
-        common_prelude("")
+        "{prelude}{shader}\n{wg_decls}\n@compute @workgroup_size(256)\nfn main({head_args}@builtin(local_invocation_index) lid: u32{sg_args}) {{\n{init}{body}}}\n"
     )
+}
+
+/// The classification kernels' source for the loss kind (`KIND`) and focal switch of `spec`.
+fn gen_bce(spec: &Spec, tmpl: &str, store: Option<&str>) -> String {
+    let (kind, focal) = (spec.get_u32("KIND", 0), spec.get_bool("FOCAL"));
+    let prelude = lanes_prelude(spec, "TC", "LC", store, spec.get_bool("CLS_F16"));
+    preprocess_flags_raw(tmpl, prelude, |tag| match tag {
+        "BCE" => kind == 0,
+        "VFL" => kind == 1,
+        "QFL" => kind == 2,
+        "FOCAL" => focal,
+        other => panic!("det_bce: unknown @if flag `{other}`"),
+    })
 }
 
 fn gen_bce_fwd(spec: &Spec) -> String {
@@ -56,7 +101,8 @@ fn gen_bce_fwd(spec: &Spec) -> String {
         \x20 for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { ACC[lid] += ACC[lid + step]; } workgroupBarrier(); }\n\
         \x20 if (lid == 0u) { PART[wid.y * pu(2u) + wid.x] = ACC[0]; }\n";
     wg256_reduce(
-        include_str!("../shaders/det_bce_fwd.wgsl"),
+        "",
+        &gen_bce(spec, include_str!("../shaders/det_bce_fwd.wgsl"), None),
         spec.is_subgroups(),
         &[("ACC", "f32")],
         "@builtin(workgroup_id) wid: vec3<u32>, ",
@@ -80,6 +126,7 @@ fn gen_combine(spec: &Spec) -> String {
         \x20 for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { S[lid] += S[lid + step]; NF[lid] += NF[lid + step]; if (dfl_ot_w > 0.0) { OT[lid] = add_split(OT[lid], OT[lid + step]); } if (dfl_crps_w > 0.0) { CRPS[lid] += CRPS[lid + step]; } } workgroupBarrier(); }\n\
         \x20 if (lid == 0u) { det_combine_finish(S[0], NF[0], OT[0], CRPS[0], dfl_ot_w, dfl_crps_w); }\n";
     wg256_reduce(
+        &common_prelude(""),
         include_str!("../shaders/det_combine.wgsl"),
         spec.is_subgroups(),
         &[("S", "vec4<f32>"), ("NF", "f32"), ("OT", "vec2<f32>"), ("CRPS", "f32")],
@@ -129,11 +176,12 @@ fn gen_flagged(tmpl: &str, spec: &Spec, allowed: &[&str]) -> String {
 static IGNORE: KernelDef = KernelDef::generated("tal_ignore", &[R, R, RW], |_| {
     gen_common(include_str!("../shaders/tal_ignore.wgsl"))
 });
-static DECODE: KernelDef = KernelDef::generated("tal_decode", &[R, R, RW, RW], |_| {
-    gen_common(include_str!("../shaders/tal_decode.wgsl"))
+static DECODE: KernelDef = KernelDef::generated("tal_decode", &[R, R, RW, RW], |s| {
+    lanes_prelude(s, "TB", "LB", None, s.get_bool("BOX_F16")) + include_str!("../shaders/tal_decode.wgsl")
 });
 static TOPK: KernelDef = KernelDef::generated("tal_topk", &[R, R, R, RW], |s| {
-    gen_flagged(include_str!("../shaders/tal_topk.wgsl"), s, &["HAS_STAL"])
+    scalar_io("TC", "LC", None, s.get_bool("CLS_F16"))
+        + &gen_flagged(include_str!("../shaders/tal_topk.wgsl"), s, &["HAS_STAL"])
 });
 static OWNER: KernelDef =
     KernelDef::generated("tal_owner", &[R, RW], |_| gen_common(include_str!("../shaders/tal_owner.wgsl")));
@@ -177,67 +225,23 @@ fn gen_box(spec: &Spec) -> String {
         "NEED_SD_SP" => has_ot || safe_split,
         other => panic!("det_box.wgsl: unknown @if flag `{other}`"),
     };
-    preprocess_flags(include_str!("../shaders/det_box.wgsl"), eval)
+    scalar_io("TB", "LB", bwd.then_some("SB"), spec.get_bool("BOX_F16"))
+        + &preprocess_flags(include_str!("../shaders/det_box.wgsl"), eval)
 }
 
-static BCE_BWD: KernelDef = KernelDef::generated("det_bce_bwd", &[R, R, R, R, RW], |_| {
-    gen_common(include_str!("../shaders/det_bce_bwd.wgsl"))
+static BCE_BWD: KernelDef = KernelDef::generated("det_bce_bwd", &[R, R, R, R, RW], |s| {
+    gen_bce(s, include_str!("../shaders/det_bce_bwd.wgsl"), Some("SC"))
 });
 static BOX: KernelDef = KernelDef::generated("det_box", &[R, R, R, R, RW, R, R], gen_box);
 static COMBINE: KernelDef = KernelDef::generated("det_combine", &[R, R, R, R, RW, RW], gen_combine);
-fn gen_candidates(spec: &Spec, has_iou: bool) -> String {
-    let body = preprocess_flags_raw(
-        include_str!("../shaders/det_candidates.wgsl"),
-        if has_iou { common_prelude("") } else { String::new() },
-        |tag| {
-            assert_eq!(tag, "IOU");
-            has_iou
-        },
-    );
-    if !has_iou {
-        return body;
-    }
-    let (prefix, decode) = if spec.get_bool("IOU_F16") {
-        (
-            FN_F16_DECODE,
-            "    let h = (IOU[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu;\n\
-             \x20   let exp = (h >> 10u) & 0x1fu; let mant = h & 0x3ffu;\n\
-             \x20   if (exp == 31u) { if (mant != 0u) { return -1.0; } return select(1.0, 0.0, (h & 0x8000u) != 0u); }\n\
-             \x20   let x = bitcast<f32>(f16tof32_bits(h));\n",
-        )
-    } else {
-        (
-            "",
-            "    let bits = IOU[i]; let am = bits & 0x7fffffffu;\n\
-             \x20   if (am > 0x7f800000u) { return -1.0; }\n\
-             \x20   if (am == 0x7f800000u) { return select(1.0, 0.0, (bits & 0x80000000u) != 0u); }\n\
-             \x20   let x = bitcast<f32>(bits);\n",
-        )
-    };
-    format!(
-        "{body}{prefix}fn load_iou_prob(i: u32) -> f32 {{\n{decode}\
-         \x20   if (x >= 88.72284) {{ return 1.0; }}\n\
-         \x20   if (x <= -88.72284) {{ return 0.0; }}\n\
-         \x20   return sigmoid_f(x);\n}}\n",
-    )
-}
-
-static CANDIDATES: KernelDef = KernelDef::generated("det_candidates", &[R, RW], |s| gen_candidates(s, false));
-static CANDIDATES_IOU: KernelDef =
-    KernelDef::generated("det_candidates_iou", &[R, R, RW], |s| gen_candidates(s, true));
-static DFL_STATS: KernelDef = KernelDef::generated("det_dfl_stats", &[R, RW], |_| {
-    gen_common(include_str!("../shaders/dfl_stats.wgsl"))
-});
-
 /// Largest `reg_max` (DFL bins per side) the loss kernels take.
 pub const MAX_REG_MAX: usize = 32;
 /// Largest `topk` the assigner kernels take.
 pub const MAX_TOPK: usize = 64;
 /// Anchors per BCE workgroup (4 per thread).
 const BCE_CHUNK: usize = 1024;
-/// Words per record of [`multi_label_candidates`]: `(anchor, class, score bits)`.
-pub const CANDIDATE_RECORD_WORDS: usize = 3;
-
+/// Classes each BCE thread covers, so it reads its anchors' targets once for all of them.
+const BCE_CLASSES: usize = 8;
 /// Problem sizes and settings of one assigner + loss call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DetectDesc {
@@ -297,6 +301,10 @@ pub struct DetectDesc {
     pub dfl_gain: f32,
     /// Whether `meta` carries a trailing `[B, G]` f32 per-GT weight table after the GT counts.
     pub has_gt_weights: bool,
+    /// Element type of `box_raw` and its gradient (`F32`, or `F16` with `shader-f16`); the math is f32 either way.
+    pub box_dtype: DType,
+    /// Element type of `cls_raw` and its gradient, like `box_dtype`.
+    pub cls_dtype: DType,
 }
 
 impl DetectDesc {
@@ -330,6 +338,8 @@ impl DetectDesc {
             box_gain: 0.0,
             dfl_gain: 0.0,
             has_gt_weights: false,
+            box_dtype: DType::F32,
+            cls_dtype: DType::F32,
         }
     }
 
@@ -359,7 +369,12 @@ impl DetectDesc {
     }
     /// BCE partial sums written by [`bce_forward`].
     pub fn bce_partials(&self) -> usize {
-        self.b * self.nc * self.a.div_ceil(BCE_CHUNK)
+        self.b * self.nc.div_ceil(BCE_CLASSES) * self.a.div_ceil(BCE_CHUNK)
+    }
+
+    /// Whether dense passes take 4 anchors per thread: every row then starts on a `vec4` boundary.
+    fn vec4(&self) -> bool {
+        self.a.is_multiple_of(4)
     }
 
     /// Guaranteed minimum anchor matches per STAL-eligible small target (`2` for `o2m`, `1` for `o2o`).
@@ -422,12 +437,24 @@ impl DetectDesc {
             .u32("WG", wg as u32)
             .bool("ALPHA_SQRT", self.alpha == 0.5)
             .u32("BETA_INT", beta_int);
-        Ok(if has_stal { spec.bool("HAS_STAL", true) } else { spec })
+        let spec = if has_stal { spec.bool("HAS_STAL", true) } else { spec };
+        Ok(spec_f16_flags(spec, &[("CLS_F16", self.cls_dtype == DType::F16)]))
     }
 }
 
-fn cls_loss_params(p: Params, d: &DetectDesc) -> Result<Params> {
-    Ok(p.uz(d.b * d.a)?.f(d.mal_gamma).u(d.cls_loss_kind).f(d.cls_param0).f(d.cls_param1))
+/// Specialization, parameters, and grid shared by both classification passes.
+fn bce_dispatch(d: &DetectDesc) -> Result<(Spec, Params, [u32; 3])> {
+    shape_error_if!(d.cls_loss_kind > 2, format!("detect: unknown cls_loss_kind {}", d.cls_loss_kind));
+    let (exponent, alpha) = match d.cls_loss_kind {
+        0 => (d.mal_gamma, 1.0),
+        1 => (d.cls_param1, d.cls_param0),
+        _ => (d.cls_param0, 1.0),
+    };
+    let spec = Spec::new().u32("KIND", d.cls_loss_kind).bool("FOCAL", exponent > 0.0).bool("VEC4", d.vec4());
+    let spec = spec_f16_flags(spec, &[("CLS_F16", d.cls_dtype == DType::F16)]);
+    let (chunks, groups) = (d.a.div_ceil(BCE_CHUNK), d.nc.div_ceil(BCE_CLASSES));
+    let p = push_f(push_uz(Params::new(), &[d.a, d.nc, chunks, groups, d.b])?, &[exponent, alpha]);
+    Ok((spec, p, [chunks as u32, (d.b * groups) as u32, 1]))
 }
 
 /// Workgroup storage (bytes) used by `tal_stal_rescue` (`SD`, `SA`, `SW`, `CANDS[8]`, `UFLAG`).
@@ -474,12 +501,15 @@ pub fn assign(
     if ba == 0 {
         return Ok(());
     }
-    let k = ctx.kernel(&DECODE, Spec::new().u32("R", d.reg_max as u32))?;
+    check_dtypes(ctx, &[d.box_dtype, d.cls_dtype], "detect")?;
+    let spec = Spec::new().u32("R", d.reg_max as u32).bool("VEC4", d.vec4());
+    let k = ctx.kernel(&DECODE, spec_f16_flags(spec, &[("BOX_F16", d.box_dtype == DType::F16)]))?;
+    let threads = if d.vec4() { ba / 4 } else { ba };
     ctx.dispatch(
         &k,
         &[box_raw, meta, pd, misc],
         &Params::new().uz(ba)?.uz(d.a)?,
-        ctx.grid_1d(ba as u64, 256)?,
+        ctx.grid_1d(threads as u64, 256)?,
     )?;
     if d.slots() == 0 {
         return Ok(());
@@ -550,13 +580,13 @@ pub fn bce_forward(
     part: &wgpu::Buffer,
     misc: &wgpu::Buffer,
 ) -> Result<()> {
-    let chunks = d.a.div_ceil(BCE_CHUNK);
-    let k = ctx.kernel(&BCE_FWD, Spec::new().subgroups(use_subgroups(ctx)))?;
-    let p = cls_loss_params(Params::new().uz(d.a)?.uz(d.nc)?.uz(chunks)?, d)?;
-    ctx.dispatch(&k, &[cls_raw, dense, part, misc], &p, [chunks as u32, (d.b * d.nc) as u32, 1])
+    check_dtypes(ctx, &[d.cls_dtype], "detect")?;
+    let (spec, p, grid) = bce_dispatch(d)?;
+    let k = ctx.kernel(&BCE_FWD, spec.subgroups(use_subgroups(ctx)))?;
+    ctx.dispatch(&k, &[cls_raw, dense, part, misc], &p, grid)
 }
 
-/// The gradient of the total with respect to `cls_raw` into `dcls` (`[B, NC, A]`).
+/// The gradient of the total with respect to `cls_raw` into `dcls` (`[B, NC, A]` in `d.cls_dtype`).
 #[allow(clippy::too_many_arguments)]
 pub fn bce_backward(
     ctx: &GpuContext,
@@ -567,10 +597,10 @@ pub fn bce_backward(
     grad: &wgpu::Buffer,
     dcls: &wgpu::Buffer,
 ) -> Result<()> {
-    let n = d.b * d.nc * d.a;
-    let k = ctx.kernel(&BCE_BWD, Spec::new())?;
-    let p = cls_loss_params(Params::new().uz(d.a)?.uz(d.nc)?.uz(n)?, d)?;
-    ctx.dispatch(&k, &[cls_raw, dense, stats, grad, dcls], &p, ctx.grid_1d(n as u64, 256)?)
+    check_dtypes(ctx, &[d.cls_dtype], "detect")?;
+    let (spec, p, grid) = bce_dispatch(d)?;
+    let k = ctx.kernel(&BCE_BWD, spec)?;
+    ctx.dispatch(&k, &[cls_raw, dense, stats, grad, dcls], &p, grid)
 }
 
 fn box_needs_safe_split(d: &DetectDesc) -> bool {
@@ -588,7 +618,7 @@ fn box_needs_safe_split(d: &DetectDesc) -> bool {
 }
 
 /// The box terms: `backward = false` writes per-slot `(box, dfl)` terms; `backward = true` writes `box_raw`
-/// gradients into `out` (zeroed by the caller).
+/// gradients into `out` (in `d.box_dtype`, zeroed by the caller).
 #[allow(clippy::too_many_arguments)]
 pub fn box_terms(
     ctx: &GpuContext,
@@ -605,18 +635,17 @@ pub fn box_terms(
     if d.slots() == 0 {
         return Ok(());
     }
-    let k = ctx.kernel(
-        &BOX,
-        Spec::new()
-            .u32("R", d.reg_max as u32)
-            .u32("K", d.k as u32)
-            .u32("MODE", backward as u32)
-            .u32("BOX_KIND", d.box_loss_kind)
-            .bool("HAS_NWD", d.box_nwd_weight > 0.0)
-            .bool("HAS_OT", d.dfl_ot_weight > 0.0 && d.reg_max > 2)
-            .bool("HAS_CRPS", d.dfl_crps_weight > 0.0)
-            .bool("SAFE_SPLIT", box_needs_safe_split(d)),
-    )?;
+    check_dtypes(ctx, &[d.box_dtype], "detect")?;
+    let spec = Spec::new()
+        .u32("R", d.reg_max as u32)
+        .u32("K", d.k as u32)
+        .u32("MODE", backward as u32)
+        .u32("BOX_KIND", d.box_loss_kind)
+        .bool("HAS_NWD", d.box_nwd_weight > 0.0)
+        .bool("HAS_OT", d.dfl_ot_weight > 0.0 && d.reg_max > 2)
+        .bool("HAS_CRPS", d.dfl_crps_weight > 0.0)
+        .bool("SAFE_SPLIT", box_needs_safe_split(d));
+    let k = ctx.kernel(&BOX, spec_f16_flags(spec, &[("BOX_F16", d.box_dtype == DType::F16)]))?;
     let p = push_f(
         push_uz(Params::new(), &[d.slots(), d.a, d.g, d.gt_box_offset()])?
             .f(d.reg_max as f32 - 1.01)
@@ -632,7 +661,8 @@ pub fn box_terms(
             d.dfl_crps_weight,
         ],
     );
-    ctx.dispatch(&k, &[box_raw, meta, pick, slot, out, stats, grad], &p, ctx.grid_1d(d.slots() as u64, 64)?)
+    let threads = d.slots() as u64 * if backward { 4 } else { 1 };
+    ctx.dispatch(&k, &[box_raw, meta, pick, slot, out, stats, grad], &p, ctx.grid_1d(threads, 64)?)
 }
 
 /// The final reduction into `stats` and `total`.
@@ -656,139 +686,6 @@ pub fn combine(
     ctx.dispatch(&k, &[part, terms, slot, misc, stats, total], &p, [1, 1, 1])
 }
 
-/// Fused single-pass per-anchor DFL statistics: `box_raw [B, 4·rm, A]` → `out [B, ch, A]`.
-#[allow(clippy::too_many_arguments)]
-pub fn dfl_stats(
-    ctx: &GpuContext,
-    box_raw: &wgpu::Buffer,
-    out: &wgpu::Buffer,
-    batch: usize,
-    anchors: usize,
-    rm: usize,
-    want_moments: bool,
-    want_ent: bool,
-    dtype: DType,
-) -> Result<()> {
-    check_dtype(ctx, dtype, "dfl_stats")?;
-    shape_error_if!(
-        anchors == 0 || rm == 0 || rm > MAX_REG_MAX || !(want_moments || want_ent),
-        "dfl_stats: invalid reg_max, anchors, or flags"
-    );
-    let ch = (if want_moments { 8 } else { 0 }) + usize::from(want_ent);
-    let ov = || shape_err("dfl_stats: too large");
-    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
-    let (in_e, out_e) = (prod(&[ba, 4 * rm]).map_err(|_| ov())?, prod(&[ba, ch]).map_err(|_| ov())?);
-    if in_e.max(out_e) > u32::MAX as usize {
-        return Err(ov());
-    }
-    check_buf(box_raw, in_e, dtype, "dfl_stats box_raw")?;
-    check_buf(out, out_e, DType::F32, "dfl_stats output")?;
-    if batch == 0 {
-        return Ok(());
-    }
-    let spec = Spec::new()
-        .f16(dtype == DType::F16)
-        .u32("R", rm as u32)
-        .bool("MOMENTS", want_moments)
-        .bool("ENT", want_ent);
-    let k = ctx.kernel(&DFL_STATS, spec)?;
-    ctx.dispatch(&k, &[box_raw, out], &Params::new().uz(ba)?.uz(anchors)?, ctx.grid_1d(ba as u64, 256)?)
-}
-
-/// Words of one image's region in the output of [`multi_label_candidates`]: a count, then `cap` records.
-pub fn candidate_region_words(cap: usize) -> usize {
-    1 + CANDIDATE_RECORD_WORDS * cap
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_candidates(
-    ctx: &GpuContext,
-    decoded: &wgpu::Buffer,
-    iou: Option<(&wgpu::Buffer, DType)>,
-    out: &wgpu::Buffer,
-    (batch, anchors, nc, cap): (usize, usize, usize, usize),
-    conf: f32,
-) -> Result<()> {
-    let op = if iou.is_some() { "multi_label_candidates_iou" } else { "multi_label_candidates" };
-    if let Some((_, dt)) = iou
-        && !matches!(dt, DType::F32 | DType::F16)
-    {
-        return Err(GpuError::DType { op, dtype: dt });
-    }
-    shape_error_if!(anchors == 0 || nc == 0 || cap == 0, format!("{op}: empty head or capacity"));
-    let ov = || shape_err(format!("{op}: too large"));
-    let ba = prod(&[batch, anchors]).map_err(|_| ov())?;
-    let dec = prod(&[ba, 4 + nc]).map_err(|_| ov())?;
-    let words = prod(&[batch, candidate_region_words(cap)]).map_err(|_| ov())?;
-    if dec.max(words) > u32::MAX as usize {
-        return Err(ov());
-    }
-    if let Some((iou_raw, dt)) = iou {
-        check_buf(decoded, dec, DType::F32, "candidates_iou decoded_ca")?;
-        let packed = if dt == DType::F16 { ba.div_ceil(2) } else { ba };
-        check_buf(iou_raw, packed, DType::F32, "candidates_iou iou_raw")?;
-        check_buf(out, words, DType::F32, "candidates_iou output")?;
-    } else {
-        check_buf(decoded, dec, DType::F32, "candidates decoded")?;
-        check_buf(out, words, DType::F32, "candidates output")?;
-    }
-    if batch == 0 {
-        return Ok(());
-    }
-    ctx.clear(out, 4 * words as u64);
-    let p = Params::new().uz(ba)?.uz(anchors)?.uz(nc)?.uz(cap)?.f(conf);
-    let grid = ctx.grid_1d(ba as u64, 256)?;
-    if let Some((iou_raw, dt)) = iou {
-        let k = ctx.kernel(&CANDIDATES_IOU, Spec::new().bool("IOU_F16", dt == DType::F16))?;
-        ctx.dispatch(&k, &[decoded, iou_raw, out], &p, grid)
-    } else {
-        let k = ctx.kernel(&CANDIDATES, Spec::new())?;
-        ctx.dispatch(&k, &[decoded, out], &p, grid)
-    }
-}
-
-/// Multi-label candidates of decoded detections (`decoded [B, 4 + nc, A]` → `out u32 [B, 1 + 3·cap]`).
-/// Clears `out` first.
-#[allow(clippy::too_many_arguments)]
-pub fn multi_label_candidates(
-    ctx: &GpuContext,
-    decoded: &wgpu::Buffer,
-    out: &wgpu::Buffer,
-    batch: usize,
-    anchors: usize,
-    nc: usize,
-    cap: usize,
-    conf: f32,
-) -> Result<()> {
-    dispatch_candidates(ctx, decoded, None, out, (batch, anchors, nc, cap), conf)
-}
-
-/// Multi-label candidates with IoU-quality screening (`decoded_ca [B, 4 + nc, A]` f32 + `iou_raw [B, 1, A]`
-/// f32 or packed f16 → `out u32 [B, 1 + 3·cap]`). Emits `(anchor, class, raw_cls bits)` for pairs passing
-/// `sqrt(clamp(raw_cls, 0, 1) * sigmoid(iou)) > conf_guard`; works without `shader-f16`; clears `out` first.
-#[allow(clippy::too_many_arguments)]
-pub fn multi_label_candidates_iou(
-    ctx: &GpuContext,
-    decoded_ca: &wgpu::Buffer,
-    iou_raw: &wgpu::Buffer,
-    out: &wgpu::Buffer,
-    batch: usize,
-    anchors: usize,
-    nc: usize,
-    cap: usize,
-    conf_guard: f32,
-    iou_dtype: DType,
-) -> Result<()> {
-    dispatch_candidates(
-        ctx,
-        decoded_ca,
-        Some((iou_raw, iou_dtype)),
-        out,
-        (batch, anchors, nc, cap),
-        conf_guard,
-    )
-}
-
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
 pub(crate) static DEFS: &[&KernelDef] = &[
     &IGNORE,
@@ -801,9 +698,9 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &BCE_BWD,
     &BOX,
     &COMBINE,
-    &CANDIDATES,
-    &CANDIDATES_IOU,
-    &DFL_STATS,
+    &candidates::CANDIDATES,
+    &candidates::CANDIDATES_IOU,
+    &candidates::DFL_STATS,
 ];
 
 #[cfg(test)]
@@ -822,25 +719,11 @@ mod tests {
     }
 
     #[test]
-    fn candidate_iou_is_checked_before_the_output() {
-        let Some(ctx) = crate::tests::ctx() else { return };
-        let anchors = 128;
-        let decoded = ctx.alloc((6 * anchors * 4) as u64).unwrap();
-        assert!(ctx.dummy().size() < (anchors * 4) as u64);
-        let err = multi_label_candidates_iou(
-            &ctx,
-            decoded.raw(),
-            ctx.dummy(),
-            ctx.dummy(),
-            1,
-            anchors,
-            2,
-            anchors,
-            0.1,
-            DType::F32,
-        )
-        .unwrap_err();
-        assert!(matches!(err, GpuError::Shape(ref s) if s.starts_with("candidates_iou iou_raw:")), "{err}");
+    fn classification_kernels_reject_unknown_loss_kinds() {
+        for kind in 0..=4 {
+            let d = DetectDesc { cls_loss_kind: kind, ..desc(10) };
+            assert_eq!(bce_dispatch(&d).is_ok(), kind <= 2, "kind {kind}");
+        }
     }
 
     #[test]

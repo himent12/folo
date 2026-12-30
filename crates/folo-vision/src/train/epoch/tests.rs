@@ -302,12 +302,10 @@ impl<'a> StepFixture<'a> {
         };
         let cross_out = trainer.teacher.as_ref().zip(cross_in).map(|(t, ci)| t.cross_forward(&ci).unwrap());
         let det_out = DetectorOutput::from_v2(v2_out);
-        let (box_raw, cls_raw) = (
-            det_out.head.box_raw.to_dtype(DType::F32).unwrap(),
-            det_out.head.cls_raw.to_dtype(DType::F32).unwrap(),
-        );
-        let aux_head_out =
-            Some((aux_raw.0.to_dtype(DType::F32).unwrap(), aux_raw.1.to_dtype(DType::F32).unwrap()));
+        let heads = |b, c, shared| crate::loss::loss_head_inputs(b, c, &self.loss_cfg, shared).unwrap();
+        let (box_raw, cls_raw) =
+            heads(&det_out.head.box_raw, &det_out.head.cls_raw, trainer.teacher.is_some());
+        let aux_head_out = Some(heads(&aux_raw.0, &aux_raw.1, false));
         let mut inp = StepInputs {
             e: 0,
             n: batch.targets.len(),

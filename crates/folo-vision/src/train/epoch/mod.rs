@@ -18,7 +18,8 @@ use super::feed;
 use super::{BatchSource, MAX_AMP_SKIPS, MAX_NONFINITE_BATCHES, Trainer};
 use crate::error::{Error, Result};
 use crate::loss::{
-    BoxLossKind, DistillAnneal, DistillConfig, LossConfig, targets_from_normalized_with_weights,
+    BoxLossKind, DistillAnneal, DistillConfig, LossConfig, loss_head_inputs,
+    targets_from_normalized_with_weights,
 };
 
 fn batch_targets(
@@ -268,11 +269,15 @@ impl Trainer {
                 _ => None,
             };
             drop(x);
-            let (box_raw, cls_raw) =
-                (det_out.head.box_raw.to_dtype(DType::F32)?, det_out.head.cls_raw.to_dtype(DType::F32)?);
-            let aux_head_out = aux_head_raw
-                .map(|(ab, ac)| Ok::<_, Error>((ab.to_dtype(DType::F32)?, ac.to_dtype(DType::F32)?)))
-                .transpose()?;
+            // Distillation adds its own gradient to the one-to-many outputs.
+            let (box_raw, cls_raw) = loss_head_inputs(
+                &det_out.head.box_raw,
+                &det_out.head.cls_raw,
+                &loss_cfg,
+                teacher_batch.is_some(),
+            )?;
+            let aux_head_out =
+                aux_head_raw.map(|(ab, ac)| loss_head_inputs(&ab, &ac, &loss_cfg, false)).transpose()?;
             let inp = StepInputs {
                 e,
                 n,

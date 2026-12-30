@@ -1,12 +1,18 @@
-// Detection loss, box + DFL terms (docs/MODEL.md §7.4) per pick slot; specialized by `kernels/detect.rs` (`gen_box`).
-// MODE 0 writes OUT[5s..5s+5] = (box, DFL CE, OT-DFL split (m, e), CRPS-DFL); MODE 1 writes d(loss)/d(box_raw).
+// Detection loss, box + DFL terms (docs/MODEL.md §7.4) per pick slot; specialized by `kernels/detect.rs` (`gen_box`),
+// which also emits the logit type `TB` (f32 or f16) with its load `LB` and gradient store `SB`.
+// MODE 0 writes OUT[5s..5s+5] = (box, DFL CE, OT-DFL split (m, e), CRPS-DFL), one thread per slot.
+// MODE 1 writes d(loss)/d(box_raw), one thread per slot and side.
 // Params: 0 = slots, 1 = A, 2 = G, 3 = gt box off, 4 = top clamp, 5 = nwd_w, 6 = box_kind,
 //         7 = rpiou_beta, 8 = rpiou_kappa, 9 = rpiou_delta, 10 = dfl_ot_w, 11 = box_gain, 12 = dfl_gain, 13 = dfl_crps_w.
-@group(0) @binding(1) var<storage, read> BOX: array<f32>;
+@group(0) @binding(1) var<storage, read> BOX: array<TB>;
 @group(0) @binding(2) var<storage, read> META: array<u32>;
 @group(0) @binding(3) var<storage, read> PICK: array<u32>;
 @group(0) @binding(4) var<storage, read> SLOT: array<u32>;
+// @if FWD
 @group(0) @binding(5) var<storage, read_write> OUT: array<f32>;
+// @else
+@group(0) @binding(5) var<storage, read_write> OUT: array<TB>;
+// @endif
 @group(0) @binding(6) var<storage, read> STATS: array<f32>;
 @group(0) @binding(7) var<storage, read> GRAD: array<f32>;
 
@@ -28,11 +34,12 @@ fn lse_push(s: vec2<f32>, x: f32) -> vec2<f32> {
     if (x > s.x) { return vec2<f32>(x, s.y * safe_exp_diff(s.x, x) + 1.0); }
     return vec2<f32>(s.x, s.y + safe_exp_diff(x, s.x));
 }
-fn ot_suffix_lse(base: u32, sb: u32, na: u32, cut: u32) -> vec2<f32> {
-    var st = vec2<f32>(BOX[base + (sb + R - 1u) * na], 1.0);
-    var si = R - 1u;
-    while (si > cut + 1u) { si = si - 1u; st = lse_push(st, BOX[base + (sb + si) * na]); }
-    return st;
+// Per cut c (bins 0..=c | c+1..R): running log-sum-exp states (max, scaled sum) of both parts, one scan each.
+fn ot_cut_states(base: u32, sb: u32, na: u32, pre: ptr<function, array<vec2<f32>, R>>, suf: ptr<function, array<vec2<f32>, R>>) {
+    var st = vec2<f32>(LB(BOX[base + sb * na]), 1.0); (*pre)[0] = st;
+    for (var c = 1u; c + 1u < R; c++) { st = lse_push(st, LB(BOX[base + (sb + c) * na])); (*pre)[c] = st; }
+    st = vec2<f32>(LB(BOX[base + (sb + R - 1u) * na]), 1.0); var c = R - 2u; (*suf)[c] = st;
+    while (c > 0u) { st = lse_push(st, LB(BOX[base + (sb + c) * na])); c = c - 1u; (*suf)[c] = st; }
 }
 fn ot_prefix_suffix(p: ptr<function, array<f32, R>>, out: ptr<function, array<f32, R>>, ju: u32) -> f32 {
     var f_acc = 0.0; for (var k = 0u; k < ju; k++) { f_acc = f_acc + (*p)[k]; (*out)[k] = f_acc; }
@@ -112,7 +119,12 @@ fn safe_prob_split(x: f32, m: f32, inv_z: f32, z_sp: vec2<f32>) -> vec2<f32> {
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+// @if FWD
     let s = linear_id(wid, nwg, lid, 64u); if (s >= pu(0u)) { return; }
+// @else
+    // One thread per side: a slot on OT-DFL's slow path takes far longer than the rest, and the dispatch waits for it.
+    let i = linear_id(wid, nwg, lid, 64u); let s = i >> 2u; let side = i & 3u; if (s >= pu(0u)) { return; }
+// @endif
     let t = bitcast<f32>(SLOT[2u * s]);
     if (SLOT[2u * s + 1u] != 1u || t == 0.0) {
 // @if FWD
@@ -140,12 +152,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
     var p_side: array<f32, R>;
 // @endif
     for (var side = 0u; side < 4u; side++) {
-        let sb = side * R; var m = BOX[base + sb * na];
+        let sb = side * R; var m = LB(BOX[base + sb * na]);
 // @if OT
         var x_min = m;
 // @endif
         for (var k = 1u; k < R; k++) {
-            let x = BOX[base + (sb + k) * na];
+            let x = LB(BOX[base + (sb + k) * na]);
             if (x > m) { m = x; }
 // @if OT
             if (x < x_min) { x_min = x; }
@@ -153,7 +165,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         }
         var z = 0.0; var dist_num = 0.0;
         for (var k = 0u; k < R; k++) {
-            let e = fexp(BOX[base + (sb + k) * na] - m);
+            let e = fexp(LB(BOX[base + (sb + k) * na]) - m);
 // @if OT_OR_CRPS
             p_side[k] = e;
 // @endif
@@ -165,7 +177,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @endif
         d[side] = dist_num * inv_z;
         let dt = clamp(ltrb[side], 0.0, hi); let j = floor(max(dt, 0.0)); let l = j + 1.0 - dt; let ju = u32(j);
-        let lp_l = (BOX[base + (sb + ju) * na] - m) - lz; let lp_r = (BOX[base + (sb + ju + 1u) * na] - m) - lz;
+        let lp_l = (LB(BOX[base + (sb + ju) * na]) - m) - lz; let lp_r = (LB(BOX[base + (sb + ju + 1u) * na]) - m) - lz;
         dfl = dfl + lp_l * (l * wt) + lp_r * ((1.0 - l) * wt);
 // @if CRPS
         {
@@ -197,11 +209,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             }
             ot_sum_f = ot_sum_f + l_tail_f;
         } else {
-            var l_tail = vec2<f32>(0.0); var pst = vec2<f32>(BOX[base + sb * na], 1.0);
+            var l_tail = vec2<f32>(0.0); var ot_pre: array<vec2<f32>, R>; var ot_suf: array<vec2<f32>, R>;
+            ot_cut_states(base, sb, na, &ot_pre, &ot_suf);
             for (var cut = 0u; cut + 1u < R; cut++) {
-                if (cut > 0u) { pst = lse_push(pst, BOX[base + (sb + cut) * na]); }
                 if (cut == ju) { continue; }
-                let sst = ot_suffix_lse(base, sb, na, cut);
+                let pst = ot_pre[cut]; let sst = ot_suf[cut];
                 if (cut < ju) { l_tail = add_split(l_tail, ot_softplus_split(pst.x, pst.y, sst.x, sst.y)); }
                 else { l_tail = add_split(l_tail, ot_softplus_split(sst.x, sst.y, pst.x, pst.y)); }
             }
@@ -266,8 +278,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @if SPLIT_JAC
     var side_kstar: vec4<u32>;
 // @endif
-    for (var side = 0u; side < 4u; side++) {
-        let sb = side * R; var m = BOX[base + sb * na];
+    for (var sd_i = 0u; sd_i < 4u; sd_i++) {
+        let sb = sd_i * R; var m = LB(BOX[base + sb * na]);
 // @if OT
         var x_min = m;
 // @endif
@@ -275,7 +287,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
         var ks = 0u;
 // @endif
         for (var k = 1u; k < R; k++) {
-            let x = BOX[base + (sb + k) * na];
+            let x = LB(BOX[base + (sb + k) * na]);
             if (x > m) {
                 m = x;
 // @if SPLIT_JAC
@@ -287,13 +299,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @endif
         }
         var z = 0.0; var dist_num = 0.0;
-        for (var k = 0u; k < R; k++) { let e = fexp(BOX[base + (sb + k) * na] - m); z = z + e; dist_num = fma(e, f32(k), dist_num); }
-        side_m[side] = m; side_z[side] = z; d[side] = dist_num / z;
+        for (var k = 0u; k < R; k++) { let e = fexp(LB(BOX[base + (sb + k) * na]) - m); z = z + e; dist_num = fma(e, f32(k), dist_num); }
+        side_m[sd_i] = m; side_z[sd_i] = z; d[sd_i] = dist_num / z;
 // @if OT
-        side_xmin[side] = x_min;
+        side_xmin[sd_i] = x_min;
 // @endif
 // @if SPLIT_JAC
-        side_kstar[side] = ks;
+        side_kstar[sd_i] = ks;
 // @endif
     }
     let pd = vec4<f32>(ax - d[0], ay - d[1], ax + d[2], ay + d[3]); let g = GRAD[0];
@@ -446,7 +458,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @endif
 // @endif
 
-    for (var side = 0u; side < 4u; side++) {
+    {
         let sb = side * R; let m = side_m[side]; let z = side_z[side]; let inv_z = 1.0 / z; let d_s = d[side];
         let dt = clamp(ltrb[side], 0.0, hi); let j = floor(max(dt, 0.0)); let l_s = j + 1.0 - dt; let ju = u32(j);
 // @if FAST_SCALE
@@ -454,7 +466,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @endif
 // @if OT_OR_CRPS
         var p_side: array<f32, R>;
-        for (var k = 0u; k < R; k++) { p_side[k] = fexp(BOX[base + (sb + k) * na] - m) * inv_z; }
+        for (var k = 0u; k < R; k++) { p_side[k] = fexp(LB(BOX[base + (sb + k) * na]) - m) * inv_z; }
 // @endif
 // @if CRPS
         var crps_g: array<f32, R>; var crps_gbar = 0.0;
@@ -470,6 +482,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @endif
 // @if OT
         var ot_r: array<f32, R>;
+        // Slow path, per cut: the part's max logit, then its split weight sigmoid / scaled sum.
+        var ot_pre: array<vec2<f32>, R>; var ot_suf: array<vec2<f32>, R>; var ot_wp: array<vec2<f32>, R>; var ot_ws: array<vec2<f32>, R>;
         let fast_ot = ot_scale_ok && is_finite_f(m) && is_finite_f(side_xmin[side]) && (m - side_xmin[side]) < 35.0;
         if (fast_ot) {
             let f_ju = ot_prefix_suffix(&p_side, &ot_r, ju) + p_side[ju];
@@ -483,6 +497,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
                 for (var c = ju + 1u; c + 1u < R; c++) { f_c = f_c + p_side[c]; ot_r[c] = ot_r[c] / f_c; }
                 var r_i = R - 2u; while (r_i > ju + 1u) { r_i = r_i - 1u; ot_r[r_i] = ot_r[r_i + 1u] + ot_r[r_i]; }
             }
+        } else {
+            ot_cut_states(base, sb, na, &ot_pre, &ot_suf);
+            for (var cut = 0u; cut + 1u < R; cut++) {
+                if (cut == ju) { continue; }
+                let pst = ot_pre[cut]; let sst = ot_suf[cut]; var sig: vec2<f32>;
+                if (cut < ju) { sig = ot_sigmoid_split(pst.x, pst.y, sst.x, sst.y); } else { sig = ot_sigmoid_split(sst.x, sst.y, pst.x, pst.y); }
+                ot_wp[cut] = div_split(sig, norm_f32(pst.y)); ot_ws[cut] = div_split(sig, norm_f32(sst.y));
+            }
         }
 // @endif
 // @if SPLIT_JAC
@@ -490,8 +512,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @if SAFE_SPLIT
         let z_sp = norm_f32(z); var delta_sp = vec2<f32>(0.0);
         for (var dm = 1u; dm < R; dm++) {
-            var pr = vec2<f32>(0.0); if (k_star + dm < R) { pr = safe_prob_split(BOX[base + (sb + k_star + dm) * na], m, inv_z, z_sp); }
-            var pl = vec2<f32>(0.0); if (dm <= k_star) { pl = safe_prob_split(BOX[base + (sb + k_star - dm) * na], m, inv_z, z_sp); }
+            var pr = vec2<f32>(0.0); if (k_star + dm < R) { pr = safe_prob_split(LB(BOX[base + (sb + k_star + dm) * na]), m, inv_z, z_sp); }
+            var pl = vec2<f32>(0.0); if (dm <= k_star) { pl = safe_prob_split(LB(BOX[base + (sb + k_star - dm) * na]), m, inv_z, z_sp); }
             delta_sp = add_split(delta_sp, mul_split(add_split(pr, vec2<f32>(-pl.x, pl.y)), norm_f32(f32(dm))));
         }
 // @else
@@ -501,8 +523,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
             let pr = select(0.0, p_side[min(k_star + dm, R - 1u)], k_star + dm < R);
             let pl = select(0.0, p_side[select(0u, k_star - dm, dm <= k_star)], dm <= k_star);
 // @else
-            var pr = 0.0; if (k_star + dm < R) { pr = fexp(BOX[base + (sb + k_star + dm) * na] - m) * inv_z; }
-            var pl = 0.0; if (dm <= k_star) { pl = fexp(BOX[base + (sb + k_star - dm) * na] - m) * inv_z; }
+            var pr = 0.0; if (k_star + dm < R) { pr = fexp(LB(BOX[base + (sb + k_star + dm) * na]) - m) * inv_z; }
+            var pl = 0.0; if (dm <= k_star) { pl = fexp(LB(BOX[base + (sb + k_star - dm) * na]) - m) * inv_z; }
 // @endif
             delta_f = fma(pr - pl, f32(dm), delta_f);
         }
@@ -515,7 +537,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @if OT_OR_CRPS
             let q = p_side[k];
 // @else
-            let q = fexp(BOX[base + (sb + k) * na] - m) * inv_z;
+            let q = fexp(LB(BOX[base + (sb + k) * na]) - m) * inv_z;
 // @endif
             var gk = 0.0;
 // @if NEED_GD
@@ -530,7 +552,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @endif
 // @if SPLIT_JAC
 // @if SAFE_SPLIT
-            var q_sp = norm_f32(q); if (q < 1e-30) { q_sp = div_split(exp_diff_split(BOX[base + (sb + k) * na], m), z_sp); }
+            var q_sp = norm_f32(q); if (q < 1e-30) { q_sp = div_split(exp_diff_split(LB(BOX[base + (sb + k) * na]), m), z_sp); }
             let neg_delta = vec2<f32>(-delta_sp.x, delta_sp.y);
             let k_minus_d_sp = select(add_split(norm_f32(f32(i32(k) - i32(k_star))), neg_delta), neg_delta, k == k_star);
             let jac_sp = mul_split(q_sp, k_minus_d_sp);
@@ -560,15 +582,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
                 var a_r = 0.0; if (ju + 2u < R && k + 1u < R) { a_r = ot_r[max(k, ju + 1u)]; }
                 gk = gk + ot_scale_f * (q * (exc - a_l - a_r));
             } else {
-                let xk = BOX[base + (sb + k) * na]; var d_ot = vec2<f32>(0.0); var pst = vec2<f32>(BOX[base + sb * na], 1.0);
+                let xk = LB(BOX[base + (sb + k) * na]); var d_ot = vec2<f32>(0.0);
+                // The running maxima repeat over most cuts, and so does their exponential.
+                var ref_x = select(ot_suf[0].x, ot_pre[0].x, k == 0u); var ex = exp_diff_split(xk, ref_x);
                 for (var cut = 0u; cut + 1u < R; cut++) {
-                    if (cut > 0u) { pst = lse_push(pst, BOX[base + (sb + cut) * na]); }
                     if (cut == ju) { continue; }
-                    let sst = ot_suffix_lse(base, sb, na, cut); let left = cut < ju;
-                    var sig: vec2<f32>;
-                    if (left) { sig = ot_sigmoid_split(pst.x, pst.y, sst.x, sst.y); } else { sig = ot_sigmoid_split(sst.x, sst.y, pst.x, pst.y); }
-                    let on_l = k <= cut; let ref_st = select(sst, pst, on_l);
-                    let term = mul_split(exp_diff_split(xk, ref_st.x), div_split(sig, norm_f32(ref_st.y)));
+                    let on_l = k <= cut; let left = cut < ju;
+                    let cut_x = select(ot_suf[cut].x, ot_pre[cut].x, on_l);
+                    if (cut_x != ref_x) { ref_x = cut_x; ex = exp_diff_split(xk, ref_x); }
+                    let term = mul_split(ex, select(ot_ws[cut], ot_wp[cut], on_l));
                     d_ot = add_split(d_ot, select(vec2<f32>(-term.x, term.y), term, left == on_l));
                 }
 // @if SAFE_SPLIT
@@ -581,7 +603,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
 // @if SAFE_SPLIT
             gk = gk + split_to_f32(acc_sp);
 // @endif
-            OUT[base + (sb + k) * na] = gk;
+            OUT[base + (sb + k) * na] = SB(gk);
         }
     }
 // @endif

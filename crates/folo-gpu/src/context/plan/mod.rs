@@ -406,7 +406,7 @@ impl GpuContext {
         });
     }
 
-    pub(super) fn record_taint(&self, why: &'static str) {
+    pub(crate) fn record_taint(&self, why: &'static str) {
         with_recorder(self, |rec| {
             rec.tainted.get_or_insert(why);
         });
