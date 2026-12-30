@@ -8,6 +8,7 @@ use folo_api::{
     BBox, DatasetFormat, DatasetIssue, DatasetStats, Histogram, ImageInfo, ImagePage, IssueSeverity, Split,
     Splits,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -55,27 +56,70 @@ impl Fingerprint {
             feed(dir.to_string_lossy().as_bytes());
             feed(&[u8::from(dir.exists())]);
             let mut visited = HashSet::new();
-            fingerprint_walk(dir, dir, exclude, &mut visited, &mut feed, &mut files, &mut bytes);
+            let top = Probe::of(dir, exclude);
+            fingerprint_walk(dir, dir, top, exclude, &mut visited, &mut feed, &mut files, &mut bytes);
         }
         Fingerprint { files, bytes, hash: format!("{h:016x}") }
     }
 }
 
+/// Folders with fewer entries than this are read on the calling thread.
+const PROBE_PAR_MIN: usize = 64;
+
+/// What [`fingerprint_walk`] needs from the file system about one path.
+enum Probe {
+    /// Excluded, or refused by the read guard: leaves no trace in the hash.
+    Skipped,
+    Dir,
+    File {
+        len: u64,
+        mtime: u128,
+    },
+    /// Neither a file nor a folder (a socket, a device).
+    Other,
+    /// Its metadata cannot be read (a dangling link).
+    Unreadable,
+}
+
+impl Probe {
+    fn of(p: &Path, exclude: &[PathBuf]) -> Probe {
+        if excluded(p, exclude) || !links::guard_allows_probe(p) {
+            return Probe::Skipped;
+        }
+        match std::fs::metadata(p) {
+            Ok(md) if md.is_dir() => Probe::Dir,
+            Ok(md) if md.is_file() => Probe::File { len: md.len(), mtime: mtime_nanos(&md) },
+            Ok(_) => Probe::Other,
+            Err(_) => Probe::Unreadable,
+        }
+    }
+
+    /// Probes the entries of one folder, in their order. This is nearly all of a fingerprint's time (one or two
+    /// system calls per file), so large folders use the rayon pool.
+    fn all(paths: &[PathBuf], exclude: &[PathBuf]) -> Vec<Probe> {
+        if paths.len() < PROBE_PAR_MIN {
+            return paths.iter().map(|p| Probe::of(p, exclude)).collect();
+        }
+        paths.par_iter().with_min_len(PROBE_PAR_MIN / 4).map(|p| Probe::of(p, exclude)).collect()
+    }
+}
+
+/// Feeds `cur` and everything below it to the hash, in sorted path order whatever order the probes finished in.
+#[allow(clippy::too_many_arguments)]
 fn fingerprint_walk(
     root: &Path,
     cur: &Path,
+    probe: Probe,
     exclude: &[PathBuf],
     visited: &mut HashSet<PathBuf>,
     feed: &mut impl FnMut(&[u8]),
     files: &mut u64,
     bytes: &mut u64,
 ) {
-    if excluded(cur, exclude) || !links::guard_allows_probe(cur) {
-        return;
-    }
     let rel = cur.strip_prefix(root).unwrap_or(cur);
-    match std::fs::metadata(cur) {
-        Ok(md) if md.is_dir() => {
+    match probe {
+        Probe::Skipped | Probe::Other => {}
+        Probe::Dir => {
             feed(rel.to_string_lossy().as_bytes());
             feed(b"/");
             if std::fs::canonicalize(cur).is_ok_and(|c| !visited.insert(c)) {
@@ -84,19 +128,19 @@ fn fingerprint_walk(
             let Ok(rd) = std::fs::read_dir(cur) else { return };
             let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-            for child in children {
-                fingerprint_walk(root, &child, exclude, visited, feed, files, bytes);
+            let probes = Probe::all(&children, exclude);
+            for (child, probe) in children.iter().zip(probes) {
+                fingerprint_walk(root, child, probe, exclude, visited, feed, files, bytes);
             }
         }
-        Ok(md) if md.is_file() => {
+        Probe::File { len, mtime } => {
             feed(rel.to_string_lossy().as_bytes());
-            feed(&md.len().to_le_bytes());
-            feed(&mtime_nanos(&md).to_le_bytes());
+            feed(&len.to_le_bytes());
+            feed(&mtime.to_le_bytes());
             *files += 1;
-            *bytes += md.len();
+            *bytes += len;
         }
-        Ok(_) => {}
-        Err(_) => {
+        Probe::Unreadable => {
             feed(rel.to_string_lossy().as_bytes());
             feed(b"!");
             feed(&[u8::from(std::fs::symlink_metadata(cur).is_ok())]);

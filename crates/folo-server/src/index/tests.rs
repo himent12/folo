@@ -326,3 +326,138 @@ fn list_images_slices_splits_and_filters_in_a_single_pass() {
         interleaved.list_images(&ImageQuery { split: Some(Split::Val), limit: 10, ..Default::default() });
     assert_eq!((page.total, id_files(&page)), (2, vec![("0", "v0.jpg"), ("2", "v1.jpg")]));
 }
+
+/// The definition of [`Fingerprint`], one path at a time. Cached indexes hold these hashes, so the parallel walk must
+/// give the same ones.
+fn serial_fingerprint(dirs: &[PathBuf], exclude: &[PathBuf]) -> Fingerprint {
+    fn walk(
+        root: &Path,
+        cur: &Path,
+        ex: &[PathBuf],
+        seen: &mut HashSet<PathBuf>,
+        out: &mut (Vec<u8>, u64, u64),
+    ) {
+        if excluded(cur, ex) {
+            return;
+        }
+        let rel = cur.strip_prefix(root).unwrap_or(cur).to_string_lossy().into_owned();
+        match std::fs::metadata(cur) {
+            Ok(md) if md.is_dir() => {
+                out.0.extend_from_slice(rel.as_bytes());
+                out.0.push(b'/');
+                if !seen.insert(std::fs::canonicalize(cur).unwrap()) {
+                    return;
+                }
+                let mut names: Vec<_> =
+                    std::fs::read_dir(cur).unwrap().map(|e| e.unwrap().file_name()).collect();
+                names.sort();
+                for n in names {
+                    walk(root, &cur.join(n), ex, seen, out);
+                }
+            }
+            Ok(md) => {
+                out.0.extend_from_slice(rel.as_bytes());
+                out.0.extend_from_slice(&md.len().to_le_bytes());
+                out.0.extend_from_slice(&mtime_nanos(&md).to_le_bytes());
+                (out.1, out.2) = (out.1 + 1, out.2 + md.len());
+            }
+            Err(_) => {
+                out.0.extend_from_slice(rel.as_bytes());
+                out.0.push(b'!');
+                out.0.push(u8::from(std::fs::symlink_metadata(cur).is_ok()));
+                if let Ok(to) = std::fs::read_link(cur) {
+                    out.0.extend_from_slice(to.to_string_lossy().as_bytes());
+                }
+                out.0.push(0);
+            }
+        }
+    }
+    let mut out = (Vec::new(), 0, 0);
+    for dir in dirs {
+        out.0.extend_from_slice(dir.to_string_lossy().as_bytes());
+        out.0.push(u8::from(dir.exists()));
+        walk(dir, dir, exclude, &mut HashSet::new(), &mut out);
+    }
+    Fingerprint { files: out.1, bytes: out.2, hash: format!("{:016x}", fnv1a(&out.0)) }
+}
+
+/// Folders below, at and above [`PROBE_PAR_MIN`], nested and empty ones, excluded files and (where the system lets
+/// this user make them) a dangling link and a link back to the root.
+fn fingerprint_tree(root: &Path) -> Vec<PathBuf> {
+    for (dir, n) in [
+        ("few", 3),
+        ("edge-1", PROBE_PAR_MIN - 1),
+        ("edge", PROBE_PAR_MIN),
+        ("many", 5 * PROBE_PAR_MIN + 7),
+        ("many/zz-nested", PROBE_PAR_MIN + 1),
+        ("empty", 0),
+    ] {
+        create_dir_all(root.join(dir)).unwrap();
+        for i in 0..n {
+            write(root.join(dir).join(format!("{i:04} \u{e9}.txt")), "x".repeat(i % 13)).unwrap();
+        }
+    }
+    write(root.join("many/cache.json"), "skipped").unwrap();
+    write(root.join("many/.cache.json.17.tmp"), "skipped too").unwrap();
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let _ = symlink_file(root.join("nowhere"), root.join("many/0100-dangling"));
+    let _ = symlink_dir(root, root.join("many/0101-loop"));
+    vec![root.join("many/cache.json"), root.join("edge")]
+}
+
+#[test]
+fn parallel_fingerprints_equal_the_serial_definition() {
+    let dir = tmp("fingerprint-parity");
+    let root = dir.join("data");
+    let exclude = fingerprint_tree(&root);
+    let lists = [
+        vec![root.clone()],
+        vec![root.join("many"), root.join("few"), root.join("missing"), root.join("empty")],
+        vec![root.join("few/0001 \u{e9}.txt")],
+        vec![],
+    ];
+    for dirs in &lists {
+        for ex in [&[][..], &exclude] {
+            assert_eq!(Fingerprint::of(dirs, ex), serial_fingerprint(dirs, ex), "{dirs:?} without {ex:?}");
+        }
+    }
+    assert_ne!(Fingerprint::of(&lists[0], &[]), Fingerprint::of(&lists[0], &exclude));
+
+    // Many requests may be due at once, for this dataset and for others.
+    let want = Fingerprint::of(&lists[0], &exclude);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| (0..5).for_each(|_| assert_eq!(Fingerprint::of(&lists[0], &exclude), want)));
+        }
+    });
+}
+
+#[test]
+fn fingerprints_see_every_kind_of_change_in_a_large_folder() {
+    let dir = tmp("fingerprint-changes");
+    let root = dir.join("data");
+    fingerprint_tree(&root);
+    let of = || Fingerprint::of(std::slice::from_ref(&root), &[]);
+    let file = root.join("many").join(format!("{:04} \u{e9}.txt", 4 * PROBE_PAR_MIN));
+    let mut last = of();
+    let mut changed = |what: &str| {
+        let now = of();
+        assert_ne!(now, last, "{what}");
+        last = now;
+    };
+    write(&file, "a longer text than before").unwrap();
+    changed("size");
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(past).unwrap();
+    changed("mtime");
+    std::fs::rename(&file, root.join("many/renamed.txt")).unwrap();
+    changed("name");
+    std::fs::remove_file(root.join("many/renamed.txt")).unwrap();
+    changed("removal");
+    create_dir_all(root.join("many/new")).unwrap();
+    changed("folder");
+    assert_eq!(of(), last);
+}

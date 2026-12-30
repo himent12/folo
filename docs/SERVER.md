@@ -130,7 +130,9 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
 ## Datasets, models and inference
 - The real store's datasets are read with folo-data (YOLO, COCO, and Pascal VOC auto-detected under `format: "auto"`)
   and indexed into a JSON cache under the data dir, invalidated by
-  file mtimes (`index.rs`, `Fingerprint`: file sizes and modification times under the dataset folder). On startup
+  file mtimes (`index.rs`, `Fingerprint`: file sizes and modification times under the dataset folder). A request for a
+  dataset last checked over 5 s ago takes its fingerprint again before it answers; folders of 64 entries or more are
+  read on the rayon pool and hashed in path order, so the hash does not depend on the threads. On startup
   `folo-index` checks and rebuilds registered datasets in parallel via rayon; image listings slice directly by split
   range and page in a single pass, and issue listings filter and count in a single pass.
 - Finished runs' checkpoints, `.folo` files under `<data dir>/models` and pulled published weights are its models
@@ -141,8 +143,9 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
   verified `folo.coco_fit` propagation on `f16` exports for both v1 and v2 models), and `GET /api/models`,
   `GET /api/models/{id}` and `GET /api/models/{id}/eval` support conditional weak-`ETag` (`304` / `412`) caching.
 - `POST /api/predict` and `POST /api/label/jobs/{id}/images` accept multipart requests up to 64 MiB.
-  Both handlers consume each buffered `image` field as a `Vec<u8>`. This lets `Bytes` reuse the field's
-  allocation when uniquely owned and copy when necessary. Label metadata has a separate 4 MiB limit.
+  `/predict` reads its `image` into one buffer reserved from the request's `Content-Length` (32 MiB at most, once the
+  first bytes are there). Labeling consumes each buffered `image` field as a `Vec<u8>`, which lets `Bytes` reuse the
+  field's allocation when uniquely owned and copy when necessary. Label metadata has a separate 4 MiB limit.
 - `/predict`, `/val`, and `/models/{id}/profile` (`routes/infer.rs`) share centralized checkpoint-aware preset
   resolution (`folo_vision::preset::resolve_inference` via `InferenceSpec`), keeping a single-flight LRU of loaded,
   fused `Predictor`s (`engine.rs`, `PREDICTOR_CACHE` models). `/api/health` and `/api/system` advertise
@@ -328,6 +331,30 @@ embedded start finds a `folo serve` that owns the data dir (and `--confine` is o
 instead. Tool calls go through the same `Store` methods as the HTTP handlers, and the tool schemas come from the
 `folo-api` types through schemars, so they match the HTTP API. `HttpStore` does not follow event streams: the MCP
 layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.md).
+
+## Serving latency
+`cargo bench -p folo-server --bench serving` starts servers on loopback ports and times whole requests from a plain
+socket client. Name sections to run only those: `-- sse predict json images recheck`. Medians of five runs, each
+alternated with the revision before the change (Windows 11, CPU inference with an untrained folo-n at 320 px, built with
+`--profile fast`, on a PC that was also compiling, so read the ratios rather than the milliseconds):
+
+| Request | Before | After |
+|---|---:|---:|
+| page of images, dataset due for a check, 10,000 images and label files | 588 ms | 72 ms |
+| the same with 1,000 images | 54.9 ms | 13.1 ms |
+| run metrics, gzip (888 KB of JSON) | 24.4 ms, 112 KB | 9.5 ms, 116 KB |
+| page of 1,000 images, gzip (340 KB of JSON) | 12.0 ms, 50.7 KB | 5.5 ms, 53.4 KB |
+| `/predict`, 4K BMP upload (24.9 MB) | 59.5 ms | 54.9 ms |
+| `/predict`, 4K JPEG upload (2.7 MB) | 40.8 ms | 41.2 ms |
+
+- **Checks** gain from parallel file system calls. The files were in the system's cache; a cold disk or a network share
+  was not measured.
+- **gzip** runs at level 4 (`GZIP_LEVEL` in `lib.rs`). Level 6, the library's default, took three times as long for
+  4-5% fewer bytes. Level 1 was faster still, but 48-64% larger than level 6.
+- **Uploads** gain only when they are large and uncompressed. For a JPEG, decoding and inference are nearly all of the
+  time.
+- **Live events** reached a loopback client in 0.1-0.2 ms (median) without `TCP_NODELAY`, so the plain HTTP listener does
+  not set it. Links with a real round trip were not measured.
 
 ## Tests
 `crates/folo-server/tests/` holds the integration tests, grouped into seven multi-file binaries plus three focused single-file binaries:

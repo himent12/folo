@@ -119,8 +119,14 @@ live next to the code (`src/**/tests.rs` and `mod tests` blocks). Each folder un
 
 The tests in `label_live.rs` are `#[ignore]`d: they need the CLI installed and signed in, and they spend tokens.
 Run one with `cargo test -p folo-server --test label_live -- --ignored --nocapture claude` (or `codex` /
-`antigravity`). The crate
-has no benchmarks; its one example, `examples/label_eval.rs`, measures agent labeling with the real CLIs on 60 COCO
+`antigravity`).
+
+`cargo bench -p folo-server --bench serving` (`benches/serving/`) times live events, `/predict` uploads, JSON answers,
+dataset images and dataset checks over loopback sockets; append `-- recheck json` for some of the sections. Set
+`FOLO_BENCH_MODEL` to a `.folo` file and `FOLO_BENCH_DEVICE` to a device to predict with something other than an
+untrained folo-n on the CPU. Results: [docs/SERVER.md](../../docs/SERVER.md#serving-latency).
+
+The crate's one example, `examples/label_eval.rs`, measures agent labeling with the real CLIs on 60 COCO
 val2017 photos (found, right, IoU, tokens, cost and time per setting: docs/LABELING.md, How good the labels are).
 
 ## Further reading
