@@ -1,9 +1,12 @@
 //! Paired GPU benchmark comparing legacy (unfused 2-pass norm + per-group LLRD AdamW + 16-pair EMA)
 //! against fused Wave-2 (`unscale_check_and_norm_many` + early-exit `scale_many` + heterogeneous LLRD
 //! `optimizer_step_many_hetero` + high-packing `ema_update_many`) on realistic ViT-detector layouts:
-//! - `folo2-l + dinov2_s_reg4`: 505 tensors, ~30.5M params, 14 LLRD depths (45 param groups)
-//! - `folo2-l + dinov2_b_reg4`: 505 tensors, ~95.0M params, 14 LLRD depths (45 param groups)
-//! - `dinov2_l-like 26-LLRD`:   805 tensors, ~52.0M params, 26 LLRD depths (81 param groups)
+//! - `folo2-l + dinov2_s_reg4`: 505 tensors, 31.65M params, 14 LLRD depths (45 param groups)
+//! - `folo2-l + dinov2_b_reg4`: 505 tensors, 96.33M params, 14 LLRD depths (45 param groups)
+//! - `folo2-l + 26-LLRD ViT`:    805 tensors, 56.69M params, 26 LLRD depths (81 param groups)
+//!
+//! Each `pair_bench!` sample times the legacy arm first and the fused arm second (the order is not randomised), so
+//! any order-dependent bias (clocks, caches) falls on the same arm every time.
 //!
 //! Run with: `cargo bench -p folo-gpu --bench optim_step`.
 

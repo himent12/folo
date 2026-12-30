@@ -520,11 +520,12 @@ impl Backend for GpuBackend {
         let bufs = self.storage_bufs(xs, ns)?;
         let n_part = optim::norm_partials_len(ns);
         let part = self.alloc(CoreDType::F32, n_part.max(1) * 2)?;
+        // Allocate the outputs before encoding: a failure here must not leave the gradients already unscaled.
+        let (fin, f1, f2) =
+            (self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?);
         let write_unscaled = factor != 1.0;
         optim::unscale_check_and_norm_many(&self.ctx, &bufs, factor, write_unscaled, None, part.raw())
             .core()?;
-        let (fin, f1, f2) =
-            (self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?, self.alloc(CoreDType::F32, 1)?);
         optim::reduce_scaled_norm_clip(
             &self.ctx,
             part.raw(),

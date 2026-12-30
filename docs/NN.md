@@ -109,8 +109,10 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   elements, then 1–2 reduction dispatches) pairs with early-exit `Tensor::scale_many_` (up to 30 buffers per
   dispatch, skipping gradient memory traffic on unclipped steps), with `Tensor::norm_partials_many` as fallback,
   and `global_grad_norm` uses `Tensor::scaled_norm_many` (falling back to host `f64` when `scale <= f32::MIN_POSITIVE`
-  for exact subnormals). The scaling equals the tensor ops bit for bit; the sum of squares adds the same
-  f32 terms in another (fixed) order.
+  for exact subnormals). On the legacy `norm_partials_many` path the maximum and the scaling equal the tensor
+  ops bit for bit, and the sum of squares adds the same f32 terms in another (fixed) order. The fused path unscales in
+  place and splits the clip factor differently (`f1` is a power of two, `f2` carries the rest), so it matches the CPU
+  reference within a tolerance (relative error `<= 1e-4`), not bit for bit.
 - **Cautious update masking (`optim/cautious.rs`):** opt-in per-group sign-aligned update masking (Liang et al. 2024)
   for `AdamW`, `Sgd`, and `MuSgd`: zeroes coordinates where the proposed update `u` disagrees in sign with the
   reference gradient `g` (`d = g + wd·p` for coupled SGD) and rescales active entries by `n / max(active, 1)` while

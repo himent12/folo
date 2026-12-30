@@ -15,6 +15,9 @@ use crate::Result;
 
 /// Prepared device-side norm reduction for two-phase mixed-precision unscale+clip
 /// ([`GradAccumulator::unscale_clip_device_prepare`] / [`DeviceUnscaleClip::apply`]).
+///
+/// On the fused GPU path the gradients are already unscaled in place when this is returned, so dropping it
+/// without calling `apply` skips only the clipping; on the legacy path it leaves them still scaled.
 pub struct DeviceUnscaleClip<'a> {
     acc: &'a mut GradAccumulator,
     plan: ClipPlan,
@@ -43,7 +46,9 @@ impl DeviceUnscaleClip<'_> {
 }
 
 enum ClipPlan {
+    /// `prepare` already unscaled the gradients in place; `(f1, f2)` only clip.
     Fused { finite: Tensor, f1: Tensor, f2: Tensor, max_norm: f64, pre: f32 },
+    /// Gradients are still scaled; `apply` folds the unscale factor `pre` into the clip factors.
     Legacy { r: Tensor, root: Tensor, h: Tensor, one: Tensor, max_norm: f64, pre: f32 },
 }
 
@@ -450,7 +455,9 @@ impl GradAccumulator {
     /// Two-phase GPU mixed-precision unscale+clip, phase 1: encodes the fused single-pass in-place unscale
     /// (`x *= inv_scale`), scaled L2-norm reduction, and clip-factor preparation without a host sync
     /// (falling back to the legacy two-pass `norm_partials_many` + folded-unscale path on backends without
-    /// `unscale_norm_clip_prepare`). Call [`DeviceUnscaleClip::apply`] to encode the conditional clip scaling.
+    /// `unscale_norm_clip_prepare`). The fused path has already unscaled the gradients in place when this returns;
+    /// the legacy path defers the unscale to `apply`. Call [`DeviceUnscaleClip::apply`] to encode the conditional
+    /// clip scaling.
     pub fn unscale_clip_device_prepare(
         &mut self,
         inv_scale: f32,
@@ -654,7 +661,7 @@ fn device_global_norm(bufs: &[&Tensor]) -> Result<Option<f64>> {
         }
         // `unscale_check_and_norm_many` clamps subnormal workgroup maxima to `f32::MIN_POSITIVE`;
         // fall back to exact host f64 whenever `scale <= f32::MIN_POSITIVE` (including FTZ zeroed sums).
-        if scale <= f32::MIN_POSITIVE || !sum_sq.is_finite() {
+        if scale <= f32::MIN_POSITIVE {
             return Ok(None);
         }
         return Ok(Some((scale as f64) * (sum_sq as f64).sqrt()));
