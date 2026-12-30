@@ -36,6 +36,7 @@ use super::{OmniModel, cast_dtype_device, check_tensor_spec, to_cpu_f32_vec};
 use crate::error::{OmniError, Result, builder_setters, check_fields, ensure_omni, pub_accessors};
 use crate::model::ops::match_dtype;
 use crate::model::{FoloOmniModel, OmniNeckFeatures};
+use crate::planner::deferred::download_many_to_host;
 
 /// Probability clamp epsilon used when computing binary Shannon entropy `-p ln p - (1 - p) ln(1 - p)`.
 const ENTROPY_PROB_EPS: f32 = 1e-6;
@@ -696,13 +697,9 @@ pub fn adapt_group_norm_affine<M: OmniModel>(
                 })
             })?;
 
-            let loss_val = scalar_f32(&loss, "adapt_group_norm_affine")?;
-            ensure_omni!(
-                loss_val.is_finite(),
-                "adapt_group_norm_affine: non-finite loss ({loss_val}) at step {step}"
-            );
-
-            let grads = loss.backward()?;
+            // The loss is read with the gradient norm, so a step waits for the device once.
+            let reported = loss.detach();
+            let grads = loss.backward_consuming()?;
 
             let mut norm_sq_t: Option<Tensor> = None;
             let mut step_grads: Vec<(usize, Tensor)> = Vec::with_capacity(target_params.len());
@@ -714,8 +711,16 @@ pub fn adapt_group_norm_affine<M: OmniModel>(
                 }
             }
 
-            if let Some(nsq_t) = norm_sq_t {
-                let norm_sq = scalar_f32(&nsq_t, "adapt_group_norm_affine")?;
+            let scalars: Vec<&Tensor> = [&reported].into_iter().chain(&norm_sq_t).collect();
+            let host = download_many_to_host(&scalars)?;
+            let loss_val = scalar_f32(&host[0], "adapt_group_norm_affine")?;
+            ensure_omni!(
+                loss_val.is_finite(),
+                "adapt_group_norm_affine: non-finite loss ({loss_val}) at step {step}"
+            );
+
+            if let Some(nsq_t) = host.get(1) {
+                let norm_sq = scalar_f32(nsq_t, "adapt_group_norm_affine")?;
                 ensure_omni!(
                     norm_sq.is_finite(),
                     "adapt_group_norm_affine: non-finite gradient norm ({norm_sq}) at step {step}"

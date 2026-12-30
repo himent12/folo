@@ -22,6 +22,58 @@ pub fn sync(dev: Device) {
     }
 }
 
+/// GPU work and peak memory since [`WorkMeter::start`]. Reports nothing on the CPU.
+pub struct WorkMeter(Option<(folo_gpu::GpuContext, folo_gpu::WorkStats)>);
+
+impl WorkMeter {
+    pub fn start(dev: Device) -> Self {
+        sync(dev);
+        Self(folo_gpu::context_for(dev).map(|ctx| {
+            ctx.reset_peak_memory();
+            let _ = ctx.profile_take();
+            let stats = ctx.work_stats();
+            (ctx, stats)
+        }))
+    }
+
+    /// Waits, submissions and dispatches per call, with the peak of the memory lent out by the pool.
+    /// `FOLO_GPU_PROFILE=1` also prints the slowest kernels to standard error.
+    pub fn report(self, calls: u64) -> String {
+        let Some((ctx, b)) = self.0 else { return String::new() };
+        let a = ctx.work_stats();
+        let per = |n: u64| n as f64 / calls.max(1) as f64;
+        let rows = ctx.profile_take();
+        if !rows.is_empty() {
+            let total: f64 = rows.iter().map(|r| r.ms).sum();
+            eprintln!("  GPU {:.3} ms per call in {} kernels", total / calls.max(1) as f64, rows.len());
+        }
+        for r in rows.iter().take(30) {
+            eprintln!("  {:8.3} ms x{:<6.1} {}", r.ms / calls.max(1) as f64, per(r.count), r.label);
+        }
+        format!(
+            " waits={:.1} submits={:.1} dispatches={:.0} peak={:.1}MiB",
+            per(a.spin_waits + a.blocked_waits - b.spin_waits - b.blocked_waits),
+            per(a.submissions - b.submissions),
+            per(a.dispatches - b.dispatches),
+            ctx.take_peak_memory().peak_live_bytes as f64 / (1 << 20) as f64
+        )
+    }
+}
+
+/// FNV-style hash of raw bits. Equal hashes mean two revisions computed bit-identical results.
+pub fn mix(hash: &mut u64, bits: u64) {
+    *hash = (*hash ^ bits).wrapping_mul(0x100_0000_01b3);
+}
+
+/// [`mix`] over every named tensor of `module`.
+pub fn module_hash(module: &dyn Module) -> u64 {
+    let mut hash = 0;
+    for t in module.named_tensors() {
+        to_f32_vec(&t.tensor).into_iter().for_each(|v| mix(&mut hash, u64::from(v.to_bits())));
+    }
+    hash
+}
+
 pub fn measure_ms(dev: Device, warmup: usize, iters: usize, mut f: impl FnMut(usize)) -> f64 {
     for i in 0..warmup {
         f(i);

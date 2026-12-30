@@ -73,6 +73,15 @@ fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: V
     CachedRlEpisode::new(ep, vec![0.5; num_frames * fdim], fdim, mode, Some(rews), 1.0)
 }
 
+/// Give the first target critic a random output layer, so its values depend on the features.
+fn perturb_critics(ac: &OmniActorCritic) {
+    let tensors = ac.active_target_critics_module().named_tensors();
+    let w = &tensors.iter().find(|nt| nt.name == "0.out.weight").unwrap().tensor;
+    let mut rng = Rng::seed(7);
+    let vals = (0..w.numel()).map(|_| rng.uniform(-0.5, 0.5)).collect();
+    w.copy_from(&Tensor::from_vec(vals, w.dims()).unwrap()).unwrap();
+}
+
 #[test]
 fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
     let fdim = 6;
@@ -96,25 +105,17 @@ fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
 
     let _ng = no_grad();
     cached.features[fdim..2 * fdim].fill(-1.0);
-    for ac in [&q_ac, &v_ac] {
-        let w = ac
-            .active_target_critics_module()
-            .named_tensors()
-            .into_iter()
-            .find(|nt| nt.name == "0.out.weight")
-            .unwrap()
-            .tensor;
-        let mut rng = Rng::seed(7);
-        let vals = (0..w.numel()).map(|_| rng.uniform(-0.5, 0.5)).collect();
-        w.copy_from(&Tensor::from_vec(vals, w.dims()).unwrap()).unwrap();
-    }
+    [&q_ac, &v_ac].into_iter().for_each(perturb_critics);
     let obs = Tensor::from_slice(&cached.features, [3, fdim]).unwrap();
     let vals = q_ac.predict_target_value(&obs).unwrap().to_vec::<f32>().unwrap();
     assert!(vals[1].abs() > 1e-3 && (vals[1] - vals[0]).abs() > 1e-3);
     let mut truncated = cached.clone();
     truncated.episode.dones[0] = DoneFlag::Truncated;
     let sample_b = |eps: &[CachedRlEpisode], ac: &OmniActorCritic| {
-        sample_offline_critic_batch(eps, ac, 32, 0.9, 0.95, Device::Cpu, &mut Rng::seed(7)).unwrap().unwrap()
+        let draw = OfflineCriticDraw::sample(eps, ac, 32, 0.95, Device::Cpu, &mut Rng::seed(7));
+        let draw = draw.unwrap().unwrap();
+        let host = draw.bootstrap().to_vec();
+        draw.finish(eps, &host, 0.9, 0.95).unwrap()
     };
     let batch = sample_b(&[cached.clone(), truncated], &q_ac);
     for (act, tgt) in batch
@@ -147,6 +148,39 @@ fn offline_q_targets_use_one_step_and_value_traces_keep_sample_order() {
         assert!((tgt - exp).abs() < 1e-4);
     }
     assert!(seen.into_iter().all(|s| s));
+}
+
+#[test]
+fn long_value_traces_span_chunks_and_match_whole_episode_returns() {
+    let (fdim, frames, lambda) = (4, 900, 0.95);
+    let mode = OmniRlFeatureMode::LegacyPool;
+    let episodes = [0, 1].map(|e| {
+        let rewards = (0..frames - 1).map(|t| ((t * 7 + e * 3) % 11) as f32 * 0.1).collect();
+        let mut cached = dummy_cached(frames, fdim, mode, rewards);
+        cached.features = (0..frames * fdim).map(|i| ((i + e) % 13) as f32 * 0.1 - 0.6).collect();
+        cached
+    });
+    let cfg = OmniActorCriticConfig { feature_dim: fdim, hidden_dim: 8, num_layers: 1, ..Default::default() };
+    let ac = OmniActorCritic::new(cfg, &mut Rng::seed(1)).unwrap();
+    perturb_critics(&ac);
+
+    let _ng = no_grad();
+    let draw = OfflineCriticDraw::sample(&episodes, &ac, 32, lambda, Device::Cpu, &mut Rng::seed(7));
+    let draw = draw.unwrap().unwrap();
+    let (coords, host) = (draw.coords.clone(), draw.bootstrap().to_vec());
+    assert_eq!(host.len(), 2);
+    assert_eq!(host[0].dims(), [TRACE_CHUNK]);
+    let targets = draw.finish(&episodes, &host, 0.9, lambda).unwrap().targets.to_vec::<f32>().unwrap();
+    let returns = episodes.each_ref().map(|cached| {
+        let obs = Tensor::from_slice(&cached.features, [frames, fdim]).unwrap();
+        let values = ac.predict_target_value(&obs).unwrap().to_vec::<f32>().unwrap();
+        let rewards = cached.scored_rewards.as_ref().unwrap();
+        compute_lambda_returns(rewards, &cached.episode.dones, &values, 0.9, lambda).unwrap()
+    });
+    for (&(e, t), got) in coords.iter().zip(targets) {
+        let want = returns[e][t];
+        assert!((got - want).abs() < 1e-4, "episode {e} step {t}: {got} vs {want}");
+    }
 }
 
 #[test]

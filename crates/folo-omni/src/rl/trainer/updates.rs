@@ -2,15 +2,17 @@
 //! PPO-clipped trust region, vanilla PG, BC anchor, and MPC distillation) gradient steps for
 //! [`super::OmniRlTrainer`].
 
-use folo_core::{Device, Tensor, no_grad, with_autocast};
+use folo_core::{Tensor, no_grad, with_autocast};
 use folo_data::world::Action;
 use folo_nn::amp::GradScaler;
 use folo_nn::optim::{GradAccumulator, Optimizer};
 
 use crate::engine::OmniModel;
 use crate::error::{OmniError, Result};
+use crate::model::fast_infer::host_tensor_to_f32_vec;
+use crate::planner::deferred::download_many_to_host;
+use crate::train::window::unscale_and_read;
 
-use super::super::dist::move_to;
 use super::super::episodes::OfflineCriticBatch;
 use super::super::model::expected_q_actor_loss;
 use super::{OmniRlTrainer, ranking};
@@ -30,41 +32,67 @@ impl ActorSignal {
     }
 }
 
-fn scalar_to_f32(t: &Tensor) -> Result<f32> {
-    Ok(move_to(t.clone(), Device::Cpu)?.item::<f32>()?)
+/// Loss and metric of one optimizer step, and whether the parameters changed.
+struct StepOutcome {
+    loss: f32,
+    /// `0.0` when the step reports no metric.
+    metric: f32,
+    applied: bool,
 }
 
+/// Backpropagate `loss`, freeing its graph, and update the parameters if the loss and every gradient are
+/// finite.
+///
+/// A GPU waits once: `loss` and the detached scalar `metric` are read with the finite flag of the unscaled
+/// gradients. The CPU reads the loss first and skips the backward pass of a non-finite one.
 fn step_accum_opt(
-    loss: &Tensor,
-    finite_loss: bool,
+    mut loss: Tensor,
+    metric: Option<Tensor>,
     scaler: Option<&mut GradScaler>,
     acc: &mut GradAccumulator,
     opt: &mut impl Optimizer,
     grad_clip: f32,
-) -> Result<bool> {
-    let res = (|| -> Result<bool> {
-        if finite_loss {
-            let scaled = match scaler.as_deref() {
-                Some(sc) => loss.mul_scalar(sc.scale() as f32)?,
-                None => loss.clone(),
-            };
-            acc.add(&scaled.backward()?)?;
+) -> Result<StepOutcome> {
+    let (device, reported) = (loss.device(), loss.detach());
+    let scalars: Vec<&Tensor> = [&reported].into_iter().chain(metric.as_ref()).collect();
+    let read = |host: Vec<Tensor>| -> Result<(f32, f32)> {
+        let mut values = host.iter().map(|t| -> Result<f32> { Ok(host_tensor_to_f32_vec(t)?[0]) });
+        Ok((values.next().expect("loss")?, values.next().transpose()?.unwrap_or(0.0)))
+    };
+    let result = (|| -> Result<StepOutcome> {
+        let early = device.is_cpu().then(|| read(download_many_to_host(&scalars)?)).transpose()?;
+        let (scale, inv_scale) =
+            scaler.as_deref().map_or((None, 1.0), |sc| (Some(sc.scale() as f32), sc.inv_scale()));
+        if early.is_none_or(|(value, _)| value.is_finite()) {
+            if let Some(scale) = scale {
+                loss = loss.mul_scalar(scale)?;
+            }
+            acc.add_owned(loss.backward_consuming()?)?;
         }
         let clip = f64::from(grad_clip);
-        let finite = if let Some(sc) = scaler {
-            let ok = finite_loss && acc.unscale_clip(sc.inv_scale(), clip)?;
-            sc.update(!ok);
-            ok
-        } else {
-            finite_loss && acc.unscale_clip(1.0, clip)?
+        let ((loss, metric), applied) = match unscale_and_read(acc, device, inv_scale, clip, &scalars)? {
+            Some((host, finite)) => {
+                let values = read(host)?;
+                (values, values.0.is_finite() && finite)
+            }
+            None => {
+                let values = match early {
+                    Some(values) => values,
+                    None => read(download_many_to_host(&scalars)?)?,
+                };
+                (values, values.0.is_finite() && acc.unscale_clip(inv_scale, clip)?)
+            }
         };
-        if finite {
+        if let Some(scaler) = scaler {
+            scaler.update(!applied);
+        }
+        if applied {
             opt.step(acc)?;
         }
-        Ok(finite)
+        Ok(StepOutcome { loss, metric, applied })
     })();
     acc.zero();
-    res
+    result
 }
 
 fn mean_tensors(list: Vec<Tensor>) -> Result<Tensor> {
@@ -100,6 +128,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         v_target_t: &Tensor,
         q_target_all_flat: Option<&Tensor>,
         weights_t: &Tensor,
+        policy_probs: Option<&Tensor>,
         offline_batch: Option<&OfflineCriticBatch>,
     ) -> Result<(f32, f32, bool)> {
         let use_q = self.actor_critic.config().use_q_critic;
@@ -108,12 +137,6 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let mut last_mean_val = 0.0f32;
         let mut any_ok = false;
 
-        let policy_probs_det = if use_q {
-            let _ng = no_grad();
-            Some(with_autocast(false, || self.actor_critic.forward_actor(imag_feats)?.discrete_probs())?)
-        } else {
-            None
-        };
         let w_all = if use_q && self.cfg.critic_slow_reg > 0.0 && q_target_all_flat.is_some() {
             let hb = imag_feats.dims()[0];
             let na = self.actor_critic.q_critics.as_ref().expect("q_critics active").num_actions();
@@ -124,7 +147,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
         for epoch in 0..epochs {
             let is_last_epoch = epoch + 1 == epochs;
-            let mut mean_val_out = 0.0f32;
+            let mut mean_value = None;
             let loss_tensor = with_autocast(self.cfg.amp, || -> Result<Tensor> {
                 let logits_list = if use_q {
                     self.actor_critic.forward_q_critic_logits(imag_feats)?
@@ -175,7 +198,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     if is_last_epoch {
                         let _ng = no_grad();
                         if use_q {
-                            let probs = policy_probs_det.as_ref().expect("policy probs cached");
+                            let probs = policy_probs.expect("policy probabilities for Q critics");
                             let q_dec = self.actor_critic.decode_q_critic_logits(&logits.detach())?;
                             decoded_vs.push(with_autocast(false, || -> Result<_> {
                                 Ok(probs.mul(&q_dec)?.sum(1, false)?)
@@ -188,8 +211,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
                 if is_last_epoch {
                     let _ng = no_grad();
-                    mean_val_out =
-                        scalar_to_f32(&self.actor_critic.aggregate_values(&decoded_vs)?.mean_all()?)?;
+                    mean_value = Some(self.actor_critic.aggregate_values(&decoded_vs)?.mean_all()?);
                 }
 
                 let mut total = mean_tensors(per_critic)?;
@@ -221,18 +243,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 Ok(total)
             })?;
 
-            let loss_val = scalar_to_f32(&loss_tensor)?;
-            let ok = step_accum_opt(
-                &loss_tensor,
-                loss_val.is_finite(),
+            let step = step_accum_opt(
+                loss_tensor,
+                mean_value,
                 self.critic_scaler.as_mut(),
                 &mut self.critic_acc,
                 &mut self.critic_opt,
                 self.cfg.grad_clip,
             )?;
-            last_loss_val = loss_val;
-            last_mean_val = mean_val_out;
-            any_ok |= ok;
+            (last_loss_val, last_mean_val) = (step.loss, step.metric);
+            any_ok |= step.applied;
         }
 
         Ok((last_loss_val, last_mean_val, any_ok))
@@ -245,6 +265,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         flat_disc_idx: Option<&Tensor>,
         flat_raw_u: Option<&Tensor>,
         weights_t: &Tensor,
+        policy_probs: Option<&Tensor>,
         signal: &ActorSignal,
         bc_batch: Option<&(Tensor, Vec<Action>)>,
         mpc_distill_batch: Option<&(Tensor, Vec<Action>)>,
@@ -254,25 +275,15 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         let ppo_clip = self.cfg.ppo_clip_eps;
         let return_scale = self.actor_critic.return_normalizer.scale();
 
-        let (q_values_det, pi_old_det, old_log_probs_det) = {
-            let _ng = no_grad();
-            with_autocast(false, || -> Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
-                if use_q {
-                    let q = self.actor_critic.predict_q_values(imag_feats)?.detach();
-                    let pi_old = self.actor_critic.forward_actor(imag_feats)?.discrete_probs()?.detach();
-                    Ok((Some(q), Some(pi_old), None))
-                } else if ppo_clip > 0.0 || signal.ranking.is_some() {
-                    let dist0 = self.actor_critic.forward_actor(imag_feats)?;
-                    Ok((
-                        None,
-                        None,
-                        Some(self.sampled_log_probs(&dist0, flat_disc_idx, flat_raw_u)?.detach()),
-                    ))
-                } else {
-                    Ok((None, None, None))
-                }
-            })?
-        };
+        let q_values_det = use_q
+            .then(|| -> Result<Tensor> {
+                let _ng = no_grad();
+                with_autocast(false, || Ok(self.actor_critic.predict_q_values(imag_feats)?.detach()))
+            })
+            .transpose()?;
+        // The rollout policy is the actor before its first update, which is the policy of the first epoch.
+        let want_old_log_probs = !use_q && (ppo_clip > 0.0 || signal.ranking.is_some());
+        let mut old_log_probs: Option<Tensor> = None;
 
         let guidance = self
             .relation_prior
@@ -284,7 +295,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
 
         for epoch in 0..ppo_epochs {
             let is_last_epoch = epoch + 1 == ppo_epochs;
-            let mut mean_ent_out = 0.0f32;
+            let mut mean_entropy = None;
             let loss_tensor = with_autocast(false, || -> Result<Tensor> {
                 let dist = self.actor_critic.forward_actor(imag_feats)?;
                 let mut total = if use_q {
@@ -292,17 +303,14 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     let (q_loss, ent_mean) = expected_q_actor_loss(
                         &dist,
                         q_vals,
-                        pi_old_det.as_ref(),
+                        policy_probs,
                         return_scale,
                         self.cfg.entropy_coef,
                         ppo_clip,
                         self.cfg.normalize_advantage_std,
                         Some(weights_t),
                     )?;
-                    if is_last_epoch {
-                        let _ng = no_grad();
-                        mean_ent_out = scalar_to_f32(&ent_mean)?;
-                    }
+                    mean_entropy = is_last_epoch.then_some(ent_mean);
                     signal.with_ranking(q_loss, || {
                         dist.log_prob_discrete(flat_disc_idx.expect("discrete action indices for Q critics"))
                     })?
@@ -313,11 +321,13 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                         (self.cfg.entropy_coef > 0.0 || is_last_epoch).then(|| dist.entropy()).transpose()?;
                     if is_last_epoch && let Some(ref ent) = entropy {
                         let _ng = no_grad();
-                        mean_ent_out = scalar_to_f32(&ent.detach().mean_all()?)?;
+                        mean_entropy = Some(ent.detach().mean_all()?);
                     }
                     // Subtracting the rollout log density cancels the squash Jacobian
                     // and action bounds even when the mean is far from zero.
-                    let relative = old_log_probs_det.as_ref().map(|old| log_probs.sub(old)).transpose()?;
+                    let relative = want_old_log_probs
+                        .then(|| log_probs.sub(old_log_probs.get_or_insert_with(|| log_probs.detach())))
+                        .transpose()?;
                     let pg_loss = if ppo_clip > 0.0 {
                         let ratio =
                             relative.as_ref().expect("old policy for PPO").clamp(-20.0, 20.0)?.exp()?;
@@ -358,19 +368,129 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                 Ok(total)
             })?;
 
-            let loss_val = scalar_to_f32(&loss_tensor)?;
-            step_accum_opt(
-                &loss_tensor,
-                loss_val.is_finite(),
+            let step = step_accum_opt(
+                loss_tensor,
+                mean_entropy,
                 None,
                 &mut self.actor_acc,
                 &mut self.actor_opt,
                 self.cfg.grad_clip,
             )?;
-            last_loss_val = loss_val;
-            last_ent_val = mean_ent_out;
+            (last_loss_val, last_ent_val) = (step.loss, step.metric);
         }
 
         Ok((last_loss_val, last_ent_val))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::{Device, Tensor};
+    use folo_nn::amp::GradScaler;
+    use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, ParamGroup};
+
+    use super::{StepOutcome, step_accum_opt};
+    use crate::test_util::{private_gpu_with, tensor_bits};
+
+    fn on(values: &[f32], dev: Device) -> Tensor {
+        Tensor::from_slice(values, [values.len()]).unwrap().to_device(dev).unwrap()
+    }
+
+    /// Two parameters with the loss `mean((a * x)^2) + sum(sqrt(b))` and the metric `mean(a^2)`.
+    struct Problem {
+        params: [Tensor; 2],
+        acc: GradAccumulator,
+        opt: AdamW,
+        scaler: Option<GradScaler>,
+    }
+
+    impl Problem {
+        fn new(dev: Device, b: f32, amp: bool) -> Self {
+            let params = [on(&[0.5, -1.25, 2.0], dev), on(&[b, 4.0], dev)].map(Tensor::requires_grad_);
+            let named = params.iter().enumerate().map(|(i, p)| (format!("p{i}"), p.clone())).collect();
+            let group = ParamGroup::new("all", named);
+            Self {
+                acc: GradAccumulator::new(&params),
+                opt: AdamW::new(vec![group]).unwrap(),
+                scaler: amp.then(GradScaler::new),
+                params,
+            }
+        }
+
+        fn loss(&self, x: f32) -> (Tensor, Tensor) {
+            let [a, b] = &self.params;
+            let square = a.mul_scalar(x).unwrap().square().unwrap().mean_all().unwrap();
+            let loss = square.add(&b.sqrt().unwrap().sum_all().unwrap()).unwrap();
+            (loss, a.detach().square().unwrap().mean_all().unwrap())
+        }
+
+        fn step(&mut self, x: f32, clip: f32) -> StepOutcome {
+            let (loss, metric) = self.loss(x);
+            let scaler = self.scaler.as_mut();
+            step_accum_opt(loss, Some(metric), scaler, &mut self.acc, &mut self.opt, clip).unwrap()
+        }
+
+        /// The same step with a kept graph, copied gradients and one readback per value.
+        fn reference(&mut self, x: f32, clip: f32) -> StepOutcome {
+            let (loss, metric) = self.loss(x);
+            let read = |t: &Tensor| t.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
+            let (value, metric) = (read(&loss.detach()), read(&metric));
+            let mut applied = value.is_finite();
+            if applied {
+                let scale = self.scaler.as_ref().map(|s| s.scale() as f32);
+                let scaled = scale.map_or(loss.clone(), |s| loss.mul_scalar(s).unwrap());
+                self.acc.add(&scaled.backward().unwrap()).unwrap();
+                let inv = self.scaler.as_ref().map_or(1.0, GradScaler::inv_scale);
+                applied = self.acc.unscale_clip(inv, f64::from(clip)).unwrap();
+            }
+            if let Some(scaler) = &mut self.scaler {
+                scaler.update(!applied);
+            }
+            if applied {
+                self.opt.step(&self.acc).unwrap();
+            }
+            self.acc.zero();
+            StepOutcome { loss: value, metric, applied }
+        }
+
+        fn state(&self) -> (Vec<Vec<u32>>, Option<(f64, u64)>) {
+            let scaler = self.scaler.as_ref().map(|s| (s.scale(), s.skipped_steps()));
+            (self.params.iter().map(tensor_bits).collect(), scaler)
+        }
+    }
+
+    #[test]
+    fn one_wait_step_matches_separate_readbacks_and_rejects_bad_values() {
+        let gpu = private_gpu_with(248, None);
+        let devices = [Some(Device::Cpu), gpu.as_ref().map(|(dev, _)| *dev)];
+        for dev in devices.into_iter().flatten() {
+            for (clip, amp) in [(0.0, false), (0.0, true), (0.05, false), (0.05, true), (1e6, true)] {
+                // b = 1 steps with a finite loss, a NaN loss and a finite loss again. b = 0 keeps the loss
+                // finite, but sqrt at zero makes the gradient of every step infinite.
+                for (b, xs) in [(1.0, [0.7, f32::NAN, -1.1]), (0.0, [0.7, 0.2, -1.1])] {
+                    let (mut p, mut q) = (Problem::new(dev, b, amp), Problem::new(dev, b, amp));
+                    for x in xs {
+                        let waits = || {
+                            gpu.as_ref().map_or(0, |(_, ctx)| {
+                                let w = ctx.work_stats();
+                                w.spin_waits + w.blocked_waits
+                            })
+                        };
+                        let before = waits();
+                        let got = p.step(x, clip);
+                        // A download that has already arrived counts as no wait.
+                        assert!(waits() - before <= u64::from(!dev.is_cpu()), "{dev:?}");
+                        let want = q.reference(x, clip);
+                        let label = format!("{dev:?} clip {clip} amp {amp} b {b} x {x}");
+                        assert_eq!(got.applied, want.applied, "{label}");
+                        assert_eq!(got.applied, x.is_finite() && b > 0.0, "{label}");
+                        assert_eq!(got.loss.to_bits(), want.loss.to_bits(), "{label}");
+                        assert_eq!(got.metric.to_bits(), want.metric.to_bits(), "{label}");
+                        assert_eq!(p.state(), q.state(), "{label}");
+                        assert!(!p.acc.has_grads(), "{label}");
+                    }
+                }
+            }
+        }
     }
 }

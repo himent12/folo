@@ -17,12 +17,10 @@ use crate::planner::{ObjectAwareBranchScorer, OmniPlanner};
 
 use super::super::dist::move_to;
 use super::super::episodes::{
-    OmniRlEpisode, pack_action_history_tensors, pack_cached_features_tensor, pack_context_tensors,
-    sample_offline_bc_batch, sample_offline_critic_batch, sample_prioritized_transition_coords,
+    OfflineCriticDraw, OmniRlEpisode, pack_action_history_tensors, pack_cached_features_tensor,
+    pack_context_tensors, sample_offline_bc_batch, sample_prioritized_transition_coords,
 };
-use super::super::features::{
-    extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
-};
+use super::super::features::extract_rl_features_from_batched_state_mode;
 use super::super::model::validate_action_space_compat;
 use super::super::returns::{compute_imagination_lambda_returns, compute_survival_weights};
 use super::updates::ActorSignal;
@@ -107,7 +105,8 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         //      intermediate state `1..H` between policy features and the following dynamics step via
         //      `prepare_imagination`/`step_imagination`.
         //    - Rewards, done logits and candidate boxes stay on the device and share one download with
-        //      curiosity and target critic values, or one per full `ScoreQueue` on longer horizons.
+        //      curiosity, target critic and logged bootstrap values, or one per full `ScoreQueue` on
+        //      longer horizons.
         let sample_cfg = self.cfg.sample;
         let needs_dets = self.scorer.needs_detections();
         let emit_future = needs_dets || self.cfg.use_future_pyramid_features;
@@ -192,13 +191,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
                     })?;
                     let eng = self.engine();
                     let prev_n3_ref = eng.state().prev_n3.as_ref().or(prev_future_f3.as_ref());
-                    let next_f = extract_rl_features_from_future_mode(
-                        eng.omni_model(),
-                        fp,
-                        prev_n3_ref,
-                        eng.state().memory.as_ref(),
-                        feature_mode,
-                    )?;
+                    let next_f = eng.future_policy_features(fp, prev_n3_ref, feature_mode)?;
                     prev_future_f3 = Some(fp.f3.detach());
                     match_dtype(next_f.as_tensor(), DType::F32)?.detach()
                 } else if step_h + 1 < h
@@ -265,9 +258,25 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             (curiosity_dev, v_packed, q_flat, q_na)
         };
 
-        let extra: Vec<&Tensor> =
-            [&v_packed_dev].into_iter().chain(curiosity_dev_opt.as_ref().map(|(_, t)| t)).collect();
-        let (scores, extra) = scores.drain(&extra)?;
+        // Draw the logged critic batch now so its bootstrap values join the download. Nothing before the
+        // critic update draws from `self.rng` or changes the target critics. The draw uses a copy of the
+        // generator, so a rollout whose scores turn out invalid leaves `self.rng` where it was.
+        let mut draw_rng = self.rng.clone();
+        let offline = (self.cfg.offline_critic_weight > 0.0)
+            .then(|| {
+                let (ac, lambda) = (&self.actor_critic, self.cfg.lambda);
+                OfflineCriticDraw::sample(&self.episodes, ac, b, lambda, dev, &mut draw_rng)
+            })
+            .transpose()?
+            .flatten();
+
+        let extra: Vec<&Tensor> = [&v_packed_dev]
+            .into_iter()
+            .chain(curiosity_dev_opt.as_ref().map(|(_, t)| t))
+            .chain(offline.iter().flat_map(OfflineCriticDraw::bootstrap))
+            .collect();
+        let (scores, mut extra) = scores.drain(&extra)?;
+        let offline_values = extra.split_off(1 + usize::from(curiosity_dev_opt.is_some()));
         record_scores(&self.scorer, scores, &mut step_rewards, &mut step_alives)?;
 
         let surv_weights = compute_survival_weights(&step_alives, self.cfg.gamma)?;
@@ -371,20 +380,17 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         if let Some(ref qc) = self.actor_critic.q_critics {
             qc.train();
         }
-        let offline_batch = (self.cfg.offline_critic_weight > 0.0)
+        self.rng = draw_rng;
+        let offline_batch = offline
+            .map(|draw| draw.finish(&self.episodes, &offline_values, self.cfg.gamma, self.cfg.lambda))
+            .transpose()?;
+        // The critic update leaves the actor alone, so both updates share the rollout policy.
+        let policy_probs = use_q_critic
             .then(|| {
-                sample_offline_critic_batch(
-                    &self.episodes,
-                    &self.actor_critic,
-                    b,
-                    self.cfg.gamma,
-                    self.cfg.lambda,
-                    dev,
-                    &mut self.rng,
-                )
+                let _ng = no_grad();
+                with_autocast(false, || self.actor_critic.forward_actor(&imag_feats)?.discrete_probs())
             })
-            .transpose()?
-            .flatten();
+            .transpose()?;
         let (critic_loss_val, mean_critic_val, critic_ok) = self.step_critic(
             &imag_feats,
             flat_disc_idx.as_ref(),
@@ -392,6 +398,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             &v_target_t,
             target_q_all_flat.as_ref(),
             &weights_t,
+            policy_probs.as_ref(),
             offline_batch.as_ref(),
         )?;
 
@@ -405,6 +412,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
             flat_disc_idx.as_ref(),
             flat_raw_u.as_ref(),
             &weights_t,
+            policy_probs.as_ref(),
             &signal,
             bc_batch.as_ref(),
             mpc_distill_batch.as_ref(),
@@ -560,6 +568,7 @@ fn whiten_in_place(vals: &mut [f32]) {
 mod tests {
     use folo_core::rng::Rng;
     use folo_data::world::{ActionSpace, DoneFlag};
+    use folo_nn::Module;
     use folo_world::{OdeSolver, SampleConfig};
 
     use crate::model::FoloOmniModel;
@@ -568,7 +577,7 @@ mod tests {
 
     use super::OmniRlTrainer;
 
-    fn run_hits(object_prior: bool, use_future_feats: bool, horizon: usize, iters: usize) -> u64 {
+    fn trainer(object_prior: bool, tcfg: OmniRlTrainConfig) -> OmniRlTrainer<FoloOmniModel> {
         let mut rng = Rng::seed(1409);
         let mcfg = tiny_disc_cfg(2).with_reward_done(true).with_object_prior(object_prior);
         let model = FoloOmniModel::new(mcfg.clone(), &mut rng).unwrap();
@@ -588,14 +597,16 @@ mod tests {
             rewards: Some(vec![0.1, 0.2, 0.3]),
             dones: vec![DoneFlag::Running; 3],
         };
+        let tcfg = tcfg.with_batch_size(2).with_sample(SampleConfig::new(OdeSolver::Euler, 1)).with_seed(99);
+        OmniRlTrainer::from_episodes(model, ac, space, tcfg, vec![ep]).unwrap()
+    }
+
+    fn run_hits(object_prior: bool, use_future_feats: bool, horizon: usize, iters: usize) -> u64 {
         let tcfg = OmniRlTrainConfig::default()
             .with_iterations(iters)
-            .with_batch_size(2)
             .with_imagination_horizon(horizon)
-            .with_use_future_pyramid_features(use_future_feats)
-            .with_sample(SampleConfig::new(OdeSolver::Euler, 1))
-            .with_seed(99);
-        let mut trainer = OmniRlTrainer::from_episodes(model, ac, space, tcfg, vec![ep]).unwrap();
+            .with_use_future_pyramid_features(use_future_feats);
+        let mut trainer = trainer(object_prior, tcfg);
         trainer.train().unwrap();
         trainer.engine().shared_perception_hits
     }
@@ -608,5 +619,28 @@ mod tests {
         assert_eq!(run_hits(true, false, 1, 2), 0);
         assert_eq!(run_hits(true, true, 3, 2), 0);
         assert_eq!(run_hits(false, false, 3, 2), 0);
+    }
+
+    #[test]
+    fn failed_rollout_keeps_the_generator_before_the_offline_draw() {
+        let run = |offline_weight: f32, fail: bool| {
+            let tcfg = OmniRlTrainConfig::default()
+                .with_imagination_horizon(2)
+                .with_offline_critic_weight(offline_weight);
+            let mut trainer = trainer(false, tcfg);
+            if fail {
+                let tensors = trainer.engine().omni_model().named_tensors();
+                let bias = tensors.iter().find(|t| t.name.ends_with("done_out.bias")).unwrap();
+                bias.tensor.copy_from(&bias.tensor.full_like(f64::NAN).unwrap()).unwrap();
+            }
+            match trainer.train_one_iteration() {
+                Ok(_) => assert!(!fail),
+                Err(e) => assert!(fail && e.to_string().contains("non-finite done_logits"), "{e}"),
+            }
+            trainer.rng
+        };
+        // Without the offline critic nothing is drawn after the rollout.
+        assert_eq!(run(1.0, true), run(0.0, true));
+        assert_ne!(run(1.0, false), run(0.0, false));
     }
 }

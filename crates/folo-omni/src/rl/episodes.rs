@@ -557,100 +557,145 @@ pub(crate) struct OfflineCriticBatch {
     pub discrete_actions: Option<Tensor>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sample_offline_critic_batch(
-    episodes: &[CachedRlEpisode],
-    actor_critic: &OmniActorCritic,
-    batch_size: usize,
-    gamma: f32,
-    lambda: f32,
-    dev: Device,
-    rng: &mut Rng,
-) -> Result<Option<OfflineCriticBatch>> {
-    let rewarded_eps: Vec<usize> =
-        episodes.iter().enumerate().filter_map(|(i, c)| c.scored_rewards.is_some().then_some(i)).collect();
-    if rewarded_eps.is_empty() {
-        return Ok(None);
-    }
-    let (fdim, fmode, use_q) = (
-        actor_critic.config().feature_dim,
-        actor_critic.config().feature_mode,
-        actor_critic.config().use_q_critic,
-    );
-    let mut chosen_coords = Vec::with_capacity(batch_size);
-    for _ in 0..batch_size {
-        let ep_idx = rewarded_eps[(rng.next_u64() as usize) % rewarded_eps.len()];
-        let t = (rng.next_u64() as usize) % (episodes[ep_idx].episode.num_frames - 1);
-        chosen_coords.push((ep_idx, t));
-    }
-    let feats = pack_cached_features_tensor(episodes, &chosen_coords, fdim, fmode, dev)?;
-    let discrete_actions = if use_q {
-        let actions: Vec<_> =
-            chosen_coords.iter().map(|&(i, t)| episodes[i].episode.actions_discrete[t]).collect();
-        Some(move_to(Tensor::from_vec(actions, [batch_size, 1])?, dev)?)
-    } else {
-        None
-    };
+/// Rows of a value trace per target critic pass.
+const TRACE_CHUNK: usize = 1024;
 
-    // Logged Q actions are off policy. Expected SARSA needs only V(s_{t+1}) per draw,
-    // so run one target forward and readback, independent of episode length and count.
-    let targets = if use_q || lambda == 0.0 {
-        let next: Vec<_> = chosen_coords.iter().map(|&(i, t)| (i, t + 1)).collect();
-        let next_feats = pack_cached_features_tensor(episodes, &next, fdim, fmode, dev)?;
-        let mut boot = vec![0.0]; // The TD(0) recurrence never reads V(s_0).
-        boot.extend(download_f32_vec(&actor_critic.predict_target_value(&next_feats)?)?);
-        let (rewards, dones): (Vec<_>, Vec<_>) = chosen_coords
+/// Logged transitions drawn for the critic. Their bootstrap values are still on the device, so a caller can
+/// read them together with other results.
+pub(crate) struct OfflineCriticDraw {
+    coords: Vec<(usize, usize)>,
+    feats: Tensor,
+    discrete_actions: Option<Tensor>,
+    /// Target critic values. `V(s_{t+1})` per draw for one-step targets, else the rows of [`Self::traces`].
+    bootstrap: Vec<Tensor>,
+    traces: bool,
+}
+
+impl OfflineCriticDraw {
+    /// Draw `batch_size` rewarded transitions and queue the target critic values their returns need.
+    pub(crate) fn sample(
+        episodes: &[CachedRlEpisode],
+        actor_critic: &OmniActorCritic,
+        batch_size: usize,
+        lambda: f32,
+        dev: Device,
+        rng: &mut Rng,
+    ) -> Result<Option<Self>> {
+        let rewarded_eps: Vec<usize> = episodes
             .iter()
-            .map(|&(i, t)| {
-                (
-                    episodes[i].scored_rewards.as_ref().expect("scored episode")[t],
-                    episodes[i].episode.dones[t],
-                )
+            .enumerate()
+            .filter_map(|(i, c)| c.scored_rewards.is_some().then_some(i))
+            .collect();
+        if rewarded_eps.is_empty() {
+            return Ok(None);
+        }
+        let (fdim, fmode, use_q) = (
+            actor_critic.config().feature_dim,
+            actor_critic.config().feature_mode,
+            actor_critic.config().use_q_critic,
+        );
+        let mut coords = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            let ep_idx = rewarded_eps[(rng.next_u64() as usize) % rewarded_eps.len()];
+            let t = (rng.next_u64() as usize) % (episodes[ep_idx].episode.num_frames - 1);
+            coords.push((ep_idx, t));
+        }
+        let feats = pack_cached_features_tensor(episodes, &coords, fdim, fmode, dev)?;
+        let discrete_actions = if use_q {
+            let actions: Vec<_> =
+                coords.iter().map(|&(i, t)| episodes[i].episode.actions_discrete[t]).collect();
+            Some(move_to(Tensor::from_vec(actions, [batch_size, 1])?, dev)?)
+        } else {
+            None
+        };
+        // Logged Q actions are off policy. Expected SARSA needs only V(s_{t+1}) per draw,
+        // so run one target forward, independent of episode length and count.
+        let traces = !use_q && lambda != 0.0;
+        let rows: Vec<_> = if traces {
+            Self::traces(&coords)
+                .into_iter()
+                .flat_map(|draws| {
+                    let (ep, start) = coords[draws[0]];
+                    (start..episodes[ep].episode.num_frames).map(move |t| (ep, t))
+                })
+                .collect()
+        } else {
+            coords.iter().map(|&(i, t)| (i, t + 1)).collect()
+        };
+        let bootstrap = rows
+            .chunks(if traces { TRACE_CHUNK } else { rows.len().max(1) })
+            .map(|chunk| {
+                let x = pack_cached_features_tensor(episodes, chunk, fdim, fmode, dev)?;
+                actor_critic.predict_target_value(&x)
             })
-            .unzip();
-        compute_lambda_returns(&rewards, &dones, &boot, gamma, 0.0)?
-    } else {
-        // For a state-value trace, the earliest draw in each episode needs every
-        // subsequent value. A later draw in that episode can reuse the same suffix.
-        let mut order: Vec<_> = (0..batch_size).collect();
-        order.sort_unstable_by_key(|&i| chosen_coords[i]);
-        let by_episode = || order.chunk_by(|&i, &j| chosen_coords[i].0 == chosen_coords[j].0);
-        let mut rows = Vec::new();
-        for draws in by_episode() {
-            let (ep, start) = chosen_coords[draws[0]];
-            rows.extend((start..episodes[ep].episode.num_frames).map(|t| (ep, t)));
+            .collect::<Result<_>>()?;
+        Ok(Some(Self { coords, feats, discrete_actions, bootstrap, traces }))
+    }
+
+    /// Draws grouped by episode and sorted by time. For a state-value trace, the earliest draw in each
+    /// episode needs every subsequent value. A later draw in that episode can reuse the same suffix.
+    fn traces(coords: &[(usize, usize)]) -> Vec<Vec<usize>> {
+        let mut order: Vec<_> = (0..coords.len()).collect();
+        order.sort_unstable_by_key(|&i| coords[i]);
+        order.chunk_by(|&i, &j| coords[i].0 == coords[j].0).map(<[usize]>::to_vec).collect()
+    }
+
+    /// Tensors [`Self::finish`] needs on the host, in order.
+    pub(crate) fn bootstrap(&self) -> &[Tensor] {
+        &self.bootstrap
+    }
+
+    /// Compute the targets from host copies of [`Self::bootstrap`].
+    pub(crate) fn finish(
+        self,
+        episodes: &[CachedRlEpisode],
+        bootstrap: &[Tensor],
+        gamma: f32,
+        lambda: f32,
+    ) -> Result<OfflineCriticBatch> {
+        let Self { coords, feats, discrete_actions, traces, .. } = self;
+        // The TD(0) recurrence never reads V(s_0).
+        let mut boot = if traces { Vec::new() } else { vec![0.0] };
+        for values in bootstrap {
+            boot.extend(download_f32_vec(values)?);
         }
-        let mut boot = Vec::with_capacity(rows.len());
-        for chunk in rows.chunks(1024) {
-            let x = pack_cached_features_tensor(episodes, chunk, fdim, fmode, dev)?;
-            boot.extend(download_f32_vec(&actor_critic.predict_target_value(&x)?)?);
-        }
-        let mut tgt_buf = vec![0.0; batch_size];
-        let mut offset = 0;
-        for draws in by_episode() {
-            let (ep, start) = chosen_coords[draws[0]];
-            let cached = &episodes[ep];
-            let rewards = cached.scored_rewards.as_ref().expect("scored rewarded episode");
-            let end = offset + cached.episode.num_frames - start;
-            let returns = compute_lambda_returns(
-                &rewards[start..],
-                &cached.episode.dones[start..],
-                &boot[offset..end],
-                gamma,
-                lambda,
-            )?;
-            for &draw in draws {
-                tgt_buf[draw] = returns[chosen_coords[draw].1 - start];
+        let targets = if traces {
+            let mut targets = vec![0.0; coords.len()];
+            let mut offset = 0;
+            for draws in Self::traces(&coords) {
+                let (ep, start) = coords[draws[0]];
+                let cached = &episodes[ep];
+                let rewards = cached.scored_rewards.as_ref().expect("scored rewarded episode");
+                let end = offset + cached.episode.num_frames - start;
+                let returns = compute_lambda_returns(
+                    &rewards[start..],
+                    &cached.episode.dones[start..],
+                    &boot[offset..end],
+                    gamma,
+                    lambda,
+                )?;
+                for draw in draws {
+                    targets[draw] = returns[coords[draw].1 - start];
+                }
+                offset = end;
             }
-            offset = end;
-        }
-        tgt_buf
-    };
-    Ok(Some(OfflineCriticBatch {
-        feats,
-        targets: upload_f32(targets, [batch_size], DType::F32, dev)?,
-        discrete_actions,
-    }))
+            targets
+        } else {
+            let (rewards, dones): (Vec<_>, Vec<_>) = coords
+                .iter()
+                .map(|&(i, t)| {
+                    (
+                        episodes[i].scored_rewards.as_ref().expect("scored episode")[t],
+                        episodes[i].episode.dones[t],
+                    )
+                })
+                .unzip();
+            compute_lambda_returns(&rewards, &dones, &boot, gamma, 0.0)?
+        };
+        let device = feats.device();
+        let targets = upload_f32(targets, [coords.len()], DType::F32, device)?;
+        Ok(OfflineCriticBatch { feats, targets, discrete_actions })
+    }
 }
 
 pub(crate) fn sample_offline_bc_batch(

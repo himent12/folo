@@ -11,21 +11,21 @@ mod common;
 use std::time::Instant;
 
 use common::{
-    arena_classes, discrete_space, init_bench_device, make_arena_omni, make_synth_arena, median_ms,
-    place_eval, sync, to_f32_vec,
+    WorkMeter, arena_classes, discrete_space, init_bench_device, make_arena_omni, make_synth_arena,
+    median_ms, mix, module_hash, place_eval,
 };
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_data::world::{Action, WorldDataset};
+use folo_data::world::{Action, ActionSpace, DoneFlag, WorldDataset};
 use folo_nn::Module;
 use folo_omni::{
     BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniPlanner,
-    OmniPlannerConfig, OmniRlTrainConfig, OmniRlTrainer, OmniScale,
+    OmniPlannerConfig, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainer, OmniScale,
 };
 use folo_test_support::TestDir;
 use folo_vision::nms::NmsConfig;
-use folo_world::{OdeSolver, PlannerConfig, SampleConfig};
+use folo_world::{OdeSolver, PlannerConfig, SampleConfig, WorldActionConfig};
 
 struct Args {
     only: Option<String>,
@@ -38,14 +38,9 @@ impl Args {
     }
 }
 
-fn mix(hash: &mut u64, bits: u64) {
-    *hash = (*hash ^ bits).wrapping_mul(0x100_0000_01b3);
-}
-
 /// Random weights leave several output layers at zero. Give them values so actions, rewards and boxes
 /// differ between branches.
-fn model(num_actions: usize, dtype: DType, dev: Device) -> FoloOmniModel {
-    let m = make_arena_omni(OmniScale::Nano, 64, 4, num_actions, 0, true, 42);
+fn perturbed(m: FoloOmniModel, dtype: DType, dev: Device) -> FoloOmniModel {
     let mut rng = Rng::seed(43);
     {
         let _ng = no_grad();
@@ -58,14 +53,42 @@ fn model(num_actions: usize, dtype: DType, dev: Device) -> FoloOmniModel {
     place_eval(m, dtype, dev)
 }
 
+fn model(num_actions: usize, dtype: DType, dev: Device) -> FoloOmniModel {
+    perturbed(make_arena_omni(OmniScale::Nano, 64, 4, num_actions, 0, true, 42), dtype, dev)
+}
+
+/// The same model steered by two continuous controls, with two random replay episodes.
+fn continuous(dtype: DType, dev: Device) -> (FoloOmniModel, ActionSpace, Vec<OmniRlEpisode>) {
+    let mut cfg = make_arena_omni(OmniScale::Nano, 64, 4, 1, 0, true, 42).config().clone();
+    cfg.action = WorldActionConfig::Continuous { dim: 2 };
+    let m = FoloOmniModel::new(cfg, &mut Rng::seed(42)).unwrap();
+    let space = ActionSpace::Continuous {
+        dim: 2,
+        low: vec![-1.0; 2],
+        high: vec![1.0; 2],
+        names: vec!["x".into(), "y".into()],
+    };
+    let mut rng = Rng::seed(5);
+    let episodes = (0..2)
+        .map(|_| OmniRlEpisode {
+            num_frames: 13,
+            frame_shape: [3, 64, 64],
+            frames: (0..13 * 3 * 64 * 64).map(|_| rng.uniform(-1.0, 1.0)).collect(),
+            actions_discrete: Vec::new(),
+            actions_continuous: (0..12 * 2).map(|_| rng.uniform(-0.9, 0.9)).collect(),
+            rewards: Some((0..12).map(|_| rng.uniform(-1.0, 1.0)).collect()),
+            dones: vec![DoneFlag::Running; 12],
+        })
+        .collect();
+    (perturbed(m, dtype, dev), space, episodes)
+}
+
 /// Milliseconds, waits, submissions and dispatches of each call to `f`.
 fn measure(label: &str, dev: Device, samples: usize, mut f: impl FnMut() -> u64) {
     for _ in 0..3 {
         f();
     }
-    sync(dev);
-    let gpu = folo_gpu::context_for(dev);
-    let before = gpu.as_ref().map(|g| g.work_stats());
+    let meter = WorkMeter::start(dev);
     let mut fingerprint = 0xcbf2_9ce4_8422_2325;
     let mut ms: Vec<f64> = (0..samples)
         .map(|_| {
@@ -76,16 +99,7 @@ fn measure(label: &str, dev: Device, samples: usize, mut f: impl FnMut() -> u64)
             elapsed
         })
         .collect();
-    let work = gpu.as_ref().zip(before).map_or(String::new(), |(g, b)| {
-        let a = g.work_stats();
-        let per = |n: u64| n as f64 / samples as f64;
-        format!(
-            " waits={:.1} submits={:.1} dispatches={:.0}",
-            per(a.spin_waits + a.blocked_waits - b.spin_waits - b.blocked_waits),
-            per(a.submissions - b.submissions),
-            per(a.dispatches - b.dispatches)
-        )
-    });
+    let work = meter.report(samples as u64);
     let min = ms.iter().copied().fold(f64::INFINITY, f64::min);
     println!("{label:<34} median={:.3} min={min:.3} ms{work} fp={fingerprint:016x}", median_ms(&mut ms));
 }
@@ -155,36 +169,51 @@ fn planners(name: &str, dtype: DType, dev: Device, args: &Args) {
 }
 
 fn imagination(name: &str, dtype: DType, dev: Device, data: &dyn WorldDataset, args: &Args) {
-    for (label, objects, sota) in [
-        ("rl default", false, false),
-        ("rl default objects", true, false),
-        ("rl future features", false, true),
+    for (label, objects, future, sota, steer) in [
+        ("rl default", false, false, false, false),
+        ("rl default objects", true, false, false, false),
+        ("rl future features", false, true, false, false),
+        ("rl sota", false, true, true, false),
+        ("rl sota continuous", false, true, true, true),
     ] {
         let label = format!("{name} {label}");
         if !args.wants(&label) {
             continue;
         }
-        let m = model(9, dtype, dev);
-        let ac = OmniActorCriticConfig::for_model(m.config());
         let config = OmniRlTrainConfig {
             objectives: objectives(objects),
             nms: NmsConfig { conf: 0.01, iou: 0.45, ..NmsConfig::default() },
             sample: SampleConfig::new(OdeSolver::Euler, 1),
-            use_future_pyramid_features: sota,
+            use_future_pyramid_features: future,
             seed: 17,
             device: dev,
-            ..OmniRlTrainConfig::default()
+            ..if sota { OmniRlTrainConfig::sota() } else { OmniRlTrainConfig::default() }
         };
-        let mut trainer = OmniRlTrainer::new(m, ac, config, data).unwrap();
+        let ac_config = |m: &FoloOmniModel| {
+            if sota {
+                OmniActorCriticConfig::sota_for_model(m.config())
+            } else {
+                OmniActorCriticConfig::for_model(m.config())
+            }
+        };
+        let mut trainer = if steer {
+            let (m, space, episodes) = continuous(dtype, dev);
+            let ac = OmniActorCritic::new(ac_config(&m), &mut Rng::seed(99)).unwrap();
+            OmniRlTrainer::from_episodes(m, ac, space, config, episodes).unwrap()
+        } else {
+            let m = model(9, dtype, dev);
+            let ac = ac_config(&m);
+            OmniRlTrainer::new(m, ac, config, data).unwrap()
+        };
         measure(&label, dev, args.samples, || {
-            let report = trainer.train_iterations(1).unwrap();
-            u64::from(report.final_imagined_return.to_bits())
+            let r = trainer.train_iterations(1).unwrap();
+            let mut h = u64::from(r.final_imagined_return.to_bits());
+            for v in [r.critic_losses[0], r.actor_losses[0], r.entropies[0], r.mean_critic_values[0]] {
+                mix(&mut h, u64::from(v.to_bits()));
+            }
+            h
         });
-        let mut h = 0;
-        for t in trainer.actor_critic().named_tensors() {
-            to_f32_vec(&t.tensor).into_iter().for_each(|v| mix(&mut h, u64::from(v.to_bits())));
-        }
-        println!("{label:<34} actor_critic={h:016x}");
+        println!("{label:<34} actor_critic={:016x}", module_hash(trainer.actor_critic()));
     }
 }
 

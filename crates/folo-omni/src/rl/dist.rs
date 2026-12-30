@@ -9,6 +9,7 @@ use folo_world::WorldActionConfig;
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::ops::match_dtype;
+use crate::planner::deferred::download_many_to_host;
 
 const HALF_LN_TWO_PI: f32 = 0.918_938_5;
 const HALF_ONE_PLUS_LN_TWO_PI: f32 = 1.418_938_5;
@@ -352,7 +353,8 @@ impl OmniPolicyDist {
             (Self::Continuous { mean, .. }, ActionSpace::Continuous { dim, low, high, .. }) => {
                 let (b, d) = mean.dims2()?;
                 ensure_omni!(*dim == d, "{C}: ActionSpace dim ({dim}) != mean ({d})");
-                let (mv, sv) = (to_cpu_f32_vec(mean)?, to_cpu_f32_vec(&self.clamped_log_std()?.exp()?)?);
+                let host = download_many_to_host(&[mean, &self.clamped_log_std()?.exp()?])?;
+                let (mv, sv) = (to_cpu_f32_vec(&host[0])?, to_cpu_f32_vec(&host[1])?);
                 let (mut raw_u_buf, mut out) = (Vec::with_capacity(b * d), Vec::with_capacity(b));
                 let mut noise = vec![0.0; d];
                 for row in 0..b {

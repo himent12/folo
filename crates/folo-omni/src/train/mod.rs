@@ -14,6 +14,7 @@ pub mod pseudo_label;
 pub mod teacher;
 pub mod trainer;
 mod vision_transfer;
+pub(crate) mod window;
 
 pub use checkpoint::{
     OmniCheckpointParts, OmniResumed, TransferReport, inspect_omni_checkpoint, resume_omni_checkpoint,
