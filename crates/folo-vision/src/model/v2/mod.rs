@@ -638,11 +638,13 @@ impl FoloV2Model {
         w: usize,
         sparse_ctx: Option<&SparseTrainContext<'_>>,
     ) -> Result<(HeadOutputV2, CrossKdFeatures, SparseTrainOutputs)> {
-        let (b_raw, c_raw, i_raw, mut aux_box_raw, cross) =
-            self.head.forward_with_cross_features_and_aux(feats, self.is_training())?;
+        let ((b_raw, c_raw, i_raw, mut aux_box_raw, cross), o2o) = if self.is_training() {
+            self.head.forward_train_with_cross_features(feats, true)?
+        } else {
+            (self.head.forward_with_cross_features_and_aux(feats, false)?, None)
+        };
         let mut sparse_out = SparseTrainOutputs::default();
         let (active_mode, box_raw, cls_raw, iou_raw, o2o) = if self.is_training() {
-            let o2o = self.head.forward_o2o(feats, Some(&b_raw))?;
             let (b_ref, c_ref, i_ref, o2o_ref, sp_out) = self.apply_sparse_train_with_ctx(
                 feats,
                 b_raw,
@@ -795,9 +797,9 @@ impl FoloV2Model {
     }
 
     /// Pre-populate and collect every inference-only cached tensor (`AifiBlock` 2-D sinusoidal PE,
-    /// `BirkhoffNeckMix` Sinkhorn `H`, `LoopedFdrHead` normalized bins and per-step folded
-    /// `dw_conv + FdrStepFilm` weights) so GPU [`folo_gpu::ForwardPlans`] tracks them as known external
-    /// inputs and automatically invalidates plans whenever any underlying weight changes.
+    /// `BirkhoffNeckMix` Sinkhorn `H`, `LoopedFdrHead` normalized bins and folded or fused step weights) so GPU
+    /// [`folo_gpu::ForwardPlans`] tracks them as known external inputs and automatically invalidates plans
+    /// whenever any underlying weight changes.
     pub(super) fn extra_plan_tensors(
         &self,
         dev: Device,
@@ -824,13 +826,7 @@ impl FoloV2Model {
             extra.push(mhc.cached_mixing_matrix()?);
         }
         if let Some(fdr) = &self.head.fdr {
-            extra.push(fdr.bins_on(dev)?);
-            for k in 0..fdr.loops {
-                if let Some((w_eff, b_eff)) = fdr.folded_dw(k, dev, dt)? {
-                    extra.push(w_eff);
-                    extra.push(b_eff);
-                }
-            }
+            extra.extend(fdr.plan_tensors(dev, dt)?);
         }
         if let Some(sparse) = &self.head.sparse {
             extra.push(sparse.bins_on(dev)?);
@@ -931,9 +927,8 @@ impl FoloV2Model {
     ) -> Result<(HeadOutputV2, SparseTrainOutputs)> {
         let mut sparse_out = SparseTrainOutputs::default();
         let (active_mode, box_raw, cls_raw, iou_raw, aux_box_raw, o2o) = if self.is_training() {
-            let (b_raw, c_raw, i_raw, mut aux) =
-                self.head.forward_with_aux(feats, self.head.fdr.is_some())?;
-            let o2o = self.head.forward_o2o(feats, Some(&b_raw))?;
+            let ((b_raw, c_raw, i_raw, mut aux), o2o) =
+                self.head.forward_train(feats, self.head.fdr.is_some())?;
             let (b_ref, c_ref, i_ref, o2o_ref, sp_out) = self
                 .apply_sparse_train_with_ctx(feats, b_raw, c_raw, i_raw, &mut aux, o2o, h, w, sparse_ctx)?;
             sparse_out = sp_out;

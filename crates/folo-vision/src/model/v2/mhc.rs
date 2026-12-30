@@ -453,10 +453,9 @@ impl BirkhoffNeckMix {
 }
 
 /// Scale NCHW `feat` (`F32` or `F16`) by per-`(batch, channel)` `F32` `gate` (`[B, C]`), using the
-/// single-dispatch GPU `channel_scale_f32_gate` kernel during inference when available.
+/// single-dispatch GPU `channel_scale_f32_gate` kernel (and its fused backward) when available.
 pub(crate) fn scale_feature_with_f32_gate(feat: &Tensor, gate_bc: &Tensor) -> Result<Tensor> {
-    if !is_grad_enabled()
-        && !feat.device().is_cpu()
+    if !feat.device().is_cpu()
         && let Some(y) = folo_gpu::try_channel_scale_f32_gate(feat, gate_bc)?
     {
         return Ok(y);

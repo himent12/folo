@@ -102,6 +102,16 @@ pub(crate) fn test_gpu_context() -> Option<(Device, folo_gpu::GpuContext)> {
     Some((folo_gpu::init().ok()?, ctx))
 }
 
+/// Like [`test_gpu_context`], but on a context of its own registered as `Device::Gpu(id)`: a dispatch trace sees
+/// everything a context runs, so tests that count dispatches cannot share one with tests in other threads.
+pub(crate) fn private_gpu_context(id: usize) -> Option<(Device, folo_gpu::GpuContext)> {
+    test_gpu_context()?;
+    let ctx = folo_gpu::GpuContext::with_options(&folo_gpu::GpuOptions::from_env()).ok()?;
+    let dev = Device::Gpu(id);
+    folo_gpu::register(ctx.clone(), dev).ok()?;
+    Some((dev, ctx))
+}
+
 /// Select a test device using the same adapter rules as [`test_gpu_context`].
 pub(crate) fn test_gpu() -> Option<Device> {
     test_gpu_context().map(|(dev, _)| dev)

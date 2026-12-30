@@ -33,7 +33,7 @@ thread_local! {
 
 const MAX_HYPER_TLS_ELEMS: usize = 1 << 20;
 
-const CONV3X3_S1_P1: Conv2dParams =
+pub(super) const CONV3X3_S1_P1: Conv2dParams =
     Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
 
 /// Lossless `2×2` space-to-depth transform matching ONNX opset-17 `SpaceToDepth(blocksize=2)`:
