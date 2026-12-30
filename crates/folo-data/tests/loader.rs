@@ -9,8 +9,9 @@ use common::loader::{
 use common::*;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{
-    AugmentConfig, BBox, Batch, CacheMode, DataLoader, Image, LoaderConfig, PAD_VALUE, Result, Rng, Split,
-    TrainTransform, multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
+    AugmentConfig, BBox, Batch, CacheMode, DataError, DataLoader, Dataset, FileDataset, Image, ImageEntry,
+    ImageFormat, LoaderConfig, PAD_VALUE, Result, Rng, Sample, Split, TrainTransform, encode,
+    multi_scale_bounds, multi_scale_imgsz, multi_scale_imgsz_at, ram_cache_bytes_rect,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -690,4 +691,170 @@ fn multi_scale_interval_batches_hold_resolution_across_workers() {
     }
     let distinct: std::collections::BTreeSet<_> = ref_e0.iter().map(|b| b.shape[2]).collect();
     assert!(distinct.len() >= 2, "expected multiple scale buckets, got {distinct:?}");
+}
+
+/// A JPEG's pixels stay encoded until a sample shows them, which must not show: the batches (and the images
+/// reported as unreadable) are those of a dataset that only hands out decoded images.
+#[test]
+fn deferred_jpegs_give_the_batches_of_decoded_images() {
+    let dir = TempDir::new("deferred-jpeg");
+    let jpeg = |seed: u32, w: u32, h: u32| {
+        let mut img = Image::new(w, h, [0; 3]);
+        for (i, v) in img.data.iter_mut().enumerate() {
+            let (x, y) = ((i / 3) as u32 % w, (i / 3) as u32 / w);
+            *v = ((x * (3 + seed) + y * 5 + (i as u32 % 3) * 70) ^ (x * y / 7)) as u8;
+        }
+        encode(&img, ImageFormat::Jpeg(92)).unwrap()
+    };
+    let mut garbled = jpeg(9, 120, 80);
+    let middle = garbled.len() * 2 / 3;
+    garbled[middle..middle + 40].iter_mut().for_each(|b| *b = b.wrapping_mul(7) & 0x7F);
+    let cut = jpeg(8, 100, 60)[..900].to_vec();
+    let png = encode(&Image::new(70, 50, [200, 30, 90]), ImageFormat::Png).unwrap();
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("a.jpg", jpeg(1, 150, 90)),
+        ("b.jpg", jpeg(2, 64, 64)),
+        ("c.jpg", jpeg(3, 300, 200)),
+        ("d.jpg", with_exif_orientation(&jpeg(4, 90, 140), 6, true)),
+        ("e.jpg", include_bytes!("fixtures/jpeg/s420.jpg").to_vec()),
+        ("f.jpg", include_bytes!("fixtures/jpeg/s422.jpg").to_vec()),
+        ("g.jpg", include_bytes!("fixtures/jpeg/progressive420.jpg").to_vec()),
+        ("h.jpg", garbled),
+        ("i.jpg", cut),
+        ("j.jpg", b"\xFF\xD8\xFF\xE0 not a photo".to_vec()),
+        ("k.png", png),
+    ];
+    let entries = files.iter().enumerate().map(|(i, (name, bytes))| {
+        write(&dir.join(name), bytes);
+        let boxes = [BBox::new(0, 0.4, 0.5, 0.5, 0.6), BBox::new(1, 0.7, 0.6, 0.3, 0.4)];
+        ImageEntry {
+            image: dir.join(name),
+            label: None,
+            size: None,
+            boxes: boxes[..i % 3].to_vec(),
+            weights: None,
+        }
+    });
+    let on_disk: Arc<dyn Dataset> =
+        Arc::new(FileDataset::new(Split::Train, vec!["a".into(), "b".into()], entries.collect()));
+    assert!(on_disk.encoded_image(0).is_some());
+    let (decoded, gets) = counting_ds(on_disk.clone());
+
+    let base = AugmentConfig { copy_paste: 0.4, mixup: 0.3, ..AugmentConfig::default() };
+    let augments = [
+        Some(AugmentConfig { scale_min: Some(0.1), scale_max: Some(2.0), ..base }),
+        Some(AugmentConfig { degrees: 12.0, shear: 4.0, ..base }),
+        Some(AugmentConfig { mosaic: 0.0, blur_prob: 0.3, gray_prob: 0.3, erasing_prob: 0.5, ..base }),
+        None,
+    ];
+    for (k, augment) in augments.into_iter().enumerate() {
+        for (imgsz, multi_scale) in [(64, 0.0), (160, 0.25)] {
+            let cfg = |workers| LoaderConfig {
+                multi_scale,
+                u8_images: k % 2 == 0,
+                ..loader_cfg(4, imgsz, workers, k as u64, augment)
+            };
+            let (reference, deferred) = (
+                DataLoader::new(decoded.clone(), cfg(0)).unwrap(),
+                DataLoader::new(on_disk.clone(), cfg(3)).unwrap(),
+            );
+            for epoch in 0..2 {
+                assert!(collect(&deferred, epoch) == collect(&reference, epoch), "augment {k} at {imgsz}");
+            }
+            assert_eq!(deferred.failures(), reference_failures(&reference, &on_disk));
+        }
+    }
+    assert!(gets.load(Ordering::Relaxed) > 0);
+}
+
+/// `loader`'s failures, with the paths its wrapped dataset does not name.
+fn reference_failures(loader: &DataLoader, files: &Arc<dyn Dataset>) -> Vec<folo_data::Issue> {
+    let named = |mut issue: folo_data::Issue| {
+        let index =
+            issue.path.to_str().and_then(|p| p.strip_prefix('#')).and_then(|i| i.parse().ok()).unwrap();
+        issue.path = files.image_path(index).unwrap().to_path_buf();
+        issue
+    };
+    loader.failures().into_iter().map(named).collect()
+}
+
+/// Files decoded by the `image` crate alone, turned by an EXIF orientation the test states.
+struct ImageCrateDataset {
+    files: Vec<(Vec<u8>, u8)>,
+    boxes: Vec<BBox>,
+    classes: Vec<String>,
+}
+
+impl Dataset for ImageCrateDataset {
+    fn len(&self) -> usize {
+        self.files.len()
+    }
+    fn get(&self, index: usize) -> Result<Sample> {
+        let (bytes, orientation) = &self.files[index];
+        let mut img = image::load_from_memory(bytes).map_err(|e| DataError::Format(e.to_string()))?;
+        img.apply_orientation(image::metadata::Orientation::from_exif(*orientation).unwrap());
+        let rgb = img.into_rgb8();
+        let image = Image { width: rgb.width(), height: rgb.height(), data: rgb.into_raw() };
+        Ok(Sample { image, boxes: self.boxes.clone(), weights: None })
+    }
+    fn boxes(&self, _index: usize) -> &[BBox] {
+        &self.boxes
+    }
+    fn class_names(&self) -> &[String] {
+        &self.classes
+    }
+    fn split(&self) -> Split {
+        Split::Train
+    }
+}
+
+/// The same promise against `image::load_from_memory` itself, which shares no code with the loader's decoder: upright
+/// photos, and the same substitute for a file that only `image`'s header checks reject.
+#[test]
+fn deferred_jpegs_give_the_batches_of_the_image_crate() {
+    let dir = TempDir::new("image-crate-jpeg");
+    let s420 = include_bytes!("fixtures/jpeg/s420.jpg");
+    // A DC table no component uses, whose two one-bit codes include the forbidden all-ones one.
+    let mut illegal = s420[..2].to_vec();
+    illegal.extend([0xFF, 0xC4, 0, 21, 0x03, 2]);
+    illegal.extend([0; 15 + 2]);
+    illegal.extend_from_slice(&s420[2..]);
+    let s422 = include_bytes!("fixtures/jpeg/s422.jpg").to_vec();
+    let boxes = vec![BBox::new(0, 0.4, 0.5, 0.5, 0.6)];
+    let load = |files: Vec<(Vec<u8>, u8)>, name: &str, cfg: &LoaderConfig| {
+        let entries = files.iter().enumerate().map(|(i, (bytes, _))| {
+            let image = dir.join(format!("{name}{i}.jpg"));
+            write(&image, bytes);
+            ImageEntry { image, label: None, size: None, boxes: boxes.clone(), weights: None }
+        });
+        let on_disk = FileDataset::new(Split::Train, vec!["a".into()], entries.collect());
+        let oracle = ImageCrateDataset { files, boxes: boxes.clone(), classes: vec!["a".into()] };
+        let deferred = DataLoader::new(Arc::new(on_disk), cfg.clone()).unwrap();
+        let reference =
+            DataLoader::new(Arc::new(oracle), LoaderConfig { workers: 0, ..cfg.clone() }).unwrap();
+        let batches = collect(&deferred, 0);
+        assert!(batches == collect(&reference, 0), "{name} with {:?}", cfg.augment);
+        assert_eq!(deferred.failures().len(), reference.failures().len(), "{name}");
+        (batches, deferred.failures())
+    };
+    let plain = LoaderConfig { shuffle: false, ..loader_cfg(4, 96, 2, 5, None) };
+    let mosaic = LoaderConfig {
+        augment: Some(AugmentConfig {
+            scale_min: Some(0.1),
+            scale_max: Some(2.0),
+            ..AugmentConfig::default()
+        }),
+        ..plain.clone()
+    };
+    for cfg in [&plain, &mosaic] {
+        let turned = (1..=8).map(|o| (with_exif_orientation(&s422, o, o % 2 == 0), o as u8)).collect();
+        assert!(load(turned, "turned", cfg).1.is_empty());
+        let files = vec![(s420.to_vec(), 1), (illegal.clone(), 1), (s422.clone(), 1)];
+        let (batches, failures) = load(files, "illegal", cfg);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].path, dir.join("illegal1.jpg"));
+        if cfg.augment.is_none() {
+            assert_eq!(batches[0].meta.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 2, 2]);
+        }
+    }
 }

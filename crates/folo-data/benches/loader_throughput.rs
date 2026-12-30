@@ -2,18 +2,23 @@
 //!
 //! `cargo bench -p folo-data --bench loader_throughput [-- --workers 1,4,8,16 --images 192 --epochs 5]`
 //!
+//! `--data PATH` measures a dataset on disk (its training split) instead of synthetic images, and `--only TEXT` runs
+//! only the tables whose title contains `TEXT` (`--only JPEG` for the uncached loaders).
+//!
 //! Measures:
 //! 1. Individual hot-stage timings (HSV, Mosaic+LSJ affine, LSJ small-scale `<0.25`, Copy-Paste, full fused
 //!    `TrainTransform`, and multi-epoch startup/teardown overhead).
 //! 2. End-to-end `DataLoader` `img/s` across realistic 640×640 Mosaic + LSJ `[0.1, 2.0]` + HSV + FlipLR
 //!    (and Copy-Paste / multi-scale `0.25` up to 800×800) with `u8_images = true`, `batch_size = 24`,
-//!    multi-epoch reuse, and worker counts `1, 4, 8, 16`, for both `CacheMode::Ram` and JPEG decode.
+//!    multi-epoch reuse, and worker counts `1, 4, 8, 16`, for both `CacheMode::Ram` and JPEG decode (also with
+//!    the default scale jitter plus Copy-Paste and MixUp, multi-scale, and validation letterboxing).
 
 use folo_data::augment::{copy_paste, mosaic_affine, random_hsv, resize_long_side};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::{AugmentConfig, CacheMode, DataLoader, Dataset, ImageFormat, LoaderConfig, Rng, Split, open};
 use folo_test_support::TestDir;
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +28,8 @@ struct Args {
     batch_size: usize,
     imgsz: u32,
     workers: Vec<usize>,
+    data: Option<PathBuf>,
+    only: Option<String>,
 }
 
 impl Args {
@@ -41,6 +48,8 @@ impl Args {
             batch_size: num("--batch", 24),
             imgsz: num("--imgsz", 640) as u32,
             workers,
+            data: val("--data").map(PathBuf::from),
+            only: val("--only").map(str::to_owned),
         }
     }
 }
@@ -109,6 +118,9 @@ fn bench_table(
     args: &Args,
     make_cfg: impl Fn(usize) -> LoaderConfig,
 ) -> folo_data::Result<()> {
+    if args.only.as_ref().is_some_and(|only| !title.contains(only)) {
+        return Ok(());
+    }
     println!("\n### {title}\n");
     println!("| workers | agg img/s | med img/s |");
     println!("|---------|-----------|-----------|");
@@ -120,8 +132,46 @@ fn bench_table(
     Ok(())
 }
 
+/// Loaders that decode every image from disk, as training does when the dataset does not fit in memory.
+fn jpeg_tables(train: &Arc<dyn Dataset>, args: &Args) -> folo_data::Result<()> {
+    let base = |w: usize| LoaderConfig {
+        batch_size: args.batch_size,
+        imgsz: args.imgsz,
+        workers: w,
+        seed: 0,
+        u8_images: true,
+        cache: CacheMode::None,
+        ..Default::default()
+    };
+    let lsj = "Mosaic + LSJ [0.1, 2.0] + HSV + FlipLR (u8)";
+    bench_table(&format!("DataLoader JPEG decode: {lsj}"), train, args, |w| LoaderConfig {
+        augment: Some(lsj_aug(0.0)),
+        ..base(w)
+    })?;
+    bench_table(&format!("DataLoader JPEG decode: Multi-Scale ±25% {lsj}"), train, args, |w| {
+        LoaderConfig { multi_scale: 0.25, augment: Some(lsj_aug(0.0)), ..base(w) }
+    })?;
+    let mixed = AugmentConfig { mosaic: 1.0, mixup: 0.15, copy_paste: 0.3, ..AugmentConfig::default() };
+    bench_table(
+        "DataLoader JPEG decode: Mosaic + scale [0.5, 1.5] + CopyPaste 0.3 + MixUp 0.15 + HSV + FlipLR (u8)",
+        train,
+        args,
+        |w| LoaderConfig { augment: Some(mixed), ..base(w) },
+    )?;
+    bench_table("DataLoader JPEG decode: validation letterbox (u8)", train, args, |w| LoaderConfig {
+        augment: None,
+        shuffle: false,
+        ..base(w)
+    })
+}
+
 fn main() -> folo_data::Result<()> {
     let args = Args::parse();
+    if let Some(path) = &args.data {
+        let train: Arc<dyn Dataset> = Arc::new(open(path)?.split(Split::Train).clone());
+        println!("Dataset: {} images of {}, batch_size={}", train.len(), path.display(), args.batch_size);
+        return jpeg_tables(&train, &args);
+    }
     let dir = TestDir::new(&format!("folo-data-thr-bench-{}", args.images));
     let cfg = SyntheticConfig {
         images: args.images,
@@ -183,6 +233,11 @@ fn main() -> folo_data::Result<()> {
         stage_bench("HSV jitter 640x640 (in-place)", m, |_| {
             random_hsv(&mut hsv_img, [0.015, 0.7, 0.4], &mut rng);
             black_box(&hsv_img);
+        });
+        let files: Vec<_> =
+            (0..m).map(|i| std::fs::read(train.image_path(i).expect("on disk")).expect("readable")).collect();
+        stage_bench("decode() JPEG", m, |i| {
+            black_box(folo_data::decode(&files[i]).expect("decodes"));
         });
         let filter = aug_lsj.box_filter();
         let mut cp_dst = samples[0].clone();
@@ -262,23 +317,6 @@ fn main() -> folo_data::Result<()> {
         },
     )?;
 
-    // End-to-end DataLoader: JPEG decode (CacheMode::None) + Mosaic + LSJ [0.1, 2.0] + HSV + FlipLR
-    bench_table(
-        "DataLoader JPEG decode: 640px Mosaic + LSJ [0.1, 2.0] + HSV + FlipLR (u8, bs=24)",
-        &train,
-        &args,
-        |w| LoaderConfig {
-            batch_size: args.batch_size,
-            imgsz: args.imgsz,
-            workers: w,
-            seed: 0,
-            u8_images: true,
-            cache: CacheMode::None,
-            augment: Some(lsj_aug(0.0)),
-            ..Default::default()
-        },
-    )?;
-
     // End-to-end DataLoader: Multi-scale 0.25 (480..800px) + Mosaic + LSJ [0.1, 2.0] + HSV + FlipLR (RAM cache)
     bench_table(
         "DataLoader RAM cache: Multi-Scale [480..800] Mosaic + LSJ [0.1, 2.0] + HSV + FlipLR (u8, bs=24)",
@@ -297,5 +335,5 @@ fn main() -> folo_data::Result<()> {
         },
     )?;
 
-    Ok(())
+    jpeg_tables(&train, &args)
 }

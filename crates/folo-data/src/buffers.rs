@@ -47,6 +47,8 @@ struct TlsPool {
 
 /// Maximum capacity of the per-thread reusable file-read buffer (keeps typical JPEGs warm with zero allocs).
 const TLS_FILE_BUF_MAX_BYTES: usize = 4 << 20;
+/// File-read buffers kept per thread: a mosaic holds four encoded files at once, and copy-paste one more.
+const TLS_FILE_BUFS: usize = 5;
 /// Maximum capacity of the per-thread reusable `box_downsample` buffer outside [`pooled`] (e.g. single-frame
 /// inference `Letterbox`), avoiding repeated OS virtual page faults on Windows while bounding per-thread memory.
 const TLS_BOX_BUF_MAX_BYTES: usize = 4 << 20;
@@ -55,7 +57,8 @@ const TLS_BOX_BUF_MAX_BYTES: usize = 4 << 20;
 pub(crate) struct TlsScratch {
     u8s: Vec<Vec<u8>>,
     u32s: Vec<Vec<u32>>,
-    file_buf: Vec<u8>,
+    /// Idle file-read buffers.
+    files: Vec<Vec<u8>>,
     box_buf: Vec<u8>,
 }
 
@@ -86,7 +89,7 @@ thread_local! {
     static POOLED: Cell<bool> = const { Cell::new(false) };
     static TLS_POOL: RefCell<TlsPool> = const { RefCell::new(TlsPool { free: Vec::new(), bytes: 0 }) };
     static TLS_SCRATCH: RefCell<TlsScratch> = const {
-        RefCell::new(TlsScratch { u8s: Vec::new(), u32s: Vec::new(), file_buf: Vec::new(), box_buf: Vec::new() })
+        RefCell::new(TlsScratch { u8s: Vec::new(), u32s: Vec::new(), files: Vec::new(), box_buf: Vec::new() })
     };
 }
 
@@ -387,35 +390,51 @@ pub(crate) fn scratch_u32(len: usize) -> ScratchU32 {
     ScratchU32::new(len)
 }
 
-/// Reads `path` into a reusable per-thread byte buffer and passes the bytes to `f`, avoiding a fresh heap
-/// allocation per image file on worker threads.
+/// Reads `path` into a reusable per-thread buffer, avoiding a fresh heap allocation per image file on worker threads.
+/// Give it back with [`recycle_file`].
+pub(crate) fn read_file(path: &std::path::Path) -> crate::error::Result<Vec<u8>> {
+    use std::io::Read;
+    let io = |e| crate::error::DataError::io(path, e);
+    let mut file = crate::guard::check(path).and_then(|_| std::fs::File::open(path)).map_err(io)?;
+    let mut buf = TLS_SCRATCH.try_with(|ts| ts.borrow_mut().files.pop()).ok().flatten().unwrap_or_default();
+    // `File::read_to_end` queries file size once and uses fallible `try_reserve(len + 1)`, so steady-state
+    // reused buffers incur zero allocations and zero extra metadata syscalls while huge files fail cleanly.
+    match file.read_to_end(&mut buf) {
+        Ok(_) => Ok(buf),
+        Err(e) => {
+            recycle_file(buf);
+            Err(io(e))
+        }
+    }
+}
+
+/// Gives a [`read_file`] buffer back to this thread.
+pub(crate) fn recycle_file(mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if cap == 0 || cap > TLS_FILE_BUF_MAX_BYTES {
+        return;
+    }
+    buf.clear();
+    let _ = TLS_SCRATCH.try_with(|ts| {
+        let files = &mut ts.borrow_mut().files;
+        if files.len() < TLS_FILE_BUFS {
+            files.push(buf);
+        } else if let Some(smallest) = files.iter_mut().min_by_key(|f| f.capacity())
+            && smallest.capacity() < cap
+        {
+            *smallest = buf;
+        }
+    });
+}
+
+/// [`read_file`], with the buffer given back after `f` has used the bytes.
 pub(crate) fn read_file_bytes<R>(
     path: &std::path::Path,
     f: impl FnOnce(&[u8]) -> crate::error::Result<R>,
 ) -> crate::error::Result<R> {
-    use std::io::Read;
-    let mut file = crate::guard::check(path)
-        .and_then(|_| std::fs::File::open(path))
-        .map_err(|e| crate::error::DataError::io(path, e))?;
-    let mut buf =
-        TLS_SCRATCH.try_with(|ts| std::mem::take(&mut ts.borrow_mut().file_buf)).unwrap_or_default();
-    buf.clear();
-    // `File::read_to_end` queries file size once and uses fallible `try_reserve(len + 1)`, so steady-state
-    // reused buffers incur zero allocations and zero extra metadata syscalls while huge files fail cleanly.
-    let read_res = file.read_to_end(&mut buf).map_err(|e| crate::error::DataError::io(path, e));
-    let out = match read_res {
-        Ok(_) => f(&buf),
-        Err(e) => Err(e),
-    };
-    if buf.capacity() <= TLS_FILE_BUF_MAX_BYTES {
-        buf.clear();
-        let _ = TLS_SCRATCH.try_with(|ts| {
-            let mut ts = ts.borrow_mut();
-            if ts.file_buf.capacity() < buf.capacity() {
-                ts.file_buf = buf;
-            }
-        });
-    }
+    let buf = read_file(path)?;
+    let out = f(&buf);
+    recycle_file(buf);
     out
 }
 
@@ -488,7 +507,7 @@ mod tests {
         assert_eq!(
             (
                 TOTAL_POOLED_BYTES.load(Ordering::Acquire),
-                TLS_SCRATCH.with(|ts| ts.borrow().file_buf.capacity()),
+                TLS_SCRATCH.with(|ts| ts.borrow().files.iter().map(Vec::capacity).max().unwrap_or(0)),
                 TLS_SCRATCH.with(|ts| ts.borrow().box_buf.capacity()),
             ),
             (0, 0, 0)

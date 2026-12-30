@@ -339,7 +339,8 @@ The data pipeline ([DATA.md](DATA.md): formats, augmentation parameters, determi
 - Formats: YOLO txt (`images/` + `labels/`, `data.yaml`), COCO JSON, and Pascal VOC XML; auto-detected. Dataset statistics (class counts,
   box-size distribution, empty images, broken labels) for Studio and `folo dataset stats`; a line-level checker
   (`check`) for `folo dataset check` and YOLO / COCO conversion (`convert`).
-- Image IO through `image` / `zune-jpeg`, decoded straight to `u8` RGB, with bit-exact AVX2/FMA SIMD resize, warp,
+- Image IO through `image` / `zune-jpeg`, and for baseline JPEGs a bit-exact AVX2 decoder of only the visible pixels
+  (`src/jpeg/`), decoded straight to `u8` RGB, with bit-exact AVX2/FMA SIMD resize, warp,
   HSV and planar conversion kernels (`src/simd/`). Letterbox resize with exact box remapping, `.folo-unfinished`
   write markers, and an optional process-wide read guard (`guard.rs`, used by `folo mcp --confine`).
 - Augmentation (all box-aware, seeded): mosaic (4-image), random affine (scale / translate / shear / rotate), HSV

@@ -1,4 +1,4 @@
-//! Bit-exact AVX2 vertical row accumulation and horizontal box-filter reduction kernels for `resize.rs`.
+//! Bit-exact AVX2 vertical row accumulation and horizontal box-filter reduction kernels for `resize/`.
 //!
 //! For every `n in 2..=4096` and every block sum `x <= 255 * n`, rounded division `(x + n / 2) / n` is computed
 //! bit-exact via `((x + (n >> 1)) * ceil(2^32 / n)) >> 32` using `_mm256_mul_epu32`, or a shift for powers of two.

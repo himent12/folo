@@ -59,7 +59,7 @@ impl Shared {
     pub(super) fn produce_by_image(&self, index: usize) -> Result<DoneSample> {
         let Some(Canvases::ByImage(select)) = &self.canvases else { unreachable!() };
         let run = || {
-            let sample = self.fetch(index)?;
+            let sample = self.fetch(index)?.into_decoded()?;
             let size = select(sample.image());
             // The loader checked the largest permitted allocation at construction.
             if !fits(size, self.cfg.imgsz) {
