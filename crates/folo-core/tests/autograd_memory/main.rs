@@ -1,5 +1,6 @@
 //! Autograd memory soundness, dead-capture stripping, and progressive `backward_consuming` tests.
 
+mod small_graphs;
 mod soundness;
 
 use std::cell::RefCell;

@@ -26,6 +26,10 @@ name = "autograd_tape"
 harness = false
 
 [[bench]]
+name = "small_ops"
+harness = false
+
+[[bench]]
 name = "gemm"
 harness = false
 

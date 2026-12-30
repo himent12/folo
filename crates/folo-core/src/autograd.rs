@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, Weak};
 
 use smallvec::SmallVec;
 
+use crate::closure::BackwardFn;
 use crate::ops::check_shape_eq;
+use crate::shared::{Shared, WeakShared, recycle};
 use crate::storage::StorageCell;
 use crate::tensor::{TensorId, TensorInner};
 use crate::{DType, Device, Error, Result, Shape, Tensor};
@@ -151,11 +153,9 @@ fn worker_keeps_suspended_batch_norm_guards_separate() {
 /// One optional gradient per input of a node.
 pub(crate) type InputGrads = SmallVec<[Option<Tensor>; 2]>;
 
-pub(crate) type BackwardFn = Box<dyn Fn(&Tensor) -> Result<InputGrads> + Send + Sync>;
-
 pub(crate) enum EdgeTarget {
-    /// Non-leaf tensor: always requires grad and continues through `Arc<Node>`.
-    Node(Arc<Node>),
+    /// Non-leaf tensor: always requires grad and continues through `Shared<Node>`.
+    Node(Shared<Node>),
     /// Leaf tensor: holds a weak handle to observe live `set_requires_grad(false)` toggles and
     /// live `dtype`/`device` without pinning storage.
     ///
@@ -164,7 +164,7 @@ pub(crate) enum EdgeTarget {
     /// while disabling it on a live leaf suppresses gradient delivery. If a leaf with
     /// `initial_req == true` is disabled via `set_requires_grad(false)` and then dropped before
     /// `backward`, the weak handle can no longer be upgraded and falls back to `initial_req`.
-    Leaf { inner: Weak<TensorInner>, initial_req: bool },
+    Leaf { inner: WeakShared<TensorInner>, initial_req: bool },
 }
 
 /// Storage-free graph edge recorded on a backward [`Node`]: retains topology and metadata
@@ -181,7 +181,7 @@ impl GraphEdge {
     pub(crate) fn from_tensor(t: &Tensor) -> Self {
         let target = match t.node_arc() {
             Some(node) => EdgeTarget::Node(node),
-            None => EdgeTarget::Leaf { inner: Arc::downgrade(&t.0), initial_req: t.requires_grad() },
+            None => EdgeTarget::Leaf { inner: Shared::downgrade(&t.0), initial_req: t.requires_grad() },
         };
         GraphEdge { id: t.id(), shape: t.shape().clone(), dtype: t.dtype(), device: t.device(), target }
     }
@@ -192,7 +192,7 @@ impl GraphEdge {
     }
 
     #[inline]
-    fn node(&self) -> Option<&Arc<Node>> {
+    fn node(&self) -> Option<&Shared<Node>> {
         match &self.target {
             EdgeTarget::Node(n) => Some(n),
             EdgeTarget::Leaf { .. } => None,
@@ -201,9 +201,11 @@ impl GraphEdge {
 
     /// Take the producing node out of an edge whose owner is being torn down.
     #[inline]
-    fn take_node(&mut self) -> Option<Arc<Node>> {
-        match std::mem::replace(&mut self.target, EdgeTarget::Leaf { inner: Weak::new(), initial_req: false })
-        {
+    fn take_node(&mut self) -> Option<Shared<Node>> {
+        match std::mem::replace(
+            &mut self.target,
+            EdgeTarget::Leaf { inner: WeakShared::new(), initial_req: false },
+        ) {
             EdgeTarget::Node(n) => Some(n),
             EdgeTarget::Leaf { .. } => None,
         }
@@ -226,8 +228,17 @@ impl GraphEdge {
 }
 
 pub(crate) struct BackwardState {
-    pub saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
+    pub saved: SmallVec<[(Shared<StorageCell>, u64); 2]>,
     pub backward: BackwardFn,
+}
+
+impl BackwardState {
+    /// Run the backward closure for the last time, dropping its version-check handles before the closure allocates.
+    fn run_last(&mut self, op: &'static str, g: &Tensor) -> Result<InputGrads> {
+        check_saved_versions(op, &self.saved)?;
+        self.saved.clear();
+        self.backward.call(g)
+    }
 }
 
 pub(crate) struct Node {
@@ -237,11 +248,13 @@ pub(crate) struct Node {
     consumed: AtomicBool,
 }
 
+recycle!(Node);
+
 impl Node {
     pub(crate) fn new(
         op: &'static str,
         inputs: SmallVec<[GraphEdge; 2]>,
-        saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
+        saved: SmallVec<[(Shared<StorageCell>, u64); 2]>,
         backward: BackwardFn,
     ) -> Self {
         Node {
@@ -265,10 +278,14 @@ impl Node {
         Ok(state)
     }
 
-    /// [`Node::take_state`] for a node only the caller can reach: no lock, and nobody left to tell.
-    fn take_own_state(&mut self) -> Result<BackwardState> {
-        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        state.take().ok_or_else(|| consumed_err(self.op))
+    /// Run the backward closure of a node only the caller can reach and drop its state: no lock, and nobody left to
+    /// tell that the node is consumed.
+    fn run_own(&mut self, g: &Tensor) -> Result<InputGrads> {
+        let slot = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let state = slot.as_mut().ok_or_else(|| consumed_err(self.op))?;
+        let grads = state.run_last(self.op, g);
+        *slot = None;
+        grads
     }
 
     /// Run the backward closure and keep the graph.
@@ -276,34 +293,23 @@ impl Node {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let state = guard.as_ref().ok_or_else(|| consumed_err(self.op))?;
         check_saved_versions(self.op, &state.saved)?;
-        (state.backward)(g)
+        state.backward.call(g)
     }
-}
-
-/// Run a backward closure for the last time, dropping its version-check handles before the closure allocates.
-fn run_taken(
-    op: &'static str,
-    BackwardState { saved, backward }: BackwardState,
-    g: &Tensor,
-) -> Result<InputGrads> {
-    check_saved_versions(op, &saved)?;
-    drop(saved);
-    backward(g)
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        type Stack = SmallVec<[Arc<Node>; 4]>;
+        type Stack = SmallVec<[Shared<Node>; 4]>;
         fn drain_node(n: &mut Node, stack: &mut Stack) {
             stack.extend(n.inputs.iter_mut().filter_map(GraphEdge::take_node));
-            // Drop `state` after moving child `Arc<Node>`s onto `stack` so any non-detached `Tensor`
-            // captured by a backward closure decrements its child `Arc<Node>` without recursing.
+            // Drop `state` after moving child `Shared<Node>`s onto `stack` so any non-detached `Tensor`
+            // captured by a backward closure decrements its child `Shared<Node>` without recursing.
             let _ = n.state.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         }
         let mut stack = Stack::new();
         drain_node(self, &mut stack);
-        while let Some(arc) = stack.pop() {
-            if let Some(mut n) = Arc::into_inner(arc) {
+        while let Some(node) = stack.pop() {
+            if let Some(mut n) = node.into_inner() {
                 drain_node(&mut n, &mut stack);
             }
         }
@@ -468,8 +474,8 @@ fn topo_order(root: &Tensor) -> Result<(Graph, Vec<Option<&Node>>)> {
         // Every edge holds one count on its input, so a count of one means no other edge leads there. That holds
         // for the whole graph under the borrowed root and spares most inputs the map.
         let (target, sole) = match &edge.target {
-            EdgeTarget::Node(n) => (Some(&**n), Arc::strong_count(n) == 1),
-            EdgeTarget::Leaf { inner, .. } => (None, Weak::weak_count(inner) == 1),
+            EdgeTarget::Node(n) => (Some(&**n), Shared::strong_count(n) == 1),
+            EdgeTarget::Leaf { inner, .. } => (None, inner.weak_count() == 1),
         };
         let mut fresh = |g: &mut Graph| -> Result<u32> {
             let idx = push(g, &mut nodes, edge.id, target)?;
@@ -508,7 +514,7 @@ fn consumed_err(op: &'static str) -> Error {
     Error::Autograd(format!("backward of `{op}`: graph node was already consumed by backward_consuming()"))
 }
 
-fn check_saved_versions(op: &'static str, saved: &[(Arc<StorageCell>, u64)]) -> Result<()> {
+fn check_saved_versions(op: &'static str, saved: &[(Shared<StorageCell>, u64)]) -> Result<()> {
     for (cell, v) in saved {
         let cur = cell.version();
         if cur != *v {
@@ -576,7 +582,7 @@ fn backward_releasing(op: &'static str, root: Tensor, seed: Tensor, walk: Walk) 
     let graph = plan(&root)?.0;
     // Each finished node passes the handles of its inputs on and is dropped, so a node whose users are all done is held
     // only here. An input that got no gradient is not passed on and goes with its last user.
-    let mut held: Vec<Option<Arc<Node>>> = vec![None; graph.leaves.len()];
+    let mut held: Vec<Option<Shared<Node>>> = vec![None; graph.leaves.len()];
     held[0] = root.node_arc();
     drop(root);
     let mut sums = Sums::new(&graph, seed);
@@ -584,20 +590,31 @@ fn backward_releasing(op: &'static str, root: Tensor, seed: Tensor, walk: Walk) 
         let u = u as usize;
         let Some(g) = sums.take(&graph, u) else { continue };
         let mut node = held[u].take().expect("a node with a gradient has a finished user");
-        let state = match Arc::get_mut(&mut node) {
-            Some(own) => Some(own.take_own_state()?),
-            None if matches!(walk, Walk::Consume) => Some(node.take_state()?),
-            None => None,
+        // Slots of the inputs whose handles this node passes on: those with a gradient, unless another user did it.
+        let wanted = |i: usize, sums: &Sums, held: &[Option<Shared<Node>>]| {
+            let slot = graph.slot(u, i);
+            let wanted = slot != NO_GRAD_SLOT && held[slot as usize].is_none();
+            (wanted && sums.pending[slot as usize].is_some()).then_some(slot as usize)
         };
-        let grads = match state {
-            Some(state) => run_taken(node.op, state, &g)?,
-            None => node.run_kept(&g)?,
+        if let Some(own) = Shared::get_mut(&mut node) {
+            let grads = own.run_own(&g)?;
+            drop(g);
+            sums.deliver(&graph, u, own, grads)?;
+            for (i, input) in own.inputs.iter_mut().enumerate() {
+                if let Some(slot) = wanted(i, &sums, &held) {
+                    held[slot] = input.take_node();
+                }
+            }
+            continue;
+        }
+        let grads = match walk {
+            Walk::Consume => node.take_state()?.run_last(node.op, &g)?,
+            Walk::ConsumeUnshared => node.run_kept(&g)?,
         };
         drop(g);
         sums.deliver(&graph, u, &node, grads)?;
         for (i, input) in node.inputs.iter().enumerate() {
-            let slot = graph.slot(u, i) as usize;
-            if slot != NO_GRAD_SLOT as usize && held[slot].is_none() && sums.pending[slot].is_some() {
+            if let Some(slot) = wanted(i, &sums, &held) {
                 held[slot] = input.node().cloned();
             }
         }

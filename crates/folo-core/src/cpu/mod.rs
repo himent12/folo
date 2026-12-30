@@ -887,7 +887,9 @@ impl Backend for CpuBackend {
         } else {
             let (oa, ob) = (batch_offsets(la), batch_offsets(lb));
             let share = rayon::current_num_threads().div_ceil(batch).max(1);
-            par_chunks(&mut out, m * n, &|i, c| {
+            // Waking the pool costs more than a few small products, e.g. the heads of attention over a few tokens.
+            let par = gemm::gemm_flops(batch.saturating_mul(m), n, k) >= gemm::PAR_FLOPS;
+            run_par_chunks(&mut out, m * n, par, |i, c| {
                 let lhs = gemm::Strided::lhs(ad, oa[i], rsa, csa);
                 let rhs = gemm::Strided::rhs(bd, ob[i], rsb, csb);
                 gemm::gemm_ex(m, n, k, &lhs, &rhs, c, n, false, share, None);
