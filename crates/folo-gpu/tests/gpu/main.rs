@@ -21,6 +21,7 @@ mod fused_world_ops;
 mod group_norm_split;
 mod inline_dfl_sppf_upcat;
 mod norm_residual;
+mod optim_fused;
 mod peak_suppress;
 mod pool_plan_vram;
 mod qkv_rope;

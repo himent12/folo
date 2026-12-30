@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use super::{
     all_unique_cells, cast_conv_wb_f16, check_inplace_grad, check_shape_eq, conv_bias_grad, conv2d_bwd_input,
     conv2d_bwd_weight, dedup_read_guards, opt_unsupported, push_opt, push_unique_cell, unsupported,
-    with_views_dyn, with_views_of, with_write_unversioned,
+    with_views_dyn, with_views_of, with_write_unversioned, with_write_unversioned_opt,
 };
 use crate::autograd::is_grad_enabled;
 use crate::backend::{Conv2dParams, NormReduce, OptimItem, OptimStep, RunningUpdate, UnaryOp, View};
@@ -644,6 +644,107 @@ impl Tensor {
                 .collect();
             b.optimizer_step_many(&mut items, step)
         })
+    }
+
+    /// Multi-tensor [`Tensor::optimizer_step_`] with per-parameter [`OptimStep`] coefficients (packing
+    /// heterogeneous LLRD parameter groups into shared dispatches); returns `Ok(false)` if unsupported or ineligible.
+    pub fn optimizer_step_many_hetero_(
+        params: &[&Tensor],
+        grads: &[&Tensor],
+        states: &[&[&Tensor]],
+        steps: &[OptimStep],
+    ) -> Result<bool> {
+        const OP: &str = "optimizer_step_many_hetero_";
+        if params.len() != grads.len() || params.len() != states.len() || params.len() != steps.len() {
+            return Err(Error::invalid_arg(
+                OP,
+                format!(
+                    "{} parameters, {} gradients, {} states, {} steps",
+                    params.len(),
+                    grads.len(),
+                    states.len(),
+                    steps.len()
+                ),
+            ));
+        }
+        let Some(&first) = params.first() else { return Ok(true) };
+        let dev = first.device();
+        let total_targets = params.len() + states.iter().map(|s| s.len()).sum::<usize>();
+        let mut targets: Vec<&Tensor> = Vec::with_capacity(total_targets);
+        targets.extend_from_slice(params);
+        for s in states {
+            targets.extend_from_slice(s);
+        }
+        check_inplace_grad(OP, targets.iter().copied())?;
+        for (s, step) in states.iter().zip(steps) {
+            check_optim_state_len(OP, step, s.len(), None)?;
+        }
+        if !params.iter().zip(grads).zip(states).all(|((p, g), s)| optim_item_fits(p, g, s, dev)) {
+            return Ok(false);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(targets.len());
+        if !targets.iter().all(|t| seen.insert(Arc::as_ptr(t.cell())))
+            || grads.iter().any(|g| seen.contains(&Arc::as_ptr(g.cell())))
+        {
+            return Ok(false);
+        }
+        let (b, (gr, gi)) = (first.backend()?, dedup_read_guards(grads.iter().copied()));
+        with_write_unversioned(&targets, |ms| {
+            let (ps, mut ss) = ms.split_at_mut(params.len());
+            let mut items: Vec<OptimItem<'_>> = Vec::with_capacity(params.len());
+            for (((p, &idx), g), st_ref) in ps.iter_mut().zip(&gi).zip(grads).zip(states) {
+                let (head, tail) = ss.split_at_mut(st_ref.len());
+                ss = tail;
+                items.push(OptimItem {
+                    param: p,
+                    grad: View::new(&gr[idx], g.layout()),
+                    state: head.iter_mut().map(|s| &mut **s).collect(),
+                });
+            }
+            b.optimizer_step_many_hetero(&mut items, steps)
+        })
+    }
+
+    /// Single-pass fused unscale (`x *= factor` when `factor != 1.0`) + scaled L2-norm + clip factors
+    /// `(finite_scalar, f1, f2)` (each `[1]` `F32`); `Ok(None)` if unsupported or ineligible.
+    pub fn unscale_norm_clip_prepare_(
+        xs: &[&Tensor],
+        factor: f32,
+        max_norm: f32,
+    ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        const OP: &str = "unscale_norm_clip_prepare_";
+        check_inplace_grad(OP, xs.iter().copied())?;
+        let Some(&first) = xs.first() else { return Ok(None) };
+        let dev = first.device();
+        if !xs.iter().all(|t| t.is_dense_f32(dev)) || !all_unique_cells(xs.iter().copied()) {
+            return Ok(None);
+        }
+        let (b, ns) = (first.backend()?, xs.iter().map(|t| t.numel()).collect::<Vec<_>>());
+        let Some((fin, f1, f2)) =
+            with_write_unversioned_opt(xs, |xm| b.unscale_norm_clip_prepare(xm, &ns, factor, max_norm))?
+        else {
+            return Ok(None);
+        };
+        let s1 = Shape::new(&[1]);
+        Ok(Some((
+            Tensor::wrap(fin, s1.clone(), OP)?,
+            Tensor::wrap(f1, s1.clone(), OP)?,
+            Tensor::wrap(f2, s1, OP)?,
+        )))
+    }
+
+    /// Single-pass read-only scaled L2-norm returning `[2]` `F32` `(scale, sum_sq)`; `Ok(None)` if unsupported or ineligible.
+    pub fn scaled_norm_many(xs: &[&Tensor]) -> Result<Option<Tensor>> {
+        let Some(&first) = xs.first() else { return Ok(None) };
+        let dev = first.device();
+        if !xs.iter().all(|t| t.is_dense_f32(dev)) {
+            return Ok(None);
+        }
+        let (b, (guards, idx)) = (first.backend()?, dedup_read_guards(xs.iter().copied()));
+        let views: Vec<View<'_>> =
+            idx.iter().zip(xs).map(|(&i, t)| View::new(&guards[i], t.layout())).collect();
+        let s = opt_unsupported(b.scaled_norm_many(&views))?;
+        s.map(|s| Tensor::wrap(s, Shape::new(&[2]), "scaled_norm_many")).transpose()
     }
 
     /// Multi-tensor [`Tensor::unscale_check_`] into one `flag`; returns `Ok(false)` if unsupported or ineligible.

@@ -131,8 +131,11 @@ pub trait Backend: Send + Sync + 'static {
         "Gradient `(dx, dweight, dbias)` of [`Backend::batch_norm_act`]." fn batch_norm_act_backward(&self, x: View<'_>, grad: View<'_>, weight: View<'_>, bias: View<'_>, mean: View<'_>, invstd: View<'_>, act: Option<UnaryOp>) -> Result<(Storage, Storage, Storage)>;
         "In-place optimizer update of `param` from `grad` and `state`." fn optimizer_step(&self, param: &mut Storage, grad: View<'_>, state: &mut [&mut Storage], step: &OptimStep) -> Result<()>;
         "Batched [`Backend::optimizer_step`] over non-aliasing `items`." fn optimizer_step_many(&self, items: &mut [OptimItem<'_>], step: &OptimStep) -> Result<()>;
+        "Batched [`Backend::optimizer_step`] over non-aliasing `items` with per-item `steps` (heterogeneous LLRD packing)." fn optimizer_step_many_hetero(&self, items: &mut [OptimItem<'_>], steps: &[OptimStep]) -> Result<()>;
         "In-place `x *= factor` over first `n` `F32` elements, setting `U32` `flag` nonzero on non-finite." fn unscale_check(&self, x: &mut Storage, n: usize, factor: f32, flag: &mut Storage) -> Result<()>;
         "Batched [`Backend::unscale_check`] over `xs` into one `flag`." fn unscale_check_many(&self, xs: &mut [&mut Storage], ns: &[usize], factor: f32, flag: &mut Storage) -> Result<()>;
+        "Single-pass fused unscale (`x *= factor` when `factor != 1.0`) + scaled L2-norm + clip factors `(finite_scalar, f1, f2)`." fn unscale_norm_clip_prepare(&self, xs: &mut [&mut Storage], ns: &[usize], factor: f32, max_norm: f32) -> Result<(Storage, Storage, Storage)>;
+        "Single-pass read-only scaled L2-norm returning `[2]` `F32` `(scale, sum_sq)`." fn scaled_norm_many(&self, xs: &[View<'_>]) -> Result<Storage>;
         "Global-norm partial reductions (1 per 256 elements) across `xs`." fn norm_partials_many(&self, xs: &[View<'_>], op: NormReduce, h: Option<View<'_>>) -> Result<Storage>;
         "In-place `x = (x * f1) * f2` over first `ns[i]` `F32` elements of each `xs[i]`." fn scale_many(&self, xs: &mut [&mut Storage], ns: &[usize], f1: View<'_>, f2: View<'_>) -> Result<()>;
         "Fused MuSGD Muon update over `items`." fn muon_step_many(&self, items: &mut [MuonItem<'_>], settings: &MuonSettings) -> Result<()>;

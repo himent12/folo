@@ -6,7 +6,8 @@ use super::{
 };
 use crate::kernels::optim::{
     ManyItem, NormPartial, OptimUpdate, norm_partials_len, norm_partials_many, optimizer_step,
-    optimizer_step_many, scale_many, unscale_check, unscale_check_many,
+    optimizer_step_many, reduce_scaled_norm, reduce_scaled_norm_clip, scale_many, unscale_check,
+    unscale_check_and_norm_many, unscale_check_many,
 };
 use crate::kernels::reduce::{ReduceOp, reduce_split};
 use crate::{DType, GpuBuffer, GpuContext as Ctx};
@@ -754,6 +755,103 @@ fn topk_large_forward_plans_capture_and_replay_bit_identically() {
         for out in &held {
             assert_eq!(to_bits(&out[0]), wv1);
             assert_eq!(out[1].to_vec::<i64>().unwrap(), wi1);
+        }
+    }
+    assert_registered(&ctx);
+}
+
+#[test]
+fn fused_unscale_check_and_norm_subgroups_match_portable() {
+    let (ctx, mut rng) = (gpu!(), Rng::new(777));
+    let min_norm = f32::MIN_POSITIVE;
+    type FusedCase<'a> = (&'a str, Vec<Vec<f32>>, f32, f32, bool);
+    let cases: Vec<FusedCase<'_>> = vec![
+        (
+            "mixed_aligned_odd",
+            vec![rng.vec(1028, -4.0, 4.0), rng.vec(259, -3.0, 3.0), rng.vec(17, -2.0, 2.0)],
+            0.25,
+            1.0,
+            true,
+        ),
+        ("two_stage_reduce", vec![rng.vec(266_240, -1.5, 1.5), rng.vec(515, -2.0, 2.0)], 0.5, 5.0, true),
+        ("huge_finite", vec![vec![f32::MAX; 260], vec![f32::MAX * 0.5; 7]], 1.0, 1.0, false),
+        ("extreme_clip", vec![vec![1e38; 260], vec![1e38; 7]], 1.0, 1e-30, false),
+        ("min_positive", vec![vec![min_norm; 260], vec![min_norm * 2.0; 19]], 1.0, 1.0, false),
+        ("zeros", vec![vec![0.0; 260], vec![-0.0; 13]], 0.5, 1.0, true),
+        (
+            "tail_nan",
+            {
+                let mut a = vec![1.0; 300];
+                a[299] = f32::NAN;
+                vec![a, vec![2.0; 19]]
+            },
+            0.5,
+            1.0,
+            true,
+        ),
+        (
+            "odd_inf",
+            {
+                let mut b = vec![2.0; 19];
+                b[18] = f32::NEG_INFINITY;
+                vec![vec![1.0; 300], b]
+            },
+            0.5,
+            1.0,
+            true,
+        ),
+    ];
+    for (tag, ts, factor, max_norm, write_unscaled) in cases {
+        let lens: Vec<usize> = ts.iter().map(Vec::len).collect();
+        let n_part = norm_partials_len(&lens);
+        let run = |portable: bool| {
+            let _g = sg_guard(portable);
+            let bs: Vec<_> = ts.iter().map(|v| upload_pod(&ctx, v)).collect();
+            let xs: Vec<_> = bs.iter().zip(&lens).map(|(b, &n)| (b.raw(), n)).collect();
+            let part = ctx.alloc((n_part.max(1) * 2 * 4) as u64).unwrap();
+            let flag = upload_pod(&ctx, &[0u32]);
+            let ss = ctx.alloc(8).unwrap();
+            let (fin, f1, f2) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap());
+            unscale_check_and_norm_many(&ctx, &xs, factor, write_unscaled, Some(flag.raw()), part.raw())
+                .unwrap();
+            reduce_scaled_norm(&ctx, part.raw(), n_part, ss.raw()).unwrap();
+            reduce_scaled_norm_clip(&ctx, part.raw(), n_part, max_norm, fin.raw(), f1.raw(), f2.raw())
+                .unwrap();
+            let outs: Vec<Vec<f32>> =
+                bs.iter().zip(&lens).map(|(b, &n)| read_pod(&ctx, b.raw(), n)).collect();
+            (
+                read_pod::<u32>(&ctx, flag.raw(), 1)[0],
+                read_pod::<f32>(&ctx, ss.raw(), 2),
+                [
+                    read_pod::<f32>(&ctx, fin.raw(), 1)[0],
+                    read_pod::<f32>(&ctx, f1.raw(), 1)[0],
+                    read_pod::<f32>(&ctx, f2.raw(), 1)[0],
+                ],
+                outs,
+            )
+        };
+        let (fl_s, ss_s, cl_s, o_s) = run(false);
+        let (fl_p, ss_p, cl_p, o_p) = run(true);
+        let want_flag = u32::from(ts.iter().flatten().any(|&x| !(x * factor).is_finite()));
+        assert_eq!((fl_s, fl_p), (want_flag, want_flag), "{tag}: flag mismatch");
+        for (a, b) in o_s.iter().zip(&o_p) {
+            bits_eq(a, b);
+        }
+        if ss_s[0].is_nan() {
+            assert!(ss_p[0].is_nan() && cl_s[0].is_nan() && cl_p[0].is_nan(), "{tag}: expected NaN");
+            assert_eq!((cl_s[1], cl_s[2], cl_p[1], cl_p[2]), (1.0, 1.0, 1.0, 1.0), "{tag}: bad clip factors");
+        } else if ss_s[0].is_infinite() {
+            assert!(ss_p[0].is_infinite() && cl_s[0].is_infinite() && cl_p[0].is_infinite(), "{tag}: Inf");
+            assert_eq!((cl_s[1], cl_s[2], cl_p[1], cl_p[2]), (1.0, 1.0, 1.0, 1.0), "{tag}: Inf clip factors");
+        } else {
+            assert_eq!(ss_s[0].to_bits(), ss_p[0].to_bits(), "{tag}: scale mismatch");
+            close(&[ss_s[1]], &[ss_p[1]], 1e-4, 1e-4);
+            close(&cl_s, &cl_p, 1e-4, 1e-4);
+            if tag == "extreme_clip" {
+                assert!(cl_s[1] > 0.0 && cl_s[2] > 0.0, "{tag}: clip factors underflowed: {cl_s:?}");
+                assert_eq!(cl_s[1].to_bits(), cl_p[1].to_bits(), "{tag}: f1 bits");
+                assert!((cl_s[2] - cl_p[2]).abs() <= cl_s[2].abs() * 1e-5, "{tag}: f2 {cl_s:?} vs {cl_p:?}");
+            }
         }
     }
     assert_registered(&ctx);

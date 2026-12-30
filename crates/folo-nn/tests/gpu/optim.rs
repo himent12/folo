@@ -420,3 +420,93 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     close(&gf.to_dtype(DType::F32).unwrap(), &want, 2e-2, 2e-2, "cba fwd");
     close(&gc.to_dtype(DType::F32).unwrap(), &want, 2e-2, 2e-2, "cba cat");
 }
+
+#[test]
+fn heterogeneous_llrd_amp_unscale_clip_and_ema_gpu_parity() {
+    let dev = gpu!();
+    let ctx = folo_gpu::context_for(dev).expect("gpu context");
+    let mut rng = Rng::seed(2031);
+
+    // 14 LLRD depths x {decay, bn, bias} = 42 heterogeneous groups mixing aligned and odd shapes.
+    let mut init = Vec::new();
+    let mut specs = Vec::new();
+    for d in 0..14usize {
+        for (k, sh) in
+            [vec![8, 4, 3, 3], if d % 4 == 0 { vec![17] } else { vec![16] }, vec![3]].iter().enumerate()
+        {
+            let idx = init.len();
+            init.push(Tensor::randn(sh.as_slice(), 0.0, 0.4, &mut rng));
+            specs.push((idx, d, k));
+        }
+    }
+    let (cp, gp) = paired_leaves(&init, dev);
+    let mk_groups = |ps: &[Tensor]| -> Vec<ParamGroup> {
+        let mut gs = Vec::new();
+        for d in 0..14usize {
+            let lr = 2e-3 * 0.75_f64.powi(d as i32);
+            let mut dec = Vec::new();
+            let mut bn = Vec::new();
+            let mut bias = Vec::new();
+            for &(idx, depth, kind) in specs.iter().filter(|s| s.1 == d) {
+                let entry = (format!("l{depth}_k{kind}"), ps[idx].clone());
+                match kind {
+                    0 => dec.push(entry),
+                    1 => bn.push(entry),
+                    _ => bias.push(entry),
+                }
+            }
+            gs.push(ParamGroup::new(format!("decay.{d}"), dec).lr(lr).momentum(0.9).weight_decay(0.05));
+            gs.push(ParamGroup::new(format!("bn.{d}"), bn).lr(lr).momentum(0.9).weight_decay(0.0));
+            gs.push(ParamGroup::new(format!("bias.{d}"), bias).lr(lr).momentum(0.9).weight_decay(0.0));
+        }
+        gs
+    };
+
+    let (mut oc, mut og) = (AdamW::new(mk_groups(&cp)).unwrap(), AdamW::new(mk_groups(&gp)).unwrap());
+    let (mut acc_c, mut acc_g) = (GradAccumulator::new(&cp), GradAccumulator::new(&gp));
+    let mut scaler = GradScaler::new();
+    let inv = scaler.inv_scale();
+
+    // Run 3 steps: step 0 unclipped + partial freeze (creates mixed param_steps), step 1 clipped, step 2 overflow backoff.
+    for step in 0..3 {
+        acc_c.zero();
+        acc_g.zero();
+        let (gc, gg) = paired_grads(&cp, &gp, dev, |i, p| {
+            if step == 0 && i < 12 {
+                return None;
+            }
+            let std = if step == 1 { 65536.0 * 4.0 } else { 65536.0 * 0.01 };
+            let mut host = f32s(&Tensor::randn(p.shape().clone(), 0.0, std, &mut rng));
+            if step == 2 && i == 17 {
+                host[1] = f32::NAN;
+            }
+            Some(Tensor::from_vec(host, p.shape().clone()).unwrap())
+        });
+        acc_c.add_owned(gc).unwrap();
+        acc_g.add_owned(gg).unwrap();
+
+        let fin_c = acc_c.unscale_clip(inv, 1.0).unwrap();
+        let plan = acc_g.unscale_clip_device_prepare(inv, 1.0).unwrap().expect("gpu plan");
+        let dl = folo_gpu::download_deferred(&ctx, plan.finite_scalar()).unwrap();
+        plan.apply().unwrap();
+        ctx.flush();
+        let fin_g = dl.finish().unwrap().item::<f32>().unwrap().is_finite();
+        assert_eq!((fin_c, fin_g), (step != 2, step != 2), "step {step} finiteness mismatch");
+        if !fin_g {
+            assert_eq!(scaler.update(true), ScaleUpdate::BackedOff);
+            continue;
+        }
+        scaler.update(false);
+        for (i, (c, g)) in cp.iter().zip(&gp).enumerate() {
+            if let (Some(gc_t), Some(gg_t)) = (acc_c.grad(c), acc_g.grad(g)) {
+                close(gg_t, gc_t, 1e-4, 1e-4, &format!("step {step} clipped grad[{i}]"));
+            }
+        }
+        oc.step(&acc_c).unwrap();
+        og.step(&acc_g).unwrap();
+        for (i, (c, g)) in cp.iter().zip(&gp).enumerate() {
+            close(g, c, 1e-5, 1e-5, &format!("step {step} 14-LLRD AdamW[{i}]"));
+        }
+    }
+    assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+}

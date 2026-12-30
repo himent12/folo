@@ -374,7 +374,10 @@ mod tests {
         }
         for many in [
             "optim_many",
+            "optim_many_hetero",
+            "ema_update_many",
             "unscale_check_many",
+            "unscale_check_and_norm_many",
             "norm_partials_many",
             "scale_many",
             "muon_gather",

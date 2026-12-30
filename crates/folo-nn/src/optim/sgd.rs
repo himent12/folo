@@ -73,10 +73,11 @@ impl Sgd {
             let (c, decoupled) = sgd_params(&groups[gi], scale_of(gi));
             to_optim_step(c, decoupled, groups[gi].cautious)
         };
-        let state = |gi: usize, pi: usize| -> Vec<&Tensor> {
-            bufs[gi][pi].as_ref().filter(|_| groups[gi].momentum as f32 != 0.0).into_iter().collect()
-        };
-        let done = step_many("sgd", groups, grads, sgd_step, state)?;
+        let done = step_many("sgd", groups, grads, sgd_step, |gi, pi, out| {
+            if let Some(b) = bufs[gi][pi].as_ref().filter(|_| groups[gi].momentum as f32 != 0.0) {
+                out.push(b);
+            }
+        })?;
         run_remaining_planned(done.as_ref(), plan, groups, grads, |gi, pi| {
             let grp = &groups[gi];
             let (name, p) = &grp.params[pi];

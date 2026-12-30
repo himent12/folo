@@ -695,5 +695,11 @@ fn call_site_constants_fit_and_others_do_not() {
         ["flash_attn_bwd_dkv_coop"] => [sp!(HD = 64, OUTER = 32, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = false, f16, coop, sg)],
         ["flash_attn_bwd_dq_scalar"] => [sp!(REGS = 4, BR = 32, BC = 16, X_F16 = false, CAUSAL = false, OUT_BNHD = true, nosg)],
         ["flash_attn_bwd_dkv_gen"] => [sp!(X_F16 = false, CAUSAL = false, OUT_BNHD = true, NEED_DK = false, NEED_DV = false)],
+        ["optim_many_hetero"] => [
+            sp!(MODE = 1, NS = 1, J = 4, VEC4 = true),
+            sp!(MODE = 5, NS = 1, J = 4, VEC4 = true),
+            sp!(MODE = 7, NS = 1, J = 4, VEC4 = true),
+            sp!(MODE = 2, NS = 2, J = 4, VEC4 = true),
+        ],
     );
 }
