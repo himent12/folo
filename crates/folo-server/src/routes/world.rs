@@ -254,7 +254,7 @@ async fn run_events(
     State(st): St,
     ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let sub = st.store.worlds()?.subscribe_run_sse(&id)?;
+    let sub = blocking(&st, move |s| s.worlds()?.subscribe_run_sse(&id)).await?;
     Ok(sse_response(&st, world_sse_frames(sub)))
 }
 

@@ -2,12 +2,12 @@
 
 use std::convert::Infallible;
 
+use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::response::sse::{Event, Sse};
-use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
 use folo_api::{LogLevel, LogLine, QueueRequest, Run, RunEvent, RunList, TrainConfig};
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
@@ -224,7 +224,7 @@ async fn create_run(State(st): St, ApiJson(body): ApiJson<Value>) -> Result<Resp
     }
     fields.remove("checkpoint");
     if let Some(rid) = resume {
-        return Ok(Json(blocking(&st, move |s| s.resume_run(&rid, &fields)).await?).into_response());
+        return json(&st, move |s| s.resume_run(&rid, &fields)).await;
     }
     let (config, options) = parse_train_options(fields, true)?;
     if checkpoint.is_some() && options.auto_batch.enabled {
@@ -297,7 +297,8 @@ async fn run_events(
     State(st): St,
     ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    Ok(sse_response(&st, run_sse_frames(st.store.subscribe_sse(&id)?)))
+    let sub = blocking(&st, move |s| s.subscribe_sse(&id)).await?;
+    Ok(sse_response(&st, run_sse_frames(sub)))
 }
 
 #[cfg(test)]

@@ -27,9 +27,9 @@ use crate::label::Labeler;
 use crate::store::{SseFrame, Store};
 
 use super::{
-    DEFAULT_LOG_LINES, LogsParams, MAX_LOG_LINES, MAX_UPLOAD_BYTES, Path1, Path2, St, bad_query, clamp_limit,
-    clamp_thumb, created, deserialize_err, field_err, invalid_body, is_multipart, json, resync_sse_frames,
-    serve_image, sse_response,
+    DEFAULT_LOG_LINES, LogsParams, MAX_LOG_LINES, MAX_UPLOAD_BYTES, Path1, Path2, St, bad_query, blocking,
+    clamp_limit, clamp_thumb, created, deserialize_err, field_err, invalid_body, is_multipart, json,
+    resync_sse_frames, serve_image, sse_response,
 };
 
 pub(super) fn routes() -> Router<AppState> {
@@ -130,7 +130,7 @@ const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 const MAX_META_TOTAL_BOXES: usize = 50_000;
 
 async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Result<Response> {
-    st.store.labeler()?.get(&id)?;
+    let id = blocking(&st, move |s| s.labeler()?.get(&id).map(|_| id)).await?;
     if !is_multipart(&req) {
         let ApiJson(body) = ApiJson::<ImportLabelImages>::from_request(req, &st).await?;
         return json(&st, move |s| s.labeler()?.add_folder(&id, &body.path)).await;
@@ -448,7 +448,7 @@ async fn label_events(
     State(st): St,
     ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let (initial, rx, job) = st.store.labeler()?.subscribe_sse(&id)?;
+    let (initial, rx, job) = blocking(&st, move |s| s.labeler()?.subscribe_sse(&id)).await?;
     Ok(sse_response(
         &st,
         snapshot_sse_frames(initial, rx, Some(SseFrame::label(&LabelEvent::Reload)), move || {
@@ -642,7 +642,7 @@ async fn bench_events(
     State(st): St,
     ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let (initial, rx, slot) = st.store.benches()?.subscribe(&id)?;
+    let (initial, rx, slot) = blocking(&st, move |s| s.benches()?.subscribe(&id)).await?;
     Ok(sse_response(&st, snapshot_sse_frames(initial, rx, None, move || Benches::resync(&slot))))
 }
 
@@ -747,6 +747,55 @@ mod tests {
         labeler.delete(&job.id).unwrap();
         assert!(Labeler::resync_sse(&weak).is_none());
         assert_closed(rxs).await;
+    }
+
+    /// A job stays locked while it is saved. Requests that wait for it must leave the async workers to the others.
+    #[test]
+    fn requests_waiting_for_a_busy_job_hold_no_async_worker() {
+        let dir = folo_test_support::TestDir::new("label-busy-job");
+        let store = Arc::new(crate::RealStore::open(dir.path().to_path_buf()).device("cpu"));
+        let labeler = store.labeler().unwrap();
+        let req = serde_json::json!({ "name": "cats", "classes": ["cat"] });
+        let id = labeler.create(serde_json::from_value(req).unwrap()).unwrap().id;
+        let job = labeler.subscribe_sse(&id).unwrap().2.upgrade().unwrap();
+        let app = crate::routes::api().with_state(AppState {
+            store: store.clone(),
+            probe: Arc::default(),
+            system_ready: Arc::default(),
+            shutdown: Arc::new(tokio::sync::watch::channel(false).0),
+            web_wasm: false,
+            swarm_worker: false,
+        });
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let busy = job.lock();
+        let calls: Vec<_> = [
+            ("GET", "/label/jobs".into(), 200),
+            ("GET", format!("/label/jobs/{id}"), 200),
+            ("GET", format!("/label/jobs/{id}/images"), 200),
+            ("GET", format!("/label/jobs/{id}/events"), 200),
+            ("POST", format!("/label/jobs/{id}/images"), 422),
+        ]
+        .into_iter()
+        .map(|(method, path, status)| {
+            let req = Request::builder().method(method).uri(&path).header("content-type", "application/json");
+            let call =
+                tower::ServiceExt::oneshot(app.clone(), req.body(axum::body::Body::from("{}")).unwrap());
+            (path, status, rt.spawn(call))
+        })
+        .collect();
+        // The only worker takes tasks in order, so it gets here only if no call above blocks it.
+        rt.spawn(async move { tx.send(()) });
+        let worker_is_free = rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+        let all_wait = calls.iter().all(|(.., call)| !call.is_finished());
+        drop(busy);
+        assert!(worker_is_free, "a request waits for the job on the async worker");
+        assert!(all_wait, "a request did not need the job: it tests nothing here");
+        for (path, status, call) in calls {
+            assert_eq!(rt.block_on(call).unwrap().unwrap().status(), status, "{path}");
+        }
+        store.shutdown();
     }
 
     #[tokio::test]

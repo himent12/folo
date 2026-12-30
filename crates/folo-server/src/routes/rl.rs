@@ -140,7 +140,7 @@ async fn run_events(
     State(st): St,
     crate::error::ApiPath(id): Path1,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let sub = st.store.rl()?.subscribe_run_sse(&id)?;
+    let sub = blocking(&st, move |s| s.rl()?.subscribe_run_sse(&id)).await?;
     Ok(sse_response(&st, rl_sse_frames(sub)))
 }
 

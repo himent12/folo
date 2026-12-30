@@ -2008,9 +2008,9 @@ mostly shown) for the others.
   ones: agent calls are killed, a loop stops the run it follows.
 
 - `runs/<id>/`: one folder per training run: `run.json` (the `Run` plus the dataset reference, rewritten atomically
-  on every status change and after every epoch), `log.jsonl` (every log line; `/logs` reads it from disk line by line
-  before returning its single JSON response, validating skipped prefix lines in place without allocating `LogLine`
-  strings and keeping a bounded ring buffer of only the returned window in tail mode),
+  on every status change and after every epoch), `log.jsonl` (every log line; `/logs` keeps a bounded per-run
+  index of line positions, validated like the `/metrics` cache below, and reads only the returned lines from disk after
+  the first request),
   `config.json` (the trainer's resolved config), `metrics.jsonl` (every trainer event, every step; `/metrics` reads
   it through a typed per-run incremental cache validated by file length, mtime and 512-byte prefix/tail hashes,
   applying any unterminated trailing line only to the current snapshot, and a resumed run's repeated steps replace the
