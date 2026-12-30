@@ -362,9 +362,14 @@ fn reduce_sum_as_long_split_f16_to_f32_parity() {
         return;
     }
     let mut rng = Rng::seed(1005);
-    for &(shape, dim) in
-        &[(&[1usize, 16384][..], 1usize), (&[1, 16387], 1), (&[16384, 32], 0), (&[16387, 33], 0)]
-    {
+    for &(shape, dim) in &[
+        (&[1usize, 16384][..], 1usize),
+        (&[1, 16387], 1),
+        (&[16384, 32], 0),
+        (&[16387, 33], 0),
+        (&[4096, 48], 0),
+        (&[1031, 17], 0),
+    ] {
         let x_c = quant_f16(&Tensor::randn(shape, 0.0, 0.25, &mut rng));
         let y_c = x_c.reduce_sum_as([dim], false, DType::F32).unwrap();
         let x_g = to_dev(&x_c, dev, DType::F16);

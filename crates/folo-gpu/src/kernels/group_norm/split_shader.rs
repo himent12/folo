@@ -13,9 +13,7 @@ use crate::pipeline::Spec;
 
 const LANE_AMAX_SAFE: &str = "
 fn lane_amax_safe(v: vec4<f32>) -> f32 {
-    let a = abs(v);
-    let fin = (bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x7f800000u);
-    let s = select(vec4<f32>(bitcast<f32>(0x7f800000u)), a, fin);
+    let s = bitcast<vec4<f32>>(min(bitcast<vec4<u32>>(v) & vec4<u32>(0x7fffffffu), vec4<u32>(0x7f800000u)));
     if (VEC) { return max(max(s.x, s.y), max(s.z, s.w)); }
     return s.x;
 }

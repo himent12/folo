@@ -326,10 +326,11 @@ pub(super) static DEPTHWISE_GRAD: KernelDef = KernelDef::generated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::pooling::Window2d;
 
     #[test]
     fn depthwise_dw_portable_emits_no_subgroup_tokens() {
-        let spec = Spec::new().u32("KH", 3).u32("KW", 3).u32("MODE", 1);
+        let spec = Window2d::square(3, 1, 1).spec().u32("MULT", 1).u32("MODE", 1);
         crate::pipeline::portable_wgsl(&DEPTHWISE_GRAD, spec.clone());
         crate::pipeline::portable_wgsl(&DEPTHWISE_GRAD, spec.u32("ROWS", 4).bool("VEC4", true));
     }

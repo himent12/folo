@@ -115,7 +115,7 @@ fn gen_norm_res_fwd(s: &Spec, write_stats: bool) -> String {
             "fn XROUND(v: vec4<f32>) -> vec4<f32> {{\n\
              \x20 let b = bitcast<vec4<u32>>(v); let a = b & vec4<u32>(0x7fffffffu);\n\
              \x20 let norm_r = bitcast<vec4<f32>>((b + vec4<u32>(0x0fffu) + ((b >> vec4<u32>(13u)) & vec4<u32>(1u))) & vec4<u32>(0xffffe000u));\n\
-             \x20 if (all((a == vec4<u32>(0u) | a >= vec4<u32>(0x38800000u)) & a < vec4<u32>(0x477ff000u))) {{ return norm_r; }}\n\
+             \x20 if (all(((a == vec4<u32>(0u)) | (a >= vec4<u32>(0x38800000u))) & (a < vec4<u32>(0x477ff000u)))) {{ return norm_r; }}\n\
              \x20 let sign = b & vec4<u32>(0x80000000u);\n\
              \x20 let inf = bitcast<vec4<f32>>(sign | vec4<u32>(0x7f800000u));\n\
              \x20 let sh = clamp(vec4<u32>(126u) - min(a >> vec4<u32>(23u), vec4<u32>(112u)), vec4<u32>(14u), vec4<u32>(24u));\n\

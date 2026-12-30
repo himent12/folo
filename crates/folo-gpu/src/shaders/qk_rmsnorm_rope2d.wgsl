@@ -10,8 +10,7 @@ var<workgroup> sh_scale_flag: u32;
 fn qkr_is_fin1(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u; }
 fn qkr_amax2_or_inf(a: f32, b: f32) -> f32 {
     let m = max(bitcast<u32>(a) & 0x7fffffffu, bitcast<u32>(b) & 0x7fffffffu);
-    if (m >= 0x7f800000u) { return bitcast<f32>(0x7f800000u); }
-    return bitcast<f32>(m);
+    return bitcast<f32>(min(m, 0x7f800000u)); // NaN -> +inf, at run time: Tint rejects a constant infinity
 }
 fn qkr_red_sum_max(lid: u32, lane: u32, s: f32, am: f32) -> vec2<f32> {
     sh_ss[lid] = s; sh_am[lid] = am; workgroupBarrier();

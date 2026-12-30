@@ -32,7 +32,7 @@ fn det_combine_finish(r: vec4<f32>, nf_sum: f32, ot_sum: vec2<f32>, crps_sum: f3
     if (dfl_ot_w > 0.0 && dfl_g != 0.0 && ot_sum.x > 0.0) { wd += scale_split_term(ot_sum, tss, dfl_ot_w, dfl_g); }
     if (dfl_crps_w > 0.0 && dfl_g != 0.0 && crps_sum > 0.0) { wd += scale_split_term(norm_f32(crps_sum), tss, dfl_crps_w, dfl_g); }
     var total = (wb + wc + wd) * nb; let bad = MISC[0] != 0u;
-    if (bad) { let nan = bitcast<f32>(0x7fc00000u); wb = nan; wc = nan; wd = nan; total = nan; }
+    if (bad) { let nan = qnan_f(); wb = nan; wc = nan; wd = nan; total = nan; }
     STATS[0] = total; STATS[1] = wb; STATS[2] = wc; STATS[3] = wd;
     STATS[4] = nf_sum; STATS[5] = r.w; STATS[6] = select(0.0, 1.0, bad); STATS[7] = tss;
     STATS[8] = (nb / tss) * pf(3u); STATS[9] = (nb / tss) * pf(4u); STATS[10] = (nb / tss) * dfl_g; STATS[11] = nb;

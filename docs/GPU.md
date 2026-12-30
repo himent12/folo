@@ -549,9 +549,16 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 - **`sync()`** submits but cannot wait in the browser (WebGPU's `poll` is a no-op); an awaited readback is the wait.
 - **`Send + Sync`.** wgpu's WebGPU objects are `Send + Sync` only with its `fragile-send-sync-non-atomic-wasm`
   feature, which folo-gpu enables on wasm32. That is sound because the wasm build has no threads.
-- **WGSL.** The kernels are unchanged. Chrome's Tint is stricter than Naga in places: it rejects float literals
-  beyond `f32::MAX` that Naga rounds (`-3.4028235e38` in `softmax` is now `bitcast<f32>(0xff7fffffu)`). Keep new
-  kernels to literals inside the `f32` range.
+- **WGSL.** The kernels are unchanged. Chrome's Tint follows the WGSL specification where Naga is lenient, and a
+  kernel it refuses sends the whole model to the CPU. Three rules matter for our kernels:
+  - No const-expression may be infinite or NaN. Write `let bits = 0x7f800000u; bitcast<f32>(bits)`, because a `let`
+    is a run-time value, or clamp the bits of a value: `bitcast<f32>(min(m, 0x7f800000u))`.
+  - Float literals stay inside the range of their type. The largest `f32` is `3.4028234663852886e38`; Naga rounds
+    `3.40282347e38` down to it, Tint refuses it.
+  - `&`, `|` and `^` need parentheses next to any other operator, and so do shifts next to arithmetic and `&&` next
+    to `||`: `(a == b) | c`.
+
+  The kernel tests check these rules without a GPU ([Testing](#testing)).
 - `GpuContext::enumerate` is empty in the browser (WebGPU hands out one adapter on request), and the adapter name
   is usually hidden (empty).
 
@@ -606,7 +613,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | compact shared-index gather | `kernels::strided::{gather_last_shared, gather_last_shared_backward, gather_last_shared_backward_with_buckets}` (`folo_gpu::try_gather_last_shared`) | f32 (compact `u32` `[B, E]` indices; f16 upstream grad cast to f32 in backward) | Opt-in training gather for `SparseQueryRefiner` reading `IDX[b, e]` directly across all `D` channels (`VEC4` when `E % 4 == 0`, OOB `idx >= HW` writes `0.0`) and pinning only compact `IDX` on the autograd tape via `Tensor::custom_op_only_saved` (never expanding `[B, D, E]` indices or pinning input activations). Backward is bit-exact deterministic with zero float atomics: zeroes a packed `vec4<u32>` occupancy bitmap `[B, ceil(ceil(E/32)/4), R, 4]` (using `DIRECT` `R == HW` for `HW <= 128` whenever device limits allow, promoting `129 <= HW <= 512` to `DIRECT` when its bitmap is at most 16 MiB, else using power-of-two `R <= 128` adaptively halved to fit storage limits), marks `e` bits with one integer `atomicOr` per `(b, e)` tap (`gather_last_shared_bwd_mark`, zero channel replication), then scans 2×-unrolled `vec4<u32>` bitmap groups in strictly ascending `e` order with one writer per destination (`gather_last_shared_bwd_accum`, skipping `clear(DP)` + `IDX` reads and tiling 4 channels per thread via `C4` when `DIRECT`, `D % 4 == 0`, and `B·(D/4)·R >= 4096`) |
 | strided elementwise | `kernels::ew::elementwise` | f32, f16 (f32 arithmetic; a `where` condition stays f32 / u8) | folo-core's unary ops and their gradients, binary ops and comparisons, `where` (f32 or u8 mask); every operand a strided view read in place, with `vec4` fast paths for both contiguous and inner-broadcast (stride-0) operands (splatting broadcast operands and unpacking 4 `u8` condition bytes per `u32` word); each generated shader prunes unused op cases and helpers, emitting only the active `(KIND, OP)` body |
 | arg-reduce | `kernels::reduce::arg_reduce` | f32 → i64 | first max / min, NaN wins (the backend runs f16 inputs on an f32 copy) |
-| split reduce | `kernels::reduce::{reduce_split, reduce_split_as}` | f32, f16 (including mixed `f16 ↔ f32`) | long reductions (`r ≥ 8192`, `< 256` single-pass workgroups) across sum, mean, max and min in two passes using ceiling-division chunks (nominal chunk size `≥ 1024` elements, eliminating empty tiles for prime/odd `r` while the clamped final chunk can be slightly smaller); partials between passes are f32 and pass 2 scales `Mean` by `1 / r` and stores in the requested output dtype |
+| split reduce | `kernels::reduce::{reduce_split, reduce_split_as}` | f32, f16 (including mixed `f16 ↔ f32`) | long rows (`r ≥ 8192`, nominal chunk `≥ 1024` elements) and columns (`r ≥ 128`, nominal chunk `≥ 64` rows, enough chunks for 256 workgroups) that would run in fewer than 256 workgroups, across sum, mean, max and min, in two passes using ceiling-division chunks (no empty tiles for prime/odd `r`; the clamped final chunk can be slightly smaller). Columns split much sooner because only four invocations walk each one: summing a bias gradient over `[4096, 1152]` in one pass is 5 workgroups of 1024 dependent reads; partials between passes are f32 and pass 2 scales `Mean` by `1 / r` and stores in the requested output dtype |
 | softmax (any dim) | `kernels::reduce::softmax_dim` | f32, f16 | online `softmax` row kernel whenever `inner == 1` (the last dim, or a non-last dim followed only by size-1 dims); `softmax_cols` otherwise (caches `D ≤ 32` columns such as DFL `reg_max = 16` in a per-thread local array for 1 global read and 1 `exp` per element, and uses 2-pass online softmax for larger `D`) |
 | top-k | `kernels::reduce::topk` | f32 → (f32, i64) | sorted, ties by index, `total_cmp` order (`-0.0 == +0.0`, preserving raw `f32` bits); zero host-device syncs, `ForwardPlans`-compatible, and WebGPU-portable (`≤ 4` storage bindings, `≤ 12.1 KiB` workgroup storage, 256-thread workgroups): single-read shared-memory bitonic sort for `d ≤ 512`, `k`-pass selection for tiny `k ≤ 2` above, radix-select (`11+11+10`-bit `2048`-bin for `k ≤ 512` and `10+10+10+2`-bit `1024`-bin for `512 < k ≤ 1024`, with `cand_total ≤ n_pad_k` early exit, exact radix index tie-breaking, and 2-stage chunk split `topk_split` → `topk_merge` when `rows < 64` and `d ≥ 4096`) + shared-memory bitonic sort for `3 ≤ k ≤ 1024`, and radix-select gather (`topk_radix` `SORT_CAP=0`, or `topk_bitonic_init` when `k == d`) + blocked 1024-element local/global bitonic sort (`topk_bitonic_local`, `topk_bitonic_step`, `topk_finish`) for `k > 1024` |
 | pooling + gradients | `kernels::pool_grad::*` | f32; max pooling with indices, `avg_pool2d`, their backwards, and upsample backward also native f16 (summed in f32) | max pooling with indices and its gather backward (whole-plane `PLANE_VEC4` for same-padded stride-1 `{3,5,7}` kernels with `w % 4 == 0` and `h·(w/4) ≤ 512` — 128-thread `PLANE_CAP=256` covering `20×20` SPPF and 256-thread `PLANE_CAP=512` covering `40×40` SPPF when workgroup storage permits — 32×16 `TILED_VEC4` for larger `w % 4 == 0` planes, 16×16 scalar tiled fallback for other stride-1 `2..=7` windows; value-only inference max pooling routes to `kernels::pooling::max_pool2d` with the same `PLANE_VEC4` / `TILED_VEC4` / 16×16 / `S2_VEC4` tiers when within its window limits), native f32/f16 `avg_pool2d` and backward (`pool_2x2_s2_vec4` and `avg_2x2_s2_bwd_vec4` fast paths for exact 2×2 stride-2 unpadded planes with even output width `ow % 2 == 0`, i.e. input `w % 4 == 0`; direct `GpuBackend::avg_pool2d` falls back to an f32 copy when `shader-f16` is absent, while `Tensor::avg_pool2d` rejects f16 before reaching the backend), adaptive avg pooling and backward (f32; 1×1 GAP forward routes through `reduce::reduce_split` and backward through `vec4` `adaptive_gap_bwd`), upsample backward (`pool_2x2_s2_vec4` fast path for 2×2 even widths, with zero-copy `STRIDED` channel-slice support for `cat` backward gradients) |
@@ -2067,6 +2074,15 @@ about 5 s on the RTX 4080 SUPER, most of it compiling pipelines.
 - To cross-check another backend locally, run with `FOLO_GPU_BACKEND=dx12` or `FOLO_GPU_ADAPTER=<name>`. On DX12
   the STAL tests fail (see [known limitations](#known-limitations--follow-ups)), and because the tests of one process
   share a device, their errors can surface in other tests: run those one process per test.
+- `src/wgsl_strict.rs` holds every shader that a library test renders or compiles to the
+  [browser's WGSL rules](#in-the-browser). The portable shader sweeps and the specs of `kernels/bounds/tests.rs` need
+  no adapter, so CI runs them.
+- `tests/tint.mjs` asks Chrome itself, which also finds mistakes that check does not know. Run it after changing a
+  kernel that a browser uses. The Chrome part takes under a minute:
+  ```sh
+  mkdir wgsl && FOLO_GPU_TEST_WGSL_DIR=$PWD/wgsl cargo test -p folo-gpu --lib
+  node crates/folo-gpu/tests/tint.mjs wgsl
+  ```
 
 In `cargo test -p folo-gpu --test gpu`, each private fixture registers a fresh context. Both the core backend
 registry and the GPU context registry keep the latest entry for each device ordinal. The test harness leases

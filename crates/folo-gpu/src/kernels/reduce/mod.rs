@@ -334,11 +334,16 @@ pub fn softmax_rows(
 
 static SOFTMAX_COLS: KernelDef = KernelDef::generated("softmax_cols", &[R, RW], gen_softmax_cols);
 
-/// Ceiling-division split plan `(splits, chunk_len)` for a reduction over `[outer, r, inner]`.
-const MIN_SPLIT_CHUNK: usize = 1024;
+/// Shortest chunk of a split row, which one workgroup reduces with 256 invocations.
+const MIN_ROW_CHUNK: usize = 1024;
+/// Shortest chunk of a split column. Only four invocations walk a column, so splitting pays off far sooner than
+/// for rows: the bias gradient of a linear layer over 4096 tokens would otherwise keep a few workgroups busy with
+/// 1024 reads one after the other and leave the rest of the GPU idle.
+const MIN_COL_CHUNK: usize = 64;
 
+/// Ceiling-division split plan `(splits, chunk_len)` for a reduction over `[outer, r, inner]`.
 pub(super) fn split_plan(outer: usize, r: usize, inner: usize) -> (usize, usize) {
-    if outer == 0 || inner == 0 || r < 8192 {
+    if outer == 0 || inner == 0 || (inner == 1 && r < 8192) {
         return (1, r);
     }
     let cols = if inner > 1 && inner.is_multiple_of(4) { inner / 4 } else { inner };
@@ -346,7 +351,8 @@ pub(super) fn split_plan(outer: usize, r: usize, inner: usize) -> (usize, usize)
     if groups >= 256 {
         return (1, r);
     }
-    let s0 = 512usize.div_ceil(groups).min(r / MIN_SPLIT_CHUNK);
+    let (want_groups, min_chunk) = if inner == 1 { (512usize, MIN_ROW_CHUNK) } else { (256, MIN_COL_CHUNK) };
+    let s0 = want_groups.div_ceil(groups).min(r / min_chunk);
     if s0 <= 1 {
         return (1, r);
     }
@@ -463,7 +469,9 @@ mod tests {
 
     #[test]
     fn split_plan_covers_arbitrary_r_without_empty_chunks() {
-        for (o, r, i) in [(0, 16384, 1), (1, 8191, 1), (256, 16384, 1), (16, 16384, 4096), (4, 16384, 4095)] {
+        for (o, r, i) in
+            [(0, 16384, 1), (1, 8191, 1), (256, 16384, 1), (1, 127, 384), (16, 16384, 4096), (4, 16384, 4095)]
+        {
             assert_eq!(split_plan(o, r, i), (1, r));
         }
         for (outer, r, inner) in [
@@ -475,11 +483,16 @@ mod tests {
             (4, 16384, 4096),
             (1, 1_000_000, 1),
             (7, 9973, 3),
+            (1, 128, 384),
+            (1, 1031, 17),
+            (1, 4096, 1152),
+            (16, 256, 384),
         ] {
             let (splits, chunk) = split_plan(outer, r, inner);
+            let min_chunk = if inner == 1 { MIN_ROW_CHUNK } else { MIN_COL_CHUNK };
             assert!(
                 splits >= 2
-                    && chunk >= MIN_SPLIT_CHUNK
+                    && chunk >= min_chunk
                     && splits == r.div_ceil(chunk)
                     && (splits - 1) * chunk < r
                     && r <= splits * chunk,

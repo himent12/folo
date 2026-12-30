@@ -22,7 +22,7 @@ var<workgroup> NA: array<u32, WG>;
 // @endif
 
 fn pow_c(x: f32, y: f32) -> f32 {
-    if (y == 0.0) { return 1.0; } if (x == 0.0) { return select(bitcast<f32>(0x7f800000u), 0.0, y > 0.0); } return pow(x, y);
+    if (y == 0.0) { return 1.0; } if (x == 0.0) { return select(inf_f(), 0.0, y > 0.0); } return pow(x, y);
 }
 fn pow_alpha(x: f32) -> f32 { if (ALPHA_SQRT) { return sqrt(x); } return pow_c(x, pf(8u)); }
 fn pow_beta(x: f32) -> f32 {

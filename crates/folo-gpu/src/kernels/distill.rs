@@ -268,19 +268,20 @@ pub(crate) fn backward_scaled(
 pub(crate) static DEFS: &[&KernelDef] = &[&CLS_FWD, &CLS_BWD, &DFL, &GT_VERIFY, &COMBINE];
 
 #[test]
-fn kd_class_shaders_validate_with_and_without_assignment() {
-    use wgpu::naga::{front::wgsl, valid};
+fn kd_shaders_are_portable_with_and_without_assignment() {
+    use crate::pipeline::portable_wgsl;
 
-    for def in [&CLS_FWD, &CLS_BWD] {
-        for half in [false, true] {
-            for has_gt in [false, true] {
-                let spec = Spec::new().bool("TF16", half).bool("HAS_GT", has_gt);
-                let src = crate::pipeline::render(def, &spec);
-                let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-                valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
-                    .validate(&module)
-                    .unwrap();
+    for half in [false, true] {
+        let spec = Spec::new().bool("TF16", half);
+        for flag in [false, true] {
+            portable_wgsl(&CLS_FWD, spec.clone().bool("HAS_GT", flag));
+            portable_wgsl(&CLS_BWD, spec.clone().bool("HAS_GT", flag));
+            for mode in [0, 1] {
+                let dfl = spec.clone().u32("R", 16).u32("MODE", mode).bool("USE_VER_W", flag);
+                portable_wgsl(&DFL, dfl);
             }
         }
+        portable_wgsl(&GT_VERIFY, spec.u32("R", 16).u32("K", 10));
     }
+    portable_wgsl(&COMBINE, Spec::new());
 }

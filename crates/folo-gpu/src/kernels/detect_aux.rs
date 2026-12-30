@@ -33,7 +33,7 @@ fn decode_target_iou(b: u32, gi: u32, a: u32, na: u32, gt_off: u32) -> f32 {\n\
   let tb = vec4<f32>(bitcast<f32>(META[o]), bitcast<f32>(META[o + 1u]), bitcast<f32>(META[o + 2u]), bitcast<f32>(META[o + 3u])) * inv;\n\
   let base = b * 4u * R * na + a; var d: array<f32, 4>; var x_arr: array<f32, R>;\n\
   for (var side = 0u; side < 4u; side++) {\n\
-    let sb = side * R; var m = -3.40282347e38; var live = false;\n\
+    let sb = side * R; var m = -3.4028234663852886e38; var live = false;\n\
     for (var r = 0u; r < R; r++) {\n\
       let x = BL(BOX[base + (sb + r) * na]); x_arr[r] = x;\n\
       if (is_nan_f(x) || (!is_finite_f(x) && x > 0.0)) { return qnan_f(); }\n\
@@ -118,7 +118,7 @@ fn gen_iou(spec: &Spec, backward: bool) -> String {
     } else {
         s.push_str(
             "    if (is_nan_f(target_iou) || is_nan_f(z) || is_nan_f(w)) { TERMS[s] = qnan_f(); return; }\n\
-             \x20   if (!is_finite_f(z)) { TERMS[s] = select(select(qnan_f(), w * bitcast<f32>(0x7f800000u), target_iou > 0.0), qnan_f(), z > 0.0); return; }\n\
+             \x20   if (!is_finite_f(z)) { TERMS[s] = select(select(qnan_f(), w * inf_f(), target_iou > 0.0), qnan_f(), z > 0.0); return; }\n\
              \x20   TERMS[s] = w * (softplus_f(z) - z * target_iou);\n}\n",
         );
     }
@@ -128,7 +128,7 @@ fn gen_iou(spec: &Spec, backward: bool) -> String {
 fn golsd_side_softmax(ind: &str, idx_expr: &str, track_es: bool, on_bad_1: &str, on_bad_2: &str) -> String {
     let store_es = if track_es { " es[r] = e_s;" } else { "" };
     format!(
-        "{ind}var mt = -3.40282347e38; var ms = -3.40282347e38; var live_t = false; var live_s = false;\n\
+        "{ind}var mt = -3.4028234663852886e38; var ms = -3.4028234663852886e38; var live_t = false; var live_s = false;\n\
          {ind}for (var r = 0u; r < R; r++) {{\n\
          {ind}  let idx = {idx_expr}; let zt = FL(FINAL[idx]); let zs = EL(EARLY[idx]); let qt = zt * inv_t; let qs = zs * inv_t; vt[r] = qt; vs[r] = qs;\n\
          {ind}  if (is_nan_f(zt) || is_nan_f(qt) || (!is_finite_f(qt) && qt > 0.0) || is_nan_f(zs) || is_nan_f(qs) || (!is_finite_f(qs) && qs > 0.0)) {{ bad = true; }}\n\
@@ -198,7 +198,7 @@ fn gen_golsd(spec: &Spec, backward: bool) -> String {
              {}\
              \x20       let lt = log_ge1(st); let ls = log_ge1(ss); let inv_st = 1.0 / st;\n\
              \x20       for (var r = 0u; r < R; r++) {{ let pt = et[r] * inv_st; if (pt > 0.0) {{\n\
-             \x20           kl = kl + select(pt * (((vt[r] - mt) - lt) - ((vs[r] - ms) - ls)), bitcast<f32>(0x7f800000u), !is_finite_f(vs[r]));\n\
+             \x20           kl = kl + select(pt * (((vt[r] - mt) - lt) - ((vs[r] - ms) - ls)), inf_f(), !is_finite_f(vs[r]));\n\
              \x20       }} }}\n    }}\n\
              \x20   TERMS[s] = select(w * kl, qnan_f(), bad);\n}}\n",
             golsd_side_softmax(

@@ -1,4 +1,4 @@
-//! LayerNorm, RMSNorm, Softmax backward, depthwise conv2d, BatchNorm, arg_reduce, and mixed optim throughput.
+//! LayerNorm, RMSNorm, Softmax backward, depthwise conv2d, BatchNorm, arg_reduce, column sum, and mixed optim throughput.
 
 mod common;
 
@@ -8,7 +8,7 @@ use folo_gpu::kernels::conv::{self, Conv2dDesc};
 use folo_gpu::kernels::norm::{self, BnAct, BnDesc, BnRunning};
 use folo_gpu::kernels::optim;
 use folo_gpu::kernels::pooling::Window2d;
-use folo_gpu::kernels::reduce;
+use folo_gpu::kernels::reduce::{self, ReduceOp};
 use folo_gpu::{DType, UnaryOp};
 
 fn variants(x: &Tensor, g: &Tensor, elems: usize, f16: bool) -> Vec<(&'static str, Tensor, Tensor, f64)> {
@@ -187,7 +187,7 @@ fn main() {
         }
     }
 
-    println!("\n{:<48} {:>10} {:>10}", "arg_reduce / mixed optim", "ms", "GB/s");
+    println!("\n{:<48} {:>10} {:>10}", "arg_reduce / column sum / mixed optim", "ms", "GB/s");
     for &(label, rows, r) in &[
         ("argmax [8400, 80]", 8400usize, 80usize),
         ("argmax [4096, 1024]", 4096, 1024),
@@ -198,6 +198,14 @@ fn main() {
         let y = ctx.alloc(DType::F32.bytes(rows * 2)).unwrap();
         run_ctx((4, 1), label.into(), (rows * r * 4 + rows * 8) as f64, &mut || {
             reduce::arg_reduce(&ctx, true, x.raw(), y.raw(), rows, r, 1).unwrap();
+        });
+    }
+    // Column sums: the gradient of a linear layer's bias over `r` tokens.
+    for (r, d) in [(1024usize, 384usize), (4096, 384), (4096, 1152), (16384, 384)] {
+        let x = common::alloc_zeroed(&ctx, DType::F32.bytes(r * d));
+        let y = ctx.alloc(DType::F32.bytes(d)).unwrap();
+        run_ctx((4, 1), format!("column sum [{r}, {d}]"), (r * d * 4) as f64, &mut || {
+            reduce::reduce_split(&ctx, ReduceOp::Sum, x.raw(), y.raw(), 1, r, d, DType::F32).unwrap();
         });
     }
     let lens: Vec<usize> = (0..15).map(|_| 1usize << 20).chain([3]).collect();

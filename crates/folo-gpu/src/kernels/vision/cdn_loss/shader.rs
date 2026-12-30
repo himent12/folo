@@ -188,7 +188,7 @@ fn emit_dfl_decode_fn(r_spec: u32, with_delta: bool) -> String {
              \x20 let row_off = (q * 4u + side) * R;\n\
              \x20 let base_b = off_base + row_off;{base_d_decl}\n\
              \x20 var x_arr: array<f32, R>;\n\
-             \x20 var m = -3.40282347e38;\n\
+             \x20 var m = -3.4028234663852886e38;\n\
              \x20 var live = false;\n\
              \x20 var bad = false;\n\
              \x20 for (var r = 0u; r < R; r++) {{\n\
@@ -213,7 +213,7 @@ fn emit_dfl_decode_fn(r_spec: u32, with_delta: bool) -> String {
             "fn decode_side_dfl({args}) -> f32 {{\n\
              \x20 let row_off = (q * 4u + side) * reg_max;\n\
              \x20 let base_b = off_base + row_off;{base_d_decl}\n\
-             \x20 var m = -3.40282347e38;\n\
+             \x20 var m = -3.4028234663852886e38;\n\
              \x20 var live = false;\n\
              \x20 var bad = false;\n\
              \x20 for (var r = 0u; r < reg_max; r++) {{\n\
@@ -249,7 +249,7 @@ fn write_side_dfl_bwd(q: u32, side: u32, reg_max: u32, off_base: u32, off_dbox: 
   let base_b = off_base + row_off;\n\
   let base_d = off_dbox + row_off;\n\
   var x_arr: array<f32, R>;\n\
-  var m = -3.40282347e38;\n\
+  var m = -3.4028234663852886e38;\n\
   var live = false;\n\
   for (var r = 0u; r < R; r++) {\n\
     let x = BOX_BASE[base_b + r] + D_BOX[base_d + r];\n\
@@ -279,7 +279,7 @@ fn write_side_dfl_bwd(q: u32, side: u32, reg_max: u32, off_base: u32, off_dbox: 
   }\n\
   let base_b = off_base + row_off;\n\
   let base_d = off_dbox + row_off;\n\
-  var m = -3.40282347e38;\n\
+  var m = -3.4028234663852886e38;\n\
   var live = false;\n\
   for (var r = 0u; r < reg_max; r++) {\n\
     let x = BOX_BASE[base_b + r] + D_BOX[base_d + r];\n\

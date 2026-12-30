@@ -3,8 +3,9 @@
 const DET_NONE: u32 = 0xffffffffu;
 fn is_finite_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
 fn is_nan_f(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
-// Runtime quiet NaN (`let` avoids WGSL const-eval rejection of NaN in Dawn/Tint).
+// Runtime quiet NaN and +inf (`let` avoids WGSL const-eval rejection of non-finite values in Dawn/Tint).
 fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }
+fn inf_f() -> f32 { let bits = 0x7f800000u; return bitcast<f32>(bits); }
 
 fn fexp(x: f32) -> f32 {
     let xc = clamp(x, -104.0, 89.0); let z = fma(xc, 1.442695041, 12582912.0);
