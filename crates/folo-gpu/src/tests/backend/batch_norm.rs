@@ -7,7 +7,7 @@ use folo_core::{DType, Layout, Shape, Tensor, no_grad};
 use super::fixtures::{FreshCtx, assert_registered, dev, f16_round, force_no_subgroups, randn};
 use crate::kernels::norm::TEST_BAND_BYTES;
 use crate::tests::amp::{assert_bn_close, cpu_bn_f64, run_bn, tols};
-use crate::tests::on_dev;
+use crate::tests::{alloc_private_dev, on_dev};
 
 fn check_fd(vals: &mut [f32], analytic: &[f32], fd_h: f32, eval: impl Fn(&[f32]) -> f32, label: &str) {
     for i in 0..vals.len() {
@@ -219,9 +219,10 @@ impl Drop for SmallCache {
 
 #[test]
 fn batch_norm_bands_match_the_reference() {
-    let (dev, _ng, eps) = (dev!(), no_grad(), 1e-3f64);
-    // Dispatches are counted on a context of its own: other tests record traces of the shared one.
-    let f = FreshCtx::new(dev);
+    // A context of its own: other tests record traces of the shared one and reuse its idle buffers.
+    let Some((ctx, dev)) = alloc_private_dev() else { return };
+    let (_ng, eps) = (no_grad(), 1e-3f64);
+    let f = FreshCtx { backend: crate::GpuBackend::new(ctx.clone(), dev), ctx, dev };
     let dtypes: &[DType] =
         if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
     // `(shape, channels before and after the slice, activation, channels per forward / backward band in f32)`.
@@ -305,7 +306,75 @@ fn batch_norm_bands_match_the_reference() {
             assert!(mean.iter().all(|&m| (m - big).abs() <= 1e-5 * big), "{dt:?} mean {mean:?}");
             assert!(inv.iter().all(|v| v.is_finite()) && y.iter().all(|v| v.is_finite()), "{dt:?} {inv:?}");
         }
+        // One NaN poisons its channel's statistics, running ones included, and no other channel.
+        for &dt in dtypes {
+            let mut v: Vec<f32> = (0..c * hw).map(|i| (i % 7) as f32).collect();
+            v[hw + 5000] = f32::NAN;
+            let x = on_dev(Tensor::from_vec(v, [1, c, 1, hw]).unwrap(), dev).to_dtype(dt).unwrap();
+            let [w, b, rm, rv] = [1.0f32, 0.0, 0.0, 1.0].map(|v| on_dev(Tensor::full([c], v), dev));
+            let o = x.batch_norm_act_train(&w, &b, eps, None, Some((&rm, &rv, 0.1))).unwrap().unwrap();
+            for (what, t) in [("mean", &o.mean), ("invstd", &o.invstd), ("rm", &rm), ("rv", &rv)] {
+                let nan: Vec<bool> = t.to_vec::<f32>().unwrap().iter().map(|v| v.is_nan()).collect();
+                assert_eq!(nan, [false, true, false], "{dt:?} portable={portable} {what}");
+            }
+        }
     }
     f.assert_registered();
-    assert_registered(&crate::context_for(dev).unwrap());
+}
+
+/// The parts of a channel have different means here, which `f32` cannot tell apart at 1e7: their statistics only merge
+/// to the right variance if every part measures from the same anchor.
+#[test]
+fn batch_norm_bands_share_an_anchor() {
+    let Some((_ctx, dev)) = alloc_private_dev() else { return };
+    let (_ng, eps) = (no_grad(), 1e-3f64);
+    let (c, h, w) = (64usize, 256usize, 512usize);
+    // 32 channels per band give 32 parts of 1,024 `vec4` units, as `[1, 128, 256, 512]` gets without the override.
+    let _bands = SmallCache::new(32 * h * w * 2 * 4);
+    let step = |i: usize| [0.0f32, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 2.0][i / 1024 % 8];
+    let x: Vec<f32> = (0..c * h * w).map(|i| 1e7 + step(i)).collect();
+    let x = on_dev(Tensor::from_vec(x, [1, c, h, w]).unwrap(), dev);
+    let (wt, b) = (on_dev(Tensor::ones([c]), dev), on_dev(Tensor::zeros([c]), dev));
+    let want = (1.0f32 + 1e-3).sqrt().recip();
+    for portable in [false, true] {
+        let _portable = force_no_subgroups(portable);
+        let o = x.batch_norm_act_train(&wt, &b, eps, None, None).unwrap().unwrap();
+        let v = |t: &Tensor| t.to_vec::<f32>().unwrap();
+        assert_eq!(v(&o.mean), vec![10_000_001.0; c], "portable={portable}");
+        assert!(
+            v(&o.invstd).iter().all(|i| (i - want).abs() < 1e-5),
+            "portable={portable} {:?}",
+            v(&o.invstd)
+        );
+        let bad = v(&o.y).into_iter().enumerate().find(|&(i, y)| (y - (step(i) - 1.0) * want).abs() > 1e-5);
+        assert_eq!(bad, None, "portable={portable}");
+    }
+}
+
+/// Without running statistics their two writable bindings still need a buffer each: WebGPU rejects a dispatch that
+/// binds one buffer to both.
+#[test]
+fn batch_norm_never_aliases_a_writable_binding() {
+    let (dev, _ng) = (dev!(), no_grad());
+    let f = FreshCtx::new(dev);
+    for (shape, band, tier) in [
+        ([8usize, 32, 8, 8], None, "bn_fused_fwd"),
+        ([16, 32, 40, 40], None, "bn_fused_fwd"),
+        ([16, 16, 40, 40], None, "bn_finalize"),
+        ([4, 20, 40, 40], Some(3 * 4 * 1600 * 2 * 4), "bn_band_stats"),
+    ] {
+        let _bands = band.map(SmallCache::new);
+        let ((_, lx, x), (_, lc, one)) =
+            (f.full(&shape, DType::F32, 1.0), f.full(&[shape[1]], DType::F32, 1.0));
+        let (x, one) = (View::new(&x, &lx), View::new(&one, &lc));
+        f.ctx.trace_begin();
+        let (_, mean, inv) = f.backend.batch_norm_act(x, one, one, 1e-3, None, None).unwrap();
+        let (mean, inv) = (View::new(&mean, &lc), View::new(&inv, &lc));
+        f.backend.batch_norm_act_backward(x, x, one, one, mean, inv, None).unwrap();
+        let ops = f.ctx.trace_end();
+        let names: Vec<_> = ops.iter().map(|o| o.name).collect();
+        assert!(names.contains(&tier), "{shape:?}: {names:?}");
+        let bad: Vec<_> = ops.iter().filter(|o| o.aliases_a_write()).map(|o| o.name).collect();
+        assert!(bad.is_empty(), "{shape:?}: {bad:?} bind a buffer twice for writing");
+    }
 }

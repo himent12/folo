@@ -55,8 +55,9 @@ fn gen_depthwise(spec: &Spec) -> String {
         return dw_rows::gen_conv(spec, false);
     }
     let g = |n: &str| spec.get_u32(n, 1);
-    let (kh, kw, sw, dh, dw, vec4_out) =
-        (g("KH"), g("KW"), g("SW"), g("DH"), g("DW"), spec.get_bool("VEC4_OUT"));
+    let (kw, sw, dh, dw, vec4_out) = (g("KW"), g("SW"), g("DH"), g("DW"), spec.get_bool("VEC4_OUT"));
+    // Every tap of an empty plane falls into the padding: none is read or multiplied.
+    let kh = if spec.get_bool("EMPTY") { 0 } else { g("KH") };
     let span = (DW_VX - 1) * sw + (kw - 1) * dw + 1;
     let mut taps = String::from(
         "fn taps(acc: ptr<function, array<f32, DW_VX>>, base: u32, wbase: u32, iy0: i32, ix0: i32, h: i32, w: i32) {\n",

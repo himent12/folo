@@ -57,6 +57,11 @@ fn head(spec: &Spec, shared: &[&str], decls: &str, binds: String) -> String {
     s
 }
 
+/// `PART` holds each channel's `parts` triples `(count, mean, M2)`, then one anchor per channel. Every part measures
+/// from that anchor, the channel's first value: far from zero `f32` could not tell the parts' means apart.
+///
+/// `M2` only adds products of two factors of the same sign, so the variance is never negative and needs no clamp. A
+/// clamp would hide NaN: the RTX 4080 SUPER's driver turns even `select(v, 0.0, v < 0.0)` of a NaN into 0.
 fn gen_fwd(spec: &Spec) -> String {
     let (sg, vec4, strided) = (spec.is_subgroups(), spec.get_bool("VEC4"), spec.get_bool("STRIDED"));
     let mut s = head(
@@ -65,6 +70,7 @@ fn gen_fwd(spec: &Spec) -> String {
         "var<workgroup> wmean: f32;\nvar<workgroup> winv: f32;\n",
         emit_binds(&[("X", "E"), ("W", "f32"), ("B", "f32")], &[("PART", "f32"), ("Y", "E")]),
     );
+    s.push_str("  let x0 = V4(X[pu(3u) + ch_off]).x; let base = select(0.0, x0, abs(x0) < 1e37);\n");
     let (x_step, x_gap) = if strided {
         s.push_str(
             "  let x_ns = pu(4u); let x_step = step_n * x_ns + step_i; let x_gap = x_ns - hw;\n\
@@ -78,18 +84,13 @@ fn gen_fwd(spec: &Spec) -> String {
     let adv = format!("e += 256u; wi += step_i; {x_step} if (wi >= hw) {{ wi -= hw; {x_gap} }}");
     let y = if strided { "y_idx" } else { "x_idx" };
     let (load, act, out) = if vec4 {
-        ("V4(X[x_idx])", "bn_act", "OUT(v)")
+        ("(V4(X[x_idx]) - base)", "bn_act", "OUT(v)")
     } else {
-        ("V4(X[x_idx]).x", "bn_act_f32", "OUT(vec4<f32>(v))")
+        ("(V4(X[x_idx]).x - base)", "bn_act_f32", "OUT(vec4<f32>(v))")
     };
     s.push_str("  if (apply) {\n");
     s.push_str(MERGE_STATS);
-    s.push_str(&wg_chan_reduce(
-        256,
-        sg,
-        "t",
-        "wmean = acc.y; winv = 1.0 / sqrt(max(acc.z / acc.x, 0.0) + pf(7u));",
-    ));
+    s.push_str(&wg_chan_reduce(256, sg, "t", "wmean = acc.y; winv = 1.0 / sqrt(acc.z / acc.x + pf(7u));"));
     s.push_str(&format!(
         "  workgroupBarrier();\n  let m = wmean; let inv = winv; let w = W[c]; let b = B[c];\n\
          \x20 loop {{ if (e >= end) {{ break; }} let v = {act}((({load} - m) * inv) * w + b); Y[{y}] = {out}; {adv} }}\n\
@@ -117,7 +118,8 @@ fn gen_fwd(spec: &Spec) -> String {
         256,
         sg,
         "t",
-        "let o = (c * parts + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;",
+        "let o = (c * parts + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;\n\
+         if (chunk == 0u) { PART[pu(0u) * parts * 3u + c] = base; }",
     ));
     s.push_str("}\n");
     s
@@ -179,7 +181,7 @@ fn gen_bwd(spec: &Spec) -> String {
 }
 
 /// Writes every channel's `MEAN`, `INVSTD` and running statistics. Params: 0 = parts, 1 = eps, 2 = 1 − momentum,
-/// 3 = momentum, 4 = momentum · m / (m − 1).
+/// 3 = momentum, 4 = momentum · m / (m − 1), 5 = where the anchors start in `PART`.
 fn gen_fwd_stats(spec: &Spec) -> String {
     let sg = spec.is_subgroups();
     let mut s = format!(
@@ -194,8 +196,8 @@ fn gen_fwd_stats(spec: &Spec) -> String {
         256,
         sg,
         "t",
-        "let v = max(acc.z / acc.x, 0.0); MEAN[c] = acc.y; INVSTD[c] = 1.0 / sqrt(v + pf(1u));\n\
-         if (RUNNING) { RM[c] = RM[c] * pf(2u) + pf(3u) * acc.y; RV[c] = RV[c] * pf(2u) + pf(4u) * v; }",
+        "let v = acc.z / acc.x; let mean = PART[pu(5u) + c] + acc.y; MEAN[c] = mean; INVSTD[c] = 1.0 / sqrt(v + pf(1u));\n\
+         if (RUNNING) { RM[c] = RM[c] * pf(2u) + pf(3u) * mean; RV[c] = RV[c] * pf(2u) + pf(4u) * v; }",
     ));
     s.push_str("}\n");
     s
@@ -282,5 +284,75 @@ impl Bands {
             dispatch(&p, [an.max(sn) as u32, (rows + sums) as u32, 1])?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    fn plan(c: usize, hw: usize, dtype: DType, tensors: usize, whole: usize) -> Option<Bands> {
+        Bands::plan(&BnDesc { n: 1, c, hw, act: BnAct::Silu, dtype }, hw / 4, tensors, whole)
+    }
+
+    /// Every channel and unit is covered, and no grid is larger than a dispatch may be.
+    fn check(b: Bands, c: usize, m_units: usize) {
+        assert!(b.channels >= 1 && b.channels < c && b.channels <= 65535, "{b:?}");
+        for (parts, len) in [b.sum, b.apply] {
+            assert!(parts * len >= m_units && (parts - 1) * len < m_units, "{b:?} for {m_units} units");
+        }
+        assert!(b.sum.0 + b.apply.0 <= 65535, "{b:?}");
+    }
+
+    #[test]
+    fn bands_start_above_the_whole_tensor_limits() {
+        // f16 channels of 512 x 512: 1 MiB of `X + Y` and 1.5 MiB of `X + G + DX` each.
+        let hw = MIB / 4;
+        let fwd = |c| plan(c, hw, DType::F16, 2, FWD_WHOLE_BYTES);
+        let bwd = |c| plan(c, hw, DType::F16, 3, BWD_WHOLE_BYTES);
+        assert!(fwd(96).is_none(), "96 MiB still run in one piece");
+        assert_eq!(fwd(97).map(|b| b.channels), Some(33), "three bands of at most 40 MiB");
+        assert!(bwd(53).is_none(), "79.5 MiB still run in one piece");
+        assert_eq!(bwd(54).map(|b| b.channels), Some(18), "three bands of 27 MiB");
+        for (b, c) in [(fwd(97), 97), (bwd(54), 54), (fwd(4096), 4096), (bwd(4096), 4096)] {
+            check(b.unwrap(), c, hw / 4);
+        }
+    }
+
+    #[test]
+    fn a_channel_larger_than_a_band_gets_its_own() {
+        // 128 MiB of `X + Y` per f32 channel.
+        let hw = 16 * MIB;
+        let b = plan(3, hw, DType::F32, 2, FWD_WHOLE_BYTES).unwrap();
+        assert_eq!(b.channels, 1);
+        check(b, 3, hw / 4);
+        assert!(
+            plan(1, hw, DType::F32, 2, FWD_WHOLE_BYTES).is_none(),
+            "one channel cannot be split into bands"
+        );
+    }
+
+    #[test]
+    fn the_largest_channel_count_fits_a_dispatch() {
+        for (hw, tensors, whole) in [(1024, 2, FWD_WHOLE_BYTES), (400, 3, BWD_WHOLE_BYTES)] {
+            let b = plan(65535, hw, DType::F16, tensors, whole).unwrap();
+            check(b, 65535, hw / 4);
+        }
+        assert!(plan(65535, 4, DType::F32, 2, FWD_WHOLE_BYTES).is_none());
+    }
+
+    #[test]
+    fn portable_kernels_emit_no_subgroup_tokens() {
+        for (vec4, strided, half) in (0..8).map(|i| (i & 1 == 1, i & 2 == 2, i & 4 == 4)) {
+            let spec = Spec::new().u32("ACT", 1).bool("VEC4", vec4).bool("STRIDED", strided).f16(half);
+            crate::pipeline::portable_wgsl(&FWD, spec.clone());
+            crate::pipeline::portable_wgsl(&BWD, spec);
+        }
+        for running in [false, true] {
+            crate::pipeline::portable_wgsl(&FWD_STATS, Spec::new().bool("RUNNING", running));
+        }
+        crate::pipeline::portable_wgsl(&BWD_SUMS, Spec::new());
     }
 }

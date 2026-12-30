@@ -175,6 +175,7 @@ fn conv2d_at(
             let p = push_uz(Params::new(), &[total, d.h, d.w, oh, ow, d.c_out])?.f(d.act.alpha()).uz(qw)?;
             let spec =
                 d.win.spec().u32("MULT", (d.c_out / d.c_in) as u32).bool("VEC4_OUT", ow.is_multiple_of(4));
+            let spec = if d.h * d.w == 0 { spec.bool("EMPTY", true) } else { spec };
             (spec, (p, ctx.grid_1d(total as u64, 256)?))
         };
         let spec = spec.bool("HAS_BIAS", bias.is_some()).u32("ACT", d.act.code()).f16(d.dtype == DType::F16);

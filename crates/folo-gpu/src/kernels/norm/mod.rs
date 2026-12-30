@@ -9,8 +9,8 @@
 //!   6,400 units with `C >= 32` and 25,600 units = 102,400 elements/channel with `C >= 64`; backward requires
 //!   `max_storage_buffers >= 9`).
 //! - **Banded** (`banded.rs`, `bn_band_*`): operands larger than the last-level cache, a few channels at a time so
-//!   the second read of a band still hits the cache. Forward: instead of split-K above 96 MB of `x + y`. Backward:
-//!   instead of the streaming and split-K tiers above 80 MB of `x + g + dx`.
+//!   the second read of a band still hits the cache. Forward: instead of split-K above 96 MiB of `x + y`. Backward:
+//!   instead of the streaming and split-K tiers above 80 MiB of `x + g + dx`.
 //! - **Three-dispatch split-K** (larger planes or narrower `C`):
 //!   - Forward: `bn_stats` -> `bn_finalize` -> `bn_apply` (division-free 2-units/thread 3D grid when supported).
 //!   - Backward: `bn_bwd_reduce` -> `bn_bwd_finalize` -> `bn_bwd_dx`.
@@ -450,7 +450,10 @@ pub fn batch_norm_forward_strided(
     let (half, sg) = (d.dtype == DType::F16, use_subgroups(ctx));
     let mom = running.as_ref().map_or(0.0, |r| r.momentum);
     let unbias = if m > 1 { m as f64 / (m as f64 - 1.0) } else { 1.0 };
-    let (rm, rv) = running.as_ref().map_or((ctx.dummy(), ctx.dummy()), |r| (r.mean, r.var));
+    // Both slots are writable, and WebGPU rejects one buffer bound to both.
+    let spare = running.is_none().then(|| ctx.alloc(DType::F32.bytes(1))).transpose()?;
+    let unused = spare.as_ref().map_or(ctx.dummy(), |s| s.raw());
+    let (rm, rv) = running.as_ref().map_or((ctx.dummy(), unused), |r| (r.mean, r.var));
 
     if let Some((wg, regs)) = pick_fused(ctx, m_u, d.c, chunks, false) {
         let k = ctx.kernel(
@@ -466,7 +469,9 @@ pub fn batch_norm_forward_strided(
     }
 
     if let Some(bands) = Bands::plan(d, m_u, 2, FWD_WHOLE_BYTES) {
-        let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, bands.parts(), 3])?))?;
+        // One `(count, mean, M2)` per part, then one anchor per channel.
+        let anchors = prod(&[d.c, bands.parts(), 3])?;
+        let part = ctx.alloc(DType::F32.bytes(anchors + d.c))?;
         let spec = spec_opt_flags(
             Spec::new().u32("ACT", d.act.code()).bool("VEC4", vec).f16(half).subgroups(sg),
             &[("STRIDED", strided)],
@@ -477,6 +482,7 @@ pub fn batch_norm_forward_strided(
         let k =
             ctx.kernel(&banded::FWD_STATS, Spec::new().bool("RUNNING", running.is_some()).subgroups(sg))?;
         let p = push_f(Params::new().uz(bands.parts())?, &[eps, 1.0 - mom, mom, mom * unbias as f32]);
+        let p = p.uz(anchors)?;
         return ctx.dispatch(&k, &[part.raw(), mean, invstd, rm, rv], &p, [d.c as u32, 1, 1]);
     }
 

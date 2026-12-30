@@ -7,7 +7,8 @@
 //!
 //! `FOLO_BENCH_SIZE` (640), `FOLO_BENCH_BATCH` (24), `FOLO_BENCH_DTYPE` (`f16,f32`) and `FOLO_BENCH_ONLY`
 //! (comma-separated substrings of the case names) select the cases. To compare two builds, run their binaries
-//! alternately: each prints the best of three timed runs per case.
+//! alternately: each prints the best of three timed runs per case. Cases with an operand larger than one storage
+//! binding of the adapter are skipped with a note.
 
 mod common;
 
@@ -22,12 +23,30 @@ use folo_gpu::{DType, GpuBuffer, GpuContext, GpuTensor, UnaryOp};
 struct Bench {
     ctx: GpuContext,
     only: Vec<String>,
+    /// Bytes one storage binding holds.
+    limit: usize,
 }
 
 impl Bench {
+    fn selected(&self, name: &str) -> bool {
+        self.only.is_empty() || self.only.iter().any(|o| name.contains(o.as_str()))
+    }
+
+    /// Whether to set up the `kinds` of case `label`: one of them is selected and its largest operand of `bytes`
+    /// fits in a binding. Says so when only the size is in the way.
+    fn wants(&self, kinds: &[&str], label: &str, bytes: usize) -> bool {
+        let selected = kinds.iter().any(|k| self.selected(&format!("{k} {label}")));
+        let fits = bytes <= self.limit;
+        if selected && !fits {
+            let (need, have) = (bytes.div_ceil(1 << 20), self.limit >> 20);
+            println!("{label:<44} skipped: an operand takes {need} MiB, a binding holds {have} MiB");
+        }
+        selected && fits
+    }
+
     /// Times `f`, whose operands total `bytes`, unless `FOLO_BENCH_ONLY` excludes `name`.
     fn run(&self, name: &str, bytes: f64, f: &mut dyn FnMut()) {
-        if !self.only.is_empty() && !self.only.iter().any(|o| name.contains(o.as_str())) {
+        if !self.selected(name) {
             return;
         }
         f();
@@ -52,8 +71,13 @@ impl Bench {
 fn random(ctx: &GpuContext, n: usize, dtype: DType, seed: u64) -> GpuTensor {
     let mut rng = Rng::seed(seed);
     let block: Vec<f32> = (0..(1usize << 20) + 7).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-    let data: Vec<f32> = block.iter().copied().cycle().take(n).collect();
-    GpuTensor::from_slice(ctx, &data, &[n]).unwrap().to_dtype(dtype).unwrap()
+    let values = block.iter().copied().cycle().take(n);
+    // f16 goes up as f16: an f32 copy might not fit in one binding.
+    match dtype {
+        DType::F16 => GpuTensor::from_f16(ctx, &values.map(half::f16::from_f32).collect::<Vec<_>>(), &[n]),
+        _ => GpuTensor::from_slice(ctx, &values.collect::<Vec<_>>(), &[n]),
+    }
+    .unwrap()
 }
 
 fn batch_norm(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTensor, g: &GpuTensor) {
@@ -64,7 +88,10 @@ fn batch_norm(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTen
     {
         let (h, w) = (size / div, size / div);
         let (elems, bytes) = (n * c * h * w, (n * c * h * w * dt.size()) as f64);
-        if elems > x.numel() {
+        let label = format!("{tag}[{n},{c},{h},{w}]");
+        if elems > x.numel() && elems * dt.size() <= b.limit
+            || !b.wants(&["bn_fwd", "bn_bwd", "bn_bwd_slice"], &label, elems * dt.size())
+        {
             continue;
         }
         let [y, dx] = [0; 2].map(|_| ctx.alloc(dt.bytes(elems)).unwrap());
@@ -72,8 +99,7 @@ fn batch_norm(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTen
         let [b_buf, rm, rv] = [0; 3].map(|_| common::alloc_zeroed(ctx, DType::F32.bytes(c)));
         let [mean, inv, dw, db] = [0; 4].map(|_| ctx.alloc(DType::F32.bytes(c)).unwrap());
         let d = BnDesc { n, c, hw: h * w, act: BnAct::Silu, dtype: dt };
-        let label = format!("{tag}[{n},{c},{h},{w}]");
-        b.run(&format!("bn_fwd {label}"), 2.0 * bytes, &mut || {
+        let mut forward = || {
             let run = BnRunning { mean: rm.raw(), var: rv.raw(), momentum: 0.03 };
             let (w, bias) = (w_buf.raw(), b_buf.raw());
             norm::batch_norm_forward(
@@ -89,7 +115,10 @@ fn batch_norm(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTen
                 inv.raw(),
             )
             .unwrap();
-        });
+        };
+        // The backward needs real statistics even when only its case is selected.
+        forward();
+        b.run(&format!("bn_fwd {label}"), 2.0 * bytes, &mut forward);
         // A gradient that `cat` hands over as a channel slice of a tensor twice as wide.
         let wide = c * 2 * h * w;
         let slice =
@@ -147,10 +176,13 @@ fn depthwise(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTens
         };
         let ((oh, ow), es) = (d.output().unwrap(), dt.size());
         let bytes = (n * c * (h * w + oh * ow) * es) as f64;
+        let label = format!("{tag}k{k}s{s} [{n},{c},{h},{w}]");
+        if !b.wants(&["dw_fwd", "dw_dx", "dw_dw"], &label, n * c * (h * w).max(oh * ow) * es) {
+            continue;
+        }
         let wt = random(ctx, c * k * k, dt, 3);
         let [y, dx] = [oh * ow, h * w].map(|p| ctx.alloc(dt.bytes(n * c * p)).unwrap());
         let dw = ctx.alloc(DType::F32.bytes(c * k * k)).unwrap();
-        let label = format!("{tag}k{k}s{s} [{n},{c},{h},{w}]");
         b.run(&format!("dw_fwd {label}"), bytes, &mut || {
             conv::conv2d(ctx, &d, x.raw(), wt.raw(), None, y.raw()).unwrap();
         });
@@ -169,8 +201,11 @@ fn upsample_and_pool(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: 
         let (h, w) = (size / div, size / div);
         let (fine, coarse) = (n * c * 4 * h * w, n * c * h * w);
         let bytes = ((fine + coarse) * dt.size()) as f64;
-        let [up, down] = [fine, coarse].map(|e| ctx.alloc(dt.bytes(e)).unwrap());
         let label = format!("{tag}[{n},{c},{h},{w}]");
+        if !b.wants(&["up2_fwd", "up2_bwd"], &label, fine * dt.size()) {
+            continue;
+        }
+        let [up, down] = [fine, coarse].map(|e| ctx.alloc(dt.bytes(e)).unwrap());
         b.run(&format!("up2_fwd {label}"), bytes, &mut || {
             layout::upsample_nearest2d(ctx, x.raw(), up.raw(), n * c, h, w, 2 * h, 2 * w, dt).unwrap();
         });
@@ -184,11 +219,15 @@ fn upsample_and_pool(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: 
         let win = Pool2d { kernel: (k, k), stride: (s, s), padding: ((k - 1) / 2, (k - 1) / 2) };
         let (oh, ow) = win.output(h, w).unwrap();
         let (inp, out) = (n * c * h * w, n * c * oh * ow);
+        let label = format!("{tag}k{k}s{s} [{n},{c},{h},{w}]");
+        // The indices take 8 bytes per output pixel.
+        if !b.wants(&["max_fwd", "max_bwd"], &label, (inp * dt.size()).max(8 * out)) {
+            continue;
+        }
         let y = ctx.alloc(dt.bytes(out)).unwrap();
         let dx = ctx.alloc(dt.bytes(inp)).unwrap();
         let idx: GpuBuffer = ctx.alloc(DType::F32.bytes(2 * out)).unwrap();
         let bytes = ((inp + out) * dt.size() + 8 * out) as f64;
-        let label = format!("{tag}k{k}s{s} [{n},{c},{h},{w}]");
         b.run(&format!("max_fwd {label}"), bytes, &mut || {
             pool_grad::max_pool2d_indices(ctx, x.raw(), y.raw(), idx.raw(), (n * c, h, w), &win, dt).unwrap();
         });
@@ -209,7 +248,9 @@ fn main() {
         v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()
     };
     let dtypes = list("FOLO_BENCH_DTYPE", "f16,f32");
-    let b = Bench { ctx: ctx.clone(), only: list("FOLO_BENCH_ONLY", "") };
+    let caps = ctx.caps();
+    let limit = caps.max_storage_buffer_binding_size.min(caps.max_buffer_size) as usize;
+    let b = Bench { ctx: ctx.clone(), only: list("FOLO_BENCH_ONLY", ""), limit };
     println!("batch {n}, {size}x{size}");
     println!("{:<44} {:>9} {:>9} {:>5} {:>9}", "case", "ms", "eff GB/s", "disp", "tmp KiB");
     for &dt in common::dtypes(&ctx).iter().rev() {
@@ -217,8 +258,9 @@ fn main() {
             continue;
         }
         let tag = if dt == DType::F16 { "f16 " } else { "f32 " };
-        // One pair of inputs serves every case; f32 skips the P1 64-channel case to stay within one buffer.
+        // One pair of inputs serves every case that fits in a binding. f32 leaves out the P1 64-channel case.
         let elems = n * 32 * (size / 2) * (size / 2) * if dt == DType::F16 { 2 } else { 1 };
+        let elems = elems.min(limit / dt.size());
         let (x, g) = (random(&ctx, elems, dt, 1), random(&ctx, elems, dt, 2));
         batch_norm(&b, dt, tag, n, size, &x, &g);
         depthwise(&b, dt, tag, n, size, &x, &g);

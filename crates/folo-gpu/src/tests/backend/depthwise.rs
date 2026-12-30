@@ -1,14 +1,18 @@
 //! Stride-1 depthwise convs (`conv/dw_rows.rs`): forward and both gradients against the CPU over every alignment of
 //! the window, and the rule that padding is skipped rather than multiplied by zero.
+//!
+//! Each test has a context of its own, so its many small buffers never sit in the shared context's pool, where a
+//! test that checks bounds against an exact buffer size could be handed a slightly larger one.
 
 use folo_core::{Conv2dParams, DType, Tensor};
 
-use super::fixtures::{assert_registered, check, check_f16_fwd_bwd, dev, force_no_subgroups, randn};
-use crate::tests::on_dev;
+use super::fixtures::{assert_registered, check, check_f16_fwd_bwd, force_no_subgroups, randn};
+use crate::tests::{alloc_private_dev, on_dev};
 
 #[test]
 fn depthwise_rows_match_the_cpu() {
-    let (dev, has_f16) = (dev!(), folo_core::backend::computes_f16(dev!()));
+    let Some((ctx, dev)) = alloc_private_dev() else { return };
+    let has_f16 = folo_core::backend::computes_f16(dev);
     // `(input, weight, [pad_h, pad_w])`. Output heights 8, 6 and 7 give weight-gradient blocks of 4, 2 and 1 rows.
     let cases = [
         ([2, 4, 8, 16], [4, 1, 3, 3], [1, 1]),
@@ -47,14 +51,14 @@ fn depthwise_rows_match_the_cpu() {
             }
         }
     }
-    assert_registered(&crate::context_for(dev).unwrap());
+    assert_registered(&ctx);
 }
 
 /// Every tap is 1 except one infinite corner tap, so an output (or gradient) pixel is finite exactly where that tap
 /// falls into the padding, and then counts the taps inside the plane.
 #[test]
 fn depthwise_rows_skip_padding() {
-    let dev = dev!();
+    let Some((_ctx, dev)) = alloc_private_dev() else { return };
     let (c, h, w) = (2usize, 8usize, 12usize);
     let p = Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: c };
     let dtypes: &[DType] =
@@ -100,5 +104,30 @@ fn depthwise_rows_skip_padding() {
             let want = if hit { f32::INFINITY } else { (pixels(ky, h) * pixels(kx, w)) as f32 };
             assert_eq!(v, want, "dw tap [{ky}, {kx}], infinite gradient at [{r}, {q}]");
         }
+    }
+}
+
+/// A plane without pixels has only padding under the window, so the output is the bias even for infinite weights.
+#[test]
+fn depthwise_of_an_empty_plane_is_the_bias() {
+    let Some((_ctx, dev)) = alloc_private_dev() else { return };
+    let dtypes: &[DType] =
+        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let mut wv = vec![1.0f32; 18];
+    (wv[4], wv[13]) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (&dt, (h, w, padding, stride)) in dtypes.iter().flat_map(|d| {
+        [(4usize, 0usize, [1usize, 3usize], 1usize), (0, 4, [3, 1], 1), (0, 0, [2, 2], 1), (4, 0, [1, 3], 2)]
+            .map(|c| (d, c))
+    }) {
+        let to = |t: Tensor| on_dev(t, dev).to_dtype(dt).unwrap();
+        let wt = to(Tensor::from_vec(wv.clone(), [2, 1, 3, 3]).unwrap());
+        let bias = to(Tensor::from_vec(vec![0.5f32, -2.0], [2]).unwrap());
+        let p = Conv2dParams { stride: [stride, stride], padding, dilation: [1, 1], groups: 2 };
+        let y = to(Tensor::zeros([1, 2, h, w])).conv2d_with(&wt, Some(&bias), &p).unwrap();
+        let y = y.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
+        let plane = y.len() / 2;
+        assert!(plane > 0);
+        let want: Vec<f32> = (0..2 * plane).map(|i| if i < plane { 0.5 } else { -2.0 }).collect();
+        assert_eq!(y, want, "{dt:?} {h}x{w} padding {padding:?} stride {stride}");
     }
 }
