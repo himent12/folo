@@ -75,10 +75,13 @@ impl Frame {
     /// decode this file.
     pub(crate) fn decode_region(&self, bytes: &[u8], region: [u32; 4]) -> Option<Image> {
         #[cfg(target_arch = "x86_64")]
-        if scan::supported() {
-            return scan::decode(self, bytes, region);
+        {
+            scan::decode(self, bytes, region)
         }
-        let _ = (bytes, region);
-        None
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (bytes, region);
+            None
+        }
     }
 }

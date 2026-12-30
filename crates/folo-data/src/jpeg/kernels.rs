@@ -240,7 +240,7 @@ fn triangle_px(near: u8, far: u8) -> u8 {
 #[inline(always)]
 fn steps32(from: usize, to: usize) -> impl Iterator<Item = usize> {
     debug_assert!(to - from >= 32);
-    (from..to - 31).step_by(32).chain(((to - from) % 32 != 0).then_some(to - 32))
+    (from..to - 31).step_by(32).chain((!(to - from).is_multiple_of(32)).then_some(to - 32))
 }
 
 /// The row between chroma row `near` and its neighbour `far`, closer to `near`.

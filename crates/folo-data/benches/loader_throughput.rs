@@ -140,6 +140,7 @@ fn jpeg_tables(train: &Arc<dyn Dataset>, args: &Args) -> folo_data::Result<()> {
         workers: w,
         seed: 0,
         u8_images: true,
+        cache: CacheMode::None,
         ..Default::default()
     };
     let lsj = "Mosaic + LSJ [0.1, 2.0] + HSV + FlipLR (u8)";

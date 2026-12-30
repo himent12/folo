@@ -201,12 +201,41 @@ fn every_layout_and_region_matches_image() {
             };
             let ((x0, x1), (y0, y1)) = (side(want.width), side(want.height));
             let part = frame.decode_region(&bytes, [x0, y0, x1, y1]).expect("decoded in full");
-            for y in y0..y1 {
-                let row = |img: &Image| {
-                    let at = (y * want.width) as usize * 3;
-                    img.data[at + x0 as usize * 3..at + x1 as usize * 3].to_vec()
-                };
-                assert_eq!(row(&part), row(&want), "{spec:?} region {x0},{y0},{x1},{y1} row {y}");
+            assert_region(&part, &want, [x0, y0, x1, y1], &spec);
+        }
+    }
+}
+
+/// Checks the pixels `[x0, y0, x1, y1)` of `part` against those of `want`.
+#[track_caller]
+fn assert_region(part: &Image, want: &Image, [x0, y0, x1, y1]: [u32; 4], spec: &Spec) {
+    for y in y0..y1 {
+        let row = |img: &Image| {
+            let at = (y * want.width) as usize * 3;
+            img.data[at + x0 as usize * 3..at + x1 as usize * 3].to_vec()
+        };
+        assert_eq!(row(part), row(want), "{spec:?} region {x0},{y0},{x1},{y1} row {y}");
+    }
+}
+
+/// A corner of a photo large enough that stepping over the rest uses the multi-symbol table, in every layout.
+#[test]
+fn far_corners_match_image() {
+    let mut rng = Rng::new(17);
+    for luma in [0x00, 0x11, 0x21, 0x22] {
+        for (restart, values, ac_bits) in [(0, 0, 1), (7, 5, 4), (0, 40, 10)] {
+            let spec = Spec { size: [203, 197], luma, restart, step: 12, values, ac_bits };
+            let bytes = synth(spec, &mut rng);
+            let want = reference(&bytes).unwrap();
+            let frame = Frame::parse(&bytes).unwrap();
+            for region in [[180, 180, 203, 197], [202, 196, 203, 197]] {
+                match frame.decode_region(&bytes, region) {
+                    Some(part) => assert_region(&part, &want, region, &spec),
+                    #[cfg(target_arch = "x86_64")]
+                    None => assert!(!scan::supported(), "{spec:?} given up"),
+                    #[cfg(not(target_arch = "x86_64"))]
+                    None => {}
+                }
             }
         }
     }
@@ -291,5 +320,73 @@ fn unusual_headers_are_left_to_image() {
         let deferred = Deferred::new(bytes.clone(), Path::new("x.jpg")).unwrap();
         let whole = deferred.pixels([0, 0, size[0], size[1]]).unwrap();
         assert!(whole == crate::image::decode(&bytes).unwrap(), "{what}");
+    }
+}
+
+/// `image` builds every Huffman table it meets and misreads an APP0 of length 6, so what it rejects there must not be
+/// put off, even when no component uses the table.
+#[test]
+fn headers_that_image_rejects_are_not_taken() {
+    let spec = Spec { size: [40, 24], luma: 0x22, restart: 0, step: 9, values: 5, ac_bits: 5 };
+    let clean = synth(spec, &mut Rng::new(3));
+    let insert = |marker: u8, body: &[u8]| {
+        let mut bytes = clean[..2].to_vec();
+        segment(&mut bytes, marker, body);
+        bytes.extend_from_slice(&clean[2..]);
+        bytes
+    };
+    // `count` codes of one bit, the first of which stands for `symbol`; two of them use up the all-ones code.
+    let table = |slot: u8, count: u8, symbol: u8| {
+        [&[slot, count][..], &[0; 15], &[symbol, 1][..usize::from(count)]].concat()
+    };
+    for (what, bytes) in [
+        ("unused DC code", insert(0xC4, &table(0x03, 2, 0))),
+        ("unused AC code", insert(0xC4, &table(0x13, 2, 0))),
+        ("overwritten DC code", insert(0xC4, &table(0x00, 2, 0))),
+        ("overwritten AC code", insert(0xC4, &table(0x10, 2, 0))),
+        ("unused DC symbol", insert(0xC4, &table(0x03, 1, 16))),
+        ("overwritten DC symbol", insert(0xC4, &table(0x00, 1, 16))),
+        ("second table of a segment", insert(0xC4, &[table(0x02, 1, 0), table(0x03, 1, 16)].concat())),
+        ("APP0 of length 6", insert(0xE0, b"JFIF")),
+    ] {
+        assert!(reference(&bytes).is_err(), "image reads {what}");
+        assert!(Frame::parse(&bytes).is_none(), "{what} was taken");
+    }
+    for (what, bytes) in [
+        ("unused DC table", insert(0xC4, &table(0x03, 1, 15))),
+        ("unused AC table", insert(0xC4, &table(0x13, 1, 16))),
+        ("empty table", insert(0xC4, &table(0x03, 0, 0))),
+        ("APP0 of length 5", insert(0xE0, b"JFI")),
+        ("APP0 of length 7", insert(0xE0, b"JFIF\0")),
+    ] {
+        assert!(reference(&bytes).is_ok(), "image rejects {what}");
+        assert!(Frame::parse(&bytes).is_some(), "{what} was not taken");
+    }
+}
+
+/// Every restart marker costs memory, so a file cannot have more of them than its size calls for.
+#[test]
+fn restart_markers_must_be_the_expected_ones() {
+    // Six MCUs, so markers 0 and 1.
+    let spec = Spec { size: [40, 24], luma: 0x22, restart: 2, step: 9, values: 5, ac_bits: 5 };
+    let clean = synth(spec, &mut Rng::new(3));
+    assert!(Frame::parse(&clean).is_some());
+    let end = clean.len() - 2;
+    let with_tail = |tail: &[u8]| [&clean[..end], tail, &clean[end..]].concat();
+    let second = clean.windows(2).position(|w| w == [0xFF, 0xD1]).unwrap();
+    let mut out_of_order = clean.clone();
+    out_of_order[second + 1] = 0xD2;
+    for (what, bytes) in [
+        ("one too many", with_tail(&[0xFF, 0xD2])),
+        ("thousands too many", with_tail(&[0xFF, 0xD2].repeat(5000))),
+        ("out of order", out_of_order),
+    ] {
+        assert!(Frame::parse(&bytes).is_none(), "{what}: taken");
+    }
+    // The numbers start over after eight markers, and an interval as long as the image needs none.
+    for restart in [1, 5, 6, 1000] {
+        let spec = Spec { size: [200, 40], restart, ..spec };
+        let bytes = synth(spec, &mut Rng::new(4));
+        assert!(Frame::parse(&bytes).is_some(), "{spec:?}");
     }
 }

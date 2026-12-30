@@ -72,7 +72,8 @@ impl Frame {
                         0xC4 => frame.read_huffman(seg, at)?,
                         0xDB => frame.read_quant(seg, at)?,
                         0xDD => frame.restart = usize::from(u16::from_be_bytes(seg.try_into().ok()?)),
-                        0xE0 if seg.starts_with(b"AVI1\0") => return None,
+                        // Motion JPEG, and a length of 6, for which `zune-jpeg` reads a byte past the segment.
+                        0xE0 if seg.len() == 4 || seg.starts_with(b"AVI1\0") => return None,
                         0xE1 => {
                             const EXTENDED_XMP: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
                             if seg.strip_prefix(EXTENDED_XMP).is_some_and(|rest| rest.len() < 40) {
@@ -105,10 +106,10 @@ impl Frame {
         frame.orientation = orientation.unwrap_or(1);
         for c in &frame.comps[..frame.components()] {
             frame.quant[c.quant]?;
-            check_huffman(bytes, frame.huffman[0][c.dc]?, true)?;
-            check_huffman(bytes, frame.huffman[1][c.ac]?, false)?;
+            frame.huffman[0][c.dc]?;
+            frame.huffman[1][c.ac]?;
         }
-        frame.scan.end = scan_end(bytes, frame.scan.start, frame.restart > 0)?;
+        frame.scan.end = scan_end(bytes, frame.scan.start, frame.restart_markers())?;
         Some(frame)
     }
 
@@ -123,6 +124,17 @@ impl Frame {
 
     pub(super) fn components(&self) -> usize {
         if self.sampling == Sampling::Grey { 1 } else { 3 }
+    }
+
+    /// Restart markers of a complete scan: one between every two intervals.
+    fn restart_markers(&self) -> usize {
+        let (h, v) = match self.sampling {
+            Sampling::Grey | Sampling::S444 => (8, 8),
+            Sampling::S422 => (16, 8),
+            Sampling::S420 => (16, 16),
+        };
+        let mcus = self.width.div_ceil(h) as usize * self.height.div_ceil(v) as usize;
+        (mcus - 1).checked_div(self.restart).unwrap_or(0)
     }
 
     /// Reads the frame header and returns its component table (`id, sampling, quantisation table` each).
@@ -188,6 +200,8 @@ impl Frame {
         Some(())
     }
 
+    /// Reads the tables of a segment. All of them are checked, as `image` also rejects a file for one that no component
+    /// uses or that a later table replaces.
     fn read_huffman(&mut self, mut seg: &[u8], mut at: usize) -> Option<()> {
         while !seg.is_empty() {
             let (head, rest) = seg.split_at_checked(17)?;
@@ -196,6 +210,7 @@ impl Frame {
             if class > 1 || index > 3 || symbols > 256 || symbols > rest.len() {
                 return None;
             }
+            check_huffman_table(&head[1..], &rest[..symbols], class == 0)?;
             self.huffman[class][index] = Some(at + 1);
             (seg, at) = (&rest[symbols..], at + 17 + symbols);
         }
@@ -203,22 +218,19 @@ impl Frame {
     }
 }
 
-/// Checks that the table at `at` is a legal prefix code (and, for DC, that every symbol is a bit length).
-fn check_huffman(bytes: &[u8], at: usize, dc: bool) -> Option<()> {
-    let counts = bytes.get(at..at + 16)?;
-    let (mut code, mut symbols) = (0u32, 0usize);
+/// Checks that a table's 16 code counts make a legal prefix code (and, for DC, that every symbol is a bit length).
+fn check_huffman_table(counts: &[u8], symbols: &[u8], dc: bool) -> Option<()> {
+    let mut code = 0u32;
     let longest = counts.iter().rposition(|&n| n > 0).map_or(0, |l| l + 1);
     let shortest = counts.iter().position(|&n| n > 0).unwrap_or(0) + 1;
     for len in shortest..=longest {
         code += u32::from(counts[len - 1]);
-        symbols += usize::from(counts[len - 1]);
         // No code may be all ones, so the next code still fits in `len` bits.
         if code >= 1 << len {
             return None;
         }
         code <<= 1;
     }
-    let symbols = bytes.get(at + 16..at + 16 + symbols)?;
     (!dc || symbols.iter().all(|&s| s <= 15)).then_some(())
 }
 
@@ -236,15 +248,18 @@ fn find_ff(bytes: &[u8], from: usize) -> Option<usize> {
     bytes[at..].iter().position(|&b| b == 0xFF).map(|k| at + k)
 }
 
-/// End of the entropy-coded data at `from`: the offset of the end-of-image marker, when nothing but stuffed bytes
-/// (and restart markers, if the headers announce them) comes before it. Any other marker could make a decoder fail.
-fn scan_end(bytes: &[u8], from: usize, restarts: bool) -> Option<usize> {
-    let mut at = from;
+/// End of the entropy-coded data at `from`: the offset of the end-of-image marker, when nothing but stuffed bytes and
+/// at most `restarts` restart markers, numbered in order, comes before it. Any other marker could make a decoder fail,
+/// and the limit bounds the memory that intervals take.
+fn scan_end(bytes: &[u8], from: usize, restarts: usize) -> Option<usize> {
+    let (mut at, mut seen) = (from, 0usize);
     loop {
         at = find_ff(bytes, at)?;
         match bytes.get(at + 1)? {
             0x00 => at += 2,
-            0xD0..=0xD7 if restarts => at += 2,
+            marker @ 0xD0..=0xD7 if seen < restarts && usize::from(marker - 0xD0) == seen % 8 => {
+                (at, seen) = (at + 2, seen + 1);
+            }
             0xD9 => return Some(at),
             _ => return None,
         }

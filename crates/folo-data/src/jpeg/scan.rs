@@ -25,8 +25,11 @@ const CARRY: usize = 2;
 /// Skipping this many blocks pays for the multi-symbol table.
 const SKIP_TABLE_BLOCKS: usize = 512;
 
-/// See [`Frame::decode_region`].
+/// See [`Frame::decode_region`]. `None` as well when the CPU is not [`supported`].
 pub(super) fn decode(frame: &Frame, bytes: &[u8], region: [u32; 4]) -> Option<Image> {
+    if !supported() {
+        return None;
+    }
     let [x0, y0, x1, y1] = region.map(|v| v as usize);
     let (w, h) = (frame.width as usize, frame.height as usize);
     assert!(x0 < x1 && x1 <= w && y0 < y1 && y1 <= h, "JPEG region {region:?} outside {w}x{h}");
@@ -36,7 +39,7 @@ pub(super) fn decode(frame: &Frame, bytes: &[u8], region: [u32; 4]) -> Option<Im
         // A caller that reads outside its region then fails the parity tests instead of finding zeros.
         data.fill(0xA5);
     }
-    // SAFETY: `Frame::decode_region` checked `supported`.
+    // SAFETY: `supported` checked above that the CPU has the features `run` is compiled for.
     let done = unsafe {
         match frame.sampling {
             Sampling::Grey => Scan::<1, 1, 1>::new(frame, bytes, [x0, y0, x1, y1]).run(&stream, &mut data),
@@ -102,8 +105,8 @@ impl<'a, const N: usize, const H: usize, const V: usize> Scan<'a, N, H, V> {
 
     /// Writes the region's rows into the RGB image `out`, or returns `None` when the data is corrupt.
     ///
-    /// # Safety
-    /// The CPU must be [`supported`].
+    /// # CPU features
+    /// Uses the instructions that [`supported`] checks for, so a caller compiled without them has to check first.
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
     fn run(&self, stream: &Stream, out: &mut [u8]) -> Option<()> {
         let carry = if V == 2 { CARRY } else { 0 };
