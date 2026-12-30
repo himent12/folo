@@ -26,6 +26,7 @@ macro_rules! gpu {
     };
 }
 
+mod checkpoint;
 mod muon;
 mod optim;
 

@@ -259,7 +259,7 @@ pub fn decode(info: &TensorInfo, data: &[u8]) -> Result<Tensor> {
     Ok(Tensor::from_bytes(&swap_le(data, info.dtype.size()), dtype, info.shape.as_slice())?)
 }
 
-fn swap_le(b: &[u8], _size: usize) -> Cow<'_, [u8]> {
+pub(super) fn swap_le(b: &[u8], _size: usize) -> Cow<'_, [u8]> {
     #[cfg(target_endian = "little")]
     {
         Cow::Borrowed(b)
@@ -320,13 +320,7 @@ pub fn write(
     }
     header.push('}');
     write_header(w, header)?;
-    let io = |e| Error::Io { path: "<writer>".into(), source: e };
-    for &i in &order {
-        let t = &tensors[i].1;
-        let host = t.to_cpu_storage()?;
-        w.write_all(&swap_le(host.as_bytes(), t.dtype().size_in_bytes())).map_err(io)?;
-    }
-    Ok(())
+    super::payload::write_all(w, &order.iter().map(|&i| &tensors[i].1).collect::<Vec<_>>())
 }
 
 fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> {

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use folo_core::{DType, Tensor, f16};
+use rayon::prelude::*;
 use serde::Serialize;
 
 use super::export::export_contents_any;
@@ -15,6 +16,7 @@ use super::meta::FloatDType;
 use super::safetensors::{self, FileDType};
 use super::task::{FileMetadata, TaskKind};
 use super::{ensure_err, to_json};
+use crate::copy::nbytes;
 use crate::{Error, Result};
 
 #[cfg(test)]
@@ -176,38 +178,68 @@ fn check_metadata_compatible(
     Ok(())
 }
 
+/// Elements averaged at a time, so the `f64` sums stay in the L1 cache.
+const BLOCK: usize = 1024;
+
+/// Decode elements `start..start + acc.len()` of `bytes` and add `weight` times each to `acc`. Returns the first
+/// non-finite value.
 fn accumulate_float(
     acc: &mut [f64],
+    start: usize,
     dtype: FileDType,
     bytes: &[u8],
     weight: f64,
-    path: &Path,
-    logical: &str,
-) -> Result<()> {
+) -> Option<f64> {
     macro_rules! accum {
-        ($chunks:expr, $decode:expr) => {
-            for (dst, &chunk) in acc.iter_mut().zip($chunks) {
+        ($size:literal, $decode:expr) => {{
+            let block = &bytes.as_chunks::<$size>().0[start..start + acc.len()];
+            let mut finite = true;
+            for (dst, &chunk) in acc.iter_mut().zip(block) {
                 let v: f64 = $decode(chunk);
-                ensure_err!(
-                    v.is_finite(),
-                    Invalid,
-                    "{}: tensor `{logical}` contains non-finite value ({v})",
-                    path.display()
-                );
+                finite &= v.is_finite();
                 *dst += weight * v;
             }
-        };
+            if finite { None } else { block.iter().map(|&c| $decode(c)).find(|v: &f64| !v.is_finite()) }
+        }};
     }
     match dtype {
-        FileDType::F32 => accum!(bytes.as_chunks::<4>().0, |c| f32::from_le_bytes(c) as f64),
-        FileDType::F16 => accum!(bytes.as_chunks::<2>().0, |c| f16::from_le_bytes(c).to_f32() as f64),
-        FileDType::BF16 => accum!(bytes.as_chunks::<2>().0, |c| {
-            f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16) as f64
-        }),
-        FileDType::F64 => accum!(bytes.as_chunks::<8>().0, f64::from_le_bytes),
+        FileDType::F32 => accum!(4, |c| f32::from_le_bytes(c) as f64),
+        FileDType::F16 => accum!(2, |c| f16::from_le_bytes(c).to_f32() as f64),
+        FileDType::BF16 => accum!(2, |c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16) as f64),
+        FileDType::F64 => accum!(8, f64::from_le_bytes),
         _ => unreachable!("non-float dtype passed to accumulate_float"),
     }
-    Ok(())
+}
+
+/// Weighted average of one tensor over `inputs` (`(path, dtype, bytes, weight)`).
+fn average_float(
+    logical: &str,
+    shape: &[usize],
+    numel: usize,
+    inputs: &[(&Path, FileDType, &[u8], f64)],
+) -> Result<Tensor> {
+    // From the CPU buffer cache, which the tensor's memory returns to when it is dropped.
+    let mut vals = folo_core::cpu::take_buffer(numel);
+    for (i, out) in vals.chunks_mut(BLOCK).enumerate() {
+        let sums = &mut [0.0f64; BLOCK][..out.len()];
+        for &(path, dtype, bytes, weight) in inputs {
+            if let Some(v) = accumulate_float(sums, i * BLOCK, dtype, bytes, weight) {
+                return Err(Error::Invalid(format!(
+                    "{}: tensor `{logical}` contains non-finite value ({v})",
+                    path.display()
+                )));
+            }
+        }
+        for (f, &v) in out.iter_mut().zip(sums.iter()) {
+            *f = v as f32;
+            ensure_err!(
+                f.is_finite(),
+                Invalid,
+                "averaged tensor `{logical}` overflowed F32 (non-finite value {f} from f64 {v})"
+            );
+        }
+    }
+    Ok(Tensor::from_vec(vals, shape)?)
 }
 
 fn combine_int_tensor(
@@ -265,11 +297,14 @@ impl PreparedSoup {
     }
 }
 
+/// Logical name, shape, element count and kind of one output tensor.
+type PlanItem = (String, Vec<usize>, usize, TensorKindAvg);
+
 struct ValidatedInputs {
     files: Vec<FoloFile>,
     sources: Vec<Source>,
     entries_per_file: Vec<Vec<(String, String)>>,
-    plan: Vec<(String, Vec<usize>, usize, TensorKindAvg)>,
+    plan: Vec<PlanItem>,
     float_tensors: usize,
     non_float_tensors: usize,
 }
@@ -338,7 +373,7 @@ fn open_and_validate_inputs(
     }
 
     // Validate shapes and dtype compatibility across all inputs before allocating averaged tensors.
-    let mut plan: Vec<(String, Vec<usize>, usize, TensorKindAvg)> = Vec::with_capacity(ref_entries.len());
+    let mut plan: Vec<PlanItem> = Vec::with_capacity(ref_entries.len());
     let (mut float_tensors, mut non_float_tensors) = (0usize, 0usize);
     for (t_idx, (logical, ref_fname)) in ref_entries.iter().enumerate() {
         let ref_info = files[0].info(ref_fname).expect("indexed");
@@ -401,36 +436,29 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
     let weights_norm: Vec<f64> = inputs.iter().map(|(_, w)| f64::from(*w) / weight_sum).collect();
     let first_meta = files[0].file_metadata();
 
-    let mut averaged: Vec<(String, Tensor)> = Vec::with_capacity(plan.len());
-    for (t_idx, (logical, shape, numel, kind)) in plan.into_iter().enumerate() {
+    let average = |(t_idx, (logical, shape, numel, kind)): (usize, PlanItem)| -> Result<(String, Tensor)> {
+        let fname = |f_idx: usize| entries_per_file[f_idx][t_idx].1.as_str();
         let tensor = if kind == TensorKindAvg::Float {
-            let mut acc = vec![0.0f64; numel];
-            for (f_idx, (file, &w)) in files.iter().zip(&weights_norm).enumerate() {
-                let (_, fname) = &entries_per_file[f_idx][t_idx];
-                let (info, bytes) = file.raw_tensor_bytes(fname)?;
-                accumulate_float(&mut acc, info.dtype, bytes, w, &inputs[f_idx].0, &logical)?;
-            }
-            let mut vals = Vec::with_capacity(numel);
-            for v in acc {
-                let f = v as f32;
-                ensure_err!(
-                    f.is_finite(),
-                    Invalid,
-                    "averaged tensor `{logical}` overflowed F32 (non-finite value {f} from f64 {v})"
-                );
-                vals.push(f);
-            }
-            Tensor::from_vec(vals, shape.as_slice())?
-        } else {
-            let refs: Vec<(&FoloFile, &str)> = files
+            let sources = files
                 .iter()
                 .enumerate()
-                .map(|(f_idx, file)| (file, entries_per_file[f_idx][t_idx].1.as_str()))
-                .collect();
-            combine_int_tensor(kind, numel, shape.as_slice(), &refs)?
+                .map(|(i, file)| {
+                    let (info, bytes) = file.raw_tensor_bytes(fname(i))?;
+                    Ok((inputs[i].0.as_path(), info.dtype, bytes, weights_norm[i]))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            average_float(&logical, &shape, numel, &sources)?
+        } else {
+            let refs: Vec<(&FoloFile, &str)> =
+                files.iter().enumerate().map(|(i, file)| (file, fname(i))).collect();
+            combine_int_tensor(kind, numel, &shape, &refs)?
         };
-        averaged.push((logical, tensor));
-    }
+        Ok((logical, tensor))
+    };
+    // Each tensor is independent, so the average does not depend on the thread count.
+    let averaged: Vec<Result<(String, Tensor)>> =
+        folo_core::cpu::in_pool(|| plan.into_par_iter().enumerate().map(average).collect());
+    let averaged = averaged.into_iter().collect::<Result<Vec<_>>>()?;
 
     let all_coco_fit = files
         .iter()
@@ -544,7 +572,10 @@ pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) 
 
 fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupSummary)> {
     let tensors_written = prepared.tensors.len();
-    let mut bytes = Vec::new();
+    // Room for the whole file (generous for the header), since growing the buffer would hold it twice.
+    let header: usize = prepared.meta_map.iter().map(|(k, v)| 2 * (k.len() + v.len()) + 16).sum();
+    let tensors = prepared.tensors.iter().map(|(n, t)| nbytes(t) + 2 * n.len() + 160).sum::<usize>();
+    let mut bytes = Vec::with_capacity(header + tensors);
     safetensors::write(&mut bytes, Some(&prepared.meta_map), &prepared.tensors)?;
     let byte_len = bytes.len() as u64;
     Ok((bytes, prepared.into_summary(PathBuf::new(), tensors_written, byte_len)))

@@ -481,3 +481,52 @@ fn soup_to_bytes_allow_single_and_validate_soup_inputs() {
         validate_soup_inputs(&[ckpt, diff_arch], &def).unwrap_err().to_string().contains("architectures")
     );
 }
+
+/// The blockwise average has the bits of one `f64` pass over whole tensors, for every float dtype and at block edges.
+#[test]
+fn blockwise_average_has_the_bits_of_one_pass() {
+    let mut rng = Rng::seed(11);
+    let path = Path::new("in.folo");
+    for numel in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK + 7] {
+        let mut draw = || -> Vec<f32> {
+            (0..numel).map(|i| if i % 97 == 0 { -0.0 } else { rng.uniform(-3.0, 3.0) }).collect()
+        };
+        let (a, b, c, d) = (draw(), draw(), draw(), draw());
+        let half: Vec<f16> = b.iter().map(|&v| f16::from_f32(v)).collect();
+        let brain: Vec<u16> = c.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let bytes: [Vec<u8>; 4] = [
+            a.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            half.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            brain.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            d.iter().flat_map(|&v| (f64::from(v) / 3.0).to_le_bytes()).collect(),
+        ];
+        let weights = [0.4, 0.3, 0.2, 0.1];
+        let dtypes = [FileDType::F32, FileDType::F16, FileDType::BF16, FileDType::F64];
+        let inputs: Vec<_> = (0..4).map(|i| (path, dtypes[i], bytes[i].as_slice(), weights[i])).collect();
+        let want: Vec<u32> = (0..numel)
+            .map(|i| {
+                let brain = f32::from_bits(u32::from(brain[i]) << 16);
+                let values = [a[i].into(), half[i].to_f32().into(), brain.into(), f64::from(d[i]) / 3.0];
+                let sum = values.iter().zip(weights).fold(0.0f64, |acc, (v, w)| acc + w * v);
+                (sum as f32).to_bits()
+            })
+            .collect();
+        let got = average_float("t", &[numel], numel, &inputs).unwrap().to_vec::<f32>().unwrap();
+        assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want, "{numel} elements");
+
+        // A non-finite value in the last element of any input is found.
+        for (i, special) in [f64::NAN, f64::INFINITY].into_iter().enumerate().filter(|_| numel > 0) {
+            let mut bad = bytes[3 * i].clone();
+            let end = bad.len();
+            if i == 0 {
+                bad[end - 4..].copy_from_slice(&(special as f32).to_le_bytes());
+            } else {
+                bad[end - 8..].copy_from_slice(&special.to_le_bytes());
+            }
+            let mut inputs = inputs.clone();
+            inputs[3 * i].2 = &bad;
+            let err = average_float("t", &[numel], numel, &inputs).unwrap_err().to_string();
+            assert!(err.contains("non-finite value"), "{err}");
+        }
+    }
+}

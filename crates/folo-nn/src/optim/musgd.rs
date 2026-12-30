@@ -19,7 +19,7 @@ use super::{
     GradRef, GradSource, OptimContract, OptimKind, Optimizer, PAR_THRESHOLD, ParamGroup, Sgd,
     apply_group_contract, check_aliasing, check_grad_shape, collect_f16_shadow_indices, collect_state,
     cpu_fast_disjoint, depthwise_mask, group_contract, impl_optim_basics, is_depthwise_conv_shape,
-    refresh_f16_shadows,
+    load_buffers, refresh_f16_shadows,
 };
 use crate::{Error, Result};
 
@@ -852,12 +852,8 @@ impl Optimizer for MuSgd {
         self.sgd.load_state(step, state)?;
         (self.muon, self.normuon_v) = (empty_slots(self.sgd.groups()), empty_slots(self.sgd.groups()));
         self.ensure_buffers()?;
-        let _g = folo_core::no_grad();
         for (buffers, entries) in [(&self.muon, loaded), (&self.normuon_v, loaded_normuon)] {
-            for (gi, pi, _, t) in entries {
-                let b = buffers[gi][pi].as_ref().expect("allocated above");
-                b.copy_from(&t.to_device(b.device())?)?;
-            }
+            load_buffers(&entries, |gi, pi, _| buffers[gi][pi].as_ref().expect("allocated above"))?;
         }
         Ok(())
     }
