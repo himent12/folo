@@ -26,9 +26,10 @@ macro_rules! each {
     }};
 }
 
+/// `a · b + c`, rounded twice like the portable `f32` code. An FMA would round once and change bits.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn mul_add(a: __m256, b: __m256, c: __m256) -> __m256 {
+fn unfused_mul_add(a: __m256, b: __m256, c: __m256) -> __m256 {
     _mm256_add_ps(_mm256_mul_ps(a, b), c)
 }
 
@@ -42,15 +43,15 @@ fn exp_neg_abs_and_recip(z: [__m256; V]) -> ([__m256; V], [__m256; V]) {
     let c = |v: f32| _mm256_set1_ps(v);
     let (one, magic) = (c(1.0), c(12_582_912.0 + 190.0));
     let t = each!(i => _mm256_max_ps(_mm256_or_ps(z[i], c(-0.0)), c(-104.0)));
-    let q = each!(i => mul_add(t[i], c(std::f32::consts::LOG2_E), magic));
+    let q = each!(i => unfused_mul_add(t[i], c(std::f32::consts::LOG2_E), magic));
     let n = each!(i => _mm256_sub_ps(q[i], magic));
     let r = each!(i => _mm256_fnmadd_ps(n[i], c(0.693_359_4), t[i]));
     let r = each!(i => _mm256_sub_ps(r[i], _mm256_mul_ps(n[i], c(-2.121_944_4e-4))));
-    let y = each!(i => mul_add(c(8.290_312e-3), r[i], c(4.189_795_3e-2)));
-    let y = each!(i => mul_add(y[i], r[i], c(1.666_763_6e-1)));
-    let y = each!(i => mul_add(y[i], r[i], c(4.999_915e-1)));
-    let y = each!(i => mul_add(y[i], r[i], c(9.999_997e-1)));
-    let y = each!(i => mul_add(y[i], r[i], one));
+    let y = each!(i => unfused_mul_add(c(8.290_312e-3), r[i], c(4.189_795_3e-2)));
+    let y = each!(i => unfused_mul_add(y[i], r[i], c(1.666_763_6e-1)));
+    let y = each!(i => unfused_mul_add(y[i], r[i], c(4.999_915e-1)));
+    let y = each!(i => unfused_mul_add(y[i], r[i], c(9.999_997e-1)));
+    let y = each!(i => unfused_mul_add(y[i], r[i], one));
     let scale = each!(i => _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_castps_si256(q[i]))));
     let e = each!(i => _mm256_mul_ps(_mm256_mul_ps(y[i], scale[i]), c(f32::from_bits(64 << 23))));
     // 1/(1+e): a bit-trick estimate refined twice.
@@ -58,10 +59,10 @@ fn exp_neg_abs_and_recip(z: [__m256; V]) -> ([__m256; V], [__m256; V]) {
     let guess = _mm256_set1_epi32(0x7EF3_11C3);
     let r0 = each!(i => _mm256_castsi256_ps(_mm256_sub_epi32(guess, _mm256_castps_si256(d[i]))));
     let e0 = each!(i => _mm256_sub_ps(one, _mm256_mul_ps(d[i], r0[i])));
-    let u = each!(i => mul_add(r0[i], e0[i], r0[i]));
+    let u = each!(i => unfused_mul_add(r0[i], e0[i], r0[i]));
     let e2 = each!(i => _mm256_mul_ps(e0[i], e0[i]));
-    let e4 = each!(i => mul_add(e2[i], e2[i], e2[i]));
-    (e, each!(i => mul_add(u[i], e4[i], u[i])))
+    let e4 = each!(i => unfused_mul_add(e2[i], e2[i], e2[i]));
+    (e, each!(i => unfused_mul_add(u[i], e4[i], u[i])))
 }
 
 #[inline]
@@ -87,7 +88,7 @@ fn act_grad<const ACT: u8>(z: [__m256; V], g: [__m256; V]) -> [__m256; V] {
             let (e, rec) = exp_neg_abs_and_recip(z);
             let er = each!(i => _mm256_mul_ps(e[i], rec[i]));
             let sig = each!(i => _mm256_blendv_ps(rec[i], er[i], z[i]));
-            let slope = each!(i => mul_add(z[i], _mm256_mul_ps(er[i], rec[i]), sig[i]));
+            let slope = each!(i => unfused_mul_add(z[i], _mm256_mul_ps(er[i], rec[i]), sig[i]));
             each!(i => _mm256_mul_ps(g[i], slope[i]))
         }
         ACT_RELU => {
@@ -119,7 +120,7 @@ fn store(out: &mut [f32; STEP], v: [__m256; V]) {
 fn affine(x: &[f32; STEP], p: ChParams) -> [__m256; V] {
     let (m, s, b) = (_mm256_set1_ps(p.m), _mm256_set1_ps(p.s), _mm256_set1_ps(p.b));
     let x = load(x);
-    each!(i => mul_add(_mm256_sub_ps(x[i], m), s, b))
+    each!(i => unfused_mul_add(_mm256_sub_ps(x[i], m), s, b))
 }
 
 /// `v` padded with zeros to a whole step.
@@ -159,7 +160,8 @@ pub(super) fn activation_grad<const ACT: u8>(o: &mut [f32], g: &[f32], x: &[f32]
     }
 }
 
-/// Adds `x` to `acc` and `x²` to `sq` over whole blocks of [`SQ_LANES`] values; returns how many values that was.
+/// Writes the lane sums of `x` to `acc` and of `x²` to `sq` over whole blocks of [`SQ_LANES`] values; returns how many
+/// values that was.
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn sum_and_sq(p: &[f32], acc: &mut [f64; SUM_LANES], sq: &mut [f64; SQ_LANES]) -> usize {
     let (blocks, _) = p.as_chunks::<SQ_LANES>();

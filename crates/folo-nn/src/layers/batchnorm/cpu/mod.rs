@@ -31,16 +31,30 @@ struct Plan {
     nb: usize,
     c: usize,
     hw: usize,
+    /// `nb · c · hw`.
+    len: usize,
     par: bool,
     par_images: bool,
 }
 
 impl Plan {
-    fn new(nb: usize, c: usize, hw: usize) -> Self {
-        let (per_channel, threads) = (nb * hw, rayon::current_num_threads());
-        let par = threads > 1 && per_channel.saturating_mul(c) >= PAR_MIN;
-        let par_images = par && nb > 1 && per_channel >= PAR_CHANNEL_MIN && c < 8 * threads;
-        Self { nb, c, hw, par, par_images }
+    /// `None` if a product of the dimensions overflows `usize`: a wrapped length could match a short buffer, and
+    /// [`Self::range`] would then point outside it or at another plane. A view with repeated elements can have such
+    /// dimensions on a 32-bit target.
+    fn new([nb, c, h, w]: [usize; 4]) -> Option<Self> {
+        let hw = h.checked_mul(w)?;
+        // Checked on its own because `hw` may be 0.
+        nb.checked_mul(c)?;
+        let len = nb.checked_mul(hw)?.checked_mul(c)?;
+        Some(Self { nb, c, hw, len, par: false, par_images: false }.scheduled())
+    }
+
+    /// The same planes, split for the current thread pool.
+    fn scheduled(self) -> Self {
+        let (per_channel, threads) = (self.nb * self.hw, rayon::current_num_threads());
+        let par = threads > 1 && self.len >= PAR_MIN;
+        let par_images = par && self.nb > 1 && per_channel >= PAR_CHANNEL_MIN && self.c < 8 * threads;
+        Self { par, par_images, ..self }
     }
 
     /// `f(channel)` for every channel, in order.
@@ -63,6 +77,7 @@ impl Plan {
         }
     }
 
+    /// Where plane `(b, ch)` lies. Nothing wraps for `b < nb` and `ch < c`, since [`Self::new`] checked the products.
     fn range(&self, b: usize, ch: usize) -> std::ops::Range<usize> {
         let base = (b * self.c + ch) * self.hw;
         base..base + self.hw
@@ -81,7 +96,7 @@ unsafe impl Sync for Planes<'_> {}
 
 impl<'a> Planes<'a> {
     fn new(buf: &'a mut [f32], plan: Plan) -> Self {
-        assert_eq!(buf.len(), plan.nb * plan.c * plan.hw);
+        assert_eq!(buf.len(), plan.len);
         Self { ptr: buf.as_mut_ptr(), plan, _buf: PhantomData }
     }
 
@@ -113,7 +128,12 @@ pub(super) fn train_cpu_raw<const ACT: u8>(
     eps: f64,
 ) -> Result<(Tensor, Vec<f32>, Vec<f32>)> {
     let (nb, c, h, w) = x.dims4()?;
-    let (plan, n) = (Plan::new(nb, c, h * w), (nb * h * w) as f64);
+    let Some(plan) = Plan::new([nb, c, h, w]) else {
+        return Err(crate::Error::Invalid(format!(
+            "batch_norm: [{nb}, {c}, {h}, {w}] has too many elements"
+        )));
+    };
+    let n = (nb * plan.hw) as f64;
     let (g, bv) = (gamma.to_vec::<f32>()?, beta.to_vec::<f32>()?);
 
     let (y, channels) = x.with_f32_slice(|xs| {
@@ -150,7 +170,7 @@ pub(super) fn train_cpu_raw<const ACT: u8>(
     // γ and β are already copied into `params`, and the output is not read.
     let y = Tensor::custom_op_only_saved(name, &[x, gamma, beta], &[x], y, move |gy| {
         let gy = gy.contiguous()?;
-        let plan = Plan::new(nb, c, h * w);
+        let plan = plan.scheduled();
         let (dx, dg, db) = gy.with_f32_slice(|gs| {
             xd.with_f32_slice(|xs| {
                 let mut dx = folo_core::cpu::take_buffer(xs.len());

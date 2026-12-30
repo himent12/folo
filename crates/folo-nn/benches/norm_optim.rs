@@ -11,7 +11,7 @@ use folo_core::{Grads, Tensor};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, ParamGroup, Sgd};
 use folo_nn::{Activation, BatchNorm2d, Forward, GroupNorm, LayerNorm, RmsNorm};
 
-/// `(out, in, kernel, count)` of a folo-n-like network's conv weights (2.6M scalars).
+/// `(out, in, kernel, count)` of a folo-n-like network's conv weights (2.2M scalars).
 const CONVS: &[(usize, usize, usize, usize)] = &[
     (16, 3, 3, 1),
     (32, 16, 3, 1),
@@ -90,14 +90,18 @@ fn main() {
             }
         }
     }
-    if on("layernorm") || on("rmsnorm") || on("groupnorm") {
-        let x = Tensor::randn([2, 257, 384], 0.0, 1.0, &mut rng).requires_grad_();
-        let (ln, rms) = (LayerNorm::new(384).unwrap(), RmsNorm::new(384).unwrap());
-        fwd_bwd("layernorm [2,257,384]", &x, |x| ln.forward(x));
-        fwd_bwd("rmsnorm [2,257,384]", &x, |x| rms.forward(x));
-        let x = Tensor::randn([8, 64, 40, 40], 0.0, 1.0, &mut rng).requires_grad_();
-        let gn = GroupNorm::new(8, 64).unwrap();
-        fwd_bwd("groupnorm [8,64,40,40]", &x, |x| gn.forward(x));
+    let (ln, rms) = (LayerNorm::new(384).unwrap(), RmsNorm::new(384).unwrap());
+    let gn = GroupNorm::new(8, 64).unwrap();
+    let norms: [(&str, &[usize], &dyn Forward); 3] = [
+        ("layernorm [2,257,384]", &[2, 257, 384], &ln),
+        ("rmsnorm [2,257,384]", &[2, 257, 384], &rms),
+        ("groupnorm [8,64,40,40]", &[8, 64, 40, 40], &gn),
+    ];
+    for (name, dims, layer) in norms {
+        if on(name) {
+            let x = Tensor::randn(dims, 0.0, 1.0, &mut rng).requires_grad_();
+            fwd_bwd(name, &x, |x| layer.forward(x));
+        }
     }
 
     let mut params: Vec<(String, Tensor)> = Vec::new();
@@ -117,6 +121,13 @@ fn main() {
         ("adamw folo-n", Box::new(AdamW::new(group()).unwrap())),
         ("musgd folo-n", Box::new(MuSgd::new(group()).unwrap())),
     ];
+    if optims.iter().any(|(name, _)| on(name)) {
+        println!(
+            "{} conv weights, {} parameters",
+            params.len(),
+            params.iter().map(|p| p.1.numel()).sum::<usize>()
+        );
+    }
     for (name, opt) in &mut optims {
         if on(name) {
             report(name, ["step"], || {

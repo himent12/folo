@@ -50,14 +50,17 @@ impl Moments {
 }
 
 #[cfg(test)]
-pub(in super::super) static FORCE_FALLBACK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Makes this thread take the portable loops. Per thread, so tests running side by side do not see it: set it on
+    /// the worker of a one-thread pool, where the whole kernel then runs.
+    pub(in super::super) static FORCE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn use_avx2() -> bool {
     #[cfg(test)]
-    if FORCE_FALLBACK.load(std::sync::atomic::Ordering::SeqCst) {
+    if FORCE_FALLBACK.get() {
         return false;
     }
     std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
@@ -97,8 +100,9 @@ fn act_bwd<const ACT: u8>(z: f32, g: f32) -> f32 {
 ///
 /// One read takes `Σx` and `Σx²` (every `x²` is exact in `f64`), and `m2 = Σx² − (Σx)²/n`. Rounding moves `m2` by at
 /// most `4·(n/8 + 16)·2⁻⁵³·Σx²`, so the difference is used only where that is below `2⁻³⁰` of it; this holds while
-/// `|mean|/σ` stays under about 25 (large planes) to 180 (small ones). Every other plane, a constant or non-finite one
-/// included, takes a second read around its block means ([`two_pass_moments`]).
+/// `|mean|/σ` stays under about 25 (large planes) to 180 (small ones), and for an all-zero plane, whose `m2 = 0` is
+/// exact. Every other plane, any other constant or a non-finite one included, takes a second read around its block
+/// means ([`two_pass_moments`]).
 pub(super) fn plane_stats(p: &[f32]) -> (f64, Moments) {
     let (sum, sq) = sum_and_sq(p);
     let n = p.len() as f64;

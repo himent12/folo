@@ -868,9 +868,9 @@ folo-nn's train-mode BatchNorm on the CPU (`crates/folo-nn/src/layers/batchnorm/
 these kernels:
 - It takes its statistics in `f64`, in one read of each plane: the 8-lane sum that fixes the mean's bits, and `Σx²`
   (each square is exact in `f64`), so `m2 = Σx² − (Σx)²/n`. That difference is used only where its rounding error is
-  below 2⁻³⁰ of it (`|mean| / σ` under about 25 for large planes, 180 for small ones). Every other plane, constant and
-  non-finite ones included, takes a second read of squared deviations from the mean of each 256-value block. Blocks
-  and planes merge with Chan's formula (no cancellation).
+  below 2⁻³⁰ of it (`|mean| / σ` under about 25 for large planes, 180 for small ones), and for all-zero planes, where
+  it is exactly 0. Every other plane, other constant and non-finite ones included, takes a second read of squared
+  deviations from the mean of each 256-value block. Blocks and planes merge with Chan's formula (no cancellation).
 - It applies SiLU / ReLU in its own passes (forward and backward), bit for bit BatchNorm then `Tensor::silu` / `relu`
   (`cpu::silu` / `cpu::silu_backward` are the shared formulas).
 - Its per-plane loops (`batchnorm/cpu/`) are written with AVX2 + FMA intrinsics where the CPU has both, and as

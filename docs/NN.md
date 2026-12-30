@@ -64,7 +64,7 @@ Under `no_grad`, native CPU F32 `Linear` layers can reuse packed weights for
 An in-place update or weight reload invalidates the panels. Gradient recording,
 aliased operands and dtype conversion keep their existing paths.
 
-`RunningStats` (`layers/batchnorm/stats.rs`, alongside `mod.rs`, `cpu.rs`, and `tests.rs` in the split
+`RunningStats` (`layers/batchnorm/stats.rs`, alongside `mod.rs`, `cpu/`, and `tests.rs` in the split
 `layers/batchnorm/` module) implements the non-finite batch guard of MODEL.md §8.3: `RunningStats::capture(model)`
 snapshots every floating buffer, while `RunningStats::capture_training(model)` captures only active train-mode
 `BatchNorm2d` buffers once per epoch, refreshes them in place via `recapture()` without reallocating snapshot tensors,
@@ -242,7 +242,9 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
 - Checkpoints: `save_checkpoint` / `save_checkpoint_any` (`checkpoint_contents_any`) write the model, `ema.*` +
   `ema.__updates`, `optim.*` + `optim.__step`, `sched.__step` and the `folo.train/optim/sched/ema/rng/epoch/best`
   contracts. `ModelFile::resume` and `FoloFile::resume` check and restore all of it and return the schedule, RNG
-  streams, epoch and early-stopping state. Resuming then stepping is bit-identical to never having stopped (tested).
+  streams, epoch and early-stopping state. Resuming then stepping is bit-identical to never having stopped (tested)
+  when one FOLO version runs both parts. Kernels may round differently in another version, so a resume across versions
+  is not bit for bit: MuSGD's CPU directions, for example, moved by `f32` rounding when their zero padding went.
 - Export: `ModelFile::export` / `FoloFile::export(path, F32 | F16, fuse)` take the EMA (or model) tensors, optionally
   fuse Conv+BN in `F32` (`fuse_bn_tensors`), cast floats to `F16`/`F32`, and write a `weights` file (`save_weights`,
   `save_weights_any`, `export_module`, `export_module_any`, `export_tensors`, `export_tensors_any`, plus `write_*` and
@@ -287,4 +289,7 @@ the ratios, not the absolute times):
 | BatchNorm + SiLU `[8, 64, 80, 80]` | 8.94 / 13.47 → 4.60 / 5.69 | 1.83 / 3.24 → 0.99 / 1.51 |
 | BatchNorm + SiLU `[8, 64, 40, 40]` | 2.33 / 2.90 → 1.08 / 1.31 | 0.45 / 0.57 → 0.22 / 0.28 |
 | BatchNorm + SiLU `[8, 256, 10, 10]` | 0.61 / 0.83 → 0.38 / 0.47 | 0.15 / 0.19 → 0.11 / 0.13 |
-| MuSGD step, 2.6M parameters | 166 → 83 | 49.7 → 17.5 |
+| MuSGD step, 2.2M parameters | 166 → 83 | 49.7 → 17.5 |
+
+Earlier versions of this page gave 10.15 ms for a MuSGD step. That was the `nn` bench (another parameter set, 2.64M, and
+every thread, not pinned) without this load, so it does not compare directly with these runs on a busy machine.

@@ -66,7 +66,8 @@ pub const POLAR3_CS9_COEFFS: [Cs9StepCoeffs; 3] = [
 ];
 /// Added to the Frobenius norm before [`orthogonalize`] divides by it.
 pub const NS_EPS: f32 = 1e-7;
-/// A bucket of [`orthogonalize_many`] keeps its row counts within this factor (bounds the zero padding).
+/// Row counts within a bucket of the tensor-op path (matrices off the CPU) stay within this factor, which bounds the
+/// zero padding. CPU matrices are neither bucketed nor padded.
 const BUCKET_SPAN: usize = 16;
 
 /// Orthogonalisation polynomial schedule used by [`super::MuSgd`]'s Muon step.
@@ -251,14 +252,15 @@ fn direction(o: &Tensor, t: bool, u: &Tensor, geo: MuonGeoMode) -> Result<Tensor
     Ok(if s != 1.0 { o.mul_scalar(s)? } else { o })
 }
 
-/// [`orthogonalize_many_geo`] on the CPU: every matrix at its own size. Batching only saves dispatches, which cost
-/// nothing here, while zero padding to a common row count multiplies the cubic work.
+/// [`orthogonalize_many_geo`] for the matrices that pass [`cpu_fast`], each at its own size: `(index into us,
+/// direction)` in any order. Batching only saves dispatches, which cost nothing here, while zero padding to a common
+/// row count multiplies the cubic work.
 fn ortho_cpu_many(
     us: &[Tensor],
     mats: &[(usize, Tensor, bool)],
     ortho: MuonOrtho,
     geo: MuonGeoMode,
-) -> Result<Vec<Tensor>> {
+) -> Result<Vec<(usize, Tensor)>> {
     use rayon::prelude::*;
     let one = |&(i, ref m, t): &(usize, Tensor, bool)| -> Result<(usize, Tensor)> {
         let _g = folo_core::no_grad();
@@ -273,16 +275,12 @@ fn ortho_cpu_many(
     let cost = |m: &Tensor| m.dims()[0].saturating_mul(m.numel());
     let mut order: Vec<_> = mats.iter().collect();
     order.sort_by_key(|(_, m, _)| std::cmp::Reverse(cost(m)));
-    let mut out = if order.len() > 1 && order.iter().map(|(_, m, _)| cost(m)).sum::<usize>() >= PAR_THRESHOLD
-    {
-        folo_core::cpu::in_pool(|| {
-            order.into_par_iter().with_max_len(1).map(one).collect::<Result<Vec<_>>>()
-        })?
+    let total = order.iter().fold(0usize, |a, (_, m, _)| a.saturating_add(cost(m)));
+    if order.len() > 1 && total >= PAR_THRESHOLD {
+        folo_core::cpu::in_pool(|| order.into_par_iter().with_max_len(1).map(one).collect())
     } else {
-        order.into_iter().map(one).collect::<Result<Vec<_>>>()?
-    };
-    out.sort_by_key(|&(i, _)| i);
-    Ok(out.into_iter().map(|(_, o)| o).collect())
+        order.into_iter().map(one).collect()
+    }
 }
 
 fn ortho_tensor_batch(mut x: Tensor, rmax: usize, ortho: MuonOrtho) -> Result<Tensor> {
@@ -349,8 +347,11 @@ pub(super) fn orthogonalize_many_geo(
         let m = if t { m.transpose(0, 1)?.contiguous()? } else { m.contiguous()? };
         mats.push((i, m, t));
     }
-    if mats.iter().all(|(_, m, _)| cpu_fast(&[m])) {
-        return ortho_cpu_many(us, &mats, ortho, geo);
+    // A companion on a GPU must not move CPU matrices to the padded path.
+    let (cpu, mats): (Vec<_>, Vec<_>) = mats.into_iter().partition(|(_, m, _)| cpu_fast(&[m]));
+    let mut out: Vec<Option<Tensor>> = vec![None; us.len()];
+    for (i, o) in ortho_cpu_many(us, &cpu, ortho, geo)? {
+        out[i] = Some(o);
     }
     let mut by_cols: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut order: Vec<usize> = (0..mats.len()).collect();
@@ -362,7 +363,6 @@ pub(super) fn orthogonalize_many_geo(
             _ => by_cols.push((c, vec![k])),
         }
     }
-    let mut out: Vec<Option<Tensor>> = vec![None; us.len()];
     for (_, ks) in by_cols {
         let rmax = mats[ks[0]].1.dims()[0];
         let padded = ks
@@ -384,5 +384,5 @@ pub(super) fn orthogonalize_many_geo(
             out[*i] = Some(direction(&o, *t, &us[*i], geo)?);
         }
     }
-    Ok(out.into_iter().map(|o| o.expect("every matrix is in a bucket")).collect())
+    Ok(out.into_iter().map(|o| o.expect("every matrix has a direction")).collect())
 }

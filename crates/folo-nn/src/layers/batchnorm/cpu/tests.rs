@@ -5,7 +5,7 @@ use folo_core::rng::Rng;
 use rayon::prelude::*;
 
 use super::kernels::*;
-use super::train_cpu;
+use super::{Plan, Planes, train_cpu};
 use crate::layers::batchnorm::BN_EPS;
 
 fn vals(n: usize, mean: f32, std: f32, seed: u64) -> Vec<f32> {
@@ -16,34 +16,128 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|v| v.to_bits()).collect()
 }
 
-/// The vector SiLU and its gradient on every `stride`-th `f32` bit pattern.
-fn silu_bits_match(stride: usize) {
-    let id = ChParams { m: 0.0, i: 1.0, s: 1.0, b: 0.0, k: 1.0 };
-    const BLOCK: u64 = 4096;
-    (0..(1u64 << 32) / stride as u64 / BLOCK).into_par_iter().for_each(|b| {
-        let x: Vec<f32> =
-            (b * BLOCK..(b + 1) * BLOCK).map(|i| f32::from_bits((i * stride as u64) as u32)).collect();
+/// The AVX2 kernels, called directly, so that no dispatch can put the portable loops in their place. The tests pass
+/// without checking anything on a CPU without AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+mod vector {
+    use super::super::avx2;
+    use super::*;
+
+    fn detected() -> bool {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+
+    /// Coefficients for `z = x`, bit for bit: `b = -0.0` keeps the sign of a zero, which `b = 0.0` would lose.
+    const ID: ChParams = ChParams { m: 0.0, i: 1.0, s: 1.0, b: -0.0, k: 1.0 };
+
+    /// SiLU and its gradient at `z = x` against the scalar formulas.
+    fn check_silu(x: &[f32]) {
         let (mut y, mut d, g) = (vec![0.0; x.len()], vec![0.0; x.len()], vec![1.0; x.len()]);
-        normalize::<ACT_SILU>(&mut y, &x, id);
-        backward_sums::<ACT_SILU>(&mut d, &g, &x, id);
+        // SAFETY: every caller has checked `detected`.
+        unsafe {
+            avx2::normalize::<ACT_SILU>(&mut y, x, ID);
+            avx2::activation_grad::<ACT_SILU>(&mut d, &g, x, ID);
+        }
         for ((&x, &y), &d) in x.iter().zip(&y).zip(&d) {
-            // The affine step turns -0.0 into 0.0 and leaves everything else alone.
-            let (wy, wd) = (folo_core::cpu::silu(x + 0.0), folo_core::cpu::silu_backward(x + 0.0, 1.0));
+            let (wy, wd) = (folo_core::cpu::silu(x), folo_core::cpu::silu_backward(x, 1.0));
             let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
             assert!(same(y, wy) && same(d, wd), "x {x:e}: y {y:e} vs {wy:e}, slope {d:e} vs {wd:e}");
         }
-    });
+    }
+
+    /// [`check_silu`] on every `stride`-th `f32` bit pattern.
+    fn silu_bits_match(stride: usize) {
+        if !detected() {
+            return;
+        }
+        const BLOCK: u64 = 4096;
+        (0..(1u64 << 32) / stride as u64 / BLOCK).into_par_iter().for_each(|b| {
+            let bits = (b * BLOCK..(b + 1) * BLOCK).map(|i| (i * stride as u64) as u32);
+            check_silu(&bits.map(f32::from_bits).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn silu_is_bitwise_the_scalar_one() {
+        silu_bits_match(1009);
+    }
+
+    #[test]
+    #[ignore = "every f32: a few seconds on many cores, minutes on one; run after changing the vector SiLU"]
+    fn silu_is_bitwise_the_scalar_one_for_every_f32() {
+        silu_bits_match(1);
+    }
+
+    /// Signed zeros, subnormals, the ends of the exponential's range and non-finite values, in whole steps of 32
+    /// values and in padded tails.
+    #[test]
+    fn activations_keep_the_scalar_bits_at_special_values() {
+        if !detected() {
+            return;
+        }
+        let tiny = f32::from_bits(1);
+        let half =
+            [0.0, tiny, f32::MIN_POSITIVE, 1.0, 87.3, 88.8, 103.9, 104.0, 104.1, f32::MAX, f32::INFINITY];
+        let special: Vec<f32> = half.iter().flat_map(|&v| [-v, v]).chain([f32::NAN]).collect();
+        let g: Vec<f32> = (0..64).map(|i| if i % 3 == 0 { -0.0 } else { i as f32 - 20.0 }).collect();
+        for len in [1, 7, special.len(), 32, 45, 64] {
+            let x: Vec<f32> = special.iter().copied().cycle().take(len).collect();
+            check_silu(&x);
+            let (mut y, mut d) = (vec![1.0; len], vec![1.0; len]);
+            let relu = |z: f32, v: f32| if z > 0.0 { v } else { 0.0 };
+            // SAFETY: AVX2 and FMA were detected above.
+            unsafe {
+                avx2::normalize::<ACT_RELU>(&mut y, &x, ID);
+                avx2::activation_grad::<ACT_RELU>(&mut d, &g[..len], &x, ID);
+            }
+            assert_eq!(
+                bits(&y),
+                bits(&x.iter().map(|&x| relu(x, x)).collect::<Vec<_>>()),
+                "relu, {len} values"
+            );
+            let want: Vec<f32> = x.iter().zip(&g).map(|(&x, &g)| relu(x, g)).collect();
+            assert_eq!(bits(&d), bits(&want), "relu gradient, {len} values");
+            // SAFETY: as above.
+            unsafe { avx2::normalize::<ACT_NONE>(&mut y, &x, ID) };
+            assert!(
+                y.iter().zip(&x).all(|(a, b)| a.to_bits() == b.to_bits() || b.is_nan()),
+                "z = x must hold"
+            );
+        }
+        assert_eq!((special[0].to_bits(), folo_core::cpu::silu(-0.0).to_bits()), (1 << 31, 1 << 31));
+    }
 }
 
+/// Dimensions whose product wraps must be refused: a wrapped length matches a short buffer, and the planes would then
+/// lie outside it. `1 << (BITS / 2)` squared is 0 in `usize`, as `65536²` is on wasm32.
 #[test]
-fn vector_silu_is_bitwise_the_scalar_one() {
-    silu_bits_match(1009);
-}
+fn plans_refuse_dimensions_that_overflow() {
+    let big = 1usize << (usize::BITS / 2);
+    for dims in [
+        [big, big, 1, 1],
+        [big, 1, big, 1],
+        [1, big, 1, big],
+        [1, 1, big, big],
+        [2, big, big / 2, 1],
+        // The product is a small number after wrapping, not 0.
+        [usize::MAX, usize::MAX, 1, 2],
+        // No element, but the plane index would wrap.
+        [big, big, 0, 1],
+    ] {
+        assert!(Plan::new(dims).is_none(), "{dims:?}");
+    }
+    let plan = Plan::new([2, 3, 4, 5]).unwrap();
+    assert_eq!((plan.len, plan.range(1, 2)), (120, 100..120));
+    assert_eq!(Plan::new([2, 3, 0, 5]).unwrap().len, 0);
+    assert_eq!(Plan::new([1, 1, 1, usize::MAX]).unwrap().len, usize::MAX);
+    assert!(std::panic::catch_unwind(|| Planes::new(&mut [0.0; 119], plan).plan.len).is_err());
 
-#[test]
-#[ignore = "every f32: a few seconds on many cores, minutes on one; run after changing the vector SiLU"]
-fn vector_silu_is_bitwise_the_scalar_one_for_every_f32() {
-    silu_bits_match(1);
+    // Through the kernel: one stored value, viewed as more elements than `usize` counts.
+    let one = Tensor::zeros([1, 1, 1, 1]);
+    let huge = one.expand([big, big, 1, 1]).unwrap();
+    let (gamma, beta) = (Tensor::ones([1]), Tensor::zeros([1]));
+    let err = train_cpu::<ACT_SILU>(&huge, &gamma, &beta, BN_EPS).unwrap_err().to_string();
+    assert!(err.contains("too many elements"), "{err}");
 }
 
 /// Mean and variance by the textbook two passes, with compensated `f64` sums.
