@@ -111,6 +111,47 @@ pub(crate) fn with_poison_uninit<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `read` on a one-worker first-in-first-out pool with `write` queued behind it. If `read` calls Rayon while it
+/// holds a storage lock that `write` needs, the worker picks up `write` and never returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_queued_writer<R: Send + 'static>(
+    read: impl FnOnce() -> R + Send + 'static,
+    write: impl FnOnce() + Send + 'static,
+) -> R {
+    #[allow(deprecated)]
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    pool.spawn(move || tx.send(rayon::join(read, || crate::with_no_grad(write)).0).unwrap());
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("deadlock between a reader and a queued writer")
+}
+
+/// Overwrite `x` with each of `versions` in turn, over and over, while `read` runs.
+pub(crate) fn while_writing<R>(x: &Tensor, versions: [&Tensor; 2], read: impl FnOnce() -> R) -> R {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Stops the writer even if `read` panics. The scope would wait for it forever otherwise.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&done);
+        s.spawn(|| {
+            for version in versions.into_iter().cycle() {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                x.update_f32(|x| version.with_f32_slice(|v| x.copy_from_slice(v)).unwrap()).unwrap();
+                std::thread::yield_now();
+            }
+        });
+        read()
+    })
+}
+
 pub(crate) fn hash_data(len: usize, seed: u32) -> Vec<f32> {
     (0..len)
         .map(|i| (((i as u32).wrapping_mul(2654435761).wrapping_add(seed) >> 8) % 1000) as f32 / 500.0 - 1.0)

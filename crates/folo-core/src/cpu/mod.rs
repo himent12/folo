@@ -7,7 +7,6 @@ use rayon::prelude::*;
 use crate::backend::{Backend, BinaryOp, Conv2dParams, Pool2dParams, ReduceOp, UnaryOp, View};
 use crate::{CpuStorage, DType, Device, Element, Error, Layout, Result, Shape, Storage, with_cpu_storage};
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod attention;
 pub(crate) mod cast;
 mod conv;
@@ -35,6 +34,7 @@ mod softmax;
 mod swiglu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use swiglu::try_swiglu_ffn;
+pub(crate) mod swiglu_split;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
@@ -44,7 +44,6 @@ mod winograd_tests;
 pub use conv::try_project_up2x;
 pub use conv::{try_stem_spd12_silu, uses_winograd4_3x3};
 pub use elementwise::{SILU_MAX_REL_ERR, fast_exp, silu, silu_backward};
-#[cfg(not(target_arch = "wasm32"))]
 use pool_alloc::is_poison_uninit;
 pub(crate) use pool_alloc::{alloc_filled, alloc_uninit, alloc_zeroed, recycle};
 pub use pool_alloc::{buffer_cache_bytes, clear_buffer_cache, poison_uninit, set_buffer_cache_limit};

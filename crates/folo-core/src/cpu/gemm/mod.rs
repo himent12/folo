@@ -23,8 +23,8 @@ mod tests;
 
 use crate::backend::UnaryOp;
 
-pub(crate) use arows::gemm_arows;
-pub(crate) use blocked::{gemm_continue, gemm_ex, gemm_ex_packed_a, with_scratch};
+pub(crate) use arows::{Sum, gemm_arows, gemm_arows_as};
+pub(crate) use blocked::{gemm_continue, gemm_ex, gemm_ex_packed_a, with_aligned_scratch, with_scratch};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use kernel::apply_bias_act_avx2;
 pub(crate) use kernel::gemm_packed_a_strided_b_serial;

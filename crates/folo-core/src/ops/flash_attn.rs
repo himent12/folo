@@ -6,7 +6,8 @@ use smallvec::SmallVec;
 use super::rope::{QkvCfg, SavedRope, qkv_qk_norm_rope2d_bwd_raw, qkv_qk_norm_rope2d_raw, validate_qkv_cfg};
 use super::{cast_dtype, opt_unsupported, to_f32_detached, with_views_of};
 use crate::backend::FlashAttnParams;
-use crate::{CpuStorage, DType, Device, Error, Result, Shape, Storage, Tensor};
+use crate::cpu::attention;
+use crate::{DType, Device, Error, Result, Shape, Tensor};
 
 impl Tensor {
     /// Fused online-softmax FlashAttention over `[B, H, N_q, hd]` `q` and `[B, H, N_kv, hd]` `k`, `v`.
@@ -128,16 +129,6 @@ impl Tensor {
     }
 }
 
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
-}
-
-fn axpy_f32(dst: &mut [f32], src: &[f32], s: f32) {
-    for (d, &x) in dst.iter_mut().zip(src) {
-        *d += s * x;
-    }
-}
-
 fn cast_dev_opt(t: Option<Tensor>, dev: Device, dt: DType) -> Result<Option<Tensor>> {
     t.map(|x| cast_dtype(if x.device() == dev { x } else { x.to_device(dev)? }, dt)).transpose()
 }
@@ -173,103 +164,6 @@ fn validate_flash_attn([q, k, v]: [&Tensor; 3], p: FlashAttnParams, op: &'static
     Ok(())
 }
 
-fn flash_attn_cpu_f32([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor, Option<Tensor>)> {
-    let ((b, h, nq, hd), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
-    let causal = p.causal && p.past_len < nkv;
-    let (qv, kv, vv) = (q.to_vec::<f32>()?, k.to_vec::<f32>()?, v.to_vec::<f32>()?);
-    let (mut out, mut sc) = (vec![0.0f32; b * h * nq * hd], vec![0.0f32; nkv]);
-    let mut lse = if p.save_lse { vec![f32::NEG_INFINITY; b * h * nq] } else { Vec::new() };
-    for bi in 0..b {
-        for hi in 0..h {
-            let (bh, kb) = (bi * h + hi, (bi * h + hi) * nkv * hd);
-            for qi in 0..nq {
-                let max_k = if causal { nkv.min(p.past_len + qi + 1) } else { nkv };
-                if max_k == 0 {
-                    continue;
-                }
-                let qr = &qv[(bh * nq + qi) * hd..(bh * nq + qi + 1) * hd];
-                let mut m = f32::NEG_INFINITY;
-                for (kj, s) in sc[..max_k].iter_mut().enumerate() {
-                    *s = dot_f32(qr, &kv[kb + kj * hd..kb + (kj + 1) * hd]) * p.scale;
-                    if s.is_nan() {
-                        m = f32::NAN;
-                    } else if !m.is_nan() && *s > m {
-                        m = *s;
-                    }
-                }
-                let mut l = 0.0f32;
-                for s in &mut sc[..max_k] {
-                    *s = (*s - m).exp();
-                    l += *s;
-                }
-                if p.save_lse {
-                    lse[bh * nq + qi] = if l == 0.0 { f32::NEG_INFINITY } else { m + l.ln() };
-                }
-                let inv_l = if l == 0.0 { 0.0 } else { 1.0 / l };
-                let oo = if p.out_bnhd { ((bi * nq + qi) * h + hi) * hd } else { (bh * nq + qi) * hd };
-                for (kj, &w) in sc[..max_k].iter().enumerate() {
-                    axpy_f32(&mut out[oo..oo + hd], &vv[kb + kj * hd..kb + (kj + 1) * hd], w * inv_l);
-                }
-            }
-        }
-    }
-    let o_sh = if p.out_bnhd { Shape::new(&[b, nq, h, hd]) } else { Shape::new(&[b, h, nq, hd]) };
-    let l_t = p
-        .save_lse
-        .then(|| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(lse)), Shape::new(&[b, h, nq])))
-        .transpose()?;
-    Ok((Tensor::from_storage(Storage::Cpu(CpuStorage::F32(out)), o_sh)?, l_t))
-}
-
-fn flash_attn_bwd_cpu_f32(
-    [q, k, v, o, grad, lse]: [&Tensor; 6],
-    p: FlashAttnParams,
-    need: [bool; 3],
-) -> Result<[Option<Tensor>; 3]> {
-    let ((b, h, nq, hd), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
-    let causal = p.causal && p.past_len < nkv;
-    let (qv, kv, vv) = (q.to_vec::<f32>()?, k.to_vec::<f32>()?, v.to_vec::<f32>()?);
-    let (ov, gv, lv) = (o.to_vec::<f32>()?, grad.to_vec::<f32>()?, lse.to_vec::<f32>()?);
-    let mut dq = if need[0] { vec![0.0f32; b * h * nq * hd] } else { Vec::new() };
-    let mut dk = if need[1] { vec![0.0f32; b * h * nkv * hd] } else { Vec::new() };
-    let mut dv = if need[2] { vec![0.0f32; b * h * nkv * hd] } else { Vec::new() };
-    for bi in 0..b {
-        for hi in 0..h {
-            let (bh, kb) = (bi * h + hi, (bi * h + hi) * nkv * hd);
-            for qi in 0..nq {
-                let (l_i, max_k) =
-                    (lv[bh * nq + qi], if causal { nkv.min(p.past_len + qi + 1) } else { nkv });
-                if max_k == 0 || l_i <= -1e37 {
-                    continue;
-                }
-                let qo = (bh * nq + qi) * hd;
-                let oo = if p.out_bnhd { ((bi * nq + qi) * h + hi) * hd } else { qo };
-                let (qr, gr) = (&qv[qo..qo + hd], &gv[oo..oo + hd]);
-                let d_i = dot_f32(&ov[oo..oo + hd], gr);
-                for kj in 0..max_k {
-                    let ko = kb + kj * hd;
-                    let (kr, vr) = (&kv[ko..ko + hd], &vv[ko..ko + hd]);
-                    let prob = (dot_f32(qr, kr) * p.scale - l_i).exp();
-                    let ds = prob * (dot_f32(gr, vr) - d_i) * p.scale;
-                    if need[0] {
-                        axpy_f32(&mut dq[qo..qo + hd], kr, ds);
-                    }
-                    if need[1] {
-                        axpy_f32(&mut dk[ko..ko + hd], qr, ds);
-                    }
-                    if need[2] {
-                        axpy_f32(&mut dv[ko..ko + hd], gr, prob);
-                    }
-                }
-            }
-        }
-    }
-    let wrap = |on: bool, data: Vec<f32>, sh: &Shape| {
-        on.then(|| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(data)), sh.clone())).transpose()
-    };
-    Ok([wrap(need[0], dq, q.shape())?, wrap(need[1], dk, k.shape())?, wrap(need[2], dv, v.shape())?])
-}
-
 fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor, Option<Tensor>)> {
     const OP: &str = "flash_attn";
     let ((b, h, nq, hd), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
@@ -283,11 +177,7 @@ fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor
         return Ok((Tensor::zeros_with(o_shape, dt, dev)?, l));
     }
     if dev.is_cpu() && dt == DType::F32 {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(out) = crate::cpu::attention::forward([q, k, v], p)? {
-            return Ok((out, None));
-        }
-        return flash_attn_cpu_f32([q, k, v], p);
+        return attention::forward([q, k, v], p);
     }
     if dt == DType::F16 && !crate::backend::computes_f16(dev) {
         return crate::with_no_grad(|| {
@@ -307,7 +197,7 @@ fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor
     }
     crate::with_no_grad(|| {
         let tc = |t: &Tensor| to_f32_detached(t)?.to_device(Device::Cpu);
-        let (o, l) = flash_attn_cpu_f32([&tc(q)?, &tc(k)?, &tc(v)?], p)?;
+        let (o, l) = attention::forward([&tc(q)?, &tc(k)?, &tc(v)?], p)?;
         Ok((cast_dev_opt(Some(o), dev, dt)?.unwrap(), cast_dev_opt(l, dev, DType::F32)?))
     })
 }
@@ -331,7 +221,7 @@ fn flash_attn_bwd_raw(
     }
     let (dev, dt) = (q.device(), q.dtype());
     if dev.is_cpu() && dt == DType::F32 {
-        return flash_attn_bwd_cpu_f32([q, k, v, o, &to_f32_detached(grad)?, lse], p, need);
+        return attention::backward([q, k, v, o, &to_f32_detached(grad)?, lse], p, need);
     }
     if dt == DType::F16 && !crate::backend::computes_f16(dev) {
         return crate::with_no_grad(|| {
@@ -361,7 +251,7 @@ fn flash_attn_bwd_raw(
     crate::with_no_grad(|| {
         let to_cpu = |t: &Tensor| to_f32_detached(t)?.to_device(Device::Cpu);
         let f = [to_cpu(q)?, to_cpu(k)?, to_cpu(v)?, to_cpu(o)?, to_cpu(grad)?, lse.to_device(Device::Cpu)?];
-        cast_dev3(flash_attn_bwd_cpu_f32([&f[0], &f[1], &f[2], &f[3], &f[4], &f[5]], p, need)?, dev, dt)
+        cast_dev3(attention::backward([&f[0], &f[1], &f[2], &f[3], &f[4], &f[5]], p, need)?, dev, dt)
     })
 }
 

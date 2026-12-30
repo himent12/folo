@@ -5,6 +5,7 @@ use smallvec::SmallVec;
 use super::{
     cast_dtype, check_bwd_grad_f16, check_shape_eq, opt_unsupported_f16, to_f32_detached, with_views_of,
 };
+use crate::cpu::swiglu_split as cpu;
 use crate::{DType, Error, Result, Tensor};
 
 impl Tensor {
@@ -79,18 +80,28 @@ impl Tensor {
             ));
         }
         let h = d2 / 2;
-        let b = self.backend()?;
-        let fused = opt_unsupported_f16(self.dtype() == DType::F16, self.with_view(|v| b.swiglu_split(v)))?;
-        let Some(ys) = fused else {
-            return swiglu_split_composite(self, last, h);
+        // The CPU kernels take tensors, since they must not run in parallel under the lock of `with_view`.
+        let native = self.device().is_cpu() && self.dtype() == DType::F32;
+        let out = if native {
+            cpu::forward(self)?
+        } else {
+            let b = self.backend()?;
+            let fused =
+                opt_unsupported_f16(self.dtype() == DType::F16, self.with_view(|v| b.swiglu_split(v)))?;
+            let Some(ys) = fused else {
+                return swiglu_split_composite(self, last, h);
+            };
+            Tensor::wrap(ys, self.shape().with_dim(last, h), op)?
         };
-        let out = Tensor::wrap(ys, self.shape().with_dim(last, h), op)?;
         if !Tensor::needs_track(&[self]) {
             return Ok(out);
         }
         let x = self.detach();
         Ok(out.track_saved_cells(op, &[self], SmallVec::new(), move |g| {
             let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
+            if native {
+                return Ok(smallvec::smallvec![Some(cpu::backward(&x, g)?)]);
+            }
             let res = if f32_on_f16 {
                 None
             } else {

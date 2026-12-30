@@ -863,8 +863,9 @@ Set `FOLO_BENCH_CPU_CHECK=8` for the fingerprints in the table. The count select
 complete simulator windows to hash before timing. For the guided check use `FOLO_BENCH_CPU_CHECK=2`,
 `FOLO_BENCH_STEPS=2` and `FOLO_BENCH_CFG=2`. For Pong, Arena or Breakout, change the game and replace
 `FOLO_BENCH_DIT` with `FOLO_BENCH_UNET`. The games use real simulator frames at reset, the same
-actions on both revisions and no ground truth after reset. Different training runs or arithmetic
-targets may give different fingerprints. The [standalone attention benchmark](CORE.md#eight-query-self-attention)
+actions on both revisions and no ground truth after reset. The table predates the
+current attention and GELU kernels, which round differently and give other fingerprints, and so
+may different training runs or arithmetic targets. The [standalone attention benchmark](CORE.md#eight-query-self-attention)
 needs no checkpoint.
 
 ### CPU flow blocks

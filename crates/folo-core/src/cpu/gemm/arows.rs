@@ -54,6 +54,18 @@ macro_rules! row_kernel {
 row_kernel!(arows_kernel, arows_kernel_avx2_entry, arows_kernel_avx2, arows_kernel_generic, false);
 row_kernel!(continuation_kernel, continuation_entry, continuation_avx2, continuation_generic, true);
 
+/// What [`gemm_arows_as`] leaves in `C`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sum {
+    /// `A * B`, where each `KC` products are summed on their own first.
+    Set,
+    /// `C + A * B`, where each `KC` products are summed on their own first.
+    Add,
+    /// `A * B`, where every element adds its products one by one in order of `k`, as a scalar loop would. `n` must
+    /// be a multiple of [`NR`].
+    InOrder,
+}
+
 /// `C (+)= A * B` on the calling thread, for an `m x k` A given by row pointers (`a[i] + a_off`) and a `k x n`
 /// B already in packed-panel form (`b[q * b_stride + kk * NR..]`), with `C` row-major (stride `ldc`).
 #[allow(clippy::too_many_arguments)]
@@ -69,8 +81,28 @@ pub(crate) fn gemm_arows(
     ldc: usize,
     accumulate: bool,
 ) {
+    let sum = if accumulate { Sum::Add } else { Sum::Set };
+    gemm_arows_as(m, n, k, a, a_off, b, b_stride, c, ldc, sum, true);
+}
+
+/// [`gemm_arows`] with a choice of [`Sum`], on the portable micro-kernels unless `simd`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_arows_as(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[*const f32],
+    a_off: usize,
+    b: &[f32],
+    b_stride: usize,
+    c: &mut [f32],
+    ldc: usize,
+    sum: Sum,
+    simd: bool,
+) {
     let panels = n.div_ceil(NR);
     assert!(a.len() >= m && ldc >= n, "gemm_arows: bad geometry");
+    assert!(sum != Sum::InOrder || n.is_multiple_of(NR), "gemm_arows: partial panel");
     let c_req = if m == 0 { Some(0) } else { (m - 1).checked_mul(ldc).and_then(|v| v.checked_add(n)) };
     assert!(c_req.is_some_and(|r| r <= c.len()), "gemm_arows: C buffer too small");
     let b_req = if n == 0 || k == 0 {
@@ -83,37 +115,44 @@ pub(crate) fn gemm_arows(
         return;
     }
     if k == 0 {
-        if !accumulate {
+        if sum != Sum::Add {
             (0..m).for_each(|i| c[i * ldc..i * ldc + n].fill(0.0));
         }
         return;
     }
-    let kern = arows_kernel();
+    let (start, resume) = if simd {
+        (arows_kernel(), continuation_kernel())
+    } else {
+        (arows_kernel_generic as ARowsKernel, continuation_generic as ARowsKernel)
+    };
     let mut kb = 0;
     while kb < k {
         let kc = KC.min(k - kb);
-        let acc = accumulate || kb != 0;
+        // Later blocks either start from the sum so far or are added to it.
+        let seed = sum == Sum::InOrder && kb != 0;
+        let (kern, acc) = (if seed { resume } else { start }, !seed && (sum == Sum::Add || kb != 0));
         let mut q = 0;
         #[cfg(target_arch = "x86_64")]
-        if super::pair::enabled(m, n, kc) {
+        if simd && super::pair::enabled(m, n, kc) {
             let full_panels = n / NR;
             while q + 2 <= full_panels {
                 let first = &b[q * b_stride + kb * NR..][..kc * NR];
                 let second = &b[(q + 1) * b_stride + kb * NR..][..kc * NR];
                 let (first_ptr, second_ptr) = (first.as_ptr(), second.as_ptr());
                 // SAFETY: caller guarantees `k` floats from `a[r] + a_off`, `first` and `second`
-                // cover `kc * NR` floats each, and `c` covers `m x (2 * NR)` from column `q * NR`.
+                // cover `kc * NR` floats each, and `c` covers `m x (2 * NR)` from column `q * NR`,
+                // written by the previous block if `seed`.
                 unsafe {
-                    super::pair::run::<1, false>(
-                        kc,
-                        |i, mr| std::array::from_fn(|r| a[i + if r < mr { r } else { 0 }].add(a_off + kb)),
-                        0..m,
-                        |p| (first_ptr.add(p * NR), second_ptr.add(p * NR)),
-                        c.as_mut_ptr().add(q * NR),
-                        ldc,
-                        acc,
-                        None,
-                    );
+                    let a = |i: usize, mr: usize| {
+                        std::array::from_fn(|r| a[i + if r < mr { r } else { 0 }].add(a_off + kb))
+                    };
+                    let b = |p: usize| (first_ptr.add(p * NR), second_ptr.add(p * NR));
+                    let c = c.as_mut_ptr().add(q * NR);
+                    if seed {
+                        super::pair::run::<1, true>(kc, a, 0..m, b, c, ldc, acc, None);
+                    } else {
+                        super::pair::run::<1, false>(kc, a, 0..m, b, c, ldc, acc, None);
+                    }
                 }
                 q += 2;
             }
@@ -127,7 +166,8 @@ pub(crate) fn gemm_arows(
                 // SAFETY: caller guarantees `k` floats from `a[r] + a_off`; `kb + kc <= k`.
                 let rows: [*const f32; MR] =
                     std::array::from_fn(|r| unsafe { a[i + if r < mr { r } else { 0 }].add(a_off + kb) });
-                // SAFETY: `bp` holds `kc * NR`, each row `kc` floats, and C block is inside `c`.
+                // SAFETY: `bp` holds `kc * NR`, each row `kc` floats, and C block is inside `c`. If `seed`, the
+                // block has `NR` columns that the previous one wrote.
                 unsafe {
                     kern(
                         kc,
@@ -173,6 +213,28 @@ mod tests {
                         original[i]
                     };
                     assert_eq!(v, expected, "kc {kc}, offset {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_order_sums_equal_a_scalar_loop_across_depth_blocks() {
+        let mut rng = crate::rng::Rng::seed(29);
+        for (m, n, k) in [(7, 2 * NR, 3), (13, 3 * NR, KC), (8, NR, KC + 2), (9, 3 * NR, 2 * KC + 37)] {
+            let mut random = |len: usize| (0..len).map(|_| rng.uniform(-3.0, 3.0)).collect::<Vec<f32>>();
+            let (a, b) = (random(m * k), random(k * n));
+            let rows: Vec<_> = a.chunks_exact(k).map(|row| row.as_ptr()).collect();
+            for simd in [false, crate::cpu::has_avx2_fma()] {
+                let mut c = vec![f32::NAN; m * n];
+                gemm_arows_as(m, n, k, &rows, 0, &b, k * NR, &mut c, n, Sum::InOrder, simd);
+                for (i, &got) in c.iter().enumerate() {
+                    let (row, panel, lane) = (i / n, i % n / NR, i % NR);
+                    let want = (0..k).fold(0f32, |acc, p| {
+                        let (a, b) = (a[row * k + p], b[(panel * k + p) * NR + lane]);
+                        if simd { a.mul_add(b, acc) } else { acc + a * b }
+                    });
+                    assert_eq!(got.to_bits(), want.to_bits(), "{m}x{n}x{k} simd={simd} at {i}");
                 }
             }
         }

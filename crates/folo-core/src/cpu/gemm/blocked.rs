@@ -366,7 +366,7 @@ pub(super) fn k_split_parts(m: usize, n: usize, k: usize) -> usize {
 const K_SPLIT_THREADS: usize = 32;
 
 /// Like [`with_scratch`], yielding a 64-byte-aligned `len`-float slice and skipping TLS lookup when `len == 0`.
-pub(super) fn with_aligned_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+pub(crate) fn with_aligned_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
     if len == 0 {
         return f(&mut []);
     }
