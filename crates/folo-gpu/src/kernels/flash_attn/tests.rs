@@ -28,17 +28,23 @@ fn test_cfg(
 #[test]
 fn portable_no_subgroup_scalar_matches_subgroup_path() {
     let Some(ctx) = crate::tests::ctx() else { return };
-    // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), and BR=32 (n=136 > 128, hd=64),
-    // both unmasked and with a broadcast per-window key-padding mask.
-    for &(n, hd, causal, out_bnhd, masked) in &[
-        (36usize, 48usize, false, true, false),
-        (25, 96, true, false, false),
-        (136, 64, true, true, false),
-        (36, 48, false, true, true),
-        (25, 96, true, false, true),
-        (136, 64, false, true, true),
+    // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), BR=32 (n=136 > 128, hd=64), the widest tile
+    // (hd=128) and jobs large enough for two rows per thread in dK/dV (n=520), both unmasked and with a broadcast
+    // per-window key-padding mask.
+    for &(b, heads, n, hd, causal, out_bnhd, masked) in &[
+        (1usize, 2usize, 36usize, 48usize, false, true, false),
+        (1, 2, 25, 96, true, false, false),
+        (1, 2, 136, 64, true, true, false),
+        (1, 2, 136, 48, false, true, false), // Tiles that are not a multiple of, or are smaller than, the workgroup.
+        (1, 2, 136, 16, true, false, false),
+        (8, 8, 520, 32, true, true, false),
+        (4, 2, 36, 48, false, true, true),
+        (4, 2, 25, 96, true, false, true),
+        (4, 2, 136, 64, false, true, true),
+        (2, 2, 170, 128, true, true, true),
+        (8, 8, 520, 32, true, false, true),
     ] {
-        let (b, heads, num_win) = (if masked { 4usize } else { 1 }, 2usize, 2usize);
+        let num_win = 2usize;
         let (q_elems, lse_elems) = (b * heads * n * hd, b * heads * n);
         let [qb, kb, vb, gob] = [1u32, 2, 3, 4].map(|mut x| {
             let values: Vec<f32> = (0..q_elems)
@@ -58,6 +64,10 @@ fn portable_no_subgroup_scalar_matches_subgroup_path() {
         let mb = upload_pod(&ctx, &mask_vals);
         let km = masked.then_some(KeyMask { buf: mb.raw(), num_win });
         let cfg = test_cfg(b, heads, n, n, hd, causal, out_bnhd);
+        if crate::kernels::use_subgroups(&ctx) {
+            let rows = scalar_tile_spec(&ctx, cfg, ScalarKernel::Dkv).0.get_u32("RR", 0);
+            assert_eq!(rows, if n == 520 { 2 } else { 1 }, "dK/dV rows per thread (n={n} hd={hd})");
+        }
         let run = |portable| {
             let _g = sg_guard(portable);
             let alloc = |m| ctx.alloc(DType::F32.bytes(m)).unwrap();
@@ -252,11 +262,11 @@ fn flash_attn_wgsl_avoids_const_nonfinite_bitcasts() {
                 .u32("REGS", 4)
                 .u32("BR", if x_f16 { 64 } else { 16 })
                 .u32("BC", if x_f16 { 64 } else { 16 })
-                .u32("BQ", 16)
+                .u32("RR", if causal { 2 } else { 1 })
                 .u32("OUTER", 64)
                 .u32("HD", if x_f16 { 32 } else { 64 })
                 .flags(&["VEC4", "OUT_BNHD", "NEED_DK", "NEED_DV"], true)
-                .flags(&["DOUBLE_BUF", "X_F16"], x_f16)
+                .bool("X_F16", x_f16)
                 .bool("CAUSAL", causal)
                 .f16(x_f16)
                 .subgroups(sg);
@@ -264,6 +274,8 @@ fn flash_attn_wgsl_avoids_const_nonfinite_bitcasts() {
                 spec = spec.bool("HAS_KEY_MASK", true);
             }
             let wgsl = gen_fn(&spec);
+            // NVIDIA's Vulkan compiler folds arithmetic on a NaN that it knows at compile time.
+            assert!(!wgsl.contains("bits = 0x7fc00000u;"), "{}: qnan_f must depend on a uniform", def.name);
             crate::kernels::assert_no_const_nonfinite(
                 &wgsl,
                 &format!("{} (sg={sg}, causal={causal}, f16={x_f16}, km={km})", def.name),

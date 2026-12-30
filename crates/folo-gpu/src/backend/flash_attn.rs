@@ -32,7 +32,7 @@ use crate::profile;
 /// - Dispatches Tensor-Core `coop_f16` (`fwd_coop` + `bwd_coop`) when `ctx.tensor_cores()`,
 ///   `dtype == F16`, and `hd ∈ {16, 32, ..., 128}` (`hd % 16 == 0`), and portable scalar/subgroup
 ///   or streaming `F32`/`F16` kernels otherwise — staying within `<= 8` storage buffers on every path
-///   by packing `(LSE, D)` into one `vec2<f32>` buffer (`flash_attn_bwd_d_ld`) in backward.
+///   by packing `(LSE, D)` into one `vec2<f32>` buffer (`flash_attn_bwd_d_ld[_copy]`) in backward.
 /// - When `q/k/v` are `F16` and backward receives an `F32` upstream gradient `g`, runs backward in
 ///   `F32` (promoting saved `q, k, v, o` without narrowing `g`) before casting gradients back to
 ///   `F16`, preventing premature `F16` upstream overflow on scaled gradients whose reduced `dV`/`dK`
@@ -307,7 +307,7 @@ pub fn try_flash_attn_key_mask(
 /// Follows the exact binary key-mask and all-masked query-row contract of [`try_flash_attn_key_mask`]
 /// (`>= 0.0` valid, `< 0.0` or `NaN` masked; all-masked rows emit `O = 0.0`, `LSE = -inf`, zero grads):
 /// - Forward runs 2 dispatches (`vit_qkv_split` + `flash_attn_fwd_*_mask[_lse]` with `out_bnhd = true`).
-/// - Backward runs 4 dispatches (`flash_attn_bwd_d_ld` + `bwd_dq` + `bwd_dkv` + single-pass
+/// - Backward runs 4 dispatches (`flash_attn_bwd_d_ld[_copy]` + `bwd_dkv` + `bwd_dq` + single-pass
 ///   `vit_qkv_pack_bwd` over `(dQ, dK, dV)` together — avoiding 3× `dQKV` buffers and 2× `add`s).
 ///   When `qkv` is `F16` and upstream `g` is `F32`, runs FlashAttention backward in `F32` before casting
 ///   `(dQ, dK, dV)` back to `F16` for `vit_qkv_pack_bwd`, preventing premature `g -> F16` overflow (a bias
