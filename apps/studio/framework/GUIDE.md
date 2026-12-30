@@ -304,6 +304,9 @@ const option = (o: () => Option, on: () => boolean) => <button aria-checked={on(
 | `<Dynamic component={as} …>` | Renders a dynamic HTML tag name or reactive component reference |
 
 - **Refs** are set synchronously when the element is created (and signal refs clear synchronously on removal).
+- **Size bindings** read the size once after mount, which lays out the page once per flush, however many elements the flush
+  mounted. Mount a list's rows in one flush: a frame callback per row is a flush and a layout per row (`frameBatch` in
+  Studio's `ImageGrid.tsx` collects them).
 - **Actions** run after mount (as a user effect); `update(param)` runs whenever the param expression re-evaluates
   (always for a fresh object literal), and `destroy()` runs on removal.
 - **Transitions** are local: an intro plays when the nearest block (`For`, `Show`, `Key`, `Switch`) inserts the element

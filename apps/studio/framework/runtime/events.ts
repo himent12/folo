@@ -7,6 +7,8 @@ const PASSIVE = new Set(['touchstart', 'touchmove']), registered = new Set<strin
 const roots = new Map<EventTarget, Map<string, number>>(), rootEntries = new Map<EventTarget, { refs: number; types: Set<string> }>(), handled = new WeakMap<Event, EventTarget>();
 type Handler = (this: Element, e: Event) => unknown;
 type Delegating = Element & Record<string, Handler | undefined>;
+/** The element property that holds a type's delegated handler. Kept per type: a new string per event must be hashed again at every lookup. */
+const keys = new Map<string, string>(), keyOf = (type: string) => { let k = keys.get(type); if (k === undefined) keys.set(type, (k = '$$' + type)); return k; };
 
 function listen(node: EventTarget, type: string): void {
   let counts = roots.get(node);
@@ -61,7 +63,7 @@ function propagate(this: EventTarget, event: Event): void {
   }
   let current = (path[pathIdx] ?? event.target) as Element | null, defined = false, error: unknown;
   if (current === handlerElement) return;
-  const key = '$$' + type;
+  const key = keyOf(type);
   try {
     while (current !== null && current !== handlerElement) {
       const h = (current as Delegating)[key];
@@ -86,7 +88,7 @@ function propagate(this: EventTarget, event: Event): void {
 
 /** Internal: sets a delegated handler (`onclick` and co.) on an element. */
 export function setDelegated(el: Element, type: string, handler: unknown): void {
-  (el as Delegating)['$$' + type] = (handler ?? undefined) as Handler | undefined;
+  (el as Delegating)[keyOf(type)] = (handler ?? undefined) as Handler | undefined;
   if (handler != null && !registered.has(type)) delegateEvents([type]);
 }
 

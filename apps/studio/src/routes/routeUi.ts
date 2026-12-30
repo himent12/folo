@@ -106,13 +106,6 @@ export function sortByKey<T>(items: readonly T[], keyOf: (item: T) => number | s
   }).map((x) => x.item);
 }
 
-/** Formats an ISO timestamp as an exact local tooltip string (`Nov 11, 2026, 10:00:00`). */
-export function exactTime(iso: string | null | undefined): string | undefined {
-  if (!iso) return undefined;
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? undefined : d.toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-}
-
 /** Reactive wall-clock timestamp (`Date.now()`) ticking every `every` ms for relative times. */
 export function tickingNow(every = 30_000) {
   const now = signal(Date.now());

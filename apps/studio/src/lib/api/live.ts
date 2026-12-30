@@ -36,8 +36,21 @@ export function keepStepsPerEpoch(next: Run, cur: Run | null | undefined): Run {
   return !(next.steps_per_epoch > 0) && cur?.id === next.id && cur.steps_per_epoch > 0 ? { ...next, steps_per_epoch: cur.steps_per_epoch } : next;
 }
 
-const replaceFrom = (steps: Step[], epochs: Epoch[], s: Step): [Step[], Epoch[]] =>
-  [[...steps.filter((x) => x.step < s.step), s], epochs.filter((e) => e.epoch < s.epoch)];
+/** Items of a list sorted by `key` that come before `limit`: the list itself when that is all of them. */
+function before<T>(list: T[], key: (x: T) => number, limit: number): T[] {
+  let n = list.length;
+  while (n > 0 && key(list[n - 1]!) >= limit) n--;
+  return n === list.length ? list : list.slice(0, n);
+}
+const stepOf = (s: Step) => s.step, epochOf = (e: Epoch) => e.epoch;
+
+/** Applies replayed steps, then replayed epochs, over a history: each one replaces everything held from its own position on. */
+export function applyReplay(steps: Step[], epochs: Epoch[], replay: { steps: readonly Step[]; epochs: readonly Epoch[] }): [Step[], Epoch[]] {
+  [steps, epochs] = [[...steps], [...epochs]];
+  for (const s of replay.steps) { steps = before(steps, stepOf, s.step); steps.push(s); epochs = before(epochs, epochOf, s.epoch); }
+  for (const e of replay.epochs) { epochs = before(epochs, epochOf, e.epoch); epochs.push(e); }
+  return [steps, epochs];
+}
 
 /** Merges two log lists oldest-first, deduplicating by timestamp+message, capped to the latest `MAX_LOGS`. */
 export function mergeLogs(a: LogLine[], b: LogLine[]): LogLine[] {
@@ -373,8 +386,8 @@ export class LiveRun extends LiveBase {
           const last = this.steps.at(-1);
           if (this.#replay) {
             this.#replay.steps.push(s);
-            const [nextSteps, nextEpochs] = replaceFrom(this.steps, this.epochs, s);
-            this.stepsLog.replace(nextSteps); this.epochsLog.replace(nextEpochs);
+            this.stepsLog.replace(before(this.steps, stepOf, s.step)); this.steps.push(s);
+            this.epochsLog.replace(before(this.epochs, epochOf, s.epoch));
             if (s.step > this.#replay.until) { this.#replay = null; this.#gen++; sync(); }
           } else { if (last && s.step <= last.step) return; this.steps.push(s); }
           const prev = this.#pendingStep;
@@ -387,7 +400,7 @@ export class LiveRun extends LiveBase {
           if (sess.closed) return;
           sawActive = true; postOpenSnap = null; sess.touch(false);
           const last = this.epochs.at(-1);
-          if (this.#replay) { this.#replay.epochs.push(e); this.epochsLog.replace([...this.epochs.filter((x) => x.epoch < e.epoch), e]); }
+          if (this.#replay) { this.#replay.epochs.push(e); this.epochsLog.replace(before(this.epochs, epochOf, e.epoch)); this.epochs.push(e); }
           else { if (last && e.epoch <= last.epoch) return; this.epochs.push(e); }
           const best = this.run?.best;
           if (this.run && (!best || e.val.map50_95 > best.map50_95)) this.run = { ...this.#takePendingStep(this.run), best: { epoch: e.epoch, map50_95: e.val.map50_95 } };
@@ -454,10 +467,7 @@ export class LiveRun extends LiveBase {
   #pending = (): boolean => !!this.run && !isActiveRunStatus(this.run.status) && !!untrack(() => this.results?.pending);
 
   #absorb(run: Run, steps: Step[], epochs: Epoch[], statusSeqAtStart: number, queueSeqAtStart: number, cloudSeqAtStart: number, final: boolean) {
-    if (this.#replay) {
-      for (const r of this.#replay.steps) [steps, epochs] = replaceFrom(steps, epochs, r);
-      for (const r of this.#replay.epochs) epochs = [...epochs.filter((x) => x.epoch < r.epoch), r];
-    }
+    if (this.#replay) [steps, epochs] = applyReplay(steps, epochs, this.#replay);
     const live = !final, [hs, he] = [steps[steps.length - 1]?.step ?? 0, epochs[epochs.length - 1]?.epoch ?? 0];
     this.stepsLog.replace([...steps, ...(live ? this.steps.filter((s) => s.step > hs) : [])]);
     this.epochsLog.replace([...epochs, ...(live ? this.epochs.filter((e) => e.epoch > he) : [])]);
