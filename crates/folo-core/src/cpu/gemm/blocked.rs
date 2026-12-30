@@ -417,15 +417,22 @@ fn run_tile_kb(
     reg: Option<BiasAct<'_>>,
 ) {
     let rows = i1 - i0;
-    if rows * kc <= MC_MIN_FLOATS || j1 - j0 <= NR {
+    if rows.saturating_mul(kc) <= MC_MIN_FLOATS || j1 - j0 <= NR {
         return run_rows_kb(sb, i0, i1, j0, j1, kb, kc, pstride, pb, cp, ldc, dst, kern, akern, reg);
     }
-    // Equal blocks of whole panels, not full ones and a short rest.
-    let step = rows.div_ceil(rows.div_ceil(MC)).next_multiple_of(MR);
-    for i in (i0..i1).step_by(step) {
-        let end = (i + step).min(i1);
-        run_rows_kb(sb, i, end, j0, j1, kb, kc, pstride, pb, cp, ldc, dst, kern, akern, reg);
+    for block in row_blocks(rows) {
+        let (i0, i1) = (i0 + block.start, i0 + block.end);
+        run_rows_kb(sb, i0, i1, j0, j1, kb, kc, pstride, pb, cp, ldc, dst, kern, akern, reg);
     }
+}
+
+/// Cut `rows > 0` rows into blocks of at most [`MC`]. Each starts on a panel of [`MR`] rows, and their sizes differ by one
+/// panel at most (the tile's last panel may be short), so none is a short rest that no paired kernel takes.
+pub(super) fn row_blocks(rows: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let (panels, blocks) = (rows.div_ceil(MR), rows.div_ceil(MC));
+    let (each, longer) = (panels / blocks, panels % blocks);
+    let start = move |block: usize| (block * each + block.min(longer)) * MR;
+    (0..blocks).map(move |block| start(block)..start(block + 1).min(rows))
 }
 
 /// [`run_tile_kb`] for one block of rows.

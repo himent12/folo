@@ -33,13 +33,14 @@ pub(super) struct Bands {
     height: usize,
     /// Output rows per band.
     rows: usize,
+    /// Floats between the taps of consecutive output rows, 0 if a band has only one.
+    step: usize,
     /// Floats of a band.
     pub(super) len: usize,
 }
 
 impl Bands {
-    /// `None` for horizontal strides past 2 and for paddings or dilations that would pad far more than there is to
-    /// read.
+    /// `None` for horizontal strides past 2, and for paddings or dilations whose band would pass [`DW_SIMD_MAX_PAD`].
     pub(super) fn new(g: &ConvGeom) -> Option<Self> {
         let ([sh, sw], pw, [dh, dw]) = (g.p.stride, g.p.padding[1], g.p.dilation);
         if !(sw == 1 || sw == 2) || g.oh == 0 || g.ow == 0 || g.kh == 0 || g.kw == 0 {
@@ -56,13 +57,15 @@ impl Bands {
         if len > DW_SIMD_MAX_PAD {
             return None;
         }
+        // The stride of a single row can be anything up to `usize::MAX`.
+        let step = if rows > 1 { sh.checked_mul(row)? } else { 0 };
         let column = |kx: usize| (kx * dw) % sw * (row / sw) + kx * dw / sw;
         let taps: SmallVec<[usize; 9]> =
             (0..g.kh).flat_map(|ky| (0..g.kw).map(move |kx| ky * dh * row + column(kx))).collect();
         // The kernels read this far without checking again.
-        let last = taps.iter().max()? + (rows - 1) * sh * row;
+        let last = taps.iter().max()? + (rows - 1) * step;
         assert!(last + g.ow.next_multiple_of(LANES) <= len, "depthwise: a tap reads past its band");
-        Some(Bands { row, taps, height, rows, len })
+        Some(Bands { row, taps, height, rows, step, len })
     }
 
     /// Copy the input rows that output rows `first..first + rows` read into `pad`, which holds zeros or an earlier band.
@@ -103,7 +106,8 @@ impl Bands {
     /// plane. The weights must be finite: the padding is multiplied too.
     ///
     /// # Safety
-    /// The CPU supports AVX2 and FMA.
+    /// The CPU supports AVX2 and FMA, and `g` is the geometry [`Bands::new`] was given: its check of the taps covers no
+    /// other.
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn forward(
@@ -126,7 +130,7 @@ impl Bands {
         for (band, out) in op.chunks_mut(self.rows * g.ow).enumerate() {
             self.fill(xp, g, band * self.rows, out.len() / g.ow, pad);
             for (r, out) in out.chunks_exact_mut(g.ow).enumerate() {
-                let from = &pad[r * g.p.stride[0] * self.row..];
+                let from = &pad[r * self.step..];
                 // SAFETY: AVX2+FMA enabled. `new` checked that the band has whole vectors of columns from every tap.
                 unsafe { sum_taps(from, &self.taps, wk, out, add, in_register) };
             }
@@ -141,7 +145,8 @@ impl Bands {
     /// gradient, so the caller checks for that. `pad` is as for [`Bands::forward`].
     ///
     /// # Safety
-    /// The CPU supports AVX2 and FMA.
+    /// The CPU supports AVX2 and FMA, and `g` is the geometry [`Bands::new`] was given: its check of the taps covers no
+    /// other.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn weight_grad<'a>(
         &self,
@@ -154,7 +159,6 @@ impl Bands {
         // As many taps at once as leave registers for the gradient, in groups of nearly the same size.
         const AT_ONCE: usize = 12;
         let group = self.taps.len().div_ceil(self.taps.len().div_ceil(AT_ONCE));
-        let step = g.p.stride[0] * self.row;
         // Eight lanes per tap: of one image, and of all of them.
         let zeros: SmallVec<[__m256; 9]> = SmallVec::from_elem(_mm256_setzero_ps(), self.taps.len());
         let mut total = zeros.clone();
@@ -167,7 +171,7 @@ impl Bands {
                         ($($n:literal)+) => {
                             match taps.len() {
                                 // SAFETY: AVX2+FMA enabled. `new` checked that the band has whole vectors from every tap.
-                                $($n => unsafe { dot_taps::<$n>(gp, g.ow, pad, step, taps, sums) },)+
+                                $($n => unsafe { dot_taps::<$n>(gp, g.ow, pad, self.step, taps, sums) },)+
                                 _ => unreachable!("at most AT_ONCE taps"),
                             }
                         };
@@ -249,9 +253,10 @@ fn finish<const N: usize>(mut v: [__m256; N], epi: Option<(Option<UnaryOp>, f32)
 /// Every column starts from zero (or `out`) and adds its taps in order.
 ///
 /// # Safety
-/// The CPU supports AVX2 and FMA, and every tap has `out.len()` rounded up to whole vectors readable in `from`.
+/// The CPU supports AVX2 and FMA, and every tap has `out.len()` rounded up to whole vectors readable in `from`. Without
+/// taps `from` may be anything: it is not touched.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn sum_taps(
+pub(super) unsafe fn sum_taps(
     from: &[f32],
     taps: &[usize],
     w: &[f32],
@@ -261,6 +266,22 @@ unsafe fn sum_taps(
 ) {
     let n = out.len();
     debug_assert!(taps.len() == w.len() && taps.iter().all(|t| t + n.next_multiple_of(LANES) <= from.len()));
+    if taps.is_empty() {
+        // `from` need not reach column `x`, so not even a pointer to it may be formed.
+        for out in out.chunks_mut(LANES) {
+            let mut lanes = [0f32; LANES];
+            if add {
+                lanes[..out.len()].copy_from_slice(out);
+            }
+            // SAFETY: `lanes` holds one vector.
+            unsafe {
+                let [v] = finish([_mm256_loadu_ps(lanes.as_ptr())], epi);
+                _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+            }
+            out.copy_from_slice(&lanes[..out.len()]);
+        }
+        return;
+    }
     let (from, dst) = (from.as_ptr(), out.as_mut_ptr());
     let mut x = 0;
     macro_rules! step {
@@ -341,12 +362,17 @@ unsafe fn dot_taps<const N: usize>(
     let (vectors, whole, mut steps) = (ow.div_ceil(LANES), ow / LANES * LANES, 0);
     let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     let mask = _mm256_cmpgt_epi32(_mm256_set1_epi32((ow - whole) as i32), lanes);
-    for (r, gp) in gp.chunks_exact(ow).enumerate() {
-        if steps + vectors > FOLD_STEPS {
+    macro_rules! fold {
+        () => {
             for (sum, acc) in sums.iter_mut().zip(&mut acc) {
                 *sum = _mm256_add_ps(*sum, *acc);
                 *acc = _mm256_setzero_ps();
             }
+        };
+    }
+    for (r, gp) in gp.chunks_exact(ow).enumerate() {
+        if steps + vectors > FOLD_STEPS {
+            fold!();
             steps = 0;
         }
         steps += vectors;
@@ -355,12 +381,20 @@ unsafe fn dot_taps<const N: usize>(
         unsafe {
             let rows: [*const f32; N] = std::array::from_fn(|t| from.as_ptr().add(taps[t] + r * step));
             let mut x = 0;
-            while x < whole {
-                let gv = _mm256_loadu_ps(gp.as_ptr().add(x));
-                for (acc, row) in acc.iter_mut().zip(&rows) {
-                    *acc = _mm256_fmadd_ps(gv, _mm256_loadu_ps(row.add(x)), *acc);
+            loop {
+                let end = whole.min(x + FOLD_STEPS * LANES);
+                while x < end {
+                    let gv = _mm256_loadu_ps(gp.as_ptr().add(x));
+                    for (acc, row) in acc.iter_mut().zip(&rows) {
+                        *acc = _mm256_fmadd_ps(gv, _mm256_loadu_ps(row.add(x)), *acc);
+                    }
+                    x += LANES;
                 }
-                x += LANES;
+                if x == whole {
+                    break;
+                }
+                // A row longer than that is folded on the way too.
+                fold!();
             }
             if whole < ow {
                 let gv = _mm256_maskload_ps(gp.as_ptr().add(whole), mask);
@@ -388,10 +422,15 @@ pub(super) struct InputGrad {
     pub(super) len: usize,
 }
 
+/// Most times the vector operations of the row loops that [`InputGrad`] may take instead. Each of its own is several
+/// times as fast, and shapes whose output is not much smaller than the kernel need about as many.
+const MAX_WORK_RATIO: usize = 8;
+
 impl InputGrad {
-    /// `None` for paddings and dilations that would pad far more than there is to read.
+    /// `None` without outputs or taps, for strides past 4, for paddings and dilations whose copy would pass
+    /// [`DW_SIMD_MAX_PAD`], and for kernels so much larger than the output that most products would be with padding.
     pub(super) fn new(g: &ConvGeom) -> Option<Self> {
-        if g.oh == 0 || g.ow == 0 || g.h == 0 || g.w == 0 {
+        if [g.c, g.o, g.oh, g.ow, g.kh, g.kw, g.h, g.w].contains(&0) {
             return None;
         }
         // A few phases, each with taps: with more of them the rows get too short to be worth it.
@@ -399,6 +438,16 @@ impl InputGrad {
             return None;
         }
         let ((ys, [top, bottom]), (xs, [left, right])) = (axis_phases(g, 0)?, axis_phases(g, 1)?);
+        // Every input sums all taps of its phase, while the row loops visit those of each output only.
+        let work = |phases: &[Phase], lanes: usize| {
+            phases
+                .iter()
+                .fold(0usize, |sum, p| sum.saturating_add(p.taps.len().saturating_mul(p.len.div_ceil(lanes))))
+        };
+        let row_loops = [g.kh, g.kw, g.ow.div_ceil(LANES)].into_iter().fold(g.oh, usize::saturating_mul);
+        if work(&ys, 1).saturating_mul(work(&xs, LANES)) > row_loops.saturating_mul(MAX_WORK_RATIO) {
+            return None;
+        }
         let row = left.checked_add(g.ow)?.checked_add(right)?.checked_add(LANES)?;
         let plane = top.checked_add(g.oh)?.checked_add(bottom)?.checked_mul(row)?;
         let len = plane.checked_mul(g.o / g.c)?.checked_add(xs.len().checked_mul(xs[0].len + LANES)?)?;
@@ -409,10 +458,22 @@ impl InputGrad {
     /// and their weights `wt` (`[M, KH, KW]`), which must be finite. `pad` holds [`InputGrad::len`] floats, zero before
     /// the first plane.
     ///
+    /// Returns false if a value of `gx` is not finite. The row loops add the products in another order, in which finite
+    /// ones may not overflow on the way, so the caller has them decide.
+    ///
     /// # Safety
     /// The CPU supports AVX2 and FMA.
+    #[must_use]
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn plane(&self, gy: &[f32], wt: &[f32], gx: &mut [f32], g: &ConvGeom, pad: &mut [f32]) {
+    pub(super) unsafe fn plane(
+        &self,
+        gy: &[f32],
+        wt: &[f32],
+        gx: &mut [f32],
+        g: &ConvGeom,
+        pad: &mut [f32],
+    ) -> bool {
+        assert!(pad.len() >= self.len, "depthwise: short scratch");
         let (ohw, khw, outputs) = (g.ohw(), g.kh * g.kw, g.o / g.c);
         let (pad, tmp) = pad.split_at_mut(self.plane * outputs);
         for (gy, pad) in gy.chunks_exact(ohw).zip(pad.chunks_exact_mut(self.plane)) {
@@ -447,14 +508,18 @@ impl InputGrad {
                 assert!(last + columns <= pad.len(), "depthwise: a tap reads past the padded gradient");
             }
             for r in 0..y.len {
-                // A phase that no tap reaches may have more rows than the gradient. It reads none of them.
+                // Rows of a phase without taps may lie past the padded gradient. Nothing is read for them.
                 let from = pad.get(r * self.row..).unwrap_or_default();
                 let dst = &mut gx[(g.p.stride[0] * r + y.at) * g.w..][..g.w];
                 let mut start = 0;
                 for ((x, &end), tmp) in self.xs.iter().zip(&ends).zip(tmp.chunks_exact_mut(stride)) {
                     let out = if self.xs.len() == 1 { &mut dst[..] } else { &mut tmp[..x.len] };
-                    // SAFETY: AVX2+FMA enabled. Every tap has whole vectors of `x.len` columns inside `pad`, as checked
-                    // above.
+                    if start == end {
+                        out.fill(0.0);
+                        continue;
+                    }
+                    // SAFETY: AVX2+FMA enabled. There are taps, so the check above ran: from every one of them, row `r`
+                    // has whole vectors of `x.len` columns inside `pad`.
                     unsafe { sum_taps(from, &taps[start..end], &weights[start..end], out, false, None) };
                     start = end;
                 }
@@ -476,5 +541,14 @@ impl InputGrad {
                 }
             }
         }
+        all_finite(gx)
     }
+}
+
+/// True if no value is infinite or NaN. Reads them all, eight at a time, since that is the usual answer.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn all_finite(v: &[f32]) -> bool {
+    // Without the sign, exactly those have all exponent bits set.
+    v.iter().fold(0, |max, v| max.max(v.to_bits() << 1)) < f32::INFINITY.to_bits() << 1
 }

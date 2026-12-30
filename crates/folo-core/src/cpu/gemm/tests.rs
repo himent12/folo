@@ -580,8 +580,9 @@ fn shared_b_pack_packed_a_direct_rows_and_mr1_are_bitwise_deterministic() {
 #[test]
 fn rows_of_a_tall_tile_do_not_depend_on_the_rows_beside_them() {
     // 6 rows alone are one block; together they are many, of A in place, packed here or packed before. The last depth
-    // block of the first two is too shallow to cut, and so is all of the third.
-    for (m, n, k, ldc) in [(611, 37, 300, 40), (1030, 17, 257, 17), (97, 64, 40, 64)] {
+    // block of the first two is too shallow to cut, and so is all of the third. The last has one row more than eleven
+    // full blocks, and two full panels of columns.
+    for (m, n, k, ldc) in [(611, 37, 300, 40), (1030, 17, 257, 17), (97, 64, 40, 64), (529, 37, 256, 40)] {
         let (a, b, bias) = (hash_data(m * k, 51), hash_data(k * n, 52), hash_data(m, 53));
         let (at, init) = (transpose(&a, m, k), hash_data(m * ldc, 54));
         let rhs = Strided::rhs(&b, 0, n, 1);
@@ -621,5 +622,38 @@ fn rows_of_a_tall_tile_do_not_depend_on_the_rows_beside_them() {
                 assert_bits_eq(&got, &want, &format!("{what}, A packed before"));
             }
         }
+    }
+}
+
+#[test]
+fn blocks_of_a_tall_tile_are_balanced_panels() {
+    for rows in 1..3000 {
+        let blocks: Vec<_> = blocked::row_blocks(rows).collect();
+        assert!(blocks[0].start == 0 && blocks[blocks.len() - 1].end == rows);
+        assert!(blocks.windows(2).all(|b| b[0].end == b[1].start && b[1].start.is_multiple_of(MR)), "{rows}");
+        // `run_tile_kb` cuts tiles of more than 512 rows.
+        let least = if rows > 512 { 37 } else { 1 };
+        assert!(blocks.iter().all(|b| (least..=48).contains(&b.len())), "{rows}: {blocks:?}");
+    }
+}
+
+#[test]
+fn a_continued_tall_product_does_not_depend_on_its_row_blocks() {
+    let (m, n, k) = (529, 2 * NR, KC);
+    let (a, b, bias) = (hash_data(m * k, 61), hash_data(k * n, 62), hash_data(m, 63));
+    let (init, rhs) = (hash_data(m * n, 64), Strided::rhs(&b, 0, n, 1));
+    let epi = |from: usize| BiasAct { bias: Some(&bias[from..]), act: Some(UnaryOp::Silu) };
+    let mut want = init.clone();
+    for i in (0..m).step_by(MR) {
+        let rows = MR.min(m - i);
+        let c = &mut want[i * n..(i + rows) * n];
+        gemm_continue(rows, n, k, &Strided::lhs(&a, i * k, k, 1), &rhs, c, 1, epi(i));
+    }
+    for threads in [1, 4] {
+        let mut got = init.clone();
+        with_threads(threads, || {
+            gemm_continue(m, n, k, &Strided::lhs(&a, 0, k, 1), &rhs, &mut got, threads, epi(0));
+        });
+        assert_bits_eq(&got, &want, &format!("{threads} threads"));
     }
 }

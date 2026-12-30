@@ -117,6 +117,11 @@ fn assert_near(got: &[f32], want: &[(f64, f64)], what: &str) {
     }
 }
 
+/// What [`depthwise_backward_input`] may find in `gx`: zeros, or anything if it says that it overwrites them.
+fn unwritten_gx(g: &ConvGeom) -> Vec<f32> {
+    vec![if depthwise_input_overwrites(g) { f32::NAN } else { 0.0 }; g.n * g.c * g.h * g.w]
+}
+
 /// `[out, init + out, gx, gw]` of the kernels on hashed data, after a check against the exact sums.
 fn checked_results(g: &ConvGeom, seed: u32, threads: usize) -> [Vec<f32>; 4] {
     let (x, wt) = (hash_data(g.n * g.c * g.h * g.w, seed), hash_data(g.o * g.kh * g.kw, seed + 1));
@@ -134,8 +139,7 @@ fn checked_results(g: &ConvGeom, seed: u32, threads: usize) -> [Vec<f32>; 4] {
         let (mut fresh, mut acc) = (vec![f32::NAN; gy.len()], init.clone());
         depthwise_forward(input, &wt, &mut fresh, g, false, None);
         depthwise_forward(input, &wt, &mut acc, g, true, None);
-        let fill = if depthwise_input_overwrites(g) { f32::NAN } else { 0.0 };
-        let (mut dx, mut dw) = (vec![fill; x.len()], vec![f32::NAN; wt.len()]);
+        let (mut dx, mut dw) = (unwritten_gx(g), vec![f32::NAN; wt.len()]);
         depthwise_backward_input(&gy, &wt, &mut dx, g);
         depthwise_backward_weight(&x, &gy, &mut dw, g);
         [fresh, acc, dx, dw]
@@ -207,6 +211,7 @@ fn non_finite_inputs_and_weights_reach_only_their_own_taps() {
     let p = |stride, padding, groups| Conv2dParams { stride, padding, dilation: [1, 1], groups };
     let cases = [
         geom(1, 2, [7, 19], 2, [5, 5], p([1, 1], [2, 2], 2)),
+        // An infinite first weight here also shows a `gx` that is not cleared before the row loops add to it.
         geom(1, 2, [9, 21], 4, [3, 3], p([2, 2], [1, 1], 2)),
         geom(2, 2, [8, 20], 2, [7, 7], p([2, 2], [3, 3], 2)),
         geom(1, 2, [10, 11], 2, [3, 3], p([3, 3], [1, 1], 2)),
@@ -229,7 +234,7 @@ fn non_finite_inputs_and_weights_reach_only_their_own_taps() {
                         gw[wi] += gy[yi] as f64 * x[xi] as f64;
                     });
                     let input = ConvInput { parts: &[ConvPart::contiguous(x, g.c, g.h * g.w)] };
-                    let mut got = [vec![f32::NAN; len[2]], vec![0.0; len[0]], vec![f32::NAN; len[1]]];
+                    let mut got = [vec![f32::NAN; len[2]], unwritten_gx(g), vec![f32::NAN; len[1]]];
                     depthwise_forward(input, wt, &mut got[0], g, false, None);
                     depthwise_backward_input(gy, wt, &mut got[1], g);
                     depthwise_backward_weight(x, gy, &mut got[2], g);
@@ -265,5 +270,139 @@ fn gradients_of_larger_kernels_strides_and_multipliers_pass_finite_differences()
         let w = Tensor::randn([3 * mult, 1, k, k], 0.0, 0.3, &mut rng).requires_grad_();
         crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], None, stride, pad, dil, 3), &[x, w])
             .unwrap_or_else(|e| panic!("{hw:?} x{mult} k{k} s{stride} p{pad} d{dil}: {e}"));
+    }
+}
+
+#[test]
+fn input_gradient_that_overflows_on_the_way_is_added_in_row_order() {
+    // The middle input gets `-a`, `a` and `3a`. That is finite from first to last output, and infinite backwards, since
+    // `3a + a` is `2^128`. The row loops go from output row to output row, but from tap to tap within one: the tall
+    // plane has to come out finite, and the wide one infinite as ever.
+    let a = 2f32.powi(126);
+    let wt = [[a, 0.0, a, 0.0, -a], [1.0, 2.0, 3.0, 4.0, 5.0]].concat();
+    let gy = [1.0f32, 1.0, 3.0, 1.0, 1.0, 3.0];
+    for (hw, k, stride, middle) in
+        [([9, 1], [5, 1], [2, 1], 3.0 * a), ([1, 9], [1, 5], [1, 2], f32::INFINITY)]
+    {
+        let g = geom(1, 2, hw, 2, k, Conv2dParams { stride, padding: [0, 0], dilation: [1, 1], groups: 2 });
+        let mut want = vec![0f32; 18];
+        for (c, oy, ky) in (0..2).flat_map(|c| (0..g.oh).flat_map(move |y| (0..g.kh).map(move |k| (c, y, k))))
+        {
+            for (kx, ox) in (0..g.kw).flat_map(|k| (0..g.ow).map(move |x| (k, x))) {
+                want[c * 9 + oy * stride[0] + ky + ox * stride[1] + kx] +=
+                    gy[c * 3 + oy + ox] * wt[c * 5 + ky + kx];
+            }
+        }
+        assert_eq!(want[4], middle);
+        let mut gx = unwritten_gx(&g);
+        depthwise_backward_input(&gy, &wt, &mut gx, &g);
+        assert_eq!(gx, want, "{g:?}");
+    }
+}
+
+#[test]
+fn strides_too_long_to_multiply_match_the_exact_sums() {
+    let far = 1usize << (usize::BITS - 3);
+    for (hw, kernel, stride, padding) in [
+        ([3, 4], [3, 3], [usize::MAX, 1], [0, 1]),
+        ([3, 9], [2, 3], [usize::MAX, 2], [0, 1]),
+        // Three output rows, of which one is inside the input.
+        ([1, 4], [1, 3], [far, 1], [far, 1]),
+    ] {
+        let p = Conv2dParams { stride, padding, dilation: [1, 1], groups: 2 };
+        checked_results(&geom(2, 2, hw, 2, kernel, p), 77, 1);
+    }
+}
+
+#[test]
+fn kernels_much_larger_than_the_output_take_the_row_loops() {
+    // Nearly all of the 16,384 taps of each input would be padding: 65,536 products against a billion.
+    let g = geom(1, 2, [256, 256], 2, [256, 256], iso(2, 0, 1, 2));
+    assert_eq!([g.oh, g.ow], [1, 1]);
+    assert!(!depthwise_input_overwrites(&g));
+    let (wt, gy) = (hash_data(2 * 65536, 5), [2.0f32, -3.0]);
+    let mut gx = vec![0.0; 2 * 65536];
+    depthwise_backward_input(&gy, &wt, &mut gx, &g);
+    assert!(gx.iter().zip(&wt).enumerate().all(|(i, (&x, &w))| x == w * gy[i / 65536]));
+
+    // Real shapes stay with the kernels, down to a single output and up to kernels wider than the map.
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_avx2_fma() {
+        for (hw, k, stride, pad) in [
+            (40, 3, 1, 1),
+            (3, 3, 1, 0),
+            (7, 7, 1, 0),
+            (7, 31, 1, 15),
+            (20, 5, 2, 2),
+            (4, 3, 2, 1),
+            (1, 3, 2, 1),
+        ] {
+            let g = geom(1, 2, [hw, hw], 2, [k, k], iso(stride, pad, 1, 2));
+            assert!(depthwise_input_overwrites(&g), "{g:?}");
+        }
+    }
+}
+
+#[test]
+fn weight_gradient_of_a_long_constant_row_keeps_its_precision() {
+    for (w, kw, stride) in [(32768, 1, 1), (32768 + 5, 3, 1), (65536, 1, 2)] {
+        let p = Conv2dParams { stride: [1, stride], padding: [0, 0], dilation: [1, 1], groups: 2 };
+        let g = geom(1, 2, [1, w], 2, [1, kw], p);
+        let (x, gy) = (vec![0.1f32; 2 * w], vec![1.0f32; 2 * g.ow]);
+        let mut gw = vec![f32::NAN; 2 * kw];
+        depthwise_backward_weight(&x, &gy, &mut gw, &g);
+        let want = 0.1f32 as f64 * g.ow as f64;
+        // One running sum per lane is off by more than 2e-5.
+        assert!(gw.iter().all(|&v| (v as f64 - want).abs() <= 1e-5 * want), "{gw:?} vs {want}");
+    }
+}
+
+#[test]
+fn shapes_without_outputs_or_taps_leave_a_zero_input_gradient() {
+    let full = geom(1, 2, [5, 6], 2, [3, 3], iso(1, 1, 1, 2));
+    for g in [
+        ConvGeom { o: 0, ..full },
+        ConvGeom { kh: 0, ..full },
+        ConvGeom { kw: 0, ..full },
+        ConvGeom { oh: 0, ..full },
+        ConvGeom { ow: 0, ..full },
+        ConvGeom { c: 0, o: 0, ..full },
+    ] {
+        assert!(!depthwise_input_overwrites(&g), "{g:?}");
+        let mut gx = vec![0.0; g.c * 30];
+        depthwise_backward_input(&vec![1.0; g.o * g.ohw()], &vec![1.0; g.o * g.kh * g.kw], &mut gx, &g);
+        assert!(gx.iter().all(|&v| v == 0.0), "{g:?}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn rows_without_taps_need_no_source() {
+    if !crate::cpu::has_avx2_fma() {
+        return;
+    }
+    for n in [0, 1, 7, 8, 9, 16, 70] {
+        for (add, epi) in [
+            (false, None),
+            (true, None),
+            (false, Some((Some(UnaryOp::Silu), 0.5))),
+            (true, Some((Some(UnaryOp::Relu), -0.25))),
+            (true, Some((None, 2.0))),
+        ] {
+            let init = hash_data(n, 41);
+            let mut got = init.clone();
+            // SAFETY: AVX2+FMA detected, and there are no taps to read.
+            unsafe { taps::sum_taps(&[], &[], &[], &mut got, add, epi) };
+            for (&v, &was) in got.iter().zip(&init) {
+                let sum = if add { was } else { 0.0 };
+                let want = match epi {
+                    None => sum,
+                    Some((Some(UnaryOp::Silu), b)) => (sum + b) / (1.0 + (-(sum + b)).exp()),
+                    Some((Some(_), b)) => (sum + b).max(0.0),
+                    Some((None, b)) => sum + b,
+                };
+                assert!((v - want).abs() <= 1e-6 * want.abs(), "{n} columns, {add}, {epi:?}: {v} vs {want}");
+            }
+        }
     }
 }

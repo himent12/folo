@@ -340,53 +340,60 @@ pub(in super::super) fn depthwise_input_overwrites(g: &ConvGeom) -> bool {
 
 /// The input gradient, written into `gx`, which holds zeros unless [`depthwise_input_overwrites`].
 pub(in super::super) fn depthwise_backward_input(gy: &[f32], wt: &[f32], gx: &mut [f32], g: &ConvGeom) {
-    let (mult, hw, ohw, khw) = (g.o / g.c, g.h * g.w, g.ohw(), g.kh * g.kw);
-    if g.n == 0 || g.c == 0 || hw == 0 || ohw == 0 {
+    let (hw, ohw, khw) = (g.h * g.w, g.ohw(), g.kh * g.kw);
+    if g.n == 0 || g.c == 0 || hw == 0 || g.o == 0 || ohw == 0 || khw == 0 {
+        // Nothing to add, and `gx` already holds zeros: none of these shapes is overwritten.
+        debug_assert!(!depthwise_input_overwrites(g) || gx.is_empty());
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(grad) = crate::cpu::has_avx2_fma().then(|| taps::InputGrad::new(g)).flatten() {
-        if wt.iter().all(|v| v.is_finite()) {
-            let total = g.n * g.c;
-            let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
-            let per_task = planes_per_task(total, hw);
-            return run_dw_tasks(gx, hw, total, work, per_task, &|t, gxps| {
-                super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, |pad| {
-                    pad.clear();
-                    pad.resize(grad.len, 0.0);
-                    for (p, gxp) in gxps.chunks_mut(hw).enumerate() {
-                        let (img, ic) = ((t * per_task + p) / g.c, (t * per_task + p) % g.c);
-                        let gy = &gy[(img * g.o + ic * mult) * ohw..][..mult * ohw];
-                        // SAFETY: AVX2+FMA detected.
-                        unsafe { grad.plane(gy, &wt[ic * mult * khw..][..mult * khw], gxp, g, pad) };
-                    }
-                });
-            });
-        }
-        gx.fill(0.0);
-    }
+    let mult = g.o / g.c;
     let ([sh, sw], [ph, _], [dh, _]) = (g.p.stride, g.p.padding, g.p.dilation);
     let (kx_cols, avx2, total) = (precompute_kx_cols(g), has_avx2(), g.n * g.c);
     let work = g.n.saturating_mul(g.o).saturating_mul(ohw).saturating_mul(khw);
     let per_task = planes_per_task(total, hw);
+    #[cfg(target_arch = "x86_64")]
+    let grad = crate::cpu::has_avx2_fma().then(|| taps::InputGrad::new(g)).flatten();
     run_dw_tasks(gx, hw, total, work, per_task, &|t, gxps| {
-        for (p, gxp) in gxps.chunks_mut(hw).enumerate() {
-            let (img, ic) = ((t * per_task + p) / g.c, (t * per_task + p) % g.c);
-            for oc in ic * mult..(ic + 1) * mult {
-                let (gp, wk) = (&gy[(img * g.o + oc) * ohw..][..ohw], &wt[oc * khw..(oc + 1) * khw]);
-                for oy in 0..g.oh {
-                    let grow = &gp[oy * g.ow..(oy + 1) * g.ow];
-                    for ky in 0..g.kh {
-                        let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
-                        let xrow = &mut gxp[iy * g.w..(iy + 1) * g.w];
-                        for (kx, (base, r)) in kx_cols.iter().enumerate().filter(|(_, (_, r))| !r.is_empty())
-                        {
-                            mul_add_dispatch(xrow, &grow[r.clone()], sw, *base, wk[ky * g.kw + kx], avx2);
+        let run = |gxps: &mut [f32], pad: &mut Vec<f32>| {
+            let _ = &pad;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(grad) = &grad {
+                pad.clear();
+                pad.resize(grad.len, 0.0);
+            }
+            for (p, gxp) in gxps.chunks_mut(hw).enumerate() {
+                let (img, ic) = ((t * per_task + p) / g.c, (t * per_task + p) % g.c);
+                let gy = &gy[(img * g.o + ic * mult) * ohw..][..mult * ohw];
+                let wt = &wt[ic * mult * khw..][..mult * khw];
+                #[cfg(target_arch = "x86_64")]
+                if let Some(grad) = &grad {
+                    // SAFETY: AVX2+FMA detected.
+                    if wt.iter().all(|v| v.is_finite()) && unsafe { grad.plane(gy, wt, gxp, g, pad) } {
+                        continue;
+                    }
+                    // Not written yet, or not finite.
+                    gxp.fill(0.0);
+                }
+                for (gp, wk) in gy.chunks_exact(ohw).zip(wt.chunks_exact(khw)) {
+                    for oy in 0..g.oh {
+                        let grow = &gp[oy * g.ow..(oy + 1) * g.ow];
+                        for ky in 0..g.kh {
+                            let Some(iy) = dw_iy(oy, sh, ky, dh, ph, g.h) else { continue };
+                            let xrow = &mut gxp[iy * g.w..(iy + 1) * g.w];
+                            for (kx, (base, r)) in
+                                kx_cols.iter().enumerate().filter(|(_, (_, r))| !r.is_empty())
+                            {
+                                mul_add_dispatch(xrow, &grow[r.clone()], sw, *base, wk[ky * g.kw + kx], avx2);
+                            }
                         }
                     }
                 }
             }
-        }
+        };
+        #[cfg(target_arch = "x86_64")]
+        super::with_tls_scratch(&DW_PAD_TLS, DW_TLS_CAP, |pad| run(gxps, pad));
+        #[cfg(not(target_arch = "x86_64"))]
+        run(gxps, &mut Vec::new());
     });
 }
 

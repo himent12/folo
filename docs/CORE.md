@@ -94,8 +94,8 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   `tm × tn` micro-kernel tiles in exact `kb` accumulation order. A tile whose rows of A exceed 512 KiB per depth block
   takes about `MC = 48` of them at a time through all of its B panels: a tall product (a ViT's 1,600 tokens) would
   otherwise stream its whole A from L3 or memory once per panel. The blocks change only which rows come first, so no bit
-  depends on them. On an i7-14700KF this makes ViT-S's qkv and MLP products at 1,600 tokens 1.14–1.33x as fast on one
-  thread. On eight, only outputs of 1,152 columns and more gain (0.99–1.25x, median 1.07x): narrower ones have one B
+  depends on them. On an i7-14700KF this makes ViT-S's qkv and MLP products at 1,600 tokens 1.11–1.28x as fast on one
+  thread. On eight, only outputs of 1,152 columns and more gain (0.96–1.18x, median 1.04x): narrower ones have one B
   panel per tile. `Strided::pack` takes a contiguous copy path when `so == 1`; for transposed operands (`sk == 1`,
   `so != 1`, e.g. `X @ Wᵀ` in `Linear`), it packs through `transpose_f32_2d_serial` (8×8 AVX2 blocks when AVX2 is
   available and both panel dimensions are at least 8, with an L1-blocked scalar fallback).
@@ -157,8 +157,10 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   the whole plane and no border needs code of its own. Eight vectors of columns at a time stay in registers from the
   first tap to the bias and SiLU / ReLU; other activations run after the plane. Horizontal strides past 2, weights that
   are not finite (the padding is multiplied too) and paddings past 16 MiB take row loops.
-  The Wasm SIMD128 `f32x4 × 4` path (`wasm.rs`) for overwriting stride-1 convs with finite weights and padded scratch
-  ≤ 16 MiB fuses bias, SiLU, and ReLU in registers before storing.
+  The Wasm SIMD128 `f32x4 × 4` plans (`wasm.rs`) take overwriting convs of stride 1 on both axes, or of horizontal
+  stride 2 with any vertical stride (from even and odd columns split the same way), with finite weights and padded
+  scratch ≤ 16 MiB. They fuse bias, SiLU, and ReLU in registers before storing. The same file has the row updates and
+  dot products of the Wasm gradients.
 - So do convs with at most 4 input channels (one group, not pointwise, `c·kh·kw <= 256`: the 3-channel stem,
   `cpu/conv/small_c.rs`): each worker reuses a thread-local scratch buffer across row bands, gathering the `c·kh·kw`
   taps into L1 — for `3×3 s2 p1`, three rotating `(even, odd)` AVX2 de-interleaved row slots reuse `ky = 2 -> ky = 0`
@@ -593,12 +595,15 @@ in the short blocks, so the gain is sensitive to scheduling and workload.
   take the same path, or `col2im` for the input gradient.
 - **Depthwise** (`cpu/conv/depthwise/taps.rs`, AVX2+FMA). The weight gradient reads the forward's padded copy and sums up
   to 12 taps at once in registers, one pass over the band per group of taps (one for 3×3, three for 5×5, five for 7×7).
-  It folds the running sums every 256 steps, which keeps large planes as precise as sums by row. The input gradient
-  pads the output gradient instead and splits `gx` into the stride's phases, as above; each phase is a sum over taps
-  like the forward, for strides up to 4 and any number of outputs per input. A weight gradient that is not finite is
-  computed again from the taps inside the input only, and weights that are not finite scatter `gy` over `gx` row by row,
-  so the padding never turns an infinity into NaN. Other strides and CPUs use non-FMA AVX2 row updates
-  (`mul_add_row_avx2`) and 8-lane dot products (`dot_avx2`, plus 8-lane Wasm SIMD128 `dot_wasm`).
+  It folds the running sums every 256 steps, within long rows too, which keeps large planes as precise as sums by row.
+  The input gradient pads the output gradient instead and splits `gx` into the stride's phases, as above; each phase is
+  a sum over taps like the forward, for strides up to 4 and any number of outputs per input. Three kinds of input
+  gradient scatter `gy` over `gx` row by row instead: channels whose weights are not finite, planes whose result is not
+  (finite products may overflow on the way in one order and not in the other), and kernels so much larger than the
+  output that most taps would read padding. A weight gradient that is not finite is computed again from the taps inside
+  the input only. So the padding never turns an infinity into NaN. Other strides and CPUs use non-FMA AVX2 row updates
+  (`mul_add_row_avx2`, `mul_add_stride2_avx2`) and 8-lane dot products (`dot_avx2`, `dot_stride2_avx2`), or their Wasm
+  SIMD128 counterparts in `wasm.rs`.
 
 `cargo bench -p folo-core --bench conv_train` times all 87 convs of one folo-n training step (320 px, batch 8), C2PSA's
 seven included, weighted by their call counts. The ratios below compare them with the col2im, pack-everything and
@@ -621,18 +626,20 @@ fast on 1 thread and 1.19–3.61x on 8. An infinity or a NaN in a dense conv's i
 gradient 4 to 11 times slower.
 
 The depthwise kernels of `taps.rs` were compared with the ones they replaced in the same way on an i7-14700KF (AVX2, no
-AVX-512), pinned to one P-core and to eight. Other programs were running. Each cell weights its shapes' median
-paired ratios by their time, and ranges cover two runs. The forward keeps every bit, while the gradients add the same products in another order.
+AVX-512), pinned to one P-core and to eight. Other programs were running. Each cell weights its shapes' median paired
+ratios by their time, and ranges cover two runs. The forward keeps every bit on these shapes. It differs by rounding
+where the horizontal stride is 1 and the vertical one is not: the old row loop rounded each product before adding it,
+and the kernel fuses the two. The gradients add the same products in another order.
 
 | Depthwise convs | 1 thread | 8 threads |
 |---|---|---|
-| folo-n's 3×3 at 640 px, fused inference | 1.26–1.28x | 1.41–1.50x |
-| folo-n's 3×3 at 320 px, batch 8: forward | 1.03–1.06x | 1.17–1.22x |
-| input gradient | 1.06x | 1.16–1.22x |
-| weight gradient | 1.16x | 1.34–1.46x |
-| 5×5, 7×7, 3×3 stride 2 and dilation 2, batch 8: forward | 1.59–1.81x | 1.43–1.54x |
-| input gradient | 1.77–1.81x | 1.65–1.69x |
-| weight gradient | 3.99–4.79x | 3.28–3.47x |
+| folo-n's 3×3 at 640 px, fused inference | 1.30–1.32x | 1.28–1.34x |
+| folo-n's 3×3 at 320 px, batch 8: forward | 1.07–1.08x | 1.14–1.17x |
+| input gradient | 1.10–1.15x | 1.17–1.19x |
+| weight gradient | 1.14–1.17x | 1.24–1.25x |
+| 5×5, 7×7, 3×3 stride 2 and dilation 2, batch 8: forward | 1.61–1.66x | 1.56–1.60x |
+| input gradient | 1.74–1.77x | 1.60–1.72x |
+| weight gradient | 3.80–3.87x | 3.09–3.28x |
 
 Depthwise convs are about 3% of folo-n's conv time in inference and 2% in training, so the detector as a whole hardly
 changes. `cargo bench -p folo-core --bench conv -- dw` times one build on such shapes.
