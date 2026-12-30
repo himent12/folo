@@ -208,7 +208,7 @@ fn plan_replays_long_keys_many_outputs_and_reuses_dynamic_binds() {
 }
 
 #[test]
-fn plan_replay_single_submit_and_detects_mutations() {
+fn plan_replay_starts_the_gpu_early_and_detects_mutations() {
     let Some((ctx, d)) = register_private_dev(13) else { return };
     let _g = no_grad();
     let (x, w, w2, plans) = (
@@ -223,7 +223,8 @@ fn plan_replay_single_submit_and_detects_mutations() {
     let run = |key: u64, wt: &Tensor| vals(&run_w(&plans, key, &x, wt, |x| chain(x, wt)));
     (0..3).for_each(|_| assert_eq!(run(1, &w), [90.0, 91.0, 92.0, 93.0]));
     assert_eq!(plans.replays(), 1);
-    for (interval, expect_subs) in [(None, 1u64), (Some(64), 3)] {
+    // 90 dispatches after a wait: 16, 32, then the rest with the readback. An interval caps the pieces.
+    for (interval, expect_subs) in [(None, 3u64), (Some(24), 5), (Some(1024), 3)] {
         if let Some(n) = interval {
             ctx.set_flush_interval(n);
         }
@@ -647,7 +648,7 @@ fn plan_n_way_dynamic_binds_eager_head_start_and_vram_scaled_limits() {
     assert!(!ctx.plan_dynamic_bind_holds_id(disc_id));
     drop((_fresh, p_press, big_x, big_w));
 
-    // 8. Crossing a submission boundary inside replay with explicit `set_flush_interval(64)` preserves `b.limit`.
+    // 8. Crossing a submission boundary inside a replay preserves `b.limit`.
     ctx.set_flush_interval(64);
     let p_lim = ForwardPlans::new();
     let chain17 = |x: &Tensor| -> Result<Vec<Tensor>> {

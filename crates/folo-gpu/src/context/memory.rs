@@ -1,11 +1,15 @@
 //! Device memory: buffer-pool allocation, uploads (direct, staged, reused staging), static caches, and reclamation.
 
 use std::hash::Hasher as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::binds::Fx;
-use super::{AnchorCache, AnchorEntry, GpuContext, MAX_ANCHOR_CACHE, STAGING_KEEP, Staged, StaticCacheEntry};
+use super::wait::{DeviceLoss, lost};
+use super::{
+    AnchorCache, AnchorEntry, GpuContext, MAX_ANCHOR_CACHE, STAGING_KEEP, Staged, StagingFree,
+    StaticCacheEntry,
+};
 use crate::error::{GpuError, Result};
 use crate::lock_unpoison;
 use crate::memory_budget::{
@@ -39,6 +43,37 @@ fn touch_static<T: std::any::Any + Send + Sync>(
 
 fn alloc_kind(usage: wgpu::BufferUsages) -> AllocationKind {
     if usage.contains(wgpu::BufferUsages::STORAGE) { AllocationKind::Storage } else { AllocationKind::Buffer }
+}
+
+/// Maps `buf` again once the GPU is done with it and returns it to the staging free list.
+pub(super) fn recycle_staging(
+    free: &Arc<Mutex<StagingFree>>,
+    loss: &Mutex<DeviceLoss>,
+    buf: wgpu::Buffer,
+    generation: u64,
+) {
+    if lost(loss) {
+        return;
+    }
+    let free = free.clone();
+    {
+        let mut st = free.lock().expect("staging lock");
+        if st.generation != generation {
+            return;
+        }
+        st.in_flight += 1;
+    }
+    let again = buf.clone();
+    buf.slice(..).map_async(wgpu::MapMode::Write, move |mapped| {
+        let mut free = free.lock().expect("staging lock");
+        free.in_flight = free.in_flight.saturating_sub(1);
+        if mapped.is_ok() && free.generation == generation {
+            if free.bufs.len() == STAGING_KEEP {
+                free.bufs.remove(0);
+            }
+            free.bufs.push(again);
+        }
+    });
 }
 
 impl GpuContext {
@@ -325,6 +360,7 @@ impl GpuContext {
         )?;
         if !words.is_empty() {
             let _write = self.device_use()?;
+            // No drain: no queued batch can use a buffer made just above.
             self.inner.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&words));
         }
         let mut cache = lock_unpoison(&self.inner.anchors);
@@ -445,9 +481,7 @@ impl GpuContext {
             if evicted > 0 {
                 self.inner.vram.pressure_trims.fetch_add(1, Ordering::Relaxed);
                 self.sweep_binds_locked(&mut b);
-                if b.encoder.is_some() {
-                    self.submit(&mut b);
-                }
+                self.submit(&mut b);
             }
             (evicted, over_soft_live)
         };
@@ -509,8 +543,10 @@ impl GpuContext {
 
     /// Start pending native queue writes without waiting or submitting the open
     /// compute batch. Use once after a group of uploads that may have no later dispatch.
+    /// Batches already handed to the submission threads go first.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit_uploads(&self) -> Result<()> {
+        self.drain_submits();
         let _access = self.device_use()?;
         self.inner.queue.submit([]);
         self.inner.stats.submissions.fetch_add(1, Ordering::Relaxed);
@@ -526,7 +562,7 @@ impl GpuContext {
 
     fn take_staging(&self, class: u64, label: &'static str) -> Result<(wgpu::Buffer, u64)> {
         self.check_lost()?;
-        let pop = |free: &mut super::StagingFree| {
+        let pop = |free: &mut StagingFree| {
             free.bufs.iter().position(|b| b.size() == class).map(|i| free.bufs.swap_remove(i))
         };
         let (reused, try_poll, generation) = {
@@ -562,28 +598,7 @@ impl GpuContext {
     }
 
     pub(super) fn recycle_staging(&self, buf: wgpu::Buffer, generation: u64) {
-        if self.is_lost() {
-            return;
-        }
-        let free = self.inner.staging.clone();
-        {
-            let mut st = free.lock().expect("staging lock");
-            if st.generation != generation {
-                return;
-            }
-            st.in_flight += 1;
-        }
-        let again = buf.clone();
-        buf.slice(..).map_async(wgpu::MapMode::Write, move |mapped| {
-            let mut free = free.lock().expect("staging lock");
-            free.in_flight = free.in_flight.saturating_sub(1);
-            if mapped.is_ok() && free.generation == generation {
-                if free.bufs.len() == STAGING_KEEP {
-                    free.bufs.remove(0);
-                }
-                free.bufs.push(again);
-            }
-        });
+        recycle_staging(&self.inner.staging, &self.inner.lost, buf, generation);
     }
 
     fn stage_aligned<R>(

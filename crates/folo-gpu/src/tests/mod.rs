@@ -24,6 +24,8 @@ mod reduce;
 mod rng;
 mod runtime;
 mod sites;
+#[cfg(not(target_arch = "wasm32"))]
+mod submit;
 mod vision;
 
 use std::cell::Cell;

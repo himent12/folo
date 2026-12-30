@@ -292,7 +292,8 @@ is built in. Autograd is define-by-run with dense slot-indexed reverse traversal
 The wgpu backend ([GPU.md](GPU.md)).
 - One `GpuContext` per adapter (Vulkan / DX12 / Metal natively; WebGPU in the browser through wasm), with an
   `FxHash`-indexed size-class buffer pool to avoid allocation churn and command batching with compute-pass pipeline
-  deduplication, so a forward pass is a few submissions, not hundreds. Forward plans (`folo_gpu::ForwardPlans`) record
+  deduplication, so a forward pass is a few submissions, not hundreds. Natively, full batches are encoded and submitted
+  in stream order by two submission threads while the caller goes on. Forward plans (`folo_gpu::ForwardPlans`) record
   an inference call once (a forward, or the whole device side of candidate-first prediction) and replay it as a flat list
   of dispatches over buffers the plan owns, bit-identically, retired when a listed tensor changes; `Predictor` turns
   them on for its model.
