@@ -145,3 +145,7 @@ harness = false
 [[bench]]
 name = "optim_step"
 harness = false
+
+[[bench]]
+name = "cdn_loss"
+harness = false
