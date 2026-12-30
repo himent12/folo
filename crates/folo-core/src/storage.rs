@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use half::f16;
 
+use crate::shared::{Shared, recycle};
 use crate::{DType, Device, Error, Result};
 
 /// A host buffer of one dtype.
@@ -189,7 +190,7 @@ pub(crate) fn write_epoch() -> u64 {
 pub(crate) struct StorageCell {
     data: RwLock<Storage>,
     derived: Derived,
-    f16_cache: Mutex<Option<(u64, Arc<StorageCell>)>>,
+    f16_cache: Mutex<Option<(u64, Shared<StorageCell>)>>,
     has_f16: AtomicBool,
     version: AtomicU64,
     write_gen: AtomicU64,
@@ -197,9 +198,19 @@ pub(crate) struct StorageCell {
     dtype: AtomicU8,
 }
 
+recycle!(StorageCell);
+
 const DTYPES: [DType; 5] = [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64];
+/// Index of `d` in [`DTYPES`].
+#[inline]
 fn encode_dtype(d: DType) -> u8 {
-    DTYPES.iter().position(|&x| x == d).expect("dtype") as u8
+    match d {
+        DType::F32 => 0,
+        DType::F16 => 1,
+        DType::U8 => 2,
+        DType::U32 => 3,
+        DType::I64 => 4,
+    }
 }
 fn encode_device(d: Device) -> u64 {
     match d {
@@ -263,11 +274,11 @@ impl StorageCell {
         }
     }
 
-    fn lock_f16(&self) -> std::sync::MutexGuard<'_, Option<(u64, Arc<StorageCell>)>> {
+    fn lock_f16(&self) -> std::sync::MutexGuard<'_, Option<(u64, Shared<StorageCell>)>> {
         self.f16_cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn hit_f16(slot: &Option<(u64, Arc<StorageCell>)>, ver: u64) -> Option<&Arc<StorageCell>> {
+    fn hit_f16(slot: &Option<(u64, Shared<StorageCell>)>, ver: u64) -> Option<&Shared<StorageCell>> {
         slot.as_ref().filter(|(v, c)| *v == ver && c.version() == 0).map(|(_, c)| c)
     }
 
@@ -297,7 +308,7 @@ impl StorageCell {
         if self.version() != expected_ver || Self::hit_f16(&slot, expected_ver).is_some() {
             return false;
         }
-        *slot = Some((expected_ver, Arc::new(StorageCell::new(storage))));
+        *slot = Some((expected_ver, Shared::new(StorageCell::new(storage))));
         self.has_f16.store(true, Ordering::Release);
         true
     }
@@ -306,14 +317,14 @@ impl StorageCell {
         &self,
         _guard: &RwLockReadGuard<'_, Storage>,
         make: impl FnOnce() -> Result<Storage>,
-    ) -> Result<Arc<StorageCell>> {
+    ) -> Result<Shared<StorageCell>> {
         let ver = self.version();
         if self.has_f16.load(Ordering::Acquire)
             && let Some(c) = Self::hit_f16(&self.lock_f16(), ver).cloned()
         {
             return Ok(c);
         }
-        let f16_cell = Arc::new(StorageCell::new(make()?));
+        let f16_cell = Shared::new(StorageCell::new(make()?));
         let mut slot = self.lock_f16();
         if let Some(c) = Self::hit_f16(&slot, ver).cloned() {
             return Ok(c);

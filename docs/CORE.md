@@ -118,7 +118,9 @@ GEMM driver takes its operands as `&dyn Operand` for the same reason. Keep new k
   (`map.ow == map.wp`) and compact 8×8 and 16×16 panels write directly into the destination buffer.
 - Register epilogues (`RegEpi`) fuse bias plus identity, SiLU, ReLU, LeakyReLU, or Hardswish directly onto the
   micro-kernel accumulators before storing; other activations run as a pass over each finished row segment in cache.
-- A batched `matmul` splits the pool between its matrices.
+- A batched `matmul` splits the pool between its matrices. Below `PAR_FLOPS` for the whole batch it stays on the
+  calling thread: handing work to the pool costs about 20 µs in a tight loop and 60 to 80 µs between other ops, and
+  four 32 × 32 products take 3 (i7-14700KF).
 
 ### conv2d forward
 - conv2d (any kernel, stride, padding or dilation, not depthwise) never builds an im2col matrix: the input is copied
@@ -1321,8 +1323,8 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
 
 ## Autograd
 - Define-by-run, reverse mode. An op whose input requires grad records a node (`SmallVec` of storage-free `GraphEdge`s,
-  plus a `BackwardState` holding saved `(Arc<StorageCell>, version)` cells and a backward closure built from ordinary
-  tensor ops) on the result. Non-leaf edges retain only `Arc<Node>`, and leaf edges hold a `Weak<TensorInner>` plus
+  plus a `BackwardState` holding saved `(Shared<StorageCell>, version)` cells and a backward closure built from ordinary
+  tensor ops) on the result. Non-leaf edges retain only `Shared<Node>`, and leaf edges hold a `WeakShared<TensorInner>` plus
   forward-time `initial_req` so graph topology never pins input `StorageCell`s; live leaf edges still observe
   `set_requires_grad(false)` (suppressing gradient delivery) and in-place `to_dtype_()` / `to_device_()` (failing
   with `Error::Autograd` on gradient mismatch), while enabling `set_requires_grad(true)` after forward never
@@ -1343,9 +1345,19 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
   progressively along the reverse walk. Each visited node can be consumed at most once: running backward again on a
   clone or another root sharing an already-consumed node returns `Error::Autograd`. A node that nothing else holds is
   freed as soon as it has run, and its state is taken without a lock.
-- Graph teardown is iterative (`Arc::into_inner` in `Node::drop`, so deep graphs do not overflow the stack even under
-  concurrent drops). `Tensor::storage_ref_count()` reports the live `Arc<StorageCell>` handle count (tensors, views,
+- Graph teardown is iterative (`Shared::into_inner` in `Node::drop`, so deep graphs do not overflow the stack even under
+  concurrent drops). `Tensor::storage_ref_count()` reports the live `Shared<StorageCell>` handle count (tensors, views,
   and saved autograd nodes sharing that storage).
+- **Reused handles.** A step of an RL or DiT model makes thousands of tensors, storage cells and nodes. They are held by
+  `Shared` (`src/shared.rs`), an `Arc` whose emptied allocation goes on a free list of the thread that dropped the last
+  handle, where the next value of that type finds it. An allocation that a weak handle can still reach is never reused.
+  A list grows to the number of values that were alive at once and stops at 4,096, about 3 MB per thread for the three
+  types. Backward closures of up to 128 bytes live in their node (`src/closure.rs`) and need no allocation either.
+- A backward closure keeps an input it reads with `Tensor::captured()`, which shares the handle of another op's result
+  and detaches a leaf. Everything else a closure keeps (its own output, a cast copy) must be `detach()`ed, or it holds
+  its graph from inside.
+- `mean` records one node, not a sum, a scale and two casts. Its value and gradient run the same kernels in the same
+  order as before, so the bits are those of the composite.
 - A thread-local `no_grad()` guard disables recording (`enable_grad()` / `with_grad()` temporarily re-enable it).
 - `folo_core::checkpoint(inputs, params, f)` trades compute for memory by running `f` under `no_grad` during the
   forward pass and recomputing it under `with_grad` + saved `with_autocast` on backward, verifying leaf params,
@@ -1362,7 +1374,9 @@ benchmark variants ([BENCH.md](BENCH.md)) take no approximation from libm and ar
 
 `cargo bench -p folo-core --bench autograd_tape` measures what recording and walking a graph costs the host. It runs
 on a backend that allocates real shapes and computes nothing, so its times, allocation counts and peak device bytes
-belong to the tape and not to the kernels.
+belong to the tape and not to the kernels. `--bench small_ops` does the same for graphs of small tensors (an RL
+actor and critic loss, DiT blocks over 16 tokens, chains of views, many small loss terms), then runs them on the CPU
+and prints a hash of the loss and gradient bits, to compare two builds.
 
 ## In-place updates
 In-place updates for optimizers (`sub_assign`, `add_scaled_assign`, `copy_from`, `fill_assign`, `update_f32`, ...)

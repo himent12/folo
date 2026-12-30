@@ -109,7 +109,7 @@ impl Tensor {
                 out.maybe_track_none(name, &[self], || |g: &Tensor| Ok(grads![Some(g.zeros_like()?)]))
             }
             _ => out.maybe_track_only_saved(name, &[self], &[self], || {
-                let x = self.detach();
+                let x = self.captured();
                 move |g| Ok(grads![Some(x.unary_grad(op, g)?)])
             }),
         })
@@ -168,8 +168,8 @@ impl Tensor {
                     saved.push(self);
                 }
                 out.maybe_track_only_saved(name, &[self, other], &saved, || {
-                    let ga_ctx = need_a.then(|| (self.shape().clone(), other.detach()));
-                    let gb_ctx = need_b.then(|| (other.shape().clone(), self.detach()));
+                    let ga_ctx = need_a.then(|| (self.shape().clone(), other.captured()));
+                    let gb_ctx = need_b.then(|| (other.shape().clone(), self.captured()));
                     move |g| {
                         let ga = ga_ctx.as_ref().map(|(s, y)| g.mul(y)?.sum_to(s)).transpose()?;
                         let gb = gb_ctx.as_ref().map(|(s, x)| g.mul(x)?.sum_to(s)).transpose()?;
@@ -184,8 +184,8 @@ impl Tensor {
                 }
                 out.maybe_track_only_saved(name, &[self, other], &saved, || {
                     let sa = need_a.then(|| self.shape().clone());
-                    let gb_ctx = need_b.then(|| (other.shape().clone(), self.detach()));
-                    let y = other.detach();
+                    let gb_ctx = need_b.then(|| (other.shape().clone(), self.captured()));
+                    let y = other.captured();
                     move |g| {
                         let ga = sa.as_ref().map(|s| g.div(&y)?.sum_to(s)).transpose()?;
                         let gb = gb_ctx
@@ -197,7 +197,7 @@ impl Tensor {
                 })
             }
             _ => out.maybe_track_only_saved(name, &[self, other], &[self, other], || {
-                let (x, y) = (self.detach(), other.detach());
+                let (x, y) = (self.captured(), other.captured());
                 move |g| binary_backward(op, &x, &y, need_a, need_b, g)
             }),
         })

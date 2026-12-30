@@ -19,7 +19,7 @@ mod view;
 mod vision;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLockReadGuard};
+use std::sync::RwLockReadGuard;
 
 use smallvec::SmallVec;
 
@@ -27,6 +27,7 @@ pub use fused::BatchNormTrain;
 
 use crate::autograd::is_grad_enabled;
 use crate::backend::View;
+use crate::shared::Shared;
 use crate::storage::StorageCell;
 use crate::{DType, Device, Error, Layout, Result, Shape, Storage, Tensor};
 
@@ -36,11 +37,11 @@ macro_rules! grads {
 }
 pub(crate) use grads;
 
-fn dedup_cells<'a>(ts: &[&'a Tensor]) -> (SmallVec<[&'a Arc<StorageCell>; 4]>, SmallVec<[usize; 8]>) {
-    let (mut cells, mut idx): (SmallVec<[&Arc<StorageCell>; 4]>, SmallVec<[usize; 8]>) =
+fn dedup_cells<'a>(ts: &[&'a Tensor]) -> (SmallVec<[&'a Shared<StorageCell>; 4]>, SmallVec<[usize; 8]>) {
+    let (mut cells, mut idx): (SmallVec<[&Shared<StorageCell>; 4]>, SmallVec<[usize; 8]>) =
         (SmallVec::new(), SmallVec::with_capacity(ts.len()));
     for t in ts {
-        idx.push(match cells.iter().position(|c| Arc::ptr_eq(c, t.cell())) {
+        idx.push(match cells.iter().position(|c| Shared::ptr_eq(c, t.cell())) {
             Some(j) => j,
             None => {
                 cells.push(t.cell());
@@ -55,7 +56,7 @@ fn build_views<'a>(
     ts: &[&'a Tensor],
     idx: &[usize],
     guards: &'a [RwLockReadGuard<'a, Storage>],
-    cells: &[&'a Arc<StorageCell>],
+    cells: &[&'a Shared<StorageCell>],
 ) -> SmallVec<[View<'a>; 8]> {
     ts.iter().zip(idx).map(|(t, &i)| View::of_cell(&guards[i], t.layout(), cells[i].derived())).collect()
 }
@@ -66,12 +67,16 @@ pub(crate) fn with_views<R, const N: usize>(
     layouts: [&Layout; N],
     f: impl FnOnce([View<'_>; N]) -> R,
 ) -> R {
+    if let ([t], [l]) = (ts.as_slice(), layouts.as_slice()) {
+        let g = t.cell().read();
+        return f(std::array::from_fn(|_| View::of_cell(&g, l, t.cell().derived())));
+    }
     if N == 2
         && let [t0, t1] = ts.as_slice()
         && let [l0, l1] = layouts.as_slice()
     {
         let (c0, c1) = (t0.cell(), t1.cell());
-        if Arc::ptr_eq(c0, c1) {
+        if Shared::ptr_eq(c0, c1) {
             let g0 = c0.read();
             return f(std::array::from_fn(|i| {
                 View::of_cell(&g0, if i == 0 { l0 } else { l1 }, c0.derived())
@@ -116,7 +121,7 @@ pub(crate) fn dedup_read_guards<'a>(
 ) -> (Vec<RwLockReadGuard<'a, Storage>>, Vec<usize>) {
     let (mut slot, mut guards, mut ids) = (HashMap::new(), Vec::new(), Vec::new());
     for t in ts {
-        ids.push(*slot.entry(Arc::as_ptr(t.cell())).or_insert_with(|| {
+        ids.push(*slot.entry(Shared::as_ptr(t.cell())).or_insert_with(|| {
             guards.push(t.cell().read());
             guards.len() - 1
         }));
@@ -252,7 +257,7 @@ pub(super) fn cast_conv_wb_f16(weight: &Tensor, bias: Option<&Tensor>) -> Result
     crate::with_no_grad(|| Ok((weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)))
 }
 
-pub(super) type SavedCells = SmallVec<[(Arc<StorageCell>, u64); 2]>;
+pub(super) type SavedCells = SmallVec<[(Shared<StorageCell>, u64); 2]>;
 
 /// Save `x` (when `w_req`) and `w16`/`weight` (when `x_req`) for conv2d-family backward closures.
 pub(super) fn save_conv_inputs(
@@ -337,8 +342,8 @@ pub(crate) fn check_inplace_grad<'a>(
 }
 
 /// Append `t`'s `(cell, version)` snapshot to `saved` if its storage cell is not already present.
-pub(super) fn push_unique_cell(saved: &mut SmallVec<[(Arc<StorageCell>, u64); 2]>, t: &Tensor) {
-    if !saved.iter().any(|(c, _)| Arc::ptr_eq(c, t.cell())) {
+pub(super) fn push_unique_cell(saved: &mut SmallVec<[(Shared<StorageCell>, u64); 2]>, t: &Tensor) {
+    if !saved.iter().any(|(c, _)| Shared::ptr_eq(c, t.cell())) {
         saved.push(t.saved_cell());
     }
 }
@@ -346,7 +351,7 @@ pub(super) fn push_unique_cell(saved: &mut SmallVec<[(Arc<StorageCell>, u64); 2]
 pub(crate) fn all_unique_cells<'a>(ts: impl IntoIterator<Item = &'a Tensor>) -> bool {
     let (mut buf, mut len, mut set) = ([std::ptr::null::<StorageCell>(); 8], 0, None);
     for t in ts {
-        let p = Arc::as_ptr(t.cell());
+        let p = Shared::as_ptr(t.cell());
         if let Some(s) = set.as_mut() {
             if !HashSet::insert(s, p) {
                 return false;

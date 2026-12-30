@@ -1,7 +1,5 @@
 //! Fused kernels behind optional `Backend` hooks (conv+bias+act, train-mode BatchNorm, optimizer/scaler ops).
 
-use std::sync::Arc;
-
 use smallvec::SmallVec;
 
 use super::{
@@ -11,6 +9,7 @@ use super::{
 };
 use crate::autograd::is_grad_enabled;
 use crate::backend::{Conv2dParams, NormReduce, OptimItem, OptimStep, RunningUpdate, UnaryOp, View};
+use crate::shared::Shared;
 use crate::{DType, Device, Error, Result, Shape, Storage, Tensor};
 
 /// Output and per-channel statistics returned by [`Tensor::batch_norm_act_train`].
@@ -621,8 +620,8 @@ impl Tensor {
             return Ok(false);
         }
         let mut seen = std::collections::HashSet::with_capacity(targets.len());
-        if !targets.iter().all(|t| seen.insert(Arc::as_ptr(t.cell())))
-            || grads.iter().any(|g| seen.contains(&Arc::as_ptr(g.cell())))
+        if !targets.iter().all(|t| seen.insert(Shared::as_ptr(t.cell())))
+            || grads.iter().any(|g| seen.contains(&Shared::as_ptr(g.cell())))
         {
             return Ok(false);
         }
@@ -683,8 +682,8 @@ impl Tensor {
             return Ok(false);
         }
         let mut seen = std::collections::HashSet::with_capacity(targets.len());
-        if !targets.iter().all(|t| seen.insert(Arc::as_ptr(t.cell())))
-            || grads.iter().any(|g| seen.contains(&Arc::as_ptr(g.cell())))
+        if !targets.iter().all(|t| seen.insert(Shared::as_ptr(t.cell())))
+            || grads.iter().any(|g| seen.contains(&Shared::as_ptr(g.cell())))
         {
             return Ok(false);
         }

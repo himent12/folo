@@ -435,7 +435,7 @@ impl Tensor {
             saved.push(m.saved_cell());
         }
         saved.push(rstd.saved_cell());
-        let (x, w_inp, b_inp) = (self.detach(), weight.cloned(), bias.cloned());
+        let (x, w_inp, b_inp) = (self.captured(), weight.cloned(), bias.cloned());
         Ok(out.track_saved_cells(op, &ts, saved, move |g| {
             let f32_on_f16 = check_bwd_grad_f16(&x, g, op)?;
             let need_w = w_inp.as_ref().is_some_and(Tensor::requires_grad);

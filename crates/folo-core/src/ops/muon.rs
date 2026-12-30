@@ -1,10 +1,10 @@
 //! MuSGD's fused Muon update ([`Tensor::muon_step_many_`]), behind `Backend::muon_step_many`.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use super::{check_inplace_grad, dedup_read_guards, with_write_unversioned};
 use crate::backend::View;
+use crate::shared::Shared;
 use crate::{DType, Error, Result, Storage, Tensor};
 
 /// One matrix (or depthwise channel bank) of [`crate::backend::Backend::muon_step_many`].
@@ -245,8 +245,8 @@ impl Tensor {
             }
         }
         let mut written = HashSet::with_capacity(if normuon_vs.is_some() { 2 * n } else { n });
-        if !params.iter().copied().chain(v_iter).all(|t| written.insert(Arc::as_ptr(t.cell())))
-            || momenta.iter().chain(grads).any(|t| written.contains(&Arc::as_ptr(t.cell())))
+        if !params.iter().copied().chain(v_iter).all(|t| written.insert(Shared::as_ptr(t.cell())))
+            || momenta.iter().chain(grads).any(|t| written.contains(&Shared::as_ptr(t.cell())))
         {
             return Ok(false);
         }

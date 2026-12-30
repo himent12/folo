@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
-use crate::autograd::{self, BackwardFn, Grads, GraphEdge, InputGrads, Node};
+use crate::autograd::{self, Grads, GraphEdge, InputGrads, Node};
 use crate::backend::{self, Backend, View};
+use crate::closure::BackwardFn;
 use crate::rng::Rng;
+use crate::shared::{Shared, recycle};
 use crate::storage::StorageCell;
 use crate::{CpuStorage, DType, Device, Element, Error, Layout, Result, Shape, Storage};
 
@@ -22,19 +24,21 @@ impl TensorId {
     }
 }
 
-fn push_saved_unique(dst: &mut SmallVec<[(Arc<StorageCell>, u64); 2]>, item: (Arc<StorageCell>, u64)) {
-    if !dst.iter().any(|(c, _)| Arc::ptr_eq(c, &item.0)) {
+fn push_saved_unique(dst: &mut SmallVec<[(Shared<StorageCell>, u64); 2]>, item: (Shared<StorageCell>, u64)) {
+    if !dst.iter().any(|(c, _)| Shared::ptr_eq(c, &item.0)) {
         dst.push(item);
     }
 }
 
 pub(crate) struct TensorInner {
     id: TensorId,
-    storage: Arc<StorageCell>,
+    storage: Shared<StorageCell>,
     layout: Layout,
     requires_grad: AtomicBool,
-    node: Option<Arc<Node>>,
+    node: Option<Shared<Node>>,
 }
+
+recycle!(TensorInner, weak);
 
 impl TensorInner {
     #[inline]
@@ -53,9 +57,34 @@ impl TensorInner {
     }
 }
 
+/// The backend of a tensor's device. The CPU one is a constant, so ops on small CPU tensors need not count references
+/// to it on a cache line that all threads share.
+pub(crate) enum BackendRef {
+    Cpu,
+    Device(Arc<dyn Backend>),
+}
+
+impl BackendRef {
+    #[inline]
+    fn of(device: Device) -> Result<Self> {
+        if device.is_cpu() { Ok(Self::Cpu) } else { backend::backend(device).map(Self::Device) }
+    }
+}
+
+impl std::ops::Deref for BackendRef {
+    type Target = dyn Backend;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Cpu => &crate::cpu::CpuBackend,
+            Self::Device(b) => &**b,
+        }
+    }
+}
+
 /// An n-dimensional array with autograd (cheap `Arc` handle; ops return `Result`).
 #[derive(Clone)]
-pub struct Tensor(pub(crate) Arc<TensorInner>);
+pub struct Tensor(pub(crate) Shared<TensorInner>);
 
 macro_rules! tensor_fns {
     ($($($doc:literal)? $vis:vis fn $name:ident $(<$($g:ident : $b:path),*>)? ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
@@ -87,8 +116,8 @@ macro_rules! track_wrappers {
 }
 
 impl Tensor {
-    pub(crate) fn from_cell(storage: Arc<StorageCell>, layout: Layout) -> Tensor {
-        Tensor(Arc::new(TensorInner {
+    pub(crate) fn from_cell(storage: Shared<StorageCell>, layout: Layout) -> Tensor {
+        Tensor(Shared::new(TensorInner {
             id: TensorId::next(),
             storage,
             layout,
@@ -112,7 +141,7 @@ impl Tensor {
 
     pub(crate) fn make(storage: Storage, shape: Shape) -> Tensor {
         debug_assert_eq!(storage.len(), shape.numel());
-        Self::from_cell(Arc::new(StorageCell::new(storage)), Layout::contiguous(shape))
+        Self::from_cell(Shared::new(StorageCell::new(storage)), Layout::contiguous(shape))
     }
 
     tensor_fns! {
@@ -130,12 +159,12 @@ impl Tensor {
         "Ones with this tensor's shape, dtype and device." pub fn ones_like(&self) -> Result<Tensor> { self.full_like(1.0) }
         "`value` everywhere, with this tensor's shape, dtype and device." pub fn full_like(&self, value: f64) -> Result<Tensor> { Self::full_with(self.shape(), value, self.dtype(), self.device()) }
         "Size of dimension `d` (negative counts from the end)." pub fn dim(&self, d: impl crate::Dim) -> Result<usize> { self.shape().dim(d) }
-        "True if `self` and `other` share a storage buffer." pub fn same_storage(&self, other: &Tensor) -> bool { Arc::ptr_eq(&self.0.storage, &other.0.storage) }
-        "Opaque storage identity (`Arc::as_ptr` on the inner storage cell; no lock acquired). Only valid for comparing concurrently live tensors; a dropped storage's address may be reused by a later allocation." pub fn storage_ptr_id(&self) -> usize { Arc::as_ptr(&self.0.storage) as usize }
+        "True if `self` and `other` share a storage buffer." pub fn same_storage(&self, other: &Tensor) -> bool { Shared::ptr_eq(&self.0.storage, &other.0.storage) }
+        "Opaque storage identity (the address of the inner storage cell; no lock acquired). Only valid for comparing concurrently live tensors; a dropped storage's address may be reused by a later allocation." pub fn storage_ptr_id(&self) -> usize { Shared::as_ptr(&self.0.storage) as usize }
         "Mark this leaf as requiring grad and return it." pub fn requires_grad_(self) -> Tensor { self.set_requires_grad(true); self }
         "New tensor sharing the data, cut from the graph." pub fn detach(&self) -> Tensor { self.with_layout(self.0.layout.clone()) }
         "Reverse-mode gradients seeded with `grad` (same shape as `self`)." pub fn backward_with(&self, grad: &Tensor) -> Result<Grads> { autograd::backward(self, grad.detach()) }
-        pub(crate) fn backend(&self) -> Result<Arc<dyn Backend>> { backend::backend(self.device()) }
+        pub(crate) fn backend(&self) -> Result<BackendRef> { BackendRef::of(self.device()) }
         "Elements in row-major order as host data (downloads from device if needed)." pub fn to_cpu_storage(&self) -> Result<CpuStorage> { let b = self.backend()?; self.with_view(|v| b.download(v)) }
     }
 
@@ -290,17 +319,17 @@ impl Tensor {
         "True if this tensor was not produced by a recorded op." pub fn is_leaf(&self) -> bool { self.0.node.is_none() }
         "Name of the op that produced this tensor, if recorded." pub fn grad_fn_name(&self) -> Option<&'static str> { self.0.node.as_ref().map(|n| n.op) }
         "Storage mutation version, bumped by in-place writes and conversions." pub fn storage_version(&self) -> u64 { self.0.storage.version() }
-        "Number of live handles (tensors, views, and saved autograd nodes) sharing this storage." pub fn storage_ref_count(&self) -> usize { Arc::strong_count(&self.0.storage) }
+        "Number of live handles (tensors, views, and saved autograd nodes) sharing this storage." pub fn storage_ref_count(&self) -> usize { Shared::strong_count(&self.0.storage) }
         pub(crate) fn node(&self) -> Option<&Node> { self.0.node.as_deref() }
-        pub(crate) fn node_arc(&self) -> Option<Arc<Node>> { self.0.node.clone() }
-        pub(crate) fn cell(&self) -> &Arc<StorageCell> { &self.0.storage }
-        pub(crate) fn is_exclusive(&self) -> bool { Arc::strong_count(&self.0) == 1 && Arc::strong_count(&self.0.storage) == 1 }
-        pub(crate) fn saved_cell(&self) -> (Arc<StorageCell>, u64) { (self.0.storage.clone(), self.storage_version()) }
+        pub(crate) fn node_arc(&self) -> Option<Shared<Node>> { self.0.node.clone() }
+        pub(crate) fn cell(&self) -> &Shared<StorageCell> { &self.0.storage }
+        pub(crate) fn is_exclusive(&self) -> bool { Shared::strong_count(&self.0) == 1 && Shared::strong_count(&self.0.storage) == 1 }
+        pub(crate) fn saved_cell(&self) -> (Shared<StorageCell>, u64) { (self.0.storage.clone(), self.storage_version()) }
     }
 
     #[inline]
     pub(crate) fn is_uniquely_owned(&mut self) -> bool {
-        Arc::get_mut(&mut self.0).is_some_and(|inner| Arc::get_mut(&mut inner.storage).is_some())
+        Shared::get_mut(&mut self.0).is_some_and(|inner| Shared::get_mut(&mut inner.storage).is_some())
     }
 
     dims_n! {
@@ -373,7 +402,7 @@ impl Tensor {
         if !Self::needs_track(inputs) {
             return self;
         }
-        let mut cells: SmallVec<[(Arc<StorageCell>, u64); 2]> = SmallVec::with_capacity(
+        let mut cells: SmallVec<[(Shared<StorageCell>, u64); 2]> = SmallVec::with_capacity(
             (if include_inputs { inputs.len() } else { 0 }) + saved.len() + usize::from(include_self),
         );
         if include_inputs {
@@ -389,13 +418,24 @@ impl Tensor {
             push_saved_unique(&mut cells, c.saved_cell());
             c
         });
-        self.record(op, inputs, cells, Box::new(make_bw(out_copy)))
+        self.record(op, inputs, cells, BackwardFn::new(make_bw(out_copy)))
+    }
+
+    /// This op input as its backward closure keeps it: a tensor to read under `no_grad`.
+    ///
+    /// Shares the handle of a result instead of making a detached one. The node it came from is held by the op's
+    /// [`GraphEdge`] anyway. A leaf is always detached: it may start to require grad later, and the edges of other ops
+    /// must be able to tell when the caller has dropped it. Only for inputs: any other tensor would hold its graph from
+    /// inside the closure.
+    #[inline]
+    pub(crate) fn captured(&self) -> Tensor {
+        if self.is_leaf() { self.detach() } else { self.clone() }
     }
 
     /// `self` cut from the graph, reusing the handle when nothing else holds it.
     fn into_detached(mut self) -> Tensor {
         let plain =
-            Arc::get_mut(&mut self.0).is_some_and(|t| t.node.is_none() && !*t.requires_grad.get_mut());
+            Shared::get_mut(&mut self.0).is_some_and(|t| t.node.is_none() && !*t.requires_grad.get_mut());
         if plain { self } else { self.detach() }
     }
 
@@ -419,7 +459,8 @@ impl Tensor {
         for t in saved.iter().copied().chain(with_output.then_some(&output)) {
             push_saved_unique(&mut cells, t.saved_cell());
         }
-        output.record(name, inputs, cells, Box::new(move |g| Ok(SmallVec::from_vec(backward(g)?))))
+        let backward = move |g: &Tensor| Ok(SmallVec::from_vec(backward(g)?));
+        output.record(name, inputs, cells, BackwardFn::new(backward))
     }
 
     track_wrappers! {
@@ -525,7 +566,7 @@ impl Tensor {
         self,
         op: &'static str,
         inputs: &[&Tensor],
-        saved: SmallVec<[(Arc<StorageCell>, u64); 1]>,
+        saved: SmallVec<[(Shared<StorageCell>, u64); 1]>,
         backward: F,
     ) -> Tensor
     where
@@ -534,7 +575,7 @@ impl Tensor {
         if !Self::needs_track(inputs) {
             return self;
         }
-        let mut all_saved: SmallVec<[(Arc<StorageCell>, u64); 2]> =
+        let mut all_saved: SmallVec<[(Shared<StorageCell>, u64); 2]> =
             SmallVec::with_capacity(inputs.len() + saved.len());
         for &t in inputs {
             push_saved_unique(&mut all_saved, t.saved_cell());
@@ -542,7 +583,7 @@ impl Tensor {
         for s in saved {
             push_saved_unique(&mut all_saved, s);
         }
-        self.record(op, inputs, all_saved, Box::new(backward))
+        self.record(op, inputs, all_saved, BackwardFn::new(backward))
     }
 
     /// Attach a backward node using storage-free [`GraphEdge`]s and version-checking ONLY `saved`.
@@ -550,7 +591,7 @@ impl Tensor {
         self,
         op: &'static str,
         inputs: &[&Tensor],
-        saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
+        saved: SmallVec<[(Shared<StorageCell>, u64); 2]>,
         backward: F,
     ) -> Tensor
     where
@@ -559,7 +600,7 @@ impl Tensor {
         if !Self::needs_track(inputs) {
             return self;
         }
-        self.record(op, inputs, saved, Box::new(backward))
+        self.record(op, inputs, saved, BackwardFn::new(backward))
     }
 
     /// Attach the node of an op the caller found to need one ([`Tensor::needs_track`]).
@@ -567,12 +608,12 @@ impl Tensor {
         mut self,
         op: &'static str,
         inputs: &[&Tensor],
-        saved: SmallVec<[(Arc<StorageCell>, u64); 2]>,
+        saved: SmallVec<[(Shared<StorageCell>, u64); 2]>,
         backward: BackwardFn,
     ) -> Tensor {
         let edges = inputs.iter().map(|&t| GraphEdge::from_tensor(t)).collect();
-        let node = Arc::new(Node::new(op, edges, saved, backward));
-        if let Some(inner) = Arc::get_mut(&mut self.0)
+        let node = Shared::new(Node::new(op, edges, saved, backward));
+        if let Some(inner) = Shared::get_mut(&mut self.0)
             && inner.node.is_none()
             && !*inner.requires_grad.get_mut()
         {
@@ -580,7 +621,7 @@ impl Tensor {
             return self;
         }
         let inner = &self.0;
-        Tensor(Arc::new(TensorInner {
+        Tensor(Shared::new(TensorInner {
             id: TensorId::next(),
             storage: inner.storage.clone(),
             layout: inner.layout.clone(),
@@ -620,7 +661,7 @@ impl Tensor {
             {
                 continue;
             }
-            let ptr = Arc::as_ptr(&t.0.storage);
+            let ptr = Shared::as_ptr(&t.0.storage);
             if let Some(&(dev_idx, group_idx)) = seen.get(&ptr) {
                 if t.numel() > by_device[dev_idx].1[group_idx].numel() {
                     by_device[dev_idx].1[group_idx] = t;
@@ -643,7 +684,7 @@ impl Tensor {
             // Acquire read locks in canonical storage-pointer order so concurrent callers never deadlock,
             // while keeping `group` order for stable multi-tensor batching and bind-group reuse.
             let mut lock_order: Vec<usize> = (0..group.len()).collect();
-            lock_order.sort_unstable_by_key(|&i| Arc::as_ptr(&group[i].0.storage) as usize);
+            lock_order.sort_unstable_by_key(|&i| Shared::as_ptr(&group[i].0.storage) as usize);
             let mut guards: Vec<Option<std::sync::RwLockReadGuard<'_, Storage>>> =
                 (0..group.len()).map(|_| None).collect();
             for i in lock_order {
@@ -811,13 +852,13 @@ impl Tensor {
             return Err(self);
         }
         let expected_len = self.numel();
-        let Some(inner) = Arc::get_mut(&mut self.0) else {
+        let Some(inner) = Shared::get_mut(&mut self.0) else {
             return Err(self);
         };
         if inner.node.is_some() || *inner.requires_grad.get_mut() {
             return Err(self);
         }
-        let Some(cell) = Arc::get_mut(&mut inner.storage) else {
+        let Some(cell) = Shared::get_mut(&mut inner.storage) else {
             return Err(self);
         };
         let Some(vec) = cell.try_take_cpu_f32(expected_len) else {

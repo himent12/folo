@@ -1,15 +1,14 @@
 //! Reductions, softmax family and top-k.
 
-use super::{grads, opt_unsupported, with_views_of};
+use std::borrow::Cow;
+
+use super::{grads, opt_unsupported, with_views, with_views_of};
 use crate::backend::ReduceOp;
 use crate::shape::DimVec;
 use crate::{AllDims, DType, Dim, Dims, Error, Layout, Result, Shape, Tensor};
 
-fn merge_reduce_dims(src: &[usize], dims: &[usize]) -> (DimVec, DimVec, DimVec) {
-    let mut keep_shape: DimVec = src.iter().copied().collect();
-    for &d in dims {
-        keep_shape[d] = 1;
-    }
+/// `src` with every run of dims that are all reduced or all kept merged into one, and which of those are reduced.
+fn merge_reduce_dims(src: &[usize], dims: &[usize]) -> (Shape, DimVec) {
     let (mut merged, mut reduced, mut i) = (DimVec::new(), DimVec::new(), 0);
     while i < src.len() {
         let red = dims.contains(&i);
@@ -23,7 +22,20 @@ fn merge_reduce_dims(src: &[usize], dims: &[usize]) -> (DimVec, DimVec, DimVec) 
         }
         merged.push(size);
     }
-    (keep_shape, merged, reduced)
+    (Shape::from(merged), reduced)
+}
+
+/// `src` with `dims` at size 1 (`keepdim`) or left out.
+fn reduced_shape(src: &[usize], dims: &[usize], keepdim: bool) -> Shape {
+    let mut out = DimVec::new();
+    for (i, &d) in src.iter().enumerate() {
+        if !dims.contains(&i) {
+            out.push(d);
+        } else if keepdim {
+            out.push(1);
+        }
+    }
+    Shape::from(out)
 }
 
 macro_rules! reduce_fns {
@@ -33,20 +45,17 @@ macro_rules! reduce_fns {
 }
 
 impl Tensor {
-    fn merged_contiguous(&self, merged: DimVec) -> Result<Tensor> {
-        let x = if self.is_contiguous() { self.detach() } else { self.copy_contiguous()? };
-        let ms = Shape::from(merged);
-        Ok(x.with_layout(Layout::new(ms.clone(), ms.contiguous_strides(), x.layout().offset())))
+    /// `self` as a contiguous tensor to read through [`Layout`]s of other shapes: borrowed if it already is one.
+    fn contiguous_source(&self) -> Result<Cow<'_, Tensor>> {
+        Ok(if self.is_contiguous() { Cow::Borrowed(self) } else { Cow::Owned(self.copy_contiguous()?) })
     }
 
-    fn reduce_keepdim(&self, op: ReduceOp, dims: &[usize], name: &'static str) -> Result<Tensor> {
-        self.reduce_keepdim_as(op, dims, self.dtype(), name)
-    }
-
-    fn reduce_keepdim_as(
+    /// Reduce over the sorted `dims`, storing the result as `out_dtype` in the shape [`reduced_shape`] gives it.
+    fn reduce_dims(
         &self,
         op: ReduceOp,
         dims: &[usize],
+        keepdim: bool,
         out_dtype: DType,
         name: &'static str,
     ) -> Result<Tensor> {
@@ -58,30 +67,38 @@ impl Tensor {
                 self.detach().to_dtype(out_dtype)
             };
         }
-        let (b, (keep_shape, merged, reduced)) = (self.backend()?, merge_reduce_dims(self.dims(), dims));
-        let mut cur = self.merged_contiguous(merged)?;
-        let last = reduced.len() - 1;
-        for (i, &d) in reduced.iter().rev().enumerate() {
-            let step_out = if i == last {
+        let (b, (merged, reduced)) = (self.backend()?, merge_reduce_dims(self.dims(), dims));
+        let mut cur = self.contiguous_source()?;
+        let mut layout = Layout::contiguous_at(merged, cur.layout().offset());
+        for (i, &d) in reduced.iter().enumerate().rev() {
+            let step_out = if i == 0 {
                 out_dtype
             } else if op == ReduceOp::Sum && (cur.dtype() == DType::F16 || out_dtype == DType::F32) {
                 DType::F32
             } else {
                 cur.dtype()
             };
-            let s = cur.with_view(|v| b.reduce_as(op, v, d, step_out))?;
-            cur = Tensor::wrap(s, cur.shape().with_dim(d, 1), name)?;
+            let s = with_views([&*cur], [&layout], |[v]| b.reduce_as(op, v, d, step_out))?;
+            let shape = layout.shape().with_dim(d, 1);
+            if i == 0 {
+                return Tensor::wrap(s, reduced_shape(self.dims(), dims, keepdim), name);
+            }
+            layout = Layout::contiguous(shape.clone());
+            cur = Cow::Owned(Tensor::wrap(s, shape, name)?);
         }
-        Ok(cur.with_layout(Layout::contiguous(Shape::from(keep_shape))))
+        unreachable!("a non-empty list of dims merges into at least one")
+    }
+
+    /// The gradient of a sum: `self` with the reduced dims back at size 1 (`kept`), repeated over `shape` (a view).
+    fn spread(&self, kept: &Shape, shape: &Shape) -> Result<Tensor> {
+        match self.layout().reshape(kept) {
+            Some(l) => Ok(self.with_layout(l.broadcast_to(shape, "broadcast_to")?)),
+            None => self.reshape(kept)?.broadcast_to(shape),
+        }
     }
 
     fn finish_reduce(t: Tensor, dims: &[usize], keepdim: bool) -> Result<Tensor> {
-        if keepdim {
-            return Ok(t);
-        }
-        let nd: DimVec =
-            t.dims().iter().enumerate().filter(|(i, _)| !dims.contains(i)).map(|(_, &d)| d).collect();
-        t.reshape(Shape::from(nd))
+        if keepdim { Ok(t) } else { t.reshape(reduced_shape(t.dims(), dims, false)) }
     }
 
     fn sum_impl(
@@ -93,13 +110,13 @@ impl Tensor {
         cast_grad: bool,
     ) -> Result<Tensor> {
         let dims = dims.to_indices(self.rank(), op)?;
-        let kept = self.reduce_keepdim_as(ReduceOp::Sum, &dims, out_dtype, op)?;
-        let keep_shape = kept.shape().clone();
-        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_none(op, &[self], || {
+        let out = self.reduce_dims(ReduceOp::Sum, &dims, keepdim, out_dtype, op)?;
+        Ok(out.maybe_track_none(op, &[self], || {
             let (in_shape, in_dt) = (self.shape().clone(), self.dtype());
+            let kept = reduced_shape(self.dims(), &dims, true);
             move |g| {
                 let g_in = if cast_grad && g.dtype() != in_dt { g.to_dtype(in_dt)? } else { g.clone() };
-                Ok(grads![Some(g_in.reshape(&keep_shape)?.broadcast_to(&in_shape)?)])
+                Ok(grads![Some(g_in.spread(&kept, &in_shape)?)])
             }
         }))
     }
@@ -126,16 +143,26 @@ impl Tensor {
 
     /// Mean over `dims` (`F16` inputs are averaged in `F32` and rounded back).
     pub fn mean(&self, dims: impl Dims, keepdim: bool) -> Result<Tensor> {
-        let d = dims.to_indices(self.rank(), "mean")?;
+        const OP: &str = "mean";
+        let d = dims.to_indices(self.rank(), OP)?;
         let n: usize = d.iter().map(|&i| self.dims()[i]).product();
-        if self.dtype() == DType::F16 {
-            self.check_float("mean")?;
-            return self
-                .reduce_sum_as(&d, keepdim, DType::F32)?
-                .mul_scalar(1.0 / n.max(1) as f32)?
-                .to_dtype(DType::F16);
-        }
-        self.sum(&d, keepdim)?.mul_scalar(1.0 / n.max(1) as f32)
+        let (dt, scale) = (self.dtype(), 1.0 / n.max(1) as f32);
+        // One node for the sum, its scale and the casts around them.
+        let out = crate::with_no_grad(|| {
+            let sum = self.reduce_dims(ReduceOp::Sum, &d, keepdim, DType::F32, OP)?;
+            sum.mul_scalar(scale)?.to_dtype(dt)
+        })?;
+        Ok(out.maybe_track_none(OP, &[self], || {
+            let (in_shape, kept) = (self.shape().clone(), reduced_shape(self.dims(), &d, true));
+            move |g| {
+                let g = if dt == DType::F16 {
+                    g.to_dtype(DType::F32)?.mul_scalar(scale)?.to_dtype(dt)?
+                } else {
+                    g.mul_scalar(scale)?
+                };
+                Ok(grads![Some(g.spread(&kept, &in_shape)?)])
+            }
+        }))
     }
 
     /// Variance over `dims` (`unbiased` divides by `n - 1`; `F16` inputs run in `F32`).
@@ -148,14 +175,16 @@ impl Tensor {
         let n: usize = d.iter().map(|&i| self.dims()[i]).product();
         let denom = if unbiased { n.saturating_sub(1) } else { n };
         if !d.is_empty() && denom > 0 {
-            let (keep_shape, merged, reduced) = merge_reduce_dims(self.dims(), &d);
+            let (merged, reduced) = merge_reduce_dims(self.dims(), &d);
             if reduced.len() == 1 {
-                let (b, cur) = (self.backend()?, self.merged_contiguous(merged)?);
-                if let Some(s) = opt_unsupported(cur.with_view(|v| b.reduce_var(v, reduced[0], unbiased)))? {
-                    let keep_shape = Shape::from(keep_shape);
-                    let out = Self::finish_reduce(Tensor::wrap(s, keep_shape.clone(), "var")?, &d, keepdim)?;
+                let (b, cur) = (self.backend()?, self.contiguous_source()?);
+                let layout = Layout::contiguous_at(merged, cur.layout().offset());
+                let s = with_views([&*cur], [&layout], |[v]| b.reduce_var(v, reduced[0], unbiased));
+                if let Some(s) = opt_unsupported(s)? {
+                    let out = Tensor::wrap(s, reduced_shape(self.dims(), &d, keepdim), "var")?;
                     return Ok(out.maybe_track_only_saved("var", &[self], &[self], || {
-                        let (x_saved, scale) = (self.detach(), 2.0 / denom as f32);
+                        let (x_saved, scale) = (self.captured(), 2.0 / denom as f32);
+                        let keep_shape = reduced_shape(self.dims(), &d, true);
                         move |g| {
                             let raw = x_saved
                                 .sub(&x_saved.mean(&d, true)?)?
@@ -174,10 +203,10 @@ impl Tensor {
         if self.numel() == 0 {
             return Err(Error::invalid_shape(name, self.shape(), "cannot reduce an empty tensor"));
         }
-        let kept = self.reduce_keepdim(op, &dims, name)?;
-        let keep_shape = kept.shape().clone();
-        Ok(Self::finish_reduce(kept, &dims, keepdim)?.maybe_track_out(name, &[self], |out_copy| {
-            let (x, y) = (self.detach(), out_copy.with_layout(Layout::contiguous(keep_shape)));
+        let out = self.reduce_dims(op, &dims, keepdim, self.dtype(), name)?;
+        Ok(out.maybe_track_out(name, &[self], |out_copy| {
+            let keep_shape = reduced_shape(self.dims(), &dims, true);
+            let (x, y) = (self.captured(), out_copy.with_layout(Layout::contiguous(keep_shape)));
             move |g| {
                 let mask = x.eq(&y)?;
                 Ok(grads![Some(mask.mul(&g.reshape(y.shape())?.div(&mask.sum(&dims, true)?)?)?)])

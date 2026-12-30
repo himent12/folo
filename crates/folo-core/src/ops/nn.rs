@@ -149,8 +149,8 @@ impl Tensor {
         Ok(out.maybe_track_only_saved(OP, &[self, other], &saved, || {
             let (in_dt, dev) = (self.dtype(), self.device());
             let (x_shape, y_shape, y_rank) = (self.shape().clone(), other.shape().clone(), other.rank());
-            let sx = (alpha != 0.0 && y_req).then(|| self.detach());
-            let sy = (alpha != 0.0 && x_req).then(|| other.detach());
+            let sx = (alpha != 0.0 && y_req).then(|| self.captured());
+            let sy = (alpha != 0.0 && x_req).then(|| other.captured());
             move |g| {
                 if alpha == 0.0 {
                     let ga = x_req.then(|| Tensor::zeros_with(&x_shape, in_dt, dev)).transpose()?;
@@ -217,8 +217,8 @@ impl Tensor {
         }
         Ok(out.maybe_track_only_saved("matmul", &[self, other], &saved, || {
             let (x_shape, y_shape, y_rank) = (self.shape().clone(), other.shape().clone(), other.rank());
-            let sx = y_req.then(|| self.detach());
-            let sy = x_req.then(|| other.detach());
+            let sx = y_req.then(|| self.captured());
+            let sy = x_req.then(|| other.captured());
             move |g| {
                 let ga = sy.as_ref().map(|y| g.matmul_raw(&y.t()?)?.sum_to(&x_shape)).transpose()?;
                 let gb = sx
@@ -254,7 +254,7 @@ impl Tensor {
             x16.detach()
         });
         let sy16 = x_req.then(|| {
-            if !saved.iter().any(|(c, _)| std::sync::Arc::ptr_eq(c, y16.cell())) {
+            if !saved.iter().any(|(c, _)| crate::shared::Shared::ptr_eq(c, y16.cell())) {
                 saved.push(y16.saved_cell());
             }
             y16.detach()

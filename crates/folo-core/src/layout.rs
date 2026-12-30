@@ -31,6 +31,11 @@ impl Layout {
         Layout { strides: shape.contiguous_strides(), shape, offset: 0 }
     }
 
+    /// Row-major layout starting at `offset`.
+    pub(crate) fn contiguous_at(shape: Shape, offset: usize) -> Self {
+        Layout { strides: shape.contiguous_strides(), shape, offset }
+    }
+
     /// A layout from raw parts; caller must keep it inside storage bounds.
     pub fn new(shape: Shape, strides: DimVec, offset: usize) -> Self {
         assert_eq!(shape.rank(), strides.len(), "Layout::new: rank of shape and strides differ");

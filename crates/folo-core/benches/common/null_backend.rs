@@ -103,6 +103,11 @@ impl Backend for NullBackend {
     fn unary(&self, _op: UnaryOp, x: View<'_>) -> Result<Storage> { Ok(same(x)) }
     fn unary_backward(&self, _op: UnaryOp, x: View<'_>, _g: View<'_>) -> Result<Storage> { Ok(same(x)) }
     fn binary(&self, _op: BinaryOp, a: View<'_>, _b: View<'_>) -> Result<Storage> { Ok(same(a)) }
+    fn where_cond(&self, _c: View<'_>, a: View<'_>, _b: View<'_>) -> Result<Storage> { Ok(same(a)) }
+    fn gather(&self, x: View<'_>, _dim: usize, idx: View<'_>) -> Result<Storage> { Ok(like(x, idx.shape().numel())) }
+    fn gather_backward(&self, g: View<'_>, _dim: usize, _idx: View<'_>, s: &Shape) -> Result<Storage> { Ok(like(g, s.numel())) }
+    fn softmax(&self, x: View<'_>, _dim: usize, _log: bool) -> Result<Storage> { Ok(same(x)) }
+    fn softmax_backward(&self, y: View<'_>, _g: View<'_>, _dim: usize, _log: bool) -> Result<Storage> { Ok(same(y)) }
     fn reduce(&self, _op: ReduceOp, x: View<'_>, dim: usize) -> Result<Storage> { Ok(like(x, x.shape().numel() / x.shape()[dim].max(1))) }
     fn reduce_as(&self, _op: ReduceOp, x: View<'_>, dim: usize, out: DType) -> Result<Storage> { Ok(buf(x.storage.device(), out, x.shape().numel() / x.shape()[dim].max(1))) }
     fn matmul(&self, a: View<'_>, b: View<'_>) -> Result<Storage> { Ok(like(a, matmul_len(a, b))) }

@@ -385,3 +385,23 @@ fn rope2d_and_qkv_qk_norm_rope2d_are_bitwise_reproducible() -> Result<()> {
     });
     Ok(())
 }
+
+/// Small batches of products run on the calling thread and larger ones on the pool. Both give each product the bits it
+/// has on its own.
+#[test]
+fn batched_matmul_has_the_bits_of_single_products() -> Result<()> {
+    let mut rng = Rng::seed(33);
+    for (b, m, k, n) in
+        [(4, 5, 7, 3), (2, 9, 16, 16), (6, 33, 32, 40), (4, 64, 64, 63), (4, 64, 64, 64), (5, 64, 64, 70)]
+    {
+        let (x, y) = (rn(&mut rng, &[b, k, m], 1.0).t()?, rn(&mut rng, &[b, k, n], 1.0));
+        assert_reproducible("batched matmul", &|| Ok(vec![x.matmul(&y)?]));
+        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let all = bits(&x.matmul(&y)?);
+        for (i, got) in all.chunks(m * n).enumerate() {
+            let one = x.narrow(0, i, 1)?.squeeze(0)?.matmul(&y.narrow(0, i, 1)?.squeeze(0)?)?;
+            assert!(got == bits(&one), "product {i} of [{b}, {m}, {k}] x [{b}, {k}, {n}]");
+        }
+    }
+    Ok(())
+}
