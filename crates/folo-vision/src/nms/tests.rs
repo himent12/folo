@@ -516,3 +516,177 @@ fn capped_nms_all_tail_owned_nan_scores_boxes_and_fusion_parity() {
         }
     }
 }
+
+fn naive_soft_nms_ref(
+    boxes: &[Xyxy],
+    scores: &[f32],
+    iou_thr: f32,
+    score_thr: f32,
+    sigma: Option<f32>,
+    limit: usize,
+) -> Vec<(usize, f32)> {
+    let (iou_thr64, sigma64) = (iou_thr as f64, sigma.map(|s| s as f64));
+    let mut work = scores.to_vec();
+    let mut active: Vec<usize> =
+        (0..boxes.len()).filter(|&i| work[i].is_finite() && work[i] > score_thr).collect();
+    let mut kept = Vec::new();
+    while kept.len() < limit && !active.is_empty() {
+        let (mut bp, mut bi) = (0, active[0]);
+        let mut bs = work[bi];
+        for (pos, &idx) in active.iter().enumerate().skip(1) {
+            if work[idx] > bs || (work[idx] == bs && idx < bi) {
+                (bp, bi, bs) = (pos, idx, work[idx]);
+            }
+        }
+        active.swap_remove(bp);
+        if !bs.is_finite() || bs <= score_thr {
+            continue;
+        }
+        kept.push((bi, bs));
+        if kept.len() == limit || !boxes[bi].is_finite() {
+            continue;
+        }
+        let (ax1, ay1, ax2, ay2) = boxes[bi].collapsed_f64();
+        let mut pos = active.len();
+        while pos > 0 {
+            pos -= 1;
+            let idx = active[pos];
+            let cur = work[idx];
+            if cur <= 0.0 || !boxes[idx].is_finite() {
+                continue;
+            }
+            let (bx1, by1, bx2, by2) = boxes[idx].collapsed_f64();
+            let (ix1, iy1, ix2, iy2) = (ax1.max(bx1), ay1.max(by1), ax2.min(bx2), ay2.min(by2));
+            let (iw, ih) = ((ix2 - ix1).max(0.0), (iy2 - iy1).max(0.0));
+            let decayed = if iw == 0.0 || ih == 0.0 {
+                cur
+            } else {
+                let inter = iw * ih;
+                let (dw_a, dh_a) = ((ix1 - ax1) + (ax2 - ix2), (iy1 - ay1) + (ay2 - iy2));
+                let (dw_b, dh_b) = ((ix1 - bx1) + (bx2 - ix2), (iy1 - by1) + (by2 - iy2));
+                let deficit = (dw_a * ih + iw * dh_a + dw_a * dh_a) + (dw_b * ih + iw * dh_b + dw_b * dh_b);
+                let union = inter + deficit;
+                let ov = if union > 0.0 { (inter / union).clamp(0.0, 1.0) } else { 0.0 };
+                match sigma64 {
+                    Some(s) if ov > 0.0 => (cur as f64 * (-(ov * ov) / s).exp()) as f32,
+                    None if ov > iou_thr64 => (cur as f64 * (deficit / union)) as f32,
+                    _ => cur,
+                }
+            };
+            work[idx] = decayed;
+            if !decayed.is_finite() || decayed <= score_thr {
+                active.swap_remove(pos);
+            }
+        }
+    }
+    kept
+}
+
+#[test]
+fn soft_nms_and_diou_avx2_match_naive_reference_bit_exact() {
+    let mut s = 0x50F7_D100u64;
+    let mut boxes: Vec<Xyxy> = (0..180)
+        .map(|i| match i {
+            5 => b(10., 10., 10., 10.),
+            11 => b(30., 30., 10., 10.),
+            23 => b(f32::NAN, 0., 20., 20.),
+            37 => b(0., f32::INFINITY, 20., 20.),
+            _ => {
+                let (x, y) = (lcg(&mut s) * 180.0, lcg(&mut s) * 180.0);
+                b(x, y, x + 6.0 + lcg(&mut s) * 40.0, y + 6.0 + lcg(&mut s) * 40.0)
+            }
+        })
+        .collect();
+    let scores: Vec<f32> = (0..boxes.len())
+        .map(|i| match i {
+            17 => f32::NAN,
+            29 => f32::INFINITY,
+            41 => -0.0,
+            _ => (lcg(&mut s) * 20.0).floor() / 20.0,
+        })
+        .collect();
+    let to_bits = |v: Vec<(usize, f32)>| v.into_iter().map(|(i, sc)| (i, sc.to_bits())).collect::<Vec<_>>();
+    for sigma in [None, Some(0.5), Some(0.2)] {
+        for thr in [0.0, 0.15, 0.5] {
+            for limit in [10, 50, boxes.len()] {
+                let got = soft_nms_sorted(&boxes, &scores, 0.45, thr, sigma, limit);
+                let want = naive_soft_nms_ref(&boxes, &scores, 0.45, thr, sigma, limit);
+                assert_eq!(to_bits(got), to_bits(want), "sigma={sigma:?} thr={thr} limit={limit}");
+            }
+        }
+    }
+
+    // Exercise AVX2 DIoU-NMS across vector tail lengths (16-lane, 8-lane, scalar tail) with
+    // finite-only boxes (triggers `suppress_diou_avx2`) and inverted/zero-area boxes.
+    boxes.retain(|bx| bx.is_finite());
+    let finite_scores: Vec<f32> = (0..boxes.len()).map(|i| 0.99 - i as f32 * 0.004).collect();
+    let classes: Vec<u32> = (0..boxes.len()).map(|i| (i % 4) as u32).collect();
+    for n in [1usize, 7, 8, 9, 15, 16, 17, 33, boxes.len()] {
+        for thr in [-0.2f32, 0.0, 0.45, 0.7] {
+            for agnostic in [false, true] {
+                for own in [false, true] {
+                    assert_eq!(
+                        kernel::batched_nms_inner(
+                            &boxes[..n],
+                            &finite_scores[..n],
+                            &classes[..n],
+                            thr,
+                            40,
+                            agnostic,
+                            own,
+                            true
+                        ),
+                        naive_batched_ref(
+                            &boxes[..n],
+                            &finite_scores[..n],
+                            &classes[..n],
+                            thr,
+                            40,
+                            agnostic,
+                            own,
+                            true
+                        ),
+                        "diou n={n} thr={thr} ag={agnostic} own={own}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn diou_nms_non_finite_boxes_match_reference() {
+    const BAD: [f32; 3] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let mut s = 0xD10F_1217u64;
+    let mut boxes: Vec<Xyxy> = (0..60)
+        .map(|_| {
+            let (x, y) = (lcg(&mut s) * 60.0, lcg(&mut s) * 60.0);
+            b(x, y, x + 10.0 + lcg(&mut s) * 30.0, y + 10.0 + lcg(&mut s) * 30.0)
+        })
+        .collect();
+    // Each bad value in each coordinate, from the top-scoring box (a non-finite winner) onward.
+    for (k, bx) in boxes.iter_mut().step_by(4).take(12).enumerate() {
+        let v = BAD[k % 3];
+        match k / 3 {
+            0 => bx.x1 = v,
+            1 => bx.y1 = v,
+            2 => bx.x2 = v,
+            _ => bx.y2 = v,
+        }
+    }
+    boxes.push(b(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY));
+    let scores: Vec<f32> = (0..boxes.len()).map(|i| 0.99 - i as f32 * 0.01).collect();
+    let classes: Vec<u32> = (0..boxes.len()).map(|i| (i % 2) as u32).collect();
+    for thr in [-0.2f32, 0.0, 0.45] {
+        for agnostic in [false, true] {
+            for own in [false, true] {
+                let n = boxes.len();
+                assert_eq!(
+                    kernel::batched_nms_inner(&boxes, &scores, &classes, thr, n, agnostic, own, true),
+                    naive_batched_ref(&boxes, &scores, &classes, thr, n, agnostic, own, true),
+                    "thr={thr} agnostic={agnostic} own={own}"
+                );
+            }
+        }
+    }
+}

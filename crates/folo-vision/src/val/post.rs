@@ -7,7 +7,7 @@ use folo_core::Tensor;
 use folo_data::Dataset;
 use rayon::prelude::*;
 
-use super::{ValConfig, ValSample, clipped_to_image, unmap_box};
+use super::{ValConfig, ValSample, clip_to_image_in_place, unmap_box};
 use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
 use crate::metrics::{Evaluator, Truth};
@@ -192,43 +192,66 @@ impl<'a> Post<'a> {
                 }
             };
         }
-        let Predicted { dets, meta, truths, .. } = current;
-        for (i, dets) in dets.into_iter().enumerate() {
-            let meta = &meta[i];
-            let clipped = clipped_to_image(&dets, meta);
-            if cfg.eval.record_diagnostics {
-                let id = ds
-                    .image_path(meta.index)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| format!("image_{}", meta.index));
-                self.ev.add_image_with_id(id, &clipped, &truths[i]);
-            } else {
-                self.ev.add_image(&clipped, &truths[i]);
-            }
-            let unmap_dets = |min_score: Option<f32>| -> Vec<Detection> {
-                dets.iter()
-                    .filter(|d| min_score.is_none_or(|c| d.score >= c))
-                    .map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d })
-                    .collect()
-            };
-            if self.index < cfg.samples {
-                self.samples.push(ValSample {
-                    index: meta.index,
-                    file: ds.image_path(meta.index).map(|p| p.display().to_string()),
-                    width: meta.orig_size[0],
-                    height: meta.orig_size[1],
-                    truth: truths[i]
-                        .iter()
-                        .map(|t| Truth { bbox: unmap_box(meta, &t.bbox), class: t.class })
-                        .collect(),
-                    pred: unmap_dets(Some(cfg.sample_conf)),
-                });
-            }
-            if cfg.keep_detections {
-                self.kept.push((meta.index, unmap_dets(None)));
-            }
-            self.index += 1;
+        let Predicted { mut dets, meta, truths, .. } = current;
+        if dets.len() != meta.len() || dets.len() != truths.len() {
+            return Err(Error::Dataset(format!(
+                "validation batch size mismatch: {} detection lists, {} image metas, {} truth lists",
+                dets.len(),
+                meta.len(),
+                truths.len()
+            )));
         }
+        if self.index < cfg.samples || cfg.keep_detections {
+            for (i, dets_i) in dets.iter().enumerate() {
+                let meta = &meta[i];
+                let unmap_dets = |min_score: Option<f32>| -> Vec<Detection> {
+                    dets_i
+                        .iter()
+                        .filter(|d| min_score.is_none_or(|c| d.score >= c))
+                        .map(|d| Detection { bbox: unmap_box(meta, &d.bbox), ..*d })
+                        .collect()
+                };
+                if self.index < cfg.samples {
+                    self.samples.push(ValSample {
+                        index: meta.index,
+                        file: ds.image_path(meta.index).map(|p| p.display().to_string()),
+                        width: meta.orig_size[0],
+                        height: meta.orig_size[1],
+                        truth: truths[i]
+                            .iter()
+                            .map(|t| Truth { bbox: unmap_box(meta, &t.bbox), class: t.class })
+                            .collect(),
+                        pred: unmap_dets(Some(cfg.sample_conf)),
+                    });
+                }
+                if cfg.keep_detections {
+                    self.kept.push((meta.index, unmap_dets(None)));
+                }
+                self.index += 1;
+            }
+        } else {
+            self.index += dets.len();
+        }
+        for (dets_i, m) in dets.iter_mut().zip(&meta) {
+            clip_to_image_in_place(dets_i, m);
+        }
+        let diag_ids: Vec<String> = if cfg.eval.record_diagnostics {
+            meta.iter()
+                .map(|m| {
+                    ds.image_path(m.index)
+                        .map_or_else(|| format!("image_{}", m.index), |p| p.display().to_string())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let batch: Vec<(Option<&str>, &[Detection], &[Truth])> = dets
+            .iter()
+            .zip(&truths)
+            .enumerate()
+            .map(|(i, (d, t))| (diag_ids.get(i).map(String::as_str), d.as_slice(), t.as_slice()))
+            .collect();
+        self.ev.add_batch_par(&batch);
         Ok(())
     }
 

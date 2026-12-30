@@ -271,3 +271,204 @@ fn thresholds_and_desc_f32_key_ordering() {
         assert!(desc_f32_key(w[0]) < desc_f32_key(w[1]));
     }
 }
+
+#[test]
+fn add_batch_par_matches_serial_bit_exact() {
+    let nc = 80usize;
+    let mut rng = folo_core::rng::Rng::seed(0xBA7C_4E7A);
+    let special_scores = [0.95, 0.80, 0.80, 0.45, 0.25, 0.10, 0.0, -0.0, f32::NAN, f32::INFINITY];
+    let mk_box = |rng: &mut folo_core::rng::Rng| match rng.next_u64() % 24 {
+        0 => Xyxy::new(0., 0., 120_000., 100_000.),
+        1 => Xyxy::new(f32::NAN, 0., 10., 10.),
+        2 => Xyxy::new(0., f32::INFINITY, 10., 10.),
+        3 => Xyxy::new(20., 0., 10., 10.),
+        4 => Xyxy::new(10., 10., 10., 25.),
+        _ => {
+            let (x, y) = ((rng.next_u64() % 40) as f32 * 12., (rng.next_u64() % 40) as f32 * 12.);
+            let (w, h) = (10. + (rng.next_u64() % 12) as f32 * 8., 10. + (rng.next_u64() % 12) as f32 * 8.);
+            Xyxy::new(x, y, x + w, y + h)
+        }
+    };
+    let images: Vec<(String, Vec<Detection>, Vec<Truth>)> = (0..48)
+        .map(|img_i| {
+            let id = format!("val2017/{img_i:06}.jpg");
+            if img_i % 11 == 0 {
+                return (id, Vec::new(), Vec::new());
+            }
+            let n_gt = if img_i % 9 == 0 { 0 } else { (rng.next_u64() % 10) as usize };
+            let truths: Vec<Truth> = (0..n_gt)
+                .map(|_| Truth { bbox: mk_box(&mut rng), class: (rng.next_u64() % nc as u64) as u32 })
+                .collect();
+            let mut preds = Vec::new();
+            for t in &truths {
+                for k in 0..3 {
+                    let dx = (k as f32) * 2.0;
+                    preds.push(Detection {
+                        bbox: Xyxy::new(t.bbox.x1 + dx, t.bbox.y1, t.bbox.x2 + dx, t.bbox.y2),
+                        score: 0.92 - 0.18 * k as f32,
+                        class: if k == 2 && t.class + 1 < nc as u32 { t.class + 1 } else { t.class },
+                    });
+                }
+            }
+            let n_noise = if img_i % 7 == 0 { 0 } else { 20 + (rng.next_u64() % 60) as usize };
+            for _ in 0..n_noise {
+                let score = if rng.next_u64().is_multiple_of(8) {
+                    special_scores[(rng.next_u64() as usize) % special_scores.len()]
+                } else {
+                    (rng.next_u64() % 1000) as f32 / 1000.0
+                };
+                preds.push(Detection {
+                    bbox: mk_box(&mut rng),
+                    score,
+                    class: (rng.next_u64() % nc as u64) as u32,
+                });
+            }
+            (id, preds, truths)
+        })
+        .collect();
+
+    let det_bits = |ev: &Evaluator| -> Vec<Vec<(u32, u16, u16)>> {
+        ev.dets.iter().map(|v| v.iter().map(|d| (d.score.to_bits(), d.tp, d.ig)).collect()).collect()
+    };
+
+    for (coco, diag, cap, conf_iou) in [
+        (false, false, Some(100), 0.45),
+        (true, false, Some(100), 0.45),
+        (false, true, Some(5), 0.45),
+        (true, true, None, -0.1),
+        (false, true, Some(0), 0.45),
+    ] {
+        let cfg = EvalConfig {
+            coco_compatible: coco,
+            record_diagnostics: diag,
+            max_dets_per_class: cap,
+            confusion_iou: conf_iou,
+            ..Default::default()
+        };
+        let mut serial = Evaluator::with_config(nc, cfg.clone());
+        for (id, p, t) in &images {
+            if diag {
+                serial.add_image_with_id(id.as_str(), p, t);
+            } else {
+                serial.add_image(p, t);
+            }
+        }
+        let serial_report = serial.compute();
+
+        // Exercise single-batch full parallel fold, chunked batch-16 folds (like `folo val`),
+        // and tiny batch-2 folds (below `PAR_EVAL_MIN_IMAGES`).
+        for batch_size in [images.len(), 16, 2, 1] {
+            let mut par = Evaluator::with_config(nc, cfg.clone());
+            for chunk in images.chunks(batch_size) {
+                let slice: Vec<(Option<&str>, &[Detection], &[Truth])> = chunk
+                    .iter()
+                    .map(|(id, p, t)| (diag.then_some(id.as_str()), p.as_slice(), t.as_slice()))
+                    .collect();
+                par.add_batch_par(&slice);
+            }
+            assert_eq!(par.num_images, serial.num_images);
+            assert_eq!(par.num_preds, serial.num_preds);
+            assert_eq!(par.gt_counts, serial.gt_counts);
+            assert_eq!(par.confusion, serial.confusion);
+            assert_eq!(par.diagnostics, serial.diagnostics);
+            assert_eq!(det_bits(&par), det_bits(&serial));
+            assert_eq!(
+                par.compute(),
+                serial_report,
+                "coco={coco} diag={diag} cap={cap:?} conf_iou={conf_iou} batch={batch_size}"
+            );
+        }
+    }
+
+    // Empty batch is a no-op.
+    let mut empty = Evaluator::new(4);
+    empty.add_batch_par(&[]);
+    assert_eq!((empty.num_images(), empty.num_preds), (0, 0));
+}
+
+/// Confusion matrix straight from its definition: repeatedly match the free pair with the highest IoU,
+/// the earlier truth and then the earlier prediction winning ties. Shares no code with `metrics`.
+fn confusion_ref(nc: usize, cfg: &EvalConfig, preds: &[Detection], truths: &[Truth]) -> Vec<u64> {
+    let iou = |a: &Xyxy, b: &Xyxy| -> f32 {
+        if ![a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
+        let area = |r: &Xyxy| (r.x2 - r.x1).max(0.0) * (r.y2 - r.y1).max(0.0);
+        let inter = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0) * (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0);
+        let union = area(a) + area(b) - inter;
+        if union > 0.0 { inter / union } else { 0.0 }
+    };
+    let kept: Vec<&Detection> = preds.iter().filter(|p| p.score > cfg.confusion_conf).collect();
+    let (mut free_t, mut free_p) = (vec![true; truths.len()], vec![true; kept.len()]);
+    let mut m = vec![0u64; (nc + 1) * (nc + 1)];
+    loop {
+        let mut best: Option<(f32, usize, usize)> = None;
+        for (g, t) in truths.iter().enumerate().filter(|&(g, _)| free_t[g]) {
+            for (k, p) in kept.iter().enumerate().filter(|&(k, _)| free_p[k]) {
+                let v = iou(&p.bbox, &t.bbox);
+                if v > cfg.confusion_iou && best.is_none_or(|(bv, ..)| v > bv) {
+                    best = Some((v, g, k));
+                }
+            }
+        }
+        let Some((_, g, k)) = best else { break };
+        (free_t[g], free_p[k]) = (false, false);
+        m[kept[k].class as usize * (nc + 1) + truths[g].class as usize] += 1;
+    }
+    for (t, _) in truths.iter().zip(&free_t).filter(|&(_, &free)| free) {
+        m[nc * (nc + 1) + t.class as usize] += 1;
+    }
+    for (p, _) in kept.iter().zip(&free_p).filter(|&(_, &free)| free) {
+        m[p.class as usize * (nc + 1) + nc] += 1;
+    }
+    m
+}
+
+#[test]
+fn confusion_matches_independent_reference() {
+    let nc = 5usize;
+    let mut rng = folo_core::rng::Rng::seed(0xC0F_0510);
+    // A coarse grid of equal boxes makes equal IoUs common. One box in eight is invalid.
+    let mk_box = |rng: &mut folo_core::rng::Rng| {
+        let (x, y) = ((rng.next_u64() % 5) as f32 * 5., (rng.next_u64() % 5) as f32 * 5.);
+        match rng.next_u64() % 32 {
+            0 => Xyxy::new(f32::NAN, y, x + 20., y + 20.),
+            1 => Xyxy::new(x, y, f32::INFINITY, y + 20.),
+            2 => Xyxy::new(x + 20., y, x, y + 20.),
+            3 => Xyxy::new(x, y, x, y + 20.),
+            _ => Xyxy::new(x, y, x + 20., y + 20.),
+        }
+    };
+    // Image shapes reach the empty, single-prediction, single-truth and general paths.
+    let shapes = [(0, 3), (4, 0), (1, 5), (6, 1), (1, 1), (8, 6), (12, 9), (20, 12)];
+    let images: Vec<(Vec<Detection>, Vec<Truth>)> = (0..64)
+        .map(|i| {
+            let (np, nt) = shapes[i % shapes.len()];
+            let preds = (0..np)
+                .map(|_| Detection {
+                    bbox: mk_box(&mut rng),
+                    score: [-0.5, 0.0, 0.1, 0.25, 0.6, 0.9, f32::NAN][(rng.next_u64() % 7) as usize],
+                    class: (rng.next_u64() % nc as u64) as u32,
+                })
+                .collect();
+            let truths = (0..nt)
+                .map(|_| Truth { bbox: mk_box(&mut rng), class: (rng.next_u64() % nc as u64) as u32 })
+                .collect();
+            (preds, truths)
+        })
+        .collect();
+    for confusion_iou in [-0.1f32, 0.0, 0.3, 0.45] {
+        for confusion_conf in [-1.0f32, 0.0, 0.25] {
+            let cfg = EvalConfig { confusion_iou, confusion_conf, ..Default::default() };
+            for (i, (preds, truths)) in images.iter().enumerate() {
+                let mut ev = Evaluator::with_config(nc, cfg.clone());
+                ev.add_image(preds, truths);
+                assert_eq!(
+                    ev.confusion,
+                    confusion_ref(nc, &cfg, preds, truths),
+                    "iou={confusion_iou} conf={confusion_conf} image {i}"
+                );
+            }
+        }
+    }
+}

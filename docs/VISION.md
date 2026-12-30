@@ -17,8 +17,8 @@ loss/              the detection loss: assignment.rs (host assigner), terms/ (BC
                    CIoU/R-PIoU/S-AEIoU/Inner-CIoU/WIoU v3/NWD, DFL/OT-DFL/CRPS-DFL, golsd.rs GO-LSD), device.rs (GPU),
                    distill/ (dense/BCKD/GT-verified KD, cwd.rs CWD neck KD, cross_kd.rs CrossKD, adapters.rs DistillAdapters, §8.9)
 assign.rs          the task-aligned assigner (including eps-free TAL, NWD-IoU & STAL small-target fallback) and DFL target encoding
-boxes.rs, decode.rs, nms/{mod.rs, kernel.rs, topk.rs}, fusion/{mod.rs, wasserstein.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF/W2) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
-metrics/{mod.rs, tests.rs}, eval/, cocoeval.rs  Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
+boxes.rs, decode.rs, nms/{mod.rs, config.rs, kernel.rs, soft.rs, matrix.rs, topk.rs, tests.rs}, fusion/{mod.rs, wasserstein.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF/W2) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
+metrics/{mod.rs, matching.rs, tests.rs}, eval/, cocoeval.rs  Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (single & multi-teacher ensemble distillation),
                    gauge (Floor Conv+BN Gauge Normalization), bn_recal (EMA BatchNorm recalibration),
@@ -268,8 +268,9 @@ on `x86_64` with runtime-detected AVX2, `avx2_16` accelerates `reg_max == 16` `s
 and `softmax_moments_and_entropy` in two 8-lane registers using degree-5 minimax `exp_neg8` with no libm calls, falling
 back to scalar on non-finite logits; `folo-vision --bench post` `decode_head` median `1.049 ms`, `TAL assign`
 `0.215 ms`), class-aware batched NMS (`nms/kernel.rs`: AVX2-vectorised SoA suppression loops on x86-64, plus opt-in
-`NmsKind::Diou` DIoU-NMS and `NmsKind::{SoftLinear, SoftGaussian { sigma }}` Soft-NMS), COCO-style mAP@0.5 and
-mAP@0.5:0.95 (101-point interpolation), precision / recall / F1 curves, confusion matrix.
+`NmsKind::Diou` DIoU-NMS; `nms/soft.rs`: opt-in `NmsKind::{SoftLinear, SoftGaussian { sigma }}` Soft-NMS, which skips
+the decay math for boxes that do not overlap), COCO-style mAP@0.5 and mAP@0.5:0.95 (101-point interpolation),
+precision / recall / F1 curves, confusion matrix.
 
 When there are at least 128 candidates and at least four times as many candidates as `max_det`,
 greedy IoU and DIoU NMS first sort only the best `2 × max_det` candidates. Ties still favor the
@@ -280,6 +281,10 @@ the remaining candidates and runs the full pass. Soft-NMS and Matrix-NMS keep th
 
 `Evaluator` (`metrics/`) and `CocoEval` (`cocoeval.rs`) reuse scratch buffers across images (packing sort keys into
 register-sized `(u64, u32)` tuples sorted in place without indirection) and accumulate AP in a single pass.
+`Evaluator::add_batch_par` takes a batch of `(image id, predictions, truths)` and matches its images on the rayon pool
+(`metrics/matching.rs`), then folds the results back in input order, so the report is bit-identical to calling
+`add_image` / `add_image_with_id` once per image. Batches of fewer than 4 images, or with fewer than 128 boxes in total
+(32 with diagnostics on), run serially. `folo val` and epoch validation score every batch through it.
 When `EvalConfig::record_diagnostics` is enabled (opt-in via `EvalConfig::with_diagnostics()`, zero overhead when off),
 `Evaluator` also records per-image error breakdowns (`eval::ImageDiagnostics`: TP, FP, FN, localization errors, class
 confusions, duplicate predictions, background FPs, per-image F1, and mean TP IoU) across both sequential

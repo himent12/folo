@@ -11,13 +11,15 @@ use rayon::prelude::*;
 mod config;
 mod kernel;
 mod matrix;
+mod soft;
 mod topk;
 pub use config::{CALIBRATED_PRE_CONF, DEFAULT_SOFT_NMS_SIGMA, Detection, NmsConfig, NmsKind};
 pub use kernel::{
     batched_nms, batched_nms_with_kind, diou_nms_sorted, diou_nms_sorted_with_owner, nms_sorted,
-    nms_sorted_with_owner, soft_nms_sorted,
+    nms_sorted_with_owner,
 };
 pub use matrix::matrix_nms_sorted;
+pub use soft::soft_nms_sorted;
 pub use topk::{topk_candidates, topk_detections};
 
 /// Anchor-row count above which candidate extraction runs in parallel.
@@ -168,7 +170,7 @@ fn finish(
         (kept, ks, owner)
     } else {
         let thr_for = |c: u32| cfg.conf_for_class(c);
-        let (kept, ks): (Vec<usize>, Vec<f32>) = kernel::batched_soft_dispatch(
+        let (kept, ks): (Vec<usize>, Vec<f32>) = soft::batched_soft_dispatch(
             &boxes,
             &scores,
             &classes,

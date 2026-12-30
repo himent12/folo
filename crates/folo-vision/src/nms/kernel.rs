@@ -1,5 +1,5 @@
-//! NMS suppression kernels: standard IoU NMS, DIoU-NMS, Soft-NMS (Linear / Gaussian), and batched
-//! class-aware bucketing, with AVX2-vectorised SoA suppression loops on x86-64.
+//! NMS suppression kernels: standard IoU NMS, DIoU-NMS, and batched class-aware bucketing,
+//! with AVX2-vectorised SoA suppression loops on x86-64.
 
 use crate::boxes::{IouKind, Xyxy, iou};
 use rayon::prelude::*;
@@ -9,7 +9,7 @@ use super::NmsKind;
 /// Remaining-box count above which one suppression pass is split across threads.
 const PAR_SUPPRESS: usize = 1 << 14;
 /// Total candidate count above which class buckets are processed in parallel.
-const PAR_BUCKETS: usize = 2048;
+pub(super) const PAR_BUCKETS: usize = 2048;
 
 #[derive(Clone, Copy)]
 struct Soa<'a> {
@@ -50,102 +50,6 @@ pub fn diou_nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize>
 /// [`diou_nms_sorted`] with per-input owner tracking (same convention as [`nms_sorted_with_owner`]).
 pub fn diou_nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) {
     suppress_prefix(boxes, boxes.len(), iou_thr, limit, true, true)
-}
-
-/// Soft-NMS (Bodla et al. 2017) over `boxes` and `scores` (not required to be pre-sorted).
-///
-/// - `sigma == None`: Linear Soft-NMS (`score *= 1 - IoU` when `IoU > iou_thr` and `score > 0`).
-/// - `sigma == Some(s)`: Gaussian Soft-NMS (`score *= exp(-IoU² / s)` when `IoU > 0` and `score > 0`).
-///
-/// # Panics
-/// If `boxes.len() != scores.len()`, or `sigma` is `Some(s)` with `!s.is_finite() || s <= 0.0`.
-pub fn soft_nms_sorted(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    iou_thr: f32,
-    score_thr: f32,
-    sigma: Option<f32>,
-    limit: usize,
-) -> Vec<(usize, f32)> {
-    soft_nms_sorted_inner(boxes, scores, iou_thr, |_| score_thr, false, sigma, limit)
-}
-
-fn soft_nms_sorted_inner(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    iou_thr: f32,
-    score_thr_of: impl Fn(usize) -> f32,
-    inclusive: bool,
-    sigma: Option<f32>,
-    limit: usize,
-) -> Vec<(usize, f32)> {
-    assert_eq!(boxes.len(), scores.len(), "soft_nms_sorted: boxes/scores length mismatch");
-    if let Some(s) = sigma {
-        assert!(s.is_finite() && s > 0.0, "soft_nms_sorted: sigma must be finite and > 0, got {s}");
-    }
-    if boxes.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    let passes = |s: f32, thr: f32| if inclusive { s >= thr } else { s > thr };
-    let (iou_thr64, sigma64) = (iou_thr as f64, sigma.map(|s| s as f64));
-    let mut work_scores = scores.to_vec();
-    let mut active: Vec<usize> = (0..boxes.len())
-        .filter(|&i| work_scores[i].is_finite() && passes(work_scores[i], score_thr_of(i)))
-        .collect();
-    let mut kept = Vec::with_capacity(active.len().min(limit));
-
-    while kept.len() < limit && !active.is_empty() {
-        let (mut best_pos, mut best_idx) = (0usize, active[0]);
-        let mut best_score = work_scores[best_idx];
-        for (pos, &idx) in active.iter().enumerate().skip(1) {
-            let s = work_scores[idx];
-            if s > best_score || (s == best_score && idx < best_idx) {
-                (best_pos, best_idx, best_score) = (pos, idx, s);
-            }
-        }
-        active.swap_remove(best_pos);
-        if !best_score.is_finite() || !passes(best_score, score_thr_of(best_idx)) {
-            continue;
-        }
-        kept.push((best_idx, best_score));
-        if kept.len() == limit || !boxes[best_idx].is_finite() {
-            continue;
-        }
-        let (ax1, ay1, ax2, ay2) = boxes[best_idx].collapsed_f64();
-        let mut pos = active.len();
-        while pos > 0 {
-            pos -= 1;
-            let idx = active[pos];
-            let cur = work_scores[idx];
-            if cur <= 0.0 || !boxes[idx].is_finite() {
-                continue;
-            }
-            let (bx1, by1, bx2, by2) = boxes[idx].collapsed_f64();
-            let (ix1, iy1, ix2, iy2) = (ax1.max(bx1), ay1.max(by1), ax2.min(bx2), ay2.min(by2));
-            let (iw, ih) = ((ix2 - ix1).max(0.0), (iy2 - iy1).max(0.0));
-            let decayed = if iw == 0.0 || ih == 0.0 {
-                cur
-            } else {
-                // Non-overlap deficit as a sum of non-negative products avoids `1 - IoU` cancellation.
-                let inter = iw * ih;
-                let (dw_a, dh_a) = ((ix1 - ax1) + (ax2 - ix2), (iy1 - ay1) + (ay2 - iy2));
-                let (dw_b, dh_b) = ((ix1 - bx1) + (bx2 - ix2), (iy1 - by1) + (by2 - iy2));
-                let deficit = (dw_a * ih + iw * dh_a + dw_a * dh_a) + (dw_b * ih + iw * dh_b + dw_b * dh_b);
-                let union = inter + deficit;
-                let ov = if union > 0.0 { (inter / union).clamp(0.0, 1.0) } else { 0.0 };
-                match sigma64 {
-                    Some(s) if ov > 0.0 => (cur as f64 * (-(ov * ov) / s).exp()) as f32,
-                    None if ov > iou_thr64 => (cur as f64 * (deficit / union)) as f32,
-                    _ => cur,
-                }
-            };
-            work_scores[idx] = decayed;
-            if !decayed.is_finite() || !passes(decayed, score_thr_of(idx)) {
-                active.swap_remove(pos);
-            }
-        }
-    }
-    kept
 }
 
 fn suppress_iou_scalar(
@@ -271,6 +175,39 @@ unsafe fn suppress_iou_avx2(
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn diou_hit_f64(
+    ax1: f64,
+    ay1: f64,
+    ax2: f64,
+    ay2: f64,
+    area_a: f64,
+    b: &Xyxy,
+    iou_thr: f32,
+    nonneg_thr: bool,
+) -> bool {
+    let (bx1, by1, bx2, by2) = b.collapsed_f64();
+    if nonneg_thr && (ax2 <= bx1 || bx2 <= ax1 || ay2 <= by1 || by2 <= ay1) {
+        return false;
+    }
+    let (iw, ih) = ((ax2.min(bx2) - ax1.max(bx1)).max(0.0), (ay2.min(by2) - ay1.max(by1)).max(0.0));
+    if nonneg_thr && (iw == 0.0 || ih == 0.0) {
+        return false;
+    }
+    let inter = iw * ih;
+    let union = area_a + (bx2 - bx1) * (by2 - by1) - inter;
+    let iou_val = if union > 0.0 { (inter / union) as f32 } else { 0.0 };
+    if nonneg_thr && iou_val <= iou_thr {
+        return false;
+    }
+    let (cw, ch) = ((ax2.max(bx2) - ax1.min(bx1)).max(0.0), (ay2.max(by2) - ay1.min(by1)).max(0.0));
+    let c2 = cw * cw + ch * ch;
+    let (dx, dy) = (((bx1 - ax1) + (bx2 - ax2)) * 0.5, ((by1 - ay1) + (by2 - ay2)) * 0.5);
+    let dist = if c2 > 0.0 { ((dx * dx + dy * dy) / c2).min(1.0) as f32 } else { 0.0 };
+    iou_val - dist > iou_thr
+}
+
 fn suppress_diou_scalar(
     a: &Xyxy,
     soa: Soa<'_>,
@@ -281,27 +218,21 @@ fn suppress_diou_scalar(
 ) {
     let (a_finite, (ax1, ay1, ax2, ay2)) = (a.is_finite(), a.collapsed_f64());
     let (area_a, nonneg_thr) = ((ax2 - ax1) * (ay2 - ay1), iou_thr >= 0.0);
+    if a_finite && nonneg_thr && (ax2 <= ax1 || ay2 <= ay1) {
+        return;
+    }
+    let (ax1_f, ay1_f, ax2_f, ay2_f) = (a.x1, a.y1, a.x2.max(a.x1), a.y2.max(a.y1));
     for k in 0..sup.len() {
         if sup[k] {
             continue;
         }
-        let b = Xyxy::new(soa.x1[k], soa.y1[k], soa.x2[k], soa.y2[k]);
+        let (x1, y1, x2, y2) = (soa.x1[k], soa.y1[k], soa.x2[k], soa.y2[k]);
+        if a_finite && nonneg_thr && (ax2_f <= x1 || x2 <= ax1_f || ay2_f <= y1 || y2 <= ay1_f) {
+            continue;
+        }
+        let b = Xyxy::new(x1, y1, x2, y2);
         let hit = if a_finite && b.is_finite() {
-            let (bx1, by1, bx2, by2) = b.collapsed_f64();
-            let (iw, ih) = ((ax2.min(bx2) - ax1.max(bx1)).max(0.0), (ay2.min(by2) - ay1.max(by1)).max(0.0));
-            if nonneg_thr && (iw == 0.0 || ih == 0.0) {
-                false
-            } else {
-                let inter = iw * ih;
-                let union = area_a + (bx2 - bx1) * (by2 - by1) - inter;
-                let iou_val = if union > 0.0 { (inter / union) as f32 } else { 0.0 };
-                let (cw, ch) =
-                    ((ax2.max(bx2) - ax1.min(bx1)).max(0.0), (ay2.max(by2) - ay1.min(by1)).max(0.0));
-                let c2 = cw * cw + ch * ch;
-                let (dx, dy) = (((bx1 - ax1) + (bx2 - ax2)) * 0.5, ((by1 - ay1) + (by2 - ay2)) * 0.5);
-                let dist = if c2 > 0.0 { ((dx * dx + dy * dy) / c2).min(1.0) as f32 } else { 0.0 };
-                iou_val - dist > iou_thr
-            }
+            diou_hit_f64(ax1, ay1, ax2, ay2, area_a, &b, iou_thr, nonneg_thr)
         } else {
             iou(a, &b, IouKind::Diou) > iou_thr
         };
@@ -311,6 +242,97 @@ fn suppress_diou_scalar(
                 o[k] = kp;
             }
         }
+    }
+}
+
+/// AVX2 form of [`suppress_diou_scalar`]: a vector overlap test picks the boxes that reach the exact
+/// `f64` DIoU check.
+///
+/// # Safety
+/// - The CPU must support AVX2.
+/// - Every `soa` slice must hold at least `sup.len()` elements, because the vector loads are unchecked.
+///
+/// The result matches the scalar form only for finite boxes and a finite `iou_thr >= 0`, and `own`,
+/// when given, must be as long as `sup`. Breaking either rule gives wrong output or a panic, not
+/// undefined behaviour.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn suppress_diou_avx2(
+    a: &Xyxy,
+    soa: Soa<'_>,
+    iou_thr: f32,
+    kp: u32,
+    sup: &mut [bool],
+    mut own: Option<&mut [u32]>,
+) {
+    use std::arch::x86_64::*;
+
+    let (ax1, ay1, ax2, ay2) = a.collapsed_f64();
+    if ax2 <= ax1 || ay2 <= ay1 {
+        return;
+    }
+    let area_a = (ax2 - ax1) * (ay2 - ay1);
+    let n = sup.len();
+    debug_assert!([soa.x1, soa.y1, soa.x2, soa.y2].iter().all(|s| s.len() >= n), "SoA shorter than sup");
+    debug_assert!(own.as_ref().is_none_or(|o| o.len() == n), "own and sup lengths differ");
+    let (vax1, vay1, vax2, vay2) = (
+        _mm256_set1_ps(a.x1),
+        _mm256_set1_ps(a.y1),
+        _mm256_set1_ps(a.x2.max(a.x1)),
+        _mm256_set1_ps(a.y2.max(a.y1)),
+    );
+
+    macro_rules! aabb_hits_8 {
+        ($off:expr) => {{
+            let (vx1, vy1, vx2, vy2) = unsafe {
+                (
+                    _mm256_loadu_ps(soa.x1.as_ptr().add($off)),
+                    _mm256_loadu_ps(soa.y1.as_ptr().add($off)),
+                    _mm256_loadu_ps(soa.x2.as_ptr().add($off)),
+                    _mm256_loadu_ps(soa.y2.as_ptr().add($off)),
+                )
+            };
+            let ox =
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(vax2, vx1), _mm256_cmp_ps::<_CMP_GT_OQ>(vx2, vax1));
+            let oy =
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(vay2, vy1), _mm256_cmp_ps::<_CMP_GT_OQ>(vy2, vay1));
+            _mm256_movemask_ps(_mm256_and_ps(ox, oy)) as u32
+        }};
+    }
+
+    let mut check_hits = |base: usize, mut hits: u32| {
+        while hits != 0 {
+            let idx = base + hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            if !sup[idx] {
+                let b = Xyxy::new(soa.x1[idx], soa.y1[idx], soa.x2[idx], soa.y2[idx]);
+                if diou_hit_f64(ax1, ay1, ax2, ay2, area_a, &b, iou_thr, true) {
+                    sup[idx] = true;
+                    if let Some(ref mut o) = own {
+                        o[idx] = kp;
+                    }
+                }
+            }
+        }
+    };
+
+    let mut k = 0usize;
+    while k + 16 <= n {
+        let hits = aabb_hits_8!(k) | (aabb_hits_8!(k + 8) << 8);
+        if hits != 0 {
+            check_hits(k, hits);
+        }
+        k += 16;
+    }
+    while k + 8 <= n {
+        let hits = aabb_hits_8!(k);
+        if hits != 0 {
+            check_hits(k, hits);
+        }
+        k += 8;
+    }
+    if k < n {
+        suppress_diou_scalar(a, soa.slice(k, n), iou_thr, kp, &mut sup[k..], own.map(|o| &mut o[k..]));
     }
 }
 
@@ -340,7 +362,7 @@ fn suppress_prefix(
     let soa_all = Soa { x1: &x1, y1: &y1, x2: &x2, y2: &y2, area: &area };
     let mut suppressed = vec![false; n];
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = !diou && all_finite && std::is_x86_feature_detected!("avx2");
+    let use_avx2 = all_finite && std::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
     let _ = all_finite;
 
@@ -359,6 +381,13 @@ fn suppress_prefix(
         let pass = |off: usize, sup: &mut [bool], own: Option<&mut [u32]>| {
             let soa = soa_all.slice(start + off, start + off + sup.len());
             if diou {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 && iou_thr >= 0.0 {
+                    // SAFETY: AVX2 support detected above, and `soa` was sliced to `sup.len()`. All inputs
+                    // are finite with a non-negative threshold, so the result matches the scalar form.
+                    unsafe { suppress_diou_avx2(&bi, soa, iou_thr, kp, sup, own) };
+                    return;
+                }
                 suppress_diou_scalar(&bi, soa, iou_thr, kp, sup, own);
             } else {
                 #[cfg(target_arch = "x86_64")]
@@ -413,7 +442,7 @@ fn score_key(score: f32, index: u32) -> u64 {
     (u64::from(rank) << 32) | u64::from(index)
 }
 
-fn validate_batched(ctx: &str, boxes: &[Xyxy], scores: &[f32], classes: &[u32]) {
+pub(super) fn validate_batched(ctx: &str, boxes: &[Xyxy], scores: &[f32], classes: &[u32]) {
     assert_eq!(boxes.len(), scores.len(), "{ctx}: boxes/scores length mismatch");
     assert_eq!(boxes.len(), classes.len(), "{ctx}: boxes/classes length mismatch");
     assert!(boxes.len() <= u32::MAX as usize, "{ctx}: too many boxes");
@@ -503,7 +532,17 @@ pub fn batched_nms_with_kind(
         .map(|i| (i, scores[i]))
         .collect();
     }
-    batched_soft_dispatch(boxes, scores, classes, iou_thr, &|_| score_thr, false, max_det, agnostic, kind)
+    super::soft::batched_soft_dispatch(
+        boxes,
+        scores,
+        classes,
+        iou_thr,
+        &|_| score_thr,
+        false,
+        max_det,
+        agnostic,
+        kind,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -636,58 +675,6 @@ fn suppress_ordered(
         owner
     });
     (kept, owner)
-}
-
-/// Shared class-aware bucketing driver for score-decaying NMS variants (Soft-NMS and Matrix-NMS).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn batched_soft_dispatch(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    iou_thr: f32,
-    score_thr_for: &(dyn Fn(u32) -> f32 + Sync),
-    inclusive: bool,
-    max_det: usize,
-    agnostic: bool,
-    kind: NmsKind,
-) -> Vec<(usize, f32)> {
-    let (ctx, sigma) =
-        (if kind.is_matrix() { "batched_matrix_nms" } else { "batched_soft_nms" }, kind.gaussian_sigma());
-    validate_batched(ctx, boxes, scores, classes);
-    if let Some(s) = sigma {
-        assert!(s.is_finite() && s > 0.0, "{ctx}: sigma must be finite and > 0, got {s}");
-    }
-    let n = boxes.len();
-    if n == 0 || max_det == 0 {
-        return Vec::new();
-    }
-    let run_one = |b: &[Xyxy], s: &[f32], thr_of: &dyn Fn(usize) -> f32| {
-        if kind.is_matrix() {
-            super::matrix::matrix_nms_sorted_inner(b, s, thr_of, inclusive, sigma, max_det)
-        } else {
-            soft_nms_sorted_inner(b, s, iou_thr, thr_of, inclusive, sigma, max_det)
-        }
-    };
-    if agnostic {
-        return run_one(boxes, scores, &|i| score_thr_for(classes[i]));
-    }
-    let order: Vec<u32> = (0..n as u32).collect();
-    let (bucketed, ranges) = bucket_by_class(&order, classes);
-    let run_bucket = |&(lo, hi): &(usize, usize)| -> Vec<(usize, f32)> {
-        let ids = &bucketed[lo..hi];
-        let thr = score_thr_for(classes[ids[0] as usize]);
-        let b: Vec<Xyxy> = ids.iter().map(|&i| boxes[i as usize]).collect();
-        let s: Vec<f32> = ids.iter().map(|&i| scores[i as usize]).collect();
-        run_one(&b, &s, &|_| thr).into_iter().map(|(k, sc)| (ids[k] as usize, sc)).collect()
-    };
-    let mut kept: Vec<(usize, f32)> = if n >= PAR_BUCKETS {
-        ranges.par_iter().flat_map_iter(run_bucket).collect()
-    } else {
-        ranges.iter().flat_map(run_bucket).collect()
-    };
-    kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    kept.truncate(max_det);
-    kept
 }
 
 #[cfg(test)]
