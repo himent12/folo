@@ -1525,34 +1525,37 @@ each VAE weight. Now:
   next batch is prepared. The VAE fingerprint reads all weights in one submission and keeps its value.
 
 `benches/training.rs` ran on an RTX 4080 SUPER (Vulkan, tensor cores on, Windows), alternating
-executables of `0a8e25f21` and this change. Values are medians of the runs' median ms per optimizer step
-or batch, including data loading. Cases with more than five pairs ran in two rounds, and the times are from
-the longer one. Other jobs shared the computer, so read small time differences as noise. Memory and waits
-hardly vary between runs.
+executables of `0a8e25f21` and this change for six pairs per case. Values are medians of the runs' median ms
+per optimizer step or batch, including data loading. The new version was faster in all six pairs of every case.
 
-| Case | Before, ms | After, ms | Faster pairs | Peak memory, MiB | Waits per step |
+| Case | Before, ms | After, ms | Change | Peak memory, MiB | Waits per step |
 |---|---:|---:|---:|---:|---:|
-| Latent cache, 256×256, B=8, raw frames | 10.96 | 6.18 | 4/4 | 180 → 180 | 13.4 → 0.4 |
-| Latent cache, PNG frames | 14.26 | 7.76 | 3/4 | 180 → 180 | 13.4 → 0.4 |
-| VAE evaluation, 256×256, B=4, raw | 7.71 | 6.64 | 3/4 | 131 → 131 | 1.0 → 0.1 |
-| VAE evaluation, PNG | 6.92 | 4.25 | 4/4 | 131 → 131 | 1.0 → 0.1 |
-| VAE training, 256×256, B=4, AMP, PNG | 12.21 | 9.63 | 3/3 | 391 → 343 | 2.3 → 1.3 |
-| VAE training, 256×256, B=4, AMP, raw | 12.16 | 11.50 | 4/4 | 391 → 343 | 2.3 → 1.3 |
-| VAE training, 64×64, B=16, F32 | 8.08 | 7.24 | 4/4 | 199 → 161 | 2.3 → 1.3 |
-| VAE training, 64×64, B=16, AMP | 10.10 | 8.51 | 3/4 | 138 → 113 | 2.3 → 1.3 |
-| Value head, 64×64, B=32, F32 | 8.67 | 7.98 | 4/5 | 24 → 20 | 5.7 → 1.4 |
-| Value head, AMP | 7.55 | 6.80 | 8/11 | 16 → 15 | 5.7 → 1.4 |
-| UNet Nano, 64×64, B=16, F32 | 28.59 | 30.80 | 6/12 | 563 → 473 | 2.0 → 1.0 |
-| UNet Nano, AMP | 20.88 | 17.91 | 11/14 | 398 → 336 | 2.0 → 1.0 |
-| UNet Nano, AMP, 2 × B=8 accumulated | 18.48 | 16.49 | 5/9 | 288 → 251 | 3.0 → 1.0 |
-| UNet Nano, AMP, B=8, memory, `bptt_steps = 2` | 19.54 | 19.93 | 1/3 | 403 → 323 | 2.0 → 1.0 |
-| UNet Nano on 32×32×8 latents, B=16, AMP | 10.24 | 11.03 | 4/10 | 248 → 196 | 2.0 → 0.9 |
+| Latent cache, 256×256, B=8, PNG frames | 9.10 | 5.14 | −44% | 180 → 180 | 13.4 → 0.6 |
+| Latent cache, raw frames | 7.87 | 5.02 | −36% | 180 → 180 | 13.4 → 0.9 |
+| VAE evaluation, 256×256, B=4, F32, PNG | 5.80 | 3.35 | −42% | 131 → 131 | 1.0 → 0.9 |
+| VAE evaluation, raw | 5.21 | 3.34 | −36% | 131 → 131 | 1.0 → 0.9 |
+| VAE training, 256×256, B=4, AMP, PNG | 10.90 | 9.36 | −14% | 391 → 343 | 2.3 → 1.3 |
+| VAE training, 256×256, B=4, AMP, raw | 9.75 | 8.72 | −11% | 391 → 343 | 2.3 → 1.3 |
+| VAE training, 64×64, B=16, F32 | 7.08 | 6.62 | −6% | 199 → 161 | 2.3 → 1.3 |
+| VAE training, 64×64, B=16, AMP | 4.48 | 4.13 | −8% | 138 → 113 | 2.3 → 1.3 |
+| Value head, 64×64, B=32, F32 | 6.32 | 5.92 | −6% | 24 → 20 | 5.7 → 1.5 |
+| Value head, AMP | 6.31 | 5.79 | −8% | 16 → 15 | 5.7 → 1.5 |
+| UNet Nano, 64×64, B=16, F32 | 24.79 | 23.77 | −4% | 563 → 473 | 2.0 → 1.0 |
+| UNet Nano, AMP | 15.24 | 13.71 | −10% | 398 → 336 | 2.0 → 1.0 |
+| UNet Nano, AMP, 2 × B=8 accumulated | 16.65 | 15.30 | −8% | 288 → 251 | 3.0 → 1.0 |
+| UNet Nano, AMP, B=8, memory, `bptt_steps = 2` | 17.20 | 16.30 | −5% | 403 → 323 | 2.0 → 1.0 |
+| UNet Nano on 32×32×8 latents, B=16, AMP | 8.47 | 7.84 | −7% | 248 → 196 | 2.0 → 0.9 |
 
-UNet training saves memory (13–21%), but no reliable time, because GPU kernels dominate it. The shorter AMP
-round had medians of 18.96 and 24.73 ms, the opposite order of the longer one. Losses and final weights were
-bit-identical in every VAE, value-head and cache run, and for all three trainers on the CPU. GPU UNet
-training differs from run to run in both versions, so there the unit tests compare the new readback with
-separate ones bit for bit.
+Earlier rounds ran next to other builds and GPU jobs and were too noisy to show the UNet's gain: the new
+version won 37 of 60 pairs. GPU kernels take most of that step, so on a busy computer expect the lower
+memory use but not a visible speedup.
+
+A pipelined case still waits once per batch when the GPU is slower than the CPU, but the two then work at
+the same time.
+
+Losses and final weights were bit-identical in every VAE, value-head and cache run, and for all three
+trainers on the CPU. GPU UNet training differs from run to run in both versions, so there the unit tests
+compare the new readback with separate ones bit for bit.
 
 ### Batched GPU evaluation (`WorldEvaluator`, `eval_batch_size = 1` vs `4` vs `8`)
 
