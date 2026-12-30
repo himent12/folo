@@ -56,8 +56,14 @@ fn wrap_param_grad(dev: Device, d: usize, target_dt: CoreDType, buf: GpuBuffer) 
     }
 }
 
-fn split_part_fits(ctx: &GpuContext, outer: usize, d: usize, vec4: bool) -> bool {
-    if outer == 0 || d == 0 {
+fn split_part_fits_with(outer: usize, d: usize, vec4: bool, fits_f32: impl Fn(usize) -> bool) -> bool {
+    if d == 0 {
+        return true;
+    }
+    if !fits_f32(d) {
+        return false;
+    }
+    if outer == 0 {
         return true;
     }
     let units = if vec4 { d / 4 } else { d };
@@ -67,10 +73,11 @@ fn split_part_fits(ctx: &GpuContext, outer: usize, d: usize, vec4: bool) -> bool
     let Some(su) = splits.checked_mul(units) else { return false };
     let Some(sc) = splits.checked_mul(chunk) else { return false };
     let Some(part_elems) = splits.checked_mul(d) else { return false };
-    groups <= u32::MAX as usize
-        && su <= u32::MAX as usize
-        && sc <= u32::MAX as usize
-        && storage_bytes_fit(ctx, CoreDType::F32, part_elems).is_some()
+    groups <= u32::MAX as usize && su <= u32::MAX as usize && sc <= u32::MAX as usize && fits_f32(part_elems)
+}
+
+fn split_part_fits(ctx: &GpuContext, outer: usize, d: usize, vec4: bool) -> bool {
+    split_part_fits_with(outer, d, vec4, |elems| storage_bytes_fit(ctx, CoreDType::F32, elems).is_some())
 }
 
 /// Fused differentiable `y = cast(act(f32(x) + f32(bias)))` over GPU tensors `[..., D]` with optional
@@ -207,4 +214,25 @@ pub fn try_bias_act(
         Ok(grads)
     })
     .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_part_fits_rejects_empty_batch_when_f32_db_exceeds_storage_limit() {
+        const MAX_BIND: u64 = 128 * 1024 * 1024;
+        let fits_128m = |elems: usize| elems.checked_mul(4).is_some_and(|b| (b as u64) <= MAX_BIND);
+        // `[0, 50_331_648]` with trainable F16 bias (96 MiB) fits in forward, but backward allocates
+        // an F32 `d_bias` of `50_331_648 * 4 = 192 MiB > 128 MiB`, which must be rejected up front.
+        assert!(!split_part_fits_with(0, 50_331_648, true, fits_128m));
+        assert!(split_part_fits_with(0, 8_388_608, true, fits_128m));
+        assert!(split_part_fits_with(0, 0, true, fits_128m));
+        // Non-empty split-K partial buffer exceeding the binding limit (even when `d` alone fits)
+        // is also rejected.
+        let fits_16k = |elems: usize| elems.checked_mul(4).is_some_and(|b| b <= 4096 * 4);
+        assert!(split_part_fits_with(0, 4096, true, fits_16k));
+        assert!(!split_part_fits_with(4096, 4096, true, fits_16k));
+    }
 }

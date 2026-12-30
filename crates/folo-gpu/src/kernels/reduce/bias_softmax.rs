@@ -70,7 +70,8 @@ fn softmax_norm_ms(st: vec2<f32>) -> vec2<f32> {\n\
   var m = st.x; var s = st.y;\n\
   if ((bitcast<u32>(m) & 0x7fffffffu) >= 0x7f800000u) { if (m > 0.0) { s = s + m; } m = 0.0; }\n\
   return vec2<f32>(m, s);\n\
-}\n";
+}\n\
+fn qnan_f() -> f32 { let bits = 0x7fc00000u; return bitcast<f32>(bits); }\n";
 
 fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
     let vec = s.get_bool("VEC4");
@@ -100,6 +101,9 @@ fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
            var v = SCORES[base + u] + BIAS[base + u];\n\
            if (HAS_MASK) {{ v += MASK[mbase + u]; }}\n\
            return v;\n\
+         }}\n\
+         fn softmax_out(v: V, m: f32, inv_s: f32, zero_den: bool, qnan: V) -> V {{\n\
+           return select(exp(v - V(m)) * inv_s, qnan, zero_den);\n\
          }}\n"
     );
     if warp {
@@ -131,11 +135,14 @@ fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
                }}\n\
                st = reduce_online_warp(lane, st);\n\
                if (!valid) {{ return; }}\n\
-               let ms = softmax_norm_ms(st); let m = ms.x; let k = 1.0 / ms.y;\n\
-               if (u0 < units) {{ Y[base + u0] = exp(v0 - V(m)) * k; }}\n\
-               if (u1 < units) {{ Y[base + u1] = exp(v1 - V(m)) * k; }}\n\
-               if (u2 < units) {{ Y[base + u2] = exp(v2 - V(m)) * k; }}\n\
-               if (u3 < units) {{ Y[base + u3] = exp(v3 - V(m)) * k; }}\n\
+               let ms = softmax_norm_ms(st); let m = ms.x;\n\
+               let zero_den = ms.y == 0.0;\n\
+               let k = select(1.0 / ms.y, 0.0, zero_den);\n\
+               let qnan = V(qnan_f());\n\
+               if (u0 < units) {{ Y[base + u0] = softmax_out(v0, m, k, zero_den, qnan); }}\n\
+               if (u1 < units) {{ Y[base + u1] = softmax_out(v1, m, k, zero_den, qnan); }}\n\
+               if (u2 < units) {{ Y[base + u2] = softmax_out(v2, m, k, zero_den, qnan); }}\n\
+               if (u3 < units) {{ Y[base + u3] = softmax_out(v3, m, k, zero_den, qnan); }}\n\
              }}\n{}",
             wg_entry(64, "sbm_warp_run", true),
         )
@@ -159,11 +166,14 @@ fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
                  }}\n\
                  st = reduce_online(lid, sgid, lane, st);\n\
                  if (!valid) {{ return; }}\n\
-                 let ms = softmax_norm_ms(st); let m = ms.x; let k = 1.0 / ms.y;\n\
-                 if (u0 < units) {{ Y[base + u0] = exp(v0 - V(m)) * k; }}\n\
-                 if (u1 < units) {{ Y[base + u1] = exp(v1 - V(m)) * k; }}\n\
-                 if (u2 < units) {{ Y[base + u2] = exp(v2 - V(m)) * k; }}\n\
-                 if (u3 < units) {{ Y[base + u3] = exp(v3 - V(m)) * k; }}\n\
+                 let ms = softmax_norm_ms(st); let m = ms.x;\n\
+                 let zero_den = ms.y == 0.0;\n\
+                 let k = select(1.0 / ms.y, 0.0, zero_den);\n\
+                 let qnan = V(qnan_f());\n\
+                 if (u0 < units) {{ Y[base + u0] = softmax_out(v0, m, k, zero_den, qnan); }}\n\
+                 if (u1 < units) {{ Y[base + u1] = softmax_out(v1, m, k, zero_den, qnan); }}\n\
+                 if (u2 < units) {{ Y[base + u2] = softmax_out(v2, m, k, zero_den, qnan); }}\n\
+                 if (u3 < units) {{ Y[base + u3] = softmax_out(v3, m, k, zero_den, qnan); }}\n\
                  return;\n\
                }}\n\
                if (valid) {{\n\
@@ -173,9 +183,12 @@ fn gen_softmax_bias_mask_fwd(s: &Spec) -> String {
                }}\n\
                st = reduce_online(lid, sgid, lane, st);\n\
                if (!valid) {{ return; }}\n\
-               let ms = softmax_norm_ms(st); let m = ms.x; let k = 1.0 / ms.y;\n\
+               let ms = softmax_norm_ms(st); let m = ms.x;\n\
+               let zero_den = ms.y == 0.0;\n\
+               let k = select(1.0 / ms.y, 0.0, zero_den);\n\
+               let qnan = V(qnan_f());\n\
                for (var i = lid; i < units; i += 256u) {{\n\
-                 Y[base + i] = exp(load_logit(base, mbase, i) - V(m)) * k;\n\
+                 Y[base + i] = softmax_out(load_logit(base, mbase, i), m, k, zero_den, qnan);\n\
                }}\n\
              }}\n{}",
             s.get_bool("CACHE"),

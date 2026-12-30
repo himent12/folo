@@ -215,6 +215,7 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
     {
         for &act in &[BiasAct::Gelu, BiasAct::Silu] {
             let vals = vec![
+                f32::NEG_INFINITY,
                 -100.0f32,
                 -12.0,
                 -10.0,
@@ -226,20 +227,27 @@ fn bias_act_parity_fd_scaler_plans_determinism_and_edges() {
                 100.0,
                 f32::NAN,
                 f32::INFINITY,
-                -2.5,
             ];
             let x_c = Tensor::from_vec(vals, [1, 12]).unwrap();
             let b_c = Tensor::from_vec(vec![0.1; 12], [12]).unwrap();
-            let y_r = unfused_bias_act(&x_c, Some(&b_c), act, DType::F32);
-            let y_g = try_bias_act(
-                &to_dev(&x_c, dev, DType::F32),
-                Some(&to_dev(&b_c, dev, DType::F32)),
-                act,
-                DType::F32,
-            )
-            .unwrap()
-            .unwrap();
-            assert_nan_pattern_matches(&y_g, &y_r, 1e-4, 1e-4, &format!("ba extreme/NaN {act:?}"));
+            let g_c = Tensor::from_vec(vec![0.5; 12], [1, 12]).unwrap();
+            let (x_r, b_r) = (x_c.detach().requires_grad_(), b_c.detach().requires_grad_());
+            let y_r = unfused_bias_act(&x_r, Some(&b_r), act, DType::F32);
+            let gs_r = y_r.backward_with(&g_c).unwrap();
+
+            let x_g = leaf(&x_c, dev, DType::F32);
+            let b_g = leaf(&b_c, dev, DType::F32);
+            let y_g = try_bias_act(&x_g, Some(&b_g), act, DType::F32).unwrap().unwrap();
+            assert_nan_pattern_matches(&y_g, &y_r, 1e-4, 1e-4, &format!("ba extreme/NaN fwd {act:?}"));
+
+            let gs_g = y_g.backward_with(&to_dev(&g_c, dev, DType::F32)).unwrap();
+            assert_nan_pattern_matches(
+                gs_g.get(&x_g).unwrap(),
+                gs_r.get(&x_r).unwrap(),
+                1e-4,
+                1e-4,
+                &format!("ba extreme/NaN dx {act:?}"),
+            );
         }
 
         // ModifiedInPlace on x and bias.
@@ -402,6 +410,73 @@ fn bias_mask_softmax_parity_fd_plans_determinism_and_edges() {
                 .unwrap()
                 .unwrap();
         assert_nan_pattern_matches(&yg_n, &yr_n, 1e-5, 1e-5, "sbm NaN");
+
+        // All-`-Inf` row must portably produce `NaN` (not rely on `0.0 * Inf`) across warp,
+        // 256t cached, and 256t streaming paths while leaving sibling rows finite and exact.
+        for &(tag, sh) in &[
+            ("warp vec4 all -Inf", [1usize, 2, 4, 16]),
+            ("warp odd all -Inf", [1, 2, 3, 19]),
+            ("256t cached all -Inf", [1, 1, 3, 600]),
+            ("256t streaming all -Inf", [1, 1, 2, 4128]),
+        ] {
+            let [b, h, m, n] = sh;
+            let sc_i = randn(&sh, 17305 + n as u64).mul_scalar(0.5).unwrap();
+            let bi_i = randn(&sh, 17306 + n as u64).mul_scalar(0.5).unwrap();
+            let mut mk_i = vec![0.0f32; m * n];
+            let neg_row = m - 1;
+            for c in 0..n {
+                mk_i[neg_row * n + c] = f32::NEG_INFINITY;
+            }
+            let mk_t = Tensor::from_vec(mk_i, [1, 1, m, n]).unwrap();
+            let yr_i = unfused_bias_mask_softmax(&sc_i, &bi_i, Some(&mk_t));
+            let yg_i = try_bias_mask_softmax(
+                &to_dev(&sc_i, dev, DType::F32),
+                &to_dev(&bi_i, dev, DType::F32),
+                Some(&to_dev(&mk_t, dev, DType::F32)),
+            )
+            .unwrap()
+            .unwrap();
+            assert_nan_pattern_matches(&yg_i, &yr_i, 1e-5, 1e-5, tag);
+            let got = f32s(&yg_i);
+            for bh in 0..(b * h) {
+                let row0 = (bh * m + neg_row) * n;
+                assert!(
+                    got[row0..row0 + n].iter().all(|v| v.is_nan()),
+                    "{tag}: expected all-NaN on -Inf row (bh={bh})"
+                );
+                let ok0 = (bh * m) * n;
+                assert!(
+                    got[ok0..ok0 + n].iter().all(|v| v.is_finite()),
+                    "{tag}: expected finite sibling row 0 (bh={bh})"
+                );
+            }
+        }
+
+        // `F16` upstream gradient `g` into `try_bias_mask_softmax` backward (`F32` inputs).
+        if folo_core::backend::computes_f16(dev) {
+            let sh = [2usize, 4, 8, 32];
+            let sc_f = randn(&sh, 17308).mul_scalar(0.5).unwrap();
+            let bi_f = randn(&sh, 17309).mul_scalar(0.5).unwrap();
+            let mk_f = randn(&[2, 1, 8, 32], 17310).mul_scalar(0.2).unwrap();
+            let go_f = randn(&sh, 17311).mul_scalar(0.4).unwrap();
+            let go_f16_r = rounded(&go_f, DType::F16).to_dtype(DType::F32).unwrap();
+            let (sc_r, bi_r, mk_r) = (
+                sc_f.detach().requires_grad_(),
+                bi_f.detach().requires_grad_(),
+                mk_f.detach().requires_grad_(),
+            );
+            let yr_f = unfused_bias_mask_softmax(&sc_r, &bi_r, Some(&mk_r));
+            let gr_f = yr_f.backward_with(&go_f16_r).unwrap();
+
+            let (sc_g, bi_g, mk_g) =
+                (leaf(&sc_f, dev, DType::F32), leaf(&bi_f, dev, DType::F32), leaf(&mk_f, dev, DType::F32));
+            let yg_f = try_bias_mask_softmax(&sc_g, &bi_g, Some(&mk_g)).unwrap().unwrap();
+            let gg_f = yg_f.backward_with(&to_dev(&go_f, dev, DType::F16)).unwrap();
+            assert_eq!(gg_f.get(&sc_g).unwrap().dtype(), DType::F32);
+            check_grad(&gg_f, &gr_f, &sc_g, &sc_r, 5e-4, 5e-4, "sbm f16-g dscores");
+            check_grad(&gg_f, &gr_f, &bi_g, &bi_r, 5e-4, 5e-4, "sbm f16-g dbias");
+            check_grad(&gg_f, &gr_f, &mk_g, &mk_r, 1e-3, 1e-3, "sbm f16-g dmask");
+        }
 
         // GPU finite-difference check.
         let s0 = to_dev(&randn(&[1, 2, 4, 12], 17310).mul_scalar(0.5).unwrap(), dev, DType::F32);

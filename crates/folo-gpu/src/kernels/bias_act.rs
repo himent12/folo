@@ -32,9 +32,12 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 #[repr(u32)]
 pub enum BiasAct {
     /// Tanh-approximated GELU (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`),
-    /// matching `folo_core::Tensor::gelu` and `kernels::ew` bit-for-bit.
+    /// matching `folo_core::Tensor::gelu` within `F32`/`F16` tolerance (and using the same WGSL
+    /// formula as `kernels::ew`, bitwise deterministic across repeated runs on the same adapter).
     Gelu = 0,
-    /// SiLU / Swish (`x * sigmoid(x)`), matching `folo_core::Tensor::silu` and `kernels::ew` bit-for-bit.
+    /// SiLU / Swish (`x * sigmoid(x)`), matching `folo_core::Tensor::silu` within `F32`/`F16`
+    /// tolerance (CPU SiLU uses polynomial exp/rcp approximations while WGSL uses native `exp`/div;
+    /// bitwise deterministic across repeated runs on the same adapter).
     Silu = 1,
 }
 

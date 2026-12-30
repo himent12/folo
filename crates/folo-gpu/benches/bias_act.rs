@@ -11,7 +11,7 @@ mod common;
 use std::time::Instant;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, with_autocast};
+use folo_core::{DType, Device, Tensor, with_autocast, with_no_grad};
 use folo_gpu::{
     BiasAct, GpuContext, try_bias_act, try_bias_mask_softmax, try_gated_residual_add,
     try_norm_residual_affine, try_qkv_split_heads,
@@ -217,6 +217,28 @@ impl BenchSparseLayer {
     }
 }
 
+/// Mirror production `folo_nn::Linear::forward` AMP bias addition (`to_f16_cached()` in `no_grad`
+/// + `linear_bias_autocast` backward via direct `reduce_sum_as([0], F32)`).
+fn unfused_amp_linear_bias(x: &Tensor, b: &Tensor) -> Tensor {
+    let shape = x.dims().to_vec();
+    let d = *shape.last().unwrap();
+    let rows = x.numel() / d;
+    let y2 = x.reshape([rows, d]).unwrap();
+    let out = with_no_grad(|| {
+        let b16 = b.to_f16_cached().unwrap();
+        y2.add(&b16).unwrap()
+    });
+    let (y_req, b_req) = (y2.requires_grad(), b.requires_grad());
+    Tensor::custom_op("linear_bias_autocast", &[&y2, b], out, move |g| {
+        let gy = y_req.then(|| g.clone());
+        let gb = b_req.then(|| g.reduce_sum_as([0], false, DType::F32)).transpose()?;
+        Ok(vec![gy, gb])
+    })
+    .unwrap()
+    .reshape(shape)
+    .unwrap()
+}
+
 fn main() {
     let Some((dev, ctx)) = common::init_with_buffers("bias_act", 9) else { return };
     let has_f16 = folo_core::backend::computes_f16(dev);
@@ -244,14 +266,15 @@ fn main() {
         ] {
             let x_base = common::dev_randn(dev, &[b, n, d], 0.0, 0.8, DType::F16, &mut rng);
             let b_base = common::dev_randn(dev, &[d], 0.0, 0.2, DType::F32, &mut rng);
+            let _ = b_base.to_f16_cached().unwrap();
             let g_base = common::dev_randn(dev, &[b, n, d], 0.0, 0.3, out_dt, &mut rng);
             bench_train_pair(&ctx, label, 7, 2, 3, |fused| {
                 let (x, bi) = (x_base.detach().requires_grad_(), b_base.detach().requires_grad_());
                 let y = if fused {
                     try_bias_act(&x, Some(&bi), act, out_dt).unwrap().unwrap()
                 } else {
-                    // Mirror `Linear::forward` AMP bias-add (`add(b16)`) + optional `to_f32` + activation.
-                    let pre = x.add(&bi.to_dtype(DType::F16).unwrap()).unwrap();
+                    // Mirror production `Linear::forward` AMP bias-add + optional `to_f32` + activation.
+                    let pre = unfused_amp_linear_bias(&x, &bi);
                     let pre = if pre.dtype() == out_dt { pre } else { pre.to_dtype(out_dt).unwrap() };
                     match act {
                         BiasAct::Gelu => pre.gelu().unwrap(),

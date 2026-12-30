@@ -788,17 +788,17 @@ Run `FOLO_GPU_TENSOR_CORES=1 cargo bench -p folo-gpu --bench vit_train` and `FOL
 | Op: global QKV+FlashAttn `B=16` F16 AMP fwd+bwd | 7.03 → **5.85** | **1.20×** (7/7) | 15 → 6 | 293 → 205 MB | `0.00e0` |
 | Op: `norm_res_affine` (`bias+ls1+LN`, F32 out) `B=16` F16 AMP fwd+bwd | 1.46 → **0.75** | **1.94×** (7/7) | 16 → 6 | 240 → 141 MB | `9.54e-7` |
 | Op: `gated_res_add` (`bias+ls2+add`, F32 out) `B=16` F16 AMP fwd+bwd | 1.03 → **0.35** | **2.91×** (7/7) | 11 → 3 | 160 → 61 MB | `1.19e-7` |
-| Op: `bias_act` GELU `DINOv2-S B=16` `[16,1604,1536]` F16 AMP fwd+bwd | 1.06 → **0.77** | **1.38×** (7/7) | 7 → 3 | 240 → 160 MB | `1.95e-3` |
-| Op: `bias_act` GELU `DINOv2-S B=24` `[24,1604,1536]` F16 AMP fwd+bwd | 1.64 → **1.12** | **1.47×** (7/7) | 7 → 3 | 384 → 256 MB | `3.91e-3` |
-| Op: `bias_act` SiLU `SparseFFN B=24` `[24,300,512]` F16 AMP fwd+bwd | 0.41 → **0.08** | **5.38×** (7/7) | 8 → 3 | 56 → 24 MB | `1.55e-3` |
-| Op: `bias_mask_softmax` `[24,6,300,300]` F32 fwd+bwd (no mask / +CDN mask) | 0.93 → **0.65** / 1.11 → **0.58** | **1.44× / 1.92×** (7/7) | 3/4 → 2 | 112 → 112 MB | `1.12e-8` |
+| Op: `bias_act` GELU `DINOv2-S B=16` `[16,1604,1536]` F16 AMP fwd+bwd | 1.19 → **0.83** | **1.44×** (7/7) | 5 → 3 | 240 → 160 MB | `3.91e-3` |
+| Op: `bias_act` GELU `DINOv2-S B=24` `[24,1604,1536]` F16 AMP fwd+bwd | 1.81 → **1.25** | **1.46×** (7/7) | 5 → 3 | 384 → 256 MB | `3.91e-3` |
+| Op: `bias_act` SiLU `SparseFFN B=24` `[24,300,512]` F16 AMP fwd+bwd | 0.39 → **0.06** | **6.43×** (7/7) | 6 → 3 | 64 → 24 MB | `1.55e-3` |
+| Op: `bias_mask_softmax` `[24,6,300,300]` F32 fwd+bwd (no mask / +CDN mask) | 0.86 → **0.60** / 1.09 → **0.59** | **1.43× / 1.86×** (6/7, 7/7) | 3/4 → 2 | 112 → 112 MB | `1.12e-8` |
 | 12-block `DINOv2-S reg4` `B=16` F16 AMP train (uncheckpointed) | 173.34 → **138.87** | **1.25×** (−19.9%, 7/7) | 1184 → 532 | 9326 → 6802 MB | `2.11e-5` |
 | 12-block `DINOv2-S reg4` `B=16` F16 AMP train (`grad_checkpoint`) | 229.96 → **171.26** | **1.34×** (−25.5%, 7/7) | 1460 → 696 | 1609 → 1361 MB | `2.27e-5` |
 | 12-block `DINOv2-S reg4` `B=24` F16 AMP train (`grad_checkpoint`) | 383.26 → **281.98** | **1.36×** (−26.4%, 7/7) | 1460 → 696 | 2649 → 2242 MB | `2.23e-5` |
 | 12-block `DINOv2-S reg4` `B=1` F16 / F32 inference (`no_grad`) | 3.10 → **2.42** / 8.22 → **6.81** | **1.28× / 1.21×** (7/7) | 412/344 → 176 | infer | `1.98e-5` |
-| `SparseRefineLayer` `L=2` `folo2-l` `B=24, K=300, d=192, h=6` AMP (no mask / +mask) | 8.98 → **5.09** / 9.60 → **5.43** | **1.76× / 1.77×** (7/7) | 174/176 → 118 | 534 → 450 MB | `6.06e-5` |
-| `SparseRefineLayer` `L=2` `folo2-x` `B=24, K=300, d=256, h=8` AMP | 12.09 → **7.90** | **1.53×** (7/7) | 168 → 112 | 750 → 636 MB | `5.71e-5` |
-| `SparseRefineLayer` `L=2` `folo2-l` `B=24, K=300, d=192, h=6` F32 | 9.56 → **6.01** | **1.59×** (7/7) | 140 → 112 | 480 → 472 MB | `2.38e-7` |
+| `SparseRefineLayer` `L=2` `folo2-l` `B=24, K=300, d=192, h=6` AMP (no mask / +mask) | 8.88 → **5.55** / 9.34 → **5.57** | **1.60× / 1.68×** (7/7) | 174/176 → 118 | 534 → 450 MB | `6.06e-5` |
+| `SparseRefineLayer` `L=2` `folo2-x` `B=24, K=300, d=256, h=8` AMP | 11.51 → **7.81** | **1.47×** (7/7) | 168 → 112 | 750 → 636 MB | `5.71e-5` |
+| `SparseRefineLayer` `L=2` `folo2-l` `B=24, K=300, d=192, h=6` F32 | 10.05 → **6.12** | **1.64×** (7/7) | 140 → 112 | 480 → 472 MB | `2.38e-7` |
 
 ### GEMM design
 
