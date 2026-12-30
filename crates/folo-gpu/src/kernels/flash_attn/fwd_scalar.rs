@@ -1,21 +1,22 @@
-//! Workgroup-tiled `F32`/`F16` FlashAttention forward kernels (32-wide subgroup shuffle fast path +
-//! portable shared-memory fallback; `<= 16 KiB` shared memory; runs on Vulkan, DX12, Metal, WebGPU, and `wasm32`).
+//! Portable `F32`/`F16` FlashAttention forward kernels (no subgroups; `<= 16 KiB` shared memory; runs on Vulkan,
+//! DX12, Metal, WebGPU, and `wasm32`).
 //!
 //! - `flash_attn_fwd_scalar[_lse]`: `vec4` tiled path for `hd % 4 == 0 && hd <= 128` (`TP = 4` threads per
-//!   query row, `BR = 16` for `N_q <= 128` and `BR = 32` for `N_q > 128`; `BC = 32` on 32-wide subgroups
-//!   for `hd <= 64`, `BC = 16` otherwise; unrolled scalar-register accumulators with zero local arrays).
+//!   query row, `BR = 16` for `N_q <= 128` and `BR = 32` for `N_q > 128`; `BC = 16`; unrolled scalar-register
+//!   accumulators with zero local arrays). With 32-wide subgroups, [`scalar_sg`] generates these kernels.
 //! - `flash_attn_fwd_gen[_lse]`: general streaming fallback for any `hd <= 1024` (including non-4-aligned dims).
 
 use std::fmt::Write as _;
 
 use super::{
-    FlashAttnConfig, FwdArgs, GEN_MAX_HD, SH_DOT4, TP, WGSL_FLASH_HELPERS, bnhd_off, clamp_blk, clamp_regs,
-    dispatch_flash_fwd, emit_gen_main_hdr, emit_gen_reduce64, emit_gen_u_loop, emit_scalar_main_hdr,
-    emit_scalar_sh_dot, emit_scalar_tile_load, flash_base_spec, pick_regs, vec4_x_prelude,
+    FlashAttnConfig, FwdArgs, GEN_MAX_HD, SH_DOT4, ScalarKernel, ScalarTile, TP, WGSL_FLASH_HELPERS,
+    bnhd_off, clamp_blk, clamp_regs, dispatch_flash_fwd, emit_gen_main_hdr, emit_gen_reduce64,
+    emit_gen_u_loop, emit_scalar_main_hdr, emit_scalar_sh_dot, emit_scalar_tile_load, flash_base_spec,
+    scalar_sg, scalar_tile_spec, vec4_x_prelude,
 };
 use crate::context::GpuContext;
 use crate::error::Result;
-use crate::kernels::{emit_binds, use_subgroups};
+use crate::kernels::emit_binds;
 use crate::pipeline::{Access, KernelDef, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
@@ -53,13 +54,15 @@ pub(super) static DEFS: &[&KernelDef] = &[
 ];
 
 fn gen_fwd_scalar(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
+    if spec.is_subgroups() {
+        return scalar_sg::gen_fwd(spec, save_lse, has_key_mask);
+    }
     let regs = clamp_regs(spec);
     let br = clamp_blk(spec, "BR");
-    let sg = spec.is_subgroups();
-    let bc = if sg && regs <= 4 { clamp_blk(spec, "BC") } else { 16 };
+    let bc = 16;
     let threads = br * TP;
     let sh_d = regs * TP;
-    let separate_kv = sg || regs <= 4;
+    let separate_kv = regs <= 4;
     let x_f16 = spec.is_f16() && spec.get_bool("X_F16");
     let causal = spec.get_bool("CAUSAL");
     let out_bnhd = spec.get_bool("OUT_BNHD");
@@ -76,17 +79,12 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     s.push_str(&emit_binds(reads, rws));
     let kv_len = bc * sh_d;
     if separate_kv {
-        let _ = writeln!(
-            s,
-            "var<workgroup> Ks: array<vec4<f32>, {kv_len}>;\nvar<workgroup> Vs: array<vec4<f32>, {kv_len}>;"
-        );
+        let _ =
+            writeln!(s, "var<workgroup> Ks: array<XV, {kv_len}>;\nvar<workgroup> Vs: array<XV, {kv_len}>;");
     } else {
-        let _ = writeln!(s, "var<workgroup> KVs: array<vec4<f32>, {kv_len}>;");
+        let _ = writeln!(s, "var<workgroup> KVs: array<XV, {kv_len}>;");
     }
-    if !sg {
-        let dot_len = br * bc * TP;
-        let _ = writeln!(s, "var<workgroup> sh_dot: array<f32, {dot_len}>;");
-    }
+    let _ = writeln!(s, "var<workgroup> sh_dot: array<f32, {}>;", br * bc * TP);
     emit_scalar_main_hdr(&mut s, threads, br, has_key_mask, "q0", "q_row", "");
     for u in 0..regs {
         let _ = writeln!(
@@ -106,7 +104,7 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
 
     let (k_arr, v_arr) = if separate_kv { ("Ks", "Vs") } else { ("KVs", "KVs") };
     let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
-    let km_load_cond = if has_key_mask { " && key_valid(KEY_MASK[mask_base + gk])" } else { "" };
+    let km_load = if has_key_mask { "key_valid(KEY_MASK[mask_base + g])" } else { "" };
     let km_kcol_cond = if has_key_mask { " && key_valid(KEY_MASK[mask_base + k_col])" } else { "" };
     let emit_rescale = |s: &mut String, ind: &str| {
         let _ = writeln!(
@@ -130,80 +128,37 @@ fn gen_fwd_scalar(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
              {ind}if (valid_p) {{ let vb = {c_expr} * {sh_d}u + tp;"
         );
         for u in 0..regs {
-            let _ = writeln!(s, "{ind}  o_{u} += p * {v_arr}[vb + {}u];", u * TP);
+            let _ = writeln!(s, "{ind}  o_{u} += p * XVL({v_arr}[vb + {}u]);", u * TP);
         }
         let _ = writeln!(s, "{ind}}}");
     };
     let _ = writeln!(s, "  for (var k0 = 0u; k0 < max_k; k0 += {bc}u) {{");
-    let (ld_kv, zr_kv) = if separate_kv {
-        (
-            "let off = kv_base + gk * d4 + d; Ks[idx] = XVL(K[off]); Vs[idx] = XVL(V[off]);",
-            "Ks[idx] = vec4<f32>(0.0); Vs[idx] = vec4<f32>(0.0);",
-        )
+    let tile = ScalarTile { size: (kv_len, threads, sh_d), rows: ("k0", "n_kv"), visible: km_load };
+    let (k_src, v_src) = ("K[kv_base + g * d4 + d]", "V[kv_base + g * d4 + d]");
+    if separate_kv {
+        emit_scalar_tile_load(&mut s, tile, &[("Ks", k_src), ("Vs", v_src)], "");
     } else {
-        ("KVs[idx] = XVL(K[kv_base + gk * d4 + d]);", "KVs[idx] = vec4<f32>(0.0);")
-    };
-    emit_scalar_tile_load(
-        &mut s,
-        (kv_len, threads, sh_d),
-        ("k0", "n_kv", "gk", km_load_cond),
-        (ld_kv, zr_kv, ""),
-    );
-
-    if sg {
-        // Process 8 keys per online-softmax chunk in pure scalar registers (zero local arrays, zero extra barriers).
-        let _ = writeln!(s, "    for (var c0 = 0u; c0 < {bc}u; c0 += 8u) {{");
-        let _ = writeln!(s, "      var has_blk = false; var m_blk = 0.0; var blk_nan = false;");
-        for k in 0..8u32 {
-            let _ = writeln!(
-                s,
-                "      var s_{k} = 0.0; var ok_{k} = false; {{ let kb = (c0 + {k}u) * {sh_d}u + tp;"
-            );
-            for u in 0..regs {
-                let _ = writeln!(s, "        s_{k} += dot(q_{u}, Ks[kb + {}u]);", u * TP);
-            }
-            let _ = writeln!(
-                s,
-                "      }}\n\
-                 \x20     s_{k} += subgroupShuffleXor(s_{k}, 1u); s_{k} += subgroupShuffleXor(s_{k}, 2u);\n\
-                 \x20     {{ let k_col = k0 + c0 + {k}u; let ok = (k_col < n_kv){causal_cond}{km_kcol_cond}; ok_{k} = ok;\n\
-                 \x20       let sv = s_{k} * scale; s_{k} = select(0.0, sv, ok);\n\
-                 \x20       if (ok) {{ if (isnan1(sv)) {{ blk_nan = true; has_blk = true; }} else if (!has_blk) {{ m_blk = sv; has_blk = true; }} else {{ m_blk = max(m_blk, sv); }} }}\n      }}"
-            );
-        }
-        emit_rescale(&mut s, "      ");
-        for k in 0..8u32 {
-            let _ = writeln!(s, "      {{");
-            emit_p_v(&mut s, "        ", &format!("ok_{k}"), &format!("s_{k}"), &format!("(c0 + {k}u)"));
-            let _ = writeln!(s, "      }}");
-        }
-        let _ =
-            writeln!(s, "      l_i = l_i * alpha + l_blk; m_i = m_new; has_m = has_m || has_blk;\n    }}");
-    } else {
-        // Portable shared-memory fallback (no subgroup extensions, zero extra workgroup storage).
-        emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "q", k_arr);
-        if !separate_kv {
-            emit_scalar_tile_load(
-                &mut s,
-                (kv_len, threads, sh_d),
-                ("k0", "n_kv", "gk", km_load_cond),
-                ("KVs[idx] = XVL(V[kv_base + gk * d4 + d]);", "KVs[idx] = vec4<f32>(0.0);", ""),
-            );
-        }
-        let _ = writeln!(
-            s,
-            "    var sc: array<f32, {bc}>; var ok_bits = 0u; var has_blk = false; var m_blk = 0.0; var blk_nan = false;\n\
-             \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
-             \x20     let k_col = k0 + c; let ok = (k_col < n_kv){causal_cond}{km_kcol_cond};\n\
-             \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = ({SH_DOT4}) * scale;\n\
-             \x20     sc[c] = select(0.0, s_v, ok);\n\
-             \x20     if (ok) {{ ok_bits |= (1u << c); if (isnan1(s_v)) {{ blk_nan = true; has_blk = true; }} else if (!has_blk) {{ m_blk = s_v; has_blk = true; }} else {{ m_blk = max(m_blk, s_v); }} }}\n    }}"
-        );
-        emit_rescale(&mut s, "    ");
-        let _ = writeln!(s, "    for (var c = 0u; c < {bc}u; c += 1u) {{");
-        emit_p_v(&mut s, "      ", "((ok_bits >> c) & 1u) != 0u", "sc[c]", "c");
-        let _ = writeln!(s, "    }}\n    l_i = l_i * alpha + l_blk; m_i = m_new; has_m = has_m || has_blk;");
+        emit_scalar_tile_load(&mut s, tile, &[("KVs", k_src)], "");
     }
+
+    // Portable shared-memory fallback (no subgroup extensions, zero extra workgroup storage).
+    emit_scalar_sh_dot(&mut s, bc, sh_d, regs, "q", k_arr);
+    if !separate_kv {
+        emit_scalar_tile_load(&mut s, tile, &[("KVs", v_src)], "");
+    }
+    let _ = writeln!(
+        s,
+        "    var sc: array<f32, {bc}>; var ok_bits = 0u; var has_blk = false; var m_blk = 0.0; var blk_nan = false;\n\
+         \x20   for (var c = 0u; c < {bc}u; c += 1u) {{\n\
+         \x20     let k_col = k0 + c; let ok = (k_col < n_kv){causal_cond}{km_kcol_cond};\n\
+         \x20     let db = (r * {bc}u + c) * {TP}u; let s_v = logit({SH_DOT4}, scale);\n\
+         \x20     sc[c] = select(0.0, s_v, ok);\n\
+         \x20     if (ok) {{ ok_bits |= (1u << c); if (isnan1(s_v)) {{ blk_nan = true; has_blk = true; }} else if (!has_blk) {{ m_blk = s_v; has_blk = true; }} else {{ m_blk = max(m_blk, s_v); }} }}\n    }}"
+    );
+    emit_rescale(&mut s, "    ");
+    let _ = writeln!(s, "    for (var c = 0u; c < {bc}u; c += 1u) {{");
+    emit_p_v(&mut s, "      ", "((ok_bits >> c) & 1u) != 0u", "sc[c]", "c");
+    let _ = writeln!(s, "    }}\n    l_i = l_i * alpha + l_blk; m_i = m_new; has_m = has_m || has_blk;");
     let _ = writeln!(s, "    workgroupBarrier();\n  }}");
 
     let o_off = bnhd_off(out_bnhd, "q_row", "d4");
@@ -284,7 +239,7 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
     let ind = if has_key_mask { "      " } else { "    " };
     let _ = writeln!(
         s,
-        "{ind}let sc = sh[0] * scale;\n\
+        "{ind}let sc = logit(sh[0], scale);\n\
          {ind}let m_new = select(sc, max_nan(m_i, sc), has_m);\n\
          {ind}let m_i_neginf = !has_m || (bitcast<u32>(m_i) == 0xff800000u);\n\
          {ind}let alpha = select(exp(select(m_new, m_i, !m_i_neginf) - m_new), 0.0, m_i_neginf);\n\
@@ -325,10 +280,7 @@ fn gen_fwd_gen(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
 
 /// Run the tiled scalar attention forward pass.
 pub(super) fn dispatch_fwd_scalar(ctx: &GpuContext, args: FwdArgs<'_>, cfg: FlashAttnConfig) -> Result<()> {
-    let (sg, regs) = (use_subgroups(ctx), pick_regs(cfg.head_dim));
-    let (br, bc) = (if cfg.n_q <= 128 { 16u32 } else { 32 }, if sg && regs <= 4 { 32u32 } else { 16 });
-    let spec =
-        flash_base_spec(Spec::new().u32("REGS", regs).u32("BR", br).u32("BC", bc), cfg, true).subgroups(sg);
+    let (spec, br) = scalar_tile_spec(ctx, cfg, ScalarKernel::Fwd);
     dispatch_flash_fwd(
         ctx,
         [&FLASH_FWD_SCALAR, &FLASH_FWD_SCALAR_LSE, &FLASH_FWD_SCALAR_MASK, &FLASH_FWD_SCALAR_MASK_LSE],

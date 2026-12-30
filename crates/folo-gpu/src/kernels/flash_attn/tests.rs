@@ -1,6 +1,21 @@
 use super::*;
+use crate::context::GpuOptions;
 use crate::kernels::assert_close_slice;
-use crate::tests::{read_pod, sg_guard, upload_pod};
+use crate::tests::{read_pod, sg_guard, to_f16, upload_pod};
+
+mod nonfinite;
+
+fn upload(ctx: &GpuContext, dtype: DType, v: &[f32]) -> crate::GpuBuffer {
+    if dtype == DType::F16 { upload_pod(ctx, &to_f16(v)) } else { upload_pod(ctx, v) }
+}
+
+fn read(ctx: &GpuContext, dtype: DType, buf: &wgpu::Buffer, n: usize) -> Vec<f32> {
+    if dtype == DType::F16 {
+        read_pod::<half::f16>(ctx, buf, n).into_iter().map(f32::from).collect()
+    } else {
+        read_pod(ctx, buf, n)
+    }
+}
 
 fn test_cfg(
     b: usize,
@@ -27,27 +42,35 @@ fn test_cfg(
 
 #[test]
 fn portable_no_subgroup_scalar_matches_subgroup_path() {
-    let Some(ctx) = crate::tests::ctx() else { return };
-    // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), and BR=32 (n=136 > 128, hd=64),
-    // both unmasked and with a broadcast per-window key-padding mask.
-    for &(n, hd, causal, out_bnhd, masked) in &[
-        (36usize, 48usize, false, true, false),
-        (25, 96, true, false, false),
-        (136, 64, true, true, false),
-        (36, 48, false, true, true),
-        (25, 96, true, false, true),
-        (136, 64, false, true, true),
+    let Some(_shared) = crate::tests::ctx() else { return };
+    // Without tensor cores, which would take the `F16` jobs.
+    let opts = GpuOptions { tensor_cores: false, ..GpuOptions::from_env() };
+    let ctx = GpuContext::with_options(&opts).unwrap();
+    let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), BR=32 (n=136 > 128, hd=64), the widest tile
+    // (hd=128) and jobs large enough for two rows per thread in dK/dV (n=520), both unmasked and with a broadcast
+    // per-window key-padding mask.
+    for &(b, heads, n, hd, causal, out_bnhd, masked) in &[
+        (1usize, 2usize, 36usize, 48usize, false, true, false),
+        (1, 2, 25, 96, true, false, false),
+        (1, 2, 136, 64, true, true, false),
+        (1, 2, 136, 48, false, true, false), // Tiles that are not a multiple of, or are smaller than, the workgroup.
+        (1, 2, 136, 16, true, false, false),
+        (8, 8, 520, 32, true, true, false),
+        (4, 2, 36, 48, false, true, true),
+        (4, 2, 25, 96, true, false, true),
+        (4, 2, 136, 64, false, true, true),
+        (2, 2, 170, 128, true, true, true),
+        (8, 8, 520, 32, true, false, true),
     ] {
-        let (b, heads, num_win) = (if masked { 4usize } else { 1 }, 2usize, 2usize);
+        let num_win = 2usize;
         let (q_elems, lse_elems) = (b * heads * n * hd, b * heads * n);
-        let [qb, kb, vb, gob] = [1u32, 2, 3, 4].map(|mut x| {
-            let values: Vec<f32> = (0..q_elems)
-                .map(|_| {
-                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                    ((x >> 9) as f32 / (1u32 << 23) as f32) * 1.4 - 0.7
-                })
-                .collect();
-            upload_pod(&ctx, &values)
+        let inputs = [1u32, 2, 3, 4].map(|mut x| -> Vec<f32> {
+            let mut next = || {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((x >> 9) as f32 / (1u32 << 23) as f32) * 1.4 - 0.7
+            };
+            (0..q_elems).map(|_| next()).collect()
         });
         let mask_vals: Vec<f32> = (0..num_win * n)
             .map(|idx| {
@@ -57,40 +80,32 @@ fn portable_no_subgroup_scalar_matches_subgroup_path() {
             .collect();
         let mb = upload_pod(&ctx, &mask_vals);
         let km = masked.then_some(KeyMask { buf: mb.raw(), num_win });
-        let cfg = test_cfg(b, heads, n, n, hd, causal, out_bnhd);
-        let run = |portable| {
-            let _g = sg_guard(portable);
-            let alloc = |m| ctx.alloc(DType::F32.bytes(m)).unwrap();
-            let (o, lse, dq, dk, dv) =
-                (alloc(q_elems), alloc(lse_elems), alloc(q_elems), alloc(q_elems), alloc(q_elems));
-            flash_attn_forward_masked(&ctx, qb.raw(), kb.raw(), vb.raw(), o.raw(), Some(lse.raw()), km, cfg)
-                .unwrap();
-            let grads = FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) };
-            flash_attn_backward_masked(
-                &ctx,
-                qb.raw(),
-                kb.raw(),
-                vb.raw(),
-                o.raw(),
-                gob.raw(),
-                lse.raw(),
-                km,
-                grads,
-                cfg,
-            )
-            .unwrap();
-            [o, dq, dk, dv].map(|buf| read_pod::<f32>(&ctx, buf.raw(), q_elems))
-        };
-        let (sg_out, p_out) = (run(false), run(true));
-        for (tag, a, bv) in
-            ["O", "dQ", "dK", "dV"].into_iter().zip(sg_out).zip(p_out).map(|((t, a), b)| (t, a, b))
-        {
-            assert_close_slice(
-                &a,
-                &bv,
-                ..1e-5,
-                &format!("{tag} (n={n} hd={hd} causal={causal} masked={masked})"),
-            );
+        for &dtype in dtypes {
+            let cfg = FlashAttnConfig { dtype, ..test_cfg(b, heads, n, n, hd, causal, out_bnhd) };
+            let [q, k, v, go] = [0, 1, 2, 3].map(|i| upload(&ctx, dtype, &inputs[i]));
+            if crate::kernels::use_subgroups(&ctx) {
+                let rows = scalar_tile_spec(&ctx, cfg, ScalarKernel::Dkv).0.get_u32("RR", 0);
+                assert_eq!(rows, if n == 520 { 2 } else { 1 }, "dK/dV rows per thread (n={n} hd={hd})");
+            }
+            let run = |portable| {
+                let _g = sg_guard(portable);
+                let [o, dq, dk, dv] = [(); 4].map(|_| ctx.alloc(dtype.bytes(q_elems)).unwrap());
+                let lse = ctx.alloc(DType::F32.bytes(lse_elems)).unwrap();
+                let (qr, kr, vr, or, lr) = (q.raw(), k.raw(), v.raw(), o.raw(), lse.raw());
+                flash_attn_forward_masked(&ctx, qr, kr, vr, or, Some(lr), km, cfg).unwrap();
+                let grads = FlashAttnGradOut { dq: Some(dq.raw()), dk: Some(dk.raw()), dv: Some(dv.raw()) };
+                flash_attn_backward_masked(&ctx, qr, kr, vr, or, go.raw(), lr, km, grads, cfg).unwrap();
+                [o, dq, dk, dv].map(|buf| read(&ctx, dtype, buf.raw(), q_elems))
+            };
+            let (sg_out, p_out) = (run(false), run(true));
+            for ((tag, a), bv) in ["O", "dQ", "dK", "dV"].iter().zip(&sg_out).zip(&p_out) {
+                // Both paths round to `F16` at the end, and feed a rounded `O` to the backward pass.
+                let max = bv.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                assert!(max > 1e-4, "{tag} is empty");
+                let tol = if dtype == DType::F16 { 2e-3 * max } else { 1e-5 };
+                let what = format!("{tag} ({dtype:?} n={n} hd={hd} causal={causal} masked={masked})");
+                assert_close_slice(a, bv, ..tol, &what);
+            }
         }
     }
 }
@@ -252,11 +267,11 @@ fn flash_attn_wgsl_avoids_const_nonfinite_bitcasts() {
                 .u32("REGS", 4)
                 .u32("BR", if x_f16 { 64 } else { 16 })
                 .u32("BC", if x_f16 { 64 } else { 16 })
-                .u32("BQ", 16)
+                .u32("RR", if causal { 2 } else { 1 })
                 .u32("OUTER", 64)
                 .u32("HD", if x_f16 { 32 } else { 64 })
                 .flags(&["VEC4", "OUT_BNHD", "NEED_DK", "NEED_DV"], true)
-                .flags(&["DOUBLE_BUF", "X_F16"], x_f16)
+                .bool("X_F16", x_f16)
                 .bool("CAUSAL", causal)
                 .f16(x_f16)
                 .subgroups(sg);
@@ -264,6 +279,8 @@ fn flash_attn_wgsl_avoids_const_nonfinite_bitcasts() {
                 spec = spec.bool("HAS_KEY_MASK", true);
             }
             let wgsl = gen_fn(&spec);
+            // NVIDIA's Vulkan compiler folds arithmetic on a NaN that it knows at compile time.
+            assert!(!wgsl.contains("bits = 0x7fc00000u;"), "{}: qnan_f must depend on a uniform", def.name);
             crate::kernels::assert_no_const_nonfinite(
                 &wgsl,
                 &format!("{} (sg={sg}, causal={causal}, f16={x_f16}, km={km})", def.name),

@@ -1,30 +1,27 @@
 //! Tensor-Core (`coop_mat16x16<f16> -> f32`) online-softmax FlashAttention forward kernel.
 //!
-//! - Coalesced `vec4<f16>` global loads/stores for `Q`, `K`, `V`, and `O` (`[B, H, N_q, hd]` or `[B, N_q, H, hd]`),
-//!   unrolled without integer divisions whenever tile dimensions align with workgroup size.
-//! - Resident `Q` is staged once through `Buf` into persistent `coop_mat16x16<f16, A>` registers (`fq_0..`),
-//!   eliminating `Qs` shared memory and inner-loop `Q` `ldmatrix` loads while keeping workgroup storage
-//!   `<= 32 KiB` (`3–4+` resident workgroups/SM across `hd ∈ {16, ..., 128}`).
-//! - Adaptive tiling: `BR ∈ {16, 32, 64}` (`1..=4` subgroups of 32 lanes, `16` query rows per subgroup) and
-//!   `BC ∈ {32, 64}` (`BC = 64` for `hd <= 32` to halve KV barriers and `PV` shared-memory roundtrips while
-//!   staying `<= 28 KiB`, `BC = 32` for `hd >= 48` to maximize SM warp occupancy).
-//! - Unrolled scalar `F32` `O` accumulators (zero local-memory arrays), bank-conflict-free swizzled `Ss`
-//!   (`STRIDE_S = 36`) reused across 32-column score chunks and paired `P @ V` tiles with fused `o * alpha + pv`
-//!   FMA updates, balanced tree reductions, 4-at-a-time `P` accumulation, and exact power-of-two `32768.0`
-//!   (`2^15`) `P` prescaling before `f16` conversion (unscaled in the epilogue via `(1.0 / 32768.0) / l_i`)
-//!   so peaked softmax weights down to `~2e-9` stay in normal `f16` without underflow.
-//! - Non-contracted `Ss * scale` via a uniform zero bitmask `no_fma` prevents driver `FMUL+FSUB -> FFMA`
-//!   cancellation on large equal logits, with a branchless subgroup-uniform interior fast path and exact
-//!   `NaN`/`-Inf`/causal fallback.
+//! - One workgroup owns `BR ∈ {16, 32, 64}` query rows (16 per 32-lane subgroup) and streams `BC` keys per
+//!   tile. `Q` stays in persistent cooperative registers; `K`, `V`, scores, `P` and `P @ V` pass through
+//!   `vec4` shared arrays ([`CoopTile`]), with one staging buffer and all loads of a tile in flight together.
+//! - `O` accumulates in `vec4<f32>` registers as `O * alpha + P @ V`, one 16-column fragment at a time. Keeping
+//!   it in cooperative registers and rescaling only when the running max grows was faster on flat logits, but
+//!   needs cooperative loads in a branch that differs between subgroups (condition 3 of
+//!   `coop::support::experimental_opt_in` forbids that), and the workgroup-uniform form was slower than this.
+//! - `P` is scaled by `2^15` before the `f16` conversion (undone by `(1 / 32768) / l_i` in the epilogue), so
+//!   weights down to `~2e-9` stay normal `f16` numbers.
+//! - Finite tiles take a vectorized path, with a bit mask for the keys a row may see (causal, key mask, end of
+//!   the sequence); tiles with `NaN` or `Inf` logits take the exact scalar path.
+//! - Causal tiles keep `NaN` and `Inf` in `V` away from the rows that must not see them (`coop_wgsl::WGSL_FLAGS`).
+//! - A key mask is read once per tile as a subgroup ballot, one tile ahead, and tiles without a visible key are
+//!   skipped before their `K` and `V` are read.
 
 use std::fmt::Write as _;
 
-use super::{
-    COOP_PAD as PAD, COOP_SS_ELEMS_PER_SG as SS_ELEMS_PER_SG, COOP_STRIDE_S as STRIDE_S, FlashAttnConfig,
-    FwdArgs, assert_coop_bounds, bnhd_off, clamp_hd, clamp_outer_blk, coop_eligible, dispatch_flash_fwd,
-    emit_coop_header, emit_coop_matmul_t, emit_coop_stage_a, emit_load_vec4, flash_base_spec,
-    pick_coop_outer,
+use super::coop_wgsl::{
+    CoopTile, clamp_hd, clamp_outer_blk, coop_eligible, emit_flagged_rows, emit_key_ballot, emit_next_keys,
+    key_bit_guard, lane_of, pick_coop_outer, reduce4,
 };
+use super::{FlashAttnConfig, FwdArgs, bnhd_off, dispatch_flash_fwd, flash_base_spec};
 use crate::context::GpuContext;
 use crate::error::Result;
 use crate::pipeline::{Access, KernelDef, Spec};
@@ -46,33 +43,26 @@ static FLASH_FWD_COOP_MASK_LSE: KernelDef =
 pub(super) static FLASH_FWD_COOP_DEFS: &[&KernelDef] =
     &[&FLASH_FWD_COOP, &FLASH_FWD_COOP_LSE, &FLASH_FWD_COOP_MASK, &FLASH_FWD_COOP_MASK_LSE];
 
-fn coop_shared_bytes(br: u32, bc: u32, hd: u32, has_key_mask: bool) -> u32 {
-    let n_sg = br / 16;
-    let sd = hd + PAD;
-    let stride_p = bc + PAD;
-    let buf_rows = (2 * bc).max(br);
-    let buf_bytes = buf_rows * sd * 2;
-    let ss = n_sg * SS_ELEMS_PER_SG * 4;
-    let ps = n_sg * 16 * stride_p * 2;
-    let km = if has_key_mask { bc * 4 } else { 0 };
-    buf_bytes + ss + ps + km
+/// Padded score stride: the forward reads 16-column `P @ V` fragments, which conflict less at 40 than at 36.
+const STRIDE_S: u32 = 40;
+
+fn tile(hd: u32, outer: u32, inner: u32) -> CoopTile {
+    CoopTile { hd, outer, inner, stride_s: STRIDE_S }
 }
 
-pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig, has_key_mask: bool) -> bool {
-    coop_eligible(ctx, cfg, coop_shared_bytes(16, 32, cfg.head_dim as u32, has_key_mask))
+pub(super) fn can_use_coop(ctx: &GpuContext, cfg: FlashAttnConfig) -> bool {
+    coop_eligible(ctx, cfg, tile(cfg.head_dim as u32, 16, 32).shared_bytes())
 }
 
-fn pick_tile(ctx: &GpuContext, cfg: FlashAttnConfig, has_key_mask: bool) -> (u32, u32) {
+fn pick_tile(ctx: &GpuContext, cfg: FlashAttnConfig) -> (u32, u32) {
     let hd = cfg.head_dim as u32;
-    let br = pick_coop_outer(ctx, cfg, cfg.n_q, |b| coop_shared_bytes(b, 32, hd, has_key_mask));
-    let bc = if hd <= 32
-        && cfg.n_kv > 32
-        && coop_shared_bytes(br, 64, hd, has_key_mask) <= ctx.caps().max_workgroup_storage
-    {
-        64
-    } else {
-        32
-    };
+    let br = pick_coop_outer(ctx, cfg, cfg.n_q, |b| tile(hd, b, 32).shared_bytes());
+    let bc =
+        if hd <= 32 && cfg.n_kv > 32 && tile(hd, br, 64).shared_bytes() <= ctx.caps().max_workgroup_storage {
+            64
+        } else {
+            32
+        };
     (br, bc)
 }
 
@@ -83,355 +73,253 @@ fn clamp_bc(spec: &Spec) -> u32 {
     }
 }
 
-fn emit_exact_softmax(
-    s: &mut String,
-    ind: &str,
-    bc_chunks: u32,
-    causal_cond: &str,
-    has_key_mask: bool,
-    masked: bool,
-) {
-    let km_cond = if has_key_mask { " && (Km[lc] != 0u)" } else { "" };
-    let _ = writeln!(s, "{ind}var has_loc = 0u; var m_loc = 0.0; var any_nan = 0u;");
-    for ch in 0..bc_chunks {
-        let k_off = ch * 32;
-        for c in 0..16u32 {
-            let idx = ch * 16 + c;
-            let upd = format!(
-                "if (isnan1(s_{idx})) {{ any_nan = 1u; has_loc = 1u; }} else if (has_loc == 0u) {{ m_loc = s_{idx}; has_loc = 1u; }} else {{ m_loc = max(m_loc, s_{idx}); }}"
-            );
-            if masked {
-                let _ = writeln!(
-                    s,
-                    "{ind}{{ let col = {c}u ^ shift; let lc = {k_off}u + half * 16u + col; let k_col = k0 + lc;\n\
-                     {ind}  let ok = (k_col < n_kv){causal_cond}{km_cond};\n\
-                     {ind}  if (ok) {{ {upd} }} }}"
-                );
-            } else {
-                let _ = writeln!(s, "{ind}{upd}");
-            }
+/// Emit `ok_{g}`, the visible keys of the lane's logits `sv_{g}`. Only partial and non-finite tiles need them.
+fn emit_ok(s: &mut String, ind: &str, n_vec: u32) {
+    for g in 0..n_vec {
+        let _ = writeln!(s, "{ind}let ok_{g} = ok4(okb_{} >> (16u * half), {}u);", g / 4, g % 4);
+    }
+}
+
+/// Emit the online softmax of a finite tile: updates `alpha`, `m_i`, `l_i`, `has_m` and stores `P`.
+///
+/// With `partial`, only the columns in `okb_{chunk}` count and `row_any` tells whether the row has one.
+fn emit_finite_softmax(s: &mut String, ind: &str, n_vec: u32, partial: bool) {
+    if partial {
+        emit_ok(s, ind, n_vec);
+    }
+    // Hidden keys count as `-F32::MAX`, which no finite logit is below.
+    let sv = |g: u32| {
+        if partial {
+            format!("select(vec4<f32>(-3.4028234663852886e38), sv_{g}, ok_{g})")
+        } else {
+            format!("sv_{g}")
         }
+    };
+    let mut mx = sv(0);
+    for g in 1..n_vec {
+        mx = format!("max({mx}, {})", sv(g));
     }
     let _ = writeln!(
         s,
-        "{ind}let other_has = subgroupShuffleXor(has_loc, 1u);\n\
-         {ind}let other_m = subgroupShuffleXor(m_loc, 1u);\n\
-         {ind}let m_pair = select(select(0.0, other_m, other_has != 0u), select(m_loc, max(m_loc, other_m), other_has != 0u), has_loc != 0u);\n\
-         {ind}let blk_nan = (any_nan | subgroupShuffleXor(any_nan, 1u)) != 0u;\n\
-         {ind}var m_blk = m_pair; if (blk_nan) {{ m_blk = qnan_f(); }}\n\
-         {ind}let m_i_neginf = !has_m || (bitcast<u32>(m_i) == 0xff800000u);"
+        "{ind}let mx = {mx}; let m_loc = {};\n\
+         {ind}let m_blk = max(m_loc, subgroupShuffleXor(m_loc, 1u));",
+        reduce4("max", "mx")
     );
-    let m_base = "select(m_blk, max_nan(m_i, m_blk), has_m)";
-    let a_base = "select(exp(select(m_new, m_i, !m_i_neginf) - m_new), 0.0, m_i_neginf)";
-    if masked {
+    if partial {
         let _ = writeln!(
             s,
-            "{ind}let has_blk = (has_loc | other_has) != 0u;\n\
-             {ind}let m_new = select(m_i, {m_base}, has_blk);\n\
-             {ind}alpha = select(1.0, {a_base}, has_blk);"
+            "{ind}let m_new = select(m_i, select(m_blk, max(m_i, m_blk), has_m), row_any);\n\
+             {ind}alpha = select(1.0, select(0.0, exp(m_i - m_new), has_m), row_any);"
         );
     } else {
-        let _ = writeln!(s, "{ind}let m_new = {m_base};\n{ind}alpha = {a_base};");
+        let _ = writeln!(
+            s,
+            "{ind}let m_new = select(m_blk, max(m_i, m_blk), has_m);\n\
+             {ind}alpha = select(0.0, exp(m_i - m_new), has_m);"
+        );
     }
-    let _ = writeln!(s, "{ind}let m_new_nan = isnan1(m_new);\n{ind}var l_loc = 0.0;");
-    for ch in 0..bc_chunks {
-        let k_off = ch * 32;
-        for c in 0..16u32 {
-            let idx = ch * 16 + c;
-            let (guard, pre) = if masked {
-                (
-                    format!(
-                        "let lc = {k_off}u + half * 16u + col; let k_col = k0 + lc; let ok = (k_col < n_kv){causal_cond}{km_cond}; "
-                    ),
-                    "has_blk && ok && (",
-                )
-            } else {
-                (String::new(), "(")
-            };
-            let _ = writeln!(
-                s,
-                "{ind}{{ let col = {c}u ^ shift; {guard}let valid_p = {pre}m_new_nan || bitcast<u32>(s_{idx}) != 0xff800000u);\n\
-                 {ind}  let p = select(0.0, exp(select(m_new, s_{idx}, valid_p) - m_new), valid_p);\n\
-                 {ind}  l_loc += p; Ps[p_row + {k_off}u + col] = f16(p * 32768.0); }}"
-            );
-        }
+    let _ = writeln!(s, "{ind}var l4 = vec4<f32>(0.0);");
+    for g in 0..n_vec {
+        let p = format!("exp(sv_{g} - m_new)");
+        let p = if partial { format!("select(vec4<f32>(0.0), {p}, ok_{g})") } else { p };
+        let _ = writeln!(
+            s,
+            "{ind}{{ let p = {p}; l4 += p; Ps[p_row + {}u] = vec4<f16>(p * 32768.0); }}",
+            g / 4 * 8 + g % 4
+        );
     }
-    let has_upd = if masked { "has_m || has_blk" } else { "true" };
     let _ = writeln!(
         s,
-        "{ind}let l_blk = l_loc + subgroupShuffleXor(l_loc, 1u);\n\
-         {ind}l_i = l_i * alpha + l_blk; m_i = m_new; has_m = {has_upd};"
+        "{ind}let l_loc = {};\n\
+         {ind}l_i = l_i * alpha + (l_loc + subgroupShuffleXor(l_loc, 1u)); m_i = m_new; has_m = {};",
+        reduce4("+", "l4"),
+        if partial { "has_m || row_any" } else { "true" }
     );
 }
 
-fn tree_expr(op: &str, pfx: &str, base: u32, len: u32) -> String {
-    if len == 1 {
-        return format!("{pfx}_{base}");
+/// Emit the online softmax of a tile that holds `NaN` or `Inf` logits (or follows one), over the columns in
+/// `ok_{g}`: `NaN` poisons its row only, and `-Inf` logits weigh exactly zero.
+fn emit_exact_softmax(s: &mut String, ind: &str, n_vec: u32) {
+    emit_ok(s, ind, n_vec);
+    let _ = writeln!(s, "{ind}var has_loc = 0u; var m_loc = 0.0; var any_nan = 0u;");
+    for i in 0..4 * n_vec {
+        let (v, ok) = (lane_of("sv", i), lane_of("ok", i));
+        let _ = writeln!(
+            s,
+            "{ind}if ({ok}) {{ if (isnan1({v})) {{ any_nan = 1u; }} else {{ m_loc = select(max(m_loc, {v}), {v}, has_loc == 0u); has_loc = 1u; }} }}"
+        );
     }
-    let half = len / 2;
-    let a = tree_expr(op, pfx, base, half);
-    let b = tree_expr(op, pfx, base + half, len - half);
-    if op == "+" { format!("({a} + {b})") } else { format!("{op}({a}, {b})") }
+    let _ = writeln!(
+        s,
+        "{ind}let other_has = subgroupShuffleXor(has_loc, 1u) != 0u; let other_m = subgroupShuffleXor(m_loc, 1u);\n\
+         {ind}let blk_nan = (any_nan | subgroupShuffleXor(any_nan, 1u)) != 0u;\n\
+         {ind}var m_blk = select(other_m, select(m_loc, max(m_loc, other_m), other_has), has_loc != 0u);\n\
+         {ind}if (blk_nan) {{ m_blk = qnan_f(); }}\n\
+         {ind}let m_i_neginf = !has_m || (bitcast<u32>(m_i) == 0xff800000u);\n\
+         {ind}let m_new = select(m_i, select(m_blk, max_nan(m_i, m_blk), has_m), row_any);\n\
+         {ind}alpha = select(1.0, select(exp(select(m_new, m_i, !m_i_neginf) - m_new), 0.0, m_i_neginf), row_any);\n\
+         {ind}let m_new_nan = isnan1(m_new); var l4 = vec4<f32>(0.0);"
+    );
+    for g in 0..n_vec {
+        let _ = writeln!(
+            s,
+            "{ind}{{ let live = ok_{g} & (vec4<bool>(m_new_nan) | (bitcast<vec4<u32>>(sv_{g}) != vec4<u32>(0xff800000u)));\n\
+             {ind}  let p = select(vec4<f32>(0.0), exp(select(vec4<f32>(m_new), sv_{g}, live) - m_new), live);\n\
+             {ind}  l4 += p; Ps[p_row + {}u] = vec4<f16>(p * 32768.0); }}",
+            g / 4 * 8 + g % 4
+        );
+    }
+    let _ = writeln!(
+        s,
+        "{ind}let l_loc = {};\n\
+         {ind}l_i = l_i * alpha + (l_loc + subgroupShuffleXor(l_loc, 1u)); m_i = m_new; has_m = has_m || row_any;",
+        reduce4("+", "l4")
+    );
 }
 
 fn gen_fwd_coop(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
-    let hd = clamp_hd(spec);
-    let br = clamp_outer_blk(spec, "BR");
     let bc = clamp_bc(spec);
-    let n_sg = br / 16;
-    let threads = 32 * n_sg;
-    let k_tiles = hd / 16;
-    let d4 = hd / 4;
-    let stride_d = hd + PAD;
-    let stride_p = bc + PAD;
-    let ps_elems_per_sg = 16 * stride_p;
-    let bc_chunks = bc / 32;
-    let cols_per_lane = bc / 2;
-    let causal = spec.get_bool("CAUSAL");
-    let out_bnhd = spec.get_bool("OUT_BNHD");
-
-    let half_buf = bc * stride_d;
-    let buf_len = (2 * bc).max(br) * stride_d;
-    let ss_len = n_sg * SS_ELEMS_PER_SG;
-    let ps_len = n_sg * ps_elems_per_sg;
-
-    assert_coop_bounds(
-        "flash_attn_fwd_coop",
-        (n_sg, k_tiles, stride_d, stride_p),
-        (half_buf, bc - 16),
-        (buf_len, ss_len, ps_len),
-        bc - 16,
-    );
+    let t = tile(clamp_hd(spec), clamp_outer_blk(spec, "BR"), bc);
+    let (k_tiles, d4, chunks) = (t.k_tiles(), t.d4(), bc / 32);
+    let n_vec = 4 * chunks;
+    let (causal, out_bnhd) = (spec.get_bool("CAUSAL"), spec.get_bool("OUT_BNHD"));
 
     let mut s = String::with_capacity(12288);
-    let reads: &[(&str, &str)] = if has_key_mask {
-        &[("Q", "vec4<f16>"), ("K", "vec4<f16>"), ("V", "vec4<f16>"), ("KEY_MASK", "f32")]
-    } else {
-        &[("Q", "vec4<f16>"), ("K", "vec4<f16>"), ("V", "vec4<f16>")]
-    };
-    let rws: &[(&str, &str)] =
-        if save_lse { &[("O", "vec4<f16>"), ("LSE", "f32")] } else { &[("O", "vec4<f16>")] };
-    let extra_wg =
-        if has_key_mask { format!("var<workgroup> Km: array<u32, {bc}>;\n") } else { String::new() };
-    emit_coop_header(
+    let mut reads = vec![("Q", "vec4<f16>"), ("K", "vec4<f16>"), ("V", "vec4<f16>")];
+    if has_key_mask {
+        reads.push(("KEY_MASK", "f32"));
+    }
+    let mut rws = vec![("O", "vec4<f16>")];
+    if save_lse {
+        rws.push(("LSE", "f32"));
+    }
+    t.emit_header(
         &mut s,
-        false,
-        has_key_mask,
-        reads,
-        rws,
-        (buf_len, ss_len, ps_len),
-        &extra_wg,
-        (br, hd, stride_p),
+        "flash_attn_fwd_coop",
+        &reads,
+        &rws,
+        (causal, has_key_mask),
+        "",
         ("q0", "q_sg0", "q_row"),
     );
-    let _ = writeln!(s, "  let o_base = s_base + r_loc * {STRIDE_S}u + half * 8u;");
-
-    // Stage Q [BR, HD] through Buf into persistent coop_mat16x16<f16, A> registers `fq_0..`.
-    emit_coop_stage_a(&mut s, "fq", br, hd, threads, stride_d, "q0", "n_q", |gr, c4| {
-        format!("va = Q[q_base4 + {gr} * {d4}u + {c4}];")
-    });
-
-    // Per-lane F32 online softmax state and unrolled scalar O accumulators (zero local arrays).
-    let _ = writeln!(s, "  var has_m = false; var m_i = 0.0; var l_i = 0.0;");
-    for dt in 0..k_tiles {
-        for j in 0..8u32 {
-            let _ = writeln!(s, "  var o_{dt}_{j} = 0.0;");
-        }
-    }
+    t.emit_stage(&mut s, "fq", "q0", "n_q", |_, g, c, u| format!("va_{u} = Q[q_base4 + {g} * {d4}u + {c}];"));
 
     let _ = writeln!(
         s,
-        "  let max_k = {};",
-        if causal { format!("min(n_kv, past + min(q0 + {br}u, n_q))") } else { "n_kv".into() }
+        "  let o_row = s_base + r_loc * {}u + half * 2u;\n\
+         \x20 var has_m = false; var m_i = 0.0; var l_i = 0.0;",
+        STRIDE_S / 4
     );
-
-    let causal_cond = if causal { " && (k_col <= past + q_row)" } else { "" };
-    let full_causal = if causal { format!(" && (k0 + {}u <= past + q_sg0)", bc - 1) } else { String::new() };
+    for dt in 0..k_tiles {
+        let _ = writeln!(s, "  var o_{dt}_0 = vec4<f32>(0.0); var o_{dt}_1 = vec4<f32>(0.0);");
+    }
+    // `max_k` bounds the keys any row of this workgroup sees; `row_k` those of this row.
+    let (max_k, row_k) = if causal {
+        (format!("min(n_kv, past + min(q0 + {}u, n_q))", t.outer), "min(n_kv, past + q_row + 1u)")
+    } else {
+        ("n_kv".into(), "n_kv")
+    };
+    let _ = writeln!(s, "  let max_k = {max_k}; let row_k = {row_k};");
+    if causal {
+        let _ = writeln!(s, "  let nf0 = (past + q0 + 1u) / {bc}u * {bc}u;");
+    }
+    if has_key_mask {
+        emit_key_ballot(&mut s, "  ", "var ", chunks, "lane");
+    }
 
     let _ = writeln!(s, "  for (var k0 = 0u; k0 < max_k; k0 += {bc}u) {{");
-    emit_load_vec4(&mut s, "    ", bc, hd, threads, stride_d, Some(half_buf), "k0", "n_kv", |gk, c4| {
-        if has_key_mask {
-            format!(
-                "if (key_valid(KEY_MASK[mask_base + {gk}])) {{ let o = kv_base4 + {gk} * {d4}u + {c4}; va = K[o]; vb = V[o]; }}"
-            )
-        } else {
-            format!("let o = kv_base4 + {gk} * {d4}u + {c4}; va = K[o]; vb = V[o];")
-        }
-    });
     if has_key_mask {
-        let _ = writeln!(
-            s,
-            "    for (var mi = tid; mi < {bc}u; mi += {threads}u) {{\n\
-             \x20     let gk = k0 + mi;\n\
-             \x20     Km[mi] = select(0u, 1u, gk < n_kv && key_valid(KEY_MASK[mask_base + gk]));\n    }}"
-        );
+        emit_next_keys(&mut s, bc, chunks);
     }
+    if causal {
+        let _ = writeln!(s, "    let tri = k0 >= nf0;");
+    }
+    let isolate = if causal { &["vb"][..] } else { &[] };
+    t.emit_load(&mut s, "    ", bc, true, "k0", "n_kv", isolate, |r, g, c, u| {
+        let load = format!("let o = kv_base4 + {g} * {d4}u + {c}; va_{u} = K[o]; vb_{u} = V[o];");
+        if has_key_mask { key_bit_guard(r, bc, &load) } else { load }
+    });
     let _ = writeln!(s, "    workgroupBarrier();");
 
-    // 1. S = Q @ K^T in 32-col chunks, reading swizzled `s_0..s_{cols_per_lane-1}` with `no_fma`.
-    for ch in 0..bc_chunks {
-        emit_coop_matmul_t(&mut s, "fq", "", ch * 32 * stride_d, k_tiles, stride_d);
-        for c in 0..16u32 {
-            let idx = ch * 16 + c;
-            let _ = writeln!(
-                s,
-                "    let s_{idx} = bitcast<f32>(bitcast<u32>(Ss[s_row + ({c}u ^ shift)] * scale) | no_fma);"
-            );
-        }
-        if ch + 1 < bc_chunks {
+    // 1. S = Q @ K^T, 32 keys at a time.
+    for ch in 0..chunks {
+        t.emit_matmul_t(&mut s, "fq", ch * (t.half_buf() / chunks));
+        t.emit_logits(&mut s, ch * 4);
+        if ch + 1 < chunks {
             let _ = writeln!(s, "    subgroupBarrier();");
         }
     }
 
-    // 2. Online F32 softmax over BC cols; prescale P by 32768.0 (2^15) before f16 store to prevent underflow.
-    let tile_km = if has_key_mask {
-        let lane_ok = if bc == 64 { "Km[lane] != 0u && Km[lane + 32u] != 0u" } else { "Km[lane] != 0u" };
-        format!("    let tile_k_all_ok = subgroupAll({lane_ok});\n")
-    } else {
-        String::new()
-    };
-    let km_all = if has_key_mask { " && tile_k_all_ok" } else { "" };
-    let _ = writeln!(
-        s,
-        "{tile_km}\
-         \x20   let all_ok = (k0 + {bc}u <= n_kv){full_causal}{km_all};\n\
-         \x20   var alpha: f32 = 1.0;\n\
-         \x20   if (all_ok) {{\n\
-         \x20     let m_loc = {};\n\
-         \x20     let chk = {};\n\
-         \x20     let chk_all = chk + select(0.0, m_i, has_m);\n\
-         \x20     let row_nf = (bitcast<u32>(chk_all) & 0x7fffffffu) >= 0x7f800000u;\n\
-         \x20     let tile_nf = subgroupAny(row_nf);\n\
-         \x20     if (!tile_nf) {{\n\
-         \x20       let m_blk = max(m_loc, subgroupShuffleXor(m_loc, 1u));\n\
-         \x20       let m_new = select(m_blk, max(m_i, m_blk), has_m);\n\
-         \x20       alpha = select(0.0, exp(m_i - m_new), has_m);\n\
-         \x20       var l_loc = 0.0;",
-        tree_expr("max", "s", 0, cols_per_lane),
-        tree_expr("+", "s", 0, cols_per_lane)
-    );
-    for ch in 0..bc_chunks {
-        let p_off = ch * 32;
-        for g in 0..4u32 {
-            let c0 = g * 4;
-            let i0 = ch * 16 + c0;
-            let _ = writeln!(
-                s,
-                "        {{\n\
-                 \x20         let p0 = exp(s_{i0} - m_new); Ps[p_row + {p_off}u + ({c0}u ^ shift)] = f16(p0 * 32768.0);\n\
-                 \x20         let p1 = exp(s_{} - m_new); Ps[p_row + {p_off}u + ({}u ^ shift)] = f16(p1 * 32768.0);\n\
-                 \x20         let p2 = exp(s_{} - m_new); Ps[p_row + {p_off}u + ({}u ^ shift)] = f16(p2 * 32768.0);\n\
-                 \x20         let p3 = exp(s_{} - m_new); Ps[p_row + {p_off}u + ({}u ^ shift)] = f16(p3 * 32768.0);\n\
-                 \x20         l_loc += (p0 + p1) + (p2 + p3);\n        }}",
-                i0 + 1,
-                c0 + 1,
-                i0 + 2,
-                c0 + 2,
-                i0 + 3,
-                c0 + 3
-            );
-        }
+    // 2. Online softmax. `okb_{ch}` holds the keys of chunk `ch` this row may see.
+    for ch in 0..chunks {
+        let km = if has_key_mask { format!(" & km_{ch}") } else { String::new() };
+        let _ = writeln!(s, "    let okb_{ch} = bits_below(sat_sub(row_k, k0 + {}u)){km};", ch * 32);
     }
+    let all = |f: &dyn Fn(u32) -> String, op: &str| (0..chunks).map(f).collect::<Vec<_>>().join(op);
+    let row_all = all(&|ch| format!("okb_{ch}"), " & ");
+    let _ = writeln!(s, "    let row_any = ({}) != 0u;", all(&|ch| format!("okb_{ch}"), " | "));
+    let sum = (0..n_vec).map(|g| format!("sv_{g}")).collect::<Vec<_>>().join(" + ");
     let _ = writeln!(
         s,
-        "        let l_blk = l_loc + subgroupShuffleXor(l_loc, 1u);\n\
-         \x20       l_i = l_i * alpha + l_blk; m_i = m_new; has_m = true;\n\
-         \x20     }} else {{"
+        "    var alpha = 1.0;\n\
+         \x20   let sum = {sum}; let nf = nonfinite1({} + select(0.0, m_i, has_m));\n\
+         \x20   let kind = subgroupOr(select(0u, 1u, ({row_all}) != 0xffffffffu) | select(0u, 2u, nf));\n\
+         \x20   if (kind >= 2u) {{",
+        reduce4("+", "sum")
     );
-    emit_exact_softmax(&mut s, "        ", bc_chunks, causal_cond, false, false);
-    let _ = writeln!(s, "      }}\n    }} else {{");
-    emit_exact_softmax(&mut s, "      ", bc_chunks, causal_cond, has_key_mask, true);
+    emit_exact_softmax(&mut s, "      ", n_vec);
+    let _ = writeln!(s, "    }} else if (kind == 0u) {{");
+    emit_finite_softmax(&mut s, "      ", n_vec, false);
+    let _ = writeln!(s, "    }} else {{");
+    emit_finite_softmax(&mut s, "      ", n_vec, true);
     let _ = writeln!(s, "    }}\n    subgroupBarrier();");
 
-    let p_tiles = bc / 16;
-    for pt in 0..p_tiles {
-        let _ = writeln!(
-            s,
-            "    let fp{pt} = coopLoadT<coop_mat16x16<f16, A>>(&Ps[p_base + {}u], {stride_p}u);",
-            pt * 16
-        );
+    // 3. O = O * alpha + (32768 * P) @ V.
+    t.emit_p_matmul(&mut s, t.half_buf(), |dt| {
+        format!(
+            "coopStoreT(r, {}); subgroupBarrier();\n\
+             \x20     o_{dt}_0 = o_{dt}_0 * alpha + Ss[o_row]; o_{dt}_1 = o_{dt}_1 * alpha + Ss[o_row + 1u];\n\
+             \x20     subgroupBarrier();",
+            t.ss(0)
+        )
+    });
+    if has_key_mask {
+        emit_key_ballot(&mut s, "    ", "", chunks, "");
     }
-
-    // 3. O = O * alpha + (32768 * P) @ V using Tensor Cores (swizzled Ss, fused FMA rescale+add).
-    let mut dt = 0u32;
-    while dt < k_tiles {
-        let step = if dt + 1 < k_tiles { 2 } else { 1 };
-        let _ = writeln!(
-            s,
-            "    {{\n      var pv0 = coop_mat16x16<f32, C>();{}",
-            if step == 2 { " var pv1 = coop_mat16x16<f32, C>();" } else { "" }
-        );
-        for pt in 0..p_tiles {
-            let b0 = half_buf + pt * 16 * stride_d + dt * 16;
-            let _ = writeln!(
-                s,
-                "      {{\n        let fv0 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{b0}u], {stride_d}u);"
-            );
-            if step == 2 {
-                let _ = writeln!(
-                    s,
-                    "        let fv1 = coopLoadT<coop_mat16x16<f16, B>>(&Buf[{}u], {stride_d}u);\n\
-                     \x20       pv0 = coopMultiplyAdd(fp{pt}, fv0, pv0); pv1 = coopMultiplyAdd(fp{pt}, fv1, pv1);\n      }}",
-                    b0 + 16
-                );
-            } else {
-                let _ = writeln!(s, "        pv0 = coopMultiplyAdd(fp{pt}, fv0, pv0);\n      }}");
-            }
-        }
-        let _ = writeln!(
-            s,
-            "      coopStoreT(pv0, &Ss[s_base], {STRIDE_S}u);{}\n      subgroupBarrier();",
-            if step == 2 {
-                format!(" coopStoreT(pv1, &Ss[s_base + 16u], {STRIDE_S}u);")
-            } else {
-                String::new()
-            }
-        );
-        for j in 0..8u32 {
-            let tail = if step == 2 {
-                format!(" o_{}_{j} = o_{}_{j} * alpha + Ss[o_base + 16u + col];", dt + 1, dt + 1)
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                s,
-                "      {{ let col = {j}u ^ shift; o_{dt}_{j} = o_{dt}_{j} * alpha + Ss[o_base + col];{tail} }}"
-            );
-        }
-        if dt + step < k_tiles {
-            let _ = writeln!(s, "      subgroupBarrier();");
-        }
-        let _ = writeln!(s, "    }}");
-        dt += step;
-    }
-
     let _ = writeln!(s, "    if (k0 + {bc}u < max_k) {{ workgroupBarrier(); }}\n  }}");
 
-    // 4. Epilogue: unscale 32768.0 * l_i, unswizzle, and write coalesced vec4<f16> O (+ optional LSE).
-    let o_off = bnhd_off(out_bnhd, "q_row", &format!("{d4}u"));
+    // 4. Add the flagged `vec4`s of `V`, by the rule of the exact path: `-Inf` logits weigh nothing.
+    if causal {
+        let mut body = format!(
+            "    let kv = kv_base4 + k * {d4}u; var sc = 0.0;\n\
+             \x20   for (var c = 0u; c < {d4}u; c += 1u) {{ sc += dot(XVL(Q[q_base4 + q_row * {d4}u + c]), XVL(K[kv + c])); }}\n\
+             \x20   sc = logit(sc, scale); if (bitcast<u32>(sc) == 0xff800000u) {{ continue; }}\n\
+             \x20   let p = exp(sc - m_i) * 32768.0; let v0 = kv + half * 2u;\n"
+        );
+        for (dt, h) in (0..k_tiles).flat_map(|dt| [(dt, 0), (dt, 1)]) {
+            let _ = writeln!(
+                body,
+                "    {{ let v = V[v0 + {}u]; if (nonfinite4(v)) {{ o_{dt}_{h} += p * XVL(v); }} }}",
+                dt * 4 + h
+            );
+        }
+        emit_flagged_rows(&mut s, "q_row < n_q", "k", ["nf0", "row_k"], &body);
+    }
+
+    // 5. Normalize and write O (and LSE).
     let _ = writeln!(
         s,
         "  if (q_row < n_q) {{\n\
          \x20   let empty = (bitcast<u32>(l_i) & 0x7fffffffu) == 0u;\n\
          \x20   let inv_l = select((1.0 / 32768.0) / l_i, 0.0, empty);\n\
-         \x20   let s0 = (shift & 1u) != 0u; let s1 = (shift & 2u) != 0u;\n\
-         \x20   let o_row4 = {o_off};"
+         \x20   let o_row4 = {} + half * 2u;",
+        bnhd_off(out_bnhd, "q_row", &format!("{d4}u"))
     );
     for dt in 0..k_tiles {
-        for h in 0..2u32 {
-            let b = h * 4;
+        for h in 0..2 {
             let _ = writeln!(
                 s,
-                "    {{\n\
-                 \x20     let t0 = select(o_{dt}_{b}, o_{dt}_{}, s0); let t1 = select(o_{dt}_{}, o_{dt}_{b}, s0);\n\
-                 \x20     let t2 = select(o_{dt}_{}, o_{dt}_{}, s0); let t3 = select(o_{dt}_{}, o_{dt}_{}, s0);\n\
-                 \x20     O[o_row4 + {}u + half * 2u] = XVOUT(select(vec4<f32>(select(t0, t2, s1), select(t1, t3, s1), select(t2, t0, s1), select(t3, t1, s1)) * inv_l, vec4<f32>(0.0), empty));\n    }}",
-                b + 1,
-                b + 1,
-                b + 2,
-                b + 3,
-                b + 3,
-                b + 2,
+                "    O[o_row4 + {}u] = XVOUT(select(o_{dt}_{h} * inv_l, vec4<f32>(0.0), empty));",
                 dt * 4 + h
             );
         }
@@ -448,7 +336,7 @@ fn gen_fwd_coop(spec: &Spec, save_lse: bool, has_key_mask: bool) -> String {
 
 /// Run the cooperative-matrix attention forward pass.
 pub(super) fn dispatch_fwd_coop(ctx: &GpuContext, args: FwdArgs<'_>, cfg: FlashAttnConfig) -> Result<()> {
-    let (br, bc) = pick_tile(ctx, cfg, args.key_mask.is_some());
+    let (br, bc) = pick_tile(ctx, cfg);
     let spec =
         flash_base_spec(Spec::new().u32("HD", cfg.head_dim as u32).u32("BR", br).u32("BC", bc), cfg, false);
     dispatch_flash_fwd(
