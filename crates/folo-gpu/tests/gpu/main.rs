@@ -4,6 +4,7 @@ mod amp_and_rope2d;
 mod amp_shadow_and_oom;
 mod bias_act;
 mod bilinear_pts;
+mod cdn_loss;
 mod common;
 mod conv_add;
 mod conv_cat_train;

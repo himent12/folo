@@ -4,6 +4,7 @@ mod adaln_swiglu;
 mod bias_act;
 mod bias_softmax;
 mod bilinear_pts;
+mod cdn_loss;
 mod conv_fused;
 mod convert;
 mod encode;
@@ -38,6 +39,10 @@ use folo_core::{
 pub use self::bias_act::try_bias_act;
 pub use self::bias_softmax::try_bias_mask_softmax;
 pub use self::bilinear_pts::try_bilinear_pts_sample;
+pub use self::cdn_loss::{
+    CdnBoxLossConfig, CdnBoxLossOutput, CdnClsLossConfig, try_sparse_cdn_box_loss, try_sparse_cdn_cls_loss,
+    try_sparse_cdn_decode,
+};
 use self::convert::{Core, elem, strided_of};
 #[cfg(test)]
 pub(crate) use self::encode::conv_input;

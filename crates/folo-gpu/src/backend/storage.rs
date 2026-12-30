@@ -98,6 +98,30 @@ pub(super) fn dense_raw_view<'a>(ctx: &GpuContext, v: &View<'a>, op: &'static st
     Ok(Dense::Owned(out))
 }
 
+/// Like [`dense_raw_view`], preserving zero-copy contiguous views with non-zero element offsets
+/// (such as `narrow` slices into a single-upload packed staging buffer) whenever `offset + numel`
+/// fits in `u32`.
+pub(super) fn contiguous_raw_view<'a>(
+    ctx: &GpuContext,
+    v: &View<'a>,
+    op: &'static str,
+) -> Result<(Dense<'a>, usize)> {
+    let src = raw_storage_buf(v.storage).ok_or_else(|| not_supported(op))?;
+    check_layout_fits(v.layout, v.storage.len(), op)?;
+    let n = v.layout.numel();
+    if n == 0 {
+        return Ok((Dense::Borrowed(src), 0));
+    }
+    let off = v.layout.offset();
+    if v.layout.is_contiguous() && off.checked_add(n).is_some_and(|e| e <= u32::MAX as usize) {
+        return Ok((Dense::Borrowed(src), off));
+    }
+    let dt = v.storage.dtype();
+    let out = alloc_min4(ctx, dt, n)?;
+    strided::gather_strided(ctx, elem(dt), src, &strided_of(v.layout), out.raw()).core()?;
+    Ok((Dense::Owned(out), 0))
+}
+
 pub(super) fn require_dense_buf(t: &Tensor, op: &'static str) -> Result<wgpu::Buffer> {
     dense_buffer(t).ok_or_else(|| not_supported(op))
 }
