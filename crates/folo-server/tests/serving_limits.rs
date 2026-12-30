@@ -41,6 +41,14 @@ const MIB: usize = 1 << 20;
 /// Long enough for a busy CI machine; only a failure waits this long.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < until, "gave up waiting until {what}");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn stalled_uploads_hold_what_they_sent_not_what_they_declared() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -76,23 +84,14 @@ fn stalled_uploads_hold_what_they_sent_not_what_they_declared() {
             c
         })
         .collect();
-    let until = Instant::now() + PATIENCE;
-    while PEAK.load(Relaxed) < before + clients * sent {
-        assert!(Instant::now() < until, "the server has not read the uploads");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Time for the last clients' data, and for anything the server would reserve for them.
-    std::thread::sleep(Duration::from_secs(1));
+    wait_until("the server holds the uploads", || LIVE.load(Relaxed) >= before + clients * sent);
+    // It still answers others meanwhile. One upload that reserved what it declared would be over the limit by itself.
+    healthy();
     let peak = PEAK.load(Relaxed) - before;
     assert!(peak < 16 * MIB, "{clients} stalled uploads of {sent} bytes took {} MiB", peak / MIB);
-    healthy();
 
     drop(stalled);
-    let until = Instant::now() + PATIENCE;
-    while LIVE.load(Relaxed) > before + 2 * MIB {
-        assert!(Instant::now() < until, "{} bytes left behind", LIVE.load(Relaxed) - before);
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_until("the uploads are freed", || LIVE.load(Relaxed) <= before + 2 * MIB);
     rt.shutdown_timeout(Duration::from_secs(10));
 }
 
