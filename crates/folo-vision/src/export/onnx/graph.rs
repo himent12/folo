@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use folo_core::{DType, Tensor, f16};
+use folo_core::{CpuStorage, DType, Device, Tensor, f16};
 use folo_nn::{Activation, Conv2d, ConvBnAct, Linear};
 
 use super::proto::{self, AttrValue, DataType, Msg};
@@ -16,15 +16,29 @@ pub(super) struct ConvInit {
     bias: Option<String>,
 }
 
+fn append_le(bytes: &mut Vec<u8>, data: &CpuStorage) {
+    let start = bytes.len();
+    bytes.extend_from_slice(data.as_bytes());
+    if cfg!(target_endian = "big") {
+        bytes[start..].chunks_exact_mut(data.dtype().size_in_bytes()).for_each(<[u8]>::reverse);
+    }
+}
+
 pub(super) fn ints(v: &[i64]) -> AttrValue {
     AttrValue::Ints(v.to_vec())
+}
+
+/// An encoded `TensorProto`. `finish` appends the raw data of a weight, its last field, straight to the file.
+struct Init {
+    proto: Msg,
+    weight: Option<Tensor>,
 }
 
 pub(super) struct Graph {
     pub(super) elem: DataType,
     nodes: Msg,
     ops: Vec<String>,
-    inits: Vec<Msg>,
+    inits: Vec<Init>,
     names: HashSet<String>,
     pub(super) used: HashSet<String>,
     consts: BTreeMap<Vec<i64>, String>,
@@ -118,7 +132,7 @@ impl Graph {
         for value in values {
             tensor.0.extend_from_slice(&value);
         }
-        self.inits.push(tensor);
+        self.inits.push(Init { proto: tensor, weight: None });
         name
     }
 
@@ -157,11 +171,19 @@ impl Graph {
         if !self.used.insert(name.to_string()) {
             return Err(Error::Unsupported(format!("ONNX export: tensor `{name}` mapped twice")));
         }
-        let data = t.to_dtype(DType::F32)?.to_vec::<f32>()?;
+        // Convert on the CPU, so that a model on any device exports the same bytes.
+        let mut data = t.detach().to_device(Device::Cpu)?.to_dtype(DType::F32)?;
+        if self.is_half() {
+            data = data.to_dtype(DType::F16)?;
+        }
         if self.names.contains(name) {
             return Err(Error::Unsupported(format!("ONNX export: name `{name}` clashes with a graph value")));
         }
-        Ok(self.float_init(name, t.dims(), &data))
+        let name = self.fresh(name);
+        let bytes = data.numel() * data.dtype().size_in_bytes();
+        let proto = proto::tensor_header(&name, self.elem, data.dims(), bytes);
+        self.inits.push(Init { proto, weight: Some(data) });
+        Ok(name)
     }
 
     pub(super) fn cast(&mut self, name: &str, x: &str, to: DataType) -> String {
@@ -318,19 +340,26 @@ impl Graph {
         input: OnnxValue,
         outputs: Vec<OnnxValue>,
         metadata: BTreeMap<String, String>,
-    ) -> super::OnnxExport {
-        let initializers = self.inits.len();
+    ) -> Result<super::OnnxExport> {
         let mut graph = self.nodes;
         graph.string(2, "folo");
-        graph.0.reserve(self.inits.iter().map(|t| t.0.len() + 10).sum());
-        for t in self.inits {
-            graph.msg(5, &t);
+        let mut graph_len = graph.0.len();
+        // Know every length first, then copy each weight once into a buffer of the final size.
+        let mut headers = Vec::with_capacity(self.inits.len());
+        for init in &self.inits {
+            let raw = init.weight.as_ref().map_or(0, |t| t.numel() * t.dtype().size_in_bytes());
+            let mut header = Msg::default();
+            header.msg_header(5, init.proto.0.len() + raw);
+            graph_len += header.0.len() + init.proto.0.len() + raw;
+            headers.push(header);
         }
-        graph.msg(11, &proto::value_info(&input.name, self.elem, &input.shape));
+        let mut values = Msg::default();
+        values.msg(11, &proto::value_info(&input.name, self.elem, &input.shape));
         for o in &outputs {
             let elem = if o.dtype == DataType::Float.name() { DataType::Float } else { self.elem };
-            graph.msg(12, &proto::value_info(&o.name, elem, &o.shape));
+            values.msg(12, &proto::value_info(&o.name, elem, &o.shape));
         }
+        graph_len += values.0.len();
 
         let mut model = Msg::default();
         model
@@ -348,10 +377,83 @@ impl Graph {
             e.string(1, k).string(2, v);
             model.msg(14, &e);
         }
-        model.msg_header(7, graph.0.len());
+        model.msg_header(7, graph_len);
         let mut bytes = model.0;
-        bytes.reserve_exact(graph.0.len());
+        let end = bytes.len() + graph_len;
+        bytes.reserve_exact(graph_len);
         bytes.extend_from_slice(&graph.0);
-        super::OnnxExport { bytes, inputs: vec![input], outputs, ops: self.ops, initializers, metadata }
+        for (header, init) in headers.iter().zip(&self.inits) {
+            bytes.extend_from_slice(&header.0);
+            bytes.extend_from_slice(&init.proto.0);
+            if let Some(weight) = &init.weight {
+                append_le(&mut bytes, &weight.to_cpu_storage()?);
+            }
+        }
+        bytes.extend_from_slice(&values.0);
+        debug_assert_eq!(bytes.len(), end);
+        Ok(super::OnnxExport {
+            bytes,
+            inputs: vec![input],
+            outputs,
+            ops: self.ops,
+            initializers: self.inits.len(),
+            metadata,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_are_written_like_nested_messages() {
+        let special =
+            [0.0, -0.0, 1.0, f32::NAN, f32::INFINITY, -f32::INFINITY, 1e-7, -3e-5, 65_519.0, 65_520.0];
+        let row = Tensor::from_vec(special.to_vec(), [2, 5]).unwrap();
+        // A view whose rows are not contiguous, a tensor without elements and a scalar.
+        let column = row.transpose(0, 1).unwrap();
+        let empty = Tensor::from_vec(Vec::<f32>::new(), [0, 3]).unwrap();
+        let scalar = Tensor::from_vec(vec![2.5f32], &[] as &[usize]).unwrap();
+        let weights = [("row", &row), ("column", &column), ("empty", &empty), ("scalar", &scalar)];
+        for elem in [DataType::Float, DataType::Float16] {
+            let value = |name: &str| OnnxValue { name: name.into(), dtype: elem.name(), shape: vec![] };
+            let encode = |v: &[f32]| -> Vec<u8> {
+                if elem == DataType::Float {
+                    v.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    v.iter().flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes()).collect()
+                }
+            };
+            let mut g = Graph::new(elem);
+            let y = g.op("Relu", "relu", &[INPUT]);
+            let mut expected = Msg(g.nodes.0.clone());
+            expected.string(2, "folo");
+            g.i64_const(&[3, -1], false);
+            expected.msg(
+                5,
+                &proto::tensor(
+                    "const.i64.3_m1",
+                    DataType::Int64,
+                    &[2],
+                    &[3i64, -1].map(i64::to_le_bytes).concat(),
+                ),
+            );
+            for (name, t) in weights {
+                assert_eq!(g.weight(name, t).unwrap(), name);
+                expected.msg(5, &proto::tensor(name, elem, t.dims(), &encode(&t.to_vec::<f32>().unwrap())));
+            }
+            assert!(g.weight("row", &row).unwrap_err().to_string().contains("mapped twice"));
+            assert!(g.weight(&y, &row).unwrap_err().to_string().contains("clashes"));
+            expected
+                .msg(11, &proto::value_info("in", elem, &[]))
+                .msg(12, &proto::value_info("out", elem, &[]));
+
+            let export = g.finish(value("in"), vec![value("out")], BTreeMap::new()).unwrap();
+            assert_eq!(export.initializers, 5);
+            let mut header = Msg::default();
+            header.msg_header(7, expected.0.len());
+            assert!(export.bytes.ends_with(&[header.0, expected.0].concat()), "{elem:?}");
+        }
     }
 }
