@@ -1,6 +1,7 @@
 // Four anchors per thread (`LANES` = 4) or one, for dense detection passes; `kernels/detect.rs` emits the aliases
 // `VF`/`VU`/`VI`/`VB`, `ANY`, `LANE`, `SET_LANE` and `HSUM`. The math repeats `detect_common.wgsl`'s scalar `fexp`, `log1p_unit`,
-// `sigmoid_f`, and `pow_pos` operation by operation, so both widths give the same bits.
+// `sigmoid_f`, and `pow_pos` operation by operation. Tests find the same bits in both widths on Vulkan; WGSL lets a compiler
+// round or fuse the two differently, and DX12's differ in the last bits.
 fn non_finite_v(x: VF) -> VB { return (bitcast<VU>(x) & VU(0x7f800000u)) == VU(0x7f800000u); }
 fn is_nan_v(x: VF) -> VB { return (bitcast<VU>(x) & VU(0x7fffffffu)) > VU(0x7f800000u); }
 fn fexp_v(x: VF) -> VF {

@@ -464,8 +464,9 @@ Resuming requires the saved group size. Using the model as starting weights perm
   When CrossKD is enabled and neither `teacher_config` nor `teacher_arch` is set, the primary config
   also supplies the forward shape. A parameter count alone cannot specify the head widths.
 - **Mixed precision** (`amp`, MODEL.md §8.8; GPU tensor cores only, else `not_supported`): the forward under
-  `autocast` (f16 convs and products on tensor cores), the loss in f32 on f32 copies of the head, backward of the loss
-  times folo-nn's `GradScaler` scale, and at the end of a window two-phase unscale, clip and overflow checking
+  `autocast` (f16 convs and products on tensor cores), the loss in f32 (GPU kernels read the f16 head directly; a
+  host loss or distillation takes f32 copies), backward of the loss times folo-nn's `GradScaler` scale, and at the
+  end of a window two-phase unscale, clip and overflow checking
   (`GradAccumulator::unscale_clip_device_prepare` + `folo_gpu::download_deferred` + `DeviceUnscaleClip::apply` +
   `ctx.flush()`, or `unscale_prepare_device` when clipping is off) so in-place gradient scaling and schedule
   application overlap with the finiteness readback while preserving exact skip / loss-scale backoff semantics.

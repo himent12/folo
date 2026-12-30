@@ -114,7 +114,12 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && !spec.is_f16()
                 && !spec.is_subgroups()
         }
-        "tal_decode" => u32_in("R", 2, MAX_REG_MAX as u32) && opt_bools(&["VEC4"]) && f16_match(&["BOX_F16"]),
+        "tal_decode" => {
+            u32_in("R", 2, MAX_REG_MAX as u32)
+                && opt_bools(&["VEC4"])
+                && f16_match(&["BOX_F16"])
+                && !spec.is_subgroups()
+        }
         "tal_topk" => {
             (1..=MAX_TOPK).contains(&u("K", 0))
                 && [1, 2, 4, 8, 16, 32, 64, 128].contains(&u("WG", 0))

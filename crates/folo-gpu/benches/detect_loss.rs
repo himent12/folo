@@ -10,11 +10,16 @@
 //! what the trainer did while the loss took only F32. `FOLO_GPU_PROFILE=1` adds GPU time per kernel (timestamps
 //! end overlap between dispatches, so read the wall time from a run without it).
 //!
-//! `FOLO_BENCH_BATCH` (24), `FOLO_BENCH_REPEATS` (20 steps per sample) and `FOLO_BENCH_SAMPLES` (9) override the
-//! defaults.
+//! Each step takes the next of `FOLO_BENCH_BATCHES` (3) prepared batches, like a trainer that never sees the same
+//! targets twice in a row: folo-gpu keeps the last two target batches on the device, so three in rotation always
+//! upload. `FOLO_BENCH_BATCHES=1` repeats one batch, whose targets then stay cached.
+//!
+//! `FOLO_BENCH_BATCH` (24 images), `FOLO_BENCH_REPEATS` (21 steps per sample) and `FOLO_BENCH_SAMPLES` (9) override
+//! the defaults.
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -144,6 +149,7 @@ fn make_head(
     Head { boxes: leaf(boxes, 4 * REG_MAX), cls: leaf(cls, NC) }
 }
 
+/// One training batch: its targets and the head outputs that roughly fit them.
 struct Bench {
     pts: Vec<[f32; 2]>,
     strides: Vec<f32>,
@@ -156,8 +162,8 @@ struct Bench {
 }
 
 impl Bench {
-    fn new(dev: Device, b: usize, imgsz: usize, recipe: bool, amp: bool) -> Self {
-        let mut rng = Rng::seed(2026);
+    fn new(dev: Device, b: usize, imgsz: usize, recipe: bool, amp: bool, seed: u64) -> Self {
+        let mut rng = Rng::seed(seed);
         let (pts, strides) = make_anchors(imgsz);
         let gts = make_gts(b, imgsz, &mut rng);
         let half = if amp { DType::F16 } else { DType::F32 };
@@ -235,8 +241,9 @@ fn time_steps(ctx: &GpuContext, samples: usize, repeats: usize, mut step: impl F
 fn main() {
     let Some((dev, ctx)) = common::init_dev("detect_loss") else { return };
     let batch = common::env_usize("FOLO_BENCH_BATCH", 24).max(1);
-    let repeats = common::env_usize("FOLO_BENCH_REPEATS", 20).max(1);
+    let repeats = common::env_usize("FOLO_BENCH_REPEATS", 21).max(1);
     let samples = common::env_usize("FOLO_BENCH_SAMPLES", 9).max(1);
+    let batches = common::env_usize("FOLO_BENCH_BATCHES", 3).max(1);
     let mib = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
 
     let (core, recipe) = ("MAL 1.5 + CIoU + DFL", "frontier recipe (+STAL +OT-DFL)");
@@ -245,35 +252,39 @@ fn main() {
         if amp && !half {
             continue;
         }
-        let bench = Bench::new(dev, batch, 640, is_recipe, amp);
-        let (boxes, a): (usize, _) = (bench.gts.iter().map(|g| g.0.len()).sum(), bench.pts.len());
+        let set: Vec<_> =
+            (0..batches).map(|i| Bench::new(dev, batch, 640, is_recipe, amp, 2026 + i as u64)).collect();
+        let turn = Cell::new(0);
+        let next = || &set[turn.replace(turn.get() + 1) % batches];
+        let boxes: Vec<usize> = set.iter().map(|s| s.gts.iter().map(|g| g.0.len()).sum()).collect();
+        let a = set[0].pts.len();
         let dt = if amp { "amp" } else { "f32" };
-        println!("\n=== {name}, {dt}: B={batch} A={a} nc={NC} reg_max={REG_MAX}, {boxes} boxes ===");
+        println!(
+            "\n=== {name}, {dt}: B={batch} A={a} nc={NC} reg_max={REG_MAX}, batches of {boxes:?} boxes ==="
+        );
 
         // Compile every pipeline and fill the pool before measuring.
-        let (total, grads) = bench.step();
-        let hashes: Vec<String> = bench
-            .leaves()
-            .iter()
-            .map(|t| {
+        for bench in &set {
+            let (total, grads) = bench.step();
+            let hash = |t: &&Tensor| {
                 let g = common::to_f32(grads.get(t).expect("leaf gradient")).to_vec::<f32>().unwrap();
                 // FNV-1a over the bits: equal hashes mean two revisions computed the same gradient exactly.
                 let h = g.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
                     (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)
                 });
                 format!("{:08x}", (h ^ (h >> 32)) as u32)
-            })
-            .collect();
-        println!("loss {:.7}  gradient bits {}", total.item::<f32>().unwrap(), hashes.join(" "));
-        drop((total, grads));
-        (0..5).for_each(|_| drop(bench.step()));
+            };
+            let hashes: Vec<String> = bench.leaves().iter().map(hash).collect();
+            println!("loss {:.7}  gradient bits {}", total.item::<f32>().unwrap(), hashes.join(" "));
+        }
+        (0..2 * batches).for_each(|_| drop(next().step()));
         ctx.sync().unwrap();
 
         let base = ctx.vram_stats().live_bytes;
         let w0 = ctx.work_stats();
         ctx.reset_peak_memory();
         ctx.trace_begin();
-        let out = bench.step();
+        let out = next().step();
         let ops = ctx.trace_end();
         ctx.sync().unwrap();
         let w1 = ctx.work_stats();
@@ -292,7 +303,7 @@ fn main() {
 
         if ctx.profiling() {
             ctx.profile_take();
-            (0..repeats).for_each(|_| drop(bench.step()));
+            (0..repeats).for_each(|_| drop(next().step()));
             let rows = ctx.profile_take();
             let sum: f64 = rows.iter().map(|r| r.ms).sum::<f64>() / repeats as f64;
             println!("GPU time per step {sum:.3} ms");
@@ -302,15 +313,15 @@ fn main() {
             }
             continue;
         }
-        let fwd = time_steps(&ctx, samples, repeats, || drop(bench.forward()));
-        let all = time_steps(&ctx, samples, repeats, || drop(bench.step()));
+        let fwd = time_steps(&ctx, samples, repeats, || drop(next().forward()));
+        let all = time_steps(&ctx, samples, repeats, || drop(next().step()));
         let (lo, hi) = all.iter().fold((f64::MAX, 0.0f64), |(l, h), &v| (l.min(v), h.max(v)));
         println!(
             "forward {:.3} ms  step {:.3} ms (min {lo:.3}, max {hi:.3}, {samples} samples of {repeats})",
             common::median(fwd),
             common::median(all)
         );
-        drop(bench);
+        drop(set);
         ctx.release_memory().unwrap();
     }
 }

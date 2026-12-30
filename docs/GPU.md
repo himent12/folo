@@ -2022,8 +2022,9 @@ about 5 s on the RTX 4080 SUPER, most of it compiling pipelines.
 - With no adapter (CI), each test prints `note: skipping GPU test, no adapter` and passes.
 - Software adapters (WARP on Windows CI images, llvmpipe) are skipped too, because compiling shaders there is
   slow. Set `FOLO_GPU_TEST_SOFTWARE=1` to run on them: the suite passes on WARP in about 30 s.
-- To cross-check another backend locally, run with `FOLO_GPU_BACKEND=dx12` (passes) or
-  `FOLO_GPU_ADAPTER=<name>`.
+- To cross-check another backend locally, run with `FOLO_GPU_BACKEND=dx12` or `FOLO_GPU_ADAPTER=<name>`. On DX12
+  the STAL tests fail (see [known limitations](#known-limitations--follow-ups)), and because the tests of one process
+  share a device, their errors can surface in other tests: run those one process per test.
 
 In `cargo test -p folo-gpu --test gpu`, each private fixture registers a fresh context. Both the core backend
 registry and the GPU context registry keep the latest entry for each device ordinal. The test harness leases
@@ -2258,25 +2259,34 @@ and folo-s from 105 to 140 / 167 to 246, on a host shared with other jobs (alter
 ### Benchmark: the detection losses of a training step
 
 `cargo bench -p folo-gpu --bench detect_loss` runs every detection loss of one FOLO v2 step, forward and backward:
-`detection_loss_with_assignment` for the one-to-many, one-to-one, and SparseAux heads, `iou_quality_loss`, and two
-`go_lsd_loss` terms, at `B = 24`, 640 px (`A = 8400`), 80 classes, `reg_max = 16`, and 426 boxes. It also prints a
-hash of each gradient's bits, so two builds can be compared for exactness as well as speed. With AMP, `F16` heads
-used to be cast to `F32` before the loss; the kernels now read them directly.
+`detection_loss_with_assignment` for the one-to-many, one-to-one, and SparseAux heads, two `iou_quality_loss`, and two
+`go_lsd_loss`, at `B = 24`, 640 px (`A = 8400`), 80 classes, and `reg_max = 16`. Three prepared batches take turns, so
+no step finds its targets already on the device and each step uploads them once. It also prints a hash of each
+gradient's bits, so two builds can be compared for exactness as well as speed. With AMP, `F16` heads used to be cast
+to `F32` before the loss; the kernels now read them directly.
 
-Before and after on an RTX 4080 SUPER (Vulkan), alternating old and new binaries for 7 rounds, median round (fastest
-sample in parentheses); every gradient hash is identical:
+Before and after on an RTX 4080 SUPER (Vulkan), alternating old and new binaries for 7 rounds (one new run failed for
+lack of GPU memory while other programs used it), median round with the fastest sample in parentheses; every gradient
+hash is identical:
 
-| configuration | step ms | speedup | forward ms | dispatches | copies + clears | submissions | peak MiB |
+| configuration | step ms | change | forward ms | dispatches | copies + clears | submissions | peak MiB |
 |---|---|---|---|---|---|---|---|
-| default loss, AMP | 3.95 (3.68) → **2.11** (2.01) | **1.9×** | 1.95 → 1.17 | 71 → 63 | 22 → 19 | 5–6 → 3 | 635.4 → 303.0 |
-| full recipe (STAL, OT-DFL), AMP | 6.72 (6.33) → **2.75** (2.51) | **2.4×** | 2.00 → 1.33 | 74 → 66 | 22 → 19 | 5 → 3 | 635.4 → 303.0 |
-| default loss, all `F32` | 2.77 (2.68) → 2.99 (2.76) | none | 1.36 → 1.35 | 63 → 63 | 22 → 19 | 5 → 3 | 479.8 → 479.4 |
+| MAL 1.5 + CIoU + DFL, AMP | 3.77 (3.59) → **2.20** (2.02) | **1.7× faster** | 1.99 → 1.17 | 71 → 63 | 22 → 20 | 6 → 3 | 635.4 → 302.9 |
+| full recipe (adds STAL, OT-DFL), AMP | 6.92 (6.49) → **2.68** (2.48) | **2.6× faster** | 2.11 → 1.31 | 74 → 66 | 22 → 20 | 5 → 3 | 635.4 → 302.9 |
+| MAL 1.5 + CIoU + DFL, all `F32` | 2.83 (2.62) → 2.91 (2.76) | 3% slower | 1.39 → 1.38 | 63 → 63 | 22 → 20 | 5 → 3 | 479.8 → 479.4 |
 
-By kernel, the AMP gain comes from the removed casts (1.05 ms), `det_bce_bwd` (0.66 → 0.43 ms), `det_bce_fwd`
-(0.38 → 0.25 ms), and in the full recipe `det_box` (3.21 → 0.78 ms), where a few slots outside OT-DFL's `F32`-safe range
-used to hold up the whole dispatch. All-`F32` runs gain nothing: they had no casts to remove, and the passes read as
-many bytes as before, which appears to set their pace. For scale, the 12-block `B = 24` ViT training step
-[above](#differentiable-vit-block-training-fusions) takes 271 ms, so these losses are a small part of a whole step.
+By kernel, the AMP gain comes from the removed casts (0.98 ms), `det_bce_bwd` (0.71 → 0.42 ms), `det_bce_fwd`
+(0.37 → 0.25 ms), and in the full recipe `det_box` (3.52 → 0.70 ms), where a few slots outside OT-DFL's `F32`-safe range
+used to hold up the whole dispatch.
+
+**All-`F32` training pays about 3%** in this run, and between 1% less and 8% more in others on the same, busy machine. It
+had no casts to remove, and its passes read as many bytes as before. Per-kernel times show only `tal_decode` slower
+(0.31 → 0.33 ms), which does not explain all of it.
+
+For scale, the 12-block `B = 24` ViT training step [above](#differentiable-vit-block-training-fusions) takes 271 ms, so
+these losses are a small part of a whole step. The reported class loss and total can change in the last digit
+(at most `2.2e-7` relative in a 545-case sweep of loss modes, dtypes, and edge cases), because partial sums are grouped
+differently; gradients do not depend on it.
 
 ## Known limitations / follow-ups
 
@@ -2286,6 +2296,9 @@ many bytes as before, which appears to set their pace. For scale, the 12-block `
   and `CONV_MODE = 3` weight-gradient tensor-core GEMMs use column-major workgroup tiles (`coopLoad`) whenever they
   fit workgroup storage, avoiding scalar shared-memory scatters.
 - Timings are wall-clock; GPU timestamp queries would make small-kernel numbers more precise.
+- **No STAL on DX12.** With `stal_min_px > 0`, wgpu's default DX12 compiler (FXC) rejects `tal_topk.wgsl` and
+  `tal_stal_rescue.wgsl`: their barriers sit under branches and loops that depend on storage reads, which WGSL counts
+  as uniform and FXC as varying.
 - `max_pool2d` has no `ceil_mode`; upsampling is nearest-only.
 - Backend: no automatic compiler-level DAG fusion for arbitrary elementwise chains. Hand-fused kernels cover the hot
   detector, world, and training paths — including Conv + bias + activation (`conv2d_act`, `conv2d_act_cat`), fused

@@ -137,7 +137,7 @@ pub(super) fn detection_loss_device_with_assignment(
 }
 
 /// Head outputs in the dtype their detection loss reads. The folo-gpu kernels load `F16` logits and round each
-/// gradient once, exactly as casting to `F32` and back does, so the casts and `F32` copies are skipped. Two cases
+/// gradient once, as casting to `F32` and back does, so the casts and `F32` copies are skipped. Two cases
 /// still cast: the host terms, and tensors with another gradient consumer (`shared`), whose gradients must be
 /// summed in `F32` before they are rounded.
 pub(crate) fn loss_head_inputs(

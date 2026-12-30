@@ -517,7 +517,7 @@ fn call_site_constants_fit_and_others_do_not() {
         ["ew1", "scatter_vec4"] => [sp!(RANK = 9)],
         ["move"] => [sp!(EB = 0)],
         ["scatter"] => [sp!(RANK = 65536)],
-        ["tal_decode"] => [sp!(), sp!(R = 33), sp!(R = 16, VEC4 = 4), sp!(R = 16, f16), sp!(R = 16, BOX_F16 = true)],
+        ["tal_decode"] => [sp!(), sp!(R = 33), sp!(R = 16, VEC4 = 4), sp!(R = 16, f16), sp!(R = 16, BOX_F16 = true), sp!(R = 16, sg)],
         ["det_bce_fwd", "det_bce_bwd"] => [sp!(KIND = 3), sp!(KIND = 0, FOCAL = 1), sp!(KIND = 0, f16), sp!(KIND = 0, CLS_F16 = true)],
         ["det_bce_bwd"] => [sp!(KIND = 0, sg)],
         ["tal_topk"] => [sp!(K = 65), sp!(K = 10, WG = 64, HAS_STAL = 1), sp!(K = 10, WG = 64, CLS_F16 = true)],

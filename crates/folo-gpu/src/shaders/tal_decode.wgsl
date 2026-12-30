@@ -1,5 +1,5 @@
 // Task-aligned assigner, step 0 (docs/MODEL.md §7.1): DFL decode of every anchor to input-pixel xyxy.
-// `LANES` anchors per thread. Raises MISC[0] bit 0 on non-finite logits. Spec: R. Params: 0 = B·A, 1 = A.
+// `LANES` anchors per thread. Raises MISC[0] bit 0 on non-finite logits. Spec: R, VEC4, BOX_F16. Params: 0 = B·A, 1 = A.
 @group(0) @binding(1) var<storage, read> BOX: array<TB>;
 @group(0) @binding(2) var<storage, read> META: array<u32>;
 @group(0) @binding(3) var<storage, read_write> PD: array<vec4<f32>>;

@@ -1443,7 +1443,8 @@ Opt-in (`amp = true`, `folo train --amp`; default `false`), as `torch.autocast` 
   (f16 operands, f32 accumulation) with f16 copies of the weights, so activations are f16; softmax runs in f32.
   BatchNorm takes the f16 activations with f32 γ, β and running statistics; its batch statistics and every sum are
   f32 (§2.1 unchanged otherwise). The loss (§7, assigner included) is f32: folo-gpu's kernels load
-  the f16 head outputs directly and round each output's gradient to f16 once, the same bits as a cast to f32 and back.
+  the f16 head outputs directly and round each output's gradient to f16 once, as a cast to f32 and back does. Tests find
+  the same bits on Vulkan; WGSL ("Floating Point Conversion") leaves the choice between two neighbouring f16 values to the driver.
   A host loss, or outputs that distillation (§8.9) also differentiates, still use f32 copies.
 - **Backward** of `L · S`, where `S` is the loss scale (a power of two): the input gradients of the convs are f16
   (tensor cores), their weight gradients are written straight to f32, so the **master weights, the optimizer state

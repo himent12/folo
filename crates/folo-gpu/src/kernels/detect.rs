@@ -29,13 +29,14 @@ pub(crate) fn v_k() -> f32 {
 }
 
 /// Prelude of a dense pass over `LANES` anchors per thread (4 with `VEC4`): lane aliases, their math, and the
-/// logit type `alias` with its load `load` and optional gradient store.
+/// logit type `alias` with its load `load` and optional gradient store. `SET_LANE` replaces the whole vector: DX12's
+/// FXC unrolls a loop that writes one dynamically indexed component, and fails when it cannot.
 fn lanes_prelude(spec: &Spec, alias: &str, load: &str, store: Option<&str>, f16: bool) -> String {
     let vec4 = spec.get_bool("VEC4");
     let lanes = if vec4 {
         "const LANES: u32 = 4u;\nalias VF = vec4<f32>;\nalias VU = vec4<u32>;\nalias VI = vec4<i32>;\nalias VB = vec4<bool>;\n\
          fn ANY(b: VB) -> bool { return any(b); }\nfn LANE(v: VF, i: u32) -> f32 { return v[i]; }\n\
-         fn SET_LANE(v: ptr<function, VF>, i: u32, x: f32) { (*v)[i] = x; }\n\
+         fn SET_LANE(v: ptr<function, VF>, i: u32, x: f32) { *v = select(*v, VF(x), VU(0u, 1u, 2u, 3u) == VU(i)); }\n\
          fn HSUM(v: VF) -> f32 { return (v.x + v.y) + (v.z + v.w); }\n"
     } else {
         "const LANES: u32 = 1u;\nalias VF = f32;\nalias VU = u32;\nalias VI = i32;\nalias VB = bool;\n\
@@ -443,6 +444,7 @@ impl DetectDesc {
 
 /// Specialization, parameters, and grid shared by both classification passes.
 fn bce_dispatch(d: &DetectDesc) -> Result<(Spec, Params, [u32; 3])> {
+    shape_error_if!(d.cls_loss_kind > 2, format!("detect: unknown cls_loss_kind {}", d.cls_loss_kind));
     let (exponent, alpha) = match d.cls_loss_kind {
         0 => (d.mal_gamma, 1.0),
         1 => (d.cls_param1, d.cls_param0),
@@ -713,6 +715,14 @@ mod tests {
             box_gain: 7.5,
             dfl_gain: 1.5,
             ..DetectDesc::base(1, 100, 2)
+        }
+    }
+
+    #[test]
+    fn classification_kernels_reject_unknown_loss_kinds() {
+        for kind in 0..=4 {
+            let d = DetectDesc { cls_loss_kind: kind, ..desc(10) };
+            assert_eq!(bce_dispatch(&d).is_ok(), kind <= 2, "kind {kind}");
         }
     }
 

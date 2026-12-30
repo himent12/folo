@@ -24,13 +24,14 @@ use Access::{Read as R, ReadWrite as RW};
 const SLOT_WG: u32 = 64;
 const BAD_STATS_EXPR: &str = "STATS[6u] != 0.0 || !is_finite_f(tss) || !(tss > 0.0)";
 
+// `d` is an array: DX12's FXC must unroll a loop that writes a dynamically indexed vector component, and cannot here.
 const DECODE_TARGET_IOU: &str = "\
 fn decode_target_iou(b: u32, gi: u32, a: u32, na: u32, gt_off: u32) -> f32 {\n\
   let ax = bitcast<f32>(META[3u * a]); let ay = bitcast<f32>(META[3u * a + 1u]); let stride = bitcast<f32>(META[3u * a + 2u]);\n\
   if (!is_finite_f(stride) || !(stride > 0.0)) { return qnan_f(); }\n\
   let inv = 1.0 / stride; let o = gt_off + 4u * gi;\n\
   let tb = vec4<f32>(bitcast<f32>(META[o]), bitcast<f32>(META[o + 1u]), bitcast<f32>(META[o + 2u]), bitcast<f32>(META[o + 3u])) * inv;\n\
-  let base = b * 4u * R * na + a; var d: vec4<f32>; var x_arr: array<f32, R>;\n\
+  let base = b * 4u * R * na + a; var d: array<f32, 4>; var x_arr: array<f32, R>;\n\
   for (var side = 0u; side < 4u; side++) {\n\
     let sb = side * R; var m = -3.40282347e38; var live = false;\n\
     for (var r = 0u; r < R; r++) {\n\
