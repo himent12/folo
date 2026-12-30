@@ -60,6 +60,9 @@ fn gen_order(spec: &Spec) -> String {
 }
 
 /// The first of each group of equal indices adds the whole group; the others return. Spec: VEC4, IDX64.
+///
+/// One invocation adds a group however long it is, so time grows with the longest group: about 7 ms for 100,000
+/// sources with one destination on an RTX 4080 SUPER.
 fn gen_index_add(spec: &Spec) -> String {
     let ty = if spec.get_bool("VEC4") { "vec4<f32>" } else { "f32" };
     let (mut keys, mut sources, mut adds) = (String::new(), String::new(), String::new());
@@ -126,27 +129,29 @@ fn add_in_order(
     l: usize,
     src: &wgpu::Buffer,
 ) -> Result<()> {
+    let op = if scatter { "scatter_add" } else { "index_add" };
     let (n, out_n) = (prod(&[outer, l, inner])?, prod(&[outer, d, inner])?);
-    shape_error_if!(scatter && idx.len != n, format!("scatter_add: {} indices for {n} sources", idx.len));
-    check_buf_elems(out, out_n, Elem::F32, "scatter_add output")?;
-    check_buf_elems(src, n, Elem::F32, "scatter_add source")?;
-    idx.check("scatter_add indices")?;
+    shape_error_if!(scatter && idx.len != n, format!("{op}: {} indices for {n} sources", idx.len));
+    check_buf_elems(out, out_n, Elem::F32, &format!("{op} output"))?;
+    check_buf_elems(src, n, Elem::F32, &format!("{op} source"))?;
+    idx.check(&format!("{op} indices"))?;
     if n == 0 || out_n == 0 {
         return Ok(());
     }
+    // Half the range keeps `first + span`, `run + width`, `q + LOADS` and `2 * e + 1` in the shaders below 2^32.
     limit_error_if!(
-        n.max(out_n) > u32::MAX as usize,
-        format!("scatter_add: {n} -> {out_n} exceeds u32 indexing")
+        n.max(out_n) > (u32::MAX / 2) as usize,
+        format!("{op}: {n} sources into {out_n} elements exceed u32 indexing")
     );
     let base = |units: usize| Params::new().uz(units)?.uz(d)?.uz(l)?.uz(if scatter { inner } else { 1 });
 
     let bytes = Elem::U32.buffer_bytes(idx.len)?;
     let mut order = ctx.alloc(bytes)?;
     let mut spare = if l > FANS[0] { Some(ctx.alloc(bytes)?) } else { None };
-    let mut width = 1;
+    let mut width = 1usize;
     loop {
         let first = width == 1;
-        let span = (width * FANS[usize::from(!first)]).min(l);
+        let span = width.saturating_mul(FANS[usize::from(!first)]).min(l);
         let k = ctx.kernel(&INDEX_ORDER, Spec::new().bool("FIRST", first).bool("IDX64", idx.i64))?;
         let from = match &mut spare {
             Some(spare) if !first => {

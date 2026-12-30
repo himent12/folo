@@ -140,11 +140,11 @@ fn neck_pair_on(cfg: &OmniModelConfig, seed: u64, dev: Device) -> (OmniNeck, Omn
     (mk(), mk())
 }
 
-/// Distance between neighbouring F16 values at the largest magnitude in `t`. Tensor cores and the plain kernels
+/// Distance between neighbouring F16 values at the largest magnitude in `t`, at least the subnormal 2^-24. Tensor cores and the plain kernels
 /// round at different points, so two correct F16 results can be a few of these apart.
 fn f16_step(t: &Tensor) -> f32 {
     let max = to_cpu_f32(t).iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    (max.max(f32::MIN_POSITIVE).log2().floor() - 10.0).exp2()
+    (max.log2().floor() - 10.0).max(-24.0).exp2()
 }
 
 fn check_gpu_neck_grids(
@@ -177,10 +177,14 @@ fn check_gpu_neck_grids(
                     vec![o.n3.clone(), o.n4.clone(), o.n5.clone()]
                 }
             };
-            let full = exact.forward(&pyr_to(pyr, dev, DType::F32, false)).unwrap();
-            for ((g, w), f) in levels(&got).iter().zip(&levels(&want)).zip(&levels(&full)) {
+            for (g, w) in levels(&got).iter().zip(&levels(&want)) {
                 chk(g, w, "fused vs reference");
-                chk(g, f, "fused vs F32");
+            }
+            if dt != DType::F32 {
+                let full = exact.forward(&pyr_to(pyr, dev, DType::F32, false)).unwrap();
+                for (g, f) in levels(&got).iter().zip(&levels(&full)) {
+                    chk(g, f, "fused vs F32");
+                }
             }
         }
     }

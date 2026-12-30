@@ -3,6 +3,7 @@
 use folo_core::{DType, Tensor};
 
 use super::fixtures::{FreshCtx, assert_same, check, check_one, dev, randn};
+use crate::GpuContext;
 use crate::kernels::strided::{self, Indices};
 use crate::tests::{Rng, gpu, on_dev, read_pod, upload_pod};
 
@@ -202,40 +203,90 @@ fn gather_index_add_and_direct_backwards_match_cpu() {
     f.assert_registered();
 }
 
+/// Checks `index_add` or `scatter_add` against a sequential sum bit for bit (any NaN equals any NaN).
+fn check_source_order(
+    ctx: &GpuContext,
+    (outer, d, inner): (usize, usize, usize),
+    l: usize,
+    scatter: bool,
+    src: &[f32],
+    base: &[f32],
+    idx: &[u32],
+) {
+    let mut want = base.to_vec();
+    for (i, s) in src.iter().enumerate() {
+        let (o, t, j) = (i / (l * inner), i / inner % l, i % inner);
+        let v = idx[if scatter { i } else { t }] as usize;
+        if v < d {
+            want[(o * d + v) * inner + j] += s;
+        }
+    }
+    let (src, wide) = (upload_pod(ctx, src), idx.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
+    for (i64, buf) in [(false, upload_pod(ctx, idx)), (true, upload_pod(ctx, &wide))] {
+        let (out, ix) = (upload_pod(ctx, base), Indices { buf: buf.raw(), i64, len: idx.len() });
+        if scatter {
+            strided::scatter_add(ctx, out.raw(), (outer, d, inner), ix, l, src.raw()).unwrap();
+        } else {
+            strided::index_add(ctx, out.raw(), (outer, d, inner), ix, src.raw()).unwrap();
+        }
+        let got = read_pod::<f32>(ctx, out.raw(), want.len());
+        let same = |(g, w): &(&f32, &f32)| g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan());
+        let changed = got.iter().zip(&want).filter(|p| !same(p)).count();
+        let n = want.len();
+        assert_eq!(changed, 0, "of {n}: {outer} {d} {inner} {l}, scatter {scatter}, i64 {i64}");
+    }
+}
+
 /// Repeated indices must add up in source order: a sum in arrival order gives other last bits from run to run.
 #[test]
 fn repeated_indices_accumulate_in_source_order() {
     let (ctx, mut rng) = (gpu!(), Rng::new(47));
-    for (outer, d, inner, l) in
-        [(1, 5, 64, 1), (2, 5, 64, 300), (3, 7, 3, 129), (2, 9, 1, 9000), (1, 1, 4, 2000)]
-    {
+    // The sort takes one pass up to 32 sources, two up to 256 and three up to 2,048.
+    let sizes = [1, 32, 33, 256, 257].map(|l| ((2, 5, 4), l));
+    let shapes = [((1, 5, 64), 300), ((3, 7, 3), 129), ((2, 9, 1), 9000), ((1, 1, 4), 2000)];
+    for (dims @ (outer, d, inner), l) in sizes.into_iter().chain(shapes) {
         let (src, base) = (rng.vec(outer * l * inner, -1.0, 1.0), rng.vec(outer * d * inner, -1.0, 1.0));
-        for scatter in [false, true] {
+        for (scatter, n) in [(false, l), (true, src.len())] {
             // Index `d` is out of range and skipped.
-            let idx: Vec<u32> = (0..if scatter { src.len() } else { l })
-                .map(|_| rng.vec(1, 0.0, d as f32 + 0.5)[0] as u32)
-                .collect();
-            let mut want = base.clone();
-            for (i, s) in src.iter().enumerate() {
-                let (o, t, j) = (i / (l * inner), i / inner % l, i % inner);
-                let v = idx[if scatter { i } else { t }] as usize;
-                if v < d {
-                    want[(o * d + v) * inner + j] += s;
-                }
-            }
-            let (src, wide) = (upload_pod(&ctx, &src), idx.iter().map(|&v| i64::from(v)).collect::<Vec<_>>());
-            for (i64, buf) in [(false, upload_pod(&ctx, &idx)), (true, upload_pod(&ctx, &wide))] {
-                let (out, ix) = (upload_pod(&ctx, &base), Indices { buf: buf.raw(), i64, len: idx.len() });
-                if scatter {
-                    strided::scatter_add(&ctx, out.raw(), (outer, d, inner), ix, l, src.raw()).unwrap();
-                } else {
-                    strided::index_add(&ctx, out.raw(), (outer, d, inner), ix, src.raw()).unwrap();
-                }
-                let got = read_pod::<f32>(&ctx, out.raw(), want.len());
-                let changed = got.iter().zip(&want).filter(|(g, w)| g.to_bits() != w.to_bits()).count();
-                let n = want.len();
-                assert_eq!(changed, 0, "of {n}: {outer} {d} {inner} {l}, scatter {scatter}, i64 {i64}");
-            }
+            let idx: Vec<u32> = rng.vec(n, 0.0, d as f32 + 0.5).iter().map(|&v| v as u32).collect();
+            check_source_order(&ctx, dims, l, scatter, &src, &base, &idx);
         }
     }
+}
+
+/// The kernel loads eight sources at a time, also past the end of a group: they must not reach that group's sum.
+#[test]
+fn nonfinite_sources_stay_in_their_own_row() {
+    let (ctx, mut rng) = (gpu!(), Rng::new(48));
+    let (d, l) = (6, 60);
+    for (outer, inner) in [(1, 4), (2, 3), (3, 1)] {
+        let (mut src, base) = (rng.vec(outer * l * inner, -1.0, 1.0), rng.vec(outer * d * inner, -1.0, 1.0));
+        // Rows 0, 2 and 4 stay finite. Row 1 gets NaN, row 3 infinity, row 5 both infinities; index 6 is out of range.
+        let row = |t: usize| t % (d + 1);
+        for (i, s) in src.iter_mut().enumerate() {
+            let t = i / inner % l;
+            *s = match (row(t), t / (d + 1) % 2) {
+                (1, 0) | (6, 0) => f32::NAN,
+                (3, 0) | (5, 0) | (6, 1) => f32::INFINITY,
+                (5, 1) => f32::NEG_INFINITY,
+                _ => *s,
+            };
+        }
+        for scatter in [false, true] {
+            let (n, step) = if scatter { (src.len(), inner) } else { (l, 1) };
+            let idx: Vec<u32> = (0..n).map(|i| row(i / step % l) as u32).collect();
+            check_source_order(&ctx, (outer, d, inner), l, scatter, &src, &base, &idx);
+        }
+    }
+}
+
+#[test]
+fn scatter_errors_name_the_operation() {
+    let ctx = gpu!();
+    let (four, idx, len) = (upload_pod(&ctx, &[0.0f32; 4]), upload_pod(&ctx, &[0u32; 4]), 1 << 20);
+    let ix = || Indices { buf: idx.raw(), i64: false, len };
+    let index_add = strided::index_add(&ctx, four.raw(), (1, 4, 1), ix(), four.raw()).unwrap_err();
+    let scatter_add = strided::scatter_add(&ctx, four.raw(), (1, 4, 1), ix(), len, four.raw()).unwrap_err();
+    assert!(index_add.to_string().contains("index_add source"), "{index_add}");
+    assert!(scatter_add.to_string().contains("scatter_add source"), "{scatter_add}");
 }
