@@ -99,11 +99,33 @@ fn train_multi_gpu_device_validation_and_missing_gpus() {
     )
     .unwrap();
     assert_eq!((part.status, part.epochs_completed), (folo_api::RunStatus::Stopped, 1));
-    let (code, lines, stderr) = t.run("train --resume @cpu-swarm-run/weights/last.folo");
-    assert_eq!(code, 0, "{stderr}");
-    let done = lines.iter().rfind(|v| v["event"] == "done").expect("done record");
-    assert_eq!(done["status"], "completed");
-    assert_eq!(done["epochs_completed"], 2);
+    let saved = std::fs::read(swarm_run_dir.join("weights/last.folo")).unwrap();
+    let copy = |name: &str, bytes: &[u8]| {
+        let weights = t.join(name).join("weights");
+        std::fs::create_dir_all(&weights).unwrap();
+        std::fs::write(weights.join("last.folo"), bytes).unwrap();
+    };
+    copy("auto-swarm-run", &saved);
+    // `--device auto` without a GPU also continues all workers on the CPU, and says so.
+    for (args, note) in [("@cpu-swarm-run", false), ("@auto-swarm-run", true)] {
+        let device = if note { " --device auto" } else { "" };
+        let (code, lines, stderr) = t.run(&format!("train --resume {args}/weights/last.folo{device}"));
+        assert_eq!(code, 0, "{stderr}");
+        let done = lines.iter().rfind(|v| v["event"] == "done").expect("done record");
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["epochs_completed"], 2);
+        assert_eq!(stderr.contains("with 2 workers on the CPU"), note, "{stderr}");
+    }
+
+    // A corrupt worker count is refused before anything is sized by it.
+    let mut corrupt = saved;
+    let key = b"swarm_size";
+    let at = corrupt.windows(key.len()).position(|w| w == key).expect("swarm_size in the checkpoint");
+    let digit = at + corrupt[at..].iter().position(|b| *b == b'2').unwrap();
+    assert!(digit - at < key.len() + 5);
+    corrupt[digit] = b'9';
+    copy("corrupt-swarm-run", &corrupt);
+    t.err_msg(1, "invalid_weights", "swarm_size is 9", "train --resume @corrupt-swarm-run/weights/last.folo");
 }
 
 #[test]

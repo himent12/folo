@@ -100,14 +100,13 @@ pub fn init_device(device: &str) {
 /// when all discovered GPUs registered cleanly so `folo train` can normalize `cfg.device` once
 /// without repeating `GpuContext::enumerate` probes.
 ///
-/// Ordinal mapping rules:
-/// - Implicit GPU specs (`auto`, `gpu`, `cuda`) use [`folo_gpu::init`], honoring `FOLO_GPU_ADAPTER`.
-/// - Explicit ordinals (`gpu:<n>`, `gpu:0,1,...`) always index the deduplicated hardware adapter
-///   list consistently (even when `FOLO_GPU_ADAPTER` is set), taking the zero-extra-enumeration
-///   [`folo_gpu::init`] fast path only for `gpu:0` with no `FOLO_GPU_ADAPTER` override.
-/// - `gpu:all` / `cuda:all` always registers each discovered top-tier hardware adapter by explicit
-///   index (including when only 1 hardware GPU is present, so `FOLO_GPU_ADAPTER` or software
-///   adapters cannot hijack it).
+/// Every spec numbers the cards alike, as `folo serve` and `folo-ffi` do:
+/// - `gpu:0` (also `auto`, `gpu` and `cuda`) is the adapter [`folo_gpu::init`] opens: the one
+///   `FOLO_GPU_ADAPTER` picks, else the best one. Alone it needs no adapter enumeration here.
+/// - `gpu:<n>` from 1 on indexes [`folo_vision::train::discover_hardware_adapters`], whose ordinal 0
+///   is that same adapter.
+/// - `gpu:all` / `cuda:all` registers the top-tier hardware adapters of that list under their ordinals,
+///   by adapter index, so a software adapter in `FOLO_GPU_ADAPTER` cannot replace one.
 pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> {
     let d = device.trim().to_ascii_lowercase();
     if d == "cpu" {
@@ -133,9 +132,9 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
             return None;
         }
         let mut registered = Vec::with_capacity(adapters.len());
-        for (ordinal, summary) in adapters.iter().enumerate() {
-            if register_gpu_ordinal(ordinal, summary) {
-                registered.push(folo_core::Device::Gpu(ordinal));
+        for (ordinal, summary) in &adapters {
+            if register_gpu_ordinal(*ordinal, summary) {
+                registered.push(folo_core::Device::Gpu(*ordinal));
             }
         }
         return (registered.len() == adapters.len()).then_some(registered);
@@ -153,12 +152,12 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
     if ordinals.is_empty() {
         return None;
     }
-    let adapter_override =
-        std::env::var(folo_gpu::context::ENV_ADAPTER).ok().is_some_and(|v| !v.trim().is_empty());
-    if ordinals == [0] && !adapter_override {
-        if let Err(e) = folo_gpu::init() {
-            eprintln!("warning: no usable GPU: {e}");
-        }
+    if ordinals.contains(&0)
+        && let Err(e) = folo_gpu::init()
+    {
+        eprintln!("warning: no usable GPU: {e}");
+    }
+    if ordinals == [0] {
         return None;
     }
     let adapters = folo_vision::train::discover_hardware_adapters();
@@ -166,7 +165,7 @@ pub(crate) fn init_train_device(device: &str) -> Option<Vec<folo_core::Device>> 
         eprintln!("warning: no usable GPU found for `{device}`");
         return None;
     }
-    for ordinal in ordinals {
+    for ordinal in ordinals.into_iter().filter(|&o| o != 0) {
         if let Some(summary) = adapters.get(ordinal) {
             let _ = register_gpu_ordinal(ordinal, summary);
         }

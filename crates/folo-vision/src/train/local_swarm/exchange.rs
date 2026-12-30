@@ -187,6 +187,12 @@ impl Shared {
         self.cv.notify_all();
     }
 
+    /// Marks `rank` as gone, so a peer waiting for it in a collective fails instead of hanging.
+    pub(super) fn detach(&self, rank: usize) {
+        self.lock().detached[rank] = true;
+        self.cv.notify_all();
+    }
+
     pub(super) fn notify_cancel(&self) {
         let mut s = self.lock();
         s.cancelled = true;

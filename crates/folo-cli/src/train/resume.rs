@@ -70,8 +70,16 @@ pub(super) fn resume(
     }
     check_resume_flags(args, &stored)?;
     let distill = resume_distill(args, &stored)?;
-    let saved_swarm_size =
-        c.train.get("swarm_size").and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()).unwrap_or(1);
+    let saved_swarm_size = c.train.get("swarm_size").and_then(|v| v.as_u64()).unwrap_or(1);
+    if saved_swarm_size > u64::from(folo_api::MAX_SWARM_SIZE) {
+        return Err(rt_err(
+            "invalid_weights",
+            format!(
+                "folo.train.swarm_size is {saved_swarm_size}, more than the {} workers a swarm can have",
+                folo_api::MAX_SWARM_SIZE
+            ),
+        ));
+    }
     let device_explicit = args.explicit.iter().any(|f| f == "device");
     let device_spec = if device_explicit { args.device.as_str() } else { stored.device.as_str() };
     let normalized_all = if folo_vision::train::is_all_gpus_spec(device_spec)
@@ -89,7 +97,13 @@ pub(super) fn resume(
     // Library-saved CPU swarm checkpoints store `device = "cpu"` alongside `swarm_size > 1`.
     // Expand `[Device::Cpu]` to `saved_swarm_size` workers so `folo train --resume` continues them.
     if saved_swarm_size > 1 && devices == [folo_core::Device::Cpu] {
-        devices = vec![folo_core::Device::Cpu; saved_swarm_size];
+        if !device_spec.trim().eq_ignore_ascii_case("cpu") {
+            out.human(format!(
+                "no GPU for --device {device_spec}: resuming this {saved_swarm_size}-worker swarm with \
+                 {saved_swarm_size} workers on the CPU"
+            ));
+        }
+        devices = vec![folo_core::Device::Cpu; saved_swarm_size as usize];
     }
     let run_dir = ckpt
         .parent()

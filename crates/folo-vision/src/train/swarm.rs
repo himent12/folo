@@ -88,7 +88,7 @@ pub trait Exchange: Send + Sync {
 pub struct Swarm {
     rank: usize,
     size: usize,
-    exchange: Arc<dyn Exchange>,
+    pub(super) exchange: Arc<dyn Exchange>,
 }
 
 fn shard_len(n: usize, rank: usize, size: usize) -> usize {

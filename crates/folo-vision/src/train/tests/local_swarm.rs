@@ -1,23 +1,27 @@
 //! Unit tests for in-process [`LocalExchange`] synchronization, weighted averaging, scalers,
 //! boundary broadcast, cross-collective/epoch mismatch detection, cancellation, panic safety,
-//! worker partitioning, and heterogeneous per-GPU `auto_batch` resolution.
+//! worker partitioning, heterogeneous per-GPU `auto_batch` resolution, and which failure a run reports.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use folo_api::{LogLevel, RunEvent, RunStatus};
 use folo_core::Device;
 use folo_gpu::{MemoryBudget, MemoryLimits, MemoryUsage};
 use folo_nn::GradScaler;
 use folo_nn::io::ModelConfig;
 
-use crate::train::TrainConfig;
+use super::{small_cfg, synthetic_data};
+use crate::error::Error;
 use crate::train::local_swarm::{
-    LocalExchange, PARALLEL_REDUCE_THRESHOLD, partition_workers, resolve_swarm_auto_batch_for_budgets,
+    LocalExchange, LocalSwarmTrainer, PARALLEL_REDUCE_THRESHOLD, RankOutcome, partition_workers,
+    resolve_swarm_auto_batch_for_budgets, take_root_error,
 };
-use crate::train::swarm::{Block, Boundary, Exchange};
+use crate::train::swarm::{Block, Boundary, Exchange, Swarm};
+use crate::train::{OptimizerChoice, TrainConfig, TrainOptions, TrainSummary};
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -633,4 +637,137 @@ fn partition_workers_and_heterogeneous_swarm_auto_batch_preserve_limits_and_wd_e
     // `wd_eff` must remain `None` rather than being spuriously pinned due to comparing AdamW vs MuSGD!
     assert!(vit_plan.fits);
     assert_eq!(vit_cfg.wd_eff, None, "transfer ViT must not spuriously pin wd_eff");
+}
+
+fn device_lost_error() -> Error {
+    Error::Core(folo_gpu::GpuError::DeviceLost("Unknown: driver reset".into()).into())
+}
+
+fn out_of_memory_error() -> Error {
+    Error::Core(folo_gpu::GpuError::OutOfMemory("a 512 MiB buffer".into()).into())
+}
+
+#[test]
+fn root_error_is_the_first_aborting_rank_then_any_failing_rank() {
+    let ok = || {
+        Ok(Ok(TrainSummary {
+            status: RunStatus::Completed,
+            epochs_completed: 1,
+            early_stopped: false,
+            best: None,
+            best_metrics: None,
+            epochs: Vec::new(),
+            last: None,
+            best_weights: None,
+        }))
+    };
+    let peer = || Ok(Err(Error::Failed("the GPU ran out of memory".into())));
+    let oom = || Ok(Err(out_of_memory_error()));
+    let code = |first, mut outcomes: Vec<RankOutcome>| {
+        take_root_error(first, &mut outcomes).map(|e| (e.code(), e.to_string()))
+    };
+
+    // Ranks 0 and 1 only repeat rank 2's failure.
+    assert_eq!(code(Some(2), vec![peer(), peer(), oom()]).unwrap().0, "gpu_out_of_memory");
+    // Without a usable first rank (none recorded, or it ended well), the lowest failing one.
+    assert_eq!(code(None, vec![ok(), oom(), peer()]).unwrap().0, "gpu_out_of_memory");
+    assert_eq!(code(Some(0), vec![ok(), peer()]).unwrap().0, "training_failed");
+    assert!(code(Some(1), vec![peer(), Err(())]).unwrap().1.contains("swarm worker 2 panicked"));
+    // A failed thread spawn leaves a single outcome for the rank that never ran.
+    assert_eq!(code(Some(3), vec![peer()]).unwrap().0, "training_failed");
+    assert_eq!(code(None, vec![ok(), ok()]), None);
+}
+
+/// A follower's exchange that fails its rank with a raw GPU error in the averaging of epoch `at`.
+struct FailsAt {
+    inner: Arc<dyn Exchange>,
+    at: u32,
+    error: fn() -> Error,
+}
+
+impl Exchange for FailsAt {
+    fn average(&self, block: Block, values: &mut [f32], stop: &AtomicBool) -> crate::Result<()> {
+        if block.epoch == self.at { Err((self.error)()) } else { self.inner.average(block, values, stop) }
+    }
+    fn peer_scalers(&self, epoch: u32, stop: &AtomicBool) -> crate::Result<Vec<GradScaler>> {
+        self.inner.peer_scalers(epoch, stop)
+    }
+    fn finish(&self, boundary: &mut Boundary, stop: &AtomicBool) -> crate::Result<()> {
+        self.inner.finish(boundary, stop)
+    }
+    fn is_aborted(&self) -> bool {
+        self.inner.is_aborted()
+    }
+    fn abort_reason(&self) -> Option<String> {
+        self.inner.abort_reason()
+    }
+}
+
+#[test]
+fn follower_gpu_failure_after_an_epoch_reports_its_code_and_rank_zeros_checkpoint() {
+    let data = synthetic_data(8, &["circle", "square"], 101, 0.25);
+    for (error, code) in [
+        (device_lost_error as fn() -> Error, "training_failed"),
+        (out_of_memory_error as fn() -> Error, "gpu_out_of_memory"),
+    ] {
+        let dir = folo_test_support::TestDir::new("local-swarm-follower-failure");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let opts = TrainOptions {
+            run_dir: Some(dir.to_path_buf()),
+            events: Some(Box::new(move |e: &RunEvent| sink.lock().unwrap().push(e.clone()))),
+            ..TrainOptions::default()
+        };
+        let cfg = small_cfg(OptimizerChoice::Sgd);
+        let mut swarm =
+            LocalSwarmTrainer::new(cfg, vec![Device::Cpu, Device::Cpu], data.clone(), opts).unwrap();
+        let inner = Arc::clone(&swarm.trainers[1].swarm.as_ref().unwrap().exchange);
+        swarm.trainers[1].swarm = Some(Swarm::new(1, 2, Arc::new(FailsAt { inner, at: 2, error })).unwrap());
+
+        let err = swarm.run().expect_err("the follower's failure must fail the run");
+        assert_eq!(err.code(), code, "{err}");
+
+        let events = events.lock().unwrap();
+        let ends: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Status(s) if s.status != RunStatus::Running => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends.len(), 1, "one final status: {ends:?}");
+        assert_eq!((ends[0].status, ends[0].error_code.as_deref()), (RunStatus::Failed, Some(code)));
+
+        // The follower saved nothing itself. The advice names what rank 0 wrote after epoch 1.
+        let logs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Log(l) if matches!(l.level, LogLevel::Error | LogLevel::Info) => {
+                    Some(l.message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let checkpoint = dir.join("weights/last.folo");
+        assert!(checkpoint.is_file());
+        let advice = logs.iter().find(|m| m.contains("folo train --resume")).expect("resume advice");
+        assert!(advice.contains("after epoch 1 "), "{advice}");
+        assert!(advice.contains(&folo_api::json::path(&checkpoint)), "{advice}");
+        assert!(logs.iter().all(|m| !m.contains("no checkpoint was written yet")), "{logs:?}");
+    }
+}
+
+#[test]
+fn a_rank_that_completed_is_detached_while_its_trainer_lives_on() {
+    let data = synthetic_data(8, &["circle", "square"], 103, 0.25);
+    let cfg = TrainConfig { epochs: 1, ..small_cfg(OptimizerChoice::Sgd) };
+    let mut swarm =
+        LocalSwarmTrainer::new(cfg, vec![Device::Cpu, Device::Cpu], data, TrainOptions::default()).unwrap();
+    assert_eq!(swarm.run().unwrap().status, RunStatus::Completed);
+    // A collective entered now has no peer left: it must fail instead of waiting for one.
+    let exchange = Arc::clone(&swarm.trainers[0].swarm.as_ref().unwrap().exchange);
+    let err = run_with_timeout(SYNC_TIMEOUT, "average after completion", move || {
+        exchange.average(test_block(2, 0, 0, 6), &mut [1.0], &AtomicBool::new(false)).unwrap_err()
+    });
+    assert!(err.to_string().contains("exited before completing the reduction"), "{err}");
 }

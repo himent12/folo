@@ -199,6 +199,25 @@ fn resolve_swarm_auto_batch(
     Ok(Some((chosen, line)))
 }
 
+/// How one rank's thread ended: its run's result, or `Err(())` when it panicked.
+pub(super) type RankOutcome = std::result::Result<Result<TrainSummary>, ()>;
+
+/// Takes the root-cause error out of `outcomes`: the first rank that aborted the group (e.g. GPU OOM on
+/// rank 1), then any other failing or panicking rank in rank order. `None` when every rank succeeded.
+pub(super) fn take_root_error(
+    first_abort_rank: Option<usize>,
+    outcomes: &mut [RankOutcome],
+) -> Option<Error> {
+    let rank = first_abort_rank
+        .into_iter()
+        .chain(0..outcomes.len())
+        .find(|&r| outcomes.get(r).is_some_and(|o| !matches!(o, Ok(Ok(_)))))?;
+    match std::mem::replace(&mut outcomes[rank], Err(())) {
+        Ok(Err(e)) => Some(e),
+        _ => Some(Error::Failed(format!("swarm worker {} panicked", rank + 1))),
+    }
+}
+
 /// Multi-rank in-process trainer coordinating `world_size` [`Trainer`] instances over [`LocalExchange`].
 ///
 /// Rank 0 owns progress events, validation, `config.json`, `metrics.jsonl`, and atomic checkpoints.
@@ -206,7 +225,7 @@ fn resolve_swarm_auto_batch(
 /// BatchNorm statistics, EMA, optimizer slots, and AMP loss scalers in memory without networking.
 pub struct LocalSwarmTrainer {
     devices: Vec<Device>,
-    trainers: Vec<Trainer>,
+    pub(super) trainers: Vec<Trainer>,
     control: GroupControl,
     stop: Arc<AtomicBool>,
 }
@@ -365,10 +384,16 @@ impl LocalSwarmTrainer {
 
     /// Runs every rank concurrently on its own thread until completion, early stopping, cancellation,
     /// or error, always joining every worker thread before returning.
+    ///
+    /// Rank 0 reports the end of the run once every rank has joined: a follower's failure keeps its own
+    /// error code there, and its resume advice names the checkpoint rank 0 (the only writer) last saved.
     pub fn run(&mut self) -> Result<TrainSummary> {
+        for trainer in &self.trainers {
+            trainer.check_at_boundary()?;
+        }
         let control = self.control.clone();
         let stop = self.stop.clone();
-        let mut results: Vec<std::result::Result<Result<TrainSummary>, ()>> = std::thread::scope(|scope| {
+        let mut outcomes: Vec<RankOutcome> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.trainers.len());
             for (rank, trainer) in self.trainers.iter_mut().enumerate() {
                 let ctrl = control.clone();
@@ -377,7 +402,7 @@ impl LocalSwarmTrainer {
                     scope,
                     move || {
                         let guard = PanicAbortGuard::new(&ctrl.shared, rank);
-                        let res = trainer.run();
+                        let res = trainer.run_unreported();
                         guard.disarm();
                         match &res {
                             Err(e) => ctrl.shared.abort_from(Some(rank), e.summary()),
@@ -386,6 +411,8 @@ impl LocalSwarmTrainer {
                             }
                             Ok(_) => {}
                         }
+                        // The trainer outlives this thread, so its exchange is not dropped here.
+                        ctrl.shared.detach(rank);
                         res
                     },
                 );
@@ -404,28 +431,17 @@ impl LocalSwarmTrainer {
             handles.into_iter().map(|h| h.join().map_err(|_| ())).collect()
         });
 
-        // Prefer the root-cause error from the first rank that aborted (e.g. GPU OOM on rank 1)
-        // before falling back to any other failing or panicking rank.
-        let root_order = self.control.shared.lock().first_abort_rank.into_iter().chain(0..results.len());
-        for rank in root_order {
-            if let Some(slot) = results.get_mut(rank) {
-                match slot {
-                    Err(()) => return Err(Error::Failed(format!("swarm worker {} panicked", rank + 1))),
-                    Ok(Err(_)) => {
-                        let Ok(Err(e)) = std::mem::replace(slot, Ok(Err(Error::Failed(String::new()))))
-                        else {
-                            unreachable!()
-                        };
-                        return Err(e);
-                    }
-                    Ok(Ok(_)) => {}
-                }
-            }
-        }
-        match results.into_iter().next() {
-            Some(Ok(Ok(summary))) => Ok(summary),
-            _ => Err(Error::Failed("local swarm completed without a leader summary".into())),
-        }
+        let first_abort_rank = self.control.shared.lock().first_abort_rank;
+        let rank0_panicked = matches!(outcomes.first(), Some(Err(())));
+        let end = match take_root_error(first_abort_rank, &mut outcomes) {
+            Some(e) => Err(e),
+            None => match outcomes.into_iter().next() {
+                Some(Ok(Ok(summary))) => Ok(summary),
+                _ => Err(Error::Failed("local swarm completed without a leader summary".into())),
+            },
+        };
+        // A panicking rank 0 may have left its event sink half-used.
+        if rank0_panicked { end } else { self.trainers[0].report_end(end) }
     }
 }
 

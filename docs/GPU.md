@@ -27,6 +27,7 @@ The kernel layer sees neither a `GpuTensor` nor a folo-core tensor: both front e
   and DX12 also lacks `shader-f16`.
   - `FOLO_GPU_ADAPTER=<index | name substring>` picks an adapter. A number selects an index
     (`FOLO_GPU_ADAPTER=1`). Text matches part of the name, ignoring ASCII case (`FOLO_GPU_ADAPTER=RTX`).
+    The picked adapter is `gpu:0` everywhere, and the other hardware GPUs follow it as `gpu:1`, `gpu:2`, ...
   - `FOLO_GPU_BACKEND=vulkan,dx12,metal,webgpu` restricts the backends.
   - [`FOLO_GPU_LOW_MEMORY=1`](#lower-gpu-memory-use) asks wgpu to favor lower memory use.
   - `FOLO_GPU_NO_F16=1` turns the f16 kernels off even when the adapter supports them.

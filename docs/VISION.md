@@ -341,8 +341,11 @@ shares one `folo_data::RamCache` across all ranks under `--cache ram`, coordinat
 across heterogeneous cards, wires rank-0 validation, checkpoints and `EventSink`, and joins every thread before
 returning. `parse_device_list` and `resolve_devices` (`train/device.rs`) parse `gpu:0,1,...` and `gpu:all`
 (deduplicating cross-backend views per physical card signature while preserving both identical multi-GPU cards and
-distinct cards on different backends) and fall back to the zero-overhead single-device `Trainer` path (normalizing
-single-GPU `gpu:all` to `gpu:0` in checkpoints) whenever only one GPU is selected. The data loader partitions a
+distinct cards on different backends, with the card `FOLO_GPU_ADAPTER` picks at `gpu:0`) and fall back to the
+zero-overhead single-device `Trainer` path (normalizing single-GPU `gpu:all` to its `gpu:<n>` ordinal in checkpoints)
+whenever only one GPU is selected. When a rank fails, rank 0 reports the end of the run after every rank has joined:
+the `failed` status keeps the failing rank's error code, and the resume command names the last checkpoint rank 0
+saved. The data loader partitions a
 shared permutation. Each rank runs ordinary local optimizer steps. The largest shard determines the common
 schedule, optimizer choice and EMA window. Intermediate synchronizations average the live parameters and
 BatchNorm buffers after every 128 accumulation windows shared by all ranks. An epoch ends with a mean
