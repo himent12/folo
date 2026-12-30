@@ -3,11 +3,14 @@
 use crate::check::Severity;
 use crate::dataset::Split;
 use crate::error::Result;
+use crate::image::Image;
 use crate::world::dataset::{parse_steps_jsonl, sorted_frame_images};
+use crate::world::digest::{FNV_OFFSET_BASIS, fnv1a_parts, fnv1a_update};
 use crate::world::manifest::{FrameCodec, WORLD_MANIFEST_FILE, WorldManifest, WorldStorage};
 use crate::world::scene_cut::{SceneCutConfig, SceneCutDetector};
-use crate::world::shard::{self, FepShard, fnv1a_update};
+use crate::world::shard::{self, FepShard};
 use crate::world::types::ActionSpace;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -288,22 +291,55 @@ impl<'a> CheckCtx<'a> {
         }
     }
 
-    // Read and hash one frame at a time. Only packed frames have a declared codec and dimensions.
-    fn check_frames<'p, B: AsRef<[u8]>, E: std::fmt::Display>(
+    /// Checks frames in order, reading and decoding a few ahead in parallel. `read(i)` gives frame `i` and its file.
+    /// Only packed frames have a declared codec and dimensions. Returns `hash`, or the digest of the frames.
+    fn check_frames<'p, B: AsRef<[u8]> + Send, E: std::fmt::Display + Send>(
         &mut self,
         ep_id: &str,
         episode_path: &Path,
         packed: Option<(FrameCodec, u32, u32)>,
-        frames: impl Iterator<Item = (&'p Path, Result<B, E>)>,
+        (count, read): (usize, impl Fn(usize) -> (&'p Path, Result<B, E>) + Sync),
+        hash: Option<u64>,
     ) -> u64 {
         if let Some(det) = &mut self.cut_detector {
             det.reset();
         }
         let mut cuts = Vec::new();
-        let mut hash = shard::FNV_OFFSET_BASIS;
         let verify = self.opts.verify_frames;
-        let need_pixels = verify || self.cut_detector.is_some();
-        for (index, (file, bytes)) in frames.enumerate() {
+        let keep_pixels = self.cut_detector.is_some();
+        let need_pixels = verify || keep_pixels;
+        // The decoded frame, except for raw ones and when only the check matters; or what is wrong with it.
+        let decode = |raw: &[u8]| -> Result<Option<Image>, (String, &'static str)> {
+            let decoded = match packed {
+                Some((FrameCodec::RawRgb24, w, h)) => {
+                    return shard::validate_raw_frame(raw, w, h).map(|()| None).map_err(|e| (e, "malformed"));
+                }
+                Some((codec, w, h)) => shard::decode_frame_bytes(raw, codec, w, h),
+                None => crate::image::decode(raw),
+            };
+            decoded.map(|img| keep_pixels.then_some(img)).map_err(|e| (e.to_string(), "unreadable"))
+        };
+        let load = |index: usize| {
+            let (file, bytes) = read(index);
+            let image = bytes.as_ref().ok().filter(|_| need_pixels).map(|b| decode(b.as_ref()));
+            (file, bytes, image)
+        };
+        let quick = matches!(packed, Some((codec, ..)) if codec == FrameCodec::RawRgb24 || !need_pixels);
+        let ahead = match rayon::current_num_threads() {
+            _ if quick || crate::par::is_serial() => 1,
+            threads if keep_pixels => threads,
+            threads => 2 * threads,
+        };
+        let loaded = (0..count).step_by(ahead).flat_map(|from| {
+            let batch = from..(from + ahead).min(count);
+            if ahead == 1 {
+                batch.map(load).collect::<Vec<_>>()
+            } else {
+                batch.into_par_iter().map(load).collect()
+            }
+        });
+        let mut digest = hash.unwrap_or(FNV_OFFSET_BASIS);
+        for (index, (file, bytes, image)) in loaded.enumerate() {
             self.report.frames_checked += 1;
             // Read failures always count as corruption. Decode failures only do so during verification.
             let mut skip = |error: &dyn std::fmt::Display, reason: &str, corrupt: bool| {
@@ -333,30 +369,21 @@ impl<'a> CheckCtx<'a> {
                 }
             };
             let raw = bytes.as_ref();
-            hash = fnv1a_update(hash, raw);
-            if !need_pixels {
-                continue;
+            if hash.is_none() {
+                digest = fnv1a_update(digest, raw);
             }
-            let image;
-            let (width, height, pixels) = if let Some((FrameCodec::RawRgb24, w, h)) = packed {
-                if let Err(e) = shard::validate_raw_frame(raw, w, h) {
-                    skip(&e, "malformed", verify);
+            let image = match image {
+                None => continue,
+                Some(Ok(image)) => image,
+                Some(Err((e, reason))) => {
+                    skip(&e, reason, verify);
                     continue;
                 }
-                (w, h, raw)
-            } else {
-                let decoded = match packed {
-                    Some((codec, w, h)) => shard::decode_frame_bytes(raw, codec, w, h),
-                    None => crate::image::decode(raw),
-                };
-                image = match decoded {
-                    Ok(img) => img,
-                    Err(e) => {
-                        skip(&e, "unreadable", verify);
-                        continue;
-                    }
-                };
-                (image.width, image.height, image.data.as_slice())
+            };
+            let (width, height, pixels) = match (&image, packed) {
+                (Some(img), _) => (img.width, img.height, img.data.as_slice()),
+                (None, Some((_, w, h))) => (w, h, raw),
+                (None, None) => continue,
             };
             if let Some(det) = &mut self.cut_detector {
                 match det.push_rgb24(width, height, pixels) {
@@ -377,7 +404,7 @@ impl<'a> CheckCtx<'a> {
             }
         }
         self.report_scene_cuts(ep_id, episode_path, &cuts);
-        hash
+        digest
     }
 
     fn check_packed_shard(&mut self, path: &Path) {
@@ -394,9 +421,17 @@ impl<'a> CheckCtx<'a> {
                 return;
             }
         };
-        if self.opts.verify_digests
-            && let Err(e) = shard.verify_digest()
-        {
+        let frames_hash = |ep: usize| {
+            let Ok(block) = shard.episode(ep) else { return FNV_OFFSET_BASIS };
+            let frames: Vec<&[u8]> =
+                (0..block.num_frames).filter_map(|i| block.frame_bytes(i).ok()).collect();
+            fnv1a_parts(FNV_OFFSET_BASIS, &frames)
+        };
+        let (verified, hashes) = rayon::join(
+            || if self.opts.verify_digests { shard.verify_digest() } else { Ok(()) },
+            || (0..shard.len()).into_par_iter().map(frames_hash).collect::<Vec<_>>(),
+        );
+        if let Err(e) = verified {
             self.push(
                 WorldCheckKind::CorruptShard,
                 None,
@@ -409,7 +444,7 @@ impl<'a> CheckCtx<'a> {
             self.err(WorldCheckKind::CorruptShard, None, path, e.to_string());
         }
 
-        for ep in 0..shard.len() {
+        for (ep, hash) in hashes.into_iter().enumerate() {
             let block = match shard.episode(ep) {
                 Ok(b) => b,
                 Err(e) => {
@@ -421,8 +456,8 @@ impl<'a> CheckCtx<'a> {
             self.report.episodes_checked += 1;
             self.record_id_dupes(ep_id, path);
             let packed = (shard.header().codec, block.width, block.height);
-            let frames = (0..block.num_frames).map(|i| (path, block.frame_bytes(i)));
-            let mut content_hash = self.check_frames(ep_id, path, Some(packed), frames);
+            let frames = (block.num_frames, |i| (path, block.frame_bytes(i)));
+            let mut content_hash = self.check_frames(ep_id, path, Some(packed), frames, Some(hash));
 
             let mut invalid = |field: &str, error: crate::DataError| {
                 self.err(
@@ -507,9 +542,11 @@ impl<'a> CheckCtx<'a> {
                 );
                 continue;
             }
-            let raw_frames =
-                frames.iter().map(|f| (f.as_path(), crate::guard::check(f).and_then(|()| std::fs::read(f))));
-            let mut content_hash = self.check_frames(ep_id, &ep_dir, None, raw_frames);
+            let read = |i: usize| {
+                let f = frames[i].as_path();
+                (f, crate::guard::check(f).and_then(|()| std::fs::read(f)))
+            };
+            let mut content_hash = self.check_frames(ep_id, &ep_dir, None, (frames.len(), read), None);
             let steps_path = ep_dir.join("steps.jsonl");
             match parse_steps_jsonl(
                 &steps_path,

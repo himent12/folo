@@ -3,6 +3,7 @@
 use crate::Split;
 use crate::dataset::LoadedDataset;
 use crate::error::{DataError, Result};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -137,11 +138,15 @@ pub fn export_coco(ds: &LoadedDataset, out: &Path, opts: &CocoExportOptions) -> 
             }
             CocoImageMode::Reference => {
                 let ann_base = canonical_existing(&ann_dir)?;
-                let mut names = Vec::with_capacity(ordered.len());
-                for e in &ordered {
-                    crate::guard::check(&e.image).map_err(|err| DataError::io(&e.image, err))?;
-                    names.push(reference_file_name(&ann_base, &e.image)?);
-                }
+                let names: Vec<Result<String>> = ordered
+                    .par_iter()
+                    .map(|e| {
+                        crate::guard::check(&e.image).map_err(|err| DataError::io(&e.image, err))?;
+                        reference_file_name(&ann_base, &e.image)
+                    })
+                    .collect();
+                // The first error in order.
+                let names = names.into_iter().collect::<Result<Vec<_>>>()?;
                 let count = names.len();
                 (names, 0, 0, count)
             }

@@ -429,3 +429,75 @@ fn export_voc_modes_zero_based_validation_long_stems_and_dhash_roundtrip() {
         (1, 1, 2, 2, 3)
     );
 }
+
+/// Plain names are chosen before any file exists and created in parallel, others one by one against the folder: an
+/// unusual name at the end of a split must not change what the images before it are called or hold.
+#[test]
+fn colliding_names_are_resolved_alike_in_parallel_and_one_by_one() {
+    let t = TempDir::new("export-names");
+    let names: Vec<String> = (0..40)
+        .map(|i| match i % 5 {
+            0 => format!("d{i:02}/frame_1.png"),
+            1 => format!("d{i:02}/FRAME.png"),
+            2 => format!("d{i:02}/{i}.png"),
+            3 => format!("d{i:02}/frame_{}.png", i / 5),
+            _ => format!("d{i:02}/frame.png"),
+        })
+        .collect();
+    let open_with_last = |tag: &str, last: &str| {
+        let labels: Vec<String> =
+            (0..=names.len()).map(|i| format!("0 0.5 0.5 0.5 0.{}\n", i + 10)).collect();
+        let items: Vec<_> = names
+            .iter()
+            .map(String::as_str)
+            .chain([last])
+            .zip(&labels)
+            .enumerate()
+            .map(|(i, (name, label))| ("train", name, (16, 16), [i as u8 * 5, 90, 7], Some(label.as_str())))
+            .collect();
+        open_yolo_ds(&t.join(tag), "train: images/train\nval: images/train\nnames: [a]\n", &items)
+    };
+    let sets = [open_with_last("plain", "z/last_one.png"), open_with_last("odd", "z/last öne.png")];
+    // Every written file but those of the last image, with its content.
+    let written = |export: &dyn Fn(&folo_data::LoadedDataset, &Path), tag: &str| {
+        let [plain, odd] = [0, 1].map(|k| {
+            let out = t.join(format!("{tag}-{k}"));
+            export(&sets[k], &out);
+            let mut files = Vec::new();
+            for dir in ["images/train", "images/val", "JPEGImages", "Annotations"] {
+                for e in std::fs::read_dir(out.join(dir)).into_iter().flatten().map(Result::unwrap) {
+                    let name = e.file_name().into_string().unwrap();
+                    // `annotations/*.json` holds the source folder.
+                    if !name.starts_with("last") && !name.ends_with(".json") {
+                        files.push((dir, name, std::fs::read(e.path()).unwrap()));
+                    }
+                }
+            }
+            files.sort();
+            files
+        });
+        assert!(plain == odd, "{tag}");
+        plain.len()
+    };
+    for images in [CocoImageMode::Copy, CocoImageMode::Link] {
+        let opts = CocoExportOptions { images, ..Default::default() };
+        let n = written(&|ds, out| drop(export_coco(ds, out, &opts).unwrap()), &format!("coco-{images:?}"));
+        assert_eq!(n, 80);
+    }
+    for (images, want) in [(VocImageMode::Copy, 160), (VocImageMode::Link, 160), (VocImageMode::None, 80)] {
+        let opts = VocExportOptions { images, ..Default::default() };
+        let n = written(&|ds, out| drop(export_voc(ds, out, &opts).unwrap()), &format!("voc-{images:?}"));
+        assert_eq!(n, want);
+    }
+    // The first missing image is the one reported.
+    for missing in ["d32/32.png", "d11/FRAME.png"] {
+        let image = t.join("plain/images/train").join(missing);
+        std::fs::remove_file(&image).unwrap();
+        for images in [CocoImageMode::Link, CocoImageMode::Reference] {
+            let opts = CocoExportOptions { images, ..Default::default() };
+            let out = t.join(format!("missing-{images:?}-{}", missing.len()));
+            let err = export_coco(&sets[0], &out, &opts).unwrap_err().to_string();
+            assert!(err.replace('\\', "/").contains(missing), "{images:?}: {err}");
+        }
+    }
+}

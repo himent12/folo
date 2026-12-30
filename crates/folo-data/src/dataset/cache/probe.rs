@@ -5,7 +5,7 @@ use super::{Dec, Enc, Settings, Stamp};
 use crate::bbox::BBox;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -35,20 +35,20 @@ impl Listing {
         if !settings.list {
             return Self::default();
         }
-        let mut counts: HashMap<&Path, usize> = HashMap::new();
-        for f in files {
-            if let Some(d) = f.parent() {
-                *counts.entry(d).or_default() += 1;
-            }
+        // Counted by spelling first: hashing a `Path` parses it.
+        let mut spelled: HashMap<&OsStr, usize> = HashMap::new();
+        for d in files.filter_map(Path::parent) {
+            *spelled.entry(d.as_os_str()).or_default() += 1;
         }
-        let wanted: Vec<&Path> =
-            counts.into_iter().filter(|&(_, n)| n >= settings.min_files.max(1)).map(|(d, _)| d).collect();
-        let dirs = wanted.into_par_iter().filter_map(|d| Some((d.to_path_buf(), list_dir(d)?))).collect();
+        let mut counts: HashMap<&Path, usize> = HashMap::new();
+        for (d, n) in spelled {
+            *counts.entry(Path::new(d)).or_default() += n;
+        }
+        let wanted: Vec<(&Path, usize)> =
+            counts.into_iter().filter(|&(_, n)| n >= settings.min_files.max(1)).collect();
+        let dirs =
+            wanted.into_par_iter().filter_map(|(d, n)| Some((d.to_path_buf(), list_dir(d, n)?))).collect();
         Listing { dirs }
-    }
-
-    fn dirs(&self) -> impl Iterator<Item = &Path> {
-        self.dirs.keys().map(PathBuf::as_path)
     }
 
     fn stat(&self, path: &Path) -> Option<Entry> {
@@ -61,8 +61,9 @@ impl Listing {
     }
 }
 
-fn list_dir(dir: &Path) -> Option<HashMap<OsString, Entry>> {
-    let mut out = HashMap::new();
+/// Lists `dir`, which has about `n` files.
+fn list_dir(dir: &Path, n: usize) -> Option<HashMap<OsString, Entry>> {
+    let mut out = HashMap::with_capacity(n);
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let Ok(ty) = e.file_type() else { continue };
         if !ty.is_symlink()
@@ -116,11 +117,17 @@ impl Probes {
         let listing = Listing::new(files, &settings);
         let (mut dirs, mut keys) = (HashMap::new(), HashMap::new());
         if let Some(cache) = &settings.dir {
-            for dir in listing.dirs() {
-                let Some(k) = key(dir) else { continue };
-                let loaded = super::read(cache, KIND, &k).and_then(|b| decode(&b)).unwrap_or_default();
-                dirs.insert(dir.to_path_buf(), loaded);
-                keys.insert(dir.to_path_buf(), k);
+            let loaded: Vec<_> = listing
+                .dirs
+                .par_iter()
+                .filter_map(|(dir, _)| {
+                    let k = key(dir)?;
+                    Some((dir, super::read(cache, KIND, &k).and_then(|b| decode(&b)).unwrap_or_default(), k))
+                })
+                .collect();
+            for (dir, cached, k) in loaded {
+                dirs.insert(dir.clone(), cached);
+                keys.insert(dir.clone(), k);
             }
         }
         let now = settings.now.unwrap_or_else(SystemTime::now);
@@ -239,7 +246,9 @@ fn encode(d: &DirCache) -> Vec<u8> {
 fn decode(bytes: &[u8]) -> Option<DirCache> {
     let mut d = Dec(bytes);
     let mut out = DirCache::default();
-    for _ in 0..d.len(25)? {
+    let images = d.len(25)?;
+    out.images.reserve(images);
+    for _ in 0..images {
         let (name, s) = (d.string()?, d.stamp()?);
         let p = match d.u8()? {
             0 => ImageProbe::Size(d.u32()?, d.u32()?),
@@ -248,7 +257,9 @@ fn decode(bytes: &[u8]) -> Option<DirCache> {
         };
         out.images.insert(name, (s, p));
     }
-    for _ in 0..d.len(33)? {
+    let labels = d.len(33)?;
+    out.labels.reserve(labels);
+    for _ in 0..labels {
         let (name, s) = (d.string()?, d.stamp()?);
         let nc = Some(d.u64()?).filter(|&n| n != u64::MAX);
         let p = match d.u8()? {

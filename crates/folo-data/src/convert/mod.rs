@@ -8,18 +8,32 @@ pub use voc::{VocExportOptions, VocExportReport, VocImageMode, VocSplitReport, e
 
 use crate::bbox::BBox;
 use crate::dataset::soft_scores::{SOFT_SCORES_FILE, format_sidecar_row, validate_entry_weights};
-use crate::dataset::{Dataset, ImageEntry, LoadedDataset};
+use crate::dataset::{Dataset, ImageEntry, LoadedDataset, is_plain_name};
 use crate::error::{DataError, Result, bail_cfg};
 use crate::image::probe_size;
 use crate::{Format, Split};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io::{BufWriter, ErrorKind, Write as _};
+use std::io::{BufReader, BufWriter, ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// How many threads create small text files at a time. Windows usually scans every new file for viruses, and those
+/// scans wait for each other: with 28 threads, 2000 label files took 1.4 times as long as with 4.
+const TEXT_WRITERS: usize = if cfg!(windows) { 4 } else { usize::MAX };
+/// Holds most images whole, where [`std::io::copy`] alone reads and writes 8 KB at a time.
+const COPY_BUFFER: usize = 256 << 10;
+
+/// `write(0)` to `write(n - 1)`, which create small files, on up to [`TEXT_WRITERS`] threads. The error, if any, is the
+/// first one in order.
+fn write_texts<T: Send>(n: usize, write: impl Fn(usize) -> Result<T> + Send + Sync) -> Result<Vec<T>> {
+    let min_len = (n / TEXT_WRITERS).max(1);
+    let written: Vec<_> = (0..n).into_par_iter().with_min_len(min_len).map(write).collect();
+    written.into_iter().collect()
+}
 
 crate::data_structs! {
     /// What [`convert`] wrote.
@@ -112,14 +126,23 @@ fn open_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
 
 fn copy_exclusive(from: &Path, to: &Path) -> Result<()> {
     crate::guard::check(from).map_err(|e| DataError::io(from, e))?;
-    let mut src = std::fs::File::open(from).map_err(|e| DataError::io(from, e))?;
+    let src = std::fs::File::open(from).map_err(|e| DataError::io(from, e))?;
     let mut dst = open_exclusive(to).map_err(|e| DataError::io(to, e))?;
+    let mut src = BufReader::with_capacity(COPY_BUFFER, src);
     std::io::copy(&mut src, &mut dst).map_err(|e| DataError::io(to, e))?;
     Ok(())
 }
 
 fn write_exclusive(to: &Path, content: &[u8]) -> Result<()> {
     open_exclusive(to).and_then(|mut dst| dst.write_all(content)).map_err(|e| DataError::io(to, e))
+}
+
+/// Removes a file just created, closed first because Windows keeps open ones.
+fn discard(file: std::fs::File, path: &Path) {
+    {
+        let _closed = file;
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 fn write_entry_resolving_os_aliases(
@@ -146,8 +169,7 @@ fn write_entry_resolving_os_aliases(
                         return Ok((candidate, n > 0));
                     }
                     Err(e) => {
-                        drop(lbl_file);
-                        let _ = std::fs::remove_file(&lbl_path);
+                        discard(lbl_file, &lbl_path);
                         if e.kind() != ErrorKind::AlreadyExists {
                             return Err(DataError::io(&img_path, e));
                         }
@@ -198,11 +220,9 @@ pub(crate) fn write_yolo_dataset<T: YoloSplitItem>(
             items.par_iter().zip(&resolved).try_for_each(|(item, (stem, ext, _))| {
                 copy_exclusive(&item.entry().image, &img_dir.join(format!("{stem}{ext}")))
             })?;
-            items.par_iter().zip(&resolved).try_for_each(|(item, (stem, _, _))| {
-                write_exclusive(
-                    &lbl_dir.join(format!("{stem}.txt")),
-                    format_yolo_labels(&item.entry().boxes).as_bytes(),
-                )
+            write_texts(items.len(), |i| {
+                let text = format_yolo_labels(&items[i].entry().boxes);
+                write_exclusive(&lbl_dir.join(format!("{}.txt", resolved[i].0)), text.as_bytes())
             })?;
             for (item, (stem, ext, _)) in items.iter().zip(&resolved) {
                 append_sidecar_row(&mut sidecar, item.entry().weights.as_deref(), || {
@@ -363,69 +383,104 @@ pub(crate) fn next_unique_stem(base: &str, taken: &mut HashSet<String>, n: &mut 
 
 pub(super) type MaterializedImages = (Vec<(String, String)>, usize, usize);
 
-/// Reserves unique `(stem, file_name)` targets (plus optional XML placeholders in `xml_dir`), hard-links when
-/// `link` is set (falling back to copy), and copies remaining images in parallel. Returns `(targets, linked, copied)`.
+/// Where the XML of each image goes, and its text by position and image file name.
+pub(super) type XmlFiles<'a> = (&'a Path, &'a (dyn Fn(usize, &str) -> String + Sync));
+
+/// Creates a file for every image under a unique `(stem, file_name)` (plus its XML when there is `xml`), hard-links
+/// when `link` is set (falling back to copy), and copies the remaining images. Returns `(targets, linked, copied)`.
 pub(super) fn reserve_and_materialize_images(
     ordered: &[&ImageEntry],
     img_dir: &Path,
-    xml_dir: Option<&Path>,
+    xml: Option<XmlFiles<'_>>,
     link: bool,
     materialize_images: bool,
     taken: &mut HashSet<String>,
-    sanitize: impl Fn(&Path) -> (String, String),
+    sanitize: impl Fn(&Path) -> (String, String) + Sync,
 ) -> Result<MaterializedImages> {
-    let (mut targets, mut copy_jobs, mut linked) = (Vec::with_capacity(ordered.len()), Vec::new(), 0usize);
-    for e in ordered {
-        let (base_stem, ext) = sanitize(&e.image);
-        let link_src = (materialize_images && link).then(|| resolve_link_source(&e.image)).transpose()?;
-        let mut n = 0usize;
-        loop {
-            let stem = next_unique_stem(&base_stem, taken, &mut n);
-            let file_name = format!("{stem}.{ext}");
-            validate_single_component(&file_name)?;
-            let xml_dest = if let Some(dir) = xml_dir {
-                let xml_name = format!("{stem}.xml");
-                validate_single_component(&xml_name)?;
-                let dest = dir.join(xml_name);
-                if !reserve_placeholder(&dest)? {
-                    continue;
-                }
-                Some(dest)
-            } else {
-                None
-            };
-            if materialize_images {
-                let img_dest = img_dir.join(&file_name);
-                match reserve_image(link_src.as_deref(), &img_dest) {
-                    Ok(LinkAttempt::Linked) => linked += 1,
-                    Ok(LinkAttempt::CopyReserved) => {
-                        copy_jobs.push((link_src.unwrap_or_else(|| e.image.clone()), img_dest))
-                    }
-                    Ok(LinkAttempt::AlreadyExists) => {
-                        if let Some(x) = xml_dest {
-                            let _ = std::fs::remove_file(x);
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        if let Some(x) = xml_dest {
-                            let _ = std::fs::remove_file(x);
-                        }
-                        return Err(err);
-                    }
-                }
+    // Creates the files of image `i`, or returns `None` when there is a file with that name.
+    let reserve = |i: usize, stem: &str, file_name: &str| -> Result<Option<Reserved>> {
+        let image = &ordered[i].image;
+        let link_src = (materialize_images && link).then(|| resolve_link_source(image)).transpose()?;
+        validate_single_component(file_name)?;
+        let mut xml_dest = None;
+        if let Some((dir, text)) = xml {
+            let xml_name = format!("{stem}.xml");
+            validate_single_component(&xml_name)?;
+            let dest = dir.join(xml_name);
+            if !create_with(&dest, || text(i, file_name))? {
+                return Ok(None);
             }
-            targets.push((stem, file_name));
-            break;
+            xml_dest = Some(dest);
         }
+        if !materialize_images {
+            return Ok(Some(Reserved::Nothing));
+        }
+        let img_dest = img_dir.join(file_name);
+        let reserved = match reserve_image(link_src.as_deref(), &img_dest) {
+            Ok(LinkAttempt::Linked) => return Ok(Some(Reserved::Linked)),
+            Ok(LinkAttempt::CopyReserved) => {
+                return Ok(Some(Reserved::Copy(link_src.unwrap_or_else(|| image.clone()), img_dest)));
+            }
+            Ok(LinkAttempt::AlreadyExists) => Ok(None),
+            Err(err) => Err(err),
+        };
+        if let Some(x) = xml_dest {
+            let _ = std::fs::remove_file(x);
+        }
+        reserved
+    };
+
+    let names: Vec<(String, String)> = ordered.par_iter().map(|e| sanitize(&e.image)).collect();
+    // Names that no file system confuses are chosen before there are files, which can then be created in any order.
+    let plain = names.iter().all(|(stem, ext)| is_plain_name(format!("{stem}.{ext}").as_bytes()));
+    let mut made: Vec<Option<(String, String, Reserved)>> = if plain {
+        let targets: Vec<(String, String)> = names
+            .iter()
+            .map(|(base, ext)| {
+                let stem = next_unique_stem(base, taken, &mut 0);
+                let file_name = format!("{stem}.{ext}");
+                (stem, file_name)
+            })
+            .collect();
+        let reserved = write_texts(targets.len(), |i| reserve(i, &targets[i].0, &targets[i].1))?;
+        targets.into_iter().zip(reserved).map(|((s, f), r)| r.map(|r| (s, f, r))).collect()
+    } else {
+        names.iter().map(|_| None).collect()
+    };
+    for (i, (slot, (base, ext))) in made.iter_mut().zip(&names).enumerate() {
+        let mut n = 0usize;
+        while slot.is_none() {
+            let stem = next_unique_stem(base, taken, &mut n);
+            let file_name = format!("{stem}.{ext}");
+            *slot = reserve(i, &stem, &file_name)?.map(|r| (stem, file_name, r));
+        }
+    }
+
+    let (mut targets, mut copy_jobs, mut linked) = (Vec::with_capacity(made.len()), Vec::new(), 0usize);
+    for (stem, file_name, reserved) in made.into_iter().flatten() {
+        match reserved {
+            Reserved::Linked => linked += 1,
+            Reserved::Copy(src, dest) => copy_jobs.push((src, dest)),
+            Reserved::Nothing => {}
+        }
+        targets.push((stem, file_name));
     }
     copy_jobs.par_iter().try_for_each(|(src, dest)| copy(src, dest))?;
     Ok((targets, linked, copy_jobs.len()))
 }
 
-fn reserve_placeholder(path: &Path) -> Result<bool> {
+/// What [`reserve_and_materialize_images`] did for an image.
+enum Reserved {
+    Linked,
+    /// Created an empty file to copy the image over: source, destination.
+    Copy(PathBuf, PathBuf),
+    Nothing,
+}
+
+/// Creates `path` with `text`, unless it exists.
+fn create_with(path: &Path, text: impl FnOnce() -> String) -> Result<bool> {
     match open_exclusive(path) {
-        Ok(_) => Ok(true),
+        Ok(mut file) => file.write_all(text().as_bytes()).map(|()| true).map_err(|e| DataError::io(path, e)),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(DataError::io(path, err)),
     }
@@ -445,7 +500,7 @@ fn reserve_image(link_src: Option<&Path>, dest: &Path) -> Result<LinkAttempt> {
             Err(err) if should_fallback_from_link(&err) => reserve_image(None, dest),
             Err(err) => Err(DataError::io(src, err)),
         },
-        None => Ok(if reserve_placeholder(dest)? {
+        None => Ok(if create_with(dest, String::new)? {
             LinkAttempt::CopyReserved
         } else {
             LinkAttempt::AlreadyExists

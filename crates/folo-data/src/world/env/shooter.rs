@@ -10,9 +10,9 @@ use crate::image::Image;
 use crate::synthetic::raster::Prim;
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
-    Environment, alloc_next_id, clamp_axis, clone_bg, define_env, dist2, draw_hud_bar, entity, entity_paint,
-    fill_canvas_rect, flat_paint, gradient_canvas, impl_env_common, push_box, rect_centered, rect_prim,
-    rgb_f32, step_out,
+    Backdrop, Environment, FrameCanvas, alloc_next_id, clamp_axis, define_env, dist2, draw_hud_bar, entity,
+    entity_paint, fill_canvas_rect, flat_paint, gradient_canvas, impl_env_common, push_box, rect_centered,
+    rect_prim, rgb_f32, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 
@@ -92,7 +92,7 @@ impl ShooterEnv {
             let b = self.base.rng.uniform(0.24, 0.42);
             c.px[sy * w + sx] = [b * 0.85, b * 0.92, b * 1.10];
         }
-        self.bg_cache = std::sync::Arc::new(c);
+        self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
     }
 
     fn spawn_wave(&mut self) {
@@ -308,7 +308,7 @@ impl Environment for ShooterEnv {
 
     fn render(&self) -> Image {
         let s = &self.s;
-        let mut canvas = clone_bg(&self.bg_cache);
+        let mut canvas = FrameCanvas::new(&self.bg_cache);
 
         let w = self.base.cfg.resolution[0] as usize;
         let hud_h = self.hud_height().round() as usize;

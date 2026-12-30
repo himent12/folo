@@ -7,8 +7,8 @@ use crate::image::Image;
 use crate::synthetic::math;
 use crate::synthetic::raster::{Canvas, Prim};
 use crate::world::env::{
-    Environment, bounce_in_bounds, clone_bg, define_env, dist2, draw_hud_bar, entity, fill_canvas_rect,
-    flat_paint, impl_env_common, rgb_f32, shaded_paint, step_out,
+    Backdrop, Environment, FrameCanvas, bounce_in_bounds, define_env, dist2, draw_hud_bar, entity,
+    fill_canvas_rect, flat_paint, impl_env_common, rgb_f32, shaded_paint, step_out,
 };
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut, event};
 use std::f32::consts::PI;
@@ -103,7 +103,7 @@ impl ArenaEnv {
                 &shaded_paint(OBSTACLE_RGB, 0.08, ([1.5, 1.5], 0.2), 0.12),
             );
         }
-        self.bg_cache = std::sync::Arc::new(c);
+        self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
     }
 
     fn spawn_clear_pos(&mut self, r: f32) -> (f32, f32) {
@@ -365,7 +365,7 @@ impl Environment for ArenaEnv {
 
     fn render(&self) -> Image {
         let s = &self.s;
-        let mut canvas = clone_bg(&self.bg_cache);
+        let mut canvas = FrameCanvas::new(&self.bg_cache);
 
         let (w, h) = self.base.res_usize();
         let bar_h = (h / 24).max(2);

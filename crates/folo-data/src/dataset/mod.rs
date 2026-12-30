@@ -2,6 +2,7 @@
 
 pub(crate) mod cache;
 mod coco;
+mod files;
 pub(crate) mod labels;
 pub(crate) mod soft_scores;
 pub(crate) mod voc;
@@ -13,6 +14,8 @@ pub use coco::{
 };
 pub use voc::{VocAnnotation, VocCoordMode, VocObject, VocOptions, open_voc_with, parse_voc_xml};
 pub use yolo::label_path_for;
+
+pub(crate) use files::{files_with_ext, guarded_is_dir, guarded_is_file, is_plain_name};
 
 use crate::bbox::BBox;
 use crate::error::{DataError, Result};
@@ -765,25 +768,6 @@ fn check_candidate(
 pub(crate) fn default_names(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("class{i}")).collect()
 }
-pub(crate) fn guarded_is_file(p: &Path) -> bool {
-    crate::guard::check(p).is_ok() && p.is_file()
-}
-pub(crate) fn guarded_is_dir(p: &Path) -> bool {
-    crate::guard::check(p).is_ok() && p.is_dir()
-}
-
-pub(crate) fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
-    let Ok(rd) = crate::guard::check(dir).and_then(|_| std::fs::read_dir(dir)) else { return Vec::new() };
-    let mut out: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file() && p.extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
 pub(crate) fn read_classes_file(
     p: &Path,
     report: &mut LoadReport,

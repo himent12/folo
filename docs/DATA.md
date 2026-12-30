@@ -254,7 +254,7 @@ rebuilds its dataset indexes then). Nothing installs one by default; `folo mcp
   `[train, val, test]` order), `VocImageMode::Copy`, `Link` (symlink-resolved hard links with copy fallback), or
   `None` (annotations and split lists only, without creating `JPEGImages/`), `VocCoordMode::OneBased` (VOC2007/2012
   1-based inclusive integers) or `ZeroBased` (0-based continuous pixel edges), strict XML 1.0 escaping and input
-  validation, deterministic ordering, exclusive cross-split collision-safe reservation, and atomic writes.
+  validation, deterministic ordering, and cross-split collision-safe names whose files are created exclusively.
 - `detect_format(path, format)` finds the format without reading labels; a path with nothing recognisable fails with
   a `DataError::Format` whose message starts with `UNDETECTED`. A folder a writer has not finished (below) is refused
   as unfinished first, whatever it holds.
@@ -552,7 +552,7 @@ next unclaimed shape (at most 8 classes).
 
 ### Manifest & storage layouts
 A world dataset directory holds a `world.yaml` manifest (`format_version: 1`, `storage: packed | frames`, `codec: raw_rgb24 | png | jpeg`, `fps`, `resolution`, `action_space`, `has_rewards`, `has_dones`, `splits`) and is opened with `world::open_world(path)` (honouring `guard::check` and refusing `.folo-unfinished` directories with `DataError::Unfinished`):
-- **Packed `.fep` v1 shards (`shards/<split>-XXXX.fep`)**: 64-byte 8-aligned little-endian header (`magic = "FOLOEP01"`, flags, codec, action dim, nominal resolution & FPS, episode count, trailing `EpisodeIndex` offset, and 64-bit FNV-1a digest over `[64..EOF]` covering both payload blocks and the trailing `EpisodeIndex`), 8-aligned non-overlapping episode payload blocks (`N >= 2` frames, `N - 1` transitions, optional rewards, dones, and UTF-8 JSON metadata), and a trailing 32-byte-per-episode index table for O(1) random frame access after open. `FepWriter` writes a provisional `"FOLOWIP0"` header until `finish()` seals the index and final header. `FepShard::open` reads into owned `Arc<[u8]>` (portable and sound across native and `wasm32`, with opt-in `verify_digest()`).
+- **Packed `.fep` v1 shards (`shards/<split>-XXXX.fep`)**: 64-byte 8-aligned little-endian header (`magic = "FOLOEP01"`, flags, codec, action dim, nominal resolution & FPS, episode count, trailing `EpisodeIndex` offset, and 64-bit FNV-1a digest over `[64..EOF]` covering both payload blocks and the trailing `EpisodeIndex`), 8-aligned non-overlapping episode payload blocks (`N >= 2` frames, `N - 1` transitions, optional rewards, dones, and UTF-8 JSON metadata), and a trailing 32-byte-per-episode index table for O(1) random frame access after open. `FepWriter` writes a provisional `"FOLOWIP0"` header until `finish()` seals the index and final header. `FepShard::open` reads the whole file into owned memory (portable and sound across native and `wasm32`, with opt-in `verify_digest()`).
 - **Loose `frames` layout (`episodes/<split>/<ep>/frames/*.png|jpg` + `steps.jsonl` + optional `meta.json`)**: enforces `N >= 2` frames and `N - 1` JSONL transition rows; convert to `.fep` with `world::pack_frames_to_fep`, re-split at the episode level with `world::split_world_dataset`, or stream as a deterministic ustar tar archive with `world::pack_world` / `world::packed_world_len`.
 
 ### Deterministic `SequenceLoader`

@@ -13,7 +13,7 @@ use super::{
 use crate::error::Result;
 use crate::world::bail_fmt;
 use rayon::prelude::*;
-use resolve::{VocItem, VocScan, existing_split_image_dirs, resolve_stem_image, resolve_voc_image, scan_voc};
+use resolve::{ImageFinder, VocItem, VocScan, scan_voc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
 use std::path::{Path, PathBuf};
@@ -253,9 +253,11 @@ fn open_voc_inner(
         let mut kept = Vec::with_capacity(if is_wanted { parsed_all.len() } else { 0 });
         for item in parsed_all.into_iter().flatten() {
             if let ParsedItem::Valid { ref ann, .. } = item {
-                discovered_names.extend(
-                    ann.objects.iter().filter(|o| !class_set.contains(&o.name)).map(|o| o.name.clone()),
-                );
+                for o in &ann.objects {
+                    if !class_set.contains(&o.name) && !discovered_names.contains(&o.name) {
+                        discovered_names.insert(o.name.clone());
+                    }
+                }
             }
             if is_wanted {
                 kept.push(item);
@@ -271,18 +273,12 @@ fn open_voc_inner(
 
     let mut built: BTreeMap<Split, Vec<super::ImageEntry>> = BTreeMap::new();
     for (split, items) in parsed_splits {
-        let split_dirs = existing_split_image_dirs(&root, split);
+        let finder = ImageFinder::new(&root, split, items.len());
         let resolved: Vec<Resolved> = items
             .into_par_iter()
             .map(|item| match item {
                 ParsedItem::Valid { xml_path, ann } => {
-                    let image = resolve_voc_image(
-                        &root,
-                        &split_dirs,
-                        &xml_path,
-                        ann.filename.as_deref(),
-                        ann.folder.as_deref(),
-                    );
+                    let image = finder.for_xml(&xml_path, ann.filename.as_deref(), ann.folder.as_deref());
                     let srcs = vec![
                         crate::paths::parent_dir(&image).to_path_buf(),
                         crate::paths::parent_dir(&xml_path).to_path_buf(),
@@ -298,7 +294,7 @@ fn open_voc_inner(
                     voc_cand(image, boxes, ann.size, None, Some(xml_path), srcs)
                 }
                 ParsedItem::Broken { xml_path, message } => {
-                    let image = resolve_voc_image(&root, &split_dirs, &xml_path, None, None);
+                    let image = finder.for_xml(&xml_path, None, None);
                     let srcs = vec![crate::paths::parent_dir(&xml_path).to_path_buf()];
                     if guarded_is_file(&image) {
                         voc_cand(
@@ -320,9 +316,7 @@ fn open_voc_inner(
                     }
                 }
                 ParsedItem::StemOnly { exact_stem, stripped_stem, raw, split_file } => {
-                    if let Some(image) =
-                        resolve_stem_image(&split_dirs, &exact_stem, stripped_stem.as_deref())
-                    {
+                    if let Some(image) = finder.for_stem(&exact_stem, stripped_stem.as_deref()) {
                         let srcs = vec![crate::paths::parent_dir(&image).to_path_buf()];
                         voc_cand(image, Vec::new(), None, None, None, srcs)
                     } else {
@@ -339,14 +333,22 @@ fn open_voc_inner(
             .collect();
 
         let mut candidates = Vec::with_capacity(resolved.len());
+        let mut last = Vec::new();
+        let mut add_sources = |srcs: Vec<PathBuf>| {
+            // Neighbours are mostly in the same folders.
+            if srcs != last {
+                sources.extend(srcs.iter().cloned());
+                last = srcs;
+            }
+        };
         for item in resolved {
             match item {
                 Resolved::Cand(c, srcs) => {
-                    sources.extend(srcs);
+                    add_sources(srcs);
                     candidates.push(c);
                 }
                 Resolved::Issue { kind, path, msg, skipped_label, sources: srcs } => {
-                    sources.extend(srcs);
+                    add_sources(srcs);
                     report.push(kind, path, msg);
                     if skipped_label {
                         report.record_skipped_label_image();

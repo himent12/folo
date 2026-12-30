@@ -27,10 +27,9 @@ pub use spec::{
 
 use crate::error::Result;
 use crate::image::Image;
-use crate::synthetic::raster::Canvas;
 use crate::world::bail_cfg;
 use crate::world::boxes::FrameBox;
-use crate::world::env::{Environment, entity, push_box, step_out};
+use crate::world::env::{Backdrop, Environment, entity, push_box, step_out};
 use crate::world::types::{Action, ActionSpace, DoneFlag, StepInfo, StepOut};
 use domain_rand::EpisodeDomainRand;
 use sim::SimState;
@@ -43,7 +42,7 @@ pub struct ProceduralEnv {
     bindings: Vec<ProceduralActionBinding>,
     class_names: Vec<String>,
     state: SimState,
-    bg_cache: Arc<Canvas>,
+    bg_cache: Arc<Backdrop>,
     episode_rand: Option<EpisodeDomainRand>,
 }
 
@@ -67,12 +66,13 @@ impl ProceduralEnv {
     fn apply_reset(&mut self, seed: u64, build_static_bg: bool) {
         if let Some(ref dr_cfg) = self.spec.domain_rand {
             let ep_rand = domain_rand::sample_episode_rand(&self.spec, dr_cfg, seed);
-            self.bg_cache = Arc::new(render::build_bg_cache(&ep_rand.spec));
+            self.bg_cache =
+                Arc::new(Backdrop::with_lut(render::build_bg_cache(&ep_rand.spec), ep_rand.lighting_lut));
             self.state.reset(&ep_rand.spec, seed);
             self.episode_rand = Some(ep_rand);
         } else {
             if build_static_bg {
-                self.bg_cache = Arc::new(render::build_bg_cache(&self.spec));
+                self.bg_cache = Arc::new(Backdrop::new(render::build_bg_cache(&self.spec)));
             }
             self.episode_rand = None;
             self.state.reset(&self.spec, seed);
@@ -208,9 +208,7 @@ impl Environment for ProceduralEnv {
     }
 
     fn render(&self) -> Image {
-        let active = self.active_spec();
-        let lut = self.episode_rand.as_ref().and_then(|ep| ep.lighting_lut.as_ref());
-        render::render_frame(active, &self.state, &self.bg_cache, lut)
+        render::render_frame(self.active_spec(), &self.state, &self.bg_cache)
     }
 
     fn state_info(&self) -> StepInfo {

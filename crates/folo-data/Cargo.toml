@@ -44,3 +44,7 @@ harness = false
 [[bench]]
 name = "loader_throughput"
 harness = false
+
+[[bench]]
+name = "formats_world"
+harness = false

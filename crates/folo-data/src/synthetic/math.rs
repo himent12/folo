@@ -15,6 +15,30 @@ use std::f64::consts::{FRAC_2_PI, LN_2};
 const PIO2_HI: f64 = f64::from_bits(0x3FF9_21FB_5440_0000);
 const PIO2_LO: f64 = f64::from_bits(0x3DD0_B461_1A62_6331);
 
+/// `[n (n + 1), (n - 1) n]` for `n = 2, 4, ..., 22`: the ratios of neighbouring sine and cosine series terms.
+const SIN_COS_DIVISORS: [[f64; 2]; 11] = {
+    let mut d = [[0.0; 2]; 11];
+    let mut i = 0;
+    while i < 11 {
+        let n = (2 * (i + 1)) as f64;
+        d[i] = [n * (n + 1.0), (n - 1.0) * n];
+        i += 1;
+    }
+    d
+};
+
+/// `x.round()` (halves away from zero, the sign of `x` kept), without the library call it is on x86-64 without SSE4.1.
+#[inline(always)]
+fn round(x: f64) -> f64 {
+    // From 2^52 on, every number is whole.
+    if x.is_nan() || x.abs() >= 4_503_599_627_370_496.0 {
+        return x;
+    }
+    let whole = x as i64 as f64;
+    let up = if (x - whole).abs() >= 0.5 { 1.0 } else { 0.0 };
+    (whole.abs() + up).copysign(x)
+}
+
 /// `(sin x, cos x)` for finite `x`: for `|x| < 1e6` (the generator's stripes stay below 1000 at 8192 px) each within
 /// an ulp of the true value, almost always the correctly rounded one (the work is done in `f64`); beyond, less
 /// accurate, still the same bits everywhere.
@@ -22,15 +46,16 @@ pub(crate) fn sin_cos(x: f32) -> (f32, f32) {
     debug_assert!(x.is_finite(), "sin_cos({x})");
     let x = x as f64;
     // x = k π/2 + r with |r| <= π/4, then the Taylor series of both on r (the last term is below 1e-24).
-    let k = (x * FRAC_2_PI).round();
+    let k = round(x * FRAC_2_PI);
     let r = (x - k * PIO2_HI) - k * PIO2_LO;
     let r2 = r * r;
     let (mut s, mut ts) = (r, r);
     let (mut c, mut tc) = (1.0, 1.0);
-    for i in 1..=11 {
-        let n = (2 * i) as f64;
-        ts *= -r2 / (n * (n + 1.0));
-        tc *= -r2 / ((n - 1.0) * n);
+    // Both series' term ratios first: the divisions do not depend on each other, so the CPU can overlap them.
+    let ratios = SIN_COS_DIVISORS.map(|[ds, dc]| [-r2 / ds, -r2 / dc]);
+    for [qs, qc] in ratios {
+        ts *= qs;
+        tc *= qc;
         s += ts;
         c += tc;
     }
@@ -48,7 +73,7 @@ pub(crate) fn exp2(x: f32) -> f32 {
     debug_assert!(x.abs() <= 126.0, "exp2({x})");
     let x = x as f64;
     // 2^x = 2^k e^(f ln 2) with |f| <= 1/2; the series of e^y for |y| <= 0.35 (the last term is below 1e-24).
-    let k = x.round();
+    let k = round(x);
     let y = (x - k) * LN_2;
     let (mut sum, mut term) = (1.0, 1.0);
     for i in 1..=18 {
@@ -114,6 +139,17 @@ mod tests {
     fn ulps(got: f32, want: f64) -> u32 {
         let want = want as f32;
         if got == want { 0 } else { (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs() as u32 }
+    }
+
+    #[test]
+    fn round_matches_std() {
+        for i in -2000..2000 {
+            let v = i as f64 * 0.25;
+            for v in [v, v.next_up(), v.next_down(), v * 1e9, v * 1e13, v * 1e17, v * 1e38] {
+                assert_eq!(round(v).to_bits(), v.round().to_bits(), "{v}");
+            }
+        }
+        assert_eq!(round(-0.0).to_bits(), (-0.0f64).to_bits());
     }
 
     #[test]

@@ -15,13 +15,13 @@ pub(crate) fn is_valid_score(v: f32) -> bool {
 }
 
 /// Validates one soft confidence score: must be finite in `(0.0, 1.0]` (both before and after `f32` conversion).
-pub(crate) fn validate_score(score: f64, ctx: &str) -> Result<f32> {
+pub(crate) fn validate_score(score: f64, ctx: impl FnOnce() -> String) -> Result<f32> {
     if !(score.is_finite() && score > 0.0 && score <= 1.0) {
-        bail_fmt!("{ctx}: soft score must be finite in (0.0, 1.0], got {score}");
+        bail_fmt!("{}: soft score must be finite in (0.0, 1.0], got {score}", ctx());
     }
     let f = score as f32;
     if !is_valid_score(f) {
-        bail_fmt!("{ctx}: soft score must be finite in (0.0, 1.0] as f32, got {score}");
+        bail_fmt!("{}: soft score must be finite in (0.0, 1.0] as f32, got {score}", ctx());
     }
     Ok(f)
 }
@@ -112,7 +112,7 @@ impl SoftScoresSidecar {
                 .scores
                 .iter()
                 .enumerate()
-                .map(|(bi, &v)| validate_score(v, &format!("{shown}:{line_no} ({} box #{bi})", row.file)))
+                .map(|(bi, &v)| validate_score(v, || format!("{shown}:{line_no} ({} box #{bi})", row.file)))
                 .collect::<Result<Vec<_>>>()?;
             let map = if key.contains('/') { &mut by_rel } else { &mut by_name };
             if map.insert(key, scores).is_some() {

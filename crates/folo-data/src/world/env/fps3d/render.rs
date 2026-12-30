@@ -8,10 +8,11 @@ use super::{
 };
 use crate::image::Image;
 use crate::synthetic::math;
+use crate::synthetic::raster::{round_u8, with_avx2};
 use crate::world::boxes::FrameBox;
 use crate::world::env::{
-    PxBounds, alloc_rgb_frame, class_id_of, draw_hud_bar_u8, fill_rect_u8 as fill_rect, fog_factor,
-    lerp_rgb_u8 as lerp_rgb, put_px_u8, px_range,
+    PxBounds, alloc_rgb_frame, class_id_of, draw_hud_bar_u8, fill_rect_u8 as fill_rect, fill_rgb, floor_i32,
+    fog_factor, lerp_rgb_u8 as lerp_rgb, put_px_u8, px_range,
 };
 
 struct Camera {
@@ -41,7 +42,7 @@ struct ProjectedSprite {
 #[inline]
 fn shade_rgb(base: [u8; 3], factor: f32) -> [u8; 3] {
     let k = factor.clamp(0.0, 1.35);
-    base.map(|c| (c as f32 * k).round().clamp(0.0, 255.0) as u8)
+    base.map(|c| round_u8(c as f32 * k))
 }
 
 #[inline]
@@ -116,6 +117,83 @@ fn for_each_visible_sprite_pixel(
             if let Some(col) = sprite_pixel(sp.kind, ax, v) {
                 f(x, y, col);
             }
+        }
+    }
+}
+
+/// Pixels coloured together, so the compiler can use SIMD for the arithmetic.
+const BLOCK: usize = 16;
+
+with_avx2! {
+    /// Colours one floor row, whose first pixel looks at `at` and each next one `step` further, from the
+    /// `[even tile, odd tile, grid line]` palette.
+    fn floor_row(row: &mut [[u8; 3]], at: [f32; 2], step: [f32; 2], palette: [[u8; 3]; 3]) = floor_row_body;
+}
+
+#[inline(always)]
+fn floor_row_body(row: &mut [[u8; 3]], [mut fx, mut fy]: [f32; 2], step: [f32; 2], palette: [[u8; 3]; 3]) {
+    for px in row.chunks_mut(BLOCK) {
+        let (mut xs, mut ys, mut colour) = ([0.0f32; BLOCK], [0.0f32; BLOCK], [0i32; BLOCK]);
+        for (x, y) in xs.iter_mut().zip(&mut ys) {
+            (*x, *y) = (fx, fy);
+            fx += step[0];
+            fy += step[1];
+        }
+        for i in 0..BLOCK {
+            let (tx, ty) = (floor_i32(xs[i]), floor_i32(ys[i]));
+            let on_line = (xs[i] - (tx as f32) < 0.05) | (ys[i] - (ty as f32) < 0.05);
+            colour[i] = if on_line { 2 } else { tx.wrapping_add(ty) & 1 };
+        }
+        px.iter_mut().zip(colour).for_each(|(px, c)| *px = palette[c as usize % 3]);
+    }
+}
+
+/// Where a wall column shows its second shade.
+#[derive(Clone, Copy)]
+enum WallDetail {
+    /// Less than this far from half height.
+    Band(f32),
+    /// In the first and third quarter.
+    Stripes,
+}
+
+with_avx2! {
+    /// Colours the rows of one wall column (`column` starts at its pixel of row 0) from the `[plain, detail, seam]`
+    /// shades. The wall spans `line_h` pixels from `y_top`, both possibly outside the frame.
+    fn wall_column(
+        column: &mut [u8],
+        stride: usize,
+        rows: std::ops::Range<usize>,
+        span: [f32; 2],
+        seam: bool,
+        detail: WallDetail,
+        shades: [[u8; 3]; 3],
+    ) = wall_column_body;
+}
+
+#[inline(always)]
+fn wall_column_body(
+    column: &mut [u8],
+    stride: usize,
+    rows: std::ops::Range<usize>,
+    [y_top, line_h]: [f32; 2],
+    seam: bool,
+    detail: WallDetail,
+    shades: [[u8; 3]; 3],
+) {
+    let (band, stripes) = match detail {
+        WallDetail::Band(half) => (half, false),
+        WallDetail::Stripes => (0.0, true),
+    };
+    for y0 in rows.clone().step_by(BLOCK) {
+        let mut shade = [0i32; BLOCK];
+        for (i, shade) in shade.iter_mut().enumerate() {
+            let v = (((y0 as i32 + i as i32) as f32 - y_top) / line_h).clamp(0.0, 1.0);
+            let is_detail = ((v - 0.5).abs() < band) | (stripes & (floor_i32(v * 4.0) & 1 == 0));
+            *shade = if seam | (v < 0.07) | (v > 0.93) { 2 } else { i32::from(is_detail) };
+        }
+        for (y, shade) in (y0..rows.end).zip(shade) {
+            column[y * stride..y * stride + 3].copy_from_slice(&shades[shade as usize % 3]);
         }
     }
 }
@@ -241,31 +319,18 @@ impl Fps3dEnv {
         for y in 0..h {
             let row = &mut data[y * w * 3..(y + 1) * w * 3];
             if y < horizon {
-                row.as_chunks_mut::<3>().0.fill(lerp_rgb(
-                    [24, 30, 50],
-                    FOG_RGB,
-                    y as f32 / horizon.max(1) as f32 * 0.85,
-                ));
+                let t = y as f32 / horizon.max(1) as f32 * 0.85;
+                fill_rgb(row, lerp_rgb([24, 30, 50], FOG_RGB, t));
             } else {
                 let row_dist = (0.5 * h as f32) / ((y - horizon) as f32 + 0.5);
                 let fog = fog_factor(row_dist, 0.055);
+                let [grid, even, odd] =
+                    [[52, 62, 82], [38, 44, 58], [31, 36, 48]].map(|base| lerp_rgb(FOG_RGB, base, fog));
                 let (rlx, rly) = (cam.dir_x - cam.plane_x, cam.dir_y - cam.plane_y);
                 let step_x = row_dist * (2.0 * cam.plane_x) / w as f32;
                 let step_y = row_dist * (2.0 * cam.plane_y) / w as f32;
-                let (mut fx, mut fy) = (s.px + row_dist * rlx, s.py + row_dist * rly);
-                for px in row.as_chunks_mut::<3>().0 {
-                    let (tx, ty) = (fx.floor() as i32, fy.floor() as i32);
-                    let base = if (fx - tx as f32) < 0.05 || (fy - ty as f32) < 0.05 {
-                        [52, 62, 82]
-                    } else if (tx + ty) & 1 == 0 {
-                        [38, 44, 58]
-                    } else {
-                        [31, 36, 48]
-                    };
-                    *px = lerp_rgb(FOG_RGB, base, fog);
-                    fx += step_x;
-                    fy += step_y;
-                }
+                let start = [s.px + row_dist * rlx, s.py + row_dist * rly];
+                floor_row(row.as_chunks_mut::<3>().0, start, [step_x, step_y], [even, odd, grid]);
             }
         }
 
@@ -286,20 +351,16 @@ impl Fps3dEnv {
             let fog = fog_factor(dist, 0.055);
             let seam_x = wall_u < 0.06 || wall_u > 0.94;
             let mid_rib = (wall_u - 0.5).abs() < 0.035;
-            for y in y0..y1 {
-                let v = ((y as f32 - y_top) / line_h).clamp(0.0, 1.0);
-                let mut k = side_shade;
-                if seam_x || v < 0.07 || v > 0.93 {
-                    k *= 0.62;
-                } else if wall == 3 && (v - 0.5).abs() < 0.07 {
-                    k *= 1.28;
-                } else if wall == 2 && mid_rib {
-                    k *= 0.78;
-                } else if wall == 1 && ((v * 4.0).floor() as i32) & 1 == 0 {
-                    k *= 0.92;
-                }
-                put_px_u8(&mut data, w, x, y, lerp_rgb(FOG_RGB, shade_rgb(base_col, k), fog));
-            }
+            // One column shows at most three shades: plain, the wall type's own detail, and seam.
+            let shade = |k: f32| lerp_rgb(FOG_RGB, shade_rgb(base_col, k), fog);
+            let (detail_k, detail) = match wall {
+                3 => (1.28, WallDetail::Band(0.07)),
+                2 => (0.78, WallDetail::Band(if mid_rib { f32::INFINITY } else { 0.0 })),
+                1 => (0.92, WallDetail::Stripes),
+                _ => (1.0, WallDetail::Band(0.0)),
+            };
+            let shades = [side_shade, side_shade * detail_k, side_shade * 0.62].map(shade);
+            wall_column(&mut data[x * 3..], w * 3, y0..y1, [y_top, line_h], seam_x, detail, shades);
         }
 
         // 3. Z-buffered 3D billboards sorted back-to-front.
