@@ -140,8 +140,8 @@ fn neck_pair_on(cfg: &OmniModelConfig, seed: u64, dev: Device) -> (OmniNeck, Omn
     (mk(), mk())
 }
 
-/// Distance between neighbouring F16 values at the largest magnitude in `t`, at least the subnormal 2^-24. Tensor cores and the plain kernels
-/// round at different points, so two correct F16 results can be a few of these apart.
+/// Distance between neighbouring F16 values at the largest magnitude in `t`, at least the subnormal 2^-24. Tensor
+/// cores and the plain kernels round at different points, so two correct F16 results can be a few of these apart.
 fn f16_step(t: &Tensor) -> f32 {
     let max = to_cpu_f32(t).iter().fold(0.0f32, |m, v| m.max(v.abs()));
     (max.log2().floor() - 10.0).max(-24.0).exp2()
