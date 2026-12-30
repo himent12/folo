@@ -133,3 +133,7 @@ harness = false
 [[bench]]
 name = "vit_train"
 harness = false
+
+[[bench]]
+name = "bias_act"
+harness = false

@@ -6,7 +6,9 @@ use folo_core::{DType, Tensor, no_grad};
 use folo_nn::{Forward, Module};
 use folo_vision::model::blocks::Init;
 use folo_vision::model::v2::vit_backbone::VitBlock;
-use folo_vision::model::v2::{AifiBlock, AreaAttentionBlock, FoloV2Config, FoloV2Model};
+use folo_vision::model::v2::{
+    AifiBlock, AreaAttentionBlock, CDN_ATTN_MASK_VALUE, FoloV2Config, FoloV2Model, SparseRefineLayer,
+};
 
 use crate::common::gpu::{close_tensor, with_locked_gpu};
 
@@ -130,6 +132,7 @@ fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
             if has_8 {
                 assert!(ops.contains(&"norm_res_fwd"), "VitBlock {dt}: missing norm_res_fwd in {ops:?}");
             }
+            assert!(ops.contains(&"bias_act_fwd"), "VitBlock {dt}: missing bias_act_fwd in {ops:?}");
             assert!(ops.contains(&"gated_res_add"), "VitBlock {dt}: missing gated_res_add in {ops:?}");
             let tol = if dt == DType::F16 { 2e-2 } else { 1e-3 };
             close_tensor(&got, &want_vit, tol, tol, &format!("vit_block {dt}"));
@@ -289,6 +292,8 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
                     "{tag}: missing norm_res_bwd_dwb in {bwd_ops:?}"
                 );
             }
+            assert!(fwd_ops.contains(&"bias_act_fwd"), "{tag}: missing bias_act_fwd in {fwd_ops:?}");
+            assert!(bwd_ops.contains(&"bias_act_bwd"), "{tag}: missing bias_act_bwd in {bwd_ops:?}");
             assert!(fwd_ops.contains(&"gated_res_add"), "{tag}: missing gated_res_add in {fwd_ops:?}");
             assert!(bwd_ops.contains(&"gated_res_bwd"), "{tag}: missing gated_res_bwd in {bwd_ops:?}");
         }
@@ -367,8 +372,9 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
             if has_9 {
                 assert!(ck_fwd_ops.contains(&"norm_res_fwd"), "{mlbl}: ckpt fwd missing norm_res_fwd");
             }
+            assert!(ck_fwd_ops.contains(&"bias_act_fwd"), "{mlbl}: ckpt fwd missing bias_act_fwd");
             assert!(ck_fwd_ops.contains(&"gated_res_add"), "{mlbl}: ckpt fwd missing gated_res_add");
-            // Checkpointed backward recomputes under `with_grad` -> `vit_qkv_split` + `vit_qkv_pack_bwd` + `norm_res_train_fwd` + `gated_res_bwd`!
+            // Checkpointed backward recomputes under `with_grad` -> `vit_qkv_split` + `vit_qkv_pack_bwd` + `norm_res_train_fwd` + `bias_act_bwd` + `gated_res_bwd`!
             assert!(
                 ck_bwd_ops.contains(&"vit_qkv_split"),
                 "{mlbl}: ckpt bwd missing recompute vit_qkv_split"
@@ -385,6 +391,7 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
                 );
                 assert!(ck_bwd_ops.contains(&"norm_res_bwd_dx"), "{mlbl}: ckpt bwd missing norm_res_bwd_dx");
             }
+            assert!(ck_bwd_ops.contains(&"bias_act_bwd"), "{mlbl}: ckpt bwd missing bias_act_bwd");
             assert!(ck_bwd_ops.contains(&"gated_res_bwd"), "{mlbl}: ckpt bwd missing gated_res_bwd");
 
             let gtol = if use_amp { 5e-2 } else { 5e-4 };
@@ -633,11 +640,11 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
                 !bwd_ops.contains(&"norm_res_fwd") && !bwd_ops.contains(&"norm_res_train_fwd"),
                 "8-buf {mlbl} ckpt bwd must decompose norm_res: {bwd_ops:?}"
             );
-            // Both passes still fuse QKV/windowed FlashAttention and `gated_res_add`.
+            // Both passes still fuse QKV/windowed FlashAttention, `bias_act`, and `gated_res_add`.
             assert!(fwd_ops.contains(&"vit_qkv_split") && fwd_ops.contains(&"vit_win_unpart_fwd"));
-            assert!(fwd_ops.contains(&"gated_res_add"));
+            assert!(fwd_ops.contains(&"bias_act_fwd") && fwd_ops.contains(&"gated_res_add"));
             assert!(bwd_ops.contains(&"vit_qkv_pack_bwd") && bwd_ops.contains(&"vit_win_unpart_bwd"));
-            assert!(bwd_ops.contains(&"gated_res_bwd"));
+            assert!(bwd_ops.contains(&"bias_act_bwd") && bwd_ops.contains(&"gated_res_bwd"));
 
             let tol = if use_amp { 2e-2 } else { 5e-4 };
             close_tensor(&loss_c, &loss_r, tol, tol, &format!("8-buf ckpt loss {mlbl}"));
@@ -654,6 +661,170 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
                 }
             }
         }
+        assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
+    });
+}
+
+#[test]
+fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
+    use folo_core::with_autocast;
+
+    with_locked_gpu(|dev, ctx| {
+        let has_9 = ctx.caps().max_storage_buffers >= 9;
+        let has_f16 = folo_core::backend::computes_f16(dev);
+        let mut rng = Rng::seed(9501);
+        let (b, n, d_q, heads) = (2usize, 24usize, 192usize, 6usize);
+
+        let blk_cpu = SparseRefineLayer::new(d_q, heads, &mut Init::new(&mut Rng::seed(9502))).unwrap();
+        fill_non_zero_bias(&blk_cpu, 9503);
+        let clone_to_gpu = || {
+            let mut g = SparseRefineLayer::new(d_q, heads, &mut Init::new(&mut Rng::seed(9502))).unwrap();
+            folo_core::with_no_grad(|| {
+                for ((_, dst), (_, src)) in g.named_parameters().into_iter().zip(blk_cpu.named_parameters()) {
+                    dst.copy_from(&src).unwrap();
+                }
+            });
+            g.to_device(dev).unwrap();
+            g
+        };
+
+        let x_c = Tensor::randn([b, n, d_q], 0.0, 0.4, &mut rng);
+        let geo_c = Tensor::randn([b, n, n, 5], 0.0, 0.4, &mut rng);
+        let mut mk_v = vec![CDN_ATTN_MASK_VALUE; b * n * n];
+        for bi in 0..b {
+            for i in 0..n {
+                for j in 0..n {
+                    if (i / 6) == (j / 6) {
+                        mk_v[(bi * n + i) * n + j] = 0.0;
+                    }
+                }
+            }
+        }
+        let mask_c = Tensor::from_vec(mk_v, [b, 1, n, n]).unwrap();
+        let go_c = Tensor::randn([b, n, d_q], 0.0, 0.3, &mut rng);
+
+        // 1. CPU reference (with and without mask).
+        let run_cpu = |with_mask: bool| {
+            let xc = x_c.detach().requires_grad_();
+            let gc_in = geo_c.detach().requires_grad_();
+            let yc = blk_cpu.forward_with_geo_and_mask(&xc, &gc_in, with_mask.then_some(&mask_c)).unwrap();
+            let g = yc.backward_with(&go_c).unwrap();
+            (xc, gc_in, yc, g)
+        };
+
+        let modes: &[(bool, &str)] =
+            if has_f16 { &[(false, "F32"), (true, "AMP")] } else { &[(false, "F32")] };
+        for &with_mask in &[false, true] {
+            let (xc, gc_in, yc, gc) = run_cpu(with_mask);
+            let mask_g = with_mask.then(|| mask_c.to_device(dev).unwrap());
+            let go_g = go_c.to_device(dev).unwrap();
+
+            for &(use_amp, mlbl) in modes {
+                let blk_gpu = clone_to_gpu();
+                let xg = x_c.to_device(dev).unwrap().detach().requires_grad_();
+                let gg_in = geo_c.to_device(dev).unwrap().detach().requires_grad_();
+
+                ctx.trace_begin();
+                let yg = with_autocast(use_amp, || {
+                    blk_gpu.forward_with_geo_and_mask(&xg, &gg_in, mask_g.as_ref()).unwrap()
+                });
+                let fwd_ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+                assert_eq!(yg.dtype(), DType::F32);
+
+                ctx.trace_begin();
+                let gg = yg.backward_with(&go_g).unwrap();
+                let bwd_ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+
+                let tag = format!("sparse_layer {mlbl} mask={with_mask}");
+                assert!(fwd_ops.contains(&"vit_qkv_split"), "{tag}: missing vit_qkv_split in {fwd_ops:?}");
+                assert!(
+                    fwd_ops.contains(&"softmax_bias_mask_fwd"),
+                    "{tag}: missing softmax_bias_mask_fwd in {fwd_ops:?}"
+                );
+                if has_9 {
+                    assert!(
+                        fwd_ops.contains(&"norm_res_train_fwd"),
+                        "{tag}: missing norm_res_train_fwd in {fwd_ops:?}"
+                    );
+                    assert!(
+                        bwd_ops.contains(&"norm_res_bwd_dx"),
+                        "{tag}: missing norm_res_bwd_dx in {bwd_ops:?}"
+                    );
+                }
+                assert!(fwd_ops.contains(&"bias_act_fwd"), "{tag}: missing bias_act_fwd in {fwd_ops:?}");
+                assert!(fwd_ops.contains(&"gated_res_add"), "{tag}: missing gated_res_add in {fwd_ops:?}");
+                assert!(bwd_ops.contains(&"bias_act_bwd"), "{tag}: missing bias_act_bwd in {bwd_ops:?}");
+                assert!(bwd_ops.contains(&"gated_res_bwd"), "{tag}: missing gated_res_bwd in {bwd_ops:?}");
+                assert!(
+                    bwd_ops.contains(&"vit_qkv_pack_bwd"),
+                    "{tag}: missing vit_qkv_pack_bwd in {bwd_ops:?}"
+                );
+
+                let (ftol, gtol) = if use_amp { (2e-2, 4e-2) } else { (1e-3, 3e-3) };
+                close_tensor(&yg, &yc, ftol, ftol, &format!("{tag} fwd"));
+                close_tensor(gg.get(&xg).unwrap(), gc.get(&xc).unwrap(), gtol, gtol, &format!("{tag} dx"));
+                close_tensor(
+                    gg.get(&gg_in).unwrap(),
+                    gc.get(&gc_in).unwrap(),
+                    gtol,
+                    gtol,
+                    &format!("{tag} dgeo"),
+                );
+                for ((name, pc), (_, pg)) in
+                    blk_cpu.named_parameters().into_iter().zip(blk_gpu.named_parameters())
+                {
+                    close_tensor(
+                        gg.get(&pg).unwrap(),
+                        gc.get(&pc).unwrap(),
+                        gtol,
+                        gtol,
+                        &format!("{tag} {name}"),
+                    );
+                }
+            }
+        }
+
+        // 2. 8-buffer WebGPU adapter fallback during training: `norm_res_train_fwd` degrades cleanly to
+        //    `gated_res_add` + `layer_norm_f32` while QKV split, bias_mask_softmax, bias_act, and
+        //    gated_res_add stay fused and match CPU.
+        let _cap = StorageCapGuard(folo_gpu::set_storage_slots_cap(Some(8)));
+        let (xc, _, yc, gc) = run_cpu(false);
+        let blk_8 = clone_to_gpu();
+        let x8 = x_c.to_device(dev).unwrap().detach().requires_grad_();
+        let geo8 = geo_c.to_device(dev).unwrap().detach().requires_grad_();
+        ctx.trace_begin();
+        let y8 = blk_8.forward_with_geo_and_mask(&x8, &geo8, None).unwrap();
+        let fwd8: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        ctx.trace_begin();
+        let g8 = y8.backward_with(&go_c.to_device(dev).unwrap()).unwrap();
+        let bwd8: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        assert!(!fwd8.contains(&"norm_res_train_fwd"), "8-buf must not dispatch norm_res_train_fwd");
+        assert!(
+            fwd8.contains(&"vit_qkv_split")
+                && fwd8.contains(&"softmax_bias_mask_fwd")
+                && fwd8.contains(&"bias_act_fwd")
+                && fwd8.contains(&"gated_res_add"),
+            "8-buf fwd ops: {fwd8:?}"
+        );
+        assert!(bwd8.contains(&"bias_act_bwd") && bwd8.contains(&"gated_res_bwd"), "8-buf bwd ops: {bwd8:?}");
+        close_tensor(&y8, &yc, 1e-3, 1e-3, "8-buf sparse fwd");
+        close_tensor(g8.get(&x8).unwrap(), gc.get(&xc).unwrap(), 3e-3, 3e-3, "8-buf sparse dx");
+
+        // 3. `no_grad` inference on 8-buffer adapter: `norm_res_fwd` (8 bufs) + `bias_act_fwd` + `softmax_bias_mask_fwd` all fuse!
+        let _ng = no_grad();
+        let y_inf_c = blk_cpu.forward_with_geo(&x_c, &geo_c).unwrap();
+        ctx.trace_begin();
+        let y_inf_g =
+            blk_8.forward_with_geo(&x_c.to_device(dev).unwrap(), &geo_c.to_device(dev).unwrap()).unwrap();
+        let inf_ops: Vec<&str> = ctx.trace_end().iter().map(|o| o.name).collect();
+        assert!(
+            inf_ops.contains(&"norm_res_fwd")
+                && inf_ops.contains(&"bias_act_fwd")
+                && inf_ops.contains(&"softmax_bias_mask_fwd"),
+            "8-buf eval ops: {inf_ops:?}"
+        );
+        close_tensor(&y_inf_g, &y_inf_c, 1e-3, 1e-3, "8-buf sparse eval");
+
         assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
     });
 }

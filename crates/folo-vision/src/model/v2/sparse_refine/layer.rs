@@ -1,9 +1,9 @@
 //! Geometry-biased multi-head self-attention + 2× SiLU FFN decoder layer for [`super::SparseQueryRefiner`].
 
-use folo_core::Tensor;
+use folo_core::{DType, Tensor};
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
-use super::super::{cast_if_no_autocast, to_f32};
+use super::super::{cast_if_no_autocast, linear_no_bias_gpu, to_f32};
 use super::sample::{TopkBoxes, pairwise_box_relations, pairwise_box_relations_xyxy};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
@@ -246,6 +246,7 @@ impl SparseRefineLayer {
         let (b, k, d_q) = x.dims3()?;
         let hd = self.head_dim();
         let scale = (hd as f64).powf(-0.5) as f32;
+        let gpu_fused = x.device().is_gpu() && x.dtype() == DType::F32;
 
         // Pre-LN 1 + QKV projection.
         let h1 = layer_norm_f32(&self.norm1, x)?;
@@ -253,32 +254,99 @@ impl SparseRefineLayer {
 
         // Multi-head attention with additive geometric bias (and optional block mask) strictly in F32.
         let attn_out = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-            let head_view = |off: usize| -> folo_core::Result<Tensor> {
-                qkv.narrow(2, off, d_q)?.reshape([b, k, self.heads, hd])?.transpose(1, 2)
+            let (q, k_t, v) = if gpu_fused
+                && let Some((q_f, k_f, v_f)) = folo_gpu::try_qkv_split_heads(&qkv, self.heads)?
+            {
+                (q_f, k_f.transpose(2, 3)?, v_f)
+            } else {
+                let head_view = |off: usize| -> folo_core::Result<Tensor> {
+                    qkv.narrow(2, off, d_q)?.reshape([b, k, self.heads, hd])?.transpose(1, 2)
+                };
+                (head_view(0)?, head_view(d_q)?.transpose(2, 3)?, head_view(2 * d_q)?)
             };
-            let q = head_view(0)?;
-            let k_t = head_view(d_q)?.transpose(2, 3)?;
-            let v = head_view(2 * d_q)?;
-            let mut scores = q.matmul(&k_t)?.mul_scalar(scale)?.add(geo_bias)?;
-            if let Some(mask) = attn_mask {
-                scores = scores.add(mask)?;
-            }
-            let probs = scores.softmax(3)?;
+            let scores = q.matmul_scaled_as(&k_t, scale, DType::F32)?;
+            let probs = if gpu_fused
+                && let Some(p) = folo_gpu::try_bias_mask_softmax(&scores, geo_bias, attn_mask)?
+            {
+                p
+            } else {
+                let mut s = scores.add(geo_bias)?;
+                if let Some(mask) = attn_mask {
+                    s = s.add(mask)?;
+                }
+                s.softmax(3)?
+            };
             probs.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape([b, k, d_q])
         })?;
-        let attn_proj = lin_f32(&self.proj, &attn_out)?;
-        let t1 = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-            x.add(&attn_proj.mul(&to_f32(self.gamma1.clone())?.reshape([1, 1, d_q])?)?)
-        })?;
 
-        // Pre-LN 2 + 2× SiLU FFN + F32 LayerScale residual.
-        let h2 = layer_norm_f32(&self.norm2, &t1)?;
-        let f1 = lin_f32(&self.ffn1, &h2)?.silu()?;
+        let res_scale = |base: &Tensor, delta: &Tensor, gamma: &Tensor| -> Result<Tensor> {
+            Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
+                base.add(&delta.mul(&to_f32(gamma.clone())?.reshape([1, 1, d_q])?)?)
+            })?)
+        };
+        let finish_res =
+            |base: &Tensor, d: Tensor, b_opt: Option<&Tensor>, gamma: &Tensor| -> Result<Tensor> {
+                if let Some(y) = folo_gpu::try_gated_residual_add(base, &d, b_opt, Some(gamma), DType::F32)? {
+                    return Ok(y);
+                }
+                let d32 = match b_opt {
+                    Some(bi) => folo_core::with_autocast(false, || to_f32(d)?.add(&to_f32(bi.clone())?))?,
+                    None => to_f32(d)?,
+                };
+                res_scale(base, &d32, gamma)
+            };
+
+        // Output projection + F32 LayerScale residual 1 + Pre-LN 2.
+        let (t1, h2) = if gpu_fused {
+            let (proj_d, proj_b) =
+                linear_no_bias_gpu(&self.proj, &cast_if_no_autocast(&attn_out, self.proj.weight.dtype())?)?;
+            if let Some((Some(t1_f), h2_f)) = folo_gpu::try_norm_residual_affine(
+                x,
+                &proj_d,
+                proj_b,
+                Some(&self.gamma1),
+                self.norm2.weight.as_ref(),
+                self.norm2.bias.as_ref(),
+                self.norm2.epsilon() as f32,
+                true,
+                DType::F32,
+            )? {
+                (t1_f, h2_f)
+            } else {
+                let t1 = finish_res(x, proj_d, proj_b, &self.gamma1)?;
+                let h2 = layer_norm_f32(&self.norm2, &t1)?;
+                (t1, h2)
+            }
+        } else {
+            let attn_proj = lin_f32(&self.proj, &attn_out)?;
+            let t1 = res_scale(x, &attn_proj, &self.gamma1)?;
+            let h2 = layer_norm_f32(&self.norm2, &t1)?;
+            (t1, h2)
+        };
+
+        // 2× SiLU FFN + F32 LayerScale residual 2.
+        let f1 = if gpu_fused {
+            let (f1_d, f1_b) =
+                linear_no_bias_gpu(&self.ffn1, &cast_if_no_autocast(&h2, self.ffn1.weight.dtype())?)?;
+            if let Some(y) = folo_gpu::try_bias_act(&f1_d, f1_b, folo_gpu::BiasAct::Silu, DType::F32)? {
+                y
+            } else {
+                let pre = match f1_b {
+                    Some(bi) => folo_core::with_autocast(false, || to_f32(f1_d)?.add(&to_f32(bi.clone())?))?,
+                    None => to_f32(f1_d)?,
+                };
+                pre.silu()?
+            }
+        } else {
+            lin_f32(&self.ffn1, &h2)?.silu()?
+        };
+        if gpu_fused {
+            let (f2_d, f2_b) =
+                linear_no_bias_gpu(&self.ffn2, &cast_if_no_autocast(&f1, self.ffn2.weight.dtype())?)?;
+            return finish_res(&t1, f2_d, f2_b, &self.gamma2);
+        }
         let f2 = lin_f32(&self.ffn2, &f1)?;
-        let t2 = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-            t1.add(&f2.mul(&to_f32(self.gamma2.clone())?.reshape([1, 1, d_q])?)?)
-        })?;
-        Ok(t2)
+        res_scale(&t1, &f2, &self.gamma2)
     }
 }
 
