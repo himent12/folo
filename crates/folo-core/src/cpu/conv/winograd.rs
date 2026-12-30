@@ -6,7 +6,7 @@ use super::{ChannelEpilogue, ConvGeom, ConvInput, for_each_image};
 use crate::cpu::elementwise::SendPtr;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::gemm::apply_bias_act_avx2;
-use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, with_scratch};
+use crate::cpu::gemm::{MR, NR, gemm_packed_a_strided_b_serial, with_aligned_scratch};
 #[cfg(target_arch = "x86_64")]
 pub(super) use crate::cpu::has_avx2_fma;
 use crate::cpu::{par_for, run_par};
@@ -266,14 +266,15 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
         let optr = &optr;
         if threads > 1 && (2 * blocks <= threads || (blocks < 2 * threads && c.saturating_mul(o) >= 8192)) {
             let (cparts, vlen) = (threads.div_ceil(blocks).min(c.div_ceil(8)).max(1), XI * c * tb);
-            let mut vall = crate::cpu::alloc_uninit(blocks * vlen);
-            let vptr = &SendPtr(vall.as_mut_ptr());
+            let mut vall = crate::cpu::alloc_uninit(blocks * vlen + 16);
+            let off = vall.as_ptr().align_offset(64).min(16);
+            let vptr = &SendPtr(vall[off..].as_mut_ptr());
             par_for(blocks * cparts, &|q| {
                 let (b, ci) = (q / cparts, part_range(c, cparts, q % cparts));
                 // SAFETY: block `b`'s V is at `b * vlen`; this task owns rows `(xi, ci)`.
                 in_tx(&planes_ref[ci.clone()], ci.start, blk(b), unsafe { vptr.0.add(b * vlen) });
             });
-            let vall_ref = &vall;
+            let vall_ref = &vall[off..];
             let m_total =
                 blocks.checked_mul(XI).and_then(|v| v.checked_mul(o)).and_then(|v| v.checked_mul(tb));
             if blocks * pm < threads && c.saturating_mul(o) >= 8192 && m_total.is_some_and(|v| v <= (1 << 24))
@@ -319,7 +320,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
                     let (b, s) = (q / oparts, part_range(pm, oparts, q % oparts));
                     let (o0, o1) = (s.start * MR, (s.end * MR).min(o));
                     let v = &vall_ref[b * vlen..(b + 1) * vlen];
-                    with_scratch(XI * (o1 - o0) * tb, |m| {
+                    with_aligned_scratch(XI * (o1 - o0) * tb, |m| {
                         let m = &mut m[..XI * (o1 - o0) * tb];
                         run_winograd_gemms::<XI>(u, v, o0..o1, pm, c, tb, m);
                         out_tx(m, o0..o1, blk(b), planes_ref, optr.0);
@@ -330,7 +331,7 @@ pub(super) fn winograd_drive<const TILE: usize, const XI: usize, const MAX_MULT:
             return;
         }
         run_par(blocks, threads > 1, |b| {
-            with_scratch(XI * (c + o) * tb, |buf| {
+            with_aligned_scratch(XI * (c + o) * tb, |buf| {
                 let (v, m) = buf[..XI * (c + o) * tb].split_at_mut(XI * c * tb);
                 in_tx(planes_ref, 0, blk(b), v.as_mut_ptr());
                 run_winograd_gemms::<XI>(u, v, 0..o, pm, c, tb, m);

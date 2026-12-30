@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use super::winograd::{TileBlock, Tiles, try_transform_weights_g};
 use crate::backend::Conv2dParams;
 use crate::cpu::elementwise::SendPtr;
-use crate::cpu::gemm::{MR, NR, with_scratch};
+use crate::cpu::gemm::{MR, NR, with_aligned_scratch};
 use crate::cpu::{alloc_uninit, derived_key, f32s, has_avx2_fma, par_for, recycle, run_par, snapshot_into};
 use crate::ops::with_views_dyn;
 use crate::storage::StorageCell;
@@ -559,7 +559,7 @@ impl Grid {
                 let (o0, o1) = o_range(part, base_s, rem_s);
                 let blk = make_blk(b, tb2);
                 let v = &vall_ref[b * vlen2..b * vlen2 + STAGES * plane_stride(c, blk.tb)];
-                with_scratch(STAGES * plane_stride(o1 - o0, blk.tb), |m| {
+                with_aligned_scratch(STAGES * plane_stride(o1 - o0, blk.tb), |m| {
                     self.run_gemms(filter, v, o0..o1, blk.tb, m);
                     // SAFETY: only this task writes tiles `t0..t1` of output channels `o0..o1`.
                     if !unsafe { self.output(m, &bias[o0..o1], o0, blk, output.0, &direct) } {
@@ -584,7 +584,7 @@ impl Grid {
                 return;
             }
             let blk = make_blk(block, tb);
-            with_scratch(STAGES * (vs + max_ms), |buf| {
+            with_aligned_scratch(STAGES * (vs + max_ms), |buf| {
                 let (v, m_all) = buf.split_at_mut(STAGES * plane_stride(c, blk.tb));
                 if planes
                     .with_planes(c, h * w, |ps| {

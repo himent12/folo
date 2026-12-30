@@ -1,11 +1,12 @@
 //! AVX2+FMA kernels of the forward tile (see [`tile`](super::tile) for the order of every reduction).
 //!
-//! Scores use eight keys by eight lanes, enough independent chains to cover the FMA latency, and `P @ V` keeps as
-//! many output vectors in registers as fit. A lone query (KV-cache decode, or `N_q % 8 == 1`) has no lanes to
-//! share, so its kernels put eight keys in a vector instead. Both visit features and keys in the same order and
-//! give the same bits.
+//! Scores use twelve keys by eight lanes, so that one load of the queries serves twelve sums, more than the FMA
+//! latency needs. `P @ V` keeps as many output vectors in registers as fit. A lone query (KV-cache decode, or
+//! `N_q % 8 == 1`) has no lanes to share, so its kernels put eight keys in a vector instead. Both visit features
+//! and keys in the same order and give the same bits, except those of a NaN.
 
 use std::arch::x86_64::*;
+use std::ops::Range;
 
 use super::tile::{Lanes, QUERIES, Tile, hide_future_keys, normalise, pack_queries, sum8, value_tile};
 
@@ -116,6 +117,10 @@ fn score_tile(packed: &[Lanes], k: &[f32], scale: f32, scores: &mut [Lanes]) {
         unsafe {
             let (k, s) = (k.as_ptr().add(key * d), scores.as_mut_ptr().add(key));
             key += match n - key {
+                12.. => {
+                    score_panel::<12>(packed, k, scale, s);
+                    12
+                }
                 8.. => {
                     score_panel::<8>(packed, k, scale, s);
                     8
@@ -319,13 +324,13 @@ unsafe fn value_strip<const M: usize, const N: usize, const MASKED: bool>(
     }
 }
 
-/// [`Values`] for `M` rows, as wide as the registers allow.
+/// [`Values`] for `M` rows of the columns `cols`, as wide as the registers allow.
 ///
 /// # Safety
-/// Every pointer of `a` must cover its `M` rows, `a.keys` keys and `a.d` columns.
+/// Every pointer of `a` must cover its `M` rows, `a.keys` keys and `a.d >= cols.end` columns.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn value_rows<const M: usize>(a: &Values) {
-    let (d, mut x, all) = (a.d, 0, _mm256_set1_epi32(-1));
+unsafe fn value_rows<const M: usize>(a: &Values, cols: Range<usize>) {
+    let (mut x, d, all) = (cols.start, cols.end, _mm256_set1_epi32(-1));
     // SAFETY: every unmasked strip ends at or before `d`, and the mask covers the `d - x < 8` columns left.
     unsafe {
         while M == 1 && x + 64 <= d {
@@ -411,14 +416,21 @@ pub(super) unsafe fn run_tile(
         // first pass initialises.
         unsafe {
             match m {
-                1 => value_rows::<1>(&a),
-                2 => value_rows::<2>(&a),
-                3 => value_rows::<3>(&a),
-                4 => value_rows::<4>(&a),
-                5 => value_rows::<5>(&a),
-                6 => value_rows::<6>(&a),
-                7 => value_rows::<7>(&a),
-                _ => value_rows::<8>(&a),
+                1 => value_rows::<1>(&a, 0..d),
+                2 => value_rows::<2>(&a, 0..d),
+                3 => value_rows::<3>(&a, 0..d),
+                4 => value_rows::<4>(&a, 0..d),
+                5 => value_rows::<5>(&a, 0..d),
+                6 => value_rows::<6>(&a, 0..d),
+                7 => value_rows::<7>(&a, 0..d),
+                // Eight rows leave registers for one vector, so every product broadcasts its own weight. Six rows by
+                // two vectors and two rows by four share them, but fewer than 16 columns have no second vector.
+                _ => {
+                    let wide = d & !15;
+                    value_rows::<6>(&a, 0..wide);
+                    value_rows::<2>(&Values { w: a.w.add(6), y: a.y.add(6 * a.stride), ..a }, 0..wide);
+                    value_rows::<8>(&a, wide..d);
+                }
             }
         }
     }
@@ -440,6 +452,6 @@ pub(super) unsafe fn run_tile(
             first: false,
         };
         // SAFETY: as above for one row, over keys below `limit`.
-        unsafe { value_rows::<1>(&a) };
+        unsafe { value_rows::<1>(&a, 0..d) };
     }
 }
