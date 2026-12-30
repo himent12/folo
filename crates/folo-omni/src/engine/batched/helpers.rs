@@ -2,10 +2,11 @@
 
 use folo_core::{DType, Device, Tensor, TensorId, no_grad, with_autocast};
 use folo_gpu::ForwardPlans;
-use folo_vision::nms::{Detection, NmsConfig};
+use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
 
 use crate::error::{OmniError, Result, ensure_omni};
+use crate::model::fast_infer::PendingDetections;
 use crate::model::{FoloOmniModel, FuturePyramid, PreparedObjectPrior};
 
 use super::super::helpers::{
@@ -180,7 +181,7 @@ pub(super) fn validate_and_clone_batched_state<M: OmniModel>(
     })
 }
 
-fn pack_prior_outputs(prior: PreparedObjectPrior, next_n3: Option<Tensor>) -> Vec<Tensor> {
+pub(super) fn pack_prior_outputs(prior: PreparedObjectPrior, next_n3: Option<Tensor>) -> Vec<Tensor> {
     let mut out = Vec::with_capacity(4);
     out.extend([prior.spatial, prior.cond]);
     out.extend(prior.grounding);
@@ -188,7 +189,7 @@ fn pack_prior_outputs(prior: PreparedObjectPrior, next_n3: Option<Tensor>) -> Ve
     out
 }
 
-fn unpack_prior_outputs(
+pub(super) fn unpack_prior_outputs(
     mut outs: Vec<Tensor>,
     want_grounding: bool,
     has_next_n3: bool,
@@ -319,9 +320,9 @@ pub(super) fn decode_batched_latents<M: OmniModel>(
     })
 }
 
-/// Decode the leading `active_branches` (`<= B`) branches of `step_future` in ONE batched
-/// `decode_future_head_eval` pass using `future_head_plans`.
-pub(super) fn decode_active_branch_detections_inner(
+/// Run the detection head on the leading `active_branches` (`<= B`) branches of `step_future` in one
+/// batched pass using `future_head_plans`.
+pub(super) fn defer_active_branch_detections_inner(
     omni: &FoloOmniModel,
     device: Device,
     future_head_plans: &ForwardPlans,
@@ -329,7 +330,7 @@ pub(super) fn decode_active_branch_detections_inner(
     active_branches: usize,
     nms: &NmsConfig,
     iou_alpha: f32,
-) -> Result<Vec<Vec<Detection>>> {
+) -> Result<PendingDetections> {
     let (b, _, _, _) = expect_dims!(
         step_future.f3,
         dims4,
@@ -340,12 +341,12 @@ pub(super) fn decode_active_branch_detections_inner(
         "BatchedOmniRolloutEngine::decode_branch_detections: active_branches ({active_branches}) > batch ({b})"
     );
     if active_branches == 0 {
-        return Ok(Vec::new());
+        return Ok(PendingDetections::Ready(Vec::new()));
     }
     check_wasm_gpu_readback(device, "BatchedOmniRolloutEngine::decode_branch_detections")?;
     let input_hw = future_pyramid_pixel_hw(step_future, omni)?;
     let _ng = no_grad();
-    with_autocast(false, || -> Result<Vec<Vec<Detection>>> {
+    with_autocast(false, || -> Result<PendingDetections> {
         let sliced;
         let fp = if active_branches == b {
             step_future
@@ -354,6 +355,6 @@ pub(super) fn decode_active_branch_detections_inner(
                 map_future_pyramid(step_future, |t| Ok(t.narrow(0, 0, active_branches)?.contiguous()?))?;
             &sliced
         };
-        omni.decode_future_detections_planned(fp, input_hw, nms, iou_alpha, Some(future_head_plans))
+        omni.defer_future_detections(fp, input_hw, nms, iou_alpha, Some(future_head_plans))
     })
 }

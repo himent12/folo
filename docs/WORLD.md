@@ -1418,9 +1418,18 @@ Fused `GroupNorm + FiLM + GELU` (#977) also reduced F32 64×64 plan footprint be
 
 The next rollout step consumes device-resident state. Only the search needs host scores.
 [WorldPlanner](../crates/folo-world/src/planner/scoring.rs) groups up to 16 transitions into
-one `download_many` submission. Exhaustive search, CEM and MPPI drain the scores at each
-candidate chunk boundary. Beam search drains before pruning, so it can group action repeats
-and the two heads of a single transition. MPPI still verifies an unsampled nominal sequence.
+one `download_many` submission. CEM and MPPI drain the scores at each candidate chunk
+boundary. Beam search drains before pruning, so it can group action repeats and the two heads
+of a single transition. MPPI still verifies an unsampled nominal sequence.
+
+[Exhaustive search](../crates/folo-world/src/planner/exhaustive.rs) imagines each distinct
+action prefix once under shared noise, because a state then depends only on the actions that led
+to it. Four actions over four steps take `4 + 16 + 64 + 256 = 340` branch steps, not `4 × 256 = 1024`.
+It drains the scores after each step of the tree. Independent noise, custom scorers and searches
+over one step or that fit in one batch still roll every sequence out in full and drain at chunk
+boundaries. The search copies a prefix's recurrent memory before it branches, so a model may reuse its
+memory output buffers. `PlanResult::imagined_steps` counts the transitions of all evaluated sequences
+either way, 1024 here.
 
 Each queued pair contains the symlog reward and two termination logits. With batch width
 `B`, the queue holds at most `16 × 3 × B` F32 elements (6 KiB at B=32), excluding allocator
@@ -1466,12 +1475,33 @@ below, use two action dimensions bounded by [−1, 1] and replace parameters mat
 CEM went from 16 waits to 2 per decision, with the same 8 plan replays. Beam search
 went from 8 waits to 4. The small pixel beam difference is inconclusive on a shared GPU.
 With three actions and H=3, exhaustive search over 27 sequences in batches of 16 took
-17.60 → 14.82 ms (latent F32, 8/8). A separate continuous control case used two action
+17.60 → 14.82 ms (latent F32, 8/8), before it shared prefixes. A separate continuous control case used two action
 dimensions, 24 recurrent channels and nonzero output, modulation and memory projections.
 With H=6 and three CEM rounds of 32 samples (8 elites), pixel F16 took 174.70 → 161.30 ms
 and latent F32 took 95.83 → 82.81 ms (eight rounds of three decisions each, 36 → 3 waits).
 Both versions agreed on every action sequence, return, survival probability and branch
 count, and on warm starts and rollout state fingerprints after each round.
+
+Prefix sharing was measured separately with the exhaustive cases of the same benchmark (four actions,
+H=4, 256 sequences). `WorldPlanner::new` picks a batch of 64 for this search. The `9df079155` and
+current executables alternated for six rounds of ten decisions. Times are medians in ms per decision,
+and the change is the median of per-round ratios. Every return was identical.
+
+| Input | Precision | Batch | Full rollouts | Shared prefixes | Change | Faster rounds |
+|---|---|---:|---:|---:|---:|---:|
+| Pixel | F32 | 64 | 340.99 | 154.01 | −55% | 6/6 |
+| Pixel | F16 | 64 | 292.01 | 141.66 | −52% | 6/6 |
+| Latent | F32 | 64 | 128.86 | 61.66 | −50% | 6/6 |
+| Latent | F16 | 64 | 108.80 | 61.56 | −42% | 6/6 |
+| Pixel | F32 | 16 | 370.06 | 154.17 | −56% | 6/6 |
+| Pixel | F16 | 16 | 334.25 | 152.79 | −54% | 6/6 |
+| Latent | F32 | 16 | 155.78 | 87.56 | −50% | 6/6 |
+| Latent | F16 | 16 | 153.69 | 83.81 | −45% | 6/6 |
+
+The search waits more often because it reads the scores of every tree step: 7 times per decision
+instead of 4 at batch 64, and 22 instead of 16 at batch 16. The code of the other planners did not
+change, yet their results moved between −10% and +14% in the same runs. The cause is unknown, so treat
+changes of that size as inconclusive.
 
 ### Batched GPU evaluation (`WorldEvaluator`, `eval_batch_size = 1` vs `4` vs `8`)
 

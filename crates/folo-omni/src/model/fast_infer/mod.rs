@@ -22,8 +22,8 @@ use crate::model::{
 };
 
 pub(crate) use candidates::{
-    can_use_gpu_candidate_decode, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
-    finish_gpu_candidate_tensors, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec,
+    GpuCandidates, PendingDetections, can_use_gpu_candidate_decode, candidate_tail_slice,
+    checked_candidate_count, decode_cands_with_tail, gpu_detect_candidates_in_plan, host_tensor_to_f32_vec,
     slice_candidate_prefix,
 };
 
@@ -546,7 +546,7 @@ impl FoloOmniModel {
         inputs: &[&Tensor],
         include_backbone_ext: bool,
         run_head: impl Fn(&[&Tensor]) -> Result<HeadOutputV2>,
-    ) -> Result<Option<Vec<Vec<Detection>>>> {
+    ) -> Result<Option<GpuCandidates>> {
         if !can_use_gpu_candidate_decode(dev, nms, iou_alpha, &self.detect_head) {
             return Ok(None);
         }
@@ -570,13 +570,7 @@ impl FoloOmniModel {
         })?;
         outs.pop()
             .map(|cands| {
-                finish_gpu_candidate_tensors(
-                    &cands,
-                    spec.num_anchors,
-                    spec.head_mode,
-                    nms,
-                    self.detect_head.dfl_margin,
-                )
+                GpuCandidates::new(cands, spec.num_anchors, spec.head_mode, self.detect_head.dfl_margin)
             })
             .transpose()
     }
@@ -590,7 +584,7 @@ impl FoloOmniModel {
     ) -> Result<Option<Vec<Detection>>> {
         let dev = u8_img.device();
         let strides = self.detect_head.active_strides(true);
-        let dets = self.run_gpu_cands_plan(
+        let cands = self.run_gpu_cands_plan(
             &self.vision_plans,
             dev,
             self.weight_dtype(),
@@ -602,7 +596,7 @@ impl FoloOmniModel {
             true,
             |ins| self.forward_u8_head_eval(ins[0], dev, pixel_hw),
         )?;
-        Ok(dets.map(|mut b| b.pop().unwrap_or_default()))
+        cands.map(|c| Ok(c.download(nms)?.pop().unwrap_or_default())).transpose()
     }
 
     pub(crate) fn decode_future_detections_planned(
@@ -613,9 +607,23 @@ impl FoloOmniModel {
         iou_alpha: f32,
         plans_override: Option<&ForwardPlans>,
     ) -> Result<Vec<Vec<Detection>>> {
+        self.defer_future_detections(future, input_hw, nms, iou_alpha, plans_override)?.finish(None, nms)
+    }
+
+    /// Run the detection head on `future`. Leave sparse GPU candidates on the device so several steps can
+    /// share one download. The CPU and dense decoders have no candidate table and finish here.
+    pub(crate) fn defer_future_detections(
+        &self,
+        future: &FuturePyramid,
+        input_hw: [usize; 2],
+        nms: &NmsConfig,
+        iou_alpha: f32,
+        plans_override: Option<&ForwardPlans>,
+    ) -> Result<PendingDetections> {
+        let ready = |head: HeadOutputV2| Ok(PendingDetections::Ready(head.detections(nms, iou_alpha)?));
         let dev = future.f3.device();
         if dev.is_cpu() {
-            return Ok(self.decode_future_head_eval(future, input_hw)?.detections(nms, iou_alpha)?);
+            return ready(self.decode_future_head_eval(future, input_hw)?);
         }
         let strides = &self.detect_head.strides;
         let _ = validated_total_anchors_for_hw(input_hw, strides)?;
@@ -625,7 +633,7 @@ impl FoloOmniModel {
             let fp = FuturePyramid { f3: ins[0].clone(), f4: ins[1].clone(), f5: ins[2].clone() };
             Ok(self.detect_head.forward_with_cls_maps_mode(&fp.as_neck_features(), input_hw, true)?.0)
         };
-        if let Some(dets) = self.run_gpu_cands_plan(
+        if let Some(cands) = self.run_gpu_cands_plan(
             plans,
             dev,
             future.f3.dtype(),
@@ -637,7 +645,7 @@ impl FoloOmniModel {
             false,
             run_future_head,
         )? {
-            return Ok(dets);
+            return Ok(PendingDetections::Device(cands));
         }
         let plan_key = head_plan_key(
             self.detect_head.head_mode() == HeadMode::O2o,
@@ -650,8 +658,7 @@ impl FoloOmniModel {
         let outs = plans.run_many::<OmniError>(&plan_key, &inputs, &list_ext, |ins| {
             Ok(pack_head_tensors(run_future_head(ins)?))
         })?;
-        let head = self.unpack_head_output(outs, input_hw, strides, "decode_future_detections_planned")?;
-        Ok(head.detections(nms, iou_alpha)?)
+        ready(self.unpack_head_output(outs, input_hw, strides, "decode_future_detections_planned")?)
     }
 }
 

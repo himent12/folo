@@ -15,7 +15,7 @@ use super::super::helpers::{
     future_pyramid_weights_sig, tensor_neg_one_batch_to_images,
 };
 use super::super::rollout::OmniRolloutState;
-use super::super::{decode_symlog_rewards, download_pair_f32, map_future_pyramid, to_cpu_f32_vec};
+use super::super::{decode_symlog_rewards, map_future_pyramid, to_cpu_f32_vec};
 
 #[inline]
 pub(super) fn tensor_sig(t: &Tensor) -> (TensorId, u64) {
@@ -264,13 +264,6 @@ pub struct BatchedOmniStep {
     pub step: u64,
 }
 
-/// Active-lane decoded rewards and full-precision `f64` `(P(done), P(alive))` probabilities.
-pub(crate) struct ActiveBatchScores {
-    pub rewards: Vec<f32>,
-    pub done_probs_f64: Vec<f64>,
-    pub alive_probs_f64: Vec<f64>,
-}
-
 impl BatchedOmniStep {
     /// Number of parallel trajectories `B` in this step output.
     pub fn batch_size(&self) -> usize {
@@ -354,74 +347,6 @@ impl BatchedOmniStep {
         };
         check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_images")?;
         tensor_neg_one_batch_to_images(frames, "BatchedOmniStep::frame_images")
-    }
-
-    /// Extract active-lane `0..active_branches` rewards (only when `decode_rewards` is `true`,
-    /// otherwise filled with `0.0` without downloading or running `symexp`) and full-precision
-    /// `f64` `(P(done), P(alive))`, ignoring inactive padding slots so padded lanes never abort MPC.
-    pub(crate) fn extract_active_scores(
-        &self,
-        active_branches: usize,
-        decode_rewards: bool,
-    ) -> Result<ActiveBatchScores> {
-        let b = self.batch_size();
-        ensure_omni!(
-            active_branches <= b,
-            "BatchedOmniStep::extract_active_scores: active_branches ({active_branches}) > batch_size ({b})"
-        );
-        if active_branches == 0 {
-            return Ok(ActiveBatchScores {
-                rewards: Vec::new(),
-                done_probs_f64: Vec::new(),
-                alive_probs_f64: Vec::new(),
-            });
-        }
-        let slice_active = |t: &Tensor| -> Result<Tensor> {
-            check_wasm_gpu_readback(t.device(), "BatchedOmniStep::extract_active_scores")?;
-            Ok(if active_branches == b { t.clone() } else { t.narrow(0, 0, active_branches)? })
-        };
-        let active_rew = decode_rewards
-            .then_some(self.reward_tensor.as_ref())
-            .flatten()
-            .map(|t| {
-                ensure_omni!(
-                    t.dims() == [b, 1] || t.dims() == [b],
-                    "BatchedOmniStep: reward_tensor shape {:?} != [{b}, 1] or [{b}]",
-                    t.dims()
-                );
-                slice_active(t)
-            })
-            .transpose()?;
-        let active_done = self
-            .done_logits
-            .as_ref()
-            .map(|t| {
-                ensure_omni!(
-                    t.dims() == [b, 2],
-                    "BatchedOmniStep: done_logits shape {:?} != [{b}, 2]",
-                    t.dims()
-                );
-                slice_active(t)
-            })
-            .transpose()?;
-
-        let (rew_host, done_host) = download_pair_f32(active_rew.as_ref(), active_done.as_ref())?;
-        let rewards = match rew_host {
-            Some(vals) => decode_symlog_rewards(&vals, "BatchedOmniStep")?,
-            None => vec![0.0f32; active_branches],
-        };
-        let (done_probs_f64, alive_probs_f64) = match done_host {
-            Some(vals) => vals
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[l0, l1]| done_and_alive_probs_f64(l0, l1, "BatchedOmniStep::extract_active_scores"))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .unzip(),
-            None => (vec![0.0; active_branches], vec![1.0; active_branches]),
-        };
-        Ok(ActiveBatchScores { rewards, done_probs_f64, alive_probs_f64 })
     }
 
     fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> {

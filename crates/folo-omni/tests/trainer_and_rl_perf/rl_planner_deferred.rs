@@ -37,14 +37,16 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
     };
 
     let neural_only = neural_obj();
-    let immediate_ref = vec![
+    // A zero bonus decodes boxes alongside the scores without changing the objective. The planner's step-by-step
+    // reference is in `engine_and_planner/mpc_reference.rs`.
+    let with_boxes = vec![
         OmniPlanObjective::NeuralReward { weight: 1.0 },
         OmniPlanObjective::KeepVisible { class_name: arena_classes()[0].clone(), bonus: 0.0 },
     ];
     let run_rl_pair = |dev, use_q, bs, h, iters, f16, lbl: &str| {
         let (mut d, mut r) = (
             mk_rl(dev, use_q, bs, h, iters, f16, neural_only.clone()),
-            mk_rl(dev, use_q, bs, h, iters, f16, immediate_ref.clone()),
+            mk_rl(dev, use_q, bs, h, iters, f16, with_boxes.clone()),
         );
         let (rd, rr) = (d.train().unwrap(), r.train().unwrap());
         assert_rl_reports_close(&rd, &rr, 1e-6, lbl);
@@ -130,7 +132,7 @@ fn omni_rl_trainer_and_planner_deferred_readback_parity() {
             }
             pl.plan_from_context_frames_with_actions(&init_frames, &[Action::Discrete(0)]).unwrap()
         };
-        let (p_def, p_ref) = (run(dev, neural_only.clone()), run(dev, immediate_ref.clone()));
+        let (p_def, p_ref) = (run(dev, neural_only.clone()), run(dev, with_boxes.clone()));
         assert!(p_def.expected_return.is_finite());
         assert!((p_def.expected_return - p_ref.expected_return).abs() < 1e-6, "{label}: def vs ref return");
         assert!((p_def.survival_prob - p_ref.survival_prob).abs() < 1e-6, "{label}: def vs ref survival");

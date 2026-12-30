@@ -1296,6 +1296,26 @@ same rollout budget), TD-MPC2 policy-guided
 candidate proposals (`policy_prior_fraction`, default `0.25` when an `OmniActorCritic` is attached), and policy-prior
 `BeamSearch` guidance (`policy_prior_weight * log_pi(a | s)`, default `0.15`).
 
+**When the search waits for the GPU.** A blocking readback drains the queue, so the planner reads scores only when
+a decision needs them. Rewards, done logits and candidate boxes of an open-loop rollout stay on the device and share
+one `download_many` with the terminal critic ([`deferred.rs`](../crates/folo-omni/src/planner/deferred.rs)). The queue
+holds 16 batched steps or about 64 MiB of candidates and is emptied before the step that would exceed that. So CEM and
+MPPI wait once for a candidate set of up to 16 batched steps, counted across its chunks and action repeats, and once
+more for every further 16. Beam search waits at least once per level, and a prefix-sharing search at least once per
+batch of tree children. A policy-guided rollout also waits for the actor at each step, because the next action depends on
+it. NMS and objective scoring then run on the CPU in the original order, and only the running returns are kept. A
+non-finite score can surface after later steps have run, but the search still fails, restores the previous rollout state
+and keeps its warm start.
+
+**Exhaustive search shares prefixes.** Under shared noise a state depends only on the actions that led to it, so
+`Exhaustive` rolls out each distinct prefix once. Four actions over three steps take `4 + 16 + 64 = 84` branch steps, not
+`3 × 64 = 192`. Independent noise still rolls out every full sequence, and so does a search over one step or one that
+fits in one batch.
+
+A group of branches with one parent is encoded once at batch size one, as in beam search. GPU kernels can round
+differently at another batch size, so the returns of such a group can differ slightly from full rollouts. The largest
+differences measured so far are `1.6e-5` in F16 and `3.6e-7` in F32. They are observations, not a guaranteed bound.
+
 ### Unsupervised test-time venue adaptation (`venue_adapt`)
 Because `FoloOmniModel`, `LatentOmniModel`, and `WorldVae` use pure `GroupNorm` (zero `BatchNorm2d` layers), adapting
 to unseen lighting, camera white balance, exposure, or visual domain shift with **zero labeled frames** uses two
@@ -1329,12 +1349,19 @@ GroupNorm-native, `wasm32`-clean utilities in `crates/folo-omni/src/engine/venue
 `crates/folo-omni/src/rl/` trains an object- and memory-aware Actor-Critic (`OmniActorCritic`) directly inside
 `FoloOmniModel` / `LatentOmniModel` imagination rollouts (`BatchedOmniRolloutEngine`).
 
-When `use_future_pyramid_features = false`, the trainer can share one encoding of each intermediate
-frame between the policy and the next dynamics step. This applies to frozen pixel-space
-`FoloOmniModel` rollouts on CPU F32 with `FullEncode` and an object prior. The trainer pools policy
-features with the updated memory, then keeps only the prepared prior and the exact P3 needed for
-motion while sampling the next action. Root policy features come from replay. The final frame
-supplies bootstrap and optional curiosity features without preparing another dynamics prior.
+The trainer with `use_future_pyramid_features = false` and policy-guided `OmniPlanner` rollouts with
+`fast_future_rl_features = false` (the default) share one encoding of each intermediate frame between the
+policy and the next dynamics step
+([`policy.rs`](../crates/folo-omni/src/engine/batched/policy.rs)). This applies to frozen pixel-space
+`FoloOmniModel` rollouts with `FullEncode` and an object prior, on CPU F32 and on native GPUs. On a GPU
+the shared pass is one recorded plan. Policy features are pooled with the updated memory, and only the
+prepared prior and the exact P3 needed for motion are kept while the next action is sampled. Root policy
+features come from replay. The final frame supplies bootstrap and optional curiosity features without
+preparing another dynamics prior.
+
+Predicted rewards, done logits, candidate boxes, curiosity and target critic values share one download
+after a horizon of up to 16 steps, or about 64 MiB of candidates. A longer horizon adds a download for
+each full queue. Sampled actions are still read at each step.
 
 For batch size `B` and horizon `H`, sharing reduces full perception rows per iteration from
 `2 × B × H` to `B × (H + 1)`, excluding the unchanged reset P3 pass. Horizon one saves no work.
@@ -2293,6 +2320,43 @@ cargo run --release --bin omni-arena -- --device gpu --env both --tensor-cores
 | `BeamSearch` (`H=6, W=4, A=4 -> B=16`) | F16 | **25.72 ms (38.9 Hz)** | **29.98 ms (33.4 Hz)** | 45.01 ms (22.2 Hz) | **37.60 ms (26.6 Hz)** | 21.08 ms (47.4 Hz) |
 | `CEM` (`H=6, N=16, E=4, it=2`) | F16 | **53.29 ms (18.8 Hz)** | **64.19 ms (15.6 Hz)** | 93.71 ms (10.7 Hz) | **68.17 ms (14.7 Hz)** | 39.65 ms (25.2 Hz) |
 | `MPPI` (`H=6, N=16, it=1`) | F16 | **48.40 ms (20.7 Hz)** | **58.19 ms (17.2 Hz)** | 79.27 ms (12.6 Hz) | **59.35 ms (16.8 Hz)** | 39.92 ms (25.1 Hz) |
+
+#### 6. Shared readbacks, prefixes and perception in MPC and imagination RL
+
+`benches/imagination.rs` measures whole decisions and training iterations with object-aware rewards or a policy. The
+table compares `9df079155` with the version that [keeps scores on the device](#omniplanner--objectawarebranchscorer-object-aware--policy-guided-gpu-mpc),
+shares action prefixes and shares perception with the policy. Values are medians in ms on an RTX 4080 SUPER (Vulkan,
+Windows). The change is the median of per-round ratios, so it can differ from the ratio of the two medians.
+
+| Case (Nano, `64×64`) | F16 before | F16 after | Change | Faster rounds | F32 change | Faster rounds | Waits |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Exhaustive (`H=3`, 4 actions, batch 16), objects | 107.15 | 54.77 | **−48%** | 7/7 | −50% | 5/5 | 24 → 6 |
+| MPPI, objects | 116.75 | 82.95 | **−29%** | 6/7 | −30% | 5/5 | 18 → 1.5 |
+| CEM, objects | 185.16 | 87.28 | **−23%** | 7/7 | −17% | 5/5 | 24 → 2 |
+| CEM, 4 × 16 samples, objects | 233.97 | 191.20 | **−18%** | 7/7 | −17% | 5/5 | 48 → 2 |
+| CEM, objects and policy | 203.63 | 164.58 | −18% | 5/7 | −14% | 5/5 | 35 → 13 |
+| CEM, reward and policy | 206.37 | 186.51 | −14% | 4/7 | −12% | 3/5 | 23 → 13 |
+| RL iteration, objects | 109.81 | 86.90 | **−21%** | 7/7 | −17% | 5/5 | 32 → 16 |
+| RL iteration, reward | 91.40 | 80.45 | −11% | 6/7 | −10% | 5/5 | 16 → 16 |
+| Beam, objects | 67.18 | 67.00 | 0% | 3/7 | −6% | 4/5 | 12 → 6 |
+| RL iteration, future-pyramid features | 85.08 | 87.07 | +2% | 3/7 | 0% | 2/5 | 16 → 16 |
+| CEM, reward (control) | 157.38 | 152.65 | −2% | 5/7 | −10% | 4/5 | 2 → 2 |
+
+For CEM with objects, the median over all rounds fell from 185.16 to 87.28 ms, but the median round was only 23% faster.
+Go by the change, which compares runs made next to each other.
+
+The control dispatches the same GPU work in both versions and still moved by −10% in F32. The cause is unknown. Treat
+changes of that size as inconclusive, along with beam search and the reward-and-policy case. Two shorter F16 rechecks of
+four rounds again favored exhaustive search (−49% both times), CEM (−39% and −24%) and MPPI (−24% and −15%). The
+reward-only RL iteration read +7% and −12%, and the control −19% and −1%. F16 beam search won 12 of 33 rounds overall,
+with medians between 0% and +11%, so it may be slightly slower. Plans, returns and trained actors were bit-identical in
+every round. On the CPU with four threads, exhaustive search took 2417 → 1198 ms (4/4 rounds). CEM with a policy took
+2653 → 2549 ms (3/4), which is inconclusive.
+
+To repeat it, copy `benches/imagination.rs` and its `[[bench]]` entry to the older revision and build both with
+`cargo bench --profile fast --no-run -p folo-omni --bench imagination`. Run one case at a time with
+`--only "F16 cem objects" --samples 4` and alternate which executable goes first. Wait for an idle GPU before each pair.
+Each run makes three warmup calls and prints a fingerprint of its results.
 
 ### GPU training & validation throughput (`omni_train_speed -- --tensor-cores`, Nano)
 

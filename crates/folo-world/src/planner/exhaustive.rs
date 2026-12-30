@@ -3,18 +3,27 @@
 //!
 //! Compiles cleanly to `wasm32-unknown-unknown`.
 
+use std::ops::Range;
+
+use folo_core::{Tensor, no_grad};
 use folo_data::world::{Action, ActionSpace};
 
-use crate::batched_rollout::{BatchedRolloutEngine, BatchedRolloutState};
+use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
 use crate::error::{Result, WorldError};
 use crate::model::WorldModel;
 
 use super::cem::finalize_plan_result;
-use super::scoring::{BranchScorer, evaluate_trajectories};
+use super::scoring::{
+    BatchEvalOutput, BranchScorer, RolloutScores, TrajectoryAccumulator, evaluate_trajectories,
+};
 use super::{PlanResult, PlannerConfig, checked_pow_usize};
 
 /// Evaluate all `A^H` discrete action sequences in parallel GPU batches and return the exact
 /// highest-return trajectory (full `f64` ranking with deterministic lexicographic tie-breaking).
+///
+/// Under shared noise a state depends only on the actions that led to it, so sequences with a common prefix
+/// imagine that prefix once. If one batch holds every sequence that saves nothing, so they roll out in full, as
+/// with independent noise and custom scorers. Both report the same `imagined_steps`.
 pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
     engine: &mut BatchedRolloutEngine<W>,
     root_state: &BatchedRolloutState,
@@ -29,7 +38,25 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
     };
     let sequences = exhaustive_sequences(names.len(), config.horizon, config.max_branches)
         .map_err(WorldError::Invalid)?;
-    let eval = evaluate_trajectories(engine, root_state, &sequences, config, 0, scorer)?;
+    let share = config.horizon > 1
+        && engine.noise_mode() == BatchedNoiseMode::Shared
+        && sequences.len() > engine.batch_size();
+    let eval = if share && scorer.is_none() {
+        engine.restore_state(root_state.clone())?;
+        let out = BatchEvalOutput {
+            returns: Vec::with_capacity(sequences.len()),
+            survivals: Vec::with_capacity(sequences.len()),
+            imagined_steps: sequences
+                .len()
+                .saturating_mul(config.horizon)
+                .saturating_mul(config.action_repeat),
+        };
+        let mut tree = PrefixTree { engine, num_actions: names.len(), config, out };
+        tree.expand(0, vec![0.0], vec![1.0])?;
+        tree.out
+    } else {
+        evaluate_trajectories(engine, root_state, &sequences, config, 0, scorer)?
+    };
     let best_idx = best_branch(&eval.returns);
     finalize_plan_result(
         sequences[best_idx].clone(),
@@ -39,6 +66,91 @@ pub(crate) fn plan_exhaustive<'a, W: WorldModel>(
         eval.imagined_steps,
         "Exhaustive",
     )
+}
+
+/// Depth-first search over action prefixes, visiting leaves in lexicographic order.
+struct PrefixTree<'a, W: WorldModel> {
+    engine: &'a mut BatchedRolloutEngine<W>,
+    num_actions: usize,
+    config: &'a PlannerConfig,
+    out: BatchEvalOutput,
+}
+
+impl<W: WorldModel> PrefixTree<'_, W> {
+    /// Finish every sequence that starts with one of the `returns.len()` prefixes of length `depth`. Their
+    /// states occupy the leading engine lanes.
+    fn expand(&mut self, mut depth: usize, mut returns: Vec<f64>, mut survivals: Vec<f64>) -> Result<()> {
+        let batch = self.engine.batch_size();
+        while depth < self.config.horizon {
+            let children = returns.len() * self.num_actions;
+            if children > batch {
+                let parents = self.snapshot()?;
+                for start in (0..children).step_by(batch) {
+                    self.engine.restore_state(parents.clone())?;
+                    let range = start..(start + batch).min(children);
+                    let (r, s) = self.step(depth, range, &returns, &survivals)?;
+                    self.expand(depth + 1, r, s)?;
+                }
+                return Ok(());
+            }
+            (returns, survivals) = self.step(depth, 0..children, &returns, &survivals)?;
+            depth += 1;
+        }
+        self.out.returns.extend(returns);
+        self.out.survivals.extend(survivals);
+        Ok(())
+    }
+
+    /// State to return to once other branches have run. Memory is the model's own output tensor, and a model may
+    /// write its next output into the same buffer, so keep a copy. The engine computes the rest itself.
+    fn snapshot(&self) -> Result<BatchedRolloutState> {
+        let mut state = self.engine.fork_state();
+        if let Some(memory) = &mut state.memory {
+            let _ng = no_grad();
+            let copy = Tensor::zeros_like(memory)?;
+            copy.copy_from(memory)?;
+            *memory = copy;
+        }
+        Ok(state)
+    }
+
+    /// Imagine the given children. Child `c` continues prefix `c / num_actions` with action `c % num_actions`.
+    fn step(
+        &mut self,
+        depth: usize,
+        children: Range<usize>,
+        returns: &[f64],
+        survivals: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
+        let config = self.config;
+        let (parents, actions) = child_lanes(children.clone(), self.num_actions, self.engine.batch_size());
+        // All lanes start from the same root.
+        if depth > 0 {
+            self.engine.select_branches(&parents)?;
+        }
+        let parents = &parents[..children.len()];
+        let acc = TrajectoryAccumulator::from_initial(
+            parents.iter().map(|&p| returns[p]).collect(),
+            parents.iter().map(|&p| survivals[p]).collect(),
+            config.discount,
+            config.terminal_penalty,
+            config.survival_weighting,
+        )?;
+        let mut scores = RolloutScores::new(self.engine, acc, None);
+        scores.rollout_repeat_steps(self.engine, &actions, depth, config.action_repeat, &mut 0)?;
+        scores.finish()
+    }
+}
+
+/// Parent lane and action of each engine lane for a range of children. Spare lanes repeat the first child.
+#[doc(hidden)]
+pub fn child_lanes(children: Range<usize>, num_actions: usize, batch: usize) -> (Vec<usize>, Vec<Action>) {
+    let first = children.start;
+    children
+        .chain(std::iter::repeat(first))
+        .take(batch)
+        .map(|c| (c / num_actions, Action::Discrete((c % num_actions) as u32)))
+        .unzip()
 }
 
 /// Enumerate all discrete trajectories in lexicographic order, after checking the search budget.

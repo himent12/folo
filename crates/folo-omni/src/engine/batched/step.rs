@@ -10,30 +10,17 @@ use folo_world::{BatchedNoiseMode, SampleConfig};
 
 use crate::error::{Result, ensure_omni};
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::super::helpers::{PreparedPriorTag, make_prepared_prior_tag};
 use super::super::helpers::{
-    ensure_tight_dense, make_prev_n3_tag, prepare_action_batch_tensor, rollout_noise,
+    ensure_tight_dense, make_prepared_prior_tag, make_prev_n3_tag, prepare_action_batch_tensor, rollout_noise,
 };
 use super::super::{OmniModel, RolloutPlan, RolloutSource};
 use super::BatchedOmniRolloutEngine;
 use super::helpers::make_broadcast_root_tag;
+use super::policy::ImaginationPrior;
 use super::state::{BatchedOmniStep, BatchedPriorMode, FuturePyramidTag, PrevFutureF3Tag};
-
-/// Single-use result of encoding an intermediate imagination state. Keep only
-/// the dynamics inputs and exact P3 across actor sampling, never the pyramid.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct ImaginationPrior {
-    engine_id: u64,
-    prior: Result<crate::model::PreparedObjectPrior>,
-    next_n3: Option<Tensor>,
-    tag: PreparedPriorTag,
-    prev: Option<(folo_core::TensorId, u64)>,
-}
 
 pub(super) enum StepOverride<'a> {
     Noise(&'a Tensor),
-    #[cfg(not(target_arch = "wasm32"))]
     Perception(ImaginationPrior),
 }
 
@@ -43,60 +30,6 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             self.state.prev_n3_tag
                 == Some(make_prev_n3_tag(self.engine_id, &self.state.context, self.model.omni_model()))
         })
-    }
-
-    /// Share a full-batch policy encoding with the immediately following step.
-    /// The trainer holds no_grad and has already committed this state's memory.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn prepare_imagination(
-        &self,
-        mode: crate::OmniRlFeatureMode,
-    ) -> Result<Option<(crate::OmniRlFeatures, ImaginationPrior)>> {
-        // A custom OmniModel may have observable accessors, even for a pixel codec.
-        let Some(omni) = (&self.model as &dyn std::any::Any).downcast_ref::<crate::FoloOmniModel>() else {
-            return Ok(None);
-        };
-        let Some(injector) = &omni.object_prior else {
-            return Ok(None);
-        };
-        if !self.device.is_cpu()
-            || self.dtype != folo_core::DType::F32
-            || folo_core::is_grad_enabled()
-            || folo_core::autocast_dtype().is_some()
-            || self.prior_mode != BatchedPriorMode::FullEncode
-            || self.state.broadcast_root
-            || omni.config().latent_space
-            || omni.config().pixel_perception
-        {
-            return Ok(None);
-        }
-        let tag = make_prepared_prior_tag(&self.state.context, omni);
-        let prev = self.active_prev_n3();
-        // Leave missing/invalid P3 to the normal paired-frame extraction path.
-        if omni.config().context_len >= 2 && prev.is_none() {
-            return Ok(None);
-        }
-        let prev_sig = prev.map(super::state::tensor_sig);
-        let ctx = omni.extract_perception_context_with_prev_n3(&self.state.context, prev)?;
-        let features = crate::extract_rl_features_from_ctx_mode(&ctx, self.state.memory.as_ref(), mode)?;
-        // Surface a prior error at its original point, after sampling the action.
-        let prior = injector.prepare(&ctx, omni.dynamics.has_reward_done());
-        let next_n3 = (omni.config().context_len >= 2).then_some(ctx.n3);
-        Ok(Some((
-            features,
-            ImaginationPrior { engine_id: self.engine_id, prior, next_n3, tag, prev: prev_sig },
-        )))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn step_imagination(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-        emit_future: bool,
-        prior: Option<ImaginationPrior>,
-    ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, false, emit_future, prior.map(StepOverride::Perception))
     }
 
     /// Advance all `B` trajectories in latent space using a caller-supplied initial noise tensor
@@ -224,31 +157,21 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
                 (None, active_exact_prev_n3)
             };
             let use_future_prior = future.is_some();
-            let (prepared_prior, next_prev_feature) = {
-                #[cfg(not(target_arch = "wasm32"))]
+            let (prepared_prior, next_prev_feature) = match input {
+                Some(StepOverride::Perception(p))
+                    if p.engine_id == self.engine_id
+                        && self.prior_mode == BatchedPriorMode::FullEncode
+                        && !use_broadcast_root
+                        && p.prev == prev.map(super::state::tensor_sig)
+                        && p.tag == make_prepared_prior_tag(&self.state.context, omni) =>
                 {
-                    match input {
-                        Some(StepOverride::Perception(p))
-                            if p.engine_id == self.engine_id
-                                && self.prior_mode == BatchedPriorMode::FullEncode
-                                && !use_broadcast_root
-                                && p.prev == prev.map(super::state::tensor_sig)
-                                && p.tag == make_prepared_prior_tag(&self.state.context, omni) =>
-                        {
-                            #[cfg(test)]
-                            {
-                                self.shared_perception_hits += 1;
-                            }
-                            (Some(p.prior?), p.next_n3)
-                        }
-                        _ => self.plan_perception(future, prev, use_broadcast_root)?,
+                    #[cfg(test)]
+                    {
+                        self.shared_perception_hits += 1;
                     }
+                    (Some(p.prior?), p.next_n3)
                 }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = input;
-                    self.plan_perception(future, prev, use_broadcast_root)?
-                }
+                _ => self.plan_perception(future, prev, use_broadcast_root)?,
             };
 
             let plan = RolloutPlan {

@@ -221,42 +221,92 @@ fn download_u32_batch(ctx_opt: Option<&folo_gpu::GpuContext>, tensors: &[&Tensor
     }
 }
 
-pub(crate) fn finish_gpu_candidate_tensors(
-    cands_u32: &Tensor,
+/// Candidate boxes of one batch, still on the device.
+pub(crate) struct GpuCandidates {
+    /// One row per image: a count, then up to `num_anchors` records.
+    table: Tensor,
+    /// The leading records of every row. Rows with more candidates need a second download.
+    prefix: Tensor,
+    cap: usize,
+    row_words: usize,
     num_anchors: usize,
     mode: HeadMode,
-    nms: &NmsConfig,
     dfl_margin: u32,
-) -> Result<Vec<Vec<Detection>>> {
-    const W: usize = DETECT_RECORD_WORDS;
-    let b = cands_u32.dims()[0];
-    let (cands_slice, cap, row_words) = slice_candidate_prefix(cands_u32, num_anchors)?;
-    let cands_host = cands_slice.to_vec::<u32>()?;
-    if let Some(dets) =
-        decode_candidate_records_host(&cands_host, b, row_words, num_anchors, mode, nms, dfl_margin)?
-    {
-        return Ok(dets);
+}
+
+impl GpuCandidates {
+    pub(crate) fn new(table: Tensor, num_anchors: usize, mode: HeadMode, dfl_margin: u32) -> Result<Self> {
+        let (prefix, cap, row_words) = slice_candidate_prefix(&table, num_anchors)?;
+        Ok(Self { table, prefix, cap, row_words, num_anchors, mode, dfl_margin })
     }
 
-    let ctx_opt = folo_gpu::context_for(cands_u32.device());
-    let mut overflow_tensors = Vec::new();
-    for (i, row) in cands_host.chunks_exact(row_words).enumerate() {
-        let n = row[0] as usize;
-        ensure_omni!(n <= num_anchors, "detect_candidates: {n} candidates for {num_anchors} anchors");
-        if n > cap {
-            overflow_tensors.push(cands_u32.narrow(0, i, 1)?.narrow(1, row_words, W * (n - cap))?);
+    /// Download the candidates now and suppress duplicates on the host.
+    pub(crate) fn download(&self, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
+        self.decode(&self.prefix.to_vec::<u32>()?, nms)
+    }
+
+    /// `host` holds the downloaded `prefix`.
+    fn decode(&self, host: &[u32], nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
+        let (batch, rw) = (self.table.dims()[0], self.row_words);
+        if let Some(dets) =
+            decode_candidate_records_host(host, batch, rw, self.num_anchors, self.mode, nms, self.dfl_margin)?
+        {
+            return Ok(dets);
+        }
+        let counts = host
+            .chunks_exact(rw)
+            .map(|row| checked_candidate_count(row, self.num_anchors, "detect_candidates"))
+            .collect::<Result<Vec<_>>>()?;
+        let mut tails = Vec::new();
+        for (i, &n) in counts.iter().enumerate().filter(|&(_, &n)| n > self.cap) {
+            tails.extend(candidate_tail_slice(&self.table.narrow(0, i, 1)?, n, self.cap, rw)?);
+        }
+        let ctx = folo_gpu::context_for(self.table.device());
+        let mut tails = download_u32_batch(ctx.as_ref(), &tails.iter().collect::<Vec<_>>())?.into_iter();
+        Ok(host
+            .chunks_exact(rw)
+            .zip(counts)
+            .map(|(row, n)| {
+                let tail = (n > self.cap).then(|| tails.next().expect("overflow tail"));
+                decode_cands_with_tail(row, tail.as_deref(), n, self.cap, self.mode, nms, self.dfl_margin)
+            })
+            .collect())
+    }
+}
+
+/// Detections of one batch: decoded, or a candidate table that can share a later download.
+pub(crate) enum PendingDetections {
+    Ready(Vec<Vec<Detection>>),
+    Device(GpuCandidates),
+}
+
+impl PendingDetections {
+    /// Tensor to download before [`Self::finish`], unless the detections are ready.
+    pub(crate) fn device_prefix(&self) -> Option<&Tensor> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Device(c) => Some(&c.prefix),
         }
     }
-    let refs: Vec<&Tensor> = overflow_tensors.iter().collect();
-    let mut tail_iter = download_u32_batch(ctx_opt.as_ref(), &refs)?.into_iter();
-    Ok(cands_host
-        .chunks_exact(row_words)
-        .map(|row| {
-            let n = row[0] as usize;
-            let tail = (n > cap).then(|| tail_iter.next().expect("overflow tail"));
-            decode_cands_with_tail(row, tail.as_deref(), n, cap, mode, nms, dfl_margin)
-        })
-        .collect())
+
+    /// Device memory held until [`Self::finish`].
+    pub(crate) fn device_bytes(&self) -> usize {
+        match self {
+            Self::Ready(_) => 0,
+            Self::Device(c) => c.table.numel() * size_of::<u32>(),
+        }
+    }
+
+    /// `prefix` is the host copy of [`Self::device_prefix`]. Without one, download it here.
+    pub(crate) fn finish(self, prefix: Option<&Tensor>, nms: &NmsConfig) -> Result<Vec<Vec<Detection>>> {
+        match self {
+            Self::Ready(dets) => Ok(dets),
+            Self::Device(c) => match prefix {
+                Some(host) => c.decode(&host.to_vec::<u32>()?, nms),
+                None => c.download(nms),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +385,49 @@ mod tests {
         );
     }
 
+    /// Rows past the first readback fetch their tails, wherever the prefix came from.
+    #[test]
+    fn deferred_candidates_match_immediate_decoding_with_overflow() {
+        use super::{GpuCandidates, OMNI_CANDIDATE_READBACK, PendingDetections, decode_one_image_records};
+
+        let anchors = OMNI_CANDIDATE_READBACK + 40;
+        let nms = NmsConfig { conf: 0.1, iou: 0.5, ..Default::default() };
+        let mut table = Vec::new();
+        let mut want = Vec::new();
+        for (row, n) in
+            [anchors, 3, 0, OMNI_CANDIDATE_READBACK, OMNI_CANDIDATE_READBACK + 1].into_iter().enumerate()
+        {
+            // The best boxes come last, so losing a tail would change the result.
+            let records: Vec<u32> = (0..n)
+                .flat_map(|i| {
+                    let (x, score) = ((i % 37) as f32 * 9.0, 0.2 + 0.7 * i as f32 / n as f32);
+                    make_record(i as u32, (i % 3) as u32, score, x, row as f32, x + 8.0, row as f32 + 8.0)
+                })
+                .collect();
+            want.push(decode_one_image_records(&records, HeadMode::O2m, &nms, 0));
+            table.push(n as u32);
+            table.extend(&records);
+            table.resize((row + 1) * (1 + 7 * anchors), u32::MAX);
+        }
+        let table = Tensor::from_vec(table, [want.len(), 1 + 7 * anchors]).unwrap();
+        let mut devices = vec![folo_core::Device::Cpu];
+        devices.extend(crate::test_util::gpu());
+        for dev in devices {
+            let table = table.to_device(dev).unwrap();
+            let pending = || {
+                PendingDetections::Device(
+                    GpuCandidates::new(table.clone(), anchors, HeadMode::O2m, 0).unwrap(),
+                )
+            };
+            let host = pending().device_prefix().unwrap().to_device(folo_core::Device::Cpu).unwrap();
+            assert_eq!(pending().device_bytes(), 4 * table.numel());
+            assert_eq!(pending().finish(Some(&host), &nms).unwrap(), want);
+            assert_eq!(pending().finish(None, &nms).unwrap(), want);
+        }
+        let bad = Tensor::from_vec(vec![9u32; 1 + 7 * 8], [1, 1 + 7 * 8]).unwrap();
+        assert!(GpuCandidates::new(bad, 8, HeadMode::O2m, 0).unwrap().download(&nms).is_err());
+    }
+
     #[test]
     fn gpu_sparse_iou_fusion_preserves_first_class_tie_breaking_vs_dense() {
         let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
@@ -391,11 +484,12 @@ mod tests {
                 )
                 .unwrap()
                 .expect("GPU detect_candidates supported");
-                let sparse =
-                    super::finish_gpu_candidate_tensors(&cands, num_anchors, HeadMode::O2m, cfg, dfl_margin)
-                        .unwrap()
-                        .pop()
-                        .unwrap();
+                let sparse = super::GpuCandidates::new(cands, num_anchors, HeadMode::O2m, dfl_margin)
+                    .unwrap()
+                    .download(cfg)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
                 assert_eq!(
                     (dense.len(), sparse.len(), sparse[0].class, dense[0].class, sparse[0].bbox),
                     (1, 1, 0, 0, dense[0].bbox)
