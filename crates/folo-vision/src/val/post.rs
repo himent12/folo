@@ -193,6 +193,14 @@ impl<'a> Post<'a> {
             };
         }
         let Predicted { mut dets, meta, truths, .. } = current;
+        if dets.len() != meta.len() || dets.len() != truths.len() {
+            return Err(Error::Dataset(format!(
+                "validation batch size mismatch: {} detection lists, {} image metas, {} truth lists",
+                dets.len(),
+                meta.len(),
+                truths.len()
+            )));
+        }
         if self.index < cfg.samples || cfg.keep_detections {
             for (i, dets_i) in dets.iter().enumerate() {
                 let meta = &meta[i];
@@ -227,14 +235,11 @@ impl<'a> Post<'a> {
         for (dets_i, m) in dets.iter_mut().zip(&meta) {
             clip_to_image_in_place(dets_i, m);
         }
-        let diag_ids: Vec<Option<String>> = if cfg.eval.record_diagnostics {
+        let diag_ids: Vec<String> = if cfg.eval.record_diagnostics {
             meta.iter()
                 .map(|m| {
-                    Some(
-                        ds.image_path(m.index)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| format!("image_{}", m.index)),
-                    )
+                    ds.image_path(m.index)
+                        .map_or_else(|| format!("image_{}", m.index), |p| p.display().to_string())
                 })
                 .collect()
         } else {
@@ -244,7 +249,7 @@ impl<'a> Post<'a> {
             .iter()
             .zip(&truths)
             .enumerate()
-            .map(|(i, (d, t))| (diag_ids.get(i).and_then(Option::as_deref), d.as_slice(), t.as_slice()))
+            .map(|(i, (d, t))| (diag_ids.get(i).map(String::as_str), d.as_slice(), t.as_slice()))
             .collect();
         self.ev.add_batch_par(&batch);
         Ok(())

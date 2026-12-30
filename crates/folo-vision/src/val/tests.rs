@@ -690,59 +690,85 @@ fn iou_pairs_subnormal_floor_falls_back_to_device_iou_bit_exact() {
     assert_eq!(validate_counted_inner(ValModel::V2(&model), dataset_n(2, 2317), &cfg).unwrap().1, 0);
 }
 
-#[test]
-fn deepened_pipeline_preserves_parity_for_diagnostics_hflip_edges_and_adaptive_views() {
-    let ds = dataset_n(12, 42);
+/// Results must not depend on how images fall into batches: `batch` images at a time with loader
+/// workers against one at a time without them.
+fn batch_parity<R: PartialEq + std::fmt::Debug>(
+    images: usize,
+    cfg: &ValConfig,
+    run: impl Fn(&Detector, Arc<dyn Dataset>, &ValConfig) -> R,
+) -> R {
+    let ds = dataset_n(images, 42);
     let model = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
     model.eval();
     let detector = Detector::from(model);
+    let batched = run(&detector, ds.clone(), cfg);
+    let single = run(&detector, ds, &ValConfig { batch: 1, workers: 0, ..cfg.clone() });
+    assert_eq!(batched, single);
+    batched
+}
 
-    // Multi-batch single-view with record_diagnostics enabled: batch=4 (parallel add_batch_par)
-    // must be bit-identical to batch=1 (serial path) including diagnostics indices and IDs.
-    let mut diag_cfg = ValConfig {
-        samples: 4,
-        keep_detections: true,
-        workers: 2,
-        eval: EvalConfig::with_diagnostics(),
-        ..ValConfig::new(64, 4)
-    };
-    diag_cfg.nms.conf = 0.001;
-    diag_cfg.nms.max_det = 20;
-    let res_b4 = validate_detector(&detector, ds.clone(), &diag_cfg).unwrap();
-    let res_b1 =
-        validate_detector(&detector, ds.clone(), &ValConfig { batch: 1, workers: 0, ..diag_cfg }).unwrap();
-    assert_eq!(res_b4.report.image_diagnostics.len(), ds.len());
-    assert_eq!(
-        res_b4.report.image_diagnostics.iter().map(|d| d.image_index).collect::<Vec<_>>(),
-        (0..ds.len() as u64).collect::<Vec<_>>()
+#[test]
+fn batched_validation_with_diagnostics_matches_batch_one() {
+    // Four images with diagnostics on are enough for the parallel path of `add_batch_par`.
+    let mut cfg = val_cfg(64, 4, 2, 0.001, Some(20));
+    (cfg.samples, cfg.eval) = (3, EvalConfig::with_diagnostics());
+    let (report, samples, detections) = batch_parity(6, &cfg, |m, ds, cfg| {
+        let r = validate_detector(m, ds, cfg).unwrap();
+        (r.report, r.samples, r.detections)
+    });
+    assert!(report.image_diagnostics.iter().map(|d| d.image_index).eq(0..6));
+    assert_eq!((samples.len(), detections.len()), (3, 6));
+    assert!(
+        detections[..4].iter().map(|(_, d)| d.len()).sum::<usize>() >= 32,
+        "too few for the parallel path"
     );
-    assert_eq!(
-        (res_b4.report, res_b4.samples, res_b4.detections),
-        (res_b1.report, res_b1.samples, res_b1.detections)
-    );
+}
 
-    // tta_hflip single-view across 6 batches (exercises deepened sync_channel(3) with 2 msgs/batch).
-    let hflip_b2 = val_cfg(64, 2, 2, 0.001, Some(12)).with_tta_hflip(true);
-    let hflip_b1 = val_cfg(64, 1, 0, 0.001, Some(12)).with_tta_hflip(true);
-    let hf2 = validate_detector(&detector, ds.clone(), &hflip_b2).unwrap();
-    let hf1 = validate_detector(&detector, ds.clone(), &hflip_b1).unwrap();
-    assert_eq!((hf2.report, hf2.detections), (hf1.report, hf1.detections));
+#[test]
+fn batched_hflip_validation_matches_batch_one() {
+    let cfg = val_cfg(64, 2, 2, 0.001, Some(12)).with_tta_hflip(true);
+    batch_parity(4, &cfg, |m, ds, cfg| {
+        let r = validate_detector(m, ds, cfg).unwrap();
+        (r.report, r.detections)
+    });
+}
 
-    // Views::Edges across 6 batches (exercises recycled u8 buffers with sync_channel(3)).
-    let edges_b2 = val_cfg(64, 2, 2, 0.001, Some(12));
-    let edges_b1 = val_cfg(64, 1, 0, 0.001, Some(12));
-    let e2 = validate_refined_edges_detector(&detector, ds.clone(), &edges_b2).unwrap();
-    let e1 = validate_refined_edges_detector(&detector, ds.clone(), &edges_b1).unwrap();
-    assert_eq!((e2.report, e2.detections), (e1.report, e1.detections));
+#[test]
+fn batched_edge_validation_matches_batch_one() {
+    batch_parity(4, &val_cfg(64, 2, 2, 0.001, Some(12)), |m, ds, cfg| {
+        let r = validate_refined_edges_detector(m, ds, cfg).unwrap();
+        (r.report, r.detections)
+    });
+}
 
-    // Multi-batch adaptive pyramid & adaptive pair with tta_hflip (exercises adaptive choices/requests
-    // handshake across 6 batches under deepened sync_channel(3)).
-    let sides = [32, 64, 96, 128];
-    let (ap2, c2) = validate_adaptive_pyramid_detector(&detector, ds.clone(), &hflip_b2, sides).unwrap();
-    let (ap1, c1) = validate_adaptive_pyramid_detector(&detector, ds.clone(), &hflip_b1, sides).unwrap();
-    assert_eq!((c2, ap2.report, ap2.detections), (c1, ap1.report, ap1.detections));
+#[test]
+fn batched_adaptive_pyramid_validation_matches_batch_one() {
+    let cfg = val_cfg(64, 2, 2, 0.001, Some(12)).with_tta_hflip(true);
+    batch_parity(4, &cfg, |m, ds, cfg| {
+        let (r, full) = validate_adaptive_pyramid_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
+        (r.report, r.detections, full)
+    });
+}
 
-    let (pair2, pc2) = validate_adaptive_pair_detector(&detector, ds.clone(), &hflip_b2, sides).unwrap();
-    let (pair1, pc1) = validate_adaptive_pair_detector(&detector, ds, &hflip_b1, sides).unwrap();
-    assert_eq!((pc2, pair2.report, pair2.detections), (pc1, pair1.report, pair1.detections));
+#[test]
+fn batched_adaptive_pair_validation_matches_batch_one() {
+    let cfg = val_cfg(64, 2, 2, 0.001, Some(12)).with_tta_hflip(true);
+    batch_parity(4, &cfg, |m, ds, cfg| {
+        let (r, used) = validate_adaptive_pair_detector(m, ds, cfg, [32, 64, 96, 128]).unwrap();
+        (r.report, r.detections, used)
+    });
+}
+
+#[test]
+fn post_rejects_a_batch_whose_lists_disagree() {
+    let (ds, cfg) = (dataset_n(1, 5), val_cfg(64, 1, 0, 0.25, None));
+    let meta = folo_data::ImageMeta { index: 0, orig_size: [64, 64], ratio: [1., 1.], pad: [0., 0.] };
+    for truths in [vec![], vec![Vec::new(); 2]] {
+        let most = AtomicUsize::new(0);
+        let mut post = Post::new(Evaluator::new(2), &most);
+        let images = Outputs::Host(vec![(Vec::new(), Vec::new())]);
+        let err = post.add(make_decoded(images, None, 2, truths, meta), &*ds, &cfg).unwrap_err();
+        assert!(matches!(err, Error::Dataset(_)), "{err}");
+        assert_eq!(post.ev.num_images(), 0);
+    }
 }

@@ -1,5 +1,5 @@
-//! COCO-scale Evaluator (`add_image` vs `add_batch_par` + `compute`) and dense Soft-NMS / DIoU-NMS
-//! microbenchmarks. Run with `cargo bench -p folo-vision --bench eval_bench`.
+//! COCO-scale Evaluator (`add_image` vs `add_batch_par` + `compute`) and Soft-NMS / DIoU-NMS
+//! microbenchmarks on spread-out and clustered boxes. Run with `cargo bench -p folo-vision --bench eval_bench`.
 
 mod common;
 
@@ -119,4 +119,24 @@ fn main() {
     bench("diou_nms batched 8400 boxes, agnostic, max 300", 51, || {
         batched_nms_with_kind(&boxes_8400, &scores_8400, &classes_8400, 0.7, 0.0, 300, true, NmsKind::Diou)
     });
+
+    // Clusters of 20 near-duplicates, like raw detector output around each object. Most pairs in the boxes
+    // above are disjoint and skip the decay. Here every winner decays its whole cluster.
+    for n in [300usize, 1000usize] {
+        let mut boxes: Vec<Xyxy> = Vec::with_capacity(n);
+        while boxes.len() < n {
+            let object = bbox(&mut rng, 640.0, 40.0, 240.0);
+            boxes.extend((0..20).map(|_| jitter(&mut rng, &object, 0.1)));
+        }
+        let scores: Vec<f32> = (0..n).map(|_| rng.range(0.05, 0.99)).collect();
+        for (kind, sigma) in [("linear", None), ("gaussian", Some(0.5))] {
+            let kept = soft_nms_sorted(&boxes, &scores, 0.5, 0.001, sigma, n);
+            let decayed = kept.iter().filter(|&&(i, s)| s < scores[i]).count();
+            assert!(decayed * 2 > kept.len(), "{kind}: only {decayed} of {} boxes decayed", kept.len());
+            bench(&format!("soft_nms {kind} ({n} clustered, 1 cls)"), 31, || {
+                soft_nms_sorted(&boxes, &scores, 0.5, 0.001, sigma, 300)
+            });
+        }
+        bench(&format!("diou_nms_sorted ({n} clustered, 1 cls)"), 51, || diou_nms_sorted(&boxes, 0.7, 300));
+    }
 }

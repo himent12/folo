@@ -653,3 +653,40 @@ fn soft_nms_and_diou_avx2_match_naive_reference_bit_exact() {
         }
     }
 }
+
+#[test]
+fn diou_nms_non_finite_boxes_match_reference() {
+    const BAD: [f32; 3] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let mut s = 0xD10F_1217u64;
+    let mut boxes: Vec<Xyxy> = (0..60)
+        .map(|_| {
+            let (x, y) = (lcg(&mut s) * 60.0, lcg(&mut s) * 60.0);
+            b(x, y, x + 10.0 + lcg(&mut s) * 30.0, y + 10.0 + lcg(&mut s) * 30.0)
+        })
+        .collect();
+    // Each bad value in each coordinate, from the top-scoring box (a non-finite winner) onward.
+    for (k, bx) in boxes.iter_mut().step_by(4).take(12).enumerate() {
+        let v = BAD[k % 3];
+        match k / 3 {
+            0 => bx.x1 = v,
+            1 => bx.y1 = v,
+            2 => bx.x2 = v,
+            _ => bx.y2 = v,
+        }
+    }
+    boxes.push(b(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY));
+    let scores: Vec<f32> = (0..boxes.len()).map(|i| 0.99 - i as f32 * 0.01).collect();
+    let classes: Vec<u32> = (0..boxes.len()).map(|i| (i % 2) as u32).collect();
+    for thr in [-0.2f32, 0.0, 0.45] {
+        for agnostic in [false, true] {
+            for own in [false, true] {
+                let n = boxes.len();
+                assert_eq!(
+                    kernel::batched_nms_inner(&boxes, &scores, &classes, thr, n, agnostic, own, true),
+                    naive_batched_ref(&boxes, &scores, &classes, thr, n, agnostic, own, true),
+                    "thr={thr} agnostic={agnostic} own={own}"
+                );
+            }
+        }
+    }
+}

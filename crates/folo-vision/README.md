@@ -142,7 +142,7 @@ and `train_step`.
 | `model` | The CPU forward pass (unfused and fused), `predict_raw` and the predictor | |
 | `tracking` | CPU ByteTracker update p50/p95 over 300-frame moving, ambiguous and missed-detection sequences with 4 to 300 objects. Excludes inference and input generation. | |
 | `post` | Decode + NMS, the `o2o` top-k, batched NMS, RGB box refinement, the assigner and the evaluator. Append `-- --edges` to time only RGB refinement on 1 to 32 boxes, or `-- --dense` to replay multi-label CPU post-processing on trained outputs. | For `--dense`, set `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_IMAGES`. Add `FOLO_BENCH_E2E=1` to time the complete predictor too. |
-| `eval_bench` | COCO-scale `Evaluator` (`add_image` vs `add_batch_par` at batch 32 / 5000, default / `coco_compatible` / `record_diagnostics`, `compute`) and dense Soft-NMS / DIoU-NMS throughput | |
+| `eval_bench` | COCO-scale `Evaluator` (`add_image` vs `add_batch_par` at batch 32 / 5000, default / `coco_compatible` / `record_diagnostics`, `compute`) and Soft-NMS / DIoU-NMS throughput on spread-out and clustered boxes | |
 | `loss` | `assign_batch`, the loss forward, forward + backward, on the CPU (`FOLO_BENCH_GPU_STAL=1`: paired GPU `stal_min_px=16` vs host fallback, `FOLO_BENCH_GPU_IGNORE=1`: GPU MAL with 0, 8 and 32 uncertain boxes per image) | GPU (optional) |
 | `gpu_profile` | The GPU time of a fused inference forward, dispatch by dispatch | GPU |
 | `kd_step` | The distillation term of one COCO batch: the tensor path against the fused kernel (`FOLO_GPU_PROFILE=1` for per-kernel timings) or raw P5 affinity at 480/640/800 pixels (`FOLO_BENCH_VFM=1`) | GPU |

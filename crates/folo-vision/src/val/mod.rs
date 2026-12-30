@@ -437,11 +437,10 @@ fn validate_views(
         .enumerate()
         .map(|(i, (size, mirror))| make_loader(size, i + 1).map(|loader| (loader, mirror)))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    // Depth 3 lets GPU forward, GPU->CPU download, and CPU NMS+Evaluator overlap without
-    // stalling the GPU while keeping in-flight batch memory bounded. Adaptive multi-view
-    // replies stay deadlock-free because `choices` is unbounded and `post` drains `rx`
-    // continuously without blocking on the forward thread.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(3);
+    // Every queued batch holds its decoded outputs on the device, which `auto_batch` does not
+    // budget. Depth 1 already overlaps scoring with the next forward passes at up to three batches
+    // in flight (measured in docs/notes/hill/trainer-data.md).
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Decoded>(1);
     let (most, gpu_ctx) = (AtomicUsize::new(0), folo_gpu::context_for(device));
     let fixed = views.map_or(1, ViewSet::fixed_count);
     let (ev, samples, kept, from_pairs, used) = std::thread::scope(|scope| -> Result<_> {

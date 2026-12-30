@@ -245,6 +245,16 @@ fn suppress_diou_scalar(
     }
 }
 
+/// AVX2 form of [`suppress_diou_scalar`]: a vector overlap test picks the boxes that reach the exact
+/// `f64` DIoU check.
+///
+/// # Safety
+/// - The CPU must support AVX2.
+/// - Every `soa` slice must hold at least `sup.len()` elements, because the vector loads are unchecked.
+///
+/// The result matches the scalar form only for finite boxes and a finite `iou_thr >= 0`, and `own`,
+/// when given, must be as long as `sup`. Breaking either rule gives wrong output or a panic, not
+/// undefined behaviour.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn suppress_diou_avx2(
@@ -263,6 +273,8 @@ unsafe fn suppress_diou_avx2(
     }
     let area_a = (ax2 - ax1) * (ay2 - ay1);
     let n = sup.len();
+    debug_assert!([soa.x1, soa.y1, soa.x2, soa.y2].iter().all(|s| s.len() >= n), "SoA shorter than sup");
+    debug_assert!(own.as_ref().is_none_or(|o| o.len() == n), "own and sup lengths differ");
     let (vax1, vay1, vax2, vay2) = (
         _mm256_set1_ps(a.x1),
         _mm256_set1_ps(a.y1),
@@ -371,7 +383,8 @@ fn suppress_prefix(
             if diou {
                 #[cfg(target_arch = "x86_64")]
                 if use_avx2 && iou_thr >= 0.0 {
-                    // SAFETY: AVX2 support detected above, and all inputs are finite with non-negative threshold.
+                    // SAFETY: AVX2 support detected above, and `soa` was sliced to `sup.len()`. All inputs
+                    // are finite with a non-negative threshold, so the result matches the scalar form.
                     unsafe { suppress_diou_avx2(&bi, soa, iou_thr, kp, sup, own) };
                     return;
                 }

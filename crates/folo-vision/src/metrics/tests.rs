@@ -385,3 +385,90 @@ fn add_batch_par_matches_serial_bit_exact() {
     empty.add_batch_par(&[]);
     assert_eq!((empty.num_images(), empty.num_preds), (0, 0));
 }
+
+/// Confusion matrix straight from its definition: repeatedly match the free pair with the highest IoU,
+/// the earlier truth and then the earlier prediction winning ties. Shares no code with `metrics`.
+fn confusion_ref(nc: usize, cfg: &EvalConfig, preds: &[Detection], truths: &[Truth]) -> Vec<u64> {
+    let iou = |a: &Xyxy, b: &Xyxy| -> f32 {
+        if ![a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
+        let area = |r: &Xyxy| (r.x2 - r.x1).max(0.0) * (r.y2 - r.y1).max(0.0);
+        let inter = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0) * (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0);
+        let union = area(a) + area(b) - inter;
+        if union > 0.0 { inter / union } else { 0.0 }
+    };
+    let kept: Vec<&Detection> = preds.iter().filter(|p| p.score > cfg.confusion_conf).collect();
+    let (mut free_t, mut free_p) = (vec![true; truths.len()], vec![true; kept.len()]);
+    let mut m = vec![0u64; (nc + 1) * (nc + 1)];
+    loop {
+        let mut best: Option<(f32, usize, usize)> = None;
+        for (g, t) in truths.iter().enumerate().filter(|&(g, _)| free_t[g]) {
+            for (k, p) in kept.iter().enumerate().filter(|&(k, _)| free_p[k]) {
+                let v = iou(&p.bbox, &t.bbox);
+                if v > cfg.confusion_iou && best.is_none_or(|(bv, ..)| v > bv) {
+                    best = Some((v, g, k));
+                }
+            }
+        }
+        let Some((_, g, k)) = best else { break };
+        (free_t[g], free_p[k]) = (false, false);
+        m[kept[k].class as usize * (nc + 1) + truths[g].class as usize] += 1;
+    }
+    for (t, _) in truths.iter().zip(&free_t).filter(|&(_, &free)| free) {
+        m[nc * (nc + 1) + t.class as usize] += 1;
+    }
+    for (p, _) in kept.iter().zip(&free_p).filter(|&(_, &free)| free) {
+        m[p.class as usize * (nc + 1) + nc] += 1;
+    }
+    m
+}
+
+#[test]
+fn confusion_matches_independent_reference() {
+    let nc = 5usize;
+    let mut rng = folo_core::rng::Rng::seed(0xC0F_0510);
+    // A coarse grid of equal boxes makes equal IoUs common. One box in eight is invalid.
+    let mk_box = |rng: &mut folo_core::rng::Rng| {
+        let (x, y) = ((rng.next_u64() % 5) as f32 * 5., (rng.next_u64() % 5) as f32 * 5.);
+        match rng.next_u64() % 32 {
+            0 => Xyxy::new(f32::NAN, y, x + 20., y + 20.),
+            1 => Xyxy::new(x, y, f32::INFINITY, y + 20.),
+            2 => Xyxy::new(x + 20., y, x, y + 20.),
+            3 => Xyxy::new(x, y, x, y + 20.),
+            _ => Xyxy::new(x, y, x + 20., y + 20.),
+        }
+    };
+    // Image shapes reach the empty, single-prediction, single-truth and general paths.
+    let shapes = [(0, 3), (4, 0), (1, 5), (6, 1), (1, 1), (8, 6), (12, 9), (20, 12)];
+    let images: Vec<(Vec<Detection>, Vec<Truth>)> = (0..64)
+        .map(|i| {
+            let (np, nt) = shapes[i % shapes.len()];
+            let preds = (0..np)
+                .map(|_| Detection {
+                    bbox: mk_box(&mut rng),
+                    score: [-0.5, 0.0, 0.1, 0.25, 0.6, 0.9, f32::NAN][(rng.next_u64() % 7) as usize],
+                    class: (rng.next_u64() % nc as u64) as u32,
+                })
+                .collect();
+            let truths = (0..nt)
+                .map(|_| Truth { bbox: mk_box(&mut rng), class: (rng.next_u64() % nc as u64) as u32 })
+                .collect();
+            (preds, truths)
+        })
+        .collect();
+    for confusion_iou in [-0.1f32, 0.0, 0.3, 0.45] {
+        for confusion_conf in [-1.0f32, 0.0, 0.25] {
+            let cfg = EvalConfig { confusion_iou, confusion_conf, ..Default::default() };
+            for (i, (preds, truths)) in images.iter().enumerate() {
+                let mut ev = Evaluator::with_config(nc, cfg.clone());
+                ev.add_image(preds, truths);
+                assert_eq!(
+                    ev.confusion,
+                    confusion_ref(nc, &cfg, preds, truths),
+                    "iou={confusion_iou} conf={confusion_conf} image {i}"
+                );
+            }
+        }
+    }
+}
