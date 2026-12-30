@@ -67,7 +67,8 @@ The image a contestant gets under a condition is a JPEG at quality 95 of the cha
 every contestant of a server: `GET /api/bench/benchmarks/{id}/images/{image_id}?condition=haze&severity=3`.
 Unchanged images are served as their original files. Under the hood, `crates/folo-bench` runs register-tiled `u8`
 separable/sparse convolution and vertical resampling kernels (with a fused haze epilogue) in `src/pixels.rs` and
-256-entry linear-gain and noise-σ lookup tables for `low_light` in `src/conditions/transform.rs`. The conditions'
+256-entry linear-gain and noise-σ lookup tables for `low_light` in `src/conditions/transform.rs`. The JPEGs come from
+`src/conditions/jpeg.rs`, which writes the exact bytes of the `image` crate's encoder in parallel bands. The conditions'
 pixels and the JPEG are pinned by golden tests (`crates/folo-bench/tests/golden.rs`, a digest of every condition and of
 two canonical JPEGs) that CI runs on Linux and Windows, so they are the same bytes on both and for every thread count;
 a change to them is a new version of the engine and a new fingerprint.

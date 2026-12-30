@@ -5,7 +5,7 @@ use image::RgbImage;
 use crate::Error;
 use crate::pixels::{fnv1a_64, mix};
 
-use super::{CANONICAL_QUALITY, Condition};
+use super::{CANONICAL_QUALITY, Condition, jpeg};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Seeds and encoding
@@ -32,8 +32,13 @@ pub(super) fn encode_jpeg_quality(image: &RgbImage, quality: u8) -> Result<Vec<u
     if image.width() == 0 || image.height() == 0 {
         return Err(Error::Encode("the image is empty".into()));
     }
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let len = width * height * 3;
+    if let Some(jpeg) = jpeg::encode(&image.as_raw()[..len], width, height, quality) {
+        return Ok(jpeg);
+    }
+    // `image` names what is wrong with a size no JPEG can have.
     let mut out = Vec::new();
-    let len = image.width() as usize * image.height() as usize * 3;
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
         .write_image(&image.as_raw()[..len], image.width(), image.height(), image::ExtendedColorType::Rgb8)
         .map_err(|e| Error::Encode(e.to_string()))?;
