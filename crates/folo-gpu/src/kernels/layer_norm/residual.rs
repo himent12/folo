@@ -593,6 +593,9 @@ mod tests {
             (&GATED_RES_ADD, Spec::new().flags(&["NCHW", "HAS_DB", "HAS_GATE", "VEC4"], true)),
             (&GATED_RES_ADD, Spec::new().flags(&["NCHW", "HAS_DB", "HAS_GATE", "VEC4"], false)),
         ] {
+            // Browsers run half-precision models without subgroups too.
+            let half = spec.clone().f16(true).flags(&["X_F16", "D_F16", "Y_F16"], true);
+            crate::pipeline::portable_wgsl(def, half);
             let wgsl = crate::pipeline::portable_wgsl(def, spec);
             if matches!(def.name, "norm_res_fwd" | "norm_res_train_fwd") {
                 assert!(
