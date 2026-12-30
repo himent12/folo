@@ -278,7 +278,8 @@ greedy IoU and DIoU NMS first sort only the best `2 × max_det` candidates. Ties
 earlier input index. Once that group yields `max_det` survivors, no lower-ranked box can change
 the result. Fusion still assigns every suppressed box to its first matching winner, including boxes
 outside the sorted group. If overlap leaves too few winners and more are possible, NMS makes the
-group four times as large and tries again, up to the full list. Soft-NMS and Matrix-NMS keep their own ordering.
+group four times as large and tries again. Once the group holds more than an eighth of the candidates, or when fusion
+tracks the winners, the next try sorts the full list. Soft-NMS and Matrix-NMS keep their own ordering.
 
 The fast paths return the bits of the plain definition. Candidate extraction tests 16 scores at a time against the
 lowest class threshold and looks closer only where one reaches it. The AVX2 IoU pass divides only in blocks where some

@@ -8,6 +8,9 @@ const DIGITS: usize = 1 << DIGIT_BITS;
 /// Sort `v` by `key`, whose values fit in `bits` bits, keeping the order of records with equal keys.
 pub(crate) fn sort_by_int_key<T: Copy + Default>(v: &mut Vec<T>, bits: u32, key: impl Fn(&T) -> u64) {
     debug_assert!(v.iter().all(|x| bits >= 64 || key(x) >> bits == 0), "a key has more than {bits} bits");
+    if bits == 0 {
+        return;
+    }
     if v.len() < MIN_LEN || v.len() > u32::MAX as usize {
         v.sort_by_key(key);
         return;

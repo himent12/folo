@@ -438,6 +438,9 @@ dfl_wrappers! {
 }
 
 /// [`non_max_suppression_pairs`] accepting all optional per-anchor [`DflInputs`].
+///
+/// The pairs may come in any order, but each `(anchor, class)` is expected at most once, as a head gives one score
+/// per anchor and class. Repeats are not merged: each is its own candidate, and equal scores rank in input order.
 pub fn non_max_suppression_pairs_with_inputs(
     mut pairs: Vec<(u32, u32, f32)>,
     bbox_of: impl Fn(u32) -> Xyxy,
@@ -499,7 +502,7 @@ fn first_equal(scores: &[f32], value: f32) -> usize {
 #[inline]
 fn best_class(row: &[f32], floor: f32) -> Option<(usize, f32)> {
     let best = highest(row);
-    (best >= floor && !row[0].is_nan()).then(|| {
+    (best >= floor && row.first().is_some_and(|s| !s.is_nan())).then(|| {
         let c = first_equal(row, best);
         (c, row[c])
     })

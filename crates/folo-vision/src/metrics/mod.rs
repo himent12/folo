@@ -33,7 +33,7 @@ const COCO_MAX_AREA: f64 = 1e10;
 const PAR_EVAL_MIN_IMAGES: usize = 4;
 /// Boxes of a batch from which matching it on the pool repays waking the pool. Diagnostics cost more per box.
 const PAR_EVAL_MIN_WORK: usize = 2048;
-const PAR_EVAL_DIAG_MIN_WORK: usize = 1024;
+pub(crate) const PAR_EVAL_DIAG_MIN_WORK: usize = 1024;
 /// Boxes per task of a parallel batch: fewer take less time than handing the task over.
 const PAR_EVAL_MIN_CHUNK_WORK: usize = 512;
 

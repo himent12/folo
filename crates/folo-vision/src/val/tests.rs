@@ -709,17 +709,19 @@ fn batch_parity<R: PartialEq + std::fmt::Debug>(
 
 #[test]
 fn batched_validation_with_diagnostics_matches_batch_one() {
-    // Four images with diagnostics on are enough for the parallel path of `add_batch_par`.
-    let mut cfg = val_cfg(64, 4, 2, 0.001, Some(20));
-    (cfg.samples, cfg.eval) = (3, EvalConfig::with_diagnostics());
-    let (report, samples, detections) = batch_parity(6, &cfg, |m, ds, cfg| {
+    // Without suppression, and with a threshold below the untrained scores of the finest level, the first eight images
+    // have enough boxes for the parallel path of `add_batch_par`. The last two are a batch for the serial one.
+    let mut cfg = val_cfg(64, 8, 2, 1e-4, None);
+    (cfg.nms.iou, cfg.samples, cfg.eval) = (1.0, 3, EvalConfig::with_diagnostics());
+    let (report, samples, detections) = batch_parity(10, &cfg, |m, ds, cfg| {
         let r = validate_detector(m, ds, cfg).unwrap();
         (r.report, r.samples, r.detections)
     });
-    assert!(report.image_diagnostics.iter().map(|d| d.image_index).eq(0..6));
-    assert_eq!((samples.len(), detections.len()), (3, 6));
+    assert!(report.image_diagnostics.iter().map(|d| d.image_index).eq(0..10));
+    assert_eq!((samples.len(), detections.len()), (3, 10));
+    let boxes = |images: &[(usize, Vec<Detection>)]| images.iter().map(|(_, d)| d.len()).sum::<usize>();
     assert!(
-        detections[..4].iter().map(|(_, d)| d.len()).sum::<usize>() >= 32,
+        boxes(&detections[..8]) >= crate::metrics::PAR_EVAL_DIAG_MIN_WORK,
         "too few for the parallel path"
     );
 }

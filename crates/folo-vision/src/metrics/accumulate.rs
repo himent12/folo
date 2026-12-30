@@ -19,6 +19,7 @@ pub(crate) fn desc_f32_key(s: f32) -> u32 {
 pub(crate) fn sort_dets_by_class_score(dets: &[Detection], out: &mut Vec<(u64, u32)>) {
     let packed =
         |(i, d): (usize, &Detection)| (((d.class as u64) << 32) | desc_f32_key(d.score) as u64, i as u32);
+    debug_assert!(dets.len() <= u32::MAX as usize, "detection positions are `u32`");
     out.clear();
     let max_class = dets.iter().fold(0, |m, d| m.max(d.class)) as usize;
     if dets.len() < GROUP_MIN_DETS || max_class >= GROUP_MAX_CLASSES {
@@ -28,27 +29,27 @@ pub(crate) fn sort_dets_by_class_score(dets: &[Detection], out: &mut Vec<(u64, u
     }
     // Counting sort by class. NMS returns its detections by descending score, so each class's run usually comes out
     // in its final order.
-    let mut next = [0u32; GROUP_MAX_CLASSES + 1];
+    let mut next = [0usize; GROUP_MAX_CLASSES + 1];
     let next = &mut next[..max_class + 2];
     for d in dets {
-        next[d.class as usize + 1] += u32::from(!d.score.is_nan());
+        next[d.class as usize + 1] += usize::from(!d.score.is_nan());
     }
     for c in 0..=max_class {
         next[c + 1] += next[c];
     }
-    out.resize(next[max_class + 1] as usize, (0, 0));
+    out.resize(next[max_class + 1], (0, 0));
     for (i, d) in dets.iter().enumerate().filter(|(_, d)| !d.score.is_nan()) {
         let slot = &mut next[d.class as usize];
-        out[*slot as usize] = packed((i, d));
+        out[*slot] = packed((i, d));
         *slot += 1;
     }
     let mut lo = 0;
     for &hi in &next[..=max_class] {
-        let run = &mut out[lo..hi as usize];
+        let run = &mut out[lo..hi];
         if !run.is_sorted() {
             run.sort_unstable();
         }
-        lo = hi as usize;
+        lo = hi;
     }
 }
 

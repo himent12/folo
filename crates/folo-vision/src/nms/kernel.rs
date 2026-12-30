@@ -84,6 +84,9 @@ pub fn nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize> {
 }
 
 /// [`nms_sorted`] also returning each input position's first suppressor index in `keep` (`u32::MAX` if none).
+///
+/// # Panics
+/// With more than `u32::MAX` boxes, whose positions would not fit below that marker.
 pub fn nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) {
     suppress_sorted(boxes, iou_thr, limit, true, false)
 }
@@ -94,6 +97,9 @@ pub fn diou_nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize>
 }
 
 /// [`diou_nms_sorted`] with per-input owner tracking (same convention as [`nms_sorted_with_owner`]).
+///
+/// # Panics
+/// As [`nms_sorted_with_owner`].
 pub fn diou_nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) {
     suppress_sorted(boxes, iou_thr, limit, true, true)
 }
@@ -106,6 +112,7 @@ fn suppress_sorted(
     diou: bool,
 ) -> (Vec<usize>, Vec<u32>) {
     let n = boxes.len();
+    assert!(!track_owner || n <= u32::MAX as usize, "nms: too many boxes to track owners");
     let mut owner = if track_owner { vec![u32::MAX; n] } else { Vec::new() };
     if n == 0 || limit == 0 {
         return (Vec::new(), owner);
@@ -410,19 +417,23 @@ unsafe fn suppress_diou_avx2(
 struct Rule {
     iou_thr: f32,
     diou: bool,
+    #[cfg(target_arch = "x86_64")]
     avx2: bool,
 }
 
 impl Rule {
     fn new(iou_thr: f32, diou: bool, finite: bool) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        let avx2 = finite
-            && iou_thr.is_finite()
-            && (!diou || iou_thr >= 0.0)
-            && std::is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
-        let (_, avx2) = (finite, false);
-        Self { iou_thr, diou, avx2 }
+        let _ = finite;
+        Self {
+            iou_thr,
+            diou,
+            #[cfg(target_arch = "x86_64")]
+            avx2: finite
+                && iou_thr.is_finite()
+                && (!diou || iou_thr >= 0.0)
+                && std::is_x86_feature_detected!("avx2"),
+        }
     }
 
     /// Suppress the boxes of `soa` (as many as `sup` has entries) that `b` removes, for the winner at `winner`.
@@ -661,7 +672,8 @@ pub(super) fn batched_nms_inner(
             return (kept, owner);
         }
         sorted = end;
-        end = if end > n / 8 { n } else { 4 * end };
+        // Owner tracking scans every box whatever the prefix, so more steps would only repeat that scan.
+        end = if track_owner || end > n / 8 { n } else { 4 * end };
     }
 }
 

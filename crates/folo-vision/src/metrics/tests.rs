@@ -358,8 +358,9 @@ fn add_batch_par_matches_serial_bit_exact() {
         // Exercise one parallel fold, several of them (like `folo val`), and batches below
         // `PAR_EVAL_MIN_WORK` and `PAR_EVAL_MIN_IMAGES`.
         for batch_size in [images.len(), 48, 16, 2, 1] {
-            let work =
-                |b: &[(String, Vec<Detection>, Vec<Truth>)]| b.iter().map(|i| i.1.len()).sum::<usize>();
+            let work = |b: &[(String, Vec<Detection>, Vec<Truth>)]| {
+                b.iter().map(|i| i.1.len() + i.2.len()).sum::<usize>()
+            };
             assert_eq!(images.chunks(batch_size).all(|b| work(b) >= PAR_EVAL_MIN_WORK), batch_size >= 48);
             let mut par = Evaluator::with_config(nc, cfg.clone());
             for chunk in images.chunks(batch_size) {

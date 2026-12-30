@@ -2,10 +2,10 @@
 //! microbenchmarks on spread-out and clustered boxes. Run with `cargo bench -p folo-vision --bench eval_bench`.
 //!
 //! Append `-- --real` to replay a trained detector on a dataset's val split: `validate_detector` end to end, NMS on
-//! its decoded candidates and the evaluator on its detections. Every line ends in a digest of the output bits, so two
-//! builds can be compared for speed and for equality. Needs `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_DATA` (a dataset
-//! path); optional `FOLO_BENCH_DEVICE` (`gpu:0`), `FOLO_BENCH_IMAGES_N` (512), `FOLO_BENCH_BATCH` (32) and
-//! `FOLO_BENCH_ROUNDS` (7).
+//! its decoded candidates and the evaluator on its detections. Those lines end in a digest of the output bits, so two
+//! builds can be compared for speed and for equality. The load and forward stages only give a time. Needs
+//! `FOLO_BENCH_WEIGHTS` and `FOLO_BENCH_DATA` (a dataset path); optional `FOLO_BENCH_DEVICE` (`gpu:0`),
+//! `FOLO_BENCH_IMAGES_N` (512), `FOLO_BENCH_BATCH` (32) and `FOLO_BENCH_ROUNDS` (7).
 
 mod common;
 
@@ -201,6 +201,10 @@ fn real() {
     let val = all.split(split);
     let entries = val.entries()[..n.min(val.entries().len())].to_vec();
     let n = entries.len();
+    if n == 0 {
+        println!("no images to replay: FOLO_BENCH_IMAGES_N is 0 or the val split of {data} is empty");
+        return;
+    }
     let ds: Arc<dyn Dataset> =
         Arc::new(folo_data::FileDataset::new(split, val.class_names().to_vec(), entries));
     println!("{weights} on {device}, {n} images, batch {batch}");
