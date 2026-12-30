@@ -1,7 +1,7 @@
 // Image viewer with screen-pixel detection boxes, dashed ground truth, motion trails, smart label chips, and async decode.
 import { computed, css, defaults, effect, Index, onCleanup, signal } from 'fw';
 import { classColor } from '$lib/design/tokens';
-import { CHIP_H, placeChips } from './chips';
+import { CHIP_H, memoPlaceChips, type Placement } from './chips';
 
 export interface ViewBox { class: number; x1: number; y1: number; x2: number; y2: number; score?: number; track_id?: number }
 export interface ViewTrail { track_id: number; class: number; points: readonly { x: number; y: number }[] }
@@ -39,6 +39,7 @@ export default function DetectionView(props: DetectionViewProps) {
     return { '--c': classColor(b.class), left: `${g.ox + b.x1 * g.s}px`, top: `${g.oy + b.y1 * g.s}px`, width: `${(b.x2 - b.x1) * g.s}px`, height: `${(b.y2 - b.y1) * g.s}px` };
   };
 
+  const placeChips = memoPlaceChips();
   const chips = computed(() => {
     const g = geo.get();
     if (!g || !p.labels || p.compact) return [];
@@ -57,6 +58,13 @@ export default function DetectionView(props: DetectionViewProps) {
       { minX, maxX, minY, maxY },
       chipH.get(), { small: sm },
     );
+  });
+
+  // Each box with its chip. A pair with neither changed stays the same object, so only the boxes something happened to update.
+  let pairs: { box: ViewBox; chip: Placement | null | undefined }[] = [];
+  const rows = computed(() => {
+    const at = chips.get(), was = pairs;
+    return (pairs = p.boxes.map((box, i) => { const q = was[i], chip = at[i]; return q && q.box === box && q.chip === chip ? q : { box, chip }; }));
   });
 
   const src = computed(() => p.src);
@@ -114,9 +122,9 @@ export default function DetectionView(props: DetectionViewProps) {
             </svg>
           ) : null}
           <Index each={p.truth}>{(b) => <>{shownTruth(b()) ? <div class="box truth" class:fade={p.selected !== null} style={boxStyle(b())}></div> : null}</>}</Index>
-          <Index each={p.boxes}>
-            {(b, i) => {
-              const c = () => chips.get()[i];
+          <Index each={rows.get()}>
+            {(row, i) => {
+              const b = () => row().box, c = () => row().chip;
               const corners = () => p.selected === i && small32(b()) && !c()?.inside;
               const clear = () => (!p.labelSlice && corners() && c()?.side !== 'beside' ? (c()?.side === 'below' ? 8 : -8) : 0);
               const clearX = () => (!p.labelSlice && corners() && c()?.side === 'beside' ? (c()!.dx < 0 ? -8 : 8) : 0);

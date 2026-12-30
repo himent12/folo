@@ -7,6 +7,7 @@ import { motion } from '$lib/ui/motion';
 import { nearest, type Pt } from './downsample';
 import { logMinors, MAX_TICKS } from './domain';
 import { END_LABELS_MIN, memoPlaceEndLabels, MORE_ID, textMeasurer } from './endLabels';
+import { finiteXGrown } from './grown';
 import {
   capInPlotOf, dashOf, endMarkInk, endRadius, endsOf, eventOf, futureOf, inkOf, latest, LIVE_GROW, marginOf,
   markOf, memoPathsOf, mergesOf, paintOrder, patternOf, placedEndsOf, seriesSummary, strokeWidth, swatchDash,
@@ -108,7 +109,7 @@ export default function LineChart(props: LineChartProps) {
   // A missing y still occupies its x for hover and pins. Only keyboard
   // navigation skips those stops to land on an actual reading.
   const byX = computed(() =>
-    keyed.get().map((s) => s.points.every((pt) => Number.isFinite(pt.x)) ? s : { ...s, points: s.points.filter((pt) => Number.isFinite(pt.x)) }),
+    keyed.get().map((s) => (s.grows ? finiteXGrown(s.points) : s.points.every((pt) => Number.isFinite(pt.x))) ? s : { ...s, points: s.points.filter((pt) => Number.isFinite(pt.x)) }),
   );
   const longestFinite = computed(() => byX.get().reduce<Pt[]>((longest, s) => {
     const pts = s.points.every((pt) => Number.isFinite(pt.y)) ? s.points : s.points.filter((pt) => Number.isFinite(pt.y));
