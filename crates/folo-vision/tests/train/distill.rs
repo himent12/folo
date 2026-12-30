@@ -18,8 +18,8 @@ use folo_vision::train::{OptimizerChoice, ResumeOverrides};
 use folo_vision::{DistillConfig, TrainConfig, TrainData, TrainOptions, Trainer};
 
 /// Exact weights hash of one epoch of [`micro`] without a teacher with AVX2+FMA, derived on Linux from fc9230a7 plus
-/// the conv gradient kernels of #1635. Those round differently: the weights moved by 1.4e-4 of the epoch's update, as
-/// far as 1 ULP of noise in the old kernels' gradients moves them.
+/// the conv gradient kernels of #1635; Windows CI gets the same one. Those round differently: the weights moved by
+/// 1.4e-4 of the epoch's update, as far as 1 ULP of noise in the old kernels' gradients moves them.
 const NO_TEACHER_HASHES: &[(&str, u64)] =
     &[("x86_64-windows-msvc", 0x2919_9696_fe80_ed16), ("x86_64-linux-gnu", 0x2919_9696_fe80_ed16)];
 
