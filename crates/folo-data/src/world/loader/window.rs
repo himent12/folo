@@ -5,8 +5,8 @@ use super::{FrameNormalize, Shared, StartPadding};
 use crate::error::Result;
 use crate::rng::Rng;
 use crate::simd::PlanarRow;
-use crate::simd::hsv::rgb_row_to_planar_fused;
-use crate::world::augment::{WindowAugmentPlan, apply_hsv_row, crop_rgb_slice, resize_frame, resolve_crop};
+use crate::simd::hsv::{hsv_row_inplace, rgb_row_to_planar_fused};
+use crate::world::augment::{WindowAugmentPlan, crop_rgb_slice, resize_frame, resolve_crop};
 use crate::world::boxes::FrameBox;
 use crate::world::dataset::EpisodeTransitions;
 use crate::world::ram_cache::CachedEpisode;
@@ -162,7 +162,7 @@ impl Shared {
                             let row = if let Some(h) = hsv {
                                 tmp_row.resize(src_row.len(), 0);
                                 tmp_row.copy_from_slice(src_row);
-                                apply_hsv_row(&mut tmp_row, h);
+                                hsv_row_inplace(&mut tmp_row, h);
                                 &tmp_row[..]
                             } else {
                                 src_row

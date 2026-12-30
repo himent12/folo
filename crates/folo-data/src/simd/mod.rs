@@ -20,7 +20,7 @@ pub(crate) enum PlanarDst<'a> {
 }
 
 #[inline]
-fn split_planes<T>(buf: &mut [T], plane: usize) -> (&mut [T], &mut [T], &mut [T]) {
+pub(crate) fn split_planes<T>(buf: &mut [T], plane: usize) -> (&mut [T], &mut [T], &mut [T]) {
     assert_eq!(buf.len(), plane.checked_mul(3).expect("plane size overflow"));
     let (r, rest) = buf.split_at_mut(plane);
     let (g, b) = rest.split_at_mut(plane);
@@ -77,7 +77,6 @@ impl PlanarRow<'_> {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[inline]
     pub(crate) fn slice_mut(&mut self, rng: std::ops::Range<usize>) -> PlanarRow<'_> {
         match self {
@@ -223,12 +222,6 @@ mod x86 {
     #[inline]
     pub(crate) unsafe fn mask_rev16() -> __m128i {
         _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
-    }
-
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(crate) unsafe fn mask_rev8() -> __m256i {
-        _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0)
     }
 
     /// Expands 16 greyscale `u8` values in `v` into 48 interleaved `[l, l, l]` RGB bytes at `dst`.

@@ -19,6 +19,146 @@ fn random_upright(rng: &mut Rng, sw: u32, sh: u32) -> Affine {
         .then(&Affine::translate(tx, ty))
 }
 
+/// The warp from its definition: each pixel's four taps looked up on their own, in `i128`.
+fn reference(plane: &Plane, m: &Affine, w: u32, h: u32) -> Image {
+    let [a, b, c, d, e, f] = m.inverse().unwrap().0;
+    let fixed = |v: f64| (v * 65536.0).round() as i64;
+    let px = |x: i64, y: i64| {
+        let covers = |t: &&Tile| x >= t.dst[0] && x < t.dst[2] && y >= t.dst[1] && y < t.dst[3];
+        plane.tiles.iter().filter(covers).last().map_or(plane.fill, |t| {
+            t.img.pixel((x - t.dst[0] + t.src[0]) as u32, (y - t.dst[1] + t.src[1]) as u32)
+        })
+    };
+    crate::test_util::xy_img(w, h, |x, y| {
+        let at = |s: f64, t: f64, o: f64, step: f64| {
+            let first = fixed(s * 0.5 + t * (y as f64 + 0.5) + o - 0.5) as i128;
+            (first + x as i128 * fixed(step) as i128) as i64
+        };
+        let (u, v) = (at(a, b, c, a), at(d, e, f, d));
+        let (ix, iy, wx, wy) = (u >> 16, v >> 16, (u >> 5 & 2047) as u64, (v >> 5 & 2047) as u64);
+        let taps = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| px(ix + i, iy + j));
+        let weights = [(2048 - wx) * (2048 - wy), wx * (2048 - wy), (2048 - wx) * wy, wx * wy];
+        std::array::from_fn(|ch| {
+            let sum: u64 = taps.iter().zip(weights).map(|(t, w)| t[ch] as u64 * w).sum();
+            ((sum + (1 << 21)) >> 22) as u8
+        })
+    })
+}
+
+/// Up to four tiles around a point, cropped and spaced at random, so that gaps, borders and lone pixels all occur.
+fn random_plane<'a>(rng: &mut Rng, images: &'a [Image]) -> Plane<'a> {
+    let (pw, ph) = (1 + rng.below(150) as i64, 1 + rng.below(150) as i64);
+    let (xc, yc) = (rng.below(pw as usize + 1) as i64, rng.below(ph as usize + 1) as i64);
+    let mut tiles = PlaneTiles::new();
+    for k in 0..4 {
+        let img = &images[rng.below(images.len())];
+        let gap = if rng.chance(0.3) { rng.below(9) as i64 } else { 0 };
+        let side = |low: bool, centre: i64, len: u32, end: i64| {
+            let (from, to) = if low { (0, centre - gap) } else { (centre + gap, end) };
+            let n = (to - from).min(len as i64);
+            if low { (to - n, to, len as i64 - n) } else { (from, from + n, 0) }
+        };
+        let (x0, x1, sx) = side(k % 2 == 0, xc, img.width, pw);
+        let (y0, y1, sy) = side(k < 2, yc, img.height, ph);
+        if x1 > x0 && y1 > y0 && !rng.chance(0.1) {
+            tiles.push(Tile { img, dst: [x0, y0, x1, y1], src: [sx, sy] });
+        }
+    }
+    Plane { width: pw as u32, height: ph as u32, fill: [114, rng.below(256) as u8, 3], tiles }
+}
+
+/// Every output of a warp against [`reference`]: interleaved, planar bytes and floats, flipped, with and without HSV.
+fn check_warp(plane: &Plane, m: &Affine, w: u32, h: u32, hsv: Option<&HsvTables>, ctx: &str) {
+    let want = reference(plane, m, w, h);
+    assert_eq!(warp_plane(plane, m, w, h), want, "{ctx}: {m:?} into {w}x{h}");
+    let area = (w * h) as usize;
+    for flips in 0..4 {
+        let (ud, lr) = (flips & 1 != 0, flips & 2 != 0);
+        let flipped = crate::test_util::xy_img(w, h, |x, y| {
+            let px = want.pixel(if lr { w - 1 - x } else { x }, if ud { h - 1 - y } else { y });
+            hsv.map_or(px, |t| t.apply_pixel(px))
+        });
+        let (want_u8, want_f32) = planar_from_rgb(&flipped.data);
+        let (mut u8s, mut f32s) = (vec![0xEE; 3 * area], vec![f32::NAN; 3 * area]);
+        warp_plane_fused(plane, m, w, h, hsv, ud, lr, &mut PlanarDst::from_u8(&mut u8s, area));
+        warp_plane_fused(plane, m, w, h, hsv, ud, lr, &mut PlanarDst::from_f32_div255(&mut f32s, area));
+        assert!(u8s == want_u8, "{ctx} flips {flips}: {m:?} into {w}x{h}");
+        crate::test_util::assert_f32_bits_eq(&f32s, &want_f32, ctx);
+    }
+}
+
+/// Every sampling path against the definition: each number of pixels per load, both directions, blocks and tails of
+/// every length, tile seams, gaps and image ends, for scales from 1/32 up and any angle.
+#[test]
+fn warps_of_random_planes_match_the_definition() {
+    let mut rng = Rng::new(2024);
+    let images: Vec<Image> = [(1, 1), (2, 9), (5, 3), (7, 70), (64, 48), (90, 90), (150, 31)]
+        .into_iter()
+        .map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h))
+        .collect();
+    for case in 0..500 {
+        let plane = random_plane(&mut rng, &images);
+        let (w, h) = (1 + rng.below(75) as u32, 1 + rng.below(12) as u32);
+        let mut scale = || {
+            let s = 2f64.powf(rng.uniform(-4.9, 2.5) as f64);
+            if rng.chance(0.3) { -s } else { s }
+        };
+        let (sx, sy) = (scale(), scale());
+        let turn = match case % 4 {
+            0 => Affine::rotate(rng.uniform(-180.0, 180.0) as f64),
+            1 => Affine::rotate(rng.uniform(-0.5, 0.5) as f64).then(&Affine::shear(3.0, 0.0)),
+            _ => Affine::IDENTITY,
+        };
+        let (cx, cy) = (rng.below(plane.width as usize + 1), rng.below(plane.height as usize + 1));
+        let m = Affine::translate(-(cx as f64), -(cy as f64))
+            .then(&Affine::scale(sx, sy))
+            .then(&turn)
+            .then(&Affine::translate(rng.below(w as usize + 1) as f64, rng.uniform(0.0, h as f32) as f64));
+        let hsv = HsvTables::new(rng.uniform(-0.1, 0.1), rng.uniform(0.0, 2.2), rng.uniform(0.3, 2.2));
+        check_warp(&plane, &m, w, h, hsv.as_ref().filter(|_| case % 3 != 0), &format!("case {case}"));
+    }
+}
+
+#[test]
+fn overlapping_tiles_shear_and_extreme_transforms_match_the_definition() {
+    let images = [(40, 30), (33, 41), (28, 28)].map(|(w, h)| crate::test_util::noisy_image(w as u64, w, h));
+    let mut tiles = PlaneTiles::new();
+    tiles.push(Tile { img: &images[0], dst: [0, 0, 40, 30], src: [0, 0] });
+    tiles.push(Tile { img: &images[1], dst: [20, 10, 50, 50], src: [2, 1] });
+    tiles.push(Tile { img: &images[2], dst: [52, 5, 60, 25], src: [9, 3] });
+    let plane = Plane { width: 60, height: 50, fill: [9, 114, 200], tiles };
+    for m in [
+        Affine::scale(1.3, 0.8),
+        Affine::scale(-0.4, 1.0).then(&Affine::translate(30.0, 0.0)),
+        Affine::rotate(33.0).then(&Affine::translate(3.0, 20.0)),
+        // Shear along x only: rows stay level, but each starts at its own column.
+        Affine([1.0, 0.4, -3.0, 0.0, 1.0, 0.0]),
+        Affine([1.0, 0.0, 0.0, 0.4, 1.0, -3.0]),
+        // One destination pixel spans thousands of source pixels, or the reverse.
+        Affine::scale(1e-4, 1e-4).then(&Affine::translate(3.0, 3.0)),
+        Affine::scale(4000.0, 4000.0).then(&Affine::translate(-80_000.0, -60_000.0)),
+        Affine::rotate(20.0).then(&Affine::scale(1e-4, 1.0)),
+        Affine::translate(1e9, 0.0),
+    ] {
+        for (w, h) in [(1, 1), (8, 3), (41, 37)] {
+            check_warp(&plane, &m, w, h, None, "overlap");
+        }
+    }
+    // Transforms that no source position survives must not panic or read out of bounds.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, 1e-300] {
+        for k in 0..6 {
+            let mut m = Affine::rotate(10.0);
+            m.0[k] = bad;
+            assert_eq!(warp_plane(&plane, &m, 19, 5).data.len(), 19 * 5 * 3);
+            let mut m = Affine::IDENTITY;
+            m.0[k] = bad;
+            let mut out = vec![0f32; 3 * 19 * 5];
+            let mut dst = PlanarDst::from_f32_div255(&mut out, 19 * 5);
+            warp_plane_fused(&plane, &m, 19, 5, None, true, true, &mut dst);
+        }
+    }
+}
+
 #[test]
 fn matrix_algebra_identity_translation_and_mirror() {
     let m = Affine::rotate(30.0).then(&Affine::scale(2.0, 1.5)).then(&Affine::translate(3.0, -4.0));
@@ -57,7 +197,7 @@ fn row_path_matches_the_general_path() {
         let border = [rng.below(256) as u8, 114, 7];
         let (mut rows, mut general) = (vec![0u8; w * h * 3], vec![0u8; w * h * 3]);
         warp_rows(&Plane::image(img, border), &inv, w, &mut rows);
-        warp_general(img, &inv, w, border, &mut general);
+        warp_general(&Plane::image(img, border), &inv, w, &mut general);
         assert_eq!(rows, general, "case {case}: {m:?} into {w}x{h}");
     }
 }
@@ -90,7 +230,7 @@ fn plane_warps_as_its_rendered_image() {
         let warped = warp_plane(&plane, &m, w, h);
         assert_eq!(warped, warp_affine(&rendered, &m, w, h, [114; 3]), "case {case}");
         let mut general = vec![0u8; (w * h * 3) as usize];
-        warp_general(&rendered, &m.inverse().unwrap(), w as usize, [114; 3], &mut general);
+        warp_general(&plane, &m.inverse().unwrap(), w as usize, &mut general);
         assert_eq!(warped.data, general, "case {case}");
     }
 }
@@ -180,22 +320,21 @@ fn empty_overflow_huge_step_and_parallel_edge_cases() {
     // Huge step where `du * (width - 1)` overflows `i64` while every running position fits.
     let m_huge = Affine::scale(2f64.powi(-39), 1.0).then(&Affine::translate(128.5, 0.0));
     let mut general = vec![0u8; 257 * 3];
-    warp_general(&src, &m_huge.inverse().unwrap(), 257, [114; 3], &mut general);
+    warp_general(&Plane::image(&src, [114; 3]), &m_huge.inverse().unwrap(), 257, &mut general);
     assert_eq!(warp_affine(&src, &m_huge, 257, 1, [114; 3]).data, general);
 
     // Positions leaving `i64` or step > 32 src px/dst px take the general path; LSJ scales down to 0.05 fit.
     let m_wrap = Affine::scale(2f64.powi(-39), 1.0).then(&Affine::translate(-0.5, 0.0));
     let inv_wrap = m_wrap.inverse().unwrap();
-    assert!(!rows_fit(&inv_wrap, 512, 1) && !rows_fit(&inv_wrap, 1, 1));
-    assert!(!rows_fit(&Affine::scale(0.02, 1.0).inverse().unwrap(), 10, 1));
-    assert!(rows_fit(&Affine::scale(0.05, 1.0).inverse().unwrap(), 10, 1));
-    assert!(rows_fit(&Affine::scale(0.1, 1.0).inverse().unwrap(), 10, 1));
-    assert!(rows_fit(&Affine::scale(0.25, 1.0).inverse().unwrap(), 10, 1));
-    #[cfg(not(debug_assertions))]
+    assert!(!rows_fit(&inv_wrap, 512) && !rows_fit(&inv_wrap, 1));
+    assert!(!rows_fit(&Affine::scale(0.02, 1.0).inverse().unwrap(), 10));
+    assert!(rows_fit(&Affine::scale(0.05, 1.0).inverse().unwrap(), 10));
+    assert!(rows_fit(&Affine::scale(0.1, 1.0).inverse().unwrap(), 10));
+    assert!(rows_fit(&Affine::scale(0.25, 1.0).inverse().unwrap(), 10));
     {
         let zero = Image::new(1, 1, [0; 3]);
         let mut g = vec![0u8; 512 * 3];
-        warp_general(&zero, &inv_wrap, 512, [114; 3], &mut g);
+        warp_general(&Plane::image(&zero, [114; 3]), &inv_wrap, 512, &mut g);
         assert_eq!(&g[511 * 3..], &[57; 3]);
         assert_eq!(warp_affine(&zero, &m_wrap, 512, 1, [114; 3]).data, g);
     }

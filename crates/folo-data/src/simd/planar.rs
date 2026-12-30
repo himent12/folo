@@ -4,8 +4,8 @@
 use super::DIV255_LUT;
 #[cfg(target_arch = "x86_64")]
 use super::{has_avx2, has_avx2_fma};
-#[cfg(target_arch = "x86_64")]
-pub(crate) use avx2::{deinterleave_rgb16_avx2, interleave_rgb16_avx2, rgb_to_planar_f32_div255_avx2};
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) use avx2::rgb_to_planar_f32_div255_avx2;
 
 /// Converts interleaved RGB `src` (`width * 3` bytes) into planar `r`, `g`, `b`, optionally mirrored (`flip_lr`).
 #[inline]
@@ -78,7 +78,7 @@ pub(crate) fn rgb_to_planar_f32_div255(
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && w >= 16 {
         // SAFETY: CPU supports AVX2 and slice lengths are asserted to match `w`.
-        unsafe { rgb_to_planar_f32_div255_avx2(src, r, g, b, flip_lr) };
+        unsafe { avx2::rgb_to_planar_f32_div255_avx2(src, r, g, b, flip_lr) };
         return;
     }
     rgb_to_planar_f32_div255_scalar(src, r, g, b, flip_lr);
@@ -97,6 +97,40 @@ pub(crate) fn rgb_to_planar_f32_div255_scalar(
         let d = if flip_lr { w - 1 - x } else { x };
         (r[d], g[d], b[d]) =
             (DIV255_LUT[px[0] as usize], DIV255_LUT[px[1] as usize], DIV255_LUT[px[2] as usize]);
+    }
+}
+
+/// Interleaves planar `r`, `g`, `b` into the RGB row `dst` (`width * 3` bytes).
+#[inline]
+pub(crate) fn planar_to_rgb(r: &[u8], g: &[u8], b: &[u8], dst: &mut [u8]) {
+    let w = r.len();
+    assert!(dst.len() == w * 3 && g.len() == w && b.len() == w);
+    #[cfg(target_arch = "x86_64")]
+    let done = if has_avx2() {
+        // SAFETY: CPU supports AVX2 and slice lengths are asserted to match `w`.
+        unsafe { avx2::planar_to_rgb(r, g, b, dst) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for (x, px) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate().skip(done) {
+        *px = [r[x], g[x], b[x]];
+    }
+}
+
+/// `v as f32 / 255.0` of every byte.
+#[inline]
+pub(crate) fn u8_to_f32_div255(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: CPU supports AVX2+FMA.
+        unsafe { avx2::u8_to_f32_div255(src, dst) };
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = DIV255_LUT[s as usize];
     }
 }
 
@@ -304,7 +338,7 @@ mod avx2 {
     /// `src` must point to at least 48 readable bytes and CPU must support AVX2.
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(crate) unsafe fn deinterleave_rgb16_avx2(src: *const u8) -> (__m128i, __m128i, __m128i) {
+    unsafe fn deinterleave_rgb16_avx2(src: *const u8) -> (__m128i, __m128i, __m128i) {
         let (c0, c1, c2) = unsafe {
             (
                 _mm_loadu_si128(src as *const __m128i),
@@ -329,7 +363,7 @@ mod avx2 {
     /// `dst` must point to at least 48 writable bytes and CPU must support AVX2.
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(crate) unsafe fn interleave_rgb16_avx2(r: __m128i, g: __m128i, b: __m128i, dst: *mut u8) {
+    unsafe fn interleave_rgb16_avx2(r: __m128i, g: __m128i, b: __m128i, dst: *mut u8) {
         let m = [
             [
                 _mm_setr_epi8(0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1, 5),
@@ -353,6 +387,30 @@ mod avx2 {
                 _mm_shuffle_epi8(b, mb),
             );
             unsafe { _mm_storeu_si128(dst.add(i * 16) as *mut __m128i, o) };
+        }
+    }
+
+    /// Interleaves whole groups of 16 pixels and returns how many pixels that was.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn planar_to_rgb(r: &[u8], g: &[u8], b: &[u8], dst: &mut [u8]) -> usize {
+        let (w, dp, mut x) = (r.len(), dst.as_mut_ptr(), 0);
+        while x + 16 <= w {
+            // SAFETY: `x + 16 <= w`, so 16 bytes are readable in each plane and 48 writable at `dp + x * 3`.
+            unsafe {
+                let load = |p: &[u8]| _mm_loadu_si128(p.as_ptr().add(x) as *const __m128i);
+                interleave_rgb16_avx2(load(r), load(g), load(b), dp.add(x * 3));
+            }
+            x += 16;
+        }
+        x
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) fn u8_to_f32_div255(src: &[u8], dst: &mut [f32]) {
+        // Written per element: with these features on, the compiler turns it into 8-wide FMAs.
+        for (d, &s) in dst.iter_mut().zip(src) {
+            let f = s as f32;
+            *d = f.mul_add(INV255_HI, f * INV255_LO);
         }
     }
 

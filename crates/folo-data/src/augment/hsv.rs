@@ -1,10 +1,8 @@
 //! HSV colour jitter with integer hexcone HSV and lookup tables.
 //!
-//! The arithmetic is integer only, so it has one exact result per pixel. On CPUs with AVX2, gather-free 256-bit SIMD
-//! kernels (`crate::simd::hsv`) compute 8 pixels at a time using exact IEEE-754 reciprocals, linear gain scaling,
-//! byte-packed sector dispatch, and exact division-free `/ 255` and `/ 65280` identities, both standalone
-//! ([`apply_hsv`]) and fused into the L1 planar pipeline. Tests check AVX2 against the scalar per-pixel reference on
-//! all 2^24 colours.
+//! The arithmetic is integer only, so it has one exact result per pixel. On CPUs with AVX2 and FMA a SIMD kernel
+//! (`crate::simd::hsv`) computes 32 pixels at a time, both on its own ([`apply_hsv`]) and as the last step of the planar
+//! pipeline. Tests check it against the scalar per-pixel reference on all 2^24 colours.
 
 use crate::image::Image;
 use crate::par::for_bands;
@@ -51,7 +49,8 @@ pub fn apply_hsv(img: &mut Image, hue_turns: f32, sat_gain: f32, val_gain: f32) 
 mod tests {
     use super::*;
     use crate::simd::PlanarRow;
-    use crate::simd::hsv::{hsv_row_inplace_scalar, rgb_row_hsv_to_planar_scalar, rgb_row_to_planar_fused};
+    use crate::simd::hsv::{hsv_row_inplace_scalar, rgb_row_to_planar_fused};
+    use crate::simd::planar::{rgb_to_planar_f32_div255_scalar, rgb_to_planar_u8_scalar};
     use crate::test_util::{assert_planes_f32, planes};
 
     fn tables(rng: &mut Rng) -> HsvTables {
@@ -61,6 +60,8 @@ mod tests {
 
     fn check_fused_row(row: &[u8], t: &HsvTables, check_f32: bool, ctx: &str) {
         let len = row.len() / 3;
+        let mut want = row.to_vec();
+        hsv_row_inplace_scalar(&mut want, t);
         for flip in [false, true] {
             assert_eq!(
                 planes(len, 0u8, |r, g, b| rgb_row_to_planar_fused(
@@ -69,12 +70,7 @@ mod tests {
                     flip,
                     &mut PlanarRow::U8 { r, g, b }
                 )),
-                planes(len, 0u8, |r, g, b| rgb_row_hsv_to_planar_scalar(
-                    row,
-                    t,
-                    flip,
-                    &mut PlanarRow::U8 { r, g, b }
-                )),
+                planes(len, 0u8, |r, g, b| rgb_to_planar_u8_scalar(&want, r, g, b, flip)),
                 "{ctx} fused u8 len={len} flip={flip}"
             );
             if check_f32 {
@@ -82,9 +78,7 @@ mod tests {
                     &planes(len, 0f32, |r, g, b| {
                         rgb_row_to_planar_fused(row, Some(t), flip, &mut PlanarRow::F32Div255 { r, g, b })
                     }),
-                    &planes(len, 0f32, |r, g, b| {
-                        rgb_row_hsv_to_planar_scalar(row, t, flip, &mut PlanarRow::F32Div255 { r, g, b })
-                    }),
+                    &planes(len, 0f32, |r, g, b| rgb_to_planar_f32_div255_scalar(&want, r, g, b, flip)),
                     &format!("{ctx} fused f32 len={len} flip={flip}"),
                 );
             }
@@ -125,26 +119,24 @@ mod tests {
         [r2 as u8, g2 as u8, b2 as u8]
     }
 
-    /// AVX2 standalone and fused planar kernels match scalar bit-exact across all 2^24 colours and odd lengths.
+    /// The in-place and the planar kernel match scalar on all 2^24 colours and at odd lengths, both with gains that one
+    /// multiply reproduces and with a saturation gain past 2, which takes the table lookups.
     #[test]
     fn kernels_agree_on_all_colours() {
-        let t = tables(&mut Rng::new(12));
+        let (fitted, looked_up) = (tables(&mut Rng::new(12)), HsvTables::new(-0.3, 2.3, 0.9).unwrap());
         for red in 0..256u32 {
             let mut row = vec![0u8; 3 << 16];
             for (i, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 *px = [red as u8, (i >> 8) as u8, i as u8];
             }
-            let (mut expected, mut got) = (row.clone(), row.clone());
-            hsv_row_inplace_scalar(&mut expected, &t);
-            hsv_row_inplace(&mut got, &t);
-            assert!(got == expected, "AVX2 inplace kernel, red {red}");
-
-            let len = 1 + red as usize * 3;
-            let (mut a, mut b) = (row[..len * 3].to_vec(), row[..len * 3].to_vec());
-            hsv_row_inplace_scalar(&mut a, &t);
-            hsv_row_inplace(&mut b, &t);
-            assert_eq!(a, b, "AVX2 inplace kernel, {len} pixels");
-            check_fused_row(&row[..len * 3], &t, true, "all_colours");
+            for (t, name) in [(&fitted, "multiply"), (&looked_up, "lookup")] {
+                let (mut expected, mut got) = (row.clone(), row.clone());
+                hsv_row_inplace_scalar(&mut expected, t);
+                hsv_row_inplace(&mut got, t);
+                assert!(got == expected, "{name} kernel, red {red}");
+                let len = 1 + red as usize * 3;
+                check_fused_row(&row[..len * 3], t, true, "all_colours");
+            }
         }
     }
 

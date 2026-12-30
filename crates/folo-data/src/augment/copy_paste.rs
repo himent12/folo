@@ -5,10 +5,9 @@
 
 use super::BoxFilter;
 use crate::bbox::BBox;
-use crate::buffers::scratch_u32;
 use crate::image::{Image, Sample};
 use crate::rng::Rng;
-use crate::simd::bilinear::{hinterp_taps_to_rgb, vblend_rgb_to_rgba32, vshift_rgb_to_rgba32};
+use crate::simd::bilinear::{Columns, RowPair, blend_to_rgb};
 use crate::vfm::PasteOp;
 
 /// Maximum allowed Intersection-over-existing-Area (IoA) between a pasted box and any existing target box.
@@ -89,38 +88,27 @@ fn blit_crop(
         return;
     }
 
-    let (twu, thu, cwu) = (tw as usize, th as usize, cw as usize);
-    let mut x_taps = scratch_u32(twu * 2);
-    let (x0, wx) = x_taps.split_at_mut(twu);
-    for dx in 0..twu {
-        let (ix0, _, w) = bilinear_axis(dx, cw, tw);
-        x0[dx] = ix0;
-        wx[dx] = w;
-    }
-
-    let mut v = scratch_u32((cwu + 1) * 4);
-    let mut cached: Option<(u32, u32, u32)> = None;
-    let (sx_b, dx_b, crop_bytes, row_bytes) = (sx0 as usize * 3, dx0 as usize * 3, cwu * 3, twu * 3);
-    for dy in 0..thu {
-        let (iy0, iy1, wy) = bilinear_axis(dy, ch, th);
-        let key = (iy0, iy1, wy);
-        if cached != Some(key) {
-            let top_off = (sy0 + iy0) as usize * src_stride + sx_b;
-            let top = &src.data[top_off..top_off + crop_bytes];
-            if iy0 == iy1 || wy == 0 {
-                vshift_rgb_to_rgba32(top, &mut v[..cwu * 4]);
-            } else {
-                let bot_off = (sy0 + iy1) as usize * src_stride + sx_b;
-                let bot = &src.data[bot_off..bot_off + crop_bytes];
-                vblend_rgb_to_rgba32(top, bot, wy, &mut v[..cwu * 4]);
-            }
-            let last = (cwu - 1) * 4;
-            v.copy_within(last..last + 4, cwu * 4);
-            cached = Some(key);
-        }
+    let columns = Columns::new(tw as usize, |dx| {
+        let (x0, _, wx) = bilinear_axis(dx, cw, tw);
+        (x0, wx)
+    });
+    let crop = &src.data[sy0 as usize * src_stride + sx0 as usize * 3..];
+    let (dx_b, row_bytes) = (dx0 as usize * 3, tw as usize * 3);
+    let mut pair = RowPair::new();
+    for dy in 0..th as usize {
+        let (y0, y1, wy) = bilinear_axis(dy, ch, th);
+        let y1 = if wy == 0 { y0 } else { y1 };
+        let (top, bot) = pair.get(&columns, y0 as i64, y1 as i64, |y, row| {
+            columns.resample(
+                0..columns.blocks(),
+                &crop[y as usize * src_stride..],
+                0,
+                src_stride as isize,
+                row,
+            );
+        });
         let d_off = (dy0 as usize + dy) * dst_stride + dx_b;
-        // SAFETY: every `x0[dx] < cw` and `v` has `(cw + 1) * 4` elements with duplicated trailing column.
-        unsafe { hinterp_taps_to_rgb(&v, x0, wx, &mut dst.data[d_off..d_off + row_bytes]) };
+        blend_to_rgb(top, bot, wy, &mut dst.data[d_off..d_off + row_bytes]);
     }
 }
 

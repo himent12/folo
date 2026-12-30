@@ -20,7 +20,7 @@ fn measure(label: &str, mut run: impl FnMut()) {
 
 fn main() {
     println!("Rayon threads: {}", rayon::current_num_threads());
-    for (w, h) in [(1920, 1080), (1280, 720), (640, 360)] {
+    for (w, h) in [(1920, 1080), (1280, 720), (1000, 750), (640, 360), (500, 375)] {
         let data = (0..w * h * 3).map(|i| (i * 89 + i / 23) as u8).collect();
         let img = Image::from_raw(w, h, data).unwrap();
         let lb = Letterbox::compute(w, h, 640, 640, &LetterboxOptions::default());
