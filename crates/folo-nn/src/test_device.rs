@@ -1,7 +1,7 @@
 //! A device for unit tests whose buffers are host storages, so its results must equal the CPU's bit for bit. It counts
 //! transfers and can fail a readback.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use folo_core::backend::{Backend, View, register_backend};
@@ -13,7 +13,15 @@ pub(crate) static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 /// Downloads that succeed before one fails.
 static FAIL_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PANICS: AtomicBool = AtomicBool::new(false);
 static LOCK: Mutex<()> = Mutex::new(());
+
+/// How a readback fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Error,
+    Panic,
+}
 
 struct HostDevice;
 
@@ -39,6 +47,7 @@ impl Backend for HostDevice {
     }
     fn download(&self, src: View<'_>) -> Result<CpuStorage> {
         if DOWNLOADS.fetch_add(1, Ordering::SeqCst) >= FAIL_AFTER.load(Ordering::SeqCst) {
+            assert!(!PANICS.load(Ordering::SeqCst), "device lost");
             return Err(Error::Backend { backend: "test", msg: "device lost".into() });
         }
         CpuBackend.download(View::new(host(src.storage), src.layout))
@@ -55,13 +64,15 @@ impl Backend for HostDevice {
     }
 }
 
-/// Register the device with its counters at zero. Tests that use it run one at a time while they hold the guard.
-pub(crate) fn device(fail_after: usize) -> MutexGuard<'static, ()> {
+/// Register the device with its counters at zero; `failure` is the number of downloads that succeed before one fails.
+/// Tests that use it run one at a time while they hold the guard.
+pub(crate) fn device(failure: Option<(usize, Failure)>) -> MutexGuard<'static, ()> {
     let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     register_backend(DEV, Arc::new(HostDevice)).unwrap();
     UPLOADS.store(0, Ordering::SeqCst);
     DOWNLOADS.store(0, Ordering::SeqCst);
-    FAIL_AFTER.store(fail_after, Ordering::SeqCst);
+    FAIL_AFTER.store(failure.map_or(usize::MAX, |f| f.0), Ordering::SeqCst);
+    PANICS.store(failure.is_some_and(|f| f.1 == Failure::Panic), Ordering::SeqCst);
     guard
 }
 
@@ -71,4 +82,8 @@ pub(crate) fn values(n: usize, seed: u32) -> Vec<f32> {
     (0..n as u32)
         .map(|i| f32::from_bits(*special.get(i as usize).unwrap_or(&(i.wrapping_mul(2_654_435_761) ^ seed))))
         .collect()
+}
+
+pub(crate) fn in_threads<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
+    rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(f)
 }

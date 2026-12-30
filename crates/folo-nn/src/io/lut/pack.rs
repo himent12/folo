@@ -380,7 +380,7 @@ fn pack_lut1_entries(meta: &Metadata, tensors: &[(String, Tensor)]) -> Result<Pa
 pub fn pack_lut1_bytes(meta: &Metadata, tensors: &[(String, Tensor)]) -> Result<(Vec<u8>, Lut1Summary)> {
     let (header, entries, mut summary) = pack_lut1_entries(meta, tensors)?;
     let mut buf = Vec::new();
-    safetensors::write(&mut buf, Some(&header), &entries)?;
+    safetensors::write_to(&mut buf, Some(&header), &entries, safetensors::Sink::Own)?;
     summary.bytes = buf.len();
     Ok((buf, summary))
 }

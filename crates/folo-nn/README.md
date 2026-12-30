@@ -19,9 +19,9 @@ normative specs it implements are [MODEL.md](../../docs/MODEL.md) (blocks and tr
 | `src/sched.rs` | `LrSchedule`: warmup, then linear, cosine, WSD, cosine-with-restarts, polynomial, or OneCycle decay (MODEL.md §8.4, `folo.sched` in FORMAT.md) |
 | `src/ema.rs` | `ModelEma` (with `update_with_decay`), `ema_for_run` (a fine-tune's EMA window), `EmaMode` (`Legacy`, `Power`) and `EmaPowerConfig` (`PC-PEMA`; MODEL.md §8.5) |
 | `src/amp.rs` | `GradScaler`, dynamic loss scaling for mixed-precision training (`folo.amp` in FORMAT.md) |
-| `src/copy.rs` | `copy_each`: many tensor copies at once (loading weights, optimizer state and EMAs), in parallel for disjoint host tensors and through shared uploads for device tensors |
+| `src/copy.rs` | `copy_each`: many tensor copies at once (loading weights, optimizer state and EMAs), in parallel for 1 MiB or more of disjoint host tensors and through shared uploads for device tensors |
 | `src/test_device.rs` | A device whose buffers are host storages, for unit tests of device transfers |
-| `src/io/` | `.folo` files: `safetensors.rs` (the container), `payload.rs` (tensor bytes on their way into a file: host tensors without a copy, device tensors read back in batches), `lut/` (`mod.rs`, `fast.rs`, `pack.rs`, `tests.rs`: validate, decode, and pack [packed detector weights](../../docs/FORMAT.md#packed-detector-weights)), `meta.rs` (detection `__metadata__`, `ModelConfig`, `scale_row`), `task.rs` (`TaskKind`, `CustomMetadata`, `FileMetadata` for `folo.task`), `file.rs` (`FoloFile`, `ModelFile`, loading rules, tensor-preserving header edits for [calibration tables](../../docs/FORMAT.md#detector-calibration-tables)), `checkpoint.rs` (training state), `export.rs` (Conv+BN fusion, `F16` export), `soup/` (`mod.rs`, `tests.rs`: model soup weighted linear averaging of `.folo` checkpoints/weights, tensors in parallel), `replace.rs` (`rename_over`), `publish.rs` (`publish_new`: a finished file moved to a name only while it is free) |
+| `src/io/` | `.folo` files: `safetensors.rs` (the container), `payload.rs` (tensor bytes on their way into a file: device tensors read back in batches, host tensors without a copy into the crate's own files and buffers), `lut/` (`mod.rs`, `fast.rs`, `pack.rs`, `tests.rs`: validate, decode, and pack [packed detector weights](../../docs/FORMAT.md#packed-detector-weights)), `meta.rs` (detection `__metadata__`, `ModelConfig`, `scale_row`), `task.rs` (`TaskKind`, `CustomMetadata`, `FileMetadata` for `folo.task`), `file.rs` (`FoloFile`, `ModelFile`, loading rules, tensor-preserving header edits for [calibration tables](../../docs/FORMAT.md#detector-calibration-tables)), `checkpoint.rs` (training state), `export.rs` (Conv+BN fusion, `F16` export), `soup/` (`mod.rs`, `tests.rs`: model soup weighted linear averaging of `.folo` checkpoints/weights, tensors in parallel), `replace.rs` (`rename_over`), `publish.rs` (`publish_new`: a finished file moved to a name only while it is free) |
 | `src/error.rs` | `Error` and `Result` |
 | `tests/modules.rs` | Layers and `Module`: names, modes, gradient checks, hand-computed BatchNorm values, fusion |
 | `tests/common/mod.rs` | Shared test fixtures, tensor assertions, gradient checks, world `.folo` round-trip and GPU helpers used across all `tests/` suites |
@@ -77,8 +77,8 @@ cargo bench -p folo-nn --bench host_overhead  # -- linear for the cases whose na
 ```
 
 `checkpoint_io` holds a 28.2M-parameter model, its EMA and AdamW state, and a 452 MB file in `FOLO_TEST_TMP`
-(`FOLO_BENCH_FILE` names one to keep between runs). `write memory` is a save without the disk. The disk cases,
-`write file` and `durable` (with `fsync`), run only when named.
+(`FOLO_BENCH_FILE` names one to keep between runs). `write memory` is a save into a caller's writer, without the disk.
+The disk cases, `write file` and `durable` (with `fsync`), run only when named.
 
 `packed_load` reopens each file for three warm-ups and 31 measured loads. It reports median and p90 latency
 and hashes the F32 output bits after timing. The target tensors are allocated once from the logical file shapes,

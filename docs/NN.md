@@ -220,8 +220,11 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   every safetensors dtype parses, and `decode` refuses those FOLO does not use with a clear error. `write` uses
   the FOLO layout (descending dtype size, then name; header padded so data starts 8-aligned); `write_file` writes
   a fresh, uniquely named temporary file next to the target (`create_temp_beside`, `create_new`, so it never
-  truncates an existing file) and renames it. Host tensors are written from their own storage. Consecutive device
-  tensors of one dtype are read back together, up to 8 MiB at a time, while the batch before is written.
+  truncates an existing file) and renames it. Consecutive device tensors of one dtype are read back together, up to
+  8 MiB at a time, while the batch before is written. `write_file` writes host tensors from their own storage. The
+  functions that take an `io::Write` copy each tensor first, so that writer may use the tensors. A tensor that is
+  converted to another dtype during a save is an error. The trainer in `folo-vision` downloads its GPU checkpoints in
+  its own batches before it calls these functions.
 - `Metadata` / `ModelConfig` (detection) and `TaskKind` / `CustomMetadata` / `FileMetadata` (task-agnostic): typed
   `folo.*` keys, validated (format major version, `folo.task`, MODEL.md §3 config rules and `num_classes == len(classes)`
   for detection, `family`/`spec` envelope for custom tasks); unknown keys are kept in `extra` and written back.
@@ -239,9 +242,10 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   class lists must be identical for detection) or partial (load matching names, shapes and convertible dtypes; skip and
   report the rest; skip the class-output layers `head.cls.*.out.*` whenever detection class lists differ), `F16 → F32`
   conversion (and `F16` files into an `F16` model as they are), fused files for inference only. `LoadReport` lists the
-  loaded, skipped (with reasons) and missing names. Host tensors load in parallel when no two share a storage;
-  otherwise the last one in model order wins, as on one thread. Consecutive device tensors of one dtype share an
-  upload of up to 8 MiB. Optimizer state and EMAs restore the same way.
+  loaded, skipped (with reasons) and missing names. Loads of 1 MiB or more run in parallel when every tensor
+  is on the host and no two share a storage. Otherwise they go one at a time, so the last of several tied tensors in
+  model order wins, as on one thread. Consecutive device tensors of one dtype share an upload of up to 8 MiB.
+  Optimizer state and EMAs restore the same way.
 - Checkpoints: `save_checkpoint` / `save_checkpoint_any` (`checkpoint_contents_any`) write the model, `ema.*` +
   `ema.__updates`, `optim.*` + `optim.__step`, `sched.__step` and the `folo.train/optim/sched/ema/rng/epoch/best`
   contracts. `ModelFile::resume` and `FoloFile::resume` check and restore all of it and return the schedule, RNG
@@ -301,19 +305,27 @@ every thread, not pinned) without this load, so it does not compare directly wit
 `cargo bench -p folo-nn --bench checkpoint_io` times checkpoints of a folo2-l-like size (28.2M parameters with EMA and
 AdamW state, 452 MB), also with public API only. Point `FOLO_BENCH_FILE` at a path to share one checkpoint between the
 two executables. Before → after parallel host loads, batched device transfers and blockwise soups, on an i7-14700KF
-(28 threads) and an RTX 4080 SUPER on Vulkan, in alternating runs of 5 measurements each (6 rounds on the CPU, 8 on
-the GPU) on a shared machine:
+(28 threads) and an RTX 4080 SUPER on Vulkan, in alternating runs (5 measurements each on the CPU, 3 on the GPU) on a
+shared machine:
 
 | case | best, ms | median of medians, ms | speed-up in each round |
 |---|---|---|---|
-| CPU save, without the disk | 140 → 31 | 152 → 39 | 3.8–4.1× |
-| CPU strict load (113 MB of the file) | 63 → 34 | 68 → 42 | 1.5–2.0× |
-| CPU resume | 358 → 179 | 391 → 204 | 1.6–2.1× |
-| CPU soup of three checkpoints | 353 → 90 | 371 → 102 | 3.5–3.8× |
-| GPU save, without the disk | 315 → 165 | 417 → 191 | 1.8–2.6× |
-| GPU strict load | 152 → 103 | 165 → 114 | 1.4–1.7× |
-| GPU resume | 621 → 313 | 681 → 364 | 1.8–2.0× |
+| CPU save into a caller's writer, without the disk | 137 → 63 | 147 → 72 | 1.7–2.3× (6 rounds) |
+| CPU save into a file, without `fsync` | 282 → 194 | 306 → 216 | 1.4× (4) |
+| CPU strict load (113 MB of the file) | 57 → 35 | 72 → 42 | 1.2–2.0× (6) |
+| CPU resume | 329 → 168 | 412 → 202 | 1.8–2.5× (10) |
+| CPU soup of three checkpoints | 334 → 90 | 373 → 100 | 3.1–4.8× (10) |
+| GPU save into a caller's writer, without the disk | 301 → 151 | 328 → 193 | 1.6–2.2× (6) |
+| GPU strict load | 134 → 101 | 162 → 117 | 1.3–2.1× (6) |
+| GPU resume | 567 → 304 | 625 → 361 | 1.2–2.1× (6) |
 
-On one thread, the CPU save and soup keep a gain (about 4.7× and 1.8×) and the CPU load and resume take as long as
-before. `save_checkpoint` also waits for the disk (`fsync`), which can take far longer than everything above, so a
-durable save gains much less. The peak memory of a soup fell from 850 to 699 MB; that of a GPU resume rose by about 3%.
+Other work on the machine slowed the old binary down in one round. The last column leaves that round out for the CPU
+resume and soup, where it gave 6.9× and 18.8×.
+
+On one thread, the CPU save into a caller's writer and the soup keep a gain (about 2.5× and 1.8×), and the CPU load and
+resume take as long as before. `save_checkpoint` also waits for the disk (`fsync`), which can take far longer than
+everything above, so a durable save gains much less.
+
+The peak memory of a soup fell from 851 to 700 MB. A process that resumes twice on the GPU peaks at about 1,940 MB
+(before: 1,900–1,940 MB). With more resumes the peak rises and levels off at about 2,720 MB after ten, where the old
+code stayed near 1,900 MB.

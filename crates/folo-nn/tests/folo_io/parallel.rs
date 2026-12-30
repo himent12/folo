@@ -7,11 +7,15 @@ use folo_core::{DType, Device, Grads, Tensor};
 use folo_nn::io::*;
 use folo_nn::optim::*;
 use folo_nn::*;
+use folo_test_support::TestDir;
 
 use crate::common::in_threads;
 use crate::{bits, classes, meta};
 
-/// Named tensors, enough of them to pass the size from which copies run in parallel (1 MiB).
+/// The size in bytes from which `folo-nn` copies in parallel (`PAR_BYTES` in `src/copy.rs`).
+const PARALLEL_BYTES: usize = 1 << 20;
+
+/// Named tensors.
 struct Named(Vec<(String, Tensor)>);
 
 impl Module for Named {
@@ -21,7 +25,7 @@ impl Module for Named {
 }
 
 const SHAPES: [&[usize]; 8] =
-    [&[64, 64, 3, 3], &[0, 3], &[1], &[31], &[300, 501], &[7, 1, 3], &[129], &[256, 257]];
+    [&[64, 64, 3, 3], &[0, 3], &[1], &[31], &[300, 701], &[7, 1, 3], &[129], &[256, 257]];
 
 fn filled(shape: &[usize], rng: &mut Rng) -> Tensor {
     let special =
@@ -31,7 +35,10 @@ fn filled(shape: &[usize], rng: &mut Rng) -> Tensor {
     Tensor::from_vec(v, shape).unwrap()
 }
 
+/// Tensors of [`SHAPES`], enough of them to be copied in parallel.
 fn named(seed: Option<u64>) -> Named {
+    let bytes: usize = SHAPES.iter().map(|s| 4 * s.iter().product::<usize>()).sum();
+    assert!(bytes > PARALLEL_BYTES, "{bytes} bytes are loaded on one thread");
     let mut rng = Rng::seed(seed.unwrap_or(0));
     let tensor = |s: &[usize], rng: &mut Rng| if seed.is_some() { filled(s, rng) } else { Tensor::zeros(s) };
     Named(
@@ -168,4 +175,21 @@ fn ema_restore_from_its_own_tensors_does_not_block() {
     for (n, t) in ema.ema_tensors() {
         assert_eq!((t.device(), t.to_vec::<f32>().unwrap()[0]), (Device::Cpu, 2.0), "{n}");
     }
+}
+
+#[test]
+fn a_soup_has_the_same_bytes_on_any_thread_count() {
+    let dir = TestDir::new("nn-parallel-soup");
+    let inputs: Vec<_> = (0..3)
+        .map(|i| {
+            let mut rng = Rng::seed(i);
+            let tensor = |s: &[usize], rng: &mut Rng| Tensor::randn(s, 0.0, 1.0, rng);
+            let net = SHAPES.iter().enumerate().map(|(j, s)| (format!("m.{j}"), tensor(s, &mut rng)));
+            let path = dir.join(format!("{i}.folo"));
+            save_weights(&path, &meta(FileKind::Weights, 3), &Named(net.collect())).unwrap();
+            (path, 1.0 + i as f32)
+        })
+        .collect();
+    let soup = |threads| in_threads(threads, || soup_to_bytes(&inputs, &SoupOptions::default())).unwrap().0;
+    assert!(soup(1) == soup(4), "the soup depends on the thread count");
 }

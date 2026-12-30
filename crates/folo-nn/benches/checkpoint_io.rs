@@ -4,7 +4,8 @@
 //! Only public API, so the same file builds on an older commit: build it on both, then alternate the two
 //! binaries (docs/NN.md, "Benchmarks"). Name filters follow `--`, e.g. `-- resume` or `-- "gpu load" "gpu resume"`.
 //! The `gpu` cases run when an adapter is found; `FOLO_BENCH_RUNS` sets the measured runs. `write memory` is a save
-//! without the disk. `write file` (without fsync) and `durable` (a whole `save_checkpoint`) mostly measure the disk, so they run only when named.
+//! into a writer of the caller, without the disk. `write file` (the same into a file, without fsync) and `durable` (a
+//! whole `save_checkpoint`) mostly measure the disk, so they run only when named.
 //! `FOLO_BENCH_FILE` names a checkpoint to write once and then share between runs; else it goes to `FOLO_TEST_TMP`.
 
 use std::fs::File;
@@ -69,7 +70,7 @@ impl Net {
 }
 
 fn runs() -> usize {
-    std::env::var("FOLO_BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(7)
+    std::env::var("FOLO_BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(7).max(1)
 }
 
 /// Copies what it is given, 1 MiB at a time, as a buffered file write does without the disk.

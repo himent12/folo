@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
-use folo_core::{DType, Tensor, f16};
+use folo_core::{DType, Device, Tensor, f16};
 use folo_test_support::TestDir;
 
 use super::*;
+use crate::copy::nbytes;
 use crate::io::{
     self, FileKind, FloatDType, FoloFile, LoadOptions, Metadata, ModelConfig, ModelFile, Purpose,
 };
+use crate::test_device::{DEV, device, in_threads};
 use crate::{Module, TensorKind};
 
 fn meta() -> Metadata {
@@ -406,7 +408,7 @@ fn matrix(bits: u8, escape: bool, group: usize) -> Vec<u8> {
         &codebook,
         &[0.5, 1.5, 0.03125],
         &codes,
-        |i| f16::from_bits(0x8000 | i as u16),
+        |i| f16::from_bits(0x8000 | (i % 0x7c00) as u16), // finite for any size
     )
 }
 
@@ -530,4 +532,42 @@ fn preflight_reports_first_error_in_decode_order() {
     assert!(error(&data).contains("nonfinite LUT1 weight"));
     data[HEADER..HEADER + 2].copy_from_slice(&f16::NAN.to_le_bytes());
     assert!(error(&data).contains("nonfinite LUT1 coefficient"));
+}
+
+/// More than 1 MiB of packed weights, so that they expand on several threads, and into device batches.
+#[test]
+fn packed_weights_load_the_same_in_parallel_and_on_a_device() {
+    struct Net(Vec<(&'static str, Tensor)>);
+    impl Module for Net {
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
+            self.0.iter().for_each(|(n, t)| f(n, t, TensorKind::Parameter));
+        }
+    }
+    let _g = device(None);
+    // 4 and 8 bits take the checked fast path, 3 bits the scalar decoder.
+    let packed = [("a.weight", 4, true), ("b.weight", 8, false), ("c.weight", 3, true)];
+    let mut entries: Vec<(String, Tensor)> = packed
+        .iter()
+        .map(|&(name, bits, escape)| {
+            let data = matrix(bits, escape, 40_000);
+            (name.to_string(), Tensor::from_slice(&data, [data.len()]).unwrap())
+        })
+        .collect();
+    entries.push(("d.bias".into(), Tensor::from_vec(vec![f16::ONE, f16::NEG_ONE], [2]).unwrap()));
+    let mut buf = Vec::new();
+    io::safetensors::write(&mut buf, Some(&header()), &entries).unwrap();
+    let file = ModelFile::from_bytes(buf).unwrap();
+    assert!(file.is_packed());
+    let names = ["a.weight", "b.weight", "c.weight", "d.bias"];
+    let decoded = names.map(|n| file.tensor(n).unwrap().to_dtype(DType::F32).unwrap());
+    let bits_of = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    assert!(decoded.iter().map(nbytes).sum::<usize>() > 1 << 20);
+    for (threads, to) in [(1, Device::Cpu), (4, Device::Cpu), (4, DEV)] {
+        let zeros = |t: &Tensor| Tensor::zeros_with(t.shape(), DType::F32, to).unwrap();
+        let net = Net(names.into_iter().zip(decoded.iter().map(zeros)).collect());
+        in_threads(threads, || file.load(&net, &LoadOptions::strict(Purpose::Inference))).unwrap();
+        for ((name, got), want) in net.0.iter().zip(&decoded) {
+            assert!(bits_of(got) == bits_of(want), "{name}, {threads} threads, {to}");
+        }
+    }
 }

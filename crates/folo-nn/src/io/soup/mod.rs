@@ -573,10 +573,11 @@ pub fn soup_files(inputs: &[(PathBuf, f32)], output: &Path, opts: &SoupOptions) 
 fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupSummary)> {
     let tensors_written = prepared.tensors.len();
     // Room for the whole file (generous for the header), since growing the buffer would hold it twice.
-    let header: usize = prepared.meta_map.iter().map(|(k, v)| 2 * (k.len() + v.len()) + 16).sum();
-    let tensors = prepared.tensors.iter().map(|(n, t)| nbytes(t) + 2 * n.len() + 160).sum::<usize>();
-    let mut bytes = Vec::with_capacity(header + tensors);
-    safetensors::write(&mut bytes, Some(&prepared.meta_map), &prepared.tensors)?;
+    let header = prepared.meta_map.iter().map(|(k, v)| 2 * (k.len() + v.len()) + 16);
+    let tensors = prepared.tensors.iter().map(|(n, t)| nbytes(t).saturating_add(2 * n.len() + 160));
+    let capacity = header.chain(tensors).try_fold(0usize, usize::checked_add);
+    let mut bytes = Vec::with_capacity(capacity.filter(|&n| n <= isize::MAX as usize).unwrap_or(0));
+    safetensors::write_to(&mut bytes, Some(&prepared.meta_map), &prepared.tensors, safetensors::Sink::Own)?;
     let byte_len = bytes.len() as u64;
     Ok((bytes, prepared.into_summary(PathBuf::new(), tensors_written, byte_len)))
 }

@@ -10,6 +10,8 @@ use folo_core::{DType, Tensor};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
+use super::payload::Entry;
+pub(super) use super::payload::Sink;
 use super::{ensure_err, to_json};
 use crate::{Error, Result};
 
@@ -273,10 +275,23 @@ pub(super) fn swap_le(b: &[u8], _size: usize) -> Cow<'_, [u8]> {
 }
 
 /// Write a safetensors file in FOLO's layout (descending dtype size, then name, 8-aligned data).
+///
+/// No tensor is locked while `w` runs, so `w` may use them. Each tensor is written as it is when its turn comes; one
+/// that another handle converts to a different dtype meanwhile is an error.
 pub fn write(
     w: &mut dyn Write,
     metadata: Option<&BTreeMap<String, String>>,
     tensors: &[(String, Tensor)],
+) -> Result<()> {
+    write_to(w, metadata, tensors, Sink::Caller)
+}
+
+/// [`write()`] for a `w` of the given kind.
+pub(super) fn write_to(
+    w: &mut dyn Write,
+    metadata: Option<&BTreeMap<String, String>>,
+    tensors: &[(String, Tensor)],
+    sink: Sink,
 ) -> Result<()> {
     let mut seen = HashSet::with_capacity(tensors.len());
     for (n, _) in tensors {
@@ -286,23 +301,16 @@ pub fn write(
             "safetensors writer: duplicate or reserved tensor name `{n}`"
         );
     }
-    let mut order: Vec<usize> = (0..tensors.len()).collect();
-    order.sort_by(|&a, &b| {
-        tensors[b]
-            .1
-            .dtype()
-            .size_in_bytes()
-            .cmp(&tensors[a].1.dtype().size_in_bytes())
-            .then_with(|| tensors[a].0.cmp(&tensors[b].0))
-    });
+    let mut entries: Vec<Entry<'_>> =
+        tensors.iter().map(|(name, tensor)| Entry { name, tensor, dtype: tensor.dtype() }).collect();
+    entries.sort_by_key(|e| (std::cmp::Reverse(e.dtype.size_in_bytes()), e.name));
     let (mut header, mut first, mut offset) = (String::from("{"), true, 0usize);
     if let Some(m) = metadata {
         let _ = write!(header, "\"__metadata__\":{}", to_json(m));
         first = false;
     }
-    for &i in &order {
-        let (name, t) = &tensors[i];
-        let nbytes = t.numel() * t.dtype().size_in_bytes();
+    for e in &entries {
+        let nbytes = e.tensor.numel() * e.dtype.size_in_bytes();
         if !first {
             header.push(',');
         }
@@ -310,9 +318,9 @@ pub fn write(
         let _ = write!(
             header,
             "{}:{{\"dtype\":\"{}\",\"shape\":{},\"data_offsets\":[{},{}]}}",
-            to_json(name),
-            FileDType::from_core(t.dtype()).as_str(),
-            to_json(t.dims()),
+            to_json(e.name),
+            FileDType::from_core(e.dtype).as_str(),
+            to_json(e.tensor.dims()),
             offset,
             offset + nbytes
         );
@@ -320,7 +328,7 @@ pub fn write(
     }
     header.push('}');
     write_header(w, header)?;
-    super::payload::write_all(w, &order.iter().map(|&i| &tensors[i].1).collect::<Vec<_>>())
+    super::payload::write_all(w, &entries, sink)
 }
 
 fn write_header(w: &mut dyn Write, mut header: String) -> Result<()> {
@@ -363,7 +371,7 @@ pub(crate) fn write_file_with(
     let (tmp, f) = create_temp_beside(path)?;
     let res = (|| {
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        write(&mut w, metadata, tensors)?;
+        write_to(&mut w, metadata, tensors, Sink::Own)?;
         w.into_inner()
             .map_err(|e| Error::io(&tmp, e.into_error()))?
             .sync_all()
