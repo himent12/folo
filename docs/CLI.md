@@ -263,6 +263,14 @@ the next image while the GPU processes the current one. At most one image is dec
 decode errors, tracking and saved copies follow input order. Single images, CPU runs, larger batches and
 live streams keep their existing decode schedules.
 
+With `--save` and more than one image, up to eight threads draw, encode and sync the copies while prediction
+continues. A copy gets its name, and its record is printed, only after all earlier images are done, so a record
+with `saved` always names a complete file. If a copy fails, the command stops there: earlier copies stay and
+later ones are discarded. At most 16 copies, or 256 MiB of pixels (always at least one image), wait at a time. A
+killed run can leave that many `.folo-<pid>-<n>.tmp` files in the output folders, which are safe to delete. With
+`--device cpu` the copies share the cores with prediction, so per-image times can rise a little while the whole
+run gets shorter.
+
 For folder throughput, divide `images` by `seconds` in the `done` record from `--json`. If no image
 decodes, a fatal error follows `done`. The interval includes the first prediction and any saves,
 and starts after model setup and file selection. Per-image

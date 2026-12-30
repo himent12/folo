@@ -12,8 +12,9 @@ use crate::cli::PredictArgs;
 use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
+use super::saver::{Frame, Report, Saver};
 use super::video_writer::VideoWriter;
-use super::{PredictSession, box_summary, boxes_json, image_line, save, save_frame};
+use super::{PredictSession, box_summary, boxes_json, image_line, save};
 
 /// Retain the directory walk's file-type information for save planning.
 #[derive(Default)]
@@ -173,7 +174,8 @@ pub(super) fn run_images(
     let mut unique_tracks: BTreeSet<u64> = BTreeSet::new();
     let t_all = Instant::now();
     let batch_size = args.batch as usize;
-    let mut video_writer = VideoWriter::from_args(args);
+    let threads = if dests.is_some() { Saver::threads(images.len()) } else { 0 };
+    let mut saver = Saver::new(out, VideoWriter::from_args(args), threads);
 
     let gpu = session.predictor.device().is_gpu();
     for_each_chunk(&images, batch_size, gpu, decode_chunk, |base_i, (decoded, chunk_decode_ms)| {
@@ -181,7 +183,13 @@ pub(super) fn run_images(
         // Keep decode errors in input order even though only successful images enter the batch.
         let slots = decoded.into_iter().map(|result| result.map(|img| ok_imgs.push(img))).collect::<Vec<_>>();
         let decode_ms = if ok_imgs.is_empty() { 0.0 } else { chunk_decode_ms / ok_imgs.len() as f64 };
-        let predictions = session.run_batch(&ok_imgs).map_err(eng)?;
+        let predictions = match session.run_batch(&ok_imgs) {
+            Ok(predictions) => predictions,
+            Err(e) => {
+                saver.finish()?;
+                return Err(eng(e));
+            }
+        };
         let mut ok_iter = ok_imgs.into_iter().zip(predictions);
 
         for (offset, slot) in slots.into_iter().enumerate() {
@@ -189,26 +197,25 @@ pub(super) fn run_images(
             let (path, _) = &images[i];
             if let Err(msg) = slot {
                 failed += 1;
-                out.record(&json!({ "event": "error", "file": json::path(path), "error": { "code": "image_decode_failed", "message": msg } }));
-                out.human(format!("{}: {msg}", json::path(path)));
+                let record = json!({ "event": "error", "file": json::path(path), "error": { "code": "image_decode_failed", "message": msg } });
+                let line = format!("{}: {msg}", json::path(path));
+                saver.report(Report { record: Some(record), line })?;
                 continue;
             }
-            let (mut img, (mut p, view)) = ok_iter.next().expect("decoded image matches prediction");
+            let (canvas, (mut p, view)) = ok_iter.next().expect("decoded image matches prediction");
             let tracks = session.track_frame(&mut p, decode_ms, |_, active| {
                 unique_tracks.extend(active.iter().map(|tr| tr.track_id));
             });
             let ti = p.timing;
             let count = tracks.as_ref().map_or(p.detections.len(), Vec::len);
             boxes += count;
-            let destination = dests.as_ref().map(|d| d[i].output()).transpose()?;
-            let saved =
-                save_frame(&mut img, tracks.as_deref(), &p.detections, destination, video_writer.as_mut())?;
+            let destination = dests.as_ref().map(|d| &d[i]);
             let classes = session.predictor.classes();
-            if out.json {
+            let record = out.json.then(|| {
                 let mut rec = json!({
                     "event": "prediction", "file": record_path(path), "image": { "width": p.width, "height": p.height },
                     "boxes": null, "timing": ti.to_api(), "device": session.device, "dtype": session.precision,
-                    "saved": saved.map(record_path),
+                    "saved": destination.map(|d| record_path(d.path())),
                 });
                 // Move the array into its original field position. json! would serialize it again.
                 rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
@@ -217,15 +224,20 @@ pub(super) fn run_images(
                     rec["frame_index"] = json!(frame_index);
                     frame_index += 1;
                 }
-                let _ = out.try_record_value(rec);
-            }
+                rec
+            });
             let summary = box_summary(&p, tracks.as_deref(), classes);
-            out.human(image_line(&json::path(path), count, &summary, ti.total_ms));
+            let report = Report { record, line: image_line(&json::path(path), count, &summary, ti.total_ms) };
+            let frame = Frame { canvas, detections: p.detections, tracks };
+            match destination {
+                Some(destination) => saver.save(destination, frame, report)?,
+                None => saver.draw(frame, report)?,
+            }
         }
         Ok(())
     })?;
 
-    let saved_video = video_writer.map(VideoWriter::finish).transpose()?.flatten();
+    let saved_video = saver.finish_video()?;
     let done = images.len() - failed;
     let mean = session.timing.mean(done);
     let done_rec = session.build_done_record(

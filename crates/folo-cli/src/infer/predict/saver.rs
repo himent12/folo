@@ -1,0 +1,341 @@
+//! Ordered background saves for `folo predict --save` on image folders. Workers draw, encode, write and sync each
+//! copy into a temporary file. The caller renames the copies and prints their records strictly in input order.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use folo_data::{Image, ImageFormat};
+use folo_vision::{Detection, TrackedDetection};
+use serde_json::Value;
+
+use crate::output::{CliError, Out};
+use crate::output_file::{StagedFile, ensure_parent, parent_dir};
+
+use super::save::Destination;
+use super::video_writer::VideoWriter;
+use super::{draw, save_error, stage_copy};
+
+const MAX_WORKERS: usize = 8;
+/// Unpublished pixels held at once, so large photos cannot pile up behind a slow disk.
+const MAX_PENDING_BYTES: usize = 256 << 20;
+
+/// The output of one image, printed once its copy is in place.
+pub(super) struct Report {
+    pub(super) record: Option<Value>,
+    pub(super) line: String,
+}
+
+impl Report {
+    fn print(self, out: Out) {
+        if let Some(record) = self.record {
+            let _ = out.try_record_value(record);
+        }
+        out.human(self.line);
+    }
+}
+
+/// A predicted image and what to draw on it.
+pub(super) struct Frame {
+    pub(super) canvas: Image,
+    pub(super) detections: Vec<Detection>,
+    pub(super) tracks: Option<Vec<TrackedDetection>>,
+}
+
+impl Frame {
+    fn draw(&mut self) {
+        draw(&mut self.canvas, self.tracks.as_deref(), &self.detections);
+    }
+}
+
+/// A synced copy, with its drawn pixels when a video needs them too.
+type Staged = Result<(StagedFile, Option<Image>), CliError>;
+
+struct Job {
+    frame: Frame,
+    path: PathBuf,
+    format: ImageFormat,
+    keep_pixels: bool,
+    done: SyncSender<Staged>,
+}
+
+impl Job {
+    fn run(mut self) {
+        self.frame.draw();
+        let staged = stage_copy(&self.frame.canvas, &self.path, self.format);
+        let pixels = self.keep_pixels.then_some(self.frame.canvas);
+        // A failed send drops the staged file, which removes it.
+        let _ = self.done.send(staged.map(|file| (file, pixels)));
+    }
+}
+
+struct Copy<'a> {
+    destination: &'a Destination,
+    bytes: usize,
+    staged: Receiver<Staged>,
+}
+
+/// Saves copies in the background and reports images in input order.
+///
+/// Dropping it, for example after an error, waits for the workers and removes every copy that was not published.
+pub(super) struct Saver<'a> {
+    out: Out,
+    video: Option<VideoWriter>,
+    jobs: Option<Sender<Job>>,
+    workers: Vec<JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
+    pending: VecDeque<(Option<Copy<'a>>, Report)>,
+    pending_bytes: usize,
+}
+
+impl<'a> Saver<'a> {
+    /// Uses up to `threads` workers. Without any, every copy is made on the calling thread.
+    pub(super) fn new(out: Out, video: Option<VideoWriter>, threads: usize) -> Self {
+        let (jobs, queue) = channel::<Job>();
+        let queue = Arc::new(Mutex::new(queue));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let spawn = |_| {
+            let (queue, cancelled) = (queue.clone(), cancelled.clone());
+            let work = move || {
+                loop {
+                    let job = queue.lock().expect("workers only wait under the lock").recv();
+                    let Ok(job) = job else { return };
+                    if !cancelled.load(Ordering::Relaxed) {
+                        job.run();
+                    }
+                }
+            };
+            std::thread::Builder::new().name("folo-save".into()).spawn(work).ok()
+        };
+        let workers = (0..threads).map_while(spawn).collect();
+        let pending = VecDeque::new();
+        Self { out, video, jobs: Some(jobs), workers, cancelled, pending, pending_bytes: 0 }
+    }
+
+    /// The worker count for `copies` images. One copy has nothing to overlap with.
+    pub(super) fn threads(copies: usize) -> usize {
+        if copies < 2 {
+            return 0;
+        }
+        std::thread::available_parallelism().map_or(4, usize::from).min(MAX_WORKERS).min(copies)
+    }
+
+    /// Prints `report` after those of all earlier images.
+    pub(super) fn report(&mut self, report: Report) -> Result<(), CliError> {
+        self.pending.push_back((None, report));
+        self.publish_ready()
+    }
+
+    /// Adds a drawn `frame` to the video, then prints `report`. For runs without `--save`.
+    pub(super) fn draw(&mut self, mut frame: Frame, report: Report) -> Result<(), CliError> {
+        if let Some(video) = &mut self.video {
+            frame.draw();
+            video.write_frame(&frame.canvas)?;
+        }
+        self.report(report)
+    }
+
+    /// Saves a drawn copy of `frame`, then prints `report`. An error can belong to this image or an earlier one.
+    pub(super) fn save(
+        &mut self,
+        destination: &'a Destination,
+        frame: Frame,
+        report: Report,
+    ) -> Result<(), CliError> {
+        let bytes = frame.canvas.data.len();
+        while self.pending.len() >= 2 * self.workers.len().max(1)
+            || (self.pending_bytes > 0 && self.pending_bytes + bytes > MAX_PENDING_BYTES)
+        {
+            self.publish_next()?;
+        }
+        let (path, format) = match destination.planned() {
+            Some(planned) if parent_dir(planned.0).is_dir() => planned,
+            // This image fails, or creates folders, only once every earlier one has succeeded.
+            _ => {
+                self.finish()?;
+                let (path, format) = destination.output()?;
+                ensure_parent(path).map_err(|e| save_error(path, e))?;
+                (path, format)
+            }
+        };
+        let (done, staged) = sync_channel(1);
+        let job = Job { frame, path: path.to_owned(), format, keep_pixels: self.video.is_some(), done };
+        match &self.jobs {
+            Some(jobs) if !self.workers.is_empty() => jobs.send(job).expect("the queue outlives the saver"),
+            _ => job.run(),
+        }
+        self.pending.push_back((Some(Copy { destination, bytes, staged }), report));
+        self.pending_bytes += bytes;
+        self.publish_ready()
+    }
+
+    /// Publishes the oldest images up to the first copy that is still being made.
+    fn publish_ready(&mut self) -> Result<(), CliError> {
+        while let Some((copy, _)) = self.pending.front() {
+            let staged = match copy.as_ref().map(|c| c.staged.try_recv()) {
+                Some(Err(TryRecvError::Empty)) => break,
+                staged => staged.map(|s| s.expect("image save worker panicked")),
+            };
+            self.publish(staged)?;
+        }
+        Ok(())
+    }
+
+    /// Waits for the oldest image and publishes it.
+    fn publish_next(&mut self) -> Result<(), CliError> {
+        let Some((copy, _)) = self.pending.front() else { return Ok(()) };
+        let staged = copy.as_ref().map(|c| c.staged.recv().expect("image save worker panicked"));
+        self.publish(staged)
+    }
+
+    fn publish(&mut self, staged: Option<Staged>) -> Result<(), CliError> {
+        let (copy, report) = self.pending.pop_front().expect("an image is pending");
+        if let Some((copy, staged)) = copy.zip(staged) {
+            self.pending_bytes -= copy.bytes;
+            // Every earlier copy is in place now, so this sees a name that one of them took.
+            let (path, _) = copy.destination.output()?;
+            let (file, pixels) = staged?;
+            file.publish(path).map_err(|e| save_error(path, e))?;
+            if let Some((video, pixels)) = self.video.as_mut().zip(pixels) {
+                video.write_frame(&pixels)?;
+            }
+        }
+        report.print(self.out);
+        Ok(())
+    }
+
+    /// Publishes everything pending.
+    pub(super) fn finish(&mut self) -> Result<(), CliError> {
+        while !self.pending.is_empty() {
+            self.publish_next()?;
+        }
+        Ok(())
+    }
+
+    /// Publishes everything pending, then completes the video and returns its path.
+    pub(super) fn finish_video(&mut self) -> Result<Option<PathBuf>, CliError> {
+        self.finish()?;
+        Ok(self.video.take().map(VideoWriter::finish).transpose()?.flatten())
+    }
+}
+
+impl Drop for Saver<'_> {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.jobs = None;
+        self.pending.clear();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use folo_test_support::TestDir;
+
+    use crate::output_file::dir_names;
+
+    use super::super::save;
+    use super::*;
+
+    fn frame(i: usize) -> Frame {
+        // Sizes differ, so later copies often finish before earlier ones.
+        let side = if i.is_multiple_of(3) { 200 } else { 20 };
+        let detections = vec![Detection {
+            bbox: folo_vision::Xyxy { x1: 2.0, y1: 2.0, x2: 15.0, y2: 15.0 },
+            score: 0.5,
+            class: i as u32,
+        }];
+        Frame { canvas: Image::new(side, side, [i as u8 * 9, 80, 40]), detections, tracks: None }
+    }
+
+    /// Destinations below `out` for input files that exist, as the planner requires.
+    fn plan(out: &Path, input: &Path, names: &[String]) -> Vec<Destination> {
+        let images: Vec<_> = names.iter().map(|n| (input.join(n), PathBuf::from(n))).collect();
+        for (path, _) in &images {
+            ensure_parent(path).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        save::plan(out, &images, 1, usize::MAX, false).unwrap()
+    }
+
+    fn report() -> Report {
+        Report { record: None, line: String::new() }
+    }
+
+    fn run(threads: usize, destinations: &[Destination]) -> Result<(), CliError> {
+        let mut saver = Saver::new(Out { json: true }, None, threads);
+        for (i, destination) in destinations.iter().enumerate() {
+            saver.save(destination, frame(i), report())?;
+        }
+        saver.finish()
+    }
+
+    #[test]
+    fn workers_write_the_same_files_as_the_calling_thread() {
+        let t = TestDir::new("predict-saver-parity");
+        let names: Vec<_> =
+            (0..12).map(|i| format!("{}{i}.{}", ["", "a/", "a/b/"][i % 3], ["png", "jpg"][i % 2])).collect();
+        let read = |threads: usize| {
+            let dir = t.join(threads.to_string());
+            run(threads, &plan(&dir, &t.join("in"), &names)).unwrap();
+            assert_eq!(dir_names(&dir), ["0.png", "3.jpg", "6.png", "9.jpg", "a"]);
+            assert_eq!(dir_names(&dir.join("a/b")), ["11.jpg", "2.png", "5.jpg", "8.png"]);
+            names.iter().map(|n| std::fs::read(dir.join(n)).unwrap()).collect::<Vec<_>>()
+        };
+        let expected = read(0);
+        assert_eq!(read(1), expected);
+        assert_eq!(read(4), expected);
+    }
+
+    #[test]
+    fn a_failed_copy_keeps_earlier_ones_and_leaves_nothing_of_later_ones() {
+        for threads in [0, 1, 4] {
+            let t = TestDir::new("predict-saver-error");
+            let names = ["0.jpg", "1.jpg", "2.jpg", "3.jpg", "new/4.jpg", "5.jpg"].map(String::from);
+            let out = t.join("out");
+            let destinations = plan(&out, &t.join("in"), &names);
+            // Appears after planning, so only the rename can notice.
+            std::fs::create_dir_all(out.join("2.jpg")).unwrap();
+            let err = run(threads, &destinations).unwrap_err();
+            assert_eq!(err.code, "io_error");
+            assert!(err.message.contains("2.jpg"), "{}", err.message);
+            assert_eq!(dir_names(&out), ["0.jpg", "1.jpg", "2.jpg"], "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn a_name_taken_after_planning_is_refused_when_its_turn_comes() {
+        let t = TestDir::new("predict-saver-absent");
+        let out = t.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("prior.txt"), []).unwrap();
+        let destinations = plan(&out, &t.join("in"), &["0.jpg".into(), "1.jpg".into()]);
+        std::fs::write(out.join("1.jpg"), b"other program").unwrap();
+        let err = run(2, &destinations).unwrap_err();
+        assert!(err.message.contains("appeared after planning"), "{}", err.message);
+        assert_eq!(dir_names(&out), ["0.jpg", "1.jpg", "prior.txt"]);
+        assert_eq!(std::fs::read(out.join("1.jpg")).unwrap(), b"other program");
+    }
+
+    #[test]
+    fn dropping_an_unfinished_saver_removes_its_temporary_files() {
+        let t = TestDir::new("predict-saver-drop");
+        let names: Vec<_> = (0..6).map(|i| format!("{i}.png")).collect();
+        let out = t.join("out");
+        let destinations = plan(&out, &t.join("in"), &names);
+        let mut saver = Saver::new(Out { json: true }, None, 3);
+        for (i, destination) in destinations.iter().enumerate() {
+            saver.save(destination, frame(i), report()).unwrap();
+        }
+        let published = names.len() - saver.pending.len();
+        drop(saver);
+        assert_eq!(dir_names(&out), names[..published]);
+    }
+}

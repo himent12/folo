@@ -30,12 +30,60 @@ pub(crate) fn create_temp_file_with(
     }
 }
 
+/// `path`'s folder. A bare name has an empty parent, which file system calls reject, so it gives `.`.
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
 /// Creates `path`'s parent directory when non-empty.
 pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> {
     match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => std::fs::create_dir_all(parent),
         None => Ok(()),
     }
+}
+
+/// Synced bytes in a temporary file next to their destination, removed on drop unless published.
+pub(crate) struct StagedFile {
+    tmp: PathBuf,
+    published: bool,
+}
+
+impl StagedFile {
+    /// Writes and syncs `bytes` to a unique short-named sibling of `dst`.
+    pub(crate) fn write(dst: &Path, bytes: &[u8]) -> std::io::Result<Self> {
+        Self::write_with(dst, bytes, &NEXT_TEMP)
+    }
+
+    fn write_with(dst: &Path, bytes: &[u8], next: &AtomicU64) -> std::io::Result<Self> {
+        let name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let (tmp, mut file) = create_temp_file_with(parent_dir(dst), name.as_deref(), next)?;
+        let staged = Self { tmp, published: false };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        // Close the file before `staged` can remove or rename it.
+        drop(file);
+        written.map(|()| staged)
+    }
+
+    /// Atomically renames the file over `dst`.
+    pub(crate) fn publish(mut self, dst: &Path) -> std::io::Result<()> {
+        folo_nn::io::rename_over(&self.tmp, dst)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `dst`, replacing an existing file.
+pub(crate) fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    StagedFile::write(dst, bytes)?.publish(dst)
 }
 
 /// Sorted file names in `dir`, for unit tests verifying atomic temp-file cleanup.
@@ -150,9 +198,9 @@ impl OutputFile {
         let mut out =
             OutputFile { command, given, has_model, model, suffix, ext, tmp: PathBuf::new(), file: None };
         let first = out.name(1);
-        let dir = first.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let first_name = first.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        let (tmp, handle) = create_temp_file(dir, first_name.as_deref()).map_err(|e| io_error(&first, e))?;
+        let (tmp, handle) =
+            create_temp_file(parent_dir(&first), first_name.as_deref()).map_err(|e| io_error(&first, e))?;
         out.tmp = tmp;
         out.file = Some(handle);
         Ok(out)
@@ -416,7 +464,7 @@ mod tests {
 
     use folo_test_support::TestDir;
 
-    use super::{NEXT_TEMP, OutputFile, dir_names};
+    use super::{NEXT_TEMP, OutputFile, StagedFile, dir_names, write_atomic};
     use crate::output::{CliError, ExitCode};
 
     fn fixture(tag: &str) -> (TestDir, PathBuf) {
@@ -561,5 +609,47 @@ mod tests {
         let e = OutputFile::new("export", &model, Some(dir.join("taken.onnx")), "", "onnx").err().unwrap();
         assert_eq!(e.code, "output_exists");
         assert_eq!(std::fs::read(dir.join("taken.onnx")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn write_new_replaces_atomically_handles_long_names_and_cleans_up_on_error() {
+        let dir = TestDir::new("infer-write-new");
+        let dst = dir.join("out.png");
+        write_atomic(&dst, b"first").unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+        write_atomic(&dst, b"second").unwrap();
+        assert_eq!(
+            (std::fs::read(&dst).unwrap(), dir_names(dir.path())),
+            (b"second".to_vec(), vec!["out.png".into()])
+        );
+
+        let (src, linked) = (dir.join("source.png"), dir.join("linked.png"));
+        std::fs::write(&src, b"original").unwrap();
+        std::fs::hard_link(&src, &linked).unwrap();
+        write_atomic(&linked, b"annotated").unwrap();
+        assert_eq!(
+            (std::fs::read(&src).unwrap(), std::fs::read(&linked).unwrap()),
+            (b"original".to_vec(), b"annotated".to_vec())
+        );
+
+        let long_dst = dir.join(format!("{}.png", "a".repeat(246)));
+        write_atomic(&long_dst, b"long").unwrap();
+        assert_eq!(std::fs::read(&long_dst).unwrap(), b"long");
+
+        let colliding_name = format!("{}{}-0.tmp", folo_nn::io::TEMP_PREFIX, std::process::id());
+        let colliding = dir.join(&colliding_name);
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        StagedFile::write_with(&colliding, b"exact", &counter).unwrap().publish(&colliding).unwrap();
+        assert_eq!(
+            (counter.load(std::sync::atomic::Ordering::Relaxed), std::fs::read(&colliding).unwrap()),
+            (2, b"exact".to_vec())
+        );
+
+        let existing_dir = dir.join("taken");
+        std::fs::create_dir(&existing_dir).unwrap();
+        assert!(write_atomic(&existing_dir, b"nope").is_err() && existing_dir.is_dir());
+        drop(StagedFile::write(&dst, b"dropped").unwrap());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"second");
+        assert!(dir_names(dir.path()).iter().all(|n| n == &colliding_name || !n.ends_with(".tmp")));
     }
 }
