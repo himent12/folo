@@ -23,7 +23,7 @@ export const NAV: NavGroup[] = [
   nav('Guides', [['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks'], ['docs/DOCKER.md', 'Docker']]),
   nav('Reference', [
     ['docs/API.md', 'HTTP API'], ['docs/MCP.md', 'MCP server'], ['docs/SERVER.md', 'Server internals'],
-    ['docs/FORMAT.md', '.folo file format'], ['docs/MODEL.md', 'Detector spec'], ['docs/VISION.md', 'Vision: the implementation'],
+    ['docs/FORMAT.md', '.folo file format'], ['docs/MODEL.md', 'Detector spec'], ['docs/VISION.md', 'Vision: tasks and internals'],
     ['docs/WORLD.md', 'World models'], ['docs/OMNI.md', 'FOLO-Omni: Unified Vision + World'],
     ['docs/NN.md', 'NN: layers and optimizers'], ['docs/DATA.md', 'Data'], ['docs/METRICS.md', 'Metrics'],
     ['docs/CORE.md', 'Core: tensors and autograd'], ['docs/GPU.md', 'GPU'], ['docs/WASM.md', 'In the browser'],
