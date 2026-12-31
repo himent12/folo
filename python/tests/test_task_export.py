@@ -34,7 +34,7 @@ outputs = [tensor("det_out", count, 6 + own)] if "decode" in flags else [
     tensor("box_raw", 64, count), tensor("cls_raw", 2, count), tensor("coef_raw" if task == "segment" else "kpt_raw", own, count)]
 if task == "segment": outputs.append(tensor("proto_out", 32, size // 4, size // 4))
 print(json.dumps({
-    "path": str(target), "bytes": target.stat().st_size, "format": flags["format"], "dtype": "f16" if "half" in flags else "f32", "fused": True,
+    "path": str(target), "bytes": target.stat().st_size, "format": flags["format"], "dtype": "f16" if "half" in flags or flags["format"] == "folo-f16" else "f32", "fused": True,
     "source": "ema", "arch": f"folo-n-{task}", "classes": ["cat", "dog"], "seconds": 0.5, "task": task, "opset": 17, "imgsz": size,
     "head": "o2m", "inputs": [tensor("images", 3, size, size)], "outputs": outputs}))
 '''
@@ -97,6 +97,18 @@ class TestTaskExport(unittest.TestCase):
                 record = model.export("onnx", self.tmp / "a.onnx", **options).raw_json  # type: ignore[arg-type,union-attr]
                 with self.subTest(model.weights, **options): self.assertEqual(tensors(request.expected_specs()), tensors(_serving.tensor_specs(record)))
 
+    def test_the_plan_of_a_v2_model_has_its_iou_output(self) -> None:
+        network, path = {"strides": [8, 16, 32], "reg_max": 8, "iou_head": True}, self.tmp / "v2.folo"
+        for task, own in (("detect", []), ("segment", [("coef_raw", 8), ("proto_out", 8)]), ("pose", [("kpt_raw", 10)])):
+            config = network if task == "detect" else {"classes": CLASSES, "detector": network, "num_protos": 8, "kpt_shape": [5, 2]}
+            metadata = {"folo.format": "1", "folo.task": task, "folo.classes": json.dumps(CLASSES), "folo.config": json.dumps(config)}
+            header = json.dumps({"__metadata__": metadata}).encode()
+            path.write_bytes(len(header).to_bytes(8, "little") + header)
+            request = export_formats._Request(
+                path, "onnx", None, half=False, int8=False, dynamic=False, dynamic_batch=False, imgsz=64, batch=None, options={"decode": False})
+            outputs = [(t.name, t.shape[1]) for t in request.expected_specs()[1]]
+            self.assertEqual(outputs, [("box_raw", 32), ("cls_raw", 2), ("iou_raw", 1), *own])
+
     def test_what_is_only_for_detection_models(self) -> None:
         for task, model in self.models.items():
             for why, format, options in (
@@ -113,6 +125,11 @@ class TestTaskExport(unittest.TestCase):
         model = self.model("pose", cli=self.tmp / "none")
         plan: Any = model.export("onnx", dry_run=True)
         self.assertEqual((plan.ready, plan.missing), (False, ("the folo program",)))
+        for format, tools, text in (("tflite", ("onnx2tf",), "onnx2tf"), ("ncnn", ("pnnx", "onnx2ncnn"), "pnnx or onnx2ncnn")):
+            both: Any = model.export(format, dry_run=True)
+            self.assertEqual(both.missing, ("the folo program", *tools))
+            self.assertIn(f"missing: the folo program, and {text} (", str(both))
+            for hint in (plan.install, self.models["pose"].export(format, dry_run=True).install): self.assertIn(hint, both.install)  # type: ignore[union-attr]
         with self.assertRaises(folo.FoloCliNotFoundError): model.export("onnx", self.tmp / "new" / "a.onnx")
         self.assertFalse((self.tmp / "new").exists())
 
@@ -123,7 +140,7 @@ class TestTaskExport(unittest.TestCase):
                     output = None if half else path
                     for _ in range(2): result: Any = model.export(format, output, half=half)
                     self.assertEqual((result.path, result.task, result.arch, result.files), (str(path), task, f"folo-n-{task}", ()))
-                    self.assertEqual((result.format, result.dtype), ("folo-f16", "f32") if half else ("onnx", "f32"))
+                    self.assertEqual((result.format, result.dtype), ("folo-f16", "f16") if half else ("onnx", "f32"))
                     self.assertEqual((path.read_bytes(), result.raw_json["path"]), (b"new " + result.format.encode(), str(path)))
                     path.write_bytes(b"old")
                     (self.bin / "broken").touch()

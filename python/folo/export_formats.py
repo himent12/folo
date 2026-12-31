@@ -30,6 +30,7 @@ from .types import ExportResult
 _ONNX_OPTIONS = frozenset(("dynamic_hw", "project_neck", "decode", "max_det", "head"))
 _DETECTOR_OPTIONS = frozenset(("project_neck", "max_det", "head"))
 _STRIDES = (8, 16, 32)
+_PROGRAM = "the folo program"
 
 
 @dataclass(frozen=True)
@@ -147,11 +148,17 @@ class ExportPlan:
         """Whether everything the plan needs is installed."""
         return not self.missing
 
+    @property
+    def _needs(self) -> str:
+        """The missing tools as text. Any one of the converters will do, but the program is needed as well."""
+        converters = " or ".join(tool for tool in self.missing if tool != _PROGRAM)
+        return ", and ".join(filter(None, (_PROGRAM if _PROGRAM in self.missing else "", converters)))
+
     def __str__(self) -> str:
         lines = [f"{self.format}: {self.weights} -> {self.output}"]
         lines += [f"  {i}. {step.description}: {step}" for i, step in enumerate(self.steps, 1)]
         if self.missing:
-            lines.append(f"  missing: {' or '.join(self.missing)} ({self.install})")
+            lines.append(f"  missing: {self._needs} ({self.install})")
         if not self.validated:
             lines.append("  not validated: FOLO's tests do not run this format, so compare its boxes before relying on it")
         return "\n".join(lines)
@@ -196,6 +203,8 @@ class _Request:
         network = config.get("detector", {}) if self.task != "detect" else config
         #: What raw outputs are decoded with.
         self.decoding = {"strides": list(network.get("strides", _STRIDES)), "dfl_margin": network.get("dfl_margin", 0)}
+        #: The channels of the raw boxes, and of the IoU that some v2 models predict for each of them.
+        self.box_channels, self.iou_channels = 4 * int(network.get("reg_max", 16)), int(bool(network.get("iou_head")))
         #: What a model card says about another task than detection.
         self.about: Dict[str, Any] = {"task": self.task} if self.task != "detect" else {}
         if self.task == "pose" and "kpt_shape" in config:
@@ -301,7 +310,10 @@ class _Request:
         if self.onnx["decode"]:
             name = "detections" if self.task == "detect" else "det_out"
             return inputs, (TensorSpec(name, dtype, (batch, count, 4 + len(self.classes) + own)), *others)
-        channels = (("box_raw", 64), ("cls_raw", len(self.classes)), ("coef_raw" if self.protos else "kpt_raw", own))
+        channels = (
+            ("box_raw", self.box_channels), ("cls_raw", len(self.classes)), ("iou_raw", self.iou_channels),
+            ("coef_raw" if self.protos else "kpt_raw", own),
+        )
         return inputs, (*(TensorSpec(name, dtype, (batch, n, count)) for name, n in channels if n), *others)
 
     @property
@@ -369,7 +381,7 @@ def export_model(
         find_cli(cli)
     if not plan.ready:
         raise FoloMissingToolError(
-            f"exporting to {plan.format} needs {' or '.join(plan.missing)}, which is not installed here: {plan.install}",
+            f"exporting to {plan.format} needs {plan._needs}, which is not installed here: {plan.install}",
             code="missing_tool",
         )
     request.output.parent.mkdir(parents=True, exist_ok=True)
@@ -408,7 +420,7 @@ def _plan(request: _Request, cli: Optional[PathLike]) -> ExportPlan:
         try:
             find_cli(cli)
         except FoloCliNotFoundError as exc:
-            missing, install = ("the folo program",), str(exc)
+            missing, install = (_PROGRAM, *missing), f"{exc}; {install}" if missing else str(exc)
     return ExportPlan(spec.name, str(request.weights), str(request.output), dict(request.onnx), steps, missing, install if missing else "", spec.validated)
 
 

@@ -445,6 +445,8 @@ class TestTaskRuns(Packages):
             own = folo.TaskMetrics(0.375, 0.125, 0.625, (0.375, 0.0))
             self.assertEqual((metrics[0].masks, metrics[0].keypoints), (own, None) if "masks" in record["val"] else (None, own))
             self.assertEqual((metrics[0].map50_95, metrics[0].fitness), (0.5, 0.125))
+            record["train_loss"]["aux"] = 0.5  # Only models on a v2 detector have it.
+            self.assertEqual(TrainEpoch.from_dict(record).scalars(), {**scalars, "train/aux_loss": 0.5})
 
     def test_the_best_epoch_is_that_of_the_masks_or_keypoints(self) -> None:
         for task in TASK_SCALARS:

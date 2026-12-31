@@ -316,8 +316,8 @@ YOLO tools use, and the loggers below send exactly these:
 | Model | Losses | Accuracy |
 |---|---|---|
 | every model | `train/box_loss`, `train/cls_loss`, `train/dfl_loss` | `metrics/precision`, `metrics/recall`, `metrics/mAP50`, `metrics/mAP50-95` of the boxes |
-| segmentation, also | `train/seg_loss`, `train/dice_loss` | `metrics/mAP50(M)`, `metrics/mAP50-95(M)`, `metrics/AR50-95(M)` of the masks |
-| pose, also | `train/pose_loss`, `train/kobj_loss` | `metrics/mAP50(P)`, `metrics/mAP50-95(P)`, `metrics/AR50-95(P)` of the keypoints |
+| segmentation, also | `train/seg_loss`, `train/dice_loss`, and `train/aux_loss` on a v2 detector | `metrics/mAP50(M)`, `metrics/mAP50-95(M)`, `metrics/AR50-95(M)` of the masks |
+| pose, also | `train/pose_loss`, `train/kobj_loss`, and `train/aux_loss` on a v2 detector | `metrics/mAP50(P)`, `metrics/mAP50-95(P)`, `metrics/AR50-95(P)` of the keypoints |
 
 `AR50-95` is the average recall described [above](#validate-and-train). MLflow does not allow parentheses in names, so there
 it is `metrics/mAP50-95M`. For these models `run.best` is the epoch with the best masks or keypoints, whose weights are also
@@ -405,11 +405,13 @@ Their outputs are:
 
 | | `decode=True`, the default | `decode=False` |
 |---|---|---|
-| segmentation | `det_out`: a row `x1 y1 x2 y2`, a score per class, and 32 mask coefficients for every anchor. `proto_out`: 32 prototypes at a quarter of `imgsz` | `box_raw`, `cls_raw`, `coef_raw`, `proto_out` |
-| pose | `det_out`: a row `x1 y1 x2 y2`, a score per class, and `x y` or `x y visibility` per keypoint for every anchor | `box_raw`, `cls_raw`, `kpt_raw` |
+| segmentation | `det_out`: a row `x1 y1 x2 y2`, a score per class, and the mask coefficients (32 by default) for every anchor. `proto_out`: as many prototypes, at a quarter of `imgsz` | `box_raw`, `cls_raw`, `iou_raw` if there is one, `coef_raw`, `proto_out` |
+| pose | `det_out`: a row `x1 y1 x2 y2`, a score per class, and `x y` or `x y visibility` per keypoint for every anchor | `box_raw`, `cls_raw`, `iou_raw` if there is one, `kpt_raw` |
 
 - Boxes and keypoints are in input pixels, and may lie outside the image. Scores and visibility are from 0 to 1. NMS is left
   to you: these models have no one-to-one head.
+- Read raw outputs by name. v2 models with an IoU head have `iou_raw` in between, and `box_raw` has `4 * reg_max` channels,
+  which is 64 unless the model was made with another `reg_max`.
 - The mask of a box: multiply its coefficients with the prototypes and add them up, take the sigmoid, resize that to the input
   bilinearly, and keep the pixels over 0.5 inside the box. FOLO's tests do this with ONNX Runtime and get the masks and
   keypoints of the weights.
