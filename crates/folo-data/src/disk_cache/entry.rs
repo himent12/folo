@@ -7,14 +7,14 @@
 //! | 12..16 | `u32` `max_side` (0: none) |
 //! | 16..24 | `u64` length of the image file |
 //! | 24..32 | `i64` modification time of the image file, in nanoseconds since 1970 |
-//! | 32..48 | `u128` hash of the image file's absolute path, which is also the name of the entry |
+//! | 32..48 | `u128` hash of the image file's absolute path and of `max_side`, which is also the name of the entry |
 //! | 48..56 | `u32` width and height of the pixels |
 //! | 56..64 | `u32` width and height of the decoded image, before shrinking |
 //! | 64..80 | `u128` hash of bytes 0..64 and the pixels |
 //! | 80.. | the pixels: `R G B`, rows top to bottom, no padding |
 
 use super::CachedImage;
-use crate::audit::{Hasher128, hash128};
+use crate::audit::Hasher128;
 use crate::dataset::cache::Stamp;
 use crate::image::Image;
 use std::fs::File;
@@ -27,7 +27,7 @@ const MAGIC: &[u8; 8] = b"FOLOIMG\0";
 const VERSION: u32 = 1;
 const TAG: usize = 48;
 const SUMMED: usize = 64;
-const HEADER: usize = 80;
+pub(super) const HEADER: usize = 80;
 /// Pixels are read and hashed in pieces that fit in a CPU's level 2 cache.
 const PIECE: usize = 256 << 10;
 const EXTENSION: &str = ".fimg";
@@ -40,11 +40,19 @@ pub(super) struct Tag {
 }
 
 impl Tag {
-    pub fn new(source: &Path, stamp: Stamp, max_side: Option<u32>) -> Self {
+    /// The name of the entry for the image file `source`.
+    pub fn key(source: &Path, max_side: Option<u32>) -> u128 {
         // The file the system opens: `a/link/../x` and `a/x` are two files when `link` points elsewhere, so `..` is only
         // taken out on Windows, which does so itself.
         let source = std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf());
-        let key = hash128(source.as_os_str().as_encoded_bytes());
+        let mut hash = Hasher128::new();
+        hash.update(source.as_os_str().as_encoded_bytes());
+        hash.update(&max_side.unwrap_or(0).to_le_bytes());
+        hash.finish()
+    }
+
+    pub fn new(source: &Path, stamp: Stamp, max_side: Option<u32>) -> Self {
+        let key = Self::key(source, max_side);
         let mut bytes = [0; TAG];
         bytes[..8].copy_from_slice(MAGIC);
         bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
@@ -64,6 +72,12 @@ pub(super) fn path(dir: &Path, key: u128) -> PathBuf {
 /// The name of an entry while it is written: write `n` of a process.
 fn temporary_name(key: u128, process: u32, n: u64) -> String {
     format!(".{key:032x}{EXTENSION}.{process}-{n}{TEMPORARY}")
+}
+
+/// A name in `dir` that no other write uses, for entry `key` while it is written.
+pub(super) fn temporary(dir: &Path, key: u128) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    dir.join(temporary_name(key, std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// Bytes the entry of `image` takes.
@@ -137,7 +151,6 @@ pub(super) fn read(dir: &Path, tag: &Tag) -> Option<CachedImage> {
 /// Writes the entry of `tag` to a temporary file and renames it, replacing the entry that was there. The data is not
 /// forced to the disk: after a power failure the checksum finds what is missing.
 pub(super) fn write(dir: &Path, tag: &Tag, decoded: &CachedImage) -> std::io::Result<()> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let CachedImage { image, orig_size: [orig_w, orig_h] } = decoded;
     let mut head = [0; HEADER];
     head[..TAG].copy_from_slice(&tag.bytes);
@@ -151,8 +164,7 @@ pub(super) fn write(dir: &Path, tag: &Tag, decoded: &CachedImage) -> std::io::Re
     sum.update(&image.data);
     head[SUMMED..].copy_from_slice(&sum.finish().to_le_bytes());
 
-    let (process, n) = (std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed));
-    let temporary = dir.join(temporary_name(tag.key, process, n));
+    let temporary = temporary(dir, tag.key);
     // `create_new`: a process with the same id on another machine or in another container may share the folder.
     let written = {
         let mut file = File::create_new(&temporary)?;

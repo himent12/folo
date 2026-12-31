@@ -3,8 +3,8 @@
 //!
 //! [`DiskImageCache`] keeps one `.fimg` file per image in a folder of its own: the decoded RGB pixels, shrunk first if
 //! [`DiskCacheOptions::max_side`] says so. A hit is one read straight into the buffer of the returned
-//! [`Image`]. [`CachedDataset`] puts the cache in front of any [`Dataset`](crate::Dataset), so a
-//! [`DataLoader`](crate::DataLoader) can use it.
+//! [`Image`]. A [`DataLoader`](crate::DataLoader) uses it with [`CacheMode::Disk`](crate::CacheMode::Disk), and
+//! [`CachedDataset`] puts it in front of any [`Dataset`](crate::Dataset).
 //!
 //! - **An entry is used only if it is whole and up to date.** It records the length and the modification time of the
 //!   image file, the `max_side` it was made with, and a checksum. If any of them does not match, the image is decoded
@@ -19,8 +19,13 @@
 mod dataset;
 mod entry;
 mod index;
+mod loader;
+mod space;
 
 pub use dataset::CachedDataset;
+pub(crate) use loader::LoaderCache;
+pub use loader::{DISK_CACHE_SPARE, DiskCacheNeed};
+pub use space::free_space;
 
 use crate::augment::fit_rect_dims;
 use crate::dataset::cache::Stamp;
@@ -30,7 +35,9 @@ use entry::Tag;
 use index::Index;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 crate::data_structs! {
     /// Settings of a [`DiskImageCache`].
@@ -38,13 +45,15 @@ crate::data_structs! {
     @default [Copy, Eq] DiskCacheOptions {
         pub max_side: Option<u32> => "Shrink an image whose longer side is above this to exactly this many pixels before storing it. Smaller images are stored as they are. `None` stores every image in full.",
         pub max_bytes: Option<u64> => "The most the entries may take on disk, or `None` for no limit.",
+        pub min_free: Option<u64> => "Stop storing images when the drive would have less than this many bytes left, whoever filled it. `None` does not look, and neither does a system that does not say how much is free.",
+        pub max_age_days: Option<u32> => "Delete entries that were written longer ago than this when the cache is opened, so that a folder does not keep the images of every dataset it ever saw. `None` keeps them.",
     }
     /// What a [`DiskImageCache`] did since it was opened, and what it holds.
     [Copy, Eq, Default] DiskCacheStats {
         pub hits: u64 => "Images read from the cache.",
         pub misses: u64 => "Images that had to be decoded: not in the cache, out of date or damaged.",
         pub stored: u64 => "Entries written.",
-        pub evicted: u64 => "Entries removed to stay within `max_bytes`.",
+        pub evicted: u64 => "Entries removed to make room for others, within `max_bytes` and `min_free`.",
         pub write_errors: u64 => "Entries that could not be written, for example because the disk is full.",
         pub entries: u64 => "Entries in the folder.",
         pub bytes: u64 => "Bytes these entries take.",
@@ -62,7 +71,7 @@ crate::data_structs! {
 /// use folo_data::disk_cache::{DiskCacheOptions, DiskImageCache};
 ///
 /// # fn main() -> folo_data::Result<()> {
-/// let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30) };
+/// let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30), ..Default::default() };
 /// let cache = DiskImageCache::open("D:/cache/coco", options)?;
 /// let first = cache.get_or_decode("coco/images/000000000139.jpg".as_ref())?; // decodes and stores
 /// let again = cache.get_or_decode("coco/images/000000000139.jpg".as_ref())?; // reads the stored pixels
@@ -78,12 +87,19 @@ pub struct DiskImageCache {
     index: Mutex<Index>,
 }
 
+/// What the cache has of an image.
+enum Found {
+    Hit(CachedImage),
+    /// With the tag of the entry to write, if the image may be stored.
+    Miss(Option<Tag>),
+}
+
 impl DiskImageCache {
-    /// Opens the cache in `dir`, creating the folder if needed. Entries from earlier runs are kept, except that the
-    /// oldest go if they take more than `max_bytes`.
+    /// Opens the cache in `dir`, creating the folder if needed. Entries from earlier runs are kept, except those above
+    /// `max_age_days`, and the oldest if they take more than `max_bytes`.
     ///
-    /// Give each dataset and each `max_side` its own folder. An image has one entry, so two runs that share a folder but
-    /// not `max_side` would replace each other's. The cache touches only files with the names it gives.
+    /// Datasets can share a folder, and so can caches with another `max_side`: an image has one entry for each. The cache
+    /// touches only files with the names it gives.
     ///
     /// Fails if the process has a [read guard](crate::guard) that refuses `dir`. In an allowed folder, an entry that the
     /// guard refuses is not read, and its image is decoded each time. The guard is about reading only: `max_bytes` and
@@ -95,7 +111,8 @@ impl DiskImageCache {
         let dir = dir.into();
         let io = |e| DataError::io(&dir, e);
         crate::guard::check(&dir).and_then(|()| std::fs::create_dir_all(&dir)).map_err(io)?;
-        let mut index = Index::scan(&dir, SystemTime::now()).map_err(io)?;
+        let mut index =
+            Index::scan(&dir, SystemTime::now(), options.max_age_days.map(|days| DAY * days)).map_err(io)?;
         if let Some(max) = options.max_bytes {
             index.make_room(&dir, 0, max);
         }
@@ -114,13 +131,27 @@ impl DiskImageCache {
 
     /// The image file at `path`: from the cache, or decoded by [`read_image`] and stored for the next time.
     ///
-    /// With `max_bytes`, a new entry takes the place of entries this cache has not used since it was opened, the oldest
-    /// first. Entries it has used stay. So once the epoch's images fill the limit, the others are decoded every time;
+    /// With `max_bytes` or `min_free`, a new entry takes the place of entries this cache has not used since it was opened,
+    /// the oldest first. Entries it has used stay. So once the epoch's images fill the limit, the others are decoded every time;
     /// replacing entries instead would only rewrite the cache in each epoch.
     ///
     /// A file changed within the last two seconds is decoded but not stored. A second change that soon could leave its
     /// length and time as they were.
     pub fn get_or_decode(&self, path: &Path) -> Result<CachedImage> {
+        let tag = match self.look(path)? {
+            Found::Hit(image) => return Ok(image),
+            Found::Miss(tag) => tag,
+        };
+        let decoded = self.decode(path)?;
+        if let Some(tag) = tag
+            && let Some(reserved) = self.reserve(&tag, &decoded)
+        {
+            self.write(&tag, reserved, &decoded);
+        }
+        Ok(decoded)
+    }
+
+    fn look(&self, path: &Path) -> Result<Found> {
         let io = |e| DataError::io(path, e);
         // Taken before the pixels are read: if the file changes in between, the entry is out of date from the start.
         let meta = crate::guard::check(path).and_then(|()| std::fs::metadata(path)).map_err(io)?;
@@ -132,42 +163,55 @@ impl DiskImageCache {
             let seen = self.index().look(tag.key);
             if let Some(found) = entry::read(&self.dir, tag) {
                 self.index().hit(&self.dir, tag.key, seen, entry::file_len(&found.image));
-                return Ok(found);
+                return Ok(Found::Hit(found));
             }
             self.index().forget(&self.dir, tag.key, seen);
         } else {
             self.index().misses += 1;
         }
-        let decoded = self.decode(path)?;
-        if let Some(tag) = tag.filter(|_| stamp.is_some_and(|s| s.settled(SystemTime::now()))) {
-            self.store(&tag, &decoded);
-        }
-        Ok(decoded)
+        Ok(Found::Miss(tag.filter(|_| stamp.is_some_and(|s| s.settled(SystemTime::now())))))
     }
 
     fn decode(&self, path: &Path) -> Result<CachedImage> {
         let image = read_image(path)?;
-        let (w, h) = (image.width, image.height);
-        let image = match self.options.max_side {
-            Some(max) if w.max(h) > max => {
-                let (nw, nh) = fit_rect_dims(w, h, max, max);
-                let small = crate::resize::resize(&image, nw, nh);
-                crate::buffers::recycle(image.data);
-                small
-            }
-            _ => image,
-        };
-        Ok(CachedImage { image, orig_size: [w, h] })
+        let orig_size = [image.width, image.height];
+        let [w, h] = self.stored_size(orig_size);
+        if [w, h] == orig_size {
+            return Ok(CachedImage { image, orig_size });
+        }
+        let small = crate::resize::resize(&image, w, h);
+        crate::buffers::recycle(image.data);
+        Ok(CachedImage { image: small, orig_size })
     }
 
-    fn store(&self, tag: &Tag, decoded: &CachedImage) {
-        let len = entry::file_len(&decoded.image);
-        let reserved = self.index().reserve(&self.dir, tag.key, len, self.options.max_bytes);
-        if let Some(reserved) = reserved {
-            // Not under the lock: other threads go on reading and writing.
-            let written = entry::write(&self.dir, tag, decoded).is_ok();
-            self.index().finish(&self.dir, tag.key, reserved, written);
+    /// The size at which an image of `[w, h]` pixels is stored.
+    fn stored_size(&self, [w, h]: [u32; 2]) -> [u32; 2] {
+        match self.options.max_side {
+            Some(max) if w.max(h) > max => fit_rect_dims(w, h, max, max).into(),
+            _ => [w, h],
         }
+    }
+
+    /// The most the folder may hold, when its entries take `bytes` and the drive has `free` bytes left.
+    fn limit(&self, bytes: u64, free: Option<u64>) -> Option<u64> {
+        let by_space = self.options.min_free.zip(free).map(|(min, free)| (bytes + free).saturating_sub(min));
+        self.options.max_bytes.into_iter().chain(by_space).min()
+    }
+
+    /// Makes room for the entry of `decoded`, for [`Self::write`]. `None` if there is none, or if the entry is there or
+    /// being written.
+    fn reserve(&self, tag: &Tag, decoded: &CachedImage) -> Option<u64> {
+        // Asked each time, because other programs write to the drive too. It takes microseconds, and writing milliseconds.
+        let free = self.options.min_free.and_then(|_| free_space(&self.dir));
+        let mut index = self.index();
+        let max = self.limit(index.stats().bytes, free);
+        index.reserve(&self.dir, tag.key, entry::file_len(&decoded.image), max)
+    }
+
+    /// Writes an entry. Not under the lock: other threads go on reading and writing.
+    fn write(&self, tag: &Tag, reserved: u64, decoded: &CachedImage) {
+        let written = entry::write(&self.dir, tag, decoded).is_ok();
+        self.index().finish(&self.dir, tag.key, reserved, written);
     }
 
     /// What the cache did since it was opened, and what it holds. Entries that another process adds are counted once

@@ -5,7 +5,8 @@
 //! Options: `--images N` (default 256), `--data PATH [--split train|val|test]`, `--imgsz S` (default 640),
 //! `--height H` (benchmark loaders at width S and height H, skipping the square-only stage breakdown),
 //! `--workers A,B,..` (default `1,8,<cores>`), `--batches N`, `--rounds N` (default 3), `--no-stages`,
-//! `--no-val`, `--cache ram`, `--same-epoch`, and env `SCAN_CACHE=DIR`.
+//! `--no-val`, `--cache ram|disk [--cache-dir DIR]` (filled before the timing starts), `--rect`,
+//! `--multi-scale M`, `--same-epoch`, and env `SCAN_CACHE=DIR`.
 
 use folo_data::augment::{flip_lr, mosaic4, random_affine, random_hsv, resize_long_side};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
@@ -40,6 +41,9 @@ struct Args {
     stages: bool,
     val: bool,
     cache: CacheMode,
+    cache_dir: Option<PathBuf>,
+    rect: bool,
+    multi_scale: f32,
     same_epoch: bool,
 }
 
@@ -72,7 +76,14 @@ impl Args {
             height,
             stages: height.is_none() && !flag("--no-stages"),
             val: !flag("--no-val"),
-            cache: if val("--cache") == Some("ram") { CacheMode::Ram } else { CacheMode::None },
+            cache: match val("--cache") {
+                Some("ram") => CacheMode::Ram,
+                Some("disk") => CacheMode::Disk,
+                _ => CacheMode::None,
+            },
+            cache_dir: val("--cache-dir").map(PathBuf::from),
+            rect: flag("--rect"),
+            multi_scale: val("--multi-scale").map_or(0.0, |v| v.parse().expect("--multi-scale")),
             same_epoch: flag("--same-epoch"),
         }
     }
@@ -95,7 +106,10 @@ impl Args {
                 Some(h) => DataLoader::new_rect(ds.clone(), cfg, [self.imgsz, h])?,
                 None => DataLoader::new(ds.clone(), cfg)?,
             };
-            epoch_rate(&loader, warm_epoch, warm_batches)?;
+            let first = epoch_rate(&loader, warm_epoch, warm_batches)?;
+            if loader.config().cache != CacheMode::None {
+                println!("| {workers:>7} | {first:>7.1} | (first epoch)   |");
+            }
             let mut rates = (0..self.rounds)
                 .map(|r| epoch_rate(&loader, round_epoch(r), self.batches))
                 .collect::<folo_data::Result<Vec<_>>>()?;
@@ -117,7 +131,7 @@ fn epoch_rate(loader: &DataLoader, epoch: u32, batches: usize) -> folo_data::Res
 }
 
 fn main() -> folo_data::Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     if let Some(dir) = std::env::var_os("SCAN_CACHE").filter(|d| !d.is_empty()) {
         folo_data::set_scan_cache_dir(Some(dir.into()));
     }
@@ -202,7 +216,13 @@ fn main() -> folo_data::Result<()> {
         println!();
     }
 
-    let warm = if args.cache == CacheMode::Ram {
+    // Of its own, so that it is empty at the start, unless `--cache-dir` names one.
+    let mut own_cache = None;
+    if args.cache == CacheMode::Disk && args.cache_dir.is_none() {
+        own_cache = Some(folo_test_support::TestDir::new("bench-pipeline-cache"));
+        args.cache_dir = own_cache.as_ref().map(|d| d.to_path_buf());
+    }
+    let warm = if args.cache != CacheMode::None {
         usize::MAX
     } else if args.same_epoch {
         args.batches
@@ -213,7 +233,7 @@ fn main() -> folo_data::Result<()> {
         &format!("DataLoader, full train transform (decode + mosaic + affine + HSV + flip + collate to u8), batch 16, median of {} epochs", args.rounds),
         &train, warm, u32::from(args.same_epoch),
         |e| if args.same_epoch { 1 } else { 1 + e as u32 },
-        |workers| LoaderConfig { batch_size: 16, imgsz: s, workers, seed: 0, u8_images: true, cache: args.cache, ..Default::default() },
+        |workers| LoaderConfig { batch_size: 16, imgsz: s, workers, seed: 0, u8_images: true, cache: args.cache, cache_dir: args.cache_dir.clone(), rect: args.rect, multi_scale: args.multi_scale, ..Default::default() },
     )?;
     if args.val {
         args.bench_loader(
@@ -225,6 +245,7 @@ fn main() -> folo_data::Result<()> {
             |workers| LoaderConfig { workers, u8_images: true, ..LoaderConfig::val(32, s) },
         )?;
     }
+    drop(own_cache);
     if let Some(dir) = scratch {
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -168,6 +168,7 @@ pub(super) fn recalibrate_bn_stats_with_options(
             prefetch_batches: 2,
             u8_images: ctx.is_some(),
             cache: folo_data::CacheMode::None,
+            cache_dir: None,
             multi_scale: 0.0,
             multi_scale_interval: 1,
             rect: false,

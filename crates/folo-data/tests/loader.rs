@@ -292,10 +292,7 @@ fn ram_cache_loads_each_image_once() {
         assert!(gets.swap(0, Ordering::SeqCst) >= 10);
         collect(&loader, 1);
         let again = gets.load(Ordering::SeqCst);
-        match cache {
-            CacheMode::Ram => assert_eq!(again, 0),
-            CacheMode::None => assert!(again >= 10),
-        }
+        assert!(if cache == CacheMode::Ram { again == 0 } else { again >= 10 }, "{cache:?}: {again}");
     }
 }
 

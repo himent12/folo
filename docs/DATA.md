@@ -811,11 +811,31 @@ sample per rank. All workers keep the full dataset for augmentations that draw o
   and `tests/formats.rs`): a change that alters a batch's bytes fails there.
 
 ### Disk cache of decoded images
-`disk_cache::DiskImageCache` keeps decoded images in a folder, for a dataset that does not fit in memory. YOLO trainers
-call this `cache=disk`. There is no CLI flag for it yet: it is for Rust code.
+`folo train --cache disk` decodes each training image once and keeps its pixels in a file, for a dataset that does not fit in
+memory. YOLO trainers call this `cache=disk`. In Rust, set `cache: CacheMode::Disk` and `cache_dir` in `LoaderConfig` or in
+`TrainOptions`.
+
+- **The batches are the same bit for bit.** An image above the training size is stored with its long side at `imgsz`, a
+  smaller one as it is. The size it had before is stored too, and boxes, letterbox geometry and `ImageMeta::orig_size` come
+  from that. With `--rect`, a mosaic can need an image at another size: then it is decoded from its own file. With
+  `multi_scale` every batch has another size, so images are stored in full. JPEGs larger than the largest batch are left
+  out then: decoding the part that a batch shows is faster than reading all their pixels.
+- **The drive does not hold up training.** A thread of its own writes the images. If more than 128 MiB wait for the drive,
+  the loader goes on as without a cache, and an image it skipped is stored in a later epoch.
+- **One folder for everything.** The command line uses `$FOLO_CACHE_DIR/images` (default `~/.folo/cache/images`). Datasets,
+  runs, image sizes and the GPUs of one run share it, and a later run starts with what is there.
+- **It leaves room on the drive.** The log says how much the images need. The cache stops when less than 10 GiB would be free
+  (`DISK_CACHE_SPARE`), whoever filled the drive. First, images that this run has not used make way, the oldest first. What
+  does not fit is decoded in every epoch, and the log warns of it. Images stored more than 60 days ago are deleted when a run
+  opens the cache. Deleting the folder is always safe.
+- **Errors are reported.** A folder that cannot be created or written to is refused before the run starts. If a write fails
+  later, the image is used all the same, and the log warns after the epoch.
+- Validation images are not cached, and neither are images of a `Dataset` without files (`Dataset::encoded_image`).
+
+`disk_cache::DiskImageCache` is the cache on its own, with other limits:
 
 ```rust
-let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30) };
+let options = DiskCacheOptions { max_side: Some(640), max_bytes: Some(200 << 30), ..Default::default() };
 let cache = DiskImageCache::open("D:/cache/coco", options)?;
 let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
 ```
@@ -829,22 +849,42 @@ let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
   removes temporary files that are more than an hour old.
 - `max_bytes` limits the size of the folder. A new entry replaces entries that were not used since the cache was opened,
   the oldest first. Entries in use stay, and images that do not fit are decoded every time. The limit covers what was in
-  the folder at the start and what this process adds, not what other processes add later.
+  the folder at the start and what this process adds, not what other processes add later. `min_free` does: it asks the
+  system for the free space before each write.
+- `max_age_days` deletes entries that were written longer ago when the cache is opened.
 - If an entry cannot be written, for example because the disk is full, the image is still returned.
-- `stats()` gives hits, misses, writes, evictions, failed writes, entries and bytes. `clear()` deletes the entries and
-  no other file.
-- Use one folder per dataset and `max_side`. An image has one entry, so two runs that share a folder but not `max_side`
-  replace each other's entries and gain nothing.
-- An image is known by its absolute path. If a symbolic link in the path is changed to lead to another image, the cache
-  notices only when the length or the modification time differs.
+- `stats()` gives hits, misses, writes, evictions, failed writes, entries and bytes. `clear()` deletes the entries and no
+  other file. `DataLoader::disk_cache()` gives the cache of a loader, and `disk_cache_need()` what its dataset takes and
+  whether that fits.
+- An image is known by its absolute path, and has one entry for each `max_side`. If a symbolic link in the path is changed to
+  lead to another image, the cache notices only when the length or the modification time differs.
 
-`CachedDataset::new(dataset, cache)` puts the cache in front of a `Dataset`, for use with `DataLoader`. Batches are the
-same as without it. It needs a cache without `max_side`, because a `Dataset` cannot report the size an image had before it
-was shrunk.
+`CachedDataset::new(dataset, cache)` puts such a cache in front of a `Dataset`. It needs a cache without `max_side`, because a
+`Dataset` cannot report the size an image had before it was shrunk.
 
-**When it helps.** Pixels take much more space than a JPEG, and FOLO decodes JPEGs quickly. These are times per image on
-an i7-14700KF with other work running, with all files in the operating system's memory
-(`cargo bench -p folo-data --bench disk_cache`):
+**When it helps.** Pixels take much more space than a JPEG, and FOLO decodes JPEGs quickly. So the gain is large for images
+well above the training size, and small for others. These are images per second that `DataLoader` delivers at 640 px with
+mosaic and 8 workers on an i7-14700KF, with other work running and all files in the operating system's memory
+(`cargo bench -p folo-data --bench pipeline -- --data PATH --workers 8 --cache disk`):
+
+| images | no cache | disk, first epoch | disk, later | RAM, later |
+|---|---|---|---|---|
+| 1920 x 1080 | 358, 372 | 515, 515 | 1487, 1589 | 2538, 2350 |
+| 1920 x 1080, `--rect` | 452 | 393 | 2224 | |
+| 1920 x 1080, `multi_scale` 0.25 (no image is kept) | 351 | 347 | 356 | |
+| COCO val2017 | 1149, 1188 | 973, 1130 | 1294, 891 | 2156, 2297 |
+| COCO val2017, `--rect` | 1458 | 1133 | 1549 | |
+| COCO val2017, `multi_scale` 0.25 | 1225 | 865 | 1546 | |
+
+- It speeds up training only where the loader is the limit. `folo-n` on an RTX 4080 SUPER trained on 512 of the
+  1920 x 1080 images at about 250 images per second. With 8 workers the epochs took 2 s with and without the cache. With 2
+  workers the 4 epochs of a run took 8.1, 5.9, 4.1 and 4.0 s without it, and 3.9, 3.7, 3.7 and 3.6 s on stored images.
+- **When the entries do not fit in memory, the drive decides.** A mosaic sample reads 4 images. To be as fast as decoding in
+  the table, the drive must deliver about 1 GB/s for 1920 x 1080 images (691 KB per entry) and about 4 GB/s for COCO
+  (823 KB). In the second COCO run one epoch had to wait for a busy drive and fell to 143 images per second.
+- If the decoded images fit in memory, use `CacheMode::Ram`, which needs no reads at all.
+
+The cache alone, in time per image (`cargo bench -p folo-data --bench disk_cache`):
 
 | images | stored | 1 thread: JPEG, cache | 8 threads: JPEG, cache | size of the JPEG, entry |
 |---|---|---|---|---|
@@ -853,13 +893,6 @@ an i7-14700KF with other work running, with all files in the operating system's 
 | 1280 x 720 | 640 px | 2.67 ms, 0.25 ms | 0.49 ms, 0.09 ms | 163 KB, 691 KB |
 | 1920 x 1080 | in full | 5.60 ms, 3.09 ms | 1.08 ms, 0.67 ms | 365 KB, 6221 KB |
 | 1920 x 1080 | 640 px | 5.99 ms, 0.23 ms | 1.03 ms, 0.11 ms | 365 KB, 691 KB |
-
-- Large images stored at the training size gain the most: 4 to 27 times.
-- Through `DataLoader` with 8 workers there was no clear gain: three runs gave 0.86 to 1.20 times the images per second.
-  Images are stored in full there, and the loader decodes only the pixels of a JPEG that a sample shows.
-- When the files do not fit in memory, the drive decides. For the 8 threads of the COCO row it would have to deliver
-  4.3 GB/s for the cache to be as fast as decoding, and 0.35 GB/s for 1920 x 1080 images stored at 640 px.
-- If the decoded images fit in memory, use `CacheMode::Ram`, which needs no reads at all.
 
 An entry (`<hash of the path>.fimg`) is a header of 80 bytes followed by the pixels, `R G B`, rows top to bottom.
 `src/disk_cache/entry.rs` lists the fields.

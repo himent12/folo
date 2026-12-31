@@ -873,6 +873,7 @@ dependencies = [
  "crossbeam-channel",
  "folo-test-support",
  "image",
+ "libc",
  "rayon",
  "serde",
  "serde_json",

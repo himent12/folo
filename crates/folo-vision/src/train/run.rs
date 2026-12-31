@@ -128,6 +128,7 @@ impl Trainer {
         if let Some(s) = super::view::summary(&self.cfg, &self.data) {
             self.log_info(s);
         }
+        self.log_disk_cache();
         if self.cfg.repeat_factor_t > 0.0 {
             let (n_raw, n_epoch) = (self.data.train.len(), self.loader.epoch_len());
             let factor = n_epoch as f64 / n_raw.max(1) as f64;
@@ -205,6 +206,7 @@ impl Trainer {
                 stopped = true;
                 break;
             };
+            self.warn_of_disk_cache_errors();
             if self.swarm.is_some() {
                 self.average_swarm(e, 0, Some(&mut train_loss))?;
                 if self.stopping() {

@@ -43,9 +43,10 @@ fn list(dir: &Path) -> Result<std::fs::ReadDir> {
 }
 
 impl Index {
-    /// Lists `dir`, and removes the temporary files of writers that were stopped.
-    pub fn scan(dir: &Path, now: SystemTime) -> Result<Self> {
+    /// Lists `dir`, and removes the temporary files of writers that were stopped, and entries above `max_age`.
+    pub fn scan(dir: &Path, now: SystemTime, max_age: Option<Duration>) -> Result<Self> {
         let mut index = Index::default();
+        let above = |age: Duration, modified| now.duration_since(modified).is_ok_and(|a| a > age);
         let mut found = Vec::new();
         for file in list(dir)? {
             let file = file?;
@@ -57,9 +58,13 @@ impl Index {
             let Some(meta) = file.metadata().ok().filter(|m| m.is_file()) else { continue };
             let modified = meta.modified().unwrap_or(now);
             if let Kind::Entry(key) = kind {
+                let old = max_age.is_some_and(|age| above(age, modified));
+                if old && std::fs::remove_file(file.path()).is_ok() {
+                    continue;
+                }
                 index.insert(key, meta.len(), false, false);
                 found.push((modified, key));
-            } else if now.duration_since(modified).is_ok_and(|age| age > ABANDONED) {
+            } else if above(ABANDONED, modified) {
                 let _ = std::fs::remove_file(file.path());
             }
         }
@@ -78,6 +83,11 @@ impl Index {
             entries: self.slots.len() as u64,
             bytes: self.bytes,
         }
+    }
+
+    /// Whether entry `key` is there, as far as this process knows.
+    pub fn contains(&self, key: u128) -> bool {
+        self.slots.contains_key(&key)
     }
 
     fn new_version(&mut self) -> u64 {
@@ -221,7 +231,7 @@ impl Index {
         }
         // What is left: files that could not be deleted, and entries that another thread is writing. These get a new
         // version, by which `finish` knows that they were cleared.
-        let left = Index::scan(dir, SystemTime::now())?;
+        let left = Index::scan(dir, SystemTime::now(), None)?;
         let version = self.new_version();
         self.slots.retain(|key, slot| {
             if slot.writing {
@@ -246,7 +256,7 @@ mod tests {
     /// Entries and bytes as counted, which must be what is in the folder.
     #[track_caller]
     fn counted(index: &Index, dir: &Path) -> (u64, u64) {
-        let on_disk = Index::scan(dir, SystemTime::now()).unwrap().stats();
+        let on_disk = Index::scan(dir, SystemTime::now(), None).unwrap().stats();
         let stats = index.stats();
         assert_eq!((stats.entries, stats.bytes), (on_disk.entries, on_disk.bytes));
         let idle = index.slots.values().filter(|slot| !slot.used).map(|slot| slot.len).sum::<u64>();
@@ -270,7 +280,7 @@ mod tests {
         let dir = TestDir::new("disk-cache-index-evict");
         file(&dir, 1, 100);
         file(&dir, 2, 100);
-        let mut index = Index::scan(&dir, SystemTime::now()).unwrap();
+        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
         let seen = index.look(1);
         // 1 is the older one, but 2 has to go.
         let reserved = index.reserve(&dir, 3, 100, Some(200)).unwrap();
@@ -287,7 +297,7 @@ mod tests {
         let dir = TestDir::new("disk-cache-index-room");
         file(&dir, 1, 40);
         file(&dir, 2, 50);
-        let mut index = Index::scan(&dir, SystemTime::now()).unwrap();
+        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
         index.look(2);
         assert!(index.reserve(&dir, 3, 60, Some(100)).is_none());
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 90), 0));
@@ -303,7 +313,7 @@ mod tests {
         let dir = TestDir::new("disk-cache-index-locked");
         file(&dir, 1, 100);
         file(&dir, 2, 100);
-        let mut index = Index::scan(&dir, SystemTime::now()).unwrap();
+        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
         let locked = entry::path(&dir, 1);
         let lock = || {
             std::fs::remove_file(&locked).unwrap();
