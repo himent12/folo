@@ -8,6 +8,7 @@ use folo_nn::io::{FloatDType, FoloFile, ModelFile, Purpose};
 use folo_test_support::TestDir;
 
 use crate::Detector;
+use crate::decode::make_anchors;
 use crate::model::{HeadMode, ModelConfig};
 use crate::obb::*;
 use crate::test_util::{assert_tensors_close, f32v, test_gpu};
@@ -184,16 +185,97 @@ fn detections_agree_with_the_full_decode() {
         }
         let multi = ObbNmsConfig { multi_label: true, max_det: 1000, ..cfg };
         let count = |c: &ObbNmsConfig| out.detections(c).unwrap().iter().map(Vec::len).sum::<usize>();
-        let all = decoded.iter().flat_map(|(_, s)| s).filter(|s| **s >= cfg.conf).count();
-        let best = count(&ObbNmsConfig { max_det: 1000, ..cfg });
-        assert_eq!(count(&multi), if o2o { best } else { all });
-        assert!(all > best);
+        // Without NMS there are at most as many rows as anchors.
+        let most = if o2o { out.anchors.len() } else { usize::MAX };
+        let named = |s: &[f32]| s.iter().filter(|s| **s >= cfg.conf).count();
+        let all: usize = decoded.iter().map(|(_, s)| named(s).min(most)).sum();
+        assert_eq!(count(&multi), all);
+        assert!(all > count(&ObbNmsConfig { max_det: 1000, ..cfg }));
     }
     let m = FoloObbModel::new(&config(false, false)).unwrap();
     m.eval();
     let image = folo_data::Image::new(90, 40, [120, 60, 30]);
     let loose = ObbNmsConfig { conf: 0.0, max_det: 5, ..ObbNmsConfig::default() };
     assert_eq!(m.predict(&image, &loose).unwrap().len(), 5);
+}
+
+/// Random outputs of `mode` for one 64-pixel image, and its anchors' boxes and scores.
+fn random_output(mode: HeadMode, seed: u64) -> (ObbOutput, Vec<ObbBox>, Vec<f32>) {
+    let (anchors, mut rng) = (make_anchors(64, 64, &[8, 16, 32], 0.5), Rng::seed(seed));
+    let mut t = |c: usize| Tensor::rand_uniform([1, c, 84], -3.0, 3.0, &mut rng);
+    let main = ObbBranch { box_raw: t(64), cls_raw: t(3), angle_raw: t(1) };
+    let out = ObbOutput { main, o2o: None, mode, anchors, reg_max: 16, num_classes: 3 };
+    let (boxes, scores) = out.decode_images().unwrap().remove(0);
+    (out, boxes, scores)
+}
+
+#[test]
+fn one_to_one_detections_follow_the_detectors_rule() {
+    let (out, boxes, scores) = random_output(HeadMode::O2o, 8);
+    // The detectors' own selection, on boxes that only carry their anchor's number.
+    let numbered: Vec<_> = (0..84).map(|a| crate::Xyxy::new(a as f32, 0.0, a as f32 + 1.0, 1.0)).collect();
+    for (multi_label, max_det, conf) in [
+        (false, 10, 0.0),
+        (true, 10, 0.0),
+        (true, 300, 0.0),
+        (true, 84, 0.6),
+        (false, 84, 0.6),
+        (true, 1, 0.0),
+    ] {
+        let rule = crate::NmsConfig { conf, max_det, multi_label, ..crate::NmsConfig::default() };
+        let want: Vec<ObbDetection> = crate::nms::topk_detections(&numbered, &scores, 3, &rule)
+            .iter()
+            .map(|d| ObbDetection { bbox: boxes[d.bbox.x1 as usize], score: d.score, class: d.class })
+            .collect();
+        let cfg = ObbNmsConfig { conf, max_det, multi_label, ..ObbNmsConfig::default() };
+        assert_eq!(out.detections(&cfg).unwrap()[0], want, "{cfg:?}");
+        assert!(!want.is_empty());
+    }
+}
+
+#[test]
+fn the_confidence_limit_is_exact_near_one_and_zero() {
+    for mode in [HeadMode::O2m, HeadMode::O2o] {
+        let (mut out, ..) = random_output(mode, 8);
+        // From scores that round to 1 down to ones near 0.
+        out.main.cls_raw =
+            Tensor::from_vec((0..252).map(|i| 25.0 - 0.2 * i as f32).collect(), [1, 3, 84]).unwrap();
+        let scores = out.decode_images().unwrap().remove(0).1;
+        assert_eq!(scores[0], 1.0);
+        for conf in [1.0, 0.999_999_9, 0.9999, 0.5, 1e-3, 1e-9, 0.0] {
+            let cfg = ObbNmsConfig { conf, iou: 1.0, max_det: 1000, ..ObbNmsConfig::default() };
+            let best = |row: &[f32]| row.iter().fold(0.0f32, |m, &s| m.max(s)) >= conf;
+            assert_eq!(out.detections(&cfg).unwrap()[0].len(), scores.chunks(3).filter(|r| best(r)).count());
+            let all = ObbNmsConfig { multi_label: true, ..cfg };
+            let most = if mode == HeadMode::O2o { 84 } else { usize::MAX };
+            let named = scores.iter().filter(|s| **s >= conf).count();
+            assert_eq!(out.detections(&all).unwrap()[0].len(), named.min(most));
+        }
+    }
+}
+
+#[test]
+fn outputs_that_do_not_fit_together_are_errors() {
+    let (good, ..) = random_output(HeadMode::O2m, 8);
+    let cfg = ObbNmsConfig::default();
+    assert!(good.detections(&cfg).is_ok());
+    let fails = |change: fn(&mut ObbOutput)| {
+        let mut out = good.clone();
+        change(&mut out);
+        let targets = [vec![ObbTarget { class: 0, bbox: ObbBox::new(30., 30., 40., 20., 0.2) }]];
+        let loss = ObbLossConfig::default();
+        out.detections(&cfg).is_err()
+            && out.decode_images().is_err()
+            && obb_loss(&out.main, &out.anchors, out.reg_max, &targets, &loss).is_err()
+    };
+    assert!(fails(|o| o.anchors.strides.clear()));
+    assert!(fails(|o| o.anchors.strides[3] = 0.0));
+    assert!(fails(|o| o.anchors.strides[3] = f32::NAN));
+    assert!(fails(|o| o.anchors.points.truncate(5)));
+    assert!(fails(|o| {
+        o.reg_max = 1;
+        o.main.box_raw = Tensor::zeros([1, 4, 84]);
+    }));
 }
 
 #[test]

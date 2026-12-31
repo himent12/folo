@@ -336,6 +336,86 @@ fn boxes_stay_on_their_pixels_through_every_augmentation() {
     }
 }
 
+/// White bars in the corners of black images. A mosaic cuts tiles at the canvas edge, corners first.
+fn corner_bars() -> Arc<WhiteBars> {
+    let one = |i: usize| {
+        let mut image = Image::new(128, 128, [0; 3]);
+        let [cx, cy] = [i % 2, i / 2].map(|side| if side == 0 { 14.0f32 } else { 114.0 });
+        for (i, px) in image.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let (dx, dy) = ((i % 128) as f32 + 0.5 - cx, (i / 128) as f32 + 0.5 - cy);
+            if dx.abs() <= 12.0 && dy.abs() <= 8.0 {
+                px.fill(255);
+            }
+        }
+        ObbSample { image, boxes: vec![ObbTarget { class: 0, bbox: ObbBox::new(cx, cy, 24.0, 16.0, 0.0) }] }
+    };
+    Arc::new(WhiteBars((0..4).map(one).collect()))
+}
+
+#[test]
+fn a_box_cut_off_by_the_mosaic_does_not_come_back_on_padding() {
+    // Zooming out shows the grey area around the canvas, where the cut-off corners would be.
+    let augment = AugmentConfig {
+        mosaic: 1.0,
+        degrees: 180.0,
+        scale_min: Some(0.4),
+        scale_max: Some(0.6),
+        shear: 0.0,
+        hsv: [0.0; 3],
+        ..AugmentConfig::default()
+    };
+    let cfg = ObbLoaderConfig { batch_size: 4, imgsz: 128, augment: Some(augment), ..Default::default() };
+    let loader = ObbLoader::new(corner_bars(), cfg).unwrap();
+    let (mut seen, mut cut, plane) = (0, 0, 128 * 128);
+    for b in (0..40).flat_map(|e| loader.epoch(e)).map(|b| b.unwrap()) {
+        for (i, boxes) in b.targets.iter().enumerate() {
+            let red = &b.images[i * 3 * plane..][..plane];
+            for t in boxes {
+                let (s, c) = t.bbox.angle.sin_cos();
+                // The share of a grid over the box that is white, not padding or outside.
+                let white = (0..400)
+                    .filter(|k| {
+                        let (u, v) = (
+                            ((k % 20) as f32 - 9.5) / 20.0 * t.bbox.w,
+                            ((k / 20) as f32 - 9.5) / 20.0 * t.bbox.h,
+                        );
+                        let (x, y) = (t.bbox.cx + u * c - v * s, t.bbox.cy + u * s + v * c);
+                        let inside = (0.0..128.0).contains(&x) && (0.0..128.0).contains(&y);
+                        inside && red[y as usize * 128 + x as usize] > 0.8
+                    })
+                    .count() as f32
+                    / 400.0;
+                assert!(white > 0.02, "{:?} shows nothing of its object", t.bbox);
+                seen += 1;
+                cut += (white < 0.5) as usize;
+            }
+        }
+    }
+    // 160 images of 4 tiles: many boxes are gone, some are cut and most are whole.
+    assert!((200..600).contains(&seen) && cut > 0, "{seen} boxes, {cut} cut");
+}
+
+#[test]
+fn a_shape_without_area_overlaps_nothing() {
+    let b = ObbBox::new(5.0, 5.0, 8.0, 4.0, 0.3);
+    for flat in [[[0.0; 2]; 4], [[0.0, 0.0], [9.0, 9.0], [9.0, 9.0], [0.0, 0.0]], [[f64::NAN; 2]; 4]] {
+        assert_eq!(quad_intersection_area(&b.corners_f64(), &flat), 0.0, "{flat:?}");
+    }
+    assert_eq!((b.visible_fraction(0.0, 0.0), b.visible_fraction(0.0, 9.0)), (0.0, 0.0));
+    assert!(ObbBox::from_corners_f64(&[[0.0, 0.0], [1e39, 0.0], [1e39, 1e39], [0.0, 1e39]]).is_none());
+}
+
+#[test]
+fn bad_synthetic_settings_leave_the_folder_alone() {
+    let dir = TestDir::new("obb-synth-settings");
+    let out = dir.join("data");
+    let cfg = SyntheticObbConfig { images: 2, imgsz: 64, ..Default::default() };
+    let bad = SyntheticObbConfig { aspect: [0.5, 2.0], ..cfg.clone() };
+    assert!(write_synthetic_obb(&bad, &out, ImageFormat::Png).is_err());
+    assert!(!out.exists());
+    write_synthetic_obb(&cfg, &out, ImageFormat::Png).unwrap();
+}
+
 #[test]
 fn epochs_are_reproducible_and_visit_every_image_once() {
     let src = Arc::new(
@@ -366,6 +446,23 @@ fn epochs_are_reproducible_and_visit_every_image_once() {
         ObbLoaderConfig { augment: Some(bad), ..cfg },
     ] {
         assert!(ObbLoader::new(src.clone(), cfg).is_err());
+    }
+    // What has no rotated-box version is refused, not ignored.
+    for (name, change) in [
+        ("mixup", (|a| a.mixup = 0.1) as fn(&mut AugmentConfig)),
+        ("cutmix", |a| a.cutmix = 0.1),
+        ("copy_paste", |a| a.copy_paste = 0.1),
+        ("blur_prob", |a| a.blur_prob = 0.1),
+        ("gray_prob", |a| a.gray_prob = 0.1),
+        ("erasing_prob", |a| a.erasing_prob = 0.1),
+        ("bgr_prob", |a| a.bgr_prob = 0.1),
+        ("perspective", |a| a.perspective = 0.001),
+    ] {
+        let mut augment = AugmentConfig::default();
+        change(&mut augment);
+        let cfg = ObbLoaderConfig { augment: Some(augment), ..cfg };
+        let err = ObbLoader::new(src.clone(), cfg).err().unwrap().to_string();
+        assert!(err.contains(&format!("augment.{name} ")), "{err}");
     }
 }
 

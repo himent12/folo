@@ -225,6 +225,7 @@ impl FoloObbModel {
         let mut twin = Self::new(&self.config()?)?;
         twin.set_classes(self.classes().to_vec())?;
         twin.set_imgsz(self.imgsz());
+        twin.set_head_mode(self.head_mode())?;
         Ok(twin)
     }
 

@@ -23,7 +23,7 @@ crate::data_structs! {
         pub shuffle: bool = true => "Shuffle the order each epoch.",
         pub drop_last: bool => "Drop the last incomplete batch.",
         pub seed: u64 => "Seed for shuffling and augmentation.",
-        pub augment: Option<AugmentConfig> = Some(AugmentConfig::default()) => "Augmentation, or `None` for validation (letterbox only). Uses `mosaic`, `degrees`, `translate`, `scale` (or its bounds), `shear`, `fliplr`, `flipud`, `hsv`, `min_box_px` and `min_area_ratio`; mosaic follows `close_mosaic` and `decay_epochs` when `epochs` is set.",
+        pub augment: Option<AugmentConfig> = Some(AugmentConfig::default()) => "Augmentation, or `None` for validation (letterbox only). Uses `mosaic`, `degrees`, `translate`, `scale` (or its bounds), `shear`, `fliplr`, `flipud`, `hsv`, `min_box_px` and `min_area_ratio`; mosaic follows `close_mosaic` and `decay_epochs` when `epochs` is set. Another augmentation that is turned on is an error.",
         pub epochs: u32 => "Total epochs, for `close_mosaic` (0 = unknown: mosaic never closes).",
     }
     /// One batch of images with their rotated boxes.
@@ -74,13 +74,14 @@ impl ObbSample {
 
     /// Warps the image and its boxes by `m` into `width x height`.
     ///
-    /// A box stays when its sides exceed `min_side` pixels and at least `min_visible` of its area is inside the
-    /// output. It is not cut at the border: the visible part of a rotated box is not a rotated box.
+    /// A box stays when its sides exceed `min_side` pixels and at least `min_visible` of its area shows pixels of this
+    /// image: inside the output, and not on the padding around the image. It is not cut at the border: the visible part
+    /// of a rotated box is not a rotated box.
     pub fn warp(&self, m: &Affine, width: u32, height: u32, min_side: f32, min_visible: f32) -> ObbSample {
-        let (w, h) = (width as f32, height as f32);
+        let source = [self.image.width as f32, self.image.height as f32];
         let boxes = map_boxes(&self.boxes, |b| {
             let b = b.transform(m)?;
-            let visible = b.visible_fraction(w, h);
+            let visible = b.visible_after_warp(m, source, width as f32, height as f32);
             (b.w.min(b.h) > min_side && visible > 0.0 && visible >= min_visible).then_some(b)
         });
         ObbSample { image: warp_affine(&self.image, m, width, height, [PAD_VALUE; 3]), boxes }
@@ -101,7 +102,8 @@ fn map_boxes(boxes: &[ObbTarget], f: impl Fn(&ObbBox) -> Option<ObbBox>) -> Vec<
     boxes.iter().filter_map(|t| Some(ObbTarget { class: t.class, bbox: f(&t.bbox)? })).collect()
 }
 
-/// Four letterboxed samples around a random centre of a `2 size x 2 size` canvas.
+/// Four letterboxed samples around a random centre of a `2 size x 2 size` canvas. Tiles are cut at the edge of the
+/// canvas, but their boxes are all kept: [`ObbSample::warp`] drops those that are not on it.
 fn mosaic(samples: [ObbSample; 4], size: u32, rng: &mut Rng) -> ObbSample {
     let side = 2 * size;
     let mut image = Image::new(side, side, [PAD_VALUE; 3]);
@@ -135,11 +137,24 @@ pub struct ObbLoader {
 }
 
 impl ObbLoader {
-    /// Checks `cfg` and builds the loader.
+    /// Checks `cfg` and builds the loader. An augmentation that does not support rotated boxes is an error.
     pub fn new(source: Arc<dyn ObbSource>, cfg: ObbLoaderConfig) -> Result<Self> {
         check_batching(cfg.batch_size, cfg.imgsz)?;
         if let Some(a) = &cfg.augment {
             a.validate().map_err(DataError::Config)?;
+            let unsupported = [
+                ("mixup", a.mixup),
+                ("cutmix", a.cutmix),
+                ("copy_paste", a.copy_paste),
+                ("blur_prob", a.blur_prob),
+                ("gray_prob", a.gray_prob),
+                ("erasing_prob", a.erasing_prob),
+                ("bgr_prob", a.bgr_prob),
+                ("perspective", a.perspective),
+            ];
+            if let Some((name, _)) = unsupported.iter().find(|(_, v)| *v != 0.0) {
+                return Err(DataError::Config(format!("augment.{name} is not supported for rotated boxes")));
+            }
         }
         Ok(ObbLoader { source, cfg })
     }

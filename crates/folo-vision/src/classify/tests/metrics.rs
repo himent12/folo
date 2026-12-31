@@ -116,6 +116,15 @@ fn metrics_count_top1_top5_and_confusions() {
     assert!((r.mean_class_acc - (1.0 / 3.0 + 0.5) / 2.0).abs() < 1e-12);
     assert_eq!((r.confusion[0][0], r.confusion[0][1], r.confusion[2][3]), (1, 2, 1));
     assert_eq!(r.confusion.iter().flatten().sum::<usize>(), 5);
+
+    // With very many classes there is no table, and the rest is as usual.
+    let mut many = ClassifyEvaluator::new(60_000);
+    let mut wide = vec![0.0; 60_000];
+    wide[59_999] = 1.0;
+    many.add_image(&wide, 59_999);
+    many.add_image(&wide, 7);
+    let wide = many.compute();
+    assert_eq!((wide.images, wide.top1_acc, wide.classes.len(), wide.confusion.len()), (2, 0.5, 2, 0));
     assert_serde_rt(&r);
 
     // Two halves add up to the whole. Equal scores go to the lower class, NaN never wins.

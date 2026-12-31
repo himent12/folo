@@ -52,9 +52,10 @@ impl Default for ObbNmsConfig {
 }
 
 impl ObbNmsConfig {
-    /// Settings for measuring mAP: almost every score is kept, and an anchor may name several classes.
+    /// Settings for measuring mAP, those of the detectors: almost every score is kept, only boxes with an IoU above 0.7
+    /// are suppressed, and an anchor may name several classes.
     pub fn eval() -> Self {
-        ObbNmsConfig { conf: 0.001, multi_label: true, ..Default::default() }
+        ObbNmsConfig { conf: 0.001, iou: 0.7, multi_label: true, ..Default::default() }
     }
 
     /// Rejects thresholds outside `[0, 1]` and zero limits.

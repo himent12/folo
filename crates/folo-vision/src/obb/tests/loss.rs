@@ -11,7 +11,7 @@ use crate::decode::{Anchors, make_anchors};
 use crate::loss::ClsLossKind;
 use crate::obb::assign::nearest_description;
 use crate::obb::head::HostBranch;
-use crate::obb::loss::{loss_of_matches, match_targets};
+use crate::obb::loss::{loss_of_matches, match_targets, regress_one};
 use crate::obb::*;
 use crate::test_util::{f32v, test_gpu};
 
@@ -219,5 +219,41 @@ fn half_precision_and_gpu_losses_match_the_cpu() {
     check(run(&map(&|t| t.to_dtype(DType::F16).unwrap())), 1e-2);
     if let Some(gpu) = test_gpu() {
         check(run(&map(&|t| t.to_device(gpu).unwrap())), 1e-3);
+    }
+}
+
+/// Adam steps on the outputs of one anchor, from boxes at every angle to objects at every angle: the ends of the angle
+/// range are no trap.
+#[test]
+fn a_box_turns_from_any_angle_to_any_other() {
+    let (anchor, stride, cfg) = ([8.3, 7.8], 8.0, ObbLossConfig::default());
+    for start in [-40.0f64, -10.0, 45.0, 100.0, 130.0] {
+        for turn in (1..180).step_by(15) {
+            let gt = ObbBox::new(66.0, 63.0, 70.0, 20.0, (turn as f32).to_radians());
+            // Sides of about 3 cells, and the angle.
+            let mut x: Vec<f64> = (0..4 * R).map(|i| -0.5 * ((i % R) as f64 - 3.0).abs()).collect();
+            let p = start / 180.0 + 0.25;
+            x.push((p / (1.0 - p)).ln());
+            let mut moments = vec![[0.0; 2]; x.len()];
+            let logits = |x: &[f64]| x.iter().map(|v| *v as f32).collect::<Vec<_>>();
+            for step in 1..=200 {
+                let l = logits(&x);
+                let (_, mut grad, by_angle) = regress_one(&l[..4 * R], l[4 * R], anchor, stride, &gt, &cfg);
+                grad.push(by_angle);
+                for ((x, g), [m, v]) in x.iter_mut().zip(grad).zip(&mut moments) {
+                    (*m, *v) = (0.9 * *m + 0.1 * g, 0.99 * *v + 0.01 * g * g);
+                    let (m, v) = (*m / (1.0 - 0.9f64.powi(step)), *v / (1.0 - 0.99f64.powi(step)));
+                    *x -= 0.05 * m / (v.sqrt() + 1e-9);
+                }
+            }
+            let l = logits(&x);
+            let sides = std::array::from_fn(|s| {
+                let bins = l[s * R..(s + 1) * R].iter().map(|v| v.exp());
+                let sum: f32 = bins.clone().sum();
+                bins.enumerate().map(|(i, v)| i as f32 * v).sum::<f32>() / sum
+            });
+            let iou = rotated_iou(&dist2rbox(sides, angle_from_logit(l[4 * R]), anchor, stride), &gt);
+            assert!(iou > 0.85, "from {start}° to {turn}°: IoU {iou}");
+        }
     }
 }

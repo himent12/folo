@@ -88,6 +88,7 @@ pub(crate) struct Fitter<M: Module> {
     acc: GradAccumulator,
     sched: LrSchedule,
     accumulate: usize,
+    batch: usize,
     epoch: u32,
 }
 
@@ -126,7 +127,12 @@ impl<M: Module> Fitter<M> {
         };
         let acc = GradAccumulator::new(&model.parameters());
         model.train();
-        Ok(Fitter { model, cfg, ema, opt, acc, sched, accumulate, epoch: 0 })
+        Ok(Fitter { model, cfg, ema, opt, acc, sched, accumulate, batch, epoch: 0 })
+    }
+
+    /// Images whose gradients one full update sums.
+    pub(crate) fn images_per_update(&self) -> usize {
+        self.batch * self.accumulate
     }
 
     /// Adds the gradients of `loss`, and updates the weights when enough batches have been summed. `value` is the
@@ -140,8 +146,8 @@ impl<M: Module> Fitter<M> {
     }
 
     fn update(&mut self) -> Result<()> {
-        let norm = self.acc.clip_grad_norm(self.cfg.clip_grad_norm)?;
-        if !norm.is_finite() {
+        // Unlike `clip_grad_norm`, this also sees a gradient that is not finite on a GPU.
+        if !self.acc.unscale_clip(1.0, self.cfg.clip_grad_norm)? {
             return Err(Error::Failed("a gradient is not finite; try a lower learning rate".into()));
         }
         self.sched.apply(&mut *self.opt);
@@ -195,5 +201,58 @@ impl<M: Module> Fitter<M> {
         }
         self.model.eval();
         Ok(self.model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::rng::Rng;
+    use folo_nn::Linear;
+
+    use super::*;
+    use crate::test_util::{f32v, test_gpu};
+
+    #[test]
+    fn updates_clip_the_gradient_and_stop_at_a_bad_one() {
+        for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
+            for clip_grad_norm in [0.0, 10.0] {
+                let mut model = Linear::new(2, 1, true, &mut Rng::seed(0));
+                Module::to_device(&mut model, device).unwrap();
+                let cfg = FitConfig {
+                    optimizer: OptimKind::Sgd,
+                    lr0: 0.1,
+                    lrf: 1.0,
+                    momentum: 0.0,
+                    weight_decay: 0.0,
+                    warmup_epochs: 0.0,
+                    nominal_batch: 1,
+                    clip_grad_norm,
+                    ema: false,
+                    ..FitConfig::default()
+                };
+                let mut f = Fitter::new(model, device, |_| unreachable!("no averaging"), cfg, 1, 4).unwrap();
+                // A loss whose gradient by the weights is `g`.
+                let loss = |f: &Fitter<Linear>, g: [f32; 2]| {
+                    let g = Tensor::from_vec(g.to_vec(), f.model.weight.dims())
+                        .unwrap()
+                        .to_device(device)
+                        .unwrap();
+                    f.model.weight.mul(&g).unwrap().sum_all().unwrap()
+                };
+                let before = f32v(&f.model.weight);
+                f.backward(loss(&f, [30.0, 40.0]), 1.0).unwrap();
+                let after = f32v(&f.model.weight);
+                let scale = if clip_grad_norm > 0.0 { 0.2 } else { 1.0 };
+                for ((a, b), g) in after.iter().zip(&before).zip([30.0, 40.0]) {
+                    assert!(
+                        (b - a - 0.1 * scale * g).abs() < 1e-4,
+                        "{device:?}, clip {clip_grad_norm}: {b} -> {a}"
+                    );
+                }
+                // The loss's value looks fine, but its gradient is not.
+                assert!(f.backward(loss(&f, [f32::INFINITY, 1.0]), 1.0).is_err(), "{device:?}");
+                assert_eq!(f32v(&f.model.weight), after);
+            }
+        }
     }
 }

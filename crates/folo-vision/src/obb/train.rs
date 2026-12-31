@@ -70,13 +70,7 @@ impl ObbTrainer {
                 "a fused OBB model cannot be trained; load the unfused weights".into(),
             ));
         }
-        if model.num_classes() != loader.source().class_names().len() {
-            return Err(Error::Dataset(format!(
-                "the model has {} classes and the dataset {}",
-                model.num_classes(),
-                loader.source().class_names().len()
-            )));
-        }
+        check_class_count(&model, loader)?;
         let device = model.device();
         let batch = loader.config().batch_size.min(loader.source().len());
         let mut fitter =
@@ -145,6 +139,7 @@ pub fn evaluate_obb(model: &FoloObbModel, loader: &ObbLoader, nms: &ObbNmsConfig
     if model.mode().is_some_and(|m| m.is_training()) {
         return Err(Error::Config("put the model in evaluation mode before validating it".into()));
     }
+    check_class_count(model, loader)?;
     let _g = no_grad();
     let mut eval = ObbEvaluator::new(model.num_classes());
     for batch in loader.epoch(0) {
@@ -155,4 +150,12 @@ pub fn evaluate_obb(model: &FoloObbModel, loader: &ObbLoader, nms: &ObbNmsConfig
         }
     }
     Ok(eval.compute())
+}
+
+fn check_class_count(model: &FoloObbModel, loader: &ObbLoader) -> Result<()> {
+    let (ours, theirs) = (model.num_classes(), loader.source().class_names().len());
+    if ours != theirs {
+        return Err(Error::Dataset(format!("the model has {ours} classes and the dataset {theirs}")));
+    }
+    Ok(())
 }

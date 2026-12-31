@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
 use super::assign::{assign_image, nearest_description};
-use super::head::{HostBranch, ObbBranch};
+use super::head::{HostBranch, ObbBranch, check_anchors};
 use super::probiou::probiou_grad;
 use super::{ObbBox, ObbOutput};
 use crate::assign::{TalConfig, dfl_bins, validate_grid};
@@ -166,10 +166,10 @@ pub fn obb_loss(
     cfg.validate()?;
     let h = HostBranch::read(out, reg_max)?;
     let (batch, nc, n_a) = out.cls_raw.dims3()?;
+    check_anchors(anchors, n_a)?;
     config_error_if!(
-        anchors.len() != n_a || targets.len() != batch,
-        "OBB loss: {n_a} anchors and {batch} images in the outputs, {} and {} in the targets",
-        anchors.len(),
+        targets.len() != batch,
+        "OBB loss: {batch} images in the outputs, {} in the targets",
         targets.len()
     );
     if let Some(t) = targets.iter().flatten().find(|t| t.class as usize >= nc || !t.bbox.is_valid()) {
@@ -302,7 +302,7 @@ fn regression(
 
 /// The weighted `[box, dfl, angle]` terms of one positive, with the gradient by its `4 · reg_max` box logits and by its
 /// angle logit.
-fn regress_one(
+pub(super) fn regress_one(
     logits: &[f32],
     angle_logit: f32,
     anchor: [f32; 2],

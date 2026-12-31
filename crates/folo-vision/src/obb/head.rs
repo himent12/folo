@@ -147,8 +147,42 @@ pub(super) struct HostBranch {
     reg_max: usize,
 }
 
+/// A class score of one anchor.
+struct Hit {
+    anchor: u32,
+    class: u32,
+    score: f32,
+}
+
+/// Rejects an anchor table that does not go with the outputs of `n_a` anchors.
+pub(super) fn check_anchors(anchors: &Anchors, n_a: usize) -> Result<()> {
+    let usable = anchors.points.len() == n_a
+        && anchors.strides.len() == n_a
+        && anchors.strides.iter().all(|s| s.is_finite() && *s > 0.0);
+    if !usable {
+        return Err(folo_nn::Error::Invalid(format!(
+            "an OBB output of {n_a} anchors needs as many points and positive strides, got {} and {}",
+            anchors.points.len(),
+            anchors.strides.len()
+        )));
+    }
+    Ok(())
+}
+
+/// A logit that every score of at least `conf` exceeds, so that most anchors need no exponential. Rounding moves a
+/// score by less than a millionth, but near 1 that is a wide range of logits.
+fn logit_floor(conf: f32) -> f32 {
+    let p = conf as f64 * (1.0 - 1e-6);
+    if p > 0.0 { ((p / (1.0 - p)).ln() - 1e-3) as f32 } else { f32::NEG_INFINITY }
+}
+
 impl HostBranch {
     pub(super) fn read(branch: &ObbBranch, reg_max: usize) -> Result<Self> {
+        if reg_max < 2 {
+            return Err(folo_nn::Error::Invalid(format!(
+                "an OBB output needs 2 or more DFL bins, got {reg_max}"
+            )));
+        }
         let (batch, nc, n_a) = branch.cls_raw.dims3()?;
         for (name, t, want) in
             [("box_raw", &branch.box_raw, 4 * reg_max), ("angle_raw", &branch.angle_raw, 1)]
@@ -178,6 +212,38 @@ impl HostBranch {
         &self.classes[(b * self.nc + c) * self.n_a..][..self.n_a]
     }
 
+    /// The best class of each anchor of image `b` whose score reaches `conf`, in anchor order.
+    fn best_class(&self, b: usize, conf: f32) -> Vec<Hit> {
+        let mut best = vec![(f32::NEG_INFINITY, 0u32); self.n_a];
+        for c in 0..self.nc {
+            for (top, &x) in best.iter_mut().zip(self.class_row(b, c)) {
+                if x > top.0 {
+                    *top = (x, c as u32);
+                }
+            }
+        }
+        let floor = logit_floor(conf);
+        (0u32..)
+            .zip(best)
+            .filter(|(_, (x, _))| *x >= floor)
+            .map(|(anchor, (x, class))| Hit { anchor, class, score: sigmoid(x) })
+            .filter(|h| h.score >= conf)
+            .collect()
+    }
+
+    /// Every class of every anchor of image `b` whose score reaches `conf`, by anchor and then by class.
+    fn every_class(&self, b: usize, conf: f32) -> Vec<Hit> {
+        let floor = logit_floor(conf);
+        let mut hits = Vec::new();
+        for class in 0..self.nc as u32 {
+            let row = (0u32..).zip(self.class_row(b, class as usize)).filter(|(_, x)| **x >= floor);
+            hits.extend(row.map(|(anchor, &x)| Hit { anchor, class, score: sigmoid(x) }));
+        }
+        hits.retain(|h| h.score >= conf);
+        hits.sort_unstable_by_key(|h| (h.anchor, h.class));
+        hits
+    }
+
     #[inline]
     pub(super) fn angle_logit(&self, b: usize, a: usize) -> f32 {
         self.angles[b * self.n_a + a]
@@ -204,6 +270,7 @@ impl ObbOutput {
     /// Every anchor's box and class scores for each image: boxes in pixels, and scores as `[A, nc]`.
     pub fn decode_images(&self) -> Result<Vec<(Vec<ObbBox>, Vec<f32>)>> {
         let h = HostBranch::read(&self.main, self.reg_max)?;
+        check_anchors(&self.anchors, h.n_a)?;
         let mut scratch = vec![0.0; 4 * self.reg_max];
         Ok((0..h.batch)
             .map(|b| {
@@ -222,56 +289,55 @@ impl ObbOutput {
 
     /// The detections of each image, best first, with angles in `[0, π/2)`.
     ///
-    /// A one-to-many output goes through [`obb_nms`]. A one-to-one output has one box per object already, so only the
-    /// score threshold and `max_det` apply.
+    /// A one-to-many output goes through [`obb_nms`]. A one-to-one output has one box per object already, so it gives
+    /// the `max_det` best anchors, each with its best class. With [`ObbNmsConfig::multi_label`] it gives the `max_det`
+    /// best (anchor, class) pairs of those anchors, as the detectors do for mAP (docs/MODEL.md §6.6) and as the ONNX
+    /// graph does.
     pub fn detections(&self, cfg: &ObbNmsConfig) -> crate::Result<Vec<Vec<ObbDetection>>> {
         cfg.validate()?;
         let h = HostBranch::read(&self.main, self.reg_max)?;
-        // A score passes when its logit does, so most anchors need no exponential.
-        let floor =
-            if cfg.conf <= 0.0 { f32::NEG_INFINITY } else { (cfg.conf / (1.0 - cfg.conf)).ln() - 1e-3 };
+        check_anchors(&self.anchors, h.n_a)?;
         let mut scratch = vec![0.0; 4 * self.reg_max];
-        let mut best = vec![(f32::NEG_INFINITY, 0u32); h.n_a];
         Ok((0..h.batch)
             .map(|b| {
-                let mut hits: Vec<(u32, u32, f32)> = Vec::new();
-                if cfg.multi_label && self.mode == HeadMode::O2m {
-                    for c in 0..h.nc {
-                        let row = h.class_row(b, c).iter().enumerate();
-                        hits.extend(row.filter(|(_, x)| **x >= floor).map(|(a, &x)| (a as u32, c as u32, x)));
-                    }
-                    hits.sort_unstable_by_key(|h| (h.0, h.1));
-                } else {
-                    best.fill((f32::NEG_INFINITY, 0));
-                    for c in 0..h.nc {
-                        for (top, &x) in best.iter_mut().zip(h.class_row(b, c)) {
-                            if x > top.0 {
-                                *top = (x, c as u32);
-                            }
+                let hits = match self.mode {
+                    HeadMode::O2m if cfg.multi_label => h.every_class(b, cfg.conf),
+                    HeadMode::O2m => h.best_class(b, cfg.conf),
+                    HeadMode::O2o => {
+                        // Never more rows than anchors, with several classes per anchor too.
+                        let k = cfg.max_det.min(h.n_a);
+                        let best_first = |hits: &mut Vec<Hit>| {
+                            hits.sort_by(|x, y| y.score.total_cmp(&x.score));
+                            hits.truncate(k);
+                        };
+                        let mut hits = h.best_class(b, cfg.conf);
+                        best_first(&mut hits);
+                        if cfg.multi_label {
+                            let pairs = hits.iter().flat_map(|top| {
+                                let score = |c: u32| sigmoid(h.class_row(b, c as usize)[top.anchor as usize]);
+                                (0..h.nc as u32).map(move |c| Hit { class: c, score: score(c), ..*top })
+                            });
+                            hits = pairs.filter(|p| p.score >= cfg.conf).collect();
+                            best_first(&mut hits);
                         }
+                        hits
                     }
-                    let tops = best.iter().enumerate();
-                    hits.extend(tops.filter(|(_, t)| t.0 >= floor).map(|(a, t)| (a as u32, t.1, t.0)));
-                }
+                };
                 let mut last: Option<(u32, ObbBox)> = None;
                 let mut dets = Vec::with_capacity(hits.len());
-                for (a, class, x) in hits {
+                for Hit { anchor, class, score } in hits {
                     let bbox = match last {
-                        Some((prev, bbox)) if prev == a => bbox,
-                        _ => h.decode(b, a as usize, &self.anchors, &mut scratch).canonical(),
+                        Some((prev, bbox)) if prev == anchor => bbox,
+                        _ => h.decode(b, anchor as usize, &self.anchors, &mut scratch).canonical(),
                     };
-                    last = Some((a, bbox));
-                    dets.push(ObbDetection { bbox, score: sigmoid(x), class });
+                    last = Some((anchor, bbox));
+                    dets.push(ObbDetection { bbox, score, class });
                 }
-                match self.mode {
-                    HeadMode::O2m => obb_nms(&dets, cfg),
-                    HeadMode::O2o => {
-                        dets.retain(|d| d.score >= cfg.conf && d.bbox.is_valid());
-                        dets.sort_by(|x, y| y.score.total_cmp(&x.score));
-                        dets.truncate(cfg.max_det);
-                        dets
-                    }
+                if self.mode == HeadMode::O2m {
+                    return obb_nms(&dets, cfg);
                 }
+                dets.retain(|d| d.bbox.is_valid());
+                dets
             })
             .collect())
     }

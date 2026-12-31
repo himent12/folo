@@ -1073,7 +1073,7 @@ trainer.into_model()?.save("flowers.folo")?;
 - **Loss.** `classification_loss` is the mean cross-entropy with label smoothing, as PyTorch defines it.
 - **Results.** `ClassificationResult` has `top1`, `top5`, the probabilities and the class names.
 - **Metrics.** `ClassifyEvaluator` gives top-1 and top-5 accuracy, both per class too, the mean of the class
-  accuracies, and the confusion matrix with a row per true class.
+  accuracies, and the confusion matrix with a row per true class. With more than 4096 classes the matrix is left out.
 - **Prediction.** `predict` classifies the central square of an image, the same view validation uses.
 - **Transfer.** `transfer_from` takes the backbone of a detector or an oriented-box model of the same family (`folo` or
   `folo2`). From another classifier it takes the head as well, but keeps its own last layer when the class names differ.
@@ -1090,15 +1090,20 @@ in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the ang
 - **Exact IoU.** `rotated_iou` clips one rectangle by the other (Sutherland-Hodgman) and takes the area of what is left
   (shoelace formula), in `f64`. Boxes whose circumscribed upright rectangles do not meet skip the clipping.
 - **NMS.** `obb_nms` uses that exact IoU, so results do not depend on an approximation. An upright-rectangle test
-  removes most pairs first.
+  removes most pairs first. By default a box is dropped above an IoU of 0.45 with a better one. For mAP
+  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation.
 - **Loss.** `obb_loss` adds a class term, ProbIoU, DFL and an angle term. ProbIoU treats each box as a Gaussian and has
   a gradient even when boxes do not touch, but it cannot see the angle of a square. The angle term
   `4 sin²(Δ)` covers those, and its weight falls as a box gets longer. Positives come from the task-aligned assigner
   with anchors inside the rotated box and ProbIoU as the overlap.
-- **Equivalent descriptions.** `(w, h, θ)` and `(h, w, θ + π/2)` are the same rectangle. For the DFL targets the loss
-  uses the description nearest to the predicted angle, so a prediction near the end of the range is not pulled across it.
+- **Equivalent descriptions.** `(w, h, θ)` and `(h, w, θ + π/2)` are the same rectangle, and two of its descriptions have
+  an angle in the output's range. The DFL and angle terms use the one nearer to the predicted angle, so a prediction
+  never has to turn more than 90°. For an object just past the end of the range, a prediction at that end turns back
+  through it. Aiming at the unreachable angle outside leaves such predictions stuck at the end, up to 45° off.
 - **One-to-one head.** `head = "o2o"` trains both assignments and predicts without NMS. In v1 each branch has its own
-  angle branch; in v2 both share it, as they share the box branch.
+  angle branch; in v2 both share it, as they share the box branch. Prediction follows the detectors' rule (MODEL.md
+  §6.6): the `max_det` best anchors, each with its best class. With `multi_label` it is the `max_det` best (anchor,
+  class) pairs of those anchors, which is also what the ONNX graph gives.
 - **Metrics.** `ObbEvaluator` computes mAP@50, mAP@75 and mAP@50:95 with exact rotated IoU and COCO's 101 recall points.
   DOTA's own tool uses VOC-style AP, so its numbers differ slightly.
 - **Not supported.** `dfl_margin`, `iou_head`, `fdr_loops` and `sparse_refine_k` assume upright boxes, so a config with

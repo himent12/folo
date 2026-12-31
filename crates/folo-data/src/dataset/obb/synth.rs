@@ -182,11 +182,14 @@ pub fn write_synthetic_obb(
     dir: &Path,
     format: ImageFormat,
 ) -> Result<WrittenDataset> {
-    let sets = [Split::Train, Split::Val].map(|s| (s, SyntheticObb::new(cfg.clone(), s)));
+    // Settings are checked before the folder is touched, so a corrected call can use it.
+    let sets = [
+        (Split::Train, SyntheticObb::new(cfg.clone(), Split::Train)?),
+        (Split::Val, SyntheticObb::new(cfg.clone(), Split::Val)?),
+    ];
     let claim = crate::unfinished::claim(dir)?;
     let (mut splits, mut total) = ([0; 2], 0);
     for (n, (split, set)) in splits.iter_mut().zip(sets) {
-        let set = set?;
         let (images, labels) =
             (dir.join("images").join(split.as_str()), dir.join("labels").join(split.as_str()));
         mkdir(&images)?;

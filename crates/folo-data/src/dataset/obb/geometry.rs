@@ -5,8 +5,8 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 /// Sides below this many pixels make a corner quadrilateral degenerate.
 const MIN_SIDE: f64 = 1e-4;
-/// Room for a quadrilateral clipped by four half-planes: each clip adds one vertex, or a few more when rounding makes
-/// a sliver look concave.
+/// Room for a quadrilateral clipped by up to eight half-planes: each clip adds one vertex, or a few more when rounding
+/// makes a sliver look concave.
 const MAX_VERTS: usize = 24;
 
 crate::data_structs! {
@@ -137,6 +137,7 @@ impl ObbBox {
         let (_, [cx, cy, w, h, t]) = best?;
         (w > MIN_SIDE && h > MIN_SIDE)
             .then(|| ObbBox::new(cx as f32, cy as f32, w as f32, h as f32, t as f32).canonical())
+            .filter(ObbBox::is_valid)
     }
 
     /// The axis-aligned box around this one, `[x1, y1, x2, y2]`.
@@ -170,30 +171,62 @@ impl ObbBox {
 
     /// The fraction of this box's area inside a `width x height` image.
     pub fn visible_fraction(&self, width: f32, height: f32) -> f32 {
-        let (w, h) = (width as f64, height as f64);
+        self.fraction_inside([&frame(width, height)])
+    }
+
+    /// The fraction of this box's area inside both the `width x height` output of a warp by `m` and the part of it
+    /// that shows the `source` image (width, height). The rest of the output is padding.
+    pub(super) fn visible_after_warp(&self, m: &Affine, source: [f32; 2], width: f32, height: f32) -> f32 {
+        let shown = frame(source[0], source[1]).map(|[x, y]| {
+            let (x, y) = m.apply(x, y);
+            [x, y]
+        });
+        self.fraction_inside([&frame(width, height), &shown])
+    }
+
+    fn fraction_inside<const N: usize>(&self, areas: [&Quad; N]) -> f32 {
         let area = self.w as f64 * self.h as f64;
-        if area <= 0.0 {
-            return 0.0;
+        if area > 0.0 {
+            (clipped_area(&self.corners_f64(), areas) / area).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
         }
-        let frame = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
-        (quad_intersection_area(&self.corners_f64(), &frame) / area).clamp(0.0, 1.0) as f32
     }
 }
 
+/// Four corners in order around the shape.
+type Quad = [[f64; 2]; 4];
+
+fn frame(width: f32, height: f32) -> Quad {
+    let (w, h) = (width as f64, height as f64);
+    [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
+}
+
 /// Exact area of the intersection of two convex quadrilaterals (Sutherland–Hodgman clipping, then the shoelace
-/// formula). Either may run clockwise or counter-clockwise. Allocates nothing.
+/// formula). Either may run clockwise or counter-clockwise. 0 when one of them has no area. Allocates nothing.
 pub fn quad_intersection_area(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> f64 {
-    // Relative to a corner of `b`, so the products below stay small wherever the boxes are.
-    let o = b[0];
+    clipped_area(a, [b])
+}
+
+/// The area of `a` inside each of `clips` (one or two), all convex.
+fn clipped_area<const N: usize>(a: &Quad, clips: [&Quad; N]) -> f64 {
+    const { assert!(N == 1 || N == 2) };
+    // Relative to a corner of the first clip, so the products below stay small wherever the boxes are.
+    let o = clips[0][0];
     let local = |p: [f64; 2]| [p[0] - o[0], p[1] - o[1]];
     let (mut poly, mut n) = ([[0.0f64; 2]; MAX_VERTS], 4);
     for (dst, &p) in poly.iter_mut().zip(a) {
         *dst = local(p);
     }
-    let clip = b.map(local);
-    let sign = if shoelace(&clip) < 0.0 { -1.0 } else { 1.0 };
-    for i in 0..4 {
-        let (p, q) = (clip[i], clip[(i + 1) % 4]);
+    let clips = clips.map(|b| b.map(local));
+    let areas = clips.map(|c| shoelace(&c));
+    // Every point is on the inner side of all edges of a shape without area.
+    if areas.iter().any(|a| *a == 0.0 || !a.is_finite()) {
+        return 0.0;
+    }
+    for i in 0..4 * N {
+        let (clip, sign) = (&clips[i / 4], areas[i / 4].signum());
+        let (p, q) = (clip[i % 4], clip[(i + 1) % 4]);
         let (ex, ey) = (sign * (q[0] - p[0]), sign * (q[1] - p[1]));
         let side = |v: [f64; 2]| ex * (v[1] - p[1]) - ey * (v[0] - p[0]);
         let (src, len) = (poly, n);

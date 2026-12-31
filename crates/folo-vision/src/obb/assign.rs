@@ -83,8 +83,11 @@ pub(super) fn assign_image(
 /// whose angle is closer to `angle`.
 ///
 /// A rectangle turned by 90° with its sides swapped is the same rectangle. Fitting distances and angle to the closer
-/// description means the target never jumps when an object turns past the end of the range, and a square needs no
-/// particular one of its four orientations.
+/// description halves how far a prediction has to turn, and a square needs no particular one of its four orientations.
+///
+/// An object just past the end of the range has its nearest description outside it, which the output cannot reach. The
+/// target is then the nearer one inside, so a prediction at that end turns back through the range, at most 90°. Aiming
+/// outside instead would leave it stuck at the end, up to 45° off.
 pub(super) fn nearest_description(gt: &ObbBox, angle: f64) -> [f64; 5] {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
     let [cx, cy, w, h, t] = gt.to_array().map(f64::from);

@@ -168,9 +168,11 @@ polygon, which `open` turns into an upright box.
 
 `ObbLoader` gives batches with one list of `ObbTarget { class, bbox }` per image, in pixels of the batch. It uses
 `AugmentConfig` for mosaic, affine, flips and HSV; `aerial_augment()` is a preset with any rotation and both flips, for
-overhead images. A box stays when enough of its area is still visible (measured on the exact rotated shape). It is not
-cut at the border, because the visible part of a rotated box is not a rotated box. `ObbLoaderConfig::val` only
-letterboxes, and `unletterbox` maps a box back.
+overhead images. An augmentation that does not support rotated boxes yet (`mixup`, `cutmix`, `copy_paste`,
+`perspective`, blur, grayscale, erasing and channel swap) is an error when it is on. A box stays when enough of its area
+shows pixels of the image, and not the padding around it (measured on the exact rotated shape). It is not cut at the
+border, because the visible part of a rotated box is not a rotated box. `ObbLoaderConfig::val` only letterboxes, and
+`unletterbox` maps a box back.
 
 `write_synthetic_obb` writes a dataset of rotated bars, ellipses, arrows and wedges, and `SyntheticObb` renders the same
 images on demand.

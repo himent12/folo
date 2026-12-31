@@ -1,5 +1,6 @@
 //! Training: a small model learns synthetic shapes.
 
+use folo_core::Device;
 use folo_core::rng::Rng;
 use folo_data::Split;
 use folo_data::dataset::classify::{
@@ -10,6 +11,7 @@ use std::sync::Arc;
 
 use crate::classify::*;
 use crate::model::ModelConfig;
+use crate::test_util::{f32v, test_gpu};
 
 fn loader(classes: &[&str]) -> ClassifyLoader {
     let cfg = SyntheticClassifyConfig {
@@ -92,4 +94,45 @@ fn trainer_averages_repeats_and_checks_its_input() {
         assert!(ClassifyTrainer::new(model(), bad, &data).is_err());
     }
     assert!(evaluate_classifier(&model(), &data).is_err(), "still in training mode");
+}
+
+#[test]
+fn gpu_training_follows_the_cpu() {
+    let Some(gpu) = test_gpu() else { return };
+    let data = loader(&["circle", "triangle"]);
+    let mut cfg = config(2);
+    (cfg.fit.ema, cfg.fit.optimizer, cfg.fit.lr0) = (true, OptimKind::MuSgd, 0.01);
+    let run = |device| {
+        let mut m = model();
+        m.to_device(device).unwrap();
+        let start = f32v(&m.head.linear.weight);
+        let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+        let mut losses = Vec::new();
+        t.fit(&data, None, |r| losses.push(r.loss)).unwrap();
+        assert_ne!(f32v(&t.model().head.linear.weight), start, "the weights did not change");
+        assert_eq!(t.validate(&data).unwrap().images, 6);
+        assert_eq!(t.into_model().unwrap().device(), device);
+        losses
+    };
+    let (want, got) = (run(Device::Cpu), run(gpu));
+    assert!(want.iter().zip(&got).all(|(w, g)| (w - g).abs() < 0.05 * w), "{got:?} {want:?}");
+}
+
+#[test]
+fn an_update_does_not_depend_on_how_its_images_are_batched() {
+    let source = loader(&["circle", "triangle"]).source().clone();
+    let update = |batch: usize| {
+        let data = ClassifyLoader::new(source.clone(), ClassifyLoaderConfig::val(batch, 64)).unwrap();
+        let mut cfg = config(1);
+        (cfg.fit.optimizer, cfg.fit.warmup_epochs, cfg.fit.clip_grad_norm) = (OptimKind::Sgd, 0.0, 0.0);
+        let m = model();
+        let before = f32v(&m.head.linear.weight);
+        let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+        t.train_epoch(&data).unwrap();
+        let after = f32v(&t.model().head.linear.weight);
+        after.iter().zip(&before).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
+    };
+    // Six images in one batch, or in three. BatchNorm sees different batches, so the steps are only similar.
+    let ratio = update(2) / update(6);
+    assert!((0.4..2.2).contains(&ratio), "{ratio}");
 }

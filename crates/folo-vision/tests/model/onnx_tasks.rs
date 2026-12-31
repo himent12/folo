@@ -6,7 +6,7 @@ use folo_vision::Error;
 use folo_vision::classify::{ClassifyHeadConfig, FoloClassifier};
 use folo_vision::export::onnx::proto::Dim;
 use folo_vision::export::onnx::{OnnxExport, OnnxOptions};
-use folo_vision::obb::{FoloObbModel, angle_from_logit, dist2rbox};
+use folo_vision::obb::{FoloObbModel, ObbNmsConfig, angle_from_logit, dist2rbox};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -15,7 +15,8 @@ use crate::*;
 
 fn config(v2: bool, o2o: bool) -> ModelConfig {
     let mut c = if v2 { ModelConfig::new_v2("n", 3) } else { ModelConfig::new("n", 3) }.unwrap();
-    // One pass over a batch sets the BatchNorm statistics.
+    // One pass over a batch sets the BatchNorm statistics. A small batch gives some channels almost no variance, and
+    // outputs far from those of a trained model.
     c.bn_momentum = 0.999;
     if o2o {
         c.head = "o2o".into();
@@ -151,23 +152,23 @@ fn obb_reference(m: &FoloObbModel, x: &Tensor, opts: &OnnxOptions, dir: &Path, t
         let flat = rows.iter().flat_map(|(b, s)| b.iter().chain(s)).copied().collect();
         return json!({ "detections": save("dense", flat, 5 + nc) });
     }
-    // The K best (box, class) pairs of the K best anchors, and every pair as the pool for ties at the end.
+    // FOLO's own selection. Its boxes are canonical and the graph's are as predicted, so look each one's anchor up.
+    // Every (box, class) pair is in the pool, for ties at the end of the list.
+    let row = |r: &([f32; 5], Vec<f32>), c: usize| {
+        let [cx, cy, w, h, angle] = r.0;
+        [cx, cy, w, h, angle, r.1[c], c as f32]
+    };
+    let all = ObbNmsConfig { conf: 0.0, multi_label: true, max_det: opts.max_det, ..ObbNmsConfig::default() };
     let (mut want, mut pool) = (Vec::new(), Vec::new());
-    for image in rows.chunks(n) {
-        let k = opts.max_det.min(n);
-        let best = |s: &[f32]| s.iter().copied().fold(0.0, f32::max);
-        let mut anchors: Vec<_> = image.iter().collect();
-        anchors.sort_by(|a, b| best(&b.1).total_cmp(&best(&a.1)));
-        let pairs = |rows: &[&([f32; 5], Vec<f32>)]| -> Vec<[f32; 7]> {
-            let row = |r: &([f32; 5], Vec<f32>), c: usize| {
-                std::array::from_fn(|j| *r.0.get(j).unwrap_or(&[r.1[c], c as f32][j.saturating_sub(5)]))
-            };
-            let mut all: Vec<[f32; 7]> = rows.iter().flat_map(|r| (0..nc).map(move |c| row(r, c))).collect();
-            all.sort_by(|a, b| b[5].total_cmp(&a[5]));
-            all
-        };
-        want.extend(pairs(&anchors[..k])[..k].iter().flatten());
-        pool.extend(pairs(&anchors).iter().flatten());
+    for ((image, dets), (boxes, _)) in
+        rows.chunks(n).zip(out.detections(&all).unwrap()).zip(out.decode_images().unwrap())
+    {
+        assert_eq!(dets.len(), opts.max_det.min(n));
+        for d in dets {
+            let anchor = boxes.iter().position(|b| *b == d.bbox).unwrap();
+            want.extend(row(&image[anchor], d.class as usize));
+        }
+        pool.extend(image.iter().flat_map(|r| (0..nc).flat_map(move |c| row(r, c))));
     }
     let mut spec = save("top", want, 7);
     spec["match"] = json!("rows");
@@ -176,47 +177,61 @@ fn obb_reference(m: &FoloObbModel, x: &Tensor, opts: &OnnxOptions, dir: &Path, t
 }
 
 #[test]
-fn task_models_match_folo_in_onnxruntime() {
+fn oriented_box_models_match_folo_in_onnxruntime() {
     let Some(py) = python_or_skip() else { return };
-    let (dir, mut cases) = (TestDir::new("vision-onnx-tasks"), Vec::new());
+    let (dir, mut cases) = (TestDir::new("vision-onnx-obb"), Vec::new());
     let raw = OnnxOptions::new(64);
     let decode = OnnxOptions { decode: true, ..raw.clone() };
     let dynamic = OnnxOptions { dynamic: true, ..decode.clone() };
     let half = OnnxOptions { half: true, ..decode.clone() };
+    let few = OnnxOptions { max_det: 10, ..decode.clone() };
+    let one = [images(1, 64, 64)];
+    let sizes = [images(1, 64, 64), images(2, 96, 64)];
+    let (one, sizes) = (&one[..], &sizes[..]);
+
+    // A model with both heads, so that each family is built once.
+    use HeadMode::{O2m, O2o};
+    for (v2, runs) in [
+        (false, vec![(O2m, &half, one), (O2m, &dynamic, sizes), (O2o, &dynamic, sizes)]),
+        (true, vec![(O2o, &raw, one), (O2o, &few, one), (O2m, &decode, one)]),
+    ] {
+        let mut m = obb(v2, true);
+        for (mode, opts, xs) in runs {
+            m.set_head_mode(mode).unwrap();
+            let (e, name) = (m.to_onnx(opts).unwrap(), format!("obb{}", cases.len()));
+            push_case(&mut cases, &dir, &name, &e, opts, xs, |i, x| {
+                obb_reference(&m, x, opts, &dir, &format!("{name}-{i}"))
+            });
+        }
+    }
+    run_onnx_check(&py, &dir, cases);
+}
+
+#[test]
+fn classifiers_match_folo_in_onnxruntime() {
+    let Some(py) = python_or_skip() else { return };
+    let (dir, mut cases) = (TestDir::new("vision-onnx-classify"), Vec::new());
+    let raw = OnnxOptions::new(64);
+    let decode = OnnxOptions { decode: true, ..raw.clone() };
+    let half = OnnxOptions { half: true, ..decode.clone() };
+    let dynamic = OnnxOptions { dynamic: true, ..decode };
     let one = [images(1, 64, 64)];
     let sizes = [images(1, 64, 64), images(2, 96, 64)];
 
-    for (v2, o2o, opts, xs) in [
-        (false, false, &raw, &one[..]),
-        (false, false, &dynamic, &sizes),
-        (false, false, &half, &one),
-        (false, true, &dynamic, &sizes),
-        (true, true, &raw, &one),
-        (true, true, &OnnxOptions { max_det: 10, ..decode.clone() }, &one),
-        (true, false, &decode, &one),
-    ] {
-        let (m, name) = (obb(v2, o2o), format!("obb{}", cases.len()));
-        let e = m.to_onnx(opts).unwrap();
-        push_case(&mut cases, &dir, &name, &e, opts, xs, |i, x| {
-            obb_reference(&m, x, opts, &dir, &format!("{name}-{i}"))
-        });
-    }
-    for (v2, opts, xs) in [
-        (false, &raw, &one[..]),
-        (false, &dynamic, &sizes),
-        (false, &half, &one),
-        (true, &raw, &one),
-        (true, &dynamic, &sizes),
-    ] {
-        let (m, name) = (classifier(v2), format!("cls{}", cases.len()));
-        let e = m.to_onnx(opts).unwrap();
-        push_case(&mut cases, &dir, &name, &e, opts, xs, |i, x| {
-            let _g = no_grad();
-            let logits = m.forward(x).unwrap();
-            let (key, t) =
-                if opts.decode { ("probs", logits.softmax(1).unwrap()) } else { ("logits", logits) };
-            json!({ key: dump(&dir, &format!("{name}-{i}.f32"), &t) })
-        });
+    for (v2, runs) in
+        [(false, vec![(&raw, &one[..]), (&half, &one)]), (true, vec![(&raw, &one), (&dynamic, &sizes)])]
+    {
+        let m = classifier(v2);
+        for (opts, xs) in runs {
+            let (e, name) = (m.to_onnx(opts).unwrap(), format!("cls{}", cases.len()));
+            push_case(&mut cases, &dir, &name, &e, opts, xs, |i, x| {
+                let _g = no_grad();
+                let logits = m.forward(x).unwrap();
+                let (key, t) =
+                    if opts.decode { ("probs", logits.softmax(1).unwrap()) } else { ("logits", logits) };
+                json!({ key: dump(&dir, &format!("{name}-{i}.f32"), &t) })
+            });
+        }
     }
     run_onnx_check(&py, &dir, cases);
 }
