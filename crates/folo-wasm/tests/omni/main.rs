@@ -604,6 +604,11 @@ fn classes_of_a_model_without_names_are_ids_and_apply_before_max_det() {
             outranked += usize::from(best.first().is_some_and(|b| *b != all[0]));
         }
         assert!(outranked > 0, "needs boxes of two classes: {all:?}");
+        // The threshold of a class acts after the cut, so no other box takes the place of the best one.
+        let (best, other) = (all[0].class, all.iter().find(|b| b.class != all[0].class).unwrap().class);
+        let two = format!(r#""conf":0,"maxDet":1,"classes":[{best},{other}]"#);
+        assert_eq!(run(&format!("{{{two}}}")), all[..1]);
+        assert_eq!(run(&format!(r#"{{{two},"perClassConf":{{"{best}":1}}}}"#)), []);
         let unknown = block_on(rt.detect_rgba(&rgba, 32, 32, from_json(r#"{"classes":[3]}"#)));
         assert_eq!(unknown.err().unwrap(), "classes: the model has no class 3, its ids are below 3");
     }

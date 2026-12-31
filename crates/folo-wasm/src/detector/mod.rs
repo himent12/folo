@@ -57,7 +57,7 @@ use crate::simd::{RgbaScratch, letterbox_rgba_planar_f32_with_scratch, rgba_to_r
 use crate::tasks::check_task;
 
 pub use filter::ClassRef;
-pub(crate) use filter::{PlainNms, picking, resolve_classes};
+pub(crate) use filter::{PlainNms, resolve_classes};
 use gpu::{BatchError, CachedAnchors};
 pub use options::{
     Backend, BackendChoice, DetectOptions, DetectResult, DetectorInfo, FrameFitMode, LoadOptions, Precision,
@@ -439,7 +439,7 @@ impl Detector {
     /// Direct CPU path: letterboxes RGBA straight into planar `f32` (reusing [`Detector::scratch`], zero
     /// intermediate RGB allocation), runs candidate-first / sparse CPU decode, and optionally refines edges
     /// directly from the planar `f32` canvas — matching `folo_vision::Predictor::predict[_refined_edges]` bit
-    /// for bit, except that an `o2o` head applies `classes` before `max_det` ([`picking`]).
+    /// for bit.
     fn detect_cpu_raw(
         &self,
         rgba: &[u8],
@@ -458,8 +458,6 @@ impl Detector {
         let det = p.detector();
         let default_iou_alpha = (iou_alpha - DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0;
         let same_head = head == det.head_mode();
-        let max_det = nms.max_det;
-        let nms = &*picking(nms, head);
         macro_rules! run_cands {
             ($model:expr) => {{
                 let t1 = Instant::now();
@@ -491,7 +489,6 @@ impl Detector {
             let dets = out.detections(nms, iou_alpha).map_err(err)?.pop().expect("one image in, one out");
             (dets, inf, ms(t2))
         };
-        raw_dets.truncate(max_det);
 
         if refine_edges {
             let t_edge = Instant::now();
