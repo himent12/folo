@@ -1,5 +1,6 @@
 //! Ordered background saves for `folo predict --save` on image folders. Workers draw, encode, write and sync each
-//! copy into a temporary file. The caller renames the copies and prints their records strictly in input order.
+//! copy into a temporary file, and its labels and crops with it. The caller renames the files and prints the records
+//! strictly in input order.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use folo_data::{Image, ImageFormat};
+use folo_data::Image;
 use folo_vision::{Detection, TrackedDetection};
 use serde_json::Value;
 
@@ -16,7 +17,8 @@ use crate::bench::rt_err;
 use crate::output::{CliError, Out};
 use crate::output_file::{StagedFile, ensure_parent, parent_dir};
 
-use super::save::Destination;
+use super::save::{Destination, copy_format};
+use super::sidecar::{ImageFiles, Sidecars, StagedFiles};
 use super::video_writer::VideoWriter;
 use super::{draw, save_error, stage_copy};
 
@@ -52,29 +54,49 @@ impl Frame {
     }
 }
 
-/// A synced copy, with its drawn pixels when a video needs them too.
-type Staged = Result<(StagedFile, Option<Image>), CliError>;
+/// Where the files of one image go.
+pub(super) struct Outputs<'a> {
+    pub(super) copy: &'a Destination,
+    /// The planned path of the label file in `files`.
+    pub(super) label: Option<&'a Destination>,
+    pub(super) files: ImageFiles,
+}
+
+/// The synced files of one image, with its drawn pixels when a video needs them too.
+struct StagedImage {
+    copy: StagedFile,
+    files: StagedFiles,
+    pixels: Option<Image>,
+}
+
+type Staged = Result<StagedImage, CliError>;
 
 struct Job {
     frame: Frame,
+    files: ImageFiles,
     path: PathBuf,
-    format: ImageFormat,
     keep_pixels: bool,
     done: SyncSender<Staged>,
 }
 
 impl Job {
-    fn run(mut self) {
-        self.frame.draw();
-        let staged = stage_copy(&self.frame.canvas, &self.path, self.format);
-        let pixels = self.keep_pixels.then_some(self.frame.canvas);
-        // A failed send drops the staged file, which removes it.
-        let _ = self.done.send(staged.map(|file| (file, pixels)));
+    fn run(self) {
+        let Self { mut frame, files, path, keep_pixels, done } = self;
+        let stage = || {
+            // Crops show the image without boxes.
+            let files = files.stage(&frame.canvas)?;
+            frame.draw();
+            let copy = stage_copy(&frame.canvas, &path, copy_format(&path))?;
+            Ok(StagedImage { copy, files, pixels: keep_pixels.then_some(frame.canvas) })
+        };
+        // A failed send drops the staged files, which removes them.
+        let _ = done.send(stage());
     }
 }
 
 struct Copy<'a> {
     destination: &'a Destination,
+    label: Option<&'a Destination>,
     bytes: usize,
     staged: Receiver<Staged>,
 }
@@ -93,6 +115,8 @@ impl Copy<'_> {
 pub(super) struct Saver<'a> {
     out: Out,
     video: Option<VideoWriter>,
+    /// Checks the folders of labels and crops.
+    pub(super) sidecars: Option<Sidecars>,
     jobs: Option<Sender<Job>>,
     workers: Vec<JoinHandle<()>>,
     cancelled: Arc<AtomicBool>,
@@ -127,6 +151,7 @@ impl<'a> Saver<'a> {
         Self {
             out,
             video,
+            sidecars: None,
             jobs: Some(jobs),
             workers,
             cancelled,
@@ -186,33 +211,40 @@ impl<'a> Saver<'a> {
         self.report(report)
     }
 
-    /// Saves a drawn copy of `frame`, then prints `report`. An error can belong to this image or an earlier one.
+    /// Saves a drawn copy of `frame` with its labels and crops, then prints `report`. An error can belong to this
+    /// image or an earlier one.
     pub(super) fn save(
         &mut self,
-        destination: &'a Destination,
+        outputs: Outputs<'a>,
         frame: Frame,
         report: Report,
     ) -> Result<(), CliError> {
+        let Outputs { copy: destination, label, files } = outputs;
         let bytes = frame.canvas.data.len();
         self.make_room(bytes)?;
-        let (path, format) = match destination.planned() {
-            Some(planned) if parent_dir(planned.0).is_dir() => planned,
+        let ready = destination.planned().is_some_and(|path| parent_dir(path).is_dir())
+            && label.is_none_or(|label| label.planned().is_some())
+            && files.folders_exist();
+        if !ready {
             // This image fails, or creates folders, only once every earlier one has succeeded.
-            _ => {
-                self.finish()?;
-                let (path, format) = destination.output()?;
-                ensure_parent(path).map_err(|e| save_error(path, e))?;
-                (path, format)
-            }
-        };
+            self.finish()?;
+            let path = destination.output()?;
+            label.map(Destination::output).transpose()?;
+            ensure_parent(path).map_err(|e| save_error(path, e))?;
+        }
+        if let Some(Err(e)) = self.sidecars.as_mut().map(|sidecars| sidecars.prepare(&files)) {
+            self.finish()?;
+            return Err(e);
+        }
         let (done, staged) = sync_channel(1);
-        let job = Job { frame, path: path.to_owned(), format, keep_pixels: self.video.is_some(), done };
+        let path = destination.path().to_owned();
+        let job = Job { frame, files, path, keep_pixels: self.video.is_some(), done };
         match &self.jobs {
             // Fails only once every worker has panicked. The job goes with it, so `staged` reports that in order.
             Some(jobs) if !self.workers.is_empty() => drop(jobs.send(job)),
             _ => job.run(),
         }
-        self.pending.push_back((Some(Copy { destination, bytes, staged }), report));
+        self.pending.push_back((Some(Copy { destination, label, bytes, staged }), report));
         self.pending_bytes += bytes;
         self.publish_ready()
     }
@@ -245,10 +277,11 @@ impl<'a> Saver<'a> {
         if let Some((copy, staged)) = copy.zip(staged) {
             self.pending_bytes -= copy.bytes;
             // Every earlier copy is in place now, so this sees a name that one of them took.
-            let (path, _) = copy.destination.output()?;
-            let (file, pixels) = staged?;
-            file.publish(path).map_err(|e| save_error(path, e))?;
-            if let Some((video, pixels)) = self.video.as_mut().zip(pixels) {
+            let path = copy.destination.output()?;
+            copy.label.map(Destination::output).transpose()?;
+            let staged = staged?;
+            staged.files.publish(staged.copy, path)?;
+            if let Some((video, pixels)) = self.video.as_mut().zip(staged.pixels) {
                 video.write_frame(&pixels)?;
             }
         }
@@ -312,6 +345,10 @@ mod tests {
         save::plan(out, &images, 1, usize::MAX, false).unwrap()
     }
 
+    fn copy_to(copy: &Destination) -> Outputs<'_> {
+        Outputs { copy, label: None, files: ImageFiles::default() }
+    }
+
     fn report() -> Report {
         Report { record: None, line: String::new() }
     }
@@ -323,7 +360,7 @@ mod tests {
     ) -> Result<(), CliError> {
         let mut saver = Saver::new(Out { json: true }, None, threads);
         for (i, destination) in destinations.iter().enumerate() {
-            saver.save(destination, frame(i), report())?;
+            saver.save(copy_to(destination), frame(i), report())?;
         }
         saver.finish()
     }
@@ -337,9 +374,9 @@ mod tests {
         let mut saver = Saver::new(Out { json: true }, None, 1);
         let (done, staged) = sync_channel(1);
         let path = destination.path().to_owned();
-        let job = Job { frame: frame(0), path, format: ImageFormat::Png, keep_pixels: false, done };
+        let job = Job { frame: frame(0), files: ImageFiles::default(), path, keep_pixels: false, done };
         saver.before_wait = Some(Box::new(|| job.run()));
-        saver.pending.push_back((Some(Copy { destination, bytes: 100, staged }), report()));
+        saver.pending.push_back((Some(Copy { destination, label: None, bytes: 100, staged }), report()));
         saver.pending_bytes = 100;
         saver
     }
@@ -418,7 +455,7 @@ mod tests {
         let mut saver = behind_a_slow_copy(&destinations[0]);
         saver.max_pending_bytes = 100;
         for (i, destination) in destinations.iter().enumerate().skip(1) {
-            saver.save(destination, frame(i), report()).unwrap();
+            saver.save(copy_to(destination), frame(i), report()).unwrap();
             assert!(saver.pending.len() <= 1, "{} pending", saver.pending.len());
         }
         saver.finish().unwrap();
@@ -463,7 +500,7 @@ mod tests {
         let destinations = plan(&out, &t.join("in"), &names);
         let mut saver = Saver::new(Out { json: true }, None, 3);
         for (i, destination) in destinations.iter().enumerate() {
-            saver.save(destination, frame(i), report()).unwrap();
+            saver.save(copy_to(destination), frame(i), report()).unwrap();
         }
         let published = names.len() - saver.pending.len();
         drop(saver);

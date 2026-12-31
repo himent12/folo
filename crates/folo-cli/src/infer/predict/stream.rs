@@ -1,6 +1,7 @@
 //! Streaming frame inference loop for `folo predict` (`--stdin-rgb24`, HTTP/HTTPS MJPEG, etc.).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -16,6 +17,7 @@ use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::mjpeg::is_truncated_jpeg;
+use super::sidecar::Sidecars;
 use super::video::CancelSlot;
 use super::video_writer::VideoWriter;
 use super::{PredictSession, box_summary, boxes_json, image_line, save_frame};
@@ -296,6 +298,7 @@ pub(super) fn run_stream_with_stop(
     let t_all = Instant::now();
     let mut stopped_early = false;
     let mut video_writer = VideoWriter::from_args(args);
+    let mut sidecars = Sidecars::from_args(args, session.predictor.classes());
 
     'sources: for (src_idx, (_, open)) in sources.into_iter().enumerate() {
         if let Some(limit) = max_frames
@@ -423,12 +426,20 @@ pub(super) fn run_stream_with_stop(
                 let frame_num = frames_processed;
                 frames_processed += 1;
 
-                let dst = args.save.as_ref().map(|dir| dir.join(format!("frame_{frame_num:06}.png")));
+                let stem = format!("frame_{frame_num:06}");
+                let dst = args.save.as_ref().map(|dir| dir.join(format!("{stem}.png")));
+                let mut files = Default::default();
+                if let Some(sidecars) = &mut sidecars {
+                    let size = (img.width, img.height);
+                    files = sidecars.image_files(Path::new(&stem), size, &p.detections, tracks.as_deref());
+                    sidecars.prepare(&files)?;
+                }
                 let saved = save_frame(
                     &mut img,
                     tracks.as_deref(),
                     &p.detections,
                     dst.as_deref().map(|p| (p, ImageFormat::Png)),
+                    &files,
                     video_writer.as_mut(),
                 )?;
                 if meta.recycle_pixels {
@@ -445,6 +456,7 @@ pub(super) fn run_stream_with_stop(
                         "dtype": session.precision, "saved": saved.map(record_path),
                     });
                     rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
+                    files.record(&mut rec);
                     view.record(&mut rec);
                     if tracks.is_some() {
                         rec["frame_index"] = json!(frame_num);
@@ -662,12 +674,12 @@ mod tests {
         args.explicit.push("conf".into());
         let out = Out { json: false };
         let stop = Arc::new(AtomicBool::new(false));
-        let run = |args: &PredictArgs, label: &str, open: StreamOpenFn, stop: Arc<AtomicBool>| {
+        let run = |args: &mut PredictArgs, label: &str, open: StreamOpenFn, stop: Arc<AtomicBool>| {
             let (_, prepared) = validate_upfront(args).unwrap();
             let session = setup_session(args, prepared, None, out).unwrap();
             run_stream_with_stop(session, vec![(label.into(), open)], args, out, stop)
         };
-        run(&args, "tagged", Box::new(|_| Ok(Box::new(Tagged(0)))), stop.clone()).unwrap();
+        run(&mut args, "tagged", Box::new(|_| Ok(Box::new(Tagged(0)))), stop.clone()).unwrap();
         for (i, value) in [1, 3, 5, 7].into_iter().enumerate() {
             let saved = folo_data::read_image(&dir.join(format!("out/frame_{i:06}.png"))).unwrap();
             assert_eq!(saved, Image::new(32, 32, [value; 3]));
@@ -694,21 +706,21 @@ mod tests {
             }
         }
         let png = folo_data::encode(&Image::new(32, 32, [9, 9, 9]), ImageFormat::Png).unwrap();
-        run(&args, "encoded", Box::new(move |_| Ok(Box::new(EncodedOnly(0, png)))), stop).unwrap();
+        run(&mut args, "encoded", Box::new(move |_| Ok(Box::new(EncodedOnly(0, png)))), stop).unwrap();
     }
 
     #[test]
     fn graceful_stop_during_read_and_open_and_reader_panic_is_surfaced() {
-        let (dir, args) = tiny_predict_fixture("predict-stream-stop");
+        let (dir, mut args) = tiny_predict_fixture("predict-stream-stop");
         let out = Out { json: false };
-        let fresh_session = || {
-            let (_, prepared) = validate_upfront(&args).unwrap();
-            setup_session(&args, prepared, None, out).unwrap()
+        let fresh_session = |args: &mut PredictArgs| {
+            let (_, prepared) = validate_upfront(args).unwrap();
+            setup_session(args, prepared, None, out).unwrap()
         };
         // 1. Interrupt while blocked in `next_frame` with `had_child() == true`: worker blocks until
         // `InterruptibleReader::drop` calls `cancel_slot.cancel()`, then returns a frame to verify `Drop`
         // drops `resp_rx` before `join.join()` (no deadlock).
-        let session = fresh_session();
+        let session = fresh_session(&mut args);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let opener: StreamOpenFn = Box::new(move |cancel| {
@@ -727,7 +739,7 @@ mod tests {
         assert!(!dir.join("out/frame_000002.png").exists());
 
         // 2. Interrupt while blocked inside `open()` returns Ok(()) immediately without waiting for network timeout.
-        let session = fresh_session();
+        let session = fresh_session(&mut args);
         let stop_open = Arc::new(AtomicBool::new(false));
         let stop_flag = stop_open.clone();
         let (open_rel_tx, open_rel_rx) = mpsc::channel::<()>();
@@ -741,7 +753,7 @@ mod tests {
         drop(open_rel_tx);
 
         // 3. A worker-thread panic surfaces as `internal` error instead of silent EOF.
-        let session = fresh_session();
+        let session = fresh_session(&mut args);
         let src_panic = ScriptedSource {
             label: "panic".into(),
             remaining: 5,

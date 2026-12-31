@@ -137,6 +137,7 @@ pub struct ValArgs {
     @infer_preset,
     @def(conf: f32 = 0.001, "Confidence threshold [0..=1] (low for mAP)."),
     @infer_iou,
+    @flag(agnostic_nms, "Class-agnostic NMS: a box suppresses overlapping boxes of every class, not only of its own. No effect\non a single view of an `o2o` head, which runs no NMS."),
     @def(max_det: u32 = 300, "Maximum detections per image [>= 1] (COCO's AP reads the best 100 of them)."),
     @infer_fusion,
     @enum_opt(score: ScoreArg, "Score of each kept box (docs/MODEL.md §9.4): `elc` updates log-odds from exclusive NMS suppressor mass,\n`dfl-consensus` adds scale-free fused DFL precision, `dfl-repulse` combines power-weighted exclusive\nconsensus, DFL Shannon entropy, cross-stride agreement and greedy log-survival soft repulsion (best with\n`--fusion dfl --iou 0.75 --max-det 1000`), `dfl-cgr` / `dfl-cgr-diou` gate greedy repulsion by suppressor confidence\n`p_m^{0.25}` (`γ = 3.0`, using IoU or `max(0, DIoU)`). `dfl-loop` runs four rounds of support and duplicate\ncompetition. `dfl-rank` adds a frozen COCO-trained scorer using DFL uncertainty, support and other boxes.\n`consensus` scales probabilities by cluster mass (changes the score scale) [default: from --preset]."),
@@ -158,7 +159,7 @@ pub struct ValArgs {
 #[command(group(clap::ArgGroup::new("input").required(true).args(["sources", "stdin_rgb24"])))]
 pub struct PredictArgs {
     @arg(model: PathBuf, [long], "Weights (.folo for `folo-*` or `folo2-*`, or a published name such as folo-n; EMA weights when the file has them)."),
-    @pos(sources: Vec<PathBuf>, "Images, folders (searched recursively), video files (`.mp4`/`.mkv`/`.mov`/`.webm`/`.avi`/`.m4v`),\nor `http(s)://` / `rtsp(s)://` stream URLs."),
+    @pos(sources: Vec<PathBuf>, "Images, folders (searched recursively), quoted glob patterns (`\"frames/**/*.jpg\"`), image URLs, video files\n(`.mp4`/`.mkv`/`.mov`/`.webm`/`.avi`/`.m4v`), a webcam number (`0`), or `http(s)://` / `rtsp(s)://` stream URLs."),
     @arg(stdin_rgb24: Option<[u32; 2]>, [long, value_name = "WxH", value_parser = super::bounds::rgb24_size, conflicts_with = "sources"], "Read tightly packed RGB24 frames from stdin until EOF (1..=8192 per side).\nWith `--json`, flushes one frame record per processed frame immediately (when `--batch 1`;\nlarger `--batch` values flush after each completed micro-batch or clip reset)."),
     @arg(reset_tags: bool, [long, requires = "stdin_rgb24", conflicts_with = "sources"], "With `--stdin-rgb24`: prefix each frame with a byte (`0` = continue, `1` = reset ByteTrack before this frame)."),
     @arg(vid_stride: usize, [long, value_name = "N", default_value_t = 1], "Process every Nth frame of a stream or input list [>= 1]."),
@@ -169,6 +170,8 @@ pub struct PredictArgs {
     @flag(multi_label, "Keep candidates for multiple classes per anchor, as in validation. The default keeps only the best class.\nMore candidates can increase latency, especially at low confidence thresholds."),
     @arg(thresholds: Option<PathBuf>, [long, value_name = "FILE", conflicts_with = "conf"], "Apply calibrated per-class F1 confidence thresholds from a JSON file written by `folo val --save-thresholds`.\nMutually exclusive with --conf."),
     @infer_iou,
+    @flag(agnostic_nms, "Class-agnostic NMS: a box suppresses overlapping boxes of every class, not only of its own. No effect\non a single view of an `o2o` head, which runs no NMS."),
+    @arg(classes: Vec<String>, [long, value_name = "LIST", value_delimiter = ','], "Keep only these classes: comma-separated names or ids of the model (`person,car` or `0,2`; repeatable).\nWrite `id:N` or `name:NAME` where a name is itself a number. Other classes are dropped before NMS and\ntracking, so they do not count towards --max-det."),
     @def(max_det: u32 = 300, "Maximum detections per image [>= 1]."),
     @def(batch: u32 = 1, "Batch size for multi-image inference [>= 1] (must stay at 1 with --auto-size)."),
     @infer_fusion,
@@ -208,8 +211,11 @@ pub struct PredictArgs {
     @arg(track_min_hits: Option<u32>, [long, value_name = "N", requires = "track"], "With --track: consecutive matched detections required before confirming a new track [>= 1] [default: 1]."),
     @arg(track_class_agnostic: bool, [long, requires = "track"], "With --track: allow tracks to match detections across different classes (default is class-aware)."),
     @opt(save: PathBuf, "Write annotated images (boxes coloured by class, with class id and score; per-frame PNGs in stream mode) to this folder."),
+    @arg(save_txt: bool, [long, requires = "save"], "With --save: write one YOLO label file per image or frame to `labels/` in that folder, with a\n`class cx cy w h` line per box in fractions of the image size. An image without boxes gets an empty file."),
+    @arg(save_conf: bool, [long, requires = "save_txt"], "With --save-txt: add the confidence as a sixth value."),
+    @arg(save_crop: bool, [long, requires = "save"], "With --save: write each detection's pixels, without annotations, to `crops/<class>/<image>_<box>.png` in that\nfolder. `<box>` is the index in the record's `boxes`."),
     @opt_vn(save_video: PathBuf, "PATH", "Write annotated frames (with class id, score, and `#<track_id>` when `--track` is active) to an `.mp4`,\n`.mkv`, or `.webm` video file via `ffmpeg` (written atomically via a temporary file and rename)."),
-    @arg(ffmpeg: Option<PathBuf>, [long, value_name = "PATH", env = "FOLO_FFMPEG"], "Path to the `ffmpeg` executable used for video file / RTSP decoding and `--save-video` encoding\n[default: `ffmpeg` on PATH]."),
+    @arg(ffmpeg: Option<PathBuf>, [long, value_name = "PATH", env = "FOLO_FFMPEG"], "Path to the `ffmpeg` executable used for video file / webcam / RTSP decoding and `--save-video` encoding\n[default: `ffmpeg` on PATH]."),
     @infer_explicit,
 }
 /// `folo profile`.
@@ -316,6 +322,25 @@ mod tests {
         ] {
             assert!(parse(PRED, bad).is_err(), "expected conflict for `{bad}`");
         }
+    }
+
+    #[test]
+    fn everyday_predict_flags_parse_lists_and_requirements() {
+        let predict = |extra| match parse(PRED, extra).unwrap() {
+            Command::Predict(p) => p,
+            _ => unreachable!(),
+        };
+        let p = predict("--classes 0,person --classes id:2 --agnostic-nms");
+        assert!(p.classes == ["0", "person", "id:2"] && p.agnostic_nms);
+        let p = predict("");
+        assert!(p.classes.is_empty() && !p.agnostic_nms && !p.save_txt && !p.save_conf && !p.save_crop);
+        let p = predict("--save out --save-txt --save-conf --save-crop");
+        assert!(p.save_txt && p.save_conf && p.save_crop);
+        for bad in ["--save-txt", "--save-crop", "--save-conf", "--save out --save-conf", "--classes"] {
+            assert!(parse(PRED, bad).is_err(), "expected an error for `{bad}`");
+        }
+        let Command::Val(v) = parse(VAL, "--agnostic-nms").unwrap() else { unreachable!() };
+        assert!(v.agnostic_nms);
     }
 
     #[test]

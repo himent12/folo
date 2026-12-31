@@ -47,6 +47,15 @@ pub struct PredictConfig {
     /// merge detections symmetrically (`false` by default; zero overhead when disabled).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tta_hflip: bool,
+    /// Keep only these class ids ([`NmsConfig::classes`]: filtered before NMS; `None` keeps every class).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<u32>>,
+    /// Let boxes of different classes suppress each other ([`NmsConfig::agnostic`]; an `o2o` head runs no NMS).
+    ///
+    /// Tiled and multi-scale runs merge their passes by [`crate::TileConfig::class_agnostic`] and
+    /// [`crate::TtaConfig::class_agnostic`], so set those as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agnostic: bool,
     /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses embedded then built-in 25-feature COCO weights).
     #[serde(skip)]
     pub rank_table: Option<Arc<LoadedRankTable>>,
@@ -77,6 +86,8 @@ impl Default for PredictConfig {
             iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
             iou_rank_blend: 0.0,
             tta_hflip: false,
+            classes: None,
+            agnostic: false,
             rank_table: None,
             edge_max_area_frac: None,
             edge_table: None,
@@ -180,6 +191,8 @@ impl PredictConfig {
             conf: self.conf,
             iou: self.iou,
             max_det: self.max_det,
+            classes: self.classes.clone(),
+            agnostic: self.agnostic,
             fusion: self.fusion,
             fusion_iou: self.fusion_iou,
             score: self.score,

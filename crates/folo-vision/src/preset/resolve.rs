@@ -466,6 +466,8 @@ impl ResolvedInference {
             iou_alpha: self.iou_alpha,
             iou_rank_blend: self.iou_rank_blend,
             tta_hflip: false,
+            classes: None,
+            agnostic: false,
             rank_table: self.rank_table.clone(),
             edge_max_area_frac: self.edge_max_area_frac,
             edge_table: self.edge_table.clone(),

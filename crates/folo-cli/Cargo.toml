@@ -28,6 +28,7 @@ folo-mcp.workspace = true
 folo-omni.workspace = true
 folo-vision.workspace = true
 folo-world.workspace = true
+glob.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true

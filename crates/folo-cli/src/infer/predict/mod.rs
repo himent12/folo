@@ -1,12 +1,15 @@
-//! `folo predict`: static image/folder inference, direct video files and `rtsp(s)://` / HTTP video streams
-//! via `ffmpeg`, live `--stdin-rgb24` / `--reset-tags` streams, pure-Rust HTTP/HTTPS MJPEG streams,
-//! ByteTrack `--track`, and atomic annotated image / video (`--save`, `--save-video`) saving.
+//! `folo predict`: static image, folder, glob and image URL inference, direct video files, webcams and `rtsp(s)://` /
+//! HTTP video streams via `ffmpeg`, live `--stdin-rgb24` / `--reset-tags` streams, pure-Rust HTTP/HTTPS MJPEG
+//! streams, ByteTrack `--track`, and atomic annotated image / video (`--save`, `--save-video`), label and crop saving.
 
+mod classes;
 mod images;
+mod input;
 mod mjpeg;
 mod rgb24;
 mod save;
 mod saver;
+mod sidecar;
 mod stream;
 mod track;
 mod video;
@@ -28,7 +31,7 @@ use folo_vision::{
 };
 use serde_json::{Value, json};
 
-use crate::bench::{io_err, not_found_err, usage_err};
+use crate::bench::{io_err, usage_err};
 use crate::cli::{PredictArgs, bounds};
 use crate::draw::{annotate, annotate_tracked};
 use crate::engine::engine_error;
@@ -42,12 +45,13 @@ use super::{
     precision_of, prepare_common_infer,
 };
 use images::{collect_images, run_images};
-use mjpeg::{HttpConnect, MjpegSource};
+use input::{PredictInput, StreamTarget, classify_input, expand_globs, image_url};
 use rgb24::Rgb24StdinSource;
 pub(crate) use rgb24::read_rgb24_record;
-use stream::{StreamOpenFn, StreamOpener, run_stream};
+use sidecar::ImageFiles;
+use stream::{StreamOpenFn, run_stream};
 use track::{build_track_config, track_det_conf};
-use video::{FfmpegVideoSource, probe_ffmpeg, resolve_ffmpeg_bin};
+use video::{probe_ffmpeg, resolve_ffmpeg_bin};
 use video_writer::{VideoWriter, check_save_video_path};
 
 /// Shared initialized predictor, preset, threshold, and tracker state used by both image and stream runs.
@@ -97,9 +101,10 @@ impl PredictSession {
             .save
             .as_ref()
             .map_or(String::new(), |d| format!("; annotated {saved_label} in {}", json::path(d)));
+        let sidecar_note = sidecar::folders_note(args);
         let video_note =
             saved_video.map_or(String::new(), |p| format!("; annotated video in {}", json::path(p)));
-        (track_note, format!("{}{saved_note}{video_note}", self.thresholds_human_note()))
+        (track_note, format!("{}{saved_note}{sidecar_note}{video_note}", self.thresholds_human_note()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -122,6 +127,7 @@ impl PredictSession {
                 "saved_to": args.save.as_ref().map(record_path),
             }),
         );
+        sidecar::report_folders(args, &mut done_rec);
         if args.save_video.is_some() {
             done_rec["saved_video"] = json!(saved_video.map(record_path));
         }
@@ -173,107 +179,6 @@ impl FrameView {
     }
 }
 
-enum StreamTarget {
-    Http(String),
-    Rtsp(String),
-    VideoFile(PathBuf),
-}
-
-enum PredictInput {
-    Images,
-    StdinRgb24 { width: u32, height: u32, reset_tags: bool },
-    Streams(Vec<StreamTarget>),
-}
-
-impl StreamTarget {
-    pub(super) fn raw_url(&self) -> Option<&str> {
-        match self {
-            Self::VideoFile(_) => None,
-            Self::Http(u) | Self::Rtsp(u) => Some(u.as_str()),
-        }
-    }
-
-    fn check_path(&self) -> Result<(), CliError> {
-        if let Self::VideoFile(path) = self
-            && !path.exists()
-        {
-            return Err(not_found_err(
-                "path_not_found",
-                format!("video file not found: {}", json::path(path)),
-            ));
-        }
-        Ok(())
-    }
-
-    fn label(&self) -> String {
-        match self {
-            Self::VideoFile(path) => record_path(path),
-            Self::Http(url) | Self::Rtsp(url) => mjpeg::redact_url(url),
-        }
-    }
-
-    fn opener(self, ffmpeg: &Path) -> StreamOpener {
-        let label = self.label();
-        let bin = ffmpeg.to_owned();
-        let open: StreamOpenFn = Box::new(move |cancel| {
-            if let Self::Http(url) = &self
-                && let HttpConnect::Mjpeg(source) = MjpegSource::connect_http(url)?
-            {
-                return Ok(source);
-            }
-            Ok(Box::new(FfmpegVideoSource::open(self, &bin, cancel)?))
-        });
-        (label, open)
-    }
-}
-
-fn url_scheme(s: &str) -> Option<&str> {
-    let idx = s.find("://")?;
-    let scheme = &s[..idx];
-    if !scheme.is_empty()
-        && scheme.as_bytes()[0].is_ascii_alphabetic()
-        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        Some(scheme)
-    } else {
-        None
-    }
-}
-
-fn classify_input(args: &PredictArgs) -> Result<PredictInput, CliError> {
-    if let Some([width, height]) = args.stdin_rgb24 {
-        return Ok(PredictInput::StdinRgb24 { width, height, reset_tags: args.reset_tags });
-    }
-    let mut streams = Vec::new();
-    for raw in &args.sources {
-        usage_if!(
-            raw.as_os_str().is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()),
-            "prediction source must not be empty"
-        );
-        if let Some(text) = raw.to_str()
-            && let Some(scheme) = url_scheme(text)
-        {
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                streams.push(StreamTarget::Http(text.to_string()));
-            } else if video::is_rtsp_scheme(scheme) {
-                streams.push(StreamTarget::Rtsp(text.to_string()));
-            } else {
-                return Err(usage_err(format!("unsupported URL scheme `{scheme}://` in source"))
-                    .hint("pass image paths/folders, video files, `http(s)://` or `rtsp(s)://` URLs, or `--stdin-rgb24 WxH`"));
-            }
-        } else if !raw.is_dir() && video::is_video_path(raw) {
-            streams.push(StreamTarget::VideoFile(raw.clone()));
-        }
-    }
-    if !streams.is_empty() && streams.len() != args.sources.len() {
-        return Err(usage_err(
-            "cannot mix static image paths/folders with video files or stream URLs in one `folo predict` command",
-        )
-        .hint("run image paths and video/live stream sources in separate `folo predict` calls"));
-    }
-    if !streams.is_empty() { Ok(PredictInput::Streams(streams)) } else { Ok(PredictInput::Images) }
-}
-
 fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
     const HINT: &str = "pass a folder path to --save; each annotated image is written inside it";
     let Some(save) = save else { return Ok(()) };
@@ -289,12 +194,13 @@ fn check_save_dir(save: Option<&Path>) -> Result<(), CliError> {
 /// Ensures `predict --save DIR` lies outside every source folder and holds no source.
 fn check_save_outside(save: Option<&Path>, sources: &[PathBuf]) -> Result<(), CliError> {
     let Some(save) = save else { return Ok(()) };
-    if sources.iter().any(|s| !s.exists()) {
+    let sources = || sources.iter().filter(|s| image_url(s).is_none());
+    if sources().any(|s| !s.exists()) {
         return Ok(());
     }
     let Some(dir) = crate::dataset::canonical_target(save) else { return Ok(()) };
     let sv = json::path(save);
-    for s in sources {
+    for s in sources() {
         let Ok(src) = std::fs::canonicalize(s) else { continue };
         let sp = json::path(s);
         let msg = if src.is_dir() && dir.starts_with(&src) {
@@ -340,6 +246,7 @@ fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError>
                 full_image: !args.no_tile_full_image,
                 tile_batch,
                 merge_metric: args.tile_merge.map_or(TileMergeMetric::Ios, Into::into),
+                class_agnostic: args.agnostic_nms,
                 max_det: args.max_det as usize,
                 ..TileConfig::default()
             };
@@ -351,7 +258,12 @@ fn build_predict_options(args: &PredictArgs) -> Result<PredictOptions, CliError>
         .tta
         .then(|| -> Result<TtaConfig, CliError> {
             let scales = args.tta_scales.clone().unwrap_or_else(|| DEFAULT_TTA_SCALES.to_vec());
-            let cfg = TtaConfig { hflip: !args.no_tta_hflip, scales, ..TtaConfig::default() };
+            let cfg = TtaConfig {
+                hflip: !args.no_tta_hflip,
+                scales,
+                class_agnostic: args.agnostic_nms,
+                ..TtaConfig::default()
+            };
             cfg.validate().map_err(eng)?;
             if let Some(imgsz) = args.imgsz {
                 cfg.resolve_imgszs(imgsz).map_err(eng)?;
@@ -379,20 +291,24 @@ fn stage_copy(canvas: &folo_data::Image, dst: &Path, format: ImageFormat) -> Res
     StagedFile::write(dst, &encoded).map_err(|e| save_error(dst, e))
 }
 
+/// Saves one stream frame. The folders of `files` exist.
 fn save_frame<'a>(
     canvas: &mut folo_data::Image,
     tracks: Option<&[TrackedDetection]>,
     detections: &[Detection],
     destination: Option<(&'a Path, ImageFormat)>,
+    files: &ImageFiles,
     video: Option<&mut VideoWriter>,
 ) -> Result<Option<&'a Path>, CliError> {
     if destination.is_none() && video.is_none() {
         return Ok(None);
     }
+    // Crops show the frame without boxes.
+    let files = files.stage(canvas)?;
     draw(canvas, tracks, detections);
     if let Some((dst, format)) = destination {
         ensure_parent(dst).map_err(|e| save_error(dst, e))?;
-        stage_copy(canvas, dst, format)?.publish(dst).map_err(|e| save_error(dst, e))?;
+        files.publish(stage_copy(canvas, dst, format)?, dst)?;
     }
     if let Some(writer) = video {
         writer.write_frame(canvas)?;
@@ -548,6 +464,12 @@ fn finalize_done_record(
     if args.batch > 1 {
         done_rec["batch"] = json!(args.batch);
     }
+    if let Some(classes) = &session.predictor.config().classes {
+        done_rec["classes"] = json!(classes);
+    }
+    if args.agnostic_nms {
+        done_rec["agnostic_nms"] = json!(true);
+    }
     if args.iou_rank_blend > 0.0 {
         done_rec["iou_rank_blend"] = json!(args.iou_rank_blend);
     }
@@ -591,7 +513,8 @@ fn check_predict_views(args: &PredictArgs) -> Result<(), CliError> {
     super::check_paired_size("predict", args.imgsz, args.paired_imgsz)
 }
 
-fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliError> {
+/// Also replaces glob patterns in the sources by the files they match.
+fn validate_upfront(args: &mut PredictArgs) -> Result<(PredictInput, Prepared), CliError> {
     let (views, mut overrides) = prepare_common_infer!(
         "predict",
         *args,
@@ -608,6 +531,7 @@ fn validate_upfront(args: &PredictArgs) -> Result<(PredictInput, Prepared), CliE
             .hint("pass a path to an ffmpeg executable or omit `--ffmpeg` to use PATH"));
     }
     check_save_dir(args.save.as_deref())?;
+    args.sources = expand_globs(std::mem::take(&mut args.sources))?;
     check_save_video_path(
         args.save_video.as_deref(),
         &args.model,
@@ -658,6 +582,7 @@ fn setup_session(
         super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
     }
     let replaced_imgsz = views.override_size(&model).map_err(eng)?;
+    let class_filter = classes::resolve_classes(&args.classes, model.classes())?;
     let pre_imgsz = replaced_imgsz.or(args.imgsz).unwrap_or(model.imgsz());
     predict_opts.validate(pre_imgsz).map_err(eng)?;
 
@@ -692,9 +617,11 @@ fn setup_session(
         (resolved, predictor)
     };
     let imgsz = predictor.config().imgsz;
-    if args.tta_hflip {
+    if args.tta_hflip || args.agnostic_nms || class_filter.is_some() {
         let mut pcfg = predictor.config().clone();
-        pcfg.tta_hflip = true;
+        pcfg.tta_hflip = args.tta_hflip;
+        pcfg.agnostic = args.agnostic_nms;
+        pcfg.classes = class_filter;
         predictor.set_config(pcfg).map_err(eng)?;
     }
     predict_opts.validate(imgsz).map_err(eng)?;
@@ -734,6 +661,9 @@ fn setup_session(
     if let Some(note) = &threshold_mismatch {
         effective.notes.push(note.clone());
     }
+    if args.agnostic_nms {
+        effective.notes.extend(super::agnostic_note(head_mode));
+    }
     let track_det_floor = tracker.as_ref().map(|_| predictor.config().conf);
     if let Some(floor) = track_det_floor
         && (floor - effective.conf).abs() > 1e-7
@@ -760,8 +690,8 @@ fn setup_session(
     })
 }
 
-pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
-    let (input, prepared) = validate_upfront(&args)?;
+pub fn predict(mut args: PredictArgs, out: Out) -> Result<(), CliError> {
+    let (input, prepared) = validate_upfront(&mut args)?;
     let ffmpeg_bin = resolve_ffmpeg_bin(args.ffmpeg.as_deref());
     match input {
         PredictInput::Images => {
@@ -785,8 +715,8 @@ pub fn predict(args: PredictArgs, out: Out) -> Result<(), CliError> {
             for target in &targets {
                 target.check_path()?;
             }
-            let needs_ffmpeg = args.save_video.is_some()
-                || targets.iter().any(|t| matches!(t, StreamTarget::Rtsp(_) | StreamTarget::VideoFile(_)));
+            let needs_ffmpeg =
+                args.save_video.is_some() || targets.iter().any(StreamTarget::always_needs_ffmpeg);
             if needs_ffmpeg {
                 probe_ffmpeg(&ffmpeg_bin)?;
             }
@@ -814,7 +744,7 @@ fn setup_images_session(
     }
     let _ = crate::weights::resolve(&args.model)?;
     let images = collect_images(&args.sources)?;
-    let probe = images.paths.iter().find_map(|(p, _)| folo_data::read_image(p).ok());
+    let probe = images.paths.iter().find_map(|(p, _)| images::read_input(p).ok());
     let session = setup_session(args, prepared, probe, out)?;
     Ok((session, images))
 }
@@ -860,20 +790,6 @@ mod tests {
         );
         assert!(box_summary(&p, Some(&[]), &classes).is_empty());
         assert_eq!(boxes_json(&p, Some(&[]), &classes), json!([]));
-    }
-
-    #[test]
-    fn url_scheme_distinguishes_urls_from_windows_paths() {
-        for (raw, want) in [
-            ("http://127.0.0.1:8080/mjpeg", Some("http")),
-            ("HTTPS://example.com/cam", Some("HTTPS")),
-            ("rtsp://cam/stream", Some("rtsp")),
-            (r"C:\images\a.jpg", None),
-            ("/tmp/a.jpg", None),
-            ("relative/a.jpg", None),
-        ] {
-            assert_eq!(url_scheme(raw), want, "{raw}");
-        }
     }
 
     #[test]

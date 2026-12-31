@@ -1,6 +1,8 @@
-//! Video file (`.mp4`/`.mkv`/`.mov`/`.webm`/`.avi`/`.m4v`) and `rtsp(s)://` / HTTP video decoding via `ffmpeg`.
+//! Video file (`.mp4`/`.mkv`/`.mov`/`.webm`/`.avi`/`.m4v`), webcam and `rtsp(s)://` / HTTP video decoding via
+//! `ffmpeg`.
 
 mod proc;
+mod webcam;
 
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -355,7 +357,15 @@ impl StreamTarget {
             Self::Http(_) => {
                 cmd.arg("-rw_timeout").arg(timeout.as_micros().min(i64::MAX as u128).to_string())
             }
+            Self::Webcam(_) => cmd.args(webcam::flags()),
         };
+    }
+
+    fn probe_hint(&self) -> &'static str {
+        match self {
+            Self::Webcam(_) => "check that the camera is connected and that no other program is using it",
+            _ => "verify that the file or URL contains a valid video stream readable by ffmpeg",
+        }
     }
 }
 
@@ -370,7 +380,7 @@ fn probe_video(
     let raw_url = target.raw_url();
     let failed = |detail: &str| {
         rt_err("stream_error", format!("could not probe video {safe_label}: {detail}"))
-            .hint("verify that the file or URL contains a valid video stream readable by ffmpeg")
+            .hint(target.probe_hint())
     };
     let timed_out = || {
         rt_err(
@@ -468,6 +478,7 @@ fn probe_video(
 pub(super) struct FfmpegVideoSource {
     safe_label: String,
     raw_url: Option<String>,
+    live: bool,
     width: u32,
     height: u32,
     fps: f64,
@@ -486,7 +497,7 @@ impl FfmpegVideoSource {
         cancel_slot: CancelSlot,
     ) -> Result<Self, CliError> {
         target.check_path()?;
-        let resolved;
+        let (resolved, camera);
         let input_arg = match &target {
             StreamTarget::VideoFile(path) => {
                 if path.is_dir() {
@@ -499,6 +510,10 @@ impl FfmpegVideoSource {
                 resolved.as_os_str()
             }
             StreamTarget::Http(url) | StreamTarget::Rtsp(url) => url.as_ref(),
+            StreamTarget::Webcam(index) => {
+                camera = webcam::input(*index, ffmpeg_bin, &cancel_slot, stream_timeout())?;
+                camera.as_ref()
+            }
         };
         let safe_label = target.label();
         let probe = probe_video(ffmpeg_bin, &target, input_arg, &safe_label, cancel_slot.clone())?;
@@ -554,6 +569,7 @@ impl FfmpegVideoSource {
         Ok(Self {
             safe_label,
             raw_url,
+            live: target.is_live(),
             width: probe.width,
             height: probe.height,
             fps: probe.fps,
@@ -643,7 +659,7 @@ impl FrameSource for FfmpegVideoSource {
 
         let idx = self.source_frame;
         self.source_frame += 1;
-        let timestamp_ms = if self.raw_url.is_some() {
+        let timestamp_ms = if self.live {
             self.started.elapsed().as_secs_f64() * 1e3
         } else {
             (idx as f64 / self.fps) * 1e3

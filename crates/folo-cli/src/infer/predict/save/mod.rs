@@ -1,4 +1,4 @@
-//! Static image destinations. Plan all names before decoding, while skipped inputs are still available.
+//! Destinations of annotated copies and label files. Plan all names before decoding, while skipped inputs are still available.
 
 mod resolve;
 #[cfg(test)]
@@ -19,6 +19,7 @@ use self::resolve::{
     MissingSet, missing_ancestors, missing_path_matches, redirected, resolve_dir_with_barriers,
     walk_components,
 };
+use super::input::image_url;
 use crate::bench::{io_err, usage_err};
 use crate::output::CliError;
 use crate::output_file::parent_dir;
@@ -26,7 +27,6 @@ use crate::output_file::parent_dir;
 #[derive(Debug)]
 pub(super) struct Destination {
     path: PathBuf,
-    format: ImageFormat,
     check: io::Result<Check>,
 }
 
@@ -38,10 +38,40 @@ enum Check {
     Absent,
 }
 
+/// The encoding of an annotated copy, by the extension the planner gave it.
+pub(super) fn copy_format(path: &Path) -> ImageFormat {
+    if is_png(path) { ImageFormat::Png } else { ImageFormat::Jpeg(92) }
+}
+
+fn is_png(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+/// What to name for each input: its annotated copy or its label file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Copy,
+    Label,
+}
+
+impl Kind {
+    fn extension(self, input: &Path) -> &'static str {
+        match self {
+            Self::Label => ".txt",
+            Self::Copy if is_png(input) => ".png",
+            Self::Copy => ".jpg",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        if self == Self::Copy { "--save" } else { "--save-txt" }
+    }
+}
+
 impl Destination {
-    /// The planned path and format, unless planning already found that the write must fail.
-    pub(super) fn planned(&self) -> Option<(&Path, ImageFormat)> {
-        self.check.is_ok().then_some((&self.path, self.format))
+    /// The planned path, unless planning already found that the write must fail.
+    pub(super) fn planned(&self) -> Option<&Path> {
+        self.check.is_ok().then_some(&self.path)
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -49,7 +79,7 @@ impl Destination {
     }
 
     /// Report write errors only for frames that decoded successfully, in processing order.
-    pub(super) fn output(&self) -> Result<(&Path, ImageFormat), CliError> {
+    pub(super) fn output(&self) -> Result<&Path, CliError> {
         let fail = |e: &io::Error| io_err(format!("cannot write {}: {e}", json::path(&self.path)));
         if let Check::Absent = self.check.as_ref().map_err(fail)? {
             match fs::symlink_metadata(&self.path) {
@@ -63,24 +93,53 @@ impl Destination {
                 }
             }
         }
-        Ok((&self.path, self.format))
+        Ok(&self.path)
     }
+}
+
+/// The existing folders that can hold the labels of the images in `folder`: the folder itself, and its `labels`
+/// counterparts when it is below `images`. The name typed for a folder may lack that part or differ from the stored
+/// one, so both count, in any letter case.
+fn label_folders(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for spelled in [std::path::absolute(folder), fs::canonicalize(folder)].into_iter().flatten() {
+        let parts: Vec<_> = spelled.components().map(Component::as_os_str).collect();
+        let images = (0..parts.len()).filter(|&i| parts[i].eq_ignore_ascii_case("images"));
+        let mirrors = images.map(|i| {
+            let mut dir: PathBuf = parts[..i].iter().collect();
+            dir.push("labels");
+            dir.extend(&parts[i + 1..]);
+            dir
+        });
+        for dir in mirrors.chain([spelled.clone()]).filter_map(|dir| fs::canonicalize(dir).ok()) {
+            if !found.contains(&dir) {
+                found.push(dir);
+            }
+        }
+    }
+    found
+}
+
+fn label_in(dir: &Path, image: &Path) -> Option<PathBuf> {
+    Some(dir.join(image.file_name()?).with_extension("txt"))
+}
+
+/// Names that Windows gives to devices, with or without an extension.
+pub(super) fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    ["CON", "NUL", "PRN", "AUX"].iter().any(|device| stem.eq_ignore_ascii_case(device))
+        || stem.split_at_checked(3).is_some_and(|(device, port)| {
+            (device.eq_ignore_ascii_case("COM") || device.eq_ignore_ascii_case("LPT"))
+                && matches!(port, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        })
 }
 
 // Only ordinary components can establish that joining a name will stay below the
 // inspected directory. All other spellings still work through the checked planner.
 fn ordinary(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else { return false };
-    #[cfg(windows)]
-    {
-        let stem = name.split('.').next().unwrap().trim_end().as_bytes();
-        if [b"CON", b"NUL", b"PRN", b"AUX"].iter().any(|s| stem.eq_ignore_ascii_case(*s))
-            || (stem.len() == 4
-                && stem[3].is_ascii_digit()
-                && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT")))
-        {
-            return false;
-        }
+    if cfg!(windows) && is_windows_device_name(name) {
+        return false;
     }
     !name.ends_with(['.', ' ']) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
 }
@@ -208,7 +267,7 @@ impl<'a> Checked<'a> {
     fn new(images: &'a [(PathBuf, PathBuf)]) -> Self {
         let mut checked = Self::default();
         let mut ancestors = HashSet::new();
-        for (src, _) in images {
+        for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
             // Replacing a directory link loses access to all the inputs below it.
             // Check each distinct ancestor only once, including explicit sources.
             for dir in src.ancestors().skip(1) {
@@ -242,6 +301,31 @@ impl<'a> Checked<'a> {
             }
         }
         checked
+    }
+
+    /// Predictions must not replace the labels an input was trained with, next to it or in its dataset.
+    fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)]) {
+        let mut folders: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+        for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
+            let dirs = folders.entry(parent_dir(src)).or_insert_with(|| label_folders(parent_dir(src)));
+            let mut labels: Vec<_> = dirs.iter().filter_map(|dir| label_in(dir, src)).collect();
+            // The labels of a linked image can also belong to its target.
+            if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(real) = fs::canonicalize(src)
+            {
+                labels.extend(label_folders(parent_dir(&real)).iter().filter_map(|dir| label_in(dir, &real)));
+            }
+            for label in labels {
+                if fs::symlink_metadata(&label).is_err() {
+                    continue;
+                }
+                // A label can be a link. Keep the link, even one without a target, and the file behind it.
+                for path in [fs::canonicalize(&label).ok(), Some(label)].into_iter().flatten() {
+                    let key = self.existing(&path);
+                    self.protect(key, src);
+                }
+            }
+        }
     }
 
     fn protect(&mut self, key: io::Result<PathBuf>, src: &'a Path) {
@@ -502,21 +586,45 @@ pub(super) fn plan(
     limit: usize,
     may_have_dangling_links: bool,
 ) -> Result<Vec<Destination>, CliError> {
+    plan_kind(Kind::Copy, dir, images, stride, limit, may_have_dangling_links)
+}
+
+/// [`plan`] for the `--save-txt` files in `dir`. The labels of the inputs are protected as well.
+pub(super) fn plan_labels(
+    dir: &Path,
+    images: &[(PathBuf, PathBuf)],
+    stride: usize,
+    limit: usize,
+    may_have_dangling_links: bool,
+) -> Result<Vec<Destination>, CliError> {
+    plan_kind(Kind::Label, dir, images, stride, limit, may_have_dangling_links)
+}
+
+fn plan_kind(
+    kind: Kind,
+    dir: &Path,
+    images: &[(PathBuf, PathBuf)],
+    stride: usize,
+    limit: usize,
+    may_have_dangling_links: bool,
+) -> Result<Vec<Destination>, CliError> {
+    let flag = kind.flag();
     let selected = images.iter().step_by(stride).take(limit);
     let fresh = !may_have_dangling_links
         && empty_tree(dir)
-        && selected
-            .clone()
-            .all(|(_, rel)| rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s))));
+        && selected.clone().all(|(_, rel)| {
+            // An empty name would be the folder itself.
+            rel.file_name().is_some()
+                && rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s)))
+        });
     let mut checked = (!fresh).then(|| Checked::new(images));
+    if let Some(checked) = checked.as_mut().filter(|_| kind == Kind::Label) {
+        checked.protect_labels(images);
+    }
     let mut used = HashSet::with_capacity(selected.len());
     let mut out = Vec::with_capacity(selected.len());
-    for (path, rel) in selected {
-        let (format, ext) = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-            (ImageFormat::Png, ".png")
-        } else {
-            (ImageFormat::Jpeg(92), ".jpg")
-        };
+    for (_, rel) in selected {
+        let ext = kind.extension(rel);
         let base = dir.join(rel).with_extension("").into_os_string();
         for n in 1usize.. {
             let mut name = base.clone();
@@ -535,22 +643,23 @@ pub(super) fn plan(
                 None => Ok(Check::Ready),
                 Some(Ok(Reservation::Taken)) => continue,
                 Some(Ok(Reservation::Input(src))) => {
+                    let what = if kind == Kind::Copy { "" } else { " or its label file" };
                     return Err(usage_err(format!(
-                        "--save would overwrite the input image {}",
+                        "{flag} would overwrite the input image {}{what}",
                         json::path(src)
                     ))
                     .hint("pass a --save folder outside the source folders"));
                 }
                 Some(Ok(Reservation::LinkTarget(src))) => {
                     return Err(usage_err(format!(
-                        "--save would make the input link {} read an annotation",
+                        "{flag} would make the input link {} read an annotation",
                         json::path(src)
                     ))
                     .hint("choose a --save folder outside the input link targets"));
                 }
                 Some(Ok(Reservation::DirectoryLink)) => {
                     return Err(usage_err(format!(
-                        "--save would replace the directory link {}",
+                        "{flag} would replace the directory link {}",
                         json::path(&dst)
                     ))
                     .hint("choose a different --save folder"));
@@ -559,7 +668,7 @@ pub(super) fn plan(
                 Some(Err(e)) => Err(e),
             };
             used.insert(key);
-            out.push(Destination { path: dst, format, check });
+            out.push(Destination { path: dst, check });
             break;
         }
     }

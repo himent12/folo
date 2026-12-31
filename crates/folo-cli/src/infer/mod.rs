@@ -637,6 +637,14 @@ macro_rules! prepare_common_infer {
 }
 pub(super) use prepare_common_infer;
 
+/// What `--agnostic-nms` still does for a one-to-one head.
+fn agnostic_note(head: folo_vision::model::HeadMode) -> Option<String> {
+    (head == folo_vision::model::HeadMode::O2o).then(|| {
+        "the o2o head runs no NMS, so --agnostic-nms only applies where several views or tiles are merged"
+            .into()
+    })
+}
+
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     let eng = |e| engine_error("val", e);
     let imgsz_bounds = if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ };
@@ -689,7 +697,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
             rt_err("invalid_dataset", format!("the dataset has no {} images", split.as_str())).hint(hint)
         );
     }
-    let cfg = ValConfig {
+    let mut cfg = ValConfig {
         imgsz,
         samples: 0,
         workers: args.workers.unwrap_or_else(folo_vision::train::default_workers),
@@ -697,6 +705,7 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
         tta_hflip: args.tta_hflip,
         ..resolved.val_config(args.batch as usize)
     };
+    cfg.nms.agnostic = args.agnostic_nms;
     check_config_detector(&model, part.class_names().len(), &cfg).map_err(eng)?;
     let coco_ctx = if args.coco || save_js.is_some() {
         let gt = crate::coco::ground_truth(&args.data, split)?;
@@ -801,6 +810,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     if args.fit_area || args.auto_size {
         effective.rect = true;
     }
+    if args.agnostic_nms {
+        effective.notes.extend(agnostic_note(head));
+    }
     let mut record = json!({
         "model": json::path(&args.model), "data": json::path(&args.data), "split": split.as_str(),
         "imgsz": imgsz, "images": r.report.num_images, "boxes": r.report.num_truths,
@@ -812,6 +824,9 @@ pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
     });
     if cfg.nms.iou_rank_blend > 0.0 {
         record["iou_rank_blend"] = json!(cfg.nms.iou_rank_blend);
+    }
+    if args.agnostic_nms {
+        record["agnostic_nms"] = json!(true);
     }
     thresholds::report_tables(&mut record, &resolved, args.rank_table.as_deref(), args.edge_table.as_deref());
     views.report(Some(out), &mut record, &view_counts, &resolved);

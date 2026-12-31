@@ -5,7 +5,7 @@ use folo_core::Tensor;
 
 use crate::boxes::{Xyxy, box_iou};
 use crate::error::{Error, Result};
-use crate::nms::{Detection, NmsConfig};
+use crate::nms::{Detection, NmsConfig, NmsKind, diou_nms_sorted, nms_sorted};
 
 pub(crate) const LIMIT: usize = u128::BITS as usize;
 
@@ -349,8 +349,23 @@ fn finish(mut out: Vec<Detection>, nms: &NmsConfig) -> Vec<Detection> {
         out.retain(|d| nms.score_passes(d.score, nms.conf_for_class(d.class)));
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if nms.agnostic && !nms.nms_kind.is_soft() {
+        out = suppress_across_classes(out, nms);
+    }
     out.truncate(nms.max_det);
     out
+}
+
+/// Views match boxes per class, so two of them can each keep another class for one object.
+/// Each view alone already went through class-agnostic NMS. Repeat its rule on the merged list.
+fn suppress_across_classes(sorted: Vec<Detection>, nms: &NmsConfig) -> Vec<Detection> {
+    let boxes: Vec<_> = sorted.iter().map(|d| d.bbox).collect();
+    let keep = if nms.nms_kind == NmsKind::Diou {
+        diou_nms_sorted(&boxes, nms.iou, nms.max_det)
+    } else {
+        nms_sorted(&boxes, nms.iou, nms.max_det)
+    };
+    keep.into_iter().map(|i| sorted[i]).collect()
 }
 
 pub(super) fn for_each_pair(a: &[Detection], b: &[Detection], mut visit: impl FnMut(usize, usize)) {
@@ -535,6 +550,31 @@ mod tests {
         assert_eq!(pair.merge(&a, &b, [32, 32], &nms)[2].score, 0.35);
         let view = ViewPair::view_nms(&nms);
         assert_eq!((view.max_det, view.conf_for_class(7), nms.conf_for_class(7)), (LIMIT, 0.10, 0.35));
+    }
+
+    #[test]
+    fn agnostic_merge_suppresses_classes_that_only_different_views_kept() {
+        let pair = ViewPair::new(64, 64).unwrap();
+        // The views disagree about the class of the object at 0. The one at 20 has no rival.
+        let (a, b) = ([d(0., 0.9, 1), d(20., 0.6, 3)], [d(0.5, 0.8, 2)]);
+        let mut nms = NmsConfig { conf: 0., ..NmsConfig::default() };
+        let classes =
+            |nms: &NmsConfig| pair.merge(&a, &b, [32, 32], nms).iter().map(|p| p.class).collect::<Vec<_>>();
+        assert_eq!(classes(&nms), [1, 2, 3]);
+        nms.agnostic = true;
+        assert_eq!(classes(&nms), [1, 3]);
+        nms.nms_kind = NmsKind::Diou;
+        assert_eq!(classes(&nms), [1, 3]);
+        // Above their IoU of 0.88 both stay, and score-decaying rules never remove a box by overlap.
+        nms.iou = 0.95;
+        assert_eq!(classes(&nms), [1, 2, 3]);
+        (nms.iou, nms.nms_kind) = (0.7, NmsKind::SoftLinear);
+        assert_eq!(classes(&nms), [1, 2, 3]);
+        // The same step runs after the horizontal-flip vote.
+        nms.nms_kind = NmsKind::Standard;
+        assert_eq!(merge_hflip(&a, &b, [32, 32], &nms).len(), 2);
+        nms.agnostic = false;
+        assert_eq!(merge_hflip(&a, &b, [32, 32], &nms).len(), 3);
     }
 
     #[test]

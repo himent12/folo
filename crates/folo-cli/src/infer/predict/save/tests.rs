@@ -88,8 +88,8 @@ fn names_and_formats_follow_selection_on_both_paths() {
         let planned = plan(&out, &all, 2, 4, false).unwrap();
         let names = ["B.jpg", "b_2.jpg", "b_3.jpg", "b.png"].map(|n| out.join(n));
         assert_eq!(planned.iter().map(|d| &d.path).collect::<Vec<_>>(), names.iter().collect::<Vec<_>>());
-        assert!(matches!(planned[0].format, ImageFormat::Jpeg(92)));
-        assert!(matches!(planned[3].format, ImageFormat::Png));
+        assert!(matches!(copy_format(&planned[0].path), ImageFormat::Jpeg(92)));
+        assert!(matches!(copy_format(&planned[3].path), ImageFormat::Png));
         assert_eq!(out.exists(), kind != 0);
     }
 }
@@ -108,7 +108,7 @@ fn separate_hard_link_can_be_replaced_even_with_a_dangling_input() {
     std::os::unix::fs::symlink("missing.png", &dangling).unwrap();
     let all = [(src, "a.png".into()), (dangling, "z.png".into())];
     let planned = plan(&out, &all, 1, 1, true).unwrap();
-    assert_eq!(planned[0].output().unwrap().0, copy);
+    assert_eq!(planned[0].output().unwrap(), copy);
 }
 
 #[test]
@@ -251,4 +251,58 @@ fn unicode_alias_check_matches_nfc_nfd_and_ascii_boundary_without_false_ascii_hi
     assert_eq!(set.get(Path::new("/out/k.png")), Some("kelvin"));
     set.insert(nfc.to_path_buf(), "nfc");
     assert_eq!(set.get(nfd), Some("nfc"));
+}
+
+#[test]
+fn label_files_are_numbered_and_never_replace_the_labels_of_an_input() {
+    let t = TestDir::new("predict-save-labels");
+    let root = test_root(&t);
+    for name in ["images/a.jpg", "images/a.png", "labels/a.txt", "flat/b.jpg", "flat/b.txt"] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"original").unwrap();
+    }
+    let images = |names: &[&str]| -> Vec<(PathBuf, PathBuf)> {
+        names.iter().map(|n| (root.join(n), Path::new(n).file_name().unwrap().into())).collect()
+    };
+    let both = images(&["images/a.jpg", "images/a.png"]);
+    let planned =
+        |dir: &str, images: &[(PathBuf, PathBuf)]| plan_labels(&root.join(dir), images, 1, 9, false);
+    let paths: Vec<_> = planned("out/labels", &both).unwrap().iter().map(|d| d.path().to_owned()).collect();
+    assert_eq!(paths, [root.join("out/labels/a.txt"), root.join("out/labels/a_2.txt")]);
+
+    // `labels/a.txt` belongs to `images/a.jpg`, and `flat/b.txt` lies next to its image.
+    for (dir, images) in [("labels", both), ("flat", images(&["flat/b.jpg"]))] {
+        let e = planned(dir, &images).unwrap_err();
+        assert_eq!(e.code, "usage", "{dir}");
+        assert!(
+            e.message.starts_with("--save-txt would overwrite") && e.message.ends_with("or its label file"),
+            "{}",
+            e.message
+        );
+    }
+
+    // The same for a label that is a link to a file elsewhere, which does not have to exist.
+    for (image, target) in [("flat/c.jpg", "b.txt"), ("flat/d.jpg", "missing.txt")] {
+        let link = root.join(image).with_extension("txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target, &link).is_ok();
+        // Windows allows this only with a privilege.
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(target, &link).is_ok();
+        if linked {
+            fs::write(root.join(image), b"original").unwrap();
+            assert_eq!(planned("flat", &images(&[image])).unwrap_err().code, "usage", "{image}");
+        }
+    }
+}
+
+#[test]
+fn windows_device_names_are_recognized_with_any_extension() {
+    for name in ["con", "NUL.txt", "Aux .png", "COM1", "lpt9.a.b", "COM²"] {
+        assert!(is_windows_device_name(name), "{name}");
+    }
+    for name in ["", "console", "com", "com10", "coma", "a.con", "né"] {
+        assert!(!is_windows_device_name(name), "{name}");
+    }
 }
