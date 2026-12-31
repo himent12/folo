@@ -12,6 +12,31 @@ object detection, hardware preset profiling, ByteTrack multi-object tracking, an
 - **Exact parity with `folo predict`**: shares the same `folo-vision` engine, `fast` / `balanced` / `accurate`
   presets, `folo.coco_fit` metadata rules, and `folo profile` hardware benchmarking.
 
+## Install a release wheel
+
+Each [release](https://github.com/himent12/folo/releases) with binaries has one wheel per platform, once one is
+published as `latest` ([RELEASE.md](RELEASE.md)); until then, use a checkout as below. A wheel holds the SDK, the
+native library and the `folo` program with Studio embedded, so it needs no Rust and no other package:
+
+```sh
+pip install https://github.com/himent12/folo/releases/download/v0.1.0/folo-0.1.0-py3-none-manylinux_2_17_x86_64.whl
+python -c "import folo; print(folo.devices())"
+folo doctor
+```
+
+| system | end of the wheel's name |
+|---|---|
+| Windows x64 | `win_amd64.whl` |
+| Linux x86_64, glibc 2.17 or newer | `manylinux_2_17_x86_64.whl` |
+| Linux arm64, glibc 2.17 or newer | `manylinux_2_17_aarch64.whl` |
+| macOS 11 or newer on Apple silicon, when the release has it | `macosx_11_0_arm64.whl` |
+
+The version is in the file name, so there is no `latest` link: take the address from the release page. Add extras as
+`pip install "folo[numpy] @ https://github.com/..."`. The wheels are not on PyPI, so `pip install folo` does not get
+them. Alpine Linux (musl) has no wheel.
+
+To build the wheel of your own machine from a checkout, see [scripts/README.md](../scripts/README.md#build_wheelpy).
+
 ## Setup from a checkout
 
 ```sh

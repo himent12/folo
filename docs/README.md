@@ -12,6 +12,7 @@ The [docs home page](HOME.md) has the benchmark charts, walkthroughs and app scr
 | [CLI](CLI.md) | What does each `folo` command do, with which flags, `--json` records and exit codes? |
 | [LABELING](LABELING.md) | How do I turn unlabeled images into a dataset with Claude Code, Codex or Antigravity, and what does it cost? |
 | [CLOUD](CLOUD.md) | How do I train on RunPod, Google Colab (compute units), Google Cloud (Compute Engine GPU VMs), or another FOLO server, and how are instances never left behind? |
+| [DOCKER](DOCKER.md) | How do I build and run the FOLO container image, with or without a GPU? |
 | [BENCH](BENCH.md) | How do I build a vision benchmark from my own images and score any model on it? |
 
 The examples are worked runs: [shapes](https://github.com/himent12/folo-examples/blob/main/shapes/README.md) (the convergence test),

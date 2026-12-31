@@ -1,0 +1,42 @@
+name: wheels
+# The wheel packager (scripts/build_wheel.py) on synthetic binaries: seconds, no Rust build. The real wheels are built,
+# installed and run by release.yml (docs/RELEASE.md, Python wheels).
+on:
+  pull_request:
+    paths:
+      - scripts/*.py
+      - python/pyproject.toml
+      - python/README.md
+      - python/folo/**
+      - LICENSE-*
+      - crates/folo-bench/NOTICE.md
+      - .github/workflows/wheels.yml
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+# Runners: see ci.yml.
+jobs:
+  packager:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"' }}
+          - os: windows
+            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"' }}
+    name: packager (${{ matrix.os }})
+    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11" # the oldest that can build a wheel
+      - name: test
+        shell: bash
+        run: bash tools/test-tmp.sh python -m unittest discover -s scripts -p "test_*.py" -v

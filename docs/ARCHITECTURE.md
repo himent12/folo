@@ -84,9 +84,10 @@ The running processes. `┄` lines are not cargo dependencies: they are HTTP, SS
 | `examples/` | pointer README to [`himent12/folo-examples`](https://github.com/himent12/folo-examples) (all worked apps, PoE2 60+ Hz Co-Pilot, dashcam, arena, shapes, COCO, Colab, `bench_external.py`) | [examples/README.md](../examples/README.md) |
 | `bench/` | measurement scripts outside Cargo for matched prediction latency, Ultralytics baselines, fine-tuning and ONNX parity | [bench/README.md](../bench/README.md), [BENCHMARKS.md](BENCHMARKS.md) |
 | `tools/` | CI and development helpers including `file-size.sh` (+ `file-size-test.sh`), `test-tmp.sh`, `ci-retry.sh` (+ `ci-retry-test.sh`), `bench-ab.ps1`, `boat.py`, `charts/` | [tools/README.md](../tools/README.md) |
-| `scripts/` | `build-wasm.sh` / `.ps1` (folo-wasm into `apps/studio/public/folo-wasm/`), `install.sh` / `.ps1` (the CLI from a release) | [scripts/README.md](../scripts/README.md) |
-| `.github/` | CI workflows (`ci`, `web`, `wasm`, `desktop`, `site`, `release`), issue and PR templates | [CI.md](CI.md), [RELEASE.md](RELEASE.md) |
+| `scripts/` | `build-wasm.sh` / `.ps1` (folo-wasm into `apps/studio/public/folo-wasm/`), `install.sh` / `.ps1` (the CLI from a release), `build_wheel.py` (the Python wheels) | [scripts/README.md](../scripts/README.md) |
+| `.github/` | CI workflows (`ci`, `web`, `wasm`, `desktop`, `site`, `wheels`, `release`), issue and PR templates | [CI.md](CI.md), [RELEASE.md](RELEASE.md) |
 | `Cargo.toml`, `.cargo/`, `rust-toolchain.toml`, `rustfmt.toml` | the workspace and its build settings | [AGENTS.md](../AGENTS.md) |
+| `Dockerfile`, `.dockerignore` | the container image; `.dockerignore` lists what its build may read | [DOCKER.md](DOCKER.md) |
 | `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `llms.txt` | rules and entry points for contributors and agents | [AGENTS.md](../AGENTS.md) |
 
 ## The crates

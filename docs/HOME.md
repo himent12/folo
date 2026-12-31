@@ -334,6 +334,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [WASM](WASM.md) | FOLO in the browser: build, JS API, WebGPU & SIMD128 performance |
 | [FFI](FFI.md) | Native C99/C++ ABI shared library (`folo-ffi`): inference, profiling, ByteTrack, export |
 | [PYTHON](PYTHON.md) | Native Python SDK (`python/folo`): zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
+| [DOCKER](DOCKER.md) | The container image: Studio and the API, training, NVIDIA, AMD and Intel GPUs |
 | [CORE](CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |
 | [GPU](GPU.md) | The `wgpu` backend, buffer pool, and WGSL kernels |
 | [NN](NN.md) | Layers, optimizers, LR schedules, EMA, and `.folo` IO |

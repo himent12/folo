@@ -6,8 +6,8 @@ Releases are built by `.github/workflows/release.yml`. Nothing is published auto
 ## Version
 `[workspace.package] version` in the root `Cargo.toml` is the single source of truth. Every workspace crate
 inherits it (`version.workspace = true`), `folo --version` and `folo-desktop --version` print it, and
-`crates/folo-cli/tests/version.rs` fails when `apps/studio/package.json`, `site/package.json`, their lock files or
-`apps/desktop/Cargo.toml` (its own cargo workspace, so it cannot inherit) disagree. The release workflow refuses a tag that is not `v<version>`; a version
+`crates/folo-cli/tests/version.rs` fails when `apps/studio/package.json`, `site/package.json`, their lock files,
+`python/pyproject.toml` or `apps/desktop/Cargo.toml` (its own cargo workspace, so it cannot inherit) disagree. The release workflow refuses a tag that is not `v<version>`; a version
 with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
 
 ## Cutting a release
@@ -16,6 +16,7 @@ with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
    - `apps/studio/package.json` and `site/package.json`: `"version": "0.2.0"`, then `npm install` in `apps/studio/` and in `site/`
      to refresh their `package-lock.json`
    - `apps/desktop/Cargo.toml`: `[package] version = "0.2.0"`
+   - `python/pyproject.toml`: `[project] version = "0.2.0"`, and `__version__` in `python/folo/__init__.py`
    - refresh both lock files, which the release builds use with `--locked`: `cargo check --workspace` at the root
      and `cargo check --workspace` in `apps/desktop/`
    - `cargo test -p folo-cli --test version` checks they agree.
@@ -51,7 +52,8 @@ with a pre-release suffix (`0.2.0-rc.1`) makes a pre-release.
 4. **Review the draft** (`gh release view v0.2.0`, or Releases on GitHub):
    - the assets: three CLI archives (macOS may be missing if its optional build failed or was skipped, see
      [Runners](#runners); the run's summary says so), `folo-desktop-x86_64-pc-windows-msvc.zip`,
-     `folo-wasm.tar.gz`, `install.sh` and `install.ps1`, a `.sha256` per asset and `SHA256SUMS`;
+     `folo-wasm.tar.gz`, `install.sh` and `install.ps1`, the [Python wheels](#python-wheels) (up to four), a `.sha256`
+     per asset and `SHA256SUMS`;
    - the notes: edit them into the release notes (highlights, benchmarks, known issues; from the CHANGELOG section),
      `gh release edit v0.2.0 --notes-file notes.md`. A re-run of the workflow for the draft keeps them;
    - optionally download an archive and run the [checks below](#checking-a-build).
@@ -72,7 +74,7 @@ rebuilt.
 ## Dry runs
 | how | what runs | creates a release |
 |---|---|---|
-| a PR touching the workflow, the install scripts, `scripts/build-wasm.sh` or the build scripts behind `--version` and `embed-web` | everything except macOS | no |
+| a PR touching the workflow, the install scripts, `scripts/build-wasm.sh`, `scripts/build_wheel.py`, `python/pyproject.toml`, the `Dockerfile` or `.dockerignore`, or the build scripts behind `--version` and `embed-web` | everything except macOS | no |
 | `gh workflow run release.yml --ref <branch or tag>` (Actions → release → Run workflow) | everything; `macos` (default on) adds the macOS build unless `FOLO_RELEASE_MACOS` is `false` | no |
 | the same with `-f tag=vX.Y.Z` | also the tag check and the notes preview | no |
 | the same with `-f tag=vX.Y.Z -f draft=true` | everything | a draft (the tag is created on publish) |
@@ -94,14 +96,34 @@ git push origin :refs/tags/dryrun-0.2.0 && git tag -d dryrun-0.2.0     # once th
 | `web` | Linux | `apps/studio/dist`: folo-wasm first (`scripts/build-wasm.sh` with SIMD128, wasm-bindgen-cli at the `Cargo.lock` version, binaryen's `wasm-opt` pinned by version and checksum), then `npm ci && npm run build`; fails unless `dist/folo-wasm/` has the module. Shared with every CLI build. Also `folo-wasm.tar.gz`: a `folo-wasm/` folder with the ES module, the `.wasm`, the TypeScript declarations, docs/WASM.md as `README.md` and the licenses |
 | `cli` | Windows, Linux (built in an `ubuntu:22.04` container), macOS (hosted `macos-latest`) | `folo-<target>.zip` (Windows) / `.tar.gz`: a `folo-<target>/` folder with the binary (built with `--features embed-web`), `README.md`, the licenses and `NOTICE-IJG.md` ([folo-bench's](../crates/folo-bench/NOTICE.md)) |
 | `desktop` | Windows | `folo-desktop-x86_64-pc-windows-msvc.zip` with `folo-desktop.exe`, the licenses and `NOTICE-IJG.md`; built with `--profile dist` (thin LTO, one codegen unit; apps/desktop's plain `release` profile is the faster-building development one) |
+| `wheel` | Windows, Linux x86_64 and arm64 (built in manylinux2014 containers), macOS | `folo-<version>-py3-none-<platform>.whl`: the [Python wheels](#python-wheels) |
+| `docker` | Linux | nothing: builds the [`Dockerfile`](DOCKER.md) and checks the image (its user, `folo doctor` with the embedded Studio, `folo serve` on a published port, a clean `docker stop`). No registry gets the image |
 | `release` | Linux | adds `install.sh` and `install.ps1` from `scripts/`, checks every `.sha256`, writes `SHA256SUMS`, uploads everything as the `release-<version>` artifact, creates or refreshes the draft release (tags, and dispatches with `tag` and `draft`) or previews it (dispatches with `tag` only) |
 | `install-test` | Linux, Windows | runs the `install.sh` / `install.ps1` assets against those assets (`--base-url`), checks the installed `folo` (and `folo-desktop`), checks that a tampered archive is refused, and runs the installed Linux `folo` in an `ubuntu:22.04` container, where it must start without loader warnings |
 
 Targets: `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` (runs on glibc 2.35 and newer, see below) and
 `aarch64-apple-darwin` (macOS 11+).
 The macOS build is optional: it can fail without blocking the release, and tag builds and dispatches skip it when
-the repository variable `FOLO_RELEASE_MACOS` is `false`. The desktop job is separate for the same reason; the
-release goes out with whatever desktop build succeeded.
+the repository variable `FOLO_RELEASE_MACOS` is `false`. The desktop and wheel jobs are separate for the same reason;
+the release goes out with whatever desktop build and wheels succeeded.
+
+### Python wheels
+`scripts/build_wheel.py` ([scripts/README.md](../scripts/README.md#build_wheelpy)) packs the Python SDK, the `folo-ffi`
+library and the `folo` program (with Studio) into one wheel per platform:
+
+| wheel | built on | installed and run on |
+|---|---|---|
+| `win_amd64` | the Windows runner | the runner, with Python 3.13 and 3.9 |
+| `manylinux_2_17_x86_64` | the Linux runner, in PyPA's `manylinux2014` image | the runner with Python 3.13, and glibc 2.17 with Python 3.9 in that image |
+| `manylinux_2_17_aarch64` (optional) | GitHub-hosted `ubuntu-24.04-arm`, the same way | the same |
+| `macosx_11_0_arm64` (optional, with the macOS build) | GitHub-hosted `macos-latest` | the runner, with Python 3.13 |
+
+"Installed and run" is `--verify`: pip installs the wheel offline into a fresh venv, `import folo` has to load the
+wheel's own library, `folo.devices()` has to list the CPU, and `folo --version` has to print the release's version.
+The packager also reads the binaries and refuses a wheel whose tag promises an older glibc or macOS than they need.
+
+The wheels are release assets only. Nothing uploads them to PyPI. Their names carry the version, since pip reads it
+from there, so they have no `releases/latest/download/` address.
 
 ## Runners
 The Linux and Windows jobs use the runners of `ci.yml` (docs/CI.md): the repository variables `RUNS_ON_LINUX` and
@@ -110,6 +132,7 @@ When a variable is unset the jobs run on GitHub-hosted runners: `ubuntu-22.04` f
 the Linux install test, `ubuntu-latest` for the other Linux jobs, `windows-latest` for Windows. The `plan` job
 writes the chosen `runs-on` into each CLI matrix entry, and its summary lists them.
 
+- **Linux on arm64 has no self-hosted runner** either: its wheel always builds on GitHub-hosted `ubuntu-24.04-arm`.
 - **macOS has no self-hosted runner**: the macOS build always runs on GitHub-hosted `macos-latest`. Set
   `FOLO_RELEASE_MACOS` to `false` (`gh variable set FOLO_RELEASE_MACOS --body false`) whenever hosted runners are
   unavailable, so tag builds and dispatches skip it instead of queueing a job GitHub refuses to start (for example
@@ -144,7 +167,7 @@ Studio (`web_source: embedded`) with folo-wasm in it (`web_folo_wasm: true`); `f
 serve `/api/health`, `/`, an SPA route, and `/folo-wasm/folo_wasm_bg.wasm` as `application/wasm` (a real module,
 not the SPA fallback). The desktop build must answer `--version` with the release version and `--help`.
 
-Asset names carry no version, so `https://github.com/himent12/folo/releases/latest/download/<asset>` always points
+Apart from the wheels', asset names carry no version, so `https://github.com/himent12/folo/releases/latest/download/<asset>` always points
 at the newest published release. Every archive has a `<asset>.sha256` (`<hex>  <asset>`, the `sha256sum` format);
 `SHA256SUMS` lists them all.
 

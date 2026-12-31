@@ -159,7 +159,8 @@ bench/finetune/      fine-tuning accuracy: folo-n vs yolo26n and folo-s vs yolo2
                      pycocotools scorer
 bench/...            distill/, fusion/, learn/, lut/, motion/, parity/, sizing/, trainer/
 tools/               CI and development helpers; tools/charts draws the charts of the README and docs
-scripts/             build-wasm.sh / build-wasm.ps1 (the browser module), install.sh / install.ps1 (the release installers)
+scripts/             build-wasm.sh / build-wasm.ps1 (the browser module), install.sh / install.ps1 (the release installers),
+                     build_wheel.py (the Python wheels)
 site/                the docs website, generated from docs/ and README.md
 .github/             the CI workflows (docs/CI.md), the issue and pull request templates
 docs/                README (the index), QUICKSTART, ARCHITECTURE, CORE, VISION, SERVER, MODEL (detector spec), API (HTTP
