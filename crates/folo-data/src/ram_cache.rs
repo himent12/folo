@@ -19,6 +19,7 @@ crate::data_enums! {
     @plain Clone, Copy, Debug, Default, PartialEq, Eq CacheMode {
         #[default] None => "Decode every image every time.",
         Ram => "Keep every image decoded and resized in memory (`--cache ram`).",
+        Disk => "Keep every image decoded and shrunk in files (`--cache disk`), for datasets that do not fit in memory. See [`crate::disk_cache`].",
     }
 }
 

@@ -68,6 +68,7 @@ fn split_rank_options(
     let world_size = exchanges.len();
     let shared_weights = if share_weights { opts.weights.take() } else { None };
     let (step_interval, stop, cache) = (opts.step_interval, opts.stop.clone(), opts.cache);
+    let cache_dir = opts.cache_dir.clone();
     let mut rank_opts = Vec::with_capacity(world_size);
     let leader_ex = Arc::clone(&exchanges[0]) as Arc<dyn Exchange>;
     rank_opts.push(TrainOptions {
@@ -85,6 +86,7 @@ fn split_rank_options(
             stop: stop.clone(),
             weights: shared_weights.clone(),
             cache,
+            cache_dir: cache_dir.clone(),
             after_epoch: None,
         });
     }
@@ -237,7 +239,8 @@ fn shared_ram(cfg: &TrainConfig, data: &TrainData, cache: CacheMode) -> Result<O
     Ok(match cache {
         CacheMode::Ram if cfg.rect_train => Some(Arc::new(RamCache::new_raw(ds, cfg.imgsz)?)),
         CacheMode::Ram => Some(RamCache::for_square_loader(ds, cfg.imgsz, cfg.multi_scale)?),
-        CacheMode::None => None,
+        // The workers' loaders share the folder.
+        CacheMode::Disk | CacheMode::None => None,
     })
 }
 

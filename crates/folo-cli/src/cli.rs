@@ -114,6 +114,7 @@ define_value_enums! {
     pub enum CacheArg [Default] {
         #[default] None => "Decode every image every epoch.",
         Ram => "Decoded and resized images in memory.",
+        Disk => "Decoded images in FOLO's cache folder, shrunk to the training size.",
     }
     /// Which `folo train --json` records to print.
     pub enum JsonEvents [Default] {
@@ -148,7 +149,7 @@ define_value_enums! {
         F16 => "Half-precision (`f16`) floating weights (~50% smaller storage footprint).",
     }
 }
-impl_enum_from!(CacheArg => folo_data::CacheMode { None, Ram });
+impl_enum_from!(CacheArg => folo_data::CacheMode { None, Ram, Disk });
 impl_enum_from!(OptimizerArg => folo_vision::train::OptimizerChoice { Auto, Sgd, Adamw, Musgd });
 impl_enum_from!(RecipeArg => folo_vision::train::TrainRecipe { Standard, Frontier, Vit, ConvNeXt });
 impl_enum_from!(OptimizerArg => folo_api::Optimizer { Auto, Sgd, Adamw, Musgd });
@@ -230,7 +231,7 @@ define_args! {
         @def(imgsz: u32 = 640, "Square input size in pixels [64..=4096, multiple of 32]."),
         @arg(device: String, [long, default_value = "auto", conflicts_with = "cloud"], "Device: auto, cpu, gpu:<n>, comma-separated local GPUs (`gpu:0,1`, `gpu:0,1,2,3`), or `gpu:all` to train across all top-tier local hardware GPUs."),
         @arg(workers: Option<usize>, [long, conflicts_with = "cloud"], "Data loader worker threads [default: min(cores, 16)]."),
-        @arg(cache: CacheArg, [long, value_enum, default_value_t = CacheArg::None, conflicts_with = "cloud"], "Keep the training images between epochs: `ram` decodes each once and keeps it resized in memory (faster\nepochs for large JPEGs; refused up front when it does not fit). The batches are the same either way."),
+        @arg(cache: CacheArg, [long, value_enum, default_value_t = CacheArg::None, conflicts_with = "cloud"], "Keep the training images between epochs: `ram` decodes each once and keeps it resized in memory (faster\nepochs for large JPEGs; refused up front when it does not fit), and `disk` keeps it in files under\n$FOLO_CACHE_DIR/images (default ~/.folo/cache/images), also for later runs. The batches are the same either way."),
         @arg(classes: Vec<String>, [long, value_name = "CLASS", value_delimiter = ',', conflicts_with = "cloud"], "Train on these classes only (comma-separated names or ids, e.g. `person,car` or `0,2`; `name:X` or `id:N` when\nboth could be meant, `id:N` for a name with a comma). They are numbered from 0 in the order of the dataset. Boxes of other classes are ignored,\nand their images stay as background."),
         @arg(single_cls: bool, [long, conflicts_with = "cloud"], "Train with all classes (or all of --classes) as one class, `object`."),
         @arg(fraction: f64, [long, default_value_t = 1.0, conflicts_with = "cloud"], "Share of the training images to use, in (0, 1]; --seed chooses them. Validation keeps all its images."),

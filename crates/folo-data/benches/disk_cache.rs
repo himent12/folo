@@ -103,7 +103,8 @@ fn main() {
         let encoded: u64 = paths.iter().map(|p| p.metadata().unwrap().len()).sum();
         for max_side in [None, Some(640)] {
             let dir = work.join(format!("{name}-{}", max_side.unwrap_or(0)));
-            let cache = DiskImageCache::open(dir, DiskCacheOptions { max_side, max_bytes: None }).unwrap();
+            let cache =
+                DiskImageCache::open(dir, DiskCacheOptions { max_side, ..Default::default() }).unwrap();
             pass(paths, 8, &|p| drop(cache.get_or_decode(p).unwrap()));
             for p in paths {
                 assert_eq!(cache.get_or_decode(p).unwrap().orig_size, {
