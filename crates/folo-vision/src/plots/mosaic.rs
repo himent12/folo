@@ -88,7 +88,8 @@ pub(super) fn sheet(
 /// The image scaled so its longer side has `side` pixels, or `None` when it has no pixels.
 pub(super) fn fit(image: &Image, side: u32) -> Option<Image> {
     let (w, h) = (image.width, image.height);
-    if w == 0 || h == 0 || image.data.len() != image.stride() * h as usize {
+    // In 128 bits, where the size of no image overflows.
+    if w == 0 || h == 0 || image.data.len() as u128 != u128::from(w) * u128::from(h) * 3 {
         return None;
     }
     let scale = f64::from(side) / f64::from(w.max(h));
@@ -113,26 +114,35 @@ impl Tile {
 
     /// Draws a box, given in pixels of the image, and its tag. Boxes without a size or outside the image are left out.
     pub fn draw_box<S: AsRef<str>>(&mut self, b: &BoxOverlay, names: &[S]) {
+        if let Some(at) = self.outline(b) {
+            self.tag(at, b.class, b.conf, names);
+        }
+    }
+
+    /// Draws a box without its tag. Returns where the tag goes, unless the box has none.
+    pub fn outline(&mut self, b: &BoxOverlay) -> Option<(i32, i32)> {
         let ([sx, sy], canvas) = (self.scale, self.canvas.bounds());
         let edges = [b.bbox.x1 * sx, b.bbox.y1 * sy, b.bbox.x2 * sx, b.bbox.y2 * sy];
-        if edges.iter().any(|v| !v.is_finite()) {
-            return;
+        let overlaps = |lo: f32, hi: f32, size: i32| lo < hi && hi > 0.0 && lo < size as f32;
+        if edges.iter().any(|v| !v.is_finite())
+            || !overlaps(edges[0], edges[2], canvas.x1)
+            || !overlaps(edges[1], edges[3], canvas.y1)
+        {
+            return None;
         }
         let [x0, y0, x1, y1] = [0, 1, 2, 3].map(|i| near(edges[i], [canvas.x1, canvas.y1][i % 2]));
         let r = Rect::new(x0, y0, x1, y1);
         if r.width() <= 0 || r.height() <= 0 {
-            return;
+            return None;
         }
         // A dark line around the coloured one keeps it visible on any image.
         self.canvas.stroke_rect(Rect::new(r.x0 - 1, r.y0 - 1, r.x1 + 1, r.y1 + 1), 1, CHIP_TEXT, 0.65);
         self.canvas.stroke_rect(r, 2, class_color(b.class), 1.0);
-        if r.width().max(r.height()) >= MIN_TAGGED {
-            self.tag(r.x0 - 1, r.y0, b.class, b.conf, names);
-        }
+        (r.width().max(r.height()) >= MIN_TAGGED).then_some((r.x0 - 1, r.y0))
     }
 
     /// Draws the class name and confidence of an object above `(x, top)`, moved inside where it would leave the image.
-    pub fn tag<S: AsRef<str>>(&mut self, x: i32, top: i32, class: u32, conf: Option<f32>, names: &[S]) {
+    pub fn tag<S: AsRef<str>>(&mut self, (x, top): (i32, i32), class: u32, conf: Option<f32>, names: &[S]) {
         let (font, canvas) = (Font::Small, self.canvas.bounds());
         let name = class_name(names, class);
         let text = match conf {

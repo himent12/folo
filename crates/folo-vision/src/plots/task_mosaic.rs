@@ -159,11 +159,14 @@ pub fn draw_pose_mosaic<S: AsRef<str> + Sync>(
 ) -> Image {
     sheet(images.len().min(max_tiles), TILE, 0, |i, side| {
         let (mut tile, objects) = (Tile::new(&images[i], side)?, entry(objects, i));
-        for o in objects.iter().rev() {
-            tile.draw_box(&o.object, class_names);
-        }
+        let outline = |o: &PoseOverlay| Some((o.object, tile.outline(&o.object)?));
+        let outlined: Vec<_> = objects.iter().rev().filter_map(outline).collect();
         for o in objects.iter().rev() {
             draw_skeleton(&mut tile, o, limbs);
+        }
+        // All class names last, so no limb covers one.
+        for (o, at) in outlined {
+            tile.tag(at, o.class, o.conf, class_names);
         }
         Some(tile.canvas.into_image())
     })
@@ -238,8 +241,8 @@ pub fn draw_obb_mosaic<S: AsRef<str> + Sync>(
         let outlined: Vec<_> =
             entry(objects, i).iter().rev().filter_map(|o| Some((o, draw_rotated(&mut tile, o)?))).collect();
         // All class names last, so no outline crosses one.
-        for (o, (x, y)) in outlined {
-            tile.tag(x, y, o.class, o.conf, class_names);
+        for (o, at) in outlined {
+            tile.tag(at, o.class, o.conf, class_names);
         }
         Some(tile.canvas.into_image())
     })
@@ -267,7 +270,7 @@ fn draw_rotated(tile: &mut Tile, o: &ObbOverlay) -> Option<(i32, i32)> {
 }
 
 /// The first `max_tiles` images in a grid as square as possible, each with its predicted class, whether that is right,
-/// and a bar for each of its `top_k` most likely classes, at most the five of a [`ClassificationResult`].
+/// and a bar for each of its `top_k` most likely classes, at most those in [`ClassificationResult::top5`].
 ///
 /// `results[i]` and the true class `truths[i]` belong to `images[i]`. With a true class, the frame of the image and the
 /// first bar are green for a right answer and red for a wrong one, and the bar of the true class is green. Without one,
@@ -382,6 +385,7 @@ mod tests {
         vec![
             Image { width: 0, height: 5, data: vec![] },
             Image { width: 8, height: 8, data: vec![0; 5] },
+            Image { width: u32::MAX, height: u32::MAX, data: vec![] },
             plain(),
         ]
     }
@@ -401,6 +405,12 @@ mod tests {
         assert_eq!((count(&img, inside), count(&img, color)), (98 * 38, 100 * 40 - 98 * 38));
         // The same block in a mask of a quarter of the resolution, and one that covers everything.
         assert_eq!(draw(&block(120, [25, 10, 50, 20])), img);
+        // At four times the resolution too, where a line of one pixel must not fall between those of the sheet.
+        assert_eq!(draw(&block(1920, [400, 160, 800, 320])), img);
+        for x in [1000, 1001, 1003] {
+            let line = draw(&block(1920, [x, 0, x + 1, 1920]));
+            assert_eq!((count(&line, color), line.pixel(AT + 250, AT + 7)), (480, color), "column {x}");
+        }
         assert_eq!(count(&draw(&block(7, [0, 0, 7, 7])), GRAY), 0);
         let untouched = draw_segment_mosaic(&[plain()], &[], &["a"], 1);
         for empty in [BitMask::new(480, 480), BitMask::new(0, 0), BitMask::new(0, usize::MAX)] {
@@ -447,6 +457,28 @@ mod tests {
         // A limb that leaves the image is cut at its side.
         let cut = draw(&[a, Some((3e38, 50.5, false))], &[[0, 1]]);
         assert_eq!([cut.pixel(AT + 479, AT + 50), cut.pixel(AT + 480, AT + 50)], [class_color(0), SURFACE]);
+    }
+
+    #[test]
+    fn no_limb_covers_a_class_name() {
+        // An arm of each person runs through both names.
+        let lefts = [50, 250];
+        let draw = |points: &[Option<(f32, f32, bool)>]| {
+            let person = |x: i32| PoseOverlay {
+                object: object(0, [x as f32, 100.0, x as f32 + 150.0, 400.0]),
+                ..pose(points)
+            };
+            draw_pose_mosaic(&[plain()], &[lefts.map(person).to_vec()], &[[0, 1]], &["person"], 1)
+        };
+        let (bare, arms) = (draw(&[]), draw(&[Some((10.5, 93.5, false)), Some((470.5, 93.5, false))]));
+        assert_eq!([220, 440].map(|x| arms.pixel(AT + x, AT + 93)), [class_color(0); 2], "beside the names");
+        let (w, h) = (Font::Small.width("person", false) + 6, Font::Small.line_height() + 4);
+        for (x, y) in
+            lefts.iter().flat_map(|x| (x - 1..x - 1 + w).flat_map(|x| (100 - h..100).map(move |y| (x, y))))
+        {
+            let at = |img: &Image| img.pixel(AT + x as u32, AT + y as u32);
+            assert_eq!(at(&arms), at(&bare), "({x}, {y})");
+        }
     }
 
     #[test]
@@ -601,6 +633,9 @@ mod tests {
         let broken =
             ClassificationResult { top1: 9, top5: vec![9, 0, 0], probs: vec![], class_names: Arc::from([]) };
         let results = [broken, result(&[f32::NAN, 7.0]), result(&[1.0])];
+        for (w, h) in [(0, 0), (0, 3), (3, 0), (1, 1)] {
+            Canvas::new(w, h, [0; 3]).tint(&mask, INK, 0.5);
+        }
         for images in [vec![], odd_images(), vec![plain(); 7]] {
             for max_tiles in [0, 1, usize::MAX] {
                 let sheets = [

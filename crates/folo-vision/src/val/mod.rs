@@ -71,8 +71,8 @@ pub struct ValConfig {
     /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).
     pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>>,
     /// Folder for the plots of the report: the precision-recall curve, the F1 curve and both confusion matrices
-    /// ([`crate::plots::write_eval_plots`]). It is created before the first image is read, and plots already there are
-    /// replaced. `None`, the default, draws nothing.
+    /// ([`crate::plots::write_eval_plots`]). It is created, and tried with an empty file, before the first image is
+    /// read. Plots already there are replaced. `None`, the default, draws nothing.
     pub plots_dir: Option<PathBuf>,
 }
 
@@ -411,7 +411,7 @@ fn validate_views(
     }
     if let Some(dir) = &cfg.plots_dir {
         // A folder that cannot be used fails here and not after the whole evaluation.
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        crate::plots::prepare_eval_dir(dir)?;
     }
     let hflip = cfg.tta_hflip;
     let final_nms = &cfg.nms;

@@ -165,6 +165,19 @@ fn eval_plots<'a, S: AsRef<str> + Sync>(report: &'a EvalReport, names: &'a [S]) 
     ]
 }
 
+/// Creates `dir` if it is missing and checks that [`write_eval_plots`] can write there: that a new file can be created
+/// and that no folder has the name of a plot.
+pub(crate) fn prepare_eval_dir(dir: &Path) -> Result<()> {
+    let created = std::fs::create_dir_all(dir).and_then(|()| folo_nn::io::temp_path(dir));
+    created.and_then(std::fs::remove_file).map_err(|e| Error::io(dir, e))?;
+    let files =
+        [PR_CURVE_FILE, F1_CURVE_FILE, CONFUSION_FILE, CONFUSION_NORMALIZED_FILE].map(|f| dir.join(f));
+    match files.into_iter().find(|f| f.is_dir()) {
+        Some(taken) => Err(Error::io(taken, std::io::ErrorKind::IsADirectory.into())),
+        None => Ok(()),
+    }
+}
+
 fn write_all(dir: &Path, plots: &[Named]) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     let write = |(name, draw): &Named| {

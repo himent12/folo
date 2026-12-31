@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use folo_api::{Epoch, Loss, ValMetrics};
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
-use folo_data::{Dataset, Image, Split};
+use folo_data::{BBox, Dataset, Image, Sample, Split};
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_vision::model::{Detector, FoloModel, ModelConfig};
@@ -117,6 +117,27 @@ fn shapes(images: usize) -> Arc<dyn Dataset> {
     Arc::new(SyntheticDataset::new(cfg, Split::Train).unwrap())
 }
 
+/// A dataset whose images must not be read.
+struct Unread(Arc<dyn Dataset>);
+
+impl Dataset for Unread {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn get(&self, index: usize) -> folo_data::Result<Sample> {
+        panic!("image {index} was read")
+    }
+    fn boxes(&self, index: usize) -> &[BBox] {
+        self.0.boxes(index)
+    }
+    fn class_names(&self) -> &[String] {
+        self.0.class_names()
+    }
+    fn split(&self) -> Split {
+        self.0.split()
+    }
+}
+
 #[test]
 fn validation_draws_its_report_on_request() {
     let model = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
@@ -159,9 +180,15 @@ fn validation_draws_its_report_on_request() {
     validate_rect_detector(&detector, shapes(0), &to(&empty), false).unwrap();
     assert_eq!([files(&rect).len(), files(&empty).len()], [4, 4]);
 
-    // A file in the place of the folder.
-    let taken = out.join(plots::PR_CURVE_FILE);
-    let refused = validate_rect_detector(&detector, ds, &to(&taken), false).unwrap_err();
-    assert_eq!(refused.code(), "io_error");
+    // A file in the place of the folder, a folder in the place of a plot, and a folder that nobody can write to.
+    let (taken, blocked) = (out.join(plots::PR_CURVE_FILE), dir.path().join("blocked"));
+    std::fs::create_dir_all(blocked.join(plots::F1_CURVE_FILE)).unwrap();
+    let locked = cfg!(target_os = "linux").then_some(std::path::Path::new("/proc"));
+    let unread: Arc<dyn Dataset> = Arc::new(Unread(ds));
+    for dir in [Some(taken.as_path()), Some(blocked.as_path()), locked].into_iter().flatten() {
+        let refused = validate_rect_detector(&detector, unread.clone(), &to(dir), false).unwrap_err();
+        assert_eq!(refused.code(), "io_error", "{}", dir.display());
+    }
     assert_eq!(files(&out), expected, "the files in the way are left alone");
+    assert_eq!(files(&blocked).len(), 1, "nothing is left behind");
 }

@@ -330,9 +330,10 @@ function returns a `folo_data::Image`.
 from `EpochRecord`s, which convert from the run's `epoch` events. `write_plot` saves any image as PNG or JPEG. Each file
 is written beside its destination and renamed over it, so a viewer never opens half an image.
 
-Validation writes the plots of its report when `ValConfig::plots_dir` names a folder. It creates the folder before it
-reads the first image, so a path that cannot be used fails at once. By default nothing is drawn, and the plots change
-neither the report nor `ValResult::seconds`. The trainer and the CLI do not set it yet, nor call the functions above.
+Validation writes the plots of its report when `ValConfig::plots_dir` names a folder. Before it reads the
+first image, it creates the folder and tries to write to it, so a folder that cannot be used fails at once. By default
+nothing is drawn, and the plots change neither the report nor `ValResult::seconds`. The trainer and the CLI do not set
+it yet, nor call the functions above.
 
 ```rust
 let cfg = ValConfig::new(640, 16).with_plots_dir("runs/val".into());
