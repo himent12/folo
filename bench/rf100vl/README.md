@@ -80,7 +80,7 @@ The scorer gave the same AP, AP50, AP75 and recall as a separately written one o
 | `n`, `s`, `l` | model size | `folo2-l.folo` for `l` |
 | `n-transfer`, `s-transfer` | default recipe with a slower backbone and an optimizer step after every batch | |
 | `s-multiscale` | fixed with varying training size | |
-| `s-lora16` | full fine-tuning with LoRA | a build with `folo train --lora-rank` |
+| `s-lora16` | full fine-tuning with LoRA | a build with [LoRA](../../docs/MODEL.md#810-low-rank-fine-tuning-lora-opt-in) |
 | `s-scratch` | what pretrained weights add | |
 | `s-frontier`, `s-vit`, `s-convnext` | backbones, each with its own recipe | their weights; for `s-vit` and `s-convnext` also a build with `folo train --recipe convnext` |
 | `s-vit-rich` | with `s-vit`: what Rich-STA adds ([MODEL.md](../../docs/MODEL.md) §11.7) | the weights of `s-vit`, and the same build |
@@ -88,8 +88,9 @@ The scorer gave the same AP, AP50, AP75 and recall as a separately written one o
 
 Weights that are not [published](../../docs/CLI.md#weights) go into one folder, passed as `--weights-dir`. Before any
 training starts, the runner asks `folo describe` whether the build knows every option and its value. `describe` does not
-list the keys of `--set`. The runner knows which builds have `v2_sta_rich`. Any other wrong key stops only the training
-that uses it. To add a variant, add a line to `variants.json` or pass your own file with `--variants-file`.
+list the keys of `--set`. The runner knows which builds have `lora_rank` and `v2_sta_rich`. Any other wrong key stops
+only the training that uses it. To add a variant, add a line to `variants.json` or pass your own file with
+`--variants-file`.
 
 For `s-vit`, `s-vit-rich` and `s-convnext`, [`convert_backbone.py`](../../scripts/README.md#convert_backbonepy) makes
 files from pretrained backbones:

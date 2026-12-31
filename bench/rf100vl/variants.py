@@ -21,8 +21,8 @@ _RESERVED = {
     "val": {"--data", "--model", "--split", "--conf", "--max-det", "--imgsz", "--batch", "--device", "--workers", "--coco", "--save-json", "--diagnostics", "--worst", "--diag-conf", "--diag-tp-iou", "--diag-bg-iou", "--json"},
 }
 
-# `folo describe` does not list the keys of --set. These came in the same version as another option, which it does list.
-_CAME_WITH = {"v2_sta_rich": ("--recipe", "convnext")}
+# `folo describe` does not list the keys of --set. A build with this other option, which it does list, has the key too.
+_KEY_NEEDS = {"lora_rank": ("--recipe", "convnext"), "v2_sta_rich": ("--recipe", "convnext")}
 
 
 @dataclass(frozen=True)
@@ -145,8 +145,8 @@ class Folo:
                 if allowed and value not in allowed:
                     out.append(f"`folo {command} {flag}` takes {', '.join(allowed)}, not {value}")
                 key = value.partition("=")[0].strip()
-                if flag == "--set" and key in _CAME_WITH:
-                    other, choice = _CAME_WITH[key]
+                if flag == "--set" and key in _KEY_NEEDS:
+                    other, choice = _KEY_NEEDS[key]
                     if choice not in _choices(known.get(other, {})):
                         out.append(f"`folo {command} --set {key}` needs a newer build, one with {other} {choice}")
         return out
