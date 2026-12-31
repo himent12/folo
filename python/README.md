@@ -107,8 +107,10 @@ Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug
   tracker arguments of `Folo.train` as `--set` keys, and which settings a logger may send.
 - `folo/solutions/`: counting, zones, queues, speed, distances, repetitions, heat maps and anonymization. `_common.py` has what
   they share.
-- `folo/detector.py`, `folo/tasks.py` (segmentation and pose), `folo/tracker.py`: the public handles. `folo/_ffi.py`: the
-  C ABI over `ctypes`.
+- `folo/detector.py` and `folo/tracker.py` expose detection and tracking. `folo/tasks.py` handles instance segmentation,
+  pose, classification, oriented boxes, semantic segmentation and depth. `folo/_ffi.py` calls the C ABI through `ctypes`.
+- `folo/maps.py` defines `ClassMap` and `DepthMap` for per-pixel labels and distances, with NumPy views and PNG export.
+  `tests/test_semseg_depth.py` covers both tasks, including drawing and PNG output.
 - `folo/_images.py`, `folo/_pillow.py`: image sources to borrowed or packed pixels.
 - `folo/_decode.py`: native results to the dataclasses of `folo/types.py`, reading JSON only where a field needs it.
 - `benchmarks/bench_sdk.py`: the SDK's own time per frame, taking turns with another checkout (`--baseline`). Start here
