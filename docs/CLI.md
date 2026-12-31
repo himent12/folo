@@ -214,6 +214,12 @@ See [Augmentation](DATA.md#augmentation) for the defaults and box filters.
 If the long side of your images is already exactly `--imgsz`, see
 [how to finish on unresampled images](DATA.md#images-that-already-have-the-training-size).
 
+### Updating the weights after every batch
+
+`--set nbs=16` updates the weights after every batch of 16 instead of after every fourth one. It can help when you
+fine-tune on a small dataset with many boxes per image, and it can lower AP on others. See
+[when to use it](DATA.md#small-datasets-with-many-boxes-per-image).
+
 ### Scaling background classification distillation
 
 With `--teacher`, use `--set distill.background_cls_scale=0.25` to retain a quarter of the classification
