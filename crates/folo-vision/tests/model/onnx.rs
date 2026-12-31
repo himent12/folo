@@ -697,7 +697,9 @@ fn convnext_classifier_trains_and_matches_folo_in_onnxruntime() {
         classification_loss(&m.forward(&rand_img_tensor(2, 64, 64, 94)).unwrap(), &[2, 0], 0.1).unwrap();
     let grads = loss.backward().unwrap();
     for (name, p) in m.named_parameters() {
-        let peak = grads.get(&p).map_or(0.0, |g| f32s(g).iter().fold(0f32, |a, v| a.max(v.abs())));
+        let grad = grads.get(&p).map(f32s).unwrap_or_default();
+        assert!(grad.iter().all(|v| v.is_finite()), "{name}: the gradient is not finite");
+        let peak = grad.iter().fold(0f32, |a, v| a.max(v.abs()));
         let unused = ["cnx_p2.", "cnx_p3.", "cnx_p4."].iter().any(|n| name.contains(n));
         assert_eq!(peak > 0.0, !unused, "{name}: peak gradient {peak}");
     }
