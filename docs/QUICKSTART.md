@@ -86,8 +86,8 @@ full COCOeval table (AP small / medium / large, AR); a YOLO dataset converts wit
 runs `val` and `predict` in f16 on the GPU (`--tensor-cores` puts it on the tensor cores), within 0.002 mAP of f32. On the CPU, `folo quantize` writes fused f32 weights with int8 calibration metadata (`<name>-int8.folo`) that `val`
 and `predict` run with `--precision int8` ([MODEL.md](MODEL.md) §9.6).
 
-`folo val` does not draw plots yet. From Rust, `ValConfig::plots_dir` saves the precision–recall and F1 curves and the
-confusion matrices as images ([VISION.md](VISION.md#diagnostic-plots-plots)).
+`folo val` does not draw plots yet. From Rust, `ValConfig::plots_dir` saves a detector's precision–recall and F1 curves
+and confusion matrices as images ([VISION.md](VISION.md#diagnostic-plots-plots)).
 
 ## 4. Train on your own data
 

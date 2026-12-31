@@ -1136,12 +1136,13 @@ checkpoint-aware resolver (`resolve_inference`):
 
 ## Vision tasks
 
-A `.folo` file names its task in `folo.task`. Every task has a Rust API that trains, validates, predicts and exports to
-ONNX. The other ways to run a model do not cover all tasks yet:
+A `.folo` file names its task in `folo.task`. Files of detectors normally leave the key out; readers also accept
+`detect`. Every task has a Rust API that trains, validates, predicts and exports to ONNX. The other ways to run a model
+do not cover all tasks yet:
 
 | Task | `folo.task` | `folo` commands | [Python](PYTHON.md) | [C and C++](FFI.md) | [Browser](WASM.md) | Contact sheet |
 |---|---|---|---|---|---|---|
-| Detection | `detect` | yes | yes | yes | yes | `plot_batch_mosaic` |
+| Detection | none, or `detect` | yes | yes | yes | yes | `plot_batch_mosaic` |
 | [Instance segmentation](#instance-segmentation-and-pose) | `segment` | yes | yes | yes | yes | `draw_segment_mosaic` |
 | [Pose](#instance-segmentation-and-pose) | `pose` | yes | yes | yes | yes | `draw_pose_mosaic` |
 | [Image classification](#image-classification-classify) | `classify` | no | no | yes | yes | `draw_classify_grid` |
@@ -1152,8 +1153,9 @@ ONNX. The other ways to run a model do not cover all tasks yet:
 - **`folo` commands and Python** also train, validate and export the tasks they run. C and the browser only run models,
   except that C also exports detectors.
 - **Server, Studio and Desktop** list the files of every task and run only detectors ([API.md](API.md)).
-- **Contact sheets** are Rust functions that draw a batch with its labels or predictions
-  ([Diagnostic plots](#diagnostic-plots-plots)). `depth::colorize` paints a depth map.
+- **Contact sheets** are Rust functions that draw a batch with its labels or predictions. `draw_classify_grid` needs
+  predictions and marks them right or wrong if it also gets the true classes ([Diagnostic plots](#diagnostic-plots-plots)).
+  `depth::colorize` paints a depth map.
 
 ## Instance segmentation and pose
 
