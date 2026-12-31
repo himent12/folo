@@ -827,6 +827,7 @@ score within 0.01), or does not reject bad inputs (detached buffers, wrong or ov
   desktop GPUs; WebGPU on D3D12 through Dawn may not). It is not benchmarked in the browser yet; natively it is a
   modest gain at large batches (docs/BENCHMARKS.md) and none at batch 1, which is what the page runs.
 - No video / webcam streaming helper yet (call `detect` per frame); no batching (`predictBatch`) in the JS API.
-- Segmentation, pose and oriented boxes have no presets, tiling, test-time augmentation, candidate-first decode or int8.
-  On WebGPU they read back every output of the network.
+- Segmentation, pose, oriented boxes and classification have no presets, tiling, test-time augmentation or
+  candidate-first decode, and load as f32 when asked for int8. On WebGPU they read back every output of the network,
+  which for `FoloClassifier` is one row of logits; its `predict` has no option but `topK`.
 - Training is not exposed (folo-vision's trainer compiles for wasm but needs threads and files).
