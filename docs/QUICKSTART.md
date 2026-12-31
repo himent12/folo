@@ -86,6 +86,9 @@ full COCOeval table (AP small / medium / large, AR); a YOLO dataset converts wit
 runs `val` and `predict` in f16 on the GPU (`--tensor-cores` puts it on the tensor cores), within 0.002 mAP of f32. On the CPU, `folo quantize` writes fused f32 weights with int8 calibration metadata (`<name>-int8.folo`) that `val`
 and `predict` run with `--precision int8` ([MODEL.md](MODEL.md) §9.6).
 
+`folo val` does not draw plots yet. From Rust, `ValConfig::plots_dir` saves a detector's precision–recall and F1 curves
+and confusion matrices as images ([VISION.md](VISION.md#diagnostic-plots-plots)).
+
 ## 4. Train on your own data
 
 FOLO reads YOLO, COCO, and Pascal VOC datasets as they are, including Roboflow exports. You can pass a folder, a
@@ -147,6 +150,10 @@ Things to know:
   machine without tensor cores it fails with `not_supported` (exit 4) before anything is written.
 - **NMS-free head**: `--head o2o` also trains a one-to-one head, so the model predicts end to end without NMS
   ([MODEL.md](MODEL.md) §6.6); `val`, `predict` and `export` use it automatically.
+- **Masks and keypoints**: `--task segment` trains a model that also outlines each object, and `--task pose` one that
+  also finds keypoints. Both read YOLO datasets with [labels of their own](DATA.md#segmentation-and-pose-labels).
+  `val`, `predict` and `export` find the task in the file ([CLI.md](CLI.md#segmentation-and-pose)).
+  [Four more tasks](VISION.md#vision-tasks), such as image classification, train through the Rust API.
 - **Watching a run**: add `--json` and read stdout line by line (`--json-events epoch` omits per-batch `step`
   records). Each `epoch` record carries the validation metrics, and the run ends with a `done` record that names the
   weights.
@@ -345,6 +352,8 @@ folo serve                      # http://127.0.0.1:7878
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
+  Segmentation, pose and [other vision models](VISION.md#vision-tasks) are listed with their task, but the
+  server, Studio and Desktop cannot run them yet. Use `folo predict` for masks and keypoints.
   On the Desktop model page, press **Tab** to focus the precision–recall chart. Use **←** and **→**
   to inspect precision at a recall value, hold **Shift** for larger steps and press **Esc** to clear the reading.
   If you replace a checkpoint in place and the model list reports changed metadata, Desktop reloads
@@ -395,6 +404,9 @@ or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WA
   const res = await det.detect(imageData, undefined, undefined, { conf: 0.25 });          // /api/predict's shape
   ```
 
+- **Other tasks**: `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier` and `FoloSemSeg` load the
+  models of [their tasks](VISION.md#vision-tasks). `inspectModelTask(bytes)` tells which class a file needs.
+
 - **Check it against the native predictor.** The page should find the same boxes as `folo predict`:
 
   ```sh
@@ -420,6 +432,10 @@ with folo.Detector("runs/shapes-n/weights/best.folo", device="auto") as det:
         print(box.class_name, f"{box.conf:.3f}", box.xyxy)
     print(det.profile(budget_ms=15.0).recommended)
 ```
+
+`folo.Segmenter` and `folo.PoseEstimator` find [masks and keypoints](PYTHON.md#segmentation-and-pose-directly).
+The C ABI runs those models too, and adds [image classification](FFI.md#image-classification) and
+[oriented boxes](FFI.md#oriented-boxes).
 
 ## 10. From an agent
 
@@ -460,6 +476,7 @@ out server addresses, paths, device names, credentials and raw error messages.
 | goal | where to read |
 |---|---|
 | Tune architecture, loss, optimizer, EMA, or AMP | [MODEL.md](MODEL.md) |
+| Find masks, keypoints, rotated boxes, classes or depth | [VISION.md](VISION.md#vision-tasks) |
 | Train and roll out flow-matching world models | [WORLD.md](WORLD.md) |
 | Unified Vision + World models, temporal detection, MPC, and RL | [OMNI.md](OMNI.md) |
 | Dataset formats, checks, and augmentation knobs | [DATA.md](DATA.md) |

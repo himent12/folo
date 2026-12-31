@@ -9,6 +9,7 @@ offline from the recording. Compare the recorded frames in the top row with the 
 ![The top row shows recorded dashcam frames every half second. Below, FOLO-Omni predicts the red car and motorcycle from the same starting scene.](img/omni-dashcam/rollout-strip.webp)
 
 - **Detect objects.** Train on YOLO, COCO or VOC data, track objects across frames with ByteTrack and export to ONNX.
+  Other models find masks, keypoints and [more](VISION.md#vision-tasks).
 - **Simulate actions.** Branch a [world model](#world-models) at any step to compare turning left with going straight.
 - **Learn a policy.** [FOLO-Omni](OMNI.md) predicts future boxes and frames together. Fit a controller from recorded actions and rewards.
 - **Run locally.** One binary includes the CPU and GPU engines, CLI and server. Run models in the [browser](WASM.md) with WebGPU or Wasm.
@@ -295,11 +296,16 @@ agy mcp add folo -- folo mcp      # Antigravity
 
 ## Project status
 
-FOLO is at **v0.1**. You can train detectors and world models locally, run pixel or latent simulations,
-and [fit a controller directly from detector outputs](OMNI.md#control-directly-from-a-folo-detector).
+FOLO is at **v0.1**. You can train detectors, instance segmentation, pose and world models locally, run pixel or latent
+simulations, and [fit a controller directly from detector outputs](OMNI.md#control-directly-from-a-folo-detector).
 The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both replay fitting and policy training.
 
 - Local training supports both detector generations (`folo-*` and `folo2-*`). `folo train --cloud` currently supports v1 detectors (`folo-n..folo-x`); `folo-server` cloud workers gate `folo2-*` runs via `FEATURE_FOLO2_ARCH` ([docs/CLOUD.md](CLOUD.md)).
+- Image classification, oriented boxes, semantic segmentation and depth train through the Rust API only.
+  [One table](VISION.md#vision-tasks) shows which tasks run from the CLI, Python, C and the browser.
+- Validating a detector from Rust can save precision–recall and F1 curves and confusion matrices as images. Contact
+  sheets show masks, poses, rotated boxes and classes ([plots](VISION.md#diagnostic-plots-plots)). `folo val` does not
+  draw them yet.
 - The [COCO comparison](#accuracy) uses different training budgets. An equal-budget full-COCO comparison remains open.
 - [Export a leaderboard chart](BENCH.md#export-a-leaderboard-chart) for your own images in Studio or from
   `folo bench show --json`.
@@ -327,19 +333,19 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [BENCHMARKS](BENCHMARKS.md) | FOLO and YOLO26 on COCO, matched prediction times, model sizes and training results |
 | [ARCHITECTURE](ARCHITECTURE.md) | Repository map: crates, execution flows, where to change what |
 | [MODEL](MODEL.md) | Detector architecture, losses, and training recipe (normative spec) |
-| [VISION](VISION.md) | Tour of `folo-vision`: models, loss, assigner, trainer, predictor |
+| [VISION](VISION.md) | Tour of `folo-vision`: the vision tasks and where they run, loss, assigner, trainer, predictor, plots |
 | [WORLD](WORLD.md) | Flow-matching world models (`folo-world`), ODE rollout engine, trainer, benchmarks |
 | [OMNI](OMNI.md) | Unified Vision + World models (`folo-omni`), bidirectional bridges, Object-Aware MPC, benchmarks |
 | [DATA](DATA.md) | Dataset formats, augmentation, curation, and the data loader |
-| [WASM](WASM.md) | FOLO in the browser: build, JS API, WebGPU & SIMD128 performance |
+| [WASM](WASM.md) | FOLO in the browser: detection, segmentation, pose, oriented boxes, classification, JS API, WebGPU & SIMD128 performance |
 | [FFI](FFI.md) | Native C99/C++ ABI shared library (`folo-ffi`): detection, segmentation, pose, classification, oriented boxes, profiling, tracking, export |
-| [PYTHON](PYTHON.md) | Native Python SDK (`python/folo`): zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
+| [PYTHON](PYTHON.md) | Native Python SDK (`python/folo`) for detection, segmentation, pose and tracking: zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
 | [DOCKER](DOCKER.md) | The container image: Studio and the API, training, NVIDIA, AMD and Intel GPUs |
 | [CORE](CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |
 | [GPU](GPU.md) | The `wgpu` backend, buffer pool, and WGSL kernels |
 | [NN](NN.md) | Layers, optimizers, LR schedules, EMA, and `.folo` IO |
 | [FORMAT](FORMAT.md) | The `.folo` weights and checkpoint format |
-| [METRICS](METRICS.md) | How mAP, precision, recall, and COCOeval are computed |
+| [METRICS](METRICS.md) | How mAP, precision, recall, COCOeval, and the mask, keypoint and depth scores are computed |
 | [ROADMAP](ROADMAP.md) | What is done, in progress, and next |
 | [RELEASE](RELEASE.md) | How releases are cut, install scripts, and embedded Studio |
 | [CI](CI.md) | What each CI workflow runs and checks |

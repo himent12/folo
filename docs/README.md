@@ -52,8 +52,8 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [CORE](CORE.md) | How do folo-core's tensors, CPU kernels and autograd work? |
 | [GPU](GPU.md) | How does the wgpu backend work: the buffer pool, the WGSL kernels, adapter selection, testing? |
 | [NN](NN.md) | What do folo-nn's layers, init, optimizers, LR schedules, EMA and `.folo` IO do? |
-| [DATA](DATA.md) | How are YOLO, COCO and Pascal VOC datasets read, checked, converted, augmented and loaded? |
-| [VISION](VISION.md) | Where in folo-vision do the model, loss, assigner, trainer and predictor live, and how do they fit? |
+| [DATA](DATA.md) | How are YOLO, COCO and Pascal VOC datasets read, checked, converted, augmented and loaded, and what labels do the other vision tasks take? |
+| [VISION](VISION.md) | Where in folo-vision do the model, loss, assigner, trainer, predictor and plots live, and [which vision tasks](VISION.md#vision-tasks) run from the CLI, Python, C and the browser? |
 | [Single-pass box edges](notes/box-edges.md) | Can local RGB contrast improve box coordinates after one pass? |
 | [Single-pass sizing](notes/auto-size.md) | Can I spend more input pixels on images that benefit from them? |
 | [Four image views](notes/pyramid-views.md) | How much accuracy and speed do I trade by matching the same objects across four resolutions? |
@@ -62,11 +62,11 @@ Read [ARCHITECTURE](ARCHITECTURE.md) first: it is the map the others hang from.
 | [WORLD](WORLD.md) | How do FOLO's flow-matching world models (`folo-world`), ODE rollout engine, trainer and evaluator work? |
 | [OMNI](OMNI.md) | How does FOLO-Omni (`folo-omni`) unify object detection, Rectified Flow world modeling, temporal occlusion recovery, and Object-Aware GPU MPC? |
 | [MODEL](MODEL.md) | What exactly is the detector: blocks, head, loss, assigner, training recipe, inference path (the normative spec)? |
-| [METRICS](METRICS.md) | How are mAP, precision, recall and the confusion matrix computed, and how do they match pycocotools? |
+| [METRICS](METRICS.md) | How are mAP, precision, recall and the confusion matrix computed, how do they match pycocotools, and how are masks, keypoints and depth scored? |
 | [FORMAT](FORMAT.md) | What is in a `.folo` weights or checkpoint file? |
 | [SERVER](SERVER.md) | How is folo-server built: the router, the Store and the services behind the API? |
-| [WASM](WASM.md) | How does folo-wasm run the detector in the browser: the build, the JS API, performance? |
-| [FFI](FFI.md) | How do I call FOLO from C, C++, or foreign language bindings over the native `folo-ffi` shared library? |
+| [WASM](WASM.md) | How does folo-wasm run detection, segmentation, pose, oriented boxes and classification in the browser: the build, the JS API, performance? |
+| [FFI](FFI.md) | How do I detect, segment, find poses and oriented boxes, and classify from C, C++, or foreign language bindings over the native `folo-ffi` shared library? |
 
 ## Measure and compare
 
