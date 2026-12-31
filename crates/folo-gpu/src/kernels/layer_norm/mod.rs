@@ -67,8 +67,8 @@ pub(crate) const WARP_MAX_COLS: usize = 8;
 /// The same for F32 rows of RMSNorm and of the fused residual norm. A wider row keeps most of a 256-thread workgroup
 /// busy, and these have too few barriers to save (one reduction) or too much memory traffic for the change to pay.
 pub(crate) const WARP_MAX_COLS_SHORT: usize = 6;
-/// Fewest rows for which more than [`NORM_WARP_CACHE_MAX`] units go to one subgroup. Below it that was slower on every
-/// width measured: the 256-thread workgroups probably all fit on the GPU at once, so their idle threads cost nothing.
+/// Fewest rows for which more than [`NORM_WARP_CACHE_MAX`] units go to one subgroup. Below it that was slower in nearly
+/// every case measured: the 256-thread workgroups probably all fit on the GPU at once, so idle threads cost nothing.
 const WARP_WIDE_MIN_ROWS: usize = 512;
 /// Minimum `outer` rows before splitting `dweight` / `dbias` / AdaLN column reduction.
 pub(crate) const DWB_SPLIT_MIN_OUTER: usize = 256;
