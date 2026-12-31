@@ -156,15 +156,17 @@ impl TaskLabel for PoseLabel {
         layout.flip_idx.is_some()
     }
     fn flip_horizontal(&mut self, layout: &KeypointLayout) -> Result<()> {
-        let mirrored = |&from: &usize| {
-            self.keypoints.get(from).map(|k| KeypointLabel::new(1.0 - k.x, k.y, k.visibility))
-        };
-        let flip = layout.flip_idx.as_ref().filter(|f| f.len() == self.keypoints.len());
-        let Some(keypoints) = flip.and_then(|f| f.iter().map(mirrored).collect()) else {
+        // The fields are public, so a layout may not have been checked yet.
+        layout.check()?;
+        let Some(flip) = layout.flip_idx.as_ref().filter(|f| f.len() == self.keypoints.len()) else {
             bail_cfg!("cannot mirror {} keypoints without a flip_idx for them", self.keypoints.len());
         };
+        let mirrored = |&from: &usize| {
+            let k = &self.keypoints[from];
+            KeypointLabel::new(1.0 - k.x, k.y, k.visibility)
+        };
+        self.keypoints = flip.iter().map(mirrored).collect();
         self.bbox.cx = 1.0 - self.bbox.cx;
-        self.keypoints = keypoints;
         Ok(())
     }
     fn letterbox(&mut self, lb: &Letterbox) {
@@ -381,14 +383,19 @@ mod tests {
         let mut sample = PoseSample { image: Image::new(4, 2, [7; 3]), labels: vec![label.clone()] };
         assert!(sample.flip_horizontal(&no_flip).is_err() && sample.labels[0] == label);
         assert!(flipped.flip_horizontal(&no_flip).is_err());
-        // A layout for other keypoints, and one whose fields were set without a check.
-        let broken = KeypointLayout { kpt_shape: [3, 3], flip_idx: Some(vec![0, 2, 3]) };
+        // A layout for other keypoints, and ones whose fields were set without a check: an index out of range, one
+        // keypoint used twice, and too few entries.
+        let unchecked =
+            |k: usize, flip: &[usize]| KeypointLayout { kpt_shape: [k, 3], flip_idx: Some(flip.to_vec()) };
+        let broken = [unchecked(3, &[0, 2, 3]), unchecked(3, &[0, 1, 1]), unchecked(4, &[0, 2, 1])];
         let mut image = Image::new(4, 2, [7; 3]);
         image.data[0] = 200;
-        for layout in [KeypointLayout::coco(), broken] {
+        for layout in broken.into_iter().chain([KeypointLayout::coco()]) {
             let mut sample = PoseSample { image: image.clone(), labels: vec![label.clone()] };
-            assert!(sample.flip_horizontal(&layout).is_err());
+            assert!(sample.flip_horizontal(&layout).is_err(), "{layout:?}");
             assert!(sample.image.data == image.data && sample.labels[0] == label);
+            let mut alone = label.clone();
+            assert!(alone.flip_horizontal(&layout).is_err() && alone == label);
         }
     }
 
