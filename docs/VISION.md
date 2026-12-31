@@ -351,10 +351,12 @@ Training draws the plots of its run with `--set plots=true` (`TrainConfig::plots
 | `results.png` | After every epoch |
 | `PR_curve.png`, `F1_curve.png`, `confusion_matrix.png`, `confusion_matrix_normalized.png` | After every epoch that is the best so far, so they belong to `weights/best.folo` |
 
-A thread draws the plots of an epoch while the next one trains. If it is still busy when an epoch ends, the next epoch or
-the end of the run catches up. A plot that cannot be written, for example because another program has the file open, is a
-warning in the log and is tried again after the next epoch. It never stops the run. A resumed run keeps the first two
-files and takes the earlier epochs of `results.png` from `metrics.jsonl`. In a swarm, only the first worker draws.
+A thread draws the plots of an epoch while the next one trains. If it is still busy when an epoch ends, the next epoch
+or the end of the run catches up. A plot that cannot be written, for example because another program has the file open,
+is a warning in the log and is tried again after the next epoch. It never stops the run and does not cost the other
+plots. On Windows, each plot that is locked when a run ends can delay the end by about 20 seconds. A resumed run keeps
+the first two files and takes the earlier epochs of `results.png` from `metrics.jsonl`. In a swarm, only the first
+worker draws.
 
 ```rust
 let cfg = ValConfig::new(640, 16).with_plots_dir("runs/val".into());
