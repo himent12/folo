@@ -203,7 +203,7 @@ pub(crate) fn devices_report() -> DevicesReport {
 }
 
 /// Ensures GPU ordinal `index` is registered in `folo-core`'s backend registry using [`canonical_gpus`].
-fn ensure_gpu_registered(index: usize, tensor_cores: bool) -> FfiResult<Device> {
+fn ensure_gpu_registered(index: usize, tensor_cores: Option<bool>) -> FfiResult<Device> {
     let dev = Device::Gpu(index);
     if folo_core::backend::backend(dev).is_ok() {
         return Ok(dev);
@@ -226,8 +226,8 @@ fn ensure_gpu_registered(index: usize, tensor_cores: bool) -> FfiResult<Device> 
     };
 
     if index == 0 {
-        if tensor_cores {
-            folo_gpu::context::request_tensor_cores();
+        if let Some(on) = tensor_cores {
+            folo_gpu::context::choose_tensor_cores(on);
         }
         folo_gpu::init().map_err(|e| {
             FfiError::device_not_found(format!("device gpu:0 is not available: {e}; use `cpu` or `auto`"))
@@ -238,9 +238,7 @@ fn ensure_gpu_registered(index: usize, tensor_cores: bool) -> FfiResult<Device> 
     // For index >= 1, keep tensor_cores local to this adapter's GpuOptions without mutating global state.
     let mut opts = GpuOptions::from_env();
     opts.adapter = Some(summary.index.to_string());
-    if tensor_cores {
-        opts.tensor_cores = Some(true);
-    }
+    opts.tensor_cores = tensor_cores.or(opts.tensor_cores);
     let ctx = GpuContext::with_options(&opts).map_err(|e| {
         FfiError::device_not_found(format!("cannot initialize gpu:{index} ({}): {e}", summary.name))
     })?;
@@ -261,7 +259,7 @@ pub(crate) struct ResolvedTarget {
 pub(crate) fn resolve_target(
     device_spec: &str,
     precision: RequestedPrecision,
-    tensor_cores: bool,
+    tensor_cores: Option<bool>,
 ) -> FfiResult<ResolvedTarget> {
     let norm = device_spec.trim().to_ascii_lowercase();
     if precision == RequestedPrecision::Int8 {
@@ -370,24 +368,24 @@ mod tests {
 
     #[test]
     fn resolves_cpu_and_rejects_bad_device_and_precision_combos() {
-        let t = resolve_target("cpu", RequestedPrecision::F32, false).unwrap();
+        let t = resolve_target("cpu", RequestedPrecision::F32, None).unwrap();
         assert_eq!(
             (t.device, t.precision, t.int8, t.precision_fallback.is_none()),
             (Device::Cpu, Precision::F32, false, true)
         );
-        let f16 = resolve_target("cpu", RequestedPrecision::F16, false).unwrap();
+        let f16 = resolve_target("cpu", RequestedPrecision::F16, None).unwrap();
         assert_eq!(
             (f16.device, f16.precision, f16.precision_fallback.is_some()),
             (Device::Cpu, Precision::F32, true)
         );
-        let i8 = resolve_target("auto", RequestedPrecision::Int8, false).unwrap();
+        let i8 = resolve_target("auto", RequestedPrecision::Int8, None).unwrap();
         assert_eq!((i8.device, i8.int8), (Device::Cpu, true));
         for (spec, prec, status) in [
             ("gpu:0", RequestedPrecision::Int8, FoloStatus::InvalidConfig),
             ("tpu:0", RequestedPrecision::F32, FoloStatus::InvalidConfig),
             ("gpu:9999", RequestedPrecision::F32, FoloStatus::DeviceNotFound),
         ] {
-            assert_eq!(resolve_target(spec, prec, false).err().unwrap().status, status, "{spec}");
+            assert_eq!(resolve_target(spec, prec, None).err().unwrap().status, status, "{spec}");
         }
         assert_eq!(RequestedPrecision::parse("bf16").unwrap_err().status, FoloStatus::InvalidConfig);
     }

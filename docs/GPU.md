@@ -1850,12 +1850,14 @@ regular kernels' fused epilogue (`alpha`, row or column bias, any activation).
 
 - **On where they were tested.** The adapter must report a 16×16×16 f16 × f16 → f32 configuration
   (`adapter.cooperative_matrix_properties()`), `shader-f16`, subgroups and 32-wide subgroups. The RTX 4080 SUPER on
-  Vulkan does (driver 621.01); DX12, Metal and the browser do not in wgpu 30. With NVIDIA's own Vulkan driver from
-  version 580 on, that is enough (`coop::tested_on`). On other drivers, such as Mesa's NVK, a context uses them only when
-  asked: `FOLO_GPU_TENSOR_CORES=1`, `GpuOptions::tensor_cores = Some(true)`, `folo_gpu::request_tensor_cores()` before
-  the shared context exists, `--tensor-cores` on `folo predict` / `val` / `serve`, or `folo train --amp`. A wrong result
-  would only fail the self-test, but a driver bug in an experimental feature can end the process.
-  `FOLO_GPU_TENSOR_CORES=0` or `Some(false)` keeps them off; `request_tensor_cores()` and the flags win over the variable.
+  Vulkan does; DX12, Metal and the browser do not in wgpu 30. With NVIDIA's own Vulkan driver from version 580 on,
+  that is enough (`coop::tested_on`): FOLO ran on tensor cores with 580.82.07 (Tesla T4), 595.112.07 (RTX 4090) and
+  621.01 (RTX 4080 SUPER), not with every version in between. On other drivers, such as Mesa's NVK, a context uses
+  them only when asked: `FOLO_GPU_TENSOR_CORES=1`, `GpuOptions::tensor_cores = Some(true)`,
+  `folo_gpu::request_tensor_cores()` before the shared context exists, `--tensor-cores` on `folo predict` / `val` /
+  `serve`, or `folo train --amp`. A wrong result would only fail the self-test, but a driver bug in an experimental
+  feature can end the process. `FOLO_GPU_TENSOR_CORES=0`, `Some(false)` or `context::choose_tensor_cores(false)` keeps
+  them off; the functions and the flags win over the variable.
 - **What the default changes.** Only f16 work: `--half` inference and mixed-precision training. The fused folo-s forward
   in f16 takes 0.97 ms instead of 2.11 ms at batch 1 and 6.8 ms instead of 18.7 ms at batch 16 (640 px, RTX 4080 SUPER).
   f32 is the default precision, and its kernels run at the same speed on such a device. Creating a context takes about 30 ms longer (the

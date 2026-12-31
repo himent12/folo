@@ -58,7 +58,8 @@ pub const ENV_TENSOR_CORES: &str = "FOLO_GPU_TENSOR_CORES";
 /// [`GpuContext::tensor_cores_status`] when the GPU has tensor cores that FOLO only uses on request.
 pub const TENSOR_CORES_NOT_REQUESTED: &str = "off (not requested: FOLO_GPU_TENSOR_CORES=1 or --tensor-cores)";
 /// [`GpuContext::tensor_cores_status`] when [`GpuOptions::tensor_cores`] is `Some(false)`.
-pub const TENSOR_CORES_TURNED_OFF: &str = "off (not requested: FOLO_GPU_TENSOR_CORES=0)";
+pub const TENSOR_CORES_TURNED_OFF: &str =
+    "off (not requested: turned off, for example by FOLO_GPU_TENSOR_CORES=0)";
 /// Environment variable disabling the bind-group cache (`FOLO_GPU_NO_BIND_CACHE=1`).
 pub const ENV_NO_BIND_CACHE: &str = "FOLO_GPU_NO_BIND_CACHE";
 /// Environment variable disabling forward plans (`FOLO_GPU_NO_PLAN=1`).
@@ -87,17 +88,23 @@ const STAGING_KEEP: usize = 4;
 const MAX_ANCHOR_CACHE: usize = 16;
 const UNIFORM_CHUNK: u64 = 64 * 1024;
 
-static TENSOR_CORES_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TENSOR_CORES_CHOICE: Mutex<Option<bool>> = Mutex::new(None);
 static SHARED_INIT: Mutex<()> = Mutex::new(());
 
 /// Asks for tensor cores in future [`GpuOptions::from_env`] contexts (including [`GpuContext::shared`]), also on a GPU
 /// or driver where they are off by default and when [`ENV_TENSOR_CORES`] is `0`.
 /// Returns `false` if the shared context already exists without them.
 pub fn request_tensor_cores() -> bool {
+    choose_tensor_cores(true)
+}
+
+/// Turns tensor cores on, as [`request_tensor_cores`] does, or off in future [`GpuOptions::from_env`] contexts,
+/// whatever [`ENV_TENSOR_CORES`] says. Returns `false` if the shared context already exists and differs.
+pub fn choose_tensor_cores(on: bool) -> bool {
     let _creating = lock_unpoison(&SHARED_INIT);
-    TENSOR_CORES_REQUESTED.store(true, Ordering::Relaxed);
+    *lock_unpoison(&TENSOR_CORES_CHOICE) = Some(on);
     match SHARED.get() {
-        Some(Ok(c)) => c.caps().coop_f16,
+        Some(Ok(c)) => c.caps().coop_f16 == on,
         Some(Err(_)) => false,
         None => true,
     }
@@ -139,7 +146,7 @@ impl Default for GpuOptions {
 }
 
 impl GpuOptions {
-    /// Defaults overridden by `FOLO_GPU_*` environment variables and [`request_tensor_cores`].
+    /// Defaults overridden by `FOLO_GPU_*` environment variables and [`choose_tensor_cores`].
     pub fn from_env() -> Self {
         let mut o = Self::default();
         if let Ok(a) = std::env::var(ENV_ADAPTER)
@@ -153,20 +160,26 @@ impl GpuOptions {
         if env_flag(ENV_NO_F16) {
             o.enable_f16 = false;
         }
-        o.tensor_cores = if TENSOR_CORES_REQUESTED.load(Ordering::Relaxed) {
-            Some(true)
-        } else {
-            std::env::var(ENV_TENSOR_CORES).ok().and_then(|v| parse_switch(&v))
-        };
+        let chosen = *lock_unpoison(&TENSOR_CORES_CHOICE);
+        o.tensor_cores =
+            chosen.or_else(|| std::env::var(ENV_TENSOR_CORES).ok().and_then(|v| parse_switch(&v)));
         o.profile = env_flag(crate::profile::ENV_PROFILE);
         o
     }
 }
 
-/// `None` when empty, else whether the value means on. The words are the ones the CLI takes for a boolean variable.
+/// Whether the value of [`ENV_TENSOR_CORES`] means on, in the words the CLI takes for a boolean variable. `None`, the
+/// default, when it is empty or another word, which a note reports.
 pub(crate) fn parse_switch(s: &str) -> Option<bool> {
-    let s = s.trim().to_ascii_lowercase();
-    (!s.is_empty()).then_some(!matches!(s.as_str(), "0" | "n" | "no" | "f" | "false" | "off"))
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "y" | "yes" | "t" | "true" | "on" => Some(true),
+        "0" | "n" | "no" | "f" | "false" | "off" => Some(false),
+        "" => None,
+        _ => {
+            eprintln!("note: {ENV_TENSOR_CORES}={s} is neither 0 nor 1; using the default");
+            None
+        }
+    }
 }
 
 /// Parses `vulkan,dx12,...` into [`wgpu::Backends`]; `None` if empty or unrecognised.

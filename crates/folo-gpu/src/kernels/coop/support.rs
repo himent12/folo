@@ -48,14 +48,15 @@ pub fn adapter_unavailable_reason(adapter: &wgpu::Adapter) -> Option<String> {
     unavailable_reason(adapter, adapter.features() & wgpu::Features::SHADER_F16)
 }
 
-/// The oldest NVIDIA driver that FOLO's tensor-core kernels were tested on.
+/// The oldest NVIDIA driver that ran FOLO's tensor-core kernels: 580.82.07 on a Tesla T4 (inference and AMP training,
+/// `docs/notes/frontier-nano.md`). Newer ones were 595.112.07 on an RTX 4090 and 621.01 on an RTX 4080 SUPER.
 const OLDEST_TESTED_DRIVER: u32 = 580;
 
 /// Whether tensor cores run without being asked for on an adapter that qualifies ([`unavailable_reason`]).
 ///
 /// A wrong result fails [`self_test`], but a driver bug in an experimental feature can also end the process. So by
-/// default they run only on the driver they were tested on: NVIDIA's own for Vulkan. Mesa's NVK drives the same GPUs
-/// under the same vendor id and names itself in `driver`.
+/// default they run only on the driver they were tested on: NVIDIA's own for Vulkan. Versions in between and later ones
+/// count as tested. Mesa's NVK drives the same GPUs under the same vendor id and names itself in `driver`.
 pub(crate) fn tested_on(info: &wgpu::AdapterInfo) -> bool {
     let major = info.driver_info.split('.').next().and_then(|v| v.trim().parse::<u32>().ok());
     info.backend == wgpu::Backend::Vulkan

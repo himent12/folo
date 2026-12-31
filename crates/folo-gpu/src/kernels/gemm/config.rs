@@ -193,13 +193,15 @@ pub(crate) fn check_config(ctx: &GpuContext, cfg: TileConfig) -> Result<()> {
     Ok(())
 }
 
+/// Most workgroups a dispatch may have along one axis.
+const MAX_WG: usize = 65_535;
+
 /// Picks a tile config from the problem size and the device's workgroup memory.
 pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
     pick_config_for(ctx.caps().max_workgroup_storage, d)
 }
 
 pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
-    const MAX_WG: usize = 65_535;
     let batch = d.batch.0.saturating_mul(d.batch.1);
     if d.m <= 16 {
         if (d.n <= 64 || d.n.div_ceil(32).saturating_mul(batch) <= 256) && d.n.div_ceil(32) <= MAX_WG {
@@ -216,7 +218,7 @@ pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
             return TileConfig::ROWS16;
         }
     }
-    let deep = d.k >= 32 && d.n.div_ceil(64) <= MAX_WG && TileConfig::DEEP.workgroup_bytes() <= max_wg;
+    let deep = d.k >= 32 && deep_fits(max_wg, d);
     // F16 moves half the bytes, so it gains less from fewer, busier threads.
     let f16 = d.dtype == DType::F16;
     let medium = TileConfig { tm: if f16 { 4 } else { 8 }, ..TileConfig::MEDIUM };
@@ -271,6 +273,13 @@ pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
     if TileConfig::SMALL.workgroup_bytes() <= max_wg { TileConfig::SMALL } else { TileConfig::SMALL_16K }
 }
 
+/// Whether the device has the memory for [`TileConfig::DEEP`] and can dispatch enough of these small tiles.
+fn deep_fits(max_wg: u32, d: &GemmDesc) -> bool {
+    let cfg = TileConfig::DEEP;
+    d.m.div_ceil(cfg.bm as usize).max(d.n.div_ceil(cfg.bn as usize)) <= MAX_WG
+        && cfg.workgroup_bytes() <= max_wg
+}
+
 /// Workgroups of `d` over all batches.
 fn grid(d: &GemmDesc, cfg: TileConfig) -> usize {
     let tiles = d.m.div_ceil(cfg.bm as usize).saturating_mul(d.n.div_ceil(cfg.bn as usize));
@@ -297,7 +306,6 @@ pub fn pick_config_conv(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
 }
 
 fn pick_config_conv_for(max_wg: u32, d: &GemmDesc, large: bool) -> TileConfig {
-    const MAX_WG: usize = 65_535;
     let fits = |cfg: TileConfig| cfg.workgroup_bytes() <= max_wg;
     if d.m > 16 && d.m.div_ceil(32) <= MAX_WG {
         if d.n <= 16 && fits(TileConfig::COMPACT_32X16) {
@@ -326,7 +334,9 @@ fn pick_config_conv_for(max_wg: u32, d: &GemmDesc, large: bool) -> TileConfig {
             return wide;
         }
     }
-    if (d.m <= 32 || units < 8) && fits(TileConfig::COMPACT_32X64) {
+    if d.n.div_ceil(64) > MAX_WG && fits(TileConfig::WIDE_16K) {
+        TileConfig::WIDE_16K
+    } else if (d.m <= 32 || units < 8) && fits(TileConfig::COMPACT_32X64) {
         TileConfig::COMPACT_32X64
     } else if fits(TileConfig::SMALL) {
         TileConfig::SMALL
@@ -341,7 +351,7 @@ fn pick_config_deep_first(max_wg: u32, d: &GemmDesc, square: usize, deep: usize,
     let units = grid(d, TileConfig::MEDIUM);
     if d.k >= 32 && units < square && POINTWISE.workgroup_bytes() <= max_wg {
         POINTWISE
-    } else if d.k >= 32 && units < deep && TileConfig::DEEP.workgroup_bytes() <= max_wg {
+    } else if d.k >= 32 && units < deep && deep_fits(max_wg, d) {
         TileConfig::DEEP
     } else {
         pick_config_conv_for(max_wg, d, large)
@@ -584,11 +594,23 @@ mod tests {
                 }
             }
         }
-        // 4,194,240 = 64 × 65,535 columns is the widest grid of a 64-column tile.
-        for n in [4_194_240, 4_194_241, 8_000_000] {
-            for m in [8, 24, 64] {
-                let cfg = pick_config_conv_for(49_152, &GemmDesc::new(m, n, 27, false, false, 1), true);
-                assert!(n.div_ceil(cfg.bn as usize) <= 65_535, "{m}x{n}: {cfg:?}");
+        // A 64-column tile covers at most 64 × 65,535 = 4,194,240 columns, a 32-row tile half as many rows.
+        let wide = [4_194_240, 4_194_241, 8_000_000].into_iter().flat_map(|n| [8, 24, 64].map(|m| (m, n)));
+        let tall =
+            [2_097_120, 2_097_121, 4_000_000].into_iter().flat_map(|m| [8, 16, 48, 64, 160].map(|n| (m, n)));
+        for (m, n) in wide.chain(tall) {
+            for (max_wg, k) in
+                [16_384u32, 32_768, 49_152].into_iter().flat_map(|w| [(w, 27), (w, 32), (w, 64)])
+            {
+                for dtype in [DType::F32, DType::F16] {
+                    let d = GemmDesc { dtype, ..GemmDesc::new(m, n, k, false, false, 1) };
+                    for (name, pick) in pickers {
+                        let cfg = pick(max_wg, &d);
+                        let grid = (m.div_ceil(cfg.bm as usize), n.div_ceil(cfg.bn as usize));
+                        assert!(grid.0.max(grid.1) <= MAX_WG, "{name} {d:?} on {max_wg}: {cfg:?}");
+                        assert!(cfg.workgroup_bytes() <= max_wg, "{name} {d:?}: {cfg:?}");
+                    }
+                }
             }
         }
     }

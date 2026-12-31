@@ -232,7 +232,7 @@ impl FoloApp {
                 &t,
                 ty::SM,
                 t.text_tertiary,
-                "Trains in f16 on tensor cores; needs `folo serve --tensor-cores`",
+                "Trains in f16; needs a server GPU with tensor cores on",
             )
             .text_left(),
         };

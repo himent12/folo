@@ -117,7 +117,7 @@ macro_rules! opt_structs {
 
 opt_structs! {
     /// Options accepted by `folo_detector_load`, `folo_segment_load` and `folo_pose_load`.
-    LoadOptions { device: Option<String>, precision: Option<String>, imgsz: Option<u32>, @bool tensor_cores }
+    LoadOptions { device: Option<String>, precision: Option<String>, imgsz: Option<u32>, tensor_cores: Option<bool> }
     /// Per-call prediction options accepted by `folo_detector_predict_*`.
     PredictOptions {
         @de("deserialize_name") preset: Option<InferencePreset>, conf: Option<f32>, iou: Option<f32>,
@@ -431,7 +431,12 @@ mod tests {
         );
 
         // Null booleans behave identically to omission across all option types.
-        assert!(!LoadOptions::parse(Some(r#"{"tensor_cores":null}"#)).unwrap().tensor_cores);
+        let tc = |json| LoadOptions::parse(Some(json)).unwrap().tensor_cores;
+        assert_eq!((tc("{}"), tc(r#"{"tensor_cores":null}"#)), (None, None));
+        assert_eq!(
+            (tc(r#"{"tensor_cores":false}"#), tc(r#"{"tensor_cores":true}"#)),
+            (Some(false), Some(true))
+        );
         let po = PredictOptions::parse(Some(r#"{"conf_inclusive":null,"detailed_timing":null}"#)).unwrap();
         assert!(!po.conf_inclusive && !po.detailed_timing);
         let eo = ExportOptions::parse(Some(

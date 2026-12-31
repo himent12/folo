@@ -23,7 +23,7 @@ fn backend_parsing() {
     assert_eq!(parse_backends("vulkan"), Some(wgpu::Backends::VULKAN));
     assert_eq!(parse_backends(" DX12 , metal"), Some(wgpu::Backends::DX12 | wgpu::Backends::METAL));
     assert_eq!((parse_backends("nonsense"), parse_backends("")), (None, None));
-    assert_eq!((parse_switch(""), parse_switch(" ")), (None, None));
+    assert!(["", " ", "auto", "ture"].iter().all(|s| parse_switch(s).is_none()));
     assert!(["1", "true", "ON", " yes "].iter().all(|s| parse_switch(s) == Some(true)));
     assert!(["0", "false", "Off", " no"].iter().all(|s| parse_switch(s) == Some(false)));
 }
