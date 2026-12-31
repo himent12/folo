@@ -60,7 +60,7 @@ pub(crate) struct Stepper<M: Module> {
     images: usize,
     /// Whether a batch since the last step had something to learn from.
     learns: bool,
-    /// The running statistics of the norms from after the last step of the optimizer.
+    /// The running statistics of the norms from before the batches whose gradients are summed.
     norms: RunningStats,
     accumulate: usize,
     clip: f64,
@@ -143,8 +143,8 @@ impl<M: Module> Stepper<M> {
     /// the gradients of enough batches are summed.
     ///
     /// Fails when the loss or a running statistic of a norm is not finite, when `forward` fails, and like
-    /// [`Stepper::update`]. The gradients summed so far are then dropped, and the model is what it was after the last
-    /// step of the optimizer, with its running statistics.
+    /// [`Stepper::update`]. The gradients summed so far are then dropped, and the model is what it was before the first of
+    /// their batches, with its running statistics.
     pub fn step<T: Debug>(&mut self, forward: impl FnOnce(&M) -> Result<BatchLoss<T>>) -> Result<T> {
         if self.acc.passes() == 0 {
             // A forward pass in training mode changes them before the loss is known.
@@ -178,7 +178,7 @@ impl<M: Module> Stepper<M> {
     }
 
     /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite, from whichever batch
-    /// it came. The gradients are then dropped, and the model is what it was after the last step.
+    /// it came. The gradients are then dropped, and the model is what it was before the first of their batches.
     pub fn update(&mut self) -> Result<()> {
         if self.acc.passes() == 0 {
             return Ok(());
@@ -206,7 +206,7 @@ impl<M: Module> Stepper<M> {
         Ok(())
     }
 
-    /// Passes on `result`. When it is an error, forgets the batches since the last step.
+    /// Passes on `result`. When it is an error, forgets the batches whose gradients are summed.
     fn or_roll_back<T>(&mut self, result: Result<T>) -> Result<T> {
         if result.is_err() {
             self.drop_gradients();

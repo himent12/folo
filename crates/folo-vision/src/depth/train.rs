@@ -191,9 +191,8 @@ impl DepthTrainer {
     /// One forward and backward pass. The optimizer steps once enough batches are summed.
     ///
     /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
-    /// before the optimizer runs, the gradients summed so far are dropped, and the model is what it was after the last
-    /// step of the optimizer, with its running statistics. A gradient that is not finite shows only when the optimizer
-    /// steps.
+    /// before the optimizer runs, the gradients summed so far are dropped, and the model is what it was before the first
+    /// of their batches, with its running statistics. A gradient that is not finite shows only when the optimizer steps.
     pub fn step(&mut self, batch: DepthBatch) -> Result<DepthLoss> {
         self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
         let mut loss = None;
@@ -209,8 +208,8 @@ impl DepthTrainer {
     }
 
     /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
-    /// dropped, and the model is what it was after the last step. Without a measured depth in any of the batches, only
-    /// the schedule moves on.
+    /// dropped, and the model is what it was before the first of their batches. Without a measured depth in any of the
+    /// batches, only the schedule moves on.
     pub fn update(&mut self) -> Result<()> {
         self.stepper.update()
     }
