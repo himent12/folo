@@ -17,7 +17,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 from _common import read_json, write_json  # noqa: E402
 from _test_support import TempDirCase  # noqa: E402
 import box_fit, scoring  # noqa: E402
-from box_fit import Scene, averaged, losses, shared  # noqa: E402
+from box_fit import Scene, averaged, gain, losses, shared  # noqa: E402
 from test_runners import toy_suite, toy_truth  # noqa: E402
 
 
@@ -45,12 +45,11 @@ class Losses(unittest.TestCase):
     def test_a_shift_is_a_centre_error_and_a_growth_a_size_error(self) -> None:
         for change, part, other, opposite in ((lambda i, b: [b[0] + 6, b[1], b[2], b[3]], "centre", "size", -1), (lambda i, b: [b[0] - 4, b[1] - 4, b[2] + 8, b[3] + 8], "size", "centre", 1)):
             with self.subTest(part):
-                scene = Scene(self.gt, dets(self.gt, change))
-                got = losses(scene)
+                got = losses(Scene(self.gt, dets(self.gt, change)))
                 self.assertGreater(got["fit"], 0.3)
                 self.assertAlmostEqual(got[part], got["fit"])
                 self.assertAlmostEqual(got[other], 0)
-                self.assertGreater(opposite * (scene.edges()[:, 0] * scene.edges()[:, 2]).sum(), 0)
+                self.assertAlmostEqual(got["opposite"], opposite)
 
     def test_the_losses_add_up(self) -> None:
         rng = np.random.default_rng(1)
@@ -64,6 +63,12 @@ class Losses(unittest.TestCase):
         for part in ("missed", "confidence", "fit", "centre", "size", "order"):
             self.assertGreater(got[part], 0.01, part)
         self.assertLess(abs(got["opposite"]), 0.2, "independent edges")
+        self.assertAlmostEqual(got["centre"], got["size"], delta=0.04)
+
+    def test_boxes_that_are_all_too_large_do_not_pass_for_independent_edges(self) -> None:
+        got = losses(Scene(self.gt, noisy(self.gt, np.random.default_rng(1).normal(0, 1, (200, 4)), np.tile([-4.0, -4, 4, 4], (200, 1)))))
+        self.assertGreater(got["opposite"], 0.8)
+        self.assertGreater(got["size"], 3 * got["centre"])
 
     def test_order_counts_loose_boxes_that_outrank_tight_ones(self) -> None:
         def loose(i, b):
@@ -105,9 +110,41 @@ class Losses(unittest.TestCase):
     def test_of_two_equal_overlaps_the_later_object_is_taken_as_in_coco(self) -> None:
         self.assertEqual(Scene(*self.between_two()).match[0].tolist(), [1, 0])
 
+    @staticmethod
+    def row(objects: list[list[float]], found: list[list[float]]) -> tuple[dict, list[dict]]:
+        """One image with one class. All boxes have the same score."""
+        return ({"images": [{"id": 0, "file_name": "0.jpg", "width": 640, "height": 640}], "categories": [{"id": 1, "name": "a"}],
+                 "annotations": [{"id": i, "image_id": 0, "category_id": 1, "bbox": b, "area": b[2] * b[3], "iscrowd": 0} for i, b in enumerate(objects)]},
+                [{"image_id": 0, "category_id": 1, "bbox": b, "score": 0.9} for b in found])
+
+    def test_an_overlap_just_below_the_threshold_is_no_hit(self) -> None:
+        # 0.1 + 4 - 0.1 is a little less than 4, so this overlap is a little less than 0.5.
+        self.assertEqual(Scene(*self.row([[0.1, 0, 4, 1]], [[0, 0, 8, 1]])).ap[0], 0)
+        self.assertAlmostEqual(Scene(*self.row([[0, 0, 4, 1]], [[0, 0, 8, 1]])).ap[0], 1)
+        # The same for 0.8, where the box is a hit at the lower thresholds.
+        self.assertEqual(np.flatnonzero(Scene(*self.row([[0.1, 0, 4, 1]], [[0, 0, 5, 1]])).ap).tolist(), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(np.flatnonzero(Scene(*self.row([[0, 0, 4, 1]], [[0, 0, 5, 1]])).ap).tolist(), [0, 1, 2, 3, 4, 5, 6])
+
+    def test_a_perfect_ranking_loses_nothing_to_confidence(self) -> None:
+        objects = [[50 * i, 0, 10, 10] for i in range(3)]
+        for found in range(4):
+            with self.subTest(found=found):
+                got = losses(Scene(*self.row(objects, objects[:found])))
+                self.assertAlmostEqual(got["confidence"], 0, places=12)
+                self.assertAlmostEqual(got["missed"], 1 - (0, 34, 67, 101)[found] / 101)
+
+    def test_order_leaves_equal_scores_as_they_are(self) -> None:
+        gt, found = self.row([[0, 0, 10, 10], [20, 0, 10, 10]], [[0, 0, 8, 10], [20, 0, 10, 10]])
+        self.assertAlmostEqual(losses(Scene(gt, found))["order"], 0)
+        found[0]["score"] = 0.95
+        self.assertGreater(losses(Scene(gt, found))["order"], 0.05)
+
     @unittest.skipIf(scoring.missing(), f"pycocotools is needed: {scoring.missing()}")
     def test_matching_agrees_with_pycocotools_in_crowded_scenes_with_ties(self) -> None:
         self.assertEqual(scoring.score(*self.between_two())["ap_by_iou"], Scene(*self.between_two()).ap.tolist())
+        for x, width, whole in ((0.1, 4, 8), (0, 4, 8), (0.1, 4, 5), (0, 4, 5)):
+            edge = self.row([[x, 0, width, 1]], [[0, 0, whole, 1]])
+            self.assertEqual(scoring.score(*edge)["ap_by_iou"], Scene(*edge).ap.tolist())
         rng = np.random.default_rng(7)
         for trial in range(5):
             gt = {"images": [{"id": int(i), "file_name": f"{i}.jpg", "width": 640, "height": 480} for i in rng.permutation(12)], "categories": [{"id": c, "name": str(c)} for c in (5, 2, 9)], "annotations": []}
@@ -121,7 +158,7 @@ class Losses(unittest.TestCase):
             with self.subTest(trial=trial):
                 want, scene = scoring.score(gt, found), Scene(gt, found)
                 np.testing.assert_allclose(scene.ap, want["ap_by_iou"], atol=1e-12)
-                self.assertAlmostEqual(scene.recall50(), want["metrics"]["recall50"])
+                self.assertAlmostEqual(len(scene.hit) / 150, sum(r["found50"] for r in want["input_sizes"]) / 150)
 
 
 class Pairs(unittest.TestCase):
@@ -138,6 +175,40 @@ class Pairs(unittest.TestCase):
         self.assertEqual(half["objects"], 400)
         self.assertAlmostEqual(half["shared"], 0.5, delta=0.08)
         self.assertAlmostEqual(half["shuffled"], 0, delta=0.08)
+
+    def test_the_control_never_pairs_an_object_with_itself(self) -> None:
+        for images in (20, 21, 40):
+            gt = toy_truth(images=images, boxes=1)
+            for wrong in range(images):
+                scene = Scene(gt, dets(gt, lambda i, b, at=wrong: [b[0] + 2 * (i == at), *b[1:]]))
+                self.assertEqual((shared(scene, scene)["shared"], shared(scene, scene)["shuffled"]), (1, 0), (images, wrong))
+
+    def test_an_offset_common_to_all_objects_shows_in_the_control(self) -> None:
+        scene = Scene(self.gt, dets(self.gt, lambda i, b: [b[0] + 2, *b[1:]]))
+        self.assertAlmostEqual(shared(scene, scene)["shuffled"], 1)
+
+    def test_the_size_of_the_errors_is_told_apart_from_their_direction(self) -> None:
+        got = shared(Scene(self.gt, noisy(self.gt, self.noise[0])), Scene(self.gt, noisy(self.gt, self.noise[0] / 2)))
+        self.assertAlmostEqual(got["shared"], 1)
+        self.assertAlmostEqual(got["ratio"], 0.5)
+        self.assertEqual(got["same_direction"], 1)
+
+    def test_a_few_loose_boxes_do_not_decide_the_direction(self) -> None:
+        _, one, two = (n / 4 for n in self.noise)
+        common = np.zeros((400, 4))
+        common[:20] = 6
+        got = shared(Scene(self.gt, noisy(self.gt, common, one)), Scene(self.gt, noisy(self.gt, common, two)))
+        self.assertGreater(got["shared"], 0.7)
+        self.assertAlmostEqual(got["same_direction"], 0.5, delta=0.06)
+
+    def test_a_better_partner_is_no_gain_by_itself(self) -> None:
+        worse, better = Scene(self.gt, noisy(self.gt, self.noise[0])), Scene(self.gt, noisy(self.gt, self.noise[0] / 2))
+        self.assertGreater(averaged(worse, better)["boxes"], 0.05)
+        self.assertAlmostEqual(gain(worse, better)["boxes"], 0, delta=0.02)
+        a, b = Scene(self.gt, noisy(self.gt, self.noise[1])), Scene(self.gt, noisy(self.gt, self.noise[2]))
+        got = gain(a, b)
+        self.assertGreater(got["boxes"], 0.03)
+        self.assertEqual(got["each"], [averaged(a, b)["both"], averaged(b, a)["both"]])
 
     def test_averaging_helps_only_against_errors_that_are_not_shared(self) -> None:
         label, one, two = self.noise
@@ -163,7 +234,7 @@ class Pairs(unittest.TestCase):
 
     def test_few_common_objects_say_nothing(self) -> None:
         gt = toy_truth(images=2, boxes=2)
-        self.assertEqual(shared(Scene(gt, dets(gt)), Scene(gt, dets(gt))), {"objects": 4, "shared": None, "shuffled": None})
+        self.assertEqual(shared(Scene(gt, dets(gt)), Scene(gt, dets(gt))), {"objects": 4, "shared": None, "same_direction": None, "ratio": None, "shuffled": None})
 
 
 class Program(TempDirCase):

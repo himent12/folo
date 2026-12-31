@@ -157,24 +157,37 @@ It splits what is missing to 100 AP into three losses that add up:
 
 | loss | the object |
 |---|---|
-| `missed` | has no box of its class at IoU 0.5 |
+| `missed` | has no matching box of its class at IoU 0.5 |
 | `confidence` | is found, but false alarms have a higher score |
 | `fit` | is found at IoU 0.5, but not at the stricter thresholds |
 
-- **`centre` and `size`** split `fit` into boxes in the wrong place and boxes of the wrong size. Similar values do not mean
-  that both need work: four edges that are off independently also give both, with twice as much size error.
-- **`opposite edges`** shows whether that is the case. It is near 0 for independent edges, positive if whole boxes are too
-  large or too small, and negative if they are shifted.
-- **`order`** is the AP to gain if, among the found objects, the tighter box always had the higher score. It uses the labels,
-  so no model can reach it.
+- **`centre` and `size`** share out `fit` between boxes in the wrong place and boxes of the wrong size. The two depend on
+  each other, so each gets the mean of the AP from repairing it first and from repairing it last. About equal values are
+  what four edges give that are off independently of each other, so they do not point to a problem with either.
+- **`opposite edges`** is near 0 for independent edges, positive if whole boxes are too large or too small, and negative
+  if they are shifted.
+- **`order`** is the AP to gain if the scores of the found objects of a class were dealt out again, the highest to the
+  tightest box. Boxes with equal scores stay as they are. It uses the labels, so no model can count on it.
 
-With two variants or more it also compares each pair on the objects that both found:
+A variant that finds more objects also has more to lose to `fit`. To compare variants, look at `fit` divided by AP50 too.
 
-- **`shared`** near 1 means that both are wrong at the same edges in the same direction. More training of the same kind or a
-  larger model will hardly help there: the labels may be inexact, or both variants have the same flaw. `shuffled` is the same
-  number for objects that do not belong together, and should be near 0.
-- **`boxes`, `confidence` and `both`** are the AP that the first variant gains when these are averaged with the second. It
-  shows how much of the error differs from model to model. It is not a way to run FOLO.
+With two variants or more it also compares each pair on the objects that both found at IoU 0.5. An object that only one
+of them found is left out, so a variant that is far off on some objects does not show that here.
+
+- **`shared`** is the cosine of their edge errors, as shares of the object's sides: near 1 if both are wrong at the same
+  edges in the same direction, near 0 if their errors are unrelated. A few very loose boxes can dominate it. `same
+  direction` is the share of edges that err to the same side and does not have that weakness; 0.5 means unrelated.
+- **`ratio`** is how large the errors of the second variant are against the first. `shared` does not see that: a variant
+  with half the error in the same places also gets 1.
+- **`shuffled`** is `shared` with every object paired with another one. If it is high, the variants have an offset in
+  common that is the same for all objects.
+- **`boxes`, `confidence` and `both`** are the AP from averaging these between the two variants, as the mean of both
+  directions. This shows what their differences are worth. One direction alone would also reward the better partner. A
+  box without a partner keeps half its score. It is not a way to run FOLO.
+
+A high `shared` with a `ratio` near 1 means that these two variants have most of their box error in common. It does not
+say why: inexact labels and a flaw that both have look the same. Nor does it say that no other model or training would
+do better.
 
 These numbers come from the test images. Use them to understand a result, and test an idea that comes from them on other
 datasets.

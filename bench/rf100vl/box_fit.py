@@ -72,8 +72,8 @@ class Scene:
             rows = rows[np.argsort(-score[rows], kind="stable")]
             iou = iou_matrix(box[rows], self.t_box[objects])
             free = np.ones((len(IOUS), len(objects)), dtype=bool)
-            for r in np.flatnonzero(iou.max(axis=1) >= IOUS[0] - 1e-9):
-                open_to = np.where(free & (iou[r] >= IOUS[:, None] - 1e-10), iou[r], -1.0)
+            for r in np.flatnonzero(iou.max(axis=1) >= IOUS[0]):
+                open_to = np.where(free & (iou[r] >= IOUS[:, None]), iou[r], -1.0)
                 best = len(objects) - 1 - open_to[:, ::-1].argmax(axis=1)  # COCO takes the last of equal overlaps
                 ok = open_to[level, best] >= 0
                 out[ok, rows[r]] = objects[best[ok]]
@@ -86,9 +86,10 @@ class Scene:
         rows = {k: np.flatnonzero(self.cat == k) for k in np.flatnonzero(counts)}
         return np.array([np.mean([average_precision(score[r], m[r] >= 0, int(counts[k])) for k, r in rows.items()]) for m in match])
 
-    def recall50(self) -> float:
-        counts = np.bincount(self.t_cat, minlength=self.cats)
-        return float(np.mean(np.bincount(self.t_cat[self.match[0][self.hit]], minlength=self.cats)[counts > 0] / counts[counts > 0]))
+    def best_ap50(self) -> float:
+        """AP50 if every found object ranked above every false alarm. COCO reads recall at 101 points, so this is not the recall."""
+        counts, found = (np.bincount(cat, minlength=self.cats) for cat in (self.t_cat, self.cat[self.hit]))
+        return float(np.mean([average_precision(np.ones(h), np.ones(h, dtype=bool), int(n)) for n, h in zip(counts, found) if n]))
 
     def edges(self) -> np.ndarray:
         """For every found object: how far the left, top, right and bottom edge lie outside it, as a share of its side."""
@@ -106,7 +107,7 @@ class Scene:
         return box
 
     def reordered(self) -> np.ndarray:
-        """Scores in which, among the found objects of a class, the tighter box has the higher one."""
+        """The same scores, dealt out again so that among the found objects of a class the tighter box never has the lower one."""
         score, true = self.score.copy(), self.t_box[self.match[0][self.hit]]
         fit = np.array([iou_matrix(b[None], t[None])[0, 0] for b, t in zip(self.box[self.hit], true)])
         for k in np.unique(self.cat[self.hit]):
@@ -122,11 +123,10 @@ def _alike(a: np.ndarray, b: np.ndarray) -> float | None:
 
 def losses(scene: Scene) -> dict:
     """Where the AP goes. `missed`, `confidence` and `fit` add up to 1 - AP, and `centre` and `size` to `fit`."""
-    ap, ap50, found = float(scene.ap.mean()), float(scene.ap[0]), scene.recall50()
+    ap, ap50, best = float(scene.ap.mean()), float(scene.ap[0]), scene.best_ap50()
     alone = {part: float(scene.ap_by_iou(scene.matched(scene.repaired(part))).mean()) - ap for part in ("centre", "size")}
     fit, score = ap50 - ap, scene.reordered()
     edge = scene.edges()
-    centred = edge - edge.mean(axis=0) if len(edge) else edge
     objects = scene.match[0][scene.hit]
     side = np.sqrt(scene.t_box[:, 2] * scene.t_box[:, 3]) * scene.t_scale
     pixels = np.abs(edge) * np.tile(scene.t_box[objects, 2:] * scene.t_scale[objects, None], 2)
@@ -137,25 +137,35 @@ def losses(scene: Scene) -> dict:
         here, rows = (side >= low) & (side < high), (side[objects] >= low) & (side[objects] < high)
         sizes.append({"side": name, "boxes": int(here.sum()), "found50": int(rows.sum()), "found75": int(tight[here].sum()), "edge_px": float(np.median(pixels[rows])) if rows.any() else None})
     return {
-        "ap": ap, "ap50": ap50, "ap75": float(scene.ap[5]), "missed": 1 - found, "confidence": found - ap50, "fit": fit,
-        # Both repairs together give AP50 at every threshold. Each part gets the mean of repairing it first and last.
+        "ap": ap, "ap50": ap50, "ap75": float(scene.ap[5]), "missed": 1 - best, "confidence": best - ap50, "fit": fit,
+        # Both repairs together give AP50 at every threshold. One alone can also change which object a box gets, so the two
+        # effects depend on each other. Each part gets the mean of repairing it first and last.
         "centre": (alone["centre"] + fit - alone["size"]) / 2, "size": (alone["size"] + fit - alone["centre"]) / 2,
         "order": float(scene.ap_by_iou(scene.matched(score=score), score).mean()) - ap,
-        "opposite": _alike(centred[:, :2], centred[:, 2:]) if len(edge) >= ENOUGH else None, "objects": len(side), "input_sizes": sizes,
+        "opposite": _alike(edge[:, :2], edge[:, 2:]) if len(edge) >= ENOUGH else None, "objects": len(side), "input_sizes": sizes,
     }
 
 
 def shared(a: Scene, b: Scene) -> dict:
-    """How alike the edge errors of two variants are on the objects both found: 1 if equal, 0 if unrelated."""
+    """How alike the edge errors of two variants are on the objects both found.
+
+    `shared` is their cosine: 1 if they point the same way, 0 if unrelated. A few very loose boxes can dominate it, so
+    `same_direction` counts edges instead (0.5 if unrelated). `ratio` is how large the errors of `b` are against those of `a`,
+    which a cosine does not see. `shuffled` is the cosine with every object paired with another one: an offset common to all."""
     _, i, j = np.intersect1d(a.match[0][a.hit], b.match[0][b.hit], return_indices=True)
     if len(i) < ENOUGH:
-        return {"objects": len(i), "shared": None, "shuffled": None}
+        return {"objects": len(i), "shared": None, "same_direction": None, "ratio": None, "shuffled": None}
     x, y = a.edges()[i], b.edges()[j]
-    return {"objects": len(i), "shared": _alike(x, y), "shuffled": _alike(x, y[np.random.default_rng(0).permutation(len(y))])}
+    ring, other = np.random.default_rng(0).permutation(len(y)), np.empty(len(y), dtype=int)
+    other[ring] = np.roll(ring, 1)  # one random ring through all objects: none is paired with itself
+    both, size = (x != 0) & (y != 0), float(np.sqrt((x * x).mean()))
+    return {"objects": len(i), "shared": _alike(x, y), "same_direction": float((x[both] * y[both] > 0).mean()) if both.any() else None,
+            "ratio": float(np.sqrt((y * y).mean())) / size if size else None, "shuffled": _alike(x, y[other])}
 
 
 def averaged(a: Scene, b: Scene) -> dict:
-    """The AP that `a` gains if its boxes, its confidence or both are averaged with those of `b`. Uses no labels."""
+    """The AP that `a` gains if its boxes, its confidence or both are averaged with those of `b`. Uses no labels.
+    A box without a partner keeps its place and half its score."""
     box, other = a.box.copy(), np.zeros(len(a.score))
     for key, rows in a.found.items():
         if (theirs := b.found.get(key)) is None:
@@ -170,6 +180,13 @@ def averaged(a: Scene, b: Scene) -> dict:
             iou[:, best] = -1
     score, ap = (a.score + other) / 2, float(a.ap.mean())
     return {name: float(a.ap_by_iou(a.matched(bx, s), s).mean()) - ap for name, bx, s in (("boxes", box, None), ("confidence", None, score), ("both", box, score))}
+
+
+def gain(a: Scene, b: Scene) -> dict:
+    """The mean gain of two variants from averaging with each other. What the weaker one gains only because its partner is
+    better, the better one loses, so this is close to what their differences are worth."""
+    one, two = averaged(a, b), averaged(b, a)
+    return {**{k: (one[k] + two[k]) / 2 for k in one}, "each": [one["both"], two["both"]]}
 
 
 def load(folder: Path, row: dict, gt: dict) -> Scene:
@@ -201,10 +218,10 @@ def _number(values) -> str:
 def markdown(data: dict, table: dict) -> str:
     names = data["datasets"]
     out = [f"# How tightly boxes fit\n\n{len(names)} dataset{'s' * (len(names) != 1)}. AP points; intervals resample the datasets."]
-    parts = ("ap", "missed", "confidence", "fit", "centre", "size", "order")
+    parts, titles = ("ap", "ap50", "missed", "confidence", "fit", "centre", "size", "order"), {"ap": "AP", "ap50": "AP50"}
     out.append("## What costs AP\n\n`missed`, `confidence` and `fit` add up to 100 - AP, and `centre` and `size` to `fit`.\n\n" + md_table(
-        ["variant", *("AP" if p == "ap" else p for p in parts), "opposite edges"],
-        [[v, *(_with_interval([rows[n][p] for n in names]) if p == "fit" else _points(rows[n][p] for n in names) for p in parts), _number(rows[n]["opposite"] for n in names)] for v, rows in data["losses"].items()], "l" + "r" * 8))
+        ["variant", *(titles.get(p, p) for p in parts), "opposite edges"],
+        [[v, *(_with_interval([rows[n][p] for n in names]) if p == "fit" else _points(rows[n][p] for n in names) for p in parts), _number(rows[n]["opposite"] for n in names)] for v, rows in data["losses"].items()], "l" + "r" * 9))
     lines = [[domain, v, len(some), sum(rows[n]["objects"] for n in some), *(_points(rows[n][p] for n in some) for p in ("ap", "missed", "confidence", "fit"))]
              for domain, some in by_domain(names, table).items() for v, rows in data["losses"].items()]
     out.append("## By domain\n\n" + md_table(["domain", "variant", "datasets", "objects", "AP", "missed", "confidence", "fit"], lines, "llrrrrrr"))
@@ -215,10 +232,10 @@ def markdown(data: dict, table: dict) -> str:
             lines.append([side, v, len(some), sum(s["boxes"] for s in some), *(_points(s[k] / s["boxes"] for s in some) for k in ("found50", "found75")), _number(s["edge_px"] for s in some)])
     out.append(f"## By object size at the network input\n\nDatasets with at least {ENOUGH} such objects.\n\n" + md_table(["side", "variant", "datasets", "objects", "% found at IoU 0.5", "% at 0.75", "median edge error, px"], lines, "llrrrrr"))
     if data["pairs"]:
-        lines = [[p["variants"][0], p["variants"][1], sum(r["objects"] for r in p["by_dataset"].values()), *(_number(r[k] for r in p["by_dataset"].values()) for k in ("shared", "shuffled")),
+        lines = [[p["variants"][0], p["variants"][1], sum(r["objects"] for r in p["by_dataset"].values()), *(_number(r[k] for r in p["by_dataset"].values()) for k in ("shared", "same_direction", "ratio", "shuffled")),
                   *(_with_interval([r["gain"][k] for r in p["by_dataset"].values()], sign=True) for k in ("boxes", "confidence", "both"))] for p in data["pairs"]]
-        out.append("## Two variants on the same objects\n\n`shared` is how alike their edge errors are: 1 if equal, 0 if unrelated. The last columns are the AP the first variant gains from averaging with the second.\n\n"
-                   + md_table(["variant", "averaged with", "objects", "shared", "shuffled", "boxes", "confidence", "both"], lines, "llrrrrrr"))
+        out.append("## Two variants on the same objects\n\n`shared` and `same direction` say how alike their edge errors are, `ratio` how large those of the second are against the first. The last columns are the AP from averaging the two, as the mean of both directions.\n\n"
+                   + md_table(["first", "second", "objects", "shared", "same direction", "ratio", "shuffled", "boxes", "confidence", "both"], lines, "llrrrrrrrr"))
     return "\n\n".join(out) + "\n"
 
 
@@ -240,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"not finished for every variant, or not a dataset of the suite: {', '.join(missing)}")
     if not names:
         raise SystemExit("no dataset is finished for every variant")
-    data = {"datasets": names, "losses": {v: {} for v in variants}, "pairs": [{"variants": [a, b], "by_dataset": {}} for a in variants for b in variants if a != b]}
+    data = {"datasets": names, "losses": {v: {} for v in variants}, "pairs": [{"variants": [a, b], "by_dataset": {}} for i, a in enumerate(variants) for b in variants[i + 1:]]}
     for n in names:
         gt = read_json(suite.datasets[n].truth(args.data))
         scenes = {v: load(args.results / v / n, results[v][n], gt) for v in variants}
@@ -248,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             data["losses"][v][n] = losses(scene)
         for pair in data["pairs"]:
             a, b = (scenes[v] for v in pair["variants"])
-            pair["by_dataset"][n] = {**shared(a, b), "gain": averaged(a, b)}
+            pair["by_dataset"][n] = {**shared(a, b), "gain": gain(a, b)}
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(args.json, data, indent=1)
