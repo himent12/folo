@@ -10,6 +10,8 @@ mod precompile;
 pub(crate) use precompile::stop_workers as stop_precompile_workers;
 mod readback;
 #[cfg(not(target_arch = "wasm32"))]
+mod staging;
+#[cfg(not(target_arch = "wasm32"))]
 mod submit;
 mod trace;
 mod wait;

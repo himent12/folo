@@ -176,7 +176,7 @@ FOLO_GPU_LOW_MEMORY=1 folo predict --model folo-s --device gpu:0 image.jpg
 ```
 
 This requests wgpu's `MemoryUsage` policy for each new device. Leave the variable
-unset or set it to `0` to keep the default `Performance` policy. Restart a running
+unset or set it to `0` to keep the default, whose blocks can grow larger. Restart a running
 service to change the policy of its shared device. Backends can ignore the hint.
 
 On Vulkan, smaller backing allocations can reduce unused space around tensors.
@@ -185,7 +185,7 @@ The hint sets no hard cap. A larger batch can require more allocations, so
 measure peak device memory and latency on your workload.
 
 On a Google Colab Tesla T4 the hint lowered peak GPU process memory in all
-eight cases below. Nano at batch one in FP32 saved 128 MiB. Small saved
+eight cases below, against an earlier default that started with 128 MiB blocks. Nano at batch one in FP32 saved 128 MiB. Small saved
 232 MiB. All paired detection counts and fingerprints matched. The largest
 relative change in median latency was a 1.0% increase for Nano in FP16
 at batch one.
@@ -2312,6 +2312,13 @@ println!("{}", loss.item::<f32>()?);                  // the only wait for the G
   size class, and `release_memory` drops them. Against `upload` (`Queue::write_buffer`: a fresh wgpu staging
   allocation and a serial copy per call) the predictor's batch-16 upload went from about 12 ms to 3 ms
   (docs/notes/hill/gpu-infer.md).
+- **Uploads on a shared GPU.** wgpu puts upload buffers into video memory that the CPU writes directly. Without
+  resizable BAR that window is 256 MiB for all processes on the GPU. Once several processes have fragmented it,
+  NVIDIA's Linux driver maps a block in pieces, and the kernel makes that mapping uncached: writes drop from
+  gigabytes per second to between 10 and 200 MB/s for as long as the block lives. So upload memory starts with
+  4 MiB blocks, which fit small gaps, and a larger staging buffer gets a mapping of its own. A new staging buffer
+  of 4 MiB or more that the CPU still writes at less than 300 MB/s is replaced (`context/staging.rs`). In
+  `/proc/<pid>/smaps` such a mapping of `/dev/nvidia*` lacks the `ar` flag.
 
 ### Benchmark: a YOLOv8n-shaped network
 
