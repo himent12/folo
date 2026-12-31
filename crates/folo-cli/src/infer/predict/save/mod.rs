@@ -97,6 +97,33 @@ impl Destination {
     }
 }
 
+/// The existing folders that can hold the labels of the images in `folder`: the folder itself, and its `labels`
+/// counterparts when it is below `images`. The name typed for a folder may lack that part or differ from the stored
+/// one, so both count, in any letter case.
+fn label_folders(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for spelled in [std::path::absolute(folder), fs::canonicalize(folder)].into_iter().flatten() {
+        let parts: Vec<_> = spelled.components().map(Component::as_os_str).collect();
+        let images = (0..parts.len()).filter(|&i| parts[i].eq_ignore_ascii_case("images"));
+        let mirrors = images.map(|i| {
+            let mut dir: PathBuf = parts[..i].iter().collect();
+            dir.push("labels");
+            dir.extend(&parts[i + 1..]);
+            dir
+        });
+        for dir in mirrors.chain([spelled.clone()]).filter_map(|dir| fs::canonicalize(dir).ok()) {
+            if !found.contains(&dir) {
+                found.push(dir);
+            }
+        }
+    }
+    found
+}
+
+fn label_in(dir: &Path, image: &Path) -> Option<PathBuf> {
+    Some(dir.join(image.file_name()?).with_extension("txt"))
+}
+
 /// Names that Windows gives to devices, with or without an extension.
 pub(super) fn is_windows_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end();
@@ -278,14 +305,24 @@ impl<'a> Checked<'a> {
 
     /// Predictions must not replace the labels an input was trained with, next to it or in its dataset.
     fn protect_labels(&mut self, images: &'a [(PathBuf, PathBuf)]) {
-        for (src, _) in images {
-            for label in [folo_data::label_path_for(src), src.with_extension("txt")] {
-                // A label can be a link. Keep both the link and the file behind it.
-                if let Ok(target) = fs::canonicalize(&label) {
-                    for path in [label, target] {
-                        let key = self.existing(&path);
-                        self.protect(key, src);
-                    }
+        let mut folders: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+        for (src, _) in images.iter().filter(|(src, _)| image_url(src).is_none()) {
+            let dirs = folders.entry(parent_dir(src)).or_insert_with(|| label_folders(parent_dir(src)));
+            let mut labels: Vec<_> = dirs.iter().filter_map(|dir| label_in(dir, src)).collect();
+            // The labels of a linked image can also belong to its target.
+            if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(real) = fs::canonicalize(src)
+            {
+                labels.extend(label_folders(parent_dir(&real)).iter().filter_map(|dir| label_in(dir, &real)));
+            }
+            for label in labels {
+                if fs::symlink_metadata(&label).is_err() {
+                    continue;
+                }
+                // A label can be a link. Keep the link, even one without a target, and the file behind it.
+                for path in [fs::canonicalize(&label).ok(), Some(label)].into_iter().flatten() {
+                    let key = self.existing(&path);
+                    self.protect(key, src);
                 }
             }
         }
@@ -575,9 +612,11 @@ fn plan_kind(
     let selected = images.iter().step_by(stride).take(limit);
     let fresh = !may_have_dangling_links
         && empty_tree(dir)
-        && selected
-            .clone()
-            .all(|(_, rel)| rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s))));
+        && selected.clone().all(|(_, rel)| {
+            // An empty name would be the folder itself.
+            rel.file_name().is_some()
+                && rel.components().all(|c| matches!(c, Component::Normal(s) if ordinary(s)))
+        });
     let mut checked = (!fresh).then(|| Checked::new(images));
     if let Some(checked) = checked.as_mut().filter(|_| kind == Kind::Label) {
         checked.protect_labels(images);

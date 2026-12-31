@@ -6,6 +6,7 @@ mod parser;
 mod tests;
 
 use std::io::{ErrorKind, Read};
+use std::path::Path;
 use std::time::Instant;
 
 use ureq::ResponseExt;
@@ -76,8 +77,23 @@ fn percent_decode(text: &str, plus_is_space: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Endings of longer names, such as `X-Amz-Signature` and `X-Goog-Credential` in signed cloud storage links.
+const SENSITIVE_QUERY_KEY_ENDINGS: &[&str] =
+    &["signature", "credential", "token", "secret", "password", "key"];
+
 fn is_sensitive_query_key(key: &str) -> bool {
-    SENSITIVE_QUERY_KEYS.contains(&percent_decode_key(key).trim().to_ascii_lowercase().as_str())
+    let key = percent_decode_key(key).trim().to_ascii_lowercase();
+    SENSITIVE_QUERY_KEYS.contains(&key.as_str())
+        || SENSITIVE_QUERY_KEY_ENDINGS.iter().any(|ending| key.ends_with(ending))
+}
+
+/// Replaces the values of sensitive keys in `a=1&b=2`.
+fn redact_pairs(query: &str) -> String {
+    let redact = |pair: &str| match pair.split_once('=') {
+        Some((k, v)) if is_sensitive_query_key(k) && !v.is_empty() => format!("{k}=***"),
+        _ => pair.to_string(),
+    };
+    query.split('&').map(redact).collect::<Vec<_>>().join("&")
 }
 
 fn url_authority_at(without_frag: &str) -> Option<(usize, usize)> {
@@ -98,25 +114,27 @@ pub(super) fn redact_url(url: &str) -> String {
         Some((s, at)) => format!("{}***@{}", &without_frag[..s], &without_frag[at + 1..]),
         None => without_frag.to_string(),
     };
-    if let Some(q) = out.find('?') {
-        let (base, query) = (&out[..q], &out[q + 1..]);
-        let mut redacted_any = false;
-        let pairs: Vec<String> = query
-            .split('&')
-            .map(|pair| match pair.split_once('=') {
-                Some((k, v)) if is_sensitive_query_key(k) && !v.is_empty() => {
-                    redacted_any = true;
-                    format!("{k}=***")
-                }
-                _ => pair.to_string(),
-            })
-            .collect();
-        if redacted_any {
-            out = format!("{base}?{}", pairs.join("&"));
-        }
+    if let Some((base, query)) = out.split_once('?') {
+        out = format!("{base}?{}", redact_pairs(query));
     }
-    out.push_str(frag);
+    if let Some(frag) = frag.strip_prefix('#') {
+        out.push('#');
+        out.push_str(&redact_pairs(frag));
+    }
     out
+}
+
+/// An image URL without its credentials, query values and fragment. Image links are often signed, and the names of
+/// the parameters that sign them depend on the host.
+pub(super) fn redact_image_url(url: &str) -> String {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let Some((base, query)) = without_frag.split_once('?') else { return redact_url(without_frag) };
+    let redact = |pair: &str| match pair.split_once('=') {
+        Some((key, _)) => format!("{key}=***"),
+        None if pair.is_empty() => String::new(),
+        None => "***".to_string(),
+    };
+    format!("{}?{}", redact_url(base), query.split('&').map(redact).collect::<Vec<_>>().join("&"))
 }
 
 /// Extracts non-empty credential / sensitive query values (both raw and percent-decoded) from a URL,
@@ -197,7 +215,7 @@ pub(super) fn redact_urls_in_text(text: &str) -> String {
 
 fn sanitize_connect_error(err: &ureq::Error, raw_url: &str, safe_url: &str) -> String {
     match err {
-        ureq::Error::BadUri(_) => "invalid stream URL".into(),
+        ureq::Error::BadUri(_) => "invalid URL".into(),
         ureq::Error::Timeout(_) => "connection timed out".into(),
         _ => {
             let raw = err.to_string();
@@ -219,12 +237,13 @@ pub(super) fn is_timeout_io(err: &std::io::Error) -> bool {
 
 /// Describe an MJPEG read failure or timeout using the redacted URL and the part being read.
 pub(super) fn read_io_err(prefix: &str, safe_url: &str, noun: &str, e: std::io::Error) -> CliError {
+    let detail = redact_urls_in_text(&e.to_string());
     rt_err(
         "stream_error",
         if is_timeout_io(&e) {
-            format!("{prefix} {safe_url} timed out while waiting for {noun} data: {e}")
+            format!("{prefix} {safe_url} timed out while waiting for {noun} data: {detail}")
         } else {
-            format!("{prefix} {safe_url} read error: {e}")
+            format!("{prefix} {safe_url} read error: {detail}")
         },
     )
 }
@@ -257,8 +276,17 @@ fn url_last_segment(url: &str) -> Option<&str> {
 }
 
 /// The decoded file name of a URL. It can hold any character, so it is not safe as a path.
-pub(super) fn url_file_name(url: &str) -> Option<String> {
+fn url_file_name(url: &str) -> Option<String> {
     url_last_segment(url).map(|segment| percent_decode(segment, false))
+}
+
+/// The stem and extension of the image that a URL names. The stem can still hold any character.
+pub(super) fn url_image_name(url: &str) -> Option<(String, String)> {
+    let name = url_file_name(url)?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    let is_image = ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && folo_data::is_image_path(Path::new(&format!("x.{ext}")));
+    (is_image && !stem.is_empty()).then(|| (stem.to_string(), ext.to_string()))
 }
 
 fn url_has_video_ext(url: &str) -> bool {
@@ -372,7 +400,7 @@ fn read_image_body(reader: impl Read, safe_url: &str, max_bytes: usize) -> Resul
     reader
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| read_io_err("stream", safe_url, "image", e))?;
+        .map_err(|e| read_io_err("image", safe_url, "image", e))?;
     if buf.len() > max_bytes {
         return Err(image_too_large(safe_url, max_bytes));
     }
@@ -385,7 +413,7 @@ const IMAGE_DOWNLOAD_TIMEOUTS: u32 = 8;
 /// Downloads one image, with the size limit and read timeout of a stream frame. File servers often do not know an
 /// image's type, so only a type that names something else is refused.
 pub(super) fn fetch_image(url: &str) -> Result<Vec<u8>, CliError> {
-    let safe_url = redact_url(url);
+    let safe_url = redact_image_url(url);
     let timeout = stream_timeout();
     let max_bytes = frame_byte_limit(MAX_FRAME_BYTES_ENV, DEFAULT_MAX_FRAME_BYTES);
     let agent = crate::weights::download::http_agent(timeout, timeout);

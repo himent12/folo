@@ -8,8 +8,8 @@ use crate::output::ExitCode;
 
 use super::parser::MjpegParser;
 use super::{
-    HttpStreamKind, MjpegSource, extract_url_secrets, parse_content_type, redact_url, redact_urls_in_text,
-    url_file_name, url_has_video_ext,
+    HttpStreamKind, MjpegSource, extract_url_secrets, parse_content_type, redact_image_url, redact_url,
+    redact_urls_in_text, url_file_name, url_has_video_ext, url_image_name,
 };
 
 struct SlowReader {
@@ -238,5 +238,41 @@ fn url_file_name_decodes_the_last_path_segment_only() {
         ("http://h?q=/a.jpg", None),
     ] {
         assert_eq!(url_file_name(url).as_deref(), want, "{url}");
+    }
+}
+
+#[test]
+fn signed_links_and_fragments_are_redacted() {
+    let signed = "https://h/a.jpg?X-Amz-Credential=AKIA&X-Amz-Security-Token=T1&x-goog-signature=S1&w=9#access_token=F1&page=2";
+    assert_eq!(
+        redact_url(signed),
+        "https://h/a.jpg?X-Amz-Credential=***&X-Amz-Security-Token=***&x-goog-signature=***&w=9#access_token=***&page=2"
+    );
+    assert_eq!(extract_url_secrets(signed), ["AKIA", "S1", "T1"]);
+    // An image link shows only the names of its parameters.
+    for (url, want) in [
+        (signed, "https://h/a.jpg?X-Amz-Credential=***&X-Amz-Security-Token=***&x-goog-signature=***&w=***"),
+        ("https://u:p@h/a.jpg?bare&&k=#f", "https://***@h/a.jpg?***&&k=***"),
+        ("https://h/a.jpg#secret", "https://h/a.jpg"),
+        ("https://h/a.jpg", "https://h/a.jpg"),
+    ] {
+        assert_eq!(redact_image_url(url), want);
+    }
+}
+
+#[test]
+fn url_image_name_needs_a_stem_and_an_image_extension() {
+    let split = |stem: &str, ext: &str| Some((stem.to_string(), ext.to_string()));
+    for (url, want) in [
+        ("http://h/a.b.JPG?x=1", split("a.b", "JPG")),
+        ("http://h/...x.png", split("...x", "png")),
+        ("http://h/%2e%2e%2Fup.webp", split("../up", "webp")),
+        ("http://h/.jpg", None),
+        ("http://h/a.jpg%2F", None),
+        ("http://h/a.jpg%2F.", None),
+        ("http://h/a.mjpeg", None),
+        ("http://h/jpg", None),
+    ] {
+        assert_eq!(url_image_name(url), want, "{url}");
     }
 }

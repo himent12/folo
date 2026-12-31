@@ -13,7 +13,7 @@ use crate::output::{CliError, Out, record_path};
 
 use super::super::profile::print_effective_human;
 use super::input::{image_record_path, image_url};
-use super::mjpeg::{fetch_image, url_file_name};
+use super::mjpeg::{fetch_image, url_image_name};
 use super::saver::{Frame, Outputs, Report, Saver};
 use super::sidecar::{Sidecars, safe_name, unique_stems};
 use super::video_writer::VideoWriter;
@@ -67,8 +67,12 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
     }
     let mut out = Images::default();
     for s in sources {
-        if let Some(name) = image_url(s).and_then(url_file_name) {
-            out.paths.push((s.clone(), safe_name(&name).into()));
+        if let Some((stem, ext)) = image_url(s).and_then(url_image_name) {
+            let stem = match safe_name(&stem) {
+                stem if stem.is_empty() => "image".to_string(),
+                stem => stem,
+            };
+            out.paths.push((s.clone(), format!("{stem}.{ext}").into()));
         } else if s.is_dir() {
             let mut ancestors = std::fs::canonicalize(s).into_iter().collect();
             walk(s, s, &mut ancestors, &mut out)
@@ -97,7 +101,7 @@ enum Step<'a> {
 }
 
 /// Reads a file, or downloads an image URL.
-fn read_input(path: &Path) -> Result<folo_data::Image, CliError> {
+pub(super) fn read_input(path: &Path) -> Result<folo_data::Image, CliError> {
     let decoded = match image_url(path) {
         Some(url) => folo_data::decode(&fetch_image(url)?),
         None => folo_data::read_image(path),
@@ -351,6 +355,22 @@ mod tests {
         expected.extend(names.map(|name| (root.join(name), PathBuf::from(name))));
         let found = collect_images(&[explicit, root]).unwrap();
         assert_eq!(found.paths, expected);
+    }
+
+    #[test]
+    fn image_urls_get_a_name_inside_the_output_folder() {
+        let (dots, long) = (".".repeat(300), "x".repeat(300));
+        for (url, want) in [
+            ("http://h/a/b%20c.JPG?w=1".to_string(), "b c.JPG".to_string()),
+            ("http://h/%2e%2e%2Fup.png".into(), ".._up.png".into()),
+            // Nothing is left of these stems, and the long one keeps its extension.
+            (format!("http://h/{dots}x.jpg"), "image.jpg".into()),
+            ("http://h/%20.webp".into(), "image.webp".into()),
+            (format!("http://h/1.0-{long}.png"), format!("1.0-{}.png", &long[..196])),
+        ] {
+            let found = collect_images(&[PathBuf::from(&url)]).unwrap();
+            assert_eq!(found.paths, [(PathBuf::from(url), PathBuf::from(want))]);
+        }
     }
 
     #[cfg(windows)]

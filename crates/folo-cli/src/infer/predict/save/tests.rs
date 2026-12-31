@@ -282,16 +282,18 @@ fn label_files_are_numbered_and_never_replace_the_labels_of_an_input() {
         );
     }
 
-    // The same for a label that is a link to a file elsewhere.
-    let link = root.join("flat/c.txt");
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink("b.txt", &link).is_ok();
-    // Windows allows this only with a privilege.
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_file("b.txt", &link).is_ok();
-    if linked {
-        fs::write(root.join("flat/c.jpg"), b"original").unwrap();
-        assert_eq!(planned("flat", &images(&["flat/c.jpg"])).unwrap_err().code, "usage");
+    // The same for a label that is a link to a file elsewhere, which does not have to exist.
+    for (image, target) in [("flat/c.jpg", "b.txt"), ("flat/d.jpg", "missing.txt")] {
+        let link = root.join(image).with_extension("txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target, &link).is_ok();
+        // Windows allows this only with a privilege.
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(target, &link).is_ok();
+        if linked {
+            fs::write(root.join(image), b"original").unwrap();
+            assert_eq!(planned("flat", &images(&[image])).unwrap_err().code, "usage", "{image}");
+        }
     }
 }
 

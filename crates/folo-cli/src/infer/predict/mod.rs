@@ -308,9 +308,7 @@ fn save_frame<'a>(
     draw(canvas, tracks, detections);
     if let Some((dst, format)) = destination {
         ensure_parent(dst).map_err(|e| save_error(dst, e))?;
-        let copy = stage_copy(canvas, dst, format)?;
-        files.publish()?;
-        copy.publish(dst).map_err(|e| save_error(dst, e))?;
+        files.publish(stage_copy(canvas, dst, format)?, dst)?;
     }
     if let Some(writer) = video {
         writer.write_frame(canvas)?;
@@ -746,7 +744,7 @@ fn setup_images_session(
     }
     let _ = crate::weights::resolve(&args.model)?;
     let images = collect_images(&args.sources)?;
-    let probe = images.paths.iter().find_map(|(p, _)| folo_data::read_image(p).ok());
+    let probe = images.paths.iter().find_map(|(p, _)| images::read_input(p).ok());
     let session = setup_session(args, prepared, probe, out)?;
     Ok((session, images))
 }

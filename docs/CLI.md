@@ -296,7 +296,14 @@ cannot be read gets none. A `--save` folder where a label file would replace an 
 Crops show the input without annotations. `<box>` is the index of the box in the record's `boxes`, and a box outside
 the image has no crop. Characters that are not valid in a file name become `_` in the class folder. Crops are never
 written to a folder that holds inputs. Neither option removes files of an earlier run, so use a new folder when the
-detections can change. Labels and crops appear only when complete, before the annotated copy of their image.
+detections can change.
+
+Each file appears only when complete, first the labels and crops and then the annotated copy. A folder that is in the
+place of one of them stops the command before anything of that image is replaced. After another write error, such as a
+file that a different program holds open, some of that image's files can already be new.
+
+The labels of input images are protected, but a video or stream has none: do not save into a dataset that has its own
+`labels/frame_000000.txt`.
 
 ### Measuring folder throughput
 
@@ -339,7 +346,8 @@ file, so it can be mixed with files and folders. The download follows redirects.
 `FOLO_MJPEG_MAX_FRAME_BYTES` (32 MiB) and the read timeout `FOLO_STREAM_TIMEOUT_MS` (15 s) with streams, and ends
 after eight times that timeout. A failed download is an `error` record with `stream_error` or `payload_too_large`,
 and the other images still run. Every other HTTP URL is a stream, so a camera whose MJPEG stream ends in `.jpg`
-needs a different URL. Records and messages never show credentials or tokens from the URL.
+needs a different URL. Records and messages show an image URL without its credentials, query values and fragment, so a
+signed link stays private. With `--budget-ms` the first image can be downloaded twice, once to measure with.
 
 **Webcams.** A number from 0 to 255 opens that camera through `ffmpeg`, unless a file or folder has this
 name. It runs until Ctrl+C or `--max-frames` and is called `webcam:0`

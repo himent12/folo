@@ -102,13 +102,12 @@ fn is_http(scheme: &str) -> bool {
 /// are streams.
 pub(super) fn image_url(source: &Path) -> Option<&str> {
     let url = source.to_str()?;
-    (url_scheme(url).is_some_and(is_http) && folo_data::is_image_path(Path::new(&mjpeg::url_file_name(url)?)))
-        .then_some(url)
+    (url_scheme(url).is_some_and(is_http) && mjpeg::url_image_name(url).is_some()).then_some(url)
 }
 
 /// How records and messages name an input image, without the secrets a URL can hold.
 pub(super) fn image_record_path(source: &Path) -> String {
-    image_url(source).map_or_else(|| record_path(source), mjpeg::redact_url)
+    image_url(source).map_or_else(|| record_path(source), mjpeg::redact_image_url)
 }
 
 fn webcam_index(source: &str) -> Option<u32> {
@@ -232,14 +231,20 @@ mod tests {
         for url in ["http://h/a.jpg", "HTTPS://h/x/B.PNG?width=9&t=.mp4", "http://u:p@h:8/a%20b.webp#top"] {
             assert_eq!(image_url(Path::new(url)), Some(url));
         }
-        for other in
-            ["http://h/live.mjpeg", "http://h/cam?file=a.jpg", "http://h.jpg", "rtsp://h/a.jpg", "a.jpg"]
-        {
+        for other in [
+            "http://h/live.mjpeg",
+            "http://h/.jpg",
+            "http://h/a.jpg%2F",
+            "http://h/cam?file=a.jpg",
+            "http://h.jpg",
+            "rtsp://h/a.jpg",
+            "a.jpg",
+        ] {
             assert_eq!(image_url(Path::new(other)), None, "{other}");
         }
         assert_eq!(
             image_record_path(Path::new("https://me:pw@h/a.jpg?token=t&w=1")),
-            "https://***@h/a.jpg?token=***&w=1"
+            "https://***@h/a.jpg?token=***&w=***"
         );
     }
 

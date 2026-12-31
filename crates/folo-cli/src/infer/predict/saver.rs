@@ -280,8 +280,7 @@ impl<'a> Saver<'a> {
             let path = copy.destination.output()?;
             copy.label.map(Destination::output).transpose()?;
             let staged = staged?;
-            staged.files.publish()?;
-            staged.copy.publish(path).map_err(|e| save_error(path, e))?;
+            staged.files.publish(staged.copy, path)?;
             if let Some((video, pixels)) = self.video.as_mut().zip(staged.pixels) {
                 video.write_frame(&pixels)?;
             }

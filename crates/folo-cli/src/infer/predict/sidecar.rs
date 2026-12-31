@@ -17,16 +17,22 @@ use crate::cli::PredictArgs;
 use crate::output::{CliError, record_path};
 use crate::output_file::{StagedFile, ensure_parent, parent_dir};
 
-/// Long enough for any real class, short enough for every file system.
-const MAX_NAME_CHARS: usize = 100;
+/// Linux allows 255 bytes for a whole name, with the number and extension that follow.
+const MAX_NAME_BYTES: usize = 200;
 
 /// A name from outside (a class, a URL) as one path component that is valid on every system. It is empty when
 /// nothing usable is left.
 pub(super) fn safe_name(name: &str) -> String {
     let clean = |c: char| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c };
-    let name: String = name.trim_start().chars().map(clean).take(MAX_NAME_CHARS).collect();
+    let mut safe = String::new();
+    for c in name.trim_start().chars().map(clean) {
+        if safe.len() + c.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        safe.push(c);
+    }
     // Windows drops trailing dots and spaces, which also covers `.` and `..`.
-    let name = name.trim_end_matches(['.', ' ']);
+    let name = safe.trim_end_matches(['.', ' ']);
     if is_windows_device_name(name) { format!("_{name}") } else { name.to_string() }
 }
 
@@ -230,8 +236,16 @@ impl ImageFiles {
 }
 
 impl StagedFiles {
-    pub(super) fn publish(self) -> Result<(), CliError> {
-        self.0.into_iter().try_for_each(|(file, path)| file.publish(&path).map_err(|e| save_error(&path, e)))
+    /// Gives the labels and crops their names, then the annotated copy at `dst`. A folder in the place of any file
+    /// is found before the first one is replaced.
+    pub(super) fn publish(self, copy: StagedFile, dst: &Path) -> Result<(), CliError> {
+        let all = || self.0.iter().map(|(_, path)| path.as_path()).chain([dst]);
+        if let Some(path) = all().find(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())) {
+            return Err(save_error(path, "a folder has this name"));
+        }
+        let publish = |file: StagedFile, path: &Path| file.publish(path).map_err(|e| save_error(path, e));
+        self.0.into_iter().try_for_each(|(file, path)| publish(file, &path))?;
+        publish(copy, dst)
     }
 }
 
@@ -355,7 +369,9 @@ mod tests {
             assert_eq!(safe, want, "{name:?}");
             assert!(Path::new(&safe).components().all(|c| matches!(c, Component::Normal(_))), "{name:?}");
         }
-        assert_eq!(safe_name(&"é".repeat(300)).chars().count(), MAX_NAME_CHARS);
+        // The cut never splits a character.
+        assert_eq!(safe_name(&"é".repeat(300)), "é".repeat(100));
+        assert_eq!(safe_name(&"猫".repeat(300)), "猫".repeat(66));
     }
 
     #[test]
@@ -436,7 +452,19 @@ mod tests {
         drop(files.stage(&image).unwrap());
         let crops = dir.join("out/crops/.._up/sub");
         assert_eq!(std::fs::read_dir(&crops).unwrap().count(), 0);
-        files.stage(&image).unwrap().publish().unwrap();
+        let copy = dir.join("out/copy.png");
+        let publish = || files.stage(&image)?.publish(StagedFile::write(&copy, b"copy").unwrap(), &copy);
+        // A folder in the way of the last crop, or of the copy, leaves every file as it was.
+        for blocked in [dir.join("out/crops/class7/sub/v1.2_3.png"), copy.clone()] {
+            std::fs::create_dir(&blocked).unwrap();
+            let e = publish().unwrap_err();
+            assert!(e.code == "io_error" && e.message.ends_with("a folder has this name"), "{}", e.message);
+            assert_eq!(std::fs::read_dir(&crops).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(dir.join("out/labels/sub")).unwrap().count(), 0);
+            std::fs::remove_dir(&blocked).unwrap();
+        }
+        publish().unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"copy");
         let saved = folo_data::read_image(&crops.join("v1.2_2.png")).unwrap();
         assert_eq!(saved, crop(&image, [1, 1, 3, 3]));
         let label = std::fs::read_to_string(dir.join("out/labels/sub/v1.2.txt")).unwrap();

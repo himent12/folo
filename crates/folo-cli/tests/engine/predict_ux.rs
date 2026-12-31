@@ -1,6 +1,7 @@
 //! Everyday options of `folo predict`: class filters, class-agnostic NMS, label and crop files, globs, webcams
 //! and image URLs.
 
+use std::io::{Read, Write};
 use std::path::Path;
 
 use folo_test_support::TestDir;
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::common::{
     Cli, DirLink, assert_described_args, assert_match, assert_no_temp_files, assert_omits, events_of,
-    run_cmd_json, s, spawn_http_once, tiny_model, varr, vf, vs, vu,
+    folo_cmd, run_cmd_json, s, spawn_http_once, tiny_model, varr, vf, vs, vu,
 };
 use super::infer::save_fixture;
 use super::video::FakeFfmpeg;
@@ -170,6 +171,16 @@ fn labels_and_crops_match_the_records_of_an_image_folder() {
         }
     }
 
+    // A folder in the way of a crop stops the command before it replaces the label.
+    std::fs::write(t.join("one/labels/a.txt"), b"old").unwrap();
+    let blocked = t.lines(&format!("{command} --save @other"))[0]["crops"][1].clone();
+    let blocked = vs(&blocked).replace("/other/", "/one/");
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    t.err_msg(1, "io_error", "a folder has this name", &format!("{command} --save @one"));
+    assert_eq!(std::fs::read(t.join("one/labels/a.txt")).unwrap(), b"old");
+    assert_no_temp_files(&t.join("one/labels"));
+
     // An image without boxes still gets a label file, so it counts as labeled.
     let lines = t.lines("predict --model @model.folo @in/a.png --conf 1 --save @none --save-txt --save-crop");
     assert_eq!(std::fs::read(t.join("none/labels/a.txt")).unwrap(), b"");
@@ -201,6 +212,21 @@ fn labels_never_replace_the_labels_of_the_inputs() {
     let _link = DirLink::new(&t.join("set/labels"), t.join("out/labels"));
     t.err_msg(2, "usage", "or its label file", &format!("{command} @out --save-txt"));
     assert_eq!(std::fs::read(t.join("set/labels/x.txt")).unwrap(), b"0 0.5 0.5 1 1\n");
+    // However the image is named: from inside its folder, and in another letter case where the disk ignores it.
+    let from = |folder: &str, source: &str| {
+        let mut cmd = folo_cmd();
+        cmd.current_dir(t.join(folder)).args(["predict", "--json", "--device", "cpu", "--conf", "0", source]);
+        cmd.args(["--model", s(&t.join("model.folo")), "--save", s(&t.join("out")), "--save-txt"]);
+        let (code, lines, human) = run_cmd_json(&mut cmd);
+        assert_eq!((code, vs(&lines[0]["error"]["code"])), (2, "usage"), "{folder} {source}: {human}");
+        assert_eq!(std::fs::read(t.join("set/labels/x.txt")).unwrap(), b"0 0.5 0.5 1 1\n");
+    };
+    from("set/images", "x.png");
+    from("set/images", ".");
+    from("set", "images/x.png");
+    if t.join("set/IMAGES").exists() {
+        from("set", "IMAGES/x.png");
+    }
     // The annotated copy alone is no danger to them.
     t.ok(&format!("{command} @out"));
 }
@@ -312,6 +338,24 @@ fn image_urls_are_downloaded_like_files() {
     assert!(vs(&lines[0]["saved"]).ends_with("out/.._cam.png"), "{}", lines[0]);
     assert!(t.join("out/.._cam.png").is_file() && t.join("out/labels/.._cam.txt").is_file());
     assert!(!t.join("cam.png").exists());
+
+    // Signed links and fragments stay out of every output too, and `--budget-ms` measures with the image itself.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/s.png?X-Amz-Signature=sig7&w=8#frag6", listener.local_addr().unwrap());
+    let response = http_response("200 OK", "image/png", &png);
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let mut stream = listener.accept().unwrap().0;
+            let _ = stream.read(&mut [0; 2048]);
+            stream.write_all(&response).unwrap();
+        }
+    });
+    let (code, lines, human) = t.run(&format!("{command} {url} --budget-ms 100000"));
+    assert_eq!(code, 0, "{human}");
+    server.join().unwrap();
+    assert_eq!(lines[0]["profile"]["probe_source"], "image", "{}", lines[0]);
+    assert!(vs(&lines[1]["file"]).ends_with("/s.png?X-Amz-Signature=***&w=***"), "{}", lines[1]);
+    assert!(["sig7", "frag6"].iter().all(|secret| !human.contains(secret)), "{human}");
 
     // A failed download does not stop the other images.
     let (url, server) = spawn_http_once("/gone.jpg", http_response("404 Not Found", "text/plain", b"no"));
