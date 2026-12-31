@@ -4,7 +4,9 @@ use folo_core::{DType, Tensor, no_grad};
 use folo_nn::{Conv2d, Conv2dConfig, Linear};
 
 use super::*;
-use crate::test_util::{assert_all_params_finite_nonzero, assert_tensors_close, f32v, max_abs_diff};
+use crate::test_util::{
+    assert_param_grads_match_finite_differences, assert_tensors_close, f32v, max_abs_diff,
+};
 
 const TINY: ConvNeXtSpec = ConvNeXtSpec { name: "custom", dims: [4, 8, 8, 16], depths: [1, 1, 2, 1] };
 const OUT: [usize; 4] = [8, 16, 16, 16];
@@ -27,7 +29,6 @@ fn block_gradients_match_finite_differences_for_the_input_and_every_parameter() 
     let (dim, hw) = (6usize, (5usize, 4usize));
     let mut rng = Rng::seed(3);
     let mut randn = |shape: &[usize], std: f32| Tensor::randn(shape, 0.0, std, &mut rng);
-    let weights = randn(&[2, hw.0 * hw.1, dim], 1.0);
     let inputs = [
         randn(&[2, hw.0 * hw.1, dim], 0.8),
         randn(&[dim, 1, 7, 7], 0.3),
@@ -41,7 +42,7 @@ fn block_gradients_match_finite_differences_for_the_input_and_every_parameter() 
         randn(&[dim], 0.5),
     ];
     let cfg = Conv2dConfig::new(dim, dim, 7).padding(3).groups(dim).bias(true);
-    let loss = |xs: &[Tensor]| -> folo_core::Result<Tensor> {
+    let run = |xs: &[Tensor]| -> folo_core::Result<Tensor> {
         let [x, dw, dwb, nw, nb, w1, b1, w2, b2, gamma] = xs else { unreachable!("ten inputs") };
         let blk = ConvNeXtBlock {
             dwconv: Conv2d::from_tensors(cfg, dw.clone(), Some(dwb.clone())).map_err(autograd_err)?,
@@ -52,10 +53,11 @@ fn block_gradients_match_finite_differences_for_the_input_and_every_parameter() 
             gamma: gamma.clone(),
             dim,
         };
-        blk.forward_tokens(x, hw, DType::F32).map_err(autograd_err)?.mul(&weights)?.mean_all()
+        blk.forward_tokens(x, hw, DType::F32).map_err(autograd_err)
     };
-    let opts = GradCheck { eps: 5e-3, atol: 2e-3, rtol: 2e-2, max_checks: 24, seed: 5 };
-    grad_check_with(loss, &inputs, &opts).unwrap();
+    // `grad_check_with` weights every output element itself. A mean here would shrink the gradients below `atol`.
+    let opts = GradCheck { eps: 5e-3, atol: 2e-3, rtol: 1e-2, max_checks: 24, seed: 5 };
+    grad_check_with(run, &inputs, &opts).unwrap();
 }
 
 #[test]
@@ -96,30 +98,31 @@ fn pyramid_shapes_gradients_checkpointing_and_fusion_agree() {
     }
 
     let x = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng);
-    let probes: Vec<Tensor> =
-        [vec![1, 8, 8, 8], vec![1, 16, 4, 4], vec![1, 16, 2, 2], vec![1, 16, 1, 1], vec![1, 8]]
-            .into_iter()
-            .map(|s| Tensor::randn(s, 0.0, 1.0, &mut rng))
-            .collect();
-    let loss = |bb: &ConvNeXtBackbone, x: &Tensor| -> folo_core::Result<Tensor> {
+    // All five outputs in one vector.
+    let run = |bb: &ConvNeXtBackbone, x: &Tensor| -> folo_core::Result<Tensor> {
         let (p2, p3, p4, p5, gs) = bb.forward_pyramid(x).map_err(autograd_err)?;
-        let mut total = Tensor::zeros([1]).sum_all()?;
-        for (p, w) in [p2, p3, p4, p5, gs].iter().zip(&probes) {
-            total = total.add(&p.mul(w)?.mean_all()?)?;
-        }
-        Ok(total)
+        let flat =
+            [p2, p3, p4, p5, gs].iter().map(Tensor::flatten_all).collect::<folo_core::Result<Vec<_>>>()?;
+        Tensor::cat(&flat, 0)
     };
-    let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 24, seed: 7 };
-    grad_check_with(|xs| loss(&bb, &xs[0]), std::slice::from_ref(&x), &opts).unwrap();
+    let opts = GradCheck { eps: 5e-3, atol: 4e-3, rtol: 2e-2, max_checks: 24, seed: 7 };
+    grad_check_with(|xs| run(&bb, &xs[0]), std::slice::from_ref(&x), &opts).unwrap();
+    let opts = GradCheck { max_checks: 3, ..opts };
+    assert_param_grads_match_finite_differences(&bb, || run(&bb, &x), &opts);
 
-    let grads = loss(&bb, &x).unwrap().backward().unwrap();
-    assert_all_params_finite_nonzero(&bb, &grads, 0.0);
+    let backward = |bb: &ConvNeXtBackbone| {
+        let y = run(bb, &x).unwrap();
+        let weights = Tensor::randn(y.shape().clone(), 0.0, 1.0, &mut Rng::seed(43));
+        y.mul(&weights).unwrap().sum_all().unwrap().backward().unwrap()
+    };
+    let grads = backward(&bb);
     bb.set_grad_checkpoint(true);
     assert!(bb.grad_checkpoint());
-    let ckpt = loss(&bb, &x).unwrap().backward().unwrap();
+    let ckpt = backward(&bb);
     for (name, p) in bb.named_parameters() {
-        let d = max_abs_diff(&f32v(grads.get(&p).unwrap()), &f32v(ckpt.get(&p).unwrap()));
-        assert!(d < 1e-6, "checkpointed gradient of `{name}` differs by {d}");
+        let (g, c) = (f32v(grads.get(&p).unwrap()), f32v(ckpt.get(&p).unwrap()));
+        let (d, peak) = (max_abs_diff(&g, &c), g.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        assert!(d <= 1e-5 * peak, "checkpointed gradient of `{name}` differs by {d} (largest {peak})");
     }
 
     let _g = no_grad();

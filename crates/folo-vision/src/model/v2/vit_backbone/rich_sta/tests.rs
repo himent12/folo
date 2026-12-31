@@ -4,7 +4,7 @@ use folo_core::{Tensor, no_grad};
 
 use super::super::{VitBackboneSpec, VitStaBackbone};
 use super::*;
-use crate::test_util::{assert_all_params_finite_nonzero, assert_tensors_close, f32v};
+use crate::test_util::{assert_param_grads_match_finite_differences, assert_tensors_close, f32v};
 
 const OUT: [usize; 4] = [8, 16, 16, 16];
 
@@ -42,7 +42,7 @@ fn outputs(bb: &VitStaBackbone, x: &Tensor) -> [Tensor; 5] {
 }
 
 #[test]
-fn rich_blocks_match_finite_differences_and_train_every_parameter() {
+fn rich_block_gradients_match_finite_differences_for_the_inputs_and_every_parameter() {
     let mut rng = Rng::seed(9);
     let block = RichStaBlock::new(6, &mut Init::new(&mut rng));
     let inject = RichStaInject::new(4, 6, &mut Init::new(&mut rng));
@@ -52,28 +52,14 @@ fn rich_blocks_match_finite_differences_and_train_every_parameter() {
     inject.eval();
     let x8 = Tensor::randn([2, 6, 5, 4], 0.0, 0.8, &mut rng);
     let x4 = Tensor::randn([2, 4, 10, 8], 0.0, 0.8, &mut rng);
-    let probe = Tensor::randn([2, 6, 5, 4], 0.0, 1.0, &mut rng);
-    let read = |y: Result<Tensor>| y.map_err(autograd_err)?.mul(&probe)?.mean_all();
-    let opts = GradCheck { eps: 5e-3, atol: 2e-3, rtol: 2e-2, max_checks: 32, seed: 3 };
-    grad_check_with(|xs| read(block.forward(&xs[0])), std::slice::from_ref(&x8), &opts).unwrap();
-    grad_check_with(|xs| read(inject.forward(&xs[0], &xs[1])), &[x4.clone(), x8.clone()], &opts).unwrap();
-
-    let grads = read(block.forward(&x8)).unwrap().backward().unwrap();
-    assert_all_params_finite_nonzero(&block, &grads, 0.0);
-    let grads = read(inject.forward(&x4, &x8)).unwrap().backward().unwrap();
-    assert_all_params_finite_nonzero(&inject, &grads, 0.0);
-    // The scale itself matches a central difference as well.
-    let gamma = inject.gamma.as_ref().unwrap();
-    let base = f32v(gamma);
-    let eval = |d: f32| {
-        let v: Vec<f32> = base.iter().enumerate().map(|(i, g)| if i == 2 { g + d } else { *g }).collect();
-        let _g = no_grad();
-        folo_nn::init::copy_(gamma, &Tensor::from_vec(v, [6]).unwrap()).unwrap();
-        f32v(&read(inject.forward(&x4, &x8)).unwrap())[0]
-    };
-    let numeric = (eval(0.05) - eval(-0.05)) / 0.1;
-    let analytic = f32v(grads.get(gamma).unwrap())[2];
-    assert!((numeric - analytic).abs() < 1e-3 + 2e-2 * analytic.abs(), "{numeric} vs {analytic}");
+    let run = |y: Result<Tensor>| y.map_err(autograd_err);
+    let opts = GradCheck { eps: 5e-3, atol: 2e-3, rtol: 1e-2, max_checks: 32, seed: 3 };
+    grad_check_with(|xs| run(block.forward(&xs[0])), std::slice::from_ref(&x8), &opts).unwrap();
+    grad_check_with(|xs| run(inject.forward(&xs[0], &xs[1])), &[x4.clone(), x8.clone()], &opts).unwrap();
+    // Every weight, BatchNorm scale and shift, and `gamma`.
+    let opts = GradCheck { max_checks: 8, ..opts };
+    assert_param_grads_match_finite_differences(&block, || run(block.forward(&x8)), &opts);
+    assert_param_grads_match_finite_differences(&inject, || run(inject.forward(&x4, &x8)), &opts);
 }
 
 #[test]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -58,6 +59,10 @@ def synthetic(fmt: str, dims=DIMS, depths=DEPTHS) -> dict[str, np.ndarray]:
     pair("convnext.layernorm" if hf else "head.norm", dims[3])
     pair("classifier" if hf else "head.fc", 10, dims[3])
     return state
+
+
+def temp_dir() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(prefix="folo-convert-test-", dir=os.environ.get("FOLO_TEST_TMP") or None)
 
 
 def convert(state, **kwargs):
@@ -141,7 +146,7 @@ class TestCommandLine(unittest.TestCase):
 
     def test_convnext_file(self):
         small = mock.patch.dict(conv.CONVNEXT_SPECS["convnext_t"], {"dims": DIMS, "depths": DEPTHS})
-        with small, tempfile.TemporaryDirectory() as tmp:
+        with small, temp_dir() as tmp:
             src, out = Path(tmp) / "model.safetensors", Path(tmp) / "out.folo"
             conv.vit.write_folo_safetensors(src, {}, synthetic("hf"))
             (Path(tmp) / "config.json").write_text(
@@ -165,7 +170,7 @@ class TestCommandLine(unittest.TestCase):
 
     def test_only_a_standard_file_name_uses_the_configs_beside_it(self):
         small = mock.patch.dict(conv.CONVNEXT_SPECS["convnext_t"], {"dims": DIMS, "depths": DEPTHS})
-        with small, tempfile.TemporaryDirectory() as tmp:
+        with small, temp_dir() as tmp:
             config = {"image_mean": [0.0, 0.0, 0.0], "image_std": [1.0, 1.0, 1.0], "do_normalize": True}
             (Path(tmp) / "preprocessor_config.json").write_text(json.dumps(config))
             out = Path(tmp) / "out.folo"
@@ -203,7 +208,7 @@ class TestCommandLine(unittest.TestCase):
             conv.parse_args(argv)
 
     def test_a_download_needs_exactly_one_accepted_license_at_a_pinned_revision(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_dir() as tmp:
             (Path(tmp) / "model.safetensors").touch()
             hub = mock.MagicMock()
             hub.snapshot_download.return_value = tmp

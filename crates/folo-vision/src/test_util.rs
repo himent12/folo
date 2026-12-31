@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use folo_core::rng::Rng;
+use folo_core::testing::GradCheck;
 use folo_core::{DType, Device, Grads, Tensor, no_grad};
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_data::{Dataset, Split};
@@ -57,6 +58,56 @@ pub(crate) fn assert_all_params_finite_nonzero(m: &dyn Module, grads: &Grads, mi
             vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > min_abs),
             "non-finite or zero grad on {name}"
         );
+    }
+}
+
+/// Compare the autograd gradient of every parameter of `m` with central finite differences of `f`, which must run `m`.
+///
+/// Like [`grad_check_with`](folo_core::testing::grad_check_with), this weights every output element at random, so `f`
+/// returns its outputs as they are: a mean would shrink the gradients below `atol`. A parameter whose largest gradient
+/// is not well above `atol` fails, because a wrong gradient could pass there.
+pub(crate) fn assert_param_grads_match_finite_differences(
+    m: &dyn Module,
+    f: impl Fn() -> folo_core::Result<Tensor>,
+    opts: &GradCheck,
+) {
+    let mut rng = Rng::seed(opts.seed);
+    let y = f().unwrap();
+    let weights = Tensor::rand_uniform(y.shape().clone(), -1.0, 1.0, &mut rng);
+    let grads = y.mul(&weights).unwrap().sum_all().unwrap().backward().unwrap();
+    drop(y);
+    let weights = f32v(&weights);
+    let loss = || -> f64 {
+        let _g = no_grad();
+        f32v(&f().unwrap()).iter().zip(&weights).map(|(&y, &w)| f64::from(y) * f64::from(w)).sum()
+    };
+    for (name, p) in m.named_parameters() {
+        let base = f32v(&p);
+        let analytic = f32v(grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}")));
+        let largest =
+            (0..base.len()).max_by(|&a, &b| analytic[a].abs().total_cmp(&analytic[b].abs())).unwrap();
+        let peak = f64::from(analytic[largest].abs());
+        assert!(peak > 5.0 * opts.atol, "the gradient of {name} is too small to check: {peak}");
+        let mut elems: Vec<usize> = (0..base.len()).collect();
+        rng.shuffle(&mut elems);
+        elems.truncate(opts.max_checks);
+        elems.push(largest);
+        let write = |v: Vec<f32>| init::copy_(&p, &Tensor::from_vec(v, p.shape()).unwrap()).unwrap();
+        for e in elems {
+            let probe = |delta: f64| {
+                let mut v = base.clone();
+                v[e] = (f64::from(v[e]) + delta) as f32;
+                write(v);
+                loss()
+            };
+            let (numeric, a) =
+                ((probe(opts.eps) - probe(-opts.eps)) / (2.0 * opts.eps), f64::from(analytic[e]));
+            assert!(
+                (a - numeric).abs() <= opts.atol + opts.rtol * a.abs().max(numeric.abs()),
+                "{name}[{e}]: analytic {a:.6} vs numeric {numeric:.6}"
+            );
+        }
+        write(base);
     }
 }
 
