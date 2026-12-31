@@ -12,7 +12,9 @@ pub(super) const ANCHORS: &str = "decode.anchors";
 pub(super) const STRIDES: &str = "decode.strides";
 
 impl Graph {
-    fn anchors(
+    /// Anchor centres `[2, A]` in grid units and strides `[1, A]`: constants for a fixed input size, computed from the
+    /// feature shapes for a dynamic one.
+    pub(super) fn anchors(
         &mut self,
         strides: &[u32],
         anchors: Option<&Anchors>,
@@ -64,6 +66,17 @@ impl Graph {
         (self.concat(ANCHORS, &pts, 1), self.concat(STRIDES, &strides_out, 1))
     }
 
+    /// The DFL expectation of each side, `[B, 4, A]` in grid units and `F32`.
+    pub(super) fn distances(&mut self, reg_max: usize, boxes: &str) -> String {
+        let box_in = self.cast_if_half("decode.box_f32", boxes, DataType::Float);
+        let logits = self.reshape("decode.dfl_logits", &box_in, &[0, 4, reg_max as i64, -1]);
+        let prob = self.softmax("decode.dfl_softmax", &logits, 2);
+        let bins: Vec<f32> = (0..reg_max).map(|i| i as f32).collect();
+        let proj = self.f32_init("decode.dfl_bins", &[1, 1, reg_max, 1], &bins);
+        let weighted = self.mul("decode.dfl_weighted", &prob, &proj);
+        self.reduce_sum("decode.dfl_dist", &weighted, &[2], false)
+    }
+
     pub(super) fn decode(
         &mut self,
         cfg: &crate::model::ModelConfig,
@@ -74,13 +87,7 @@ impl Graph {
         f32_output: bool,
     ) -> String {
         let half = self.is_half();
-        let box_in = self.cast_if(half, "decode.box_f32", &head.boxes, DataType::Float);
-        let logits = self.reshape("decode.dfl_logits", &box_in, &[0, 4, reg_max as i64, -1]);
-        let prob = self.softmax("decode.dfl_softmax", &logits, 2);
-        let bins: Vec<f32> = (0..reg_max).map(|i| i as f32).collect();
-        let proj = self.f32_init("decode.dfl_bins", &[1, 1, reg_max, 1], &bins);
-        let weighted = self.mul("decode.dfl_weighted", &prob, &proj);
-        let dist = self.reduce_sum("decode.dfl_dist", &weighted, &[2], false);
+        let dist = self.distances(reg_max, &head.boxes);
         let [lt, rb] = self.split_n("decode.ltrb", &dist, &[2, 2], 1);
         let (points, strides) = self.anchors(&cfg.strides, anchors, feats);
         let x1y1 = self.sub("decode.x1y1_cells", &points, &lt);
@@ -118,9 +125,10 @@ impl Graph {
         self.concat("decode.channels", &[&boxes, &scores], 1)
     }
 
-    pub(super) fn topk(&mut self, all: &str, nc: usize, opts: &OnnxOptions) {
+    /// The NMS-free output `detections: [B, K, n_box + 2]` from `[B, n_box + nc, A]`: box, score, class.
+    pub(super) fn topk(&mut self, all: &str, n_box: usize, nc: usize, opts: &OnnxOptions) {
         let dets = self.transpose("e2e.anchor_major", all, &[0, 2, 1]);
-        let [_, scores] = self.split_n("e2e.split_anchors", &dets, &[4, nc as i64], 2);
+        let [_, scores] = self.split_n("e2e.split_anchors", &dets, &[n_box as i64, nc as i64], 2);
         let best = self.node(
             "ReduceMax",
             "e2e.best_score",
@@ -147,7 +155,7 @@ impl Graph {
         };
         let [_, anchors] = top(self, "e2e.top_anchors", &best);
         let sel = gather(self, "e2e.selected", &dets, &anchors);
-        let [sel_boxes, sel_scores] = self.split_n("e2e.split_selected", &sel, &[4, nc as i64], 2);
+        let [sel_boxes, sel_scores] = self.split_n("e2e.split_selected", &sel, &[n_box as i64, nc as i64], 2);
         let flat = self.reshape("e2e.pairs", &sel_scores, &[0, -1]);
         let [score, pair] = top(self, "e2e.top_pairs", &flat);
         let ncs = self.i64_const(&[nc as i64], true);

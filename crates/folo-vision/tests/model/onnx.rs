@@ -29,6 +29,17 @@ pub(super) fn required() -> bool {
     std::env::var("FOLO_ONNX_REQUIRED").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
+/// The Python that runs exported graphs. `None` skips the test, which `FOLO_ONNX_REQUIRED` turns into a failure.
+pub(super) fn python_or_skip() -> Option<std::path::PathBuf> {
+    let py = onnx_python();
+    if py.is_none() {
+        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or create the venv at D:/folo-venvs/onnx)";
+        assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
+        eprintln!("skipped: {why}");
+    }
+    py
+}
+
 #[test]
 fn onnx_dynamic_axes_v2_scales_variants_and_file_metadata() {
     // V1 independent DynamicAxes
@@ -453,12 +464,7 @@ pub(super) fn run_onnx_check(py: &std::path::Path, dir: &Path, cases: Vec<Value>
 
 #[test]
 fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
-    let Some(py) = onnx_python() else {
-        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or create the venv at D:/folo-venvs/onnx)";
-        assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
-        eprintln!("skipped: {why}");
-        return;
-    };
+    let Some(py) = python_or_skip() else { return };
     let (dir, mut cases, mut rng) = (TestDir::new("vision-onnx-v2"), Vec::new(), CoreRng::seed(77));
     let mut u = |dims: [usize; 4]| Tensor::rand_uniform(dims, 0.0, 1.0, &mut rng);
 

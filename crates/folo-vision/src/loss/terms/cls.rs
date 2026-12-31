@@ -246,7 +246,7 @@ fn fused_cls_sum_cpu(
     })
 }
 
-pub(super) fn cls_loss_sum(
+pub(crate) fn cls_loss_sum(
     cls_raw: &Tensor,
     idx_cls: Vec<usize>,
     scores: &[f32],

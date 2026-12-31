@@ -147,6 +147,51 @@ Two readers beside `open` keep more than the box of each object, for the models 
   mirroring depend only on the seed and the epoch. Mosaic, affine and colour augmentation are not available for these
   labels.
 
+### YOLO-OBB (rotated boxes)
+
+`dataset::obb::open_obb(path)` opens a dataset with rotated boxes, such as Ultralytics' export of DOTA. The folders
+and `data.yaml` are those of [YOLO](#yolo). `open` does not detect it: a YOLO-OBB label is also a valid segment
+polygon, which `open` turns into an upright box.
+
+- A label line is `class x1 y1 x2 y2 x3 y3 x4 y4`: the four corners in order around the box, `x` divided by the image
+  width and `y` by its height. A detection line, `class cx cy w h`, reads as an unrotated box.
+- A corner up to 1% outside the image is clipped, and a warning is recorded. Duplicate lines are dropped. A line with
+  another number of values, a value that is not finite, a class id out of range, or a corner further outside makes the
+  file broken, and its image is skipped.
+- `ObbLabel` keeps the normalised corners, because a rectangle in the image is a parallelogram in normalised
+  coordinates unless the image is square. `ObbLabel::to_box` gives the pixel `ObbBox { cx, cy, w, h, angle }`.
+- `angle` is in radians and turns the `w` side from the x axis towards the y axis, so clockwise on the screen.
+  Every rectangle has four such descriptions. `ObbBox::canonical` picks the one with the angle in `[0, π/2)`, as
+  Ultralytics' `regularize_rboxes` does, and `ObbBox::long_edge` the one with `w >= h`.
+- Corners that do not form an exact rectangle become the smallest rotated rectangle around them, as with OpenCV's
+  `minAreaRect`.
+
+`ObbLoader` gives batches with one list of `ObbTarget { class, bbox }` per image, in pixels of the batch. It uses
+`AugmentConfig` for mosaic, affine, flips and HSV; `aerial_augment()` is a preset with any rotation and both flips, for
+overhead images. A box stays when enough of its area is still visible (measured on the exact rotated shape). It is not
+cut at the border, because the visible part of a rotated box is not a rotated box. `ObbLoaderConfig::val` only
+letterboxes, and `unletterbox` maps a box back.
+
+`write_synthetic_obb` writes a dataset of rotated bars, ellipses, arrows and wedges, and `SyntheticObb` renders the same
+images on demand.
+
+### Image folders (classification)
+
+`dataset::classify::open_image_folder(path)` reads `train/<class>/*`, `val/<class>/*` and `test/<class>/*`. Images may
+be in subfolders of a class.
+
+- The class table is the list of folder names in `train/`, sorted by their bytes, so class ids do not depend on the
+  file system. The validation folder may be called `val`, `valid` or `validation`. Without one, `test` is used.
+- A class folder in another split that `train/` does not have is an error, because its images would have no class id.
+- Images that cannot be read are left out and recorded in the `LoadReport`.
+
+`ClassifyLoader` trains on random crops with flips, HSV changes and random erasing (`ClassifyAugment`), and validates on
+`center_crop`: the central square, resized. `write_synthetic_image_folder` and `SyntheticClassify` make shapes with one
+class per image.
+
+Both loaders build a batch from the seed, the epoch and the batch number alone, so the number of threads does not change
+it.
+
 ### Scan cache
 On a cache miss, `verify_images` checks each image even when COCO declares its dimensions. For common JPEGs,
 `probe_size` reads one buffered block (currently 8 KiB), walks the marker lengths for EXIF and passes the header

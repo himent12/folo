@@ -9,7 +9,7 @@ use crate::model::HeadMode;
 use crate::model::head::LEVELS;
 use crate::model::v2::{
     BirkhoffNeckMix, ClsBranchV2, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, FoloV2Model, FullPadGate,
-    HyperContext, LoopedFdrHead, PeakSuppress, SINKHORN_STEPS, StemV2, WsQARepConv3x3,
+    HyperContext, LoopedFdrHead, PeakSuppress, SINKHORN_STEPS, StemV2, V2Backbone, WsQARepConv3x3,
 };
 use crate::{Error, Result};
 
@@ -247,11 +247,16 @@ impl Graph {
         Ok(outs.try_into().expect("3 mixed features"))
     }
 
-    pub(super) fn body_v2(&mut self, m: &FoloV2Model, x: &str, project_neck: bool) -> Result<[String; 3]> {
-        let b = m.backbone.as_cnn().ok_or_else(|| {
+    /// The CNN backbone: the P2, P3, P4 and P5 features, and the scene vector when `scene` asks for it.
+    pub(super) fn backbone_v2(
+        &mut self,
+        b: &V2Backbone,
+        x: &str,
+        scene: bool,
+    ) -> Result<([String; 4], Option<String>)> {
+        let b = b.as_cnn().ok_or_else(|| {
             Error::Unsupported("ONNX export is not yet supported for FOLO v2 ViT backbones".into())
         })?;
-        let n = &m.neck;
         let y = self.stem_v2("backbone.stem", &b.stem, x)?;
         let y = self.conv("backbone.down2", &b.down2, &y)?;
         let p2 = match &b.stage2 {
@@ -275,17 +280,23 @@ impl Graph {
         let y = self.conv("backbone.down5", &b.down5, &p4)?;
         let y = self.folo_block("backbone.stage5", &b.stage5, &[&y])?;
         let y = self.sppf("backbone.sppf", &b.sppf, &y)?;
-        let (mut p5, g_scene) =
-            self.hyper_context("backbone.hyper", &b.hyper, &y, n.pad_p3.is_some() || n.pad_p4.is_some())?;
+        let (mut p5, g_scene) = self.hyper_context("backbone.hyper", &b.hyper, &y, scene)?;
         if !b.aifi.is_empty() {
             let pe = self.aifi_2d_sincos_pe("backbone.aifi", &p5, b.aifi.items()[0].channels)?;
             for (k, blk) in b.aifi.items().iter().enumerate() {
                 p5 = self.aifi_block(&format!("backbone.aifi{k}"), blk, &p5, &pe)?;
             }
         }
+        Ok(([p2, p3, p4, p5], g_scene))
+    }
+
+    pub(super) fn body_v2(&mut self, m: &FoloV2Model, x: &str, project_neck: bool) -> Result<[String; 3]> {
+        let n = &m.neck;
+        let scene = n.pad_p3.is_some() || n.pad_p4.is_some();
+        let ([p2, p3, p4, p5], g_scene) = self.backbone_v2(&m.backbone, x, scene)?;
 
         let td4 = if project_neck {
-            let width = b.hyper.out_proj.conv.config().out_channels;
+            let width = m.backbone.cnn().hyper.out_proj.conv.config().out_channels;
             let y = self.project_neck("neck.td4.cv1", &n.td4.cv1, &p5, width, &[&p4])?;
             self.folo_after_projection("neck.td4", &n.td4, &y)?
         } else {

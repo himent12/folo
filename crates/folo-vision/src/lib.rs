@@ -38,6 +38,10 @@
 //!   metrics, trainer and files.
 //! - [`condense`]: zero-teacher structural model condensation ([`CondenseOptions`], [`CondenseReport`],
 //!   [`condense_file`], [`condense_bytes`]) for slimming trained `.folo` detectors.
+//! - [`classify`]: image classification on the same backbones: [`classify::FoloClassifier`], its loss, metrics,
+//!   training and files.
+//! - [`obb`]: oriented (rotated) boxes: [`obb::FoloObbModel`], exact rotated IoU, ProbIoU, rotated NMS, loss, metrics,
+//!   training and files.
 //! - [`export`]: ONNX export of a fused model ([`export::onnx`]).
 //! - [`precompile`]: precompiles, on worker threads, the GPU kernels an earlier run of the same kind and shape
 //!   used (docs/GPU.md, Pipeline cache).
@@ -54,6 +58,7 @@ macro_rules! config_error_if {
 
 pub mod assign;
 pub mod boxes;
+pub mod classify;
 pub mod cocoeval;
 pub mod condense;
 pub mod decode;
@@ -66,6 +71,7 @@ pub mod loss;
 pub mod metrics;
 pub mod model;
 pub mod nms;
+pub mod obb;
 pub mod pose;
 pub mod precompile;
 pub mod predict;
@@ -73,6 +79,7 @@ pub mod preset;
 mod readout;
 pub mod segment;
 mod task_head;
+mod tasks;
 #[cfg(test)]
 pub(crate) mod test_util;
 pub mod tile;

@@ -1,0 +1,95 @@
+//! Training: a small model learns synthetic shapes.
+
+use folo_core::rng::Rng;
+use folo_data::Split;
+use folo_data::dataset::classify::{
+    ClassifyLoader, ClassifyLoaderConfig, SyntheticClassify, SyntheticClassifyConfig,
+};
+use folo_nn::optim::OptimKind;
+use std::sync::Arc;
+
+use crate::classify::*;
+use crate::model::ModelConfig;
+
+fn loader(classes: &[&str]) -> ClassifyLoader {
+    let cfg = SyntheticClassifyConfig {
+        train_per_class: 3,
+        val_per_class: 0,
+        classes: classes.iter().map(|c| c.to_string()).collect(),
+        imgsz: 64,
+        seed: 5,
+        ..SyntheticClassifyConfig::default()
+    };
+    let data = SyntheticClassify::new(cfg, Split::Train).unwrap();
+    let cfg = ClassifyLoaderConfig { shuffle: true, ..ClassifyLoaderConfig::val(6, 64) };
+    ClassifyLoader::new(Arc::new(data), cfg).unwrap()
+}
+
+fn model() -> FoloClassifier {
+    let mut c = ModelConfig::new("n", 2).unwrap();
+    // Statistics that follow a run of a few dozen steps.
+    c.bn_momentum = 0.3;
+    FoloClassifier::with_rng(&c, ClassifyHeadConfig { embed: 64, dropout: 0.0 }, &mut Rng::seed(0)).unwrap()
+}
+
+fn config(epochs: u32) -> ClassifyTrainConfig {
+    let fit = FitConfig {
+        epochs,
+        optimizer: OptimKind::AdamW,
+        lr0: 0.004,
+        lrf: 0.1,
+        weight_decay: 0.0,
+        nominal_batch: 6,
+        ema: false,
+        ..FitConfig::default()
+    };
+    ClassifyTrainConfig { fit, label_smoothing: 0.0 }
+}
+
+#[test]
+fn a_small_model_overfits_shapes() {
+    let data = loader(&["circle", "triangle"]);
+    let mut trainer = ClassifyTrainer::new(model(), config(20), &data).unwrap();
+    let mut losses = Vec::new();
+    trainer.fit(&data, None, |r| losses.push(r.loss)).unwrap();
+    let (first, last) = (losses[0], losses[losses.len() - 1]);
+    assert!(last < 0.1 * first, "{losses:?}");
+    assert_eq!(trainer.validate(&data).unwrap().top1_acc, 1.0);
+    let model = trainer.into_model().unwrap();
+    assert_eq!(model.imgsz(), 64);
+    for i in 0..data.source().len() {
+        let r = model.predict(&data.source().image(i).unwrap()).unwrap();
+        assert_eq!(r.top1, data.source().label(i));
+    }
+}
+
+#[test]
+fn trainer_averages_repeats_and_checks_its_input() {
+    let data = loader(&["circle", "triangle"]);
+    let mut cfg = config(2);
+    (cfg.fit.ema, cfg.fit.optimizer, cfg.fit.lr0, cfg.label_smoothing) = (true, OptimKind::MuSgd, 0.01, 0.1);
+    let run = || {
+        let mut m = model();
+        m.set_dropout(0.2).unwrap();
+        let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+        let mut reports = Vec::new();
+        t.fit(&data, Some(&data), |r| reports.push(r.clone())).unwrap();
+        reports
+    };
+    let reports = run();
+    assert_eq!(reports.iter().map(|r| r.epoch).collect::<Vec<_>>(), [0, 1]);
+    assert!(reports.iter().all(|r| r.loss > 0.0 && r.val.as_ref().unwrap().images == 6));
+    assert_eq!(run(), reports);
+
+    let mut fused = model();
+    fused.fuse().unwrap();
+    assert!(ClassifyTrainer::new(fused, cfg, &data).is_err());
+    assert!(ClassifyTrainer::new(model(), cfg, &loader(&["circle", "ring", "square"])).is_err());
+    for bad in [
+        ClassifyTrainConfig { label_smoothing: 1.0, ..cfg },
+        ClassifyTrainConfig { fit: FitConfig { epochs: 0, ..cfg.fit }, ..cfg },
+    ] {
+        assert!(ClassifyTrainer::new(model(), bad, &data).is_err());
+    }
+    assert!(evaluate_classifier(&model(), &data).is_err(), "still in training mode");
+}

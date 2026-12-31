@@ -2,7 +2,7 @@
 
 Usage: python bench/parity/onnx_check.py MANIFEST.json [--bench N]
 Validates each ONNX model (`onnx.checker.check_model`), compares outputs under `|a-b| <= tol * max(|a|, |b|, 1)`
-(or row-wise matching with optional `"pool"` for `"match": "rows"`), and prints `{"ok": bool, "versions": ..., "cases": [...]}`.
+(or row-wise matching with optional `"pool"` for `"match": "rows"`: box numbers, then score and class), and prints `{"ok": bool, "versions": ..., "cases": [...]}`.
 """
 
 import argparse, json, os, statistics, sys, time
@@ -15,6 +15,18 @@ def load(base, spec):
 
 def rel_err(a, b):
     return np.abs(a - b) / np.maximum(np.maximum(np.abs(a), np.abs(b)), 1.0)
+
+
+def box_err(pool, row):
+    """Largest relative error of the box numbers of `row` against each row of `pool`.
+
+    The centre of a rotated box `cx, cy, w, h, angle` comes from turning the distances to its sides, so its rounding
+    error grows with the size of the box, also where the centre is near zero."""
+    err = rel_err(pool, row)
+    if len(row) == 5:
+        size = np.maximum(np.maximum(pool[:, 2:4].max(axis=1), row[2:4].max()), 1.0)
+        err[:, :2] = np.minimum(err[:, :2], np.abs(pool[:, :2] - row[:2]) / size[:, None])
+    return err.max(axis=1)
 
 
 def compare(got, want, tol, mean_tol):
@@ -34,8 +46,8 @@ def match_rows(rows, pool, tol, score_tol=None):
     s_tol = tol if score_tol is None else score_tol
     used, pairs, missing, worst = np.zeros(len(pool), dtype=bool), [], [], 0.0
     for i, row in enumerate(rows):
-        cand = np.flatnonzero((~used) & (pool[:, 5] == row[5]) & (rel_err(pool[:, 4], row[4]) <= s_tol))
-        if good := [(e, j) for j in cand if (e := float(np.max(rel_err(pool[j, :4], row[:4])))) <= tol]:
+        cand = np.flatnonzero((~used) & (pool[:, -1] == row[-1]) & (rel_err(pool[:, -2], row[-2]) <= s_tol))
+        if good := [(e, j) for e, j in zip(box_err(pool[cand, :-2], row[:-2]).tolist(), cand) if e <= tol]:
             e, j = min(good)
             used[j] = True; pairs.append((i, j)); worst = max(worst, e)
         else:
@@ -47,20 +59,20 @@ def compare_rows(got, want, tol, pool=None, score_tol=None):
     s_tol = tol if score_tol is None else score_tol
     got, want = got.astype(np.float64), want.astype(np.float64)
     pool = want if pool is None else pool.astype(np.float64)
-    if got.shape != want.shape or got.ndim != 3 or got.shape[2] != 6 or pool.shape[0] != want.shape[0]:
-        return {"ok": False, "why": f"shape {list(got.shape)} != {list(want.shape)} (or not [B, K, 6])"}
+    if got.shape != want.shape or got.ndim != 3 or got.shape[2] not in (6, 7) or pool.shape[::2] != want.shape[::2]:
+        return {"ok": False, "why": f"shape {list(got.shape)} != {list(want.shape)} (or not [B, K, 6 or 7])"}
     if not np.all(np.isfinite(got)):
         return {"ok": False, "why": "non-finite ONNX output"}
-    worst_score = float(np.max(rel_err(got[..., 4], want[..., 4]), initial=0.0))
+    worst_score = float(np.max(rel_err(got[..., -2], want[..., -2]), initial=0.0))
     worst_box, problems, boundary = 0.0, [], 0
     for b in range(want.shape[0]):
         g, w, p = got[b], want[b], pool[b]
         _, foreign, e1 = match_rows(g, p, tol, s_tol)
         problems += [["onnx row not in the FOLO pool", b, int(i), g[i].tolist()] for i in foreign]
         _, missing, e2 = match_rows(w, g, tol, s_tol)
-        last = w[-1, 4] if len(w) else 0.0
+        last = w[-1, -2] if len(w) else 0.0
         for i in missing:
-            if rel_err(w[i, 4], last) <= s_tol and len(p) > len(w):
+            if rel_err(w[i, -2], last) <= s_tol and len(p) > len(w):
                 boundary += 1
             else:
                 problems.append(["folo row missing from the onnx output", b, int(i), w[i].tolist()])

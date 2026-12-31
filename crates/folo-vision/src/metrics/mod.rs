@@ -15,10 +15,8 @@ use serde::{Deserialize, Serialize};
 
 mod accumulate;
 mod matching;
-#[cfg(test)]
-use accumulate::desc_f32_key;
 use accumulate::{ClassEval, class_eval, conf_grid};
-pub(crate) use accumulate::{accumulate_ap, sort_dets_by_class_score};
+pub(crate) use accumulate::{accumulate_ap, desc_f32_key, sort_dets_by_class_score};
 #[cfg(test)]
 use matching::match_multiple;
 use matching::{ChunkAccum, DirectSink, EvalScratch, eval_one_image};

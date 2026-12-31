@@ -8,7 +8,7 @@ use super::proto::AttrValue;
 use crate::Result;
 use crate::model::blocks::{Attention, Bottleneck, C2Psa, C3k, C3k2, C3k2Block, PsaBlock, Sppf};
 use crate::model::head::LEVELS;
-use crate::model::{FoloModel, HeadMode};
+use crate::model::{Backbone, FoloModel, HeadMode};
 
 impl Graph {
     fn bottleneck(&mut self, p: &str, b: &Bottleneck, x: &str) -> Result<String> {
@@ -138,8 +138,8 @@ impl Graph {
         self.act(p, c.act, &y)
     }
 
-    pub(super) fn body(&mut self, m: &FoloModel, x: &str, project_neck: bool) -> Result<[String; 3]> {
-        let (b, n) = (&m.backbone, &m.neck);
+    /// Layers 0–10: the P3, P4 and P5 features.
+    pub(super) fn backbone(&mut self, b: &Backbone, x: &str) -> Result<[String; 3]> {
         let y = self.conv("backbone.stem", &b.stem, x)?;
         let y = self.conv("backbone.down2", &b.down2, &y)?;
         let y = self.c3k2("backbone.stage2", &b.stage2, &y)?;
@@ -151,6 +151,12 @@ impl Graph {
         let y = self.c3k2("backbone.stage5", &b.stage5, &y)?;
         let y = self.sppf("backbone.sppf", &b.sppf, &y)?;
         let x10 = self.c2psa("backbone.psa", &b.psa, &y)?;
+        Ok([x4, x6, x10])
+    }
+
+    pub(super) fn body(&mut self, m: &FoloModel, x: &str, project_neck: bool) -> Result<[String; 3]> {
+        let (b, n) = (&m.backbone, &m.neck);
+        let [x4, x6, x10] = self.backbone(b, x)?;
         let (x13, x16) = if project_neck {
             let y = self.project_neck("neck.td4.cv1", &n.td4.cv1, &x10, out_channels(&b.psa.cv2), &[&x6])?;
             let x13 = self.c3k2_after_projection("neck.td4", &n.td4, &y)?;
