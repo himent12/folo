@@ -18,7 +18,7 @@ from ._ffi import (
 from ._images import FileImageSource, normalize_source
 from .detector import LoadedModel, _build_predict_options, _enabled_flags, _fspath_str
 from .errors import _invalid_config
-from .maps import NativeResult
+from .maps import Owner, own
 from .types import ClassifyResult, DepthResult, ObbResult, PoseResult, SegmentResult, SemsegResult
 
 _R = TypeVar("_R")
@@ -55,13 +55,13 @@ class _TaskModel(LoadedModel):
     _struct: ClassVar[Type[ctypes.Structure]]
     _layout: ClassVar[struct.Struct]
 
-    def _run(self, source: Any, options: Optional[bytes], bgr: bool, decode: Callable[[Tuple[Any, ...], NativeResult], _R]) -> _R:
-        """Runs the model. ``decode`` gets the fields of the native result and its owner, which frees it when it is dropped."""
+    def _run(self, source: Any, options: Optional[bytes], bgr: bool, decode: Callable[[Tuple[Any, ...], Owner], _R]) -> _R:
+        """Runs the model. ``decode`` gets the fields of the native result and its owner, which frees it at the end."""
         _require_bool(bgr, name="bgr")
         image = normalize_source(source, bgr=bgr)
         with self._lock:
             handle, found = self._require_handle_unlocked(), ctypes.POINTER(self._struct)()
-            owner = NativeResult(found, self._function(self._lib, "result_free"))
+            owner = own(found, self._function(self._lib, "result_free"))
             if isinstance(image, FileImageSource):
                 rc = self._function(self._lib, "predict_file")(handle, encode_cstr(image.path, name="source"), options, ctypes.byref(found))
             else:

@@ -8,7 +8,7 @@ import struct
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Type, TypeVar, Union
 
-from .maps import ClassMap, DepthMap, NativeResult
+from .maps import ClassMap, DepthMap, NativeValues, Owner
 from .types import (
     ClassifyResult, ClassScore, ClassShare, DepthResult, DetectionBox, EffectiveInference, InstanceMask, ObbResult, OrientedBox,
     PoseResult, PredictionResult, SegmentResult, SemsegResult, Timing, TrackResult,
@@ -179,7 +179,7 @@ def decode_obb(result: Tuple[Any, ...], classes: Tuple[str, ...]) -> ObbResult:
     return _with_more(decode_prediction((width, height, None, 0, *timing, text), classes), ObbResult, boxes=tuple(boxes))
 
 
-def decode_class_map(result: Tuple[Any, ...], classes: Tuple[str, ...], owner: NativeResult) -> SemsegResult:
+def decode_class_map(result: Tuple[Any, ...], classes: Tuple[str, ...], owner: Owner) -> SemsegResult:
     """Reads a ``FoloSemsegResult``, unpacked with :data:`SEMSEG_RESULT`. The map stays in the memory of ``owner``."""
     width, height, pixels, size, table, count, *timing, text = result
     raw = ctypes.string_at(text) if text else b"{}"
@@ -189,18 +189,18 @@ def decode_class_map(result: Tuple[Any, ...], classes: Tuple[str, ...], owner: N
         for class_id, covered, fraction, _ in CLASS_SHARE.iter_unpack(ctypes.string_at(table, count * CLASS_SHARE.size) if count else b"")
     ]
     return SemsegResult._with_json(
-        raw, width=width, height=height, class_map=ClassMap(width, height, owner.view(pixels, size)), shares=tuple(shares),
+        raw, width=width, height=height, class_map=ClassMap(width, height, NativeValues.of(owner, pixels, size)), shares=tuple(shares),
         timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective, class_names=classes,
     )
 
 
-def decode_depth(result: Tuple[Any, ...], owner: NativeResult) -> DepthResult:
+def decode_depth(result: Tuple[Any, ...], owner: Owner) -> DepthResult:
     """Reads a ``FoloDepthResult``, unpacked with :data:`DEPTH_RESULT`. The map stays in the memory of ``owner``."""
     width, height, depths, count, nearest, farthest, mean, *timing, text = result
     raw = ctypes.string_at(text) if text else b"{}"
     meta = prediction_metadata(raw)
     return DepthResult._with_json(
-        raw, width=width, height=height, depth=DepthMap(width, height, owner.view(depths, count * 4), min=nearest, max=farthest, mean=mean),
+        raw, width=width, height=height, depth=DepthMap(width, height, NativeValues.of(owner, depths, count * 4), min=nearest, max=farthest, mean=mean),
         timing=Timing(*timing), device=meta.device, precision=meta.precision, effective=meta.effective,
     )
 

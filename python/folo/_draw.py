@@ -178,7 +178,7 @@ def draw_class_map(
 ) -> Any:
     """Tints every pixel in the colour of its class, and lists the classes in the upper left corner. Draws on ``image``."""
     Image, _, _, _ = _pillow()
-    colors = Image.frombytes("P", (class_map.width, class_map.height), class_map._data)
+    colors = Image.frombytes("P", (class_map.width, class_map.height), class_map._buffer())
     colors.putpalette([v for class_id in range(256) for v in _rgb(_map_color(class_id))])
     image.paste(Image.blend(image, colors.convert("RGB"), 0.5))
     if labels:
@@ -200,7 +200,7 @@ def draw_depth(
     if not (near <= far and math.isfinite(far - near) and math.isfinite(scale)):
         raise ValueError(f"depth_range is the nearest and the farthest depth, got {(near, far)!r}")
     offset = 255.5 - near * scale
-    level = Image.frombytes("F", (depth.width, depth.height), depth._data).point(lambda v: v * scale + offset).convert("L")
+    level = Image.frombytes("F", (depth.width, depth.height), depth._buffer()).point(lambda v: v * scale + offset).convert("L")
     anchors = [_rgb(color) for color in _TURBO]
     table = [round(a + (b - a) * i / 15) for low, high in zip(anchors, anchors[1:]) for i in range(15) for a, b in zip(low, high)]
     level.putpalette([*table, *anchors[-1]])
