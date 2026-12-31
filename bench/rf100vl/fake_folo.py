@@ -15,6 +15,7 @@ mistakes. Tests set its behaviour through the FAKE dictionary:
   shift    move every box by this share of its width
   extra    boxes with the image's last class added per image
   ap       function of the ground truth and the boxes that gives the COCO AP to report
+  effective  settings that val reports instead of the ones it was given; None leaves one out
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 FAKE: dict = {}
 OPTIONS = {
     "train": {"--amp": "boolean", "--optimizer": ("auto", "sgd", "adamw", "musgd"), "--recipe": ("standard", "frontier", "vit", "convnext"), "--lr0": "number", "--lrf": "number", "--cos-lr": "boolean", "--mosaic": "number", "--close-mosaic": "integer", "--set": "string"},
-    "val": {"--preset": ("fast", "balanced", "accurate"), "--tta-hflip": "boolean"},
+    "val": {"--preset": ("fast", "balanced", "accurate"), "--tta-hflip": "boolean", "--rect": "boolean", "--fit-area": "boolean", "--paired-imgsz": "integer", "--edge-table": "string"},
 }
 
 
@@ -47,7 +48,8 @@ def parse(argv: list[str]) -> dict:
     for i, a in enumerate(argv):
         if a.startswith("--"):
             follows = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else True
-            out.setdefault(a[2:], follows)
+            name, eq, value = a[2:].partition("=")
+            out.setdefault(name, value if eq else follows)
     return out
 
 
@@ -104,8 +106,10 @@ def val(a: dict) -> int:
     gt = json.loads((Path(a["data"]) / a["split"] / "_annotations.coco.json").read_text(encoding="utf-8"))
     boxes = predict(gt, int(a["max-det"]))
     Path(a["save-json"]).write_text(json.dumps(boxes), encoding="utf-8")
+    # As folo 0.1.0 reports them: a canvas fitted to the image counts as rectangular, and val has no single-label mode.
+    effective = {"imgsz": int(a["imgsz"]), "preset": a.get("preset", "balanced"), "rect": "rect" in a or "fit-area" in a, "multi_label": True, "max_det": int(a["max-det"]), "conf": float(a["conf"]), **FAKE.get("effective", {})}
     say({"split": a["split"], "images": len(gt["images"]), "device": "cpu", "seconds": 0.0, "coco": {"ap": FAKE["ap"](gt, boxes), "missing_images": 0},
-         "effective": {"max_det": int(a["max-det"]), "conf": float(a["conf"]), "preset": a.get("preset", "balanced")},
+         "effective": {k: v for k, v in effective.items() if v is not None},
          "diagnostics": {"conf": 0.25, "tp_iou": 0.5, "bg_iou": 0.1, "images_diagnosed": len(gt["images"]), "failing_images": 0, "summary": {"tp": len(boxes), "fp": 0, "fn_count": 0}, "worst_images": []}})
     return 0
 

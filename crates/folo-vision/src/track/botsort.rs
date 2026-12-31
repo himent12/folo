@@ -3,17 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::boxes::{IouKind, Xyxy, iou as box_iou};
 use crate::error::Result;
 use crate::nms::Detection;
 use crate::tile::check_unit;
 
-use super::assign::{Association, associate, disjoint, solve};
+use super::assign::{Association, associate, solve};
 use super::frame::FrameContext;
 use super::gmc::{CameraMotion, GmcMethod, warp_tracks};
-use super::kalman::{BoxFilter, KalmanXywh};
-use super::reid::{APPEARANCE_DIM, Appearance, Embeddings, cosine_distance, describe_into, normalize_into};
-use super::store::{Stage, Track, TrackStore, TwoStagePolicy, canonical};
+use super::kalman::{BoxFilter, KalmanXywh, Warp};
+use super::reid::{APPEARANCE_DIM, Appearance, Embeddings, cosine_distance, normalize_into};
+use super::shape::{Candidate, Shape, canonical};
+use super::store::{Stage, Track, TrackStore, TwoStagePolicy};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
 /// Settings for [`BotSortTracker`].
@@ -65,13 +65,23 @@ impl BotSortConfig {
         check_unit("track appearance_momentum", self.appearance_momentum, true)?;
         check_unit("track duplicate_iou", self.duplicate_iou, true)
     }
+
+    pub(super) fn uses_pixels(&self) -> bool {
+        self.gmc != GmcMethod::None || self.with_reid
+    }
 }
 
 /// Deterministic BoT-SORT multi-object tracker.
 #[derive(Clone, Debug)]
 pub struct BotSortTracker {
+    pub(super) core: BotCore<KalmanXywh>,
+}
+
+/// BoT-SORT for any box, with the filter `F`.
+#[derive(Clone, Debug)]
+pub(super) struct BotCore<F> {
     cfg: BotSortConfig,
-    store: TrackStore<KalmanXywh, Appearance>,
+    pub(super) store: TrackStore<F, Appearance>,
     camera: CameraMotion,
     embeddings: Embeddings,
 }
@@ -88,12 +98,12 @@ struct Matcher<'a> {
     embeddings: &'a Embeddings,
 }
 
-impl TwoStagePolicy<KalmanXywh, Appearance> for Matcher<'_> {
+impl<F: BoxFilter> TwoStagePolicy<F, Appearance> for Matcher<'_> {
     fn associate(
         &self,
         stage: Stage,
-        tracks: &[Track<KalmanXywh, Appearance>],
-        dets: &[Detection],
+        tracks: &[Track<F, Appearance>],
+        dets: &[Candidate<F::Shape>],
         id_of: impl Fn(usize) -> usize,
     ) -> Association {
         let BotSortConfig { track: cfg, proximity_iou, .. } = self.cfg;
@@ -103,16 +113,16 @@ impl TwoStagePolicy<KalmanXywh, Appearance> for Matcher<'_> {
             Stage::Tentative => cfg.tentative_match_iou,
         };
         let by_look = !self.embeddings.is_empty();
-        let must_overlap = least > 0.0 && (!by_look || *proximity_iou > 0.0);
+        // Without looks a pair needs an overlap of `least`, since no score is above 1.
+        let gate = F::Shape::gate(if by_look { least.min(*proximity_iou) } else { least });
         solve(tracks.len(), dets.len(), |ti, edges| {
             let track = &tracks[ti];
             let tb = track.kalman.bbox();
             for (di, det) in dets.iter().enumerate() {
-                if cfg.class_aware && track.class_id != det.class || must_overlap && disjoint(&tb, &det.bbox)
-                {
+                if cfg.class_aware && track.class_id != det.class {
                     continue;
                 }
-                let iou = box_iou(&tb, &det.bbox, IouKind::Iou);
+                let Some(iou) = tb.overlap(&det.bbox, gate) else { continue };
                 let mut similarity = if self.cfg.fuse_score { iou * det.score } else { iou };
                 if by_look
                     && iou >= *proximity_iou
@@ -144,30 +154,24 @@ impl BotSortTracker {
     /// Create a new tracker with validated [`BotSortConfig`].
     pub fn new(cfg: BotSortConfig) -> Result<Self> {
         cfg.validate()?;
-        Ok(BotSortTracker {
-            cfg,
-            store: TrackStore::new(),
-            camera: CameraMotion::new(),
-            embeddings: Embeddings::default(),
-        })
+        Ok(BotSortTracker { core: BotCore::new(cfg) })
     }
 
     /// The tracker's configuration.
     pub fn config(&self) -> &BotSortConfig {
-        &self.cfg
+        &self.core.cfg
     }
 
     /// Whether [`FrameContext::with_image`] would change the result.
     pub fn uses_pixels(&self) -> bool {
-        self.cfg.gmc != GmcMethod::None || self.cfg.with_reid
+        self.core.cfg.uses_pixels()
     }
 
-    super::tracker_accessors!();
+    super::tracker_accessors!(core.store);
 
     /// Clear all tracks and the last frame, and reset the frame and track ID counters.
     pub fn reset(&mut self) {
-        self.store.reset();
-        self.camera.reset();
+        self.core.reset();
     }
 
     /// Process one frame's detections without pixels, so without camera motion compensation or color.
@@ -187,16 +191,35 @@ impl BotSortTracker {
     }
 
     fn step(&mut self, detections: &[Detection], frame: &FrameContext<'_>) -> Vec<TrackedDetection> {
-        let cfg = &self.cfg.track;
-        self.store.frame_id += 1;
-        let (valid, source): (Vec<Detection>, Vec<usize>) =
-            canonical(detections, cfg.low_thresh).into_iter().unzip();
+        self.core.step(detections.iter().enumerate().map(Candidate::<crate::Xyxy>::new), frame);
+        self.active_tracks()
+    }
+}
 
-        for t in self.store.iter_mut() {
-            let coasting = t.time_since_update > 0;
-            t.age += 1;
-            t.kalman.predict(coasting);
+impl<F: BoxFilter + Warp> BotCore<F> {
+    /// `cfg` must be valid.
+    pub(super) fn new(cfg: BotSortConfig) -> Self {
+        BotCore {
+            cfg,
+            store: TrackStore::new(),
+            camera: CameraMotion::new(),
+            embeddings: Embeddings::default(),
         }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.store.reset();
+        self.camera.reset();
+    }
+
+    pub(super) fn step(
+        &mut self,
+        found: impl Iterator<Item = Candidate<F::Shape>>,
+        frame: &FrameContext<'_>,
+    ) {
+        let cfg = &self.cfg.track;
+        let valid = canonical(found, cfg.low_thresh);
+        self.store.advance();
         let warp = self.camera.follow(self.cfg.gmc, frame, &valid);
         warp_tracks(&mut self.store, &warp);
 
@@ -205,13 +228,13 @@ impl BotSortTracker {
         self.embeddings.clear(frame.embeddings.map_or(APPEARANCE_DIM, |(_, dim)| dim));
         match (self.cfg.with_reid, frame.embeddings, frame.pixels) {
             (true, Some((data, dim)), _) => {
-                for &i in &source[..high] {
-                    self.embeddings.push(|out| normalize_into(&data[i * dim..][..dim], out));
+                for d in &valid[..high] {
+                    self.embeddings.push(|out| normalize_into(&data[d.source * dim..][..dim], out));
                 }
             }
             (true, None, Some(pixels)) => {
                 for d in &valid[..high] {
-                    self.embeddings.push(|out| describe_into(pixels, &d.bbox, out));
+                    self.embeddings.push(|out| d.bbox.describe(pixels, out));
                 }
             }
             _ => {}
@@ -219,7 +242,6 @@ impl BotSortTracker {
         let matcher = Matcher { cfg: &self.cfg, embeddings: &self.embeddings };
         self.store.two_stage(cfg, valid, &matcher);
         self.drop_duplicates();
-        self.store.active_tracks()
     }
 
     fn drop_duplicates(&mut self) {
@@ -228,19 +250,19 @@ impl BotSortTracker {
             return;
         }
         let (tracked, lost) = (&self.store.tracked, &self.store.lost);
-        let lost_boxes: Vec<Xyxy> = lost.iter().map(|t| t.kalman.bbox()).collect();
+        let gate = F::Shape::gate(limit);
+        let lost_boxes: Vec<F::Shape> = lost.iter().map(|t| t.kalman.bbox()).collect();
         let (mut drop_tracked, mut drop_lost) = (vec![false; tracked.len()], vec![false; lost.len()]);
         for (t, drop_t) in tracked.iter().zip(&mut drop_tracked) {
             let tb = t.kalman.bbox();
             for ((l, lb), drop_l) in lost.iter().zip(&lost_boxes).zip(&mut drop_lost) {
                 if class_aware && t.class_id != l.class_id
-                    || disjoint(&tb, lb)
-                    || box_iou(&tb, lb, IouKind::Iou) <= limit
+                    || tb.overlap(lb, gate).is_none_or(|iou| iou <= limit)
                 {
                     continue;
                 }
                 // Frames from the start to the last match.
-                let followed = |t: &Track<KalmanXywh, Appearance>| t.age - t.time_since_update;
+                let followed = |t: &Track<F, Appearance>| t.age - t.time_since_update;
                 if followed(t) > followed(l) {
                     *drop_l = true;
                 } else {

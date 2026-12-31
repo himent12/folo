@@ -17,10 +17,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::boxes::Xyxy;
-use crate::nms::Detection;
 
 use super::frame::{FrameContext, Pixels};
 use super::kalman::{BoxFilter, Warp};
+use super::shape::{Candidate, Shape};
 use super::store::{Memory, TrackStore};
 
 /// Longest side of the finest working level.
@@ -102,7 +102,22 @@ impl AffineWarp {
 
     /// How much the warp stretches a horizontal and a vertical length.
     pub fn scale(&self) -> (f64, f64) {
-        (self.a.hypot(self.c), self.b.hypot(self.d))
+        self.scale_along(0.0)
+    }
+
+    /// How much the warp stretches the two sides of a box turned by `angle`.
+    pub(super) fn scale_along(&self, angle: f64) -> (f64, f64) {
+        let (s, c) = angle.sin_cos();
+        let length = |x: f64, y: f64| (self.a * x + self.b * y).hypot(self.c * x + self.d * y);
+        (length(c, s), length(-s, c))
+    }
+
+    /// The direction `angle` after the warp, less than half a turn away.
+    pub(super) fn turn(&self, angle: f64) -> f64 {
+        let (s, c) = angle.sin_cos();
+        let (x, y) = (self.a * c + self.b * s, self.c * c + self.d * s);
+        // Seen from the old direction.
+        angle + (y * c - x * s).atan2(x * c + y * s)
     }
 
     /// The box around the moved center with the stretched width and height. A camera roll turns the picture, but a
@@ -131,15 +146,18 @@ impl AffineWarp {
 
 /// Moves every track's state with the camera, and retires the tracks that a run of large motions takes so far away
 /// that `f32` cannot hold their next boxes.
-pub(super) fn warp_tracks<F: BoxFilter + Warp, M: Memory>(store: &mut TrackStore<F, M>, warp: &AffineWarp) {
+pub(super) fn warp_tracks<F: BoxFilter + Warp, M: Memory<F>>(
+    store: &mut TrackStore<F, M>,
+    warp: &AffineWarp,
+) {
     if *warp == AffineWarp::IDENTITY {
         return;
     }
     for tracks in [&mut store.tracked, &mut store.tentative, &mut store.lost] {
         tracks.retain_mut(|t| {
-            t.kalman.warp(warp);
+            t.kalman.warp(warp, t.kalman.bbox().angle());
             t.memory.warp(warp);
-            t.kalman.bbox().to_array().iter().all(|v| v.abs() < 1e9)
+            t.kalman.bbox().is_in_range()
         });
     }
 }
@@ -402,15 +420,15 @@ impl CameraMotion {
 
     /// The motion a tracker should apply: the caller's if given, else the one found by `method`. The next frame is
     /// compared with this one or, if its pixels are not known, with none.
-    pub(super) fn follow(
+    pub(super) fn follow<B: Shape>(
         &mut self,
         method: GmcMethod,
         frame: &FrameContext<'_>,
-        dets: &[Detection],
+        dets: &[Candidate<B>],
     ) -> AffineWarp {
         let found = match (method, frame.pixels) {
             (GmcMethod::SparseBlockFlow, Some(pixels)) => {
-                let objects: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
+                let objects: Vec<Xyxy> = dets.iter().map(|d| d.bbox.bounds()).collect();
                 self.step(pixels, &objects, frame.warp.is_none())
             }
             _ => {

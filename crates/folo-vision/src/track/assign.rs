@@ -1,10 +1,10 @@
 //! Sparse-pruned exact rectangular Hungarian (Kuhn-Munkres) linear assignment for IoU track association.
 
-use crate::boxes::{IouKind, Xyxy, iou as box_iou};
-use crate::nms::Detection;
+use crate::boxes::Xyxy;
 
 use super::kalman::BoxFilter;
-use super::store::{Memory, Track};
+use super::shape::{Candidate, Shape};
+use super::store::Track;
 
 const DISALLOWED_COST: f64 = 1e6;
 
@@ -204,13 +204,14 @@ pub(super) fn disjoint(a: &Xyxy, b: &Xyxy) -> bool {
     a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2
 }
 
-/// Matches the predicted boxes of `tracks` to `dets` by IoU alone.
-pub(super) fn associate<F: BoxFilter, M: Memory>(
+/// Matches the predicted boxes of `tracks` to `dets` by their overlap alone.
+pub(super) fn associate<F: BoxFilter, M>(
     tracks: &[Track<F, M>],
-    dets: &[Detection],
+    dets: &[Candidate<F::Shape>],
     min_iou: f32,
     class_aware: bool,
 ) -> Association {
+    let gate = F::Shape::gate(min_iou);
     solve(tracks.len(), dets.len(), |ti, edges| {
         let track = &tracks[ti];
         let tb = track.kalman.bbox();
@@ -218,11 +219,7 @@ pub(super) fn associate<F: BoxFilter, M: Memory>(
             if class_aware && track.class_id != det.class {
                 continue;
             }
-            // Zero is a valid, inclusive threshold, even for touching or disjoint boxes.
-            if min_iou > 0.0 && disjoint(&tb, &det.bbox) {
-                continue;
-            }
-            let iou = box_iou(&tb, &det.bbox, IouKind::Iou);
+            let Some(iou) = tb.overlap(&det.bbox, gate) else { continue };
             if iou.is_finite() && iou >= min_iou {
                 edges.allow(di, (1.0 - iou as f64).clamp(0.0, 1.0));
             }
@@ -233,6 +230,8 @@ pub(super) fn associate<F: BoxFilter, M: Memory>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boxes::{IouKind, iou as box_iou};
+    use crate::nms::Detection;
     use crate::track::kalman::KalmanBox;
     use crate::track::store::TrackState;
 
@@ -322,7 +321,8 @@ mod tests {
                             used[cols[c]] = true;
                         }
                     }
-                    let got = associate(tracks, dets, gate, class_aware);
+                    let found: Vec<_> = dets.iter().enumerate().map(Candidate::<Xyxy>::new).collect();
+                    let got = associate(tracks, &found, gate, class_aware);
                     assert_eq!(got.by_track, expected);
                     assert_eq!(got.det_used, used);
                 }
@@ -390,6 +390,7 @@ mod tests {
                 kalman: KalmanBox::from_bbox(Xyxy::new(i as f32 * 100.0, 0.0, i as f32 * 100.0 + 20.0, 20.0)),
                 class_id: 0,
                 score: 0.9,
+                source: 0,
                 age: 5,
                 hits: 3,
                 time_since_update: 2,
@@ -409,6 +410,7 @@ mod tests {
         dets[5] = Detection { bbox: Xyxy::new(202.0, 502.0, 252.0, 552.0), score: 0.85, class: 0 };
         dets[77] = Detection { bbox: Xyxy::new(12.0, 502.0, 62.0, 552.0), score: 0.88, class: 0 };
 
+        let dets: Vec<_> = dets.iter().enumerate().map(Candidate::<Xyxy>::new).collect();
         let got = associate(&tracks, &dets, 0.5, true);
         assert_eq!(got.by_track[17], Some(77));
         assert_eq!(got.by_track[250], Some(5));
