@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from ..errors import _invalid_config
 from ..types import DetectionBox
@@ -200,6 +200,7 @@ class _Region:
 
     def reset(self) -> None:
         self.present: Dict[int, List[Any]] = {}
+        self._outside: Set[int] = set()
         self.count = self.peak = self.visits = 0
         self.total = self.longest = 0.0
 
@@ -212,12 +213,20 @@ class _Region:
         """Notes that a track is inside, and returns the seconds since it came in."""
         entry = self.present.setdefault(_track(box), [now, now, label(box), False])
         entry[1:] = now, label(box), False
+        self._outside.discard(_track(box))
         entered: float = entry[0]
         return now - entered
 
-    def stays(self) -> Dict[int, float]:
-        """How long each track was seen inside so far, from the first that came in. Without those that do not count yet."""
-        return {key: last - start for key, (start, last, _, _) in self.present.items() if last - start >= self._least - SPARE}
+    def stays(self, outside: AbstractSet[int]) -> Dict[int, float]:
+        """How long each track was seen inside so far, from the first that came in. ``outside`` are those seen elsewhere now.
+
+        Leaves out those that do not count yet, and those that were outside when they were last seen.
+        """
+        self._outside = self.present.keys() & (self._outside | outside)
+        return {
+            key: last - start for key, (start, last, _, _) in self.present.items()
+            if key not in self._outside and last - start >= self._least - SPARE
+        }
 
     def leave(self, now: float, patience: float, inside: AbstractSet[Optional[int]]) -> List[Visit]:
         """Ends the visits of tracks that were gone for longer than ``patience``. ``inside`` are those in this frame."""

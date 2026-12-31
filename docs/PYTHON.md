@@ -585,8 +585,10 @@ if status.alert:                                  # more than 4 are waiting, or 
 ```
 
 With `min_wait`, people who only walk through do not count. Somebody whom the model misses for up to `patience` seconds
-keeps the place and the time. When the tracker gives somebody a new id, their time starts again. A `QueueStatus` also has
-`peak`, those who left in this frame (`finished`), and `visits`, `mean_wait` and `longest_wait` over all who left.
+keeps the place and the time. Somebody who is seen outside is not waiting from that frame on, but gets both back when they
+return within `patience` seconds. When the tracker gives somebody a new id, their time starts again. A `QueueStatus` also has
+`peak`, those who were gone for too long and lost their place in this frame (`finished`), and `visits`, `mean_wait` and
+`longest_wait` over all of them.
 
 **Speed.** Say how large things are in one of two ways:
 
@@ -607,7 +609,7 @@ camera with an unsteady rate, leave it out and pass `timestamp=` in seconds with
 ```python
 gaps = solutions.DistanceCalculator(pixels_per_meter=22, min_distance=2, classes=["person", "forklift"], anchor="bottom")
 for pair in gaps.update(result):
-    if pair.alert:
+    if pair.alert and pair.first.class_id != pair.second.class_id:    # not for two people, or two forklifts
         print(pair.first.track_id, pair.second.track_id, pair.value)
 ```
 

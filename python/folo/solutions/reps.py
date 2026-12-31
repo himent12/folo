@@ -18,7 +18,7 @@ class RepStatus:
 
     #: Repetitions that are complete.
     count: int
-    #: ``up``, ``down``, or None until the angle was over ``up_angle`` or under ``down_angle`` for the first time.
+    #: ``up``, ``down``, or None until the angle was at least ``up_angle`` or at most ``down_angle`` for the first time.
     stage: Optional[str]
     #: Degrees from 0 to 180, or None when a keypoint of the joint is not visible.
     angle: Optional[float]
@@ -72,7 +72,7 @@ class RepCounter(Solution):
         ``forget_after`` frames without a person, their count starts again at 0.
         """
         super().__init__(classes)
-        joint = tuple(keypoints) if isinstance(keypoints, (tuple, list)) else ()
+        joint = tuple(keypoints) if isinstance(keypoints, Sequence) else ()
         if len(joint) != 3 or not all(_is_strict_int(i) and i >= 0 for i in joint) or len(set(joint)) != 3:
             raise _invalid_config(f"keypoints must be three different keypoint numbers from 0, such as (5, 7, 9), got {keypoints!r}")
         self._joint = joint
@@ -124,7 +124,8 @@ class RepCounter(Solution):
         if (last := max(self._joint)) >= len(row):
             raise _invalid_config(f"the model has the keypoints 0 to {len(row) - 1}, so there is no keypoint {last}")
         found = [row[i] for i in self._joint]
-        return tuple((x, y) for x, y, *conf in found) if all(conf >= self._min_conf for _, _, *seen in found for conf in seen) else ()
+        seen = all(math.isfinite(x) and math.isfinite(y) and all(p >= self._min_conf for p in conf) for x, y, *conf in found)
+        return tuple((x, y) for x, y, *_ in found) if seen else ()
 
     def draw(self, image: Any, *, bgr: bool = False) -> Any:
         """A copy of ``image`` with the joint, count, stage and angle of everybody whose joint was visible in the last update.

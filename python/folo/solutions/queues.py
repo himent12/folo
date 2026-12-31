@@ -21,9 +21,9 @@ class QueueStatus:
     waiting: Mapping[int, float]
     #: Whether the queue is longer than ``max_length``, or somebody has waited for longer than ``max_wait``.
     alert: bool
-    #: Those who left the queue in this update.
+    #: Those who lost their place in this update, because they were gone for longer than ``patience``.
     finished: Tuple[Visit, ...]
-    #: How many left the queue so far, and how long they had waited.
+    #: How many lost their place so far, and how long they had waited.
     visits: int
     mean_wait: float
     longest_wait: float
@@ -43,7 +43,8 @@ class QueueManager(Zones):
     (2, {7: 3.0, 8: 2.0}, True)
 
     :class:`RegionCounter` says who is in a zone in this frame. This class says who is in the queue: with ``min_wait``, people
-    who only walk through are left out, and somebody whom the model misses for a moment keeps the place and the time.
+    who only walk through are left out, and somebody whom the model misses for a moment keeps the place and the time. Somebody
+    who is seen outside is not waiting, but gets the place and the time back when they return within ``patience`` seconds.
 
     When the tracker loses somebody and finds them again under another id, their time starts again.
     """
@@ -79,10 +80,11 @@ class QueueManager(Zones):
         self._last = {}
         for queue in self._regions:
             here = [box for box in boxes if inside(self._where(box), queue.corners)]
-            finished = queue.leave(now, self._patience, {box.track_id for box in here})
+            ids = {box.track_id for box in here}
+            finished = queue.leave(now, self._patience, ids)
             for box in here:
                 queue.stay(box, now)
-            waiting = queue.stays()
+            waiting = queue.stays({box.track_id for box in boxes if box.track_id is not None} - ids)
             queue.peak = max(queue.peak, len(waiting))
             too_long = self._max_length is not None and len(waiting) > self._max_length
             too_slow = self._max_wait is not None and any(wait > self._max_wait + SPARE for wait in waiting.values())
@@ -97,10 +99,12 @@ class QueueManager(Zones):
 
         A queue with an alert is red.
         """
+        from .._draw import _PALETTE
+
         canvas = Canvas(image, bgr)
-        for i, queue in enumerate(self._regions, 1):
+        for i, queue in enumerate(self._regions):
             status = self._last.get(queue.name)
-            color = 0 if status is not None and status.alert else i
+            color = 0 if status is not None and status.alert else 1 + i % (len(_PALETTE) - 1)  # Only an alert is red.
             canvas.outline(queue.corners, color)
             waiting = status.waiting if status is not None else {}
             canvas.text(middle(queue.corners), f"{queue.name}: {len(waiting)} waiting, {max(waiting.values(), default=0.0):.0f} s", color)

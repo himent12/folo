@@ -54,7 +54,7 @@ class DistanceCalculator(Solution):
         """
         super().__init__(classes, anchor)
         self.unit = "px" if pixels_per_meter is None else "m"
-        self._scale = 1.0 if pixels_per_meter is None else 1 / number(pixels_per_meter, "pixels_per_meter", above=0)
+        self._pixels = 1.0 if pixels_per_meter is None else number(pixels_per_meter, "pixels_per_meter", above=0)
         self._least = number(min_distance, "min_distance", above=0) if min_distance is not None else None
         self._cooldown = count(cooldown, "cooldown", least=0)
         self.reset()
@@ -79,7 +79,7 @@ class DistanceCalculator(Solution):
         return list(self._last)
 
     def _pair(self, first: DetectionBox, start: Point, second: DetectionBox, end: Point) -> Distance:
-        value = math.dist(start, end) * self._scale
+        value = math.dist(start, end) / self._pixels  # Times 1 / pixels, 98 / 49 is less than 2.
         close = alert = self._least is not None and value < self._least
         if close and first.track_id is not None and second.track_id is not None:
             key = min(first.track_id, second.track_id), max(first.track_id, second.track_id)

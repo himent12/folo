@@ -48,6 +48,21 @@ class TestQueueManager(unittest.TestCase):
         for boxes in (second, second, both): status = queue.update(boxes)["1"]
         self.assertEqual(list(status.waiting.items()), [(2, 3.0), (1, 0.0)])  # Gone for too long, so back at the end.
 
+    def test_who_is_seen_outside_is_not_waiting(self) -> None:
+        inside, outside, other = box(50, 50, 1), box(150, 50, 1), box(40, 40, 2)
+        queue = QueueManager([SQUARE], fps=10, max_length=1, max_wait=0.4)
+        for _ in range(6): status = queue.update([inside])["1"]
+        self.assertEqual((list(status.waiting), status.alert), ([1], True))
+        for boxes in ([outside, other], [other], [other]):  # Also when the model misses them after they left.
+            status = queue.update(boxes)["1"]
+            self.assertEqual((list(status.waiting), status.length, status.peak, status.alert, status.finished), ([2], 1, 1, False, ()))
+        status = queue.update([other, inside])["1"]
+        self.assertEqual([(key, round(wait, 6)) for key, wait in status.waiting.items()], [(1, 0.9), (2, 0.3)])  # Back in time.
+        self.assertEqual((status.peak, status.alert), (2, True))
+        self.assertEqual(list(queue.update([other])["1"].waiting), [1, 2])  # Missed inside, and no longer outside.
+        ended = [visit.track_id for _ in range(15) for visit in queue.update([other, outside])["1"].finished]
+        self.assertEqual((ended, list(queue.update([other, inside])["1"].waiting)), ([1], [2, 1]))
+
     def test_an_alert_for_the_length_and_for_the_wait(self) -> None:
         for options, want in (({"max_length": 1}, [0, 0, 1, 1]), ({"max_wait": 0.2}, [0, 0, 0, 1]), ({"max_length": 0}, [1] * 4), ({}, [0] * 4)):
             queue = QueueManager([SQUARE], fps=10, **options)
@@ -68,12 +83,15 @@ class TestQueueManager(unittest.TestCase):
         zones = {"left": SQUARE, "all": [(0, 0), (100, 0), (100, 100), (0, 100)]}
         queue, region = QueueManager(zones, fps=5, patience=0.5), RegionCounter(zones, fps=5, patience=0.5)
         ended = 0
+        last_seen_inside: Dict[str, Dict[Optional[int], bool]] = {name: {} for name in zones}
         for _ in range(300):
             boxes = [box(rng.uniform(0, 120), 50, i, rng.randrange(2)) for i in range(5) if rng.random() < 0.7]
             waiting, inside = queue.update(boxes), region.update(boxes)
             for name in zones:
                 a, b = waiting[name], inside[name]
                 self.assertEqual({key: a.waiting[key] for key in b.dwell}, b.dwell)
+                last_seen_inside[name].update({one.track_id: one.track_id in b.dwell for one in boxes})
+                self.assertTrue(all(last_seen_inside[name][key] for key in a.waiting))
                 self.assertEqual((a.finished, a.visits, a.mean_wait, a.longest_wait), (b.finished, b.visits, b.mean_dwell, b.max_dwell))
                 ended += len(a.finished)
         self.assertGreater(ended, 100)
@@ -87,6 +105,10 @@ class TestQueueManager(unittest.TestCase):
         queue.update([box(150, 50)])
         out = queue.draw(image)
         self.assertEqual([[picture.getpixel((x, 20)) == RED for x in (30, 130)] for picture in (plain, out)], [[False, False], [False, True]])
+        queue.reset()
+        self.assertEqual(queue.draw(image).tobytes(), plain.tobytes())
+        many = QueueManager([[(x + 5 * i, y) for x, y in SQUARE] for i in range(45)])
+        self.assertNotIn(RED, [color for _, color in many.draw(image).getcolors(20000)])
         self.assertEqual(image.getcolors(), [(20000, (255, 255, 255))])
 
 
@@ -122,6 +144,12 @@ class TestDistanceCalculator(unittest.TestCase):
     def test_the_limit_has_the_unit_of_the_distance(self) -> None:
         near = DistanceCalculator(min_distance=2, pixels_per_meter=10)
         self.assertEqual([[p.close for p in near.update([box(0, 0, 1), box(x, 0, 2)])] for x in (21, 19)], [[False], [True]])
+
+    def test_exactly_at_the_limit_is_not_too_close(self) -> None:
+        for scale in range(1, 200):
+            near = DistanceCalculator(min_distance=2, pixels_per_meter=scale)
+            seen = [near.update([box(0, 0, 1), box(x, 0, 2)])[0] for x in (2 * scale, 2 * scale - 1)]
+            self.assertEqual([(p.close, p.alert) for p in seen], [(False, False), (True, True)], scale)
 
     def test_without_tracks_every_close_frame_is_an_alert(self) -> None:
         gaps = DistanceCalculator(min_distance=20)
@@ -176,7 +204,7 @@ class TestRepCounter(unittest.TestCase):
         self.assertAlmostEqual(seen[0].angle or 0, 120)
 
     def test_it_counts_in_the_stage_where_somebody_began(self) -> None:
-        self.assertEqual([s.count for s in self.follow(RepCounter([0, 1, 2]), [30, 170, 30, 170, 30])], [0, 0, 1, 1, 2])
+        self.assertEqual([s.count for s in self.follow(RepCounter(range(3)), [30, 170, 30, 170, 30])], [0, 0, 1, 1, 2])
 
     def test_everybody_has_a_count_of_their_own(self) -> None:
         counter = RepCounter((0, 1, 2))
@@ -203,8 +231,10 @@ class TestRepCounter(unittest.TestCase):
                 angle = RepCounter(order).update(poses([(1, degrees)]))[1].angle
                 self.assertAlmostEqual(angle or 0, min(degrees, 360 - degrees), places=5)
         same = Keypoints((((5.0, 5.0), (5.0, 5.0), (9.0, 9.0)),), (100, 100), ((1.0, 1.0, 1.0),))
-        frame = poses([(1, 0)]); frame.keypoints = same
-        self.assertEqual(RepCounter((0, 1, 2)).update(frame)[1], RepStatus(0, None, None, False))  # No angle, and not "down".
+        broken = [Keypoints((((5.0, bad), (5.0, 5.0), (9.0, 9.0)),), (100, 100), seen) for bad in (math.nan, math.inf) for seen in (None, ((1.0, 1.0, 1.0),))]
+        for keypoints in (same, *broken):
+            frame = poses([(1, 0)]); frame.keypoints = keypoints
+            self.assertEqual(RepCounter((0, 1, 2)).update(frame)[1], RepStatus(0, None, None, False))  # No angle, and not "down".
 
     def test_it_says_what_it_needs(self) -> None:
         counter = RepCounter((0, 1, 2))
@@ -220,7 +250,10 @@ class TestRepCounter(unittest.TestCase):
         self.follow(counter, [170, 40, 170])
         counter.update(poses([]))
         self.assertEqual(self.follow(counter, [40, 170])[1].count, 2)
-        for _ in range(2): counter.update(poses([]))
+        counter.update(poses([]))
+        self.assertEqual(counter.counts, {1: 2})
+        counter.update(poses([]))
+        self.assertEqual(counter.counts, {})  # As the next frame will have it.
         self.assertEqual((self.follow(counter, [40])[0].count, counter.total), (0, 2))
 
     @unittest.skipIf(pillow is None, "Pillow is not installed")
@@ -255,7 +288,7 @@ class TestSettings(unittest.TestCase):
             lambda: QueueManager([SQUARE], max_length=1.5), lambda: QueueManager([SQUARE], max_length=-1), lambda: QueueManager([SQUARE], max_wait=nan),
             lambda: QueueManager([SQUARE], patience=-1), lambda: DistanceCalculator(pixels_per_meter=0), lambda: DistanceCalculator(min_distance=0),
             lambda: DistanceCalculator(min_distance=True), lambda: DistanceCalculator(cooldown=-1), lambda: DistanceCalculator(anchor="feet"),
-            lambda: RepCounter(joint[:2]), lambda: RepCounter((0, 1, 1)), lambda: RepCounter((0, 1, -1)), lambda: RepCounter((0, 1, True)), lambda: RepCounter("012"),
+            lambda: RepCounter(joint[:2]), lambda: RepCounter((0, 1, 1)), lambda: RepCounter((0, 1, -1)), lambda: RepCounter((0, 1, True)), lambda: RepCounter("012"), lambda: RepCounter({0, 1, 2}),  # type: ignore[arg-type]
             lambda: RepCounter(5), lambda: RepCounter(joint, up_angle=90, down_angle=90), lambda: RepCounter(joint, up_angle=181), lambda: RepCounter(joint, down_angle=0),
             lambda: RepCounter(joint, min_conf=1.1), lambda: RepCounter(joint, forget_after=0), lambda: RepCounter(joint, classes=[]),
         ):
