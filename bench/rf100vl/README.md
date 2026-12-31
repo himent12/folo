@@ -1,0 +1,154 @@
+# RF100-VL: how FOLO does outside COCO
+
+[RF100-VL](https://arxiv.org/abs/2505.20612) is 100 detection datasets from seven domains: aerial, documents, plants
+and animals, industry, lab imaging, sport and a mixed rest. This harness fine-tunes **FOLO variants** on them, tests
+each on the held-out images and shows which kinds of errors cost accuracy in which domain. It compares FOLO with
+FOLO: sizes, backbones, recipes, LoRA, box limits and presets.
+
+| file | what it does |
+|---|---|
+| `manifest.json` | the 100 datasets at one fixed revision: domain, hashes, counts, and the 12 in `probe12` |
+| `suite.py` | lists, downloads and checks datasets |
+| `variants.json`, `variants.py` | what each variant trains and how it is tested |
+| `runners.py` | train, test and score every variant on every dataset; continues after an interruption |
+| `scoring.py` | pycocotools AP with 500 and 100 boxes, for one dataset |
+| `errors.py` | how much AP50 each kind of error costs |
+| `report.py` | Markdown, JSON and CSV comparison, and the regression check |
+| `cloud_run.py` | split a sweep over rented GPUs and merge the results |
+| `test_*.py`, `fake_folo.py` | tests with a stand-in for `folo`: `python -m unittest discover -s bench/rf100vl` |
+
+It needs Python 3.10.12, 3.11.4 or 3.12 and later, `pip install numpy pycocotools`, and `folo` on the `PATH` (or
+`--folo PATH`).
+
+## Run it
+
+```sh
+# See what is in the small subset, then download it (4.8 GB; all 100 are 43 GB)
+python bench/rf100vl/suite.py list --datasets probe12
+python bench/rf100vl/suite.py fetch --data datasets/rf100-vl --datasets probe12
+
+# Fine-tune and test two variants. Run the same line again after an interruption.
+python bench/rf100vl/runners.py --data datasets/rf100-vl --variants s,s-transfer --datasets probe12 --sweep
+
+# Compare them
+python bench/rf100vl/report.py --baseline s --datasets probe12 --out runs-bench/rf100vl/report
+```
+
+`--datasets` takes `probe12`, `full100`, `domain:Aerial`, dataset names, or a comma list of those. `!` leaves a part
+out, as in `full100,!probe12`. `--dry-run` prints the training commands without running them.
+
+**This is hours of GPU work.** The runner therefore refuses to train more than one model without `--sweep`. An RTX
+4080 SUPER trained Nano at about 600 and Small at about 250 images per second in earlier runs (median over datasets,
+batch 16, `--amp`, `--cache ram`, validation images counted as a third). At those speeds `probe12` takes Nano about half an hour and Small 1.3 hours. `full100` takes about 6
+and 14 hours.
+
+## Which datasets
+
+`probe12` is for trying ideas and `full100` is for decisions. The 12 were chosen by what they test, such as small
+objects, crowds, few training images, and thermal, MRI and microscope pictures. Each domain has at least one, and no test
+image has a near-copy in train.
+
+A subset is a rough guide. In public results of 14 other detectors, the AP change between two versions of the same
+model on `probe12` differed from the change on all 100 datasets by 1.6 AP (root mean square, 9 pairs). Choosing the 12
+to fit those results did not help: on models left out of the choice, it was no better on average than random picks. So
+treat a `probe12` change under about 2 AP as undecided and run `full100`. If you tried many variants on `probe12`,
+confirm the winner on `full100,!probe12`: those 88 datasets played no part in the choice.
+
+In 14 of the 100 datasets, more than half of the test images show the same photo or video as a training image,
+[according to an audit of the file names](https://github.com/dchristopoulos/detection-benchmark-audit). Such a dataset
+rewards memory. The report has a column without them.
+
+The files come from [a copy of the datasets on Hugging Face](https://huggingface.co/datasets/LibreYOLO/rf100-vl) at a
+fixed revision. It needs no account and lists every dataset as MIT-licensed. If it goes away, `suite.py check` tells
+whether a copy from elsewhere has the same test labels and the same number of images and boxes.
+
+## Protocol
+
+- Fine-tune on `train`, choose the checkpoint on `valid`, and use `test` once, for the score.
+- 100 epochs at 640 px, batch 16 (8 for `l`), seed 0. A variant changes only what `variants.json` says.
+- Test with confidence 0.001 and at most 500 boxes per image. AP is pycocotools' mean over IoU 0.50 to 0.95. The final
+  number is the plain mean over datasets.
+- COCO's own limit is 100 boxes per class and image. The runner also computes that AP and stops if `folo val --coco`
+  reports a different one.
+
+The scorer gave the same AP, AP50, AP75 and recall as a separately written one on 70 saved FOLO results, at both limits.
+
+## Variants
+
+| variant | compares | needs |
+|---|---|---|
+| `n`, `s`, `l` | model size | `folo2-l.folo` for `l` |
+| `n-transfer`, `s-transfer` | default recipe with a slower backbone and an optimizer step after every batch | |
+| `s-multiscale` | fixed with varying training size | |
+| `s-lora16` | full fine-tuning with LoRA | a build with `folo train --lora-rank` |
+| `s-scratch` | what pretrained weights add | |
+| `s-frontier`, `s-vit`, `s-convnext` | backbones | their weights, named in `variants.json` |
+| `s-max100`, `s-fast`, `s-accurate`, `s-flip`, `s-800` | box limit, preset, mirrored view and test size | the checkpoints of `s`, so no training |
+
+Weights that are not [published](../../docs/CLI.md#weights) go into one folder, passed as `--weights-dir`. Before any
+training starts, the runner asks `folo describe` whether the build knows every option. To add a variant, add a line to
+`variants.json` or pass your own file with `--variants-file`.
+
+## What the report explains
+
+- **Accuracy:** AP, AP50, AP75, AP90 and AP by object size, the share of objects found at all, and the mean with
+  equal weight per domain.
+- **Change:** AP against the baseline on the same datasets, with an interval from resampling the datasets. It does not
+  cover the training seed. For that, copy a variant with another `seed`.
+- **What costs AP50:** how much AP50 would rise if one kind of error did not exist, following
+  [TIDE](https://arxiv.org/abs/2008.08115).
+
+  | error | the box |
+  |---|---|
+  | `class` | fits an object (IoU 0.5 or more) of another class |
+  | `loose` | touches an object of its class, IoU 0.1 to 0.5 |
+  | `both` | touches only objects of other classes, IoU 0.1 to 0.5 |
+  | `duplicate` | fits an object of its class that a better box already found |
+  | `background` | touches nothing, IoU under 0.1 |
+  | `missed` | no box: an object without a hit and without a `class` or `loose` box |
+
+- **Object size at the network input:** COCO calls an object small by its size in the original photo. In a 4000 px
+  photo, a 100 px object is only 16 px at 640. This table uses the size the network sees.
+- **Crowded images:** AP with 500 boxes, with 100 per class, and with the 100 best boxes of an image.
+- **Datasets:** the weakest first, with the most costly error and the two classes most often confused above
+  confidence 0.25.
+
+`report.csv` adds the counts of `folo val --diagnostics`.
+
+`--fail-on-regression 0.5` exits with 1 if a variant's mean AP is more than 0.5 below the baseline, or if a dataset is
+missing. `--fail-on-domain-regression 2` also checks each domain.
+
+## Results on disk
+
+Each pair has a folder `<out>/<variant>/<dataset>/` with `result.json`, the boxes in `predictions.json.gz`, the logs
+and `train/run/weights/best.folo`. A finished job is skipped the next time. If the settings, weights or data changed
+since, the runner refuses to mix the results; use another `--out`, or `--redo` to replace them. `--rescore` computes
+the scores again from the saved boxes without a GPU.
+
+A new `folo` build does not make old results invalid, but the report warns when one variant mixes builds.
+
+## Rented GPUs
+
+```sh
+python bench/rf100vl/cloud_run.py plan --variants s,s-transfer --datasets full100 --shards 8 --images-per-second 250
+python bench/rf100vl/cloud_run.py script --variants s,s-transfer --datasets full100 --shards 8 --shard 0 --max-hours 10 > shard0.sh
+```
+
+Copy the script to the machine and run `bash shard0.sh`. It installs `folo`, downloads one dataset at a time, deletes
+it when its jobs are done and packs the results into `rf100vl-0-of-8.tgz`. Nothing here rents or stops a machine:
+**stop it yourself**, or give `--on-exit` a command that does.
+
+- **RunPod:** put a network volume at `/workspace` and set `NVIDIA_DRIVER_CAPABILITIES=all`. If the pod is lost, run
+  the same script in a new one on that volume. A stop command is `--on-exit 'runpodctl stop pod "$RUNPOD_POD_ID"'`.
+- **Colab:** mount Google Drive, upload the script and run `!WORK=/content/drive/MyDrive/rf100vl bash shard0.sh`.
+- Weights for `--weights-dir` go into `weights/` in the `WORK` folder.
+- The folder keeps the first `folo` build and harness it installed. Pick them with `--folo-version` and `--ref`.
+
+Merge the archives and compare:
+
+```sh
+python bench/rf100vl/cloud_run.py merge --into runs-bench/rf100vl rf100vl-*.tgz
+python bench/rf100vl/report.py --baseline s --datasets full100 --out runs-bench/rf100vl/report
+```
+
+[Up: bench/](../README.md)
