@@ -55,6 +55,9 @@ pub struct EnsembleConfig {
     ///
     /// The score a box needs to enter the fusion is the `conf` of its own model. Give the models a lower one than
     /// the ensemble, so that a model that is unsure still supports the box of another one.
+    ///
+    /// [`EnsembleFusion::Wbf`] lowers the score of an object that some models miss. With two equal models, one that only
+    /// one of them finds needs more than twice this value: more than 0.5 by default.
     pub conf: f32,
     /// Boxes that overlap by more than this IoU are one object, also when one model found both. Below the NMS `iou` of
     /// the models (0.7 by default, as here) the fusion joins boxes that a model kept apart.

@@ -914,7 +914,9 @@ They run one after another, so the time is the sum of theirs plus the fusion. `E
 - `Nms` takes every `NmsKind`, so Soft-NMS and Matrix-NMS work across models too. `box_fusion` averages the kept box
   with those that overlap it by more than `iou`.
 - `conf` applies to the fused score. A box enters the fusion when it passes the `conf` of its own model, so open the
-  models with a lower `conf` than the ensemble. A model that is unsure can then support what another one found.
+  models with a lower `conf` than the ensemble. A model that is unsure can then support what another one found. With
+  `Wbf` and two equal models, an object that only one of them finds needs a score above twice the `conf` of the
+  ensemble (above 0.5 by default).
 - `iou` (default 0.7) and `max_det` apply to the fusion. Each model still runs its own NMS with its own settings. The
   fusion also joins two boxes of the same model, so keep its `iou` at or above that of the models. A lower one merges
   separate objects.
@@ -926,7 +928,7 @@ They run one after another, so the time is the sum of theirs plus the fusion. `E
 - A model opened with `PredictConfig::classes` keeps that filter. Its weight then counts only for those classes, so a
   model that knows one class well does not lower the scores of the others. The exception is `Nms` with `agnostic`,
   which compares boxes of all classes and so scales by the largest weight of all models.
-- One model alone keeps its detections as they are.
+- With one model there is nothing to fuse. Its detections only pass the `conf`, `classes` and `max_det` of the ensemble.
 
 An ensemble costs the time of all its models and does not always pay. mAP@50:95 on 500 images of COCO val2017 (the
 1001st to 1500th by id), all models at 640 pixels with `conf` 0.001:

@@ -279,9 +279,9 @@ These options work for images, folders, videos, streams and webcams.
 classes differ only in it. Write `id:N` or `name:NAME` where a class name is itself a number. A name or id that
 the model does not have is a `usage` error that lists its classes. Boxes, labels, crops, tracks and copies all
 use the filtered detections, and the `done` record adds the ids as `classes`. The other classes are dropped before
-NMS, so they neither suppress a kept class nor use up `--max-det`. Two cases differ from filtering a full run
-afterwards: `--score dfl-rank` compares a box with its neighbors of other classes, so scores can move slightly, and
-the `o2o` head picks its best `--max-det` boxes first, so fewer can remain.
+NMS, so they neither suppress a kept class nor use up `--max-det`. The same holds for an `o2o` head, which has no NMS
+and picks its best `--max-det` boxes from the kept classes only. With `--score dfl-rank`, scores can differ slightly
+from those of a full run, because it compares a box with its neighbors of other classes.
 
 `--agnostic-nms` lets a box suppress overlapping boxes of every class. It also applies when views, tiles or scales
 are merged. The default suppresses within a class only. The `done` record adds `agnostic_nms: true`.
