@@ -45,10 +45,11 @@ flags.
   `FOLO_ERR_INVALID_HANDLE` instead of dereferencing invalid memory, and `folo_detector_free()` /
   `folo_tracker_free()` are safe on `NULL` and double-free.
 - **Caller pixels are only borrowed for the call**: `folo_detector_predict_rgb`, `_rgba`, `_image` and `_batch_rgb`
-  check every view first, then read the pixels where they are. They make no full-size copy on the host, and a detector
-  keeps no frame buffers between calls. On a GPU the frame is written once, into its upload buffer. All `data_len`
-  bytes, row padding included, must be initialized, and no thread may write to them until the call returns: edge
-  refinement on a GPU reads them again after the network has run. After that you may reuse or free the source.
+  check every view first, then read the pixels where they are, without converting the frame to packed RGB first. A
+  detector keeps no copy of a frame between calls. On the CPU, reductions by a whole number go through a small buffer
+  per thread, which can hold all of a tiny frame. On a GPU the frame is written once, into its upload buffer. All
+  `data_len` bytes, row padding included, must be initialized, and no thread may write to them until the call returns:
+  edge refinement on a GPU reads them again after the network has run. After that you may reuse or free the source.
   `folo_detector_profile_rgb` copies its probe once, because it predicts it many times.
 - **Channel order is RGB or RGBA**: there is no BGR layout. Swap red and blue before the call, as the Python SDK does
   for `bgr=True`. Alpha is ignored.

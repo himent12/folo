@@ -337,25 +337,28 @@ fn callers(det: *const FoloDetector, iters: usize) {
     let token = det.addr();
     for f in &frames {
         let sources = vec![f.data.clone(); CALLERS];
-        let start = std::sync::Barrier::new(CALLERS + 1);
-        let ms = std::thread::scope(|scope| {
+        // Before the threads, so that a call that fails stops the bench instead of leaving the others at the barrier.
+        (0..4).for_each(|_| _ = single(det, &f.view(&sources[0]), &opts));
+        let start = std::sync::Barrier::new(CALLERS);
+        let times: Vec<_> = std::thread::scope(|scope| {
             let callers: Vec<_> = sources
                 .iter()
                 .map(|data| {
                     let (start, opts) = (&start, &opts);
                     scope.spawn(move || {
                         let (det, view) = (ptr::without_provenance(token), f.view(data));
-                        (0..4).for_each(|_| _ = single(det, &view, opts));
                         start.wait();
+                        let begin = Instant::now();
                         (0..iters).for_each(|_| _ = single(det, &view, opts));
+                        (begin, Instant::now())
                     })
                 })
                 .collect();
-            start.wait();
-            let t = Instant::now();
-            callers.into_iter().for_each(|c| c.join().expect("caller"));
-            t.elapsed().as_secs_f64() * 1e3
+            callers.into_iter().map(|c| c.join().expect("caller")).collect()
         });
+        let begin = times.iter().map(|t| t.0).min().expect("callers");
+        let end = times.iter().map(|t| t.1).max().expect("callers");
+        let ms = (end - begin).as_secs_f64() * 1e3;
         println!("c{CALLERS}  {:<22} wall {:>7.3} ms per frame", f.label, ms / (CALLERS * iters) as f64);
     }
 }

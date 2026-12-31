@@ -13,7 +13,7 @@ const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// # Safety
 /// If `view.data` is non-null, all `view.data_len` bytes there (row padding included) must be readable and
 /// initialized, and must not change throughout `'a`.
-pub(crate) unsafe fn borrow_image<'a>(view: &FoloImageView) -> FfiResult<ImageView<'a>> {
+pub(crate) unsafe fn borrow_image<'a>(view: &'a FoloImageView) -> FfiResult<ImageView<'a>> {
     let (vw, vh, vc, len, sb) = (view.width, view.height, view.channels, view.data_len, view.stride_bytes);
     ensure_ffi! {
         !view.data.is_null() => FfiError::null_ptr("image.data");
