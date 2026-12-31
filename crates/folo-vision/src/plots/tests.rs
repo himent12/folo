@@ -198,6 +198,15 @@ fn any_dash_pattern_ends() {
 }
 
 #[test]
+fn dashes_without_a_positive_length_are_a_solid_line() {
+    let line = |stroke| lines(32, Rect::new(0, 0, 32, 32), &[(0.0, 4.5), (3e5, 4.5)], stroke);
+    let solid = line(Stroke::solid(BLACK, 1.0));
+    for (on, off) in [(4.0, -10.0), (4.0, 0.0), (-4.0, 2.0), (0.0, 2.0), (4.0, f32::NAN), (f32::NAN, 4.0)] {
+        assert_eq!(line(Stroke::dashed(BLACK, 1.0, on, off)), solid, "dashes {on} and {off}");
+    }
+}
+
+#[test]
 fn nothing_is_drawn_without_a_size() {
     let mut c = Canvas::new(20, 20, WHITE);
     for v in [0.0, -1.0, f32::NAN, f32::INFINITY] {

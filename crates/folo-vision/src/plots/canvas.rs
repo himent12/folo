@@ -78,7 +78,9 @@ pub struct Stroke {
     pub color: Rgb,
     /// Line width in pixels. Without a positive, finite width nothing is drawn.
     pub width: f32,
-    /// Lengths of a dash and of the gap after it, in pixels. `None` draws a solid line.
+    /// Lengths of a dash and of the gap after it, in pixels. `None` draws a solid line, and so does a length that is not
+    /// positive. The pattern starts at the first point of a line; when that is more than 2^53 pixels away, the place of
+    /// the dashes on the canvas is approximate.
     pub dash: Option<(f32, f32)>,
 }
 

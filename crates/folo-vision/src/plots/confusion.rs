@@ -24,7 +24,8 @@ const MAX_LABEL: i32 = 170;
 /// With more than 40 classes, the 39 with the most true boxes are shown and the others are summed as `other`. A note
 /// then says how much of the diagonal cell of `other` is correct, since it also holds mix-ups between those classes.
 ///
-/// A matrix without a cell for every pair of classes, as in a damaged file, is not drawn: the image says so.
+/// A matrix without a cell for every pair of classes, or with counts whose sum does not fit in 64 bits, comes from a
+/// damaged file. It is not drawn: the image says so.
 pub fn plot_confusion_matrix<S: AsRef<str>>(
     report: &EvalReport,
     class_names: &[S],
@@ -34,8 +35,10 @@ pub fn plot_confusion_matrix<S: AsRef<str>>(
     let Some(m) = Grid::new(&report.confusion, class_names) else {
         let mut c = Canvas::new(640, 120, SURFACE);
         heading(&mut c, 24, 18, title, "", None);
-        let text = format!("The matrix of {} classes is incomplete.", report.confusion.num_classes);
-        c.text(24, 60, &text, TextStyle::new(Font::Regular, INK_SOFT));
+        let nc = report.confusion.num_classes;
+        let text =
+            format!("The matrix of {nc} classes is damaged: it lacks cells, or its counts are too large.");
+        c.text(24, 60, &Font::Regular.fit(&text, false, 592), TextStyle::new(Font::Regular, INK_SOFT));
         return c.into_image();
     };
     let n = m.labels.len() as i32;
@@ -163,12 +166,15 @@ struct Other {
 }
 
 impl Grid {
-    /// `None` when the matrix does not have the size it says, as a report read from a file may.
+    /// `None` when the matrix does not have the size it says or its counts are too large to add up, as a report read
+    /// from a file may.
     fn new<S: AsRef<str>>(m: &ConfusionMatrix, names: &[S]) -> Option<Self> {
         let nc = m.num_classes;
         if m.matrix.len().checked_sub(1) != Some(nc) || m.matrix.iter().any(|row| row.len() != nc + 1) {
             return None;
         }
+        // Every sum taken later is a part of this one, so none can overflow.
+        m.matrix.iter().flatten().try_fold(0u64, |sum, &v| sum.checked_add(v))?;
         let shown = if nc > MAX_CLASSES { MAX_CLASSES - 1 } else { nc };
         let mut classes: Vec<usize> = (0..nc).collect();
         if shown < nc {
@@ -277,14 +283,17 @@ mod tests {
         let g = Grid::new(&good, &["a"]).unwrap();
         assert_eq!(g.labels, ["a", "class 1", "background"]);
         assert_eq!(g.cells, [0, 1, 2, 10, 11, 12, 20, 21, 22]);
-        // Fewer or more rows, a short row, no rows, and a class count that would not fit in memory.
-        let damage: [fn(&mut ConfusionMatrix); 6] = [
+        // Fewer or more rows, a short row, no rows, a class count that would not fit in memory, and counts that
+        // overflow in one column and only over the whole matrix.
+        let damage: [fn(&mut ConfusionMatrix); 8] = [
             |m| m.matrix.truncate(2),
             |m| m.matrix.push(vec![0; 3]),
             |m| m.matrix[1].truncate(2),
             |m| m.matrix.clear(),
             |m| m.num_classes = 1,
             |m| m.num_classes = usize::MAX,
+            |m| m.matrix[0][0] = u64::MAX,
+            |m| (m.matrix[0][0], m.matrix[1][1]) = (u64::MAX / 2, u64::MAX / 2 + 1),
         ];
         for (i, damage) in damage.iter().enumerate() {
             let mut m = good.clone();
@@ -293,6 +302,14 @@ mod tests {
             let report = EvalReport { confusion: m, ..crate::metrics::Evaluator::new(2).compute() };
             let img = plot_confusion_matrix(&report, &["a"], false);
             assert_eq!((img.width, img.height), (640, 120), "damage {i}");
+        }
+        // The largest counts that do add up are drawn, also when classes are summed.
+        for nc in [1, 80] {
+            let most = matrix(nc, |p, t| if p == t && p >= nc - 1 { u64::MAX / 2 } else { 0 });
+            let report = EvalReport { confusion: most, ..crate::metrics::Evaluator::new(nc).compute() };
+            for normalized in [false, true] {
+                assert!(plot_confusion_matrix(&report, &["a"], normalized).height > 120);
+            }
         }
     }
 

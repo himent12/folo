@@ -343,8 +343,8 @@ plots::write_plot(&run_dir.join(plots::LABELS_FILE), &labels)?;
   rare cells stay visible next to a dominant one.
 - **Missing data.** An empty evaluation, a run without epochs and an empty dataset give a plot that says so. Values that
   are not finite leave a gap in a curve. `labels.png` leaves out boxes with such values or without a positive size and
-  counts them in its title. A confusion matrix that lacks cells, as in a damaged report file, is not drawn; the image
-  says so.
+  counts them in its title. A confusion matrix from a damaged report file, which lacks cells or has counts that do not
+  add up in 64 bits, is not drawn; the image says so.
 
 The colours are the light theme of the [design system](../design/README.md): a class has the same hue here, in Studio
 and in Desktop. Text uses two bitmap fonts with the printable ASCII characters. Accented letters of Western European
