@@ -239,10 +239,15 @@ fn conv_both_tile_configs() {
 }
 
 /// Tiles whose sides are no powers of two, so that three, five, seven or nine threads share the columns of a `vec4`.
+/// Every device has the memory for the first three.
 #[test]
 fn conv_uneven_tile_configs() {
+    let ctx = gpu!();
     let tiles =
-        [(24, 16, 12, 4, 4), (40, 16, 20, 4, 8), (28, 16, 28, 4, 4), (72, 16, 36, 8, 4), (60, 48, 20, 12, 4)];
+        [(24, 16, 12, 4, 4), (40, 16, 20, 4, 8), (28, 16, 28, 4, 4), (72, 16, 36, 8, 4), (60, 48, 20, 12, 4)]
+            .map(|(bm, bn, bk, tm, tn)| TileConfig { bm, bn, bk, tm, tn });
+    let fit = |limit| tiles.into_iter().filter(move |t| t.workgroup_bytes() <= limit);
+    assert!(fit(16_384).eq(tiles[..3].iter().copied()));
     let cases = [
         dc((1, 3, 5, 5, 24, 1, sq(2, 1, 0))),
         conv_desc((2, 16, 12, 12, 20, 1, sq(3, 1, 1)), UnaryOp::Relu, DType::F32),
@@ -250,8 +255,7 @@ fn conv_uneven_tile_configs() {
         dc((1, 5, 12, 10, 8, 1, sq(7, 2, 3))),
         dc((2, 12, 6, 6, 9, 1, sq(1, 1, 0))),
     ];
-    for (bm, bn, bk, tm, tn) in tiles {
-        let cfg = TileConfig { bm, bn, bk, tm, tn };
+    for cfg in fit(ctx.caps().max_workgroup_storage) {
         for (d, seed) in cases.iter().zip(90..) {
             run(d, true, Some(cfg), seed);
             run(&Conv2dDesc { dtype: DType::F16, ..*d }, false, Some(cfg), seed);
