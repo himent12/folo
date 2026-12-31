@@ -76,9 +76,11 @@ describe('builtCss, load-faults, leaks, and parity PNG codec', () => {
     expect([dec.width, dec.height, [...dec.data]]).toEqual([2, 2, [...img.data]]);
   });
 
-  it('leakProblem allows caches that fill on the first visits and a few nodes per visit, not a page kept each time', () => {
-    expect([leakProblem('grid', [1118, 1125, 1133, 1137, 1141, 1149, 1153]), leakProblem('grid', [900, 4000, 4000, 4000, 3000, 4000, 4000])]).toEqual(['', '']);
-    expect(leakProblem('editor', [1191, 1958, 2732, 3499, 4270, 5037, 5804])).toContain('editor: 5 visits left 3846 DOM nodes behind');
+  it('leakProblem finds a page kept on each visit, whatever one count says, and allows a few nodes, caches and a lone spike', () => {
+    const fine = { 'a few nodes': [1118, 1125, 1133, 1137, 1141, 1149, 1153], 'caches first': [900, 4000, 4000, 4000, 4000, 4000, 4000], 'last count high': [1000, 1000, 1000, 1000, 1000, 1000, 2000], 'one kept for good': [1000, 1000, 1000, 1000, 2100, 2100, 2100] };
+    for (const [name, nodes] of Object.entries(fine)) expect(leakProblem(name, nodes)).toBe('');
+    const leaks = { editor: [1191, 1958, 2732, 3499, 4270, 5037, 5804], 'warm-up count high': [1000, 5000, 1800, 2600, 3400, 4200, 5000], 'last count low': [1000, 1800, 2600, 3400, 4200, 5000, 1800], 'every other visit': [1000, 1000, 2600, 2600, 4200, 4200, 5800] };
+    for (const [name, nodes] of Object.entries(leaks)) expect(leakProblem(name, nodes)).toMatch(new RegExp(`^${name}: a visit leaves \\d+ DOM nodes behind`));
   });
 });
 

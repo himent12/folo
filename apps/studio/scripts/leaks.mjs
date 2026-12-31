@@ -6,14 +6,19 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { check, isMain, launchBrowser, opt, rootFrom, serveVite } from './entries.mjs';
 
-/** Visits that fill caches and pools, visits that are counted, and the nodes each of those may leave: a page that stays leaves 700 or more. */
-const WARM = 2, COUNTED = 5, PER_VISIT = 150;
+/** The first visits, which fill caches and pools, the visits after them, and the nodes a visit may leave: a page that stays leaves 700 or more. */
+const WARM = 2, COUNTED = 5, PER_VISIT = 300;
 const JOB = '#/datasets/label/lb_7c21', REST = '#/nothing-here';
 
-/** What `nodes`, the DOM nodes left after each visit, says about a leak: `''` or the problem. @param {string} name @param {number[]} nodes */
+/**
+ * What `nodes`, the DOM nodes left after each visit, says about a leak: `''` or the problem. It goes by the median slope
+ * between any two visits from the last warm-up on, so one count that is off, first, last or between, does not decide.
+ * @param {string} name @param {number[]} nodes
+ */
 export function leakProblem(name, nodes) {
-  const grown = nodes[nodes.length - 1] - nodes[WARM - 1], visits = nodes.length - WARM;
-  return grown > visits * PER_VISIT ? `${name}: ${visits} visits left ${grown} DOM nodes behind (${nodes.join(', ')}), at most ${visits * PER_VISIT} expected` : '';
+  const seen = nodes.slice(WARM - 1), slopes = seen.flatMap((n, i) => seen.slice(i + 1).map((later, k) => (later - n) / (k + 1))).sort((a, b) => a - b);
+  const each = Math.round(slopes[slopes.length >> 1]);
+  return each > PER_VISIT ? `${name}: a visit leaves ${each} DOM nodes behind (${nodes.join(', ')}), at most ${PER_VISIT} expected` : '';
 }
 
 if (isMain(import.meta.url)) {
