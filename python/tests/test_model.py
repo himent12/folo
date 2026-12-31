@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import gc, os, shutil, subprocess, unittest
+import ctypes, gc, os, shutil, struct, subprocess, unittest
 from pathlib import Path
 from typing import Any, Dict, Iterator, List
 from unittest import mock
 
 import _helpers
 import folo
+from folo._images import normalize_source
+from folo._sources import Item, own_frame
 from folo.types import EffectiveInference, Timing
 
 
@@ -39,6 +41,14 @@ class _Detector:
 
 
 FRAME = (bytes(8 * 6 * 3), 8, 6)
+
+
+class _ForeignArray:
+    """An array of another library: it shows its 8 x 6 pixels, but has no ``copy``."""
+
+    def __init__(self, buffer: Any) -> None:
+        self.memory = (ctypes.c_uint8 * len(buffer)).from_buffer(buffer)
+        self.__array_interface__ = {"shape": (6, 8, 3), "typestr": "|u1", "data": (ctypes.addressof(self.memory), False), "version": 3}
 
 
 class TestFolo(unittest.TestCase):
@@ -122,6 +132,11 @@ class TestFolo(unittest.TestCase):
 
         first = lambda source: (source.data if isinstance(source, folo.ImageInput) else source[0])[0]
         kinds = {"tuple": lambda b: (b, 8, 6), "view": lambda b: (memoryview(b), 8, 6), "ImageInput": lambda b: folo.ImageInput(b, 8, 6)}
+        # Half of the bytes, so half as wide. Rows that are skipped take their stride with them.
+        kinds["stepped view"] = lambda b: (memoryview(b)[::2], 4, 6)
+        kinds["stepped ImageInput"] = lambda b: folo.ImageInput(memoryview(b)[::2], 4, 6)
+        kinds["skipped rows"] = lambda b: (memoryview(b).cast("B", (6, 24))[::2], 7, 3, 3, 48)
+        kinds["foreign array"] = lambda b: _ForeignArray(b)
         if np := _helpers.optional_import("numpy"):
             kinds["array"] = lambda b: np.frombuffer(b, dtype="uint8").reshape(6, 8, 3)
         for kind, wrap in kinds.items():
@@ -132,6 +147,17 @@ class TestFolo(unittest.TestCase):
                     values = [15, 72, 213]
                     if kind == "array": self.assertEqual([int(r.orig_img[0, 0, 0]) for r in results], values)
                     else: self.assertEqual(([first(c["source"]) for c in self.native.calls], [first(r.orig_img) for r in results]), (values, values))
+
+    def test_a_kept_frame_shows_the_same_pixels(self) -> None:
+        pixels = bytes(range(144))
+        view = memoryview(pixels)
+        for source in (
+            (view[::2], 4, 6), (view.cast("B", (6, 24))[::2], 7, 3, 3, 48), (view.cast("B", (6, 24))[::2], 8, 3, 3, 48), (view[::-1], 8, 6),
+            folo.ImageInput(view.cast("B", (6, 24))[::2], 5, 3, 4, 48, bgr=True), (view, 7, 6, 3, 24), _ForeignArray(bytearray(pixels)),
+        ):
+            want, got = (normalize_source(s, bgr=False).to_tight_rgb_bytes() for s in (source, own_frame(Item(source)).source))
+            self.assertEqual(want, got)
+        with self.assertRaisesRegex(folo.FoloInvalidImageError, "must be positive"): self.model(iter([(view.cast("B", (6, 24))[::2], 8, 0, 3, 48)]))
 
     def test_bgr_applies_to_frames_and_never_to_files(self) -> None:
         path = self.images("a.png") / "a.png"
@@ -187,10 +213,18 @@ class TestFolo(unittest.TestCase):
         with mock.patch.object(_Detector, "score", 0.75):
             self.assertEqual([len(self.model.track(FRAME, conf=conf).boxes) for conf in (0.74, 0.75, 0.76, 1.0)], [1, 0, 0, 0])
             self.assertEqual(len(self.model.track(FRAME, conf=0.75, conf_inclusive=True).boxes), 1)
+        # No box scores over 1, and as for the detector 0.6 is the 32-bit number next to it, which this box scores.
+        for score, conf in ((1.0, 1.0), (struct.unpack("<f", struct.pack("<f", 0.6))[0], 0.6), (struct.unpack("<f", struct.pack("<f", 0.7))[0], 0.7), (0.0, -0.0)):
+            with self.subTest(score), mock.patch.object(_Detector, "score", score):
+                tracker = {"low_thresh": 0.0, "high_thresh": 0.0, "new_track_thresh": 0.0}
+                self.assertEqual([len(self.model.track(FRAME, conf=conf, conf_inclusive=i, tracker=tracker).boxes) for i in (False, True)], [0, 1])
+        for options in ({}, {"conf": 0.5}):
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "conf_inclusive must be a bool"): self.model.track(FRAME, conf_inclusive="false", **options)
         self.model.track(FRAME, persist=True, conf=0.5)
         self.assertEqual(self.model.track(FRAME, persist=True, conf=0.6).tracks.frame_id, 2)
         for bad in (-0.1, 1.5, True, "x"):
-            with self.subTest(bad), self.assertRaisesRegex(folo.FoloInvalidConfigError, "conf must be"): self.model.track(FRAME, conf=bad)
+            for inclusive in (False, True):
+                with self.subTest(bad), self.assertRaisesRegex(folo.FoloInvalidConfigError, "conf must be"): self.model.track(FRAME, conf=bad, conf_inclusive=inclusive)
         with mock.patch.object(_Detector, "score_rule", "none"):
             self.model.track(FRAME, imgsz=96, tracker={"low_thresh": 0.2})
         self.assertEqual([call["conf"] for call in self.native.calls[-2:]], [0.2, 0.2])
@@ -278,6 +312,8 @@ class TestFoloOnARealModel(unittest.TestCase):
                     self.assertEqual((a.boxes.id, a.boxes.cls), (b.boxes.id, b.boxes.cls))
                     for one, other in zip(a.boxes.xyxy, b.boxes.xyxy):
                         for x, y in zip(one, other): self.assertAlmostEqual(x, y, places=3)
+        # What `conf=1` asks of the program, on boxes that would be tracked without it.
+        self.assertEqual([len(r.boxes) for r in self.model.track(tmp / "clip.mkv", tracker={**tracker, "min_hits": 2**32 - 1})], [0] * 3)
 
 
 if __name__ == "__main__":

@@ -97,9 +97,10 @@ that only trains, validates or exports takes no memory for it.
 | an iterator of frames | a list, or with `stream=True` a generator that holds one batch in memory at a time |
 | a video file, or an `http(s)://` or `rtsp(s)://` stream | the same, one `Results` per frame |
 
-Videos run through the `folo` program and ffmpeg. They also take the options of `folo predict`, such as `vid_stride=2` or
-`max_frames=100`. Their results hold no pixels, so `plot()` does not work on them, but `save=True` writes one annotated
-MP4. A camera stream has no end, so a URL that does not name a video file needs `stream=True` or `max_frames`.
+Videos run through the `folo` program and ffmpeg, without the native library. They also take the options of
+`folo predict`, such as `vid_stride=2` or `max_frames=100`. Their results hold no pixels, so `plot()` does not work on
+them, but `save=True` writes one annotated MP4. A camera has no end, so a URL needs `stream=True` or `max_frames`,
+unless it is an `http(s)://` one that names a video file.
 
 The program runs until the last frame, or until the generator is closed. That happens by itself when you leave a loop
 written as `for result in model.track(..., stream=True)`. If you keep the generator in a variable, close it:
@@ -205,7 +206,8 @@ model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in d
   with `int8=True`, because boxes and scores cannot share one int8 scale.
 - `data=` is a dataset for `folo`, as in `val`. For rknn it is a folder of images, or a text file with one image per line.
 - An existing file is replaced, and a folder keeps its other files. When a file cannot be replaced, the export fails and
-  all old ones stay. A Core ML package is replaced as a whole, so only over an empty folder or another package.
+  all old ones stay. A Core ML package is replaced as a whole, so only over an empty folder or another package without
+  files of yours in it.
 - Images go in as RGB in 0..1, centred on a gray (114) canvas. DeepStream pads with black instead, which can move scores
   near the edges slightly.
 - Triton options: `name`, `version`, `backend` (`onnxruntime` or `tensorrt`), `max_batch_size` (0 turns batching off),

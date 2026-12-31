@@ -11,11 +11,10 @@ from typing import Any, Dict, Generator, Iterator, List, Mapping, Optional, cast
 from urllib.parse import urlsplit
 
 from ._cli import Record, stream_cli
-from ._ffi import PathLike
+from ._ffi import _MAX_U32, _is_strict_int, _require_bool
 from ._sources import VIDEO_SUFFIXES, Item, SaveNames, input_keys
 from .errors import _invalid_config
 from .results import Results
-from .tracker import Tracker
 from .types import DetectionBox, EffectiveInference, PredictionResult, Timing, TrackResult
 
 # Options of `Detector.predict` and `Tracker` that the command does not have.
@@ -38,9 +37,12 @@ def is_video(source: Any) -> bool:
 
 
 def is_live(source: Any) -> bool:
-    """Whether the source may be a camera stream, which has no end of its own: any URL that does not name a video file."""
+    """Whether the source may be a camera, which has no end of its own: any RTSP URL, and any other that does not name a video file."""
     text = os.fsdecode(source)
-    return "://" in text and PurePosixPath(urlsplit(text).path).suffix.lower() not in VIDEO_SUFFIXES
+    if "://" not in text:
+        return False
+    url = urlsplit(text)
+    return url.scheme in ("rtsp", "rtsps") or PurePosixPath(url.path).suffix.lower() not in VIDEO_SUFFIXES
 
 
 def predict_flags(options: Mapping[str, Any]) -> Dict[str, Any]:
@@ -57,24 +59,53 @@ def predict_flags(options: Mapping[str, Any]) -> Dict[str, Any]:
     return flags
 
 
-def just_over(conf: float) -> float:
-    """The lowest score over ``conf``, which a box must exceed. Scores are 32-bit, so the next one is a whole step away."""
-    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0.0 <= conf <= 1.0:
-        raise _invalid_config(f"conf must be a number in 0..=1, got {conf!r}")
-    (bits,) = struct.unpack("<I", struct.pack("<f", conf))
-    return min(1.0, struct.unpack("<f", struct.pack("<I", bits + 1))[0])
+def _f32(value: float) -> float:
+    return float(struct.unpack("<f", struct.pack("<f", value))[0])
 
 
-def track_flags(settings: Mapping[str, Any], conf: Optional[float], lib: Optional[PathLike] = None) -> Dict[str, Any]:
+def _unit(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+        raise _invalid_config(f"{name} must be a Python int or float in 0..=1, got {value!r}")
+    return value
+
+
+def score_floor(conf: float, inclusive: bool = False) -> float:
+    """The lowest score that passes ``conf``, which a box must exceed, or reach if ``inclusive``.
+
+    Scores are 32-bit and the detector compares them with ``conf`` as one, so the next score is a whole step away. After 1
+    that is more than any box can score.
+    """
+    (bits,) = struct.unpack("<I", struct.pack("<f", _unit(conf, "conf") + 0.0))  # -0.0 becomes 0.0.
+    return float(struct.unpack("<f", struct.pack("<I", bits + (not inclusive)))[0])
+
+
+def _check_tracker(settings: Mapping[str, Any]) -> None:
+    """Refuses what :class:`folo.Tracker` refuses for frames. Only frames need the native library, so it is not asked."""
+    low, high, new, _ = (_unit(settings.get(name, 0.5), name) for name in ("low_thresh", "high_thresh", "new_track_thresh", "match_iou"))
+    if _f32(low) > _f32(high):
+        raise _invalid_config(f"low_thresh ({low}) must not exceed high_thresh ({high})")
+    if _f32(new) < _f32(high):
+        raise _invalid_config(f"new_track_thresh ({new}) must be at least high_thresh ({high})")
+    for name, least in (("track_buffer", 0), ("min_hits", 1)):
+        if not _is_strict_int(value := settings.get(name, least)) or not least <= value <= _MAX_U32:
+            raise _invalid_config(f"{name} must be an integer in {least}..={_MAX_U32}, got {value!r}")
+    _require_bool(settings.get("class_aware", True), name="class_aware")
+
+
+def track_flags(settings: Mapping[str, Any], conf: Optional[float]) -> Dict[str, Any]:
     """Options of :class:`folo.Tracker` as options of ``folo predict --track``."""
     flags = predict_flags({name: value for name, value in settings.items() if name != "class_aware"})
     if unknown := sorted(set(flags) - set(_TRACKER_FLAGS)):
         raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
-    Tracker(**settings, lib=lib).close()  # Refuses what it refuses for frames, before `conf` hides it.
+    _check_tracker(settings)  # Before `conf` raises the thresholds, which would hide some mistakes from the command.
     if conf is not None:
         # The command lowers its detector to the tracker's low threshold whatever --conf is. Raising the thresholds keeps
         # boxes up to `conf` away from the tracks, as they are for frames.
-        flags["low_thresh"] = max(flags["low_thresh"], just_over(conf))
+        floor = score_floor(conf)
+        if floor > 1.0:
+            # Thresholds end at 1, which a box can score. So the tracks wait for more matches than any of them gets.
+            floor, flags["min_hits"] = 1.0, _MAX_U32
+        flags["low_thresh"] = max(flags["low_thresh"], floor)
         flags["high_thresh"] = max(flags.get("high_thresh", 0.5), flags["low_thresh"])
         flags["new_track_thresh"] = max(flags["new_track_thresh"], flags["high_thresh"])
     agnostic = None if settings.get("class_aware", True) else True

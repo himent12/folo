@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Uni
 from ._cli import EventHook, Record, build_flags, find_cli, run_cli
 from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
-from ._video import is_live, is_video, just_over, predict_flags, track_flags, video_command, video_results, video_target
+from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
 from ._weights import class_names, is_architecture, resolve_weights
 from .detector import Detector
 from .errors import FoloStatus, _invalid_config, _status_error
@@ -192,13 +192,14 @@ class Folo:
                 raise _invalid_config("persist=True continues tracks between frames: a video is tracked in one call")
             flags = {
                 **predict_flags({**options, "iou": iou, "preset": preset}), "conf": conf,
-                **track_flags(_tracker_settings(tracker or {}), conf, self._lib),
+                **track_flags(_tracker_settings(tracker or {}), conf),
             }
             return self._video(source, flags, batch, stream, save, save_dir, "track")
         sources = self._sources(source, batch, stream, save)
         settings = _tracker_settings(tracker or {})
         # A preset may move scores after the detector's own cut, so that one is set lower and `over` decides.
-        over = None if conf is None else conf if options.get("conf_inclusive") else just_over(conf)
+        inclusive = _require_bool(options.get("conf_inclusive", False), name="conf_inclusive")
+        over = None if conf is None else score_floor(conf, inclusive)
         predict = {**options, "iou": iou, "preset": preset, "conf_inclusive": True}
         active, owned = self._tracker_for(settings, persist)
         low = settings["low_thresh"] if conf is None else conf
@@ -302,8 +303,9 @@ class Folo:
         if floor is None:
             effective = detector.predict(item.source, bgr=bgr and item.path is None, **{**options, "conf": low}).effective
             floor = low
-            if effective.score not in _PLAIN_SCORES and effective.head != "o2o" and 0.0 < low < 1.0:
-                floor = 1.0 / (1.0 + math.exp(_SCORE_MARGIN - math.log(low / (1.0 - low))))
+            if effective.score not in _PLAIN_SCORES and effective.head != "o2o" and low > 0.0:
+                odds = min(low, 1.0 - 1e-6)
+                floor = 1.0 / (1.0 + math.exp(_SCORE_MARGIN - math.log(odds / (1.0 - odds))))
             with self._lock:
                 if self._detector is detector:  # Not closed or retrained meanwhile.
                     self._track_floors[key] = floor

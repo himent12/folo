@@ -132,6 +132,16 @@ def _packed_ndarray_source(array: Any) -> MemoryImageSource:
     return MemoryImageSource(array.__array_interface__["data"][0], array.nbytes, width, height, channels, 0, array)
 
 
+def _pack_view(view: memoryview, width: int, height: int, channels: int, stride_bytes: int) -> Tuple[bytes, int]:
+    """The bytes that a stepped ``view`` shows, and their row stride, which is another one without the skipped bytes."""
+    raw = view.tobytes()
+    if stride_bytes > 0 and view.ndim >= 2 and view.shape is not None and view.shape[0] == height and len(raw) % height == 0:
+        row_bytes, packed = width * channels, len(raw) // height
+        if packed >= row_bytes:
+            stride_bytes = 0 if packed == row_bytes else packed
+    return raw, stride_bytes
+
+
 def _buffer_to_memory_source(
     buf: Union[bytes, bytearray, memoryview], width: int, height: int, channels: int, stride_bytes: int, bgr: bool, borrow: bool = True,
 ) -> MemoryImageSource:
@@ -140,12 +150,7 @@ def _buffer_to_memory_source(
         raise _invalid_image(f"raw image buffer must be bytes, bytearray, or memoryview, got {type(buf).__name__}")
 
     if isinstance(buf, memoryview) and not buf.c_contiguous:
-        raw_bytes = buf.tobytes()
-        if stride_bytes > 0 and buf.ndim >= 2 and buf.shape[0] == height and len(raw_bytes) % height == 0:
-            row_bytes, packed = width * channels, len(raw_bytes) // height
-            if packed >= row_bytes:
-                stride_bytes = 0 if packed == row_bytes else packed
-        buf = raw_bytes
+        buf, stride_bytes = _pack_view(buf, width, height, channels, stride_bytes)
 
     if bgr:
         buf, stride_bytes = _swap_bgr_bytes(buf, width, height, channels, stride_bytes), 0

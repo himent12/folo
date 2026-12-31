@@ -12,7 +12,7 @@ import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import _converters as drivers
@@ -387,12 +387,21 @@ def _convert(request: _Request, driver: Callable[[Job], List[ExportStep]], verbo
 def _require_package(path: Path) -> None:
     """Refuses to replace a folder unless it is empty or a Core ML package with nothing else in it."""
     names = {p.name for p in path.iterdir()} - {".DS_Store"}
-    try:
-        manifest = json.loads((path / "Manifest.json").read_text(encoding="utf-8")) if names == {"Manifest.json", "Data"} else None
-    except (OSError, ValueError):
-        manifest = None
-    if names and not (isinstance(manifest, dict) and "rootModelIdentifier" in manifest):
+    if names and not (names == {"Manifest.json", "Data"} and _is_package(path)):
         raise _invalid_config(f"{path} is a folder with other files in it, not a Core ML package")
+
+
+def _is_package(path: Path) -> bool:
+    """Whether the manifest names a model that ``Data`` holds, and ``Data`` holds nothing that the manifest does not list."""
+    data = path / "Data"
+    try:
+        manifest = json.loads((path / "Manifest.json").read_text(encoding="utf-8"))
+        listed = {key: PurePosixPath(entry["path"]) for key, entry in manifest["itemInfoEntries"].items()}
+        root = listed[manifest["rootModelIdentifier"]]
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return False
+    files = [PurePosixPath(p.relative_to(data).as_posix()) for p in data.rglob("*") if not p.is_dir() and p.name != ".DS_Store"]
+    return data.is_dir() and root in files and all({file, *file.parents} & set(listed.values()) for file in files)
 
 
 def _install(made: Path, output: Path, *, folder: bool) -> Tuple[Path, ...]:

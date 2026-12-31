@@ -126,6 +126,23 @@ class TestPlans(_Case):
                 (self.tmp / name / file).parent.mkdir(parents=True, exist_ok=True)
                 (self.tmp / name / file).write_text("{}")
             self.refused("not a Core ML package", "coreml", output=self.tmp / name)
+        entries = {"id": {"path": "com.apple.CoreML/model.mlmodel"}}
+        for number, (manifest, files) in enumerate((
+            ({"rootModelIdentifier": "id"}, ["Data/com.apple.CoreML/model.mlmodel"]), ([], ["Data/a"]),
+            ({"itemInfoEntries": entries}, ["Data/com.apple.CoreML/model.mlmodel"]),
+            *(({"itemInfoEntries": entries, "rootModelIdentifier": root}, ["Data/com.apple.CoreML/model.mlmodel"]) for root in (None, "other", ["id"])),
+            ({"itemInfoEntries": entries, "rootModelIdentifier": "id"}, ["Data"]),  # A file, not a folder.
+            ({"itemInfoEntries": entries, "rootModelIdentifier": "id"}, ["Data/com.apple.CoreML/other.mlmodel"]),
+            ({"itemInfoEntries": {"id": {"path": "../Manifest.json"}}, "rootModelIdentifier": "id"}, ["Data/a"]),
+            ({"itemInfoEntries": {"id": {"path": 1}}, "rootModelIdentifier": "id"}, ["Data/1"]),
+            ({"itemInfoEntries": entries, "rootModelIdentifier": "id"}, ["Data/com.apple.CoreML/model.mlmodel", "Data/notes.txt"]),
+        )):
+            folder = self.tmp / f"package{number}"
+            for file in files:
+                (folder / file).parent.mkdir(parents=True, exist_ok=True)
+                (folder / file).write_text("mine")
+            (folder / "Manifest.json").write_text(json.dumps(manifest))
+            with self.subTest(manifest=manifest, files=files): self.refused("not a Core ML package", "coreml", output=folder)
         self.refused("would replace the weights", "folo", output=self.tmp / "m.folo")
         self.refused("is a folder, but onnx", "onnx", output=self.tmp)
         self.refused("is a file, but triton", "triton", output=self.tmp / "m.folo")
@@ -217,8 +234,12 @@ class TestConverters(_Case):
 
     def test_coreml(self) -> None:
         def save(path: str) -> None:
-            Path(path, "Data").mkdir(parents=True)
-            Path(path, "Manifest.json").write_text(json.dumps({"rootModelIdentifier": "x", "run": ct.convert.call_count}))
+            for name in ("model.mlmodel", "weights/weight.bin"):
+                file = Path(path, "Data", "com.apple.CoreML", name)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"coreml")
+            items = {"a": {"path": "com.apple.CoreML/weights"}, "b": {"path": "com.apple.CoreML/model.mlmodel"}}
+            Path(path, "Manifest.json").write_text(json.dumps({"itemInfoEntries": items, "rootModelIdentifier": "b", "run": ct.convert.call_count}))
 
         ct, torch = mock.MagicMock(), mock.MagicMock()
         ct.convert.return_value = SimpleNamespace(user_defined_metadata={}, save=save)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import threading
 from dataclasses import replace
@@ -9,7 +10,7 @@ from itertools import count
 from pathlib import Path, PurePath
 from typing import Any, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
-from ._images import _is_pil_image
+from ._images import _is_pil_image, _normalize_array_interface, _pack_view, _validate_dims
 from .errors import FoloInvalidImageError, FoloStatus
 from .types import ImageInput
 
@@ -104,9 +105,11 @@ def expand_sources(source: Any) -> Sources:
     return Sources([Item(source)], single=True)  # The detector says what it accepts.
 
 
-def _own_bytes(data: Any) -> Any:
-    # A stepped view stays borrowed: its stride goes with the view, not with the bytes.
-    return bytes(data) if isinstance(data, bytearray) or (isinstance(data, memoryview) and data.c_contiguous) else data
+def _own_bytes(data: Any, width: int, height: int, channels: int = 3, stride_bytes: int = 0) -> Tuple[Any, int]:
+    """A copy of a raw image's buffer, and the row stride that goes with the copy."""
+    if isinstance(data, memoryview) and not data.c_contiguous:
+        return _pack_view(data, *_validate_dims(width, height, channels, stride_bytes))
+    return bytes(data) if isinstance(data, (bytearray, memoryview)) else data, stride_bytes
 
 
 def own_frame(item: Item) -> Item:
@@ -115,9 +118,14 @@ def own_frame(item: Item) -> Item:
     if _is_pil_image(source) or (hasattr(source, "__array_interface__") and callable(getattr(source, "copy", None))):
         return item._replace(source=source.copy())
     if isinstance(source, ImageInput):
-        return item._replace(source=replace(source, data=_own_bytes(source.data)))
+        data, stride = _own_bytes(source.data, source.width, source.height, source.channels, source.stride_bytes)
+        return item._replace(source=replace(source, data=data, stride_bytes=stride))
     if _is_buffer_tuple(source):
-        return item._replace(source=(_own_bytes(source[0]), *source[1:]))
+        data, stride = _own_bytes(*source)
+        return item._replace(source=(data, *source[1:4], *((stride,) if len(source) == 5 else ())))
+    if hasattr(source, "__array_interface__"):  # An array type of someone else's that cannot copy itself.
+        view = _normalize_array_interface(source, bgr=False)
+        return item._replace(source=ImageInput(ctypes.string_at(view.ptr, view.data_len), view.width, view.height, view.channels, view.stride_bytes))
     return item
 
 

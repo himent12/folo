@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json, os, subprocess, sys, unittest
+from itertools import product
 from typing import Any, Dict, List
 from unittest import mock
 
 import _helpers
 import folo
 from folo import _cli
+from folo._video import track_flags
 from folo._weights import resolve_weights
+from folo.model import _tracker_settings
 
 # Logs its arguments, then answers like the real program. `--name` picks what a training run does.
 _STUB = r'''
@@ -205,6 +208,12 @@ class TestCliBridge(unittest.TestCase):
         self.assertEqual((found[0].boxes.id, found[0].save_path), (None, str(self.tmp / "out" / "clip.mp4")))
         self.assertTrue({"--conf=0.4", "--no-refine-edges", "--square", "--preset=balanced"} <= set(self.calls()[-1]))
 
+    def test_a_video_does_not_need_the_native_library(self) -> None:
+        with mock.patch("folo._ffi.FoloLib", side_effect=AssertionError("loaded")), self.assertWarns(RuntimeWarning):
+            self.assertEqual(len(folo.Folo(self.weights, cli=self.cli, lib=self.tmp / "none").track("clip.mp4", conf=1.0)), 2)
+        # Thresholds end at 1, so no track may ever be shown.
+        self.assertTrue({"--track-low-thresh=1.0", "--track-min-hits=4294967295"} <= set(self.calls()[-1]))
+
     def test_leaving_a_video_early_stops_the_program(self) -> None:
         frames = self.model.track("endless.mp4", stream=True)
         self.assertFalse((self.tmp / "calls.jsonl").exists(), "nothing runs before the first frame is asked for")
@@ -216,6 +225,8 @@ class TestCliBridge(unittest.TestCase):
         for call, why in (
             (lambda: self.model.track("rtsp://camera/1"), "has no end"), (lambda: self.model.track("a.mp4", persist=True), "in one call"),
             (lambda: self.model.predict("http://camera/live?file=a.mp4"), "has no end"),
+            (lambda: self.model.track("RTSP://camera/stream.mp4"), "has no end"), (lambda: self.model.predict("rtsps://camera/a.mkv"), "has no end"),
+            (lambda: self.model.predict("https://camera/mjpeg"), "has no end"),
             # What the tracker refuses for frames, also when `conf` would lift both thresholds.
             (lambda: self.model.track("a.mp4", conf=0.7, tracker={"low_thresh": 0.3, "high_thresh": 0.2}), "low_thresh .* must not exceed"),
             (lambda: self.model.track("a.mp4", conf=1.5), "conf must be"),
@@ -254,6 +265,47 @@ class TestCliBridge(unittest.TestCase):
             self.assertEqual(_cli.find_cli(), str(self.cli.resolve()))
             os.environ["PATH"] = os.path.relpath(self.tmp)  # A relative entry would run what the current folder holds.
             with self.assertRaisesRegex(folo.FoloCliNotFoundError, "FOLO_CLI"): _cli.find_cli()
+
+
+class TestStopping(unittest.TestCase):
+    """The same on every system, as a plain Python script needs no shebang line."""
+
+    def test_a_command_is_asked_once_and_may_finish(self) -> None:
+        tmp = _helpers.make_temp_dir("stop")
+        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        script = tmp / "program.py"
+        script.write_text(
+            "import json, pathlib, signal, time\n"
+            "asked, end = [], time.monotonic() + 30\n"
+            "for name in ('SIGINT', 'SIGBREAK'):\n"
+            "    if hasattr(signal, name): signal.signal(getattr(signal, name), lambda number, frame: asked.append(signal.Signals(number).name))\n"
+            "print(json.dumps(dict(event='step')), flush=True)\n"
+            "while not asked and time.monotonic() < end: time.sleep(0.005)\n"
+            "time.sleep(0.05)\n"
+            "pathlib.Path(__file__).with_name('asked').write_text(' '.join(asked))\n", encoding="utf-8")
+        records = _cli.stream_cli([], cli=sys.executable, prefix=(str(script),))
+        self.assertEqual(next(records), {"event": "step"})
+        records.close()  # type: ignore[attr-defined]
+        self.assertEqual((tmp / "asked").read_text(), "SIGBREAK" if sys.platform == "win32" else "SIGINT")
+
+
+class TestTrackerOptions(unittest.TestCase):
+    def test_a_video_refuses_what_the_tracker_refuses(self) -> None:
+        thresholds = [dict(zip(("low_thresh", "high_thresh", "new_track_thresh"), v)) for v in product((0.0, 0.5, 0.500000001, 0.7, 1, 1.5, -0.1), repeat=3)]
+        others = [{name: value} for name in ("high_thresh", "match_iou", "track_buffer", "min_hits", "class_aware")
+                  for value in (0, 1, 7, 2**32 - 1, 2**32, -1, 0.5, 2.0, True, False, "x", float("nan"), [1])]
+        accepted = 0
+        for options in thresholds + others:
+            outcomes = []
+            for check in (lambda s: folo.Tracker(**s).close(), lambda s: track_flags(s, None)):
+                try:
+                    check(_tracker_settings(options))
+                    outcomes.append(True)
+                except folo.FoloInvalidConfigError:
+                    outcomes.append(False)
+            with self.subTest(options): self.assertEqual(outcomes[0], outcomes[1])
+            accepted += all(outcomes)
+        self.assertTrue(20 < accepted < len(thresholds + others) - 20)
 
 
 if __name__ == "__main__":
