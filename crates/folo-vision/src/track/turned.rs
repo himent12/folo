@@ -37,21 +37,23 @@ fn public_angle(angle: f64, turn: f64) -> f32 {
     if angle >= end { -end } else { angle }
 }
 
-/// The angle of a detection, brought to at most half a turn either way. `f32` holds no quarter turn exactly, so the
-/// value nearest to one stands for it, unless it is 0.0001 or more away, as large values can be. It becomes exactly 0
-/// or -π/2, since half a turn changes nothing about a rectangle. Otherwise the descriptions of one long box along an
-/// axis would not be the same box.
+/// Below this size, `f32` values are at most 2^-12 apart, so the nearest one to a quarter turn is within 2^-13 of it.
+/// Far above, every value is the nearest one to some quarter turn, whatever its direction.
+const FINE_ANGLE: f64 = 4096.0;
+
+/// The angle of a detection, brought to at most half a turn either way. `f32` holds no quarter turn exactly, so below
+/// [`FINE_ANGLE`] the value nearest to one stands for it. It becomes exactly 0 or -π/2, since half a turn changes
+/// nothing about a rectangle. Otherwise the descriptions of one long box along an axis would not be the same box.
 fn exact_angle(angle: f32) -> f64 {
     let wide = angle as f64;
-    // These are right for huge angles too. A remainder would not be, since π is rounded.
-    let (sin, cos) = wide.sin_cos();
-    let nearest = (wide / FRAC_PI_2).round() * FRAC_PI_2;
-    if nearest as f32 == angle && sin.abs().min(cos.abs()) < 1e-4 {
-        if sin.abs() < cos.abs() { 0.0 } else { -FRAC_PI_2 }
+    let quarters = (wide / FRAC_PI_2).round();
+    if wide.abs() < FINE_ANGLE && (quarters * FRAC_PI_2) as f32 == angle {
+        if quarters % 2.0 == 0.0 { 0.0 } else { -FRAC_PI_2 }
     } else if wide.abs() <= PI {
         wide
     } else {
-        // NaN for an infinite angle.
+        // Right for huge angles too. A remainder would not be, since π is rounded. An infinite angle becomes NaN.
+        let (sin, cos) = wide.sin_cos();
         sin.atan2(cos)
     }
 }
@@ -231,13 +233,32 @@ mod tests {
         }
     }
 
+    fn turned(w: f32, h: f32, angle: f32) -> Gaussian {
+        let d = ObbDetection { bbox: ObbBox::new(5.0, 5.0, w, h, angle), score: 1.0, class: 0 };
+        Candidate::turned((0, &d)).bbox
+    }
+
+    /// Every quarter turn below 4096 is exact, while its neighbors in `f32`, and those from there on, are not changed.
+    #[test]
+    fn only_the_nearest_values_to_quarter_turns_become_exact() {
+        for k in -2610i32..=2610 {
+            let quarter = k as f64 * FRAC_PI_2;
+            let nearest = quarter as f32;
+            // Described so that the long side lies along the x axis.
+            let (w, h) = if k % 2 == 0 { (9.0, 4.0) } else { (4.0, 9.0) };
+            assert_eq!(nearest.abs() < 4096.0, k.abs() <= 2607);
+            for angle in [nearest.next_down(), nearest, nearest.next_up()] {
+                let exact = angle == nearest && k.abs() <= 2607;
+                let want = if exact { 0.0 } else { angle as f64 - quarter };
+                let got = turned(w, h, angle).at[4];
+                assert!((got - want).abs() < 1e-10 && (got == 0.0) == exact, "{k} {angle}: {got} {want}");
+            }
+        }
+    }
+
     /// The expected directions were computed with 80 digits.
     #[test]
     fn angles_of_any_size_keep_their_direction() {
-        let turned = |w, h, angle| {
-            let d = ObbDetection { bbox: ObbBox::new(5.0, 5.0, w, h, angle), score: 1.0, class: 0 };
-            Candidate::turned((0, &d)).bbox
-        };
         for (angle, want) in [
             (1e4, 0.310583623688),
             (1e7, -0.434049017268),

@@ -416,15 +416,17 @@ fn still_rotated_boxes_do_not_change_at_all() {
 #[test]
 fn quarter_turns_of_a_thin_box_are_exact() {
     let at = |w, h, angle| ObbBox::new(500.0, 500.0, w, h, angle);
+    let quarters = |k: i32| (k as f64 * std::f64::consts::FRAC_PI_2) as f32;
+    // Half a turn apart each. The last ones are the largest below 4096, the limit for this.
+    let many = [98, 1336, 1338, 2000, 2604, 2605];
     for mut cfg in all() {
         cfg.shared_mut().match_iou = 1.0;
-        for k in -100..=100 {
-            let angle = (k as f64 * std::f64::consts::FRAC_PI_2) as f32;
+        for k in (-20..20).chain(many).chain(many.map(|k| -k - 2)) {
             for (w, h) in [(100_000f32, 0.001f32), (0.001, 100_000.0), (9.3, 9.3)] {
                 let along_x = w == h || (k % 2 == 0) == (w > h);
                 let want = at(w.max(h), w.min(h), if along_x { 0.0 } else { -FRAC_PI_2 });
                 let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
-                for b in [at(w, h, angle), want, at(w, h, angle)] {
+                for b in [at(w, h, quarters(k)), at(w, h, quarters(k + 2)), want] {
                     let tracks = tracker.update(&[turned(b, 1.0, 0)]);
                     let got: Vec<_> = tracks.iter().map(|t| (t.track_id, t.bbox)).collect();
                     assert_eq!(got, [(1, want)], "{cfg:?} {k} {b:?}");

@@ -26,6 +26,10 @@ pub type TrackedObb = TrackedDetection<ObbBox>;
 /// detector describes a box: turned by 180°, or by 90° with the sides swapped, it is the same box. Boxes with a side
 /// below a thousandth of a pixel are ignored.
 ///
+/// Below 4096 radians, the `f32` value nearest to a quarter turn counts as exactly that. Larger angles are too coarse
+/// for it and keep the direction they have, so bring a rotation that adds up over time back to one turn before you make
+/// it an `f32`.
+///
 /// ```
 /// use folo_vision::obb::{ObbBox, ObbDetection};
 /// use folo_vision::track::{ObbTracker, TrackerKind};

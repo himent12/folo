@@ -1039,6 +1039,9 @@ let ships = tracker.update(&detections); // `ObbDetection`s in, `TrackedObb`s ou
   on the side it began on, the long one, and reports its angle in `[-π/2, π/2)`. The sides can only change places when a
   box turns by over 45° more in a frame than its track expects, or when its lengths change a lot. The longer the box,
   the more it takes.
+- Angles are `f32` radians, which hold no quarter turn exactly. Below 4096, the value nearest to a quarter turn counts
+  as exactly that. Larger values are too coarse for it and keep the direction they have. So bring a rotation that adds
+  up over time back to one turn before you make it an `f32`.
 - Camera motion turns the boxes too. The built-in appearance is a color histogram of four nested frames instead of four
   bands, because a rotated box has no top.
 - **Known limit.** ProbIoU falls off slowly along a long box and fast across it. When two boxes of the same direction
