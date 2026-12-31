@@ -12,7 +12,7 @@ states what was true on its date; where a later one disagrees, the later one and
 
 | file | what it is |
 |---|---|
-| [PROCESS](PROCESS.md) | How the maintainers use Gemini 4 Neon for all work and GPT-6.3 Astra only for independent PR reviews and UI rubric scoring alongside Neon in T3 Code |
+| [PROCESS](PROCESS.md) | How the maintainers assign work, review PRs and test apps in T3 Code |
 | [Tiny-object diagnostics](tiny-object-diagnostics.md) | Root-cause baseline diagnostics for TeamTrack small-object detection (#1131): anchor ceilings, conflict stealing, `tss` imbalance, and pre-NMS scores via `folo omni diagnose` |
 | [AVX-512F activations and norm](avx512-ops.md) | Pure 16-wide AVX-512F elementwise activations, binary ops, and fused conditioned GroupNorm-FiLM-GELU / LayerNorm kernels with Intel SDE `-skx` parity and instruction-mix checks |
 | [NorMuon & Cautious MuSGD](normuon.md) | Neuron-wise second-moment normalisation (`NorMuon`) and cautious sign-agreement update masking for `MuSgd`, with convergence A/B and step timings |
