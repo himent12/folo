@@ -305,7 +305,8 @@ obb.free();
 ([VISION.md](VISION.md#oriented-boxes-obb)). `predict` takes the options of `FoloPoseEstimator.predict`, with two other
 defaults: `iou` is `0.45` and measures the exact overlap of the turned boxes, and `confInclusive` is `true`. These are
 the defaults of `FoloObbModel::predict` in Rust, whose result `rect: false` gives, up to float rounding. `classes` and
-`perClassConf` apply before NMS and before `maxDet`, for models without NMS (`o2o`) too.
+`perClassConf` apply before NMS and before `maxDet`. For models without NMS (`o2o`) too: there, `detect` applies
+`perClassConf` after `maxDet`.
 
 Each box has:
 

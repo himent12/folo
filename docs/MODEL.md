@@ -2211,7 +2211,8 @@ equal exact validation scores), non-default exponents, multi-label output, soft 
 matrix suppression on one-to-many heads, and cutoffs at or below the square root of
 the smallest positive normal float. One-to-many output filters the compact records
 by class and per-class threshold before returning candidates, including their parallel
-DFL evidence. One-to-one heads apply those filters after top-k selection.
+DFL evidence. For one-to-one heads, top-k selection applies the class filter before its cut
+and the per-class thresholds after it (§6.6).
 
 Run `cargo bench -p folo-vision --bench candidates -- --iou-replay` to time a 256×256
 four-class predictor with seeded weights on a GPU.
