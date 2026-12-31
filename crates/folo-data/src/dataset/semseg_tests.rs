@@ -226,6 +226,8 @@ fn yaml_keys_place_and_remap_the_masks() {
         ("names: [a]\nlabel_mapping: {1: other}\n", "the class String"),
         ("names: [a]\nlabel_mapping: {x: 1}\n", "not a mask value"),
         ("names: [a, b]\nlabel_mapping: {0: 99}\n", "gives 0 the class 99, but there are 2 classes"),
+        ("names: [a, b]\nlabel_mapping: {7: 7}\n", "gives 7 the class 7"),
+        ("names: [a, b]\nlabel_mapping: {-1: 2}\n", "gives -1 the class 2"),
         ("names: [a]\nignore_index: 9\nlabel_mapping: {3: 255}\n", "gives 3 the class 255"),
         ("names: [a]\nmasks_dir: elsewhere\n", "none of 2 images has a usable mask, for example"),
     ]

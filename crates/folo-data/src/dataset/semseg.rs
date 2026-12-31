@@ -361,6 +361,8 @@ struct MaskKeys {
     dir: PathBuf,
     ignore: u8,
     map: [u8; 256],
+    /// What `label_mapping` says, also about values that no mask can hold.
+    given: Vec<(i64, u8)>,
 }
 
 impl MaskKeys {
@@ -376,6 +378,7 @@ impl MaskKeys {
             }
         };
         let mut map = std::array::from_fn(|v| v as u8);
+        let mut given = Vec::new();
         let mapping = match yaml.get("label_mapping") {
             None | Some(Value::Null) => &serde_yaml::Mapping::new(),
             Some(v) => v.as_mapping().ok_or("`label_mapping` must map mask values to classes")?,
@@ -388,6 +391,7 @@ impl MaskKeys {
                 (_, Some(class)) => class,
                 _ => return Err(format!("`label_mapping` gives {from} the class {to:?}")),
             };
+            given.push((from, to));
             // Cityscapes lists -1, which no 8-bit mask can hold.
             if let Ok(from) = usize::try_from(from)
                 && let Some(slot) = map.get_mut(from)
@@ -395,7 +399,7 @@ impl MaskKeys {
                 *slot = to;
             }
         }
-        Ok(MaskKeys { dir: dir.into(), ignore, map })
+        Ok(MaskKeys { dir: dir.into(), ignore, map, given })
     }
 }
 
@@ -478,10 +482,8 @@ pub fn open_semseg(path: impl AsRef<Path>) -> Result<LoadedSemSeg> {
             names.len()
         );
     }
-    let class = |to: u8| usize::from(to) < names.len() || to == keys.ignore;
-    if let Some((from, to)) =
-        keys.map.iter().enumerate().find(|(from, to)| *from != usize::from(**to) && !class(**to))
-    {
+    let known = |to: u8| usize::from(to) < names.len() || to == keys.ignore;
+    if let Some((from, to)) = keys.given.iter().find(|(_, to)| !known(*to)) {
         bail_fmt!(
             "{shown}: `label_mapping` gives {from} the class {to}, but there are {} classes",
             names.len()

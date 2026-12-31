@@ -12,7 +12,7 @@ use super::*;
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, HeadMode};
 use crate::task_head::tests::{assert_same, configs, random_images, randomize};
-use crate::test_util::{f32v, test_gpu_context};
+use crate::test_util::{f32v, test_gpu, test_gpu_context};
 
 fn random_model(cfg: &ModelConfig, seed: u64) -> FoloSemSegModel {
     let model = FoloSemSegModel::new(cfg, &mut Rng::seed(seed)).unwrap();
@@ -511,6 +511,44 @@ fn a_diverged_run_stops_with_the_weights_it_had() {
     let model = trainer.into_model().unwrap();
     let images = Tensor::from_vec(batch(&data, &[1]).images, [1, 3, 64, 64]).unwrap();
     assert!(f32v(&model.forward(&images).unwrap()).iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn a_batch_that_overflows_a_norm_is_refused() {
+    let data = data(1, 64);
+    let good = batch(&data, &[0]);
+    let mut bad = good.clone();
+    bad.images[100] = 1e25;
+    let new = |device| {
+        let mut model = FoloSemSegModel::new(&configs(3)[0], &mut Rng::seed(5)).unwrap();
+        model.to_device(device).unwrap();
+        model
+    };
+    let finite = |model: &FoloSemSegModel| statistics(model).iter().all(|v| v.is_finite());
+    for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
+        // The loss alone does not show it: dividing by an infinite deviation gives zeros.
+        let model = new(device);
+        model.train();
+        let images = Tensor::from_vec(bad.images.clone(), bad.shape).unwrap().to_device(device).unwrap();
+        let logits = model.forward(&images).unwrap();
+        let items = semseg_loss(&logits, &bad.masks, bad.ignore_index, &Default::default()).unwrap().1;
+        assert!(items.total().is_finite() && !finite(&model), "{device:?}: {items:?}");
+
+        for ema in [false, true] {
+            let cfg = TaskTrainConfig { batch: 1, nbs: 2, imgsz: 64, ema, ..Default::default() };
+            let mut trainer = SemSegTrainer::new(new(device), Default::default(), cfg, 2).unwrap();
+            trainer.step(good.clone()).unwrap();
+            let before = statistics(trainer.model());
+            let e = trainer.step(bad.clone()).unwrap_err().to_string();
+            assert!(e.contains("running statistics") && trainer.steps() == 0, "{e}");
+            assert!(statistics(trainer.model()) == before);
+            trainer.step(good.clone()).unwrap();
+            assert_eq!(trainer.steps(), 0, "the first batch went with the bad one");
+            trainer.step(good.clone()).unwrap();
+            assert_eq!(trainer.steps(), 1);
+            assert!(finite(trainer.model()) && finite(&trainer.into_model().unwrap()), "{device:?}, {ema}");
+        }
+    }
 }
 
 #[test]

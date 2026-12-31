@@ -75,9 +75,9 @@ impl SemSegTrainer {
         &self.unreadable
     }
 
-    /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss or a
-    /// gradient is not finite, without changing the weights and dropping the gradients summed so far. The running
-    /// statistics of the norms are then what they were before the batch.
+    /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss, a
+    /// gradient or a running statistic of a norm is not finite, without changing the weights and dropping the gradients
+    /// summed so far. The running statistics are then what they were before the batch.
     pub fn step(&mut self, mut batch: SemSegBatch) -> Result<SemSegLossItems> {
         self.unreadable.extend(batch.unreadable.drain(..).map(|u| (u.index, u.reason)));
         self.stepper.save_stats()?;
@@ -97,6 +97,10 @@ impl SemSegTrainer {
         if !items.total().is_finite() {
             self.pending = 0;
             return Err(self.stepper.diverged(&format!("the loss is not finite ({items:?})")));
+        }
+        if !self.stepper.stats_finite()? {
+            self.pending = 0;
+            return Err(self.stepper.diverged("the running statistics of a norm are not finite"));
         }
         let full = self.stepper.backward(&loss.mul_scalar(batch.shape[0] as f32)?)?;
         // Only now: images without gradients would make the next update too small.

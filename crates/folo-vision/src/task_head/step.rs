@@ -119,6 +119,12 @@ impl<M: Module> Stepper<M> {
         Ok(self.stats.recapture()?)
     }
 
+    /// Whether the running statistics are finite. A finite loss does not mean that: a norm whose variance overflows
+    /// gives zeros.
+    pub fn stats_finite(&self) -> Result<bool> {
+        Ok(self.stats.all_finite_live()?)
+    }
+
     /// Puts back what the last [`Stepper::save_stats`] saw, for a batch that turned out to be unusable.
     pub fn restore_stats(&self) -> Result<()> {
         Ok(self.stats.restore()?)

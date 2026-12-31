@@ -137,7 +137,8 @@ cargo test -p folo-vision --test train       # one integration test binary
 
 The `gpu` integration binary (`tests/gpu/`) needs a hardware GPU adapter and skips with a note without one
 (`FOLO_GPU_TEST_SOFTWARE=1` runs most of them on a software adapter); f16 tests also skip without f16 compute, and
-tensor-core / AMP GPU tests without tensor cores. Four tests are `#[ignore]`d:
+tensor-core / AMP GPU tests without tensor cores. Five tests are `#[ignore]`d, besides the manual exports and
+benchmarks in `src/`:
 
 - `tests/train/main.rs` `overfit_eight_images`: the MODEL.md §10.4 overfit run, minutes on a desktop CPU:
   `cargo test --release -p folo-vision --test train -- --ignored overfit`.
