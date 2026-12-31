@@ -4,11 +4,11 @@
 //! local mean removed so a change of exposure does not look like motion:
 //!
 //! 1. One shift for the whole picture, by exhaustive search on the coarsest level. If few patches agree with the best
-//!    one in step 2, the runner-up gets a try: something large may move against the background. If the picture repeats,
-//!    as on tiles, only short shifts are tried.
-//! 2. Block matching of textured patches on the middle level, around that shift.
-//! 3. Block matching on the finest level around the motion fitted to step 2, then Lucas-Kanade steps for the
-//!    fraction of a pixel.
+//!    one in step 2, the runner-up gets a try: something large may move against the background. If other shifts look
+//!    good too, as on tiles or a page of text, so do no shift and a short one.
+//! 2. Block matching of textured patches on the middle level, around each of those shifts.
+//! 3. Block matching on the finest level around the motions fitted to step 2, then Lucas-Kanade steps for the
+//!    fraction of a pixel. Of motions that fit about equally well here, the shortest is used.
 //!
 //! Detected objects are left out of every step, unless they leave too little background. A seeded RANSAC over pairs of
 //! patches rejects the ones that still move on their own, and least squares over the rest gives the affine warp.
@@ -485,40 +485,47 @@ fn register(prev: &Prepared, cur: &Prepared) -> Option<AffineWarp> {
     if prev.patches.len() < MIN_INLIERS {
         return None;
     }
-    let level = &prev.levels[0];
-    // The motion found around a shift, the share of the patches in view that agree with it, and its length.
-    let from = |(dx, dy): (i32, i32)| {
+    // The motion around a shift on the middle level, and the one around a guess on the finest.
+    let rough = |(dx, dy): (i32, i32)| {
         let start = AffineWarp::translation(4.0 * dx as f64, 4.0 * dy as f64);
-        let rough = matches(&prev.patches, |p| middle_match(p, &prev.levels[1], &cur.levels[1], &start));
-        let (warp, votes) = fit(&rough, 2.5, false)?;
-        let inside = |v: f64, side: usize| (HALF_PATCH as f64..=(side - HALF_PATCH) as f64).contains(&v);
-        let in_view = |p: &&Patch| {
-            let (x, y) = warp.apply(center(p)[0], center(p)[1]);
-            inside(x, level.w) && inside(y, level.h)
-        };
-        let share = votes as f64 / prev.patches.iter().filter(in_view).count().max(votes) as f64;
-        let (x, y) = (0.5 * level.w as f64, 0.5 * level.h as f64);
-        let to = warp.apply(x, y);
-        Some((warp, share, (to.0 - x).hypot(to.1 - y)))
+        fit(&matches(&prev.patches, |p| middle_match(p, &prev.levels[1], &cur.levels[1], &start)), 2.5, false)
+    };
+    let exact = |guess: &AffineWarp| {
+        fit(&matches(&prev.patches, |p| fine_match(p, &prev.levels[0], &cur.levels[0], guess)), 0.75, true)
     };
     let shifts = global_shifts(prev, cur);
-    let mut found = Vec::with_capacity(4);
-    if !shifts.repeats {
-        found.push(from(shifts.best));
-        if found[0].is_none_or(|f| f.1 <= 0.5) {
-            found.extend(shifts.second.map(from));
-        }
+    let mut guesses = Vec::with_capacity(5);
+    let best = rough(shifts.best);
+    guesses.extend(best);
+    if !shifts.repeats && best.is_none_or(|b| b.1 * 2 <= prev.patches.len()) {
+        guesses.extend(shifts.second.and_then(rough));
     }
     if shifts.repeats || shifts.short.is_some() {
-        found.push(from((0, 0)));
-        found.extend(shifts.short.map(from));
+        guesses.extend(rough((0, 0)));
+        guesses.extend(shifts.short.and_then(rough));
+        guesses.push((AffineWarp::IDENTITY, 0));
     }
-    let found = || found.iter().flatten();
-    // Of motions that fit about equally well, the camera most likely made the shortest.
-    let most = found().map(|f| f.1).max_by(f64::total_cmp)?;
-    let (guess, ..) = found().filter(|f| f.1 >= 0.95 * most).min_by(|a, b| a.2.total_cmp(&b.2))?;
-    let exact = matches(&prev.patches, |p| fine_match(p, &prev.levels[0], &cur.levels[0], guess));
-    fit(&exact, 0.75, true).map(|(warp, _)| warp)
+    // Only the finest level can choose: on the middle one, a wrong motion by whole pixels fits better than the right
+    // one by half a pixel.
+    let (w, h) = (prev.levels[0].w as f64, prev.levels[0].h as f64);
+    let apart = |a: &AffineWarp, b: &AffineWarp| {
+        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| (a.apply(x, y), b.apply(x, y)));
+        corners.iter().map(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1)).fold(0.0, f64::max)
+    };
+    let mut found: Vec<(AffineWarp, usize)> = Vec::with_capacity(guesses.len());
+    for (i, (guess, _)) in guesses.iter().enumerate() {
+        // Guesses within a pixel of each other end in the same motion.
+        if guesses[..i].iter().all(|(other, _)| apart(guess, other) > 1.0) {
+            found.extend(exact(guess));
+        }
+    }
+    let most = found.iter().map(|f| f.1).max()?;
+    // Of motions that fit about equally well, the camera most likely made the shortest. On tiles one that is wrong by
+    // some of them can fit a little better, while on a page of text a wrong one fits much worse.
+    let least = if shifts.repeats { 0.6 } else { 0.95 } * most as f64;
+    let good = found.iter().filter(|f| f.1 as f64 >= least);
+    let length = |warp: &AffineWarp| apart(warp, &AffineWarp::IDENTITY);
+    good.min_by(|a, b| length(&a.0).total_cmp(&length(&b.0))).map(|f| f.0)
 }
 
 fn matches(patches: &[Patch], one: impl Fn(&Patch) -> Option<Match> + Sync + Send) -> Vec<Match> {
@@ -535,7 +542,7 @@ struct Shifts {
     /// The shortest other one that is not much worse. If the picture repeats, the best one counts too, and one longer
     /// than a tile does not.
     short: Option<(i32, i32)>,
-    /// Several shifts fit about as well as the best, as on tiles or a fence. Then the best one means nothing: a shift
+    /// Several shifts fit about as well as the best, as on tiles or a fence. Then the best one means little: a shift
     /// that is wrong by some tiles fits better than the right one if that falls between two pixels.
     repeats: bool,
 }

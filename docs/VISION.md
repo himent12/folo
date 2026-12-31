@@ -857,8 +857,9 @@ compensated. Known limits:
 - **Objects.** One that covers a large part of the picture and is *not* among the detections can be mistaken for the
   camera. So can one that fills nearly all of it, detected or not: when detections leave too little background, as in a
   dense crowd, their pixels count too.
-- **Pictures that repeat**, such as tiles or a fence. The shortest motion that fits is used, so a small shake stays
-  small, but it can be off by up to a tile, and a longer pan is taken for a shorter one.
+- **Pictures that repeat**, such as tiles or a fence. The shortest motion that fits is used, so a small shake usually
+  stays small, and a longer pan is taken for a shorter one. The result can still be off by a tile or more: some of these
+  pictures are not recognized as repeating.
 - **Small pictures.** Below about 100 pixels per side there are too few patches, and the warp is the identity.
 
 Association skips disjoint boxes only for positive IoU thresholds. After removing rows and columns without candidates, it

@@ -100,21 +100,48 @@ fn a_small_shake_in_front_of_tiles_stays_small() {
         }
         image
     };
-    let (mut exact, mut all) = (0, 0);
-    for (kind, name) in ["checkers", "bricks", "windows"].iter().enumerate() {
-        for tile in [24, 48, 80] {
-            let first = picture(kind, tile, (0, 0));
-            for d in [(0, 0), (4, 0), (10, 0), (0, 6)] {
-                let mut camera = CameraMotion::new();
-                let [_, got] = [&first, &picture(kind, tile, d)]
-                    .map(|i| camera.estimate(i.width, i.height, &i.data, &[]).unwrap());
-                let error = (got.tx - d.0 as f64).hypot(got.ty - d.1 as f64);
-                assert!(error <= tile as f64, "{name} of {tile}, moved by {d:?}: {got:?}");
-                (exact, all) = (exact + (error < 1.0) as usize, all + 1);
+    // The kind, the tile, the camera motion, and how far the estimate is off.
+    let mut cases = vec![(0, 38, (2, 0)), (1, 94, (5, 2))];
+    for (kind, tile) in [24, 48, 80].iter().flat_map(|&t| [0, 1, 2].map(|kind| (kind, t))) {
+        cases.extend([(0, 0), (4, 0), (10, 0), (0, 6)].map(|d| (kind, tile, d)));
+    }
+    let errors = cases.iter().map(|&(kind, tile, d)| {
+        let mut camera = CameraMotion::new();
+        let [_, got] = [(0, 0), d].map(|d| picture(kind, tile, d)).map(|i| {
+            let warp = camera.estimate(i.width, i.height, &i.data, &[]);
+            warp.unwrap()
+        });
+        ((got.tx - d.0 as f64).hypot(got.ty - d.1 as f64), kind, tile, d)
+    });
+    let wrong: Vec<_> = errors.filter(|e| e.0 >= 1.0).collect();
+    // The two that once went wrong by several tiles must be right, and of the others nearly all.
+    assert!(wrong.iter().all(|e| e.0 <= e.2 as f64 && ![38, 94].contains(&e.2)), "{wrong:?}");
+    assert!(10 * wrong.len() <= cases.len(), "{wrong:?}");
+}
+
+#[test]
+fn a_long_pan_over_lines_of_text_is_found() {
+    // From afar the lines repeat, so short shifts look good too. Up close only the right one fits.
+    let (w, h) = (640i64, 480i64);
+    let page = |line: i64, stroke: i64, (dx, dy): (i64, i64)| {
+        let mut image = Image::new(w as u32, h as u32, [200; 3]);
+        for (i, p) in image.data.as_chunks_mut().0.iter_mut().enumerate() {
+            let (x, y) = (i as i64 % w - dx + 7200, i as i64 / w - dy + 7200);
+            let seed = (x / stroke) as u64 * 7919 + (y / line) as u64 * 104729;
+            if y % line < line / 2 && seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62 != 0 {
+                *p = [70; 3];
             }
         }
+        image
+    };
+    for (line, stroke, d) in [(48, 3, (24, 70)), (56, 4, (0, 80))] {
+        let mut camera = CameraMotion::new();
+        let [_, got] = [(0, 0), d]
+            .map(|d| page(line, stroke, d))
+            .map(|i| camera.estimate(i.width, i.height, &i.data, &[]).unwrap());
+        let error = (got.tx - d.0 as f64).hypot(got.ty - d.1 as f64);
+        assert!(error < 1.0, "lines of {line}, moved by {d:?}: {got:?}");
     }
-    assert!(10 * exact >= 9 * all, "{exact} of {all}");
 }
 
 #[test]
