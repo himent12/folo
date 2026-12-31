@@ -23,17 +23,18 @@ WGSL GPU kernels, training, evaluation, benchmarking, and export) with two front
 
 ## Agentic team & subagents
 
-Use only **Gemini 4 Neon** and **GPT-6.3 Astra** for FOLO work in T3 Code.
-Use **Gemini 4 Neon** for everything: orchestration, planning, research, architecture, implementation, debugging, UI,
-testing, app play-testing, writing, and the required independent Neon PR review. Use **GPT-6.3 Astra** only for
+Use only **Gemini 4 Neon**, **GPT-6.3 Astra**, and **Claude Opus 5.6** via Claude Code for FOLO work.
+Use **Gemini 4 Neon** by default for everything: orchestration, planning, research, architecture, implementation,
+debugging, UI, testing, app play-testing, writing, and the required independent Neon PR review. **Claude Opus 5.6**
+via Claude Code may implement changes and provide an additional independent review. Use **GPT-6.3 Astra** only for
 required independent PR reviews (and UI review rubrics alongside Neon).
 
 | Role | Preferred model | Responsibility |
 |---|---|---|
 | Main orchestrator | Gemini 4 Neon | Plan focused PRs, coordinate agents, track CI and reviews, merge approved changes when authorized and update the roadmap. |
-| Implementer | Gemini 4 Neon | Research, design, implement, test, open PRs to `main` and fix findings. |
+| Implementer | Gemini 4 Neon (default) or Claude Opus 5.6 via Claude Code | Research, design, implement, test, open PRs to `main` and fix findings. |
 | App play-tester | Gemini 4 Neon | Exercise Studio, Desktop, CLI and MCP end to end, including failures and live states. |
-| PR reviewers | Gemini 4 Neon (high) and GPT-6.3 Astra (high, standard) | Independently review every PR against `origin/main`. Both are required. |
+| PR reviewers | Gemini 4 Neon (high), GPT-6.3 Astra (high, standard), and optional Claude Opus 5.6 via Claude Code | Independently review every PR against `origin/main`. Neon and Astra are required. |
 | Writer | Gemini 4 Neon | Improve documentation, guides, release notes and interface copy. |
 
 Use Antigravity with `gemini-4-neon` (`thought_level: "high"`) by default, and `thought_level: "xhigh"` for complex
