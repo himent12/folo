@@ -149,8 +149,8 @@ directly to a single pass with zero slicing overhead. Grids exceeding 4,096 tile
 
 Options extend `FoloDetectOptions` (including `preset`, `conf`, `iou`, `maxDet`, `rect`, `head`, `fusion`,
 `fusionIou`, `score`, `nmsKind` (string or `{ kind, sigma? }`), `iouAlpha`, `iouRankBlend`, `perClassConf`,
-`confInclusive`, `classes`, and `agnosticNms`; explicit `refineEdges: true` is rejected in tiled mode and preset `accurate` skips edge refinement
-with a note in `effective.notes`; Matrix-NMS pre-NMS candidates are capped at `1024`):
+`confInclusive`, `classes`, and `agnosticNms`; explicit `refineEdges: true` is rejected in tiled mode and preset
+`accurate` skips edge refinement with a note in `effective.notes`; Matrix-NMS pre-NMS candidates are capped at `1024`):
 
 | option | default | meaning |
 |---|---|---|
@@ -174,8 +174,8 @@ pass at that size without cross-view merging.
 
 Options extend `FoloDetectOptions` (including `preset`, `conf`, `iou`, `maxDet`, `rect`, `head`, `fusion`,
 `fusionIou`, `score`, `nmsKind` (string or `{ kind, sigma? }`), `iouAlpha`, `iouRankBlend`, `perClassConf`,
-`confInclusive`, `classes`, and `agnosticNms`; explicit `refineEdges: true` is rejected in TTA mode and preset `accurate` skips edge refinement
-with a note in `effective.notes`; Matrix-NMS pre-NMS candidates are capped at `1024`):
+`confInclusive`, `classes`, and `agnosticNms`; explicit `refineEdges: true` is rejected in TTA mode and preset
+`accurate` skips edge refinement with a note in `effective.notes`; Matrix-NMS pre-NMS candidates are capped at `1024`):
 
 | option | default | meaning |
 |---|---|---|
@@ -216,9 +216,9 @@ Tells which class loads a `.folo` file, from its `folo.task`:
 | `"world"` | `FoloWorld` |
 | `"omni"` | `FoloOmni` |
 
-Other names, such as `"world-vae"` or `"omni-rl"`, come back as they are ([FORMAT.md](FORMAT.md)). Only the file's
-header is copied into wasm memory and checked, so the size of the weights does not matter, and `bytes` may even end
-after the header. Throws an `Error` if `bytes` do not start with the header of a `.folo` file. The `load` of
+Other names, such as `"classify"`, `"obb"` or `"world-vae"`, come back as they are ([FORMAT.md](FORMAT.md)). No class
+here loads such a file by itself. Only the file's header is copied into wasm memory and checked, so the size of the
+weights does not matter, and `bytes` may even end after the header. Throws an `Error` if `bytes` do not start with the header of a `.folo` file. The `load` of
 `FoloDetector`, `FoloSegmenter` and `FoloPoseEstimator` makes the same check and names the right class in its error.
 
 ### `FoloSegmenter` (instance segmentation)
@@ -770,6 +770,7 @@ score within 0.01), or does not reject bad inputs (detached buffers, wrong or ov
   desktop GPUs; WebGPU on D3D12 through Dawn may not). It is not benchmarked in the browser yet; natively it is a
   modest gain at large batches (docs/BENCHMARKS.md) and none at batch 1, which is what the page runs.
 - No video / webcam streaming helper yet (call `detect` per frame); no batching (`predictBatch`) in the JS API.
+- Image classification and oriented boxes are not in the JS API yet.
 - Segmentation and pose have no presets, tiling, test-time augmentation, candidate-first decode or int8. On WebGPU they
   read back every output of the network.
 - Training is not exposed (folo-vision's trainer compiles for wasm but needs threads and files).

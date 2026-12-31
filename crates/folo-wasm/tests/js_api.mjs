@@ -196,7 +196,7 @@ const described = { "folo.format": "1", "folo.kind": "weights", "folo.arch": "fo
 const task = (name, rest) => file({ ...described, "folo.task": name }, rest);
 
 test("inspectModelTask reads the header and nothing else", () => {
-  for (const name of ["segment", "pose", "world", "omni"]) assert.equal(inspectModelTask(task(name)), name);
+  for (const name of ["segment", "pose", "world", "omni", "obb"]) assert.equal(inspectModelTask(task(name)), name);
   const big = task("segment", 64 << 20);
   assert.equal(inspectModelTask(big.buffer), "segment");
   assert.equal(inspectModelTask(big.subarray(0, big.length - 1)), "segment");

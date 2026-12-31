@@ -223,28 +223,37 @@ pub struct TrackerConfig {
     pub oc_sort: Option<OcSortSettings>,
 }
 
-/// What only BoT-SORT has in a [`TrackerConfig`]. See the options of the same names in [`TrackerOptions`].
+/// What only BoT-SORT has in a [`TrackerConfig`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(missing_docs)]
 pub struct BotSortSettings {
+    /// How the camera's motion is found.
     pub gmc: GmcMethod,
+    /// Whether the IoU is multiplied by the detection's score.
     pub fuse_score: bool,
+    /// Whether appearance takes part in matching.
     pub with_reid: bool,
+    /// Minimum IoU for appearance to count.
     pub proximity_iou: f32,
+    /// Maximum appearance distance for appearance to count.
     pub appearance_dist: f32,
+    /// Share of a track's average appearance that a new one leaves.
     pub appearance_momentum: f32,
+    /// IoU above which an active and a lost track are one object.
     pub duplicate_iou: f32,
 }
 
-/// What only OC-SORT has in a [`TrackerConfig`]. See the options of the same names in [`TrackerOptions`].
+/// What only OC-SORT has in a [`TrackerConfig`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(missing_docs)]
 pub struct OcSortSettings {
+    /// How the camera's motion is found.
     pub gmc: GmcMethod,
+    /// Frames over which the direction of motion is measured.
     pub delta_t: u32,
+    /// Weight of the direction in the matching cost.
     pub inertia: f32,
+    /// Whether the tracks that are left are matched to low-confidence boxes too.
     pub use_low_scores: bool,
 }
 

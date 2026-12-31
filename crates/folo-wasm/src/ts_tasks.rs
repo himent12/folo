@@ -5,7 +5,7 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TASKS: &'static str = r#"
-/** What `inspectModelTask` returns. Files of other tools may name other tasks. */
+/** What `inspectModelTask` returns. Other names, such as `"classify"`, are of files that no class here loads alone. */
 export type FoloModelTask = "detect" | "segment" | "pose" | "world" | "omni" | (string & {});
 
 /** Options of `FoloSegmenter.load` and `FoloPoseEstimator.load`. */
