@@ -96,7 +96,7 @@ jobs:
         if: matrix.os == 'linux' && matrix.shard == 'check'
       # ONNX export parity (docs/CLI.md, ONNX export): crates/folo-vision/tests/model/onnx.rs (engine) and
       # crates/folo-cli/tests/onnx.rs (apps) run exported graphs in onnxruntime through bench/parity/onnx_check.py.
-      # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy) and
+      # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy / pillow) and
       # FOLO_ONNX_REQUIRED turns a missing or broken one into a failure. A self-hosted runner keeps the venv next to
       # its target dir, one per set of pins.
       - uses: actions/setup-python@v5
@@ -106,17 +106,17 @@ jobs:
       - name: check detector benchmark records and published tables
         if: matrix.os == 'linux' && matrix.shard == 'engine'
         run: python -m unittest discover -s bench/baselines -p "test_*.py"
-      - name: onnx / onnxruntime / numpy (pinned)
+      - name: onnx / onnxruntime / numpy / pillow (pinned)
         if: matrix.os == 'linux' && matrix.shard != 'check'
         shell: bash
         env:
-          PINS: onnx==1.23.2 onnxruntime==1.31.1 numpy==2.5.4
+          PINS: onnx==1.23.2 onnxruntime==1.31.1 numpy==2.5.4 pillow==13.0.0
         run: |
           venv="$RUNNER_TEMP/onnx-venv"
           if [ "${{ runner.environment }}" = self-hosted ]; then
             venv="$HOME/gha/onnx-venv-$(printf %s "$PINS" | sha256sum | cut -c1-12)"
           fi
-          if ! "$venv/bin/python" -c "import onnx, onnxruntime, numpy" 2>/dev/null; then
+          if ! "$venv/bin/python" -c "import onnx, onnxruntime, numpy, PIL" 2>/dev/null; then
             rm -rf "$venv"
             python -m venv "$venv"
             "$venv/bin/python" -m pip install --disable-pip-version-check $PINS
@@ -169,6 +169,10 @@ jobs:
           FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
           FOLO_CLI="$target_dir/debug/folo" \
           PYTHONPATH=python bash tools/test-tmp.sh python -m unittest discover -s python/tests -p "test_*.py" -v
-          # Require NumPy here so the optional array tests cannot silently skip on a clean runner.
-          "$FOLO_ONNX_PYTHON" -c "import numpy"
-          PYTHONPATH=python:python/tests bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest -v test_unit.TestImageNormalization
+          # Require the optional packages here so the array tests and the parity of exported models cannot silently skip
+          # on a clean runner.
+          "$FOLO_ONNX_PYTHON" -c "import numpy, onnxruntime, PIL"
+          FOLO_LIB="$target_dir/debug/libfolo_ffi.so" \
+          FOLO_CLI="$target_dir/debug/folo" \
+          PYTHONPATH=python:python/tests bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest -v \
+            test_unit.TestImageNormalization test_runtimes test_solutions

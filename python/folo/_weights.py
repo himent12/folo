@@ -27,6 +27,17 @@ def weights_dir() -> Path:
     return (Path(user) / ".folo" if user else Path(".folo")) / "weights"
 
 
+def exported_format(path: Path) -> Optional[str]:
+    """The export format that ``path`` looks like, of those that :mod:`folo.runtimes` can run, or None for weights."""
+    suffix = path.suffix.lower()
+    if suffix == ".onnx":
+        return "onnx"
+    if suffix == ".engine":
+        return "tensorrt"
+    # Whatever the folder is called: it is the network in it that counts.
+    return "openvino" if suffix == ".xml" or path.is_dir() and any(path.glob("*.xml")) else None
+
+
 def is_architecture(name: str) -> bool:
     """Whether ``name`` is an architecture that ``folo train --model`` can train from scratch."""
     return _ARCHITECTURE.fullmatch(name) is not None

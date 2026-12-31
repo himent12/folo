@@ -1,4 +1,4 @@
-"""One object for everything a FOLO model does: predict, track, validate, train, profile and export."""
+"""One object for everything a FOLO model does: predict, track, validate, train, profile, export and benchmark."""
 
 from __future__ import annotations
 
@@ -8,19 +8,23 @@ import threading
 from inspect import signature
 from itertools import islice
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from ._cli import EventHook, Record, build_flags, find_cli, run_cli
 from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._sources import Item, SaveNames, Sources, expand_sources, fresh_dir, input_keys, own_frame
 from ._video import is_live, is_video, predict_flags, score_floor, track_flags, video_command, video_results, video_target
-from ._weights import class_names, is_architecture, resolve_weights
+from ._weights import class_names, exported_format, is_architecture, resolve_weights
+from .benchmark import BenchmarkReport, run_benchmark
 from .detector import Detector
 from .errors import FoloStatus, _invalid_config, _status_error
 from .export_formats import ExportPlan, export_model, get_format
 from .results import Results
 from .tracker import Tracker
 from .types import DetectorInfo, ExportResult, PredictionResult, ProfileReport, TrainResult, ValMetrics
+
+if TYPE_CHECKING:
+    from .runtimes import ExportedDetector
 
 # Score rules that leave the network's scores as they are. The others move them, so a tracker that wants every box down
 # to its low threshold has to ask the detector for lower ones (`folo predict --track` does the same).
@@ -29,6 +33,8 @@ _SCORE_MARGIN = 1.5  # In log-odds.
 _TRACKER_OPTIONS = frozenset(signature(Tracker).parameters) - {"lib"}
 
 ResultsOrList = Union[Results, List[Results], Iterator[Results]]
+# An exported model behaves like the native detector, as far as its outputs allow.
+AnyDetector = Union[Detector, "ExportedDetector"]
 
 
 class Folo:
@@ -39,23 +45,27 @@ class Folo:
 
     The network is loaded the first time something needs it in this process, so a model that is only trained, validated
     or exported takes no memory here. Methods may be called from several threads.
+
+    An exported model works too: an ``.onnx`` file, an OpenVINO folder or a TensorRT ``.engine``. It predicts, tracks and
+    validates in its own runtime, with the same results as the weights have with ``preset="fast"``.
     """
 
     def __init__(
         self, weights: PathLike, device: str = "auto", precision: str = "f32", *, imgsz: Optional[int] = None,
         tensor_cores: bool = False, pretrained: bool = True, auto_download: bool = False,
-        lib: Optional[PathLike] = None, cli: Optional[PathLike] = None,
+        names: Optional[Union[Sequence[str], Mapping[int, str]]] = None, lib: Optional[PathLike] = None, cli: Optional[PathLike] = None,
     ) -> None:
         """``weights`` is a ``.folo`` file or a published name. ``auto_download`` fetches a name that is not cached.
 
         With ``pretrained=False`` it is an architecture such as ``folo2-n``, which :meth:`train` starts from scratch.
+        For an exported model it is the file or folder. ``names`` are its class names, which only a TensorRT engine needs.
         """
         for name, value in (("pretrained", pretrained), ("auto_download", auto_download), ("tensor_cores", tensor_cores)):
             _require_bool(value, name=name)
         self.device, self.precision = device, precision
         self._imgsz, self._tensor_cores, self._lib, self._cli = imgsz, tensor_cores, lib, cli
         self._lock = threading.RLock()
-        self._detector: Optional[Detector] = None
+        self._detector: Optional[AnyDetector] = None
         self._tracker: Optional[Tracker] = None
         self._tracker_options: Dict[str, Any] = {}
         self._track_floors: Dict[Any, float] = {}
@@ -63,7 +73,16 @@ class Folo:
         self._closed = False
         self._weights: Optional[Path] = None
         self._architecture: Optional[str] = None
-        if pretrained:
+        self._class_names, self._exported = names, exported_format(Path(os.fsdecode(weights))) if pretrained else None
+        if self._exported is not None:
+            if precision != "f32" or tensor_cores:
+                raise _invalid_config("the precision of an exported model was fixed by its export: leave precision and tensor_cores out")
+            self._weights = Path(os.fsdecode(weights))
+            if not self._weights.exists():
+                raise _status_error(FoloStatus.IO, f"{self._weights} does not exist")
+        elif names is not None:
+            raise _invalid_config("names only applies to an exported model: weights hold their class names")
+        elif pretrained:
             self._weights = resolve_weights(weights, auto_download=auto_download, cli=cli)
         elif is_architecture(str(weights)):
             self._architecture = str(weights)
@@ -74,15 +93,19 @@ class Folo:
 
     @property
     def weights(self) -> Optional[Path]:
-        """The ``.folo`` file in use, or ``None`` for an architecture that is not trained yet."""
+        """The ``.folo`` file or exported model in use, or ``None`` for an architecture that is not trained yet."""
         return self._weights
 
     @property
-    def detector(self) -> Detector:
-        """The native detector, loaded on first use."""
+    def detector(self) -> AnyDetector:
+        """The native detector, loaded on first use. For an exported model, a :class:`folo.runtimes.ExportedDetector`."""
         with self._lock:
             self._require_open()
-            if self._detector is None:
+            if self._detector is None and self._exported is not None:
+                from .runtimes import ExportedDetector
+
+                self._detector = ExportedDetector(self._require_weights(), self.device, imgsz=self._imgsz, names=self._class_names)
+            elif self._detector is None:
                 self._detector = Detector(
                     self._require_weights(), self.device, self.precision, imgsz=self._imgsz,
                     tensor_cores=self._tensor_cores, lib=self._lib,
@@ -117,6 +140,13 @@ class Folo:
         if self._weights is None:
             raise _invalid_config(f"{self._architecture} has no weights yet: call train() first")
         return self._weights
+
+    def _require_native(self, method: str) -> Path:
+        """The ``.folo`` weights, for what an exported model cannot do."""
+        self._require_open()
+        if self._exported is not None:
+            raise _invalid_config(f"{method}() needs the .folo weights that {self._weights} was exported from")
+        return self._require_weights()
 
     def _unload(self) -> None:
         with self._lock:
@@ -231,6 +261,11 @@ class Folo:
         self, source: Any, flags: Dict[str, Any], batch: int, stream: bool, save: bool, save_dir: Optional[PathLike], kind: str,
     ) -> ResultsOrList:
         self._check_call(batch, stream, save)
+        if self._exported is not None:
+            raise _invalid_config(
+                "only .folo weights read videos and streams themselves: pass the frames of one to an exported model, as an "
+                "iterator or one by one"
+            )
         if is_live(source) and not stream and flags.get("max_frames") is None:
             raise _invalid_config("a live stream has no end: pass stream=True, or max_frames= to stop after so many frames")
         imgsz = flags.pop("imgsz", None)
@@ -281,7 +316,7 @@ class Folo:
                 tracker.close()
 
     def _batches(
-        self, detector: Detector, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], low_thresh: Optional[float],
+        self, detector: AnyDetector, sources: Sources, batch: int, bgr: bool, options: Dict[str, Any], low_thresh: Optional[float],
     ) -> Iterator[Tuple[List[Item], List[PredictionResult]]]:
         remaining = iter(sources.items)
         while items := list(islice(remaining, batch)):
@@ -294,7 +329,7 @@ class Folo:
             else:
                 yield items, detector.predict_batch([item.source for item in items], bgr=bgr, **options)
 
-    def _track_floor(self, detector: Detector, item: Item, bgr: bool, options: Dict[str, Any], low: float) -> float:
+    def _track_floor(self, detector: AnyDetector, item: Item, bgr: bool, options: Dict[str, Any], low: float) -> float:
         """The detector confidence that lets every box down to the tracker's ``low`` threshold through.
 
         Which score rule a preset uses depends on the checkpoint, so the first frame is asked once and then remembered.
@@ -333,7 +368,7 @@ class Folo:
         done = list(finished)
         return done[0] if sources.single else done
 
-    # --- Validation, training, profiling, export --------------------------------------------------------------------
+    # --- Validation, training, profiling, export, benchmark ----------------------------------------------------------
 
     def val(
         self, data: PathLike, *, split: Optional[str] = None, imgsz: Optional[int] = None, batch: Optional[int] = None,
@@ -344,8 +379,13 @@ class Folo:
 
         ``options`` are the command's other flags with underscores, such as ``coco=True`` or ``save_json="boxes.json"``.
         ``verbose`` shows its output while it runs.
+
+        An exported model runs here, on the images and labels that the program would use, and is measured the same way. Of
+        the other flags it takes ``max_det``.
         """
         self._require_open()
+        if self._exported is not None:
+            return self._val_exported(data, device, options, split=split, imgsz=imgsz, batch=batch, conf=conf, iou=iou, preset=preset)
         cli = find_cli(self._cli)
         flags = {
             "model": self._require_weights(), "data": data, "device": device if device is not None else self.device,
@@ -353,6 +393,14 @@ class Folo:
             "imgsz": imgsz if imgsz is not None else self._imgsz, "batch": batch, "conf": conf, "iou": iou, "preset": preset,
         }
         return ValMetrics.from_dict(run_cli(["val", *_merge_flags("val", flags, options, cli)], cli=cli, verbose=verbose)[-1])
+
+    def _val_exported(self, data: PathLike, device: Optional[str], options: Mapping[str, Any], **settings: Any) -> ValMetrics:
+        if unknown := sorted(set(options) - {"max_det"}):
+            raise _invalid_config(f"`{'`, `'.join(unknown)}` only applies to .folo weights")
+        if device is not None and device != self.device:
+            raise _invalid_config(f"this model runs on {self.device}: pass device={device!r} to Folo")
+        detector: Any = self.detector
+        return ValMetrics.from_dict(detector.validate(data, **settings, **options, cli=self._cli))
 
     def train(
         self, data: Optional[PathLike] = None, *, epochs: Optional[int] = None, imgsz: Optional[int] = None,
@@ -370,6 +418,8 @@ class Folo:
         ``lora_rank`` needs a ``folo`` program that has it.
         """
         self._require_open()
+        if self._exported is not None:
+            self._require_native("train")
         if (data is None) == (resume is None):
             raise _invalid_config("train() needs data=, or resume= with a checkpoint, and not both")
         cli = find_cli(self._cli)
@@ -405,7 +455,9 @@ class Folo:
 
     def profile(self, source: Optional[Any] = None, *, budget_ms: Optional[float] = None, **options: Any) -> ProfileReport:
         """Times the inference presets on this machine and recommends one. See :meth:`folo.Detector.profile`."""
-        return self.detector.profile(source, budget_ms=budget_ms, **options)
+        self._require_native("profile")
+        detector: Any = self.detector
+        return detector.profile(source, budget_ms=budget_ms, **options)
 
     def export(
         self, format: str = "onnx", output: Optional[PathLike] = None, *, half: bool = False, int8: bool = False,
@@ -420,12 +472,33 @@ class Folo:
         The graph decodes its boxes by default, unlike :func:`folo.export`: one ``detections`` output with corners in
         input pixels and a score per class. ``decode=False`` gives the raw head outputs, which ncnn always gets.
         """
-        self._require_open()
+        weights = self._require_native("export")
         if imgsz is None and (int8 or get_format(format).name != "folo"):  # Weights have no fixed size.
             imgsz = self._imgsz
         return export_model(
-            self._require_weights(), format, output, half=half, int8=int8, dynamic=dynamic, imgsz=imgsz, batch=batch,
+            weights, format, output, half=half, int8=int8, dynamic=dynamic, imgsz=imgsz, batch=batch,
             dry_run=dry_run, verbose=verbose, lib=self._lib, cli=self._cli, **options,
+        )
+
+    def benchmark(
+        self, data: PathLike, *, formats: Optional[Sequence[str]] = None, split: Optional[str] = None, imgsz: Optional[int] = None,
+        batch: Optional[int] = None, half: bool = False, runs: int = 30, tolerance: float = 0.01,
+        output: Optional[PathLike] = None, verbose: bool = False,
+    ) -> BenchmarkReport:
+        """Exports the model, runs each format on ``data``, and compares accuracy, size and speed with the weights.
+
+        ``formats`` are names such as ``["folo", "onnx", "openvino"]``, by default all that can run here. A format that
+        fails gets a row with its ``error``, and the others still run. ``validated`` means that ``map50_95`` is within
+        ``tolerance`` of the weights.
+
+        The weights are measured with ``preset="fast"`` on square images, because that is what an exported graph gives.
+        ``latency_ms`` is the median of ``runs`` images, one at a time. Compare it between rows with the same ``device``.
+        The exports go to a temporary folder, or stay in ``output``.
+        """
+        weights = self._require_native("benchmark")
+        return run_benchmark(
+            self, weights, data, formats=formats, split=split, imgsz=imgsz, batch=batch, half=half, runs=runs, tolerance=tolerance,
+            output=output, verbose=verbose,
         )
 
 

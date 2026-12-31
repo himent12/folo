@@ -1,0 +1,113 @@
+"""Makes detected objects unrecognizable, such as faces and number plates."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..errors import _invalid_config
+from ..results import Results
+from ..types import DetectionBox, PredictionResult
+from ._common import Classes, Solution, Source, choice, count, number
+
+_MODES = ("blur", "pixelate", "fill")
+
+
+class ObjectBlurrer(Solution):
+    """Covers detected objects, for recordings that must not show faces, number plates or screens.
+
+    >>> from folo import Folo
+    >>> blurrer = ObjectBlurrer(["face", "license_plate"], hold=5)          # doctest: +SKIP
+    >>> with Folo("faces.folo") as model:                                   # doctest: +SKIP
+    ...     for i, result in enumerate(model.track(frames, stream=True)):
+    ...         blurrer.apply(result).save(f"out/{i:06}.jpg")
+
+    It covers what the model finds, so a missed face stays visible. Use a low ``conf``, and ``hold`` for a detection that
+    drops out for some frames. ``fill`` leaves nothing of the pixels. ``blur`` and ``pixelate`` look better, but somebody who
+    has other pictures of the same object may still match them.
+    """
+
+    def __init__(
+        self, classes: Optional[Classes] = None, *, mode: str = "blur", strength: float = 0.5, padding: float = 0.1,
+        hold: int = 0, color: Any = "black",
+    ) -> None:
+        """``classes`` are the ids or names to cover, by default all. A name that the model does not have is an error.
+
+        ``mode`` is ``blur``, ``pixelate`` or ``fill`` with ``color``. ``strength`` goes from 0 to 1 and is relative to the
+        object, so near and far ones are equally hard to recognize. ``padding`` makes boxes larger on every side, as a
+        fraction of their size. For ``hold`` frames after a track was lost, its last place stays covered.
+        """
+        super().__init__(classes)
+        self._mode, self._color = choice(mode, "mode", _MODES), color
+        self._strength = number(strength, "strength", above=0, most=1)
+        self._padding, self._hold = number(padding, "padding", least=0), count(hold, "hold", least=0)
+        self.reset()
+
+    def reset(self) -> None:
+        """Forgets the places that ``hold`` keeps covered, for another video."""
+        self._frame = 0
+        self._held: Dict[int, Tuple[int, DetectionBox]] = {}
+
+    def apply(self, result: Source, image: Any = None, *, bgr: bool = False) -> Any:
+        """The image with every object covered, as a new ``PIL.Image``. The input stays as it is. Needs Pillow.
+
+        A result of ``predict`` or ``track`` holds its image. Pass ``image`` for one without, such as a frame of a video file.
+        ``bgr=True`` says that this array is in OpenCV's channel order.
+        """
+        from .._draw import open_rgb
+
+        boxes = self._remember(self._select(result, tracked=self._hold > 0))
+        size: Optional[Tuple[int, int]] = None
+        if isinstance(result, Results):
+            size = result.orig_shape[1], result.orig_shape[0]
+            if image is None:
+                image, bgr = result._image(), result._bgr
+        elif isinstance(result, PredictionResult):
+            size = result.width, result.height
+        if image is None:
+            raise _invalid_config("these boxes come without their image: pass it as the second argument")
+        covered = open_rgb(image, bgr=bgr)
+        if size is not None and covered.size != size:
+            raise _invalid_config(
+                f"the image is {covered.width}x{covered.height}, but the boxes are for {size[0]}x{size[1]}: they would cover "
+                "the wrong places"
+            )
+        for box in boxes:
+            if area := self._area(box, covered.size):
+                covered.paste(self._cover(covered.crop(area)), area)
+        return covered
+
+    def _remember(self, boxes: List[DetectionBox]) -> List[DetectionBox]:
+        """The boxes of this frame, and the last ones of tracks that were lost a moment ago."""
+        if not self._hold:
+            return boxes
+        self._frame += 1
+        self._held.update((box.track_id, (self._frame, box)) for box in boxes if box.track_id is not None)
+        self._held = {key: entry for key, entry in self._held.items() if self._frame - entry[0] <= self._hold}
+        return [box for _, box in self._held.values()]
+
+    def _area(self, box: DetectionBox, size: Tuple[int, int]) -> Optional[Tuple[int, int, int, int]]:
+        """The whole pixels that a box and its padding touch, or None outside the image."""
+        across, down = self._padding * abs(box.x2 - box.x1), self._padding * abs(box.y2 - box.y1)
+        left, right = max(0, math.floor(min(box.x1, box.x2) - across)), min(size[0], math.ceil(max(box.x1, box.x2) + across))
+        top, bottom = max(0, math.floor(min(box.y1, box.y2) - down)), min(size[1], math.ceil(max(box.y1, box.y2) + down))
+        return (left, top, right, bottom) if left < right and top < bottom else None
+
+    def _cover(self, part: Any) -> Any:
+        from PIL import ImageFilter
+
+        from .._draw import _pillow
+
+        Image, _, _, _ = _pillow()
+        if self._mode == "fill":
+            return Image.new("RGB", part.size, self._color)
+        longest = max(part.size)
+        if self._mode == "blur":
+            return part.filter(ImageFilter.GaussianBlur(max(1.0, longest * self._strength / 3)))
+        # From 16 blocks along the longer side down to 2.
+        block = longest / max(2, round(16 * (1 - self._strength)))
+        few = tuple(max(1, round(side / block)) for side in part.size)
+        return part.resize(few, Image.BOX).resize(part.size, Image.NEAREST)
+
+
+__all__ = ("ObjectBlurrer",)

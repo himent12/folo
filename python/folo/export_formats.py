@@ -287,11 +287,15 @@ class _Request:
         """The installed tool to use, or the first choice when there is none."""
         return next((t for t in self.tools if t.available), self.tools[0] if self.tools else Tool())
 
-    def job(self, work: Path, out: Path, specs: Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]], end_to_end: bool) -> Job:
+    def job(
+        self, work: Path, out: Path, specs: Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]], end_to_end: bool,
+        exported: Mapping[str, Any],
+    ) -> Job:
         batch = self.batch if self.batch is not None else 8 if self.format.name == "tensorrt" and self.onnx.get("dynamic_batch") else 1
         options = {**self.options, **{k: self.onnx[k] for k in ("max_det",) if k in self.onnx}}
         return Job(
-            work / "model.onnx", out, *specs, self.classes, self.half, self.int8, batch, end_to_end, options, self.tool(),
+            work / "model.onnx", out, *specs, self.classes, self.half, self.int8, batch, end_to_end,
+            {"imgsz": self.imgsz, **{k: exported[k] for k in ("arch", "head") if k in exported}}, options, self.tool(),
         )
 
     def native_step(self, target: Path) -> ExportStep:
@@ -343,7 +347,7 @@ def _plan(request: _Request, cli: Optional[PathLike]) -> ExportPlan:
     elif spec.driver is None:
         steps = (request.native_step(request.output),)
     else:
-        job = request.job(work, request.output, request.expected_specs(), end_to_end=False)
+        job = request.job(work, request.output, request.expected_specs(), end_to_end=False, exported={})
         steps = (request.native_step(job.onnx), *spec.driver(job))
     tools, install = request.tools, _TENSORRT_INSTALL if request.tools is _TENSORRT_TOOLS else spec.install
     missing = () if not tools or any(t.available for t in tools) else tuple(map(str, tools))
@@ -373,7 +377,7 @@ def _convert(request: _Request, driver: Callable[[Job], List[ExportStep]], verbo
         (out if spec.is_folder else out.parent).mkdir(parents=True)
         specs = tensor_specs(exported.raw_json)
         end_to_end = request.onnx["decode"] and specs[1][0].shape[-1] == 6 and exported.raw_json.get("head") == "o2o"
-        for step in driver(request.job(work, out, specs, end_to_end)):
+        for step in driver(request.job(work, out, specs, end_to_end, exported.raw_json)):
             assert step.run is not None
             try:
                 step.run(verbose)
