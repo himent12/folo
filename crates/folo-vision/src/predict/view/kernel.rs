@@ -5,6 +5,8 @@
 
 use folo_data::resize::RESIZE_WEIGHT_BITS as BITS;
 
+use super::Layout;
+
 /// Half of the final divisor `2^(2 * BITS)`.
 const ROUND: u32 = 1 << (2 * BITS - 1);
 const RGB: u32 = 0x00ff_ffff;
@@ -36,29 +38,62 @@ fn has_avx2() -> bool {
     std::arch::is_x86_feature_detected!("avx2")
 }
 
-/// Packs a row of `channels`-byte pixels.
-pub(super) fn unpack(src: &[u8], channels: usize, out: &mut [u32]) {
-    if channels == 4 {
-        for (o, p) in out.iter_mut().zip(src.as_chunks::<4>().0) {
-            *o = u32::from_le_bytes(*p) & RGB;
-        }
-        return;
+/// The word of a pixel whose red and blue bytes are swapped. The top byte is dropped.
+#[inline(always)]
+fn swapped(word: u32) -> u32 {
+    word.swap_bytes() >> 8
+}
+
+/// Exchanges red and blue.
+pub(super) fn swap_red_blue(words: &mut [u32]) {
+    words.iter_mut().for_each(|w| *w = swapped(*w));
+}
+
+/// Turns a row of borrowed pixels into words.
+pub(super) fn unpack(src: &[u8], layout: Layout, out: &mut [u32]) {
+    let words = || src.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p));
+    match layout {
+        Layout::Rgba => return out.iter_mut().zip(words()).for_each(|(o, w)| *o = w & RGB),
+        Layout::Bgra => return out.iter_mut().zip(words()).for_each(|(o, w)| *o = swapped(w)),
+        Layout::Rgb | Layout::Bgr => {}
     }
+    let bgr = layout.is_bgr();
     #[cfg(target_arch = "x86_64")]
     let done = if has_avx2() {
         // SAFETY: AVX2 was detected.
-        unsafe { avx2::unpack_rgb(src, out) }
+        unsafe { avx2::unpack3(src, bgr, out) }
     } else {
         0
     };
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
-    unpack_rgb_scalar(&src[done * 3..], &mut out[done..]);
+    for (o, &[a, g, c]) in out[done..].iter_mut().zip(src[done * 3..].as_chunks::<3>().0) {
+        *o = u32::from_le_bytes(if bgr { [c, g, a, 0] } else { [a, g, c, 0] });
+    }
 }
 
-fn unpack_rgb_scalar(src: &[u8], out: &mut [u32]) {
-    for (o, &[r, g, b]) in out.iter_mut().zip(src.as_chunks::<3>().0) {
-        *o = u32::from_le_bytes([r, g, b, 0]);
+/// Turns a row of borrowed pixels into packed RGB bytes.
+pub(super) fn pack_rgb(src: &[u8], layout: Layout, out: &mut [u8]) {
+    match layout {
+        Layout::Rgb => return out.copy_from_slice(src),
+        Layout::Rgba => return folo_data::rgba_to_rgb(src, out),
+        Layout::Bgr | Layout::Bgra => {}
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 was detected.
+        return unsafe { avx2::pack_swapped(src, layout.channels(), out) };
+    }
+    pack_swapped_scalar(src, layout.channels(), out);
+}
+
+#[inline(always)]
+fn pack_swapped_scalar(src: &[u8], channels: usize, out: &mut [u8]) {
+    let out = out.as_chunks_mut::<3>().0.iter_mut();
+    if channels == 3 {
+        out.zip(src.as_chunks::<3>().0).for_each(|(o, &[b, g, r])| *o = [r, g, b]);
+    } else {
+        out.zip(src.as_chunks::<4>().0).for_each(|(o, &[b, g, r, _])| *o = [r, g, b]);
     }
 }
 
@@ -81,26 +116,28 @@ fn to_planes_scalar(words: &[u32], [r, g, b]: [&mut [f32]; 3], scale: f32) {
 }
 
 /// Weights one source row along x.
-pub(super) fn resample(src: &[u8], channels: usize, taps: &[Tap], out: &mut [Sums]) {
+pub(super) fn resample(src: &[u8], layout: Layout, taps: &[Tap], out: &mut [Sums]) {
     #[cfg(target_arch = "x86_64")]
     let done = if has_avx2() {
         // SAFETY: AVX2 was detected.
-        unsafe { avx2::resample(src, channels, taps, out) }
+        unsafe { avx2::resample(src, layout, taps, out) }
     } else {
         0
     };
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
-    resample_scalar(src, channels, &taps[done..], &mut out[done..]);
+    resample_scalar(src, layout, &taps[done..], &mut out[done..]);
 }
 
-fn resample_scalar(src: &[u8], channels: usize, taps: &[Tap], out: &mut [Sums]) {
+fn resample_scalar(src: &[u8], layout: Layout, taps: &[Tap], out: &mut [Sums]) {
+    let channels = layout.channels();
+    let order = if layout.is_bgr() { [2, 1, 0] } else { [0, 1, 2] };
     for (o, t) in out.iter_mut().zip(taps) {
         // The last column has no right neighbour. Its weight is 0.
         let pixel = |at: usize| src.get(at..).and_then(|p| p.first_chunk::<3>()).copied().unwrap_or_default();
         let (left, right) = (pixel(t.at as usize), pixel(t.at as usize + channels));
-        for c in 0..3 {
-            o[c] = left[c] as u32 * (t.weights & 0xffff) + right[c] as u32 * (t.weights >> 16);
+        for (sum, c) in o.iter_mut().zip(order) {
+            *sum = left[c] as u32 * (t.weights & 0xffff) + right[c] as u32 * (t.weights >> 16);
         }
     }
 }
@@ -134,14 +171,17 @@ fn blend_scalar(top: &[Sums], bot: &[Sums], wy: u32, out: &mut [u32]) {
 mod avx2 {
     use std::arch::x86_64::*;
 
-    use super::{BITS, RGB, ROUND, Sums, Tap};
+    use super::{BITS, Layout, RGB, ROUND, Sums, Tap};
 
-    /// Returns the pixels done: blocks of eight whose loads stay inside `src`.
+    /// Unpacks 3-byte pixels. Returns the pixels done: blocks of eight whose loads stay inside `src`.
     #[target_feature(enable = "avx2")]
-    pub(super) fn unpack_rgb(src: &[u8], out: &mut [u32]) -> usize {
+    pub(super) fn unpack3(src: &[u8], bgr: bool, out: &mut [u32]) -> usize {
         const LOAD: usize = 28;
-        let order =
-            _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1));
+        let order = _mm256_broadcastsi128_si256(if bgr {
+            _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1)
+        } else {
+            _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1)
+        });
         let mut done = 0;
         for out in out.as_chunks_mut::<8>().0 {
             let Some(block) = src.get(done * 3..).and_then(|s| s.first_chunk::<LOAD>()) else { break };
@@ -157,27 +197,33 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
+    pub(super) fn pack_swapped(src: &[u8], channels: usize, out: &mut [u8]) {
+        super::pack_swapped_scalar(src, channels, out);
+    }
+
+    #[target_feature(enable = "avx2")]
     pub(super) fn to_planes(words: &[u32], planes: [&mut [f32]; 3], scale: f32) {
         super::to_planes_scalar(words, planes, scale);
     }
 
     /// Returns the pixels done: pairs whose 8-byte loads stay inside `src`.
     #[target_feature(enable = "avx2")]
-    pub(super) fn resample(src: &[u8], channels: usize, taps: &[Tap], out: &mut [Sums]) -> usize {
+    pub(super) fn resample(src: &[u8], layout: Layout, taps: &[Tap], out: &mut [Sums]) -> usize {
         // Each channel of the left pixel next to the same channel of the right one, as 16-bit values.
-        let c = channels as i8;
+        let c = layout.channels() as i8;
+        let (red, blue) = if layout.is_bgr() { (2, 0) } else { (0, 2) };
         let order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-            0,
+            red,
             -1,
-            c,
+            c + red,
             -1,
             1,
             -1,
             c + 1,
             -1,
-            2,
+            blue,
             -1,
-            c + 2,
+            c + blue,
             -1,
             -1,
             -1,
@@ -237,20 +283,35 @@ mod tests {
     fn vector_kernels_match_the_scalar_ones_at_every_length() {
         let byte = |i: usize| (i.wrapping_mul(2654435761) >> 11) as u8;
         for n in (1..=35).chain([64, 65]) {
-            for channels in [3, 4] {
+            for layout in [Layout::Rgb, Layout::Rgba, Layout::Bgr, Layout::Bgra] {
+                let channels = layout.channels();
                 let src: Vec<u8> = (0..n * channels).map(byte).collect();
+                let order = if layout.is_bgr() { [2, 1, 0] } else { [0, 1, 2] };
                 let mut words = vec![0; n];
-                unpack(&src, channels, &mut words);
-                for (w, p) in words.iter().zip(src.chunks(channels)) {
-                    assert_eq!(w.to_le_bytes(), [p[0], p[1], p[2], 0]);
+                unpack(&src, layout, &mut words);
+                let mut packed = vec![0; 3 * n];
+                pack_rgb(&src, layout, &mut packed);
+                for ((w, rgb), p) in words.iter().zip(packed.chunks(3)).zip(src.chunks(channels)) {
+                    let [r, g, b] = order.map(|c| p[c]);
+                    assert_eq!((w.to_le_bytes(), rgb), ([r, g, b, 0], &[r, g, b][..]), "{layout:?} {n}");
                 }
+                let mut there_and_back = words.clone();
+                swap_red_blue(&mut there_and_back);
+                assert!(
+                    there_and_back
+                        .iter()
+                        .zip(&words)
+                        .all(|(s, w)| s.to_be_bytes()[1..] == w.to_le_bytes()[..3])
+                );
+                swap_red_blue(&mut there_and_back);
+                assert_eq!(there_and_back, words);
 
                 let mut planes = vec![0f32; 3 * n];
                 let (r, rest) = planes.split_at_mut(n);
                 let (g, b) = rest.split_at_mut(n);
                 to_planes(&words, [r, g, b], 1.0 / 255.0);
                 for (i, v) in planes.iter().enumerate() {
-                    let expected = src[i % n * channels + i / n] as f32 * (1.0 / 255.0);
+                    let expected = src[i % n * channels + order[i / n]] as f32 * (1.0 / 255.0);
                     assert_eq!(v.to_bits(), expected.to_bits());
                 }
 
@@ -260,8 +321,8 @@ mod tests {
                     x0.iter().map(|&x| if x as usize == n - 1 { 0 } else { x * 977 % 2049 }).collect();
                 let taps = taps(&x0, &wx, channels);
                 let (mut top, mut expected) = (vec![[0; 4]; 2 * n], vec![[0; 4]; 2 * n]);
-                resample(&src, channels, &taps, &mut top);
-                resample_scalar(&src, channels, &taps, &mut expected);
+                resample(&src, layout, &taps, &mut top);
+                resample_scalar(&src, layout, &taps, &mut expected);
                 assert_eq!(top, expected);
 
                 let bot: Vec<Sums> = top.iter().rev().copied().collect();

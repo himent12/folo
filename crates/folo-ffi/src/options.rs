@@ -1,23 +1,25 @@
-//! Strict JSON option parsers for detector loading, prediction, profiling, tracking, and export.
+//! Strict JSON option parsers for model loading, prediction, profiling, tracking, and export.
 
 use std::collections::BTreeMap;
 
 use folo_api::{InferencePreset, InferenceTask};
-use folo_vision::TrackConfig;
 use folo_vision::eval::validate_per_class_conf;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
-use folo_vision::nms::NmsKind;
+use folo_vision::nms::{NmsConfig, NmsKind};
 pub(crate) use folo_vision::preset::bindings::MAX_MATRIX_NMS_CANDIDATES;
 use folo_vision::preset::bindings::{SnakeCase, deserialize_name};
 use folo_vision::preset::{
     CheckpointProfile, MultiViewMode, PresetOverrides, ProfileConfig, ResolvedInference, resolve_inference,
 };
+use folo_vision::segment::SegPredictConfig;
+use folo_vision::{BotSortConfig, GmcMethod, OcSortConfig, TrackConfig, TrackerConfig, TrackerKind};
 use serde::de;
 use serde::{Deserialize, Deserializer};
 
 use crate::device::RequestedPrecision;
 use crate::error::{FfiError, FfiResult, ensure_ffi, validate_imgsz};
+use crate::types::FoloMaskFormat;
 
 fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &str) -> FfiResult<T> {
     let Some(json) = raw else { return Ok(T::default()) };
@@ -81,6 +83,21 @@ fn opt_score<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ScoreRule>, D::Er
     )
 }
 
+fn opt_mask_format<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FoloMaskFormat>, D::Error> {
+    let table = [("bits", FoloMaskFormat::Bits), ("bytes", FoloMaskFormat::Bytes)];
+    opt_str_enum(d, "mask_format", false, &table, "bits or bytes")
+}
+
+/// Fails if any of these known options was given although `target` has no use for it.
+fn reject_unused(target: &str, options: &[(&str, bool)]) -> FfiResult<()> {
+    match options.iter().find(|(_, given)| *given) {
+        Some((name, _)) => {
+            Err(FfiError::invalid_config(format!("option `{name}` does not apply to {target}")))
+        }
+        None => Ok(()),
+    }
+}
+
 macro_rules! opt_structs {
     ($($(#[$m:meta])* $name:ident { $($body:tt)* })*) => {$( opt_structs!(@s [$(#[$m])*] $name [] $($body)*); )*};
     (@s [$($m:tt)*] $name:ident [$($out:tt)*]) => {
@@ -99,7 +116,7 @@ macro_rules! opt_structs {
 }
 
 opt_structs! {
-    /// Options accepted by `folo_detector_load`.
+    /// Options accepted by `folo_detector_load`, `folo_segment_load` and `folo_pose_load`.
     LoadOptions { device: Option<String>, precision: Option<String>, imgsz: Option<u32>, @bool tensor_cores }
     /// Per-call prediction options accepted by `folo_detector_predict_*`.
     PredictOptions {
@@ -118,11 +135,23 @@ opt_structs! {
         conf: Option<f32>, max_det: Option<usize>, @de("deserialize_name") head: Option<HeadMode>,
         warmup: Option<usize>, repeats: Option<usize>,
     }
-    /// Options accepted by `folo_tracker_new`.
+    /// Per-call options accepted by `folo_segment_predict_*` and `folo_pose_predict_*`. The last three are for masks.
+    TaskOptions {
+        conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>, max_det: Option<usize>,
+        @de("SnakeCase::nms_kind") nms_kind: Option<NmsKind>, multi_label: Option<bool>,
+        @de("SnakeCase::per_class_conf") per_class_conf: Option<BTreeMap<u32, f32>>,
+        @bool conf_inclusive, @bool detailed_timing,
+        mask_threshold: Option<f32>, @de("opt_mask_format") mask_format: Option<FoloMaskFormat>, polygons: Option<bool>,
+    }
+    /// Options accepted by `folo_tracker_new` and `folo_tracker_new_kind`: those of every tracker, then of BoT-SORT,
+    /// then of OC-SORT.
     TrackerOptions {
         high_thresh: Option<f32>, low_thresh: Option<f32>, new_track_thresh: Option<f32>,
         match_iou: Option<f32>, second_match_iou: Option<f32>, tentative_match_iou: Option<f32>,
         track_buffer: Option<u32>, min_hits: Option<u32>, class_aware: Option<bool>,
+        gmc: Option<GmcMethod>, fuse_score: Option<bool>, with_reid: Option<bool>, proximity_iou: Option<f32>,
+        appearance_dist: Option<f32>, appearance_momentum: Option<f32>, duplicate_iou: Option<f32>,
+        delta_t: Option<u32>, inertia: Option<f32>, use_low_scores: Option<bool>,
     }
     /// Options accepted by `folo_export`.
     ExportOptions {
@@ -156,7 +185,68 @@ macro_rules! impl_parse_options {
         }
     )*};
 }
-impl_parse_options!(PredictOptions => "predict", ProfileOptions => "profile", ExportOptions => "export");
+impl_parse_options!(
+    PredictOptions => "predict", ProfileOptions => "profile", TaskOptions => "predict", ExportOptions => "export",
+);
+
+impl TaskOptions {
+    /// Thresholds and NMS, checked before any image is read.
+    fn nms(&self) -> FfiResult<NmsConfig> {
+        let d = NmsConfig::default();
+        let nms = NmsConfig {
+            conf: self.conf.unwrap_or(d.conf),
+            iou: self.iou.unwrap_or(d.iou),
+            max_det: self.max_det.unwrap_or(d.max_det),
+            nms_kind: self.nms_kind.unwrap_or(d.nms_kind),
+            multi_label: self.multi_label.unwrap_or(d.multi_label),
+            per_class_conf: self.per_class_conf.clone().filter(|map| !map.is_empty()),
+            conf_inclusive: self.conf_inclusive,
+            ..d
+        };
+        for (name, v) in [("conf", nms.conf), ("iou", nms.iou)] {
+            check_unit(name, v)?;
+        }
+        ensure_ffi! {
+            nms.max_det > 0 => FfiError::invalid_config("max_det must be at least 1");
+            !nms.nms_kind.is_soft() =>
+                FfiError::invalid_config("nms_kind must be standard or diou for segmentation and pose");
+        }
+        if let Some(map) = &nms.per_class_conf {
+            validate_per_class_conf(map).map_err(FfiError::from_vision)?;
+        }
+        if let Some(imgsz) = self.imgsz {
+            validate_imgsz(imgsz, "imgsz")?;
+        }
+        Ok(nms)
+    }
+
+    pub(crate) fn segment(&self) -> FfiResult<SegPredictConfig> {
+        let d = SegPredictConfig::default();
+        let mask_threshold = self.mask_threshold.unwrap_or(d.mask_threshold);
+        check_unit("mask_threshold", mask_threshold)?;
+        Ok(SegPredictConfig { nms: self.nms()?, mask_threshold, polygons: self.polygons == Some(true), ..d })
+    }
+
+    pub(crate) fn pose(&self) -> FfiResult<NmsConfig> {
+        reject_unused(
+            "pose models",
+            &[
+                ("mask_threshold", self.mask_threshold.is_some()),
+                ("mask_format", self.mask_format.is_some()),
+                ("polygons", self.polygons.is_some()),
+            ],
+        )?;
+        self.nms()
+    }
+}
+
+fn check_unit(name: &str, v: f32) -> FfiResult<()> {
+    ensure_ffi!(
+        (0.0..=1.0).contains(&v),
+        FfiError::invalid_config(format!("{name} must be in [0, 1], got {v}"))
+    );
+    Ok(())
+}
 
 impl PredictOptions {
     pub(crate) fn resolve(
@@ -236,11 +326,65 @@ impl ProfileOptions {
 }
 
 impl TrackerOptions {
-    pub(crate) fn parse(raw: Option<&str>) -> FfiResult<TrackConfig> {
+    pub(crate) fn parse(raw: Option<&str>, kind: TrackerKind) -> FfiResult<TrackerConfig> {
         let o: Self = parse_options(raw, "tracker")?;
+        let track = o.shared();
+        let botsort = [
+            ("fuse_score", o.fuse_score.is_some()),
+            ("with_reid", o.with_reid.is_some()),
+            ("proximity_iou", o.proximity_iou.is_some()),
+            ("appearance_dist", o.appearance_dist.is_some()),
+            ("appearance_momentum", o.appearance_momentum.is_some()),
+            ("duplicate_iou", o.duplicate_iou.is_some()),
+        ];
+        let ocsort = [
+            ("delta_t", o.delta_t.is_some()),
+            ("inertia", o.inertia.is_some()),
+            ("use_low_scores", o.use_low_scores.is_some()),
+        ];
+        let cfg = match kind {
+            TrackerKind::ByteTrack => {
+                reject_unused("ByteTrack", &botsort)?;
+                reject_unused("ByteTrack", &ocsort)?;
+                reject_unused("ByteTrack", &[("gmc", o.gmc.is_some())])?;
+                TrackerConfig::ByteTrack(track)
+            }
+            TrackerKind::BotSort => {
+                reject_unused("BoT-SORT", &ocsort)?;
+                let d = BotSortConfig::default();
+                TrackerConfig::BotSort(BotSortConfig {
+                    track,
+                    fuse_score: o.fuse_score.unwrap_or(d.fuse_score),
+                    gmc: o.gmc.unwrap_or(d.gmc),
+                    with_reid: o.with_reid.unwrap_or(d.with_reid),
+                    proximity_iou: o.proximity_iou.unwrap_or(d.proximity_iou),
+                    appearance_dist: o.appearance_dist.unwrap_or(d.appearance_dist),
+                    appearance_momentum: o.appearance_momentum.unwrap_or(d.appearance_momentum),
+                    duplicate_iou: o.duplicate_iou.unwrap_or(d.duplicate_iou),
+                })
+            }
+            TrackerKind::OcSort => {
+                reject_unused("OC-SORT", &botsort)?;
+                let d = OcSortConfig::default();
+                TrackerConfig::OcSort(OcSortConfig {
+                    track,
+                    delta_t: o.delta_t.unwrap_or(d.delta_t),
+                    inertia: o.inertia.unwrap_or(d.inertia),
+                    use_low_scores: o.use_low_scores.unwrap_or(d.use_low_scores),
+                    gmc: o.gmc.unwrap_or(d.gmc),
+                })
+            }
+        };
+        cfg.validate().map_err(FfiError::from_vision)?;
+        Ok(cfg)
+    }
+
+    /// The thresholds of every tracker.
+    fn shared(&self) -> TrackConfig {
+        let o = self;
         let d = TrackConfig::default();
         let high_thresh = o.high_thresh.unwrap_or(d.high_thresh);
-        let cfg = TrackConfig {
+        TrackConfig {
             high_thresh,
             low_thresh: o.low_thresh.unwrap_or_else(|| d.low_thresh.min(high_thresh)),
             new_track_thresh: o.new_track_thresh.unwrap_or_else(|| d.new_track_thresh.max(high_thresh)),
@@ -250,9 +394,7 @@ impl TrackerOptions {
             track_buffer: o.track_buffer.unwrap_or(d.track_buffer),
             min_hits: o.min_hits.unwrap_or(d.min_hits),
             class_aware: o.class_aware.unwrap_or(d.class_aware),
-        };
-        cfg.validate().map_err(FfiError::from_vision)?;
-        Ok(cfg)
+        }
     }
 }
 
@@ -280,7 +422,7 @@ mod tests {
             );
         }
         assert_eq!(
-            TrackerOptions::parse(Some(r#"{"min_hits":0}"#)).unwrap_err().status,
+            TrackerOptions::parse(Some(r#"{"min_hits":0}"#), TrackerKind::ByteTrack).unwrap_err().status,
             FoloStatus::InvalidConfig
         );
         assert_eq!(
@@ -297,5 +439,99 @@ mod tests {
         ))
         .unwrap();
         assert!(!eo.dynamic && !eo.half && !eo.decode && !eo.project_neck);
+    }
+    #[test]
+    fn trackers_take_their_own_options_and_reject_those_of_the_others() {
+        use TrackerKind::{BotSort, ByteTrack, OcSort};
+        let parse = |raw: &str, kind| TrackerOptions::parse(Some(raw), kind);
+        for kind in TrackerKind::ALL {
+            assert_eq!(TrackerOptions::parse(None, kind).unwrap(), kind.into());
+            // Null means the default, and the other thresholds follow `high_thresh`.
+            let cfg = parse(r#"{"high_thresh":0.8,"min_hits":3,"gmc":null,"inertia":null}"#, kind).unwrap();
+            let shared =
+                TrackConfig { high_thresh: 0.8, new_track_thresh: 0.8, min_hits: 3, ..Default::default() };
+            assert_eq!((cfg.kind(), cfg.shared()), (kind, &shared));
+        }
+
+        let raw = r#"{"gmc":"none","fuse_score":false,"with_reid":true,"proximity_iou":0.1,"appearance_dist":0.2,"appearance_momentum":0.3,"duplicate_iou":0.4}"#;
+        let want = BotSortConfig {
+            track: TrackConfig::default(),
+            gmc: GmcMethod::None,
+            fuse_score: false,
+            with_reid: true,
+            proximity_iou: 0.1,
+            appearance_dist: 0.2,
+            appearance_momentum: 0.3,
+            duplicate_iou: 0.4,
+        };
+        assert_eq!(parse(raw, BotSort).unwrap(), TrackerConfig::BotSort(want));
+        let raw = r#"{"gmc":"sparse_block_flow","delta_t":5,"inertia":0.4,"use_low_scores":true}"#;
+        let want = OcSortConfig {
+            track: TrackConfig::default(),
+            gmc: GmcMethod::SparseBlockFlow,
+            delta_t: 5,
+            inertia: 0.4,
+            use_low_scores: true,
+        };
+        assert_eq!(parse(raw, OcSort).unwrap(), TrackerConfig::OcSort(want));
+
+        for (raw, kind, needle) in [
+            (r#"{"gmc":"none"}"#, ByteTrack, "`gmc` does not apply to ByteTrack"),
+            (r#"{"with_reid":false}"#, ByteTrack, "`with_reid`"),
+            (r#"{"delta_t":3}"#, ByteTrack, "`delta_t`"),
+            (r#"{"inertia":0.2}"#, BotSort, "`inertia` does not apply to BoT-SORT"),
+            (r#"{"fuse_score":true}"#, OcSort, "`fuse_score` does not apply to OC-SORT"),
+            (r#"{"gmc":"optical_flow"}"#, BotSort, "optical_flow"),
+            (r#"{"appearance_dist":1.5}"#, BotSort, "appearance_dist"),
+            (r#"{"delta_t":0}"#, OcSort, "delta_t"),
+            (r#"{"kind":"botsort"}"#, BotSort, "kind"),
+        ] {
+            let err = parse(raw, kind).unwrap_err();
+            assert_eq!(err.status, FoloStatus::InvalidConfig, "{raw}");
+            assert!(err.message.contains(needle), "{raw}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn task_options_are_checked_before_any_image_is_read() {
+        let parse = |raw: &str| TaskOptions::parse(Some(raw)).unwrap();
+        let defaults = TaskOptions::default();
+        assert_eq!(defaults.segment().unwrap(), SegPredictConfig::default());
+        assert_eq!(defaults.pose().unwrap(), NmsConfig::default());
+        let cfg = parse(
+            r#"{"conf":0.1,"iou":0.5,"max_det":7,"nms_kind":"diou","multi_label":true,"per_class_conf":{"1":0.6},"conf_inclusive":true,"mask_threshold":0.3,"mask_format":"BYTES","polygons":true}"#,
+        );
+        assert_eq!(cfg.mask_format, Some(FoloMaskFormat::Bytes));
+        let nms = NmsConfig {
+            conf: 0.1,
+            iou: 0.5,
+            max_det: 7,
+            nms_kind: NmsKind::Diou,
+            multi_label: true,
+            per_class_conf: Some([(1, 0.6)].into()),
+            conf_inclusive: true,
+            ..Default::default()
+        };
+        let want = SegPredictConfig { nms, mask_threshold: 0.3, polygons: true, probs: false };
+        assert_eq!(cfg.segment().unwrap(), want);
+        for raw in [
+            r#"{"conf":1.5}"#,
+            r#"{"iou":-0.1}"#,
+            r#"{"max_det":0}"#,
+            r#"{"imgsz":65}"#,
+            r#"{"nms_kind":"soft_linear"}"#,
+        ] {
+            let options = parse(raw);
+            for err in [options.segment().unwrap_err(), options.pose().unwrap_err()] {
+                assert_eq!(err.status, FoloStatus::InvalidConfig, "{raw}");
+            }
+        }
+        assert!(parse(r#"{"mask_threshold":1.1}"#).segment().is_err());
+        for raw in [r#"{"mask_threshold":0.5}"#, r#"{"mask_format":"bits"}"#, r#"{"polygons":false}"#] {
+            assert!(parse(raw).pose().unwrap_err().message.contains("does not apply to pose"), "{raw}");
+        }
+        for raw in [r#"{"mask_format":"rle"}"#, r#"{"preset":"fast"}"#, r#"{"per_class_conf":{"0":2.0}}"#] {
+            assert_eq!(TaskOptions::parse(Some(raw)).unwrap_err().status, FoloStatus::InvalidConfig, "{raw}");
+        }
     }
 }

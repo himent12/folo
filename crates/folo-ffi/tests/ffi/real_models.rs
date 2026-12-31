@@ -34,6 +34,9 @@ fn verify_model_on_cpu_and_gpu(weights: &Path, img_path: &Path, expected_family:
     let img = folo_data::read_image(img_path).unwrap();
     let img_c = path_cstr(img_path);
 
+    // Published files are packed, and only their header is read here.
+    assert_eq!(crate::tasks::inspect(weights), "detect");
+
     // 1. CPU exact parity across fast / balanced / accurate
     let det = load(weights, cr#"{"device":"cpu","precision":"f32"}"#);
     assert_fields!(info_json(det.as_ptr()); "family" => expected_family, "coco_fit" => true, "checkpoint_profile" => "coco_o2m", "num_classes" => 80);

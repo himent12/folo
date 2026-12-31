@@ -1,9 +1,12 @@
-//! Integration tests for `folo-ffi` (C ABI soundness, parity, tracking, export, and real models).
+//! Integration tests for `folo-ffi`: the header, soundness, parity with the engine, tracking, export, real models.
 
+mod header;
 mod predict;
 mod real_models;
 mod soundness;
+mod tasks;
 mod tracker_export;
+mod trackers;
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
@@ -13,13 +16,13 @@ use folo_core::rng::Rng;
 use folo_core::{Tensor, no_grad};
 use folo_data::Image;
 use folo_ffi::{
-    FoloBatchPrediction, FoloDetection, FoloDetector, FoloImageView, FoloPrediction, FoloStatus,
-    FoloTrackList, FoloTracker, folo_batch_prediction_free, folo_detector_free, folo_detector_info_json,
-    folo_detector_load, folo_detector_predict_batch_files, folo_detector_predict_batch_rgb,
-    folo_detector_predict_file, folo_detector_predict_image, folo_detector_predict_rgb,
-    folo_detector_predict_rgba, folo_detector_profile_file, folo_detector_profile_rgb, folo_export,
-    folo_last_error, folo_last_error_code, folo_prediction_free, folo_string_free, folo_track_list_free,
-    folo_tracker_free, folo_tracker_new, folo_tracker_update,
+    FoloBatchPrediction, FoloDetection, FoloDetector, FoloImageView, FoloPixelFormat, FoloPrediction,
+    FoloStatus, FoloTrackList, FoloTracker, folo_batch_prediction_free, folo_detector_free,
+    folo_detector_info_json, folo_detector_load, folo_detector_predict_batch_files,
+    folo_detector_predict_batch_rgb, folo_detector_predict_file, folo_detector_predict_image,
+    folo_detector_predict_rgb, folo_detector_predict_rgba, folo_detector_profile_file,
+    folo_detector_profile_rgb, folo_export, folo_last_error, folo_last_error_code, folo_prediction_free,
+    folo_string_free, folo_track_list_free, folo_tracker_free, folo_tracker_new, folo_tracker_update,
 };
 use folo_nn::Module;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
@@ -161,6 +164,36 @@ fn rgb_view(img: &Image) -> FoloImageView {
         channels: 3,
         stride_bytes: 0,
     }
+}
+
+/// The pixels of `img` in `format`, with `pad` bytes after each row, and their view. Alpha and padding are noise.
+pub(crate) fn caller_frame(img: &Image, format: FoloPixelFormat, pad: usize) -> (Vec<u8>, FoloImageView) {
+    let channels = (format.code() & 0xff) as usize;
+    let stride = img.width as usize * channels + pad;
+    let mut data: Vec<u8> = (0..stride * img.height as usize).map(|i| (i * 37 + 11) as u8).collect();
+    for (row, src) in data.chunks_mut(stride).zip(img.data.chunks(img.width as usize * 3)) {
+        for (px, &[r, g, b]) in row.chunks_mut(channels).zip(src.as_chunks::<3>().0) {
+            let blue_first = matches!(format, FoloPixelFormat::Bgr24 | FoloPixelFormat::Bgra32);
+            px[..3].copy_from_slice(&if blue_first { [b, g, r] } else { [r, g, b] });
+        }
+    }
+    let view = FoloImageView {
+        data: data.as_ptr(),
+        data_len: data.len(),
+        width: img.width,
+        height: img.height,
+        channels: format.code(),
+        stride_bytes: if pad == 0 { 0 } else { stride },
+    };
+    (data, view)
+}
+
+pub(crate) const FORMATS: [FoloPixelFormat; 4] =
+    [FoloPixelFormat::Rgb24, FoloPixelFormat::Rgba32, FoloPixelFormat::Bgr24, FoloPixelFormat::Bgra32];
+
+/// Every pixel format, half of them with bytes after each row. An even and an odd `i` pad different ones.
+pub(crate) fn frame_kinds(i: usize) -> impl Iterator<Item = (FoloPixelFormat, usize)> {
+    FORMATS.into_iter().enumerate().map(move |(j, format)| (format, (i + j) % 2 * 7))
 }
 
 fn export(src: &Path, format: &str, dst: &Path, opts: Option<&CStr>, out: Option<&mut *mut c_char>) -> i32 {
