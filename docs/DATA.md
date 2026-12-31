@@ -119,6 +119,34 @@ dataset without class names (counted from all labels then) is opened whole. `fol
 opens without checking train2017's 118 287 images (the probe of a file not opened before costs about 6 ms on our test
 machine (an i7-14700KF), 0.35 ms each at 28 threads: 40-50 s for train2017).
 
+### Segmentation and pose labels
+
+Two readers beside `open` keep more than the box of each object, for the models of
+[VISION.md](VISION.md#instance-segmentation-and-pose). Both read the YOLO layout above.
+
+| | `dataset::seg::open_seg` | `dataset::pose::open_pose` |
+|---|---|---|
+| label line | `class x1 y1 x2 y2 x3 y3 ...`, at least three vertices | `class cx cy w h` and `x y v` (or `x y`) per keypoint |
+| `data.yaml` | nothing extra | `kpt_shape: [K, 3]` (or `[K, 2]`), and `flip_idx` for mirroring |
+| label type | `SegLabel { class, polygon }` | `PoseLabel { bbox, keypoints }` |
+| box | the smallest around the polygon | from the line |
+
+- Values are normalised to the image. Up to 0.01 outside `0..=1` they are clipped with a warning, further out the file
+  is broken, as for boxes. Objects without area and exact duplicates are dropped with a warning. An outline has no area
+  when it runs along a line or back along itself. A box line in a segmentation file is an error, because it has no
+  outline.
+- Visibility `v` is 0 (not labelled, its position means nothing), 1 (hidden) or 2 (visible). With `[K, 2]`, a keypoint
+  at exactly `0 0` is not labelled.
+- `flip_idx[k]` is the keypoint that takes the place of `k` in a mirror image (`COCO_FLIP_IDX` for the 17 COCO person
+  keypoints). Applied twice it must give the original order. Datasets without it are never mirrored.
+- `rasterize_polygon(points, width, height)` fills a polygon by the even-odd rule. A pixel belongs to it when its centre
+  is inside, so two polygons with a common edge share no pixel and leave no gap. `BitMask` holds one bit per pixel and
+  counts intersections 64 pixels at a time. `SegLabel::mask` falls back to `trace_polygon`, the pixels that the outline
+  passes through, for objects too small or too thin to contain a pixel centre.
+- `dataset::task::epoch_batches` decodes, mirrors, letterboxes and stacks images for the trainer. The order and the
+  mirroring depend only on the seed and the epoch. Mosaic, affine and colour augmentation are not available for these
+  labels.
+
 ### Scan cache
 On a cache miss, `verify_images` checks each image even when COCO declares its dimensions. For common JPEGs,
 `probe_size` reads one buffered block (currently 8 KiB), walks the marker lengths for EXIF and passes the header
@@ -565,6 +593,13 @@ boxes of 48 images, and `tests/synthetic.rs` the files of a small written datase
 `data.yaml`. `shapes_for(&names)` picks shapes for arbitrary names: a shape name keeps its shape, others take the
 next unclaimed shape (at most 8 classes).
 `cargo run --release -p folo-data --example synth_sheet -- sheet.png 0 --boxes` renders a contact sheet.
+
+The same images come with outlines or keypoints:
+
+- `dataset::seg::SyntheticSegDataset` and `write_seg_yolo` give the shapes above as polygons. The outline is the whole
+  shape inside the frame, including what another object covers. A ring is one polygon with a bridge between its circles.
+- `dataset::pose::SyntheticPoseDataset` and `write_pose_yolo` draw stick figures with 13 keypoints (head, shoulders,
+  elbows, wrists, hips, knees and ankles) in random poses. Some stand behind a board, which hides keypoints (`v = 1`).
 
 ## World episode datasets (`folo_data::world`)
 

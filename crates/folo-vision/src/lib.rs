@@ -33,6 +33,8 @@
 //!   multi-scale + horizontal-flip ensembling and cross-view box fusion.
 //! - [`track`]: ByteTrack multi-object tracking ([`ByteTracker`], [`TrackConfig`], [`TrackedDetection`],
 //!   [`Predictor::predict_sequence`]).
+//! - [`segment`] and [`pose`]: detectors that also outline objects or place keypoints on them, with their losses,
+//!   metrics, trainer and files.
 //! - [`condense`]: zero-teacher structural model condensation ([`CondenseOptions`], [`CondenseReport`],
 //!   [`condense_file`], [`condense_bytes`]) for slimming trained `.folo` detectors.
 //! - [`export`]: ONNX export of a fused model ([`export::onnx`]).
@@ -63,10 +65,13 @@ pub mod loss;
 pub mod metrics;
 pub mod model;
 pub mod nms;
+pub mod pose;
 pub mod precompile;
 pub mod predict;
 pub mod preset;
 mod readout;
+pub mod segment;
+mod task_head;
 #[cfg(test)]
 pub(crate) mod test_util;
 pub mod tile;

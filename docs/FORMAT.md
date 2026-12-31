@@ -56,7 +56,7 @@ All values are strings; structured values are JSON encoded into a string.
 | key | required | value |
 |---|---|---|
 | `folo.format` | yes | `"1"`. Readers refuse any other major version with a clear message |
-| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"world"`, `"world-vae"`, `"world-value"`, `"omni"`, `"omni-rl"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
+| `folo.task` | non-detect | Lowercase task identifier matching `[a-z][a-z0-9_-]*` (e.g. `"segment"`, `"pose"`, `"world"`, `"world-vae"`, `"world-value"`, `"omni"`, `"omni-rl"`). Detection files (`folo`, `folo2`) omit `folo.task` on write so v1 detection files stay byte-for-byte identical; readers accept absent or `"detect"` as detection (`TaskKind::Detect`). Non-detection files require `folo.task` (never `"detect"`) and are opened with `FoloFile` (`ModelFile::open` rejects non-detection tasks with `Error::Metadata`) |
 | `folo.kind` | yes | `"weights"` (inference / transfer) or `"checkpoint"` (resumable training state) |
 | `folo.arch` | yes | family and scale, e.g. `"folo-n"`, `"folo2-n"`, or a custom task architecture such as `"folo-world-n"` or `"folo-omni-n"`. Informational; `folo.config` is authoritative |
 | `folo.config` | yes | JSON: for detection (`folo.task` absent or `"detect"`), the full model config as specified in docs/MODEL.md (`family` `"folo"` with `spec: 1` or `"folo2"` with `spec: 3` — legacy pre-compaction `"folo2"` files with `spec: 2` remain supported for loading and resuming — `scale`, multipliers, `num_classes`, `reg_max`, head type `"o2m"` or `"o2o"` — the latter adds the `head.o2o.*` tensors of the NMS-free branch, MODEL.md §6.6; every earlier file is `"o2m"` and loads unchanged — plus optional `folo2`-only flags `iou_head`, `spd_stem`, `plus`, `fullpad`, `mal_bias_prior`, `fdr_loops`, `mhc_neck`, `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_cls_ctx`, `fdr_edge_sample`, `vit_backbone`, `sparse_refine_k`, `sparse_refine_layers`, `sparse_refine_iter` omitted on `folo` files so v1 JSON stays byte-identical). Readers validate it against the schema of that version, and `num_classes` must equal `len(folo.classes)`. For non-detection tasks (`folo.task != "detect"`), a JSON object with a non-empty `"family"` without surrounding whitespace (never `"folo"` or `"folo2"`) and an integer `"spec"` in `1..=u32::MAX`, plus any task-specific configuration fields |
@@ -102,6 +102,26 @@ families or scales. Readers must recognize these shapes or reject the file.
 For `folo` (v1) detectors, `folo.config.cls_channels` is an optional integer
 in `1..=4096` (omitted when unset) overriding the classification branch hidden
 width `c_cls = max(C_P3, min(nc, 100))`; it is rejected on `folo2`.
+
+### Segmentation and pose metadata
+
+Segmentation and pose models ([VISION.md](VISION.md#instance-segmentation-and-pose)) are detectors with extra tensors.
+Their weight files use the custom-task contract:
+
+- `folo.task`: `"segment"` or `"pose"`.
+- `folo.arch`: the detector's with the task, for example `"folo-n-segment"`.
+- `folo.config`: a JSON object with
+  - `"family": "folo-segment"` or `"folo-pose"`, and `"spec": 1`;
+  - `"arch"`: the detector's architecture (`"folo-n"`), `"classes"` (one name per class) and `"imgsz"`;
+  - `"detector"`: the detector's own config, as `folo.config` of a detection file;
+  - for `segment`, `"num_protos"`: the number of mask prototypes;
+  - for `pose`, `"kpt_shape": [K, D]` with `D` 3 (`x y visibility`) or 2, and optionally `"flip_idx"`, the keypoint that
+    takes each one's place in a mirror image.
+- Tensors: the detector's under their usual names, then `proto.{cv1,cv2,out}.*` and `coef.{p3,p4,p5}.*`, or
+  `kpt.{p3,p4,p5}.*`.
+
+`folo.fused` and `folo.dtype` mean what they do for detectors. `FoloSegmentModel::open` and `FoloPoseModel::open` read
+these files; the detector commands refuse them.
 
 ### Unified Vision-World metadata (`folo.task = "omni"`)
 

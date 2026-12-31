@@ -5,6 +5,7 @@ pub mod proto;
 mod blocks;
 mod decode;
 mod graph;
+mod task;
 mod v2;
 mod v2_frontier;
 
@@ -225,7 +226,7 @@ pub fn export_detector_with_axes(
     opts: &OnnxOptions,
     axes: DynamicAxes,
 ) -> Result<OnnxExport> {
-    build_export(model.into(), opts, axes, false)
+    build_export(model.into(), opts, axes, false, None)
 }
 
 /// Export a fused F32 detector with each top-down 1×1 projection split across resolutions.
@@ -235,7 +236,7 @@ pub fn export_detector_with_axes(
 /// Pass the same `axes` as for [`export_detector_with_axes`].
 pub fn export_projected(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
     check_projection_precision(opts)?;
-    build_export(model.into(), opts, axes, true)
+    build_export(model.into(), opts, axes, true, None)
 }
 
 fn check_projection_precision(opts: &OnnxOptions) -> Result<()> {
@@ -276,7 +277,7 @@ pub fn export_file_with_axes(file: &ModelFile, opts: &OnnxOptions, axes: Dynamic
 /// emit the F32 graph described in [`export_projected`].
 pub fn export_projected_file(file: &ModelFile, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
     check_projection_precision(opts)?;
-    build_export((&load_for_export(file, opts)?).into(), opts, axes, true)
+    build_export((&load_for_export(file, opts)?).into(), opts, axes, true, None)
 }
 
 fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> {
@@ -306,7 +307,7 @@ fn onnx_val(name: impl Into<String>, dtype: DataType, shape: Vec<Dim>) -> OnnxVa
 
 /// Build the ONNX model of a fused v1 `model` with independent [`DynamicAxes`].
 pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    build_export(ExportModel::V1(model), opts, axes, false)
+    build_export(ExportModel::V1(model), opts, axes, false, None)
 }
 
 fn build_export(
@@ -314,6 +315,7 @@ fn build_export(
     opts: &OnnxOptions,
     axes: DynamicAxes,
     project_neck: bool,
+    task: Option<&dyn task::TaskHead>,
 ) -> Result<OnnxExport> {
     let (mut meta, head_mode, reg_max, named_tensors) = match model {
         ExportModel::V1(m) => {
@@ -358,13 +360,14 @@ fn build_export(
             (feats, head)
         }
     };
+    let extra = task.map(|t| t.nodes(&mut g, &feats, &bdim, axes, opts)).transpose()?;
     let e2e = head_mode == HeadMode::O2o;
     let anchors = (!axes.hw).then(|| crate::decode::make_anchors(opts.height, opts.width, strides, 0.5));
     let a = match &anchors {
         Some(a) => Dim::Value(a.len()),
         None => Dim::Param("anchors".into()),
     };
-    let outputs = if opts.decode {
+    let mut outputs = if opts.decode {
         let all = g.decode(&meta.config, reg_max, anchors.as_ref(), &feats, &head, e2e);
         if e2e {
             let k = match &a {
@@ -373,6 +376,11 @@ fn build_export(
             };
             g.topk(&all, nc, opts);
             vec![onnx_val("detections", DataType::Float, vec![bdim, k, Dim::Value(6)])]
+        } else if let (Some(t), Some(extra)) = (task, &extra) {
+            let columns = t.decode(&mut g, &extra.anchors);
+            let all = g.concat("decode.all_channels", &[&all, &columns], 1);
+            g.transpose(task::DECODED, &all, &[0, 2, 1]);
+            vec![onnx_val(task::DECODED, elem, vec![bdim, a, Dim::Value(4 + nc + extra.channels)])]
         } else {
             g.transpose("detections", &all, &[0, 2, 1]);
             vec![onnx_val("detections", elem, vec![bdim, a, Dim::Value(4 + nc)])]
@@ -383,11 +391,15 @@ fn build_export(
         if let Some(iou) = head.iou {
             outs.push(raw(iou, 1));
         }
+        if let Some(extra) = &extra {
+            outs.push(raw(extra.anchors.clone(), extra.channels));
+        }
         outs
     };
+    outputs.extend(extra.into_iter().flat_map(|e| e.others));
 
     drop(anchors);
-    for t in named_tensors {
+    for t in named_tensors.into_iter().chain(task.map(|t| t.tensors()).unwrap_or_default()) {
         let name = &t.name;
         if g.used.contains(name) {
             continue;
@@ -407,7 +419,15 @@ fn build_export(
     let mut m = opts.metadata.clone();
     meta.dtype = if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };
     meta.fused = true;
-    m.extend(meta.to_map());
+    match task {
+        Some(t) => {
+            let mut own = t.metadata()?;
+            (own.dtype, own.fused) = (meta.dtype, true);
+            m.retain(|k, _| k != "folo.classes" && k != "folo.imgsz");
+            m.extend(own.to_map());
+        }
+        None => m.extend(meta.to_map()),
+    }
     let names: serde_json::Map<String, serde_json::Value> =
         meta.classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
     m.insert("names".into(), serde_json::Value::Object(names).to_string());

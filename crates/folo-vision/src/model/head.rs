@@ -14,12 +14,12 @@ use super::v2::CrossKdFeatures;
 
 /// Capture before either the box/class split or the per-level split can move to another worker.
 /// A training head can run under no-grad during recalibration or guarded recomputation.
-pub(super) fn branch_modes<'a>(feats: impl IntoIterator<Item = &'a Tensor>) -> Option<ForwardModes> {
+pub(crate) fn branch_modes<'a>(feats: impl IntoIterator<Item = &'a Tensor>) -> Option<ForwardModes> {
     (feats.into_iter().all(|x| x.device().is_cpu()) && !is_grad_enabled()).then(ForwardModes::capture)
 }
 
 /// Collect levels in order, restoring the captured modes on each worker in the parallel path.
-pub(super) fn run_branches<T: Send>(
+pub(crate) fn run_branches<T: Send>(
     modes: Option<ForwardModes>,
     n: usize,
     branch: impl Fn(usize) -> Result<T> + Sync,

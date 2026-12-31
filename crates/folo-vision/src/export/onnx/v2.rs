@@ -32,7 +32,7 @@ pub fn export_v2(model: &FoloV2Model, opts: &OnnxOptions) -> Result<OnnxExport> 
 
 /// Build the ONNX model of a fused [`FoloV2Model`] with explicit [`DynamicAxes`], overriding `opts.dynamic`.
 pub fn export_v2_with_axes(model: &FoloV2Model, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    build_export(ExportModel::V2(model), opts, axes, false)
+    build_export(ExportModel::V2(model), opts, axes, false, None)
 }
 
 pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model, decode: bool) {
