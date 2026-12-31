@@ -17,6 +17,7 @@
 //!   and epoch whatever the number of workers.
 //! - **Other tasks**: image folders for classification ([`dataset::classify`]) and rotated boxes in YOLO-OBB format
 //!   ([`dataset::obb`]), each with a loader, augmentation and a synthetic dataset.
+//! - **Decoded images on disk** ([`disk_cache`]): a checked cache for datasets that do not fit in memory.
 //! - **Synthetic data** ([`synthetic`]): procedural shapes datasets, with boxes or outlines, and stick figures with
 //!   keypoints, for tests, demos and benchmarks.
 //! - **World models** ([`world`]): `.fep` v1 binary episode shards, loose `frames` datasets, deterministic
@@ -72,6 +73,7 @@ pub mod check;
 pub mod convert;
 pub mod curate;
 pub mod dataset;
+pub mod disk_cache;
 mod error;
 pub mod guard;
 mod image;

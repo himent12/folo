@@ -5,12 +5,17 @@ mod common;
 
 use common::{TempDir, write, write_png};
 use folo_data::{FileDataset, Format, ImageEntry, LoadedDataset, OpenOptions, Split, open, open_with};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// One more path to refuse, known only later.
+static DENIED_ENTRY: OnceLock<PathBuf> = OnceLock::new();
 
 #[test]
 fn refused_reads_are_reported_and_not_descended() {
     assert!(folo_data::guard::install(|p: &Path| {
         !p.components().any(|c| c.as_os_str() == "forbidden")
+            && DENIED_ENTRY.get().is_none_or(|entry| p != entry)
             && p.file_name().is_none_or(|n| n != "classes.txt" && n != "denied.png")
     }));
     assert!(folo_data::guard::installed());
@@ -91,6 +96,33 @@ fn refused_reads_are_reported_and_not_descended() {
     assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
 
     check_denied_world_frame();
+    check_denied_disk_cache();
+}
+
+/// A disk cache is not opened in a refused folder, nor is the folder made. A refused entry in an allowed folder is not
+/// read, and looking for it leaves it there. (The size limit and `clear` do delete it: the guard is about reading.)
+fn check_denied_disk_cache() {
+    use folo_data::disk_cache::{DiskCacheOptions, DiskImageCache};
+
+    let root = TempDir::new("guard-disk-cache");
+    let image = root.join("a.png");
+    write_png(&image, 16, 12, [200, 10, 10]);
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&image).unwrap().set_modified(hour_ago).unwrap();
+    let err = DiskImageCache::open(root.join("forbidden"), DiskCacheOptions::default()).unwrap_err();
+    assert!(err.to_string().contains(folo_data::guard::DENIED), "{err}");
+    assert!(!root.join("forbidden").exists());
+
+    let cache = DiskImageCache::open(root.join("cache"), DiskCacheOptions::default()).unwrap();
+    let first = cache.get_or_decode(&image).unwrap();
+    assert_eq!((cache.get_or_decode(&image).unwrap(), cache.stats().hits), (first.clone(), 1));
+    let entry = std::fs::read_dir(cache.dir()).unwrap().next().unwrap().unwrap().path();
+    DENIED_ENTRY.set(entry.clone()).unwrap();
+    assert_eq!(cache.get_or_decode(&image).unwrap(), first);
+    assert_eq!((cache.stats().hits, cache.stats().misses), (1, 2));
+    assert!(entry.exists());
+    cache.clear().unwrap();
+    assert!(!entry.exists());
 }
 
 fn check_denied_world_frame() {

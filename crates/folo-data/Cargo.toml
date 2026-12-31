@@ -53,3 +53,11 @@ harness = false
 [[bench]]
 name = "formats_world"
 harness = false
+
+[[bench]]
+name = "disk_cache"
+harness = false
+
+[[bench]]
+name = "randaugment"
+harness = false
