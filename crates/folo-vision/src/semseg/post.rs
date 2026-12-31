@@ -10,15 +10,24 @@
 //!
 //! Both comparisons keep a [`margin`] for the rounding of the interpolation. An image with fewer pixels than logits has
 //! too few pixels per cell for this to pay off, and gets every class at every pixel.
+//!
+//! The size of a mask is up to the caller. So whatever grows with it is allocated with a check: without one, a mask that
+//! memory cannot hold would end the program, and in a browser the module.
 
 use std::ops::Range;
 
+use bytemuck::Zeroable;
 use folo_core::{DType, Device, Tensor};
 use folo_data::Letterbox;
 use folo_data::dataset::semseg::ClassMask;
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+
+/// `len` zeros, or `None` when memory cannot hold them.
+fn zeros<T: Zeroable>(len: usize) -> Option<Vec<T>> {
+    bytemuck::try_zeroed_slice_box(len).ok().map(Vec::from)
+}
 
 /// Pixels that are interpolated together, for the compiler to use vector instructions.
 const LANES: usize = 8;
@@ -44,8 +53,8 @@ impl Span {
 }
 
 /// Places `size` image pixels between `n` logits. `to_logits` maps an image coordinate to a logit coordinate, and larger
-/// ones to larger ones.
-fn spans(size: usize, n: usize, to_logits: impl Fn(f32) -> f32) -> Vec<Span> {
+/// ones to larger ones. `None` when memory cannot hold the places.
+fn spans(size: usize, n: usize, to_logits: impl Fn(f32) -> f32) -> Option<Vec<Span>> {
     let last = n - 1;
     let place = |i: usize| {
         let at = (to_logits(i as f32 + 0.5) - 0.5).clamp(0.0, last as f32);
@@ -53,14 +62,16 @@ fn spans(size: usize, n: usize, to_logits: impl Fn(f32) -> f32) -> Vec<Span> {
         let first = (at as usize).min(last);
         (first, at - first as f32)
     };
-    let places: Vec<(usize, f32)> = (0..size).map(place).collect();
+    let mut places: Vec<(usize, f32)> = Vec::new();
+    places.try_reserve_exact(size).ok()?;
+    places.extend((0..size).map(place));
     let mut end = 0;
     let span = |run: &[(usize, f32)]| {
         let start = end;
         end += run.len();
-        let mut toward = vec![[0.0; LANES]; run.len().div_ceil(LANES)];
+        let mut toward: Vec<[f32; LANES]> = zeros(run.len().div_ceil(LANES))?;
         toward.as_flattened_mut().iter_mut().zip(run).for_each(|(t, p)| *t = p.1);
-        Span { logits: [run[0].0, (run[0].0 + 1).min(last)], pixels: start..end, toward }
+        Some(Span { logits: [run[0].0, (run[0].0 + 1).min(last)], pixels: start..end, toward })
     };
     places.chunk_by(|a, b| a.0 == b.0).map(span).collect()
 }
@@ -242,6 +253,8 @@ fn fill(logits: &[f32], plane: usize, w: usize, [rows, columns]: [&[Span]; 2], o
 
 /// The most likely class of every pixel of the original images, given the logits `[B, C, h, w]` of their letterboxed
 /// versions. Logits between two centers are interpolated. The first of equal classes wins.
+///
+/// `Letterbox::orig` is the size of a mask. Fails when memory cannot hold it.
 pub fn class_masks(logits: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<ClassMask>> {
     let [b, nc, h, w] = logits.dims()[..] else {
         return Err(Error::Config(format!(
@@ -259,19 +272,24 @@ pub fn class_masks(logits: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<Cla
         lb.out.iter().all(|v| *v > 0)
             && lb.ratio.iter().all(|v| v.is_finite() && *v > 0.0)
             && lb.pad.iter().all(|v| v.is_finite())
-            && (lb.orig[0] as usize).checked_mul(lb.orig[1] as usize).is_some()
     };
     if let Some(lb) = letterboxes.iter().find(|lb| !usable(lb)) {
         return Err(Error::Config(format!("class_masks: {lb:?} places no image in the input")));
     }
     let mask = |(logits, lb): (&[f32], &Letterbox)| {
         let [iw, ih] = lb.orig.map(|v| v as usize);
-        let axis = |axis: usize, size, n: usize| {
-            let scale = n as f32 / lb.out[axis] as f32;
-            spans(size, n, |v| (v * lb.ratio[axis] + lb.pad[axis]) * scale)
-        };
-        let mut out = vec![0; iw * ih];
-        fill(logits, h * w, w, [&axis(1, ih, h), &axis(0, iw, w)], &mut out);
+        let too_large =
+            || Error::Config(format!("class_masks: not enough memory for a mask of {iw} x {ih} pixels"));
+        // Before the places of the pixels, so that a size far too large fails at once.
+        let mut out = iw.checked_mul(ih).and_then(zeros).ok_or_else(too_large)?;
+        // A mask without pixels can still have a very long side.
+        if !out.is_empty() {
+            let axis = |axis: usize, size, n: usize| {
+                let scale = n as f32 / lb.out[axis] as f32;
+                spans(size, n, |v| (v * lb.ratio[axis] + lb.pad[axis]) * scale).ok_or_else(too_large)
+            };
+            fill(logits, h * w, w, [&axis(1, ih, h)?, &axis(0, iw, w)?], &mut out);
+        }
         Ok(ClassMask::from_raw(iw, ih, out)?)
     };
     let host = logits.detach().to_dtype(DType::F32)?.to_device(Device::Cpu)?;

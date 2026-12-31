@@ -623,7 +623,8 @@ fn check_step(cfg: &ModelConfig) {
     }
     let cfg = DepthTrainConfig { batch: 2, nbs: 2, epochs: 1, ..overfit_config() };
     let mut trainer = DepthTrainer::new(m, Default::default(), cfg, 2).unwrap();
-    trainer.step(batch.clone()).unwrap();
+    let loss = trainer.step(batch.clone()).unwrap();
+    assert!((f32v(&loss.total)[0] - loss.items.total()).abs() < 1e-5 * loss.items.total(), "{loss:?}");
     assert_eq!((trainer.steps(), trainer.model().device()), (1, device));
     let mut blank = without_depth(&batch);
     blank.images[100] = f32::NAN;
