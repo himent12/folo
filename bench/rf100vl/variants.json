@@ -1,0 +1,25 @@
+{
+ "format": 1,
+ "base": {"epochs": 100, "imgsz": 640, "batch": 16, "seed": 0, "max_det": 500, "train": ["--amp"], "val": []},
+ "variants": {
+  "n": {"about": "Nano from its COCO weights, default fine-tuning recipe", "weights": "folo-n"},
+  "s": {"about": "Small from its COCO weights, default fine-tuning recipe", "weights": "folo-s"},
+  "l": {"about": "Large from its COCO weights, default fine-tuning recipe", "weights": "folo2-l.folo", "batch": 8},
+
+  "n-transfer": {"about": "Nano, slower backbone and an optimizer step every batch", "weights": "folo-n", "train": ["--amp", "--optimizer", "musgd", "--lr0", "0.005", "--lrf", "0.05", "--cos-lr", "--mosaic", "0.8", "--close-mosaic", "15", "--set", "nbs=16", "--set", "backbone_lr_scale=0.25"]},
+  "s-transfer": {"about": "Small, slower backbone and an optimizer step every batch", "weights": "folo-s", "train": ["--amp", "--optimizer", "musgd", "--lr0", "0.005", "--lrf", "0.05", "--cos-lr", "--mosaic", "0.8", "--close-mosaic", "15", "--set", "nbs=16", "--set", "backbone_lr_scale=0.25"]},
+  "s-multiscale": {"about": "Small, training size varies by 25%", "weights": "folo-s", "train": ["--amp", "--set", "multi_scale=0.25"]},
+  "s-lora16": {"about": "Small, LoRA of rank 16 instead of a full fine-tune", "weights": "folo-s", "train": ["--amp", "--lora-rank", "16"]},
+  "s-scratch": {"about": "Small without pretrained weights, to see what they add", "model": "folo2-s"},
+
+  "s-frontier": {"about": "Small with the CNN frontier recipe and its pretrained weights", "weights": "folo2-s-frontier.folo", "train": ["--amp", "--recipe", "frontier"]},
+  "s-vit": {"about": "Small with a DINOv2 backbone and the STA detail branch", "weights": "folo2-s-vit.folo", "train": ["--amp", "--recipe", "vit"]},
+  "s-convnext": {"about": "Small with a ConvNeXt backbone", "weights": "folo2-s-convnext.folo"},
+
+  "s-max100": {"about": "Checkpoints of s, at most 100 boxes per image", "from": "s", "max_det": 100},
+  "s-fast": {"about": "Checkpoints of s, fast preset", "from": "s", "val": ["--preset", "fast"]},
+  "s-accurate": {"about": "Checkpoints of s, accurate preset", "from": "s", "val": ["--preset", "accurate"]},
+  "s-flip": {"about": "Checkpoints of s, averaged with the mirrored image", "from": "s", "val": ["--tta-hflip"]},
+  "s-800": {"about": "Checkpoints of s, tested at 800 px", "from": "s", "imgsz": 800}
+ }
+}

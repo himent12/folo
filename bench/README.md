@@ -94,6 +94,7 @@ pycocotools evaluator for pooled AP and optional breakdowns by lead time and cli
 |---|---|---|
 | [`baselines/`](baselines/README.md) | How accurate are [both YOLO26 heads](baselines/README.md#yolo26-accuracy)? How fast are prediction, forward passes and training? | [Prediction latency](../docs/BENCHMARKS.md#prediction-latency) and [original measurements](../docs/BENCHMARKS.md#results) |
 | [`finetune/`](finetune/README.md) | Fine-tuned from their COCO weights on four small public datasets, how accurate are FOLO and YOLO26 under one scorer? | docs/BENCHMARKS.md, [Fine-tuning on small datasets](../docs/BENCHMARKS.md#fine-tuning-on-small-datasets) |
+| [`rf100vl/`](rf100vl/README.md) | How does FOLO do on 100 datasets that are not COCO, which variant is better there, and what kinds of errors cost accuracy in each domain? | Its own [report](rf100vl/README.md#what-the-report-explains) |
 | [`parity/`](parity/README.md) | Does FOLO's mAP match pycocotools, how far is Ultralytics' mAP from it, and does `folo export --format onnx` compute what FOLO computes? | docs/METRICS.md, [Parity with pycocotools](../docs/METRICS.md#parity-with-pycocotools) and [Differences from Ultralytics' mAP](../docs/METRICS.md#differences-from-ultralytics-map); docs/CLI.md, [ONNX export](../docs/CLI.md#onnx-export) |
 | [`trainer/`](trainer/README.md) | How long do `folo train` and `folo val` take (start-up, first epoch, sustained img/s), one build against another? | docs/BENCHMARKS.md, the hill-climb sections, e.g. [The trainer (row 10)](../docs/BENCHMARKS.md#the-trainer-row-10) |
 | [`learn/`](learn/README.md) | Trained from scratch on the same COCO subset, how do FOLO and Ultralytics compare, and what do their augmentations produce? | [docs/notes/hill/learn.md](../docs/notes/hill/learn.md) |
@@ -119,7 +120,7 @@ it does; the notebooks above say how they were used. `fusion/` reads the dump th
   turn off its auto-install and telemetry.
 - **`D:/` paths are the maintainers' machine** (AGENTS.md, On the maintainers' machine). Where a usage line or a
   default has one, pass your own path; where a shell script hard-codes one, the folder's README says so.
-- **Tests:** `baselines/`, `distill/`, `finetune/`, `fusion/`, `lut/` and `parity/` have `test_*.py` files, run with
+- **Tests:** `baselines/`, `distill/`, `finetune/`, `fusion/`, `lut/`, `parity/` and `rf100vl/` have `test_*.py` files, run with
   `python -m unittest discover -s bench/<folder> -p "test_*.py"`. The [Linux engine job](../docs/CI.md#rust-workspace)
   runs the baseline tests, including verification of the published timing records.
   CI also runs `parity/onnx_check.py` through `crates/folo-vision/tests/model/onnx.rs` (`rust (linux, engine)`) and
