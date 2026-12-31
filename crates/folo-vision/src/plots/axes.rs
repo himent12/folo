@@ -2,7 +2,7 @@
 
 use super::canvas::{Align, Canvas, Rect, Stroke, TextStyle};
 use super::font::Font;
-use super::palette::{AXIS, GRID, INK, INK_SOFT, LABEL, SURFACE};
+use super::palette::{AXIS, GRID, INK, INK_SOFT, LABEL, Rgb, SURFACE};
 
 const TICK: TextStyle = TextStyle::new(Font::Regular, LABEL);
 const TITLE: TextStyle = TextStyle::new(Font::Regular, INK).bold();
@@ -177,6 +177,20 @@ impl Plot {
         c.polylines(Rect::new(a.x0 - 2, a.y0 - 2, a.x1 + 3, a.y1 + 3), &lines, stroke);
     }
 
+    /// Marks a value with a dot. A value the axes do not reach has none, since it would land on another plot.
+    pub fn dot(&self, c: &mut Canvas, x: f64, y: f64, radius: f32, color: Rgb) {
+        // Limits rounded to a tick can miss the value on them by a hair.
+        if [self.x.share_of(x), self.y.share_of(y)].iter().all(|v| (-1e-3..=1.001).contains(v)) {
+            c.disc(self.at(x, y), radius, color);
+        }
+    }
+
+    /// Marks the best value of a curve: a hollow ring in ink.
+    pub fn ring(&self, c: &mut Canvas, x: f64, y: f64) {
+        self.dot(c, x, y, 5.0, INK);
+        self.dot(c, x, y, 3.0, SURFACE);
+    }
+
     /// Says why there is nothing to plot.
     pub fn message(&self, c: &mut Canvas, text: &str) {
         let a = self.area;
@@ -197,12 +211,6 @@ pub(super) fn heading(c: &mut Canvas, x: i32, y: i32, title: &str, note: &str, r
         Some(right) => c.text(right, y, note, NOTE.align(Align::End)),
         None => c.text(end + 12, y, note, NOTE),
     };
-}
-
-/// The best value of a curve: a hollow ring in ink.
-pub(super) fn ring(c: &mut Canvas, at: (f32, f32)) {
-    c.disc(at, 5.0, INK);
-    c.disc(at, 3.0, SURFACE);
 }
 
 /// A metric or loss with enough digits to compare runs.

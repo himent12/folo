@@ -1,35 +1,14 @@
-//! The plots of real evaluations and runs: what lands in the folder, that each file decodes and shows something, that
-//! drawing is deterministic, and how long it takes.
-
-use std::time::{Duration, Instant};
+//! The plots of real evaluations and runs: what lands in the folder, that each file decodes and shows something, and
+//! that drawing is deterministic. The `plots` bench measures how long it takes.
 
 use folo_api::{Epoch, Loss, ValMetrics};
-use folo_data::{BBox, Image};
-use folo_test_support::{FixtureRng, TestDir};
-use folo_vision::plots::{self, BoxOverlay, EpochRecord};
+use folo_data::Image;
+use folo_test_support::TestDir;
+use folo_vision::plots::{self, EpochRecord};
 use folo_vision::preset::COCO_CLASSES;
-use folo_vision::{Detection, EvalReport, Evaluator, Truth, Xyxy};
+use folo_vision::{Detection, Evaluator, Truth, Xyxy};
 
-/// Scores `images` images with boxes of `nc` classes. Three in four are found, one in ten of those as another class.
-fn evaluate(nc: usize, images: usize) -> EvalReport {
-    let (mut rng, mut evaluator) = (FixtureRng::new(17), Evaluator::new(nc));
-    for _ in 0..images {
-        let (mut truths, mut found) = (vec![], vec![]);
-        for _ in 0..8 {
-            let (x, y) = (rng.range(0.0, 500.0), rng.range(0.0, 500.0));
-            let (class, side) = (rng.below(nc) as u32, rng.range(20.0, 120.0));
-            truths.push(Truth { bbox: Xyxy::new(x, y, x + side, y + side), class });
-            if !rng.one_in(4) {
-                let shift = side * rng.range(-0.1, 0.1);
-                let bbox = Xyxy::new(x + shift, y, x + side + shift, y + side);
-                let class = if rng.one_in(10) { rng.below(nc) as u32 } else { class };
-                found.push(Detection { bbox, score: rng.f32(), class });
-            }
-        }
-        evaluator.add_image(&found, &truths);
-    }
-    evaluator.compute()
-}
+use super::plot_inputs::{Large, evaluate};
 
 /// Share of the pixels that are not white.
 fn drawn(img: &Image) -> f64 {
@@ -110,70 +89,12 @@ fn a_better_model_changes_the_curves() {
     assert!(count([0x07, 0x36, 0x57]) > 8_000, "one filled cell of 95 by 95 pixels");
 }
 
-/// The time this thread has spent on a processor. It leaves out the wait for one, so the tests and builds running
-/// beside this test do not count. Where the system does not say (Linux does), it is the time since `start`.
-fn thread_time(start: Instant) -> Duration {
-    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
-    let on_cpu = stat.split(' ').next().and_then(|ns| ns.parse().ok());
-    on_cpu.map_or_else(|| start.elapsed(), Duration::from_nanos)
-}
-
-/// The time of the first try under `limit`, or the fastest of ten: a busy machine also slows a running thread.
-fn time(draw: &(dyn Fn() -> Image + Sync), limit: Duration) -> Duration {
-    let (start, mut fastest) = (Instant::now(), Duration::MAX);
-    for _ in 0..10 {
-        let before = thread_time(start);
-        std::hint::black_box(draw());
-        fastest = fastest.min(thread_time(start).saturating_sub(before));
-        if fastest < limit {
-            break;
-        }
-    }
-    fastest
-}
-
 #[test]
-fn every_plot_takes_under_100_ms() {
-    let report = evaluate(80, 60);
-    let mut rng = FixtureRng::new(3);
-    let loss = Loss { box_: 1.0, cls: 2.0, dfl: 3.0, total: 6.0 };
-    let epochs: Vec<EpochRecord> = (1..=300)
-        .map(|epoch| {
-            let v = rng.f32();
-            EpochRecord { epoch, train_loss: loss, precision: v, recall: v, map50: v, map50_95: v }
-        })
-        .collect();
-    let mut boxes = |n: usize| -> Vec<BBox> {
-        (0..n)
-            .map(|_| BBox::new(rng.below(80) as u32, rng.f32(), rng.f32(), 0.2 * rng.f32(), rng.f32()))
-            .collect()
-    };
-    let labels: Vec<Vec<BBox>> = (0..4000).map(|_| boxes(8)).collect();
-    let images = vec![Image::new(640, 640, [90, 120, 90]); 16];
-    let overlay = |b: &BBox| BoxOverlay {
-        bbox: Xyxy::from_array(b.pixel_xyxy(640, 640)),
-        class: b.class,
-        conf: Some(0.5),
-    };
-    let overlays: Vec<Vec<BoxOverlay>> =
-        labels[..16].iter().map(|l| l.iter().map(overlay).collect()).collect();
-
-    let names = &COCO_CLASSES;
-    let plots: [(&str, &(dyn Fn() -> Image + Sync)); 7] = [
-        ("training results", &|| plots::plot_training_results(&epochs)),
-        ("PR curve", &|| plots::plot_pr_curve(&report, names)),
-        ("F1 curve", &|| plots::plot_f1_curve(&report, names)),
-        ("confusion matrix", &|| plots::plot_confusion_matrix(&report, names, false)),
-        ("normalized matrix", &|| plots::plot_confusion_matrix(&report, names, true)),
-        ("labels", &|| plots::plot_label_correlogram(&labels, names)),
-        ("mosaic", &|| plots::plot_batch_mosaic(&images, &overlays, names, 16)),
-    ];
-    // One thread draws everything, so its time is all the work there is.
-    let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let limit = Duration::from_millis(100);
-    for (name, draw) in plots {
-        let took = one.install(|| time(draw, limit));
-        println!("{name}: {:.1} ms", took.as_secs_f64() * 1e3);
-        assert!(took < limit, "{name} took {took:?}");
+fn a_large_run_draws_the_same_twice() {
+    let large = Large::new();
+    for (name, draw) in large.plots() {
+        let img = draw();
+        assert!((0.001..=1.0).contains(&drawn(&img)), "{name} is blank");
+        assert_eq!(img, draw(), "{name}");
     }
 }

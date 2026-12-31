@@ -19,7 +19,7 @@ const WHITE: Rgb = [255; 3];
 /// Positions of the pixels that differ from white, with their red value.
 fn drawn(img: &Image) -> Vec<(u32, u32, u8)> {
     let at = |i: usize| (i as u32 % img.width, i as u32 / img.width);
-    let pixels = img.data.chunks_exact(3).enumerate().filter(|(_, p)| *p != WHITE);
+    let pixels = img.data.as_chunks::<3>().0.iter().enumerate().filter(|(_, p)| **p != WHITE);
     pixels.map(|(i, p)| (at(i).0, at(i).1, p[0])).collect()
 }
 
@@ -118,6 +118,18 @@ fn lines_cover_their_width_and_nothing_else() {
         assert!((total - flat).abs() < 0.06 * flat, "{degrees} degrees: {total} against {flat}");
     }
 
+    // The ink also follows the width below one pixel.
+    let thin = |width: f32| {
+        let img =
+            lines(60, Rect::new(0, 0, 60, 60), &[(20.0, 30.3), (40.0, 30.3)], Stroke::solid(BLACK, width));
+        drawn(&img).iter().map(|p| f64::from(255 - p.2) / 255.0).sum::<f64>()
+    };
+    assert!((20.0..21.5).contains(&thin(1.0)), "{}", thin(1.0));
+    for width in [0.75, 0.5, 0.25, 0.1] {
+        let share = thin(width) / thin(1.0);
+        assert!((share - f64::from(width)).abs() < 0.02, "width {width}: {share}");
+    }
+
     // Clipped at the rectangle, whatever the coordinates.
     let clip = Rect::new(5, 5, 12, 15);
     let far = [(-1e30, -1e30), (1e30, 1e30), (6.0, f32::MAX), (8.0, -50.0), (8.0, 50.0)];
@@ -127,6 +139,106 @@ fn lines_cover_their_width_and_nothing_else() {
         assert!(!drawn(&img).is_empty() && drawn(&img).iter().all(inside));
     }
     assert!(drawn(&lines(20, Rect::new(30, 30, 40, 40), &far, solid)).is_empty());
+}
+
+/// The largest difference between two images of the same size.
+fn difference(a: &Image, b: &Image) -> u8 {
+    a.data.iter().zip(&b.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+#[test]
+fn far_ends_do_not_change_what_is_visible() {
+    let all = Rect::new(0, 0, 20, 20);
+    let solid = Stroke::solid(BLACK, 2.0);
+    // Through the top left corner in several directions. Scaled by a power of two, the ends stay on the same line.
+    for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, -1.0), (1.0, 0.5), (-0.25, 1.0)] {
+        let line = |size: f32| lines(20, all, &[(-dx * size, -dy * size), (dx * size, dy * size)], solid);
+        let near = line(64.0);
+        let count = drawn(&near).len();
+        // At most five pixels a row, some of them faint. Falling lines only touch the corner.
+        assert!((if dx * dy < 0.0 { 1 } else { 20 }..=100).contains(&count), "({dx}, {dy}): {count}");
+        for power in [10, 24, 27, 34, 64, 100, 126] {
+            assert!(difference(&line(2f32.powi(power)), &near) <= 1, "({dx}, {dy}) to 2^{power}");
+        }
+    }
+    // One end near and the other far, not through the origin.
+    for stroke in [solid, Stroke::dashed(BLACK, 1.0, 4.0, 4.0), Stroke::dashed(BLACK, 2.0, 5.0, 3.0)] {
+        let near = lines(20, all, &[(0.0, 4.5), (64.0, 4.5)], stroke);
+        assert!(!drawn(&near).is_empty());
+        for x in [1_000_001.0, 1e10, 1e30, f32::MAX] {
+            assert!(difference(&lines(20, all, &[(0.0, 4.5), (x, 4.5)], stroke), &near) <= 1, "to {x}");
+        }
+    }
+    // The pattern counts the part before the canvas: 2^20 is a whole number of periods of 8.
+    let dash = Stroke::dashed(BLACK, 1.0, 4.0, 4.0);
+    let from = |x: f32| lines(20, all, &[(x, 4.5), (64.0, 4.5)], dash);
+    assert!(difference(&from(-(2f32.powi(20))), &from(-64.0)) <= 1);
+    assert_ne!(from(-(2f32.powi(20))), from(-60.0));
+}
+
+#[test]
+fn any_dash_pattern_ends() {
+    let all = Rect::new(0, 0, 32, 10);
+    for (width, on, off) in [
+        (0.005, 0.015, 0.005),
+        (1e-3, 0.01, 0.01),
+        (1.0, f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+        (1.0, f32::MAX, f32::MAX),
+        (1.0, f32::INFINITY, 1.0),
+        (1.0, 1.0, f32::INFINITY),
+        (f32::MAX, 1.0, 1.0),
+    ] {
+        for x in [32.0, 3e5, 1e6, 1e20, f32::MAX] {
+            let img =
+                lines(32, all, &[(0.0, 4.5), (x, 4.5), (0.0, 4.5)], Stroke::dashed(BLACK, width, on, off));
+            // The thinnest line is too faint to show.
+            assert!(width < 0.005 || !drawn(&img).is_empty(), "width {width}, dashes {on} and {off}, to {x}");
+        }
+    }
+}
+
+#[test]
+fn nothing_is_drawn_without_a_size() {
+    let mut c = Canvas::new(20, 20, WHITE);
+    for v in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        c.line(c.bounds(), (2.0, 2.0), (18.0, 9.0), Stroke::solid(BLACK, v));
+        c.line(c.bounds(), (2.0, 2.0), (18.0, 9.0), Stroke::dashed(BLACK, v, 2.0, 2.0));
+        c.disc((9.0, 9.0), v, BLACK);
+    }
+    for r in [Rect::new(5, 10, 10, 5), Rect::new(10, 5, 5, 10), Rect::new(5, 5, 5, 9)] {
+        c.stroke_rect(r, 2, BLACK, 1.0);
+    }
+    c.stroke_rect(Rect::new(2, 2, 9, 9), 0, BLACK, 1.0);
+    c.stroke_rect(Rect::new(2, 2, 9, 9), -3, BLACK, 1.0);
+    assert!(drawn(&c.into_image()).is_empty());
+}
+
+#[test]
+fn far_rectangles_and_texts_are_cut_off() {
+    let (min, max) = (i32::MIN, i32::MAX);
+    let columns = |r: Rect| {
+        let mut c = Canvas::new(32, 10, WHITE);
+        c.stroke_rect(r, 1, BLACK, 1.0);
+        let on = drawn(&c.into_image());
+        (on.iter().filter(|p| p.1 == 3).map(|p| p.0).collect::<Vec<_>>(), on.len())
+    };
+    // Only the edges on the canvas show: top, bottom and one side.
+    assert_eq!(columns(Rect::new(min, 0, 20, 7)), (vec![19], 20 + 20 + 5));
+    assert_eq!(columns(Rect::new(4, 0, max, 7)), (vec![4], 28 + 28 + 5));
+    assert_eq!(columns(Rect::new(min, min, max, max)), (vec![], 0));
+    assert_eq!((Rect::new(min, 0, max, 9).width(), Rect::new(0, max, 9, min).height()), (max, min));
+
+    let mut c = Canvas::new(32, 10, WHITE);
+    for at in [min, max] {
+        for align in [Align::Start, Align::Middle, Align::End] {
+            let style = TextStyle::new(Font::Regular, BLACK).align(align);
+            c.text(at, 2, "far", style);
+            c.text(2, at, "far", style);
+            c.text_up(at, 8, "far", style);
+            c.text_up(2, at, "far", style);
+        }
+    }
+    assert!(drawn(&c.into_image()).is_empty());
 }
 
 #[test]
@@ -288,6 +400,17 @@ fn training_results_take_any_values() {
         let img = plot_training_results(&run[..n]);
         assert!(img != blank && (img.width, img.height) == (blank.width, blank.height));
     }
+    // A value no axis reaches stays out of the other panels. Precision is the first panel of the second row.
+    let [usual, high, low] = [0.5, 7.0, -1.0].map(|precision| {
+        plot_training_results(&[epoch(1, 2.0, 0.5), EpochRecord { precision, ..epoch(2, 1.0, 0.5) }])
+    });
+    for odd in [high, low] {
+        let outside = |x: u32, y: u32| x >= 420 || y < 340;
+        assert_ne!(odd, usual);
+        assert!(
+            (0..680).all(|y| { (0..1680).all(|x| !outside(x, y) || odd.pixel(x, y) == usual.pixel(x, y)) })
+        );
+    }
     // A run without validation shows its losses.
     let losses = plot_training_results(&[epoch(1, 2.0, f32::NAN), epoch(2, 1.0, f32::NAN)]);
     assert_ne!(losses, plot_training_results(&[epoch(1, f32::NAN, f32::NAN), epoch(2, f32::NAN, f32::NAN)]));
@@ -403,6 +526,9 @@ fn files_are_replaced_whole() {
 fn unnamed_classes_are_numbered() {
     let names = ["cat", " "];
     assert_eq!([0, 1, 2].map(|c| class_name(&names, c)), ["cat", "class 1", "class 2"]);
+    // Names the fonts cannot show would all look the same.
+    let scripts = ["piéton", "行人", "汽车", "bus 🚌"];
+    assert_eq!([0, 1, 2, 3].map(|c| class_name(&scripts, c)), ["piéton", "class 1", "class 2", "class 3"]);
     let report = Evaluator::new(3).compute();
     // Too few names, and none, still give a full matrix.
     assert!(plot_confusion_matrix(&report, &names, true).width >= 640);

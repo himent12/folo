@@ -337,16 +337,19 @@ plots::write_plot(&run_dir.join(plots::LABELS_FILE), &labels)?;
 - **Many classes.** The curve plots name the ten classes with the most ground-truth boxes and draw the others as thin
   grey lines. The confusion matrix shows up to 40 classes. Past that it keeps the 39 with the most true boxes and sums
   the rest as `other`, so no box is lost. The diagonal cell of `other` also holds mix-ups between the summed classes; a
-  note under the matrix says how many of its matches are correct.
+  note under the matrix says how many of its matches are correct. Its sums do not set the colour scale, which would make
+  every single class pale.
 - **Colour scales.** The normalised matrix is linear. The matrix of counts and both label heatmaps use a square root, so
   rare cells stay visible next to a dominant one.
 - **Missing data.** An empty evaluation, a run without epochs and an empty dataset give a plot that says so. Values that
   are not finite leave a gap in a curve. `labels.png` leaves out boxes with such values or without a positive size and
-  counts them in its title.
+  counts them in its title. A confusion matrix that lacks cells, as in a damaged report file, is not drawn; the image
+  says so.
 
 The colours are the light theme of the [design system](../design/README.md): a class has the same hue here, in Studio
-and in Desktop. Text uses two bitmap fonts with the printable ASCII characters. Accented Latin letters lose their
-accent, and any other character is a small box.
+and in Desktop. Text uses two bitmap fonts with the printable ASCII characters. Accented letters of Western European
+languages lose their accent. A class whose name has any other character is shown as `class N`, since such names would
+look alike.
 
 ### Cluster box fusion and calibrated scoring (`fusion/`, `nms/mod.rs`)
 Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `NmsConfig::fusion` and `NmsConfig::score`):
@@ -1263,6 +1266,6 @@ The integration tests in `crates/folo-vision/tests/` are grouped into four binar
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`, `task_onnx.rs`,
 `onnx_tasks.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
-(`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `plots.rs`, `presets/` (`mod.rs`, `profile.rs`),
+(`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `plot_inputs.rs`, `plots.rs`, `presets/` (`mod.rs`, `profile.rs`),
 `tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).

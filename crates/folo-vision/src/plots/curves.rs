@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use folo_data::Image;
 
-use super::axes::{Axis, Plot, counted, heading, ring, value};
+use super::axes::{Axis, Plot, counted, heading, value};
 use super::canvas::{Align, Canvas, Rect, Stroke, TextStyle};
 use super::font::Font;
 use super::palette::{
@@ -92,11 +92,11 @@ fn results_panel(c: &mut Canvas, (x, y): (i32, i32), series: &Series, epochs: &B
     let line: Vec<(f64, f64)> = points.iter().map(|&(n, v)| (f64::from(n), f64::from(v))).collect();
     if points.len() <= MAX_DOTS {
         for &(n, v) in &line {
-            c.disc(plot.at(n, v), 3.0, series.color);
+            plot.dot(c, n, v, 3.0, series.color);
         }
     }
     plot.curves(c, &[line], Stroke::solid(series.color, series.width));
-    ring(c, plot.at(f64::from(best.0), f64::from(best.1)));
+    plot.ring(c, f64::from(best.0), f64::from(best.1));
 }
 
 /// Precision against recall at IoU 0.5 (`PR_curve.png`): the mean over classes in ink, the classes with the most
@@ -138,7 +138,7 @@ pub fn plot_f1_curve<S: AsRef<str>>(report: &EvalReport, class_names: &[S]) -> I
         let (at, a) = (plot.at(best.0, best.1), plot.area);
         let rule = Stroke::dashed(INK_SOFT, 1.5, 6.0, 4.0);
         c.line(a, (at.0, at.1 + 6.0), (at.0, a.y1 as f32), rule);
-        ring(&mut c, at);
+        plot.ring(&mut c, best.0, best.1);
         let text = format!("best F1 {} at confidence {:.3}", value(report.f1), report.best_conf);
         let style = TextStyle::new(Font::Regular, INK);
         let (w, x, y) = (style.font.width(&text, false), at.0 as i32, a.y1 - 28);

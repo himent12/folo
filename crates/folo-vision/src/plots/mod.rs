@@ -121,7 +121,8 @@ pub fn write_plot(path: &Path, plot: &Image) -> Result<()> {
 }
 
 /// Writes the precision-recall curve, the F1 curve and both confusion matrices of an evaluation into `dir`, which is
-/// created if missing. Returns the files. Classes without a name are shown by index.
+/// created if missing. Returns the files. Classes without a name, or with one the fonts cannot show, are
+/// shown by index.
 pub fn write_eval_plots<S: AsRef<str> + Sync>(
     dir: &Path,
     report: &EvalReport,
@@ -164,10 +165,11 @@ fn write_all(dir: &Path, plots: &[Named]) -> Result<Vec<PathBuf>> {
     plots.par_iter().map(write).collect()
 }
 
-/// The name of a class, or `class N` when it has none.
+/// The name of a class, or `class N` when it has none or one the fonts cannot show: two names in another script would
+/// look the same.
 fn class_name<S: AsRef<str>>(names: &[S], class: u32) -> Cow<'_, str> {
     match names.get(class as usize).map(AsRef::as_ref) {
-        Some(name) if !name.trim().is_empty() => Cow::Borrowed(name),
+        Some(name) if !name.trim().is_empty() && font::has_glyphs(name) => Cow::Borrowed(name),
         _ => Cow::Owned(format!("class {class}")),
     }
 }

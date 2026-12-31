@@ -23,12 +23,21 @@ const MAX_LABEL: i32 = 170;
 ///
 /// With more than 40 classes, the 39 with the most true boxes are shown and the others are summed as `other`. A note
 /// then says how much of the diagonal cell of `other` is correct, since it also holds mix-ups between those classes.
+///
+/// A matrix without a cell for every pair of classes, as in a damaged file, is not drawn: the image says so.
 pub fn plot_confusion_matrix<S: AsRef<str>>(
     report: &EvalReport,
     class_names: &[S],
     normalized: bool,
 ) -> Image {
-    let m = Grid::new(&report.confusion, class_names);
+    let title = if normalized { "Confusion matrix, share of true class" } else { "Confusion matrix, counts" };
+    let Some(m) = Grid::new(&report.confusion, class_names) else {
+        let mut c = Canvas::new(640, 120, SURFACE);
+        heading(&mut c, 24, 18, title, "", None);
+        let text = format!("The matrix of {} classes is incomplete.", report.confusion.num_classes);
+        c.text(24, 60, &text, TextStyle::new(Font::Regular, INK_SOFT));
+        return c.into_image();
+    };
     let n = m.labels.len() as i32;
     let cell = (GRID_SIDE / n).clamp(CELL.0, CELL.1);
     let font = Font::Regular;
@@ -42,7 +51,6 @@ pub fn plot_confusion_matrix<S: AsRef<str>>(
     let foot = grid.y1 + below + 32;
     let width = (grid.x1 + 96).max(640);
     let mut c = Canvas::new(width as u32, (foot + if m.other.is_some() { 24 } else { 0 }) as u32, SURFACE);
-    let title = if normalized { "Confusion matrix, share of true class" } else { "Confusion matrix, counts" };
     let scale = if normalized { "" } else { ", square-root color scale" };
     let note = format!("confidence > {:.2}, IoU > {:.2}{scale}", report.confusion.conf, report.confusion.iou);
     heading(&mut c, 24, 18, title, "", None);
@@ -50,11 +58,11 @@ pub fn plot_confusion_matrix<S: AsRef<str>>(
     c.text(24, 38, &note, soft);
 
     let columns: Vec<u64> = (0..m.size()).map(|t| (0..m.size()).map(|p| m.at(p, t)).sum()).collect();
-    let highest = m.cells.iter().copied().max().unwrap_or(0);
+    let highest = m.highest();
     // Counts often span several orders of magnitude. A square root keeps the small ones visible.
     let shade = |v: u64, total: u64| -> f32 {
         let share = v as f64 / total.max(1) as f64;
-        (if normalized { share } else { (v as f64 / highest.max(1) as f64).sqrt() }) as f32
+        (if normalized { share } else { (v as f64 / highest.max(1) as f64).sqrt().min(1.0) }) as f32
     };
     for (p, y) in (0..m.size()).zip((grid.y0..).step_by(cell as usize)) {
         for (t, x) in (0..m.size()).zip((grid.x0..).step_by(cell as usize)) {
@@ -87,6 +95,7 @@ pub fn plot_confusion_matrix<S: AsRef<str>>(
             grouped(other.correct + other.mixed_up),
             grouped(other.correct)
         );
+        let text = if normalized { text } else { text + " Its colors stop at the end of the scale." };
         c.text(24, foot, &font.fit(&text, false, width - 48), soft);
     }
     color_scale(&mut c, grid, normalized, highest);
@@ -154,16 +163,19 @@ struct Other {
 }
 
 impl Grid {
-    fn new<S: AsRef<str>>(m: &ConfusionMatrix, names: &[S]) -> Self {
-        // A report read from a file may hold fewer rows than it says.
-        let nc = m.num_classes.min(m.matrix.len().saturating_sub(1));
-        let at = |p: usize, t: usize| m.matrix.get(p).and_then(|r| r.get(t)).copied().unwrap_or(0);
+    /// `None` when the matrix does not have the size it says, as a report read from a file may.
+    fn new<S: AsRef<str>>(m: &ConfusionMatrix, names: &[S]) -> Option<Self> {
+        let nc = m.num_classes;
+        if m.matrix.len().checked_sub(1) != Some(nc) || m.matrix.iter().any(|row| row.len() != nc + 1) {
+            return None;
+        }
         let shown = if nc > MAX_CLASSES { MAX_CLASSES - 1 } else { nc };
         let mut classes: Vec<usize> = (0..nc).collect();
         if shown < nc {
             let mut boxes = vec![0u64; nc];
-            for p in 0..=nc {
-                boxes.iter_mut().enumerate().for_each(|(t, b)| *b += at(p, t));
+            // The last column, background, has no entry in `boxes`.
+            for row in &m.matrix {
+                boxes.iter_mut().zip(row).for_each(|(b, v)| *b += v);
             }
             classes.sort_by_key(|&t| std::cmp::Reverse(boxes[t]));
             classes.truncate(shown);
@@ -183,14 +195,14 @@ impl Grid {
         let mut cells = vec![0u64; size * size];
         for (p, &row) in slot.iter().enumerate() {
             for (t, &column) in slot.iter().enumerate() {
-                let v = at(p, t);
+                let v = m.matrix[p][t];
                 cells[row * size + column] += v;
                 if let Some(o) = other.as_mut().filter(|_| row == shown && column == shown) {
                     *(if p == t { &mut o.correct } else { &mut o.mixed_up }) += v;
                 }
             }
         }
-        Grid { labels, cells, other }
+        Some(Grid { labels, cells, other })
     }
 
     fn size(&self) -> usize {
@@ -199,6 +211,20 @@ impl Grid {
 
     fn at(&self, predicted: usize, truth: usize) -> u64 {
         self.cells[predicted * self.size() + truth]
+    }
+
+    /// The largest count, which sets the colours. The sums in `other` would make every single class pale, so they
+    /// count only when nothing else does.
+    fn highest(&self) -> u64 {
+        let n = self.size();
+        // `other` is the row and column before the background.
+        let summed = |i: usize| self.other.is_some() && (i / n == n - 2 || i % n == n - 2);
+        let largest =
+            |sums: bool| (0..n * n).filter(|&i| sums || !summed(i)).map(|i| self.cells[i]).max().unwrap_or(0);
+        match largest(false) {
+            0 => largest(true),
+            v => v,
+        }
     }
 }
 
@@ -224,7 +250,7 @@ mod tests {
             _ if p == t + 1 => 3,
             _ => 0,
         });
-        let g = Grid::new(&m, &names);
+        let g = Grid::new(&m, &names).unwrap();
         assert_eq!(g.size(), MAX_CLASSES + 1);
         assert_eq!(&g.labels[..2], ["c1", "c3"]);
         assert_eq!(&g.labels[39..], ["other", "background"]);
@@ -236,21 +262,38 @@ mod tests {
         assert_eq!((other.classes, other.correct, other.mixed_up), (41, 40 * 10 + 110, 3));
         assert_eq!(g.at(39, 39), other.correct + other.mixed_up);
         assert_eq!((g.at(40, 39), g.at(39, 40)), (41, 82));
+        // The colours follow the largest single class, not the sum.
+        assert_eq!((g.highest(), g.at(39, 39) > 110), (110, true));
+        let rest = matrix(NC, |p, t| if (p, t) == (79, NC) { 7 } else { 0 });
+        assert_eq!(Grid::new(&rest, &names).unwrap().highest(), 7);
 
         let m = matrix(MAX_CLASSES, |_, _| 1);
-        assert!(Grid::new(&m, &names).other.is_none());
+        assert!(Grid::new(&m, &names).unwrap().other.is_none());
     }
 
     #[test]
-    fn short_matrices_read_as_zero() {
-        let mut m = matrix(4, |_, _| 5);
-        m.matrix.truncate(3);
-        m.matrix[1].clear();
-        let g = Grid::new(&m, &["a"]);
+    fn a_damaged_matrix_is_not_drawn() {
+        let good = matrix(2, |p, t| (10 * p + t) as u64);
+        let g = Grid::new(&good, &["a"]).unwrap();
         assert_eq!(g.labels, ["a", "class 1", "background"]);
-        assert_eq!(g.cells, [5, 5, 5, 0, 0, 0, 5, 5, 5]);
-        m.matrix.clear();
-        assert_eq!(Grid::new(&m, &["a"]).labels, ["background"]);
+        assert_eq!(g.cells, [0, 1, 2, 10, 11, 12, 20, 21, 22]);
+        // Fewer or more rows, a short row, no rows, and a class count that would not fit in memory.
+        let damage: [fn(&mut ConfusionMatrix); 6] = [
+            |m| m.matrix.truncate(2),
+            |m| m.matrix.push(vec![0; 3]),
+            |m| m.matrix[1].truncate(2),
+            |m| m.matrix.clear(),
+            |m| m.num_classes = 1,
+            |m| m.num_classes = usize::MAX,
+        ];
+        for (i, damage) in damage.iter().enumerate() {
+            let mut m = good.clone();
+            damage(&mut m);
+            assert!(Grid::new(&m, &["a"]).is_none(), "damage {i}");
+            let report = EvalReport { confusion: m, ..crate::metrics::Evaluator::new(2).compute() };
+            let img = plot_confusion_matrix(&report, &["a"], false);
+            assert_eq!((img.width, img.height), (640, 120), "damage {i}");
+        }
     }
 
     #[test]

@@ -27,14 +27,14 @@ impl Rect {
         Rect { x0, y0, x1, y1 }
     }
 
-    /// Width in pixels.
+    /// Width in pixels, at most `i32::MAX`.
     pub fn width(&self) -> i32 {
-        self.x1 - self.x0
+        self.x1.saturating_sub(self.x0)
     }
 
-    /// Height in pixels.
+    /// Height in pixels, at most `i32::MAX`.
     pub fn height(&self) -> i32 {
-        self.y1 - self.y0
+        self.y1.saturating_sub(self.y0)
     }
 
     /// The part inside both rectangles. Its width or height is not positive when there is none.
@@ -45,6 +45,19 @@ impl Rect {
 
 fn is_finite(p: &(f32, f32)) -> bool {
     p.0.is_finite() && p.1.is_finite()
+}
+
+/// Whether a line of this width or a circle of this radius shows anything.
+fn is_size(v: f32) -> bool {
+    v > 0.0 && v.is_finite()
+}
+
+fn wide(p: (f32, f32)) -> (f64, f64) {
+    (p.0.into(), p.1.into())
+}
+
+fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (b.0 - a.0).hypot(b.1 - a.1)
 }
 
 /// The pixels a line through `points` can touch, `half` wide to each side.
@@ -63,7 +76,7 @@ fn around<'a>(points: impl IntoIterator<Item = &'a (f32, f32)>, half: f32) -> Re
 pub struct Stroke {
     /// Line colour.
     pub color: Rgb,
-    /// Line width in pixels.
+    /// Line width in pixels. Without a positive, finite width nothing is drawn.
     pub width: f32,
     /// Lengths of a dash and of the gap after it, in pixels. `None` draws a solid line.
     pub dash: Option<(f32, f32)>,
@@ -172,10 +185,13 @@ impl Canvas {
         }
     }
 
-    /// Draws a border of `width` pixels inside a rectangle with `alpha` in `0..=1`.
+    /// Draws a border of `width` pixels inside a rectangle with `alpha` in `0..=1`. An empty rectangle has none.
     pub fn stroke_rect(&mut self, r: Rect, width: i32, color: Rgb, alpha: f32) {
-        // The sides leave out the corners, so no pixel is blended twice.
         let (w, h) = (width.min(r.width()), width.min(r.height()));
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        // The sides leave out the corners, so no pixel is blended twice.
         let bottom = (r.y1 - h).max(r.y0 + h);
         self.blend_rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + h), color, alpha);
         self.blend_rect(Rect::new(r.x0, bottom, r.x1, r.y1), color, alpha);
@@ -186,7 +202,11 @@ impl Canvas {
     /// Draws anti-aliased polylines inside `clip` as one shape: where they cross, the colour does not build up. A
     /// point that is not finite ends its line, and the next finite point starts another.
     pub fn polylines<L: AsRef<[(f32, f32)]>>(&mut self, clip: Rect, lines: &[L], stroke: Stroke) {
-        let half = stroke.width * 0.5;
+        if !is_size(stroke.width) {
+            return;
+        }
+        // A line thinner than a pixel is a fainter line of one pixel.
+        let half = stroke.width.max(1.0) * 0.5;
         let points = lines.iter().flat_map(|l| l.as_ref()).filter(|p| is_finite(p));
         let mut mask = Mask::new(clip.overlap(&around(points, half)), self.bounds());
         for line in lines {
@@ -199,7 +219,7 @@ impl Canvas {
                 }
             }
         }
-        self.composite(&mask, stroke.color);
+        self.composite(&mask, stroke.color, stroke.width.min(1.0));
     }
 
     /// Draws one anti-aliased line inside `clip`.
@@ -209,24 +229,26 @@ impl Canvas {
 
     /// Fills an anti-aliased circle.
     pub fn disc(&mut self, center: (f32, f32), radius: f32, color: Rgb) {
-        if !is_finite(&center) {
+        if !is_finite(&center) || !is_size(radius) {
             return;
         }
-        let mut mask = Mask::new(around([&center], radius), self.bounds());
-        mask.segment(center, center, radius);
-        self.composite(&mask, color);
+        // As for thin lines, by area.
+        let half = radius.max(0.5);
+        let mut mask = Mask::new(around([&center], half), self.bounds());
+        mask.segment(center, center, half);
+        self.composite(&mask, color, (radius / half).powi(2));
     }
 
     /// Draws `text` with the top of its capitals at `y`. Returns its width.
     pub fn text(&mut self, x: i32, y: i32, text: &str, style: TextStyle) -> i32 {
-        let x = x - style.offset(text);
-        self.glyphs(text, style, |along, down| (x + along, y + down))
+        let x = x.saturating_sub(style.offset(text));
+        self.glyphs(text, style, |along, down| (x.saturating_add(along), y.saturating_add(down)))
     }
 
     /// Draws `text` turned a quarter left, so it reads upwards, with the top of its capitals at `x`. Returns its length.
     pub fn text_up(&mut self, x: i32, y: i32, text: &str, style: TextStyle) -> i32 {
-        let y = y + style.offset(text) - 1;
-        self.glyphs(text, style, |along, down| (x + down, y - along))
+        let y = y.saturating_add(style.offset(text) - 1);
+        self.glyphs(text, style, |along, down| (x.saturating_add(down), y.saturating_sub(along)))
     }
 
     /// Copies `src` with its top left corner at `(x, y)`.
@@ -269,7 +291,8 @@ impl Canvas {
         (along - 1).max(0)
     }
 
-    fn composite(&mut self, mask: &Mask, color: Rgb) {
+    /// Lays `color` over the pixels of a mask, with `strength` in `0..=1`.
+    fn composite(&mut self, mask: &Mask, color: Rgb, strength: f32) {
         let r = mask.rect;
         if r.width() <= 0 {
             return;
@@ -277,7 +300,7 @@ impl Canvas {
         for (row, y) in mask.coverage.chunks_exact(r.width() as usize).zip(r.y0..) {
             for (&c, x) in row.iter().zip(r.x0..) {
                 if c != 0 {
-                    self.blend(x, y, color, c);
+                    self.blend(x, y, color, (f32::from(c) * strength + 0.5) as u8);
                 }
             }
         }
@@ -288,6 +311,14 @@ impl Canvas {
         let (x, y) = (x as u32, y as u32);
         self.img.set_pixel(x, y, over(self.img.pixel(x, y), color, alpha));
     }
+}
+
+/// The part of a line that can reach a [`Mask`].
+struct Visible {
+    from: (f64, f64),
+    to: (f64, f64),
+    /// Length of the line before `from`.
+    before: f64,
 }
 
 /// How much of each pixel a shape covers, 0 to 255. Overlapping parts keep the larger value.
@@ -305,6 +336,39 @@ impl Mask {
 
     /// Adds a line with round ends, `half` pixels to each side of `a..b`.
     fn segment(&mut self, a: (f32, f32), b: (f32, f32), half: f32) {
+        if let Some(v) = self.visible(a, b, half) {
+            self.stamp(v.from, v.to, half);
+        }
+    }
+
+    /// Cuts `a..b` to the part near the mask. A cut end is so far outside that its round end does not show.
+    fn visible(&self, a: (f32, f32), b: (f32, f32), half: f32) -> Option<Visible> {
+        let (a, b) = (wide(a), wide(b));
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let steep = dy.abs() > dx.abs();
+        let turn = |p: (f64, f64)| if steep { (p.1, p.0) } else { p };
+        let r = self.rect;
+        let (lo, hi) = if steep { (r.y0, r.y1) } else { (r.x0, r.x1) };
+        let margin = f64::from(half) + 2.0;
+        let (lo, hi) = (f64::from(lo) - margin, f64::from(hi) + margin);
+        let (p, q) = (turn(a), turn(b));
+        if p.0.max(q.0) < lo || p.0.min(q.0) > hi {
+            return None;
+        }
+        // The line is v = (c + u * dv) / du. `f64` holds the products of two `f32` exactly, so near the mask this is
+        // right to a small part of a pixel, however far away the ends are.
+        let ((du, dv), c) = (turn((dx, dy)), p.1 * q.0 - p.0 * q.1);
+        let cut = |end: (f64, f64)| {
+            let u = end.0.clamp(lo, hi);
+            turn(if u == end.0 { end } else { (u, (c + u * dv) / du) })
+        };
+        let from = cut(p);
+        Some(Visible { from, to: cut(q), before: distance(a, from) })
+    }
+
+    /// Adds a line whose ends are on the mask or near it.
+    fn stamp(&mut self, a: (f64, f64), b: (f64, f64), half: f32) {
+        let [a, b] = [a, b].map(|p| (p.0 as f32, p.1 as f32));
         // Walk along the longer direction and visit only the pixels near the line in the other one.
         let steep = (b.1 - a.1).abs() > (b.0 - a.0).abs();
         let turn = |p: (f32, f32)| if steep { (p.1, p.0) } else { p };
@@ -340,36 +404,32 @@ impl Mask {
         }
     }
 
-    /// Adds a polyline as dashes. The pattern runs on through its corners.
+    /// Adds a polyline as dashes. The pattern runs on through its corners and through the parts that are not visible.
     fn dashes(&mut self, line: &[(f32, f32)], half: f32, on: f32, off: f32) {
         // Round ends lengthen every dash by `half` on each side; take that from the dash and give it to the gap.
-        let on = (on - 2.0 * half).max(0.01);
-        let off = off + 2.0 * half;
-        let (mut drawing, mut left) = (true, on);
+        let ends = 2.0 * f64::from(half);
+        let on = (f64::from(on) - ends).max(0.01);
+        let period = on + f64::from(off) + ends;
+        // How far into the pattern the line is.
+        let mut phase = 0.0;
         for w in line.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let length = (b.0 - a.0).hypot(b.1 - a.1);
-            // A line this long is off every canvas; stepping through its dashes would not end.
-            if !length.is_finite() || length > 1e6 {
-                continue;
-            }
-            let at = |d: f32| {
-                let t = d / length;
-                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
-            };
-            let mut done = 0.0;
-            while length - done > left {
-                if drawing {
-                    self.segment(at(done), at(done + left), half);
+            if let Some(v) = self.visible(w[0], w[1], half) {
+                let (from, to, length) = (v.from, v.to, distance(v.from, v.to));
+                let at = |d: f64| {
+                    let t = d / length;
+                    (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
+                };
+                // Counted from the visible start, distances stay small enough for every step to change them.
+                let mut start = -((phase + v.before) % period);
+                while start < length {
+                    let end = (start + on).min(length);
+                    if end > 0.0 {
+                        self.stamp(at(start.max(0.0)), at(end), half);
+                    }
+                    start += period;
                 }
-                done += left;
-                drawing = !drawing;
-                left = if drawing { on } else { off };
             }
-            if drawing && length > 0.0 {
-                self.segment(at(done), b, half);
-            }
-            left -= length - done;
+            phase = (phase + distance(wide(w[0]), wide(w[1]))) % period;
         }
     }
 }

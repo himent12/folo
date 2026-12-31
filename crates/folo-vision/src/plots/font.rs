@@ -76,6 +76,11 @@ impl Font {
     }
 }
 
+/// Whether every character of `text` has a glyph of its own or folds to a letter. The others all look the same.
+pub(super) fn has_glyphs(text: &str) -> bool {
+    text.chars().all(|c| index(c) != MISSING)
+}
+
 fn index(c: char) -> usize {
     match c {
         ' '..='~' => c as usize - ' ' as usize,
