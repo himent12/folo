@@ -20,7 +20,7 @@ pub struct PoseSmoother {
 /// The averages of one frame. The buffers are kept from frame to frame.
 #[derive(Clone, Debug, Default)]
 struct Averages {
-    /// Track ID, first keypoint and number of keypoints, by ascending ID.
+    /// Track ID, first keypoint and number of keypoints. In `last`, by ascending ID.
     tracks: Vec<(u64, usize, usize)>,
     /// `x` and `y` in units of the box from its center, and the weight.
     points: Vec<[f32; 3]>,
@@ -51,8 +51,8 @@ impl PoseSmoother {
         (self.last, self.next) = Default::default();
     }
 
-    /// Replaces the positions of the keypoints in `poses`, one frame's tracks by ascending ID, with their averages.
-    /// Scores stay. A track that is not in `poses` is forgotten and starts afresh when it comes back.
+    /// Replaces the positions of the keypoints in `poses`, all tracks of one frame, with their averages. Scores stay. A
+    /// track that is not in `poses` is forgotten and starts afresh when it comes back.
     pub fn smooth(&mut self, poses: &mut [TrackedPose]) {
         if self.keep == 0.0 {
             return;
@@ -79,6 +79,8 @@ impl PoseSmoother {
                 }
             }
         }
+        // They are in this order already, unless the caller has sorted them otherwise.
+        self.next.tracks.sort_unstable_by_key(|t| t.0);
         std::mem::swap(&mut self.last, &mut self.next);
     }
 }

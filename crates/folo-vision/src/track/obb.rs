@@ -1,26 +1,30 @@
 //! Tracking of rotated boxes ([`ObbTracker`]).
 
 use crate::error::Result;
-use crate::obb::{Gaussian, ObbBox, ObbDetection};
+use crate::obb::{ObbBox, ObbDetection};
 
 use super::botsort::BotCore;
-use super::kalman::{KalmanBox, KalmanSort, KalmanXywh};
+use super::gaussian::Gaussian;
+use super::kalman::{KalmanLongBox, KalmanSort, KalmanTurnedXywh};
 use super::ocsort::OcCore;
 use super::shape::{Candidate, canonical};
 use super::store::TrackStore;
 use super::turned::Turning;
 use super::{CoastingTrack, FrameContext, TrackConfig, TrackedDetection, TrackerConfig, TrackerKind};
 
-/// An active track of an [`ObbTracker`]. The box is described the same way for the life of the track: `w` stays on
-/// the side it began on, the long one, and `angle` is in `[-π/2, π/2)`, since a box looks the same after half a turn.
+/// An active track of an [`ObbTracker`]. The box is described the same way from frame to frame: `w` stays on the side
+/// it began on, the long one, and `angle` is in `[-π/2, π/2)`, since a box looks the same after half a turn. The sides
+/// can only change places when a box turns by over 45° more in a frame than its track expects, or when its lengths
+/// change a lot. The longer the box, the more it takes.
 pub type TrackedObb = TrackedDetection<ObbBox>;
 
 /// Follows rotated boxes with any of the algorithms of [`super::MultiObjectTracker`] and the same settings.
 ///
-/// Boxes are matched by [`probiou`](crate::obb::probiou) in place of the IoU, so ships side by side stay apart although
-/// their upright boxes overlap, and all thresholds on the IoU apply to it. Each track's filter follows the angle too.
-/// It does not matter how the detector describes a box: turned by 180°, or by 90° with the sides swapped, it is the
-/// same box.
+/// Boxes are matched by ProbIoU in place of the IoU, so ships side by side stay apart although their upright boxes
+/// overlap, and all thresholds on the IoU apply to it. It is [`probiou`](crate::obb::probiou) without the constant for
+/// gradients, so equal boxes have exactly 1. Each track's filter follows the angle too. It does not matter how the
+/// detector describes a box: turned by 180°, or by 90° with the sides swapped, it is the same box. Boxes with a side
+/// below a thousandth of a pixel are ignored.
 ///
 /// ```
 /// use folo_vision::obb::{ObbBox, ObbDetection};
@@ -43,8 +47,8 @@ pub struct ObbTracker {
 
 #[derive(Clone, Debug)]
 enum Core {
-    Byte(TrackStore<Turning<KalmanBox>>),
-    Bot(Box<BotCore<Turning<KalmanXywh>>>),
+    Byte(TrackStore<Turning<KalmanLongBox>>),
+    Bot(Box<BotCore<Turning<KalmanTurnedXywh>>>),
     Oc(Box<OcCore<Turning<KalmanSort>>>),
 }
 

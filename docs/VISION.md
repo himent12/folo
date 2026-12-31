@@ -35,7 +35,7 @@ tta/pyramid.rs     Four-view groups, scale-dependent scores and repeated localiz
 tta/pyramid/readout/  Optional learned score and edge corrections, offline fit and tests
 edges/                Optional single-pass RGB box localization, runtime `LoadedEdgeTable` JSON loader (`table.rs`), training exporter and tests
 track/             Multi-object tracking: mod.rs (ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence), botsort.rs, ocsort.rs,
-                   multi.rs (MultiObjectTracker over all three), tasks.rs (masks and keypoints), smooth.rs (PoseSmoother), obb.rs (ObbTracker), turned.rs,
+                   multi.rs (MultiObjectTracker over all three), tasks.rs (masks and keypoints), smooth.rs (PoseSmoother), obb.rs (ObbTracker), turned.rs, gaussian.rs,
                    shape.rs, gmc.rs (camera motion), reid.rs (appearance), frame.rs, store.rs, kalman.rs, assign.rs
 classify/          image classification: model.rs (FoloClassifier), loss.rs, result.rs, eval.rs, train.rs
 obb/               oriented boxes: geometry.rs (exact rotated IoU), probiou.rs, nms.rs, head.rs, model.rs (FoloObbModel), assign.rs, loss.rs, eval.rs, train.rs
@@ -1031,11 +1031,14 @@ let ships = tracker.update(&detections); // `ObbDetection`s in, `TrackedObb`s ou
 ```
 
 - Boxes are matched by ProbIoU, and all thresholds on the IoU apply to it. The upright boxes of ships in neighboring
-  diagonal lanes overlap, and ProbIoU still tells the ships apart.
+  diagonal lanes overlap, and ProbIoU still tells the ships apart. The trackers leave out the constant that keeps the
+  gradient of the loss finite. So equal boxes have exactly 1, and boxes of any size are matched alike.
 - The filter of each algorithm follows the center and the sides, and one more filter follows the angle and its rate of
   turn. A rectangle has many descriptions: half a turn changes nothing, and a quarter turn swaps the sides. Each
   detection is first described as its track is, so it does not matter which one the detector chose. A track keeps `w`
-  on the side it began on, the long one, and reports its angle in `[-π/2, π/2)`.
+  on the side it began on, the long one, and reports its angle in `[-π/2, π/2)`. The sides can only change places when a
+  box turns by over 45° more in a frame than its track expects, or when its lengths change a lot. The longer the box,
+  the more it takes.
 - Camera motion turns the boxes too. The built-in appearance is a color histogram of four nested frames instead of four
   bands, because a rotated box has no top.
 - **Known limit.** ProbIoU falls off slowly along a long box and fast across it. When two boxes of the same direction
@@ -1118,7 +1121,7 @@ The same for 360 ships in diagonal lanes, 12 scenes of 160 frames. `ObbTracker` 
 |---|---|---:|---:|---:|
 | The ships of a lane speed up and slow down together | rotated | **0 / 360** | **0 / 360** | **0 / 360** |
 | | upright | 71 / 380 | 117 / 426 | 38 / 368 |
-| Each ship drives through slower ones ahead (the known limit) | rotated | 386 / 360 | 513 / 541 | 404 / 360 |
+| Each ship drives through slower ones ahead (the known limit) | rotated | 386 / 360 | 515 / 540 | 404 / 360 |
 | | upright | **116 / 360** | **227 / 442** | **129 / 360** |
 
 These are synthetic too. `ObbTracker` has not been measured on a dataset of real videos.

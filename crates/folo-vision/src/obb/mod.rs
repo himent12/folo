@@ -36,6 +36,5 @@ pub use head::{AngleBranch, AngleHead, ObbBranch, ObbOutput, angle_from_logit, d
 pub use loss::{ObbLossConfig, ObbLossItems, ObbLossOutput, obb_loss, obb_training_loss};
 pub use model::FoloObbModel;
 pub use nms::{ObbDetection, ObbNmsConfig, obb_nms};
-pub(crate) use probiou::Gaussian;
 pub use probiou::{probiou, probiou_loss};
 pub use train::{ObbEpochReport, ObbTrainConfig, ObbTrainer, evaluate_obb};

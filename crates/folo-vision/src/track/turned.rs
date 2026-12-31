@@ -9,9 +9,10 @@ use std::cmp::Ordering;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use crate::boxes::Xyxy;
-use crate::obb::{Gaussian, ObbBox, ObbDetection};
+use crate::obb::{ObbBox, ObbDetection};
 
 use super::frame::Pixels;
+use super::gaussian::Gaussian;
 use super::gmc::AffineWarp;
 use super::kalman::{
     BoxFilter, Kalman1D, STD_WEIGHT_POS, STD_WEIGHT_VEL, Warp, center_size, from_center_size,
@@ -38,12 +39,13 @@ impl Shape for Gaussian {
         self.probiou_within(other, reach).map(|v| v as f32)
     }
 
+    /// Finite, with sides that the filters can hold.
     fn is_usable(&self) -> bool {
-        self.at.iter().all(|v| v.is_finite()) && self.at[2] > 0.0 && self.at[3] > 0.0
+        self.at.iter().all(|v| v.is_finite()) && self.at[2] >= 1e-3 && self.at[3] >= 1e-3
     }
 
     fn is_in_range(&self) -> bool {
-        self.at[..4].iter().all(|v| v.abs() < 1e9)
+        self.at[..4].iter().all(|v| v.abs() < 1e9) && self.at[4].is_finite()
     }
 
     fn order(&self, other: &Self) -> Ordering {
@@ -73,7 +75,7 @@ impl Shape for Gaussian {
         let ([cx, cy, w, h, angle], [_, _, tw, th, ta]) = (self.at, track.at);
         let (kept, swapped) = (nearest(angle, ta), nearest(angle + FRAC_PI_2, ta));
         // A long box shows by its sides which description is right, however fast it turns. A square one does not, and
-        // there the angle decides.
+        // there the angle decides. A turn of less than 45° never swaps sides that have kept their lengths.
         let misfit = |w: f64, h: f64, angle: f64| ((w * th) / (h * tw)).ln().abs() + (angle - ta).abs();
         Gaussian::new(if misfit(w, h, kept) <= misfit(h, w, swapped) {
             [cx, cy, w, h, kept]
@@ -163,44 +165,9 @@ impl<F: Warp> Warp for Turning<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obb::{probiou, rotated_iou};
+    use crate::obb::rotated_iou;
+    use crate::track::gaussian::tests::random;
     use crate::track::kalman::{KalmanBox, KalmanSort, KalmanXywh};
-
-    /// Seeded values from 0 to 1.
-    fn random() -> impl FnMut() -> f64 {
-        let mut seed = 0x517c_c1b7_2722_0a95u64;
-        move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 33) as f64 / (1u64 << 31) as f64
-        }
-    }
-
-    #[test]
-    fn the_distance_limit_only_drops_pairs_below_the_threshold() {
-        let mut next = random();
-        let mut dropped = [0; 5];
-        for _ in 0..20_000 {
-            let mut one = || {
-                let long = 1.0 + 90.0 * next();
-                [60.0 * next(), 60.0 * next(), long, 1.0 + 30.0 * next(), 7.0 * next() - 3.5]
-            };
-            let (a, b) = (Gaussian::new(one()), Gaussian::new(one()));
-            let exact = probiou(&a.public(), &b.public());
-            for (i, least) in [0.0, 0.1, 0.2, 0.5, 1.0].into_iter().enumerate() {
-                match a.overlap(&b, Gaussian::gate(least)) {
-                    Some(got) => assert!((got - exact).abs() < 1e-4, "{got} {exact}"),
-                    None => {
-                        assert!(exact < least, "{exact} dropped at {least}: {a:?} {b:?}");
-                        dropped[i] += 1;
-                    }
-                }
-            }
-        }
-        // Zero keeps every pair, and higher thresholds save more work.
-        assert!(dropped[0] == 0 && dropped.is_sorted() && dropped[2] > 5_000, "{dropped:?}");
-        let same = Gaussian::new([5.0, 5.0, 40.0, 10.0, 1.0]);
-        assert!(same.overlap(&same, Gaussian::gate(1.0)).unwrap() > 0.999);
-    }
 
     #[test]
     fn any_description_of_a_box_becomes_the_one_of_its_track() {

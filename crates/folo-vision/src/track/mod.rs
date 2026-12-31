@@ -7,6 +7,7 @@
 mod assign;
 mod botsort;
 mod frame;
+mod gaussian;
 mod gmc;
 mod kalman;
 mod multi;

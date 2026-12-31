@@ -8,7 +8,7 @@ use folo_vision::pose::{Keypoint, PoseDetection};
 use folo_vision::segment::SegDetection;
 use folo_vision::track::{
     AffineWarp, BotSortConfig, FrameContext, MultiObjectTracker, ObbTracker, OcSortConfig, PoseSmoother,
-    TrackConfig, Trackable, TrackedPose, TrackerConfig, TrackerKind,
+    TrackConfig, Trackable, TrackedDetection, TrackedObb, TrackedPose, TrackerConfig, TrackerKind,
 };
 use folo_vision::{Detection, Xyxy};
 
@@ -194,6 +194,31 @@ fn keypoints_stay_with_their_tracks_and_can_be_steadied() {
     }
 }
 
+#[test]
+fn keypoints_are_steadied_in_any_order_of_the_tracks() {
+    let pose = |track_id: u64, x: f32| {
+        let (bbox, class) = (Xyxy::new(80.0, 40.0, 160.0, 200.0), 0);
+        TrackedPose {
+            track: TrackedDetection { track_id, age: 9, hits: 9, class_id: class, score: 0.9, bbox },
+            velocity: (0.0, 0.0),
+            object: PoseDetection {
+                detection: Detection { bbox, score: 0.9, class },
+                keypoints: vec![Keypoint { x, y: 60.0, score: 0.5 }],
+            },
+        }
+    };
+    let (mut one, mut other) = (PoseSmoother::new(0.5).unwrap(), PoseSmoother::new(0.5).unwrap());
+    for step in 0..4 {
+        let mut poses: Vec<_> = (1..=7).map(|id| pose(id, 90.0 + (id * step % 5) as f32)).collect();
+        let (seen, mut reversed) = (poses.clone(), poses.iter().rev().cloned().collect::<Vec<_>>());
+        one.smooth(&mut poses);
+        other.smooth(&mut reversed);
+        reversed.reverse();
+        assert_eq!(poses, reversed);
+        assert_eq!(poses == seen, step == 0);
+    }
+}
+
 fn turned(b: ObbBox, score: f32, class: u32) -> ObbDetection {
     ObbDetection { bbox: b, score, class }
 }
@@ -276,6 +301,73 @@ fn a_box_that_keeps_turning_keeps_its_track() {
                     let iou = rotated_iou(&ahead[0].bbox, &truth(42));
                     assert!(iou > 0.8, "{kind}: {iou} {:?} instead of {:?}", ahead[0].bbox, truth(42));
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_boxes_of_any_size_keep_their_tracks() {
+    let ids = |tracks: &[TrackedObb]| tracks.iter().map(|t| t.track_id).collect::<Vec<_>>();
+    for cfg in all() {
+        let kind = cfg.kind();
+        let sizes = [(4096.0, 1.0), (16384.0, 0.5), (3.0, 1000.0), (50.0, 0.05), (0.2, 0.2), (0.05, 0.05)];
+        for ((w, h), (cx, cy, angle)) in
+            sizes.into_iter().flat_map(|s| [(1.0, 1.0, 0.0), (700.0, 300.0, 0.7)].map(|p| (s, p)))
+        {
+            let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
+            for _ in 0..6 {
+                let tracks = tracker.update(&[turned(ObbBox::new(cx, cy, w, h, angle), 1.0, 0)]);
+                assert_eq!(ids(&tracks), [1], "{kind} {w} {h}");
+                let (b, long, short) = (tracks[0].bbox, w.max(h), w.min(h));
+                assert!((b.w / long - 1.0).abs() < 0.01 && (b.h / short - 1.0).abs() < 0.01, "{kind} {b:?}");
+            }
+        }
+        // A step of less than half a side is the same object, and one of more than a side is not, at any size.
+        for (side, (step, want)) in
+            [0.05, 50.0].into_iter().flat_map(|s| [(0.4, 1), (1.06, 2)].map(|step| (s, step)))
+        {
+            let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
+            let mut at =
+                |cx: f32| ids(&tracker.update(&[turned(ObbBox::new(cx, 1.0, side, side, 0.0), 1.0, 0)]));
+            assert_eq!((at(1.0), at(1.0 + step * side)), (vec![1], vec![want]), "{kind} {side} {step}");
+        }
+        // A threshold of 0 matches boxes that are far apart, as for upright boxes, if the class is the same.
+        let mut loose = cfg.clone();
+        let shared = loose.shared_mut();
+        (shared.match_iou, shared.second_match_iou, shared.tentative_match_iou) = (0.0, 0.0, 0.0);
+        let mut tracker = ObbTracker::new(loose).unwrap();
+        for cx in [60.0, 160.0] {
+            let tracks = tracker.update(&[turned(ObbBox::new(cx, 60.0, 30.0, 10.0, 0.0), 1.0, 0)]);
+            assert_eq!(ids(&tracks), [1], "{kind}");
+        }
+        // Equal boxes reach the highest threshold.
+        let mut strict = cfg.clone();
+        strict.shared_mut().match_iou = 1.0;
+        let mut tracker = ObbTracker::new(strict).unwrap();
+        for _ in 0..3 {
+            let tracks = tracker.update(&[turned(ObbBox::new(60.0, 60.0, 50.0, 16.0, 0.0), 1.0, 0)]);
+            assert_eq!(ids(&tracks), [1], "{kind}");
+        }
+    }
+}
+
+#[test]
+fn rotated_tracks_do_not_depend_on_where_the_scene_points() {
+    for seed in 1..=4 {
+        let scene = diagonal_lanes(seed, 90, true);
+        let turn = 0.7 * seed as f32;
+        let (s, c) = turn.sin_cos();
+        for cfg in all() {
+            let (mut a, mut b) = (ObbTracker::new(cfg.clone()).unwrap(), ObbTracker::new(cfg).unwrap());
+            for (t, frame) in scene.iter().enumerate() {
+                let mut other = frame.detections.clone();
+                for ObbDetection { bbox: b, .. } in &mut other {
+                    (b.cx, b.cy, b.angle) = (b.cx * c - b.cy * s, b.cx * s + b.cy * c, b.angle + turn);
+                }
+                let ids = |tracks: Vec<TrackedObb>| tracks.iter().map(|t| t.track_id).collect::<Vec<_>>();
+                assert_eq!(ids(a.update(&frame.detections)), ids(b.update(&other)), "{} {t}", a.kind());
+                assert_eq!(a.active_sources(), b.active_sources(), "{} {t}", a.kind());
             }
         }
     }
