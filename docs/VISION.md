@@ -1149,12 +1149,20 @@ so a trained detector can be the start: `from_detector(detector, ..)` adds fresh
 | metric | `SegEvaluator`: box and mask mAP | `PoseEvaluator`: box and OKS mAP |
 
 - **Training.** `TaskTrainer` runs the same recipe for both: SGD or AdamW with warmup and linear decay, gradient
-  accumulation to `nbs` images, clipping, mirroring and an average of the weights. It trains in `f32` on one device, and
-  stops with an error when the loss or a gradient is not finite. The model takes over the class names of the dataset and
-  the image size of the training. An image that cannot be read is replaced by the next one and listed in
-  `TaskTrainer::unreadable`; validation leaves it out and lists it in its report. The detection trainer's mosaic, mixed
-  precision, distillation, WIoU loss, auxiliary losses of the sparse refiner and resumable checkpoints are not part of
-  it. `folo train --task` runs it ([CLI.md](CLI.md#segmentation-and-pose)); Studio does not offer these tasks yet.
+  accumulation to `nbs` images, clipping, mirroring and an average of the weights. It trains in `f32` on one device. The
+  model takes over the class names of the dataset and the image size of the training. An image that cannot be read is
+  replaced by the next one and listed in `TaskTrainer::unreadable`; validation leaves it out and lists it in its report.
+  The detection trainer's mosaic, mixed precision, distillation, WIoU loss, auxiliary losses of the sparse refiner and
+  resumable checkpoints are not part of it. `folo train --task` runs it ([CLI.md](CLI.md#segmentation-and-pose)); Studio
+  does not offer these tasks yet.
+- **Bad batches.** A step fails when the loss, a gradient or a running statistic of a norm is not finite. The model is then
+  what it was before that batch, and the gradients summed so far are dropped. `fit` stops with the error. So do the
+  trainers of the other tasks below, except that `DepthTrainer` goes back to its last update.
+- **Averaged weights.** Validation, the callback and the result use an average of the weights (`ema`, on by default). Its
+  length follows the detection trainer's rule ([MODEL.md](MODEL.md) §8.5) in all these trainers. For a model with trained
+  weights, it is about a quarter of the run. For a fresh model it follows the current weights closely at first, because
+  the early weights of a short run would spoil it. A model counts as trained when the running mean of any of its norms is
+  not zero.
 - **Detection terms.** Boxes and classes learn as in the detection trainer, with its default gains. That includes the IoU
   head of v2 detectors (`iou_loss_gain`, 1 by default) and GO-LSD (`LossConfig::golsd_weight`), reported together as
   `TaskLossItems::aux`.
@@ -1334,9 +1342,9 @@ model. It does not run, does not learn and is not saved.
   statistic of BatchNorm is not finite, it stops with an error and leaves the model as it was after the last update. An
   image that cannot be read is replaced by the next one. Mixed precision, colour augmentation and resumable checkpoints
   are not part of it, and neither `folo train` nor Studio offers this task yet.
-- **Short runs.** The running statistics of BatchNorm follow the weights slowly (`bn_momentum` 0.03), and the average of
-  the weights adds to the delay. After a few hundred steps or less, validation is therefore much worse than the training
-  loss suggests. Raise `bn_momentum` in the `ModelConfig`, for example to 0.3, for such a run.
+- **Short runs.** The running statistics of BatchNorm follow the weights slowly (`bn_momentum` 0.03). After a few hundred
+  steps or less, validation is therefore much worse than the training loss suggests. Raise `bn_momentum` in the
+  `ModelConfig`, for example to 0.3, for such a run.
 - **Prediction.** `predict` letterboxes each image and returns a `DepthMap` at its original size, interpolated between
   the predicted cells. Padding never leaks into it. `colorize` paints a map with `Colormap::Turbo` or `Inferno`, near
   pixels in the last colour.

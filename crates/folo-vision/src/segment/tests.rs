@@ -14,7 +14,8 @@ use super::*;
 use crate::model::HeadMode;
 use crate::nms::Detection;
 use crate::task_head::tests::{
-    Damaged, assert_same, check_loss_and_gradients, configs, random_images, randomize,
+    Damaged, assert_same, check_average, check_loss_and_gradients, check_refused_batches, configs,
+    random_images, randomize,
 };
 use crate::test_util::{f32v, test_gpu_context};
 
@@ -373,6 +374,18 @@ fn a_gpu_predicts_what_the_cpu_does() {
     }
 }
 
+#[test]
+fn a_refused_batch_leaves_the_norms_as_they_were() {
+    let new = || FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(5)).unwrap();
+    check_refused_batches(new, &data(1, 64), SegLossConfig::default());
+}
+
+#[test]
+fn the_average_keeps_up_with_a_run_from_scratch() {
+    let new = || FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(5)).unwrap();
+    check_average(new, &data(1, 64), SegLossConfig::default());
+}
+
 /// Trains on `data` and returns the mean loss of each epoch and the trained model.
 fn train(
     data: &SyntheticSegDataset,
@@ -404,7 +417,6 @@ fn overfit_config(epochs: usize, imgsz: u32) -> TaskTrainConfig {
         warmup_epochs: 2.0,
         warmup_bias_lr: 2e-3,
         flip_lr: 0.0,
-        ema: false,
         ..Default::default()
     }
 }

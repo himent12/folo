@@ -5,16 +5,14 @@ use std::collections::BTreeMap;
 use folo_core::{DType, Tensor, no_grad};
 use folo_data::dataset::depth::{DepthBatch, DepthDataset, DepthLoaderConfig, epoch_batches};
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, Sgd, StandardGroups, accumulate_steps};
-use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, RunningStats, ema_for_run};
+use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, RunningStats};
 use serde::{Deserialize, Serialize};
 
 use super::eval::{DepthEvalConfig, DepthReport};
 use super::loss::{DepthLoss, DepthLossConfig, DepthLossItems, depth_loss};
 use super::model::{DEPTH_STRIDE, FoloDepthModel};
 use crate::error::{Error, Result};
-
-/// Part of the run that the weight average spans, as in the detection trainer.
-const EMA_FRACTION: f64 = 0.25;
+use crate::task_head::weight_average;
 
 /// Training settings. The defaults are for AdamW, as usual for dense prediction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,7 +47,9 @@ pub struct DepthTrainConfig {
     pub clip_grad_norm: f64,
     /// Probability of mirroring an image.
     pub flip_lr: f32,
-    /// Averages the weights over the run and uses the average for validation and for the result.
+    /// Averages the weights and uses the average for validation and for the result. It spans about a quarter of the run
+    /// for a model with trained weights, and stays closer to the current weights for a fresh one, as in the detection
+    /// trainer.
     pub ema: bool,
     /// Seed of the shuffle and the mirroring.
     pub seed: u64,
@@ -171,8 +171,7 @@ impl DepthTrainer {
             cfg.warmup_momentum,
         )?;
         let ema = if cfg.ema {
-            let (decay, tau) = ema_for_run(cfg.epochs as u64 * steps, EMA_FRACTION);
-            Some(ModelEma::with_params(model.same_shape()?, &model, decay, tau)?)
+            Some(weight_average(&model, model.same_shape()?, cfg.epochs as u64 * steps)?)
         } else {
             None
         };

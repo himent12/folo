@@ -554,10 +554,10 @@ folo train --task pose --data my-people --weights folo-n
 `folo2-x`). `--weights`, or a `.folo` file as `--model`, starts from a detector or from a model of the same task: every
 tensor that fits is taken. The class outputs stay fresh when the class names differ, and the keypoint outputs when
 `kpt_shape` does, or `flip_idx` where both have one. The run writes `weights/last.folo` after each epoch and
-`weights/best.folo` when the mask or keypoint mAP50-95 improves, both with the averaged weights and their metrics. The
-average spans about a quarter of the run, so a run from scratch of a few hundred optimizer steps can report an mAP near
-0 until its last epochs: train longer, start from `--weights`, or use `--set ema=false`. Without validation images it
-measures the training split, with a warning.
+`weights/best.folo` when the mask or keypoint mAP50-95 improves, both with the averaged weights and their metrics. As
+for a detector, the average spans about a quarter of a run that starts from `--weights`, and stays close to the current
+weights in a short run from scratch. `--set ema=false` turns it off. Without validation images it measures the training
+split, with a warning.
 
 - Flags: `--data`, `--format auto|yolo`, `--model`, `--weights`, `--name`, `--project`, `--epochs`, `--batch N`,
   `--imgsz`, `--device` (one device), `--optimizer auto|sgd|adamw` (`auto` is SGD), `--lr0`, `--lrf`,

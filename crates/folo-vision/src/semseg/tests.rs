@@ -337,7 +337,6 @@ fn overfit(data: &SyntheticSemSeg, epochs: usize) -> (FoloSemSegModel, [f32; 2])
         warmup_epochs: 2.0,
         warmup_bias_lr: 0.01,
         flip_lr: 0.0,
-        ema: false,
         ..Default::default()
     };
     let model = FoloSemSegModel::new(&config, &mut Rng::seed(1)).unwrap();
