@@ -14,6 +14,7 @@ pub(super) fn build_optimizer(
     model: &Detector,
     adapters: Option<&crate::loss::distill::DistillAdapters>,
     aux_head: Option<&super::AuxBackboneHead>,
+    lora: Option<&super::lora::LoraRun>,
 ) -> Result<Box<dyn Optimizer>> {
     let (decoupled, cautious, wd) = cfg.resolved_wd_mode(resolved.kind, accumulate);
     config_error_if!(
@@ -25,6 +26,9 @@ pub(super) fn build_optimizer(
         "cls_lr_close_scale applies only to MuSGD (which has a separate .cls parameter group)"
     );
     let mut sg = StandardGroups::from_module(model);
+    if let Some(lora) = lora {
+        lora.restrict(&mut sg);
+    }
     for extra in
         [adapters.map(|a| a as &dyn Module), aux_head.map(|a| a as &dyn Module)].into_iter().flatten()
     {

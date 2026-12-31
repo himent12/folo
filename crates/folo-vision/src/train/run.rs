@@ -68,6 +68,7 @@ impl Trainer {
                 self.0.prefetched = None;
             }
         }
+        self.describe_run_to_trackers();
         self.emitter.status(RunStatus::Running, None);
         let run = EndPrefetch(self);
         let r = run.0.run_inner();
@@ -134,6 +135,9 @@ impl Trainer {
         }
         if self.model.has_o2o() {
             self.log_info("head o2o: dual assignment (one-to-many + one-to-one losses, weights 0.8 / 0.2 → 0.1 / 0.9 over the run); validation uses the one-to-one head without NMS");
+        }
+        if let Some(lora) = &self.lora {
+            self.log_info(lora.summary(&self.model));
         }
         if let Some(aux) = &self.aux_head {
             self.log_info(format!(
@@ -213,6 +217,11 @@ impl Trainer {
                             e + 1
                         ));
                     }
+                } else if self.lora.as_ref().is_some_and(|l| !l.trains_bn()) {
+                    self.log_info(format!(
+                        "epoch {}: skipped EMA BatchNorm recalibration because LoRA keeps the pretrained running statistics (lora_train_bn trains them)",
+                        e + 1
+                    ));
                 } else if !follower || e + 1 < epochs {
                     self.recalibrate_ema_bn(e)?;
                 }
@@ -261,6 +270,7 @@ impl Trainer {
             );
             let ep = folo_api::Epoch { epoch: e + 1, train_loss, val: metrics, duration_s };
             epoch_logs.push(ep.clone());
+            self.stage_epoch_for_trackers();
             self.write_epoch_files(files, RunEvent::Epoch(ep))?;
             if self.swarm.is_some() {
                 self.finish_swarm_epoch(stop)?;

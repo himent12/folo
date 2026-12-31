@@ -1,6 +1,7 @@
 //! The training configuration: docs/API.md's `TrainConfig` plus docs/MODEL.md §8.1's recipe keys.
 
 use folo_data::AugmentConfig;
+use folo_nn::lora::LoraTarget;
 use folo_nn::optim::{
     AUTO_RULE, AUTO_V2_SCRATCH_LR0, AUTO_VIT_BACKBONE_LAYER_DECAY, AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_LR0,
     AUTO_VIT_MOMENTUM, AUTO_VIT_WARMUP_BIAS_LR, AUTO_VIT_WEIGHT_DECAY, MuonGeoMode, OptimContract, OptimKind,
@@ -8,6 +9,7 @@ use folo_nn::optim::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::TrackerConfig;
 use crate::error::{Error, Result};
 use crate::loss::{BoxLossKind, LossConfig};
 use crate::model::HeadMode;
@@ -352,6 +354,31 @@ pub struct TrainConfig {
     /// omitted from serialized JSON when `false`, no-op on CNN / v1 models, never saved in inference config).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grad_checkpoint: bool,
+    /// Rank of a low-rank (LoRA) fine-tuning run on pretrained weights. `0` trains the whole model. Above 0, only the
+    /// adapters of the layers in [`lora_target`](Self::lora_target) and the detection head train.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lora_rank: usize,
+    /// Strength of the adapters: their update is scaled by `lora_alpha / lora_rank`.
+    #[serde(skip_serializing_if = "is_default_lora_alpha")]
+    pub lora_alpha: f32,
+    /// The backbone and neck layers that get adapters.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lora_target: LoraTarget,
+    /// Also train the BatchNorm layers of the backbone and neck, weights and running statistics. By default they stay
+    /// frozen like the other base weights.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lora_train_bn: bool,
+    /// Write `weights/best.lora.folo` beside `best.folo`: the adapters and the head without the base weights.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub lora_save_adapter: bool,
+    /// Extra records of the run for other tools (`results.csv`, TensorBoard, JSON lines, a webhook), all off.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub trackers: TrackerConfig,
+}
+
+const DEFAULT_LORA_ALPHA: f32 = 16.0;
+fn is_default_lora_alpha(v: &f32) -> bool {
+    *v == DEFAULT_LORA_ALPHA
 }
 
 /// `musgd.*` (docs/MODEL.md §8.2): Muon/SGD step weights, class-branch LR factor, orthogonalisation schedule,
@@ -486,6 +513,12 @@ impl Default for TrainConfig {
             keep_last_epochs: 0,
             repeat_factor_t: 0.0,
             grad_checkpoint: false,
+            lora_rank: 0,
+            lora_alpha: DEFAULT_LORA_ALPHA,
+            lora_target: LoraTarget::default(),
+            lora_train_bn: false,
+            lora_save_adapter: true,
+            trackers: TrackerConfig::default(),
         }
     }
 }

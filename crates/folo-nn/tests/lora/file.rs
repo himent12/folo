@@ -1,0 +1,219 @@
+//! Adapter files.
+
+use std::collections::BTreeMap;
+
+use folo_nn::io::{FoloFile, safetensors};
+use folo_nn::lora::{
+    LoraAdapters, LoraBaseCheck, LoraConv2d, LoraFile, base_fingerprint, freeze_base, load_lora_adapters,
+    save_lora_adapters,
+};
+use folo_test_support::TestDir;
+
+use super::*;
+
+fn cfg() -> LoraConfig {
+    LoraConfig::new(2).alpha(5.0)
+}
+
+fn conv() -> Conv2d {
+    Conv2d::new(Conv2dConfig::new(3, 5, 3), &mut Rng::seed(1))
+}
+
+fn plain() -> Sequential {
+    Sequential::new().push_named("body.conv", conv()).push_named("bn", BatchNorm2d::new(5))
+}
+
+fn layered(seed: u64) -> Sequential {
+    let lora = LoraConv2d::new(conv(), &cfg(), &mut Rng::seed(seed)).unwrap();
+    Sequential::new().push_named("body.conv", lora).push_named("bn", BatchNorm2d::new(5))
+}
+
+fn tuned() -> Sequential {
+    let net = layered(2);
+    freeze_base(&net);
+    randomize(&net.named_parameters(), &mut Rng::seed(3));
+    net
+}
+
+fn snap(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
+    m.named_tensors().into_iter().map(|t| (t.name, bits(&t.tensor))).collect()
+}
+
+#[test]
+fn a_saved_adapter_fits_the_plain_base_and_the_lora_model() {
+    let dir = TestDir::new("lora-file");
+    let (path, net) = (dir.join("a.folo"), tuned());
+    save_lora_adapters(&path, &net, &cfg()).unwrap();
+    let names: Vec<String> =
+        FoloFile::open(&path).unwrap().tensor_infos().iter().map(|t| t.name.clone()).collect();
+    assert_eq!(names, ["body.conv.lora_a", "body.conv.lora_b"], "the file holds the adapter alone");
+
+    let x = randn(&[2, 3, 6, 6], &mut Rng::seed(4));
+    net.eval();
+    let want = net.forward(&x).unwrap();
+
+    let base = plain();
+    let report = load_lora_adapters(&path, &base).unwrap();
+    assert_eq!((report.merged, report.loaded.len(), report.replaced.len()), (vec!["body.conv".into()], 0, 0));
+    base.eval();
+    close_tol(&base.forward(&x).unwrap(), &want, 2e-6, 2e-5, "merged into the base");
+
+    let other = layered(9);
+    let report = load_lora_adapters(&path, &other).unwrap();
+    assert_eq!((report.merged.len(), report.loaded), (0, vec!["body.conv".into()]));
+    other.eval();
+    assert_bits_eq(&other.forward(&x).unwrap(), &want, "loaded into LoRA layers");
+}
+
+#[test]
+fn trained_tensors_travel_with_the_factors() {
+    let net = layered(2);
+    randomize(&net.named_parameters()[..2], &mut Rng::seed(3));
+    for (_, t) in
+        net.named_tensors().iter().filter(|t| t.name.starts_with("bn.")).map(|t| (&t.name, &t.tensor))
+    {
+        init::constant_(t, 1.5).unwrap();
+    }
+    let file = LoraFile::from_model(&net, &cfg()).unwrap();
+    let names: Vec<&str> = file.trained.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["bn.weight", "bn.bias", "bn.running_mean", "bn.running_var"]);
+    let base = plain();
+    let report = file.apply(&base, LoraBaseCheck::Require).unwrap();
+    assert_eq!(report.replaced, names);
+    let bn = &snap(&base)[2..];
+    assert!(bn.iter().all(|(_, v)| v.iter().all(|v| *v == 1.5f32.to_bits())));
+}
+
+#[test]
+fn metadata_round_trips() {
+    let dir = TestDir::new("lora-meta");
+    let mut file = LoraFile::from_model(&tuned(), &cfg()).unwrap();
+    file.config.target = patterns(&["body"]);
+    file.model =
+        BTreeMap::from([("folo.arch".into(), "tiny".into()), ("folo.classes".into(), "[\"é\"]".into())]);
+    file.save(dir.join("a.folo")).unwrap();
+    let back = LoraFile::open(dir.join("a.folo")).unwrap();
+    assert_eq!((&back.config, &back.base, &back.model), (&file.config, &file.base, &file.model));
+    assert!(back.base.as_ref().unwrap().starts_with("fnv1a64:"));
+    assert_eq!(FoloFile::open(dir.join("a.folo")).unwrap().task().as_str(), "lora");
+}
+
+#[test]
+fn a_different_base_is_refused_unless_asked_for() {
+    let file = LoraFile::from_model(&tuned(), &cfg()).unwrap();
+    let other = plain();
+    let w = &other.named_parameters()[0].1;
+    let mut v = f32s(w);
+    v[7] += 1e-6;
+    init::copy_(w, &Tensor::from_vec(v, w.shape().clone()).unwrap()).unwrap();
+    let before = snap(&other);
+    let e = file.apply(&other, LoraBaseCheck::Require).unwrap_err().to_string();
+    assert!(e.contains("not the one"), "{e}");
+    assert_eq!(snap(&other), before, "a refused adapter changes nothing");
+    file.apply(&other, LoraBaseCheck::Ignore).unwrap();
+
+    // Applying it twice would add the update twice.
+    let base = plain();
+    file.apply(&base, LoraBaseCheck::Require).unwrap();
+    assert!(file.apply(&base, LoraBaseCheck::Require).is_err());
+}
+
+#[test]
+fn an_adapter_that_does_not_fit_changes_nothing() {
+    let file = LoraFile::from_model(&tuned(), &cfg()).unwrap();
+    let r = &mut Rng::seed(1);
+    let wide = Sequential::new()
+        .push_named("body.conv", Conv2d::new(Conv2dConfig::new(4, 5, 3), r))
+        .push_named("bn", BatchNorm2d::new(5));
+    let missing = Sequential::new().push_named("bn", BatchNorm2d::new(5));
+    let half = LoraConv2d::new(conv(), &cfg().alpha(1.0), r).unwrap();
+    let scaled = Sequential::new().push_named("body.conv", half).push_named("bn", BatchNorm2d::new(5));
+    let mut merged = LoraConv2d::new(conv(), &cfg(), r).unwrap();
+    merged.merge_weights().unwrap();
+    let merged = Sequential::new().push_named("body.conv", merged).push_named("bn", BatchNorm2d::new(5));
+    for (model, want) in [
+        (&wide, "in the adapter"),
+        (&missing, "no `body.conv.weight`"),
+        (&scaled, "scale 0.5"),
+        (&merged, "already merged"),
+    ] {
+        let before = snap(model);
+        let e = file.apply(model, LoraBaseCheck::Ignore).unwrap_err().to_string();
+        assert!(e.contains(want), "{want}: {e}");
+        assert_eq!(snap(model), before);
+    }
+    let e = LoraFile::from_model(&merged, &cfg()).err().unwrap().to_string();
+    assert!(e.contains("unmerge"), "{e}");
+    let e = LoraFile::from_model(&tuned(), &cfg().alpha(1.0)).err().unwrap().to_string();
+    assert!(e.contains("scale"), "{e}");
+    let e = LoraFile::from_model(&plain(), &cfg()).err().unwrap().to_string();
+    assert!(e.contains("no LoRA layer"), "{e}");
+}
+
+#[test]
+fn malformed_files_are_errors() {
+    let dir = TestDir::new("lora-bad");
+    let (map, tensors) = LoraFile::from_model(&tuned(), &cfg()).unwrap().contents().unwrap();
+    let write = |name: &str, map: &BTreeMap<String, String>, t: &[(String, Tensor)]| {
+        safetensors::write_file(&dir.join(name), Some(map), t).unwrap();
+        LoraFile::open(dir.join(name)).err().map(|e| e.to_string())
+    };
+    assert_eq!(write("ok.folo", &map, &tensors), None);
+    assert!(write("a.folo", &map, &tensors[..1]).unwrap().contains("lora_b"));
+    assert!(write("b.folo", &map, &tensors[1..]).unwrap().contains("lora_a"));
+    let edit = |key: &str, from: &str, to: &str| {
+        let mut m = map.clone();
+        let v = m.get_mut(key).unwrap();
+        assert!(v.contains(from), "{v}");
+        *v = v.replace(from, to);
+        m
+    };
+    for (name, map, want) in [
+        ("task.folo", edit("folo.task", "lora", "other"), "not a LoRA adapter"),
+        ("spec.folo", edit("folo.config", "\"spec\":1", "\"spec\":9"), "format 9"),
+        ("rank.folo", edit("folo.config", "\"rank\":2", "\"rank\":0"), "rank"),
+        ("field.folo", edit("folo.config", "\"rank\":2", "\"rang\":2"), "rang"),
+    ] {
+        let e = write(name, &map, &tensors).unwrap();
+        assert!(e.contains(want), "{name}: {e}");
+    }
+}
+
+#[test]
+fn fingerprints_depend_on_names_shapes_and_bits_but_not_on_order() {
+    let t = |v: &[f32]| Tensor::from_slice(v, [v.len()]).unwrap();
+    let a = ("a".to_string(), t(&[1.0, 2.0]));
+    let b = ("b".to_string(), t(&[3.0, 4.0]));
+    let fp = |v: &[(String, Tensor)]| base_fingerprint(v).unwrap();
+    let want = fp(&[a.clone(), b.clone()]);
+    assert_eq!(fp(&[b.clone(), a.clone()]), want);
+    let swapped = [("a".to_string(), b.1.clone()), ("b".to_string(), a.1.clone())];
+    let reshaped = [("a".to_string(), a.1.reshape([1, 2]).unwrap()), b.clone()];
+    let flipped = [("a".to_string(), t(&[2.0, 1.0])), b.clone()];
+    for (what, v) in [("names", &swapped[..]), ("shape", &reshaped), ("bits", &flipped), ("count", &[a])] {
+        assert!(fp(v) != want, "{what}");
+    }
+}
+
+/// The adapter of a run over merged weights gives back exactly what the run holds.
+#[test]
+fn base_and_adapter_rebuild_the_trained_model_exactly() {
+    let net = Net::new(1, 4);
+    freeze_all_but_head(&net);
+    let l = LoraAdapters::attach(&net, &cfg(), &|p| !p.starts_with("head"), &mut Rng::seed(5)).unwrap();
+    randomize(&l.named_factors(), &mut Rng::seed(6));
+    l.write_weights().unwrap();
+    init::constant_(&net.head.weight, 0.25).unwrap();
+    let trained = l.trained_tensors(&net);
+    assert_eq!(trained.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["head.weight", "head.bias"]);
+    let file = LoraFile {
+        config: l.config().clone(),
+        factors: l.factors().clone(),
+        base: Some(l.base_fingerprint(&net).unwrap()),
+        trained,
+        model: BTreeMap::new(),
+    };
+    let base = Net::new(1, 4);
+    file.apply(&base, LoraBaseCheck::Require).unwrap();
+    assert_eq!(snap(&base), snap(&net));
+}

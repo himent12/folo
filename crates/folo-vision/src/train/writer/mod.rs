@@ -25,6 +25,7 @@ pub(super) struct EpochFiles {
     last: PathBuf,
     best: Option<PathBuf>,
     snapshot: Option<EpochSnapshot>,
+    sidecar: Option<(PathBuf, super::lora::Sidecar)>,
     contents: FileContents,
     samples: (PathBuf, String),
     #[cfg(test)]
@@ -77,6 +78,9 @@ impl EpochFiles {
         folo_nn::io::safetensors::write_file(&self.last, Some(&self.contents.0), &self.contents.1)?;
         if let Some(best) = &self.best {
             promote_best(&self.last, best)?;
+        }
+        if let Some((path, sidecar)) = &self.sidecar {
+            sidecar.write(path, &self.contents)?;
         }
         if let Some(snap) = self.snapshot {
             let tensors = super::checkpoint::filter_weights_snapshot_tensors(self.contents.1);
@@ -200,12 +204,21 @@ impl Trainer {
                 })
             })
             .transpose()?;
+        let wants_sidecar = improved && self.cfg.lora_save_adapter && self.lora.is_some();
+        let meta = wants_sidecar.then(|| self.epoch_weights_metadata(e, metrics)).transpose()?;
+        let sidecar = match (&mut self.lora, meta) {
+            (Some(lora), Some(meta)) => {
+                Some((weights.join("best.lora.folo"), lora.sidecar(&self.model, meta)?))
+            }
+            _ => None,
+        };
         #[cfg(test)]
         let (inline, gate) = tests::knobs(&last, e + 1);
         Ok(Some(EpochFiles {
             last,
             best: improved.then(|| weights.join("best.folo")),
             snapshot,
+            sidecar,
             contents: self.checkpoint_snapshot()?,
             samples,
             #[cfg(test)]

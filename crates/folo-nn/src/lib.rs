@@ -52,6 +52,7 @@ mod error;
 pub mod init;
 pub mod io;
 mod layers;
+pub mod lora;
 mod module;
 pub mod optim;
 mod sched;

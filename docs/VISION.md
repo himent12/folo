@@ -404,6 +404,12 @@ Resuming requires the saved group size. Using the model as starting weights perm
   requested class rows, then applies optional gauge normalization. Unmatched rows keep their seeded values
   and priors. The trainer moves the resulting detector to the training device once and initializes the EMA
   from those weights. A resume restores the checkpoint's live and EMA states separately and skips transfer.
+- **LoRA fine-tuning (`train/lora.rs`, MODEL.md §8.10).** With `lora_rank > 0`, `LoraRun::new` freezes the model after the
+  transfer and attaches folo-nn's `LoraAdapters`. `project` turns the gradients of the adapted weights into those of
+  the factors before they are accumulated. `stepped` writes the merged weights back after each optimizer step and
+  averages the factors. The EMA model skips all tensors that do not train, and `sync_ema` writes its adapted
+  weights before they are read: at the end of an epoch and before a step snapshot. The checkpoint writer makes
+  `best.lora.folo` from the tensors it already has on the host.
 - **Floor Conv+BN Gauge Normalization (`train/gauge.rs`):** opt-in (`TrainConfig.gauge_norm`), applied once at setup
   when a new run starts from transferred weights (skipped on checkpoint resume) via `apply_floor_gauge_norm`. For every
   unfused, bias-free `F32` `ConvBnAct` layer and every unfused `F32` FOLO v2 `WsQARepConv3x3` block (using each output
@@ -438,6 +444,7 @@ Resuming requires the saved group size. Using the model as starting weights perm
   or its permissions may not allow replacing it.
 - **Events** (`status`, rate-limited `step`, `epoch`, `log`: the API.md payloads as `folo_api::RunEvent`) go to a
   callback and to the run's `metrics.jsonl`; the CLI's progress view, `--json` and the server consume them.
+- **Experiment trackers** (`train/trackers/`) read the same events; see [below](#experiment-trackers).
 - **Devices:** the device is a parameter. On a GPU (`place_model` moves the model; optimizer, EMA and gradient
   buffers follow) a feeder thread stages each `u8` batch, and the VFM feature targets its losses read, for upload
   while the previous step runs, accumulation and
@@ -485,6 +492,41 @@ Resuming requires the saved group size. Using the model as starting weights perm
   Master weights, optimizer state, EMA and BatchNorm statistics stay f32, and the scaler is the checkpoint's `folo.amp`.
 - `folo_vision::val::{validate, validate_v2, validate_detector}` is the same validation for `folo val` (and forwards
   `ValConfig::eval` to `Evaluator::with_config` so opt-in per-image error diagnosis works directly through validation).
+
+### Experiment trackers
+`TrainConfig::trackers` records a run for other tools. All trackers are off by default, and then the run writes the same
+files as before and does no extra work.
+
+```sh
+folo train --data my-dataset --set trackers.csv=true --set trackers.tensorboard=true
+tensorboard --logdir runs
+```
+
+| key | output |
+|---|---|
+| `trackers.csv` | `results.csv` with one row per epoch |
+| `trackers.tensorboard` | `events.out.tfevents.*`, the same numbers as scalars with the epoch as step |
+| `trackers.jsonl` | `tracker.jsonl`, one flat JSON object for the start, each epoch and the end |
+| `trackers.webhook` | each record of `tracker.jsonl` as an HTTP POST to this `http://` address |
+
+An epoch has the names YOLO tools use: `train/box_loss`, `train/cls_loss`, `train/dfl_loss`, `metrics/precision`,
+`metrics/recall`, `metrics/mAP50`, `metrics/mAP50-95` and `lr/pg0`, `lr/pg1`, ... for the optimizer groups. The CSV file
+starts with `epoch` and `time`, the seconds of training so far. (Ultralytics adds `(B)` to its `metrics/` names.) `metrics.jsonl`
+stays the complete record of a run, with every step.
+
+- **When:** an epoch reaches the trackers after its validation, once its checkpoint is on disk. One call
+  has the training losses and the validation metrics.
+- **Failures:** a tracker that fails logs a warning and never stops the run. After three failures in a row it is
+  off. `CsvTracker` keeps rows that it could not write, for example while a spreadsheet program locks the file, and writes
+  them with the next one.
+- **Resume:** the CSV file loses rows of epochs after the checkpoint and continues. TensorBoard gets a new
+  event file that hides the abandoned points. `tracker.jsonl` gets another `run_started` record.
+- **Webhook:** requests come from a thread of their own, with 3 s timeouts and without following redirects. At the end
+  of the run the trainer waits up to 10 s for the last records. They have the run's name, model size and numbers, and no
+  paths, dataset name or error text. The address is saved in the run's config and checkpoints, so it must not have a
+  password or a query. To log to W&B, MLflow, Comet or ClearML, let a small local script receive the records and send
+  them on with its own SDK and login.
+- **Your own:** implement `TrainTracker` and pass it to `Trainer::add_tracker`.
 
 ## The Predictor
 `folo_vision::predict::Predictor` loads `.folo` (EMA when present), fuses BN, letterboxes (rect for one image and for a

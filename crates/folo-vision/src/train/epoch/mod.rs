@@ -74,6 +74,9 @@ impl Trainer {
     /// One epoch of §8.3. Returns mean reported loss over finite batches, or `None` if stopped.
     pub(super) fn train_epoch(&mut self, e: u32, clock: &mut Clock) -> Result<Option<folo_api::Loss>> {
         self.model.train();
+        if let Some(lora) = &self.lora {
+            lora.freeze_bn(&self.model);
+        }
         if let Some(aux) = &self.aux_head {
             aux.train();
         }
@@ -334,7 +337,11 @@ impl Trainer {
                 if let Some(v) = step.kd {
                     kd_items.push(v);
                 }
-                self.acc.add_owned(step.grads.expect("finite batch produced gradients"))?;
+                let mut grads = step.grads.expect("finite batch produced gradients");
+                if let Some(lora) = &self.lora {
+                    lora.project(&mut grads)?;
+                }
+                self.acc.add_owned(grads)?;
                 (window_finite, self.consecutive_bad, finite_batches) = (true, 0, finite_batches + 1);
                 for (s, v) in sum.iter_mut().zip([step.items.box_, step.items.cls, step.items.dfl]) {
                     *s += v as f64;
@@ -460,6 +467,9 @@ impl Trainer {
         if !kd_items.is_empty() {
             self.emitter.log(LogLevel::Info, distill_line(e, &kd_items));
         }
+        if let Some(lora) = &self.lora {
+            lora.sync_ema(self.ema.as_ref())?;
+        }
         let [b, c, d] = sum.map(|s| (s / finite_batches as f64) as f32);
         Ok(Some(folo_api::Loss { box_: b, cls: c, dfl: d, total: b + c + d }))
     }
@@ -576,8 +586,12 @@ impl Trainer {
             return Ok(false);
         }
         self.opt.step(&self.acc)?;
+        let lf = self.sched.effective_lf(self.sched.step());
+        if let Some(lora) = &mut self.lora {
+            lora.stepped(self.ema.as_ref().map(|e| e.decay_at_with_lf(e.updates() + 1, lf)))?;
+        }
         if let Some(ema) = &mut self.ema {
-            ema.update_with_lf(&self.model, self.sched.effective_lf(self.sched.step()))?;
+            ema.update_with_lf(&self.model, lf)?;
         }
         self.sched.advance();
         Ok(true)

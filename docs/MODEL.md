@@ -980,6 +980,14 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `keep_last_epochs` | 0 | opt-in rolling retention count in `0..=100` (`0` disables, omitted from serialized config); when `> 0`, writes unfused `weights/epoch_NNN.folo` snapshots (`folo.kind = "weights"`, `folo.fused = "false"`, 1-based `folo.epoch`, epoch `folo.metrics`, live + optional `ema.*` weights, excluding `ema.__*` / `optim.*` / `sched.*` / `distill_adapter.*` / `aux_head.*`) off the training thread from the already-downloaded host checkpoint tensors and prunes older `epoch_<digits>.folo` snapshots for SWA model soups (§8.7) |
 | `repeat_factor_t` | 0.0 | opt-in class-balanced Repeat-Factor Sampling threshold `t ∈ [0.0, 1.0]` (Gupta et al. 2019; `0` disables with zero overhead and is omitted from serialized config); oversamples images containing rare classes (`r_c = max(1, sqrt(t / f_c))`, `r_i = max_{c ∈ i} r_c`) inside the training `DataLoader` with a constant per-epoch sample count so `batches_per_epoch`, LR schedules, and `--resume` stay exact (docs/DATA.md) |
 | `grad_checkpoint` | false | opt-in per-block activation (gradient) checkpointing for `VitStaBackbone` during training (§11.7; omitted from serialized config when `false`, no-op on CNN / v1 models, never saved in inference `ModelConfig`); saves only block inputs and rematerializes each `VitBlock` during backward (~60% peak live VRAM reduction at ~+25% step time, reflected in `--batch auto` footprint estimation) |
+| `lora_rank` | 0 | rank of the adapters of a LoRA fine-tuning run (§8.10), `0..=1024`; `0` trains the whole model |
+| `lora_alpha` | 16.0 | strength of the adapters: their product is scaled by `lora_alpha / lora_rank` |
+| `lora_target` | `"backbone_and_neck"` | which layers get adapters: `"backbone_and_neck"`, `"attention_qkv_proj"`, `"all_linear"`, `"all_conv1x1"` or `{"custom_patterns": ["neck", "backbone.*.cv1.conv"]}` |
+| `lora_train_bn` | false | also train the BatchNorm layers of the backbone and neck in a LoRA run |
+| `lora_save_adapter` | true | write `weights/best.lora.folo` beside `best.folo` in a LoRA run |
+| `trackers` | all off | records for other tools: `{ "csv": false, "tensorboard": false, "jsonl": false, "webhook": null }` (VISION.md, "Experiment trackers") |
+
+The `lora_*` and `trackers` keys are left out of the serialized config at their defaults.
 
 **Layer-wise learning rates.** For example, `--set backbone_lr_scale=0.5 --set backbone_layer_decay=0.8`
 trains the final backbone stage at half the base LR and the stem at `0.5 · 0.8⁴ = 0.2048` times that LR.
@@ -1440,7 +1448,7 @@ midway gives the same schedule. BatchNorm, learning rate and distillation still 
   the leader with a run directory, the background checkpoint writer also atomically writes an unfused `weights`
   snapshot `weights/epoch_{:03}.folo` (1-based epoch, e.g. `epoch_001.folo`..`epoch_999.folo`, `epoch_1000.folo`)
   filtered directly from the already-downloaded host checkpoint tensors (model namespace + optional complete `ema.*`,
-  excluding `ema.__*`, `optim.*`, `sched.*`, `distill_adapter.*`, `aux_head.*`, with zero extra GPU downloads) and
+  excluding `ema.__*`, `optim.*`, `sched.*`, `distill_adapter.*`, `aux_head.*`, `lora.*`, with zero extra GPU downloads) and
   prunes older `epoch_<digits>.folo` files to retain the `keep_last_epochs` most recent snapshots (continuing
   seamlessly across `--resume`). Each snapshot passes `FoloFile::open`, `folo weights soup --recalibrate-data`, and
   validation-guided Greedy Model Soup (`folo weights soup --greedy-data`, Wortsman et al. ICML 2022) directly.
@@ -1712,6 +1720,40 @@ not take (`reg_max` outside 2-32, more than about 10^9 elements) run the tensor 
 
 A class-wise rank distillation term (the student's class ranking against the teacher's) was tried in hill-climb 5
 and lost: +0.0002 COCO AP, inside its kill bar (docs/notes/hill/r5-accuracy.md).
+
+### 8.10 Low-rank fine-tuning (LoRA, opt-in)
+`lora_rank > 0` fine-tunes a pretrained model through low-rank adapters ([Hu et al. 2021](https://arxiv.org/abs/2106.09685)).
+It needs `--weights` of the same model:
+
+```sh
+folo train --data my-dataset --weights folo-n --set lora_rank=8 --epochs 30
+```
+
+An adapted layer with the pretrained weight `W₀` computes with `W = W₀ + s · B·A`, where `s = lora_alpha / lora_rank`.
+For a linear layer `A` is `[r, in]` and `B` is `[out, r]`. For a convolution with kernel `k`, `A` is `[r, in, k, k]` and
+`B` is `[out, r, 1, 1]`. `A` starts Kaiming uniform with `a = √5` and `B` starts at zero, so the first forward is
+that of the pretrained model bit for bit.
+
+- **What trains:** `A` and `B` of the layers `lora_target` covers, and the whole detection head, because a new dataset
+  has new classes. All other parameters and all BatchNorm statistics of the backbone and neck keep their
+  pretrained values. `lora_train_bn = true` trains those BatchNorm layers too.
+- **What has no adapter:** depthwise and grouped convolutions, and the raw branch kernels of FOLO v2's
+  re-parameterised `3×3` blocks. They stay frozen. The start of the log names the counts.
+- **Step.** The model's weights always hold the merged `W`, so a step costs one normal forward and backward
+  plus small products. With the gradient `G` of `W`, the factors get `∂B = s · G·Aᵀ` and `∂A = s · Bᵀ·G`. The optimizer
+  updates the factors and the head, then `W` is computed again from `W₀`. Memory for activations is the same as in a full
+  run, and optimizer state is smaller.
+- **Optimizer groups.** The factors are in the `decay` group. `backbone_lr_scale` and `backbone_layer_decay` do not
+  scale them, because these keys go by names under `backbone.`.
+- **EMA** averages `A` and `B` and not their product. The averaged model is therefore exactly `W₀` plus one low-rank
+  update, which the adapter file can hold.
+- **Files.** `last.folo` and `best.folo` hold merged weights and open like those of any run. Checkpoints also have the
+  factors and `W₀` (`lora.*`, FORMAT.md), so a resume is bit-exact and does not need the pretrained file.
+  `best.lora.folo` has only the averaged factors, the head and BatchNorm layers that trained.
+  `Detector::open_with_lora(base, adapter)` makes the tensors of `best.folo` out of it and the pretrained file, bit for bit.
+
+A LoRA run does not work with `gauge_norm`, which rescales the pretrained weights, or on several devices. It fails if the
+weights file leaves a part of the frozen model unfilled.
 
 ## 9. Inference
 

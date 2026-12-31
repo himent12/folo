@@ -144,6 +144,14 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
     seed_defaults(
         &mut v,
         json!({
+            "lora_rank": 0, "lora_alpha": 16.0, "lora_target": "backbone_and_neck", "lora_train_bn": false,
+            "lora_save_adapter": true,
+            "trackers": { "csv": false, "tensorboard": false, "jsonl": false, "webhook": null },
+        }),
+    );
+    seed_defaults(
+        &mut v,
+        json!({
             "wd_eff": null, "compact_box": null, "cls_channels": null, "v2_plus": null, "v2_iou_head": null,
             "v2_spd_stem": null, "v2_fullpad": null, "v2_fdr_loops": null,
             "v2_mhc_neck": null, "v2_wide_p5": null,
@@ -275,6 +283,46 @@ fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_sets_reaches_the_keys_of_lora_and_trackers() {
+        let set = |sets: &[&str]| {
+            let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
+            apply_sets(TrainConfig::for_arch("folo-n"), &sets).unwrap()
+        };
+        // The seeded values are the defaults.
+        let plain = set(&["momentum=0.9"]);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::to_value(TrainConfig { momentum: 0.9, ..TrainConfig::for_arch("folo-n") }).unwrap()
+        );
+        let cfg = set(&[
+            "lora_rank=8",
+            "lora_alpha=4",
+            "lora_target={\"custom_patterns\":[\"backbone*cv1\"]}",
+            "lora_train_bn=true",
+            "lora_save_adapter=false",
+            "trackers.csv=true",
+            "trackers.webhook=http://127.0.0.1:9000/folo",
+        ]);
+        cfg.validate().unwrap();
+        assert_eq!(
+            (cfg.lora_rank, cfg.lora_alpha, cfg.lora_train_bn, cfg.lora_save_adapter),
+            (8, 4.0, true, false)
+        );
+        assert_eq!(
+            serde_json::to_value(&cfg.lora_target).unwrap(),
+            json!({ "custom_patterns": ["backbone*cv1"] })
+        );
+        assert_eq!(
+            serde_json::to_value(&cfg.trackers).unwrap(),
+            json!({ "csv": true, "tensorboard": false, "jsonl": false, "webhook": "http://127.0.0.1:9000/folo" })
+        );
+        assert_eq!(
+            serde_json::to_value(set(&["lora_target=all_conv1x1"]).lora_target).unwrap(),
+            "all_conv1x1"
+        );
+    }
 
     #[test]
     fn apply_sets_supports_large_scale_jitter_and_decay() {
