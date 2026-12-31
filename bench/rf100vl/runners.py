@@ -8,7 +8,7 @@ after an interruption: finished jobs are skipped and a half-trained one continue
 
 from __future__ import annotations
 
-import contextlib, functools, gzip, hashlib, json, os, shutil, signal, subprocess, sys, time
+import contextlib, ctypes, functools, gzip, hashlib, json, os, shutil, signal, subprocess, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -258,6 +258,16 @@ class Job:
         return [self.folo.exe, "val", "--model", str(best), "--data", str(self.dataset.folder(o.data)), "--split", "test", "--conf", str(CONF), "--max-det", str(v.max_det), "--imgsz", str(v.imgsz),
                 "--device", o.device, *(["--workers", str(o.workers)] if o.workers is not None else []), *v.val, "--coco", "--save-json", str(predictions), "--diagnostics", "--worst", "20", "--json"]
 
+    def test_settings(self) -> dict:
+        """What `folo val` must report for test_command(). An option that the variant leaves out has folo's default:
+        the balanced preset and a square canvas. `val` has no option to keep only the best class of an anchor."""
+        v, preset = self.variant, "balanced"
+        for i, arg in enumerate(v.val):
+            flag, _, value = arg.partition("=")
+            if flag == "--preset":
+                preset = value or v.val[i + 1]
+        return {"imgsz": v.imgsz, "preset": preset, "rect": "--rect" in v.val or "--fit-area" in v.val, "multi_label": True, "max_det": v.max_det, "conf": CONF}
+
     def test(self, training: dict) -> dict:
         """Run the held-out split once and score the saved boxes."""
         source = self.source.state()
@@ -273,11 +283,17 @@ class Job:
         # trained() compared the checkpoint with its recorded hash before the test. Another runner may have replaced it since.
         if sha256_file(best) != source["best_sha256"]:
             raise JobFailed(f"{best} changed while it was tested")
-        effective = report["effective"]
-        used = {"split": report["split"], "images": report["images"], "max_det": effective["max_det"], "conf": round(effective["conf"], 6), "missing images": report["coco"]["missing_images"]}
-        want = {"split": "test", "images": self.dataset.images[2], "max_det": self.variant.max_det, "conf": CONF, "missing images": 0}
-        if used != want:
-            raise JobFailed(f"folo val used {used}, not {want}")
+        effective, settings = report["effective"], self.test_settings()
+        used = {**effective, "split": report["split"], "images": report["images"], "missing images": report["coco"]["missing_images"]}
+        # folo keeps the confidence as a 32-bit number and may print it with more digits.
+        if isinstance(conf := used.get("conf"), float) and ctypes.c_float(conf).value == ctypes.c_float(CONF).value:
+            used["conf"] = CONF
+        want = {**settings, "split": "test", "images": self.dataset.images[2], "missing images": 0}
+        if wrong := [k for k in want if used.get(k) != want[k]]:
+            why = f"folo val reports {'; '.join(f'{k} {used.get(k)}, not {want[k]}' for k in wrong)}. "
+            if settings.keys() & wrong:
+                why += "This build does not test as the variant asks: use another one with --folo. The checkpoint is kept. "
+            raise JobFailed(f"{why}The report is in {work / 'val.jsonl'}")
         epochs = {r["epoch"]: r.get("duration_s", 0.0) for r in json_lines(self.source.home / "train.jsonl") if r.get("event") == "epoch"}
         with predictions.open("rb") as src, gzip.GzipFile(packed, "wb", 6, mtime=0) as dst:
             shutil.copyfileobj(src, dst, 1 << 20)
