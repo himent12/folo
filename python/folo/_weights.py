@@ -38,6 +38,11 @@ def exported_format(path: Path) -> Optional[str]:
     return "openvino" if suffix == ".xml" or path.is_dir() and any(path.glob("*.xml")) else None
 
 
+def engine_card(engine: Path) -> Path:
+    """Where the export of a TensorRT engine puts what the engine does not say, such as the class names."""
+    return engine.with_name(f"{engine.stem}.metadata.json")
+
+
 def is_architecture(name: str) -> bool:
     """Whether ``name`` is an architecture that ``folo train --model`` can train from scratch."""
     return _ARCHITECTURE.fullmatch(name) is not None

@@ -27,7 +27,10 @@ _WARMUP, _SAMPLES = 3, 8
 
 @dataclass(frozen=True)
 class BenchmarkRow:
-    """What one format measured. A format that could not run has an ``error`` and no numbers."""
+    """What one format measured. A format that could not run has an ``error`` and no numbers.
+
+    One that ran on other images or labels than the split has keeps its numbers, and the ``error`` says so.
+    """
 
     format: str
     #: Size of the exported file or folder in millions of bytes.
@@ -39,7 +42,7 @@ class BenchmarkRow:
     map50_95: Optional[float] = None
     #: ``map50_95`` minus that of the ``.folo`` weights. Negative means that the export lost accuracy.
     delta_map_vs_folo: Optional[float] = None
-    #: Whether the format ran on the whole split and its accuracy is within the tolerance of the weights.
+    #: Whether the format ran on every image and label of the split, and its accuracy is within the tolerance of the weights.
     validated: bool = False
     device: str = ""
     #: Where the export is, when it was kept.
@@ -124,24 +127,29 @@ def run_benchmark(
 ) -> BenchmarkReport:
     """See :meth:`folo.Folo.benchmark`."""
     from ._dataset import load_split
+    from ._draw import _pillow
 
     names = _formats(formats)
     if not _is_strict_int(runs) or runs < 1:
         raise _invalid_config(f"runs must be an integer of at least 1, got {runs!r}")
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not 0.0 <= tolerance <= 1.0:
         raise _invalid_config(f"tolerance must be a number in 0..=1, got {tolerance!r}")
+    _pillow()  # Pictures are decoded before they are timed. Without it, this fails here and not after a long validation.
     chosen = split if split is not None else "val"
     dataset = load_split(data, chosen, cli=model._cli)
+    whole = len(dataset.images), sum(len(image.classes) for image in dataset.images)
+    if not whole[1]:
+        raise _invalid_config(f"the {chosen} split of {data} has no labels, so there is no accuracy to compare")
     pictures = [image.path for image in dataset.images[:_SAMPLES]]
     side = imgsz if imgsz is not None else model._imgsz if model._imgsz is not None else model.info.imgsz
 
     # The weights run as the exports do: whole square canvas, plain suppression. So a difference is the runtime's.
     metrics = model.val(data, split=chosen, imgsz=side, batch=batch, preset="fast", verbose=verbose)
     total, network = _time(lambda image: model.detector.predict(image, preset="fast", rect=False, imgsz=side), pictures, runs)
-    rows = [BenchmarkRow(
-        "folo", _size(weights) / 1e6, total, network, metrics.map50, metrics.map50_95, 0.0, True, model.info.device,
-        str(weights), metrics=metrics,
-    )]
+    rows = [_judged(BenchmarkRow(
+        "folo", _size(weights) / 1e6, total, network, metrics.map50, metrics.map50_95, device=model.info.device, path=str(weights),
+        metrics=metrics,
+    ), metrics, whole, tolerance)]
     with tempfile.TemporaryDirectory(prefix="folo-benchmark-") as temporary:
         folder = Path(output) if output is not None else Path(temporary)
         for name in names[1:]:
@@ -150,12 +158,19 @@ def run_benchmark(
             except (FoloError, OSError) as exc:  # One format that does not work leaves the others to compare.
                 rows.append(BenchmarkRow(name, error=str(exc)))
                 continue
-            assert row.map50_95 is not None
-            delta = row.map50_95 - metrics.map50_95
-            rows.append(replace(
-                row, delta_map_vs_folo=delta, validated=abs(delta) <= tolerance, path=row.path if output is not None else None,
-            ))
+            rows.append(_judged(replace(row, path=row.path if output is not None else None), metrics, whole, tolerance))
     return BenchmarkReport(tuple(rows), str(data), chosen, side, len(dataset.images), float(tolerance))
+
+
+def _judged(row: BenchmarkRow, weights: ValMetrics, whole: Tuple[int, int], tolerance: float) -> BenchmarkRow:
+    """The row with its difference to the weights, and whether that counts: only if both saw the ``whole`` split."""
+    assert row.metrics is not None
+    seen, theirs = ((metrics.raw.get("images"), metrics.raw.get("boxes")) for metrics in (row.metrics, weights))
+    delta = row.metrics.map50_95 - weights.map50_95
+    if seen != whole:
+        why = f"measured on {seen[0]} images with {seen[1]} labels, but the split has {whole[0]} with {whole[1]}"
+        return replace(row, delta_map_vs_folo=delta, error=why)
+    return replace(row, delta_map_vs_folo=delta, validated=theirs == whole and abs(delta) <= tolerance)
 
 
 def _formats(formats: Optional[Sequence[str]]) -> List[str]:

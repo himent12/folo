@@ -56,7 +56,7 @@ class ObjectBlurrer(Solution):
         """
         from .._draw import open_rgb
 
-        boxes = self._remember(self._select(result, tracked=self._hold > 0))
+        boxes = self._select(result, tracked=self._hold > 0)
         size: Optional[Tuple[int, int]] = None
         if isinstance(result, Results):
             size = result.orig_shape[1], result.orig_shape[0]
@@ -72,7 +72,7 @@ class ObjectBlurrer(Solution):
                 f"the image is {covered.width}x{covered.height}, but the boxes are for {size[0]}x{size[1]}: they would cover "
                 "the wrong places"
             )
-        for box in boxes:
+        for box in self._remember(boxes):  # After the checks, so that a call that fails uses up no frame of `hold`.
             if area := self._area(box, covered.size):
                 covered.paste(self._cover(covered.crop(area)), area)
         return covered
@@ -104,9 +104,9 @@ class ObjectBlurrer(Solution):
         longest = max(part.size)
         if self._mode == "blur":
             return part.filter(ImageFilter.GaussianBlur(max(1.0, longest * self._strength / 3)))
-        # From 16 blocks along the longer side down to 2.
+        # From 16 blocks along the longer side down to 2. Blocks of one pixel would change nothing.
         block = longest / max(2, round(16 * (1 - self._strength)))
-        few = tuple(max(1, round(side / block)) for side in part.size)
+        few = tuple(max(1, min(round(side / block), side // 2)) for side in part.size)
         return part.resize(few, Image.BOX).resize(part.size, Image.NEAREST)
 
 

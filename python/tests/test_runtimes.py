@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json, os, struct, sys, unittest, warnings
+import json, os, struct, sys, threading, unittest, warnings
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List, Sequence, Tuple
@@ -26,24 +26,58 @@ def installed(name: str) -> bool:
     return _converters._has_module(name)
 
 
-def fake_onnxruntime(rows: Any, *, shape: Sequence[Any] = (1, 3, 64, 64), metadata: Dict[str, str] = METADATA, name: str = "detections") -> Any:
-    """A module like onnxruntime whose graph gives ``rows`` for every image. ``seen`` has the batches it got."""
+def fill(rows: Any, batch: Any) -> Any:
+    """What a graph gives for ``batch`` when it finds only ``rows`` in every image: one row for each of its places."""
+    rows = np.asarray(rows, np.float32)
+    height, width = batch.shape[2:]
+    every = np.zeros((sum((height // s) * (width // s) for s in (8, 16, 32)), rows.shape[1]), np.float32)
+    every[: len(rows)] = rows
+    return np.repeat(every[None], len(batch), axis=0)
+
+
+def fake_onnxruntime(
+    rows: Any, *, shape: Sequence[Any] = (1, 3, 64, 64), metadata: Dict[str, str] = METADATA, name: str = "detections", inputs: int = 1,
+    answer: Any = fill, opens: Any = None,
+) -> Any:
+    """A module like onnxruntime whose graph gives ``answer(rows, batch)``. ``seen`` has the batches it got."""
     seen: List[Any] = []
 
     class Session:
         def __init__(self, path: str, options: Any, providers: Any) -> None: pass
         def get_providers(self) -> List[str]: return ["CPUExecutionProvider"]
         def get_modelmeta(self) -> Any: return SimpleNamespace(custom_metadata_map=metadata)
-        def get_inputs(self) -> Any: return [SimpleNamespace(name="images", shape=list(shape), type="tensor(float)")]
+        def get_inputs(self) -> Any: return [SimpleNamespace(name="images", shape=list(shape), type="tensor(float)")] * inputs
         def get_outputs(self) -> Any: return [SimpleNamespace(name=name)]
         def run(self, names: Any, feed: Dict[str, Any]) -> Any:
             seen.append(feed["images"])
-            return [np.repeat(np.asarray(rows, np.float32)[None], len(feed["images"]), axis=0)]
+            return [answer(rows, feed["images"])]
+
+    def options() -> Any:
+        if opens is not None: raise opens
+        return SimpleNamespace()
 
     module: Any = ModuleType("onnxruntime")
-    module.InferenceSession, module.SessionOptions, module.seen = Session, SimpleNamespace, seen
+    module.InferenceSession, module.SessionOptions, module.seen = Session, options, seen
     module.get_available_providers = lambda: ["CPUExecutionProvider"]
     return module
+
+
+def fake_tensorrt(answer: Any) -> Tuple[Dict[str, Any], Any]:
+    """Modules like TensorRT and polygraphy whose engines give ``answer(batch)``, and the class of their runners."""
+    class Runner:
+        active = 0
+
+        def __init__(self, engine: bytes) -> None: self.engine = engine
+        def activate(self) -> None: Runner.active += 1
+        def deactivate(self) -> None: Runner.active -= 1
+        def get_input_metadata(self, use_numpy_dtypes: bool) -> Any: return {"images": (SimpleNamespace(numpy=lambda: np.float32), [1, 3, 64, 64])}
+        def infer(self, feed: Dict[str, Any]) -> Dict[str, Any]: return answer(feed["images"])
+
+    return {
+        "tensorrt": ModuleType("tensorrt"), "polygraphy": ModuleType("polygraphy"), "polygraphy.backend": ModuleType("polygraphy.backend"),
+        "polygraphy.backend.common": SimpleNamespace(BytesFromPath=lambda path: Path(path).read_bytes()),
+        "polygraphy.backend.trt": SimpleNamespace(TrtRunner=Runner, EngineFromBytes=lambda data: data),
+    }, Runner
 
 
 class TestWithoutARuntime(unittest.TestCase):
@@ -135,6 +169,23 @@ class TestSelection(unittest.TestCase):
         rows = np.array([[1, 1, 5, 5, 0.9, 1], [1, 1, 5, 5, 0.8, 1], [1, 1, 5, 5, 0.7, 0], [2, 2, 6, 6, 0.6, 0]], np.float32)
         self.assertEqual(take_rows(rows, Rules(0.1, 0.7, 300)).scores.tolist(), rows[[0, 1, 3], 4].tolist())
         self.assertEqual(len(take_rows(rows, Rules(0.1, 0.7, 300, True)).scores), 4)
+        # The best class of a box is under its own threshold. That does not make it a box of its second class.
+        strict = np.array([0.1, 0.95], np.float32)
+        self.assertEqual(take_rows(rows, Rules(strict, 0.7, 300)).scores.tolist(), rows[[3], 4].tolist())
+        self.assertEqual(len(take_rows(rows, Rules(strict, 0.7, 2)).scores), 0)  # Nor does it make room for a weaker one.
+        self.assertEqual(len(take_best(boxes, scores, Rules(strict, 0.7, 1)).scores), 0)
+
+    def test_boxes_trained_with_a_margin_shrink_by_it(self) -> None:
+        from folo._select import decode
+
+        def side(bin: int) -> List[float]: return [100.0 * (i == bin) for i in range(4)]
+
+        # One place per stride of a 32 x 32 canvas is filled: its box ends 0, 1 or 2 cells of 8 pixels away on each side.
+        sides = np.zeros((1, 16, 21), np.float32)
+        for place, bins in ((5, (1, 1, 1, 1)), (6, (0, 0, 0, 0)), (9, (2, 0, 2, 0))): sides[0, :, place] = np.ravel([side(b) for b in bins])
+        plain, wide = (decode(sides, np.zeros((1, 1, 21), np.float32), None, (32, 32), (8, 16, 32), margin)[0][0] for margin in (0, 2))
+        np.testing.assert_allclose(plain[[5, 6, 9]], [[4, 4, 20, 20], [20, 12, 20, 12], [-4, 20, 28, 20]], atol=1e-4)
+        np.testing.assert_allclose(wide[[5, 6, 9]], [[6, 6, 18, 18], [20, 12, 20, 12], [-2, 20, 26, 20]], atol=1e-4)
 
     @staticmethod
     def _iou(a: Any, b: Any) -> float:
@@ -201,6 +252,20 @@ class TestExportedDetector(unittest.TestCase):
         self.assertEqual([len(r.boxes) for r in results], [2] * 5)
         self.assertEqual([batch.shape for batch in self.runtime.seen[1:]], [(4, 3, 64, 64)] * 2)
         self.assertEqual(self.runtime.seen[2].max(axis=(1, 2, 3)).tolist(), [1.0, 0.0, 0.0, 0.0])
+        for batch in (0, -1, 1.5, True):  # Refused, although this graph takes four images whatever it says.
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "batch must be"): detector.validate("data", batch=batch)
+
+    def test_an_iterator_may_reuse_its_memory(self) -> None:
+        detector, frame = self.open(shape=("batch", 3, 64, 64)), np.zeros((64, 64, 3), np.uint8)
+
+        def frames() -> Any:
+            for value in (51, 255):
+                frame[:] = value
+                yield frame
+
+        self.assertEqual(len(detector.predict_batch(frames())), 2)
+        np.testing.assert_allclose(self.runtime.seen[-1].max(axis=(1, 2, 3)), [0.2, 1.0])
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "a single image"): detector.predict_batch("photo.png")
 
     def test_open_sizes_trim_the_padding(self) -> None:
         detector = self.open(shape=("batch", 3, "height", "width"))
@@ -229,12 +294,59 @@ class TestExportedDetector(unittest.TestCase):
         with self.assertRaises(folo.FoloInvalidHandleError): detector.predict(image)
 
     def test_files_that_are_no_folo_export_are_refused(self) -> None:
-        with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "was not exported by FOLO"): self.open(metadata={})
-        with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "outputs boxes"): self.open(name="boxes")
-        with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "input of shape"): self.open(shape=(1, 1, 64, 64))
+        def changed(**values: str) -> Dict[str, str]: return {**METADATA, **{f"folo.{key.replace('_', '.')}": value for key, value in values.items()}}
+
+        for why, options in (
+            ("was not exported by FOLO", {"metadata": {}}), ("outputs boxes", {"name": "boxes"}), ("input of shape", {"shape": (1, 1, 64, 64)}),
+            ("has 2 inputs", {"inputs": 2}), ("input size is \\[\\]", {"metadata": changed(onnx_imgsz="[]")}), ("input size is 100", {"metadata": changed(onnx_imgsz="[100, 100]")}),
+            ("no FOLO export writes", {"metadata": changed(onnx_imgsz="64]")}), ("strides is", {"metadata": changed(onnx_strides="[0]")}),
+            ("dfl_margin is", {"metadata": changed(config='{"dfl_margin": -1}')}), ("no FOLO export writes", {"metadata": changed(config="[1]")}),
+            ("head is 'both'", {"metadata": changed(onnx_head="both")}), ("says that they are raw", {"metadata": changed(onnx_outputs="raw")}),
+            ("not \\(84, 6\\)", {"answer": lambda rows, batch: fill(rows, batch)[:, :80]}), ("for 1 images", {"answer": lambda rows, batch: fill(rows, batch)[0]}),
+            # The scores of three classes are not a score and a class id, and neither are those of two.
+            ("not \\(84, 6\\)", {"rows": [[1, 1, 5, 5, 0.9, 0.1, 0.2]], "metadata": changed(onnx_head="o2o")}),
+            ("class ids that are not", {"metadata": changed(onnx_head="o2o")}), ("class ids that are not", {"rows": [[1, 1, 5, 5, 0.9, 2]], "metadata": changed(onnx_head="o2o")}),
+            ("cannot be opened by ONNX Runtime: no memory", {"opens": RuntimeError("no memory")}),
+        ):
+            with self.subTest(why, **{k: str(v) for k, v in options.items()}), self.assertRaisesRegex(folo.FoloInvalidWeightsError, why): self.open(**options)
+        with self.assertRaisesRegex(folo.FoloNotSupportedError, "is a segment model"): self.open(metadata=changed(task="segment"))
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "3 classes, but 2 names"): self.open(rows=[[1, 1, 5, 5, 0.9, 0.1, 0.2]])
         self.open()
         with self.assertRaisesRegex(folo.FoloDeviceNotFoundError, "onnxruntime-gpu"): folo.Folo(self.path, device="gpu")(np.zeros((8, 8, 3), np.uint8))
-        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "3 entries"): folo.Folo(self.path, names=["a", "b", "c"])(np.zeros((8, 8, 3), np.uint8))
+        for names, why in ((["a", "b", "c"], "3 entries"), ("ab", "must be a list"), ({"a": 1}, "must be a list")):
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, why): folo.Folo(self.path, names=names)(np.zeros((8, 8, 3), np.uint8))
+
+    def test_a_runtime_that_fails_or_answers_for_fewer_images_is_an_error(self) -> None:
+        answers = {"now": fill}
+        detector = self.open(shape=("batch", 3, 64, 64), answer=lambda rows, batch: answers["now"](rows, batch))
+        images = [np.zeros((64, 64, 3), np.uint8)] * 3
+        self.assertEqual(len(detector.predict_batch(images)), 3)
+        answers["now"] = lambda rows, batch: fill(rows, batch)[:2]
+        with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "for 3 images"): detector.predict_batch(images)
+        def crash(rows: Any, batch: Any) -> Any: raise RuntimeError("device lost")
+        answers["now"] = crash
+        with self.assertRaisesRegex(folo.FoloInternalError, "onnxruntime could not run .*device lost"): detector.predict_batch(images)
+
+    def test_an_openvino_folder_with_other_files(self) -> None:
+        from folo.runtimes import _file_card, _network
+
+        for name in ("a.xml", "b.xml"): (self.tmp / name).touch()
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass one of a.xml, b.xml"): _network(self.tmp)
+        (self.tmp / "model.xml").touch()
+        self.assertEqual(_network(self.tmp).name, "model.xml")
+        # Early exports with open sizes said 1 for them, and nothing about the decoding.
+        card = {"names": {"0": "cat"}, "shape": [1, 3, 1, 1], "outputs": [{"name": "detections", "tensor": "detections"}], "end_to_end": False}
+        path = self.tmp / "metadata.json"
+        for change, want in (
+            ({}, (0, "decoded", "", None, None)), ({"shape": [1, 3, 96, 96], "end_to_end": True}, (96, "end2end", "o2o", None, None)),
+            ({"imgsz": 128, "head": "o2o", "outputs": [{"name": "0", "tensor": "box_raw"}], "strides": [8, 16, 32], "dfl_margin": 2}, (128, "raw", "o2o", (8, 16, 32), 2)),
+        ):
+            path.write_text(json.dumps({**card, **change}))
+            got = _file_card(path)
+            self.assertEqual((got.imgsz, got.outputs, got.head, got.strides, got.margin), want)
+        for broken in ("[]", "{}", "{", json.dumps({**card, "imgsz": "big"}), json.dumps({**card, "end_to_end": 1}), json.dumps({**card, "names": None})):
+            path.write_text(broken)
+            with self.subTest(broken), self.assertRaisesRegex(folo.FoloInvalidWeightsError, "is not the model card"): _file_card(path)
 
     def test_the_model_object_predicts_and_tracks(self) -> None:
         self.open()
@@ -245,35 +357,95 @@ class TestExportedDetector(unittest.TestCase):
             if HAS_LIB:  # The tracker is native.
                 self.assertEqual([result.boxes.id for result in model.track(frames)], [[1, 2]] * 3)
 
+    def engine(self, answer: Any, card: Any = None) -> Any:
+        """An engine that gives ``answer(batch)``, with or without the card that an export writes. Returns the class of its runner."""
+        modules, runner = fake_tensorrt(answer)
+        patch = mock.patch.dict(sys.modules, modules)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.path = self.tmp / "m.engine"
+        self.path.write_bytes(b"engine")
+        about = self.tmp / "m.metadata.json"
+        if card is not None:
+            names = card.pop("tensors", ("detections",))
+            about.write_text(json.dumps({"names": {"0": "cat", "1": "dog"}, "shape": [1, 3, 64, 64], "imgsz": 64, "arch": "folo-n", "head": "o2m", "strides": [8, 16, 32],
+                                         "dfl_margin": 0, "end_to_end": False, "outputs": [{"name": n, "tensor": n} for n in names], **card}))
+        elif about.exists(): about.unlink()
+        return runner
+
     def test_tensorrt_through_its_own_helper(self) -> None:
-        rows = np.asarray(self.ROWS, np.float32)[None]
-
-        class Runner:
-            active = 0
-
-            def __init__(self, engine: bytes) -> None: self.engine = engine
-            def activate(self) -> None: Runner.active += 1
-            def deactivate(self) -> None: Runner.active -= 1
-            def get_input_metadata(self, use_numpy_dtypes: bool) -> Any: return {"images": (SimpleNamespace(numpy=lambda: np.float32), [1, 3, 64, 64])}
-            def infer(self, feed: Dict[str, Any]) -> Dict[str, Any]: return {"detections": rows}
-
-        modules = {
-            "tensorrt": ModuleType("tensorrt"), "polygraphy": ModuleType("polygraphy"), "polygraphy.backend": ModuleType("polygraphy.backend"),
-            "polygraphy.backend.common": SimpleNamespace(BytesFromPath=lambda path: Path(path).read_bytes()),
-            "polygraphy.backend.trt": SimpleNamespace(TrtRunner=Runner, EngineFromBytes=lambda data: data),
-        }
-        engine = self.tmp / "m.engine"
-        engine.write_bytes(b"engine")
         image = np.zeros((64, 64, 3), np.uint8)
-        with mock.patch.dict(sys.modules, modules):
-            with folo.Folo(engine, names={0: "cat", 1: "dog"}) as model:
-                self.assertEqual([b.class_name for b in model(image).boxes], ["cat", "dog"])
-                self.assertEqual((model.info.device, Runner.active), ("gpu:0", 1))
-            self.assertEqual(Runner.active, 0)
-            # Six columns could also be the final boxes of a one-to-one head.
-            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass names="): folo.Folo(engine)(image)
-            self.assertEqual(Runner.active, 0)
-            with self.assertRaises(folo.FoloDeviceNotFoundError): folo.Folo(engine, device="cpu", names=["a", "b"])(image)
+        runner = self.engine(lambda batch: {"detections": fill(self.ROWS, batch)}, card={})
+        with folo.Folo(self.path) as model:
+            self.assertEqual([b.class_name for b in model(image).boxes], ["cat", "dog"])
+            self.assertEqual((model.info.device, model.info.arch, runner.active), ("gpu:0", "folo-n", 1))
+        self.assertEqual(runner.active, 0)
+        with self.assertRaises(folo.FoloDeviceNotFoundError): folo.Folo(self.path, device="cpu")(image)
+        self.engine(lambda batch: {"detections": fill(self.ROWS, batch)[:, :7]}, card={})
+        with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "not \\(84, 6\\)"): folo.Folo(self.path)(image)
+
+    def test_final_boxes_of_an_engine_are_not_taken_for_scores(self) -> None:
+        final = ((8, 8, 40, 40, 0.9, 1), (9, 9, 41, 41, 0.8, 1), (0, 0, 9, 9, 0.1, 0))
+        want, image = [("dog", 0.9), ("dog", 0.8)], np.zeros((64, 64, 3), np.uint8)
+        for rows, card, names in ((84, {"end_to_end": True, "head": "o2o"}, None), (50, None, ["cat", "dog"]), (84, None, ["cat", "dog", "cow"])):
+            with self.subTest(rows=rows, card=card, names=names):
+                runner = self.engine(lambda batch: {"detections": fill(final, batch)[:, :rows]}, card)
+                with folo.Folo(self.path, names=names) as model:
+                    self.assertEqual([(b.class_name, round(b.conf, 3)) for b in model(image).boxes], want)
+                    self.assertEqual(model.info.head_mode, "o2o")
+        # As many rows as places, and whole numbers in the last column: nothing says which of the two it is.
+        self.engine(lambda batch: {"detections": fill(final, batch)})
+        with self.assertRaisesRegex(folo.FoloInvalidWeightsError, r"can be final boxes or .* m\.metadata\.json"): folo.Folo(self.path, names=["cat", "dog"])(image)
+        runner = self.engine(lambda batch: {"detections": fill(final, batch)[:, :50]})
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass names="): folo.Folo(self.path)(image)
+        self.assertEqual(runner.active, 0)
+        self.engine(lambda batch: {"detections": fill(self.ROWS, batch)})
+        with folo.Folo(self.path, names=["cat", "dog"]) as model: self.assertEqual(len(model(image).boxes), 2)
+
+    def test_raw_outputs_of_an_engine_need_its_card(self) -> None:
+        # Two places next to each other that give the same box. Suppression drops one.
+        boxes, scores = np.zeros((1, 64, 84), np.float32), np.full((1, 2, 84), -20, np.float32)
+        for place, shift in ((9, 2), (10, 3)):
+            for side, cells in enumerate((shift, 1, 4 - shift, 1)): boxes[0, side * 16 + cells, place] = 50
+            scores[0, 0, place] = 2
+        image, tensors = np.zeros((64, 64, 3), np.uint8), ("box_raw", "cls_raw")
+        for head, count in (("o2m", 1), ("o2o", 2)):
+            self.engine(lambda batch: {"box_raw": boxes, "cls_raw": scores}, {"head": head, "tensors": tensors})
+            with folo.Folo(self.path) as model:
+                self.assertEqual((len(model(image).boxes), model.info.head_mode), (count, head))
+        for card in (None, {"tensors": tensors, "strides": None}, {"tensors": tensors, "dfl_margin": None}, {"tensors": tensors, "head": ""}):
+            self.engine(lambda batch: {"box_raw": boxes, "cls_raw": scores}, card)
+            with self.assertRaisesRegex(folo.FoloInvalidWeightsError, "does not say how to decode"): folo.Folo(self.path, names=["cat", "dog"])(image)
+
+    def test_closing_waits_for_a_prediction_in_another_thread(self) -> None:
+        from folo.runtimes import ExportedDetector
+
+        started, go, seen = threading.Event(), threading.Event(), []
+
+        def answer(batch: Any) -> Any:
+            if batch.any():
+                started.set()
+                go.wait(10)
+                seen.append(runner.active)
+            return {"detections": fill(self.ROWS, batch)}
+
+        runner = self.engine(answer, card={})
+        detector, boxes = ExportedDetector(self.path), []
+        session = detector._open()
+        predicting = threading.Thread(target=lambda: boxes.extend(detector.predict(np.full((64, 64, 3), 9, np.uint8)).boxes))
+        closing = threading.Thread(target=detector.close)
+        predicting.start()
+        self.assertTrue(started.wait(10))
+        closing.start()
+        closing.join(0.05)
+        self.assertTrue(closing.is_alive())
+        go.set()
+        for thread in (predicting, closing): thread.join(10)
+        self.assertEqual((seen, len(boxes), runner.active), ([1], 2, 0))
+        # A prediction that had the session before it was closed is told so, and a second close changes nothing.
+        with self.assertRaises(folo.FoloInvalidHandleError): session.run(np.zeros((1, 3, 64, 64), np.float32))
+        session.close()
+        self.assertEqual(runner.active, 0)
 
 
 def picture(seed: int, width: int, height: int) -> Any:
@@ -282,14 +454,16 @@ def picture(seed: int, width: int, height: int) -> Any:
     return np.kron(rng.integers(0, 256, (height // 8 + 1, width // 8 + 1, 3), np.uint8), np.ones((8, 8, 1), np.uint8))[:height, :width].copy()
 
 
-def write_lively_weights(source: Path, target: Path) -> None:
+def write_lively_weights(source: Path, target: Path, **config: Any) -> None:
     """Rescales a checkpoint after one epoch, whose signal dies out on the way: it gives the same boxes for every image.
 
-    These weights give small boxes that depend on the image, so that a wrong input or decoding shows.
+    These weights give small boxes that depend on the image, so that a wrong input or decoding shows. ``config`` changes the
+    configuration of the model.
     """
     raw = bytearray(source.read_bytes())
     start = 8 + struct.unpack_from("<Q", raw)[0]
-    for name, tensor in json.loads(raw[8:start]).items():
+    header = json.loads(raw[8:start])
+    for name, tensor in header.items():
         if name.startswith(("__metadata__", "optim", "sched")) or not name.endswith(("running_var", "out.weight", "out.bias")): continue
         begin, end = tensor["data_offsets"]
         values = np.frombuffer(raw, np.float32, (end - begin) // 4, start + begin)
@@ -297,6 +471,12 @@ def write_lively_weights(source: Path, target: Path) -> None:
             if ".box." in name: values[:] = np.tile(-0.7 * np.arange(16), 4)  # Close edges are more likely than far ones.
         else:
             values *= 0.12 if name.endswith("running_var") else 0.1 if ".box." in name else 0.05
+    if config:
+        about = header["__metadata__"]
+        about["folo.config"] = json.dumps({**json.loads(about["folo.config"]), **config})
+        text = json.dumps(header).encode()
+        text += b" " * (-len(text) % 64)
+        raw = bytearray(struct.pack("<Q", len(text)) + text) + raw[start:]
     target.write_bytes(raw)
 
 
@@ -342,14 +522,30 @@ class TestRealRuntimes(unittest.TestCase):
         for name, options in (("fixed", {}), ("open", {"dynamic": True}), ("raw", {"decode": False})):
             with self.subTest(name): self.compare_export(self.exported(kind, name, **options), rect=name == "open")
 
-    def compare_export(self, path: Path, rect: bool) -> None:
+    def compare_margin(self, kind: str) -> None:
+        """A model that was trained on larger boxes makes them smaller again, before suppression."""
+        with folo.Folo(self.wide(), device="cpu") as model:
+            boxes = [m.detector.predict(self.images[0], preset="fast", rect=False).boxes for m in (self.model, model)]
+            self.assertNotEqual([b.xyxy for b in boxes[0]], [b.xyxy for b in boxes[1]])
+            for decoded in (True, False):
+                path = self.tmp / f"wide-{decoded}{'.onnx' if kind == 'onnx' else '_openvino_model'}"
+                model.export(kind, path, decode=decoded)
+                with self.subTest(decoded=decoded): self.compare_export(path, rect=False, model=model)
+
+    def wide(self) -> Path:
+        path = self.tmp / "wide.folo"
+        if not path.exists(): write_lively_weights(self.model.weights, path, dfl_margin=2)
+        return path
+
+    def compare_export(self, path: Path, rect: bool, model: Any = None) -> None:
+        model = model or self.model
         with folo.Folo(path, device="cpu") as exported:
             self.assertEqual(exported.names, self.model.names)
             self.assertEqual(exported.info.imgsz, 64)
             for image in self.images:
                 # Every place that the network looks at, and what is left with the usual thresholds.
                 for settings in ({"conf": 1e-5, "iou": 1.0, "multi_label": True}, {"conf": 0.001}):
-                    want = self.model.detector.predict(image, preset="fast", rect=rect, **settings)
+                    want = model.detector.predict(image, preset="fast", rect=rect, **settings)
                     got = exported.predict(image, **settings)
                     self.assertGreater(len(want.boxes), 60 if "iou" in settings else 10)
                     # Each box has its twin on the other side. Those with nearly the same score may come in another order.
@@ -373,6 +569,7 @@ class TestRealRuntimes(unittest.TestCase):
     @unittest.skipUnless(installed("onnxruntime"), "onnxruntime is not installed")
     def test_onnx_finds_the_same_boxes(self) -> None:
         self.compare_boxes("onnx")
+        self.compare_margin("onnx")
 
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
     def test_onnx_has_the_same_accuracy(self) -> None:
@@ -381,6 +578,7 @@ class TestRealRuntimes(unittest.TestCase):
     @unittest.skipUnless(installed("openvino"), "OpenVINO is not installed")
     def test_openvino_finds_the_same_boxes(self) -> None:
         self.compare_boxes("openvino")
+        self.compare_margin("openvino")
 
     @unittest.skipUnless(installed("openvino") and pillow, "OpenVINO or Pillow is not installed")
     def test_openvino_has_the_same_accuracy(self) -> None:
@@ -403,6 +601,46 @@ class TestRealRuntimes(unittest.TestCase):
 
 @unittest.skipIf(np is None or pillow is None or not HAS_LIB, "needs NumPy, Pillow and a built folo program")
 class TestBenchmarkErrors(unittest.TestCase):
+    def setUp(self) -> None:
+        run = _helpers.synthetic_run()
+        assert run is not None
+        self.data, self.model = run.dataset, folo.Folo(run.model, device="cpu")
+        self.addCleanup(self.model.close)
+        self.tmp = _helpers.make_temp_dir("benchmark")
+        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+
+    def test_what_is_missing_fails_before_anything_runs(self) -> None:
+        for name in ("images", "labels"): (self.tmp / name / "val").mkdir(parents=True)
+        _helpers.write_rgb_png(self.tmp / "images/val/0.png", bytes(64 * 64 * 3), 64, 64)
+        (self.tmp / "labels/val/0.txt").touch()
+        (self.tmp / "data.yaml").write_text(f"path: .\ntrain: images/val\nval: images/val\nnames: [{', '.join(self.model.names.values())}]\n")
+        with mock.patch.object(folo.Folo, "val") as val:
+            with mock.patch.dict(sys.modules, {"PIL": None}), self.assertRaisesRegex(folo.FoloMissingToolError, "pip install pillow"):
+                self.model.benchmark(self.data, formats=["folo"])
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "val split .* has no labels"): self.model.benchmark(self.tmp, formats=["folo"])
+            val.assert_not_called()
+
+    def test_only_the_whole_split_counts(self) -> None:
+        from folo.benchmark import BenchmarkRow, _judged
+
+        def metrics(value: float, images: int = 4, boxes: int = 9) -> folo.ValMetrics:
+            return folo.ValMetrics.from_dict({"map50": value, "map50_95": value, "precision": 0, "recall": 0, "images": images, "boxes": boxes})
+
+        for theirs, ours, want in (
+            (metrics(0.5), metrics(0.495), (True, None)), (metrics(0.5), metrics(0.48), (False, None)),
+            (metrics(0.5), metrics(0.5, images=3), (False, "measured on 3 images with 9 labels, but the split has 4 with 9")),
+            (metrics(0.5), metrics(0.5, boxes=8), (False, "measured on 4 images with 8 labels, but the split has 4 with 9")),
+            (metrics(0.5, images=3), metrics(0.5), (False, None)),
+        ):
+            row = _judged(BenchmarkRow("onnx", metrics=ours), theirs, (4, 9), 0.01)
+            self.assertEqual((row.validated, row.error), want)
+
+    def test_a_runtime_that_breaks_gets_a_row(self) -> None:
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_onnxruntime((), opens=RuntimeError("no memory"))}):
+            report = self.model.benchmark(self.data, formats=["onnx", "folo"], runs=1, imgsz=64)
+        self.assertTrue(report["folo"].validated)
+        self.assertRegex(report["onnx"].error, "cannot be opened by ONNX Runtime: no memory")
+
     def test_a_format_that_fails_does_not_stop_the_others(self) -> None:
         run = _helpers.synthetic_run()
         assert run is not None

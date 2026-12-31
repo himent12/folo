@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import math, unittest
+import dataclasses, math, unittest
 from typing import Any, Iterable, List, Optional, Tuple
 
 import _helpers
@@ -46,6 +46,12 @@ class TestInput(unittest.TestCase):
         for classes in (["licence_plate"], [7]):
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, r"has no class '?(licence_plate|7)'? \(it has person, car, face\)"):
                 ObjectCounter(SQUARE, classes=classes).update(result([]))
+        # The results of the native classes know the names too. Plain boxes do not.
+        prediction = result([]).prediction
+        for source in (dataclasses.replace(prediction, class_names=("person", "face")), TrackResult(0, 0, 0, (), class_names={0: "person", 2: "face"})):
+            RegionCounter([SQUARE], fps=1, classes=["face"]).update(source)
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "has no class 'car' .it has person, face"): RegionCounter([SQUARE], fps=1, classes=["car"]).update(source)
+        self.assertEqual(RegionCounter([SQUARE], fps=1, classes=["car"]).update([])["1"].count, 0)
         for classes in ([], [1.5], [True]):
             with self.assertRaises(folo.FoloInvalidConfigError): ObjectCounter(SQUARE, classes=classes)
 
@@ -171,6 +177,7 @@ class TestRegionCounter(unittest.TestCase):
         zones = RegionCounter([SQUARE], patience=1)
         for now, present in ((0, 1), (0.9, 0), (1, 1), (2, 1)): status = zones.update([box(50, 50)] * present, timestamp=now)["1"]
         self.assertEqual((status.dwell, status.visits), ({1: 2}, 0))
+        self.assertEqual(zones.update([], timestamp=2.5)["1"].visits, 0)
         status = zones.update([box(50, 50)], timestamp=5)["1"]
         self.assertEqual((status.dwell, status.visits, status.finished[0].seconds), ({1: 0}, 1, 2))
         zones.update([box(50, 50)], timestamp=6)
@@ -178,6 +185,33 @@ class TestRegionCounter(unittest.TestCase):
         self.assertEqual(zones.finish(), [])
         status = zones.update([], timestamp=6)["1"]
         self.assertEqual((status.visits, status.mean_dwell, status.max_dwell), (2, 1.5, 2))
+
+    def test_only_a_frame_without_the_object_can_end_a_visit(self) -> None:
+        for patience in (0, 0.1, 0.3):
+            zones = RegionCounter([SQUARE], fps=10, patience=patience)
+            for _ in range(11): status = zones.update([box(50, 50)])["1"]
+            self.assertEqual((status.dwell, status.visits), ({1: 1.0}, 0), patience)
+            missed = 0
+            while not (status := zones.update([])["1"]).visits: missed += 1
+            self.assertEqual((missed, status.finished[0].seconds), (round(patience * 10), 1.0))  # Up to and with the patience.
+        zones = RegionCounter([SQUARE], patience=1)
+        for now in (0, 10): status = zones.update([box(50, 50)], timestamp=now)["1"]  # The camera was away, not the object.
+        self.assertEqual((status.dwell, status.visits), ({1: 10}, 0))
+
+    def test_an_open_visit_needs_the_time_of_every_frame(self) -> None:
+        zones = RegionCounter([SQUARE])
+        zones.update([])
+        zones.update([box(50, 50)], timestamp=0)
+        with self.assertRaisesRegex(folo.FoloInvalidConfigError, "timestamp="): zones.update([])
+        self.assertEqual([v.seconds for v in zones.update([], timestamp=2)["1"].finished], [0])
+        zones.update([])
+
+    def test_a_refused_time_leaves_the_clock_alone(self) -> None:
+        zones = RegionCounter([SQUARE], fps=10)
+        for _ in range(12): zones.update([box(50, 50)])
+        for wrong in (0, math.nan):
+            with self.assertRaises(folo.FoloInvalidConfigError): zones.update([], timestamp=wrong)
+        self.assertAlmostEqual(zones.update([box(50, 50)])["1"].dwell[1], 1.2)
 
     def test_time_does_not_go_back(self) -> None:
         zones = RegionCounter([SQUARE])
@@ -215,6 +249,19 @@ class TestSpeedEstimator(unittest.TestCase):
         shaky = SpeedEstimator(fps=10, pixels_per_meter=1, unit="m/s", window=1)
         steady = [shaky.update([box(i + (i % 2), 0)]).get(1) for i in range(30)]
         self.assertLessEqual(max(abs(v - 10) for v in steady if v is not None), 1.0)
+
+    def test_a_tiny_window_takes_the_last_step(self) -> None:
+        for window in (1e-9, 1e-6, 1e-3):
+            speed = SpeedEstimator(fps=10, pixels_per_meter=1, unit="m/s", window=window)
+            seen = [speed.update([box(x, 0)]) for x in (0, 1, 3)]
+            self.assertEqual(seen[0], {})
+            self.assertAlmostEqual(seen[1][1], 10.0)
+            self.assertAlmostEqual(seen[2][1], 20.0)
+        still = SpeedEstimator(pixels_per_meter=1, window=1e-9)
+        self.assertEqual([still.update([box(x, 0)], timestamp=1) for x in (0, 5, 9)], [{}] * 3)  # Three frames of the same time.
+        late = SpeedEstimator(pixels_per_meter=1, unit="m/s", window=0.1)
+        for i in range(3): seen_late = late.update([box(i, 0)], timestamp=1.8e9 + i / 10)  # Seconds since 1970 have few digits left.
+        self.assertAlmostEqual(seen_late[1], 10.0, places=4)
 
     def test_two_lines_with_times_between_the_frames(self) -> None:
         lines = ([(100, 0), (100, 100)], [(400, 0), (400, 100)])
@@ -345,6 +392,15 @@ class TestObjectBlurrer(unittest.TestCase):
             self.assertGreater(self.contrast(weak, (40, 100, 360, 300)), 200, mode)
             self.assertLess(self.contrast(strong, (100, 100, 300, 300)), 60, mode)
 
+    def test_small_boxes_are_covered_too(self) -> None:
+        self.image.putdata([(255, 255, 255) if (x + y) % 2 else (0, 0, 0) for y in range(100) for x in range(100)])
+        for strength in (0.01, 0.25, 0.5):
+            for mode in ("blur", "pixelate"):
+                for size in (2, 3, 5, 8, 12, 31):
+                    out = ObjectBlurrer(mode=mode, strength=strength, padding=0).apply([DetectionBox(10, 10, 10 + size, 10 + size, 0.9, 2, "face")], self.image)
+                    pairs = [(out.getpixel((x, y))[0], self.image.getpixel((x, y))[0]) for x in range(10, 10 + size) for y in range(10, 10 + size)]
+                    self.assertLess(sum(a == b for a, b in pairs), len(pairs) / 2, (mode, strength, size))
+
     def test_padding_and_boxes_over_the_edge(self) -> None:
         red = ObjectBlurrer(mode="fill", color="red", padding=0.5)
         out = red.apply([box(50, 50, size=20), box(-5, 0, size=20), box(500, 500), box(80, 20, size=0)], self.image)
@@ -368,6 +424,14 @@ class TestObjectBlurrer(unittest.TestCase):
         blurrer.reset()
         self.assertEqual(blurrer.apply(result([], image=self.image)).tobytes(), self.image.tobytes())
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, r"model\.track\(\)"): blurrer.apply(result([], tracked=False, image=self.image))
+
+    def test_a_failed_call_uses_up_no_frame_of_hold(self) -> None:
+        blurrer = ObjectBlurrer(mode="fill", color="red", hold=1)
+        blurrer.apply(result([box(50, 50)]), self.image)
+        for _ in range(3):
+            with self.assertRaisesRegex(folo.FoloInvalidConfigError, "wrong places"): blurrer.apply(result([box(20, 20, 2)], size=(50, 50)), self.image)
+        out = blurrer.apply(result([]), self.image)
+        self.assertEqual([out.getpixel((x, x)) == (255, 0, 0) for x in (20, 50)], [False, True])
 
     def test_the_image_must_be_there_and_fit(self) -> None:
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass it as the second"): ObjectBlurrer().apply([box(5, 5)])

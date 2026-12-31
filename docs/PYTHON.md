@@ -4,7 +4,7 @@ The native FOLO Python SDK (`python/folo/`) gives Python 3.9–3.13 applications
 object detection, hardware preset profiling, ByteTrack multi-object tracking, and `.folo`/ONNX export engine over
 [`folo-ffi`](FFI.md) (`ctypes`).
 
-There are two ways to use it:
+There are three ways to use it:
 
 - [`folo.Folo`](#one-object-for-everything-folofolo) (also `folo.YOLO`): one object that predicts, tracks, validates,
   trains, profiles and exports. It also [runs exported models](#exported-models-onnx-openvino-tensorrt). Start here.
@@ -207,7 +207,7 @@ in `folo.SUPPORTED_EXPORT_FORMATS`:
 | `onnx` | ONNX opset 17 | | | yes |
 | `triton` | model repository with `config.pbtxt` and `labels.txt` | | | no |
 | `deepstream` | `nvinfer` config, labels, box parser source and `Makefile` | | | no |
-| `tensorrt` (`engine`) | `.engine` for this GPU | `trtexec` or `tensorrt` | | no |
+| `tensorrt` (`engine`) | `.engine` for this GPU, and its `.metadata.json` | `trtexec` or `tensorrt` | | no |
 | `openvino` | IR folder | `openvino` | | no |
 | `coreml` (`mlpackage`) | `.mlpackage` | `coremltools onnx2torch "torch==2.7.*"` | | no |
 | `tflite` (`litert`) | `.tflite`, NHWC input | `onnx2tf` | | no |
@@ -275,7 +275,11 @@ name everything. A missing package raises `FoloMissingToolError` with the comman
   itself. `dynamic=True` leaves both open.
 - The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
   that boxes have several classes each, there can be fewer different boxes than the weights give.
-- A TensorRT engine does not hold the class names: pass `names=model.names`.
+- An engine does not say what its outputs are, so `export("tensorrt")` writes `folo-n.metadata.json` next to
+  `folo-n.engine`. Keep the two together. An engine from another tool works without that file when it gives decoded or final
+  boxes and you pass `names=model.names`. Where the outputs could mean two things, you get an error and no wrong boxes.
+- Outputs that do not fit the model are an error too: other sizes, unknown class ids, or fewer results than images.
+- `predict_batch` copies the images of a generator, which may reuse one buffer. It borrows those of a list.
 - `train`, `profile`, `export` and `benchmark` need the `.folo` weights. So do video files and stream addresses: give an
   exported model the frames.
 - ONNX Runtime and OpenVINO report their use to their makers by default. When FOLO loads one of them, it turns that off
@@ -295,11 +299,13 @@ print(report["onnx"].latency_ms, report.summary())
 format, with `format`, `size_mb`, `latency_ms`, `inference_ms`, `map50`, `map50_95`, `delta_map_vs_folo`, `validated`,
 `device` and `error`. `summary()` gives dictionaries for JSON and `to_df()` a pandas table.
 
-- `validated` means that the format ran on all images and its mAP50-95 is within `tolerance` (0.01) of the weights.
+- `validated` means that the format ran on every image and label, and its mAP50-95 is within `tolerance` (0.01) of the
+  weights. A split without labels is an error, because it says nothing about accuracy.
 - The weights run with `preset="fast"` on square images, as the exports do. So their row can be a bit below
   `model.val(...)` with its default preset.
 - `latency_ms` is the median time of one image from pixels to boxes, over `runs` images that are already in memory.
   `inference_ms` is the network's part of it. Compare rows with the same `device`, on a machine that does nothing else.
+  Pillow decodes these images, so `benchmark` always needs it, and says so before anything runs.
 - Without `formats` it takes all that can run here. A format that fails gets a row with its `error`.
 - The exports are deleted at the end. Pass `output="exports"` to keep them, and `half=True` to measure 16-bit exports.
 
@@ -330,7 +336,8 @@ print(door.in_count, door.out_count, door.per_class)
 | `ObjectBlurrer(classes)` | Pictures without recognizable faces, number plates or screens | `apply(result)` returns the image |
 
 All of them take `classes` as ids or names. A name that the model does not have is an error, so that a typo cannot switch off
-a privacy filter or a count. `draw(image)` returns a new `PIL.Image`, so calls can be chained. `reset()` starts again.
+a privacy filter or a count. That works for every result of FOLO, whose `names` or `class_names` say what the model knows. A
+plain list of boxes does not, so check your spelling there, or use ids. `draw(image)` returns a new `PIL.Image`, so calls can be chained. `reset()` starts again.
 Tracks that are gone are forgotten, so a stream can run for months.
 
 **Counting.** Two points make a line. Crossing to its right-hand side, seen from the first point to the second, is `in`: for
@@ -340,8 +347,8 @@ that is inside from the start did not enter. `anchor="bottom"` counts by the fee
 
 **Zones.** `regions` maps names to polygons, which may overlap. A `RegionStatus` has `count`, `per_class`, `peak`, `dwell`
 (seconds so far per track id), the visits that just `finished`, and `visits`, `mean_dwell` and `max_dwell` over all of them.
-A visit ends when its object was not seen inside for `patience` seconds. Call `finish()` at the end of a video to end the
-visits that are still going on. Occupancy also works with `model.predict`.
+A visit ends with the first frame that shows that its object has been gone for more than `patience` seconds. Call
+`finish()` at the end of a video to end the visits that are still going on. Occupancy also works with `model.predict`.
 
 **Speed.** Say how large things are in one of two ways:
 

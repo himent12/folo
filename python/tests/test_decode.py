@@ -61,6 +61,7 @@ class TestPredictionDecoding(unittest.TestCase):
             self.assertEqual(res.timing, folo.Timing(1.0, 2.0, 0.5, 3.5))
             self.assertEqual(res.boxes, tuple(folo.DetectionBox(*b[:5], b[5], w["name"]) for b, w in zip(BOXES, report["boxes"])))
             self.assertEqual(res.raw_json, report)
+            self.assertEqual(res.class_names, CLASSES)
         self.assertEqual(vars(res.boxes[0]), vars(folo.DetectionBox(*BOXES[0], CLASSES[1])))
         # Frames of one loop share their metadata, and a changed setting is never served from it.
         self.assertIs(_decode_native(_dumps(report)).effective, _decode_native(_dumps(_report([])), []).effective)
@@ -111,6 +112,7 @@ class TestPredictionDecoding(unittest.TestCase):
                 folo.DetectionBox(*r[5:], r[4], r[3], f"c{r[3]}", track_id=r[0], age=r[1], hits=r[2]) for r in rows))
         self.assertEqual(asked, [1, 4] * 5)
         self.assertEqual(_decode.decode_tracks(0, 0, 1, b"{}", name_of).tracks, ())
+        self.assertEqual([_decode.decode_tracks(0, 0, 1, b"{}", name_of, *names).class_names for names in ((), (CLASSES,))], [(), CLASSES])
 
 
 class TestNativeInput(unittest.TestCase):

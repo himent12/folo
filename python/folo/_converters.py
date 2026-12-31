@@ -22,6 +22,7 @@ from ._serving import (
 )
 from ._ffi import _is_strict_int
 from ._sources import IMAGE_SUFFIXES
+from ._weights import engine_card
 from .errors import FoloError, _invalid_config
 
 _MAX_CALIBRATION_IMAGES = 200
@@ -148,15 +149,21 @@ def _copy_onnx(job: Job, name: str) -> ExportStep:
     return _call(f"add the ONNX model as {name}", f"move {job.onnx} to {job.out / name}", run)
 
 
-def _model_card(job: Job, *, input_name: Optional[str] = None, output_names: Sequence[str] = ()) -> ExportStep:
-    """What a runtime needs to know and the converted files do not say. The names are those in the converted model."""
+def _model_card(
+    job: Job, path: Optional[Path] = None, *, input_name: Optional[str] = None, output_names: Sequence[str] = (),
+) -> ExportStep:
+    """What a runtime needs to know and the converted files do not say, by default in ``metadata.json``.
+
+    The names are those in the converted model.
+    """
+    path = path if path is not None else job.out / "metadata.json"
     names = output_names or [t.name for t in job.outputs]
     card = {
         "names": {str(i): name for i, name in enumerate(job.classes)}, "input": input_name or job.inputs[0].name,
         "shape": list(job.shape), "outputs": [{"name": n, "tensor": t.name} for n, t in zip(names, job.outputs)],
         "end_to_end": job.end_to_end, **job.about,
     }
-    return _write(job.out, "metadata.json", json.dumps(card, indent=2, ensure_ascii=False) + "\n")
+    return _write(path.parent, path.name, json.dumps(card, indent=2, ensure_ascii=False) + "\n")
 
 
 def _dims(shape: Sequence[int]) -> str:
@@ -206,8 +213,8 @@ def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
 
 
 def tensorrt(job: Job) -> List[ExportStep]:
-    """A TensorRT engine for this machine's GPU, with ``trtexec`` or the ``tensorrt`` package."""
-    return _engine_steps(job, job.out)
+    """A TensorRT engine for this machine's GPU, with ``trtexec`` or the ``tensorrt`` package, and a model card next to it."""
+    return [*_engine_steps(job, job.out), _model_card(job, engine_card(job.out))]
 
 
 # --- Python converters ----------------------------------------------------------------------------------------------

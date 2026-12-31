@@ -7,7 +7,7 @@ from collections import deque
 from typing import Any, Deque, Dict, Iterable, Optional, Tuple
 
 from ..errors import _invalid_config
-from ._common import Canvas, Classes, Clock, Point, Solution, Source, Tracks, choice, crossing, middle, no_time, number, points
+from ._common import SPARE, Canvas, Classes, Clock, Point, Solution, Source, Tracks, choice, crossing, middle, no_time, number, points
 
 _UNITS = {"km/h": 3.6, "mph": 3600 / 1609.344, "m/s": 1.0}
 
@@ -107,11 +107,13 @@ class SpeedEstimator(Solution):
     def _follow(self, motion: _Motion, now: float, point: Point, scale: float) -> None:
         path = motion.path
         path.append((now, point))
-        # Keep one place from before the window, so that the distance covers all of it. Times are sums, so not exact.
-        while len(path) > 2 and now - path[1][0] >= self._window - 1e-6:
+        # Half of a tiny window, so that it never takes no time at all for enough.
+        enough = self._window - min(SPARE, self._window / 2)
+        # Keep one place from before the window, so that the distance covers all of it.
+        while len(path) > 2 and now - path[1][0] >= enough:
             path.popleft()
         start, origin = path[0]
-        if now - start >= self._window - 1e-6:
+        if now - start >= enough:
             motion.speed = math.dist(origin, point) * scale / (now - start)
 
     def _time_lines(self, motion: _Motion, now: float, point: Point) -> None:

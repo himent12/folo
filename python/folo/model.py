@@ -58,7 +58,7 @@ class Folo:
         """``weights`` is a ``.folo`` file or a published name. ``auto_download`` fetches a name that is not cached.
 
         With ``pretrained=False`` it is an architecture such as ``folo2-n``, which :meth:`train` starts from scratch.
-        For an exported model it is the file or folder. ``names`` are its class names, which only a TensorRT engine needs.
+        For an exported model it is the file or folder. ``names`` are its class names, which only an engine from another tool needs.
         """
         for name, value in (("pretrained", pretrained), ("auto_download", auto_download), ("tensor_cores", tensor_cores)):
             _require_bool(value, name=name)
@@ -493,6 +493,7 @@ class Folo:
 
         The weights are measured with ``preset="fast"`` on square images, because that is what an exported graph gives.
         ``latency_ms`` is the median of ``runs`` images, one at a time. Compare it between rows with the same ``device``.
+        This needs Pillow, which decodes the images before they are timed, and a split with labels.
         The exports go to a temporary folder, or stay in ``output``.
         """
         weights = self._require_native("benchmark")

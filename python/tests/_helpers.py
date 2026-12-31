@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import atexit, importlib, json, os, shutil, struct, subprocess, sys, tempfile, unittest, zlib
+import atexit, json, os, shutil, struct, subprocess, sys, tempfile, unittest, zlib
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Type, Union
@@ -84,8 +84,10 @@ def pad_rows(raw: bytes, row_bytes: int, height: int, stride: int, fill: bytes =
 
 def optional_import(module: str, attr: Optional[str] = None) -> Any:
     """Imports an optional runtime extra (e.g. NumPy, PIL.Image) or returns ``None`` if unavailable."""
+    from folo._converters import load_package  # Without the telemetry of some packages.
+
     try:
-        mod = importlib.import_module(module)
+        mod = load_package(module)
         return getattr(mod, attr) if attr else mod
     except ImportError:
         return None

@@ -111,12 +111,13 @@ def take_rows(rows: Any, rules: Rules) -> Detections:
     same corners and different classes. So for one label per box, only the best class counts for each set of corners.
     """
     scores, classes = rows[:, 4].astype(np.float32), rows[:, 5].astype(np.intp)
-    keep = np.flatnonzero(rules.passes(scores, np.maximum(classes, 0)) & (classes >= 0))
-    keep = keep[np.argsort(-scores[keep], kind="stable")]
+    keep = np.argsort(-scores, kind="stable")
     if not rules.multi_label and len(keep):
         _, first, group = np.unique(rows[keep, :4], axis=0, return_index=True, return_inverse=True)
         keep = keep[classes[keep] == classes[keep][first[group.reshape(-1)]]]
+    # Last, as in `take_best`: a box whose best class is under its threshold does not become one of its second class.
     keep = keep[: rules.max_det]
+    keep = keep[rules.passes(scores[keep], classes[keep])]
     return Detections(rows[keep, :4].astype(np.float32), scores[keep], classes[keep])
 
 
@@ -137,12 +138,13 @@ def _sigmoid(x: Any) -> Any:
 
 
 def decode(
-    sides: Any, logits: Any, quality: Optional[Any], size: Tuple[int, int], strides: Sequence[int],
+    sides: Any, logits: Any, quality: Optional[Any], size: Tuple[int, int], strides: Sequence[int], margin: int = 0,
 ) -> Tuple[Any, Any]:
     """Boxes ``(B, A, 4)`` and scores ``(B, A, classes)`` from the raw head outputs of a ``(height, width)`` canvas.
 
     ``sides`` is ``(B, 4 * bins, A)``: how far each side of a box is from its anchor, as a distribution over bins.
-    ``quality`` is the localization score that some models have.
+    ``quality`` is the localization score that some models have. Others were trained on boxes that are ``margin`` pixels larger
+    on every side, which comes off again here.
     """
     points, scale = _anchors(*size, tuple(strides))
     batch, channels, count = sides.shape
@@ -150,7 +152,11 @@ def decode(
     weights = np.exp(bins - bins.max(axis=2, keepdims=True))
     steps = np.arange(channels // 4, dtype=np.float32)[None, None, :, None]
     away = ((weights * steps).sum(axis=2) / weights.sum(axis=2)).transpose(0, 2, 1) * scale
-    boxes = np.concatenate((points - away[..., :2], points + away[..., 2:]), axis=2)
+    low, high = points - away[..., :2], points + away[..., 2:]
+    if margin:  # At least half a pixel of a small box stays.
+        inset = np.clip((high - low - np.float32(0.5)) * np.float32(0.5), 0, np.float32(margin))
+        low, high = low + inset, high - inset
+    boxes = np.concatenate((low, high), axis=2)
     scores = _sigmoid(logits.astype(np.float32)).transpose(0, 2, 1)
     if quality is not None:
         scores = np.sqrt(scores * _sigmoid(quality.astype(np.float32)).reshape(batch, count, 1))

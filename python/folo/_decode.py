@@ -6,7 +6,7 @@ import ctypes
 import json
 import struct
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 from .types import DetectionBox, EffectiveInference, PredictionResult, Timing, TrackResult
 
@@ -93,7 +93,7 @@ def decode_prediction(prediction: Tuple[Any, ...], classes: Tuple[str, ...]) -> 
     return PredictionResult._with_json(
         raw, width=width, height=height, boxes=_boxes(detections, count, classes, raw),
         timing=Timing(preprocess, inference, postprocess, total), device=meta.device, precision=meta.precision,
-        effective=meta.effective, iou_rank_blend=meta.iou_rank_blend,
+        effective=meta.effective, iou_rank_blend=meta.iou_rank_blend, class_names=classes,
     )
 
 
@@ -106,7 +106,10 @@ def _track_counts(raw: bytes, active: int) -> Tuple[int, int]:
     return int(counts.get("active_count", active)), int(counts.get("lost_count", 0))
 
 
-def decode_tracks(address: int, count: int, frame_id: int, raw: bytes, name_of: Callable[[int], str]) -> TrackResult:
+def decode_tracks(
+    address: int, count: int, frame_id: int, raw: bytes, name_of: Callable[[int], str],
+    class_names: Union[Sequence[str], Mapping[int, str]] = (),
+) -> TrackResult:
     """Copies a ``FoloTrackList`` out of native memory, naming each class once with ``name_of``."""
     active_count, lost_count = _track_counts(raw, count)
     tracks: List[DetectionBox] = []
@@ -121,4 +124,6 @@ def decode_tracks(address: int, count: int, frame_id: int, raw: bytes, name_of: 
         fields["conf"], fields["class_id"], fields["class_name"] = score, class_id, name
         fields["track_id"], fields["age"], fields["hits"] = track_id, age, hits
         tracks.append(box)
-    return TrackResult._with_json(raw, frame_id=frame_id, active_count=active_count, lost_count=lost_count, tracks=tuple(tracks))
+    return TrackResult._with_json(
+        raw, frame_id=frame_id, active_count=active_count, lost_count=lost_count, tracks=tuple(tracks), class_names=class_names,
+    )

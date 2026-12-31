@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 from ..errors import _invalid_config
 from ..types import DetectionBox
 from ._common import (
-    Canvas, Classes, Clock, Point, Solution, Source, Tracks, crossing, distance_to_line, distance_to_segment, inside, label,
+    SPARE, Canvas, Classes, Clock, Point, Solution, Source, Tracks, crossing, distance_to_line, distance_to_segment, inside, label,
     middle, no_time, number, points,
 )
 
@@ -181,7 +181,10 @@ class RegionStatus:
 
 
 class _Region:
-    """The polygon and running totals of one region. ``present`` has ``[entered, last seen inside, class]`` per track."""
+    """The polygon and running totals of one region. ``present`` has ``[entered, last seen inside, class, missed]`` per track.
+
+    ``missed`` says whether there was a frame without the track since then.
+    """
 
     def __init__(self, name: str, corners: Tuple[Point, ...]) -> None:
         self.name, self.corners = name, corners
@@ -192,9 +195,18 @@ class _Region:
         self.count = self.peak = self.visits = 0
         self.total = self.longest = 0.0
 
-    def finish(self, before: float) -> List[Visit]:
-        """Ends the visits of the tracks that were last seen inside before that time."""
-        ended = [Visit(self.name, key, name, start, last) for key, (start, last, name) in self.present.items() if last < before]
+    def leave(self, now: float, patience: float, inside: AbstractSet[Optional[int]]) -> List[Visit]:
+        """Ends the visits of tracks that were gone for longer than ``patience``. ``inside`` are those in this frame."""
+        gone = []
+        for key, entry in self.present.items():
+            entry[3] |= key not in inside
+            if entry[3] and now - entry[1] > patience + SPARE:
+                gone.append(key)
+        return self.finish(gone)
+
+    def finish(self, tracks: Iterable[int]) -> List[Visit]:
+        """Ends the visits of these tracks when they were last seen inside."""
+        ended = [Visit(self.name, key, name, start, last) for key in tracks for start, last, name, _ in (self.present[key],)]
         for visit in ended:
             del self.present[visit.track_id]
             self.visits += 1
@@ -224,8 +236,8 @@ class RegionCounter(Solution):
         """``regions`` maps names to three or more ``(x, y)`` points in image pixels. A list gets the names ``1``, ``2``, ...
 
         ``fps`` is the number of frames per second that reach :meth:`update`, so half the video's when every second frame is
-        skipped. An object that is not seen inside for up to ``patience`` seconds is still on the same visit, because
-        detections flicker. ``classes`` and ``anchor`` are those of :class:`ObjectCounter`.
+        skipped. Detections flicker, so an object that is missing for up to ``patience`` seconds is still on the same visit.
+        With 0, the first frame without it ends the visit. ``classes`` and ``anchor`` are those of :class:`ObjectCounter`.
         """
         super().__init__(classes, anchor)
         named = regions.items() if isinstance(regions, Mapping) else ((str(i), region) for i, region in enumerate(regions, 1))
@@ -247,7 +259,7 @@ class RegionCounter(Solution):
         """
         boxes = [(box, self._where(box)) for box in self._select(result, tracked=False)]
         now = self._clock.tick(timestamp)
-        if now is None and any(box.track_id is not None for box, _ in boxes):
+        if now is None and (any(box.track_id is not None for box, _ in boxes) or any(region.present for region in self._regions)):
             raise no_time("RegionCounter")
         return {
             region.name: self._status(region, [box for box, at in boxes if inside(at, region.corners)], now) for region in self._regions
@@ -255,14 +267,14 @@ class RegionCounter(Solution):
 
     def _status(self, region: _Region, boxes: Sequence[DetectionBox], now: Optional[float]) -> RegionStatus:
         # First, so that a track that comes back too late ends one visit and starts the next.
-        finished = region.finish(now - self._patience) if now is not None else []
+        finished = region.leave(now, self._patience, {box.track_id for box in boxes}) if now is not None else []
         per_class: Dict[str, int] = {}
         dwell: Dict[int, float] = {}
         for box in boxes:
             per_class[label(box)] = per_class.get(label(box), 0) + 1
             if box.track_id is not None and now is not None:
-                entry = region.present.setdefault(box.track_id, [now, now, label(box)])
-                entry[1:] = now, label(box)
+                entry = region.present.setdefault(box.track_id, [now, now, label(box), False])
+                entry[1:] = now, label(box), False
                 dwell[box.track_id] = now - entry[0]
         region.count, region.peak = len(boxes), max(region.peak, len(boxes))
         return RegionStatus(
@@ -272,7 +284,7 @@ class RegionCounter(Solution):
 
     def finish(self) -> List[Visit]:
         """Ends the visits that are still going on, for the end of a video, and returns them."""
-        return [visit for region in self._regions for visit in region.finish(float("inf"))]
+        return [visit for region in self._regions for visit in region.finish(tuple(region.present))]
 
     def draw(self, image: Any, *, bgr: bool = False) -> Any:
         """A copy of ``image`` with every region, its name and its count, as a ``PIL.Image``. Needs Pillow."""

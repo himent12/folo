@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator, Optional, Tuple, Type, TypeVar, Union, overload
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload
 
 _T = TypeVar("_T")
 
@@ -194,6 +194,8 @@ class PredictionResult(_NativeResult):
     effective: EffectiveInference
     iou_rank_blend: Optional[float] = None
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: Every class that the model knows, by class id, or empty when that is not known.
+    class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -206,6 +208,8 @@ class TrackResult(_NativeResult):
     lost_count: int
     tracks: Tuple[DetectionBox, ...]
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: Every class that the model knows, by class id, or empty when the tracker was not told.
+    class_names: Union[Sequence[str], Mapping[int, str]] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)

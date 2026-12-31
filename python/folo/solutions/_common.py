@@ -119,7 +119,7 @@ class Solution:
             raise _invalid_config("classes is empty, so nothing would count: leave it out for all classes")
         self._wanted: Optional[FrozenSet[Union[int, str]]] = frozenset(given) if classes is not None else None
         self._anchor = _ANCHORS[choice(anchor, "anchor", _ANCHORS)]
-        self._checked: Optional[Mapping[int, str]] = None
+        self._checked: Any = None
 
     def _select(self, source: Source, *, tracked: bool) -> List[DetectionBox]:
         """The boxes of a result that count. With ``tracked`` every one of them must have a track id."""
@@ -129,6 +129,7 @@ class Solution:
                 raise self._not_tracked()
             boxes: Iterable[DetectionBox] = source.boxes
         elif isinstance(source, (TrackResult, PredictionResult)):
+            self._check_names(source.class_names)
             boxes = source.tracks if isinstance(source, TrackResult) else source.boxes
         else:
             boxes = tuple(source)
@@ -143,19 +144,24 @@ class Solution:
     def _not_tracked(self) -> Exception:
         return _invalid_config(f"{type(self).__name__} follows objects by their track ids: use the results of model.track(), not predict()")
 
-    def _check_names(self, names: Mapping[int, str]) -> None:
+    def _check_names(self, names: Union[Sequence[str], Mapping[int, str]]) -> None:
         """Refuses a class that the model does not have, because a typo would leave it out without a word."""
-        if self._wanted is None or names is self._checked:
+        if self._wanted is None or not names or names is self._checked:
             return
-        known = {*names, *names.values()}
+        by_id = names if isinstance(names, Mapping) else dict(enumerate(names))
+        known = {*by_id, *by_id.values()}
         if unknown := [item for item in self._wanted if item not in known]:
-            have = ", ".join(list(names.values())[:10]) + (", ..." if len(names) > 10 else "")
+            have = ", ".join(list(by_id.values())[:10]) + (", ..." if len(by_id) > 10 else "")
             raise _invalid_config(f"the model has no class {', '.join(map(repr, sorted(unknown, key=str)))} (it has {have})")
         self._checked = names
 
     def _where(self, box: DetectionBox) -> Point:
         across, down = self._anchor
         return box.x1 + across * (box.x2 - box.x1), box.y1 + down * (box.y2 - box.y1)
+
+
+#: Times are sums and differences of floats, so they are compared with this many seconds to spare.
+SPARE = 1e-6
 
 
 class Clock:
@@ -173,15 +179,16 @@ class Clock:
     def tick(self, timestamp: Optional[float]) -> Optional[float]:
         """The time of the next frame, or None when nothing says what it is."""
         if timestamp is not None:
-            self._base, self._frames = number(timestamp, "timestamp"), 0
+            base, frames = number(timestamp, "timestamp"), 0
         elif self._fps is None:
             return None
         else:
-            self._frames += 1
-        now = self._base + (self._frames / self._fps if self._fps is not None else 0.0)
+            base, frames = self._base, self._frames + 1
+        now = base + (frames / self._fps if self._fps is not None else 0.0)
         if self.now is not None and now < self.now:
             raise _invalid_config(f"timestamp went back from {self.now:g} to {now:g} seconds: call reset() for another video")
-        self.now = now
+        # Only now, so that a frame that was refused leaves the clock as it was.
+        self.now, self._base, self._frames = now, base, frames
         return now
 
 
