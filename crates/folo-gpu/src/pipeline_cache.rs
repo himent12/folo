@@ -32,7 +32,8 @@ pub fn pipeline_cache_dir() -> Option<PathBuf> {
 
 /// Saves all open pipeline caches and kernel lists with unsaved compilations now. Call it before the process exits:
 /// it first ends background compilation ([`GpuContext::precompile`](crate::GpuContext::precompile)), which can crash
-/// the driver while the process shuts down. Kernels it had not reached compile on first use.
+/// the driver while the process shuts down. Kernels it had not reached compile on first use. Stop loading models and
+/// starting runs before this call: background compilation they start later is not waited for.
 pub fn save_pipeline_caches() {
     #[cfg(not(target_arch = "wasm32"))]
     crate::context::stop_precompile_workers();

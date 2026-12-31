@@ -266,6 +266,13 @@ impl GpuContext {
         }
     }
 
+    /// Precompile threads of every context that nothing has waited for, finished ones included (tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn precompile_workers() -> usize {
+        lock_unpoison(&WORKERS).len()
+    }
+
     /// Number of first uses satisfied by a precompiled pipeline (tests).
     #[doc(hidden)]
     pub fn precompiled_taken(&self) -> u64 {
@@ -328,16 +335,21 @@ struct Worker {
 #[cfg(not(target_arch = "wasm32"))]
 static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 
+/// Held while workers are stopped, so that another caller waits for them too.
+#[cfg(not(target_arch = "wasm32"))]
+static STOPPING: Mutex<()> = Mutex::new(());
+
 /// Gives up the kernels no worker has started and waits for those being compiled. Called before the process exits:
 /// the driver frees its state then, and a worker still compiling crashes.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn stop_workers() {
-    let workers = std::mem::take(&mut *lock_unpoison(&WORKERS));
-    stop(workers);
+    stop(&STOPPING, &WORKERS);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn stop(workers: Vec<Worker>) {
+fn stop(stopping: &Mutex<()>, workers: &Mutex<Vec<Worker>>) {
+    let _stopping = lock_unpoison(stopping);
+    let workers = std::mem::take(&mut *lock_unpoison(workers));
     for jobs in workers.iter().filter_map(|w| w.jobs.upgrade()) {
         abort_slots(&jobs);
     }
@@ -440,6 +452,7 @@ mod tests {
         assert!(matches!(slot.take(), (None, false)), "a claimed slot stays the claimer's");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn stopping_waits_for_the_running_kernel_and_gives_up_the_rest() {
         let spec = crate::pipeline::Spec::default();
@@ -447,14 +460,25 @@ mod tests {
         let job = || (KernelKey { name: def.name, spec: spec.clone() }, def, Arc::new(Slot::default()));
         let jobs = Arc::new(vec![job(), job()]);
         assert!(jobs[0].2.start(), "the worker compiles the first kernel");
+        let (compiling, compiled) = mpsc::channel::<()>();
         let shared = jobs.clone();
         let thread = std::thread::spawn(move || {
-            shared[1].2.wait_settled();
-            std::thread::sleep(Duration::from_millis(50));
+            let _ = compiled.recv();
             shared[0].2.finish(None);
         });
-        stop(vec![Worker { jobs: Arc::downgrade(&jobs), thread }]);
-        assert!(jobs[0].2.is_done(), "stopping waited for the running kernel");
+        let workers = Mutex::new(vec![Worker { jobs: Arc::downgrade(&jobs), thread }]);
+        let stopping = Mutex::new(());
+        std::thread::scope(|s| {
+            let stop_and_check = || {
+                stop(&stopping, &workers);
+                assert!(jobs[0].2.is_done(), "stopping waited for the running kernel");
+            };
+            s.spawn(stop_and_check);
+            jobs[1].2.wait_settled();
+            assert!(stopping.try_lock().is_err(), "another caller has to wait");
+            s.spawn(stop_and_check);
+            drop(compiling);
+        });
         assert!(!jobs[1].2.start(), "no worker starts the other one");
     }
 
