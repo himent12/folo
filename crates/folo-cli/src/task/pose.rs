@@ -112,10 +112,16 @@ impl HeadTask for Pose {
     fn attach(
         detector: Detector,
         layout: &KeypointLayout,
-        _: Option<&Value>,
+        _: Option<&FoloPoseModel>,
         rng: &mut Rng,
     ) -> folo_vision::Result<FoloPoseModel> {
         FoloPoseModel::from_detector(detector, layout.clone(), rng)
+    }
+
+    fn redefines(source: &FoloPoseModel, model: &FoloPoseModel, name: &str) -> bool {
+        let (a, b) = (source.layout(), model.layout());
+        let order = matches!((&a.flip_idx, &b.flip_idx), (Some(a), Some(b)) if a != b);
+        (a.kpt_shape != b.kpt_shape || order) && name.starts_with("kpt.") && name.contains(".out.")
     }
 
     fn metadata(model: &FoloPoseModel) -> folo_vision::Result<CustomMetadata> {

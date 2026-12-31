@@ -16,6 +16,7 @@ use folo_data::ImageFormat;
 use folo_data::synthetic::SyntheticConfig;
 use folo_data::synthetic::polygons::write_seg_yolo;
 use folo_data::synthetic::stick::{StickConfig, write_pose_yolo};
+use folo_nn::io::{CustomMetadata, FileMetadata, save_weights_any};
 use folo_test_support::ChildGuard;
 use folo_vision::segment::{FoloSegmentModel, NUM_PROTOS};
 use serde_json::{Value, json};
@@ -35,8 +36,20 @@ fn figures(dir: &Path, images: usize, val_fraction: f32) {
 }
 
 fn segment_file(path: &Path) {
+    segment_file_with(path, &[]);
+}
+
+/// A segmentation model with changed keys of `folo.config`.
+fn segment_file_with(path: &Path, changes: &[(&str, Value)]) {
     let detector = tiny_model(&SHAPES, Some(64), 1).into();
-    FoloSegmentModel::from_detector(detector, NUM_PROTOS, &mut Rng::seed(1)).unwrap().save(path).unwrap();
+    let model = FoloSegmentModel::from_detector(detector, NUM_PROTOS, &mut Rng::seed(1)).unwrap();
+    let meta = model.metadata().unwrap();
+    let mut config = meta.config;
+    for (key, value) in changes {
+        config[key] = value.clone();
+    }
+    let meta = CustomMetadata::new(meta.task, meta.kind, meta.arch, config).unwrap();
+    save_weights_any(path, &FileMetadata::Custom(meta), &model).unwrap();
 }
 
 fn warnings(lines: &[Value]) -> Vec<String> {
@@ -280,6 +293,7 @@ fn flags_and_files_that_do_not_fit_are_refused() {
     for (flags, needle) in [
         ("--mosaic 0.5", "--mosaic is for detectors"),
         ("--resume @segment.folo", "--resume is for detectors"),
+        ("--weights @segment.folo --model folo-s", "cannot be used with '--model"),
         ("--batch auto", "--batch auto"),
         ("--optimizer musgd", "musgd"),
         ("--format coco", "YOLO"),
@@ -324,6 +338,27 @@ fn flags_and_files_that_do_not_fit_are_refused() {
     assert_eq!(events_of(&lines, "error").len(), 1);
     assert_match(lines.last().unwrap(), json!({ "images": 2, "failed": 1 }));
     t.err(1, "image_decode_failed", "predict --model @segment.folo @data/images/train/broken.png");
+
+    // Weights that contradict their metadata are refused for training as for validation.
+    for (key, value) in [("spec", json!(9)), ("arch", json!("folo-x")), ("classes", json!(["circle"]))] {
+        segment_file_with(&t.join("wrong.folo"), &[(key, value)]);
+        for command in
+            [val.replace("@segment", "@wrong"), train("--epochs 1 --imgsz 64 --weights @wrong.folo")]
+        {
+            let (code, lines, _) = t.run(&command);
+            assert!(code != 0 && lines.last().unwrap()["error"].is_object(), "{key}: {command}: {lines:?}");
+        }
+    }
+    assert!(!t.join("runs").exists());
+    // `describe` keeps to the facts when a setting has the name of one of its keys.
+    let names = [("path", json!("x")), ("task", json!("x")), ("dtype", json!("x")), ("fused", json!(true))];
+    segment_file_with(&t.join("odd.folo"), &names);
+    let odd = t.ok("describe @odd.folo");
+    assert_match(
+        &odd,
+        json!({ "task": "segment", "dtype": "F32", "fused": false, "num_protos": NUM_PROTOS }),
+    );
+    assert!(vs(&odd["path"]).ends_with("odd.folo"));
 
     // Detectors say what they are.
     assert_match(&t.ok("describe @detector.folo"), json!({ "task": "detect", "arch": "folo-n" }));

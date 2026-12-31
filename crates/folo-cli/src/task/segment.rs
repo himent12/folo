@@ -83,11 +83,11 @@ impl HeadTask for Segment {
     fn attach(
         detector: Detector,
         (): &(),
-        source: Option<&Value>,
+        source: Option<&FoloSegmentModel>,
         rng: &mut Rng,
     ) -> folo_vision::Result<FoloSegmentModel> {
-        let protos = source.and_then(|config| config["num_protos"].as_u64()).map(|n| n as usize);
-        FoloSegmentModel::from_detector(detector, protos.unwrap_or(NUM_PROTOS), rng)
+        let protos = source.map_or(NUM_PROTOS, FoloSegmentModel::num_protos);
+        FoloSegmentModel::from_detector(detector, protos, rng)
     }
 
     fn metadata(model: &FoloSegmentModel) -> folo_vision::Result<CustomMetadata> {

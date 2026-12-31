@@ -1,6 +1,7 @@
 //! Training and evaluation of tasks that are a detector with an extra head: `folo_vision`'s `TaskModel`s.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use folo_api::{LogLevel, json};
 use folo_core::Tensor;
@@ -10,7 +11,7 @@ use folo_data::dataset::task::{
     LoadedTask, TaskDataset, TaskFiles, TaskLabel, TaskLoaderConfig, Unreadable, epoch_batches,
 };
 use folo_nn::io::{
-    CustomMetadata, FileMetadata, FoloFile, LoadOptions, ModelConfig, ModelFile, Purpose, is_class_output,
+    CustomMetadata, FileMetadata, FoloFile, ModelConfig, ModelFile, Purpose, is_class_output,
     save_weights_any,
 };
 use folo_nn::{DecayKind, LrSchedule, Module};
@@ -65,14 +66,17 @@ pub(super) trait HeadTask:
     Task<Model: TaskModel<LossConfig: Default + Serialize + DeserializeOwned>>
 {
     fn open(path: &Path) -> folo_data::Result<LoadedTask<Label<Self>>>;
-    /// Adds a fresh head to a detector, for labels of `layout`. `source` is the config of the file of this task that
-    /// its weights will come from.
+    /// Adds a fresh head to a detector, for labels of `layout`. `source` is the model that its weights will come from.
     fn attach(
         detector: Detector,
         layout: &<Label<Self> as TaskLabel>::Layout,
-        source: Option<&Value>,
+        source: Option<&Self::Model>,
         rng: &mut Rng,
     ) -> folo_vision::Result<Self::Model>;
+    /// Whether the numbers that the head's tensor `name` computes mean something else in `source` than in `model`.
+    fn redefines(_source: &Self::Model, _model: &Self::Model, _name: &str) -> bool {
+        false
+    }
     fn metadata(model: &Self::Model) -> folo_vision::Result<CustomMetadata>;
     fn measured(report: <Self::Model as TaskModel>::Report) -> Measured;
 }
@@ -82,7 +86,7 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
     check_flags("train", T::NAME, &args.explicit, &TRAIN_FLAGS)?;
     let eng = |e| engine_error("train", e);
     let (cfg, loss) = settings::<T>(args)?;
-    let start = Start::of::<T>(args)?;
+    let start = Start::<T>::of(args)?;
     let data_arg = args.data.as_deref().expect("clap requires --data without --resume");
     let data = open::<T>(data_arg)?;
     if data.train.is_empty() {
@@ -92,7 +96,7 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
     init_device(&args.device);
     let device = resolve_device(&args.device).map_err(eng)?;
     can_place(device).map_err(eng)?;
-    let (mut model, mut log) = start.build::<T>(&args.model, &data, cfg.seed)?;
+    let (mut model, mut log) = start.build(&args.model, &data, cfg.seed)?;
     model.to_device(device).map_err(|e| eng(e.into()))?;
 
     let arch = format!("{}-{}", model.detector().arch(), T::NAME);
@@ -256,16 +260,16 @@ fn apply_sets<L: Serialize + DeserializeOwned>(
 }
 
 /// Where the first weights come from.
-enum Start {
+enum Start<T: HeadTask> {
     Scratch,
-    Detector(std::path::PathBuf, Box<ModelFile>),
-    /// A file of the same task.
-    Task(std::path::PathBuf, Box<FoloFile>),
+    Detector(PathBuf, Box<ModelFile>),
+    /// A model of the same task.
+    Task(PathBuf, Box<T::Model>),
 }
 
-impl Start {
+impl<T: HeadTask> Start<T> {
     /// As for a detector, only `--weights` or a `.folo` file as `--model` asks for a transfer.
-    fn of<T: HeadTask>(args: &TrainArgs) -> Result<Start, CliError> {
+    fn of(args: &TrainArgs) -> Result<Self, CliError> {
         let given = args.weights.as_deref().or_else(|| args.model.ends_with(".folo").then_some(&args.model));
         let Some(given) = given else { return Ok(Start::Scratch) };
         let path = crate::weights::resolve(Path::new(given))?;
@@ -283,7 +287,9 @@ impl Start {
             ))
             .hint(format!("start from a detector or a {} model", T::NAME)));
         }
-        Ok(Start::Task(path, Box::new(file)))
+        // Loading it checks its metadata and tensors as for the other commands.
+        let model = T::load(&file, Purpose::Training).map_err(|e| engine_error("train", e))?;
+        Ok(Start::Task(path, Box::new(model)))
     }
 
     fn path(&self) -> Option<&Path> {
@@ -294,7 +300,7 @@ impl Start {
     }
 
     /// The model for the classes and labels of `data`, on the CPU, with all weights of the file that fit.
-    fn build<T: HeadTask>(
+    fn build(
         &self,
         arch: &str,
         data: &LoadedTask<Label<T>>,
@@ -305,8 +311,7 @@ impl Start {
         let base = match self {
             Start::Scratch => scratch_config(arch).map_err(eng)?,
             Start::Detector(_, file) => file.metadata().config.clone(),
-            Start::Task(_, file) => serde_json::from_value(source_config(file)["detector"].clone())
-                .map_err(|e| eng(folo_nn::Error::Metadata(format!("folo.config: {e}")).into()))?,
+            Start::Task(_, source) => source.detector().metadata().map_err(nn)?.config,
         };
         // The one-to-one head has no counterpart in these tasks.
         let config = ModelConfig { num_classes: data.classes.len(), head: "o2m".into(), ..base };
@@ -314,7 +319,7 @@ impl Start {
         let mut detector = Detector::from_model_config(&config, rng).map_err(nn)?;
         detector.set_classes(data.classes.clone()).map_err(nn)?;
         let source = match self {
-            Start::Task(_, file) => Some(source_config(file)),
+            Start::Task(_, source) => Some(&**source),
             _ => None,
         };
         let model = |detector, rng: &mut Rng| T::attach(detector, &data.layout, source, rng).map_err(eng);
@@ -325,9 +330,9 @@ impl Start {
                 let total = detector.named_tensors().len();
                 (model(detector, rng)?, loaded, total)
             }
-            Start::Task(_, file) => {
+            Start::Task(_, source) => {
                 let model = model(detector, rng)?;
-                let loaded = load_task(file, &model, &data.classes).map_err(eng)?;
+                let loaded = transfer::<T>(source, &model).map_err(eng)?;
                 let total = model.named_tensors().len();
                 (model, loaded, total)
             }
@@ -337,10 +342,6 @@ impl Start {
     }
 }
 
-fn source_config(file: &FoloFile) -> &Value {
-    file.as_custom_metadata().map_or(&Value::Null, |meta| &meta.config)
-}
-
 /// The config of an architecture such as `folo-n` or `folo2-s`. The caller sets the classes.
 fn scratch_config(arch: &str) -> folo_vision::Result<ModelConfig> {
     let named = TrainConfig { arch: arch.into(), ..Default::default() };
@@ -348,23 +349,23 @@ fn scratch_config(arch: &str) -> folo_vision::Result<ModelConfig> {
     Ok(if named.is_v2() { ModelConfig::new_v2(scale, 1)? } else { ModelConfig::new(scale, 1)? })
 }
 
-/// Fills `model` with the tensors of `file` that fit, and returns how many did. The class outputs stay fresh when the
-/// classes are others: with the same number of them, they would fit and mean something else.
-fn load_task(file: &FoloFile, model: &dyn Module, classes: &[String]) -> folo_vision::Result<usize> {
-    let same = source_config(file)["classes"] == json!(classes);
-    let mut fresh = Vec::new();
-    for t in model.named_tensors() {
-        if !same && is_class_output(&t.name) {
-            fresh.push((t.name, Tensor::from_vec(t.tensor.to_vec::<f32>()?, t.tensor.dims())?, t.tensor));
+/// Copies the tensors of `source` that fit to `model`, and returns how many did. Outputs with another meaning stay
+/// fresh, also when they have the same size: those for the classes when the classes are others, and those that
+/// [`HeadTask::redefines`] names.
+fn transfer<T: HeadTask>(source: &T::Model, model: &T::Model) -> folo_vision::Result<usize> {
+    let _guard = folo_core::no_grad();
+    let classes = source.detector().classes() == model.detector().classes();
+    let from: HashMap<_, _> = source.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
+    let mut copied = 0;
+    for to in model.named_tensors() {
+        let same = (classes || !is_class_output(&to.name)) && !T::redefines(source, model, &to.name);
+        let fits = |value: &&Tensor| same && value.dims() == to.tensor.dims();
+        if let Some(value) = from.get(&to.name).filter(fits) {
+            to.tensor.copy_from(value)?;
+            copied += 1;
         }
     }
-    let mut loaded = file.load(model, &LoadOptions::partial(Purpose::Training))?.loaded;
-    for (name, value, tensor) in fresh {
-        let _guard = folo_core::no_grad();
-        tensor.copy_from(&value)?;
-        loaded.retain(|l| *l != name);
-    }
-    Ok(loaded.len())
+    Ok(copied)
 }
 
 struct Training<T: HeadTask> {
@@ -516,9 +517,12 @@ pub(super) fn measured(
 
 #[cfg(test)]
 mod tests {
+    use folo_data::dataset::pose::KeypointLayout;
+    use folo_vision::pose::FoloPoseModel;
     use folo_vision::segment::SegLossConfig;
 
     use super::*;
+    use crate::task::pose::Pose;
 
     fn set(sets: &[&str]) -> Result<(TaskTrainConfig, SegLossConfig), CliError> {
         let sets: Vec<_> = sets.iter().map(|s| (*s).to_string()).collect();
@@ -530,6 +534,34 @@ mod tests {
         let (cfg, loss) = set(&["momentum=0.8", "ema=false", "loss.mask.dice_gain = 3"]).unwrap();
         assert_eq!((cfg.momentum, cfg.ema, loss.mask.dice_gain), (0.8, false, 3.0));
         assert_eq!(cfg.nbs, TaskTrainConfig::default().nbs);
+    }
+
+    #[test]
+    fn keypoint_outputs_of_another_layout_stay_fresh() {
+        let model = |shape, flip_idx, seed| {
+            let layout = KeypointLayout::new(shape, flip_idx).unwrap();
+            FoloPoseModel::new(&scratch_config("folo-n").unwrap(), layout, &mut Rng::seed(seed)).unwrap()
+        };
+        let value = |m: &FoloPoseModel, name: &str| {
+            let tensors = m.named_tensors();
+            tensors.iter().find(|t| t.name == name).unwrap().tensor.to_vec::<f32>().unwrap()
+        };
+        // Both layouts have 12 outputs, and the last two differ in what a mirror image swaps.
+        let source = model([6, 2], Some(vec![1, 0, 2, 3, 4, 5]), 1);
+        for (shape, flip_idx, fresh) in [
+            ([4, 3], None, true),
+            ([6, 2], None, false),
+            ([6, 2], Some(vec![1, 0, 2, 3, 4, 5]), false),
+            ([6, 2], Some(vec![0, 1, 3, 2, 4, 5]), true),
+        ] {
+            let target = model(shape, flip_idx, 2);
+            let (out, hidden) = ("kpt.p3.out.weight", "kpt.p3.conv0.conv.weight");
+            let before = value(&target, out);
+            let copied = transfer::<Pose>(&source, &target).unwrap();
+            assert_eq!(copied, target.named_tensors().len() - if fresh { 6 } else { 0 }, "{shape:?}");
+            assert_eq!(value(&target, out), if fresh { before } else { value(&source, out) }, "{shape:?}");
+            assert_eq!(value(&target, hidden), value(&source, hidden), "{shape:?}");
+        }
     }
 
     #[test]

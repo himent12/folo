@@ -150,14 +150,15 @@ impl TaskFile {
 
     /// `folo describe MODEL.folo`: the keys of a detector's summary that apply, the task, and the settings of its head.
     pub(crate) fn describe(&self) -> Value {
-        let (meta, config) = (self.meta(), &self.meta().config);
+        let meta = self.meta();
         let mut summary = json!({
             "path": record_path(&self.path), "task": self.task.name, "arch": meta.arch, "kind": meta.kind.as_str(),
             "imgsz": self.imgsz(), "classes": self.classes(), "dtype": meta.dtype.as_str(), "fused": meta.fused,
             "packed": self.file.is_packed(), "ema": self.file.has_ema(), "metrics": meta.metrics,
         });
-        for (key, value) in config.as_object().into_iter().flatten() {
-            if !matches!(key.as_str(), "family" | "spec" | "arch" | "classes" | "imgsz" | "detector") {
+        for (key, value) in meta.config.as_object().into_iter().flatten() {
+            // A setting never replaces one of the keys above.
+            if !matches!(key.as_str(), "family" | "spec" | "detector") && summary.get(key).is_none() {
                 summary[key] = value.clone();
             }
         }
