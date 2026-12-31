@@ -575,6 +575,12 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
         write_run(&home, id, &data, None, Some(&train));
     }
 
+    // A run continued from the checkpoint of `folo train` with settings that the run API does not have.
+    let mut continued = folo_vision::TrainConfig::for_arch("folo-n");
+    (continued.epochs, continued.nbs, continued.clip_grad_norm) = (3, 16, 1.0);
+    (continued.augment.degrees, continued.loss.cls_gain) = (5.0, 0.7);
+    write_run(&home, "run_continued", &data, None, Some(&serde_json::to_value(&continued).unwrap()));
+
     // folo2 legacy, transfer, current, optimizer mismatch, wd_eff, and named lr.
     let base_cfg = json!({ "dataset_id": "ds_legacy", "epochs": 3, "imgsz": 64 });
     let mut legacy = folo_vision::TrainConfig { arch: "folo2-n".into(), ..Default::default() };
@@ -621,14 +627,16 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
 
     let (app, _) = Http::real_cpu(&home);
     let legacy_recipe = [
-        "musgd.geo=legacy",
+        "weight_decay=0.0005",
+        "o2o_keeps_tal=false",
+        "loss.box_gain=7.5",
         "loss.tal.eps_free=false",
         "loss.box_loss=ciou",
-        "loss.box_gain=7.5",
         "loss.dfl_ot_weight=0",
+        "musgd.ortho=ns5",
+        "musgd.geo=legacy",
         "decoupled_wd=false",
         "cautious_wd=false",
-        "weight_decay=0.0005",
     ];
     let mut want_legacy = legacy_recipe.to_vec();
     want_legacy.extend(["auto_rule=3", "warmup_floor=100"]);
@@ -643,9 +651,17 @@ async fn cli_reproduction_recipes_for_legacy_transfer_and_folo2() {
     );
     assert!(sets(&cli(&app, "run_new_ft").await).is_empty());
 
-    assert_eq!(sets(&cli(&app, "run_tuned").await), ["auto_rule=4"]);
-    assert_eq!(sets(&cli(&app, "run_custom").await), ["auto_rule=4", "musgd.muon=0.3", "musgd.sgd=0.7"]);
-    assert!(sets(&cli(&app, "run_scratch").await).is_empty());
+    // Their `musgd` has no `ortho`: they trained before it existed, with `ns5`.
+    assert_eq!(sets(&cli(&app, "run_tuned").await), ["musgd.ortho=ns5", "auto_rule=4"]);
+    assert_eq!(
+        sets(&cli(&app, "run_custom").await),
+        ["musgd.ortho=ns5", "auto_rule=4", "musgd.muon=0.3", "musgd.sgd=0.7"]
+    );
+    assert_eq!(sets(&cli(&app, "run_scratch").await), ["musgd.ortho=ns5"]);
+    assert_eq!(
+        sets(&cli(&app, "run_continued").await),
+        ["nbs=16", "clip_grad_norm=1", "augment.degrees=5", "loss.cls_gain=0.7"]
+    );
 
     let c1 = cli(&app, "run_v2_legacy_scratch").await;
     let s1 = sets(&c1);

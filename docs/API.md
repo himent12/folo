@@ -962,10 +962,11 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   fine-tune's scaled EMA); an `auto` rule-5+ run that trained from pretrained
   weights (`transfer`) but whose command has no `--weights` (a run continued from an imported checkpoint) ends with
   `--set auto_rule=4` (and `--set musgd.muon=.. --set musgd.sgd=..` when its weights were not the defaults), which
-  resolves the same optimizer with `lr0 = 0.01` and the MuSGD step weights it used (docs/MODEL.md §8.2); and any
-  `folo-*` or `folo2-*` run whose recorded unified recipe keys (`musgd.geo`, `loss.tal.eps_free`, `loss.box_loss`,
-  `loss.box_gain`, `loss.dfl_ot_weight`, `decoupled_wd`, `cautious_wd`, `weight_decay`, or explicit `wd_eff`) differ
-  from current defaults pins each difference with `--set` (docs/MODEL.md §11.5).
+  resolves the same optimizer with `lr0 = 0.01` and the MuSGD step weights it used (docs/MODEL.md §8.2). Every other
+  recorded setting that a new run would not take is pinned with `--set` too, such as `nbs` or `loss.box_loss`: because
+  a default has changed since (docs/MODEL.md §11.5), or because the run continued a checkpoint of `folo train --set`.
+  Left out are settings that depend on the machine (`workers`, and the `val_batch` that auto-batch chose) and
+  `trackers`, as a webhook's address can hold a secret.
   A run whose optimizer this
   server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a command that would train `auto`. `cli` is quoted for PowerShell,
   as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled

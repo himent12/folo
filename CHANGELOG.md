@@ -8,6 +8,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ### Fixed
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
+- The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded
+  settings, such as `nbs`, `clip_grad_norm` and `musgd.ortho`. This changed the training when repeating older runs, or
+  runs continued from a checkpoint of `folo train --set` ([docs/API.md](docs/API.md)).
 
 ### Changed
 - `f16` inference and `folo serve` / `folo mcp` runs with `amp` use the GPU's tensor cores by default on NVIDIA
