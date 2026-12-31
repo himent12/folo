@@ -1,4 +1,4 @@
-# scripts: install and build scripts
+# scripts: install, build and weight conversion scripts
 
 | file | what it does | who runs it |
 |---|---|---|
@@ -7,6 +7,7 @@
 | [`build_wheel.py`](build_wheel.py) | packs `python/folo`, the `folo-ffi` library and the `folo` program into a Python wheel, and checks one; tests in [`test_build_wheel.py`](test_build_wheel.py) | `release.yml`, job `wheel`; `wheels.yml` runs the tests |
 | [`build-wasm.sh`](build-wasm.sh) | builds `folo-wasm` into `apps/studio/public/folo-wasm/` | `wasm.yml`; `release.yml`, job `web` (with `--locked`); developers before building Studio |
 | [`build-wasm.ps1`](build-wasm.ps1) | the same for PowerShell on Windows | developers |
+| [`convert_backbone.py`](convert_backbone.py) | converts a pretrained ConvNeXt or DINOv2 checkpoint into a `.folo` file for `folo train --weights` | anyone who trains `folo2-*` with `--recipe convnext` or `--recipe vit` |
 
 Releases and what the workflow builds: [docs/RELEASE.md](../docs/RELEASE.md). The browser module:
 [docs/WASM.md](../docs/WASM.md).
@@ -100,3 +101,28 @@ exactly the `wasm-bindgen` version in `Cargo.lock`, on `PATH` or in `$FOLO_TOOLS
 the `cargo install wasm-bindgen-cli --version <version> --locked` command. `CARGO_TARGET_DIR` is honoured.
 
 [Back to the repository README](../README.md)
+
+## convert_backbone.py
+
+Writes the backbone tensors of a pretrained network under their FOLO names. `folo train --weights` loads them and starts
+the rest of the detector fresh.
+
+```sh
+python scripts/convert_backbone.py --backbone convnext_s --output convnext_s.folo      # downloads the default model
+python scripts/convert_backbone.py --backbone dinov2_b_reg4 --scale l --output dinov2_b_reg4.folo
+python scripts/convert_backbone.py --backbone convnext_t --checkpoint model.safetensors --license Apache-2.0 --output t.folo
+folo train --data coco.yaml --model folo2-l --recipe convnext --weights convnext_s.folo
+```
+
+- `--backbone`: `convnext_t`, `convnext_s`, `convnext_b`, or a ViT backbone such as `dinov2_s_reg4`, `dinov2_b_reg4` or
+  `dinov2_l_reg4`.
+- ConvNeXt files may use the names of HuggingFace `transformers` or of `timm`. ViT files go through
+  [`bench/distill/convert_dinov2_backbone.py`](../bench/distill/convert_dinov2_backbone.py), which also resamples the
+  patch and position embeddings.
+- A tensor that is missing, unexpected or has another shape stops the conversion. Downloads must have an Apache-2.0 or
+  MIT model card; for a local file, `--license` records the licence (default `unknown`).
+- The ImageNet normalisation is folded into the first convolution, because FOLO feeds RGB in `[0, 1]`.
+  `--no-fold-imagenet-norm` turns that off.
+- Needs NumPy. A download also needs `huggingface_hub`, and a `.bin` or `.pth` file needs PyTorch.
+
+Tests: `python -m unittest discover -s scripts -p "test_*.py"`.
