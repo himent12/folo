@@ -100,6 +100,11 @@ cached_bytes!(pub(crate) drive_omni_bytes, {
     build_omni(cfg, space, 71, 73)
 });
 
+cached_bytes!(unnamed_omni_bytes, {
+    let space = arena_space();
+    build_omni(arena_cfg(space.size()).with_class_names(Vec::new()), space, 11, 113)
+});
+
 pub(crate) fn latent_omni_and_vae_bytes() -> (Vec<u8>, Vec<u8>) {
     static P: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
     P.get_or_init(|| {
@@ -315,6 +320,11 @@ fn omni_detect_step_snapshots_and_temporal_parity() {
                 && (g.y2 - w.bbox.y2).abs() < 1e-5
         );
     }
+    let class = out.boxes[0].class;
+    let one = format!(r#"{{"conf":0.01,"iou":0.7,"classes":[{class}],"agnosticNms":true}}"#);
+    let one = detect_rt(&rt, &rgba, 32, 32, from_json(&one)).boxes;
+    assert!(one[0] == out.boxes[0] && one.iter().all(|b| b.class == class));
+    assert!(block_on(rt.detect_rgba(&rgba, 32, 32, from_json(r#"{"classes":["nothing"]}"#))).is_err());
     assert_boxes_valid_in_bounds(
         &detect_rt(&rt, &pattern_rgba(64, 48, 17), 64, 48, from_json(r#"{"conf":0.01}"#)).boxes,
         64,
@@ -574,4 +584,27 @@ fn p2_head_load_step_detect_and_anticipate() {
     );
     assert!(t_out.used_prior && !t_out.detections.is_empty());
     assert_eq!(anticipate_rt(&rt, 2, from_json(r#"{"conf":0.05}"#)).steps.len(), 2);
+}
+
+#[test]
+fn classes_of_a_model_without_names_are_ids_and_apply_before_max_det() {
+    let rgba = pattern_rgba(32, 32, 17);
+    let loaders = [(load_cpu as fn(&[u8]) -> OmniRuntime, true), (load_gpu, has_gpu())];
+    for (load, _) in loaders.into_iter().filter(|l| l.1) {
+        let rt = load(&unnamed_omni_bytes());
+        let run = |json: &str| detect_rt(&rt, &rgba, 32, 32, from_json(json)).boxes;
+        let all = run(r#"{"conf":0,"maxDet":100}"#);
+        assert!(all.iter().all(|b| b.name == b.class.to_string()));
+        let mut outranked = 0;
+        for class in 0..3 {
+            let best: Vec<_> = all.iter().filter(|b| b.class == class).take(1).cloned().collect();
+            for one in [format!("{class}"), format!("\"{class}\"")] {
+                assert_eq!(run(&format!(r#"{{"conf":0,"maxDet":1,"classes":[{one}]}}"#)), best, "{one}");
+            }
+            outranked += usize::from(best.first().is_some_and(|b| *b != all[0]));
+        }
+        assert!(outranked > 0, "needs boxes of two classes: {all:?}");
+        let unknown = block_on(rt.detect_rgba(&rgba, 32, 32, from_json(r#"{"classes":[3]}"#)));
+        assert_eq!(unknown.err().unwrap(), "classes: the model has no class 3, its ids are below 3");
+    }
 }

@@ -19,7 +19,7 @@ use folo_vision::nms::{
 };
 use folo_vision::{HeadOutput, PredictConfig, Timing};
 
-use super::{Detector, Instant, TimingAcc, ms};
+use super::{Detector, Instant, TimingAcc, ms, picking};
 use crate::runtime::TensorDownloadBatch;
 
 /// Records per image in the first async GPU candidate download (`folo_vision`'s `CANDIDATE_READBACK`).
@@ -155,6 +155,8 @@ impl Detector {
             res?
         };
 
+        let max_det = nms.max_det;
+        let nms = &*picking(nms, det_out.head.mode);
         // Keep quality fusion, thresholding, DFL stats, and edge refinement on the same path as native prediction.
         let gpu_cands = self.try_gpu_candidates(
             ctx,
@@ -274,6 +276,7 @@ impl Detector {
                 (raw_dets, inf, t2)
             }
         };
+        raw_dets.iter_mut().for_each(|dets| dets.truncate(max_det));
 
         if refine_edges {
             let options = folo_vision::EdgeRefineOptions {

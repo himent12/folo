@@ -54,7 +54,7 @@ define_detect_options! {
         pub merge_threshold: f32 = defaults.merge_threshold,
         /// Cross-tile box fusion rule: `"vote"` (default), `"none"`, `"dfl"`, or `"sebf"`.
         pub merge_fusion: BoxFusion = defaults.merge_fusion,
-        /// Merge overlapping detections across different classes (default `false`).
+        /// Merge overlapping detections across different classes (default `false`; `agnosticNms` does this too).
         pub class_agnostic: bool = defaults.class_agnostic,
     }
 }
@@ -81,7 +81,7 @@ impl TileDetectOptions {
             merge_metric: self.merge_metric,
             merge_threshold: self.merge_threshold,
             merge_fusion: self.merge_fusion,
-            class_agnostic: self.class_agnostic,
+            class_agnostic: self.class_agnostic || self.agnostic_nms,
             max_det: self.max_det,
         };
         tile_cfg.validate().map_err(err)?;

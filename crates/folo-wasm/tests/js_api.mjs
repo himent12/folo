@@ -5,11 +5,13 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const pkg = resolve(process.argv[2] ?? join(repo, "apps/studio/public/folo-wasm"));
-const { default: init, FoloOmni, FoloTracker, FoloWorld } = await import(pathToFileURL(join(pkg, "folo_wasm.js")));
-await init({ module_or_path: readFileSync(join(pkg, "folo_wasm_bg.wasm")) });
+const folo = await import(pathToFileURL(join(pkg, "folo_wasm.js")));
+const { FoloDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld, inspectModelTask } = folo;
+await folo.default({ module_or_path: readFileSync(join(pkg, "folo_wasm_bg.wasm")) });
 
 const box = (o = {}) => ({ class: 1, name: "a", score: 0.9, x1: 10, y1: 10, x2: 50, y2: 60, ...o });
 const far = (o = {}) => box({ x1: 200, x2: 260, ...o });
@@ -134,6 +136,105 @@ test("invalid boxes are reported by index, after every box was read", () => {
   const [b, reads] = counted(far(), "x1", 200);
   assert.match(message([box({ class: "1" }), b]), /^update: invalid detection boxes: invalid type: string/);
   assert.equal(reads.n, 1);
+});
+
+test("a tracker takes the options of its own kind", () => {
+  const config = (options) => new FoloTracker(options).config();
+  assert.equal(config().kind, "bytetrack");
+  assert.equal(config().gmc, undefined);
+  const bot = config({ kind: "botsort", withReid: true, proximityIou: 0.25 });
+  assert.deepEqual([bot.kind, bot.gmc, bot.withReid, bot.proximityIou], ["botsort", "sparse_block_flow", true, 0.25]);
+  const oc = config({ kind: "ocsort", deltaT: 5, useLowScores: true });
+  assert.deepEqual([oc.kind, oc.gmc, oc.deltaT, oc.useLowScores], ["ocsort", "none", 5, true]);
+  for (const [options, error] of [
+    [{ kind: "sort" }, /invalid options: .*sort/],
+    [{ deltaT: 3 }, /deltaT is not an option of the bytetrack tracker/],
+    [{ kind: "ocsort", withReid: true }, /withReid is not an option of the ocsort tracker/],
+    [{ kind: "ocsort", deltaT: 0 }, "invalid options: deltaT must be an integer in 1..=1000, got 0"],
+    [{ kind: "ocsort", inertia: 1.5 }, "invalid options: inertia must be finite and in [0, 1], got 1.5"],
+    [{ kind: "botsort", gmc: "orb" }, /invalid options: .*orb/],
+  ]) {
+    assert.throws(() => config(options), typeof error === "string" ? { message: error } : error, JSON.stringify(options));
+  }
+});
+
+test("a tracker reads the frame only if it uses frames", () => {
+  const frame = { data: new Uint8ClampedArray(64 * 48 * 4).fill(90), width: 64, height: 48 };
+  const plain = new FoloTracker();
+  assert.equal(plain.info().usesFrames, false);
+  const [unread, reads] = counted({ width: 64, height: 48 }, "data", new Error("read"));
+  assert.equal(plain.update([box()], unread).length, 1);
+  assert.equal(reads.n, 0);
+
+  const bot = new FoloTracker({ kind: "botsort" });
+  assert.equal(bot.info().usesFrames, true);
+  assert.deepEqual(bot.update([box()], frame).map((b) => b.track_id), [1]);
+  assert.deepEqual(bot.update([box({ x1: 12 })], frame.data, 64, 48).map((b) => b.track_id), [1]);
+  assert.deepEqual(bot.update([box({ x1: 14 })]).map((b) => b.track_id), [1], "a frame without an image");
+  assert.throws(() => bot.update([box()], frame.data), Error);
+  assert.throws(() => bot.update([box()], { ...frame, height: 47 }), /expected 12032 RGBA bytes/);
+  assert.equal(bot.info().frameId, 3, "a call that throws leaves the tracker as it was");
+});
+
+test("boxes of segmentation and pose results are tracked as they are", () => {
+  const outline = Array.from({ length: 30_000 }, (_, i) => i % 97);
+  const mask = { area: 900.5, polygons: [outline, [1, 2, 3, 4, 5, 6]] };
+  const plain = update([box(), far()]);
+  assert.deepEqual(update([box(mask), far(mask)]), plain);
+  assert.deepEqual(update([box({ rle: { size: [60, 50], counts: outline } }), far()]), plain);
+  assert.deepEqual(update([box({ keypoints: Array(17).fill([20, 30, 0.9]) }), far()]), plain);
+
+  class Box {
+    constructor(o) {
+      Object.assign(this, o);
+    }
+  }
+  const foreign = runInNewContext("(json) => JSON.parse(json)");
+  for (const form of [
+    (b) => new Box(b),
+    (b) => Object.assign(Object.create(null), b),
+    (b) => foreign(JSON.stringify(b)),
+    (b) => ({ toJSON: () => b }),
+  ]) {
+    assert.deepEqual(update([form(box(mask)), form(far(mask))]), plain, String(form));
+  }
+  assert.deepEqual(update(Object.assign([], { toJSON: () => [box(mask), far(mask)] })), plain);
+  assert.equal(message(Object.assign([], { toJSON: () => "boxes" })), "update: expected an array of detection boxes");
+});
+
+/** A `.folo` file with these metadata and no weights. */
+const file = (metadata, rest = 0) => {
+  const header = new TextEncoder().encode(JSON.stringify({ __metadata__: metadata }));
+  const bytes = new Uint8Array(8 + header.length + rest);
+  new DataView(bytes.buffer).setBigUint64(0, BigInt(header.length), true);
+  bytes.set(header, 8);
+  return bytes;
+};
+const described = { "folo.format": "1", "folo.kind": "weights", "folo.arch": "folo-n", "folo.config": '{"family":"any","spec":1}' };
+const task = (name, rest) => file({ ...described, "folo.task": name }, rest);
+
+test("inspectModelTask reads the header and nothing else", () => {
+  for (const name of ["segment", "pose", "world", "omni", "obb"]) assert.equal(inspectModelTask(task(name)), name);
+  const big = task("segment", 64 << 20);
+  assert.equal(inspectModelTask(big.buffer), "segment");
+  assert.equal(inspectModelTask(big.subarray(0, big.length - 1)), "segment");
+  const shifted = new Uint8Array(big.length + 3);
+  shifted.set(task("pose"), 3);
+  assert.equal(inspectModelTask(shifted.subarray(3)), "pose");
+  for (const bad of [new Uint8Array(0), new Uint8Array(64).fill(255), task("pose").slice(0, 20)]) {
+    assert.throws(() => inspectModelTask(bad), /^Error: inspectModelTask: not a \.folo file/);
+  }
+  assert.throws(() => inspectModelTask("model.folo"), Error);
+});
+
+test("loading a model with the wrong class names the right one", async () => {
+  const options = { backend: "cpu" };
+  const error = (is, want, use) => ({
+    message: `this .folo file holds a \`${is}\` model, not a \`${want}\` model; load it with ${use}`,
+  });
+  await assert.rejects(FoloDetector.load(task("segment"), options), error("segment", "detect", "FoloSegmenter"));
+  await assert.rejects(FoloSegmenter.load(task("pose"), options), error("pose", "segment", "FoloPoseEstimator"));
+  await assert.rejects(FoloPoseEstimator.load(task("omni"), options), error("omni", "pose", "FoloOmni"));
 });
 
 test("auto loading rejects bytes that are not a .folo file without asking for a WebGPU adapter", async () => {

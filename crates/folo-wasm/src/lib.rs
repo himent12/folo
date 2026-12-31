@@ -1,22 +1,30 @@
-//! FOLO detectors, ByteTrack multi-object tracking, interactive world models, and unified FOLO-Omni
-//! Vision + World models in the browser: [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/)
-//! bindings over `folo-vision`'s predictor (`folo-*` and `folo2-*`), `ByteTracker`, `folo-world`'s
-//! [`folo_world::RolloutEngine`], and `folo-omni`'s [`folo_omni::OmniRolloutEngine`] /
+//! FOLO detectors, instance segmentation, pose estimation, multi-object tracking, interactive world models, and
+//! unified FOLO-Omni Vision + World models in the browser:
+//! [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) bindings over `folo-vision`'s predictor (`folo-*` and
+//! `folo2-*`), task models and trackers, `folo-world`'s [`folo_world::RolloutEngine`], and `folo-omni`'s [`folo_omni::OmniRolloutEngine`] /
 //! [`folo_omni::TemporalDetectEngine`] / [`folo_omni::OmniPlanner`], running on WebGPU (`folo-gpu`) or
 //! the wasm CPU backend (`folo-core`, SIMD128).
 //!
 //! The JS API (docs/WASM.md):
 //!
 //! ```js
-//! import init, { FoloDetector, FoloOmni, FoloTracker, FoloWorld, hasWebGpu } from "./folo-wasm/folo_wasm.js";
+//! import init, {
+//!   FoloDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld, hasWebGpu, inspectModelTask,
+//! } from "./folo-wasm/folo_wasm.js";
 //! await init();
 //! const det = await FoloDetector.load(bytes, { backend: "auto" }); // "auto" | "webgpu" | "cpu"
 //! const res = await det.detect(imageData, undefined, undefined, { preset: "balanced", conf: 0.25 });
 //! const prof = await det.profile({ budgetMs: 33.3 });
 //! const tiled = await det.detectTiled(imageData, undefined, undefined, { tileSize: 640, overlap: 0.2 });
 //! const tta = await det.detectTta(imageData, undefined, undefined, { hflip: true, scales: [0.83, 1.0, 1.17] });
-//! const tracker = new FoloTracker({ highThresh: 0.5, lowThresh: 0.1, trackBuffer: 30 });
-//! const tracks = tracker.update(res.boxes);
+//! const cars = await det.detect(imageData, undefined, undefined, { classes: ["car", 7], agnosticNms: true });
+//! const tracker = new FoloTracker({ kind: "botsort", highThresh: 0.5, lowThresh: 0.1, trackBuffer: 30 });
+//! const tracks = tracker.update(res.boxes, imageData); // kind: "bytetrack" (default) | "botsort" | "ocsort"
+//! const task = inspectModelTask(taskBytes); // "detect" | "segment" | "pose" | "world" | "omni" | ..
+//! const seg = await FoloSegmenter.load(segmentBytes, { backend: "auto" });
+//! const masks = await seg.predict(imageData, undefined, undefined, { masks: "polygons" }); // or "rle"
+//! const pose = await FoloPoseEstimator.load(poseBytes, { backend: "auto" });
+//! const people = await pose.predict(imageData); // boxes[i].keypoints: [[x, y, visibility], ..]
 //! const world = await FoloWorld.load(worldBytes, { backend: "auto", precision: "auto" });
 //! const initRgba = world.resetEnv("arena", 42);
 //! const step = await world.step(1);
@@ -26,7 +34,7 @@
 //! // res: docs/API.md's /api/predict response (including `effective`), plus `backend`
 //! ```
 //!
-//! The logic lives in [`detector`], [`tracker`], [`world`], and [`omni`], which have no `wasm-bindgen`
+//! The logic lives in [`detector`], [`tasks`], [`tracker`], [`world`], and [`omni`], which have no `wasm-bindgen`
 //! types and are tested natively.
 
 pub mod detector;
@@ -35,7 +43,10 @@ pub mod omni;
 mod omni_js;
 mod runtime;
 mod simd;
+pub mod tasks;
+mod tasks_js;
 pub mod tracker;
+mod ts_tasks;
 mod ts_types;
 pub mod world;
 mod world_js;
@@ -46,12 +57,13 @@ use js_sys::Promise;
 use wasm_bindgen::prelude::*;
 
 pub use detector::{
-    Backend, BackendChoice, DetectOptions, DetectResult, Detector, DetectorInfo, FrameFitMode, LoadOptions,
-    MAX_BROWSER_TILES, Precision, ProfileOptions, ProfileResult, TileDetectOptions, TtaDetectOptions,
+    Backend, BackendChoice, ClassRef, DetectOptions, DetectResult, Detector, DetectorInfo, FrameFitMode,
+    LoadOptions, MAX_BROWSER_TILES, Precision, ProfileOptions, ProfileResult, TileDetectOptions,
+    TtaDetectOptions,
 };
 use js_util::{
-    byte_view, bytes_of, extract_rgba_source, js_err, js_present, parse_options, parse_track_boxes,
-    parse_track_options, to_js,
+    ImageCall, bytes_of, js_err, js_present, parse_options, parse_track_boxes, parse_track_options,
+    prepare_rgba_input, to_js,
 };
 pub use omni::{
     MAX_OMNI_ANTICIPATE_EVALS, MAX_OMNI_ANTICIPATE_HORIZON, MAX_OMNI_SNAPSHOTS, MAX_OMNI_SNAPSHOTS_CAP,
@@ -61,8 +73,14 @@ pub use omni::{
 };
 pub use omni_js::FoloOmni;
 use runtime::{PooledBytes, RgbaPool};
+pub use tasks::{
+    MaskFormat, MaskRle, PoseBox, PoseEstimator, PoseResult, SegmentBox, SegmentOptions, SegmentResult,
+    Segmenter, TaskInfo, TaskOptions, TaskResult, inspect_model_task,
+};
+pub use tasks_js::{FoloPoseEstimator, FoloSegmenter};
 pub use tracker::{
-    TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig, TrackerInfo, TrackerOptions,
+    BotSortSettings, OcSortSettings, TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig,
+    TrackerInfo, TrackerOptions,
 };
 pub use world::{
     MAX_WORLD_SNAPSHOTS, WorldActionValue, WorldInfo, WorldLoadOptions, WorldNoiseMode,
@@ -121,57 +139,6 @@ pub struct FoloDetector {
 }
 
 impl FoloDetector {
-    /// Validate JS arguments and copy RGBA pixels into a pooled WASM buffer synchronously before any `.await`.
-    fn prepare_rgba_call<O: serde::de::DeserializeOwned + Default>(
-        &self,
-        image: JsValue,
-        width: Option<JsValue>,
-        height: Option<JsValue>,
-        options_: Option<JsValue>,
-        op: &str,
-    ) -> Result<(PooledBytes, u32, u32, O), JsValue> {
-        let (data, w, h, expected) = extract_rgba_source(&image, width.as_ref(), height.as_ref(), op)?;
-        let (view, byte_len) = byte_view(&data, op)?;
-        let len_err = |got: usize| {
-            js_err(format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {got}"))
-        };
-        if byte_len != expected {
-            return Err(len_err(byte_len));
-        }
-        let opts: O = parse_options(options_.as_ref())?;
-        let mut pooled = self.pool.take(expected).map_err(|e| js_err(format!("{op}: {e}")))?;
-        if let Some(view) = view {
-            if view.length() as usize != expected {
-                return Err(len_err(view.length() as usize));
-            }
-            view.copy_to(&mut pooled.buf);
-        }
-        Ok((pooled, w, h, opts))
-    }
-
-    fn run_rgba_call<O, F, Fut>(
-        &self,
-        image: JsValue,
-        width: Option<JsValue>,
-        height: Option<JsValue>,
-        options_: Option<JsValue>,
-        op: &str,
-        run: F,
-    ) -> Promise
-    where
-        O: serde::de::DeserializeOwned + Default + 'static,
-        F: FnOnce(Rc<Detector>, PooledBytes, u32, u32, O) -> Fut + 'static,
-        Fut: std::future::Future<Output = Result<DetectResult, String>> + 'static,
-    {
-        let prepared = self.prepare_rgba_call::<O>(image, width, height, options_, op);
-        let inner = self.inner.clone();
-        wasm_bindgen_futures::future_to_promise(async move {
-            let (rgba, w, h, opts) = prepared?;
-            let res = run(inner, rgba, w, h, opts).await.map_err(js_err)?;
-            to_js(&res)
-        })
-    }
-
     fn prepare_profile_call(
         &self,
         image_or_opts: Option<JsValue>,
@@ -195,8 +162,8 @@ impl FoloDetector {
             let opts: ProfileOptions = parse_options(Some(&first))?;
             return Ok((None, opts));
         }
-        let (rgba, w, h, opts) =
-            self.prepare_rgba_call::<ProfileOptions>(first, width, height, options_, "profile")?;
+        let call = ImageCall { image: first, width, height, options: options_ };
+        let (rgba, w, h, opts) = call.read("profile", &self.pool)?;
         Ok((Some((rgba, w, h)), opts))
     }
 }
@@ -236,13 +203,11 @@ impl FoloDetector {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        self.run_rgba_call::<DetectOptions, _, _>(
-            image,
-            width,
-            height,
-            options_,
+        let inner = self.inner.clone();
+        ImageCall { image, width, height, options: options_ }.run(
             "detect",
-            |inner, rgba, w, h, opts| async move { inner.detect(&rgba.buf, w, h, opts).await },
+            &self.pool,
+            |rgba, w, h, opts| async move { inner.detect(&rgba.buf, w, h, opts).await },
         )
     }
 
@@ -256,13 +221,11 @@ impl FoloDetector {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        self.run_rgba_call::<TileDetectOptions, _, _>(
-            image,
-            width,
-            height,
-            options_,
+        let inner = self.inner.clone();
+        ImageCall { image, width, height, options: options_ }.run(
             "detectTiled",
-            |inner, rgba, w, h, opts| async move { inner.detect_tiled(&rgba.buf, w, h, opts).await },
+            &self.pool,
+            |rgba, w, h, opts| async move { inner.detect_tiled(&rgba.buf, w, h, opts).await },
         )
     }
 
@@ -276,13 +239,11 @@ impl FoloDetector {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        self.run_rgba_call::<TtaDetectOptions, _, _>(
-            image,
-            width,
-            height,
-            options_,
+        let inner = self.inner.clone();
+        ImageCall { image, width, height, options: options_ }.run(
             "detectTta",
-            |inner, rgba, w, h, opts| async move { inner.detect_tta(&rgba.buf, w, h, opts).await },
+            &self.pool,
+            |rgba, w, h, opts| async move { inner.detect_tta(&rgba.buf, w, h, opts).await },
         )
     }
 
@@ -311,34 +272,47 @@ impl FoloDetector {
     }
 }
 
-/// Stateful ByteTrack multi-object tracker for frame-by-frame browser detection streams.
+/// Stateful multi-object tracker (ByteTrack, BoT-SORT or OC-SORT) for frame-by-frame browser detection streams.
 /// Create with `new FoloTracker(options?)`; call `free()` to release it.
 #[wasm_bindgen]
 pub struct FoloTracker {
     inner: Tracker,
+    pool: Rc<RgbaPool>,
 }
 
 #[wasm_bindgen]
 impl FoloTracker {
-    /// Create a new ByteTrack multi-object tracker with optional configuration (`FoloTrackOptions`).
+    /// Create a new multi-object tracker with optional configuration (`FoloTrackOptions`).
     #[wasm_bindgen(constructor)]
     pub fn new(
         #[wasm_bindgen(unchecked_optional_param_type = "FoloTrackOptions")] options: Option<JsValue>,
     ) -> Result<FoloTracker, JsValue> {
         let opts = parse_track_options(options.as_ref())?;
         let inner = Tracker::new(opts).map_err(js_err)?;
-        Ok(FoloTracker { inner })
+        Ok(FoloTracker { inner, pool: Rc::default() })
     }
 
-    /// Advance the tracker by one frame with an array of detection boxes (`FoloBox[]` or `FoloTrackInputBox[]`)
-    /// and return all active confirmed tracked boxes sorted by ascending `track_id`.
+    /// Advance the tracker by one frame with an array of detection boxes (`FoloBox[]`, `FoloTrackInputBox[]`, or the
+    /// `boxes` of a segmentation or pose result) and return all active confirmed tracked boxes sorted by ascending
+    /// `track_id`. Pass the frame's image too if `info().usesFrames`: camera motion compensation and matching by
+    /// appearance need it, and are skipped for a frame without one. Other trackers do not read the image.
     #[wasm_bindgen(unchecked_return_type = "FoloTrackedBox[]")]
     pub fn update(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "FoloTrackInputBox[]")] boxes: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "FoloImage")] image: Option<JsValue>,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] width: Option<JsValue>,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] height: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
         let parsed = parse_track_boxes(&boxes)?;
-        let tracks = self.inner.update(&parsed);
+        let tracks = match js_present(image.as_ref()).filter(|_| self.inner.uses_frames()) {
+            Some(image) => {
+                let (rgba, w, h) =
+                    prepare_rgba_input(image, width.as_ref(), height.as_ref(), "update", &self.pool)?;
+                self.inner.update_with_frame(&parsed, &rgba.buf, w, h).map_err(js_err)?
+            }
+            None => self.inner.update(&parsed),
+        };
         to_js(&tracks)
     }
 

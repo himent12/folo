@@ -60,6 +60,28 @@ pub fn build_vae_bytes(cfg: WorldVaeConfig, seed: u64) -> Vec<u8> {
     write_world_vae_to_bytes(&vae, &WorldVaeMeta::new(cfg).unwrap(), None).unwrap()
 }
 
+/// Replaces the batch statistics and class outputs of a fresh model, so that boxes, classes, scores and what a task
+/// branch predicts differ from place to place, as after training. A fresh model predicts nearly the same everywhere.
+pub fn randomize(m: &dyn Module, seed: u64, v2: bool) {
+    let (_g, mut rng) = (no_grad(), Rng::seed(seed));
+    let var = if v2 { [0.1, 0.35] } else { [0.05, 0.25] };
+    for t in m.named_tensors() {
+        let class_output = (t.name.starts_with("head.cls.") && t.name.contains(".out."))
+            || (t.name.starts_with("head.o2o.") && t.name.contains(".cls.out."));
+        let [lo, hi] = match t.name.rsplit('.').next().unwrap() {
+            "running_mean" => [-0.2, 0.2],
+            "running_var" => var,
+            "bias" if class_output => [-0.2, 0.2],
+            "weight" if class_output => {
+                t.tensor.mul_scalar_assign(0.03).unwrap();
+                continue;
+            }
+            _ => continue,
+        };
+        t.tensor.copy_from(&Tensor::rand_uniform(t.tensor.dims(), lo, hi, &mut rng)).unwrap();
+    }
+}
+
 pub fn zero_cls_biases(m: &impl Module) {
     fill_named(m, 0.0, |n| {
         ((n.starts_with("head.cls.") || n.starts_with("head.o2o.")) && n.ends_with(".out.bias"))

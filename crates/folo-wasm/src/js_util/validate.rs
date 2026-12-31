@@ -32,6 +32,7 @@ pub(crate) fn reject_omitted_js_field(
                 );
             }
             "fitMode" => return Err("invalid options: fitMode must be \"stretch\" or \"letterbox\"".into()),
+            "classes" => return Err("invalid options: classes must be an array".into()),
             _ => {}
         }
     }
@@ -122,7 +123,7 @@ fn check_keys(
 pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(), String> {
     check_keys(
         map,
-        &["conf", "iou", "fusionIou", "iouRankBlend", "mergeThreshold", "mergeIou"],
+        &["conf", "iou", "fusionIou", "iouRankBlend", "mergeThreshold", "mergeIou", "maskThreshold"],
         ok_unit,
         "finite and in [0, 1]",
     )?;
@@ -144,6 +145,17 @@ pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(),
             {
                 return Err(format!("invalid options: scales[{i}] must be finite and positive, got {f}"));
             }
+        }
+    }
+    if let Some(v) = map.get("classes").filter(|v| !v.is_null()) {
+        let entries =
+            v.as_array().ok_or("invalid options: classes must be an array of class IDs and names")?;
+        let is_id = |v: &Value| v.as_f64().is_some_and(|f| is_int_in_range(f, 0.0, u32::MAX as f64, true));
+        if let Some(i) = entries.iter().position(|v| !v.is_string() && !is_id(v)) {
+            return Err(format!(
+                "invalid options: classes[{i}] must be a class ID or a class name, got {}",
+                entries[i]
+            ));
         }
     }
     if let Some(v) = map.get("perClassConf").filter(|v| !v.is_null()) {
@@ -180,7 +192,22 @@ pub(crate) fn validate_track_option_f64_ranges(map: &Map<String, Value>) -> Resu
         check_f64_unit_closed(map, "lowThresh")?,
         check_f64_unit_closed(map, "newTrackThresh")?,
     );
-    check_keys(map, &["matchIou", "secondMatchIou", "tentativeMatchIou"], ok_unit, "finite and in [0, 1]")?;
+    check_keys(
+        map,
+        &[
+            "matchIou",
+            "secondMatchIou",
+            "tentativeMatchIou",
+            "proximityIou",
+            "appearanceDist",
+            "appearanceMomentum",
+            "duplicateIou",
+            "inertia",
+        ],
+        ok_unit,
+        "finite and in [0, 1]",
+    )?;
+    check_bounded_int(map, "deltaT", 1000)?;
     let eff_high = high.unwrap_or(0.5);
     if let Some(l) = low
         && l > eff_high
@@ -274,8 +301,4 @@ pub(crate) fn finish_track_boxes(items: Vec<ParsedBox>) -> Result<Vec<TrackInput
             }
         })
         .collect()
-}
-
-pub(crate) fn parse_track_boxes_json(items: Vec<Value>) -> Result<Vec<TrackInputBox>, String> {
-    finish_track_boxes(items.into_iter().map(ParsedBox::Json).collect())
 }

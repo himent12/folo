@@ -1,11 +1,15 @@
-//! Native integration tests for `folo-wasm`'s stateful ByteTrack [`Tracker`].
+//! Native integration tests for `folo-wasm`'s stateful multi-object [`Tracker`].
 
 mod common;
 
 use folo_core::rng::Rng;
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
+use folo_vision::track::{
+    BotSortConfig, FrameContext, GmcMethod, MultiObjectTracker, OcSortConfig, TrackerConfig, TrackerKind,
+};
 use folo_vision::{ByteTracker, FoloV2Config, FoloV2Model, TrackConfig};
+use folo_wasm::detector::rgba_to_image;
 use folo_wasm::{Detector, TrackInputBox, TrackStateLabel, Tracker, TrackerOptions};
 
 use common::{block_on, from_json, rgba_gradient, save_to_bytes, sorted_json_keys, zero_cls_biases};
@@ -207,4 +211,171 @@ fn js_json_options_invalid_configs_and_folo2_pipeline() {
     for (a, b) in f1.iter().zip(&f2) {
         assert_eq!((a.track_id, a.age, b.age, a.hits, b.hits), (b.track_id, 1, 2, 1, 2));
     }
+}
+
+/// Frame `t` of a camera that moves right by 6 pixels per frame over a static scene of blocks: its pixels, and two
+/// objects of which the second is seen with a low score in every third frame.
+fn moving_camera(t: u32) -> (Vec<u8>, Vec<TrackInputBox>) {
+    let (w, h) = (160u32, 96u32);
+    let shade =
+        |x: u32, y: u32| ((x / 8).wrapping_mul(2_654_435_761) ^ (y / 8).wrapping_mul(3_266_489_917)) >> 24;
+    let rgba = (0..w * h).flat_map(|i| {
+        let v = shade(i % w + 6 * t, i / w) as u8;
+        [v, v.wrapping_mul(3), 255 - v, 9]
+    });
+    let at = |x: f32, score, class| {
+        let x = x - 6.0 * t as f32;
+        ibox(x, 20.0, x + 24.0, 70.0, score, class, None)
+    };
+    let second = if t % 3 == 2 { 0.3 } else { 0.8 };
+    (rgba.collect(), vec![at(60.0, 0.9, 0), at(110.0, second, 1)])
+}
+
+#[test]
+fn botsort_and_ocsort_match_folo_vision_with_and_without_frames() {
+    let track = TrackConfig { track_buffer: 5, ..Default::default() };
+    let bot =
+        BotSortConfig { track: track.clone(), with_reid: true, appearance_dist: 0.3, ..Default::default() };
+    let still =
+        BotSortConfig { track: track.clone(), gmc: GmcMethod::None, fuse_score: false, ..Default::default() };
+    let oc = OcSortConfig { track: track.clone(), delta_t: 2, inertia: 0.4, ..Default::default() };
+    let low = OcSortConfig { use_low_scores: true, gmc: GmcMethod::SparseBlockFlow, ..oc.clone() };
+    for (json, cfg, uses_frames) in [
+        (r#""kind":"botsort","withReid":true,"appearanceDist":0.3"#, TrackerConfig::BotSort(bot), true),
+        (r#""kind":"BoT-SORT","gmc":"none","fuseScore":false"#, TrackerConfig::BotSort(still), false),
+        (r#""kind":"ocsort","deltaT":2,"inertia":0.4"#, TrackerConfig::OcSort(oc), false),
+        (
+            r#""kind":"ocsort","deltaT":2,"inertia":0.4,"useLowScores":true,"gmc":"sparse_block_flow""#,
+            TrackerConfig::OcSort(low),
+            true,
+        ),
+        (r#""kind":null"#, TrackerConfig::ByteTrack(track), false),
+    ] {
+        let opts: TrackerOptions = from_json(&format!(r#"{{"trackBuffer":5,{json}}}"#));
+        assert_eq!(opts.to_tracker_config(), Ok(cfg.clone()), "{json}");
+        for with_frames in [false, true] {
+            let mut wasm = Tracker::new(opts.clone()).unwrap();
+            let mut native = MultiObjectTracker::new(cfg.clone()).unwrap();
+            assert_eq!(
+                (wasm.uses_frames(), wasm.info().uses_frames, wasm.config().kind),
+                (uses_frames, uses_frames, cfg.kind())
+            );
+            let mut seen = 0;
+            for t in 0..9 {
+                let (rgba, boxes) = moving_camera(t);
+                let dets: Vec<Detection> = boxes.iter().map(det).collect();
+                let (got, want) = if with_frames {
+                    let image = rgba_to_image(&rgba, 160, 96).unwrap();
+                    let frame = FrameContext::new().with_image(&image).unwrap();
+                    (
+                        wasm.update_with_frame(&boxes, &rgba, 160, 96).unwrap(),
+                        native.update_with(&dets, &frame).unwrap(),
+                    )
+                } else {
+                    (wasm.update(&boxes), native.update(&dets))
+                };
+                assert_eq!(got.len(), want.len(), "{json} {t}");
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(
+                        (g.track_id, g.age, g.hits, g.class, g.score),
+                        (w.track_id, w.age, w.hits, w.class_id, w.score)
+                    );
+                    assert_eq!(
+                        [g.x1, g.y1, g.x2, g.y2],
+                        [w.bbox.x1, w.bbox.y1, w.bbox.x2, w.bbox.y2],
+                        "{json} {t}"
+                    );
+                }
+                seen += got.len();
+            }
+            assert!(seen > 9, "{json}: only {seen} tracked boxes");
+
+            // A frame of the wrong size is refused, and the tracker goes on as if it had not come.
+            let before = wasm.info();
+            let (rgba, boxes) = moving_camera(9);
+            assert!(wasm.update_with_frame(&boxes, &rgba[4..], 160, 96).is_err());
+            assert_eq!(wasm.info(), before);
+        }
+    }
+}
+
+#[test]
+fn frames_of_a_moving_camera_keep_the_track() {
+    // A camera that turns fast: without its motion, the object seems to jump by more than its own width.
+    let shifted = |t: u32| {
+        let (rgba, _) = moving_camera(3 * t);
+        let x = 70.0 - 18.0 * t as f32;
+        (rgba, [ibox(x, 20.0, x + 16.0, 70.0, 0.9, 0, None)])
+    };
+    let ids = |with_frames: bool| -> Vec<u64> {
+        let mut tracker = Tracker::new(from_json(r#"{"kind":"botsort"}"#)).unwrap();
+        (0..3)
+            .flat_map(|t| {
+                let (rgba, boxes) = shifted(t);
+                let found = if with_frames {
+                    tracker.update_with_frame(&boxes, &rgba, 160, 96).unwrap()
+                } else {
+                    tracker.update(&boxes)
+                };
+                found.into_iter().map(|b| b.track_id)
+            })
+            .collect()
+    };
+    assert_eq!(ids(true), [1, 1, 1]);
+    assert_ne!(ids(false), [1, 1, 1]);
+}
+
+#[test]
+fn tracker_options_belong_to_their_algorithm() {
+    let config = |json: &str| serde_json::to_value(Tracker::new(from_json(json)).unwrap().config()).unwrap();
+    let shared = sorted_json_keys(&config("{}"));
+    assert_eq!(config("{}")["kind"], "bytetrack");
+    let own = |json: &str| -> Vec<String> {
+        sorted_json_keys(&config(json)).into_iter().filter(|k| !shared.contains(k)).collect()
+    };
+    assert_eq!(
+        own(r#"{"kind":"botsort"}"#),
+        [
+            "appearanceDist",
+            "appearanceMomentum",
+            "duplicateIou",
+            "fuseScore",
+            "gmc",
+            "proximityIou",
+            "withReid"
+        ]
+    );
+    assert_eq!(own(r#"{"kind":"ocsort"}"#), ["deltaT", "gmc", "inertia", "useLowScores"]);
+    assert_eq!(config(r#"{"kind":"botsort"}"#)["gmc"], "sparse_block_flow");
+    assert_eq!(config(r#"{"kind":"ocsort"}"#)["gmc"], "none");
+
+    for (json, message) in [
+        (r#"{"gmc":"none"}"#, "gmc is not an option of the bytetrack tracker"),
+        (r#"{"kind":"botsort","deltaT":3}"#, "deltaT is not an option of the botsort tracker"),
+        (r#"{"kind":"ocsort","withReid":false}"#, "withReid is not an option of the ocsort tracker"),
+    ] {
+        assert_eq!(Tracker::new(from_json(json)).unwrap_err(), message);
+    }
+    for bad in [
+        r#"{"kind":"ocsort","deltaT":0}"#,
+        r#"{"kind":"ocsort","inertia":1.5}"#,
+        r#"{"kind":"botsort","duplicateIou":-0.1}"#,
+        r#"{"kind":"botsort","matchIou":2}"#,
+    ] {
+        assert!(Tracker::new(from_json(bad)).is_err(), "{bad}");
+    }
+    common::assert_json_err_all::<TrackerOptions>(&[
+        r#"{"kind":"sort"}"#,
+        r#"{"kind":"botsort","gmc":"orb"}"#,
+    ]);
+    assert_eq!(from_json::<TrackerOptions>(r#"{"kind":"oc-sort"}"#).kind, TrackerKind::OcSort);
+
+    // OC-SORT leaves low scores out, so a name that comes with one is not learned either.
+    let mut tracker = Tracker::new(from_json(r#"{"kind":"ocsort"}"#)).unwrap();
+    tracker.update(&[ibox(10.0, 10.0, 50.0, 50.0, 0.9, 0, Some("cat"))]);
+    let out = tracker.update(&[
+        ibox(10.0, 10.0, 50.0, 50.0, 0.9, 0, None),
+        ibox(100.0, 10.0, 150.0, 50.0, 0.3, 0, Some("dog")),
+    ]);
+    assert_eq!((out.len(), out[0].name.as_str()), (1, "cat"));
 }

@@ -6,6 +6,7 @@
 #[macro_use]
 #[path = "../common/mod.rs"]
 mod common;
+mod classes;
 mod presets;
 
 use std::collections::BTreeMap;

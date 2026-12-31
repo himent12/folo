@@ -3,9 +3,12 @@
 import init, {
   FoloDetector,
   FoloOmni,
+  FoloPoseEstimator,
+  FoloSegmenter,
   FoloTracker,
   FoloWorld,
   hasWebGpu,
+  inspectModelTask,
   version,
   type FoloBackend,
   type FoloDetectResult,
@@ -36,6 +39,16 @@ import init, {
   type FoloOmniStepResult,
   type FoloOmniTemporalOptions,
   type FoloOmniTemporalResult,
+  type FoloKeypoint,
+  type FoloMaskRle,
+  type FoloModelTask,
+  type FoloPoseEstimatorInfo,
+  type FoloPoseOptions,
+  type FoloPoseResult,
+  type FoloSegmentOptions,
+  type FoloSegmentResult,
+  type FoloSegmenterInfo,
+  type FoloTaskLoadOptions,
   type FoloTileDetectOptions,
   type FoloTrackConfig,
   type FoloTrackOptions,
@@ -78,6 +91,8 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
     refineEdges: false,
     perClassConf: { 0: 0.35, 2: 0.6 },
     confInclusive: true,
+    classes: ["car", 7],
+    agnosticNms: true,
   });
   const r3 = await c.detect(img, undefined, undefined, { preset: "accurate", conf: 0.3, perClassConf: { 1: 0.4 } });
   const eff: FoloEffectiveInference | undefined = r1.effective;
@@ -159,6 +174,12 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   };
   const tracker = new FoloTracker(trackOpts);
   const defaultTracker = new FoloTracker();
+  const botSort = new FoloTracker({ kind: "botsort", gmc: "sparse_block_flow", fuseScore: true, withReid: true });
+  const ocSort = new FoloTracker({ kind: "ocsort", deltaT: 3, inertia: 0.2, useLowScores: true });
+  // @ts-expect-error no such tracker
+  const _badKind: FoloTrackOptions = { kind: "sort" };
+  if (botSort.info().usesFrames) botSort.update(r1.boxes, img);
+  botSort.update(r1.boxes, rgba, 64, 48);
   const tracks: FoloTrackedBox[] = tracker.update(r1.boxes);
   const cfg: FoloTrackConfig = tracker.config();
   const tinfo: FoloTrackerInfo = tracker.info();
@@ -166,6 +187,30 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   tracker.reset();
   tracker.free();
   defaultTracker.free();
+
+  const task: FoloModelTask = inspectModelTask(bytes);
+  const taskOpts: FoloTaskLoadOptions = { backend: "auto", modelId: "m_2", imgsz: 640, precision: "f16" };
+  // @ts-expect-error int8 is for detection models
+  const _badPrecision: FoloTaskLoadOptions = { precision: "int8" };
+  const seg: FoloSegmenter = await FoloSegmenter.load(bytes, taskOpts);
+  const segInfo: FoloSegmenterInfo = seg.info();
+  const segOpts: FoloSegmentOptions = { conf: 0.4, classes: ["person", 2], masks: "rle", maskThreshold: 0.5, maskSize: 1024 };
+  const seg1: FoloSegmentResult = await seg.predict(img);
+  const seg2 = await seg.predict(rgba, 64, 48, segOpts);
+  const outline: number[] | undefined = seg1.boxes[0]?.polygons?.[0];
+  const rle: FoloMaskRle | undefined = seg2.boxes[0]?.rle;
+  // @ts-expect-error presets are for detection
+  const _badPreset = seg.predict(img, undefined, undefined, { preset: "fast" });
+  const pose: FoloPoseEstimator = await FoloPoseEstimator.load(buffer);
+  const poseInfo: FoloPoseEstimatorInfo = pose.info();
+  const poseOpts: FoloPoseOptions = { iou: 0.6, maxDet: 20, perClassConf: { 0: 0.5 }, agnosticNms: true, rect: false };
+  const people: FoloPoseResult = await pose.predict(img, undefined, undefined, poseOpts);
+  const keypoint: FoloKeypoint | undefined = people.boxes[0]?.keypoints[0];
+  ocSort.update(seg1.boxes);
+  botSort.update(people.boxes, img);
+  void [task, _badKind, _badPrecision, _badPreset, segInfo.numProtos, poseInfo.kptShape[0], outline, rle?.size[1]];
+  void [keypoint?.[2], seg1.backend, people.timing.total_ms, seg.backend];
+  for (const model of [seg, pose, botSort, ocSort]) model.free();
 
   const worldOpts: WorldLoadOptions = {
     backend: "auto",
