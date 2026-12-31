@@ -240,6 +240,31 @@ Then, with `n` pixels in total and, for one class, `t` true pixels, `p` predicte
 
 The counts are exact, so the results do not depend on the batch size or the number of threads.
 
+## Depth metrics
+
+Implementation: `crates/folo-vision/src/depth/eval.rs` (`DepthEvaluator`). For an image with `n` usable pixels, predicted
+depth `p`, measured depth `t` and `d = ln(p) - ln(t)` (Eigen et al. 2014):
+
+| Metric | Definition |
+|---|---|
+| `abs_rel` | `mean(\|p - t\| / t)` |
+| `sq_rel` | `mean((p - t)² / t)` |
+| `rmse` | `sqrt(mean((p - t)²))` |
+| `rmse_log` | `sqrt(mean(d²))` |
+| `silog` | `100 sqrt(mean(d²) - mean(d)²)`, the scale-invariant log error of the KITTI benchmark |
+| `delta1`, `delta2`, `delta3` | fraction of pixels with `max(p / t, t / p)` below `1.25`, `1.25²` and `1.25³` |
+
+- A pixel is usable when its depth was measured (above 0 and finite) and lies in `[min_depth, max_depth]`. Predictions are
+  clipped to that range.
+- The metrics are computed per image and then averaged over the images, as in the usual evaluation code for NYU and
+  KITTI. Images without a usable pixel are counted in `skipped`. `FoloDepthModel::validate` fails when that is all of
+  them, for example because of a wrong `depth_scale`.
+- `FoloDepthModel::validate` interpolates the prediction to the size of the measured map, so the metrics do not depend on
+  the input size. No border crop (Eigen, Garg) is applied.
+- With `median_scaling`, each prediction is first multiplied by `median(t) / median(p)`, for models that know depth only
+  up to a scale. Numbers with and without it cannot be compared. A prediction whose median is not finite and above 0 is
+  not scaled.
+
 ## Differences from Ultralytics' mAP
 
 Measured against **ultralytics 8.4.198**. `bench/parity/ultralytics_port.py` is a numpy port of its `box_iou`,

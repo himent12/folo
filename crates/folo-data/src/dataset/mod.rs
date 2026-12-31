@@ -4,6 +4,7 @@ mod batching;
 pub(crate) mod cache;
 pub mod classify;
 mod coco;
+pub mod depth;
 mod files;
 pub(crate) mod labels;
 pub mod obb;

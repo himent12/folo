@@ -4,6 +4,7 @@
 mod class_transfer;
 #[path = "../common/mod.rs"]
 mod common;
+mod depth_onnx;
 mod o2o;
 mod onnx;
 mod onnx_tasks;

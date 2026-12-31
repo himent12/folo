@@ -4,6 +4,7 @@ pub mod proto;
 
 mod blocks;
 mod decode;
+mod depth;
 mod graph;
 mod obb_classify;
 mod semseg;
