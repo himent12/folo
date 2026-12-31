@@ -263,8 +263,7 @@ pub(super) fn plan_b(c: &CommonSpec, spec: &Spec, threads: u32) -> TilePlan {
             let columns = conv::WgradPlan {
                 units: wb.units.iter().flat_map(|w| (0..4).map(move |j| column(w, j))).collect(),
                 mask: (window.0 * window.1 <= 32).then_some(window),
-                // Two groups of 256 threads only share a core while each thread has at most 128 registers.
-                hoist: if threads <= 128 { 16 } else { 8 },
+                hoist: 16,
                 ..wb
             };
             let mut setup = String::new();

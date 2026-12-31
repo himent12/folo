@@ -597,7 +597,7 @@ On `wasm32` the same crate runs on the browser's WebGPU. Nothing may block the p
 | RoPE2d & fused QKV+QK-RMSNorm+RoPE2d | `kernels::rope::{rope2d, qkv_qk_norm_rope2d_fwd, qkv_qk_norm_rope2d_bwd}` (`rope/{mod,qkv,qkv_shader}.rs`) | f32, f16 activations; independent f32, f16 weights & trig tables (f32 arithmetic) | fused 2-D spatial rotary embedding over `[B * H, h, w, 4 * q]` (`rope2d.wgsl`, `vec4` when `q % 4 == 0`, single-dispatch forward `sign = +1` and adjoint backward `sign = -1`) and single-dispatch QKV split + `ldexp` scale-safe QK-RMSNorm + 2-D RoPE forward (`qkv_norm[_rope2d]_fwd[_rstd]`) with fused `dQKV` + split-K `(32, 8)` `dW_Q`/`dW_K` backward (`qkv_norm[_rope2d]_bwd_{dx,dw}`) |
 | FlashAttention (+ key-padding mask) | `kernels::flash_attn::{flash_attn_forward, flash_attn_forward_masked, flash_attn_backward, flash_attn_backward_masked}` (`flash_attn/{mod,coop_wgsl,fwd_coop,bwd_coop,scalar_sg,fwd_scalar,bwd,bwd_scalar,tests}.rs`; `folo_gpu::{try_flash_attn_key_mask, try_vit_qkv_flash_attn_key_mask, try_vit_qkv_bias_flash_attn_key_mask}` in `backend/flash_attn.rs`) | f32, f16 (online f32 softmax & `[B, H, N_q]` f32 `LSE`; optional `[num_win, N_kv]` f32 key mask) | fused online-softmax FlashAttention-2 forward & atomic-free backward without materialising `[B, H, N_q, N_kv]`: `coop_mat16x16<f16> -> f32` Tensor-Core path (`hd ∈ {16, 32, …, 128}`) across all sequence lengths `N` with zero shared-memory transposes, register-resident `A` fragments, one shared-memory buffer per tile, all of it staged in `vec4`s, non-contracted `no_fma` logit scaling, forward `BR ∈ {16, 32, 64}` / `BC ∈ {32, 64}` with `f32` register accumulators and `32768.0` (`2^15`) `P` prescaling (peaked-softmax-safe), backward `OUTER ∈ {16, 32, 64}`, key tiles that a mask hides completely skipped, `vec4` `bwd_d` (plus `flash_attn_bwd_d_ld` packing interleaved `vec2<f32>` `(LSE, D)` so masked `bwd_dkv` stays within `≤ 8` storage buffers, and `flash_attn_bwd_d[_ld]_copy`, which also writes a head-contiguous copy of a `[B, N_q, H, hd]` `dO` for `bwd_dkv` into the `dQ` buffer), and subgroup-uniform finite-max `P^T`/`dS` dynamic scaling (targeting `16384.0` in `f16`, `GradScaler(65536)`- and peaked-softmax-safe with per-element `NaN`/`Inf` isolation; a causal tile stages `NaN`/`Inf` rows that some of its rows must not see as zeros and adds them to the rows that do see them after the loop), plus optional zero-copy broadcast per-window key-padding masking (`win_idx = (bh / H) % num_win`, zeroing masked `K`/`V` rows before MMA/dot and masked `dK`/`dV` epilogues so non-finite padded keys never leak, and likewise the `Q`/`dO` rows and `dQ` epilogue of queries left with no visible key by `causal` + mask) across Tensor-Core `coop_f16`, `vec4` tiled `f32`/`f16` (32-wide subgroup shuffles with two rows per thread, `RR = 2`, or a portable shared-memory tree with `≤ 16 KiB` on `hd ≤ 64`), and general streaming (`hd ≤ 1024`) paths |
 | GroupNorm (+ FiLM + GELU/SiLU) | `kernels::group_norm::*` (`group_norm/{mod,shader,split,split_shader}.rs`) | f32, f16 activations; f32 or f16 per-channel & per-`(n, c)` FiLM params; f32 stats & param/FiLM grads | NCHW `[N, C, H, W]`, `HW_VEC4` (`hw % 4 == 0`) and cross-channel `VEC4` (`(c/g · hw) % 4 == 0`) loads/stores, 1-barrier 32-wide subgroup reductions with a portable shared-memory tree fallback, extreme-scale `ldexp` guard, optional zero-copy strided `(offset, row_stride)` FiLM `(1 + scale) * y + shift` and `GELU`/`SiLU` epilogue in one dispatch, recomputing pre-activation `z` in backward registers, coalesced split-K per-channel `(N, H, W)` reduction (`gn_bwd_*` / `gn_act_bwd_*`), and single-read per-`(n, c)` FiLM+param reduction (`gn_film_bwd_nc` + `gn_film_bwd_reduce_{c,nc}`). Small/medium groups (`units ≤ GN_CACHE_MAX`) or wide batches (`N·G ≥ 256`) run 1 workgroup per `(n, g)` with register caching up to 4 units; low-`N·G` large-plane shapes (`N·G < 256`, `units > GN_CACHE_MAX`) automatically dispatch the spatial-split two-pass path (`group_norm_{stats_part,apply_split}.wgsl` and generated `group_norm/split_shader.rs`, `S ≤ 32` spatial chunks per group, zero-barrier warp merge in backward `dx`, packing `(mean, rstd_s, scale)` into `PART` so FiLM stays within 8 storage buffers; tested in `tests/group_norm_split.rs`) |
-| GEMM | `kernels::gemm::gemm` (`gemm/{mod,config,shader,thin,split}.rs`) | f32, f16 (`OUT_F32` for `f16 → f32`) | `alpha·op(A)·op(B) (+ row/col bias) → act`; A, Aᵀ, B, Bᵀ; two-level batch with arbitrary offsets and strides (stride 0 broadcasts); f16 storage with f32 accumulation; thin-`M` warp-per-column `gemm_thin` (`M ≤ 8` F32/F16-noTC or `M ≤ 4` F16-TC, `!trans_a && trans_b`, `K ≥ 64`, 32-wide `subgroupAdd` / portable shared-memory tree fallback), compact low-occupancy tiles (`16×32`, `32×16`, `32×32`, `32×64`), and plain-GEMM Split-K (`gemm_split_finish[_res]`, shared with `coop_gemm`); backs `matmul` and `matmul_as` |
+| GEMM | `kernels::gemm::gemm` (`gemm/{mod,config,shader,tile,thin,split}.rs`) | f32, f16 (`OUT_F32` for `f16 → f32`) | `alpha·op(A)·op(B) (+ row/col bias) → act`; A, Aᵀ, B, Bᵀ; two-level batch with arbitrary offsets and strides (stride 0 broadcasts); f16 storage with f32 accumulation; thin-`M` warp-per-column `gemm_thin` (`M ≤ 8` F32/F16-noTC or `M ≤ 4` F16-TC, `!trans_a && trans_b`, `K ≥ 64`, 32-wide `subgroupAdd` / portable shared-memory tree fallback), compact low-occupancy tiles (`16×32`, `32×16`, `32×32`, `32×64`), and plain-GEMM Split-K (`gemm_split_finish[_res]`, shared with `coop_gemm`); backs `matmul` and `matmul_as` |
 | conv2d | `kernels::conv::conv2d` | f32, f16 | NCHW; stride, padding, dilation, groups; fused bias + activation. Implicit GEMM, a pointwise GEMM fast path for 1×1, [shared 3×3 rows](#sharing-image-rows-in-flow-models), and direct depthwise kernels: at stride and dilation 1 with at most 49 taps, [row blocks](#batchnorm-bands-and-depthwise-row-blocks) of up to 4×4 outputs per invocation; otherwise 4 adjacent outputs of a row per invocation, the window unrolled by the generator |
 | tensor-core GEMM / conv2d | `kernels::coop::{gemm, conv2d}` | f16 in; f16 or f32 out | cooperative matrices (16×16×16, f32 accumulation), the same GEMM / implicit-GEMM conv contract and fused `alpha` + bias + activation; `gemm::gemm` and `conv::conv2d` route eligible f16 problems here when the context has [tensor cores](#tensor-cores-cooperative-matrices) on (except `M ≤ 4` thin-`M` projections on `gemm_thin` and thin 3×3 SiLU/RGB inference heads on `conv_halo_*`), and so do the f16 conv gradients (`CONV_MODE` 2 / 3, split-K, below) |
 | max_pool2d (values only) | `kernels::pooling::max_pool2d` | f32, f16 | kernel / stride / padding / dilation; padding never wins (−∞); floor mode; whole-plane `PLANE_VEC4` (`PLANE_CAP=256/512`) and 32×16 `TILED_VEC4` separable paths for same-padded stride-1 `{3,5,7}` kernels with `w % 4 == 0` (e.g. SPPF 5×5, 3×3), 16×16 scalar tiled fallback for other stride-1 dilation-1 kernels `2..=7`, and `S2_VEC4` for 2×2 stride-2 unpadded even-width planes. Also backs `GpuBackend::max_pool2d_values` during inference (`no_grad`), skipping `i64` index buffer allocation and writes when the window passes the kernel's limits (falling back to indexed `max_pool2d` and discarding indices otherwise) |
@@ -997,7 +997,7 @@ Run `FOLO_GPU_BACKEND=vulkan FOLO_GPU_TENSOR_CORES=1 cargo bench -p folo-gpu --b
 
 ### GEMM design
 
-`kernels/gemm/` (`mod.rs`, `config.rs`, `shader.rs`, `thin.rs`, `split.rs`) holds the tiled GEMM generator plus the
+`kernels/gemm/` (`mod.rs`, `config.rs`, `shader.rs`, `tile.rs`, `thin.rs`, `split.rs`) holds the tiled GEMM generator plus the
 thin-`M` warp-per-column and plain-GEMM Split-K paths.
 
 - A workgroup of 32, 64, 128, or 256 threads computes a `BM × BN` tile of C. Each thread owns a `TM × TN` block of
@@ -1006,11 +1006,15 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
 - K is walked in steps of `BK`. The next A and B tiles are prefetched from global memory into registers while
   the current ones are consumed from double-buffered workgroup memory, with one barrier per step. The main loop
   handles two K tiles per iteration, so every buffer index into workgroup memory is a constant.
-- Tiles are stored k-major (`As[k][m/4]`, `Bs[k][n/4]`), so the inner product reads vec4s of both operands. Global
-  loads are vec4 whenever the leading dimension, offsets and strides are multiples of 4; otherwise they are
+- Tiles are stored k-major as `vec4`s (`As[k][m/4]`, `Bs[k][n/4]`), so the inner product reads four values with one
+  load. A thread gathers all four values of a `vec4` and stores them together (`gemm/tile.rs`). It has to: in WGSL,
+  writing one component of a `vec4` in workgroup memory may touch the other three, so two threads must never share one.
+- Global loads are vec4 whenever the leading dimension, offsets and strides are multiples of 4; otherwise they are
   scalar. Bounds checks are compiled out when M, N and K are tile multiples.
-- Transposes only change how a tile is fetched. Aᵀ and B load vec4s along the contiguous direction; A and Bᵀ
-  load along k and scatter four scalars down the k-major tile.
+- Transposes only change how a tile is fetched. Aᵀ and B load vec4s along the contiguous direction. A and Bᵀ are stored
+  along k: a thread that owns enough of the tile loads four vec4s from four rows and transposes them, and otherwise it
+  reads four rows at one k. Rows filled along k are one vec4 longer than the tile, so that neighbouring threads store
+  into different memory banks.
 - [Tile configs](#choosing-a-tile) range from 16×32 to 128×128. Every choice has a fallback that fits the 16 KiB of
   workgroup memory WebGPU guarantees.
 - **Thin-`M` warp-per-column GEMM/GEMV** (`kernels::gemm::thin`, `gemm_thin`): for `!trans_a && trans_b` linear
@@ -1027,7 +1031,8 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   split into up to 8 `f32` partial slabs and reduced once in `gemm_split_finish[_res]` (`vec4` when `N % 4 == 0`),
   fusing `alpha`, row/column bias, optional residual, and activation in F32 registers before final dtype conversion.
 - `CONV_MODE = 1` turns the same generator into implicit-GEMM conv. The B tile is gathered straight from the NCHW
-  image. Each thread keeps one output pixel for the whole K loop, and before the loop it builds that pixel's
+  image. Each thread keeps four neighbouring output pixels for the whole K loop (one on tensor cores), and before the
+  loop it builds each pixel's
   **tap mask** (bit `kh·KW + kw` set when the tap lies inside the image; windows of at most 32 taps) and the
   address of its window's top-left element, so each gathered element costs one division by the constant
   `KH·KW`, a bit test and an add instead of rebuilding the row and column and four bounds checks (both
@@ -1101,16 +1106,18 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
   400-pixel planes. The split boundaries, f32 partials and reduction order stay the same.
 - `CONV_MODE = 3` is the windowed weight gradient: when the target split count already reaches `N` (`PER_IMG =
   true`, both generators), `b1` indexes the image and `K = OH·OW`, eliminating `/ OHOW` and `% OHOW` from both `A`
-  and `B` loads while hoisting column `(ci, kh, kw)` decoding (`wgrad_b_setup`) before the K loop when a thread
-  owns at most 8 columns; otherwise `K = N·OH·OW` folds the batch into the reduction. The `B` tile is loaded in
+  and `B` loads; otherwise `K = N·OH·OW` folds the batch into the reduction. A thread that owns few columns (at most 8
+  on tensor cores, 16 in the regular generator) decodes their `(ci, kh, kw)` once before the K loop
+  (`wgrad_b_setup`). The regular generator also builds one tap mask per pixel for windows of at most 32 taps, so each
+  value costs a bit test instead of four comparisons. Tensor cores keep the comparisons: with masks their weight
+  gradients ran up to 24% longer. The `B` tile is loaded in
   runs of pixels: neighbouring invocations take `min(bk, 16)` (8 on tensor cores) neighbouring `k` of one
-  `(c_in, kh, kw)` column, then the next
+  `(c_in, kh, kw)` column (of four columns in the regular generator), then the next
   columns (`conv::wgrad_b_units`), so a warp's gather reads a few contiguous pieces of image rows instead of one
   element per image plane (neighbouring columns are a whole plane apart: each invocation owned one column before,
   and a 1×1 layer's weight gradient ran at about 3 TFLOPS). The k-major workgroup tile is padded so these stores
-  hit distinct banks: one vec4 per row in the regular generator (`WG_PAD`, `2·bk·16` bytes more, set only when the
-  padded tile still fits the device's workgroup memory; the tile choice and `gemm::check_config` count the unpadded
-  tile, which stays the fallback), while the tensor-core one's rows are already `bn + 8` halves apart (or
+  hit distinct banks: by one vec4 per row in the regular generator, while the tensor-core one's rows are already
+  `bn + 8` halves apart (or
   column-major `bk + 8` halves when `B_COL` is active, counted in `workgroup_bytes_for`); a run of a whole warp
   along `k` made the f16 stores conflict 4-way and the tensor-core weight gradients 3× slower. The stem shape (per
   group: `C_out/groups ≤ 16` and `N = C_in/groups·KH·KW ≤ 32` columns, e.g. 3→16 with `N = 27`) runs on tensor
@@ -1129,11 +1136,12 @@ thin-`M` warp-per-column and plain-GEMM Split-K paths.
 
 | Tile | `BM × BN × BK` | Outputs per thread | Threads |
 |---|---|---|---|
-| `LARGE_BK16`, `LARGE` | 128×128×16, ×8 | 8×8 | 256 |
+| `LARGE` | 128×128×8 | 8×8 | 256 |
 | `MEDIUM`, `WIDE_16K` | 64×128×16, ×8 | 8×8 | 128 |
 | `SMALL`, `SMALL_16K` | 64×64×16, ×8 | 8×4 | 128 |
+| `SMALL_8X8` | 64×64×16 | 8×8 | 64 |
 | `ROWS32` | 32×128×16 | 4×8 | 128 |
-| `COMPACT_32X64` | 32×64×16 | 4×4 | 128 |
+| `HALF`, `COMPACT_32X64` | 32×64×16 | 4×8, 4×4 | 64, 128 |
 | `DEEP` | 32×64×32 | 8×4 | 64 |
 | `ROWS16` | 16×64×32 | 4×4 | 64 |
 | `POINTWISE`, `COMPACT_32X32` | 32×32×32, ×16 | 4×4 | 64 |
@@ -1149,44 +1157,55 @@ decide which tile wins:
   `K` runs along the stored rows of an operand (`A`, `Bᵀ`, and both operands of a weight gradient), a deeper tile reads
   memory in longer runs. With `Aᵀ · B` it runs across the rows of both, and wide tiles win.
 - **Work per thread.** A thread that owns 8×8 outputs reuses each loaded value more than one with 4×4. That pays off
-  once there are enough groups. F16 operands are half the size, so F16 gains less from it.
+  once there are enough groups. More threads per group do not help beyond that: `MEDIUM` beats 128×128 tiles with
+  the same 8×8 outputs on nearly every shape.
 
-Which rule applies depends on the product:
+Which rule applies depends on the product. They are the same for F32 and F16:
 
-- **Plain GEMMs** (`pick_config`): the `COMPACT_16X32` tiles or `ROWS16` for `M ≤ 16`. Above that, the 128×128 tile
-  from 64 groups and `MEDIUM` from 128 (64 for `Aᵀ · B`), if the tile pads the rows by at most 25%; `DEEP` replaces
-  both when they would pad `N` by more (in F16, when `N ≤ 64`). Smaller grids take `DEEP`, and those below 24 groups of
-  64×128 `POINTWISE`, or `COMPACT_32X16` for `N ≤ 64`. `M ≤ 32` chooses among the 32-row tiles in the same way. `K < 32`
-  keeps `SMALL`, or `WIDE_16K` when `ceil(N / 64) > 65,535`.
-- **k×k convolutions and their input gradients** (`pick_config_conv`): `COMPACT_32X16` and `COMPACT_32X32` for planes
-  of at most 16 and 32 pixels. From 24 groups of 64×128 the 128-wide tiles: `MEDIUM`, the 128×128 one from 64 of its
-  own groups, `ROWS32` when `M ≤ 32` or 64-row tiles would pad by over 25%, and `ROWS16` for `M ≤ 16`. Smaller grids take
+- **Plain GEMMs** (`pick_config`): the `COMPACT_16X32` tiles or `ROWS16` for `M ≤ 16`. Above that, `MEDIUM` from 64
+  groups if it pads neither side by more than 25%, `SMALL_8X8` where 128 columns would, and `DEEP` where 64 would too.
+  Smaller grids take `DEEP`, and those below 24 groups of 64×128 `POINTWISE`, or `COMPACT_32X16` for `N ≤ 64`.
+  `M ≤ 32` chooses among the 32-row tiles in the same way. `K < 32` keeps `SMALL`, or `WIDE_16K` when
+  `ceil(N / 64) > 65,535`.
+- **k×k convolutions and their stride-1 input gradients** (`pick_config_conv`): `COMPACT_32X16` and `COMPACT_32X32` for
+  planes of at most 16 and 32 pixels. From 24 groups of 64×128, `MEDIUM` on planes from 4,096 pixels and `SMALL` on
+  smaller ones, `HALF` when `M ≤ 32` or 64-row tiles would pad by over 25%, and `ROWS16` for `M ≤ 16`. Smaller grids take
   `SMALL`, or `COMPACT_32X64` below 8 groups. The halo kernels reuse the split of `K` that this choice implies.
-- **1×1 convolutions** (`pointwise_config`): `POINTWISE` below 33 groups, then `DEEP` (up to 64 groups on planes from
-  4,096 pixels, 256 on smaller ones, 128 in F16), then the k×k rule. Their input gradients (`pointwise_dx_config`) use
-  `POINTWISE` below 64 groups, and each phase of a strided one (`phase_dx_config`) `POINTWISE` below 24 and `DEEP`
-  below 128.
-- **Weight gradients** (`conv/weight_grad.rs`): by the shape of the weight. 1×1 ones take 64-deep 32×32 tiles for up to
-  64 channels and `DEEP` up to 512 (256 in F16), where the wide tiles take over. `MEDIUM` and `SMALL` keep 4 rows per
-  thread (256 threads) here.
+- **1×1 convolutions, their input gradients, and each phase of a strided input gradient** (`pick_config_sparse_for`):
+  `POINTWISE` below 64 groups, `SMALL_8X8` from 1,024 pixels, and the k×k rule on smaller planes.
+- **Weight gradients** (`conv/weight_grad.rs`): by the shape of the weight. k×k ones take `SMALL`, or `MEDIUM` from 256
+  rows and more than 1,024 columns, and narrower tiles for `M ≤ 32` or `N ≤ 32`. 1×1 ones take `SMALL_8X8` on planes
+  below 4,096 pixels and `DEEP` on larger ones, or 32×32 tiles for up to 64 channels and where 64 columns would pad.
 
-Measured on that GPU (Vulkan, driver 621.01) against the rules before these, alternating the two builds for 3 to 5
-rounds; medians in ms. AMP ran on tensor cores in both builds, so its gain is the deeper
-[weight-gradient tiles](#tensor-cores-cooperative-matrices) there.
+`LARGE` only remains for outputs with more rows than 65,535 tiles of 64 cover.
 
-| Workload | F32 before → after | | AMP before → after | |
-|---|---|---|---|---|
-| folo-n training step, B=16, 640 px | 44.1 → **37.1** | 1.19× | 18.0 → 17.7 | 1.02× |
-| folo-s training step, B=16, 640 px | 98.6 → **88.1** | 1.12× | 39.4 → 37.0 | 1.07× |
-| folo2-n forward + backward, B=8, 640 px | 18.6 → **15.5** | 1.20× | 6.82 → 6.62 | 1.03× |
-| folo2-s forward + backward, B=8, 640 px | 40.0 → **35.1** | 1.14× | 14.5 → 13.8 | 1.05× |
-| folo2-l forward + backward, B=8, 640 px | 123.4 → **117.3** | 1.05× | 43.8 → 42.4 | 1.03× |
-| UNet-n world model step, B=16, 64 px | 16.4 → **14.3** | 1.15× | | |
-| DiT-S world model step, B=16, 64 px | 26.9 → 26.7 | 1.01× | | |
+Measured on that GPU (Vulkan, driver 621.01) in F32 against the previous generator, whose tiles were scalar, and its
+rules. The builds alternated; each number is the lowest GPU time of 2 or 3 rounds in ms. The inference rows include the
+[halo rules](#reusing-rows-in-the-image-detector) that changed with it.
 
-A few single kernels got slower, by 4 to 8 µs per call: the 1×1 weight gradient of 384 → 512 channels at 20×20 and
-batch 2 (36 → 43 µs in F32) and two 1×1 input gradients at 40×40 (57 → 64 and 38 → 42 µs). In F16 without tensor cores
-UNet training is 1.13× faster and the DiTs are unchanged, except DiT-M inference on one frame (3.0 → 3.1 ms).
+| Workload, F32 | Before | After | Ratio |
+|---|---:|---:|---:|
+| folo-n training step, B=16, 640 px | 36.1 | **33.3** | 1.08× |
+| folo-s training step, B=16, 640 px | 82.8 | **75.3** | 1.10× |
+| folo2-n forward + backward, B=8, 640 px | 14.9 | **13.8** | 1.09× |
+| folo2-s forward + backward, B=8, 640 px | 33.6 | **30.5** | 1.10× |
+| folo2-l forward + backward, B=8, 640 px | 109.3 | **100.4** | 1.09× |
+| UNet-n world model step, B=16, 64 px | 14.5 | **13.0** | 1.12× |
+| UNet-n world model step, B=16, 128 px | 49.8 | **45.2** | 1.10× |
+| DiT-S world model step, B=16, 64 px | 25.3 | **23.7** | 1.07× |
+| folo-n inference, B=1 / B=16 | 0.87 / 7.14 | **0.82 / 6.60** | 1.06× / 1.08× |
+| folo-s inference, B=1 / B=16 | 1.88 / 19.9 | **1.70 / 17.9** | 1.10× / 1.11× |
+| DiT-M world model inference, B=1 | 3.14 | **2.67** | 1.18× |
+
+The weight-gradient GEMMs of a training step gained most (1.18× in folo-n, 1.22× in folo-s), the input gradients 1.11×
+and the forward convolutions 1.08–1.09×. Smaller tiles also give more workgroups, so half as many layers need their `K` split
+and summed in a second pass. In F16 without tensor cores the detectors' inference is 1.04–1.11× faster, but a few single
+shapes got slower: the 1×1 input gradient of 64 → 64 channels at 80×80 (303 → 337 µs at batch 16) and the 3 → 32 stem's
+weight gradient (421 → 478 µs). Tensor cores have their own generator, whose shaders did not change.
+
+The driver tells how many registers a kernel needs through `VK_KHR_pipeline_executable_properties`. That is worth a look
+when a small change of the source moves the time of a kernel by 10% or more: the compiler then picked another schedule.
+Two such cases are pinned in `TilePlan::new`.
 
 #### Smaller workgroups for single-image projections
 
@@ -1510,7 +1529,10 @@ dilation one and identity activation qualifies (`conv_halo` / `conv_halo_res`).
 Filters may have 32, 64, 96, 128, 192 or 256 inputs and 32, 64, 96 or 128
 outputs. The input offset (and per-image stride when `N > 1`) must be
 four-element aligned. The image has even height ≥ 24, width ≥ 64 divisible by
-32 and 3,840–262,144 pixels (`<= 1024` per side). Biased 3-channel RGB heads
+32 and 3,840–262,144 pixels (`<= 1024` per side). In F32 it also needs
+32 or 96 outputs or fewer than 4,096 pixels. Elsewhere the GEMM can use its
+64×128 tile, which has been faster since tiles are stored as
+[whole vectors](#gemm-design). Biased 3-channel RGB heads
 (`C_in ∈ {16, 32, 64, 96, 128}`, `C_out = 3`, `Identity` or `Tanh`,
 `8 | H`, `32 | W`, `4,096–262,144` pixels) dispatch the 64-thread `8×32×3`
 strip (`conv_halo_out3` / `conv_halo_out3_tanh`, 6,832 B SMEM). Output aliases
@@ -1523,7 +1545,9 @@ and automatic inference on the same buffers with tensor cores off.
 The benchmark fills the output with NaNs before each accuracy check
 and reports the selected kernel from a dispatch trace. For each side
 of nine alternating pairs it warms up eight times, times 128 calls and
-reports the median. Results below are from one RTX 4080 SUPER on Vulkan.
+reports the median. Results below are from one RTX 4080 SUPER on Vulkan,
+measured against the GEMM of that time, whose tiles were still scalar.
+The current one is faster, so run the benchmark for today's ratios.
 The skip column marks a residual add.
 
 | Kernel | Channels | H×W | Skip | F32 old | F32 auto | Ratio | F16 old | F16 auto | Ratio |
@@ -1621,11 +1645,11 @@ per workgroup in rows × columns × filters.
 | Layer | Stride | Channels in → out | Tile | Threads | Shared bytes |
 |---|---:|---|---|---:|---:|
 | RGB stem | 2 | 3 → 16 (non-TC / portable path) | 2×32×16 | 64 | 5,808 |
-| Downsample | 2 | `16→32` (any batch), `32→64`/`64→64`/`64→128` (b1) | 4×8×32 | 64 | 7,488 |
+| Downsample | 2 | `16→32` (up to 64 KiB), `32→64` (b1, up to 32 KiB) | 4×8×32 | 64 | 7,488 |
 | Narrow bottleneck | 1 | `16→8` or `8→16` (stride-1 F16 SiLU also bypasses tensor cores) | 4×16×8 | 32 | 3,456 |
-| Wide stage2/3/head | 1 | `32→32`, `64→64`, `128→32`, `128→64` | 2×16×32 | 64 | 6,144 |
-| Compact P5 (`20×20`) | 1 | `32→32` (any batch), `64→64`/`192→192` (`N > 1`) | 4×20×32 | 160 | 7,296 |
-| Other bottlenecks | 1 | Selected 16, 32 and 64 channel pairs | 2×8×16 | 32 | 3,328 |
+| Wide stage2/3/head | 1 | `32→32`, `128→32` (`N > 1`) | 2×16×32 | 64 | 6,144 |
+| Compact P5 (`20×20`) | 1 | `32→32`/`64→64` (`N ≥ 16`), `192→192` (`N ≥ 8`) | 4×20×32 | 160 | 7,296 |
+| Other bottlenecks | 1 | `32→16`, `16→32`/`32→32`/`64→32` (up to 64 KiB), `32→64` (up to 32 KiB) | 2×8×16 | 32 | 3,328 |
 
 The selector in `conv/halo.rs` runs on any adapter (including WebGPU) whose
 `max_workgroup_storage` fits the strip (all six use `<= 7,488` bytes), for any
@@ -1637,9 +1661,11 @@ except on thin stride-1 F16 SiLU layers (`C_out <= 8` or `C_in <= 8, C_out <= 16
 such as `16→8` / `8→16`). The input offset and batched stride must be four-element aligned, the
 output grid must fit complete tiles and the input dimensions must be even at
 stride two. A buffer that aliases the output rules this path out. The selector
-bounds the area separately for each channel pair. The 64 → 64 stride-two layer
-at 48×80 and wider stride-2 layers at batch 16 were slower and stay on the
-implicit GEMM path.
+bounds the area separately for each channel pair. The sizes in the table are
+the bytes of one output channel over the whole batch, `N · H · W` times 4 in
+F32 or 2 in F16. Beyond them the implicit GEMM has enough workgroups to fill
+the GPU and is faster. It also takes `64→64` and `128→64` on every other plane
+than 20×20, and all wider layers at stride two.
 
 The RGB stem requires one 27-term sum. The other shapes read four
 input channels per packet and use the original ordered F32 partials.
@@ -1658,7 +1684,9 @@ nine alternating pairs of 128 dispatches after eight warm-ups per side.
 The RTX 4080 SUPER ran the new and parent benchmarks in both orders.
 The table sums the per-shape medians across those two runs, in
 microseconds for one call of each shape. Each shape carries equal
-weight here, independent of its frequency in a model. The 22 selected
+weight here, independent of its frequency in a model. The parent's GEMM
+still had scalar tiles, and some of these shapes have since gone back to
+the faster GEMM of today. The 22 selected
 shapes were faster in both precisions. The largest absolute difference
 from the implicit GEMM control was zero across all 42 shapes in both
 precisions, including 16 flow-model cases. The four image controls
@@ -1833,8 +1861,11 @@ Notes from the tuning runs:
 - **Tile shapes.** 128×256 and 256×128 tiles with 8×16 per thread were best before unrolling (24.3 TFLOPS at 4096).
   After unrolling they fell behind 128×128, presumably because of register pressure. BK = 8 beats 16 for
   128×128; BK = 32 never helped for 64×64.
-- **Padding the workgroup-tile rows** by one vec4 removes a 2-way bank conflict in the A scatter, but it was
-  slightly slower overall and was dropped.
+- **Padding the workgroup-tile rows** by one vec4 removes a 2-way bank conflict in the A scatter. With scalar stores it
+  was slightly slower overall and was dropped; the vector tiles that are filled along k have it again.
+- **Tiles of scalars were the biggest cost left** in the convolutions, more than global memory. Reading one `vec4`
+  took four loads, each with its own index clamp, and every store was scalar. With vector tiles, 3×3 layers at 80 px
+  went from 22–26 to about 30 TFLOPS, against 46–52 for the multiply-adds alone.
 - **DX12 (FXC)** reaches 9.7 / 15.4 / 20.9 / 25.2 TFLOPS on the same kernels.
 - **Not tried yet in GEMM:** subgroup (warp) shuffles inside the non-cooperative tiled GEMM inner loop (subgroup
   reductions are now used in thin-`M` `gemm_thin`, reductions, softmax, BatchNorm, and optimizer kernels, and
