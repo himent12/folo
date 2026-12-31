@@ -424,6 +424,7 @@ class ValMetrics:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], names: Tuple[str, ...] = ()) -> ValMetrics:
+        """Reads a ``folo val --json`` record. ``names`` are the class names, for a record that only has their numbers."""
         rows = []
         for row in data.get("per_class") or ():
             index = int(row["class"])
@@ -456,6 +457,7 @@ class TrainResult:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], history: Tuple[Dict[str, Any], ...] = (), names: Tuple[str, ...] = ()) -> TrainResult:
+        """Reads the last ``folo train --json`` record. ``history`` holds its ``epoch`` records and ``names`` the class names."""
         weights, best, metrics = data.get("weights") or {}, data.get("best") or {}, data.get("best_metrics")
         return cls(
             run_dir=str(data["run_dir"]), best_weights=weights.get("best"), last_weights=weights.get("last"),

@@ -23,6 +23,7 @@ class TensorSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TensorSpec:
+        """Reads one entry of ``inputs`` or ``outputs`` in the ONNX export's record."""
         shape = tuple(d if isinstance(d, str) else int(d) for d in data["shape"])
         return cls(str(data["name"]), str(data["dtype"]), shape)
 

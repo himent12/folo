@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+from inspect import signature
 from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Union
@@ -25,6 +26,7 @@ from .types import DetectorInfo, ExportResult, PredictionResult, ProfileReport, 
 # to its low threshold has to ask the detector for lower ones (`folo predict --track` does the same).
 _PLAIN_SCORES = ("", "none", "consensus")
 _SCORE_MARGIN = 1.5  # In log-odds.
+_TRACKER_OPTIONS = frozenset(signature(Tracker).parameters) - {"lib"}
 
 ResultsOrList = Union[Results, List[Results], Iterator[Results]]
 
@@ -435,9 +437,11 @@ def _merge_flags(command: str, flags: Dict[str, Any], options: Mapping[str, Any]
 
 def _tracker_settings(options: Mapping[str, Any]) -> Dict[str, Any]:
     """Tracker options with thresholds that fit together when only one is given, as ``folo predict --track`` does it."""
-    settings = {name: value for name, value in options.items() if value is not None}
-    if "lib" in settings:
+    if "lib" in options:
         raise _invalid_config("the tracker uses the model's own library: pass lib= to Folo")
+    if unknown := sorted(set(map(str, options)) - _TRACKER_OPTIONS):
+        raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
+    settings = {name: value for name, value in options.items() if value is not None}
     high = settings.get("high_thresh", 0.5)
     try:
         settings.setdefault("low_thresh", min(0.1, high))

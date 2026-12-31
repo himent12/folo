@@ -49,10 +49,12 @@ class Tool(NamedTuple):
 
     @property
     def available(self) -> bool:
+        """Whether one of the programs and all of the packages are installed."""
         return (not self.commands or self.program is not None) and all(map(_has_module, self.modules))
 
     @property
     def program(self) -> Optional[str]:
+        """The path of the first of ``commands`` that is on ``PATH``."""
         return next((path for name in self.commands if (path := shutil.which(name))), None)
 
     def __str__(self) -> str:
@@ -189,12 +191,14 @@ def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
 
 
 def tensorrt(job: Job) -> List[ExportStep]:
+    """A TensorRT engine for this machine's GPU, with ``trtexec`` or the ``tensorrt`` package."""
     return _engine_steps(job, job.out)
 
 
 # --- Python converters ----------------------------------------------------------------------------------------------
 
 def openvino(job: Job) -> List[ExportStep]:
+    """A folder with OpenVINO IR (``model.xml`` and ``model.bin``) and a model card."""
     xml = job.out / "model.xml"
 
     def convert() -> None:
@@ -206,6 +210,7 @@ def openvino(job: Job) -> List[ExportStep]:
 
 
 def coreml(job: Job) -> List[ExportStep]:
+    """A Core ML package that takes an image, through a traced PyTorch copy of the graph."""
     def convert() -> None:
         ct, torch, onnx2torch = (import_module(m) for m in ("coremltools", "torch", "onnx2torch"))
         if not hasattr(torch.jit, "trace"):
@@ -231,6 +236,7 @@ def coreml(job: Job) -> List[ExportStep]:
 
 
 def rknn(job: Job) -> List[ExportStep]:
+    """A model for a Rockchip NPU, with ``int8`` calibrated on the images of ``data``."""
     target, data = str(job.options.get("target", "rk3588")), job.options.get("data")
 
     def convert() -> None:
@@ -270,6 +276,7 @@ def _calibration_list(data: Path, work: Path) -> Path:
 # --- Command-line converters ----------------------------------------------------------------------------------------
 
 def tflite(job: Job) -> List[ExportStep]:
+    """A TensorFlow Lite file, with ``onnx2tf``. Its input is NHWC."""
     folder = job.onnx.parent / "tflite"
     written = folder / f"{job.onnx.stem}_float{16 if job.half else 32}.tflite"
 
@@ -285,6 +292,7 @@ def tflite(job: Job) -> List[ExportStep]:
 
 
 def ncnn(job: Job) -> List[ExportStep]:
+    """A folder with an ncnn network and a model card, with ``pnnx`` or the older ``onnx2ncnn``."""
     param, weights = job.out / "model.ncnn.param", job.out / "model.ncnn.bin"
     if job.tool.commands[0] == "onnx2ncnn":
         return [_program("convert to ncnn", ("onnx2ncnn", str(job.onnx), str(param), str(weights))), _model_card(job)]
@@ -297,6 +305,7 @@ def ncnn(job: Job) -> List[ExportStep]:
 
 
 def mnn(job: Job) -> List[ExportStep]:
+    """An MNN file. ``int8`` only quantizes the weights, so it needs no images."""
     program = next((name for name in job.tool.commands if shutil.which(name)), job.tool.commands[0])
     command = [program, "-f", "ONNX", "--modelFile", str(job.onnx), "--MNNModel", str(job.out), "--bizCode", "folo"]
     if job.half:
@@ -313,6 +322,7 @@ def _pick(options: Mapping[str, Any], *names: str) -> Dict[str, Any]:
 
 
 def triton(job: Job) -> List[ExportStep]:
+    """A model repository for Triton Inference Server, which runs the ONNX file or a TensorRT engine."""
     name, version = str(job.options["name"]), job.options.get("version", 1)
     if name in ("", ".", "..") or any(c in name for c in "/\\") or not _is_strict_int(version) or version < 1:
         raise _invalid_config(f"Triton needs a folder name and a version of at least 1, got name={name!r} version={version!r}")
@@ -330,6 +340,7 @@ def triton(job: Job) -> List[ExportStep]:
 
 
 def deepstream(job: Job) -> List[ExportStep]:
+    """A folder for DeepStream's ``nvinfer``: the ONNX file, its configuration, and a box parser to build with ``make``."""
     config = deepstream_config(
         job.inputs, job.outputs, num_classes=len(job.classes), end_to_end=job.end_to_end, batch=job.batch, half=job.half,
         **_pick(job.options, "conf", "iou", "max_det", "gpu_id", "interval", "gie_unique_id"),

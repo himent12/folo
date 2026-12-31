@@ -231,8 +231,16 @@ class TestCliBridge(unittest.TestCase):
             (lambda: self.model.track("a.mp4", conf=0.7, tracker={"low_thresh": 0.3, "high_thresh": 0.2}), "low_thresh .* must not exceed"),
             (lambda: self.model.track("a.mp4", conf=1.5), "conf must be"),
             (lambda: self.model.predict("a.mp4", nms_kind="soft"), "`nms_kind` is not available"),
-            (lambda: self.model.track("a.mp4", tracker={"second_match_iou": 0.3}), "`second_match_iou` is not"),
-            (lambda: self.model.track("a.mp4", tracker={"typo": 1}), "unknown tracker option `typo`"),
+            # Whatever the value is, also one that means "off" for a switch.
+            *((lambda name=name, value=value: self.model.track("a.mp4", tracker={name: value}), f"`{name}` is not available")
+              for name in ("second_match_iou", "tentative_match_iou") for value in (0.3, 0, False, "x")),
+            *((lambda name=name, value=value: self.model.predict("a.mp4", **{name: value}), f"`{name}` is not available")
+              for name in ("nms_kind", "nms_sigma", "iou_alpha", "per_class_conf") for value in (0, False)),
+            *((lambda name=name, value=value: self.model.predict("a.mp4", **{name: value}), f"`{name}` is not available")
+              for name in ("conf_inclusive", "detailed_timing") for value in (True, 0, "false")),
+            *((lambda source=source, value=value: self.model.track(source, tracker={"typo": value}), "unknown tracker option `typo`")
+              for source in ("a.mp4", (bytes(3), 1, 1)) for value in (1, False, None)),
+            (lambda: self.model.predict("a.mp4", rect="false"), "rect must be a bool"),
             (lambda: self.model.predict("a.mp4", device_id=1, save_video="x.mp4"), "`save_video` is set by"),
             (lambda: self.model.predict("a.mp4", batch=0), "batch must be"),
         ):

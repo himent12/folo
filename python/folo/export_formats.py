@@ -54,6 +54,7 @@ class ExportFormat:
 
     @property
     def is_folder(self) -> bool:
+        """Whether the export is a folder of files. A Core ML package counts as one file, though it is stored as a folder."""
         return not self.suffix.startswith(".")
 
     @property
@@ -404,7 +405,7 @@ def _is_package(path: Path) -> bool:
         return False  # An entry for all of `Data`, or for something outside, says nothing about the files.
     found = (p for p in data.rglob("*") if (p.is_symlink() or not p.is_dir()) and p.name != ".DS_Store")
     files = [PurePosixPath(p.relative_to(data).as_posix()) for p in found]
-    return data.is_dir() and root in files and all({file, *file.parents} & set(listed.values()) for file in files)
+    return root in files and (data / root).is_file() and all({file, *file.parents} & set(listed.values()) for file in files)
 
 
 def _install(made: Path, output: Path, *, folder: bool) -> Tuple[Path, ...]:

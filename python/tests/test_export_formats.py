@@ -264,6 +264,13 @@ class TestConverters(_Case):
         if sys.platform != "win32":  # Links need a privilege there.
             (package / "Data" / "mine").symlink_to(self.tmp, target_is_directory=True)
             self.refused("not a Core ML package", "coreml", output=package)
+            # A link to a folder is no model file, though the manifest names it.
+            (package / "Data" / "mine").unlink()
+            model = package / "Data" / "com.apple.CoreML" / "model.mlmodel"
+            self.assertTrue(self.model.export("coreml", output=package, dry_run=True))
+            model.unlink()
+            model.symlink_to(self.tmp, target_is_directory=True)
+            self.refused("not a Core ML package", "coreml", output=package)
 
     def test_rknn(self) -> None:
         converter, listed = mock.MagicMock(), []

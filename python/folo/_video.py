@@ -17,11 +17,9 @@ from .errors import _invalid_config
 from .results import Results
 from .types import DetectionBox, EffectiveInference, PredictionResult, Timing, TrackResult
 
-# Options of `Detector.predict` and `Tracker` that the command does not have.
-_IN_PROCESS_ONLY = (
-    "nms_kind", "nms_sigma", "iou_alpha", "per_class_conf", "conf_inclusive", "detailed_timing", "second_match_iou",
-    "tentative_match_iou",
-)
+# Options of `Detector.predict` that the command does not have. The switches may be given as off.
+_IN_PROCESS_ONLY = ("nms_kind", "nms_sigma", "iou_alpha", "per_class_conf")
+_IN_PROCESS_SWITCHES = ("conf_inclusive", "detailed_timing")
 _TRACKER_FLAGS = {
     "high_thresh": "track_high_thresh", "low_thresh": "track_low_thresh", "new_track_thresh": "track_new_thresh",
     "match_iou": "track_match_iou", "track_buffer": "track_buffer", "min_hits": "track_min_hits",
@@ -45,14 +43,19 @@ def is_live(source: Any) -> bool:
     return url.scheme in ("rtsp", "rtsps") or PurePosixPath(url.path).suffix.lower() not in VIDEO_SUFFIXES
 
 
+def _refuse_for_videos(names: List[str]) -> None:
+    if names:
+        raise _invalid_config(f"`{'`, `'.join(names)}` is not available for videos: decode the frames and pass them instead")
+
+
 def predict_flags(options: Mapping[str, Any]) -> Dict[str, Any]:
     """The options of ``Folo.predict`` as options of ``folo predict``."""
     flags = {name: value for name, value in options.items() if value is not None}
-    if missing := [name for name in _IN_PROCESS_ONLY if flags.pop(name, False) is not False]:
-        raise _invalid_config(f"`{'`, `'.join(missing)}` is not available for videos: decode the frames and pass them instead")
+    _refuse_for_videos([name for name in _IN_PROCESS_ONLY if name in flags])
+    _refuse_for_videos([name for name in _IN_PROCESS_SWITCHES if flags.pop(name, False) is not False])
     # The command fits the canvas to the image unless it is told not to, and has a flag for each answer about edges.
     if (rect := flags.pop("rect", None)) is not None:
-        flags["square"] = not rect
+        flags["square"] = not _require_bool(rect, name="rect")
     if flags.get("refine_edges") is False:
         del flags["refine_edges"]
         flags["no_refine_edges"] = True
@@ -94,9 +97,8 @@ def _check_tracker(settings: Mapping[str, Any]) -> None:
 
 def track_flags(settings: Mapping[str, Any], conf: Optional[float]) -> Dict[str, Any]:
     """Options of :class:`folo.Tracker` as options of ``folo predict --track``."""
-    flags = predict_flags({name: value for name, value in settings.items() if name != "class_aware"})
-    if unknown := sorted(set(flags) - set(_TRACKER_FLAGS)):
-        raise _invalid_config(f"unknown tracker option `{'`, `'.join(unknown)}`")
+    _refuse_for_videos(sorted(set(settings) - {*_TRACKER_FLAGS, "class_aware"}))
+    flags = {name: value for name, value in settings.items() if name != "class_aware"}
     _check_tracker(settings)  # Before `conf` raises the thresholds, which would hide some mistakes from the command.
     if conf is not None:
         # The command lowers its detector to the tracker's low threshold whatever --conf is. Raising the thresholds keeps
@@ -124,6 +126,7 @@ def video_target(source: Any, saver: SaveNames) -> Path:
 
 
 def video_command(source: Any, flags: List[str]) -> List[str]:
+    """The arguments of ``folo predict`` for ``source``, also when its name starts with a dash."""
     text = os.fsdecode(source)
     return ["predict", os.path.join(os.curdir, text) if text.startswith("-") else text, *flags]
 
