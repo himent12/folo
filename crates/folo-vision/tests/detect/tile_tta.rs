@@ -10,7 +10,7 @@ use folo_test_support::TestDir;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
 use folo_vision::predict::ImageView;
-use folo_vision::tile::{compute_tiles, crop_tile, merge_tiled_detections};
+use folo_vision::tile::{TileRect, TiledBoxes, compute_tiles, crop_tile, merge_tiled_detections};
 use folo_vision::{
     Detection, PredictConfig, PredictOptions, Prediction, Predictor, TileConfig, TileMergeMetric, TtaConfig,
 };
@@ -169,31 +169,28 @@ fn sahi_tiled_parity_f32_int8_o2o_batched_and_gpu() {
     }
 }
 
-/// Tiled prediction with an owned copy of every tile, from the public parts. With the full image, boxes that end within
-/// two pixels of an edge between tiles are left out.
+/// Tiled prediction with an owned copy of every tile, from the public parts.
 fn predict_copied_tiles(p: &Predictor, img: &Image, cfg: &TileConfig) -> Vec<Detection> {
-    let (mut dets, mut cuts) = (Vec::new(), 0);
+    let (mut boxes, mut all) = (TiledBoxes::new(img.width, img.height), Vec::new());
+    let mut add = |tile: Option<TileRect>, dets: Vec<Detection>| {
+        all.extend(dets.iter().copied());
+        boxes.add(tile, dets);
+    };
     for rects in compute_tiles(img.width, img.height, cfg).unwrap().chunks(cfg.tile_batch) {
         let copies: Vec<_> = rects.iter().map(|&r| crop_tile(img, r).unwrap()).collect();
-        for (r, pred) in rects.iter().zip(p.predict_batch(&copies).unwrap()) {
+        for (&r, pred) in rects.iter().zip(p.predict_batch(&copies).unwrap()) {
             let (x, y) = (r.x as f32, r.y as f32);
-            let (x2, y2) = (r.x + r.width, r.y + r.height);
-            dets.extend(pred.detections.into_iter().filter_map(|d| {
-                let b = d.bbox.translate(x, y);
-                let cut = (r.x > 0 && b.x1 - x <= 2.0)
-                    || (r.y > 0 && b.y1 - y <= 2.0)
-                    || (x2 < img.width && x2 as f32 - b.x2 <= 2.0)
-                    || (y2 < img.height && y2 as f32 - b.y2 <= 2.0);
-                cuts += usize::from(cut);
-                (!cut || !cfg.full_image).then_some(Detection { bbox: b, ..d })
-            }));
+            let moved = pred.detections.into_iter().map(|d| Detection { bbox: d.bbox.translate(x, y), ..d });
+            add(Some(r), moved.collect());
         }
     }
     if cfg.full_image {
-        dets.extend(p.predict(img).unwrap().detections);
+        add(None, p.predict(img).unwrap().detections);
     }
-    assert!(cuts > 0, "no box is cut");
-    merge_tiled_detections(dets, img.width, img.height, cfg).unwrap()
+    let merged = boxes.merge(cfg).unwrap();
+    // The comparison is only worth something if boxes that are cut between tiles make a difference.
+    assert_ne!(merged, merge_tiled_detections(all, img.width, img.height, cfg).unwrap());
+    merged
 }
 
 /// The pixels of `img` with `channels` bytes per pixel and `pad` more per row. Alpha and padding are noise.

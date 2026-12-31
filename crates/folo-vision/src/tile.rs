@@ -122,26 +122,26 @@ impl TileConfig {
         }
         Ok(())
     }
+}
 
-    /// Whether a box found in `tile` takes part in the merge, with `bbox` in pixels of the `img_w * img_h` image.
-    ///
-    /// A box at an edge that the tile shares with the rest of the image may show only a part of its object. It can still
-    /// have a higher score than the box of the whole object, and the merge would then drop the whole one. So with
-    /// [`Self::full_image`] such a box is left out: a neighboring tile or the full image shows the object uncut. Without
-    /// that pass every box takes part, because a cut one may be all there is of a large object.
-    pub fn keeps_box(&self, tile: TileRect, bbox: &Xyxy, img_w: u32, img_h: u32) -> bool {
-        let (left, top) = (tile.x as f32 + CUT_MARGIN, tile.y as f32 + CUT_MARGIN);
-        let (x2, y2) = (tile.x.saturating_add(tile.width), tile.y.saturating_add(tile.height));
-        let cut = (tile.x > 0 && bbox.x1 <= left)
-            || (tile.y > 0 && bbox.y1 <= top)
+impl TileRect {
+    /// Whether `bbox` ends at an edge that this tile shares with the rest of the `img_w * img_h` image.
+    fn cuts(&self, bbox: &Xyxy, img_w: u32, img_h: u32) -> bool {
+        let (left, top) = (self.x as f32 + CUT_MARGIN, self.y as f32 + CUT_MARGIN);
+        let (x2, y2) = (self.x.saturating_add(self.width), self.y.saturating_add(self.height));
+        (self.x > 0 && bbox.x1 <= left)
+            || (self.y > 0 && bbox.y1 <= top)
             || (x2 < img_w && bbox.x2 >= x2 as f32 - CUT_MARGIN)
-            || (y2 < img_h && bbox.y2 >= y2 as f32 - CUT_MARGIN);
-        !(self.full_image && cut)
+            || (y2 < img_h && bbox.y2 >= y2 as f32 - CUT_MARGIN)
     }
 }
 
 /// How close to an edge of its tile a box counts as cut, in image pixels.
 const CUT_MARGIN: f32 = 2.0;
+/// Overlap (intersection over the smaller box) from which a whole box replaces a cut one, or the other way round.
+const CUT_OVERLAP: f32 = 0.25;
+/// A whole box replaces a cut one if it has at least this part of its score.
+const CUT_SCORE: f32 = 0.25;
 
 fn axis_starts(img_len: u32, tile_len: u32, overlap: f32) -> (u32, Vec<u32>) {
     let tw = tile_len.min(img_len);
@@ -296,6 +296,82 @@ pub fn merge_tiled_detections(
     )
 }
 
+/// The boxes of one image from its tiles and the full-image pass, in pixels of the image, until they are merged.
+///
+/// A box that ends at an edge between two tiles may show only a part of its object, and can still have a higher score
+/// than the box of the whole object. [`merge_tiled_detections`] would then keep the part. [`Self::merge`] looks at such
+/// cut boxes last: one stays only where no other box covers it, or only boxes with a much lower score.
+#[derive(Clone, Debug)]
+pub struct TiledBoxes {
+    size: [u32; 2],
+    whole: Vec<Detection>,
+    cut: Vec<Detection>,
+}
+
+impl TiledBoxes {
+    /// No boxes yet, for an image of `img_w * img_h` pixels.
+    pub fn new(img_w: u32, img_h: u32) -> Self {
+        TiledBoxes { size: [img_w, img_h], whole: Vec::new(), cut: Vec::new() }
+    }
+
+    /// Add the boxes found in `tile`, or in the full image with `None`. They are in pixels of the image.
+    pub fn add(&mut self, tile: Option<TileRect>, dets: impl IntoIterator<Item = Detection>) {
+        let [w, h] = self.size;
+        for d in dets {
+            let cut = tile.is_some_and(|t| t.cuts(&d.bbox, w, h));
+            if cut { self.cut.push(d) } else { self.whole.push(d) }
+        }
+    }
+
+    /// Number of boxes added.
+    pub fn len(&self) -> usize {
+        self.whole.len() + self.cut.len()
+    }
+
+    /// Whether no box was added.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Merge the boxes that are not cut with [`merge_tiled_detections`], then add the cut ones that are still needed.
+    /// The best box comes first, and the order in which the tiles were added does not matter.
+    pub fn merge(self, cfg: &TileConfig) -> Result<Vec<Detection>> {
+        let [w, h] = self.size;
+        let mut out = merge_tiled_detections(self.whole, w, h, cfg)?;
+        let mut added = 0;
+        for c in clean_sorted(self.cut, w as f32, h as f32) {
+            let covers = |d: &Detection| {
+                (cfg.class_agnostic || d.class == c.class)
+                    && box_overlap(&d.bbox, &c.bbox, TileMergeMetric::Ios) > CUT_OVERLAP
+            };
+            if out.iter().any(|d| d.score >= CUT_SCORE * c.score && covers(d)) {
+                continue;
+            }
+            out.retain(|d| !covers(d));
+            out.push(c);
+            added += 1;
+            // The next ones have lower scores, so none of them can be among the best `max_det`.
+            if added == cfg.max_det {
+                break;
+            }
+        }
+        out.sort_unstable_by(Detection::cmp_desc);
+        out.truncate(cfg.max_det);
+        Ok(out)
+    }
+}
+
+/// The finite boxes, clipped to the image, the best first.
+fn clean_sorted(dets: Vec<Detection>, fw: f32, fh: f32) -> Vec<Detection> {
+    let mut clean: Vec<Detection> = dets
+        .into_iter()
+        .filter(|d| d.score.is_finite())
+        .filter_map(|d| clip_box(d.bbox, fw, fh).map(|bbox| Detection { bbox, ..d }))
+        .collect();
+    clean.sort_unstable_by(Detection::cmp_desc);
+    clean
+}
+
 pub(crate) fn merge_detections(
     dets: Vec<Detection>,
     img_w: u32,
@@ -308,20 +384,10 @@ pub(crate) fn merge_detections(
         return Err(Error::Config("merge max_det must be at least 1".into()));
     }
     let (fw, fh) = (img_w as f32, img_h as f32);
-    let mut clean: Vec<Detection> = dets
-        .into_iter()
-        .filter_map(|d| {
-            d.score
-                .is_finite()
-                .then(|| clip_box(d.bbox, fw, fh))
-                .flatten()
-                .map(|bbox| Detection { bbox, ..d })
-        })
-        .collect();
+    let clean = clean_sorted(dets, fw, fh);
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-    clean.sort_unstable_by(Detection::cmp_desc);
 
     let n = clean.len();
     let (mut kept, mut owners) = (Vec::<usize>::with_capacity(n.min(opts.max_det)), vec![u32::MAX; n]);
@@ -506,7 +572,9 @@ impl Predictor {
             }
         }
 
-        let (mut per_img_dets, mut per_img_timing) = (vec![Vec::<Detection>::new(); n], vec![[0.0f64; 3]; n]);
+        let mut per_img_timing = vec![[0.0f64; 3]; n];
+        let mut single_dets = vec![Vec::<Detection>::new(); n];
+        let mut boxes: Vec<_> = imgs.iter().map(|i| TiledBoxes::new(i.width(), i.height())).collect();
 
         for (_, jobs) in &tile_groups {
             for chunk in jobs.chunks(tile_cfg.tile_batch) {
@@ -524,13 +592,11 @@ impl Predictor {
                 );
                 for (pred, &(img_idx, tile)) in preds.into_iter().zip(chunk) {
                     let (ox, oy) = (tile.x as f32, tile.y as f32);
-                    let (width, height) = (imgs[img_idx].width(), imgs[img_idx].height());
-                    per_img_dets[img_idx].extend(
-                        pred.detections
-                            .into_iter()
-                            .map(|d| Detection { bbox: d.bbox.translate(ox, oy), ..d })
-                            .filter(|d| tile_cfg.keeps_box(tile, &d.bbox, width, height)),
-                    );
+                    let shifted = pred
+                        .detections
+                        .into_iter()
+                        .map(|d| Detection { bbox: d.bbox.translate(ox, oy), ..d });
+                    boxes[img_idx].add(Some(tile), shifted);
                 }
             }
         }
@@ -544,24 +610,25 @@ impl Predictor {
                 for (mut pred, &img_idx) in preds.into_iter().zip(chunk) {
                     if is_single_tile[img_idx] {
                         pred.detections.truncate(tile_cfg.max_det);
-                        per_img_dets[img_idx] = pred.detections;
+                        single_dets[img_idx] = pred.detections;
                     } else {
-                        per_img_dets[img_idx].extend(pred.detections);
+                        boxes[img_idx].add(None, pred.detections);
                     }
                 }
             }
         }
 
         let t_merge_all = Instant::now();
-        let merged: Vec<(Vec<Detection>, f64)> = per_img_dets
+        let merged: Vec<(Vec<Detection>, f64)> = boxes
             .into_par_iter()
-            .enumerate()
-            .map(|(i, dets)| -> Result<(Vec<Detection>, f64)> {
-                if is_single_tile[i] {
-                    return Ok((dets, 0.0));
+            .zip(single_dets)
+            .zip(&is_single_tile)
+            .map(|((boxes, single), &is_single)| -> Result<(Vec<Detection>, f64)> {
+                if is_single {
+                    return Ok((single, 0.0));
                 }
                 let t0 = Instant::now();
-                Ok((merge_tiled_detections(dets, imgs[i].width(), imgs[i].height(), tile_cfg)?, ms(t0)))
+                Ok((boxes.merge(tile_cfg)?, ms(t0)))
             })
             .collect::<Result<_>>()?;
         let merge_wall = ms(t_merge_all);
@@ -651,33 +718,56 @@ mod tests {
     }
 
     #[test]
-    fn only_boxes_cut_by_an_inner_tile_edge_are_left_out() {
-        let cfg = TileConfig::new(100);
-        let middle = TileRect { x: 50, y: 60, width: 100, height: 100 };
+    fn cut_boxes_stay_only_where_nothing_else_is_found() {
+        let tile = TileRect { x: 50, y: 60, width: 100, height: 100 };
         let boxes = [
             // Inside, then at the left, top, right and bottom edge, and just past the margin of each.
-            (Xyxy::new(80., 80., 120., 120.), true),
-            (Xyxy::new(50., 80., 120., 120.), false),
-            (Xyxy::new(80., 61.5, 120., 120.), false),
-            (Xyxy::new(80., 80., 150., 120.), false),
-            (Xyxy::new(80., 80., 120., 158.), false),
-            (Xyxy::new(52.5, 62.5, 147.5, 157.5), true),
+            (Xyxy::new(80., 80., 120., 120.), false),
+            (Xyxy::new(50., 80., 120., 120.), true),
+            (Xyxy::new(80., 61.5, 120., 120.), true),
+            (Xyxy::new(80., 80., 150., 120.), true),
+            (Xyxy::new(80., 80., 120., 158.), true),
+            (Xyxy::new(52.5, 62.5, 147.5, 157.5), false),
         ];
-        for (bbox, keep) in boxes {
-            assert_eq!(cfg.keeps_box(middle, &bbox, 200, 220), keep, "{bbox:?}");
-            // An edge of the image cuts nothing off, and tiles alone keep every box.
-            let shifted = bbox.translate(-50., -60.);
-            assert!(cfg.keeps_box(TileRect { x: 0, y: 0, ..middle }, &shifted, 100, 100), "{bbox:?}");
-            let alone = TileConfig { full_image: false, ..cfg.clone() };
-            assert!(alone.keeps_box(middle, &bbox, 200, 220), "{bbox:?}");
+        for (bbox, cut) in boxes {
+            assert_eq!(tile.cuts(&bbox, 200, 220), cut, "{bbox:?}");
+            // An edge of the image cuts nothing off.
+            let corner = TileRect { x: 0, y: 0, ..tile };
+            assert!(!corner.cuts(&bbox.translate(-50., -60.), 100, 100), "{bbox:?}");
         }
 
-        // The merge keeps the higher score, so a cut box would replace the whole object.
-        let (whole, cut) = (det(80., 80., 180., 120., 0.8, 0), det(80., 80., 150., 120., 0.9, 0));
-        let merged = |dets| merge_tiled_detections(dets, 200, 220, &cfg).unwrap();
-        assert_eq!(merged(vec![whole, cut])[0].score, cut.score);
-        let kept = [cut].into_iter().filter(|d| cfg.keeps_box(middle, &d.bbox, 200, 220));
-        assert_eq!(merged(kept.chain([whole]).collect()), [whole]);
+        let cfg = TileConfig::new(100);
+        let merge = |cfg: &TileConfig, full: &[Detection], tiles: &[(TileRect, Detection)]| {
+            let mut boxes = TiledBoxes::new(200, 220);
+            boxes.add(None, full.iter().copied());
+            tiles.iter().for_each(|&(t, d)| boxes.add(Some(t), [d]));
+            assert_eq!((boxes.len(), boxes.is_empty()), (full.len() + tiles.len(), false));
+            boxes.merge(cfg).unwrap()
+        };
+        let part = det(80., 80., 150., 120., 0.9, 0);
+        let whole = |score, class| det(80., 80., 180., 120., score, class);
+        // The plain merge keeps the higher score, here that of a part.
+        assert_eq!(merge_tiled_detections(vec![whole(0.5, 0), part], 200, 220, &cfg).unwrap()[0].score, 0.9);
+        assert_eq!(merge(&cfg, &[whole(0.5, 0)], &[(tile, part)]), [whole(0.5, 0)]);
+        // A much weaker box, one of another class, or none at all does not replace the part.
+        assert_eq!(merge(&cfg, &[whole(0.2, 0)], &[(tile, part)]), [part]);
+        assert_eq!(merge(&cfg, &[whole(0.5, 1)], &[(tile, part)]), [part, whole(0.5, 1)]);
+        assert_eq!(merge(&cfg, &[], &[(tile, part)]), [part]);
+        let agnostic = TileConfig { class_agnostic: true, ..cfg.clone() };
+        assert_eq!(merge(&agnostic, &[whole(0.5, 1)], &[(tile, part)]), [whole(0.5, 1)]);
+
+        // A box inside both tiles, but at an edge of each: the better one stays, in any order of the tiles.
+        let (left, right) = (TileRect { x: 0, y: 0, ..tile }, TileRect { x: 80, y: 0, ..tile });
+        let (a, b) = (det(82., 20., 98., 28., 0.7, 0), det(82., 20., 98., 28.5, 0.6, 0));
+        for tiles in [[(left, a), (right, b)], [(right, b), (left, a)]] {
+            assert_eq!(merge(&cfg, &[], &tiles), [a]);
+        }
+        // `max_det` counts both kinds, and boxes outside the image or without a finite score are dropped.
+        let two = TileConfig { max_det: 2, ..cfg };
+        let (other, third) = (det(0., 150., 40., 200., 0.8, 0), det(82., 60., 98., 70., 0.3, 0));
+        let bad = [(tile, det(250., 80., 300., 90., 0.9, 0)), (tile, det(50., 90., 70., 95., f32::NAN, 0))];
+        let tiles = [(left, third), bad[0], (left, a), bad[1]];
+        assert_eq!(merge(&two, &[other], &tiles), [other, a]);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! [`folo_vision::tile::compute_tiles`], letterboxed to the model's operating resolution without
 //! distorting aspect ratio, evaluated in configurable GPU/CPU batches (`tile.tile_batch`),
 //! unmapped back into full-image `[0, width] x [0, height]` pixel coordinates, and merged with an
-//! optional full-frame global pass using [`folo_vision::tile::merge_tiled_detections`].
+//! optional full-frame global pass using [`folo_vision::tile::TiledBoxes`].
 
 use std::ops::Range;
 
@@ -13,10 +13,9 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_vision::boxes::Xyxy;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
+use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig, NmsKind, postprocess};
-use folo_vision::tile::{
-    TileConfig, TileMergeMetric, TileRect, compute_tiles, crop_tile_into, merge_tiled_detections,
-};
+use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, TiledBoxes, compute_tiles, crop_tile_into};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -465,7 +464,8 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
     if !any_padded {
         return Ok(head.detections(nms, iou_alpha)?);
     }
-    if !uses_dfl_aux(nms) {
+    // A one-to-one head ignores the fusion and score rules (MODEL.md §6.6).
+    if head.mode == HeadMode::O2o || !uses_dfl_aux(nms) {
         let decoded = head.decode_images(iou_alpha)?;
         ensure_omni!(
             decoded.len() == chunk.len(),
@@ -485,9 +485,18 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
             })
             .collect());
     }
-    // Boxes on the padding are dropped only after this, so they must not take a place of `max_det` yet.
+    // Boxes on the padding of a view are dropped only after this, so they must not take a place of `max_det` yet. The
+    // other views keep the limit: the boxes of a view must not depend on what else is in the batch.
     let all = NmsConfig { max_det: nms.max_det.max(head.num_anchors()), ..nms.clone() };
-    Ok(head.detections(&all, iou_alpha)?)
+    let mut out = head.detections(&all, iou_alpha)?;
+    if !chunk.iter().all(|v| has_letterbox_padding(&v.letterbox)) {
+        for ((dets, limited), view) in out.iter_mut().zip(head.detections(nms, iou_alpha)?).zip(chunk) {
+            if !has_letterbox_padding(&view.letterbox) {
+                *dets = limited;
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn target_dims_u32(image_size: [usize; 2], caller: &str) -> Result<(u32, u32)> {
@@ -584,8 +593,8 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
 /// - Larger images are sliced deterministically with [`folo_vision::tile::compute_tiles`],
 ///   letterboxed to `model.config().image_size` preserving aspect ratio, evaluated in batches up
 ///   to `tile_cfg.batch_tiles()`, unmapped into `[0, image.width] x [0, image.height]`, and merged
-///   with an optional full-frame global pass via [`folo_vision::tile::merge_tiled_detections`]. With that pass,
-///   boxes cut off at an edge between tiles are left out ([`TileConfig::keeps_box`]).
+///   with an optional full-frame global pass via [`folo_vision::tile::TiledBoxes`], which looks at boxes cut off
+///   at an edge between tiles last.
 /// - On `wasm32-unknown-unknown`, CPU-resident models are supported; GPU (WebGPU) models return
 ///   [`OmniError::Invalid`] because synchronous GPU readback is unsupported on WebGPU.
 pub fn detect_image_tiled<M: OmniModel + ?Sized>(
@@ -659,11 +668,9 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
                 dets.truncate(tile_cfg.tile.max_det);
                 dets
             } else {
-                let (cfg, w, h) = (&tile_cfg.tile, image.width, image.height);
-                let boxes = per_view.into_iter().flat_map(|(tile, dets)| {
-                    dets.into_iter().filter(move |d| tile.is_none_or(|t| cfg.keeps_box(t, &d.bbox, w, h)))
-                });
-                merge_tiled_detections(boxes.collect(), w, h, cfg)?
+                let mut boxes = TiledBoxes::new(image.width, image.height);
+                per_view.into_iter().for_each(|(tile, dets)| boxes.add(tile, dets));
+                boxes.merge(&tile_cfg.tile)?
             };
             Ok((detections, full_frame_included))
         })?
@@ -681,9 +688,10 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
 mod tests {
     use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
     use folo_vision::boxes::Xyxy;
+    use folo_vision::fusion::ScoreRule;
     use folo_vision::model::HeadMode;
     use folo_vision::nms::{Detection, NmsConfig, postprocess};
-    use folo_vision::tile::{TileRect, compute_tiles, crop_tile, merge_tiled_detections};
+    use folo_vision::tile::{TileRect, TiledBoxes, compute_tiles, crop_tile, merge_tiled_detections};
 
     use folo_nn::Module;
 
@@ -738,8 +746,48 @@ mod tests {
         }
     }
 
+    /// Tiles without padding share a batch with the letterboxed full image. The limit per view stays the same.
     #[test]
-    fn boxes_cut_between_tiles_do_not_reach_the_merge() {
+    fn detections_do_not_depend_on_the_tile_batch() {
+        let o2m = FoloOmniModel::new(crate::test_util::tiny_disc_cfg(2), &mut folo_core::rng::Rng::seed(91))
+            .unwrap();
+        o2m.eval();
+        let mut img = Image::new(128, 64, [40, 50, 60]);
+        img.fill_rect(8, 12, 30, 44, [200, 90, 30]);
+        for (name, model) in [("o2o", o2o_model()), ("o2m", o2m)] {
+            for (score, limit) in [
+                (ScoreRule::None, None),
+                (ScoreRule::Consensus, None),
+                (ScoreRule::Consensus, Some([(0, 1.0)].into())),
+            ] {
+                let case = format!("{name} {score:?} {limit:?}");
+                // A one-to-one head applies the limit per class to its best boxes, here all of class 0.
+                let empty = name == "o2o" && limit.is_some();
+                let nms = NmsConfig {
+                    conf: 0.001,
+                    max_det: 2,
+                    classes: Some(vec![0, 1]),
+                    per_class_conf: limit,
+                    score,
+                    ..NmsConfig::default()
+                };
+                let detect = |batch| {
+                    let cfg = OmniTileConfig::new(64, 64).with_max_det(10_000).with_batch_tiles(batch);
+                    let out = detect_image_tiled(&model, &img, &nms, 0.5, &cfg).unwrap();
+                    assert_eq!((out.tile_count, out.full_frame_included), (3, true));
+                    out.detections
+                };
+                let one = detect(1);
+                assert_eq!(one.is_empty(), empty, "{case}");
+                for batch in [2, 3, 8] {
+                    assert_eq!(detect(batch), one, "{case}, batches of {batch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boxes_cut_between_tiles_come_last() {
         let model = o2o_model();
         let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
         let mut img = Image::new(128, 64, [40, 50, 60]);
@@ -750,19 +798,18 @@ mod tests {
         };
         // The same views one by one, each with one tile for everything.
         let (whole, cfg) = (OmniTileConfig::new(128, 64), OmniTileConfig::new(64, 64).with_batch_tiles(1));
-        let (mut boxes, mut cut) = (detect(&img, &whole).0, 0);
+        let (mut all, mut boxes) = (detect(&img, &whole).0, TiledBoxes::new(128, 64));
+        boxes.add(None, all.iter().copied());
         for tile in compute_tiles(128, 64, &cfg.tile).unwrap() {
-            for d in detect(&crop_tile(&img, tile).unwrap(), &whole).0 {
-                let bbox = d.bbox.translate(tile.x as f32, tile.y as f32);
-                if cfg.tile.keeps_box(tile, &bbox, 128, 64) {
-                    boxes.push(Detection { bbox, ..d });
-                } else {
-                    cut += 1;
-                }
-            }
+            let (x, y) = (tile.x as f32, tile.y as f32);
+            let dets = detect(&crop_tile(&img, tile).unwrap(), &whole).0;
+            let moved: Vec<_> =
+                dets.into_iter().map(|d| Detection { bbox: d.bbox.translate(x, y), ..d }).collect();
+            all.extend(moved.iter().copied());
+            boxes.add(Some(tile), moved);
         }
-        assert!(cut > 0 && !boxes.is_empty());
-        let want = merge_tiled_detections(boxes, 128, 64, &cfg.tile).unwrap();
+        let want = boxes.merge(&cfg.tile).unwrap();
+        assert_ne!(want, merge_tiled_detections(all, 128, 64, &cfg.tile).unwrap(), "no cut box matters");
         assert_eq!(detect(&img, &cfg), (want, true));
     }
 

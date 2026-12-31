@@ -13,13 +13,10 @@
 //! - when the image fits in a single tile, degrades straight to single-pass inference with zero slicing overhead.
 
 use folo_data::Image;
-use folo_vision::boxes::Xyxy;
 use folo_vision::fusion::BoxFusion;
 use folo_vision::nms::Detection;
 use folo_vision::preset::MultiViewMode;
-use folo_vision::tile::{
-    TileConfig, TileMergeMetric, TileRect, compute_tiles, crop_tile, merge_tiled_detections,
-};
+use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, TiledBoxes, compute_tiles, crop_tile};
 
 use crate::simd::crop_rgba_tile;
 
@@ -89,21 +86,11 @@ impl TileDetectOptions {
     }
 }
 
-/// Add the boxes of one tile to `out`, in pixels of the `w * h` image, without those that [`TileConfig::keeps_box`]
-/// leaves out.
-fn shift_detections(
-    dets: Vec<Detection>,
-    tile: TileRect,
-    cfg: &TileConfig,
-    [w, h]: [u32; 2],
-    out: &mut Vec<Detection>,
-) {
+/// Add the boxes of one tile, given in its own pixels, to the boxes of the image.
+fn add_tile(boxes: &mut TiledBoxes, tile: TileRect, dets: Vec<Detection>) {
     let (ox, oy) = (tile.x as f32, tile.y as f32);
-    let shifted = dets.into_iter().map(|d| Detection {
-        bbox: Xyxy::new(d.bbox.x1 + ox, d.bbox.y1 + oy, d.bbox.x2 + ox, d.bbox.y2 + oy),
-        ..d
-    });
-    out.extend(shifted.filter(|d| cfg.keeps_box(tile, &d.bbox, w, h)));
+    let shifted = dets.into_iter().map(|d| Detection { bbox: d.bbox.translate(ox, oy), ..d });
+    boxes.add(Some(tile), shifted);
 }
 
 /// Maximum number of tiles allowed in one browser [`Detector::detect_tiled`] call (64×64 grid). Checked in `O(1)`
@@ -202,7 +189,7 @@ impl Detector {
 
         let effective = resolved.to_api();
         let mut timing = TimingAcc::default();
-        let mut all_dets: Vec<Detection> = Vec::new();
+        let mut boxes = TiledBoxes::new(width, height);
 
         if let Some(ctx) = &self.gpu {
             let (cfg, t_rgb) = (resolved.predict_config(), Instant::now());
@@ -222,8 +209,8 @@ impl Detector {
                 timing.add(t);
                 let t_shift = Instant::now();
                 for (dets, &tile) in batch_dets.into_iter().zip(chunk) {
-                    check_tiled_detection_budget(all_dets.len(), dets.len())?;
-                    shift_detections(dets, tile, &tile_cfg, [width, height], &mut all_dets);
+                    check_tiled_detection_budget(boxes.len(), dets.len())?;
+                    add_tile(&mut boxes, tile, dets);
                 }
                 timing.post += ms(t_shift);
             }
@@ -231,8 +218,8 @@ impl Detector {
                 let (mut full_dets, t) = self.detect_gpu_batch(ctx, pooled.as_slice(), &cfg, &nms).await?;
                 timing.add(t);
                 let full_boxes = full_dets.pop().expect("one image in, one out");
-                check_tiled_detection_budget(all_dets.len(), full_boxes.len())?;
-                all_dets.extend(full_boxes);
+                check_tiled_detection_budget(boxes.len(), full_boxes.len())?;
+                boxes.add(None, full_boxes);
             }
         } else {
             // Direct CPU RGBA path: reuse a single tile RGBA scratch buffer across all tiles (no full RGB copy).
@@ -244,21 +231,21 @@ impl Detector {
                     self.detect_cpu_raw(&tile_rgba.buf, tile.width, tile.height, &resolved, &nms, t_tile)?;
                 timing.add(t);
                 let t_shift = Instant::now();
-                check_tiled_detection_budget(all_dets.len(), dets.len())?;
-                shift_detections(dets, tile, &tile_cfg, [width, height], &mut all_dets);
+                check_tiled_detection_budget(boxes.len(), dets.len())?;
+                add_tile(&mut boxes, tile, dets);
                 timing.post += ms(t_shift);
             }
             drop(tile_rgba);
             if tile_cfg.full_image {
                 let (dets, t) = self.detect_cpu_raw(rgba, width, height, &resolved, &nms, Instant::now())?;
                 timing.add(t);
-                check_tiled_detection_budget(all_dets.len(), dets.len())?;
-                all_dets.extend(dets);
+                check_tiled_detection_budget(boxes.len(), dets.len())?;
+                boxes.add(None, dets);
             }
         }
 
         let t_merge = Instant::now();
-        let detections = merge_tiled_detections(all_dets, width, height, &tile_cfg).map_err(err)?;
+        let detections = boxes.merge(&tile_cfg).map_err(err)?;
         timing.post += ms(t_merge);
 
         Ok(self.build_result(width, height, detections, timing.finish(), effective))

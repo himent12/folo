@@ -1076,10 +1076,10 @@ let out = detect_image_tiled(&model, &frame_1080p, &NmsConfig::default(), 0.5, &
   tiles match `model.config().image_size` 1:1 with zero resizing loss.
 - **Aspect-preserving letterboxing, padding exclusion, and adaptive GPU batching:** Non-matching tiles and the optional
   full-frame global pass are letterboxed without distortion; padding-only candidates are excluded before per-view NMS /
-  `max_det`; with the full-frame pass, boxes cut off at an edge between tiles are left out of the merge, as in
-  [folo-vision](VISION.md#tiled-inference-sahi); oversized GPU chunks automatically split in half on GPU OOM or `wgpu` buffer-limit errors; and exact-size
-  single-tile pixel images reuse `FoloOmniModel::detect_image` directly (`vision_plans` cached, `full_frame_included =
-  false`).
+  `max_det`; boxes cut off at an edge between tiles are merged last, as in
+  [folo-vision](VISION.md#tiled-inference-sahi); oversized GPU chunks automatically split in half on GPU OOM or `wgpu`
+  buffer-limit errors; and exact-size single-tile pixel images reuse `FoloOmniModel::detect_image` directly
+  (`vision_plans` cached, `full_frame_included = false`).
 - **Output & `wasm32` support:** `OmniTiledOutput` returns deterministically sorted detections in original-image pixel
   coordinates `[0, width] x [0, height]` (with `unmap_tile_detections` available as a standalone helper), the evaluated
   `tiles` grid, `tile_count`, `full_frame_included`, and `image_size`. On `wasm32-unknown-unknown`, CPU-resident models
