@@ -18,6 +18,7 @@ from ._ffi import (
 from ._images import FileImageSource, normalize_source
 from .detector import LoadedModel, _build_predict_options, _enabled_flags, _fspath_str
 from .errors import _invalid_config
+from .maps import NativeResult
 from .types import ClassifyResult, DepthResult, ObbResult, PoseResult, SegmentResult, SemsegResult
 
 _R = TypeVar("_R")
@@ -54,20 +55,18 @@ class _TaskModel(LoadedModel):
     _struct: ClassVar[Type[ctypes.Structure]]
     _layout: ClassVar[struct.Struct]
 
-    def _run(self, source: Any, options: Optional[bytes], bgr: bool, decode: Callable[..., _R]) -> _R:
+    def _run(self, source: Any, options: Optional[bytes], bgr: bool, decode: Callable[[Tuple[Any, ...], NativeResult], _R]) -> _R:
+        """Runs the model. ``decode`` gets the fields of the native result and its owner, which frees it when it is dropped."""
         _require_bool(bgr, name="bgr")
         image = normalize_source(source, bgr=bgr)
         with self._lock:
             handle, found = self._require_handle_unlocked(), ctypes.POINTER(self._struct)()
+            owner = NativeResult(found, self._function(self._lib, "result_free"))
             if isinstance(image, FileImageSource):
                 rc = self._function(self._lib, "predict_file")(handle, encode_cstr(image.path, name="source"), options, ctypes.byref(found))
             else:
                 rc = self._function(self._lib, "predict_image")(handle, ctypes.byref(image.to_c_view()), options, ctypes.byref(found))
-            try:
-                return decode(self._layout.unpack_from(self._lib._checked_result(rc, found, "prediction")))
-            finally:
-                if found:
-                    self._function(self._lib, "result_free")(found)
+            return decode(self._layout.unpack_from(self._lib._checked_result(rc, found, "prediction")), owner)
 
 
 class Segmenter(_TaskModel):
@@ -96,7 +95,7 @@ class Segmenter(_TaskModel):
             mask_threshold=mask_threshold, polygons=_require_bool(polygons, name="polygons"),
         )
         classes = self._info.classes
-        return self._run(source, options, bgr, lambda found: decode_segments(found, classes, polygons))
+        return self._run(source, options, bgr, lambda found, _: decode_segments(found, classes, polygons))
 
 
 class PoseEstimator(_TaskModel):
@@ -123,7 +122,7 @@ class PoseEstimator(_TaskModel):
             per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
         classes, shape = self._info.classes, self._info.kpt_shape or (0, 3)
-        return self._run(source, options, bgr, lambda found: decode_poses(found, classes, shape))
+        return self._run(source, options, bgr, lambda found, _: decode_poses(found, classes, shape))
 
 
 class Classifier(_TaskModel):
@@ -145,7 +144,7 @@ class Classifier(_TaskModel):
         validation. To classify an object in it, pass that part, such as ``frame[y1:y2, x1:x2]``, which is not copied.
         """
         options, classes = _task_options(top_k=top_k, imgsz=imgsz, detailed_timing=detailed_timing), self._info.classes
-        return self._run(source, options, bgr, lambda found: decode_classes(found, classes))
+        return self._run(source, options, bgr, lambda found, _: decode_classes(found, classes))
 
 
 class ObbDetector(_TaskModel):
@@ -175,7 +174,7 @@ class ObbDetector(_TaskModel):
             detailed_timing=detailed_timing,
         )
         known = self._info.classes
-        return self._run(source, options, bgr, lambda found: decode_obb(found, known))
+        return self._run(source, options, bgr, lambda found, _: decode_obb(found, known))
 
 
 class SemanticSegmenter(_TaskModel):
@@ -193,7 +192,7 @@ class SemanticSegmenter(_TaskModel):
         ``source`` is what :meth:`folo.Detector.predict` takes. The map has the size of the image, whatever ``imgsz`` is.
         """
         options, classes = _task_options(imgsz=imgsz, detailed_timing=detailed_timing), self._info.classes
-        return self._run(source, options, bgr, lambda found: decode_class_map(found, classes))
+        return self._run(source, options, bgr, lambda found, owner: decode_class_map(found, classes, owner))
 
 
 class DepthEstimator(_TaskModel):

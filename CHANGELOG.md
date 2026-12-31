@@ -63,7 +63,7 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   class probabilities and rotated boxes with their corners. `plot`, `summary`, `save_txt` and `to_df` know both, and `track`
   follows rotated boxes ([docs/PYTHON.md](docs/PYTHON.md#classification-and-oriented-boxes)).
 - **Semantic segmentation and depth in Python**: `folo.Folo` and the new `folo.SemanticSegmenter` and `folo.DepthEstimator`
-  give the class or the distance of every pixel, as arrays that are not copied again or without NumPy. `plot` paints both,
+  give the class or the distance of every pixel, without a copy, as an array or without NumPy. `plot` paints both,
   and `save` writes them as PNG labels to train on. Python now runs models of all seven vision tasks
   ([docs/PYTHON.md](docs/PYTHON.md#semantic-segmentation-and-depth)).
 - **Queues, distances and repetitions in Python**: `folo.solutions` gets `QueueManager` (who is waiting, for how long, and an

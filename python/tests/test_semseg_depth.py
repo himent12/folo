@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import array, copy, ctypes, json, pickle, struct, sys, unittest, zlib
+import array, copy, ctypes, gc, json, pickle, struct, sys, threading, unittest, zlib
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 from unittest import mock
 
 import _helpers
@@ -16,6 +16,7 @@ from folo.errors import (
     FoloInternalError, FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloInvalidWeightsError, FoloIoError,
     FoloMissingToolError,
 )
+from folo.maps import NativeResult
 
 CLASSES = ("road", 'a"],"timing":{b', "sky")
 NAMES = dict(enumerate(CLASSES))
@@ -35,20 +36,20 @@ def _report(**fields: object) -> bytes:
     return json.dumps(text, separators=(",", ":")).encode()
 
 
-def segmented() -> folo.SemsegResult:
-    """What the native library would return for ``CLASS_IDS``, decoded."""
+def segmented(free: Callable[[Any], None] = lambda result: None) -> folo.SemsegResult:
+    """What the native library would return for ``CLASS_IDS``, decoded. ``free`` gets the native result at the end of its life."""
     shares = [(i, CLASS_IDS.count(i), CLASS_IDS.count(i) / 12) for i in (2, 0, 1)]
     table = (CFoloClassShare * 3)(*(CFoloClassShare(*share, CLASSES[share[0]].encode()) for share in shares))
     text = _report(classes=[{"class": i, "name": CLASSES[i], "pixels": n, "fraction": part} for i, n, part in shares])
     native = CFoloSemsegResult(WIDTH, HEIGHT, (ctypes.c_uint8 * 12)(*CLASS_IDS), 12, table, 3, CFoloTiming(1.0, 2.0, 0.5, 3.5), text)
-    return _decode.decode_class_map(_decode.SEMSEG_RESULT.unpack_from(native), CLASSES)
+    return _decode.decode_class_map(_decode.SEMSEG_RESULT.unpack_from(native), CLASSES, NativeResult(native, free))
 
 
-def measured() -> folo.DepthResult:
-    """What the native library would return for ``DEPTHS``, decoded."""
+def measured(free: Callable[[Any], None] = lambda result: None) -> folo.DepthResult:
+    """What the native library would return for ``DEPTHS``, decoded. ``free`` gets the native result at the end of its life."""
     mean = sum(DEPTHS) / 12
     native = CFoloDepthResult(WIDTH, HEIGHT, (ctypes.c_float * 12)(*DEPTHS), 12, 0.25, 8.0, mean, CFoloTiming(1.0, 2.0, 0.5, 3.5), _report(depth={"min": 0.25, "max": 8.0, "mean": mean}))
-    return _decode.decode_depth(_decode.DEPTH_RESULT.unpack_from(native))
+    return _decode.decode_depth(_decode.DEPTH_RESULT.unpack_from(native), NativeResult(native, free))
 
 
 def read_gray_png(path: str) -> Tuple[int, int, int, List[int]]:
@@ -101,6 +102,23 @@ class TestNativeResults(unittest.TestCase):
                 self.assertEqual(other, result)
         self.assertNotEqual(segmented().class_map, folo.ClassMap(4, 3, bytes(12)))
         self.assertNotEqual(segmented().class_map, folo.ClassMap(3, 4, bytes(CLASS_IDS)))
+
+
+    def test_native_memory_lives_as_long_as_something_uses_it(self) -> None:
+        freed: List[Any] = []
+        makers: Tuple[Tuple[Callable[..., Any], Any], ...] = ((segmented, CLASS_IDS), (measured, DEPTHS))
+        for make, values in makers:
+            freed.clear()
+            result = make(freed.append)
+            pixels = (result.class_map if isinstance(result, folo.SemsegResult) else result.depth).pixels
+            sent = pickle.loads(pickle.dumps(result))
+            del result
+            gc.collect()
+            self.assertEqual((freed, sum(pixels.tolist(), [])), ([], list(values)))  # Only the view is left, and it still works.
+            del pixels
+            self.assertEqual(len(freed), 1)
+            again = (sent.class_map if isinstance(sent, folo.SemsegResult) else sent.depth).pixels
+            self.assertEqual(sum(again.tolist(), []), list(values))  # A copy has bytes of its own.
 
 
 class TestMaps(unittest.TestCase):
@@ -156,7 +174,7 @@ class TestMaps(unittest.TestCase):
         self.assertEqual(saved(65.535, 65.5354), [65535, 65535])
         with self.assertRaisesRegex(ValueError, "65.5355 does not fit"): saved(1.0, 65.5355)
         with self.assertRaisesRegex(ValueError, "8 does not fit into 16 bits with scale=8192: use a smaller one"): depth.save(tmp / "d.png", scale=8192)
-        for scale in (0, -1.0, float("nan"), float("inf"), "1000", True, 1e-50, 1e50):
+        for scale in (0, -1.0, float("nan"), float("inf"), "1000", True, 1e-50, 1e50, 10**400):
             with self.subTest(scale), self.assertRaisesRegex(ValueError, "scale must be a number above 0"): depth.save(tmp / "d.png", scale=scale)  # type: ignore[arg-type]
         for one in (segmented().class_map, depth):
             with self.assertRaisesRegex(ValueError, r"must end in \.png"): one.save(tmp / "d.jpg")
@@ -357,6 +375,39 @@ class TestRealModels(unittest.TestCase):
             (self.tmp / f"{task}.folo").write_bytes(raw)
             with self.subTest(task), folo.Folo(self.tmp / f"{task}.folo", device="cpu", imgsz=64) as model:
                 with self.assertRaisesRegex(FoloInternalError, "not finite"): model(self.frame)
+
+    def test_maps_stay_valid_without_their_model(self) -> None:
+        other_frame = (bytes(reversed(self.rgb)), self.WIDTH, self.HEIGHT)
+        for task, kind, field in (("semseg", folo.SemanticSegmenter, "class_map"), ("depth", folo.DepthEstimator, "depth")):
+            freed: List[bool] = []
+            find = kind._function
+
+            def function(model: Any, lib: Any, name: str) -> Any:
+                native = find(model, lib, name)
+                return (lambda result: (freed.append(bool(result)), native(result))) if name == "result_free" else native
+
+            with self.subTest(task), mock.patch.object(kind, "_function", function):
+                model: Any = kind(self.models[task], device="cpu", imgsz=64)
+                held = getattr(model.predict(self.frame), field)  # Only the map is kept, not its result.
+                want, pixels, copied = held.pixels.tolist(), held.pixels, pickle.loads(pickle.dumps(held))
+                rows = held.numpy()[2:4] if _helpers.optional_import("numpy") is not None else None
+                for _ in range(3): self.assertNotEqual(getattr(model.predict(other_frame), field), held)
+                self.assertEqual((freed, held.pixels.tolist(), pixels.tolist()), ([True] * 3, want, want))
+                with self.assertRaises(FoloIoError): model.predict(self.tmp / "missing.png")
+                model.close()
+                gc.collect()
+                self.assertEqual((freed, held.pixels.tolist(), copied, copy.deepcopy(held)), ([True] * 3, want, held, held))
+                del held
+                self.assertEqual((freed, pixels.tolist()), ([True] * 3, want))
+                if rows is not None:
+                    with self.assertRaises(ValueError): rows.flags.writeable = True
+                    del pixels
+                    self.assertEqual((freed, rows.tolist()), ([True] * 3, want[2:4]))  # Two rows keep the whole map.
+                left = [rows if rows is not None else pixels]
+                rows = pixels = None
+                thread = threading.Thread(target=left.clear)
+                thread.start(); thread.join()
+                self.assertEqual((freed, copied.pixels.tolist()), ([True] * 4, want))
 
     def test_folo_runs_both(self) -> None:
         for task, kind, field in (("semseg", folo.SemanticSegmenter, "class_map"), ("depth", folo.DepthEstimator, "depth")):

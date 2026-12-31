@@ -280,7 +280,7 @@ for box in folo.Folo("folo-n")("photo.jpg").boxes:
 | | |
 |---|---|
 | `class_map.pixels[y, x]`, `depth.pixels[y, x]` | One value: a class id, or a distance in the unit of the training data, which is metres for metric data. `pixels` is a `memoryview` and needs no other package. |
-| `class_map.numpy()`, `depth.numpy()` | All values as a `(height, width)` array of `uint8` or `float32`. Read-only and not a copy: take `.copy()` to change it. |
+| `class_map.numpy()`, `depth.numpy()` | All values as a `(height, width)` array of `uint8` or `float32`. Read-only and not a copy: take `.copy()` to change it. Arrays and `pixels` stay valid when the model is closed. A part of one keeps the whole map in memory. |
 | `class_map.save(path)` | A gray PNG with the class ids, as in [datasets for semantic segmentation](DATA.md#semantic-segmentation-masks). It looks almost black. Needs Pillow. |
 | `depth.save(path, scale=1000)` | A gray PNG with 16 bits and `scale` steps per metre, as in [datasets for depth](DATA.md#depth-maps). 1000 gives millimetres and reaches 65.5 metres. Needs Pillow. |
 | `depth.min`, `.max`, `.mean` | The nearest and the farthest pixel, and the mean of all. |

@@ -4,29 +4,52 @@ from __future__ import annotations
 
 import ctypes
 import struct
+from contextlib import suppress
 from dataclasses import dataclass
 from numbers import Real
 from operator import index
 from pathlib import Path
-from typing import Any, ClassVar, Tuple, Union
+from typing import Any, Callable, ClassVar, Dict, Tuple, Union
 
 from ._ffi import PathLike
 from .errors import FoloMissingToolError
 
 
-@dataclass(frozen=True, init=False, repr=False)
+class NativeResult:
+    """Owns a result struct of the native library, and frees it when nothing uses its memory any more."""
+
+    __slots__ = ("_result", "_free")
+
+    def __init__(self, result: Any, free: Callable[[Any], None]) -> None:
+        self._result, self._free = result, free
+
+    def __del__(self) -> None:
+        if self._result:  # It stays NULL when the call fails.
+            self._free(self._result)
+
+    def view(self, address: int, size: int) -> memoryview:
+        """Read-only bytes of the result, not a copy. They keep it alive, and so does everything made from them."""
+        memory = (ctypes.c_ubyte * size).from_address(address)
+        memory._owner = self  # type: ignore[attr-defined]
+        return memoryview(memory).toreadonly().cast("B")
+
+
+@dataclass(frozen=True, init=False, repr=False, eq=False)
 class _PixelMap:
     """The values of an image's pixels, row after row, in the memory that they came in."""
 
     width: int
     height: int
-    _data: bytes
+    _data: Union[bytes, memoryview]
     #: The type of a value for ``memoryview``, and its bytes.
     _format: ClassVar[str]
     _size: ClassVar[int]
 
     def __init__(self, width: int, height: int, data: Union[bytes, bytearray, memoryview]) -> None:
-        width, height, data = index(width), index(height), bytes(data)  # No copy of what is `bytes` already.
+        width, height = index(width), index(height)
+        # What can still change is copied. A view of a native result cannot: `NativeResult.view` is the only one.
+        if not (isinstance(data, memoryview) and isinstance(getattr(data.obj, "_owner", None), NativeResult)):
+            data = bytes(data)
         if width < 1 or height < 1 or len(data) != width * height * self._size:
             raise ValueError(f"{len(data)} bytes are not the values of {width}x{height} pixels")
         vars(self).update(width=width, height=height, _data=data)
@@ -48,6 +71,15 @@ class _PixelMap:
         except ImportError as exc:
             raise FoloMissingToolError(f"{type(self).__name__}.numpy() needs NumPy: pip install numpy") from exc
         return numpy.frombuffer(self._data, self._format).reshape(self.shape)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {**vars(self), "_data": bytes(self._data)}  # A copy, or one for another process, gets bytes of its own.
+
+    def __eq__(self, other: object) -> bool:
+        return self.__getstate__() == other.__getstate__() if isinstance(other, type(self)) else NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(tuple(self.__getstate__().values()))  # Of bytes, because a view of native memory has no hash.
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.width}x{self.height})"
@@ -78,7 +110,7 @@ class ClassMap(_PixelMap):
         return self._save_png(path, Image.frombytes("L", (self.width, self.height), self._data))
 
 
-@dataclass(frozen=True, init=False, repr=False)
+@dataclass(frozen=True, init=False, repr=False, eq=False)
 class DepthMap(_PixelMap):
     """How far away every pixel is, as ``float32``, in the unit of the model's training data: metres for metric data."""
 
@@ -105,7 +137,10 @@ class DepthMap(_PixelMap):
         from ._draw import _pillow
 
         # The numbers of NumPy are `Real` too. All is computed as FOLO's own encoder does it, in 32 bits.
-        steps_per_metre = ctypes.c_float(float(scale)).value if isinstance(scale, Real) and not isinstance(scale, bool) else 0.0
+        steps_per_metre = 0.0
+        if isinstance(scale, Real) and not isinstance(scale, bool):
+            with suppress(OverflowError):  # A whole number can be too large for a float.
+                steps_per_metre = ctypes.c_float(float(scale)).value
         if not 0.0 < steps_per_metre < float("inf"):
             raise ValueError(f"scale must be a number above 0, got {scale!r}")
         Image, *_ = _pillow("DepthMap.save()")
