@@ -23,27 +23,30 @@ WGSL GPU kernels, training, evaluation, benchmarking, and export) with two front
 
 ## Agentic team & subagents
 
-Use only **Gemini 4 Neon** and **GPT-6.3 Astra** for FOLO work in T3 Code.
-Use **Gemini 4 Neon** for everything: orchestration, planning, research, architecture, implementation, debugging, UI,
-testing, app play-testing, writing, and the required independent Neon PR review. Use **GPT-6.3 Astra** only for
-required independent PR reviews (and UI review rubrics alongside Neon).
+Use only **Gemini 4 Neon**, **GPT-6.3 Astra**, and **Claude Opus 5.6** (via Claude Code) for FOLO work.
+Use **Gemini 4 Neon** by default for everything: orchestration, planning, research, architecture, implementation,
+debugging, UI, testing, app play-testing, writing, and the required independent Neon PR review. **Claude Opus 5.6**
+(via Claude Code) is also allowed for implementation and additional independent PR review. Use **GPT-6.3 Astra**
+only for required independent PR reviews (and UI review rubrics alongside Neon).
 
 | Role | Preferred model | Responsibility |
 |---|---|---|
 | Main orchestrator | Gemini 4 Neon | Plan focused PRs, coordinate agents, track CI and reviews, merge approved changes when authorized and update the roadmap. |
-| Implementer | Gemini 4 Neon | Research, design, implement, test, open PRs to `main` and fix findings. |
+| Implementer | Gemini 4 Neon (default), or Claude Opus 5.6 (via Claude Code) | Research, design, implement, test, open PRs to `main` and fix findings. |
 | App play-tester | Gemini 4 Neon | Exercise Studio, Desktop, CLI and MCP end to end, including failures and live states. |
-| PR reviewers | Gemini 4 Neon (high) and GPT-6.3 Astra (high, standard) | Independently review every PR against `origin/main`. Both are required. |
+| PR reviewers | Gemini 4 Neon (high) and GPT-6.3 Astra (high, standard); optional additional Claude Opus 5.6 (via Claude Code) | Independently review every PR against `origin/main`. Neon and Astra are both required; Opus review is additional. |
 | Writer | Gemini 4 Neon | Improve documentation, guides, release notes and interface copy. |
 
 Use Antigravity with `gemini-4-neon` (`thought_level: "high"`) by default, and `thought_level: "xhigh"` for complex
-orchestration, architecture, or kernel work. Use Codex with `gpt-6.3-astra` (`reasoningEffort: "high"`,
+orchestration, architecture, or kernel work. **Claude Opus 5.6** runs via Claude Code for implementation or
+additional independent PR review. Use Codex with `gpt-6.3-astra` (`reasoningEffort: "high"`,
 `serviceTier: "default"`) only for required independent PR reviews (and UI review rubrics alongside Neon).
 
 Subagent guidelines:
 - **The orchestrator decides when a PR is ready to merge.** Get independent reviews from Neon and Astra
-  regardless of who implemented the change. Resolve real defects, explain declined findings and require green CI. Use judgment
-  about follow-up reviews. Minor suggestions alone do not justify another round.
+  regardless of who implemented the change (an independent Claude Opus 5.6 review via Claude Code is additional and
+  does not replace either required review). Resolve real defects, explain declined findings and require green CI.
+  Use judgment about follow-up reviews. Minor suggestions alone do not justify another round.
 - **Never grade your own PR.** Use fresh, independent reviewers for code review and app play-testing. Keep checks
   focused on the behavior that changed and add regression tests where they protect a real risk.
 - Keep worktrees disjoint when running subagents in parallel so two subagents never edit the same checkout or files.
