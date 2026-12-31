@@ -169,19 +169,30 @@ fn sahi_tiled_parity_f32_int8_o2o_batched_and_gpu() {
     }
 }
 
-/// Tiled prediction with an owned copy of every tile, from the public parts.
+/// Tiled prediction with an owned copy of every tile, from the public parts. With the full image, boxes that end within
+/// two pixels of an edge between tiles are left out.
 fn predict_copied_tiles(p: &Predictor, img: &Image, cfg: &TileConfig) -> Vec<Detection> {
-    let mut dets = Vec::new();
+    let (mut dets, mut cuts) = (Vec::new(), 0);
     for rects in compute_tiles(img.width, img.height, cfg).unwrap().chunks(cfg.tile_batch) {
         let copies: Vec<_> = rects.iter().map(|&r| crop_tile(img, r).unwrap()).collect();
         for (r, pred) in rects.iter().zip(p.predict_batch(&copies).unwrap()) {
             let (x, y) = (r.x as f32, r.y as f32);
-            dets.extend(pred.detections.into_iter().map(|d| Detection { bbox: d.bbox.translate(x, y), ..d }));
+            let (x2, y2) = (r.x + r.width, r.y + r.height);
+            dets.extend(pred.detections.into_iter().filter_map(|d| {
+                let b = d.bbox.translate(x, y);
+                let cut = (r.x > 0 && b.x1 - x <= 2.0)
+                    || (r.y > 0 && b.y1 - y <= 2.0)
+                    || (x2 < img.width && x2 as f32 - b.x2 <= 2.0)
+                    || (y2 < img.height && y2 as f32 - b.y2 <= 2.0);
+                cuts += usize::from(cut);
+                (!cut || !cfg.full_image).then_some(Detection { bbox: b, ..d })
+            }));
         }
     }
     if cfg.full_image {
         dets.extend(p.predict(img).unwrap().detections);
     }
+    assert!(cuts > 0, "no box is cut");
     merge_tiled_detections(dets, img.width, img.height, cfg).unwrap()
 }
 

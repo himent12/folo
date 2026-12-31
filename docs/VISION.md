@@ -795,11 +795,47 @@ only eight bytes per image on a four-class head, so prediction keeps the dense p
   (eliminating per-image remainder batches and sequential batch-1 full-image passes while preserving exact CPU parity
   with `predict_tiled`) and merges per-image tile detections in parallel.
 - Images already fitting within a single tile degrade directly to `Predictor::predict` with zero slicing overhead.
-- An optional full-image pass (`full_image`, on by default) preserves large objects spanning tile boundaries.
+- An optional full-image pass (`full_image`, on by default) preserves large objects spanning tile boundaries. With it,
+  boxes within 2 pixels of an edge between tiles are left out of the merge (`TileConfig::keeps_box`). Such a box may show
+  only a part of its object, but can have a higher score than the box of the whole object and replace it. Without the
+  full-image pass they stay, because they may be all there is of a large object.
 - `merge_tiled_detections` maps and clips boxes to original-image coordinates, sorts deterministically independent of
   tile order, clusters duplicates via `TileMergeMetric::Ios` (default, suppressing truncated tile-edge fragments) or
   `TileMergeMetric::Iou`, and refines agreeing boxes with `BoxFusion::Vote` (default), `BoxFusion::Sebf`, or
   `BoxFusion::None` without letting IoS-suppressed fragments shrink a full box.
+
+**When it helps.** Tiles help when objects are only a few pixels large after the whole image is reduced to `imgsz`.
+Give the tiles an overlap larger than the small objects you look for. Tiles should not be larger than `imgsz`: those
+of 1280 pixels at `imgsz` 640 found few of the small objects that tiles of 640 pixels found. On photos that are
+already near `imgsz`, one view is faster and about as good. Measured with the published `folo-n` and `folo-s` on COCO
+val2017 photos (f16, `multi_label`):
+
+- **Large frames:** 41 frames of 3840×2560 pixels, each with 24 photos at their own size, `imgsz` 640, tiles of 640
+  pixels. Every photo is scored alone. These frames are synthetic: real ones have no borders between scenes.
+- **Photos:** 1,000 single photos, most 640 pixels wide, `imgsz` 640, tiles of 320 pixels.
+
+AP is COCO AP at `conf` 0.001. F1 counts boxes with a score of at least 0.25 that match an object at IoU 0.5.
+
+| folo-n | frames AP | AP small | AP large | F1 | photos AP | AP small | AP large | F1 |
+|---|---|---|---|---|---|---|---|---|
+| one view, `imgsz` 640 | 6.9 | 0.1 | 18.3 | 19.7 | 41.0 | 19.7 | 59.7 | 58.1 |
+| one view, `imgsz` 1280 | 19.3 | 3.4 | 42.0 | 36.4 | 35.7 | 29.3 | 38.0 | 56.0 |
+| one view, `imgsz` 1920 | 27.0 | 7.1 | 49.2 | 45.2 | | | | |
+| tiled, cut boxes kept | 28.9 | 15.9 | 39.7 | 53.2 | 29.3 | 24.3 | 33.2 | 51.2 |
+| **tiled, default** | 31.5 | 16.6 | 42.1 | 55.4 | 39.4 | 25.3 | 51.7 | 59.2 |
+| tiled, `TileMergeMetric::Iou` | 32.8 | 17.2 | 43.4 | 56.0 | 41.3 | 27.0 | 53.7 | 59.3 |
+
+| folo-s | frames AP | AP small | AP large | F1 | photos AP | AP small | AP large | F1 |
+|---|---|---|---|---|---|---|---|---|
+| one view, `imgsz` 640 | 12.2 | 0.5 | 30.3 | 26.2 | 45.7 | 26.5 | 64.2 | 63.4 |
+| one view, `imgsz` 1920 | 35.7 | 11.4 | 60.6 | 54.3 | | | | |
+| tiled, cut boxes kept | 33.9 | 23.3 | 44.2 | 58.2 | 32.9 | 27.9 | 37.5 | 55.3 |
+| **tiled, default** | 37.9 | 24.0 | 50.3 | 61.0 | 43.4 | 29.5 | 56.8 | 62.9 |
+| tiled, `TileMergeMetric::Iou` | 39.6 | 25.1 | 51.5 | 62.4 | 45.7 | 32.0 | 59.0 | 63.5 |
+
+`Iou` finds more objects that partly cover each other, and more false ones. The rule for cut boxes was chosen on 720
+other photos. Joining the boxes of a cut object into their outline (non-maximum merging) was tried too: it also joins
+neighbors, and AP fell to 3.8 on the frames and 4.5 on the photos with folo-n.
 
 ### RGB edge adjustment
 

@@ -89,12 +89,21 @@ impl TileDetectOptions {
     }
 }
 
-fn shift_detections(dets: Vec<Detection>, tile: TileRect, out: &mut Vec<Detection>) {
+/// Add the boxes of one tile to `out`, in pixels of the `w * h` image, without those that [`TileConfig::keeps_box`]
+/// leaves out.
+fn shift_detections(
+    dets: Vec<Detection>,
+    tile: TileRect,
+    cfg: &TileConfig,
+    [w, h]: [u32; 2],
+    out: &mut Vec<Detection>,
+) {
     let (ox, oy) = (tile.x as f32, tile.y as f32);
-    out.extend(dets.into_iter().map(|d| Detection {
+    let shifted = dets.into_iter().map(|d| Detection {
         bbox: Xyxy::new(d.bbox.x1 + ox, d.bbox.y1 + oy, d.bbox.x2 + ox, d.bbox.y2 + oy),
         ..d
-    }));
+    });
+    out.extend(shifted.filter(|d| cfg.keeps_box(tile, &d.bbox, w, h)));
 }
 
 /// Maximum number of tiles allowed in one browser [`Detector::detect_tiled`] call (64×64 grid). Checked in `O(1)`
@@ -214,7 +223,7 @@ impl Detector {
                 let t_shift = Instant::now();
                 for (dets, &tile) in batch_dets.into_iter().zip(chunk) {
                     check_tiled_detection_budget(all_dets.len(), dets.len())?;
-                    shift_detections(dets, tile, &mut all_dets);
+                    shift_detections(dets, tile, &tile_cfg, [width, height], &mut all_dets);
                 }
                 timing.post += ms(t_shift);
             }
@@ -236,7 +245,7 @@ impl Detector {
                 timing.add(t);
                 let t_shift = Instant::now();
                 check_tiled_detection_budget(all_dets.len(), dets.len())?;
-                shift_detections(dets, tile, &mut all_dets);
+                shift_detections(dets, tile, &tile_cfg, [width, height], &mut all_dets);
                 timing.post += ms(t_shift);
             }
             drop(tile_rgba);

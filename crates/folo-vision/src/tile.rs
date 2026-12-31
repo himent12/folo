@@ -122,7 +122,26 @@ impl TileConfig {
         }
         Ok(())
     }
+
+    /// Whether a box found in `tile` takes part in the merge, with `bbox` in pixels of the `img_w * img_h` image.
+    ///
+    /// A box at an edge that the tile shares with the rest of the image may show only a part of its object. It can still
+    /// have a higher score than the box of the whole object, and the merge would then drop the whole one. So with
+    /// [`Self::full_image`] such a box is left out: a neighboring tile or the full image shows the object uncut. Without
+    /// that pass every box takes part, because a cut one may be all there is of a large object.
+    pub fn keeps_box(&self, tile: TileRect, bbox: &Xyxy, img_w: u32, img_h: u32) -> bool {
+        let (left, top) = (tile.x as f32 + CUT_MARGIN, tile.y as f32 + CUT_MARGIN);
+        let (x2, y2) = (tile.x.saturating_add(tile.width), tile.y.saturating_add(tile.height));
+        let cut = (tile.x > 0 && bbox.x1 <= left)
+            || (tile.y > 0 && bbox.y1 <= top)
+            || (x2 < img_w && bbox.x2 >= x2 as f32 - CUT_MARGIN)
+            || (y2 < img_h && bbox.y2 >= y2 as f32 - CUT_MARGIN);
+        !(self.full_image && cut)
+    }
 }
+
+/// How close to an edge of its tile a box counts as cut, in image pixels.
+const CUT_MARGIN: f32 = 2.0;
 
 fn axis_starts(img_len: u32, tile_len: u32, overlap: f32) -> (u32, Vec<u32>) {
     let tw = tile_len.min(img_len);
@@ -505,10 +524,12 @@ impl Predictor {
                 );
                 for (pred, &(img_idx, tile)) in preds.into_iter().zip(chunk) {
                     let (ox, oy) = (tile.x as f32, tile.y as f32);
+                    let (width, height) = (imgs[img_idx].width(), imgs[img_idx].height());
                     per_img_dets[img_idx].extend(
                         pred.detections
                             .into_iter()
-                            .map(|d| Detection { bbox: d.bbox.translate(ox, oy), ..d }),
+                            .map(|d| Detection { bbox: d.bbox.translate(ox, oy), ..d })
+                            .filter(|d| tile_cfg.keeps_box(tile, &d.bbox, width, height)),
                     );
                 }
             }
@@ -627,6 +648,36 @@ mod tests {
         ] {
             assert!(bad.validate().is_err());
         }
+    }
+
+    #[test]
+    fn only_boxes_cut_by_an_inner_tile_edge_are_left_out() {
+        let cfg = TileConfig::new(100);
+        let middle = TileRect { x: 50, y: 60, width: 100, height: 100 };
+        let boxes = [
+            // Inside, then at the left, top, right and bottom edge, and just past the margin of each.
+            (Xyxy::new(80., 80., 120., 120.), true),
+            (Xyxy::new(50., 80., 120., 120.), false),
+            (Xyxy::new(80., 61.5, 120., 120.), false),
+            (Xyxy::new(80., 80., 150., 120.), false),
+            (Xyxy::new(80., 80., 120., 158.), false),
+            (Xyxy::new(52.5, 62.5, 147.5, 157.5), true),
+        ];
+        for (bbox, keep) in boxes {
+            assert_eq!(cfg.keeps_box(middle, &bbox, 200, 220), keep, "{bbox:?}");
+            // An edge of the image cuts nothing off, and tiles alone keep every box.
+            let shifted = bbox.translate(-50., -60.);
+            assert!(cfg.keeps_box(TileRect { x: 0, y: 0, ..middle }, &shifted, 100, 100), "{bbox:?}");
+            let alone = TileConfig { full_image: false, ..cfg.clone() };
+            assert!(alone.keeps_box(middle, &bbox, 200, 220), "{bbox:?}");
+        }
+
+        // The merge keeps the higher score, so a cut box would replace the whole object.
+        let (whole, cut) = (det(80., 80., 180., 120., 0.8, 0), det(80., 80., 150., 120., 0.9, 0));
+        let merged = |dets| merge_tiled_detections(dets, 200, 220, &cfg).unwrap();
+        assert_eq!(merged(vec![whole, cut])[0].score, cut.score);
+        let kept = [cut].into_iter().filter(|d| cfg.keeps_box(middle, &d.bbox, 200, 220));
+        assert_eq!(merged(kept.chain([whole]).collect()), [whole]);
     }
 
     #[test]

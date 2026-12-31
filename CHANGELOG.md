@@ -6,6 +6,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 ## Unreleased
 
 ### Fixed
+- Tiled detection (`folo predict --tile`, `predict_tiled`, `detectTiled`, `detect_image_tiled`) could return a box cut off
+  at the edge of a tile instead of the box of the whole object. On COCO photos with `folo-n`, tiled AP rises from
+  29.3 to 39.4 ([docs/VISION.md](docs/VISION.md#tiled-inference-sahi)).
 - Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
   because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
 - The command that Studio and the server show to repeat a run (`GET /api/runs/{id}/cli`) left out many recorded

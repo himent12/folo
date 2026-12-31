@@ -584,7 +584,8 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
 /// - Larger images are sliced deterministically with [`folo_vision::tile::compute_tiles`],
 ///   letterboxed to `model.config().image_size` preserving aspect ratio, evaluated in batches up
 ///   to `tile_cfg.batch_tiles()`, unmapped into `[0, image.width] x [0, image.height]`, and merged
-///   with an optional full-frame global pass via [`folo_vision::tile::merge_tiled_detections`].
+///   with an optional full-frame global pass via [`folo_vision::tile::merge_tiled_detections`]. With that pass,
+///   boxes cut off at an edge between tiles are left out ([`TileConfig::keeps_box`]).
 /// - On `wasm32-unknown-unknown`, CPU-resident models are supported; GPU (WebGPU) models return
 ///   [`OmniError::Invalid`] because synchronous GPU readback is unsupported on WebGPU.
 pub fn detect_image_tiled<M: OmniModel + ?Sized>(
@@ -658,8 +659,11 @@ pub fn detect_image_tiled<M: OmniModel + ?Sized>(
                 dets.truncate(tile_cfg.tile.max_det);
                 dets
             } else {
-                let all_dets: Vec<Detection> = per_view.into_iter().flat_map(|(_, d)| d).collect();
-                merge_tiled_detections(all_dets, image.width, image.height, &tile_cfg.tile)?
+                let (cfg, w, h) = (&tile_cfg.tile, image.width, image.height);
+                let boxes = per_view.into_iter().flat_map(|(tile, dets)| {
+                    dets.into_iter().filter(move |d| tile.is_none_or(|t| cfg.keeps_box(t, &d.bbox, w, h)))
+                });
+                merge_tiled_detections(boxes.collect(), w, h, cfg)?
             };
             Ok((detections, full_frame_included))
         })?
@@ -679,7 +683,7 @@ mod tests {
     use folo_vision::boxes::Xyxy;
     use folo_vision::model::HeadMode;
     use folo_vision::nms::{Detection, NmsConfig, postprocess};
-    use folo_vision::tile::TileRect;
+    use folo_vision::tile::{TileRect, compute_tiles, crop_tile, merge_tiled_detections};
 
     use folo_nn::Module;
 
@@ -732,6 +736,34 @@ mod tests {
                 assert_eq!(one, want, "{w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn boxes_cut_between_tiles_do_not_reach_the_merge() {
+        let model = o2o_model();
+        let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
+        let mut img = Image::new(128, 64, [40, 50, 60]);
+        img.fill_rect(30, 12, 90, 44, [200, 90, 30]);
+        let detect = |img: &Image, cfg: &OmniTileConfig| {
+            let out = detect_image_tiled(&model, img, &nms, 0.5, cfg).unwrap();
+            (out.detections, out.full_frame_included)
+        };
+        // The same views one by one, each with one tile for everything.
+        let (whole, cfg) = (OmniTileConfig::new(128, 64), OmniTileConfig::new(64, 64).with_batch_tiles(1));
+        let (mut boxes, mut cut) = (detect(&img, &whole).0, 0);
+        for tile in compute_tiles(128, 64, &cfg.tile).unwrap() {
+            for d in detect(&crop_tile(&img, tile).unwrap(), &whole).0 {
+                let bbox = d.bbox.translate(tile.x as f32, tile.y as f32);
+                if cfg.tile.keeps_box(tile, &bbox, 128, 64) {
+                    boxes.push(Detection { bbox, ..d });
+                } else {
+                    cut += 1;
+                }
+            }
+        }
+        assert!(cut > 0 && !boxes.is_empty());
+        let want = merge_tiled_detections(boxes, 128, 64, &cfg.tile).unwrap();
+        assert_eq!(detect(&img, &cfg), (want, true));
     }
 
     #[test]
