@@ -447,7 +447,8 @@ class Folo:
         trackers = {"csv": csv, "tensorboard": tensorboard, "jsonl": jsonl, "webhook": webhook}
         keys = training_keys(lora, trackers, overrides, resumed=resume is not None)
         shown = public_settings({
-            "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device or self.device, **lora, **options, **(overrides or {}),
+            "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device or self.device,
+            **lora, **trackers, **options, **(overrides or {}),
         })
         run = TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None)
         followers = _Followers(callbacks, run)

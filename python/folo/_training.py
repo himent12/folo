@@ -29,7 +29,9 @@ def training_keys(
     if isinstance(target := lora.get("lora_target"), (list, tuple)):
         lora["lora_target"] = {"custom_patterns": list(target)}
     keys = {**lora, **{f"trackers.{name}": value for name, value in trackers.items()}}
-    if clash := sorted(set(keys) & set(overrides)):
+    nested = overrides.get("trackers")  # {"trackers": {"csv": True}} sets the same key as {"trackers.csv": True}.
+    also = {f"trackers.{name}" for name in nested} if isinstance(nested, Mapping) else set()
+    if clash := sorted(set(keys) & (set(overrides) | also)):
         raise _invalid_config(f"`{'`, `'.join(clash)}` is set twice: in overrides, and by an argument of train()")
     return {**keys, **overrides}
 

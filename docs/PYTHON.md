@@ -231,7 +231,7 @@ from folo.callbacks import TrainCallback, WandbCallback
 
 class Notify(TrainCallback):
     def on_epoch_end(self, run, epoch):
-        print(f"{epoch.epoch}/{run.epochs}", epoch.metrics.map50_95, "best:", run.best.epoch)
+        print(f"{epoch.epoch}/{run.epochs}", epoch.metrics.map50_95, "new best" if epoch is run.best else "")
 
     def on_train_end(self, run):
         print(run.status, run.result or run.error)

@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload
 
 _T = TypeVar("_T")
+
+
+def _number(value: Any) -> float:
+    """A number of a record. JSON has no NaN, so the program writes null."""
+    return math.nan if value is None else float(value)
 
 
 def _opt_float(val: Any) -> Optional[float]:
@@ -433,9 +439,9 @@ class ValMetrics:
         for row in data.get("per_class") or ():
             index = int(row["class"])
             name = row.get("name") or (names[index] if index < len(names) else str(index))
-            rows.append(ClassMetrics(index, str(name), *(float(row[k]) for k in ("map50", "map50_95", "precision", "recall"))))
+            rows.append(ClassMetrics(index, str(name), *(_number(row[k]) for k in ("map50", "map50_95", "precision", "recall"))))
         return cls(
-            *(float(data[k]) for k in ("map50", "map50_95", "precision", "recall")),
+            *(_number(data[k]) for k in ("map50", "map50_95", "precision", "recall")),
             per_class=tuple(rows), best_f1_conf=_opt_float(data.get("best_f1_conf")), raw=data,
         )
 

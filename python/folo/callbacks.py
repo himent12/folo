@@ -4,12 +4,13 @@
 >>> from folo.callbacks import TrainCallback, WandbCallback
 >>> class Best(TrainCallback):
 ...     def on_epoch_end(self, run, epoch):
-...         print(epoch.epoch, epoch.metrics.map50_95, run.best.epoch)
+...         print(epoch.epoch, epoch.metrics.map50_95, "new best" if epoch is run.best else "")
 >>> Folo("folo-n").train("data.yaml", callbacks=[Best(), WandbCallback("shapes")])      # doctest: +SKIP
 """
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import math
 import os
@@ -20,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, 
 
 from ._converters import load_package
 from .errors import FoloMissingToolError, _invalid_config
-from .types import ValMetrics
+from .types import ValMetrics, _number
 
 if TYPE_CHECKING:
     from ._ffi import PathLike
@@ -29,11 +30,6 @@ if TYPE_CHECKING:
 _LOSSES = ("box", "cls", "dfl", "total")
 # How many failures in a row a logger reports. A service that is gone for good would fill the screen.
 _MAX_WARNINGS = 3
-
-
-def _number(value: Any) -> float:
-    """A number of a record. JSON has no NaN, so the program writes null."""
-    return math.nan if value is None else float(value)
 
 
 def _losses(record: Optional[Mapping[str, Any]]) -> Dict[str, float]:
@@ -76,7 +72,7 @@ class TrainEpoch:
     metrics: ValMetrics
     #: Seconds for training and validation.
     duration_s: float
-    #: Learning rate of the last step, if the run reported steps.
+    #: Learning rate of the last step that the run reported in this epoch, if any.
     lr: Optional[float] = None
 
     @classmethod
@@ -124,8 +120,9 @@ class TrainRun:
 
     @property
     def best(self) -> Optional[TrainEpoch]:
-        """The epoch with the highest mAP50-95 so far, the first one of equals."""
-        return max(self.history, key=lambda epoch: epoch.metrics.map50_95, default=None)
+        """The epoch with the highest mAP50-95 so far, the first one of equals. An epoch without that number is never the best."""
+        measured = (epoch for epoch in self.history if math.isfinite(epoch.metrics.map50_95))
+        return max(measured, key=lambda epoch: epoch.metrics.map50_95, default=None)
 
 
 class TrainCallback:
@@ -181,7 +178,8 @@ class _Followers:
                 callback.on_step_end(run, step)
         elif kind == "epoch":
             self._begin()
-            epoch = TrainEpoch.from_dict(record, None if run.last_step is None else run.last_step.lr)
+            step_of_it = run.last_step if run.last_step is not None and run.last_step.epoch == int(record["epoch"]) else None
+            epoch = TrainEpoch.from_dict(record, None if step_of_it is None else step_of_it.lr)
             run.history.append(epoch)
             for callback in self.callbacks:
                 callback.on_val_end(run, epoch.metrics)
@@ -226,11 +224,20 @@ class _Logger(TrainCallback):
     warning, and the epoch is tried again after the next one: a broken connection must not end the training.
     """
 
+    _upload = False
+
     def on_train_start(self, run: TrainRun) -> None:
         """Opens the log. An exception stops the run."""
         self._waiting: List[TrainEpoch] = []
         self._failures = 0
-        self._open(run)
+        self._own = False
+        try:
+            self._open(run)
+        except BaseException:  # `on_train_end` will not be called, so what was opened has to end here.
+            if self._own:
+                with contextlib.suppress(Exception):
+                    self._stop("failed")
+            raise
 
     def on_epoch_end(self, run: TrainRun, epoch: TrainEpoch) -> None:
         """Logs the losses, the accuracy and the learning rate."""
@@ -265,7 +272,19 @@ class _Logger(TrainCallback):
     def _log(self, epoch: TrainEpoch) -> None:
         raise NotImplementedError
 
+    def _upload_weights(self, path: str) -> None:
+        raise NotImplementedError
+
     def _close(self, run: TrainRun) -> None:
+        try:
+            if self._upload and run.result is not None and run.result.best_weights:
+                self._upload_weights(run.result.best_weights)
+        finally:
+            if self._own:
+                self._stop(run.status)
+
+    def _stop(self, status: str) -> None:
+        """Ends what `_open` has started. It sets `_own` as soon as there is something to end."""
         raise NotImplementedError
 
 
@@ -285,10 +304,6 @@ def _package(name: str, needs: str, user: _Logger) -> Any:
 def _finite(epoch: TrainEpoch) -> Dict[str, float]:
     """The numbers that a service can draw."""
     return {name: value for name, value in epoch.scalars().items() if math.isfinite(value)}
-
-
-def _best_weights(run: TrainRun) -> Optional[str]:
-    return None if run.result is None else run.result.best_weights
 
 
 class WandbCallback(_Logger):
@@ -311,9 +326,9 @@ class WandbCallback(_Logger):
 
     def _open(self, run: TrainRun) -> None:
         config = {"model": run.model, **run.settings, **self._config}
-        self._own = self._wandb.run is None
-        if self._own:
+        if self._wandb.run is None:
             self._run = self._wandb.init(**{**self._init, "name": self._init["name"] or run.name}, config=config)
+            self._own = True
         else:
             self._run = self._wandb.run
             self._try(lambda: self._run.config.update(config, allow_val_change=True))
@@ -325,15 +340,13 @@ class WandbCallback(_Logger):
     def _log(self, epoch: TrainEpoch) -> None:
         self._run.log({"epoch": epoch.epoch, **_finite(epoch)})
 
-    def _close(self, run: TrainRun) -> None:
-        try:
-            if self._upload and (weights := _best_weights(run)):
-                artifact = self._wandb.Artifact(f"{self._run.id}-weights", type="model")
-                artifact.add_file(weights)
-                self._run.log_artifact(artifact)
-        finally:
-            if self._own:
-                self._run.finish(exit_code=1 if run.status == "failed" else 0)
+    def _upload_weights(self, path: str) -> None:
+        artifact = self._wandb.Artifact(f"{self._run.id}-weights", type="model")
+        artifact.add_file(path)
+        self._run.log_artifact(artifact)
+
+    def _stop(self, status: str) -> None:
+        self._run.finish(exit_code=1 if status == "failed" else 0)
 
 
 class MlflowCallback(_Logger):
@@ -356,31 +369,25 @@ class MlflowCallback(_Logger):
 
     def _open(self, run: TrainRun) -> None:
         params = {"model": run.model, **run.settings, **self._params}
-        self._own = self._mlflow.active_run() is None
-        if self._own:
+        if self._mlflow.active_run() is None:
             if self._uri is not None:
                 self._mlflow.set_tracking_uri(self._uri)
             if self._experiment is not None:
                 self._mlflow.set_experiment(self._experiment)
             self._mlflow.start_run(run_name=self._name or run.name)
-            try:
-                self._mlflow.log_params(params)
-            except BaseException:
-                self._mlflow.end_run("FAILED")
-                raise
+            self._own = True
+            self._mlflow.log_params(params)
         else:  # It may have a parameter of the same name, which MLflow does not change.
             self._try(lambda: self._mlflow.log_params(params))
 
     def _log(self, epoch: TrainEpoch) -> None:
         self._mlflow.log_metrics(_finite(epoch), step=epoch.epoch)
 
-    def _close(self, run: TrainRun) -> None:
-        try:
-            if self._upload and (weights := _best_weights(run)):
-                self._mlflow.log_artifact(weights, "weights")
-        finally:
-            if self._own:
-                self._mlflow.end_run({"completed": "FINISHED", "stopped": "KILLED"}.get(run.status, "FAILED"))
+    def _upload_weights(self, path: str) -> None:
+        self._mlflow.log_artifact(path, "weights")
+
+    def _stop(self, status: str) -> None:
+        self._mlflow.end_run({"completed": "FINISHED", "stopped": "KILLED"}.get(status, "FAILED"))
 
 
 class ClearmlCallback(_Logger):
@@ -404,9 +411,9 @@ class ClearmlCallback(_Logger):
     def _open(self, run: TrainRun) -> None:
         config = {"model": run.model, **run.settings, **self._config}
         self._task = self._task_type.current_task()
-        self._own = self._task is None
-        if self._own:
+        if self._task is None:
             self._task = self._task_type.init(**{**self._init, "task_name": self._init["task_name"] or run.name or run.model or "folo"})
+            self._own = True
         self._task.connect(config, name="FOLO")
 
     def _log(self, epoch: TrainEpoch) -> None:
@@ -415,15 +422,15 @@ class ClearmlCallback(_Logger):
             title, _, series = name.partition("/")
             logger.report_scalar(title=title, series=series or title, value=value, iteration=epoch.epoch)
 
-    def _close(self, run: TrainRun) -> None:
+    def _upload_weights(self, path: str) -> None:
+        self._task.upload_artifact("best", artifact_object=path)
+
+    def _stop(self, status: str) -> None:
         try:
-            if self._upload and (weights := _best_weights(run)):
-                self._task.upload_artifact("best", artifact_object=weights)
+            if status == "failed":
+                self._task.mark_failed(force=True)
         finally:
-            if self._own:
-                if run.status == "failed":
-                    self._task.mark_failed(force=True)
-                self._task.close()
+            self._task.close()
 
 
 class CsvCallback(_Logger):
@@ -475,9 +482,6 @@ class CsvCallback(_Logger):
             os.replace(partial, self._path)
         finally:
             partial.unlink(missing_ok=True)
-
-    def _close(self, run: TrainRun) -> None:
-        pass
 
 
 __all__ = (

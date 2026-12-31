@@ -28,7 +28,7 @@ def step(number: int, epoch: int = 1) -> Dict[str, Any]:
     return {"event": "step", "epoch": epoch, "step": number, "lr": 0.01 / number, "loss": loss, "imgs_per_s": 9.0, "eta_s": 4.0}
 
 
-def epoch(number: int, score: float = 0.25, **changes: Any) -> Dict[str, Any]:
+def epoch(number: int, score: Optional[float] = 0.25, **changes: Any) -> Dict[str, Any]:
     loss = {"box": 1.5, "cls": 0.5, "dfl": 0.25, "total": 9.0}
     return {"event": "epoch", "epoch": number, "train_loss": loss, "val": {**VAL, "map50_95": score}, "duration_s": 2.5, **changes}
 
@@ -83,6 +83,19 @@ class TestOrder(unittest.TestCase):
         self.assertNotEqual(last.loss["cls"], last.loss["cls"], "a loss that is no number")
         self.assertEqual((first.train_loss["total"], first.duration_s, first.scalars()), (9.0, 2.5, {**SCALARS, "lr": 0.005}))
         self.assertEqual(TrainEpoch.from_dict(epoch(1)).scalars(), SCALARS)
+
+    def test_an_epoch_without_accuracy_is_never_the_best(self) -> None:
+        run = TrainRun()
+        followers = feed([Diary()], started(), epoch(1, None), run=run)
+        self.assertIsNone(run.best)
+        for number, score in ((2, 0.1), (3, None), (4, 0.3)): followers.handle(epoch(number, score))
+        self.assertIs(run.best, run.history[3])
+
+    def test_the_learning_rate_is_from_the_same_epoch(self) -> None:
+        run = TrainRun()
+        feed([Diary()], started(), epoch(1), step(4, epoch=2), epoch(2), epoch(3), run=run)
+        self.assertEqual([e.lr for e in run.history], [None, 0.0025, None])
+        self.assertNotIn("lr", run.history[2].scalars())
 
     def test_an_exception_ends_those_that_have_started(self) -> None:
         for fails, ended in (("start", ["a.end"]), ("epoch", ["a.end", "b.end"])):
@@ -151,7 +164,8 @@ class TestTraining(unittest.TestCase):
         self.assertEqual((weights, result.lora_adapter), (self.tmp / "best.folo", None))  # It has switched to the new weights already.
         # No path, address, password or name of a dataset.
         self.assertEqual((run.model, run.name, run.resumed, run.settings), ("mine", "exp", False, {
-            "epochs": 1, "device": "cpu", "lora_rank": 8, "lora_target": ["neck"], "optimizer": "muon", "patience": 5, "momentum": 0.9,
+            "epochs": 1, "device": "cpu", "lora_rank": 8, "lora_target": ["neck"], "csv": True, "optimizer": "muon", "patience": 5,
+            "momentum": 0.9,
         }))
 
     def test_a_failed_run_ends_them_and_raises_its_error(self) -> None:
@@ -240,7 +254,7 @@ class TestLoggers(unittest.TestCase):
     def test_mlflow(self) -> None:
         mlflow = self.mlflow()
         for status, want in (("completed", "FINISHED"), ("stopped", "KILLED")):
-            feed([MlflowCallback("shapes", tracking_uri="file:x")], started(), step(1), epoch(4)).finish(outcome(status, Path("best.folo")))
+            feed([MlflowCallback("shapes", tracking_uri="file:x")], started(), step(1, epoch=4), epoch(4)).finish(outcome(status, Path("best.folo")))
             self.assertEqual(mlflow.end_run.call_args, mock.call(want))
         feed([MlflowCallback(name="mine", upload_weights=True)], started()).fail(OSError())
         self.assertEqual((mlflow.end_run.call_args, mlflow.start_run.call_args), (mock.call("FAILED"), mock.call(run_name="mine")))
@@ -297,6 +311,28 @@ class TestLoggers(unittest.TestCase):
     def test_a_logger_that_cannot_start_stops_the_run(self) -> None:
         self.package("wandb", run=None, init=mock.Mock(side_effect=PermissionError("not logged in")))
         with self.assertRaisesRegex(PermissionError, "not logged in"): feed([WandbCallback()], started())
+
+    def test_a_run_that_cannot_be_set_up_is_ended(self) -> None:
+        run, task, mlflow = mock.Mock(), mock.Mock(), self.mlflow()
+        self.package("wandb", run=None, init=mock.Mock(return_value=run))
+        self.package("clearml", Task=mock.Mock(current_task=mock.Mock(return_value=None), init=mock.Mock(return_value=task)))
+        for broken in (run.define_metric, task.connect, mlflow.log_params): broken.side_effect = OSError("full")
+        for ending in (run.finish, task.mark_failed, mlflow.end_run): ending.side_effect = OSError("gone")  # The first error counts.
+        for make in (WandbCallback, ClearmlCallback, MlflowCallback):
+            with self.assertRaisesRegex(OSError, "full"): feed([make()], started())
+        run.finish.assert_called_once_with(exit_code=1)
+        task.mark_failed.assert_called_once_with(force=True)
+        task.close.assert_called_once_with()  # Although it could not be marked.
+        mlflow.end_run.assert_called_once_with("FAILED")
+
+    def test_a_run_of_the_user_stays_open_when_it_cannot_be_set_up(self) -> None:
+        run, task = mock.Mock(), mock.Mock()
+        self.package("wandb", run=run, init=mock.Mock())
+        self.package("clearml", Task=mock.Mock(current_task=mock.Mock(return_value=task)))
+        run.define_metric.side_effect = task.connect.side_effect = OSError("full")
+        for make in (WandbCallback, ClearmlCallback):
+            with self.assertRaisesRegex(OSError, "full"): feed([make()], started())
+        self.assertEqual((run.finish.call_count, task.mark_failed.call_count, task.close.call_count), (0, 0, 0))
 
 
 class TestCsv(unittest.TestCase):
