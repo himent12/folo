@@ -19,8 +19,10 @@ const SLOW: f64 = 300e6;
 const SAMPLE: usize = 64 << 10;
 /// The whole window without resizable BAR. When it is full, the driver takes system memory.
 const WINDOW: u64 = 256 << 20;
-/// Mapping a buffer no work uses takes one poll, unless another thread's poll picked up the callback.
-const MAP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Mapping a buffer no work uses takes one poll, unless another thread's poll picked up the callback. Then it is waited
+/// for this many times, 1 ms each. The polls themselves don't count: one can last until the other thread has filled a
+/// whole buffer with zeros.
+const MAP_WAITS: u32 = 1000;
 
 fn slow(bytes: u64, took: Duration) -> bool {
     bytes as f64 / took.as_secs_f64() < SLOW
@@ -49,8 +51,10 @@ fn first_fast<T>(
 
 /// Whether the map callback reports success. Another thread's poll can pick it up and still be on its way to it.
 fn wait_mapped(mapped: &Receiver<bool>, mut poll: impl FnMut() -> bool) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < MAP_TIMEOUT && poll() {
+    for _ in 0..MAP_WAITS {
+        if !poll() {
+            return false;
+        }
         match mapped.recv_timeout(Duration::from_millis(1)) {
             Err(RecvTimeoutError::Timeout) => {}
             result => return result == Ok(true),
@@ -77,21 +81,19 @@ impl GpuContext {
         mut is_slow: impl FnMut(&wgpu::Buffer) -> bool,
     ) -> Result<wgpu::Buffer> {
         // wgpu fills what it maps with zeros. For a whole buffer in slow memory that takes seconds, so only the sample
-        // is mapped until the buffer has passed.
-        let first = self.create_buf_oom_guarded(label, size, USAGE, false)?;
-        let make = || self.try_create_buf_oom(label, size, USAGE, false).ok();
+        // is mapped until the buffer has passed. A buffer whose sample can't be mapped never replaces one that works.
+        let sampled = |buf: wgpu::Buffer| self.map_for_writing(&buf, SAMPLE as u64).then_some(buf);
+        let failed = || {
+            self.or_lost(GpuError::Map(format!("`{label}` ({size} bytes) could not be mapped for writing")))
+        };
+        let first = sampled(self.create_buf_oom_guarded(label, size, USAGE, false)?).ok_or_else(failed)?;
+        let make = || self.try_create_buf_oom(label, size, USAGE, false).ok().and_then(sampled);
         let buf = first_fast(size, first, make, |buf| {
-            self.map_for_writing(buf, SAMPLE as u64) && {
-                let slow = is_slow(buf);
-                buf.unmap();
-                slow
-            }
+            let slow = is_slow(buf);
+            buf.unmap();
+            slow
         });
-        if !self.map_for_writing(&buf, size) {
-            self.check_lost()?;
-            return Err(GpuError::Map(format!("`{label}` ({size} bytes) could not be mapped for writing")));
-        }
-        Ok(buf)
+        if self.map_for_writing(&buf, size) { Ok(buf) } else { Err(failed()) }
     }
 
     /// Maps the first `len` bytes of a buffer no submitted work uses.
@@ -147,7 +149,11 @@ mod tests {
             assert_eq!(first_fast(mib << 20, first(), make, |_| true).0, 0);
             assert_eq!(made.get(), tries, "{mib} MiB");
         }
-        assert_eq!(first_fast(20 << 20, first(), || None, |_| true).0, 0, "out of memory");
+        assert_eq!(
+            first_fast(20 << 20, first(), || None, |_| true).0,
+            0,
+            "out of memory, or it can't be mapped"
+        );
     }
 
     #[test]
