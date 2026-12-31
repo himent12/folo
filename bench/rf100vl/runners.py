@@ -137,15 +137,17 @@ class Job:
             return None
         found = read_json(self.result_file)
         if found.get("format") != RESULT_FORMAT or found["fingerprint"] != fingerprint(self.identity()):
-            other = "settings"
+            other = "was made with other settings"
         elif (labels := self.labels()) and labels != found["training"]["labels"]:
-            other = "labels"
+            other = "was made with other labels"
+        elif self.source is self and self.replaced():
+            other = "belongs to another best.folo than the one that is there now"
         else:
             # Training the source again gives other weights even with the same settings. Test those instead.
             return found if self.source is self or self.source.trained_last() in (None, found["training"]["best_sha256"]) else None
         if self.options.redo:
             return None
-        raise JobFailed(f"{self.result_file} was made with other {other}; use another --out, or --redo to replace it")
+        raise JobFailed(f"{self.result_file} {other}; use another --out, or --redo to replace it")
 
     def state(self) -> dict:
         return read_json(self.state_file) if self.state_file.is_file() else {}
@@ -155,6 +157,11 @@ class Job:
         if "best_sha256" in (state := self.state()):
             return state["best_sha256"]
         return read_json(self.result_file)["training"]["best_sha256"] if self.result_file.is_file() else None
+
+    def replaced(self) -> bool:
+        """Whether best.folo is here but is not the file that this job trained."""
+        mine, best = self.state().get("best_sha256"), self.checkpoint("best")
+        return bool(mine and best and sha256_file(best) != mine)
 
     def _state(self, **changes) -> dict:
         state = {**self.state(), **changes, "updated": int(time.time())}
@@ -174,7 +181,7 @@ class Job:
             other = "was trained with other settings"
         elif state.get("labels") and (labels := self.labels()) and labels != state["labels"]:
             other = "was trained on other labels"
-        elif state.get("best_sha256") and (best := self.checkpoint("best")) and sha256_file(best) != state["best_sha256"]:
+        elif self.replaced():
             other = "has another best.folo than the one it trained"
         if other is None:
             return state
@@ -331,7 +338,8 @@ class Job:
                 self.boxes_file.unlink(missing_ok=True)
                 training = self.train() if self.source is self else self.source.trained()
                 if training is None or not self.source.trained_last():
-                    raise JobFailed(f"{self.source.label} is not trained yet")
+                    lost = self.source.result_file.is_file() and not self.source.checkpoint("best")
+                    raise JobFailed(f"{self.source.label} has a result but no best.folo here; delete its result.json to train it again" if lost else f"{self.source.label} is not trained yet")
                 result = self.test(training)
                 self._state(status="done")
                 # FOLO refuses to resume a finished run, so its optimizer state is of no more use.

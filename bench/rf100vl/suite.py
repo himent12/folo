@@ -183,13 +183,13 @@ def _receipt(dataset: Dataset, root: Path) -> Path:
 
 
 def _claim(suite: Suite, dataset: Dataset, root: Path, folder: Path) -> dict:
-    """What makes `folder` the copy that fetch() put at `root`: its place, the folder itself and every file in it."""
+    """What makes `folder` the copy that fetch() put at `root`: its place, the folder itself and the contents of its files."""
     rows = []
     for at, folders, files in os.walk(folder):
         rows += [f"{os.path.relpath(os.path.join(at, name), folder)}/" for name in folders]
         for name in files:
-            info = os.stat(path := os.path.join(at, name), follow_symlinks=False)
-            rows.append(f"{os.path.relpath(path, folder)}\0{info.st_size}\0{info.st_mtime_ns}")
+            path = os.path.join(at, name)
+            rows.append(f"{os.path.relpath(path, folder)}\0{f'to {os.readlink(path)}' if os.path.islink(path) else sha256_file(path)}")
     return {"revision": suite.revision, "sha256": dataset.sha256, "home": str(Path(root).resolve() / dataset.name), "folder": os.stat(folder).st_ino,
             "files": len(rows), "listing": hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", "surrogatepass")).hexdigest()}
 

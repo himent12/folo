@@ -135,12 +135,13 @@ class Fetching(TempDirCase):
         (mine / "notes.txt").write_text("mine", encoding="utf-8")
         self.assertFalse(self.evict())
         (mine / "notes.txt").unlink()
-        image = mine / "train" / "0.jpg"
-        before = image.stat()
-        image.write_bytes(b"edited")
-        self.assertFalse(self.evict())
-        image.write_bytes(b"")
-        os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+        labels = mine / "train" / suites.TRUTH
+        before, original = labels.stat(), labels.read_bytes()
+        labels.write_bytes(original.replace(b'"category_id": 0', b'"category_id": 1', 1))
+        os.utime(labels, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual((labels.stat().st_size, labels.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        self.assertFalse(self.evict(), "an edit counts even when the size and time are the old ones")
+        labels.write_bytes(original)
         self.assertTrue(self.evict())
         self.assertEqual((mine.exists(), list((self.here / ".downloads").iterdir())), (False, []))
 
@@ -341,6 +342,8 @@ class Reports(TempDirCase):
         self.assertIn("n is not finished: 1 of 4", said)
         code, said = self.call("--variants", "s", "--datasets", "pill", "--fail-on-regression", "1")
         self.assertEqual(code, 1, "a baseline alone is not a pass")
+        with self.assertRaisesRegex(SystemExit, "selects nothing"):
+            self.call("--variants", " , ", "--datasets", "pill", "--fail-on-regression", "50")
         with self.assertRaisesRegex(SystemExit, "no results of l"):
             self.call("--variants", "s,n,l", "--datasets", "pill", "--fail-on-regression", "50")
         for named in ((), everything[:2], everything[2:]):
@@ -360,6 +363,12 @@ class Reports(TempDirCase):
         self.assertEqual(code, 1)
         self.assertIn("s-fast tested an older checkpoint of s on pill", said)
         self.assertIn("- s-fast tested an older checkpoint", self.call()[1])
+        self.write("n", {"pill": 0.5})
+        shutil.rmtree(self.root / "s")
+        code, said = self.call("--baseline", "n", *check, "n,s-fast")
+        self.assertEqual(code, 1)
+        self.assertIn("s-fast cannot be checked: s, whose checkpoint it tests, has no result on pill", said)
+        self.write("s", {"pill": 0.5})
         self.write("n", {"pill": 0.5}, identity={"train": {"sha256": "other"}, "test": {}})
         code, said = self.call(*check, "s,n")
         self.assertEqual(code, 1)

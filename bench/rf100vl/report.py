@@ -46,7 +46,8 @@ def load_results(root: Path) -> Results:
 
 
 def mismatches(results: Results, everything: Results, names: list[str], baseline: str) -> list[str]:
-    """Results that must not be compared: made from other data than the baseline's, or from a checkpoint that is gone."""
+    """Results that must not be compared: made from other data than the baseline's, or from a checkpoint that is gone.
+    A variant that only tests cannot be checked without the result of the one that trains, so that counts too."""
     def data(row: dict) -> tuple:
         return row["identity"]["train"]["sha256"], row["training"].get("labels")
 
@@ -54,7 +55,10 @@ def mismatches(results: Results, everything: Results, names: list[str], baseline
     for v, rows in results.items():
         if other := [n for n in names if data(rows[n]) != data(results[baseline][n])]:
             out.append(f"{v} and {baseline} used different data for {_some(other)}")
-        if old := [n for n in names if (source := everything.get(rows[n].get("from"), {}).get(n)) and source["training"]["best_sha256"] != rows[n]["training"]["best_sha256"]]:
+        sources = {n: everything.get(rows[n]["from"], {}).get(n) for n in names if rows[n].get("from")}
+        if unknown := [n for n, source in sources.items() if source is None]:
+            out.append(f"{v} cannot be checked: {rows[unknown[0]]['from']}, whose checkpoint it tests, has no result on {_some(unknown)}")
+        if old := [n for n, source in sources.items() if source and source["training"]["best_sha256"] != rows[n]["training"]["best_sha256"]]:
             out.append(f"{v} tested an older checkpoint of {rows[old[0]]['from']} on {_some(old)}; run it again")
     return out
 
@@ -253,7 +257,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.fail_on_regression is not None and not (args.variants and args.datasets):
         raise SystemExit("--fail-on-regression needs --variants and --datasets: without them, a run that left no result would not be missed")
     suite = load_suite()
-    names = [n.strip() for n in args.variants.split(",") if n.strip()] if args.variants else None
+    names = [n.strip() for n in args.variants.split(",") if n.strip()] if args.variants is not None else None
+    if names == []:
+        raise SystemExit("--variants selects nothing")
     if names and args.baseline not in names:
         names.insert(0, args.baseline)
     everything = load_results(args.results)

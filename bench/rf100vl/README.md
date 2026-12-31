@@ -120,7 +120,7 @@ training starts, the runner asks `folo describe` whether the build knows every o
 
 `--fail-on-regression 0.5` exits with 1 if a variant's mean AP is more than 0.5 below the baseline, if a result is
 missing, or if results do not belong together: made from different data, or from a checkpoint that has been trained again
-since. It needs `--variants` and `--datasets`, because a run that left no result can only be missed by name.
+since. A variant that only tests also needs the result of the one that trains. It needs `--variants` and `--datasets`, because a run that left no result can only be missed by name.
 `--fail-on-domain-regression 2` also checks each domain.
 
 ## Results on disk
@@ -132,7 +132,8 @@ and `train/run/weights/best.folo`. A finished job is skipped the next time. If t
 GPU.
 
 `--evict` deletes a dataset once its jobs are done, but only a copy that `--fetch` made in that place and that has no
-new or changed files. Do not use it when another runner reads the same datasets.
+new or changed files. Do not use it when another runner reads the same datasets. A runner that was killed can leave
+`evict-*` or `unpack-*` folders in `.downloads/`; delete them when no runner is active.
 
 A new `folo` build does not make old results invalid, but the report warns when one variant mixes builds.
 

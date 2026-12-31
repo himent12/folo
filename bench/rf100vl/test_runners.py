@@ -240,8 +240,11 @@ class Runs(RunnerCase):
         best.write_bytes(b"other")
         code, said = self.run_main(variants="s-fast")
         self.assertEqual((code, self.calls("val")), (1, []))
-        self.assertIn("another best.folo than the one it trained", said)
-        best.write_bytes(mine)
+        self.assertIn("another best.folo than the one", said)
+        code, said = self.run_main("--redo", variants="s-fast")
+        self.assertEqual((code, len(self.calls("train")), len(self.calls("val"))), (0, 1, 2), said)
+        self.assertEqual(best.read_bytes(), mine)
+        shutil.rmtree(self.out / "s-fast")
 
         def replaced_meanwhile(command, out, err):
             best.write_bytes(b"other")
@@ -249,6 +252,11 @@ class Runs(RunnerCase):
         with mock.patch.object(runners, "run_logged", replaced_meanwhile):
             self.assertIn("changed while it was tested", self.run_main(variants="s-fast")[1])
         self.assertFalse((self.out / "s-fast" / "alpha" / "result.json").exists())
+        best.unlink()
+        self.assertIn("delete its result.json to train it again", self.run_main("--redo", variants="s-fast")[1])
+        self.assertEqual(self.calls("train"), [], "a finished job is not trained again just because its checkpoint was deleted")
+        (self.out / "s" / "alpha" / "result.json").unlink()
+        self.assertEqual((self.run_main(variants="s-fast")[0], len(self.calls("train"))), (0, 1))
 
     def test_changed_training_labels_are_refused(self) -> None:
         path = self.data / "alpha" / "train" / suites.TRUTH
