@@ -69,8 +69,11 @@ import sys
 PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "folo.exe" if os.name == "nt" else "folo")
 
 
-def _end_with_launcher(process: subprocess.Popen) -> None:
-    """Has Windows end the program when this launcher is killed, by a job object that closes with the launcher."""
+def _job():
+    """Returns a function that has Windows end a process when this launcher is killed: a job object that closes with it.
+
+    Best effort: where Windows refuses the job (a restricted parent job), the program runs all the same, without this.
+    """
     import ctypes
     from ctypes import wintypes
 
@@ -84,7 +87,7 @@ def _end_with_launcher(process: subprocess.Popen) -> None:
     # itself, such as a browser, stays out of the job.
     limits = struct.pack("<16xI124x", 0x2000 | 0x1000)
     kernel32.SetInformationJobObject(job, 9, limits, len(limits))
-    kernel32.AssignProcessToJobObject(job, int(process._handle))
+    return lambda process: kernel32.AssignProcessToJobObject(job, int(process._handle))
 
 
 def main() -> int:
@@ -93,8 +96,9 @@ def main() -> int:
         os.execv(PROGRAM, command)
     # Windows cannot replace a process. Ctrl+C reaches the program too, which shuts down on its own terms.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    end_with_launcher = _job()  # before the program starts, so a kill right after that finds it in the job
     process = subprocess.Popen(command)
-    _end_with_launcher(process)
+    end_with_launcher(process)
     return process.wait()
 '''
 

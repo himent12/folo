@@ -311,8 +311,11 @@ class VerifyTest(WheelTest):
 
     def test_killing_the_folo_command_ends_the_program(self):
         child = "import time; print('up', flush=True); time.sleep(60)"
-        code = (f"import sys; import build_wheel; ns = {{'__file__': 'x'}}; exec(build_wheel.LAUNCHER, ns);"
-                f"ns['PROGRAM'] = sys.executable; sys.argv = ['folo', '-c', {child!r}]; ns['main']()")
+        # The launcher's import of ctypes takes 0.3 s, as on a slow machine: the program must not be up before its job is.
+        slow = "type('Slow', (), {'find_spec': staticmethod(lambda name, *_: time.sleep(0.3 * (name == 'ctypes')))})"
+        code = (f"import sys, time; import build_wheel; ns = {{'__file__': 'x'}}; exec(build_wheel.LAUNCHER, ns);"
+                f"sys.meta_path.insert(0, {slow}); ns['PROGRAM'] = sys.executable;"
+                f"sys.argv = ['folo', '-c', {child!r}]; ns['main']()")
         with subprocess.Popen([sys.executable, "-c", code], cwd=Path(bw.__file__).parent, stdout=subprocess.PIPE) as folo:
             self.assertEqual(folo.stdout.readline().strip(), b"up")
             folo.kill()
