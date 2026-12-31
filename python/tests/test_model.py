@@ -220,6 +220,9 @@ class TestFolo(unittest.TestCase):
                 self.assertEqual([len(self.model.track(FRAME, conf=conf, conf_inclusive=i, tracker=tracker).boxes) for i in (False, True)], [0, 1])
         for options in ({}, {"conf": 0.5}):
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, "conf_inclusive must be a bool"): self.model.track(FRAME, conf_inclusive="false", **options)
+        # A solution that covers every detection takes those that reached the tracker, whether it follows them or not.
+        offered = [self.model.track(FRAME, **given)._offered for given in ({}, {"conf": 0.5}, {"tracker": {"low_thresh": 0.3}})]
+        for got, want in zip(offered, (0.1, 0.5, 0.3)): self.assertAlmostEqual(got, want, places=6)
         self.model.track(FRAME, persist=True, conf=0.5)
         self.assertEqual(self.model.track(FRAME, persist=True, conf=0.6).tracks.frame_id, 2)
         for bad in (-0.1, 1.5, True, "x"):

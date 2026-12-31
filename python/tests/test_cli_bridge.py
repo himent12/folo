@@ -186,6 +186,7 @@ class TestCliBridge(unittest.TestCase):
             frames = self.model.track("clip.mp4", tracker={"track_buffer": 9, "class_aware": False}, vid_stride=2, rect=True)
         assert isinstance(frames, list)
         self.assertEqual([(f.boxes.id, f.boxes.xyxy, f.orig_shape, f.path) for f in frames], [([7], [(1.0, 2.0, 11.0, 22.0)], (30, 40), "clip.mp4")] * 2)
+        self.assertIsNone(frames[1]._offered)  # The program only reports the boxes that it follows.
         self.assertEqual((frames[1].tracks.frame_id, frames[1].prediction.raw_json["source_frame"], frames[1].names), (2, 2, {0: "cat", 1: "dog"}))
         with self.assertRaisesRegex(ValueError, "save=True for an annotated video"): frames[0].plot()
         self.assertEqual(self.calls()[-1], [

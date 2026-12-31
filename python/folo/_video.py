@@ -161,4 +161,7 @@ def _result(record: Record, names: Mapping[int, str]) -> Results:
     tracks = None
     if (frame := record.get("frame_index")) is not None:
         tracks = TrackResult(int(frame) + 1, len(boxes), 0, boxes, raw_json=record)
-    return Results(prediction, names, path=str(record.get("source", "")), tracks=tracks)
+    result = Results(prediction, names, path=str(record.get("source", "")), tracks=tracks)
+    if tracks is not None:
+        result._offered = None
+    return result

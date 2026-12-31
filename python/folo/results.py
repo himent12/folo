@@ -243,6 +243,9 @@ class Results:
         boxes = prediction.boxes if tracks is None else tracks.tracks
         self.boxes = Boxes(boxes, self.orig_shape, names, is_track=tracks is not None)
         self.probs, self.obb, self.masks, self.keypoints = probs, obb, masks, keypoints
+        #: The score from which on ``prediction`` has the detections that were offered to the tracker. None when it only has
+        #: those that the tracker follows.
+        self._offered: Optional[float] = 0.0
 
     @property
     def orig_shape(self) -> Tuple[int, int]:

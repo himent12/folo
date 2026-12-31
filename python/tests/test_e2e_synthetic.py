@@ -144,6 +144,7 @@ class TestSyntheticEndToEnd(unittest.TestCase):
                 res = det.predict((self._img_a_rgb, 96, 64, 3), preset="fast", conf=0.25, imgsz=64)
                 tracks = trk.update(res)
                 if i % 50 == 49: trk.reset()
+                self.assertTrue(res.class_names == tracks.class_names == det.info.classes)
                 self.assertTrue((res.width, res.height) == (96, 64) and tracks.frame_id >= 1)
 
 

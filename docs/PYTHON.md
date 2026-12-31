@@ -4,10 +4,12 @@ The native FOLO Python SDK (`python/folo/`) gives Python 3.9–3.13 applications
 object detection, hardware preset profiling, ByteTrack multi-object tracking, and `.folo`/ONNX export engine over
 [`folo-ffi`](FFI.md) (`ctypes`).
 
-There are two ways to use it:
+There are three ways to use it:
 
 - [`folo.Folo`](#one-object-for-everything-folofolo) (also `folo.YOLO`): one object that predicts, tracks, validates,
-  trains, profiles and exports. Start here.
+  trains, profiles and exports. It also [runs exported models](#exported-models-onnx-openvino-tensorrt). Start here.
+- [`folo.solutions`](#video-analytics-folosolutions): counting, zones, speed, heat maps and anonymization on top of its
+  results.
 - [`folo.Detector`](#the-detector-directly) and [`folo.Tracker`](#bytetrack-multi-object-tracking): the native handles
   that `Folo` is built on, with nothing in between.
 
@@ -60,13 +62,17 @@ pip install -e python
 Optional runtime extras:
 
 ```sh
-pip install -e "python[numpy]"   # optional NumPy interop
-pip install -e "python[pillow]"  # optional Pillow interop, and drawing
-pip install -e "python[pandas]"  # optional Results.to_df()
-pip install -e "python[all]"     # all three
+pip install -e "python[numpy]"     # optional NumPy interop
+pip install -e "python[pillow]"    # optional Pillow interop, and drawing
+pip install -e "python[pandas]"    # optional Results.to_df()
+pip install -e "python[all]"       # NumPy, Pillow and pandas
+pip install -e "python[onnx]"      # run .onnx models: ONNX Runtime for the processor, NumPy and Pillow
+pip install -e "python[openvino]"  # run OpenVINO models, and export them
+pip install -e "python[tensorrt]"  # run TensorRT .engine files, and export them, on an NVIDIA GPU
 ```
 
-The extras `openvino`, `ncnn` and `mnn` install the converters of those [export formats](#deployment-formats).
+The last three are for [exported models](#exported-models-onnx-openvino-tensorrt). The extras `ncnn` and `mnn` install the
+converters of those [export formats](#deployment-formats).
 
 ### Native library discovery order
 
@@ -205,7 +211,7 @@ in `folo.SUPPORTED_EXPORT_FORMATS`:
 | `onnx` | ONNX opset 17 | | | yes |
 | `triton` | model repository with `config.pbtxt` and `labels.txt` | | | no |
 | `deepstream` | `nvinfer` config, labels, box parser source and `Makefile` | | | no |
-| `tensorrt` (`engine`) | `.engine` for this GPU | `trtexec` or `tensorrt` | | no |
+| `tensorrt` (`engine`) | `.engine` for this GPU, and its `.metadata.json` | `trtexec` or `tensorrt` | | no |
 | `openvino` | IR folder | `openvino` | | no |
 | `coreml` (`mlpackage`) | `.mlpackage` | `coremltools onnx2torch "torch==2.7.*"` | | no |
 | `tflite` (`litert`) | `.tflite`, NHWC input | `onnx2tf` | | no |
@@ -215,7 +221,8 @@ in `folo.SUPPORTED_EXPORT_FORMATS`:
 
 Everything but `folo` starts from FOLO's own ONNX export. **Validated** means that FOLO's tests run the exported file and
 compare its boxes. The other formats follow the documentation of their tools, so compare a converted model with `model(...)`
-on a few images before you rely on it. `ExportResult.validated` says the same in code.
+on a few images before you rely on it. `ExportResult.validated` says the same in code. For ONNX, OpenVINO
+and TensorRT, [`benchmark`](#compare-formats-before-you-deploy) does it on a whole dataset.
 
 ```python
 print(model.export("tensorrt", half=True, dry_run=True))  # the plan: every command, and what is not installed
@@ -238,6 +245,150 @@ model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in d
 - Triton options: `name`, `version`, `backend` (`onnxruntime` or `tensorrt`), `max_batch_size` (0 turns batching off),
   `preferred_batch_sizes`, `max_queue_delay_us`, `instances`, `gpus`, `cpu`, and `tensorrt=True` to run the ONNX file
   through TensorRT. DeepStream options: `conf`, `iou`, `gpu_id`, `interval`, `gie_unique_id`.
+
+### Exported models: ONNX, OpenVINO, TensorRT
+
+`Folo` opens an exported model like weights, and `predict`, `track` and `val` return the same types:
+
+```python
+model.export("onnx", "folo-n.onnx")              # pip install onnxruntime numpy pillow
+exported = folo.Folo("folo-n.onnx")              # or a folder with OpenVINO IR, or a TensorRT .engine
+print(exported("photo.jpg").boxes.xyxy)
+print(exported.val("data.yaml").map50_95)
+```
+
+| File | Needs | Device |
+|---|---|---|
+| `.onnx` | `onnxruntime`, or `onnxruntime-gpu` for a GPU | `auto` takes a GPU when the package has one |
+| folder with OpenVINO IR | `openvino` | `auto` takes an Intel GPU, else the processor |
+| `.engine` | `tensorrt` and `polygraphy` | the first NVIDIA GPU |
+
+All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino` and `tensorrt` install everything
+([setup](#setup-from-a-checkout)). A missing package raises `FoloMissingToolError` with the command.
+
+- **An exported model gives what `preset="fast"` gives.** `balanced` and `accurate` refine boxes with outputs that a
+  decoded graph does not have. So `balanced`, the default, runs as `fast` here and says so in `effective.notes`, and
+  `accurate` is an error. Compare with `model(..., preset="fast", rect=False)`.
+- Resizing, box selection and scoring follow FOLO's own code. FOLO's tests compare the boxes and the accuracy of ONNX
+  Runtime and OpenVINO with the weights. TensorRT has only been tested with a stand-in, not on a GPU, so run `benchmark`
+  before you rely on it.
+- JPEG files are decoded by Pillow, which rounds some pixels differently from FOLO's decoder. On 40 COCO photos that moved
+  mAP50-95 by up to 0.0015. With PNG copies of them the difference was 0.00000001.
+- `half=True` stores ONNX numbers in 16 bits, so scores move by about 0.0001 and corners by a fraction of a pixel.
+- A graph of a fixed size takes only its own `imgsz`, always sees the whole square canvas, and fills up a fixed batch by
+  itself. `dynamic=True` leaves both open.
+- The graph of a one-to-one head gives its 300 best pairs of box and class (`max_det` in the export). With a `conf` so low
+  that boxes have several classes each, there can be fewer different boxes than the weights give.
+- An engine does not say what its outputs are, so `export("tensorrt")` writes `folo-n.metadata.json` next to
+  `folo-n.engine`. Keep the two together. An engine from another tool works without that file when it gives decoded or final
+  boxes and you pass `names=model.names`. Where the outputs could mean two things, you get an error and no wrong boxes.
+- Outputs that do not fit the model are an error too: other sizes, unknown class ids, or fewer results than images.
+- `predict_batch` copies the images of a generator, which may reuse one buffer. It borrows those of a list.
+- `train`, `profile`, `export` and `benchmark` need the `.folo` weights. So do video files and stream addresses: give an
+  exported model the frames.
+- ONNX Runtime and OpenVINO report their use to their makers by default. When FOLO loads one of them, it turns that off
+  with `ORT_DISABLE_TELEMETRY=1` or `OPENVINO_TELEMETRY_OPTOUT=1`, unless you set the variable or imported the package
+  yourself. ONNX Runtime for Windows does not read its variable, so FOLO also calls `disable_telemetry_events()` right after
+  the import. What it sends while it loads can still go out there.
+
+### Compare formats before you deploy
+
+```python
+report = model.benchmark("data.yaml", formats=["folo", "onnx", "openvino"], imgsz=640)
+print(report)
+assert report.passed                             # for a check in CI
+print(report["onnx"].latency_ms, report.summary())
+```
+
+`benchmark` exports each format, runs it on the whole split and compares it with the weights. `report` has one row per
+format, with `format`, `size_mb`, `latency_ms`, `inference_ms`, `map50`, `map50_95`, `delta_map_vs_folo`, `validated`,
+`device` and `error`. `summary()` gives dictionaries for JSON and `to_df()` a pandas table.
+
+- `validated` means that the format ran on every image and label, and its mAP50-95 is within `tolerance` (0.01) of the
+  weights. A split without labels is an error, because it says nothing about accuracy.
+- The weights run with `preset="fast"` on square images, as the exports do. So their row can be a bit below
+  `model.val(...)` with its default preset.
+- `latency_ms` is the median time of one image from pixels to boxes, over `runs` images that are already in memory.
+  `inference_ms` is the network's part of it. Compare rows with the same `device`, on a machine that does nothing else.
+  Pillow decodes these images, so `benchmark` always needs it, and says so before anything runs.
+- Without `formats` it takes all that can run here. A format that fails gets a row with its `error`.
+- The exports are deleted at the end. Pass `output="exports"` to keep them, and `half=True` to measure 16-bit exports.
+
+## Video analytics: `folo.solutions`
+
+These classes turn tracked boxes into answers. They need nothing but Python, and Pillow to draw. Use one object per camera.
+
+```python
+from folo import Folo, solutions
+
+model = Folo("folo-n", auto_download=True)
+door = solutions.ObjectCounter([(100, 400), (900, 400)], classes=["person"])
+
+while (frame := camera.read()) is not None:
+    result = model.track(frame, persist=True, bgr=True)
+    for crossing in door.update(result):
+        print(crossing.track_id, crossing.direction)
+    door.draw(result.plot()).save("now.jpg")
+print(door.in_count, door.out_count, door.per_class)
+```
+
+| Class | Answers | `update` returns |
+|---|---|---|
+| `ObjectCounter(region)` | How many objects crossed a line, or entered and left a polygon, per class and direction | the `Crossing`s of this frame |
+| `RegionCounter(regions, fps=)` | How many objects are in each zone, and how long each one stays | a `RegionStatus` per zone |
+| `SpeedEstimator(fps=, ...)` | How fast each object moves, in `km/h`, `mph` or `m/s` | the speed per track id |
+| `Heatmap()` | Where objects are most of the time | nothing: read `grid`, or `draw` it |
+| `ObjectBlurrer(classes)` | Pictures without recognizable faces, number plates or screens | `apply(result)` returns the image |
+
+All of them take `classes` as ids or names. A name that the model does not have is an error, so that a typo cannot switch off
+a privacy filter or a count. That works for every result of FOLO, whose `names` or `class_names` say what the model knows. A
+plain list of boxes does not, so check your spelling there, or use ids. `draw(image)` returns a new `PIL.Image`, so calls can be chained. `reset()` starts again.
+Tracks that are gone are forgotten, so a stream can run for months.
+
+**Counting.** Two points make a line. Crossing to its right-hand side, seen from the first point to the second, is `in`: for
+a line drawn from left to right, that is down. Swap the points to swap the directions. Only the piece between the points
+counts, and `margin=5` ignores objects that wobble on it by up to 5 pixels. Three or more points make a region. An object
+that is inside from the start did not enter. `anchor="bottom"` counts by the feet instead of the middle of the box. Frames
+that you pass to `track` one by one need `persist=True`. Without it ids start again at 1 with every frame, and one object
+looks like another that jumped.
+
+**Zones.** `regions` maps names to polygons, which may overlap. A `RegionStatus` has `count`, `per_class`, `peak`, `dwell`
+(seconds so far per track id), the visits that just `finished`, and `visits`, `mean_dwell` and `max_dwell` over all of them.
+A visit ends with the first frame that shows that its object has been gone for more than `patience` seconds. Call
+`finish()` at the end of a video to end the visits that are still going on. Occupancy also works with `model.predict`.
+
+**Speed.** Say how large things are in one of two ways:
+
+```python
+solutions.SpeedEstimator(fps=30, pixels_per_meter=22)                         # a camera that looks straight down
+solutions.SpeedEstimator(fps=30, lines=(line_a, line_b), distance=12)         # two lines across the road, 12 m apart
+```
+
+One scale is wrong for a camera at an angle, where close objects look larger. Use two lines there. An estimate is no
+replacement for a certified instrument.
+
+`fps` is the number of frames per second that reach `update`: with every second frame of a 30 fps video, that is 15. For a
+camera with an unsteady rate, leave it out and pass `timestamp=` in seconds with every `update`.
+
+**Heat maps.** Every box adds 1 to the 8-pixel cells under it. `radius=20, anchor="bottom"` adds a spot at the feet
+instead, and `decay=0.999` lets old visits fade. `draw(image, opacity=0.6)` paints `turbo`, `inferno` or `jet` colours.
+
+**Anonymization.** `mode` is `blur`, `pixelate` or `fill`. It covers what the model finds, so use a low `conf`, and with
+tracked results `hold=10` to keep covering a place for 10 frames after its object was lost. A tracker starts to follow an
+object when it scores 0.6 (`new_track_thresh`). `apply` also covers every detection below that, down to your `conf`, or to
+0.1 without one, but `hold` does not work for those: a weak face that is missed in one frame is visible in that frame. To
+follow weaker objects too, lower both thresholds, as in `tracker={"high_thresh": 0.3, "new_track_thresh": 0.3}`. Check the
+output before you publish it. Only `fill` surely leaves nothing of the pixels.
+
+```python
+blurrer = solutions.ObjectBlurrer(["face", "license_plate"], hold=10)
+for i, result in enumerate(faces.track(frames, stream=True, conf=0.1)):
+    blurrer.apply(result).save(f"out/{i:06}.jpg")
+```
+
+Results of a video file hold no pixels. Read the frames yourself, or pass one as `apply(result, image)`. For a file,
+`predict("clip.mp4")` gives every detection, but `track("clip.mp4")` only the objects that it follows. `apply` warns about
+that.
 
 ## The detector directly
 
@@ -275,7 +426,7 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
 | `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided RGB/RGBA slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames. |
-| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
+| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically, and 16-bit gray is scaled to 8 bits, as in a file. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
@@ -353,8 +504,8 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
-  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `ValMetrics`, `ClassMetrics`, `TrainResult` and
-  `ExportPlan`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
+  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `ValMetrics`, `ClassMetrics`, `TrainResult`,
+  `ExportPlan` and `BenchmarkReport`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
   only uses the typed fields does not pay for it.
 - **Exception hierarchy**: every native error raises a typed subclass of `folo.FoloError` carrying `.status`
   (`FoloStatus`) and `.code` (snake_case): `FoloLibraryNotFoundError`, `FoloAbiMismatchError`,
@@ -369,6 +520,8 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 cargo build -p folo-ffi -p folo-cli
 PYTHONPATH=python python -m unittest discover -s python/tests -p "test_*.py" -v
 ```
+
+The tests of exported models skip without NumPy, Pillow, `onnxruntime` or `openvino`, and the others need none of them.
 
 If you also have a `target/release/` build alongside a newer `target/debug/` build, pass `FOLO_LIB` (and optionally
 `FOLO_CLI`) explicitly so discovery pins the intended binary. Set `FOLO_REAL_CHECKPOINTS_DIR` to a folder containing

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from importlib import import_module
 from importlib.util import find_spec
@@ -21,11 +22,26 @@ from ._serving import (
 )
 from ._ffi import _is_strict_int
 from ._sources import IMAGE_SUFFIXES
+from ._weights import engine_card
 from .errors import FoloError, _invalid_config
 
 _MAX_CALIBRATION_IMAGES = 200
 # The newest torch that coremltools is tested with. Current versions have dropped the tracing it needs.
 COREML_INSTALL = 'pip install coremltools onnx2torch "torch==2.7.*"'
+
+
+# These packages report their use to their makers, unless this variable was set before they load.
+_OPT_OUT = {"onnxruntime": "ORT_DISABLE_TELEMETRY", "openvino": "OPENVINO_TELEMETRY_OPTOUT"}
+
+
+def load_package(name: str) -> Any:
+    """Imports an optional package without its telemetry. A caller who set the variable, or loaded the package, has decided."""
+    quiet = name in _OPT_OUT and name not in sys.modules and os.environ.setdefault(_OPT_OUT[name], "1") == "1"
+    package = import_module(name)
+    # ONNX Runtime for Windows does not read its variable, only this.
+    if quiet and (disable := getattr(package, "disable_telemetry_events", None)) is not None:
+        disable()
+    return package
 
 
 @dataclass(frozen=True)
@@ -80,13 +96,16 @@ class Job(NamedTuple):
     int8: bool
     batch: int
     end_to_end: bool
+    #: The size and kind of the network, for formats whose files do not keep them.
+    about: Mapping[str, Any]
     options: Mapping[str, Any]
     tool: Tool
 
     @property
     def shape(self) -> Tuple[int, ...]:
-        """The input shape with the batch size filled in."""
-        return tuple(self.batch if isinstance(d, str) else d for d in self.inputs[0].shape)
+        """The input shape with the open sizes filled in."""
+        sizes = (self.batch, 3, self.about["imgsz"], self.about["imgsz"])
+        return tuple(size if isinstance(d, str) else d for d, size in zip(self.inputs[0].shape, sizes))
 
 
 def _program(description: str, command: Sequence[str], *, cwd: Optional[Path] = None) -> ExportStep:
@@ -133,15 +152,21 @@ def _copy_onnx(job: Job, name: str) -> ExportStep:
     return _call(f"add the ONNX model as {name}", f"move {job.onnx} to {job.out / name}", run)
 
 
-def _model_card(job: Job, *, input_name: Optional[str] = None, output_names: Sequence[str] = ()) -> ExportStep:
-    """What a runtime needs to know and the converted files do not say. The names are those in the converted model."""
+def _model_card(
+    job: Job, path: Optional[Path] = None, *, input_name: Optional[str] = None, output_names: Sequence[str] = (),
+) -> ExportStep:
+    """What a runtime needs to know and the converted files do not say, by default in ``metadata.json``.
+
+    The names are those in the converted model.
+    """
+    path = path if path is not None else job.out / "metadata.json"
     names = output_names or [t.name for t in job.outputs]
     card = {
         "names": {str(i): name for i, name in enumerate(job.classes)}, "input": input_name or job.inputs[0].name,
         "shape": list(job.shape), "outputs": [{"name": n, "tensor": t.name} for n, t in zip(names, job.outputs)],
-        "end_to_end": job.end_to_end,
+        "end_to_end": job.end_to_end, **job.about,
     }
-    return _write(job.out, "metadata.json", json.dumps(card, indent=2, ensure_ascii=False) + "\n")
+    return _write(path.parent, path.name, json.dumps(card, indent=2, ensure_ascii=False) + "\n")
 
 
 def _dims(shape: Sequence[int]) -> str:
@@ -191,8 +216,8 @@ def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
 
 
 def tensorrt(job: Job) -> List[ExportStep]:
-    """A TensorRT engine for this machine's GPU, with ``trtexec`` or the ``tensorrt`` package."""
-    return _engine_steps(job, job.out)
+    """A TensorRT engine for this machine's GPU, with ``trtexec`` or the ``tensorrt`` package, and a model card next to it."""
+    return [*_engine_steps(job, job.out), _model_card(job, engine_card(job.out))]
 
 
 # --- Python converters ----------------------------------------------------------------------------------------------
@@ -202,7 +227,7 @@ def openvino(job: Job) -> List[ExportStep]:
     xml = job.out / "model.xml"
 
     def convert() -> None:
-        ov = import_module("openvino")
+        ov = load_package("openvino")
         ov.save_model(ov.convert_model(str(job.onnx)), str(xml), compress_to_fp16=job.half)
 
     code = f"openvino.save_model(openvino.convert_model({str(job.onnx)!r}), {str(xml)!r}, compress_to_fp16={job.half})"

@@ -94,6 +94,7 @@ class Tracker(_NativeHandle):
         if class_names is not None and isinstance(class_names, (str, bytes, bytearray)):
             raise _invalid_config("class_names must be a sequence of names or a {class_id: name} mapping, not a str/bytes")
         items: Iterable[Any] = detections.boxes if isinstance(detections, PredictionResult) else detections
+        known = class_names if class_names is not None else detections.class_names if isinstance(detections, PredictionResult) else ()
         frame_names: Dict[int, str] = {}
         packed = [_pack_detection(item, frame_names) for item in items]
 
@@ -107,7 +108,7 @@ class Tracker(_NativeHandle):
                 tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
                 return decode_tracks(
                     ctypes.cast(tl.tracks, ctypes.c_void_p).value or 0, tl.count, tl.frame_id, tl.json or b"{}",
-                    lambda class_id: self._resolve_class_name(class_id, class_names),
+                    lambda class_id: self._resolve_class_name(class_id, class_names), known,
                 )
             finally:
                 if tracks_ptr:

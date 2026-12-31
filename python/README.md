@@ -39,6 +39,15 @@ for frame in model.track("clip.mp4", stream=True):
 model.train("data.yaml", epochs=50)
 print(model.val("data.yaml").map50_95)
 model.export("triton", "repo", name="shapes")
+
+model.export("onnx", "shapes.onnx")
+print(folo.Folo("shapes.onnx")("photo.jpg").boxes.xyxy)    # runs in ONNX Runtime
+print(model.benchmark("data.yaml", formats=["folo", "onnx"]))
+
+door = folo.solutions.ObjectCounter([(100, 400), (900, 400)])
+for frame in model.track("clip.mp4", stream=True):
+    door.update(frame)
+print(door.in_count, door.out_count)
 ```
 
 Or use the native handles directly:
@@ -86,6 +95,10 @@ Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug
   change here.
 - `folo/export_formats.py`: the format table, option checks and plans. `folo/_converters.py`: one driver per format, which
   returns its steps without running them. `folo/_serving.py`, `folo/_templates/`: Triton and DeepStream files.
+- `folo/runtimes.py`: exported models in ONNX Runtime, OpenVINO and TensorRT. `folo/_letterbox.py`, `folo/_select.py`,
+  `folo/_evaluate.py`: NumPy copies of FOLO's resize, box selection and accuracy, which have to change with the Rust code.
+  `folo/_dataset.py`: labels through `folo dataset export`. `folo/benchmark.py`: `Folo.benchmark`.
+- `folo/solutions/`: counting, zones, speed, heat maps and anonymization. `_common.py` has what they share.
 - `folo/detector.py`, `folo/tracker.py`: the public handles. `folo/_ffi.py`: the C ABI over `ctypes`.
 - `folo/_images.py`, `folo/_pillow.py`: image sources to borrowed or packed pixels.
 - `folo/_decode.py`: native results to the dataclasses of `folo/types.py`, reading JSON only where a field needs it.

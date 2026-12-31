@@ -77,3 +77,16 @@ def borrow_pixels(image: Any, width: int, height: int) -> Optional[BorrowedPixel
         return BorrowedPixels(pixels.buffers[1], (schema_capsule, array_capsule))
     except Exception:  # A refusal: the caller serializes the image.
         return None
+
+
+def to_rgb(image: Any) -> Any:
+    """A Pillow image of any mode in RGB.
+
+    Pillow cuts 16-bit gray off at 255, which leaves nothing but white. Here it is scaled, as in FOLO's own decoder.
+    """
+    mode = str(image.mode)
+    # Older versions open such a PNG with 32 bits.
+    if mode.startswith("I;16") or mode == "I" and getattr(image, "format", None) == "PNG":
+        # (v + 128) // 257 in whole numbers. The half keeps the rounding of the factor away from the next one.
+        image = image.convert("I").point(lambda v: v * (1 / 257) + 128.5 / 257).convert("L")
+    return image.convert("RGB")

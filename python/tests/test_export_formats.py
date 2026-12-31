@@ -205,7 +205,21 @@ class TestConverters(_Case):
             self.assertEqual(result.bytes, sum(Path(f).stat().st_size for f in result.files))
         card = json.loads((Path(results["ncnn"].path) / "metadata.json").read_text())
         self.assertEqual(card, {"names": {"0": "cat", "1": "dog"}, "input": "in0", "shape": [1, 3, 64, 64], "end_to_end": False,
+                                "imgsz": 64, "arch": "folo-n", "head": "o2m", "strides": [8, 16, 32], "dfl_margin": 0,
                                 "outputs": [{"name": "out0", "tensor": "box_raw"}, {"name": "out1", "tensor": "cls_raw"}]})
+
+    def test_an_engine_has_a_card_next_to_it(self) -> None:
+        self.program("trtexec", "pathlib.Path(args[1].split('=')[1]).write_text(' '.join(args[2:]))")
+        result = self.model.export("tensorrt", head="o2o")
+        card = Path(result.files[1])
+        self.assertEqual([Path(f).name for f in result.files], ["m.engine", "m.metadata.json"])
+        about = json.loads(card.read_text())
+        self.assertEqual((about["names"], about["head"], about["end_to_end"], about["dfl_margin"]), ({"0": "cat", "1": "dog"}, "o2o", True, 0))
+        self.model.export("tensorrt")
+        self.assertFalse(json.loads(card.read_text())["end_to_end"])
+        card.write_text('{"mine": 1}')
+        self.refused("m.metadata.json is not the model card", "tensorrt")
+        self.assertEqual(card.read_text(), '{"mine": 1}')
 
     def test_a_relative_output_reaches_a_program_that_runs_elsewhere(self) -> None:
         self.program("pnnx", "for a in args[2:4]: pathlib.Path(a.split('=')[1]).write_bytes(pathlib.Path(args[0]).read_bytes())")

@@ -1,11 +1,13 @@
-"""Native Python SDK for FOLO real-time object detection: prediction, tracking, training, profiling, and export."""
+"""Native Python SDK for FOLO real-time object detection: prediction, tracking, training, profiling, export, and analytics."""
 
 from __future__ import annotations
 
 import os
 from typing import Optional, Union
 
+from . import solutions
 from ._ffi import EXPECTED_ABI_VERSION, get_lib
+from .benchmark import BenchmarkReport, BenchmarkRow
 from .detector import Detector, devices, export
 from .errors import (
     FoloAbiMismatchError, FoloCliError, FoloCliNotFoundError, FoloDeviceNotFoundError, FoloError, FoloGpuOomError,
@@ -42,7 +44,7 @@ def library_version(*, lib: Optional[Union[str, os.PathLike[str]]] = None) -> st
 __all__ = [
     "EXPECTED_ABI_VERSION", "__version__", "abi_version", "library_version",
     "Folo", "YOLO", "Results", "Boxes", "Probs", "ObbBoxes", "Masks", "Keypoints",
-    "ValMetrics", "ClassMetrics", "TrainResult",
+    "ValMetrics", "ClassMetrics", "TrainResult", "BenchmarkReport", "BenchmarkRow", "solutions",
     "SUPPORTED_EXPORT_FORMATS", "ExportFormat", "ExportPlan", "ExportStep",
     "Detector", "Tracker", "devices", "export", "ImageInput", "DetectionBox",
     "Timing", "EffectiveInference", "PredictionResult", "TrackResult", "DeviceInfo",

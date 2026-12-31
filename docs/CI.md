@@ -26,7 +26,7 @@ a filter that misses a dependency shows up there.
 `rust (linux, engine)` and `rust (linux, apps)` require ONNX export parity (docs/CLI.md, ONNX export):
 `crates/folo-vision/tests/model/onnx.rs` (in `engine`) and `crates/folo-cli/tests/onnx.rs` (in `apps`) run the
 exported graphs in onnxruntime. Both Linux test shards provide a Python 3.12 venv with pinned `onnx`,
-`onnxruntime` and `numpy` (kept between runs on a self-hosted runner) and set `FOLO_ONNX_REQUIRED=1` so a missing
+`onnxruntime`, `numpy` and `pillow` (kept between runs on a self-hosted runner) and set `FOLO_ONNX_REQUIRED=1` so a missing
 or broken venv fails the test.
 
 The Linux engine job also runs `python -m unittest discover -s bench/baselines -p "test_*.py"`.
@@ -34,8 +34,9 @@ These standard-library tests check the benchmark schedule, recompute [detector l
 from the individual timings and verify the published table. CI needs no detector weights or COCO images for this check.
 The Linux `apps` job similarly builds `folo-ffi` and `folo-cli` and runs the stdlib-only Python SDK test suite
 (`python -m unittest discover -s python/tests -p "test_*.py"`) through `tools/test-tmp.sh` against the freshly built
-`libfolo_ffi.so` ([PYTHON.md](PYTHON.md)). It then reruns `TestImageNormalization` with the pinned ONNX
-interpreter, requiring NumPy so the BGR and BGRA array tests run even on a clean runner.
+`libfolo_ffi.so` ([PYTHON.md](PYTHON.md)). It then runs `TestImageNormalization`, `test_runtimes` and
+`test_solutions` with the pinned ONNX interpreter, requiring its packages so that the array tests and the parity of
+exported models with the weights run even on a clean runner.
 
 On GitHub-hosted runners, each shard sets `CARGO_BUILD_JOBS=$(nproc)` to match the available CPUs and uses its
 own `Swatinem/rust-cache` key. The default `jobs = 8` in `.cargo/config.toml` would schedule twice as many build

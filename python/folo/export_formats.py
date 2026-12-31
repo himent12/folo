@@ -20,7 +20,7 @@ from ._cli import build_flags, find_cli, run_cli
 from ._converters import ExportStep, Job, Tool
 from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._serving import TensorSpec, tensor_specs
-from ._weights import class_names, read_metadata, weights_dir
+from ._weights import class_names, engine_card, read_metadata, weights_dir
 from .detector import export as export_native
 from .errors import FoloCliNotFoundError, FoloError, FoloMissingToolError, _invalid_config
 from .types import ExportResult
@@ -181,6 +181,9 @@ class _Request:
 
         metadata = read_metadata(weights)
         self.classes = class_names(weights)
+        config = json.loads(metadata.get("folo.config", "{}"))
+        #: What raw outputs are decoded with.
+        self.decoding = {"strides": list(config.get("strides", _STRIDES)), "dfl_margin": config.get("dfl_margin", 0)}
         self.imgsz = imgsz if imgsz is not None else int(metadata.get("folo.imgsz", "640"))
         if not _is_strict_int(self.imgsz) or not 32 <= self.imgsz <= 8192 or self.imgsz % 32:
             raise _invalid_config(f"imgsz must be a multiple of 32 in 32..=8192, got {self.imgsz!r}")
@@ -261,13 +264,15 @@ class _Request:
                 raise _invalid_config(f"exporting to {path} would replace the weights")
             if spec.name == "coreml":
                 _require_package(path)
+        if spec.name == "tensorrt" and os.path.lexists(card := engine_card(path)) and not _is_card(card):
+            raise _invalid_config(f"{card} is not the model card of an earlier export, which this one would replace")
         return path
 
     def expected_specs(self) -> Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]]:
         """The tensors of the ONNX export, as far as a plan needs them before it exists."""
         batch = "batch" if self.onnx.get("dynamic_batch") else self.onnx.get("batch", 1)
         size: Tuple[Union[int, str], ...] = ("height", "width") if self.onnx.get("dynamic_hw") else (self.imgsz, self.imgsz)
-        dtype, anchors = "float16" if self.onnx.get("half") else "float", sum((self.imgsz // s) ** 2 for s in _STRIDES)
+        dtype, anchors = "float16" if self.onnx.get("half") else "float", sum((self.imgsz // s) ** 2 for s in self.decoding["strides"])
         count: Union[int, str] = "anchors" if self.onnx.get("dynamic_hw") else anchors
         inputs = (TensorSpec("images", dtype, (batch, 3, *size)),)
         if self.onnx["decode"]:
@@ -287,11 +292,15 @@ class _Request:
         """The installed tool to use, or the first choice when there is none."""
         return next((t for t in self.tools if t.available), self.tools[0] if self.tools else Tool())
 
-    def job(self, work: Path, out: Path, specs: Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]], end_to_end: bool) -> Job:
+    def job(
+        self, work: Path, out: Path, specs: Tuple[Tuple[TensorSpec, ...], Tuple[TensorSpec, ...]], end_to_end: bool,
+        exported: Mapping[str, Any],
+    ) -> Job:
         batch = self.batch if self.batch is not None else 8 if self.format.name == "tensorrt" and self.onnx.get("dynamic_batch") else 1
         options = {**self.options, **{k: self.onnx[k] for k in ("max_det",) if k in self.onnx}}
         return Job(
-            work / "model.onnx", out, *specs, self.classes, self.half, self.int8, batch, end_to_end, options, self.tool(),
+            work / "model.onnx", out, *specs, self.classes, self.half, self.int8, batch, end_to_end,
+            {"imgsz": self.imgsz, **{k: exported[k] for k in ("arch", "head") if k in exported}, **self.decoding}, options, self.tool(),
         )
 
     def native_step(self, target: Path) -> ExportStep:
@@ -343,7 +352,7 @@ def _plan(request: _Request, cli: Optional[PathLike]) -> ExportPlan:
     elif spec.driver is None:
         steps = (request.native_step(request.output),)
     else:
-        job = request.job(work, request.output, request.expected_specs(), end_to_end=False)
+        job = request.job(work, request.output, request.expected_specs(), end_to_end=False, exported={})
         steps = (request.native_step(job.onnx), *spec.driver(job))
     tools, install = request.tools, _TENSORRT_INSTALL if request.tools is _TENSORRT_TOOLS else spec.install
     missing = () if not tools or any(t.available for t in tools) else tuple(map(str, tools))
@@ -373,7 +382,7 @@ def _convert(request: _Request, driver: Callable[[Job], List[ExportStep]], verbo
         (out if spec.is_folder else out.parent).mkdir(parents=True)
         specs = tensor_specs(exported.raw_json)
         end_to_end = request.onnx["decode"] and specs[1][0].shape[-1] == 6 and exported.raw_json.get("head") == "o2o"
-        for step in driver(request.job(work, out, specs, end_to_end)):
+        for step in driver(request.job(work, out, specs, end_to_end, exported.raw_json)):
             assert step.run is not None
             try:
                 step.run(verbose)
@@ -381,8 +390,22 @@ def _convert(request: _Request, driver: Callable[[Job], List[ExportStep]], verbo
                 raise
             except Exception as exc:  # Whatever a converter raises, callers catch one kind of error.
                 raise FoloError(f"could not {step.description}: {type(exc).__name__}: {exc}", code="export_failed") from exc
-        files = _install(out, output, folder=spec.is_folder)
+        if spec.name == "tensorrt":  # Both or none: an old card would describe another engine.
+            moves = [(out, output), (engine_card(out), engine_card(output))]
+            _replace_all(moves, output)
+            files = tuple(target for _, target in moves)
+        else:
+            files = _install(out, output, folder=spec.is_folder)
     return _result(request, exported.raw_json, files, start)
+
+
+def _is_card(path: Path) -> bool:
+    """Whether a file is a model card that an export wrote."""
+    try:
+        card = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(card, dict) and {"names", "outputs", "end_to_end"} <= set(card)
 
 
 def _require_package(path: Path) -> None:

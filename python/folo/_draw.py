@@ -6,6 +6,7 @@ import os
 from typing import Any, Iterable, Optional, Tuple
 
 from ._images import MemoryImageSource, _is_pil_image, normalize_source
+from ._pillow import to_rgb
 from .errors import FoloMissingToolError
 from .types import DetectionBox
 
@@ -30,9 +31,9 @@ def open_rgb(source: Any, *, bgr: bool = False) -> Any:
     if isinstance(source, (str, os.PathLike)):
         with Image.open(source) as file:
             # FOLO turns JPEGs upright by their EXIF orientation, and no other format.
-            return (ImageOps.exif_transpose(file) if file.format in ("JPEG", "MPO") else file).convert("RGB")
+            return to_rgb(ImageOps.exif_transpose(file) if file.format in ("JPEG", "MPO") else file)
     if _is_pil_image(source) and not bgr:
-        return source.convert("RGB") if source.mode != "RGB" else source.copy()
+        return to_rgb(source) if source.mode != "RGB" else source.copy()
     pixels = normalize_source(source, bgr=bgr)
     assert isinstance(pixels, MemoryImageSource)
     data, width, height = pixels.to_tight_rgb_bytes()
