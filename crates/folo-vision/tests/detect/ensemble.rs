@@ -127,6 +127,52 @@ fn classes_agnostic_conf_and_max_det_apply_to_both_methods() {
 }
 
 #[test]
+fn boxes_below_the_conf_of_the_ensemble_still_support_others() {
+    let dets = [vec![det(0., 0., 100., 100., 0.8, 0)], vec![det(10., 0., 110., 100., 0.2, 0)]];
+    let sure = |fusion, weights| merge(&dets, &EnsembleConfig { conf: 0.25, ..cfg(fusion, weights) });
+    let vote = nms(NmsKind::Standard, BoxFusion::Vote);
+    assert_close(&sure(vote, None), &[det(2., 0., 102., 100., 0.8, 0)]);
+    assert_close(&sure(EnsembleFusion::Wbf, None), &[det(2., 0., 102., 100., 0.5, 0)]);
+    // The weight takes the second box below `conf`, or further below it.
+    assert_close(&sure(vote, Some(vec![2.0, 1.0])), &[det(10. / 9., 0., 100. + 10. / 9., 100., 0.8, 0)]);
+    for fusion in [vote, NMS, nms(NmsKind::SoftLinear, BoxFusion::None), EnsembleFusion::Wbf] {
+        assert_eq!(sure(fusion, None).len(), 1, "{fusion:?}: it is no detection of its own");
+    }
+}
+
+#[test]
+fn every_box_that_nms_suppresses_refines_the_kept_one() {
+    // IoU 70 / 130.
+    let dets = [vec![det(0., 0., 100., 100., 0.8, 0)], vec![det(30., 0., 130., 100., 0.2, 0)]];
+    let at = |iou, boxes| EnsembleConfig { iou, ..cfg(nms(NmsKind::Standard, boxes), None) };
+    for boxes in [BoxFusion::Vote, BoxFusion::Dfl] {
+        assert_close(&merge(&dets, &at(0.4, boxes)), &[det(6., 0., 106., 100., 0.8, 0)]);
+        assert_close(&merge(&dets, &at(0.6, boxes)), &[dets[0][0], dets[1][0]]);
+    }
+    for boxes in [BoxFusion::Sebf, BoxFusion::W2] {
+        let joined = merge(&dets, &at(0.4, boxes));
+        assert!(joined.len() == 1 && joined[0].bbox.x1 > 0.0, "{boxes:?}: {joined:?}");
+    }
+    // At the ends of the range, boxes that do not touch stay as they are, and so do equal ones.
+    let apart = [dets[0].clone(), vec![det(200., 0., 300., 100., 0.2, 0)]];
+    let equal = [dets[0].clone(), vec![det(0., 0., 100., 100., 0.2, 0)]];
+    for boxes in [BoxFusion::Vote, BoxFusion::Dfl, BoxFusion::Sebf, BoxFusion::W2] {
+        assert_eq!(merge(&apart, &at(0.0, boxes)), [apart[0][0], apart[1][0]], "{boxes:?}");
+        assert_close(&merge(&equal, &at(1.0, boxes)), &[equal[0][0], equal[1][0]]);
+    }
+}
+
+#[test]
+fn a_single_list_is_ranked_before_the_cut() {
+    let dets =
+        [vec![det(0., 0., 10., 10., 0.3, 0), det(20., 0., 30., 10., 0.9, 0), det(40., 0., 50., 10., 0.6, 0)]];
+    for fusion in [EnsembleFusion::Wbf, NMS] {
+        let two = merge(&dets, &EnsembleConfig { max_det: 2, ..cfg(fusion, None) });
+        assert_eq!(two, [dets[0][1], dets[0][2]], "{fusion:?}");
+    }
+}
+
+#[test]
 fn the_order_of_the_models_and_unusable_boxes_change_nothing() {
     let mut models: Vec<Vec<Detection>> = (0..3u32)
         .map(|m| {
@@ -368,19 +414,28 @@ fn a_model_for_some_classes_does_not_lower_the_scores_of_the_others() {
     let img = rand_image(96, 96, 9);
     let base = pcfg(64, 0.01, 60);
     let expert = PredictConfig { classes: Some(vec![1]), ..base.clone() };
-    let mut ensemble = EnsemblePredictor::new(
-        vec![v1(3, base.clone()), v2(NAMES, expert)],
-        cfg(EnsembleFusion::Wbf, Some(vec![1.0, 1.0])),
-    )
-    .unwrap();
+    let models = vec![v1(3, base.clone()), v2(NAMES, expert)];
+    let heavy = Some(vec![1.0, 2.0]);
+    let mut ensemble = EnsemblePredictor::new(models, cfg(NMS, heavy.clone())).unwrap();
     let others = |dets: Vec<Detection>| dets.into_iter().filter(|d| d.class != 1).collect::<Vec<_>>();
     let general = others(v1(3, base).predict(&img).unwrap().detections);
-    // A model that looks for every class and finds nothing halves them.
-    let mut want = merge_ensemble_detections(&[general, vec![]], ensemble.config()).unwrap();
-    want.iter_mut().for_each(|d| d.score *= 2.0);
-    let found = ensemble.predict(&img).unwrap().detections;
-    assert!(want.len() > 3 && found.iter().any(|d| d.class == 1));
-    assert_eq!(det_bits(&others(found)), det_bits(&want));
+    // One model alone for these classes, so the weights leave its scores as they are.
+    for fusion in [EnsembleFusion::Wbf, NMS] {
+        let cfg = cfg(fusion, heavy.clone());
+        ensemble.set_config(cfg.clone()).unwrap();
+        // The same boxes with a second model that finds nothing, and the share of the first one taken out again.
+        let mut want = merge_ensemble_detections(&[general.clone(), vec![]], &cfg).unwrap();
+        let share = if fusion == NMS { 0.5 } else { 1.0 / 3.0 };
+        want.iter_mut().for_each(|d| d.score /= share);
+        let found = ensemble.predict(&img).unwrap().detections;
+        assert!(want.len() > 3 && found.iter().any(|d| d.class == 1));
+        assert_close(&others(found), &want);
+    }
+    // Class-agnostic NMS compares boxes of all classes, so there the heaviest of all models sets the scale.
+    ensemble.set_config(EnsembleConfig { agnostic: true, ..cfg(NMS, heavy) }).unwrap();
+    let agnostic = ensemble.predict(&img).unwrap().detections;
+    let best = general.iter().map(|d| d.score).fold(0.0, f32::max);
+    assert!(others(agnostic).iter().all(|d| d.score <= best * 0.5 + 1e-6));
     // Both filters hold together.
     ensemble.set_config(EnsembleConfig { classes: Some(vec![0]), ..cfg(NMS, None) }).unwrap();
     assert_eq!(ensemble.models()[1].config().classes, Some(vec![]));

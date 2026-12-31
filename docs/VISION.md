@@ -906,12 +906,13 @@ They run one after another, so the time is the sum of theirs plus the fusion. `E
 | `EnsembleFusion` | Box | Score |
 |---|---|---|
 | `Wbf` (default) | average of the boxes that overlap, each weighted by its score and the weight of its model | average of the scores, times the share of the model weight that found the object |
-| `Nms { nms_kind, box_fusion }` | the best-scoring box, refined from its neighbours if `box_fusion` says so | that box's score times the weight of its model over the largest weight |
+| `Nms { nms_kind, box_fusion }` | the best-scoring box, refined from its neighbours if `box_fusion` says so | that box's score times the weight of its model over the largest weight for its class |
 
 - `Wbf` is Weighted Boxes Fusion (Solovyev et al. 2021). It gives the results of `weighted_boxes_fusion` with
   `conf_type="box_and_model_avg"` in the Python package `ensemble-boxes` 1.0.9 (`tests/fixtures/fusion/wbf.json`). An
   object that one of two equal models finds keeps half of its score.
-- `Nms` takes every `NmsKind`, so Soft-NMS and Matrix-NMS work across models too.
+- `Nms` takes every `NmsKind`, so Soft-NMS and Matrix-NMS work across models too. `box_fusion` averages the kept box
+  with those that overlap it by more than `iou`.
 - `conf` applies to the fused score. A box enters the fusion when it passes the `conf` of its own model, so open the
   models with a lower `conf` than the ensemble. A model that is unsure can then support what another one found.
 - `iou` (default 0.7) and `max_det` apply to the fusion. Each model still runs its own NMS with its own settings. The
@@ -923,7 +924,8 @@ They run one after another, so the time is the sum of theirs plus the fusion. `E
   separators and known synonyms), and the ids are those of the first model. Anything else is an `Error::Config` that
   names the model and the class.
 - A model opened with `PredictConfig::classes` keeps that filter. Its weight then counts only for those classes, so a
-  model that knows one class well does not lower the scores of the others.
+  model that knows one class well does not lower the scores of the others. The exception is `Nms` with `agnostic`,
+  which compares boxes of all classes and so scales by the largest weight of all models.
 - One model alone keeps its detections as they are.
 
 An ensemble costs the time of all its models and does not always pay. mAP@50:95 on 500 images of COCO val2017 (the

@@ -5,6 +5,7 @@ mod fuse;
 use folo_data::Image;
 use serde::{Deserialize, Serialize};
 
+use fuse::ClassWeight;
 pub use fuse::merge_ensemble_detections;
 
 use super::{ImageView, PredictConfig, Prediction, Predictor, Timing, ms, validate_nms_rules};
@@ -27,13 +28,14 @@ pub enum EnsembleFusion {
     Wbf,
     /// NMS over the boxes of all models: the best-scoring box suppresses those it overlaps, or lowers their scores.
     ///
-    /// Scores are first multiplied by the weight of their model over the largest weight, so equal weights leave
-    /// them unchanged.
+    /// Scores are first multiplied by the weight of their model over the largest weight of the models that look for
+    /// the class, or of all models with [`EnsembleConfig::agnostic`]. Equal weights leave them unchanged.
     Nms {
         /// The suppression rule: plain, DIoU, Soft-NMS or Matrix-NMS.
         #[serde(default)]
         nms_kind: NmsKind,
-        /// Refine each kept box from the boxes around it. [`BoxFusion::Dfl`] works as [`BoxFusion::Vote`] here,
+        /// Refine each kept box from those that overlap it by more than [`EnsembleConfig::iou`], also if their score is
+        /// not above [`EnsembleConfig::conf`]. [`BoxFusion::Dfl`] works as [`BoxFusion::Vote`] here,
         /// because the side distributions of the heads are gone by then.
         #[serde(default)]
         box_fusion: BoxFusion,
@@ -171,8 +173,8 @@ impl Membership {
 pub struct EnsemblePredictor {
     models: Vec<Predictor>,
     memberships: Vec<Membership>,
-    /// Weight of the models that look for each class.
-    class_weights: Vec<f64>,
+    /// Weights of the models that look for each class.
+    class_weights: Vec<ClassWeight>,
     cfg: EnsembleConfig,
 }
 
@@ -221,10 +223,10 @@ impl EnsemblePredictor {
         for (model, membership) in self.models.iter_mut().zip(&self.memberships) {
             model.set_config(membership.settings(&cfg, num_classes))?;
         }
-        self.class_weights = vec![0.0; num_classes as usize];
+        self.class_weights = vec![ClassWeight::default(); num_classes as usize];
         for (i, membership) in self.memberships.iter().enumerate() {
             for class in (0..num_classes).filter(|&c| membership.looks_for(c, &cfg)) {
-                self.class_weights[membership.class_id(class) as usize] += cfg.weight(i);
+                self.class_weights[membership.class_id(class) as usize].add(cfg.weight(i));
             }
         }
         self.cfg = cfg;

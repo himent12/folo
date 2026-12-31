@@ -5,29 +5,49 @@ use crate::boxes::{Xyxy, box_iou};
 use crate::error::Result;
 use crate::nms::{Detection, NmsConfig, nms_detections};
 
-/// Fuse the detections of several models for one image, `dets[i]` being those of model `i`, highest score first.
+/// Fuse the detections of several models for one image, `dets[i]` being those of model `i`. The result has the highest
+/// score first.
 ///
 /// [`super::EnsemblePredictor`] does this after running its models. Call it directly for detections from elsewhere,
-/// all in the same pixels and with the same class ids. With a single model there is nothing to fuse: its detections
-/// only pass `conf`, `classes` and `max_det`.
+/// all in the same pixels and with the same class ids. Every model counts as looking for every class. With a single
+/// model there is nothing to fuse: its detections only pass `conf`, `classes` and `max_det`.
 pub fn merge_ensemble_detections(dets: &[Vec<Detection>], cfg: &EnsembleConfig) -> Result<Vec<Detection>> {
     cfg.validate(dets.len())?;
-    let all: f64 = (0..dets.len()).map(|i| cfg.weight(i)).sum();
+    let mut all = ClassWeight::default();
+    (0..dets.len()).for_each(|i| all.add(cfg.weight(i)));
     Ok(fuse(&dets.iter().map(Vec::as_slice).collect::<Vec<_>>(), cfg, |_| all))
 }
 
-/// [`merge_ensemble_detections`] with valid settings, where `class_weight` is the weight of the models that look for
-/// a class.
+/// The weights of the models that look for a class.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClassWeight {
+    sum: f64,
+    max: f64,
+}
+
+impl ClassWeight {
+    pub(super) fn add(&mut self, weight: f64) {
+        self.sum += weight;
+        self.max = self.max.max(weight);
+    }
+}
+
+/// [`merge_ensemble_detections`] with valid settings and the weights for each class.
 pub(super) fn fuse(
     dets: &[&[Detection]],
     cfg: &EnsembleConfig,
-    class_weight: impl Fn(u32) -> f64,
+    class_weight: impl Fn(u32) -> ClassWeight,
 ) -> Vec<Detection> {
     let usable = |d: &&Detection| {
         d.score.is_finite() && d.score > 0.0 && d.bbox.is_finite() && cfg.keeps_class(d.class)
     };
     let mut out = match (dets, cfg.fusion) {
-        ([only], _) => only.iter().filter(usable).copied().collect(),
+        ([only], _) => {
+            let mut dets: Vec<Detection> = only.iter().filter(usable).copied().collect();
+            // Stable, so that a list in order stays as it is.
+            dets.sort_by(|a, b| b.score.total_cmp(&a.score));
+            dets
+        }
         (_, EnsembleFusion::Wbf) => {
             let boxes = dets.iter().enumerate().flat_map(|(model, dets)| {
                 dets.iter().filter(usable).map(move |&det| Weighted { det, model, weight: cfg.weight(model) })
@@ -35,19 +55,26 @@ pub(super) fn fuse(
             weighted_boxes(boxes.collect(), cfg, class_weight)
         }
         (_, EnsembleFusion::Nms { nms_kind, box_fusion }) => {
-            let top = (0..dets.len()).map(|i| cfg.weight(i)).fold(0.0, f64::max);
+            // Across classes only one scale for all scores keeps the ratio of the weights.
+            let heaviest = (0..dets.len()).map(|i| cfg.weight(i)).fold(0.0, f64::max);
+            let top = |class| if cfg.agnostic { heaviest } else { class_weight(class).max };
             let scaled = dets.iter().enumerate().flat_map(|(model, dets)| {
-                let scale = cfg.weight(model) / top;
-                dets.iter()
-                    .filter(usable)
-                    .map(move |d| Detection { score: (f64::from(d.score) * scale) as f32, ..*d })
+                let weight = cfg.weight(model);
+                dets.iter().filter(usable).map(move |d| (d, weight))
+            });
+            let scaled = scaled.map(|(d, weight)| Detection {
+                score: (f64::from(d.score) * (weight / top(d.class))) as f32,
+                ..*d
             });
             let nms = NmsConfig {
-                conf: cfg.conf,
+                // `cfg.conf` applies below. Boxes under it still refine others.
+                conf: 0.0,
                 iou: cfg.iou,
                 max_det: cfg.max_det,
                 agnostic: cfg.agnostic,
                 fusion: box_fusion,
+                // NMS suppresses above `iou` and the box fusion takes boxes from `fusion_iou` on: the same boxes.
+                fusion_iou: cfg.iou.next_up().min(1.0),
                 nms_kind,
                 ..NmsConfig::default()
             };
@@ -121,7 +148,7 @@ impl Cluster {
 fn weighted_boxes(
     mut boxes: Vec<Weighted>,
     cfg: &EnsembleConfig,
-    class_weight: impl Fn(u32) -> f64,
+    class_weight: impl Fn(u32) -> ClassWeight,
 ) -> Vec<Detection> {
     boxes.sort_by(|a, b| b.mass().total_cmp(&a.mass()).then_with(|| Detection::cmp_desc(&a.det, &b.det)));
     let mut clusters: Vec<Cluster> = Vec::new();
@@ -144,7 +171,7 @@ fn weighted_boxes(
         .iter()
         .map(|c| Detection {
             bbox: c.bbox,
-            score: (c.mass / c.weight * (c.found_by / class_weight(c.class)).min(1.0)) as f32,
+            score: (c.mass / c.weight * (c.found_by / class_weight(c.class).sum).min(1.0)) as f32,
             class: c.class,
         })
         .collect();
