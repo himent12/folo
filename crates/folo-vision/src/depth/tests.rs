@@ -8,8 +8,8 @@ use folo_data::dataset::depth::{
     epoch_batches,
 };
 use folo_data::{Image, Letterbox, LetterboxOptions, Split};
-use folo_nn::Module;
 use folo_nn::io::{FoloFile, ModelConfig, Purpose};
+use folo_nn::{Module, RunningStats};
 use folo_test_support::TestDir;
 
 use super::eval::unletterbox;
@@ -37,6 +37,14 @@ fn rooms(images: usize) -> SyntheticDepth {
 fn batches(data: &dyn DepthDataset, batch_size: usize, imgsz: u32) -> Vec<DepthBatch> {
     let cfg = DepthLoaderConfig { batch_size, imgsz, shuffle: false, flip_lr: 0.0, ..Default::default() };
     epoch_batches(data, &cfg, 0).unwrap().map(|b| b.unwrap()).collect()
+}
+
+fn without_depth(batch: &DepthBatch) -> DepthBatch {
+    DepthBatch { depths: vec![0.0; batch.depths.len()], ..batch.clone() }
+}
+
+fn state(m: &FoloDepthModel) -> Vec<(String, Vec<f32>)> {
+    m.named_tensors().iter().map(|n| (n.name.clone(), f32v(&n.tensor))).collect()
 }
 
 fn error<T>(r: crate::Result<T>) -> String {
@@ -540,8 +548,12 @@ fn check_step(cfg: &ModelConfig) {
     }
     let cfg = DepthTrainConfig { batch: 2, nbs: 2, epochs: 1, ..overfit_config() };
     let mut trainer = DepthTrainer::new(m, Default::default(), cfg, 2).unwrap();
-    trainer.step(batch).unwrap();
+    trainer.step(batch.clone()).unwrap();
     assert_eq!((trainer.steps(), trainer.model().device()), (1, device));
+    let mut blank = without_depth(&batch);
+    blank.images[100] = f32::NAN;
+    assert!(error(trainer.step(blank)).contains("running statistics"));
+    assert!(RunningStats::all_finite(trainer.model()).unwrap());
 }
 
 #[test]
@@ -674,14 +686,13 @@ fn a_step_that_fails_leaves_no_trace() {
     bad.images[100] = f32::NAN;
     // Fails in the loss, after the forward pass has changed the running statistics.
     let odd = DepthBatch { depth_shape: [2, 1, 8, 32], ..good.clone() };
-    let state = |m: &FoloDepthModel| -> Vec<_> {
-        m.named_tensors().iter().map(|n| (n.name.clone(), f32v(&n.tensor))).collect()
-    };
+    // Without a measured depth, the loss and the gradients are 0. Only the running statistics show the bad pixel.
+    let blank = without_depth(&bad);
     let cfg = DepthTrainConfig { batch: 2, nbs: 4, ema: false, ..overfit_config() };
     let new = |cfg| DepthTrainer::new(model(&configs(1)[0], 51), Default::default(), cfg, 4).unwrap();
     let mut t = new(cfg.clone());
     let before = state(t.model());
-    for (batch, part) in [(&bad, "not finite"), (&odd, "measured ones")] {
+    for (batch, part) in [(&bad, "the loss is"), (&odd, "measured ones"), (&blank, "running statistics")] {
         // Both batches of a step are dropped when the second one is bad.
         t.step(good.clone()).unwrap();
         assert_ne!(state(t.model()), before, "the forward pass moves the running statistics");
@@ -691,7 +702,7 @@ fn a_step_that_fails_leaves_no_trace() {
     // Training can go on, and nothing of the bad batch gets into the weights or their average.
     for ema in [false, true] {
         let mut t = new(DepthTrainConfig { ema, ..cfg.clone() });
-        for batch in [&good, &bad, &good, &good] {
+        for batch in [&good, &bad, &blank, &good, &good] {
             assert_eq!(t.step(batch.clone()).is_err(), batch.images[100].is_nan());
         }
         assert_eq!(t.steps(), 1);
@@ -700,6 +711,17 @@ fn a_step_that_fails_leaves_no_trace() {
         let map = m.predict(&[Image::new(64, 48, [90; 3])], 64).unwrap().remove(0);
         assert!(map.data.iter().all(|&d| RANGE.contains(d)), "ema {ema}");
     }
+    // Weights so large that only the variance of their outputs overflows.
+    let mut t = new(cfg);
+    let mut weights = t.model().named_parameters().into_iter();
+    let stem = weights.find(|(name, _)| name == "backbone.stem.conv.weight").expect("a stem").1;
+    {
+        let _g = no_grad();
+        stem.copy_from(&stem.mul_scalar(1e25).unwrap()).unwrap();
+    }
+    let before = state(t.model());
+    assert!(error(t.step(good)).contains("running statistics"));
+    assert_eq!(state(t.model()), before);
 }
 
 #[test]

@@ -226,9 +226,9 @@ impl DepthTrainer {
 
     /// One forward and backward pass. The optimizer steps once enough batches are summed.
     ///
-    /// Fails when the loss or a gradient is not finite. After that, or any other error before the optimizer runs, the
-    /// gradients summed so far are dropped, and the model is as it was before the first of their batches, with its running
-    /// statistics.
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
+    /// before the optimizer runs, the gradients summed so far are dropped, and the model is as it was before the first of
+    /// their batches, with its running statistics.
     pub fn step(&mut self, batch: DepthBatch) -> Result<DepthLoss> {
         self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
         if self.acc.passes() == 0 {
@@ -252,6 +252,10 @@ impl DepthTrainer {
         let loss = depth_loss(&pred, &truth, &self.model.range(), &self.loss)?;
         if !loss.items.total().is_finite() {
             return Err(self.diverged(&format!("the loss is not finite ({:?})", loss.items)));
+        }
+        // The loss does not show this when no pixel counts, or when only the variance of a batch overflows.
+        if !self.stats.all_finite_live()? {
+            return Err(self.diverged("the running statistics of a norm are not finite"));
         }
         self.acc.add_owned(loss.total.mul_scalar(loss.images as f32)?.backward()?)?;
         self.summed += loss.images;
