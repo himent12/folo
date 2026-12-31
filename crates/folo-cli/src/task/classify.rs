@@ -139,15 +139,13 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     check_flags("train", Classify::NAME, &args.explicit, &used)?;
     let eng = |e| engine_error("train", e);
     let source = Source::of(args)?;
-    let head = source.as_ref().map_or_else(ClassifyHeadConfig::default, head_of);
-    let settings = settings(args, head.dropout)?;
+    let settings = settings(args, head_of(source.as_ref()).dropout)?;
     let mut data = open(setup::data_arg(args))?;
     if data.val.is_empty() {
         // The run's own warning about this says what it does instead.
         data.report.issues.retain(|issue| issue.path != data.root);
     }
-    let head = ClassifyHeadConfig { dropout: settings.task.dropout, ..head };
-    let (mut model, log) = build(source.as_ref(), args, settings.seed, head, &data.classes)?;
+    let (mut model, log) = build(source.as_ref(), args, &settings, &data.classes)?;
     let device = setup::device(args)?;
     model.to_device(device).map_err(|e| eng(e.into()))?;
 
@@ -208,9 +206,10 @@ fn settings(args: &TrainArgs, dropout: f32) -> Result<Settings<Own>, CliError> {
     Ok(settings)
 }
 
-/// The head of a classifier that a run starts from, and the default one for another model.
-fn head_of(source: &Source) -> ClassifyHeadConfig {
-    let config = source.file.as_custom_metadata().map(|m| m.config.clone()).unwrap_or_default();
+/// The head of a classifier that a run starts from, and the default one for another model or none.
+fn head_of(source: Option<&Source>) -> ClassifyHeadConfig {
+    let config = source.and_then(|s| s.file.as_custom_metadata()).map(|m| m.config.clone());
+    let config = config.unwrap_or_default();
     serde_json::from_value(config).unwrap_or_default()
 }
 
@@ -218,8 +217,7 @@ fn head_of(source: &Source) -> ClassifyHeadConfig {
 fn build(
     source: Option<&Source>,
     args: &TrainArgs,
-    seed: u64,
-    head: ClassifyHeadConfig,
+    settings: &Settings<Own>,
     classes: &[String],
 ) -> Result<(FoloClassifier, LogLines), CliError> {
     let eng = |e: folo_vision::Error| engine_error("train", e);
@@ -229,9 +227,10 @@ fn build(
         Some(source) => backbone_config(source)?,
     };
     let config = ModelConfig { num_classes: classes.len(), ..base };
-    let mut model = FoloClassifier::with_rng(&config, head, &mut Rng::seed(seed)).map_err(nn)?;
+    let head = ClassifyHeadConfig { dropout: settings.task.dropout, ..head_of(source) };
+    let mut model = FoloClassifier::with_rng(&config, head, &mut Rng::seed(settings.seed)).map_err(nn)?;
     model.set_classes(classes.to_vec()).map_err(nn)?;
-    model.seed_dropout(seed);
+    model.seed_dropout(settings.seed);
     let Some(source) = source else { return Ok((model, Vec::new())) };
     let loaded = model.transfer_from(&source.file).map_err(|e| weights_error("train", &source.path, e))?;
     let log = setup::transferred(loaded.loaded.len(), &model, &source.path);
@@ -369,6 +368,7 @@ mod tests {
     use folo_data::Split;
     use folo_data::dataset::classify::ClassifyEntry;
 
+    use super::super::tests::{Files, SHAPES, names, weights};
     use super::*;
 
     #[test]
@@ -381,6 +381,56 @@ mod tests {
         assert_eq!((most.len(), most[0]), (CONFUSIONS, (7, 8, 56)));
     }
 
+    /// The model that a run with these flags starts with, how many of its tensors come from a file, and all of them.
+    fn start(f: &Files, flags: &str) -> (FoloClassifier, usize, usize) {
+        let args = f.train_args(&format!("--task classify --data @none {flags}"));
+        let source = Source::of(&args).unwrap();
+        let settings = settings(&args, head_of(source.as_ref()).dropout).unwrap();
+        let (model, log) = build(source.as_ref(), &args, &settings, &names(&SHAPES)).unwrap();
+        let numbers = log.first().map_or(String::new(), |(_, line)| line.clone());
+        let mut numbers = numbers.split(' ').filter_map(|word| word.parse().ok());
+        (model, numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_run_starts_from_any_model_with_a_backbone() {
+        let f = Files::new("task-classify-start").detector().v2().obb("o2o");
+        let (_, loaded, total) = start(&f, "--weights @detector.folo");
+        assert!(0 < loaded && loaded < total, "{loaded} of {total}: the head stays fresh");
+        assert_eq!(start(&f, "--weights @obb.folo").1, loaded, "any backbone will do");
+        let (v2, loaded, total) = start(&f, "--weights @v2.folo");
+        assert!(0 < loaded && loaded < total && v2.arch() == "folo2-n-classify", "{loaded} of {total}");
+    }
+
+    #[test]
+    fn a_run_from_a_classifier_keeps_its_head() {
+        let f = Files::new("task-classify-again").classifier();
+        // And --set changes its dropout.
+        let (model, loaded, total) = start(&f, "--model @classify.folo --set dropout=0.5");
+        assert!(0 < loaded && loaded == total, "{loaded} of {total}");
+        let meta = model.metadata().unwrap();
+        let head = meta.as_custom().map(|m| [&m.config["embed"], &m.config["dropout"]]).unwrap();
+        assert_eq!(head, [&json!(32), &json!(0.5)]);
+    }
+
+    #[test]
+    fn set_seed_also_gives_the_fresh_weights() {
+        let f = Files::new("task-classify-seed");
+        let [flag, set, other] = ["--seed 3", "--set seed=3", ""].map(|flags| weights(&start(&f, flags).0));
+        assert!(flag == set, "--set seed is --seed");
+        assert!(flag != other);
+    }
+
+    #[test]
+    fn only_a_short_run_from_scratch_gets_a_warning() {
+        let f = Files::new("task-classify-short");
+        let settings = settings(&f.train_args("--task classify --data @none --epochs 2"), 0.0).unwrap();
+        assert_eq!(settings.json()["optimizer"], "musgd");
+        assert!(warnings(&settings, 100, 6, false).unwrap().is_empty());
+        let short = warnings(&settings, 100, 6, true).unwrap();
+        assert!(short.len() == 1 && short[0].contains("only 2 optimizer steps"), "{short:?}");
+    }
+
     #[test]
     fn a_ranking_starts_with_the_best_class() {
         let ids = |k| rank(&[0.1, 0.4, 0.1, 0.4], k).iter().map(|r| r.class).collect::<Vec<_>>();
@@ -390,7 +440,6 @@ mod tests {
 
     #[test]
     fn a_dataset_with_some_of_the_classes_gets_the_models_ids() {
-        let names = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
         let data = |classes: &[&str]| ClassifyDataset {
             split: Split::Val,
             classes: names(classes),

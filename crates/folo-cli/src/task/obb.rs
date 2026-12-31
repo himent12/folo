@@ -178,7 +178,7 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     }
     let weights = start.path().map(json::path);
     let from_scratch = weights.is_none();
-    let (mut model, log) = build(start, args, settings.seed, &data.classes)?;
+    let (mut model, log) = build(start, args, &settings, &data.classes)?;
     let device = setup::device(args)?;
     model.to_device(device).map_err(|e| eng(e.into()))?;
 
@@ -241,7 +241,7 @@ fn settings(args: &TrainArgs) -> Result<Settings<Own>, CliError> {
 fn build(
     start: Start<FoloObbModel>,
     args: &TrainArgs,
-    seed: u64,
+    settings: &Settings<Own>,
     classes: &[String],
 ) -> Result<(FoloObbModel, LogLines), CliError> {
     let eng = |e: folo_vision::Error| engine_error("train", e);
@@ -253,7 +253,7 @@ fn build(
     };
     let head = args.head.and_then(|head| head.to_possible_value()).map(|value| value.get_name().to_string());
     let config = ModelConfig { num_classes: classes.len(), head: head.unwrap_or(base.head), ..base };
-    let mut model = FoloObbModel::with_rng(&config, &mut Rng::seed(seed)).map_err(nn)?;
+    let mut model = FoloObbModel::with_rng(&config, &mut Rng::seed(settings.seed)).map_err(nn)?;
     model.set_classes(classes.to_vec()).map_err(nn)?;
     let (loaded, path) = match &start {
         Start::Scratch => return Ok((model, Vec::new())),
@@ -333,7 +333,9 @@ mod tests {
     use folo_core::with_no_grad;
     use folo_data::dataset::obb::{ObbBox, parse_obb_labels};
     use folo_nn::Module;
+    use folo_vision::model::HeadMode;
 
+    use super::super::tests::{Files, TURNED, names, weights};
     use super::*;
 
     fn found(class: u32, [cx, cy, w, h, angle]: [f32; 5]) -> ObbDetection {
@@ -363,6 +365,37 @@ mod tests {
         assert!((long.angle - FRAC_PI_4).abs() < 1e-3 && long.w.min(long.h) > 4.0, "{long:?}");
         let scored = labels(&boxes, (80, 40), true);
         assert!(scored.lines().all(|l| l.split(' ').count() == 10 && l.ends_with(" 0.500000")), "{scored}");
+    }
+
+    /// The model that a run with these flags starts with, how many of its tensors come from a file, and all of them.
+    fn start(f: &Files, flags: &str) -> (FoloObbModel, usize, usize) {
+        let args = f.train_args(&format!("--task obb --data @none {flags}"));
+        let (settings, start) = (settings(&args).unwrap(), Start::of::<Obb>(&args).unwrap());
+        let (model, log) = build(start, &args, &settings, &names(&TURNED)).unwrap();
+        let numbers = log.first().map_or(String::new(), |(_, line)| line.clone());
+        let mut numbers = numbers.split(' ').filter_map(|word| word.parse().ok());
+        (model, numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_run_starts_from_a_detector_or_an_obb_model() {
+        let f = Files::new("task-obb-start").detector().obb("o2o");
+        let (model, loaded, total) = start(&f, "--weights @detector.folo");
+        assert!(0 < loaded && loaded < total, "{loaded} of {total}: the angles stay fresh");
+        assert_eq!(model.head_mode(), HeadMode::O2m);
+        // The head is that of the weights unless a flag names one.
+        let (own, loaded, total) = start(&f, "--weights @obb.folo");
+        assert!(0 < loaded && loaded == total && own.head_mode() == HeadMode::O2o, "{loaded} of {total}");
+        let (other, loaded, total) = start(&f, "--weights @obb.folo --head o2m");
+        assert!(0 < loaded && loaded <= total && other.head_mode() == HeadMode::O2m, "{loaded} of {total}");
+    }
+
+    #[test]
+    fn set_seed_also_gives_the_fresh_weights() {
+        let f = Files::new("task-obb-seed");
+        let [flag, set, other] = ["--seed 3", "--set seed=3", ""].map(|flags| weights(&start(&f, flags).0));
+        assert!(flag == set, "--set seed is --seed");
+        assert!(flag != other);
     }
 
     #[test]

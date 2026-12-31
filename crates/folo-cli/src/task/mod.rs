@@ -8,6 +8,7 @@
 //! - `heads.rs`: training and evaluation of tasks that are a detector with an extra head: `segment.rs` and `pose.rs`.
 //! - `fit.rs`: training of tasks with a trainer of their own: `classify.rs` and `obb.rs`.
 //! - `draw.rs`: masks, skeletons, rotated boxes and rankings on images.
+//! - `visible.rs`: the part of a rotated box inside its image, for label files.
 //!
 //! A new task is a file with a type that implements [`Task`], its line in [`TASKS`], and its value in
 //! `cli/task.rs`. The detector commands ask [`open`] about every model first, so they need no change.
@@ -22,6 +23,8 @@ mod pose;
 mod run;
 mod segment;
 mod setup;
+#[cfg(test)]
+mod tests;
 mod visible;
 
 use std::path::{Path, PathBuf};
@@ -268,30 +271,4 @@ fn check_flags(command: &str, task: &str, given: &[String], used: &[&str]) -> Re
     let flag = args().find(|a| a.get_id() == id.as_str()).and_then(clap::Arg::get_long).unwrap_or(id);
     Err(usage_err(format!("`folo {command}` does not use --{flag} for {task} models"))
         .hint(format!("leave it out; {task} models take --{}", flags.join(", --"))))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_task_value_but_detect_has_its_commands() {
-        let names: Vec<_> = TaskArg::value_variants()
-            .iter()
-            .filter(|t| **t != TaskArg::Detect)
-            .map(|t| t.to_possible_value().unwrap().get_name().to_string())
-            .collect();
-        assert_eq!(names, TASKS.iter().map(|t| t.name).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn flags_that_a_task_does_not_use_are_refused_by_name() {
-        let given = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-        // `input` and `TrainArgs` are clap's groups.
-        check_flags("train", "pose", &given(&["input", "TrainArgs", "data"]), &["data"]).unwrap();
-        let e =
-            check_flags("train", "pose", &given(&["data", "close_mosaic"]), &["data", "imgsz"]).unwrap_err();
-        assert_eq!(e.message, "`folo train` does not use --close-mosaic for pose models");
-        assert!(e.hint.unwrap().ends_with("take --data, --imgsz"));
-    }
 }

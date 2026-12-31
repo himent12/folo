@@ -282,6 +282,33 @@ fn other_classes_take_no_place_from_the_wanted_ones() {
 }
 
 #[test]
+fn the_few_anchors_of_a_wanted_class_are_found_behind_many_others() {
+    for mode in [HeadMode::O2m, HeadMode::O2o] {
+        let mut out = random_output(mode, 8).0;
+        out.main.box_raw = Tensor::zeros([1, 64, 84]);
+        out.main.angle_raw = Tensor::zeros([1, 1, 84]);
+        // Class 1 is the best class at the last 4 anchors only, with lower scores than the others have elsewhere.
+        let row = |many: f32, few: f32| [vec![many; 80], vec![few; 4]].concat();
+        let logits = [row(2.0, -6.0), row(-3.0, -1.0), row(2.0, -6.0)].concat();
+        out.main.cls_raw = Tensor::from_vec(logits, [1, 3, 84]).unwrap();
+        for multi_label in [false, true] {
+            let cfg = ObbNmsConfig {
+                conf: 0.01,
+                iou: 1.0,
+                max_det: 4,
+                max_candidates: 4,
+                multi_label,
+                ..ObbNmsConfig::default()
+            };
+            assert!(out.detections(&cfg).unwrap()[0].iter().all(|d| d.class != 1));
+            let found = out.detections_of(Some(&[1]), &cfg).unwrap().remove(0);
+            assert_eq!(found.len(), 4, "{mode:?} {multi_label}");
+            assert!(found.iter().all(|d| d.class == 1 && d.score > 0.2), "{mode:?} {multi_label}: {found:?}");
+        }
+    }
+}
+
+#[test]
 fn the_confidence_limit_is_exact_near_one_and_zero() {
     for mode in [HeadMode::O2m, HeadMode::O2o] {
         let (mut out, ..) = random_output(mode, 8);
