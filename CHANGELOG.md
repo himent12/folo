@@ -14,6 +14,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   could be wrong too ([docs/API.md](docs/API.md)).
 
 ### Changed
+- On the GPU, `f32` training steps take 8–9% less time and detector inference in `f32` 6–10% less (measured on an RTX
+  4080 SUPER). Browsers use the same kernels. Training with `amp` on tensor cores is as fast as before
+  ([docs/GPU.md](docs/GPU.md#choosing-a-tile)).
 - `f16` inference and `folo serve` / `folo mcp` runs with `amp` use the GPU's tensor cores by default on NVIDIA
   GPUs that have them (such as RTX), with Vulkan driver 580 or newer. If such a run crashes or misbehaves,
   `FOLO_GPU_TENSOR_CORES=0` turns them off. Rust programs: `GpuOptions::tensor_cores` is now an `Option<bool>`, and
@@ -67,7 +70,7 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   alert when that is too much), `DistanceCalculator` (pixels or metres between objects, and one alert when two come too close)
   and `RepCounter` (repetitions per person from the keypoints of a pose model)
   ([docs/PYTHON.md](docs/PYTHON.md#video-analytics-folosolutions)).
-- **Plots** (Rust API): `folo_vision::plots` draws training curves, precision-recall and F1 curves, confusion matrices, label statistics and batches annotated with boxes, masks, poses, rotated boxes or classes, without a plotting library. Validation writes the plots of its report when `ValConfig::plots_dir` is set ([docs/VISION.md](docs/VISION.md#diagnostic-plots-plots)).
+- **Plots**: `folo_vision::plots` draws training curves, precision-recall and F1 curves, confusion matrices, label statistics and batches annotated with boxes, masks, poses, rotated boxes or classes, without a plotting library. Validation writes the plots of its report when `ValConfig::plots_dir` is set, and `folo train --set plots=true` draws the labels, the first batch, the training curves and the best validation of a run into its folder ([docs/VISION.md](docs/VISION.md#diagnostic-plots-plots)).
 - **Semantic segmentation** (Rust API): `FoloSemSegModel` gives every pixel a class, with the backbone and neck of any FOLO detector and a light feature pyramid decoder. With PNG masks and synthetic data, a cross-entropy and Dice loss, `SemSegTrainer`, mean IoU, `.folo` files and ONNX export ([docs/VISION.md](docs/VISION.md#semantic-segmentation)).
 - **Server monitoring**: `folo serve` answers `/healthz`, `/readyz` and Prometheus `/metrics`, gives every response an `X-Request-Id` that its log lines share, and shuts down as soon as its cloud threads end ([docs/SERVER.md](docs/SERVER.md#monitoring)).
 - **Models of other vision tasks on the server**: `.folo` files with `folo.task` `segment`, `pose`, `classify`, `obb`, `semseg` or `depth` are listed with their `task`, classes and input size instead of being skipped. Studio and Desktop show them and offer only detectors where one is needed ([docs/API.md](docs/API.md#models)).
@@ -77,6 +80,7 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   segmentation and depth models on WebGPU or the wasm CPU, with the results of native prediction: `FoloSegmenter`,
   `FoloPoseEstimator`, `FoloObbDetector`, `FoloClassifier`, `FoloSemSeg` and `FoloDepth`. The last two also paint their
   masks and depth maps, and `inspectModelTask` tells which class loads a file ([docs/WASM.md](docs/WASM.md)).
+- **Prediction with models of other tasks over HTTP and MCP**: `POST /api/predict` and the `predict` and `predict_batch` tools of `folo mcp` run segmentation, pose, oriented-box and classification models and return their masks, keypoints, turned boxes or class probabilities. `classes` keeps only some classes and `agnostic_nms` merges boxes across them, also for detectors, whose response is unchanged ([docs/API.md](docs/API.md#inference)).
 - **Inference presets & device profiling**: checkpoint-aware `fast` / `balanced` / `accurate` inference presets across `folo-api`, `folo-vision`, `folo-cli` (`folo profile`), `folo-server`, and `folo-mcp` (`profile_model`) (#1243, #1247, #1257).
 - **Cloud compute expansion**: Google Colab runtimes and paid GPU swarms (sharded local SGD), Google Cloud Compute Engine GPU VMs with native TLS and Spot preemption auto-resume, and NVIDIA Blackwell GPU registration across Colab, GCP, and RunPod (#1248).
 - **Training, distillation, post-processing, and ensembling**: `NorMuon` and cautious `MuSgd` (including GPU-fused updates), multi-scale GPU buffer pool stabilization (`--set scale_interval`), `CWD` feature distillation, cross-scale `CrossKD` adapters and multi-teacher ensembles, `SEBF` + `DFL-Rank` / `DFL-Loop` / `--refine-edges` / paired & four-view pyramid TTA, `folo weights soup` checkpoint averaging, and multi-model Weighted Boxes Fusion (`bench/distill/wbf_ensemble.py`) for pseudo-labeling (#1181–#1206, #1210, #1214, #1249, #1252, #1253, #1254, #1259).

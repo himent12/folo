@@ -6,9 +6,10 @@ mod config;
 pub(crate) mod shader;
 pub(crate) mod split;
 pub(crate) mod thin;
+mod tile;
 
 pub use config::{BatchStrides, GemmBias, GemmDesc, TileConfig, pick_config, pick_config_conv};
-pub(crate) use config::{check_config, covers, phase_dx_config, pointwise_config, pointwise_dx_config};
+pub(crate) use config::{check_config, covers, pointwise_config, sparse_config, wasteful};
 pub(crate) use shader::gen_gemm;
 pub(crate) use split::split_finish_fits;
 pub(crate) use thin::thin_fits;

@@ -99,3 +99,24 @@ fn classes_that_cannot_win_are_left_out() {
     rivals.pick(planes.iter().map(|p| &p[..]), at, at.map(mean));
     assert_eq!(rivals.class, [7, 70]);
 }
+
+#[test]
+fn a_mask_too_large_for_memory_is_an_error() {
+    let logits = Tensor::zeros([1, 2, 2, 2]);
+    let lb = |orig| Letterbox { orig, ratio: [1.0; 2], pad: [0.0; 2], out: [64; 2], resized: [64; 2] };
+    // No machine has 2^62 bytes, and the second mask is larger than a `Vec` may be.
+    for orig in [[1 << 31; 2], [u32::MAX; 2]] {
+        let e = class_masks(&logits, &[lb(orig)]).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            format!("invalid config: class_masks: not enough memory for a mask of {0} x {0} pixels", orig[0])
+        );
+    }
+    // Without pixels, the long side needs no memory.
+    for orig in [[0, u32::MAX], [u32::MAX, 0]] {
+        let mask = class_masks(&logits, &[lb(orig)]).unwrap().remove(0);
+        assert_eq!([mask.width(), mask.height()], orig.map(|v| v as usize));
+    }
+    // The places of the pixels take more memory than the mask of an image that is one pixel high.
+    assert!(spans(usize::MAX, 2, |v| v).is_none());
+}

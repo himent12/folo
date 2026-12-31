@@ -74,10 +74,23 @@ async fn models_of_every_vision_task_are_inspected() {
     }
     let v = by_name(&c, "detector").await;
     assert!(v.get("task").is_none() && v["arch_name"] == "folo-n", "{v}");
+
+    // The server has no way to predict with the last two.
+    let ds = c.synth_ds("shapes", 6).await.id;
+    for task in ["depth", "semseg"] {
+        let id = by_name(&c, task).await["id"].clone();
+        let body = json!({ "model_id": id, "dataset_id": ds, "image_id": "0" });
+        let e = c.err(post_req("/api/predict", body), 501, "not_implemented").await;
+        assert!(
+            e.message.contains(&format!("is a {task} model; the server can predict with")),
+            "{}",
+            e.message
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_segmentation_model_is_served_but_not_run_as_a_detector() {
+async fn a_segmentation_model_is_served_but_not_used_as_a_detector() {
     let t = TestDir::new("task-gates");
     let mut rng = folo_core::rng::Rng::seed(11);
     let detector = build_model("n", &["circle", "square"], 64, 11);
@@ -107,7 +120,6 @@ async fn a_segmentation_model_is_served_but_not_run_as_a_detector() {
         assert!(e.message.contains(&format!("'{id}' is a segment model")), "{}", e.message);
         assert!(e.hint.unwrap().contains("/weights"));
     };
-    refused(post_req("/api/predict", json!({ "model_id": id, "dataset_id": ds, "image_id": "0" }))).await;
     refused(post_req("/api/val", json!({ "model_id": id, "dataset_id": ds }))).await;
     refused(post_req(&format!("/api/models/{id}/profile"), json!({}))).await;
     refused(post_req(&format!("/api/models/{id}/export"), json!({ "format": "onnx" }))).await;

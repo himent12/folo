@@ -97,7 +97,8 @@ Options match `/api/predict` (docs/API.md), resolved centrally through `folo_vis
   RGB refinement. Inactive tables are ignored.
 - `perClassConf`: optional `Record<number, number>` mapping canonical non-negative integer class IDs (`"0"`, `"1"`, ...)
   to finite confidence thresholds in `[0, 1]`. Classes present in `perClassConf` use their mapped threshold instead of
-  `conf`; all other classes fall back to `conf`.
+  `conf`; all other classes fall back to `conf`. With an `o2o` head, these thresholds act after the cut to `maxDet`, as
+  in native prediction, so fewer boxes can come back.
 - `confInclusive`: optional boolean (default `false`). When `true`, uses inclusive (`score >= conf`) thresholding
   matching `folo val`'s calibrated F1 operating points (`ThresholdCalibration`); when `false`, uses strict `score > conf`.
   Both `perClassConf` and `confInclusive` are inherited by `detectTiled` and `detectTta` on both CPU and WebGPU paths.
@@ -304,7 +305,8 @@ obb.free();
 ([VISION.md](VISION.md#oriented-boxes-obb)). `predict` takes the options of `FoloPoseEstimator.predict`, with two other
 defaults: `iou` is `0.45` and measures the exact overlap of the turned boxes, and `confInclusive` is `true`. These are
 the defaults of `FoloObbModel::predict` in Rust, whose result `rect: false` gives, up to float rounding. `classes` and
-`perClassConf` apply before NMS and before `maxDet`, for models without NMS (`o2o`) too.
+`perClassConf` apply before NMS and before `maxDet`. For models without NMS (`o2o`) too: there, `detect` applies
+`perClassConf` after `maxDet`.
 
 Each box has:
 

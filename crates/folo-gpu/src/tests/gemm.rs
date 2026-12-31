@@ -89,8 +89,18 @@ fn run(d: &GemmDesc, cfg: Option<TC>, seed: u64) {
 
 #[test]
 fn gemm_all_transposes_odd_sizes() {
-    let cfgs =
-        [TC::SMALL, TC::SMALL_16K, TC::MEDIUM, TC::LARGE, TC::LARGE_BK16, TC::ROWS32, TC::ROWS16, TC::DEEP];
+    let cfgs = [
+        TC::SMALL,
+        TC::SMALL_16K,
+        TC::MEDIUM,
+        TC::LARGE,
+        TC::TALL_16K,
+        TC::SMALL_8X8,
+        TC::ROWS32,
+        TC::HALF,
+        TC::ROWS16,
+        TC::DEEP,
+    ];
     let shapes = [(1, 1, 1), (3, 5, 7), (67, 45, 33), (130, 129, 17), (64, 64, 64), (128, 256, 48)];
     for (seed, (m, n, k)) in shapes.into_iter().enumerate() {
         for (ta, tb) in TRANS {
@@ -109,6 +119,11 @@ fn gemm_vec4_aligned_with_ragged_tiles() {
     for (ta, tb) in TRANS {
         for (n, cfg, seed) in [(68, TC::LARGE, 7), (68, TC::SMALL, 8), (260, TC::MEDIUM, 9)] {
             run(&GemmDesc::new(132, n, 52, ta, tb, 1), Some(cfg), seed);
+        }
+        // Sides that are no powers of two.
+        for (bm, bn, bk, tm, tn) in [(24, 16, 12, 4, 4), (40, 32, 20, 8, 4), (28, 16, 28, 4, 4)] {
+            run(&GemmDesc::new(132, 68, 52, ta, tb, 1), Some(TC { bm, bn, bk, tm, tn }), 10);
+            run(&GemmDesc::new(67, 45, 33, ta, tb, 1), Some(TC { bm, bn, bk, tm, tn }), 11);
         }
     }
 }
@@ -172,7 +187,7 @@ fn gemm_rejects_bad_configs_and_sizes() {
         assert!(!cfg.valid());
         assert!(gemm::gemm_with_config(&ctx, &d, buf.raw(), buf.raw(), None, buf.raw(), cfg).is_err());
     }
-    assert!([TC::LARGE_BK16, TC::LARGE, TC::MEDIUM, TC::SMALL, TC::SMALL_16K].iter().all(TC::valid));
+    assert!([TC::LARGE, TC::MEDIUM, TC::SMALL, TC::SMALL_8X8, TC::SMALL_16K].iter().all(TC::valid));
     for (m, n, k) in [(1usize << 40, 1 << 40, 1 << 40), (usize::MAX, 1, 1), (128, 128, 128)] {
         let d = GemmDesc::new(m, n, k, false, false, 1);
         assert!(gemm::gemm(&ctx, &d, buf.raw(), buf.raw(), None, buf.raw()).is_err());
@@ -436,6 +451,7 @@ fn compact_gemm_configs_valid_and_pick_bounds() {
         TC::COMPACT_16X32_BK32,
         TC::COMPACT_16X32,
         TC::WIDE_16K,
+        TC::TALL_16K,
     ] {
         assert!(cfg.valid(), "{cfg:?}");
         assert!(cfg.workgroup_bytes() <= 16_384, "{cfg:?} must fit 16 KiB WebGPU limit");

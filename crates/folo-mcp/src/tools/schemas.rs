@@ -46,24 +46,26 @@ fn simplify_optional_prop(p: &mut JsonObject) {
     }
 }
 
-fn strip_docs(v: &mut Value, drop_required: bool, fold_enums: bool) {
+fn strip_docs(v: &mut Value, terse: bool, fold_enums: bool) {
     match v {
         Value::Object(o) => {
             o.remove("description");
             o.remove("title");
-            if drop_required {
-                o.remove("required");
+            if terse {
+                for key in ["required", "minItems", "maxItems"] {
+                    o.remove(key);
+                }
             }
             if fold_enums {
                 const_enum(o);
             }
             for (k, child) in o.iter_mut() {
                 if !matches!(k.as_str(), "enum" | "const" | "examples") {
-                    strip_docs(child, drop_required, fold_enums);
+                    strip_docs(child, terse, fold_enums);
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(|c| strip_docs(c, drop_required, fold_enums)),
+        Value::Array(a) => a.iter_mut().for_each(|c| strip_docs(c, terse, fold_enums)),
         _ => {}
     }
 }
@@ -98,8 +100,8 @@ pub(super) fn terse_input<T: JsonSchema + 'static>() -> JsonObject {
     s
 }
 
-/// [`output`] of a labeling tool, without descriptions or `required` lists: docs/MCP.md documents the fields,
-/// whose names say what they are, and a result always has them all (`null` when absent).
+/// [`output`] of a labeling tool, without descriptions, `required` lists or array lengths: docs/MCP.md documents
+/// the fields, whose names say what they are, and a result always has them all (`null` when absent).
 pub(super) fn terse_output<T: JsonSchema + 'static>() -> JsonObject {
     let mut v = Value::Object(output::<T>());
     strip_docs(&mut v, true, false);

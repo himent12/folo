@@ -38,6 +38,9 @@ fn main() {
                 (128, 64, 192, 640, false),
                 (128, 128, 24, 160, true),
                 (256, 128, 24, 160, false),
+                (32, 32, 64, 64, true),
+                (64, 32, 128, 128, false),
+                (32, 32, 256, 256, true),
                 // Controls: small grid, incomplete strip and a split within a packet.
                 (96, 96, 32, 32, false),
                 (64, 64, 80, 80, false),

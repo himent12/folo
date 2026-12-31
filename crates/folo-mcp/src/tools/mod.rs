@@ -109,8 +109,8 @@ static TOOL_TABLE: [ToolDef; 57] = tool_table! {
     "stop_run" [rw] input::<RunIdArgs> => api_output::<Run> => "Stops a running run; its last checkpoint is kept.";
     "reorder_run" [rw] input::<ReorderRunArgs> => output::<ReorderResult> => "Moves a run waiting in the training queue: action top / up / down / bottom, or a 1-based position; action start starts it now when nothing is training, else next (never preempting the active run). Returns its status and new queue_position.";
     "val" [ro] terse_input::<ValArgs> => terse_output::<ValToolResult> => "Evaluates a model on a dataset split with checkpoint-aware `preset` (`fast`/`balanced`/`accurate`) and optional overrides: mAP@0.5, mAP@0.5:0.95, precision, recall, per class, effective settings, calibrated F1 `thresholds`, and optional error diagnostics. Reports progress.";
-    "predict" [ro] terse_input::<PredictArgs> => terse_output::<PredictResponse> => "Detects objects in one image (path, base64, or dataset image) with checkpoint-aware `preset` (`fast`/`balanced`/`accurate`), optional overrides, SAHI `tile`, `tta`, or calibrated thresholds. Boxes are pixel xyxy, highest score first.";
-    "predict_batch" [ro] terse_input::<PredictBatchArgs> => terse_output::<PredictBatchResult> => "Detects objects in up to 256 images (paths or a glob) with checkpoint-aware `preset`, optional overrides, SAHI `tile`, `tta`, or calibrated thresholds. Returns summaries and effective settings; per-image boxes are at folo://predictions/{batch_id}. Reports progress.";
+    "predict" [ro] terse_input::<PredictArgs> => terse_output::<PredictResponse> => "Runs a model on one image (path, base64, or dataset image). Boxes are pixel xyxy, highest score first. By the model's `task`, each box also has an entry in `masks` (segment), `keypoints` (pose) or `obb`; `classify` returns `probs`. Only detectors take a `preset`, SAHI `tile` or `tta`.";
+    "predict_batch" [ro] terse_input::<PredictBatchArgs> => terse_output::<PredictBatchResult> => "`predict` on up to 256 images (paths or a glob). Returns counts and effective settings; per-image results are at folo://predictions/{batch_id}. Reports progress.";
     "profile_model" [ro] terse_input::<ProfileModelArgs> => terse_output::<InferenceProfileReport> => "Profiles `fast`, `balanced`, and `accurate` inference presets on the active device and model with warmup and interleaved repeats, recommending the best feasible preset for an optional `budget_ms`.";
     "export" [rw] input::<ExportArgs> => api_output::<ExportResult> => "Exports a model (folo-f16 or onnx) to a new file under the data dir.";
     "compare_runs" [ro] input::<CompareArgs> => output::<CompareResult> => "Compares 2 to 8 runs: best metrics, final losses, epochs, duration, and the TrainConfig fields that differ.";
@@ -220,6 +220,8 @@ mod label_tests;
 mod omni_tests;
 #[cfg(test)]
 mod runs_tests;
+#[cfg(test)]
+mod task_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

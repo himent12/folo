@@ -22,7 +22,7 @@ boxes.rs, decode.rs, nms/{mod.rs, config.rs, kernel.rs, radix.rs, soft.rs, matri
 metrics/{mod.rs, matching.rs, accumulate.rs, tests.rs}, eval/, cocoeval.rs  Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
 plots/             results.png, PR and F1 curves, confusion matrices, labels.png and annotated batches of every task, drawn without a plotting library
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
-                   feed (GPU staging), device, teacher (single & multi-teacher ensemble distillation),
+                   feed (GPU staging), device, plots, teacher (single & multi-teacher ensemble distillation),
                    gauge (Floor Conv+BN Gauge Normalization), bn_recal (EMA BatchNorm recalibration),
                    swarm (synchronous local SGD), local_swarm (in-process multi-GPU LocalExchange & LocalSwarmTrainer), checkpoint, events, writer/
 val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`, `ValConfig::plots_dir`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
@@ -340,8 +340,23 @@ Validation writes the plots of its report when `ValConfig::plots_dir` names a fo
 first image, it creates the folder and tries to write to it, so a folder that cannot be used fails at once. A plot that
 cannot be written at the end, for example to a full disk, is an error too, and the result is lost. To keep it in any
 case, leave `plots_dir` unset and call `write_eval_plots` with the report. By default nothing is drawn, and the plots
-change neither the report nor `ValResult::seconds`. The trainer and the CLI do not set it yet, nor call the functions
-above.
+change neither the report nor `ValResult::seconds`. The CLI does not set it yet.
+
+Training draws the plots of its run with `--set plots=true` (`TrainConfig::plots`, off by default):
+
+| File in the run folder | When |
+|---|---|
+| `labels.png` | At the start, from the training labels that the run uses |
+| `train_batch0.jpg` | With the first batch: up to 16 of its images as the model gets them, augmented, with their boxes |
+| `results.png` | After every epoch |
+| `PR_curve.png`, `F1_curve.png`, `confusion_matrix.png`, `confusion_matrix_normalized.png` | After every epoch that is the best so far, so they belong to `weights/best.folo` |
+
+A thread draws the plots of an epoch while the next one trains. If it is still busy when an epoch ends, the next epoch
+or the end of the run catches up. A plot that cannot be written, for example because another program has the file open,
+is a warning in the log and is tried again after the next epoch. It never stops the run and does not cost the other
+plots. On Windows, each plot that is locked when a run ends can delay the end by about 20 seconds. A resumed run keeps
+the first two files and takes the earlier epochs of `results.png` from `metrics.jsonl`. In a swarm, only the first
+worker draws.
 
 ```rust
 let cfg = ValConfig::new(640, 16).with_plots_dir("runs/val".into());
@@ -528,6 +543,8 @@ Resuming requires the saved group size. Using the model as starting weights perm
 - **Events** (`status`, rate-limited `step`, `epoch`, `log`: the API.md payloads as `folo_api::RunEvent`) go to a
   callback and to the run's `metrics.jsonl`; the CLI's progress view, `--json` and the server consume them.
 - **Experiment trackers** (`train/trackers/`) read the same events; see [below](#experiment-trackers).
+- **Plots** (`train/plots.rs`, `plots`, off by default) of the labels, the first batch, the epochs and the best
+  validation go into the run folder; see [above](#diagnostic-plots-plots).
 - **Devices:** the device is a parameter. On a GPU (`place_model` moves the model; optimizer, EMA and gradient
   buffers follow) a feeder thread stages each `u8` batch, and the VFM feature targets its losses read, for upload
   while the previous step runs, accumulation and
@@ -1152,7 +1169,8 @@ do not cover all tasks yet:
 
 - **`folo` commands and Python** also train, validate and export detectors, instance segmentation and pose models. Python
   only runs the other four. C and the browser only run models, except that C also exports detectors.
-- **Server, Studio and Desktop** list the files of every task and run only detectors ([API.md](API.md)).
+- **Server, Studio and Desktop** list the files of every task. The server and [`folo mcp`](MCP.md) predict with all
+  but semantic segmentation and depth ([API.md](API.md#inference)). Studio and Desktop run only detectors.
 - **Contact sheets** are Rust functions that draw a batch with its labels or predictions. `draw_classify_grid` needs
   predictions and marks them right or wrong if it also gets the true classes ([Diagnostic plots](#diagnostic-plots-plots)).
   `depth::colorize` paints a depth map.

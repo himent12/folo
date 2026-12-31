@@ -23,6 +23,7 @@ mod swarm;
 #[doc(hidden)]
 pub use swarm::Worker as SwarmWorker;
 pub mod system;
+mod tasks;
 pub mod throughput;
 pub mod tls;
 mod uploads;
