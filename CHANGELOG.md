@@ -14,6 +14,8 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   GPUs that have them (such as RTX), with Vulkan driver 580 or newer. If such a run crashes or misbehaves,
   `FOLO_GPU_TENSOR_CORES=0` turns them off. Rust programs: `GpuOptions::tensor_cores` is now an `Option<bool>`, and
   `GpuContext::device()` returns `None` while they are on ([docs/GPU.md](docs/GPU.md)).
+- Semantic segmentation turns logits into class masks much faster, with the same class for every pixel. For 80 classes at
+  1280×720 it is about 20 to 100 times faster where regions are clear, and 2 to 6 times on pure noise.
 - Published `models-v2` COCO detector weights (`folo weights pull folo-n` → `1.80 MB`, `40.14 AP` / `40.36 AP` with `--refine-edges`; `folo weights pull folo-s` → `4.93 MB`, `45.58 AP` / `45.73 AP` with `--refine-edges`; see [docs/notes/coco-superkd-campaign.md](docs/notes/coco-superkd-campaign.md)). The previous `models` release remains online for older builds; use `folo weights pull <name> --force` to refresh an existing cache.
 - Published detectors now have two names, `folo-n` and `folo-s`. Each
   [download](docs/CLI.md#weights) works for both prediction and fine-tuning.
