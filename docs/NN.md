@@ -110,8 +110,9 @@ canonical order from one seed is reproducible everywhere. Head priors (MODEL.md 
   the current `lr` and `momentum` the schedule writes.
 - `StandardGroups::from_module(model)` splits MODEL.md §8.2's `decay` (weights), `bn` (normalisation γ for
   `BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`, 1-D no-decay scale/gate parameters `gamma_id` and
-  `alpha_raw` used by FOLO v2-Iso, `ManifoldHyperConnect` / `DynamicRouter` routing biases and gates, and
-  `DiffMultiHeadAttention` `lambda_*` vectors) and `bias` (every `*.bias`) groups;
+  `alpha_raw` used by FOLO v2-Iso, the LayerScale vectors `gamma` of ConvNeXt and Rich-STA blocks and `ls1` / `ls2` of
+  ViT blocks, `ManifoldHyperConnect` / `DynamicRouter` routing biases and gates, and `DiffMultiHeadAttention`
+  `lambda_*` vectors) and `bias` (every `*.bias`) groups;
   `into_groups(lr, momentum, wd)` gives decay to `decay` only.
 - `Sgd`: L2 (coupled) decay, `buf = μ·buf + g` (zero-initialised, so the first step is `buf = g`), Nesterov
   `p −= lr·(g + μ·buf)`. `AdamW`: decoupled decay `p *= 1 − lr·wd`, bias-corrected moments with per-parameter step
