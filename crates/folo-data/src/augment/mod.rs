@@ -15,6 +15,8 @@
 //!   ([`projective_sample`]).
 //! - `photometric.rs`: separable 3×3 [`box_blur_3x3`], luminance [`to_grayscale`], mild [`random_erasing`], and
 //!   [`swap_red_blue`].
+//! - `randaugment/`: [`randaugment`], random operations of one strength for classification and other tasks. It is not a
+//!   step of [`TrainTransform`].
 //! - `source.rs`: [`Fetched`], internal `FetchedSample`, viewport-cropped `LetterboxTile`, and `ProducedMeta`.
 //! - `pipeline.rs`: [`TrainTransform`], the training transform.
 //! - This file: [`AugmentConfig`], the parameters (`TrainConfig.augment` in docs/API.md).
@@ -27,6 +29,7 @@ mod mosaic;
 mod perspective;
 mod photometric;
 mod pipeline;
+pub mod randaugment;
 mod source;
 
 pub use copy_paste::{MAX_IOA, box_ioa, copy_paste, copy_paste_with_min_weight};
