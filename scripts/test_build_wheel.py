@@ -45,8 +45,16 @@ def elf(versions=("GLIBC_2.2.5", "GLIBC_2.17"), needed=("libc.so.6", "libgcc_s.s
     return header + strings + dynamic + verneed + body
 
 
-def pe(machine=0x8664):
-    return b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0" + struct.pack("<H", machine) + bytes(18)
+def pe(machine=0x8664, needed=("KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll")):
+    """A Windows binary with one section, loaded at 0x1000 and stored right after the headers, that has the imports."""
+    start, names = 20 * (len(needed) + 1), [lib.encode() + b"\0" for lib in needed]
+    table = b"".join(struct.pack("<5I", 0, 0, 0, 0x1000 + start + sum(map(len, names[:i])), 0)
+                     for i in range(len(names))) + bytes(20)
+    body, optional = table + b"".join(names), struct.pack("<H118xI116x", 0x20B, 0x1000)
+    raw = 0x40 + 24 + len(optional) + 40
+    return (b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0"
+            + struct.pack("<2H12x2H", machine, 1, len(optional), 0) + optional
+            + struct.pack("<8s4I16x", b".rdata", len(body), 0x1000, len(body), raw) + body)
 
 
 def macho(minimum=(11, 0), cpu=0x0100000C, legacy=False):
@@ -180,6 +188,7 @@ class PlatformTest(WheelTest):
         self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.35", "GLIBC_2.9")), r"needs glibc 2\.35, newer than the 2\.28")
         bw.check_binary("x", elf(("GLIBC_2.4", "GLIBC_2.35")), bw.parse_platform("manylinux_2_35_x86_64"))
         self.refused(LINUX, elf(needed=("libc.so.6", "libssl.so.3")), r"links libssl\.so\.3")
+        self.refused(WINDOWS, pe(needed=("KERNEL32.dll", "VCRUNTIME140.dll")), r"links VCRUNTIME140\.dll.*crt-static")
         self.refused(MACOS, macho((14, 2)), r"needs macOS 14\.2, newer than the 11\.0")
         self.refused(MACOS, macho((12, 0), legacy=True), r"needs macOS 12\.0")
         self.refused(LINUX, elf(machine=0xB7), "is a linux arm64 binary")
@@ -187,7 +196,7 @@ class PlatformTest(WheelTest):
         self.refused(WINDOWS, elf(), "is a linux x86_64 binary")
 
     def test_damaged_and_unknown_files_are_refused(self):
-        for data in (b"", b"#!/bin/sh\n", b"MZ", elf()[:70], macho()[:40]):
+        for data in (b"", b"#!/bin/sh\n", b"MZ", elf()[:70], macho()[:40], pe()[:-60]):
             self.refused(LINUX, data, "not an ELF|damaged")
         for tag in ("linux_x86_64", "win32", "any", "manylinux_2_28_riscv64"):
             self.assertRaises(bw.WheelError, bw.parse_platform, tag)

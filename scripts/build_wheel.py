@@ -46,6 +46,8 @@ LICENSES = {
 NATIVE_SUFFIXES = {".dll", ".so", ".dylib", ".pyd", ".exe", ".lib", ".pdb"}
 # What a manylinux wheel may expect from the system: glibc, its loader and libgcc.
 SYSTEM_LIBS = re.compile(r"(lib(c|m|dl|rt|pthread|util|resolv|gcc_s)|ld-linux-(x86-64|aarch64))\.so\.\d+")
+# What Windows does not have until something installs the Visual C++ runtime. (The Universal CRT is part of Windows.)
+VISUAL_CPP = re.compile(r"(vcruntime|msvcp|msvcr|concrt|vcomp)\d.*\.dll", re.IGNORECASE)
 
 # `folo` on PATH, unless python/pyproject.toml has its own [project.scripts] entry for it.
 LAUNCHER = '''"""Runs the `folo` program of this wheel (written by scripts/build_wheel.py)."""
@@ -113,7 +115,7 @@ class Binary(NamedTuple):
     system: str
     arch: str
     floor: Optional[Tuple[int, int]]  # the glibc or macOS the binary needs, None when it needs none in particular
-    needed: List[str]  # ELF: the shared libraries it links
+    needed: List[str]  # ELF and PE: the shared libraries it links
 
 
 def _cstr(data: bytes, at: int) -> str:
@@ -166,6 +168,31 @@ def _read_macho(data: bytes) -> Binary:
     return Binary("macos", arch, floor, [])
 
 
+def _read_pe(data: bytes) -> Binary:
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe:pe + 4] != b"PE\0\0":
+        raise WheelError("not a Windows program or library")
+    machine, sections = struct.unpack_from("<2H", data, pe + 4)
+    size = struct.unpack_from("<H", data, pe + 20)[0]
+    arch = {0x8664: "x86_64", 0xAA64: "arm64"}.get(machine, "unknown")
+    if struct.unpack_from("<H", data, pe + 24)[0] != 0x20B:
+        raise WheelError("not a 64-bit Windows binary")
+    # (size, address, size in the file, offset in the file) of every section, to find addresses in the file.
+    table = [struct.unpack_from("<4I", data, pe + 24 + size + 40 * i + 8) for i in range(sections)]
+
+    def offset(address: int) -> int:
+        return next(raw + address - start for length, start, stored, raw in table
+                    if start <= address < start + max(length, stored))
+
+    needed: List[str] = []
+    if imports := struct.unpack_from("<I", data, pe + 24 + 120)[0]:
+        at = offset(imports)
+        while name := struct.unpack_from("<I", data, at + 12)[0]:
+            needed.append(_cstr(data, offset(name)))
+            at += 20
+    return Binary("windows", arch, None, needed)
+
+
 def read_binary(data: bytes) -> Binary:
     """The platform of an ELF, PE or Mach-O file, read from its headers."""
     try:
@@ -174,11 +201,8 @@ def read_binary(data: bytes) -> Binary:
         if data[:4] == b"\xcf\xfa\xed\xfe":
             return _read_macho(data)
         if data[:2] == b"MZ":
-            pe = struct.unpack_from("<I", data, 0x3C)[0]
-            if data[pe:pe + 4] == b"PE\0\0":
-                machine = struct.unpack_from("<H", data, pe + 4)[0]
-                return Binary("windows", {0x8664: "x86_64", 0xAA64: "arm64"}.get(machine, "unknown"), None, [])
-    except (struct.error, ValueError, IndexError) as exc:
+            return _read_pe(data)
+    except (struct.error, ValueError, IndexError, StopIteration) as exc:
         raise WheelError(f"a damaged binary ({exc})") from exc
     raise WheelError("not an ELF, PE or 64-bit Mach-O file")
 
@@ -196,8 +220,12 @@ def check_binary(name: str, data: bytes, platform: Platform) -> None:
         what = "glibc" if platform.system == "linux" else "macOS"
         raise WheelError(f"{name} needs {what} {'.'.join(map(str, binary.floor))}, newer than the "
                          f"{'.'.join(map(str, platform.floor))} that {platform.tag} promises")
-    if extra := [lib for lib in binary.needed if not SYSTEM_LIBS.fullmatch(lib)]:
-        raise WheelError(f"{name} links {', '.join(extra)}, which a clean machine may not have")
+    if platform.system == "windows":
+        extra, hint = list(filter(VISUAL_CPP.fullmatch, binary.needed)), "; build with RUSTFLAGS=-Ctarget-feature=+crt-static"
+    else:
+        extra, hint = [lib for lib in binary.needed if not SYSTEM_LIBS.fullmatch(lib)], ""
+    if extra:
+        raise WheelError(f"{name} links {', '.join(extra)}, which a clean machine may not have{hint}")
 
 
 # The metadata ------------------------------------------------------------------------------------------------------

@@ -48,6 +48,7 @@ Makes the self-contained wheel of the [Python SDK](../docs/PYTHON.md#install-a-r
 standard library (Python 3.11 or newer). For your own machine:
 
 ```sh
+export RUSTFLAGS="-C target-feature=+crt-static"       # on Windows only (PowerShell: $env:RUSTFLAGS="...")
 cargo build --release -p folo-ffi -p folo-cli
 python scripts/build_wheel.py --platform win_amd64 --bin-dir target/release --verify       # dist/folo-<version>-py3-none-win_amd64.whl
 python scripts/build_wheel.py --verify dist/folo-0.1.0-py3-none-win_amd64.whl              # check a wheel you have
@@ -67,7 +68,8 @@ It prints one JSON line about the wheel, and exits with 1 when something is wron
 small launcher that pip installs as `folo`.
 
 **The tag is checked, not trusted.** A binary that needs a newer glibc or macOS than the tag says, another
-architecture, or a shared library that a clean Linux may lack is refused. A build on a current Linux needs that
+architecture, or a shared library that a clean system may lack is refused. On Windows that is the Visual C++ runtime
+(`VCRUNTIME140.dll`), which `+crt-static` links into the binaries. A build on a current Linux needs that
 system's glibc, so there use the tag of the message (e.g. `manylinux_2_39_x86_64`) or build in a manylinux container
 as [`release.yml`](../.github/workflows/release.yml) does. Add `CARGO_PROFILE_RELEASE_STRIP=debuginfo` on Linux, or
 debug info makes up most of the wheel.

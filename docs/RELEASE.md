@@ -120,7 +120,8 @@ library and the `folo` program (with Studio) into one wheel per platform:
 
 "Installed and run" is `--verify`: pip installs the wheel offline into a fresh venv, `import folo` has to load the
 wheel's own library, `folo.devices()` has to list the CPU, and `folo --version` has to print the release's version.
-The packager also reads the binaries and refuses a wheel whose tag promises an older glibc or macOS than they need.
+The packager also reads the binaries and refuses a wheel whose tag promises an older glibc or macOS than they need, or
+that needs the Visual C++ runtime, which Windows does not come with (the job links it in, `+crt-static`).
 glibc 2.28 (RHEL 8, Debian 10, Ubuntu 20.04) is as old as it gets: the `folo` program calls `renameat2`, which is not in
 2.17, the next older manylinux version. The Linux archive is a separate build and needs glibc 2.35 (see below).
 
