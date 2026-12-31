@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import ctypes, gc, io, math, os, sys, types, unittest
+import ctypes, gc, io, math, os, re, sys, types, unittest
 from unittest import mock
 
 import _helpers  # noqa: F401 - ensures python/ is on sys.path
 import folo
 from folo._ffi import (
-    CFoloBatchPrediction, CFoloDetection, CFoloImageView, CFoloPrediction,
-    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, _NativeHandle, _candidate_paths, encode_cstr,
+    CFoloBatchPrediction, CFoloDetection, CFoloImageView, CFoloMask, CFoloPoseResult, CFoloPrediction, CFoloSegmentResult,
+    CFoloTiming, CFoloTrackedDetection, CFoloTrackList, FoloLib, _NativeHandle, _candidate_paths, encode_cstr,
 )
 from folo._images import FileImageSource, MemoryImageSource, normalize_source, runs_no_user_code
 from folo._pillow import _ArrowArray, _ArrowSchema, borrow_pixels
@@ -75,6 +75,16 @@ def _memory(source: object, *, bgr: bool = False) -> MemoryImageSource:
 def _pixels(norm: MemoryImageSource) -> bytes: return ctypes.string_at(norm.ptr, norm.data_len)
 
 
+def _in_rgb(norm: MemoryImageSource) -> bytes:
+    """The pixels that the native library reads through the view: red first, alpha kept, no padding."""
+    view = norm.to_c_view()
+    count, blue_first = view.channels & 0xFF, view.channels > 0xFF
+    raw, stride = ctypes.string_at(view.data, view.data_len), view.stride_bytes or view.width * count
+    rows = b"".join(raw[y * stride : y * stride + view.width * count] for y in range(view.height))
+    order = (2, 1, 0, 3)[:count] if blue_first else range(count)
+    return bytes(rows[i + c] for i in range(0, len(rows), count) for c in order)
+
+
 class TestAbiAndDevices(unittest.TestCase):
     @_helpers.needs_library
     def test_abi_and_library_version(self) -> None:
@@ -93,6 +103,25 @@ class TestAbiAndDevices(unittest.TestCase):
             self.assertEqual(ctypes.sizeof(st), size)
         for st, min_size in ((CFoloPrediction, 48), (CFoloBatchPrediction, 24), (CFoloImageView, 32), (CFoloTrackList, 24)):
             self.assertGreaterEqual(ctypes.sizeof(st), min_size)
+
+    def test_the_header_and_the_bindings_declare_the_same(self) -> None:
+        if not (header := _helpers.REPO_ROOT / "crates/folo-ffi/include/folo.h").is_file(): self.skipTest("no checkout")
+        text = re.sub(r"/\*.*?\*/", "", header.read_text("utf-8"), flags=re.S)
+        for struct in (CFoloDetection, CFoloTiming, CFoloPrediction, CFoloBatchPrediction, CFoloImageView, CFoloMask, CFoloSegmentResult,
+                       CFoloPoseResult, CFoloTrackedDetection, CFoloTrackList):
+            name = struct.__name__[1:]
+            body = re.search(r"typedef struct %s \{(.*?)\} %s;" % (name, name), text, re.S)
+            assert body is not None, name
+            self.assertEqual(re.findall(r"(\w+);", body.group(1)), [field[0] for field in struct._fields_], name)
+
+        class Library:  # Answers every name, and remembers it.
+            def __init__(self) -> None: self.names: list[str] = []
+            def __getattr__(self, name: str) -> object:
+                self.names.append(name)
+                return types.SimpleNamespace()
+        bound = object.__new__(FoloLib); bound._cdll = Library()  # type: ignore[assignment]
+        bound._bind_symbols()
+        self.assertEqual(sorted(bound._cdll.names), sorted(set(re.findall(r"\b(folo_\w+)\(", text))))
 
     def test_missing_library_and_nul_strings(self) -> None:
         with self.assertRaises(FoloLibraryNotFoundError): folo.devices(lib="/nonexistent/path/to/libfolo_ffi.missing")
@@ -117,71 +146,44 @@ class TestAbiAndDevices(unittest.TestCase):
 
 
 class TestImageNormalization(unittest.TestCase):
-    def test_numpy_bgr_layouts_and_frame_reuse(self) -> None:
+    def test_bgr_arrays_are_borrowed_where_rgb_ones_are(self) -> None:
         if (np := _helpers.optional_import("numpy")) is None:
             self.skipTest("NumPy not installed")
         for channels in (3, 4):
             frame = np.arange(3 * 7 * channels, dtype=np.uint8).reshape(3, 7, channels)
             readonly = np.frombuffer(b"!" + frame.tobytes(), dtype=np.uint8, offset=1).reshape(frame.shape)
-            padded_pixels = np.pad(frame, ((0, 0), (0, 0), (0, 1)))[..., :channels]
-            batch = []
-            for source in (frame, readonly, padded_pixels, np.asfortranarray(frame),
-                           frame[:, 1:6], readonly[:, ::2], frame[::-1, ::-1],
-                           frame[..., ::-1], frame.transpose(1, 0, 2), np.broadcast_to(frame[:1], frame.shape)):
+            in_place = [frame, readonly, frame[:, 1:6], readonly[1:], np.pad(frame, ((0, 0), (0, 2), (0, 0)))[:, :7]]
+            # A step inside a row, a flip, another order of the axes: nothing that a pointer and a row stride can describe.
+            copied = [np.pad(frame, ((0, 0), (0, 0), (0, 1)))[..., :channels], np.asfortranarray(frame), readonly[:, ::2],
+                      frame[::-1, ::-1], frame[..., ::-1], frame.transpose(1, 0, 2), np.broadcast_to(frame[:1], frame.shape)]
+            kept = []
+            for source, borrowed in [*((s, True) for s in in_place), *((s, False) for s in copied)]:
                 with self.subTest(channels=channels, strides=source.strides, writable=source.flags.writeable):
                     height, width, _ = source.shape
-                    before = source.tobytes()
-                    expected = source[..., ::-1].tobytes() if channels == 3 else _helpers.bgra_to_rgba(before)
+                    want = source[..., [2, 1, 0, 3][:channels]].tobytes()
                     norm = _memory(source, bgr=True)
-                    self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes), (width, height, channels, 0))
-                    # The serialization fallback produces identical pixels but loses the fast path.
-                    self.assertIs(type(norm.keepalive), np.ndarray)
-                    self.assertIsNot(norm.keepalive, source)
-                    self.assertTrue(norm.keepalive.flags.owndata)
-                    self.assertEqual(norm.ptr, norm.keepalive.ctypes.data)
-                    self.assertEqual(_pixels(norm), expected)
-                    self.assertEqual(source.tobytes(), before)
-                    batch.append((norm, expected))
+                    self.assertEqual((norm.width, norm.height, norm.channels, norm.to_c_view().channels), (width, height, channels, 0x100 | channels))
+                    self.assertEqual(norm.ptr == source.ctypes.data, borrowed)
+                    self.assertEqual(_in_rgb(norm), want)
+                    self.assertEqual(norm.to_tight_rgb_bytes(), (source[..., 2::-1].tobytes(), width, height))
+                    rgb = _memory(source)
+                    self.assertEqual((rgb.ptr == norm.ptr, rgb.to_c_view().channels, _in_rgb(rgb)), (borrowed, channels, source.tobytes()))
+                    for bgr in (False, True):
+                        own = normalize_source(source, bgr=bgr, borrow=False)
+                        kept.append((own, want if bgr else source.tobytes()))
 
-            # A capture loop can overwrite the input while the converted images are still in a batch.
+            # A capture loop reads the next frame into the same array while its earlier frames wait in a batch.
             frame.fill(0)
-            for norm, expected in batch:
-                self.assertEqual(_pixels(norm), expected)
-
-    def test_bgr_swap_backends_agree(self) -> None:
-        """OpenCV, NumPy and the standard library swap the same bytes; a refusing or odd OpenCV is never trusted."""
-        if (np := _helpers.optional_import("numpy")) is None:
-            self.skipTest("NumPy not installed")
-        def refuse(source: object, code: int) -> object: raise RuntimeError("unsupported layout")
-        def wrong_shape(source: object, code: int) -> object: return np.zeros((1, 1, 3), np.uint8)
-        def swap(source: object, code: int) -> object:
-            used.append(code)
-            return np.ascontiguousarray(source[..., [2, 1, 0, 3][: source.shape[2]]])  # type: ignore[index]
-        full = lambda backend: types.SimpleNamespace(cvtColor=backend, COLOR_BGR2RGB=4, COLOR_BGRA2RGBA=5)
-        # The input itself, a view of it, no colour codes, nothing at all, and a mock that answers everything.
-        odd = [full(lambda source, code: source), full(lambda source, code: source[:]), types.SimpleNamespace(cvtColor=swap),
-               types.SimpleNamespace(), mock.MagicMock()]
-        used: list[int] = []
-        for channels, height in ((3, 5), (4, 5), (3, 900), (4, 700)):  # The tall frames need several copy blocks.
-            width = 131
-            frame = np.random.default_rng(channels).integers(0, 256, (height, width + 2, channels), np.uint8)
-            padded = frame.tobytes()
-            for source in (frame, frame[:, 1:-1], frame[::-1], (padded, width + 2, height, channels),
-                           (padded, width, height, channels, (width + 2) * channels)):
-                results = []
-                for cv2 in (None, full(refuse), full(wrong_shape), full(swap), *odd):
-                    with mock.patch.dict(sys.modules, {"cv2": cv2}): results.append(_pixels(_memory(source, bgr=True)))
-                with mock.patch.dict(sys.modules, {"numpy": None, "cv2": None}):
-                    if isinstance(source, tuple): results.append(_pixels(_memory(source, bgr=True)))
-                self.assertEqual(len(set(results)), 1, (channels, height))
-        self.assertEqual(set(used), {4, 5})
+            for norm, want in kept:
+                self.assertEqual(_in_rgb(norm), want)
 
     def test_one_bgr_row_may_declare_any_stride(self) -> None:
         _helpers.optional_import("numpy")
         for hidden in ({}, {"numpy": None}):
             with mock.patch.dict(sys.modules, hidden):
                 for stride in (6, 7, 1 << 40, 1 << 70):
-                    self.assertEqual(_pixels(_memory((b"\1\2\3\4\5\6", 2, 1, 3, stride), bgr=True)), b"\3\2\1\6\5\4")
+                    norm = _memory((b"\1\2\3\4\5\6", 2, 1, 3, stride), bgr=True)
+                    self.assertEqual((_in_rgb(norm), norm.to_c_view().stride_bytes), (b"\3\2\1\6\5\4", 0))
 
     def test_readonly_memoryview_is_borrowed_with_numpy(self) -> None:
         pixels = bytes(range(24))
@@ -351,7 +353,7 @@ class TestImageNormalization(unittest.TestCase):
         frame = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
         masked = np.ma.masked_array(frame, mask=frame % 4 == 0, fill_value=231)
         for source in (masked, masked[:, 1:]):
-            self.assertEqual(_pixels(_memory(source, bgr=True)), source.filled()[..., ::-1].tobytes())
+            self.assertEqual(_in_rgb(_memory(source, bgr=True)), source.filled()[..., ::-1].tobytes())
 
         class CustomArray(np.ndarray):
             def tobytes(self) -> bytes:
@@ -359,13 +361,13 @@ class TestImageNormalization(unittest.TestCase):
 
         for source in (frame, np.zeros((2, 4, 4), dtype=np.uint8)[:, ::2]):
             custom = source.view(CustomArray)
-            self.assertEqual(_pixels(_memory(custom, bgr=True)), custom.tobytes())
+            self.assertEqual(_in_rgb(_memory(custom, bgr=True)), custom.tobytes())
 
         for invalid in (frame.astype(np.int8), frame[:0], frame[..., :2]):
             with self.assertRaises(FoloInvalidImageError):
                 normalize_source(invalid, bgr=True)
 
-    def test_bgra_swaps_only_red_and_blue_and_skips_padding(self) -> None:
+    def test_bgra_buffers_with_and_without_padding(self) -> None:
         width, height, row = 17, 3, 68
         pixels = bytes((i * 73 + 19) % 256 for i in range(row * height))
         raw = _helpers.bgra_to_rgba(pixels)
@@ -373,8 +375,8 @@ class TestImageNormalization(unittest.TestCase):
             packed = bytes(max(0, stride - row)).join(pixels[i : i + row] for i in range(0, len(pixels), row))
             buf = memoryview(bytearray(b"!" + packed + bytes(extra)))[1:]
             norm = _memory((buf, width, height, 4, stride), bgr=True)
-            self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes, _pixels(norm), bytes(buf)),
-                             (width, height, 4, 0, raw, packed + bytes(extra)))
+            self.assertEqual((norm.width, norm.height, norm.channels, norm.stride_bytes, _in_rgb(norm)), (width, height, 4, stride, raw))
+            self.assertEqual(norm.to_tight_rgb_bytes()[0], bytes(value for i, value in enumerate(raw) if i % 4 != 3))
             with self.assertRaises(FoloInvalidImageError): normalize_source((packed[:-1], width, height, 4, stride), bgr=True)
         with self.assertRaises(FoloInvalidImageError): normalize_source((pixels + b"!", width, height, 4), bgr=True)
         # Temporary memoryviews must be released even when a bytearray fails validation.
@@ -398,10 +400,10 @@ class TestImageNormalization(unittest.TestCase):
             mask = np.zeros(shape, dtype=bool); mask[0, 0, 0] = True
             packed_ma = np.ma.masked_array(packed.copy(), mask=mask, fill_value=99)
             strided_ma = np.ma.masked_array(np.pad(packed, ((0, 0), (0, 1), (0, 0))), mask=np.pad(mask, ((0, 0), (0, 1), (0, 0))), fill_value=99)[:, :3, :]
-            packed_bytes, strided_bytes = _pixels(_memory(packed_ma, bgr=True)), _pixels(_memory(strided_ma, bgr=True))
+            packed_bytes, strided_bytes = _in_rgb(_memory(packed_ma, bgr=True)), _in_rgb(_memory(strided_ma, bgr=True))
             self.assertEqual((packed_bytes, list(packed_bytes[:4])), (strided_bytes, [2, 1, 99, 3]))
         expected = _helpers.bgra_to_rgba(raw)
-        for source in sources: self.assertEqual(_pixels(_memory(source, bgr=True)), expected)
+        for source in sources: self.assertEqual(_in_rgb(_memory(source, bgr=True)), expected)
         flat.append(0)
 
     def test_file_raw_tuple_duck_array_and_duck_pil(self) -> None:
@@ -421,19 +423,19 @@ class TestImageNormalization(unittest.TestCase):
 
         bgr3, bgr4 = bytes([10, 20, 30, 40, 50, 60]), bytes([1, 2, 3, 255, 4, 5, 6, 128])
         rgb3, rgba4 = bytes([30, 20, 10, 60, 50, 40]), bytes([3, 2, 1, 255, 6, 5, 4, 128])
-        self.assertEqual(_pixels(_memory(folo.ImageInput(bgr3, 2, 1, 3, bgr=True))), rgb3)
-        self.assertEqual(_pixels(_memory((bgr4, 2, 1, 4), bgr=True)), rgba4)
+        self.assertEqual(_in_rgb(_memory(folo.ImageInput(bgr3, 2, 1, 3, bgr=True))), rgb3)
+        self.assertEqual(_in_rgb(_memory((bgr4, 2, 1, 4), bgr=True)), rgba4)
         padded_bgra = bytearray(bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
-        self.assertEqual(_pixels(_memory(folo.ImageInput(padded_bgra, 1, 2, 4, stride_bytes=6, bgr=True))), rgba4)
+        self.assertEqual(_in_rgb(_memory(folo.ImageInput(padded_bgra, 1, 2, 4, stride_bytes=6, bgr=True))), rgba4)
         self.assertEqual(padded_bgra, bgr4[:4] + b"\xaa\xbb" + bgr4[4:])
 
         fake_arr = _FakeArray(bytearray(rgb), (2, 2, 3), "|u1")
         self.assertEqual(_memory(fake_arr).ptr, fake_arr.__array_interface__["data"][0])
         self.assertEqual(_pixels(_memory(_FakeArray(bytearray(b"\xAA\xBB\xCC" + rgb), (2, 2, 3), offset=3))), rgb)
-        self.assertEqual(_pixels(_memory(_FakeArray(bytearray(bgr3), (1, 2, 3)), bgr=True)), rgb3)
+        self.assertEqual(_in_rgb(_memory(_FakeArray(bytearray(bgr3), (1, 2, 3)), bgr=True)), rgb3)
 
         stepped_mv = memoryview(bytearray([10, 0, 20, 0, 30, 0]))[::2]
-        self.assertEqual(_pixels(_memory(folo.ImageInput(stepped_mv, 1, 1, 3, bgr=True))), bytes([30, 20, 10]))
+        self.assertEqual(_in_rgb(_memory(folo.ImageInput(stepped_mv, 1, 1, 3, bgr=True))), bytes([30, 20, 10]))
 
         # Non-contiguous 3-D and 2-D padded strided memoryviews
         rows4 = bytearray(b for r in range(4) for c in range(2) for b in (r * 10 + c, r * 10 + c + 1, r * 10 + c + 2))
@@ -444,7 +446,7 @@ class TestImageNormalization(unittest.TestCase):
         expected_bgr[0::3], expected_bgr[2::3] = expected_rgb[2::3], expected_rgb[0::3]
         for bgr_flag, want in ((False, expected_rgb), (True, bytes(expected_bgr))):
             norm = _memory(folo.ImageInput(mv_3d, 2, 2, 3, stride_bytes=12, bgr=bgr_flag))
-            self.assertEqual((norm.stride_bytes, _pixels(norm)), (0, want))
+            self.assertEqual((norm.stride_bytes, _in_rgb(norm)), (0, want))
 
         mv_2d_pad = memoryview(_helpers.pad_rows(bytes(rows4), 6, 4, 8, fill=bytes([0xAA, 0xBB]))).cast("B", shape=(4, 8))[::2]
         self.assertFalse(mv_2d_pad.c_contiguous)
@@ -452,7 +454,7 @@ class TestImageNormalization(unittest.TestCase):
             n_rgb = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride))
             self.assertEqual((n_rgb.stride_bytes, n_rgb.to_tight_rgb_bytes()), (8, (expected_rgb, 2, 2)))
             n_bgr = _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=declared_stride, bgr=True))
-            self.assertEqual((n_bgr.stride_bytes, _pixels(n_bgr)), (0, bytes(expected_bgr)))
+            self.assertEqual((n_bgr.stride_bytes, _in_rgb(n_bgr), n_bgr.to_tight_rgb_bytes()[0]), (8, bytes(expected_bgr), bytes(expected_bgr)))
         with self.assertRaises(FoloInvalidImageError):
             _memory(folo.ImageInput(mv_2d_pad, 2, 2, 3, stride_bytes=0))
 
@@ -461,8 +463,9 @@ class TestImageNormalization(unittest.TestCase):
         norm_strided = _memory(strided_arr)
         self.assertEqual((norm_strided.ptr, norm_strided.stride_bytes, norm_strided.to_tight_rgb_bytes()),
                          (strided_arr.__array_interface__["data"][0], 10, (rgb, 2, 2)))
-        swapped = _memory(strided_arr, bgr=True)
-        self.assertEqual((swapped.stride_bytes, _pixels(swapped)), (0, bytes([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9])))
+        strided_bgr = _memory(strided_arr, bgr=True)
+        self.assertEqual((strided_bgr.ptr, strided_bgr.stride_bytes, _in_rgb(strided_bgr)),
+                         (norm_strided.ptr, 10, bytes([2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9])))
         self.assertEqual(_memory(folo.ImageInput(rgb + b"\x99\x88\x77\x66", 2, 2, 3, stride_bytes=6)).to_tight_rgb_bytes(), (rgb, 2, 2))
         self.assertEqual(_pixels(_memory(_FakePilImage(2, 1, "L", bytes([10, 200])))), bytes([10, 10, 10, 200, 200, 200]))
         norm_cmyk = _memory(_FakePilImage(1, 1, "CMYK", bytes([0, 255, 255, 0])))

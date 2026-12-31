@@ -1,8 +1,8 @@
 # Python SDK (`folo`)
 
 The native FOLO Python SDK (`python/folo/`) gives Python 3.9–3.13 applications direct, typed access to FOLO's Rust
-object detection, hardware preset profiling, ByteTrack multi-object tracking, and `.folo`/ONNX export engine over
-[`folo-ffi`](FFI.md) (`ctypes`).
+object detection, instance segmentation, pose estimation, hardware preset profiling, multi-object tracking (ByteTrack,
+BoT-SORT, OC-SORT), and `.folo`/ONNX export engine over [`folo-ffi`](FFI.md) (`ctypes`).
 
 There are three ways to use it:
 
@@ -10,14 +10,14 @@ There are three ways to use it:
   trains, profiles and exports. It also [runs exported models](#exported-models-onnx-openvino-tensorrt). Start here.
 - [`folo.solutions`](#video-analytics-folosolutions): counting, zones, speed, heat maps and anonymization on top of its
   results.
-- [`folo.Detector`](#the-detector-directly) and [`folo.Tracker`](#bytetrack-multi-object-tracking): the native handles
-  that `Folo` is built on, with nothing in between.
+- [`folo.Detector`](#the-detector-directly), [`folo.Segmenter`, `folo.PoseEstimator`](#segmentation-and-pose-directly) and
+  [`folo.Tracker`](#multi-object-tracking): the native handles that `Folo` is built on, with nothing in between.
 
 - **Zero required dependencies**: installs and runs on Python 3.9–3.13 stdlib alone — no PyTorch, ONNX Runtime,
   CUDA, or CPython C-extension build toolchain (`python3-dev` / `maturin`).
-- **Optional NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` RGB or RGBA `numpy.ndarray`
-  buffers and, with Pillow 13 or newer, most `PIL.Image.Image` objects directly to Rust with zero extra buffer copy, or
-  pass file paths or raw byte buffers.
+- **Optional NumPy & Pillow interop**: pass C-contiguous or row-strided HWC `uint8` RGB, RGBA, BGR or BGRA
+  `numpy.ndarray` buffers and, with Pillow 13 or newer, most `PIL.Image.Image` objects directly to Rust with zero extra
+  buffer copy, or pass file paths or raw byte buffers.
 - **Exact parity with `folo predict`**: shares the same `folo-vision` engine, `fast` / `balanced` / `accurate`
   presets, `folo.coco_fit` metadata rules, and `folo profile` hardware benchmarking.
 
@@ -116,6 +116,9 @@ downloaded with `auto_download=True`, which runs `folo weights pull`. `pretraine
 `folo2-n` instead and trains it from scratch. The network is loaded the first time this process needs it, so an object
 that only trains, validates or exports takes no memory for it.
 
+The file decides what the model does: detection, [instance segmentation or pose](#segmentation-and-pose). `model.task`
+tells which.
+
 ### Predict
 
 `model.predict(source, conf=, iou=, preset=, batch=1, stream=False, save=False, save_dir=)` takes every
@@ -158,16 +161,57 @@ has to keep them. With `stream=True` and `batch=1` each result holds the iterato
 | | |
 |---|---|
 | `result.boxes` | A sequence of `DetectionBox` with one list per column: `.xyxy`, `.xywh` (centre and size), `.xyxyn`, `.xywhn` (fractions of the image), `.conf`, `.cls`, `.id` (`None` unless tracked), `.data`, and `.numpy()`. |
+| `result.masks`, `.keypoints` | What [segmentation and pose models](#segmentation-and-pose) add to each box, else `None`. |
 | `result.names`, `.orig_shape`, `.speed`, `.path` | Class names by id, `(height, width)`, milliseconds per stage, and the source file. |
-| `result.summary()`, `.to_json()`, `.to_df()` | One entry per box. `normalize=True` gives fractions. `to_df()` needs pandas. |
-| `result.plot()`, `.save(path)` | The image with its boxes, as a `PIL.Image` or a file. Needs Pillow. |
-| `result.save_txt(path, save_conf=False)` | YOLO labels: `class cx cy w h [conf] [track id]`. Replaces an existing file. |
+| `result.summary()`, `.to_json()`, `.to_df()` | One entry per box, with its `polygons` or `keypoints`. `normalize=True` gives fractions. `to_df()` needs pandas. |
+| `result.plot()`, `.save(path)` | The image with its boxes, masks and skeletons, as a `PIL.Image` or a file. `boxes=False`, `masks=False` and `keypoints=False` leave them out. Needs Pillow. |
+| `result.save_txt(path, save_conf=False)` | YOLO labels of the task: `class cx cy w h [keypoints] [conf] [track id]`, or `class` and an outline for masks. Replaces an existing file. |
 | `result.save_crop(folder)` | Each box as an image, in one folder per class. Needs Pillow. |
 | `result.prediction`, `.tracks` | The native `PredictionResult` and, when tracked, `TrackResult`. |
-| `result.probs`, `.obb`, `.masks`, `.keypoints` | Typed containers for other tasks. `None` for a detection model. |
+| `result.probs`, `.obb` | Typed containers for tasks that the SDK does not run yet. Always `None`. |
 
 The columns are plain Python lists. One image gives one `Results`, not a list, and it is true even when nothing was
 found. It keeps the image you passed, not a copy, so draw before you change it.
+
+### Segmentation and pose
+
+```python
+model = folo.Folo("shapes-seg.folo")
+result = model("photo.jpg", conf=0.3)
+for box, outline, mask in zip(result.boxes, result.masks.xy, result.masks.data):
+    print(box.class_name, mask.area, len(outline))
+result.masks.numpy()                             # (N, height, width) bool
+result.plot().save("photo-masks.jpg")
+
+pose = folo.Folo("people-pose.folo")("photo.jpg")
+print(pose.keypoints.xy[0], pose.keypoints.conf[0])
+```
+
+| | |
+|---|---|
+| `masks.data` | The pixels of each object as an `InstanceMask`: a window of the image (`x`, `y`, `width`, `height`), its `area` in pixels, and `numpy()`. It holds one bit per pixel. |
+| `masks.xy`, `.xyn` | One outline per object, around its largest part, in pixels or as fractions of the image. |
+| `masks.polygons` | All outlines of each object, the largest first. Holes and separate parts have their own. Filling all of them with the even-odd rule gives the mask. |
+| `keypoints.xy`, `.xyn`, `.conf` | The points of each object, in the order of the training data. `conf` is the probability that a point is there, or `None` for a model that does not predict it. |
+| `keypoints.data`, `.numpy()` | Both together, as rows `(x, y, conf)`. |
+
+`mask_threshold=` (0.5) decides how sure a pixel has to be. `polygons=False` does not trace the outlines, for when you only
+need the pixels. `plot()` leaves out points under 0.5, and draws limbs for people with 17 points in the order of COCO, or
+with 13 (the same without eyes and ears). `save_txt` writes such points as `0 0 0`, and one row per object with its
+largest outline.
+
+These models take one image at a time and always in a square of `imgsz` pixels. They have no presets, so `preset=`,
+`fusion=`, `rect=` and the other options for detectors are errors. They do not read video files or streams: decode the
+frames and pass an iterator. `export`, `profile` and `benchmark` are for detection models.
+
+`task=` trains such a model from the weights of a detector ([CLI.md](CLI.md#segmentation-and-pose)):
+
+```python
+model = folo.Folo("folo-n", auto_download=True)
+model.train("my-shapes/data.yaml", task="segment", epochs=100)    # and `model` now finds masks
+metrics = model.val("my-shapes/data.yaml")
+print(metrics.map50_95, metrics.raw["masks"]["map50_95"])         # boxes, masks. For pose: raw["keypoints"]
+```
 
 ### Track
 
@@ -179,10 +223,21 @@ while (frame := camera.read()) is not None:      # your own loop: one frame per 
     result = model.track(frame, persist=True, bgr=True)
 ```
 
-`track` takes what `predict` takes and gives every box an `id` (ByteTrack). `persist=True` continues the tracks of the
-previous call, and `reset_tracker()` ends them. `tracker={"track_buffer": 60}` passes options of `folo.Tracker`. Leave
-`conf` out unless you want weak boxes gone: ByteTrack uses them to keep a track through an occlusion. With `conf`, only
-boxes that score over it are tracked. A tracked frame without boxes has an empty `id` list, not `None`.
+`track` takes what `predict` takes and gives every box an `id`. `persist=True` continues the tracks of the previous call,
+and `reset_tracker()` ends them. Leave `conf` out unless you want weak boxes gone: a tracker uses them to keep a track
+through an occlusion. With `conf`, only boxes that score over it are tracked. A tracked frame without boxes has an empty
+`id` list, not `None`. Masks and keypoints belong to the tracked boxes, one for each.
+
+`tracker=` is the name of a [tracker](#multi-object-tracking), or a dict with its options and, unless it is ByteTrack, its
+`kind`:
+
+```python
+model.track(frames, tracker="botsort", stream=True)                                 # a camera that moves
+model.track(frames, tracker={"kind": "botsort", "with_reid": True}, stream=True)     # and compare colors
+model.track(frames, tracker={"track_buffer": 60}, stream=True)                       # ByteTrack with a longer memory
+```
+
+Video files and streams are tracked with ByteTrack. For the others, decode the frames and pass them.
 
 ### Validate and train
 
@@ -501,26 +556,23 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 | Source type | Notes |
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
-| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided RGB/RGBA slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames. |
+| `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`), or with `bgr=True` BGR or BGRA, as OpenCV has them. C-contiguous and row-strided slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. |
 | `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically, and 16-bit gray is scaled to 8 bits, as in a file. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 
-For OpenCV, pass the frame directly to `det.predict(frame, bgr=True)`. The SDK swaps red and blue in a
-separate packed RGB or RGBA buffer, preserving alpha, and leaves the frame unchanged. It uses OpenCV for the swap when
-your program has imported `cv2`, then NumPy, then the standard library; the pixels are the same. You can pass cropped
-or stepped views without making a contiguous copy first.
+For OpenCV, pass the frame as it is: `det.predict(frame, bgr=True)`. The library reads blue and red in that order, so
+nothing is swapped or copied, for whole frames and for crops.
 
-**Do not change a borrowed image until the call returns**, also not from another thread. With `bgr=True`, and for arrays
-and views whose rows are not contiguous, the SDK reads a copy instead. Otherwise it borrows:
+**Do not change a borrowed image until the call returns**, also not from another thread. The SDK reads a copy of arrays
+and views whose pixels are not next to each other in a row, such as `img[:, ::-1]`, of read-only `memoryview`s unless NumPy
+is imported, and of Pillow images as the table says. Everything else is borrowed:
 
-- NumPy arrays, `bytearray`s and writable `memoryview`s, always. Copy them yourself if your iterator reuses one buffer
-  for every frame.
-- Pillow images (13.0 and newer) and, with NumPy imported, read-only `memoryview`s: in `predict` and `profile`, and in
-  `predict_batch` when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s and
-  buffer tuples. From any other iterable, or next to an object of another type, it copies these two as it reads them:
-  iterators such as `PIL.ImageSequence` decode every frame into the same image, and a custom object's `tobytes()` may
-  change an image before it in the list.
+- in `predict` and `profile`, always.
+- in `predict_batch`, when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s
+  and buffer tuples. From any other iterable, or next to an object of another type, every image is copied as it is read:
+  a capture loop may read every frame into the same array, iterators such as `PIL.ImageSequence` decode every frame into
+  the same image, and a custom object's `tobytes()` may change an image before it in the list.
 
 ## Hardware latency-budget profiling
 
@@ -535,9 +587,28 @@ with folo.Detector("folo-s.folo", device="auto") as det:
         print(f"  {entry.preset:8s} median={entry.median_ms:.2f} ms ({entry.fps:.1f} FPS)")
 ```
 
-## ByteTrack multi-object tracking
+## Segmentation and pose directly
 
-Feed `PredictionResult` objects directly into `folo.Tracker`:
+`folo.Segmenter` and `folo.PoseEstimator` open like `folo.Detector` and take the same images.
+`folo.inspect_task("model.folo")` says which of the three a file needs, without loading its weights.
+
+```python
+with folo.Segmenter("shapes-seg.folo", device="auto") as seg:
+    found = seg.predict("photo.jpg", conf=0.3, polygons=True)
+    for box, mask, outlines in zip(found.boxes, found.masks, found.polygons):
+        print(box.class_name, mask.xyxy, mask.area, len(outlines))
+
+with folo.PoseEstimator("people-pose.folo") as pose:
+    print(pose.info.kpt_shape)                   # (17, 3): 17 points with a visibility score
+    for points in pose.predict(frame, bgr=True).keypoints:
+        x, y, conf = points[0]
+```
+
+Here the outlines are only traced with `polygons=True`. `Folo` asks for them by default.
+
+## Multi-object tracking
+
+Feed the boxes of every frame into one `folo.Tracker`:
 
 ```python
 with folo.Detector("folo-n.folo") as det, folo.Tracker(track_buffer=30, min_hits=1) as trk:
@@ -548,6 +619,18 @@ with folo.Detector("folo-n.folo") as det, folo.Tracker(track_buffer=30, min_hits
             print(f"id={obj.track_id} {obj.class_name} hits={obj.hits} box={obj.xyxy}")
     trk.reset()
 ```
+
+| `folo.Tracker(kind)` | For | Options of its own |
+|---|---|---|
+| `"bytetrack"`, the default | a camera that stands still | |
+| `"botsort"` | a camera that moves: it finds the motion in the pixels. `with_reid=True` also compares the colors of objects | `gmc`, `fuse_score`, `with_reid`, `proximity_iou`, `appearance_dist`, `appearance_momentum`, `duplicate_iou` |
+| `"ocsort"` | objects that turn, cross and are hidden for a while. `gmc="sparse_block_flow"` makes it follow the camera too | `gmc`, `delta_t`, `inertia`, `use_low_scores` |
+
+How they work and what their options do: [VISION.md](VISION.md#multi-object-tracking). An option of another tracker is an error.
+
+BoT-SORT looks at the pixels, and OC-SORT does with `gmc`. Pass them the frame that the boxes were found in, in any form that
+`predict` takes: `trk.update(pred, frame=frame, bgr=True)`. Without `frame`, they use the boxes only. `trk.uses_frames` tells
+whether a tracker has a use for it. `Folo.track` does this for you. A file is opened with Pillow.
 
 `Tracker.update` also accepts lists of `DetectionBox`, 6-tuples `(x1, y1, x2, y2, score, class_id)`, or dicts with
 `x1/y1/x2/y2/score|conf/class_id|class`.
@@ -579,8 +662,8 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
   native prediction/JSON buffer is freed immediately in `finally:` blocks.
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
-  `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
-  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `ValMetrics`, `ClassMetrics`, `TrainResult`,
+  `SegmentResult`, `InstanceMask`, `PoseResult`, `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
+  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `Masks`, `Keypoints`, `ValMetrics`, `ClassMetrics`, `TrainResult`,
   `ExportPlan` and `BenchmarkReport`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
   only uses the typed fields does not pay for it.
 - **Exception hierarchy**: every native error raises a typed subclass of `folo.FoloError` carrying `.status`

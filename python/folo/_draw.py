@@ -1,14 +1,14 @@
-"""Draws boxes with Pillow, which is only imported when something is drawn."""
+"""Draws boxes, masks and skeletons with Pillow, which is only imported when something is drawn."""
 
 from __future__ import annotations
 
 import os
-from typing import Any, Iterable, Optional, Tuple
+from typing import Any, Iterable, Optional, Sequence, Tuple
 
 from ._images import MemoryImageSource, _is_pil_image, normalize_source
 from ._pillow import to_rgb
 from .errors import FoloMissingToolError
-from .types import DetectionBox
+from .types import DetectionBox, InstanceMask
 
 # Told apart at a glance next to each other, and dark or light enough for the text colour picked below.
 _PALETTE = (
@@ -17,17 +17,30 @@ _PALETTE = (
 )
 
 
-def _pillow() -> Tuple[Any, Any, Any, Any]:
+# The limbs between COCO's 17 keypoints of a person, and between the 13 of the figures in FOLO's synthetic datasets. A model
+# does not say which of its keypoints belong together, so this goes by their number.
+_LIMBS = {
+    17: (
+        (15, 13), (13, 11), (16, 14), (14, 12), (11, 12), (5, 11), (6, 12), (5, 6), (5, 7), (6, 8), (7, 9), (8, 10), (1, 2),
+        (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6),
+    ),
+    13: ((0, 1), (0, 2), (1, 2), (1, 3), (2, 4), (3, 5), (4, 6), (1, 7), (2, 8), (7, 8), (7, 9), (8, 10), (9, 11), (10, 12)),
+}
+_MASK_ALPHA = 115  # Of 255.
+_DRAWN_CONF = 0.5  # Keypoints that are less likely to be there are left out.
+
+
+def _pillow(purpose: str = "drawing") -> Tuple[Any, Any, Any, Any]:
     try:
         from PIL import Image, ImageDraw, ImageFont, ImageOps
     except ImportError as exc:
-        raise FoloMissingToolError("drawing needs Pillow: pip install pillow") from exc
+        raise FoloMissingToolError(f"{purpose} needs Pillow: pip install pillow") from exc
     return Image, ImageDraw, ImageFont, ImageOps
 
 
-def open_rgb(source: Any, *, bgr: bool = False) -> Any:
+def open_rgb(source: Any, *, bgr: bool = False, purpose: str = "drawing") -> Any:
     """Any image that ``predict`` takes as a new RGB ``PIL.Image``, upright like the one the detector saw."""
-    Image, _, _, ImageOps = _pillow()
+    Image, _, _, ImageOps = _pillow(purpose)
     if isinstance(source, (str, os.PathLike)):
         with Image.open(source) as file:
             # FOLO turns JPEGs upright by their EXIF orientation, and no other format.
@@ -45,6 +58,15 @@ def _color(index: int) -> Tuple[str, str]:
     fill = _PALETTE[index % len(_PALETTE)]
     r, g, b = (int(fill[i : i + 2], 16) for i in (1, 3, 5))
     return fill, "black" if 0.299 * r + 0.587 * g + 0.114 * b > 140 else "white"
+
+
+def _box_color(box: DetectionBox) -> Tuple[str, str]:
+    """Tracked boxes are coloured by track, others by class."""
+    return _color(box.class_id if box.track_id is None else box.track_id)
+
+
+def _line_width(image: Any, line_width: Optional[int]) -> int:
+    return line_width if line_width is not None else max(2, round(sum(image.size) / 2 * 0.003))
 
 
 def _label(box: DetectionBox, conf: bool) -> str:
@@ -65,14 +87,13 @@ def _font(ImageFont: Any, size: int) -> Any:
 def draw_boxes(
     image: Any, boxes: Iterable[DetectionBox], *, line_width: Optional[int] = None, labels: bool = True, conf: bool = True,
 ) -> Any:
-    """Draws on ``image`` and returns it. Tracked boxes are coloured by track, others by class."""
+    """Draws on ``image`` and returns it."""
     _, ImageDraw, ImageFont, _ = _pillow()
-    draw, (width, height) = ImageDraw.Draw(image), image.size
-    line = line_width if line_width is not None else max(2, round((width + height) / 2 * 0.003))
+    draw, width, line = ImageDraw.Draw(image), image.width, _line_width(image, line_width)
     font = _font(ImageFont, max(12, line * 6))
     # The best boxes come first, so draw them last, on top of the others.
     for box in reversed(list(boxes)):
-        fill, ink = _color(box.class_id if box.track_id is None else box.track_id)
+        fill, ink = _box_color(box)
         x1, y1, x2, y2 = box.xyxy
         draw.rectangle((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)), outline=fill, width=line)
         if not labels:
@@ -88,4 +109,38 @@ def draw_boxes(
         x, y = max(0.0, min(x1, width - w)), y1 - h if y1 >= h else y1
         draw.rectangle((x, y, x + w, y + h), fill=fill)
         draw.text((x + line - left, y + line - top), text, fill=ink, font=font)
+    return image
+
+
+def draw_masks(image: Any, boxes: Sequence[DetectionBox], masks: Sequence[InstanceMask]) -> Any:
+    """Tints the pixels of each mask in the colour of its box, with a full line around them. Draws on ``image``."""
+    Image, _, _, _ = _pillow()
+    from PIL import ImageChops, ImageFilter
+
+    for box, mask in reversed(list(zip(boxes, masks))):
+        if not mask.area:
+            continue
+        size = mask.width, mask.height
+        # With a margin, so that the mask also ends where its window does.
+        cover = Image.new("L", (size[0] + 2, size[1] + 2))
+        cover.paste(Image.frombytes("1", size, mask.bits), (1, 1))
+        inside = cover.filter(ImageFilter.MinFilter(3))
+        alpha = ImageChops.subtract(cover, inside.point(lambda v: 255 - _MASK_ALPHA if v else 0))
+        image.paste(_box_color(box)[0], (mask.x, mask.y, mask.x + size[0], mask.y + size[1]), alpha.crop((1, 1, size[0] + 1, size[1] + 1)))
+    return image
+
+
+def draw_keypoints(image: Any, objects: Sequence[Sequence[Sequence[float]]], *, line_width: Optional[int] = None) -> Any:
+    """Draws the limbs whose two ends are there, then the points, each in a colour of its own. Draws on ``image``."""
+    _, ImageDraw, _, _ = _pillow()
+    draw, line = ImageDraw.Draw(image), _line_width(image, line_width)
+    for rows in reversed(objects):
+        points = [(row[0], row[1]) if len(row) < 3 or row[2] >= _DRAWN_CONF else None for row in rows]
+        for i, (a, b) in enumerate(_LIMBS.get(len(points), ())):
+            if (start := points[a]) is not None and (end := points[b]) is not None:
+                draw.line((start, end), fill=_color(i)[0], width=line)
+        for i, point in enumerate(points):
+            if point is not None:
+                x, y, r = *point, line + 1
+                draw.ellipse((x - r, y - r, x + r, y + r), fill=_color(i)[0])
     return image

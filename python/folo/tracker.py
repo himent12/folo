@@ -1,4 +1,4 @@
-"""Stateful ByteTrack multi-object tracker wrapper over ``folo-ffi``."""
+"""Stateful multi-object trackers over ``folo-ffi``: ByteTrack, BoT-SORT and OC-SORT."""
 
 from __future__ import annotations
 
@@ -9,11 +9,14 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Unio
 from ._decode import DETECTION, decode_tracks
 from ._ffi import (
     CFoloDetection, CFoloTrackList, PathLike, _MAX_U32, _NativeHandle,
-    _is_strict_int, _options, encode_options_json, get_lib,
+    _is_strict_int, _options, _require_bool, encode_options_json, get_lib,
 )
+from ._images import FileImageSource, MemoryImageSource, normalize_source
 from .errors import _invalid_config
 from .types import DetectionBox, PredictionResult, TrackResult
 
+#: The trackers by name, with their ``FoloTrackerKind``.
+_KINDS = {"bytetrack": 0, "botsort": 1, "ocsort": 2}
 DetectionInput = Union[DetectionBox, Tuple[float, float, float, float, float, int], Mapping[str, Any]]
 
 
@@ -64,31 +67,95 @@ def _coerce_detection(item: Any, names: Dict[int, str]) -> CFoloDetection:
     return det
 
 
+def tracker_kind(kind: Any) -> str:
+    """``kind`` when it names a tracker, or a clear error."""
+    if not isinstance(kind, str) or kind not in _KINDS:
+        raise _invalid_config(f"tracker must be one of {', '.join(_KINDS)}, got {kind!r}")
+    return kind
+
+
 class Tracker(_NativeHandle):
-    """Stateful ByteTrack multi-object tracker backed by ``folo-ffi``."""
+    """Follows objects from frame to frame by their boxes, and by the frame's pixels when it has a use for them.
+
+    ``kind`` is the algorithm:
+
+    - ``"bytetrack"``: the fastest, for a camera that stands still.
+    - ``"botsort"``: for a camera that moves, which it finds in the pixels (``gmc``). ``with_reid=True`` also compares what
+      objects look like.
+    - ``"ocsort"``: for objects that turn, cross and disappear for a while. ``gmc="sparse_block_flow"`` makes it follow the
+      camera too.
+    """
 
     def __init__(
-        self, *, high_thresh: Optional[float] = None, low_thresh: Optional[float] = None,
+        self, kind: str = "bytetrack", *, high_thresh: Optional[float] = None, low_thresh: Optional[float] = None,
         new_track_thresh: Optional[float] = None, match_iou: Optional[float] = None,
         second_match_iou: Optional[float] = None, tentative_match_iou: Optional[float] = None,
         track_buffer: Optional[int] = None, min_hits: Optional[int] = None,
-        class_aware: Optional[bool] = None, lib: Optional[PathLike] = None,
+        class_aware: Optional[bool] = None, gmc: Optional[str] = None, fuse_score: Optional[bool] = None,
+        with_reid: Optional[bool] = None, proximity_iou: Optional[float] = None, appearance_dist: Optional[float] = None,
+        appearance_momentum: Optional[float] = None, duplicate_iou: Optional[float] = None, delta_t: Optional[int] = None,
+        inertia: Optional[float] = None, use_low_scores: Optional[bool] = None, lib: Optional[PathLike] = None,
     ) -> None:
+        """Every tracker takes the options up to ``class_aware``. OC-SORT has no use for some of them.
+
+        BoT-SORT also takes ``gmc``, ``fuse_score``, ``with_reid``, ``proximity_iou``, ``appearance_dist``,
+        ``appearance_momentum`` and ``duplicate_iou``, and OC-SORT ``gmc``, ``delta_t``, ``inertia`` and ``use_low_scores``.
+        An option of another tracker is an error.
+        """
+        self._algorithm = tracker_kind(kind)
         native = get_lib(lib)
         super().__init__(native, "Tracker", native.folo_tracker_free)
         self._known_names: Dict[int, str] = {}
         opts = _options(
             high_thresh=high_thresh, low_thresh=low_thresh, new_track_thresh=new_track_thresh,
             match_iou=match_iou, second_match_iou=second_match_iou, tentative_match_iou=tentative_match_iou,
-            track_buffer=track_buffer, min_hits=min_hits, class_aware=class_aware,
+            track_buffer=track_buffer, min_hits=min_hits, class_aware=class_aware, gmc=gmc, fuse_score=fuse_score,
+            with_reid=with_reid, proximity_iou=proximity_iou, appearance_dist=appearance_dist,
+            appearance_momentum=appearance_momentum, duplicate_iou=duplicate_iou, delta_t=delta_t, inertia=inertia,
+            use_low_scores=use_low_scores,
         )
-        self._open(self._lib.folo_tracker_new, encode_options_json(opts))
+        self._open(self._lib.folo_tracker_new_kind, _KINDS[kind], encode_options_json(opts))
+        # The library accepted the options, so each of them belongs to this kind.
+        self._uses_frames = bool(with_reid) or (gmc or ("sparse_block_flow" if kind == "botsort" else "none")) != "none"
+
+    @property
+    def kind(self) -> str:
+        """The algorithm: ``bytetrack``, ``botsort`` or ``ocsort``."""
+        return self._algorithm
+
+    @property
+    def uses_frames(self) -> bool:
+        """Whether :meth:`update` gets better with the frame's pixels. A ``frame`` is not looked at otherwise."""
+        return self._uses_frames
+
+    def _frame(self, frame: Any, bgr: bool, detections: Any) -> Optional[MemoryImageSource]:
+        """The pixels for the native tracker, borrowed when they are in memory already."""
+        _require_bool(bgr, name="bgr")
+        if frame is None or not self._uses_frames:
+            return None
+        image = normalize_source(frame, bgr=bgr)
+        if isinstance(image, FileImageSource):
+            from ._draw import open_rgb
+
+            image = normalize_source(open_rgb(image.path, purpose=f"{self._algorithm} reads frames from files, which"))
+        assert isinstance(image, MemoryImageSource)
+        if isinstance(detections, PredictionResult) and (image.width, image.height) != (detections.width, detections.height):
+            raise _invalid_config(
+                f"the frame has {image.width}x{image.height} pixels, but its detections are from an image of "
+                f"{detections.width}x{detections.height}"
+            )
+        return image
 
     def update(
         self, detections: Union[PredictionResult, Iterable[DetectionInput]], *,
-        class_names: Optional[Union[Sequence[str], Mapping[int, str]]] = None,
+        class_names: Optional[Union[Sequence[str], Mapping[int, str]]] = None, frame: Any = None, bgr: bool = False,
     ) -> TrackResult:
-        """Advances ByteTrack by one frame and returns the confirmed active tracks."""
+        """Advances the tracker by one frame and returns the confirmed active tracks.
+
+        ``frame`` is the image that the detections come from, as :meth:`folo.Detector.predict` takes it, and ``bgr=True``
+        says that it has blue first. BoT-SORT needs it to follow the camera and to compare appearance: without it, that
+        frame is matched by its boxes alone. See :attr:`uses_frames`.
+        """
         if isinstance(detections, (str, bytes, bytearray, memoryview, Mapping)):
             raise _invalid_config("Tracker.update expects a PredictionResult or an iterable of detections")
         if class_names is not None and isinstance(class_names, (str, bytes, bytearray)):
@@ -97,13 +164,17 @@ class Tracker(_NativeHandle):
         known = class_names if class_names is not None else detections.class_names if isinstance(detections, PredictionResult) else ()
         frame_names: Dict[int, str] = {}
         packed = [_pack_detection(item, frame_names) for item in items]
+        image = self._frame(frame, bgr, detections)
 
         with self._lock:
             handle = self._require_handle_unlocked()
             self._known_names.update(frame_names)
             count, tracks_ptr = len(packed), ctypes.POINTER(CFoloTrackList)()
             arr = (CFoloDetection * count).from_buffer_copy(b"".join(packed)) if count else None
-            rc = self._lib.folo_tracker_update(handle, arr, count, ctypes.byref(tracks_ptr))
+            if image is None:
+                rc = self._lib.folo_tracker_update(handle, arr, count, ctypes.byref(tracks_ptr))
+            else:
+                rc = self._lib.folo_tracker_update_pixels(handle, arr, count, ctypes.byref(image.to_c_view()), ctypes.byref(tracks_ptr))
             try:
                 tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
                 return decode_tracks(

@@ -145,7 +145,8 @@ def run_benchmark(
 
     # The weights run as the exports do: whole square canvas, plain suppression. So a difference is the runtime's.
     metrics = model.val(data, split=chosen, imgsz=side, batch=batch, preset="fast", verbose=verbose)
-    total, network = _time(lambda image: model.detector.predict(image, preset="fast", rect=False, imgsz=side), pictures, runs)
+    detector: Any = model.detector
+    total, network = _time(lambda image: detector.predict(image, preset="fast", rect=False, imgsz=side), pictures, runs)
     rows = [_judged(BenchmarkRow(
         "folo", _size(weights) / 1e6, total, network, metrics.map50, metrics.map50_95, device=model.info.device, path=str(weights),
         metrics=metrics,

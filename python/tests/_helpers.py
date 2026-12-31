@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import atexit, json, os, shutil, struct, subprocess, sys, tempfile, unittest, zlib
+import array, atexit, json, math, os, random, shutil, struct, subprocess, sys, tempfile, unittest, zlib
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Type, Union
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Type, Union
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_DIR = REPO_ROOT / "python"
@@ -167,9 +167,96 @@ def synthetic_run() -> Optional[SyntheticRun]:
     return SyntheticRun(model.weights, dataset, result, events)
 
 
-def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64) -> Path:
+def read_folo(path: Path) -> Tuple[Dict[str, str], Dict[str, Any], bytes]:
+    """The metadata, the tensor table and the tensor bytes of a ``.folo`` file."""
+    raw = path.read_bytes()
+    (length,) = struct.unpack_from("<Q", raw)
+    header = json.loads(raw[8 : 8 + length])
+    return header.pop("__metadata__"), header, raw[8 + length :]
+
+
+def write_task_model(detector: Path, path: Path, task: str, kpt_shape: Sequence[int] = (13, 3), seed: int = 0) -> Path:
+    """Adds the head of a ``segment`` or ``pose`` model, with random weights, to an unfused detector's file.
+
+    Such a model finds what the detector finds. Its masks and keypoints mean nothing, but differ from object to object.
+    """
+    meta, table, data = read_folo(detector)
+    config = json.loads(meta["folo.config"])
+    tensors = {
+        name: (entry["shape"], data[slice(*entry["data_offsets"])]) for name, entry in table.items()
+        if not name.startswith(("ema.", "optim.", "sched."))
+    }
+    rng = random.Random(seed)
+
+    def add(name: str, shape: Sequence[int], value: Optional[float] = None, spread: float = 1.0) -> None:
+        size = math.prod(shape)
+        tensors[name] = list(shape), array.array("f", [value] * size if value is not None else (rng.gauss(0.0, spread) for _ in range(size))).tobytes()
+
+    def conv(name: str, inputs: int, outputs: int, gain: float = 1.0) -> None:
+        add(f"{name}.conv.weight", (outputs, inputs, 3, 3), spread=(9 * inputs) ** -0.5)
+        for part, value in (("weight", gain), ("bias", 0.0), ("running_mean", 0.0), ("running_var", 1.0)):
+            add(f"{name}.bn.{part}", (outputs,), value)
+
+    def last(name: str, inputs: int, outputs: int) -> None:
+        add(f"{name}.weight", (outputs, inputs, 1, 1), spread=2 * inputs**-0.5)
+        add(f"{name}.bias", (outputs,))
+
+    channels = [tensors[f"head.box.{level}.conv0.conv.weight"][0][1] for level in ("p3", "p4", "p5")]
+    if task == "segment":
+        extra, branch, outputs = {"num_protos": 32}, "coef", 32
+        # The first convolution only answers to edges, so that the masks have a shape and are not all or nothing.
+        conv("proto.cv1", channels[0], channels[0], 50.0); conv("proto.cv2", channels[0], channels[0]); last("proto.out", channels[0], 32)
+        shape, raw = tensors["proto.cv1.conv.weight"]
+        kernels = array.array("f", raw)
+        for at in range(0, len(kernels), 9):
+            mean = sum(kernels[at : at + 9]) / 9
+            for i in range(at, at + 9): kernels[i] -= mean
+        tensors["proto.cv1.conv.weight"] = shape, kernels.tobytes()
+        add("proto.out.bias", (32,), 0.0)
+    else:
+        extra, branch, outputs = {"kpt_shape": list(kpt_shape), "flip_idx": list(range(kpt_shape[0]))}, "kpt", math.prod(kpt_shape)
+    hidden = max(channels[0] // 4, outputs)
+    for level, width in zip(("p3", "p4", "p5"), channels):
+        conv(f"{branch}.{level}.conv0", width, hidden); conv(f"{branch}.{level}.conv1", hidden, hidden); last(f"{branch}.{level}.out", hidden, outputs)
+
+    config = {
+        "family": f"folo-{task}", "spec": 1, "arch": meta["folo.arch"], "classes": json.loads(meta["folo.classes"]),
+        "imgsz": int(meta["folo.imgsz"]), "detector": config, **extra,
+    }
+    header: Dict[str, Any] = {"__metadata__": {
+        "folo.format": "1", "folo.task": task, "folo.kind": "weights", "folo.arch": f"{meta['folo.arch']}-{task}",
+        "folo.dtype": "F32", "folo.version": meta["folo.version"], "folo.created": meta["folo.created"], "folo.config": json.dumps(config),
+    }}
+    body = bytearray()
+    for name in sorted(tensors):
+        shape, raw = tensors[name]
+        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(body), len(body) + len(raw)]}
+        body += raw
+    text = json.dumps(header).encode()
+    text += b" " * (-len(text) % 8)
+    path.write_bytes(struct.pack("<Q", len(text)) + text + body)
+    return path
+
+
+@lru_cache(maxsize=None)
+def task_models() -> Optional[Dict[str, Path]]:
+    """The model of :func:`synthetic_run` as a ``segment``, a ``pose`` and a ``pose2`` model without visibility, or ``None``."""
+    if (run := synthetic_run()) is None: return None
+    folder = make_temp_dir("task-models")
+    atexit.register(remove_temp_dir, folder)
+    return {
+        "segment": write_task_model(run.model, folder / "segment.folo", "segment"),
+        "pose": write_task_model(run.model, folder / "pose.folo", "pose"),
+        "pose2": write_task_model(run.model, folder / "pose2.folo", "pose", (5, 2)),
+    }
+
+
+def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64, task: Optional[str] = None) -> Path:
     """Writes a ``.folo`` file with metadata and no tensors: enough for whatever only plans or passes the file on."""
-    header = json.dumps({"__metadata__": {"folo.format": "1", "folo.classes": json.dumps(list(classes)), "folo.imgsz": str(imgsz)}}).encode()
+    metadata = {"folo.format": "1", "folo.classes": json.dumps(list(classes)), "folo.imgsz": str(imgsz)}
+    if task is not None:  # Other tasks keep these in their config.
+        metadata = {"folo.format": "1", "folo.task": task, "folo.config": json.dumps({"classes": list(classes), "imgsz": imgsz})}
+    header = json.dumps({"__metadata__": metadata}).encode()
     path.write_bytes(struct.pack("<Q", len(header)) + header)
     return path
 

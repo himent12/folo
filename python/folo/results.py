@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, Union, overload
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple, Union, overload
 
 from ._ffi import PathLike
 from .errors import FoloMissingToolError
-from .types import DetectionBox, PredictionResult, TrackResult
+from .types import DetectionBox, InstanceMask, Outline, PoseResult, PredictionResult, SegmentResult, TrackResult
 
 Point = Tuple[float, float]
 Row = Tuple[float, ...]
@@ -180,21 +180,68 @@ class ObbBoxes:
         ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class Masks:
-    """One outline per object in image pixels, for segmentation models."""
+    """The mask of each object, for segmentation models: its outlines in image pixels and the pixels themselves."""
 
-    xy: Tuple[Tuple[Point, ...], ...]
+    #: One outline per object, the one around its largest part. Empty for an object without any pixel.
+    xy: Tuple[Outline, ...]
     orig_shape: Tuple[int, int]
+    #: The pixels of each object, as a window of the image. Empty when only the outlines are known.
+    data: Tuple[InstanceMask, ...] = ()
+    #: All outlines of each object, the largest first. Holes have outlines of their own.
+    #: A plain default would stay on the class, where ``__getattr__`` could not fill it in.
+    polygons: Tuple[Tuple[Outline, ...], ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        _same_length("Masks", len(self.xy), data=self.data or None, polygons=self.polygons or None)
+
+    @classmethod
+    def _of(cls, result: SegmentResult, rows: Sequence[Optional[int]]) -> Masks:
+        """The masks of the detections ``rows``. Their outlines are only read from the result when they are asked for."""
+        masks = object.__new__(cls)
+        masks.__dict__.update(
+            orig_shape=(result.height, result.width), _found=(result, rows),
+            data=tuple(result.masks[row] if row is not None else InstanceMask(0, 0, 0, 0, 0, b"") for row in rows),
+        )
+        return masks
+
+    if not TYPE_CHECKING:
+        # Only called for attributes that are not set yet.
+        def __getattr__(self, name: str) -> Any:
+            state = self.__dict__
+            if name not in ("xy", "polygons") or "_found" not in state:
+                raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+            result, rows = state["_found"]
+            if (outlines := result.polygons) is None:
+                raise ValueError("the outlines of the masks were not asked for: predict without polygons=False")
+            state["polygons"] = tuple(outlines[row] if row is not None else () for row in rows)
+            state["xy"] = tuple(parts[0] if parts else () for parts in state["polygons"])
+            return state[name]
 
     def __len__(self) -> int:
-        return len(self.xy)
+        return len(self.data or self.xy)
+
+    def __repr__(self) -> str:
+        return f"Masks({len(self)} masks, orig_shape={self.orig_shape})"
 
     @property
-    def xyn(self) -> List[Tuple[Point, ...]]:
-        """The outlines as fractions of the image's width and height."""
+    def xyn(self) -> List[Outline]:
+        """:attr:`xy` as fractions of the image's width and height."""
         height, width = self.orig_shape
         return [tuple((x / width, y / height) for x, y in outline) for outline in self.xy]
+
+    def numpy(self) -> Any:
+        """The masks at the size of the image, as an ``(N, height, width)`` array of ``bool``. Needs NumPy.
+
+        This takes one byte per object and pixel of the image. The windows in :attr:`data` are much smaller.
+        """
+        if not self.data and len(self):
+            raise ValueError("these masks have outlines only, not pixels")
+        full = _numpy("Masks.numpy()").zeros((len(self), *self.orig_shape), dtype=bool)
+        for image, mask in zip(full, self.data):
+            image[mask.y : mask.y + mask.height, mask.x : mask.x + mask.width] = mask.numpy()
+        return full
 
 
 @dataclass(frozen=True)
@@ -208,6 +255,15 @@ class Keypoints:
     def __post_init__(self) -> None:
         _same_length("Keypoints", len(self.xy), conf=self.conf)
 
+    @classmethod
+    def _of(cls, result: PoseResult, rows: Sequence[Optional[int]]) -> Keypoints:
+        """The keypoints of the detections ``rows``."""
+        found = [result.keypoints[row] if row is not None else () for row in rows]
+        return cls(
+            tuple(tuple((x, y) for x, y, _ in points) for points in found), (result.height, result.width),
+            tuple(tuple(conf for _, _, conf in points) for points in found) if result.kpt_shape[1] == 3 else None,
+        )
+
     def __len__(self) -> int:
         return len(self.xy)
 
@@ -216,6 +272,41 @@ class Keypoints:
         """The keypoints as fractions of the image's width and height."""
         height, width = self.orig_shape
         return [tuple((x / width, y / height) for x, y in points) for points in self.xy]
+
+    @property
+    def data(self) -> List[List[Row]]:
+        """Rows ``(x, y, conf)`` of each object, or ``(x, y)`` without visibility scores."""
+        if self.conf is None:
+            return [[(x, y) for x, y in points] for points in self.xy]
+        return [[(x, y, c) for (x, y), c in zip(points, conf)] for points, conf in zip(self.xy, self.conf)]
+
+    def numpy(self) -> Any:
+        """:attr:`data` as an ``(N, K, 3)`` or ``(N, K, 2)`` ``float32`` array. Needs NumPy."""
+        rows = self.data
+        size = (len(rows), len(rows[0]) if rows else 0, 2 if self.conf is None else 3)
+        return _numpy("Keypoints.numpy()").asarray(rows, dtype="float32").reshape(size)
+
+
+def _detections_of(tracks: Sequence[DetectionBox], found: Sequence[DetectionBox]) -> List[Optional[int]]:
+    """The index in ``found`` of the detection that each track was matched to in this frame.
+
+    A track repeats the class and the exact score of its detection, but has a smoothed box. So where several detections
+    have both in common, each track gets the one with the closest box.
+    """
+    alike: Dict[Tuple[int, float], List[int]] = {}
+    for index, box in enumerate(found):
+        alike.setdefault((box.class_id, box.conf), []).append(index)
+    pairs = [
+        (sum(abs(a - b) for a, b in zip(track.xyxy, found[index].xyxy)), row, index)
+        for row, track in enumerate(tracks) for index in alike.get((track.class_id, track.conf), ())
+    ]
+    rows: List[Optional[int]] = [None] * len(tracks)
+    taken = set()
+    for _, row, index in sorted(pairs):
+        if rows[row] is None and index not in taken:
+            rows[row] = index
+            taken.add(index)
+    return rows
 
 
 def _same_length(kind: str, count: int, **columns: Optional[Sequence[Any]]) -> None:
@@ -242,7 +333,17 @@ class Results:
         self.orig_img, self.path, self.save_path, self._bgr = orig_img, path, None, bgr
         boxes = prediction.boxes if tracks is None else tracks.tracks
         self.boxes = Boxes(boxes, self.orig_shape, names, is_track=tracks is not None)
-        self.probs, self.obb, self.masks, self.keypoints = probs, obb, masks, keypoints
+        if isinstance(prediction, (SegmentResult, PoseResult)):
+            rows = _detections_of(boxes, prediction.boxes) if tracks is not None else range(len(boxes))
+            if masks is None and isinstance(prediction, SegmentResult):
+                masks = Masks._of(prediction, rows)
+            elif keypoints is None and isinstance(prediction, PoseResult):
+                keypoints = Keypoints._of(prediction, rows)
+        self.probs, self.obb = probs, obb
+        #: The mask of each of :attr:`boxes`, in the same order, or ``None`` when the model has no masks.
+        self.masks = masks
+        #: The keypoints of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
+        self.keypoints = keypoints
         #: The score from which on ``prediction`` has the detections that were offered to the tracker. None when it only has
         #: those that the tracker follows.
         self._offered: Optional[float] = 0.0
@@ -290,27 +391,60 @@ class Results:
         return f"{found}, {self.prediction.timing.total_ms:.1f} ms"
 
     def summary(self, *, normalize: bool = False, decimals: int = 5) -> List[Dict[str, Any]]:
-        """One dictionary per box: ``name``, ``class``, ``confidence``, ``box`` and, when tracked, ``track_id``."""
+        """One dictionary per box: ``name``, ``class``, ``confidence``, ``box`` and, when tracked, ``track_id``.
+
+        With masks there are also ``polygons``, all outlines of the object as lists of ``[x, y]``, unless they were not asked
+        for. With keypoints there are ``keypoints``, a list of ``[x, y, conf]``, or ``[x, y]`` without visibility scores.
+        """
+        height, width = self.orig_shape if normalize else (1, 1)
+
+        def point(x: float, y: float, *conf: float) -> List[float]:
+            return [round(value, decimals) for value in (x / width, y / height, *conf)]
+
+        polygons = self.masks.polygons if self.masks is not None and self._has_outlines() else ()
+        keypoints = self.keypoints.data if self.keypoints is not None else ()
         rows = []
-        for box, xyxy in zip(self.boxes, self.boxes.xyxyn if normalize else self.boxes.xyxy):
+        for i, (box, xyxy) in enumerate(zip(self.boxes, self.boxes.xyxyn if normalize else self.boxes.xyxy)):
             row: Dict[str, Any] = {
                 "name": box.class_name, "class": box.class_id, "confidence": round(box.conf, decimals),
                 "box": {key: round(value, decimals) for key, value in zip(("x1", "y1", "x2", "y2"), xyxy)},
             }
             if box.track_id is not None:
                 row["track_id"] = box.track_id
+            if polygons:
+                row["polygons"] = [[point(x, y) for x, y in outline] for outline in polygons[i]]
+            if keypoints:
+                row["keypoints"] = [point(*values) for values in keypoints[i]]
             rows.append(row)
         return rows
+
+    def _has_outlines(self) -> bool:
+        return not isinstance(self.prediction, SegmentResult) or self.prediction.polygons is not None
 
     def to_json(self, *, normalize: bool = False, decimals: int = 5, indent: Optional[int] = None) -> str:
         """:meth:`summary` as JSON text."""
         return json.dumps(self.summary(normalize=normalize, decimals=decimals), indent=indent, ensure_ascii=False)
 
-    def plot(self, *, line_width: Optional[int] = None, labels: bool = True, conf: bool = True) -> Any:
-        """The image with its boxes, class names, scores and track ids, as a new ``PIL.Image``. Needs Pillow."""
-        from ._draw import draw_boxes, open_rgb
+    def plot(
+        self, *, line_width: Optional[int] = None, labels: bool = True, conf: bool = True, boxes: bool = True,
+        masks: bool = True, keypoints: bool = True,
+    ) -> Any:
+        """The image with everything that was found in it, as a new ``PIL.Image``. Needs Pillow.
 
-        return draw_boxes(open_rgb(self._image(), bgr=self._bgr), self.boxes, line_width=line_width, labels=labels, conf=conf)
+        That is the boxes with their class names, scores and track ids, the masks as a tint with an outline, and the keypoints
+        with a probability of at least 0.5. The 17 keypoints of a COCO person are joined to a skeleton. ``boxes``, ``masks``
+        and ``keypoints`` can each be switched off.
+        """
+        from ._draw import draw_boxes, draw_keypoints, draw_masks, open_rgb
+
+        image = open_rgb(self._image(), bgr=self._bgr)
+        if masks and self.masks is not None:
+            draw_masks(image, self.boxes, self.masks.data)
+        if boxes:
+            draw_boxes(image, self.boxes, line_width=line_width, labels=labels, conf=conf)
+        if keypoints and self.keypoints is not None:
+            draw_keypoints(image, self.keypoints.data, line_width=line_width)
+        return image
 
     def _image(self) -> Any:
         if self.orig_img is None:
@@ -332,19 +466,33 @@ class Results:
         return self.save_path
 
     def save_txt(self, path: PathLike, *, save_conf: bool = False) -> str:
-        """Writes the boxes as YOLO labels, one ``class cx cy w h [conf] [track id]`` line each, and returns the path.
+        """Writes one YOLO label line per object, ``class cx cy w h [conf] [track id]``, and returns the path.
 
         Coordinates are fractions of the image, cut off at its edges. An existing file is replaced. Without boxes the file
         is empty, which marks an image with nothing in it.
+
+        The labels fit the model's task. For a segmentation model the outline of the object's largest part takes the place
+        of the box, ``class x1 y1 x2 y2 x3 y3 ...``. For a pose model ``x y v`` follows for every keypoint, or ``x y``
+        without visibility scores. ``v`` is 2, or 0 when the probability is under 0.5.
         """
         height, width = self.orig_shape
+        outlines = self.masks.xyn if self.masks is not None else None
+        keypoints = self.keypoints.data if self.keypoints is not None else None
         lines = []
-        for box in self.boxes:
+        for i, box in enumerate(self.boxes):
             x1, x2 = (min(max(x / width, 0.0), 1.0) for x in (box.x1, box.x2))
             y1, y2 = (min(max(y / height, 0.0), 1.0) for y in (box.y1, box.y2))
             if x2 <= x1 or y2 <= y1:
                 continue  # A track that left the image.
-            line = f"{box.class_id} " + " ".join(f"{v:.6f}" for v in ((x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1))
+            values = [(x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1]
+            if outlines is not None:
+                values = [v for point in outlines[i] for v in point]
+                if not values:
+                    continue  # No pixel is over the threshold, and a line without an outline is broken.
+            line = f"{box.class_id} " + " ".join(f"{v:.6f}" for v in values)
+            for x, y, *seen in keypoints[i] if keypoints is not None else ():
+                known = not seen or seen[0] >= 0.5
+                line += f" {x / width:.6f} {y / height:.6f}" + (" 2" if seen else "") if known else " 0 0 0"
             line += f" {box.conf:.6f}" if save_conf else ""
             lines.append(line + (f" {box.track_id}" if box.track_id is not None else ""))
         target = Path(path)

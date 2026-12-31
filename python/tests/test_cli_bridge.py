@@ -167,6 +167,13 @@ class TestCliBridge(unittest.TestCase):
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, "data=, or resume="): self.model.train(**wrong)
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "architecture such as"): folo.Folo("best.folo", pretrained=False)
 
+    def test_the_weights_of_a_task_are_trained_for_it(self) -> None:
+        weights = _helpers.write_folo_header(self.tmp / "seg.folo", task="segment")
+        folo.Folo(weights, device="cpu", cli=self.cli).train("data.yaml", verbose=False)
+        folo.Folo(weights, device="cpu", cli=self.cli).train("data.yaml", task="pose", verbose=False)  # The program says why not.
+        self.model.train("data.yaml", task="segment", verbose=False)
+        self.assertEqual([[a for a in call if a.startswith("--task")] for call in self.calls()], [["--task=segment"], ["--task=pose"], ["--task=segment"]])
+
     @needs_signals
     def test_an_exception_from_the_hook_stops_the_run_cleanly(self) -> None:
         for kind in (KeyError, KeyboardInterrupt):

@@ -21,8 +21,7 @@ pip install -e python
 
 NumPy (`pip install -e "python[numpy]"`) and Pillow (`pip install -e "python[pillow]"`) are optional runtime extras:
 C-contiguous and row-strided HWC `uint8` RGB/RGBA NumPy arrays and, with Pillow 13 or newer, most Pillow images are
-passed to Rust with zero extra buffer copy. For OpenCV frames, `det.predict(frame, bgr=True)` swaps red and blue in a
-separate buffer.
+passed to Rust with zero extra buffer copy. So are OpenCV frames, with `det.predict(frame, bgr=True)`.
 
 ## Quick example
 
@@ -35,6 +34,9 @@ print(result.verbose(), result.boxes.xyxy)
 
 for frame in model.track("clip.mp4", stream=True):
     print(frame.boxes.id)
+
+masks = folo.Folo("shapes-seg.folo")("photo.jpg").masks    # a pose model gives .keypoints
+print(masks.xy[0], masks.data[0].area)
 
 model.train("data.yaml", epochs=50)
 print(model.val("data.yaml").map50_95)
@@ -101,7 +103,8 @@ Pass `FOLO_LIB` (and optionally `FOLO_CLI`) if you want to pin a specific `debug
 - `folo/callbacks.py`: training callbacks, and the loggers for W&B, MLflow, ClearML and CSV. `folo/_training.py`: the LoRA and
   tracker arguments of `Folo.train` as `--set` keys, and which settings a logger may send.
 - `folo/solutions/`: counting, zones, speed, heat maps and anonymization. `_common.py` has what they share.
-- `folo/detector.py`, `folo/tracker.py`: the public handles. `folo/_ffi.py`: the C ABI over `ctypes`.
+- `folo/detector.py`, `folo/tasks.py` (segmentation and pose), `folo/tracker.py`: the public handles. `folo/_ffi.py`: the
+  C ABI over `ctypes`.
 - `folo/_images.py`, `folo/_pillow.py`: image sources to borrowed or packed pixels.
 - `folo/_decode.py`: native results to the dataclasses of `folo/types.py`, reading JSON only where a field needs it.
 - `benchmarks/bench_sdk.py`: the SDK's own time per frame, taking turns with another checkout (`--baseline`). Start here
