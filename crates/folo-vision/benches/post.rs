@@ -1,5 +1,6 @@
 //! Post-processing and evaluation benchmarks. Run with `cargo bench -p folo-vision --bench post`.
 //! Append `-- --edges` to isolate RGB box refinement with and without resizing.
+//! Append `-- --masks` to time only the class masks of semantic segmentation.
 //! Append `-- --dense` to replay CPU multi-label detection on trained 640px outputs
 //! (`FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_IMAGES`, optional `FOLO_BENCH_IMAGES_N`, `FOLO_BENCH_ROUNDS`).
 //! Set `FOLO_BENCH_E2E=1` to also time the full multi-label predictor with SEBF and DFL-Rank.
@@ -23,10 +24,14 @@ fn main() {
     }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     println!("folo-vision post bench, {threads} threads available");
+    if std::env::args().any(|arg| arg == "--masks") {
+        return class_masks();
+    }
     rgb_edges();
     if std::env::args().any(|arg| arg == "--edges") {
         return;
     }
+    class_masks();
     clustered_fusion();
     dense_feedback();
     let mut rng = Rng::new(0xBE7C);
@@ -171,6 +176,33 @@ fn rgb_edges() {
                 boxes.copy_from_slice(&seed[..n]);
                 refine_image_boxes(&image, &lb, &mut boxes);
                 std::hint::black_box(&boxes);
+            });
+        }
+    }
+}
+
+/// Masks of a 1280 x 720 image from the logits of a 640 px input. In a trained model's logits one class leads inside each
+/// region. Pure noise has no such places and is the worst case.
+fn class_masks() {
+    use folo_core::Tensor;
+    use folo_data::Letterbox;
+
+    let lb = Letterbox::compute(1280, 720, 640, 640, &Default::default());
+    let mut rng = Rng::new(0x5E6);
+    for (nc, stride) in [(80, 8), (80, 4), (19, 4)] {
+        let n = 640 / stride;
+        let centers: [[usize; 2]; 14] = std::array::from_fn(|_| [rng.below(n), rng.below(n)]);
+        let region = |i: usize| {
+            let away = |c: &[usize; 2]| (i % n).abs_diff(c[0]).pow(2) + (i / n).abs_diff(c[1]).pow(2);
+            (0..centers.len()).min_by_key(|r| away(&centers[*r])).expect("centers") * 5 % nc
+        };
+        let regions: Vec<usize> = (0..n * n).map(region).collect();
+        for (label, lead) in [("regions", 6.0), ("noise", 0.0)] {
+            let values = (0..nc * n * n)
+                .map(|i| rng.range(-2.0, 2.0) + if regions[i % (n * n)] == i / (n * n) { lead } else { 0.0 });
+            let logits = Tensor::from_vec(values.collect(), [1, nc, n, n]).expect("logits");
+            bench(&format!("class masks 1280x720, {nc} classes, stride {stride}, {label}"), 15, || {
+                folo_vision::semseg::class_masks(&logits, &[lb]).expect("masks")
             });
         }
     }
