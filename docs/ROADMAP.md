@@ -91,7 +91,8 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   (#1686), semantic segmentation (#1696) and depth (#1700). [One table](VISION.md#vision-tasks) shows where each one
   runs. `folo` commands (#1694) and Python (#1704) have segmentation and pose so far
 - [x] [plots](VISION.md#diagnostic-plots-plots) of runs, evaluations and datasets, and contact sheets of five tasks,
-  drawn in Rust (#1693, #1710). Still open: `folo train` and `folo val` do not write them
+  drawn in Rust (#1693, #1710)
+- [ ] `folo train` and `folo val` write these plots
 - [x] [model ensembles](VISION.md#model-ensembles) (#1708), ConvNeXt backbones and Rich-STA detail for FOLO v2 (#1689),
   and tensor cores by default on tested NVIDIA drivers (#1701)
 - [x] [health checks and Prometheus metrics](SERVER.md#monitoring) in `folo serve` (#1692)

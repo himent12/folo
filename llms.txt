@@ -106,8 +106,8 @@ Fastest path for an agent:
 - [GPU](docs/GPU.md): the wgpu backend, buffer pool and WGSL kernels, adapter selection (`FOLO_GPU_ADAPTER`,
   `FOLO_GPU_BACKEND`), tensor cores (`FOLO_GPU_TENSOR_CORES`) and testing
 - [In the browser](docs/WASM.md): folo-wasm. It covers the build (`scripts/build-wasm.sh`), the JS API
-  (`FoloDetector.load` / `detect`, the /api/predict result shape; `inspectModelTask` names the class for a model of
-  another task, such as `FoloSegmenter`), WebGPU vs wasm-CPU performance and the browser test
+  (`FoloDetector.load` / `detect`, the /api/predict result shape; `inspectModelTask` returns the task of a file,
+  such as `segment` for `FoloSegmenter`), WebGPU vs wasm-CPU performance and the browser test
 - [Native C ABI](docs/FFI.md): `folo-ffi` (`crates/folo-ffi/include/folo.h`), the versioned panic-safe C99/C++ shared
   library (`cdylib` + `rlib`) exposing device discovery, v1/v2 detection, models of other tasks (such as segmentation,
   pose, classification and oriented boxes), preset profiling, tracking (ByteTrack, BoT-SORT, OC-SORT), and export
