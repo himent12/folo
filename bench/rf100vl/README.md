@@ -14,6 +14,7 @@ FOLO: sizes, backbones, recipes, LoRA, box limits and presets.
 | `scoring.py` | pycocotools AP with 500 and 100 boxes, for one dataset |
 | `errors.py` | how much AP50 each kind of error costs |
 | `report.py` | Markdown, JSON and CSV comparison, and the regression check |
+| `box_fit.py` | how tightly boxes fit, and how much of the error two variants share |
 | `cloud_run.py` | split a sweep over rented GPUs and merge the results |
 | `test_*.py`, `fake_folo.py` | tests with a stand-in for `folo`: `python -m unittest discover -s bench/rf100vl` |
 
@@ -143,6 +144,40 @@ missing, or if results do not belong together: made from different data, or from
 since. A variant that only tests also needs the result of the one that trains. The option needs `--variants` and
 `--datasets`, because a run that left no result can only be missed by name.
 `--fail-on-domain-regression 2` also checks each domain.
+
+## How tightly boxes fit
+
+`errors.py` explains AP50. `box_fit.py` explains the rest, from the saved boxes of finished runs and without a GPU:
+
+```sh
+python bench/rf100vl/box_fit.py --data datasets/rf100-vl --variants n,s --datasets probe12
+```
+
+It splits what is missing to 100 AP into three losses that add up:
+
+| loss | the object |
+|---|---|
+| `missed` | has no box of its class at IoU 0.5 |
+| `confidence` | is found, but false alarms have a higher score |
+| `fit` | is found at IoU 0.5, but not at the stricter thresholds |
+
+- **`centre` and `size`** split `fit` into boxes in the wrong place and boxes of the wrong size. Similar values do not mean
+  that both need work: four edges that are off independently also give both, with twice as much size error.
+- **`opposite edges`** shows whether that is the case. It is near 0 for independent edges, positive if whole boxes are too
+  large or too small, and negative if they are shifted.
+- **`order`** is the AP to gain if, among the found objects, the tighter box always had the higher score. It uses the labels,
+  so no model can reach it.
+
+With two variants or more it also compares each pair on the objects that both found:
+
+- **`shared`** near 1 means that both are wrong at the same edges in the same direction. More training of the same kind or a
+  larger model will hardly help there: the labels may be inexact, or both variants have the same flaw. `shuffled` is the same
+  number for objects that do not belong together, and should be near 0.
+- **`boxes`, `confidence` and `both`** are the AP that the first variant gains when these are averaged with the second. It
+  shows how much of the error differs from model to model. It is not a way to run FOLO.
+
+These numbers come from the test images. Use them to understand a result, and test an idea that comes from them on other
+datasets.
 
 ## Results on disk
 

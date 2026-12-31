@@ -76,12 +76,21 @@ def points(value: float | None) -> float | None:
     return None if value is None else value * 100
 
 
+def interval(values: list[float]) -> tuple[float | None, float | None]:
+    """The 95% interval of a mean over datasets. It resamples datasets: it covers which data one tests on, not the seed."""
+    if len(values) < 2:
+        return None, None
+    rng = random.Random(0)
+    draws = sorted(fmean(rng.choices(values, k=len(values))) for _ in range(DRAWS))
+    return draws[int(0.025 * DRAWS)], draws[int(0.975 * DRAWS) - 1]
+
+
 def paired(base: dict[str, dict], other: dict[str, dict], names: list[str]) -> dict:
-    """AP change on the same datasets. The interval resamples datasets: it covers which data one tests on, not the seed."""
+    """AP change on the same datasets."""
     delta = {n: (other[n]["metrics"]["ap"] - base[n]["metrics"]["ap"]) * 100 for n in names}
-    values, rng = list(delta.values()), random.Random(0)
-    draws = sorted(fmean(rng.choices(values, k=len(values))) for _ in range(DRAWS)) if len(values) > 1 else []
-    return {"mean": fmean(values), "low": draws[int(0.025 * DRAWS)] if draws else None, "high": draws[int(0.975 * DRAWS) - 1] if draws else None,
+    values = list(delta.values())
+    low, high = interval(values)
+    return {"mean": fmean(values), "low": low, "high": high,
             "better": sum(d > TIE for d in values), "worse": sum(d < -TIE for d in values), "by_dataset": delta}
 
 
