@@ -34,9 +34,12 @@ pub enum EnsembleFusion {
         /// The suppression rule: plain, DIoU, Soft-NMS or Matrix-NMS.
         #[serde(default)]
         nms_kind: NmsKind,
-        /// Refine each kept box from those that overlap it by more than [`EnsembleConfig::iou`], also if their score is
-        /// not above [`EnsembleConfig::conf`]. [`BoxFusion::Dfl`] works as [`BoxFusion::Vote`] here,
-        /// because the side distributions of the heads are gone by then.
+        /// Refine each box of the result from those it suppressed: they overlap it by more than
+        /// [`EnsembleConfig::iou`] and are not in the result themselves. Boxes with a score that is not above
+        /// [`EnsembleConfig::conf`] count too.
+        ///
+        /// [`BoxFusion::Dfl`] works as [`BoxFusion::Vote`] here, because the side distributions of the heads are gone
+        /// by then. [`BoxFusion::Sebf`] and [`BoxFusion::W2`] are an error with Soft-NMS and Matrix-NMS.
         #[serde(default)]
         box_fusion: BoxFusion,
     },

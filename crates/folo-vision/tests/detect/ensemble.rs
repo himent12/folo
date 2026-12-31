@@ -163,6 +163,37 @@ fn every_box_that_nms_suppresses_refines_the_kept_one() {
 }
 
 #[test]
+fn boxes_of_the_result_do_not_move_onto_each_other() {
+    // IoU 83 / 117 = 0.709 and DIoU 0.697: at `iou` 0.7, DIoU-NMS keeps the second box and Soft-NMS lowers its score.
+    let (left, right) = (det(0., 0., 100., 100., 0.8, 0), det(17., 0., 117., 100., 0.8, 0));
+    let low = 0.8 * (1.0 - 83.0 / 117.0);
+    let at = |kind, boxes, conf| EnsembleConfig { conf, ..cfg(nms(kind, boxes), None) };
+    let pair = [vec![left], vec![right]];
+    for boxes in [BoxFusion::None, BoxFusion::Vote, BoxFusion::Dfl, BoxFusion::Sebf, BoxFusion::W2] {
+        assert_close(&merge(&pair, &at(NmsKind::Diou, boxes, 0.1)), &[left, right]);
+        let soft = at(NmsKind::SoftLinear, boxes, 0.1);
+        if matches!(boxes, BoxFusion::Sebf | BoxFusion::W2) {
+            assert!(merge_ensemble_detections(&pair, &soft).is_err());
+        } else {
+            assert_close(&merge(&pair, &soft), &[left, Detection { score: low, ..right }]);
+        }
+    }
+    for boxes in [BoxFusion::Vote, BoxFusion::Dfl] {
+        // A box that only the left one suppresses moves only that one.
+        let three = [vec![left, det(-3., 0., 97., 100., 0.4, 0)], vec![right]];
+        assert_close(
+            &merge(&three, &at(NmsKind::Diou, boxes, 0.1)),
+            &[det(-1., 0., 99., 100., 0.8, 0), right],
+        );
+        // Soft-NMS takes the second box below `conf`, so it refines the first one.
+        assert_close(
+            &merge(&pair, &at(NmsKind::SoftLinear, boxes, 0.25)),
+            &[det(8.5, 0., 108.5, 100., 0.8, 0)],
+        );
+    }
+}
+
+#[test]
 fn a_single_list_is_ranked_before_the_cut() {
     let dets =
         [vec![det(0., 0., 10., 10., 0.3, 0), det(20., 0., 30., 10., 0.9, 0), det(40., 0., 50., 10., 0.6, 0)]];

@@ -1,9 +1,10 @@
 //! Fusion of the detections several models found in one image.
 
 use super::{EnsembleConfig, EnsembleFusion};
-use crate::boxes::{Xyxy, box_iou};
+use crate::boxes::{IouKind, Xyxy, box_iou, iou};
 use crate::error::Result;
-use crate::nms::{Detection, NmsConfig, nms_detections};
+use crate::fusion::BoxFusion;
+use crate::nms::{Detection, NmsConfig, NmsKind, batched_nms_with_kind, nms_detections};
 
 /// Fuse the detections of several models for one image, `dets[i]` being those of model `i`. The result has the highest
 /// score first.
@@ -62,10 +63,12 @@ pub(super) fn fuse(
                 let weight = cfg.weight(model);
                 dets.iter().filter(usable).map(move |d| (d, weight))
             });
-            let scaled = scaled.map(|(d, weight)| Detection {
-                score: (f64::from(d.score) * (weight / top(d.class))) as f32,
-                ..*d
-            });
+            let scaled: Vec<Detection> = scaled
+                .map(|(d, weight)| {
+                    let score = (f64::from(d.score) * (weight / top(d.class))) as f32;
+                    Detection { score, ..*d }
+                })
+                .collect();
             let nms = NmsConfig {
                 // `cfg.conf` applies below. Boxes under it still refine others.
                 conf: 0.0,
@@ -73,17 +76,49 @@ pub(super) fn fuse(
                 max_det: cfg.max_det,
                 agnostic: cfg.agnostic,
                 fusion: box_fusion,
-                // NMS suppresses above `iou` and the box fusion takes boxes from `fusion_iou` on: the same boxes.
+                // NMS suppresses above `iou`, and the box fusion takes suppressed boxes from `fusion_iou` on.
                 fusion_iou: cfg.iou.next_up().min(1.0),
                 nms_kind,
                 ..NmsConfig::default()
             };
-            nms_detections(&scaled.collect::<Vec<_>>(), &nms)
+            match box_fusion {
+                BoxFusion::Vote | BoxFusion::Dfl => nms_with_voting(&scaled, cfg, nms_kind),
+                BoxFusion::None | BoxFusion::Sebf | BoxFusion::W2 => nms_detections(&scaled, &nms),
+            }
         }
     };
     out.retain(|d| d.score > cfg.conf);
     out.truncate(cfg.max_det);
     out
+}
+
+/// NMS, then each box of the result becomes the average of itself and the boxes it suppressed, weighted by score.
+///
+/// In [`nms_detections`] the kept boxes vote for each other too. After DIoU-NMS and Soft-NMS they can overlap by more
+/// than `iou`, and would then move to the same place.
+fn nms_with_voting(dets: &[Detection], cfg: &EnsembleConfig, kind: NmsKind) -> Vec<Detection> {
+    let boxes: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
+    let scores: Vec<f32> = dets.iter().map(|d| d.score).collect();
+    let classes: Vec<u32> = dets.iter().map(|d| d.class).collect();
+    let mut kept =
+        batched_nms_with_kind(&boxes, &scores, &classes, cfg.iou, cfg.conf, cfg.max_det, cfg.agnostic, kind);
+    kept.retain(|&(_, score)| score > cfg.conf);
+    let mut suppressed = vec![true; dets.len()];
+    kept.iter().for_each(|&(k, _)| suppressed[k] = false);
+    let overlap = if kind == NmsKind::Diou { IouKind::Diou } else { IouKind::Iou };
+    let vote = |&det: &Detection| Weighted { det, model: 0, weight: 1.0 };
+    kept.into_iter()
+        .map(|(k, score)| {
+            let own = &dets[k];
+            let mut votes = Cluster::new(&vote(own));
+            for (d, _) in dets.iter().zip(&suppressed).filter(|&(_, &suppressed)| suppressed) {
+                if (cfg.agnostic || d.class == own.class) && iou(&own.bbox, &d.bbox, overlap) > cfg.iou {
+                    votes.add(&vote(d));
+                }
+            }
+            Detection { bbox: votes.bbox, score, class: own.class }
+        })
+        .collect()
 }
 
 struct Weighted {

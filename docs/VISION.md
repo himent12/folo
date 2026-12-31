@@ -911,8 +911,9 @@ They run one after another, so the time is the sum of theirs plus the fusion. `E
 - `Wbf` is Weighted Boxes Fusion (Solovyev et al. 2021). It gives the results of `weighted_boxes_fusion` with
   `conf_type="box_and_model_avg"` in the Python package `ensemble-boxes` 1.0.9 (`tests/fixtures/fusion/wbf.json`). An
   object that one of two equal models finds keeps half of its score.
-- `Nms` takes every `NmsKind`, so Soft-NMS and Matrix-NMS work across models too. `box_fusion` averages the kept box
-  with those that overlap it by more than `iou`.
+- `Nms` takes every `NmsKind`, so Soft-NMS and Matrix-NMS work across models too. `box_fusion` averages each box of the
+  result with the boxes it suppressed: those that overlap it by more than `iou` and are not in the result themselves.
+  `Sebf` and `W2` need plain or DIoU NMS, as in a `Predictor`.
 - `conf` applies to the fused score. A box enters the fusion when it passes the `conf` of its own model, so open the
   models with a lower `conf` than the ensemble. A model that is unsure can then support what another one found. With
   `Wbf` and two equal models, an object that only one of them finds needs a score above twice the `conf` of the
