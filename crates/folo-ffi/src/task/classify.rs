@@ -1,7 +1,5 @@
 //! Classifiers: the probability of every class for a whole image, and the most likely classes by name.
 
-use std::ffi::CString;
-
 use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_nn::io::{FoloFile, Purpose};
@@ -9,8 +7,8 @@ use folo_vision::Result;
 use folo_vision::classify::{ClassificationResult, FoloClassifier};
 use serde_json::json;
 
-use super::{About, RESULT_BYTES, Source, TaskHandle, TaskNet};
-use crate::error::{FfiError, FfiResult, ensure_ffi, make_cstring};
+use super::{About, RESULT_BYTES, Source, TaskHandle, TaskNet, all_finite, c_name};
+use crate::error::{FfiResult, ensure_ffi};
 use crate::options::ClassifyOptions;
 use crate::results::{Json, write_class};
 use crate::types::{FoloClassifyModel, FoloClassifyResult, HandleTable, alloc_classify_result};
@@ -84,11 +82,6 @@ fn best_classes(scores: &[f32], k: usize) -> Vec<u32> {
     ids
 }
 
-/// A class name for C. A file may hold any string, but a NUL would end this one early.
-fn c_name(name: &str) -> FfiResult<CString> {
-    make_cstring(name.replace('\0', "\u{fffd}"))
-}
-
 pub(crate) fn classify_info_json(handle: &ClassifyHandle) -> FfiResult<String> {
     handle.info_json(|m| json!({ "embed": m.head_config().embed }))
 }
@@ -104,13 +97,7 @@ pub(crate) fn predict_classify(
     handle.predict(source, opts.call(), &top_k, |_, mut found| {
         let [width, height] = found.size;
         let Scores { all, top } = found.objects.pop().expect("one result per image");
-        ensure_ffi!(
-            all.iter().all(|p| p.is_finite()),
-            FfiError::internal(format!(
-                "the scores of the model are not finite numbers: its weights are damaged, or too large for {}",
-                handle.dtype
-            ))
-        );
+        ensure_ffi!(all_finite(&all), handle.not_finite("scores"));
         let mut out = Json::with_capacity(RESULT_BYTES + top.len() * CLASS_BYTES);
         out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
         out.text(",\"top\":[");
@@ -140,10 +127,5 @@ mod tests {
         assert_eq!(best_classes(&scores, 5), engine.top5);
         assert_eq!(best_classes(&scores, 7), [2, 4, 5, 0, 3, 6, 1]);
         assert_eq!(best_classes(&scores, 1), [2]);
-    }
-
-    #[test]
-    fn a_name_with_a_nul_stays_whole() {
-        assert_eq!(c_name("a\0b é").unwrap().to_str().unwrap(), "a\u{fffd}b é");
     }
 }

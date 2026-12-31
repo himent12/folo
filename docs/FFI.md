@@ -9,9 +9,10 @@ It exposes:
 - Loading both v1 (`folo-*`) and v2 (`folo2-*`) `.folo` checkpoints, including quantized CPU `int8` checkpoints.
 - Single-image and batched inference from disk files or borrowed HWC `uint8_t` buffers (RGB, RGBA, BGR and BGRA,
   tightly packed or strided) with full `fast` / `balanced` / `accurate` inference presets and overrides.
-- Instance segmentation (`folo_segment_*`), pose estimation (`folo_pose_*`), image classification (`folo_classify_*`)
-  and oriented boxes (`folo_obb_*`) from the same kinds of input, and `folo_model_inspect_task` to see which kind of
-  model a `.folo` file holds.
+- Instance segmentation (`folo_segment_*`), pose estimation (`folo_pose_*`), image classification
+  (`folo_classify_*`), oriented boxes (`folo_obb_*`), semantic segmentation (`folo_semseg_*`) and depth
+  (`folo_depth_*`) from the same kinds of input, and `folo_model_inspect_task` to see which kind of model a `.folo`
+  file holds.
 - Automatic hardware latency-budget preset profiling (`folo_detector_profile_file` / `folo_detector_profile_rgb`),
   matching `folo profile`.
 - Stateful multi-object tracking (`folo_tracker_*`) with ByteTrack, BoT-SORT or OC-SORT, optionally with the frame's
@@ -45,15 +46,15 @@ flags.
   `*_free` functions do not overwrite them.
 - **Deterministic out-pointers**: every output pointer (`out_*`) is cleared to `NULL` before any fallible work runs.
 - **Opaque handle safety**: `FoloDetector*`, `FoloSegmentModel*`, `FoloPoseModel*`, `FoloClassifyModel*`,
-  `FoloObbModel*` and `FoloTracker*` are opaque handles backed by thread-safe registries using non-reused monotonic
-  tokens. Null, forged, cross-type, or already-freed handles return `FOLO_ERR_INVALID_HANDLE` instead of dereferencing
-  invalid memory, and `folo_detector_free()`, `folo_segment_free()`, `folo_pose_free()`, `folo_classify_free()`,
-  `folo_obb_free()` and `folo_tracker_free()` are safe on `NULL` and double-free. Any thread may use a handle. Calls on
-  the same handle take turns.
+  `FoloObbModel*`, `FoloSemsegModel*`, `FoloDepthModel*` and `FoloTracker*` are opaque handles backed by thread-safe
+  registries using non-reused monotonic tokens. Null, forged, cross-type, or already-freed handles return
+  `FOLO_ERR_INVALID_HANDLE` instead of dereferencing invalid memory, and `folo_detector_free()`,
+  `folo_segment_free()`, `folo_pose_free()`, `folo_classify_free()`, `folo_obb_free()`, `folo_semseg_free()`,
+  `folo_depth_free()` and `folo_tracker_free()` are safe on `NULL` and double-free. Any thread may use a handle. Calls
+  on the same handle take turns.
 - **Caller pixels are only borrowed for the call**: `folo_detector_predict_rgb`, `_rgba`, `_image` and `_batch_rgb`,
-  and `folo_segment_predict_image`, `folo_pose_predict_image`, `folo_classify_predict_image` and
-  `folo_obb_predict_image` check every view first, then read the pixels where they are, without converting the frame to
-  packed RGB first. A model keeps no copy of a frame between calls. On the CPU, reductions by a whole number go through
+  and the `_predict_image` functions of all other kinds of model check every view first, then read the pixels where
+  they are, without converting the frame to packed RGB first. A model keeps no copy of a frame between calls. On the CPU, reductions by a whole number go through
   a small buffer per thread, which can hold all of a tiny frame. On a GPU, a detector writes the frame once, into its
   upload buffer. The other kinds of model make the network input on the CPU and upload only that. All `data_len` bytes,
   row padding included, must be initialized, and no thread may write to them until the call returns: edge refinement on
@@ -66,13 +67,13 @@ flags.
 - **Heap result ownership**:
   - Free `out_json` and `out_task` strings with `folo_string_free()`, predictions with `folo_prediction_free()`, batch
     predictions with `folo_batch_prediction_free()`, the results of the other models with
-    `folo_segment_result_free()`, `folo_pose_result_free()`, `folo_classify_result_free()` and
-    `folo_obb_result_free()`, and track lists with `folo_track_list_free()`.
+    `folo_segment_result_free()`, `folo_pose_result_free()`, `folo_classify_result_free()`, `folo_obb_result_free()`,
+    `folo_semseg_result_free()` and `folo_depth_result_free()`, and track lists with `folo_track_list_free()`.
   - All `*_free` functions safely accept `NULL` and leave `folo_last_error()` untouched. Each non-`NULL` heap result
     pointer must be freed **at most once**. Pass the pointer that the call returned.
   - Do **not** change the pointers, sizes, counts and strides in a result struct. Its `*_free` function needs them to
     release the memory, so lowering `num_detections` to drop objects corrupts the heap. Copy the objects to keep
-    instead. Boxes, keypoints, scores and mask pixels may be changed.
+    instead. Boxes, keypoints, scores and the pixels of masks and maps may be changed.
   - Arrays and the `const char*` fields `json` and `name` inside a result struct are owned by it; do **not** free them
     separately or pass them to `folo_string_free()`.
 
@@ -102,10 +103,10 @@ flags.
   active SIMD/int8 kernel info) and ranked physical `gpu:<n>` adapters (`vulkan` / `dx12` / `metal`, VRAM,
   `shader_f16`, `tensor_cores`).
 - `folo_model_inspect_task(model_path, char** out_task)` — reads `folo.task` without loading the weights: `"detect"`,
-  `"segment"`, `"pose"`, `"classify"`, `"obb"`, or any other name a file may carry, such as `"semseg"` or `"depth"`.
-  Only the header is read, so this is quick for a file of any size. Open the first five with `folo_detector_load`,
-  `folo_segment_load`, `folo_pose_load`, `folo_classify_load` and `folo_obb_load`. Each of those refuses the files of
-  the others.
+  `"segment"`, `"pose"`, `"classify"`, `"obb"`, `"semseg"`, `"depth"`, or any other name a file may carry. Only the
+  header is read, so this is quick for a file of any size. Open these seven with `folo_detector_load`,
+  `folo_segment_load`, `folo_pose_load`, `folo_classify_load`, `folo_obb_load`, `folo_semseg_load` and
+  `folo_depth_load`. Each of those refuses the files of the others.
 - `folo_detector_load(model_path, options_json, FoloDetector** out_detector)` — `options_json` (optional; unknown
   keys rejected) supports:
   - `device`: `"auto"` (default), `"cpu"`, `"gpu"`, `"gpu:<n>"`, `"cuda"`, `"cuda:<n>"`.
@@ -221,8 +222,8 @@ of detection `i` is `x, y, conf` at `keypoints[(i * kpt_count + k) * kpt_stride]
 probability that the keypoint is there, and 1 for models that do not predict it. In `FoloPoseResult.json`, each box has
 its `keypoints` as a list of `[x, y, conf]`.
 
-On a GPU without `detailed_timing`, `inference_ms` of segmentation, pose and oriented boxes only covers handing the work
-to the device, and `postprocess_ms` includes waiting for it.
+On a GPU without `detailed_timing`, `inference_ms` of all these models but classifiers only covers handing the work to
+the device, and `postprocess_ms` includes waiting for it.
 
 ### Image classification
 
@@ -285,12 +286,53 @@ drawing order. All are in image pixels, and corners can lie outside the image. `
 `boxes`, `timing`, `device`, `precision` and `effective`. A box has `class`, `name`, `score`, `cx`, `cy`, `w`, `h`,
 `angle` and `corners` as a list of `[x, y]`.
 
+### Semantic segmentation
+
+- `folo_semseg_load(model_path, options_json, FoloSemsegModel** out_model)` — options as for `folo_detector_load`,
+  without `int8`.
+- `folo_semseg_info_json(model, out_json)` — as for instance segmentation, with `ignore_index` (what the training masks call a
+  pixel without a class) in place of `num_protos`.
+- `folo_semseg_predict_image(model, FoloImageView* image, options_json, out_result)`
+- `folo_semseg_predict_file(model, image_path, options_json, out_result)`
+- `folo_semseg_result_free(result)` / `folo_semseg_free(model)`
+
+`options_json` fields: `imgsz` and `detailed_timing`. The input is always an `imgsz` square.
+
+`FoloSemsegResult.class_map` has one byte for each pixel of the image, row by row without padding:
+`class_map[y * width + x]` is the pixel's class id. Every pixel gets the class with the highest score, so the map never
+holds `ignore_index`. `shares` lists the classes that have pixels, the largest first: `class_id`, `pixels`, `fraction`
+(of the image, 0 to 1) and `name`. `FoloSemsegResult.json` has `image`, `classes` (`class`, `name`, `pixels`,
+`fraction`), `timing`, `device`, `precision` and `effective` (`imgsz`). It leaves out the map.
+
+The map takes time and memory for every pixel of the image. If a coarser map is enough, pass a smaller image.
+
+### Depth
+
+- `folo_depth_load(model_path, options_json, FoloDepthModel** out_model)` — options as for `folo_detector_load`,
+  without `int8`.
+- `folo_depth_info_json(model, out_json)` — as for instance segmentation, with `min_depth` and `max_depth`, the range
+  of the model, in place of `num_protos`. `classes` is empty.
+- `folo_depth_predict_image(model, FoloImageView* image, options_json, out_result)`
+- `folo_depth_predict_file(model, image_path, options_json, out_result)`
+- `folo_depth_result_free(result)` / `folo_depth_free(model)`
+
+`options_json` fields: `imgsz` and `detailed_timing`. The input is always an `imgsz` square.
+
+`FoloDepthResult.depth` has one `float` for each pixel of the image, row by row without padding:
+`depth[y * width + x]` is how far away it is, in the unit of the training data (metres for metric data). `min_depth`,
+`max_depth` and `mean_depth` are those of this map. `FoloDepthResult.json` has `image`, `depth` (`min`, `max`,
+`mean`), `timing`, `device`, `precision` and `effective` (`imgsz`). It leaves out the map.
+
+If a semantic segmentation or depth model gives values that are not finite numbers, because its weights are damaged or
+too large for `f16`, the call fails with `FOLO_ERR_INTERNAL`.
+
 ### How close results are to the Rust API
 
-Detection, segmentation and pose give exactly the results of the Rust API. Classification and oriented boxes scale
-pixels to `[0, 1]` as detection does, and `FoloClassifier::predict` and the Rust `FoloObbModel::predict` round this
-scaling differently in the last bit. Their scores and boxes can therefore differ in the last digits. When two classes or
-boxes are almost equal, or a score is very close to `conf`, this can also change which one is in the result.
+Detection, both kinds of segmentation, pose and depth give exactly the results of the Rust API. Classification and
+oriented boxes scale pixels to `[0, 1]` as detection does, and `FoloClassifier::predict` and the Rust
+`FoloObbModel::predict` round this scaling differently in the last bit. Their scores and boxes can therefore differ
+in the last digits. When two classes or boxes are almost equal, or a score is very close to `conf`, this can also
+change which one is in the result.
 
 ### Tracking & model export
 
@@ -411,5 +453,30 @@ int32_t classify_and_find_ships(const FoloClassifyModel* classifier, const FoloO
     }
     folo_obb_result_free(ships);
     return FOLO_OK;
+}
+```
+
+## Ground and distances of a frame
+
+```c
+/* `semseg` and `depth` come from folo_semseg_load() and folo_depth_load(). `frame` is as above. */
+int32_t road_ahead(const FoloSemsegModel* semseg, const FoloDepthModel* depth, const FoloImageView* frame) {
+    FoloSemsegResult* ground = NULL;
+    int32_t status = folo_semseg_predict_image(semseg, frame, NULL, &ground);
+    if (status != FOLO_OK) return status;
+    for (size_t i = 0; i < ground->num_shares; ++i) {
+        printf("%s: %.1f%% of the image\n", ground->shares[i].name, 100.0 * ground->shares[i].fraction);
+    }
+
+    FoloDepthResult* far = NULL;
+    status = folo_depth_predict_image(depth, frame, NULL, &far);
+    if (status == FOLO_OK) {
+        /* Both maps have the size of the frame, so one index fits both. */
+        size_t middle = (size_t)(frame->height - 1) * frame->width + frame->width / 2;
+        printf("class %u at the bottom, %.1f away\n", ground->class_map[middle], far->depth[middle]);
+    }
+    folo_depth_result_free(far);
+    folo_semseg_result_free(ground);
+    return status;
 }
 ```

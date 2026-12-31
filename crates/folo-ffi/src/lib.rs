@@ -36,27 +36,29 @@ use crate::error::{
 use crate::export::export_model;
 use crate::ingest::{borrow_frame, borrow_image};
 use crate::options::{
-    ClassifyOptions, ExportOptions, LoadOptions, ObbOptions, PredictOptions, ProfileOptions, TaskOptions,
-    TrackerOptions,
+    ClassifyOptions, ExportOptions, LoadOptions, MapOptions, ObbOptions, PredictOptions, ProfileOptions,
+    TaskOptions, TrackerOptions,
 };
 use crate::task::{
-    CLASSIFY_MODELS, OBB_MODELS, POSE_MODELS, SEGMENT_MODELS, Source, TaskHandle, TaskNet,
-    classify_info_json, inspect_task, obb_info_json, pose_info_json, predict_classify, predict_obb,
-    predict_pose, predict_segment, segment_info_json,
+    CLASSIFY_MODELS, DEPTH_MODELS, OBB_MODELS, POSE_MODELS, SEGMENT_MODELS, SEMSEG_MODELS, Source,
+    TaskHandle, TaskNet, classify_info_json, depth_info_json, inspect_task, obb_info_json, pose_info_json,
+    predict_classify, predict_depth, predict_obb, predict_pose, predict_segment, predict_semseg,
+    segment_info_json, semseg_info_json,
 };
 use crate::tracker::{
     TRACKERS, create_tracker, reset_tracker, tracker_kind, update_tracker_handle, update_tracker_pixels,
 };
 use crate::types::{
-    HandleTable, free_batch_prediction, free_classify_result, free_obb_result, free_pose_result,
-    free_prediction, free_segment_result, free_track_list,
+    HandleTable, free_batch_prediction, free_classify_result, free_depth_result, free_obb_result,
+    free_pose_result, free_prediction, free_segment_result, free_semseg_result, free_track_list,
 };
 
 pub use crate::error::FoloStatus;
 pub use crate::types::{
-    FoloBatchPrediction, FoloClassScore, FoloClassifyModel, FoloClassifyResult, FoloDetection, FoloDetector,
-    FoloImageView, FoloMask, FoloMaskFormat, FoloObbDetection, FoloObbModel, FoloObbResult, FoloPixelFormat,
-    FoloPoseModel, FoloPoseResult, FoloPrediction, FoloSegmentModel, FoloSegmentResult, FoloTiming,
+    FoloBatchPrediction, FoloClassScore, FoloClassShare, FoloClassifyModel, FoloClassifyResult,
+    FoloDepthModel, FoloDepthResult, FoloDetection, FoloDetector, FoloImageView, FoloMask, FoloMaskFormat,
+    FoloObbDetection, FoloObbModel, FoloObbResult, FoloPixelFormat, FoloPoseModel, FoloPoseResult,
+    FoloPrediction, FoloSegmentModel, FoloSegmentResult, FoloSemsegModel, FoloSemsegResult, FoloTiming,
     FoloTrackList, FoloTrackedDetection, FoloTracker, FoloTrackerKind,
 };
 
@@ -319,6 +321,26 @@ ffi_free! {
     /// # Safety
     /// `result` must be NULL or a live pointer returned by a `folo_obb_predict_*` function.
     fn folo_obb_result_free(result: *mut FoloObbResult) => unsafe { free_obb_result(result) };
+    /// Frees a [`FoloSemsegModel`] handle. Safe on NULL and double-free safe (monotonic handle registry).
+    ///
+    /// # Safety
+    /// `model` must be NULL or an opaque handle returned by [`folo_semseg_load`].
+    fn folo_semseg_free(model: *mut FoloSemsegModel) => SEMSEG_MODELS.remove(model);
+    /// Frees a [`FoloSemsegResult`] with its arrays and class names. Safe on NULL; non-null pointers must be freed at most once.
+    ///
+    /// # Safety
+    /// `result` must be NULL or a live pointer returned by a `folo_semseg_predict_*` function.
+    fn folo_semseg_result_free(result: *mut FoloSemsegResult) => unsafe { free_semseg_result(result) };
+    /// Frees a [`FoloDepthModel`] handle. Safe on NULL and double-free safe (monotonic handle registry).
+    ///
+    /// # Safety
+    /// `model` must be NULL or an opaque handle returned by [`folo_depth_load`].
+    fn folo_depth_free(model: *mut FoloDepthModel) => DEPTH_MODELS.remove(model);
+    /// Frees a [`FoloDepthResult`] with its depths. Safe on NULL; non-null pointers must be freed at most once.
+    ///
+    /// # Safety
+    /// `result` must be NULL or a live pointer returned by a `folo_depth_predict_*` function.
+    fn folo_depth_result_free(result: *mut FoloDepthResult) => unsafe { free_depth_result(result) };
 }
 
 ffi_out_fns! {
@@ -436,7 +458,8 @@ ffi_out_fns! {
         })
     };
     /// Reads `folo.task` of a `.folo` file without loading its weights: `"detect"`, `"segment"`, `"pose"`,
-    /// `"classify"`, `"obb"` or another name. Free `*out_task` at most once with [`folo_string_free`].
+    /// `"classify"`, `"obb"`, `"semseg"`, `"depth"` or another name.
+    /// Free `*out_task` at most once with [`folo_string_free`].
     ///
     /// # Safety
     /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
@@ -587,6 +610,78 @@ ffi_out_fns! {
     /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloObbResult`.
     fn folo_obb_predict_file(model: *const FoloObbModel, image_path: *const c_char, options_json: *const c_char) -> (out_result: *mut *mut FoloObbResult) => {
         predict_task(&*OBB_MODELS.lookup(model)?, image_file(image_path), options_json, ObbOptions::parse, predict_obb)
+    };
+    /// Loads a `.folo` semantic segmentation model for inference. Free with [`folo_semseg_free`].
+    ///
+    /// # Safety
+    /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloSemsegModel`.
+    fn folo_semseg_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloSemsegModel) => {
+        load_task(&SEMSEG_MODELS, model_path, options_json)
+    };
+    /// Returns semantic segmentation model metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_semseg_info_json(model: *const FoloSemsegModel) -> (out_json: *mut *mut c_char) => {
+        alloc_owned_cstring(semseg_info_json(&*SEMSEG_MODELS.lookup(model)?)?)
+    };
+    /// Gives every pixel of a borrowed [`FoloImageView`] a class.
+    /// Free `*out_result` at most once with [`folo_semseg_result_free`].
+    ///
+    /// # Safety
+    /// - `image` must be as for [`folo_detector_predict_image`].
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloSemsegResult`.
+    fn folo_semseg_predict_image(model: *const FoloSemsegModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloSemsegResult) => {
+        predict_task(&*SEMSEG_MODELS.lookup(model)?, pixels(image), options_json, MapOptions::parse, predict_semseg)
+    };
+    /// Gives every pixel of an image file on disk a class.
+    /// Free `*out_result` at most once with [`folo_semseg_result_free`].
+    ///
+    /// # Safety
+    /// - `image_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloSemsegResult`.
+    fn folo_semseg_predict_file(model: *const FoloSemsegModel, image_path: *const c_char, options_json: *const c_char) -> (out_result: *mut *mut FoloSemsegResult) => {
+        predict_task(&*SEMSEG_MODELS.lookup(model)?, image_file(image_path), options_json, MapOptions::parse, predict_semseg)
+    };
+    /// Loads a `.folo` depth model for inference. Free with [`folo_depth_free`].
+    ///
+    /// # Safety
+    /// - `model_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_model` must be a valid, aligned, writable pointer to `*mut FoloDepthModel`.
+    fn folo_depth_load(model_path: *const c_char, options_json: *const c_char) -> (out_model: *mut *mut FoloDepthModel) => {
+        load_task(&DEPTH_MODELS, model_path, options_json)
+    };
+    /// Returns depth model metadata as JSON. Free `*out_json` at most once with [`folo_string_free`].
+    ///
+    /// # Safety
+    /// `out_json` must be a valid, aligned, writable pointer to `*mut c_char`.
+    fn folo_depth_info_json(model: *const FoloDepthModel) -> (out_json: *mut *mut c_char) => {
+        alloc_owned_cstring(depth_info_json(&*DEPTH_MODELS.lookup(model)?)?)
+    };
+    /// Measures how far away every pixel of a borrowed [`FoloImageView`] is.
+    /// Free `*out_result` at most once with [`folo_depth_result_free`].
+    ///
+    /// # Safety
+    /// - `image` must be as for [`folo_detector_predict_image`].
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloDepthResult`.
+    fn folo_depth_predict_image(model: *const FoloDepthModel, image: *const FoloImageView, options_json: *const c_char) -> (out_result: *mut *mut FoloDepthResult) => {
+        predict_task(&*DEPTH_MODELS.lookup(model)?, pixels(image), options_json, MapOptions::parse, predict_depth)
+    };
+    /// Measures how far away every pixel of an image file on disk is.
+    /// Free `*out_result` at most once with [`folo_depth_result_free`].
+    ///
+    /// # Safety
+    /// - `image_path` must be a valid NUL-terminated UTF-8 C string.
+    /// - `options_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+    /// - `out_result` must be a valid, aligned, writable pointer to `*mut FoloDepthResult`.
+    fn folo_depth_predict_file(model: *const FoloDepthModel, image_path: *const c_char, options_json: *const c_char) -> (out_result: *mut *mut FoloDepthResult) => {
+        predict_task(&*DEPTH_MODELS.lookup(model)?, image_file(image_path), options_json, MapOptions::parse, predict_depth)
     };
     /// Creates a ByteTrack multi-object tracker handle. Free with [`folo_tracker_free`].
     ///

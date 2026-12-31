@@ -3,8 +3,9 @@
  *
  * Versioned, panic-safe C99/C++ interface to FOLO's Rust engine: object
  * detection, instance segmentation, pose estimation, image classification,
- * oriented boxes, hardware preset profiling, multi-object tracking (ByteTrack,
- * BoT-SORT, OC-SORT) and model export.
+ * oriented boxes, semantic segmentation, depth estimation, hardware preset
+ * profiling, multi-object tracking (ByteTrack, BoT-SORT, OC-SORT) and model
+ * export.
  *
  * Conventions:
  * - Every function returning int32_t returns FOLO_OK (0) on success and a
@@ -16,20 +17,22 @@
  * - Output pointer parameters (`out_*`) are always set to NULL on failure.
  * - Opaque handle cleanup (`folo_detector_free`, `folo_segment_free`,
  *   `folo_pose_free`, `folo_classify_free`, `folo_obb_free`,
- *   `folo_tracker_free`) is safe on NULL, double-free, and subsequent
- *   use-after-free (returns FOLO_ERR_INVALID_HANDLE).
+ *   `folo_semseg_free`, `folo_depth_free`, `folo_tracker_free`) is safe on NULL,
+ *   double-free, and subsequent use-after-free (returns
+ *   FOLO_ERR_INVALID_HANDLE).
  * - Heap-allocated result pointers (`char*`, `FoloPrediction*`,
  *   `FoloBatchPrediction*`, `FoloSegmentResult*`, `FoloPoseResult*`,
- *   `FoloClassifyResult*`, `FoloObbResult*`, `FoloTrackList*`) are NULL-safe and
- *   must be freed at most once with their matching `*_free` function. Pass the
- *   pointer that the call returned.
+ *   `FoloClassifyResult*`, `FoloObbResult*`, `FoloSemsegResult*`,
+ *   `FoloDepthResult*`, `FoloTrackList*`) are NULL-safe and must be freed at most
+ *   once with their matching `*_free` function. Pass the pointer that the call
+ *   returned.
  * - Do not change the pointers, sizes, counts and strides in a result struct:
  *   its `*_free` function needs them to release the memory. To drop objects,
- *   copy the ones to keep. Boxes, keypoints, scores and mask pixels may be
- *   changed.
- * - The `json` member of a result struct, and the `name` of a FoloClassScore,
- *   are `const char*` owned by that result; do NOT pass them to
- *   folo_string_free().
+ *   copy the ones to keep. Boxes, keypoints, scores and the pixels of masks and
+ *   maps may be changed.
+ * - The `json` member of a result struct, and the `name` of a FoloClassScore or
+ *   a FoloClassShare, are `const char*` owned by that result; do NOT pass them
+ *   to folo_string_free().
  * - Symbols, enum values and structs are only ever added within one
  *   FOLO_ABI_VERSION. Existing ones keep their layout and meaning.
  */
@@ -116,6 +119,12 @@ typedef struct FoloClassifyModel FoloClassifyModel;
 
 /** Opaque handle to a loaded oriented-box detector (`folo.task` is "obb"). */
 typedef struct FoloObbModel FoloObbModel;
+
+/** Opaque handle to a loaded semantic segmentation model (`folo.task` is "semseg"). */
+typedef struct FoloSemsegModel FoloSemsegModel;
+
+/** Opaque handle to a loaded depth model (`folo.task` is "depth"). */
+typedef struct FoloDepthModel FoloDepthModel;
 
 /** Opaque handle to a multi-object tracker. */
 typedef struct FoloTracker FoloTracker;
@@ -290,6 +299,52 @@ typedef struct FoloObbResult {
     const char* json;
 } FoloObbResult;
 
+/** How much of an image one class covers. */
+typedef struct FoloClassShare {
+    uint32_t class_id;
+    /** Number of pixels of the class, and their part of the image in (0, 1]. */
+    uint64_t pixels;
+    double fraction;
+    /** Class name (owned by the FoloSemsegResult; do not free separately). */
+    const char* name;
+} FoloClassShare;
+
+/** The class of every pixel of one image (free with folo_semseg_result_free). */
+typedef struct FoloSemsegResult {
+    /** Size of the image and of `class_map`. */
+    uint32_t width;
+    uint32_t height;
+    /** Class id of each of the `width * height` pixels: `class_map[y * width + x]`. */
+    uint8_t* class_map;
+    size_t class_map_len;
+    /** The classes that have pixels, the largest first, equal ones by id. */
+    FoloClassShare* shares;
+    size_t num_shares;
+    FoloTiming timing;
+    /** Full JSON response (owned by this FoloSemsegResult; do not free separately). */
+    const char* json;
+} FoloSemsegResult;
+
+/** The depth of every pixel of one image (free with folo_depth_result_free). */
+typedef struct FoloDepthResult {
+    /** Size of the image and of `depth`. */
+    uint32_t width;
+    uint32_t height;
+    /**
+     * Depth of each of the `width * height` pixels, `depth[y * width + x]`, in
+     * the unit of the training data (metres for metric data).
+     */
+    float* depth;
+    size_t depth_len;
+    /** The smallest and the largest value in `depth`, and the mean of all. */
+    float min_depth;
+    float max_depth;
+    float mean_depth;
+    FoloTiming timing;
+    /** Full JSON response (owned by this FoloDepthResult; do not free separately). */
+    const char* json;
+} FoloDepthResult;
+
 /** One active tracked object. */
 typedef struct FoloTrackedDetection {
     uint64_t track_id;
@@ -364,7 +419,7 @@ int32_t folo_devices_json(char** out_json);
 /**
  * Reads the task of a `.folo` file without loading its weights, to choose the
  * function that loads it: "detect" (folo_detector_load()), "segment", "pose",
- * "classify", "obb" (folo_<task>_load()) or another name.
+ * "classify", "obb", "semseg", "depth" (folo_<task>_load()) or another name.
  * Free `*out_task` with folo_string_free().
  */
 int32_t folo_model_inspect_task(
@@ -741,6 +796,99 @@ int32_t folo_obb_predict_file(
 
 /** Frees a FoloObbResult with its boxes. Safe on NULL; each non-NULL pointer must be freed at most once. */
 void folo_obb_result_free(FoloObbResult* result);
+
+/* -------------------------------------------------------------------------- */
+/* Semantic segmentation                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Loads a `.folo` semantic segmentation model for inference. `options_json` is
+ * as for folo_detector_load(), without precision "int8".
+ */
+int32_t folo_semseg_load(
+    const char* model_path,
+    const char* options_json,
+    FoloSemsegModel** out_model
+);
+
+/**
+ * Returns model metadata as JSON (arch, family, task, device, precision, imgsz,
+ * classes, ignore_index, ...). Free `*out_json` with folo_string_free().
+ */
+int32_t folo_semseg_info_json(const FoloSemsegModel* model, char** out_json);
+
+/** Frees a FoloSemsegModel handle. Safe on NULL and double-free safe. */
+void folo_semseg_free(FoloSemsegModel* model);
+
+/**
+ * Gives every pixel of a borrowed FoloImageView a class.
+ *
+ * `options_json` may be NULL or empty for defaults. Supported JSON fields:
+ * `imgsz` (the model's), `detailed_timing`.
+ *
+ * Fails with FOLO_ERR_INTERNAL if the scores of the model are not finite
+ * numbers: its weights are damaged, or too large for f16.
+ */
+int32_t folo_semseg_predict_image(
+    const FoloSemsegModel* model,
+    const FoloImageView* image,
+    const char* options_json,
+    FoloSemsegResult** out_result
+);
+
+/** folo_semseg_predict_image() for an image file on disk. */
+int32_t folo_semseg_predict_file(
+    const FoloSemsegModel* model,
+    const char* image_path,
+    const char* options_json,
+    FoloSemsegResult** out_result
+);
+
+/** Frees a FoloSemsegResult with its arrays and class names. Safe on NULL; each non-NULL pointer must be freed at most once. */
+void folo_semseg_result_free(FoloSemsegResult* result);
+
+/* -------------------------------------------------------------------------- */
+/* Depth estimation                                                           */
+/* -------------------------------------------------------------------------- */
+
+/** Loads a `.folo` depth model for inference. `options_json` is as for folo_semseg_load(). */
+int32_t folo_depth_load(
+    const char* model_path,
+    const char* options_json,
+    FoloDepthModel** out_model
+);
+
+/**
+ * Returns model metadata as JSON (arch, family, task, device, precision, imgsz,
+ * min_depth, max_depth, ...). Free `*out_json` with folo_string_free().
+ */
+int32_t folo_depth_info_json(const FoloDepthModel* model, char** out_json);
+
+/** Frees a FoloDepthModel handle. Safe on NULL and double-free safe. */
+void folo_depth_free(FoloDepthModel* model);
+
+/**
+ * Measures how far away every pixel of a borrowed FoloImageView is. Every depth
+ * is between `min_depth` and `max_depth` of folo_depth_info_json(). Options and
+ * errors are those of folo_semseg_predict_image().
+ */
+int32_t folo_depth_predict_image(
+    const FoloDepthModel* model,
+    const FoloImageView* image,
+    const char* options_json,
+    FoloDepthResult** out_result
+);
+
+/** folo_depth_predict_image() for an image file on disk. */
+int32_t folo_depth_predict_file(
+    const FoloDepthModel* model,
+    const char* image_path,
+    const char* options_json,
+    FoloDepthResult** out_result
+);
+
+/** Frees a FoloDepthResult with its depths. Safe on NULL; each non-NULL pointer must be freed at most once. */
+void folo_depth_result_free(FoloDepthResult* result);
 
 /* -------------------------------------------------------------------------- */
 /* Multi-object trackers                                                      */

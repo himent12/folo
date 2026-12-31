@@ -134,6 +134,27 @@ class CFoloObbResult(ctypes.Structure):
     ]
 
 
+class CFoloClassShare(ctypes.Structure):
+    """Matches ``struct FoloClassShare`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [("class_id", _c_u32), ("pixels", _c_u64), ("fraction", _c_f64), ("name", _c_cp)]
+
+
+class CFoloSemsegResult(ctypes.Structure):
+    """Matches ``struct FoloSemsegResult`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("width", _c_u32), ("height", _c_u32), ("class_map", ctypes.POINTER(ctypes.c_uint8)), ("class_map_len", _c_sz),
+        ("shares", ctypes.POINTER(CFoloClassShare)), ("num_shares", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
+    ]
+
+
+class CFoloDepthResult(ctypes.Structure):
+    """Matches ``struct FoloDepthResult`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("width", _c_u32), ("height", _c_u32), ("depth", ctypes.POINTER(_c_f32)), ("depth_len", _c_sz),
+        ("min_depth", _c_f32), ("max_depth", _c_f32), ("mean_depth", _c_f32), ("timing", CFoloTiming), ("json", _c_cp),
+    ]
+
+
 def _platform_lib_name() -> str:
     return {"win32": "folo_ffi.dll", "darwin": "libfolo_ffi.dylib"}.get(sys.platform, "libfolo_ffi.so")
 
@@ -237,9 +258,11 @@ class FoloLib:
         )
         p_seg, p_pose = ctypes.POINTER(CFoloSegmentResult), ctypes.POINTER(CFoloPoseResult)
         p_cls, p_obb = ctypes.POINTER(CFoloClassifyResult), ctypes.POINTER(CFoloObbResult)
+        p_sem, p_dep = ctypes.POINTER(CFoloSemsegResult), ctypes.POINTER(CFoloDepthResult)
         pp_pred, pp_batch, pp_trk = ctypes.POINTER(p_pred), ctypes.POINTER(p_batch), ctypes.POINTER(p_trk)
         pp_seg, pp_pose = ctypes.POINTER(p_seg), ctypes.POINTER(p_pose)
         pp_cls, pp_obb = ctypes.POINTER(p_cls), ctypes.POINTER(p_obb)
+        pp_sem, pp_dep = ctypes.POINTER(p_sem), ctypes.POINTER(p_dep)
         specs = (
             ("folo_abi_version", [], u32), ("folo_version", [], cp),
             ("folo_last_error", [], cp), ("folo_last_error_code", [], cp),
@@ -271,6 +294,12 @@ class FoloLib:
             ("folo_obb_load", [cp, cp, p_vp], i32), ("folo_obb_info_json", [vp, p_vp], i32),
             ("folo_obb_free", [vp], None), ("folo_obb_predict_image", [vp, p_img, cp, pp_obb], i32),
             ("folo_obb_predict_file", [vp, cp, cp, pp_obb], i32), ("folo_obb_result_free", [p_obb], None),
+            ("folo_semseg_load", [cp, cp, p_vp], i32), ("folo_semseg_info_json", [vp, p_vp], i32),
+            ("folo_semseg_free", [vp], None), ("folo_semseg_predict_image", [vp, p_img, cp, pp_sem], i32),
+            ("folo_semseg_predict_file", [vp, cp, cp, pp_sem], i32), ("folo_semseg_result_free", [p_sem], None),
+            ("folo_depth_load", [cp, cp, p_vp], i32), ("folo_depth_info_json", [vp, p_vp], i32),
+            ("folo_depth_free", [vp], None), ("folo_depth_predict_image", [vp, p_img, cp, pp_dep], i32),
+            ("folo_depth_predict_file", [vp, cp, cp, pp_dep], i32), ("folo_depth_result_free", [p_dep], None),
             ("folo_tracker_new_kind", [i32, cp, p_vp], i32),
             ("folo_tracker_update_pixels", [vp, p_det, sz, p_img, pp_trk], i32),
         )
