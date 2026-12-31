@@ -352,6 +352,77 @@ fn rotated_boxes_of_any_size_keep_their_tracks() {
     }
 }
 
+/// Nothing is rounded on the way through a tracker: a still box reaches the highest threshold and stays as it is.
+#[test]
+fn still_rotated_boxes_do_not_change_at_all() {
+    let mut rng = Random(3);
+    // Small boxes far from the origin, very long ones, a square, and random ones with sides from 0.001 to 100,000.
+    let mut boxes = vec![
+        ObbBox::new(500.0, 500.0, 45.3, 13.1, 0.0),
+        ObbBox::new(8192.0, 8192.0, 0.001, 0.001, 0.0),
+        ObbBox::new(0.0, 0.0, 4096.0, 0.001, 0.0),
+        ObbBox::new(1.0, 1.0, 16384.0, 0.001, 0.0),
+        ObbBox::new(0.0, 0.0, 100_000.0, 0.001, -0.02),
+        ObbBox::new(0.0, 0.0, 100_000.0, 0.001, -0.8),
+        ObbBox::new(40.0, 40.0, 9.3, 9.3, 1.0),
+    ];
+    boxes.extend((0..300).map(|_| {
+        let [w, h] = [(); 2].map(|_| 10f32.powf(rng.between(-2.99, 5.0)));
+        ObbBox::new(rng.between(-9000.0, 9000.0), rng.between(0.0, 9000.0), w, h, rng.between(-4.0, 4.0))
+    }));
+    let half_turn = std::f64::consts::PI;
+    let same = |got: ObbBox, b: ObbBox| {
+        let (long, short) = (b.w.max(b.h), b.w.min(b.h));
+        // An angle in range stays the same, unless the short side came first. Others are rounded once.
+        let kept = b.w > b.h && (-FRAC_PI_2..FRAC_PI_2).contains(&b.angle);
+        let (from, period) = match b.w.total_cmp(&b.h) {
+            std::cmp::Ordering::Less => (b.angle as f64 + half_turn / 2.0, half_turn),
+            std::cmp::Ordering::Equal => (b.angle as f64, half_turn / 2.0),
+            std::cmp::Ordering::Greater => (b.angle as f64, half_turn),
+        };
+        let turns = (got.angle as f64 - from) / period;
+        [got.cx, got.cy, got.w, got.h] == [b.cx, b.cy, long, short]
+            && if kept { got.angle == b.angle } else { (turns - turns.round()).abs() * period < 1e-7 }
+    };
+    for mut cfg in all() {
+        cfg.shared_mut().match_iou = 1.0;
+        for b in &boxes {
+            let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
+            for _ in 0..4 {
+                let now = tracker.update(&[turned(*b, 1.0, 0)]);
+                for tracks in [now, tracker.forecast(1, false)] {
+                    assert_eq!(tracks.iter().map(|t| t.track_id).collect::<Vec<_>>(), [1], "{cfg:?} {b:?}");
+                    assert!(same(tracks[0].bbox, *b), "{cfg:?} {b:?} {:?}", tracks[0].bbox);
+                }
+            }
+        }
+    }
+}
+
+/// Boxes whose corners are beyond the end of `f32` break nothing, and other tracks go on.
+#[test]
+fn enormous_rotated_boxes_do_no_harm() {
+    let mut rng = Random(4);
+    for cfg in all() {
+        for _ in 0..300 {
+            let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
+            for x in [40.0, 42.0, 44.0, 46.0, 48.0, 50.0] {
+                let mut dets = vec![turned(ObbBox::new(x, 40.0, 30.0, 10.0, 0.3), 0.95, 0)];
+                dets.extend((0..3).map(|_| {
+                    // Of any size, or so near to the end that the corners are beyond it.
+                    let [cx, cy, w, h] = [(); 4].map(|_| {
+                        let least = if rng.unit() < 0.5 { -2.9 } else { 37.8 };
+                        10f32.powf(rng.between(least, 38.5))
+                    });
+                    turned(ObbBox::new(cx + 1000.0, cy, w, h, rng.between(-4.0, 4.0)), 0.9, 0)
+                }));
+                let tracks = tracker.update(&dets);
+                assert!(tracks.iter().any(|t| t.track_id == 1 && t.bbox.cx < 60.0), "{cfg:?} {tracks:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn rotated_tracks_do_not_depend_on_where_the_scene_points() {
     for seed in 1..=4 {

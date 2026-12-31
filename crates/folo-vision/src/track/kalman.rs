@@ -38,17 +38,72 @@ pub(crate) trait BoxFilter: Clone {
     }
 }
 
+/// A filter for the center and the sides of a box, `[cx, cy, w, h]`. It is the [`BoxFilter`] of upright boxes, and
+/// [`super::turned::Turning`] adds an angle to it. Nothing here goes through `f32`, so a box that stays the same keeps
+/// its exact size.
+pub(crate) trait SidesFilter: Clone {
+    fn start(b: [f64; 4]) -> Self;
+
+    /// [`BoxFilter::predict`].
+    fn step(&mut self, coasting: bool);
+
+    /// [`BoxFilter::update`].
+    fn correct(&mut self, b: [f64; 4]);
+
+    fn sides(&self) -> [f64; 4];
+
+    /// [`BoxFilter::velocity`].
+    fn drift(&self) -> (f32, f32);
+}
+
+impl<F: SidesFilter> BoxFilter for F {
+    type Shape = Xyxy;
+
+    #[inline]
+    fn from_bbox(b: Xyxy) -> Self {
+        F::start(center_size(b))
+    }
+
+    #[inline]
+    fn predict(&mut self, coasting: bool) {
+        self.step(coasting);
+    }
+
+    #[inline]
+    fn update(&mut self, b: Xyxy) {
+        self.correct(center_size(b));
+    }
+
+    #[inline]
+    fn bbox(&self) -> Xyxy {
+        let [cx, cy, w, h] = self.sides();
+        Xyxy::new((cx - 0.5 * w) as f32, (cy - 0.5 * h) as f32, (cx + 0.5 * w) as f32, (cy + 0.5 * h) as f32)
+    }
+
+    #[inline]
+    fn velocity(&self) -> (f32, f32) {
+        self.drift()
+    }
+}
+
 /// A filter whose state moves with the camera.
 pub(crate) trait Warp {
     /// `along` is the direction of the box's sides, 0 for an upright box.
     fn warp(&mut self, warp: &AffineWarp, along: f64);
 }
 
+/// `[cx, cy, w, h]` of an upright box.
 #[inline]
-fn bbox_to_xyah(b: Xyxy) -> [f64; 4] {
+fn center_size(b: Xyxy) -> [f64; 4] {
     let w = (b.x2 as f64 - b.x1 as f64).max(1e-3);
     let h = (b.y2 as f64 - b.y1 as f64).max(1e-3);
-    [b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h, w / h, h]
+    [b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h, w, h]
+}
+
+/// `[cx, cy, w / h, h]`, as ByteTrack's filter sees a box.
+#[inline]
+fn xyah([cx, cy, w, h]: [f64; 4]) -> [f64; 4] {
+    [cx, cy, w / h, h]
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,17 +165,15 @@ pub(crate) struct KalmanXyah<const LONGEST: u64> {
     dims: [Kalman1D; 4],
 }
 
-impl<const LONGEST: u64> BoxFilter for KalmanXyah<LONGEST> {
-    type Shape = Xyxy;
-
-    fn from_bbox(b: Xyxy) -> Self {
-        let xyah = bbox_to_xyah(b);
+impl<const LONGEST: u64> SidesFilter for KalmanXyah<LONGEST> {
+    fn start(b: [f64; 4]) -> Self {
+        let xyah = xyah(b);
         let (sp, sv) = (2.0 * STD_WEIGHT_POS * xyah[3], 10.0 * STD_WEIGHT_VEL * xyah[3]);
         let stds = [(sp, sv), (sp, sv), (1e-2, 1e-5), (sp, sv)];
         Self { dims: std::array::from_fn(|i| Kalman1D::new(xyah[i], stds[i].0, stds[i].1)) }
     }
 
-    fn predict(&mut self, coasting: bool) {
+    fn step(&mut self, coasting: bool) {
         if coasting || self.dims[3].pos + self.dims[3].vel <= 1e-3 {
             self.dims[3].vel = 0.0;
         }
@@ -133,8 +186,8 @@ impl<const LONGEST: u64> BoxFilter for KalmanXyah<LONGEST> {
         self.dims[2].pos = self.dims[2].pos.max(Self::LEAST_RATIO);
     }
 
-    fn update(&mut self, b: Xyxy) {
-        let xyah = bbox_to_xyah(b);
+    fn correct(&mut self, b: [f64; 4]) {
+        let xyah = xyah(b);
         let r = STD_WEIGHT_POS * self.dims[3].pos.max(1.0);
         for ((d, z), std) in self.dims.iter_mut().zip(xyah).zip([r, r, 1e-1, r]) {
             d.update(z, std);
@@ -143,15 +196,15 @@ impl<const LONGEST: u64> BoxFilter for KalmanXyah<LONGEST> {
         self.dims[2].pos = self.dims[2].pos.max(Self::LEAST_RATIO);
     }
 
-    fn bbox(&self) -> Xyxy {
+    #[inline]
+    fn sides(&self) -> [f64; 4] {
         let h = self.dims[3].pos.max(1e-3);
         let w = (self.dims[2].pos.max(Self::LEAST_RATIO) * h).max(1e-3);
-        let (cx, cy) = (self.dims[0].pos, self.dims[1].pos);
-        Xyxy::new((cx - 0.5 * w) as f32, (cy - 0.5 * h) as f32, (cx + 0.5 * w) as f32, (cy + 0.5 * h) as f32)
+        [self.dims[0].pos, self.dims[1].pos, w, h]
     }
 
     #[inline]
-    fn velocity(&self) -> (f32, f32) {
+    fn drift(&self) -> (f32, f32) {
         (self.dims[0].vel as f32, self.dims[1].vel as f32)
     }
 }
@@ -184,7 +237,7 @@ impl KalmanBox {
         }
         let alpha = trust.clamp(0.0, 1.0) as f64;
         let inv = 1.0 - alpha;
-        let p = bbox_to_xyah(prior);
+        let p = xyah(center_size(prior));
         for i in 0..4 {
             let v = inv * self.dims[i].pos + alpha * p[i];
             self.dims[i].pos = if i >= 2 { v.max(1e-3) } else { v };
@@ -293,21 +346,6 @@ impl Kalman2D {
     }
 }
 
-pub(super) fn center_size(b: Xyxy) -> ([f64; 2], [f64; 2]) {
-    let w = (b.x2 as f64 - b.x1 as f64).max(1e-3);
-    let h = (b.y2 as f64 - b.y1 as f64).max(1e-3);
-    ([b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h], [w, h])
-}
-
-pub(super) fn from_center_size(c: [f64; 2], w: f64, h: f64) -> Xyxy {
-    Xyxy::new(
-        (c[0] - 0.5 * w) as f32,
-        (c[1] - 0.5 * h) as f32,
-        (c[0] + 0.5 * w) as f32,
-        (c[1] + 0.5 * h) as f32,
-    )
-}
-
 /// BoT-SORT's filter for upright boxes, where the center is less certain along the longer side.
 pub(crate) type KalmanXywh = KalmanSides<false>;
 
@@ -340,20 +378,18 @@ impl<const TURNED: bool> KalmanSides<TURNED> {
     }
 }
 
-impl<const TURNED: bool> BoxFilter for KalmanSides<TURNED> {
-    type Shape = Xyxy;
-
-    fn from_bbox(b: Xyxy) -> Self {
-        let (c, wh) = center_size(b);
+impl<const TURNED: bool> SidesFilter for KalmanSides<TURNED> {
+    fn start([cx, cy, w, h]: [f64; 4]) -> Self {
+        let wh = [w, h];
         let stds = |v: [f64; 2]| (v.map(|s| 2.0 * STD_WEIGHT_POS * s), v.map(|s| 10.0 * STD_WEIGHT_VEL * s));
         let ((cp, cv), (sp, sv)) = (stds(Self::around(wh)), stds(wh));
         KalmanSides {
-            center: Kalman2D::new(c, cp, cv),
+            center: Kalman2D::new([cx, cy], cp, cv),
             size: std::array::from_fn(|i| Kalman1D::new(wh[i], sp[i], sv[i])),
         }
     }
 
-    fn predict(&mut self, coasting: bool) {
+    fn step(&mut self, coasting: bool) {
         for d in &mut self.size {
             if coasting || d.pos + d.vel <= 1e-3 {
                 d.vel = 0.0;
@@ -369,21 +405,22 @@ impl<const TURNED: bool> BoxFilter for KalmanSides<TURNED> {
         self.keep_positive();
     }
 
-    fn update(&mut self, b: Xyxy) {
-        let ((c, wh), extent) = (center_size(b), self.extent());
+    fn correct(&mut self, [cx, cy, w, h]: [f64; 4]) {
+        let (wh, extent) = ([w, h], self.extent());
         let r = extent.map(|s| STD_WEIGHT_POS * s);
-        self.center.update(c, Self::around(extent).map(|s| STD_WEIGHT_POS * s));
+        self.center.update([cx, cy], Self::around(extent).map(|s| STD_WEIGHT_POS * s));
         for (i, d) in self.size.iter_mut().enumerate() {
             d.update(wh[i], r[i]);
         }
         self.keep_positive();
     }
 
-    fn bbox(&self) -> Xyxy {
-        from_center_size(self.center.pos, self.size[0].pos.max(1e-3), self.size[1].pos.max(1e-3))
+    fn sides(&self) -> [f64; 4] {
+        let [cx, cy] = self.center.pos;
+        [cx, cy, self.size[0].pos.max(1e-3), self.size[1].pos.max(1e-3)]
     }
 
-    fn velocity(&self) -> (f32, f32) {
+    fn drift(&self) -> (f32, f32) {
         (self.center.vel[0] as f32, self.center.vel[1] as f32)
     }
 }
@@ -397,28 +434,36 @@ impl<const TURNED: bool> Warp for KalmanSides<TURNED> {
     }
 }
 
-/// SORT's filter over `(cx, cy, s, r)`, area and aspect ratio, with fixed noise in pixels. The ratio has no velocity.
+/// OC-SORT's filter for upright boxes.
+pub(crate) type KalmanSort = KalmanArea<1_000_000>;
+
+/// OC-SORT's filter for rotated boxes, which can be long and thin.
+pub(crate) type KalmanLongSort = KalmanArea<1_000_000_000_000>;
+
+/// SORT's filter over `(cx, cy, s, r)`, area and aspect ratio, with fixed noise in pixels. The ratio has no velocity. A
+/// box that is over `LONGEST` times as high as it is wide gets wider.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct KalmanSort {
+pub(crate) struct KalmanArea<const LONGEST: u64> {
     center: Kalman2D,
     area: Kalman1D,
     ratio: Kalman1D,
 }
 
-impl BoxFilter for KalmanSort {
-    type Shape = Xyxy;
+impl<const LONGEST: u64> KalmanArea<LONGEST> {
+    const LEAST_RATIO: f64 = 1.0 / LONGEST as f64;
+}
 
-    fn from_bbox(b: Xyxy) -> Self {
-        let (c, [w, h]) = center_size(b);
+impl<const LONGEST: u64> SidesFilter for KalmanArea<LONGEST> {
+    fn start([cx, cy, w, h]: [f64; 4]) -> Self {
         let (p, v) = (10f64.sqrt(), 1e2);
-        KalmanSort {
-            center: Kalman2D::new(c, [p; 2], [v; 2]),
+        KalmanArea {
+            center: Kalman2D::new([cx, cy], [p; 2], [v; 2]),
             area: Kalman1D::new(w * h, p, v),
             ratio: Kalman1D::new(w / h, p, 0.0),
         }
     }
 
-    fn predict(&mut self, _coasting: bool) {
+    fn step(&mut self, _coasting: bool) {
         if self.area.pos + self.area.vel <= 0.0 {
             self.area.vel = 0.0;
         }
@@ -427,28 +472,29 @@ impl BoxFilter for KalmanSort {
         self.ratio.predict(1.0, 0.0);
     }
 
-    fn update(&mut self, b: Xyxy) {
-        let ((c, [w, h]), r) = (center_size(b), 10f64.sqrt());
-        self.center.update(c, [1.0; 2]);
+    fn correct(&mut self, [cx, cy, w, h]: [f64; 4]) {
+        let r = 10f64.sqrt();
+        self.center.update([cx, cy], [1.0; 2]);
         self.area.update(w * h, r);
         self.ratio.update(w / h, r);
         // The update keeps variances above zero. This one is zero.
         self.ratio.p11 = 0.0;
         self.area.pos = self.area.pos.max(1e-6);
-        self.ratio.pos = self.ratio.pos.max(1e-6);
+        self.ratio.pos = self.ratio.pos.max(Self::LEAST_RATIO);
     }
 
-    fn bbox(&self) -> Xyxy {
-        let w = (self.area.pos.max(1e-6) * self.ratio.pos.max(1e-6)).sqrt();
-        from_center_size(self.center.pos, w, self.area.pos.max(1e-6) / w)
+    fn sides(&self) -> [f64; 4] {
+        let ([cx, cy], area) = (self.center.pos, self.area.pos.max(1e-6));
+        let w = (area * self.ratio.pos.max(Self::LEAST_RATIO)).sqrt();
+        [cx, cy, w, area / w]
     }
 
-    fn velocity(&self) -> (f32, f32) {
+    fn drift(&self) -> (f32, f32) {
         (self.center.vel[0] as f32, self.center.vel[1] as f32)
     }
 }
 
-impl Warp for KalmanSort {
+impl<const LONGEST: u64> Warp for KalmanArea<LONGEST> {
     fn warp(&mut self, warp: &AffineWarp, along: f64) {
         self.center.warp(warp);
         let (sx, sy) = warp.scale_along(along);
@@ -468,7 +514,7 @@ mod tests {
 
     impl RefKalman8 {
         fn from_bbox(b: Xyxy) -> Self {
-            let [cx, cy, a, h] = bbox_to_xyah(b);
+            let [cx, cy, a, h] = xyah(center_size(b));
             let (sp, sv) = (2.0 * STD_WEIGHT_POS * h, 10.0 * STD_WEIGHT_VEL * h);
             let stds = [sp, sp, 1e-2, sp, sv, sv, 1e-5, sv];
             let mut p = [[0.0; 8]; 8];
@@ -509,7 +555,7 @@ mod tests {
         }
 
         fn update(&mut self, b: Xyxy) {
-            let (z, r) = (bbox_to_xyah(b), STD_WEIGHT_POS * self.x[3].max(1.0));
+            let (z, r) = (xyah(center_size(b)), STD_WEIGHT_POS * self.x[3].max(1.0));
             let r_stds = [r, r, 1e-1, r];
             let mut k = [[0.0; 4]; 8];
             for j in 0..4 {
@@ -629,7 +675,7 @@ mod tests {
                 Xyxy::new(x, y, x + 40.0 + i as f32, y + 90.0 - i as f32)
             })
             .collect();
-        let ([cx, cy], [w, h]) = center_size(boxes[0]);
+        let [cx, cy, w, h] = center_size(boxes[0]);
         let mut bot = KalmanXywh::from_bbox(boxes[0]);
         let mut sort = KalmanSort::from_bbox(boxes[0]);
         let first = [w, h, w, h].map(|s| 0.1 * s);
@@ -666,7 +712,7 @@ mod tests {
                 sort.warp(&turn, 0.0);
             }
             if i % 4 != 2 {
-                let ([cx, cy], [w, h]) = center_size(b);
+                let [cx, cy, w, h] = center_size(b);
                 let noise = [bot_ref.x[2], bot_ref.x[3]].map(|s| s / 20.0);
                 bot_ref.update([cx, cy, w, h], [noise[0], noise[1], noise[0], noise[1]]);
                 sort_ref.update([cx, cy, w * h, w / h], [1.0, 1.0, ten, ten]);

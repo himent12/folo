@@ -306,10 +306,7 @@ fn associate_by_direction<F: BoxFilter>(
             if cfg.track.class_aware && t.class_id != det.class {
                 continue;
             }
-            let Some(iou) = tb.overlap(&det.bbox, gate) else { continue };
-            if iou < least {
-                continue;
-            }
+            let Some(iou) = tb.overlap(&det.bbox, gate).filter(|iou| *iou >= least) else { continue };
             let mut cost = 1.0 - iou as f64;
             if weight > 0.0
                 && let (Some(a), Some(b)) = (t.memory.direction, heading(from, &det.bbox))

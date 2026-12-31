@@ -5,7 +5,7 @@ use crate::obb::{ObbBox, ObbDetection};
 
 use super::botsort::BotCore;
 use super::gaussian::Gaussian;
-use super::kalman::{KalmanLongBox, KalmanSort, KalmanTurnedXywh};
+use super::kalman::{KalmanLongBox, KalmanLongSort, KalmanTurnedXywh};
 use super::ocsort::OcCore;
 use super::shape::{Candidate, canonical};
 use super::store::TrackStore;
@@ -49,7 +49,7 @@ pub struct ObbTracker {
 enum Core {
     Byte(TrackStore<Turning<KalmanLongBox>>),
     Bot(Box<BotCore<Turning<KalmanTurnedXywh>>>),
-    Oc(Box<OcCore<Turning<KalmanSort>>>),
+    Oc(Box<OcCore<Turning<KalmanLongSort>>>),
 }
 
 /// Runs `$body` with the tracker's [`TrackStore`] as `$s`.

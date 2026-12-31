@@ -14,15 +14,14 @@ use crate::obb::{ObbBox, ObbDetection};
 use super::frame::Pixels;
 use super::gaussian::Gaussian;
 use super::gmc::AffineWarp;
-use super::kalman::{
-    BoxFilter, Kalman1D, STD_WEIGHT_POS, STD_WEIGHT_VEL, Warp, center_size, from_center_size,
-};
+use super::kalman::{BoxFilter, Kalman1D, STD_WEIGHT_POS, STD_WEIGHT_VEL, SidesFilter, Warp};
 use super::reid::describe_turned_into;
 use super::shape::{Candidate, Shape};
 
-/// `angle` plus the half turns that bring it nearest to `near`.
-fn nearest(angle: f64, near: f64) -> f64 {
-    near + (angle - near + FRAC_PI_2).rem_euclid(PI) - FRAC_PI_2
+/// `angle` plus the multiple of `turn` that brings it nearest to `near`. An angle that is near enough stays exactly the
+/// same, since the direction of a very long box shows every digit.
+fn nearest(angle: f64, near: f64, turn: f64) -> f64 {
+    angle - ((angle - near) / turn + 0.5).floor() * turn
 }
 
 impl Shape for Gaussian {
@@ -73,7 +72,7 @@ impl Shape for Gaussian {
 
     fn described_like(&self, track: &Self) -> Self {
         let ([cx, cy, w, h, angle], [_, _, tw, th, ta]) = (self.at, track.at);
-        let (kept, swapped) = (nearest(angle, ta), nearest(angle + FRAC_PI_2, ta));
+        let (kept, swapped) = (nearest(angle, ta, PI), nearest(angle + FRAC_PI_2, ta, PI));
         // A long box shows by its sides which description is right, however fast it turns. A square one does not, and
         // there the angle decides. A turn of less than 45° never swaps sides that have kept their lengths.
         let misfit = |w: f64, h: f64, angle: f64| ((w * th) / (h * tw)).ln().abs() + (angle - ta).abs();
@@ -96,7 +95,7 @@ impl Shape for Gaussian {
     /// With the angle in `[-π/2, π/2)`.
     fn public(&self) -> ObbBox {
         let [cx, cy, w, h, angle] = self.at;
-        let angle = nearest(angle, 0.0) as f32;
+        let angle = nearest(angle, 0.0, PI) as f32;
         // Rounding to `f32` can land on the open end of the range.
         let end = std::f32::consts::FRAC_PI_2;
         ObbBox::new(cx as f32, cy as f32, w as f32, h as f32, if angle >= end { -end } else { angle })
@@ -106,7 +105,15 @@ impl Shape for Gaussian {
 impl Candidate<Gaussian> {
     /// Described by its long side first, so that a new track does not depend on the detector's choice.
     pub(super) fn turned((source, d): (usize, &ObbDetection)) -> Self {
-        let bbox = Gaussian::new(d.bbox.long_edge().to_array().map(f64::from));
+        let [cx, cy, w, h, angle] = d.bbox.to_array().map(f64::from);
+        let bbox = Gaussian::new(if w > h {
+            [cx, cy, w, h, nearest(angle, 0.0, PI)]
+        } else if w < h {
+            [cx, cy, h, w, nearest(angle + FRAC_PI_2, 0.0, PI)]
+        } else {
+            // A square looks the same after a quarter turn too.
+            [cx, cy, w, h, nearest(angle, 0.0, FRAC_PI_2)]
+        });
         Candidate { bbox, score: d.score, class: d.class, source }
     }
 }
@@ -121,37 +128,37 @@ pub(crate) struct Turning<F> {
 
 /// The box as `F` sees it, turned to stand on its short side like a person. ByteTrack's filter takes the width from the
 /// height and a nearly constant ratio, so with the short side as height an error there would grow by the ratio.
-fn standing(b: &Gaussian) -> Xyxy {
+fn standing(b: &Gaussian) -> [f64; 4] {
     let [cx, cy, w, h, _] = b.at;
-    from_center_size([cx, cy], h, w)
+    [cx, cy, h.max(1e-3), w.max(1e-3)]
 }
 
-impl<F: BoxFilter<Shape = Xyxy>> BoxFilter for Turning<F> {
+impl<F: SidesFilter> BoxFilter for Turning<F> {
     type Shape = Gaussian;
 
     fn from_bbox(b: Gaussian) -> Self {
         let angle = Kalman1D::new(b.at[4], 2.0 * STD_WEIGHT_POS, 10.0 * STD_WEIGHT_VEL);
-        Turning { upright: F::from_bbox(standing(&b)), angle }
+        Turning { upright: F::start(standing(&b)), angle }
     }
 
     fn predict(&mut self, coasting: bool) {
-        self.upright.predict(coasting);
+        self.upright.step(coasting);
         self.angle.predict(STD_WEIGHT_POS, STD_WEIGHT_VEL);
     }
 
     fn update(&mut self, b: Gaussian) {
         let b = b.described_like(&self.bbox());
-        self.upright.update(standing(&b));
+        self.upright.correct(standing(&b));
         self.angle.update(b.at[4], STD_WEIGHT_POS);
     }
 
     fn bbox(&self) -> Gaussian {
-        let ([cx, cy], [h, w]) = center_size(self.upright.bbox());
+        let [cx, cy, h, w] = self.upright.sides();
         Gaussian::new([cx, cy, w, h, self.angle.pos])
     }
 
     fn velocity(&self) -> (f32, f32) {
-        self.upright.velocity()
+        self.upright.drift()
     }
 }
 
@@ -195,28 +202,28 @@ mod tests {
     /// While a box stands on its short side, the filters of rotated boxes are those of upright boxes.
     #[test]
     fn a_standing_box_is_filtered_as_an_upright_one() {
-        fn check<F: BoxFilter<Shape = Xyxy>>(warp: impl Fn(&mut Turning<F>, &mut F)) {
+        fn check<F: SidesFilter>(warp: impl Fn(&mut Turning<F>, &mut F)) {
             let at = |t: usize| {
                 let (x, y) = (40.0 + 7.0 * t as f64, 90.0 - (t * t) as f64 * 0.3);
                 Gaussian::new([x, y, 60.0 + (t % 3) as f64, 20.0 + (t % 2) as f64, -FRAC_PI_2])
             };
-            let (mut turning, mut plain) = (Turning::<F>::from_bbox(at(0)), F::from_bbox(standing(&at(0))));
+            let (mut turning, mut plain) = (Turning::<F>::from_bbox(at(0)), F::start(standing(&at(0))));
             for t in 1..12 {
                 turning.predict(t == 7);
-                plain.predict(t == 7);
+                plain.step(t == 7);
                 if t % 5 == 0 {
                     warp(&mut turning, &mut plain);
                 }
                 if t != 6 {
                     turning.update(at(t));
-                    plain.update(standing(&at(t)));
+                    plain.correct(standing(&at(t)));
                 }
-                assert_eq!((turning.upright.bbox(), turning.velocity()), (plain.bbox(), plain.velocity()));
+                assert_eq!((turning.upright.sides(), turning.velocity()), (plain.sides(), plain.drift()));
                 assert!((turning.bbox().angle() + FRAC_PI_2).abs() < 1e-12);
             }
         }
         const ZOOM: AffineWarp = AffineWarp { a: 1.1, b: 0.0, tx: 4.0, c: 0.0, d: 0.9, ty: -3.0 };
-        fn zoom<F: BoxFilter<Shape = Xyxy> + Warp>(turning: &mut Turning<F>, plain: &mut F) {
+        fn zoom<F: SidesFilter + Warp>(turning: &mut Turning<F>, plain: &mut F) {
             turning.warp(&ZOOM, turning.bbox().angle());
             plain.warp(&ZOOM, 0.0);
         }
@@ -237,7 +244,7 @@ mod tests {
         for got in [b.warp(&roll), filter.bbox()] {
             assert!(rotated_iou(&got.public(), &want) > 0.9999, "{got:?} {want:?}");
             // The sides keep their order, and the angle goes the way of the camera.
-            assert!((got.at[2] - 96.0).abs() < 1e-3 && (got.at[4] - 3.5).abs() < 1e-9, "{got:?}");
+            assert!((got.at[2] - 96.0).abs() < 1e-9 && (got.at[4] - 3.5).abs() < 1e-9, "{got:?}");
         }
         // A squeeze stretches each side by its own direction.
         let squeeze = AffineWarp { a: 2.0, ..AffineWarp::IDENTITY };
@@ -245,7 +252,7 @@ mod tests {
         let mut filter = Turning::<KalmanXywh>::from_bbox(b);
         filter.warp(&squeeze, b.angle());
         for got in [b.warp(&squeeze).at, filter.bbox().at] {
-            assert!(got.iter().zip([20.0, 10.0, 40.0, 20.0, FRAC_PI_2]).all(|(g, w)| (g - w).abs() < 1e-3));
+            assert!(got.iter().zip([20.0, 10.0, 40.0, 20.0, FRAC_PI_2]).all(|(g, w)| (g - w).abs() < 1e-9));
         }
     }
 }
