@@ -361,11 +361,9 @@ fn is_on_image(b: &Xyxy, lb: &Letterbox) -> bool {
     valid && b.x2 > x1 && b.x1 < x2 && b.y2 > y1 && b.y1 < y2
 }
 
-/// `head` with a score of zero for the boxes that lie only on the padding of their view. This way they take no place
-/// of `max_det`, suppress no other box, and have no part in its score or position.
-fn without_padding(mut head: HeadOutputV2, chunk: &[ViewSpec]) -> Result<HeadOutputV2> {
-    /// The sigmoid of this is zero, and half precision can store it.
-    const NO_SCORE: f32 = -1e4;
+/// `head` without a score for the boxes that lie only on the padding of their view. This way they take no place of
+/// `max_det`, suppress no other box, and have no part in its score or position.
+fn without_padding(mut head: HeadOutputV2, chunk: &[ViewSpec], nms: &NmsConfig) -> Result<HeadOutputV2> {
     let padded = |v: &ViewSpec| has_letterbox_padding(&v.letterbox);
     let (Some(first), Some(last)) = (chunk.iter().position(padded), chunk.iter().rposition(padded)) else {
         return Ok(head);
@@ -390,9 +388,18 @@ fn without_padding(mut head: HeadOutputV2, chunk: &[ViewSpec]) -> Result<HeadOut
             }
         }
     }
-    let mask = Tensor::from_vec(mask, [chunk.len(), 1, anchors])?.to_device(head.cls_raw.device())?;
-    head.cls_raw = head.cls_raw.masked_fill(&mask, NO_SCORE)?;
-    head.iou_raw = head.iou_raw.map(|t| t.masked_fill(&mask, NO_SCORE)).transpose()?;
+    // On the CPU, NaN is never a candidate. A shader may not tell it apart, so the GPU gets a logit with a score of
+    // zero, which half precision can store. Only an inclusive cutoff of zero lets that pass: then the CPU selects.
+    if nms.conf_inclusive && nms.min_conf() <= 0.0 {
+        for t in [&mut head.box_raw, &mut head.cls_raw].into_iter().chain(&mut head.iou_raw) {
+            *t = t.to_device(Device::Cpu)?.to_dtype(DType::F32)?;
+        }
+    }
+    let device = head.cls_raw.device();
+    let no_score = if device.is_cpu() { f32::NAN } else { -1e4 };
+    let mask = Tensor::from_vec(mask, [chunk.len(), 1, anchors])?.to_device(device)?;
+    head.cls_raw = head.cls_raw.masked_fill(&mask, no_score)?;
+    head.iou_raw = head.iou_raw.map(|t| t.masked_fill(&mask, no_score)).transpose()?;
     Ok(head)
 }
 
@@ -467,7 +474,7 @@ fn run_vision_batch<M: OmniModel + ?Sized>(
         helpers::encode_neg_one_batch_via_codec(model, &neg1_dev, batch, exec.device, exec.dtype, caller)?
     };
     let (head, _, _) = omni.forward_vision_inner(&model_in, None, true)?;
-    Ok(without_padding(head, chunk)?.detections(nms, iou_alpha)?)
+    Ok(without_padding(head, chunk, nms)?.detections(nms, iou_alpha)?)
 }
 
 pub(super) fn target_dims_u32(image_size: [usize; 2], caller: &str) -> Result<(u32, u32)> {
@@ -752,55 +759,53 @@ mod tests {
         }
     }
 
+    /// A view of 64x64 pixels that shows a part of an image, with padding if its shape is another.
+    fn view([x, y, width, height]: [u32; 4]) -> ViewSpec {
+        let opts = LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: PAD_VALUE };
+        let letterbox = view_letterbox(width, height, 64, 64, &opts);
+        ViewSpec { crop: Some(TileRect { x, y, width, height }), letterbox }
+    }
+
+    fn detect_views(
+        model: &FoloOmniModel,
+        img: &Image,
+        views: &[ViewSpec],
+        nms: &NmsConfig,
+        batch: usize,
+    ) -> Vec<Vec<Detection>> {
+        let exec = VisionExecSpec { device: Device::Cpu, dtype: DType::F32 };
+        let (size, crop, buf) = ([64, 64], &mut Image::new(1, 1, [0; 3]), &mut Vec::new());
+        let out =
+            run_views_batched(model, img, views, exec, size, PAD_VALUE, batch, nms, 0.5, crop, buf, "test");
+        out.unwrap().into_iter().map(|(_, dets)| dets).collect()
+    }
+
     /// Boxes on the padding of a view take no place of `max_det` and change no other box, whatever is in the batch.
     #[test]
     fn boxes_on_padding_have_no_effect() {
         let model = o2m_model();
         let mut img = Image::new(160, 96, [40, 50, 60]);
         img.fill_rect(8, 12, 60, 44, [200, 90, 30]);
-        let opts = LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: PAD_VALUE };
-        let view = |(x, y, width, height)| ViewSpec {
-            crop: Some(TileRect { x, y, width, height }),
-            letterbox: view_letterbox(width, height, 64, 64, &opts),
-        };
         let views =
-            [(0, 0, 64, 64), (4, 0, 24, 64), (50, 20, 64, 64), (0, 10, 90, 30), (96, 32, 64, 64)].map(view);
-        let exec = VisionExecSpec { device: Device::Cpu, dtype: DType::F32 };
-        let (mut crop, mut buf) = (Image::new(1, 1, [0; 3]), Vec::new());
+            [[0, 0, 64, 64], [4, 0, 24, 64], [50, 20, 64, 64], [0, 10, 90, 30], [96, 32, 64, 64]].map(view);
         for (score, fusion) in [
             (ScoreRule::None, BoxFusion::None),
             (ScoreRule::Consensus, BoxFusion::Vote),
             (ScoreRule::DflConsensus, BoxFusion::Dfl),
         ] {
             let nms = NmsConfig { conf: 0.001, iou: 0.5, max_det: 4, score, fusion, ..NmsConfig::default() };
-            let mut detect = |batch| {
-                run_views_batched(
-                    &model,
-                    &img,
-                    &views,
-                    exec,
-                    [64, 64],
-                    PAD_VALUE,
-                    batch,
-                    &nms,
-                    0.5,
-                    &mut crop,
-                    &mut buf,
-                    "test",
-                )
-                .unwrap()
-            };
-            let one = detect(1);
-            assert!(one.iter().all(|(_, dets)| dets.len() == nms.max_det), "{score:?}: {one:?}");
+            let one = detect_views(&model, &img, &views, &nms, 1);
+            assert!(one.iter().all(|dets| dets.len() == nms.max_det), "{score:?}: {one:?}");
             for batch in [2, 3, 4, 8] {
-                assert_eq!(detect(batch), one, "{score:?}, batches of {batch}");
+                let dets = detect_views(&model, &img, &views, &nms, batch);
+                assert_eq!(dets, one, "{score:?}, batches of {batch}");
             }
             if score == ScoreRule::DflConsensus {
                 continue;
             }
-            for (view, (_, got)) in views.iter().zip(one) {
-                let x =
-                    pack_view_chunk(&img, &[*view], 64, 64, PAD_VALUE, &mut crop, &mut buf, "test").unwrap();
+            for (view, got) in views.iter().zip(one) {
+                let (crop, buf) = (&mut Image::new(1, 1, [0; 3]), &mut Vec::new());
+                let x = pack_view_chunk(&img, &[*view], 64, 64, PAD_VALUE, crop, buf, "test").unwrap();
                 let (head, _, _) = model.forward_vision_inner(&x, None, true).unwrap();
                 let (boxes, scores) = head.decode_images(0.5).unwrap().remove(0);
                 // The boxes found when only those that `keep` accepts exist.
@@ -813,6 +818,37 @@ mod tests {
                 assert_eq!(got, found(&|b| is_on_image(b, &view.letterbox)), "{score:?} {:?}", view.crop);
                 let padded = has_letterbox_padding(&view.letterbox);
                 assert_eq!(got != found(&|_| true), padded, "{score:?} {:?}", view.crop);
+            }
+        }
+    }
+
+    /// A score of zero passes an inclusive cutoff of zero. Boxes on the padding must not win such a tie either.
+    #[test]
+    fn padding_never_wins_a_tie_at_zero() {
+        let (img, views) =
+            (Image::new(64, 64, [90; 3]), [[0, 0, 24, 64], [0, 0, 64, 64], [0, 0, 64, 20]].map(view));
+        for model in [o2m_model(), o2o_model()] {
+            for (name, p) in model.named_parameters() {
+                let scores = name.contains("detect_head.cls.") || name.contains("detect_head.o2o.");
+                if scores && name.ends_with(".out.bias") {
+                    folo_nn::init::constant_(&p, -200.0).unwrap();
+                }
+            }
+            for (conf, per_class_conf) in [(0.0, None), (0.5, Some([(0, 0.0)].into()))] {
+                let nms = NmsConfig {
+                    conf,
+                    per_class_conf,
+                    conf_inclusive: true,
+                    max_det: 1,
+                    ..Default::default()
+                };
+                for batch in [1, 3] {
+                    let out = detect_views(&model, &img, &views, &nms, batch);
+                    assert!(
+                        out.iter().all(|dets| dets.len() == 1 && dets[0].score == 0.0),
+                        "{nms:?}: {out:?}"
+                    );
+                }
             }
         }
     }
