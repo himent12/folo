@@ -136,6 +136,9 @@ class TestPlans(_Case):
             ({"itemInfoEntries": {"id": {"path": "../Manifest.json"}}, "rootModelIdentifier": "id"}, ["Data/a"]),
             ({"itemInfoEntries": {"id": {"path": 1}}, "rootModelIdentifier": "id"}, ["Data/1"]),
             ({"itemInfoEntries": entries, "rootModelIdentifier": "id"}, ["Data/com.apple.CoreML/model.mlmodel", "Data/notes.txt"]),
+            # An entry for the whole folder does not list the notes.
+            *(({"itemInfoEntries": {**entries, "all": {"path": path}}, "rootModelIdentifier": "id"},
+               ["Data/com.apple.CoreML/model.mlmodel", "Data/notes.txt"]) for path in ("", ".", "./", "/", "..", "x/..")),
         )):
             folder = self.tmp / f"package{number}"
             for file in files:
@@ -258,6 +261,9 @@ class TestConverters(_Case):
         # The old package stays when the new one cannot be moved into its place.
         with self.no_room_for(package), self.assertRaisesRegex(OSError, "no room"): self.model.export("coreml", half=True)
         self.assertEqual(json.loads((package / "Manifest.json").read_text())["run"], 2)
+        if sys.platform != "win32":  # Links need a privilege there.
+            (package / "Data" / "mine").symlink_to(self.tmp, target_is_directory=True)
+            self.refused("not a Core ML package", "coreml", output=package)
 
     def test_rknn(self) -> None:
         converter, listed = mock.MagicMock(), []

@@ -400,7 +400,10 @@ def _is_package(path: Path) -> bool:
         root = listed[manifest["rootModelIdentifier"]]
     except (OSError, ValueError, LookupError, TypeError, AttributeError):
         return False
-    files = [PurePosixPath(p.relative_to(data).as_posix()) for p in data.rglob("*") if not p.is_dir() and p.name != ".DS_Store"]
+    if any(not path.parts or path.is_absolute() or ".." in path.parts for path in listed.values()):
+        return False  # An entry for all of `Data`, or for something outside, says nothing about the files.
+    found = (p for p in data.rglob("*") if (p.is_symlink() or not p.is_dir()) and p.name != ".DS_Store")
+    files = [PurePosixPath(p.relative_to(data).as_posix()) for p in found]
     return data.is_dir() and root in files and all({file, *file.parents} & set(listed.values()) for file in files)
 
 
