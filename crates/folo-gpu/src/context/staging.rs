@@ -4,8 +4,7 @@
 //! 256 MiB for all processes on a GPU. Once they have fragmented it, NVIDIA's Linux driver maps a block in pieces, and
 //! the kernel makes such a mapping uncached: writes fall from gigabytes to between 10 and 200 MB/s until it is freed.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::GpuContext;
@@ -20,20 +19,23 @@ const SLOW: f64 = 300e6;
 const SAMPLE: usize = 64 << 10;
 /// The whole window without resizable BAR. When it is full, the driver takes system memory.
 const WINDOW: u64 = 256 << 20;
+/// Mapping a buffer no work uses takes one poll, unless another thread's poll picked up the callback.
+const MAP_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn slow(bytes: u64, took: Duration) -> bool {
     bytes as f64 / took.as_secs_f64() < SLOW
 }
 
 /// Makes buffers of `size` bytes until one is not slow. The slow ones are kept until then, so that each new one gets
-/// other memory. `None` when making one fails or `WINDOW` is used up, counting the slow buffer the caller holds.
+/// other memory. `None` when making one fails, or when the slow ones and the caller's would no longer fit in `WINDOW`:
+/// then the last one can't have been in it.
 fn first_fast<T>(
     size: u64,
     mut make: impl FnMut() -> Option<T>,
     mut is_slow: impl FnMut(&T) -> bool,
 ) -> Option<T> {
     let mut kept = Vec::new();
-    while (kept.len() as u64 + 2) * size <= WINDOW {
+    while (kept.len() as u64 + 1) * size <= WINDOW {
         let buf = make()?;
         if !is_slow(&buf) {
             return Some(buf);
@@ -41,6 +43,18 @@ fn first_fast<T>(
         kept.push(buf);
     }
     None
+}
+
+/// Whether the map callback reports success. Another thread's poll can pick it up and still be on its way to it.
+fn wait_mapped(mapped: &Receiver<bool>, mut poll: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < MAP_TIMEOUT && poll() {
+        match mapped.recv_timeout(Duration::from_millis(1)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            result => return result == Ok(true),
+        }
+    }
+    false
 }
 
 impl GpuContext {
@@ -52,29 +66,36 @@ impl GpuContext {
         if size < CHECK_FROM || !slow(size, started.elapsed()) || !self.writes_slowly(&buf) {
             return Ok(buf);
         }
-        Ok(self.faster_staging(label, size).unwrap_or(buf))
+        let faster = self.faster_staging(label, size, |b| self.writes_slowly(b));
+        self.check_lost()?;
+        Ok(faster.unwrap_or(buf))
     }
 
-    fn faster_staging(&self, label: &'static str, size: u64) -> Option<wgpu::Buffer> {
+    /// A mapped staging buffer that `is_slow` accepts. It gets each one with its first `SAMPLE` bytes mapped.
+    fn faster_staging(
+        &self,
+        label: &'static str,
+        size: u64,
+        mut is_slow: impl FnMut(&wgpu::Buffer) -> bool,
+    ) -> Option<wgpu::Buffer> {
         // Unmapped at first: mapping only the sample keeps wgpu from filling a slow buffer with zeros.
-        let make = || self.try_create_buf_oom(label, size, USAGE, false).ok();
-        let is_slow = |buf: &wgpu::Buffer| {
-            if !self.map_for_writing(buf, SAMPLE as u64) {
-                return true;
-            }
-            let slow = self.writes_slowly(buf);
+        let make = || {
+            let buf = self.try_create_buf_oom(label, size, USAGE, false).ok()?;
+            self.map_for_writing(&buf, SAMPLE as u64).then_some(buf)
+        };
+        let check = |buf: &wgpu::Buffer| {
+            let slow = is_slow(buf);
             buf.unmap();
             slow
         };
-        first_fast(size, make, is_slow).filter(|buf| self.map_for_writing(buf, size))
+        first_fast(size, make, check).filter(|buf| self.map_for_writing(buf, size))
     }
 
     /// Maps the first `len` bytes of a buffer no submitted work uses.
     fn map_for_writing(&self, buf: &wgpu::Buffer, len: u64) -> bool {
-        let mapped = Arc::new(AtomicBool::new(false));
-        let done = mapped.clone();
-        buf.slice(..len).map_async(wgpu::MapMode::Write, move |r| done.store(r.is_ok(), Ordering::Release));
-        self.poll_checked(wgpu::PollType::Poll).is_ok() && mapped.load(Ordering::Acquire)
+        let (done, mapped) = mpsc::channel();
+        buf.slice(..len).map_async(wgpu::MapMode::Write, move |r| _ = done.send(r.is_ok()));
+        wait_mapped(&mapped, || self.poll_checked(wgpu::PollType::Poll).is_ok())
     }
 
     /// Whether three writes to the start of a mapped buffer are all slow. One alone can be interrupted.
@@ -114,11 +135,12 @@ mod tests {
         };
         drop(found);
         assert!(first_fast(20 << 20, || Some((0, alive.clone())), all_slow).is_none());
-        assert_eq!(most.get(), 11, "with the caller's, 12 buffers of 20 MiB fit the window");
-        assert!(
-            first_fast(200 << 20, || -> Option<()> { panic!("no room for a second one") }, |_| true)
-                .is_none()
-        );
+        assert_eq!(most.get(), 12, "the caller's and 11 more fit the window, the 12th does not");
+        for (mib, tries) in [(80, 3), (128, 2), (160, 1), (256, 1), (300, 0)] {
+            made.set(0);
+            assert!(first_fast(mib << 20, make, |_| true).is_none());
+            assert_eq!(made.get(), tries, "{mib} MiB");
+        }
         assert!(first_fast(20 << 20, || None::<()>, |_| true).is_none());
     }
 
@@ -133,12 +155,47 @@ mod tests {
     fn a_replacement_buffer_is_mapped_and_uploads() {
         let Some(ctx) = crate::tests::ctx() else { return };
         let size = 5 << 20;
-        let buf = ctx.faster_staging("folo-gpu staging test", size).expect("a buffer with normal speed");
+        let mut checked = 0;
+        let second = |buf: &wgpu::Buffer| {
+            buf.slice(..SAMPLE as u64)
+                .get_mapped_range_mut()
+                .unwrap()
+                .slice(..)
+                .copy_from_slice(&[7; SAMPLE]);
+            checked += 1;
+            checked < 2
+        };
+        let buf = ctx.faster_staging("folo-gpu staging test", size, second).expect("the second buffer");
+        assert_eq!(checked, 2);
         let bytes: Vec<u8> = (0..size as u32 / 4).flat_map(u32::to_le_bytes).collect();
         buf.slice(..).get_mapped_range_mut().unwrap().slice(..).copy_from_slice(&bytes);
         buf.unmap();
         let out = ctx.alloc(size).unwrap();
         ctx.copy_recorded(&buf, 0, out.raw(), 0, size);
         assert!(ctx.read(out.raw(), 0, size).unwrap() == bytes);
+        assert!(
+            ctx.faster_staging("folo-gpu staging test", 129 << 20, |_| true).is_none(),
+            "the caller keeps its own"
+        );
+    }
+
+    #[test]
+    fn a_late_map_callback_is_waited_for() {
+        let (done, mapped) = mpsc::channel();
+        let mut polls = 0;
+        let third = || {
+            polls += 1;
+            if polls == 3 {
+                done.send(true).unwrap();
+            }
+            true
+        };
+        assert!(wait_mapped(&mapped, third), "another thread runs the callback after this one's second poll");
+        assert_eq!(polls, 3);
+        done.send(false).unwrap();
+        assert!(!wait_mapped(&mapped, || true), "mapping failed");
+        assert!(!wait_mapped(&mapped, || false), "the device is lost");
+        drop(done);
+        assert!(!wait_mapped(&mapped, || true), "the callback was dropped");
     }
 }
