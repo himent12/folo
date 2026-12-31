@@ -1,9 +1,12 @@
 //! Datasets: [`Dataset`] trait, YOLO/COCO/Pascal VOC readers with format auto-detection, and load reporting.
 
+mod batching;
 pub(crate) mod cache;
+pub mod classify;
 mod coco;
 mod files;
 pub(crate) mod labels;
+pub mod obb;
 pub mod pose;
 pub mod seg;
 pub(crate) mod soft_scores;
@@ -11,6 +14,7 @@ pub mod task;
 pub(crate) mod voc;
 pub(crate) mod yolo;
 
+pub use batching::image_to_chw;
 pub use coco::{
     CocoAnnotation, CocoGroundTruth, CocoImage, coco_annotation_files, open_coco_ground_truth,
     read_coco_ground_truth,

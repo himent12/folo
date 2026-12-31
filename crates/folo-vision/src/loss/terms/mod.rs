@@ -23,7 +23,7 @@ use crate::assign::{bbox2dist_clamped, dfl_bins, nwd_lambda};
 use crate::decode::Anchors;
 
 use box_loss::{algebraic_box_from_logits, nwd_blend_loss_eps, wiou_v3_loss_and_mean};
-use cls::cls_loss_sum;
+pub(crate) use cls::cls_loss_sum;
 use dfl::ot_dfl_tail;
 
 /// Sum of every element as a rank-0 tensor, in an order that does not depend on thread scheduling: long inputs are

@@ -81,7 +81,7 @@ pub(crate) enum Line {
 }
 
 #[inline]
-fn parse_finite(tok: &str) -> Result<f32, (LineError, String)> {
+pub(crate) fn parse_finite(tok: &str) -> Result<f32, (LineError, String)> {
     match tok.parse::<f32>() {
         Ok(v) if v.is_finite() => Ok(v),
         _ => Err((LineError::Malformed, format!("not a finite number: {tok:?}"))),
@@ -89,7 +89,7 @@ fn parse_finite(tok: &str) -> Result<f32, (LineError, String)> {
 }
 
 #[inline]
-fn check_class_range(class: u32, num_classes: Option<usize>) -> Result<u32, (LineError, String)> {
+pub(crate) fn check_class_range(class: u32, num_classes: Option<usize>) -> Result<u32, (LineError, String)> {
     if let Some(nc) = num_classes
         && class as usize >= nc
     {
@@ -99,7 +99,7 @@ fn check_class_range(class: u32, num_classes: Option<usize>) -> Result<u32, (Lin
 }
 
 #[cold]
-fn parse_class_f32(c: f32) -> Result<u32, (LineError, String)> {
+pub(crate) fn parse_class_f32(c: f32) -> Result<u32, (LineError, String)> {
     if c < 0.0 || c.fract() != 0.0 || c > u32::MAX as f32 {
         return Err((LineError::ClassId, format!("class id must be a non-negative integer, got {c}")));
     }

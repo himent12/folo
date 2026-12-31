@@ -1,0 +1,13 @@
+//! What the classification ([`crate::classify`]) and oriented-box ([`crate::obb`]) models share: their `.folo`
+//! metadata and the training loop.
+
+pub(crate) mod fit;
+pub(crate) mod io;
+
+use folo_core::{DType, Tensor};
+
+/// The values of a tensor of any device and float type, on the host.
+pub(crate) fn host_f32(t: &Tensor) -> folo_core::Result<Vec<f32>> {
+    let t = t.detach();
+    if t.dtype() == DType::F32 { t.to_vec() } else { t.to_dtype(DType::F32)?.to_vec() }
+}

@@ -34,6 +34,17 @@ class CompareRows(unittest.TestCase):
         for got, p in ((rows(A, C), None), (rows(A, [90.0, 90.0, 99.0, 99.0, 0.5, 4.0]), pool), (rows(C, B), pool)):
             self.assertFalse(self.ok(got, want, p))
 
+    def test_oriented_rows_compare_the_angle(self):
+        turned = lambda *r: np.array([[b[:4] + [a] + b[4:] for b, a in r]])
+        want = turned((A, 0.3), (B, 1.2))
+        self.assertTrue(self.ok(want, want))
+        self.assertFalse(self.ok(turned((A, 0.3), (B, 1.1)), want) or self.ok(want, rows(A, B)))
+
+    def test_oriented_centres_are_measured_against_the_box_size(self):
+        row = lambda cx, w: np.array([[[cx, 148.0, w, 700.0, 0.5, 0.4, 1.0]]])
+        self.assertTrue(self.ok(row(0.590, 363.0), row(0.588, 363.0)))
+        self.assertFalse(self.ok(row(0.790, 363.0), row(0.588, 363.0)) or self.ok(row(0.588, 363.2), row(0.588, 363.0)))
+
     def test_scores_must_agree(self):
         self.assertFalse(self.ok(rows(A[:4] + [0.8, 0.0], B), rows(A, B)))
 

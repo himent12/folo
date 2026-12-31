@@ -31,6 +31,7 @@ pub use distill::{
     TeacherView, cwd_loss, distill_loss, distill_loss_with_context, gt_verify_weights_cpu, iou_distill_loss,
     vfm_cosine_loss, vfm_p3_cosine_loss, vfm_p4_cosine_loss, vfm_p5_cosine_loss, vfm_relation_loss,
 };
+pub(crate) use terms::cls_loss_sum;
 pub use terms::{
     GOLSD_MAX_TEMP, ciou, go_lsd_loss, go_lsd_loss_for_assignment, inner_ciou_loss, loss_with_assignment,
     nwd_loss, rpiou_loss, saeiou_loss, wiou_v3_loss,

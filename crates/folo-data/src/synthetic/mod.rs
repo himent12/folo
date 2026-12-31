@@ -14,7 +14,7 @@ use crate::bbox::BBox;
 use crate::convert::{format_yolo_yaml, mkdir};
 use crate::dataset::{Dataset, Split};
 use crate::error::{DataError, Result, bail_cfg};
-use crate::image::{ImageFormat, Sample, write_image};
+use crate::image::{Image, ImageFormat, Sample, write_image};
 use crate::rng::Rng;
 use raster::{Background, Canvas, Paint, Prim, bounds_of, hsv_to_rgb, luma};
 use rayon::prelude::*;
@@ -113,7 +113,7 @@ impl SyntheticConfig {
     }
 }
 
-fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
+pub(crate) fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
     for (i, n) in names.iter().enumerate() {
         let n = n.as_ref();
         if n.trim().is_empty() {
@@ -177,7 +177,7 @@ struct Scene {
     grain_seed: u64,
 }
 
-fn rotate_pts(pts: &[[f32; 2]], c: [f32; 2], r: f32, rot: f32) -> Vec<[f32; 2]> {
+pub(crate) fn rotate_pts(pts: &[[f32; 2]], c: [f32; 2], r: f32, rot: f32) -> Vec<[f32; 2]> {
     let (s, co) = math::sin_cos(rot);
     pts.iter().map(|p| [c[0] + r * (p[0] * co - p[1] * s), c[1] + r * (p[0] * s + p[1] * co)]).collect()
 }
@@ -191,7 +191,7 @@ fn regular(n: usize, phase: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-fn shape_prims(k: usize, c: [f32; 2], r: f32, rot: f32, rng: &mut Rng) -> Vec<Prim> {
+pub(crate) fn shape_prims(k: usize, c: [f32; 2], r: f32, rot: f32, rng: &mut Rng) -> Vec<Prim> {
     match SHAPES[k] {
         "circle" => vec![Prim::Disc { c, r }],
         "ring" => {
@@ -242,6 +242,25 @@ fn shape_prims(k: usize, c: [f32; 2], r: f32, rot: f32, rng: &mut Rng) -> Vec<Pr
     }
 }
 
+/// A random background for an image whose short side is `min_side` pixels.
+fn random_background(min_side: f32, rng: &mut Rng) -> Background {
+    let base_h = rng.f32();
+    let bg_col = |rng: &mut Rng, dh: f32| {
+        hsv_to_rgb(base_h + rng.uniform(-dh, dh), rng.uniform(0.05, 0.45), rng.uniform(0.2, 0.92))
+    };
+    let colors = [bg_col(rng, 0.08), bg_col(rng, 0.15), bg_col(rng, 0.5)];
+    Background {
+        kind: rng.below(4) as u8,
+        colors,
+        angle: rng.uniform(0.0, TAU),
+        scale: rng.uniform(0.15, 0.6) * min_side,
+        strength: rng.uniform(0.15, 0.5),
+        stripe_freq: rng.uniform(0.02, 0.12),
+        vignette: if rng.chance(0.5) { rng.uniform(0.1, 0.35) } else { 0.0 },
+        seed: rng.next_u64(),
+    }
+}
+
 fn layout(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> Scene {
     let mut rng = Rng::derive(&[cfg.seed, index as u64, 0x5CE4E]);
     let (aw, ah) = if cfg.vary_aspect {
@@ -253,21 +272,7 @@ fn layout(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> Scene {
     let (width, height) = (((aw * scale).round() as u32).max(16), ((ah * scale).round() as u32).max(16));
     let (w, h) = (width as f32, height as f32);
 
-    let base_h = rng.f32();
-    let bg_col = |rng: &mut Rng, dh: f32| {
-        hsv_to_rgb(base_h + rng.uniform(-dh, dh), rng.uniform(0.05, 0.45), rng.uniform(0.2, 0.92))
-    };
-    let colors = [bg_col(&mut rng, 0.08), bg_col(&mut rng, 0.15), bg_col(&mut rng, 0.5)];
-    let background = Background {
-        kind: rng.below(4) as u8,
-        colors,
-        angle: rng.uniform(0.0, TAU),
-        scale: rng.uniform(0.15, 0.6) * w.min(h),
-        strength: rng.uniform(0.15, 0.5),
-        stripe_freq: rng.uniform(0.02, 0.12),
-        vignette: if rng.chance(0.5) { rng.uniform(0.1, 0.35) } else { 0.0 },
-        seed: rng.next_u64(),
-    };
+    let background = random_background(w.min(h), &mut rng);
 
     let n = if rng.chance(cfg.empty_fraction) || cfg.max_objects == 0 {
         0
@@ -342,6 +347,24 @@ fn render_into(scene: &Scene, grain: f32, canvas: &mut Canvas) -> Sample {
         canvas.draw(&o.prims, &paint);
     }
     Sample { image: canvas.to_image(grain, scene.grain_seed), boxes: scene.boxes.clone(), weights: None }
+}
+
+/// Draws `shapes` in random colours over a random background, for the classification and rotated-box generators.
+pub(crate) fn render_shapes(size: u32, shapes: Vec<Vec<Prim>>, grain: f32, rng: &mut Rng) -> Image {
+    let background = random_background(size as f32, rng);
+    let objects = shapes
+        .into_iter()
+        .map(|prims| Object {
+            class: 0,
+            prims,
+            hue: rng.f32(),
+            sat: rng.uniform(0.45, 1.0),
+            val: rng.uniform(0.35, 1.0),
+        })
+        .collect();
+    let grain_seed = rng.next_u64();
+    render(&Scene { width: size, height: size, background, objects, boxes: Vec::new(), grain_seed }, grain)
+        .image
 }
 
 fn render(scene: &Scene, grain: f32) -> Sample {

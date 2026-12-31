@@ -15,6 +15,8 @@
 //!   seeded [`Rng`]; [`TrainTransform`] chains them like YOLO training (with `close_mosaic`).
 //! - **Loading** ([`DataLoader`]): worker threads decode and augment ahead; batches are identical for a given seed
 //!   and epoch whatever the number of workers.
+//! - **Other tasks**: image folders for classification ([`dataset::classify`]) and rotated boxes in YOLO-OBB format
+//!   ([`dataset::obb`]), each with a loader, augmentation and a synthetic dataset.
 //! - **Synthetic data** ([`synthetic`]): procedural shapes datasets, with boxes or outlines, and stick figures with
 //!   keypoints, for tests, demos and benchmarks.
 //! - **World models** ([`world`]): `.fep` v1 binary episode shards, loose `frames` datasets, deterministic

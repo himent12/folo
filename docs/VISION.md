@@ -34,8 +34,11 @@ tta/pyramid/readout/  Optional learned score and edge corrections, offline fit a
 edges/                Optional single-pass RGB box localization, runtime `LoadedEdgeTable` JSON loader (`table.rs`), training exporter and tests
 track/             Multi-object tracking: mod.rs (ByteTracker, TrackConfig, TrackedDetection, Predictor::predict_sequence), botsort.rs, ocsort.rs,
                    multi.rs (MultiObjectTracker over all three), gmc.rs (camera motion), reid.rs (appearance), frame.rs, store.rs, kalman.rs, assign.rs
+classify/          image classification: model.rs (FoloClassifier), loss.rs, result.rs, eval.rs, train.rs
+obb/               oriented boxes: geometry.rs (exact rotated IoU), probiou.rs, nms.rs, head.rs, model.rs (FoloObbModel), assign.rs, loss.rs, eval.rs, train.rs
+tasks/             what classify/ and obb/ share: io.rs (`.folo` metadata), fit.rs (FitConfig and the training loop)
 segment/, pose/, task_head/   instance segmentation and pose models: heads, losses, metrics, files, trainer
-export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), decode.rs, proto.rs
+export/onnx/       ONNX export: graph.rs, blocks.rs (v1), v2.rs / v2_frontier.rs (FOLO v2-Iso), task.rs (segmentation and pose heads), obb_classify.rs, decode.rs, proto.rs
 precompile.rs      GPU pipeline precompile for a run's kernels
 ```
 
@@ -1049,6 +1052,70 @@ trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
 })?;
 ```
 
+## Image classification (`classify/`)
+
+`FoloClassifier` is the backbone of any detector config (`folo-n..x` or `folo2-n..x`) with the head
+`Conv 1×1 → global average pool → dropout → linear`. The embedding has 1280 channels unless `ClassifyHeadConfig` says
+otherwise. `embed` returns it, for search or clustering.
+
+```rust
+let data = open_image_folder("flowers")?;
+let train = ClassifyLoader::new(Arc::new(data.train), ClassifyLoaderConfig::default())?;
+let val = ClassifyLoader::new(Arc::new(data.val), ClassifyLoaderConfig::val(16, 224))?;
+let mut model = FoloClassifier::new(&ModelConfig::new("n", data.classes.len())?)?;
+model.set_classes(data.classes)?;
+model.transfer_from(&FoloFile::open("folo-n.folo")?)?; // the backbone of a detector
+let mut trainer = ClassifyTrainer::new(model, ClassifyTrainConfig::default(), &train)?;
+trainer.fit(&train, Some(&val), |r| println!("{r:?}"))?;
+trainer.into_model()?.save("flowers.folo")?;
+```
+
+- **Loss.** `classification_loss` is the mean cross-entropy with label smoothing, as PyTorch defines it.
+- **Results.** `ClassificationResult` has `top1`, `top5`, the probabilities and the class names.
+- **Metrics.** `ClassifyEvaluator` gives top-1 and top-5 accuracy, both per class too, the mean of the class
+  accuracies, and the confusion matrix with a row per true class. With more than 4096 classes the matrix is left out.
+- **Prediction.** `predict` classifies the central square of an image, the same view validation uses.
+- **Transfer.** `transfer_from` takes the backbone of a detector or an oriented-box model of the same family (`folo` or
+  `folo2`). From another classifier it takes the head as well, but keeps its own last layer when the class names differ.
+
+## Oriented boxes (`obb/`)
+
+`FoloObbModel` is a whole detector (v1 or v2) with one more head branch, which predicts an angle for each anchor. A
+detection checkpoint starts off everything but that branch (`transfer_from`). Boxes are `ObbBox { cx, cy, w, h, angle }`
+in pixels and radians ([DATA.md](DATA.md#yolo-obb-rotated-boxes) defines the angle).
+
+- **Decode.** The angle is `(sigmoid(logit) - 1/4) · π`, in `(-π/4, 3π/4)`. The DFL distances of the box branch are
+  measured to the object's own sides, in the frame that angle gives. Results are canonical, with the angle in
+  `[0, π/2)`.
+- **Exact IoU.** `rotated_iou` clips one rectangle by the other (Sutherland-Hodgman) and takes the area of what is left
+  (shoelace formula), in `f64`. Boxes whose circumscribed upright rectangles do not meet skip the clipping.
+- **NMS.** `obb_nms` uses that exact IoU, so results do not depend on an approximation. An upright-rectangle test
+  removes most pairs first. By default a box is dropped above an IoU of 0.45 with a better one. For mAP
+  (`ObbNmsConfig::eval`) the limit is 0.7, as in the detectors' validation.
+- **Loss.** `obb_loss` adds a class term, ProbIoU, DFL and an angle term. ProbIoU treats each box as a Gaussian and has
+  a gradient even when boxes do not touch, but it cannot see the angle of a square. The angle term
+  `4 sin²(Δ)` covers those, and its weight falls as a box gets longer. Positives come from the task-aligned assigner
+  with anchors inside the rotated box and ProbIoU as the overlap.
+- **Equivalent descriptions.** `(w, h, θ)` and `(h, w, θ + π/2)` are the same rectangle, and two of its descriptions have
+  an angle in the output's range. The DFL and angle terms use the one nearer to the predicted angle, so a prediction
+  never has to turn more than 90°. For an object just past the end of the range, a prediction at that end turns back
+  through it. Aiming at the unreachable angle outside leaves such predictions stuck at the end, up to 45° off.
+- **One-to-one head.** `head = "o2o"` trains both assignments and predicts without NMS. In v1 each branch has its own
+  angle branch; in v2 both share it, as they share the box branch. Prediction follows the detectors' rule (MODEL.md
+  §6.6): the `max_det` best anchors, each with its best class. With `multi_label` it is the `max_det` best (anchor,
+  class) pairs of those anchors, which is also what the ONNX graph gives.
+- **Metrics.** `ObbEvaluator` computes mAP@50, mAP@75 and mAP@50:95 with exact rotated IoU and COCO's 101 recall points.
+  DOTA's own tool uses VOC-style AP, so its numbers differ slightly.
+- **Not supported.** `dfl_margin`, `iou_head`, `fdr_loops` and `sparse_refine_k` assume upright boxes, so a config with
+  one of them is an error.
+
+`ObbTrainer` works like `ClassifyTrainer`. Both take a `FitConfig`: SGD, AdamW or MuSGD, warmup, linear or cosine decay,
+gradient accumulation to a nominal batch of 64, clipping and weight averaging, with the detection trainer's defaults.
+They run on the CPU or a GPU in `F32`. The assigner and the box part of the oriented loss run on the host.
+
+`folo` commands, the server and Studio do not use these two tasks yet. They are Rust APIs, together with
+[their datasets](DATA.md#yolo-obb-rotated-boxes) and [files](FORMAT.md#classification-and-oriented-box-metadata-folotask--classify-obb).
+
 ## ONNX export
 - `folo_vision::export::onnx`: `FoloModel::to_onnx` and `FoloV2Model::to_onnx` (`export_v2`, `v2.rs`) turn a fused v1
   or FOLO v2-Iso model into an opset-17 graph that mirrors `forward` op for op (raw head outputs — including `iou_raw`
@@ -1065,6 +1132,11 @@ trainer.fit(&data.train, Some(&data.val), |epoch, model, report| {
   `folo2-*` via `Detector::from_file`); parity with onnxruntime is
   `crates/folo-vision/tests/model/onnx.rs` (independent dynamic axes + `FoloV2Model`) and
   `crates/folo-cli/tests/onnx.rs` + `bench/parity/onnx_check.py` ([CLI.md](CLI.md#onnx-export)).
+- `FoloObbModel::to_onnx` and `FoloClassifier::to_onnx` (`obb_classify.rs`) use the same options, layers and checks. An
+  oriented-box graph gives `box_raw`, `cls_raw` and `angle_raw`. With `decode` it gives `[B, A, 5 + nc]`:
+  `cx, cy, w, h, angle` in pixels and radians, then the class scores. For an `o2o` head that is `[B, K, 7]`: box, score,
+  class. A classifier gives `logits [B, nc]`, or `probs` with `decode`. `tests/model/onnx_tasks.rs` checks both in
+  onnxruntime.
 - `.folo` export itself lives in folo-nn ([FORMAT.md](FORMAT.md), [NN.md](NN.md)).
 
 ### Project before upsampling
@@ -1146,7 +1218,8 @@ with `folo.condense` provenance. Unfused `f32` condensed outputs load directly i
 
 ## Tests
 The integration tests in `crates/folo-vision/tests/` are grouped into four binaries by topic: `model/` (`main.rs`,
-`v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`, `task_onnx.rs`), `train/` (`main.rs`,
+`v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`, `task_onnx.rs`,
+`onnx_tasks.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
 (`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`),
 `tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,

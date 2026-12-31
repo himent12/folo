@@ -5,6 +5,7 @@ pub mod proto;
 mod blocks;
 mod decode;
 mod graph;
+mod obb_classify;
 mod task;
 mod v2;
 mod v2_frontier;
@@ -374,7 +375,7 @@ fn build_export(
                 Dim::Value(a) => Dim::Value(opts.max_det.min(*a)),
                 Dim::Param(_) => Dim::Param("max_det".into()),
             };
-            g.topk(&all, nc, opts);
+            g.topk(&all, 4, nc, opts);
             vec![onnx_val("detections", DataType::Float, vec![bdim, k, Dim::Value(6)])]
         } else if let (Some(t), Some(extra)) = (task, &extra) {
             let columns = t.decode(&mut g, &extra.anchors);

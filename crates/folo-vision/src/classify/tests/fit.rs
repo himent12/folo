@@ -1,0 +1,150 @@
+//! Training: a small model learns synthetic shapes.
+
+use folo_core::rng::Rng;
+use folo_core::{Device, Tensor};
+use folo_data::Split;
+use folo_data::dataset::classify::{
+    ClassifyLoader, ClassifyLoaderConfig, SyntheticClassify, SyntheticClassifyConfig,
+};
+use folo_nn::optim::OptimKind;
+use std::sync::Arc;
+
+use crate::classify::*;
+use crate::model::ModelConfig;
+use crate::test_util::{f32v, test_gpu};
+
+fn loader(classes: &[&str]) -> ClassifyLoader {
+    let cfg = SyntheticClassifyConfig {
+        train_per_class: 3,
+        val_per_class: 0,
+        classes: classes.iter().map(|c| c.to_string()).collect(),
+        imgsz: 64,
+        seed: 5,
+        ..SyntheticClassifyConfig::default()
+    };
+    let data = SyntheticClassify::new(cfg, Split::Train).unwrap();
+    let cfg = ClassifyLoaderConfig { shuffle: true, ..ClassifyLoaderConfig::val(6, 64) };
+    ClassifyLoader::new(Arc::new(data), cfg).unwrap()
+}
+
+fn model() -> FoloClassifier {
+    let mut c = ModelConfig::new("n", 2).unwrap();
+    // Statistics that follow a run of a few dozen steps.
+    c.bn_momentum = 0.3;
+    FoloClassifier::with_rng(&c, ClassifyHeadConfig { embed: 64, dropout: 0.0 }, &mut Rng::seed(0)).unwrap()
+}
+
+fn config(epochs: u32) -> ClassifyTrainConfig {
+    let fit = FitConfig {
+        epochs,
+        optimizer: OptimKind::AdamW,
+        lr0: 0.004,
+        lrf: 0.1,
+        weight_decay: 0.0,
+        nominal_batch: 6,
+        ema: false,
+        ..FitConfig::default()
+    };
+    ClassifyTrainConfig { fit, label_smoothing: 0.0 }
+}
+
+#[test]
+fn a_small_model_overfits_shapes() {
+    let data = loader(&["circle", "triangle"]);
+    let mut trainer = ClassifyTrainer::new(model(), config(20), &data).unwrap();
+    let mut losses = Vec::new();
+    trainer.fit(&data, None, |r| losses.push(r.loss)).unwrap();
+    let (first, last) = (losses[0], losses[losses.len() - 1]);
+    assert!(last < 0.1 * first, "{losses:?}");
+    assert_eq!(trainer.validate(&data).unwrap().top1_acc, 1.0);
+    let model = trainer.into_model().unwrap();
+    assert_eq!(model.imgsz(), 64);
+    for i in 0..data.source().len() {
+        let r = model.predict(&data.source().image(i).unwrap()).unwrap();
+        assert_eq!(r.top1, data.source().label(i));
+    }
+}
+
+#[test]
+fn trainer_averages_repeats_and_checks_its_input() {
+    let data = loader(&["circle", "triangle"]);
+    let mut cfg = config(2);
+    (cfg.fit.ema, cfg.fit.optimizer, cfg.fit.lr0, cfg.label_smoothing) = (true, OptimKind::MuSgd, 0.01, 0.1);
+    let run = || {
+        let mut m = model();
+        m.set_dropout(0.2).unwrap();
+        let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+        let mut reports = Vec::new();
+        t.fit(&data, Some(&data), |r| reports.push(r.clone())).unwrap();
+        reports
+    };
+    let reports = run();
+    assert_eq!(reports.iter().map(|r| r.epoch).collect::<Vec<_>>(), [0, 1]);
+    assert!(reports.iter().all(|r| r.loss > 0.0 && r.val.as_ref().unwrap().images == 6));
+    assert_eq!(run(), reports);
+
+    let mut fused = model();
+    fused.fuse().unwrap();
+    assert!(ClassifyTrainer::new(fused, cfg, &data).is_err());
+    assert!(ClassifyTrainer::new(model(), cfg, &loader(&["circle", "ring", "square"])).is_err());
+    for bad in [
+        ClassifyTrainConfig { label_smoothing: 1.0, ..cfg },
+        ClassifyTrainConfig { fit: FitConfig { epochs: 0, ..cfg.fit }, ..cfg },
+    ] {
+        assert!(ClassifyTrainer::new(model(), bad, &data).is_err());
+    }
+    assert!(evaluate_classifier(&model(), &data).is_err(), "still in training mode");
+}
+
+#[test]
+fn gpu_training_follows_the_cpu() {
+    let Some(gpu) = test_gpu() else { return };
+    let data = loader(&["circle", "triangle"]);
+    let mut cfg = config(2);
+    (cfg.fit.ema, cfg.fit.optimizer, cfg.fit.lr0) = (true, OptimKind::MuSgd, 0.01);
+    let run = |device| {
+        let mut m = model();
+        m.to_device(device).unwrap();
+        let start = f32v(&m.head.linear.weight);
+        let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+        let mut losses = Vec::new();
+        t.fit(&data, None, |r| losses.push(r.loss)).unwrap();
+        assert_ne!(f32v(&t.model().head.linear.weight), start, "the weights did not change");
+        assert_eq!(t.validate(&data).unwrap().images, 6);
+        assert_eq!(t.into_model().unwrap().device(), device);
+        losses
+    };
+    let (want, got) = (run(Device::Cpu), run(gpu));
+    assert!(want.iter().zip(&got).all(|(w, g)| (w - g).abs() < 0.05 * w), "{got:?} {want:?}");
+}
+
+#[test]
+fn an_update_is_the_mean_gradient_of_its_images_in_any_batches() {
+    let source = loader(&["circle", "triangle"]).source().clone();
+    let bias_after_an_epoch = |batch: usize| {
+        let data = ClassifyLoader::new(source.clone(), ClassifyLoaderConfig::val(batch, 64)).unwrap();
+        let mut cfg = config(1);
+        (cfg.fit.optimizer, cfg.fit.lr0, cfg.fit.momentum) = (OptimKind::Sgd, 0.1, 0.0);
+        (cfg.fit.warmup_epochs, cfg.fit.clip_grad_norm) = (0.0, 0.0);
+        // Without weights the scores are the bias, whatever BatchNorm makes of the batches.
+        let m = model();
+        let (weight, bias) = (&m.head.linear.weight, m.head.linear.bias.as_ref().unwrap());
+        folo_core::with_no_grad(|| {
+            weight.copy_from(&Tensor::zeros(weight.dims())).unwrap();
+            bias.copy_from(&Tensor::from_vec(vec![1.0, -1.0], [2]).unwrap()).unwrap();
+        });
+        let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+        // A batch that is refused, here for want of gradients, does not count.
+        let first = data.epoch(0).next().unwrap().unwrap();
+        assert!(folo_core::with_no_grad(|| t.train_step(&first)).is_err());
+        t.train_epoch(&data).unwrap();
+        f32v(t.model().head.linear.bias.as_ref().unwrap())
+    };
+    // One update of three images of each class: the gradient is softmax(1, -1) less (1/2, 1/2).
+    let step = 0.1 * (1.0 / (1.0 + (-2.0f32).exp()) - 0.5);
+    for batch in [6, 4, 3, 2, 1] {
+        let bias = bias_after_an_epoch(batch);
+        let off = (bias[0] - (1.0 - step)).abs().max((bias[1] - (step - 1.0)).abs());
+        assert!(off < 1e-6, "batches of {batch}: {bias:?}, step {step}");
+    }
+}

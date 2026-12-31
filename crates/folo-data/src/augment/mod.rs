@@ -35,7 +35,9 @@ pub use geometry::{
     BoxFilter, affine_sample, flip_lr, flip_ud, random_affine, random_affine_matrix, resize_long_side,
     transform_boxes,
 };
-pub(crate) use geometry::{compact_boxes_and_weights, fit_rect_dims, flip_lr_image, resize_fit_rect};
+pub(crate) use geometry::{
+    compact_boxes_and_weights, fit_rect_dims, flip_lr_image, flip_ud_image, resize_fit_rect,
+};
 pub use hsv::{apply_hsv, random_hsv};
 pub use mosaic::{mixup, mosaic_affine, mosaic4};
 pub use perspective::{projective_sample, random_projective_matrix};
@@ -220,7 +222,7 @@ impl AugmentConfig {
     /// Derive the transform from the original recipe each epoch, including after a resume.
     /// For close start C and window D = min(decay_epochs, C), strength is (C - epoch) / D
     /// clamped to [0, 1]. A run closed from the start has zero strength throughout.
-    fn for_epoch(mut self, epoch: u32, epochs: u32) -> Self {
+    pub(crate) fn for_epoch(mut self, epoch: u32, epochs: u32) -> Self {
         self = self.canonical_scale();
         if self.decay_epochs == 0 || epochs == 0 {
             return self;
