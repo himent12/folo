@@ -228,7 +228,7 @@ impl FoloApp {
         cx: &mut Cx<'_>,
     ) -> El {
         let t = theme(cx);
-        let no_models = self.store.models.ready().is_some_and(|m| m.is_empty());
+        let no_models = self.store.no_detectors();
         if self.play_image.is_none() {
             return self.stage_empty(&t, no_models, w, cx);
         }

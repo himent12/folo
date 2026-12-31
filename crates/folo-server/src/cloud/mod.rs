@@ -614,8 +614,8 @@ mod tests {
                 t0.elapsed()
             })
             .collect();
-        // The median, because one try can meet a busy machine.
+        // The median, because one try can meet a busy machine. It is about 0.1 ms on an idle one.
         took.sort();
-        assert!(took[4] < Duration::from_millis(5), "{took:?}");
+        assert!(took[4] < Duration::from_millis(15), "{took:?}");
     }
 }

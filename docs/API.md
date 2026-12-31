@@ -352,10 +352,11 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   **Models of other tasks** (`task`, additive): a `.folo` file whose `folo.task` is `segment`, `pose`, `classify`, `obb`,
   `semseg` or `depth` lists like any other, with that `task`; detectors leave the field out. `classes` and `imgsz` come
   from its `folo.config`, `arch` is the size of the network (`folo-n` if the file names none), and `flops_g` counts
-  only the detector the model is built on (`0` for one built on none). The server answers `GET /api/models/{id}` and
-  hands out the stored file (`/weights` without `format`). It cannot run such a model: `/api/predict`, `/api/val`,
-  `/eval`, `/profile`, `/export`, `/weights?format=…`, starting a run or an RL run from it, and benchmark entries
-  answer `501 not_implemented`, naming the task.
+  only the detector the model is built on (`0` for one built on none, and for a classifier, which keeps only the
+  backbone). The server answers `GET /api/models/{id}` and hands out the stored file (`/weights` without `format`). It
+  cannot run such a model: `/api/predict`, `/api/val`, `/eval`, `/profile`, `/export`, `/weights?format=…`, starting a
+  run or an RL run from it, and benchmark entries answer `501 not_implemented`, naming the task. Studio and Desktop list
+  these models and offer only detectors where one is needed.
   `v2` (additive, present only for `folo2-*` models; omitted for v1 models and older servers): structural FOLO v2 recipe
   extracted from `folo.config` (`{ "spec", "plus", "iou_head", "spd_stem", "fullpad", "mal_bias_prior"?, "fdr_loops"?, "mhc_neck"?, "wide_p5"?, "spatial_pe"?, "area_attn"?, "aifi_layers"?, "fdr_cls_ctx"?, "fdr_edge_sample"?, "sparse_refine_k"?, "sparse_refine_layers"?, "sparse_refine_iter"? }`; optional frontier fields are omitted when disabled / `0`).
 - `GET /api/models/{id}` → `Model` (plus `arch_name` in the JSON body and the matching `x-folo-arch` response header). The weights of a run in progress are not listed, but its `m_<run suffix>-last`

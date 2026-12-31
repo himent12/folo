@@ -95,7 +95,7 @@ impl FoloApp {
         let mut header_actions = Vec::new();
         {
             let mut u = self.kit(window, cx);
-            if models.is_some_and(|m| m.len() >= 2) {
+            if self.store.detectors().nth(1).is_some() {
                 header_actions.push(
                     u.opt_sec(
                         "models-compare",

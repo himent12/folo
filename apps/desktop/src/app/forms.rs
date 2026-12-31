@@ -7,6 +7,7 @@ use folo_ui::{Entity, Subscription};
 use crate::api::*;
 use crate::arch::{ArchFamily, ModelArch};
 use crate::input::TextInput;
+use crate::store::is_detector;
 use crate::ui::f3;
 
 use super::FoloApp;
@@ -309,7 +310,7 @@ pub fn start_choices_with_arch(
 ) -> Vec<StartChoice> {
     let mut out =
         vec![StartChoice { id: None, label: "From scratch".into(), detail: None, arch: None, family: None }];
-    let trainable = |m: &&Model| m.fused != Some(true);
+    let trainable = |m: &&Model| m.fused != Some(true) && is_detector(m);
     let published = |m: &&Model| m.source == Some(ModelSource::Published);
     let score = |m: &Model| m.metrics.as_ref().map_or(-1., |s| s.map50_95);
     let mut trained: Vec<&Model> = models.iter().filter(|m| trainable(m) && !published(m)).collect();

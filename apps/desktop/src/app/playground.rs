@@ -728,7 +728,7 @@ impl FoloApp {
             Load::Failed(_) if self.store.runs.error().is_some() => Some("Not connected"),
             Load::Failed(_) => Some("Models didn't load: retry under Best models"),
             Load::Idle | Load::Loading => Some("Loading models…"),
-            Load::Ready(m) if m.is_empty() => Some("Train a model first"),
+            Load::Ready(_) if self.store.no_detectors() => Some("Train a model first"),
             Load::Ready(_) => None,
         }
     }
@@ -828,7 +828,7 @@ impl FoloApp {
 
     pub(super) fn model_in_context(&self, route: &Route) -> Option<String> {
         match route {
-            Route::Model(id) => Some(id.clone()),
+            Route::Model(id) => self.store.model(id).is_none_or(is_detector).then(|| id.clone()),
             Route::Run(id) => self
                 .store
                 .run(id)

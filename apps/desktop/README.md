@@ -228,6 +228,9 @@ Models with no correct detections in validation offer no recommended threshold. 
 with the usual Playground settings. When only some classes have positive F1 scores, the other classes
 use the global cutoff in Playground and in the calibrated JSON you copy.
 
+Models lists models of other vision tasks (`task`) too, such as segmentation. The server cannot run, evaluate or train
+them, so their page has no such actions, and every picker reads `Store::detectors()`.
+
 In **Models → Compare**, put the baseline first or press **B** to cycle through the selected checkpoints.
 The comparison checks dataset revisions in `src/screens/models/compare/evaluation.rs`. The table in
 `table.rs` matches classes by name and withholds differences when the evaluations cannot be compared.

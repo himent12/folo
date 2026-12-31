@@ -5,7 +5,7 @@ import GitCompare from '$icons/git-compare-arrows';
 import Search from '$icons/search';
 import { computed, css, effect, For, signal } from 'fw';
 import { hub } from '$lib/api/index';
-import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
+import { isDetector, modelsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import type { Dataset, Model, Run } from '$lib/api/types';
 import { unlike, versusYolo26n } from '$lib/benchmarks';
@@ -175,7 +175,7 @@ export default function Models() {
   const canExport = computed(() => !!models.data && shownCount.get() > 0);
   const comparePath = computed(() => {
     if (dsFilter.get() === 'all' && !query.get().trim()) return '/models/compare';
-    const ids = groups.get().flatMap((g) => g.rows).slice(0, 2).map((m) => encodeURIComponent(m.id)).join(',');
+    const ids = groups.get().flatMap((g) => g.rows).filter(isDetector).slice(0, 2).map((m) => encodeURIComponent(m.id)).join(',');
     return ids ? `/models/compare?ids=${ids}` : '/models/compare';
   });
   const searchEl = signal<HTMLInputElement | undefined>(undefined);
@@ -200,7 +200,7 @@ export default function Models() {
   const filterBind = { get: () => (loadedFilter() ? dsFilter.get() : 'all'), set: (v: string) => { if (loadedFilter()) dsFilter.set(v); } };
 
   return (
-    <Page title="Models" sub={facts.get() ? factsEl : undefined} subPhone={facts.get() ? factsEl : undefined} actions={models.data?.length ? () => <>{(models.data?.length ?? 0) >= 2 ? <Button icon={GitCompare} href={href(comparePath.get())} disabled={!shownCount.get()} aria-label="Compare models">Compare</Button> : null}{canExport.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export models" items={exportItems} /> : null}</> : undefined}>
+    <Page title="Models" sub={facts.get() ? factsEl : undefined} subPhone={facts.get() ? factsEl : undefined} actions={models.data?.length ? () => <>{(models.data ?? []).filter(isDetector).length >= 2 ? <Button icon={GitCompare} href={href(comparePath.get())} disabled={!shownCount.get()} aria-label="Compare models">Compare</Button> : null}{canExport.get() ? <Menu icon={Download} text={phone.current ? undefined : 'Export'} label="Export models" items={exportItems} /> : null}</> : undefined}>
       <PhoneSections label="Models and benchmarks" items={[{ label: 'Models', path: '/models', current: true }, { label: 'Benchmarks', path: '/benchmarks', current: false }]} />{' '}
       <div class="list-toolbar">
         <div class="lt-filter">

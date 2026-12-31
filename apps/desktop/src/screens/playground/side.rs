@@ -5,7 +5,7 @@ use folo_ui::relative;
 
 use super::page::{offered_conf, pick_val_samples, sample_tile_tip};
 use super::{between, col, err_panel, hover_bg, label_med, rail_width, row, section_bar, surface, wrap_row};
-use crate::api::{PredictResponse, ScoredBox, SystemInfo};
+use crate::api::{Model, PredictResponse, ScoredBox, SystemInfo};
 use crate::screens::{image_canvas, loading_rows};
 use crate::store::ImgKind;
 use crate::viz::Fit;
@@ -148,7 +148,7 @@ impl FoloApp {
         cx: &mut Cx<'_>,
     ) -> El {
         let t = theme(cx);
-        let models = self.store.models.ready().cloned().unwrap_or_default();
+        let models: Vec<Model> = self.store.detectors().cloned().collect();
         let model = self.play_shown_model().cloned();
         let e2e = model.as_ref().is_some_and(|m| self.model_e2e(m));
         let best_conf = model.as_ref().and_then(|m| m.metrics.as_ref()).and_then(offered_conf);

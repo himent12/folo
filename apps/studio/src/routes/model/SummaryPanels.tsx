@@ -207,7 +207,7 @@ export function DetailsList(props: {
         </dl>
         <dl class="col">
           <Kv k="Evaluated on" cls="evald">
-            {props.unevaluated ? <span class="muted">Not evaluated: no registered dataset has its classes</span>
+            {props.unevaluated ? <span class="muted">{m().task ? 'Not evaluated: not a detector' : 'Not evaluated: no registered dataset has its classes'}</span>
               : src().datasetName && src().datasetId && !props.removed(src().datasetId) ? <a class="link" href={href(`/datasets/${encodeURIComponent(src().datasetId!)}`)}>{src().datasetName}</a>
                 : src().datasetName ? <span>{src().datasetName}</span> : null}{' '}
             {props.unevaluated ? null : <span class="num" class:faint={!!src().datasetName}>{src().split ? `${splitWord(src().split!)} split` : 'split not reported'}{props.ev ? `, ${count(props.ev.images, 'image')}` : ''}</span>}

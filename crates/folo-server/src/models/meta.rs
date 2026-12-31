@@ -23,7 +23,8 @@ pub struct FileMeta {
     pub task: Option<String>,
     pub arch: Arch,
     pub arch_name: String,
-    /// The architecture of the detector: the model itself, or what a task's head sits on (`None` without one).
+    /// The architecture of the detector: the model itself, or what a task's head sits on (`None` without one, or with
+    /// only its backbone).
     pub detector: Option<String>,
     pub spec: u32,
     /// FOLO-n weights with the smaller localization tower.
@@ -201,6 +202,8 @@ fn task_meta(file: FileMeta, m: CustomMetadata) -> folo_nn::Result<FileMeta> {
         }
     };
     Ok(FileMeta {
+        // A classifier is built from a detector's config, but keeps only the backbone.
+        detector: file.detector.filter(|_| m.task.as_str() != "classify"),
         task: Some(m.task.as_str().to_string()),
         imgsz: config.imgsz.get(),
         classes: config.classes,

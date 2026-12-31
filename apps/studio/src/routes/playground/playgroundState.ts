@@ -1,7 +1,7 @@
 // Playground view-state helpers, image intake, source lifecycle, model catalog, WASM/weights probing, and selection/sheet hooks.
 import { computed, effect, onCleanup, onWindow, signal, untrack, type MediaQuery, type ReadSignal, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
-import { modelsResource, refreshOnModelsChange } from '$lib/api/models';
+import { detectorsResource, refreshOnModelsChange } from '$lib/api/models';
 import { Resource } from '$lib/api/resource';
 import {
   FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE,
@@ -222,7 +222,7 @@ export function sampleImages(model: ReadSignal<Model | null>): ReadSignal<{ ds: 
 }
 
 export function useModelCatalog(onSyncUrl: (id: string) => void) {
-  const models = modelsResource();
+  const models = detectorsResource();
   const runs = new Resource((s) => hub.api.runs(s), { startFrom: () => watched.source });
   refreshOnModelsChange(runs);
   const datasets = new Resource((s) => hub.api.datasets(s));

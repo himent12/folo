@@ -75,6 +75,11 @@ impl<T> From<ApiResult<T>> for Load<T> {
     }
 }
 
+/// Whether `m` finds boxes. The server lists models of other vision tasks, but cannot run, score or train them yet.
+pub fn is_detector(m: &Model) -> bool {
+    m.task.is_none()
+}
+
 /// Order `a` before `b` by higher mAP50-95 (unevaluated last), `-best` before `-last`, then earlier `created`.
 pub fn better_model(a: &Model, b: &Model) -> Ordering {
     let score = |m: &Model| m.metrics.as_ref().map_or(-1., |x| x.map50_95);
@@ -178,8 +183,12 @@ impl Store {
         pub fn run_arch(&self, r: &Run) -> ModelArch => self.run_archs.get(&r.id).or_else(|| r.model_id.as_deref().and_then(|id| self.model_archs.get(id))).or_else(|| r.config.weights.as_deref().and_then(|id| self.model_archs.get(id))).copied().unwrap_or_else(|| ModelArch::v1(r.config.arch));
         /// Canonical architecture for a model (`folo-*` or `folo2-*`).
         pub fn model_arch(&self, m: &Model) -> ModelArch => self.model_archs.get(&m.id).or_else(|| (!self.probed_model_archs.contains(&m.id)).then(|| m.run_id.as_deref().and_then(|id| self.run_archs.get(id))).flatten()).copied().unwrap_or_else(|| ModelArch::v1(m.arch));
-        /// Best model among those trained on `dataset` if any, else overall.
-        pub fn best_model(&self, dataset: Option<&str>) -> Option<&Model> => { let models = self.models.ready()?; models.iter().filter(|m| dataset.is_some_and(|d| self.model_dataset(m) == Some(d))).min_by(|a, b| better_model(a, b)).or_else(|| models.iter().min_by(|a, b| better_model(a, b))) };
+        /// The loaded models that can be run, scored or trained from.
+        pub fn detectors(&self) -> impl Iterator<Item = &Model> => self.models.ready().into_iter().flatten().filter(|m| is_detector(m));
+        /// The models are loaded, and none is a detector.
+        pub fn no_detectors(&self) -> bool => self.models.ready().is_some() && self.detectors().next().is_none();
+        /// Best detector among those trained on `dataset` if any, else overall.
+        pub fn best_model(&self, dataset: Option<&str>) -> Option<&Model> => self.detectors().filter(|m| dataset.is_some_and(|d| self.model_dataset(m) == Some(d))).min_by(|a, b| better_model(a, b)).or_else(|| self.detectors().min_by(|a, b| better_model(a, b)));
         /// Update `health` from periodic `/system` refresh results (`err = None` triggers re-check after failure).
         pub fn note_reachability(&mut self, err: Option<&ApiError>) => match err { Some(e) if e.code == "server_unreachable" || e.code == "unauthorized" => self.health = Load::Failed(e.clone()), None if matches!(self.health, Load::Failed(_)) => self.health = Load::Idle, _ => {} };
     }
