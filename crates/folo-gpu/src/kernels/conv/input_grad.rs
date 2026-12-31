@@ -425,7 +425,7 @@ fn conv2d_backward_input_phased(
         if coop && coop::encode_conv_backward_input_phase(ctx, d, &g, ph, vec_a, packed.raw(), grad, gx)? {
             continue;
         }
-        let cfg = gemm::pick_config_conv(ctx, &g);
+        let cfg = gemm::phase_dx_config(ctx, &g);
         let spec = ph.spec(conv_spec(
             matmul_spec(base_spec(&g, cfg), &g, (cfg.bm, cfg.bn, cfg.bk), (vec_a, false, false), 2),
             d,
@@ -491,7 +491,7 @@ pub fn conv2d_backward_input(
         if coop && coop::encode_gemm(ctx, &g, DType::F16, weight, grad, ctx.dummy(), gx, cfg)? {
             return Ok(());
         }
-        return gemm::gemm_with_config(ctx, &g, weight, grad, None, gx, gemm::pick_config_conv(ctx, &g));
+        return gemm::gemm_with_config(ctx, &g, weight, grad, None, gx, gemm::pointwise_dx_config(ctx, &g));
     }
     let k_dim = cout_g * khkw;
     let g = dx_gemm_desc(d, (cin_g, hw_in, k_dim), (oh, ow), 0, false);
@@ -551,14 +551,11 @@ mod tests {
     fn subpixel_respects_grid_and_binding_limits() {
         let normal = s2_desc(128, 80, 80, 128);
         assert!(subpixel_fits(&normal, true, coop::stride2_dx_tile(4 * 128, 1600, 1), 65_535, 128 << 20));
-        let huge_cin = s2_desc(1_100_000, 3, 3, 1);
-        assert!(!subpixel_fits(
-            &huge_cin,
-            true,
-            coop::stride2_dx_tile(4 * 1_100_000, 4, 1),
-            65_535,
-            u64::MAX
-        ));
+        // Four rows per channel: 128-row tiles cover up to 65,535 × 128 = 8,388,480.
+        for (c_in, fits) in [(1_100_000, true), (2_097_120, true), (2_097_121, false)] {
+            let tile = coop::stride2_dx_tile(4 * c_in, 4, 1);
+            assert_eq!(subpixel_fits(&s2_desc(c_in, 3, 3, 1), true, tile, 65_535, u64::MAX), fits, "{c_in}");
+        }
         let huge_hw = s2_desc(16, 8192, 4096, 16);
         assert!(!subpixel_fits(&huge_hw, true, coop::stride2_dx_tile(64, 4096 * 2048, 1), 65_535, u64::MAX));
         let big_w = s2_desc(2048, 8, 8, 2048);

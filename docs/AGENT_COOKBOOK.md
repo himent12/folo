@@ -292,8 +292,8 @@ Run `folo-s` fine-tuning locally because cloud training requires a v1 architectu
 `compute.max_hours` (default 12, range 0.25–720) caps spend and arms the worker watchdog. Once in
 `training`, a cloud run keeps going even if the MCP session closes; `train { "resume_run_id": "run_7b2e", "compute":
 ... }` resumes a stopped or lost run on a fresh instance. Passing `"compute": null` resumes on this machine instead,
-keeping the run's stored `amp` setting (so an `amp: true` run needs a local GPU started with `--tensor-cores` /
-`FOLO_GPU_TENSOR_CORES=1`, or else start a new f32 run using the run's weights).
+keeping the run's stored `amp` setting (so an `amp: true` run needs a local GPU with its tensor cores on, by default or
+with `--tensor-cores` / `FOLO_GPU_TENSOR_CORES=1`, or else start a new f32 run using the run's weights).
 
 CLI (`folo weights`, `folo cloud`, and `folo train --cloud <CONNECTION_ID>` `[--offer ID] [--max-hours H] [--disk-gb GB] [--max-preempt-retries N] [--swarm-size N] [--hybrid]` manage the local cache, connections, offers, instances, and cloud runs directly):
 ```sh

@@ -135,7 +135,8 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
   request, as a run would). `shader_f16`: the device computes in f16, so `precision: f16` inference runs in half
   precision (else it falls back to f32). `tensor_cores.available`: the adapter reports the 16×16×16 f16 → f32
   cooperative matrices the tensor-core kernels need (docs/GPU.md, Tensor cores); `enabled`: they are on for this
-  server (`folo serve --tensor-cores` / `FOLO_GPU_TENSOR_CORES=1`, and the start-up self-test passed); `reason`:
+  server: by default on GPUs and drivers FOLO was tested on, elsewhere with `folo serve --tensor-cores` /
+  `FOLO_GPU_TENSOR_CORES=1`, once the start-up self-test passed; `reason`:
   why not, exactly as `folo doctor` prints it (`off (not requested: ...)`, `off: <adapter> (<backend>) has no
   cooperative matrices in wgpu`, `off: the tensor-core self-test failed (...)`, ...), `null` when enabled.
   `amp.available`: a run with `"amp": true` can start, the trainer's own check (`folo_vision::train::amp_support`, without its side effect)
@@ -700,7 +701,7 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
                "close_mosaic": 10 },
   "seed": 0,
   "amp": false,                // mixed-precision training (docs/MODEL.md §8.8): f16 on GPU tensor cores, f32 master
-                               // weights; needs `folo serve --tensor-cores` on a GPU with them, else POST /api/runs
+                               // weights; needs them on (`capabilities.tensor_cores`), else POST /api/runs
                                // answers `501 not_supported` (nothing is queued)
   "head": "o2m",               // o2m | o2o: o2o adds the NMS-free one-to-one head (docs/MODEL.md §6.6), trained with
                                // dual assignment; the run's models then predict and validate without NMS (predict
@@ -854,9 +855,9 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   Real mode runs folo-vision's `Predictor` (docs/MODEL.md §9: EMA weights, fused, letterboxed `rect` at the model's
   `imgsz`) on the server's `--device` (`device` is `cpu` or `gpu:<n>`) at the server's `--precision` (`f32`, the
   default; `f16` runs the model in half precision, f16 weights and activations with f32 accumulation, on a GPU with
-  `shader-f16`, and falls back to f32 with a logged warning elsewhere; so `device: gpu:0` plus `precision: f16`; with
-  `folo serve --tensor-cores` the f16 convolutions and matrix products run on the GPU's tensor cores where it has
-  them).
+  `shader-f16`, and falls back to f32 with a logged warning elsewhere; so `device: gpu:0` plus `precision: f16`; the
+  f16 convolutions and matrix products run on the GPU's tensor cores where `capabilities.tensor_cores` says they are
+  on).
   Loaded models stay in an LRU of 4 (keyed by the weights file's path, size and modification time, and the precision,
   so retrained weights are reloaded; concurrent cache misses for the same `(file, device, precision)` share one
   single-flight load while distinct keys load in parallel, and each loaded predictor serves one request at a time);

@@ -128,19 +128,22 @@ impl TileConfig {
     pub const LARGE_BK16: Self = Self { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8 };
     /// 128×128 tiles, depth 8, 8×8 outputs per thread, 256 threads (~16.1 KiB padded).
     pub const LARGE: Self = Self { bm: 128, bn: 128, bk: 8, tm: 8, tn: 8 };
-    /// 64×128 tiles, depth 16, 4×8 per thread, 256 threads.
-    pub const MEDIUM: Self = Self { bm: 64, bn: 128, bk: 16, tm: 4, tn: 8 };
-    /// 64×64 tiles, depth 16, 4×4 per thread, 256 threads.
-    pub const SMALL: Self = Self { bm: 64, bn: 64, bk: 16, tm: 4, tn: 4 };
+    /// 64×128 tiles, depth 16, 8×8 per thread, 128 threads.
+    pub const MEDIUM: Self = Self { bm: 64, bn: 128, bk: 16, tm: 8, tn: 8 };
+    /// 64×64 tiles, depth 16, 8×4 per thread, 128 threads (16.3 KiB padded).
+    pub const SMALL: Self = Self { bm: 64, bn: 64, bk: 16, tm: 8, tn: 4 };
     /// 64×64 tiles, depth 8, 8×4 per thread, 128 threads (~8.1 KiB padded): fallback for 16 KiB devices.
     pub(crate) const SMALL_16K: Self = Self { bm: 64, bn: 64, bk: 8, tm: 8, tn: 4 };
     /// 64×128 tiles, depth 8, 8×8 per thread, 128 threads (12,416 B padded): `BN = 128` fallback for wide-`N`
     /// grids (`ceil(N / 64) > 65_535`) on 16/32 KiB workgroup-storage devices.
     pub(crate) const WIDE_16K: Self = Self { bm: 64, bn: 128, bk: 8, tm: 8, tn: 8 };
-    /// 32×128 tiles, depth 32, 4×4 per thread, 256 threads (40.5 KiB padded): `M <= 32`.
-    pub const ROWS32: Self = Self { bm: 32, bn: 128, bk: 32, tm: 4, tn: 4 };
-    /// 16×128 tiles, depth 32, 4×4 per thread, 128 threads (36.5 KiB padded): `M <= 16`.
-    pub const ROWS16: Self = Self { bm: 16, bn: 128, bk: 32, tm: 4, tn: 4 };
+    /// 32×128 tiles, depth 16, 4×8 per thread, 128 threads (20.3 KiB padded): `M <= 32`.
+    pub const ROWS32: Self = Self { bm: 32, bn: 128, bk: 16, tm: 4, tn: 8 };
+    /// 16×64 tiles, depth 32, 4×4 per thread, 64 threads (20.5 KiB padded): `M <= 16`.
+    pub const ROWS16: Self = Self { bm: 16, bn: 64, bk: 32, tm: 4, tn: 4 };
+    /// 32×64 tiles, depth 32, 8×4 per thread, 64 threads (24.5 KiB padded): grids too small to fill the GPU with
+    /// wider tiles, and `N` just past a multiple of 128.
+    pub const DEEP: Self = Self { bm: 32, bn: 64, bk: 32, tm: 8, tn: 4 };
     /// 32×64 tiles, depth 16, 4×4 per thread, 128 threads (~12.5 KiB padded): medium low-occupancy grids.
     pub(crate) const COMPACT_32X64: Self = Self { bm: 32, bn: 64, bk: 16, tm: 4, tn: 4 };
     /// 32×32 tiles, depth 16, 4×4 per thread, 64 threads (~8.4 KiB padded): low-occupancy grids.
@@ -190,13 +193,15 @@ pub(crate) fn check_config(ctx: &GpuContext, cfg: TileConfig) -> Result<()> {
     Ok(())
 }
 
+/// Most workgroups a dispatch may have along one axis.
+const MAX_WG: usize = 65_535;
+
 /// Picks a tile config from the problem size and the device's workgroup memory.
 pub fn pick_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
     pick_config_for(ctx.caps().max_workgroup_storage, d)
 }
 
 pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
-    const MAX_WG: usize = 65_535;
     let batch = d.batch.0.saturating_mul(d.batch.1);
     if d.m <= 16 {
         if (d.n <= 64 || d.n.div_ceil(32).saturating_mul(batch) <= 256) && d.n.div_ceil(32) <= MAX_WG {
@@ -209,27 +214,29 @@ pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
                 return cfg;
             }
         }
-        if d.n > 64 && d.n.div_ceil(128) <= MAX_WG && TileConfig::ROWS16.workgroup_bytes() <= max_wg {
+        if d.n > 64 && d.n.div_ceil(64) <= MAX_WG && TileConfig::ROWS16.workgroup_bytes() <= max_wg {
             return TileConfig::ROWS16;
         }
     }
-    let large = if d.k >= 32 && TileConfig::LARGE_BK16.workgroup_bytes() <= max_wg {
-        TileConfig::LARGE_BK16
-    } else {
-        TileConfig::LARGE
-    };
-    for cfg in [large, TileConfig::MEDIUM] {
-        let (bm, bn) = (cfg.bm as usize, cfg.bn as usize);
-        let groups = d.m.div_ceil(bm).saturating_mul(d.n.div_ceil(bn)).saturating_mul(batch);
-        let row_waste = d.m.div_ceil(bm).saturating_mul(bm) as f64 / d.m.max(1) as f64;
-        if groups >= 64 && row_waste <= 1.25 && cfg.workgroup_bytes() <= max_wg {
-            return cfg;
+    let deep = d.k >= 32 && deep_fits(max_wg, d);
+    // F16 moves half the bytes, so it gains less from fewer, busier threads.
+    let f16 = d.dtype == DType::F16;
+    let medium = TileConfig { tm: if f16 { 4 } else { 8 }, ..TileConfig::MEDIUM };
+    // Deep tiles read a stored row of `K` in longer runs. With `K` across the rows of both operands, wide ones do.
+    let min_medium = if deep && (d.trans_b || !d.trans_a) { 128 } else { 64 };
+    for (cfg, min_groups) in [(large_tile(max_wg, d.k), 64), (medium, min_medium)] {
+        if grid(d, cfg) >= min_groups && !wasteful(d.m, cfg.bm) && cfg.workgroup_bytes() <= max_wg {
+            let narrow = if f16 { d.n <= 64 } else { wasteful(d.n, cfg.bn) };
+            return if deep && narrow { TileConfig::DEEP } else { cfg };
         }
     }
+    let pointwise = d.k >= 64 && POINTWISE.workgroup_bytes() <= max_wg;
     if d.m <= 32 {
         let cfg = if (d.n <= 32 || d.n.div_ceil(32).saturating_mul(batch) < 128) && d.n.div_ceil(32) <= MAX_WG
         {
-            Some(TileConfig::COMPACT_32X32)
+            Some(if pointwise { POINTWISE } else { TileConfig::COMPACT_32X32 })
+        } else if deep && d.k >= 128 {
+            Some(TileConfig::DEEP)
         } else if (d.n <= 64 || d.n.div_ceil(64).saturating_mul(batch) < 256) && d.n.div_ceil(64) <= MAX_WG {
             Some(TileConfig::COMPACT_32X64)
         } else if d.n.div_ceil(128) <= MAX_WG && TileConfig::ROWS32.workgroup_bytes() <= max_wg {
@@ -243,11 +250,12 @@ pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
             return cfg;
         }
     }
-    let small_groups = d.m.div_ceil(64).saturating_mul(d.n.div_ceil(64)).saturating_mul(batch);
-    if small_groups < 80 {
+    let units = grid(d, TileConfig::MEDIUM);
+    let small = if d.n <= 64 { units < 80 && (units < 24 || d.k < 128) } else { units < 24 };
+    if small || (!deep && grid(d, TileConfig::SMALL) < 80) {
         let cfg = if d.n <= 64 {
             TileConfig::COMPACT_32X16
-        } else if d.k >= 64 && d.k.is_multiple_of(32) && POINTWISE.workgroup_bytes() <= max_wg {
+        } else if pointwise {
             POINTWISE
         } else {
             TileConfig::COMPACT_32X32
@@ -256,52 +264,138 @@ pub(crate) fn pick_config_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
             return cfg;
         }
     }
+    if deep {
+        return TileConfig::DEEP;
+    }
     if d.n.div_ceil(64) > MAX_WG && TileConfig::WIDE_16K.workgroup_bytes() <= max_wg {
         return TileConfig::WIDE_16K;
     }
     if TileConfig::SMALL.workgroup_bytes() <= max_wg { TileConfig::SMALL } else { TileConfig::SMALL_16K }
 }
 
-/// [`pick_config`] for forward convolutions, adding [`TileConfig::ROWS16`] / [`TileConfig::ROWS32`] for small `M`
-/// and compact `32×16` / `32×32` tiles for small spatial planes (`N <= 32`).
-pub fn pick_config_conv(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
-    const MAX_WG: usize = 65_535;
-    let max_wg = ctx.caps().max_workgroup_storage;
-    let batch = d.batch.0.saturating_mul(d.batch.1);
-    let narrow = match d.m {
-        0..=16 => Some(TileConfig::ROWS16),
-        17..=32 => Some(TileConfig::ROWS32),
-        _ => None,
-    };
-    if let Some(cfg) = narrow
-        && d.n.div_ceil(cfg.bn as usize).saturating_mul(batch) >= 64
-        && cfg.workgroup_bytes() <= max_wg
-    {
-        return cfg;
-    }
-    if d.m > 16 && d.m.div_ceil(32) <= MAX_WG {
-        if d.n <= 16 && TileConfig::COMPACT_32X16.workgroup_bytes() <= max_wg {
-            return TileConfig::COMPACT_32X16;
-        }
-        if d.n <= 32 && TileConfig::COMPACT_32X32.workgroup_bytes() <= max_wg {
-            return TileConfig::COMPACT_32X32;
-        }
-    }
-    // Preserve `SMALL` for regular mid-size conv grids where `spatial_tile` and `halo` expect it.
-    let large = if d.k >= 32 && TileConfig::LARGE_BK16.workgroup_bytes() <= max_wg {
+/// Whether tiles of `cfg` cover an `m × n` output with no more workgroups along an axis than a dispatch may have.
+pub(crate) fn covers(cfg: TileConfig, m: usize, n: usize) -> bool {
+    m.div_ceil(cfg.bm as usize).max(n.div_ceil(cfg.bn as usize)) <= MAX_WG
+}
+
+/// Whether the device has the memory for [`TileConfig::DEEP`] and can dispatch enough of these small tiles.
+fn deep_fits(max_wg: u32, d: &GemmDesc) -> bool {
+    covers(TileConfig::DEEP, d.m, d.n) && TileConfig::DEEP.workgroup_bytes() <= max_wg
+}
+
+/// Workgroups of `d` over all batches.
+fn grid(d: &GemmDesc, cfg: TileConfig) -> usize {
+    let tiles = d.m.div_ceil(cfg.bm as usize).saturating_mul(d.n.div_ceil(cfg.bn as usize));
+    tiles.saturating_mul(d.batch.0.saturating_mul(d.batch.1))
+}
+
+/// Whether tiles of `tile` cover over 1.25 times `len`.
+fn wasteful(len: usize, tile: u32) -> bool {
+    len.div_ceil(tile as usize).saturating_mul(tile as usize) as f64 > 1.25 * len as f64
+}
+
+fn large_tile(max_wg: u32, k: usize) -> TileConfig {
+    if k >= 32 && TileConfig::LARGE_BK16.workgroup_bytes() <= max_wg {
         TileConfig::LARGE_BK16
     } else {
         TileConfig::LARGE
-    };
-    for cfg in [large, TileConfig::MEDIUM] {
-        let (bm, bn) = (cfg.bm as usize, cfg.bn as usize);
-        let groups = d.m.div_ceil(bm).saturating_mul(d.n.div_ceil(bn)).saturating_mul(batch);
-        let row_waste = d.m.div_ceil(bm).saturating_mul(bm) as f64 / d.m.max(1) as f64;
-        if groups >= 64 && row_waste <= 1.25 && cfg.workgroup_bytes() <= max_wg {
-            return cfg;
+    }
+}
+
+/// [`pick_config`] for convolutions and their input gradients: narrower tiles for small `M` or an `M` that leaves
+/// wider ones partly empty, and compact `32×16` / `32×32` tiles for small spatial planes (`N <= 32`).
+pub fn pick_config_conv(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
+    pick_config_conv_for(ctx.caps().max_workgroup_storage, d, true)
+}
+
+fn pick_config_conv_for(max_wg: u32, d: &GemmDesc, large: bool) -> TileConfig {
+    let fits = |cfg: TileConfig| cfg.workgroup_bytes() <= max_wg;
+    // Only 128-row tiles cover this many rows.
+    let tall = large_tile(max_wg, d.k);
+    if d.m.div_ceil(64) > MAX_WG && fits(tall) {
+        return tall;
+    }
+    if d.m > 16 && d.m.div_ceil(32) <= MAX_WG {
+        if d.n <= 16 && fits(TileConfig::COMPACT_32X16) {
+            return TileConfig::COMPACT_32X16;
+        }
+        if d.n <= 32 && fits(TileConfig::COMPACT_32X32) {
+            return TileConfig::COMPACT_32X32;
         }
     }
-    if TileConfig::SMALL.workgroup_bytes() <= max_wg { TileConfig::SMALL } else { TileConfig::SMALL_16K }
+    // Below about 24 groups of 64×128, the 64-column tiles put more threads to work.
+    let units = grid(d, TileConfig::MEDIUM);
+    if units >= 24 && d.n > 64 {
+        let wide = if d.m <= 16 && d.n.div_ceil(64) <= MAX_WG && fits(TileConfig::ROWS16) {
+            TileConfig::ROWS16
+        } else if (d.m <= 32 || wasteful(d.m, 64)) && fits(TileConfig::ROWS32) {
+            TileConfig::ROWS32
+        } else {
+            let cfg = large_tile(max_wg, d.k);
+            if large && grid(d, cfg) >= 64 && !wasteful(d.m, cfg.bm) && fits(cfg) {
+                cfg
+            } else {
+                TileConfig::MEDIUM
+            }
+        };
+        if fits(wide) {
+            return wide;
+        }
+    }
+    if d.n.div_ceil(64) > MAX_WG && fits(TileConfig::WIDE_16K) {
+        TileConfig::WIDE_16K
+    } else if (d.m <= 32 || units < 8) && fits(TileConfig::COMPACT_32X64) {
+        TileConfig::COMPACT_32X64
+    } else if fits(TileConfig::SMALL) {
+        TileConfig::SMALL
+    } else {
+        TileConfig::SMALL_16K
+    }
+}
+
+/// Tile of a product whose `K` is short or strides over whole planes: [`POINTWISE`] below `square` groups of
+/// 64×128, [`TileConfig::DEEP`] below `deep`, else the convolution tile (`large` allows the 128×128 ones).
+fn pick_config_deep_first(max_wg: u32, d: &GemmDesc, square: usize, deep: usize, large: bool) -> TileConfig {
+    let units = grid(d, TileConfig::MEDIUM);
+    if d.k >= 32 && units < square && POINTWISE.workgroup_bytes() <= max_wg {
+        POINTWISE
+    } else if d.k >= 32 && units < deep && deep_fits(max_wg, d) {
+        TileConfig::DEEP
+    } else {
+        pick_config_conv_for(max_wg, d, large)
+    }
+}
+
+/// Tile of a forward 1×1 convolution.
+fn pick_config_pointwise_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
+    let (f16, wide_plane) = (d.dtype == DType::F16, d.n >= 4096);
+    let deep = match (f16, wide_plane) {
+        (true, _) => 128,
+        (_, true) => 64,
+        _ if wasteful(d.n, 128) => usize::MAX,
+        _ => 256,
+    };
+    pick_config_deep_first(max_wg, d, 33, deep, f16 || !wide_plane)
+}
+
+/// Tile of a 1×1 convolution's input gradient, whose `A` is the transposed weight.
+pub(crate) fn pointwise_dx_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
+    pick_config_pointwise_dx_for(ctx.caps().max_workgroup_storage, d)
+}
+
+fn pick_config_pointwise_dx_for(max_wg: u32, d: &GemmDesc) -> TileConfig {
+    let f16 = d.dtype == DType::F16;
+    let small = f16 && d.m > 32 && (64..512).contains(&grid(d, TileConfig::MEDIUM));
+    if small && TileConfig::SMALL.workgroup_bytes() <= max_wg {
+        TileConfig::SMALL
+    } else {
+        pick_config_deep_first(max_wg, d, 64, 0, f16)
+    }
+}
+
+/// Tile of one phase of a strided convolution's input gradient, where `K` holds only the taps of that phase.
+pub(crate) fn phase_dx_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
+    pick_config_deep_first(ctx.caps().max_workgroup_storage, d, 24, 128, false)
 }
 
 // A 20×20 feature grid with 256 filters occupies just 7 × 4 workgroups
@@ -349,8 +443,8 @@ fn compact_projection(d: &GemmDesc, vendor: u32, backend: &str, storage: u32) ->
     .then_some(POINTWISE)
 }
 
-/// Forward-only choice for one 1×1 projection over one image, including
-/// a channel concatenation. Implicit convolutions keep their split plan.
+/// Tile of a forward 1×1 convolution, including one over a channel concatenation. Inference has a finer choice
+/// for one projection over one image.
 pub(crate) fn pointwise_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
     if !folo_core::is_grad_enabled()
         && let Some(tile) = compact_projection(
@@ -362,7 +456,7 @@ pub(crate) fn pointwise_config(ctx: &GpuContext, d: &GemmDesc) -> TileConfig {
     {
         tile
     } else {
-        pick_config_conv(ctx, d)
+        pick_config_pointwise_for(ctx.caps().max_workgroup_storage, d)
     }
 }
 
@@ -480,6 +574,122 @@ mod tests {
     }
 
     #[test]
+    fn conv_tiles_fit_every_device_and_dispatch_grid() {
+        type Pick = fn(u32, &GemmDesc) -> TileConfig;
+        let pickers: [(&str, Pick); 5] = [
+            ("plain", pick_config_for),
+            ("conv", |l, d| pick_config_conv_for(l, d, true)),
+            ("pointwise", pick_config_pointwise_for),
+            ("pointwise dX", pick_config_pointwise_dx_for),
+            ("phase dX", |l, d| pick_config_deep_first(l, d, 24, 128, false)),
+        ];
+        for max_wg in [16_384u32, 32_768, 49_152] {
+            for m in [1, 8, 16, 17, 32, 33, 64, 80, 96, 128, 160, 384, 512, 6416] {
+                for n in [1, 16, 32, 33, 49, 64, 65, 400, 1600, 6400, 25_600, 409_600] {
+                    for (k, batch) in [(16, 1), (64, 8), (576, 1), (1152, 16)] {
+                        for dtype in [DType::F32, DType::F16] {
+                            let d = GemmDesc { dtype, ..GemmDesc::new(m, n, k, false, false, batch) };
+                            for (name, pick) in pickers {
+                                let cfg = pick(max_wg, &d);
+                                assert!(cfg.valid(), "{name} {d:?}: {cfg:?}");
+                                assert!(cfg.workgroup_bytes() <= max_wg, "{name} {d:?}: {cfg:?}");
+                                assert!(
+                                    m.div_ceil(cfg.bm as usize).max(n.div_ceil(cfg.bn as usize)) <= 65_535
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A 64-column tile covers at most 64 × 65,535 = 4,194,240 columns, a 32-row tile half as many rows.
+        let wide = [4_194_240, 4_194_241, 8_000_000].into_iter().flat_map(|n| [8, 24, 64].map(|m| (m, n)));
+        let tall = [2_097_120, 2_097_121, 4_194_240, 4_194_241, 8_000_000]
+            .into_iter()
+            .flat_map(|m| [1, 8, 16, 48, 64, 160].map(|n| (m, n)));
+        for (m, n) in wide.chain(tall) {
+            for (max_wg, k) in
+                [16_384u32, 32_768, 49_152].into_iter().flat_map(|w| [4, 27, 32, 64].map(|k| (w, k)))
+            {
+                // No tile with 128 rows fits in 16 KiB.
+                if max_wg == 16_384 && m > 4_194_240 {
+                    continue;
+                }
+                for dtype in [DType::F32, DType::F16] {
+                    let d = GemmDesc { dtype, ..GemmDesc::new(m, n, k, false, false, 1) };
+                    for (name, pick) in pickers {
+                        let cfg = pick(max_wg, &d);
+                        let grid = (m.div_ceil(cfg.bm as usize), n.div_ceil(cfg.bn as usize));
+                        assert!(grid.0.max(grid.1) <= MAX_WG, "{name} {d:?} on {max_wg}: {cfg:?}");
+                        assert!(cfg.workgroup_bytes() <= max_wg, "{name} {d:?}: {cfg:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conv_tiles_follow_grid_size_and_row_waste() {
+        let conv = |m, n, k, batch, dtype| {
+            pick_config_conv_for(
+                49_152,
+                &GemmDesc { dtype, ..GemmDesc::new(m, n, k, false, false, batch) },
+                true,
+            )
+        };
+        for dt in [DType::F32, DType::F16] {
+            assert_eq!(conv(64, 400, 576, 1, dt), TileConfig::COMPACT_32X64);
+            assert_eq!(conv(128, 1600, 1152, 1, dt), TileConfig::MEDIUM); // 26 groups
+            assert_eq!(conv(128, 1408, 1152, 1, dt), TileConfig::SMALL); // 22 groups
+            assert_eq!(conv(128, 6400, 1152, 8, dt), TileConfig::LARGE_BK16);
+            assert_eq!(conv(128, 6400, 27, 8, dt), TileConfig::LARGE);
+            assert_eq!(conv(16, 6400, 144, 1, dt), TileConfig::ROWS16);
+            assert_eq!(conv(32, 6400, 288, 1, dt), TileConfig::ROWS32);
+            assert_eq!(conv(80, 6400, 720, 1, dt), TileConfig::ROWS32); // 128 rows would be 1.6 times 80
+            assert_eq!(conv(160, 6400, 1440, 1, dt), TileConfig::MEDIUM);
+            assert_eq!(conv(256, 49, 2304, 8, dt), TileConfig::SMALL); // one partly filled column of tiles
+        }
+        let pw = |m, n, k, batch, dtype| {
+            pick_config_pointwise_for(
+                49_152,
+                &GemmDesc { dtype, ..GemmDesc::new(m, n, k, false, false, batch) },
+            )
+        };
+        for dt in [DType::F32, DType::F16] {
+            assert_eq!(pw(128, 400, 256, 1, dt), POINTWISE);
+            assert_eq!(pw(128, 400, 256, 8, dt), TileConfig::DEEP);
+            assert_eq!(pw(256, 1600, 256, 1, dt), TileConfig::DEEP);
+            assert_eq!(pw(256, 1600, 256, 8, dt), TileConfig::LARGE_BK16);
+        }
+        assert_eq!(pw(128, 6400, 256, 8, DType::F32), TileConfig::MEDIUM);
+        assert_eq!(pw(128, 6400, 256, 8, DType::F16), TileConfig::LARGE_BK16);
+    }
+
+    #[test]
+    fn plain_tiles_follow_grid_size_and_operand_layout() {
+        let pick = |m, n, k, ta, tb, batch, dtype| {
+            pick_config_for(49_152, &GemmDesc { dtype, ..GemmDesc::new(m, n, k, ta, tb, batch) })
+        };
+        for dt in [DType::F32, DType::F16] {
+            assert_eq!(pick(6416, 384, 384, false, true, 1, dt), TileConfig::LARGE_BK16);
+            assert_eq!(pick(256, 2048, 512, false, true, 1, dt), TileConfig::DEEP); // 64 groups
+            assert_eq!(pick(512, 512, 2048, false, true, 1, dt), TileConfig::DEEP); // 32 groups
+            assert_eq!(pick(256, 384, 384, false, true, 1, dt), POINTWISE); // 12 groups
+            assert_eq!(pick(32, 32_000, 512, false, true, 1, dt), TileConfig::DEEP);
+            assert_eq!(pick(256, 64, 256, false, false, 96, dt), TileConfig::DEEP);
+            assert_eq!(pick(384, 384, 6416, true, false, 1, dt), POINTWISE);
+            // `K` runs across the rows of both operands.
+            let medium = pick(384, 1536, 6416, true, false, 1, dt);
+            assert_eq!((medium.bm, medium.bn, medium.bk), (64, 128, 16));
+        }
+        assert_eq!(pick(192, 6400, 192, false, false, 1, DType::F32), TileConfig::MEDIUM);
+        assert_eq!(
+            pick(192, 6400, 192, false, false, 1, DType::F16),
+            TileConfig { tm: 4, ..TileConfig::MEDIUM }
+        );
+    }
+
+    #[test]
     fn pick_config_respects_storage_limits_wide_n_and_batched_narrow_n() {
         assert!(TileConfig::WIDE_16K.valid());
         assert_eq!(TileConfig::WIDE_16K.workgroup_bytes(), 12_416);
@@ -504,7 +714,8 @@ mod tests {
             let b16_n48 = GemmDesc::new(16, 48, 64, false, false, 512);
             assert_eq!(pick_config_for(max_wg, &b16_n48), TileConfig::COMPACT_16X32_BK32);
             let b24_n32 = GemmDesc::new(24, 32, 64, false, false, 256);
-            assert_eq!(pick_config_for(max_wg, &b24_n32), TileConfig::COMPACT_32X32);
+            let deep = if max_wg == 16_384 { TileConfig::COMPACT_32X32 } else { POINTWISE };
+            assert_eq!(pick_config_for(max_wg, &b24_n32), deep);
             let b24_n48 = GemmDesc::new(24, 48, 64, false, false, 256);
             assert_eq!(pick_config_for(max_wg, &b24_n48), TileConfig::COMPACT_32X64);
         }

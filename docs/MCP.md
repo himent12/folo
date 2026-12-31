@@ -16,7 +16,8 @@ server requires authentication and `--tls-ca` (env `FOLO_TLS_CA`) to trust a cus
 to a self-signed or private-CA `https://` server. `--device` (env `FOLO_DEVICE`: `auto`, `cpu`, `gpu:<n>`) is where the embedded real store runs `predict`,
 `predict_batch` and `val`; each training run has its own `device`. `--tensor-cores` (env `FOLO_GPU_TENSOR_CORES=1`)
 asks for the GPU's tensor cores in embedded mode, as `folo serve --tensor-cores` does: `train { amp: true }` needs
-them (`folo_info`'s `capabilities.amp` says whether they are on). They have to be asked for before the GPU is
+them (`folo_info`'s `capabilities.amp` says whether they are on). They are on by default on NVIDIA GPUs that
+have them, such as RTX (Vulkan driver 580 or newer); elsewhere they have to be asked for before the GPU is
 first used, so it is a start-up flag, not a runtime switch; with `--server`, the `folo serve` decides.
 One process owns a data dir at a time (docs/CLI.md, `serve`): when a `folo serve` already owns `--data-dir` (FOLO
 Desktop starts one), the embedded mode goes through that server, as `--server` would; with `--confine` it fails
@@ -57,7 +58,7 @@ Common `args` recipes:
 
 | mode | `args` | when to use |
 |---|---|---|
-| Embedded + tensor cores | `["mcp", "--tensor-cores"]` | enables `train { "amp": true }` in embedded mode (`FOLO_GPU_TENSOR_CORES=1` works too) |
+| Embedded + tensor cores | `["mcp", "--tensor-cores"]` | enables `train { "amp": true }` in embedded mode where tensor cores are not on by default (`FOLO_GPU_TENSOR_CORES=1` works too) |
 | Proxy to `folo serve` | `["mcp", "--server", "http://127.0.0.1:7878"]` | share datasets and long-running jobs with Studio / Desktop (add `"--token", "<secret>"` or env `FOLO_TOKEN` if protected; start `folo serve --precision f16 --tensor-cores` for f16 inference/`val`) |
 | Read-only inspection | `["mcp", "--read-only"]` | hides and rejects every mutating tool (training, labeling edits, exports, deletes) |
 | Confined reads | `["mcp", "--confine", "--data-dir", "/path/to/data"]` | restricts tool-supplied input paths and embedded dataset/label reads to `--data-dir` (benchmark tools return `not_supported` under `--confine`) |

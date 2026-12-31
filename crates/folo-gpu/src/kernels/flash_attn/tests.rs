@@ -44,7 +44,7 @@ fn test_cfg(
 fn portable_no_subgroup_scalar_matches_subgroup_path() {
     let Some(_shared) = crate::tests::ctx() else { return };
     // Without tensor cores, which would take the `F16` jobs.
-    let opts = GpuOptions { tensor_cores: false, ..GpuOptions::from_env() };
+    let opts = GpuOptions { tensor_cores: Some(false), ..GpuOptions::from_env() };
     let ctx = GpuContext::with_options(&opts).unwrap();
     let dtypes: &[DType] = if ctx.caps().shader_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
     // Cover separate_kv (hd=48, REGS=3), shared KVs (hd=96, REGS=6), BR=32 (n=136 > 128, hd=64), the widest tile

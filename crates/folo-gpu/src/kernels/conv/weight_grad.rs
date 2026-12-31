@@ -167,7 +167,7 @@ pub(crate) fn plan_wgrad_launch(
         (wgrad_per_img_desc(d, g.n, ohow, wn, trans_b), sp, chunk, d.n * sp, d.n * d.groups * sp)
     };
     let (gp, sp, total_slabs, z_layers, per_img, p, vec_b) = if pointwise {
-        let (gp, sp, chunk_p, total_slabs, z_layers) = plan_img(8, true);
+        let (gp, sp, chunk_p, total_slabs, z_layers) = plan_img((256 / bku).min(8), true);
         let p = if sp > 1 {
             gemm_params(&gp)?.at(28).uz(sp)?.uz(chunk_p)?.uz(d.n * wn)?
         } else {
@@ -177,7 +177,7 @@ pub(crate) fn plan_wgrad_launch(
     } else {
         let want = target_groups(tu)
             .div_ceil(tiles)
-            .min(np.div_ceil(16 * bku))
+            .min(np.div_ceil((16 * bku).min(512)))
             .min(MAX_PARTIAL_ELEMS / wn.max(1))
             .min(65535 / d.groups);
         let per_img = ohow >= bku
@@ -185,7 +185,7 @@ pub(crate) fn plan_wgrad_launch(
             && d.n.saturating_mul(wn) <= MAX_PARTIAL_ELEMS
             && want >= d.n;
         let (gp, sp, chunk, total_slabs, z_layers) = if per_img {
-            plan_img(16, false)
+            plan_img((512 / bku).min(16), false)
         } else {
             let ks = np.div_ceil(want.max(1)).next_multiple_of(bku);
             let splits = np.div_ceil(ks);
@@ -270,40 +270,58 @@ fn plan_wgrad_per_img(
     (ohow.div_ceil(chunk_p), chunk_p)
 }
 
-const PW32: TileConfig = TileConfig { bm: 32, bn: 32, bk: 16, tm: 4, tn: 4 };
-const PW32X64: TileConfig = TileConfig { bm: 32, bn: 64, bk: 16, tm: 4, tn: 4 };
-const PW64X32: TileConfig = TileConfig { bm: 64, bn: 32, bk: 16, tm: 4, tn: 4 };
 const STEM: TileConfig = TileConfig { bm: 16, bn: 32, bk: 32, tm: 4, tn: 4 };
+const SQUARE32: TileConfig = TileConfig { bm: 32, bn: 32, bk: 32, tm: 4, tn: 4 };
+// Weight gradients still prefer 256 threads on these two.
+const MEDIUM: TileConfig = TileConfig { tm: 4, ..TileConfig::MEDIUM };
+const SMALL: TileConfig = TileConfig { tm: 4, ..TileConfig::SMALL };
 
-fn fit_or_small(cfg: TileConfig, limit: u32) -> TileConfig {
+/// `cfg`, replaced by a larger tile where it doesn't cover `m × n` within the dispatch limit, and made shallower or
+/// replaced by a small one where the device has less workgroup memory.
+fn fit_tile(mut cfg: TileConfig, limit: u32, m: usize, n: usize) -> TileConfig {
+    if !gemm::covers(cfg, m, n) {
+        let larger = [SMALL, TileConfig::SMALL_16K, TileConfig::ROWS32, TileConfig::LARGE];
+        let fits = |c: &TileConfig| gemm::covers(*c, m, n) && c.workgroup_bytes() <= limit;
+        cfg = larger.into_iter().find(fits).unwrap_or(cfg);
+    }
+    while cfg.workgroup_bytes() > limit && cfg.bk > 16 {
+        cfg.bk /= 2;
+    }
     if cfg.workgroup_bytes() <= limit {
         cfg
-    } else if TileConfig::SMALL.workgroup_bytes() <= limit {
-        TileConfig::SMALL
+    } else if SMALL.workgroup_bytes() <= limit {
+        SMALL
     } else {
         TileConfig::SMALL_16K
     }
 }
 
-fn pick_config_pointwise_wgrad(ctx: &GpuContext, m: usize, n: usize) -> TileConfig {
-    let cfg = match (m, n) {
-        (0..=32, 0..=32) => PW32,
-        (0..=32, 33..=64) => PW32X64,
-        (33..=64, 0..=32) => PW64X32,
-        _ => return pick_config_weight_grad(ctx, m, n),
+/// Tile of a per-image 1×1 weight gradient. Both operands are stored along `K` here, one plane per channel, so
+/// a tile reads `bk` neighbouring pixels and then jumps to the next plane: deep tiles read memory in longer runs.
+/// That outweighs the wide tiles' sharing until both channel counts are large.
+fn pick_config_pointwise_wgrad(limit: u32, (m, n): (usize, usize), plane: usize, dt: DType) -> TileConfig {
+    let wide = if dt == DType::F16 { 256 } else { 512 };
+    let cfg = if m.min(n) >= wide {
+        return pick_config_weight_grad(limit, m, n);
+    } else if m.max(n) <= 64 && plane >= 64 {
+        TileConfig { bk: 64, ..SQUARE32 }
+    } else {
+        TileConfig { bk: if plane >= 32 { 32 } else { 16 }, ..TileConfig::DEEP }
     };
-    fit_or_small(cfg, ctx.caps().max_workgroup_storage)
+    fit_tile(cfg, limit, m, n)
 }
 
-pub(crate) fn pick_config_weight_grad(ctx: &GpuContext, m: usize, n: usize) -> TileConfig {
-    let cfg = match m {
-        0..=16 if n <= 32 => STEM,
-        _ if n < 128 => TileConfig::SMALL,
-        0..=32 => TileConfig::ROWS32,
+pub(crate) fn pick_config_weight_grad(limit: u32, m: usize, n: usize) -> TileConfig {
+    let cfg = match (m, n) {
+        (0..=16, 0..=32) => STEM,
+        (_, 0..=32) => SQUARE32,
+        (0..=16, _) => TileConfig::ROWS16,
+        (0..=32, _) => TileConfig::ROWS32,
+        (_, 0..=127) => SMALL,
         _ if m.div_ceil(128) * 128 * 4 <= m * 5 => TileConfig::LARGE,
-        _ => TileConfig::MEDIUM,
+        _ => MEDIUM,
     };
-    fit_or_small(cfg, ctx.caps().max_workgroup_storage)
+    fit_tile(cfg, limit, m, n)
 }
 
 pub(crate) fn wgrad_pad(cfg: TileConfig, limit: u32) -> bool {
@@ -542,9 +560,10 @@ pub fn conv2d_backward_weight_as(
     if coop_grad(ctx, d) && coop::encode_conv_backward_weight(ctx, d, &g, out, grad, x, gw)? {
         return Ok(());
     }
-    let pw_cfg = pick_config_pointwise_wgrad(ctx, cout_g, cin_g);
+    let limit = ctx.caps().max_workgroup_storage;
+    let pw_cfg = pick_config_pointwise_wgrad(limit, (cout_g, cin_g), ohow, dt);
     let pw = can_pointwise_wgrad(d, pw_cfg.bk as usize, wn);
-    let cfg = if pw { pw_cfg } else { pick_config_weight_grad(ctx, cout_g, ncols) };
+    let cfg = if pw { pw_cfg } else { pick_config_weight_grad(limit, cout_g, ncols) };
     gemm::check_config(ctx, cfg)?;
     let launch =
         plan_wgrad_launch(d, &g, (oh, ow), (cfg.bm, cfg.bn, cfg.bk, cfg.threads()), u32::MAX as usize, pw)?;
@@ -552,7 +571,7 @@ pub fn conv2d_backward_weight_as(
         .spec(base_spec(&launch.gp, cfg), d, (cfg.bm, cfg.bn, cfg.bk), (oh, ow))
         .bool("OUT_F32", (launch.total_slabs > 1 || out == DType::F32) && dt == DType::F16);
     if !pw {
-        spec = spec.bool("WG_PAD", wgrad_pad(cfg, ctx.caps().max_workgroup_storage));
+        spec = spec.bool("WG_PAD", wgrad_pad(cfg, limit));
     }
     let kernel = ctx.kernel(&GEMM, spec)?;
     wgrad_dispatch_and_finish(ctx, &kernel, (grad, x, gw), &launch, out, (false, (cfg.bm, cfg.bn)))
@@ -586,7 +605,13 @@ mod tests {
             TileConfig::SMALL,
             TileConfig::SMALL_16K,
             TileConfig::ROWS32,
+            TileConfig::ROWS16,
+            TileConfig::DEEP,
+            MEDIUM,
+            SMALL,
             STEM,
+            SQUARE32,
+            TileConfig { bk: 64, ..SQUARE32 },
         ];
         for limit in [16384, 32768, 49152] {
             for cfg in tiles.into_iter().filter(|c| c.workgroup_bytes() <= limit) {
@@ -601,6 +626,53 @@ mod tests {
         assert_eq!(TileConfig::SMALL.workgroup_bytes(), 16640);
         assert!(TileConfig::SMALL_16K.workgroup_bytes() <= 16384);
         assert!(wgrad_pad(TileConfig::SMALL_16K, 16384) && wgrad_pad(TileConfig::SMALL, 32768));
+    }
+
+    #[test]
+    fn weight_grad_tiles_fit_every_device() {
+        for limit in [16384, 32768, 49152] {
+            for m in [3, 16, 24, 32, 48, 64, 96, 128, 192, 512, 1024] {
+                for n in [9, 27, 32, 64, 128, 144, 288, 576, 2304] {
+                    let mut tiles = vec![pick_config_weight_grad(limit, m, n)];
+                    for (plane, dt) in
+                        [(25, DType::F32), (49, DType::F16), (400, DType::F32), (6400, DType::F16)]
+                    {
+                        let cfg = pick_config_pointwise_wgrad(limit, (m, n), plane, dt);
+                        assert!(cfg.bk as usize <= plane.max(16), "{m}x{n} over {plane}: {cfg:?}");
+                        tiles.push(cfg);
+                    }
+                    for cfg in tiles {
+                        assert!(cfg.valid() && cfg.workgroup_bytes() <= limit, "{limit}: {m}x{n} {cfg:?}");
+                    }
+                }
+            }
+        }
+        // More rows or columns than 65,535 of the preferred tiles cover.
+        for (m, n) in [(2_097_121, 9), (4_194_240, 100), (4_194_241, 1), (4_194_241, 200)] {
+            for limit in [16384, 32768, 49152] {
+                for dt in [DType::F32, DType::F16] {
+                    for (name, cfg, (m, n)) in [
+                        ("tall", pick_config_weight_grad(limit, m, n), (m, n)),
+                        ("tall 1x1", pick_config_pointwise_wgrad(limit, (m, n), 400, dt), (m, n)),
+                        ("wide", pick_config_weight_grad(limit, n, m), (n, m)),
+                        ("wide 1x1", pick_config_pointwise_wgrad(limit, (n, m), 400, dt), (n, m)),
+                    ] {
+                        assert!(
+                            cfg.valid() && cfg.workgroup_bytes() <= limit,
+                            "{limit}: {name} {m}x{n} {cfg:?}"
+                        );
+                        // No tile with 128 rows or columns that weight gradients use fits in 16 KiB.
+                        let covered = m.div_ceil(cfg.bm as usize).max(n.div_ceil(cfg.bn as usize)) <= 65_535;
+                        assert!(
+                            covered || limit == 16384 && m.max(n) > 4_194_240,
+                            "{limit}: {name} {m}x{n} {cfg:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Planes a deep tile would not fit in stay on the per-image path.
+        assert_eq!(pick_config_pointwise_wgrad(49152, (256, 256), 25, DType::F32).bk, 16);
     }
 
     #[test]

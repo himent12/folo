@@ -106,7 +106,9 @@ flags.
   - `precision`: `"f32"` (default), `"f16"` (falls back to `f32` with `precision_fallback` when unavailable), or
     `"int8"` (CPU only; requires `folo.quant` calibration metadata).
   - `imgsz`: optional default input size (multiple of 32 in `32..=8192`).
-  - `tensor_cores`: optional bool (default `false`).
+  - `tensor_cores`: optional bool. `true` asks for the GPU's tensor cores also where they are not on by default, and
+    `false` turns them off ([GPU.md](GPU.md#tensor-cores-cooperative-matrices)). The first detector on a GPU decides
+    for the process.
 - `folo_detector_info_json(detector, char** out_json)` — returns model metadata (`arch`, `family`, `scale`, `task`,
   `device`, `adapter`, `precision`, `precision_fallback`, `tensor_cores`, `tensor_cores_status`, `imgsz`,
   `model_imgsz`, `in_channels`, `num_classes`, `classes`, `head_mode`, `has_o2o`, `has_iou_head`, `coco_fit`,

@@ -10,7 +10,7 @@ use folo_gpu::{DType, GpuContext, GpuOptions, GpuTensor, UnaryOp};
 use folo_test_support::FixtureRng;
 
 fn main() {
-    let options = GpuOptions { tensor_cores: true, profile: false, ..GpuOptions::from_env() };
+    let options = GpuOptions { tensor_cores: Some(true), profile: false, ..GpuOptions::from_env() };
     let ctx = match GpuContext::with_options(&options) {
         Ok(ctx) => ctx,
         Err(e) => {

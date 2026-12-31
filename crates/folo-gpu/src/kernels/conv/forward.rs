@@ -56,7 +56,7 @@ fn spatial_tile(d: &Conv2dDesc, g: &gemm::GemmDesc, base: TileConfig) -> TileCon
     {
         return base;
     }
-    let half = TileConfig { bm: 32, ..base };
+    let half = TileConfig::COMPACT_32X64;
     let partition = |tile: TileConfig| {
         let groups = g.m.div_ceil(tile.bm as usize) * g.n.div_ceil(tile.bn as usize);
         let k = split::plan(tile.bk as usize, g.k, groups, 1, g.m * g.n, None);
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn spatial_tiles_keep_split_boundaries_and_skip_busy_grids() {
         let base = TileConfig::SMALL;
-        let half = TileConfig { bm: 32, ..base };
+        let half = TileConfig::COMPACT_32X64;
         assert!(half.valid() && half.workgroup_bytes() < base.workgroup_bytes());
         let default = Conv2dDesc {
             n: 1,

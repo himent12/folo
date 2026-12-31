@@ -461,7 +461,7 @@ fn gpu_epoch_source_stages_the_vfm_targets_its_losses_read() {
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
     // Wait counts cover a whole context. Keep unrelated tests' downloads out of this measurement
     // and request tensor cores independently of whoever initialized the shared context first.
-    let options = folo_gpu::GpuOptions { tensor_cores: true, ..folo_gpu::GpuOptions::from_env() };
+    let options = folo_gpu::GpuOptions { tensor_cores: Some(true), ..folo_gpu::GpuOptions::from_env() };
     let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;
@@ -640,7 +640,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
 
 #[test]
 fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
-    let options = folo_gpu::GpuOptions { tensor_cores: true, ..folo_gpu::GpuOptions::from_env() };
+    let options = folo_gpu::GpuOptions { tensor_cores: Some(true), ..folo_gpu::GpuOptions::from_env() };
     let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
     if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
         return;

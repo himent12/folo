@@ -9,7 +9,7 @@ use super::NO_BLOCKING;
 use super::SHARED_INIT;
 use super::{
     Capabilities, DEFAULT_FLUSH_INTERVAL, ENV_ADAPTER, ENV_FLUSH_EVERY, GpuContext, GpuOptions, Inner,
-    MAX_DISPATCHES_PER_BATCH, SHARED, TENSOR_CORES_NOT_REQUESTED, env_flag,
+    MAX_DISPATCHES_PER_BATCH, SHARED, TENSOR_CORES_NOT_REQUESTED, TENSOR_CORES_TURNED_OFF, env_flag,
 };
 use crate::error::{GpuError, Result};
 #[cfg(not(target_arch = "wasm32"))]
@@ -130,6 +130,8 @@ impl std::fmt::Display for AdapterSummary {
 fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
+    // Debug builds name every Vulkan object, and a crash in that call was reported on Linux: `WGPU_DEBUG=0` stops it.
+    desc.flags = desc.flags.with_env();
     wgpu::Instance::new(desc)
 }
 
@@ -332,15 +334,16 @@ impl GpuContext {
         if profile {
             features |= Profiler::features();
         }
-        let mut status = String::from(TENSOR_CORES_NOT_REQUESTED);
-        let want_coop = options.tensor_cores
-            && match crate::kernels::coop::unavailable_reason(&adapter, features) {
-                None => true,
-                Some(why) => {
-                    status = format!("off: {why}");
-                    false
-                }
-            };
+        let refusal = if options.tensor_cores == Some(false) {
+            Some(TENSOR_CORES_TURNED_OFF.to_string())
+        } else if let Some(why) = crate::kernels::coop::unavailable_reason(&adapter, features) {
+            Some(format!("off: {why}"))
+        } else {
+            let by_default = crate::kernels::coop::tested_on(&adapter.get_info());
+            (options.tensor_cores.is_none() && !by_default).then(|| TENSOR_CORES_NOT_REQUESTED.to_string())
+        };
+        let want_coop = refusal.is_none();
+        let mut status = refusal.unwrap_or_default();
         // Keep the same allocation policy if the cooperative-matrix request needs a retry.
         let low_memory = env_flag(super::ENV_LOW_MEMORY);
         let request = |features, coop| {
@@ -498,7 +501,7 @@ impl GpuContext {
             Err(e) => {
                 let adapter = inner.adapter.clone();
                 drop(inner);
-                let plain = GpuOptions { tensor_cores: false, ..options.clone() };
+                let plain = GpuOptions { tensor_cores: Some(false), ..options.clone() };
                 let ctx = Box::pin(Self::from_adapter(index, adapter, &plain)).await?;
                 *ctx.inner.tensor_cores_status.lock().expect("status lock") =
                     format!("off: the tensor-core self-test failed ({e})");

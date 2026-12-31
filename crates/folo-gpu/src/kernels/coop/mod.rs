@@ -19,7 +19,7 @@ pub use self::matmul::gemm;
 pub(crate) use self::matmul::{encode_gemm, encode_gemm_cat, encode_gemm_res};
 pub use self::support::adapter_unavailable_reason;
 pub(crate) use self::support::{
-    FEATURES, adapter_supports, experimental_opt_in, self_test, unavailable_reason,
+    FEATURES, adapter_supports, experimental_opt_in, self_test, tested_on, unavailable_reason,
 };
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
@@ -88,9 +88,9 @@ impl CoopConfig {
     pub const fn threads(&self) -> u32 {
         self.subgroups() * 32
     }
-    /// [`Self::threads`] scaled to the tile area, for planning how many groups fill the GPU.
+    /// [`Self::threads`] scaled to the tile's size, for planning how many groups fill the GPU.
     fn weight(&self) -> u32 {
-        self.threads().max(self.bm * self.bn / 32).min(256)
+        self.threads().max(self.bm * self.bn / 32 * self.bk.max(32) / 32).min(256)
     }
     /// Workgroups covering `batch` outputs of `m × n`.
     fn groups(&self, m: usize, n: usize, batch: usize) -> usize {
@@ -150,9 +150,13 @@ const CROWDED: usize = 512;
 
 /// Whether tiles are staged in two buffers, loading one while multiplying the other. From 64×64 up, `groups`
 /// that crowd the GPU use one: a second resident workgroup hides the staging stall better than the prefetch.
+/// So do 64-deep tiles, which stall half as often.
 pub(crate) fn double_buffered(cfg: CoopConfig, k: usize, groups: usize) -> bool {
     let area = cfg.bm * cfg.bn;
-    let single = cfg.threads() <= 128 && (area > 64 * 64 || (area == 64 * 64 && groups >= CROWDED));
+    let single = cfg.threads() <= 128
+        && (area > 64 * 64
+            || (area == 64 * 64 && groups >= CROWDED)
+            || (cfg.threads() == 128 && cfg.bk > 32));
     k > cfg.bk as usize && !single
 }
 
@@ -254,9 +258,11 @@ pub fn pick_config(m: usize, n: usize, batch: usize) -> CoopConfig {
 /// Base tile of a conv from its output shape alone: compact tiles on small planes (`C16X32`/`C16X64` for
 /// `m <= 16` up to `n <= 32`/`128`, `C32X32`/`C32X64` for `n <= 32`/`64` when `m > 16` and
 /// `m.div_ceil(32) <= 65_535`), `C32X128` for `m <= 32`, else `C64X64`/`C64X128`. The automatic conv routes then
-/// swap those last two for a 128-thread tile by pass and occupancy ([`conv_tile`]).
+/// swap those last two for a 128-thread tile by pass and occupancy ([`conv_tile`]). Only `C128X128` covers over
+/// 4,194,240 rows.
 pub fn pick_config_conv(m: usize, n: usize) -> CoopConfig {
     match (m, n) {
+        _ if m.div_ceil(64) > MAX_WG => CoopConfig::C128X128,
         (0..=16, 0..=32) => CoopConfig::C16X32,
         (0..=16, 33..=128) => CoopConfig::C16X64,
         (0..=16, _) => CoopConfig::C16X256,
@@ -365,8 +371,14 @@ mod tests {
         assert_eq!(windowed_config((192, 400, 1728), 1, true), C::C32X32);
         // Axes past the dispatch limit keep a tile that fits it.
         for (m, n) in [(4_194_241, 64), (64, 4_194_241), (40, 4_194_241), (4_194_240, 4_194_240)] {
-            let c = pick_config(m, n, 1);
-            assert!(m.div_ceil(c.bm as usize) <= MAX_WG && n.div_ceil(c.bn as usize) <= MAX_WG, "{c:?}");
+            for c in [
+                pick_config(m, n, 1),
+                pick_config_conv_batched(m, n, 1),
+                windowed_config((m, n, 9), 1, true),
+                windowed_config((m, n, 9), 1, false),
+            ] {
+                assert!(m.div_ceil(c.bm as usize) <= MAX_WG && n.div_ceil(c.bn as usize) <= MAX_WG, "{c:?}");
+            }
         }
     }
 

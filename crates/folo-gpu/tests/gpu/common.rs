@@ -123,7 +123,7 @@ pub(crate) fn private_dev_with_buffers(min: u32) -> Option<(Device, PrivateConte
     private_dev().filter(|(_, ctx)| ctx.caps().max_storage_buffers >= min)
 }
 pub(crate) fn private_no_f16_dev() -> Option<(Device, PrivateContext)> {
-    private_dev_opts(GpuOptions { enable_f16: false, tensor_cores: false, ..GpuOptions::from_env() })
+    private_dev_opts(GpuOptions { enable_f16: false, tensor_cores: Some(false), ..GpuOptions::from_env() })
 }
 
 #[test]
@@ -202,7 +202,8 @@ pub(crate) struct TcDevs {
 
 impl TcDevs {
     pub(crate) fn new() -> Option<Self> {
-        let (dev_tc, ctx_tc) = private_dev_opts(GpuOptions { tensor_cores: true, ..GpuOptions::from_env() })?;
+        let (dev_tc, ctx_tc) =
+            private_dev_opts(GpuOptions { tensor_cores: Some(true), ..GpuOptions::from_env() })?;
         let (dev_notc, ctx_notc) = private_dev()?;
         ctx_notc.set_tensor_cores(false);
         if coop::adapter_unavailable_reason(ctx_tc.adapter()).is_none() && ctx_tc.caps().shader_f16 {
@@ -274,7 +275,7 @@ pub(crate) fn private_coop_ctx() -> Option<(GpuContext, MutexGuard<'static, ()>)
                 eprintln!("skipping tensor-core conv test ({reason})");
                 return None;
             }
-            let opts = GpuOptions { tensor_cores: true, ..GpuOptions::from_env() };
+            let opts = GpuOptions { tensor_cores: Some(true), ..GpuOptions::from_env() };
             let ctx = GpuContext::with_options(&opts).expect("private coop context on qualifying adapter");
             assert!(ctx.caps().coop_f16 && ctx.tensor_cores(), "{}", ctx.tensor_cores_status());
             Some(ctx)

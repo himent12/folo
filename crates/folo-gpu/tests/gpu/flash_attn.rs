@@ -232,7 +232,8 @@ fn flash_attn_gpu_parity_f32_f16_tc_nontc_and_grad_check() {
 #[test]
 fn forward_plans_replay_qkv_flash_attn_and_mha() {
     let _lk = TEST_LOCK.read().unwrap();
-    let Some((dev, ctx)) = private_dev_opts(GpuOptions { tensor_cores: true, ..GpuOptions::from_env() })
+    let Some((dev, ctx)) =
+        private_dev_opts(GpuOptions { tensor_cores: Some(true), ..GpuOptions::from_env() })
     else {
         return;
     };

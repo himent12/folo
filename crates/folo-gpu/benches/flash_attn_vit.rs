@@ -211,7 +211,7 @@ fn flops(case: &Case) -> [f64; 4] {
 
 fn main() {
     let mut opts = GpuOptions::from_env();
-    opts.tensor_cores = true;
+    opts.tensor_cores = Some(true);
     let wall = common::env_flag("FOLO_FA_WALL");
     opts.profile = !wall;
     let ctx = match GpuContext::with_options(&opts) {

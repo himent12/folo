@@ -431,8 +431,8 @@ cargo bench -p folo-bench --bench conditions   # also: score
 
 Useful environment knobs:
 - `folo-vision --bench gpu`: `FOLO_BENCH_SCALES=n,s`, `FOLO_BENCH_SECTIONS=forward,predict,train`,
-  `FOLO_BENCH_PRECISION=f32,f16,f16tc` (`f16tc` and AMP require `FOLO_GPU_TENSOR_CORES=1` on an adapter with
-  cooperative matrices), `FOLO_BENCH_TRAIN=f32,amp`, `FOLO_BENCH_OPTIM=musgd` (default is SGD to match the incumbent's
+  `FOLO_BENCH_PRECISION=f32,f16,f16tc` (`f16tc` and AMP require tensor cores; `FOLO_GPU_TENSOR_CORES=1` asks
+  for them where they are not on by default), `FOLO_BENCH_TRAIN=f32,amp`, `FOLO_BENCH_OPTIM=musgd` (default is SGD to match the incumbent's
   step), `FOLO_BENCH_CLIP=1`.
 - `folo-vision --bench cpu_e2e`: `FOLO_BENCH_SCALE=n|s|m`, `FOLO_BENCH_ITERS=100`, `FOLO_BENCH_BATCH=<N>`,
   `FOLO_BENCH_WEIGHTS=<.folo>` + `FOLO_BENCH_IMAGES=<dir>` (for trained-weight candidate-first timings),

@@ -228,13 +228,10 @@ impl FoloApp {
                 &t,
                 "f16 on this server's tensor cores: about 40% less GPU memory at 640 px. Not faster.",
             ),
-            None => rich(
-                &t,
-                ty::SM,
-                t.text_tertiary,
-                "Trains in f16 on tensor cores; needs `folo serve --tensor-cores`",
-            )
-            .text_left(),
+            None => {
+                rich(&t, ty::SM, t.text_tertiary, "Trains in f16; needs a server GPU with tensor cores on")
+                    .text_left()
+            }
         };
         let amp_row = self.nr_switch_row(
             &t,

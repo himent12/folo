@@ -321,7 +321,8 @@ int32_t folo_model_inspect_task(
  * - `device`: `"auto"` (default), `"cpu"`, `"gpu"`, `"gpu:<n>"`, `"cuda"`, `"cuda:<n>"`
  * - `precision`: `"f32"` (default), `"f16"`, `"int8"`
  * - `imgsz`: optional positive multiple of 32 in `32..=8192`
- * - `tensor_cores`: optional bool (default false)
+ * - `tensor_cores`: optional bool. `true` asks for the GPU's tensor cores also where they are not on by default, and
+ *   `false` turns them off (docs/GPU.md, Tensor cores). The first detector on a GPU decides for the process.
  */
 int32_t folo_detector_load(
     const char* model_path,

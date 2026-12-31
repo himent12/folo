@@ -48,6 +48,23 @@ pub fn adapter_unavailable_reason(adapter: &wgpu::Adapter) -> Option<String> {
     unavailable_reason(adapter, adapter.features() & wgpu::Features::SHADER_F16)
 }
 
+/// The oldest NVIDIA driver that ran FOLO's tensor-core kernels: 580.82.07 on a Tesla T4 (inference and AMP training,
+/// `docs/notes/frontier-nano.md`). Newer ones were 595.112.07 on an RTX 4090 and 621.01 on an RTX 4080 SUPER.
+const OLDEST_TESTED_DRIVER: u32 = 580;
+
+/// Whether tensor cores run without being asked for on an adapter that qualifies ([`unavailable_reason`]).
+///
+/// A wrong result fails [`self_test`], but a driver bug in an experimental feature can also end the process. So by
+/// default they run only on the driver they were tested on: NVIDIA's own for Vulkan. Versions in between and later ones
+/// count as tested. Mesa's NVK drives the same GPUs under the same vendor id and names itself in `driver`.
+pub(crate) fn tested_on(info: &wgpu::AdapterInfo) -> bool {
+    let major = info.driver_info.split('.').next().and_then(|v| v.trim().parse::<u32>().ok());
+    info.backend == wgpu::Backend::Vulkan
+        && info.vendor == 0x10de
+        && info.driver == "NVIDIA"
+        && major.is_some_and(|v| v >= OLDEST_TESTED_DRIVER)
+}
+
 pub(crate) const FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
     .union(wgpu::Features::SUBGROUP)
     .union(wgpu::Features::SUBGROUP_BARRIER);
@@ -56,8 +73,8 @@ pub(crate) const FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_COOPERA
 ///
 /// # Safety conditions (why this is sound for FOLO)
 ///
-/// 1. Enabled only when opted in and the adapter reports 16×16×16 f16→f32 cooperative matrices with 32-wide
-///    subgroups ([`unavailable_reason`]).
+/// 1. Enabled only when the adapter reports 16×16×16 f16→f32 cooperative matrices with 32-wide subgroups
+///    ([`unavailable_reason`]) and the driver is one FOLO was tested on ([`tested_on`]), or the user asked.
 /// 2. Only this module's kernels (and [`PROBE`]) and `kernels::flash_attn::{fwd_coop, bwd_coop}` contain
 ///    `enable wgpu_cooperative_matrix;`, and they only `coopLoad`/`coopLoadT`/`coopStoreT` through
 ///    compile-time-sized workgroup arrays whose fragment bounds their generators ([`gen_coop`], and

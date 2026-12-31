@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn fused_step_runs_without_shader_f16() {
-        let opts = GpuOptions { enable_f16: false, tensor_cores: false, ..GpuOptions::from_env() };
+        let opts = GpuOptions { enable_f16: false, tensor_cores: Some(false), ..GpuOptions::from_env() };
         let Ok(ctx) = GpuContext::with_options(&opts) else { return };
         if ctx.summary().device_type == "Cpu" || ctx.caps().max_storage_buffers < 7 {
             return;
