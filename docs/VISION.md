@@ -571,6 +571,10 @@ let view = ImageView::rgba_with_stride(1920, 1080, mapped_frame, row_pitch)?;
 let prediction = predictor.predict_view(view)?;
 ```
 
+To run a network yourself, `ImageView::letterbox_planar(&letterbox, &mut planes)` writes a view's `[3, H, W]` input:
+red, green and blue planes in `0..=1` with grey padding, for every pixel format. The C ABI makes the input of
+segmentation and pose models with it.
+
 Detections are bit for bit those of `predict` / `predict_batch` on the same pixels, with the same settings (edge
 refinement, flip augmentation, int8) and the same errors. No full-size copy of the frame is made:
 
