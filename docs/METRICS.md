@@ -225,6 +225,21 @@ of the box IoU:
 of random poses and 16 of random masks, with ignored truths, crowds (poses only), score ties and too many detections, with
 pycocotools 2.0.11 to 1e-6. `python -I bench/parity/task_reference.py` regenerates them.
 
+## Mean IoU
+
+Implementation: `semseg::SemSegEvaluator` (`crates/folo-vision/src/semseg/eval.rs`). It counts one confusion matrix over
+all pixels of all images, at the size of each image. A pixel whose true value is the ignore index counts for nothing.
+Then, with `n` pixels in total and, for one class, `t` true pixels, `p` predicted ones and `h` that are both:
+
+- **IoU** of a class: `h / (t + p - h)`. A class that neither the true nor the predicted masks have has none.
+- **`miou`**: the mean over the classes that have an IoU. Predicting a class that is nowhere in the truth therefore
+  lowers it.
+- **`fw_iou`**: the sum of `t / n * IoU`, which weights each class by how common it is.
+- **`pixel_accuracy`**: the sum of all `h`, divided by `n`.
+- **`mean_accuracy`**: the mean of `h / t` over the classes with true pixels.
+
+The counts are exact, so the results do not depend on the batch size or the number of threads.
+
 ## Differences from Ultralytics' mAP
 
 Measured against **ultralytics 8.4.198**. `bench/parity/ultralytics_port.py` is a numpy port of its `box_iou`,

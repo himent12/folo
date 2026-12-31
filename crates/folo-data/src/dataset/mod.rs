@@ -9,6 +9,7 @@ pub(crate) mod labels;
 pub mod obb;
 pub mod pose;
 pub mod seg;
+pub mod semseg;
 pub(crate) mod soft_scores;
 pub mod task;
 pub(crate) mod voc;

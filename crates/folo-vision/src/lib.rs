@@ -38,6 +38,7 @@
 //!   ([`CameraMotion`]), wired into [`Predictor::predict_sequence`] and [`Predictor::predict_sequence_with`].
 //! - [`segment`] and [`pose`]: detectors that also outline objects or place keypoints on them, with their losses,
 //!   metrics, trainer and files.
+//! - [`semseg`]: semantic segmentation, a class for every pixel, on the backbone and neck of a detector.
 //! - [`condense`]: zero-teacher structural model condensation ([`CondenseOptions`], [`CondenseReport`],
 //!   [`condense_file`], [`condense_bytes`]) for slimming trained `.folo` detectors.
 //! - [`classify`]: image classification on the same backbones: [`classify::FoloClassifier`], its loss, metrics,
@@ -81,6 +82,7 @@ pub mod predict;
 pub mod preset;
 mod readout;
 pub mod segment;
+pub mod semseg;
 mod task_head;
 mod tasks;
 #[cfg(test)]

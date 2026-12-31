@@ -268,21 +268,26 @@ pub(super) fn open_task<L: TaskLabel>(
     Ok(LoadedTask { root, classes, layout, train, val, test, report })
 }
 
-type Problems = Vec<(IssueKind, PathBuf, String)>;
+pub(super) type Problem = (IssueKind, PathBuf, String);
+
+/// `(width, height)` of an image file, or why it is left out of the dataset.
+pub(super) fn probe_entry(image: &Path) -> Result<(u32, u32), Problem> {
+    probe_size(image).map_err(|e| {
+        let missing =
+            matches!(&e, DataError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+        let kind = if missing { IssueKind::MissingImage } else { IssueKind::CorruptImage };
+        (kind, image.to_path_buf(), e.to_string())
+    })
+}
 
 fn read_entry<L: PartialEq>(
     image: PathBuf,
     label: PathBuf,
     parse_line: impl Fn(&str) -> Result<TaskLine<L>, String>,
-) -> (Option<TaskEntry<L>>, Problems) {
-    let size = match probe_size(&image) {
+) -> (Option<TaskEntry<L>>, Vec<Problem>) {
+    let size = match probe_entry(&image) {
         Ok(size) => size,
-        Err(e) => {
-            let missing =
-                matches!(&e, DataError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
-            let kind = if missing { IssueKind::MissingImage } else { IssueKind::CorruptImage };
-            return (None, vec![(kind, image, e.to_string())]);
-        }
+        Err(problem) => return (None, vec![problem]),
     };
     if !label.is_file() {
         return (Some(TaskEntry { image, label: None, size, labels: Vec::new() }), Vec::new());
@@ -360,13 +365,22 @@ pub struct TaskBatch<L> {
     pub unreadable: Vec<Unreadable>,
 }
 
-/// Letterboxes samples into one square batch.
-pub fn collate<L: TaskLabel>(samples: Vec<TaskSample<L>>, imgsz: u32) -> Result<TaskBatch<L>> {
+/// The images of a batch as one planar buffer, its shape, what `place` made of each sample, and how each image was
+/// fitted.
+type Placed<T> = (Vec<f32>, [usize; 4], Vec<T>, Vec<Letterbox>);
+
+/// Letterboxes the images of `samples` into one square batch. `place` moves the rest of a sample along.
+pub(super) fn letterbox_all<S: Send, T: Send>(
+    samples: Vec<S>,
+    imgsz: u32,
+    image: impl Fn(&S) -> &Image + Sync,
+    place: impl Fn(S, &Letterbox) -> T + Sync,
+) -> Result<Placed<T>> {
     if imgsz == 0 {
         bail_cfg!("imgsz must be positive");
     }
-    if let Some(s) = samples.iter().find(|s| s.image.width == 0 || s.image.height == 0) {
-        bail_cfg!("cannot batch an empty image ({}x{})", s.image.width, s.image.height);
+    if let Some(i) = samples.iter().map(&image).find(|i| i.width == 0 || i.height == 0) {
+        bail_cfg!("cannot batch an empty image ({}x{})", i.width, i.height);
     }
     let side = imgsz as usize;
     let shape = [samples.len(), 3, side, side];
@@ -374,15 +388,24 @@ pub fn collate<L: TaskLabel>(samples: Vec<TaskSample<L>>, imgsz: u32) -> Result<
     let placed: Vec<_> = samples
         .into_par_iter()
         .zip(images.par_chunks_mut(3 * side * side))
-        .map(|(mut s, dst)| {
-            let (w, h) = (s.image.width, s.image.height);
-            let lb = Letterbox::compute(w, h, imgsz, imgsz, &LetterboxOptions::default());
-            lb.apply_planar_f32(&s.image, PAD_VALUE, 1.0 / 255.0, dst);
-            s.labels.iter_mut().for_each(|l| l.letterbox(&lb));
-            (s.labels, lb)
+        .map(|(s, dst)| {
+            let img = image(&s);
+            let lb = Letterbox::compute(img.width, img.height, imgsz, imgsz, &LetterboxOptions::default());
+            lb.apply_planar_f32(img, PAD_VALUE, 1.0 / 255.0, dst);
+            (place(s, &lb), lb)
         })
         .collect();
-    let (labels, letterboxes) = placed.into_iter().unzip();
+    let (rest, letterboxes) = placed.into_iter().unzip();
+    Ok((images, shape, rest, letterboxes))
+}
+
+/// Letterboxes samples into one square batch.
+pub fn collate<L: TaskLabel>(samples: Vec<TaskSample<L>>, imgsz: u32) -> Result<TaskBatch<L>> {
+    let place = |mut s: TaskSample<L>, lb: &Letterbox| {
+        s.labels.iter_mut().for_each(|l| l.letterbox(lb));
+        s.labels
+    };
+    let (images, shape, labels, letterboxes) = letterbox_all(samples, imgsz, |s| &s.image, place)?;
     Ok(TaskBatch { images, shape, labels, letterboxes, unreadable: Vec::new() })
 }
 
@@ -407,15 +430,12 @@ impl Default for TaskLoaderConfig {
     }
 }
 
-/// Reads image `index`, or the next one that can be read, like the detection loader.
-fn readable<L: TaskLabel>(
-    dataset: &dyn TaskDataset<L>,
-    index: usize,
-) -> Result<(TaskSample<L>, Vec<Unreadable>)> {
+/// Reads image `index` of `len`, or the next one that can be read, like the detection loader.
+fn readable<S>(len: usize, index: usize, get: impl Fn(usize) -> Result<S>) -> Result<(S, Vec<Unreadable>)> {
     let mut unreadable = Vec::new();
-    let mut last = DataError::OutOfRange { index, len: dataset.len() };
-    for index in (0..MAX_SUBSTITUTES.min(dataset.len())).map(|k| (index + k) % dataset.len()) {
-        match dataset.get(index) {
+    let mut last = DataError::OutOfRange { index, len };
+    for index in (0..MAX_SUBSTITUTES.min(len)).map(|k| (index + k) % len) {
+        match get(index) {
             Ok(sample) => return Ok((sample, unreadable)),
             Err(e) => {
                 unreadable.push(Unreadable { index, reason: e.to_string() });
@@ -426,6 +446,43 @@ fn readable<L: TaskLabel>(
     Err(last)
 }
 
+/// The samples of each batch of one epoch over `len` images that `get` reads and `flip` mirrors, and the images that
+/// could not be read.
+pub(super) fn epoch_samples<S: Send>(
+    len: usize,
+    get: impl Fn(usize) -> Result<S> + Sync,
+    flip: impl Fn(&mut S) -> Result<()> + Sync,
+    cfg: TaskLoaderConfig,
+    epoch: usize,
+) -> Result<impl ExactSizeIterator<Item = Result<(Vec<S>, Vec<Unreadable>)>>> {
+    if cfg.batch_size == 0 || cfg.imgsz == 0 {
+        bail_cfg!("batch_size and imgsz must be positive");
+    }
+    if !(0.0..=1.0).contains(&cfg.flip_lr) {
+        bail_cfg!("flip_lr must be in [0, 1], got {}", cfg.flip_lr);
+    }
+    let mut order: Vec<usize> = (0..len).collect();
+    if cfg.shuffle {
+        Rng::derive(&[cfg.seed, epoch as u64]).shuffle(&mut order);
+    }
+    let starts: Vec<usize> = (0..len).step_by(cfg.batch_size).collect();
+    Ok(starts.into_iter().map(move |start| {
+        let picked = &order[start..(start + cfg.batch_size).min(len)];
+        let samples = picked
+            .par_iter()
+            .map(|&i| {
+                let (mut s, unreadable) = readable(len, i, &get)?;
+                if Rng::derive(&[cfg.seed, epoch as u64, i as u64, 0xF11B]).chance(cfg.flip_lr) {
+                    flip(&mut s)?;
+                }
+                Ok((s, unreadable))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (samples, unreadable): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
+        Ok((samples, unreadable.concat()))
+    }))
+}
+
 /// The batches of one epoch. They depend on the seed and the epoch only. The last batch can be smaller. The next
 /// readable image takes the place of one that cannot be read ([`TaskBatch::unreadable`]).
 pub fn epoch_batches<'a, L: TaskLabel + 'a>(
@@ -433,32 +490,14 @@ pub fn epoch_batches<'a, L: TaskLabel + 'a>(
     cfg: &TaskLoaderConfig,
     epoch: usize,
 ) -> Result<impl ExactSizeIterator<Item = Result<TaskBatch<L>>> + 'a> {
-    let cfg = *cfg;
-    if cfg.batch_size == 0 || cfg.imgsz == 0 {
-        bail_cfg!("batch_size and imgsz must be positive");
-    }
-    if !(0.0..=1.0).contains(&cfg.flip_lr) {
-        bail_cfg!("flip_lr must be in [0, 1], got {}", cfg.flip_lr);
-    }
-    let mut order: Vec<usize> = (0..dataset.len()).collect();
-    if cfg.shuffle {
-        Rng::derive(&[cfg.seed, epoch as u64]).shuffle(&mut order);
-    }
-    let flip_lr = if L::can_flip(dataset.layout()) { cfg.flip_lr } else { 0.0 };
-    let starts: Vec<usize> = (0..order.len()).step_by(cfg.batch_size).collect();
-    Ok(starts.into_iter().map(move |start| {
-        let picked = &order[start..(start + cfg.batch_size).min(order.len())];
-        let samples = picked
-            .par_iter()
-            .map(|&i| {
-                let (mut s, unreadable) = readable(dataset, i)?;
-                if Rng::derive(&[cfg.seed, epoch as u64, i as u64, 0xF11B]).chance(flip_lr) {
-                    s.flip_horizontal(dataset.layout())?;
-                }
-                Ok((s, unreadable))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let (samples, unreadable): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
-        Ok(TaskBatch { unreadable: unreadable.concat(), ..collate(samples, cfg.imgsz)? })
+    let imgsz = cfg.imgsz;
+    let flip = |s: &mut TaskSample<L>| match L::can_flip(dataset.layout()) {
+        true => s.flip_horizontal(dataset.layout()),
+        false => Ok(()),
+    };
+    let batches = epoch_samples(dataset.len(), |i| dataset.get(i), flip, *cfg, epoch)?;
+    Ok(batches.map(move |batch| {
+        let (samples, unreadable) = batch?;
+        Ok(TaskBatch { unreadable, ..collate(samples, imgsz)? })
     }))
 }

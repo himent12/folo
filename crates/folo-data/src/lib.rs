@@ -9,6 +9,8 @@
 //!   [`LoadReport`] and skipped; JPEG EXIF orientation is applied. [`DatasetStats`] matches `docs/API.md`.
 //! - **Segmentation and pose** ([`dataset::seg`], [`dataset::pose`]): YOLO polygon and keypoint labels with exact mask
 //!   rasterisation, mirroring and batching ([`dataset::task`]).
+//! - **Semantic segmentation** ([`dataset::semseg`]): images with one PNG of class IDs each, in the layout and with the
+//!   `data.yaml` keys of Ultralytics' semantic datasets.
 //! - **Geometry**: [`letterbox`] with exact box mapping both ways, a fixed-point, row-parallel bilinear
 //!   [`resize`](resize::resize) and [`warp_affine`](warp::warp_affine).
 //! - **Augmentation** ([`augment`]): mosaic, random affine, HSV, flips and mixup, all box-aware and driven by a
