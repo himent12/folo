@@ -366,8 +366,9 @@ fn still_rotated_boxes_do_not_change_at_all() {
         ObbBox::new(0.0, 0.0, 100_000.0, 0.001, -0.02),
         ObbBox::new(0.0, 0.0, 100_000.0, 0.001, -0.8),
     ];
-    // Both ends of the range of angles, for boxes, squares and boxes with the short side first, and an endless turn.
-    for angle in [0.0, FRAC_PI_4, FRAC_PI_2, 1.0, 1.345_347_1e32].into_iter().flat_map(|a| [a, -a]) {
+    // Both ends of the range of angles, for boxes, squares and boxes with the short side first, and huge angles.
+    for angle in [0.0, FRAC_PI_4, FRAC_PI_2, 1.0, 1e7, 2e7, 1.345_347_1e32].into_iter().flat_map(|a| [a, -a])
+    {
         let sides = [(45.3, 13.1), (13.1, 45.3), (9.3, 9.3), (100_000.0, 0.001), (0.001, 100_000.0)];
         boxes.extend(sides.map(|(w, h)| ObbBox::new(500.0, 500.0, w, h, angle)));
     }
@@ -375,24 +376,22 @@ fn still_rotated_boxes_do_not_change_at_all() {
         let [w, h] = [(); 2].map(|_| 10f32.powf(rng.between(-2.99, 5.0)));
         ObbBox::new(rng.between(-9000.0, 9000.0), rng.between(0.0, 9000.0), w, h, rng.between(-4.0, 4.0))
     }));
-    let half_turn = std::f64::consts::PI;
     let same = |got: ObbBox, b: ObbBox| {
         let (long, short) = (b.w.max(b.h), b.w.min(b.h));
-        // An angle in range stays the same, unless the short side came first. Others are rounded once.
-        let kept = b.w > b.h && (-FRAC_PI_2..FRAC_PI_2).contains(&b.angle);
-        let (from, period) = match b.w.total_cmp(&b.h) {
-            std::cmp::Ordering::Less => (b.angle as f64 + half_turn / 2.0, half_turn),
-            std::cmp::Ordering::Equal => (b.angle as f64, half_turn / 2.0),
-            std::cmp::Ordering::Greater => (b.angle as f64, half_turn),
+        // How far apart the long sides point, however large the angles are. Either side of a square will do.
+        let ((s, c), (gs, gc)) = ((b.angle as f64).sin_cos(), (got.angle as f64).sin_cos());
+        let (along, across) = ((gs * c - gc * s).abs(), (gc * c + gs * s).abs());
+        let off = match b.w.total_cmp(&b.h) {
+            std::cmp::Ordering::Less => across,
+            std::cmp::Ordering::Equal => along.min(across),
+            std::cmp::Ordering::Greater => along,
         };
-        let turns = (got.angle as f64 - from) / period;
+        // An angle in range stays the same, unless the short side came first. Others are rounded once.
+        let range = -FRAC_PI_2..FRAC_PI_2;
+        let kept = b.w > b.h && range.contains(&b.angle);
         [got.cx, got.cy, got.w, got.h] == [b.cx, b.cy, long, short]
-            && (-FRAC_PI_2..FRAC_PI_2).contains(&got.angle)
-            && match kept {
-                true => got.angle == b.angle,
-                // The direction of a box that has turned 1e31 times is anyone's guess.
-                false => b.angle.abs() > 1e6 || (turns - turns.round()).abs() * period < 1e-7,
-            }
+            && range.contains(&got.angle)
+            && if kept { got.angle == b.angle } else { off < 1e-7 }
     };
     for mut cfg in all() {
         cfg.shared_mut().match_iou = 1.0;
@@ -416,26 +415,20 @@ fn still_rotated_boxes_do_not_change_at_all() {
 /// A box along an axis has many exact descriptions, but `f32` holds none of its quarter turns exactly.
 #[test]
 fn quarter_turns_of_a_thin_box_are_exact() {
-    let (long, thin) = (100_000.0, 0.001);
-    for quarter in [0, 1] {
-        // Every way to write the same box, with up to two whole turns.
-        let ways: Vec<ObbBox> = (-8..=8)
-            .map(|k| {
-                let (w, h) = if (k + quarter) % 2 == 0 { (long, thin) } else { (thin, long) };
-                ObbBox::new(500.0, 500.0, w, h, (k as f64 * std::f64::consts::FRAC_PI_2) as f32)
-            })
-            .collect();
-        for mut cfg in all() {
-            cfg.shared_mut().match_iou = 1.0;
-            let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
-            for b in &ways {
-                let tracks = tracker.update(&[turned(*b, 1.0, 0)]);
-                assert_eq!(tracks.iter().map(|t| t.track_id).collect::<Vec<_>>(), [1], "{cfg:?} {b:?}");
-                let (got, want) = (tracks[0].bbox, -FRAC_PI_2 * quarter as f32);
-                assert!(
-                    [got.w, got.h] == [long, thin] && (got.angle - want).abs() < 1e-12,
-                    "{cfg:?} {b:?} {got:?}"
-                );
+    let at = |w, h, angle| ObbBox::new(500.0, 500.0, w, h, angle);
+    for mut cfg in all() {
+        cfg.shared_mut().match_iou = 1.0;
+        for k in -100..=100 {
+            let angle = (k as f64 * std::f64::consts::FRAC_PI_2) as f32;
+            for (w, h) in [(100_000f32, 0.001f32), (0.001, 100_000.0), (9.3, 9.3)] {
+                let along_x = w == h || (k % 2 == 0) == (w > h);
+                let want = at(w.max(h), w.min(h), if along_x { 0.0 } else { -FRAC_PI_2 });
+                let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
+                for b in [at(w, h, angle), want, at(w, h, angle)] {
+                    let tracks = tracker.update(&[turned(b, 1.0, 0)]);
+                    let got: Vec<_> = tracks.iter().map(|t| (t.track_id, t.bbox)).collect();
+                    assert_eq!(got, [(1, want)], "{cfg:?} {k} {b:?}");
+                }
             }
         }
     }

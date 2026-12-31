@@ -37,11 +37,23 @@ fn public_angle(angle: f64, turn: f64) -> f32 {
     if angle >= end { -end } else { angle }
 }
 
-/// The angle of a detection. `f32` holds no quarter turn exactly, so the value nearest to one stands for it. Otherwise
-/// the descriptions of one long box along an axis would not be the same box.
+/// The angle of a detection, brought to at most half a turn either way. `f32` holds no quarter turn exactly, so the
+/// value nearest to one stands for it, unless it is 0.0001 or more away, as large values can be. It becomes exactly 0
+/// or -π/2, since half a turn changes nothing about a rectangle. Otherwise the descriptions of one long box along an
+/// axis would not be the same box.
 fn exact_angle(angle: f32) -> f64 {
-    let quarters = (angle as f64 / FRAC_PI_2).round() * FRAC_PI_2;
-    if quarters as f32 == angle { quarters } else { angle as f64 }
+    let wide = angle as f64;
+    // These are right for huge angles too. A remainder would not be, since π is rounded.
+    let (sin, cos) = wide.sin_cos();
+    let nearest = (wide / FRAC_PI_2).round() * FRAC_PI_2;
+    if nearest as f32 == angle && sin.abs().min(cos.abs()) < 1e-4 {
+        if sin.abs() < cos.abs() { 0.0 } else { -FRAC_PI_2 }
+    } else if wide.abs() <= PI {
+        wide
+    } else {
+        // NaN for an infinite angle.
+        sin.atan2(cos)
+    }
 }
 
 impl Shape for Gaussian {
@@ -216,6 +228,33 @@ mod tests {
         for (angle, want) in [(FRAC_PI_2, -FRAC_PI_2), (-FRAC_PI_2, -FRAC_PI_2), (3.0 * PI + 0.25, 0.25)] {
             let got = Gaussian::new([0.0, 0.0, 9.0, 4.0, angle]).public().angle as f64;
             assert!((got - want).abs() < 1e-6 && got < FRAC_PI_2, "{got} {want}");
+        }
+    }
+
+    /// The expected directions were computed with 80 digits.
+    #[test]
+    fn angles_of_any_size_keep_their_direction() {
+        let turned = |w, h, angle| {
+            let d = ObbDetection { bbox: ObbBox::new(5.0, 5.0, w, h, angle), score: 1.0, class: 0 };
+            Candidate::turned((0, &d)).bbox
+        };
+        for (angle, want) in [
+            (1e4, 0.310583623688),
+            (1e7, -0.434049017268),
+            (16_777_216.0, -0.893968866680),
+            (2e7, -0.868098034535),
+            (1e20, 0.716271089441),
+            (f32::MAX, -0.549049329957),
+        ] {
+            for (angle, want) in [(angle, want), (-angle, -want)] {
+                let across = want - FRAC_PI_2.copysign(want);
+                for (got, want) in [(turned(9.0, 4.0, angle), want), (turned(4.0, 9.0, angle), across)] {
+                    assert!((got.at[4] - want).abs() < 1e-7 && got.at[2] == 9.0, "{angle}: {got:?} {want}");
+                }
+            }
+        }
+        for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!turned(9.0, 4.0, angle).is_usable() && !turned(4.0, 9.0, angle).is_usable());
         }
     }
 
