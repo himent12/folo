@@ -16,8 +16,8 @@ pub use eval::{ApReport, ClassAp};
 pub(crate) use eval::{OverlapEvaluator, Scored, Target};
 pub(crate) use io::{build_detector, load, metadata, read_config, same_detector, save};
 pub(crate) use positives::{
-    detection_loss_with_positives, gather_anchors, host_f32, image_targets, pixel_box,
+    DetectLoss, detection_loss_with_positives, gather_anchors, host_f32, image_targets, pixel_box,
 };
 pub(crate) use select::{Selected, network_input, select, to_image};
 pub use train::{EpochLoss, TaskLoss, TaskLossItems, TaskModel, TaskTrainConfig, TaskTrainer};
-pub(crate) use train::{batch_size, check_detector, for_each_batch, join_loss};
+pub(crate) use train::{batch_size, check_dataset, check_detector, for_each_batch, join_loss};

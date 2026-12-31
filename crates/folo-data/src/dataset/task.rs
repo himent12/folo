@@ -8,8 +8,10 @@ use crate::convert::{format_yolo_yaml, mkdir};
 use crate::error::{DataError, Result, bail_cfg, read_string_guarded, write_io};
 use crate::image::{Image, ImageFormat, probe_size, read_image, write_image};
 use crate::letterbox::{Letterbox, LetterboxOptions, PAD_VALUE};
+use crate::loader::MAX_SUBSTITUTES;
 use crate::rng::Rng;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The label of one object in a task that needs more than a box.
@@ -23,7 +25,7 @@ pub trait TaskLabel: Clone + std::fmt::Debug + PartialEq + Send + Sync {
     fn bbox(&self) -> BBox;
     /// Whether [`TaskLabel::flip_horizontal`] is possible with this layout.
     fn can_flip(layout: &Self::Layout) -> bool;
-    /// Mirrors the label left to right.
+    /// Mirrors the label left to right. Fails, leaving it as it is, when the layout does not allow that.
     fn flip_horizontal(&mut self, layout: &Self::Layout) -> Result<()>;
     /// Moves a label of the original image onto the letterboxed one.
     fn letterbox(&mut self, lb: &Letterbox);
@@ -46,8 +48,11 @@ impl<L: TaskLabel> TaskSample<L> {
         if !L::can_flip(layout) {
             bail_cfg!("these labels cannot be mirrored: the dataset has no flip_idx");
         }
+        let mut labels = self.labels.clone();
+        labels.iter_mut().try_for_each(|l| l.flip_horizontal(layout))?;
         crate::augment::flip_lr_image(&mut self.image);
-        self.labels.iter_mut().try_for_each(|l| l.flip_horizontal(layout))
+        self.labels = labels;
+        Ok(())
     }
 }
 
@@ -331,6 +336,15 @@ pub(crate) fn write_task<L: TaskLabel>(
     Ok(yaml)
 }
 
+/// An image that could not be read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreadable {
+    /// Its index in the dataset.
+    pub index: usize,
+    /// What went wrong.
+    pub reason: String,
+}
+
 /// A batch ready for the network.
 #[derive(Clone, Debug)]
 pub struct TaskBatch<L> {
@@ -342,6 +356,8 @@ pub struct TaskBatch<L> {
     pub labels: Vec<Vec<L>>,
     /// Per image, how it was fitted into the input. Maps predictions back to the original image.
     pub letterboxes: Vec<Letterbox>,
+    /// Images that should be in this batch but could not be read. Others took their places.
+    pub unreadable: Vec<Unreadable>,
 }
 
 /// Letterboxes samples into one square batch.
@@ -367,7 +383,7 @@ pub fn collate<L: TaskLabel>(samples: Vec<TaskSample<L>>, imgsz: u32) -> Result<
         })
         .collect();
     let (labels, letterboxes) = placed.into_iter().unzip();
-    Ok(TaskBatch { images, shape, labels, letterboxes })
+    Ok(TaskBatch { images, shape, labels, letterboxes, unreadable: Vec::new() })
 }
 
 /// How [`epoch_batches`] orders and changes the samples of an epoch.
@@ -391,7 +407,27 @@ impl Default for TaskLoaderConfig {
     }
 }
 
-/// The batches of one epoch. They depend on the seed and the epoch only. The last batch can be smaller.
+/// Reads image `index`, or the next one that can be read, like the detection loader.
+fn readable<L: TaskLabel>(
+    dataset: &dyn TaskDataset<L>,
+    index: usize,
+) -> Result<(TaskSample<L>, Vec<Unreadable>)> {
+    let mut unreadable = Vec::new();
+    let mut last = DataError::OutOfRange { index, len: dataset.len() };
+    for index in (0..MAX_SUBSTITUTES.min(dataset.len())).map(|k| (index + k) % dataset.len()) {
+        match dataset.get(index) {
+            Ok(sample) => return Ok((sample, unreadable)),
+            Err(e) => {
+                unreadable.push(Unreadable { index, reason: e.to_string() });
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+/// The batches of one epoch. They depend on the seed and the epoch only. The last batch can be smaller. The next
+/// readable image takes the place of one that cannot be read ([`TaskBatch::unreadable`]).
 pub fn epoch_batches<'a, L: TaskLabel + 'a>(
     dataset: &'a dyn TaskDataset<L>,
     cfg: &TaskLoaderConfig,
@@ -415,13 +451,14 @@ pub fn epoch_batches<'a, L: TaskLabel + 'a>(
         let samples = picked
             .par_iter()
             .map(|&i| {
-                let mut s = dataset.get(i)?;
+                let (mut s, unreadable) = readable(dataset, i)?;
                 if Rng::derive(&[cfg.seed, epoch as u64, i as u64, 0xF11B]).chance(flip_lr) {
                     s.flip_horizontal(dataset.layout())?;
                 }
-                Ok(s)
+                Ok((s, unreadable))
             })
             .collect::<Result<Vec<_>>>()?;
-        collate(samples, cfg.imgsz)
+        let (samples, unreadable): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
+        Ok(TaskBatch { unreadable: unreadable.concat(), ..collate(samples, cfg.imgsz)? })
     }))
 }

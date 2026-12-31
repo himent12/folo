@@ -9,7 +9,7 @@ use folo_nn::io::ModelConfig;
 use super::*;
 use crate::boxes::Xyxy;
 use crate::fusion::{BoxFusion, ScoreRule};
-use crate::loss::{ImageTargets, LossConfig};
+use crate::loss::{BoxLossKind, ImageTargets, LossConfig};
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, DetectorOutput, HeadMode};
 use crate::nms::{NmsConfig, NmsKind};
@@ -50,6 +50,27 @@ pub(crate) fn assert_same(got: &Tensor, want: &Tensor, tol: f32, what: &str) {
     assert!(off <= tol * scale, "{what}: off by {off}, values up to {scale}");
 }
 
+/// The first `len` images of a dataset, of which image 1 cannot be read.
+pub(crate) struct Damaged<D>(pub D, pub usize);
+
+impl<L: folo_data::dataset::task::TaskLabel, D: TaskDataset<L>> TaskDataset<L> for Damaged<D> {
+    fn len(&self) -> usize {
+        self.1
+    }
+    fn get(&self, index: usize) -> folo_data::Result<folo_data::dataset::task::TaskSample<L>> {
+        if index == 1 { Err(folo_data::DataError::Config("damaged".into())) } else { self.0.get(index) }
+    }
+    fn labels(&self, index: usize) -> &[L] {
+        self.0.labels(index)
+    }
+    fn class_names(&self) -> &[String] {
+        self.0.class_names()
+    }
+    fn layout(&self) -> &L::Layout {
+        self.0.layout()
+    }
+}
+
 /// The first training batch of `data`.
 pub(crate) fn first_batch<L: folo_data::dataset::task::TaskLabel>(
     data: &dyn TaskDataset<L>,
@@ -77,13 +98,18 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
     assert!((f32v(&loss.total)[0] - sum).abs() < 1e-3 * sum);
     assert!(loss.items.task.iter().all(|(name, v)| !name.is_empty() && *v > 0.0), "{:?}", loss.items.task);
     let grads = loss.total.backward().unwrap();
-    let head: Vec<_> = model.named_parameters().into_iter().filter(|(n, _)| is_task_tensor(n)).collect();
-    let want: Vec<Vec<f32>> = head.iter().map(|(_, p)| f32v(grads.get(p).unwrap())).collect();
-    assert!(!head.is_empty());
+    let params = model.named_parameters();
+    let want: Vec<Vec<f32>> = params
+        .iter()
+        .map(|(name, p)| f32v(grads.get(p).unwrap_or_else(|| panic!("{name} has no gradient"))))
+        .collect();
+    assert!(params.iter().any(|(n, _)| is_task_tensor(n)));
+    // The IoU head, which v2 detectors can have, changes the scores, so it has to learn too.
+    assert_eq!(loss.items.aux > 0.0, params.iter().any(|(n, _)| n.contains("iou_out")), "{:?}", loss.items);
     // A level without assigned anchors has no gradient, so each part counts over all levels.
     let part = |name: &str| ["p3.", "p4.", "p5."].iter().fold(name.to_string(), |n, p| n.replace(p, ""));
     let mut reached = std::collections::BTreeMap::new();
-    for ((name, _), g) in head.iter().zip(&want) {
+    for ((name, _), g) in params.iter().zip(&want) {
         assert!(g.iter().all(|v| v.is_finite()), "gradient of {name}");
         *reached.entry(part(name)).or_insert(false) |= g.iter().any(|v| *v != 0.0);
     }
@@ -100,14 +126,14 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
     assert_eq!(on_gpu.num_fg, loss.num_fg);
     assert!((on_gpu.total_value - loss.total_value).abs() < 1e-3 * loss.total_value);
     let grads = on_gpu.total.backward().unwrap();
-    for ((name, p), want) in
-        model.named_parameters().into_iter().filter(|(n, _)| is_task_tensor(n)).zip(&want)
-    {
+    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
+    // A bias before a norm has no effect: its gradient is the rounding error of a sum that should be zero.
+    let noise = 1e-6 * norm(&mut want.iter().flatten().copied());
+    for ((name, p), want) in model.named_parameters().into_iter().zip(&want) {
         let got = f32v(grads.get(&p).unwrap());
-        let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
         let off = norm(&mut got.iter().zip(want).map(|(a, b)| a - b));
         let size = norm(&mut want.iter().copied());
-        assert!(off <= tol * size, "{name}: gradient off by {off} of {size}");
+        assert!(off <= tol * size + noise, "{name}: gradient off by {off} of {size}");
     }
 }
 
@@ -116,7 +142,7 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
 fn check_background_batch<M: TaskModel>(model: &M, images: &Tensor, cfg: &M::LossConfig) {
     let loss = model.loss(images, &vec![Vec::new(); images.dims()[0]], cfg).unwrap();
     assert_eq!((loss.num_fg, loss.items.task.map(|t| t.1)), (0, [0.0; 2]));
-    assert!(loss.total_value > 0.0 && loss.items.detect.cls > 0.0);
+    assert!(loss.total_value > 0.0 && loss.items.detect.cls > 0.0 && loss.items.aux == 0.0);
     let grads = loss.total.backward().unwrap();
     for (name, p) in model.named_parameters().into_iter().filter(|(n, _)| is_task_tensor(n)) {
         assert!(grads.get(&p).is_none_or(|g| f32v(g).iter().all(|v| *v == 0.0)), "gradient of {name}");
@@ -183,7 +209,7 @@ fn positives_point_at_the_object_of_each_anchor() {
         ImageTargets { boxes: vec![b], labels: vec![2], weights: None },
     ];
     let cfg = LossConfig::default();
-    let (_, positives) = detection_loss_with_positives(&out, targets.clone(), &cfg).unwrap();
+    let positives = detection_loss_with_positives(&out, targets.clone(), &cfg, 1.0).unwrap().positives;
     let positives = positives.unwrap();
     let mut seen = vec![vec![0; 4], vec![0; 1]];
     for i in 0..positives.len() {
@@ -203,9 +229,12 @@ fn positives_point_at_the_object_of_each_anchor() {
         let at = |d: usize| ((positives.image[i] as usize * 3 + d) * n + positives.anchor[i] as usize) as f32;
         assert_eq!(row, [at(0), at(1), at(2)]);
     }
+    let wiou = LossConfig { box_loss: BoxLossKind::WiouV3, ..cfg };
+    let e = detection_loss_with_positives(&out, targets.clone(), &wiou, 1.0).err().unwrap().to_string();
+    assert!(e.contains("WIoU"), "{e}");
     // Without objects there are no positives, and a NaN output gives none at all.
     let none = vec![ImageTargets::default(), ImageTargets::default()];
-    assert_eq!(detection_loss_with_positives(&out, none, &cfg).unwrap().1.unwrap().len(), 0);
+    assert_eq!(detection_loss_with_positives(&out, none, &cfg, 1.0).unwrap().positives.unwrap().len(), 0);
 }
 
 #[test]

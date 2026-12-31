@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::SegOutput;
 use super::outline::mask_polygons;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::nms::{Detection, NmsConfig};
 use crate::task_head::{gather_anchors, host_f32, select, to_image};
 
@@ -143,6 +143,19 @@ pub fn postprocess(
     letterboxes: &[Letterbox],
     cfg: &SegPredictConfig,
 ) -> Result<Vec<Vec<SegDetection>>> {
+    let mut found = Vec::with_capacity(letterboxes.len());
+    postprocess_each(out, letterboxes, cfg, |_, objects| found.push(objects))?;
+    Ok(found)
+}
+
+/// Gives `f` the objects of one image after the other, as in [`postprocess`]. Masks have the size of the image, so 300
+/// of them can take half a gigabyte. This way, those of one image are gone before the next one's are made.
+pub(super) fn postprocess_each(
+    out: &SegOutput,
+    letterboxes: &[Letterbox],
+    cfg: &SegPredictConfig,
+    mut f: impl FnMut(usize, Vec<SegDetection>),
+) -> Result<()> {
     let _g = no_grad();
     let batch = out.detect.head.batch();
     config_error_if!(letterboxes.len() != batch, "{} letterboxes for {batch} images", letterboxes.len());
@@ -151,25 +164,35 @@ pub fn postprocess(
         "mask_threshold must be in [0, 1], got {}",
         cfg.mask_threshold
     );
+    let &[b, m, ph, pw] = out.protos.dims() else {
+        return Err(Error::Config(format!("prototypes have shape {}", out.protos.shape())));
+    };
+    config_error_if!(
+        b != batch || m * ph * pw == 0 || out.coef_raw.dims() != [b, m, out.detect.head.num_anchors()],
+        "prototypes {} and coefficients {} do not fit {batch} images",
+        out.protos.shape(),
+        out.coef_raw.shape()
+    );
     let selected = select(&out.detect, &cfg.nms)?;
     let (image, anchor): (Vec<u32>, Vec<u32>) =
         selected.iter().enumerate().flat_map(|(i, s)| s.iter().map(move |s| (i as u32, s.anchor))).unzip();
     if image.is_empty() {
-        return Ok(vec![Vec::new(); batch]);
+        (0..batch).for_each(|i| f(i, Vec::new()));
+        return Ok(());
     }
     let coefs: Tensor = gather_anchors(&out.coef_raw, &image, &anchor, out.detect.head.num_anchors())?;
     let (coefs, protos) = (host_f32(&coefs)?, host_f32(&out.protos)?);
-    let [m, ph, pw] = [1, 2, 3].map(|i| out.protos.dims()[i]);
-    let all: Vec<_> = selected.iter().flatten().collect();
-    let mut masks = all
-        .into_par_iter()
-        .zip(&image)
-        .zip(coefs.par_chunks_exact(m))
-        .map(|((s, &i), coef)| {
-            let protos = &protos[i as usize * m * ph * pw..][..m * ph * pw];
-            mask_of(&s.detection, coef, protos, [ph, pw], &letterboxes[i as usize], cfg)
-        })
-        .collect::<Vec<_>>()
-        .into_iter();
-    Ok(selected.iter().map(|s| masks.by_ref().take(s.len()).collect()).collect())
+    let mut coefs = &coefs[..];
+    for (i, selected) in selected.iter().enumerate() {
+        let (own, rest) = coefs.split_at(selected.len() * m);
+        let protos = &protos[i * m * ph * pw..][..m * ph * pw];
+        let objects = selected
+            .par_iter()
+            .zip(own.par_chunks_exact(m))
+            .map(|(s, coef)| mask_of(&s.detection, coef, protos, [ph, pw], &letterboxes[i], cfg))
+            .collect();
+        f(i, objects);
+        coefs = rest;
+    }
+    Ok(())
 }

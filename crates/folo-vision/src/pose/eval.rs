@@ -1,7 +1,7 @@
 //! COCO's object keypoint similarity (OKS) and the box and keypoint mAP of pose models.
 
 use folo_data::dataset::pose::{KeypointLabel, KeypointLayout, PoseLabel};
-use folo_data::dataset::task::TaskLabel;
+use folo_data::dataset::task::{TaskLabel, Unreadable};
 use serde::{Deserialize, Serialize};
 
 use super::{Keypoint, PoseDetection};
@@ -101,6 +101,9 @@ pub struct PoseReport {
     pub boxes: EvalReport,
     /// AP with OKS.
     pub keypoints: ApReport,
+    /// Images that validation left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<Unreadable>,
 }
 
 /// Collects detections and truths image by image. The keypoint AP follows COCO's keypoint evaluation: 20 detections
@@ -150,6 +153,7 @@ impl PoseEvaluator {
 
     /// The metrics of everything added so far.
     pub fn compute(&self) -> PoseReport {
-        PoseReport { boxes: self.boxes.compute(), keypoints: self.keypoints.compute() }
+        let (boxes, keypoints) = (self.boxes.compute(), self.keypoints.compute());
+        PoseReport { boxes, keypoints, unreadable: Vec::new() }
     }
 }

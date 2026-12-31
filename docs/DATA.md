@@ -132,15 +132,17 @@ Two readers beside `open` keep more than the box of each object, for the models 
 | box | the smallest around the polygon | from the line |
 
 - Values are normalised to the image. Up to 0.01 outside `0..=1` they are clipped with a warning, further out the file
-  is broken, as for boxes. Objects without area and exact duplicates are dropped with a warning. A box line in a
-  segmentation file is an error, because it has no outline.
+  is broken, as for boxes. Objects without area and exact duplicates are dropped with a warning. An outline has no area
+  when it runs along a line or back along itself. A box line in a segmentation file is an error, because it has no
+  outline.
 - Visibility `v` is 0 (not labelled, its position means nothing), 1 (hidden) or 2 (visible). With `[K, 2]`, a keypoint
   at exactly `0 0` is not labelled.
 - `flip_idx[k]` is the keypoint that takes the place of `k` in a mirror image (`COCO_FLIP_IDX` for the 17 COCO person
   keypoints). Applied twice it must give the original order. Datasets without it are never mirrored.
 - `rasterize_polygon(points, width, height)` fills a polygon by the even-odd rule. A pixel belongs to it when its centre
   is inside, so two polygons with a common edge share no pixel and leave no gap. `BitMask` holds one bit per pixel and
-  counts intersections 64 pixels at a time.
+  counts intersections 64 pixels at a time. `SegLabel::mask` falls back to `trace_polygon`, the pixels that the outline
+  passes through, for objects too small or too thin to contain a pixel centre.
 - `dataset::task::epoch_batches` decodes, mirrors, letterboxes and stacks images for the trainer. The order and the
   mirroring depend only on the seed and the epoch. Mosaic, affine and colour augmentation are not available for these
   labels.

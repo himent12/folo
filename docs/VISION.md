@@ -875,18 +875,27 @@ so a trained detector can be the start: `from_detector(detector, ..)` adds fresh
 | metric | `SegEvaluator`: box and mask mAP | `PoseEvaluator`: box and OKS mAP |
 
 - **Training.** `TaskTrainer` runs the same recipe for both: SGD or AdamW with warmup and linear decay, gradient
-  accumulation to `nbs` images, clipping, mirroring and an average of the weights. It trains in `f32` on one device. The
-  detection trainer's mosaic, mixed precision, distillation and resumable checkpoints are not part of it, and neither
-  `folo train` nor Studio offers these tasks yet.
+  accumulation to `nbs` images, clipping, mirroring and an average of the weights. It trains in `f32` on one device, and
+  stops with an error when the loss or a gradient is not finite. The model takes over the class names of the dataset and
+  the image size of the training. An image that cannot be read is replaced by the next one and listed in
+  `TaskTrainer::unreadable`; validation leaves it out and lists it in its report. The detection trainer's mosaic, mixed
+  precision, distillation, WIoU loss, auxiliary losses of the sparse refiner and resumable checkpoints are not part of
+  it, and neither `folo train` nor Studio offers these tasks yet.
+- **Detection terms.** Boxes and classes learn as in the detection trainer, with its default gains. That includes the IoU
+  head of v2 detectors (`iou_loss_gain`, 1 by default) and GO-LSD (`LossConfig::golsd_weight`), reported together as
+  `TaskLossItems::aux`.
 - **Objects of anchors.** The detection loss assigns anchors to objects. The extra losses use the same assignment. Two
   objects with the same class and exactly the same box cannot be told apart, so the first one gets all their anchors.
 - **Tiny objects.** As in the detector, an object of one or two strides can end up without anchors, and then nothing is
-  learned from it. `LossConfig::tal.stal_min_px` turns on the assigner's rescue for them.
+  learned from it. `LossConfig::tal.stal_min_px` turns on the assigner's rescue for them. An object that covers no pixel
+  centre of the prototypes is trained on the pixels that its outline passes through.
 - **Losses on a GPU.** Both losses compute values and analytic gradients on the CPU for tensors of any device, checked
   against finite differences. For `mask_loss` that means one download of the prototypes and one upload of their gradient
   per step.
 - **Masks.** `segment::postprocess` goes from the prototypes to the original image in one bilinear step and visits only
-  the pixels of each box. `mask_polygons` follows the pixel edges, so its outlines rasterise to the same mask.
+  the pixels of each box. Every mask has the size of the original image, one bit per pixel: 300 masks of a 4000x3000 image
+  take 450 MB. `validate` therefore makes and scores them one image at a time, but `predict` returns those of all its
+  images. `mask_polygons` follows the pixel edges, so its outlines rasterise to the same mask.
 - **Prediction settings.** Thresholds, class filters, multi-label and plain or DIoU NMS work as in the detector. Box
   fusion, score rules and soft NMS are refused, because a mask or keypoints belong to the box of one anchor. Detectors
   with a one-to-one branch are refused too.

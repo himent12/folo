@@ -36,8 +36,8 @@ pub struct MaskTarget<'a> {
     pub image: usize,
     /// The object's box in prototype pixels. The loss covers the pixels it touches.
     pub crop: Xyxy,
-    /// The object's mask at prototype resolution. A mask without pixels, of an object too small for this
-    /// resolution, stands for the whole crop.
+    /// The object's mask at prototype resolution. [`SegLabel::mask`](folo_data::dataset::seg::SegLabel::mask) has
+    /// pixels even for objects too small for this resolution.
     pub mask: &'a BitMask,
 }
 
@@ -67,37 +67,47 @@ fn crop_pixels(b: &Xyxy, width: usize, height: usize) -> [usize; 4] {
     [x0, y0, x1, y1]
 }
 
+/// Room for one mask's pixels, reused from one mask to the next.
+#[derive(Default)]
+struct Scratch {
+    /// Logits, then probabilities, then the gradient of the logits.
+    values: Vec<f32>,
+    truth: Vec<f32>,
+}
+
 /// The loss of one mask, `[bce, dice]` before the gains, and its gradient after them: `scale` times the derivative
 /// for every coefficient goes to `d_coef`, and for every prototype pixel is added to `d_proto`.
 fn mask_terms(
-    [m, h, w]: [usize; 3],
+    [h, w]: [usize; 2],
     (coef, protos): (&[f32], &[f32]),
     target: &MaskTarget,
     cfg: &MaskLossConfig,
+    Scratch { values, truth }: &mut Scratch,
     grads: Option<(f32, &mut [f32], &mut [f32])>,
 ) -> [f64; 2] {
     let [x0, y0, x1, y1] = crop_pixels(&target.crop, w, h);
     let (cw, area) = (x1 - x0, (x1 - x0) * (y1 - y0));
     let row_of = |i: usize, y: usize| (i * h + y) * w + x0..(i * h + y) * w + x1;
-    let mut logits = vec![0.0f32; area];
+    values.clear();
+    values.resize(area, 0.0);
     for (i, &c) in coef.iter().enumerate() {
-        for (y, row) in (y0..y1).zip(logits.chunks_exact_mut(cw)) {
+        for (y, row) in (y0..y1).zip(values.chunks_exact_mut(cw)) {
             for (z, &p) in row.iter_mut().zip(&protos[row_of(i, y)]) {
                 *z += c * p;
             }
         }
     }
-    let whole = target.mask.count() == 0;
-    let truth = |i: usize| whole || target.mask.get(x0 + i % cw, y0 + i / cw);
+    truth.clear();
+    (y0..y1).for_each(|y| truth.extend((x0..x1).map(|x| f32::from(target.mask.get(x, y)))));
     let (mut bce, mut overlap, mut sum) = (0.0f64, 0.0f64, 0.0f64);
-    let mut probs = vec![0.0f32; area];
-    for (i, (&z, prob)) in logits.iter().zip(&mut probs).enumerate() {
-        let t = f32::from(truth(i));
+    for (v, &t) in values.iter_mut().zip(&*truth) {
         // max(z, 0) - z t + ln(1 + e^-|z|), which stays finite for any logit.
-        bce += f64::from(z.max(0.0) - z * t + (-z.abs()).exp().ln_1p());
-        *prob = 1.0 / (1.0 + (-z).exp());
-        overlap += f64::from(*prob * t);
-        sum += f64::from(*prob + t);
+        let (z, e) = (*v, (-v.abs()).exp());
+        bce += f64::from(z.max(0.0) - z * t + e.ln_1p());
+        let p = if z > 0.0 { 1.0 } else { e } / (1.0 + e);
+        overlap += f64::from(p * t);
+        sum += f64::from(p + t);
+        *v = p;
     }
     let smooth = f64::from(DICE_SMOOTH);
     let (top, bottom) = (2.0 * overlap + smooth, sum + smooth);
@@ -105,25 +115,34 @@ fn mask_terms(
         let bce_scale = scale * cfg.bce_gain / area as f32;
         let dice_scale = scale * cfg.dice_gain;
         let (on, off) = (((top - 2.0 * bottom) / (bottom * bottom)) as f32, (top / (bottom * bottom)) as f32);
-        // The logits' gradient replaces the probabilities.
-        for (i, p) in probs.iter_mut().enumerate() {
-            let hit = truth(i);
-            let slope = if hit { on } else { off };
-            *p = bce_scale * (*p - f32::from(hit)) + dice_scale * slope * *p * (1.0 - *p);
+        for (v, &t) in values.iter_mut().zip(&*truth) {
+            let slope = if t > 0.0 { on } else { off };
+            *v = bce_scale * (*v - t) + dice_scale * slope * *v * (1.0 - *v);
         }
-        for (i, (&c, dc)) in coef.iter().zip(d_coef).enumerate().take(m) {
-            let mut sum = 0.0;
-            for (y, row) in (y0..y1).zip(probs.chunks_exact(cw)) {
+        for (i, (&c, dc)) in coef.iter().zip(d_coef).enumerate() {
+            *dc = 0.0;
+            for (y, row) in (y0..y1).zip(values.chunks_exact(cw)) {
                 let range = row_of(i, y);
-                sum += row.iter().zip(&protos[range.clone()]).map(|(g, p)| g * p).sum::<f32>();
+                *dc += dot(row, &protos[range.clone()]);
                 for (dp, g) in d_proto[range].iter_mut().zip(row) {
                     *dp += g * c;
                 }
             }
-            *dc = sum;
         }
     }
     [bce / area as f64, 1.0 - top / bottom]
+}
+
+/// Sums in eight lanes, which the compiler can vectorise.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut lanes = [0.0f32; 8];
+    for (a, b) in a.iter().zip(b) {
+        for i in 0..8 {
+            lanes[i] += a[i] * b[i];
+        }
+    }
+    lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f32>()
 }
 
 /// The mean mask loss of `targets`, each with its row of `coefs` `[P, M]`, given the prototypes `[B, M, H, W]`.
@@ -162,7 +181,7 @@ pub fn mask_loss(
     if targets.is_empty() {
         return Ok((zero_connected("mask_loss", &[coefs, protos])?, MaskLossItems::default()));
     }
-    let shape = [m, h, w];
+    config_error_if!(m * h * w == 0, "mask_loss: protos {} have no pixels", protos.shape());
     let plane = m * h * w;
     let (coef_host, proto_host) = (host_f32(coefs)?, host_f32(protos)?);
     let mut of_image = vec![Vec::new(); b];
@@ -172,27 +191,32 @@ pub fn mask_loss(
     let scale = 1.0 / p as f32;
     let with_grad = is_grad_enabled() && (coefs.requires_grad() || protos.requires_grad());
     let mut d_proto = vec![0.0f32; if with_grad { b * plane } else { 0 }];
-    // One task per image, because its masks add to the same prototype gradient.
-    let run = |image: usize, mut d_proto: Option<&mut [f32]>| -> Vec<(usize, [f64; 2], Vec<f32>)> {
+    // One task per image, because its masks add to the same prototype gradient. It returns the terms of the image's
+    // masks and their rows of the coefficients' gradient.
+    let run = |image: usize, mut d_proto: Option<&mut [f32]>| {
         let protos = &proto_host[image * plane..][..plane];
-        let term = |&i: &usize| {
-            let mut d_coef = vec![0.0; if with_grad { m } else { 0 }];
-            let grads = d_proto.as_deref_mut().map(|dp| (scale, &mut d_coef[..], dp));
-            let terms = mask_terms(shape, (&coef_host[i * m..][..m], protos), &targets[i], cfg, grads);
-            (i, terms, d_coef)
-        };
-        of_image[image].iter().map(term).collect()
+        let masks = &of_image[image];
+        let mut d_coef = vec![0.0f32; if with_grad { masks.len() * m } else { 0 }];
+        let mut scratch = Scratch::default();
+        let mut terms = [0.0f64; 2];
+        for (k, &i) in masks.iter().enumerate() {
+            let grads = d_proto.as_deref_mut().map(|dp| (scale, &mut d_coef[k * m..][..m], dp));
+            let coef = &coef_host[i * m..][..m];
+            let [bce, dice] = mask_terms([h, w], (coef, protos), &targets[i], cfg, &mut scratch, grads);
+            terms = [terms[0] + bce, terms[1] + dice];
+        }
+        (terms, d_coef)
     };
     let parts: Vec<_> = if with_grad {
-        d_proto.par_chunks_mut(plane).enumerate().flat_map_iter(|(i, dp)| run(i, Some(dp))).collect()
+        d_proto.par_chunks_mut(plane).enumerate().map(|(i, dp)| run(i, Some(dp))).collect()
     } else {
-        (0..b).into_par_iter().flat_map_iter(|i| run(i, None)).collect()
+        (0..b).into_par_iter().map(|i| run(i, None)).collect()
     };
     let (mut sum, mut d_coef) = ([0.0f64; 2], vec![0.0f32; if with_grad { p * m } else { 0 }]);
-    for (i, terms, d) in parts {
+    for (masks, (terms, rows)) in of_image.iter().zip(parts) {
         sum = [sum[0] + terms[0], sum[1] + terms[1]];
-        if with_grad {
-            d_coef[i * m..][..m].copy_from_slice(&d);
+        for (&i, row) in masks.iter().zip(rows.chunks_exact(m)) {
+            d_coef[i * m..][..m].copy_from_slice(row);
         }
     }
     let mean = |v: f64, gain: f32| (v / p as f64 * f64::from(gain)) as f32;

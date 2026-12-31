@@ -11,6 +11,7 @@ use crate::fusion::{BoxFusion, ScoreRule};
 use crate::model::{Detector, DetectorOutput};
 use crate::nms::{Detection, NmsConfig, batched_nms_with_kind, class_allowed};
 use crate::predict::letterbox_on_host;
+use crate::tile::check_image;
 
 /// A detection in network-input pixels and the anchor that predicted it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,10 +97,7 @@ pub(crate) fn network_input(
         "imgsz {imgsz} must be a positive multiple of {stride}"
     );
     config_error_if!(det.is_training(), "the model is in training mode: call eval() or fuse() first");
-    config_error_if!(
-        images.iter().any(|i| i.width == 0 || i.height == 0),
-        "cannot predict on an image without pixels"
-    );
+    images.iter().try_for_each(check_image)?;
     let boxes: Vec<_> = images
         .iter()
         .map(|i| Letterbox::compute(i.width, i.height, imgsz, imgsz, &LetterboxOptions::default()))

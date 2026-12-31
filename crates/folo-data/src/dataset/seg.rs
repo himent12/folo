@@ -145,6 +145,15 @@ impl BitMask {
     }
 }
 
+/// The edges `[x0, y0, x1, y1]` of a closed polygon from top to bottom, so that two polygons with a common edge compute
+/// the same crossings.
+fn edges(points: &[[f32; 2]]) -> impl Iterator<Item = [f64; 4]> + '_ {
+    points.iter().zip(points.iter().cycle().skip(1)).map(|(&a, &b)| {
+        let (a, b) = if (a[1], a[0]) <= (b[1], b[0]) { (a, b) } else { (b, a) };
+        [a[0], a[1], b[0], b[1]].map(f64::from)
+    })
+}
+
 /// The mask of a polygon given in pixels, by the even-odd rule.
 ///
 /// A pixel is set when its centre is inside the polygon, with left and top edges inside and right and bottom edges
@@ -159,12 +168,9 @@ pub fn rasterize_polygon(points: &[[f32; 2]], width: usize, height: usize) -> Bi
     // The first pixel at or after `v` whose centre is not before it, within `0..=limit`.
     let first_centre = |v: f64, limit: usize| (v - 0.5).ceil().clamp(0.0, limit as f64) as usize;
     let edges = || {
-        points.iter().zip(points.iter().cycle().skip(1)).filter_map(|(&a, &b)| {
-            // From top to bottom, so that both polygons at a shared edge compute the same crossings.
-            let (a, b) = if (a[1], a[0]) <= (b[1], b[0]) { (a, b) } else { (b, a) };
-            let [x0, y0, x1, y1] = [a[0], a[1], b[0], b[1]].map(f64::from);
+        edges(points).filter_map(|[x0, y0, x1, y1]| {
             let rows = first_centre(y0, height)..first_centre(y1, height);
-            (!rows.is_empty()).then(|| (rows, x0, y0, (x1 - x0) / (y1 - y0)))
+            (!rows.is_empty()).then_some((rows, x0, y0, (x1 - x0) / (y1 - y0)))
         })
     };
     // Crossings of all rows in one buffer: `starts[y]..starts[y + 1]` are those of row `y`.
@@ -191,6 +197,58 @@ pub fn rasterize_polygon(points: &[[f32; 2]], width: usize, height: usize) -> Bi
         }
     }
     mask
+}
+
+/// The pixels that the outline of a polygon given in pixels passes through: the mask of an object that is too small or
+/// too thin for [`rasterize_polygon`]. Parts outside the mask count for the pixels at its border. Polygons without
+/// vertices or with one that is not finite give an empty mask.
+pub fn trace_polygon(points: &[[f32; 2]], width: usize, height: usize) -> BitMask {
+    let mut mask = BitMask::new(width, height);
+    if width == 0 || height == 0 || !points.iter().flatten().all(|v| v.is_finite()) {
+        return mask;
+    }
+    let pixel = |v: f64, size: usize| (v.max(0.0) as usize).min(size - 1);
+    for [x0, y0, x1, y1] in edges(points) {
+        let x_at = |y: f64| if y1 > y0 { x0 + (y - y0) * (x1 - x0) / (y1 - y0) } else { x1 };
+        let (first, last) = (pixel(y0, height), pixel(y1, height));
+        for y in first..=last {
+            // The part of the edge in this row.
+            let from = if y == first { x0 } else { x_at(y as f64) };
+            let to = if y == last { x1 } else { x_at(y as f64 + 1.0) };
+            mask.fill_span(y, pixel(from.min(to), width), pixel(from.max(to), width) + 1);
+        }
+    }
+    mask
+}
+
+/// Whether a normalised polygon encloses anything by the even-odd rule. An outline that runs back along itself does
+/// not, whatever its shape. Less than a millionth of the image wide counts as nothing, because coordinates are
+/// rounded.
+fn has_area(points: &[[f32; 2]]) -> bool {
+    let mut ys: Vec<f64> = points.iter().map(|p| f64::from(p[1])).collect();
+    ys.sort_unstable_by(f64::total_cmp);
+    ys.dedup();
+    let b = polygon_bbox(0, points);
+    let least = 1e-6 * f64::from(b.w.max(b.h));
+    let (mut area, mut xs) = (0.0, Vec::new());
+    for (&top, &bottom) in ys.iter().zip(&ys[1.min(ys.len())..]) {
+        // Edges can cross between two vertices, but not at each of these heights in turn.
+        for at in [0.21, 0.5, 0.83] {
+            let y = top + (bottom - top) * at;
+            xs.clear();
+            xs.extend(
+                edges(points)
+                    .filter(|&[_, y0, _, y1]| y0 <= y && y < y1)
+                    .map(|[x0, y0, x1, y1]| x0 + (y - y0) * (x1 - x0) / (y1 - y0)),
+            );
+            xs.sort_unstable_by(f64::total_cmp);
+            area += xs.as_chunks().0.iter().map(|[from, to]| to - from).sum::<f64>() * (bottom - top) / 3.0;
+        }
+        if area > least {
+            return true;
+        }
+    }
+    false
 }
 
 /// The part of a normalised polygon inside the image, by Sutherland and Hodgman's algorithm. The parts of a concave
@@ -246,11 +304,13 @@ pub struct SegLabel {
 }
 
 impl SegLabel {
-    /// The object's mask on a `width x height` grid that covers the whole image.
+    /// The object's mask on a `width x height` grid that covers the whole image. An object without a pixel centre
+    /// inside gets the pixels that its outline passes through ([`trace_polygon`]).
     pub fn mask(&self, width: usize, height: usize) -> BitMask {
         let scaled: Vec<_> =
             self.polygon.iter().map(|p| [p[0] * width as f32, p[1] * height as f32]).collect();
-        rasterize_polygon(&scaled, width, height)
+        let mask = rasterize_polygon(&scaled, width, height);
+        if mask.count() == 0 { trace_polygon(&scaled, width, height) } else { mask }
     }
 }
 
@@ -304,8 +364,7 @@ fn parse_line(line: &str, num_classes: Option<usize>) -> Result<TaskLine<SegLabe
         polygon.push([x, y]);
     }
     let label = SegLabel { class, polygon };
-    let b = label.bbox();
-    Ok(if b.w > 0.0 && b.h > 0.0 { TaskLine::Label { label, clipped } } else { TaskLine::Empty })
+    Ok(if has_area(&label.polygon) { TaskLine::Label { label, clipped } } else { TaskLine::Empty })
 }
 
 /// Parses the text of a YOLO segmentation label file into its labels and warnings. A malformed line fails with its
@@ -461,6 +520,65 @@ mod tests {
     }
 
     #[test]
+    fn outlines_without_area_are_dropped_and_others_kept() {
+        let parse = |points: &str| parse_seg_labels(&format!("0 {points}"), Some(1)).unwrap();
+        for points in [
+            "0.1 0.1 0.5 0.5 0.9 0.9",
+            "0.1 0.2 0.5 0.4 0.9 0.6",
+            "0.3 0.5 0.7 0.5 0.4 0.5",
+            // There and back around a corner, and a triangle drawn twice.
+            "0.1 0.1 0.9 0.2 0.8 0.9 0.9 0.2",
+            "0.2 0.2 0.8 0.2 0.5 0.8 0.2 0.2 0.8 0.2 0.5 0.8",
+        ] {
+            let (labels, warnings) = parse(points);
+            assert_eq!((labels.len(), warnings.len()), (0, 1), "{points}: {warnings:?}");
+        }
+        // Two squares drawn in opposite directions and joined by a bridge: their signed areas cancel.
+        let bridged = "0.1 0.1 0.3 0.1 0.3 0.3 0.1 0.3 0.1 0.1 0.6 0.6 0.6 0.8 0.8 0.8 0.8 0.6 0.6 0.6";
+        let bow_tie = "0.1 0.1 0.9 0.9 0.9 0.1 0.1 0.9";
+        let sliver = "0.1 0.1 0.9 0.9 0.90001 0.9 0.10001 0.1";
+        for points in [bridged, bow_tie, sliver] {
+            let (labels, warnings) = parse(points);
+            assert_eq!((labels.len(), warnings.len()), (1, 0), "{points}: {warnings:?}");
+        }
+        let bridged = &parse(bridged).0[0];
+        assert!(polygon_area(&bridged.polygon) < 1e-6);
+        assert_eq!(bridged.mask(100, 100).count(), 800);
+    }
+
+    #[test]
+    fn traced_pixels_are_those_the_outline_passes() {
+        let mut rng = Rng::new(5);
+        for case in 0..20 {
+            let (w, h) = (1 + case % 9, 1 + case * 3 % 11);
+            let points: Vec<[f32; 2]> =
+                (0..3).map(|_| [rng.uniform(0.0, w as f32), rng.uniform(0.0, h as f32)]).collect();
+            let traced = trace_polygon(&points, w, h);
+            let mut near = BitMask::new(w, h);
+            for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                for t in (0..=2000).map(|i| i as f32 / 2000.0) {
+                    let [x, y] = [0, 1].map(|i| a[i] + (b[i] - a[i]) * t);
+                    let (x0, y0) = (x as usize, y as usize);
+                    assert!(traced.get(x0.min(w - 1), y0.min(h - 1)), "{points:?}: {x},{y}");
+                    // The next sample can be in a neighbour.
+                    let reach = |v: f32| (v - 0.01).max(0.0) as usize..(v + 0.01) as usize + 1;
+                    reach(y).for_each(|y| near.fill_span(y, reach(x).start, reach(x).end));
+                }
+            }
+            assert_eq!(traced.intersection(&near), traced.count(), "{points:?}");
+        }
+        assert_eq!(trace_polygon(&[[-9.0, 1.5], [-5.0, 1.5]], 4, 4).bounds(), Some([0, 1, 1, 2]));
+        assert_eq!(trace_polygon(&[[f32::NAN, 1.0]], 4, 4).count(), 0);
+
+        // A tiny object gets its pixel, and a thin one its line, not its whole box.
+        let label = |polygon: Vec<[f32; 2]>| SegLabel { class: 0, polygon };
+        let tiny = label(vec![[0.51, 0.51], [0.52, 0.51], [0.52, 0.52]]);
+        assert_eq!(tiny.mask(10, 10).bounds(), Some([5, 5, 6, 6]));
+        let thin = label(vec![[0.1, 0.1003], [0.9, 0.9003], [0.9, 0.9004], [0.1, 0.1004]]).mask(40, 40);
+        assert!((32..=66).contains(&thin.count()) && thin.get(20, 20), "{thin:?}");
+    }
+
+    #[test]
     fn flips_and_letterboxing_move_the_mask_with_the_pixels() {
         // A red shape on black: its label must cover the red pixels after every transform.
         let label = SegLabel { class: 0, polygon: vec![[0.1, 0.1], [0.55, 0.2], [0.3, 0.9]] };
@@ -486,6 +604,37 @@ mod tests {
         assert!(collate(Vec::<SegSample>::new(), 0).is_err());
         let empty = SegSample { image: Image::new(0, 4, [0; 3]), labels: Vec::new() };
         assert!(collate(vec![empty], 32).is_err());
+    }
+
+    #[test]
+    fn unreadable_images_are_replaced_and_reported() {
+        let dir = TestDir::new("seg-unreadable");
+        for kind in ["images", "labels"] {
+            std::fs::create_dir_all(dir.join(kind).join("train")).unwrap();
+        }
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            let image = Image::new(16, 16, [40 * i as u8; 3]);
+            write_image(&image, &dir.join(format!("images/train/{name}.png")), ImageFormat::Png).unwrap();
+            let line = format!("0 0.1 0.1 0.{} 0.1 0.5 0.5\n", i + 5);
+            std::fs::write(dir.join(format!("labels/train/{name}.txt")), line).unwrap();
+        }
+        let yaml = "train: images/train\nval: images/train\nnames: {0: thing}\n";
+        std::fs::write(dir.join("data.yaml"), yaml).unwrap();
+        let ds = open_seg(dir.path()).unwrap();
+        let cfg = TaskLoaderConfig { batch_size: 3, imgsz: 16, seed: 0, shuffle: false, flip_lr: 0.0 };
+        let first = || epoch_batches(&ds.train, &cfg, 0).unwrap().next().unwrap();
+        assert!(first().unwrap().unreadable.is_empty());
+        // The files go bad after the dataset was opened.
+        std::fs::write(dir.join("images/train/b.png"), b"not an image").unwrap();
+        let batch = first().unwrap();
+        assert_eq!((batch.unreadable.len(), batch.unreadable[0].index), (1, 1));
+        assert!(batch.labels[1] == batch.labels[2] && batch.labels[1] != batch.labels[0]);
+        let plane = 3 * 16 * 16;
+        assert_eq!(batch.images[plane..2 * plane], batch.images[2 * plane..]);
+        for name in ["a", "c"] {
+            std::fs::remove_file(dir.join(format!("images/train/{name}.png"))).unwrap();
+        }
+        assert!(first().is_err());
     }
 
     #[test]

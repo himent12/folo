@@ -1,6 +1,8 @@
 //! Detection-loss benchmark: B = 16 at 640x640 (8400 anchors), 80 classes, 8 gts per image, on the CPU,
 //! or paired GPU STAL (`stal_min_px = 16.0`) vs host fallback (`detection_loss_host`) on `[B=32, nc=80, A=8400]`
 //! when `FOLO_BENCH_GPU_STAL=1`. Set `FOLO_BENCH_GPU_IGNORE=1` for varying pseudo-label density.
+//! `FOLO_BENCH_MASK=1` times the mask loss of a segmentation batch, on the CPU and the GPU, next to a whole training
+//! step of folo-n-segment at 640x640.
 //! Run with `cargo bench -p folo-vision --bench loss`.
 
 mod common;
@@ -12,13 +14,22 @@ use common::{
     detections::{Rng, bbox, targets},
     env, env_flag, gpu_init, ms, stats_f64,
 };
-use folo_core::Tensor;
 use folo_core::backend::synchronize;
+use folo_core::{Device, Tensor};
+use folo_data::Split;
+use folo_data::dataset::seg::{BitMask, SyntheticSegDataset, rasterize_polygon};
+use folo_data::dataset::task::{TaskDataset, TaskLoaderConfig, epoch_batches};
+use folo_data::synthetic::SyntheticConfig;
+use folo_nn::Module;
+use folo_vision::ModelConfig;
 use folo_vision::assign::TalConfig;
 use folo_vision::boxes::Xyxy;
 use folo_vision::decode::make_anchors;
 use folo_vision::loss::{
     ImageTargets, LossConfig, assign_batch, detection_loss, detection_loss_host, device_loss_supported,
+};
+use folo_vision::segment::{
+    FoloSegmentModel, MaskLossConfig, MaskTarget, SegLossConfig, TaskModel, mask_loss,
 };
 
 fn bench_gpu_stal() {
@@ -159,7 +170,88 @@ fn bench_gpu_ignore() {
     }
 }
 
+/// Prototypes `[B, 32, 160, 160]` and ten anchors for each of `gts` elliptic objects per image, as many as the
+/// assigner gives an object at most.
+fn bench_mask() {
+    const ANCHORS: usize = 10;
+    let b: usize = env("FOLO_BENCH_BATCH", 16);
+    let gts: usize = env("FOLO_BENCH_GTS", 8);
+    let mut rng = Rng::new(0x3A5C);
+    let objects: Vec<(usize, Xyxy, BitMask)> = (0..b * gts)
+        .map(|i| {
+            let crop = bbox(&mut rng, 160.0, 6.0, 80.0);
+            let point = |k: usize| {
+                let (sin, cos) = (k as f32 / 32.0 * std::f32::consts::TAU).sin_cos();
+                let (rx, ry) = ((crop.x2 - crop.x1) / 2.0, (crop.y2 - crop.y1) / 2.0);
+                [crop.x1 + rx * (1.0 + cos), crop.y1 + ry * (1.0 + sin)]
+            };
+            (i / gts, crop, rasterize_polygon(&(0..32).map(point).collect::<Vec<_>>(), 160, 160))
+        })
+        .collect();
+    let targets: Vec<_> = objects
+        .iter()
+        .flat_map(|(image, crop, mask)| {
+            std::iter::repeat_n(MaskTarget { image: *image, crop: *crop, mask }, ANCHORS)
+        })
+        .collect();
+    let pixels: f32 = objects.iter().map(|(_, c, _)| c.area()).sum::<f32>() / objects.len() as f32;
+    println!("mask loss: B {b}, {} masks, {pixels:.0} pixels each on average", targets.len());
+    let mut fill = |n: usize| (0..n).map(|_| rng.range(-1.0, 1.0)).collect::<Vec<f32>>();
+    let coefs = Tensor::from_vec(fill(targets.len() * 32), [targets.len(), 32]).unwrap();
+    let protos = Tensor::from_vec(fill(b * 32 * 160 * 160), [b, 32, 160, 160]).unwrap();
+    let gpu = gpu_init("benchmark the mask loss").map(|(dev, _)| dev);
+    let cfg = MaskLossConfig::default();
+    for dev in [Some(Device::Cpu), gpu].into_iter().flatten() {
+        let (coefs, protos) = (coefs.to_device(dev).unwrap(), protos.to_device(dev).unwrap());
+        let stats = common::time_ms(3, 30, || {
+            let (c, p) = (coefs.detach().requires_grad_(), protos.detach().requires_grad_());
+            let grads = mask_loss(&c, &p, &targets, &cfg).unwrap().0.backward().unwrap();
+            synchronize(dev).unwrap();
+            grads
+        });
+        println!("{dev:?}: forward + backward median {:.2} ms (min {:.2})", stats.median, stats.min);
+    }
+    let Some(dev) = gpu else { return };
+    let on_gpu = protos.to_device(dev).unwrap();
+    let copies = common::time_ms(3, 30, || {
+        let host = on_gpu.to_vec::<f32>().unwrap();
+        let back = Tensor::from_vec(host, [b, 32, 160, 160]).unwrap().to_device(dev).unwrap();
+        synchronize(dev).unwrap();
+        back
+    });
+    println!("of which copying the prototypes and their gradient: median {:.2} ms", copies.median);
+
+    let data = SyntheticConfig {
+        images: b,
+        val_fraction: 0.0,
+        min_objects: gts,
+        max_objects: gts,
+        ..Default::default()
+    };
+    let data = SyntheticSegDataset::new(data, Split::Train).unwrap();
+    let loader = TaskLoaderConfig { batch_size: b, imgsz: 640, seed: 0, shuffle: false, flip_lr: 0.0 };
+    let batch = epoch_batches(&data, &loader, 0).unwrap().next().unwrap().unwrap();
+    let config = ModelConfig::new("n", data.class_names().len()).unwrap();
+    let mut model = FoloSegmentModel::new(&config, &mut folo_core::rng::Rng::seed(0)).unwrap();
+    model.to_device(dev).unwrap();
+    model.train();
+    let images = Tensor::from_vec(batch.images, batch.shape).unwrap().to_device(dev).unwrap();
+    let mut assigned = 0;
+    let step = common::time_ms(5, 20, || {
+        let loss = model.loss(&images, &batch.labels, &SegLossConfig::default()).unwrap();
+        assigned = loss.num_fg;
+        let grads = loss.total.backward().unwrap();
+        synchronize(dev).unwrap();
+        grads
+    });
+    println!("whole step of folo-n-segment (640 px, {assigned} masks): median {:.1} ms", step.median);
+}
+
 fn main() {
+    if env_flag("FOLO_BENCH_MASK") {
+        bench_mask();
+        return;
+    }
     if env_flag("FOLO_BENCH_GPU_IGNORE") {
         bench_gpu_ignore();
         return;

@@ -1,7 +1,7 @@
 //! Box and mask mAP of segmentation models.
 
 use folo_data::dataset::seg::{BitMask, SegLabel};
-use folo_data::dataset::task::TaskLabel;
+use folo_data::dataset::task::{TaskLabel, Unreadable};
 use serde::{Deserialize, Serialize};
 
 use super::SegDetection;
@@ -41,6 +41,9 @@ pub struct SegReport {
     pub boxes: EvalReport,
     /// AP with the IoU of masks.
     pub masks: ApReport,
+    /// Images that validation left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<Unreadable>,
 }
 
 /// Collects detections and truths image by image. Masks are compared pixel by pixel at image resolution, with COCO's
@@ -82,6 +85,6 @@ impl SegEvaluator {
 
     /// The metrics of everything added so far.
     pub fn compute(&self) -> SegReport {
-        SegReport { boxes: self.boxes.compute(), masks: self.masks.compute() }
+        SegReport { boxes: self.boxes.compute(), masks: self.masks.compute(), unreadable: Vec::new() }
     }
 }

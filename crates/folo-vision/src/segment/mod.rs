@@ -13,15 +13,14 @@
 //! ```
 //! use folo_core::rng::Rng;
 //! use folo_data::{Image, Split, synthetic::SyntheticConfig};
-//! use folo_data::dataset::seg::SyntheticSegDataset;
+//! use folo_data::dataset::{seg::SyntheticSegDataset, task::TaskDataset};
 //! use folo_vision::ModelConfig;
 //! use folo_vision::segment::{FoloSegmentModel, SegLossConfig, SegPredictConfig, TaskTrainConfig, TaskTrainer};
 //!
 //! let data = SyntheticSegDataset::new(SyntheticConfig { images: 4, imgsz: 64, ..Default::default() }, Split::Train)?;
-//! let classes = folo_data::dataset::task::TaskDataset::class_names(&data).len();
-//! let model = FoloSegmentModel::new(&ModelConfig::new("n", classes)?, &mut Rng::seed(0))?;
+//! let model = FoloSegmentModel::new(&ModelConfig::new("n", data.class_names().len())?, &mut Rng::seed(0))?;
 //! let cfg = TaskTrainConfig { epochs: 1, batch: 2, nbs: 2, imgsz: 64, ..Default::default() };
-//! let mut trainer = TaskTrainer::new(model, SegLossConfig::default(), cfg, 4)?;
+//! let mut trainer = TaskTrainer::new(model, SegLossConfig::default(), cfg, data.len())?;
 //! trainer.fit(&data, None, |epoch, _, _| {
 //!     println!("epoch {}: loss {:.3}", epoch.epoch, epoch.items.total());
 //!     Ok(true)
@@ -52,8 +51,8 @@ use crate::loss::LossConfig;
 use crate::model::Detector;
 use crate::nms::NmsConfig;
 use crate::task_head::{
-    batch_size, detection_loss_with_positives, for_each_batch, image_targets, join_loss, network_input,
-    pixel_box,
+    batch_size, check_dataset, detection_loss_with_positives, for_each_batch, image_targets, join_loss,
+    network_input, pixel_box,
 };
 
 pub use crate::task_head::{
@@ -64,16 +63,25 @@ pub use eval::{SegEvaluator, SegReport, SegTruth};
 pub use loss::{MaskLossConfig, MaskLossItems, MaskTarget, mask_loss};
 pub use model::{FoloSegmentModel, NUM_PROTOS, ProtoNet, SegOutput, TASK};
 pub use outline::mask_polygons;
+use post::postprocess_each;
 pub use post::{SegDetection, SegPredictConfig, postprocess};
 
 /// Loss settings of a segmentation model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SegLossConfig {
     /// The detection loss. `reg_max` is taken from the model.
     pub detect: LossConfig,
+    /// Gain of the loss of a v2 detector's IoU head. Detectors without one do not use it.
+    pub iou_loss_gain: f32,
     /// The mask loss.
     pub mask: MaskLossConfig,
+}
+
+impl Default for SegLossConfig {
+    fn default() -> Self {
+        SegLossConfig { detect: LossConfig::default(), iou_loss_gain: 1.0, mask: MaskLossConfig::default() }
+    }
 }
 
 impl FoloSegmentModel {
@@ -102,6 +110,10 @@ impl TaskModel for FoloSegmentModel {
         &self.detector
     }
 
+    fn detector_mut(&mut self) -> &mut Detector {
+        &mut self.detector
+    }
+
     fn check_layout(&self, (): &()) -> Result<()> {
         Ok(())
     }
@@ -115,10 +127,10 @@ impl TaskModel for FoloSegmentModel {
         let out = self.forward(images)?;
         let targets: Vec<_> =
             labels.iter().map(|l| image_targets(l.iter().map(TaskLabel::bbox), w as f32, h as f32)).collect();
-        let (detect, positives) = detection_loss_with_positives(&out.detect, targets, &cfg.detect)?;
+        let detect = detection_loss_with_positives(&out.detect, targets, &cfg.detect, cfg.iou_loss_gain)?;
         let named = |i: MaskLossItems| [("mask_bce", i.bce), ("mask_dice", i.dice)];
-        let Some(positives) = positives else {
-            return join_loss(detect, None, named(MaskLossItems { bce: f32::NAN, dice: f32::NAN }), b, 0);
+        let Some(positives) = &detect.positives else {
+            return join_loss(detect, None, named(MaskLossItems { bce: f32::NAN, dice: f32::NAN }), b);
         };
         let [ph, pw] = [2, 3].map(|i| out.protos.dims()[i]);
         let object = |l: &SegLabel| (pixel_box(&l.bbox(), pw as f32, ph as f32), l.mask(pw, ph));
@@ -130,20 +142,21 @@ impl TaskModel for FoloSegmentModel {
         };
         let targets: Vec<_> = positives.image.iter().zip(&positives.object).map(target).collect();
         let (mask, items) = mask_loss(&positives.gather(&out.coef_raw)?, &out.protos, &targets, &cfg.mask)?;
-        join_loss(detect, Some((mask, items.total())), named(items), b, positives.len())
+        join_loss(detect, Some((mask, items.total())), named(items), b)
     }
 
     fn validate(&self, data: &dyn TaskDataset<SegLabel>, imgsz: u32, batch: usize) -> Result<SegReport> {
+        check_dataset(self, data)?;
         let mut eval = SegEvaluator::new(self.detector.num_classes());
         let cfg = SegPredictConfig { nms: NmsConfig::val(), ..Default::default() };
-        for_each_batch(data, batch, |images, labels| {
-            for ((image, labels), found) in images.iter().zip(labels).zip(self.predict(images, imgsz, &cfg)?)
-            {
-                let truth = |l| SegTruth::from_label(l, image.width, image.height);
-                eval.add_image(&found, &labels.iter().map(truth).collect::<Vec<_>>());
-            }
-            Ok(())
+        let _g = no_grad();
+        let unreadable = for_each_batch(data, batch, |images, labels| {
+            let (input, letterboxes) = network_input(images, imgsz, &self.detector)?;
+            postprocess_each(&self.forward(&input)?, &letterboxes, &cfg, |i, found| {
+                let truth = |l| SegTruth::from_label(l, images[i].width, images[i].height);
+                eval.add_image(&found, &labels[i].iter().map(truth).collect::<Vec<_>>());
+            })
         })?;
-        Ok(eval.compute())
+        Ok(SegReport { unreadable, ..eval.compute() })
     }
 }

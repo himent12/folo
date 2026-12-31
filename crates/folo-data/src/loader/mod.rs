@@ -67,7 +67,7 @@ pub(super) struct Shared {
 }
 
 /// Maximum consecutive substitutes tried for an unreadable image.
-const MAX_SUBSTITUTES: usize = 64;
+pub(crate) const MAX_SUBSTITUTES: usize = 64;
 
 impl Shared {
     fn batch_wh(&self, epoch: u32, batch_idx: usize, start: usize, len: usize) -> [u32; 2] {

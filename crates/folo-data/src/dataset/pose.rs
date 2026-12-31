@@ -156,17 +156,15 @@ impl TaskLabel for PoseLabel {
         layout.flip_idx.is_some()
     }
     fn flip_horizontal(&mut self, layout: &KeypointLayout) -> Result<()> {
-        let Some(flip) = layout.flip_idx.as_ref().filter(|f| f.len() == self.keypoints.len()) else {
+        let mirrored = |&from: &usize| {
+            self.keypoints.get(from).map(|k| KeypointLabel::new(1.0 - k.x, k.y, k.visibility))
+        };
+        let flip = layout.flip_idx.as_ref().filter(|f| f.len() == self.keypoints.len());
+        let Some(keypoints) = flip.and_then(|f| f.iter().map(mirrored).collect()) else {
             bail_cfg!("cannot mirror {} keypoints without a flip_idx for them", self.keypoints.len());
         };
         self.bbox.cx = 1.0 - self.bbox.cx;
-        self.keypoints = flip
-            .iter()
-            .map(|&from| {
-                let k = self.keypoints[from];
-                KeypointLabel::new(1.0 - k.x, k.y, k.visibility)
-            })
-            .collect();
+        self.keypoints = keypoints;
         Ok(())
     }
     fn letterbox(&mut self, lb: &Letterbox) {
@@ -254,12 +252,13 @@ fn parse_line(
 }
 
 /// Parses the text of a YOLO pose label file into its labels and warnings. A malformed line fails with its 1-based
-/// number and what is wrong with it.
+/// number and what is wrong with it, and a layout that is not supported as line 0.
 pub fn parse_pose_labels(
     text: &str,
     num_classes: Option<usize>,
     layout: &KeypointLayout,
 ) -> Result<(Vec<PoseLabel>, Vec<String>), (usize, String)> {
+    layout.check().map_err(|e| (0, e.to_string()))?;
     task::parse_text(text, |line| parse_line(line, num_classes, layout))
 }
 
@@ -357,6 +356,9 @@ mod tests {
             let e = parse_pose_labels(line, Some(2), &layout(3)).unwrap_err();
             assert!(e.0 == 1 && e.1.contains(part), "{line}: {e:?}");
         }
+        let one_value = KeypointLayout { kpt_shape: [1, 1], flip_idx: None };
+        let e = parse_pose_labels("0 0.5 0.5 1 1 0.5", Some(1), &one_value).unwrap_err();
+        assert!(e.0 == 0 && e.1.contains("kpt_shape"), "{e:?}");
     }
 
     #[test]
@@ -379,6 +381,15 @@ mod tests {
         let mut sample = PoseSample { image: Image::new(4, 2, [7; 3]), labels: vec![label.clone()] };
         assert!(sample.flip_horizontal(&no_flip).is_err() && sample.labels[0] == label);
         assert!(flipped.flip_horizontal(&no_flip).is_err());
+        // A layout for other keypoints, and one whose fields were set without a check.
+        let broken = KeypointLayout { kpt_shape: [3, 3], flip_idx: Some(vec![0, 2, 3]) };
+        let mut image = Image::new(4, 2, [7; 3]);
+        image.data[0] = 200;
+        for layout in [KeypointLayout::coco(), broken] {
+            let mut sample = PoseSample { image: image.clone(), labels: vec![label.clone()] };
+            assert!(sample.flip_horizontal(&layout).is_err());
+            assert!(sample.image.data == image.data && sample.labels[0] == label);
+        }
     }
 
     #[test]

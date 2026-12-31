@@ -5,8 +5,12 @@ use folo_data::BBox;
 
 use crate::boxes::Xyxy;
 use crate::error::{Error, Result};
-use crate::loss::{BatchAssignment, ImageTargets, LossConfig, LossOutput, detection_loss_for_distill};
+use crate::loss::{
+    BatchAssignment, BoxLossKind, ImageTargets, LossConfig, LossOutput, detection_loss_for_distill,
+    go_lsd_loss_for_assignment,
+};
 use crate::model::DetectorOutput;
+use crate::model::v2::iou_quality_loss;
 
 /// Foreground anchors in order of image, then anchor, each with the index of its object in the image.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,13 +64,27 @@ pub(crate) fn gather_anchors(
     Ok(raw.transpose(1, 2)?.reshape([b * a, d])?.index_select(0, &rows)?)
 }
 
-/// The detection loss of `out`, and the anchors it assigned. `None` when an output is not finite, which also makes
-/// the loss NaN.
+/// The losses of a detector's own outputs.
+pub(crate) struct DetectLoss {
+    pub loss: LossOutput,
+    /// Losses of the outputs that only some v2 detectors have, times the batch size like `loss.total`.
+    pub aux: Vec<Tensor>,
+    /// The anchors the loss assigned. `None` when an output is not finite, which also makes the loss NaN.
+    pub positives: Option<Positives>,
+}
+
+/// The losses that the detection trainer computes for `out`. `iou_gain` is the gain of the IoU head's loss.
 pub(crate) fn detection_loss_with_positives(
     out: &DetectorOutput,
     mut targets: Vec<ImageTargets>,
     cfg: &LossConfig,
-) -> Result<(LossOutput, Option<Positives>)> {
+    iou_gain: f32,
+) -> Result<DetectLoss> {
+    if cfg.box_loss == BoxLossKind::WiouV3 {
+        return Err(Error::Unsupported(
+            "the WIoU box loss needs a running mean, which only the detection trainer keeps".into(),
+        ));
+    }
     let head = &out.head;
     // Signed DFL sides are trained on boxes grown by the margin, as in the detection trainer.
     let margin = head.anchors.dfl_margin as f32;
@@ -78,11 +96,22 @@ pub(crate) fn detection_loss_with_positives(
     let cfg = LossConfig { reg_max: head.reg_max, ..*cfg };
     let (loss, asg) =
         detection_loss_for_distill(&head.box_raw, &head.cls_raw, &head.anchors, &targets, &cfg, true)?;
-    let Some(asg) = asg else { return Ok((loss, None)) };
+    let Some(asg) = asg else { return Ok(DetectLoss { loss, aux: Vec::new(), positives: None }) };
     let (b, a) = (head.batch(), head.num_anchors());
     let host = asg.as_host(b, a, head.num_classes, &targets, cfg.pseudo_ignore_below)?;
+    let mut aux = Vec::new();
+    if let Some(iou_raw) = &out.iou_raw {
+        aux.push(iou_quality_loss(iou_raw, &head.box_raw, &head.anchors, &host, head.reg_max, iou_gain)?);
+    }
+    if cfg.golsd_weight > 0.0 {
+        let weight = cfg.golsd_weight / out.aux_box_raw.len() as f32;
+        for early in &out.aux_box_raw {
+            let (last, temp) = (&head.box_raw, cfg.golsd_temp);
+            aux.push(go_lsd_loss_for_assignment(early, last, &host, head.reg_max, temp, weight)?);
+        }
+    }
     let positives = Positives::new(&host, &targets)?;
-    Ok((loss, Some(positives)))
+    Ok(DetectLoss { loss, aux, positives: Some(positives) })
 }
 
 /// Boxes normalised to a `width x height` input as detection targets.

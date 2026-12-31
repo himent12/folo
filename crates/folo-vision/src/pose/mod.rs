@@ -13,13 +13,14 @@
 //! use folo_core::rng::Rng;
 //! use folo_data::{Image, Split};
 //! use folo_data::dataset::pose::{StickConfig, SyntheticPoseDataset, stick_layout};
+//! use folo_data::dataset::task::TaskDataset;
 //! use folo_vision::ModelConfig;
 //! use folo_vision::pose::{FoloPoseModel, PoseLossConfig, TaskTrainConfig, TaskTrainer};
 //!
 //! let data = SyntheticPoseDataset::new(StickConfig { images: 4, imgsz: 64, ..Default::default() }, Split::Train)?;
 //! let model = FoloPoseModel::new(&ModelConfig::new("n", 1)?, stick_layout(), &mut Rng::seed(0))?;
 //! let cfg = TaskTrainConfig { epochs: 1, batch: 2, nbs: 2, imgsz: 64, ..Default::default() };
-//! let mut trainer = TaskTrainer::new(model, PoseLossConfig::default(), cfg, 4)?;
+//! let mut trainer = TaskTrainer::new(model, PoseLossConfig::default(), cfg, data.len())?;
 //! trainer.fit(&data, None, |epoch, _, _| {
 //!     println!("epoch {}: loss {:.3}", epoch.epoch, epoch.items.total());
 //!     Ok(true)
@@ -47,8 +48,8 @@ use crate::loss::LossConfig;
 use crate::model::Detector;
 use crate::nms::{Detection, NmsConfig};
 use crate::task_head::{
-    batch_size, detection_loss_with_positives, for_each_batch, gather_anchors, host_f32, image_targets,
-    join_loss, network_input, pixel_box, select, to_image,
+    batch_size, check_dataset, detection_loss_with_positives, for_each_batch, gather_anchors, host_f32,
+    image_targets, join_loss, network_input, pixel_box, select, to_image,
 };
 
 pub use crate::task_head::{
@@ -60,15 +61,29 @@ pub use loss::{KeypointLossConfig, KeypointLossItems, KeypointTarget, keypoint_l
 pub use model::{FoloPoseModel, PoseOutput, TASK, decode_point};
 
 /// Loss settings of a pose model.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PoseLossConfig {
     /// The detection loss. `reg_max` is taken from the model.
     pub detect: LossConfig,
+    /// Gain of the loss of a v2 detector's IoU head. Detectors without one do not use it.
+    pub iou_loss_gain: f32,
     /// The keypoint loss.
     pub keypoints: KeypointLossConfig,
-    /// One sigma per keypoint. `None` uses [`default_sigmas`].
+    /// One sigma per keypoint. `None` uses [`default_sigmas`]. Validation always uses those, so that its scores can be
+    /// compared; [`FoloPoseModel::validate_with`] takes others.
     pub sigmas: Option<Vec<f32>>,
+}
+
+impl Default for PoseLossConfig {
+    fn default() -> Self {
+        PoseLossConfig {
+            detect: LossConfig::default(),
+            iou_loss_gain: 1.0,
+            keypoints: KeypointLossConfig::default(),
+            sigmas: None,
+        }
+    }
 }
 
 /// A predicted keypoint in pixels of the original image.
@@ -151,6 +166,10 @@ impl TaskModel for FoloPoseModel {
         &self.detector
     }
 
+    fn detector_mut(&mut self) -> &mut Detector {
+        &mut self.detector
+    }
+
     fn check_layout(&self, layout: &KeypointLayout) -> Result<()> {
         if layout.kpt_shape != self.layout().kpt_shape {
             return Err(crate::Error::Dataset(format!(
@@ -172,11 +191,11 @@ impl TaskModel for FoloPoseModel {
         let out = self.forward(images)?;
         let targets: Vec<_> =
             labels.iter().map(|l| image_targets(l.iter().map(TaskLabel::bbox), w, h)).collect();
-        let (detect, positives) = detection_loss_with_positives(&out.detect, targets, &cfg.detect)?;
+        let detect = detection_loss_with_positives(&out.detect, targets, &cfg.detect, cfg.iou_loss_gain)?;
         let named = |i: KeypointLossItems| [("keypoint", i.keypoint), ("visibility", i.visibility)];
-        let Some(positives) = positives else {
+        let Some(positives) = &detect.positives else {
             let nan = KeypointLossItems { keypoint: f32::NAN, visibility: f32::NAN };
-            return join_loss(detect, None, named(nan), b, 0);
+            return join_loss(detect, None, named(nan), b);
         };
         let object = |l: &PoseLabel| {
             let place = |k: &KeypointLabel| k.is_labeled().then_some([k.x * w, k.y * h]);
@@ -199,12 +218,28 @@ impl TaskModel for FoloPoseModel {
         let sigmas = cfg.sigmas.clone().unwrap_or_else(|| default_sigmas(self.layout()));
         let (loss, items) =
             keypoint_loss(&positives.gather(&out.kpt_raw)?, &targets, &sigmas, &cfg.keypoints)?;
-        join_loss(detect, Some((loss, items.total())), named(items), b, positives.len())
+        join_loss(detect, Some((loss, items.total())), named(items), b)
     }
 
     fn validate(&self, data: &dyn TaskDataset<PoseLabel>, imgsz: u32, batch: usize) -> Result<PoseReport> {
-        let mut eval = PoseEvaluator::new(self.detector.num_classes(), default_sigmas(self.layout()))?;
-        for_each_batch(data, batch, |images, labels| {
+        self.validate_with(data, imgsz, batch, &default_sigmas(self.layout()))
+    }
+}
+
+impl FoloPoseModel {
+    /// [`TaskModel::validate`] with one sigma per keypoint in place of [`default_sigmas`].
+    pub fn validate_with(
+        &self,
+        data: &dyn TaskDataset<PoseLabel>,
+        imgsz: u32,
+        batch: usize,
+        sigmas: &[f32],
+    ) -> Result<PoseReport> {
+        check_dataset(self, data)?;
+        let k = self.layout().num_keypoints();
+        config_error_if!(sigmas.len() != k, "{} keypoint sigmas for {k} keypoints", sigmas.len());
+        let mut eval = PoseEvaluator::new(self.detector.num_classes(), sigmas.to_vec())?;
+        let unreadable = for_each_batch(data, batch, |images, labels| {
             let found = self.predict(images, imgsz, &NmsConfig::val())?;
             for ((image, labels), found) in images.iter().zip(labels).zip(found) {
                 let truth = |l| PoseTruth::from_label(l, image.width, image.height);
@@ -212,6 +247,6 @@ impl TaskModel for FoloPoseModel {
             }
             Ok(())
         })?;
-        Ok(eval.compute())
+        Ok(PoseReport { unreadable, ..eval.compute() })
     }
 }

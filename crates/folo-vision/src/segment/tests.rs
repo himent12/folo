@@ -13,15 +13,17 @@ use serde::Deserialize;
 use super::*;
 use crate::model::HeadMode;
 use crate::nms::Detection;
-use crate::task_head::tests::{assert_same, check_loss_and_gradients, configs, random_images, randomize};
+use crate::task_head::tests::{
+    Damaged, assert_same, check_loss_and_gradients, configs, random_images, randomize,
+};
 use crate::test_util::{f32v, test_gpu_context};
 
 fn uniform(dims: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
     Tensor::rand_uniform(dims, lo, hi, &mut Rng::seed(seed))
 }
 
-/// Masks of a `9 x 7` prototype grid with their crops: two in one image, one without pixels, one that reaches over
-/// the edge.
+/// Masks of a `9 x 7` prototype grid with their crops: two in one image, one of them over the edge, and one without
+/// pixels.
 fn mask_cases() -> Vec<(usize, Xyxy, BitMask)> {
     let ring = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     let mask = |x0: usize, y0: usize, on: &[f32], w: usize| {
@@ -58,7 +60,7 @@ fn mask_loss_matches_its_definition() {
         for (x, y) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))) {
             let logit: f64 =
                 (0..5).map(|m| f64::from(c[n * 5 + m] * p[((image * 5 + m) * 7 + y) * 9 + x])).sum();
-            let (prob, t) = (1.0 / (1.0 + (-logit).exp()), if n == 1 || mask.get(x, y) { 1.0 } else { 0.0 });
+            let (prob, t) = (1.0 / (1.0 + (-logit).exp()), if mask.get(x, y) { 1.0 } else { 0.0 });
             sum -= t * prob.ln() + (1.0 - t) * (1.0 - prob).ln();
             both += prob * t;
             either += prob + t;
@@ -115,6 +117,13 @@ fn mask_loss_edge_cases() {
         (&coefs, &protos, &wrong_image),
     ] {
         assert!(mask_loss(coefs, protos, targets, &cfg).unwrap_err().to_string().contains("mask"));
+    }
+    for (m, h, w) in [(0, 2, 2), (2, 0, 2), (2, 2, 0)] {
+        let (coefs, protos) = (Tensor::zeros([1, m]), Tensor::zeros([1, m, h, w]));
+        let mask = BitMask::new(w, h);
+        let target = MaskTarget { image: 0, crop: Xyxy::new(0.0, 0.0, 2.0, 2.0), mask: &mask };
+        let e = mask_loss(&coefs.requires_grad_(), &protos, &[target], &cfg).unwrap_err().to_string();
+        assert!(e.contains("no pixels"), "{e}");
     }
     // Without gradients the value is the same and nothing is recorded.
     let recorded = mask_loss(&coefs, &protos, &targets(&cases), &cfg).unwrap().0;
@@ -196,6 +205,12 @@ fn outputs_have_yolo_shapes_and_survive_fusing() {
             SegPredictConfig { nms: NmsConfig { conf: 0.0, ..Default::default() }, ..Default::default() };
         let before = model.predict(&images, 64, &cfg).unwrap();
         assert!(before.iter().all(|d| !d.is_empty()));
+        // Each image has its own masks.
+        for (image, found) in images.iter().zip(&before) {
+            let alone = model.predict(std::slice::from_ref(image), 64, &cfg).unwrap();
+            assert_eq!(alone[0].len(), found.len());
+            assert!(alone[0].iter().zip(found).all(|(a, b)| a.mask == b.mask || a.mask.iou(&b.mask) > 0.95));
+        }
 
         model.fuse().unwrap();
         assert!(model.is_fused() && !model.is_training());
@@ -206,6 +221,14 @@ fn outputs_have_yolo_shapes_and_survive_fusing() {
         assert_eq!(model.predict(&images, 64, &cfg).unwrap()[0].len(), before[0].len());
         assert!(model.predict(&[], 64, &cfg).unwrap().is_empty());
         assert!(model.predict(&images, 65, &cfg).is_err());
+        let cut_off = Image { width: 64, height: 64, data: vec![0; 2] };
+        assert!(model.predict(&[cut_off], 64, &cfg).is_err());
+        for protos in
+            [Tensor::zeros([2, 32, 0, 24]), Tensor::zeros([2, 8, 16, 24]), Tensor::zeros([2, 32, 384])]
+        {
+            let boxes = [Letterbox::compute(90, 60, 96, 64, &LetterboxOptions::default()); 2];
+            assert!(postprocess(&SegOutput { protos, ..fused.clone() }, &boxes, &cfg).is_err());
+        }
         assert!(FoloSegmentModel::from_detector(model.detector, 32, &mut Rng::seed(0)).is_err());
     }
     let one_to_one = ModelConfig { head: "o2o".into(), ..configs(3)[0].clone() };
@@ -214,48 +237,55 @@ fn outputs_have_yolo_shapes_and_survive_fusing() {
 }
 
 #[test]
-fn files_give_back_the_model() {
+fn files_give_back_a_v1_model() {
+    check_files(&configs(2)[0]);
+}
+
+#[test]
+fn files_give_back_a_v2_model() {
+    check_files(&configs(2)[1]);
+}
+
+fn check_files(cfg: &ModelConfig) {
     let dir = TestDir::new("vision-segment");
     let (x, path) = (random_images([1, 3, 64, 64], 4), dir.join("seg.folo"));
-    for cfg in &configs(2) {
-        let mut rng = Rng::seed(6);
-        let mut detector = Detector::from_model_config(cfg, &mut rng).unwrap();
-        detector.set_classes(vec!["cat".into(), "dog".into()]).unwrap();
-        detector.set_imgsz(64);
-        let mut model = FoloSegmentModel::from_detector(detector, 8, &mut rng).unwrap();
-        randomize(&model, 7);
-        model.eval();
-        for (fuse, half) in [(false, false), (true, false), (true, true)] {
-            if fuse && !model.is_fused() {
-                model.fuse().unwrap();
-            }
-            if half {
-                model.to_dtype(DType::F16).unwrap();
-            }
-            model.save(&path).unwrap();
-            let file = FoloFile::open(&path).unwrap();
-            assert_eq!(file.task().as_str(), TASK);
-            let meta = file.as_custom_metadata().unwrap();
-            assert_eq!((meta.family.as_str(), meta.spec), ("folo-segment", 1));
-            let config: serde_json::Value = meta.parse_config().unwrap();
-            assert_eq!(config["arch"], model.detector.arch());
-            assert_eq!(meta.arch, format!("{}-segment", model.detector.arch()));
-            assert_eq!((&config["classes"][1], &config["imgsz"]), (&"dog".into(), &64.into()));
-            let back = FoloSegmentModel::open(&path).unwrap();
-            assert_eq!((back.is_fused(), back.num_protos(), back.dtype()), (fuse, 8, DType::F32));
-            assert_eq!((back.detector.classes(), back.detector.imgsz()), (model.detector.classes(), 64));
-            for (a, b) in back.named_tensors().iter().zip(model.named_tensors()) {
-                assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
-            }
-            if !half {
-                let _g = no_grad();
-                assert_eq!(f32v(&back.forward(&x).unwrap().protos), f32v(&model.forward(&x).unwrap().protos));
-            }
-            assert_eq!(FoloSegmentModel::from_file(&file, Purpose::Training).is_err(), fuse);
-            let e = crate::pose::FoloPoseModel::open(&path).err().unwrap().to_string();
-            assert!(e.contains("`segment`"), "{e}");
-            assert!(Detector::open(&path).is_err());
+    let mut rng = Rng::seed(6);
+    let mut detector = Detector::from_model_config(cfg, &mut rng).unwrap();
+    detector.set_classes(vec!["cat".into(), "dog".into()]).unwrap();
+    detector.set_imgsz(64);
+    let mut model = FoloSegmentModel::from_detector(detector, 8, &mut rng).unwrap();
+    randomize(&model, 7);
+    model.eval();
+    for (fuse, half) in [(false, false), (true, false), (true, true)] {
+        if fuse && !model.is_fused() {
+            model.fuse().unwrap();
         }
+        if half {
+            model.to_dtype(DType::F16).unwrap();
+        }
+        model.save(&path).unwrap();
+        let file = FoloFile::open(&path).unwrap();
+        assert_eq!(file.task().as_str(), TASK);
+        let meta = file.as_custom_metadata().unwrap();
+        assert_eq!((meta.family.as_str(), meta.spec), ("folo-segment", 1));
+        let config: serde_json::Value = meta.parse_config().unwrap();
+        assert_eq!(config["arch"], model.detector.arch());
+        assert_eq!(meta.arch, format!("{}-segment", model.detector.arch()));
+        assert_eq!((&config["classes"][1], &config["imgsz"]), (&"dog".into(), &64.into()));
+        let back = FoloSegmentModel::open(&path).unwrap();
+        assert_eq!((back.is_fused(), back.num_protos(), back.dtype()), (fuse, 8, DType::F32));
+        assert_eq!((back.detector.classes(), back.detector.imgsz()), (model.detector.classes(), 64));
+        for (a, b) in back.named_tensors().iter().zip(model.named_tensors()) {
+            assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
+        }
+        if !half {
+            let _g = no_grad();
+            assert_eq!(f32v(&back.forward(&x).unwrap().protos), f32v(&model.forward(&x).unwrap().protos));
+        }
+        assert_eq!(FoloSegmentModel::from_file(&file, Purpose::Training).is_err(), fuse);
+        let e = crate::pose::FoloPoseModel::open(&path).err().unwrap().to_string();
+        assert!(e.contains("`segment`"), "{e}");
+        assert!(Detector::open(&path).is_err());
     }
 }
 
@@ -277,12 +307,42 @@ fn data(images: usize, imgsz: u32) -> SyntheticSegDataset {
     SyntheticSegDataset::new(cfg, Split::Train).unwrap()
 }
 
+fn check_training_loss(cfg: &ModelConfig) {
+    let model = FoloSegmentModel::new(cfg, &mut Rng::seed(8)).unwrap();
+    check_loss_and_gradients(model, &data(2, 64), &SegLossConfig::default(), 0.02);
+}
+
 #[test]
-fn training_loss_reaches_every_weight_on_cpu_and_gpu() {
-    for cfg in &configs(2) {
-        let model = FoloSegmentModel::new(cfg, &mut Rng::seed(8)).unwrap();
-        check_loss_and_gradients(model, &data(2, 64), &SegLossConfig::default(), 0.02);
-    }
+fn training_loss_reaches_every_v1_weight_on_cpu_and_gpu() {
+    check_training_loss(&configs(2)[0]);
+}
+
+#[test]
+fn training_loss_reaches_every_v2_weight_on_cpu_and_gpu() {
+    check_training_loss(&configs(2)[1]);
+}
+
+#[test]
+fn validation_and_training_need_the_models_classes() {
+    let model = FoloSegmentModel::new(&configs(3)[0], &mut Rng::seed(8)).unwrap();
+    model.eval();
+    let data = data(1, 64);
+    assert!(model.validate(&data, 64, 1).unwrap_err().to_string().contains("classes"));
+    let model = FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(8)).unwrap();
+    model.eval();
+    let report = model.validate(&Damaged(self::data(3, 64), 3), 64, 2).unwrap();
+    assert_eq!((report.boxes.num_images, report.unreadable.len(), report.unreadable[0].index), (2, 1, 1));
+    let e = model.validate(&Damaged(self::data(3, 64), 0), 64, 2).unwrap_err().to_string();
+    assert!(e.contains("no images"), "{e}");
+
+    let classes = data.class_names().iter().rev().cloned().collect();
+    let other = SyntheticConfig { images: 1, imgsz: 64, classes, val_fraction: 0.0, ..Default::default() };
+    let other = SyntheticSegDataset::new(other, Split::Train).unwrap();
+    let model = FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(8)).unwrap();
+    let cfg = TaskTrainConfig { epochs: 1, batch: 1, imgsz: 64, ..Default::default() };
+    let mut trainer = TaskTrainer::new(model, SegLossConfig::default(), cfg, 1).unwrap();
+    let e = trainer.fit(&data, Some(&other), |_, _, _| Ok(true)).unwrap_err().to_string();
+    assert!(e.contains("class names") && trainer.steps() == 0, "{e}");
 }
 
 #[test]
@@ -331,12 +391,12 @@ fn train(
     (losses, trainer.into_model().unwrap())
 }
 
-fn overfit_config(epochs: usize) -> TaskTrainConfig {
+fn overfit_config(epochs: usize, imgsz: u32) -> TaskTrainConfig {
     TaskTrainConfig {
         epochs,
         batch: 4,
         nbs: 4,
-        imgsz: 96,
+        imgsz,
         adamw: true,
         lr0: 2e-3,
         lrf: 0.1,
@@ -351,7 +411,7 @@ fn overfit_config(epochs: usize) -> TaskTrainConfig {
 
 #[test]
 fn training_lowers_the_mask_loss() {
-    let (losses, model) = train(&data(4, 96), SegLossConfig::default(), overfit_config(25));
+    let (losses, model) = train(&data(4, 64), SegLossConfig::default(), overfit_config(25, 64));
     let mask = |i: &TaskLossItems| i.task[0].1 + i.task[1].1;
     let (first, last) = (mask(&losses[0]), mask(losses.last().unwrap()));
     assert!(last < 0.5 * first, "mask loss {first} -> {last}");
@@ -367,7 +427,7 @@ fn overfit_finds_every_mask() {
     // Two circles are about one stride wide. Without this rescue, the assigner can leave such objects without anchors.
     let mut loss = SegLossConfig::default();
     loss.detect.tal.stal_min_px = 32.0;
-    let (_, model) = train(&data, loss, overfit_config(300));
+    let (_, model) = train(&data, loss, overfit_config(300, 96));
     let report = model.validate(&data, 96, 4).unwrap();
     let (boxes, masks) = (report.boxes.map50_95, report.masks.map50_95);
     // Prototypes of 24x24 pixels allow mask IoUs of 0.77 to 0.93 on these objects.

@@ -88,6 +88,10 @@ pub fn keypoint_loss(
         !sigmas.iter().all(|s| s.is_finite() && *s > 0.0),
         "keypoint sigmas must be positive, got {sigmas:?}"
     );
+    config_error_if!(
+        !targets.iter().all(|t| t.area.is_finite() && t.area >= 0.0),
+        "keypoint_loss: the area of an object must be finite and not negative"
+    );
     if targets.is_empty() {
         return Ok((zero_connected("keypoint_loss", &[raw])?, KeypointLossItems::default()));
     }

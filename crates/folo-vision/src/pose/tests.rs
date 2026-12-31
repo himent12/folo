@@ -5,7 +5,7 @@ use folo_data::dataset::pose::{StickConfig, SyntheticPoseDataset, Visibility, st
 use folo_data::dataset::task::TaskDataset;
 use folo_data::{LetterboxOptions, Split};
 use folo_nn::Module;
-use folo_nn::io::{FoloFile, Purpose};
+use folo_nn::io::{FoloFile, ModelConfig, Purpose};
 use folo_test_support::TestDir;
 use serde::Deserialize;
 
@@ -13,7 +13,9 @@ use super::*;
 use crate::boxes::Xyxy;
 use crate::model::DetectorOutput;
 use crate::segment::tests::CocoAp;
-use crate::task_head::tests::{assert_same, check_loss_and_gradients, configs, random_images, randomize};
+use crate::task_head::tests::{
+    Damaged, assert_same, check_loss_and_gradients, configs, first_batch, random_images, randomize,
+};
 use crate::test_util::{f32v, test_gpu_context};
 
 const SIGMAS: [f32; 4] = [0.05, 0.1, 0.08, 0.2];
@@ -201,37 +203,41 @@ fn outputs_have_yolo_shapes_and_survive_fusing() {
 }
 
 #[test]
-fn files_give_back_the_model_and_its_layout() {
+fn files_give_back_a_v1_model_and_its_layout() {
+    check_files(&configs(1)[0], stick_layout());
+}
+
+#[test]
+fn files_give_back_a_v2_model_and_its_layout() {
+    check_files(&configs(1)[1], KeypointLayout::new([4, 2], None).unwrap());
+}
+
+fn check_files(cfg: &ModelConfig, layout: KeypointLayout) {
     let dir = TestDir::new("vision-pose");
     let (x, path) = (random_images([1, 3, 64, 64], 5), dir.join("pose.folo"));
-    for (cfg, layout) in configs(1).iter().zip([stick_layout(), KeypointLayout::new([4, 2], None).unwrap()]) {
-        let mut model = random_model(cfg, layout, 6);
-        for (fuse, half) in [(false, false), (true, false), (true, true)] {
-            if fuse && !model.is_fused() {
-                model.fuse().unwrap();
-            }
-            if half {
-                model.to_dtype(DType::F16).unwrap();
-            }
-            model.save(&path).unwrap();
-            let file = FoloFile::open(&path).unwrap();
-            assert_eq!(file.task().as_str(), TASK);
-            let back = FoloPoseModel::open(&path).unwrap();
-            assert_eq!((back.layout(), back.is_fused(), back.dtype()), (model.layout(), fuse, DType::F32));
-            for (a, b) in back.named_tensors().iter().zip(model.named_tensors()) {
-                assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
-            }
-            if !half {
-                let _g = no_grad();
-                assert_eq!(
-                    f32v(&back.forward(&x).unwrap().kpt_raw),
-                    f32v(&model.forward(&x).unwrap().kpt_raw)
-                );
-            }
-            assert_eq!(FoloPoseModel::from_file(&file, Purpose::Training).is_err(), fuse);
-            let e = crate::segment::FoloSegmentModel::open(&path).err().unwrap().to_string();
-            assert!(e.contains("`pose`"), "{e}");
+    let mut model = random_model(cfg, layout, 6);
+    for (fuse, half) in [(false, false), (true, false), (true, true)] {
+        if fuse && !model.is_fused() {
+            model.fuse().unwrap();
         }
+        if half {
+            model.to_dtype(DType::F16).unwrap();
+        }
+        model.save(&path).unwrap();
+        let file = FoloFile::open(&path).unwrap();
+        assert_eq!(file.task().as_str(), TASK);
+        let back = FoloPoseModel::open(&path).unwrap();
+        assert_eq!((back.layout(), back.is_fused(), back.dtype()), (model.layout(), fuse, DType::F32));
+        for (a, b) in back.named_tensors().iter().zip(model.named_tensors()) {
+            assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
+        }
+        if !half {
+            let _g = no_grad();
+            assert_eq!(f32v(&back.forward(&x).unwrap().kpt_raw), f32v(&model.forward(&x).unwrap().kpt_raw));
+        }
+        assert_eq!(FoloPoseModel::from_file(&file, Purpose::Training).is_err(), fuse);
+        let e = crate::segment::FoloSegmentModel::open(&path).err().unwrap().to_string();
+        assert!(e.contains("`pose`"), "{e}");
     }
 }
 
@@ -240,12 +246,37 @@ fn data(images: usize, imgsz: u32) -> SyntheticPoseDataset {
     SyntheticPoseDataset::new(cfg, Split::Train).unwrap()
 }
 
+fn check_training_loss(cfg: &ModelConfig) {
+    let model = FoloPoseModel::new(cfg, stick_layout(), &mut Rng::seed(8)).unwrap();
+    check_loss_and_gradients(model, &data(2, 64), &PoseLossConfig::default(), 0.02);
+}
+
 #[test]
-fn training_loss_reaches_every_weight_on_cpu_and_gpu() {
-    for cfg in &configs(1) {
-        let model = FoloPoseModel::new(cfg, stick_layout(), &mut Rng::seed(8)).unwrap();
-        check_loss_and_gradients(model, &data(2, 64), &PoseLossConfig::default(), 0.02);
-    }
+fn training_loss_reaches_every_v1_weight_on_cpu_and_gpu() {
+    check_training_loss(&configs(1)[0]);
+}
+
+#[test]
+fn training_loss_reaches_every_v2_weight_on_cpu_and_gpu() {
+    check_training_loss(&configs(1)[1]);
+}
+
+#[test]
+fn a_diverged_run_stops_with_the_weights_it_had() {
+    let model = FoloPoseModel::new(&configs(1)[0], stick_layout(), &mut Rng::seed(8)).unwrap();
+    let before: Vec<_> = model.parameters().iter().map(f32v).collect();
+    let data = data(2, 64);
+    let cfg = TaskTrainConfig { batch: 2, nbs: 2, imgsz: 64, ema: false, ..Default::default() };
+    // The loss is just finite, its gradients are not.
+    let loss = PoseLossConfig {
+        keypoints: KeypointLossConfig { keypoint_gain: 0.0, visibility_gain: 1e38 },
+        ..Default::default()
+    };
+    let mut trainer = TaskTrainer::new(model, loss, cfg, 2).unwrap();
+    let e = trainer.step(first_batch(&data, 2, 64)).unwrap_err().to_string();
+    assert!(e.contains("gradient is not finite") && trainer.steps() == 0, "{e}");
+    let after: Vec<_> = trainer.model().parameters().iter().map(f32v).collect();
+    assert_eq!(before, after);
 }
 
 #[test]
@@ -268,12 +299,12 @@ fn a_gpu_predicts_what_the_cpu_does() {
 }
 
 /// Trains on `data` and returns the mean loss of each epoch and the trained model.
-fn train(data: &SyntheticPoseDataset, epochs: usize) -> (Vec<TaskLossItems>, FoloPoseModel) {
+fn train(data: &SyntheticPoseDataset, epochs: usize, imgsz: u32) -> (Vec<TaskLossItems>, FoloPoseModel) {
     let cfg = TaskTrainConfig {
         epochs,
         batch: 4,
         nbs: 4,
-        imgsz: 96,
+        imgsz,
         adamw: true,
         lr0: 2e-3,
         lrf: 0.1,
@@ -298,7 +329,7 @@ fn train(data: &SyntheticPoseDataset, epochs: usize) -> (Vec<TaskLossItems>, Fol
 
 #[test]
 fn training_lowers_the_keypoint_loss() {
-    let (losses, _) = train(&data(4, 96), 25);
+    let (losses, _) = train(&data(4, 64), 25, 64);
     let (first, last) = (losses[0], *losses.last().unwrap());
     assert!(last.task[0].1 < 0.6 * first.task[0].1, "keypoint loss {:?} -> {:?}", first.task, last.task);
     assert!(last.total() < 0.7 * first.total());
@@ -309,13 +340,35 @@ fn training_lowers_the_keypoint_loss() {
 #[ignore = "trains for 300 steps"]
 fn overfit_finds_every_keypoint() {
     let data = data(4, 96);
-    let (_, model) = train(&data, 300);
+    let (_, model) = train(&data, 300, 96);
     let report = model.validate(&data, 96, 4).unwrap();
     let (boxes, keypoints) = (report.boxes.map50_95, report.keypoints.map50_95);
     assert!(
         report.keypoints.map50 > 0.95 && keypoints > 0.7 && boxes > 0.7,
         "boxes {boxes}, OKS {keypoints}"
     );
+}
+
+#[test]
+fn unreadable_images_do_not_end_a_run() {
+    let data = Damaged(data(3, 64), 3);
+    let model = FoloPoseModel::new(&configs(1)[0], stick_layout(), &mut Rng::seed(13)).unwrap();
+    let cfg = TaskTrainConfig { epochs: 1, batch: 2, nbs: 2, imgsz: 64, ..Default::default() };
+    let mut trainer = TaskTrainer::new(model, PoseLossConfig::default(), cfg, 3).unwrap();
+    let mut epochs = 0;
+    trainer
+        .fit(&data, Some(&data), |_, _, report| {
+            let report = report.unwrap();
+            assert_eq!((report.boxes.num_images, report.unreadable[0].index), (2, 1));
+            epochs += 1;
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!((epochs, trainer.steps()), (1, 2));
+    assert_eq!(trainer.unreadable().keys().collect::<Vec<_>>(), [&1]);
+    // The schedule was made for three images.
+    let e = trainer.fit(&Damaged(data.0, 2), None, |_, _, _| Ok(true)).unwrap_err().to_string();
+    assert!(e.contains("3 images"), "{e}");
 }
 
 #[test]
@@ -335,6 +388,10 @@ fn trainer_checks_settings_averages_weights_and_stops() {
     let mut fused = make();
     fused.fuse().unwrap();
     assert!(TaskTrainer::new(fused, PoseLossConfig::default(), cfg.clone(), 3).is_err());
+    let mut half = make();
+    half.to_dtype(DType::F16).unwrap();
+    let e = TaskTrainer::new(half, PoseLossConfig::default(), cfg.clone(), 3).err().unwrap().to_string();
+    assert!(e.contains("F32"), "{e}");
 
     // Two batches make one step. The run ends when the callback says so.
     let run = |cfg: TaskTrainConfig| {
@@ -344,6 +401,9 @@ fn trainer_checks_settings_averages_weights_and_stops() {
             .fit(&data, Some(&data), |e, model, report| {
                 assert_eq!((e.epoch, report.unwrap().boxes.num_images), (epochs, 3));
                 assert!(model.kpt.outputs() == 39 && e.items.total().is_finite());
+                // The model is ready to use and to save, whichever weights it has.
+                assert_eq!((model.detector.classes(), model.detector.imgsz()), (data.class_names(), 64));
+                assert!(model.predict(&[Image::new(64, 64, [9; 3])], 64, &NmsConfig::default()).is_ok());
                 epochs += 1;
                 Ok(epochs < 2)
             })
@@ -351,6 +411,7 @@ fn trainer_checks_settings_averages_weights_and_stops() {
         assert_eq!((epochs, trainer.steps()), (2, 2));
         let current = f32v(&trainer.model().kpt.levels[0].out.weight);
         let model = trainer.into_model().unwrap();
+        assert_eq!((model.detector.classes(), model.detector.imgsz()), (data.class_names(), 64));
         assert_eq!(f32v(&model.kpt.levels[0].out.weight), current);
         current
     };
@@ -358,8 +419,12 @@ fn trainer_checks_settings_averages_weights_and_stops() {
     assert_ne!(averaged, last);
     assert_eq!(averaged, run(cfg.clone()), "a run is reproducible");
 
-    // A dataset with other keypoints or classes is refused before training.
+    // A dataset with other keypoints or classes is refused before training, and before validating.
     let other = FoloPoseModel::new(&configs(1)[0], KeypointLayout::coco(), &mut Rng::seed(0)).unwrap();
+    other.eval();
+    assert!(other.validate(&data, 64, 2).unwrap_err().to_string().contains("kpt_shape"));
+    let e = make().validate_with(&data, 64, 2, &[0.1; 4]).unwrap_err().to_string();
+    assert!(e.contains("4 keypoint sigmas"), "{e}");
     let mut trainer = TaskTrainer::new(other, PoseLossConfig::default(), cfg.clone(), 3).unwrap();
     let e = trainer.fit(&data, None, |_, _, _| Ok(true)).unwrap_err().to_string();
     assert!(e.contains("kpt_shape"), "{e}");
