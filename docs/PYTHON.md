@@ -289,7 +289,7 @@ With NumPy, `street.class_map.numpy() == 3` is the mask of class 3, and `depth.n
 box. `plot()` paints near pixels red and far ones blue, from the nearest to the farthest pixel of that image. Give the frames of
 a video the same colours with fixed ends: `result.plot(depth_range=(0, 20))`.
 
-The only options are `imgsz=` and `bgr=`. `result.boxes` is empty, so `track` refuses these models, and `save_txt` does too: a
+The only options are `imgsz=`, `bgr=` and `detailed_timing=`. `result.boxes` is empty, so `track` refuses these models, and `save_txt` does too: a
 label file has no place for a value per pixel. Lists and folders of images work. Video files do not: decode the frames
 yourself, for example with OpenCV, and pass each with `bgr=True`. Train these models with the Rust API, for
 [semantic segmentation](VISION.md#semantic-segmentation) or [depth](VISION.md#monocular-depth).

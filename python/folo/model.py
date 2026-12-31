@@ -238,10 +238,11 @@ class Folo:
         In batches of more than one, images of different shapes share a square canvas, which can move scores slightly.
 
         The weights file decides what is found. A segmentation model also fills ``results.masks``, a pose model
-        ``results.keypoints`` and an oriented-box model ``results.obb``. A classification model fills ``results.probs``
-        instead of boxes. Their ``options`` are those of ``predict`` of :class:`folo.Segmenter`, :class:`folo.PoseEstimator`,
-        :class:`folo.ObbDetector` and :class:`folo.Classifier`. They have no presets and take one image at a time, whatever
-        ``batch`` is.
+        ``results.keypoints`` and an oriented-box model ``results.obb``. Instead of boxes, a classification model fills
+        ``results.probs``, a semantic segmentation model ``results.class_map`` and a depth model ``results.depth``. Their
+        ``options`` are those of ``predict`` of :class:`folo.Segmenter`, :class:`folo.PoseEstimator`,
+        :class:`folo.ObbDetector`, :class:`folo.Classifier`, :class:`folo.SemanticSegmenter` and
+        :class:`folo.DepthEstimator`. They have no presets and take one image at a time, whatever ``batch`` is.
 
         ``bgr=True`` says that the images in memory have blue first, like the frames that OpenCV reads. They are not copied
         to change that.

@@ -169,7 +169,8 @@ def draw_classes(image: Any, classes: Sequence[ClassScore], *, line_width: Optio
 
 def percent(share: ClassShare) -> str:
     """How much of an image a class covers. What is there is never called 0%."""
-    return f"{share.fraction:.0%}" if share.fraction >= 0.005 else "<1%"
+    text = f"{share.fraction:.0%}"
+    return text if text != "0%" else "<1%"
 
 
 def draw_class_map(
@@ -194,10 +195,10 @@ def draw_depth(
     """
     Image, _, _, _ = _pillow()
     near, far = (depth.min, depth.max) if depth_range is None else depth_range
-    if not (math.isfinite(near) and math.isfinite(far) and near <= far):
-        raise ValueError(f"depth_range is the nearest and the farthest depth, got {depth_range!r}")
     # What is nearer or farther gets the colour of the end. A map with one depth everywhere is all near.
     scale = -255.0 / (far - near) if far > near else 0.0
+    if not (near <= far and math.isfinite(far - near) and math.isfinite(scale)):
+        raise ValueError(f"depth_range is the nearest and the farthest depth, got {(near, far)!r}")
     offset = 255.5 - near * scale
     level = Image.frombytes("F", (depth.width, depth.height), depth._data).point(lambda v: v * scale + offset).convert("L")
     anchors = [_rgb(color) for color in _TURBO]

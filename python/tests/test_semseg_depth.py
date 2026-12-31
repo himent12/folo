@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array, copy, ctypes, json, pickle, struct, sys, unittest, zlib
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from unittest import mock
@@ -110,9 +111,17 @@ class TestMaps(unittest.TestCase):
             with self.assertRaises(TypeError): pixels[0, 0] = 1  # type: ignore[index]
 
     def test_sizes_are_checked(self) -> None:
-        for size, data in (((4, 3), bytes(11)), ((4, 3), bytes(13)), ((0, 0), b"")):
+        for size, data in (((4, 3), bytes(11)), ((4, 3), bytes(13)), ((0, 0), b""), ((-1, -1), b"x"), ((-4, -3), bytes(12))):
             with self.assertRaisesRegex(ValueError, "are not the values of"): folo.ClassMap(*size, data)
         with self.assertRaisesRegex(ValueError, "12 bytes are not the values of 4x3 pixels"): folo.DepthMap(4, 3, bytes(12), min=0.0, max=0.0, mean=0.0)
+        with self.assertRaises(TypeError): folo.ClassMap(4.0, 3, bytes(12))  # type: ignore[arg-type]
+
+    def test_a_map_cannot_be_changed(self) -> None:
+        for one, fields in ((segmented().class_map, ("width", "height", "_data")), (measured().depth, ("width", "height", "min", "max", "mean"))):
+            known = {one: "found"}
+            for name in fields:
+                with self.subTest(name), self.assertRaises(AttributeError): setattr(one, name, 1)
+            self.assertEqual((known[one], known[copy.deepcopy(one)]), ("found", "found"))
 
     def test_arrays(self) -> None:
         if (np := _helpers.optional_import("numpy")) is None:
@@ -135,8 +144,19 @@ class TestMaps(unittest.TestCase):
         self.assertEqual(read_gray_png(depth.save(tmp / "b.png", scale=8191.875))[3][0], 65535)
         # 0 would say that nothing was measured, so what is that near becomes 1.
         self.assertEqual(read_gray_png(depth.save(tmp / "c.png", scale=1))[3], [8, 8, 7, 7, 4, 4, 3, 3, 1, 1, 1, 1])
+        numpy = _helpers.optional_import("numpy")
+        for scale in (Fraction(256), *((numpy.int64(256), numpy.float32(256)) if numpy else ())):  # Such as one out of a table.
+            self.assertEqual(read_gray_png(depth.save(tmp / "c.png", scale=scale))[3], [round(d * 256) for d in DEPTHS])  # type: ignore[arg-type]
+        # As the encoder of FOLO's datasets does it: what is not a finite number above 0 was not measured, all is rounded in 32
+        # bits, and the values count, not the range that a caller states.
+        def saved(*depths: float) -> List[int]:
+            data = array.array("f", depths)
+            return read_gray_png(folo.DepthMap(len(data), 1, data.tobytes(), min=1.0, max=1.0, mean=1.0).save(tmp / "c.png"))[3]
+        self.assertEqual(saved(0.0, 0.0001, 1.0, -0.0, -2.0, float("nan"), float("inf"), float("-inf"), 0.0015, 2.0**-149), [0, 1, 1000, 0, 0, 0, 0, 0, 2, 1])
+        self.assertEqual(saved(65.535, 65.5354), [65535, 65535])
+        with self.assertRaisesRegex(ValueError, "65.5355 does not fit"): saved(1.0, 65.5355)
         with self.assertRaisesRegex(ValueError, "8 does not fit into 16 bits with scale=8192: use a smaller one"): depth.save(tmp / "d.png", scale=8192)
-        for scale in (0, -1.0, float("nan"), float("inf"), "1000"):
+        for scale in (0, -1.0, float("nan"), float("inf"), "1000", True, 1e-50, 1e50):
             with self.subTest(scale), self.assertRaisesRegex(ValueError, "scale must be a number above 0"): depth.save(tmp / "d.png", scale=scale)  # type: ignore[arg-type]
         for one in (segmented().class_map, depth):
             with self.assertRaisesRegex(ValueError, r"must end in \.png"): one.save(tmp / "d.jpg")
@@ -158,7 +178,7 @@ class TestResults(unittest.TestCase):
                 {"name": CLASSES[1], "class": 1, "pixels": 1, "fraction": 0.08333}]
         self.assertEqual((result.summary(), result.summary(normalize=True), json.loads(result.to_json())), (rows, rows, rows))
         many = copy.copy(segmented())
-        many.__dict__["shares"] = tuple(folo.ClassShare(i, 1, part, f"c{i}") for i, part in enumerate((0.9, 0.05, 0.02, 0.01, 0.004, 0.002, 0.001)))
+        many.__dict__["shares"] = tuple(folo.ClassShare(i, 1, part, f"c{i}") for i, part in enumerate((0.9, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001)))
         self.assertEqual(folo.Results(many, NAMES).verbose(), "c0 90%, c1 5%, c2 2%, c3 1%, c4 <1%, 2 more, 3.5 ms")
         result = folo.Results(measured(), {}, task="depth")
         self.assertEqual((result.verbose(), result.summary(decimals=2)), ("0.25 to 8, mean 3.71, 3.5 ms", [{"min": 0.25, "max": 8.0, "mean": 3.71}]))
@@ -205,7 +225,7 @@ class TestResults(unittest.TestCase):
         self.assertEqual(result.plot(depth=False).tobytes(), image.tobytes())
         flat = copy.copy(measured()); flat.__dict__["depth"] = folo.DepthMap(4, 3, array.array("f", [2.0] * 12).tobytes(), min=2.0, max=2.0, mean=2.0)
         self.assertEqual(folo.Results(flat, {}, orig_img=image).plot(labels=False).getcolors(), [(12, near)])
-        for bad in ((4.0, 0.5), (0.0, float("nan"))):
+        for bad in ((4.0, 0.5), (0.0, float("nan")), (float("-inf"), 1.0), (-1e308, 1e308), (0.0, 1e-308)):
             with self.subTest(bad), self.assertRaisesRegex(ValueError, "the nearest and the farthest depth"): result.plot(depth_range=bad)
         tmp = _helpers.make_temp_dir("depth"); self.addCleanup(_helpers.remove_temp_dir, tmp)
         with Image.open(result.save(tmp / "a.png", labels=False)) as saved: self.assertEqual(saved.convert("RGB").tobytes(), drawn.tobytes())

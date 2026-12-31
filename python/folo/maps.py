@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import struct
+from dataclasses import dataclass
+from numbers import Real
+from operator import index
 from pathlib import Path
 from typing import Any, ClassVar, Tuple, Union
 
@@ -9,18 +14,22 @@ from ._ffi import PathLike
 from .errors import FoloMissingToolError
 
 
+@dataclass(frozen=True, init=False, repr=False)
 class _PixelMap:
     """The values of an image's pixels, row after row, in the memory that they came in."""
 
-    __slots__ = ("width", "height", "_data")
+    width: int
+    height: int
+    _data: bytes
     #: The type of a value for ``memoryview``, and its bytes.
     _format: ClassVar[str]
     _size: ClassVar[int]
 
     def __init__(self, width: int, height: int, data: Union[bytes, bytearray, memoryview]) -> None:
-        self.width, self.height, self._data = width, height, bytes(data)  # No copy of what is `bytes` already.
-        if len(self._data) != width * height * self._size or not self._data:
-            raise ValueError(f"{len(self._data)} bytes are not the values of {width}x{height} pixels")
+        width, height, data = index(width), index(height), bytes(data)  # No copy of what is `bytes` already.
+        if width < 1 or height < 1 or len(data) != width * height * self._size:
+            raise ValueError(f"{len(data)} bytes are not the values of {width}x{height} pixels")
+        vars(self).update(width=width, height=height, _data=data)
 
     @property
     def pixels(self) -> memoryview:
@@ -40,15 +49,6 @@ class _PixelMap:
             raise FoloMissingToolError(f"{type(self).__name__}.numpy() needs NumPy: pip install numpy") from exc
         return numpy.frombuffer(self._data, self._format).reshape(self.shape)
 
-    def _key(self) -> Tuple[Any, ...]:
-        return self.width, self.height, self._data
-
-    def __eq__(self, other: object) -> bool:
-        return self._key() == other._key() if isinstance(other, type(self)) else NotImplemented
-
-    def __hash__(self) -> int:
-        return hash(self._key())
-
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.width}x{self.height})"
 
@@ -64,7 +64,6 @@ class _PixelMap:
 class ClassMap(_PixelMap):
     """The class id of every pixel, as ``uint8``."""
 
-    __slots__ = ()
     _format, _size = "B", 1
 
     def save(self, path: PathLike) -> str:
@@ -79,19 +78,19 @@ class ClassMap(_PixelMap):
         return self._save_png(path, Image.frombytes("L", (self.width, self.height), self._data))
 
 
+@dataclass(frozen=True, init=False, repr=False)
 class DepthMap(_PixelMap):
     """How far away every pixel is, as ``float32``, in the unit of the model's training data: metres for metric data."""
 
-    __slots__ = ("min", "max", "mean")
+    #: The nearest and the farthest pixel, and the mean of all.
+    min: float
+    max: float
+    mean: float
     _format, _size = "f", 4
 
     def __init__(self, width: int, height: int, data: Union[bytes, bytearray, memoryview], *, min: float, max: float, mean: float) -> None:
         super().__init__(width, height, data)
-        #: The nearest and the farthest pixel, and the mean of all.
-        self.min, self.max, self.mean = min, max, mean
-
-    def _key(self) -> Tuple[Any, ...]:
-        return (*super()._key(), self.min, self.max, self.mean)
+        vars(self).update(min=min, max=max, mean=mean)
 
     def __repr__(self) -> str:
         return f"DepthMap({self.width}x{self.height}, {self.min:.3g} to {self.max:.3g})"
@@ -100,18 +99,37 @@ class DepthMap(_PixelMap):
         """Writes a gray PNG with 16 bits and ``scale`` steps per metre, and returns the path. Needs Pillow.
 
         That is a depth map as datasets have it: with 1000 the values are millimetres, and KITTI uses 256. The largest
-        value is 65535, so 1000 reaches 65.5 metres. A farther pixel is an error.
+        value is 65535, so 1000 reaches 65.5 metres. A farther pixel is an error. A measured pixel is at least 1. One whose
+        value is not a finite number above 0 becomes 0, which means that nothing was measured there.
         """
         from ._draw import _pillow
 
-        if not (isinstance(scale, (int, float)) and 0.0 < scale < float("inf")):
+        # The numbers of NumPy are `Real` too. All is computed as FOLO's own encoder does it, in 32 bits.
+        steps_per_metre = ctypes.c_float(float(scale)).value if isinstance(scale, Real) and not isinstance(scale, bool) else 0.0
+        if not 0.0 < steps_per_metre < float("inf"):
             raise ValueError(f"scale must be a number above 0, got {scale!r}")
-        if self.max * scale + 0.5 >= 65536.0:
-            raise ValueError(f"a depth of {self.max:.6g} does not fit into 16 bits with scale={scale:g}: use a smaller one")
         Image, *_ = _pillow("DepthMap.save()")
-        steps = Image.frombytes("F", (self.width, self.height), self._data).point(lambda depth: depth * scale + 0.5).convert("I")
-        if self.min * scale < 0.5:  # A value of 0 would say that nothing was measured there.
-            steps.paste(1, mask=steps.convert("L").point([255] + [0] * 255))
+        size, zero = (self.width, self.height), [255] + [0] * 255
+        # As an integer, the bits of a float are above 0 when it is, and in the same order. A minus sign makes them negative. The
+        # exponent is above the 23 lowest bits: 255 stands for infinity and NaN.
+        depths, bits, unmeasured = Image.frombytes("F", size, self._data), Image.frombytes("I", size, self._data), None
+        least, most = bits.getextrema()
+        if 0 < least and most < 255 << 23:
+            nearest, farthest = struct.unpack("2f", struct.pack("2i", least, most))
+        else:  # No depth of a model is like that, so the slow masks are rarely needed.
+            unmeasured = bits.convert("L").point(zero)
+            unmeasured.paste(255, mask=bits.point(lambda value: value * 2.0**-23).convert("L").point([0] * 255 + [255]))
+            depths.paste(0.0, mask=unmeasured)
+            nearest, farthest = depths.getextrema()
+        del bits  # As large as the map.
+        if ctypes.c_float(farthest * steps_per_metre).value >= 65535.5:
+            raise ValueError(f"a depth of {farthest:.6g} does not fit into 16 bits with scale={float(scale):g}: use a smaller one")
+        # In two steps, because the product is rounded to 32 bits before the 0.5 is added.
+        steps = depths.point(lambda depth: depth * steps_per_metre).point(lambda step: step + 0.5).convert("I")
+        if nearest * steps_per_metre < 1.0:
+            steps.paste(1, mask=steps.convert("L").point(zero))
+            if unmeasured is not None:
+                steps.paste(0, mask=unmeasured)
         return self._save_png(path, steps.convert("I;16"))
 
 
