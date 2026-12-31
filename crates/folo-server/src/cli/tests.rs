@@ -282,6 +282,16 @@ fn recorded_settings_are_pinned_where_they_count() {
     let want = ["nbs=16", "clip_grad_norm=1", "augment.degrees=5", "loss.cls_gain=0.7"];
     assert_eq!(pins(None, &set), want);
 
+    // Windows PowerShell 5.1 would drop the quotes of `classes=["car","id:3"]`.
+    let classes = |names: &'static [&'static str]| {
+        move |r: &mut folo_vision::TrainConfig| {
+            r.classes = Some(names.iter().map(|n| n.to_string()).collect())
+        }
+    };
+    assert_eq!(pins(None, &classes(&["traffic light", "id:3"])), ["--classes", "traffic light,id:3"]);
+    assert_eq!(pins(None, &classes(&["car", "a,b"])), [r#"classes=["car","a,b"]"#]);
+    assert_eq!(pins(None, &classes(&["-1"])), [r#"classes=["-1"]"#]);
+
     // `auto` ignores the MuSGD weights from scratch since rule 5.
     let musgd = |rule| {
         move |r: &mut folo_vision::TrainConfig| (r.auto_rule, r.musgd.muon, r.musgd.sgd) = (rule, 0.3, 0.7)

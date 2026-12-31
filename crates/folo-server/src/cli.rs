@@ -247,7 +247,14 @@ pub(crate) fn with_swarm_options(
     if let Some(flag) = cmd.argv.iter().find(|a| {
         matches!(
             a.as_str(),
-            "--lrf" | "--warmup-epochs" | "--patience" | "--cos-lr" | "--teacher" | "--vfm-dir" | "--set"
+            "--lrf"
+                | "--warmup-epochs"
+                | "--patience"
+                | "--cos-lr"
+                | "--teacher"
+                | "--vfm-dir"
+                | "--classes"
+                | "--set"
         )
     }) {
         return Err(crate::error::Error::invalid_config(format!(
@@ -513,6 +520,14 @@ fn changed_settings(parent: &str, run: &Value, new: &Value, changed: &mut Vec<(S
     }
 }
 
+/// The recorded `classes` as the value of `--classes`. `None` when only the JSON list of `--set` can hold them, such as
+/// a name with a comma.
+fn class_list(classes: &Value) -> Option<String> {
+    let names = classes.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    let list = names.join(",");
+    (list.split(',').count() == names.len() && !list.starts_with('-')).then_some(list)
+}
+
 /// `cmd` with `--set` for each setting recorded in `run_dir` that a new run with `(config, arch)` would not take
 /// (`docs/MODEL.md` §11.5). It compares the whole configs, so it also covers settings added later.
 pub fn with_recorded_v2_recipe(
@@ -569,6 +584,13 @@ pub fn with_recorded_v2_recipe(
         }
     }
     for (key, v) in pins {
+        // PowerShell 5.1 drops the double quotes inside a JSON list of names.
+        if key == "classes"
+            && let Some(list) = class_list(&v)
+        {
+            push_flag(&mut cmd, "--classes", list);
+            continue;
+        }
         match v {
             Value::String(s) => push_set(&mut cmd, &key, s),
             Value::Number(n) if n.is_f64() => push_set(&mut cmd, &key, n.as_f64().unwrap_or_default()),
