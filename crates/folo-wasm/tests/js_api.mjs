@@ -10,7 +10,10 @@ import { runInNewContext } from "node:vm";
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const pkg = resolve(process.argv[2] ?? join(repo, "apps/studio/public/folo-wasm"));
 const folo = await import(pathToFileURL(join(pkg, "folo_wasm.js")));
-const { FoloDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld, inspectModelTask } = folo;
+const {
+  FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld,
+  inspectModelTask,
+} = folo;
 await folo.default({ module_or_path: readFileSync(join(pkg, "folo_wasm_bg.wasm")) });
 
 const box = (o = {}) => ({ class: 1, name: "a", score: 0.9, x1: 10, y1: 10, x2: 50, y2: 60, ...o });
@@ -176,13 +179,15 @@ test("a tracker reads the frame only if it uses frames", () => {
   assert.equal(bot.info().frameId, 3, "a call that throws leaves the tracker as it was");
 });
 
-test("boxes of segmentation and pose results are tracked as they are", () => {
+test("boxes of the task classes are tracked as they are", () => {
   const outline = Array.from({ length: 30_000 }, (_, i) => i % 97);
   const mask = { area: 900.5, polygons: [outline, [1, 2, 3, 4, 5, 6]] };
   const plain = update([box(), far()]);
   assert.deepEqual(update([box(mask), far(mask)]), plain);
   assert.deepEqual(update([box({ rle: { size: [60, 50], counts: outline } }), far()]), plain);
   assert.deepEqual(update([box({ keypoints: Array(17).fill([20, 30, 0.9]) }), far()]), plain);
+  const turned = { cx: 20, cy: 30, w: 8, h: 6, angle: 0.7, corners: [[25, 30], [21, 35], [15, 30], [19, 25]] };
+  assert.deepEqual(update([box(turned), far(turned)]), plain);
 
   class Box {
     constructor(o) {
@@ -214,7 +219,9 @@ const described = { "folo.format": "1", "folo.kind": "weights", "folo.arch": "fo
 const task = (name, rest) => file({ ...described, "folo.task": name }, rest);
 
 test("inspectModelTask reads the header and nothing else", () => {
-  for (const name of ["segment", "pose", "world", "omni", "obb"]) assert.equal(inspectModelTask(task(name)), name);
+  for (const name of ["segment", "pose", "obb", "classify", "world", "omni", "semseg", "depth"]) {
+    assert.equal(inspectModelTask(task(name)), name);
+  }
   const big = task("segment", 64 << 20);
   assert.equal(inspectModelTask(big.buffer), "segment");
   assert.equal(inspectModelTask(big.subarray(0, big.length - 1)), "segment");
@@ -235,6 +242,11 @@ test("loading a model with the wrong class names the right one", async () => {
   await assert.rejects(FoloDetector.load(task("segment"), options), error("segment", "detect", "FoloSegmenter"));
   await assert.rejects(FoloSegmenter.load(task("pose"), options), error("pose", "segment", "FoloPoseEstimator"));
   await assert.rejects(FoloPoseEstimator.load(task("omni"), options), error("omni", "pose", "FoloOmni"));
+  await assert.rejects(FoloObbDetector.load(task("classify"), options), error("classify", "obb", "FoloClassifier"));
+  await assert.rejects(FoloClassifier.load(task("obb"), options), error("obb", "classify", "FoloObbDetector"));
+  await assert.rejects(FoloObbDetector.load(task("depth"), options), {
+    message: "this .folo file holds a `depth` model, not a `obb` model",
+  });
 });
 
 test("auto loading rejects bytes that are not a .folo file without asking for a WebGPU adapter", async () => {

@@ -1,5 +1,5 @@
-//! FOLO detectors, instance segmentation, pose estimation, multi-object tracking, interactive world models, and
-//! unified FOLO-Omni Vision + World models in the browser:
+//! FOLO detectors, instance segmentation, pose estimation, oriented boxes, image classification, multi-object
+//! tracking, interactive world models, and unified FOLO-Omni Vision + World models in the browser:
 //! [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) bindings over `folo-vision`'s predictor (`folo-*` and
 //! `folo2-*`), task models and trackers, `folo-world`'s [`folo_world::RolloutEngine`], and `folo-omni`'s [`folo_omni::OmniRolloutEngine`] /
 //! [`folo_omni::TemporalDetectEngine`] / [`folo_omni::OmniPlanner`], running on WebGPU (`folo-gpu`) or
@@ -9,7 +9,8 @@
 //!
 //! ```js
 //! import init, {
-//!   FoloDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld, hasWebGpu, inspectModelTask,
+//!   FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld,
+//!   hasWebGpu, inspectModelTask,
 //! } from "./folo-wasm/folo_wasm.js";
 //! await init();
 //! const det = await FoloDetector.load(bytes, { backend: "auto" }); // "auto" | "webgpu" | "cpu"
@@ -20,11 +21,15 @@
 //! const cars = await det.detect(imageData, undefined, undefined, { classes: ["car", 7], agnosticNms: true });
 //! const tracker = new FoloTracker({ kind: "botsort", highThresh: 0.5, lowThresh: 0.1, trackBuffer: 30 });
 //! const tracks = tracker.update(res.boxes, imageData); // kind: "bytetrack" (default) | "botsort" | "ocsort"
-//! const task = inspectModelTask(taskBytes); // "detect" | "segment" | "pose" | "world" | "omni" | ..
+//! const task = inspectModelTask(taskBytes); // "detect" | "segment" | "pose" | "obb" | "classify" | "world" | ..
 //! const seg = await FoloSegmenter.load(segmentBytes, { backend: "auto" });
 //! const masks = await seg.predict(imageData, undefined, undefined, { masks: "polygons" }); // or "rle"
 //! const pose = await FoloPoseEstimator.load(poseBytes, { backend: "auto" });
 //! const people = await pose.predict(imageData); // boxes[i].keypoints: [[x, y, visibility], ..]
+//! const obb = await FoloObbDetector.load(obbBytes, { backend: "auto" });
+//! const ships = await obb.predict(imageData); // boxes[i]: { cx, cy, w, h, angle, corners, .. }
+//! const cls = await FoloClassifier.load(classifyBytes, { backend: "auto" });
+//! const { top } = await cls.predict(imageData, undefined, undefined, { topK: 3 }); // [{ class, name, score }, ..]
 //! const world = await FoloWorld.load(worldBytes, { backend: "auto", precision: "auto" });
 //! const initRgba = world.resetEnv("arena", 42);
 //! const step = await world.step(1);
@@ -74,10 +79,11 @@ pub use omni::{
 pub use omni_js::FoloOmni;
 use runtime::{PooledBytes, RgbaPool};
 pub use tasks::{
-    MaskFormat, MaskRle, PoseBox, PoseEstimator, PoseResult, SegmentBox, SegmentOptions, SegmentResult,
-    Segmenter, TaskInfo, TaskOptions, TaskResult, inspect_model_task,
+    ClassScore, Classifier, ClassifyOptions, ClassifyResult, MaskFormat, MaskRle, ObbDetector, ObbResult,
+    OrientedBox, PoseBox, PoseEstimator, PoseResult, SegmentBox, SegmentOptions, SegmentResult, Segmenter,
+    TaskInfo, TaskOptions, TaskResult, inspect_model_task,
 };
-pub use tasks_js::{FoloPoseEstimator, FoloSegmenter};
+pub use tasks_js::{FoloClassifier, FoloObbDetector, FoloPoseEstimator, FoloSegmenter};
 pub use tracker::{
     BotSortSettings, OcSortSettings, TrackInputBox, TrackStateLabel, TrackedBox, Tracker, TrackerConfig,
     TrackerInfo, TrackerOptions,

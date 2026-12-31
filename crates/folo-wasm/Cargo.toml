@@ -1,6 +1,6 @@
 [package]
 name = "folo-wasm"
-description = "FOLO detectors, segmentation, pose, tracking, world models, and unified FOLO-Omni models in the browser: wasm-bindgen bindings over folo-vision, folo-world, and folo-omni on WebGPU or the wasm CPU"
+description = "FOLO detectors, segmentation, pose, oriented boxes, classification, tracking, world models, and unified FOLO-Omni models in the browser: wasm-bindgen bindings over folo-vision, folo-world, and folo-omni on WebGPU or the wasm CPU"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

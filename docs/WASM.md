@@ -1,13 +1,14 @@
 # FOLO in the browser (folo-wasm)
 
-`crates/folo-wasm` runs FOLO detectors, instance segmentation (`FoloSegmenter`), pose estimation (`FoloPoseEstimator`),
-multi-object tracking (`FoloTracker`: ByteTrack, BoT-SORT, OC-SORT), interactive flow-matching world models
-(`FoloWorld`), and unified FOLO-Omni Vision + World models (`FoloOmni`) entirely in the page: it loads a `.folo` file
-from bytes and runs inference on **WebGPU** (folo-gpu's kernels through wgpu's browser backend) or, without WebGPU, on
-the **CPU** (folo-core's kernels compiled to wasm with SIMD128). Detection results have the shape of `POST /api/predict`
+`crates/folo-wasm` runs FOLO detectors, instance segmentation (`FoloSegmenter`), pose estimation
+(`FoloPoseEstimator`), oriented boxes (`FoloObbDetector`), image classification (`FoloClassifier`), multi-object
+tracking (`FoloTracker`: ByteTrack, BoT-SORT, OC-SORT), interactive flow-matching world models (`FoloWorld`), and
+unified FOLO-Omni Vision + World models (`FoloOmni`) entirely in the page: it loads a `.folo` file from bytes and runs
+inference on **WebGPU** (folo-gpu's kernels through wgpu's browser backend) or, without WebGPU, on the **CPU**
+(folo-core's kernels compiled to wasm with SIMD128). Detection results have the shape of `POST /api/predict`
 (docs/API.md), so a page can switch between the server and the browser without changing how it reads them; world and
-omni rollouts emit tight RGBA `Uint8Array` frames ready for HTML5 `<canvas>` `ImageData` and support zero-server Real vs
-Model stepping against built-in environments.
+omni rollouts emit tight RGBA `Uint8Array` frames ready for HTML5 `<canvas>` `ImageData` and support zero-server Real
+vs Model stepping against built-in environments.
 
 ## Building
 
@@ -214,13 +215,16 @@ Tells which class loads a `.folo` file, from its `folo.task`:
 | `"detect"` | `FoloDetector` |
 | `"segment"` | `FoloSegmenter` |
 | `"pose"` | `FoloPoseEstimator` |
+| `"obb"` | `FoloObbDetector` |
+| `"classify"` | `FoloClassifier` |
 | `"world"` | `FoloWorld` |
 | `"omni"` | `FoloOmni` |
 
-Other names, such as `"classify"`, `"obb"` or `"world-vae"`, come back as they are ([FORMAT.md](FORMAT.md)). No class
+Other names, such as `"semseg"`, `"depth"` or `"world-vae"`, come back as they are ([FORMAT.md](FORMAT.md)). No class
 here loads such a file by itself. Only the file's header is copied into wasm memory and checked, so the size of the
 weights does not matter, and `bytes` may even end after the header. Throws an `Error` if `bytes` do not start with the header of a `.folo` file. The `load` of
-`FoloDetector`, `FoloSegmenter` and `FoloPoseEstimator` makes the same check and names the right class in its error.
+`FoloDetector`, `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector` and `FoloClassifier` makes the same check and
+names the right class in its error.
 
 ### `FoloSegmenter` (instance segmentation)
 
@@ -281,10 +285,59 @@ file with `folo.task` `"pose"`. Each box also has `keypoints`: `[x, y, visibilit
 model's layout. `x` and `y` are image pixels, moved into the image where they fall outside. `visibility` is the
 probability that the point is there, seen or hidden, and `1` for models that do not predict it (`kptShape: [K, 2]`).
 
-`info()` of both classes returns `{ task, backend, device, adapter, fallback, precision, precisionFallback, simd128,
-threads, family, arch, imgsz, classes, modelId }`, which mean what they do for `FoloDetector` (`family` and `arch` are
-those of the detector inside), plus `numProtos` (segmentation) or `kptShape` (pose). `backend` is a property, as on
-`FoloDetector`.
+### `FoloObbDetector` (oriented boxes)
+
+```js
+const obb = await FoloObbDetector.load(bytes, { backend: "auto" });
+const { boxes } = await obb.predict(imageData, undefined, undefined, { conf: 0.4, classes: ["ship"] });
+for (const { corners } of boxes) {
+  ctx.beginPath();
+  for (const [x, y] of corners) ctx.lineTo(x, y);
+  ctx.closePath();
+  ctx.stroke();
+}
+obb.free();
+```
+
+`FoloObbDetector.load` takes the options of `FoloSegmenter.load` and a `.folo` file with `folo.task` `"obb"`
+([VISION.md](VISION.md#oriented-boxes-obb)). `predict` takes the options of `FoloPoseEstimator.predict`, with two other
+defaults: `iou` is `0.45` and measures the exact overlap of the turned boxes, and `confInclusive` is `true`. These are
+the defaults of `FoloObbModel::predict` in Rust, whose result `rect: false` gives, up to float rounding. `classes` and
+`perClassConf` apply before NMS and before `maxDet`, for models without NMS (`o2o`) too.
+
+Each box has:
+
+- `class`, `name` and `score`, as in `detect`.
+- `cx`, `cy`, `w`, `h`: the centre and the two sides in image pixels, and `angle`: the direction of the side `w` in
+  radians, clockwise, in `[0, π/2)` ([DATA.md](DATA.md#yolo-obb-rotated-boxes)). `w` can be the shorter side.
+- `corners`: `[[x, y], [x, y], [x, y], [x, y]]` in order around the box. Corners of an object that the image cuts off
+  can lie outside the image.
+- `x1`, `y1`, `x2`, `y2`: the upright rectangle around the box, cut at the edges of the image, so code that draws or
+  tracks the boxes of `detect` works with these too.
+
+### `FoloClassifier` (image classification)
+
+```js
+const classifier = await FoloClassifier.load(bytes, { backend: "auto" });
+const { top } = await classifier.predict(imageData, undefined, undefined, { topK: 3 });
+console.log(top[0].name, top[0].score);
+classifier.free();
+```
+
+`FoloClassifier.load` takes the options of `FoloSegmenter.load` and a `.folo` file with `folo.task` `"classify"`
+([VISION.md](VISION.md#image-classification-classify)). `predict` takes the image like `detect` and looks at its central
+square only, resized to `imgsz`, as `FoloClassifier::predict` does in Rust. Its one option is `topK`, the number
+of classes to return (default `5`, at least 1). A model with fewer classes returns them all.
+
+It resolves to `{ model_id, image, top, timing, device, backend }`. `top` holds `{ class, name, score }`, the most likely
+class first. `score` is the probability of the class, and those of all classes add up to 1.
+
+### `info()` of the task classes
+
+`info()` of `FoloSegmenter`, `FoloPoseEstimator`, `FoloObbDetector` and `FoloClassifier` returns `{ task, backend,
+device, adapter, fallback, precision, precisionFallback, simd128, threads, family, arch, imgsz, classes, modelId }`,
+which mean what they do for `FoloDetector` (`family` and `arch` are those of the detector that the model is built on),
+plus `numProtos` (segmentation) or `kptShape` (pose). `backend` is a property, as on `FoloDetector`.
 
 ### `new FoloTracker(options?) → FoloTracker`
 Stateful multi-object tracker backed by `folo_vision::track::MultiObjectTracker`, for tracking objects across video or
@@ -324,7 +377,7 @@ Options (`FoloTrackOptions`, all optional; unknown fields are ignored):
 The options from `gmc` on are an error with an algorithm that does not have them.
 
 Methods on `FoloTracker`:
-- `tracker.update(boxes, image?, width?, height?) → FoloTrackedBox[]`: advances the tracker by one frame and returns all active confirmed tracks sorted by ascending `track_id`. Accepts `FoloBox[]` directly (from `det.detect(...).boxes`, with lower `conf` such as `lowThresh` so stage-2 occlusion recovery sees low-score detections) or `{ class, name?, score, x1, y1, x2, y2 }[]`. Each returned `FoloTrackedBox` extends `FoloBox` (`class`, `name`, `score`, `x1`, `y1`, `x2`, `y2`) with `track_id` (starts at `1`), `age`, `hits`, and `state` (`"tracked"`). The boxes of `FoloSegmenter` and `FoloPoseEstimator` can be passed as they are; tracked boxes do not carry masks or keypoints. `image` is the frame in the forms that `detect` takes. Pass it when `info().usesFrames` is `true` (`gmc` or `withReid`); a frame without one is tracked by its boxes alone, and trackers that do not use frames ignore it. If `update` throws, the tracker has not changed.
+- `tracker.update(boxes, image?, width?, height?) → FoloTrackedBox[]`: advances the tracker by one frame and returns all active confirmed tracks sorted by ascending `track_id`. Accepts `FoloBox[]` directly (from `det.detect(...).boxes`, with lower `conf` such as `lowThresh` so stage-2 occlusion recovery sees low-score detections) or `{ class, name?, score, x1, y1, x2, y2 }[]`. Each returned `FoloTrackedBox` extends `FoloBox` (`class`, `name`, `score`, `x1`, `y1`, `x2`, `y2`) with `track_id` (starts at `1`), `age`, `hits`, and `state` (`"tracked"`). The boxes of `FoloSegmenter`, `FoloPoseEstimator` and `FoloObbDetector` can be passed as they are; tracked boxes are upright and do not carry masks, keypoints or angles. `image` is the frame in the forms that `detect` takes. Pass it when `info().usesFrames` is `true` (`gmc` or `withReid`); a frame without one is tracked by its boxes alone, and trackers that do not use frames ignore it. If `update` throws, the tracker has not changed.
 - `tracker.reset()`: clears active, tentative, and lost tracks and resets `frameId` to `0` and the next `track_id` to `1` (retaining the configured options and `classes` table).
 - `tracker.config() → FoloTrackConfig`: returns the resolved validated tracker configuration, with `kind` and the settings that this algorithm has.
 - `tracker.info() → FoloTrackerInfo`: returns `{ frameId, activeTracks, lostTracks, usesFrames, config }`.
@@ -641,7 +694,9 @@ Options (`FoloOmniLoadOptions`, all optional; unknown fields are ignored):
 `FoloPresetProfileEntry`, `FoloInferenceProfileReport`, `FoloDetectResult`, `FoloBox`, `FoloDetectorInfo`, `FoloImage`,
 `FoloModelTask`, `FoloTaskLoadOptions`, `FoloTaskInfo`, `FoloSegmenter`, `FoloSegmentOptions`, `FoloSegmentResult`,
 `FoloSegmentBox`, `FoloMaskRle`, `FoloSegmenterInfo`, `FoloPoseEstimator`, `FoloPoseOptions`, `FoloPoseResult`,
-`FoloPoseBox`, `FoloKeypoint`, `FoloPoseEstimatorInfo`,
+`FoloPoseBox`, `FoloKeypoint`, `FoloPoseEstimatorInfo`, `FoloObbDetector`, `FoloObbOptions`, `FoloObbResult`,
+`FoloObbBox`, `FoloObbDetectorInfo`, `FoloClassifier`, `FoloClassifyOptions`, `FoloClassifyResult`, `FoloClassScore`,
+`FoloClassifierInfo`,
 `FoloTracker`, `FoloTrackerKind`, `FoloGmcMethod`, `FoloTrackOptions`, `FoloTrackConfig`, `FoloTrackInputBox`,
 `FoloTrackState`, `FoloTrackedBox`, `FoloTrackerInfo`, `FoloWorld`, `WorldOdeSolver`, `WorldPrecisionChoice`,
 `WorldPrecision`, `WorldActionSpace`, `WorldLoadOptions`, `WorldStepOptions`, `WorldInfo`, `WorldStepJsResult`,
@@ -666,9 +721,10 @@ and reuse it per image: loading parses and fuses the model and, on WebGPU, compi
   `finish`) for both `folo-*` (v1) and `folo2-*` (v2-Iso, including `o2o` and `iou_head` score fusion), SAHI tiling (`folo_vision::tile`), TTA (`folo_vision::tta`), multi-object tracking (`folo_vision::track::MultiObjectTracker`), `folo_world::RolloutEngine` / `WorldPlanner`, and `folo_omni::OmniRolloutEngine` / `TemporalDetectEngine` / `OmniPlanner`; `crates/folo-wasm/src/detector/`, `crates/folo-wasm/src/tasks/`, `crates/folo-wasm/src/tracker/`, `crates/folo-wasm/src/world/`, and `crates/folo-wasm/src/omni/` have
   no wasm-bindgen types and are tested natively (`cargo test -p folo-wasm`: identical boxes to `Predictor` on the
   CPU for single-pass, tiled, and TTA across both `folo` and `folo2`, the GPU paths against the CPU/native GPU `Predictor`, `Tracker` against `MultiObjectTracker`, and `WorldRuntime` / `OmniRuntime` CPU and WebGPU parity).
-- **Segmentation and pose.** `tasks/` runs the task model's forward pass, brings its outputs to the CPU in one awaited
-  `download_many_async` on WebGPU, and hands them to `folo_vision::segment::postprocess` or `pose::postprocess`, which
-  are the native ones. Boxes, masks and keypoints therefore equal the native ones on the CPU.
+- **Segmentation, pose, oriented boxes and classification.** `tasks/` runs the task model's forward pass, brings its
+  outputs to the CPU in one awaited `download_many_async` on WebGPU, and hands them to folo-vision's own decoding:
+  `segment::postprocess`, `pose::postprocess`, `ObbOutput::detections` with `obb_nms`, or the softmax of a classifier.
+  Given the same input, the results therefore equal the native ones on the CPU.
 - **WebGPU.** The browser creates adapters and devices asynchronously and never lets the page's thread block, so
   folo-gpu has async entry points used on every target: `GpuContext::new_async` / `shared_async`,
   `folo_gpu::init_async()`, `folo_gpu::download_async(ctx, tensor)`, and `folo_gpu::download_many_async(ctx, tensors)` (readbacks that resolve when WebGPU has
@@ -771,7 +827,7 @@ score within 0.01), or does not reject bad inputs (detached buffers, wrong or ov
   desktop GPUs; WebGPU on D3D12 through Dawn may not). It is not benchmarked in the browser yet; natively it is a
   modest gain at large batches (docs/BENCHMARKS.md) and none at batch 1, which is what the page runs.
 - No video / webcam streaming helper yet (call `detect` per frame); no batching (`predictBatch`) in the JS API.
-- Image classification and oriented boxes are not in the JS API yet.
-- Segmentation and pose have no presets, tiling, test-time augmentation, candidate-first decode or int8. On WebGPU they
-  read back every output of the network.
+- Segmentation, pose, oriented boxes and classification have no presets, tiling, test-time augmentation or
+  candidate-first decode, and load as f32 when asked for int8. On WebGPU they read back every output of the network,
+  which for `FoloClassifier` is one row of logits; its `predict` has no option but `topK`.
 - Training is not exposed (folo-vision's trainer compiles for wasm but needs threads and files).

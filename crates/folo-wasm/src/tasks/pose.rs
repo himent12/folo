@@ -2,11 +2,12 @@
 
 use folo_core::Tensor;
 use folo_nn::io::{FoloFile, Purpose};
+use folo_vision::nms::NmsConfig;
 use folo_vision::pose::{FoloPoseModel, PoseOutput, TASK, postprocess};
-use folo_vision::{DetectorOutput, Prediction, Timing};
+use folo_vision::{Prediction, Timing};
 use serde::Serialize;
 
-use super::runtime::{Outputs, TaskNet, TaskRuntime};
+use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors};
 use super::{TaskInfo, TaskOptions, TaskResult};
 use crate::detector::{Instant, LoadOptions, err, ms};
 
@@ -29,6 +30,7 @@ pub struct PoseEstimator(TaskRuntime<FoloPoseModel>);
 
 impl TaskNet for FoloPoseModel {
     const TASK: &'static str = TASK;
+    type Output = PoseOutput;
 
     fn read(file: &FoloFile) -> folo_vision::Result<Self> {
         let mut model = Self::from_file(file, Purpose::Inference)?;
@@ -38,13 +40,22 @@ impl TaskNet for FoloPoseModel {
         Ok(model)
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<(DetectorOutput, Vec<Tensor>)> {
-        let PoseOutput { detect, kpt_raw } = self.forward(input)?;
-        Ok((detect, vec![kpt_raw]))
+    fn describe(&self) -> NetInfo {
+        NetInfo {
+            arch: self.detector.arch(),
+            classes: self.detector.classes().to_vec(),
+            imgsz: self.detector.imgsz(),
+            kpt_shape: Some(self.layout().kpt_shape),
+            ..Default::default()
+        }
     }
 
-    fn describe(&self, info: &mut TaskInfo) {
-        info.kpt_shape = Some(self.layout().kpt_shape);
+    fn run(&self, input: &Tensor) -> folo_vision::Result<PoseOutput> {
+        self.forward(input)
+    }
+
+    fn tensors(out: &mut PoseOutput) -> Vec<&mut Tensor> {
+        detector_tensors(&mut out.detect).chain([&mut out.kpt_raw]).collect()
     }
 }
 
@@ -67,13 +78,11 @@ impl PoseEstimator {
         height: u32,
         opts: TaskOptions,
     ) -> Result<PoseResult, String> {
-        let nms = opts.nms(&self.info().classes)?;
-        let Outputs { detect, extra, letterbox, preprocess_ms, inference_ms } =
+        let nms = opts.nms(&self.info().classes, &NmsConfig::default())?;
+        let Outputs { net, letterbox, preprocess_ms, inference_ms } =
             self.0.run(rgba, width, height, opts.rect()).await?;
         let start = Instant::now();
-        let [kpt_raw] = <[Tensor; 1]>::try_from(extra).map_err(|_| "a pose model has one extra output")?;
-        let out = PoseOutput { detect, kpt_raw };
-        let found = postprocess(&out, self.0.model.layout(), &[letterbox], &nms).map_err(err)?;
+        let found = postprocess(&net, self.0.model.layout(), &[letterbox], &nms).map_err(err)?;
         let (detections, keypoints) = found.into_iter().flatten().map(|d| (d.detection, d.keypoints)).unzip();
         let timing = Timing::new(preprocess_ms, inference_ms, ms(start));
         let found = Prediction { width, height, detections, timing };
