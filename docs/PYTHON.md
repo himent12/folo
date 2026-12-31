@@ -62,13 +62,17 @@ pip install -e python
 Optional runtime extras:
 
 ```sh
-pip install -e "python[numpy]"   # optional NumPy interop
-pip install -e "python[pillow]"  # optional Pillow interop, and drawing
-pip install -e "python[pandas]"  # optional Results.to_df()
-pip install -e "python[all]"     # all three
+pip install -e "python[numpy]"     # optional NumPy interop
+pip install -e "python[pillow]"    # optional Pillow interop, and drawing
+pip install -e "python[pandas]"    # optional Results.to_df()
+pip install -e "python[all]"       # NumPy, Pillow and pandas
+pip install -e "python[onnx]"      # run .onnx models: ONNX Runtime for the processor, NumPy and Pillow
+pip install -e "python[openvino]"  # run OpenVINO models, and export them
+pip install -e "python[tensorrt]"  # run TensorRT .engine files, and export them, on an NVIDIA GPU
 ```
 
-The extras `openvino`, `ncnn` and `mnn` install the converters of those [export formats](#deployment-formats).
+The last three are for [exported models](#exported-models-onnx-openvino-tensorrt). The extras `ncnn` and `mnn` install the
+converters of those [export formats](#deployment-formats).
 
 ### Native library discovery order
 
@@ -259,8 +263,8 @@ print(exported.val("data.yaml").map50_95)
 | folder with OpenVINO IR | `openvino` | `auto` takes an Intel GPU, else the processor |
 | `.engine` | `tensorrt` and `polygraphy` | the first NVIDIA GPU |
 
-All of them need NumPy, and Pillow for image files. `pip install "folo[onnx]"`, `"folo[openvino]"` and `"folo[tensorrt]"`
-name everything. A missing package raises `FoloMissingToolError` with the command.
+All of them need NumPy, and Pillow for image files. The extras `onnx`, `openvino` and `tensorrt` install everything
+([setup](#setup-from-a-checkout)). A missing package raises `FoloMissingToolError` with the command.
 
 - **An exported model gives what `preset="fast"` gives.** `balanced` and `accurate` refine boxes with outputs that a
   decoded graph does not have. So `balanced`, the default, runs as `fast` here and says so in `effective.notes`, and

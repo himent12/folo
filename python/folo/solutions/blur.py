@@ -72,16 +72,21 @@ class ObjectBlurrer(Solution):
             size = result.width, result.height
         if image is None:
             raise _invalid_config("these boxes come without their image: pass it as the second argument")
-        covered = open_rgb(image, bgr=bgr)
-        if size is not None and covered.size != size:
+        original = open_rgb(image, bgr=bgr)
+        if size is not None and original.size != size:
             raise _invalid_config(
-                f"the image is {covered.width}x{covered.height}, but the boxes are for {size[0]}x{size[1]}: they would cover "
+                f"the image is {original.width}x{original.height}, but the boxes are for {size[0]}x{size[1]}: they would cover "
                 "the wrong places"
             )
-        # After the checks, so that a call that fails uses up neither a frame of `hold` nor the one warning.
-        for box in (*self._remember(boxes), *self._not_followed(result)):
-            if area := self._area(box, covered.size):
-                covered.paste(self._cover(covered.crop(area)), area)
+        others = self._not_followed(result)  # After the checks, so that a call that fails does not use up the one warning.
+        held = self._remembered(boxes)
+        areas = {area for box in (*boxes, *(box for _, box in held.values()), *others) if (area := self._area(box, original.size))}
+        # A tracked object is among the detections too, with a slightly different box. So each area is made from the original,
+        # and the largest comes last: every pixel is covered once, by the strongest cover.
+        covered = original.copy()
+        for area in sorted(areas, key=lambda area: (max(area[2] - area[0], area[3] - area[1]), area)):
+            covered.paste(self._cover(original.crop(area)), area)
+        self._frame, self._held = self._frame + 1, held  # Last, so that a call that fails uses up no frame of `hold`.
         return covered
 
     def _not_followed(self, result: Source) -> List[DetectionBox]:
@@ -92,21 +97,20 @@ class ObjectBlurrer(Solution):
             if (least := result._offered) is not None:
                 return self._select([box for box in result.prediction.boxes if box.conf >= least], tracked=False)
         if isinstance(result, (Results, TrackResult)) and not self._warned:
-            self._warned = True
             warnings.warn(
                 "these results only have the objects that the tracker follows, so other detections stay visible: use predict(), "
                 "or give the frames to track() and not the file", RuntimeWarning, stacklevel=3,
             )
+            self._warned = True  # Only now: a program can turn warnings into errors.
         return []
 
-    def _remember(self, boxes: List[DetectionBox]) -> List[DetectionBox]:
-        """The boxes of this frame, and the last ones of tracks that were lost a moment ago."""
+    def _remembered(self, boxes: List[DetectionBox]) -> Dict[int, Tuple[int, DetectionBox]]:
+        """The last box of each track, and its frame: those of this frame, and of tracks that were lost a moment ago."""
         if not self._hold:
-            return boxes
-        self._frame += 1
-        self._held.update((box.track_id, (self._frame, box)) for box in boxes if box.track_id is not None)
-        self._held = {key: entry for key, entry in self._held.items() if self._frame - entry[0] <= self._hold}
-        return [box for _, box in self._held.values()]
+            return {}
+        frame = self._frame + 1
+        held = {**self._held, **{box.track_id: (frame, box) for box in boxes if box.track_id is not None}}
+        return {key: entry for key, entry in held.items() if frame - entry[0] <= self._hold}
 
     def _area(self, box: DetectionBox, size: Tuple[int, int]) -> Optional[Tuple[int, int, int, int]]:
         """The whole pixels that a box and its padding touch, or None outside the image."""

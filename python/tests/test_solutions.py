@@ -415,6 +415,23 @@ class TestObjectBlurrer(unittest.TestCase):
                     pairs = [(out.getpixel((x, y))[0], self.image.getpixel((x, y))[0]) for x in range(10, 10 + size) for y in range(10, 10 + size)]
                     self.assertLess(sum(a == b for a, b in pairs), len(pairs) / 2, (mode, strength, size))
 
+    def test_every_pixel_is_covered_once_by_the_largest_box(self) -> None:
+        def cover(*boxes: DetectionBox) -> Any: return blurrer.apply(list(boxes), self.image)
+
+        small, large, apart = box(48, 50, size=10), box(50, 50, size=40), box(66, 56, size=36)
+        for mode in ("blur", "pixelate"):
+            blurrer = ObjectBlurrer(mode=mode, strength=0.2, padding=0)
+            alone = cover(large).tobytes()
+            for boxes in ((large, large), (small, large), (large, small)): self.assertEqual(cover(*boxes).tobytes(), alone, mode)
+            want = cover(apart)  # Where two boxes overlap, the larger one counts. The rest of both is covered too.
+            want.paste(cover(large).crop((30, 30, 70, 70)), (30, 30, 70, 70))
+            for boxes in ((apart, large), (large, apart)): self.assertEqual(cover(*boxes).tobytes(), want.tobytes(), mode)
+            # A tracked object is among the detections too.
+            frame = result([dataclasses.replace(large, track_id=1)], image=self.image)
+            for hold in (0, 3):
+                tracked = ObjectBlurrer(mode=mode, strength=0.2, padding=0, hold=hold)
+                for _ in range(2): self.assertEqual(tracked.apply(frame).tobytes(), alone, (mode, hold))
+
     def test_padding_and_boxes_over_the_edge(self) -> None:
         red = ObjectBlurrer(mode="fill", color="red", padding=0.5)
         out = red.apply([box(50, 50, size=20), box(-5, 0, size=20), box(500, 500), box(80, 20, size=0)], self.image)
@@ -496,6 +513,22 @@ class TestObjectBlurrer(unittest.TestCase):
             with self.assertRaisesRegex(folo.FoloInvalidConfigError, "wrong places"): blurrer.apply(result([box(20, 20, 2)], size=(50, 50)), self.image)
         out = blurrer.apply(result([]), self.image)
         self.assertEqual([out.getpixel((x, x)) == (255, 0, 0) for x in (20, 50)], [False, True])
+
+    def test_a_warning_as_an_error_uses_up_nothing(self) -> None:
+        blurrer = ObjectBlurrer(mode="fill", color="red", hold=1)
+        blurrer.apply(result([box(50, 50)]), self.image)
+        lost = TrackResult(2, 0, 1, ())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for _ in range(3):
+                with self.assertRaises(RuntimeWarning): blurrer.apply(lost, self.image)
+        with self.assertWarns(RuntimeWarning): out = blurrer.apply(lost, self.image)
+        self.assertEqual(out.getpixel((50, 50)), (255, 0, 0))
+
+    def test_a_cover_that_fails_uses_up_no_frame_of_hold(self) -> None:
+        blurrer = ObjectBlurrer(mode="fill", color="no colour", hold=1)
+        with self.assertRaises(ValueError): blurrer.apply(result([box(50, 50)]), self.image)
+        self.assertEqual((blurrer._frame, blurrer._held), (0, {}))
 
     def test_the_image_must_be_there_and_fit(self) -> None:
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass it as the second"): ObjectBlurrer().apply([box(5, 5)])
