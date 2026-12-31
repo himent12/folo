@@ -1,17 +1,20 @@
 //! What the C ABI adds around the predictor: image ingest, option parsing, result marshalling, tracking and file decoding.
 //!
-//! Run with `cargo bench -p folo-ffi --bench bridge` (`FOLO_BENCH_ONLY=frames,results,tracker,files`,
+//! Run with `cargo bench -p folo-ffi --bench bridge` (`FOLO_BENCH_ONLY=frames,callers,results,tracker,files`,
 //! `FOLO_BENCH_WEIGHTS`, `FOLO_BENCH_DEVICE=cpu`, `FOLO_BENCH_PRECISION=f32`, `FOLO_BENCH_IMGSZ=640`,
-//! `FOLO_BENCH_ITERS=40`, `FOLO_BENCH_BATCHES=1,8,16`, `FOLO_BENCH_CONF=0.25`). Without weights it writes a small
-//! random `folo-n`.
+//! `FOLO_BENCH_ITERS=40`, `FOLO_BENCH_BATCHES=1,4,8,16`, `FOLO_BENCH_SIZES=1920x1080,3840x2160`,
+//! `FOLO_BENCH_PRESET=balanced`, `FOLO_BENCH_CONF=0.25`). Without weights it writes a small random `folo-n`.
 //!
 //! - `frames`: whole calls on caller pixels. The settings above apply here.
+//! - `callers`: the same calls from two threads on one detector, as in a pipeline with a frame in flight. It shows what
+//!   a call does while it holds the detector.
 //! - `results`: a 160 px model input, so that options and result JSON are a visible share of the call.
 //! - `tracker`: `folo_tracker_update` plus its free, with every object moving and matched each frame.
 //! - `files`: JPEG batches from disk into a 64 px model input, so reading and decoding dominate.
 //!
 //! A single-image row splits each call with the predictor's own [`FoloTiming`](folo_ffi::FoloTiming): `bridge` is the
-//! wall time minus `timing.total_ms` of the same call, so a noisy forward pass cancels out. Batched CPU forwards
+//! wall time minus `timing.total_ms` of the same call, so a noisy forward pass cancels out. `input` adds the
+//! predictor's preprocessing: everything from caller pixels to the network input. Batched CPU forwards
 //! overlap, so batch rows report wall time only. Use a small `FOLO_BENCH_IMGSZ` there to expose the ingest cost.
 //!
 //! Every batch item has its own source buffer, as frames from several cameras would. All of them hold the same
@@ -85,17 +88,18 @@ impl Frame {
     }
 }
 
-/// `(wall, bridge, detections)` of one single-image call.
-fn single(det: *const FoloDetector, view: &FoloImageView, opts: &CString) -> (f64, f64, usize) {
+/// `(wall, bridge, input, detections)` of one single-image call.
+fn single(det: *const FoloDetector, view: &FoloImageView, opts: &CString) -> (f64, f64, f64, usize) {
     let mut out = ptr::null_mut();
     let t = Instant::now();
     // SAFETY: The handle, view, options and output slot all live through the call.
     check(unsafe { folo_detector_predict_image(det, view, opts.as_ptr(), &mut out) });
     // SAFETY: The call succeeded, so `out` owns one prediction until it is freed once below.
-    let (inside, n) = unsafe { ((*out).timing.total_ms, (*out).num_detections) };
+    let (timing, n) = unsafe { ((*out).timing, (*out).num_detections) };
     unsafe { folo_prediction_free(out) };
     let wall = t.elapsed().as_secs_f64() * 1e3;
-    (wall, wall - inside, n)
+    let bridge = wall - timing.total_ms;
+    (wall, bridge, bridge + timing.preprocess_ms, n)
 }
 
 fn batch(det: *const FoloDetector, views: &[FoloImageView], opts: &CString) -> f64 {
@@ -155,7 +159,7 @@ fn results(det: *const FoloDetector, iters: usize) {
         let opts = CString::new(opts).unwrap();
         let (mut bridge, mut wall, mut dets) = (Vec::new(), Vec::new(), 0);
         for i in 0..iters * 10 + 10 {
-            let (_, b, d) = single(det, &views[0], &opts);
+            let (_, b, _, d) = single(det, &views[0], &opts);
             if i >= 10 {
                 bridge.push(b * 1e3);
                 dets = d;
@@ -264,39 +268,56 @@ fn files(det: *const FoloDetector, dir: &TestDir, iters: usize) {
     }
 }
 
-/// Whole calls on caller pixels, at each batch size in `FOLO_BENCH_BATCHES`.
-fn frames(det: *const FoloDetector, iters: usize) {
+/// The predict options and the source frames that `FOLO_BENCH_*` selects.
+fn frame_cases() -> (CString, Vec<Frame>) {
     let conf: f32 = env("FOLO_BENCH_CONF", "0.25").parse().expect("FOLO_BENCH_CONF");
-    let opts = CString::new(format!(r#"{{"preset":"balanced","conf":{conf}}}"#)).unwrap();
-    let frames = [
+    let preset = env("FOLO_BENCH_PRESET", "balanced");
+    let opts = CString::new(format!(r#"{{"preset":"{preset}","conf":{conf}}}"#)).unwrap();
+    let mut frames = vec![
         Frame::new("640x640 rgb", [640, 640], 3, 0),
         Frame::new("1280x720 rgb", [1280, 720], 3, 0),
         Frame::new("1280x720 rgb strided", [1280, 720], 3, 64),
         Frame::new("1280x720 rgba", [1280, 720], 4, 0),
         Frame::new("1920x1080 rgb", [1920, 1080], 3, 0),
         Frame::new("1920x1080 rgba", [1920, 1080], 4, 0),
+        Frame::new("3840x2160 rgb", [3840, 2160], 3, 0),
+        Frame::new("3840x2160 rgba", [3840, 2160], 4, 0),
     ];
-    for n in env("FOLO_BENCH_BATCHES", "1,8,16").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    let sizes = env("FOLO_BENCH_SIZES", "");
+    frames.retain(|f| {
+        sizes.is_empty() || sizes.split(',').any(|s| s.trim() == format!("{}x{}", f.size[0], f.size[1]))
+    });
+    (opts, frames)
+}
+
+/// Whole calls on caller pixels, at each batch size in `FOLO_BENCH_BATCHES`.
+fn frames(det: *const FoloDetector, iters: usize) {
+    let (opts, frames) = frame_cases();
+    for n in env("FOLO_BENCH_BATCHES", "1,4,8,16").split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let n: usize = n.parse().expect("FOLO_BENCH_BATCHES");
         for f in &frames {
             let sources = vec![f.data.clone(); n];
             let views: Vec<_> = sources.iter().map(|data| f.view(data)).collect();
-            let (mut wall, mut bridge, mut dets) = (Vec::new(), Vec::new(), 0);
+            let (mut wall, mut bridge, mut input, mut dets) = (Vec::new(), Vec::new(), Vec::new(), 0);
             for i in 0..iters + 4 {
-                let (w, b, d) =
-                    if n == 1 { single(det, &views[0], &opts) } else { (batch(det, &views, &opts), 0.0, 0) };
+                let (w, b, p, d) = if n == 1 {
+                    single(det, &views[0], &opts)
+                } else {
+                    (batch(det, &views, &opts), 0.0, 0.0, 0)
+                };
                 if i >= 4 {
                     wall.push(w);
                     bridge.push(b);
+                    input.push(p);
                     dets = d;
                 }
             }
             let (w, min) = (median(&mut wall), wall[0]);
             if n == 1 {
-                let b = median(&mut bridge);
+                let (b, p) = (median(&mut bridge), median(&mut input));
                 println!(
-                    "b1  {:<22} wall {w:>7.3} ms (min {min:>7.3})   bridge {b:>6.3} ms (min {:>6.3})   {dets} det",
-                    f.label, bridge[0]
+                    "b1  {:<22} wall {w:>7.3} ms (min {min:>7.3})   bridge {b:>6.3} ms   input {p:>6.3} ms   {dets} det",
+                    f.label
                 );
             } else {
                 println!(
@@ -309,15 +330,48 @@ fn frames(det: *const FoloDetector, iters: usize) {
     }
 }
 
+/// Time per frame when two threads predict on one detector at once.
+fn callers(det: *const FoloDetector, iters: usize) {
+    const CALLERS: usize = 2;
+    let (opts, frames) = frame_cases();
+    let token = det.addr();
+    for f in &frames {
+        let sources = vec![f.data.clone(); CALLERS];
+        // Before the threads, so that a call that fails stops the bench instead of leaving the others at the barrier.
+        (0..4).for_each(|_| _ = single(det, &f.view(&sources[0]), &opts));
+        let start = std::sync::Barrier::new(CALLERS);
+        let times: Vec<_> = std::thread::scope(|scope| {
+            let callers: Vec<_> = sources
+                .iter()
+                .map(|data| {
+                    let (start, opts) = (&start, &opts);
+                    scope.spawn(move || {
+                        let (det, view) = (ptr::without_provenance(token), f.view(data));
+                        start.wait();
+                        let begin = Instant::now();
+                        (0..iters).for_each(|_| _ = single(det, &view, opts));
+                        (begin, Instant::now())
+                    })
+                })
+                .collect();
+            callers.into_iter().map(|c| c.join().expect("caller")).collect()
+        });
+        let begin = times.iter().map(|t| t.0).min().expect("callers");
+        let end = times.iter().map(|t| t.1).max().expect("callers");
+        let ms = (end - begin).as_secs_f64() * 1e3;
+        println!("c{CALLERS}  {:<22} wall {:>7.3} ms per frame", f.label, ms / (CALLERS * iters) as f64);
+    }
+}
+
 fn main() {
-    let only = env("FOLO_BENCH_ONLY", "frames,results,tracker,files");
+    let only = env("FOLO_BENCH_ONLY", "frames,callers,results,tracker,files");
     let section = |name: &str| only.split(',').any(|s| s.trim() == name);
     let iters: usize = env("FOLO_BENCH_ITERS", "40").parse().expect("FOLO_BENCH_ITERS");
     let iters = iters.max(1);
     if section("tracker") {
         tracker(iters);
     }
-    if !["frames", "results", "files"].into_iter().any(section) {
+    if !["frames", "callers", "results", "files"].into_iter().any(section) {
         return;
     }
 
@@ -334,6 +388,9 @@ fn main() {
     );
     if section("frames") {
         frames(det, iters);
+    }
+    if section("callers") {
+        callers(det, iters);
     }
     if section("results") {
         results(det, iters);
