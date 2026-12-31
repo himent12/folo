@@ -82,7 +82,7 @@ impl ClassifyTrainer {
     }
 
     /// Learns from one batch and returns its loss. The weights change once enough batches have been seen
-    /// ([`FitConfig::nominal_batch`]).
+    /// ([`FitConfig::nominal_batch`]). Call [`ClassifyTrainer::end_epoch`] after the last batch of an epoch.
     ///
     /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
     /// before the update itself, the batches that wait for it are dropped, and the model is what it was after the last
@@ -99,6 +99,12 @@ impl ClassifyTrainer {
         })
     }
 
+    /// Ends an epoch of [`ClassifyTrainer::train_step`]s: learns from the batches that still wait for more, and counts
+    /// the epoch. [`ClassifyTrainer::train_epoch`] and [`ClassifyTrainer::fit`] do this themselves.
+    pub fn end_epoch(&mut self) -> Result<()> {
+        self.fitter.end_epoch()
+    }
+
     /// Trains on every batch of the next epoch and returns the mean loss.
     pub fn train_epoch(&mut self, loader: &ClassifyLoader) -> Result<f32> {
         let (mut sum, mut n) = (0.0f64, 0usize);
@@ -107,13 +113,19 @@ impl ClassifyTrainer {
             sum += self.train_step(&batch)? as f64 * batch.labels.len() as f64;
             n += batch.labels.len();
         }
-        self.fitter.end_epoch()?;
+        self.end_epoch()?;
         Ok((sum / n.max(1) as f64) as f32)
+    }
+
+    /// Runs `f` on the model that [`ClassifyTrainer::into_model`] would give now, in evaluation mode: the averaged
+    /// weights, or the trained ones without averaging. To save or test it during a run.
+    pub fn with_averaged<R>(&self, f: impl FnOnce(&FoloClassifier) -> Result<R>) -> Result<R> {
+        self.fitter.evaluate(f)
     }
 
     /// Metrics of the averaged weights (or of the model itself without averaging).
     pub fn validate(&self, loader: &ClassifyLoader) -> Result<ClassifyReport> {
-        self.fitter.evaluate(|m| evaluate_classifier(m, loader))
+        self.with_averaged(|m| evaluate_classifier(m, loader))
     }
 
     /// Trains the remaining epochs, validating after each when `val` is given, and calls `on_epoch` with the results.

@@ -6,6 +6,7 @@ use folo_data::Split;
 use folo_data::dataset::classify::{
     ClassifyLoader, ClassifyLoaderConfig, SyntheticClassify, SyntheticClassifyConfig,
 };
+use folo_nn::Module;
 use folo_nn::optim::OptimKind;
 use std::sync::Arc;
 
@@ -94,6 +95,36 @@ fn trainer_averages_repeats_and_checks_its_input() {
         assert!(ClassifyTrainer::new(model(), bad, &data).is_err());
     }
     assert!(evaluate_classifier(&model(), &data).is_err(), "still in training mode");
+}
+
+#[test]
+fn a_loop_of_steps_trains_like_train_epoch() {
+    let source = loader(&["circle", "triangle"]).source().clone();
+    // Updates of two batches, so the third of an epoch waits for its end.
+    let data = ClassifyLoader::new(source, ClassifyLoaderConfig::val(2, 64)).unwrap();
+    let mut cfg = config(2);
+    (cfg.fit.ema, cfg.fit.nominal_batch) = (true, 4);
+    let trainer = || ClassifyTrainer::new(model(), cfg, &data).unwrap();
+    let (mut whole, mut steps) = (trainer(), trainer());
+    for epoch in 0..2 {
+        whole.train_epoch(&data).unwrap();
+        for batch in data.epoch(epoch) {
+            steps.train_step(&batch.unwrap()).unwrap();
+        }
+        steps.end_epoch().unwrap();
+    }
+    let weights = |m: &FoloClassifier| f32v(&m.head.linear.weight);
+    let averaged = steps
+        .with_averaged(|m| {
+            assert!(!m.is_training());
+            Ok(weights(m))
+        })
+        .unwrap();
+    assert!(steps.model().is_training());
+    assert_ne!(averaged, weights(steps.model()));
+    for trainer in [whole, steps] {
+        assert_eq!(weights(&trainer.into_model().unwrap()), averaged);
+    }
 }
 
 #[test]

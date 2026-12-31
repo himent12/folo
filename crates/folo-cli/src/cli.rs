@@ -215,7 +215,7 @@ define_args! {
     /// `folo train`. Mirrors `TrainConfig` in docs/API.md (plus the docs/MODEL.md §8.1 recipe keys).
     #[command(group(clap::ArgGroup::new("input").required(true).multiple(true).args(["data", "resume"])))]
     pub struct TrainArgs {
-        @enum_def(task: TaskArg = TaskArg::Detect, "What the model learns. `segment` and `pose` read YOLO datasets with polygons or keypoints and take fewer of these\nflags (docs/CLI.md, Segmentation and pose)."),
+        @enum_def(task: TaskArg = TaskArg::Detect, "What the model learns. `segment`, `pose` and `obb` read YOLO datasets with polygons, keypoints or rotated boxes,\nand `classify` a folder of images per class. All take fewer of these flags (docs/CLI.md)."),
         @opt(data: String, "Dataset: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or VOC .xml."),
         @enum_def(format: FormatArg = FormatArg::Auto, "Format of --data: auto (detect from the files), or yolo / coco / voc for a folder that has multiple."),
         @arg(model: String, [long, visible_alias = "arch", default_value = "folo-n"], "Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).\nUse --weights for published models. A local .folo file also starts a fine-tune."),
