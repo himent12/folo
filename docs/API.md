@@ -691,7 +691,7 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
                                // `folo train` CLI and `folo-vision::TrainConfig` also accept local multi-GPU specs `gpu:0,1,...`
                                // and `gpu:all` (stored as `gpu:0,1,...` in `config.json` and checkpoints; `folo serve` runs
                                // accept single-device `auto` | `cpu` | `gpu:<n>` or `hybrid`)
-  "optimizer": "auto",         // auto | sgd | adamw | musgd (rule 7: AdamW at 5e-4 + LLRD on ViT backbones, else MuSGD at 0.012 on folo2-* from scratch and 0.01 otherwise; docs/MODEL.md §8.2 & §11.5)
+  "optimizer": "auto",         // auto | sgd | adamw | musgd (rule 7: AdamW at 5e-4 + LLRD on ViT and ConvNeXt backbones, else MuSGD at 0.012 on folo2-* from scratch and 0.01 otherwise; docs/MODEL.md §8.2 & §11.5)
   "lr0": 0.01, "weights": null, // or a model id to fine-tune from (a published name such as "folo-n" too);
                                // the run then trains the weights' architecture, whatever `arch` says
   "cos_lr"?: false,            // optional cosine decay override (omitted when null/unset)

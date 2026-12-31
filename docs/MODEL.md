@@ -50,7 +50,7 @@ Conventions used throughout:
 | **SEBF / W2 / DFL-CGR / DFL-Rank** | `--fusion sebf\|w2`, `--score dfl-cgr\|dfl-cgr-diou\|dfl-loop\|dfl-rank`, `--iou-alpha` (`0.5`), `--iou-rank-blend` | Student-t (`ν = 3`) IRLS exclusive-ownership fusion (`sebf`) or exact closed-form 2-Wasserstein Gaussian box barycenter (`w2`); confidence-gated repulsion (`dfl-cgr`/`dfl-cgr-diou`), 4-round neighbor message passing (`dfl-loop`), 12-unit learned readout (`dfl-rank`), and IoU quality score fusion (`iou_alpha` / `iou_rank_blend`) | §9.4, §11.4 |
 | **DIoU-NMS / Soft-NMS** | `NmsConfig.nms_kind` (`{"kind": "diou" \| "soft_linear" \| "soft_gaussian"}`; default `standard`) | center-distance-aware DIoU-NMS (`IoU − ρ²/c² > iou`) or score-decaying Linear / Gaussian Soft-NMS (`sigma = 0.5`) | §9.3 |
 | **int8 CPU** | `folo quantize`, `--precision int8` (opt-in; default `f32`) | post-training CPU int8 backbone/neck for both `folo-*` and `folo2-*` (`version: 2` per-channel C4 grids, per-part concat decoupling, direct `u8` stem `q8::stem_u8` / `SPD(2×2)` `stem_spd12_u8`, sensitivity-selected `f32_convs`; head stays `f32`) | §9.6 |
-| **FOLO v2-Iso & frontier** | `FoloV2Model` / `FoloV2Config` (`folo2-n/s/m/l/x`, opt-in `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`, `mhc_neck`, `vit_backbone`) | clean-sheet `ceil16`-aligned detector family (`StemV2`, `WsQARepConv3x3`, `FoloBlock`, `HyperContext`, `FullPadGate`, `LazyAlignHead`, `PeakSuppress`) plus opt-in wide-P5 scaling, `HyperContext` DW `5×5` spatial PE, P4 `AreaAttentionBlock`, P5 `AifiBlock` stack (`1..=4`), `BirkhoffNeckMix`, `LoopedFdrHead` (`fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`), and hybrid Windowed+Global ViT + Spatial Tuning Adapter backbones (`VitStaBackbone`: `dinov2_s`, `dinov2_s_reg4`, `vit_t`) | §11 |
+| **FOLO v2-Iso & frontier** | `FoloV2Model` / `FoloV2Config` (`folo2-n/s/m/l/x`, opt-in `wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers`, `fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`, `mhc_neck`, `vit_backbone`, `sta_rich`, `convnext_backbone`) | clean-sheet `ceil16`-aligned detector family (`StemV2`, `WsQARepConv3x3`, `FoloBlock`, `HyperContext`, `FullPadGate`, `LazyAlignHead`, `PeakSuppress`) plus opt-in wide-P5 scaling, `HyperContext` DW `5×5` spatial PE, P4 `AreaAttentionBlock`, P5 `AifiBlock` stack (`1..=4`), `BirkhoffNeckMix`, `LoopedFdrHead` (`fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`), and hybrid Windowed+Global ViT + Spatial Tuning Adapter backbones (`VitStaBackbone`: `dinov2_s`, `dinov2_s_reg4`, `vit_t`; `sta_rich` refines its detail stream) or a hierarchical ConvNeXt backbone (`ConvNeXtBackbone`: `convnext_t`, `convnext_s`, `convnext_b`) | §11 |
 
 ## 1. Design rationale
 
@@ -976,6 +976,8 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `v2_fdr_loops` | none | `folo2-*` only: optional `usize` (`0..=8`) override for `FoloV2Config.fdr_loops` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_aifi_layers` | none | `folo2-*` only: optional `usize` (`0..=4`) override for `FoloV2Config.aifi_layers` (§11.1; rejected on `folo-*`) |
 | `v2_vit_backbone` | none | `folo2-*` only: optional `"dinov2_s"`, `"dinov2_s_reg4"`, `"dinov2_b"`, `"dinov2_b_reg4"`, `"dinov2_l_reg4"`, or `"vit_t"` override for `FoloV2Config.vit_backbone` (§11.7; rejected on `folo-*` and incompatible with `spec < 3` or CNN-backbone-only `v2_wide_p5` / `v2_spatial_pe` / `v2_area_attn` / `v2_aifi_layers`) |
+| `v2_sta_rich` | none | `folo2-*` only: optional `bool` override for `FoloV2Config.sta_rich`, the Rich-STA refinement of the ViT detail stream (§11.7; `true` requires a ViT backbone) |
+| `v2_convnext_backbone` | none | `folo2-*` only: optional `"convnext_t"`, `"convnext_s"` or `"convnext_b"` override for `FoloV2Config.convnext_backbone` (§11.8; rejected on `folo-*`, incompatible with `spec < 3`, `v2_vit_backbone`, `v2_sta_rich` and the CNN-backbone-only options) |
 | `v2_sparse_refine_k` | none | `folo2-*` only: optional `usize` (`0` or `16..=512`, e.g. `300`) override for `FoloV2Config.sparse_refine_k` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_sparse_refine_layers` | none | `folo2-*` only: optional `usize` (`0..=4`, e.g. `2`) override for `FoloV2Config.sparse_refine_layers` (§11.1, §11.4; rejected on `folo-*`) |
 | `v2_sparse_refine_iter` | none | `folo2-*` only: optional `bool` override for `FoloV2Config.sparse_refine_iter` enabling iterative per-layer 9-point box re-sampling in `SparseQueryRefiner` (§11.1, §11.4; requires `sparse_refine_k ∈ 16..=512` and `sparse_refine_layers ∈ 2..=4`) |
@@ -992,7 +994,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `save_every_steps` | 0 | opt-in mid-epoch snapshot & progress log cadence in global optimizer steps (`0` disables, omitted from serialized config); when `> 0`, emits a `log` progress line and atomically writes `weights/step.folo` (live + optional `ema.*` weights, `folo.kind = "weights"`, `folo.epoch`, `folo.step`) at multiples of `save_every_steps` before the last batch of an epoch (§8.3) |
 | `keep_last_epochs` | 0 | opt-in rolling retention count in `0..=100` (`0` disables, omitted from serialized config); when `> 0`, writes unfused `weights/epoch_NNN.folo` snapshots (`folo.kind = "weights"`, `folo.fused = "false"`, 1-based `folo.epoch`, epoch `folo.metrics`, live + optional `ema.*` weights, excluding `ema.__*` / `optim.*` / `sched.*` / `distill_adapter.*` / `aux_head.*`) off the training thread from the already-downloaded host checkpoint tensors and prunes older `epoch_<digits>.folo` snapshots for SWA model soups (§8.7) |
 | `repeat_factor_t` | 0.0 | opt-in class-balanced Repeat-Factor Sampling threshold `t ∈ [0.0, 1.0]` (Gupta et al. 2019; `0` disables with zero overhead and is omitted from serialized config); oversamples images containing rare classes (`r_c = max(1, sqrt(t / f_c))`, `r_i = max_{c ∈ i} r_c`) inside the training `DataLoader` with a constant per-epoch sample count so `batches_per_epoch`, LR schedules, and `--resume` stay exact (docs/DATA.md) |
-| `grad_checkpoint` | false | opt-in per-block activation (gradient) checkpointing for `VitStaBackbone` during training (§11.7; omitted from serialized config when `false`, no-op on CNN / v1 models, never saved in inference `ModelConfig`); saves only block inputs and rematerializes each `VitBlock` during backward (~60% peak live VRAM reduction at ~+25% step time, reflected in `--batch auto` footprint estimation) |
+| `grad_checkpoint` | false | opt-in per-block activation (gradient) checkpointing for `VitStaBackbone` and `ConvNeXtBackbone` during training (§11.7, §11.8; omitted from serialized config when `false`, no-op on CNN / v1 models, never saved in inference `ModelConfig`); saves only block inputs and rematerializes each `VitBlock` or `ConvNeXtBlock` during backward (~60% peak live VRAM reduction at ~+25% step time measured on ViT, reflected in `--batch auto` footprint estimation) |
 | `lora_rank` | 0 | rank of the adapters of a LoRA fine-tuning run (§8.10), `0..=1024`; `0` trains the whole model |
 | `lora_alpha` | 16.0 | strength of the adapters: their product is scaled by `lora_alpha / lora_rank` |
 | `lora_target` | `"backbone_and_neck"` | which layers get adapters: `"backbone_and_neck"`, `"attention_qkv_proj"`, `"all_linear"`, `"all_conv1x1"` or `{"custom_patterns": ["neck", "backbone.*.cv1.conv"]}` |
@@ -1029,6 +1031,19 @@ block index across all groups. For 12 blocks the decay exponents are 13 for embe
 12 for `block0`, 1 for `block11` and 0 for the final norm and adapters. Nested CNN names such as
 `backbone.psa.block0` retain their stage depth. Unrecognized backbone parameters keep the flat multiplier.
 
+ConvNeXt parameters (`cnx_*`) follow the layer groups of the official ConvNeXt fine-tuning code, where three
+consecutive stage-2 blocks share a depth. With `n` stage-2 blocks, so that `D = 4 + n / 3`:
+
+| Depth | `convnext_backbone` modules |
+|---|---|
+| 0 | `cnx_stem` |
+| 1 | `cnx_stage0` |
+| 2 | `cnx_down1`, `cnx_stage1` |
+| 3 | `cnx_down2` |
+| `3 + ⌊j / 3⌋` | `cnx_stage2.block<j>` |
+| `3 + n / 3` | `cnx_down3`, `cnx_stage3` |
+| `4 + n / 3` | `cnx_norm`, `cnx_p2` to `cnx_p5` |
+
 When `--weights` matches the target detector's family and scale, the trainer inherits the source BatchNorm
 epsilon (`bn_eps`), even if the class count changes. This keeps the same denominator `√(running_var + ε)`
 when folding transferred layers for evaluation. BatchNorm momentum keeps its training default of `0.03`.
@@ -1047,20 +1062,21 @@ and the recipe in `folo.train` so resume can restore the same grouping and sched
 Effective weight decay: `wd = weight_decay · batch · accumulate / nbs`.
 
 `auto` (rule 7):
-- For FOLO v2 ViT+STA runs (`v2_vit_backbone` set directly or inherited from `--weights`): **AdamW** with `lr0 = 5e-4`
+- For FOLO v2 ViT+STA and ConvNeXt runs (`v2_vit_backbone` or `v2_convnext_backbone`, set directly or inherited from
+  `--weights`): **AdamW** with `lr0 = 5e-4`
   (`folo_nn::optim::AUTO_VIT_LR0`), `β1 = 0.9` (`AUTO_VIT_MOMENTUM`), `warmup_bias_lr = 0.0` (`AUTO_VIT_WARMUP_BIAS_LR`),
   `weight_decay = 0.05` (`AUTO_VIT_WEIGHT_DECAY`, clearing SGD `decoupled_wd`/`cautious_wd` flags automatically), and
   default differential backbone LR `backbone_lr_scale = 0.5` (`AUTO_VIT_BACKBONE_LR_SCALE`) with layer-wise decay
   `backbone_layer_decay = 0.85` (`AUTO_VIT_BACKBONE_LAYER_DECAY`) whenever both are left at `1.0` (explicit overrides on
   `weight_decay`, `wd_eff`, `backbone_lr_scale`, or `backbone_layer_decay` are respected).
-- For all CNN runs (`v2_vit_backbone = None`): identical to rule 6 — MuSGD (below) with `lr0 = 0.012`
+- For all runs with the native CNN backbone: identical to rule 6 — MuSGD (below) with `lr0 = 0.012`
   (`folo_nn::optim::AUTO_V2_SCRATCH_LR0`) for FOLO v2 (`folo2-*`) runs trained from scratch and `lr0 = 0.01` for all
   other runs (v1 `folo-*` runs and any transfer fine-tune), with `momentum = 0.937` and `warmup_bias_lr = 0.1` for every
   run, short or long; from scratch with the step weights `muon = sgd = 0.5` (`folo_nn::optim::AUTO_MUSGD_SCRATCH_WEIGHTS`,
   the defaults of Ultralytics' `MuSGD` class), from pretrained weights with `musgd.muon` / `musgd.sgd` (default 0.2 / 1.0,
   the reference trainer's). Whether a run starts from weights is `TrainConfig.transfer`, which the trainer sets from
   `--weights` and stores with the run, so a resume resolves the same. An explicit `sgd`/`adamw`/`musgd` uses `lr0`,
-  `momentum`, `warmup_bias_lr` and `musgd.*` as given. Rule 6 is rule 7 without the ViT AdamW branch; rule 5 is rule 6
+  `momentum`, `warmup_bias_lr` and `musgd.*` as given. Rule 6 is rule 7 without the ViT and ConvNeXt AdamW branch; rule 5 is rule 6
   with `lr0 = 0.01` for every run; rule 4 is rule 5 with `musgd.*` for every run.
 
 Why the step weights (docs/notes/hill/r2-learn.md): from scratch 0.5 / 0.5 trains folo-n on the COCO proxy to AP 0.1234
@@ -1082,8 +1098,8 @@ Rule 3: `iterations = ceil(N_train / max(batch, nbs)) · epochs`. If `iterations
 `lr0 = max(round(0.002 · 5 / (4 + nc), 6), 0.001)` and `β1 = 0.9` (e.g. 0.00125 for `nc = 4`, 0.001 from `nc = 6`
 on, so 0.001 for `nc = 80`). In both cases `warmup_bias_lr = 0.0`.
 
-`TrainConfig.auto_rule` (current: 7) versions this rule: rule 7 adds automatic ViT AdamW + LLRD resolution when
-`v2_vit_backbone` is active; rule 6 is rule 5 with `lr0 = 0.012` (`AUTO_V2_SCRATCH_LR0`)
+`TrainConfig.auto_rule` (current: 7) versions this rule: rule 7 adds automatic AdamW + LLRD resolution when
+`v2_vit_backbone` or `v2_convnext_backbone` is active; rule 6 is rule 5 with `lr0 = 0.012` (`AUTO_V2_SCRATCH_LR0`)
 for FOLO v2 (`folo2-*`) runs trained from scratch (`transfer = false`, see §11.5; v1 `folo-*` runs and `folo2-*`
 transfer runs keep `lr0 = 0.01`); rules 5, 4 and 3 are the above; rule 2 picks SGD (`lr0 = 0.01`,
 `momentum = 0.9`) instead of MuSGD for long runs; rule 1 is rule 2 without the AdamW floor. On the COCO proxy of
@@ -2411,7 +2427,7 @@ ch(base) = max(1, ceil(min(base, max_channels) · width / 16)) · 16
 `head = O2m`, `iou_head = false`, `spd_stem = true`, `plus = false`, `fullpad = true`, `mal_bias_prior = false`,
 `fdr_loops = 0` (`0..=8`, omitted on serde when `0`), `mhc_neck = false` (omitted on serde when `false`),
 `wide_p5 = false`, `spatial_pe = false`, `area_attn = false`, `aifi_layers = 0` (`0..=4`), `fdr_cls_ctx = false`,
-`fdr_edge_sample = false` (requires `fdr_loops > 0` when `true`), `vit_backbone = None`, `sparse_refine_k = 0` (`0` or `16..=512`), `sparse_refine_layers = 0` (`0..=4`), `sparse_refine_iter = false` (requires `sparse_refine_k > 0` and `sparse_refine_layers >= 2`)
+`fdr_edge_sample = false` (requires `fdr_loops > 0` when `true`), `vit_backbone = None`, `sta_rich = false` (requires `vit_backbone`), `convnext_backbone = None` (excludes `vit_backbone`), `sparse_refine_k = 0` (`0` or `16..=512`), `sparse_refine_layers = 0` (`0..=4`), `sparse_refine_iter = false` (requires `sparse_refine_k > 0` and `sparse_refine_layers >= 2`)
 (all frontier extensions opt-in and omitted on serde when default so existing `spec: 2` and `spec: 3` `.folo`
 files stay bit-identical), `bn_eps = 1e-3`, and `bn_momentum = 0.03`. Setting `plus = true` (`v2-Plus`) adds `+1`
 `WsQARepConv3x3` layer to `bb_m` (`stage3`/`stage4`), `stage5_m` (`stage5`), `out3_m` (`neck.out3`), and `out5_m`
@@ -2676,14 +2692,14 @@ checkpoints keep their stored config via `TrainConfig::default()`, and every key
    SGD/MuSGD runs (`Auto`, `Sgd`, `Musgd`; omitted automatically when `optimizer = adamw`, which keeps `0.0005`
    standard AdamW decay). Because `weight_decay` is set directly (`wd_eff = None`), standard §8.2 batch scaling and
    `--set weight_decay=...` overrides continue to work normally.
-6. **`auto_rule = 7` (`AUTO_V2_SCRATCH_LR0 = 0.012` on CNN, `AUTO_VIT_LR0 = 5e-4` AdamW + LLRD on ViT):** under
-   `optimizer = auto`, ViT-backbone `folo2-*` runs resolve to AdamW (`lr0 = 5e-4`, `β1 = 0.9`, `wd = 0.05`,
+6. **`auto_rule = 7` (`AUTO_V2_SCRATCH_LR0 = 0.012` on CNN, `AUTO_VIT_LR0 = 5e-4` AdamW + LLRD on ViT and ConvNeXt):** under
+   `optimizer = auto`, `folo2-*` runs with a ViT or ConvNeXt backbone resolve to AdamW (`lr0 = 5e-4`, `β1 = 0.9`, `wd = 0.05`,
    `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`), CNN `folo2-*` runs trained from scratch (`transfer = false`)
    resolve to MuSGD `lr0 = 0.012` (step weights `0.5 / 0.5`), transfer fine-tuning (`transfer = true`) and v1 (`folo-*`)
    runs keep MuSGD `lr0 = 0.01`, and `auto_rule <= 6` checkpoints keep their historical rule bit-exactly.
 
 **First-class zero-teacher recipes (`TrainRecipe` / `folo train --recipe`):**
-`TrainConfig::for_recipe(arch, recipe)` exposes three pure zero-teacher presets (no external teacher weights or VFM banks):
+`TrainConfig::for_recipe(arch, recipe)` exposes four pure zero-teacher presets (no external teacher weights or VFM banks):
 - `Standard` (default): exact `TrainConfig::for_arch(arch)` defaults on both `folo-*` and `folo2-*`.
 - `Frontier` (`folo2-*` only): enables `v2_fdr_loops = 2`, `v2_fdr_cls_ctx = true`, `v2_fdr_edge_sample = true`,
   `v2_mhc_neck = true`, `v2_iou_head = true`, `v2_fullpad = true`, `v2_sparse_refine_k = 300`,
@@ -2693,8 +2709,16 @@ checkpoints keep their stored config via `TrainConfig::default()`, and every key
   `multi_scale_interval = 16`, `keep_last_epochs = 5`, `ema_mode = Power`, and cosine LR (`cos_lr = true`,
   `lr_schedule = Cosine`).
 - `Vit` (`folo2-*` only): everything in `Frontier` plus scale-matched `v2_vit_backbone` (`vit_t` for `n`/`s`,
-  `dinov2_s_reg4` for `m`/`l`/`x`), `grad_checkpoint = true`, and `optimizer = Auto` (auto-resolving AdamW + LLRD under
-  `auto_rule = 7`). Explicit CLI flags and `--set` overrides always apply after the recipe.
+  `dinov2_s_reg4` for `m`/`l`/`x`), `v2_sta_rich = true`, `grad_checkpoint = true`, and `optimizer = Auto`
+  (auto-resolving AdamW + LLRD under `auto_rule = 7`). Larger backbones that suit a scale
+  (`TrainRecipe::vit_backbones_for_scale`): `dinov2_s_reg4` on `n`/`s`, `dinov2_b_reg4` on `l`, `dinov2_b_reg4` and
+  `dinov2_l_reg4` on `x`. Choose one with `--set v2_vit_backbone=dinov2_b_reg4`, or start from `--weights` that have it.
+- `ConvNeXt` (`folo2-*` only, `--recipe convnext`): everything in `Frontier` plus a scale-matched
+  `v2_convnext_backbone` (`convnext_t` for `n`/`s`/`m`, `convnext_s` for `l`, `convnext_b` for `x`),
+  `grad_checkpoint = true`, and the same `optimizer = Auto` AdamW + LLRD as `Vit`. The optimizer settings are carried
+  over from the ViT recipe and are not tuned for ConvNeXt yet.
+
+Explicit CLI flags and `--set` overrides always apply after the recipe.
 
 *Empirical validation (RTX 4080 SUPER, AMP, pycocotools-exact COCOeval; zero extra inference parameters or FLOPs):*
 
@@ -2760,6 +2784,7 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
 | `folo2-s` + `vit_t` | 64, 256, 256, 384 | 128, 256, 384 | 9,877,680 | **9,076,240** | `< 9.50M` `yolo26s` budget |
 | `folo2-l` + `dinov2_s` | 128, 384, 384, 384 | 256, 384, 384 | 31,192,000 | **29,405,568** | `~29.4M` DEIMv2-L / RF-DETR-Base class |
 | `folo2-l` + `dinov2_s_reg4` | 128, 384, 384, 384 | 256, 384, 384 | 31,193,536 | **29,407,104** | `+1,536` params (4 register tokens) |
+| `folo2-l` + `dinov2_s_reg4` + `sta_rich` | 128, 384, 384, 384 | 256, 384, 384 | 31,426,528 | **29,638,224** | `+232,992` unfused params (Rich-STA) |
 | `folo2-l` + `dinov2_b` | 128, 384, 384, 384 | 256, 384, 384 | 96,536,176 | **94,749,232** | `~86M` Apache-2.0 DINOv2-Base backbone |
 | `folo2-l` + `dinov2_b_reg4` | 128, 384, 384, 384 | 256, 384, 384 | 96,539,248 | **94,752,304** | `+3,072` params (4 register tokens) |
 | `folo2-x` + `dinov2_l_reg4` | 160, 480, 480, 480 | 320, 480, 480 | 319,208,576 | **316,611,328** | `~304M` 24-block Apache-2.0 DINOv2-Large backbone |
@@ -2807,6 +2832,21 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
   `P4`, and `sta_p5_down` (depthwise `3×3` stride-2 Conv+BN with `Identity` activation, no SiLU) followed by
   `sta_p5_proj` (`1×1` Conv+BN+SiLU) produces `P5`. Spatial global average pooling of `P5` pairwise-averaged along
   channels produces `g_scene` (`[B, c9 / 2]` in `F32`) for `FullPadGate`.
+- **Rich-STA (`sta_rich`, `backbone.sta_rich.*`, [`vit_backbone/rich_sta.rs`](../crates/folo-vision/src/model/v2/vit_backbone/rich_sta.rs)):**
+  opt-in (`TrainConfig::v2_sta_rich`, on in `--recipe vit`, default `false` and omitted from JSON). The plain STA has one
+  strided convolution per level. Rich-STA refines its three detail maps and adds a gated path from stride 4 to stride 8:
+
+  ```text
+  Refine(x)        = x + γ ⊙ Conv1×1(2c → c)(SiLU(Conv1×1(c → 2c)(DWConv5×5(x))))         each Conv with BatchNorm
+  Inject(x4, x8)   = x8 + γ ⊙ sigmoid(Conv2d1×1(x8)) ⊙ Conv1×1(4·c4 → c8)(SPD(x4))
+  s4 = Refine(sta_s4);  s8 = Refine(Inject(s4, sta_s8(s4)));  s16 = Refine(sta_s16(s8))
+  ```
+
+  `SPD` is the lossless `2×2` space-to-depth, so the injection sees every stride-4 pixel. Each `γ` is a 1-D LayerScale
+  that starts at zero: turning `sta_rich` on for an existing ViT checkpoint changes no output until training moves `γ`,
+  and the seeded initialisation of every other tensor stays the same. `fuse()` folds the BatchNorms and `γ` into the
+  convolutions, so a fused model has no `γ` tensor. On `folo2-l` + `dinov2_s_reg4` it adds 231,120 fused parameters
+  (29,638,224 in total, +0.8%); §11.8 has its latency. Its accuracy on COCO and RF100-VL has not been measured yet.
 - **Per-block gradient checkpointing (`grad_checkpoint`):** opt-in training-only flag (`TrainConfig::grad_checkpoint` /
   `--set grad_checkpoint=true`, `VitStaBackbone::set_grad_checkpoint`, `FoloV2Model::set_grad_checkpoint`,
   `Detector::set_grad_checkpoint`; default `false`, omitted from serialized `TrainConfig` when `false`, never persisted
@@ -2842,3 +2882,85 @@ while keeping `n`/`s` identical to CNN `folo2-n/s` (preserving zero-adapter Box 
 - **Constraints:** `vit_backbone` requires `family = "folo2"`, `spec >= 3`, and rejects CNN-backbone-only extensions
   (`wide_p5`, `spatial_pe`, `area_attn`, `aifi_layers > 0`). CPU `int8` quantization (`folo quantize` / `set_int8`) and
   ONNX export currently target the CNN `BackboneV2` and return a clear unsupported error when `vit_backbone` is set.
+
+### 11.8 Hierarchical ConvNeXt backbone (`convnext_backbone`, `model/v2/convnext_backbone/`)
+
+Opt-in (`FoloV2Config::convnext_backbone`, `ModelConfig::convnext_backbone`, `TrainConfig::v2_convnext_backbone` /
+`--set v2_convnext_backbone=...`, `--recipe convnext`; default `None`, omitted from JSON). A plain ViT has one stride-16
+token grid, so its P2 and P3 lean on a small convolutional adapter. [`ConvNeXtBackbone`](../crates/folo-vision/src/model/v2/convnext_backbone/mod.rs)
+has pretrained stages at the native strides 4, 8, 16 and 32 and emits the same `[P2, P3, P4, P5]` pyramid and
+`g_scene` vector as the other backbones.
+
+| `convnext_backbone` | stage widths | stage depths | parameters | default source of [`scripts/convert_backbone.py`](../scripts/convert_backbone.py) (Apache-2.0) |
+|---|---|---|---:|---|
+| `"convnext_t"` | 96, 192, 384, 768 | 3, 3, 9, 3 | 27,820,128 | `timm/convnext_tiny.fb_in22k_ft_in1k_384` |
+| `"convnext_s"` | 96, 192, 384, 768 | 3, 3, 27, 3 | 49,454,688 | `timm/convnext_small.fb_in22k_ft_in1k_384` |
+| `"convnext_b"` | 128, 256, 512, 1024 | 3, 3, 27, 3 | 87,566,464 | `timm/convnext_base.fb_in22k_ft_in1k_384` |
+
+The parameters column counts the pretrained tensors, without the laterals. Neck widths and depths follow the ViT rule of
+§11.7. Whole detectors (`nc = 80`, `o2m`, `spec: 3`):
+
+| Configuration | unfused params | fused params |
+|---|---:|---:|
+| `folo2-s` + `convnext_t` | 32,020,016 | 31,219,024 |
+| `folo2-l` + `convnext_s` | 58,168,336 | 56,382,672 |
+| `folo2-x` + `convnext_b` | 100,776,512 | 98,180,800 |
+
+Forward latency of the fused models at `640×640`, batch 1, median of 8 (CPU) and 12 (GPU) interleaved rounds. The
+machine was an i7-1360P laptop with an Iris Xe GPU that ran other builds at the same time, so read the numbers as
+ratios:
+
+| Configuration | CPU `F32` | GPU `F16`, `ForwardPlans` |
+|---|---:|---:|
+| `folo2-s` (CNN) | 146 ms | 98 ms |
+| `folo2-s` + `convnext_t` | 991 ms | 547 ms |
+| `folo2-l` (CNN) | 474 ms | 489 ms |
+| `folo2-l` + `convnext_s` | 1,858 ms | 1,021 ms |
+| `folo2-l` + `dinov2_s_reg4` | 1,101 ms | 828 ms |
+| `folo2-l` + `dinov2_s_reg4` + `sta_rich` | 1,165 ms | 848 ms |
+
+**Architecture:**
+
+```text
+Block(x)  = x + γ ⊙ Linear(4d → d)(GELU(Linear(d → 4d)(LN(DWConv7×7(x)))))
+stem      = LN(Conv2d(3 → d0, 4×4, s = 4))
+stage k   = Block repeated depth[k] times;   down k = Conv2d(d(k−1) → dk, 2×2, s = 2)(LN(x))
+P2..P4    = Conv1×1(LN(stage k)), with the LN of the next downsampler;   P5 = Conv1×1(cnx_norm(stage 3))
+```
+
+- Tokens stay channels-last `F32` between the operations. LayerNorm (`eps = 1e-6`), the residual sum and the LayerScale
+  `γ` (1-D, initialised at `1e-6`) run in `F32`. The convolutions and the two linear layers run in `F16` under autocast
+  and in `F16` inference.
+- GELU is the tanh approximation, like everywhere in FOLO. The published weights were trained with the exact `erf` form.
+  With `facebook/convnext-tiny-224` on one synthetic `224×224` image, FOLO's features differ from HuggingFace
+  `transformers` with tanh GELU by at most `2.3e-6` (relative L2), and from the original with exact GELU by `0.06%` at
+  P2 and `0.9%` at P5.
+- The laterals `cnx_p2` to `cnx_p5` (`1×1` Conv+BN+SiLU) map the stages to the neck widths. Each reads the features
+  behind the LayerNorm that the pretrained network applies to them anyway, so no level needs an extra norm.
+- Tensor names under `backbone.`: `cnx_stem.{conv,norm}`, `cnx_down<1..3>.{norm,conv}`,
+  `cnx_stage<k>.block<j>.{dwconv,norm,pwconv1,pwconv2,gamma}`, `cnx_norm`, `cnx_p<2..5>`. The no-weight-decay `bn` group
+  takes the norms and every 1-D `gamma`. Learning-rate depths: §8.1.
+- There is no stochastic depth.
+
+**Training from pretrained weights:**
+
+```sh
+python scripts/convert_backbone.py --backbone convnext_s --scale l --output convnext_s.folo
+folo train --data coco.yaml --recipe convnext --weights convnext_s.folo      # trains folo2-l
+```
+
+`--weights` takes the scale from the file, so pass `--scale` to the converter and leave `--model` out.
+
+The converter accepts the HuggingFace `transformers` and the `timm` tensor names, folds the ImageNet normalisation into
+the stem, and stops when a source tensor is missing, unexpected or has another shape. `--weights` then loads all backbone
+tensors; the laterals, neck and head start fresh. `optimizer = auto` resolves as for ViT runs (§8.2). With `--amp`, expect
+the loss scale to drop and the first few updates to be skipped (§8.8): in flat image areas the gradients of the
+pretrained stem and first stage are too large for `F16` at the initial scale. In one run it fell from 65,536 to 1,024.
+
+**Constraints:** requires `spec >= 3` and excludes `vit_backbone`, `sta_rich`, `wide_p5`, `spatial_pe`, `area_attn` and
+`aifi_layers`. ONNX export works in `F32` and `F16`. CPU `int8` quantization is not supported. Detection accuracy on
+COCO and RF100-VL has not been measured yet.
+
+`--recipe convnext` turns on the sparse query refiner, like `frontier` and `vit`, and ONNX export refuses models that
+have it (§11.4). For a model to export, train with `--set v2_sparse_refine_k=0 --set v2_sparse_refine_layers=0
+--set sparse_aux_gain=0 --set sparse_cdn_gain=0`.

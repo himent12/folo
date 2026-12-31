@@ -124,6 +124,13 @@ jobs:
           fi
           echo "FOLO_ONNX_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
           echo "FOLO_ONNX_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: test the pretrained weight converter
+        if: matrix.os == 'linux' && matrix.shard == 'engine'
+        shell: bash
+        run: |
+          # Require NumPy here: without it the test module is skipped.
+          "$FOLO_ONNX_PYTHON" -c "import numpy"
+          bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s scripts -p "test_convert_backbone.py" -v
       # The maintainers' self-hosted Windows host has an unstable CPU that occasionally crashes rustc
       # (0xc0000005 / 0xc000001d / 0xc0000409); docs/CI.md. tools/ci-retry.sh retries a step once there, and only when
       # its output shows one of those crash codes: compile errors and failing or flaky tests are never retried.

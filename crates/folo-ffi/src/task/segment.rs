@@ -4,15 +4,15 @@ use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_data::dataset::seg::BitMask;
 use folo_nn::io::{FoloFile, Purpose};
+use folo_vision::Result;
 use folo_vision::segment::{self, SegDetection, SegOutput, SegPredictConfig};
-use folo_vision::{Detector, Result};
 use rayon::prelude::*;
 use serde_json::json;
 
-use super::{Report, Source, TaskHandle, TaskNet};
+use super::{About, BoxSettings, RESULT_BYTES, Source, TaskHandle, TaskNet};
 use crate::error::{FfiError, FfiResult};
 use crate::options::TaskOptions;
-use crate::results::{BOX_BYTES, ENVELOPE_BYTES, Json, write_box};
+use crate::results::{BOX_BYTES, Json, write_box};
 use crate::types::{
     FoloDetection, FoloMask, FoloMaskFormat, FoloSegmentModel, FoloSegmentResult, HandleTable, StagedMasks,
     alloc_segment_result,
@@ -39,8 +39,12 @@ impl TaskNet for segment::FoloSegmentModel {
         segment::FoloSegmentModel::fuse(self)
     }
 
-    fn detector(&self) -> &Detector {
-        &self.detector
+    fn about(&self) -> Result<About> {
+        Ok(About::on_detector(&self.detector, Self::TASK))
+    }
+
+    fn is_fused(&self) -> bool {
+        self.detector.is_fused()
     }
 
     fn forward(&self, input: &Tensor) -> Result<SegOutput> {
@@ -49,11 +53,11 @@ impl TaskNet for segment::FoloSegmentModel {
 
     fn finish(
         &self,
-        out: &SegOutput,
+        out: SegOutput,
         lb: Letterbox,
         cfg: &SegPredictConfig,
     ) -> Result<Vec<Vec<SegDetection>>> {
-        segment::postprocess(out, &[lb], cfg)
+        segment::postprocess(&out, &[lb], cfg)
     }
 }
 
@@ -128,7 +132,7 @@ pub(crate) fn predict_segment(
 ) -> FfiResult<*mut FoloSegmentResult> {
     let cfg = opts.segment()?;
     let format = opts.mask_format.unwrap_or(FoloMaskFormat::Bits);
-    handle.predict(source, opts, &cfg, |model, mut found| {
+    handle.predict(source, opts.call(), &cfg, |_, mut found| {
         let start = std::time::Instant::now();
         let ([width, height], objects) = (found.size, &found.objects);
         let staged = stage_masks(objects, format)?;
@@ -136,13 +140,12 @@ pub(crate) fn predict_segment(
         let packing = start.elapsed().as_secs_f64() * 1e3;
         found.timing = folo_vision::Timing::new(t.preprocess_ms, t.inference_ms, t.postprocess_ms + packing);
 
-        let report = Report::fields(&model.detector, found.imgsz, &cfg.nms, Some(cfg.mask_threshold))?;
         let object_bytes = BOX_BYTES + MASK_BYTES;
-        let mut out = Json::with_capacity(ENVELOPE_BYTES + report.len() + objects.len() * object_bytes);
+        let mut out = Json::with_capacity(RESULT_BYTES + objects.len() * object_bytes);
         out.field("{\"image\":", &json!({ "width": width, "height": height }))?;
         out.text(",\"boxes\":[");
         out.list(objects.iter().zip(&staged.masks), |out, (d, m)| {
-            write_box(out, &d.detection, model.detector.classes())?;
+            write_box(out, &d.detection, &handle.about.classes)?;
             out.field(",\"mask\":{\"x\":", &m.x)?;
             out.field(",\"y\":", &m.y)?;
             out.field(",\"width\":", &m.width)?;
@@ -155,12 +158,11 @@ pub(crate) fn predict_segment(
             out.text("}");
             Ok(())
         })?;
-        out.field("],\"timing\":", &found.timing.to_api())?;
-        out.text(",");
-        out.text(&report);
-        out.text("}");
+        out.text("]");
+        let settings = BoxSettings::new(found.imgsz, &cfg.nms, Some(cfg.mask_threshold));
+        let json = handle.close(out, &found.timing, &settings)?;
         let detections = objects.iter().map(|d| FoloDetection::from(&d.detection)).collect();
-        Ok(alloc_segment_result(found.size, detections, staged, found.timing, out.finish()?))
+        Ok(alloc_segment_result(found.size, detections, staged, found.timing, json))
     })
 }
 

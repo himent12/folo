@@ -627,7 +627,15 @@ fn is_no_decay_scale(name: &str, t: &Tensor) -> bool {
         && leaf.is_some_and(|l| {
             matches!(
                 l,
-                "gamma_id" | "alpha_raw" | "step_gamma" | "mix_logits" | "gamma1" | "gamma2" | "ls1" | "ls2"
+                "gamma_id"
+                    | "alpha_raw"
+                    | "step_gamma"
+                    | "mix_logits"
+                    | "gamma"
+                    | "gamma1"
+                    | "gamma2"
+                    | "ls1"
+                    | "ls2"
             ) || l.starts_with("iter_gamma")
         });
     let is_token_embed = matches!(leaf, Some("pos_embed" | "register_tokens"));
@@ -640,7 +648,7 @@ pub struct StandardGroups {
     /// Weights that get weight decay.
     pub decay: Vec<(String, Tensor)>,
     /// Normalisation γ (`BatchNorm2d`, `GroupNorm`, `LayerNorm`, `RmsNorm`), 1-D scale/gate parameters
-    /// (`gamma_id`, `alpha_raw`, `step_gamma`, `mix_logits`, `gamma1`, `gamma2`, `ls1`, `ls2`,
+    /// (`gamma_id`, `alpha_raw`, `step_gamma`, `mix_logits`, `gamma`, `gamma1`, `gamma2`, `ls1`, `ls2`,
     /// `iter_gamma*`), ViT positional/register embeddings (`pos_embed`, `register_tokens`),
     /// `ManifoldHyperConnect`/`DynamicRouter` routing biases and gates, and `DiffMultiHeadAttention`
     /// `lambda_*` vectors with no weight decay.

@@ -4,6 +4,7 @@ use folo_core::{DType, Tensor, no_grad};
 use folo_nn::Module;
 
 use super::*;
+use crate::model::blocks::Fuse;
 use crate::test_util::{f32v, max_abs_diff};
 
 fn tiny_spec(num_register_tokens: usize) -> VitBackboneSpec {

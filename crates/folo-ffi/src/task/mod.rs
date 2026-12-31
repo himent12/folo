@@ -1,18 +1,24 @@
-//! Models with a head beside the detector's: what segmentation (`segment.rs`) and pose (`pose.rs`) share. That is
-//! loading, the network input made straight from the caller's pixels, timing, and `folo_model_inspect_task`.
+//! Models of a task other than detection: segmentation (`segment.rs`), pose (`pose.rs`), classification
+//! (`classify.rs`) and oriented boxes (`obb.rs`). They share loading, the network input made straight from the
+//! caller's pixels, timing, the fields that all results report, and `folo_model_inspect_task`.
 
+mod classify;
+mod obb;
 mod pose;
 mod segment;
 
+pub(crate) use classify::{CLASSIFY_MODELS, classify_info_json, predict_classify};
+pub(crate) use obb::{OBB_MODELS, obb_info_json, predict_obb};
 pub(crate) use pose::{POSE_MODELS, pose_info_json, predict_pose};
 pub(crate) use segment::{SEGMENT_MODELS, predict_segment, segment_info_json};
 
-use std::ffi::c_char;
+use std::ffi::{CString, c_char};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use folo_core::{Tensor, no_grad};
+use folo_core::cpu::take_buffer;
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::{Image, Letterbox, LetterboxOptions};
 use folo_nn::Module;
 use folo_nn::io::safetensors::Container;
@@ -27,24 +33,55 @@ use crate::device::{adapter_name, resolve_target, tensor_core_info};
 use crate::error::{
     FfiError, FfiResult, alloc_owned_cstring, check_non_empty_path, lock_unpoisoned, to_json, validate_imgsz,
 };
-use crate::options::{LoadOptions, TaskOptions};
+use crate::ingest::Frame;
+use crate::options::LoadOptions;
+use crate::results::{ENVELOPE_BYTES, Json};
+use crate::types::HandleTable;
+
+/// Bytes reserved for a result's JSON around its objects.
+const RESULT_BYTES: usize = 2 * ENVELOPE_BYTES;
+
+/// What a model's file says about it.
+pub(crate) struct About {
+    arch: String,
+    classes: Vec<String>,
+    /// The input size to run it at.
+    imgsz: u32,
+    in_channels: usize,
+}
+
+impl About {
+    /// For a detector with a further head.
+    fn on_detector(det: &Detector, task: &str) -> Self {
+        About {
+            arch: format!("{}-{task}", det.arch()),
+            classes: det.classes().to_vec(),
+            imgsz: det.imgsz(),
+            in_channels: det.in_channels(),
+        }
+    }
+}
 
 /// A model whose `.folo` file has a `folo.task` of its own.
 pub(crate) trait TaskNet: Module + Sized {
     /// `folo.task`.
     const TASK: &'static str;
+    /// Whether the network sees the central square of an image. The others see all of it, with padding.
+    const CENTRAL_SQUARE: bool = false;
     /// What the network returns, what it finds in an image, and the settings for getting from one to the other.
     type Output;
     type Found;
     type Settings;
 
     fn read(file: &FoloFile) -> folo_vision::Result<Self>;
+    fn about(&self) -> folo_vision::Result<About>;
+    fn is_fused(&self) -> bool;
     fn fuse(&mut self) -> folo_vision::Result<()>;
-    fn detector(&self) -> &Detector;
     fn forward(&self, input: &Tensor) -> folo_vision::Result<Self::Output>;
+    /// What was found in each image of the batch.
     fn finish(
         &self,
-        out: &Self::Output,
+        out: Self::Output,
         letterbox: Letterbox,
         settings: &Self::Settings,
     ) -> folo_vision::Result<Vec<Vec<Self::Found>>>;
@@ -53,6 +90,9 @@ pub(crate) trait TaskNet: Module + Sized {
 /// A loaded model. Calls on one handle take turns.
 pub(crate) struct TaskHandle<M> {
     model: Mutex<M>,
+    about: About,
+    device: Device,
+    dtype: DType,
     /// Input size without an `imgsz` option.
     imgsz: u32,
     precision_fallback: Option<String>,
@@ -60,8 +100,15 @@ pub(crate) struct TaskHandle<M> {
 
 /// Where the pixels of a call come from.
 pub(crate) enum Source<'a> {
-    Pixels(ImageView<'a>),
+    Pixels(Frame<'a>),
     File(&'a Path),
+}
+
+/// Options that every task takes.
+#[derive(Clone, Copy)]
+pub(crate) struct CallOptions {
+    pub(crate) imgsz: Option<u32>,
+    pub(crate) detailed_timing: bool,
 }
 
 /// What one call found, and how.
@@ -72,8 +119,16 @@ pub(crate) struct Found<T> {
     pub(crate) imgsz: u32,
 }
 
-/// Loads a fused model onto the device that `opts` ask for.
-pub(crate) fn open<M: TaskNet>(path: &Path, opts: &LoadOptions) -> FfiResult<TaskHandle<M>> {
+/// Loads a fused model onto the device that `opts` ask for, and registers it.
+pub(crate) fn load<M: TaskNet, C>(
+    table: &HandleTable<TaskHandle<M>, C>,
+    path: &Path,
+    opts: &LoadOptions,
+) -> FfiResult<*mut C> {
+    table.insert(open(path, opts)?)
+}
+
+fn open<M: TaskNet>(path: &Path, opts: &LoadOptions) -> FfiResult<TaskHandle<M>> {
     check_non_empty_path(path, "model_path")?;
     let target = resolve_target(opts.device_spec(), opts.requested_precision()?, opts.tensor_cores)?;
     if target.int8 {
@@ -90,28 +145,33 @@ pub(crate) fn open<M: TaskNet>(path: &Path, opts: &LoadOptions) -> FfiResult<Tas
         return Err(bad(format!("this file holds a `{task}` model, not a `{}` model", M::TASK)));
     }
     let mut model = M::read(&file).map_err(|e| bad(e.summary()))?;
-    if !model.detector().is_fused() {
+    let about = model.about().map_err(FfiError::from_vision)?;
+    if !model.is_fused() {
         model.fuse().map_err(FfiError::from_vision)?;
     }
-    model.to_device(target.device).map_err(FfiError::from_nn)?;
-    model.to_dtype(target.precision.dtype()).map_err(FfiError::from_nn)?;
-    let imgsz = opts.imgsz.unwrap_or(model.detector().imgsz());
+    let (device, dtype) = (target.device, target.precision.dtype());
+    model.to_device(device).map_err(FfiError::from_nn)?;
+    model.to_dtype(dtype).map_err(FfiError::from_nn)?;
+    let imgsz = opts.imgsz.unwrap_or(about.imgsz);
     validate_imgsz(imgsz, "imgsz")?;
-    Ok(TaskHandle { model: Mutex::new(model), imgsz, precision_fallback: target.precision_fallback })
+    let precision_fallback = target.precision_fallback;
+    Ok(TaskHandle { model: Mutex::new(model), about, device, dtype, imgsz, precision_fallback })
 }
 
 /// The network input of one frame, read from where its pixels are.
 fn network_input(
     view: ImageView<'_>,
     imgsz: u32,
-    det: &Detector,
+    device: Device,
+    dtype: DType,
 ) -> folo_vision::Result<(Tensor, Letterbox)> {
     let lb = Letterbox::compute(view.width(), view.height(), imgsz, imgsz, &LetterboxOptions::default());
     let side = imgsz as usize;
-    let mut planes = vec![0f32; 3 * side * side];
+    // The cache that takes this buffer back when the tensor is dropped. A new buffer per call would fill it up.
+    let mut planes = take_buffer(3 * side * side);
     view.letterbox_planar(&lb, &mut planes);
     let input = Tensor::from_vec(planes, [1, 3, side, side])?;
-    Ok((input.to_device(det.device())?.to_dtype(det.dtype())?, lb))
+    Ok((input.to_device(device)?.to_dtype(dtype)?, lb))
 }
 
 impl<M: TaskNet> TaskHandle<M> {
@@ -119,26 +179,27 @@ impl<M: TaskNet> TaskHandle<M> {
     pub(crate) fn predict<T>(
         &self,
         source: Source<'_>,
-        opts: &TaskOptions,
+        opts: CallOptions,
         settings: &M::Settings,
         stage: impl FnOnce(&M, Found<M::Found>) -> FfiResult<T>,
     ) -> FfiResult<T> {
         let start = Instant::now();
         let decoded: Image;
-        let view = match source {
-            Source::Pixels(view) => view,
+        let frame = match source {
+            Source::Pixels(frame) => frame,
             Source::File(path) => {
                 check_non_empty_path(path, "image_path")?;
                 decoded = folo_data::read_image(path).map_err(FfiError::from_data)?;
                 (&decoded).into()
             }
         };
+        let view = if M::CENTRAL_SQUARE { frame.central_square() } else { frame }.view()?;
         let decode_ms = start.elapsed().as_secs_f64() * 1e3;
 
         // Waiting for another call's turn is not part of the timing, as for detectors.
         let model = lock_unpoisoned(&self.model);
         let imgsz = opts.imgsz.unwrap_or(self.imgsz);
-        let device = model.detector().device();
+        let (device, dtype) = (self.device, self.dtype);
         let _guard = no_grad();
         let mut stage_start = Instant::now();
         let mut lap = |wait: bool| -> folo_vision::Result<f64> {
@@ -149,13 +210,13 @@ impl<M: TaskNet> TaskHandle<M> {
             Ok((now - std::mem::replace(&mut stage_start, now)).as_secs_f64() * 1e3)
         };
         let mut run = || {
-            let (input, letterbox) = network_input(view, imgsz, model.detector())?;
+            let (input, letterbox) = network_input(view, imgsz, device, dtype)?;
             let pre = lap(true)?;
             let out = model.forward(&input)?;
             let inference = lap(true)?;
-            let objects = model.finish(&out, letterbox, settings)?.pop().expect("one image");
+            let objects = model.finish(out, letterbox, settings)?.pop().expect("one image");
             let timing = Timing::new(decode_ms + pre, inference, lap(false)?);
-            Ok(Found { size: [view.width(), view.height()], objects, timing, imgsz })
+            Ok(Found { size: frame.size(), objects, timing, imgsz })
         };
         let found = run().map_err(FfiError::from_vision)?;
         stage(&model, found)
@@ -163,36 +224,39 @@ impl<M: TaskNet> TaskHandle<M> {
 
     /// Model metadata, with the fields of `extra` added.
     fn info_json(&self, extra: impl FnOnce(&M) -> Value) -> FfiResult<String> {
-        let model = lock_unpoisoned(&self.model);
-        let det = model.detector();
-        let (tensor_cores, tensor_cores_status) = tensor_core_info(det.device());
+        let About { arch, classes, imgsz, in_channels } = &self.about;
+        let (tensor_cores, tensor_cores_status) = tensor_core_info(self.device);
         let mut info = json!({
-            "arch": format!("{}-{}", det.arch(), M::TASK), "family": format!("folo-{}", M::TASK),
-            "task": M::TASK, "device": det.device().to_string(), "adapter": adapter_name(det.device()),
-            "tensor_cores": tensor_cores, "precision": det.dtype().to_string(),
-            "precision_fallback": self.precision_fallback, "imgsz": self.imgsz, "model_imgsz": det.imgsz(),
-            "in_channels": det.in_channels(), "num_classes": det.num_classes(), "classes": det.classes(),
+            "arch": arch, "family": format!("folo-{}", M::TASK), "task": M::TASK,
+            "device": self.device.to_string(), "adapter": adapter_name(self.device),
+            "tensor_cores": tensor_cores, "precision": self.dtype.to_string(),
+            "precision_fallback": self.precision_fallback, "imgsz": self.imgsz, "model_imgsz": imgsz,
+            "in_channels": in_channels, "num_classes": classes.len(), "classes": classes,
         });
         if let Some(status) = tensor_cores_status {
             info["tensor_cores_status"] = json!(status);
         }
-        if let (Value::Object(info), Value::Object(extra)) = (&mut info, extra(&model)) {
+        if let (Value::Object(info), Value::Object(extra)) = (&mut info, extra(&lock_unpoisoned(&self.model)))
+        {
             info.extend(extra);
         }
         to_json(&info)
     }
+
+    /// Appends the fields that close every result: `timing`, `device`, `precision` and the settings in use.
+    fn close(&self, mut out: Json, timing: &Timing, effective: &impl Serialize) -> FfiResult<CString> {
+        out.field(",\"timing\":", &timing.to_api())?;
+        out.field(",\"device\":", &self.device.to_string())?;
+        out.field(",\"precision\":", &self.dtype.to_string())?;
+        out.field(",\"effective\":", effective)?;
+        out.text("}");
+        out.finish()
+    }
 }
 
-/// The settings a result reports: `device`, `precision` and `effective`.
+/// The settings that detectors with a further head report as `effective`.
 #[derive(Serialize)]
-struct Report {
-    device: String,
-    precision: String,
-    effective: Effective,
-}
-
-#[derive(Serialize)]
-struct Effective {
+struct BoxSettings {
     imgsz: u32,
     conf: f32,
     iou: f32,
@@ -204,27 +268,18 @@ struct Effective {
     mask_threshold: Option<f32>,
 }
 
-impl Report {
-    /// The fields without the braces around them.
-    fn fields(det: &Detector, imgsz: u32, nms: &NmsConfig, mask_threshold: Option<f32>) -> FfiResult<String> {
-        let report = Report {
-            device: det.device().to_string(),
-            precision: det.dtype().to_string(),
-            effective: Effective {
-                imgsz,
-                conf: nms.conf,
-                iou: nms.iou,
-                max_det: nms.max_det,
-                nms_kind: if nms.nms_kind == NmsKind::Diou { "diou" } else { "standard" },
-                multi_label: nms.multi_label,
-                conf_inclusive: nms.conf_inclusive,
-                mask_threshold,
-            },
-        };
-        let mut json = to_json(&report)?;
-        json.pop();
-        json.remove(0);
-        Ok(json)
+impl BoxSettings {
+    fn new(imgsz: u32, nms: &NmsConfig, mask_threshold: Option<f32>) -> Self {
+        BoxSettings {
+            imgsz,
+            conf: nms.conf,
+            iou: nms.iou,
+            max_det: nms.max_det,
+            nms_kind: if nms.nms_kind == NmsKind::Diou { "diou" } else { "standard" },
+            multi_label: nms.multi_label,
+            conf_inclusive: nms.conf_inclusive,
+            mask_threshold,
+        }
     }
 }
 
@@ -234,4 +289,30 @@ pub(crate) fn inspect_task(path: &Path) -> FfiResult<*mut c_char> {
     let header = Container::read_header(path).map_err(FfiError::from_nn)?;
     let meta = FileMetadata::from_map(&header.metadata.unwrap_or_default()).map_err(FfiError::from_nn)?;
     alloc_owned_cstring(meta.task().as_str().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_core::cpu::recycle_buffer;
+
+    use super::*;
+
+    #[test]
+    fn a_call_reuses_the_input_buffer_of_the_one_before() {
+        const SIDE: usize = 160;
+        let mut old = take_buffer(3 * SIDE * SIDE);
+        old.fill(f32::NAN);
+        let address = old.as_ptr();
+        recycle_buffer(old);
+
+        // A wide image, so that part of the input is padding.
+        let img = Image::new(200, 50, [255, 0, 51]);
+        let view = Frame::from(&img).view().unwrap();
+        let (input, _) = network_input(view, SIDE as u32, Device::Cpu, DType::F32).unwrap();
+        let values = input.to_vec::<f32>().unwrap();
+        assert!(values.iter().all(|v| (0.0..=1.0).contains(v)), "old contents are left");
+        drop(input);
+        let back = take_buffer(3 * SIDE * SIDE);
+        assert_eq!(back.as_ptr(), address);
+    }
 }

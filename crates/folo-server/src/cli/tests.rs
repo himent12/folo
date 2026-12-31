@@ -427,6 +427,9 @@ fn folo2_recorded_recipe_pins_only_legacy_differences() {
     let mut vit_base = base();
     push_set(&mut vit_base, "v2_vit_backbone", "dinov2_s_reg4");
     let vit_base = refresh_cli(vit_base);
+    let mut cnx_base = base();
+    push_set(&mut cnx_base, "v2_convnext_backbone", "convnext_s");
+    assert!(with_auto_rule(cnx_base, &c, Some(6)).cli.ends_with("--set auto_rule=6"));
     assert!(with_auto_rule(vit_base.clone(), &c, Some(6)).cli.ends_with("--set auto_rule=6"));
     // Transfer from `--weights` never elides rule 5/6 (weights can carry a ViT backbone).
     let xfer_cmd = train_command(&c, "D:/coco", DatasetFormat::Coco, Some("vit.folo"));
@@ -445,11 +448,16 @@ fn folo2_recorded_recipe_pins_only_legacy_differences() {
             folo_vision::TrainRecipe::Vit,
             &[
                 "v2_vit_backbone=dinov2_s_reg4",
+                "v2_sta_rich=true",
                 "grad_checkpoint=true",
                 "weight_decay=0.05",
                 "backbone_lr_scale=0.5",
                 "backbone_layer_decay=0.85",
             ][..],
+        ),
+        (
+            folo_vision::TrainRecipe::ConvNeXt,
+            &["v2_convnext_backbone=convnext_s", "grad_checkpoint=true", "weight_decay=0.05"][..],
         ),
     ] {
         let rec = folo_vision::TrainConfig::for_recipe("folo2-l", recipe).unwrap();

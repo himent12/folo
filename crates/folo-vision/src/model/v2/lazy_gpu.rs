@@ -8,7 +8,7 @@
 use std::hash::{Hash, Hasher};
 
 use folo_core::{ClassSites, Tensor, no_grad};
-use folo_nn::{Activation, Conv2d, ConvBnAct, Error, Forward, Module, Result, TensorKind};
+use folo_nn::{Activation, Conv2d, ConvBnAct, Error, Forward, LayerNorm, Module, Result, TensorKind};
 
 use super::blocks::{FoloBlock, WsQARepConv3x3};
 use super::fdr::LoopedFdrHead;
@@ -40,6 +40,10 @@ fn hash_cba(h: &mut FnvHasher, c: &ConvBnAct) {
     hash_act(h, c.act);
     c.bn.is_some().hash(h);
     hash_conv2d(h, &c.conv);
+}
+
+fn hash_layer_norm(h: &mut FnvHasher, n: &LayerNorm) {
+    (n.epsilon().to_bits(), n.weight.is_some(), n.bias.is_some()).hash(h);
 }
 
 fn hash_rep(h: &mut FnvHasher, r: &WsQARepConv3x3) {
@@ -246,6 +250,31 @@ impl FoloV2Model {
                 ] {
                     hash_cba(&mut s, c);
                 }
+                vit.sta_rich.is_some().hash(&mut s);
+                if let Some(r) = &vit.sta_rich {
+                    for b in [&r.s4, &r.s8, &r.s16] {
+                        [&b.dw, &b.expand, &b.project].into_iter().for_each(|c| hash_cba(&mut s, c));
+                        b.gamma.is_some().hash(&mut s);
+                    }
+                    hash_cba(&mut s, &r.inject.proj);
+                    hash_conv2d(&mut s, &r.inject.gate);
+                    r.inject.gamma.is_some().hash(&mut s);
+                }
+            }
+            super::V2Backbone::ConvNeXt(cnx) => {
+                2u8.hash(&mut s);
+                (cnx.spec.dims, cnx.spec.depths, cnx.out_channels).hash(&mut s);
+                for p in std::iter::once(&cnx.stem).chain(&cnx.downs) {
+                    hash_conv2d(&mut s, &p.conv);
+                    hash_layer_norm(&mut s, &p.norm);
+                }
+                for blk in cnx.stages.iter().flat_map(|st| st.items()) {
+                    blk.dim.hash(&mut s);
+                    hash_conv2d(&mut s, &blk.dwconv);
+                    hash_layer_norm(&mut s, &blk.norm);
+                }
+                hash_layer_norm(&mut s, &cnx.norm);
+                cnx.laterals.iter().for_each(|c| hash_cba(&mut s, c));
             }
         }
         for c in [&n.p2_proj, &n.down3, &n.down4] {

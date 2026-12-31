@@ -92,6 +92,7 @@ const OTHER_VALUES: &str = r#"{
     "v2_plus": true, "v2_iou_head": true, "v2_spd_stem": true, "v2_fullpad": true, "v2_fdr_loops": 2,
     "v2_mhc_neck": true, "v2_wide_p5": true, "v2_spatial_pe": true, "v2_area_attn": true, "v2_aifi_layers": 2,
     "v2_fdr_cls_ctx": true, "v2_fdr_edge_sample": true, "v2_vit_backbone": "dinov2_s_reg4",
+    "v2_convnext_backbone": "convnext_t", "v2_sta_rich": true,
     "v2_sparse_refine_k": 300, "v2_sparse_refine_layers": 2, "v2_sparse_refine_iter": true,
     "sparse_aux_gain": 0.5, "sparse_cdn_gain": 0.75, "sparse_cdn_groups": 3, "transfer_match_classes": true,
     "transfer_bias_lr_cap": 0.05, "save_every_steps": 50, "keep_last_epochs": 5, "repeat_factor_t": 0.01,
@@ -186,19 +187,24 @@ fn server_cli_commands_repeat_the_documented_recipes() {
     }
 }
 
-/// `auto` rule 7 replaces untouched defaults for a ViT backbone, so a pin must not turn one into a choice.
+/// `auto` rule 7 replaces untouched defaults for a ViT or ConvNeXt backbone, so a pin must not turn one into a choice.
 #[test]
-fn server_cli_commands_keep_what_auto_chooses_for_a_vit() {
-    let dir = TestDir::new("cli-repeat-vit");
-    let mut base = TrainConfig::for_arch("folo2-n");
-    base.v2_vit_backbone = Some("dinov2_s_reg4".into());
+fn server_cli_commands_keep_what_auto_chooses_for_a_pretrained_backbone() {
+    let dir = TestDir::new("cli-repeat-backbone");
+    let mut vit = TrainConfig::for_arch("folo2-n");
+    let mut convnext = vit.clone();
+    vit.v2_vit_backbone = Some("dinov2_s_reg4".into());
+    convnext.v2_convnext_backbone = Some("convnext_t".into());
     // The default decay of folo2 runs was 0.0005 once.
     for (weight_decay, chosen, effective) in
         [(0.004, false, 0.05), (0.0005, false, 0.05), (0.01, false, 0.01), (0.0005, true, 0.0005)]
     {
-        for backbone in [(1.0, 1.0, false), (1.0, 1.0, true), (0.7, 1.0, false)] {
+        for (base, lr) in [&vit, &convnext]
+            .into_iter()
+            .flat_map(|b| [(1.0, 1.0, false), (1.0, 1.0, true), (0.7, 1.0, false)].map(|lr| (b, lr)))
+        {
             let mut want = TrainConfig { weight_decay, weight_decay_explicit: chosen, ..base.clone() };
-            (want.backbone_lr_scale, want.backbone_layer_decay, want.backbone_lr_explicit) = backbone;
+            (want.backbone_lr_scale, want.backbone_layer_decay, want.backbone_lr_explicit) = lr;
             let (cmd, got) = repeat(&dir, &want, &other_api_config(), None);
             let resolved = want.resolved_train(1000, 3);
             assert!((resolved.weight_decay - effective).abs() < 1e-12, "{}", resolved.weight_decay);

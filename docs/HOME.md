@@ -332,7 +332,7 @@ The [Omni CLI](CLI.md#unified-vision-world-models-folo-omni) supports both repla
 | [OMNI](OMNI.md) | Unified Vision + World models (`folo-omni`), bidirectional bridges, Object-Aware MPC, benchmarks |
 | [DATA](DATA.md) | Dataset formats, augmentation, curation, and the data loader |
 | [WASM](WASM.md) | FOLO in the browser: build, JS API, WebGPU & SIMD128 performance |
-| [FFI](FFI.md) | Native C99/C++ ABI shared library (`folo-ffi`): detection, segmentation, pose, profiling, tracking, export |
+| [FFI](FFI.md) | Native C99/C++ ABI shared library (`folo-ffi`): detection, segmentation, pose, classification, oriented boxes, profiling, tracking, export |
 | [PYTHON](PYTHON.md) | Native Python SDK (`python/folo`): zero-dep `ctypes` binding over `folo-ffi`, optional NumPy/Pillow interop |
 | [DOCKER](DOCKER.md) | The container image: Studio and the API, training, NVIDIA, AMD and Intel GPUs |
 | [CORE](CORE.md) | `folo-core` in depth: tensors, CPU/SIMD/INT8 kernels, autograd |

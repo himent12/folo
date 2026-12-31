@@ -105,6 +105,35 @@ class CFoloPoseResult(ctypes.Structure):
     ]
 
 
+class CFoloClassScore(ctypes.Structure):
+    """Matches ``struct FoloClassScore`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [("class_id", _c_u32), ("score", _c_f32), ("name", _c_cp)]
+
+
+class CFoloClassifyResult(ctypes.Structure):
+    """Matches ``struct FoloClassifyResult`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("width", _c_u32), ("height", _c_u32), ("top", ctypes.POINTER(CFoloClassScore)), ("num_top", _c_sz),
+        ("scores", ctypes.POINTER(_c_f32)), ("num_classes", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
+    ]
+
+
+class CFoloObbDetection(ctypes.Structure):
+    """Matches ``struct FoloObbDetection`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("cx", _c_f32), ("cy", _c_f32), ("w", _c_f32), ("h", _c_f32), ("angle", _c_f32),
+        ("corners", _c_f32 * 8), ("score", _c_f32), ("class_id", _c_u32),
+    ]
+
+
+class CFoloObbResult(ctypes.Structure):
+    """Matches ``struct FoloObbResult`` in ``crates/folo-ffi/include/folo.h``."""
+    _fields_ = [
+        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloObbDetection)),
+        ("num_detections", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
+    ]
+
+
 def _platform_lib_name() -> str:
     return {"win32": "folo_ffi.dll", "darwin": "libfolo_ffi.dylib"}.get(sys.platform, "libfolo_ffi.so")
 
@@ -207,8 +236,10 @@ class FoloLib:
             ctypes.POINTER(CFoloPrediction), ctypes.POINTER(CFoloBatchPrediction), ctypes.POINTER(CFoloTrackList),
         )
         p_seg, p_pose = ctypes.POINTER(CFoloSegmentResult), ctypes.POINTER(CFoloPoseResult)
+        p_cls, p_obb = ctypes.POINTER(CFoloClassifyResult), ctypes.POINTER(CFoloObbResult)
         pp_pred, pp_batch, pp_trk = ctypes.POINTER(p_pred), ctypes.POINTER(p_batch), ctypes.POINTER(p_trk)
         pp_seg, pp_pose = ctypes.POINTER(p_seg), ctypes.POINTER(p_pose)
+        pp_cls, pp_obb = ctypes.POINTER(p_cls), ctypes.POINTER(p_obb)
         specs = (
             ("folo_abi_version", [], u32), ("folo_version", [], cp),
             ("folo_last_error", [], cp), ("folo_last_error_code", [], cp),
@@ -234,6 +265,12 @@ class FoloLib:
             ("folo_pose_load", [cp, cp, p_vp], i32), ("folo_pose_info_json", [vp, p_vp], i32),
             ("folo_pose_free", [vp], None), ("folo_pose_predict_image", [vp, p_img, cp, pp_pose], i32),
             ("folo_pose_predict_file", [vp, cp, cp, pp_pose], i32), ("folo_pose_result_free", [p_pose], None),
+            ("folo_classify_load", [cp, cp, p_vp], i32), ("folo_classify_info_json", [vp, p_vp], i32),
+            ("folo_classify_free", [vp], None), ("folo_classify_predict_image", [vp, p_img, cp, pp_cls], i32),
+            ("folo_classify_predict_file", [vp, cp, cp, pp_cls], i32), ("folo_classify_result_free", [p_cls], None),
+            ("folo_obb_load", [cp, cp, p_vp], i32), ("folo_obb_info_json", [vp, p_vp], i32),
+            ("folo_obb_free", [vp], None), ("folo_obb_predict_image", [vp, p_img, cp, pp_obb], i32),
+            ("folo_obb_predict_file", [vp, cp, cp, pp_obb], i32), ("folo_obb_result_free", [p_obb], None),
             ("folo_tracker_new_kind", [i32, cp, p_vp], i32),
             ("folo_tracker_update_pixels", [vp, p_det, sz, p_img, pp_trk], i32),
         )

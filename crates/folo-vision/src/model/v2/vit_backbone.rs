@@ -19,16 +19,19 @@ use folo_nn::{
 };
 
 mod block;
+mod rich_sta;
 mod spec;
 mod window;
 
 pub use block::VitBlock;
+pub use rich_sta::{RichSta, RichStaBlock, RichStaInject};
 pub use spec::VitBackboneSpec;
 use window::{WindowPlan, cached_window_mask, new_window_mask_cache, promote_lru};
 pub use window::{build_window_attn_mask, resolve_window_grid};
 
+use super::token_ops::{align_input_dtype, layer_norm_f32, scene_vector};
 use super::{active_attn_dtype, to_dtype_if_needed, to_f32};
-use crate::model::blocks::{Fuse, Init, impl_fuse};
+use crate::model::blocks::{Init, impl_fuse};
 use crate::model::init::LayerInit;
 
 /// LayerNorm epsilon matching DINOv2 (`1e-6`).
@@ -64,25 +67,13 @@ pub fn build_bilinear_matrix_1d(src_len: usize, dst_len: usize) -> Vec<f32> {
     mat
 }
 
-fn align_input_dtype(x: &Tensor, target: DType) -> folo_core::Result<Tensor> {
-    let active_ac = folo_core::autocast_dtype().is_some() && folo_core::backend::computes_f16(x.device());
-    if x.dtype() != target && !active_ac { x.to_dtype(target) } else { Ok(x.clone()) }
-}
-
-fn layer_norm_f32(norm: &LayerNorm, x: &Tensor) -> Result<Tensor> {
-    Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-        let w = norm.weight.as_ref().map(|t| to_f32(t.clone())).transpose()?;
-        let b = norm.bias.as_ref().map(|t| to_f32(t.clone())).transpose()?;
-        x.layer_norm(w.as_ref(), b.as_ref(), norm.epsilon() as f32)
-    })?)
-}
-
 /// Windowed+Global Vision Transformer + Spatial Tuning Adapter (`VitStaBackbone`).
 ///
 /// Tensor / child names under `backbone.`:
 /// - ViT stream: `patch_embed`, `pos_embed`, optional `register_tokens`, `block0..block{depth-1}`, `norm`.
 /// - STA detail stream & pyramid projections: `sta_stem`, `sta_s4`, `sta_s8`, `sta_s16`,
 ///   `sta_p2_proj`, `sta_p3_proj`, `sta_p4_proj`, `sta_p5_down`, `sta_p5_proj`.
+/// - Optional Rich-STA refinement (`sta_rich = true`): `sta_rich.{s4, inject, s8, s16}`.
 pub struct VitStaBackbone {
     /// Active ViT + STA specification.
     pub spec: VitBackboneSpec,
@@ -114,6 +105,8 @@ pub struct VitStaBackbone {
     pub sta_p5_down: ConvBnAct,
     /// `Conv(dim → c_p5, 1×1)` projecting downsampled ViT P5 features into `NeckV2` P5 width.
     pub sta_p5_proj: ConvBnAct,
+    /// Optional residual refinement of the detail stream ([`super::FoloV2Config::sta_rich`]).
+    pub sta_rich: Option<Box<RichSta>>,
     /// Target output pyramid channels `[c_p2, c_p3, c_p4, c_p5]`.
     pub out_channels: [usize; 4],
     /// Opt-in per-block activation checkpointing during training (`is_grad_enabled()`).
@@ -186,10 +179,21 @@ impl VitStaBackbone {
             sta_p4_proj: i.conv(dim + cs16, c_p4, 1, 1),
             sta_p5_down: i.conv_with(dim, dim, 3, 2, dim, Activation::Identity),
             sta_p5_proj: i.conv(dim, c_p5, 1, 1),
+            sta_rich: None,
             out_channels,
             grad_checkpoint: false,
             interp_cache: RwLock::new(Vec::new()),
         })
+    }
+
+    /// Add the Rich-STA refinement with zero residual scales, drawing its weights from `init`.
+    pub fn with_rich_sta(mut self, init: &mut Init) -> Self {
+        self.add_rich_sta(&mut init.layers());
+        self
+    }
+
+    pub(super) fn add_rich_sta(&mut self, i: &mut LayerInit) {
+        self.sta_rich = Some(Box::new(RichSta::build(self.spec.sta_channels, i)));
     }
 
     /// Enable or disable per-block activation (gradient) checkpointing during training.
@@ -345,10 +349,20 @@ impl VitStaBackbone {
         // 3. Spatial Tuning Adapter (STA) detail stream on the input image.
         let sta_in = align_input_dtype(x, self.sta_stem.conv.weight.dtype())?;
         let s2 = self.sta_stem.forward(&sta_in)?;
-        let s4 = self.sta_s4.forward(&s2)?;
+        let rich = self.sta_rich.as_deref();
+        let mut s4 = self.sta_s4.forward(&s2)?;
         drop(s2);
-        let s8 = self.sta_s8.forward(&s4)?;
-        let s16 = self.sta_s16.forward(&s8)?;
+        if let Some(r) = rich {
+            s4 = r.s4.forward(&s4)?;
+        }
+        let mut s8 = self.sta_s8.forward(&s4)?;
+        if let Some(r) = rich {
+            s8 = r.s8.forward(&r.inject.forward(&s4, &s8)?)?;
+        }
+        let mut s16 = self.sta_s16.forward(&s8)?;
+        if let Some(r) = rich {
+            s16 = r.s16.forward(&s16)?;
+        }
 
         let p2 = self.sta_p2_proj.forward(&s4)?;
         drop(s4);
@@ -370,11 +384,7 @@ impl VitStaBackbone {
         drop(p5_down);
 
         // Global scene vector `g_scene: [B, c_p5 / 2]` in F32 for NeckV2 FullPadGate.
-        let c_p5 = self.out_channels[3];
-        let g_scene = folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-            let gap = to_f32(p5.clone())?.reshape([b, c_p5, (h / 32) * (w / 32)])?.mean(2, false)?;
-            gap.reshape([b, c_p5 / 2, 2])?.mean(2, false)
-        })?;
+        let g_scene = scene_vector(&p5)?;
         Ok((p2, p3, p4, p5, g_scene))
     }
 }
@@ -400,99 +410,16 @@ impl Module for VitStaBackbone {
         f("sta_p4_proj", &self.sta_p4_proj);
         f("sta_p5_down", &self.sta_p5_down);
         f("sta_p5_proj", &self.sta_p5_proj);
+        if let Some(r) = &self.sta_rich {
+            f("sta_rich", r.as_ref());
+        }
     }
 }
 
 impl_fuse!(
     VitStaBackbone => blocks, sta_stem, sta_s4, sta_s8, sta_s16,
-        sta_p2_proj, sta_p3_proj, sta_p4_proj, sta_p5_down, sta_p5_proj
+        sta_p2_proj, sta_p3_proj, sta_p4_proj, sta_p5_down, sta_p5_proj, sta_rich
 );
-
-/// Backbone of [`super::FoloV2Model`]: either the default CNN [`super::BackboneV2`] or the opt-in
-/// [`VitStaBackbone`] (`vit_backbone = Some(...)`).
-pub enum V2Backbone {
-    /// Default FOLO v2 CNN backbone (`StemV2`, `FoloBlock` stages 2–5, `SPPF`, `HyperContext`).
-    Cnn(Box<super::BackboneV2>),
-    /// Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone.
-    Vit(Box<VitStaBackbone>),
-}
-
-impl V2Backbone {
-    /// Borrow the CNN backbone if this model uses `BackboneV2`.
-    pub fn as_cnn(&self) -> Option<&super::BackboneV2> {
-        match self {
-            Self::Cnn(b) => Some(b),
-            Self::Vit(_) => None,
-        }
-    }
-
-    /// Mutably borrow the CNN backbone if this model uses `BackboneV2`.
-    pub fn as_cnn_mut(&mut self) -> Option<&mut super::BackboneV2> {
-        match self {
-            Self::Cnn(b) => Some(b),
-            Self::Vit(_) => None,
-        }
-    }
-
-    /// Borrow the CNN backbone (panics on a ViT-STA model).
-    pub fn cnn(&self) -> &super::BackboneV2 {
-        self.as_cnn().expect("expected CNN BackboneV2 (model uses vit_backbone)")
-    }
-
-    /// Mutably borrow the CNN backbone (panics on a ViT-STA model).
-    pub fn cnn_mut(&mut self) -> &mut super::BackboneV2 {
-        self.as_cnn_mut().expect("expected CNN BackboneV2 (model uses vit_backbone)")
-    }
-
-    /// Borrow the ViT + STA backbone if this model uses `vit_backbone`.
-    pub fn as_vit(&self) -> Option<&VitStaBackbone> {
-        match self {
-            Self::Cnn(_) => None,
-            Self::Vit(v) => Some(v),
-        }
-    }
-
-    /// Mutably borrow the ViT + STA backbone if this model uses `vit_backbone`.
-    pub fn as_vit_mut(&mut self) -> Option<&mut VitStaBackbone> {
-        match self {
-            Self::Cnn(_) => None,
-            Self::Vit(v) => Some(v),
-        }
-    }
-
-    /// Representative first backbone weight tensor (used to query the model's active device and dtype).
-    pub fn first_weight(&self) -> &Tensor {
-        match self {
-            Self::Cnn(b) => &b.stem.conv.conv.weight,
-            Self::Vit(v) => &v.patch_embed.weight,
-        }
-    }
-}
-
-impl Module for V2Backbone {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        match self {
-            Self::Cnn(b) => b.visit_tensors(f),
-            Self::Vit(v) => v.visit_tensors(f),
-        }
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Self::Cnn(b) => b.visit_children(f),
-            Self::Vit(v) => v.visit_children(f),
-        }
-    }
-}
-
-impl Fuse for V2Backbone {
-    fn fuse_(&mut self) -> Result<()> {
-        match self {
-            Self::Cnn(b) => b.fuse_(),
-            Self::Vit(v) => v.fuse_(),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests;

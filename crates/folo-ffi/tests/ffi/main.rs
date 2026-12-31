@@ -1,5 +1,6 @@
 //! Integration tests for `folo-ffi`: the header, soundness, parity with the engine, tracking, export, real models.
 
+mod classify_obb;
 mod header;
 mod predict;
 mod real_models;

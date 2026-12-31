@@ -686,6 +686,7 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
         (cfg.v2_fdr_cls_ctx, &mut mc.fdr_cls_ctx),
         (cfg.v2_fdr_edge_sample, &mut mc.fdr_edge_sample),
         (cfg.v2_sparse_refine_iter, &mut mc.sparse_refine_iter),
+        (cfg.v2_sta_rich, &mut mc.sta_rich),
     ] {
         if let Some(flag) = src {
             *dst = flag.then_some(true);
@@ -701,8 +702,14 @@ pub(crate) fn apply_v2_overrides(cfg: &TrainConfig, mc: &mut ModelConfig) {
             *dst = (n > 0).then_some(n as u32);
         }
     }
+    // A backbone named in the config replaces the other kind that a checkpoint may bring along.
     if let Some(vit) = &cfg.v2_vit_backbone {
         mc.vit_backbone = Some(vit.clone());
+        mc.convnext_backbone = None;
+    }
+    if let Some(cnx) = &cfg.v2_convnext_backbone {
+        mc.convnext_backbone = Some(cnx.clone());
+        (mc.vit_backbone, mc.sta_rich) = (None, None);
     }
     if cfg.v2_sparse_refine_k == Some(0) {
         mc.sparse_refine_layers = None;
@@ -770,12 +777,14 @@ pub(super) fn resolve_transfer_config(
                 cfg.cls_channels.get_or_insert(w);
             }
         }
-        if let Some(vit) = &src.vit_backbone
+        if cfg.v2_vit_backbone.is_none()
+            && cfg.v2_convnext_backbone.is_none()
             && cfg.is_v2()
             && src.is_v2()
             && src.scale == cfg.scale()?
         {
-            cfg.v2_vit_backbone.get_or_insert_with(|| vit.clone());
+            cfg.v2_vit_backbone.clone_from(&src.vit_backbone);
+            cfg.v2_convnext_backbone.clone_from(&src.convnext_backbone);
         }
     }
     Ok(file.and_then(|file| {
@@ -799,6 +808,8 @@ pub(super) fn resolve_transfer_config(
                 fdr_cls_ctx: src.fdr_cls_ctx,
                 fdr_edge_sample: src.fdr_edge_sample,
                 vit_backbone: src.vit_backbone.clone(),
+                convnext_backbone: src.convnext_backbone.clone(),
+                sta_rich: src.sta_rich,
                 sparse_refine_k: src.sparse_refine_k,
                 sparse_refine_layers: src.sparse_refine_layers,
                 sparse_refine_iter: src.sparse_refine_iter,

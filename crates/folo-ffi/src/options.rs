@@ -1,12 +1,13 @@
 //! Strict JSON option parsers for model loading, prediction, profiling, tracking, and export.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use folo_api::{InferencePreset, InferenceTask};
 use folo_vision::eval::validate_per_class_conf;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
 use folo_vision::model::HeadMode;
 use folo_vision::nms::{NmsConfig, NmsKind};
+use folo_vision::obb::ObbNmsConfig;
 pub(crate) use folo_vision::preset::bindings::MAX_MATRIX_NMS_CANDIDATES;
 use folo_vision::preset::bindings::{SnakeCase, deserialize_name};
 use folo_vision::preset::{
@@ -19,6 +20,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::device::RequestedPrecision;
 use crate::error::{FfiError, FfiResult, ensure_ffi, validate_imgsz};
+use crate::task::CallOptions;
 use crate::types::FoloMaskFormat;
 
 fn parse_options<'a, T: Deserialize<'a> + Default>(raw: Option<&'a str>, kind: &str) -> FfiResult<T> {
@@ -116,7 +118,7 @@ macro_rules! opt_structs {
 }
 
 opt_structs! {
-    /// Options accepted by `folo_detector_load`, `folo_segment_load` and `folo_pose_load`.
+    /// Options accepted by every `folo_*_load` function.
     LoadOptions { device: Option<String>, precision: Option<String>, imgsz: Option<u32>, tensor_cores: Option<bool> }
     /// Per-call prediction options accepted by `folo_detector_predict_*`.
     PredictOptions {
@@ -143,6 +145,13 @@ opt_structs! {
         @bool conf_inclusive, @bool detailed_timing,
         mask_threshold: Option<f32>, @de("opt_mask_format") mask_format: Option<FoloMaskFormat>, polygons: Option<bool>,
     }
+    /// Per-call options accepted by `folo_classify_predict_*`.
+    ClassifyOptions { top_k: Option<usize>, imgsz: Option<u32>, @bool detailed_timing }
+    /// Per-call options accepted by `folo_obb_predict_*`.
+    ObbOptions {
+        conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>, max_det: Option<usize>,
+        classes: Option<Vec<ClassRef>>, @bool agnostic_nms, @bool detailed_timing,
+    }
     /// Options accepted by `folo_tracker_new` and `folo_tracker_new_kind`: those of every tracker, then of BoT-SORT,
     /// then of OC-SORT.
     TrackerOptions {
@@ -157,6 +166,35 @@ opt_structs! {
     ExportOptions {
         imgsz: Option<u32>, batch: Option<usize>, @bool dynamic, @bool dynamic_batch, @bool dynamic_hw,
         @bool half, @bool project_neck, @bool decode, max_det: Option<usize>, @de("deserialize_name") head: Option<HeadMode>,
+    }
+}
+
+/// One entry of the `classes` option: a class id or a class name.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged, expecting = "expected a class id or a class name in `classes`")]
+pub(crate) enum ClassRef {
+    Id(u32),
+    Name(String),
+}
+
+impl ClassRef {
+    /// The id among a model's class names. An exact name wins over one in another letter case.
+    fn resolve(&self, names: &[String]) -> FfiResult<u32> {
+        let found = match self {
+            Self::Id(id) => Some(*id as usize).filter(|&id| id < names.len()),
+            Self::Name(name) => {
+                let exact = names.iter().position(|n| n == name);
+                exact.or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(name)))
+            }
+        };
+        found.map(|id| id as u32).ok_or_else(|| {
+            FfiError::invalid_config(match self {
+                Self::Id(id) => {
+                    format!("classes: the model has no class {id}, its ids are below {}", names.len())
+                }
+                Self::Name(name) => format!("classes: the model has no class named {name:?}"),
+            })
+        })
     }
 }
 
@@ -186,7 +224,8 @@ macro_rules! impl_parse_options {
     )*};
 }
 impl_parse_options!(
-    PredictOptions => "predict", ProfileOptions => "profile", TaskOptions => "predict", ExportOptions => "export",
+    PredictOptions => "predict", ProfileOptions => "profile", TaskOptions => "predict",
+    ClassifyOptions => "predict", ObbOptions => "predict", ExportOptions => "export",
 );
 
 impl TaskOptions {
@@ -237,6 +276,55 @@ impl TaskOptions {
             ],
         )?;
         self.nms()
+    }
+}
+
+macro_rules! impl_call_options {
+    ($($ty:ident),*) => {$(
+        impl $ty {
+            pub(crate) fn call(&self) -> CallOptions {
+                CallOptions { imgsz: self.imgsz, detailed_timing: self.detailed_timing }
+            }
+        }
+    )*};
+}
+impl_call_options!(TaskOptions, ClassifyOptions, ObbOptions);
+
+impl ClassifyOptions {
+    /// How many classes to name, for a model with `num_classes` of them.
+    pub(crate) fn top_k(&self, num_classes: usize) -> FfiResult<usize> {
+        let k = self.top_k.unwrap_or(5);
+        ensure_ffi!(k > 0, FfiError::invalid_config("top_k must be at least 1"));
+        if let Some(imgsz) = self.imgsz {
+            validate_imgsz(imgsz, "imgsz")?;
+        }
+        Ok(k.min(num_classes))
+    }
+}
+
+impl ObbOptions {
+    /// Rotated NMS, and the sorted ids of the only classes to look for, if any were asked for. An unknown class is an
+    /// error, so that a typo cannot pass for "none found".
+    pub(crate) fn resolve(&self, names: &[String]) -> FfiResult<(ObbNmsConfig, Option<Vec<u32>>)> {
+        let d = ObbNmsConfig::default();
+        let nms = ObbNmsConfig {
+            conf: self.conf.unwrap_or(d.conf),
+            iou: self.iou.unwrap_or(d.iou),
+            max_det: self.max_det.unwrap_or(d.max_det),
+            agnostic: self.agnostic_nms,
+            ..d
+        };
+        for (name, v) in [("conf", nms.conf), ("iou", nms.iou)] {
+            check_unit(name, v)?;
+        }
+        ensure_ffi!(nms.max_det > 0, FfiError::invalid_config("max_det must be at least 1"));
+        if let Some(imgsz) = self.imgsz {
+            validate_imgsz(imgsz, "imgsz")?;
+        }
+        let ids =
+            |list: &Vec<ClassRef>| list.iter().map(|c| c.resolve(names)).collect::<FfiResult<BTreeSet<_>>>();
+        let classes = self.classes.as_ref().map(ids).transpose()?;
+        Ok((nms, classes.map(|ids| ids.into_iter().collect())))
     }
 }
 
@@ -537,6 +625,68 @@ mod tests {
         }
         for raw in [r#"{"mask_format":"rle"}"#, r#"{"preset":"fast"}"#, r#"{"per_class_conf":{"0":2.0}}"#] {
             assert_eq!(TaskOptions::parse(Some(raw)).unwrap_err().status, FoloStatus::InvalidConfig, "{raw}");
+        }
+    }
+
+    #[test]
+    fn classify_options_limit_the_list_to_the_classes_of_the_model() {
+        let parse = |raw: &str| ClassifyOptions::parse(Some(raw)).unwrap();
+        for (raw, classes, want) in [
+            ("{}", 1000, 5),
+            ("{}", 3, 3),
+            (r#"{"top_k":null,"imgsz":null,"detailed_timing":null}"#, 9, 5),
+            (r#"{"top_k":1,"imgsz":96}"#, 9, 1),
+            (r#"{"top_k":4294967295}"#, 9, 9),
+        ] {
+            assert_eq!(parse(raw).top_k(classes).unwrap(), want, "{raw}");
+        }
+        for (raw, needle) in [(r#"{"top_k":0}"#, "top_k"), (r#"{"imgsz":225}"#, "imgsz")] {
+            let err = parse(raw).top_k(9).unwrap_err();
+            assert!(err.status == FoloStatus::InvalidConfig && err.message.contains(needle), "{raw}");
+        }
+        for raw in [r#"{"top_k":-1}"#, r#"{"top_k":2.5}"#, r#"{"conf":0.5}"#] {
+            let err = ClassifyOptions::parse(Some(raw)).unwrap_err();
+            assert_eq!(err.status, FoloStatus::InvalidConfig, "{raw}");
+        }
+    }
+
+    #[test]
+    fn obb_options_find_classes_by_id_and_by_name() {
+        let names = ["ship", "Ship", "7", "harbor"].map(String::from);
+        let resolve = |raw: &str| ObbOptions::parse(Some(raw))?.resolve(&names);
+        assert_eq!(ObbOptions::default().resolve(&names).unwrap(), (ObbNmsConfig::default(), None));
+        let raw = r#"{"conf":0.1,"iou":0.5,"max_det":7,"agnostic_nms":true,"classes":null}"#;
+        let nms = ObbNmsConfig { conf: 0.1, iou: 0.5, max_det: 7, agnostic: true, ..Default::default() };
+        assert_eq!(resolve(raw).unwrap(), (nms, None));
+
+        for (classes, want) in [
+            ("[]", vec![]),
+            ("[3,0,3]", vec![0, 3]),
+            // The exact name first, then the first one in another letter case.
+            (r#"["Ship"]"#, vec![1]),
+            (r#"["SHIP"]"#, vec![0]),
+            (r#"["HARBOR","ship",1,3]"#, vec![0, 1, 3]),
+            // A string is a name, also when it looks like an id.
+            (r#"["7"]"#, vec![2]),
+        ] {
+            assert_eq!(resolve(&format!(r#"{{"classes":{classes}}}"#)).unwrap().1, Some(want), "{classes}");
+        }
+        for (raw, needle) in [
+            (r#"{"classes":[4]}"#, "no class 4, its ids are below 4"),
+            (r#"{"classes":["ship","boat"]}"#, "no class named \"boat\""),
+            (r#"{"classes":[""]}"#, "no class named"),
+            (r#"{"classes":[-1]}"#, "a class id or a class name"),
+            (r#"{"classes":[0.5]}"#, "a class id or a class name"),
+            (r#"{"classes":"ship"}"#, "sequence"),
+            (r#"{"conf":1.5}"#, "conf"),
+            (r#"{"iou":-0.1}"#, "iou"),
+            (r#"{"max_det":0}"#, "max_det"),
+            (r#"{"imgsz":65}"#, "imgsz"),
+            (r#"{"multi_label":true}"#, "multi_label"),
+        ] {
+            let err = resolve(raw).unwrap_err();
+            assert_eq!(err.status, FoloStatus::InvalidConfig, "{raw}");
+            assert!(err.message.contains(needle), "{raw}: {}", err.message);
         }
     }
 }

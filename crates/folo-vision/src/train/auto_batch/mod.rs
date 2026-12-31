@@ -99,7 +99,7 @@ pub struct AutoBatchRequest {
     /// Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aux_head: bool,
-    /// Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT backbones.
+    /// Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT and ConvNeXt backbones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grad_checkpoint: bool,
     /// Whether `SparseQueryRefiner` intermediate-layer auxiliary supervision (`sparse_aux_gain > 0`) is enabled.

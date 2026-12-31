@@ -22,7 +22,8 @@ crate::util::delegate_methods! {
     /// Architecture recorded in a run's `config.json` / checkpoint (`arch`), `None` when unrecorded.
     pub fn recorded_arch(run_dir: &std::path::Path) -> Option<String> => recorded_train(run_dir)?.get("arch")?.as_str().map(str::to_string);
     fn targets_v2_model(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-")) || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"));
-    fn targets_vit_backbone(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("v2_vit_backbone="));
+    // The backbones that `auto` rule 7 trains with AdamW + LLRD.
+    fn targets_pretrained_backbone(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--set" && ["v2_vit_backbone=", "v2_convnext_backbone="].iter().any(|k| w[1].starts_with(k)));
     fn starts_from_weights(cmd: &CliCommand) -> bool => cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="));
     fn push_set(cmd: &mut CliCommand, k: &str, v: impl std::fmt::Display) => cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
     fn push_flag(cmd: &mut CliCommand, flag: &str, v: impl Into<String>) => cmd.argv.extend([flag.to_string(), v.into()]);
@@ -301,13 +302,13 @@ fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
 /// `cmd` with `--set auto_rule=N` when `config` asks for `auto` and the run trained under an older rule.
 pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u32>) -> CliCommand {
     let current = folo_vision::TrainConfig::default().auto_rule;
-    // Never elide rule 5/6 when `--weights` is present: a checkpoint can supply a ViT backbone
+    // Never elide rule 5/6 when `--weights` is present: a checkpoint can supply a ViT or ConvNeXt backbone
     // whose rule-7 optimizer resolution differs from rules 5/6.
     let elide_rule = !starts_from_weights(&cmd)
         && (matches!(
             (rule, current),
-            (Some(5), 6 | 7) if !targets_v2_model(&cmd) && !targets_vit_backbone(&cmd)
-        ) || matches!((rule, current), (Some(6), 7) if !targets_vit_backbone(&cmd)));
+            (Some(5), 6 | 7) if !targets_v2_model(&cmd) && !targets_pretrained_backbone(&cmd)
+        ) || matches!((rule, current), (Some(6), 7) if !targets_pretrained_backbone(&cmd)));
     if let Some(r) = rule
         && config.optimizer == Optimizer::Auto
         && r != current
@@ -366,7 +367,7 @@ pub fn with_transfer(
         && transfer == Some(true)
         && rule.unwrap_or(current) >= 5
         && !starts_from_weights(&cmd)
-        && !(rule.unwrap_or(current) >= 7 && targets_vit_backbone(&cmd))
+        && !(rule.unwrap_or(current) >= 7 && targets_pretrained_backbone(&cmd))
     {
         if let Some(pos) = cmd.argv.windows(2).position(|w| w[0] == "--set" && w[1].starts_with("auto_rule="))
         {
@@ -555,7 +556,7 @@ pub fn with_recorded_v2_recipe(
         k if k.starts_with("transfer_") => from_weights,
         k => r.lora_rank > 0 || !k.starts_with("lora_"),
     });
-    // Rule 7 replaces the defaults of these for a ViT backbone, so a chosen default needs a pin too.
+    // Rule 7 replaces the defaults of these for a ViT or ConvNeXt backbone, so a chosen default needs a pin too.
     if r.uses_auto_vit() {
         for (key, v, chosen) in [
             ("weight_decay", r.weight_decay, r.weight_decay_explicit && r.wd_eff.is_none()),

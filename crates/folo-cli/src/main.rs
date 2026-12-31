@@ -475,7 +475,7 @@ mod tests {
         assert!(opt["possible_values"].to_string().contains("musgd"), "{}", opt["possible_values"]);
         let recipe = find_arg(find_cmd(&d, "folo train").unwrap(), "recipe");
         assert_eq!((&recipe["type"], &recipe["default"]), (&json!("enum"), &json!("standard")));
-        assert_eq!(recipe["possible_values"].as_array().unwrap().len(), 3);
+        assert_eq!(recipe["possible_values"].as_array().unwrap().len(), 4);
         assert_eq!(recipe["conflicts_with"], json!(["--cloud", "--resume"]));
     }
 

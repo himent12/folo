@@ -293,6 +293,7 @@ fn levels_v2(m: &FoloV2Model, x: &Tensor) -> folo_nn::Result<Vec<Tensor>> {
             (c2, c3, c4, c5, scene)
         }
         V2Backbone::Vit(vit) => vit.forward_pyramid(x)?,
+        V2Backbone::ConvNeXt(cnx) => cnx.forward_pyramid(x)?,
     };
     let td4 = n.td4.forward_cat(&[&c5.upsample_nearest2d(2)?, &c4])?;
     let patches = n.p2_proj.forward(&space_to_depth_2x2(&c2)?)?;

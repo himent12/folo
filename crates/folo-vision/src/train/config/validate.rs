@@ -21,12 +21,14 @@ impl TrainConfig {
             self.v2_fdr_cls_ctx,
             self.v2_fdr_edge_sample,
             self.v2_sparse_refine_iter,
+            self.v2_sta_rich,
         ]
         .iter()
         .any(Option::is_some)
             || self.v2_fdr_loops.is_some()
             || self.v2_aifi_layers.is_some()
             || self.v2_vit_backbone.is_some()
+            || self.v2_convnext_backbone.is_some()
             || self.v2_sparse_refine_k.is_some()
             || self.v2_sparse_refine_layers.is_some()
     }
@@ -163,12 +165,34 @@ impl TrainConfig {
         }
         check!(
             self.is_v2() || !self.has_v2_overrides(),
-            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_fdr_edge_sample / v2_vit_backbone / v2_sparse_refine_k / v2_sparse_refine_layers / v2_sparse_refine_iter apply only to folo2-* models"
+            "v2_plus / v2_iou_head / v2_spd_stem / v2_fullpad / v2_fdr_loops / v2_mhc_neck / v2_wide_p5 / v2_spatial_pe / v2_area_attn / v2_aifi_layers / v2_fdr_cls_ctx / v2_fdr_edge_sample / v2_vit_backbone / v2_convnext_backbone / v2_sta_rich / v2_sparse_refine_k / v2_sparse_refine_layers / v2_sparse_refine_iter apply only to folo2-* models"
         );
         check!(
             !(self.v2_fdr_edge_sample == Some(true) && self.v2_fdr_loops == Some(0)),
             "v2_fdr_edge_sample requires v2_fdr_loops > 0"
         );
+        check!(
+            !(self.v2_sta_rich == Some(true) && self.v2_vit_backbone.is_none() && !self.transfer),
+            "v2_sta_rich requires v2_vit_backbone"
+        );
+        if let Some(cnx) = &self.v2_convnext_backbone {
+            check!(
+                folo_nn::io::VALID_CONVNEXT_BACKBONES.contains(&cnx.as_str()),
+                "v2_convnext_backbone: unknown `{cnx}` (expected {})",
+                folo_nn::io::VALID_CONVNEXT_BACKBONES.join(", ")
+            );
+            check!(
+                self.v2_vit_backbone.is_none() && self.v2_sta_rich != Some(true),
+                "v2_convnext_backbone cannot be combined with v2_vit_backbone or v2_sta_rich"
+            );
+            check!(
+                self.v2_wide_p5 != Some(true)
+                    && self.v2_spatial_pe != Some(true)
+                    && self.v2_area_attn != Some(true)
+                    && self.v2_aifi_layers.unwrap_or(0) == 0,
+                "v2_convnext_backbone cannot be combined with CNN backbone extensions (v2_wide_p5, v2_spatial_pe, v2_area_attn, v2_aifi_layers)"
+            );
+        }
         if let Some(vit) = &self.v2_vit_backbone {
             check!(
                 folo_nn::io::VALID_VIT_BACKBONES.contains(&vit.as_str()),
