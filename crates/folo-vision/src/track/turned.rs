@@ -21,7 +21,20 @@ use super::shape::{Candidate, Shape};
 /// `angle` plus the multiple of `turn` that brings it nearest to `near`. An angle that is near enough stays exactly the
 /// same, since the direction of a very long box shows every digit.
 fn nearest(angle: f64, near: f64, turn: f64) -> f64 {
-    angle - ((angle - near) / turn + 0.5).floor() * turn
+    let (off, half) = (angle - near, 0.5 * turn);
+    if (-half..half).contains(&off) { angle } else { near + (off + half).rem_euclid(turn) - half }
+}
+
+/// The angle in `[-turn/2, turn/2)` as callers see it. In `f32`, the ends of that range are not quite where they are in
+/// `f64`, so they are compared in `f32`. An angle that is in range stays exactly the same.
+fn public_angle(angle: f64, turn: f64) -> f32 {
+    let (rounded, end) = (angle as f32, (0.5 * turn) as f32);
+    if (-end..end).contains(&rounded) {
+        return rounded;
+    }
+    // Rounding can land on the open end.
+    let angle = nearest(angle, 0.0, turn) as f32;
+    if angle >= end { -end } else { angle }
 }
 
 impl Shape for Gaussian {
@@ -95,25 +108,24 @@ impl Shape for Gaussian {
     /// With the angle in `[-π/2, π/2)`.
     fn public(&self) -> ObbBox {
         let [cx, cy, w, h, angle] = self.at;
-        let angle = nearest(angle, 0.0, PI) as f32;
-        // Rounding to `f32` can land on the open end of the range.
-        let end = std::f32::consts::FRAC_PI_2;
-        ObbBox::new(cx as f32, cy as f32, w as f32, h as f32, if angle >= end { -end } else { angle })
+        ObbBox::new(cx as f32, cy as f32, w as f32, h as f32, public_angle(angle, PI))
     }
 }
 
 impl Candidate<Gaussian> {
-    /// Described by its long side first, so that a new track does not depend on the detector's choice.
+    /// Described by its long side first, so that a new track does not depend on the detector's choice, and with the
+    /// angle that callers see, so that a tracker recognizes the boxes it has returned.
     pub(super) fn turned((source, d): (usize, &ObbDetection)) -> Self {
         let [cx, cy, w, h, angle] = d.bbox.to_array().map(f64::from);
-        let bbox = Gaussian::new(if w > h {
-            [cx, cy, w, h, nearest(angle, 0.0, PI)]
+        let (w, h, angle) = if w > h {
+            (w, h, public_angle(angle, PI))
         } else if w < h {
-            [cx, cy, h, w, nearest(angle + FRAC_PI_2, 0.0, PI)]
+            (h, w, public_angle(angle + FRAC_PI_2, PI))
         } else {
             // A square looks the same after a quarter turn too.
-            [cx, cy, w, h, nearest(angle, 0.0, FRAC_PI_2)]
-        });
+            (w, h, public_angle(angle, FRAC_PI_2))
+        };
+        let bbox = Gaussian::new([cx, cy, w, h, angle as f64]);
         Candidate { bbox, score: d.score, class: d.class, source }
     }
 }

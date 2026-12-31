@@ -1,6 +1,6 @@
 //! Tracking of what is more than an upright box: masks, keypoints and rotated boxes.
 
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use folo_data::dataset::seg::BitMask;
 use folo_vision::obb::{ObbBox, ObbDetection, rotated_iou};
@@ -352,11 +352,12 @@ fn rotated_boxes_of_any_size_keep_their_tracks() {
     }
 }
 
-/// Nothing is rounded on the way through a tracker: a still box reaches the highest threshold and stays as it is.
+/// Nothing is rounded on the way through a tracker: a still box reaches the highest threshold and stays as it is, also
+/// when the detections are what the tracker returned.
 #[test]
 fn still_rotated_boxes_do_not_change_at_all() {
     let mut rng = Random(3);
-    // Small boxes far from the origin, very long ones, a square, and random ones with sides from 0.001 to 100,000.
+    // Small boxes far from the origin, very long ones, and random ones with sides from 0.001 to 100,000.
     let mut boxes = vec![
         ObbBox::new(500.0, 500.0, 45.3, 13.1, 0.0),
         ObbBox::new(8192.0, 8192.0, 0.001, 0.001, 0.0),
@@ -364,8 +365,12 @@ fn still_rotated_boxes_do_not_change_at_all() {
         ObbBox::new(1.0, 1.0, 16384.0, 0.001, 0.0),
         ObbBox::new(0.0, 0.0, 100_000.0, 0.001, -0.02),
         ObbBox::new(0.0, 0.0, 100_000.0, 0.001, -0.8),
-        ObbBox::new(40.0, 40.0, 9.3, 9.3, 1.0),
     ];
+    // Both ends of the range of angles, for boxes, squares and boxes with the short side first, and an endless turn.
+    for angle in [0.0, FRAC_PI_4, FRAC_PI_2, 1.0, 1.345_347_1e32].into_iter().flat_map(|a| [a, -a]) {
+        let sides = [(45.3, 13.1), (13.1, 45.3), (9.3, 9.3), (100_000.0, 0.001), (0.001, 100_000.0)];
+        boxes.extend(sides.map(|(w, h)| ObbBox::new(500.0, 500.0, w, h, angle)));
+    }
     boxes.extend((0..300).map(|_| {
         let [w, h] = [(); 2].map(|_| 10f32.powf(rng.between(-2.99, 5.0)));
         ObbBox::new(rng.between(-9000.0, 9000.0), rng.between(0.0, 9000.0), w, h, rng.between(-4.0, 4.0))
@@ -382,17 +387,26 @@ fn still_rotated_boxes_do_not_change_at_all() {
         };
         let turns = (got.angle as f64 - from) / period;
         [got.cx, got.cy, got.w, got.h] == [b.cx, b.cy, long, short]
-            && if kept { got.angle == b.angle } else { (turns - turns.round()).abs() * period < 1e-7 }
+            && (-FRAC_PI_2..FRAC_PI_2).contains(&got.angle)
+            && match kept {
+                true => got.angle == b.angle,
+                // The direction of a box that has turned 1e31 times is anyone's guess.
+                false => b.angle.abs() > 1e6 || (turns - turns.round()).abs() * period < 1e-7,
+            }
     };
     for mut cfg in all() {
         cfg.shared_mut().match_iou = 1.0;
         for b in &boxes {
             let mut tracker = ObbTracker::new(cfg.clone()).unwrap();
-            for _ in 0..4 {
-                let now = tracker.update(&[turned(*b, 1.0, 0)]);
+            let mut seen = *b;
+            for frame in 0..6 {
+                let now = tracker.update(&[turned(seen, 1.0, 0)]);
                 for tracks in [now, tracker.forecast(1, false)] {
                     assert_eq!(tracks.iter().map(|t| t.track_id).collect::<Vec<_>>(), [1], "{cfg:?} {b:?}");
                     assert!(same(tracks[0].bbox, *b), "{cfg:?} {b:?} {:?}", tracks[0].bbox);
+                    if frame >= 2 {
+                        seen = tracks[0].bbox;
+                    }
                 }
             }
         }
