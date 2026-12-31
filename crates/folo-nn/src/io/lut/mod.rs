@@ -1,6 +1,8 @@
 //! Storage for detector weights. The on-disk tensor is a byte vector.
 //! Model loading exposes its logical F16 shape and keeps the physical offsets.
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 mod fast;
 mod fit;
 #[cfg(test)]
@@ -143,9 +145,12 @@ impl Packed {
     pub(super) fn decode(self, info: &TensorInfo, data: &[u8]) -> Result<Tensor> {
         let mut values = Vec::new();
         values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
-        match self {
-            Self::Lookup(t) => t.visit(data, |v| values.push(v))?,
-            Self::ZeroStrip => values.resize(info.numel(), f16::ZERO),
+        match (self.checked(fast::Simd::detect(), data), self) {
+            (None, Self::Lookup(t)) => t.visit(data, |v| values.push(v))?,
+            (checked, _) => {
+                values.resize(info.numel(), f16::ZERO);
+                checked.iter().for_each(|block| block.expand(&mut values));
+            }
         }
         Ok(Tensor::from_vec(values, info.shape.as_slice())?)
     }

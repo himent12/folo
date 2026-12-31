@@ -220,15 +220,18 @@ when reading that tensor. Loading into an existing module first checks all
 packed payloads selected for transfer, before copying any parameter. A
 skipped matrix in a partial load needs no payload scan.
 
-For common byte-aligned groups, the loader checks all coefficients and
-scales and bounds every product using the largest coefficient magnitude
-and scale. If the bound overflows F16, the scalar decoder checks the
-actual index sequence. An overflowing product matters only if that group
-uses the coefficient. The loader counts escape codes and checks the
-corresponding literals before expanding directly into contiguous CPU F32
-parameters. It rounds each scaled table entry to F16 before widening and
-keeps only one group’s table in scratch space. Other layouts and devices
-retain the ordinary tensor decoding and copy rules.
+For 4, 5, 6 and 8 bits and common group sizes (at least 16 weights with
+AVX2, otherwise byte-aligned groups of at least 64), the loader checks
+all coefficients and scales and bounds every product using the largest
+coefficient magnitude and scale. If the bound overflows F16, the scalar
+decoder checks the actual index sequence. An overflowing product matters
+only if that group uses the coefficient. The loader counts escape codes
+and checks the corresponding literals before expanding directly into
+contiguous CPU F32 parameters, or into F16 tensors on demand. It rounds
+each scaled entry to F16 before widening and keeps at most one group’s
+table in scratch space. AVX2 changes how fast this is, not one bit of the
+result. Other layouts and devices retain the ordinary tensor decoding and
+copy rules.
 
 `Container` exposes the physical safetensors data. `FoloFile` and `ModelFile`
 report logical F16 shapes and physical byte offsets. They expand tensors
