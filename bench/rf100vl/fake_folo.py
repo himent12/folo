@@ -8,6 +8,9 @@ mistakes. Tests set its behaviour through the FAKE dictionary:
   crash    stop training after this many epochs, as a killed process does
   stop     like crash, but end cleanly as `folo stop` does
   fail     dataset names whose training fails
+  die      dataset names whose training ends without a word, as when the system runs out of memory
+  blind    epochs come without a validation score
+  salt     goes into the trained weights, so another value gives another checkpoint
   drop     leave out every n-th object
   shift    move every box by this share of its width
   extra    boxes with the image's last class added per image
@@ -52,6 +55,8 @@ def train(a: dict) -> int:
     name = Path(a["data"]).name
     if name in FAKE.get("fail", []):
         return fail("out_of_memory", "not enough GPU memory")
+    if name in FAKE.get("die", []):
+        return 137
     if "resume" in a:
         last = Path(a["resume"])
         state = json.loads(last.read_text(encoding="utf-8"))
@@ -67,8 +72,8 @@ def train(a: dict) -> int:
     for epoch in range(first, state["epochs"] + 1):
         state["epoch"] = epoch
         (weights / "last.folo").write_text(json.dumps(state), encoding="utf-8")
-        (weights / "best.folo").write_text(json.dumps({"epoch": epoch, "from": a.get("weights") or a.get("model")}), encoding="utf-8")
-        say({"event": "epoch", "epoch": epoch, "val": {"map50_95": epoch / 100}, "duration_s": 1.5})
+        (weights / "best.folo").write_text(json.dumps({"epoch": epoch, "from": a.get("weights") or a.get("model"), "salt": FAKE.get("salt")}), encoding="utf-8")
+        say({"event": "epoch", "epoch": epoch, "val": None if FAKE.get("blind") else {"map50_95": epoch / 100}, "duration_s": 1.5})
         if epoch - first + 1 == FAKE.get("crash"):
             print('{"event":"epo', end="", flush=True)
             return 9

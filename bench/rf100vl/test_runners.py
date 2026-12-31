@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib, gzip, io, json, sys, unittest
+import contextlib, gzip, io, json, shutil, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -120,6 +120,22 @@ class Runs(RunnerCase):
         self.assertEqual(self.result()["training"]["best"], {"epoch": 4, "map50_95": 0.04})
         self.assertEqual((self.run_main()[0], self.calls("train")), (0, []))
 
+    def test_a_lost_summary_is_rebuilt_without_validation_scores(self) -> None:
+        fake_folo.FAKE.update(crash=4, blind=True)
+        self.assertEqual(self.run_main()[0], 1)
+        del fake_folo.FAKE["crash"]
+        code, said = self.run_main()
+        self.assertEqual((code, self.result()["training"]["best"], self.result()["training"]["epochs_completed"]), (0, None, 4), said)
+
+    def test_an_old_stop_does_not_hide_a_new_crash(self) -> None:
+        fake_folo.FAKE["stop"] = 1
+        self.assertEqual(self.run_main(datasets="alpha,beta")[0], 130)
+        del fake_folo.FAKE["stop"]
+        fake_folo.FAKE["die"] = ["alpha"]
+        code, said = self.run_main(datasets="alpha,beta")
+        self.assertEqual((code, self.result(dataset="beta")["metrics"]["ap"]), (1, 1.0), said)
+        self.assertIn("s/alpha: FAILED: folo train ended with exit code 137", said)
+
     def test_an_unexpected_error_fails_one_job_only(self) -> None:
         def score(gt, boxes, **_):
             if not self.seen:
@@ -131,6 +147,16 @@ class Runs(RunnerCase):
             code, said = self.run_main(datasets="alpha,beta")
         self.assertEqual((code, self.result(dataset="beta")["metrics"]["ap"]), (1, 1.0))
         self.assertIn("s/alpha: FAILED: RuntimeError: numbers do not agree", said)
+
+    def test_a_full_disk_while_fetching_fails_one_job_only(self) -> None:
+        def fetch(suite, dataset, root):
+            if dataset.name == "alpha":
+                raise OSError(28, "No space left on device")
+        with mock.patch.object(runners.suites, "fetch", fetch):
+            code, said = self.run_main("--fetch", "--evict", datasets="alpha,beta")
+        self.assertEqual((code, self.result(dataset="beta")["metrics"]["ap"]), (1, 1.0))
+        self.assertIn("s/alpha: FAILED: OSError: [Errno 28] No space left on device", said)
+        self.assertIn("beta: the dataset stays on disk", said)
 
     def test_a_stopped_run_ends_the_sweep_and_continues_later(self) -> None:
         fake_folo.FAKE["stop"] = 1
@@ -176,14 +202,72 @@ class Runs(RunnerCase):
         self.assertEqual(self.result("s-fast")["training"]["best_sha256"], self.result("s")["training"]["best_sha256"])
         self.assertNotEqual(self.result("s-fast")["fingerprint"], self.result("s")["fingerprint"])
 
+    def change_variants(self, **base) -> None:
+        write_json(self.root / "variants.json", {**VARIANTS, "base": {**VARIANTS["base"], **base}})
+
+    def test_a_failed_retest_leaves_no_old_numbers(self) -> None:
+        self.run_main()
+        self.change_variants(max_det=1)
+        fake_folo.FAKE["ap"], right = lambda gt, boxes: 0.9, fake_folo.FAKE["ap"]
+        self.assertEqual(self.run_main("--redo")[0], 1)
+        home = self.out / "s" / "alpha"
+        self.assertEqual([p.name for p in home.iterdir() if p.name in ("result.json", "predictions.json.gz")], [])
+        fake_folo.FAKE["ap"] = right
+        self.assertEqual(self.run_main()[0], 0)
+        self.assertEqual((self.calls("train"), self.result()["metrics"]["ap"]), ([], 0.5))
+
     def test_new_weights_of_the_source_are_tested_again(self) -> None:
         self.run_main(variants="s-fast")
-        path = self.out / "s" / "alpha" / "result.json"
-        trained_again = self.result()
-        trained_again["training"]["best_sha256"] = "other"
-        write_json(path, trained_again)
+        shutil.rmtree(self.out / "s")
+        fake_folo.FAKE["salt"] = 2
+        self.assertEqual(self.run_main()[0], 0)
+        self.assertNotEqual(self.result("s-fast")["training"]["best_sha256"], self.result()["training"]["best_sha256"])
         self.assertEqual(self.run_main(variants="s-fast")[0], 0)
         self.assertEqual((self.calls("train"), len(self.calls("val"))), ([], 1))
+        self.assertEqual(self.result("s-fast")["training"]["best_sha256"], self.result()["training"]["best_sha256"])
+
+    def test_a_source_that_failed_to_train_again_voids_what_was_made_from_it(self) -> None:
+        self.run_main(variants="s-fast")
+        self.change_variants(epochs=2)
+        fake_folo.FAKE["fail"] = ["alpha"]
+        self.assertEqual(self.run_main("--redo", variants="s-fast")[0], 1)
+        self.assertEqual(list(self.out.glob("*/*/result.json")), [])
+
+    def test_a_replaced_checkpoint_is_not_tested(self) -> None:
+        self.run_main()
+        best = self.out / "s" / "alpha" / "train" / "run" / "weights" / "best.folo"
+        mine = best.read_bytes()
+        best.write_bytes(b"other")
+        code, said = self.run_main(variants="s-fast")
+        self.assertEqual((code, self.calls("val")), (1, []))
+        self.assertIn("another best.folo than the one it trained", said)
+        best.write_bytes(mine)
+
+        def replaced_meanwhile(command, out, err):
+            best.write_bytes(b"other")
+            return fake_folo.run_logged(command, out, err)
+        with mock.patch.object(runners, "run_logged", replaced_meanwhile):
+            self.assertIn("changed while it was tested", self.run_main(variants="s-fast")[1])
+        self.assertFalse((self.out / "s-fast" / "alpha" / "result.json").exists())
+
+    def test_changed_training_labels_are_refused(self) -> None:
+        path = self.data / "alpha" / "train" / suites.TRUTH
+        original = read_json(path)
+        changed = json.loads(json.dumps(original))
+        changed["annotations"][0]["category_id"] = 1
+        fake_folo.FAKE["crash"] = 2
+        self.run_main()
+        del fake_folo.FAKE["crash"]
+        write_json(path, changed)
+        code, said = self.run_main()
+        self.assertEqual((code, self.calls("train")), (1, []))
+        self.assertIn("was trained on other labels", said)
+        self.assertEqual(self.run_main("--redo")[0], 0)
+        self.assertNotIn("--resume", self.calls("train")[0])
+        write_json(path, original)
+        self.assertIn("was made with other labels", self.run_main()[1])
+        shutil.rmtree(self.data / "alpha")
+        self.assertEqual(self.run_main()[0], 0, "a finished job does not need its dataset")
 
     def test_a_sweep_must_be_asked_for(self) -> None:
         with self.assertRaisesRegex(SystemExit, "--sweep"):
@@ -221,6 +305,12 @@ class Runs(RunnerCase):
         with mock.patch.object(runners.scoring, "score", lambda *a, **k: {**toy_score(*a), "new": 1}):
             self.assertEqual(self.run_main("--rescore")[0], 0)
         self.assertEqual((self.calls("train"), self.calls("val"), self.result()["new"]), ([], [], 1))
+        path = self.data / "alpha" / "test" / suites.TRUTH
+        truth = read_json(path)
+        truth["images"][0]["width"] = 2560
+        write_json(path, truth)
+        with self.assertRaisesRegex(SystemExit, "the manifest has"):
+            self.run_main("--rescore")
 
     def test_dry_run_changes_nothing(self) -> None:
         code, said = self.run_main("--dry-run")

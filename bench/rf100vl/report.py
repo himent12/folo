@@ -5,14 +5,14 @@ python bench/rf100vl/report.py --results runs-bench/rf100vl --baseline s --datas
 
 from __future__ import annotations
 
-import csv, io, json, random, sys
+import argparse, csv, io, json, math, random, sys
 from pathlib import Path
 from statistics import fmean
 
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-from _common import cli, md_table, read_json, write_json_atomic  # noqa: E402
+from _common import cli, md_table, write_json_atomic  # noqa: E402
 from suite import Dataset, load_suite  # noqa: E402
 
 KINDS = ("class", "loose", "both", "duplicate", "background", "missed")
@@ -23,19 +23,44 @@ DRAWS = 4000
 Results = dict[str, dict[str, dict]]
 
 
-def load_results(root: Path, names: list[str] | None = None) -> Results:
+def _refuse(name: str):
+    raise ValueError(f"{name} is not a number")
+
+
+def load_results(root: Path) -> Results:
+    """Every result under `root`. A comparison with NaN is never true, so one such AP would pass any check."""
     out: Results = {}
     for path in sorted(Path(root).glob("*/*/result.json")):
-        row = read_json(path)
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"), parse_constant=_refuse)
+            if not 0 <= row["metrics"]["ap"] <= 1:
+                raise ValueError(f"AP {row['metrics']['ap']} is not between 0 and 1")
+        except (ValueError, KeyError, TypeError) as e:
+            raise SystemExit(f"{path} is damaged: {type(e).__name__}: {e}") from e
         if (path.parent.parent.name, path.parent.name) != (row["variant"], row["dataset"]):
             raise SystemExit(f"{path} is the result of {row['variant']}/{row['dataset']}; it is in the wrong folder")
-        if names is None or row["variant"] in names:
-            out.setdefault(row["variant"], {})[row["dataset"]] = row
-    if gone := [n for n in names or [] if n not in out]:
-        raise SystemExit(f"{root} has no results of {', '.join(gone)}")
+        out.setdefault(row["variant"], {})[row["dataset"]] = row
     if not out:
         raise SystemExit(f"{root} has no results")
-    return {n: out[n] for n in names or sorted(out)}
+    return out
+
+
+def mismatches(results: Results, everything: Results, names: list[str], baseline: str) -> list[str]:
+    """Results that must not be compared: made from other data than the baseline's, or from a checkpoint that is gone."""
+    def data(row: dict) -> tuple:
+        return row["identity"]["train"]["sha256"], row["training"].get("labels")
+
+    out = []
+    for v, rows in results.items():
+        if other := [n for n in names if data(rows[n]) != data(results[baseline][n])]:
+            out.append(f"{v} and {baseline} used different data for {_some(other)}")
+        if old := [n for n in names if (source := everything.get(rows[n].get("from"), {}).get(n)) and source["training"]["best_sha256"] != rows[n]["training"]["best_sha256"]]:
+            out.append(f"{v} tested an older checkpoint of {rows[old[0]]['from']} on {_some(old)}; run it again")
+    return out
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")
 
 
 def mean(values) -> float | None:
@@ -94,7 +119,7 @@ def _get(row: dict, keys: tuple):
     return row
 
 
-def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseline: str) -> dict:
+def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseline: str, everything: Results) -> dict:
     """Everything the report says, as data. Means only use datasets that every variant has finished."""
     if baseline not in results:
         raise SystemExit(f"the baseline {baseline!r} has no results; there are: {', '.join(results)}")
@@ -104,7 +129,7 @@ def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseli
     warnings = []
     for v, rows in results.items():
         if gone := [n for n in wanted if n not in rows]:
-            warnings.append(f"{v} has {len(wanted) - len(gone)} of {len(wanted)} datasets; missing: {', '.join(gone[:8])}{' ...' if len(gone) > 8 else ''}")
+            warnings.append(f"{v} has {len(wanted) - len(gone)} of {len(wanted)} datasets; missing: {_some(gone)}")
         builds = {b for n in common for b in (*rows[n]["folo"]["train"], rows[n]["folo"]["test"])}
         if len(builds) > 1:
             warnings.append(f"{v} mixes folo builds: {', '.join(sorted(builds))}")
@@ -112,7 +137,7 @@ def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseli
             kinds = {json.dumps({k: x for k, x in rows[n]["identity"][part].items() if k not in ("dataset", "sha256")}, sort_keys=True) for n in common}
             if len(kinds) > 1:
                 warnings.append(f"{v} mixes {len(kinds)} different {what} settings")
-    return {"format": 1, "baseline": baseline, "wanted": wanted, "common": common, "warnings": warnings,
+    return {"format": 1, "baseline": baseline, "wanted": wanted, "common": common, "mismatches": mismatches(results, everything, common, baseline), "warnings": warnings,
             "variants": {v: summarize(rows, common, table) for v, rows in results.items()},
             "paired": {v: paired(results[baseline], rows, common) for v, rows in results.items() if v != baseline}}
 
@@ -120,6 +145,7 @@ def build(results: Results, wanted: list[str], table: dict[str, Dataset], baseli
 def gate(data: dict, results: Results, limit: float, domain_limit: float | None) -> list[str]:
     """Why the comparison fails. An unfinished sweep fails too: a crash must not pass as "no regression"."""
     out = [f"{v} is not finished: {len(gone)} of {len(data['wanted'])} datasets are missing" for v, rows in results.items() if (gone := [n for n in data["wanted"] if n not in rows])]
+    out += data["mismatches"]
     if not data["paired"]:
         out.append(f"there is nothing to compare with {data['baseline']}")
     base = data["variants"][data["baseline"]]["domains"]
@@ -150,8 +176,8 @@ def markdown(data: dict, results: Results, table: dict[str, Dataset]) -> str:
     domains = list(variants[base]["domains"])
     parts = [f"# RF100-VL: {len(variants)} FOLO variant{'s' * (len(variants) > 1)} on {len(common)} datasets",
              f"All numbers are on the held-out test splits, in points (0-100), averaged over datasets with equal weight. The baseline is `{base}`."]
-    if data["warnings"]:
-        parts.append("**Check before use:**\n\n" + "\n".join(f"- {w}" for w in data["warnings"]))
+    if notes := data["mismatches"] + data["warnings"]:
+        parts.append("**Check before use:**\n\n" + "\n".join(f"- {w}" for w in notes))
     head = ["AP", "AP50", "AP75", "AP90", "AP small", "AP medium", "AP large", "recall ceiling", "domain mean", "AP without twins"]
     parts += ["## Accuracy", md_table(["variant", *head], [[f"`{v}`", *(_n(s[h]) for h in head)] for v, s in variants.items()], "l" + "r" * len(head)),
               "Recall ceiling is the share of objects found at IoU 0.5 with all 500 boxes. Domain mean gives each domain equal weight. "
@@ -206,6 +232,12 @@ def csv_text(results: Results, names: list[str], table: dict[str, Dataset]) -> s
     return f.getvalue()
 
 
+def limit(text: str) -> float:
+    if not (math.isfinite(value := float(text)) and value >= 0):
+        raise argparse.ArgumentTypeError("must be 0 or a positive number")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     args = cli([
         ("--results", {"type": Path, "default": Path("runs-bench/rf100vl"), "help": "the --out folder of runners.py [%(default)s]"}),
@@ -213,20 +245,27 @@ def main(argv: list[str] | None = None) -> int:
         ("--baseline", {"required": True, "help": "variant the others are compared with"}),
         ("--datasets", {"help": "datasets that must be there, as for runners.py; default: all with results"}),
         ("--out", {"type": Path, "help": "folder for report.md, report.json and report.csv; default: print the Markdown"}),
-        ("--fail-on-regression", {"type": float, "metavar": "POINTS", "help": "exit 1 if a variant's mean AP is more than POINTS below the baseline or a dataset is missing"}),
-        ("--fail-on-domain-regression", {"type": float, "metavar": "POINTS", "help": "with --fail-on-regression, also check the mean AP of each domain"}),
+        ("--fail-on-regression", {"type": limit, "metavar": "POINTS", "help": "exit 1 if a variant's mean AP is more than POINTS below the baseline or a result is missing; needs --variants and --datasets"}),
+        ("--fail-on-domain-regression", {"type": limit, "metavar": "POINTS", "help": "with --fail-on-regression, also check the mean AP of each domain"}),
     ], __doc__, argv, raw=True)
     if args.fail_on_domain_regression is not None and args.fail_on_regression is None:
         raise SystemExit("--fail-on-domain-regression needs --fail-on-regression")
+    if args.fail_on_regression is not None and not (args.variants and args.datasets):
+        raise SystemExit("--fail-on-regression needs --variants and --datasets: without them, a run that left no result would not be missed")
     suite = load_suite()
     names = [n.strip() for n in args.variants.split(",") if n.strip()] if args.variants else None
     if names and args.baseline not in names:
         names.insert(0, args.baseline)
-    results = load_results(args.results, names)
+    everything = load_results(args.results)
+    if gone := [n for n in names or [] if n not in everything]:
+        raise SystemExit(f"{args.results} has no results of {', '.join(gone)}")
+    results = {n: everything[n] for n in names or sorted(everything)}
     wanted = [d.name for d in suite.select(args.datasets)] if args.datasets else sorted({n for rows in results.values() for n in rows})
     if unknown := [n for n in wanted if n not in suite.datasets]:
         raise SystemExit(f"{args.results} has results of unknown datasets: {', '.join(unknown)}")
-    data = build(results, wanted, suite.datasets, args.baseline)
+    data = build(results, wanted, suite.datasets, args.baseline, everything)
+    if not args.datasets:
+        data["warnings"].append("The list of datasets comes from the results, so one that failed for every variant is not mentioned. Name them with --datasets.")
     text = markdown(data, results, suite.datasets)
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)

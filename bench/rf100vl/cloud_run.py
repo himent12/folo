@@ -9,7 +9,7 @@ Nothing here rents or stops a machine. The script runs on any Linux box with an 
 
 from __future__ import annotations
 
-import argparse, io, json, os, re, shlex, sys, tarfile
+import argparse, gzip, io, json, math, os, re, shlex, sys, tarfile
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -33,7 +33,18 @@ DATA="${DATA:-@DATA@}"   # datasets are downloaded here and deleted when they ar
 OUT="$WORK/results"
 log() { printf '[rf100vl %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 @ON_EXIT@
+for dir in "$WORK" "$DATA"; do
+  case "$dir" in
+    /*[!/]*) ;;
+    *) log "error: WORK and DATA must be absolute folders and not /, got '$dir'"; exit 1 ;;
+  esac
+done
+# WORK is for this script alone. It may start with a weights folder, but nothing else.
+if [ ! -e "$WORK/.rf100vl" ] && [ -n "$(ls -A "$WORK" 2> /dev/null | grep -vx weights)" ]; then
+  log "error: $WORK already holds other files; set WORK to a new folder"; exit 1
+fi
 mkdir -p "$WORK/bin" "$WORK/weights" "$OUT" "$DATA"
+touch "$WORK/.rf100vl"
 
 log "system packages"
 export DEBIAN_FRONTEND=noninteractive
@@ -55,11 +66,13 @@ if [ ! -f "$WORK/bin/folo" ]; then
   curl -fsSL --retry 3 -o "$WORK/install.sh" "https://raw.githubusercontent.com/@REPO@/@REF@/scripts/install.sh"
   sh "$WORK/install.sh" --version @VERSION@ --dir "$WORK/bin"
 fi
-if [ ! -f "$WORK/src/bench/rf100vl/runners.py" ]; then
+RUNNER="$WORK/src/bench/rf100vl/runners.py"
+if [ ! -f "$RUNNER" ]; then
   log "fetching the harness at @REF@"
-  rm -rf "$WORK/src" "$WORK/src.part"; mkdir -p "$WORK/src.part"
-  curl -fsSL --retry 3 "https://codeload.github.com/@REPO@/tar.gz/@REF@" | tar -xz -C "$WORK/src.part" --strip-components=1 --anchored --wildcards --no-wildcards-match-slash '*/bench'
-  mv "$WORK/src.part" "$WORK/src"
+  STAGE="$(mktemp -d "$WORK/src.XXXXXX")"
+  curl -fsSL --retry 3 "https://codeload.github.com/@REPO@/tar.gz/@REF@" | tar -xz -C "$STAGE" --strip-components=1 --anchored --wildcards --no-wildcards-match-slash '*/bench'
+  # This never replaces a folder with files in it. Another machine on the same volume may have been faster.
+  mv -T "$STAGE" "$WORK/src" || [ -f "$RUNNER" ]
 fi
 cp "$WORK/bin/folo" "$LOCAL/folo"; chmod 755 "$LOCAL/folo"
 export PATH="$LOCAL:$PATH" PYTHONPATH="$LOCAL/python"
@@ -75,13 +88,18 @@ fi
 
 log "running"
 code=0
-@LIMIT@python3 "$WORK/src/bench/rf100vl/runners.py" @RUN@ \
+@LIMIT@python3 "$RUNNER" @RUN@ \
   --data "$DATA" --out "$OUT" --weights-dir "$WORK/weights" --device gpu:0 --fetch --evict --sweep || code=$?
 
-# Small enough to copy: scores and boxes, not checkpoints.
-(cd "$OUT" && find . \( -name result.json -o -name predictions.json.gz \) -print0 | tar -cz --null -T - -f "$WORK/@NAME@.tgz.part")
-mv "$WORK/@NAME@.tgz.part" "$WORK/@NAME@.tgz"
-log "exit code $code; results are in $WORK/@NAME@.tgz. This machine costs money until you stop it."
+# Small enough to copy: scores and boxes, not checkpoints. tar refuses to make an empty archive.
+if [ -z "$(find "$OUT" -name result.json -print -quit)" ]; then
+  log "no job has finished yet, so there is no archive"
+elif (cd "$OUT" && find . \( -name result.json -o -name predictions.json.gz \) -print0 | tar -cz --null -T - -f "$WORK/@NAME@.tgz.part") && mv "$WORK/@NAME@.tgz.part" "$WORK/@NAME@.tgz"; then
+  log "results are in $WORK/@NAME@.tgz"
+else
+  log "error: packing failed; the results are in $OUT"; [ "$code" != 0 ] || code=1
+fi
+log "exit code $code. This machine costs money until you stop it."
 exit "$code"
 """
 
@@ -94,10 +112,11 @@ def script(*, variants: str, datasets: str, index: int, count: int, work: str, d
             raise SystemExit(f"{what} {value!r} is not usable")
     for what, value in (("--work", work), ("--data-dir", data)):
         # These go inside double quotes in the script, where ${...} defaults stay editable.
-        if not re.fullmatch(r"/[A-Za-z0-9._/ -]*", value):
-            raise SystemExit(f"{what} must be an absolute path of plain characters, got {value!r}")
-    if max_hours is not None and max_hours <= 0:
-        raise SystemExit("--max-hours must be above 0")
+        if not re.fullmatch(r"/[A-Za-z0-9._/ -]*", value) or not value.strip("/"):
+            raise SystemExit(f"{what} must be an absolute path of plain characters and not /, got {value!r}")
+    # `timeout 0` would mean no limit at all.
+    if max_hours is not None and not (math.isfinite(max_hours) and round(max_hours * 3600) >= 1):
+        raise SystemExit("--max-hours must be a number of at least one second")
     run = shlex.join([f"--variants={variants}", f"--datasets={datasets}", f"--shard={index}/{count}"])
     values = {"INDEX": index, "COUNT": count, "NAME": f"rf100vl-{index}-of-{count}", "RUN": run,
               "WORK": work.rstrip("/"), "DATA": data.rstrip("/"), "VERSION": version, "REF": ref, "REPO": repo,
@@ -134,6 +153,17 @@ def _members(source: Path):
                 yield (*parts, lambda m=m: tar.extractfile(m).read())
 
 
+def _scores(row: dict) -> dict:
+    """A result without what may differ between two tests of one checkpoint: builds, device and times."""
+    return {k: v for k, v in row.items() if k not in ("folo", "training", "test", "about")}
+
+
+def _same_boxes(mine: Path, theirs: bytes | None) -> bool:
+    if theirs is None or not mine.is_file() or (here := mine.read_bytes()) == theirs:
+        return True
+    return gzip.decompress(here) == gzip.decompress(theirs)  # two versions of zlib pack the same boxes differently
+
+
 def merge(suite: Suite, sources: list[Path], into: Path) -> dict[str, int]:
     """Copy finished results together. Two different results of one job are an error."""
     count = {"added": 0, "already there": 0}
@@ -144,7 +174,10 @@ def merge(suite: Suite, sources: list[Path], into: Path) -> dict[str, int]:
         for variant, dataset, name, read in _members(source):
             if dataset not in suite.datasets or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", variant):
                 raise SystemExit(f"{source}: {variant}/{dataset} is not an RF100-VL result")
-            found.setdefault((variant, dataset), {})[name] = read()
+            files = found.setdefault((variant, dataset), {})
+            if name in files:
+                raise SystemExit(f"{source} holds {variant}/{dataset}/{name} twice")
+            files[name] = read()
         if not any("result.json" in files for files in found.values()):
             raise SystemExit(f"{source} has no results")
         for (variant, dataset), files in sorted(found.items()):
@@ -160,6 +193,8 @@ def merge(suite: Suite, sources: list[Path], into: Path) -> dict[str, int]:
                     raise SystemExit(f"{home} already has a result with other settings than {source}; merge into another folder")
                 if mine["training"]["best_sha256"] != row["training"]["best_sha256"]:
                     raise SystemExit(f"{home} already has a result of another training run than {source}; keep one of them")
+                if _scores(mine) != _scores(row) or not _same_boxes(home / "predictions.json.gz", files.get("predictions.json.gz")):
+                    raise SystemExit(f"{home} already has other scores or boxes of the same checkpoint than {source}; keep one of them")
                 count["already there"] += 1; continue
             home.mkdir(parents=True, exist_ok=True)
             if boxes := files.get("predictions.json.gz"):
@@ -195,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
     chosen, datasets = choose(load_variants(VARIANTS), args.variants), suite.select(args.datasets)
     if not 1 <= args.shards <= len(datasets):
         raise SystemExit(f"--shards must be 1 to {len(datasets)} for these datasets")
+    if args.command == "plan" and args.images_per_second is not None and not 0 < args.images_per_second < math.inf:
+        raise SystemExit("--images-per-second must be above 0")
     if args.command == "plan":
         print(plan(suite, chosen, datasets, args.shards, args.images_per_second))
         return 0

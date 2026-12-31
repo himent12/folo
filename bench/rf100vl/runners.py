@@ -8,7 +8,7 @@ after an interruption: finished jobs are skipped and a half-trained one continue
 
 from __future__ import annotations
 
-import contextlib, gzip, hashlib, json, os, shutil, signal, subprocess, sys, time
+import contextlib, functools, gzip, hashlib, json, os, shutil, signal, subprocess, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,8 +76,9 @@ def json_lines(path: Path) -> list[dict]:
     return out
 
 
-def _tail(path: Path, n: int = 6) -> str:
-    return " | ".join(path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-n:])[-1200:] if path.is_file() else ""
+def _tail(path: Path, start: int = 0, lines: int = 6) -> str:
+    """The end of what was written to a log after byte `start`."""
+    return " | ".join(path.read_bytes()[start:].decode("utf-8", "replace").strip().splitlines()[-lines:])[-1200:] if path.is_file() else ""
 
 
 def run_logged(command: list[str], out: Path, err: Path) -> int:
@@ -103,13 +104,13 @@ class Job:
     def __init__(self, folo: Folo, suite: Suite, variants: dict[str, Variant], variant: Variant, dataset: Dataset, options: Options):
         self.folo, self.suite, self.variants, self.variant, self.dataset, self.options = folo, suite, variants, variant, dataset, options
         self.home = options.out / variant.name / dataset.name
-        self.state_file, self.result_file = self.home / "job.json", self.home / "result.json"
+        self.state_file, self.result_file, self.boxes_file = self.home / "job.json", self.home / "result.json", self.home / "predictions.json.gz"
 
     @property
     def label(self) -> str:
         return f"{self.variant.name}/{self.dataset.name}"
 
-    @property
+    @functools.cached_property
     def source(self) -> Job:
         """The job that trains this job's checkpoint."""
         return Job(self.folo, self.suite, self.variants, self.variants[self.variant.source], self.dataset, self.options) if self.variant.source else self
@@ -124,22 +125,39 @@ class Job:
         v = self.variant
         return {"train": self.train_identity(), "test": {"split": "test", "conf": CONF, "imgsz": v.imgsz, "max_det": v.max_det, "args": list(v.val)}}
 
+    def labels(self) -> dict[str, str] | None:
+        """Hashes of the local labels that training reads, or None when the dataset is not here. The manifest only has
+        the hash of the test labels, so the first training records these."""
+        paths = {split: self.dataset.truth(self.options.data, split) for split in ("train", "valid")}
+        return {split: sha256_file(p) for split, p in paths.items()} if all(p.is_file() for p in paths.values()) else None
+
     def result(self) -> dict | None:
-        """The finished result, or None. A result made with other settings is refused, not mixed in."""
+        """The finished result, or None. A result made with other settings or labels is refused, not mixed in."""
         if not self.result_file.is_file():
             return None
         found = read_json(self.result_file)
-        if found.get("format") == RESULT_FORMAT and found["fingerprint"] == fingerprint(self.identity()):
+        if found.get("format") != RESULT_FORMAT or found["fingerprint"] != fingerprint(self.identity()):
+            other = "settings"
+        elif (labels := self.labels()) and labels != found["training"]["labels"]:
+            other = "labels"
+        else:
             # Training the source again gives other weights even with the same settings. Test those instead.
-            source = self.source.result_file
-            stale = self.variant.source and source.is_file() and read_json(source)["training"]["best_sha256"] != found["training"]["best_sha256"]
-            return None if stale else found
+            return found if self.source is self or self.source.trained_last() in (None, found["training"]["best_sha256"]) else None
         if self.options.redo:
             return None
-        raise JobFailed(f"{self.result_file} was made with other settings; use another --out, or --redo to replace it")
+        raise JobFailed(f"{self.result_file} was made with other {other}; use another --out, or --redo to replace it")
+
+    def state(self) -> dict:
+        return read_json(self.state_file) if self.state_file.is_file() else {}
+
+    def trained_last(self) -> str | None:
+        """The hash of the checkpoint this job trained last, empty while it trains, None if that is not known here."""
+        if "best_sha256" in (state := self.state()):
+            return state["best_sha256"]
+        return read_json(self.result_file)["training"]["best_sha256"] if self.result_file.is_file() else None
 
     def _state(self, **changes) -> dict:
-        state = {**(read_json(self.state_file) if self.state_file.is_file() else {}), **changes, "updated": int(time.time())}
+        state = {**self.state(), **changes, "updated": int(time.time())}
         write_json_atomic(self.state_file, state, indent=1)
         return state
 
@@ -149,17 +167,26 @@ class Job:
         found = sorted((self.home / "train").glob(f"*/weights/{name}.folo"), key=lambda p: p.stat().st_mtime)
         return found[-1] if found else None
 
+    def earlier(self) -> dict:
+        """The state of an earlier training that this one can build on, empty if there is none."""
+        state, other = self.state(), None
+        if state.get("train_fingerprint") not in (None, fingerprint(self.train_identity())):
+            other = "was trained with other settings"
+        elif state.get("labels") and (labels := self.labels()) and labels != state["labels"]:
+            other = "was trained on other labels"
+        elif state.get("best_sha256") and (best := self.checkpoint("best")) and sha256_file(best) != state["best_sha256"]:
+            other = "has another best.folo than the one it trained"
+        if other is None:
+            return state
+        if self.options.redo:
+            return {}
+        raise JobFailed(f"{self.home} {other}; use another --out, or --redo to replace it")
+
     def trained(self) -> dict | None:
-        """FOLO's summary of the finished training, if its checkpoint is still here and the settings are the same."""
-        state = read_json(self.state_file) if self.state_file.is_file() else {}
-        mine = fingerprint(self.train_identity())
-        if state.get("train_fingerprint") not in (None, mine):
-            if not self.options.redo:
-                raise JobFailed(f"{self.home} was trained with other settings; use another --out, or --redo to replace it")
-            return None
+        """FOLO's summary of the finished training, if its checkpoint is still here and nothing has changed."""
         # The log is the source of truth: it also covers a runner that was killed right after training.
         done = next((r for r in reversed(json_lines(self.home / "train.jsonl")) if r.get("event") == "done"), None)
-        return done if state and done and done.get("status") == "completed" and self.checkpoint("best") else None
+        return done if self.earlier() and done and done.get("status") == "completed" and self.checkpoint("best") else None
 
     def train_command(self, last: Path | None) -> list[str]:
         v, o = self.variant, self.options
@@ -173,40 +200,44 @@ class Job:
 
     def train(self) -> dict:
         if done := self.trained():
-            return done
+            return done if self.state().get("best_sha256") else self._trained(done)
         mine, log, err = fingerprint(self.train_identity()), self.home / "train.jsonl", self.home / "train.log"
-        state = read_json(self.state_file) if self.state_file.is_file() else {}
+        state = self.earlier()
         last = self.checkpoint("last") if state.get("train_fingerprint") == mine else None
-        if last is None and self.home.exists():
-            for stale in (self.home / "train", self.home / "val", log, err, self.result_file, self.home / "predictions.json.gz"):
+        if last is None:
+            for stale in (self.home / "train", self.home / "val", log, err):
                 shutil.rmtree(stale) if stale.is_dir() else stale.unlink(missing_ok=True)
-        self.home.mkdir(parents=True, exist_ok=True)
         # Two entries here mean that a later build continued the run.
         builds = list(dict.fromkeys([*(state.get("folo", []) if last else []), self.folo.version()]))
-        self._state(status="training", train_fingerprint=mine, folo=builds, error=None)
+        self._state(status="training", train_fingerprint=mine, labels=self.labels(), folo=builds, error=None, best_sha256="")
         if log.is_file() and not log.read_bytes().endswith(b"\n"):
             with log.open("ab") as f:
                 f.write(b"\n")  # a crash cut the last line; the next record must not join it
+        # The logs also hold earlier attempts. Only what this one adds says how it ended.
+        before, noise = len(json_lines(log)), err.stat().st_size if err.is_file() else 0
         code = run_logged(self.train_command(last), log, err)
         if done := self.trained():
-            self._state(status="trained")
-            return done
+            return self._trained(done)
         records = json_lines(log)
-        final = records[-1] if records else {}
+        final = records[-1] if len(records) > before else {}
         if final.get("status") == "stopped":
             raise Interrupted(f"{self.label}: training was stopped")
         why = final.get("error") or {}
         if last and why.get("code") == "run_not_resumable" and self.checkpoint("best"):
             # The last process died after its final epoch and before its summary. Write the summary it owed.
             epochs = [r for r in records if r.get("event") == "epoch"]
-            best = max(epochs, key=lambda r: r["val"]["map50_95"])
-            done = {"event": "done", "status": "completed", "recovered": True, "epochs_completed": epochs[-1]["epoch"],
-                    "best": {"epoch": best["epoch"], "map50_95": best["val"]["map50_95"]}}
+            measured = [r for r in epochs if (r.get("val") or {}).get("map50_95") is not None]
+            best = max(measured, key=lambda r: r["val"]["map50_95"], default=None)
+            done = {"event": "done", "status": "completed", "recovered": True, "epochs_completed": epochs[-1]["epoch"] if epochs else None,
+                    "best": best and {"epoch": best["epoch"], "map50_95": best["val"]["map50_95"]}}
             with log.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(done) + "\n")
-            self._state(status="trained")
-            return done
-        raise JobFailed(f"folo train ended with exit code {code}: {why.get('message') or _tail(err)}")
+            return self._trained(done)
+        raise JobFailed(f"folo train ended with exit code {code}: {why.get('message') or _tail(err, noise)}")
+
+    def _trained(self, done: dict) -> dict:
+        self._state(status="trained", best_sha256=sha256_file(self.checkpoint("best")))
+        return done
 
     # Testing
 
@@ -217,59 +248,66 @@ class Job:
 
     def test(self, training: dict) -> dict:
         """Run the held-out split once and score the saved boxes."""
-        best = self.source.checkpoint("best")
-        if best is None:
-            raise JobFailed(f"{self.source.home} has no best.folo")
-        work = self.home / "val"
+        source = self.source.state()
+        best, work = self.source.checkpoint("best"), self.home / "val"
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
-        predictions = work / "predictions.json"
+        predictions, packed = work / "predictions.json", work / self.boxes_file.name
         self._state(status="testing", error=None)
         code = run_logged(self.test_command(best, predictions), work / "val.jsonl", work / "val.log")
         report = next(iter(json_lines(work / "val.jsonl")[-1:]), {})
         if code or "effective" not in report:
             raise JobFailed(f"folo val ended with exit code {code}: {(report.get('error') or {}).get('message') or _tail(work / 'val.log')}")
+        # trained() compared the checkpoint with its recorded hash before the test. Another runner may have replaced it since.
+        if sha256_file(best) != source["best_sha256"]:
+            raise JobFailed(f"{best} changed while it was tested")
         effective = report["effective"]
         used = {"split": report["split"], "images": report["images"], "max_det": effective["max_det"], "conf": round(effective["conf"], 6), "missing images": report["coco"]["missing_images"]}
         want = {"split": "test", "images": self.dataset.images[2], "max_det": self.variant.max_det, "conf": CONF, "missing images": 0}
         if used != want:
             raise JobFailed(f"folo val used {used}, not {want}")
-        history = read_json(self.source.state_file)
         epochs = {r["epoch"]: r.get("duration_s", 0.0) for r in json_lines(self.source.home / "train.jsonl") if r.get("event") == "epoch"}
-        packed = self.home / "predictions.json.gz"
-        with predictions.open("rb") as src, gzip.GzipFile(f"{packed}.tmp", "wb", 6, mtime=0) as dst:
+        with predictions.open("rb") as src, gzip.GzipFile(packed, "wb", 6, mtime=0) as dst:
             shutil.copyfileobj(src, dst, 1 << 20)
-        os.replace(f"{packed}.tmp", packed)
         diagnostics = report.get("diagnostics") or {}
-        facts = {
-            "folo": {"train": history["folo"], "test": self.folo.version()},
-            "training": {**{k: training.get(k) for k in ("best", "epochs_completed", "resolved")}, "seconds": round(sum(epochs.values()), 1), "best_sha256": sha256_file(best)},
+        result = self._score(packed, {
+            "folo": {"train": source["folo"], "test": self.folo.version()},
+            "training": {**{k: training.get(k) for k in ("best", "epochs_completed", "resolved")}, "seconds": round(sum(epochs.values()), 1), "labels": source["labels"], "best_sha256": source["best_sha256"]},
             "test": {"effective": effective, "seconds": report.get("seconds"), "device": report.get("device"), "folo_coco_ap": report["coco"]["ap"],
                      "diagnostics": {k: diagnostics[k] for k in ("conf", "tp_iou", "bg_iou", "images_diagnosed", "failing_images", "summary") if k in diagnostics}},
-        }
-        result = self.score(facts)
+        })
+        # The result comes last: whoever sees it also sees its boxes.
+        os.replace(packed, self.boxes_file)
+        write_json_atomic(self.result_file, result, indent=1)
         shutil.rmtree(work)
         return result
 
-    def score(self, facts: dict | None = None) -> dict:
-        """Score the saved boxes. Without `facts`, refresh an earlier result after a change to the scorer."""
-        packed = self.home / "predictions.json.gz"
-        if facts is None:
-            if (old := self.result()) is None or not packed.is_file():
-                raise JobFailed("there is no result to score again")
-            facts = {k: old[k] for k in ("folo", "training", "test")}
+    def _score(self, packed: Path, facts: dict) -> dict:
+        path = self.dataset.truth(self.options.data)
+        truth = path.read_bytes()
+        if (digest := hashlib.sha256(truth).hexdigest()) != self.dataset.truth_sha256:
+            raise JobFailed(f"{path} has sha256 {digest}, the manifest has {self.dataset.truth_sha256}")
         with gzip.open(packed, "rt", encoding="utf-8") as f:
             boxes = json.load(f)
-        scores = scoring.score(read_json(self.dataset.truth(self.options.data)), boxes, imgsz=self.variant.imgsz)
-        if abs(scores["coco100"]["ap"] - (theirs := facts["test"]["folo_coco_ap"])) > AP_TOLERANCE:
+        scores = scoring.score(json.loads(truth), boxes, imgsz=self.variant.imgsz)
+        # Written so that a value that is not a number fails too.
+        if not abs(scores["coco100"]["ap"] - (theirs := facts["test"]["folo_coco_ap"])) <= AP_TOLERANCE:
             raise JobFailed(f"pycocotools gives AP {scores['coco100']['ap']:.6f} at 100 boxes, folo val --coco {theirs:.6f}")
         identity = self.identity()
-        result = {"format": RESULT_FORMAT, "variant": self.variant.name, "about": self.variant.about, "dataset": self.dataset.name, "domain": self.dataset.domain,
-                  "fingerprint": fingerprint(identity), "identity": identity, **facts, **scores}
-        write_json_atomic(self.result_file, result, indent=1)
-        return result
+        return {"format": RESULT_FORMAT, "variant": self.variant.name, "from": self.variant.source, "about": self.variant.about, "dataset": self.dataset.name, "domain": self.dataset.domain,
+                "fingerprint": fingerprint(identity), "identity": identity, **facts, **scores}
 
-    def run(self) -> dict:
+    def rescore(self) -> dict:
+        """Score the saved boxes again after a change to the scorer."""
+        with self._locked():
+            if (old := self.result()) is None or not self.boxes_file.is_file():
+                raise JobFailed("there is no result to score again")
+            result = self._score(self.boxes_file, {k: old[k] for k in ("folo", "training", "test")})
+            write_json_atomic(self.result_file, result, indent=1)
+            return result
+
+    @contextlib.contextmanager
+    def _locked(self):
         self.home.mkdir(parents=True, exist_ok=True)
         with (self.home / ".lock").open("a+b") as lock:
             try:
@@ -279,10 +317,20 @@ class Job:
             except OSError:
                 pass  # some network drives have no locks; there, give each runner its own --shard
             try:
+                yield
+            finally:
+                release_file_lock(lock)
+
+    def run(self) -> dict:
+        with self._locked():
+            try:
                 if done := self.result():
                     return done
-                training = self.train() if self.source.home == self.home else self.source.trained()
-                if training is None:
+                # The old numbers are void from here on. If the new test fails, they must not stay beside new boxes.
+                self.result_file.unlink(missing_ok=True)
+                self.boxes_file.unlink(missing_ok=True)
+                training = self.train() if self.source is self else self.source.trained()
+                if training is None or not self.source.trained_last():
                     raise JobFailed(f"{self.source.label} is not trained yet")
                 result = self.test(training)
                 self._state(status="done")
@@ -293,11 +341,13 @@ class Job:
             except Interrupted:
                 raise
             except Exception as e:  # whatever went wrong here, the other jobs of a long sweep must still run
-                why = str(e) if isinstance(e, JobFailed) else f"{type(e).__name__}: {e}"
+                why = _reason(e)
                 self._state(status="failed", error=why)
                 raise JobFailed(why) from e
-            finally:
-                release_file_lock(lock)
+
+
+def _reason(e: BaseException) -> str:
+    return str(e) if isinstance(e, (JobFailed, SystemExit)) else f"{type(e).__name__}: {e}"
 
 
 def run_all(jobs: list[Job], suite: Suite, *, fetch: bool, evict: bool, say=print) -> int:
@@ -309,16 +359,23 @@ def run_all(jobs: list[Job], suite: Suite, *, fetch: bool, evict: bool, say=prin
             if (result := job.result()) is None:
                 if fetch:
                     suites.fetch(suite, d, job.options.data)
-                elif bad := suites.problems(d, job.options.data):
+                elif bad := suites.problems(d, job.options.data):  # fetch() checks too
                     raise JobFailed(f"{'; '.join(bad)} (--fetch downloads datasets)")
                 say(f"{prefix}: running")
                 result = job.run()
             say(f"{prefix}: AP {result['metrics']['ap'] * 100:.1f}, AP50 {result['metrics']['ap50'] * 100:.1f}")
-        except (JobFailed, SystemExit) as e:
+        except Interrupted:
+            raise
+        except (Exception, SystemExit) as e:  # a full disk or a damaged file costs one job, not the sweep
             failed.append(job.label)
-            say(f"{prefix}: FAILED: {e}")
+            say(f"{prefix}: FAILED: {_reason(e)}")
         if evict and (n == len(jobs) or jobs[n].dataset != d) and not any(f.endswith(f"/{d.name}") for f in failed):
-            suites.evict(suite, d, job.options.data)
+            try:
+                why = "" if suites.evict(suite, d, job.options.data) else "it is not an unchanged copy from --fetch"
+            except (OSError, ValueError) as e:
+                why = _reason(e)
+            if why and d.folder(job.options.data).exists():
+                say(f"{d.name}: the dataset stays on disk: {why}")
     if failed:
         say(f"{len(failed)} of {len(jobs)} jobs failed: {', '.join(failed)}. Run the same command again to retry them.")
     return len(failed)
@@ -368,13 +425,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.rescore:
         try:
             for job in (j for j in jobs if j.result_file.is_file()):
-                print(f"{job.label}: AP {job.score()['metrics']['ap'] * 100:.1f}", flush=True)
-        except (JobFailed, OSError) as e:
-            raise SystemExit(f"{job.label}: {e}") from e
+                print(f"{job.label}: AP {job.rescore()['metrics']['ap'] * 100:.1f}", flush=True)
+        except (JobFailed, OSError, ValueError) as e:
+            raise SystemExit(f"{job.label}: {_reason(e)}") from e
         return 0
     to_train = []
     for job in jobs:
-        with contextlib.suppress(JobFailed):
+        with contextlib.suppress(Exception):  # the run below reports it for that job
             if not job.variant.source and job.result() is None and job.trained() is None:
                 to_train.append(job)
     images = sum(cost(j.dataset) * j.variant.epochs for j in to_train)

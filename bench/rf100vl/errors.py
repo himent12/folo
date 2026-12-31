@@ -41,7 +41,7 @@ def average_precision(scores: np.ndarray, hits: np.ndarray, positives: int) -> f
 
 
 def _collect(ev, gt: dict):
-    """All counted detections in COCOeval's order, and all counted truths, with their IoU 0.5 matches."""
+    """All counted detections by image and then by their order in the file, and all counted truths, with their matches."""
     images, cats = ev.params.imgIds, ev.params.catIds
     stride, areas = len(images), len(ev.params.areaRng)
     box_of = {i: a["bbox"] for i, a in ev.cocoDt.anns.items()}
@@ -53,7 +53,7 @@ def _collect(ev, gt: dict):
         "box": np.array([a["bbox"] for a in gt["annotations"]], dtype=float).reshape(-1, 4),
         "at": np.zeros((len(ev.params.iouThrs), len(gt["annotations"])), dtype=bool),
     }
-    image, cat, box, value, hit = [], [], [], [], []
+    image, cat, box, value, hit, number = [], [], [], [], [], []
     for k in range(len(cats)):
         for i in range(stride):
             row = ev.evalImgs[k * areas * stride + i]
@@ -65,9 +65,12 @@ def _collect(ev, gt: dict):
                 continue
             for d, score, match, ignored in zip(row["dtIds"], row["dtScores"], row["dtMatches"][0], row["dtIgnore"][0]):
                 if not ignored:
-                    image.append(i); cat.append(k); box.append(box_of[d]); value.append(score); hit.append(match > 0)
+                    image.append(i); cat.append(k); box.append(box_of[d]); value.append(score); hit.append(match > 0); number.append(d)
     det = {"image": np.array(image, dtype=int), "cat": np.array(cat, dtype=int), "box": np.array(box, dtype=float).reshape(-1, 4),
            "score": np.array(value, dtype=float), "hit": np.array(hit, dtype=bool)}
+    # COCOeval breaks ties in score by this order. It must not depend on the class, which _repair changes.
+    order = np.lexsort((np.array(number, dtype=int), det["image"]))
+    det = {k: v[order] for k, v in det.items()}
     truth = {k: v[..., ~crowd] if k == "at" else v[~crowd] for k, v in truth.items()}
     return det, truth
 

@@ -107,6 +107,9 @@ training starts, the runner asks `folo describe` whether the build knows every o
   | `background` | touches nothing, IoU under 0.1 |
   | `missed` | no box: an object without a hit and without a `class` or `loose` box |
 
+  A box that fits several rows counts as the first of `duplicate`, `class`, `loose` and `both`. TIDE's own program tests
+  `loose` first, so its numbers differ a little.
+
 - **Object size at the network input:** COCO calls an object small by its size in the original photo. In a 4000 px
   photo, a 100 px object is only 16 px at 640. This table uses the size the network sees.
 - **Crowded images:** AP with 500 boxes, with 100 per class, and with the 100 best boxes of an image.
@@ -115,15 +118,21 @@ training starts, the runner asks `folo describe` whether the build knows every o
 
 `report.csv` adds the counts of `folo val --diagnostics`.
 
-`--fail-on-regression 0.5` exits with 1 if a variant's mean AP is more than 0.5 below the baseline, or if a dataset is
-missing. `--fail-on-domain-regression 2` also checks each domain.
+`--fail-on-regression 0.5` exits with 1 if a variant's mean AP is more than 0.5 below the baseline, if a result is
+missing, or if results do not belong together: made from different data, or from a checkpoint that has been trained again
+since. It needs `--variants` and `--datasets`, because a run that left no result can only be missed by name.
+`--fail-on-domain-regression 2` also checks each domain.
 
 ## Results on disk
 
 Each pair has a folder `<out>/<variant>/<dataset>/` with `result.json`, the boxes in `predictions.json.gz`, the logs
-and `train/run/weights/best.folo`. A finished job is skipped the next time. If the settings, weights or data changed
-since, the runner refuses to mix the results; use another `--out`, or `--redo` to replace them. `--rescore` computes
-the scores again from the saved boxes without a GPU.
+and `train/run/weights/best.folo`. A finished job is skipped the next time. If the settings, weights, labels or
+`best.folo` changed since, the runner refuses to mix the results; use another `--out`, or `--redo` to replace them.
+`--redo` deletes the old result before it starts. `--rescore` computes the scores again from the saved boxes without a
+GPU.
+
+`--evict` deletes a dataset once its jobs are done, but only a copy that `--fetch` made in that place and that has no
+new or changed files. Do not use it when another runner reads the same datasets.
 
 A new `folo` build does not make old results invalid, but the report warns when one variant mixes builds.
 
@@ -141,7 +150,8 @@ it when its jobs are done and packs the results into `rf100vl-0-of-8.tgz`. Nothi
 - **RunPod:** put a network volume at `/workspace` and set `NVIDIA_DRIVER_CAPABILITIES=all`. If the pod is lost, run
   the same script in a new one on that volume. A stop command is `--on-exit 'runpodctl stop pod "$RUNPOD_POD_ID"'`.
 - **Colab:** mount Google Drive, upload the script and run `!WORK=/content/drive/MyDrive/rf100vl bash shard0.sh`.
-- Weights for `--weights-dir` go into `weights/` in the `WORK` folder.
+- `WORK` must be a new folder, or one that this script made. Only a `weights/` folder may be there before: put the files
+  for `--weights-dir` in it.
 - The folder keeps the first `folo` build and harness it installed. Pick them with `--folo-version` and `--ref`.
 
 Merge the archives and compare:
@@ -150,5 +160,7 @@ Merge the archives and compare:
 python bench/rf100vl/cloud_run.py merge --into runs-bench/rf100vl rf100vl-*.tgz
 python bench/rf100vl/report.py --baseline s --datasets full100 --out runs-bench/rf100vl/report
 ```
+
+`merge` stops if two archives hold different scores or boxes for one job.
 
 [Up: bench/](../README.md)

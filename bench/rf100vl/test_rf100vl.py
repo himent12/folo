@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib, csv, hashlib, io, re, shutil, subprocess, sys, tarfile, unittest
+import contextlib, csv, gzip, hashlib, io, os, re, shutil, subprocess, sys, tarfile, unittest, urllib.error
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
@@ -90,11 +91,22 @@ class Fetching(TempDirCase):
         self.assertEqual(self.fetch(self.opener(self.archive[:1000])), "fetched")
         self.assertEqual(self.asked, [None, "bytes=1000-"])
         self.assertEqual(suites.problems(self.dataset, self.here), [])
-        self.assertEqual(list((self.here / ".downloads").iterdir()), [])
+        self.assertEqual([p.name for p in (self.here / ".downloads").iterdir()], ["alpha.json"])
         self.assertEqual(self.fetch(None), "present")
 
     def test_a_server_without_ranges_starts_over(self) -> None:
         self.assertEqual(self.fetch(self.opener(self.archive[:1000], ranged=False)), "fetched")
+
+    def test_a_refused_range_starts_over(self) -> None:
+        answer = self.opener(self.archive[:1000])
+
+        def open_url(request, timeout):
+            reply = answer(request, timeout)
+            if len(self.asked) == 2:
+                raise urllib.error.HTTPError(request.full_url, 416, "Range Not Satisfiable", None, None)
+            return reply
+        self.assertEqual(self.fetch(open_url), "fetched")
+        self.assertEqual(self.asked, [None, "bytes=1000-", None])
 
     def test_a_wrong_archive_is_removed(self) -> None:
         with self.assertRaisesRegex(SystemExit, "the download was removed"):
@@ -109,15 +121,41 @@ class Fetching(TempDirCase):
             self.fetch(self.opener())
         self.assertFalse(list(self.root.rglob("evil.txt")))
 
-    def test_only_a_fetched_copy_is_ever_deleted(self) -> None:
-        shutil.copytree(self.there / "alpha", self.here / "alpha")
-        self.assertEqual(self.fetch(None), "present")
-        self.assertFalse(suites.evict(self.suite, self.dataset, self.here))
-        self.assertTrue((self.here / "alpha").is_dir())
-        shutil.rmtree(self.here / "alpha")
+    def evict(self, root: Path | None = None) -> bool:
+        return suites.evict(self.suite, self.dataset, root or self.here)
+
+    def test_only_an_unchanged_fetched_copy_is_ever_deleted(self) -> None:
+        mine = self.here / "alpha"
+        shutil.copytree(self.there / "alpha", mine)
+        self.assertEqual((self.fetch(None), self.evict()), ("present", False))
+        shutil.rmtree(mine)
         self.fetch(self.opener())
-        self.assertTrue(suites.evict(self.suite, self.dataset, self.here))
+        shutil.copytree(self.here, self.root / "moved")
+        self.assertFalse(self.evict(self.root / "moved"), "a copy of a fetched folder belongs to the user")
+        (mine / "notes.txt").write_text("mine", encoding="utf-8")
+        self.assertFalse(self.evict())
+        (mine / "notes.txt").unlink()
+        image = mine / "train" / "0.jpg"
+        before = image.stat()
+        image.write_bytes(b"edited")
+        self.assertFalse(self.evict())
+        image.write_bytes(b"")
+        os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertTrue(self.evict())
+        self.assertEqual((mine.exists(), list((self.here / ".downloads").iterdir())), (False, []))
+
+    def test_an_interrupted_deletion_leaves_no_half_dataset(self) -> None:
+        self.fetch(self.opener())
+        with mock.patch.object(suites.Path, "unlink", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.evict()
         self.assertFalse((self.here / "alpha").exists())
+        self.assertEqual(self.fetch(self.opener()), "fetched")
+
+    def test_a_damaged_fetched_copy_is_refused(self) -> None:
+        self.fetch(self.opener())
+        (self.here / "alpha" / "train" / "1.jpg").unlink()
+        with self.assertRaisesRegex(SystemExit, "misses 1 image files"):
+            self.fetch(None)
 
 
 class Variants(TempDirCase):
@@ -205,6 +243,14 @@ class Scoring(unittest.TestCase):
         self.assertAlmostEqual(r["covered50"], 1.0)
         self.assertAlmostEqual(r["metrics"]["recall50"], 5 / 6)
 
+    def test_a_repaired_class_keeps_cocos_order_among_equal_scores(self) -> None:
+        gt = toy_truth(2, 1)
+        gt["annotations"][1]["category_id"] = 1  # a cat in the first image, a dog in the second
+        dets = [box(0, 1, 10, 0.9), box(1, 0, 400, 0.9), box(1, 1, 10, 0.95)]
+        r, fixed = scoring.score(gt, dets), scoring.score(gt, [dets[0] | {"category_id": 0}, *dets[1:]])
+        self.assertAlmostEqual(r["metrics"]["ap50"], 0.5)
+        self.assertAlmostEqual(r["metrics"]["ap50"] + r["errors"]["ap50_gain"]["class"], fixed["metrics"]["ap50"])
+
     def test_sizes_are_measured_at_the_network_input(self) -> None:
         for im in self.gt["images"]:
             im["width"] = 2560  # a 40 px object is 10 px wide at 640
@@ -282,7 +328,7 @@ class Reports(TempDirCase):
     def test_the_gate(self) -> None:
         self.write("s", {"pill": 0.5, "actions": 0.5, "ball": 0.5})
         self.write("n", {"pill": 0.46, "actions": 0.51, "ball": 0.51})
-        everything = ("--datasets", "pill,actions,ball")
+        everything = ("--variants", "s,n", "--datasets", "pill,actions,ball")
         self.assertEqual(self.call(*everything, "--fail-on-regression", "1")[0], 0)
         code, said = self.call(*everything, "--fail-on-regression", "0.5")
         self.assertEqual(code, 1)
@@ -290,15 +336,38 @@ class Reports(TempDirCase):
         code, said = self.call(*everything, "--fail-on-regression", "1", "--fail-on-domain-regression", "3")
         self.assertEqual(code, 1)
         self.assertIn("4.00 AP below s on Misc", said)
-        code, said = self.call("--datasets", "pill,actions,ball,buoy-onboarding", "--fail-on-regression", "50")
+        code, said = self.call("--variants", "s,n", "--datasets", "pill,actions,ball,buoy-onboarding", "--fail-on-regression", "50")
         self.assertEqual(code, 1, "an unfinished sweep is not a pass")
         self.assertIn("n is not finished: 1 of 4", said)
-        code, said = self.call("--variants", "s", "--fail-on-regression", "1")
+        code, said = self.call("--variants", "s", "--datasets", "pill", "--fail-on-regression", "1")
         self.assertEqual(code, 1, "a baseline alone is not a pass")
+        with self.assertRaisesRegex(SystemExit, "no results of l"):
+            self.call("--variants", "s,n,l", "--datasets", "pill", "--fail-on-regression", "50")
+        for named in ((), everything[:2], everything[2:]):
+            with self.subTest(named), self.assertRaisesRegex(SystemExit, "needs --variants and --datasets"):
+                self.call(*named, "--fail-on-regression", "50")
+        for bad in ("nan", "inf", "-1", "x"):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                self.call(*everything, "--fail-on-regression", bad)
+
+    def test_results_that_do_not_belong_together_fail_the_gate(self) -> None:
+        check = ("--datasets", "pill", "--fail-on-regression", "50", "--variants")
+        self.write("s", {"pill": 0.5})
+        self.write("s-fast", {"pill": 0.5}, **{"from": "s"})
+        self.assertEqual(self.call(*check, "s,s-fast")[0], 0)
+        self.write("s-fast", {"pill": 0.5}, **{"from": "s"}, training={"best": None, "seconds": 1, "best_sha256": "old"})
+        code, said = self.call(*check, "s,s-fast")
+        self.assertEqual(code, 1)
+        self.assertIn("s-fast tested an older checkpoint of s on pill", said)
+        self.assertIn("- s-fast tested an older checkpoint", self.call()[1])
+        self.write("n", {"pill": 0.5}, identity={"train": {"sha256": "other"}, "test": {}})
+        code, said = self.call(*check, "s,n")
+        self.assertEqual(code, 1)
+        self.assertIn("n and s used different data for pill", said)
 
     def test_mixed_runs_are_pointed_out(self) -> None:
         self.write("s", {"pill": 0.5, "actions": 0.5})
-        self.write("s", {"ball": 0.5}, folo={"train": ["folo 1", "folo 2"], "test": "folo 2"}, identity={"train": {"epochs": 2}, "test": {"max_det": 500}})
+        self.write("s", {"ball": 0.5}, folo={"train": ["folo 1", "folo 2"], "test": "folo 2"}, identity={"train": {"sha256": "", "epochs": 2}, "test": {"max_det": 500}})
         text = self.call()[1]
         self.assertIn("s mixes folo builds: folo 1, folo 2", text)
         self.assertIn("s mixes 2 different training settings", text)
@@ -309,6 +378,11 @@ class Reports(TempDirCase):
         self.write("s", {"pill": 0.5})
         with self.assertRaisesRegex(SystemExit, "no results of x"):
             self.call("--variants", "x")
+        for bad in (float("nan"), float("inf"), 1.5, None):
+            self.write("n", {"pill": bad})
+            with self.subTest(bad), self.assertRaisesRegex(SystemExit, "is damaged"):
+                self.call()
+        shutil.rmtree(self.root / "n")
         shutil.move(self.root / "s", self.root / "other")
         with self.assertRaisesRegex(SystemExit, "wrong folder"):
             self.call()
@@ -322,11 +396,49 @@ class Cloud(TempDirCase):
         self.assertNotRegex(text, r"@[A-Z_]+@")
         self.assertIn("'--datasets=domain:Lab Imaging,!pill' --shard=1/3", text)
         self.assertIn("timeout --signal=TERM --kill-after=300 5400 python3", text)
-        for key, bad in {"version": "x; rm -rf /", "ref": "$(id)", "work": '/a"$(id)', "data": "relative"}.items():
-            with self.subTest(key), self.assertRaises(SystemExit):
+        for key, bad in (("version", "x; rm -rf /"), ("ref", "$(id)"), ("work", '/a"$(id)'), ("work", "/"), ("data", "relative"), ("data", "//"), ("max_hours", 0.0001), ("max_hours", float("inf")), ("max_hours", float("nan"))):
+            with self.subTest(key, bad=bad), self.assertRaises(SystemExit):
                 cloud_run.script(**self.options | {key: bad})
-        if bash := shutil.which("bash") if sys.platform != "win32" else None:
-            self.assertEqual(subprocess.run([bash, "-n"], input=text, text=True, capture_output=True).stderr, "")
+
+    @unittest.skipIf(sys.platform == "win32", "the script runs on Linux")
+    def test_the_script_runs_and_leaves_other_folders_alone(self) -> None:
+        tools, calls, work = self.root / "tools", self.root / "calls", self.root / "new folder"
+        tools.mkdir()
+        write_json(self.root / "tar" / "repo" / "bench" / "rf100vl" / "runners.py", {})
+        with tarfile.open(self.root / "repo.tgz", "w:gz") as tar:
+            tar.add(self.root / "tar" / "repo", "repo")
+        (self.root / "folo").write_text("#!/bin/sh\necho '{\"vendor\":4318}'\n", encoding="utf-8")
+        (self.root / "install.sh").write_text(f"mkdir -p \"$4\" && cp '{self.root}/folo' \"$4/folo\"\n", encoding="utf-8")
+        for name, body in {
+            "id": "echo 1000", "sudo": '[ "$1" != tee ] || cat > /dev/null',
+            "curl": f"case \"$*\" in *install.sh*) cp '{self.root}/install.sh' \"$5\" ;; *) cat '{self.root}/repo.tgz' ;; esac",
+            "python3": '[ "$1" != -c ] || exit 0; [ -z "$RESULT" ] || { mkdir -p "$WORK/results/s/pill"; echo {} > "$WORK/results/s/pill/result.json"; }; exit "$CODE"',
+        }.items():
+            (tools / name).write_text(f"#!/bin/bash\necho {name} \"$*\" >> '{calls}'\n{body}\n", encoding="utf-8")
+            (tools / name).chmod(0o755)
+        script = self.root / "shard.sh"
+        script.write_text(cloud_run.script(**self.options, on_exit="echo bye"), encoding="utf-8")
+
+        def run(where: Path | str, **env: str) -> subprocess.CompletedProcess:
+            calls.write_text("", encoding="utf-8")
+            return subprocess.run(["bash", str(script)], stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False,
+                                  env={"PATH": f"{tools}:/usr/bin:/bin", "WORK": str(where), "DATA": str(self.root / "data"), "TMPDIR": str(tools), "RESULT": "", "CODE": "0", **env})
+
+        failed = run(work, CODE="7")
+        self.assertEqual(failed.returncode, 7, failed.stdout + failed.stderr)
+        self.assertIn("no job has finished yet", failed.stdout)
+        self.assertTrue(failed.stdout.endswith("bye\n"))
+        done = run(work, RESULT="1")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("\ncurl ", calls.read_text(encoding="utf-8"), "a second start uses the same build")
+        with tarfile.open(work / "rf100vl-1-of-3.tgz") as tar:
+            self.assertEqual(tar.getnames(), ["./s/pill/result.json"])
+        foreign = self.root / "projects"
+        write_json(foreign / "src" / "mine.json", {})
+        for where in (foreign, "/", "relative"):
+            with self.subTest(where):
+                self.assertEqual((run(where).returncode, calls.read_text(encoding="utf-8")), (1, ""))
+        self.assertEqual([p.name for p in foreign.rglob("*")], ["src", "mine.json"])
 
     def test_the_plan_counts_every_dataset_once(self) -> None:
         chosen = [SimpleNamespace(source=None, epochs=100), SimpleNamespace(source="s", epochs=100)]
@@ -336,9 +448,9 @@ class Cloud(TempDirCase):
         self.assertTrue(re.search(r"[0-9.]+ GPU hours at 500 images/s", text))
 
     def test_merging(self) -> None:
-        def add(root: str, variant: str, name: str, **changes) -> Path:
-            write_json(self.root / root / variant / name / "result.json", row(variant, SUITE.datasets[name], 0.5, **changes))
-            (self.root / root / variant / name / "predictions.json.gz").write_bytes(b"boxes")
+        def add(root: str, variant: str, name: str, ap: float = 0.5, boxes: bytes = b"boxes", level: int = 6, **changes) -> Path:
+            write_json(self.root / root / variant / name / "result.json", row(variant, SUITE.datasets[name], ap, **changes))
+            (self.root / root / variant / name / "predictions.json.gz").write_bytes(gzip.compress(boxes, mtime=level, compresslevel=level))
             return self.root / root
 
         one, two, into = add("one", "s", "pill"), add("two", "s", "ball"), self.root / "into"
@@ -346,12 +458,21 @@ class Cloud(TempDirCase):
             tar.add(two, ".")
             tar.addfile(tarfile.TarInfo("../../evil/result.json"), io.BytesIO())
         self.assertEqual(cloud_run.merge(SUITE, [one, self.root / "two.tgz"], into), {"added": 2, "already there": 0})
-        self.assertEqual((into / "s" / "ball" / "predictions.json.gz").read_bytes(), b"boxes")
+        self.assertEqual((into / "s" / "ball" / "predictions.json.gz").read_bytes(), gzip.compress(b"boxes", mtime=6, compresslevel=6))
         self.assertEqual(cloud_run.merge(SUITE, [one], into), {"added": 0, "already there": 1})
         with self.assertRaisesRegex(SystemExit, "other settings"):
             cloud_run.merge(SUITE, [add("three", "s", "pill", fingerprint="0")], into)
         with self.assertRaisesRegex(SystemExit, "another training run"):
             cloud_run.merge(SUITE, [add("four", "s", "pill", training={"best": None, "seconds": 1, "best_sha256": "c"})], into)
+        again = add("five", "s", "pill", level=1, training={"best": {"epoch": 1}, "seconds": 9.0, "best_sha256": "b"})
+        self.assertEqual(cloud_run.merge(SUITE, [again], into), {"added": 0, "already there": 1}, "only the time and the packing differ")
+        for name, other in {"six": {"ap": 0.2}, "seven": {"boxes": b"other"}}.items():
+            with self.subTest(other), self.assertRaisesRegex(SystemExit, "other scores or boxes"):
+                cloud_run.merge(SUITE, [add(name, "s", "pill", **other)], into)
+        with tarfile.open(self.root / "twice.tgz", "w:gz") as tar:
+            tar.add(one, "."); tar.add(one, ".")
+        with self.assertRaisesRegex(SystemExit, "twice"):
+            cloud_run.merge(SUITE, [self.root / "twice.tgz"], self.root / "elsewhere")
         with self.assertRaisesRegex(SystemExit, "has no results"):
             cloud_run.merge(SUITE, [self.root / "into" / "s"], into)
 

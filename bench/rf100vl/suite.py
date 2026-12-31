@@ -7,7 +7,7 @@ python bench/rf100vl/suite.py check --data datasets/rf100-vl --datasets full100
 
 from __future__ import annotations
 
-import os, re, shutil, sys, tarfile, tempfile, time, urllib.error, urllib.request
+import hashlib, os, re, shutil, sys, tarfile, tempfile, time, urllib.error, urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from _common import cli, md_table, read_json, sha256_file, write_json_atomic  # 
 MANIFEST = _HERE / "manifest.json"
 SPLITS = ("train", "valid", "test")
 TRUTH = "_annotations.coco.json"
-STAMP = ".rf100vl.json"
+WORKSPACE = ".downloads"  # partial downloads, and one receipt for every copy that fetch() made
 # More than half of the test images have the same photo, or a frame of the same video, in train.
 TWINS_LIMIT = 0.5
 
@@ -153,6 +153,8 @@ def _download(url: str, part: Path, size: int, *, opener=urllib.request.urlopen,
         except urllib.error.HTTPError as e:
             if e.code in (401, 403, 404):
                 raise SystemExit(f"{url}: HTTP {e.code}") from e
+            if e.code == 416:
+                part.unlink(missing_ok=True)  # the server cannot continue this file, so start over
             error = e
         except OSError as e:
             error = e
@@ -176,17 +178,31 @@ def _extract(archive: Path, name: str, into: Path) -> Path:
     return into / name
 
 
+def _receipt(dataset: Dataset, root: Path) -> Path:
+    return Path(root) / WORKSPACE / f"{dataset.name}.json"
+
+
+def _claim(suite: Suite, dataset: Dataset, root: Path, folder: Path) -> dict:
+    """What makes `folder` the copy that fetch() put at `root`: its place, the folder itself and every file in it."""
+    rows = []
+    for at, folders, files in os.walk(folder):
+        rows += [f"{os.path.relpath(os.path.join(at, name), folder)}/" for name in folders]
+        for name in files:
+            info = os.stat(path := os.path.join(at, name), follow_symlinks=False)
+            rows.append(f"{os.path.relpath(path, folder)}\0{info.st_size}\0{info.st_mtime_ns}")
+    return {"revision": suite.revision, "sha256": dataset.sha256, "home": str(Path(root).resolve() / dataset.name), "folder": os.stat(folder).st_ino,
+            "files": len(rows), "listing": hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", "surrogatepass")).hexdigest()}
+
+
 def fetch(suite: Suite, dataset: Dataset, root: Path, *, opener=urllib.request.urlopen, pause: float = 5.0) -> str:
     """Make sure `root` holds a checked copy of `dataset`. Returns `present`, or `fetched`."""
     root, home = Path(root), dataset.folder(root)
-    want = {"revision": suite.revision, "sha256": dataset.sha256}
     if home.exists():
-        if (home / STAMP).is_file() and read_json(home / STAMP) == want:
-            return "present"
+        # Checked every time: `folo train` skips missing images, so it would not notice a damaged copy.
         if bad := problems(dataset, root):
             raise SystemExit(f"{home} exists but does not match the manifest: {'; '.join(bad)}. Move it away to fetch a new copy.")
-        return "present"  # not stamped: evict() must never delete a copy that fetch() did not make
-    downloads = root / ".downloads"
+        return "present"
+    downloads = root / WORKSPACE
     downloads.mkdir(parents=True, exist_ok=True)
     part = downloads / f"{dataset.name}.{dataset.sha256[:12]}.tar.part"
     _download(suite.url(dataset), part, dataset.bytes, opener=opener, pause=pause)
@@ -197,19 +213,21 @@ def fetch(suite: Suite, dataset: Dataset, root: Path, *, opener=urllib.request.u
         unpacked = _extract(part, dataset.name, Path(tmp))
         if bad := problems(dataset, Path(tmp)):
             raise SystemExit(f"{dataset.name}: the archive does not match the manifest: {'; '.join(bad)}")
-        write_json_atomic(unpacked / STAMP, want)
+        write_json_atomic(_receipt(dataset, root), _claim(suite, dataset, root, unpacked))
         os.replace(unpacked, home)
     part.unlink()
     return "fetched"
 
 
 def evict(suite: Suite, dataset: Dataset, root: Path) -> bool:
-    """Delete a copy that `fetch` can bring back. A folder without this suite's stamp is left alone."""
-    home = dataset.folder(root)
-    stamp = home / STAMP
-    if not stamp.is_file() or read_json(stamp) != {"revision": suite.revision, "sha256": dataset.sha256}:
+    """Delete the copy that fetch() made at `root`. Any other folder stays, also a fetched one with new or changed files."""
+    home, receipt = dataset.folder(root), _receipt(dataset, root)
+    if not receipt.is_file() or home.is_symlink() or not home.is_dir() or read_json(receipt) != _claim(suite, dataset, root, home):
         return False
-    shutil.rmtree(home)
+    # Moved away first: an interrupted deletion must not leave half a dataset that looks usable.
+    with tempfile.TemporaryDirectory(dir=receipt.parent, prefix="evict-", ignore_cleanup_errors=True) as tmp:
+        os.replace(home, Path(tmp) / dataset.name)
+        receipt.unlink()
     return True
 
 
