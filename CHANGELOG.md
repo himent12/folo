@@ -14,7 +14,7 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   could be wrong too ([docs/API.md](docs/API.md)).
 
 ### Changed
-- On the GPU, `f32` training steps take 8–10% less time and detector inference in `f32` 6–10% less (measured on an RTX
+- On the GPU, `f32` training steps take 8–9% less time and detector inference in `f32` 6–10% less (measured on an RTX
   4080 SUPER). Browsers use the same kernels. Training with `amp` on tensor cores is as fast as before
   ([docs/GPU.md](docs/GPU.md#choosing-a-tile)).
 - `f16` inference and `folo serve` / `folo mcp` runs with `amp` use the GPU's tensor cores by default on NVIDIA
