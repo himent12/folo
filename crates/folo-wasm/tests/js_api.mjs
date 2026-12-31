@@ -192,7 +192,8 @@ const file = (metadata, rest = 0) => {
   bytes.set(header, 8);
   return bytes;
 };
-const task = (name, rest) => file({ "folo.format": "1", "folo.task": name, "folo.kind": "model" }, rest);
+const described = { "folo.format": "1", "folo.kind": "weights", "folo.arch": "folo-n", "folo.config": '{"family":"any","spec":1}' };
+const task = (name, rest) => file({ ...described, "folo.task": name }, rest);
 
 test("inspectModelTask reads the header and nothing else", () => {
   for (const name of ["segment", "pose", "world", "omni"]) assert.equal(inspectModelTask(task(name)), name);
