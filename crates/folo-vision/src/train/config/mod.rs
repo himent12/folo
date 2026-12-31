@@ -406,6 +406,11 @@ pub struct TrainConfig {
     /// the inverse frequency, less is milder. In `0..=1`; `0` is off.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub auto_cls_weights: f64,
+    /// Draw the plots of the run into its folder ([`TrainOptions::run_dir`](super::TrainOptions::run_dir)): the labels
+    /// (`labels.png`), the first batch (`train_batch0.jpg`), the losses and metrics of all epochs (`results.png`), and the
+    /// precision-recall curve, F1 curve and confusion matrices of the best epoch (docs/VISION.md).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plots: bool,
     /// Extra records of the run for other tools (`results.csv`, TensorBoard, JSON lines, a webhook), all off.
     #[serde(skip_serializing_if = "is_zero")]
     pub trackers: TrackerConfig,
@@ -562,6 +567,7 @@ impl Default for TrainConfig {
             rect_train: false,
             cls_weights: None,
             auto_cls_weights: 0.0,
+            plots: false,
             trackers: TrackerConfig::default(),
         }
     }

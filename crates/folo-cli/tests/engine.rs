@@ -146,7 +146,8 @@ fn tiny_run() -> Arc<TinyRun> {
     // Space in folder name: hints that print it must quote it (#314).
     let (data, project) = (root.join("shapes set"), root.join("runs"));
     write_synth_yolo(&data, 12, 64, &["circle", "square"], 5, 4.0 / 12.0);
-    let fl = "--json --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 1 --name tiny";
+    let fl =
+        "--json --imgsz 64 --batch 4 --epochs 1 --workers 2 --close-mosaic 1 --set plots=true --name tiny";
     let train = folo_with(&argv(&["train", "--data", s(&data), "--project", s(&project)], fl), None);
     let run = project.join("tiny");
     let best = run.join("weights/best.folo");
@@ -179,6 +180,12 @@ fn train_val_predict_export_with_json() {
         run,
         &["config.json", "metrics.jsonl", "weights/last.folo", "weights/best.folo", "samples/epoch_001.json"],
     );
+    // From `--set plots=true`.
+    let plots = "labels.png train_batch0.jpg results.png PR_curve.png F1_curve.png confusion_matrix.png \
+                 confusion_matrix_normalized.png";
+    for name in plots.split_whitespace() {
+        assert!(folo_data::read_image(&run.join(name)).is_ok(), "{name}");
+    }
     assert!(!vs(&done["run_dir"]).contains('\\') && !vs(&done["weights"]["best"]).contains('\\'));
     lines.iter().for_each(assert_no_f32_noise);
 

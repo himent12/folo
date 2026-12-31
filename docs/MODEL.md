@@ -1007,6 +1007,7 @@ Implementation: `folo_vision::loss` (`detection_loss`, `LossConfig` with these w
 | `rect_train` | false | rectangular training batches (§8.6) |
 | `cls_weights` | none | weight of each class in the classification loss, one value `>= 0` per trained class (§7.4) |
 | `auto_cls_weights` | 0.0 | weights from the number of training boxes to the power of minus this, in `0..=1` (§7.4); `0` is off |
+| `plots` | false | draw the plots of the run into its folder (VISION.md, "Diagnostic plots") |
 | `trackers` | all off | records for other tools: `{ "csv": false, "tensorboard": false, "jsonl": false, "webhook": null }` (VISION.md, "Experiment trackers") |
 
 The `lora_*` keys and those from `max_time_secs` to `trackers` are left out of the serialized config at their defaults.

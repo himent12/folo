@@ -170,6 +170,7 @@ impl Trainer {
                 .map_err(|e| Error::io(&p, e))?;
         }
         self.emit_startup_logs();
+        let mut plots = self.start_plots();
         self.time.start(self.epoch);
         let (run_start, mut clock, epochs) = (Instant::now(), Clock::default(), self.cfg.epochs);
         let (mut stopped, mut early_stopped, mut epoch_logs) = (false, false, Vec::new());
@@ -276,6 +277,9 @@ impl Trainer {
                 (duration_s - (clock.wall[0] + clock.wall[1] - batches_before) - val.seconds).max(0.0),
             );
             let ep = folo_api::Epoch { epoch: e + 1, train_loss, val: metrics, duration_s };
+            if let Some(w) = plots.as_mut().and_then(|p| p.add(&ep, improved.then_some(val.report))) {
+                self.log_warn(w);
+            }
             epoch_logs.push(ep.clone());
             self.stage_epoch_for_trackers();
             self.write_epoch_files(files, RunEvent::Epoch(ep))?;
@@ -307,6 +311,9 @@ impl Trainer {
             }
         }
         self.settle_write()?;
+        if let Some(w) = plots.and_then(super::plots::RunPlots::finish) {
+            self.log_warn(w);
+        }
         // A stop inside an epoch comes before the averaged weights are brought up to date.
         if let Some(lora) = &self.lora {
             lora.sync_ema(self.ema.as_ref())?;
