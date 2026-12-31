@@ -56,6 +56,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - **Image classification and oriented boxes in Python**: `folo.Folo` and the new `folo.Classifier` and `folo.ObbDetector` give
   class probabilities and rotated boxes with their corners. `plot`, `summary`, `save_txt` and `to_df` know both, and `track`
   follows rotated boxes ([docs/PYTHON.md](docs/PYTHON.md#classification-and-oriented-boxes)).
+- **Queues, distances and repetitions in Python**: `folo.solutions` gets `QueueManager` (who is waiting, for how long, and an
+  alert when that is too much), `DistanceCalculator` (pixels or metres between objects, and one alert when two come too close)
+  and `RepCounter` (repetitions per person from the keypoints of a pose model)
+  ([docs/PYTHON.md](docs/PYTHON.md#video-analytics-folosolutions)).
 - **Plots** (Rust API): `folo_vision::plots` draws training curves, precision-recall and F1 curves, confusion matrices, label statistics and batches annotated with boxes, masks, poses, rotated boxes or classes, without a plotting library. Validation writes the plots of its report when `ValConfig::plots_dir` is set ([docs/VISION.md](docs/VISION.md#diagnostic-plots-plots)).
 - **Semantic segmentation** (Rust API): `FoloSemSegModel` gives every pixel a class, with the backbone and neck of any FOLO detector and a light feature pyramid decoder. With PNG masks and synthetic data, a cross-entropy and Dice loss, `SemSegTrainer`, mean IoU, `.folo` files and ONNX export ([docs/VISION.md](docs/VISION.md#semantic-segmentation)).
 - **Server monitoring**: `folo serve` answers `/healthz`, `/readyz` and Prometheus `/metrics`, gives every response an `X-Request-Id` that its log lines share, and shuts down as soon as its cloud threads end ([docs/SERVER.md](docs/SERVER.md#monitoring)).
