@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::{AppState, Token, metrics};
 
-use super::{St, blocking, method_not_allowed};
+use super::{St, blocking, method_not_allowed, on_blocking_pool};
 
 /// How long a readiness check waits for the store.
 const CHECK_WAIT: Duration = Duration::from_secs(5);
@@ -73,9 +73,10 @@ impl Check {
 type Outcome = Result<(), &'static str>;
 
 async fn readyz(State(st): St) -> impl IntoResponse {
-    let server = if *st.shutdown.borrow() { Err("the server is shutting down") } else { Ok(()) };
     let store = st.store.clone();
     let store = st.readiness.check(move || store.ready()).await;
+    // Read after the wait for the store, because the shutdown may begin meanwhile.
+    let server = if *st.shutdown.borrow() { Err("the server is shutting down") } else { Ok(()) };
     let checks = [Check::new("server", server), Check::new("store", store)];
     let ready = checks.iter().all(|c| c.ok);
     let code = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
@@ -103,7 +104,7 @@ impl Readiness {
         let checking = self.checking.clone();
         let check = async move {
             let turn = checking.lock_owned().await;
-            tokio::task::spawn_blocking(move || {
+            on_blocking_pool(move || {
                 let _turn = turn;
                 look()
             })
@@ -135,6 +136,10 @@ async fn metrics(State(st): St) -> Result<impl IntoResponse> {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Poll;
+
+    use tracing::Instrument;
+
     use super::*;
 
     #[tokio::test]
@@ -159,6 +164,31 @@ mod tests {
         drop(release);
         readiness.wait = Duration::from_secs(30);
         assert_eq!(readiness.check(|| Ok(())).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn what_the_store_logs_during_a_check_names_the_request() {
+        let log = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _log = tracing::dispatcher::set_default(&log);
+        let span = tracing::info_span!("request");
+        let (tx, seen) = std::sync::mpsc::channel();
+        let look = move || {
+            tx.send(log.current_span().id().cloned()).unwrap();
+            Ok(())
+        };
+        assert_eq!(Readiness::default().check(look).instrument(span.clone()).await, Ok(()));
+        assert!(span.id().is_some() && seen.recv().unwrap() == span.id());
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_during_the_check_is_not_missed() {
+        let st = AppState::new(Arc::new(crate::MockStore::new()));
+        let turn = st.readiness.checking.clone().lock_owned().await;
+        let mut probe = std::pin::pin!(readyz(State(st.clone())));
+        assert!(std::future::poll_fn(|cx| Poll::Ready(probe.as_mut().poll(cx).is_pending())).await);
+        st.shutdown.send_replace(true);
+        drop(turn);
+        assert_eq!(probe.await.into_response().status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

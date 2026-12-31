@@ -33,7 +33,7 @@ models/            models: finished runs' weights, <data dir>/models, published 
 uploads/           upload sessions (/api/uploads): cached uploads.json, condvar sweeper, streaming tar unpacker
                    (mod, fingerprints, pipe, unpack)
 cloud/             the cloud control plane: connections, ledger, reaper, world.rs, executor/ (one thread per cloud run),
-                   background.rs (threads that shutdown can wait for with a deadline)
+                   background.rs (threads whose work shutdown can wait for with a deadline)
 label/             agent labeling: jobs, parallel image probes, the Agent trait, claude.rs, codex/, antigravity/, splits/
 bench/             vision benchmarks: storage, single-flight variant render caches, entries, scheduling and loops
 world/             world models (/api/world/*): envs, datasets, FIFO training runs + SSE, models, interactive sessions and RL Lab
@@ -327,7 +327,7 @@ When `Ctrl+C` or `SIGTERM` resolves `shutdown_signal()`:
 1. `Server::serve` (`lib.rs`) / `Server::serve_tls` (`tls.rs`) sets the `watch` shutdown channel (`shutdown.send_replace(true)`), ending all open SSE streams and any pending TLS handshakes, and lets `axum::serve` (or `hyper-util` `GracefulShutdown` for HTTPS) drain in-flight HTTP requests.
 2. `Server::serve` runs `Store::shutdown()` on tokio's blocking pool (`RealStore::shutdown` in `real/store.rs`):
    1. `uploads.shutdown()` — closes and deletes in-progress upload sessions and joins their unpacker threads.
-   2. `cloud.shutdown()` — sets `Halt`, lets `training` runs keep training on their workers and leaves `collecting` runs' instances alive so the next server recovers them and finishes collecting weights (earlier phases release their instances), stops `folo-cloud-reaper`, waits up to `cloud::SHUTDOWN_WAIT` (30 s) for tracked executors and the reaper, and joins those that finished. Each of them is a `cloud::background::Background`, whose channel closes when the thread ends, so the wait is over with the last thread instead of at the next poll (in-flight `folo-cloud-copy-*` threads are cancelled separately and may outlive their executor).
+   2. `cloud.shutdown()` — sets `Halt`, lets `training` runs keep training on their workers and leaves `collecting` runs' instances alive so the next server recovers them and finishes collecting weights (earlier phases release their instances), stops `folo-cloud-reaper`, and waits up to `cloud::SHUTDOWN_WAIT` (30 s) in all for the work of tracked executors and the reaper. Each of them is a `cloud::background::Background`, whose channel closes when its work ends, so the wait is over with the last of them instead of at the next poll. The threads are not joined, because a join has no deadline (in-flight `folo-cloud-copy-*` threads are cancelled separately and may outlive their executor).
    3. `benches.shutdown()` — sets `closing`, fails open external entries, cancels active entries and loops, drains the model queue, unparks `folo-bench-expiry` and joins benchmark threads (before `runs`, because a loop may stop the run it follows).
    4. `labeler.shutdown()` — cancels active labeling jobs (killing in-flight agent CLI process trees) and joins `folo-label-*` threads.
    5. `rl.shutdown(Some(SHUTDOWN_WAIT))` — rejects new RL runs (`503 shutting_down`), cancels queued/active RL runs and waits up to `SHUTDOWN_WAIT` (60 s) for the active RL run to finish.
@@ -340,7 +340,7 @@ When `Ctrl+C` or `SIGTERM` resolves `shutdown_signal()`:
 Three endpoints outside `/api` serve orchestrators and monitoring ([API.md](API.md#system) has the contract):
 - `/healthz` answers as long as the process serves requests. Restart the server when it fails.
 - `/readyz` also asks the store (`Store::ready`) and answers `503` while the server shuts down or its data folder
-  cannot be read. Send no work while it fails. One check runs at a time and a probe waits 5 s at most, so a disk that
+  cannot be read. It writes nothing, so it does not notice a full disk. Send no work while it fails. One check runs at a time and a probe waits 5 s at most, so a disk that
   hangs holds one thread rather than one per probe. The answer names no paths; the log has the cause, once per outage.
 - `/metrics` is the Prometheus text format. The counters live in memory, so they start again at 0 with the server.
   Labels hold route templates and never ids, so the number of series is bounded by the routes.
@@ -365,8 +365,9 @@ Both reach the server under a name or address that is not loopback, so bind it b
 `--token`): a server on loopback refuses any other `Host` (`403 forbidden_host`) unless `--allow-host` names it.
 
 Every request has an id, the caller's `X-Request-Id` or a new one. It is on the response and, as `request_id`, on
-the log lines written while the request is handled, those of its `Store` call included. To find what a failed call
-did, search the log for the id of its response.
+the log lines written while the request is handled, those of its `Store` calls included. Work that the server keeps
+for itself has none: runs and jobs, the services' own threads, and the one-time preparation of `/api/system`, which all
+requests share. To find what a failed call did, search the log for the id of its response.
 
 ## folo-cli on the server
 - `folo serve` (`crates/folo-cli/src/serve.rs`) opens `RealStore` on the data dir (or `MockStore` with `--mock`) and

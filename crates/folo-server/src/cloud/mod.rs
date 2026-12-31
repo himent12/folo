@@ -270,7 +270,7 @@ impl Cloud {
 
     fn track_thread(&self, thread: Background) {
         let mut threads = self.threads.lock().unwrap();
-        threads.retain(|t| !t.is_finished());
+        threads.retain(|t| !t.has_ended());
         threads.push(thread);
     }
 
@@ -378,7 +378,7 @@ impl Cloud {
         self.core.halt.set();
         let threads = std::mem::take(&mut *self.threads.lock().unwrap());
         let deadline = Instant::now() + SHUTDOWN_WAIT;
-        let left = threads.into_iter().map(|t| t.join_by(deadline)).filter(|ended| !ended).count();
+        let left = threads.iter().filter(|t| !t.ends_by(deadline)).count();
         if left > 0 {
             tracing::warn!("{left} cloud threads did not stop within {} s", SHUTDOWN_WAIT.as_secs());
         }

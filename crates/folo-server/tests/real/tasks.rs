@@ -43,15 +43,15 @@ async fn models_of_every_vision_task_are_inspected() {
     write_task(&t, "segment", "folo-s-segment", nested(3));
     write_task(&t, "pose", "folo-s-pose", nested(1));
     write_task(&t, "obb", "folo-s-obb", nested(2));
-    // A task without a detector, one without classes, and one that does not say its size.
+    // Tasks without a detector. One has no classes, and one says its size only in `folo.arch`.
     write_task(
         &t,
         "classify",
-        "folo-m-classify",
-        json!({ "arch": "folo-m", "classes": names(5), "imgsz": 224 }),
+        "folo2-m-classify",
+        json!({ "arch": "folo2-m", "classes": names(5), "imgsz": 224 }),
     );
     write_task(&t, "depth", "folo-l-depth", json!({ "arch": "folo-l", "imgsz": 518 }));
-    write_task(&t, "semseg", "folo-n-semseg", json!({ "classes": names(4), "imgsz": 512 }));
+    write_task(&t, "semseg", "folo-s-semseg", json!({ "classes": names(4), "imgsz": 512 }));
     // Not models of this list: another service's file, and one without an image size.
     write_task(&t, "world", "folo-world-n", json!({ "imgsz": 64 }));
     let broken = t.join("models/broken");
@@ -65,9 +65,9 @@ async fn models_of_every_vision_task_are_inspected() {
         ("segment", "folo-s-segment", Arch::S, 3, 320, 5.4),
         ("pose", "folo-s-pose", Arch::S, 1, 320, 5.4),
         ("obb", "folo-s-obb", Arch::S, 2, 320, 5.4),
-        ("classify", "folo-m-classify", Arch::M, 5, 224, 0.0),
+        ("classify", "folo2-m-classify", Arch::M, 5, 224, 0.0),
         ("depth", "folo-l-depth", Arch::L, 0, 518, 0.0),
-        ("semseg", "folo-n-semseg", Arch::N, 4, 512, 0.0),
+        ("semseg", "folo-s-semseg", Arch::S, 4, 512, 0.0),
     ] {
         let v = by_name(&c, task).await;
         assert_eq!((&v["task"], &v["arch_name"]), (&json!(task), &json!(arch_name)));

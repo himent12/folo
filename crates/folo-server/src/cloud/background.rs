@@ -1,44 +1,37 @@
-//! A background thread that says when it ends, so that [`Cloud::shutdown`](super::Cloud::shutdown) can wait for it
-//! without asking again and again.
+//! A background thread that says when its work ends, so that [`Cloud::shutdown`](super::Cloud::shutdown) can wait for
+//! it without asking again and again.
 
 use std::convert::Infallible;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::thread::JoinHandle;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::time::Instant;
 
-/// A named thread with an end that can be waited for up to a deadline, which [`JoinHandle`] cannot do.
+/// The work of a named thread. It has ended once it returned or panicked and everything it held is dropped.
+///
+/// The thread is never joined: it may still run destructors of thread-locals, which nobody can wait for with a deadline.
 pub(crate) struct Background {
-    handle: JoinHandle<()>,
-    /// Nothing is ever sent. The thread holds the other side, so this disconnects when the thread's work ends.
+    /// Nothing is ever sent. The thread holds the other side, so this disconnects when the work ends.
     ended: Receiver<Infallible>,
 }
 
 impl Background {
     pub fn spawn(name: String, work: impl FnOnce() + Send + 'static) -> std::io::Result<Background> {
         let (running, ended) = channel();
-        let handle = std::thread::Builder::new().name(name).spawn(move || {
+        std::thread::Builder::new().name(name).spawn(move || {
             // Dropped after the work, also when the work panics.
             let _running = running;
             work();
         })?;
-        Ok(Background { handle, ended })
+        Ok(Background { ended })
     }
 
-    pub fn is_finished(&self) -> bool {
-        self.handle.is_finished()
+    pub fn has_ended(&self) -> bool {
+        self.ended.try_recv() == Err(TryRecvError::Disconnected)
     }
 
-    /// Waits for the thread and returns true once it has ended. At `deadline` it is left running and this is false.
-    pub fn join_by(self, deadline: Instant) -> bool {
-        match self.ended.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Err(RecvTimeoutError::Disconnected) => {
-                // Only the end of the thread itself is left to wait for. A panic has already been reported.
-                let _ = self.handle.join();
-                true
-            }
-            Err(RecvTimeoutError::Timeout) => false,
-            Ok(never) => match never {},
-        }
+    /// Waits for the work and returns true once it has ended. At `deadline` it is left running and this is false.
+    pub fn ends_by(&self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.ended.recv_timeout(left) == Err(RecvTimeoutError::Disconnected)
     }
 }
 
@@ -48,20 +41,47 @@ mod tests {
 
     use super::*;
 
+    fn spawn(work: impl FnOnce() + Send + 'static) -> Background {
+        Background::spawn("folo-test".into(), work).unwrap()
+    }
+
     #[test]
-    fn a_thread_is_waited_for_until_it_ends_panics_or_the_deadline_passes() {
-        let spawn = |work: Box<dyn FnOnce() + Send>| Background::spawn("folo-test".into(), work).unwrap();
+    fn work_is_waited_for_until_it_ends_panics_or_the_deadline_passes() {
         let later = || Instant::now() + Duration::from_secs(30);
         let t0 = Instant::now();
-        assert!(spawn(Box::new(|| {})).join_by(later()));
-        assert!(spawn(Box::new(|| std::panic::resume_unwind(Box::new("on purpose")))).join_by(later()));
-        assert!(t0.elapsed() < Duration::from_secs(20), "an ended thread must not use up the deadline");
+        assert!(spawn(|| {}).ends_by(later()));
+        assert!(spawn(|| std::panic::resume_unwind(Box::new("on purpose"))).ends_by(later()));
+        assert!(t0.elapsed() < Duration::from_secs(20), "ended work must not use up the deadline");
 
         let (release, held) = channel::<()>();
-        let stuck = spawn(Box::new(move || {
+        let stuck = spawn(move || {
             let _ = held.recv();
-        }));
-        assert!(!stuck.is_finished() && !stuck.join_by(Instant::now()));
+        });
+        assert!(!stuck.has_ended() && !stuck.ends_by(Instant::now()));
+        drop(release);
+        assert!(stuck.ends_by(later()) && stuck.has_ended());
+    }
+
+    /// Waits in the thread's own clean-up, after its work, for as long as the test holds the other side.
+    struct SlowCleanUp(Receiver<()>);
+
+    impl Drop for SlowCleanUp {
+        fn drop(&mut self) {
+            let _ = self.0.recv_timeout(Duration::from_secs(20));
+        }
+    }
+
+    thread_local! {
+        static CLEAN_UP: std::cell::RefCell<Option<SlowCleanUp>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_thread_that_hangs_after_its_work_is_not_waited_for() {
+        let (release, held) = channel();
+        let t0 = Instant::now();
+        let thread = spawn(move || CLEAN_UP.set(Some(SlowCleanUp(held))));
+        assert!(thread.ends_by(Instant::now() + Duration::from_secs(30)));
+        assert!(t0.elapsed() < Duration::from_secs(10), "waited for the thread's clean-up");
         drop(release);
     }
 }

@@ -112,6 +112,7 @@ use folo_api::{CloudConnectionList, CloudInstanceList, CloudProviderList, Connec
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::task::JoinHandle;
 
 use crate::AppState;
 use crate::error::{ApiBytes, ApiJson, ApiPath, Error, Result};
@@ -210,11 +211,14 @@ pub(crate) async fn blocking<T: Send + 'static>(
     st: &AppState,
     f: impl FnOnce(&dyn Store) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let (store, span) = (st.store.clone(), tracing::Span::current());
-    // In the request's span, so that what the store logs names the request.
-    tokio::task::spawn_blocking(move || span.in_scope(|| f(&*store)))
-        .await
-        .map_err(|e| Error::internal(format!("task failed: {e}")))?
+    let store = st.store.clone();
+    on_blocking_pool(move || f(&*store)).await.map_err(|e| Error::internal(format!("task failed: {e}")))?
+}
+
+/// `spawn_blocking` in the caller's span, so that what `f` logs names the request it works for.
+fn on_blocking_pool<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(f))
 }
 
 pub(super) async fn json<T: Serialize>(

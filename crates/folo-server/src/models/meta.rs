@@ -63,7 +63,7 @@ struct TaskConfig {
     imgsz: std::num::NonZeroU32,
     #[serde(default)]
     classes: Vec<String>,
-    /// The size, such as `folo-n`.
+    /// The size, such as `folo-n` or `folo2-n`.
     #[serde(default)]
     arch: String,
     /// The detector that the task's head sits on.
@@ -192,7 +192,13 @@ fn task_meta(file: FileMeta, m: CustomMetadata) -> folo_nn::Result<FileMeta> {
             detector.validate()?;
             file.with_detector(detector)
         }
-        None => FileMeta { arch: Arch::parse(&config.arch).unwrap_or_default(), ..file },
+        None => {
+            // A config without `arch` leaves the size to `folo.arch`, such as `folo2-m-classify`.
+            let task = format!("-{}", m.task.as_str());
+            let named = file.arch_name.strip_suffix(&task).unwrap_or(&file.arch_name);
+            let size = |arch| crate::store::parse_arch_override(arch).ok().map(|(size, _)| size);
+            FileMeta { arch: size(&config.arch).or_else(|| size(named)).unwrap_or_default(), ..file }
+        }
     };
     Ok(FileMeta {
         task: Some(m.task.as_str().to_string()),

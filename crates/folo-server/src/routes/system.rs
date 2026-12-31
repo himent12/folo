@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use crate::AppState;
 use crate::error::{Error, Result};
 
-use super::St;
+use super::{St, on_blocking_pool};
 
 pub(super) async fn health(State(st): St) -> Json<Health> {
     Json(Health {
@@ -79,11 +79,10 @@ pub(super) async fn system(State(st): St) -> Result<Json<SystemWithSimd>> {
     let prepare = st.clone();
     st.system_ready.ready(move || prepare_system(prepare)).await?;
     let (probe, store) = (st.probe.clone(), st.store.clone());
-    let ((cpu, memory), capabilities, gpu_pool, gpus) = tokio::task::spawn_blocking(move || {
-        (probe.sample(), store.capabilities(), store.gpu_pool(), store.gpus())
-    })
-    .await
-    .map_err(|e| Error::internal(format!("task failed: {e}")))?;
+    let ((cpu, memory), capabilities, gpu_pool, gpus) =
+        on_blocking_pool(move || (probe.sample(), store.capabilities(), store.gpu_pool(), store.gpus()))
+            .await
+            .map_err(|e| Error::internal(format!("task failed: {e}")))?;
     Ok(Json(SystemWithSimd {
         base: SystemResponse {
             system: SystemInfo { cpu, memory, gpus },
