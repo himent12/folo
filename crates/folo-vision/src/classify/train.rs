@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ClassifyEvaluator, ClassifyReport, FoloClassifier, classification_loss};
 use crate::error::{Error, Result};
+use crate::task_head::BatchLoss;
 use crate::tasks::fit::{FitConfig, Fitter};
 use crate::tasks::host_f32;
 
@@ -70,25 +71,32 @@ impl ClassifyTrainer {
         check_class_count(&model, loader)?;
         let device = model.device();
         let batch = loader.config().batch_size.min(loader.source().len());
-        let mut fitter =
-            Fitter::new(model, device, FoloClassifier::twin, cfg.fit, batch, loader.num_batches())?;
-        fitter.set_imgsz(loader.config().imgsz, FoloClassifier::set_imgsz);
+        let mut fitter = Fitter::new(model, FoloClassifier::twin, cfg.fit, batch, loader.num_batches())?;
+        fitter.set_imgsz(loader.config().imgsz, FoloClassifier::set_imgsz)?;
         Ok(ClassifyTrainer { fitter, label_smoothing: cfg.label_smoothing, device })
     }
 
     /// The model being trained.
     pub fn model(&self) -> &FoloClassifier {
-        &self.fitter.model
+        self.fitter.model()
     }
 
     /// Learns from one batch and returns its loss. The weights change once enough batches have been seen
     /// ([`FitConfig::nominal_batch`]).
+    ///
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
+    /// before the update itself, the batches that wait for it are dropped, and the model is what it was after the last
+    /// update, with its running statistics. A gradient that is not finite shows only at the update.
+    ///
+    /// The random numbers of the dropout ([`FoloClassifier::set_dropout`]) do not go back. Later batches thus get other
+    /// masks than in a run without the refused batch, while a run with the same batches still repeats exactly.
     pub fn train_step(&mut self, batch: &ClassifyBatch) -> Result<f32> {
-        let x = Tensor::from_slice(&batch.images, batch.shape)?.to_device(self.device)?;
-        let loss = classification_loss(&self.fitter.model.forward(&x)?, &batch.labels, self.label_smoothing)?;
-        let value = host_f32(&loss)?[0];
-        self.fitter.backward_mean(loss, value, batch.labels.len())?;
-        Ok(value)
+        self.fitter.step(|model| {
+            let x = Tensor::from_slice(&batch.images, batch.shape)?.to_device(self.device)?;
+            let loss = classification_loss(&model.forward(&x)?, &batch.labels, self.label_smoothing)?;
+            let value = host_f32(&loss)?[0];
+            Ok(BatchLoss { loss, value, mean_of: Some(batch.labels.len()), terms: value })
+        })
     }
 
     /// Trains on every batch of the next epoch and returns the mean loss.

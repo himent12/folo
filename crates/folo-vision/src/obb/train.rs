@@ -9,6 +9,7 @@ use super::{
     FoloObbModel, ObbEvaluator, ObbLossConfig, ObbLossItems, ObbNmsConfig, ObbReport, obb_training_loss,
 };
 use crate::error::{Error, Result};
+use crate::task_head::BatchLoss;
 use crate::tasks::fit::{FitConfig, Fitter};
 
 /// Settings of an OBB training run.
@@ -73,27 +74,30 @@ impl ObbTrainer {
         check_class_count(&model, loader)?;
         let device = model.device();
         let batch = loader.config().batch_size.min(loader.source().len());
-        let mut fitter =
-            Fitter::new(model, device, FoloObbModel::twin, cfg.fit, batch, loader.num_batches())?;
-        fitter.set_imgsz(loader.config().imgsz, FoloObbModel::set_imgsz);
+        let mut fitter = Fitter::new(model, FoloObbModel::twin, cfg.fit, batch, loader.num_batches())?;
+        fitter.set_imgsz(loader.config().imgsz, FoloObbModel::set_imgsz)?;
         Ok(ObbTrainer { fitter, loss: cfg.loss, device })
     }
 
     /// The model being trained.
     pub fn model(&self) -> &FoloObbModel {
-        &self.fitter.model
+        self.fitter.model()
     }
 
     /// Learns from one batch and returns its loss terms. The weights change once enough batches have been seen
     /// ([`FitConfig::nominal_batch`]).
+    ///
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
+    /// before the update itself, the batches that wait for it are dropped, and the model is what it was after the last
+    /// update, with its running statistics. A gradient that is not finite shows only at the update.
     pub fn train_step(&mut self, batch: &ObbBatch) -> Result<ObbLossItems> {
-        let x = Tensor::from_slice(&batch.images, batch.shape)?.to_device(self.device)?;
-        let out = self.fitter.model.forward(&x)?;
         let (done, epochs) = (self.fitter.epoch(), self.fitter.cfg.epochs);
-        let loss = obb_training_loss(&out, &batch.targets, &self.loss, done, epochs)?;
-        drop(out);
-        self.fitter.backward(loss.total, loss.items.total())?;
-        Ok(loss.items)
+        self.fitter.step(|model| {
+            let x = Tensor::from_slice(&batch.images, batch.shape)?.to_device(self.device)?;
+            let loss = obb_training_loss(&model.forward(&x)?, &batch.targets, &self.loss, done, epochs)?;
+            let value = loss.items.total();
+            Ok(BatchLoss { loss: loss.total, value, mean_of: None, terms: loss.items })
+        })
     }
 
     /// Trains on every batch of the next epoch and returns the mean loss terms.

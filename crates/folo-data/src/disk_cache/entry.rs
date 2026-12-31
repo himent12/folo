@@ -154,9 +154,10 @@ pub(super) fn write(dir: &Path, tag: &Tag, decoded: &CachedImage) -> std::io::Re
     let (process, n) = (std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed));
     let temporary = dir.join(temporary_name(tag.key, process, n));
     // `create_new`: a process with the same id on another machine or in another container may share the folder.
-    let mut file = File::create_new(&temporary)?;
-    let written = file.write_all(&head).and_then(|()| file.write_all(&image.data));
-    drop(file);
+    let written = {
+        let mut file = File::create_new(&temporary)?;
+        file.write_all(&head).and_then(|()| file.write_all(&image.data))
+    };
     written.and_then(|()| std::fs::rename(&temporary, path(dir, tag.key))).inspect_err(|_| {
         let _ = std::fs::remove_file(&temporary);
     })

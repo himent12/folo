@@ -512,6 +512,23 @@ fn training_learns_the_depth_of_two_rooms() {
 }
 
 #[test]
+fn the_average_keeps_up_with_a_run_from_scratch() {
+    let data = rooms(1);
+    let net = || FoloDepthModel::new(&configs(1)[0], RANGE, &mut Rng::seed(1)).unwrap();
+    let weights = |m: &FoloDepthModel| m.parameters().iter().flat_map(f32v).collect::<Vec<_>>();
+    let [average, current] = [true, false].map(|ema| {
+        let cfg = DepthTrainConfig { epochs: 12, batch: 1, nbs: 1, ema, ..overfit_config() };
+        let mut trainer = DepthTrainer::new(net(), DepthLossConfig::default(), cfg, 1).unwrap();
+        trainer.fit(&data, None, |_, _, _| Ok(true)).unwrap();
+        weights(&trainer.into_model().unwrap())
+    });
+    let distance = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+    // As a share of the way that the current weights went.
+    let behind = distance(&average, &current) / distance(&weights(&net()), &current);
+    assert!(behind < 0.01, "the average is {behind} behind");
+}
+
+#[test]
 fn v1_steps_are_the_same_on_a_gpu_and_reach_every_weight() {
     check_step(&configs(1)[0]);
 }

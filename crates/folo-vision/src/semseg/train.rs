@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::{FoloSemSegModel, SemSegLossConfig, SemSegLossItems, SemSegReport, semseg_loss};
 use crate::error::{Error, Result};
-use crate::task_head::{Combine, Stepper, TaskTrainConfig};
+use crate::task_head::{BatchLoss, Stepper, TaskTrainConfig};
 
 /// Means over one epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -32,8 +32,6 @@ pub struct SemSegTrainer {
     loss: SemSegLossConfig,
     cfg: TaskTrainConfig,
     num_images: usize,
-    /// Images whose gradients are summed for the next step.
-    pending: usize,
     unreadable: BTreeMap<usize, String>,
 }
 
@@ -49,8 +47,8 @@ impl SemSegTrainer {
         loss.check()?;
         config_error_if!(model.is_fused(), "a fused model cannot be trained");
         model.detector.set_imgsz(cfg.imgsz);
-        let stepper = Stepper::new(model, FoloSemSegModel::same_shape, &cfg, num_images, Combine::Mean)?;
-        Ok(SemSegTrainer { stepper, loss, cfg, num_images, pending: 0, unreadable: BTreeMap::new() })
+        let stepper = Stepper::new(model, FoloSemSegModel::same_shape, &cfg.recipe(num_images, true)?)?;
+        Ok(SemSegTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 
     /// The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation mode
@@ -75,46 +73,26 @@ impl SemSegTrainer {
         &self.unreadable
     }
 
-    /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss, a
-    /// gradient or a running statistic of a norm is not finite, without changing the weights and dropping the gradients
-    /// summed so far. The running statistics are then what they were before the batch.
-    pub fn step(&mut self, mut batch: SemSegBatch) -> Result<SemSegLossItems> {
-        self.unreadable.extend(batch.unreadable.drain(..).map(|u| (u.index, u.reason)));
-        self.stepper.save_stats()?;
-        let items = self.try_step(batch);
-        if items.is_err() {
-            self.stepper.restore_stats()?;
-        }
-        items
+    /// One forward and backward pass. The optimizer steps once enough batches are summed.
+    ///
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
+    /// before the optimizer runs, the gradients summed so far are dropped, and the model is what it was after the last
+    /// step of the optimizer, with its running statistics. A gradient that is not finite shows only when the optimizer
+    /// steps.
+    pub fn step(&mut self, batch: SemSegBatch) -> Result<SemSegLossItems> {
+        self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
+        self.stepper.step(|model| {
+            let images = Tensor::from_vec(batch.images, batch.shape)?.to_device(model.device())?;
+            let logits = model.forward(&images)?;
+            let (loss, items) = semseg_loss(&logits, &batch.masks, batch.ignore_index, &self.loss)?;
+            Ok(BatchLoss { loss, value: items.total(), mean_of: Some(batch.shape[0]), terms: items })
+        })
     }
 
-    fn try_step(&mut self, batch: SemSegBatch) -> Result<SemSegLossItems> {
-        let model = &self.stepper.model;
-        model.train();
-        let images = Tensor::from_vec(batch.images, batch.shape)?.to_device(model.device())?;
-        let (loss, items) =
-            semseg_loss(&model.forward(&images)?, &batch.masks, batch.ignore_index, &self.loss)?;
-        if !items.total().is_finite() {
-            self.pending = 0;
-            return Err(self.stepper.diverged(&format!("the loss is not finite ({items:?})")));
-        }
-        if !self.stepper.stats_finite()? {
-            self.pending = 0;
-            return Err(self.stepper.diverged("the running statistics of a norm are not finite"));
-        }
-        let full = self.stepper.backward(&loss.mul_scalar(batch.shape[0] as f32)?)?;
-        // Only now: images without gradients would make the next update too small.
-        self.pending += batch.shape[0];
-        if full {
-            self.update()?;
-        }
-        Ok(items)
-    }
-
-    /// Steps the optimizer with the gradients summed so far, if any. Fails like [`SemSegTrainer::step`].
+    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
+    /// dropped, and the model is what it was after the last step.
     pub fn update(&mut self) -> Result<()> {
-        let images = std::mem::take(&mut self.pending).max(1);
-        self.stepper.update(1.0 / images as f32)
+        self.stepper.update()
     }
 
     /// Trains for all epochs, and gives the model the class names of the training split. That split must have the

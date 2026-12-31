@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::classify::*;
 use crate::model::ModelConfig;
+use crate::task_head::tests::statistics;
 use crate::test_util::{f32v, test_gpu};
 
 fn loader(classes: &[&str]) -> ClassifyLoader {
@@ -42,7 +43,6 @@ fn config(epochs: u32) -> ClassifyTrainConfig {
         lrf: 0.1,
         weight_decay: 0.0,
         nominal_batch: 6,
-        ema: false,
         ..FitConfig::default()
     };
     ClassifyTrainConfig { fit, label_smoothing: 0.0 }
@@ -147,4 +147,55 @@ fn an_update_is_the_mean_gradient_of_its_images_in_any_batches() {
         let off = (bias[0] - (1.0 - step)).abs().max((bias[1] - (step - 1.0)).abs());
         assert!(off < 1e-6, "batches of {batch}: {bias:?}, step {step}");
     }
+}
+
+#[test]
+fn a_refused_batch_leaves_the_norms_as_they_were() {
+    let data = loader(&["circle", "triangle"]);
+    let good = data.epoch(0).next().unwrap().unwrap();
+    for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
+        for (value, ema) in [(f32::NAN, false), (1e25, false), (1e25, true)] {
+            let mut cfg = config(2);
+            cfg.fit.ema = ema;
+            let mut m = model();
+            m.to_device(device).unwrap();
+            let mut t = ClassifyTrainer::new(m, cfg, &data).unwrap();
+            t.train_step(&good).unwrap();
+            let before = statistics(t.model());
+            // Dividing by the infinite deviation of 1e25 gives zeros, so the loss does not show it.
+            let mut bad = good.clone();
+            bad.images[100] = value;
+            let refused = t.train_step(&bad).is_err();
+            assert!(statistics(t.model()) == before, "{device:?}, {value}, average {ema}");
+            assert!(refused);
+            t.train_step(&good).unwrap();
+            assert!(statistics(&t.into_model().unwrap()).iter().all(|v| v.is_finite()));
+        }
+    }
+}
+
+#[test]
+fn a_malformed_batch_takes_the_batches_before_it_along() {
+    // Two batches per update.
+    let source = loader(&["circle", "triangle"]).source().clone();
+    let data = ClassifyLoader::new(source, ClassifyLoaderConfig::val(3, 64)).unwrap();
+    let good = data.epoch(0).next().unwrap().unwrap();
+    let mut bad = good.clone();
+    bad.images.pop();
+    let mut cfg = config(2);
+    (cfg.fit.warmup_epochs, cfg.fit.ema) = (0.0, false);
+    let trainer = || ClassifyTrainer::new(model(), cfg, &data).unwrap();
+    let state = |t: &ClassifyTrainer| (f32v(&t.model().head.linear.weight), statistics(t.model()));
+    let (mut clean, mut t) = (trainer(), trainer());
+    let start = state(&t);
+    t.train_step(&good).unwrap();
+    assert!(t.train_step(&bad).is_err());
+    assert!(state(&t) == start, "back to the last update");
+    for t in [&mut clean, &mut t] {
+        t.train_step(&good).unwrap();
+        assert!(state(t).0 == start.0, "an update with one batch");
+        t.train_step(&good).unwrap();
+        assert!(state(t).0 != start.0, "no update with two batches");
+    }
+    assert!(state(&t) == state(&clean));
 }

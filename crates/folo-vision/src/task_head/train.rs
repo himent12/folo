@@ -7,14 +7,15 @@ use folo_data::Image;
 use folo_data::dataset::task::{
     TaskBatch, TaskDataset, TaskLabel, TaskLoaderConfig, Unreadable, epoch_batches,
 };
-use folo_nn::Module;
+use folo_nn::optim::{OptimKind, accumulate_steps, effective_weight_decay};
+use folo_nn::{DecayKind, Module};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::loss::LossItems;
 use crate::model::{Detector, HeadMode};
-use crate::task_head::{Combine, DetectLoss, Stepper, host_f32};
+use crate::task_head::{BatchLoss, DetectLoss, Recipe, Stepper, host_f32};
 
 /// Loss terms after their gains, not multiplied by the batch size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -115,7 +116,9 @@ pub struct TaskTrainConfig {
     pub clip_grad_norm: f64,
     /// Probability of mirroring an image, when its labels can be mirrored.
     pub flip_lr: f32,
-    /// Averages the weights over the run and uses the average for validation and for the result.
+    /// Averages the weights and uses the average for validation and for the result. As in the detection trainer, the
+    /// average of a model with trained weights spans about a quarter of the run. That of a fresh model starts close to
+    /// the current weights and grows to the last 10,000 steps, because early weights would hold a short run back.
     pub ema: bool,
     /// Seed of the shuffle and the mirroring.
     pub seed: u64,
@@ -163,6 +166,34 @@ impl TaskTrainConfig {
         );
         Ok(())
     }
+
+    /// The optimizer and schedule for `num_images` images per epoch. With `mean`, a step follows the mean gradient of
+    /// its images. Without, it follows their sum, which grows with the number of images, and so does the weight decay
+    /// that competes with it.
+    pub(crate) fn recipe(&self, num_images: usize, mean: bool) -> Result<Recipe> {
+        config_error_if!(num_images == 0, "the training split has no images");
+        let accumulate = accumulate_steps(self.nbs, self.batch);
+        Ok(Recipe {
+            optimizer: if self.adamw { OptimKind::AdamW } else { OptimKind::Sgd },
+            lr0: self.lr0,
+            lrf: self.lrf,
+            decay: DecayKind::Linear,
+            momentum: self.momentum,
+            weight_decay: if mean {
+                self.weight_decay
+            } else {
+                effective_weight_decay(self.weight_decay, self.batch, accumulate, self.nbs)
+            },
+            epochs: self.epochs as u64,
+            batches: num_images.div_ceil(self.batch),
+            accumulate,
+            warmup_epochs: self.warmup_epochs,
+            warmup_bias_lr: self.warmup_bias_lr,
+            warmup_momentum: self.warmup_momentum,
+            clip_grad_norm: self.clip_grad_norm,
+            ema: self.ema,
+        })
+    }
 }
 
 /// Means over one epoch.
@@ -180,7 +211,7 @@ pub struct EpochLoss {
 ///
 /// Extras of the detection trainer, such as mosaic, distillation or mixed precision, are not part of it.
 pub struct TaskTrainer<M: TaskModel> {
-    stepper: Stepper<M>,
+    pub(super) stepper: Stepper<M>,
     loss: M::LossConfig,
     cfg: TaskTrainConfig,
     num_images: usize,
@@ -194,7 +225,7 @@ impl<M: TaskModel> TaskTrainer<M> {
         cfg.check(*model.detector().strides().iter().max().expect("three strides"))?;
         config_error_if!(model.detector().is_fused(), "a fused model cannot be trained");
         model.detector_mut().set_imgsz(cfg.imgsz);
-        let stepper = Stepper::new(model, M::same_shape, &cfg, num_images, Combine::Sum)?;
+        let stepper = Stepper::new(model, M::same_shape, &cfg.recipe(num_images, false)?)?;
         Ok(TaskTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 
@@ -219,27 +250,29 @@ impl<M: TaskModel> TaskTrainer<M> {
         &self.unreadable
     }
 
-    /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss or a
-    /// gradient is not finite, without changing the weights and dropping the gradients summed so far.
+    /// One forward and backward pass. The optimizer steps once enough batches are summed.
+    ///
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error
+    /// before the optimizer runs, the gradients summed so far are dropped, and the model is what it was after the last
+    /// step of the optimizer, with its running statistics. A gradient that is not finite shows only when the optimizer
+    /// steps.
     pub fn step(&mut self, batch: TaskBatch<M::Label>) -> Result<TaskLoss> {
         self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
-        let model = &self.stepper.model;
-        model.train();
-        let device = model.detector().device();
-        let images = Tensor::from_vec(batch.images, batch.shape)?.to_device(device)?;
-        let loss = model.loss(&images, &batch.labels, &self.loss)?;
-        if !loss.total_value.is_finite() {
-            return Err(self.stepper.diverged(&format!("the loss is not finite ({:?})", loss.items)));
-        }
-        if self.stepper.backward(&loss.total)? {
-            self.update()?;
-        }
-        Ok(TaskLoss { total: loss.total.detach(), ..loss })
+        let mut kept = None;
+        self.stepper.step(|model| {
+            let images = Tensor::from_vec(batch.images, batch.shape)?.to_device(model.detector().device())?;
+            let loss = model.loss(&images, &batch.labels, &self.loss)?;
+            let (value, terms) = (loss.total_value, loss.items);
+            kept = Some(TaskLoss { total: loss.total.detach(), ..loss });
+            Ok(BatchLoss { loss: loss.total, value, mean_of: None, terms })
+        })?;
+        Ok(kept.expect("a finished step had a loss"))
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails like [`TaskTrainer::step`].
+    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
+    /// dropped, and the model is what it was after the last step.
     pub fn update(&mut self) -> Result<()> {
-        self.stepper.update(1.0)
+        self.stepper.update()
     }
 
     /// Trains for all epochs, and gives the model the class names of the training split. That split must have the

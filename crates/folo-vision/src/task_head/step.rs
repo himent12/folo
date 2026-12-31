@@ -1,25 +1,50 @@
 //! The part of a training loop that does not depend on the task: summed gradients, clipping, the optimizer, its
-//! schedule and the weight average.
+//! schedule, the weight average, and what a batch that cannot be used leaves behind, which is nothing.
 
-use folo_core::{DType, Tensor, no_grad};
-use folo_nn::optim::{
-    AdamW, GradAccumulator, OptimKind, Optimizer, Sgd, StandardGroups, accumulate_steps,
-    effective_weight_decay,
-};
-use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, RunningStats, ema_for_run};
+use std::fmt::Debug;
 
-use super::TaskTrainConfig;
+use folo_core::{DType, Tensor};
+use folo_nn::optim::{AdamW, GradAccumulator, MuSgd, OptimKind, Optimizer, Sgd, StandardGroups};
+use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, RunningStats};
+
 use crate::error::{Error, Result};
+use crate::model::copy_named_tensors;
+use crate::train::TrainConfig;
 
-/// Part of the run that the weight average spans, as in the detection trainer.
-const EMA_FRACTION: f64 = 0.25;
+/// The optimizer, its schedule and the weight average of a run.
+pub(crate) struct Recipe {
+    pub optimizer: OptimKind,
+    pub lr0: f64,
+    /// The last learning rate as a fraction of `lr0`.
+    pub lrf: f64,
+    pub decay: DecayKind,
+    pub momentum: f64,
+    /// Weight decay in proportion to the gradients of a step, which may be a sum over images or their mean.
+    pub weight_decay: f64,
+    pub epochs: u64,
+    /// Batches in an epoch.
+    pub batches: usize,
+    /// Batches whose gradients make a step.
+    pub accumulate: usize,
+    pub warmup_epochs: f64,
+    pub warmup_bias_lr: f64,
+    pub warmup_momentum: f64,
+    /// Largest norm of all gradients together, or 0 for no limit.
+    pub clip_grad_norm: f64,
+    /// Whether to average the weights.
+    pub ema: bool,
+}
 
-/// How the gradients of the images in an optimizer step are combined.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Combine {
-    /// They grow with the number of images, and so does the weight decay that competes with them.
-    Sum,
-    Mean,
+/// The loss of a batch.
+pub(crate) struct BatchLoss<T> {
+    pub loss: Tensor,
+    /// The value of `loss`, or a multiple of it. A batch is refused when this is not finite.
+    pub value: f32,
+    /// The number of images when `loss` is their mean. The step then follows the mean gradient of all its images,
+    /// however many batches they come in. `None` when `loss` is a sum over images, and so is the gradient of the step.
+    pub mean_of: Option<usize>,
+    /// What the caller wants to know about the loss.
+    pub terms: T,
 }
 
 /// A model in training with its optimizer.
@@ -30,55 +55,54 @@ pub(crate) struct Stepper<M: Module> {
     opt: Box<dyn Optimizer>,
     sched: LrSchedule,
     acc: GradAccumulator,
-    /// A copy of the model's running statistics, from the last [`Stepper::save_stats`].
-    stats: RunningStats,
+    /// Images of the mean losses since the last step.
+    images: usize,
+    /// The running statistics of the norms from after the last step of the optimizer.
+    norms: RunningStats,
     accumulate: usize,
     clip: f64,
 }
 
 impl<M: Module> Stepper<M> {
-    /// Optimizes `model` over `num_images` images per epoch. `average` is a model of the same shape, which holds the
-    /// weight average when `cfg.ema` is on. `combine` says what the caller passes to [`Stepper::update`].
-    pub fn new(
-        model: M,
-        average: impl FnOnce(&M) -> Result<M>,
-        cfg: &TaskTrainConfig,
-        num_images: usize,
-        combine: Combine,
-    ) -> Result<Self> {
-        config_error_if!(num_images == 0, "the training split has no images");
+    /// `average` makes a model of the same shape, which holds the weight average.
+    pub fn new(model: M, average: impl FnOnce(&M) -> Result<M>, recipe: &Recipe) -> Result<Self> {
         config_error_if!(
             model.parameters().iter().any(|p| p.dtype() != DType::F32),
             "training needs an F32 model: convert it with to_dtype first"
         );
-        let accumulate = accumulate_steps(cfg.nbs, cfg.batch);
-        let steps = num_images.div_ceil(cfg.batch).div_ceil(accumulate) as u64;
-        let wd = match combine {
-            Combine::Sum => effective_weight_decay(cfg.weight_decay, cfg.batch, accumulate, cfg.nbs),
-            Combine::Mean => cfg.weight_decay,
+        let groups =
+            StandardGroups::from_module(&model).into_groups(recipe.lr0, recipe.momentum, recipe.weight_decay);
+        let opt: Box<dyn Optimizer> = match recipe.optimizer {
+            OptimKind::Sgd => Box::new(Sgd::new(groups)?),
+            OptimKind::AdamW => Box::new(AdamW::new(groups)?),
+            OptimKind::MuSgd => Box::new(MuSgd::new(groups)?),
         };
-        let groups = StandardGroups::from_module(&model).into_groups(cfg.lr0, cfg.momentum, wd);
-        let opt: Box<dyn Optimizer> =
-            if cfg.adamw { Box::new(AdamW::new(groups)?) } else { Box::new(Sgd::new(groups)?) };
-        debug_assert!(matches!(opt.kind(), OptimKind::Sgd | OptimKind::AdamW));
+        let steps = recipe.batches.div_ceil(recipe.accumulate) as u64;
         let sched = LrSchedule::new(
-            DecayKind::Linear,
-            cfg.epochs as u64,
+            recipe.decay,
+            recipe.epochs,
             steps,
-            cfg.lrf,
-            cfg.warmup_epochs,
-            cfg.warmup_bias_lr,
-            cfg.warmup_momentum,
+            recipe.lrf,
+            recipe.warmup_epochs,
+            recipe.warmup_bias_lr,
+            recipe.warmup_momentum,
         )?;
-        let ema = if cfg.ema {
-            let (decay, tau) = ema_for_run(cfg.epochs as u64 * steps, EMA_FRACTION);
-            Some(ModelEma::with_params(average(&model)?, &model, decay, tau)?)
+        let ema = if recipe.ema {
+            Some(weight_average(&model, average(&model)?, recipe.epochs * steps)?)
         } else {
             None
         };
-        let acc = GradAccumulator::new(&model.parameters());
-        let stats = RunningStats::capture(&model)?;
-        Ok(Stepper { model, ema, opt, sched, acc, stats, accumulate, clip: cfg.clip_grad_norm })
+        Ok(Stepper {
+            ema,
+            opt,
+            sched,
+            acc: GradAccumulator::new(&model.parameters()),
+            images: 0,
+            norms: RunningStats::capture(&model)?,
+            accumulate: recipe.accumulate,
+            clip: recipe.clip_grad_norm,
+            model,
+        })
     }
 
     /// The weights to use: the average when there is one, else the model being trained.
@@ -89,10 +113,7 @@ impl<M: Module> Stepper<M> {
     /// Ends the training and returns the weights of [`Stepper::best`], in evaluation mode.
     pub fn into_model(self) -> Result<M> {
         if let Some(ema) = &self.ema {
-            let _g = no_grad();
-            for (to, from) in self.model.named_tensors().iter().zip(ema.module().named_tensors()) {
-                to.tensor.copy_from(&from.tensor)?;
-            }
+            copy_named_tensors(ema.module(), &self.model, "Stepper::into_model", false)?;
         }
         self.model.eval();
         Ok(self.model)
@@ -114,50 +135,213 @@ impl<M: Module> Stepper<M> {
         self.opt.groups()[0].lr
     }
 
-    /// Remembers the running statistics of the norms, which a forward pass in training mode changes.
-    pub fn save_stats(&mut self) -> Result<()> {
-        Ok(self.stats.recapture()?)
+    /// Learns from one batch: `forward` runs the model in training mode and returns the loss. The optimizer steps once
+    /// the gradients of enough batches are summed.
+    ///
+    /// Fails when the loss or a running statistic of a norm is not finite, when `forward` fails, and like
+    /// [`Stepper::update`]. The gradients summed so far are then dropped, and the model is what it was after the last
+    /// step of the optimizer, with its running statistics.
+    pub fn step<T: Debug>(&mut self, forward: impl FnOnce(&M) -> Result<BatchLoss<T>>) -> Result<T> {
+        if self.acc.passes() == 0 {
+            // A forward pass in training mode changes them before the loss is known.
+            self.norms.recapture()?;
+        }
+        let terms = self.try_step(forward);
+        self.or_roll_back(terms)
     }
 
-    /// Whether the running statistics are finite. A finite loss does not mean that: a norm whose variance overflows
-    /// gives zeros.
-    pub fn stats_finite(&self) -> Result<bool> {
-        Ok(self.stats.all_finite_live()?)
+    fn try_step<T: Debug>(&mut self, forward: impl FnOnce(&M) -> Result<BatchLoss<T>>) -> Result<T> {
+        self.model.train();
+        let BatchLoss { loss, value, mean_of, terms } = forward(&self.model)?;
+        if !value.is_finite() {
+            return Err(self.diverged(&format!("the loss is not finite ({terms:?})")));
+        }
+        // The loss does not show this: a norm whose variance overflows gives zeros.
+        if !self.norms.all_finite_live()? {
+            return Err(self.diverged("the running statistics of a norm are not finite"));
+        }
+        let loss = match mean_of {
+            Some(images) => loss.mul_scalar(images as f32)?,
+            None => loss,
+        };
+        self.acc.add_owned(loss.backward_consuming()?)?;
+        self.images += mean_of.unwrap_or(0);
+        if self.acc.passes() >= self.accumulate {
+            self.try_update()?;
+        }
+        Ok(terms)
     }
 
-    /// Puts back what the last [`Stepper::save_stats`] saw, for a batch that turned out to be unusable.
-    pub fn restore_stats(&self) -> Result<()> {
-        Ok(self.stats.restore()?)
-    }
-
-    /// Adds the gradients of a loss to those summed so far. Returns whether enough batches are summed for a step.
-    pub fn backward(&mut self, loss: &Tensor) -> Result<bool> {
-        self.acc.add_owned(loss.backward()?)?;
-        Ok(self.acc.passes() >= self.accumulate)
-    }
-
-    /// Drops the gradients summed so far, and says what was not finite.
-    pub fn diverged(&mut self, what: &str) -> Error {
-        self.acc.zero();
-        Error::Failed(format!("{what} after {} optimizer steps: lower lr0", self.steps()))
-    }
-
-    /// Steps the optimizer with `scale` times the gradients summed so far, if any. Fails when one is not finite,
-    /// without changing the weights and dropping the gradients.
-    pub fn update(&mut self, scale: f32) -> Result<()> {
+    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite, from whichever batch
+    /// it came. The gradients are then dropped, and the model is what it was after the last step.
+    pub fn update(&mut self) -> Result<()> {
         if self.acc.passes() == 0 {
             return Ok(());
         }
-        if !self.acc.unscale_clip(scale, self.clip)? {
+        let done = self.try_update();
+        self.or_roll_back(done)
+    }
+
+    fn try_update(&mut self) -> Result<()> {
+        let share = 1.0 / self.images.max(1) as f32;
+        // Unlike `clip_grad_norm`, this also sees a gradient that is not finite on a GPU.
+        if !self.acc.unscale_clip(share, self.clip)? {
             return Err(self.diverged("a gradient is not finite"));
         }
         self.sched.apply(self.opt.as_mut());
         self.opt.step(&self.acc)?;
-        self.acc.zero();
         self.sched.advance();
+        self.drop_gradients();
         if let Some(ema) = &mut self.ema {
             ema.update(&self.model)?;
         }
         Ok(())
+    }
+
+    /// Passes on `result`. When it is an error, forgets the batches since the last step.
+    fn or_roll_back<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.drop_gradients();
+            self.norms.restore()?;
+        }
+        result
+    }
+
+    fn drop_gradients(&mut self) {
+        self.acc.zero();
+        self.images = 0;
+    }
+
+    fn diverged(&self, what: &str) -> Error {
+        Error::Failed(format!("{what} after {} optimizer steps: lower lr0", self.steps()))
+    }
+}
+
+/// The average of the weights of `model` over a run of `steps` optimizer steps, in `average`, a model of the same shape.
+/// How much of the run it spans depends on where the weights come from, as in the detection trainer.
+pub(crate) fn weight_average<M: Module>(model: &M, average: M, steps: u64) -> Result<ModelEma<M>> {
+    let rule = TrainConfig { transfer: is_trained(model)?, ..TrainConfig::default() };
+    let (decay, tau) = rule.ema_params(steps);
+    Ok(ModelEma::with_params(average, model, decay, tau)?)
+}
+
+/// Whether a model has been trained before, in whole or in part: the running means of fresh norms are zero.
+fn is_trained(model: &dyn Module) -> Result<bool> {
+    for t in model.named_tensors().iter().filter(|t| t.name.ends_with("running_mean")) {
+        if t.tensor.to_vec::<f32>()?.iter().any(|v| *v != 0.0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use folo_nn::{BatchNorm2d, EMA_DECAY, EMA_TAU, Forward};
+
+    use super::*;
+    use crate::test_util::f32v;
+
+    /// A norm in training, with a step for every two batches. It comes from a run when its running mean is not zero.
+    fn stepper(running_mean: f32, epochs: u64) -> Stepper<BatchNorm2d> {
+        let mut model = BatchNorm2d::new(2);
+        model.running_mean = Tensor::full([2], running_mean);
+        let recipe = Recipe {
+            optimizer: OptimKind::Sgd,
+            lr0: 0.1,
+            lrf: 1.0,
+            decay: DecayKind::Linear,
+            momentum: 0.0,
+            weight_decay: 0.0,
+            epochs,
+            batches: 8,
+            accumulate: 2,
+            warmup_epochs: 0.0,
+            warmup_bias_lr: 0.0,
+            warmup_momentum: 0.0,
+            clip_grad_norm: 0.0,
+            ema: true,
+        };
+        Stepper::new(model, |_| Ok(BatchNorm2d::new(2)), &recipe).unwrap()
+    }
+
+    #[test]
+    fn the_average_spans_a_part_of_the_run_only_for_trained_weights() {
+        let window = |s: Stepper<BatchNorm2d>| {
+            let c = s.ema.unwrap().contract();
+            (c.decay, c.tau)
+        };
+        // 400 steps from scratch are too few to forget the first weights.
+        assert_eq!(window(stepper(0.0, 100)), (EMA_DECAY, EMA_TAU));
+        assert_eq!(window(stepper(0.1, 100)), (0.99, 20.0));
+        assert_eq!(window(stepper(0.1, 10_000)), (EMA_DECAY, EMA_TAU));
+    }
+
+    #[test]
+    fn a_batch_that_fails_leaves_no_trace_in_either_model() {
+        let state = |m: &BatchNorm2d| m.named_tensors().iter().map(|t| f32v(&t.tensor)).collect::<Vec<_>>();
+        #[derive(Clone, Copy, PartialEq)]
+        enum Bad {
+            No,
+            /// The task itself fails.
+            Task,
+            /// The loss is 0, but its gradient is not finite.
+            Gradient,
+        }
+        // The values of a batch, the value said to be that of its loss, and what else is wrong.
+        let run = |s: &mut Stepper<BatchNorm2d>, x: [f32; 4], value: f32, bad: Bad| {
+            s.step(|m| {
+                let y = m.forward(&Tensor::from_vec(x.to_vec(), [2, 2, 1, 1])?)?;
+                config_error_if!(bad == Bad::Task, "the task failed");
+                if bad == Bad::Gradient {
+                    let loss = y.sub(&y.detach())?.sqrt()?.sum_all()?;
+                    return Ok(BatchLoss { loss, value, mean_of: None, terms: value });
+                }
+                // Not the plain sum, which a norm makes constant.
+                let loss = y.mul(&Tensor::from_vec(vec![1.0, 2.0, 3.0, 5.0], [2, 2, 1, 1])?)?.sum_all()?;
+                Ok(BatchLoss { loss, value, mean_of: None, terms: value })
+            })
+        };
+        let good = [0.1, 0.2, 0.4, 0.3];
+        let mut clean = stepper(0.0, 100);
+        run(&mut clean, good, 1.0, Bad::No).unwrap();
+        run(&mut clean, good, 1.0, Bad::No).unwrap();
+        for (x, value, bad, why) in [
+            (good, f32::INFINITY, Bad::No, "the loss is not finite (inf) after 0"),
+            ([1e25, 0.2, 0.4, 0.3], 1.0, Bad::No, "running statistics of a norm"),
+            (good, 1.0, Bad::Task, "the task failed"),
+        ] {
+            let mut s = stepper(0.0, 100);
+            let start = state(&s.model);
+            let e = run(&mut s, x, value, bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(state(&s.model), start, "{why}");
+            // In the middle of a step, it takes the batch before it along.
+            run(&mut s, good, 1.0, Bad::No).unwrap();
+            assert_ne!(state(&s.model), start, "the forward pass moves the running statistics");
+            run(&mut s, x, value, bad).unwrap_err();
+            assert_eq!(state(&s.model), start, "{why}");
+            s.update().unwrap();
+            assert_eq!((s.steps(), state(&s.model)), (0, start), "{why}");
+        }
+        // A bad gradient shows when the optimizer steps, whether it came from the first batch or the last.
+        for order in [&[Bad::Gradient][..], &[Bad::Gradient, Bad::No], &[Bad::No, Bad::Gradient]] {
+            let mut s = stepper(0.0, 100);
+            let start = state(&s.model);
+            let steps: Vec<_> = order.iter().map(|bad| run(&mut s, good, 1.0, *bad).err()).collect();
+            let e = steps.into_iter().flatten().next().or_else(|| s.update().err()).unwrap().to_string();
+            assert!(e.contains("a gradient is not finite"), "{e}");
+            assert_eq!((s.steps(), state(&s.model)), (0, start));
+            run(&mut s, good, 1.0, Bad::No).unwrap();
+            run(&mut s, good, 1.0, Bad::No).unwrap();
+            assert_eq!((s.steps(), state(&s.model)), (1, state(&clean.model)));
+        }
+        // After a bad first batch, a run goes on like one that never saw it.
+        let mut s = stepper(0.0, 100);
+        run(&mut s, [f32::NAN; 4], f32::NAN, Bad::No).unwrap_err();
+        run(&mut s, good, 1.0, Bad::No).unwrap();
+        run(&mut s, good, 1.0, Bad::No).unwrap();
+        assert_eq!((s.steps(), state(&s.model)), (1, state(&clean.model)));
+        assert_eq!(state(s.best()), state(clean.best()));
     }
 }

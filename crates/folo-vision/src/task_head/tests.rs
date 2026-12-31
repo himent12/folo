@@ -1,7 +1,7 @@
 //! Tests that segmentation and pose models share, and helpers for their own tests.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::dataset::task::{TaskDataset, TaskLoaderConfig, epoch_batches};
 use folo_nn::Module;
 use folo_nn::io::ModelConfig;
@@ -13,7 +13,7 @@ use crate::loss::{BoxLossKind, ImageTargets, LossConfig};
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, DetectorOutput, HeadMode};
 use crate::nms::{NmsConfig, NmsKind};
-use crate::test_util::{copy_uniform, det_bits, f32v, test_gpu_context};
+use crate::test_util::{copy_uniform, det_bits, f32v, test_gpu, test_gpu_context};
 
 /// A v1 and a v2 detector config, the second with every v2 part that changes the head's inputs.
 pub(crate) fn configs(classes: usize) -> [ModelConfig; 2] {
@@ -135,6 +135,87 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
         let size = norm(&mut want.iter().copied());
         assert!(off <= tol * size + noise, "{name}: gradient off by {off} of {size}");
     }
+}
+
+/// The running statistics of a model's norms.
+pub(crate) fn statistics(m: &dyn Module) -> Vec<f32> {
+    m.named_tensors().iter().filter(|t| t.name.contains("running_")).flat_map(|t| f32v(&t.tensor)).collect()
+}
+
+/// A batch that cannot be used leaves the norms of a model as they were after the last step, with and without an
+/// average.
+pub(crate) fn check_refused_batches<M: TaskModel>(
+    new: impl Fn() -> M,
+    data: &dyn TaskDataset<M::Label>,
+    loss: M::LossConfig,
+) {
+    let good = first_batch(data, 1, 64);
+    let with = |value: f32| {
+        let mut batch = good.clone();
+        batch.images[100] = value;
+        batch
+    };
+    for device in [Some(Device::Cpu), test_gpu()].into_iter().flatten() {
+        let on_device = || {
+            let mut model = new();
+            model.to_device(device).unwrap();
+            model
+        };
+        // The loss alone does not show the second one: dividing by an infinite deviation gives zeros.
+        let model = on_device();
+        model.train();
+        let images = Tensor::from_vec(with(1e25).images, good.shape).unwrap().to_device(device).unwrap();
+        assert!(model.loss(&images, &good.labels, &loss).unwrap().total_value.is_finite());
+        assert!(statistics(&model).iter().any(|v| !v.is_finite()));
+
+        for (value, why) in [(f32::NAN, "the loss"), (1e25, "the running statistics")] {
+            for ema in [false, true] {
+                let cfg = TaskTrainConfig { batch: 1, nbs: 2, imgsz: 64, ema, ..Default::default() };
+                let mut trainer = TaskTrainer::new(on_device(), loss.clone(), cfg, 2).unwrap();
+                // The model being trained, not its average.
+                let before = statistics(&trainer.stepper.model);
+                trainer.step(good.clone()).unwrap();
+                let e = trainer.step(with(value)).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(statistics(&trainer.stepper.model) == before, "{device:?}, {value}, average {ema}");
+                assert!(e.contains(why) && trainer.steps() == 0, "{e}");
+                // The first batch went with the bad one, so the next step takes two more.
+                trainer.step(good.clone()).unwrap();
+                assert_eq!(trainer.steps(), 0);
+                trainer.step(good.clone()).unwrap();
+                assert_eq!(trainer.steps(), 1);
+                assert!(statistics(trainer.model()).iter().all(|v| v.is_finite()));
+                assert!(statistics(&trainer.into_model().unwrap()).iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+}
+
+/// The average keeps up with a short run from scratch. From trained weights it is an average over a part of the run.
+pub(crate) fn check_average<M: TaskModel>(
+    new: impl Fn() -> M,
+    data: &dyn TaskDataset<M::Label>,
+    loss: M::LossConfig,
+) {
+    let weights = |m: &M| m.parameters().iter().flat_map(f32v).collect::<Vec<_>>();
+    let distance = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+    // How far the average is behind the current weights, as a share of the way they went.
+    let lag = |start: &dyn Fn() -> M| {
+        let [average, current] = [true, false].map(|ema| {
+            let cfg = TaskTrainConfig { epochs: 12, batch: 1, nbs: 1, imgsz: 64, ema, ..Default::default() };
+            let mut trainer = TaskTrainer::new(start(), loss.clone(), cfg, 1).unwrap();
+            trainer.fit(data, None, |_, _, _| Ok(true)).unwrap();
+            weights(&trainer.into_model().unwrap())
+        });
+        distance(&average, &current) / distance(&weights(&start()), &current)
+    };
+    let scratch = lag(&new);
+    let tuned = lag(&|| {
+        let model = new();
+        randomize(&model, 6);
+        model
+    });
+    assert!(scratch < 0.01, "from scratch the average is {scratch} behind");
+    assert!((0.05..0.5).contains(&tuned), "from trained weights the average is {tuned} behind");
 }
 
 /// Images without objects train the scores only.
