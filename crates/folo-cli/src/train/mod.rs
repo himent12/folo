@@ -96,6 +96,9 @@ impl ActiveTrainer {
 }
 
 pub fn train(args: TrainArgs, out: Out) -> Result<(), CliError> {
+    if let Some(done) = crate::task::train(&args, out) {
+        return done;
+    }
     usage_if!(
         args.hsv.len() != 3,
         "--hsv takes three gains h,s,v (e.g. 0.015,0.7,0.4), got {}",
@@ -166,7 +169,7 @@ fn checkpoint_device(ckpt: &Path) -> Option<String> {
 }
 
 /// Removes the folder of a new run that failed before writing any checkpoint or step snapshot.
-fn discard_if_empty(run_dir: &Path, out: Out) {
+pub(crate) fn discard_if_empty(run_dir: &Path, out: Out) {
     let weights = run_dir.join("weights");
     if !weights.join("last.folo").exists()
         && !weights.join("step.folo").exists()
@@ -178,7 +181,7 @@ fn discard_if_empty(run_dir: &Path, out: Out) {
 
 /// Validates an explicit `--name` as a single safe folder name under the current OS's path rules,
 /// preserving the exact spelling on valid names.
-pub(super) fn check_run_name(raw: &str) -> Result<String, CliError> {
+pub(crate) fn check_run_name(raw: &str) -> Result<String, CliError> {
     let bad = |msg: String| {
         invalid_config(msg)
             .hint("pass a single folder name for --name (e.g. --name shapes-n); use --project for the parent folder")
@@ -362,7 +365,7 @@ pub(super) fn finalize_distill_after_sets(
 }
 
 /// `p` made absolute (so a resume from another folder finds the dataset).
-fn absolute(p: &str) -> String {
+pub(crate) fn absolute(p: &str) -> String {
     std::path::absolute(p).map_or_else(|_| p.to_string(), json::path)
 }
 
@@ -430,7 +433,7 @@ fn train_data(ds: &folo_data::LoadedDataset) -> Result<TrainData, CliError> {
 }
 
 /// Atomically creates `<project>/<name>` (or `<name>2`, `<name>3`, …) and claims it with [`RunClaim`].
-fn reserve_dir(project: &Path, name: &str) -> std::io::Result<(PathBuf, RunClaim)> {
+pub(crate) fn reserve_dir(project: &Path, name: &str) -> std::io::Result<(PathBuf, RunClaim)> {
     std::fs::create_dir_all(project)?;
     for i in 1.. {
         let dir = if i == 1 { project.join(name) } else { project.join(format!("{name}{i}")) };

@@ -5,6 +5,7 @@
 mod classes;
 mod images;
 mod input;
+mod inputs;
 mod mjpeg;
 mod rgb24;
 mod save;
@@ -44,8 +45,10 @@ use super::{
     ViewCounts, Views, check_pos, class_name, ensure_parent, has_explicit, invalid_config, open_model,
     precision_of, prepare_common_infer,
 };
+pub(crate) use classes::resolve_classes;
 use images::{collect_images, run_images};
 use input::{PredictInput, StreamTarget, classify_input, expand_globs, image_url};
+pub(crate) use inputs::Inputs;
 use rgb24::Rgb24StdinSource;
 pub(crate) use rgb24::read_rgb24_record;
 use sidecar::ImageFiles;
@@ -444,7 +447,7 @@ pub(super) fn timing_obj(v: [f64; 4]) -> Value {
     })
 }
 
-pub(super) fn image_line(path: &str, boxes: usize, shown: &[String], ms: f64) -> String {
+pub(crate) fn image_line(path: &str, boxes: usize, shown: &[String], ms: f64) -> String {
     let noun = if boxes == 1 { "box" } else { "boxes" };
     let list = match boxes {
         0 => String::new(),
@@ -582,7 +585,7 @@ fn setup_session(
         super::thresholds::check_thresholds_for_model(path, &loaded.calibration, model.classes().len())?;
     }
     let replaced_imgsz = views.override_size(&model).map_err(eng)?;
-    let class_filter = classes::resolve_classes(&args.classes, model.classes())?;
+    let class_filter = resolve_classes(&args.classes, model.classes())?;
     let pre_imgsz = replaced_imgsz.or(args.imgsz).unwrap_or(model.imgsz());
     predict_opts.validate(pre_imgsz).map_err(eng)?;
 
@@ -691,6 +694,9 @@ fn setup_session(
 }
 
 pub fn predict(mut args: PredictArgs, out: Out) -> Result<(), CliError> {
+    if let Some(file) = crate::task::open(&args.model) {
+        return file.predict(args, out);
+    }
     let (input, prepared) = validate_upfront(&mut args)?;
     let ffmpeg_bin = resolve_ffmpeg_bin(args.ffmpeg.as_deref());
     match input {

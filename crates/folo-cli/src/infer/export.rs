@@ -1,12 +1,13 @@
 //! `folo export`: `.folo` (fused f16/f32, unfused weights) and ONNX (opset 17) export with independent
 //! [`DynamicAxes`] (`--dynamic-batch` / `--dynamic-hw`) for both v1 (`folo-*`) and v2-Iso (`folo2-*`).
 
+use std::path::Path;
 use std::time::Instant;
 
 use folo_api::json;
 use folo_nn::io::{FloatDType, ModelFile, Purpose};
 use folo_vision::Detector;
-use folo_vision::export::onnx::{self, DynamicAxes, OnnxOptions, OnnxValue, proto::Dim};
+use folo_vision::export::onnx::{self, DynamicAxes, OnnxExport, OnnxOptions, OnnxValue, proto::Dim};
 use folo_vision::model::v2::FoloV2Model;
 use serde_json::json;
 
@@ -41,6 +42,127 @@ fn write_folo_export_with(
     } else {
         let (model, _) = Detector::from_file(file, Purpose::Inference).map_err(nn)?;
         output.write_with(|w| folo_nn::io::write_weights(w, &out_meta, &model).map_err(nn))
+    }
+}
+
+/// What `--format` asks for.
+pub(crate) struct ExportTarget {
+    /// Its name in the records.
+    pub(crate) format: &'static str,
+    pub(crate) dtype: FloatDType,
+    /// Suffix and extension of an output file that `--output` does not name.
+    pub(crate) suffix: &'static str,
+    pub(crate) ext: &'static str,
+    pub(crate) axes: DynamicAxes,
+    pub(crate) started: Instant,
+}
+
+/// The exported model in the records.
+pub(crate) struct ExportSource<'a> {
+    /// `ema` or `model`.
+    pub(crate) weights: &'static str,
+    pub(crate) arch: &'a str,
+    pub(crate) classes: &'a [String],
+    /// `folo.task` when it is not a detector.
+    pub(crate) task: Option<&'static str>,
+}
+
+/// Fused weights cannot be split again.
+pub(crate) fn fused_source_error(model: &Path) -> CliError {
+    usage_err(format!("{} is fused (Conv+BN folded): it cannot become unfused weights", json::path(model)))
+        .hint("export --format weights from the training checkpoint (best.folo) or an unfused weights file")
+}
+
+impl ExportTarget {
+    fn dtype_name(&self) -> String {
+        self.dtype.as_str().to_ascii_lowercase()
+    }
+
+    /// Writes an ONNX graph made with `opts` and reports it.
+    pub(crate) fn publish_onnx(
+        &self,
+        args: &ExportArgs,
+        from: &ExportSource<'_>,
+        opts: &OnnxOptions,
+        x: &OnnxExport,
+        mut output: OutputFile,
+        out: Out,
+    ) -> Result<(), CliError> {
+        output.write_bytes(&x.bytes)?;
+        let (out_path, axes) = (output.publish()?, self.axes);
+        let val = |v: &OnnxValue| {
+            let shape: Vec<_> = v
+                .shape
+                .iter()
+                .map(|d| match d {
+                    Dim::Value(n) => json!(n),
+                    Dim::Param(p) => json!(p),
+                })
+                .collect();
+            json!({ "name": v.name, "dtype": v.dtype, "shape": shape })
+        };
+        let mut record = json!({
+            "path": json::path(&out_path), "bytes": x.bytes.len(), "format": self.format, "dtype": self.dtype_name(),
+            "fused": true, "source": from.weights, "arch": from.arch, "classes": from.classes,
+            "opset": onnx::OPSET, "imgsz": opts.height,
+            "batch": if axes.batch { json!("dynamic") } else { json!(opts.batch) },
+            "dynamic": axes.is_any(), "dynamic_batch": axes.batch, "dynamic_hw": axes.hw, "decode": args.decode,
+            "project_neck": args.project_neck,
+            "head": x.metadata.get("folo.onnx.head"),
+            "inputs": x.inputs.iter().map(val).collect::<Vec<_>>(),
+            "outputs": x.outputs.iter().map(val).collect::<Vec<_>>(),
+            "seconds": self.started.elapsed().as_secs_f64(),
+        });
+        from.name_task(&mut record);
+        out.record(&record);
+        let shp = |v: &OnnxValue| v.shape.iter().map(ToString::to_string).collect::<Vec<_>>().join("x");
+        let outs = x.outputs.iter().map(|o| format!("{} {}", o.name, shp(o))).collect::<Vec<_>>().join(", ");
+        out.human(format!(
+            "Exported the {} weights of {} to {} (ONNX opset {}, {}, {:.1} MB): {} {} -> {outs}",
+            from.weights,
+            json::path(&args.model),
+            json::path(&out_path),
+            onnx::OPSET,
+            self.dtype_name(),
+            x.bytes.len() as f64 / 1e6,
+            onnx::INPUT,
+            shp(&x.inputs[0]),
+        ));
+        Ok(())
+    }
+
+    /// Reports a written `.folo` file.
+    pub(crate) fn report_folo(
+        &self,
+        args: &ExportArgs,
+        from: &ExportSource<'_>,
+        (out_path, bytes): (&Path, u64),
+        out: Out,
+    ) {
+        let (fused, dtype_name) = (args.format != ExportFormatArg::Weights, self.dtype_name());
+        let mut record = json!({
+            "path": json::path(out_path), "bytes": bytes, "format": self.format, "dtype": dtype_name,
+            "fused": fused, "source": from.weights, "arch": from.arch, "classes": from.classes,
+            "seconds": self.started.elapsed().as_secs_f64(),
+        });
+        from.name_task(&mut record);
+        out.record(&record);
+        out.human(format!(
+            "Exported the {} weights of {} ({}, {dtype_name}) to {} ({:.1} MB)",
+            from.weights,
+            json::path(&args.model),
+            if fused { "fused" } else { "unfused" },
+            json::path(out_path),
+            bytes as f64 / 1e6
+        ));
+    }
+}
+
+impl ExportSource<'_> {
+    fn name_task(&self, record: &mut serde_json::Value) {
+        if let Some(task) = self.task {
+            record["task"] = json!(task);
+        }
     }
 }
 
@@ -81,7 +203,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         check_infer_imgsz_usage(imgsz, "--imgsz")?;
     }
     args.model = crate::weights::resolve(&args.model)?;
-    let (fmt, dtype, suffix, ext) = match args.format {
+    let (format, dtype, suffix, ext) = match args.format {
         ExportFormatArg::FoloF16 => ("folo-f16", FloatDType::F16, "-f16", "folo"),
         ExportFormatArg::Folo => ("folo", FloatDType::F32, "-fused", "folo"),
         ExportFormatArg::Weights => ("weights", FloatDType::F32, "-weights", "folo"),
@@ -97,25 +219,23 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
             ("onnx", dt, suf, "onnx")
         }
     };
-    let dtype_name = dtype.as_str().to_ascii_lowercase();
+    let target = ExportTarget { format, dtype, suffix, ext, axes, started: Instant::now() };
+    if let Some(file) = crate::task::open(&args.model) {
+        return file.export(&args, target, out);
+    }
 
     let file = ModelFile::open(&args.model).map_err(|e| weights_error("export", &args.model, e))?;
     let meta = file.metadata();
     if args.format == ExportFormatArg::Weights && meta.fused {
-        return Err(usage_err(format!(
-            "{} is fused (Conv+BN folded): it cannot become unfused weights",
-            json::path(&args.model)
-        ))
-        .hint(
-            "export --format weights from the training checkpoint (best.folo) or an unfused weights file",
-        ));
+        return Err(fused_source_error(&args.model));
     }
     let imgsz = args.imgsz.unwrap_or(meta.imgsz);
     if onnx {
         check_infer_imgsz_usage(imgsz, "--imgsz")?;
     }
     let mut output = OutputFile::new("export", &args.model, args.output.clone(), suffix, ext)?;
-    let (t, source) = (Instant::now(), if file.has_ema() { "ema" } else { "model" });
+    let weights = if file.has_ema() { "ema" } else { "model" };
+    let from = ExportSource { weights, arch: &meta.arch, classes: &meta.classes, task: None };
     if onnx {
         let mut opts = OnnxOptions {
             height: imgsz,
@@ -147,60 +267,12 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
         } else {
             onnx::export_file_with_axes(&file, &opts, axes).map_err(eng)?
         };
-        output.write_bytes(&x.bytes)?;
-        let out_path = output.publish()?;
-        let val = |v: &OnnxValue| {
-            let shape: Vec<_> = v
-                .shape
-                .iter()
-                .map(|d| match d {
-                    Dim::Value(n) => json!(n),
-                    Dim::Param(p) => json!(p),
-                })
-                .collect();
-            json!({ "name": v.name, "dtype": v.dtype, "shape": shape })
-        };
-        out.record(&json!({
-            "path": json::path(&out_path), "bytes": x.bytes.len(), "format": "onnx", "dtype": dtype_name,
-            "fused": true, "source": source, "arch": meta.arch, "classes": meta.classes, "opset": onnx::OPSET,
-            "imgsz": imgsz, "batch": if axes.batch { json!("dynamic") } else { json!(opts.batch) },
-            "dynamic": axes.is_any(), "dynamic_batch": axes.batch, "dynamic_hw": axes.hw, "decode": args.decode,
-            "project_neck": args.project_neck,
-            "head": x.metadata.get("folo.onnx.head"),
-            "inputs": x.inputs.iter().map(val).collect::<Vec<_>>(),
-            "outputs": x.outputs.iter().map(val).collect::<Vec<_>>(),
-            "seconds": t.elapsed().as_secs_f64(),
-        }));
-        let shp = |v: &OnnxValue| v.shape.iter().map(ToString::to_string).collect::<Vec<_>>().join("x");
-        let outs = x.outputs.iter().map(|o| format!("{} {}", o.name, shp(o))).collect::<Vec<_>>().join(", ");
-        out.human(format!(
-            "Exported the {source} weights of {} to {} (ONNX opset {}, {}, {:.1} MB): {} {} -> {outs}",
-            json::path(&args.model),
-            json::path(&out_path),
-            onnx::OPSET,
-            dtype_name,
-            x.bytes.len() as f64 / 1e6,
-            onnx::INPUT,
-            shp(&x.inputs[0]),
-        ));
-        return Ok(());
+        return target.publish_onnx(&args, &from, &opts, &x, output, out);
     }
-    let fused = args.format != ExportFormatArg::Weights;
     write_folo_export_with(&file, args.format, dtype, &mut output, folo_vision::preset::propagate_coco_fit)?;
     let out_path = output.publish()?;
     let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-    out.record(&json!({
-        "path": json::path(&out_path), "bytes": bytes, "format": fmt, "dtype": dtype_name,
-        "fused": fused, "source": source, "arch": meta.arch, "classes": meta.classes,
-        "seconds": t.elapsed().as_secs_f64(),
-    }));
-    out.human(format!(
-        "Exported the {source} weights of {} ({}, {dtype_name}) to {} ({:.1} MB)",
-        json::path(&args.model),
-        if fused { "fused" } else { "unfused" },
-        json::path(&out_path),
-        bytes as f64 / 1e6
-    ));
+    target.report_folo(&args, &from, (&out_path, bytes), out);
     Ok(())
 }
 

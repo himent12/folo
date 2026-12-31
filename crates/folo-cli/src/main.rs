@@ -35,6 +35,7 @@ mod quantize;
 mod rl;
 mod serve;
 mod serve_lock;
+mod task;
 mod train;
 mod weights;
 mod world;

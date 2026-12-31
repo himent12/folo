@@ -24,7 +24,7 @@ use super::{PredictSession, box_summary, boxes_json, image_line, save};
 pub(super) struct Images {
     /// Each file or image URL with its name below the `--save` folder.
     pub(super) paths: Vec<(PathBuf, PathBuf)>,
-    may_have_dangling_links: bool,
+    pub(super) may_have_dangling_links: bool,
 }
 
 /// Collects every image under `sources` (recursively in name order), paired with its relative path.
@@ -90,7 +90,7 @@ pub(super) fn collect_images(sources: &[PathBuf]) -> Result<Images, CliError> {
     Ok(out)
 }
 
-type DecodedChunk = (Vec<Result<folo_data::Image, CliError>>, f64);
+pub(super) type DecodedChunk = (Vec<Result<folo_data::Image, CliError>>, f64);
 
 /// What [`for_each_chunk`] tells its caller, in order.
 enum Step<'a> {
@@ -110,7 +110,7 @@ pub(super) fn read_input(path: &Path) -> Result<folo_data::Image, CliError> {
 }
 
 /// Decodes a chunk of image paths in parallel (capped at 8 threads) while preserving input order.
-fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> DecodedChunk {
+pub(super) fn decode_chunk(chunk: &[(PathBuf, PathBuf)]) -> DecodedChunk {
     let t = Instant::now();
     let decode = |(p, _): &(PathBuf, PathBuf)| read_input(p);
     if chunk.len() <= 1 {
