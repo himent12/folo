@@ -11,9 +11,9 @@ use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
 use super::{
-    ParsedBox, finish_track_boxes, for_each_prop, insert_json_prop, is_boxed_primitive, is_int_in_range,
-    is_js_array, js_content_to_json, js_err, maybe_to_json, own_keys, parse_track_boxes_json,
-    read_js_array_len, reject_omitted_js_field, unreadable_prop,
+    ParsedBox, finish_track_boxes, for_each_prop, insert_json_prop, is_int_in_range, is_js_array,
+    js_content_to_json_without, js_err, maybe_to_json, own_keys, read_js_array_len, reject_omitted_js_field,
+    unreadable_prop,
 };
 use crate::tracker::TrackInputBox;
 
@@ -47,12 +47,9 @@ pub(crate) fn parse_track_boxes(v: &JsValue) -> Result<Vec<TrackInputBox>, JsVal
         return Err(not_boxes());
     }
     let replaced = maybe_to_json(v)?;
-    if replaced.is_some() || is_boxed_primitive(v) {
-        let cur = replaced.as_ref().unwrap_or(v);
-        let Some(Value::Array(items)) = js_content_to_json(cur, "boxes", 0, reject_omitted_js_field)? else {
-            return Err(not_boxes());
-        };
-        return parse_track_boxes_json(items).map_err(js_err);
+    let v = replaced.as_ref().unwrap_or(v);
+    if !is_js_array(v)? {
+        return Err(not_boxes());
     }
     let len =
         read_js_array_len(v, "invalid options", "boxes", 0.0, 10_000.0, "invalid array length for boxes")?;
@@ -82,7 +79,7 @@ impl BoxReader {
     fn read(&mut self, item: &JsValue, i: u32) -> Result<ParsedBox, JsValue> {
         let path = || format!("boxes[{i}]");
         let convert = |v: &JsValue| -> Result<ParsedBox, JsValue> {
-            let json = js_content_to_json(v, &path(), 1, reject_omitted_js_field)?;
+            let json = js_content_to_json_without(v, &UNUSED, &path(), 1, reject_omitted_js_field)?;
             Ok(ParsedBox::Json(json.unwrap_or(Value::Null)))
         };
         if let Some(replaced) = maybe_to_json(item)? {

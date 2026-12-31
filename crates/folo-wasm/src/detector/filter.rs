@@ -1,8 +1,10 @@
 //! Thresholds, class filter and NMS scope that every prediction call takes, resolved against the loaded model.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use folo_vision::eval::validate_per_class_conf;
+use folo_vision::model::HeadMode;
 use folo_vision::nms::NmsConfig;
 use serde::Deserialize;
 
@@ -51,6 +53,17 @@ pub(crate) fn resolve_classes(
     };
     let ids = classes.map(|list| list.iter().map(resolve).collect::<Result<BTreeSet<_>, _>>()).transpose()?;
     Ok(ids.map(|ids| ids.into_iter().collect()))
+}
+
+/// The settings to pick the boxes of one image with, so that `classes` applies before `max_det` with every head. The
+/// top-k of an `o2o` head counts boxes of all classes, so with `classes` it must return them all, best first, and the
+/// caller then cuts them to the `max_det` of `nms`.
+pub(crate) fn picking(nms: &NmsConfig, head: HeadMode) -> Cow<'_, NmsConfig> {
+    if head == HeadMode::O2o && nms.classes.is_some() {
+        Cow::Owned(NmsConfig { max_det: usize::MAX, ..nms.clone() })
+    } else {
+        Cow::Borrowed(nms)
+    }
 }
 
 /// The per-class thresholds of a call, checked. An empty map counts as none.

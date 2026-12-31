@@ -101,8 +101,9 @@ Options match `/api/predict` (docs/API.md), resolved centrally through `folo_vis
   matching `folo val`'s calibrated F1 operating points (`ThresholdCalibration`); when `false`, uses strict `score > conf`.
   Both `perClassConf` and `confInclusive` are inherited by `detectTiled` and `detectTta` on both CPU and WebGPU paths.
 - `classes`: optional array of class ids and names. Only these classes are kept, before NMS and before `maxDet` counts.
-  A name matches exactly, or else in any letter case. A class that the model does not have rejects the call, and an
-  empty array keeps nothing. `FoloOmni.detect` takes it too.
+  This holds for an `o2o` head too, where `folo predict` counts `maxDet` over all classes first and so can return fewer
+  boxes. A name matches exactly, or else in any letter case. A class that the model does not have rejects the call, and
+  an empty array keeps nothing. `FoloOmni.detect` takes it too.
 - `agnosticNms`: optional boolean (default `false`). When `true`, boxes of different classes suppress each other, also
   where `detectTiled` and `detectTta` merge their passes (as with `classAgnostic`). An `o2o` head runs no NMS on a
   single view, which `effective.notes` then says. `FoloOmni.detect` takes it too.
@@ -293,7 +294,7 @@ webcam frames in the browser. [VISION.md](VISION.md) compares the three algorith
 |---|---|
 | `"bytetrack"` (default) | a camera that stands still, and the lowest cost |
 | `"botsort"` | a moving camera, and matching by appearance (`withReid`) |
-| `"ocsort"` | objects that turn, cross and disappear for a while |
+| `"ocsort"` | objects that turn or stop while hidden |
 
 Options (`FoloTrackOptions`, all optional; unknown fields are ignored):
 
@@ -301,11 +302,11 @@ Options (`FoloTrackOptions`, all optional; unknown fields are ignored):
 |---|---|---|
 | `kind` | `"bytetrack"` | the algorithm, see above |
 | `highThresh` | `0.5` | minimum score for stage-1 high-confidence association (`0..=1`) |
-| `lowThresh` | `min(0.1, highThresh)` | minimum score for stage-2 low-confidence occlusion recovery (`0..=highThresh`) |
+| `lowThresh` | `min(0.1, highThresh)` | minimum score for stage-2 low-confidence occlusion recovery (`0..=highThresh`). OC-SORT uses it only with `useLowScores` |
 | `newTrackThresh` | `max(0.6, highThresh)` | minimum score to spawn a new track (`highThresh..=1`) |
 | `matchIou` | `0.2` | minimum IoU for stage-1 association (`0..=1`) |
-| `secondMatchIou` | `0.5` | minimum IoU for stage-2 occlusion recovery (`0..=1`) |
-| `tentativeMatchIou` | `0.3` | minimum IoU for tentative (unconfirmed) tracks (`0..=1`) |
+| `secondMatchIou` | `0.5` | minimum IoU for stage-2 occlusion recovery (`0..=1`). OC-SORT uses it only with `useLowScores` |
+| `tentativeMatchIou` | `0.3` | minimum IoU for tentative (unconfirmed) tracks (`0..=1`). OC-SORT has no such stage and ignores it, though `config()` returns it |
 | `trackBuffer` | `30` | consecutive missed frames a lost track coasts before retiring (`>= 0`) |
 | `minHits` | `1` | consecutive matched detections required before confirming a new track (`>= 1`) |
 | `classAware` | `true` | require matching `class` IDs when associating detections with tracks |
@@ -320,7 +321,7 @@ Options (`FoloTrackOptions`, all optional; unknown fields are ignored):
 | `inertia` | `0.2` | OC-SORT: weight of the direction in the matching cost (`0..=1`) |
 | `useLowScores` | `false` | OC-SORT: also match the tracks that are left to boxes between `lowThresh` and `highThresh` |
 
-An option of another algorithm than `kind` is an error.
+The options from `gmc` on are an error with an algorithm that does not have them.
 
 Methods on `FoloTracker`:
 - `tracker.update(boxes, image?, width?, height?) → FoloTrackedBox[]`: advances the tracker by one frame and returns all active confirmed tracks sorted by ascending `track_id`. Accepts `FoloBox[]` directly (from `det.detect(...).boxes`, with lower `conf` such as `lowThresh` so stage-2 occlusion recovery sees low-score detections) or `{ class, name?, score, x1, y1, x2, y2 }[]`. Each returned `FoloTrackedBox` extends `FoloBox` (`class`, `name`, `score`, `x1`, `y1`, `x2`, `y2`) with `track_id` (starts at `1`), `age`, `hits`, and `state` (`"tracked"`). The boxes of `FoloSegmenter` and `FoloPoseEstimator` can be passed as they are; tracked boxes do not carry masks or keypoints. `image` is the frame in the forms that `detect` takes. Pass it when `info().usesFrames` is `true` (`gmc` or `withReid`); a frame without one is tracked by its boxes alone, and trackers that do not use frames ignore it. If `update` throws, the tracker has not changed.

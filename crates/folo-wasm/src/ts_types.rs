@@ -248,14 +248,17 @@ export type FoloTrackerKind = "bytetrack" | "botsort" | "ocsort";
 /** Camera motion compensation: none, or the optical flow of a sparse grid of blocks between frames. */
 export type FoloGmcMethod = "none" | "sparse_block_flow";
 
-/** Options of `new FoloTracker(options?)`. An option of another algorithm than `kind` is an error. */
+/** Options of `new FoloTracker(options?)`. Those from `gmc` on are an error with an algorithm that lacks them. */
 export interface FoloTrackOptions {
   kind?: FoloTrackerKind;
   highThresh?: number;
+  /** OC-SORT uses it only with `useLowScores`. */
   lowThresh?: number;
   newTrackThresh?: number;
   matchIou?: number;
+  /** OC-SORT uses it only with `useLowScores`. */
   secondMatchIou?: number;
+  /** OC-SORT ignores it. */
   tentativeMatchIou?: number;
   trackBuffer?: number;
   minHits?: number;

@@ -66,7 +66,8 @@ pub fn randomize(m: &dyn Module, seed: u64, v2: bool) {
     let (_g, mut rng) = (no_grad(), Rng::seed(seed));
     let var = if v2 { [0.1, 0.35] } else { [0.05, 0.25] };
     for t in m.named_tensors() {
-        let class_output = t.name.starts_with("head.cls.") && t.name.contains(".out.");
+        let class_output = (t.name.starts_with("head.cls.") && t.name.contains(".out."))
+            || (t.name.starts_with("head.o2o.") && t.name.contains(".cls.out."));
         let [lo, hi] = match t.name.rsplit('.').next().unwrap() {
             "running_mean" => [-0.2, 0.2],
             "running_var" => var,

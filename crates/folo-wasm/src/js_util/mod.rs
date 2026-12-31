@@ -162,6 +162,17 @@ fn js_content_to_json(
     depth: usize,
     reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
 ) -> Result<Option<Value>, JsValue> {
+    js_content_to_json_without(cur, &[], path, depth, reject_omitted)
+}
+
+/// [`js_content_to_json`] that leaves out the properties `skip` of `cur` itself.
+fn js_content_to_json_without(
+    cur: &JsValue,
+    skip: &[&str],
+    path: &str,
+    depth: usize,
+    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
+) -> Result<Option<Value>, JsValue> {
     if cur.is_undefined() || cur.is_function() || cur.is_symbol() {
         return Ok(None);
     }
@@ -209,6 +220,9 @@ fn js_content_to_json(
     }
     let mut map = Map::new();
     for_each_prop(cur, &own_keys(cur)?, 0, |name, prop| {
+        if skip.contains(&name.as_str()) {
+            return Ok(());
+        }
         insert_json_prop(&mut map, name, &prop, path, depth, reject_omitted)
     })?;
     Ok(Some(Value::Object(map)))
@@ -614,6 +628,10 @@ mod tests {
 
     fn map(s: &str) -> Map<String, Value> {
         serde_json::from_str::<Value>(s).unwrap().as_object().unwrap().clone()
+    }
+
+    fn parse_track_boxes_json(items: Vec<Value>) -> Result<Vec<crate::tracker::TrackInputBox>, String> {
+        finish_track_boxes(items.into_iter().map(ParsedBox::Json).collect())
     }
 
     #[test]

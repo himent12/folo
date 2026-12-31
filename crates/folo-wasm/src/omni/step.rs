@@ -4,14 +4,14 @@
 use folo_api::ScoredBox;
 use folo_core::{Tensor, no_grad};
 use folo_data::world::Action;
-use folo_omni::{FoloOmniModel, FuturePyramid};
+use folo_omni::{FoloOmniModel, FuturePyramid, OmniModelConfig};
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, fuse_cls_iou_scores};
 use folo_vision::model::{HeadMode, HeadOutput};
 use folo_vision::nms::{Detection, NmsConfig, postprocess};
 
 use super::OmniRuntime;
 use super::options::{OmniDetectOutput, OmniStepOptions, OmniStepOutput};
-use crate::detector::{DetectOptions, Instant, PlainNms, err, ms};
+use crate::detector::{DetectOptions, Instant, PlainNms, err, ms, picking};
 use crate::runtime::{
     RgbaFrame, TensorDownloadBatch, TxnGuard, decode_done_host, decode_omni_reward_host, ensure_iou_f32,
     frame_tensor_to_rgba, is_finite_scored_box, prepare_step_triplet, validate_step_action,
@@ -63,7 +63,12 @@ impl PreparedHead {
         Ok(decoded
             .into_iter()
             .next()
-            .map(|(boxes, scores)| postprocess(&boxes, &scores, self.num_classes, nms, self.mode))
+            .map(|(boxes, scores)| {
+                let mut dets =
+                    postprocess(&boxes, &scores, self.num_classes, &picking(nms, self.mode), self.mode);
+                dets.truncate(nms.max_det);
+                dets
+            })
             .unwrap_or_default())
     }
 
@@ -89,7 +94,10 @@ pub(super) fn split_head_for_backend(
     if is_gpu {
         Ok((Vec::new(), Some(PreparedHead::from_head_v2(head)?)))
     } else {
-        Ok((head.detections(nms, DEFAULT_IOU_FUSION_ALPHA).map_err(err)?.pop().unwrap_or_default(), None))
+        let picked = head.detections(&picking(nms, head.mode), DEFAULT_IOU_FUSION_ALPHA).map_err(err)?;
+        let mut dets = picked.into_iter().next().unwrap_or_default();
+        dets.truncate(nms.max_det);
+        Ok((dets, None))
     }
 }
 
@@ -117,7 +125,7 @@ impl OmniRuntime {
         opts: DetectOptions,
     ) -> Result<OmniDetectOutput, String> {
         let t0 = Instant::now();
-        let nms = nms_from_detect_options(&opts, &self.inner.borrow().engine.omni_config().class_names)?;
+        let nms = nms_from_detect_options(&opts, self.inner.borrow().engine.omni_config())?;
         let frame = RgbaFrame::new(rgba, width, height)?;
 
         let (frame_fit, class_names, device_str, cpu_dets, gpu_head) = {
@@ -265,7 +273,13 @@ impl OmniRuntime {
     }
 }
 
-fn nms_from_detect_options(opts: &DetectOptions, class_names: &[String]) -> Result<NmsConfig, String> {
+fn nms_from_detect_options(opts: &DetectOptions, model: &OmniModelConfig) -> Result<NmsConfig, String> {
+    // A model without class names reports each class by its id.
+    let ids: Vec<String> = match &opts.classes {
+        Some(_) if model.class_names.is_empty() => (0..model.num_classes).map(|c| c.to_string()).collect(),
+        _ => Vec::new(),
+    };
+    let class_names = if ids.is_empty() { &model.class_names } else { &ids };
     let plain = PlainNms {
         conf: opts.conf,
         iou: opts.iou,

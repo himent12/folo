@@ -43,16 +43,19 @@ pub struct TrackerOptions {
     /// Minimum score for stage-1 high-confidence association (default `0.5`, in `[0, 1]`).
     pub high_thresh: f32,
     /// Minimum score for stage-2 low-confidence occlusion recovery (`<= high_thresh`, in `[0, 1]`).
-    /// When omitted, defaults to `0.1_f32.min(high_thresh)`.
+    /// When omitted, defaults to `0.1_f32.min(high_thresh)`. OC-SORT reads it only with
+    /// [`TrackerOptions::use_low_scores`].
     pub low_thresh: Option<f32>,
     /// Minimum score for an unmatched high-confidence detection to spawn a new track (`>= high_thresh`,
     /// in `[0, 1]`). When omitted, defaults to `0.6_f32.max(high_thresh)`.
     pub new_track_thresh: Option<f32>,
     /// Minimum IoU for stage-1 association (default `0.2`, in `[0, 1]`).
     pub match_iou: f32,
-    /// Minimum IoU for stage-2 occlusion recovery (default `0.5`, in `[0, 1]`).
+    /// Minimum IoU for stage-2 occlusion recovery (default `0.5`, in `[0, 1]`). OC-SORT reads it only with
+    /// [`TrackerOptions::use_low_scores`].
     pub second_match_iou: f32,
-    /// Minimum IoU for tentative (unconfirmed) tracks (default `0.3`, in `[0, 1]`).
+    /// Minimum IoU for tentative (unconfirmed) tracks (default `0.3`, in `[0, 1]`). OC-SORT has no such step and
+    /// ignores it.
     pub tentative_match_iou: f32,
     /// Maximum consecutive missed frames a lost track coasts before retiring (default `30`).
     pub track_buffer: u32,

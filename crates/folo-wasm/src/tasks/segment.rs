@@ -140,7 +140,7 @@ impl Segmenter {
             <[Tensor; 2]>::try_from(extra).map_err(|_| "a segmentation model has two extra outputs")?;
         let out = SegOutput { detect, coef_raw, protos };
         let on_grid = resized(&letterbox, grid);
-        let scale = [0, 1].map(|i| letterbox.orig[i] as f32 / grid[i] as f32);
+        let on_image = ToImage::new(letterbox.orig, grid);
         let format = opts.masks.unwrap_or_default();
         // Each mask is freed as soon as it is converted.
         let (detections, masks) = postprocess(&out, &[on_grid], &cfg)
@@ -149,15 +149,9 @@ impl Segmenter {
             .flatten()
             .map(|SegDetection { mut detection, mask, .. }| {
                 let b = &mut detection.bbox;
-                for (v, scale) in [
-                    (&mut b.x1, scale[0]),
-                    (&mut b.y1, scale[1]),
-                    (&mut b.x2, scale[0]),
-                    (&mut b.y2, scale[1]),
-                ] {
-                    *v *= scale;
-                }
-                (detection, convert(&mask, format, scale))
+                [b.x1, b.y1] = on_image.point([b.x1, b.y1]);
+                [b.x2, b.y2] = on_image.point([b.x2, b.y2]);
+                (detection, convert(&mask, format, &on_image))
             })
             .unzip();
         let timing = Timing::new(preprocess_ms, inference_ms, ms(start));
@@ -197,16 +191,35 @@ fn resized(lb: &Letterbox, size: [u32; 2]) -> Letterbox {
     Letterbox { orig: size, ratio, ..*lb }
 }
 
-/// Area, outlines and run lengths of a mask whose cells are `scale` image pixels large.
+/// The way from the grid of the masks to the pixels of the image.
+struct ToImage {
+    /// Size of a grid cell in image pixels.
+    cell: [f32; 2],
+    image: [f32; 2],
+}
+
+impl ToImage {
+    fn new(image: [u32; 2], grid: [u32; 2]) -> Self {
+        let image = image.map(|v| v as f32);
+        Self { cell: [0, 1].map(|i| image[i] / grid[i] as f32), image }
+    }
+
+    /// A point of the grid in image pixels. Rounding would put some points of the far edges just outside the image.
+    fn point(&self, p: [f32; 2]) -> [f32; 2] {
+        [0, 1].map(|i| (p[i] * self.cell[i]).min(self.image[i]))
+    }
+}
+
+/// Area, outlines and run lengths of a mask.
 fn convert(
     mask: &BitMask,
     format: MaskFormat,
-    scale: [f32; 2],
+    on_image: &ToImage,
 ) -> (f64, Option<Vec<Vec<f32>>>, Option<MaskRle>) {
-    let area = mask.count() as f64 * f64::from(scale[0]) * f64::from(scale[1]);
+    let area = mask.count() as f64 * f64::from(on_image.cell[0]) * f64::from(on_image.cell[1]);
     match format {
         MaskFormat::Polygons => {
-            let flat = |p: Vec<[f32; 2]>| p.iter().flat_map(|[x, y]| [x * scale[0], y * scale[1]]).collect();
+            let flat = |p: Vec<[f32; 2]>| p.into_iter().flat_map(|p| on_image.point(p)).collect();
             (area, Some(mask_polygons(mask).into_iter().map(flat).collect()), None)
         }
         MaskFormat::Rle => (area, None, Some(run_lengths(mask))),
@@ -240,4 +253,21 @@ fn run_lengths(mask: &BitMask) -> MaskRle {
     }
     counts.push(run);
     MaskRle { size: [h, w], counts }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn points_on_the_edge_of_the_grid_stay_on_the_image() {
+        let image = [2560, 173];
+        let grid = mask_grid(image, MASK_SIZE, 1).unwrap();
+        let corner = grid.map(|v| v as f32);
+        let on_image = ToImage::new(image, grid);
+        assert!(corner[1] * on_image.cell[1] > 173.0, "needs a size that rounds up: {grid:?}");
+        assert_eq!(on_image.point(corner), [2560.0, 173.0]);
+        assert_eq!(on_image.point([0.0, 0.0]), [0.0, 0.0]);
+        assert_eq!(ToImage::new(image, image).point([12.3, 172.9]), [12.3, 172.9]);
+    }
 }

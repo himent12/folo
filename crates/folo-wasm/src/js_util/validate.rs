@@ -302,7 +302,3 @@ pub(crate) fn finish_track_boxes(items: Vec<ParsedBox>) -> Result<Vec<TrackInput
         })
         .collect()
 }
-
-pub(crate) fn parse_track_boxes_json(items: Vec<Value>) -> Result<Vec<TrackInputBox>, String> {
-    finish_track_boxes(items.into_iter().map(ParsedBox::Json).collect())
-}

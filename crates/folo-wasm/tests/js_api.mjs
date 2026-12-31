@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const pkg = resolve(process.argv[2] ?? join(repo, "apps/studio/public/folo-wasm"));
@@ -182,6 +183,23 @@ test("boxes of segmentation and pose results are tracked as they are", () => {
   assert.deepEqual(update([box(mask), far(mask)]), plain);
   assert.deepEqual(update([box({ rle: { size: [60, 50], counts: outline } }), far()]), plain);
   assert.deepEqual(update([box({ keypoints: Array(17).fill([20, 30, 0.9]) }), far()]), plain);
+
+  class Box {
+    constructor(o) {
+      Object.assign(this, o);
+    }
+  }
+  const foreign = runInNewContext("(json) => JSON.parse(json)");
+  for (const form of [
+    (b) => new Box(b),
+    (b) => Object.assign(Object.create(null), b),
+    (b) => foreign(JSON.stringify(b)),
+    (b) => ({ toJSON: () => b }),
+  ]) {
+    assert.deepEqual(update([form(box(mask)), form(far(mask))]), plain, String(form));
+  }
+  assert.deepEqual(update(Object.assign([], { toJSON: () => [box(mask), far(mask)] })), plain);
+  assert.equal(message(Object.assign([], { toJSON: () => "boxes" })), "update: expected an array of detection boxes");
 });
 
 /** A `.folo` file with these metadata and no weights. */
