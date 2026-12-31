@@ -32,7 +32,7 @@ use crate::dataset::cache::Stamp;
 use crate::error::{DataError, Result, bail_cfg};
 use crate::image::{Image, read_image};
 use entry::Tag;
-use index::Index;
+use index::{End, Index};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -55,6 +55,7 @@ crate::data_structs! {
         pub stored: u64 => "Entries written.",
         pub evicted: u64 => "Entries removed to make room for others, within `max_bytes` and `min_free`.",
         pub write_errors: u64 => "Entries that could not be written, for example because the disk is full.",
+        pub no_room: u64 => "Images that were not stored, because the entries in use leave no room within `max_bytes` and `min_free`.",
         pub entries: u64 => "Entries in the folder.",
         pub bytes: u64 => "Bytes these entries take.",
     }
@@ -85,6 +86,8 @@ pub struct DiskImageCache {
     dir: PathBuf,
     options: DiskCacheOptions,
     index: Mutex<Index>,
+    /// [`free_space`], or the drive that a test imagines.
+    space: fn(&Path) -> Option<u64>,
 }
 
 /// What the cache has of an image.
@@ -116,7 +119,7 @@ impl DiskImageCache {
         if let Some(max) = options.max_bytes {
             index.make_room(&dir, 0, max);
         }
-        Ok(DiskImageCache { dir, options, index: Mutex::new(index) })
+        Ok(DiskImageCache { dir, options, index: Mutex::new(index), space: free_space })
     }
 
     /// The folder that holds the entries.
@@ -192,26 +195,50 @@ impl DiskImageCache {
         }
     }
 
-    /// The most the folder may hold, when its entries take `bytes` and the drive has `free` bytes left.
-    fn limit(&self, bytes: u64, free: Option<u64>) -> Option<u64> {
-        let by_space = self.options.min_free.zip(free).map(|(min, free)| (bytes + free).saturating_sub(min));
+    /// The most the folder may hold, when its entries take `on_disk` bytes of the drive and leave `free`.
+    fn limit(&self, on_disk: u64, free: Option<u64>) -> Option<u64> {
+        let by_space = self
+            .options
+            .min_free
+            .zip(free)
+            .map(|(min, free)| on_disk.saturating_add(free).saturating_sub(min));
         self.options.max_bytes.into_iter().chain(by_space).min()
     }
 
     /// Makes room for the entry of `decoded`, for [`Self::write`]. `None` if there is none, or if the entry is there or
     /// being written.
     fn reserve(&self, tag: &Tag, decoded: &CachedImage) -> Option<u64> {
-        // Asked each time, because other programs write to the drive too. It takes microseconds, and writing milliseconds.
-        let free = self.options.min_free.and_then(|_| free_space(&self.dir));
         let mut index = self.index();
-        let max = self.limit(index.stats().bytes, free);
+        let max = self.limit(index.on_disk(), self.free());
         index.reserve(&self.dir, tag.key, entry::file_len(&decoded.image), max)
+    }
+
+    /// Whether an entry of `len` bytes would find room now.
+    fn has_room(&self, len: u64) -> bool {
+        let mut index = self.index();
+        let max = self.limit(index.on_disk(), self.free());
+        index.has_room(len, max)
+    }
+
+    /// Free bytes of the drive, if `min_free` needs them. Asked each time, because other programs write to the drive too.
+    /// It takes microseconds, and decoding an image milliseconds.
+    fn free(&self) -> Option<u64> {
+        self.options.min_free.and_then(|_| (self.space)(&self.dir))
     }
 
     /// Writes an entry. Not under the lock: other threads go on reading and writing.
     fn write(&self, tag: &Tag, reserved: u64, decoded: &CachedImage) {
-        let written = entry::write(&self.dir, tag, decoded).is_ok();
-        self.index().finish(&self.dir, tag.key, reserved, written);
+        // Again, because the entries that made way may have been gone already, and other programs write too.
+        let left = self.options.min_free.zip(self.free()).map(|(min, free)| free.saturating_sub(min));
+        let end = if left.is_some_and(|left| left < entry::file_len(&decoded.image)) {
+            End::NoRoom
+        } else if entry::write(&self.dir, tag, decoded).is_ok() || entry::read(&self.dir, tag).is_some() {
+            // On Windows, the rename can fail while another process puts the same entry there.
+            End::Written
+        } else {
+            End::Failed
+        };
+        self.index().finish(&self.dir, tag.key, reserved, end);
     }
 
     /// What the cache did since it was opened, and what it holds. Entries that another process adds are counted once

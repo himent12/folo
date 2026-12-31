@@ -1,7 +1,7 @@
 //! What a run says about its disk cache of training images ([`super::TrainOptions::cache`]).
 
 use folo_api::LogLevel;
-use folo_data::disk_cache::DISK_CACHE_SPARE;
+use folo_data::disk_cache::{DISK_CACHE_SPARE, DiskCacheStats};
 
 use super::Trainer;
 
@@ -25,7 +25,7 @@ impl Trainer {
         let why = if side.is_some() {
             "not files"
         } else {
-            "not files, or large JPEGs, which are faster to decode than to read in full size"
+            "not files, or too large: JPEGs that decode faster than they are read in full size, and images above 128 MiB"
         };
         let mut level = LogLevel::Info;
         let mut state = if need.images == 0 {
@@ -33,6 +33,7 @@ impl Trainer {
             format!("keeps none of the training images: they are {why}")
         } else if let Some(limit) = need.limit.filter(|_| !need.fits()) {
             level = LogLevel::Warn;
+            self.disk_cache_warned.room = true;
             format!(
                 "{images} need {}, but it can take only {} and leave {} of the drive free; the rest is decoded in every epoch",
                 size(need.bytes),
@@ -55,18 +56,66 @@ impl Trainer {
         self.emitter.log(level, line);
     }
 
-    /// Warns once if images could not be written.
-    pub(super) fn warn_of_disk_cache_errors(&mut self) {
-        let Some(cache) = self.loader.disk_cache().filter(|_| !self.disk_cache_warned) else { return };
-        let failed = cache.stats().write_errors;
-        if failed > 0 {
-            let line = format!(
-                "disk cache {}: {failed} images could not be written so far, so they are decoded again; check the free \
-                 space and the permissions of the folder",
-                cache.dir().display()
-            );
+    /// Warns, once each, if images could not be written and if there is no room for more.
+    pub(super) fn check_disk_cache(&mut self) {
+        let Some(cache) = self.loader.disk_cache() else { return };
+        for problem in self.disk_cache_warned.news(cache.stats()) {
+            let line = format!("disk cache {}: {problem}", cache.dir().display());
             self.emitter.log(LogLevel::Warn, line);
-            self.disk_cache_warned = true;
         }
+    }
+
+    /// The same at the end of a run, once the last images are written.
+    pub(super) fn finish_disk_cache(&mut self) {
+        self.loader.flush_disk_cache();
+        self.check_disk_cache();
+    }
+}
+
+/// The problems that the log has told of.
+#[derive(Default)]
+pub(super) struct Warned {
+    room: bool,
+    write: bool,
+}
+
+impl Warned {
+    fn news(&mut self, stats: DiskCacheStats) -> Vec<String> {
+        let mut news = Vec::new();
+        if stats.write_errors > 0 && !std::mem::replace(&mut self.write, true) {
+            news.push(format!(
+                "{} images could not be written so far, so they are decoded again; check the free space and the \
+                 permissions of the folder",
+                stats.write_errors
+            ));
+        }
+        if stats.no_room > 0 && !std::mem::replace(&mut self.room, true) {
+            news.push(format!(
+                "there is no room for more images, because {} of the drive stay free; those it does not hold are decoded \
+                 in every epoch",
+                size(DISK_CACHE_SPARE)
+            ));
+        }
+        news
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_problem_is_told_once() {
+        let mut warned = Warned::default();
+        let mut stats = DiskCacheStats::default();
+        assert!(warned.news(stats).is_empty());
+        stats.no_room = 3;
+        let room = warned.news(stats);
+        assert!(room.len() == 1 && room[0].contains("no room for more images, because 10.0 GiB"), "{room:?}");
+        (stats.no_room, stats.write_errors) = (4, 2);
+        let write = warned.news(stats);
+        assert!(write.len() == 1 && write[0].starts_with("2 images could not be written"), "{write:?}");
+        stats.write_errors = 5;
+        assert!(warned.news(stats).is_empty());
     }
 }

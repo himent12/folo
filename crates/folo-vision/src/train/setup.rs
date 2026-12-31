@@ -657,7 +657,7 @@ impl Trainer {
             opts_dir: opts.run_dir,
             stop: opts.stop,
             pending_logs,
-            disk_cache_warned: false,
+            disk_cache_warned: Default::default(),
             warnings: Vec::new(),
             at_boundary: true,
             consecutive_bad: 0,

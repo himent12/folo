@@ -46,11 +46,15 @@ as long as every change to a dataset file changes its length or modification tim
 when the open starts); a missing, corrupt or stale entry is rebuilt silently. Both are bounded: the GPU cache is one file per adapter, at most 256 MB (a larger one is neither written
 nor loaded), plus at most 64 kernel lists of at most 1 MB; the scan cache keeps one file per large folder or COCO annotation set (each at most 1 GiB, COCO
 train + val take 30 MB) and at most 2 GiB in all, deleting the least recently written past that and anything not
-written for 60 days. `FOLO_NO_CACHE=1` turns both off; deleting the folder is always safe.
+written for 60 days. You can delete the cache folder safely.
 
-`folo train --cache disk` adds a third, `images/`: the training images of its runs, decoded. It is much larger (for COCO at
-640 px about 100 GB), leaves at least 10 GB of the drive free, and drops images that were stored more than 60 days ago
-(docs/DATA.md, Disk cache of decoded images). To keep it on another drive, set `FOLO_CACHE_DIR`.
+`folo train --cache disk` also stores decoded training images in `images/`. For COCO at 640 px this takes about
+100 GB. FOLO reserves 10 GiB of free space and drops entries older than 60 days (docs/DATA.md, Disk cache of decoded
+images). Set `FOLO_CACHE_DIR` to put the cache on another drive.
+
+`FOLO_NO_CACHE=1` disables the GPU and scan caches. With this setting, `folo train --cache disk` exits with a
+usage error before training starts. Unset `FOLO_NO_CACHE` to use the disk cache or omit `--cache disk` to train
+without it.
 
 ### `--json`
 A global flag. With it, **stdout carries only JSON, one object per line** (JSON Lines), and all human text (progress,

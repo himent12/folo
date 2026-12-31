@@ -59,7 +59,7 @@ pub(super) struct Shared {
     /// With [`CacheMode::Ram`].
     ram: Option<Arc<RamCache>>,
     /// With [`CacheMode::Disk`].
-    disk: Option<LoaderCache>,
+    disk: Option<Arc<LoaderCache>>,
     /// Reusable batch pixel buffers shared across batches and epochs of this loader.
     batch_pool: Arc<BatchBufPool>,
     /// Persistent worker + collator thread pool reused across epochs (checked out by `EpochIter`).
@@ -354,7 +354,7 @@ impl DataLoader {
             (None, CacheMode::None | CacheMode::Disk) => None,
         };
         let disk = (ram.is_none() && cfg.cache == CacheMode::Disk)
-            .then(|| LoaderCache::new(&cfg, output_size, max_w.max(max_h)))
+            .then(|| LoaderCache::open(&cfg, output_size, max_w.max(max_h), &*ds))
             .transpose()?;
         Ok(DataLoader {
             shared: Arc::new(Shared {
@@ -392,14 +392,23 @@ impl DataLoader {
         &self.shared.ds
     }
 
-    /// The cache of [`CacheMode::Disk`], for what it holds and what it did.
+    /// The cache of [`CacheMode::Disk`], for what it holds and what it did. Loaders of one process with the same folder
+    /// and sizes share it.
     pub fn disk_cache(&self) -> Option<&Arc<DiskImageCache>> {
-        self.shared.disk.as_ref().map(LoaderCache::cache)
+        self.shared.disk.as_deref().map(LoaderCache::cache)
     }
 
     /// How much of the dataset the cache of [`CacheMode::Disk`] holds, and what the rest needs.
     pub fn disk_cache_need(&self) -> Option<DiskCacheNeed> {
         self.shared.disk.as_ref().map(|disk| disk.need(&*self.shared.ds))
+    }
+
+    /// Waits until the cache of [`CacheMode::Disk`] has written the images that were loaded so far. Dropping the loader
+    /// does so too.
+    pub fn flush_disk_cache(&self) {
+        if let Some(disk) = &self.shared.disk {
+            disk.flush();
+        }
     }
 
     fn raw_epoch_len(&self) -> usize {

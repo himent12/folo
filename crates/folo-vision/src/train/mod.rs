@@ -231,7 +231,7 @@ pub struct Trainer {
     opts_dir: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     pending_logs: Vec<(LogLevel, String)>,
-    disk_cache_warned: bool,
+    disk_cache_warned: image_cache::Warned,
     warnings: Vec<String>,
     at_boundary: bool,
     consecutive_bad: usize,

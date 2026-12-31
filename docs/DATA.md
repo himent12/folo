@@ -819,17 +819,19 @@ memory. YOLO trainers call this `cache=disk`. In Rust, set `cache: CacheMode::Di
   smaller one as it is. The size it had before is stored too, and boxes, letterbox geometry and `ImageMeta::orig_size` come
   from that. With `--rect`, a mosaic can need an image at another size: then it is decoded from its own file. With
   `multi_scale` every batch has another size, so images are stored in full. JPEGs larger than the largest batch are left
-  out then: decoding the part that a batch shows is faster than reading all their pixels.
-- **The drive does not hold up training.** A thread of its own writes the images. If more than 128 MiB wait for the drive,
-  the loader goes on as without a cache, and an image it skipped is stored in a later epoch.
+  out then: decoding the part that a batch shows is faster than reading all their pixels. So are images whose pixels take
+  more than 128 MiB.
+- **The drive does not hold up training.** A thread of its own writes the images. At most 128 MiB wait for the drive. Beyond that,
+  the loader goes on as without a cache, and an image it skipped is stored in a later epoch. The loaders of one process,
+  such as those of several GPUs, share one cache and this thread.
 - **One folder for everything.** The command line uses `$FOLO_CACHE_DIR/images` (default `~/.folo/cache/images`). Datasets,
   runs, image sizes and the GPUs of one run share it, and a later run starts with what is there.
-- **It leaves room on the drive.** The log says how much the images need. The cache stops when less than 10 GiB would be free
-  (`DISK_CACHE_SPARE`), whoever filled the drive. First, images that this run has not used make way, the oldest first. What
-  does not fit is decoded in every epoch, and the log warns of it. Images stored more than 60 days ago are deleted when a run
-  opens the cache. Deleting the folder is always safe.
+- **It leaves room on the drive.** The log says how much the images need. The cache adds nothing that would leave less than
+  10 GiB free (`DISK_CACHE_SPARE`), whoever filled the drive. Images of other datasets and sizes make way first, the oldest
+  first. What does not fit is decoded in every epoch, the images that are stored stay, and the log warns. Images stored more
+  than 60 days ago are deleted when a run opens the cache. Deleting the folder is always safe.
 - **Errors are reported.** A folder that cannot be created or written to is refused before the run starts. If a write fails
-  later, the image is used all the same, and the log warns after the epoch.
+  later, the image is used all the same, and the log warns after the epoch, or at the end of the run.
 - Validation images are not cached, and neither are images of a `Dataset` without files (`Dataset::encoded_image`).
 
 `disk_cache::DiskImageCache` is the cache on its own, with other limits:
@@ -853,9 +855,9 @@ let cached = cache.get_or_decode(path)?; // cached.image and cached.orig_size
   system for the free space before each write.
 - `max_age_days` deletes entries that were written longer ago when the cache is opened.
 - If an entry cannot be written, for example because the disk is full, the image is still returned.
-- `stats()` gives hits, misses, writes, evictions, failed writes, entries and bytes. `clear()` deletes the entries and no
-  other file. `DataLoader::disk_cache()` gives the cache of a loader, and `disk_cache_need()` what its dataset takes and
-  whether that fits.
+- `stats()` gives hits, misses, writes, evictions, failed writes, images without room, entries and bytes.
+  `clear()` deletes the entries and no other file. `DataLoader::disk_cache()` gives the cache of a loader, and
+  `disk_cache_need()` what its dataset takes and whether that fits.
 - An image is known by its absolute path, and has one entry for each `max_side`. If a symbolic link in the path is changed to
   lead to another image, the cache notices only when the length or the modification time differs.
 

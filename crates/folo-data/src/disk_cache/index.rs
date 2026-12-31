@@ -15,10 +15,18 @@ struct Slot {
     len: u64,
     /// Which file of this name it is: another number for each file that is written.
     version: u64,
-    /// Read or written since the cache was opened.
+    /// Read, written or [claimed](Index::claim) since the cache was opened.
     used: bool,
     /// Counted already, but its file is not there yet.
     writing: bool,
+}
+
+/// How writing an entry ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum End {
+    Written,
+    NoRoom,
+    Failed,
 }
 
 /// The entries of the folder, as far as this process knows, and the counters.
@@ -31,11 +39,14 @@ pub(super) struct Index {
     bytes: u64,
     /// Bytes of the entries that are not in use.
     idle: u64,
+    /// Bytes of the entries whose files are not there yet.
+    writing: u64,
     hits: u64,
     pub misses: u64,
     stored: u64,
     evicted: u64,
     write_errors: u64,
+    no_room: u64,
 }
 
 fn list(dir: &Path) -> Result<std::fs::ReadDir> {
@@ -80,6 +91,7 @@ impl Index {
             stored: self.stored,
             evicted: self.evicted,
             write_errors: self.write_errors,
+            no_room: self.no_room,
             entries: self.slots.len() as u64,
             bytes: self.bytes,
         }
@@ -90,6 +102,18 @@ impl Index {
         self.slots.contains_key(&key)
     }
 
+    /// Bytes of the entries on the drive, without those that are still to be written.
+    pub fn on_disk(&self) -> u64 {
+        self.bytes - self.writing
+    }
+
+    /// The caller is going to read entry `key`, if it is there, so it is not evicted.
+    pub fn claim(&mut self, key: u128) {
+        if let Some(&slot) = self.slots.get(&key) {
+            self.set(key, Some(Slot { used: true, ..slot }));
+        }
+    }
+
     fn new_version(&mut self) -> u64 {
         self.versions += 1;
         self.versions
@@ -98,9 +122,11 @@ impl Index {
     /// Replaces or removes the slot of `key`, and keeps the sums.
     fn set(&mut self, key: u128, slot: Option<Slot>) {
         let idle = |slot: Slot| if slot.used { 0 } else { slot.len };
+        let writing = |slot: Slot| if slot.writing { slot.len } else { 0 };
         if let Some(new) = slot {
             self.bytes += new.len;
             self.idle += idle(new);
+            self.writing += writing(new);
         }
         let old = match slot {
             Some(new) => self.slots.insert(key, new),
@@ -109,6 +135,7 @@ impl Index {
         if let Some(old) = old {
             self.bytes -= old.len;
             self.idle -= idle(old);
+            self.writing -= writing(old);
         }
     }
 
@@ -172,12 +199,22 @@ impl Index {
         }
     }
 
-    /// Makes room for `need` bytes within `max`, by deleting entries that were not used since the cache was opened. If
-    /// all of them are too few, it deletes none.
+    /// What the other entries may take, if `need` bytes fit within `max` once those that are not in use are gone.
+    fn rest(&self, need: u64, max: u64) -> Option<u64> {
+        max.checked_sub(need).filter(|&rest| self.bytes - self.idle <= rest)
+    }
+
+    /// Whether an entry of `need` bytes would find room within `max`. Counts it if not.
+    pub fn has_room(&mut self, need: u64, max: Option<u64>) -> bool {
+        let fits = max.is_none_or(|max| self.rest(need, max).is_some());
+        self.no_room += u64::from(!fits);
+        fits
+    }
+
+    /// Makes room for `need` bytes within `max`, by deleting entries that are not in use. If all of them are too few, it
+    /// deletes none.
     pub fn make_room(&mut self, dir: &Path, need: u64, max: u64) -> bool {
-        let Some(rest) = max.checked_sub(need).filter(|&rest| self.bytes - self.idle <= rest) else {
-            return false;
-        };
+        let Some(rest) = self.rest(need, max) else { return false };
         // Once each: those that cannot be deleted come back at the end.
         for _ in 0..self.found.len() {
             if self.bytes <= rest {
@@ -194,25 +231,29 @@ impl Index {
     /// Counts an entry that is about to be written, and returns its version for [`Index::finish`]. `None` if there is no
     /// room, or if another thread has stored the same image.
     pub fn reserve(&mut self, dir: &Path, key: u128, len: u64, max: Option<u64>) -> Option<u64> {
-        if self.slots.contains_key(&key) || max.is_some_and(|max| !self.make_room(dir, len, max)) {
+        if self.slots.contains_key(&key) {
+            return None;
+        }
+        if max.is_some_and(|max| !self.make_room(dir, len, max)) {
+            self.no_room += 1;
             return None;
         }
         Some(self.insert(key, len, true, true))
     }
 
-    /// The entry of [`Index::reserve`] was written, or could not be.
-    pub fn finish(&mut self, dir: &Path, key: u128, reserved: u64, written: bool) {
+    /// The entry of [`Index::reserve`] was written, or was not.
+    pub fn finish(&mut self, dir: &Path, key: u128, reserved: u64, end: End) {
         // A thread that looked before the file was there must not delete it.
         let version = self.new_version();
-        let Some(slot) = self.slots.get_mut(&key) else { return };
-        let cleared = slot.version != reserved;
-        (slot.version, slot.writing) = (version, false);
-        if cleared {
+        let Some(&slot) = self.slots.get(&key) else { return };
+        self.set(key, Some(Slot { version, writing: false, ..slot }));
+        if slot.version != reserved {
             self.delete(dir, key);
-        } else if written {
+        } else if end == End::Written {
             self.stored += 1;
         } else {
-            self.write_errors += 1;
+            self.write_errors += u64::from(end == End::Failed);
+            self.no_room += u64::from(end == End::NoRoom);
             self.set(key, None);
         }
     }
@@ -241,8 +282,10 @@ impl Index {
             slot.writing || left.slots.contains_key(key)
         });
         self.found = left.found;
-        self.bytes = self.slots.values().map(|slot| slot.len).sum();
-        self.idle = self.slots.values().filter(|slot| !slot.used).map(|slot| slot.len).sum();
+        let sum =
+            |of: fn(&Slot) -> bool| self.slots.values().filter(|&slot| of(slot)).map(|slot| slot.len).sum();
+        (self.bytes, self.idle, self.writing) =
+            (sum(|_| true), sum(|slot| !slot.used), sum(|slot| slot.writing));
         result
     }
 }
@@ -260,7 +303,7 @@ mod tests {
         let stats = index.stats();
         assert_eq!((stats.entries, stats.bytes), (on_disk.entries, on_disk.bytes));
         let idle = index.slots.values().filter(|slot| !slot.used).map(|slot| slot.len).sum::<u64>();
-        assert_eq!(index.idle, idle);
+        assert_eq!((index.idle, index.writing), (idle, 0));
         (stats.entries, stats.bytes)
     }
 
@@ -272,7 +315,7 @@ mod tests {
     fn store(index: &mut Index, dir: &Path, key: u128, len: usize) {
         let reserved = index.reserve(dir, key, len as u64, None).unwrap();
         file(dir, key, len);
-        index.finish(dir, key, reserved, true);
+        index.finish(dir, key, reserved, End::Written);
     }
 
     #[test]
@@ -285,7 +328,7 @@ mod tests {
         // 1 is the older one, but 2 has to go.
         let reserved = index.reserve(&dir, 3, 100, Some(200)).unwrap();
         file(&dir, 3, 100);
-        index.finish(&dir, 3, reserved, true);
+        index.finish(&dir, 3, reserved, End::Written);
         assert!(index.reserve(&dir, 4, 100, Some(200)).is_none());
         index.hit(&dir, 1, seen, 100);
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 200), 1));
@@ -303,8 +346,23 @@ mod tests {
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 90), 0));
         let reserved = index.reserve(&dir, 3, 50, Some(100)).unwrap();
         file(&dir, 3, 50);
-        index.finish(&dir, 3, reserved, true);
+        index.finish(&dir, 3, reserved, End::Written);
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 100), 1));
+    }
+
+    #[test]
+    fn a_claimed_entry_stays_and_others_make_way() {
+        let dir = TestDir::new("disk-cache-index-claim");
+        file(&dir, 1, 100);
+        file(&dir, 2, 100);
+        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
+        index.claim(1);
+        index.claim(7);
+        assert!(index.has_room(100, Some(200)) && !index.has_room(101, Some(200)));
+        store(&mut index, &dir, 3, 100);
+        assert!(index.make_room(&dir, 0, 200) && !index.make_room(&dir, 1, 200));
+        assert_eq!((counted(&index, &dir), index.evicted, index.no_room), ((2, 200), 1, 1));
+        assert!(entry::path(&dir, 1).exists() && !index.contains(7));
     }
 
     /// A folder in place of the file cannot be deleted either, on any system.
@@ -391,7 +449,7 @@ mod tests {
         let seen = [index.look(2), index.look(2)];
         index.forget(&dir, 2, seen[0]);
         file(&dir, 2, 40);
-        index.finish(&dir, 2, reserved, true);
+        index.finish(&dir, 2, reserved, End::Written);
         index.forget(&dir, 2, seen[1]);
         assert_eq!((counted(&index, &dir), index.misses), ((2, 100), 4));
     }
@@ -410,7 +468,7 @@ mod tests {
             if after {
                 file(&dir, 1, 100);
             }
-            index.finish(&dir, 1, reserved, before || after);
+            index.finish(&dir, 1, reserved, if before || after { End::Written } else { End::Failed });
             assert_eq!(counted(&index, &dir), (0, 0));
         }
         assert_eq!((index.stored, index.write_errors), (0, 0));
