@@ -56,6 +56,8 @@ def map_of(result: Any) -> Any:
     return result.class_map if isinstance(result, folo.SemsegResult) else result.depth
 
 
+#: Whether maps stay in native memory. They do unless the garbage collector of this Python looks into their owner.
+IN_PLACE = not gc.is_tracked(own(None, lambda result: None))
 MAKERS: Tuple[Tuple[Callable[..., Any], Any], ...] = ((segmented, CLASS_IDS), (measured, DEPTHS))
 
 
@@ -111,6 +113,7 @@ class TestNativeResults(unittest.TestCase):
         self.assertNotEqual(segmented().class_map, folo.ClassMap(3, 4, bytes(CLASS_IDS)))
 
 
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
     def test_native_memory_lives_as_long_as_something_uses_it(self) -> None:
         freed: List[Any] = []
         for make, values in MAKERS:
@@ -127,6 +130,7 @@ class TestNativeResults(unittest.TestCase):
             with self.assertRaises(TypeError): pixels.obj[0] = 0
             self.assertIn(twin, {sent})
 
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
     def test_arrays_keep_native_memory(self) -> None:
         if _helpers.optional_import("numpy") is None: self.skipTest("needs NumPy")
         freed: List[Any] = []
@@ -143,10 +147,29 @@ class TestNativeResults(unittest.TestCase):
             while (below := getattr(base, "base", None)) is not None: base = below
             self.assertIsInstance(base, NativeValues)  # And not a `memoryview`, whose `release()` would free the result.
             with self.assertRaises(TypeError): memoryview(base)
+            self.assertEqual([name for name in dir(base) if not name.startswith("_")], ["of"])  # Nothing that gives the memory away.
             del base
             self.assertTrue(memoryview(rows).readonly)
             del rows
             self.assertEqual(len(freed), 1)
+
+    def test_maps_can_be_saved_while_another_thread_reads_pixels(self) -> None:
+        for make, _ in MAKERS:
+            found, reads = map_of(make()), []
+
+            class Racing(type(found)):  # type: ignore[misc]
+                """Its storage becomes `bytes` right after it is read, as if another thread had asked for ``pixels``."""
+
+                def __getattribute__(self, name: str) -> Any:
+                    value = object.__getattribute__(self, name)
+                    if name == "_data":
+                        reads.append(type(value))
+                        vars(self)["_data"] = bytes(value)
+                    return value
+
+            object.__setattr__(found, "__class__", Racing)
+            self.assertEqual(bytes(found._buffer()), bytes(vars(found)["_data"]))
+            self.assertEqual(reads, [NativeValues] if IN_PLACE else [bytes])
 
     def test_native_results_have_one_owner(self) -> None:
         freed: List[Any] = []
@@ -159,6 +182,7 @@ class TestNativeResults(unittest.TestCase):
         NativeResult(ctypes.POINTER(ctypes.c_int)(), freed.append)  # A call that failed: there is nothing to free.
         self.assertEqual(len(freed), 1)
 
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
     def test_reference_cycles_do_not_free_memory_too_early(self) -> None:
         # The garbage collector calls every `__del__` of such a group before it takes the group apart.
         seen: List[Any] = []
@@ -203,7 +227,7 @@ class TestNativeResults(unittest.TestCase):
                     self.assertEqual((seen, len(freed)), ([want], 1))
 
     def test_maps_are_copied_if_the_collector_sees_their_owner(self) -> None:
-        self.assertFalse(gc.is_tracked(own(None, lambda result: None)), "this Python always copies the maps")
+        if sys.implementation.name == "cpython" and sys.version_info < (3, 15): self.assertTrue(IN_PLACE)
         for make, values in MAKERS:
             freed: List[Any] = []
             with mock.patch.object(gc, "is_tracked", lambda owner: True): found = map_of(make(freed.append))
@@ -493,6 +517,7 @@ class TestRealModels(unittest.TestCase):
             with self.subTest(task), folo.Folo(self.tmp / f"{task}.folo", device="cpu", imgsz=64) as model:
                 with self.assertRaisesRegex(FoloInternalError, "not finite"): model(self.frame)
 
+    @unittest.skipUnless(IN_PLACE, "this Python copies the maps")
     def test_maps_stay_valid_without_their_model(self) -> None:
         other_frame = (bytes(reversed(self.rgb)), self.WIDTH, self.HEIGHT)
         for task, kind, field in (("semseg", folo.SemanticSegmenter, "class_map"), ("depth", folo.DepthEstimator, "depth")):

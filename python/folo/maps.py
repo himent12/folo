@@ -51,8 +51,8 @@ def own(result: Any, free: Callable[[Any], None]) -> Owner:
 class NativeValues:
     """The values of a map in the memory of a native result, which they keep alive.
 
-    They equal ``bytes`` with the same values, and copies and pickles of them are ``bytes``. A ``memoryview`` of this memory
-    must not leave the SDK: its ``obj`` can be written to, and its ``release()`` ends the life of the result too early.
+    They equal ``bytes`` with the same values, and copies and pickles of them are ``bytes``. The arrays of NumPy lead to this
+    object, so it must not offer a way to write to the memory.
     """
 
     __slots__ = ("_owner", "_address", "_size", "_hash")
@@ -72,17 +72,11 @@ class NativeValues:
         """For NumPy. Its array refers to this object, and ``True`` makes it read-only for good."""
         return {"version": 3, "typestr": "|u1", "shape": (self._size,), "data": (self._address, True)}
 
-    def view(self) -> memoryview:
-        """For use inside the SDK only."""
-        memory = (ctypes.c_ubyte * self._size).from_address(self._address)
-        memory._owner = self  # type: ignore[attr-defined]
-        return memoryview(memory).cast("B")
-
     def __len__(self) -> int:
         return self._size
 
     def __bytes__(self) -> bytes:
-        return bytes(self.view())
+        return bytes(_view(self))
 
     def __reduce__(self) -> Any:
         return bytes, (bytes(self),)
@@ -92,7 +86,7 @@ class NativeValues:
             return NotImplemented
         if self is other or len(self) != len(other):
             return self is other
-        mine, others = self.view(), memoryview(other) if isinstance(other, bytes) else other.view()
+        mine, others = _view(self), _view(other)
         # In pieces of `bytes`, because a `memoryview` compares one value after the other. That takes longer than to copy them.
         return all(bytes(mine[at : at + _PIECE]) == bytes(others[at : at + _PIECE]) for at in range(0, len(self), _PIECE))
 
@@ -103,6 +97,15 @@ class NativeValues:
 
 
 _PIECE = 1 << 16
+
+
+def _view(data: Union[bytes, NativeValues]) -> memoryview:
+    """The memory itself. It must not leave the SDK: the ``obj`` of the view of a native result can be written to."""
+    if isinstance(data, bytes):
+        return memoryview(data)
+    memory = (ctypes.c_ubyte * data._size).from_address(data._address)
+    memory._owner = data  # type: ignore[attr-defined]
+    return memoryview(memory).cast("B")
 
 
 @dataclass(frozen=True, init=False, repr=False)
@@ -130,9 +133,9 @@ class _PixelMap:
         data = vars(self)["_data"] = bytes(self._data)  # The map uses the copy too from now on. `bytes` stay what they are.
         return memoryview(data).cast(self._format, (self.height, self.width))  # type: ignore[call-overload,no-any-return]
 
-    def _buffer(self) -> Union[bytes, memoryview]:
+    def _buffer(self) -> memoryview:
         """The values for Pillow, which copies them."""
-        return self._data.view() if isinstance(self._data, NativeValues) else self._data
+        return _view(self._data)
 
     @property
     def shape(self) -> Tuple[int, int]:
