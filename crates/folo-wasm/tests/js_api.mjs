@@ -11,8 +11,8 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const pkg = resolve(process.argv[2] ?? join(repo, "apps/studio/public/folo-wasm"));
 const folo = await import(pathToFileURL(join(pkg, "folo_wasm.js")));
 const {
-  FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloTracker, FoloWorld,
-  inspectModelTask,
+  FoloClassifier, FoloDetector, FoloObbDetector, FoloOmni, FoloPoseEstimator, FoloSegmenter, FoloSemSeg, FoloTracker,
+  FoloWorld, inspectModelTask,
 } = folo;
 await folo.default({ module_or_path: readFileSync(join(pkg, "folo_wasm_bg.wasm")) });
 
@@ -244,6 +244,8 @@ test("loading a model with the wrong class names the right one", async () => {
   await assert.rejects(FoloPoseEstimator.load(task("omni"), options), error("omni", "pose", "FoloOmni"));
   await assert.rejects(FoloObbDetector.load(task("classify"), options), error("classify", "obb", "FoloClassifier"));
   await assert.rejects(FoloClassifier.load(task("obb"), options), error("obb", "classify", "FoloObbDetector"));
+  await assert.rejects(FoloSemSeg.load(task("segment"), options), error("segment", "semseg", "FoloSegmenter"));
+  await assert.rejects(FoloSegmenter.load(task("semseg"), options), error("semseg", "segment", "FoloSemSeg"));
   await assert.rejects(FoloObbDetector.load(task("depth"), options), {
     message: "this .folo file holds a `depth` model, not a `obb` model",
   });

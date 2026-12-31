@@ -14,9 +14,9 @@ use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, detector_tensors};
 use super::{TaskInfo, TaskOptions, TaskResult};
 use crate::detector::{Instant, LoadOptions, err, ms};
 
-/// Default of [`SegmentOptions::mask_size`].
-const MASK_SIZE: u32 = 2048;
-/// Largest [`SegmentOptions::mask_size`].
+/// Default of [`SegmentOptions::mask_size`] and [`super::SemSegOptions::mask_size`].
+pub(super) const MASK_SIZE: u32 = 2048;
+/// Largest value of the same options.
 const MAX_MASK_SIZE: u32 = 8192;
 /// Memory that the masks of one call may take, if it finds as many objects as it may keep.
 const MAX_MASK_BYTES: u64 = 512 << 20;
@@ -172,15 +172,19 @@ impl Segmenter {
     }
 }
 
-/// The size of the grid for the masks of an image: the image's own, unless its longest side is above `limit`. Rejects
-/// sizes at which `max_det` masks take too much memory.
-fn mask_grid(image: [u32; 2], limit: u32, max_det: usize) -> Result<[u32; 2], String> {
+/// The size of the grid for the masks of an image: the image's own, unless its longest side is above `limit`.
+pub(super) fn grid_size(image: [u32; 2], limit: u32) -> Result<[u32; 2], String> {
     if !(32..=MAX_MASK_SIZE).contains(&limit) {
         return Err(format!("mask_size must be in 32..={MAX_MASK_SIZE}, got {limit}"));
     }
     let longest = image[0].max(image[1]);
     let scale = (f64::from(limit) / f64::from(longest)).min(1.0);
-    let grid @ [w, h] = image.map(|v| ((f64::from(v) * scale).round() as u32).max(1));
+    Ok(image.map(|v| ((f64::from(v) * scale).round() as u32).max(1)))
+}
+
+/// [`grid_size`], unless `max_det` masks of that size take too much memory.
+fn mask_grid(image: [u32; 2], limit: u32, max_det: usize) -> Result<[u32; 2], String> {
+    let grid @ [w, h] = grid_size(image, limit)?;
     let bytes = u64::from(w.div_ceil(64)) * 8 * u64::from(h);
     if bytes.saturating_mul(max_det as u64) > MAX_MASK_BYTES {
         return Err(format!(
@@ -192,7 +196,7 @@ fn mask_grid(image: [u32; 2], limit: u32, max_det: usize) -> Result<[u32; 2], St
 }
 
 /// `lb` for the same image resized to `size`.
-fn resized(lb: &Letterbox, size: [u32; 2]) -> Letterbox {
+pub(super) fn resized(lb: &Letterbox, size: [u32; 2]) -> Letterbox {
     let ratio = [0, 1]
         .map(|i| if size[i] == lb.orig[i] { lb.ratio[i] } else { lb.resized[i] as f32 / size[i] as f32 });
     Letterbox { orig: size, ratio, ..*lb }

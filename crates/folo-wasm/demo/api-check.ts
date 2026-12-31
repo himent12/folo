@@ -7,13 +7,16 @@ import init, {
   FoloOmni,
   FoloPoseEstimator,
   FoloSegmenter,
+  FoloSemSeg,
   FoloTracker,
   FoloWorld,
   hasWebGpu,
   inspectModelTask,
   version,
   type FoloBackend,
+  type FoloClassMask,
   type FoloClassScore,
+  type FoloClassShare,
   type FoloClassifierInfo,
   type FoloClassifyOptions,
   type FoloClassifyResult,
@@ -52,12 +55,16 @@ import init, {
   type FoloObbDetectorInfo,
   type FoloObbOptions,
   type FoloObbResult,
+  type FoloPaintOptions,
   type FoloPoseEstimatorInfo,
   type FoloPoseOptions,
   type FoloPoseResult,
   type FoloSegmentOptions,
   type FoloSegmentResult,
   type FoloSegmenterInfo,
+  type FoloSemSegInfo,
+  type FoloSemSegOptions,
+  type FoloSemSegResult,
   type FoloTaskLoadOptions,
   type FoloTileDetectOptions,
   type FoloTrackConfig,
@@ -231,13 +238,28 @@ export async function check(bytes: Uint8Array, buffer: ArrayBuffer, img: ImageDa
   const winner: FoloClassScore | undefined = whole.top[0];
   // @ts-expect-error a classifier returns no boxes
   void whole.boxes;
+  const semseg: FoloSemSeg = await FoloSemSeg.load(bytes, taskOpts);
+  const semsegInfo: FoloSemSegInfo = semseg.info();
+  const semsegOpts: FoloSemSegOptions = { rect: false, maskSize: 512 };
+  const street: FoloSemSegResult = await semseg.predict(rgba, 64, 48, semsegOpts);
+  const largest: FoloClassShare | undefined = street.classes[0];
+  const mask: FoloClassMask = street.mask;
+  const classAt: number | undefined = mask.data[3 * mask.width + 5];
+  const paint: FoloPaintOptions = { opacity: 0.6, colors: semsegInfo.colors, classes: ["road", 3] };
+  const ctx = new OffscreenCanvas(img.width, img.height).getContext("2d")!;
+  ctx.putImageData(new ImageData(semseg.overlayRgba(mask, img), img.width), 0, 0);
+  ctx.putImageData(new ImageData(semseg.overlayRgba(mask, rgba, 64, 48, paint), 64, 48), 0, 0);
+  ctx.putImageData(new ImageData(semseg.colorize(mask, paint), mask.width), 0, 0);
+  // @ts-expect-error a mask needs its size
+  const _badMask = () => semseg.colorize(mask.data);
+  void [_badMask, semsegInfo.task, largest?.fraction, largest?.pixels, classAt];
   void [_badMasks, obbInfo.task, ship?.angle, corner?.[0], classifierInfo.classes, winner?.name, winner?.score];
   ocSort.update(turned.boxes);
   ocSort.update(seg1.boxes);
   botSort.update(people.boxes, img);
   void [task, _badKind, _badPrecision, _badPreset, segInfo.numProtos, poseInfo.kptShape[0], outline, rle?.size[1]];
   void [keypoint?.[2], seg1.backend, people.timing.total_ms, seg.backend];
-  for (const model of [seg, pose, obb, classifier, botSort, ocSort]) model.free();
+  for (const model of [seg, pose, obb, classifier, semseg, botSort, ocSort]) model.free();
 
   const worldOpts: WorldLoadOptions = {
     backend: "auto",

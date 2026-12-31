@@ -250,6 +250,9 @@ fn check_webgpu(files: &[Vec<u8>], precision: Precision, pixels: f32, score: f32
                 .min_by(|&a, &b| gap(&left[a]).total_cmp(&gap(&left[b])));
             left.swap_remove(nearest.unwrap_or_else(|| panic!("{precision:?}: {w:?}")));
         }
+        // What is left belongs to boxes skipped above, so it scores less than their limit plus the tolerance.
+        let extra = left.iter().find(|g| g.detection.score >= 0.3 + 2.0 * score);
+        assert!(extra.is_none(), "{precision:?}: the CPU does not find {extra:?}");
     }
 }
 
