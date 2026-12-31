@@ -56,8 +56,20 @@ fn swarm_cli_refuses_settings_that_only_the_api_can_repeat() {
     };
     assert!(cli(&c, None).is_ok());
     assert!(cli(&c, Some("folo2-n")).unwrap_err().body.message.contains("v2"));
-    let with_override = TrainConfig { patience: Some(5), ..c };
+    let with_override = TrainConfig { patience: Some(5), ..c.clone() };
     assert!(cli(&with_override, None).unwrap_err().body.message.contains("--patience"));
+
+    let dir = TestDir::new("cli-swarm-classes");
+    for names in [["car", "id:3"], ["-1", "car"], ["car", "a,b"]] {
+        let run = folo_vision::TrainConfig {
+            classes: Some(names.map(String::from).to_vec()),
+            ..folo_vision::TrainConfig::for_arch("folo-n")
+        };
+        write_cfg(&dir, serde_json::to_value(run).unwrap());
+        let cmd =
+            with_recorded_v2_recipe(train_command(&c, "/data", DatasetFormat::Auto, None), &c, None, &dir);
+        assert!(with_swarm_options(cmd, &c, None, None).is_err(), "{names:?}");
+    }
 }
 
 #[test]
@@ -290,7 +302,7 @@ fn recorded_settings_are_pinned_where_they_count() {
     };
     assert_eq!(pins(None, &classes(&["traffic light", "id:3"])), ["--classes", "traffic light,id:3"]);
     assert_eq!(pins(None, &classes(&["car", "a,b"])), [r#"classes=["car","a,b"]"#]);
-    assert_eq!(pins(None, &classes(&["-1"])), [r#"classes=["-1"]"#]);
+    assert_eq!(pins(None, &classes(&["-1", "car"])), ["--classes=-1,car"]);
 
     // `auto` ignores the MuSGD weights from scratch since rule 5.
     let musgd = |rule| {

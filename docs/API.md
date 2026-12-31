@@ -967,8 +967,9 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
 
   Every other recorded setting that a new run would not take is pinned with `--set` too, such as `nbs` or
   `loss.box_loss`: because a default has changed since (docs/MODEL.md §11.5), or because the run continued a checkpoint
-  of `folo train --set`. A run that continued a checkpoint trained with the checkpoint's settings, so the flags
-  (`--model`, `--epochs`, `--batch`, `--imgsz`, `--seed`, ...) come from there too, not from the run's `config`.
+  of `folo train --set`. `classes` is pinned with `--classes` instead, unless a name holds a comma. A run that continued
+  a checkpoint trained with the checkpoint's settings, so the flags (`--model`, `--epochs`, `--batch`, `--imgsz`,
+  `--seed`, ...) come from there too, not from the run's `config`.
   Left out are `workers` and, with auto-batch, `val_batch`, because they depend on the machine. The record does not say
   whether auto-batch or the user chose `val_batch`, so add your own value to the command. `trackers` is left out
   because a webhook's address can hold a secret.
@@ -980,7 +981,9 @@ i7-14700KF, scaled by compute to other sizes; `note` says which and how).
   A run whose optimizer this server does not know (made by a newer FOLO) gets `400 invalid_config` instead of a
   command that would train `auto`. `cli` is quoted for PowerShell, as Studio shows commands: arguments with spaces or shell characters are single-quoted, a quote inside doubled
   (`'O''Brien'`, also for the typographic quotes PowerShell reads as quotes); POSIX shells read the same words
-  unless an argument holds a quote. `argv` is the same command unquoted, for spawning without a shell (the
+  unless an argument holds a quote. Windows PowerShell 5.1 drops double quotes inside an argument. That breaks the
+  command of a run with a class name (`classes`) that holds a comma or a double quote: start it from `argv`, or name
+  the class by its id (`--classes id:3`). `argv` is the same command unquoted, for spawning without a shell (the
   folo-cli tests split `cli` by PowerShell's rules, compare it with `argv` and parse it with the real arguments). `run_not_found` for an unknown run;
   the mock server answers too, with made-up weights paths.
 - `POST /api/system/benchmark` body `BenchmarkRequest` (all optional: `{ "arch": "folo-n", "imgsz": 320, "batch":
