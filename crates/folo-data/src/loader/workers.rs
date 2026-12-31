@@ -255,7 +255,7 @@ impl WorkerPool {
             .saturating_add(cfg.workers)
             .min(total.max(1))
             .max(1);
-        let gate = Arc::new(Gate::new(shared.clone(), total, window, offset, epoch));
+        let gate = Arc::new(Gate::new(shared.clone(), order.clone(), window, epoch));
         let (sample_tx, sample_rx) = unbounded::<(usize, Result<DoneSample>)>();
         let worker_txs: Vec<_> = (0..self.num_workers).map(|_| sample_tx.clone()).collect();
         drop(sample_tx);

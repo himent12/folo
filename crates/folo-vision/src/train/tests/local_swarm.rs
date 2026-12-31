@@ -61,7 +61,15 @@ fn test_block(epoch: u32, batch: usize, part: usize, images: usize) -> Block {
 }
 
 fn test_boundary(epoch: u32, scaler: Option<String>) -> Boundary {
-    Boundary { epoch, early_stop: false, step: 1, param_steps: BTreeMap::new(), scaler, nonfinite_streak: 0 }
+    Boundary {
+        epoch,
+        early_stop: false,
+        time_limit: false,
+        step: 1,
+        param_steps: BTreeMap::new(),
+        scaler,
+        nonfinite_streak: 0,
+    }
 }
 
 fn expected_weighted_mean(block: Block, inputs: &[Vec<f32>]) -> Vec<f32> {
@@ -200,6 +208,7 @@ fn local_exchange_peer_scalers_and_finish_broadcast() {
             param_steps: BTreeMap::from([("backbone.stem.weight".into(), 19)]),
             scaler: Some(s2.to_json()),
             nonfinite_streak: 3,
+            time_limit: false,
         };
 
         std::thread::scope(|s| {
@@ -651,6 +660,7 @@ fn out_of_memory_error() -> Error {
 fn root_error_is_the_first_aborting_rank_then_any_failing_rank() {
     let ok = || {
         Ok(Ok(TrainSummary {
+            time_limit: false,
             status: RunStatus::Completed,
             epochs_completed: 1,
             early_stopped: false,

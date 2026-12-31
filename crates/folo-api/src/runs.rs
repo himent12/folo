@@ -28,7 +28,7 @@ api_enums! {
     #[serde(rename_all = "lowercase")] [Hash] RunStatus {
         Queued => "Waiting for a device.", Running => "Training.",
         Stopping => "Stop requested; finishing the current step and saving a checkpoint.",
-        Stopped => "Stopped by the user; the last checkpoint is kept.",
+        Stopped => "Stopped by the user or at its time limit; the last checkpoint is kept.",
         Completed => "Finished all epochs.", Failed => "Failed; see `error`.",
     }
     /// [`ResolvedTrain::optimizer`].

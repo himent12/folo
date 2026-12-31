@@ -81,6 +81,30 @@ impl TrainConfig {
                     || (self.v2_sparse_refine_layers.is_none() && !self.transfer))),
             "v2_sparse_refine_iter requires v2_sparse_refine_k in 16..=512 and v2_sparse_refine_layers in 2..=4"
         );
+        if let Some(s) = self.max_time_secs {
+            check!(s.is_finite() && s > 0.0, "max_time_secs must be a positive number of seconds, got {s}");
+        }
+        check!(
+            self.fraction > 0.0 && self.fraction <= 1.0,
+            "fraction must be above 0 and at most 1, got {}",
+            self.fraction
+        );
+        check!(
+            self.classes.as_ref().is_none_or(|c| !c.is_empty()),
+            "classes must name at least one class; leave it out to train on all of them"
+        );
+        if let Some(w) = &self.cls_weights {
+            check!(
+                w.iter().all(|w| w.is_finite() && *w >= 0.0) && w.iter().any(|&w| w > 0.0),
+                "cls_weights must be finite numbers >= 0, at least one of them above 0, got {w:?}"
+            );
+            check!(self.auto_cls_weights == 0.0, "use cls_weights or auto_cls_weights, not both");
+        }
+        check!(
+            (0.0..=1.0).contains(&self.auto_cls_weights),
+            "auto_cls_weights must be in 0..=1, got {}",
+            self.auto_cls_weights
+        );
         for (k, v) in [
             ("nbs", self.nbs),
             ("restarts_cycles", self.restarts_cycles),

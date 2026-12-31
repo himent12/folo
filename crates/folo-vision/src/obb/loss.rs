@@ -225,7 +225,7 @@ pub(super) fn loss_of_matches(
         out.cls_raw.to_dtype(DType::F32)?
     };
     let on_cpu = cls_raw.device().is_cpu();
-    let cls = cls_loss_sum(&cls_raw, cls_idx, &scores, Vec::new(), &cfg.cls_config(), on_cpu)?
+    let cls = cls_loss_sum(&cls_raw, cls_idx, &scores, Vec::new(), &cfg.cls_config(), None, on_cpu)?
         .mul_scalar((cfg.cls_gain as f64 / norm) as f32)?;
     let mut items = ObbLossItems { cls: cls.to_device(Device::Cpu)?.item::<f32>()?, ..Default::default() };
     let mut total = cls;

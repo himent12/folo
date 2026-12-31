@@ -6,6 +6,9 @@
 @group(0) @binding(2) var<storage, read> DENSE: array<VU>;
 @group(0) @binding(3) var<storage, read_write> PART: array<f32>;
 @group(0) @binding(4) var<storage, read_write> MISC: array<atomic<u32>>;
+// @if CLASS_WEIGHTS
+@group(0) @binding(5) var<storage, read> CW: array<f32>; // one weight per class
+// @endif
 
 fn det_bce_thread(wid: vec3<u32>, lid: u32) -> vec2<f32> {
     let nq = pu(0u) / LANES; let nc = pu(1u); let ng = pu(3u); let b = wid.y / ng; let c0 = (wid.y - b * ng) * 8u;
@@ -36,7 +39,11 @@ fn det_bce_thread(wid: vec3<u32>, lid: u32) -> vec2<f32> {
             elem = pow_pos_v(abs(l.p - t), pf(5u)) * elem;
 // @endif
 // @endif
+// @if CLASS_WEIGHTS
+            acc = acc + CW[c] * select(elem, VF(0.0), skip);
+// @else
             acc = acc + select(elem, VF(0.0), skip);
+// @endif
         }
     }
     return vec2<f32>(HSUM(acc), select(0.0, 1.0, bad));

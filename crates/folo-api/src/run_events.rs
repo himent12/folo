@@ -65,6 +65,7 @@ api_structs! {
         @def pub steps_per_epoch: u64 => "Optimizer steps per epoch (`Run.steps_per_epoch`): 0 while unknown (a run that has not been built yet) and from servers that predate the field.",
         @def pub epochs: u32 => "Total epochs of the run (`Run.epochs`); 0 from servers that predate the field.",
         @opt pub error_code: Option<String> => "The stable error code when `failed` (`Run.error_code`); absent otherwise.",
+        @opt pub stopped_reason: Option<String> => "Why the run stopped by itself: `time_limit` when its time limit was over. Absent for a run that somebody stopped.",
     }
     /// SSE `log` payload.
     LogLine { pub t: String => "RFC 3339 time.", pub level: LogLevel => "Level.", pub message: String => "Message." }
@@ -73,12 +74,18 @@ api_structs! {
 impl StatusEvent {
     /// A status event with unknown run length (`steps_per_epoch` and `epochs` 0) and no error code.
     pub fn new(status: RunStatus, error: Option<String>) -> StatusEvent {
-        StatusEvent { status, error, steps_per_epoch: 0, epochs: 0, error_code: None }
+        StatusEvent { status, error, steps_per_epoch: 0, epochs: 0, error_code: None, stopped_reason: None }
     }
 
     /// Sets the error code (`failed` events).
     pub fn with_error_code(mut self, code: Option<String>) -> StatusEvent {
         self.error_code = code;
+        self
+    }
+
+    /// Sets why the run stopped by itself.
+    pub fn with_stopped_reason(mut self, reason: Option<String>) -> StatusEvent {
+        self.stopped_reason = reason;
         self
     }
 

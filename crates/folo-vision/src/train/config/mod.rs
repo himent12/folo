@@ -371,6 +371,34 @@ pub struct TrainConfig {
     /// Write `weights/best.lora.folo` beside `best.folo`: the adapters and the head without the base weights.
     #[serde(skip_serializing_if = "Clone::clone")]
     pub lora_save_adapter: bool,
+    /// Stop the run after this many seconds of training, with the status `stopped` and the reason `time_limit`. It ends
+    /// with a whole epoch and can be resumed, and then the time counts again. The first epoch always ends. The
+    /// learning rate still follows `epochs`. `None` has no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_time_secs: Option<f64>,
+    /// Train on these classes only, given as names or ids of the dataset (`name:NAME` and `id:N` when both could be
+    /// meant), numbered from 0 in the order of the dataset. Boxes of other classes are dropped in training and
+    /// validation; their images stay as background. `None` keeps all classes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<String>>,
+    /// Train and validate with all (kept) classes as one, `object`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_cls: bool,
+    /// Share of the training images to use, above 0 and at most 1, chosen by `seed`. Validation keeps all its images.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub fraction: f64,
+    /// Rectangular training batches: images of a similar shape share a batch, which has no more padding than they need
+    /// (docs/DATA.md). For datasets of wide or tall images; the default trains on squares.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rect_train: bool,
+    /// Weight of each class in the classification loss, one value `>= 0` per trained class, used as given. It
+    /// multiplies the terms of objects and of background (docs/MODEL.md §7.4). `None` weights all classes the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cls_weights: Option<Vec<f32>>,
+    /// Weights the classes by the number of their training boxes to the power of minus this, with a mean of 1: `1` is
+    /// the inverse frequency, less is milder. In `0..=1`; `0` is off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_cls_weights: f64,
     /// Extra records of the run for other tools (`results.csv`, TensorBoard, JSON lines, a webhook), all off.
     #[serde(skip_serializing_if = "is_zero")]
     pub trackers: TrackerConfig,
@@ -518,6 +546,13 @@ impl Default for TrainConfig {
             lora_target: LoraTarget::default(),
             lora_train_bn: false,
             lora_save_adapter: true,
+            max_time_secs: None,
+            classes: None,
+            single_cls: false,
+            fraction: 1.0,
+            rect_train: false,
+            cls_weights: None,
+            auto_cls_weights: 0.0,
             trackers: TrackerConfig::default(),
         }
     }
@@ -542,6 +577,9 @@ fn legacy_musgd_config() -> MuSgdConfig {
 }
 fn is_one(v: &f64) -> bool {
     *v == 1.0
+}
+fn one() -> f64 {
+    1.0
 }
 
 fn default_one() -> usize {
@@ -647,6 +685,10 @@ impl TrainConfig {
         cfg.lrf = c.lrf.map_or(cfg.lrf, f32_decimal);
         cfg.warmup_epochs = c.warmup_epochs.map_or(cfg.warmup_epochs, f32_decimal);
         Ok(cfg)
+    }
+    /// Whether training batches differ in height or width.
+    pub(crate) fn varies_batch_size(&self) -> bool {
+        self.multi_scale > 0.0 || self.rect_train
     }
     /// Whether `arch` selects a FOLO v2-Iso model (`folo2-n` … `folo2-x`).
     pub fn is_v2(&self) -> bool {

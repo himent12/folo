@@ -161,11 +161,16 @@ impl Trainer {
             let (mut batch, staged, staged_vfm) = item?;
             let (received, n) = (Instant::now(), batch.len());
             let (bh, bw) = (batch.shape[2] as u32, batch.shape[3] as u32);
-            if self.cfg.multi_scale > 0.0
+            if self.cfg.varies_batch_size()
                 && prev_hw.is_some_and(|p| p != (bh, bw))
                 && let Some(c) = &ctx
             {
-                c.trim_pool_to_budget(c.dynamic_shape_pool_budget());
+                let mut idle = c.dynamic_shape_pool_budget();
+                if self.cfg.multi_scale == 0.0 {
+                    // Rectangles are similar enough to share most buffers: keeping more is not faster.
+                    idle = idle.min(c.vram_stats().peak_live_bytes / 2);
+                }
+                c.trim_pool_to_budget(idle);
             }
             prev_hw = Some((bh, bw));
             let tw = (loss_cfg.pseudo_weight_gamma > 0.0 || loss_cfg.pseudo_ignore_below > 0.0)
@@ -431,7 +436,7 @@ impl Trainer {
             if let Some(err) = self.swarm.as_ref().and_then(super::swarm::Swarm::aborted_error) {
                 return Err(err);
             }
-            if self.stopping() {
+            if self.stopping() || (k < nb && self.out_of_time()) {
                 return Ok(None);
             }
         }
@@ -599,25 +604,45 @@ impl Trainer {
     fn eta(&self, e: u32, k: usize, clock: &Clock) -> f64 {
         (eta_s(clock, self.nb, e, k, self.cfg.epochs, |ep| self.mosaic_phase(ep)) * 10.0).round() / 10.0
     }
+    /// About how long epoch `e` takes, with its validation and files.
+    pub(super) fn epoch_seconds(&self, e: u32, clock: &Clock) -> f64 {
+        let after = clock.val.unwrap_or(0.0) + clock.other.unwrap_or(0.0);
+        self.nb as f64 * clock.without_first_epoch().per_batch(self.mosaic_phase(e)) + after
+    }
     fn mosaic_phase(&self, e: u32) -> usize {
         let a = &self.cfg.augment;
         usize::from(!(a.mosaic > 0.0 && a.mosaic_active(e, self.cfg.epochs)))
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Clock {
     pub(super) batches: [usize; 2],
     pub(super) wall: [f64; 2],
     pub(super) step: [f64; 2],
     pub(super) val: Option<f64>,
     pub(super) other: Option<f64>,
+    /// `batches`, `wall` and `step` after the first epoch.
+    pub(super) first: Option<([usize; 2], [f64; 2], [f64; 2])>,
 }
 
 impl Clock {
     pub(super) fn ended_epoch(&mut self, val: f64, other: f64) {
         let lean = |old: Option<f64>, new: f64| Some(old.map_or(new, |o| (o + new) / 2.0));
         (self.val, self.other) = (lean(self.val, val), lean(self.other, other));
+        self.first.get_or_insert((self.batches, self.wall, self.step));
+    }
+    /// The first epoch also compiles shaders. This leaves it out once there is another.
+    fn without_first_epoch(&self) -> Clock {
+        let mut later = *self;
+        if let Some((batches, wall, step)) = self.first.filter(|f| f.0 != self.batches) {
+            for phase in 0..2 {
+                later.batches[phase] -= batches[phase];
+                later.wall[phase] -= wall[phase];
+                later.step[phase] -= step[phase];
+            }
+        }
+        later
     }
     fn per_batch(&self, phase: usize) -> f64 {
         let other = 1 - phase;

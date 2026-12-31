@@ -36,14 +36,15 @@ pub(super) struct Gate {
     batch_ring: Box<[BatchRingEntry]>,
     batch_mask: usize,
     shared: Arc<Shared>,
+    order: Arc<Vec<usize>>,
     total: usize,
     window: usize,
-    offset: usize,
     epoch: u32,
 }
 
 impl Gate {
-    pub(super) fn new(shared: Arc<Shared>, total: usize, window: usize, offset: usize, epoch: u32) -> Self {
+    pub(super) fn new(shared: Arc<Shared>, order: Arc<Vec<usize>>, window: usize, epoch: u32) -> Self {
+        let total = order.len();
         let by_image = matches!(shared.canvases, Some(Canvases::ByImage(_)));
         let (batch_ring, batch_mask) = if by_image {
             (Box::from([]), 0)
@@ -65,9 +66,9 @@ impl Gate {
             batch_ring,
             batch_mask,
             shared,
+            order,
             total,
             window,
-            offset,
             epoch,
         }
     }
@@ -101,7 +102,7 @@ impl Gate {
         }
         let alloc = cell
             .get_or_init(|| {
-                let wh = self.shared.batch_wh(self.epoch, b, self.offset + lo, batch_len);
+                let wh = self.shared.batch_wh(self.epoch, b, &self.order[lo..lo + batch_len]);
                 Arc::new(BatchAlloc::new(
                     batch_len,
                     wh,

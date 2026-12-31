@@ -19,13 +19,14 @@ pub(super) fn check_config(cfg: &LoaderConfig) -> Result<()> {
         || cfg.augment.is_some()
         || cfg.cache != CacheMode::None
         || cfg.multi_scale != 0.0
+        || cfg.rect
         || cfg.repeat_factor_t != 0.0
         || cfg.vfm.is_some()
         || cfg.vfm_p4
         || cfg.vfm_p3
     {
         bail_cfg!(
-            "validation canvases require unshuffled data without augmentation, RAM cache, multi-scale, repeat-factor sampling or VFM"
+            "validation canvases require unshuffled data without augmentation, RAM cache, multi-scale, rectangular batches, repeat-factor sampling or VFM"
         );
     }
     Ok(())

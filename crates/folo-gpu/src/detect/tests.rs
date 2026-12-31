@@ -469,9 +469,21 @@ fn loss_and_grads(
     cfg: &LossSettings,
     cast: bool,
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    weighted_loss_and_grads((bx, cx), (anchors, gts), cfg, cast, None)
+}
+
+/// [`loss_and_grads`] with a weight per class.
+fn weighted_loss_and_grads(
+    (bx, cx): (&Tensor, &Tensor),
+    (anchors, gts): (&AnchorTable<'_>, &[ImageGt<'_>]),
+    cfg: &LossSettings,
+    cast: bool,
+    weights: Option<&Tensor>,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let (b_leaf, c_leaf) = (bx.detach().requires_grad_(), cx.detach().requires_grad_());
     let input = |t: &Tensor| if cast { t.to_dtype(DType::F32).unwrap() } else { t.clone() };
-    let loss = detection_loss(&input(&b_leaf), &input(&c_leaf), anchors, gts, cfg).unwrap();
+    let (bx_in, cx_in) = (input(&b_leaf), input(&c_leaf));
+    let loss = detection_loss_weighted(&bx_in, &cx_in, anchors, gts, cfg, weights).unwrap().0;
     let grads = loss.total.mul_scalar(1024.0).unwrap().backward().unwrap();
     let (gb, gc) = (grads.get(&b_leaf).unwrap(), grads.get(&c_leaf).unwrap());
     assert_eq!((gb.dtype(), gc.dtype()), (bx.dtype(), cx.dtype()));
@@ -708,4 +720,84 @@ fn detect_heads_of_one_step_share_a_target_upload() {
     let err = ctx.build_plan(guard.finish(), &[], &[], &[]).err().unwrap();
     assert!(err.contains("upload"), "{err}");
     crate::tests::assert_registered(&ctx);
+}
+
+/// Weights scale the classification loss and its gradient by class and change nothing else, in every kernel variant.
+#[test]
+fn class_weights_scale_each_class_of_the_loss_and_its_gradient() {
+    let dev = dev!();
+    let f = small_fixture(dev, 8);
+    let gts = f.gts();
+    let on_dev = |w: [f32; 3]| Tensor::from_slice(&w, [3]).unwrap().to_device(dev).unwrap();
+    let (w, ones) = ([0.25f32, 3.0, 0.0], on_dev([1.0; 3]));
+    let weights = on_dev(w);
+    let float = |v: &[u32]| -> Vec<f64> { v.iter().map(|&b| f32::from_bits(b) as f64).collect() };
+    let near = |got: f64, want: f64| (got - want).abs() <= 1e-5 + 1e-4 * want.abs();
+    let mut modes = loss_modes(dev, 8);
+    modes.push(LossSettings { mal_gamma: 1.5, ..default_settings(8) });
+    // 16 anchors take four per thread; the first 15 take the scalar kernels.
+    for a in [16usize, 15] {
+        let anchors = AnchorTable { points: &f.pts[..a], strides: &f.strides[..a] };
+        let head = |t: &Tensor| t.narrow(2, 0, a).unwrap().contiguous().unwrap();
+        let (bx, cx) = (head(&f.bx), head(&f.cx));
+        let x = cx.to_vec::<f32>().unwrap();
+        for (i, cfg) in modes.iter().enumerate() {
+            let run = |w| weighted_loss_and_grads((&bx, &cx), (&anchors, &gts), cfg, false, w);
+            let (plain, weighted) = (run(None), run(Some(&weights)));
+            assert!(plain == run(Some(&ones)), "A={a}, mode {i}: weights of 1 change the loss");
+            assert_eq!(plain.1, weighted.1, "A={a}, mode {i}: the box gradient depends on the weights");
+
+            let asg = assign(&bx, &cx, &anchors, &gts, 8, &cfg.tal).unwrap();
+            let dense = asg.dense.to_vec::<u32>().unwrap();
+            assert!(dense[..a].contains(&2), "A={a}, mode {i}: no positive");
+            let (stats, grad) = (float(&weighted.0), float(&weighted.2));
+            let mut sum = 0.0;
+            for c in 0..3 {
+                for n in 0..a {
+                    let own = dense[n] == c as u32 + 1;
+                    let t = if own { f32::from_bits(dense[a + n]) as f64 } else { 0.0 };
+                    let (elem, gx) = cls_ref(cfg, x[c * a + n] as f64, t);
+                    sum += w[c] as f64 * elem;
+                    let want = 1024.0 * stats[9] * w[c] as f64 * gx;
+                    let got = grad[c * a + n];
+                    assert!(
+                        near(got / 1024.0, want / 1024.0),
+                        "A={a}, mode {i}, [{c}, {n}]: {got} vs {want}"
+                    );
+                }
+            }
+            let want = cfg.gains[1] as f64 * sum / stats[7];
+            assert!(near(stats[2], want), "A={a}, mode {i}: {} vs {want}", stats[2]);
+            for k in [1, 3, 4, 5, 7] {
+                assert_eq!(plain.0[k], weighted.0[k], "A={a}, mode {i}: stats[{k}]");
+            }
+        }
+    }
+}
+
+#[test]
+fn class_weights_keep_f16_heads_exact_and_refuse_a_wrong_tensor() {
+    let dev = dev!();
+    let f = small_fixture(dev, 8);
+    let (anchors, gts, cfg) = (f.anchors(), f.gts(), default_settings(8));
+    let cpu = Tensor::from_slice(&[0.5f32, 2.0, 1.25], [3]).unwrap();
+    let weights = cpu.to_device(dev).unwrap();
+    if folo_core::backend::computes_f16(dev) {
+        let half = |t: &Tensor| t.to_dtype(DType::F16).unwrap();
+        let (bx, cx) = (half(&f.bx), half(&f.cx));
+        let run = |cast| weighted_loss_and_grads((&bx, &cx), (&anchors, &gts), &cfg, cast, Some(&weights));
+        assert!(run(false) == run(true));
+    }
+    let check = |w: &Tensor| detection_loss_weighted(&f.bx, &f.cx, &anchors, &gts, &cfg, Some(w)).err();
+    assert!(check(&weights).is_none());
+    assert!(matches!(check(&cpu), Some(Error::DeviceMismatch { .. })));
+    let short = weights.narrow(0, 0, 2).unwrap();
+    let err = check(&short).unwrap().to_string();
+    assert!(err.contains("one per class"), "{err}");
+
+    // The gradient needs the weights of the forward pass.
+    let leaf = f.cx.detach().requires_grad_();
+    let (loss, _) = detection_loss_weighted(&f.bx, &leaf, &anchors, &gts, &cfg, Some(&weights)).unwrap();
+    folo_core::with_no_grad(|| weights.mul_scalar_assign(2.0)).unwrap();
+    assert!(matches!(loss.total.backward(), Err(Error::ModifiedInPlace { .. })));
 }

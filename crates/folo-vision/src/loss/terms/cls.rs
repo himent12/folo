@@ -119,10 +119,12 @@ fn qfl_pos_f64(x: f32, p_f32: f32, t: f32, beta: f32) -> (f64, f64) {
     (pow_b * bce, pow_b * diff + d_pow * p * (1.0 - p) * bce)
 }
 
+/// Sum of the background terms, each row (one class of one image) times its `weight`.
 fn sum_bg_rows_excluding(
     v: &[f32],
     row: usize,
     pos: &[usize],
+    weight: impl Fn(usize) -> f32,
     add_slice: impl Fn(&mut f32, &[f32]) + Sync,
 ) -> f64 {
     let rows: Vec<f32> = v
@@ -144,7 +146,7 @@ fn sum_bg_rows_excluding(
             })
         })
         .collect();
-    rows.iter().map(|&r| r as f64).sum()
+    rows.iter().enumerate().map(|(i, &r)| r as f64 * weight(i) as f64).sum()
 }
 
 fn par_bg_grad(xs: &Tensor, row: usize, fill: impl Fn(&mut [f32], &[f32]) + Sync) -> Result<Vec<f32>> {
@@ -172,8 +174,11 @@ fn fused_cls_sum_cpu(
     neg_scale: f32,
     neg_gamma: f32,
     rule: PosRule,
+    class_weights: Option<Vec<f32>>,
     op_name: &'static str,
 ) -> Result<Tensor> {
+    // Row `i` holds class `i % nc` of image `i / nc`.
+    let weight = move |i: usize| class_weights.as_ref().map(|w| w[i % w.len()]);
     let (row, plain) = (x.dims().last().copied().unwrap_or(1).max(1), matches!(rule, PosRule::PlainBce));
     let mut order: Vec<usize> = (0..idx.len()).filter(|&k| plain || t[k] > 0.0).collect();
     order.sort_unstable_by_key(|&k| idx[k]);
@@ -195,11 +200,14 @@ fn fused_cls_sum_cpu(
     } else {
         Vec::new()
     };
+    let of_row = |i| weight(i).unwrap_or(1.0);
     let value = x.with_f32_slice(|v| {
         let dense = if plain {
-            sum_bg_rows_excluding(v, row, &excl, |s, r| *s += softplus_sum(r))
+            sum_bg_rows_excluding(v, row, &excl, of_row, |s, r| *s += softplus_sum(r))
         } else {
-            sum_bg_rows_excluding(v, row, &excl, |s, r| focal_neg_loss_add(s, r, neg_scale, neg_gamma))
+            sum_bg_rows_excluding(v, row, &excl, of_row, |s, r| {
+                focal_neg_loss_add(s, r, neg_scale, neg_gamma)
+            })
         };
         let fg: f64 = pos
             .iter()
@@ -207,11 +215,12 @@ fn fused_cls_sum_cpu(
             .enumerate()
             .map(|(m, (&i, &tk))| {
                 let xv = v[i];
-                match rule {
+                let term = match rule {
                     PosRule::PlainBce | PosRule::UnweightedBce => softplus(xv) as f64 - xv as f64 * tk as f64,
                     PosRule::Vfl => tk as f64 * (softplus(xv) as f64 - xv as f64 * tk as f64),
                     PosRule::Qfl(beta) => qfl_pos_f64(xv, qfl_p[m], tk, beta).0,
-                }
+                };
+                term * of_row(i / row) as f64
             })
             .sum();
         (dense + fg) as f32
@@ -242,18 +251,30 @@ fn fused_cls_sum_cpu(
         for &i in &ign {
             grad[i] = 0.0;
         }
+        for (i, r) in grad.chunks_mut(row).enumerate() {
+            let Some(w) = weight(i) else { break };
+            r.iter_mut().for_each(|g| *g *= w);
+        }
         Ok(vec![Some(Tensor::from_vec(grad, xs.shape())?)])
     })
 }
 
+/// Sum of the classification terms of every class and anchor. `class_weights` (`[nc]`) multiplies those of its class.
 pub(crate) fn cls_loss_sum(
     cls_raw: &Tensor,
     idx_cls: Vec<usize>,
     scores: &[f32],
     ign_cls: Vec<usize>,
     cfg: &LossConfig,
+    class_weights: Option<&Tensor>,
     fused: bool,
 ) -> Result<Tensor> {
+    let (b, nc, n_a) = cls_raw.dims3()?;
+    loss_error_if!(
+        class_weights.is_some_and(|w| w.dims() != [nc]),
+        "class weights {:?} must be [{nc}], one per class",
+        class_weights.map(|w| w.dims().to_vec())
+    );
     if fused {
         let (sc, gm, rule, op) = match cfg.cls_loss {
             ClsLossKind::Bce if cfg.mal_gamma <= 0.0 => (1.0, 0.0, PosRule::PlainBce, "bce_with_logits_sum"),
@@ -261,9 +282,15 @@ pub(crate) fn cls_loss_sum(
             ClsLossKind::Vfl => (cfg.vfl_alpha, cfg.vfl_gamma, PosRule::Vfl, "vfl_with_logits_sum"),
             ClsLossKind::Qfl => (1.0, cfg.qfl_beta, PosRule::Qfl(cfg.qfl_beta), "qfl_with_logits_sum"),
         };
-        return fused_cls_sum_cpu(cls_raw, idx_cls, scores.to_vec(), ign_cls, sc, gm, rule, op);
+        let weights = class_weights.map(|w| w.to_vec::<f32>()).transpose()?;
+        return fused_cls_sum_cpu(cls_raw, idx_cls, scores.to_vec(), ign_cls, sc, gm, rule, weights, op);
     }
-    let ((b, nc, n_a), dev) = (cls_raw.dims3()?, cls_raw.device());
+    let dev = cls_raw.device();
+    // Class sums `[B, nc]` to one number.
+    let sum_rows = |rows: Tensor| match class_weights {
+        Some(w) => sum_fixed_order(&rows.mul(w)?),
+        None => sum_fixed_order(&rows),
+    };
     let (neg_sc, neg_gm, filter_pos) = match cfg.cls_loss {
         ClsLossKind::Bce => (1.0f32, cfg.mal_gamma, cfg.mal_gamma > 0.0),
         ClsLossKind::Vfl => (cfg.vfl_alpha, cfg.vfl_gamma, true),
@@ -288,7 +315,7 @@ pub(crate) fn cls_loss_sum(
     };
     let n_pos = fg_idx.len();
     if n_pos == 0 && ign_cls.is_empty() {
-        return sum_fixed_order(&neg_comp(cls_raw)?.sum(2, false)?);
+        return sum_rows(neg_comp(cls_raw)?.sum(2, false)?);
     }
     let excl_idx = {
         let mut all: Vec<i64> = fg_idx.iter().chain(&ign_cls).map(|&i| i as i64).collect();
@@ -304,10 +331,17 @@ pub(crate) fn cls_loss_sum(
             .index_add(0, &excl_idx, &Tensor::full_with([n_excl], -1.0, DType::F32, dev)?)?
             .reshape([b, nc, n_a])?
     };
-    let dense = sum_fixed_order(&neg_comp(cls_raw)?.mul(&bg_mask)?.sum(2, false)?)?;
+    let dense = sum_rows(neg_comp(cls_raw)?.mul(&bg_mask)?.sum(2, false)?)?;
     if n_pos == 0 {
         return Ok(dense);
     }
+    let w_fg = match class_weights {
+        Some(w) => {
+            let class = fg_idx.iter().map(|&i| (i / n_a % nc) as i64).collect();
+            Some(w.index_select(0, &Tensor::from_vec(class, [n_pos])?.to_device(dev)?)?)
+        }
+        None => None,
+    };
     let idx = Tensor::from_vec(fg_idx.into_iter().map(|i| i as i64).collect(), [n_pos])?.to_device(dev)?;
     let t_pos = Tensor::from_slice(&fg_t, [n_pos])?.to_device(dev)?;
     let x_fg = cls_raw.flatten_all()?.index_select(0, &idx)?;
@@ -327,6 +361,10 @@ pub(crate) fn cls_loss_sum(
             };
             w.mul(&bce_fg)?
         }
+    };
+    let pos_terms = match w_fg {
+        Some(w) => pos_terms.mul(&w)?,
+        None => pos_terms,
     };
     dense.add(&sum_fixed_order(&pos_terms)?)
 }

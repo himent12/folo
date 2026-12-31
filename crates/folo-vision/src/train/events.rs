@@ -128,6 +128,14 @@ impl Emitter {
             StatusEvent::new(status, error).with_length(self.length.0, self.length.1),
         ));
     }
+    /// The end of a run that did not fail, with the reason if it stopped by itself.
+    pub(crate) fn ended(&mut self, status: RunStatus, reason: Option<&str>) {
+        self.emit(RunEvent::Status(
+            StatusEvent::new(status, None)
+                .with_length(self.length.0, self.length.1)
+                .with_stopped_reason(reason.map(str::to_string)),
+        ));
+    }
     pub(crate) fn failed(&mut self, code: &str, message: String) {
         self.emit(RunEvent::Status(
             StatusEvent::new(RunStatus::Failed, Some(message))

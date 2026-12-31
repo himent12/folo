@@ -778,7 +778,7 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
 
 #[test]
 fn gpu_standard_aux_losses_match_host_assignment_with_distinct_refinement_steps() {
-    use crate::loss::{TrainingAssignment, assign_batch_device, detection_loss_for_distill_with_wiou_mean};
+    use crate::loss::{RunTerms, TrainingAssignment, assign_batch_device, detection_loss_for_distill_in_run};
     use crate::test_util::assert_tensors_close;
 
     let Some((dev, _)) = test_gpu_context() else { return };
@@ -793,7 +793,8 @@ fn gpu_standard_aux_losses_match_host_assignment_with_distinct_refinement_steps(
     let early = vec![logits(16), logits(16)];
     let targets = sample_targets();
     let (loss, device) =
-        detection_loss_for_distill_with_wiou_mean(&bx, &cls, &anchors, &targets, &cfg, true, 1.0).unwrap();
+        detection_loss_for_distill_in_run(&bx, &cls, &anchors, &targets, &cfg, true, RunTerms::default())
+            .unwrap();
     let device = device.unwrap();
     assert!(matches!(device, TrainingAssignment::Device { .. }));
     assert!(loss.target_score_sum > 1.0);

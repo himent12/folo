@@ -553,6 +553,22 @@ pub fn assign(
     Ok(assign_impl(&box_raw, &cls_raw, anchors, gts, reg_max, tal)?.1)
 }
 
+/// The dense weights `[nc]` for the classes of `cls_raw`. Their values are not read back from the device.
+fn check_class_weights(w: &Tensor, cls_raw: &Tensor) -> Result<Tensor> {
+    if w.device() != cls_raw.device() {
+        return Err(Error::DeviceMismatch { op: "folo_gpu::detect", lhs: cls_raw.device(), rhs: w.device() });
+    }
+    let nc = cls_raw.dims().get(1).copied().unwrap_or(0);
+    if w.dtype() != DType::F32 || w.dims() != [nc] {
+        return Err(err(format!(
+            "class weights {:?} {:?} must be F32 [{nc}], one per class",
+            w.dtype(),
+            w.dims()
+        )));
+    }
+    Ok(dense(&w.detach())?.0)
+}
+
 struct Saved {
     ctx: GpuContext,
     device: Device,
@@ -564,6 +580,7 @@ struct Saved {
     slots: Tensor,
     dense: Tensor,
     stats: Tensor,
+    class_weights: Option<Tensor>,
 }
 
 impl Saved {
@@ -588,9 +605,13 @@ impl Saved {
         )
         .map_err(gpu)?;
         let (dcls, dcls_b) = bufs.alloc(self.cls_raw.dtype(), &[d.b, d.nc, d.a], false)?;
-        k::bce_backward(&self.ctx, d, &buf(&self.cls_raw)?, &buf(&self.dense)?, &stats_b, &gbuf, &dcls_b)
+        let weights = self.class_weights.as_ref().map(buf).transpose()?;
+        let (cls_b, dense_b) = (buf(&self.cls_raw)?, buf(&self.dense)?);
+        k::bce_backward(&self.ctx, d, &cls_b, &dense_b, &stats_b, &gbuf, &dcls_b, weights.as_ref())
             .map_err(gpu)?;
-        Ok(vec![Some(dbox), Some(dcls), None, None, None, None])
+        let mut grads = vec![Some(dbox), Some(dcls), None, None, None, None];
+        grads.extend(self.class_weights.as_ref().map(|_| None));
+        Ok(grads)
     }
 }
 
@@ -616,6 +637,20 @@ pub fn detection_loss_with_assignment(
     gts: &[ImageGt<'_>],
     s: &LossSettings,
 ) -> Result<(DeviceLoss, Assignment)> {
+    detection_loss_weighted(box_raw, cls_raw, anchors, gts, s, None)
+}
+
+/// [`detection_loss_with_assignment`] with a weight per class: an `F32` tensor `[nc]` on the device of the outputs,
+/// finite and `>= 0`. It multiplies every term of the classification loss of its class, those of objects and of
+/// background. The assignment, the box terms and the normaliser do not depend on it.
+pub fn detection_loss_weighted(
+    box_raw: &Tensor,
+    cls_raw: &Tensor,
+    anchors: &AnchorTable<'_>,
+    gts: &[ImageGt<'_>],
+    s: &LossSettings,
+    class_weights: Option<&Tensor>,
+) -> Result<(DeviceLoss, Assignment)> {
     for (name, v, ok, desc) in [
         ("mal_gamma", s.mal_gamma, (0.0..=5.0).contains(&s.mal_gamma), "in [0, 5]"),
         ("nwd_weight", s.nwd_weight, (0.0..=1.0).contains(&s.nwd_weight), "in [0, 1]"),
@@ -637,6 +672,7 @@ pub fn detection_loss_with_assignment(
         )));
     }
     let (box_raw, cls_raw) = (&head_input(box_raw, false)?, &head_input(cls_raw, false)?);
+    let class_weights = class_weights.map(|w| check_class_weights(w, cls_raw)).transpose()?;
     let (bufs, asg, (box_t, box_buf), (cls_t, cls_buf)) =
         assign_impl(box_raw, cls_raw, anchors, gts, s.reg_max, &s.tal)?;
     let (cls_kind, cls_p0, cls_p1) = match s.cls_loss {
@@ -669,7 +705,8 @@ pub fn detection_loss_with_assignment(
     let (dense_b, misc_b, slot_b, pick_b, meta_b) =
         (raw(&asg.dense)?, raw(&asg.misc)?, raw(&asg.slots)?, raw(&asg.picks)?, raw(&asg.meta)?);
     let (_part, part) = bufs.alloc(DType::F32, &[d.bce_partials()], false)?;
-    k::bce_forward(ctx, &d, &cls_buf, &dense_b, &part, &misc_b).map_err(gpu)?;
+    let weights_b = class_weights.as_ref().map(raw).transpose()?;
+    k::bce_forward(ctx, &d, &cls_buf, &dense_b, &part, &misc_b, weights_b.as_ref()).map_err(gpu)?;
     let (_terms, terms) = bufs.alloc(DType::F32, &[d.slots(), 5], false)?;
     let dummy = ctx.dummy().clone();
     k::box_terms(ctx, &d, false, &box_buf, &meta_b, &pick_b, &slot_b, &terms, &dummy, &dummy).map_err(gpu)?;
@@ -689,13 +726,12 @@ pub fn detection_loss_with_assignment(
         slots: asg.slots.clone(),
         dense: asg.dense.clone(),
         stats,
+        class_weights: class_weights.clone(),
     });
-    let total = Tensor::custom_op(
-        "detection_loss_gpu",
-        &[box_raw, cls_raw, &asg.meta, &asg.picks, &asg.slots, &asg.dense],
-        total,
-        move |g| saved.backward(g),
-    )?;
+    // The backward pass reads all of these, so a change before it is an error.
+    let mut inputs = vec![box_raw, cls_raw, &asg.meta, &asg.picks, &asg.slots, &asg.dense];
+    inputs.extend(&class_weights);
+    let total = Tensor::custom_op("detection_loss_gpu", &inputs, total, move |g| saved.backward(g))?;
     Ok((DeviceLoss { total, stats: public }, asg))
 }
 

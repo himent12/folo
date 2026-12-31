@@ -8,6 +8,7 @@ pub mod aux_head;
 mod backbone_lr;
 pub mod bn_recal;
 mod checkpoint;
+mod class_weights;
 mod config;
 mod device;
 mod distill_step;
@@ -24,8 +25,10 @@ pub mod swarm;
 mod teacher;
 #[cfg(test)]
 mod tests;
+mod time_limit;
 pub mod trackers;
 mod transfer;
+mod view;
 mod writer;
 
 pub use auto_batch::{
@@ -61,7 +64,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use folo_api::{LogLevel, RunStatus};
-use folo_core::Device;
+use folo_core::{Device, Tensor};
 use folo_data::{Batch, DataLoader, Dataset};
 use folo_nn::io::BestState;
 use folo_nn::optim::{GradAccumulator, Optimizer};
@@ -166,6 +169,8 @@ pub struct ResumeOverrides {
     pub data_format: Option<folo_data::Format>,
     /// Distillation from the resumed epoch on (`None` keeps what the run stored).
     pub distill: Option<crate::loss::DistillConfig>,
+    /// Another [`TrainConfig::max_time_secs`] (`None` keeps the stored one). The time counts again from the resume.
+    pub max_time_secs: Option<f64>,
 }
 
 /// How a run ended.
@@ -177,6 +182,9 @@ pub struct TrainSummary {
     pub epochs_completed: u32,
     /// True if patience ended the run before `epochs`.
     pub early_stopped: bool,
+    /// True if [`TrainConfig::max_time_secs`] ended the run before `epochs`. Its status is then `stopped`, and it can be
+    /// resumed.
+    pub time_limit: bool,
     /// Best epoch (1-based) and its fitness (mAP@0.5:0.95), if any epoch was validated.
     pub best: Option<(u32, f64)>,
     /// The best epoch's metrics.
@@ -207,6 +215,7 @@ pub struct Trainer {
     loader: DataLoader,
     rfs_positives_only: bool,
     loss_cfg: LossConfig,
+    class_weights: Option<Tensor>,
     resolved: ResolvedOptim,
     nb: usize,
     accumulate: usize,
@@ -229,6 +238,7 @@ pub struct Trainer {
     pending_write: Option<writer::PendingWrite>,
     after_epoch: Option<Box<dyn EpochHook>>,
     auto_batch_plan: Option<AutoBatchPlan>,
+    time: time_limit::TimeLimit,
 }
 
 type BatchSource = Box<dyn Iterator<Item = Result<(Batch, Option<folo_gpu::Staged>)>> + Send>;

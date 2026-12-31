@@ -26,6 +26,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
   keeps the rest of the pretrained model frozen. `best.folo` has merged weights, and `best.lora.folo` only what was trained
   ([docs/MODEL.md](docs/MODEL.md) §8.10).
+- **Training controls**: `folo train` gets `--max-hours` (stops with a checkpoint and exit code 0), `--classes`,
+  `--single-cls` and `--fraction` (train on a part of a dataset without copying it), `--rect` (batches of similar shapes with
+  less padding), and `--cls-weights` or `--auto-cls-weights` (class weights for the classification loss)
+  ([docs/CLI.md](docs/CLI.md#time-limit-a-part-of-the-dataset-rectangular-batches-and-class-weights)).
 - **Experiment trackers**: a YOLO-style `results.csv`, TensorBoard event files, JSON lines and an HTTP webhook for
   training runs, all off by default ([docs/VISION.md](docs/VISION.md#experiment-trackers)).
 - **FOLO v2-Iso & frontier detector stack**: clean-sheet `folo2-n/s/m/l/x` detector family with `HyperContext`, `FullPadGate`, `LazyAlignHead` (`iou_head`), `LoopedFdrHead`, `BirkhoffNeckMix`, spatial-PE, P4 `AreaAttention`, P5 `AIFI`, wide-P5, cls-aware FDR, fused Looped-FDR and Birkhoff mHC inference paths, configurable `iou_alpha`, IoU-aware DFL-Rank, and pseudo-label tooling (#424, #560, #1211, #1217, #1234, #1251, #1255).
