@@ -10,7 +10,7 @@ const SHOWN_CLASSES: usize = 20;
 
 /// The sorted class ids of `list`, or `None` without `--classes`. An entry is a name in any letter case, an id,
 /// `name:NAME` or `id:N`, as in `folo label set`.
-pub(super) fn resolve_classes(list: &[String], names: &[String]) -> Result<Option<Vec<u32>>, CliError> {
+pub(crate) fn resolve_classes(list: &[String], names: &[String]) -> Result<Option<Vec<u32>>, CliError> {
     if list.is_empty() {
         return Ok(None);
     }

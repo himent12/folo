@@ -14,14 +14,16 @@ mod profile;
 mod thresholds;
 
 pub use export::export;
+pub(crate) use export::{ExportSource, ExportTarget, fused_source_error};
 pub use predict::predict;
-pub(crate) use predict::read_rgb24_record;
+pub(crate) use predict::{Inputs, image_line, read_rgb24_record, resolve_classes};
 pub use profile::profile;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use folo_api::json;
+use folo_core::Device;
 use folo_data::{Dataset, Split};
 use folo_nn::io::ModelFile;
 use folo_vision::predict::f16_unavailable;
@@ -58,7 +60,7 @@ pub(crate) fn weights_error(command: &str, path: &Path, e: folo_nn::Error) -> Cl
     err
 }
 
-pub(super) fn class_name(classes: &[String], class: u32) -> String {
+pub(crate) fn class_name(classes: &[String], class: u32) -> String {
     classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string())
 }
 
@@ -158,6 +160,14 @@ pub(super) fn open_model(
     if rt.precision == Some(PrecisionArg::Int8) {
         return open_int8(command, path, &rt.device, rt.tensor_cores);
     }
+    let (device, precision) = place(command, rt)?;
+    let file = ModelFile::open(path).map_err(|e| weights_error(command, path, e))?;
+    folo_vision::precompile::precompile_inference(&file, device, precision.dtype(), command, shape);
+    Detector::from_file_for_inference(&file, device, precision.dtype()).map_err(|e| nn_error(command, e))
+}
+
+/// The device and the precision that the flags of `folo <command>` ask for: `f32` where `f16` cannot run.
+pub(crate) fn place(command: &str, rt: &InferRuntimeArgs) -> Result<(Device, Precision), CliError> {
     let half = rt.half || rt.precision == Some(PrecisionArg::F16);
     if rt.tensor_cores {
         folo_gpu::context::request_tensor_cores();
@@ -179,9 +189,7 @@ pub(super) fn open_model(
             eprintln!("note: --tensor-cores: {}", ctx.tensor_cores_status());
         }
     }
-    let file = ModelFile::open(path).map_err(|e| weights_error(command, path, e))?;
-    folo_vision::precompile::precompile_inference(&file, device, precision.dtype(), command, shape);
-    Detector::from_file_for_inference(&file, device, precision.dtype()).map_err(|e| nn_error(command, e))
+    Ok((device, precision))
 }
 
 fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Result<Detector, CliError> {
@@ -318,7 +326,7 @@ pub(crate) fn load_rank_table(
 }
 
 /// Validates `--conf`, `--iou`, `--max-det`, `--imgsz`, and optional `--batch` upfront.
-pub(super) fn check_infer_args(
+pub(crate) fn check_infer_args(
     command: &str,
     conf: f32,
     iou: f32,
@@ -646,6 +654,9 @@ fn agnostic_note(head: folo_vision::model::HeadMode) -> Option<String> {
 }
 
 pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
+    if let Some(file) = crate::task::open(&args.model) {
+        return file.val(&args, out);
+    }
     let eng = |e| engine_error("val", e);
     let imgsz_bounds = if args.fit_area { bounds::INFER_IMGSZ } else { bounds::VAL_IMGSZ };
     let (views, ov) =

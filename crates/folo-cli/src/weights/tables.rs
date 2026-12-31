@@ -15,10 +15,13 @@ use crate::output_file::OutputFile;
 const COMMAND: &str = "weights tables";
 
 pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
+    if let Some(file) = crate::task::open(path) {
+        return Ok(file.describe());
+    }
     let file = ModelFile::open(path).map_err(|e| weights_error("describe", path, e))?;
     let meta = file.metadata();
     Ok(json!({
-        "path": record_path(path), "arch": meta.arch, "kind": meta.kind.as_str(),
+        "path": record_path(path), "task": "detect", "arch": meta.arch, "kind": meta.kind.as_str(),
         "imgsz": meta.imgsz, "classes": meta.classes, "dtype": meta.dtype.as_str(),
         "fused": meta.fused, "packed": file.is_packed(), "ema": file.has_ema(),
         "rank_table": meta.rank_table_json().is_some(), "edge_table": meta.edge_table_json().is_some(),

@@ -121,7 +121,7 @@ Their weight files use the custom-task contract:
   `kpt.{p3,p4,p5}.*`.
 
 `folo.fused` and `folo.dtype` mean what they do for detectors. `FoloSegmentModel::open` and `FoloPoseModel::open` read
-these files; the detector commands refuse them.
+these files. So do `folo val`, `predict`, `export` and `describe`; commands for detectors only refuse them.
 
 ### Semantic segmentation metadata
 

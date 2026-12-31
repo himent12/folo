@@ -1065,7 +1065,7 @@ so a trained detector can be the start: `from_detector(detector, ..)` adds fresh
   the image size of the training. An image that cannot be read is replaced by the next one and listed in
   `TaskTrainer::unreadable`; validation leaves it out and lists it in its report. The detection trainer's mosaic, mixed
   precision, distillation, WIoU loss, auxiliary losses of the sparse refiner and resumable checkpoints are not part of
-  it, and neither `folo train` nor Studio offers these tasks yet.
+  it. `folo train --task` runs it ([CLI.md](CLI.md#segmentation-and-pose)); Studio does not offer these tasks yet.
 - **Detection terms.** Boxes and classes learn as in the detection trainer, with its default gains. That includes the IoU
   head of v2 detectors (`iou_loss_gain`, 1 by default) and GO-LSD (`LossConfig::golsd_weight`), reported together as
   `TaskLossItems::aux`.

@@ -44,24 +44,35 @@ fn open_dataset_splits_inner(
     format: folo_data::Format,
     splits: &[folo_data::Split],
 ) -> Result<(folo_data::LoadedDataset, String), CliError> {
+    let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() };
+    let accepted = "a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml";
+    let ds = open_path(path, display, accepted, || folo_data::open_splits(path, &opts, splits))?;
+    Ok((ds, dataset_name(path)))
+}
+
+/// Runs `open` on the dataset at `path`, and maps its errors. `accepted` says what the path can be.
+pub(crate) fn open_path<D>(
+    path: &Path,
+    display: &str,
+    accepted: &str,
+    open: impl FnOnce() -> folo_data::Result<D>,
+) -> Result<D, CliError> {
     if !path.exists() {
         return Err(CliError::new(
             ExitCode::NotFound,
             "dataset_not_found",
             format!("{display} does not exist"),
         )
-        .hint("pass a YOLO, COCO or Pascal VOC dataset folder, data.yaml, COCO .json or VOC .xml"));
+        .hint(format!("pass {accepted}")));
     }
-    let opts = folo_data::OpenOptions { format, ..folo_data::OpenOptions::default() };
-    let ds = folo_data::open_splits(path, &opts, splits).map_err(|e| match e {
+    open().map_err(|e| match e {
         e @ folo_data::DataError::Unfinished(_) => {
             CliError::new(ExitCode::Runtime, "dataset_unfinished", e.to_string())
                 .hint(folo_data::unfinished::HINT)
         }
         e => CliError::new(ExitCode::Runtime, "invalid_dataset", e.to_string())
             .hint("see docs/DATA.md for the supported layouts"),
-    })?;
-    Ok((ds, dataset_name(path)))
+    })
 }
 
 /// Maps an engine error of `folo <command>` to a CLI error with stable code, exit code, and actionable hint.
