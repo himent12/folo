@@ -157,8 +157,7 @@ cargo run --release -p folo-vision --example candidate_dump -- \
 split="$OUT/instances_traindev.json"
 replay_candidates() {
   cargo run --release -p folo-vision --example candidate_replay -- \
-    --dump "$OUT/dump" --annotations "$split" --conf 0.001 --iou 0.78 \
-    --fusion-iou 0.75 --max-det 1000 "$@"
+    --dump "$OUT/dump" --annotations "$split" --conf 0.001 --max-det 1000 "$@"
 }
 replay_candidates --out "$OUT/base.json"
 replay_candidates --refine-edges --out "$OUT/edges.json"
@@ -193,20 +192,27 @@ python bench/fusion/paired_ap.py "$split" "$OUT/base.json" "$OUT/edges.json" \
 ### Measure each step
 
 To see what the NMS threshold, SEBF and DFL-Rank each contribute, replay the
-same dump with every combination:
+same dump with every combination, using `replay_candidates` from above:
 
 ```sh
 for iou in 0.70 0.78; do for fusion in none sebf; do for score in none dfl-rank; do
-  cargo run --release -p folo-vision --example candidate_replay -- \
-    --dump "$OUT/dump" --annotations "$split" --conf 0.001 --max-det 1000 \
-    --iou "$iou" --fusion "$fusion" --score "$score" --out "$OUT/$iou-$fusion-$score.json"
+  replay_candidates --iou "$iou" --fusion "$fusion" --score "$score" \
+    --out "$OUT/$iou-$fusion-$score.json"
 done; done; done
 ```
 
-- The defaults are `--iou 0.78 --fusion sebf --score dfl-rank`. Turning a step
-  off does not change `--iou`, so set it yourself. `folo val --preset fast` uses
-  0.70, `none` and `none`.
+- The defaults are `--iou 0.78 --fusion sebf --fusion-iou 0.75 --score dfl-rank`.
+  Turning a step off does not change `--iou`, so set it yourself. For an `o2m`
+  head, `folo val --preset fast` uses 0.70, `none` and `none`.
 - Only these fusion and score values work here. `folo val` has more.
+- Replay uses only the dump and its own flags. `folo val` can use more:
+  - It applies
+    [tables stored in the checkpoint](../CLI.md#detector-calibration-tables).
+    Replay does not see them and uses the built-in ones, so pass the same
+    tables with `--rank-table` and `--edge-table`.
+  - For a model with an IoU head, it multiplies the IoU score in, with
+    `--iou-alpha 0.5` by default. The dump above uses 0. To compare with
+    `folo val`, make the dump with the same `--iou-alpha`.
 - A setting of a step that is off is an error: `--fusion-iou` needs
   `--fusion sebf`, and `--rank-table` or a positive `--iou-rank-blend` needs
   `--score dfl-rank`.
