@@ -448,7 +448,7 @@ impl GpuContext {
 
     /// Creates a driver buffer inside an `OutOfMemory` error scope, reclaiming all idle caches via
     /// [`Self::release_memory`] and retrying once on `OutOfMemory`.
-    fn create_buf_oom_guarded(
+    pub(super) fn create_buf_oom_guarded(
         &self,
         label: &'static str,
         size: u64,
@@ -586,6 +586,9 @@ impl GpuContext {
         Ok(match reused {
             Some(b) => (b, generation),
             None => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let b = self.new_staging(label, class)?;
+                #[cfg(target_arch = "wasm32")]
                 let b = self.create_buf_oom_guarded(
                     label,
                     class,

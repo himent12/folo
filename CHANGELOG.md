@@ -5,6 +5,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
 
 ## Unreleased
 
+### Fixed
+- Training on a Linux machine with several processes on one NVIDIA GPU could run many times slower from start to end,
+  because its upload memory was mapped uncached ([docs/GPU.md](docs/GPU.md)).
+
 ### Changed
 - Published `models-v2` COCO detector weights (`folo weights pull folo-n` → `1.80 MB`, `40.14 AP` / `40.36 AP` with `--refine-edges`; `folo weights pull folo-s` → `4.93 MB`, `45.58 AP` / `45.73 AP` with `--refine-edges`; see [docs/notes/coco-superkd-campaign.md](docs/notes/coco-superkd-campaign.md)). The previous `models` release remains online for older builds; use `folo weights pull <name> --force` to refresh an existing cache.
 - Published detectors now have two names, `folo-n` and `folo-s`. Each

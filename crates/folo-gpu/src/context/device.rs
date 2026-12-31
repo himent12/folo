@@ -356,7 +356,9 @@ impl GpuContext {
                 memory_hints: if low_memory {
                     wgpu::MemoryHints::MemoryUsage
                 } else {
-                    wgpu::MemoryHints::Performance
+                    // `Performance` starts upload memory at one 64 MiB block, which rarely fits a gap in the window
+                    // that all processes share (`staging.rs`). wgpu starts it at half the size given here.
+                    wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 8 << 20..256 << 20 }
                 },
                 trace: wgpu::Trace::Off,
             })
