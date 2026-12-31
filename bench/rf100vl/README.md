@@ -166,8 +166,10 @@ It splits what is missing to 100 AP into three losses that add up:
   what four edges give that are off independently of each other, so they do not point to a problem with either.
 - **`opposite edges`** is near 0 for edges that err independently and to both sides alike, positive if whole boxes are too
   large or too small, and negative if they are shifted.
-- **`order`** is the AP to gain if the scores of the found objects of a class were dealt out again, the highest to the
-  tightest box. Boxes with equal scores stay as they are. It uses the labels, so no model can count on it.
+- **`order`** is a diagnostic that uses the labels, so no model can count on this gain. Within each class it hands out the
+  existing scores of the IoU 0.5 matches again, from the tightest box to the loosest, and gives the change in AP. If all
+  scores are equal, nothing changes. With mixed scores, two boxes that were tied can get different scores, and that is part
+  of the number.
 
 A variant that finds more objects also has more to lose to `fit`. To compare variants, look at `fit` divided by AP50 too.
 

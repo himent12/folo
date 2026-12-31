@@ -107,7 +107,10 @@ class Scene:
         return box
 
     def reordered(self) -> np.ndarray:
-        """The same scores, dealt out again so that among the found objects of a class the tighter box never has the lower one."""
+        """Within each class, the existing scores of the IoU 0.5 matches, handed out again from the tightest box to the loosest.
+
+        If all scores are equal, nothing changes. With mixed scores, two boxes that were tied can get different scores.
+        Boxes with equal IoU keep the order of the images and of the file."""
         score, true = self.score.copy(), self.t_box[self.match[0][self.hit]]
         fit = np.array([iou_matrix(b[None], t[None])[0, 0] for b, t in zip(self.box[self.hit], true)])
         for k in np.unique(self.cat[self.hit]):

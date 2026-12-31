@@ -133,11 +133,25 @@ class Losses(unittest.TestCase):
                 self.assertAlmostEqual(got["confidence"], 0, places=12)
                 self.assertAlmostEqual(got["missed"], 1 - (0, 34, 67, 101)[found] / 101)
 
-    def test_order_leaves_equal_scores_as_they_are(self) -> None:
+    def test_order_changes_nothing_if_all_scores_are_equal(self) -> None:
         gt, found = self.row([[0, 0, 10, 10], [20, 0, 10, 10]], [[0, 0, 8, 10], [20, 0, 10, 10]])
         self.assertAlmostEqual(losses(Scene(gt, found))["order"], 0)
         found[0]["score"] = 0.95
         self.assertGreater(losses(Scene(gt, found))["order"], 0.05)
+
+    def test_order_can_split_a_tie_if_the_scores_are_mixed(self) -> None:
+        gt, found = self.row([[x, 0, 10, 10] for x in (0, 20, 40)], [[0, 0, 8, 10], [20, 0, 10, 10], [40, 0, 10, 10]])
+        for d, score in zip(found, (0.9, 0.8, 0.8)):
+            d["score"] = score
+        scene = Scene(gt, found)
+        self.assertEqual(scene.reordered().tolist(), [0.8, 0.9, 0.8])  # of the two tight boxes, the first in the file goes first
+        self.assertEqual(scene.score.tolist(), [0.9, 0.8, 0.8])
+        # At IoU 0.85 to 0.95 only the tight boxes count. Precision at the 67 recall points they reach rises from 2/3 to 1 for 34
+        # of them. For the other 33 it stays 2/3: the loose box now ties with the second tight one and comes before it.
+        self.assertAlmostEqual(losses(scene)["order"], 0.03366337, places=8)
+        for d in found:
+            d["score"] = 0.8
+        self.assertAlmostEqual(losses(Scene(gt, found))["order"], 0)
 
     @unittest.skipIf(scoring.missing(), f"pycocotools is needed: {scoring.missing()}")
     def test_matching_agrees_with_pycocotools_in_crowded_scenes_with_ties(self) -> None:
