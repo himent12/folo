@@ -52,7 +52,8 @@ To build the wheel of your own machine from a checkout, see [scripts/README.md](
 # 1. Build the native C-ABI shared library
 cargo build --release -p folo-ffi
 
-# 2. For training, validation, videos, downloads and int8 weights, build the folo program too
+# 2. For training, validation, videos, downloads, int8 weights, and exports of segmentation and pose models,
+#    build the folo program too
 cargo build --release -p folo-cli
 
 # 3. Install the Python package (editable), or set PYTHONPATH=python
@@ -202,7 +203,8 @@ largest outline.
 
 These models take one image at a time and always in a square of `imgsz` pixels. They have no presets, so `preset=`,
 `fusion=`, `rect=` and the other options for detectors are errors. They do not read video files or streams: decode the
-frames and pass an iterator. `export`, `profile` and `benchmark` are for detection models.
+frames and pass an iterator. `profile` and `benchmark` are for detection models. `export` works, with
+[outputs of its own](#export-of-segmentation-and-pose-models).
 
 `task=` trains such a model from the weights of a detector ([CLI.md](CLI.md#segmentation-and-pose)):
 
@@ -210,7 +212,7 @@ frames and pass an iterator. `export`, `profile` and `benchmark` are for detecti
 model = folo.Folo("folo-n", auto_download=True)
 model.train("my-shapes/data.yaml", task="segment", epochs=100)    # and `model` now finds masks
 metrics = model.val("my-shapes/data.yaml")
-print(metrics.map50_95, metrics.raw["masks"]["map50_95"])         # boxes, masks. For pose: raw["keypoints"]
+print(metrics.map50_95, metrics.masks.map50_95)                   # boxes, masks. For pose: metrics.keypoints
 ```
 
 ### Track
@@ -247,7 +249,9 @@ Video files and streams are tracked with ByteTrack. For the others, decode the f
 of the command works as a keyword with underscores: `patience=20` is `--patience 20`, `cos_lr=True` is `--cos-lr`.
 
 - `val(data, split=, imgsz=, batch=, conf=, iou=, preset=)` returns `ValMetrics`: `map50`, `map50_95`, `precision`,
-  `recall`, `per_class`, and the whole record in `raw`.
+  `recall`, `per_class`, and the whole record in `raw`. These are the numbers of the boxes. A segmentation model also has
+  `masks` and a pose model `keypoints`, each with `map50`, `map50_95`, `map_per_iou` and `recall`. That `recall` is COCO's
+  average over the thresholds from 0.50 to 0.95, not the recall at one confidence that the boxes have.
 - `train(data, epochs=, imgsz=, batch=, recipe=, project=, name=, resume=, overrides=)` starts from the object's weights
   and returns `TrainResult`: `best_weights`, `last_weights`, `metrics`, `run_dir`, `history`. `overrides` sets any other
   training key (`--set KEY=VALUE`). `on_event` gets every progress record while it runs (`status`, `step`, `epoch`, `log`,
@@ -307,7 +311,17 @@ model.train("data.yaml", epochs=50, callbacks=[Notify(), WandbCallback("shapes")
 `run` is the same object in every call. It has `epochs`, `history`, `best`, `last_step`, `settings`, `status`, and at the end
 `result` or `error`. An exception from a callback stops the run after its current batch, and `train` raises it.
 `on_train_end` is still called for every callback that had started. `epoch.scalars()` has all numbers under the names that
-YOLO tools use.
+YOLO tools use, and the loggers below send exactly these:
+
+| Model | Losses | Accuracy |
+|---|---|---|
+| every model | `train/box_loss`, `train/cls_loss`, `train/dfl_loss` | `metrics/precision`, `metrics/recall`, `metrics/mAP50`, `metrics/mAP50-95` of the boxes |
+| segmentation, also | `train/seg_loss`, `train/dice_loss` | `metrics/mAP50(M)`, `metrics/mAP50-95(M)`, `metrics/AR50-95(M)` of the masks |
+| pose, also | `train/pose_loss`, `train/kobj_loss` | `metrics/mAP50(P)`, `metrics/mAP50-95(P)`, `metrics/AR50-95(P)` of the keypoints |
+
+`AR50-95` is the average recall described [above](#validate-and-train). MLflow does not allow parentheses in names, so there
+it is `metrics/mAP50-95M`. For these models `run.best` is the epoch with the best masks or keypoints, whose weights are also
+`best.folo`. Their runs report epochs only: `on_step_end` is not called, and there is no `lr`.
 
 Four loggers are ready to use. Each package is only imported when you make the object, and a missing one raises
 `FoloMissingToolError` with the `pip` command:
@@ -379,9 +393,33 @@ model.export("deepstream", "ds", batch=4, conf=0.3)       # then run `make` in d
   `preferred_batch_sizes`, `max_queue_delay_us`, `instances`, `gpus`, `cpu`, and `tensorrt=True` to run the ONNX file
   through TensorRT. DeepStream options: `conf`, `iou`, `gpu_id`, `interval`, `gie_unique_id`.
 
+#### Export of segmentation and pose models
+
+```python
+folo.Folo("shapes-seg.folo").export("onnx", "shapes-seg.onnx", dynamic=True)
+folo.Folo("people-pose.folo").export("openvino", half=True)
+```
+
+The [`folo` program](CLI.md#segmentation-and-pose) writes the graph for them, so they need it for every format.
+Their outputs are:
+
+| | `decode=True`, the default | `decode=False` |
+|---|---|---|
+| segmentation | `det_out`: a row `x1 y1 x2 y2`, a score per class, and 32 mask coefficients for every anchor. `proto_out`: 32 prototypes at a quarter of `imgsz` | `box_raw`, `cls_raw`, `coef_raw`, `proto_out` |
+| pose | `det_out`: a row `x1 y1 x2 y2`, a score per class, and `x y` or `x y visibility` per keypoint for every anchor | `box_raw`, `cls_raw`, `kpt_raw` |
+
+- Boxes and keypoints are in input pixels, and may lie outside the image. Scores and visibility are from 0 to 1. NMS is left
+  to you: these models have no one-to-one head.
+- The mask of a box: multiply its coefficients with the prototypes and add them up, take the sigmoid, resize that to the input
+  bilinearly, and keep the pixels over 0.5 inside the box. FOLO's tests do this with ONNX Runtime and get the masks and
+  keypoints of the weights.
+- `deepstream`, `int8` for `folo`, `head=`, `max_det=` and `project_neck=` are for detection models, and an error here.
+- The `metadata.json` of an OpenVINO folder has the `task`, and for pose the `kpt_shape`. `Folo` does not run exported
+  segmentation and pose models: it says so instead of taking them for detectors.
+
 ### Exported models: ONNX, OpenVINO, TensorRT
 
-`Folo` opens an exported model like weights, and `predict`, `track` and `val` return the same types:
+`Folo` opens an exported detection model like weights, and `predict`, `track` and `val` return the same types:
 
 ```python
 model.export("onnx", "folo-n.onnx")              # pip install onnxruntime numpy pillow
@@ -640,7 +678,7 @@ whether a tracker has a use for it. `Folo.track` does this for you. A file is op
 
 ## Native export (`folo.coco_fit` preserved)
 
-`folo.export` is the native export that `Folo.export` builds on. It writes raw head outputs unless you pass `decode=True`.
+`folo.export` is the native export of detection models that `Folo.export` builds on. It writes raw head outputs unless you pass `decode=True`.
 
 ```python
 import folo
@@ -666,8 +704,8 @@ Supported formats: `"folo"` (fused `f32`), `"folo-f16"` (fused `f16`), `"weights
 - **Typed results** (`folo/py.typed`): `DetectionBox` (`.xyxy`, `.xywh`, `.tlwh`, `.area`, `.conf`/`.score`,
   `.class_id`, `.class_name`, `.track_id`, `.age`, `.hits`), `Timing`, `EffectiveInference`, `PredictionResult`,
   `SegmentResult`, `InstanceMask`, `PoseResult`, `TrackResult`, `DeviceInfo`, `DevicesReport`, `DetectorInfo`, `PresetProfileEntry`, `ProfileReport`,
-  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `Masks`, `Keypoints`, `ValMetrics`, `ClassMetrics`, `TrainResult`,
-  `ExportPlan` and `BenchmarkReport`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
+  `ExportResult`, and from `Folo` also `Results`, `Boxes`, `Masks`, `Keypoints`, `ValMetrics`, `ClassMetrics`, `TaskMetrics`,
+  `TrainResult`, `ExportPlan` and `BenchmarkReport`. `.raw_json` of a prediction or track result is parsed the first time you read it, so a loop that
   only uses the typed fields does not pay for it.
 - **Exception hierarchy**: every native error raises a typed subclass of `folo.FoloError` carrying `.status`
   (`FoloStatus`) and `.code` (snake_case): `FoloLibraryNotFoundError`, `FoloAbiMismatchError`,

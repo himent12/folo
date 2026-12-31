@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json, sys, types, unittest, warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 import _helpers
@@ -32,6 +32,21 @@ def step(number: int, epoch: int = 1) -> Dict[str, Any]:
 def epoch(number: int, score: Optional[float] = 0.25, **changes: Any) -> Dict[str, Any]:
     loss = {"box": 1.5, "cls": 0.5, "dfl": 0.25, "total": 9.0}
     return {"event": "epoch", "epoch": number, "train_loss": loss, "val": {**VAL, "map50_95": score}, "duration_s": 2.5, **changes}
+
+
+def task_epoch(number: int, task: str, score: Optional[float] = 0.125) -> Dict[str, Any]:
+    """What a run of a segmentation or pose model reports. Its boxes get worse with every epoch."""
+    record, own = epoch(number, 0.5 / number), {"map50": 0.375, "map50_95": score, "map_per_iou": [0.375, 0.0], "recall": 0.625, "per_class": []}
+    record["train_loss"].update({"mask_bce": 0.75, "mask_dice": 0.875} if task == "masks" else {"keypoint": 3.0, "visibility": 0.0625})
+    record["val"][task] = own
+    return record
+
+
+# The numbers of a task next to those of its boxes, by the key of its record: losses, then accuracy.
+TASK_SCALARS = {
+    "masks": ({"train/seg_loss": 0.75, "train/dice_loss": 0.875}, {"metrics/mAP50(M)": 0.375, "metrics/mAP50-95(M)": 0.125, "metrics/AR50-95(M)": 0.625}),
+    "keypoints": ({"train/pose_loss": 3.0, "train/kobj_loss": 0.0625}, {"metrics/mAP50(P)": 0.375, "metrics/mAP50-95(P)": 0.125, "metrics/AR50-95(P)": 0.625}),
+}
 
 
 def outcome(status: str = "completed", weights: Optional[Path] = None) -> folo.TrainResult:
@@ -245,8 +260,8 @@ class TestARealRun(unittest.TestCase):
             for a, b in zip(row[2:9], rows[row[0]][2:9]): self.assertAlmostEqual(float(a), float(b), places=5)
 
 
-class TestLoggers(unittest.TestCase):
-    """What the packages get. ``mock`` stands in for them, so nothing is installed, sent or written."""
+class Packages(unittest.TestCase):
+    """``mock`` stands in for the packages, so nothing is installed, sent or written."""
 
     def package(self, name: str, **contents: Any) -> Any:
         module = types.ModuleType(name)
@@ -255,6 +270,14 @@ class TestLoggers(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         return module
+
+    def mlflow(self, active: Any = None) -> Any:
+        names = ("set_tracking_uri", "set_experiment", "start_run", "log_params", "log_metrics", "log_artifact", "end_run")
+        return self.package("mlflow", active_run=mock.Mock(return_value=active), **{name: mock.Mock() for name in names})
+
+
+class TestLoggers(Packages):
+    """What the packages get."""
 
     def test_a_missing_package_says_how_to_install_it(self) -> None:
         for name, make in (("wandb", WandbCallback), ("mlflow", MlflowCallback), ("clearml", ClearmlCallback)):
@@ -286,10 +309,6 @@ class TestLoggers(unittest.TestCase):
         run.finish.assert_not_called()
         run.log_artifact.assert_not_called()
         self.assertEqual((run.config.update.call_count, run.log.call_count), (1, 1))
-
-    def mlflow(self, active: Any = None) -> Any:
-        names = ("set_tracking_uri", "set_experiment", "start_run", "log_params", "log_metrics", "log_artifact", "end_run")
-        return self.package("mlflow", active_run=mock.Mock(return_value=active), **{name: mock.Mock() for name in names})
 
     def test_mlflow(self) -> None:
         mlflow = self.mlflow()
@@ -401,6 +420,78 @@ class TestLoggers(unittest.TestCase):
         for make in (WandbCallback, ClearmlCallback):
             with self.assertRaisesRegex(OSError, "full"): feed([make()], started())
         self.assertEqual((run.finish.call_count, task.mark_failed.call_count, task.close.call_count), (0, 0, 0))
+
+
+class TestTaskRuns(Packages):
+    """Runs of segmentation and pose models: every logger gets the numbers of the masks or keypoints next to those of the boxes."""
+
+    def setUp(self) -> None:
+        self.tmp = _helpers.make_temp_dir("task-runs")
+        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+
+    def each(self) -> List[Tuple[Dict[str, Any], Dict[str, float]]]:
+        """The first epoch of a run of each task, and every number of it: first the losses, then the accuracy."""
+        boxes = {**SCALARS, "metrics/mAP50-95": 0.5}
+        parts = [{name: value for name, value in boxes.items() if name.startswith(kind)} for kind in ("train", "metrics")]
+        return [(task_epoch(1, task), {**parts[0], **losses, **parts[1], **accuracy}) for task, (losses, accuracy) in TASK_SCALARS.items()]
+
+    def test_the_numbers_of_an_epoch(self) -> None:
+        for record, scalars in self.each():
+            run, metrics = TrainRun(), []
+            diary = Diary()
+            diary.on_val_end = lambda run, own: metrics.append(own)  # type: ignore[method-assign]
+            feed([diary], {**started(), "steps_per_epoch": None}, record, run=run)
+            self.assertEqual((run.history[0].scalars(), run.last_step, run.history[0].train_loss["total"]), (scalars, None, 9.0))
+            own = folo.TaskMetrics(0.375, 0.125, 0.625, (0.375, 0.0))
+            self.assertEqual((metrics[0].masks, metrics[0].keypoints), (own, None) if "masks" in record["val"] else (None, own))
+            self.assertEqual((metrics[0].map50_95, metrics[0].fitness), (0.5, 0.125))
+
+    def test_the_best_epoch_is_that_of_the_masks_or_keypoints(self) -> None:
+        for task in TASK_SCALARS:
+            run = TrainRun()
+            feed([Diary()], started(), task_epoch(1, task, None), *(task_epoch(n, task, score) for n, score in ((2, 0.1), (3, 0.3), (4, 0.2))), run=run)
+            self.assertEqual(run.best and run.best.epoch, 3, "the boxes of the second epoch are better")
+
+    def test_wandb(self) -> None:
+        for record, scalars in self.each():
+            wandb = self.package("wandb", run=None, init=mock.Mock(), Artifact=mock.Mock())
+            feed([WandbCallback()], started(), record).finish(outcome())
+            wandb.init.return_value.log.assert_called_once_with({"epoch": 1, **scalars})
+
+    def test_mlflow_gets_names_that_it_takes(self) -> None:
+        for record, scalars in self.each():
+            mlflow = self.mlflow()
+            feed([MlflowCallback()], started(), record).finish(outcome())
+            sent = mlflow.log_metrics.call_args.args[0]
+            self.assertEqual(sent, {name.translate({40: None, 41: None}): value for name, value in scalars.items()})
+            self.assertIn("metrics/mAP50-95M" if "masks" in record["val"] else "metrics/mAP50-95P", sent)
+            for name in sent: self.assertRegex(name, r"^[/\w.\- ]*$")  # The rule of MLflow.
+
+    def test_clearml(self) -> None:
+        for record, scalars in self.each():
+            task = mock.Mock()
+            self.package("clearml", Task=mock.Mock(**{"current_task.return_value": None, "init.return_value": task}))
+            feed([ClearmlCallback()], started(), record).finish(outcome())
+            points = [tuple(c.kwargs.values()) for c in task.get_logger().report_scalar.call_args_list]
+            self.assertEqual(points, [(*name.split("/"), value, 1) for name, value in scalars.items()])
+
+    def test_csv(self) -> None:
+        for record, scalars in self.each():
+            path = self.tmp / "run.csv"
+            feed([CsvCallback(path)], started(), record, {**record, "epoch": 2})
+            rows = [line.split(",") for line in path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows, [["epoch", "time", *scalars], ["1", "2.5", *map(str, scalars.values())], ["2", "5.0", *map(str, scalars.values())]])
+
+    def test_the_settings_name_the_task(self) -> None:
+        cli = _helpers.write_program(self.tmp / "folo", _PROGRAM)
+        _helpers.write_folo_header(self.tmp / "best.folo")
+        for weights, options, want in (("segment", {}, "segment"), ("pose", {}, "pose"), (None, {"task": "pose"}, "pose"), (None, {}, None), (None, {"task": "http://10.0.0.1/key"}, None)):
+            with self.subTest(weights, **options):
+                diary, runs = Diary(), []
+                diary.on_train_end = runs.append  # type: ignore[method-assign]
+                source = "folo2-n" if weights is None else _helpers.write_folo_header(self.tmp / f"{weights}.folo", task=weights)
+                folo.Folo(source, pretrained=weights is not None, device="cpu", cli=cli).train("data.yaml", callbacks=[diary], verbose=False, **options)  # type: ignore[arg-type]
+                self.assertEqual(runs[0].settings.get("task"), want)
 
 
 class TestCsv(unittest.TestCase):

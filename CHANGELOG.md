@@ -36,6 +36,10 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   `folo_tracker_new_kind` / `folo_tracker_update_pixels` for BoT-SORT and OC-SORT with camera motion compensation. All
   existing symbols and structs are unchanged ([docs/FFI.md](docs/FFI.md)).
 - **Instance segmentation and pose** (`folo train --task segment|pose` and the Rust API): `FoloSegmentModel` and `FoloPoseModel` add YOLO-seg masks or YOLO-pose keypoints to any FOLO detector, with YOLO label readers, synthetic data, `TaskTrainer`, mask and OKS mAP, `.folo` files and ONNX export. `folo val`, `predict` and `export` find the task in the file ([docs/CLI.md](docs/CLI.md#segmentation-and-pose), [docs/VISION.md](docs/VISION.md#instance-segmentation-and-pose)).
+- **Segmentation, pose and more trackers in Python**: `folo.Folo`, `folo.Segmenter` and `folo.PoseEstimator` give masks and
+  keypoints, `track` takes `botsort` and `ocsort`, and OpenCV frames are read without a copy. `Folo.export` writes
+  segmentation and pose models in every format but DeepStream, and the W&B, MLflow, ClearML and CSV callbacks log the
+  accuracy and losses of masks and keypoints ([docs/PYTHON.md](docs/PYTHON.md#segmentation-and-pose)).
 - **Semantic segmentation** (Rust API): `FoloSemSegModel` gives every pixel a class, with the backbone and neck of any FOLO detector and a light feature pyramid decoder. With PNG masks and synthetic data, a cross-entropy and Dice loss, `SemSegTrainer`, mean IoU, `.folo` files and ONNX export ([docs/VISION.md](docs/VISION.md#semantic-segmentation)).
 - **Server monitoring**: `folo serve` answers `/healthz`, `/readyz` and Prometheus `/metrics`, gives every response an `X-Request-Id` that its log lines share, and shuts down as soon as its cloud threads end ([docs/SERVER.md](docs/SERVER.md#monitoring)).
 - **Models of other vision tasks on the server**: `.folo` files with `folo.task` `segment`, `pose`, `classify`, `obb`, `semseg` or `depth` are listed with their `task`, classes and input size instead of being skipped. Studio and Desktop show them and offer only detectors where one is needed ([docs/API.md](docs/API.md#models)).

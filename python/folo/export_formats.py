@@ -1,12 +1,14 @@
 """Every format :meth:`folo.Folo.export` can write, and the plan of steps that gets there.
 
-``folo`` and ``onnx`` come from the native library. The others start from its ONNX export: Triton and DeepStream folders
-are written here with the standard library, and the rest run a converter that has to be installed.
+``folo`` and ``onnx`` come from the native library, or from the ``folo`` program for segmentation and pose models. The others
+start from that ONNX export: Triton and DeepStream folders are written here with the standard library, and the rest run a
+converter that has to be installed.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -26,6 +28,7 @@ from .errors import FoloCliNotFoundError, FoloError, FoloMissingToolError, _inva
 from .types import ExportResult
 
 _ONNX_OPTIONS = frozenset(("dynamic_hw", "project_neck", "decode", "max_det", "head"))
+_DETECTOR_OPTIONS = frozenset(("project_neck", "max_det", "head"))
 _STRIDES = (8, 16, 32)
 
 
@@ -162,7 +165,10 @@ class _Request:
         dynamic_batch: bool, imgsz: Optional[int], batch: Optional[int], options: Mapping[str, Any],
     ) -> None:
         self.format, self.weights = get_format(format), weights
-        spec = self.format
+        spec, metadata = self.format, read_metadata(weights)
+        self.task = metadata.get("folo.task", "detect")
+        if self.task not in ("detect", "segment", "pose"):
+            raise _invalid_config(f"export() is for detection, segmentation and pose models, and {weights} is a `{self.task}` model")
         for name, value in (("half", half), ("int8", int8), ("dynamic", dynamic), ("dynamic_batch", dynamic_batch)):
             _require_bool(value, name=name)
         given = {name: value for name, value in options.items() if value is not None}
@@ -171,6 +177,12 @@ class _Request:
             accepted = ", ".join(spec.options) or "no options of its own"
             raise _invalid_config(f"`{'`, `'.join(unknown)}` does not apply to {spec.name}, which takes {accepted}")
         self.options: Dict[str, Any] = given
+        if self.task != "detect":
+            if refused := sorted(_DETECTOR_OPTIONS & set(self.onnx)):
+                raise _invalid_config(f"`{'`, `'.join(refused)}` is for detection models, and {weights} is a `{self.task}` model")
+            if spec.name == "deepstream" or spec.name == "folo" and int8:
+                what = "the box parser for DeepStream" if spec.name == "deepstream" else "int8 for folo"
+                raise _invalid_config(f"{what} is for detection models, and {weights} is a `{self.task}` model")
         self._check_precision(half, int8)
         self.half, self.int8 = half, int8
         for name, count in (("batch", batch), ("images", given.get("images"))):
@@ -179,12 +191,17 @@ class _Request:
         if not isinstance(given.get("split", ""), str):
             raise _invalid_config(f"split must be the name of a dataset split, got {given['split']!r}")
 
-        metadata = read_metadata(weights)
         self.classes = class_names(weights)
         config = json.loads(metadata.get("folo.config", "{}"))
+        network = config.get("detector", {}) if self.task != "detect" else config
         #: What raw outputs are decoded with.
-        self.decoding = {"strides": list(config.get("strides", _STRIDES)), "dfl_margin": config.get("dfl_margin", 0)}
-        self.imgsz = imgsz if imgsz is not None else int(metadata.get("folo.imgsz", "640"))
+        self.decoding = {"strides": list(network.get("strides", _STRIDES)), "dfl_margin": network.get("dfl_margin", 0)}
+        #: What a model card says about another task than detection.
+        self.about: Dict[str, Any] = {"task": self.task} if self.task != "detect" else {}
+        if self.task == "pose" and "kpt_shape" in config:
+            self.about["kpt_shape"] = config["kpt_shape"]
+        self.protos = int(config.get("num_protos", 32)) if self.task == "segment" else 0
+        self.imgsz = imgsz if imgsz is not None else int(metadata.get("folo.imgsz", config.get("imgsz", 640)))
         if not _is_strict_int(self.imgsz) or not 32 <= self.imgsz <= 8192 or self.imgsz % 32:
             raise _invalid_config(f"imgsz must be a multiple of 32 in 32..=8192, got {self.imgsz!r}")
         if spec.name == "folo":
@@ -275,10 +292,17 @@ class _Request:
         dtype, anchors = "float16" if self.onnx.get("half") else "float", sum((self.imgsz // s) ** 2 for s in self.decoding["strides"])
         count: Union[int, str] = "anchors" if self.onnx.get("dynamic_hw") else anchors
         inputs = (TensorSpec("images", dtype, (batch, 3, *size)),)
+        # What a task has for each box: the coefficients of its mask, or its keypoints.
+        own = self.protos or math.prod(self.about.get("kpt_shape", (0,)))
+        others: Tuple[TensorSpec, ...] = ()
+        if self.protos:
+            side: Tuple[Union[int, str], ...] = ("proto_height", "proto_width") if self.onnx.get("dynamic_hw") else (self.imgsz // 4,) * 2
+            others = (TensorSpec("proto_out", dtype, (batch, self.protos, *side)),)
         if self.onnx["decode"]:
-            return inputs, (TensorSpec("detections", dtype, (batch, count, 4 + len(self.classes))),)
-        channels = (("box_raw", 64), ("cls_raw", len(self.classes)))
-        return inputs, tuple(TensorSpec(name, dtype, (batch, n, count)) for name, n in channels)
+            name = "detections" if self.task == "detect" else "det_out"
+            return inputs, (TensorSpec(name, dtype, (batch, count, 4 + len(self.classes) + own)), *others)
+        channels = (("box_raw", 64), ("cls_raw", len(self.classes)), ("coef_raw" if self.protos else "kpt_raw", own))
+        return inputs, (*(TensorSpec(name, dtype, (batch, n, count)) for name, n in channels if n), *others)
 
     @property
     def tools(self) -> Tuple[Tool, ...]:
@@ -300,17 +324,25 @@ class _Request:
         options = {**self.options, **{k: self.onnx[k] for k in ("max_det",) if k in self.onnx}}
         return Job(
             work / "model.onnx", out, *specs, self.classes, self.half, self.int8, batch, end_to_end,
-            {"imgsz": self.imgsz, **{k: exported[k] for k in ("arch", "head") if k in exported}, **self.decoding}, options, self.tool(),
+            {"imgsz": self.imgsz, **{k: exported[k] for k in ("arch", "head") if k in exported}, **self.decoding, **self.about},
+            options, self.tool(),
         )
 
     def native_step(self, target: Path) -> ExportStep:
         kind = self.native_format
+        if self.task != "detect":
+            return ExportStep(f"export {kind} with the folo program", command=("folo", *self.export_flags(target)))
         options = "".join(f", {k}={v!r}" for k, v in sorted(self.onnx.items()))
         return ExportStep(f"export {kind} with FOLO", code=f"folo.export({str(self.weights)!r}, {kind!r}, {str(target)!r}{options})")
 
     @property
     def native_format(self) -> str:
         return "onnx" if self.format.name != "folo" else "folo-f16" if self.half else "folo"
+
+    def export_flags(self, target: Path) -> List[str]:
+        """The command that writes what the native library writes for detection models."""
+        flags = {"model": self.weights, "format": self.native_format, "output": target, **{k: v for k, v in self.onnx.items() if v is not False}}
+        return ["export", *build_flags("export", flags, cli="folo")]  # Only `False` would ask the program.
 
     def quantize_flags(self) -> List[str]:
         flags = {"model": self.weights, **self.options, "imgsz": self.imgsz, "output": self.output}
@@ -333,15 +365,31 @@ def export_model(
         return plan
     if request.format.name == "folo" and int8:
         return _quantize(request, verbose, cli)
+    if request.task != "detect":
+        find_cli(cli)
     if not plan.ready:
         raise FoloMissingToolError(
             f"exporting to {plan.format} needs {' or '.join(plan.missing)}, which is not installed here: {plan.install}",
             code="missing_tool",
         )
-    if request.format.driver is None:
-        request.output.parent.mkdir(parents=True, exist_ok=True)
-        return export_native(weights, request.native_format, request.output, lib=lib, **request.onnx)
-    return _convert(request, request.format.driver, verbose, lib)
+    request.output.parent.mkdir(parents=True, exist_ok=True)
+    if request.format.driver is not None:
+        return _convert(request, request.format.driver, verbose, lib, cli)
+    if request.task == "detect":
+        return _start(request, request.output, verbose, lib, cli)
+    # The program does not replace a file. So it writes next to it, and the file is moved into place.
+    with tempfile.TemporaryDirectory(prefix=".folo-export-", dir=request.output.parent) as folder:
+        made = Path(folder).absolute() / f"model{request.format.suffix}"
+        result = _start(request, made, verbose, lib, cli)
+        os.replace(made, request.output)
+    return ExportResult.from_dict({**result.raw_json, "path": str(request.output)})
+
+
+def _start(request: _Request, target: Path, verbose: bool, lib: Optional[PathLike], cli: Optional[PathLike]) -> ExportResult:
+    """Writes the ``.folo`` file, or the ONNX file that is the export or that a converter starts from."""
+    if request.task == "detect":
+        return export_native(request.weights, request.native_format, target, lib=lib, **request.onnx)
+    return ExportResult.from_dict(run_cli(request.export_flags(target), cli=find_cli(cli), verbose=verbose)[-1])
 
 
 def _plan(request: _Request, cli: Optional[PathLike]) -> ExportPlan:
@@ -356,7 +404,7 @@ def _plan(request: _Request, cli: Optional[PathLike]) -> ExportPlan:
         steps = (request.native_step(job.onnx), *spec.driver(job))
     tools, install = request.tools, _TENSORRT_INSTALL if request.tools is _TENSORRT_TOOLS else spec.install
     missing = () if not tools or any(t.available for t in tools) else tuple(map(str, tools))
-    if spec.name == "folo" and request.int8:
+    if spec.name == "folo" and request.int8 or request.task != "detect":
         try:
             find_cli(cli)
         except FoloCliNotFoundError as exc:
@@ -371,13 +419,14 @@ def _quantize(request: _Request, verbose: bool, cli: Optional[PathLike]) -> Expo
     return _result(request, {**record, "fused": True}, (request.output,), start)
 
 
-def _convert(request: _Request, driver: Callable[[Job], List[ExportStep]], verbose: bool, lib: Optional[PathLike]) -> ExportResult:
+def _convert(
+    request: _Request, driver: Callable[[Job], List[ExportStep]], verbose: bool, lib: Optional[PathLike], cli: Optional[PathLike],
+) -> ExportResult:
     spec, output, start = request.format, request.output, time.perf_counter()
-    output.parent.mkdir(parents=True, exist_ok=True)
     # Next to the output, so that finished files move into place in one step and a failure leaves nothing behind.
     with tempfile.TemporaryDirectory(prefix=".folo-export-", dir=output.parent) as folder:
         work = Path(folder).absolute()  # Relative before Python 3.12, and a converter may run in another folder.
-        exported = export_native(request.weights, "onnx", work / "model.onnx", lib=lib, **request.onnx)
+        exported = _start(request, work / "model.onnx", verbose, lib, cli)
         out = work / "out" / output.name
         (out if spec.is_folder else out.parent).mkdir(parents=True)
         specs = tensor_specs(exported.raw_json)
