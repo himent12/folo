@@ -179,3 +179,21 @@ fn class_shares(mask: &ClassMask, names: &[String]) -> Vec<ClassShare> {
     all.sort_by_key(|c| std::cmp::Reverse(c.pixels));
     all
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classes_come_by_size_and_equal_ones_by_id() {
+        let names = ["a", "b", "c", "d"].map(String::from);
+        // Class 3 is absent, and 255 is no class.
+        let mask = ClassMask::from_raw(4, 2, vec![2, 1, 2, 1, 0, 255, 255, 255]).unwrap();
+        let share =
+            |class, name: &str, pixels, fraction| ClassShare { class, name: name.into(), pixels, fraction };
+        assert_eq!(
+            class_shares(&mask, &names),
+            [share(1, "b", 2, 0.25), share(2, "c", 2, 0.25), share(0, "a", 1, 0.125)]
+        );
+    }
+}

@@ -253,11 +253,13 @@ fn json_of_results_and_of_the_model() {
 #[test]
 fn scores_that_are_no_numbers_are_an_error() {
     let m = new_model(&street_v1(), 23);
-    assert_eq!(fill_named(&m, f32::INFINITY, |name| name == "decoder.out.bias"), 1);
-    let bytes = save_to_bytes("wasm-semseg", "inf.folo", |p| m.save(p).unwrap());
-    let error =
-        try_predict(&Picture::new(40, 30), &semsegmenter(bytes, BackendChoice::Cpu), "{}").unwrap_err();
-    assert_eq!(error, "the network's scores are not finite numbers");
+    for bad in [f32::INFINITY, f32::NAN] {
+        assert_eq!(fill_named(&m, bad, |name| name == "decoder.out.bias"), 1);
+        let bytes = save_to_bytes("wasm-semseg", "bad.folo", |p| m.save(p).unwrap());
+        let error =
+            try_predict(&Picture::new(40, 30), &semsegmenter(bytes, BackendChoice::Cpu), "{}").unwrap_err();
+        assert_eq!(error, "the network's scores are not finite numbers", "{bad}");
+    }
 }
 
 #[test]
