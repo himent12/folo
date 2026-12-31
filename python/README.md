@@ -12,7 +12,8 @@ Full documentation: [docs/PYTHON.md](../docs/PYTHON.md).
 # 1. Build the native shared library once
 cargo build --release -p folo-ffi
 
-# 2. For training, validation, videos, downloads and int8 weights, build the folo program too
+# 2. For training, validation, videos, downloads, int8 weights, and exports of segmentation and pose models,
+#    build the folo program too
 cargo build --release -p folo-cli
 
 # 3. Install the pure-Python package in editable mode (or set PYTHONPATH=python)

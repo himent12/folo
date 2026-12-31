@@ -20,7 +20,7 @@ from ._ffi import PathLike, _is_strict_int, _require_bool
 from ._images import FileImageSource, normalize_source, runs_no_user_code
 from ._weights import engine_card, exported_format
 from .errors import (
-    FoloDeviceNotFoundError, FoloError, FoloInvalidImageError, FoloIoError, FoloMissingToolError, FoloStatus,
+    FoloDeviceNotFoundError, FoloError, FoloInvalidImageError, FoloIoError, FoloMissingToolError, FoloNotSupportedError, FoloStatus,
     _invalid_config, _status_error,
 )
 from .types import DetectionBox, DetectorInfo, EffectiveInference, PredictionResult, Timing
@@ -143,6 +143,8 @@ def _file_card(path: Path) -> Card:
     """The card that :meth:`folo.Folo.export` writes for a format whose own files do not describe the model."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if (task := data.get("task", "detect")) != "detect":
+            raise _status_error(FoloStatus.NOT_SUPPORTED, f"{path} describes a {task} model: only detection models run here")
         tensors = {str(output["name"]): str(output["tensor"]) for output in data["outputs"]}
         final = _require_bool(data["end_to_end"], name="end_to_end")
         size = data.get("imgsz")
@@ -151,6 +153,8 @@ def _file_card(path: Path) -> Card:
             "o2o" if final else str(data.get("head", "")), "box_raw" in tensors.values(), data.get("strides"), data.get("dfl_margin"),
             tensors=tensors, metadata=data,
         )
+    except FoloNotSupportedError:
+        raise
     except (ValueError, LookupError, TypeError, AttributeError, FoloError) as exc:
         raise _bad_model(path, f"is not the model card of a FOLO export: {exc!r}") from exc
 
