@@ -122,7 +122,7 @@ define_value_enums! {
     }
     /// Optimizer.
     pub enum OptimizerArg {
-        Auto => "MuSGD for CNN runs (`auto` rule 7: lr0 0.012 on folo2-* from scratch, 0.01 otherwise), and AdamW (lr0 5e-4, wd 0.05, LLRD 0.85) on ViT-backbone folo2-* runs (docs/MODEL.md §8.2).",
+        Auto => "MuSGD for CNN runs (`auto` rule 7: lr0 0.012 on folo2-* from scratch, 0.01 otherwise), and AdamW (lr0 5e-4, wd 0.05, LLRD 0.85) on folo2-* runs with a ViT or ConvNeXt backbone (docs/MODEL.md §8.2).",
         Sgd => "SGD with Nesterov momentum.",
         Adamw => "AdamW.",
         Musgd => "MuSGD: SGD plus a Muon (orthogonalised momentum) update on conv weights (docs/MODEL.md §8.2).",
@@ -131,7 +131,8 @@ define_value_enums! {
     pub enum RecipeArg [Default] {
         #[default] Standard => "Default unified training recipe (folo-* and folo2-*).",
         Frontier => "Zero-teacher FOLO v2 CNN frontier recipe (Looped-FDR, mHC neck, IoU head, FullPAD, sparse refiner + CDN, MAL, GoLSD, STAL, LSJ, multi-scale, Power EMA, cosine LR; folo2-* only).",
-        Vit => "Zero-teacher FOLO v2 ViT+STA frontier recipe (Frontier + scale-matched ViT backbone, gradient checkpointing, and auto AdamW + LLRD; folo2-* only).",
+        Vit => "Zero-teacher FOLO v2 ViT+STA frontier recipe (Frontier + scale-matched ViT backbone, Rich-STA detail refinement, gradient checkpointing, and auto AdamW + LLRD; folo2-* only).",
+        #[value(name = "convnext")] ConvNeXt => "Zero-teacher FOLO v2 ConvNeXt recipe (Frontier + scale-matched ConvNeXt backbone, gradient checkpointing, and auto AdamW + LLRD; folo2-* only).",
     }
     /// Learning-rate decay schedule (`folo train --lr-schedule`).
     pub enum LrScheduleArg {
@@ -149,7 +150,7 @@ define_value_enums! {
 }
 impl_enum_from!(CacheArg => folo_data::CacheMode { None, Ram });
 impl_enum_from!(OptimizerArg => folo_vision::train::OptimizerChoice { Auto, Sgd, Adamw, Musgd });
-impl_enum_from!(RecipeArg => folo_vision::train::TrainRecipe { Standard, Frontier, Vit });
+impl_enum_from!(RecipeArg => folo_vision::train::TrainRecipe { Standard, Frontier, Vit, ConvNeXt });
 impl_enum_from!(OptimizerArg => folo_api::Optimizer { Auto, Sgd, Adamw, Musgd });
 impl_enum_from!(LrScheduleArg => folo_vision::train::LrScheduleKind { Linear, Cosine, Wsd, OneCycle, CosineRestarts });
 impl_enum_from!(WeightsCondenseDtypeArg => folo_core::DType { F32, F16 });
@@ -218,7 +219,7 @@ define_args! {
         @opt(data: String, "Dataset: a folder (YOLO, COCO or Pascal VOC), data.yaml, COCO .json or VOC .xml."),
         @enum_def(format: FormatArg = FormatArg::Auto, "Format of --data: auto (detect from the files), or yolo / coco / voc for a folder that has multiple."),
         @arg(model: String, [long, visible_alias = "arch", default_value = "folo-n"], "Architecture for training from scratch (folo-n through folo-x or folo2-n through folo2-x).\nUse --weights for published models. A local .folo file also starts a fine-tune."),
-        @arg(recipe: RecipeArg, [long, value_enum, default_value_t = RecipeArg::Standard, conflicts_with_all = ["cloud", "resume"]], "Zero-teacher training recipe: standard (default), frontier (FOLO v2 CNN breakthrough recipe), or vit\n(Frontier + scale-matched ViT+STA backbone with automatic AdamW + LLRD). Explicit flags and `--set`\noverride any recipe field."),
+        @arg(recipe: RecipeArg, [long, value_enum, default_value_t = RecipeArg::Standard, conflicts_with_all = ["cloud", "resume"]], "Zero-teacher training recipe: standard (default), frontier (FOLO v2 CNN breakthrough recipe), vit or\nconvnext (Frontier + a scale-matched ViT+STA or ConvNeXt backbone with automatic AdamW + LLRD). Explicit flags\nand `--set` override any recipe field."),
         @arg(weights: Option<String>, [long, conflicts_with = "model"], "Start from these weights (transfer learning; the architecture is theirs): a .folo file (local training) or a\nmodel id / published name in the store such as folo-n (`folo weights list`; download with `folo weights pull`)."),
         @arg(teacher: Option<String>, [long, conflicts_with = "cloud"], "Distil from this frozen teacher (docs/MODEL.md §8.9): a .folo file, a published name such as folo-s,\nor a comma-separated list of teachers (`path1.folo,path2.folo`) for multi-teacher logit ensembling\n(equal-weight by default, or weighted via `--set distill.teacher_weights=[w1,w2,...]`),\nwith the student's classes, reg_max and strides. Starts with distill.cls_gain 0.5, distill.dfl_gain 1.5,\nand distill.temperature 4; change them with --set distill.<key>=<value>."),
         @arg(vfm_dir: Option<String>, [long = "vfm-dir", value_name = "PATH[,PATH2]", conflicts_with = "cloud"], "Precomputed Vision Foundation Model (VFM) `.fvfm` feature bank directory (or comma-separated list of\ndirectories sharing `(grid_h, grid_w, channels)`) for P3/P4/P5 cosine and raw P5 patch affinity distillation (docs/MODEL.md §8.9).\nWorks with or without --teacher. Override the defaults with --set distill.vfm_gain=1.0,\n--set distill.vfm_p4_gain=0, --set distill.vfm_p3_gain=0 and --set distill.vfm_rel_gain=0."),

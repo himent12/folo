@@ -281,7 +281,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="licence of the --checkpoint file, stored in the metadata (default: unknown)",
     )
     p.add_argument(
-        "--scale", choices=tuple(vit.SCALE_ROWS_V2_SPEC3), help="folo2 scale stored in the metadata"
+        "--scale", choices=tuple(vit.SCALE_ROWS_V2_SPEC3), help="folo2 scale that `folo train --weights` builds"
     )
     p.add_argument("--num-classes", type=int, default=80, help="class count stored in the metadata")
     p.add_argument("--imgsz", type=int, default=640, help="image size stored in the metadata")

@@ -12,7 +12,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError as err:  # `wheels.yml` runs this folder without NumPy; the engine job of `ci.yml` has it
+    raise unittest.SkipTest("needs NumPy") from err
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:

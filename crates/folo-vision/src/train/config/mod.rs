@@ -290,6 +290,13 @@ pub struct TrainConfig {
     /// `"dinov2_b_reg4"`, `"dinov2_l_reg4"`, or `"vit_t"`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_vit_backbone: Option<String>,
+    /// FOLO v2 only: override `FoloV2Config::convnext_backbone` (`"convnext_t"`, `"convnext_s"`, or
+    /// `"convnext_b"`) when `Some`. Excludes `v2_vit_backbone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_convnext_backbone: Option<String>,
+    /// FOLO v2 only: override `FoloV2Config::sta_rich` (Rich-STA refinement of the ViT detail stream) when `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_sta_rich: Option<bool>,
     /// FOLO v2 only: override `FoloV2Config::sparse_refine_k` (`0` or `16..=512`) when `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_sparse_refine_k: Option<usize>,
@@ -350,7 +357,7 @@ pub struct TrainConfig {
     /// `0.0` disables with zero overhead and is omitted from serialized JSON).
     #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
     pub repeat_factor_t: f32,
-    /// Opt-in per-block gradient checkpointing for `VitStaBackbone` during training (default `false`;
+    /// Opt-in per-block gradient checkpointing for ViT and ConvNeXt backbones during training (default `false`;
     /// omitted from serialized JSON when `false`, no-op on CNN / v1 models, never saved in inference config).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grad_checkpoint: bool,
@@ -523,6 +530,8 @@ impl Default for TrainConfig {
             v2_fdr_cls_ctx: None,
             v2_fdr_edge_sample: None,
             v2_vit_backbone: None,
+            v2_convnext_backbone: None,
+            v2_sta_rich: None,
             v2_sparse_refine_k: None,
             v2_sparse_refine_layers: None,
             v2_sparse_refine_iter: None,
@@ -725,12 +734,15 @@ impl TrainConfig {
         self.resolve_optimizer(n_train, num_classes).to_api(self, accumulate, spe as u64)
     }
 
-    /// Whether `optimizer: auto` resolves to the ViT AdamW + LLRD rule (`auto_rule >= 7`, docs/MODEL.md §8.2).
+    /// Whether `optimizer: auto` resolves to the AdamW + LLRD rule that ViT and ConvNeXt backbones share
+    /// (`auto_rule >= 7`, docs/MODEL.md §8.2).
     pub fn uses_auto_vit(&self) -> bool {
-        self.optimizer == OptimizerChoice::Auto && self.auto_rule >= 7 && self.v2_vit_backbone.is_some()
+        self.optimizer == OptimizerChoice::Auto
+            && self.auto_rule >= 7
+            && (self.v2_vit_backbone.is_some() || self.v2_convnext_backbone.is_some())
     }
 
-    /// Effective `(backbone_lr_scale, backbone_layer_decay)` after applying `auto` rule 7 ViT defaults.
+    /// Effective `(backbone_lr_scale, backbone_layer_decay)` after applying the `auto` rule 7 defaults of ViT and ConvNeXt runs.
     ///
     /// Explicit user overrides (including explicit `1.0` when `backbone_lr_explicit` is set) are preserved verbatim.
     pub fn resolved_backbone_lr(&self) -> (f64, f64) {

@@ -16,6 +16,7 @@ mod v2_fdr_mhc;
 mod v2_frontier;
 mod v2_frontier_f16;
 mod v2_frontier_lut1;
+mod v2_multiscale;
 mod v2_vit_sta;
 mod v2_vit_sta_flagship;
 mod v2_vit_sta_grad_ckpt;

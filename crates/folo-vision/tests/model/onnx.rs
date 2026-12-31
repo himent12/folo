@@ -13,7 +13,10 @@ use folo_vision::export::onnx::{
     DynamicAxes, OnnxExport, OnnxOptions, export_detector, export_detector_with_axes, export_file,
     export_file_with_axes, export_projected, export_projected_file, export_v2, export_v2_with_axes,
 };
-use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, WsQARepConv3x3};
+use folo_vision::model::blocks::Init;
+use folo_vision::model::v2::{
+    ConvNeXtBackbone, ConvNeXtSpec, DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2, V2Backbone, WsQARepConv3x3,
+};
 use folo_vision::model::{Detector, HeadOutput};
 use folo_vision::nms::topk_detections;
 use serde_json::{Value, json};
@@ -618,5 +621,57 @@ fn dynamic_axes_and_v2_match_folo_in_onnxruntime() {
     v2_ckpt.set_head_mode(HeadMode::O2m).unwrap();
     push_v2_exp(&mut cases, &v2_ckpt, "v2-projected", &exp, &raw, &v2_xs[..2]);
 
+    run_onnx_check(&py, &dir, cases);
+}
+
+/// `folo2-n` with a ConvNeXt backbone of the published layout, but small, so that the test files stay small.
+fn small_convnext_v2(seed: u64) -> FoloV2Model {
+    let cfg = v2_cfg("n", 5).with_convnext_backbone(Some("convnext_t".into()));
+    let mut m = v2_model(cfg, Some(seed));
+    let mut rng = CoreRng::seed(seed + 1);
+    let spec = ConvNeXtSpec { name: "custom", dims: [8, 16, 24, 32], depths: [1, 1, 3, 1] };
+    let widths = m.backbone.as_convnext().unwrap().out_channels;
+    let backbone = ConvNeXtBackbone::new(spec, 3, widths, &mut Init::new(&mut rng)).unwrap();
+    for blk in backbone.stages.iter().flat_map(|s| s.items()) {
+        init::copy_(&blk.gamma, &Tensor::rand_uniform([blk.dim], 0.2, 0.6, &mut rng)).unwrap();
+    }
+    m.backbone = V2Backbone::ConvNeXt(Box::new(backbone));
+    randomize_bn_params(&m, seed + 2, (0.4, 0.5), (-0.1, 0.1));
+    m.fuse().unwrap();
+    m
+}
+
+#[test]
+fn convnext_backbone_matches_folo_in_onnxruntime() {
+    let (m, dir) = (small_convnext_v2(81), TestDir::new("vision-onnx-convnext"));
+    let raw = OnnxOptions::new(128);
+    let exp = m.to_onnx_with_axes(&raw, DynamicAxes::ALL).unwrap();
+    assert_eq!(exp.metadata["folo.v2.convnext_backbone"], "convnext_t");
+    // One LayerNorm in the stem, the three downsamplers, the six blocks and at the end.
+    assert_eq!(exp.ops.iter().filter(|op| *op == "Sqrt").count(), 11);
+    let vit = v2_model(v2_cfg("n", 5).with_vit_backbone(Some("vit_t".into())), Some(83));
+    assert!(matches!(vit.to_onnx_with_axes(&raw, DynamicAxes::ALL), Err(Error::Unsupported(_))));
+
+    let Some(py) = onnx_python() else {
+        assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is no ONNX Python");
+        eprintln!("skipped: no ONNX Python");
+        return;
+    };
+    let xs = [rand_img_tensor(1, 128, 128, 84), rand_img_tensor(2, 64, 96, 85)];
+    let mut cases = Vec::new();
+    for (name, half, decode, axes) in [
+        ("cnx-f32-raw-static", false, false, DynamicAxes::STATIC),
+        ("cnx-f16-raw-static", true, false, DynamicAxes::STATIC),
+        ("cnx-f32-decoded-dyn-all", false, true, DynamicAxes::ALL),
+        ("cnx-f16-decoded-dyn-all", true, true, DynamicAxes::ALL),
+    ] {
+        let opts = OnnxOptions { half, decode, ..raw.clone() };
+        let exp = m.to_onnx_with_axes(&opts, axes).unwrap();
+        let xs = if axes == DynamicAxes::STATIC { &xs[..1] } else { &xs[..] };
+        push_case(&mut cases, &dir, name, &exp, &opts, xs, |i, x| {
+            let _g = no_grad();
+            ref_v2(&m.forward(x).unwrap(), decode, opts.max_det, &dir, &format!("{name}-{i}"))
+        });
+    }
     run_onnx_check(&py, &dir, cases);
 }

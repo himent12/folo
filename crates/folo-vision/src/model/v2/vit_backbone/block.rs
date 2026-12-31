@@ -5,9 +5,12 @@ use std::sync::Arc;
 use folo_core::{DType, Tensor};
 use folo_nn::{Error, Forward, LayerNorm, Linear, Module, Result, TensorKind};
 
+use super::super::token_ops::{
+    TokenFusion, align_input_dtype, gelu_mlp_residual, layer_norm_f32, layerscale_add, layerscale_add_fused,
+};
 use super::super::{linear_no_bias_gpu, to_dtype_if_needed, to_f32};
 use super::window::{WindowMaskCache, WindowPlan, cached_window_mask, new_window_mask_cache};
-use super::{VIT_LAYERSCALE_INIT, VIT_NORM_EPS, align_input_dtype, layer_norm_f32};
+use super::{VIT_LAYERSCALE_INIT, VIT_NORM_EPS};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
 
@@ -231,22 +234,9 @@ impl VitBlock {
             )));
         }
         let scale = (self.head_dim() as f64).powf(-0.5) as f32;
-        let lin =
-            |layer: &Linear, inp: &Tensor| layer.forward(&align_input_dtype(inp, layer.weight.dtype())?);
-        let res_scale = |base: &Tensor, delta: &Tensor, ls: &Tensor| -> Result<Tensor> {
-            Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-                base.add(&delta.mul(&to_f32(ls.clone())?.reshape([1, 1, c])?)?)
-            })?)
-        };
-
         let wp = WindowPlan::resolve(gh, gw, self.window_size);
-        let slots = folo_gpu::effective_storage_slots(x.device()).unwrap_or(0);
-        let (fuse_attn, fuse_nr, fuse_add, fuse_act) = (
-            !in_checkpoint || slots >= 8,
-            !in_checkpoint || slots >= 9,
-            !in_checkpoint || slots >= 7,
-            !in_checkpoint || slots >= 5,
-        );
+        let fuse = TokenFusion::of(x.device(), in_checkpoint);
+        let fuse_attn = fuse.attn;
         let padded = wp.is_padded() && !wp.is_global();
         // In training, the fused attention also adds the `qkv` bias and sums its gradient. Both passes of a checkpoint
         // must do so: `Linear` rounds an `F32` bias to `F16` before it adds, the fused split only afterwards.
@@ -342,18 +332,7 @@ impl VitBlock {
         })?;
 
         let gpu_fused = x.device().is_gpu() && x.dtype() == DType::F32;
-        let finish_res = |base: &Tensor, d: Tensor, b: Option<&Tensor>, ls: &Tensor| -> Result<Tensor> {
-            if fuse_add && let Some(y) = folo_gpu::try_gated_residual_add(base, &d, b, Some(ls), DType::F32)?
-            {
-                return Ok(y);
-            }
-            let d32 = match b {
-                Some(b) => folo_core::with_autocast(false, || to_f32(d)?.add(&to_f32(b.clone())?))?,
-                None => to_f32(d)?,
-            };
-            res_scale(base, &d32, ls)
-        };
-        let (t1, fc1_in) = if gpu_fused && (fuse_nr || fuse_add) {
+        let (t1, fc1_in) = if gpu_fused && (fuse.norm_res || fuse.add) {
             let (proj_d, proj_b) =
                 linear_no_bias_gpu(&self.proj, &align_input_dtype(&attn, self.proj.weight.dtype())?)?;
             // Keep `n2` in `F32` under active AMP (matching `align_input_dtype`) so `fc1` backward
@@ -361,7 +340,7 @@ impl VitBlock {
             let active_ac =
                 folo_core::autocast_dtype().is_some() && folo_core::backend::computes_f16(x.device());
             let n2_dt = if active_ac { DType::F32 } else { self.fc1.weight.dtype() };
-            if fuse_nr
+            if fuse.norm_res
                 && let Some((Some(t1_f), n2_f)) = folo_gpu::try_norm_residual_affine(
                     x,
                     &proj_d,
@@ -376,36 +355,17 @@ impl VitBlock {
             {
                 (t1_f, n2_f)
             } else {
-                let t1 = finish_res(x, proj_d, proj_b, &self.ls1)?;
+                let t1 = layerscale_add_fused(x, proj_d, proj_b, &self.ls1, fuse.add)?;
                 let n2 = align_input_dtype(&layer_norm_f32(&self.norm2, &t1)?, self.fc1.weight.dtype())?;
                 (t1, n2)
             }
         } else {
-            let t1 = res_scale(x, &to_f32(lin(&self.proj, &attn)?)?, &self.ls1)?;
+            let proj = self.proj.forward(&align_input_dtype(&attn, self.proj.weight.dtype())?)?;
+            let t1 = layerscale_add(x, &to_f32(proj)?, &self.ls1)?;
             let n2 = align_input_dtype(&layer_norm_f32(&self.norm2, &t1)?, self.fc1.weight.dtype())?;
             (t1, n2)
         };
-        let h = if x.device().is_gpu() && fuse_act {
-            let (fc1_d, fc1_b) = linear_no_bias_gpu(&self.fc1, &fc1_in)?;
-            if let Some(y) = folo_gpu::try_bias_act(&fc1_d, fc1_b, folo_gpu::BiasAct::Gelu, attn_dt)? {
-                y
-            } else {
-                let pre = match fc1_b {
-                    Some(b) if fc1_d.dtype() == b.dtype() => fc1_d.add(b)?,
-                    Some(b) => folo_core::with_autocast(false, || to_f32(fc1_d)?.add(&to_f32(b.clone())?))?,
-                    None => fc1_d,
-                };
-                to_dtype_if_needed(pre, attn_dt)?.gelu()?
-            }
-        } else {
-            to_dtype_if_needed(self.fc1.forward(&fc1_in)?, attn_dt)?.gelu()?
-        };
-        if gpu_fused && fuse_add {
-            let (fc2_d, fc2_b) =
-                linear_no_bias_gpu(&self.fc2, &align_input_dtype(&h, self.fc2.weight.dtype())?)?;
-            return finish_res(&t1, fc2_d, fc2_b, &self.ls2);
-        }
-        res_scale(&t1, &to_f32(lin(&self.fc2, &h)?)?, &self.ls2)
+        gelu_mlp_residual(&t1, &fc1_in, (&self.fc1, &self.fc2, &self.ls2), attn_dt, fuse)
     }
 }
 

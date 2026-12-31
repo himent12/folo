@@ -16,10 +16,32 @@ fn block_index(path: &str) -> Option<usize> {
     index.parse().ok()
 }
 
+/// The block index that sets the number of LR layers: a top-level ViT block or a block of ConvNeXt's long stage.
+fn depth_block_index(path: &str) -> Option<usize> {
+    block_index(path.strip_prefix("cnx_stage2.").unwrap_or(path))
+}
+
+/// (parameter depth, final depth) of a ConvNeXt parameter in the layout of the ConvNeXt authors: stem, stage 0 and
+/// stage 1 take one layer each, every three blocks of stage 2 share one, and stage 3 takes the last backbone layer.
+/// The final norm and the laterals train at the full backbone rate.
+fn convnext_param_depth(path: &str, stage2_blocks: usize) -> (usize, usize) {
+    let stage3 = 3 + stage2_blocks.div_ceil(3);
+    let depth = match path.split('.').next().unwrap_or_default() {
+        "cnx_stem" => 0,
+        "cnx_stage0" => 1,
+        "cnx_down1" | "cnx_stage1" => 2,
+        "cnx_down2" => 3,
+        "cnx_stage2" => 3 + depth_block_index(path).unwrap_or(0) / 3,
+        "cnx_down3" | "cnx_stage3" => stage3,
+        _ => stage3 + 1,
+    };
+    (depth, stage3 + 1)
+}
+
 /// Zero-based (parameter depth, final depth). Only top-level ViT blocks count, never e.g. PSA blocks.
-fn backbone_param_depth(name: &str, max_vit_blocks: usize) -> Option<(usize, usize)> {
+fn backbone_param_depth(name: &str, blocks: usize) -> Option<(usize, usize)> {
     let path = backbone_path(name)?;
-    let last = max_vit_blocks + 1;
+    let last = blocks + 1;
     Some(match path.split('.').next()? {
         "stem" | "down2" | "stage2" => (0, 4),
         "down3" | "stage3" => (1, 4),
@@ -30,6 +52,7 @@ fn backbone_param_depth(name: &str, max_vit_blocks: usize) -> Option<(usize, usi
         "patch_embed" | "pos_embed" | "register_tokens" | "cls_token" => (0, last),
         "norm" => (last, last),
         s if s.starts_with("sta_") => (last, last),
+        s if s.starts_with("cnx_") => convnext_param_depth(path, blocks),
         _ => (block_index(path)? + 1, last),
     })
 }
@@ -44,7 +67,7 @@ pub(super) fn split_groups(groups: Vec<ParamGroup>, scale: f64, decay: f64) -> V
         groups
             .iter()
             .flat_map(|g| &g.params)
-            .filter_map(|(n, _)| block_index(backbone_path(n)?))
+            .filter_map(|(n, _)| depth_block_index(backbone_path(n)?))
             .max()
             .map_or(0, |i| i + 1)
     };
@@ -125,6 +148,33 @@ mod tests {
         assert_eq!(backbone_param_depth("backbone.psa.block0.attn.weight", 12), Some((4, 4)));
         for name in ["head.block0.weight", "backbone.unknown.block0.weight", "backbone.block0x.weight"] {
             assert_eq!(backbone_param_depth(name, 12), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn convnext_depth_follows_the_stages_and_groups_the_long_stage_by_three() {
+        for (stage2, last) in [(9, 7), (27, 13)] {
+            let mut expected = vec![
+                ("backbone.cnx_stem.conv.weight".to_string(), 0),
+                ("backbone.cnx_stem.norm.weight".into(), 0),
+                ("backbone.cnx_stage0.block2.gamma".into(), 1),
+                ("backbone.cnx_down1.conv.weight".into(), 2),
+                ("backbone.cnx_stage1.block0.dwconv.weight".into(), 2),
+                ("backbone.cnx_down2.norm.weight".into(), 3),
+                ("backbone.cnx_down3.conv.weight".into(), last - 1),
+                ("backbone.cnx_stage3.block2.pwconv1.weight".into(), last - 1),
+                ("backbone.cnx_norm.weight".into(), last),
+                ("backbone.cnx_p2.conv.weight".into(), last),
+            ];
+            expected.extend((0..stage2).map(|j| (format!("backbone.cnx_stage2.block{j}.gamma"), 3 + j / 3)));
+            let params = expected.iter().map(|(n, _)| (n.clone(), folo_core::Tensor::zeros([1]))).collect();
+            let groups = split_groups(vec![ParamGroup::new("decay", params).lr(1.0)], 0.5, 0.85);
+            for (name, depth) in expected {
+                assert_eq!(backbone_param_depth(&name, stage2), Some((depth, last)), "{name}");
+                let g = groups.iter().find(|g| g.params.iter().any(|(n, _)| n == &name)).unwrap();
+                let want = 0.5 * 0.85_f64.powi((last - depth) as i32);
+                assert!((g.base_lr - want).abs() < 1e-12, "{name}: {} vs {want}", g.base_lr);
+            }
         }
     }
 

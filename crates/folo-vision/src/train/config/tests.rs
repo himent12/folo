@@ -552,7 +552,7 @@ fn train_recipes_expand_validate_and_reject_v1_frontier_or_vit() {
         );
     }
     for v1 in ["folo-n", "folo-s", "folo-m", "folo-l", "folo-x"] {
-        for recipe in [TrainRecipe::Frontier, TrainRecipe::Vit] {
+        for recipe in [TrainRecipe::Frontier, TrainRecipe::Vit, TrainRecipe::ConvNeXt] {
             let err = TrainConfig::for_recipe(v1, recipe).unwrap_err().to_string();
             assert!(err.contains("folo2"), "{v1} {recipe}: {err}");
         }
@@ -627,5 +627,40 @@ fn train_recipes_expand_validate_and_reject_v1_frontier_or_vit() {
         assert_eq!(v.resolve_optimizer(20_000, 80).kind, OptimKind::AdamW);
         assert_eq!(v.resolved_backbone_lr(), (0.5, 0.85));
         assert!(v.distill.is_none());
+        assert_eq!((v.v2_sta_rich, f.v2_sta_rich), (Some(true), None));
+
+        let c = TrainConfig::for_recipe(&arch, TrainRecipe::ConvNeXt).unwrap();
+        c.validate().unwrap();
+        let want = match scale {
+            "l" => "convnext_s",
+            "x" => "convnext_b",
+            _ => "convnext_t",
+        };
+        assert_eq!((c.v2_convnext_backbone.as_deref(), c.v2_vit_backbone.as_deref()), (Some(want), None));
+        assert_eq!(c.resolve_optimizer(20_000, 80).kind, OptimKind::AdamW);
+        assert_eq!(c.resolved_backbone_lr(), (0.5, 0.85));
+        // Except for the backbone, the ConvNeXt recipe is the ViT recipe.
+        let swapped = TrainConfig { v2_convnext_backbone: None, v2_vit_backbone: Some(want_vit.into()), ..c };
+        assert_eq!(TrainConfig { v2_sta_rich: Some(true), ..swapped }, v);
+
+        // Every backbone listed for the scale is valid, and the first one is the default.
+        let choices = TrainRecipe::vit_backbones_for_scale(scale).unwrap();
+        assert_eq!(choices[0], want_vit);
+        assert_eq!(choices.contains(&"dinov2_b_reg4"), matches!(scale, "l" | "x"));
+        for name in choices {
+            TrainConfig { v2_vit_backbone: Some((*name).into()), ..v.clone() }.validate().unwrap();
+        }
     }
+    assert_eq!("convnext".parse::<TrainRecipe>().unwrap(), TrainRecipe::ConvNeXt);
+    assert!(TrainRecipe::vit_backbones_for_scale("q").is_err());
+    assert!(TrainRecipe::convnext_backbone_for_scale("q").is_err());
+
+    let bad = |edit: fn(&mut TrainConfig)| {
+        let mut cfg = TrainConfig::for_recipe("folo2-l", TrainRecipe::ConvNeXt).unwrap();
+        edit(&mut cfg);
+        assert!(cfg.validate().is_err(), "{cfg:?}");
+    };
+    bad(|c| c.v2_convnext_backbone = Some("convnext_l".into()));
+    bad(|c| c.v2_vit_backbone = Some("dinov2_s".into()));
+    bad(|c| c.v2_sta_rich = Some(true));
 }

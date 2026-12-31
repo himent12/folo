@@ -10,8 +10,10 @@
 
 pub mod aifi;
 pub mod area_attn;
+mod backbone;
 pub mod blocks;
 pub mod config;
+pub mod convnext_backbone;
 pub mod fdr;
 pub mod head;
 mod io;
@@ -22,6 +24,7 @@ pub mod mhc;
 mod output;
 pub mod sparse_refine;
 mod stage2;
+mod token_ops;
 pub mod vit_backbone;
 
 use std::sync::Arc;
@@ -41,10 +44,14 @@ use crate::model::{
 
 pub use aifi::{AifiBlock, build_2d_sincos_pe_vec, default_aifi_heads};
 pub use area_attn::{AreaAttentionBlock, DEFAULT_AREA_ATTN_AREAS, default_area_heads, effective_areas};
+pub use backbone::{BackboneV2, V2Backbone};
 pub use blocks::{
     FoloBlock, FullPadGate, HyperContext, QARepBranches, StemV2, WsQARepConv3x3, space_to_depth_2x2,
 };
 pub use config::{FoloV2Config, MAL_CLS_BIAS_PRIOR, ScalingV2};
+pub use convnext_backbone::{
+    CONVNEXT_LAYERSCALE_INIT, CONVNEXT_NORM_EPS, ConvNeXtBackbone, ConvNeXtBlock, ConvNeXtSpec, PatchConv,
+};
 pub use fdr::{FdrStepFilm, LoopedFdrHead, fdr_edge_sample, fdr_summary};
 pub use head::{
     BoxBranchV2, ClsBranchV2, CrossKdFeatures, HeadLevelV2, LazyAlignHead, O2oClsLevel, PeakSuppress,
@@ -62,8 +69,8 @@ pub use sparse_refine::{
 };
 pub use stage2::Stage2V2;
 pub use vit_backbone::{
-    V2Backbone, VIT_LAYERSCALE_INIT, VIT_NORM_EPS, VitBackboneSpec, VitBlock, VitStaBackbone,
-    build_bilinear_matrix_1d, build_window_attn_mask, resolve_window_grid,
+    RichSta, RichStaBlock, RichStaInject, VIT_LAYERSCALE_INIT, VIT_NORM_EPS, VitBackboneSpec, VitBlock,
+    VitStaBackbone, build_bilinear_matrix_1d, build_window_attn_mask, resolve_window_grid,
 };
 
 pub(super) fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> {
@@ -155,43 +162,6 @@ pub(super) fn active_attn_dtype(dev: Device, out_dtype: DType) -> DType {
     }
 }
 
-/// FOLO v2 backbone: `StemV2`, `stage2` (P2 tap), `FoloBlock` stages 3–5 (P3–P4 taps), `SPPF`, and
-/// `HyperContext` (`HyperACE-Lite` at P5).
-pub struct BackboneV2 {
-    /// Layer 0: `SPD(2×2) + Conv1×1(12 → c0)` (or `Conv3×3 s=2` when `spd_stem == false`), P1/2.
-    pub stem: StemV2,
-    /// Layer 1: `Conv(c0 → c1, 3×3, s=2)`, P2/4.
-    pub down2: ConvBnAct,
-    /// Layer 2: `FoloBlock(c1 → c1, stage2_m, c_mid = c1 / 2)` on spec 3 (or legacy `RepList` on spec 2).
-    pub stage2: Stage2V2,
-    /// Layer 3: `Conv(c1 → c3, 3×3, s=2)`, P3/8.
-    pub down3: ConvBnAct,
-    /// Layer 4: `FoloBlock(c3 → c4, bb_m, c_mid = c3 / 2)` (P3 tap).
-    pub stage3: FoloBlock,
-    /// Layer 5: `Conv(c4 → c5, 3×3, s=2)`, P4/16.
-    pub down4: ConvBnAct,
-    /// Layer 6: `FoloBlock(c5 → c6, bb_m, c_mid = c6 / 2)` (P4 tap).
-    pub stage4: FoloBlock,
-    /// Optional P4 Area Self-Attention (`A2`) with `DWConv7×7` PE applied after `stage4` (`area_attn`).
-    pub area_attn: Option<AreaAttentionBlock>,
-    /// Layer 7: `Conv(c6 → c7, 3×3, s=2)`, P5/32.
-    pub down5: ConvBnAct,
-    /// Layer 8: `FoloBlock(c7 → c8, stage5_m, c_mid = c8 / 2)`.
-    pub stage5: FoloBlock,
-    /// Layer 9: `SPPF(c8 → c9, k=5)`.
-    pub sppf: Sppf,
-    /// Layer 10: `HyperContext(c9, M)` at P5, returning `(P5, g_scene)`.
-    pub hyper: HyperContext,
-    /// Optional P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`aifi0..aifi{k-1}`, `aifi_layers`).
-    pub aifi: ModuleList<AifiBlock>,
-}
-
-impl_module_children!(
-    BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4,
-        (opt "area_attn": area_attn), down5, stage5, sppf, hyper, (flat aifi)
-);
-impl_fuse!(BackboneV2 => stem, down2, stage2, down3, stage3, down4, stage4, area_attn, down5, stage5, sppf, hyper, aifi);
-
 /// FOLO v2 SPD-PAN neck with lossless `SPD-P2→P3` cross-scale injection and relocated `FullPAD-Lite`
 /// FiLM gates applied strictly to `f32` head inputs (`P3_head`, `P4_head`) AFTER `down3`/`down4` taps.
 pub struct NeckV2 {
@@ -247,7 +217,7 @@ pub struct FoloV2Model {
     plans: folo_gpu::ForwardPlans,
     /// The int8 plan of the backbone and neck on the CPU ([`FoloV2Model::set_int8`]; off until set).
     int8: Option<Arc<quant::Int8Plan>>,
-    /// Backbone (`backbone.*`): default CNN [`BackboneV2`] or opt-in [`VitStaBackbone`].
+    /// Backbone (`backbone.*`): default CNN [`BackboneV2`], or opt-in [`VitStaBackbone`] or [`ConvNeXtBackbone`].
     pub backbone: V2Backbone,
     /// SPD-PAN neck + relocated head-input FiLM gates (`neck.*`).
     pub neck: NeckV2,
@@ -281,6 +251,11 @@ impl FoloV2Model {
             let spec = VitBackboneSpec::from_name(vit_name)
                 .ok_or_else(|| Error::Invalid(format!("FoloV2Model: unknown vit_backbone `{vit_name}`")))?;
             V2Backbone::Vit(Box::new(VitStaBackbone::build(spec, config.in_channels, [c1, c4, c6, c9], i)?))
+        } else if let Some(name) = &config.convnext_backbone {
+            let spec = ConvNeXtSpec::from_name(name)
+                .ok_or_else(|| Error::Invalid(format!("FoloV2Model: unknown convnext_backbone `{name}`")))?;
+            let widths = [c1, c4, c6, c9];
+            V2Backbone::ConvNeXt(Box::new(ConvNeXtBackbone::build(spec, config.in_channels, widths, i)?))
         } else {
             let stage2 = if config.is_legacy_spec() {
                 Stage2V2::RepList(ModuleList::with_prefix(
@@ -335,7 +310,7 @@ impl FoloV2Model {
             i,
         )?;
         // Initialize opt-in zero-init residual wrappers after the base backbone/neck/head so enabling
-        // `mhc_neck`, `fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`, `area_attn`, `aifi_layers`, or `sparse_refine_k` leaves
+        // `mhc_neck`, `fdr_loops`, `fdr_cls_ctx`, `fdr_edge_sample`, `area_attn`, `aifi_layers`, `sparse_refine_k`, or `sta_rich` leaves
         // same-seed base weights and step-0 outputs unchanged.
         neck.mhc_mix = config
             .mhc_neck
@@ -367,6 +342,11 @@ impl FoloV2Model {
             config.dfl_margin,
             i,
         )?;
+        if let V2Backbone::Vit(vit) = &mut backbone
+            && config.sta_rich
+        {
+            vit.add_rich_sta(i);
+        }
         let head_mode = config.head;
         let classes = (0..config.num_classes).map(|k| format!("class{k}")).collect();
         Ok(FoloV2Model {
@@ -418,16 +398,14 @@ impl FoloV2Model {
         Ok(())
     }
 
-    /// Enable or disable per-block gradient checkpointing on `VitStaBackbone` (no-op on CNN models).
+    /// Enable or disable per-block gradient checkpointing on a ViT or ConvNeXt backbone (no-op on CNN models).
     pub fn set_grad_checkpoint(&mut self, on: bool) {
-        if let Some(vit) = self.backbone.as_vit_mut() {
-            vit.set_grad_checkpoint(on);
-        }
+        self.backbone.set_grad_checkpoint(on);
     }
 
-    /// Whether per-block gradient checkpointing is active on `VitStaBackbone` (`false` on CNN models).
+    /// Whether per-block gradient checkpointing is active on the backbone (`false` on CNN models).
     pub fn grad_checkpoint(&self) -> bool {
-        self.backbone.as_vit().is_some_and(VitStaBackbone::grad_checkpoint)
+        self.backbone.grad_checkpoint()
     }
 
     fn clone_fused_eval(&self, to_cpu_f32: bool, ctx: &str) -> Result<Self> {
@@ -473,8 +451,10 @@ impl FoloV2Model {
 
     /// Run the backbone and SPD-PAN neck in int8 on the CPU with the ranges of `cal`, or in `f32` with `None`.
     pub fn set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()> {
-        if cal.is_some() && self.backbone.as_vit().is_some() {
-            return Err(Error::Invalid("CPU int8 quantization is not supported for ViT backbones".into()));
+        if cal.is_some() && self.backbone.as_cnn().is_none() {
+            return Err(Error::Invalid(
+                "CPU int8 quantization is not supported for ViT and ConvNeXt backbones".into(),
+            ));
         }
         self.int8 = validate_set_int8(
             self,
@@ -575,6 +555,7 @@ impl FoloV2Model {
                 (p2, p3, p4, p5, g_scene)
             }
             V2Backbone::Vit(vit) => vit.forward_pyramid(x)?,
+            V2Backbone::ConvNeXt(cnx) => cnx.forward_pyramid(x)?,
         };
         let bb_taps = keep_backbone.then(|| [p3.clone(), p4.clone(), p5.clone()]);
 
@@ -821,6 +802,7 @@ impl FoloV2Model {
             V2Backbone::Vit(vit) => {
                 extra.extend(vit.extra_plan_tensors(dev, h, w)?);
             }
+            V2Backbone::ConvNeXt(_) => {}
         }
         if let Some(mhc) = &self.neck.mhc_mix {
             extra.push(mhc.cached_mixing_matrix()?);

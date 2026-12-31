@@ -111,11 +111,13 @@ the rest of the detector fresh.
 python scripts/convert_backbone.py --backbone convnext_s --output convnext_s.folo      # downloads the default model
 python scripts/convert_backbone.py --backbone dinov2_b_reg4 --scale l --output dinov2_b_reg4.folo
 python scripts/convert_backbone.py --backbone convnext_t --checkpoint model.safetensors --license Apache-2.0 --output t.folo
-folo train --data coco.yaml --model folo2-l --recipe convnext --weights convnext_s.folo
+folo train --data coco.yaml --recipe convnext --weights convnext_s.folo
 ```
 
 - `--backbone`: `convnext_t`, `convnext_s`, `convnext_b`, or a ViT backbone such as `dinov2_s_reg4`, `dinov2_b_reg4` or
   `dinov2_l_reg4`.
+- `--scale` (`n`, `s`, `m`, `l`, `x`) picks the `folo2` detector that `folo train --weights` builds around the backbone.
+  The default is `s` for `convnext_t`, `l` for `convnext_s` and `x` for `convnext_b`.
 - ConvNeXt files may use the names of HuggingFace `transformers` or of `timm`. ViT files go through
   [`bench/distill/convert_dinov2_backbone.py`](../bench/distill/convert_dinov2_backbone.py), which also resamples the
   patch and position embeddings.

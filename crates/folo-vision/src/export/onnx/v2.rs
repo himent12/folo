@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use super::graph::{ConvInit, Graph};
 use super::proto::{AttrValue, DataType};
+use super::v2_convnext::BackboneNames;
 use super::{DynamicAxes, ExportModel, HeadNames, OnnxExport, OnnxOptions, build_export};
 use crate::model::HeadMode;
 use crate::model::head::LEVELS;
 use crate::model::v2::{
-    BirkhoffNeckMix, ClsBranchV2, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, FoloV2Model, FullPadGate,
-    HyperContext, LoopedFdrHead, PeakSuppress, SINKHORN_STEPS, StemV2, V2Backbone, WsQARepConv3x3,
+    BackboneV2, BirkhoffNeckMix, ClsBranchV2, DEFAULT_IOU_FUSION_ALPHA, FoloBlock, FoloV2Model, FullPadGate,
+    HyperContext, LoopedFdrHead, PeakSuppress, SINKHORN_STEPS, StemV2, WsQARepConv3x3,
 };
 use crate::{Error, Result};
 
@@ -63,6 +64,7 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
         ("folo.v2.fdr_cls_ctx", cfg.fdr_loops > 0 && cfg.fdr_cls_ctx),
         ("folo.v2.fdr_edge_sample", cfg.fdr_loops > 0 && cfg.fdr_edge_sample),
         ("folo.v2.sparse_refine_iter", cfg.sparse_refine_iter),
+        ("folo.v2.sta_rich", cfg.sta_rich),
     ] {
         if enabled {
             m.insert(key.into(), "true".into());
@@ -73,6 +75,9 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
     }
     if let Some(vit) = &cfg.vit_backbone {
         m.insert("folo.v2.vit_backbone".into(), vit.clone());
+    }
+    if let Some(cnx) = &cfg.convnext_backbone {
+        m.insert("folo.v2.convnext_backbone".into(), cnx.clone());
     }
     if cfg.sparse_refine_k > 0 {
         m.insert("folo.v2.sparse_refine_k".into(), cfg.sparse_refine_k.to_string());
@@ -247,16 +252,8 @@ impl Graph {
         Ok(outs.try_into().expect("3 mixed features"))
     }
 
-    /// The CNN backbone: the P2, P3, P4 and P5 features, and the scene vector when `scene` asks for it.
-    pub(super) fn backbone_v2(
-        &mut self,
-        b: &V2Backbone,
-        x: &str,
-        scene: bool,
-    ) -> Result<([String; 4], Option<String>)> {
-        let b = b.as_cnn().ok_or_else(|| {
-            Error::Unsupported("ONNX export is not yet supported for FOLO v2 ViT backbones".into())
-        })?;
+    /// The CNN backbone. `scene` asks for the scene vector.
+    pub(super) fn cnn_backbone(&mut self, b: &BackboneV2, x: &str, scene: bool) -> Result<BackboneNames> {
         let y = self.stem_v2("backbone.stem", &b.stem, x)?;
         let y = self.conv("backbone.down2", &b.down2, &y)?;
         let p2 = match &b.stage2 {
@@ -269,7 +266,6 @@ impl Graph {
                 cur
             }
         };
-        self.p2 = Some(p2.clone());
         let y = self.conv("backbone.down3", &b.down3, &p2)?;
         let p3 = self.folo_block("backbone.stage3", &b.stage3, &[&y])?;
         let y = self.conv("backbone.down4", &b.down4, &p3)?;
@@ -295,10 +291,10 @@ impl Graph {
         let n = &m.neck;
         let scene = n.pad_p3.is_some() || n.pad_p4.is_some();
         let ([p2, p3, p4, p5], g_scene) = self.backbone_v2(&m.backbone, x, scene)?;
+        self.p2 = Some(p2.clone());
 
         let td4 = if project_neck {
-            let width = m.backbone.cnn().hyper.out_proj.conv.config().out_channels;
-            let y = self.project_neck("neck.td4.cv1", &n.td4.cv1, &p5, width, &[&p4])?;
+            let y = self.project_neck("neck.td4.cv1", &n.td4.cv1, &p5, m.backbone_channels()[2], &[&p4])?;
             self.folo_after_projection("neck.td4", &n.td4, &y)?
         } else {
             let up11 = self.upsample("neck.up11", &p5);

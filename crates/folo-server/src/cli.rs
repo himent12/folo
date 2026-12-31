@@ -24,7 +24,8 @@ crate::util::delegate_methods! {
     /// Initial learning rate recorded in a run's `config.json` / checkpoint (`lr0`), `None` when unrecorded.
     pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> => recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32);
     fn targets_v2_model(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-")) || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"));
-    fn targets_vit_backbone(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("v2_vit_backbone="));
+    // The backbones that `auto` rule 7 trains with AdamW + LLRD.
+    fn targets_pretrained_backbone(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--set" && ["v2_vit_backbone=", "v2_convnext_backbone="].iter().any(|k| w[1].starts_with(k)));
     fn starts_from_weights(cmd: &CliCommand) -> bool => cmd.argv.iter().any(|a| a == "--weights" || a.starts_with("--weights="));
     fn push_set(cmd: &mut CliCommand, k: &str, v: impl std::fmt::Display) => cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
     fn push_flag(cmd: &mut CliCommand, flag: &str, v: impl Into<String>) => cmd.argv.extend([flag.to_string(), v.into()]);
@@ -224,13 +225,13 @@ fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
 /// `cmd` with `--set auto_rule=N` when `config` asks for `auto` and the run trained under an older rule.
 pub fn with_auto_rule(mut cmd: CliCommand, config: &TrainConfig, rule: Option<u32>) -> CliCommand {
     let current = folo_vision::TrainConfig::default().auto_rule;
-    // Never elide rule 5/6 when `--weights` is present: a checkpoint can supply a ViT backbone
+    // Never elide rule 5/6 when `--weights` is present: a checkpoint can supply a ViT or ConvNeXt backbone
     // whose rule-7 optimizer resolution differs from rules 5/6.
     let elide_rule = !starts_from_weights(&cmd)
         && (matches!(
             (rule, current),
-            (Some(5), 6 | 7) if !targets_v2_model(&cmd) && !targets_vit_backbone(&cmd)
-        ) || matches!((rule, current), (Some(6), 7) if !targets_vit_backbone(&cmd)));
+            (Some(5), 6 | 7) if !targets_v2_model(&cmd) && !targets_pretrained_backbone(&cmd)
+        ) || matches!((rule, current), (Some(6), 7) if !targets_pretrained_backbone(&cmd)));
     if let Some(r) = rule
         && config.optimizer == Optimizer::Auto
         && r != current
@@ -289,7 +290,7 @@ pub fn with_transfer(
         && transfer == Some(true)
         && rule.unwrap_or(current) >= 5
         && !starts_from_weights(&cmd)
-        && !(rule.unwrap_or(current) >= 7 && targets_vit_backbone(&cmd))
+        && !(rule.unwrap_or(current) >= 7 && targets_pretrained_backbone(&cmd))
     {
         if let Some(pos) = cmd.argv.windows(2).position(|w| w[0] == "--set" && w[1].starts_with("auto_rule="))
         {
@@ -466,6 +467,8 @@ pub fn with_recorded_v2_recipe(
         opt "v2_fdr_cls_ctx" => r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx;
         opt "v2_fdr_edge_sample" => r.v2_fdr_edge_sample, d.v2_fdr_edge_sample;
         opt "v2_vit_backbone" => &r.v2_vit_backbone, &d.v2_vit_backbone;
+        opt "v2_convnext_backbone" => &r.v2_convnext_backbone, &d.v2_convnext_backbone;
+        opt "v2_sta_rich" => r.v2_sta_rich, d.v2_sta_rich;
         opt "v2_sparse_refine_k" => r.v2_sparse_refine_k, d.v2_sparse_refine_k;
         opt "v2_sparse_refine_layers" => r.v2_sparse_refine_layers, d.v2_sparse_refine_layers;
         opt "v2_sparse_refine_iter" => r.v2_sparse_refine_iter, d.v2_sparse_refine_iter;
@@ -881,6 +884,9 @@ mod tests {
         let mut vit_base = base();
         push_set(&mut vit_base, "v2_vit_backbone", "dinov2_s_reg4");
         let vit_base = refresh_cli(vit_base);
+        let mut cnx_base = base();
+        push_set(&mut cnx_base, "v2_convnext_backbone", "convnext_s");
+        assert!(with_auto_rule(cnx_base, &c, Some(6)).cli.ends_with("--set auto_rule=6"));
         assert!(with_auto_rule(vit_base.clone(), &c, Some(6)).cli.ends_with("--set auto_rule=6"));
         // Transfer from `--weights` never elides rule 5/6 (weights can carry a ViT backbone).
         let xfer_cmd = train_command(&c, "D:/coco", DatasetFormat::Coco, Some("vit.folo"));
@@ -899,11 +905,16 @@ mod tests {
                 folo_vision::TrainRecipe::Vit,
                 &[
                     "v2_vit_backbone=dinov2_s_reg4",
+                    "v2_sta_rich=true",
                     "grad_checkpoint=true",
                     "weight_decay=0.05",
                     "backbone_lr_scale=0.5",
                     "backbone_layer_decay=0.85",
                 ][..],
+            ),
+            (
+                folo_vision::TrainRecipe::ConvNeXt,
+                &["v2_convnext_backbone=convnext_s", "grad_checkpoint=true", "weight_decay=0.05"][..],
             ),
         ] {
             let rec = folo_vision::TrainConfig::for_recipe("folo2-l", recipe).unwrap();

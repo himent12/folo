@@ -1,6 +1,6 @@
 //! Configuration and `ceil16`-aligned channel scaling for the FOLO v2 detector family (`folo2-n/s/m/l/x`).
 
-use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY, VALID_VIT_BACKBONES};
+use folo_nn::io::{FOLO2_SPEC, FOLO2_SPEC_LEGACY, VALID_CONVNEXT_BACKBONES, VALID_VIT_BACKBONES};
 use folo_nn::{BN_EPS, BN_MOMENTUM, Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +107,14 @@ pub struct FoloV2Config {
     /// `None` = standard CNN `BackboneV2`, omitted on serde).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vit_backbone: Option<String>,
+    /// Opt-in hierarchical ConvNeXt backbone (`"convnext_t"`, `"convnext_s"` or `"convnext_b"`) with native
+    /// strides 4, 8, 16 and 32 (`None` = not used, omitted on serde). Excludes `vit_backbone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convnext_backbone: Option<String>,
+    /// Rich-STA: residual depthwise `5×5` refinement blocks at strides 4, 8 and 16 and a gated P2→P3
+    /// injection in the ViT detail stream (requires `vit_backbone`; omitted on serde when `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sta_rich: bool,
     /// Top-K candidate count for the opt-in `SparseQueryRefiner` (`0` = disabled, valid `0` or `16..=512`;
     /// omitted on serde when `0`).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -157,6 +165,8 @@ impl FoloV2Config {
             fdr_cls_ctx: false,
             fdr_edge_sample: false,
             vit_backbone: None,
+            convnext_backbone: None,
+            sta_rich: false,
             sparse_refine_k: 0,
             sparse_refine_layers: 0,
             sparse_refine_iter: false,
@@ -205,6 +215,10 @@ impl FoloV2Config {
         pub fn with_fdr_edge_sample(fdr_edge_sample: bool);
         /// Select an opt-in ViT + STA hybrid backbone (`Some("dinov2_s" | "dinov2_s_reg4" | "dinov2_b" | "dinov2_b_reg4" | "dinov2_l_reg4" | "vit_t")`, or `None` for CNN).
         pub fn with_vit_backbone(vit_backbone: Option<String>);
+        /// Select an opt-in ConvNeXt backbone (`Some("convnext_t" | "convnext_s" | "convnext_b")`, or `None`).
+        pub fn with_convnext_backbone(convnext_backbone: Option<String>);
+        /// Enable or disable Rich-STA refinement of the ViT detail stream (requires `vit_backbone`).
+        pub fn with_sta_rich(sta_rich: bool);
         /// Set the top-K candidate count for `SparseQueryRefiner` (`0` disables, else `16..=512`).
         pub fn with_sparse_refine_k(sparse_refine_k: usize);
         /// Set the geometry-biased decoder layer count for `SparseQueryRefiner` (`0..=4`).
@@ -249,6 +263,8 @@ impl FoloV2Config {
         mc.fdr_cls_ctx = self.fdr_cls_ctx.then_some(true);
         mc.fdr_edge_sample = self.fdr_edge_sample.then_some(true);
         mc.vit_backbone = self.vit_backbone.clone();
+        mc.convnext_backbone = self.convnext_backbone.clone();
+        mc.sta_rich = self.sta_rich.then_some(true);
         mc.sparse_refine_k = (self.sparse_refine_k > 0).then_some(self.sparse_refine_k as u32);
         mc.sparse_refine_layers = (self.sparse_refine_layers > 0).then_some(self.sparse_refine_layers as u32);
         mc.sparse_refine_iter = self.sparse_refine_iter.then_some(true);
@@ -295,6 +311,8 @@ impl FoloV2Config {
             fdr_cls_ctx: mc.fdr_cls_ctx.unwrap_or(false),
             fdr_edge_sample: mc.fdr_edge_sample.unwrap_or(false),
             vit_backbone: mc.vit_backbone.clone(),
+            convnext_backbone: mc.convnext_backbone.clone(),
+            sta_rich: mc.sta_rich.unwrap_or(false),
             sparse_refine_k: mc.sparse_refine_k.unwrap_or(0) as usize,
             sparse_refine_layers: mc.sparse_refine_layers.unwrap_or(0) as usize,
             sparse_refine_iter: mc.sparse_refine_iter.unwrap_or(false),
@@ -371,6 +389,23 @@ impl FoloV2Config {
                 "vit_backbone cannot be combined with CNN backbone extensions (wide_p5, spatial_pe, area_attn, aifi_layers)"
             );
         }
+        if let Some(cnx) = &self.convnext_backbone {
+            check!(
+                VALID_CONVNEXT_BACKBONES.contains(&cnx.as_str()),
+                "unknown convnext_backbone `{cnx}` (expected {})",
+                VALID_CONVNEXT_BACKBONES.join(", ")
+            );
+            check!(self.vit_backbone.is_none(), "convnext_backbone and vit_backbone cannot be combined");
+            check!(
+                !self.is_legacy_spec(),
+                "convnext_backbone requires spec {FOLO2_SPEC} (not supported on legacy spec {FOLO2_SPEC_LEGACY})"
+            );
+            check!(
+                !self.wide_p5 && !self.spatial_pe && !self.area_attn && self.aifi_layers == 0,
+                "convnext_backbone cannot be combined with CNN backbone extensions (wide_p5, spatial_pe, area_attn, aifi_layers)"
+            );
+        }
+        check!(!self.sta_rich || self.vit_backbone.is_some(), "sta_rich requires vit_backbone");
         check!(
             self.bn_eps.is_finite() && self.bn_eps > 0.0,
             "bn_eps must be finite and > 0, got {}",
@@ -452,8 +487,8 @@ impl ScalingV2 {
                 _ => unreachable!("validated above"),
             };
         }
-        if cfg.vit_backbone.is_some() {
-            // ViT-STA holds the backbone capacity in its 12 Transformer layers; cap large-scale neck width
+        if cfg.vit_backbone.is_some() || cfg.convnext_backbone.is_some() {
+            // ViT-STA and ConvNeXt hold the capacity in the pretrained backbone; cap large-scale neck width
             // to match the ViT embedding dimension (e.g. 384 for DINOv2-S on `folo2-l`) and keep neck depth
             // compact (`m = 1` + `plus`), keeping `folo2-l + dinov2_s` ~29M and `folo2-s + vit_t` ~9.1M.
             (max_channels, neck_m, out3_m, out5_m) = match cfg.scale.as_str() {
