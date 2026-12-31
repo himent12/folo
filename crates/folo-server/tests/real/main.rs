@@ -1,9 +1,10 @@
-//! Real-store integration tests: datasets, issues, uploads, transfer, weights, task models, worker cursors/checkpoints,
-//! runs, queue, CLI reproduction, published weights, and hardware/throughput.
+//! Real-store integration tests: datasets, issues, uploads, transfer, weights, models of other tasks, worker
+//! cursors/checkpoints, runs, queue, CLI reproduction, published weights, and hardware/throughput.
 
 #[path = "../common/mod.rs"]
 mod common;
 mod datasets;
+mod predict_tasks;
 mod queue_hw;
 mod runs;
 mod tasks;

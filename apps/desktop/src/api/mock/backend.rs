@@ -767,6 +767,7 @@ impl Backend for MockBackend {
                 device: "gpu:0".into(),
                 cold: false,
                 effective: Some(Box::new(effective)),
+                ..Default::default()
             })
         })();
         self.hold_point("predict");

@@ -6,17 +6,19 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use folo_api::{InferencePreset, InferenceProfileRequest, Split, ValReport, ValRequest};
+use folo_api::{
+    ClassRef, InferencePreset, InferenceProfileRequest, MaskFormat, Split, ValReport, ValRequest,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::AppState;
 use crate::error::{ApiJson, Error, Result};
 use crate::store::{
     BoxFusion, DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF, DEFAULT_VAL_DIAG_TP_IOU,
-    DEFAULT_VAL_DIAG_WORST, InferenceSpec, PredictInput, PredictOptions, PredictSource, ScoreRule, Store,
-    ThresholdCalibration, TileConfig, TtaConfig, ValDiagConfig, ValDiagnostics, check_inference_spec,
-    check_per_class_conf, check_predict_options, check_val_inference_spec, parse_nms_kind_str,
-    parse_nms_kind_value,
+    DEFAULT_VAL_DIAG_WORST, InferenceSpec, OutputOptions, PredictInput, PredictOptions, PredictSource,
+    ScoreRule, Store, ThresholdCalibration, TileConfig, TtaConfig, ValDiagConfig, ValDiagnostics,
+    check_inference_spec, check_per_class_conf, check_predict_options, check_val_inference_spec,
+    parse_classes, parse_nms_kind_str, parse_nms_kind_value,
 };
 
 use super::{MAX_UPLOAD_BYTES, St, field_err, invalid_body, is_multipart, json};
@@ -133,6 +135,12 @@ struct PredictJsonBody {
     nms_kind: Option<serde_json::Value>,
     iou_alpha: Option<f32>,
     refine_edges: Option<bool>,
+    classes: Option<Vec<ClassRef>>,
+    agnostic_nms: Option<bool>,
+    top_k: Option<u32>,
+    mask_format: Option<MaskFormat>,
+    mask_size: Option<u32>,
+    mask_threshold: Option<f32>,
 }
 
 fn parse_enum_str<T: DeserializeOwned>(name: &str, s: &str) -> Result<T> {
@@ -165,6 +173,7 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, InferenceSp
     let (mut image, mut model_id, mut dataset_id, mut image_id) = (None, None, None, None);
     let (mut tile_raw, mut tta, mut per_class_conf, mut conf_inclusive) = (None, None, None, false);
     let mut spec = InferenceSpec::default();
+    let mut output = OutputOptions::default();
     while let Some(field) = mp.next_field().await.map_err(|e| Error::multipart("multipart", e))? {
         let name = field.name().unwrap_or("").to_string();
         if name == "image" {
@@ -196,6 +205,18 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, InferenceSp
             "nms_kind" if !text.is_empty() => spec.nms_kind = Some(parse_nms_kind_str(text)?),
             "iou_alpha" if !text.is_empty() => spec.iou_alpha = Some(parse_str("iou_alpha", text)?),
             "refine_edges" if !text.is_empty() => spec.refine_edges = Some(parse_str("refine_edges", text)?),
+            "classes" if !text.is_empty() => output.classes = Some(parse_classes(text)?),
+            "agnostic_nms" if !text.is_empty() => {
+                output.agnostic_nms = Some(parse_str("agnostic_nms", text)?)
+            }
+            "top_k" if !text.is_empty() => output.top_k = Some(parse_str("top_k", text)?),
+            "mask_format" if !text.is_empty() => {
+                output.mask_format = Some(parse_enum_str("mask_format", text)?)
+            }
+            "mask_size" if !text.is_empty() => output.mask_size = Some(parse_str("mask_size", text)?),
+            "mask_threshold" if !text.is_empty() => {
+                output.mask_threshold = Some(parse_str("mask_threshold", text)?)
+            }
             _ => {}
         }
     }
@@ -214,6 +235,7 @@ async fn parse_multipart(mut mp: Multipart) -> Result<(PredictInput, InferenceSp
             options: PredictOptions { tta, tile },
             per_class_conf,
             conf_inclusive,
+            output,
         },
         spec,
     ))
@@ -279,6 +301,14 @@ fn parse_json_predict(body: PredictJsonBody) -> Result<(PredictInput, InferenceS
             options: PredictOptions { tta: body.tta, tile },
             per_class_conf: body.per_class_conf,
             conf_inclusive: body.conf_inclusive,
+            output: OutputOptions {
+                classes: body.classes,
+                agnostic_nms: body.agnostic_nms,
+                top_k: body.top_k,
+                mask_format: body.mask_format,
+                mask_size: body.mask_size,
+                mask_threshold: body.mask_threshold,
+            },
         },
         spec,
     ))
@@ -297,6 +327,7 @@ fn check_thresholds(p: &PredictInput) -> Result<()> {
     if let Some(map) = &p.per_class_conf {
         check_per_class_conf(map, None)?;
     }
+    p.output.check()?;
     check_predict_options(&p.options)
 }
 
@@ -411,25 +442,11 @@ mod tests {
 
     #[test]
     fn multipart_and_json_predict_reject_blank_conflicting_empty_and_partial_sources() {
-        let json_body = |m: &str, d: &str, i: &str| PredictJsonBody {
-            model_id: m.into(),
-            dataset_id: d.into(),
-            image_id: i.into(),
-            conf: Some(0.25),
-            iou: None,
-            max_det: Some(100),
-            rect: None,
-            preset: None,
-            tile: None,
-            tta: None,
-            per_class_conf: None,
-            conf_inclusive: false,
-            fusion: None,
-            fusion_iou: None,
-            score: None,
-            nms_kind: None,
-            iou_alpha: None,
-            refine_edges: None,
+        let json_body = |m: &str, d: &str, i: &str| -> PredictJsonBody {
+            let body = serde_json::json!({
+                "model_id": m, "dataset_id": d, "image_id": i, "conf": 0.25, "max_det": 100
+            });
+            serde_json::from_value(body).unwrap()
         };
         assert!(
             matches!(resolve_predict_source(Some(vec![1, 2, 3]), None, None).unwrap(), PredictSource::Upload(b) if b == [1, 2, 3])

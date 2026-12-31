@@ -14,6 +14,7 @@ use folo_api::{
     UploadCreated, UploadKind, Uploaded, ValReport, ValRequest,
 };
 use folo_core::Device;
+use folo_vision::PredictConfig;
 
 use crate::bench::Benches;
 use crate::cloud;
@@ -28,10 +29,11 @@ use crate::store::{
     LogsQuery, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MetricsQuery, PredictInput, PredictPostproc, PredictSource,
     QueueMove, RunOptions, RunSseSubscription, Store, Subscription, ValDiagConfig, ValDiagnostics,
     ValExtended, Weights, WeightsFormat, check_export, check_export_axes, check_max_preempt_retries,
-    check_per_class_conf, check_predict_postproc, check_predict_workload, check_profile_request,
+    check_predict_model, check_predict_postproc, check_predict_workload, check_profile_request,
     check_profile_workload, check_val_diag_config, check_val_inference_spec, clamp_predict_max_det,
     multi_view_mode, prevalidate_predict, weights_file_name,
 };
+use crate::tasks::PredictTask;
 use crate::throughput::{InferKey, InferSample, finalize_run_estimate};
 use crate::uploads::Uploads;
 use crate::util::slug;
@@ -419,10 +421,11 @@ impl Store for RealStore {
             }
             PredictSource::Upload(_) => None,
         };
-        let m = self.detector(&input.model_id)?;
-        if let Some(map) = &input.per_class_conf {
-            check_per_class_conf(map, Some(m.model.classes.len()))?;
-        }
+        let m = self.model(&input.model_id)?;
+        let task = PredictTask::of(&m.model)?;
+        check_predict_model(&m.model, &input, &spec)?;
+        let classes = input.output.class_ids(&m.model.classes)?;
+        let agnostic = input.output.agnostic_nms.unwrap_or(false);
         check_predict_workload(&input.options, m.model.imgsz, None)?;
         let device = engine::resolve(&self.device)?;
         _gpu.on(device);
@@ -445,22 +448,39 @@ impl Store for RealStore {
         };
         let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
         check_predict_workload(&input.options, m.model.imgsz, Some((decoded.width, decoded.height)))?;
-        let mut options = input.options;
-        let loaded = self.predictors.get(&m.path, device, self.precision)?;
+        let loaded = self.predictors.get(&m.path, task, device, self.precision)?;
         let mut guard = loaded.lock().unwrap();
         let warm = guard.warm;
+        if task.is_some() {
+            let mut done = guard.model.task()?.predict(&decoded, &input, &spec)?;
+            guard.warm = true;
+            done.timing.preprocess_ms += decode_ms;
+            done.timing.total_ms += decode_ms;
+            return Ok(PredictResponse { model_id: m.model.id, cold: !warm, ..done });
+        }
+        let mut options = input.options;
+        if let Some(tile) = &mut options.tile {
+            tile.class_agnostic |= agnostic;
+        }
+        if let Some(tta) = &mut options.tta {
+            tta.class_agnostic |= agnostic;
+        }
+        let p = guard.model.detector()?;
         let ov = spec.to_preset_overrides(None, multi_view_mode(&options));
         let resolved = folo_vision::preset::resolve_inference(
-            &guard.predictor.detector().checkpoint_profile(),
+            &p.detector().checkpoint_profile(),
             spec.effective_preset(),
             InferenceTask::Predict,
             &ov,
         )
-        .and_then(|r| r.with_model_tables(guard.predictor.detector()))
+        .and_then(|r| r.with_model_tables(p.detector()))
         .map_err(engine_error)?;
         let final_max_det = clamp_predict_max_det(&mut options, resolved.max_det);
-        let p = &mut guard.predictor;
         p.apply_resolved(&resolved).map_err(engine_error)?;
+        if classes.is_some() || agnostic {
+            let cfg = PredictConfig { classes, agnostic, ..p.config().clone() };
+            p.set_config(cfg).map_err(engine_error)?;
+        }
         p.set_per_class_conf(input.per_class_conf).map_err(engine_error)?;
         p.set_conf_inclusive(input.conf_inclusive);
         let is_matrix = resolved.nms_kind.is_matrix();
@@ -471,9 +491,7 @@ impl Store for RealStore {
         } else {
             p.predict(&decoded).map_err(engine_error)?
         };
-        guard.warm = true;
         pred.detections.truncate(final_max_det);
-        let p = &guard.predictor;
         let mut timing = pred.timing.to_api();
         timing.preprocess_ms += decode_ms;
         timing.total_ms += decode_ms;
@@ -503,7 +521,7 @@ impl Store for RealStore {
         }
         let mut effective = resolved.to_api();
         effective.max_det = final_max_det as u32;
-        Ok(PredictResponse {
+        let done = PredictResponse {
             model_id: m.model.id.clone(),
             image: ImageSize { width: pred.width, height: pred.height },
             boxes: pred.scored_boxes(p.classes()),
@@ -511,7 +529,10 @@ impl Store for RealStore {
             device: p.device().to_string(),
             cold: !warm,
             effective: Some(Box::new(effective)),
-        })
+            ..Default::default()
+        };
+        guard.warm = true;
+        Ok(done)
     }
 
     fn profile_model(&self, id: &str, req: InferenceProfileRequest) -> Result<InferenceProfileReport> {
@@ -527,10 +548,10 @@ impl Store for RealStore {
         _gpu.on(device);
         let _gate = self.runs.probe_gate()?;
         let probe = probe_path.as_deref().map(decode_image).transpose()?;
-        let loaded = self.predictors.get(&m.path, device, self.precision)?;
+        let loaded = self.predictors.get(&m.path, None, device, self.precision)?;
         let mut guard = loaded.lock().unwrap();
         let report = crate::models::profile_predictor_for_api(
-            &mut guard.predictor,
+            guard.model.detector()?,
             &m.model.id,
             probe.as_ref(),
             &req,

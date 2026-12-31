@@ -8,7 +8,9 @@ use folo_server::{MockStore, RealStore, Store};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{Http, empty_req, get_h, get_req, hdr, multipart, post_req, req_h, save_model};
+use super::common::{
+    Http, empty_req, get_h, get_req, hdr, multipart, png_bytes, post_req, req_h, save_model,
+};
 
 fn empty_yolo(dir: &std::path::Path) {
     std::fs::create_dir_all(dir.join("images")).unwrap();
@@ -346,6 +348,38 @@ async fn predict_json_and_multipart() {
     }
     let req = json!({ "model_id": "m_53d1", "dataset_id": "ds_3b9d", "image_id": "000700", "conf": 0.0 });
     assert!(c.post::<PredictResponse>("/api/predict", req).await.boxes.iter().any(|b| b.name == "bolt"));
+}
+
+#[tokio::test]
+async fn mock_agnostic_nms_drops_overlapping_boxes_of_other_classes() {
+    let c = Http::mock_app();
+    let overlap = |a: &ScoredBox, b: &ScoredBox| {
+        let side = |a1: f32, a2: f32, b1: f32, b2: f32| (a2.min(b2) - a1.max(b1)).max(0.0);
+        let inter = side(a.x1, a.x2, b.x1, b.x2) * side(a.y1, a.y2, b.y1, b.y2);
+        let area = |b: &ScoredBox| (b.x2 - b.x1) * (b.y2 - b.y1);
+        inter / (area(a) + area(b) - inter)
+    };
+    const IOU: f32 = 0.1;
+    let mut of_another_class = 0;
+    // The mock invents other boxes for each uploaded picture.
+    for i in 0..20 {
+        let picture = png_bytes(i, 320, 240);
+        let predict = async |agnostic: &str| {
+            let fields = [("model_id", "m_31aa"), ("conf", "0"), ("iou", "0.1"), ("agnostic_nms", agnostic)];
+            let upload = multipart("/api/predict", &fields, &[("image", "a.png", None, &picture)]);
+            c.ok::<PredictResponse>(upload).await.boxes
+        };
+        let (all, kept) = (predict("false").await, predict("true").await);
+        for (n, b) in kept.iter().enumerate() {
+            assert!(all.contains(b) && kept[..n].iter().all(|k| overlap(k, b) <= IOU), "{b:?}");
+        }
+        for b in all.iter().filter(|b| !kept.contains(b)) {
+            let better: Vec<_> = kept.iter().filter(|k| k.score >= b.score && overlap(k, b) > IOU).collect();
+            assert!(!better.is_empty(), "nothing suppresses {b:?}");
+            of_another_class += usize::from(better.iter().all(|k| k.class != b.class));
+        }
+    }
+    assert!(of_another_class > 0, "the images must have such boxes");
 }
 
 #[tokio::test]

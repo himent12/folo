@@ -316,7 +316,7 @@ pub fn templates() -> Vec<ResourceTemplate> {
         ("folo://runs/{id}/metrics", "run metrics", "Full step and epoch history; subscribable.", json),
         ("folo://runs/{id}/epochs", "run epochs", "{ epochs, last_step }: the epoch history without per-step records (about 1 KB per epoch); subscribable.", json),
         ("folo://runs/{id}/samples/{epoch}{?tile}", "validation samples", "Validation samples of an epoch as an annotated JPEG grid (truth white, predictions in class colours), 4 cells of 160 px per row (`?tile=64..512`).", jpeg),
-        ("folo://predictions/{batch_id}", "batch predictions", "Per-image boxes of a predict_batch call.", json),
+        ("folo://predictions/{batch_id}", "batch predictions", "Per-image results of a predict_batch call.", json),
         ("folo://system/throughput", "throughput", "The GET /api/system/throughput table: training img/s per (device, arch, imgsz, batch, amp) and predict latency, each row `measured` on this server or a docs/BENCHMARKS.md `reference`.", json),
         ("folo://estimate/{dataset_id}{?arch,epochs,batch,imgsz,device,amp}", "run estimate", "How long a training run would take (POST /api/runs/estimate; TrainConfig defaults for what is left out): est_epoch_s, est_total_s with a range, est_peak_vram_bytes, source and confidence.", json),
         ("folo://docs/{name}", "docs", docs_desc.as_str(), "text/markdown"),

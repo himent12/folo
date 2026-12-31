@@ -28,7 +28,40 @@ pub(crate) struct BatchCache {
     entries: HashMap<String, Entry>,
 }
 
+/// The images of a `predict_batch` that is still running. They stop at the limit of the cache, so that a result that
+/// cannot be stored does not fill the memory first.
+pub(crate) struct BatchImages {
+    images: Vec<Value>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl BatchImages {
+    /// Adds an image and returns true, or returns false when the images no longer fit into the cache.
+    pub(crate) fn push(&mut self, image: Value) -> bool {
+        self.bytes = self.bytes.saturating_add(estimate_json_bytes(&image));
+        let fits = self.bytes <= self.max_bytes;
+        if fits {
+            self.images.push(image);
+        }
+        fits
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.images.len()
+    }
+
+    pub(crate) fn into_json(self) -> Value {
+        Value::Array(self.images)
+    }
+}
+
 impl BatchCache {
+    /// Starts the list of images of a batch.
+    pub(crate) fn images(&self) -> BatchImages {
+        BatchImages { images: Vec::new(), bytes: 0, max_bytes: self.max_bytes }
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_limits(MAX_BATCHES, MAX_BATCH_BYTES)
     }

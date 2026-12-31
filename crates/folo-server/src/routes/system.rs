@@ -37,6 +37,7 @@ fn features(st: &AppState) -> Vec<String> {
         crate::store::FEATURE_TRAIN_AUTO_BATCH,
         crate::store::FEATURE_FOLO2_ARCH,
         crate::store::FEATURE_THRESHOLD_CALIBRATION,
+        crate::store::FEATURE_TASK_PREDICT,
         crate::store::FEATURE_TRAIN_SCHEDULE_OVERRIDES,
         folo_api::FEATURE_INFERENCE_PRESETS,
         folo_api::FEATURE_INFERENCE_PROFILE,
