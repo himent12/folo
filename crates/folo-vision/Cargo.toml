@@ -21,6 +21,7 @@ folo-data.workspace = true
 # The task-aligned assigner and the detection loss run as folo-gpu kernels when the head outputs are on a GPU.
 folo-gpu.workspace = true
 folo-nn.workspace = true
+bytemuck.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

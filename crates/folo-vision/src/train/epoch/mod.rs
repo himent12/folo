@@ -192,6 +192,9 @@ impl Trainer {
                 }
             }
             let x = feed::load_batch_tensor(ctx.as_ref(), self.device, &mut batch, staged, in_dt)?;
+            if (e, k) == (0, 0) {
+                self.plot_first_batch(&x, &batch);
+            }
             let vfm_batch = load_vfm_batch_targets(&mut batch, staged_vfm, distill, self.device)?;
             let lr = self.sched.lr_at(self.sched.step(), &self.opt.groups()[decay]);
             if snapshot_dirty {

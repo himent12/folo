@@ -56,6 +56,7 @@ is added (`--project` and `--name` override both parts). It contains:
 | `weights/last.folo` | the latest epoch's checkpoint, for `--resume` |
 | `metrics.jsonl` | every event of the run: each step's losses, each epoch's metrics, the logs |
 | `results.csv`, `events.out.tfevents.*` | one row per epoch and TensorBoard scalars, if you ask for them with `--set trackers.csv=true` and `--set trackers.tensorboard=true` |
+| `results.png`, `PR_curve.png`, `confusion_matrix.png`, `labels.png`, `train_batch0.jpg`, ... | plots of the training, the best validation and the data, if you ask for them with `--set plots=true` |
 | `config.json`, `samples/` | the resolved settings, and validation predictions per epoch |
 | `folo-train.json`, `train.lock` | marks the folder as a `folo train` run, and is held by the training process (what `folo stop` checks) |
 
@@ -352,8 +353,8 @@ folo serve                      # http://127.0.0.1:7878
 - **Models.** Models are the finished runs' weights, plus every `.folo` file under `<data dir>/models/`. To bring in
   a model you trained with the CLI, copy it there: `mkdir -p ~/.folo/models && cp runs/shapes-n/weights/best.folo
   ~/.folo/models/shapes-n.folo` (with `--data-dir D`, use `D/models/`).
-  Segmentation, pose and [other vision models](VISION.md#vision-tasks) are listed with their task, but the
-  server, Studio and Desktop cannot run them yet. Use `folo predict` for masks and keypoints.
+  Segmentation, pose and [other vision models](VISION.md#vision-tasks) are listed with their task, but Studio and
+  Desktop cannot run them yet. Use `folo predict` or the server's [API](API.md#inference) for masks and keypoints.
   On the Desktop model page, press **Tab** to focus the precision–recall chart. Use **←** and **→**
   to inspect precision at a recall value, hold **Shift** for larger steps and press **Esc** to clear the reading.
   If you replace a checkpoint in place and the model list reports changed metadata, Desktop reloads
@@ -436,7 +437,8 @@ with folo.Detector("runs/shapes-n/weights/best.folo", device="auto") as det:
 
 `folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier` and `folo.ObbDetector` run
 [models of other tasks](PYTHON.md#models-of-the-other-tasks-directly): masks, keypoints, image classification and oriented
-boxes. The [C ABI](FFI.md) runs them too.
+boxes. The [C ABI](FFI.md) runs them too, and adds [semantic segmentation](FFI.md#semantic-segmentation) and
+[depth](FFI.md#depth).
 
 ## 10. From an agent
 

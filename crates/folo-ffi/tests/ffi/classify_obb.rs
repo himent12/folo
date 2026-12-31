@@ -122,7 +122,7 @@ fn network_input(img: &Image) -> Tensor {
 }
 
 /// Sizes of [`images`], and central squares that are reduced by a whole number.
-fn test_images() -> Vec<Image> {
+pub(crate) fn test_images() -> Vec<Image> {
     let more = [(150, 128), (256, 300)].map(|(w, h)| synthetic_rgb_image(w, h));
     images().into_iter().chain(more).collect()
 }

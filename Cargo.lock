@@ -1031,6 +1031,7 @@ version = "0.1.0"
 name = "folo-vision"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "folo-api",
  "folo-core",
  "folo-data",

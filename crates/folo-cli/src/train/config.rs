@@ -168,7 +168,7 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             "lora_rank": 0, "lora_alpha": 16.0, "lora_target": "backbone_and_neck", "lora_train_bn": false,
             "lora_save_adapter": true,
             "max_time_secs": null, "classes": null, "single_cls": false, "fraction": 1.0,
-            "rect_train": false, "cls_weights": null, "auto_cls_weights": 0.0,
+            "rect_train": false, "cls_weights": null, "auto_cls_weights": 0.0, "plots": false,
             "trackers": { "csv": false, "tensorboard": false, "jsonl": false, "webhook": null },
         }),
     );

@@ -8,8 +8,8 @@ There are three ways to use it:
 
 - [`folo.Folo`](#one-object-for-everything-folofolo) (also `folo.YOLO`): one object that predicts, tracks, validates,
   trains, profiles and exports. It also [runs exported models](#exported-models-onnx-openvino-tensorrt). Start here.
-- [`folo.solutions`](#video-analytics-folosolutions): counting, zones, speed, heat maps and anonymization on top of its
-  results.
+- [`folo.solutions`](#video-analytics-folosolutions): counting, zones, queues, speed, distances, repetitions, heat maps and
+  anonymization on top of its results.
 - [`folo.Detector`](#the-detector-directly), [`folo.Segmenter`, `folo.PoseEstimator`, `folo.Classifier`,
   `folo.ObbDetector`](#models-of-the-other-tasks-directly) and [`folo.Tracker`](#multi-object-tracking): the native handles
   that `Folo` is built on, with nothing in between.
@@ -550,7 +550,10 @@ print(door.in_count, door.out_count, door.per_class)
 |---|---|---|
 | `ObjectCounter(region)` | How many objects crossed a line, or entered and left a polygon, per class and direction | the `Crossing`s of this frame |
 | `RegionCounter(regions, fps=)` | How many objects are in each zone, and how long each one stays | a `RegionStatus` per zone |
+| `QueueManager(queues, fps=)` | How many are waiting, for how long, and whether that is too much | a `QueueStatus` per queue |
 | `SpeedEstimator(fps=, ...)` | How fast each object moves, in `km/h`, `mph` or `m/s` | the speed per track id |
+| `DistanceCalculator()` | How far objects are from each other, and when two come too close | a `Distance` per pair, the closest first |
+| `RepCounter(keypoints)` | How many repetitions of an exercise each person did, with a pose model | a `RepStatus` per track id |
 | `Heatmap()` | Where objects are most of the time | nothing: read `grid`, or `draw` it |
 | `ObjectBlurrer(classes)` | Pictures without recognizable faces, number plates or screens | `apply(result)` returns the image |
 
@@ -571,6 +574,22 @@ looks like another that jumped.
 A visit ends with the first frame that shows that its object has been gone for more than `patience` seconds. Call
 `finish()` at the end of a video to end the visits that are still going on. Occupancy also works with `model.predict`.
 
+**Queues.** `RegionCounter` says who is in a zone in this frame, and `QueueManager` who is waiting in it:
+
+```python
+tills = solutions.QueueManager({"till 1": area}, fps=30, anchor="bottom", min_wait=5, max_length=4, max_wait=180)
+status = tills.update(result)["till 1"]
+print(status.length, status.waiting)              # 2 {7: 41.5, 12: 8.0}: seconds per track id, the first in the queue first
+if status.alert:                                  # more than 4 are waiting, or one of them for more than 3 minutes
+    open_another_till()
+```
+
+With `min_wait`, people who only walk through do not count. Somebody whom the model misses for up to `patience` seconds
+keeps the place and the time. Somebody who is seen outside is not waiting from that frame on, but gets both back when they
+return within `patience` seconds. When the tracker gives somebody a new id, their time starts again. A `QueueStatus` also has
+`peak`, those who were gone for too long and lost their place in this frame (`finished`), and `visits`, `mean_wait` and
+`longest_wait` over all of them.
+
 **Speed.** Say how large things are in one of two ways:
 
 ```python
@@ -583,6 +602,36 @@ replacement for a certified instrument.
 
 `fps` is the number of frames per second that reach `update`: with every second frame of a 30 fps video, that is 15. For a
 camera with an unsteady rate, leave it out and pass `timestamp=` in seconds with every `update`.
+
+**Distances.** `DistanceCalculator` measures every two objects between their `anchor` points, in pixels, or in metres with
+`pixels_per_meter`:
+
+```python
+gaps = solutions.DistanceCalculator(pixels_per_meter=22, min_distance=2, classes=["person", "forklift"], anchor="bottom")
+for pair in gaps.update(result):
+    if pair.alert and pair.first.class_id != pair.second.class_id:    # not for two people, or two forklifts
+        print(pair.first.track_id, pair.second.track_id, pair.value)
+```
+
+`pair.close` is set in every frame in which two objects are closer than `min_distance`, and `pair.alert` only in the first
+one. The same two give another alert after they were apart for more than `cooldown` frames. Results of `model.predict` have
+no track ids, so there every close frame is an alert. One scale only fits a camera that looks straight down: at an angle,
+people behind each other look closer than they are. Do not use it as a safety device.
+
+**Repetitions.** `RepCounter` takes the angle at the second of three keypoints, and needs a model that finds keypoints:
+
+```python
+model = Folo("people-pose.folo")
+squats = solutions.RepCounter((11, 13, 15), up_angle=160, down_angle=100)    # hip, knee and ankle in COCO's order
+for result in model.track(frames, stream=True):
+    for person, status in squats.update(result).items():
+        print(person, status.count, status.stage, status.angle)
+```
+
+From `up_angle` degrees on somebody is `up`, and up to `down_angle` they are `down`. The way to the other stage and back is
+one repetition. A frame in which a keypoint has a probability under `min_conf=0.5` changes nothing. Everybody has a count
+of their own, `counts` has all that are remembered, and `total` adds up everybody so far. The angle is that in the image, so
+place the camera at the side of the joint.
 
 **Heat maps.** Every box adds 1 to the 8-pixel cells under it. `radius=20, anchor="bottom"` adds a spot at the feet
 instead, and `decay=0.999` lets old visits fade. `draw(image, opacity=0.6)` paints `turbo`, `inferno` or `jet` colours.

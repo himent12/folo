@@ -45,6 +45,7 @@ fn pred_input() -> PredictInput {
         options: Default::default(),
         per_class_conf: None,
         conf_inclusive: false,
+        output: Default::default(),
     }
 }
 

@@ -8,14 +8,17 @@ machine with build output on `D:`, and the four subagent roles below); an extern
 
 Call `orchestrator_capabilities` once per parent thread before the first `delegate_task`.
 
-**Use only Gemini 4 Neon and GPT-6.3 Astra.** Use **Gemini 4 Neon** for everything: orchestration, planning, research,
-architecture, engine and UI implementation, debugging, testing, app play-testing, writing, and the required
-independent Neon PR review. Use **GPT-6.3 Astra** only for required independent PR reviews (and UI review rubrics
-alongside Neon). Keep both independent PR reviews on every PR regardless of who implements the change.
+**Use only Gemini 4 Neon, GPT-6.3 Astra, and Claude Opus 5.6 via Claude Code.** Use **Gemini 4 Neon** by default for
+everything: orchestration, planning, research, architecture, engine and UI implementation, debugging, testing, app
+play-testing, writing, and the required independent Neon PR review. **Claude Opus 5.6** via Claude Code may implement
+changes and provide an additional independent review. Use **GPT-6.3 Astra** only for required independent PR reviews
+(and UI review rubrics alongside Neon). Every PR still requires independent reviews from Neon and Astra regardless of
+who implements the change, and no agent grades its own PR.
 
 | Model | Assignment | T3 Code `delegate_task` target |
 |---|---|---|
 | Gemini 4 Neon | Default for all work (orchestration, implementation, play-testing, writing) and required independent PR review | `{ providerInstanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } }` |
+| Claude Opus 5.6 | Implementation and additional independent PR review via Claude Code | Via Claude Code (check `orchestrator_capabilities` if delegating in T3 Code) |
 | GPT-6.3 Astra | Required independent PR review only (and UI review rubrics alongside Neon) | `{ providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }` |
 
 For complex orchestration, architecture, or kernel work, use Neon with `thought_level: "xhigh"`.

@@ -180,10 +180,9 @@ pub fn depth_maps(depths: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<Dept
         depths.shape()
     );
     let usable = |lb: &Letterbox| {
-        let bytes = lb.orig.iter().try_fold(size_of::<f32>(), |n, &v| n.checked_mul(v as usize));
         lb.out.iter().chain(&lb.resized).all(|&v| v > 0)
             && lb.pad.iter().all(|v| v.is_finite())
-            && bytes.is_some_and(|n| n <= isize::MAX as usize)
+            && map_fits(lb.orig, isize::MAX as u64)
     };
     if let Some(lb) = letterboxes.iter().find(|lb| !usable(lb)) {
         return Err(Error::Config(format!("depth_maps: {lb:?} gives no depth map")));
@@ -192,6 +191,12 @@ pub fn depth_maps(depths: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<Dept
     let depths = host_f32(depths)?;
     let maps = depths.chunks_exact(cells[0] * cells[1]).zip(letterboxes);
     maps.map(|(depths, lb)| unletterbox(depths, cells, lb, lb.orig)).collect()
+}
+
+/// Whether a map of `[width, height]` pixels takes at most `limit` bytes. Counts in `u64`, because `usize` has 32 bits in
+/// wasm: there, 4 bytes times the width can overflow although the height is 0.
+pub(super) fn map_fits([width, height]: [u32; 2], limit: u64) -> bool {
+    u64::from(width) * u64::from(height) <= limit / size_of::<f32>() as u64
 }
 
 /// An empty vector with room for `len` values. Running out of memory is an error: in the browser, it would otherwise end

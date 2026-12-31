@@ -1,16 +1,21 @@
 //! Models of a task other than detection: segmentation (`segment.rs`), pose (`pose.rs`), classification
-//! (`classify.rs`) and oriented boxes (`obb.rs`). They share loading, the network input made straight from the
-//! caller's pixels, timing, the fields that all results report, and `folo_model_inspect_task`.
+//! (`classify.rs`), oriented boxes (`obb.rs`), semantic segmentation (`semseg.rs`) and depth (`depth.rs`). They share
+//! loading, the network input made straight from the caller's pixels, timing, the fields that all results report, and
+//! `folo_model_inspect_task`.
 
 mod classify;
+mod depth;
 mod obb;
 mod pose;
 mod segment;
+mod semseg;
 
 pub(crate) use classify::{CLASSIFY_MODELS, classify_info_json, predict_classify};
+pub(crate) use depth::{DEPTH_MODELS, Depths, depth_info_json, predict_depth};
 pub(crate) use obb::{OBB_MODELS, obb_info_json, predict_obb};
 pub(crate) use pose::{POSE_MODELS, pose_info_json, predict_pose};
 pub(crate) use segment::{SEGMENT_MODELS, predict_segment, segment_info_json};
+pub(crate) use semseg::{SEMSEG_MODELS, predict_semseg, semseg_info_json};
 
 use std::ffi::{CString, c_char};
 use std::path::Path;
@@ -26,12 +31,14 @@ use folo_nn::io::{FileMetadata, FoloFile};
 use folo_vision::nms::{NmsConfig, NmsKind};
 use folo_vision::predict::ImageView;
 use folo_vision::{Detector, Timing};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::device::{adapter_name, resolve_target, tensor_core_info};
 use crate::error::{
-    FfiError, FfiResult, alloc_owned_cstring, check_non_empty_path, lock_unpoisoned, to_json, validate_imgsz,
+    FfiError, FfiResult, alloc_owned_cstring, check_non_empty_path, lock_unpoisoned, make_cstring, to_json,
+    validate_imgsz,
 };
 use crate::ingest::Frame;
 use crate::options::LoadOptions;
@@ -174,6 +181,16 @@ fn network_input(
     Ok((input.to_device(device)?.to_dtype(dtype)?, lb))
 }
 
+/// Whether all of `values` are finite numbers. A chunk is read to its end, which is faster than looking for the first.
+fn all_finite(values: &[f32]) -> bool {
+    values.par_chunks(1 << 14).all(|chunk| chunk.iter().fold(true, |ok, v| ok & v.is_finite()))
+}
+
+/// A class name for C. A file may hold any string, but a NUL would end this one early.
+fn c_name(name: &str) -> FfiResult<CString> {
+    make_cstring(name.replace('\0', "\u{fffd}"))
+}
+
 impl<M: TaskNet> TaskHandle<M> {
     /// Predicts one image, then gives `stage` what was found, still holding the model.
     pub(crate) fn predict<T>(
@@ -220,6 +237,14 @@ impl<M: TaskNet> TaskHandle<M> {
         };
         let found = run().map_err(FfiError::from_vision)?;
         stage(&model, found)
+    }
+
+    /// The error of a network whose outputs, its `values`, are no answer.
+    fn not_finite(&self, values: &str) -> FfiError {
+        FfiError::internal(format!(
+            "the {values} of the model are not finite numbers: its weights are damaged, or too large for {}",
+            self.dtype
+        ))
     }
 
     /// Model metadata, with the fields of `extra` added.
@@ -314,5 +339,21 @@ mod tests {
         drop(input);
         let back = take_buffer(3 * SIDE * SIDE);
         assert_eq!(back.as_ptr(), address);
+    }
+
+    #[test]
+    fn one_value_that_is_not_finite_is_found_anywhere() {
+        let mut values = vec![f32::MAX; 40_000];
+        assert!(all_finite(&values) && all_finite(&[]));
+        for (at, value) in [(0, f32::NAN), (20_001, f32::INFINITY), (39_999, f32::NEG_INFINITY)] {
+            let old = std::mem::replace(&mut values[at], value);
+            assert!(!all_finite(&values), "{value} at {at}");
+            values[at] = old;
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_nul_stays_whole() {
+        assert_eq!(c_name("a\0b é").unwrap().to_str().unwrap(), "a\u{fffd}b é");
     }
 }

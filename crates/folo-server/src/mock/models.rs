@@ -14,6 +14,7 @@ use folo_api::{
     ScoredBox, Split, ValMetrics, ValReport, ValRequest, ValTiming,
 };
 use folo_nn::io::{FloatDType, ModelConfig, ModelFile, Purpose, write_export, write_weights};
+use folo_vision::boxes::{Xyxy, box_iou};
 use folo_vision::model::HeadMode;
 use folo_vision::preset::{
     DEFAULT_GPU_REPEATS, DEFAULT_GPU_WARMUP, DEFAULT_PROBE_SIZE, MultiViewMode, ProfileMeta,
@@ -106,6 +107,18 @@ pub(super) fn fake_detections(
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     out
+}
+
+/// Drops each box that overlaps a better one of any class by more than `iou`. `boxes` are sorted, best first.
+fn suppress_across_classes(boxes: Vec<ScoredBox>, iou: f32) -> Vec<ScoredBox> {
+    let corners = |b: &ScoredBox| Xyxy::new(b.x1, b.y1, b.x2, b.y2);
+    let mut kept: Vec<ScoredBox> = Vec::new();
+    for b in boxes {
+        if kept.iter().all(|k| box_iou(&corners(k), &corners(&b)) <= iou) {
+            kept.push(b);
+        }
+    }
+    kept
 }
 
 pub(super) struct StaticModel {
@@ -584,9 +597,8 @@ impl MockStore {
     ) -> Result<PredictResponse> {
         prevalidate_predict(&input, &spec)?;
         let (model, arch_name) = self.model_with_arch(&input.model_id)?;
-        if let Some(map) = &input.per_class_conf {
-            st::check_per_class_conf(map, Some(model.classes.len()))?;
-        }
+        st::check_predict_model(&model, &input, &spec)?;
+        let only = input.output.class_ids(&model.classes)?;
         st::check_predict_workload(&input.options, model.imgsz, None)?;
         let cp = checkpoint_profile_for_model(&model, &arch_name);
         let ov = spec.to_preset_overrides(None, multi_view_mode(&input.options));
@@ -633,6 +645,7 @@ impl MockStore {
         let mut boxes: Vec<ScoredBox> =
             fake_detections(&truth, w, h, &model.classes, quality_of(&model), seed)
                 .into_iter()
+                .filter(|b| only.as_ref().is_none_or(|ids| ids.contains(&b.class)))
                 .filter(|b| {
                     let thr = input
                         .per_class_conf
@@ -646,6 +659,11 @@ impl MockStore {
                     }
                 })
                 .collect();
+        // As in the real store, an NMS-free head suppresses only where tiles or views are merged.
+        let merges = input.options.tile.is_some() || input.options.tta.is_some();
+        if input.output.agnostic_nms == Some(true) && (merges || resolved.head == HeadMode::O2m) {
+            boxes = suppress_across_classes(boxes, resolved.iou);
+        }
         let final_max_det = clamp_predict_max_det(&mut input.options, resolved.max_det);
         boxes.truncate(final_max_det);
         let mut r = Rng::new(seed ^ 0x7131);
@@ -671,8 +689,8 @@ impl MockStore {
                 total_ms: r2(pre + inf + post),
             },
             device: "gpu:0".into(),
-            cold: false,
             effective: Some(Box::new(effective)),
+            ..Default::default()
         })
     }
 

@@ -1,4 +1,5 @@
-//! The backbone and neck of a detector without its head, and with the stride-4 features that v2 backbones have.
+//! The backbone and neck of a detector without its head, and with the stride-4 features that v2 backbones have. Semantic
+//! segmentation and depth decode them.
 
 use folo_core::Tensor;
 use folo_nn::{Forward, Result};
@@ -8,14 +9,14 @@ use crate::model::v2::{FoloV2Model, ScalingV2, V2Backbone};
 use crate::model::{Detector, FoloModel};
 
 /// Channels and strides of [`pyramid`]'s feature maps.
-pub(super) fn levels(det: &Detector) -> Vec<(usize, u32)> {
+pub(crate) fn levels(det: &Detector) -> Vec<(usize, u32)> {
     let p2 = det.as_v2().map(|m| (ScalingV2::of(m.config()).ch(128), 4));
     p2.into_iter().chain(det.neck_channels().into_iter().zip(det.strides())).collect()
 }
 
 /// The feature maps of `[B, 3, H, W]` images, finest first: the backbone's P2 of a v2 detector, then the P3, P4 and
 /// P5 that the neck passes to the detection head.
-pub(super) fn pyramid(det: &Detector, x: &Tensor) -> Result<Vec<Tensor>> {
+pub(crate) fn pyramid(det: &Detector, x: &Tensor) -> Result<Vec<Tensor>> {
     match det {
         Detector::V1(m) => pyramid_v1(m, x),
         Detector::V2(m) => pyramid_v2(m, x),

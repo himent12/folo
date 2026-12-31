@@ -21,23 +21,24 @@ use crate::error::{Error, Result};
 mod diag;
 pub use diag::{
     AutoBatchOptions, BoxFusion, ClassThreshold, CloudPreemptionStatus, DEFAULT_IOU_FUSION_ALPHA,
-    DEFAULT_MAX_PREEMPT_RETRIES, DEFAULT_TTA_SCALES, DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF,
-    DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST, DynamicAxes, FEATURE_BENCH_GENERATED_SOURCE,
-    FEATURE_BENCH_UPLOAD_SAFE, FEATURE_CLOUD_SPOT_RESUME, FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH,
-    FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, FEATURE_PREDICT_OPTIONS,
-    FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH, FEATURE_TRAIN_SCHEDULE_OVERRIDES,
-    FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics, InferenceSpec, MAX_API_PROFILE_IMGSZ,
-    MAX_API_PROFILE_PIXEL_PASSES, MAX_API_PROFILE_REPEATS, MAX_API_PROFILE_WALL_SECS, MAX_API_PROFILE_WARMUP,
-    MAX_PREDICT_CROP_BYTES, MAX_PREDICT_MATRIX_NMS_CANDIDATES, MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES,
-    MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES, MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, MAX_VAL_DIAG_WORST,
-    MAX_VAL_MAX_DET, MultiViewMode, NmsKind, OperatingPoint, PredictOptions, PredictPostproc,
-    PresetOverrides, RunOptions, ScoreRule, ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig,
-    ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_arch_override,
-    check_auto_batch_options, check_export_axes, check_inference_spec, check_max_preempt_retries,
-    check_per_class_conf, check_predict_options, check_predict_postproc, check_predict_workload,
+    DEFAULT_MASK_SIZE, DEFAULT_MAX_PREEMPT_RETRIES, DEFAULT_TOP_K, DEFAULT_TTA_SCALES,
+    DEFAULT_VAL_DIAG_BG_IOU, DEFAULT_VAL_DIAG_CONF, DEFAULT_VAL_DIAG_TP_IOU, DEFAULT_VAL_DIAG_WORST,
+    DynamicAxes, FEATURE_BENCH_GENERATED_SOURCE, FEATURE_BENCH_UPLOAD_SAFE, FEATURE_CLOUD_SPOT_RESUME,
+    FEATURE_EXPORT_DYNAMIC_AXES, FEATURE_FOLO2_ARCH, FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE,
+    FEATURE_PREDICT_OPTIONS, FEATURE_TASK_PREDICT, FEATURE_THRESHOLD_CALIBRATION, FEATURE_TRAIN_AUTO_BATCH,
+    FEATURE_TRAIN_SCHEDULE_OVERRIDES, FEATURE_VAL_DIAGNOSTICS, FUSION_IOU, ImageDiagnostics, InferenceSpec,
+    MAX_API_PROFILE_IMGSZ, MAX_API_PROFILE_PIXEL_PASSES, MAX_API_PROFILE_REPEATS, MAX_API_PROFILE_WALL_SECS,
+    MAX_API_PROFILE_WARMUP, MAX_MASK_SIZE, MAX_PREDICT_CROP_BYTES, MAX_PREDICT_MATRIX_NMS_CANDIDATES,
+    MAX_PREDICT_TILE_BATCH, MAX_PREDICT_TILES, MAX_PREDICT_TTA_VIEWS, MAX_PREEMPT_RETRIES,
+    MAX_PROFILE_REPEATS, MAX_PROFILE_WARMUP, MAX_VAL_DIAG_WORST, MAX_VAL_MAX_DET, MIN_MASK_SIZE,
+    MultiViewMode, NmsKind, OperatingPoint, OutputOptions, PredictOptions, PredictPostproc, PresetOverrides,
+    RunOptions, ScoreRule, ThresholdCalibration, TileConfig, TileMergeMetric, TtaConfig, ValDiagConfig,
+    ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_arch_override, check_auto_batch_options,
+    check_export_axes, check_inference_spec, check_max_preempt_retries, check_per_class_conf,
+    check_predict_model, check_predict_options, check_predict_postproc, check_predict_workload,
     check_profile_request, check_profile_workload, check_val_diag_config, check_val_inference_spec,
-    default_run_name_for_arch, effective_arch, parse_arch_override, parse_nms_kind_str, parse_nms_kind_value,
-    validate_per_class_conf,
+    default_run_name_for_arch, effective_arch, parse_arch_override, parse_classes, parse_nms_kind_str,
+    parse_nms_kind_value, validate_per_class_conf,
 };
 pub(crate) use diag::{clamp_predict_max_det, multi_view_mode, prevalidate_predict};
 
@@ -302,6 +303,8 @@ pub struct PredictInput {
     pub per_class_conf: Option<std::collections::BTreeMap<u32, f32>>,
     /// Keep detections with `score >= threshold` when true.
     pub conf_inclusive: bool,
+    /// Which classes to keep, and what models of other tasks than detection return.
+    pub output: OutputOptions,
 }
 
 /// Where the image of a prediction comes from.

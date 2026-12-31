@@ -4,6 +4,7 @@ mod class_weights;
 mod freeze_and_lr;
 mod local_swarm;
 mod optim_and_loss;
+mod plots;
 mod recipe;
 mod rect;
 mod swarm;

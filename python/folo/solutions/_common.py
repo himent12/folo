@@ -271,5 +271,5 @@ class Tracks:
         return entry[1]
 
     def items(self) -> List[Tuple[int, Any]]:
-        """The tracks that are remembered."""
-        return [(key, state) for key, (seen, state) in self._states.items() if self.frame - seen <= self._limit]
+        """The tracks that are remembered: those whose state would go on if they were in the next frame."""
+        return [(key, state) for key, (seen, state) in self._states.items() if self.frame - seen < self._limit]
