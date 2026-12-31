@@ -117,7 +117,7 @@ jobs:
           if [ "${{ runner.environment }}" = self-hosted ]; then
             venv="$HOME/gha/onnx-venv-$(printf %s "$PINS" | sha256sum | cut -c1-12)"
           fi
-          if ! "$venv/bin/python" -c "import onnx, onnxruntime, numpy, PIL, pycocotools.mask" 2>/dev/null; then
+          if ! "$venv/bin/python" -c "import onnx, onnxruntime, numpy, PIL, pycocotools.cocoeval" 2>/dev/null; then
             rm -rf "$venv"
             python -m venv "$venv"
             "$venv/bin/python" -m pip install --disable-pip-version-check $PINS
@@ -135,8 +135,8 @@ jobs:
         if: matrix.os == 'linux' && matrix.shard == 'engine'
         shell: bash
         run: |
-          # Require pycocotools here: without it the scoring tests are skipped.
-          "$FOLO_ONNX_PYTHON" -c "import pycocotools.mask"
+          # Without what the scorer needs, the scoring tests are skipped. This is the check they use, and it fails instead.
+          PYTHONPATH=bench/rf100vl "$FOLO_ONNX_PYTHON" -c "import scoring; scoring.require()"
           bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s bench/rf100vl -p "test_*.py" -v
       # The maintainers' self-hosted Windows host has an unstable CPU that occasionally crashes rustc
       # (0xc0000005 / 0xc000001d / 0xc0000409); docs/CI.md. tools/ci-retry.sh retries a step once there, and only when
