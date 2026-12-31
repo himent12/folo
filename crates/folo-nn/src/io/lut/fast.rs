@@ -3,9 +3,9 @@
 
 #[cfg(target_arch = "x86_64")]
 use super::avx2;
-use super::{HEADER, Packed, Table};
+use super::{HEADER, Packed, Table, TensorInfo, reserve};
 use crate::Result;
-use folo_core::f16;
+use folo_core::{Tensor, f16};
 
 /// Borrows the same immutable bytes that passed preflight. Never stores a decoded
 /// tensor, a per-group index or even a decoded codebook in the load plan.
@@ -97,6 +97,14 @@ impl Packed {
 }
 
 impl Checked<'_> {
+    /// Expand a preflighted block into a new F16 tensor.
+    pub(in crate::io) fn tensor(&self, info: &TensorInfo) -> Result<Tensor> {
+        let mut values = reserve(info)?;
+        values.resize(info.numel(), f16::ZERO);
+        self.expand(&mut values);
+        Ok(Tensor::from_vec(values, info.shape.as_slice())?)
+    }
+
     /// Expand a preflighted block into its shape-matched destination.
     pub(in crate::io) fn expand<T: Value>(&self, dst: &mut [T]) {
         match (*self.block, self.simd) {

@@ -143,17 +143,23 @@ fn expand_strips(tensors: &mut [TensorInfo], strips: Vec<usize>) -> Result<()> {
 
 impl Packed {
     pub(super) fn decode(self, info: &TensorInfo, data: &[u8]) -> Result<Tensor> {
-        let mut values = Vec::new();
-        values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
         match (self.checked(fast::Simd::detect(), data), self) {
-            (None, Self::Lookup(t)) => t.visit(data, |v| values.push(v))?,
-            (checked, _) => {
-                values.resize(info.numel(), f16::ZERO);
-                checked.iter().for_each(|block| block.expand(&mut values));
+            (None, Self::Lookup(t)) => {
+                let mut values = reserve(info)?;
+                t.visit(data, |v| values.push(v))?;
+                Ok(Tensor::from_vec(values, info.shape.as_slice())?)
             }
+            (Some(checked), _) => checked.tensor(info),
+            (None, Self::ZeroStrip) => unreachable!("zero strips need no check"),
         }
-        Ok(Tensor::from_vec(values, info.shape.as_slice())?)
     }
+}
+
+/// An empty buffer for the values of `info`, or an error if they do not fit in memory.
+fn reserve(info: &TensorInfo) -> Result<Vec<f16>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(info.numel()).map_err(|_| invalid())?;
+    Ok(values)
 }
 
 impl Table {
