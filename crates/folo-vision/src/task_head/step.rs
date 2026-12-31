@@ -6,13 +6,21 @@ use folo_nn::optim::{
     AdamW, GradAccumulator, OptimKind, Optimizer, Sgd, StandardGroups, accumulate_steps,
     effective_weight_decay,
 };
-use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, ema_for_run};
+use folo_nn::{DecayKind, LrSchedule, ModelEma, Module, RunningStats, ema_for_run};
 
 use super::TaskTrainConfig;
 use crate::error::{Error, Result};
 
 /// Part of the run that the weight average spans, as in the detection trainer.
 const EMA_FRACTION: f64 = 0.25;
+
+/// How the gradients of the images in an optimizer step are combined.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Combine {
+    /// They grow with the number of images, and so does the weight decay that competes with them.
+    Sum,
+    Mean,
+}
 
 /// A model in training with its optimizer.
 pub(crate) struct Stepper<M: Module> {
@@ -22,18 +30,21 @@ pub(crate) struct Stepper<M: Module> {
     opt: Box<dyn Optimizer>,
     sched: LrSchedule,
     acc: GradAccumulator,
+    /// A copy of the model's running statistics, from the last [`Stepper::save_stats`].
+    stats: RunningStats,
     accumulate: usize,
     clip: f64,
 }
 
 impl<M: Module> Stepper<M> {
     /// Optimizes `model` over `num_images` images per epoch. `average` is a model of the same shape, which holds the
-    /// weight average when `cfg.ema` is on.
+    /// weight average when `cfg.ema` is on. `combine` says what the caller passes to [`Stepper::update`].
     pub fn new(
         model: M,
         average: impl FnOnce(&M) -> Result<M>,
         cfg: &TaskTrainConfig,
         num_images: usize,
+        combine: Combine,
     ) -> Result<Self> {
         config_error_if!(num_images == 0, "the training split has no images");
         config_error_if!(
@@ -42,7 +53,10 @@ impl<M: Module> Stepper<M> {
         );
         let accumulate = accumulate_steps(cfg.nbs, cfg.batch);
         let steps = num_images.div_ceil(cfg.batch).div_ceil(accumulate) as u64;
-        let wd = effective_weight_decay(cfg.weight_decay, cfg.batch, accumulate, cfg.nbs);
+        let wd = match combine {
+            Combine::Sum => effective_weight_decay(cfg.weight_decay, cfg.batch, accumulate, cfg.nbs),
+            Combine::Mean => cfg.weight_decay,
+        };
         let groups = StandardGroups::from_module(&model).into_groups(cfg.lr0, cfg.momentum, wd);
         let opt: Box<dyn Optimizer> =
             if cfg.adamw { Box::new(AdamW::new(groups)?) } else { Box::new(Sgd::new(groups)?) };
@@ -63,7 +77,8 @@ impl<M: Module> Stepper<M> {
             None
         };
         let acc = GradAccumulator::new(&model.parameters());
-        Ok(Stepper { model, ema, opt, sched, acc, accumulate, clip: cfg.clip_grad_norm })
+        let stats = RunningStats::capture(&model)?;
+        Ok(Stepper { model, ema, opt, sched, acc, stats, accumulate, clip: cfg.clip_grad_norm })
     }
 
     /// The weights to use: the average when there is one, else the model being trained.
@@ -97,6 +112,16 @@ impl<M: Module> Stepper<M> {
     /// Learning rate of the weights in the last step.
     pub fn lr(&self) -> f64 {
         self.opt.groups()[0].lr
+    }
+
+    /// Remembers the running statistics of the norms, which a forward pass in training mode changes.
+    pub fn save_stats(&mut self) -> Result<()> {
+        Ok(self.stats.recapture()?)
+    }
+
+    /// Puts back what the last [`Stepper::save_stats`] saw, for a batch that turned out to be unusable.
+    pub fn restore_stats(&self) -> Result<()> {
+        Ok(self.stats.restore()?)
     }
 
     /// Adds the gradients of a loss to those summed so far. Returns whether enough batches are summed for a step.

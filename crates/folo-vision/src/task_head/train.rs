@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::loss::LossItems;
 use crate::model::{Detector, HeadMode};
-use crate::task_head::{DetectLoss, Stepper, host_f32};
+use crate::task_head::{Combine, DetectLoss, Stepper, host_f32};
 
 /// Loss terms after their gains, not multiplied by the batch size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -194,7 +194,7 @@ impl<M: TaskModel> TaskTrainer<M> {
         cfg.check(*model.detector().strides().iter().max().expect("three strides"))?;
         config_error_if!(model.detector().is_fused(), "a fused model cannot be trained");
         model.detector_mut().set_imgsz(cfg.imgsz);
-        let stepper = Stepper::new(model, M::same_shape, &cfg, num_images)?;
+        let stepper = Stepper::new(model, M::same_shape, &cfg, num_images, Combine::Sum)?;
         Ok(TaskTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 

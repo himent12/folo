@@ -35,6 +35,15 @@ pub fn class_masks(logits: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<Cla
         logits.shape(),
         letterboxes.len()
     );
+    let usable = |lb: &Letterbox| {
+        lb.out.iter().all(|v| *v > 0)
+            && lb.ratio.iter().all(|v| v.is_finite() && *v > 0.0)
+            && lb.pad.iter().all(|v| v.is_finite())
+            && (lb.orig[0] as usize).checked_mul(lb.orig[1] as usize).is_some()
+    };
+    if let Some(lb) = letterboxes.iter().find(|lb| !usable(lb)) {
+        return Err(Error::Config(format!("class_masks: {lb:?} places no image in the input")));
+    }
     let host = host_f32(logits)?;
     let plane = nc * h * w;
     let mask = |(image, lb): (usize, &Letterbox)| {

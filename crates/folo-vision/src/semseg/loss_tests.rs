@@ -155,10 +155,22 @@ fn ignored_pixels_and_perfect_logits_need_no_change() {
         // All pixels wrong: large, but finite, with gradients that point back.
         let wrong = one_hot(-size);
         let (loss, items) = semseg_loss(&wrong, &mask, IGNORE, &cfg).unwrap();
-        assert!(items.ce > 80.0 && items.ce.is_finite() && items.dice > 0.7, "{items:?}");
+        assert!((items.ce / size - 1.0).abs() < 0.02 && items.dice > 0.7, "{items:?}");
         let grad = f32v(loss.backward().unwrap().get(&wrong).unwrap());
         let pixel = (0..16).find(|i| mask[*i] == 0).unwrap();
         assert!(grad.iter().all(|g| g.is_finite()) && grad[pixel] < -0.05, "{grad:?}");
+    }
+}
+
+/// The probability of the right class gets too small for its logarithm, but the loss keeps the slope of its gradient.
+#[test]
+fn cross_entropy_grows_with_the_gap_to_the_right_class() {
+    let cfg = SemSegLossConfig { ce_gain: 1.0, dice_gain: 0.0 };
+    for gap in [80.0f32, 86.0, 99.0, 100.0, 101.0, 200.0, 1e6] {
+        let x = Tensor::from_vec(vec![0.0, gap], [1, 2, 1, 1]).unwrap().requires_grad_();
+        let (loss, items) = semseg_loss(&x, &[0; 4], IGNORE, &cfg).unwrap();
+        assert_eq!((items.ce, reference(&x, &[0; 4], 2)[0] as f32), (gap, gap));
+        assert_eq!(f32v(loss.backward().unwrap().get(&x).unwrap()), [-1.0, 1.0], "gap {gap}");
     }
 }
 
@@ -184,12 +196,19 @@ fn bad_inputs_are_errors_and_bad_logits_are_nan() {
         let e = semseg_loss(x, masks, IGNORE, &cfg).unwrap_err().to_string();
         assert!(e.contains(want), "{e}");
     }
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3e38, -3e38] {
         let mut values = f32v(&x);
         values[40] = bad;
-        let (loss, items) =
-            semseg_loss(&Tensor::from_vec(values, [2, 3, 4, 4]).unwrap(), &good, IGNORE, &cfg).unwrap();
+        let x = Tensor::from_vec(values, [2, 3, 4, 4]).unwrap().requires_grad_();
+        let (loss, items) = semseg_loss(&x, &good, IGNORE, &cfg).unwrap();
         assert!(f32v(&loss)[0].is_nan() && items.ce.is_nan() && items.dice.is_nan());
+        assert!(f32v(loss.backward().unwrap().get(&x).unwrap()).iter().all(|g| g.is_nan()));
+    }
+    for (ce_gain, dice_gain, want) in
+        [(-1.0, 1.0, "ce_gain"), (f32::NAN, 1.0, "ce_gain"), (1.0, f32::INFINITY, "dice_gain")]
+    {
+        let e = semseg_loss(&x, &good, IGNORE, &SemSegLossConfig { ce_gain, dice_gain }).unwrap_err();
+        assert!(e.to_string().contains(want), "{e}");
     }
     // Without gradients the value is the same and nothing is recorded.
     let recorded = semseg_loss(&x, &good, IGNORE, &cfg).unwrap().0;

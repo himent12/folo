@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::{FoloSemSegModel, SemSegLossConfig, SemSegLossItems, SemSegReport, semseg_loss};
 use crate::error::{Error, Result};
-use crate::task_head::{Stepper, TaskTrainConfig};
+use crate::task_head::{Combine, Stepper, TaskTrainConfig};
 
 /// Means over one epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -46,9 +46,10 @@ impl SemSegTrainer {
         num_images: usize,
     ) -> Result<Self> {
         cfg.check(*model.detector.strides().iter().max().expect("three strides"))?;
+        loss.check()?;
         config_error_if!(model.is_fused(), "a fused model cannot be trained");
         model.detector.set_imgsz(cfg.imgsz);
-        let stepper = Stepper::new(model, FoloSemSegModel::same_shape, &cfg, num_images)?;
+        let stepper = Stepper::new(model, FoloSemSegModel::same_shape, &cfg, num_images, Combine::Mean)?;
         Ok(SemSegTrainer { stepper, loss, cfg, num_images, pending: 0, unreadable: BTreeMap::new() })
     }
 
@@ -75,9 +76,19 @@ impl SemSegTrainer {
     }
 
     /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss or a
-    /// gradient is not finite, without changing the weights and dropping the gradients summed so far.
-    pub fn step(&mut self, batch: SemSegBatch) -> Result<SemSegLossItems> {
-        self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
+    /// gradient is not finite, without changing the weights and dropping the gradients summed so far. The running
+    /// statistics of the norms are then what they were before the batch.
+    pub fn step(&mut self, mut batch: SemSegBatch) -> Result<SemSegLossItems> {
+        self.unreadable.extend(batch.unreadable.drain(..).map(|u| (u.index, u.reason)));
+        self.stepper.save_stats()?;
+        let items = self.try_step(batch);
+        if items.is_err() {
+            self.stepper.restore_stats()?;
+        }
+        items
+    }
+
+    fn try_step(&mut self, batch: SemSegBatch) -> Result<SemSegLossItems> {
         let model = &self.stepper.model;
         model.train();
         let images = Tensor::from_vec(batch.images, batch.shape)?.to_device(model.device())?;

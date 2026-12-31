@@ -96,8 +96,6 @@ impl ClassMask {
         let (left, top, rw, rh) = lb.checked_window();
         let [ow, oh] = lb.out.map(|v| v as usize);
         let mut out = ClassMask::new(ow, oh, fill);
-        // The pixel whose area holds the centre of pixel `i` after scaling `from` pixels to `to`.
-        let nearest = |i: usize, from: usize, to: usize| (2 * i + 1) * from / (2 * to);
         let columns: Vec<usize> = (0..rw).map(|x| nearest(x, self.width, rw)).collect();
         for y in 0..rh {
             let src = &self.data[nearest(y, self.height, rh) * self.width..][..self.width];
@@ -333,6 +331,12 @@ fn same_size(image: (u32, u32), mask: (u32, u32)) -> Result<(), String> {
     Ok(())
 }
 
+/// The pixel whose area holds the centre of pixel `i` after scaling `from` pixels to `to`.
+fn nearest(i: usize, from: usize, to: usize) -> usize {
+    // Wide enough for every size of an image, also where `usize` has 32 bits.
+    ((2 * i as u128 + 1) * from as u128 / (2 * to as u128)) as usize
+}
+
 /// An opened dataset: its splits, class names and the problems found while loading.
 #[derive(Clone, Debug)]
 pub struct LoadedSemSeg {
@@ -471,6 +475,15 @@ pub fn open_semseg(path: impl AsRef<Path>) -> Result<LoadedSemSeg> {
             "{shown}: the ignore index {} is one of the {} classes. Give pixels without a class another value with \
              `label_mapping`",
             keys.ignore,
+            names.len()
+        );
+    }
+    let class = |to: u8| usize::from(to) < names.len() || to == keys.ignore;
+    if let Some((from, to)) =
+        keys.map.iter().enumerate().find(|(from, to)| *from != usize::from(**to) && !class(**to))
+    {
+        bail_fmt!(
+            "{shown}: `label_mapping` gives {from} the class {to}, but there are {} classes",
             names.len()
         );
     }

@@ -31,6 +31,15 @@ impl Default for SemSegLossConfig {
     }
 }
 
+impl SemSegLossConfig {
+    pub(super) fn check(&self) -> Result<()> {
+        for (name, gain) in [("ce_gain", self.ce_gain), ("dice_gain", self.dice_gain)] {
+            config_error_if!(!(gain.is_finite() && gain >= 0.0), "{name} must be 0 or more, got {gain}");
+        }
+        Ok(())
+    }
+}
+
 /// The terms after their gains.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct SemSegLossItems {
@@ -144,7 +153,10 @@ struct Scratch {
     /// 1 where a pixel has a class, else 0.
     valid: Vec<f32>,
     max: Vec<f32>,
-    sum: Vec<f32>,
+    /// How far the logit of a pixel's class is below the largest one. Not set for pixels without a class.
+    gap: Vec<f32>,
+    /// One over the sum of `e^(logit - max)`.
+    scale: Vec<f32>,
     mean: Vec<f32>,
 }
 
@@ -169,13 +181,15 @@ impl View<'_> {
             truth: vec![self.ignore; row],
             valid: vec![0.0; row],
             max: vec![0.0; row],
-            sum: vec![0.0; row],
+            gap: vec![0.0; row],
+            scale: vec![0.0; row],
             mean: vec![0.0; row],
         }
     }
 
     /// Calls `f` for every mask row in a cell between two rows of logits, with the weight of the second one and the
-    /// class probabilities in `scratch.values`. Rows without any class are left out.
+    /// class probabilities in `scratch.values`. `scratch.gap` and `scratch.scale` belong to that row too. Rows without
+    /// any class are left out.
     #[inline(always)]
     fn rows(&self, cell: usize, s: &mut Scratch, mut f: impl FnMut(f32, &mut Scratch)) {
         let ([nc, h, w], up) = (self.dims, self.up);
@@ -197,7 +211,7 @@ impl View<'_> {
                 continue;
             }
             s.max.fill(f32::NEG_INFINITY);
-            s.sum.fill(0.0);
+            s.scale.fill(0.0);
             let (above, below) = s.wide.split_at(nc * row);
             let pairs = above.chunks_exact(row).zip(below.chunks_exact(row));
             for (values, (above, below)) in s.values.chunks_exact_mut(row).zip(pairs) {
@@ -206,15 +220,18 @@ impl View<'_> {
                     *m = if *v > *m { *v } else { *m };
                 }
             }
+            for (x, &t) in s.truth.iter().enumerate().filter(|(_, t)| **t != self.ignore) {
+                s.gap[x] = s.max[x] - s.values[usize::from(t) * row + x];
+            }
             for values in s.values.chunks_exact_mut(row) {
-                for ((v, m), sum) in values.iter_mut().zip(&s.max).zip(&mut s.sum) {
+                for ((v, m), sum) in values.iter_mut().zip(&s.max).zip(&mut s.scale) {
                     *v = exp_negative(*v - m);
                     *sum += *v;
                 }
             }
-            s.sum.iter_mut().for_each(|v| *v = 1.0 / *v);
+            s.scale.iter_mut().for_each(|v| *v = 1.0 / *v);
             for values in s.values.chunks_exact_mut(row) {
-                for (v, scale) in values.iter_mut().zip(&s.sum) {
+                for (v, scale) in values.iter_mut().zip(&s.scale) {
                     *v *= scale;
                 }
             }
@@ -233,8 +250,8 @@ impl View<'_> {
                 }
                 for (x, &t) in s.truth.iter().enumerate().filter(|(_, t)| **t != self.ignore) {
                     let p = s.values[usize::from(t) * row + x];
-                    // At most 87 per pixel, the logarithm of the smallest normal number. The gradient does not need it.
-                    out.ce -= f64::from(p.max(f32::MIN_POSITIVE).ln());
+                    // Not `-ln p`: a class far below the best one has a p that is too small for its logarithm.
+                    out.ce += f64::from(s.gap[x]) - f64::from(s.scale[x].ln());
                     out.pixels += 1;
                     let class = &mut out.classes[usize::from(t)];
                     class[1] += f64::from(p);
@@ -263,7 +280,8 @@ impl View<'_> {
                         *m -= p * slope;
                     }
                 }
-                let own = &mut s.sum;
+                // The gradient has no other use for this row.
+                let own = &mut s.gap;
                 for (x, &t) in s.truth.iter().enumerate().filter(|(_, t)| **t != self.ignore) {
                     own[x] = s.values[usize::from(t) * row + x] * slopes.dice[usize::from(t)][1];
                     s.mean[x] -= own[x];
@@ -370,14 +388,15 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Pixels with `ignore_index` count for nothing. Without any other pixel, the loss is 0 with zero gradients.
 ///
 /// It is computed on the CPU for tensors of any device and needs memory for the logits only, not for the upsampled
-/// ones. On a GPU this reads the logits back and uploads their gradient. A logit that is not finite makes both terms
-/// NaN.
+/// ones. On a GPU this reads the logits back and uploads their gradient. A logit that is not finite, or so large that
+/// the difference of two could overflow, makes both terms and the whole gradient NaN.
 pub fn semseg_loss(
     logits: &Tensor,
     masks: &[u8],
     ignore_index: u8,
     cfg: &SemSegLossConfig,
 ) -> Result<(Tensor, SemSegLossItems)> {
+    cfg.check()?;
     let [b, nc, h, w] = logits.dims()[..] else {
         return Err(Error::Config(format!(
             "semseg_loss: logits must be [B, C, h, w], got {}",
@@ -399,9 +418,9 @@ pub fn semseg_loss(
         return Err(Error::Dataset(format!("a mask has the value {t}, but the model has {nc} classes")));
     }
     let host = host_f32(logits)?;
-    if host.par_iter().any(|v| !v.is_finite()) {
+    if !host.par_iter().all(|v| v.abs() <= f32::MAX / 2.0) {
         let items = SemSegLossItems { ce: f32::NAN, dice: f32::NAN };
-        return Ok((Tensor::from_vec(vec![f32::NAN], [])?.to_device(logits.device())?, items));
+        return Ok((with_gradient(logits, f32::NAN, || vec![f32::NAN; host.len()])?, items));
     }
     let up = Upsample::new(factor);
     let (plane, pixels) = (nc * h * w, h * w * factor * factor);
@@ -444,32 +463,40 @@ pub fn semseg_loss(
         ce: (f64::from(cfg.ce_gain) * sums.ce / sums.pixels as f64) as f32,
         dice: (f64::from(cfg.dice_gain) * dice) as f32,
     };
-    let device = logits.device();
-    let value = Tensor::from_vec(vec![items.total()], [])?.to_device(device)?;
-    if !is_grad_enabled() || !logits.requires_grad() {
-        return Ok((value, items));
-    }
-    // Neighboring bands share a row of logits, which takes the sum of both.
-    let parts: Vec<_> = tasks
-        .map_init(scratch, |s, i| {
-            let (view, cells) = band(i);
-            (up.inputs(cells.start, h)[0], view.gradient(cells, &slopes, s))
-        })
-        .collect();
-    let mut grad = vec![0.0f32; b * plane];
-    grad.par_chunks_mut(h * w).enumerate().for_each(|(i, grad)| {
-        let (image, class) = (i / nc, i % nc);
-        for (first, rows) in &parts[image * bands..][..bands] {
-            for (to, from) in grad[first * w..].chunks_exact_mut(w).zip(rows.chunks_exact(nc * w)) {
-                to.iter_mut().zip(&from[class * w..]).for_each(|(g, v)| *g += v);
+    let gradient = || {
+        // Neighboring bands share a row of logits, which takes the sum of both.
+        let parts: Vec<_> = tasks
+            .map_init(scratch, |s, i| {
+                let (view, cells) = band(i);
+                (up.inputs(cells.start, h)[0], view.gradient(cells, &slopes, s))
+            })
+            .collect();
+        let mut grad = vec![0.0f32; b * plane];
+        grad.par_chunks_mut(h * w).enumerate().for_each(|(i, grad)| {
+            let (image, class) = (i / nc, i % nc);
+            for (first, rows) in &parts[image * bands..][..bands] {
+                for (to, from) in grad[first * w..].chunks_exact_mut(w).zip(rows.chunks_exact(nc * w)) {
+                    to.iter_mut().zip(&from[class * w..]).for_each(|(g, v)| *g += v);
+                }
             }
-        }
-    });
-    let grad = Tensor::from_vec(grad, [b, nc, h, w])?.to_device(device)?;
-    let loss = Tensor::custom_op_only_saved("semseg_loss", &[logits], &[], value, move |g| {
+        });
+        grad
+    };
+    Ok((with_gradient(logits, items.total(), gradient)?, items))
+}
+
+/// The scalar `value` on the device of `logits`, whose gradient by the logits is `gradient`. That is only computed when
+/// something needs it.
+fn with_gradient(logits: &Tensor, value: f32, gradient: impl FnOnce() -> Vec<f32>) -> Result<Tensor> {
+    let device = logits.device();
+    let value = Tensor::from_vec(vec![value], [])?.to_device(device)?;
+    if !is_grad_enabled() || !logits.requires_grad() {
+        return Ok(value);
+    }
+    let grad = Tensor::from_vec(gradient(), logits.dims())?.to_device(device)?;
+    Ok(Tensor::custom_op_only_saved("semseg_loss", &[logits], &[], value, move |g| {
         Ok(vec![Some(grad.mul(g)?)])
-    })?;
-    Ok((loss, items))
+    })?)
 }
 
 #[cfg(test)]

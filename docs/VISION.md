@@ -1192,7 +1192,8 @@ P2 -> 1x1 --------------------+-> 3x3 -> 1x1 -> logits [B, classes, H/s, W/s]
   checked against finite differences. On a GPU that means one download of the logits and one upload of their gradient
   per step.
 - **Training.** `SemSegTrainer` takes the `TaskTrainConfig` of the other tasks and behaves like `TaskTrainer`, except
-  that a step follows the mean gradient of its images instead of the sum. Training sees letterboxed images; their
+  that a step follows the mean gradient of its images instead of the sum, so neither the learning rate nor the weight
+  decay depends on the batch size. Training sees letterboxed images; their
   padding has no class and does not count. Crops, scaling and color changes are not available yet, and neither
   `folo train` nor Studio offers this task.
 - **Prediction.** `predict` returns one `ClassMask` per image, at the image's own size. It goes from the logits to the

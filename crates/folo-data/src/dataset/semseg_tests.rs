@@ -193,6 +193,16 @@ fn small(dir: &Path, masks_dir: &str, values: &[u8], keys: &str) -> PathBuf {
 }
 
 #[test]
+fn nearest_pixels_are_exact_for_the_largest_images() {
+    let most = u32::MAX as usize;
+    for i in [0, 1, 32_768, most / 2, most - 1] {
+        assert_eq!(nearest(i, most, most), i);
+    }
+    assert_eq!([0, 1, 2].map(|i| nearest(i, most, 3)), [most / 6, most / 2, most / 6 * 5 + 2]);
+    assert_eq!([0, 1, 2, 3, 4, 5].map(|i| nearest(i, 3, 6)), [0, 0, 1, 1, 2, 2]);
+}
+
+#[test]
 fn yaml_keys_place_and_remap_the_masks() {
     let tmp = TestDir::new("data-semseg-keys");
     let keys = "masks_dir: labels/ids\nnames: {0: road, 1: sky}\nlabel_mapping:\n  -1: ignore_label\n  0: ignore_label\n  \
@@ -215,6 +225,8 @@ fn yaml_keys_place_and_remap_the_masks() {
         ("names: [a]\nlabel_mapping: [1]\n", "`label_mapping`"),
         ("names: [a]\nlabel_mapping: {1: other}\n", "the class String"),
         ("names: [a]\nlabel_mapping: {x: 1}\n", "not a mask value"),
+        ("names: [a, b]\nlabel_mapping: {0: 99}\n", "gives 0 the class 99, but there are 2 classes"),
+        ("names: [a]\nignore_index: 9\nlabel_mapping: {3: 255}\n", "gives 3 the class 255"),
         ("names: [a]\nmasks_dir: elsewhere\n", "none of 2 images has a usable mask, for example"),
     ]
     .into_iter()

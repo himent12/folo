@@ -36,7 +36,9 @@ fn bilinear_upsampling_matches_its_definition() {
             }
         }
     }
-    assert!(upsample_bilinear2x(&Tensor::zeros([3, 4])).is_err());
+    for dims in [&[3, 4][..], &[1, 1, 0, 4], &[1, 1, 4, 0]] {
+        assert!(upsample_bilinear2x(&Tensor::zeros(dims)).is_err(), "{dims:?}");
+    }
 }
 
 /// The encoder repeats what the detectors do before their heads, so this keeps the two together.
@@ -214,6 +216,16 @@ fn class_masks_match_a_pixel_by_pixel_reference() {
         (&Tensor::zeros([3, 4, 4]), &boxes[..3]),
     ] {
         assert!(class_masks(logits, boxes).unwrap_err().to_string().contains("class_masks"));
+    }
+    let good = boxes[0];
+    for bad in [
+        Letterbox { out: [0, 64], ..good },
+        Letterbox { ratio: [1.0, f32::NAN], ..good },
+        Letterbox { ratio: [0.0, 1.0], ..good },
+        Letterbox { pad: [f32::INFINITY, 0.0], ..good },
+    ] {
+        let e = class_masks(&Tensor::zeros([1, 3, 4, 4]), &[bad]).unwrap_err().to_string();
+        assert!(e.contains("places no image"), "{e}");
     }
 }
 
@@ -401,6 +413,11 @@ fn weights(model: &FoloSemSegModel) -> Vec<f32> {
     model.parameters().iter().flat_map(f32v).collect()
 }
 
+/// The running statistics of the norms.
+fn statistics(model: &FoloSemSegModel) -> Vec<f32> {
+    model.named_buffers().iter().flat_map(|(_, t)| f32v(t)).collect()
+}
+
 #[test]
 fn a_step_is_the_mean_over_its_images() {
     let sgd = |batch, nbs| TaskTrainConfig {
@@ -411,6 +428,8 @@ fn a_step_is_the_mean_over_its_images() {
         warmup_epochs: 0.0,
         // Clipping would make gradients of different lengths the same.
         clip_grad_norm: 0.0,
+        // Enough to move the weights as much as the gradient does.
+        weight_decay: 100.0,
         ema: false,
         // Dice and the batch statistics are the same for copies of an image, so only the number of images differs.
         ..Default::default()
@@ -429,7 +448,7 @@ fn a_step_is_the_mean_over_its_images() {
     let one = run(sgd(1, 1), 1);
     let size = one.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(size > 1e-4, "the weights moved by {size}");
-    for (cfg, images) in [(sgd(4, 4), 4), (sgd(1, 3), 3)] {
+    for (cfg, images) in [(sgd(4, 4), 4), (sgd(1, 3), 3), (sgd(4, 2), 4), (sgd(3, 4), 3)] {
         let off = run(cfg, images).iter().zip(&one).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(off < 0.01 * size, "{images} images: {off} of {size}");
     }
@@ -448,7 +467,8 @@ fn a_refused_batch_does_not_shrink_the_next_step() {
         ema: false,
         ..Default::default()
     };
-    let start = weights(trainer(cfg.clone(), 1).model());
+    let new = trainer(cfg.clone(), 1);
+    let (start, norms) = (weights(new.model()), statistics(new.model()));
     let run = |refuse: bool| {
         let mut trainer = trainer(cfg.clone(), 1);
         if refuse {
@@ -456,6 +476,7 @@ fn a_refused_batch_does_not_shrink_the_next_step() {
             let _g = no_grad();
             assert!(trainer.step(batch(&data, &[0, 0, 0])).is_err());
             assert_eq!((trainer.steps(), weights(trainer.model()) == start), (0, true));
+            assert!(statistics(trainer.model()) == norms);
         }
         trainer.step(batch(&data, &[0])).unwrap();
         weights(trainer.model()).iter().zip(&start).map(|(a, b)| a - b).collect::<Vec<_>>()
@@ -473,10 +494,12 @@ fn a_diverged_run_stops_with_the_weights_it_had() {
     let mut trainer = trainer(cfg, 2);
     let before = weights(trainer.model());
     trainer.step(batch(&data, &[0])).unwrap();
+    let norms = statistics(trainer.model());
     let mut bad = batch(&data, &[1]);
     bad.images[100] = f32::NAN;
     let e = trainer.step(bad).unwrap_err().to_string();
     assert!(e.contains("the loss is not finite") && trainer.steps() == 0, "{e}");
+    assert!(statistics(trainer.model()) == norms);
     // The first batch went with it, and the next step starts over.
     trainer.update().unwrap();
     assert_eq!((trainer.steps(), weights(trainer.model()) == before), (0, true));
@@ -484,6 +507,10 @@ fn a_diverged_run_stops_with_the_weights_it_had() {
     assert_eq!(trainer.steps(), 0);
     trainer.update().unwrap();
     assert_eq!((trainer.steps(), weights(trainer.model()) == before), (1, false));
+    // The model still works: the bad batch did not stay in the statistics of its norms.
+    let model = trainer.into_model().unwrap();
+    let images = Tensor::from_vec(batch(&data, &[1]).images, [1, 3, 64, 64]).unwrap();
+    assert!(f32v(&model.forward(&images).unwrap()).iter().all(|v| v.is_finite()));
 }
 
 #[test]
@@ -557,6 +584,9 @@ fn datasets_that_do_not_fit_are_refused() {
         let e = trainer.fit(train, val, |_, _, _| Ok(true)).unwrap_err().to_string();
         assert!(e.contains(want) && trainer.steps() == 0, "{e}");
     }
+    let gain = SemSegLossConfig { dice_gain: -1.0, ..Default::default() };
+    let e = SemSegTrainer::new(random_model(&configs(3)[0], 5), gain, cfg.clone(), 1).err().unwrap();
+    assert!(e.to_string().contains("dice_gain"), "{e}");
     let new = |model, cfg, images| {
         SemSegTrainer::new(model, SemSegLossConfig::default(), cfg, images).err().unwrap().to_string()
     };
