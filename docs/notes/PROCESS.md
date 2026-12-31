@@ -8,18 +8,17 @@ machine with build output on `D:`, and the four subagent roles below); an extern
 
 Call `orchestrator_capabilities` once per parent thread before the first `delegate_task`.
 
-**Use only Gemini 4 Neon, GPT-6.3 Astra, and Claude Opus 5.6 (via Claude Code).** Use **Gemini 4 Neon** by default for
+**Use only Gemini 4 Neon, GPT-6.3 Astra, and Claude Opus 5.6 via Claude Code.** Use **Gemini 4 Neon** by default for
 everything: orchestration, planning, research, architecture, engine and UI implementation, debugging, testing, app
-play-testing, writing, and the required independent Neon PR review. **Claude Opus 5.6** (via Claude Code) is also
-allowed for implementation and additional independent PR review. Use **GPT-6.3 Astra** only for required independent PR
-reviews (and UI review rubrics alongside Neon). Keep both required independent PR reviews (Neon and Astra) on every PR
-regardless of who implements the change; an independent Opus review is additional and does not replace either required
-review.
+play-testing, writing, and the required independent Neon PR review. **Claude Opus 5.6** via Claude Code may implement
+changes and provide an additional independent review. Use **GPT-6.3 Astra** only for required independent PR reviews
+(and UI review rubrics alongside Neon). Every PR still requires independent reviews from Neon and Astra regardless of
+who implements the change, and no agent grades its own PR.
 
 | Model | Assignment | T3 Code `delegate_task` target |
 |---|---|---|
 | Gemini 4 Neon | Default for all work (orchestration, implementation, play-testing, writing) and required independent PR review | `{ providerInstanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } }` |
-| Claude Opus 5.6 | Allowed for implementation and additional independent PR review (via Claude Code; never self-review) | Via Claude Code (check `orchestrator_capabilities` if delegating in T3 Code) |
+| Claude Opus 5.6 | Implementation and additional independent PR review via Claude Code | Via Claude Code (check `orchestrator_capabilities` if delegating in T3 Code) |
 | GPT-6.3 Astra | Required independent PR review only (and UI review rubrics alongside Neon) | `{ providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }` |
 
 For complex orchestration, architecture, or kernel work, use Neon with `thought_level: "xhigh"`.
@@ -52,14 +51,12 @@ For complex orchestration, architecture, or kernel work, use Neon with `thought_
    --body-file <file>`). The body states what changed, why, how it was tested, benchmark numbers if hot paths changed,
    and any follow-ups.
 5. **Independent code review and play-testing**
-   - In every review round, launch the **two required fresh, independent read-only reviewers** against the PR diff (`origin/main..HEAD`):
+   - In every review round, launch **two fresh, independent read-only reviewers** against the PR diff (`origin/main..HEAD`):
      1. **Gemini 4 Neon (`high`)** via a fresh `delegate_task`:
         `target = { providerInstanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } }`
         Never let the implementing agent grade its own PR.
      2. **GPT-6.3 Astra (`high`, standard)** via `delegate_task`:
         `target = { providerInstanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high", serviceTier: "default" } }`
-   - An independent read-only **Claude Opus 5.6** review via Claude Code may also be added (never by the implementing
-     agent), in addition to — never instead of — the required Neon and Astra reviews.
    - Pass `role: "review"`, `isolation: "shared"`, the PR number and URL, the absolute path of your checkout, and the
      branch.
    - Ask both reviewers to inspect the diff against `origin/main` for correctness bugs, soundness (`unsafe`), numerical
@@ -70,7 +67,7 @@ For complex orchestration, architecture, or kernel work, use Neon with `thought_
      useful set of checks for the changes. Request another independent review if material risk remains.
      Leave optional improvements for later when they would expand the scope of the PR.
 6. Post the final review summary as a PR comment (`pull_request_respond` or `gh pr comment`), noting which findings from
-   Neon, Astra, and any additional Opus review were fixed or declined and why.
+   Neon and Astra were fixed or declined and why.
 7. Do **not** merge unless your task says so. Finish with one line: `PR <full URL>, head <SHA>, checks and reviews <state>`.
 
 ## 3. PR reviewers & app play-testers
@@ -79,9 +76,8 @@ Used in two complementary ways, always as independent subagents that do not sile
 
 - **Dual PR code review (every PR to `main`):** Both **Gemini 4 Neon (`thought_level: "high"`)** and **GPT-6.3 Astra
   (`reasoningEffort: "high"`, `serviceTier: "default"`)** inspect diffs against `origin/main` read-only and report
-  blocking, should-fix, and nit findings with exact `file:line` references and concrete failure scenarios. An
-  independent **Claude Opus 5.6** (via Claude Code) review may be run as an additional review, never replacing Neon or
-  Astra and never by the implementing agent. The orchestrator makes the final readiness call.
+  blocking, should-fix, and nit findings with exact `file:line` references and concrete failure scenarios. The
+  orchestrator makes the final readiness call.
 - **App play-testing:** Exercise FOLO Studio (`apps/studio/`), FOLO Desktop (`apps/desktop/`), `folo` CLI, and `folo mcp` like
   a real, demanding user — starting servers, running real and `--mock` flows, testing bad inputs, empty/error states,
   disconnects, keyboard navigation, and cross-app parity. Return concrete, reproducible findings (steps, observed vs
