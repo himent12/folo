@@ -9,7 +9,7 @@
   "n-transfer": {"about": "Nano, slower backbone and an optimizer step every batch", "weights": "folo-n", "train": ["--amp", "--optimizer", "musgd", "--lr0", "0.005", "--lrf", "0.05", "--cos-lr", "--mosaic", "0.8", "--close-mosaic", "15", "--set", "nbs=16", "--set", "backbone_lr_scale=0.25"]},
   "s-transfer": {"about": "Small, slower backbone and an optimizer step every batch", "weights": "folo-s", "train": ["--amp", "--optimizer", "musgd", "--lr0", "0.005", "--lrf", "0.05", "--cos-lr", "--mosaic", "0.8", "--close-mosaic", "15", "--set", "nbs=16", "--set", "backbone_lr_scale=0.25"]},
   "s-multiscale": {"about": "Small, training size varies by 25%", "weights": "folo-s", "train": ["--amp", "--set", "multi_scale=0.25"]},
-  "s-lora16": {"about": "Small, LoRA of rank 16 instead of a full fine-tune", "weights": "folo-s", "train": ["--amp", "--lora-rank", "16"]},
+  "s-lora16": {"about": "Small, LoRA of rank 16 instead of a full fine-tune", "weights": "folo-s", "train": ["--amp", "--set", "lora_rank=16"]},
   "s-scratch": {"about": "Small without pretrained weights, to see what they add", "model": "folo2-s"},
 
   "s-frontier": {"about": "Small with the CNN frontier recipe and its pretrained weights", "weights": "folo2-s-frontier.folo", "train": ["--amp", "--recipe", "frontier"]},

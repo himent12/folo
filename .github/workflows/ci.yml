@@ -99,7 +99,7 @@ jobs:
       # crates/folo-cli/tests/onnx.rs (apps) run exported graphs in onnxruntime through bench/parity/onnx_check.py.
       # The tests skip without a Python; on Linux both test shards get one (pinned onnx / onnxruntime / numpy / pillow) and
       # FOLO_ONNX_REQUIRED turns a missing or broken one into a failure. A self-hosted runner keeps the venv next to
-      # its target dir, one per set of pins.
+      # its target dir, one per set of pins. It also has pycocotools, for the tests of bench/rf100vl.
       - uses: actions/setup-python@v5
         if: matrix.os == 'linux' && matrix.shard != 'check'
         with:
@@ -107,17 +107,17 @@ jobs:
       - name: check detector benchmark records and published tables
         if: matrix.os == 'linux' && matrix.shard == 'engine'
         run: python -m unittest discover -s bench/baselines -p "test_*.py"
-      - name: onnx / onnxruntime / numpy / pillow (pinned)
+      - name: onnx / onnxruntime / numpy / pillow / pycocotools (pinned)
         if: matrix.os == 'linux' && matrix.shard != 'check'
         shell: bash
         env:
-          PINS: onnx==1.23.2 onnxruntime==1.31.1 numpy==2.5.4 pillow==13.0.0
+          PINS: onnx==1.23.2 onnxruntime==1.31.1 numpy==2.5.4 pillow==13.0.0 pycocotools==2.0.11
         run: |
           venv="$RUNNER_TEMP/onnx-venv"
           if [ "${{ runner.environment }}" = self-hosted ]; then
             venv="$HOME/gha/onnx-venv-$(printf %s "$PINS" | sha256sum | cut -c1-12)"
           fi
-          if ! "$venv/bin/python" -c "import onnx, onnxruntime, numpy, PIL" 2>/dev/null; then
+          if ! "$venv/bin/python" -c "import onnx, onnxruntime, numpy, PIL, pycocotools.cocoeval" 2>/dev/null; then
             rm -rf "$venv"
             python -m venv "$venv"
             "$venv/bin/python" -m pip install --disable-pip-version-check $PINS
@@ -131,6 +131,13 @@ jobs:
           # Require NumPy here: without it the test module is skipped.
           "$FOLO_ONNX_PYTHON" -c "import numpy"
           bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s scripts -p "test_convert_backbone.py" -v
+      - name: test the RF100-VL benchmark
+        if: matrix.os == 'linux' && matrix.shard == 'engine'
+        shell: bash
+        run: |
+          # Without what the scorer needs, the scoring tests are skipped. This is the check they use, and it fails instead.
+          PYTHONPATH=bench/rf100vl "$FOLO_ONNX_PYTHON" -c "import scoring; scoring.require()"
+          bash tools/test-tmp.sh "$FOLO_ONNX_PYTHON" -m unittest discover -s bench/rf100vl -p "test_*.py" -v
       # The maintainers' self-hosted Windows host has an unstable CPU that occasionally crashes rustc
       # (0xc0000005 / 0xc000001d / 0xc0000409); docs/CI.md. tools/ci-retry.sh retries a step once there, and only when
       # its output shows one of those crash codes: compile errors and failing or flaky tests are never retried.
