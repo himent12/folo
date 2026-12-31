@@ -466,7 +466,9 @@ define_bounds! {
     TRAIN_IMGSZ = NumericBounds::int_range_multiple(64, 4096, IMGSZ_STRIDE) => "`folo train --imgsz`.";
     TRAIN_LR0 = NumericBounds::float_range(0.0, false, 10.0, false) => "`folo train --lr0`.";
     TRAIN_LRF = NumericBounds::float_range(0.0, false, 1.0, true) => "`folo train --lrf`.";
+    TRAIN_FRACTION = NumericBounds::float_range(0.0, false, 1.0, true) => "`folo train --fraction`.";
     TRAIN_SCALE = NumericBounds::float_range(0.0, true, 1.0, false) => "`folo train --scale`.";
+    TRAIN_MAX_HOURS = NumericBounds::float_range(0.0, false, 8760.0, true) => "`folo train --max-hours` (with `--cloud`: [`CLOUD_MAX_HOURS`]).";
     CLOUD_MAX_HOURS = NumericBounds::float_range(0.25, true, 720.0, true) => "`folo train --cloud --max-hours`.";
     CLOUD_DISK_GB = NumericBounds::int_range(10, 4096) => "`folo train --cloud --disk-gb`.";
     CLOUD_SWARM_SIZE = NumericBounds::int_range(1, folo_api::MAX_SWARM_SIZE as u64) => "`folo train --cloud --swarm-size`.";
@@ -529,9 +531,10 @@ pub const ARG_BOUNDS: &[(&str, &str, NumericBounds)] = cmd_table! {
     "folo train" => {
         ["epochs"]: TRAIN_EPOCHS, ["auto_batch_target"]: TRAIN_AUTO_BATCH_TARGET, ["imgsz"]: TRAIN_IMGSZ,
         ["lr0"]: TRAIN_LR0, ["lrf"]: TRAIN_LRF, ["scale"]: TRAIN_SCALE,
+        ["fraction"]: TRAIN_FRACTION,
         ["warmup_epochs", "hsv", "translate"]: NON_NEGATIVE_FLOAT,
-        ["mosaic", "mixup", "fliplr"]: UNIT_INTERVAL,
-        ["max_hours"]: CLOUD_MAX_HOURS, ["disk_gb"]: CLOUD_DISK_GB,
+        ["mosaic", "mixup", "fliplr", "auto_cls_weights"]: UNIT_INTERVAL,
+        ["max_hours"]: TRAIN_MAX_HOURS, ["disk_gb"]: CLOUD_DISK_GB,
         ["swarm_size"]: CLOUD_SWARM_SIZE, ["max_preempt_retries"]: CLOUD_MAX_PREEMPT_RETRIES,
     },
     "folo val" => {
@@ -691,7 +694,7 @@ pub const ARG_REQUIRES: &[(&str, &str, &[&str])] = cmd_table! {
     },
     "folo bench create" => { ["images", "classes", "imgsz", "vary_aspect"]: &["generated"] },
     "folo bench compare" => { ["min_delta"]: &["fail_on_regression"] },
-    "folo train" => { ["offer", "max_hours", "disk_gb", "swarm_size", "hybrid", "max_preempt_retries"]: &["cloud"] },
+    "folo train" => { ["offer", "disk_gb", "swarm_size", "hybrid", "max_preempt_retries"]: &["cloud"] },
     "folo weights soup" => {
         ["recalibrate_batches", "seed"]: &["recalibrate_data"],
         ["greedy_min_delta", "half", "top_k"]: &["greedy_data"],
@@ -725,7 +728,7 @@ pub const ARG_REQUIRES_ANY: &[(&str, &str, &[&str])] = cmd_table! {
 
 /// Effective defaults for conditional `Option<T>` arguments that cannot carry clap `default_value_t`.
 pub const ARG_EFFECTIVE_DEFAULTS: &[(&str, &str, &str)] = cmd_table! {
-    "folo train" => { ["auto_batch_target"]: "0.80", ["max_hours"]: "12", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
+    "folo train" => { ["auto_batch_target"]: "0.80", ["swarm_size"]: "1", ["max_preempt_retries"]: "3" },
     "folo weights soup" => {
         ["format"]: "auto", ["recalibrate_batches"]: "64", ["batch"]: "16", ["device"]: "auto", ["seed"]: "0",
         ["greedy_min_delta"]: "0.0",

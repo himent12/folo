@@ -154,11 +154,11 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && f16_match(&["BOX_F16"])
                 && !(spec.get_bool("HAS_OT") && u("R", 0) <= 2)
         }
-        "det_bce_fwd" | "det_bce_bwd" => {
+        "det_bce_fwd" | "det_bce_fwd_cw" | "det_bce_bwd" | "det_bce_bwd_cw" => {
             opt_u32_in("KIND", 0, 2)
                 && opt_bools(&["FOCAL", "VEC4"])
                 && f16_match(&["CLS_F16"])
-                && (name == "det_bce_fwd" || !spec.is_subgroups())
+                && (name.starts_with("det_bce_fwd") || !spec.is_subgroups())
         }
         "det_dfl_stats" => {
             u32_in("R", 1, MAX_REG_MAX as u32)

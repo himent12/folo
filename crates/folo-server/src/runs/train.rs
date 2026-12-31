@@ -247,6 +247,7 @@ fn build(
                 device: Some(device.to_string()),
                 data_format: Some(format),
                 distill: None,
+                max_time_secs: None,
             },
         )
     } else {

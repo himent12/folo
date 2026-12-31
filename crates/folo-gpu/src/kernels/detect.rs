@@ -78,8 +78,9 @@ fn wg256_reduce(
     )
 }
 
-/// The classification kernels' source for the loss kind (`KIND`) and focal switch of `spec`.
-fn gen_bce(spec: &Spec, tmpl: &str, store: Option<&str>) -> String {
+/// The classification kernels' source for the loss kind (`KIND`) and focal switch of `spec`, with a weight per
+/// class if `weighted`.
+fn gen_bce(spec: &Spec, tmpl: &str, store: Option<&str>, weighted: bool) -> String {
     let (kind, focal) = (spec.get_u32("KIND", 0), spec.get_bool("FOCAL"));
     let prelude = lanes_prelude(spec, "TC", "LC", store, spec.get_bool("CLS_F16"));
     preprocess_flags_raw(tmpl, prelude, |tag| match tag {
@@ -87,11 +88,12 @@ fn gen_bce(spec: &Spec, tmpl: &str, store: Option<&str>) -> String {
         "VFL" => kind == 1,
         "QFL" => kind == 2,
         "FOCAL" => focal,
+        "CLASS_WEIGHTS" => weighted,
         other => panic!("det_bce: unknown @if flag `{other}`"),
     })
 }
 
-fn gen_bce_fwd(spec: &Spec) -> String {
+fn gen_bce_fwd(spec: &Spec, weighted: bool) -> String {
     let sg_body = format!(
         "  if (subgroupAny(r.y != 0.0) && lane == 0u) {{ atomicOr(&MISC[0], 1u); }} let r_sg = subgroupAdd(r.x); if (lane == 0u) {{ ACC[min(sgid, 7u)] = r_sg; }} workgroupBarrier();\n\
          \x20 if (lid == 0u) {{ PART[wid.y * pu(2u) + wid.x] = {}; }}\n",
@@ -102,7 +104,7 @@ fn gen_bce_fwd(spec: &Spec) -> String {
         \x20 if (lid == 0u) { PART[wid.y * pu(2u) + wid.x] = ACC[0]; }\n";
     wg256_reduce(
         "",
-        &gen_bce(spec, include_str!("../shaders/det_bce_fwd.wgsl"), None),
+        &gen_bce(spec, include_str!("../shaders/det_bce_fwd.wgsl"), None, weighted),
         spec.is_subgroups(),
         &[("ACC", "f32")],
         "@builtin(workgroup_id) wid: vec3<u32>, ",
@@ -191,7 +193,9 @@ static TARGETS: KernelDef = KernelDef::generated("tal_targets", &[R, R, R, RW, R
 static STAL_RESCUE: KernelDef = KernelDef::generated("tal_stal_rescue", &[R, R, RW, RW, RW, RW, RW], |s| {
     gen_flagged(include_str!("../shaders/tal_stal_rescue.wgsl"), s, &["HAS_WEIGHTS"])
 });
-static BCE_FWD: KernelDef = KernelDef::generated("det_bce_fwd", &[R, R, RW, RW], gen_bce_fwd);
+static BCE_FWD: KernelDef = KernelDef::generated("det_bce_fwd", &[R, R, RW, RW], |s| gen_bce_fwd(s, false));
+static BCE_FWD_CW: KernelDef =
+    KernelDef::generated("det_bce_fwd_cw", &[R, R, RW, RW, R], |s| gen_bce_fwd(s, true));
 fn gen_box(spec: &Spec) -> String {
     let (fwd, box_kind) = (spec.get_u32("MODE", 0) == 0, spec.get_u32("BOX_KIND", 0));
     let (bwd, rpiou, saeiou) = (!fwd, box_kind == 1, box_kind == 2);
@@ -229,9 +233,13 @@ fn gen_box(spec: &Spec) -> String {
         + &preprocess_flags(include_str!("../shaders/det_box.wgsl"), eval)
 }
 
-static BCE_BWD: KernelDef = KernelDef::generated("det_bce_bwd", &[R, R, R, R, RW], |s| {
-    gen_bce(s, include_str!("../shaders/det_bce_bwd.wgsl"), Some("SC"))
-});
+fn gen_bce_bwd(spec: &Spec, weighted: bool) -> String {
+    gen_bce(spec, include_str!("../shaders/det_bce_bwd.wgsl"), Some("SC"), weighted)
+}
+
+static BCE_BWD: KernelDef = KernelDef::generated("det_bce_bwd", &[R, R, R, R, RW], |s| gen_bce_bwd(s, false));
+static BCE_BWD_CW: KernelDef =
+    KernelDef::generated("det_bce_bwd_cw", &[R, R, R, R, RW, R], |s| gen_bce_bwd(s, true));
 static BOX: KernelDef = KernelDef::generated("det_box", &[R, R, R, R, RW, R, R], gen_box);
 static COMBINE: KernelDef = KernelDef::generated("det_combine", &[R, R, R, R, RW, RW], gen_combine);
 /// Largest `reg_max` (DFL bins per side) the loss kernels take.
@@ -571,7 +579,9 @@ pub fn assign(
     Ok(())
 }
 
-/// Σ classification partial sums into `part` ([`DetectDesc::bce_partials`] floats).
+/// Σ classification partial sums into `part` ([`DetectDesc::bce_partials`] floats). `class_weights` (`NC` floats)
+/// multiplies the terms of each class.
+#[allow(clippy::too_many_arguments)]
 pub fn bce_forward(
     ctx: &GpuContext,
     d: &DetectDesc,
@@ -579,14 +589,22 @@ pub fn bce_forward(
     dense: &wgpu::Buffer,
     part: &wgpu::Buffer,
     misc: &wgpu::Buffer,
+    class_weights: Option<&wgpu::Buffer>,
 ) -> Result<()> {
     check_dtypes(ctx, &[d.cls_dtype], "detect")?;
     let (spec, p, grid) = bce_dispatch(d)?;
-    let k = ctx.kernel(&BCE_FWD, spec.subgroups(use_subgroups(ctx)))?;
-    ctx.dispatch(&k, &[cls_raw, dense, part, misc], &p, grid)
+    let spec = spec.subgroups(use_subgroups(ctx));
+    let Some(w) = class_weights else {
+        let k = ctx.kernel(&BCE_FWD, spec)?;
+        return ctx.dispatch(&k, &[cls_raw, dense, part, misc], &p, grid);
+    };
+    check_buf(w, d.nc, DType::F32, "detect class weights")?;
+    let k = ctx.kernel(&BCE_FWD_CW, spec)?;
+    ctx.dispatch(&k, &[cls_raw, dense, part, misc, w], &p, grid)
 }
 
-/// The gradient of the total with respect to `cls_raw` into `dcls` (`[B, NC, A]` in `d.cls_dtype`).
+/// The gradient of the total with respect to `cls_raw` into `dcls` (`[B, NC, A]` in `d.cls_dtype`), with the
+/// `class_weights` of [`bce_forward`].
 #[allow(clippy::too_many_arguments)]
 pub fn bce_backward(
     ctx: &GpuContext,
@@ -596,11 +614,17 @@ pub fn bce_backward(
     stats: &wgpu::Buffer,
     grad: &wgpu::Buffer,
     dcls: &wgpu::Buffer,
+    class_weights: Option<&wgpu::Buffer>,
 ) -> Result<()> {
     check_dtypes(ctx, &[d.cls_dtype], "detect")?;
     let (spec, p, grid) = bce_dispatch(d)?;
-    let k = ctx.kernel(&BCE_BWD, spec)?;
-    ctx.dispatch(&k, &[cls_raw, dense, stats, grad, dcls], &p, grid)
+    let Some(w) = class_weights else {
+        let k = ctx.kernel(&BCE_BWD, spec)?;
+        return ctx.dispatch(&k, &[cls_raw, dense, stats, grad, dcls], &p, grid);
+    };
+    check_buf(w, d.nc, DType::F32, "detect class weights")?;
+    let k = ctx.kernel(&BCE_BWD_CW, spec)?;
+    ctx.dispatch(&k, &[cls_raw, dense, stats, grad, dcls, w], &p, grid)
 }
 
 fn box_needs_safe_split(d: &DetectDesc) -> bool {
@@ -695,7 +719,9 @@ pub(crate) static DEFS: &[&KernelDef] = &[
     &TARGETS,
     &STAL_RESCUE,
     &BCE_FWD,
+    &BCE_FWD_CW,
     &BCE_BWD,
+    &BCE_BWD_CW,
     &BOX,
     &COMBINE,
     &candidates::CANDIDATES,
@@ -823,5 +849,24 @@ mod tests {
         assert!(DetectDesc { stal_min_px: f32::NAN, ..stal_desc }.validate().is_err());
         let wg_s = stal_desc.topk_spec(16 * 1024).unwrap().get_u32("WG", 0) as usize;
         assert!(wg_s * ((10 + 1) * 12 + 8) <= 16 * 1024);
+    }
+    /// The weighted classification kernels are the plain ones with one more binding and one more factor.
+    #[test]
+    fn class_weights_only_add_a_binding_and_a_factor() {
+        for (kind, focal, vec4, sg) in
+            [(0, false, true, false), (0, true, false, true), (1, true, true, true)]
+        {
+            let spec = Spec::new().u32("KIND", kind).bool("FOCAL", focal).bool("VEC4", vec4);
+            let fwd = spec.clone().subgroups(sg);
+            for (plain, weighted) in [
+                (gen_bce_fwd(&fwd, false), gen_bce_fwd(&fwd, true)),
+                (gen_bce_bwd(&spec, false), gen_bce_bwd(&spec, true)),
+            ] {
+                assert!(!plain.contains("CW"));
+                let kept: Vec<&str> = weighted.lines().filter(|l| !l.contains("> CW: array<f32>")).collect();
+                assert_eq!(kept.len() + 1, weighted.lines().count());
+                assert_eq!(kept.join("\n").replace("CW[c] * ", ""), plain.trim_end());
+            }
+        }
     }
 }

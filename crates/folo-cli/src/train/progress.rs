@@ -180,8 +180,12 @@ pub(super) fn finish(
     if let Some(ab) = auto_batch {
         done["auto_batch"] = ab.clone();
     }
+    if s.time_limit {
+        done["stopped_reason"] = json!("time_limit");
+    }
     out.record(&done);
     let verb = match s.status {
+        RunStatus::Stopped if s.time_limit => "Stopped at the time limit",
         RunStatus::Stopped => "Stopped",
         _ if s.early_stopped => "Stopped early",
         _ => "Finished",
@@ -286,6 +290,7 @@ mod tests {
 
     fn sample_summary(best: Option<(u32, f64)>, best_metrics: Option<ValMetrics>) -> TrainSummary {
         TrainSummary {
+            time_limit: false,
             status: RunStatus::Completed,
             epochs_completed: 2,
             early_stopped: false,

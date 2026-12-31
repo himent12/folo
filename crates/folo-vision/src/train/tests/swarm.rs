@@ -5,7 +5,10 @@ use super::*;
 use crate::train::swarm::{Block, Boundary, Exchange, Swarm};
 use folo_nn::EmaState;
 
-struct KnownPeer;
+/// The leader ends training after the first epoch, because of the time if `time_limit`.
+struct KnownPeer {
+    time_limit: bool,
+}
 
 fn mean(x: f32) -> f32 {
     (0.6 * f64::from(x) + 0.4 * 0.125) as f32
@@ -26,14 +29,15 @@ impl Exchange for KnownPeer {
     }
 
     fn finish(&self, b: &mut Boundary, _: &AtomicBool) -> crate::Result<()> {
-        b.early_stop = true;
+        (b.early_stop, b.time_limit) = (true, self.time_limit);
         b.step = 2;
         Ok(())
     }
 }
 
 fn options(rank: usize) -> TrainOptions {
-    TrainOptions { swarm: Some(Swarm::new(rank, 2, Arc::new(KnownPeer)).unwrap()), ..TrainOptions::default() }
+    let peer = Arc::new(KnownPeer { time_limit: false });
+    TrainOptions { swarm: Some(Swarm::new(rank, 2, peer).unwrap()), ..TrainOptions::default() }
 }
 
 fn data() -> TrainData {
@@ -116,6 +120,18 @@ fn swarm_short_shard_takes_the_leader_clock_and_early_stop() {
         (1, 2, 2, 2)
     );
     assert!(!t.at_boundary);
+}
+
+#[test]
+fn a_follower_reports_the_time_limit_of_the_leader() {
+    let peer = Arc::new(KnownPeer { time_limit: true });
+    let opts = TrainOptions { swarm: Some(Swarm::new(1, 2, peer).unwrap()), ..TrainOptions::default() };
+    let s = Trainer::new(small_cfg(OptimizerChoice::Sgd), data(), opts).unwrap().run().unwrap();
+    assert_eq!((s.status, s.time_limit, s.early_stopped), (RunStatus::Stopped, true, false));
+    // Workers from before the field neither send it nor mind it.
+    let old = r#"{"epoch":1,"early_stop":true,"step":2,"param_steps":{},"scaler":null,"nonfinite_streak":0}"#;
+    let b: Boundary = serde_json::from_str(old).unwrap();
+    assert!(!b.time_limit && serde_json::to_string(&b).unwrap() == old);
 }
 
 fn assert_ranks_agree(swarm: &LocalSwarmTrainer) {

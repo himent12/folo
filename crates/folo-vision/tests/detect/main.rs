@@ -5,10 +5,12 @@ mod borrowed;
 #[path = "../common/mod.rs"]
 mod common;
 mod elc;
+mod ensemble;
 mod int8;
 mod int8_v2;
 mod metrics_coco;
 mod nms_fusion;
+mod o2o_classes;
 mod plot_inputs;
 mod plots;
 mod presets;

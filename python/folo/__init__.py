@@ -23,7 +23,7 @@ from .tracker import Tracker
 from .types import (
     ClassMetrics, DetectionBox, DetectorInfo, DeviceInfo, DevicesReport, EffectiveInference,
     ExportResult, ImageInput, InstanceMask, PoseResult, PredictionResult, PresetProfileEntry, ProfileReport,
-    SegmentResult, Timing, TrackResult, TrainResult, ValMetrics,
+    SegmentResult, TaskMetrics, Timing, TrackResult, TrainResult, ValMetrics,
 )
 
 #: :class:`Folo` under the name that code written for other YOLO packages uses.
@@ -45,7 +45,7 @@ def library_version(*, lib: Optional[Union[str, os.PathLike[str]]] = None) -> st
 __all__ = [
     "EXPECTED_ABI_VERSION", "__version__", "abi_version", "library_version",
     "Folo", "YOLO", "Results", "Boxes", "Probs", "ObbBoxes", "Masks", "Keypoints",
-    "ValMetrics", "ClassMetrics", "TrainResult", "BenchmarkReport", "BenchmarkRow", "callbacks", "solutions",
+    "ValMetrics", "ClassMetrics", "TaskMetrics", "TrainResult", "BenchmarkReport", "BenchmarkRow", "callbacks", "solutions",
     "SUPPORTED_EXPORT_FORMATS", "ExportFormat", "ExportPlan", "ExportStep",
     "Detector", "Segmenter", "PoseEstimator", "Tracker", "devices", "export", "inspect_task", "ImageInput", "DetectionBox",
     "Timing", "EffectiveInference", "PredictionResult", "SegmentResult", "InstanceMask", "PoseResult", "TrackResult", "DeviceInfo",

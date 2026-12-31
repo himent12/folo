@@ -115,8 +115,9 @@ pub(super) fn detection_loss_device_with_assignment(
     anchors: &Anchors,
     targets: &[ImageTargets],
     cfg: &LossConfig,
+    class_weights: Option<&Tensor>,
 ) -> Result<(LossOutput, Option<TrainingAssignment>)> {
-    let (out, asg) = encode_detection_loss_device(box_raw, cls_raw, anchors, targets, cfg)?;
+    let (out, asg) = encode_detection_loss_device(box_raw, cls_raw, anchors, targets, cfg, class_weights)?;
     let (total_value, items, num_fg, target_score_sum, ok) =
         decode_device_loss_values(&out.stats.to_vec::<f32>()?);
     if !ok {
@@ -153,24 +154,20 @@ pub(crate) fn loss_head_inputs(
 }
 
 /// Encodes the GPU detection loss kernels without reading `stats` back to the host. `box_raw` and `cls_raw` may be
-/// `F32` or `F16`.
+/// `F32` or `F16`. `class_weights` is [`super::RunTerms::class_weights`].
 pub(crate) fn encode_detection_loss_device(
     box_raw: &Tensor,
     cls_raw: &Tensor,
     anchors: &Anchors,
     targets: &[ImageTargets],
     cfg: &LossConfig,
+    class_weights: Option<&Tensor>,
 ) -> Result<(folo_gpu::detect::DeviceLoss, folo_gpu::detect::Assignment)> {
     let (b, nc, _) = check_head(box_raw, cls_raw, anchors, cfg)?;
     check_targets(targets, b, nc)?;
     with_device_targets(anchors, targets, cfg.pseudo_weight_gamma, cfg.pseudo_ignore_below, |anchors, gts| {
-        folo_gpu::detect::detection_loss_with_assignment(
-            box_raw,
-            cls_raw,
-            anchors,
-            gts,
-            &device_loss_settings(cfg),
-        )
+        let settings = device_loss_settings(cfg);
+        folo_gpu::detect::detection_loss_weighted(box_raw, cls_raw, anchors, gts, &settings, class_weights)
     })
 }
 

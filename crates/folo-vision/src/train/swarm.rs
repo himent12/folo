@@ -52,8 +52,11 @@ impl Block {
 pub struct Boundary {
     /// One-based epoch.
     pub epoch: u32,
-    /// Whether patience ended training.
+    /// Whether the leader ended training, because of patience or, with `time_limit`, of the time.
     pub early_stop: bool,
+    /// Whether the time limit ended training.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub time_limit: bool,
     /// Optimizer, schedule and EMA update count.
     pub step: u64,
     /// AdamW per-parameter step overrides.
@@ -278,11 +281,13 @@ impl Trainer {
         Ok(())
     }
 
+    /// The leader's decision to end training, on every worker. `self.time.reached` says whether the time was up.
     pub(super) fn finish_swarm_epoch(&mut self, early_stop: bool) -> Result<bool> {
         let s = self.swarm.as_ref().expect("swarm");
         let mut state = Boundary {
             epoch: self.epoch,
             early_stop,
+            time_limit: self.time.reached,
             step: self.sched.step(),
             param_steps: self.opt.contract().param_steps,
             scaler: self.scaler.as_ref().map(GradScaler::to_json),
@@ -317,6 +322,7 @@ impl Trainer {
         }
         self.scaler = state.scaler.as_deref().map(GradScaler::from_json).transpose()?;
         self.consecutive_bad = state.nonfinite_streak;
+        self.time.reached = state.time_limit;
         Ok(state.early_stop)
     }
 }

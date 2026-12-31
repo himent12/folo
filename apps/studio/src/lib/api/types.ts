@@ -101,7 +101,7 @@ export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export interface LogLine { t: Time; level: LogLevel; message: string; }
 export interface RunLogs { lines: LogLine[]; total?: number; }
 export interface RunEventMap {
-  status: { status: RunStatus; error: string | null; steps_per_epoch?: number; epochs?: number; error_code?: string };
+  status: { status: RunStatus; error: string | null; steps_per_epoch?: number; epochs?: number; error_code?: string; stopped_reason?: string };
   step: Step; epoch: Epoch; log: LogLine; queue: QueueEvent; cloud: RunCloud;
 }
 

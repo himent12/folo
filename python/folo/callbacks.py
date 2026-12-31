@@ -28,13 +28,15 @@ if TYPE_CHECKING:
     from ._ffi import PathLike
     from .types import TrainResult
 
+# The loss terms of every model, and what YOLO tools call them. Others are those of a task, or `aux` of a v2 detector.
 _LOSSES = ("box", "cls", "dfl", "total")
+_LOSS_NAMES = {"mask_bce": "seg", "mask_dice": "dice", "keypoint": "pose", "visibility": "kobj"}
 # How many failures in a row a logger reports. A service that is gone for good would fill the screen.
 _MAX_WARNINGS = 3
 
 
 def _losses(record: Optional[Mapping[str, Any]]) -> Dict[str, float]:
-    return {name: _number((record or {}).get(name)) for name in _LOSSES}
+    return {name: _number((record or {}).get(name)) for name in dict.fromkeys((*_LOSSES, *(record or ())))}
 
 
 @dataclass(frozen=True)
@@ -71,9 +73,11 @@ class TrainEpoch:
 
     #: Number of the epoch, from 1.
     epoch: int
-    #: Mean losses of the training images: ``box``, ``cls``, ``dfl`` and their weighted sum ``total``.
+    #: Mean losses of the training images: ``box``, ``cls``, ``dfl`` and their weighted sum ``total``. A segmentation model
+    #: also has ``mask_bce`` and ``mask_dice``, and a pose model ``keypoint`` and ``visibility``.
     train_loss: Mapping[str, float]
-    #: Accuracy on the validation images. ``per_class`` has class ids and no names yet.
+    #: Accuracy on the validation images, with ``masks`` or ``keypoints`` for such a model. ``per_class`` has class ids and no
+    #: names yet.
     metrics: ValMetrics
     #: Seconds for training and validation.
     duration_s: float
@@ -88,12 +92,18 @@ class TrainEpoch:
         )
 
     def scalars(self) -> Dict[str, float]:
-        """Every number under the name that YOLO tools use, such as ``train/box_loss`` and ``metrics/mAP50-95``."""
-        loss, val = self.train_loss, self.metrics
-        named = {
-            "train/box_loss": loss["box"], "train/cls_loss": loss["cls"], "train/dfl_loss": loss["dfl"],
+        """Every number under the name that YOLO tools use, such as ``train/box_loss`` and ``metrics/mAP50-95``.
+
+        Those of masks end in ``(M)`` and those of keypoints in ``(P)``, as in ``metrics/mAP50-95(M)``.
+        """
+        val = self.metrics
+        named = {f"train/{_LOSS_NAMES.get(name, name)}_loss": value for name, value in self.train_loss.items() if name != "total"}
+        named.update({
             "metrics/precision": val.precision, "metrics/recall": val.recall, "metrics/mAP50": val.map50, "metrics/mAP50-95": val.map50_95,
-        }
+        })
+        for tag, own in (("(M)", val.masks), ("(P)", val.keypoints)):
+            if own is not None:  # YOLO tools have no average recall. Their `recall` is another number.
+                named.update({f"metrics/mAP50{tag}": own.map50, f"metrics/mAP50-95{tag}": own.map50_95, f"metrics/AR50-95{tag}": own.recall})
         return named if self.lr is None else {**named, "lr": self.lr}
 
 
@@ -125,9 +135,12 @@ class TrainRun:
 
     @property
     def best(self) -> Optional[TrainEpoch]:
-        """The epoch with the highest mAP50-95 so far, the first one of equals. An epoch without that number is never the best."""
-        measured = (epoch for epoch in self.history if math.isfinite(epoch.metrics.map50_95))
-        return max(measured, key=lambda epoch: epoch.metrics.map50_95, default=None)
+        """The epoch with the highest mAP50-95 so far, the first one of equals. An epoch without that number is never the best.
+
+        For a segmentation or pose model that is the number of its masks or keypoints, which also picks the best weights.
+        """
+        measured = (epoch for epoch in self.history if math.isfinite(epoch.metrics.fitness))
+        return max(measured, key=lambda epoch: epoch.metrics.fitness, default=None)
 
 
 class TrainCallback:
@@ -144,7 +157,10 @@ class TrainCallback:
         """The dataset and the model are ready, and training starts."""
 
     def on_step_end(self, run: TrainRun, step: TrainStep) -> None:
-        """A batch was trained. Called up to about ten times per second, so a fast run skips some."""
+        """A batch was trained. Called up to about ten times per second, so a fast run skips some.
+
+        Runs of segmentation and pose models only report their epochs, so they never call it.
+        """
 
     def on_val_end(self, run: TrainRun, metrics: ValMetrics) -> None:
         """The validation of an epoch ended. ``on_epoch_end`` follows at once."""
@@ -404,7 +420,8 @@ class MlflowCallback(_Logger):
             self._try(lambda: self._mlflow.log_params(params))
 
     def _log(self, epoch: TrainEpoch) -> None:
-        self._mlflow.log_metrics(_finite(epoch), step=epoch.epoch)
+        # MLflow refuses names with parentheses. YOLO tools leave them out here too: `metrics/mAP50-95M`.
+        self._mlflow.log_metrics({name.replace("(", "").replace(")", ""): v for name, v in _finite(epoch).items()}, step=epoch.epoch)
 
     def _upload_weights(self, path: str) -> None:
         self._mlflow.log_artifact(path, "weights")

@@ -6,6 +6,9 @@
 @group(0) @binding(3) var<storage, read> STATS: array<f32>;
 @group(0) @binding(4) var<storage, read> GRAD: array<f32>;
 @group(0) @binding(5) var<storage, read_write> DX: array<TC>;
+// @if CLASS_WEIGHTS
+@group(0) @binding(6) var<storage, read> CW: array<f32>; // one weight per class
+// @endif
 
 // @if FOCAL
 // d/dx of `w * softplus(x)` with `w = alpha * p^g`; 0 where `p` is 0 or NaN.
@@ -60,7 +63,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             }
 // @endif
 // @endif
+// @if CLASS_WEIGHTS
+            DX[at] = SC(select(scale * CW[c] * g_x, VF(0.0), skip));
+// @else
             DX[at] = SC(select(scale * g_x, VF(0.0), skip));
+// @endif
         }
     }
 }

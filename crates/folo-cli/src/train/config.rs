@@ -10,6 +10,16 @@ use crate::output::CliError;
 
 use super::invalid_config;
 
+/// `--max-hours` of a run on this machine, in seconds.
+pub(super) fn max_time_secs(args: &TrainArgs) -> Result<Option<f64>, CliError> {
+    let Some(h) = args.max_hours else { return Ok(None) };
+    invalid_if!(
+        !crate::cli::bounds::TRAIN_MAX_HOURS.contains_f64(h),
+        "--max-hours must be above 0 and at most 8760, got {h}"
+    );
+    Ok(Some(h * 3600.0))
+}
+
 /// Builds the trainer config from flags, run `name`, `dataset`, `arch`, and `default_head`.
 pub(super) fn config_of(
     args: &TrainArgs,
@@ -37,6 +47,13 @@ pub(super) fn config_of(
         dataset,
         data_format: crate::dataset::format_of(args.format),
         epochs: args.epochs,
+        max_time_secs: max_time_secs(args)?,
+        classes: (!args.classes.is_empty()).then(|| args.classes.clone()),
+        single_cls: args.single_cls,
+        fraction: args.fraction,
+        rect_train: args.rect,
+        cls_weights: args.cls_weights.clone(),
+        auto_cls_weights: args.auto_cls_weights.unwrap_or(0.0),
         batch: args.batch.fixed_or_default() as usize,
         auto_batch: args.batch.is_auto(),
         auto_batch_target: args
@@ -146,6 +163,8 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
         json!({
             "lora_rank": 0, "lora_alpha": 16.0, "lora_target": "backbone_and_neck", "lora_train_bn": false,
             "lora_save_adapter": true,
+            "max_time_secs": null, "classes": null, "single_cls": false, "fraction": 1.0,
+            "rect_train": false, "cls_weights": null, "auto_cls_weights": 0.0,
             "trackers": { "csv": false, "tensorboard": false, "jsonl": false, "webhook": null },
         }),
     );

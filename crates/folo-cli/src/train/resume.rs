@@ -17,8 +17,8 @@ use crate::output::{CliError, Out};
 use super::progress::progress_sink;
 use super::stop::RunClaim;
 use super::{
-    ActiveTrainer, apply_distill_cli_flags, check_auto_batch_target, finalize_distill_after_sets,
-    invalid_config, train_data,
+    ActiveTrainer, apply_distill_cli_flags, check_auto_batch_target, config::max_time_secs,
+    finalize_distill_after_sets, invalid_config, train_data,
 };
 
 pub(super) fn resume(
@@ -159,6 +159,7 @@ pub(super) fn resume(
         device: device_override,
         data_format: Some(format),
         distill,
+        max_time_secs: max_time_secs(args)?,
     };
     let trainer = if devices.len() == 1 {
         Trainer::resume(ckpt, data, opts, overrides)
@@ -206,13 +207,15 @@ const RESUME_MAY_CHANGE: &[&str] = &[
     "cache",
     "teacher",
     "vfm_dir",
+    "max_hours",
 ];
 
 /// Verifies every explicit non-changeable flag repeats the run's stored setting.
 pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Result<(), CliError> {
     let have = serde_json::to_value(stored).expect("configs serialize");
     let check_pair = |k: &str, stored_value: Value, given: Value| -> Result<(), CliError> {
-        let f32_setting = !matches!(k, "lrf" | "warmup_epochs" | "auto_batch_target");
+        let f32_setting =
+            !matches!(k, "lrf" | "warmup_epochs" | "auto_batch_target" | "fraction" | "auto_cls_weights");
         if same(&stored_value, &given, f32_setting) {
             return Ok(());
         }
@@ -224,7 +227,7 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
         ))
         .hint(format!(
             "leave {flag} out to resume the run as it was started (only --workers, --device, --data, \
-             --format, --cache, --project and --json-events may change), or start a new run from its weights \
+             --format, --cache, --project, --json-events and --max-hours may change), or start a new run from its weights \
              with --model <run>/weights/best.folo"
         )))
     };
@@ -249,6 +252,15 @@ pub(super) fn check_resume_flags(args: &TrainArgs, stored: &TrainConfig) -> Resu
         let (stored_value, given) = match k {
             "model" => (have["arch"].clone(), json!(args.model)),
             "lr0" => (have[k].clone(), json!(folo_vision::train::f32_decimal(args.lr0))),
+            // Left out of the stored config at their defaults.
+            "classes" => (json!(stored.classes), json!(args.classes)),
+            "single_cls" => (json!(stored.single_cls), json!(args.single_cls)),
+            "rect" => (json!(stored.rect_train), json!(args.rect)),
+            "cls_weights" => (json!(stored.cls_weights), json!(args.cls_weights)),
+            "auto_cls_weights" => {
+                (json!(stored.auto_cls_weights), json!(args.auto_cls_weights.unwrap_or(0.0)))
+            }
+            "fraction" => (json!(stored.fraction), json!(args.fraction)),
             "optimizer" => (have[k].clone(), json!(format!("{:?}", args.optimizer).to_lowercase())),
             "head" => (have[k].clone(), json!(args.head.map(folo_vision::model::HeadMode::from))),
             "lr_schedule" => (

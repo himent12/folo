@@ -206,9 +206,10 @@ pub(super) fn encode_aux_device_loss(
     anchors: &Anchors,
     targets: &[ImageTargets],
     loss_cfg: &LossConfig,
+    class_weights: Option<&Tensor>,
 ) -> crate::error::Result<Option<folo_gpu::detect::DeviceLoss>> {
     let Some((ab, ac)) = aux_out else { return Ok(None) };
-    let (dev, _asg) = encode_detection_loss_device(&ab, &ac, anchors, targets, loss_cfg)?;
+    let (dev, _asg) = encode_detection_loss_device(&ab, &ac, anchors, targets, loss_cfg, class_weights)?;
     Ok(Some(dev))
 }
 

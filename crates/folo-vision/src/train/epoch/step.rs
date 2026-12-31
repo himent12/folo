@@ -6,8 +6,8 @@ use folo_nn::{GradScaler, LiveFiniteCheck, RunningStats};
 use super::super::distill_step::{KdReport, VfmStepInputs};
 use crate::error::Result;
 use crate::loss::{
-    DistillAssignment, DistillConfig, ImageTargets, LossConfig, LossItems, TrainingAssignment,
-    decode_device_loss_values, detection_loss_for_distill_with_wiou_mean, detection_loss_with_wiou_mean,
+    DistillAssignment, DistillConfig, ImageTargets, LossConfig, LossItems, RunTerms, TrainingAssignment,
+    decode_device_loss_values, detection_loss_for_distill_in_run, detection_loss_in_run,
     encode_detection_loss_device, go_lsd_loss_for_assignment, loss_head_inputs, o2m_weight, step_loss,
 };
 use crate::model::HeadOutput;
@@ -344,33 +344,26 @@ impl Trainer {
         cross_out: Option<TeacherOutput>,
         need_kd_asg: bool,
     ) -> Result<StepOutcome> {
-        let (o2m_dev, o2m_asg) = encode_detection_loss_device(
-            &inp.box_raw,
-            &inp.cls_raw,
-            &inp.out.anchors,
-            inp.targets,
-            inp.loss_cfg,
-        )?;
-        let o2o_dev = inp
-            .out
-            .o2o
-            .as_ref()
-            .map(|(b, c)| encode_detection_loss_device(b, c, &inp.out.anchors, inp.targets, inp.o2o_cfg))
-            .transpose()?
-            .map(|(loss, _)| loss);
+        let weights = self.class_weights.as_ref();
+        let encode = |b: &Tensor, c: &Tensor, cfg: &LossConfig| {
+            encode_detection_loss_device(b, c, &inp.out.anchors, inp.targets, cfg, weights)
+        };
+        let (o2m_dev, o2m_asg) = encode(&inp.box_raw, &inp.cls_raw, inp.loss_cfg)?;
+        let o2o_dev =
+            inp.out.o2o.as_ref().map(|(b, c)| encode(b, c, inp.o2o_cfg)).transpose()?.map(|(loss, _)| loss);
         let aux_dev = super::super::aux_head::encode_aux_device_loss(
             inp.aux_head_out.take(),
             &inp.out.anchors,
             inp.targets,
             inp.loss_cfg,
+            weights,
         )?;
         let mut sparse_aux_devs = Vec::with_capacity(inp.sparse_aux.len());
         let mut sparse_aux_iou_loss = None;
         if !inp.sparse_aux.is_empty() && self.cfg.sparse_aux_gain > 0.0 {
             let per_w = self.cfg.sparse_aux_gain / inp.sparse_aux.len() as f32;
             for (ab, ac, ai) in std::mem::take(&mut inp.sparse_aux) {
-                let (dev_l, asg_l) =
-                    encode_detection_loss_device(&ab, &ac, &inp.out.anchors, inp.targets, inp.loss_cfg)?;
+                let (dev_l, asg_l) = encode(&ab, &ac, inp.loss_cfg)?;
                 if let Some(ai_t) = ai {
                     let term = folo_gpu::detect::iou_quality_loss(
                         &ai_t,
@@ -517,14 +510,15 @@ impl Trainer {
         need_kd_asg: bool,
     ) -> Result<StepOutcome> {
         let need_golsd = inp.loss_cfg.golsd_weight > 0.0 && !inp.aux_box_raw.is_empty();
-        let (mut loss, assignment) = detection_loss_for_distill_with_wiou_mean(
+        let run = RunTerms { wiou_iou_mean: self.wiou_iou_mean, class_weights: self.class_weights.as_ref() };
+        let (mut loss, assignment) = detection_loss_for_distill_in_run(
             &inp.box_raw,
             &inp.cls_raw,
             &inp.out.anchors,
             inp.targets,
             inp.loss_cfg,
             need_kd_asg || inp.iou_raw.is_some() || need_golsd,
-            self.wiou_iou_mean,
+            run,
         )?;
         let aux_loss = match &assignment {
             Some(a) if loss.is_finite() && (inp.iou_raw.is_some() || need_golsd) => {
@@ -576,16 +570,7 @@ impl Trainer {
         drop((inp.iou_raw, inp.aux_box_raw, inp.box_raw, inp.cls_raw));
         let aux_head_loss = inp
             .aux_head_out
-            .map(|(ab, ac)| {
-                detection_loss_with_wiou_mean(
-                    &ab,
-                    &ac,
-                    &inp.out.anchors,
-                    inp.targets,
-                    inp.loss_cfg,
-                    self.wiou_iou_mean,
-                )
-            })
+            .map(|(ab, ac)| detection_loss_in_run(&ab, &ac, &inp.out.anchors, inp.targets, inp.loss_cfg, run))
             .transpose()?;
         let mut sparse_aux_ok = true;
         let mut sparse_aux_losses = Vec::with_capacity(inp.sparse_aux.len());
@@ -593,14 +578,14 @@ impl Trainer {
         if !inp.sparse_aux.is_empty() && self.cfg.sparse_aux_gain > 0.0 {
             let per_w = self.cfg.sparse_aux_gain / inp.sparse_aux.len() as f32;
             for (ab, ac, ai) in inp.sparse_aux {
-                let (sl, asg_l) = detection_loss_for_distill_with_wiou_mean(
+                let (sl, asg_l) = detection_loss_for_distill_in_run(
                     &ab,
                     &ac,
                     &inp.out.anchors,
                     inp.targets,
                     inp.loss_cfg,
                     ai.is_some(),
-                    self.wiou_iou_mean,
+                    run,
                 )?;
                 if sl.is_finite() {
                     if let (Some(ai_t), Some(a)) = (ai, asg_l) {
@@ -638,14 +623,8 @@ impl Trainer {
             .as_ref()
             .map(|(b, c)| {
                 let (b, c) = loss_head_inputs(b, c, inp.o2o_cfg, false)?;
-                detection_loss_with_wiou_mean(
-                    &b,
-                    &c,
-                    &inp.out.anchors,
-                    inp.targets,
-                    inp.o2o_cfg,
-                    self.wiou_iou_mean_o2o,
-                )
+                let run = RunTerms { wiou_iou_mean: self.wiou_iou_mean_o2o, ..run };
+                detection_loss_in_run(&b, &c, &inp.out.anchors, inp.targets, inp.o2o_cfg, run)
             })
             .transpose()?;
         loss = step_loss(

@@ -422,7 +422,7 @@ class Folo:
         ``verbose`` shows its output while it runs.
 
         For a segmentation or pose model these are the metrics of its boxes. Those of its masks or keypoints are in
-        ``raw["masks"]`` or ``raw["keypoints"]``.
+        ``masks`` or ``keypoints``.
 
         An exported model runs here, on the images and labels that the program would use, and is measured the same way. Of
         the other flags it takes ``max_det``.
@@ -492,14 +492,16 @@ class Folo:
         shown = public_settings({
             "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe, "device": device, **lora, **trackers, **options, **overrides,
         })
-        run = TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None)
-        followers = _Followers(callbacks, run)
-        cli = find_cli(self._cli)
         start: Dict[str, Any] = {}
         if resume is None:
             start = {"model": self._architecture} if self._weights is None else {"weights": self._weights}
             if self._weights is not None and (task := _task_of(self._weights)) in _TASK_MODELS:
                 options.setdefault("task", task)
+        if options.get("task") in tuple(_TASK_MODELS):
+            shown["task"] = options["task"]
+        run = TrainRun(model=self._training_name(resume), name=name, settings=shown, resumed=resume is not None)
+        followers = _Followers(callbacks, run)
+        cli = find_cli(self._cli)
         flags = {
             **start, "resume": resume, "data": data, "epochs": epochs, "imgsz": imgsz, "batch": batch, "recipe": recipe,
             "device": device, "project": project, "name": name, "set": keys or None,
@@ -564,8 +566,11 @@ class Folo:
 
         The graph decodes its boxes by default, unlike :func:`folo.export`: one ``detections`` output with corners in
         input pixels and a score per class. ``decode=False`` gives the raw head outputs, which ncnn always gets.
+
+        Segmentation and pose models are exported with the ``folo`` program. Their first output is ``det_out``, whose rows go
+        on after the classes with the mask coefficients for the second output ``proto_out``, or with the keypoints.
         """
-        weights = self._require_detector("export")
+        weights = self._require_native("export")
         if imgsz is None and (int8 or get_format(format).name != "folo"):  # Weights have no fixed size.
             imgsz = self._imgsz
         return export_model(

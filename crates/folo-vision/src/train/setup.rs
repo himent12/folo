@@ -18,6 +18,7 @@ use folo_nn::{
 use super::events::Emitter;
 use super::optim::is_cls_head_param;
 use super::teacher::Teacher;
+use super::view::Source;
 use super::{
     AMP_KEY, AutoBatchPlan, CLOSE_MOSAIC_KEY, LrScheduleKind, NONFINITE_STREAK_KEY, ResolvedOptim,
     ResumeOverrides, SHORT_RUN_STEPS, TRAIN_IMAGES_KEY, TrainConfig, TrainData, TrainOptions, Trainer,
@@ -148,16 +149,12 @@ fn init_tiny_boxes(model: &Detector, area: f64) -> Result<()> {
 impl Trainer {
     /// A new run of `cfg` on `data`.
     pub fn new(cfg: TrainConfig, data: TrainData, opts: TrainOptions) -> Result<Self> {
-        Self::new_with_shared_ram(cfg, data, opts, None)
+        Self::new_from(cfg, Source::Whole(data), opts)
     }
 
-    pub(super) fn new_with_shared_ram(
-        cfg: TrainConfig,
-        data: TrainData,
-        mut opts: TrainOptions,
-        shared_ram: Option<Arc<RamCache>>,
-    ) -> Result<Self> {
+    pub(super) fn new_from(cfg: TrainConfig, source: Source, mut opts: TrainOptions) -> Result<Self> {
         let mut cfg = TrainConfig { transfer: opts.weights.is_some(), ..cfg };
+        let (data, shared_ram) = source.resolve(&cfg)?;
         validate_setup(&cfg, &data, &opts, false)?;
         let opened =
             opts.weights.take().map(|path| ModelFile::open(&path).map(|file| (path, file))).transpose()?;
@@ -174,15 +171,14 @@ impl Trainer {
         opts: TrainOptions,
         overrides: ResumeOverrides,
     ) -> Result<Self> {
-        Self::resume_with_shared_ram(checkpoint, data, opts, overrides, None)
+        Self::resume_from(checkpoint, Source::Whole(data), opts, overrides)
     }
 
-    pub(super) fn resume_with_shared_ram(
+    pub(super) fn resume_from(
         checkpoint: impl AsRef<Path>,
-        data: TrainData,
+        source: Source,
         opts: TrainOptions,
         overrides: ResumeOverrides,
-        shared_ram: Option<Arc<RamCache>>,
     ) -> Result<Self> {
         let (path, shown) = (checkpoint.as_ref(), folo_api::json::path(checkpoint.as_ref()));
         let file = ModelFile::open(path)?;
@@ -192,11 +188,13 @@ impl Trainer {
         let mut cfg: TrainConfig = serde_json::from_value(c.train.clone())
             .map_err(|e| Error::Config(format!("{shown}: folo.train is not a TrainConfig: {e}")))?;
         super::swarm::check_resume(&c.train, opts.swarm.as_ref().map_or(1, |s| s.size()))?;
+        let (data, shared_ram) = source.resolve(&cfg)?;
         cfg.workers = overrides.workers.unwrap_or(cfg.workers);
         cfg.device = overrides.device.unwrap_or(cfg.device);
         cfg.data_format = overrides.data_format.unwrap_or(cfg.data_format);
         let distill_override = overrides.distill.is_some();
         cfg.distill = overrides.distill.or(cfg.distill);
+        cfg.max_time_secs = overrides.max_time_secs.or(cfg.max_time_secs);
         cfg.augment.close_mosaic_fixed = Some(resumed_close_mosaic(&c.train, &cfg));
         if let Some(n) = c.train.get(TRAIN_IMAGES_KEY).and_then(|v| v.as_u64())
             && n != data.train.len() as u64
@@ -445,6 +443,7 @@ impl Trainer {
             cache: opts.cache,
             multi_scale: cfg.multi_scale,
             multi_scale_interval: cfg.multi_scale_interval,
+            rect: cfg.rect_train,
             repeat_factor_t: cfg.repeat_factor_t,
             vfm: vfm_store.clone(),
             vfm_p3,
@@ -529,7 +528,7 @@ impl Trainer {
             .as_ref()
             .filter(|d| d.has_teacher())
             .map(|d| {
-                Teacher::load(d, &model, device, cfg.amp, cfg.multi_scale > 0.0, opts.run_dir.as_deref())
+                Teacher::load(d, &model, device, cfg.amp, cfg.varies_batch_size(), opts.run_dir.as_deref())
             })
             .transpose()?
             .map(|(t, logs)| {
@@ -598,6 +597,11 @@ impl Trainer {
         }
         let acc = GradAccumulator::new(&acc_params);
         let loss_cfg = LossConfig { reg_max: model.reg_max(), ..cfg.loss };
+        let class_weights = super::class_weights::resolve(&cfg, &data.classes, data.train.as_ref(), device)?
+            .map(|(w, line)| {
+                pending_logs.push((LogLevel::Info, line));
+                w
+            });
         let file = opts
             .run_dir
             .as_ref()
@@ -623,6 +627,7 @@ impl Trainer {
         if let Some(result) = transfer {
             pending_logs.extend(result?);
         }
+        let time = super::time_limit::TimeLimit::new(cfg.max_time_secs);
         Ok(Trainer {
             swarm: opts.swarm,
             cfg,
@@ -640,6 +645,7 @@ impl Trainer {
             loader,
             rfs_positives_only,
             loss_cfg,
+            class_weights,
             resolved,
             nb,
             accumulate,
@@ -662,6 +668,7 @@ impl Trainer {
             pending_write: None,
             after_epoch: opts.after_epoch,
             auto_batch_plan,
+            time,
         })
     }
 }

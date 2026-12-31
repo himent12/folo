@@ -18,6 +18,8 @@ mod terms;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_class_weights;
+#[cfg(test)]
 mod tests_math;
 
 pub use assignment::assign_batch;
@@ -536,19 +538,34 @@ pub fn detection_loss(
     targets: &[ImageTargets],
     cfg: &LossConfig,
 ) -> Result<LossOutput> {
-    detection_loss_with_wiou_mean(box_raw, cls_raw, anchors, targets, cfg, 1.0)
+    detection_loss_in_run(box_raw, cls_raw, anchors, targets, cfg, RunTerms::default())
 }
 
-pub(crate) fn detection_loss_with_wiou_mean(
+/// What a training run adds to its [`LossConfig`]: state that changes while it trains and values made from its data.
+#[derive(Clone, Copy)]
+pub(crate) struct RunTerms<'a> {
+    /// Running mean of the IoU loss that WIoU v3 divides by.
+    pub wiou_iou_mean: f32,
+    /// A weight per class `[nc]` of the classification loss, on the device of the outputs. `None` weights all
+    /// classes the same.
+    pub class_weights: Option<&'a Tensor>,
+}
+
+impl Default for RunTerms<'_> {
+    fn default() -> Self {
+        RunTerms { wiou_iou_mean: 1.0, class_weights: None }
+    }
+}
+
+pub(crate) fn detection_loss_in_run(
     box_raw: &Tensor,
     cls_raw: &Tensor,
     anchors: &Anchors,
     targets: &[ImageTargets],
     cfg: &LossConfig,
-    wiou_iou_mean: f32,
+    run: RunTerms<'_>,
 ) -> Result<LossOutput> {
-    detection_loss_for_distill_with_wiou_mean(box_raw, cls_raw, anchors, targets, cfg, false, wiou_iou_mean)
-        .map(|(out, _)| out)
+    detection_loss_for_distill_in_run(box_raw, cls_raw, anchors, targets, cfg, false, run).map(|(out, _)| out)
 }
 
 /// Supervised assignment context kept alongside [`LossOutput`] for distillation.
@@ -607,25 +624,27 @@ pub fn detection_loss_for_distill(
     cfg: &LossConfig,
     keep_assignment: bool,
 ) -> Result<(LossOutput, Option<DistillAssignment>)> {
-    detection_loss_for_distill_with_wiou_mean(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, 1.0)
+    let run = RunTerms::default();
+    detection_loss_for_distill_in_run(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, run)
         .map(|(loss, asg)| (loss, asg.map(TrainingAssignment::into_distill)))
 }
 
-pub(crate) fn detection_loss_for_distill_with_wiou_mean(
+pub(crate) fn detection_loss_for_distill_in_run(
     box_raw: &Tensor,
     cls_raw: &Tensor,
     anchors: &Anchors,
     targets: &[ImageTargets],
     cfg: &LossConfig,
     keep_assignment: bool,
-    wiou_iou_mean: f32,
+    run: RunTerms<'_>,
 ) -> Result<(LossOutput, Option<TrainingAssignment>)> {
     if device_loss_supported(box_raw, cfg) {
+        let weights = run.class_weights;
         let (out, asg) =
-            device::detection_loss_device_with_assignment(box_raw, cls_raw, anchors, targets, cfg)?;
+            device::detection_loss_device_with_assignment(box_raw, cls_raw, anchors, targets, cfg, weights)?;
         return Ok((out, asg.filter(|_| keep_assignment)));
     }
-    host_loss_impl(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, wiou_iou_mean)
+    host_loss_impl(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, run)
 }
 
 fn host_loss_impl(
@@ -635,13 +654,13 @@ fn host_loss_impl(
     targets: &[ImageTargets],
     cfg: &LossConfig,
     keep_assignment: bool,
-    wiou_iou_mean: f32,
+    run: RunTerms<'_>,
 ) -> Result<(LossOutput, Option<TrainingAssignment>)> {
     let asg = assign_batch(box_raw, cls_raw, anchors, targets, cfg)?;
     if !asg.inputs_finite {
         return Ok((nan_loss(cls_raw.device())?, None));
     }
-    let out = terms::loss_with_assignment_wiou(box_raw, cls_raw, anchors, &asg, cfg, wiou_iou_mean)?;
+    let out = terms::loss_with_assignment_in_run(box_raw, cls_raw, anchors, &asg, cfg, run)?;
     Ok((out, keep_assignment.then_some(TrainingAssignment::Host(asg))))
 }
 
@@ -663,7 +682,7 @@ pub fn detection_loss_host(
     targets: &[ImageTargets],
     cfg: &LossConfig,
 ) -> Result<LossOutput> {
-    host_loss_impl(box_raw, cls_raw, anchors, targets, cfg, false, 1.0).map(|(out, _)| out)
+    host_loss_impl(box_raw, cls_raw, anchors, targets, cfg, false, RunTerms::default()).map(|(out, _)| out)
 }
 
 fn nan_loss(device: folo_core::Device) -> Result<LossOutput> {

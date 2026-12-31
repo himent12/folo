@@ -485,13 +485,15 @@ class ExportResult:
     raw_json: Dict[str, Any] = field(default_factory=dict, repr=False)
     files: Tuple[str, ...] = ()
     validated: bool = True
+    #: What the model does: ``detect``, ``segment`` or ``pose``.
+    task: str = "detect"
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ExportResult:
         return _from_spec(cls, data, {
             "path": (str, ""), "bytes": (int, 0), "format": (str, ""), "dtype": (str, ""),
             "fused": (bool, False), "source": (str, ""), "arch": (str, ""), "classes": (_str_tuple, ()),
-            "coco_fit": (bool, False), "seconds": (float, 0.0), "opset": (None, None), "imgsz": (None, None),
+            "coco_fit": (bool, False), "seconds": (float, 0.0), "opset": (None, None), "imgsz": (None, None), "task": (str, "detect"),
         }, raw_json=data)
 
 
@@ -508,8 +510,32 @@ class ClassMetrics:
 
 
 @dataclass(frozen=True)
+class TaskMetrics:
+    """Accuracy of the masks or keypoints of a model, which :class:`ValMetrics` has next to that of the boxes.
+
+    Masks are compared by the IoU of their pixels, and keypoints by their OKS.
+    """
+
+    map50: float
+    map50_95: float
+    #: COCO's average recall: the mean over the thresholds from 0.50 to 0.95. That of the boxes is at one confidence.
+    recall: float
+    #: mAP at each of these thresholds, in steps of 0.05.
+    map_per_iou: Tuple[float, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TaskMetrics:
+        """Reads the ``masks`` or ``keypoints`` of a ``folo val --json`` record."""
+        map50, map50_95, recall = (_number(data.get(k)) for k in ("map50", "map50_95", "recall"))
+        return cls(map50, map50_95, recall, tuple(map(_number, data.get("map_per_iou") or ())))
+
+
+@dataclass(frozen=True)
 class ValMetrics:
-    """Accuracy on a dataset, returned by :meth:`folo.Folo.val`. ``raw`` is the whole ``folo val --json`` record."""
+    """Accuracy on a dataset, returned by :meth:`folo.Folo.val`. ``raw`` is the whole ``folo val --json`` record.
+
+    The numbers of a segmentation or pose model are those of its boxes. ``masks`` or ``keypoints`` has those of its own task.
+    """
 
     map50: float
     map50_95: float
@@ -519,6 +545,15 @@ class ValMetrics:
     #: The confidence that ``precision`` and ``recall`` are taken at, when known.
     best_f1_conf: Optional[float] = None
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    #: Accuracy of the masks, for a segmentation model.
+    masks: Optional[TaskMetrics] = None
+    #: Accuracy of the keypoints, for a pose model.
+    keypoints: Optional[TaskMetrics] = None
+
+    @property
+    def fitness(self) -> float:
+        """The mAP50-95 that picks the best weights of a run: that of the masks or keypoints where the model has them."""
+        return (self.masks or self.keypoints or self).map50_95
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], names: Tuple[str, ...] = ()) -> ValMetrics:
@@ -528,9 +563,12 @@ class ValMetrics:
             index = int(row["class"])
             name = row.get("name") or (names[index] if index < len(names) else str(index))
             rows.append(ClassMetrics(index, str(name), *(_number(row[k]) for k in ("map50", "map50_95", "precision", "recall"))))
+        map50, map50_95, precision, recall = (_number(data[k]) for k in ("map50", "map50_95", "precision", "recall"))
         return cls(
-            *(_number(data[k]) for k in ("map50", "map50_95", "precision", "recall")),
+            map50, map50_95, precision, recall,
             per_class=tuple(rows), best_f1_conf=_opt_float(data.get("best_f1_conf")), raw=data,
+            masks=TaskMetrics.from_dict(data["masks"]) if data.get("masks") else None,
+            keypoints=TaskMetrics.from_dict(data["keypoints"]) if data.get("keypoints") else None,
         )
 
 

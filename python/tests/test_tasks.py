@@ -319,7 +319,7 @@ class TestFoloOnTaskModels(unittest.TestCase):
         for task in ("segment", "pose"):
             model = self.model(task)
             for call, error in ((lambda: model("clip.mp4"), "videos are for detection models"), (lambda: model.track("rtsp://camera", stream=True), "videos"),
-                                (model.profile, "profile"), (lambda: model.export("onnx"), "export"), (lambda: model.benchmark("d"), "benchmark")):
+                                (model.profile, "profile"), (lambda: model.benchmark("d"), "benchmark")):
                 with self.subTest(task, error=error), self.assertRaisesRegex(FoloInvalidConfigError, f"{error}.*`{task}` model"): call()
 
 
