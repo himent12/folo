@@ -538,7 +538,8 @@ measures the training split, with a warning.
   resumed: train on with `--weights RUN/weights/last.folo`.
 
 With `--json`, a run prints the `status`, `log`, `epoch` and `done` records of a detector's run, but no `step` records.
-`metrics.jsonl` holds the same lines without the last. An `epoch` record, with a line break added:
+`metrics.jsonl` holds the same lines without the last. A run that fails ends with an error `log` line and a
+`status` record `failed` with `error` and `error_code`. An `epoch` record, with a line break added:
 
 ```json
 {"event":"epoch","epoch":3,"train_loss":{"box":2.1,"cls":1.4,"dfl":1.2,"mask_bce":0.9,"mask_dice":0.4,"total":6.0},
