@@ -258,6 +258,39 @@ class Runs(RunnerCase):
         (self.out / "s" / "alpha" / "result.json").unlink()
         self.assertEqual((self.run_main(variants="s-fast")[0], len(self.calls("train"))), (0, 1))
 
+    def test_a_deleted_checkpoint_is_trained_again_despite_a_kept_last(self) -> None:
+        self.run_main("--keep-last")
+        home = self.out / "s" / "alpha"
+        weights = home / "train" / "run" / "weights"
+        self.assertEqual(sorted(p.name for p in weights.iterdir()), ["best.folo", "last.folo"])
+        (weights / "best.folo").unlink()
+        self.assertIn("delete its result.json to train it again", self.run_main("--keep-last", variants="s-fast")[1])
+        (home / "result.json").unlink()
+        fake_folo.FAKE["crash"] = 2
+        self.assertEqual(self.run_main("--keep-last", variants="s-fast")[0], 1)
+        self.assertEqual(["--resume" in c for c in self.calls("train")], [False])
+        del fake_folo.FAKE["crash"]
+        code, said = self.run_main("--keep-last", variants="s-fast")
+        self.assertEqual((code, ["--resume" in c for c in self.calls("train")]), (0, [True]), said)
+        epochs = [r["epoch"] for r in runners.json_lines(home / "train.jsonl") if r["event"] == "epoch"]
+        self.assertEqual(epochs, [1, 2, 3, 4])
+
+    def test_a_training_without_a_best_checkpoint_is_not_repeated_by_itself(self) -> None:
+        train = self.out / "s" / "alpha" / "train"
+
+        def no_best(command, out, err):
+            code = fake_folo.run_logged(command, out, err)
+            (train / "run" / "weights" / "best.folo").unlink()
+            return code
+        with mock.patch.object(runners, "run_logged", no_best):
+            first = self.run_main()
+        for code, said in (first, self.run_main(), self.run_main("--redo")):
+            self.assertEqual(code, 1)
+            self.assertIn(f"has no best.folo; delete {train} to train it again", said)
+        self.assertEqual(["--resume" in c for c in self.calls("train")], [True])
+        shutil.rmtree(train)
+        self.assertEqual((self.run_main()[0], ["--resume" in c for c in self.calls("train")]), (0, [False]))
+
     def test_changed_training_labels_are_refused(self) -> None:
         path = self.data / "alpha" / "train" / suites.TRUTH
         original = read_json(path)

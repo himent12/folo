@@ -210,7 +210,9 @@ class Job:
             return done if self.state().get("best_sha256") else self._trained(done)
         mine, log, err = fingerprint(self.train_identity()), self.home / "train.jsonl", self.home / "train.log"
         state = self.earlier()
-        last = self.checkpoint("last") if state.get("train_fingerprint") == mine else None
+        # FOLO refuses to resume a finished run. If the best.folo of one was deleted, a last.folo that --keep-last left is of no use.
+        lost = state.get("best_sha256") and not self.checkpoint("best")
+        last = self.checkpoint("last") if state.get("train_fingerprint") == mine and not lost else None
         if last is None:
             for stale in (self.home / "train", self.home / "val", log, err):
                 shutil.rmtree(stale) if stale.is_dir() else stale.unlink(missing_ok=True)
@@ -240,6 +242,9 @@ class Job:
             with log.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(done) + "\n")
             return self._trained(done)
+        if final.get("status") == "completed" or why.get("code") == "run_not_resumable":
+            # FOLO writes no best.folo when no validation score was a number. Training again by itself could repeat that forever.
+            raise JobFailed(f"the training is complete but has no best.folo; delete {self.home / 'train'} to train it again")
         raise JobFailed(f"folo train ended with exit code {code}: {why.get('message') or _tail(err, noise)}")
 
     def _trained(self, done: dict) -> dict:

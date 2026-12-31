@@ -120,7 +120,8 @@ training starts, the runner asks `folo describe` whether the build knows every o
 
 `--fail-on-regression 0.5` exits with 1 if a variant's mean AP is more than 0.5 below the baseline, if a result is
 missing, or if results do not belong together: made from different data, or from a checkpoint that has been trained again
-since. A variant that only tests also needs the result of the one that trains. It needs `--variants` and `--datasets`, because a run that left no result can only be missed by name.
+since. A variant that only tests also needs the result of the one that trains. The option needs `--variants` and
+`--datasets`, because a run that left no result can only be missed by name.
 `--fail-on-domain-regression 2` also checks each domain.
 
 ## Results on disk
