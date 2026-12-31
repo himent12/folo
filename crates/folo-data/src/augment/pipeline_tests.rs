@@ -54,7 +54,17 @@ fn check_planar(
     ds: &dyn Dataset,
     ctx: Option<&VfmContext<'_>>,
 ) -> (Transformed, Option<VfmSamples>) {
-    let mut rng = Rng::new(42);
+    check_planar_seed(tf, size, ds, ctx, 42)
+}
+
+fn check_planar_seed(
+    tf: TrainTransform,
+    size: [u32; 2],
+    ds: &dyn Dataset,
+    ctx: Option<&VfmContext<'_>>,
+    seed: u64,
+) -> (Transformed, Option<VfmSamples>) {
+    let mut rng = Rng::new(seed);
     let mut planar_rng = rng.clone();
     let (out, vfm) = tf
         .apply_rect_inner(size, 0, ds.len(), &|i| ds.get(i).map(|sm| Fetched::decoded(i, sm)), &mut rng, ctx)
@@ -164,6 +174,85 @@ fn extreme_jitter_keeps_weights_and_both_vfm_grids_aligned() {
     }
 }
 
+/// Pixels and features of a cell show the same place of the same image, through every step that moves or mixes them.
+#[test]
+fn features_follow_pixels_through_perspective_and_cutmix() {
+    // Image `i` is a ramp `[x, y, 0 or 255]`, and its features are `[1, x, y, 0 or 1]` up to a common scale.
+    let dir = folo_test_support::TestDir::new("perspective-cutmix-vfm");
+    let grid = |id: i8| {
+        let cells = (0..16).flat_map(|y| (0..16).map(move |x| [32, 2 * x + 1, 2 * y + 1, 32 * id]));
+        cells.flatten().collect::<Vec<i8>>()
+    };
+    crate::test_util::write_vfm_bank(
+        dir.path(),
+        16,
+        16,
+        4,
+        &[("0.png", 1.0, grid(0)), ("1.png", 1.0, grid(1))],
+    );
+    let store = VfmStore::open(dir.path()).unwrap();
+    let names = ["0.png", "1.png"];
+    let ctx =
+        VfmContext { store: &store, lookup: &|i| store.lookup_name(names[i]), want_p4: true, want_p3: false };
+    let samples = (0..2u32).map(|id| Sample {
+        image: crate::test_util::xy_img(256, 256, |x, y| [x as u8, y as u8, 255 * id as u8]),
+        boxes: vec![BBox::new(id, 0.3, 0.4, 0.4, 0.5), BBox::new(id, 0.8, 0.7, 0.2, 0.3)],
+        weights: Some(vec![0.25, 0.75]),
+    });
+    let ds = InMemoryDataset { samples: samples.collect(), classes: vec![], split: Split::Train };
+    let base = AugmentConfig { scale: 0.3, translate: 0.1, degrees: 20.0, ..AugmentConfig::none() };
+    let tilted = AugmentConfig { perspective: 0.002, fliplr: 0.5, flipud: 0.5, ..base };
+    let (mut cells, mut others) = (0, 0);
+    for (cfg, mosaic) in [
+        (tilted, 0.0),
+        (tilted, 1.0),
+        (AugmentConfig { cutmix: 1.0, ..base }, 0.0),
+        (AugmentConfig { cutmix: 1.0, ..tilted }, 1.0),
+        (AugmentConfig { cutmix: 1.0, copy_paste: 1.0, ..tilted }, 0.0),
+    ] {
+        for seed in 0..4 {
+            let tf = TrainTransform::train(256, AugmentConfig { mosaic, ..cfg }, 0, 0);
+            let (out, vfm) = check_planar_seed(tf, [256; 2], &ds, Some(&ctx), seed);
+            let grids = vfm.unwrap();
+            for g in [grids.p5, grids.p4.unwrap()] {
+                let (n, step) = (g.gw, 256 / g.gw);
+                for (i, &mask) in g.mask.iter().enumerate() {
+                    let at = [i % n, i / n].map(|v| (v * step + step / 2) as u32);
+                    // The four pixels around the cell's centre. At the edge of an image or a cut they differ.
+                    let around = [(1, 1), (0, 1), (1, 0), (0, 0)]
+                        .map(|(dx, dy)| out.sample.image.pixel(at[0] - dx, at[1] - dy));
+                    let far = |a: [u8; 3], b: [u8; 3]| (0..3).any(|c| a[c].abs_diff(b[c]) > 12);
+                    if around.iter().any(|&px| far(px, around[3])) {
+                        continue;
+                    }
+                    let [r, g_, b] = around[3].map(f32::from);
+                    let f: [f32; 4] = std::array::from_fn(|c| g.target[c * n * n + i]);
+                    if mask == 0.0 {
+                        assert_eq!(
+                            (around[3], f),
+                            ([PAD_VALUE; 3], [0.0; 4]),
+                            "{cfg:?} seed {seed} cell {i}"
+                        );
+                        continue;
+                    }
+                    // Features reach only the centres of the outer source cells, half of 1/16 from the edge.
+                    let near =
+                        |f: f32, px: f32| (f - (px / 256.0).clamp(1.0 / 32.0, 31.0 / 32.0)).abs() < 0.05;
+                    assert!(near(f[1] / f[0], r) && near(f[2] / f[0], g_), "{f:?} is not {:?}", around[3]);
+                    assert_eq!(
+                        f[3] / f[0] > 0.5,
+                        b > 127.0,
+                        "{cfg:?} seed {seed}: cell {i} of the wrong image"
+                    );
+                    cells += 1;
+                    others += usize::from(b > 127.0);
+                }
+            }
+        }
+    }
+    assert!(cells > 2000 && others > 200, "{cells} cells, {others} of the other image");
+}
+
 #[test]
 fn mosaic_drops_outer_edge_sliver_and_planar_matches_apply_bit_exact() {
     let s = 400u32;
@@ -247,6 +336,11 @@ fn mosaic_drops_outer_edge_sliver_and_planar_matches_apply_bit_exact() {
             AugmentConfig { blur_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..cfg },
             AugmentConfig { gray_prob: 1.0, hsv: [0.015, 0.7, 0.4], fliplr: 0.5, ..cfg },
             AugmentConfig { erasing_prob: 1.0, fliplr: 0.5, flipud: 0.5, ..cfg },
+            AugmentConfig { perspective: 0.001, fliplr: 0.5, flipud: 0.5, bgr_prob: 1.0, ..cfg },
+            AugmentConfig { perspective: 0.01, degrees: 8.0, erasing_prob: 1.0, bgr_prob: 1.0, ..cfg },
+            AugmentConfig { cutmix: 1.0, fliplr: 0.5, bgr_prob: 1.0, ..cfg },
+            AugmentConfig { cutmix: 1.0, mixup: 1.0, erasing_prob: 1.0, fliplr: 0.5, ..cfg },
+            AugmentConfig { cutmix: 1.0, copy_paste: 1.0, blur_prob: 1.0, bgr_prob: 1.0, ..cfg },
             AugmentConfig {
                 copy_paste: 1.0,
                 mixup: 1.0,

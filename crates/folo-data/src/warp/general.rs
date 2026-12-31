@@ -1,19 +1,26 @@
-//! Warps with rotation or shear.
+//! Warps with rotation or shear, and what they share with those in perspective.
 //!
 //! A destination row runs across the source in a straight line. Where that line stays inside one tile it is sampled
 //! eight pixels at a time, and the few pixels between tiles or at their edges are put together one by one.
 
-use super::{Affine, FONE, FRAC, Plane, fill_rgb, linear_range, step_fp, weight};
+use super::{Affine, FONE, FRAC, Plane, fill_rgb, linear_range, step_fp};
 use crate::buffers::{ScratchU8, scratch_u8};
 use crate::par::for_bands;
-use crate::simd::bilinear::{Line, bilerp_px, sample_line};
+use crate::simd::bilinear::{Line, sample_line};
 use crate::simd::hsv::{HsvTables, hsv_planar_inplace};
 use crate::simd::planar::{planar_to_rgb, u8_to_f32_div255};
 use crate::simd::{PlanarDst, PlanarRow, for_planar_bands, split_planes};
 use std::ops::Range;
 
-/// A warp of any kind, with all that its rows share worked out.
-struct LineWarp<'p, 'a> {
+/// A warp that samples one destination row at a time.
+pub(super) trait WarpRow: Sync {
+    /// Samples destination row `y`, mirrored if `flip_lr`. Returns the columns that the tiles reach; the others are
+    /// left alone, to become `fill`.
+    fn row(&self, y: usize, flip_lr: bool, planes: [&mut [u8]; 3]) -> Range<usize>;
+}
+
+/// An affine warp of any kind, with all that its rows share worked out.
+pub(super) struct LineWarp<'p, 'a> {
     plane: &'p Plane<'a>,
     inv: Affine,
     width: usize,
@@ -24,18 +31,21 @@ struct LineWarp<'p, 'a> {
 }
 
 impl<'p, 'a> LineWarp<'p, 'a> {
-    fn new(plane: &'p Plane<'a>, inv: &Affine, width: usize) -> Self {
-        let bounds = plane
-            .tiles
-            .iter()
-            .map(|t| t.dst)
-            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
-        let disjoint = (0..plane.tiles.len).all(|i| !plane.overlapped(i));
-        LineWarp { plane, inv: *inv, width, bounds: bounds.unwrap_or([0; 4]), disjoint }
+    pub(super) fn new(plane: &'p Plane<'a>, inv: &Affine, width: usize) -> Self {
+        LineWarp { plane, inv: *inv, width, bounds: plane.bounds(), disjoint: plane.disjoint() }
     }
 
-    /// Samples destination row `y`, mirrored if `flip_lr`. Returns the columns that the tiles reach; the others are
-    /// left alone, to become `fill`.
+    /// Samples pixels `cols` one by one, each tap from whichever tile covers it.
+    fn pixels(&self, line: Line, cols: Range<usize>, [r, g, b]: [&mut [u8]; 3]) {
+        let (mut fu, mut fv) = (step_fp(line.u, cols.start, line.du), step_fp(line.v, cols.start, line.dv));
+        for x in cols {
+            [r[x], g[x], b[x]] = self.plane.sample(fu, fv);
+            (fu, fv) = (fu.wrapping_add(line.du), fv.wrapping_add(line.dv));
+        }
+    }
+}
+
+impl WarpRow for LineWarp<'_, '_> {
     fn row(&self, y: usize, flip_lr: bool, [r, g, b]: [&mut [u8]; 3]) -> Range<usize> {
         let ([a, b_y, c, d, e, f], yc) = (self.inv.0, y as f64 + 0.5);
         let mut line = Line {
@@ -98,47 +108,24 @@ impl<'p, 'a> LineWarp<'p, 'a> {
         self.pixels(line, done..reach.end, [r, g, b]);
         reach
     }
-
-    /// Samples pixels `cols` one by one, each tap from whichever tile covers it.
-    fn pixels(&self, line: Line, cols: Range<usize>, [r, g, b]: [&mut [u8]; 3]) {
-        let (mut fu, mut fv) = (step_fp(line.u, cols.start, line.du), step_fp(line.v, cols.start, line.dv));
-        for x in cols {
-            let (ix, iy) = (fu >> FRAC, fv >> FRAC);
-            let near = self
-                .plane
-                .tiles
-                .iter()
-                .any(|t| ix + 1 >= t.dst[0] && ix < t.dst[2] && iy + 1 >= t.dst[1] && iy < t.dst[3]);
-            let px = if near {
-                let taps = [(ix, iy), (ix + 1, iy), (ix, iy + 1), (ix + 1, iy + 1)];
-                bilerp_px(taps.map(|(x, y)| self.plane.px(x, y)), weight(fu), weight(fv))
-            } else {
-                self.plane.fill
-            };
-            (r[x], g[x], b[x]) = (px[0], px[1], px[2]);
-            (fu, fv) = (fu.wrapping_add(line.du), fv.wrapping_add(line.dv));
-        }
-    }
 }
 
-pub(super) fn warp_general(plane: &Plane, inv: &Affine, width: usize, out: &mut [u8]) {
-    let warp = LineWarp::new(plane, inv, width);
+pub(super) fn warp_general(warp: &impl WarpRow, fill: [u8; 3], width: usize, out: &mut [u8]) {
     for_bands(out, width * 3, |y0, band| {
         let mut planes = scratch_u8(3 * width);
         let (r, g, b) = split_planes(&mut planes, width);
         for (i, row) in band.chunks_exact_mut(width * 3).enumerate() {
             let Range { start, end } = warp.row(y0 + i, false, [&mut *r, &mut *g, &mut *b]);
-            fill_rgb(&mut row[..start * 3], plane.fill);
+            fill_rgb(&mut row[..start * 3], fill);
             planar_to_rgb(&r[start..end], &g[start..end], &b[start..end], &mut row[start * 3..end * 3]);
-            fill_rgb(&mut row[end * 3..], plane.fill);
+            fill_rgb(&mut row[end * 3..], fill);
         }
     });
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn warp_general_fused(
-    plane: &Plane,
-    inv: &Affine,
+    warp: &impl WarpRow,
     width: usize,
     height: usize,
     fill_post: [u8; 3],
@@ -147,7 +134,6 @@ pub(super) fn warp_general_fused(
     flip_lr: bool,
     dst: &mut PlanarDst<'_>,
 ) {
-    let warp = LineWarp::new(plane, inv, width);
     for_planar_bands(dst, width, height, |dy0, band| {
         let mut bytes = ScratchU8::empty();
         for bi in 0..band.rows(width) {

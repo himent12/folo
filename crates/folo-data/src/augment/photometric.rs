@@ -190,6 +190,17 @@ pub(crate) fn filter_erased_boxes(
     });
 }
 
+/// Exchanges the red and the blue channel (RGB to BGR and back) in place.
+pub fn swap_red_blue(img: &mut Image) {
+    assert_image_data(img);
+    let (stride, h) = (img.stride(), img.height as usize);
+    if stride > 0 && h > 0 {
+        crate::par::for_rows(&mut img.data[..h * stride], stride, |_, row| {
+            row.as_chunks_mut::<3>().0.iter_mut().for_each(|px| px.swap(0, 2));
+        });
+    }
+}
+
 /// Paints `plan`'s gray-114 cutout rectangles onto an interleaved `Image`.
 pub(crate) fn apply_erasing_image(img: &mut Image, plan: &ErasePlan) {
     for &[x0, y0, x1, y1] in plan.rects() {

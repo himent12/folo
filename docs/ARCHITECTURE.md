@@ -343,12 +343,14 @@ The data pipeline ([DATA.md](DATA.md): formats, augmentation parameters, determi
   box-size distribution, empty images, broken labels) for Studio and `folo dataset stats`; a line-level checker
   (`check`) for `folo dataset check` and YOLO / COCO conversion (`convert`).
 - Image IO through `image` / `zune-jpeg`, and for baseline JPEGs a bit-exact AVX2 decoder of only the visible pixels
-  (`src/jpeg/`), decoded straight to `u8` RGB, with bit-exact AVX2/FMA SIMD resize, warp,
-  HSV and planar conversion kernels (`src/simd/`). Letterbox resize with exact box remapping, `.folo-unfinished`
-  write markers, and an optional process-wide read guard (`guard.rs`, used by `folo mcp --confine`).
-- Augmentation (all box-aware, seeded): mosaic (4-image), random affine (scale / translate / shear / rotate), HSV
-  jitter, horizontal flip, mixup, box-level copy-paste, photometric/occlusion jitter (blur, grayscale, random erasing),
-  and per-batch multi-scale sampling. Closing-mosaic turns off mosaic, mixup, and copy-paste for the last N epochs.
+  (`src/jpeg/`), decoded straight to `u8` RGB, and an AVX2 encoder that writes the bytes `image` does
+  (`src/jpeg_enc/`). Bit-exact AVX2/FMA SIMD resize, warp, HSV and planar conversion kernels (`src/simd/`). Letterbox
+  resize with exact box remapping, `.folo-unfinished` write markers, and an optional process-wide read guard
+  (`guard.rs`, used by `folo mcp --confine`).
+- Augmentation (all box-aware, seeded): mosaic (4-image), random affine (scale / translate / shear / rotate) and
+  perspective, HSV jitter, horizontal flip, mixup, CutMix, box-level copy-paste, photometric/occlusion jitter (blur,
+  grayscale, random erasing, red and blue swapped), and per-batch multi-scale sampling. Closing-mosaic turns off mosaic,
+  mixup, CutMix, and copy-paste for the last N epochs.
 - `DataLoader`: worker threads that decode + augment ahead, a bounded channel, batches as contiguous `NCHW f32`
   (`0..1`) plus targets `[batch_idx, class, cx, cy, w, h]` (normalised). folo-data does not depend on folo-core; the
   trainer wraps the buffers in tensors.

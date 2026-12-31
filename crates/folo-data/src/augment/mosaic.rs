@@ -6,7 +6,7 @@ use crate::bbox::BBox;
 use crate::image::Sample;
 use crate::letterbox::PAD_VALUE;
 use crate::rng::Rng;
-use crate::warp::{Affine, Plane, PlaneTiles, Tile};
+use crate::warp::{Plane, PlaneTiles, Projective, Tile};
 
 /// Geometric placement of one donor tile on a `2*out_w x 2*out_h` mosaic plane.
 #[derive(Clone, Copy, Debug)]
@@ -92,7 +92,7 @@ pub(crate) fn plan_mosaic_rect(
 /// guaranteed to cover every bilinear tap read by warping `plane_w x plane_h` into `out_w x out_h` via `m`.
 /// Returns `None` when the output samples zero plane pixels (singular matrix or completely out of bounds).
 pub(crate) fn warp_viewport(
-    m: &Affine,
+    m: &Projective,
     plane_w: u32,
     plane_h: u32,
     out_w: u32,
@@ -110,7 +110,10 @@ pub(crate) fn warp_viewport(
         return Some([0, 0, pw, ph]);
     }
     let (x1, y1) = (out_w as f64 - 0.5, out_h as f64 - 0.5);
-    let corners = [inv.apply(0.5, 0.5), inv.apply(x1, 0.5), inv.apply(0.5, y1), inv.apply(x1, y1)];
+    let corners = [(0.5, 0.5), (x1, 0.5), (0.5, y1), (x1, y1)].map(|(x, y)| inv.apply(x, y));
+    // With the horizon in the picture it can show any part of the plane.
+    let [Some(a), Some(b), Some(c), Some(d)] = corners else { return Some([0, 0, pw, ph]) };
+    let corners = [a, b, c, d];
     if !corners.iter().all(|&(u, v)| u.is_finite() && v.is_finite()) {
         return Some([0, 0, pw, ph]);
     }
@@ -243,6 +246,7 @@ pub fn mixup(s: &mut Sample, other: &Sample, rng: &mut Rng) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::warp::Affine;
 
     #[test]
     fn warp_viewport_handles_extreme_finite_translations_without_overflow() {
@@ -256,10 +260,10 @@ mod tests {
             (1e300, -1e300),
         ] {
             let m = Affine::translate(tx, ty);
-            assert_eq!(warp_viewport(&m, 1280, 1280, 640, 640), None, "tx={tx}, ty={ty}");
+            assert_eq!(warp_viewport(&m.into(), 1280, 1280, 640, 640), None, "tx={tx}, ty={ty}");
         }
         // Identity & singular matrices still behave as expected.
-        assert_eq!(warp_viewport(&Affine::IDENTITY, 640, 640, 640, 640), Some([0, 0, 640, 640]));
-        assert_eq!(warp_viewport(&Affine([0.0; 6]), 1280, 1280, 640, 640), None);
+        assert_eq!(warp_viewport(&Affine::IDENTITY.into(), 640, 640, 640, 640), Some([0, 0, 640, 640]));
+        assert_eq!(warp_viewport(&Affine([0.0; 6]).into(), 1280, 1280, 640, 640), None);
     }
 }

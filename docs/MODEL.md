@@ -1385,11 +1385,15 @@ Training pipeline per sample, in order:
    by `M` (bilinear, gray fill). Each box is mapped by transforming its 4 corners and taking their min/max, then
    clipped to `[0, s]²`. A box is kept iff `w' > 2`, `h' > 2`, `w'·h' / (w·g · h·g + 1e-16) > 0.1` and
    `max(w'/(h'+1e-16), h'/(w'+1e-16)) < 100`, where `w, h` are its size before the warp. Defaults: `degrees = 0`,
-   `translate = 0.1`, `scale = 0.5`, `shear = 0`, `perspective = 0` (no perspective term in v1).
+   `translate = 0.1`, `scale = 0.5`, `shear = 0`, `perspective = 0`.
+   With `perspective = p > 0`, draw `p_x, p_y ~ U(−p, p)` after the others and use `M = T · Sh · R · P · C`,
+   `P = [[1, 0, 0], [0, 1, 0], [p_x, p_y, 1]]`. Corners are divided by their third coordinate, the box spans what is
+   visible of the projected outline, and the area ratio becomes the share of the source box that is in view.
    For **large-scale jitter**, set both `augment.scale_min` and `augment.scale_max` with finite values satisfying
    `0.05 ≤ scale_min ≤ scale_max ≤ 4`. The same draw then uses `g ~ U(scale_min, scale_max)`. Equal endpoints
    give a fixed scale. Leaving both unset preserves the original random stream and scale range.
-3. **Copy-paste and mixup** both default to `0.0`. See [Augmentation](DATA.md#augmentation) for donor selection.
+3. **Copy-paste, mixup and CutMix** all default to `0.0` and run in this order. See
+   [Augmentation](DATA.md#augmentation) for donor selection.
 4. **HSV jitter** (gains `h = 0.015`, `s = 0.7`, `v = 0.4`): draw `d_k = U(−1, 1) · gain_k` for `k ∈ {h, s, v}`.
    In 8-bit HSV (`H ∈ [0, 180)`, `S, V ∈ [0, 255]`, OpenCV's convention):
    `H' = trunc((H + d_h · 180) mod 180)` (`mod` with a non-negative result), `S' = trunc(clamp(S · (1 + d_s), 0, 255))`,
@@ -1398,16 +1402,16 @@ Training pipeline per sample, in order:
 5. **Flips**: vertical with `flipud = 0.0`, horizontal with `fliplr = 0.5` (`x1' = s − x2`, `x2' = s − x1`).
 
 Finally boxes are converted to the loader's normalised `cx, cy, w, h`. For the last `c = min(close_mosaic,
-floor(epochs / 2))` epochs (`e >= epochs − c`; `close_mosaic = 10`), mosaic, copy-paste and mixup are 0 and steps 2, 4 and 5
-stay on. The cap keeps mosaic on for at least half of a short run (with `close_mosaic >= epochs` a run would never
-see a mosaic); runs of at least `2 · close_mosaic` epochs are unaffected. To train without mosaic, set
+floor(epochs / 2))` epochs (`e >= epochs − c`; `close_mosaic = 10`), mosaic, copy-paste, mixup and CutMix are 0 and
+steps 2, 4 and 5 stay on. The cap keeps mosaic on for at least half of a short run (with `close_mosaic >= epochs` a
+run would never see a mosaic); runs of at least `2 · close_mosaic` epochs are unaffected. To train without mosaic, set
 `mosaic = 0`. Checkpoints record the closing epochs in `folo.train` (`close_mosaic_epochs`), and a resume keeps
 them; a checkpoint without the key predates the cap and resumes with `min(close_mosaic, epochs)`. Validation uses no
 augmentation: resize as above and pad to a square `s × s` (§9.2) only.
 
 **Optional linear decay.** With `augment.decay_epochs > 0`, let `C = epochs − c` and
 `D = min(decay_epochs, C)`. At zero-based epoch `e`, use `f = clamp((C − e) / D, 0, 1)` (or zero if
-`C = 0`). Multiply the original mosaic, copy-paste and mixup probabilities and symmetric `scale` by `f`.
+`C = 0`). Multiply the original mosaic, copy-paste, mixup and CutMix probabilities and symmetric `scale` by `f`.
 For explicit bounds replace each endpoint `b` with `1 + (b − 1) · f`. This reaches unit scale at closure.
 With `close_mosaic = 0`, the taper ends at the run boundary and the last training epoch retains `1/D`
 strength. Unknown run length disables decay. Each epoch uses the original checkpoint recipe, so resuming

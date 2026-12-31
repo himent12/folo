@@ -1,15 +1,16 @@
-//! The training transform: mosaic → affine → copy-paste → mixup → HSV → flips → photometric jitter, ending at
-//! `imgsz x imgsz`.
+//! The training transform: mosaic → affine and perspective → copy-paste → mixup → CutMix → HSV → flips → photometric
+//! jitter → channel swap, ending at `imgsz x imgsz`.
 
 use super::AugmentConfig;
 use super::copy_paste::copy_paste_recording;
-use super::geometry::{
-    fit_rect_dims, flip_lr_image, flip_ud_image, random_affine_matrix, transform_boxes_in_place,
-};
+use super::cutmix::cutmix_rect;
+use super::geometry::{fit_rect_dims, flip_lr_image, flip_ud_image, transform_boxes_in_place};
 use super::hsv::{HsvTables, apply_hsv_tables, random_hsv_tables};
 use super::mosaic::{extend_boxes_and_weights, mixup_weight, plan_mosaic_rect, warp_viewport};
+use super::perspective::random_projective_matrix;
 use super::photometric::{
-    apply_erasing_image, apply_erasing_planar, box_blur_3x3, filter_erased_boxes, plan_erasing, to_grayscale,
+    apply_erasing_image, apply_erasing_planar, box_blur_3x3, filter_erased_boxes, plan_erasing,
+    swap_red_blue, to_grayscale,
 };
 use super::source::{
     Fetched, FetchedSample, LetterboxTile, PrimaryMeta, ProducedMeta, TilePart, fetch_mosaic_raw,
@@ -27,9 +28,9 @@ use crate::simd::planar::{mixup_blend_u8, mixup_blend_u8_into};
 use crate::simd::{PlanarDst, for_planar_bands};
 use crate::vfm::{
     PasteOp, VfmContext, VfmSample, VfmSamples, VfmStore, VfmTile, apply_copy_paste_vfm, blend_mixup_vfm,
-    flip_vfm_in_place,
+    flip_vfm_in_place, paste_vfm_rect,
 };
-use crate::warp::{Affine, Plane, PlaneTiles, Tile, warp_plane, warp_plane_fused};
+use crate::warp::{Affine, Plane, PlaneTiles, Projective, Tile, warp_plane, warp_plane_fused};
 
 fn check_output_size([ow, oh]: [u32; 2]) -> Result<()> {
     if ow == 0 || oh == 0 || ow > u32::MAX / 2 || oh > u32::MAX / 2 {
@@ -101,6 +102,7 @@ struct PostOps {
     blur: bool,
     gray: bool,
     erase: bool,
+    bgr: bool,
 }
 
 impl PostOps {
@@ -109,6 +111,7 @@ impl PostOps {
         let (ud, lr) = (rng.chance(cfg.flipud), rng.chance(cfg.fliplr));
         let (blur, gray, erase) =
             (rng.chance(cfg.blur_prob), rng.chance(cfg.gray_prob), rng.chance(cfg.erasing_prob));
+        let bgr = rng.chance(cfg.bgr_prob);
         for b in boxes.iter_mut() {
             if ud {
                 b.cy = 1.0 - b.cy;
@@ -117,7 +120,12 @@ impl PostOps {
                 b.cx = 1.0 - b.cx;
             }
         }
-        PostOps { hsv, ud, lr, blur, gray, erase }
+        PostOps { hsv, ud, lr, blur, gray, erase, bgr }
+    }
+
+    /// The planes to write red, green and blue to, so that the channel swap costs nothing.
+    fn planes<'d>(&self, dst: &'d mut PlanarDst<'_>) -> PlanarDst<'d> {
+        if self.bgr { dst.swapped() } else { dst.reborrow() }
     }
 
     fn erase_planar(
@@ -163,6 +171,9 @@ impl PostOps {
             apply_erasing_image(img, &plan);
             filter_erased_boxes(boxes, weights, img.width, img.height, &plan);
         }
+        if self.bgr {
+            swap_red_blue(img);
+        }
     }
 
     fn finish_image(
@@ -175,6 +186,7 @@ impl PostOps {
     ) {
         if !self.blur && !self.gray {
             let (w, h) = (img.width, img.height);
+            let dst = &mut self.planes(dst);
             image_to_planar_fused(img, self.hsv.as_ref(), self.ud, self.lr, dst);
             self.erase_planar(dst, boxes, weights, w, h, rng);
             return;
@@ -191,9 +203,22 @@ struct PrimaryPlaneResult<T> {
     value: T,
 }
 
+/// The steps that mix in another sample, in order.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    CopyPaste,
+    Mixup,
+    Cutmix,
+}
+
 enum PlaneOutcome {
     Fused(Option<VfmSamples>),
-    Deferred { img: Image, vfm: Option<VfmSamples>, do_copy_paste: bool },
+    /// The warped image, which other samples join from step `first` on.
+    Deferred {
+        img: Image,
+        vfm: Option<VfmSamples>,
+        first: Step,
+    },
 }
 
 crate::data_structs! {
@@ -208,7 +233,7 @@ crate::data_structs! {
     @plain Clone, Copy, Debug TrainTransform {
         pub imgsz: u32 => "Output side in pixels.",
         pub augment: Option<AugmentConfig> => "Augmentation parameters; `None` means validation: letterbox only.",
-        pub mosaic: bool => "Whether mosaic (and mixup) may run; see [`AugmentConfig::mosaic_active`].",
+        pub mosaic: bool => "Whether mosaic (and copy-paste, mixup and CutMix) may run; see [`AugmentConfig::mosaic_active`].",
     }
 }
 
@@ -334,7 +359,7 @@ impl TrainTransform {
             let vfm_out = warp_vfm_opt(
                 vfm,
                 &[letterbox_vfm_tile(out_index, lb_img)],
-                &Affine::IDENTITY,
+                &Affine::IDENTITY.into(),
                 size,
                 false,
                 false,
@@ -352,23 +377,24 @@ impl TrainTransform {
         };
         let (mut out, mut vfm_out) = self.one(cfg, size, index, len, &fetch_owned, rng, vfm)?;
         if self.mosaic && rng.chance(cfg.copy_paste) {
-            apply_copy_paste_step(cfg, size, len, &fetch_owned, rng, &mut out.sample, vfm_out.as_mut(), vfm)?;
+            copy_paste_step(cfg, size, len, &fetch_owned, rng, &mut out.sample, vfm_out.as_mut(), vfm)?;
         }
         if self.mosaic && rng.chance(cfg.mixup) {
             let (other, other_vfm) = self.one(cfg, size, rng.below(len), len, &fetch_owned, rng, vfm)?;
             let wa = mixup_weight(rng);
-            let n = out.sample.image.data.len().min(other.sample.image.data.len());
-            mixup_blend_u8(&mut out.sample.image.data[..n], &other.sample.image.data[..n], wa);
             extend_boxes_and_weights(
                 &mut out.sample.boxes,
                 &mut out.sample.weights,
                 &other.sample.boxes,
                 other.sample.weights.as_deref(),
             );
-            buffers::recycle(other.sample.image.data);
+            blend_mixed(&mut out.sample.image, Some((other.sample.image, wa)));
             if let (Some(v), Some(ov)) = (vfm_out.as_mut(), other_vfm.as_ref()) {
                 blend_mixup_vfm(v, ov, wa);
             }
+        }
+        if self.mosaic && rng.chance(cfg.cutmix) {
+            self.cutmix_step(cfg, size, len, &fetch_owned, rng, &mut out.sample, vfm_out.as_mut(), vfm)?;
         }
         let ops = PostOps::sample(cfg, &mut out.sample.boxes, rng);
         ops.apply_to_image(&mut out.sample.image, &mut out.sample.boxes, out.sample.weights.as_mut(), rng);
@@ -394,7 +420,7 @@ impl TrainTransform {
         F: Fn(usize) -> Result<FetchedSample>,
         G: FnOnce(
             &Plane<'_>,
-            &Affine,
+            &Projective,
             &[VfmTile],
             &mut Vec<BBox>,
             &mut Option<Vec<f32>>,
@@ -416,7 +442,7 @@ impl TrainTransform {
                 rng,
             );
             let [pw, ph] = plan.plane_size;
-            let m = random_affine_matrix(pw, ph, out[0], out[1], cfg, rng);
+            let m = random_projective_matrix(pw, ph, out[0], out[1], cfg, rng);
             let vp = warp_viewport(&m, pw, ph, out[0], out[1]);
             let mut made: [Option<TilePart>; 4] = [const { None }; 4];
             for (made, spec) in made.iter_mut().zip(plan.tiles[..plan.tile_count].iter().flatten()) {
@@ -453,7 +479,7 @@ impl TrainTransform {
             let (meta, mut boxes, mut weights) =
                 (tile.meta, std::mem::take(&mut tile.boxes), tile.weights.take());
             let v_tile = [tile.vfm_tile()];
-            let m = random_affine_matrix(out[0], out[1], out[0], out[1], cfg, rng);
+            let m = random_projective_matrix(out[0], out[1], out[0], out[1], cfg, rng);
             let vp = warp_viewport(&m, out[0], out[1], out[0], out[1]);
             let plane = tile.plane_for_viewport(out, vp)?;
             let res = run(&plane, &m, &v_tile, &mut boxes, &mut weights, None, rng);
@@ -466,7 +492,7 @@ impl TrainTransform {
     fn warp_or_fuse_plane(
         &self,
         plane: &Plane,
-        m: &Affine,
+        m: &Projective,
         vfm_tiles: &[VfmTile],
         [ow, oh]: [u32; 2],
         boxes: &mut Vec<BBox>,
@@ -492,10 +518,10 @@ impl TrainTransform {
             );
         }
         let render_or_warp = || if is_id { plane.render() } else { warp_plane(plane, m, ow, oh) };
-        let do_copy_paste = self.mosaic && rng.chance(cfg.copy_paste);
-        if do_copy_paste || (self.mosaic && rng.chance(cfg.mixup)) {
+        let steps = [(Step::CopyPaste, cfg.copy_paste), (Step::Mixup, cfg.mixup), (Step::Cutmix, cfg.cutmix)];
+        if let Some((first, _)) = steps.into_iter().find(|&(_, p)| self.mosaic && rng.chance(p)) {
             let vfm_out = warp_vfm_opt(vfm, vfm_tiles, m, [ow, oh], false, false)?;
-            return Ok(PlaneOutcome::Deferred { img: render_or_warp(), vfm: vfm_out, do_copy_paste });
+            return Ok(PlaneOutcome::Deferred { img: render_or_warp(), vfm: vfm_out, first });
         }
         let ops = PostOps::sample(cfg, boxes, rng);
         let vfm_out = warp_vfm_opt(vfm, vfm_tiles, m, [ow, oh], ops.ud, ops.lr)?;
@@ -505,6 +531,7 @@ impl TrainTransform {
             buffers::recycle(img.data);
             return Ok(PlaneOutcome::Fused(vfm_out));
         }
+        let dst = &mut ops.planes(dst);
         warp_plane_fused(plane, m, ow, oh, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
         ops.erase_planar(dst, boxes, weights.as_mut(), ow, oh, rng);
         Ok(PlaneOutcome::Fused(vfm_out))
@@ -542,15 +569,13 @@ impl TrainTransform {
         )?;
         match outcome {
             PlaneOutcome::Fused(vfm_out) => Ok(meta.into_produced(boxes, weights, vfm_out)),
-            PlaneOutcome::Deferred { img, vfm: vfm_out, do_copy_paste } => self.finish_deferred_into_planar(
+            PlaneOutcome::Deferred { img, vfm: vfm_out, first } => self.finish_deferred_into_planar(
                 cfg,
                 size,
                 meta,
-                img,
-                boxes,
-                weights,
+                Sample { image: img, boxes, weights },
                 vfm_out,
-                do_copy_paste,
+                first,
                 len,
                 fetch,
                 rng,
@@ -566,72 +591,83 @@ impl TrainTransform {
         cfg: &AugmentConfig,
         size: [u32; 2],
         meta: PrimaryMeta,
-        img: Image,
-        boxes: Vec<BBox>,
-        weights: Option<Vec<f32>>,
+        mut sample: Sample,
         mut vfm_out: Option<VfmSamples>,
-        do_copy_paste: bool,
+        first: Step,
         len: usize,
         fetch: &F,
         rng: &mut Rng,
         dst: &mut PlanarDst<'_>,
         vfm: Option<&VfmContext<'_>>,
     ) -> Result<ProducedMeta> {
-        let mut sample = Sample { image: img, boxes, weights };
-        let do_mixup = if do_copy_paste {
-            if let Err(e) =
-                apply_copy_paste_step(cfg, size, len, fetch, rng, &mut sample, vfm_out.as_mut(), vfm)
-            {
-                buffers::recycle(sample.image.data);
-                return Err(e);
+        // The image of a mixup and its weight, blended on the way to `dst` if nothing needs the result before.
+        let mut mixed: Option<(Image, u32)> = None;
+        let mut mix = || -> Result<()> {
+            if first == Step::CopyPaste {
+                copy_paste_step(cfg, size, len, fetch, rng, &mut sample, vfm_out.as_mut(), vfm)?;
             }
-            self.mosaic && rng.chance(cfg.mixup)
-        } else {
-            true
-        };
-        let Sample { mut image, mut boxes, mut weights } = sample;
-        let ops = if do_mixup {
-            let (other, other_vfm) = match self.one(cfg, size, rng.below(len), len, fetch, rng, vfm) {
-                Ok(o) => o,
-                Err(e) => {
-                    buffers::recycle(image.data);
-                    return Err(e);
+            if first == Step::Mixup || (first == Step::CopyPaste && rng.chance(cfg.mixup)) {
+                let (Transformed { sample: other, .. }, other_vfm) =
+                    self.one(cfg, size, rng.below(len), len, fetch, rng, vfm)?;
+                let wa = mixup_weight(rng);
+                let weights = other.weights.as_deref();
+                extend_boxes_and_weights(&mut sample.boxes, &mut sample.weights, &other.boxes, weights);
+                if let (Some(v), Some(ov)) = (vfm_out.as_mut(), other_vfm.as_ref()) {
+                    blend_mixup_vfm(v, ov, wa);
                 }
-            };
-            let wa = mixup_weight(rng);
-            extend_boxes_and_weights(
-                &mut boxes,
-                &mut weights,
-                &other.sample.boxes,
-                other.sample.weights.as_deref(),
-            );
-            if let (Some(v), Some(ov)) = (vfm_out.as_mut(), other_vfm.as_ref()) {
-                blend_mixup_vfm(v, ov, wa);
+                mixed = Some((other.image, wa));
             }
-            let ops = PostOps::sample(cfg, &mut boxes, rng);
-            if ops.blur || ops.gray {
-                let n = image.data.len().min(other.sample.image.data.len());
-                mixup_blend_u8(&mut image.data[..n], &other.sample.image.data[..n], wa);
-                buffers::recycle(other.sample.image.data);
-                ops.finish_image(&mut image, &mut boxes, weights.as_mut(), rng, dst);
-                buffers::recycle(image.data);
-            } else {
-                mixup_to_planar_fused(&image, &other.sample.image, wa, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
-                buffers::recycle(other.sample.image.data);
-                buffers::recycle(image.data);
-                ops.erase_planar(dst, &mut boxes, weights.as_mut(), size[0], size[1], rng);
+            if first == Step::Cutmix || rng.chance(cfg.cutmix) {
+                blend_mixed(&mut sample.image, mixed.take());
+                self.cutmix_step(cfg, size, len, fetch, rng, &mut sample, vfm_out.as_mut(), vfm)?;
             }
-            ops
-        } else {
-            let ops = PostOps::sample(cfg, &mut boxes, rng);
-            ops.finish_image(&mut image, &mut boxes, weights.as_mut(), rng, dst);
-            buffers::recycle(image.data);
-            ops
+            Ok(())
         };
+        if let Err(e) = mix() {
+            buffers::recycle(sample.image.data);
+            mixed.into_iter().for_each(|(other, _)| buffers::recycle(other.data));
+            return Err(e);
+        }
+        let Sample { mut image, mut boxes, mut weights } = sample;
+        let ops = PostOps::sample(cfg, &mut boxes, rng);
+        if ops.blur || ops.gray {
+            blend_mixed(&mut image, mixed.take());
+        }
+        if let Some((other, wa)) = mixed {
+            let dst = &mut ops.planes(dst);
+            mixup_to_planar_fused(&image, &other, wa, ops.hsv.as_ref(), ops.ud, ops.lr, dst);
+            buffers::recycle(other.data);
+            ops.erase_planar(dst, &mut boxes, weights.as_mut(), size[0], size[1], rng);
+        } else {
+            ops.finish_image(&mut image, &mut boxes, weights.as_mut(), rng, dst);
+        }
+        buffers::recycle(image.data);
         if let Some(v) = vfm_out.as_mut() {
             flip_vfm_in_place(v, ops.ud, ops.lr);
         }
         Ok(meta.into_produced(boxes, weights, vfm_out))
+    }
+
+    /// Cuts a rectangle of another augmented sample into `sample`.
+    #[allow(clippy::too_many_arguments)]
+    fn cutmix_step<F: Fn(usize) -> Result<FetchedSample>>(
+        &self,
+        cfg: &AugmentConfig,
+        size: [u32; 2],
+        len: usize,
+        fetch: &F,
+        rng: &mut Rng,
+        sample: &mut Sample,
+        vfm_out: Option<&mut VfmSamples>,
+        vfm: Option<&VfmContext<'_>>,
+    ) -> Result<()> {
+        let (other, other_vfm) = self.one(cfg, size, rng.below(len), len, fetch, rng, vfm)?;
+        let rect = cutmix_rect(sample, &other.sample, &cfg.box_filter(), rng);
+        buffers::recycle(other.sample.image.data);
+        if let (Some(rect), Some(v), Some(ov)) = (rect, vfm_out, other_vfm.as_ref()) {
+            paste_vfm_rect(v, ov, rect);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -685,8 +721,17 @@ impl TrainTransform {
     }
 }
 
+/// Blends the other image of a mixup, if there is one, into `image`.
+fn blend_mixed(image: &mut Image, mixed: Option<(Image, u32)>) {
+    if let Some((other, wa)) = mixed {
+        let n = image.data.len().min(other.data.len());
+        mixup_blend_u8(&mut image.data[..n], &other.data[..n], wa);
+        buffers::recycle(other.data);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_copy_paste_step<F: Fn(usize) -> Result<FetchedSample>>(
+fn copy_paste_step<F: Fn(usize) -> Result<FetchedSample>>(
     cfg: &AugmentConfig,
     size: [u32; 2],
     len: usize,

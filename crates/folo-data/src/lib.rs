@@ -71,6 +71,8 @@ mod error;
 pub mod guard;
 mod image;
 mod jpeg;
+#[cfg(target_arch = "x86_64")]
+mod jpeg_enc;
 mod letterbox;
 mod loader;
 pub mod pack;

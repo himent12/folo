@@ -40,6 +40,22 @@ impl<'a> PlanarDst<'a> {
         PlanarDst::F32Div255 { r, g, b }
     }
 
+    /// The same planes, borrowed again.
+    pub(crate) fn reborrow(&mut self) -> PlanarDst<'_> {
+        match self {
+            PlanarDst::U8 { r, g, b } => PlanarDst::U8 { r, g, b },
+            PlanarDst::F32Div255 { r, g, b } => PlanarDst::F32Div255 { r, g, b },
+        }
+    }
+
+    /// The same planes with red and blue exchanged.
+    pub(crate) fn swapped(&mut self) -> PlanarDst<'_> {
+        match self {
+            PlanarDst::U8 { r, g, b } => PlanarDst::U8 { r: b, g, b: r },
+            PlanarDst::F32Div255 { r, g, b } => PlanarDst::F32Div255 { r: b, g, b: r },
+        }
+    }
+
     #[inline]
     pub(crate) fn row_slices(&mut self, y: usize, width: usize) -> PlanarRow<'_> {
         let rng = y * width..(y + 1) * width;
