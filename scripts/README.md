@@ -124,7 +124,9 @@ folo train --data coco.yaml --recipe convnext --weights convnext_s.folo
 - A tensor that is missing, unexpected or has another shape stops the conversion. Downloads must have an Apache-2.0 or
   MIT model card; for a local file, `--license` records the licence (default `unknown`).
 - The ImageNet normalisation is folded into the first convolution, because FOLO feeds RGB in `[0, 1]`.
-  `--no-fold-imagenet-norm` turns that off.
+  `--no-fold-imagenet-norm` turns that off. The mean and std come from the configs beside `model.safetensors` or
+  `pytorch_model.bin`; a file with another name gets the ImageNet default unless you pass `--norm-mean` and
+  `--norm-std`. The converter prints what it used.
 - Needs NumPy. A download also needs `huggingface_hub`, and a `.bin` or `.pth` file needs PyTorch.
 
 Tests: `python -m unittest discover -s scripts -p "test_*.py"`.

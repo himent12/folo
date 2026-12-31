@@ -156,7 +156,12 @@ def convert_convnext_state_dict(
     if backbone not in CONVNEXT_SPECS:
         raise ValueError(f"Unknown ConvNeXt backbone `{backbone}` (expected {sorted(CONVNEXT_SPECS)})")
     spec = CONVNEXT_SPECS[backbone]
-    src = {k.removeprefix("convnext."): v for k, v in state.items()}
+    src: dict[str, Any] = {}
+    for key, value in state.items():
+        name = key.removeprefix("convnext.")
+        if name in src:
+            raise ValueError(f"The checkpoint has `{name}` twice, with and without the `convnext.` prefix")
+        src[name] = value
     if "embeddings.patch_embeddings.weight" in src:
         fmt, head = "hf", ("classifier.",)
     elif "stem.0.weight" in src:
@@ -226,8 +231,15 @@ def _read_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def read_source_norm(folder: Path) -> tuple[Triple | None, Triple | None]:
-    """RGB mean and std from `preprocessor_config.json` (HuggingFace) or `config.json` (timm) in `folder`."""
+def read_source_norm(checkpoint: Path) -> tuple[Triple | None, Triple | None]:
+    """RGB mean and std from the `preprocessor_config.json` (HuggingFace) or `config.json` (timm) of `checkpoint`.
+
+    Only a file with a standard name, such as `model.safetensors`, owns the configs in its folder. Next to any other
+    file they may describe another model.
+    """
+    if checkpoint.name not in vit._HF_STANDARD_CHECKPOINT_NAMES:
+        return None, None
+    folder = checkpoint.parent
     mean, std = vit.read_hf_preprocessor_norm(folder / "preprocessor_config.json")
     timm_cfg = _read_json(folder / "config.json").get("pretrained_cfg")
     if isinstance(timm_cfg, dict):
@@ -245,6 +257,8 @@ def read_checkpoint(path: Path) -> dict[str, Any]:
     except ImportError as exc:
         raise RuntimeError(f"Reading {path.name} requires PyTorch; use a `.safetensors` file instead") from exc
     raw = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path.name} holds a {type(raw).__name__}, not a dictionary of tensors")
     for key in ("model", "state_dict"):
         if isinstance(raw.get(key), dict):
             return raw[key]
@@ -257,15 +271,23 @@ def download(model_id: str) -> tuple[Path, str]:
         from huggingface_hub import HfApi, snapshot_download
     except ImportError as exc:
         raise RuntimeError("Downloading needs `huggingface_hub`; or pass a local file with --checkpoint") from exc
-    tags = HfApi().model_info(model_id).tags or []
-    tag = next((t.removeprefix("license:") for t in tags if t.startswith("license:")), "unknown")
-    if tag not in ALLOWED_LICENSES:
-        raise ValueError(f"`{model_id}` has licence `{tag}`; only {sorted(ALLOWED_LICENSES.values())} are accepted")
+    info = HfApi().model_info(model_id)
+    if not info.sha:
+        raise ValueError(f"The Hub gives no revision for `{model_id}`, so its licence cannot be tied to its weights")
+    tags = [t.lower() for t in info.tags or []]
+    licenses = {t.removeprefix("license:") for t in tags if t.startswith("license:")}
+    # A second licence tag can restrict the first one, so a repo must have exactly one.
+    if len(licenses) != 1 or not licenses <= ALLOWED_LICENSES.keys():
+        found = ", ".join(sorted(licenses)) or "unknown"
+        raise ValueError(
+            f"`{model_id}` has licence `{found}`; exactly one of {sorted(ALLOWED_LICENSES.values())} is accepted"
+        )
     patterns = ["model.safetensors", "config.json", "preprocessor_config.json"]
-    path = Path(snapshot_download(model_id, allow_patterns=patterns)) / "model.safetensors"
+    # Pin the revision whose licence was read: the default branch can move between the two requests.
+    path = Path(snapshot_download(model_id, revision=info.sha, allow_patterns=patterns)) / "model.safetensors"
     if not path.is_file():
         raise ValueError(f"`{model_id}` has no model.safetensors; download its PyTorch file and pass --checkpoint")
-    return path, ALLOWED_LICENSES[tag]
+    return path, ALLOWED_LICENSES[licenses.pop()]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -310,14 +332,17 @@ def main(argv: list[str] | None = None) -> int:
         source_id = args.model or spec["default_hf" if is_vit else "default_model"]
         path, license_id = download(source_id)
 
-    mean, std = read_source_norm(path.parent)
+    mean, std = read_source_norm(path)
+    mean_from, std_from = ("the checkpoint's config" if v else "the default" for v in (mean, std))
     if args.norm_mean is not None:
-        mean = vit._parse_cli_triple(args.norm_mean, name="norm-mean")
+        mean, mean_from = vit._parse_cli_triple(args.norm_mean, name="norm-mean"), "--norm-mean"
     if args.norm_std is not None:
-        std = vit._parse_cli_triple(args.norm_std, name="norm-std", positive=True)
+        std, std_from = vit._parse_cli_triple(args.norm_std, name="norm-std", positive=True), "--norm-std"
     mean = mean or tuple(spec.get("norm_mean", vit.IMAGENET_MEAN))
     std = std or tuple(spec.get("norm_std", vit.IMAGENET_STD))
     fold = not args.no_fold_imagenet_norm
+    note = "" if fold else " (not folded into the stem)"
+    print(f"normalisation: mean {list(mean)} from {mean_from}, std {list(std)} from {std_from}{note}")
 
     state = read_checkpoint(path)
     if is_vit:

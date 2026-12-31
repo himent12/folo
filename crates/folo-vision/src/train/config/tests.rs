@@ -663,4 +663,11 @@ fn train_recipes_expand_validate_and_reject_v1_frontier_or_vit() {
     bad(|c| c.v2_convnext_backbone = Some("convnext_l".into()));
     bad(|c| c.v2_vit_backbone = Some("dinov2_s".into()));
     bad(|c| c.v2_sta_rich = Some(true));
+
+    // A CNN has no ViT detail stream to refine; `--weights` may bring one, so a transfer run may leave the ViT out.
+    let mut cnn = TrainConfig::for_arch("folo2-l");
+    cnn.v2_sta_rich = Some(true);
+    assert!(cnn.validate().unwrap_err().to_string().contains("v2_sta_rich requires v2_vit_backbone"));
+    TrainConfig { transfer: true, ..cnn.clone() }.validate().unwrap();
+    TrainConfig { v2_vit_backbone: Some("vit_t".into()), ..cnn }.validate().unwrap();
 }

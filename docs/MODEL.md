@@ -2692,8 +2692,8 @@ checkpoints keep their stored config via `TrainConfig::default()`, and every key
    SGD/MuSGD runs (`Auto`, `Sgd`, `Musgd`; omitted automatically when `optimizer = adamw`, which keeps `0.0005`
    standard AdamW decay). Because `weight_decay` is set directly (`wd_eff = None`), standard §8.2 batch scaling and
    `--set weight_decay=...` overrides continue to work normally.
-6. **`auto_rule = 7` (`AUTO_V2_SCRATCH_LR0 = 0.012` on CNN, `AUTO_VIT_LR0 = 5e-4` AdamW + LLRD on ViT):** under
-   `optimizer = auto`, ViT-backbone `folo2-*` runs resolve to AdamW (`lr0 = 5e-4`, `β1 = 0.9`, `wd = 0.05`,
+6. **`auto_rule = 7` (`AUTO_V2_SCRATCH_LR0 = 0.012` on CNN, `AUTO_VIT_LR0 = 5e-4` AdamW + LLRD on ViT and ConvNeXt):** under
+   `optimizer = auto`, `folo2-*` runs with a ViT or ConvNeXt backbone resolve to AdamW (`lr0 = 5e-4`, `β1 = 0.9`, `wd = 0.05`,
    `backbone_lr_scale = 0.5`, `backbone_layer_decay = 0.85`), CNN `folo2-*` runs trained from scratch (`transfer = false`)
    resolve to MuSGD `lr0 = 0.012` (step weights `0.5 / 0.5`), transfer fine-tuning (`transfer = true`) and v1 (`folo-*`)
    runs keep MuSGD `lr0 = 0.01`, and `auto_rule <= 6` checkpoints keep their historical rule bit-exactly.
@@ -2953,7 +2953,9 @@ folo train --data coco.yaml --recipe convnext --weights convnext_s.folo      # t
 
 The converter accepts the HuggingFace `transformers` and the `timm` tensor names, folds the ImageNet normalisation into
 the stem, and stops when a source tensor is missing, unexpected or has another shape. `--weights` then loads all backbone
-tensors; the laterals, neck and head start fresh. `optimizer = auto` resolves as for ViT runs (§8.2).
+tensors; the laterals, neck and head start fresh. `optimizer = auto` resolves as for ViT runs (§8.2). With `--amp`, expect
+the loss scale to drop and the first few updates to be skipped (§8.8): in flat image areas the gradients of the
+pretrained stem and first stage are too large for `F16` at the initial scale. In one run it fell from 65,536 to 1,024.
 
 **Constraints:** requires `spec >= 3` and excludes `vit_backbone`, `sta_rich`, `wide_p5`, `spatial_pe`, `area_attn` and
 `aifi_layers`. ONNX export works in `F32` and `F16`. CPU `int8` quantization is not supported. Detection accuracy on

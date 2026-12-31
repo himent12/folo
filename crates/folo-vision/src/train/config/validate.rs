@@ -171,6 +171,10 @@ impl TrainConfig {
             !(self.v2_fdr_edge_sample == Some(true) && self.v2_fdr_loops == Some(0)),
             "v2_fdr_edge_sample requires v2_fdr_loops > 0"
         );
+        check!(
+            !(self.v2_sta_rich == Some(true) && self.v2_vit_backbone.is_none() && !self.transfer),
+            "v2_sta_rich requires v2_vit_backbone"
+        );
         if let Some(cnx) = &self.v2_convnext_backbone {
             check!(
                 folo_nn::io::VALID_CONVNEXT_BACKBONES.contains(&cnx.as_str()),

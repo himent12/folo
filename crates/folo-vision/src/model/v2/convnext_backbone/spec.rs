@@ -14,14 +14,14 @@ pub struct ConvNeXtSpec {
 }
 
 impl ConvNeXtSpec {
-    /// ConvNeXt-Tiny (`facebook/convnext-tiny-224`, Apache-2.0).
+    /// ConvNeXt-Tiny (`timm/convnext_tiny.fb_in22k_ft_in1k_384`, Apache-2.0).
     pub const CONVNEXT_T: Self = Self { name: "convnext_t", dims: [96, 192, 384, 768], depths: [3, 3, 9, 3] };
 
-    /// ConvNeXt-Small (`facebook/convnext-small-224`, Apache-2.0).
+    /// ConvNeXt-Small (`timm/convnext_small.fb_in22k_ft_in1k_384`, Apache-2.0).
     pub const CONVNEXT_S: Self =
         Self { name: "convnext_s", dims: [96, 192, 384, 768], depths: [3, 3, 27, 3] };
 
-    /// ConvNeXt-Base (`facebook/convnext-base-224-22k-1k`, Apache-2.0).
+    /// ConvNeXt-Base (`timm/convnext_base.fb_in22k_ft_in1k_384`, Apache-2.0).
     pub const CONVNEXT_B: Self =
         Self { name: "convnext_b", dims: [128, 256, 512, 1024], depths: [3, 3, 27, 3] };
 

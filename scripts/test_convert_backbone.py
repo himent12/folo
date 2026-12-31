@@ -124,11 +124,20 @@ class TestConvNeXt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match `convnext_s`"):
             conv.convert_convnext_state_dict(synthetic("hf"), backbone="convnext_s")
 
+    def test_a_name_with_and_without_the_prefix_is_rejected(self):
+        state = synthetic("hf")
+        name = "embeddings.patch_embeddings.weight"
+        state[name] = np.zeros_like(state[f"convnext.{name}"])
+        for order in (state, dict(reversed(state.items()))):
+            with self.assertRaisesRegex(ValueError, f"`{name}` twice"):
+                convert(order)
+
 
 class TestCommandLine(unittest.TestCase):
-    def run_main(self, *argv: str) -> None:
-        with contextlib.redirect_stdout(io.StringIO()):
+    def run_main(self, *argv: str) -> str:
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(conv.main(list(argv)), 0)
+        return stdout.getvalue()
 
     def test_convnext_file(self):
         small = mock.patch.dict(conv.CONVNEXT_SPECS["convnext_t"], {"dims": DIMS, "depths": DEPTHS})
@@ -154,6 +163,25 @@ class TestCommandLine(unittest.TestCase):
         self.assertEqual({n: t.shape for n, t in tensors.items()}, conv.expected_shapes(DIMS, DEPTHS))
         self.assertEqual((again["folo.arch"], again["folo.source_license"]), ("folo2-m", "unknown"))
 
+    def test_only_a_standard_file_name_uses_the_configs_beside_it(self):
+        small = mock.patch.dict(conv.CONVNEXT_SPECS["convnext_t"], {"dims": DIMS, "depths": DEPTHS})
+        with small, tempfile.TemporaryDirectory() as tmp:
+            config = {"image_mean": [0.0, 0.0, 0.0], "image_std": [1.0, 1.0, 1.0], "do_normalize": True}
+            (Path(tmp) / "preprocessor_config.json").write_text(json.dumps(config))
+            out = Path(tmp) / "out.folo"
+            for name, options, mean, source in (
+                ("model.safetensors", (), (0.0, 0.0, 0.0), "the checkpoint's config"),
+                ("mine.safetensors", (), conv.vit.IMAGENET_MEAN, "the default"),
+                ("mine.safetensors", ("--norm-mean", "0.1,0.2,0.3"), (0.1, 0.2, 0.3), "--norm-mean"),
+            ):
+                with self.subTest(name=name, options=options):
+                    conv.vit.write_folo_safetensors(Path(tmp) / name, {}, synthetic("hf"), overwrite=True)
+                    args = ("--backbone", "convnext_t", "--checkpoint", str(Path(tmp) / name))
+                    text = self.run_main(*args, "--output", str(out), "--overwrite", *options)
+                    self.assertIn(f"mean {list(mean)} from {source},", text)
+                    meta, _ = conv.vit.read_safetensors_numpy(out)
+                    self.assertEqual(json.loads(meta["folo.norm_mean"]), list(mean))
+
     def test_vit_metadata_and_source_checks(self):
         for backbone in ("dinov2_s_reg4", "dinov2_b_reg4", "dinov2_l_reg4"):
             cfg = json.loads(conv.build_metadata(backbone)["folo.config"])
@@ -173,6 +201,43 @@ class TestCommandLine(unittest.TestCase):
         argv = ["--backbone", "convnext_t", "--output", "x.folo", "--license", "MIT"]
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             conv.parse_args(argv)
+
+    def test_a_download_needs_exactly_one_accepted_license_at_a_pinned_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "model.safetensors").touch()
+            hub = mock.MagicMock()
+            hub.snapshot_download.return_value = tmp
+            info = hub.HfApi.return_value.model_info.return_value
+            info.sha = "0123abcd"
+            with mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
+                for tags in (["license:apache-2.0", "timm"], ["License:Apache-2.0"], ["license:mit", "license:mit"]):
+                    info.tags = tags
+                    self.assertIn(conv.download("a/b")[1], ("Apache-2.0", "MIT"), tags)
+                    self.assertEqual(hub.snapshot_download.call_args.kwargs["revision"], "0123abcd")
+                hub.snapshot_download.reset_mock()
+                for tags in (
+                    None,
+                    ["timm"],
+                    ["license:cc-by-nc-4.0"],
+                    ["license:mit", "license:cc-by-nc-4.0"],
+                    ["license:apache-2.0", "license:other"],
+                ):
+                    info.tags = tags
+                    with self.assertRaisesRegex(ValueError, "licence"):
+                        conv.download("a/b")
+                info.tags, info.sha = ["license:mit"], None
+                with self.assertRaisesRegex(ValueError, "revision"):
+                    conv.download("a/b")
+                hub.snapshot_download.assert_not_called()
+
+    def test_a_pytorch_file_must_hold_a_dictionary(self):
+        torch = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            torch.load.return_value = {"model": {"a": 1}}
+            self.assertEqual(conv.read_checkpoint(Path("x.pth")), {"a": 1})
+            torch.load.return_value = [1, 2]
+            with self.assertRaisesRegex(ValueError, "x.pth holds a list"):
+                conv.read_checkpoint(Path("x.pth"))
 
 
 if __name__ == "__main__":

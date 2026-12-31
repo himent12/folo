@@ -28,7 +28,7 @@ fn scaled_residual(x: &Tensor, delta: Tensor, gamma: Option<&Tensor>) -> Result<
 /// Fold `gamma` into the output channels of the fused projection `proj`.
 fn fold_gamma(proj: &mut ConvBnAct, gamma: &mut Option<Tensor>) -> Result<()> {
     proj.fuse_()?;
-    let Some(g) = gamma.take() else { return Ok(()) };
+    let Some(g) = gamma.clone() else { return Ok(()) };
     let _g = folo_core::no_grad();
     let (conv, dt) = (&proj.conv, proj.conv.weight.dtype());
     let bias = conv.bias.as_ref().ok_or_else(|| Error::Invalid("Rich-STA: fused conv has no bias".into()))?;
@@ -36,6 +36,7 @@ fn fold_gamma(proj: &mut ConvBnAct, gamma: &mut Option<Tensor>) -> Result<()> {
     let w = to_f32(conv.weight.clone())?.mul(&g.reshape([g.numel(), 1, 1, 1])?)?;
     let b = to_f32(bias.clone())?.mul(&g)?;
     proj.conv = Conv2d::from_tensors(*conv.config(), w.to_dtype(dt)?, Some(b.to_dtype(dt)?))?;
+    *gamma = None;
     Ok(())
 }
 
