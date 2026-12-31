@@ -1,6 +1,6 @@
 //! Fast paths for [`super`]: branchless integer `vec4` `f16` <-> `f32` cast, packed-`u32` `u8 -> f32/f16`
-//! cast, 16-byte `vec4<u32>` strided gather / `index_select` / scatter / fill, and shared-memory padded 32×32
-//! batched 2-D transpose.
+//! cast, 16-byte `vec4<u32>` strided gather / `index_select` / scatter / fill, and batched 2-D transposes: 4×4 values in
+//! registers with a cast, or shared-memory padded 32×32 tiles.
 
 use super::{
     Elem, FN_F16_DECODE, FN_F16_ENCODE, IDX_FNS, Indices, Strided, check_rank, coords, index_at_fn,
@@ -14,28 +14,53 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 const RW: &[Access] = &[Access::Read, Access::ReadWrite];
 const RRW: &[Access] = &[Access::Read, Access::Read, Access::ReadWrite];
 
+/// `encode4(f32 bits) -> packed f16 bits`, with a branchless path for four zero or normal results.
+const FN_ENCODE4: &str = "fn encode4(bx: vec4<u32>) -> vec2<u32> {\n\
+  let ax = bx & vec4<u32>(0x7fffffffu); let is_zero = ax == vec4<u32>(0u);\n\
+  if (all(((ax >= vec4<u32>(0x38800000u)) & (ax < vec4<u32>(0x477ff000u))) | is_zero)) { let sgn = (bx >> vec4<u32>(16u)) & vec4<u32>(0x8000u); let norm = ((ax - vec4<u32>(0x38000000u)) + vec4<u32>(0x0fffu) + ((ax >> vec4<u32>(13u)) & vec4<u32>(1u))) >> vec4<u32>(13u); return pack4(sgn | select(norm, vec4<u32>(0u), is_zero)); }\n\
+  return pack4(vec4<u32>(f16bits_u32(bx.x), f16bits_u32(bx.y), f16bits_u32(bx.z), f16bits_u32(bx.w)));\n}\n";
+
+/// `decode4(packed f16 bits) -> f32 bits`, with a branchless path for four zero or normal values.
+const FN_DECODE4: &str = "fn decode4(w: vec2<u32>) -> vec4<u32> {\n\
+  let h = unpack4(w); let a = h & vec4<u32>(0x7fffu); let is_zero = a == vec4<u32>(0u);\n\
+  if (all(((a >= vec4<u32>(0x0400u)) & (a < vec4<u32>(0x7c00u))) | is_zero)) { let sgn = (h & vec4<u32>(0x8000u)) << vec4<u32>(16u); return sgn | select((a << vec4<u32>(13u)) + vec4<u32>(0x38000000u), vec4<u32>(0u), is_zero); }\n\
+  return vec4<u32>(f16tof32_bits(h.x), f16tof32_bits(h.y), f16tof32_bits(h.z), f16tof32_bits(h.w));\n}\n";
+
+/// Four 16-bit values in one `vec2<u32>` and one by one.
+const FN_PACK4: &str = "fn pack4(h: vec4<u32>) -> vec2<u32> { return h.xz | (h.yw << vec2<u32>(16u)); }\n\
+fn unpack4(w: vec2<u32>) -> vec4<u32> { return vec4<u32>(w.x & 0xffffu, w.x >> 16u, w.y & 0xffffu, w.y >> 16u); }\n";
+
 fn gen_cast_f16_vec4(spec: &Spec) -> String {
-    if spec.get_bool("TO_F16") {
-        wgsl_1d(
-            &[("X", "vec4<u32>")],
-            &[("Y", "vec2<u32>")],
-            FN_F16_ENCODE,
-            "pu(0u)",
-            "  let bx = X[pu(1u) + i]; let ax = bx & vec4<u32>(0x7fffffffu); let is_zero = ax == vec4<u32>(0u);\n\
-             \x20 if (all(((ax >= vec4<u32>(0x38800000u)) & (ax < vec4<u32>(0x477ff000u))) | is_zero)) { let sgn = (bx >> vec4<u32>(16u)) & vec4<u32>(0x8000u); let norm = ((ax - vec4<u32>(0x38000000u)) + vec4<u32>(0x0fffu) + ((ax >> vec4<u32>(13u)) & vec4<u32>(1u))) >> vec4<u32>(13u); let h = sgn | select(norm, vec4<u32>(0u), is_zero); Y[i] = vec2<u32>(h.x | (h.y << 16u), h.z | (h.w << 16u)); return; }\n\
-             \x20 Y[i] = vec2<u32>(f16bits_u32(bx.x) | (f16bits_u32(bx.y) << 16u), f16bits_u32(bx.z) | (f16bits_u32(bx.w) << 16u));\n",
-        )
+    let (x, y, fns, f) = if spec.get_bool("TO_F16") {
+        ("vec4<u32>", "vec2<u32>", [FN_F16_ENCODE, FN_ENCODE4], "encode4")
     } else {
-        wgsl_1d(
-            &[("X", "vec2<u32>")],
-            &[("Y", "vec4<u32>")],
-            FN_F16_DECODE,
-            "pu(0u)",
-            "  let w = X[pu(1u) + i]; let h = vec4<u32>(w.x & 0xffffu, w.x >> 16u, w.y & 0xffffu, w.y >> 16u); let a = h & vec4<u32>(0x7fffu); let is_zero = a == vec4<u32>(0u);\n\
-             \x20 if (all(((a >= vec4<u32>(0x0400u)) & (a < vec4<u32>(0x7c00u))) | is_zero)) { let sgn = (h & vec4<u32>(0x8000u)) << vec4<u32>(16u); Y[i] = sgn | select((a << vec4<u32>(13u)) + vec4<u32>(0x38000000u), vec4<u32>(0u), is_zero); return; }\n\
-             \x20 Y[i] = vec4<u32>(f16tof32_bits(h.x), f16tof32_bits(h.y), f16tof32_bits(h.z), f16tof32_bits(h.w));\n",
-        )
-    }
+        ("vec2<u32>", "vec4<u32>", [FN_F16_DECODE, FN_DECODE4], "decode4")
+    };
+    let pre = format!("{}{FN_PACK4}{}", fns[0], fns[1]);
+    wgsl_1d(&[("X", x)], &[("Y", y)], &pre, "pu(0u)", &format!("  Y[i] = {f}(X[pu(1u) + i]);\n"))
+}
+
+/// `cast_f16_vec4` of a transposed view: each thread transposes 4×4 values in registers, 32×32 per workgroup.
+fn gen_cast_transpose_vec4(spec: &Spec) -> String {
+    let (x, y, load, store, fns) = if spec.get_bool("TO_F16") {
+        ("vec4<u32>", "vec2<u32>", "", "encode4", [FN_F16_ENCODE, FN_ENCODE4])
+    } else {
+        ("vec2<u32>", "vec4<u32>", "decode4", "", [FN_F16_DECODE, FN_DECODE4])
+    };
+    let row = |j: u32| format!("  let v{j} = {load}(X[src + {j}u * row_st]);\n");
+    let col =
+        |j: u32| format!("  Y[dst + {j}u * r4] = {store}(vec4<u32>(v0[{j}], v1[{j}], v2[{j}], v3[{j}]));\n");
+    format!(
+        "{}{}{FN_PACK4}{}@compute @workgroup_size(8, 8) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+         \x20 let r4 = pu(0u); let c4 = pu(1u); let row_st = pu(4u); let c = wid.x * 8u + lid.x; let r = wid.y * 8u + lid.y;\n\
+         \x20 if (r >= r4 || c >= c4) {{ return; }}\n\
+         \x20 let src = pu(2u) + wid.z * pu(3u) + r * 4u * row_st + c; let dst = (wid.z * c4 + c) * 4u * r4 + r;\n{}{}}}\n",
+        emit_binds(&[("X", x)], &[("Y", y)]),
+        fns[0],
+        fns[1],
+        (0..4).map(row).collect::<String>(),
+        (0..4).map(col).collect::<String>(),
+    )
 }
 
 fn gen_fill_vec4(_: &Spec) -> String {
@@ -122,10 +147,20 @@ static FILL_VEC4: KernelDef = KernelDef::generated("fill_vec4", &[Access::ReadWr
 static MOVE_VEC4: KernelDef = KernelDef::generated("move_vec4", RRW, gen_move_vec4);
 static SCATTER_VEC4: KernelDef = KernelDef::generated("scatter_vec4", RW, gen_scatter_vec4);
 static STRIDED_TRANSPOSE: KernelDef = KernelDef::generated("strided_transpose", RW, gen_strided_transpose);
+static CAST_TRANSPOSE_VEC4: KernelDef =
+    KernelDef::generated("cast_transpose_vec4", RW, gen_cast_transpose_vec4);
 static GATHER_VEC4: KernelDef = KernelDef::generated("gather_vec4", RRW, gen_gather_vec4);
 
-pub(super) static FAST_DEFS: &[&KernelDef] =
-    &[&CAST_F16_VEC4, &FILL_VEC4, &MOVE_VEC4, &SCATTER_VEC4, &STRIDED_TRANSPOSE, &CAST_U8_VEC4, &GATHER_VEC4];
+pub(super) static FAST_DEFS: &[&KernelDef] = &[
+    &CAST_F16_VEC4,
+    &FILL_VEC4,
+    &MOVE_VEC4,
+    &SCATTER_VEC4,
+    &STRIDED_TRANSPOSE,
+    &CAST_U8_VEC4,
+    &GATHER_VEC4,
+    &CAST_TRANSPOSE_VEC4,
+];
 
 const fn elems_per_vec4(elem: Elem) -> usize {
     16 / elem.bytes()
@@ -296,8 +331,53 @@ pub(super) fn try_scatter_vec4(
     dispatch_1d(ctx, &SCATTER_VEC4, Spec::new().u32("RANK", cd.len() as u32), &[src, dst], &p, units)
 }
 
+/// `([B, C, R], [batch stride, row stride])` of a view that reads `[B, R, C]` rows as `[B, C, R]`.
+fn transposed(dims: &[usize], st: &[usize]) -> Option<([usize; 3], [usize; 2])> {
+    match dims.len() {
+        2 if st[0] == 1 => Some(([1, dims[0], dims[1]], [0, st[1]])),
+        3 if st[1] == 1 => Some(([dims[0], dims[1], dims[2]], [st[0], st[2]])),
+        _ => None,
+    }
+}
+
+/// Whether one dispatch of 32×32 tiles covers the transpose and `u32` indices reach all of it.
+fn transpose_fits(ctx: &GpuContext, [b, c, r]: [usize; 3], view: &Strided) -> Result<bool> {
+    let max_wg = ctx.caps().max_workgroups_per_dim as usize;
+    let max = u32::MAX as usize;
+    Ok([b, c.div_ceil(32), r.div_ceil(32)].iter().all(|&n| n <= max_wg)
+        && super::prod(&[b, c, r])? <= max
+        && view.extent()? <= max)
+}
+
+/// Attempts the cast between F32 and F16 of a `[B, R, C]` tensor read as `[B, C, R]` in one pass; returns `Ok(true)` if
+/// dispatched. Rows and columns must be multiples of 4.
+pub(super) fn try_cast_transpose_vec4(
+    ctx: &GpuContext,
+    (from, to): (Elem, Elem),
+    src: &wgpu::Buffer,
+    view: &Strided,
+    dims: &[usize],
+    st: &[usize],
+    dst: &wgpu::Buffer,
+) -> Result<bool> {
+    let to_f16 = match (from, to) {
+        (Elem::F32, Elem::F16) => true,
+        (Elem::F16, Elem::F32) => false,
+        _ => return Ok(false),
+    };
+    let Some((dims @ [b, c, r], [b_stride, row_stride])) = transposed(dims, st) else { return Ok(false) };
+    if [c, r, b_stride, row_stride, view.offset].iter().any(|n| !n.is_multiple_of(4))
+        || !transpose_fits(ctx, dims, view)?
+    {
+        return Ok(false);
+    }
+    let k = ctx.kernel(&CAST_TRANSPOSE_VEC4, Spec::new().bool("TO_F16", to_f16))?;
+    let p = Params::new().uz(r / 4)?.uz(c / 4)?.uz(view.offset / 4)?.uz(b_stride / 4)?.uz(row_stride / 4)?;
+    ctx.dispatch(&k, &[src, dst], &p, [c.div_ceil(32) as u32, r.div_ceil(32) as u32, b as u32])?;
+    Ok(true)
+}
+
 /// Attempts the shared-memory 32×32 padded tiled transpose fast path for `[B, R, C] -> [B, C, R]` gathers.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_tiled_transpose(
     ctx: &GpuContext,
     elem: Elem,
@@ -306,23 +386,12 @@ pub(super) fn try_tiled_transpose(
     dims: &[usize],
     st: &[usize],
     dst: &wgpu::Buffer,
-    n: usize,
 ) -> Result<bool> {
     if !matches!(elem, Elem::F32 | Elem::U32 | Elem::I64) && !(elem == Elem::F16 && ctx.caps().shader_f16) {
         return Ok(false);
     }
-    let (b, c, r, b_stride, row_stride) = match dims.len() {
-        2 if st[0] == 1 => (1, dims[0], dims[1], 0, st[1]),
-        3 if st[1] == 1 => (dims[0], dims[1], dims[2], st[0], st[2]),
-        _ => return Ok(false),
-    };
-    let max_wg = ctx.caps().max_workgroups_per_dim as usize;
-    if c.div_ceil(32) > max_wg
-        || r.div_ceil(32) > max_wg
-        || b > max_wg
-        || n > u32::MAX as usize
-        || view.extent()? > u32::MAX as usize
-    {
+    let Some((dims @ [b, c, r], [b_stride, row_stride])) = transposed(dims, st) else { return Ok(false) };
+    if !transpose_fits(ctx, dims, view)? {
         return Ok(false);
     }
     let k =

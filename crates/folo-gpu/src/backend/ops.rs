@@ -127,6 +127,13 @@ impl Backend for GpuBackend {
         }
         let n = src.layout.numel();
         self.alloc_wrap(dtype, n, |out| {
+            if !src.layout.is_contiguous() {
+                let view = strided_of(src.layout);
+                let raw = self.buf(&src)?;
+                if strided::try_cast_transposed(&self.ctx, raw, elem(from), &view, out, elem(dtype)).core()? {
+                    return Ok(());
+                }
+            }
             let (buf, offset) = self.contiguous_or_dense(&src)?;
             strided::cast(&self.ctx, buf.raw(), elem(from), offset, out, elem(dtype), n).core()
         })

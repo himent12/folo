@@ -6,6 +6,7 @@ use folo_nn::{Conv2d, Conv2dConfig, Linear};
 use super::*;
 use crate::test_util::{
     assert_param_grads_match_finite_differences, assert_tensors_close, f32v, max_abs_diff,
+    private_gpu_context,
 };
 
 const TINY: ConvNeXtSpec = ConvNeXtSpec { name: "custom", dims: [4, 8, 8, 16], depths: [1, 1, 2, 1] };
@@ -141,6 +142,59 @@ fn pyramid_shapes_gradients_checkpointing_and_fusion_agree() {
     for autocast in [false, true] {
         let out = folo_core::with_autocast(autocast, || outputs(&bb, &half));
         assert!(out.iter().all(|t| f32v(t).iter().all(|v| v.is_finite())), "autocast={autocast}");
+    }
+}
+
+/// Under autocast the stem and every block normalize the map in one pass, whose outputs and gradients must be those of
+/// the CPU, with and without checkpointing.
+#[test]
+fn fused_norms_of_the_gpu_match_the_cpu() {
+    let Some((dev, ctx)) = private_gpu_context() else { return };
+    let mut bb = tiny_backbone(51);
+    let x = Tensor::randn([2, 3, 64, 64], 0.0, 0.5, &mut Rng::seed(52));
+    let run = |bb: &ConvNeXtBackbone, x: &Tensor| {
+        let (p2, p3, p4, p5, gs) = folo_core::with_autocast(true, || bb.forward_pyramid(x)).unwrap();
+        let loss = [p2, p3, p4, p5, gs].into_iter().enumerate().map(|(k, t)| {
+            let weights = Tensor::randn(t.shape().clone(), 0.0, 1.0, &mut Rng::seed(53 + k as u64));
+            let t = t.to_dtype(DType::F32).unwrap();
+            t.mul(&weights.to_device(t.device()).unwrap()).unwrap().sum_all().unwrap()
+        });
+        loss.reduce(|a, b| a.add(&b).unwrap()).unwrap()
+    };
+    let cpu = run(&bb, &x);
+    let want = cpu.backward().unwrap();
+    let want: Vec<_> =
+        bb.named_parameters().iter().map(|(n, p)| (n.clone(), f32v(want.get(p).unwrap()))).collect();
+
+    bb.to_device(dev).unwrap();
+    let x = x.to_device(dev).unwrap();
+    let caps = ctx.caps();
+    let subgroups = caps.subgroups && caps.subgroup_size == (32, 32);
+    let fused = subgroups && caps.max_storage_buffers >= 7 && folo_core::backend::computes_f16(dev);
+    // The BatchNorm after `cnx_norm` takes any constant out again, so the gradient of its bias is only rounding, and
+    // an F16 one rounds more. A tolerance relative to that gradient alone would mean nothing.
+    let peak = |v: &[f32]| v.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let largest = want.iter().fold(0.0f32, |m, (_, g)| m.max(peak(g)));
+    for ckpt in [false, true] {
+        bb.set_grad_checkpoint(ckpt);
+        ctx.trace_begin();
+        let loss = run(&bb, &x);
+        let grads = loss.backward().unwrap();
+        let trace = ctx.trace_end();
+        let (got, want_loss) = (f32v(&loss)[0], f32v(&cpu)[0]);
+        assert!((got - want_loss).abs() <= 2e-2 * want_loss.abs().max(1.0), "loss {got}, want {want_loss}");
+        for ((name, p), (_, want)) in bb.named_parameters().iter().zip(&want) {
+            let (d, peak) = (max_abs_diff(&f32v(grads.get(p).unwrap()), want), peak(want));
+            let tol = 2e-2 * peak + 1e-5 * largest;
+            assert!(
+                d <= tol,
+                "ckpt={ckpt}: gradient of `{name}` differs by {d} (its peak {peak}, of all {largest})"
+            );
+        }
+        // Checkpointing runs the five blocks twice.
+        let count = |name: &str| trace.iter().filter(|op| op.name == name).count();
+        let want = if fused { (if ckpt { 11 } else { 6 }, 6) } else { (0, 0) };
+        assert_eq!((count("norm_planes_fwd"), count("norm_planes_bwd")), want, "ckpt={ckpt}");
     }
 }
 

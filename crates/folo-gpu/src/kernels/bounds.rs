@@ -247,6 +247,18 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 && spec.is_subgroups()
                 && f16_match(&["X_F16", "G_F16", "W_F16"])
         }
+        "norm_planes_fwd" | "norm_planes_bwd" => {
+            let fwd = name == "norm_planes_fwd";
+            u32_in("COLS", 1, super::layer_norm::PLANES_MAX_COLS as u32)
+                && req_bools(if fwd { &["HAS_W", "HAS_B", "STATS"] } else { &["HAS_W"] })
+                && spec.get_bool("X_F16")
+                && spec.is_subgroups()
+                && f16_match(if fwd {
+                    &["X_F16", "Y_F16", "W_F16", "B_F16"]
+                } else {
+                    &["X_F16", "G_F16", "W_F16"]
+                })
+        }
         "vit_qkv_split" => req_bools(&["WINDOWED", "VEC4"]) && !spec.is_subgroups(),
         "vit_qkv_split_bias" => {
             req_bools(&["WINDOWED", "VEC4"]) && !spec.is_subgroups() && f16_match(&["T_F16", "B_F16"])

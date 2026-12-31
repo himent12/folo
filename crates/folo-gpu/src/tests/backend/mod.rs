@@ -18,6 +18,7 @@ mod index;
 mod matmul;
 mod norm;
 mod norm_one_pass;
+mod norm_planes;
 mod norm_residual;
 mod norm_warp;
 mod pooling;
