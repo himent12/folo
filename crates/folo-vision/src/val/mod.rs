@@ -1,6 +1,7 @@
 //! Validation: a model on a dataset split, scored with [`Evaluator`] (`docs/MODEL.md` §8.7, `docs/METRICS.md`).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -69,6 +70,12 @@ pub struct ValConfig {
     pub edge_max_area_frac: Option<f32>,
     /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).
     pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>>,
+    /// Folder for the plots of the report: the precision-recall curve, the F1 curve and both confusion matrices
+    /// ([`crate::plots::write_eval_plots`]). It is created, and tried with an empty file, before the first image is
+    /// read. Plots already there are replaced. When a plot cannot be written at the end, for example to a full disk,
+    /// validation returns that error and no result; draw the plots from the returned report to keep both. `None`, the
+    /// default, draws nothing.
+    pub plots_dir: Option<PathBuf>,
 }
 
 macro_rules! val_builders {
@@ -95,6 +102,7 @@ impl ValConfig {
             edge_max_area_frac: None,
             edge_table: None,
             ignore_embedded_tables: false,
+            plots_dir: None,
         }
     }
 
@@ -113,6 +121,8 @@ impl ValConfig {
         pub fn with_nms_kind(v: crate::nms::NmsKind) => |s: &mut Self, v| s.nms.nms_kind = v;
         /// Builder enabling or disabling opt-in horizontal-flip Test-Time Augmentation (`self.tta_hflip`).
         pub fn with_tta_hflip(v: bool) => |s: &mut Self, v| s.tta_hflip = v;
+        /// Builder setting the folder for the plots of the report (`self.plots_dir`).
+        pub fn with_plots_dir(v: PathBuf) => |s: &mut Self, v| s.plots_dir = Some(v);
     }
 }
 
@@ -394,13 +404,17 @@ fn validate_views(
     cfg: &ValConfig,
     mut mode: Views<'_>,
 ) -> Result<(ValResult, usize, [usize; 3])> {
-    let t0 = Instant::now();
     let (views, edges, trim) = mode.settings();
     let effective = checked_config(&model, ds.class_names().len(), cfg, edges)?;
     let cfg = effective.as_ref();
     if cfg.edge_table.is_some() && !edges {
         return Err(Error::Config("edge_table requires refine_edges = true".into()));
     }
+    if let Some(dir) = &cfg.plots_dir {
+        // A folder that cannot be used fails here and not after the whole evaluation.
+        crate::plots::prepare_eval_dir(dir)?;
+    }
+    let t0 = Instant::now();
     let hflip = cfg.tta_hflip;
     let final_nms = &cfg.nms;
     let view_cfg =
@@ -408,13 +422,16 @@ fn validate_views(
     let cfg = view_cfg.as_ref().unwrap_or(cfg);
     let (head, nc) = (cfg.head.unwrap_or(model.head_mode()), model.num_classes());
     let ev = Evaluator::with_config(nc, cfg.eval.clone());
-    if ds.is_empty() {
+    let finish = |ev: Evaluator, samples, detections| -> Result<ValResult> {
         let seconds = t0.elapsed().as_secs_f64();
-        return Ok((
-            ValResult { report: ev.compute(), samples: Vec::new(), detections: Vec::new(), seconds },
-            0,
-            [0; 3],
-        ));
+        let report = ev.compute();
+        if let Some(dir) = &cfg.plots_dir {
+            crate::plots::write_eval_plots(dir, &report, ds.class_names())?;
+        }
+        Ok(ValResult { report, samples, detections, seconds })
+    };
+    if ds.is_empty() {
+        return Ok((finish(ev, Vec::new(), Vec::new())?, 0, [0; 3]));
     }
     let device = model.device();
     // Divide the worker budget across the active views. A zero-worker
@@ -678,8 +695,7 @@ fn validate_views(
         let post = post.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
         Ok((post.ev, post.samples, post.kept, post.from_pairs, post.used))
     })?;
-    let seconds = t0.elapsed().as_secs_f64();
-    Ok((ValResult { report: ev.compute(), samples, detections: kept, seconds }, from_pairs, used))
+    Ok((finish(ev, samples, kept)?, from_pairs, used))
 }
 
 /// Validate config before reading any images (FOLO v1).

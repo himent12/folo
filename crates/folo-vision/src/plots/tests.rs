@@ -454,6 +454,26 @@ fn mosaics_place_boxes_on_their_image() {
 }
 
 #[test]
+fn boxes_off_the_image_leave_no_trace() {
+    // At the size of its tile, enlarged, and shrunk by factors that `f32` cannot hold.
+    for size in [480, 100, 533, 552, 640] {
+        let (images, s) = ([Image::new(size, size, [90; 3])], size as f32);
+        let draw = |b: [f32; 4]| plot_batch_mosaic(&images, &[vec![box_at(0, None, b)]], &["person"], 1);
+        let none = plot_batch_mosaic(&images, &[], &["person"], 1);
+        // Just past each side, where the box, its outline or its tag could still reach the image.
+        for (gone, seen) in [
+            ([-50.0, 20.0, 0.0, 80.0], [-50.0, 20.0, 1.0, 80.0]),
+            ([s, 20.0, s + 50.0, 80.0], [s - 1.0, 20.0, s + 50.0, 80.0]),
+            ([20.0, -50.0, 80.0, 0.0], [20.0, -50.0, 80.0, 1.0]),
+            ([20.0, s, 80.0, s + 50.0], [20.0, s - 1.0, 80.0, s + 50.0]),
+        ] {
+            assert!(draw(gone) == none, "{size}: {gone:?}");
+            assert!(draw(seen) != none, "{size}: {seen:?}");
+        }
+    }
+}
+
+#[test]
 fn mosaics_take_any_batch() {
     let names: [&str; 0] = [];
     let image = Image::new(32, 32, [90; 3]);
@@ -465,7 +485,8 @@ fn mosaics_take_any_batch() {
     ];
     let empty = Image { width: 0, height: 5, data: vec![] };
     let short = Image { width: 8, height: 8, data: vec![0; 5] };
-    for images in [vec![], vec![empty], vec![short, image.clone()], vec![image.clone(); 20]] {
+    let huge = Image { width: u32::MAX, height: u32::MAX, data: vec![] };
+    for images in [vec![], vec![empty], vec![short, huge, image.clone()], vec![image.clone(); 20]] {
         for max_tiles in [0, 1, 16, usize::MAX] {
             let img = plot_batch_mosaic(&images, std::slice::from_ref(&odd), &names, max_tiles);
             assert!(

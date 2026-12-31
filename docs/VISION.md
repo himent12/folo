@@ -19,12 +19,12 @@ loss/              the detection loss: assignment.rs (host assigner), terms/ (BC
 assign.rs          the task-aligned assigner (including eps-free TAL, NWD-IoU & STAL small-target fallback) and DFL target encoding
 boxes.rs, decode.rs, nms/{mod.rs, config.rs, kernel.rs, radix.rs, soft.rs, matrix.rs, topk.rs, tests.rs}, fusion/{mod.rs, wasserstein.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF/W2) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
 metrics/{mod.rs, matching.rs, accumulate.rs, tests.rs}, eval/, cocoeval.rs  Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
-plots/             results.png, PR and F1 curves, confusion matrices, labels.png and annotated batches, drawn without a plotting library
+plots/             results.png, PR and F1 curves, confusion matrices, labels.png and annotated batches of every task, drawn without a plotting library
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (single & multi-teacher ensemble distillation),
                    gauge (Floor Conv+BN Gauge Normalization), bn_recal (EMA BatchNorm recalibration),
                    swarm (synchronous local SGD), local_swarm (in-process multi-GPU LocalExchange & LocalSwarmTrainer), checkpoint, events, writer/
-val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
+val/               mod.rs (`validate`, `validate_v2`, `validate_detector`, `ValConfig::eval`, `ValConfig::plots_dir`), rect.rs (trim whole strides before staging), paired.rs (paired validation), tests.rs
 predict/           mod.rs (`Predictor` for `folo-*` and `folo2-*`), letterbox.rs (host/device letterbox batching), view/ (borrowed RGB / RGBA / BGR / BGRA frames), paired.rs (paired prediction)
 preset/            coco.rs (canonical 80-class COCO check), resolve.rs (centralized fast/balanced/accurate preset resolution), profile.rs (automatic device & model latency-budget profiler)
 tile.rs            SAHI tiled inference (TileConfig, compute_tiles, crop_tile, merge_tiled_detections)
@@ -326,11 +326,26 @@ function returns a `folo_data::Image`.
 | `plot_confusion_matrix` | `confusion_matrix.png`, `confusion_matrix_normalized.png` | Predicted against true classes as counts, or as shares of each true class |
 | `plot_label_correlogram` | `labels.png` | Boxes per class, box shapes, a heatmap of box centres and one of box sizes |
 | `plot_batch_mosaic` | `train_batch0.jpg`, `val_batch0_pred.jpg` | A batch as a contact sheet with boxes, class names and confidences |
+| `draw_segment_mosaic` | any | The same with the pixels of each mask tinted and its edge drawn |
+| `draw_pose_mosaic` | any | The same with limbs and keypoints; a keypoint labelled as hidden is a ring |
+| `draw_obb_mosaic` | any | A batch with rotated boxes, class names and confidences |
+| `draw_classify_grid` | any | Images with their predicted class, whether it is right, and a bar for each of the up to five most likely classes |
 
 `write_eval_plots(dir, &report, &names)` writes the four plots of an `EvalReport`. `write_run_plots` adds `results.png`
 from `EpochRecord`s, which convert from the run's `epoch` events. `write_plot` saves any image as PNG or JPEG. Each file
-is written beside its destination and renamed over it, so a viewer never opens half an image. The trainer and the CLI
-do not call these functions yet.
+is written beside its destination and renamed over it, so a viewer never opens half an image.
+
+Validation writes the plots of its report when `ValConfig::plots_dir` names a folder. Before it reads the
+first image, it creates the folder and tries to write to it, so a folder that cannot be used fails at once. A plot that
+cannot be written at the end, for example to a full disk, is an error too, and the result is lost. To keep it in any
+case, leave `plots_dir` unset and call `write_eval_plots` with the report. By default nothing is drawn, and the plots
+change neither the report nor `ValResult::seconds`. The trainer and the CLI do not set it yet, nor call the functions
+above.
+
+```rust
+let cfg = ValConfig::new(640, 16).with_plots_dir("runs/val".into());
+let result = validate_detector(&model, dataset, &cfg)?; // also writes runs/val/PR_curve.png and three more
+```
 
 ```rust
 use folo_vision::plots;
@@ -339,6 +354,18 @@ let report = evaluator.compute();
 plots::write_eval_plots(run_dir, &report, &class_names)?;
 let labels = plots::plot_label_correlogram(&boxes_per_image, &class_names);
 plots::write_plot(&run_dir.join(plots::LABELS_FILE), &labels)?;
+```
+
+The sheets for masks, poses and rotated boxes take labels and predictions alike: `SegmentOverlay`, `PoseOverlay` and
+`ObbOverlay` convert from both, for example from `SegTruth` and `SegDetection`. Predicted keypoints with a score below
+0.5 are left out. Limbs are pairs of keypoints; `skeleton_limbs(n)` has them for COCO's 17 and for the 13 of the
+synthetic figures. `draw_classify_grid` takes `ClassificationResult`s and the true classes, if there are any.
+
+```rust
+let found: Vec<Vec<PoseOverlay>> = poses.iter().map(|p| p.iter().map(PoseOverlay::from).collect()).collect();
+let limbs = plots::skeleton_limbs(model.layout().num_keypoints());
+let sheet = plots::draw_pose_mosaic(&images, &found, limbs, &class_names, 16);
+plots::write_plot("val_batch0_pred.jpg".as_ref(), &sheet)?;
 ```
 
 - **Many classes.** The curve plots name the ten classes with the most ground-truth boxes and draw the others as thin

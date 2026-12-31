@@ -3,7 +3,10 @@
 //! Coordinates are pixels from the top left corner. Shapes reaching outside the canvas are clipped. Line and circle
 //! coordinates are continuous: pixel `(x, y)` covers `x..x + 1` by `y..y + 1`.
 
+use std::ops::Range;
+
 use folo_data::Image;
+use folo_data::dataset::seg::BitMask;
 
 use super::font::Font;
 use super::palette::{Rgb, over};
@@ -239,6 +242,47 @@ impl Canvas {
         let mut mask = Mask::new(around([&center], half), self.bounds());
         mask.segment(center, center, half);
         self.composite(&mask, color, (radius / half).powi(2));
+    }
+
+    /// Lays `color` with `alpha` in `0..=1` over the set pixels of `mask` and draws the outermost of them in the full
+    /// colour. The mask is stretched over the whole canvas. Where it is shrunk, a pixel with any part of it counts as
+    /// set, so thin shapes stay visible.
+    pub fn tint(&mut self, mask: &BitMask, color: Rgb, alpha: f32) {
+        let Some([left, top, right, bottom]) = mask.bounds() else { return };
+        let (w, h) = (self.img.width as usize, self.img.height as usize);
+        let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // The mask's rows or columns under each pixel of the canvas: all of them when it is shrunk, or else the one under
+        // the middle.
+        let under = |side: usize, size: usize| -> Vec<Range<usize>> {
+            let middle = |i: usize| (2 * i + 1) * size / (2 * side);
+            let range = |i| {
+                if size > side { i * size / side..(i + 1) * size / side } else { middle(i)..middle(i) + 1 }
+            };
+            (0..side).map(range).collect()
+        };
+        let (columns, rows) = (under(w, mask.width()), under(h, mask.height()));
+        let within = |at: &[Range<usize>], lo, hi| {
+            at.partition_point(|r| r.end <= lo)..at.partition_point(|r| r.start < hi)
+        };
+        let (xs, ys) = (within(&columns, left, right), within(&rows, top, bottom));
+        let mut set = vec![false; w * h];
+        for y in ys.clone() {
+            for x in xs.clone() {
+                set[y * w + x] = rows[y].clone().any(|v| columns[x].clone().any(|u| mask.get(u, v)));
+            }
+        }
+        for y in ys {
+            for x in xs.clone() {
+                let i = y * w + x;
+                if !set[i] {
+                    continue;
+                }
+                let inside = (1..w - 1).contains(&x)
+                    && (1..h - 1).contains(&y)
+                    && [i - 1, i + 1, i - w, i + w].iter().all(|&n| set[n]);
+                self.blend(x as i32, y as i32, color, if inside { alpha } else { 255 });
+            }
+        }
     }
 
     /// Draws `text` with the top of its capitals at `y`. Returns its width.
