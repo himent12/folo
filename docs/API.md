@@ -75,7 +75,7 @@ CLI's exit code; a test keeps the sources in line with it). Messages that wrap a
 | 405 | `method_not_allowed` | wrong HTTP method on a known path (reports the full request path via `OriginalUri`) |
 | 408 | `profile_timeout` | model preset profiling (`POST /api/models/{id}/profile`) exceeded the server wall-clock time limit |
 | 409 | `run_active`, `run_not_active`, `dataset_in_use`, `run_not_resumable`, `run_not_queued`, `label_job_active`, `label_job_not_active`, `label_boxes_changed`, `label_job_changed`, `upload_conflict`, `output_exists`, `connection_in_use`, `cloud_refused`, `bench_frozen`, `bench_active`, `bench_entry_active`, `bench_entry_not_active`, `bench_entry_not_done`, `bench_entry_not_open`, `bench_entry_in_loop`, `bench_loop_active`, `bench_loop_not_active`, `world_run_active`, `world_run_not_active`, `world_session_limit`, `world_rl_busy` | deleting (or resuming) a run that is still active; stopping one that is not; deleting a dataset's files while a run is active or another dataset reads them; resuming one that completed; moving one that does not wait in the queue; changing a labeling job while its agent run is active, or an image while it is in an agent call; stopping a job without a run; a box edit or review made on a revision of an image's boxes that is no longer theirs; an edit to a labeling job whose expected field values changed before the save; an upload part out of order or an upload completed before it is whole; removing a cloud connection with live instances or active runs; a cloud provider that says no (no capacity for the offer, no balance, a quota: its message is passed on); changing the plan of a benchmark that has entries; deleting a benchmark with an active entry or loop, an active entry, an entry a running loop uses, or a running loop; stopping an entry or a loop that has ended; the result or images of an entry that is not done; sending predictions to (or finishing) an entry that is not an open external entry; deleting an active world training run, stopping a finished world run, exceeding the server's interactive world session limit, or starting another RL experiment while one is active |
-| 413 | `payload_too_large` | body over the limit (64 MiB for `/api/predict`, image uploads to a labeling job, new benchmark entries and parts of an open one; 32 MiB for `PUT /api/uploads/{id}/parts/{n}`, `max_part_bytes`; 2 MiB elsewhere) |
+| 413 | `payload_too_large` | body over the limit (64 MiB for `/api/predict`, image uploads to a labeling job, new benchmark entries and parts of an open one; 32 MiB for `PUT /api/uploads/{id}/parts/{n}`, `max_part_bytes`; 2 MiB elsewhere), or masks of a prediction with too many numbers |
 | 415 | `unsupported_media_type` | JSON endpoint called without `Content-Type: application/json` |
 | 422 | `invalid_body`, `image_decode_failed`, `invalid_weights`, `invalid_upload`, `cloud_auth_failed` | well-formed JSON with wrong types / missing required fields; an upload that is not an image; a `.folo` file that cannot be read; an uploaded archive that is not a readable tar or holds something unsafe; credentials a cloud provider rejects |
 | 500 | `internal`, `io_error`, `data_error` | a bug or unexpected failure (`internal`), a file read/write failure (`io_error`), a dataset read failure while validating (`data_error`). A run that fails while it trains records the code in `Run.error_code` (`training_failed`, `data_error`, ...); that does not set the HTTP status of the request that created or resumed the run |
@@ -872,7 +872,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
     first, each as `[x0, y0, x1, y1, …]`; a hole is an outline of its own, and filling all with the even-odd rule gives
     the mask. The grid has the image's size unless its longest side is above `mask_size` (2048, in `32..=8192`), which
     makes the masks of larger images coarser. A pixel is in the mask when its probability is above `mask_threshold`
-    (0.5). A request whose `max_det` masks could take more than 512 MiB is `400 invalid_body`.
+    (0.5). A request whose `max_det` masks could take more than 512 MiB, at one bit per cell, is `400 invalid_body`.
+    Masks that need more than 16,777,216 numbers together, in `counts` or `polygons`, are `413 payload_too_large`.
   - `keypoints`: `[x, y, confidence]` each, inside the image. The confidence is 1 for models that do not predict it.
   - `obb`: centre, sides and `angle` (radians, clockwise from the x axis, in `[0, π/2)`), and the four `corners` in
     order around the box, which can lie outside the image. Its entry in `boxes` is the upright rectangle around it, cut
@@ -883,7 +884,8 @@ For orchestrators and monitoring, outside `/api` and always `Cache-Control: no-s
   and, except for `obb`, `nms_kind: "diou"`; a `classify` model takes only `top_k`. An option that says nothing to the
   model's task (`preset`, `tile` or `tta` for a pose model, `top_k` for a detector) is `400 invalid_body` rather than
   ignored. The response has no `effective`. With `rect: false` the results are those of the model's own `predict` in the
-  library and of `folo predict`, which pad the image to a square.
+  library and of `folo predict`, which pad the image to a square. One difference: an `obb` box whose score is exactly
+  `conf` is kept there, and here only with `conf_inclusive: true`, as for every other model.
   `cold` (absent when false) marks the model's first prediction since the server loaded it: its `timing` includes the
   warm-up (GPU kernels compiled, buffers allocated), so it is not what the next call takes. Such a call is never a
   throughput sample (`GET /api/system/throughput` measures warm calls only).

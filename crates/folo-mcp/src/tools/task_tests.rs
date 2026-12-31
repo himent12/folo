@@ -10,6 +10,7 @@ use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 use super::results::{MAX_RESULT_BYTES, Output, json_len};
+use crate::batch_cache::BatchCache;
 use crate::server::FoloMcp;
 use crate::test_support::{
     MockApi, Reply, api_err, assert_fields, assert_hint, call_err, call_ok, call_raw, health_json,
@@ -203,6 +204,16 @@ async fn options_reach_the_server_or_are_refused() {
 }
 
 #[tokio::test]
+async fn each_box_keeps_its_result_when_a_server_ignores_max_det() {
+    let s = Server::start("mcp-task-max-det", &[FEATURE_TASK_PREDICT], answer);
+    for (task, field) in [("segment", "masks"), ("pose", "keypoints"), ("obb", "obb")] {
+        let r = s.predict(task, json!({ "max_det": 1 })).await.value;
+        let all = answer(task);
+        assert_eq!((&r["boxes"], &r[field]), (&json!([all["boxes"][0]]), &json!([all[field][0]])), "{task}");
+    }
+}
+
+#[tokio::test]
 async fn an_older_server_is_asked_only_for_what_it_knows() {
     let s = Server::start("mcp-tasks-old", &[], answer);
     assert_eq!(s.predict("detect", json!({})).await.value, answer("detect"));
@@ -252,6 +263,31 @@ async fn a_batch_keeps_what_each_task_finds() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_batch_stops_at_the_first_image_that_does_not_fit() {
+    let s = Server::start("mcp-task-batch-size", &[FEATURE_TASK_PREDICT], |task| long_answer(task, 20, 100));
+    let paths = ["a.png", "b.png", "c.png", "d.png", "e.png"].map(|n| s.home.join(n));
+    for p in &paths {
+        write_file(p, &png_bytes(32, 16, [90, 90, 90]));
+    }
+    let batch = |n: usize| json!({ "model_id": "segment", "paths": &paths[..n], "mask_format": "polygons" });
+    call_ok(&s.mcp, "predict_batch", batch(1)).await;
+    let two = 2 * s.mcp.inner.batches.lock().unwrap().total_bytes();
+    *s.mcp.inner.batches.lock().unwrap() = BatchCache::with_limits(8, two);
+
+    let asked = || s.asked.lock().unwrap().len();
+    let before = asked();
+    let e = call_err(&s.mcp, "predict_batch", batch(5)).await;
+    assert_eq!(e.body.code, "payload_too_large");
+    assert!(e.body.message.contains("at image 3 of 5"), "{}", e.body.message);
+    assert_hint(&e, &["fewer images", "mask_size"]);
+    assert_eq!(asked() - before, 3, "no more images after the first that does not fit");
+    assert_eq!(s.mcp.inner.batches.lock().unwrap().len(), 0);
+
+    call_ok(&s.mcp, "predict_batch", batch(2)).await;
+    assert_eq!(s.mcp.inner.batches.lock().unwrap().len(), 1, "two fit");
 }
 
 /// `n` objects or classes, and for each of the objects an outline of `points` numbers.

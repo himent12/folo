@@ -171,7 +171,7 @@ impl TaskModel {
                     Ok(out)
                 })?;
                 let start = Instant::now();
-                let (found, masks) = cfg.finish(&out.net, &out.letterbox).map_err(engine_error)?;
+                let (found, masks) = cfg.finish(&out.net, &out.letterbox)?;
                 Ok(PredictResponse { masks, ..self.found(done, "segment", found, &out, start) })
             }
             Net::Pose(m) => {

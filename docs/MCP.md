@@ -386,8 +386,8 @@ Each resource read returns a JSON snapshot, unless stated otherwise.
 - `folo://predictions/{batch_id}`: per-image results of a `predict_batch` call (`boxes`, and by the model's task
   `masks`, `keypoints`, `obb` or `probs`), kept in a bounded LRU cache of at most 64 recent batches and an
   approximate 32 MiB serialized-JSON byte budget (a single batch exceeding 32 MiB fails with `payload_too_large`
-  without evicting earlier entries; reading an evicted `pb_<n>` ID returns resource-not-found with `"evicted": true` in
-  error `data`).
+  at the first image that does not fit, without predicting the rest or evicting earlier entries; reading an evicted
+  `pb_<n>` ID returns resource-not-found with `"evicted": true` in error `data`).
 - `folo://system/throughput`: the measured-speed table of `GET /api/system/throughput` (docs/API.md, *Throughput
   and estimates*): training `imgs_per_s` per (device, arch, imgsz, batch, amp) with mosaic / close-mosaic /
   validation rates, startup and `peak_vram_bytes`, and predict latency per (device, arch, imgsz, precision); every

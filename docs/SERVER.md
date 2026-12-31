@@ -178,8 +178,9 @@ the optional services through `Store::labeler`, `Store::benches`, `Store::worlds
 - A model of another task shares that cache, the device, the precision and the checks of the request, but not presets:
   `tasks::TaskModel` runs the network and folo-vision's own post-processing on the host. `check_predict_model` refuses
   options that say nothing to the model's task, so that none is silently ignored. Masks are drawn on a grid of at most
-  `mask_size` cells per side, one bit per cell, and `max_det` of them may take at most 512 MiB. These calls are no
-  throughput samples, because `GET /api/system/throughput` is about detectors.
+  `mask_size` cells per side, one bit per cell, and `max_det` of them may take at most 512 MiB. The run lengths
+  or outlines made from them may have at most 16 Mi numbers in one response. These calls are no throughput samples,
+  because `GET /api/system/throughput` is about detectors.
 - Devices go through folo-vision's `resolve_device` / `can_place` (`auto` is the GPU when folo-gpu finds an adapter,
   else the CPU) and GPU info comes from folo-gpu.
 - The request and response types live in `folo-api`, a dependency-light crate (serde and serde_json; schemars behind

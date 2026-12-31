@@ -384,7 +384,12 @@ impl Inner {
             }
             e
         })?;
-        r.boxes.truncate(max_det as usize);
+        // A server that ignores `max_det` must not break the pairs of boxes and what belongs to them.
+        let most = max_det as usize;
+        r.boxes.truncate(most);
+        r.masks.truncate(most);
+        r.keypoints.truncate(most);
+        r.obb.truncate(most);
         let note = shorten(&mut r);
         let preset_tag =
             r.effective.as_ref().and_then(|e| e.preset).map_or(String::new(), |p| format!(", {p}"));
@@ -447,7 +452,15 @@ impl Inner {
         let started = Instant::now();
         let total = paths.len() as f64;
         progress.report(0.0, Some(total), false).await;
-        let mut images = Vec::with_capacity(paths.len());
+        let mut images = self.batches.lock().unwrap_or_else(|e| e.into_inner()).images();
+        let too_large = |image: usize| {
+            let less = if model.task.as_deref() == Some("segment") { ", lower `mask_size`" } else { "" };
+            payload_too_large(format!(
+                "predict_batch result exceeds the {} MiB prediction cache budget at image {image} of {total}",
+                MAX_BATCH_BYTES / (1024 * 1024)
+            ))
+            .hint(format!("split the batch into fewer images{less} or raise `conf` to return fewer boxes"))
+        };
         let mut failed = Vec::new();
         let mut per_class: BTreeMap<String, u64> = BTreeMap::new();
         let (mut boxes_total, mut model_ms) = (0u64, 0f64);
@@ -486,7 +499,9 @@ impl Inner {
                     for (name, value) in of_task.into_iter().filter(|(_, v)| *v != json!([])) {
                         image[name] = value;
                     }
-                    images.push(image);
+                    if !images.push(image) {
+                        return Err(too_large(i + 1));
+                    }
                 }
                 // `not_implemented` (older server without `predict_options`, `threshold_calibration`, or
                 // `inference_presets`) applies to the whole batch; per-image `invalid_config` (e.g. an
@@ -496,26 +511,22 @@ impl Inner {
                     return Err(e);
                 }
                 Err(e) => {
-                    images.push(json!({ "path": shown, "error": e.body }));
+                    if !images.push(json!({ "path": shown, "error": e.body })) {
+                        return Err(too_large(i + 1));
+                    }
                     failed.push(BatchFailure { path: shown, code: e.body.code, message: e.body.message });
                 }
             }
             progress.report((i + 1) as f64, Some(total), i + 1 == total as usize).await;
         }
         let processed = (images.len() - failed.len()) as u64;
-        let model_id = model.id;
-        let Some(batch_id) = self
-            .batches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .try_insert_next(|id| json!({ "batch_id": id, "model_id": model_id, "images": images }))
-        else {
-            return Err(payload_too_large(format!(
-                "predict_batch result exceeds the {} MiB prediction cache budget",
-                MAX_BATCH_BYTES / (1024 * 1024)
-            ))
-            .hint("split the batch into fewer images or raise `conf` to return fewer boxes"));
-        };
+        let stored = self.batches.lock().unwrap_or_else(|e| e.into_inner()).try_insert_next(|id| {
+            let mut batch = json!({ "batch_id": id, "model_id": model.id });
+            // `json!` would copy the images.
+            batch["images"] = images.into_json();
+            batch
+        });
+        let Some(batch_id) = stored else { return Err(too_large(total as usize)) };
         let details_uri = format!("folo://predictions/{batch_id}");
         let failed_total = failed.len() as u64;
         failed.truncate(MAX_FAILURES);

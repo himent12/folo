@@ -14,6 +14,7 @@ use folo_api::{
     ScoredBox, Split, ValMetrics, ValReport, ValRequest, ValTiming,
 };
 use folo_nn::io::{FloatDType, ModelConfig, ModelFile, Purpose, write_export, write_weights};
+use folo_vision::boxes::{Xyxy, box_iou};
 use folo_vision::model::HeadMode;
 use folo_vision::preset::{
     DEFAULT_GPU_REPEATS, DEFAULT_GPU_WARMUP, DEFAULT_PROBE_SIZE, MultiViewMode, ProfileMeta,
@@ -106,6 +107,18 @@ pub(super) fn fake_detections(
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     out
+}
+
+/// Drops each box that overlaps a better one of any class by more than `iou`. `boxes` are sorted, best first.
+fn suppress_across_classes(boxes: Vec<ScoredBox>, iou: f32) -> Vec<ScoredBox> {
+    let corners = |b: &ScoredBox| Xyxy::new(b.x1, b.y1, b.x2, b.y2);
+    let mut kept: Vec<ScoredBox> = Vec::new();
+    for b in boxes {
+        if kept.iter().all(|k| box_iou(&corners(k), &corners(&b)) <= iou) {
+            kept.push(b);
+        }
+    }
+    kept
 }
 
 pub(super) struct StaticModel {
@@ -646,6 +659,11 @@ impl MockStore {
                     }
                 })
                 .collect();
+        // As in the real store, an NMS-free head suppresses only where tiles or views are merged.
+        let merges = input.options.tile.is_some() || input.options.tta.is_some();
+        if input.output.agnostic_nms == Some(true) && (merges || resolved.head == HeadMode::O2m) {
+            boxes = suppress_across_classes(boxes, resolved.iou);
+        }
         let final_max_det = clamp_predict_max_det(&mut input.options, resolved.max_det);
         boxes.truncate(final_max_det);
         let mut r = Rng::new(seed ^ 0x7131);

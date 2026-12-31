@@ -79,6 +79,7 @@ fn bad(field: &str, why: impl std::fmt::Display) -> Error {
 
 /// Reads the `classes` of a form field: a JSON array, or names and ids separated by commas.
 pub fn parse_classes(text: &str) -> Result<Vec<ClassRef>> {
+    let text = text.trim();
     if text.starts_with('[') {
         return serde_json::from_str(text).map_err(|e| bad("classes", e));
     }
@@ -184,6 +185,7 @@ mod tests {
         assert_eq!(get("CAR").unwrap(), Some(vec![1]));
         assert_eq!(get("traffic light, 0,person").unwrap(), Some(vec![0, 3]), "sorted, each once");
         assert_eq!(get(r#"[3, "person", "2"]"#).unwrap(), Some(vec![0, 2, 3]));
+        assert_eq!(get(" [3, 0]\n").unwrap(), Some(vec![0, 3]), "space around it does not matter");
         assert_eq!(OutputOptions::default().class_ids(&names(&model)).unwrap(), None);
 
         for (text, class) in [("dog", "`dog`"), ("4", "`4`"), ("[4]", "4 is"), ("car,,person", "``")] {

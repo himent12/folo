@@ -491,13 +491,14 @@ mod tests {
         spawn_on(&d, true, move || tx.send(5).unwrap());
         assert_eq!((wakes.load(Ordering::SeqCst), d.drain_main(), rx.try_recv()), (2, 1, Ok(5)));
 
-        // The long timer comes first and must not hold back the short ones. None of those runs before its time. Their
-        // order is not fixed, because tasks that are due together run on several threads.
-        let ((ttx, trx), start) = (mpsc::channel(), Instant::now());
+        // The long timer comes first and must not hold back the short ones. None of those runs before its time,
+        // counted from its own start: from a common one, slow scheduling would hide a task that runs too early.
+        // Their order is not fixed, because tasks that are due together run on several threads.
+        let (ttx, trx) = mpsc::channel();
         const DELAYS: [Duration; 4] =
             [Duration::from_secs(3600), Duration::from_millis(3), Duration::from_millis(1), Duration::ZERO];
         for (i, delay) in DELAYS.into_iter().enumerate() {
-            let (ttx, d2) = (ttx.clone(), d.clone());
+            let (ttx, d2, start) = (ttx.clone(), d.clone(), Instant::now());
             let (r, t) =
                 async_task::spawn(async move { ttx.send((i, start.elapsed())).unwrap() }, move |r| {
                     d2.dispatch_after(delay, r)
@@ -509,6 +510,7 @@ mod tests {
         ran.sort();
         assert_eq!(ran.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2, 3]);
         assert!(ran.iter().all(|&(i, after)| after >= DELAYS[i]), "{ran:?}");
+        assert!(trx.try_recv().is_err(), "the long timer still waits");
 
         spawn_on(&d, true, || {});
         let timer = d.core.timer_worker_probe().expect("timer thread started");

@@ -1,5 +1,7 @@
 //! Masks of one image, as run lengths or outlines.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use folo_api::{Mask, MaskFormat};
 use folo_data::Letterbox;
 use folo_data::dataset::seg::BitMask;
@@ -8,10 +10,15 @@ use folo_vision::segment::{SegDetection, SegOutput, SegPredictConfig, mask_polyg
 use rayon::prelude::*;
 
 use super::options::{DEFAULT_MASK_SIZE, OutputOptions};
+use crate::engine::engine_error;
 use crate::error::{Error, Result};
 
 /// Memory that the masks of one request may take, if it finds as many objects as it may keep.
 const MAX_MASK_BYTES: u64 = 512 << 20;
+
+/// Numbers that the run lengths or outlines of one response may have together: roughly 100 MB of JSON. Masks with
+/// very ragged edges can need more of them than their cells have bytes.
+const MAX_MASK_NUMBERS: usize = 16 << 20;
 
 /// How to turn a network's output into objects with masks.
 pub(super) struct Config {
@@ -36,20 +43,40 @@ impl Config {
         &self,
         out: &SegOutput,
         letterbox: &Letterbox,
-    ) -> folo_vision::Result<(Vec<Detection>, Vec<Mask>)> {
+    ) -> Result<(Vec<Detection>, Vec<Mask>)> {
         let on_image = ToImage::new(letterbox.orig, self.grid);
-        let found = postprocess(out, &[resized(letterbox, self.grid)], &self.seg)?.pop().unwrap_or_default();
-        // Each mask is freed as soon as it is converted.
-        Ok(found
-            .into_par_iter()
-            .map(|SegDetection { mut detection, mask, .. }| {
-                let b = &mut detection.bbox;
-                [b.x1, b.y1] = on_image.point([b.x1, b.y1]);
-                [b.x2, b.y2] = on_image.point([b.x2, b.y2]);
-                (detection, convert(&mask, self.format, &on_image))
-            })
-            .unzip())
+        let found = postprocess(out, &[resized(letterbox, self.grid)], &self.seg).map_err(engine_error)?;
+        convert_all(found.into_iter().flatten().collect(), self.format, &on_image, MAX_MASK_NUMBERS)
     }
+}
+
+/// The objects in pixels of the image, and their masks. Fails when the masks have more than `most` numbers together.
+fn convert_all(
+    found: Vec<SegDetection>,
+    format: MaskFormat,
+    on_image: &ToImage,
+    most: usize,
+) -> Result<(Vec<Detection>, Vec<Mask>)> {
+    let numbers = AtomicUsize::new(0);
+    // Each mask is freed as soon as it is converted.
+    found
+        .into_par_iter()
+        .map(|SegDetection { mut detection, mask, .. }| {
+            let b = &mut detection.bbox;
+            [b.x1, b.y1] = on_image.point([b.x1, b.y1]);
+            [b.x2, b.y2] = on_image.point([b.x2, b.y2]);
+            let mask = convert(&mask, format, on_image);
+            let new = mask.counts.iter().map(Vec::len).sum::<usize>()
+                + mask.polygons.iter().flatten().map(Vec::len).sum::<usize>();
+            if numbers.fetch_add(new, Ordering::Relaxed) + new > most {
+                return Err(Error::payload_too_large(format!(
+                    "the masks of this image take more than {most} numbers"
+                ))
+                .hint("lower `mask_size` or `max_det`, or raise `conf`"));
+            }
+            Ok((detection, mask))
+        })
+        .collect()
 }
 
 /// The size of the grid for the masks of an image: the image's own, unless its longest side is above `limit`.
@@ -146,6 +173,8 @@ fn run_lengths(mask: &BitMask) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    use folo_vision::boxes::Xyxy;
+
     use super::*;
 
     #[test]
@@ -158,6 +187,27 @@ mod tests {
         mask.fill_span(0, 0, 1);
         assert_eq!(run_lengths(&mask), [0, 1, 3, 3, 4, 1], "the first count is of cells outside");
         assert_eq!(run_lengths(&BitMask::new(4, 3)), [12]);
+    }
+
+    #[test]
+    fn masks_with_too_many_numbers_are_refused() {
+        let object = |x: usize| {
+            let mut mask = BitMask::new(4, 3);
+            mask.fill_span(1, x, x + 1);
+            let bbox = Xyxy::new(x as f32, 1.0, x as f32 + 1.0, 2.0);
+            let detection = Detection { bbox, score: 0.5, class: x as u32 };
+            SegDetection { detection, mask, probs: None, polygons: None }
+        };
+        let on_image = ToImage::new([8, 6], [4, 3]);
+        // Three run lengths each, or an outline of four points.
+        for (format, each) in [(MaskFormat::Rle, 3), (MaskFormat::Polygons, 8)] {
+            let run = |most| convert_all((0..4).map(object).collect(), format, &on_image, most);
+            let (boxes, masks) = run(4 * each).unwrap();
+            assert_eq!(boxes.iter().map(|d| d.class).collect::<Vec<_>>(), [0, 1, 2, 3], "in the same order");
+            assert_eq!((boxes[3].bbox, masks[3].area), (Xyxy::new(6.0, 2.0, 8.0, 4.0), 4.0));
+            let e = run(4 * each - 1).unwrap_err();
+            assert_eq!((e.status.as_u16(), e.body.code.as_str()), (413, "payload_too_large"));
+        }
     }
 
     #[test]
