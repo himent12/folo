@@ -14,6 +14,8 @@
 //!   [`ClassThreshold`]) wired into [`Evaluator`], tiny-object evaluation metrics ([`TinyEvaluator`],
 //!   [`TinyEvalReport`]), and task-aligned assignment / pre-NMS score diagnostics ([`AssignDiagAccumulator`],
 //!   [`AssignDiagReport`]).
+//! - [`plots`]: diagnostic images of a run and an evaluation (training curves, PR and F1 curves, confusion matrix,
+//!   labels, annotated batches), drawn without a plotting library.
 //! - [`cocoeval`]: the full pycocotools `COCOeval` (crowd regions, area buckets, AR) for reporting on COCO splits.
 //! - [`assign`]: the task-aligned assigner and DFL target encoding.
 //! - [`loss`]: the detection loss (BCE + CIoU + DFL) on folo-core tensors, with autograd. The assigner runs on
@@ -72,6 +74,7 @@ pub mod metrics;
 pub mod model;
 pub mod nms;
 pub mod obb;
+pub mod plots;
 pub mod pose;
 pub mod precompile;
 pub mod predict;

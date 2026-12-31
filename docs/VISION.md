@@ -19,6 +19,7 @@ loss/              the detection loss: assignment.rs (host assigner), terms/ (BC
 assign.rs          the task-aligned assigner (including eps-free TAL, NWD-IoU & STAL small-target fallback) and DFL target encoding
 boxes.rs, decode.rs, nms/{mod.rs, config.rs, kernel.rs, radix.rs, soft.rs, matrix.rs, topk.rs, tests.rs}, fusion/{mod.rs, wasserstein.rs, feedback.rs, prefilter.rs, rank/, tests.rs}   boxes and IoU, anchors and DFL decode, NMS (standard/AVX2, DIoU-NMS, Soft-NMS) / o2o top-k, cluster fusion (vote/DFL/SEBF/W2) & ELC/DFL-consensus/DFL-repulse/DFL-CGR/DFL-CGR-DIoU/DFL-Loop/DFL-Rank
 metrics/{mod.rs, matching.rs, accumulate.rs, tests.rs}, eval/, cocoeval.rs  Evaluator (mAP, PR curves, confusion matrix, opt-in per-image ImageDiagnostics), the full COCOeval
+plots/             results.png, PR and F1 curves, confusion matrices, labels.png and annotated batches, drawn without a plotting library
 train/             Trainer: config/, setup (new / resume), auto_batch (GPU VRAM-budget prober), run (epochs), epoch,
                    feed (GPU staging), device, teacher (single & multi-teacher ensemble distillation),
                    gauge (Floor Conv+BN Gauge Normalization), bn_recal (EMA BatchNorm recalibration),
@@ -305,6 +306,50 @@ confusions, duplicate predictions, background FPs, per-image F1, and mean TP IoU
 `add_image` / `add_image_with_id` calls and parallel `Evaluator::merge`, and exposes `worst_images(top_k)` on both
 `Evaluator` and `EvalReport` to surface failing images worst-first.
 [METRICS.md](METRICS.md) defines exactly how mAP is computed.
+
+### Diagnostic plots (`plots/`)
+`folo_vision::plots` draws the images people look for after a run, in Rust, with no Python or plotting library. Every
+function returns a `folo_data::Image`.
+
+| Function | File | Shows |
+|---|---|---|
+| `plot_training_results` | `results.png` | Box, cls, dfl and total loss, precision, recall, mAP@50 and mAP@50-95 per epoch, each with its best epoch ringed |
+| `plot_pr_curve` | `PR_curve.png` | Precision against recall at IoU 0.5: the mean, and up to ten named classes with their AP@50 |
+| `plot_f1_curve` | `F1_curve.png` | F1 against confidence, with the threshold that maximises the mean F1 |
+| `plot_confusion_matrix` | `confusion_matrix.png`, `confusion_matrix_normalized.png` | Predicted against true classes as counts, or as shares of each true class |
+| `plot_label_correlogram` | `labels.png` | Boxes per class, box shapes, a heatmap of box centres and one of box sizes |
+| `plot_batch_mosaic` | `train_batch0.jpg`, `val_batch0_pred.jpg` | A batch as a contact sheet with boxes, class names and confidences |
+
+`write_eval_plots(dir, &report, &names)` writes the four plots of an `EvalReport`. `write_run_plots` adds `results.png`
+from `EpochRecord`s, which convert from the run's `epoch` events. `write_plot` saves any image as PNG or JPEG. Each file
+is written beside its destination and renamed over it, so a viewer never opens half an image. The trainer and the CLI
+do not call these functions yet.
+
+```rust
+use folo_vision::plots;
+
+let report = evaluator.compute();
+plots::write_eval_plots(run_dir, &report, &class_names)?;
+let labels = plots::plot_label_correlogram(&boxes_per_image, &class_names);
+plots::write_plot(&run_dir.join(plots::LABELS_FILE), &labels)?;
+```
+
+- **Many classes.** The curve plots name the ten classes with the most ground-truth boxes and draw the others as thin
+  grey lines. The confusion matrix shows up to 40 classes. Past that it keeps the 39 with the most true boxes and sums
+  the rest as `other`, so no box is lost. The diagonal cell of `other` also holds mix-ups between the summed classes; a
+  note under the matrix says how many of its matches are correct. Its sums do not set the colour scale, which would make
+  every single class pale.
+- **Colour scales.** The normalised matrix is linear. The matrix of counts and both label heatmaps use a square root, so
+  rare cells stay visible next to a dominant one.
+- **Missing data.** An empty evaluation, a run without epochs and an empty dataset give a plot that says so. Values that
+  are not finite leave a gap in a curve. `labels.png` leaves out boxes with such values or without a positive size and
+  counts them in its title. A confusion matrix from a damaged report file, which lacks cells or has counts that do not
+  add up in 64 bits, is not drawn; the image says so.
+
+The colours are the light theme of the [design system](../design/README.md): a class has the same hue here, in Studio
+and in Desktop. Text uses two bitmap fonts with the printable ASCII characters. Accented letters of Western European
+languages lose their accent. A class whose name has any other character is shown as `class N`, since such names would
+look alike.
 
 ### Cluster box fusion and calibrated scoring (`fusion/`, `nms/mod.rs`)
 Opt-in post-processing on `o2m` NMS clusters (MODEL.md §9.4, configured via `NmsConfig::fusion` and `NmsConfig::score`):
@@ -1226,6 +1271,6 @@ The integration tests in `crates/folo-vision/tests/` are grouped into four binar
 `v1.rs`, `v2.rs`, `v2_e2e.rs`, `v2_fdr_mhc.rs`, `v2_frontier.rs`, `o2o.rs`, `onnx.rs`, `task_onnx.rs`,
 `onnx_tasks.rs`), `train/` (`main.rs`,
 `assign_loss.rs`, `distill.rs`, `distill_weights.rs`, `wave7.rs`, `auto_batch.rs`, `harden.rs`, `normuon_frontier.rs`), `detect/`
-(`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `presets/` (`mod.rs`, `profile.rs`),
+(`main.rs`, `int8.rs`, `int8_v2.rs`, `nms_fusion.rs`, `elc.rs`, `metrics_coco.rs`, `plot_inputs.rs`, `plots.rs`, `presets/` (`mod.rs`, `profile.rs`),
 `tile_tta.rs`, `track_advanced.rs`, `track_scenes.rs`, `track_thresholds.rs`), and `gpu/` (`main.rs`, `plan.rs`, `lazy_head.rs`, `loss.rs`, `loss_math.rs`,
 `distill.rs`, `train_amp.rs`).
