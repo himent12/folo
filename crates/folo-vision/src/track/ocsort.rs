@@ -35,7 +35,8 @@ pub struct OcSortConfig {
     pub delta_t: u32,
     /// Weight of the direction in the matching cost. `0.0` leaves plain IoU. Default `0.2`.
     pub inertia: f32,
-    /// Match tracks that are left to low-confidence detections too, as ByteTrack does. Default `false`.
+    /// Match the tracks that are left to low-confidence detections before recovery. Unlike ByteTrack's second stage,
+    /// this includes lost and tentative tracks, as in the authors' code. Default `false`.
     pub use_low_scores: bool,
     /// How to find camera motion when a frame comes with pixels. Default [`GmcMethod::None`], as in the paper.
     pub gmc: GmcMethod,
@@ -221,7 +222,7 @@ impl OcSortTracker {
             t.kalman.predict(t.time_since_update > 0);
         }
         let warp = self.camera.follow(cfg.gmc, frame, &dets);
-        warp_tracks(self.store.iter_mut(), &warp);
+        warp_tracks(&mut self.store, &warp);
 
         let mut pool: Vec<OcTrack> = Vec::with_capacity(self.store.tracked.len() + self.store.lost.len());
         pool.append(&mut self.store.tracked);
@@ -231,6 +232,8 @@ impl OcSortTracker {
 
         let first = associate_by_direction(&pool, high, cfg);
         let mut found: Vec<Option<&Detection>> = first.by_track.iter().map(|m| m.map(|i| &high[i])).collect();
+        // Before recovery, as in the authors' code. The other order changed the ID switches by less than 1% on
+        // synthetic scenes.
         if !low.is_empty() {
             by_iou(&pool, &mut found, low, shared.second_match_iou, shared.class_aware, |t| t.kalman.bbox());
         }

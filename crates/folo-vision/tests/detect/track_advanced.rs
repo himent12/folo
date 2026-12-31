@@ -3,9 +3,9 @@
 use folo_data::Image;
 use folo_vision::model::HeadMode;
 use folo_vision::track::{
-    APPEARANCE_DIM, AffineWarp, BotSortConfig, BotSortTracker, ByteTracker, CameraMotion, FrameContext,
-    GmcMethod, MultiObjectTracker, OcSortConfig, OcSortTracker, TrackConfig, TrackerConfig, TrackerKind,
-    describe,
+    APPEARANCE_DIM, AffineWarp, BotSortConfig, BotSortTracker, ByteTracker, CameraMotion, CoastingTrack,
+    FrameContext, GmcMethod, MultiObjectTracker, OcSortConfig, OcSortTracker, TrackConfig, TrackerConfig,
+    TrackerKind, describe,
 };
 use folo_vision::{Detection, PredictConfig, Predictor, Xyxy};
 
@@ -68,6 +68,88 @@ fn camera_motion_is_measured_to_a_pixel() {
     }
     assert_eq!(check(&Image::new(40, 30, [9; 3])), AffineWarp::IDENTITY);
     assert!(camera.estimate(400, 260, &first.data[1..], &[]).is_err());
+}
+
+#[test]
+fn camera_motion_is_found_in_a_narrow_picture() {
+    // 16 pixels wide on the coarsest level, where a shift leaves less than one block of 16.
+    let (ground, size) = (Ground::new(900, 3), (64, 320));
+    let mut camera = CameraMotion::new();
+    let [_, got] = [450.0, 474.0].map(|x| {
+        let image = ground.picture(size.0, size.1, &view(size, x, 450.0, 0.5, 0.0));
+        camera.estimate(size.0, size.1, &image.data, &[]).unwrap()
+    });
+    assert!(corner_error(&got, &AffineWarp::translation(-12.0, 0.0), (64.0, 320.0)) < 1.0, "{got:?}");
+}
+
+#[test]
+fn a_small_shake_in_front_of_tiles_stays_small() {
+    // A far shift that lines the tiles up exactly fits better than the real one, which falls between two pixels.
+    let (w, h) = (640i64, 480i64);
+    let picture = |kind: usize, tile: i64, (dx, dy): (i64, i64)| {
+        let mut image = Image::new(w as u32, h as u32, [0; 3]);
+        for (i, p) in image.data.as_chunks_mut().0.iter_mut().enumerate() {
+            let (x, y) = (i as i64 % w - dx + 7200, i as i64 / w - dy + 7200);
+            let (half, row) = (tile / 2, y / (tile / 2));
+            let light = match kind {
+                0 => (x / half + row) % 2 == 0,
+                1 => y % half < 2 || (x + row % 2 * half) % tile < 2,
+                _ => x % tile >= half || y % (tile * 3 / 2) >= tile,
+            };
+            *p = [if light { 200 } else { 70 }; 3];
+        }
+        image
+    };
+    let (mut exact, mut all) = (0, 0);
+    for (kind, name) in ["checkers", "bricks", "windows"].iter().enumerate() {
+        for tile in [24, 48, 80] {
+            let first = picture(kind, tile, (0, 0));
+            for d in [(0, 0), (4, 0), (10, 0), (0, 6)] {
+                let mut camera = CameraMotion::new();
+                let [_, got] = [&first, &picture(kind, tile, d)]
+                    .map(|i| camera.estimate(i.width, i.height, &i.data, &[]).unwrap());
+                let error = (got.tx - d.0 as f64).hypot(got.ty - d.1 as f64);
+                assert!(error <= tile as f64, "{name} of {tile}, moved by {d:?}: {got:?}");
+                (exact, all) = (exact + (error < 1.0) as usize, all + 1);
+            }
+        }
+    }
+    assert!(10 * exact >= 9 * all, "{exact} of {all}");
+}
+
+#[test]
+fn camera_motion_never_spans_more_than_one_frame() {
+    let (ground, size) = (Ground::new(700, 3), (192, 160));
+    // Shifts of the picture and of the box, whether pixels are known, and the camera motion if it is.
+    type Step = (f64, f32, bool, Option<f64>);
+    let oc = OcSortConfig { gmc: GmcMethod::SparseBlockFlow, ..Default::default() };
+    let ids = |steps: [Step; 3]| {
+        [TrackerKind::BotSort.into(), TrackerConfig::OcSort(oc.clone())].map(|cfg| {
+            let mut tracker = MultiObjectTracker::new(cfg).unwrap();
+            steps.map(|(picture, moved, pixels, known)| {
+                let image =
+                    ground.picture(size.0, size.1, &view(size, 350.0 - 2.0 * picture, 350.0, 0.5, 0.0));
+                let mut frame = FrameContext::new();
+                if pixels {
+                    frame = frame.with_image(&image).unwrap();
+                }
+                if let Some(tx) = known {
+                    frame = frame.with_warp(AffineWarp::translation(tx, 0.0)).unwrap();
+                }
+                let x = 50.0 + moved;
+                tracker.update_with(&[det(x, 60.0, x + 14.0, 90.0, 0.9, 0)], &frame).unwrap()[0].track_id
+            })
+        })
+    };
+    // The middle frame has no pixels, so nobody knows how the camera moved before or after it.
+    assert_eq!(ids([(0.0, 0.0, true, None), (0.0, 0.0, false, None), (12.0, 0.0, true, None)]), [[1; 3]; 2]);
+    // A known motion in the middle takes the place of one estimate and leaves the next one alone.
+    for known in [None, Some(12.0)] {
+        assert_eq!(
+            ids([(0.0, 0.0, true, None), (12.0, 12.0, true, known), (24.0, 24.0, true, None)]),
+            [[1; 3]; 2]
+        );
+    }
 }
 
 #[test]
@@ -311,6 +393,24 @@ fn bad_input_is_refused_and_changes_nothing() {
             1
         );
     }
+    // Warps no camera makes, and tracks that a run of large ones moves out of reach.
+    let stretch = |a: f64, d: f64| AffineWarp { a, d, ..AffineWarp::IDENTITY };
+    let flat = AffineWarp { b: 1.0, c: 1.0, d: 1.0 + 1e-5, ..AffineWarp::IDENTITY };
+    for w in [AffineWarp::translation(1e100, 0.0), stretch(1e9, 1e-9), stretch(1e-3, 1.0), flat] {
+        assert!(context.with_warp(w).is_err(), "{w:?}");
+    }
+    let finite = |t: &CoastingTrack| t.track.bbox.to_array().iter().all(|v| v.is_finite());
+    for kind in [TrackerKind::BotSort, TrackerKind::OcSort] {
+        for w in [stretch(90.0, 90.0), stretch(0.02, 0.02), AffineWarp::translation(-9e5, 9e5)] {
+            let mut tracker = MultiObjectTracker::new(kind).unwrap();
+            tracker.update(&dets);
+            for _ in 0..30 {
+                assert!(tracker.update_with(&[], &context.with_warp(w).unwrap()).unwrap().is_empty());
+                assert!(tracker.coasting_tracks().iter().all(finite), "{kind} {w:?}");
+            }
+        }
+    }
+
     let low = TrackConfig { low_thresh: 0.9, ..Default::default() };
     for bad in [
         TrackerConfig::ByteTrack(low.clone()),

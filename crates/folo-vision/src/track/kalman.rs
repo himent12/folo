@@ -393,6 +393,8 @@ impl BoxFilter for KalmanSort {
         self.center.update(c, [1.0; 2]);
         self.area.update(w * h, r);
         self.ratio.update(w / h, r);
+        // The update keeps variances above zero. This one is zero.
+        self.ratio.p11 = 0.0;
         self.area.pos = self.area.pos.max(1e-6);
         self.ratio.pos = self.ratio.pos.max(1e-6);
     }
@@ -650,6 +652,7 @@ mod tests {
             close(sort.area.pos, sort_ref.x[2]);
             close(sort.area.vel, sort_ref.x[6]);
             close(sort.ratio.pos, sort_ref.x[3]);
+            assert_eq!(sort.ratio.vel, 0.0);
         }
     }
 

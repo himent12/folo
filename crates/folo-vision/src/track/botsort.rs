@@ -198,7 +198,7 @@ impl BotSortTracker {
             t.kalman.predict(coasting);
         }
         let warp = self.camera.follow(self.cfg.gmc, frame, &valid);
-        warp_tracks(self.store.iter_mut(), &warp);
+        warp_tracks(&mut self.store, &warp);
 
         // Only high-confidence detections have an appearance. An occluded object looks like what hides it.
         let high = valid.partition_point(|d| d.score >= cfg.high_thresh);

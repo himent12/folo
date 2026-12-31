@@ -71,11 +71,12 @@ impl<'a> FrameContext<'a> {
     }
 
     /// Adds the known camera motion from the previous frame to this one, for example from a gimbal or an IMU.
-    /// It takes the place of the motion estimated from the pixels.
+    /// It takes the place of the motion estimated from the pixels. A warp that mirrors, flattens, changes a length more
+    /// than 100 times or shifts by more than a million pixels is refused.
     pub fn with_warp(mut self, warp: AffineWarp) -> Result<Self> {
         config_error_if!(
             !warp.is_usable(),
-            "camera warp must be finite and keep its orientation, got {warp:?}"
+            "camera warp must be finite, not mirrored or flat, and of a plausible size, got {warp:?}"
         );
         self.warp = Some(warp);
         Ok(self)

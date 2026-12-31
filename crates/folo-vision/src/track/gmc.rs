@@ -4,13 +4,14 @@
 //! local mean removed so a change of exposure does not look like motion:
 //!
 //! 1. One shift for the whole picture, by exhaustive search on the coarsest level. If few patches agree with the best
-//!    one in step 2, the runner-up gets a try: something large may move against the background.
+//!    one in step 2, the runner-up gets a try: something large may move against the background. If the picture repeats,
+//!    as on tiles, only short shifts are tried.
 //! 2. Block matching of textured patches on the middle level, around that shift.
 //! 3. Block matching on the finest level around the motion fitted to step 2, then Lucas-Kanade steps for the
 //!    fraction of a pixel.
 //!
-//! Detected objects are left out of every step. A seeded RANSAC over pairs of patches rejects the ones that still move
-//! on their own, and least squares over the rest gives the affine warp.
+//! Detected objects are left out of every step, unless they leave too little background. A seeded RANSAC over pairs of
+//! patches rejects the ones that still move on their own, and least squares over the rest gives the affine warp.
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ use crate::nms::Detection;
 
 use super::frame::{FrameContext, Pixels};
 use super::kalman::{BoxFilter, Warp};
-use super::store::{Memory, Track};
+use super::store::{Memory, TrackStore};
 
 /// Longest side of the finest working level.
 const WORK_SIDE: usize = 320;
@@ -40,9 +41,14 @@ const FINE_RADIUS: i32 = 2;
 const MIN_TEXTURE: f32 = 6.0;
 /// Most of a patch's contrast that a match may leave unexplained.
 const MAX_RESIDUAL: f32 = 0.7;
+/// A picture repeats if another shift is this close to the best one, where 0 is as good and 1 is like most shifts.
+/// Tiles and fences stay below 0.12 nearly always, and photos of other things above 0.18.
+const REPEATS: f32 = 0.15;
 /// Fewest patches that must agree on a motion.
 const MIN_INLIERS: usize = 8;
 const HYPOTHESES: usize = 96;
+/// Pixels that one step of the search for the whole picture's shift compares.
+const BLOCK: usize = 16;
 
 /// How camera motion is found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,27 +115,32 @@ impl AffineWarp {
         Xyxy::new((cx - hw) as f32, (cy - hh) as f32, (cx + hw) as f32, (cy + hh) as f32)
     }
 
-    /// Finite, not mirrored and not collapsed.
+    /// Whether a camera could have moved like this: not mirrored, not flat, and within limits that keep boxes
+    /// representable.
     pub(super) fn is_usable(&self) -> bool {
-        let det = self.a * self.d - self.b * self.c;
-        [self.a, self.b, self.tx, self.c, self.d, self.ty].iter().all(|v| v.is_finite())
-            && det > 1e-6
-            && det < 1e6
+        let (sx, sy) = self.scale();
+        let zoom = 0.01..=100.0;
+        // False for values that are not finite, too.
+        self.tx.abs() <= 1e6
+            && self.ty.abs() <= 1e6
+            && zoom.contains(&sx)
+            && zoom.contains(&sy)
+            && self.a * self.d - self.b * self.c > 0.01 * sx * sy
     }
 }
 
-/// Moves every track's state with the camera.
-pub(super) fn warp_tracks<'a, F, M>(tracks: impl Iterator<Item = &'a mut Track<F, M>>, warp: &AffineWarp)
-where
-    F: BoxFilter + Warp + 'a,
-    M: Memory + 'a,
-{
+/// Moves every track's state with the camera, and retires the tracks that a run of large motions takes so far away
+/// that `f32` cannot hold their next boxes.
+pub(super) fn warp_tracks<F: BoxFilter + Warp, M: Memory>(store: &mut TrackStore<F, M>, warp: &AffineWarp) {
     if *warp == AffineWarp::IDENTITY {
         return;
     }
-    for t in tracks {
-        t.kalman.warp(warp);
-        t.memory.warp(warp);
+    for tracks in [&mut store.tracked, &mut store.tentative, &mut store.lost] {
+        tracks.retain_mut(|t| {
+            t.kalman.warp(warp);
+            t.memory.warp(warp);
+            t.kalman.bbox().to_array().iter().all(|v| v.abs() < 1e9)
+        });
     }
 }
 
@@ -208,6 +219,16 @@ impl Plane {
         Plane { w, h, px }
     }
 
+    /// With [`BLOCK`] columns of zeros on the right, so a row can be read in whole blocks from any column.
+    fn padded(&self) -> Plane {
+        let mut px = Vec::with_capacity((self.w + BLOCK) * self.h);
+        for row in self.px.chunks_exact(self.w) {
+            px.extend_from_slice(row);
+            px.extend_from_slice(&[0; BLOCK]);
+        }
+        Plane { w: self.w + BLOCK, h: self.h, px }
+    }
+
     /// `128 + pixel - mean of the window around it`, with the border pixels repeated outwards.
     fn flatten(&self) -> Plane {
         const SIDE: usize = 2 * BLUR + 1;
@@ -272,7 +293,7 @@ impl RowPair<'_> {
     /// Sum of the capped differences of the pixels that both masks keep, and `0xff` times their number.
     fn difference(&self) -> (u32, u32) {
         // The loops over whole buffers vectorize. One loop that also adds up does not.
-        const LONGEST: usize = WORK_SIDE / 4;
+        const LONGEST: usize = (WORK_SIDE / 4).next_multiple_of(BLOCK);
         let (mut both, mut off) = ([0u8; LONGEST], [0u8; LONGEST]);
         let n = self.a.len();
         let (both, off) = (&mut both[..n], &mut off[..n]);
@@ -282,7 +303,7 @@ impl RowPair<'_> {
         for (((o, &a), &b), &m) in off.iter_mut().zip(self.a).zip(self.b).zip(&*both) {
             *o = a.abs_diff(b).min(MAX_DIFFERENCE) & m;
         }
-        let sum = |v: &[u8]| v.as_chunks::<16>().0.iter().map(|c| sad(c, &[0; 16])).sum::<u32>();
+        let sum = |v: &[u8]| v.as_chunks().0.iter().map(|c| sad(c, &[0; BLOCK])).sum::<u32>();
         (sum(off), sum(both))
     }
 }
@@ -299,7 +320,7 @@ struct Patch {
 
 /// `0xff` for each pixel of a level that is background, `0` where an object is. `k` is the number of source pixels per
 /// pixel of the level.
-fn background(level: &Plane, objects: &[Xyxy], k: f32) -> Vec<u8> {
+fn background(level: &Plane, objects: &[Xyxy], k: f32) -> Plane {
     let mut mask = vec![0xffu8; level.px.len()];
     for b in objects {
         let at = |v: f32, side: usize| (v / k).clamp(0.0, side as f32);
@@ -310,7 +331,7 @@ fn background(level: &Plane, objects: &[Xyxy], k: f32) -> Vec<u8> {
             }
         }
     }
-    mask
+    Plane { w: level.w, h: level.h, px: mask }
 }
 
 /// A patch center on the previous frame and where it is now, in working pixels.
@@ -320,10 +341,12 @@ type Match = ([f64; 2], [f64; 2]);
 #[derive(Clone, Debug)]
 struct Prepared {
     source: (usize, usize),
-    levels: [Plane; 3],
+    /// The finest and the middle level.
+    levels: [Plane; 2],
     patches: Vec<Patch>,
-    /// [`background`] of the coarsest level.
-    background: Vec<u8>,
+    /// The coarsest level and its [`background`], both [`Plane::padded`].
+    coarse: Plane,
+    background: Plane,
 }
 
 impl Prepared {
@@ -332,14 +355,14 @@ impl Prepared {
         let fine = Plane::reduce(frame, k);
         let middle = fine.halve();
         let coarse = middle.halve();
-        let levels = [fine.flatten(), middle.flatten(), coarse.flatten()];
+        let (levels, coarse) = ([fine.flatten(), middle.flatten()], coarse.flatten());
         let mut patches = find_patches(&levels[0], objects, k as f32);
         // In a crowd the objects cover the background. Most of them still follow the camera.
         let crowded = patches.iter().filter(|p| !p.on_object).count() < 2 * MIN_INLIERS;
         let objects = if crowded { &[] } else { objects };
         patches.retain(|p| crowded || !p.on_object);
-        let background = background(&levels[2], objects, 4.0 * k as f32);
-        Prepared { source: (frame.width, frame.height), levels, patches, background }
+        let background = background(&coarse, objects, 4.0 * k as f32).padded();
+        Prepared { source: (frame.width, frame.height), levels, patches, coarse: coarse.padded(), background }
     }
 }
 
@@ -361,10 +384,11 @@ impl CameraMotion {
     }
 
     /// The motion from the last frame to this one: `width * height * 3` bytes, `R G B` per pixel. `objects` are the
-    /// boxes of this frame that may move on their own.
+    /// boxes of this frame that may move on their own. They are left out unless that leaves too little background, so
+    /// one that fills the picture can be mistaken for the camera.
     ///
     /// The result is [`AffineWarp::IDENTITY`] for the first frame, after a change of size, and when too few patches
-    /// agree, as on a scene cut or a blank wall.
+    /// agree, as on a scene cut, a blank wall or a picture of less than about 100 pixels per side.
     pub fn estimate(
         &mut self,
         width: u32,
@@ -373,31 +397,32 @@ impl CameraMotion {
         objects: &[Xyxy],
     ) -> crate::Result<AffineWarp> {
         let frame = FrameContext::new().with_rgb(width, height, rgb)?;
-        Ok(frame.pixels.map_or(AffineWarp::IDENTITY, |p| self.step(p, objects)))
+        Ok(frame.pixels.map_or(AffineWarp::IDENTITY, |p| self.step(p, objects, true)))
     }
 
-    /// The motion a tracker should apply: the caller's if given, else the one found by `method`.
+    /// The motion a tracker should apply: the caller's if given, else the one found by `method`. The next frame is
+    /// compared with this one or, if its pixels are not known, with none.
     pub(super) fn follow(
         &mut self,
         method: GmcMethod,
         frame: &FrameContext<'_>,
         dets: &[Detection],
     ) -> AffineWarp {
-        if let Some(warp) = frame.warp {
-            // The next estimate must not include this motion again.
-            self.reset();
-            return warp;
-        }
-        match (method, frame.pixels) {
+        let found = match (method, frame.pixels) {
             (GmcMethod::SparseBlockFlow, Some(pixels)) => {
                 let objects: Vec<Xyxy> = dets.iter().map(|d| d.bbox).collect();
-                self.step(pixels, &objects)
+                self.step(pixels, &objects, frame.warp.is_none())
             }
-            _ => AffineWarp::IDENTITY,
-        }
+            _ => {
+                self.reset();
+                AffineWarp::IDENTITY
+            }
+        };
+        frame.warp.unwrap_or(found)
     }
 
-    fn step(&mut self, frame: Pixels<'_>, objects: &[Xyxy]) -> AffineWarp {
+    /// Remembers this frame and, if `compare`, returns the motion since the last one.
+    fn step(&mut self, frame: Pixels<'_>, objects: &[Xyxy], compare: bool) -> AffineWarp {
         let k = frame.width.max(frame.height).div_ceil(WORK_SIDE);
         if frame.width / k < 4 * PATCH || frame.height / k < 4 * PATCH {
             self.previous = None;
@@ -407,7 +432,7 @@ impl CameraMotion {
         let warp = self
             .previous
             .as_ref()
-            .filter(|p| p.source == current.source)
+            .filter(|p| compare && p.source == current.source)
             .and_then(|p| register(p, &current))
             .map(|w| AffineWarp { tx: w.tx * k as f64, ty: w.ty * k as f64, ..w })
             .unwrap_or_default();
@@ -460,21 +485,39 @@ fn register(prev: &Prepared, cur: &Prepared) -> Option<AffineWarp> {
     if prev.patches.len() < MIN_INLIERS {
         return None;
     }
-    let mut guess: Option<(AffineWarp, usize)> = None;
-    for (dx, dy) in global_shifts(prev, cur) {
+    let level = &prev.levels[0];
+    // The motion found around a shift, the share of the patches in view that agree with it, and its length.
+    let from = |(dx, dy): (i32, i32)| {
         let start = AffineWarp::translation(4.0 * dx as f64, 4.0 * dy as f64);
         let rough = matches(&prev.patches, |p| middle_match(p, &prev.levels[1], &cur.levels[1], &start));
-        if let Some(found) = fit(&rough, 2.5, false)
-            && guess.is_none_or(|g| found.1 > g.1)
-        {
-            guess = Some(found);
-        }
-        if guess.is_some_and(|g| g.1 * 2 > prev.patches.len()) {
-            break;
+        let (warp, votes) = fit(&rough, 2.5, false)?;
+        let inside = |v: f64, side: usize| (HALF_PATCH as f64..=(side - HALF_PATCH) as f64).contains(&v);
+        let in_view = |p: &&Patch| {
+            let (x, y) = warp.apply(center(p)[0], center(p)[1]);
+            inside(x, level.w) && inside(y, level.h)
+        };
+        let share = votes as f64 / prev.patches.iter().filter(in_view).count().max(votes) as f64;
+        let (x, y) = (0.5 * level.w as f64, 0.5 * level.h as f64);
+        let to = warp.apply(x, y);
+        Some((warp, share, (to.0 - x).hypot(to.1 - y)))
+    };
+    let shifts = global_shifts(prev, cur);
+    let mut found = Vec::with_capacity(4);
+    if !shifts.repeats {
+        found.push(from(shifts.best));
+        if found[0].is_none_or(|f| f.1 <= 0.5) {
+            found.extend(shifts.second.map(from));
         }
     }
-    let (guess, _) = guess?;
-    let exact = matches(&prev.patches, |p| fine_match(p, &prev.levels[0], &cur.levels[0], &guess));
+    if shifts.repeats || shifts.short.is_some() {
+        found.push(from((0, 0)));
+        found.extend(shifts.short.map(from));
+    }
+    let found = || found.iter().flatten();
+    // Of motions that fit about equally well, the camera most likely made the shortest.
+    let most = found().map(|f| f.1).max_by(f64::total_cmp)?;
+    let (guess, ..) = found().filter(|f| f.1 >= 0.95 * most).min_by(|a, b| a.2.total_cmp(&b.2))?;
+    let exact = matches(&prev.patches, |p| fine_match(p, &prev.levels[0], &cur.levels[0], guess));
     fit(&exact, 0.75, true).map(|(warp, _)| warp)
 }
 
@@ -482,45 +525,90 @@ fn matches(patches: &[Patch], one: impl Fn(&Patch) -> Option<Match> + Sync + Sen
     patches.par_iter().with_min_len(64).filter_map(one).collect()
 }
 
-/// The shift with the lowest mean difference where the backgrounds overlap, and the best one that is not next to it.
-fn global_shifts(prev: &Prepared, cur: &Prepared) -> [(i32, i32); 2] {
-    let (a, b) = (&prev.levels[2], &cur.levels[2]);
-    let (w, h) = (a.w as i32, a.h as i32);
+/// Shifts of the whole picture to start from, in pixels of the coarsest level.
+#[derive(Default)]
+struct Shifts {
+    /// The one with the lowest mean difference where the backgrounds overlap.
+    best: (i32, i32),
+    /// The best one that is not next to it.
+    second: Option<(i32, i32)>,
+    /// The shortest other one that is not much worse. If the picture repeats, the best one counts too, and one longer
+    /// than a tile does not.
+    short: Option<(i32, i32)>,
+    /// Several shifts fit about as well as the best, as on tiles or a fence. Then the best one means nothing: a shift
+    /// that is wrong by some tiles fits better than the right one if that falls between two pixels.
+    repeats: bool,
+}
+
+fn global_shifts(prev: &Prepared, cur: &Prepared) -> Shifts {
+    // The background mask leaves the padding out.
+    let stride = prev.coarse.w;
+    let (w, h) = ((stride - BLOCK) as i32, prev.coarse.h as i32);
     let (rx, ry) = (w / 5, h / 5);
-    let mut means = Vec::with_capacity(((2 * rx + 1) * (2 * ry + 1)) as usize);
+    let across = (2 * rx + 1) as usize;
+    // The mean difference of each shift, row by row. Infinite where too little background is in common to tell.
+    let mut means = Vec::with_capacity(across * (2 * ry + 1) as usize);
     for dy in -ry..=ry {
         for dx in -rx..=rx {
-            // Whole blocks of 16 pixels. The few at the end of a row would take as long as the rest.
-            let (x0, y0, n) = ((-dx).max(0), (-dy).max(0), (w - dx.abs()) as usize / 16 * 16);
+            let (x0, y0) = ((-dx).max(0) as usize, (-dy).max(0));
+            let n = ((w - dx.abs()) as usize).next_multiple_of(BLOCK);
             let (mut sum, mut pixels) = (0u32, 0u32);
             for y in (y0..h - dy.max(0)).step_by(2) {
-                let (from, to) = ((y * w + x0) as usize, ((y + dy) * w + x0 + dx) as usize);
+                let from = y as usize * stride + x0;
+                let to = (y + dy) as usize * stride + dx.max(0) as usize;
                 let rows = RowPair {
-                    a: &a.px[from..][..n],
-                    b: &b.px[to..][..n],
-                    keep_a: &prev.background[from..][..n],
-                    keep_b: &cur.background[to..][..n],
+                    a: &prev.coarse.px[from..][..n],
+                    b: &cur.coarse.px[to..][..n],
+                    keep_a: &prev.background.px[from..][..n],
+                    keep_b: &cur.background.px[to..][..n],
                 };
                 let (difference, kept) = rows.difference();
                 (sum, pixels) = (sum + difference, pixels + kept);
             }
             pixels /= 0xff;
-            // Too little background in common says nothing.
-            if pixels as i32 > w * h / 20 {
-                means.push((sum as f32 / pixels as f32, dx * dx + dy * dy, (dx, dy)));
-            }
+            let enough = pixels as i32 > w * h / 20;
+            means.push(if enough { sum as f32 / pixels as f32 } else { f32::INFINITY });
         }
     }
+    let shift = |i: usize| ((i % across) as i32 - rx, (i / across) as i32 - ry);
+    let length = |i: usize| shift(i).0.pow(2) + shift(i).1.pow(2);
+    let known = || (0..means.len()).filter(|&i| means[i].is_finite());
     // Prefer the shorter shift when nothing tells two apart.
-    let best = |not: Option<(i32, i32)>| {
-        means
-            .iter()
-            .filter(|m| not.is_none_or(|n| (m.2.0 - n.0).abs().max((m.2.1 - n.1).abs()) > 3))
-            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-            .map_or((0, 0), |m| m.2)
+    let lowest = |a: &usize, b: &usize| means[*a].total_cmp(&means[*b]).then(length(*a).cmp(&length(*b)));
+    let Some(best) = known().min_by(lowest) else { return Shifts::default() };
+    let gap = |i: usize| {
+        let (a, b) = (shift(i), shift(best));
+        (a.0 - b.0).abs().max((a.1 - b.1).abs())
     };
-    let first = best(None);
-    [first, best(Some(first))]
+    // How far a shift is from the best one to a typical one.
+    let mut sorted: Vec<f32> = known().map(|i| means[i]).collect();
+    let middle = sorted.len() / 2;
+    let typical = *sorted.select_nth_unstable_by(middle, f32::total_cmp).1;
+    let within = |i: usize, part: f32| means[i] - means[best] <= part * (typical - means[best]);
+    // The other good ones: not much worse, and no neighbor beats them.
+    let good: Vec<usize> = known()
+        .filter(|&i| i != best && within(i, 0.5))
+        .filter(|&i| {
+            let (x, y) = (i % across, i / across);
+            let rows = y.saturating_sub(1)..=(y + 1).min(means.len() / across - 1);
+            let columns = x.saturating_sub(1)..=(x + 1).min(across - 1);
+            rows.flat_map(|y| columns.clone().map(move |x| y * across + x)).all(|n| means[n] >= means[i])
+        })
+        .collect();
+    let repeats = good.iter().filter(|&&i| within(i, REPEATS) && gap(i) > 3).nth(1).is_some();
+    let mut short = good.iter().copied().min_by_key(|&i| length(i));
+    if repeats {
+        // The right one is not longer than a tile, which is what separates two good shifts.
+        let tile = good.iter().map(|&i| gap(i)).min().unwrap_or(0);
+        let reach = |i: usize| shift(i).0.abs().max(shift(i).1.abs());
+        short = short.into_iter().chain([best]).min_by_key(|&i| length(i)).filter(|&i| reach(i) <= tile);
+    }
+    Shifts {
+        best: shift(best),
+        second: known().filter(|&i| gap(i) > 3).min_by(lowest).map(shift),
+        short: short.map(shift),
+        repeats,
+    }
 }
 
 /// The integer position near `around` where the `N x N` patch at `(x, y)` fits best. None if it fits nowhere, or best on

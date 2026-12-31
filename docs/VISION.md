@@ -844,14 +844,22 @@ track, and uses its filter over `[cx, cy, area, aspect ratio]` only to predict:
 - **Momentum** lowers the cost of a pair that keeps the track's direction over the last `delta_t` frames, by up to
   `inertia / 2`.
 - **Re-update** replays a gap once the object is found again, over the straight line between the two observations.
-- `use_low_scores` adds ByteTrack's second stage, and `gmc` camera motion compensation. Both are off by default.
+- `use_low_scores` matches the tracks that are left to low-confidence detections before recovery, in the order of the
+  authors' code. Unlike ByteTrack's second stage, it includes lost and tentative tracks, so a low score can bring an ID
+  back or confirm a track. `gmc` adds camera motion compensation. Both are off by default.
 
 **Camera motion** (`CameraMotion`, `track/gmc.rs`) is found on a grayscale copy of at most 320 pixels per side. An
 exhaustive search gives one shift for the whole picture. Block matching of textured patches refines it on two levels,
 and Lucas-Kanade steps find the fraction of a pixel. A seeded RANSAC and least squares then fit the affine warp.
 Detected objects are left out, and a change of exposure does not look like motion. If too few patches agree, as after a
-cut, the warp is the identity. An object that covers a large part of the picture and is *not* among the detections can
-be mistaken for the camera.
+cut, the warp is the identity. A warp always spans one frame: after a frame without pixels, the next one is not
+compensated. Known limits:
+- **Objects.** One that covers a large part of the picture and is *not* among the detections can be mistaken for the
+  camera. So can one that fills nearly all of it, detected or not: when detections leave too little background, as in a
+  dense crowd, their pixels count too.
+- **Pictures that repeat**, such as tiles or a fence. The shortest motion that fits is used, so a small shake stays
+  small, but it can be off by up to a tile, and a longer pan is taken for a shorter one.
+- **Small pictures.** Below about 100 pixels per side there are too few patches, and the warp is the identity.
 
 Association skips disjoint boxes only for positive IoU thresholds. After removing rows and columns without candidates, it
 can accept distinct, unique row minima directly in the solver's orientation. Ties and conflicts still use the full
