@@ -211,7 +211,7 @@ folo train --data data.yaml --epochs 100 --close-mosaic 10 \
 The bounds must satisfy `0.05 ≤ scale_min ≤ scale_max ≤ 4`. With the settings above, zero-based epoch 75 uses
 full strength (15/15) and epoch 76 uses 14/15. At epoch 90 the scale is 1 and mosaic, mixup and copy-paste stop.
 See [Augmentation](DATA.md#augmentation) for the defaults and box filters.
-If your images already have exactly the training size, see
+If the long side of your images is already exactly `--imgsz`, see
 [how to finish on unresampled images](DATA.md#images-that-already-have-the-training-size).
 
 ### Scaling background classification distillation
