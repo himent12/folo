@@ -307,10 +307,12 @@ class Folo:
                     if tracker is not None:
                         boxes = prediction if over is None else [box for box in prediction.boxes if box.conf >= over]
                         tracks = tracker.update(boxes, class_names=detector.classes)
-                    yield item, Results(
+                    result = Results(
                         prediction, names, orig_img=item.source, path=item.path, bgr=bgr and item.path is None,
                         tracks=tracks, task=task,
                     )
+                    result._offered = over if over is not None else low_thresh or 0.0
+                    yield item, result
         finally:
             if owned and tracker is not None:
                 tracker.close()

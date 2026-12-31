@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import _invalid_config
 from ..results import Results
-from ..types import DetectionBox, PredictionResult
+from ..types import DetectionBox, PredictionResult, TrackResult
 from ._common import Classes, Solution, Source, choice, count, number
 
 _MODES = ("blur", "pixelate", "fill")
@@ -23,7 +24,8 @@ class ObjectBlurrer(Solution):
     ...         blurrer.apply(result).save(f"out/{i:06}.jpg")
 
     It covers what the model finds, so a missed face stays visible. Use a low ``conf``, and ``hold`` for a detection that
-    drops out for some frames. ``fill`` leaves nothing of the pixels. ``blur`` and ``pixelate`` look better, but somebody who
+    drops out for some frames. A tracker follows only objects that score well once, so with the results of
+    :meth:`folo.Folo.track` every other detection is covered too. The results of a video file do not have those. ``fill`` leaves nothing of the pixels. ``blur`` and ``pixelate`` look better, but somebody who
     has other pictures of the same object may still match them.
     """
 
@@ -41,6 +43,7 @@ class ObjectBlurrer(Solution):
         self._mode, self._color = choice(mode, "mode", _MODES), color
         self._strength = number(strength, "strength", above=0, most=1)
         self._padding, self._hold = number(padding, "padding", least=0), count(hold, "hold", least=0)
+        self._warned = False
         self.reset()
 
     def reset(self) -> None:
@@ -56,7 +59,7 @@ class ObjectBlurrer(Solution):
         """
         from .._draw import open_rgb
 
-        boxes = self._select(result, tracked=self._hold > 0)
+        boxes, others = self._select(result, tracked=self._hold > 0), self._not_followed(result)
         size: Optional[Tuple[int, int]] = None
         if isinstance(result, Results):
             size = result.orig_shape[1], result.orig_shape[0]
@@ -72,10 +75,25 @@ class ObjectBlurrer(Solution):
                 f"the image is {covered.width}x{covered.height}, but the boxes are for {size[0]}x{size[1]}: they would cover "
                 "the wrong places"
             )
-        for box in self._remember(boxes):  # After the checks, so that a call that fails uses up no frame of `hold`.
+        for box in (*self._remember(boxes), *others):  # After the checks, so that a call that fails uses up no frame of `hold`.
             if area := self._area(box, covered.size):
                 covered.paste(self._cover(covered.crop(area)), area)
         return covered
+
+    def _not_followed(self, result: Source) -> List[DetectionBox]:
+        """The detections of a tracked result. Those that never scored enough for the tracker are not among its boxes."""
+        if isinstance(result, Results):
+            if result.tracks is None:
+                return []
+            if (least := result._offered) is not None:
+                return self._select([box for box in result.prediction.boxes if box.conf >= least], tracked=False)
+        if isinstance(result, (Results, TrackResult)) and not self._warned:
+            self._warned = True
+            warnings.warn(
+                "these results only have the objects that the tracker follows, so other detections stay visible: use predict(), "
+                "or give the frames to track() and not the file", RuntimeWarning, stacklevel=3,
+            )
+        return []
 
     def _remember(self, boxes: List[DetectionBox]) -> List[DetectionBox]:
         """The boxes of this frame, and the last ones of tracks that were lost a moment ago."""

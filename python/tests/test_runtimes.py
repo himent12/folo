@@ -120,14 +120,17 @@ class TestWithoutARuntime(unittest.TestCase):
 
     def test_a_package_loads_without_its_telemetry_unless_the_user_decided(self) -> None:
         variable = _converters._OPT_OUT["onnxruntime"]
-        loaded = SimpleNamespace(import_module=lambda name: os.environ.get(variable))
-        for given, already, want in ((None, False, "1"), ("0", False, "0"), (None, True, None)):
-            with mock.patch.dict(os.environ), mock.patch.dict(sys.modules), mock.patch.object(_converters, "import_module", loaded.import_module):
+        for given, already, want in ((None, False, ("1", 1)), ("1", False, ("1", 1)), ("0", False, ("0", 0)), (None, True, (None, 0))):
+            # The Windows package only listens to the call, and OpenVINO only to its variable.
+            quieted = mock.Mock()
+            load = lambda name: SimpleNamespace(variable=os.environ.get(variable), **({"disable_telemetry_events": quieted} if name == "onnxruntime" else {}))
+            with mock.patch.dict(os.environ), mock.patch.dict(sys.modules), mock.patch.object(_converters, "import_module", load):
                 os.environ.pop(variable, None)
-                sys.modules.pop("onnxruntime", None)
+                for name in _converters._OPT_OUT: sys.modules.pop(name, None)
                 if given is not None: os.environ[variable] = given
                 if already: sys.modules["onnxruntime"] = ModuleType("onnxruntime")
-                self.assertEqual(_converters.load_package("onnxruntime"), want)
+                self.assertEqual((_converters.load_package("onnxruntime").variable, quieted.call_count), want)
+                _converters.load_package("openvino")
 
 
 @unittest.skipIf(np is None, "NumPy is not installed")
@@ -174,6 +177,31 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(take_rows(rows, Rules(strict, 0.7, 300)).scores.tolist(), rows[[3], 4].tolist())
         self.assertEqual(len(take_rows(rows, Rules(strict, 0.7, 2)).scores), 0)  # Nor does it make room for a weaker one.
         self.assertEqual(len(take_best(boxes, scores, Rules(strict, 0.7, 1)).scores), 0)
+
+    def test_a_score_that_is_no_number_does_not_hide_the_others(self) -> None:
+        from folo._select import Rules, suppress, take_best
+
+        boxes, nan = np.array([[0, 0, 5, 5], [20, 0, 25, 5], [40, 0, 45, 5]], np.float32), np.nan
+        scores = np.array([[nan, 0.6], [0.7, nan], [nan, nan]], np.float32)
+        for choose in (suppress, take_best):
+            for multi_label in (False, True):
+                got = choose(boxes, scores, Rules(0.1, 0.7, 300, multi_label))
+                self.assertEqual([(round(float(s), 3), int(c)) for s, c in zip(got.scores, got.classes)], [(0.7, 0), (0.6, 1)])
+
+    @unittest.skipIf(pillow is None, "Pillow is not installed")
+    def test_sixteen_bits_of_gray_are_scaled_and_not_cut_off(self) -> None:
+        from folo._draw import open_rgb
+        from folo._images import normalize_source
+
+        tmp = _helpers.make_temp_dir("gray")
+        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        values = np.arange(65536, dtype="<u2").reshape(256, 256)
+        want = np.repeat(((values.astype(np.uint32) + 128) // 257).astype(np.uint8)[..., None], 3, axis=2)
+        image = pillow.frombytes("I;16", (256, 256), values.tobytes())
+        image.save(tmp / "gray.png")
+        with pillow.open(tmp / "gray.png") as opened:
+            for source in (tmp / "gray.png", image, opened): np.testing.assert_array_equal(np.asarray(open_rgb(source)), want)
+            for source in (image, opened): self.assertEqual(normalize_source(source).to_tight_rgb_bytes()[0], want.tobytes())
 
     def test_boxes_trained_with_a_margin_shrink_by_it(self) -> None:
         from folo._select import decode
@@ -570,6 +598,18 @@ class TestRealRuntimes(unittest.TestCase):
     def test_onnx_finds_the_same_boxes(self) -> None:
         self.compare_boxes("onnx")
         self.compare_margin("onnx")
+
+    @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
+    def test_files_look_the_same_to_both(self) -> None:
+        gray = np.array(self.images[0][..., 0], "<u2") * 256 + 77
+        images = {"gray16": pillow.frombytes("I;16", (64, 64), gray.astype("<u2").tobytes()), "palette": pillow.fromarray(self.images[0]).convert("P")}
+        with folo.Folo(self.exported("onnx", "fixed"), device="cpu") as exported:
+            for name, image in images.items():
+                path = self.tmp / f"{name}.png"
+                image.save(path)
+                want, got = (d.predict(path, preset="fast", conf=0.001, rect=r).boxes for d, r in ((self.model.detector, False), (exported.detector, None)))
+                self.assertGreater(len(want), 10)
+                np.testing.assert_allclose([(*b.xyxy, b.conf) for b in got], [(*b.xyxy, b.conf) for b in want], atol=0.02, err_msg=name)
 
     @unittest.skipUnless(installed("onnxruntime") and pillow, "onnxruntime or Pillow is not installed")
     def test_onnx_has_the_same_accuracy(self) -> None:

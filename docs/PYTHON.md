@@ -284,7 +284,8 @@ name everything. A missing package raises `FoloMissingToolError` with the comman
   exported model the frames.
 - ONNX Runtime and OpenVINO report their use to their makers by default. When FOLO loads one of them, it turns that off
   with `ORT_DISABLE_TELEMETRY=1` or `OPENVINO_TELEMETRY_OPTOUT=1`, unless you set the variable or imported the package
-  yourself.
+  yourself. ONNX Runtime for Windows does not read its variable, so FOLO also calls `disable_telemetry_events()` right after
+  the import. What it sends while it loads can still go out there.
 
 ### Compare formats before you deploy
 
@@ -343,7 +344,9 @@ Tracks that are gone are forgotten, so a stream can run for months.
 **Counting.** Two points make a line. Crossing to its right-hand side, seen from the first point to the second, is `in`: for
 a line drawn from left to right, that is down. Swap the points to swap the directions. Only the piece between the points
 counts, and `margin=5` ignores objects that wobble on it by up to 5 pixels. Three or more points make a region. An object
-that is inside from the start did not enter. `anchor="bottom"` counts by the feet instead of the middle of the box.
+that is inside from the start did not enter. `anchor="bottom"` counts by the feet instead of the middle of the box. Frames
+that you pass to `track` one by one need `persist=True`. Without it ids start again at 1 with every frame, and one object
+looks like another that jumped.
 
 **Zones.** `regions` maps names to polygons, which may overlap. A `RegionStatus` has `count`, `per_class`, `peak`, `dwell`
 (seconds so far per track id), the visits that just `finished`, and `visits`, `mean_dwell` and `max_dwell` over all of them.
@@ -367,8 +370,9 @@ camera with an unsteady rate, leave it out and pass `timestamp=` in seconds with
 instead, and `decay=0.999` lets old visits fade. `draw(image, opacity=0.6)` paints `turbo`, `inferno` or `jet` colours.
 
 **Anonymization.** `mode` is `blur`, `pixelate` or `fill`. It covers what the model finds, so use a low `conf`, and with
-tracked results `hold=10` to keep covering a place for 10 frames after its object was lost. Check the output before you
-publish it. Only `fill` surely leaves nothing of the pixels.
+tracked results `hold=10` to keep covering a place for 10 frames after its object was lost. A tracker starts to follow an
+object when it scores 0.6 (`new_track_thresh`). `apply` also covers every detection below that, down to your `conf`, or to
+0.1 without one. Check the output before you publish it. Only `fill` surely leaves nothing of the pixels.
 
 ```python
 blurrer = solutions.ObjectBlurrer(["face", "license_plate"], hold=10)
@@ -376,7 +380,9 @@ for i, result in enumerate(faces.track(frames, stream=True, conf=0.1)):
     blurrer.apply(result).save(f"out/{i:06}.jpg")
 ```
 
-Results of a video file hold no pixels. Read the frames yourself, or pass one as `apply(result, image)`.
+Results of a video file hold no pixels. Read the frames yourself, or pass one as `apply(result, image)`. For a file,
+`predict("clip.mp4")` gives every detection, but `track("clip.mp4")` only the objects that it follows. `apply` warns about
+that.
 
 ## The detector directly
 
@@ -414,7 +420,7 @@ with folo.Detector("folo-n.folo", device="auto", precision="f32") as det:
 |---|---|
 | `str` / `pathlib.Path` | Image file decoded natively by `folo-data` (JPEG, PNG, BMP, WebP). |
 | `numpy.ndarray` | HWC `uint8` RGB (`C=3`) or RGBA (`C=4`). C-contiguous and row-strided RGB/RGBA slices (such as `img[y1:y2, x1:x2]`) pass a borrowed pointer to Rust with **zero extra copy**. Pass `bgr=True` for OpenCV BGR/BGRA frames. |
-| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
+| `PIL.Image.Image` | Uses `RGB` / `RGBA` directly; other modes (e.g. `L`, `P`) convert automatically, and 16-bit gray is scaled to 8 bits, as in a file. Pillow 13.0 and newer lend their pixels with **zero extra copy**, except images over Pillow's 16 MiB block size (about 4 megapixels), which are copied. Older versions always copy: their export can crash the process. |
 | `folo.ImageInput(data, width, height, channels=3, stride_bytes=0, bgr=False)` | Raw `bytes`, `bytearray`, or `memoryview` buffer with explicit geometry and optional row stride. |
 | `(buffer, width, height[, channels[, stride_bytes]])` | Compact tuple shorthand for `ImageInput`. |
 

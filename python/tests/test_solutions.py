@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import dataclasses, math, unittest
+import dataclasses, math, unittest, warnings
 from typing import Any, Iterable, List, Optional, Tuple
 
 import _helpers
@@ -123,6 +123,16 @@ class TestObjectCounter(unittest.TestCase):
             self.walk(counter, [(50, 40)])
             for _ in range(gap - 1): counter.update([])
             self.assertEqual(self.walk(counter, [(50, 60)]), want, gap)
+
+    def test_an_object_that_is_first_seen_within_the_margin(self) -> None:
+        walks = (([(50, 47), (50, 60)], ["in"]), ([(50, 47), (50, 52), (50, 40)], []), ([(50, 53), (50, 47), (50, 60)], []), ([(50, 50), (50, 60)], []))
+        for path, want in walks: self.assertEqual(self.walk(ObjectCounter(self.LINE, margin=5), path), want, path)
+
+    def test_turning_around_within_the_margin_is_no_crossing_later(self) -> None:
+        around = [(90, 40), (90, 60), (50, 60)]
+        for start in ([(50, 40), (50, 52), (50, 48)], [(50, 40), (50, 52), (50, 40)], [(50, 40), (50, 50), (50, 48)]):
+            self.assertEqual(self.walk(ObjectCounter(self.LINE, margin=5), [*start, *around]), [], start)
+        self.assertEqual(self.walk(ObjectCounter(self.LINE, margin=5), [(50, 40), (50, 52), (50, 48), (50, 53), (50, 60)]), ["in"])
 
     def test_region_counts_entering_and_leaving(self) -> None:
         counter = ObjectCounter(SQUARE)
@@ -424,6 +434,40 @@ class TestObjectBlurrer(unittest.TestCase):
         blurrer.reset()
         self.assertEqual(blurrer.apply(result([], image=self.image)).tobytes(), self.image.tobytes())
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, r"model\.track\(\)"): blurrer.apply(result([], tracked=False, image=self.image))
+
+    def test_detections_that_the_tracker_does_not_follow_are_covered_too(self) -> None:
+        weak, other, followed = box(20, 20, None, 2), box(50, 50, None, 1), box(80, 80, 1, 2)
+        frame = result([weak, other, dataclasses.replace(followed, track_id=None)], image=self.image)
+        frame.tracks = TrackResult(1, 1, 0, (followed,))
+        frame.boxes = Results(frame.prediction, NAMES, tracks=frame.tracks).boxes
+        def seen(source: Any, **options: Any) -> List[int]:
+            out = ObjectBlurrer(["face"], mode="fill", color="red", **options).apply(source, self.image)
+            return [x for x in (20, 50, 80) if out.getpixel((x, x)) == (255, 0, 0)]
+
+        for hold in (0, 5): self.assertEqual(seen(frame, hold=hold), [20, 80])
+        frame._offered = 0.95  # Over the score of all of them: only the track is left.
+        self.assertEqual(seen(frame), [80])
+        # The results of a video file, and those of the tracker itself, do not have the others. That is said once.
+        frame._offered = None
+        for source in (frame, frame.tracks):
+            with self.assertWarnsRegex(RuntimeWarning, "other detections stay visible"): self.assertEqual(seen(source), [80])
+        blurrer = ObjectBlurrer(mode="fill")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for _ in range(3): blurrer.apply(frame)
+        self.assertEqual(len(caught), 1)
+
+    @unittest.skipIf(_helpers.find_folo_cli() is None, "no built folo library")
+    def test_a_face_that_never_scores_well_with_the_real_tracker(self) -> None:
+        for score in (0.3, 0.55, 0.7):
+            blurrer = ObjectBlurrer(["face"], mode="fill", color="red", hold=10)
+            with folo.Tracker() as tracker:
+                for i in range(8):
+                    x = 30 + 2 * i
+                    found = (DetectionBox(x - 8, 42, x + 8, 58, score, 2, "face"),)
+                    prediction = dataclasses.replace(result(found).prediction, class_names=tuple(NAMES.values()))
+                    out = blurrer.apply(Results(prediction, NAMES, orig_img=self.image, tracks=tracker.update(prediction)))
+                    self.assertEqual(out.getpixel((x, 50)), (255, 0, 0), (score, i))
 
     def test_a_failed_call_uses_up_no_frame_of_hold(self) -> None:
         blurrer = ObjectBlurrer(mode="fill", color="red", hold=1)

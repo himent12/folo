@@ -10,7 +10,7 @@ from pathlib import PurePath
 from typing import Any, NamedTuple, Optional, Tuple, Union
 
 from ._ffi import CFoloImageView, _MAX_U32, _decode_fspath, _is_strict_int
-from ._pillow import borrow_pixels
+from ._pillow import borrow_pixels, to_rgb
 from .errors import FoloError, FoloStatus, _status_error
 from .types import ImageInput
 
@@ -237,7 +237,7 @@ def _normalize_pillow(source: Any, *, bgr: bool, borrow: bool) -> MemoryImageSou
     # First of all: loading can change the mode and size (a TIFF with an orientation), and it reports decode errors.
     if _has_pillow_pixels(source): source.load()
     mode = str(source.mode)
-    img, channels = source if mode in ("RGB", "RGBA") else source.convert("RGB"), 4 if mode == "RGBA" else 3
+    img, channels = source if mode in ("RGB", "RGBA") else to_rgb(source), 4 if mode == "RGBA" else 3
     if not _has_pillow_pixels(img): return _buffer_to_memory_source(img.tobytes(), *img.size, channels, 0, bgr=bgr)
     width, height, _, _ = _validate_dims(*img.size, channels, 0)
     if bgr: return _buffer_to_memory_source(img.tobytes("raw", "BGRA" if channels == 4 else "BGR"), width, height, channels, 0, bgr=False)

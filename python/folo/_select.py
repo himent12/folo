@@ -38,14 +38,23 @@ class Detections(NamedTuple):
     classes: Any
 
 
-def _pick(scores: Any, rules: Rules) -> Tuple[Any, Any]:
+def _usable(scores: Any) -> Tuple[Any, Any]:
+    """The scores, and the best one of each row. One that is no number, from a broken graph, does not hide the others."""
+    best = scores.max(axis=1, initial=-np.inf)
+    if np.isnan(best).any():
+        scores = np.where(np.isnan(scores), np.float32(-np.inf), scores)
+        best = scores.max(axis=1, initial=-np.inf)
+    return scores, best
+
+
+def _pick(scores: Any, best: Any, rules: Rules) -> Tuple[Any, Any]:
     """The row and class of every candidate, in the order of the rows."""
     count = scores.shape[1]
     if rules.multi_label:
         return np.nonzero(rules.passes(scores, np.broadcast_to(np.arange(count), scores.shape)))
     # Only rows that can pass are searched for their best class.
     lowest = np.float32(np.min(rules.conf))
-    rows = np.flatnonzero(scores.max(axis=1, initial=-np.inf) >= lowest)
+    rows = np.flatnonzero(best >= lowest)
     classes = scores[rows].argmax(axis=1) if count else rows
     keep = rules.passes(scores[rows, classes], classes)
     return rows[keep], classes[keep]
@@ -74,11 +83,12 @@ def _suppress(boxes: Any, limit: float, most: int) -> Any:
 
 def suppress(boxes: Any, scores: Any, rules: Rules) -> Detections:
     """The final boxes of one image from decoded ``boxes`` ``(A, 4)`` and ``scores`` ``(A, classes)``."""
-    rows, classes = _pick(scores, rules)
+    scores, best = _usable(scores)
+    rows, classes = _pick(scores, best, rules)
     values = scores[rows, classes]
     if len(rows) > MAX_CANDIDATES:
-        best = np.sort(np.argsort(-values, kind="stable")[:MAX_CANDIDATES])
-        rows, classes, values = rows[best], classes[best], values[best]
+        most = np.sort(np.argsort(-values, kind="stable")[:MAX_CANDIDATES])
+        rows, classes, values = rows[most], classes[most], values[most]
     order = np.argsort(-values, kind="stable")
     rows, classes, values = rows[order], classes[order], values[order]
     corners = boxes[rows]
@@ -93,7 +103,8 @@ def suppress(boxes: Any, scores: Any, rules: Rules) -> Detections:
 def take_best(boxes: Any, scores: Any, rules: Rules) -> Detections:
     """The final boxes of a one-to-one head from its decoded outputs: the best places, without suppression."""
     most = min(rules.max_det, len(boxes))
-    rows = np.argsort(-scores.max(axis=1, initial=-np.inf), kind="stable")[:most]
+    scores, best = _usable(scores)
+    rows = np.argsort(-best, kind="stable")[:most]
     if rules.multi_label:
         places, classes = np.divmod(np.argsort(-scores[rows].ravel(), kind="stable")[:most], max(1, scores.shape[1]))
         rows = rows[places]

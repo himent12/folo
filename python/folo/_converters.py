@@ -36,9 +36,12 @@ _OPT_OUT = {"onnxruntime": "ORT_DISABLE_TELEMETRY", "openvino": "OPENVINO_TELEME
 
 def load_package(name: str) -> Any:
     """Imports an optional package without its telemetry. A caller who set the variable, or loaded the package, has decided."""
-    if name in _OPT_OUT and name not in sys.modules:
-        os.environ.setdefault(_OPT_OUT[name], "1")
-    return import_module(name)
+    quiet = name in _OPT_OUT and name not in sys.modules and os.environ.setdefault(_OPT_OUT[name], "1") == "1"
+    package = import_module(name)
+    # ONNX Runtime for Windows does not read its variable, only this.
+    if quiet and (disable := getattr(package, "disable_telemetry_events", None)) is not None:
+        disable()
+    return package
 
 
 @dataclass(frozen=True)

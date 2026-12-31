@@ -110,9 +110,13 @@ class ObjectCounter(Solution):
 
     def _line(self, path: _Path, point: Point) -> Optional[str]:
         a, b = self.region
-        path.met |= path.last is not None and crossing(path.last, point, a, b) is not None
         off = distance_to_line(point, a, b)
-        return self._moved(path, 0 if abs(off) <= self._margin else 1 if off > 0 else -1, path.met)
+        side = 1 if off > 0 else -1 if off < 0 else 0
+        path.met |= path.last is not None and crossing(path.last, point, a, b) is not None
+        if side == path.side:  # It turned around within the margin, so that does not count for a way around the line later.
+            path.met = False
+        # Where an object is first seen is its side, also within the margin.
+        return self._moved(path, side if abs(off) > self._margin or not path.side else 0, path.met)
 
     def _polygon(self, path: _Path, point: Point) -> Optional[str]:
         corners = self.region
