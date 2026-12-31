@@ -29,6 +29,9 @@ All notable changes to FOLO. Versions follow [Semantic Versioning](https://semve
   `train --model` selects a scratch architecture, even if weights are cached.
 
 ### Added
+- **Tiled detection without copies**: tiles are read from the rows of the frame, and `Predictor::predict_tiled_view` takes
+  borrowed RGB, RGBA, BGR and BGRA frames. `ImageView::crop` gives a part of a frame without a copy
+  ([docs/VISION.md](docs/VISION.md#borrowed-frames)).
 - **LoRA fine-tuning**: `folo train --weights W --set lora_rank=8` trains low-rank adapters and the detection head and
   keeps the rest of the pretrained model frozen. `best.folo` has merged weights, and `best.lora.folo` only what was trained
   ([docs/MODEL.md](docs/MODEL.md) §8.10).

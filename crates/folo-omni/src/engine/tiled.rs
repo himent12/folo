@@ -13,7 +13,6 @@ use folo_core::{DType, Device, Tensor, no_grad, with_autocast};
 use folo_data::{Image, Letterbox, LetterboxOptions, PAD_VALUE};
 use folo_vision::boxes::Xyxy;
 use folo_vision::fusion::{BoxFusion, ScoreRule};
-use folo_vision::model::HeadMode;
 use folo_vision::nms::{Detection, NmsConfig, NmsKind, postprocess};
 use folo_vision::tile::{
     TileConfig, TileMergeMetric, TileRect, compute_tiles, crop_tile_into, merge_tiled_detections,
@@ -463,25 +462,8 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
     };
     let (head, _, _) = omni.forward_vision_inner(&model_in, None, true)?;
     let any_padded = chunk.iter().any(|v| has_letterbox_padding(&v.letterbox));
-    let o2o_class_expand = head.mode == HeadMode::O2o && nms.classes.is_some();
-    let expanded_nms = || {
-        let mut expanded = nms.clone();
-        expanded.max_det = expanded.max_det.max(head.num_anchors());
-        expanded
-    };
-    let eff_nms = if o2o_class_expand {
-        std::borrow::Cow::Owned(expanded_nms())
-    } else {
-        std::borrow::Cow::Borrowed(nms)
-    };
     if !any_padded {
-        let mut batch = head.detections(&eff_nms, iou_alpha)?;
-        if o2o_class_expand {
-            for dets in &mut batch {
-                dets.truncate(nms.max_det);
-            }
-        }
-        return Ok(batch);
+        return Ok(head.detections(nms, iou_alpha)?);
     }
     if !uses_dfl_aux(nms) {
         let decoded = head.decode_images(iou_alpha)?;
@@ -499,15 +481,13 @@ pub(super) fn run_vision_batch<M: OmniModel + ?Sized>(
                 if has_letterbox_padding(&view.letterbox) {
                     zero_padding_only_candidates(&boxes, &mut scores, nc, &view.letterbox);
                 }
-                let mut dets = postprocess(&boxes, &scores, nc, &eff_nms, mode);
-                if o2o_class_expand {
-                    dets.truncate(nms.max_det);
-                }
-                dets
+                postprocess(&boxes, &scores, nc, nms, mode)
             })
             .collect());
     }
-    Ok(head.detections(&expanded_nms(), iou_alpha)?)
+    // Boxes on the padding are dropped only after this, so they must not take a place of `max_det` yet.
+    let all = NmsConfig { max_det: nms.max_det.max(head.num_anchors()), ..nms.clone() };
+    Ok(head.detections(&all, iou_alpha)?)
 }
 
 pub(super) fn target_dims_u32(image_size: [usize; 2], caller: &str) -> Result<(u32, u32)> {
@@ -701,11 +681,58 @@ mod tests {
     use folo_vision::nms::{Detection, NmsConfig, postprocess};
     use folo_vision::tile::TileRect;
 
+    use folo_nn::Module;
+
     use super::{
-        OmniTileConfig, pack_letterboxed_neg_one, pack_rgb24_neg_one, pack_tile_direct_neg_one,
-        run_range_with_oom_fallback, unmap_tile_detections, zero_padding_only_candidates,
+        OmniTileConfig, detect_image_tiled, pack_letterboxed_neg_one, pack_rgb24_neg_one,
+        pack_tile_direct_neg_one, run_range_with_oom_fallback, unmap_tile_detections,
+        zero_padding_only_candidates,
     };
+    use crate::FoloOmniModel;
     use crate::error::OmniError;
+
+    /// Class 1 is the best only on the finest level, and class 0 has the highest scores.
+    fn o2o_model() -> FoloOmniModel {
+        let cfg = crate::test_util::tiny_disc_cfg(2).with_o2o_head(true);
+        let model = FoloOmniModel::new(cfg, &mut folo_core::rng::Rng::seed(91)).unwrap();
+        let _ng = folo_core::no_grad();
+        for (name, p) in model.named_parameters() {
+            if name.contains("detect_head.o2o.") && name.ends_with(".out.bias") {
+                let bias = if name.contains(".p3.") { [-2.0f32, 0.8] } else { [2.5, 0.2] };
+                p.copy_from(&folo_core::Tensor::from_slice(&bias, [2]).unwrap()).unwrap();
+            }
+        }
+        model.eval();
+        model
+    }
+
+    /// `max_det` counts only boxes of the wanted classes, with and without padding around a view.
+    #[test]
+    fn o2o_class_filter_applies_before_max_det() {
+        let model = o2o_model();
+        let all = NmsConfig { conf: 0.05, max_det: 10_000, ..NmsConfig::default() };
+        let tiles = OmniTileConfig::new(64, 64).with_full_image(false).with_max_det(10_000);
+        // Tiles that fill the model input, and one narrow image with padding at its sides.
+        for (w, h, count) in [(128, 64, 3), (40, 64, 1)] {
+            let mut img = Image::new(w, h, [40, 50, 60]);
+            img.fill_rect(8, 12, 30, 44, [200, 90, 30]);
+            let views = |nms: &NmsConfig| {
+                let out = detect_image_tiled(&model, &img, nms, 0.5, &tiles).unwrap();
+                assert_eq!(out.tile_count, count, "{w}x{h}");
+                out.detections
+            };
+            let top = views(&NmsConfig { max_det: 2, ..all.clone() });
+            assert!(!top.is_empty() && top.iter().all(|d| d.class == 0), "{w}x{h}: {top:?}");
+            let one = views(&NmsConfig { max_det: 2, classes: Some(vec![1]), ..all.clone() });
+            assert!(!one.is_empty() && one.iter().all(|d| d.class == 1), "{w}x{h}: {one:?}");
+            if count == 1 {
+                let mut want = views(&all);
+                want.retain(|d| d.class == 1);
+                want.truncate(2);
+                assert_eq!(one, want, "{w}x{h}");
+            }
+        }
+    }
 
     #[test]
     fn tiled_config_packing_unmap_oom_and_padding_filter() {

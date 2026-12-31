@@ -180,7 +180,7 @@ pub fn merge_tta_detections(
     )
 }
 
-fn run_range_with_oom_fallback<T>(
+pub(crate) fn run_range_with_oom_fallback<T>(
     range: Range<usize>,
     run_chunk: &mut impl FnMut(Range<usize>) -> Result<Vec<T>>,
 ) -> Result<Vec<T>> {

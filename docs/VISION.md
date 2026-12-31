@@ -668,7 +668,9 @@ refinement, flip augmentation, int8) and the same errors. No full-size copy of t
 - `tta_hflip` on a GPU still copies the frame, because both views sample one upload made from an `Image`. Edge
   refinement on a GPU letterboxes a borrowed frame again on the host, at the size of the network input.
 
-`predict_tiled`, `predict_tta` and the paired and pyramid views take an `Image`.
+`ImageView::crop(x, y, width, height)` is a part of a view, also without a copy. `predict_tiled_view` and
+`predict_batch_tiled_views` use it for [tiled inference](#tiled-inference-sahi) on borrowed frames. `predict_tta` and the
+paired and pyramid views take an `Image`.
 `cargo bench -p folo-vision --bench ingest` compares the paths.
 
 ### Fitting one view to a pixel budget
@@ -783,11 +785,12 @@ only eight bytes per image on a four-class head, so prediction keeps the dense p
 
 ### Tiled inference (SAHI)
 `folo_vision::tile` wires Slicing Aided Hyper Inference into `Predictor::predict_tiled`,
-`Predictor::predict_batch_tiled`, and `Predictor::predict_file_tiled` (`TileConfig`):
+`Predictor::predict_batch_tiled`, `Predictor::predict_file_tiled`, and `predict_tiled_view` /
+`predict_batch_tiled_views` for [borrowed frames](#borrowed-frames) (`TileConfig`):
 - High-resolution images are sliced into uniform overlapping `TileRect` windows (`compute_tiles`, clamped back on the
-  trailing edges so every tile shares the same `(width, height)` and `rect` letterbox canvas), cropped into reusable
-  scratch buffers (`crop_tile` / `crop_tile_into`), and run in bounded chunks (`tile_batch`, with automatic GPU OOM
-  chunk splitting), automatically inheriting CPU/int8/GPU/f16/`o2o`/candidate-first fast paths.
+  trailing edges so every tile shares the same `(width, height)` and `rect` letterbox canvas), read from the rows of the
+  frame without a copy, and run in bounded chunks (`tile_batch`, with automatic GPU OOM chunk splitting), automatically
+  inheriting CPU/int8/GPU/f16/`o2o`/candidate-first fast paths.
 - `predict_batch_tiled` groups tiles and optional full-image passes across images sharing the same letterbox canvas
   (eliminating per-image remainder batches and sequential batch-1 full-image passes while preserving exact CPU parity
   with `predict_tiled`) and merges per-image tile detections in parallel.
