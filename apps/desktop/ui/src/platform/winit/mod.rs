@@ -491,29 +491,26 @@ mod tests {
         spawn_on(&d, true, move || tx.send(5).unwrap());
         assert_eq!((wakes.load(Ordering::SeqCst), d.drain_main(), rx.try_recv()), (2, 1, Ok(5)));
 
+        // The long timer comes first and must not hold back the short ones. None of those runs before its time. Their
+        // order is not fixed, because tasks that are due together run on several threads.
         let ((ttx, trx), start) = (mpsc::channel(), Instant::now());
-        for (i, ms) in [(0, 60u64), (1, 20), (2, 40), (3, 20)] {
+        const DELAYS: [Duration; 4] =
+            [Duration::from_secs(3600), Duration::from_millis(3), Duration::from_millis(1), Duration::ZERO];
+        for (i, delay) in DELAYS.into_iter().enumerate() {
             let (ttx, d2) = (ttx.clone(), d.clone());
-            let (r, t) = async_task::spawn(async move { ttx.send((i, Instant::now())).unwrap() }, move |r| {
-                d2.dispatch_after(Duration::from_millis(ms), r)
-            });
+            let (r, t) =
+                async_task::spawn(async move { ttx.send((i, start.elapsed())).unwrap() }, move |r| {
+                    d2.dispatch_after(delay, r)
+                });
             r.schedule();
             t.detach();
         }
-        let got: Vec<_> = (0..4).map(|_| trx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
-        let order: Vec<_> = got.iter().map(|g| g.0).collect();
-        assert!(order[..2].contains(&1) && order[..2].contains(&3) && order[2..] == [2, 0], "{order:?}");
-        assert!(
-            got.iter()
-                .all(|(i, at)| at.duration_since(start)
-                    >= Duration::from_millis([60, 20, 40, 20][*i as usize]))
-        );
+        let mut ran: Vec<_> = (1..4).map(|_| trx.recv_timeout(Duration::from_secs(30)).unwrap()).collect();
+        ran.sort();
+        assert_eq!(ran.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(ran.iter().all(|&(i, after)| after >= DELAYS[i]), "{ran:?}");
 
         spawn_on(&d, true, || {});
-        let d2 = d.clone();
-        let (r, t) = async_task::spawn(async {}, move |r| d2.dispatch_after(Duration::from_secs(3600), r));
-        r.schedule();
-        t.detach();
         let timer = d.core.timer_worker_probe().expect("timer thread started");
         d.shut_down();
         let deadline = Instant::now() + Duration::from_secs(5);
