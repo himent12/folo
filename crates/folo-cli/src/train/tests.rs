@@ -11,6 +11,8 @@ use super::resume::{check_resume_flags, resume_distill, same};
 use crate::cli::{Cli, Command, TrainArgs};
 use crate::output::{ExitCode, Out};
 
+mod repeat;
+
 fn apply(cfg: TrainConfig, s: &[&str]) -> Result<TrainConfig, crate::output::CliError> {
     apply_sets(cfg, &s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
 }

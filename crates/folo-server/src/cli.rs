@@ -4,6 +4,8 @@
 //! resulting config with the server's.
 
 use folo_api::{CliCommand, DatasetFormat, Head, Optimizer, TrainConfig};
+use folo_vision::train::OptimizerChoice;
+use serde_json::Value;
 
 crate::util::delegate_methods! {
     fn default_api_config() -> TrainConfig => serde_json::from_value(serde_json::json!({ "dataset_id": "" })).expect("TrainConfig has defaults");
@@ -19,10 +21,6 @@ crate::util::delegate_methods! {
     pub fn recorded_distill(run_dir: &std::path::Path) -> Option<folo_vision::DistillConfig> => serde_json::from_value(recorded_train(run_dir)?.get("distill")?.clone()).ok();
     /// Architecture recorded in a run's `config.json` / checkpoint (`arch`), `None` when unrecorded.
     pub fn recorded_arch(run_dir: &std::path::Path) -> Option<String> => recorded_train(run_dir)?.get("arch")?.as_str().map(str::to_string);
-    /// Optimizer recorded in a run's `config.json` / checkpoint (`optimizer`), `None` when unrecorded.
-    pub fn recorded_optimizer(run_dir: &std::path::Path) -> Option<Optimizer> => serde_json::from_value(recorded_train(run_dir)?.get("optimizer")?.clone()).ok();
-    /// Initial learning rate recorded in a run's `config.json` / checkpoint (`lr0`), `None` when unrecorded.
-    pub fn recorded_lr0(run_dir: &std::path::Path) -> Option<f32> => recorded_train(run_dir)?.get("lr0")?.as_f64().map(|v| v as f32);
     fn targets_v2_model(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--model" && w[1].starts_with("folo2-")) || cmd.argv.iter().any(|a| a.starts_with("--model=folo2-"));
     // The backbones that `auto` rule 7 trains with AdamW + LLRD.
     fn targets_pretrained_backbone(cmd: &CliCommand) -> bool => cmd.argv.windows(2).any(|w| w[0] == "--set" && ["v2_vit_backbone=", "v2_convnext_backbone="].iter().any(|k| w[1].starts_with(k)));
@@ -32,6 +30,72 @@ crate::util::delegate_methods! {
     fn refresh_cli(cmd: CliCommand) -> CliCommand => CliCommand { cli: shell_join(&cmd.argv), argv: cmd.argv };
     /// `argv` as one command line, quoted for PowerShell (as Studio shows commands).
     pub fn shell_join(argv: &[String]) -> String => argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+}
+
+/// The command that repeats the run in `run_dir`, which was started with `config`: [`train_command`] with the settings
+/// that the run recorded. `arch` and `auto_batch` are the run's own.
+pub fn run_command(
+    config: &TrainConfig,
+    run_dir: &std::path::Path,
+    data: &str,
+    format: DatasetFormat,
+    weights: Option<&str>,
+    arch: Option<&str>,
+    auto_batch: Option<crate::store::AutoBatchOptions>,
+) -> crate::error::Result<CliCommand> {
+    let config = &with_recorded_flags(config, run_dir);
+    check_optimizer(config)?;
+    let rule = recorded_auto_rule(run_dir);
+    let cmd = with_arch(train_command(config, data, format, weights), arch);
+    let cmd = with_recorded_v2_recipe(cmd, config, arch, run_dir);
+    check_lora(&cmd)?;
+    let cmd = with_auto_rule(cmd, config, rule);
+    let (transfer, musgd) = (recorded_transfer(run_dir), recorded_musgd_weights(run_dir));
+    let cmd = with_transfer(cmd, config, rule, transfer, musgd);
+    let cmd = with_warmup_floor(cmd, recorded_warmup_floor(run_dir));
+    let cmd = with_ema_run_fraction(cmd, recorded_ema_run_fraction(run_dir));
+    let cmd = with_distill(cmd, recorded_distill(run_dir));
+    Ok(with_auto_batch(cmd, config, auto_batch))
+}
+
+/// `config` with the recorded value of each setting that [`train_command`] gives as a flag. A run that continued a
+/// checkpoint trained with the checkpoint's settings, whatever its own `config` says. `device` stays, and so does the
+/// batch that auto-batch started from.
+fn with_recorded_flags(config: &TrainConfig, run_dir: &std::path::Path) -> TrainConfig {
+    let Some(run) = recorded_train(run_dir) else { return config.clone() };
+    let mut flags = serde_json::to_value(config).expect("configs serialize");
+    for key in [
+        "epochs",
+        "batch",
+        "imgsz",
+        "optimizer",
+        "lr0",
+        "seed",
+        "amp",
+        "head",
+        "cos_lr",
+        "patience",
+        "lrf",
+        "warmup_epochs",
+    ] {
+        if let Some(v) = run.get(key)
+            && !(key == "batch" && run.get("auto_batch") == Some(&Value::Bool(true)))
+        {
+            flags[key] = v.clone();
+        }
+    }
+    let augment = flags["augment"].as_object_mut().expect("`augment` is an object");
+    for (key, v) in augment.iter_mut() {
+        if let Some(recorded) = run.get("augment").and_then(|a| a.get(key)) {
+            *v = recorded.clone();
+        }
+    }
+    let mut flags: TrainConfig = serde_json::from_value(flags).unwrap_or_else(|_| config.clone());
+    let arch = run.get("arch").and_then(Value::as_str);
+    if let Ok(Some(arch)) = crate::store::check_arch_override(arch) {
+        flags.arch = arch;
+    }
+    flags
 }
 
 /// The command that trains `config` on the dataset at `data` (a path on the server's machine) read as `format`
@@ -208,6 +272,19 @@ pub fn check_optimizer(config: &TrainConfig) -> crate::error::Result<()> {
         "this run's optimizer is unknown to this server (made by a newer FOLO): no folo train command here repeats it",
     )
     .hint("use the CLI of the FOLO version that made the run, or start a new run with --optimizer auto, sgd, adamw or musgd"))
+}
+
+/// Refuses (`invalid_config`) the command of a LoRA run without `--weights`: LoRA adapts a pretrained model, and the
+/// server does not know which one a continued checkpoint started from.
+fn check_lora(cmd: &CliCommand) -> crate::error::Result<()> {
+    let lora = cmd.argv.windows(2).any(|w| w[0] == "--set" && w[1].starts_with("lora_rank="));
+    if !lora || starts_from_weights(cmd) {
+        return Ok(());
+    }
+    Err(crate::error::Error::invalid_config(
+        "this run continued a LoRA checkpoint, and this server does not know its pretrained weights: no folo train command here repeats it",
+    )
+    .hint("run folo train with --weights <the original weights> and the run's lora_* settings, or continue the checkpoint again"))
 }
 
 fn recorded_train(run_dir: &std::path::Path) -> Option<serde_json::Value> {
@@ -390,8 +467,54 @@ pub fn with_arch(mut cmd: CliCommand, arch: Option<&str>) -> CliCommand {
     cmd
 }
 
-/// `cmd` with `--set` pins for any unified training-recipe field whose recorded value in `run_dir` differs
-/// from what a fresh run with `(config, arch)` would take (`docs/MODEL.md` §11.5).
+/// Recorded settings that [`with_recorded_v2_recipe`] does not pin.
+const NOT_PINNED: [&str; 24] = [
+    // The flags of `train_command` that `with_recorded_flags` sets, and the ones of this run.
+    "name",
+    "dataset",
+    "data_format",
+    "arch",
+    "epochs",
+    "batch",
+    "imgsz",
+    "device",
+    "optimizer",
+    "lr0",
+    "amp",
+    "head",
+    "seed",
+    // The other `with_*` functions.
+    "auto_rule",
+    "transfer",
+    "warmup_floor",
+    "ema_run_fraction",
+    "distill",
+    "auto_batch",
+    "auto_batch_target",
+    // The machine's, and where its records go (a webhook's address can hold a secret).
+    "workers",
+    "trackers",
+    // Notes on how another setting was chosen.
+    "weight_decay_explicit",
+    "backbone_lr_explicit",
+];
+
+/// Appends each setting of `run` that differs in `new`, nested ones with dotted keys. A key that `run` leaves out is at
+/// its default there, and so it is in `new`: the API cannot set any of those.
+fn changed_settings(parent: &str, run: &Value, new: &Value, changed: &mut Vec<(String, Value)>) {
+    for (k, v) in run.as_object().into_iter().flatten() {
+        let key = format!("{parent}{k}");
+        match new.get(k) {
+            _ if NOT_PINNED.contains(&key.as_str()) => {}
+            Some(n) if n == v => {}
+            Some(n) if n.is_object() && v.is_object() => changed_settings(&format!("{key}."), v, n, changed),
+            _ => changed.push((key, v.clone())),
+        }
+    }
+}
+
+/// `cmd` with `--set` for each setting recorded in `run_dir` that a new run with `(config, arch)` would not take
+/// (`docs/MODEL.md` §11.5). It compares the whole configs, so it also covers settings added later.
 pub fn with_recorded_v2_recipe(
     mut cmd: CliCommand,
     config: &TrainConfig,
@@ -402,95 +525,57 @@ pub fn with_recorded_v2_recipe(
     let Some(train_val) = recorded_train(run_dir) else { return cmd };
     let Ok(r) = serde_json::from_value::<folo_vision::TrainConfig>(train_val) else { return cmd };
     let Ok(d) = folo_vision::TrainConfig::from_api_with_arch(config, Some(arch)) else { return cmd };
-    let mut set = |k: &str, v: String| cmd.argv.extend(["--set".to_string(), format!("{k}={v}")]);
-    macro_rules! pin {
-        () => {};
-        (eq $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b { set($k, $a.to_string()); } pin!($($rest)*); };
-        (str $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b { set($k, $a.as_str().to_string()); } pin!($($rest)*); };
-        (eps $k:literal => $a:expr, $b:expr, $tol:expr; $($rest:tt)*) => { if ($a - $b).abs() > $tol { set($k, $a.to_string()); } pin!($($rest)*); };
-        (serde $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b && let Ok(v) = serde_json::to_value($a) && let Some(s) = v.as_str() { set($k, s.to_string()); } pin!($($rest)*); };
-        (opt $k:literal => $a:expr, $b:expr; $($rest:tt)*) => { if $a != $b && let Some(v) = $a { set($k, v.to_string()); } pin!($($rest)*); };
-    }
-    pin!(
-        str "musgd.geo" => r.musgd.geo, d.musgd.geo; eq "loss.tal.eps_free" => r.loss.tal.eps_free, d.loss.tal.eps_free;
-        eps "loss.tal.stal_min_px" => r.loss.tal.stal_min_px, d.loss.tal.stal_min_px, 1e-6;
-        serde "loss.box_loss" => r.loss.box_loss, d.loss.box_loss; eq "loss.box_gain" => r.loss.box_gain, d.loss.box_gain;
-        eps "loss.mal_gamma" => r.loss.mal_gamma, d.loss.mal_gamma, 1e-6;
-        eps "loss.dfl_ot_weight" => r.loss.dfl_ot_weight, d.loss.dfl_ot_weight, 1e-6;
-        eps "loss.golsd_weight" => r.loss.golsd_weight, d.loss.golsd_weight, 1e-6;
-        eq "decoupled_wd" => r.decoupled_wd, d.decoupled_wd; eq "cautious_wd" => r.cautious_wd, d.cautious_wd;
-    );
-    if (r.weight_decay - d.weight_decay).abs() > 1e-12
-        || (r.uses_auto_vit() && r.weight_decay_explicit && r.wd_eff.is_none())
-    {
-        set("weight_decay", r.weight_decay.to_string());
-    }
-    pin!(
-        opt "wd_eff" => r.wd_eff, d.wd_eff; str "lr_schedule" => r.lr_schedule, d.lr_schedule;
-        eq "cos_lr" => r.cos_lr, d.cos_lr; eq "patience" => r.patience, d.patience;
-        eps "lrf" => r.lrf, d.lrf, 1e-12; eps "warmup_epochs" => r.warmup_epochs, d.warmup_epochs, 1e-12;
-        eps "wsd_decay_fraction" => r.wsd_decay_fraction, d.wsd_decay_fraction, 1e-12; serde "wsd_tail" => r.wsd_tail, d.wsd_tail;
-        eq "restarts_cycles" => r.restarts_cycles, d.restarts_cycles; eps "multi_scale" => r.multi_scale, d.multi_scale, 1e-6;
-        eq "multi_scale_interval" => r.multi_scale_interval, d.multi_scale_interval;
-        eq "keep_last_epochs" => r.keep_last_epochs, d.keep_last_epochs;
-        serde "ema_mode" => r.ema_mode, d.ema_mode;
-        eq "ema_bn_recalibrate_batches" => r.ema_bn_recalibrate_batches, d.ema_bn_recalibrate_batches;
-        opt "augment.scale_min" => r.augment.scale_min, d.augment.scale_min;
-        opt "augment.scale_max" => r.augment.scale_max, d.augment.scale_max;
-        eq "augment.decay_epochs" => r.augment.decay_epochs, d.augment.decay_epochs;
-    );
-    if (r.backbone_lr_scale - d.backbone_lr_scale).abs() > 1e-12
-        || (r.uses_auto_vit() && r.backbone_lr_explicit)
-    {
-        set("backbone_lr_scale", r.backbone_lr_scale.to_string());
-    }
-    if (r.backbone_layer_decay - d.backbone_layer_decay).abs() > 1e-12
-        || (r.uses_auto_vit() && r.backbone_lr_explicit)
-    {
-        set("backbone_layer_decay", r.backbone_layer_decay.to_string());
-    }
+    // Through text, so that an `f32` keeps its shortest decimal form.
+    let json = |c: &folo_vision::TrainConfig| {
+        serde_json::to_string(c).and_then(|s| serde_json::from_str::<Value>(&s)).expect("configs serialize")
+    };
+    let mut pins = Vec::new();
+    changed_settings("", &json(&r), &json(&d), &mut pins);
+
+    let from_weights = starts_from_weights(&cmd);
+    // Rule 7 replaces an untouched default, also the old one. A pin would turn it into a choice.
+    let same_vit_decay = r.uses_auto_vit() && !r.weight_decay_explicit && {
+        let new = folo_vision::TrainConfig { weight_decay: d.weight_decay, ..r.clone() };
+        new.resolved_train(1, 1).weight_decay == r.resolved_train(1, 1).weight_decay
+    };
     // The swarm API can only obtain compact_box or cls_channels from the registered weights.
     // Reusing those weights reproduces the choice without an unsupported --set.
     let swarm_weights = config.weights.is_some() && config.compute.as_ref().is_some_and(|c| c.swarm_size > 1);
-    if !(r.compact_box == Some(true) && swarm_weights) {
-        pin!(opt "compact_box" => r.compact_box, d.compact_box;);
-    }
-    if !(r.cls_channels.is_some() && swarm_weights) {
-        pin!(opt "cls_channels" => r.cls_channels, d.cls_channels;);
-    }
-    pin!(
-        opt "v2_plus" => r.v2_plus, d.v2_plus; opt "v2_iou_head" => r.v2_iou_head, d.v2_iou_head;
-        opt "v2_spd_stem" => r.v2_spd_stem, d.v2_spd_stem; opt "v2_fullpad" => r.v2_fullpad, d.v2_fullpad;
-        opt "v2_fdr_loops" => r.v2_fdr_loops, d.v2_fdr_loops; opt "v2_mhc_neck" => r.v2_mhc_neck, d.v2_mhc_neck;
-        opt "v2_wide_p5" => r.v2_wide_p5, d.v2_wide_p5; opt "v2_spatial_pe" => r.v2_spatial_pe, d.v2_spatial_pe;
-        opt "v2_area_attn" => r.v2_area_attn, d.v2_area_attn; opt "v2_aifi_layers" => r.v2_aifi_layers, d.v2_aifi_layers;
-        opt "v2_fdr_cls_ctx" => r.v2_fdr_cls_ctx, d.v2_fdr_cls_ctx;
-        opt "v2_fdr_edge_sample" => r.v2_fdr_edge_sample, d.v2_fdr_edge_sample;
-        opt "v2_vit_backbone" => &r.v2_vit_backbone, &d.v2_vit_backbone;
-        opt "v2_convnext_backbone" => &r.v2_convnext_backbone, &d.v2_convnext_backbone;
-        opt "v2_sta_rich" => r.v2_sta_rich, d.v2_sta_rich;
-        opt "v2_sparse_refine_k" => r.v2_sparse_refine_k, d.v2_sparse_refine_k;
-        opt "v2_sparse_refine_layers" => r.v2_sparse_refine_layers, d.v2_sparse_refine_layers;
-        opt "v2_sparse_refine_iter" => r.v2_sparse_refine_iter, d.v2_sparse_refine_iter;
-        eq "grad_checkpoint" => r.grad_checkpoint, d.grad_checkpoint;
-        eq "sparse_aux_gain" => r.sparse_aux_gain, d.sparse_aux_gain;
-        eq "sparse_cdn_gain" => r.sparse_cdn_gain, d.sparse_cdn_gain;
-        eq "sparse_cdn_groups" => r.sparse_cdn_groups, d.sparse_cdn_groups;
-        eq "lora_rank" => r.lora_rank, d.lora_rank;
-    );
-    if r.lora_rank > 0 {
-        pin!(
-            eq "lora_alpha" => r.lora_alpha, d.lora_alpha; eq "lora_train_bn" => r.lora_train_bn, d.lora_train_bn;
-            eq "lora_save_adapter" => r.lora_save_adapter, d.lora_save_adapter;
-        );
-        if r.lora_target != d.lora_target
-            && let Ok(target) = serde_json::to_string(&r.lora_target)
-        {
-            set("lora_target", target);
+    // From rule 5 on, `auto` ignores these from scratch, and `with_transfer` pins them for a transfer without weights.
+    let own_musgd = r.optimizer != OptimizerChoice::Auto || r.auto_rule < 5 || from_weights;
+    pins.retain(|(key, _)| match key.as_str() {
+        "compact_box" => !(r.compact_box == Some(true) && swarm_weights),
+        "cls_channels" => !swarm_weights,
+        // A run takes it from its weights, as the API cannot set it. Without weights, 0 is the default.
+        "dfl_margin" => !from_weights && r.dfl_margin != Some(0),
+        "weight_decay" => !same_vit_decay,
+        "musgd.muon" | "musgd.sgd" => own_musgd,
+        // Auto-batch sized it for that machine.
+        "val_batch" => !r.auto_batch,
+        // These act on the weights that a run starts from.
+        k if k.starts_with("transfer_") => from_weights,
+        k => r.lora_rank > 0 || !k.starts_with("lora_"),
+    });
+    // Rule 7 replaces the defaults of these for a ViT or ConvNeXt backbone, so a chosen default needs a pin too.
+    if r.uses_auto_vit() {
+        for (key, v, chosen) in [
+            ("weight_decay", r.weight_decay, r.weight_decay_explicit && r.wd_eff.is_none()),
+            ("backbone_lr_scale", r.backbone_lr_scale, r.backbone_lr_explicit),
+            ("backbone_layer_decay", r.backbone_layer_decay, r.backbone_lr_explicit),
+        ] {
+            if chosen && pins.iter().all(|(k, _)| k != key) {
+                pins.push((key.into(), v.into()));
+            }
         }
     }
-    cmd.cli = shell_join(&cmd.argv);
-    cmd
+    for (key, v) in pins {
+        match v {
+            Value::String(s) => push_set(&mut cmd, &key, s),
+            Value::Number(n) if n.is_f64() => push_set(&mut cmd, &key, n.as_f64().unwrap_or_default()),
+            v => push_set(&mut cmd, &key, v),
+        }
+    }
+    refresh_cli(cmd)
 }
 
 /// Auto-batch sizing recorded in a run's `config.json` / checkpoint (`auto_batch`, `auto_batch_target`).

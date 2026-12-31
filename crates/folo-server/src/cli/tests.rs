@@ -1,3 +1,5 @@
+//! Unit tests of the `folo train` command of a run.
+
 use super::*;
 use folo_test_support::TestDir;
 use serde_json::json;
@@ -10,7 +12,7 @@ fn write_cfg(dir: &std::path::Path, train: serde_json::Value) {
 }
 
 #[test]
-fn swarm_command_inherits_compact_head_from_registered_weights() {
+fn swarm_command_inherits_the_head_of_registered_weights() {
     let dir = TestDir::new("cli-compact-swarm");
     let mut c: TrainConfig = serde_json::from_value(json!({
         "dataset_id":"ds_1", "weights":"m_1",
@@ -21,18 +23,25 @@ fn swarm_command_inherits_compact_head_from_registered_weights() {
     let mut recorded = folo_vision::TrainConfig::from_api_with_arch(&c, arch).unwrap();
     recorded.compact_box = Some(true);
     recorded.cls_channels = Some(80);
-    write_cfg(&dir, serde_json::to_value(recorded).unwrap());
     let recipe = |c: &TrainConfig| {
         let base = train_command(c, "/data", DatasetFormat::Auto, None);
         with_recorded_v2_recipe(base, c, arch, &dir)
     };
-    let cmd = with_swarm_options(recipe(&c), &c, arch, None).unwrap();
-    assert!(cmd.cli.contains("--weights m_1"));
-    assert!(!cmd.cli.contains("--set"));
-    c.weights = None;
-    let without_weights = recipe(&c).cli;
-    assert!(without_weights.contains("compact_box=true"));
-    assert!(without_weights.contains("cls_channels=80"));
+    // Every run from weights records their DFL margin, 0 for most.
+    for margin in [0, 2] {
+        recorded.dfl_margin = Some(margin);
+        write_cfg(&dir, serde_json::to_value(&recorded).unwrap());
+        c.weights = Some("m_1".into());
+        let cmd = with_swarm_options(recipe(&c), &c, arch, None).unwrap();
+        assert!(cmd.cli.contains("--weights m_1"));
+        assert!(!cmd.cli.contains("--set"), "{}", cmd.cli);
+        c.weights = None;
+        let without_weights = recipe(&c).cli;
+        assert!(without_weights.contains("compact_box=true"));
+        assert!(without_weights.contains("cls_channels=80"));
+        assert_eq!(without_weights.contains("dfl_margin=2"), margin == 2);
+        assert!(!without_weights.contains("dfl_margin=0"));
+    }
 }
 
 #[test]
@@ -253,6 +262,102 @@ fn recorded_pins_and_checkpoint_fallback() {
     assert_eq!((recorded_auto_rule(&ckpt_dir), recorded_warmup_floor(&ckpt_dir)), (Some(3), Some(50)));
 }
 
+// folo-cli's tests change every recorded setting and parse the command.
+#[test]
+fn recorded_settings_are_pinned_where_they_count() {
+    let dir = TestDir::new("cli-recorded-settings");
+    let c = cfg();
+    let pins = |weights: Option<&str>, change: &dyn Fn(&mut folo_vision::TrainConfig)| {
+        let mut run = folo_vision::TrainConfig::for_arch("folo-n");
+        change(&mut run);
+        write_cfg(&dir, serde_json::to_value(run).unwrap());
+        let base = train_command(&c, "D:/coco", DatasetFormat::Coco, weights);
+        let cmd = with_recorded_v2_recipe(base.clone(), &c, None, &dir);
+        assert_eq!(cmd.cli, shell_join(&cmd.argv));
+        cmd.argv[base.argv.len()..].iter().filter(|a| *a != "--set").cloned().collect::<Vec<_>>()
+    };
+    let set = |r: &mut folo_vision::TrainConfig| {
+        (r.nbs, r.clip_grad_norm, r.augment.degrees, r.loss.cls_gain) = (16, 1.0, 5.0, 0.7);
+    };
+    let want = ["nbs=16", "clip_grad_norm=1", "augment.degrees=5", "loss.cls_gain=0.7"];
+    assert_eq!(pins(None, &set), want);
+
+    // `auto` ignores the MuSGD weights from scratch since rule 5.
+    let musgd = |rule| {
+        move |r: &mut folo_vision::TrainConfig| (r.auto_rule, r.musgd.muon, r.musgd.sgd) = (rule, 0.3, 0.7)
+    };
+    let muon = ["musgd.muon=0.3", "musgd.sgd=0.7"];
+    assert!(pins(None, &musgd(5)).is_empty());
+    assert_eq!(pins(Some("folo-n"), &musgd(5)), muon);
+    assert_eq!(pins(None, &musgd(4)), muon);
+
+    // Auto-batch chose this validation batch for the machine of the run.
+    assert!(pins(None, &|r| (r.auto_batch, r.val_batch) = (true, 48)).is_empty());
+    assert_eq!(pins(None, &|r| r.val_batch = 48), ["val_batch=48"]);
+    assert!(
+        pins(None, &|r| (r.workers, r.trackers.webhook) = (99, Some("http://h/secret".into()))).is_empty()
+    );
+}
+
+#[test]
+fn settings_that_act_on_weights_need_them() {
+    let dir = TestDir::new("cli-weights-settings");
+    let mut c = cfg();
+    let command_of = |c: &TrainConfig, weights, run: &folo_vision::TrainConfig| {
+        write_cfg(&dir, serde_json::to_value(run).unwrap());
+        run_command(c, &dir, "data", DatasetFormat::Auto, weights, Some("folo-n"), None)
+    };
+    let command = |weights, run: &folo_vision::TrainConfig| command_of(&cfg(), weights, run);
+    let mut run = folo_vision::TrainConfig::for_arch("folo-n");
+    (run.transfer_bias_lr_cap, run.transfer_match_classes) = (Some(0.05), true);
+    assert_eq!(command(None, &run).unwrap().cli, "folo train --data data");
+    let cmd = command(Some("folo-n"), &run).unwrap();
+    assert!(cmd.cli.contains("transfer_bias_lr_cap=0.05") && cmd.cli.contains("transfer_match_classes=true"));
+
+    // The trainer refuses LoRA without weights. A name is not a setting.
+    c.name = "lora_rank=4".into();
+    assert!(command_of(&c, None, &run).unwrap().cli.ends_with("--name lora_rank=4"));
+    run.lora_rank = 4;
+    let e = command(None, &run).unwrap_err().body;
+    assert!(e.code == "invalid_config" && e.message.contains("LoRA"), "{e:?}");
+    assert!(command(Some("folo-n"), &run).unwrap().cli.contains("--set lora_rank=4"));
+}
+
+// The API config of a run that continued a checkpoint can differ from what it trained with.
+#[test]
+fn recorded_flags_replace_the_api_config() {
+    let dir = TestDir::new("cli-recorded-flags");
+    let mut c = cfg();
+    (c.name, c.device, c.batch, c.patience) = ("again".into(), "gpu:1".into(), 24, Some(5));
+    let mut run = folo_vision::TrainConfig::for_arch("folo-s");
+    (run.epochs, run.batch, run.imgsz, run.seed, run.device) = (30, 8, 320, 42, "cpu".into());
+    (run.head, run.augment.translate) = (folo_vision::model::HeadMode::O2o, 0.0);
+    let command = |c: &TrainConfig, run: &folo_vision::TrainConfig, auto_batch| {
+        write_cfg(&dir, serde_json::to_value(run).unwrap());
+        run_command(c, &dir, "data", DatasetFormat::Auto, None, Some(&run.arch), auto_batch).unwrap().cli
+    };
+    assert_eq!(
+        command(&c, &run, None),
+        "folo train --data data --model folo-s --name again --epochs 30 --batch 8 --imgsz 320 --device gpu:1 --seed 42 \
+         --head o2o --translate 0"
+    );
+
+    // Auto-batch starts from the requested batch, not from the one it chose.
+    run.auto_batch = true;
+    let on = crate::store::AutoBatchOptions { enabled: true, target_utilization: None };
+    let cli = command(&c, &run, Some(on));
+    assert!(cli.contains("--batch 24") && cli.ends_with("--set auto_batch=true"), "{cli}");
+
+    // An optimizer of a newer FOLO is refused, also for a swarm.
+    let swarm = json!({ "connection_id": "cc_1", "offer_id": "L4", "swarm_size": 2 });
+    for compute in [None, serde_json::from_value(swarm).unwrap()] {
+        c.compute = compute;
+        write_cfg(&dir, json!({ "optimizer": "new-opt" }));
+        let cmd = run_command(&c, &dir, "data", DatasetFormat::Auto, None, None, None);
+        assert!(cmd.unwrap_err().body.message.contains("optimizer is unknown"));
+    }
+}
+
 #[test]
 fn folo2_recorded_recipe_pins_only_legacy_differences() {
     let dir = TestDir::new("cli-folo2-recipe");
@@ -292,9 +397,9 @@ fn folo2_recorded_recipe_pins_only_legacy_differences() {
             &[
                 "lora_rank=4",
                 "lora_alpha=8",
+                "lora_target=all_conv1x1",
                 "lora_train_bn=true",
                 "lora_save_adapter=false",
-                r#"lora_target="all_conv1x1""#,
             ],
         ),
     ] {
