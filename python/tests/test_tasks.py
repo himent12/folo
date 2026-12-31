@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy, ctypes, json, pickle, unittest
-from typing import Any, List, Sequence, Set, Tuple
+from typing import Any, List, Optional, Sequence, Set, Tuple
 from unittest import mock
 
 import _helpers
@@ -44,7 +44,7 @@ def segments(polygons: bool = True, count: int = 3) -> folo.SegmentResult:
     table, dets = (CFoloMask * max(1, count))(*masks), (CFoloDetection * max(1, count))(*(CFoloDetection(*box) for box in BOXES[:count]))
     text = _report([{"polygons": p} if polygons else {} for p in POLYGONS[:count]])
     native = CFoloSegmentResult(16, 8, dets, table, count, ctypes.addressof(data) if pixels else None, len(pixels), 0, CFoloTiming(1.0, 2.0, 0.5, 3.5), text)
-    return _decode.decode_segments(_decode.SEGMENT_RESULT.unpack_from(native), CLASSES)
+    return _decode.decode_segments(_decode.SEGMENT_RESULT.unpack_from(native), CLASSES, polygons)
 
 
 def poses(shape: Tuple[int, int] = (2, 3), stride: int = 3) -> folo.PoseResult:
@@ -52,6 +52,13 @@ def poses(shape: Tuple[int, int] = (2, 3), stride: int = 3) -> folo.PoseResult:
     floats, dets = (ctypes.c_float * len(values))(*values), (CFoloDetection * 3)(*(CFoloDetection(*box) for box in BOXES))
     native = CFoloPoseResult(16, 8, dets, 3, floats, 2, stride, CFoloTiming(1.0, 2.0, 0.5, 3.5), _report([{}] * 3, kpt_count=2))
     return _decode.decode_poses(_decode.POSE_RESULT.unpack_from(native), CLASSES, shape)
+
+
+def _with(result: Any, **fields: object) -> Any:
+    """A copy of a result with other fields."""
+    other = copy.copy(result)
+    other.__dict__.update(fields)
+    return other
 
 
 def tracked(*boxes: Tuple[int, float, float]) -> folo.TrackResult:
@@ -89,7 +96,10 @@ class TestNativeResults(unittest.TestCase):
         self.assertEqual(result.polygons, want)
         self.assertIs(result.polygons, result.polygons)
         self.assertIsNone(segments(polygons=False).polygons)
-        self.assertEqual(segments(count=0).polygons, ())
+        # An image without objects says the same, though its report has no outlines either way.
+        self.assertEqual((segments(count=0).polygons, segments(polygons=False, count=0).polygons), ((), None))
+        by_hand = folo.SegmentResult(result.width, result.height, result.boxes, result.timing, "cpu", "f32", result.effective, masks=result.masks)
+        self.assertEqual((by_hand.polygons, len(folo.Results(by_hand, NAMES).summary())), (None, 3))
         self.assertEqual(pickle.loads(pickle.dumps(result)), result)
 
     def test_keypoints_keep_their_object(self) -> None:
@@ -132,6 +142,9 @@ class TestResults(unittest.TestCase):
         assert result.masks is not None
         self.assertEqual((len(result.masks), repr(result.masks)), (3, "Masks(3 masks, orig_shape=(8, 16))"))
         self.assertNotIn("polygons", result.summary()[0])
+        again = folo.Results(segments(polygons=False), NAMES).masks
+        self.assertEqual((result.masks, hash(result.masks)), (again, hash(again)))
+        self.assertNotEqual(result.masks, folo.Results(segments(), NAMES).masks)
         for use in (lambda: result.masks.xy, lambda: result.masks.xyn, lambda: result.save_txt("never.txt")):
             with self.assertRaisesRegex(ValueError, "polygons=False"): use()
 
@@ -156,14 +169,46 @@ class TestResults(unittest.TestCase):
         none = folo.Results(segments(), NAMES, tracks=folo.TrackResult(1, 0, 0, ()))
         self.assertEqual((len(none.masks), none.masks.xy, none.summary()), (0, (), []))  # type: ignore[arg-type,union-attr]
 
-    def test_detections_with_the_same_score_go_to_the_closest_track(self) -> None:
+    def test_an_image_without_objects_or_tracks(self) -> None:
+        nothing = folo.TrackResult(1, 0, 0, ())
+        without_outlines = folo.Results(segments(polygons=False), NAMES, tracks=nothing).masks
+        assert without_outlines is not None
+        self.assertEqual((len(without_outlines), repr(without_outlines), bool(without_outlines)), (0, "Masks(0 masks, orig_shape=(8, 16))", False))
+        tmp = _helpers.make_temp_dir("task-empty"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        self.assertEqual(open(folo.Results(segments(polygons=False), NAMES, tracks=nothing).save_txt(tmp / "a.txt")).read(), "")
+        empty = [folo.Results(poses(shape), NAMES, tracks=nothing).keypoints for shape in ((2, 3), (2, 2))]
+        none = [folo.Results(_with(poses(shape), boxes=(), keypoints=()), NAMES).keypoints for shape in ((2, 3), (2, 2))]
+        self.assertEqual([len(k) for k in empty + none if k is not None], [0] * 4)
+        if (np := _helpers.optional_import("numpy")) is not None:
+            self.assertEqual(without_outlines.numpy().shape, (0, 8, 16))
+            self.assertEqual([k.numpy().shape for k in empty + none if k is not None], [(0, 2, 3), (0, 2, 2)] * 2)
+            found = folo.Results(poses(), NAMES).keypoints
+            self.assertEqual(np.concatenate([k.numpy() for k in (empty[0], found, none[0]) if k is not None]).shape, (3, 2, 3))
+
+    def test_tracks_that_only_got_boxes(self) -> None:
         def box(x: float, conf: float = 0.5, class_id: int = 0) -> folo.DetectionBox: return folo.DetectionBox(x, 0.0, x + 10, 10.0, conf, class_id)
-        found = [box(0.0), box(4.0), box(30.0), box(30.0, class_id=1), box(30.0, 0.25)]
-        self.assertEqual(_detections_of([box(29.0), box(3.5), box(3.0), box(31.0, class_id=1), box(0.0, 0.25)], found), [2, 1, 0, 3, 4])
-        # A box that no detection explains, such as one that the caller made up.
-        self.assertEqual(_detections_of([box(0.0, 0.75), box(0.0)], found), [None, 0])
-        made_up = folo.Results(segments(), NAMES, tracks=folo.TrackResult(1, 1, 0, (box(0.0, 0.75),)))
-        self.assertEqual((made_up.masks.data[0].area, made_up.masks.xy), (0, ((),)))  # type: ignore[union-attr]
+        def rows(*tracks: folo.DetectionBox) -> List[Optional[int]]: return _detections_of(folo.TrackResult(1, len(tracks), 0, tracks), found)
+        found = [box(0.0), box(4.0), box(30.0, class_id=1), box(30.0, 0.25)]
+        self.assertEqual(rows(box(31.0, class_id=1), box(0.0, 0.25)), [2, 3])
+        # Two detections have this class and score, and no detection has the other: better no mask than one of another object.
+        self.assertEqual(rows(box(0.0), box(0.0, 0.75)), [None, None])
+
+    def test_a_track_that_no_detection_explains(self) -> None:
+        tracks = tracked((0, 1, 0.0), (1, 2, 0.0))
+        tracks.tracks[1].__dict__["conf"] = 0.75
+        masks, points, plain = (folo.Results(r, NAMES, tracks=tracks) for r in (segments(), poses(), poses((2, 2))))
+        self.assertEqual((masks.masks.data[1].area, masks.masks.xy[1]), (0, ()))  # type: ignore[union-attr]
+        self.assertEqual((points.keypoints.data[1], plain.keypoints.data[1]), ([(0.0, 0.0, 0.0)] * 2, []))  # type: ignore[union-attr]
+        tmp = _helpers.make_temp_dir("task-made-up"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        for result, ends in ((masks, ["1"]), (points, ["0 0 0 1", "0 0 0 0 0 0 2"]), (plain, ["1"])):
+            lines = open(result.save_txt(tmp / "a.txt")).read().splitlines()
+            self.assertEqual([line.endswith(end) for line, end in zip(lines, ends)], [True] * len(ends), lines)
+            self.assertEqual(len(lines), len(ends))
+        if _helpers.optional_import("numpy") is not None:
+            for result, k in ((points, 3), (plain, 2)):
+                array = result.keypoints.numpy()  # type: ignore[union-attr]
+                self.assertEqual((array.shape, array[0, 0].tolist()), ((2, 2, k), list(POINTS[0][0][:k])))
+                self.assertEqual(bool((array[1] != array[1]).all()), k == 2)
 
     def test_summary_has_outlines_and_keypoints(self) -> None:
         rows = folo.Results(segments(), NAMES).summary()
@@ -186,6 +231,8 @@ class TestResults(unittest.TestCase):
         self.assertTrue((tmp / "pose2.txt").read_text().startswith("0 0.437500 0.312500 0.625000 0.375000 0.187500 0.250000 0.687500 0.375000\n"))
         folo.Results(poses(), NAMES).save_txt(tmp / "pose.txt")
         self.assertTrue((tmp / "pose.txt").read_text().splitlines()[0].endswith(" 0.187500 0.250000 2 0 0 0"))
+        folo.Results(_with(poses(), keypoints=(((-1.0, 9.0, 1.0), (17.0, 4.0, 1.0)),) * 3), NAMES).save_txt(tmp / "pose.txt")
+        self.assertTrue((tmp / "pose.txt").read_text().splitlines()[0].endswith(" 0.000000 1.000000 2 1.000000 0.500000 2"))
 
     def test_plot_draws_masks_and_skeletons(self) -> None:
         if (Image := _helpers.optional_import("PIL.Image")) is None: self.skipTest("Pillow not installed")
@@ -351,7 +398,8 @@ class TestRealTaskModels(unittest.TestCase):
             looser = model.predict(self.frame, **{**options, "mask_threshold": 0.0, "polygons": False})
             self.assertEqual((looser.effective.mask_threshold, looser.polygons), (0.0, None))
             self.assertGreater(sum(m.area for m in looser.masks), sum(m.area for m in result.masks))
-            self.assertEqual(len(model.predict(self.frame, conf=1.0).masks), 0)
+            nothing = [model.predict(self.frame, conf=1.0, polygons=polygons) for polygons in (False, True)]
+            self.assertEqual([(len(n.masks), n.polygons) for n in nothing], [(0, None), (0, ())])
             for bad in ({"nms_kind": "soft_linear"}, {"mask_threshold": 2.0}, {"polygons": 1}, {"bgr": "yes"}):
                 with self.subTest(bad), self.assertRaises(FoloInvalidConfigError): model.predict(self.frame, **bad)
             with self.assertRaises(FoloInvalidImageError): model.predict((b"12", 1, 1))

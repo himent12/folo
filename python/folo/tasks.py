@@ -74,7 +74,7 @@ class Segmenter(_TaskModel):
             mask_threshold=mask_threshold, polygons=_require_bool(polygons, name="polygons"),
         )
         classes = self._info.classes
-        return self._run(source, options, bgr, lambda found: decode_segments(found, classes))
+        return self._run(source, options, bgr, lambda found: decode_segments(found, classes, polygons))
 
 
 class PoseEstimator(_TaskModel):

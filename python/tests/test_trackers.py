@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import random, sys, unittest
+import random, struct, sys, unittest
 from typing import Any, List, Sequence, Tuple
 from unittest import mock
 
 import _helpers
 import folo
+from folo._decode import DETECTION
 from folo._video import track_flags
 from folo.errors import FoloInvalidConfigError, FoloInvalidHandleError, FoloInvalidImageError, FoloMissingToolError
 from folo.model import _tracker_settings
+from folo.tracker import _tell_apart
 
 WIDTH, HEIGHT = 240, 180
 Boxes = Sequence[Tuple[float, float, float, float, float, int]]
@@ -74,6 +76,68 @@ class TestTrackerKinds(unittest.TestCase):
         for kind in ("BoT-SORT", "deepsort", "", None, 1, True, ["botsort"]):
             with self.subTest(kind), self.assertRaisesRegex(FoloInvalidConfigError, "bytetrack, botsort, ocsort"):
                 folo.Tracker(kind, lib="/nonexistent")  # type: ignore[arg-type]
+
+
+def with_points(*found: Tuple[float, float, float, float, float]) -> folo.PoseResult:
+    """Objects of one class. The only keypoint of each is its number."""
+    return folo.PoseResult(
+        200, 200, tuple(folo.DetectionBox(*box, 0) for box in found), folo.Timing(0, 0, 0, 0), "cpu", "f32", folo.EffectiveInference.from_dict({}),
+        keypoints=tuple(((float(i), 0.0, 1.0),) for i in range(len(found))), kpt_shape=(1, 3),
+    )
+
+
+class TestWhichDetectionATrackHas(unittest.TestCase):
+    def test_equal_scores_are_told_apart(self) -> None:
+        def after(score: float, steps: int) -> float: return FLOAT.unpack(INTEGER.pack(INTEGER.unpack(FLOAT.pack(score))[0] + steps))[0]
+        FLOAT, INTEGER = struct.Struct("=f"), struct.Struct("=I")
+        close = after(0.5, 1)
+        for given, want in (
+            # The trackers take the best first, then the lowest class, then the leftmost. That order has to stay.
+            ([(0.5, 0), (0.5, 0), (0.5, 1), (0.25, 0), (0.75, 1)], [after(0.5, 2), after(0.5, 1), 0.5, 0.25, 0.75]),
+            ([(0.5, 0), (0.5, 0), (close, 0)], [after(0.5, 1), 0.5, after(0.5, 2)]), ([(0.0, 0), (0.0, 0)], [after(0.0, 1), 0.0]),
+            ([(1.0, 1), (1.0, 0), (1.0, 0)], [after(1.0, -2), 1.0, after(1.0, -1)]), ([(0.5, 0), (0.25, 0)], [0.5, 0.25]), ([], []),
+        ):
+            found = [folo.DetectionBox(float(i), 0.0, 9.0, 9.0, *row) for i, row in enumerate(given)]
+            packed = [DETECTION.pack(*box.xyxy, box.conf, box.class_id) for box in found]
+            known, rows = _tell_apart(packed, found), [DETECTION.unpack(row) for row in packed]
+            with self.subTest(given):
+                self.assertEqual([row[4] for row in rows], want)
+                self.assertEqual([(*box.xyxy, box.class_id) for box in found], [(*row[:4], row[5]) for row in rows])
+                self.assertEqual([known[row[4]] for row in rows], found)
+
+    @_helpers.needs_library
+    def test_objects_with_equal_scores_keep_their_own_keypoints(self) -> None:
+        start = with_points((50, 50, 150, 150, 0.875), (120, 50, 150, 150, 0.875))
+        # Here the closest smoothed box is that of the other detection. A second score that no one shares shows what is right.
+        apart, tied = (with_points((75, 50, 160, 180, 0.875), (70, 70, 140, 190, score)) for score in (0.8125, 0.875))
+        for kind in ("bytetrack", "botsort", "ocsort"):
+            seen = []
+            for last in (apart, tied):
+                with folo.Tracker(kind, gmc=None if kind == "bytetrack" else "none") as tracker:
+                    for _ in range(3): tracker.update(start)
+                    tracks = tracker.update(last)
+                points = folo.Results(last, {0: "a"}, tracks=tracks).keypoints
+                assert points is not None
+                seen.append(([track.track_id for track in tracks], [track.xyxy for track in tracks], points.data))
+                self.assertEqual([track.conf for track in tracks], [last.boxes[int(rows[0][0])].conf for rows in points.data])
+            with folo.Tracker(kind, gmc=None if kind == "bytetrack" else "none") as tracker:  # Only the boxes, as they are.
+                for _ in range(3): tracker.update(start.boxes)
+                self.assertEqual(tracker.update(tied.boxes).tracks, tracks.tracks)
+            with self.subTest(kind):
+                self.assertEqual(seen[0], seen[1])
+                self.assertEqual(len(seen[0][0]), 2)
+
+    @_helpers.needs_library
+    def test_folo_offers_only_boxes_over_conf(self) -> None:
+        found = with_points((10, 10, 50, 50, 0.3), (60, 60, 90, 90, 0.9), (61, 100, 91, 130, 0.9))
+        model = object.__new__(folo.PoseEstimator)
+        folder = _helpers.make_temp_dir("tracker-over"); self.addCleanup(_helpers.remove_temp_dir, folder)
+        with mock.patch.object(folo.PoseEstimator, "predict", return_value=found), mock.patch.object(folo.PoseEstimator, "classes", ("a",)), \
+                mock.patch.object(folo.PoseEstimator, "info", folo.DetectorInfo.from_dict({"task": "pose", "classes": ["a"]})), \
+                mock.patch.object(folo.PoseEstimator, "close"), folo.Folo(_helpers.write_folo_header(folder / "m.folo", task="pose")) as whole:
+            whole._detector = model
+            result: Any = whole.track((bytes(200 * 200 * 3), 200, 200), conf=0.5)
+        self.assertEqual((sorted(rows[0][0] for rows in result.keypoints.data), result.boxes.conf), ([1.0, 2.0], [found.boxes[1].conf] * 2))
 
 
 @_helpers.needs_library

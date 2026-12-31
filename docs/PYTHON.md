@@ -565,8 +565,9 @@ For OpenCV, pass the frame as it is: `det.predict(frame, bgr=True)`. The library
 nothing is swapped or copied, for whole frames and for crops.
 
 **Do not change a borrowed image until the call returns**, also not from another thread. The SDK reads a copy of arrays
-and views whose pixels are not next to each other in a row, such as `img[:, ::-1]`, of read-only `memoryview`s unless NumPy
-is imported, and of Pillow images as the table says. Everything else is borrowed:
+and views whose pixels are not next to each other in a row, such as `img[:, ::-1]`, of masked arrays (with their fill
+value), of read-only `memoryview`s unless NumPy is imported, and of Pillow images as the table says. Everything else is
+borrowed:
 
 - in `predict` and `profile`, always.
 - in `predict_batch`, when you pass a list or tuple of only paths, NumPy arrays, Pillow's own image types, `ImageInput`s

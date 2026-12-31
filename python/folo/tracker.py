@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import struct
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
+from dataclasses import replace
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ._decode import DETECTION, decode_tracks
 from ._ffi import (
@@ -13,10 +14,11 @@ from ._ffi import (
 )
 from ._images import FileImageSource, MemoryImageSource, normalize_source
 from .errors import _invalid_config
-from .types import DetectionBox, PredictionResult, TrackResult
+from .types import DetectionBox, PoseResult, PredictionResult, SegmentResult, TrackResult
 
 #: The trackers by name, with their ``FoloTrackerKind``.
 _KINDS = {"bytetrack": 0, "botsort": 1, "ocsort": 2}
+_FLOAT, _FLOAT_BITS = struct.Struct("=f"), struct.Struct("=I")
 DetectionInput = Union[DetectionBox, Tuple[float, float, float, float, float, int], Mapping[str, Any]]
 
 
@@ -65,6 +67,37 @@ def _coerce_detection(item: Any, names: Dict[int, str]) -> CFoloDetection:
     if name:
         names[det.class_id] = name
     return det
+
+
+def _tell_apart(packed: List[bytes], boxes: Sequence[DetectionBox]) -> Dict[float, DetectionBox]:
+    """The detections by their scores, which a track repeats from the one that it was matched to.
+
+    Where scores are equal, those in ``packed`` move apart by the smallest step there is, 0.00000006 or less. They go up,
+    so that no threshold turns one away, or down from 1. Their order stays the one in which the trackers sort them.
+    """
+    rows = [DETECTION.unpack(row) for row in packed]
+    if len({row[4] for row in rows}) < len(rows):
+        # Trackers take the best first, then the lowest class and corners. Next to each other as floats is as integers too.
+        order = sorted((i for i, row in enumerate(rows) if row[4] >= 0), key=lambda i: (-rows[i][4], rows[i][5], rows[i][:4]))
+        bits = {i: _FLOAT_BITS.unpack(_FLOAT.pack(rows[i][4]))[0] for i in order}
+        least, most = 0, max(_FLOAT_BITS.unpack(_FLOAT.pack(1.0))[0], *bits.values())
+        for i in reversed(order):
+            bits[i] = max(bits[i], least)
+            least = bits[i] + 1
+        for i in order:
+            bits[i] = min(bits[i], most)
+            most = bits[i] - 1
+            rows[i] = (*rows[i][:4], _FLOAT.unpack(_FLOAT_BITS.pack(bits[i]))[0], rows[i][5])
+            packed[i] = DETECTION.pack(*rows[i])
+    return {row[4]: box for row, box in zip(rows, boxes)}
+
+
+def _matched(result: TrackResult, known: Mapping[float, DetectionBox]) -> TrackResult:
+    """The tracks with the scores that their detections really have. ``Results`` finds those in ``_matched``."""
+    found = tuple(known.get(track.conf) for track in result.tracks)
+    tracks = tuple(track if box is None or box.conf == track.conf else replace(track, conf=box.conf) for track, box in zip(result.tracks, found))
+    result.__dict__.update(tracks=tracks, _matched=found)
+    return result
 
 
 def tracker_kind(kind: Any) -> str:
@@ -164,6 +197,8 @@ class Tracker(_NativeHandle):
         known = class_names if class_names is not None else detections.class_names if isinstance(detections, PredictionResult) else ()
         frame_names: Dict[int, str] = {}
         packed = [_pack_detection(item, frame_names) for item in items]
+        # Which mask or keypoints a track has depends on its detection. The library does not say which one that is.
+        apart = _tell_apart(packed, detections.boxes) if isinstance(detections, (SegmentResult, PoseResult)) else None
         image = self._frame(frame, bgr, detections)
 
         with self._lock:
@@ -177,10 +212,11 @@ class Tracker(_NativeHandle):
                 rc = self._lib.folo_tracker_update_pixels(handle, arr, count, ctypes.byref(image.to_c_view()), ctypes.byref(tracks_ptr))
             try:
                 tl = self._lib._checked_result(rc, tracks_ptr, "tracker update")
-                return decode_tracks(
+                result = decode_tracks(
                     ctypes.cast(tl.tracks, ctypes.c_void_p).value or 0, tl.count, tl.frame_id, tl.json or b"{}",
                     lambda class_id: self._resolve_class_name(class_id, class_names), known,
                 )
+                return result if apart is None else _matched(result, apart)
             finally:
                 if tracks_ptr:
                     self._lib.folo_track_list_free(tracks_ptr)

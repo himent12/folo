@@ -267,7 +267,8 @@ class SegmentResult(PredictionResult):
         state = self.__dict__
         if "_polygons" not in state:
             found = [box.get("polygons") for box in self.raw_json.get("boxes", ())]
-            state["_polygons"] = None if None in found else tuple(
+            # A result that was not made by the library may have no report.
+            state["_polygons"] = None if None in found or len(found) != len(self.boxes) else tuple(
                 tuple(tuple((float(x), float(y)) for x, y in outline) for outline in outlines) for outlines in found
             )
         return state["_polygons"]

@@ -153,7 +153,7 @@ def _normalize_array_interface(source: Any, *, bgr: bool, borrow: bool = True) -
         elif isinstance(strides, tuple) and len(strides) == 3 and strides[2] == 1 and strides[1] == channels and _is_strict_int(strides[0]) and strides[0] >= row_bytes:
             row_stride = strides[0]
 
-    if valid_ptr is not None and row_stride is not None and not (bgr and _serializes_itself(source)):
+    if valid_ptr is not None and row_stride is not None and not _serializes_itself(source):
         size, stride = (height - 1) * row_stride + row_bytes, 0 if row_stride == row_bytes else row_stride
         if borrow: return MemoryImageSource(valid_ptr, size, width, height, channels, stride, (source, iface), bgr)
         return _buffer_to_memory_source(ctypes.string_at(valid_ptr, size), width, height, channels, stride, bgr)

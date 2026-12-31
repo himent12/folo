@@ -354,6 +354,7 @@ class TestImageNormalization(unittest.TestCase):
         masked = np.ma.masked_array(frame, mask=frame % 4 == 0, fill_value=231)
         for source in (masked, masked[:, 1:]):
             self.assertEqual(_in_rgb(_memory(source, bgr=True)), source.filled()[..., ::-1].tobytes())
+            self.assertEqual(_in_rgb(_memory(source)), source.filled().tobytes())
 
         class CustomArray(np.ndarray):
             def tobytes(self) -> bytes:
