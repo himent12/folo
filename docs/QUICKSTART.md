@@ -405,7 +405,8 @@ or, without WebGPU, on the wasm CPU (single-threaded, about 0.5 s) ([WASM.md](WA
 
 ## 9. From Python or C/C++
 
-Build the native C-ABI shared library (`cargo build --release -p folo-ffi`) to drive FOLO directly from Python
+Install a [release wheel](PYTHON.md#install-a-release-wheel) for Python, or build the native C-ABI shared library
+(`cargo build --release -p folo-ffi`) to drive FOLO directly from Python
 ([PYTHON.md](PYTHON.md)) or C/C++ ([FFI.md](FFI.md)) without PyTorch, ONNX Runtime, or CUDA:
 
 ```python

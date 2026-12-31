@@ -108,6 +108,7 @@ Fastest path for an agent:
   library (`cdylib` + `rlib`) exposing device discovery, v1/v2 detection, preset profiling, ByteTrack tracking, and export
 - [Python SDK](docs/PYTHON.md): zero-required-dep typed Python 3.9–3.13 SDK (`python/folo/`) backed by `folo-ffi` via
   `ctypes`, with optional zero-copy NumPy `ndarray` and Pillow `Image` interop, `Detector`, `Tracker`, `devices`, and `export`
+- [Docker](docs/DOCKER.md): build and run the container image (`Dockerfile`): Studio and the API, training, GPU passthrough
 - [Detector benchmarks](docs/BENCHMARKS.md) compare the released FOLO Nano and Small files with YOLO26.
   [COCO accuracy](docs/BENCHMARKS.md#one-pass-at-640-pixels) covers 5,000 validation images in FP32.
   [Prediction latency](docs/BENCHMARKS.md#prediction-latency) covers 512 batch-one calls per setting on

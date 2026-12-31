@@ -1,6 +1,7 @@
 name: release
 
-# Release builds of the `folo` CLI (FOLO Studio embedded, so `folo serve` works out of the box) and FOLO Desktop.
+# Release builds of the `folo` CLI (FOLO Studio embedded, so `folo serve` works out of the box), the Python wheels
+# (the SDK with the native library and that CLI inside) and FOLO Desktop, and a check of the Dockerfile.
 #
 # - Push a tag `vX.Y.Z` equal to `[workspace.package] version` in Cargo.toml: builds everything and creates a
 #   *draft* GitHub Release with generated notes, the archives, a `.sha256` per archive and `SHA256SUMS`.
@@ -14,12 +15,15 @@ name: release
 # Assets (names carry no version so `releases/latest/download/<asset>` URLs stay stable):
 #   folo-x86_64-pc-windows-msvc.zip, folo-x86_64-unknown-linux-gnu.tar.gz, folo-aarch64-apple-darwin.tar.gz,
 #   folo-desktop-x86_64-pc-windows-msvc.zip, folo-wasm.tar.gz (the browser module), install.sh and install.ps1,
-#   each with a `<asset>.sha256`, plus SHA256SUMS.
+#   each with a `<asset>.sha256`, plus SHA256SUMS. The wheels are the exception, since pip reads the version from the
+#   name: folo-<version>-py3-none-<platform>.whl for win_amd64, manylinux_2_28_x86_64, manylinux_2_28_aarch64 and
+#   macosx_11_0_arm64.
 # Each CLI archive holds one folder `folo-<target>/` with the binary, README.md and the licenses.
 #
 # Runners: as in ci.yml, the repo variables RUNS_ON_LINUX / RUNS_ON_WINDOWS (a JSON runs-on value) select FOLO's
 # self-hosted runners, falling back to GitHub-hosted ones when unset. macOS has no self-hosted runner: it always uses
-# GitHub-hosted macos-latest, and FOLO_RELEASE_MACOS=false skips it (docs/RELEASE.md, Runners).
+# GitHub-hosted macos-latest, and FOLO_RELEASE_MACOS=false skips it (docs/RELEASE.md, Runners). The arm64 Linux wheel
+# always uses GitHub-hosted ubuntu-24.04-arm.
 
 on:
   push:
@@ -30,6 +34,10 @@ on:
       - scripts/install.sh
       - scripts/install.ps1
       - scripts/build-wasm.sh
+      - scripts/build_wheel.py
+      - python/pyproject.toml
+      - Dockerfile
+      - .dockerignore
       - crates/folo-cli/build.rs
       - crates/folo-cloud/build.rs
       - crates/build_git.rs
@@ -61,6 +69,10 @@ env:
   CARGO_TERM_COLOR: always
   # Ubuntu 22.04 (glibc 2.35, the Linux floor), pinned by digest: the Linux CLI is built and install-tested in it.
   UBUNTU_2204: ubuntu:22.04@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11
+  # PyPA's manylinux_2_28 images (AlmaLinux 8: glibc 2.28, gcc 14, every CPython), pinned by digest: the Linux wheels
+  # are built and install-tested in them. FOLO calls renameat2, which glibc has since 2.28.
+  MANYLINUX_X86_64: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+  MANYLINUX_AARCH64: quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
 
 jobs:
   plan:
@@ -70,6 +82,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      wheels: ${{ steps.plan.outputs.wheels }}
       tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
@@ -81,6 +94,9 @@ jobs:
           DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
           # Tag builds and dispatches (unless `macos` is off) include macOS; PRs never do. The repository variable
           # FOLO_RELEASE_MACOS=false skips it everywhere, e.g. while GitHub-hosted runners are unavailable.
+          # The arm64 Linux wheel has only GitHub-hosted runners too, and the release waits for it while it is queued:
+          # FOLO_RELEASE_LINUX_ARM64=false skips it.
+          LINUX_ARM64: ${{ vars.FOLO_RELEASE_LINUX_ARM64 != 'false' }}
           MACOS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.macos) && vars.FOLO_RELEASE_MACOS != 'false' }}
           # JSON runs-on values for the matrix (empty: GitHub-hosted, see the fallbacks below; always empty for a
           # pull request from a fork, as in ci.yml).
@@ -115,10 +131,19 @@ jobs:
           if [ "$MACOS" = true ]; then
             include=$(jq -c '. + [{target: "aarch64-apple-darwin", "runs-on": "\"macos-latest\"", exe: "", optional: true}]' <<<"$include")
           fi
+          # The wheels: the same targets on the same runners, plus Linux on arm64 (hosted only, so optional too).
+          wheels=$include
+          if [ "$LINUX_ARM64" = true ]; then
+            wheels=$(jq -c '. + [{target: "aarch64-unknown-linux-gnu", "runs-on": "\"ubuntu-24.04-arm\"", optional: true}]' <<<"$wheels")
+          fi
+          wheels=$(jq -c '{"x86_64-pc-windows-msvc": "win_amd64", "x86_64-unknown-linux-gnu": "manylinux_2_28_x86_64",
+            "aarch64-unknown-linux-gnu": "manylinux_2_28_aarch64", "aarch64-apple-darwin": "macosx_11_0_arm64"} as $tags
+            | map(del(.exe) + {platform: $tags[.target]})' <<<"$wheels")
           {
             echo "version=$version"
             echo "prerelease=$prerelease"
             echo "matrix=$(jq -c '{include: .}' <<<"$include")"
+            echo "wheels=$(jq -c '{include: .}' <<<"$wheels")"
             echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
           echo "FOLO $version ($EVENT, tag: ${TAG:-none}, draft: $DRAFT, macOS: $MACOS, Linux: $linux, Windows: $windows)" >> "$GITHUB_STEP_SUMMARY"
@@ -335,6 +360,149 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The Python SDK as a self-contained wheel per platform: python/folo, the folo-ffi library and the `folo` program
+  # (scripts/build_wheel.py, docs/RELEASE.md, Python wheels). A separate job, so a wheel never blocks the CLI release.
+  # It builds the program again: on Linux for an older glibc than the archive's, elsewhere to keep the jobs independent.
+  wheel:
+    name: wheel (${{ matrix.platform }})
+    needs: [plan, web]
+    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    timeout-minutes: 90
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.wheels) }}
+    env:
+      FOLO_GIT_SHA: ${{ github.sha }}
+      FOLO_RELEASE_TAG: ${{ (github.event_name == 'push' || inputs.draft) && needs.plan.outputs.tag || '' }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/studio/dist
+      # A fresh target dir, as in the cli job. The image matches the runner's architecture, not the target's name.
+      - name: fresh target dir
+        run: |
+          tmp=$RUNNER_TEMP
+          if [ "$RUNNER_OS" = Windows ]; then tmp=$(cygpath -m "$tmp"); fi
+          echo "CARGO_TARGET_DIR=$tmp/folo-wheel-target" >> "$GITHUB_ENV"
+          if [ "$RUNNER_ARCH" = ARM64 ]; then image=$MANYLINUX_AARCH64; else image=$MANYLINUX_X86_64; fi
+          echo "MANYLINUX=$image" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # On Windows with the C runtime linked in: VCRUNTIME140.dll is not part of Windows, and the `folo` program of the
+      # wheel would not start without it.
+      - name: build
+        if: runner.os != 'Linux'
+        env:
+          ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: >-
+          bash tools/ci-retry.sh cargo build --release --locked -p folo-ffi -p folo-cli --features folo-cli/embed-web
+          --target "$TARGET"
+      # As in the cli job, but linked against glibc 2.28, which manylinux_2_28 promises. Debug info would be most of
+      # the wheel's size (it is a separate file on Windows and macOS).
+      - name: build (linux, in manylinux_2_28)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_TARGET_DIR"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            -v "$CARGO_TARGET_DIR:$CARGO_TARGET_DIR" \
+            -v "$(rustc --print sysroot):/opt/rust:ro" \
+            -e CARGO_TARGET_DIR -e CARGO_TERM_COLOR -e FOLO_GIT_SHA -e FOLO_RELEASE_TAG -e TARGET \
+            -e CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp/home -e CARGO_HOME=/tmp/cargo \
+            "$MANYLINUX" bash -c '
+              export PATH="/opt/rust/bin:$PATH"
+              exec cargo build --release --locked -p folo-ffi -p folo-cli --features folo-cli/embed-web --target "$TARGET"'
+      # Installs the wheel into a fresh venv, imports folo, lists the devices and runs `folo`, which must embed Studio.
+      - name: wheel
+        run: |
+          set -euo pipefail
+          python scripts/build_wheel.py --platform "$PLATFORM" --bin-dir "$CARGO_TARGET_DIR/$TARGET/release" --verify |
+            tee report.json
+          cat report.json >> "$GITHUB_STEP_SUMMARY"
+          grep -q '"studio": true' report.json || { echo "::error::the wheel's program has no Studio"; exit 1; }
+          cd dist
+          wheel=$(ls ./*.whl)
+          wheel=${wheel#./}
+          if command -v sha256sum >/dev/null; then sum=$(sha256sum "$wheel"); else sum=$(shasum -a 256 "$wheel"); fi
+          printf '%s  %s\n' "${sum%% *}" "$wheel" > "$wheel.sha256"
+          cat "$wheel.sha256"
+      # The oldest system and the oldest Python that the wheel's name and metadata promise.
+      - name: wheel on glibc 2.28 with Python 3.9
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$MANYLINUX" bash -c '
+            exec /opt/python/cp39-cp39/bin/python scripts/build_wheel.py --verify dist/*.whl'
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
+        with:
+          python-version: "3.9"
+      - name: wheel on Python 3.9
+        if: runner.os != 'Linux'
+        run: python scripts/build_wheel.py --verify dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The Dockerfile (docs/DOCKER.md) builds and its image works. Nothing is pushed to a registry.
+  docker:
+    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    timeout-minutes: 90
+    env:
+      # The image, container and volume of this run alone: self-hosted runners may share one Docker daemon.
+      NAME: folo-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: docker build --build-arg CARGO_JOBS="$(nproc)" --build-arg FOLO_GIT_SHA="$GITHUB_SHA" -t "$NAME" .
+      - name: smoke test
+        run: |
+          set -euo pipefail
+          docker image ls "$NAME" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Into files: `| grep -q` stops reading at the first match, which fails the writer under pipefail.
+          docker run --rm "$NAME" > help.txt
+          grep -q 'Usage: folo' help.txt
+          docker run --rm "$NAME" --version | tee version.txt
+          grep -qF "${GITHUB_SHA:0:7}" version.txt
+          docker run --rm "$NAME" doctor --json > doctor.json
+          grep -q '"web_source":"embedded"' doctor.json || { cat doctor.json; exit 1; }
+          grep -q '"web_folo_wasm":true' doctor.json || { cat doctor.json; exit 1; }
+          test "$(docker run --rm --entrypoint id "$NAME" -un)" = folo
+          # `serve` as documented: a named volume that the non-root user can write, the port on loopback only (any free
+          # one here).
+          docker run -d --name "$NAME" -p 127.0.0.1:0:7878 -v "$NAME:/data" "$NAME" serve --host 0.0.0.0
+          url="http://$(docker port "$NAME" 7878/tcp)"
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors "$url/api/health"
+          curl -fsS -o index.html "$url/"
+          grep -qi '<!doctype html>' index.html
+          # `docker stop` ends it cleanly instead of killing it after the grace period.
+          docker stop --time 30 "$NAME"
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$NAME")" = 0
+      - name: logs and cleanup
+        if: always()
+        run: |
+          docker logs "$NAME" || true
+          docker rm -f "$NAME" || true
+          docker volume rm -f "$NAME" || true
+          docker rmi -f "$NAME" || true
+
   # A separate job: a desktop failure never blocks the CLI release (the release job only requires `cli`).
   desktop:
     needs: plan
@@ -403,8 +571,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [plan, cli, desktop]
-    # Runs even when `desktop` failed; needs every required CLI build (optional legs use continue-on-error).
+    needs: [plan, cli, desktop, wheel]
+    # Runs even when `desktop` or a wheel failed; needs every required CLI build (optional legs use continue-on-error).
     if: ${{ !cancelled() && needs.cli.result == 'success' }}
     runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
     timeout-minutes: 15
@@ -431,6 +599,11 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
           name: wasm
           path: dist
       # The install scripts ship as assets too, so a user can fetch one without cloning (README.md, Quickstart).
@@ -452,6 +625,8 @@ jobs:
           merge-multiple: true
       - name: checksums
         working-directory: dist
+        env:
+          WHEELS: ${{ needs.plan.outputs.wheels }}
         run: |
           set -euo pipefail
           sha256sum -c ./*.sha256
@@ -463,8 +638,13 @@ jobs:
             echo
             cat SHA256SUMS
             echo '```'
-            echo "desktop job: ${{ needs.desktop.result }}"
+            echo "desktop job: ${{ needs.desktop.result }}, wheel jobs: ${{ needs.wheel.result }}"
           } >> "$GITHUB_STEP_SUMMARY"
+          # An optional wheel that failed does not show in the result above.
+          for platform in $(jq -r '.include[].platform' <<<"$WHEELS"); do
+            compgen -G "folo-*-$platform.whl" > /dev/null ||
+              echo "::warning::this release has no $platform wheel" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ needs.plan.outputs.version }}

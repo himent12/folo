@@ -4,6 +4,7 @@
 |---|---|---|
 | [`install.sh`](install.sh) | installs the `folo` CLI from a GitHub release on Linux x86_64 or macOS arm64 (when the release has a macOS archive, docs/RELEASE.md, Runners) | [Release installation](../docs/QUICKSTART.md#1-get-folo). The `release.yml` workflow ships it as an asset and runs it in the `install-test` job. |
 | [`install.ps1`](install.ps1) | the same on Windows x64 (Windows PowerShell 5.1 or PowerShell 7), optionally with FOLO Desktop | the same |
+| [`build_wheel.py`](build_wheel.py) | packs `python/folo`, the `folo-ffi` library and the `folo` program into a Python wheel, and checks one; tests in [`test_build_wheel.py`](test_build_wheel.py) | `release.yml`, job `wheel`; `wheels.yml` runs the tests |
 | [`build-wasm.sh`](build-wasm.sh) | builds `folo-wasm` into `apps/studio/public/folo-wasm/` | `wasm.yml`; `release.yml`, job `web` (with `--locked`); developers before building Studio |
 | [`build-wasm.ps1`](build-wasm.ps1) | the same for PowerShell on Windows | developers |
 
@@ -40,6 +41,45 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version v0.2.0 -De
 - A token from `GH_TOKEN` or `GITHUB_TOKEN`, else `gh auth token` when `gh` is logged in, makes both read the GitHub
   release through the GitHub API, so a private repository or fork works. Downloads from `--base-url` / `-BaseUrl`
   never send it, and with a base URL neither script asks `gh` for a token.
+
+## build_wheel.py
+
+Makes the self-contained wheel of the [Python SDK](../docs/PYTHON.md#install-a-release-wheel) with nothing but the
+standard library (Python 3.11 or newer). For your own machine:
+
+```sh
+export RUSTFLAGS="-C target-feature=+crt-static"       # on Windows only (PowerShell: $env:RUSTFLAGS="...")
+cargo build --release -p folo-ffi -p folo-cli
+python scripts/build_wheel.py --platform win_amd64 --bin-dir target/release --verify       # dist/folo-<version>-py3-none-win_amd64.whl
+python scripts/build_wheel.py --verify dist/folo-0.1.0-py3-none-win_amd64.whl              # check a wheel you have
+```
+
+| option | what it does |
+|---|---|
+| `--platform TAG` | `win_amd64`, `manylinux_X_Y_x86_64`, `manylinux_X_Y_aarch64`, `macosx_X_Y_arm64` or `macosx_X_Y_x86_64` |
+| `--bin-dir DIR` | cargo's output folder; `--lib FILE` and `--cli FILE` name the binaries one by one |
+| `--no-cli` | leaves out the `folo` program and its command |
+| `--out DIR` | the output folder, `dist` by default |
+| `--verify [WHEEL]` | checks the wheel just built, or `WHEEL` (then Python 3.9 is enough): names, metadata, the hash of every file and the binaries. Then installs it offline into a fresh venv, imports `folo`, lists the devices and runs `folo --version` and `folo doctor` |
+| `--no-install` | stops `--verify` before the venv, for a wheel of another system |
+
+It prints one JSON line about the wheel, and exits with 1 when something is wrong. In the wheel, the library is
+`folo/_libs/<library>`, where `python/folo/_ffi.py` looks first, and the program is `folo/_bin/folo`, started by a
+small launcher that pip installs as `folo`. On Linux and macOS the launcher becomes the program; on Windows it waits for
+it, passes the exit code on, and takes the program with it when it is killed.
+
+**The tag is checked, not trusted.** A binary that needs a newer glibc or macOS than the tag says, another
+architecture, or a shared library that is not on the packager's list of what every such system has is refused. On Windows
+the usual one is the Visual C++ runtime (`VCRUNTIME140.dll`), which `+crt-static` links into the binaries. A build on a current Linux needs that
+system's glibc, so there use the tag of the message (e.g. `manylinux_2_39_x86_64`) or build in a manylinux container
+as [`release.yml`](../.github/workflows/release.yml) does. Add `CARGO_PROFILE_RELEASE_STRIP=debuginfo` on Linux, or
+debug info makes up most of the wheel.
+
+The same inputs give the same bytes: files are dated 1980, or `SOURCE_DATE_EPOCH`.
+
+```sh
+python -m unittest discover -s scripts -p "test_*.py"      # about a second, no Rust build
+```
 
 ## build-wasm.sh and build-wasm.ps1
 

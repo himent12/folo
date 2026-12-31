@@ -20,7 +20,7 @@ const nav = (title: string, pages: [string, string][]): NavGroup => ({ title, pa
 
 export const NAV: NavGroup[] = [
   nav('Get started', [['README.md', 'Overview'], ['docs/QUICKSTART.md', 'Quickstart'], ['docs/CLI.md', 'CLI'], ['docs/AGENT_COOKBOOK.md', 'Agent cookbook']]),
-  nav('Guides', [['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks']]),
+  nav('Guides', [['docs/LABELING.md', 'Labeling with agents'], ['docs/CLOUD.md', 'Cloud compute'], ['docs/BENCH.md', 'Vision benchmarks'], ['docs/DOCKER.md', 'Docker']]),
   nav('Reference', [
     ['docs/API.md', 'HTTP API'], ['docs/MCP.md', 'MCP server'], ['docs/SERVER.md', 'Server internals'],
     ['docs/FORMAT.md', '.folo file format'], ['docs/MODEL.md', 'Detector spec'], ['docs/VISION.md', 'Vision: the implementation'],
