@@ -84,12 +84,15 @@ impl ClassifyTrainer {
     /// Learns from one batch and returns its loss. The weights change once enough batches have been seen
     /// ([`FitConfig::nominal_batch`]).
     ///
-    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. The weights and the running
-    /// statistics are then what they were before the batch, and the gradients of earlier batches that wait for an update
-    /// are dropped.
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error, the
+    /// batches that wait for an update are dropped, and the model is what it was after the last update, with its running
+    /// statistics. A gradient that is not finite shows only at the update.
+    ///
+    /// The random numbers of the dropout ([`FoloClassifier::set_dropout`]) do not go back. Later batches thus get other
+    /// masks than in a run without the refused batch, while a run with the same batches still repeats exactly.
     pub fn train_step(&mut self, batch: &ClassifyBatch) -> Result<f32> {
-        let x = Tensor::from_slice(&batch.images, batch.shape)?.to_device(self.device)?;
         self.fitter.step(|model| {
+            let x = Tensor::from_slice(&batch.images, batch.shape)?.to_device(self.device)?;
             let loss = classification_loss(&model.forward(&x)?, &batch.labels, self.label_smoothing)?;
             let value = host_f32(&loss)?[0];
             Ok(BatchLoss { loss, value, mean_of: Some(batch.labels.len()), terms: value })

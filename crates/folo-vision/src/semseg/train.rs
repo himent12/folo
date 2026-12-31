@@ -73,9 +73,11 @@ impl SemSegTrainer {
         &self.unreadable
     }
 
-    /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss, a
-    /// gradient or a running statistic of a norm is not finite, without changing the weights and dropping the gradients
-    /// summed so far. The running statistics are then what they were before the batch.
+    /// One forward and backward pass. The optimizer steps once enough batches are summed.
+    ///
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error, the
+    /// gradients summed so far are dropped, and the model is what it was after the last step of the optimizer, with its
+    /// running statistics. A gradient that is not finite shows only when the optimizer steps.
     pub fn step(&mut self, batch: SemSegBatch) -> Result<SemSegLossItems> {
         self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
         self.stepper.step(|model| {
@@ -86,8 +88,8 @@ impl SemSegTrainer {
         })
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The weights then stay
-    /// as they are, and the gradients are dropped.
+    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
+    /// dropped, and the model is what it was after the last step.
     pub fn update(&mut self) -> Result<()> {
         self.stepper.update()
     }

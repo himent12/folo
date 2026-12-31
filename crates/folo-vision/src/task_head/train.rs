@@ -211,7 +211,7 @@ pub struct EpochLoss {
 ///
 /// Extras of the detection trainer, such as mosaic, distillation or mixed precision, are not part of it.
 pub struct TaskTrainer<M: TaskModel> {
-    stepper: Stepper<M>,
+    pub(super) stepper: Stepper<M>,
     loss: M::LossConfig,
     cfg: TaskTrainConfig,
     num_images: usize,
@@ -250,9 +250,11 @@ impl<M: TaskModel> TaskTrainer<M> {
         &self.unreadable
     }
 
-    /// One forward and backward pass. The optimizer steps once enough batches are summed. Fails when the loss, a
-    /// gradient or a running statistic of a norm is not finite. The weights and the running statistics are then what
-    /// they were before the batch, and the gradients summed so far are dropped.
+    /// One forward and backward pass. The optimizer steps once enough batches are summed.
+    ///
+    /// Fails when the loss, a gradient or a running statistic of a norm is not finite. After that, or any other error, the
+    /// gradients summed so far are dropped, and the model is what it was after the last step of the optimizer, with its
+    /// running statistics. A gradient that is not finite shows only when the optimizer steps.
     pub fn step(&mut self, batch: TaskBatch<M::Label>) -> Result<TaskLoss> {
         self.unreadable.extend(batch.unreadable.into_iter().map(|u| (u.index, u.reason)));
         let mut kept = None;
@@ -266,8 +268,8 @@ impl<M: TaskModel> TaskTrainer<M> {
         Ok(kept.expect("a finished step had a loss"))
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The weights then stay
-    /// as they are, and the gradients are dropped.
+    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
+    /// dropped, and the model is what it was after the last step.
     pub fn update(&mut self) -> Result<()> {
         self.stepper.update()
     }

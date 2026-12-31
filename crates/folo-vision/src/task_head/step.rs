@@ -57,7 +57,7 @@ pub(crate) struct Stepper<M: Module> {
     acc: GradAccumulator,
     /// Images of the mean losses since the last step.
     images: usize,
-    /// The running statistics of the norms from before the current batch.
+    /// The running statistics of the norms from after the last step of the optimizer.
     norms: RunningStats,
     accumulate: usize,
     clip: f64,
@@ -138,17 +138,16 @@ impl<M: Module> Stepper<M> {
     /// Learns from one batch: `forward` runs the model in training mode and returns the loss. The optimizer steps once
     /// the gradients of enough batches are summed.
     ///
-    /// Fails when the loss, a gradient or a running statistic of a norm is not finite, or when `forward` does. The
-    /// weights and the running statistics are then what they were before the batch, and the gradients summed so far are
-    /// dropped.
+    /// Fails when the loss or a running statistic of a norm is not finite, when `forward` fails, and like
+    /// [`Stepper::update`]. The gradients summed so far are then dropped, and the model is what it was after the last
+    /// step of the optimizer, with its running statistics.
     pub fn step<T: Debug>(&mut self, forward: impl FnOnce(&M) -> Result<BatchLoss<T>>) -> Result<T> {
-        self.norms.recapture()?;
-        let terms = self.try_step(forward);
-        if terms.is_err() {
-            self.drop_gradients();
-            self.norms.restore()?;
+        if self.acc.passes() == 0 {
+            // A forward pass in training mode changes them before the loss is known.
+            self.norms.recapture()?;
         }
-        terms
+        let terms = self.try_step(forward);
+        self.or_roll_back(terms)
     }
 
     fn try_step<T: Debug>(&mut self, forward: impl FnOnce(&M) -> Result<BatchLoss<T>>) -> Result<T> {
@@ -168,33 +167,44 @@ impl<M: Module> Stepper<M> {
         self.acc.add_owned(loss.backward_consuming()?)?;
         self.images += mean_of.unwrap_or(0);
         if self.acc.passes() >= self.accumulate {
-            self.update()?;
+            self.try_update()?;
         }
         Ok(terms)
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The weights then stay
-    /// as they are, and the gradients are dropped.
+    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite, from whichever batch
+    /// it came. The gradients are then dropped, and the model is what it was after the last step.
     pub fn update(&mut self) -> Result<()> {
         if self.acc.passes() == 0 {
             return Ok(());
         }
+        let done = self.try_update();
+        self.or_roll_back(done)
+    }
+
+    fn try_update(&mut self) -> Result<()> {
         let share = 1.0 / self.images.max(1) as f32;
         // Unlike `clip_grad_norm`, this also sees a gradient that is not finite on a GPU.
-        let finite = self.acc.unscale_clip(share, self.clip)?;
-        if finite {
-            self.sched.apply(self.opt.as_mut());
-            self.opt.step(&self.acc)?;
-            self.sched.advance();
-        }
-        self.drop_gradients();
-        if !finite {
+        if !self.acc.unscale_clip(share, self.clip)? {
             return Err(self.diverged("a gradient is not finite"));
         }
+        self.sched.apply(self.opt.as_mut());
+        self.opt.step(&self.acc)?;
+        self.sched.advance();
+        self.drop_gradients();
         if let Some(ema) = &mut self.ema {
             ema.update(&self.model)?;
         }
         Ok(())
+    }
+
+    /// Passes on `result`. When it is an error, forgets the batches since the last step.
+    fn or_roll_back<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.drop_gradients();
+            self.norms.restore()?;
+        }
+        result
     }
 
     fn drop_gradients(&mut self) {
@@ -270,11 +280,23 @@ mod tests {
     #[test]
     fn a_batch_that_fails_leaves_no_trace_in_either_model() {
         let state = |m: &BatchNorm2d| m.named_tensors().iter().map(|t| f32v(&t.tensor)).collect::<Vec<_>>();
-        // The values of a batch, the value said to be that of its loss, and whether the task itself fails.
-        let run = |s: &mut Stepper<BatchNorm2d>, x: [f32; 4], value: f32, fails: bool| {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Bad {
+            No,
+            /// The task itself fails.
+            Task,
+            /// The loss is 0, but its gradient is not finite.
+            Gradient,
+        }
+        // The values of a batch, the value said to be that of its loss, and what else is wrong.
+        let run = |s: &mut Stepper<BatchNorm2d>, x: [f32; 4], value: f32, bad: Bad| {
             s.step(|m| {
                 let y = m.forward(&Tensor::from_vec(x.to_vec(), [2, 2, 1, 1])?)?;
-                config_error_if!(fails, "the task failed");
+                config_error_if!(bad == Bad::Task, "the task failed");
+                if bad == Bad::Gradient {
+                    let loss = y.sub(&y.detach())?.sqrt()?.sum_all()?;
+                    return Ok(BatchLoss { loss, value, mean_of: None, terms: value });
+                }
                 // Not the plain sum, which a norm makes constant.
                 let loss = y.mul(&Tensor::from_vec(vec![1.0, 2.0, 3.0, 5.0], [2, 2, 1, 1])?)?.sum_all()?;
                 Ok(BatchLoss { loss, value, mean_of: None, terms: value })
@@ -282,31 +304,43 @@ mod tests {
         };
         let good = [0.1, 0.2, 0.4, 0.3];
         let mut clean = stepper(0.0, 100);
-        run(&mut clean, good, 1.0, false).unwrap();
-        run(&mut clean, good, 1.0, false).unwrap();
-        for (x, value, fails, why) in [
-            (good, f32::INFINITY, false, "the loss is not finite (inf) after 0"),
-            ([1e25, 0.2, 0.4, 0.3], 1.0, false, "running statistics of a norm"),
-            (good, 1.0, true, "the task failed"),
+        run(&mut clean, good, 1.0, Bad::No).unwrap();
+        run(&mut clean, good, 1.0, Bad::No).unwrap();
+        for (x, value, bad, why) in [
+            (good, f32::INFINITY, Bad::No, "the loss is not finite (inf) after 0"),
+            ([1e25, 0.2, 0.4, 0.3], 1.0, Bad::No, "running statistics of a norm"),
+            (good, 1.0, Bad::Task, "the task failed"),
         ] {
             let mut s = stepper(0.0, 100);
             let start = state(&s.model);
-            let e = run(&mut s, x, value, fails).unwrap_err().to_string();
+            let e = run(&mut s, x, value, bad).unwrap_err().to_string();
             assert!(e.contains(why), "{e}");
             assert_eq!(state(&s.model), start, "{why}");
-            // In the middle of a step, it takes the gradients of the batch before it along.
-            run(&mut s, good, 1.0, false).unwrap();
-            let before = state(&s.model);
-            run(&mut s, x, value, fails).unwrap_err();
-            assert_eq!(state(&s.model), before, "{why}");
+            // In the middle of a step, it takes the batch before it along.
+            run(&mut s, good, 1.0, Bad::No).unwrap();
+            assert_ne!(state(&s.model), start, "the forward pass moves the running statistics");
+            run(&mut s, x, value, bad).unwrap_err();
+            assert_eq!(state(&s.model), start, "{why}");
             s.update().unwrap();
-            assert_eq!((s.steps(), state(&s.model)), (0, before), "{why}");
+            assert_eq!((s.steps(), state(&s.model)), (0, start), "{why}");
+        }
+        // A bad gradient shows when the optimizer steps, whether it came from the first batch or the last.
+        for order in [&[Bad::Gradient][..], &[Bad::Gradient, Bad::No], &[Bad::No, Bad::Gradient]] {
+            let mut s = stepper(0.0, 100);
+            let start = state(&s.model);
+            let steps: Vec<_> = order.iter().map(|bad| run(&mut s, good, 1.0, *bad).err()).collect();
+            let e = steps.into_iter().flatten().next().or_else(|| s.update().err()).unwrap().to_string();
+            assert!(e.contains("a gradient is not finite"), "{e}");
+            assert_eq!((s.steps(), state(&s.model)), (0, start));
+            run(&mut s, good, 1.0, Bad::No).unwrap();
+            run(&mut s, good, 1.0, Bad::No).unwrap();
+            assert_eq!((s.steps(), state(&s.model)), (1, state(&clean.model)));
         }
         // After a bad first batch, a run goes on like one that never saw it.
         let mut s = stepper(0.0, 100);
-        run(&mut s, [f32::NAN; 4], f32::NAN, false).unwrap_err();
-        run(&mut s, good, 1.0, false).unwrap();
-        run(&mut s, good, 1.0, false).unwrap();
+        run(&mut s, [f32::NAN; 4], f32::NAN, Bad::No).unwrap_err();
+        run(&mut s, good, 1.0, Bad::No).unwrap();
+        run(&mut s, good, 1.0, Bad::No).unwrap();
         assert_eq!((s.steps(), state(&s.model)), (1, state(&clean.model)));
         assert_eq!(state(s.best()), state(clean.best()));
     }

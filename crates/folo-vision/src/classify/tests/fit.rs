@@ -173,3 +173,29 @@ fn a_refused_batch_leaves_the_norms_as_they_were() {
         }
     }
 }
+
+#[test]
+fn a_malformed_batch_takes_the_batches_before_it_along() {
+    // Two batches per update.
+    let source = loader(&["circle", "triangle"]).source().clone();
+    let data = ClassifyLoader::new(source, ClassifyLoaderConfig::val(3, 64)).unwrap();
+    let good = data.epoch(0).next().unwrap().unwrap();
+    let mut bad = good.clone();
+    bad.images.pop();
+    let mut cfg = config(2);
+    (cfg.fit.warmup_epochs, cfg.fit.ema) = (0.0, false);
+    let trainer = || ClassifyTrainer::new(model(), cfg, &data).unwrap();
+    let state = |t: &ClassifyTrainer| (f32v(&t.model().head.linear.weight), statistics(t.model()));
+    let (mut clean, mut t) = (trainer(), trainer());
+    let start = state(&t);
+    t.train_step(&good).unwrap();
+    assert!(t.train_step(&bad).is_err());
+    assert!(state(&t) == start, "back to the last update");
+    for t in [&mut clean, &mut t] {
+        t.train_step(&good).unwrap();
+        assert!(state(t).0 == start.0, "an update with one batch");
+        t.train_step(&good).unwrap();
+        assert!(state(t).0 != start.0, "no update with two batches");
+    }
+    assert!(state(&t) == state(&clean));
+}

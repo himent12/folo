@@ -157,3 +157,24 @@ fn a_refused_batch_leaves_the_norms_as_they_were() {
         }
     }
 }
+
+#[test]
+fn a_malformed_batch_takes_the_batches_before_it_along() {
+    // Two batches per update.
+    let data = ObbLoader::new(loader(2).source().clone(), ObbLoaderConfig::val(1, 64)).unwrap();
+    let good = data.epoch(0).next().unwrap().unwrap();
+    let mut bad = good.clone();
+    bad.images.pop();
+    let fit = FitConfig { warmup_epochs: 0.0, ema: false, ..fit_config(2) };
+    let cfg = ObbTrainConfig { fit, loss: ObbLossConfig::default() };
+    let mut t = ObbTrainer::new(FoloObbModel::new(&config(false)).unwrap(), cfg, &data).unwrap();
+    let state = |t: &ObbTrainer| (f32v(&t.model().angle.levels[0].out.weight), statistics(t.model()));
+    let start = state(&t);
+    t.train_step(&good).unwrap();
+    assert!(t.train_step(&bad).is_err());
+    assert!(state(&t) == start, "back to the last update");
+    t.train_step(&good).unwrap();
+    assert!(state(&t).0 == start.0, "an update with one batch");
+    t.train_step(&good).unwrap();
+    assert!(state(&t).0 != start.0, "no update with two batches");
+}

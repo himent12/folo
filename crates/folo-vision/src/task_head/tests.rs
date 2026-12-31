@@ -142,7 +142,8 @@ pub(crate) fn statistics(m: &dyn Module) -> Vec<f32> {
     m.named_tensors().iter().filter(|t| t.name.contains("running_")).flat_map(|t| f32v(&t.tensor)).collect()
 }
 
-/// A batch that cannot be used leaves the norms of a model in training as they were, with and without an average.
+/// A batch that cannot be used leaves the norms of a model as they were after the last step, with and without an
+/// average.
 pub(crate) fn check_refused_batches<M: TaskModel>(
     new: impl Fn() -> M,
     data: &dyn TaskDataset<M::Label>,
@@ -171,10 +172,11 @@ pub(crate) fn check_refused_batches<M: TaskModel>(
             for ema in [false, true] {
                 let cfg = TaskTrainConfig { batch: 1, nbs: 2, imgsz: 64, ema, ..Default::default() };
                 let mut trainer = TaskTrainer::new(on_device(), loss.clone(), cfg, 2).unwrap();
+                // The model being trained, not its average.
+                let before = statistics(&trainer.stepper.model);
                 trainer.step(good.clone()).unwrap();
-                let before = statistics(trainer.model());
                 let e = trainer.step(with(value)).err().map(|e| e.to_string()).unwrap_or_default();
-                assert!(statistics(trainer.model()) == before, "{device:?}, {value}, average {ema}");
+                assert!(statistics(&trainer.stepper.model) == before, "{device:?}, {value}, average {ema}");
                 assert!(e.contains(why) && trainer.steps() == 0, "{e}");
                 // The first batch went with the bad one, so the next step takes two more.
                 trainer.step(good.clone()).unwrap();

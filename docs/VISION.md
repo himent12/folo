@@ -1155,9 +1155,11 @@ so a trained detector can be the start: `from_detector(detector, ..)` adds fresh
   The detection trainer's mosaic, mixed precision, distillation, WIoU loss, auxiliary losses of the sparse refiner and
   resumable checkpoints are not part of it. `folo train --task` runs it ([CLI.md](CLI.md#segmentation-and-pose)); Studio
   does not offer these tasks yet.
-- **Bad batches.** A step fails when the loss, a gradient or a running statistic of a norm is not finite. The model is then
-  what it was before that batch, and the gradients summed so far are dropped. `fit` stops with the error. So do the
-  trainers of the other tasks below, except that `DepthTrainer` goes back to its last update.
+- **Bad batches.** Training stops with an error when the loss, a gradient or a running statistic of a norm is not finite.
+  The gradients summed so far are then dropped, and the model is what it was after the last step of the optimizer. The
+  trainers of the other tasks below do the same. Only the random numbers of a classifier's dropout do not go back: when a
+  caller goes on after a refused batch, later batches get other masks than in a run without that batch. A run with the
+  same batches still repeats exactly.
 - **Averaged weights.** Validation, the callback and the result use an average of the weights (`ema`, on by default). Its
   length follows the detection trainer's rule ([MODEL.md](MODEL.md) §8.5) in all these trainers. For a model with trained
   weights, it is about a quarter of the run. For a fresh model it follows the current weights closely at first, because

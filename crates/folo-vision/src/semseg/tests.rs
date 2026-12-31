@@ -492,9 +492,8 @@ fn a_diverged_run_stops_with_the_weights_it_had() {
     let data = data(2, 64);
     let cfg = TaskTrainConfig { batch: 1, nbs: 2, imgsz: 64, ema: false, ..Default::default() };
     let mut trainer = trainer(cfg, 2);
-    let before = weights(trainer.model());
+    let (before, norms) = (weights(trainer.model()), statistics(trainer.model()));
     trainer.step(batch(&data, &[0])).unwrap();
-    let norms = statistics(trainer.model());
     let mut bad = batch(&data, &[1]);
     bad.images[100] = f32::NAN;
     let e = trainer.step(bad).unwrap_err().to_string();
@@ -537,8 +536,8 @@ fn a_batch_that_overflows_a_norm_is_refused() {
         for ema in [false, true] {
             let cfg = TaskTrainConfig { batch: 1, nbs: 2, imgsz: 64, ema, ..Default::default() };
             let mut trainer = SemSegTrainer::new(new(device), Default::default(), cfg, 2).unwrap();
-            trainer.step(good.clone()).unwrap();
             let before = statistics(trainer.model());
+            trainer.step(good.clone()).unwrap();
             let e = trainer.step(bad.clone()).unwrap_err().to_string();
             assert!(e.contains("running statistics") && trainer.steps() == 0, "{e}");
             assert!(statistics(trainer.model()) == before);
