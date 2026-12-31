@@ -8,7 +8,7 @@ fn every_class_at_every_pixel(logits: &[f32], [_, h, w]: [usize; 3], lb: &Letter
     let place = |i: u32, axis: usize, n: usize| {
         let to_logits = n as f32 / lb.out[axis] as f32;
         let at =
-            (((i as f32 + 0.5) * lb.ratio[axis] + lb.pad[axis]) * to_logits - 0.5).clamp(0.0, n as f32 - 1.0);
+            (((i as f32 + 0.5) * lb.ratio[axis] + lb.pad[axis]) * to_logits - 0.5).clamp(0.0, (n - 1) as f32);
         (at as usize, (at as usize + 1).min(n - 1), at - (at as usize) as f32)
     };
     let class = |(x, y): (u32, u32)| {

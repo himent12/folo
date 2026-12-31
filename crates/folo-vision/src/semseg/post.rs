@@ -8,7 +8,8 @@
 //! - Elsewhere, the best class of a pixel is at least as good as the mean of the classes that win at the corners. A class
 //!   below that mean at every corner cannot win, which leaves two or three of them in most cells.
 //!
-//! Both comparisons keep a [`margin`] for the rounding of the interpolation.
+//! Both comparisons keep a [`margin`] for the rounding of the interpolation. An image with fewer pixels than logits has
+//! too few pixels per cell for this to pay off, and gets every class at every pixel.
 
 use std::ops::Range;
 
@@ -31,13 +32,26 @@ struct Span {
     toward: Vec<[f32; LANES]>,
 }
 
+impl Span {
+    /// The logits before and after each pixel of `spans`, and how far it lies towards the second.
+    fn places(spans: &[Span]) -> Vec<([usize; 2], f32)> {
+        let place = |s: &Span| {
+            let logits = s.logits;
+            s.toward.as_flattened()[..s.pixels.len()].iter().map(move |t| (logits, *t)).collect::<Vec<_>>()
+        };
+        spans.iter().flat_map(place).collect()
+    }
+}
+
 /// Places `size` image pixels between `n` logits. `to_logits` maps an image coordinate to a logit coordinate, and larger
 /// ones to larger ones.
 fn spans(size: usize, n: usize, to_logits: impl Fn(f32) -> f32) -> Vec<Span> {
     let last = n - 1;
     let place = |i: usize| {
         let at = (to_logits(i as f32 + 0.5) - 0.5).clamp(0.0, last as f32);
-        (at as usize, at - (at as usize) as f32)
+        // More than 2^24 logits can round `last` up.
+        let first = (at as usize).min(last);
+        (first, at - first as f32)
     };
     let places: Vec<(usize, f32)> = (0..size).map(place).collect();
     let mut end = 0;
@@ -139,6 +153,29 @@ impl Rivals {
     }
 }
 
+/// Does the same as [`fill`] without shortcuts.
+fn fill_directly(logits: &[f32], plane: usize, w: usize, [rows, columns]: [&[Span]; 2], out: &mut [u8]) {
+    let (rows, columns) = (Span::places(rows), Span::places(columns));
+    let init = || (vec![0.0; w], vec![0.0; columns.len()]);
+    out.par_chunks_mut(columns.len()).zip(rows).for_each_init(
+        init,
+        |(row, best), (out, ([top, bottom], ty))| {
+            best.fill(f32::NEG_INFINITY);
+            for (plane, c) in logits.chunks_exact(plane).zip(0u32..) {
+                for ((v, a), b) in row.iter_mut().zip(&plane[top * w..]).zip(&plane[bottom * w..]) {
+                    *v = a + (b - a) * ty;
+                }
+                for ((&([left, right], tx), best), out) in columns.iter().zip(&mut *best).zip(&mut *out) {
+                    let v = row[left] + (row[right] - row[left]) * tx;
+                    if v > *best {
+                        (*best, *out) = (v, c as u8);
+                    }
+                }
+            }
+        },
+    );
+}
+
 /// Writes the best class of every pixel into `out`, which is all 0. `logits` are the classes' planes, `w` wide.
 fn fill(logits: &[f32], plane: usize, w: usize, [rows, columns]: [&[Span]; 2], out: &mut [u8]) {
     let ([Some(top), Some(bottom)], [Some(left), Some(right)]) =
@@ -148,6 +185,9 @@ fn fill(logits: &[f32], plane: usize, w: usize, [rows, columns]: [&[Span]; 2], o
     };
     let (y0, x0) = (top.logits[0], left.logits[0]);
     let (height, width) = (bottom.logits[1] + 1 - y0, right.logits[1] + 1 - x0);
+    if out.len() < height * width {
+        return fill_directly(logits, plane, w, [rows, columns], out);
+    }
     let peaks_of = |y| row_peaks(logits.chunks_exact(plane).map(|p| &p[(y0 + y) * w + x0..][..width]), width);
     let (peaks, largest): (Vec<_>, Vec<_>) = (0..height).into_par_iter().map(peaks_of).unzip();
     let margin = largest.into_iter().map(margin).fold(0.0, f32::max);
